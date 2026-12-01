@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { atomicJson, dispositionPath, parseWorkerReady, readJson, readyPath, resultPath, type Disposition, type WorkerCompletion, type WorkerConfig } from "./session-store.ts";
@@ -1058,4 +1059,216 @@ test("systemPrompt orders basePrompt -> static contract -> persona -> brief -> a
 	);
 	assert.match(collabContract, /coms_send\(\{target,prompt\}\)/);
 	assert.doesNotMatch(collabContract, /test-123|a1-first|\bfirst\b|a1-first\.1/);
+});
+
+test("worker gates coms_*, bootstrap_verify, bootstrap_read_input, and direction_conflict by mode and node configuration", async t => {
+	// 1. Isolated root in independent mode with no required_checks and no truncated brief omits coms_*, bootstrap_verify, and bootstrap_read_input.
+	const isoRoot = fixture(t, {
+		collaboration_mode: "independent",
+		tools: ["read", "coms_send"],
+		task: "Short task",
+		sub_task: "Short sub_task",
+	});
+	atomicJson(taskInputPath(isoRoot.root, isoRoot.config.instance_id), buildTaskInputRecord({
+		identity: { run_id: isoRoot.config.task_id, node_id: isoRoot.config.node_id, persona_name: isoRoot.config.persona_name, attempt_id: isoRoot.config.attempt_id!, instance_id: isoRoot.config.instance_id },
+		brief: { task: "Short task" },
+		assignment: { sub_task: "Short sub_task" },
+		roster: [{ instance_id: isoRoot.config.instance_id, node_id: isoRoot.config.node_id, persona_name: isoRoot.config.persona_name, sub_task: "Short sub_task" }],
+	}));
+	await isoRoot.start();
+	for (const omitted of ["coms_list", "coms_send", "coms_get", "coms_await", "bootstrap_verify", "bootstrap_read_input", "bootstrap_request_direction"]) {
+		assert.equal(isoRoot.active.includes(omitted), false, `${omitted} must be inactive on isolated root`);
+	}
+	assert.deepEqual(isoRoot.active, ["read", "bootstrap_complete"]);
+	const isoPrompt = await isoRoot.hooks.get("before_agent_start")!({ systemPrompt: "BASE" });
+	assert.doesNotMatch(isoPrompt.systemPrompt, /bootstrap_read_input/);
+
+	// 2. Collaborative and legacy modes keep coms_* and bootstrap_read_input active; bootstrap_verify stays gated on required_checks.
+	for (const mode of ["collaborative", "legacy"] as const) {
+		const fMode = fixture(t, { collaboration_mode: mode });
+		await fMode.start();
+		for (const expected of ["coms_send", "coms_get", "coms_await", "bootstrap_read_input", "bootstrap_complete"]) {
+			assert.ok(fMode.active.includes(expected), `${mode} mode must include ${expected}`);
+		}
+		assert.equal(fMode.active.includes("bootstrap_verify"), false, `${mode} without required_checks omits bootstrap_verify`);
+	}
+
+	// 3. bootstrap_verify activates when required_checks is non-empty directly or on output_contract.
+	const withNodeChecks = fixture(t, { collaboration_mode: "independent", required_checks: ["tests"] });
+	await withNodeChecks.start();
+	assert.ok(withNodeChecks.active.includes("bootstrap_verify"));
+	const withContractChecks = fixture(t, { collaboration_mode: "independent", output_contract: { required_checks: ["lint"] } });
+	await withContractChecks.start();
+	assert.ok(withContractChecks.active.includes("bootstrap_verify"));
+
+	// 4. bootstrap_read_input activates in independent mode for inbound edges, loop membership, or truncated brief fields.
+	const withInbound = fixture(t, { collaboration_mode: "independent", inbound_edges: ["a0-prev"], predecessor: "a0-prev" });
+	await withInbound.start();
+	assert.ok(withInbound.active.includes("bootstrap_read_input"));
+	assert.equal(withInbound.active.includes("coms_send"), false);
+
+	const withLoop = fixture(t, {
+		version: 5,
+		collaboration_mode: "independent",
+		review_plan: {
+			max_total_attempts: 4, max_total_attempts_source: "built-in", node_count: 2,
+			loops: [{ reviewer: "a2-rev", target: "a1-first", members: ["a1-first", "a2-rev"], field: "verdict", approve: "approve", reject: "changes_requested", max_revisions: 1, on_exhausted: "needs_attention" }],
+		},
+	});
+	await withLoop.start();
+	assert.ok(withLoop.active.includes("bootstrap_read_input"));
+
+	const withTruncated = fixture(t, { collaboration_mode: "independent", task: "x".repeat(3000) });
+	await withTruncated.start();
+	assert.ok(withTruncated.active.includes("bootstrap_read_input"));
+
+	// 5. direction_conflict schema is gated on factory_managed + intervention.
+	const nonInterventionProps = isoRoot.tools.get("bootstrap_complete").parameters.args[0];
+	assert.equal("direction_conflict" in nonInterventionProps, false);
+	const withIntervention = fixture(t, {
+		collaboration_mode: "independent",
+		factory_managed: {
+			version: 1,
+			factory_id: "fac-1",
+			factory_name: "demo",
+			input_id: "in-1",
+			attempt_id: "att-1",
+			request_id: "req-1",
+			bound_version: "v1",
+			canonical_checkout: isoRoot.root,
+			checkout_key: "dev:1:ino:1",
+			state_db_path: join(isoRoot.root, "state.db"),
+			coord_db_path: join(isoRoot.root, "coord.db"),
+		},
+		intervention: { choices: [{ choice_id: "ok", label: "OK" }] },
+	});
+	await withIntervention.start();
+	const interventionProps = withIntervention.tools.get("bootstrap_complete").parameters.args[0];
+	assert.equal("direction_conflict" in interventionProps, true);
+	assert.ok(withIntervention.active.includes("bootstrap_request_direction"));
+});
+
+test("bootstrap_complete accepts omitted detail, normalizes it to empty string, trims description, and delivers independent handoffs via Unix Coms when coms_send is inactive", async t => {
+	// 1. Omitted detail passes tool_call guard and persists as "".
+	const f = fixture(t, { collaboration_mode: "independent" });
+	await f.start();
+	await f.hooks.get("before_agent_start")!({ systemPrompt: "BASE" });
+	const completeDef = f.tools.get("bootstrap_complete");
+	assert.equal(completeDef.parameters.args[0].detail.kind, "Optional");
+	assert.match(completeDef.description, /queued.*not accepted.*successor/i);
+	assert.ok(completeDef.description.length <= 240, `description too long: ${completeDef.description.length}`);
+
+	const guard = await f.hooks.get("tool_call")!({
+		toolName: "bootstrap_complete",
+		input: { status: "success", summary: "No detail needed" },
+	});
+	assert.equal(guard, undefined);
+	const done = await f.tools.get("bootstrap_complete").execute("id", { status: "success", summary: "No detail needed" }, undefined, undefined, f.context);
+	assert.equal(done.isError, undefined, done.content?.[0]?.text);
+	const saved = readJson<WorkerCompletion>(resultPath(f.root, f.config.instance_id));
+	assert.equal(saved.result.detail, "");
+	assert.equal(saved.result.summary, "No detail needed");
+
+	// 2. When ctx.tools excludes coms_send (simulating real Pi in independent mode), internal handoff uses direct Unix-socket Coms delivery.
+	const fChain = fixture(t, {
+		collaboration_mode: "independent",
+		topology: "chain",
+		successor: "a2-second",
+		handoff_protocol: 1,
+	});
+	const destSock = join(fChain.root, "dest.sock");
+	const received: any[] = [];
+	const server = createServer(sock => {
+		let buf = "";
+		sock.on("data", chunk => {
+			buf += chunk.toString("utf8");
+			const nl = buf.indexOf("\n");
+			if (nl >= 0) {
+				const env = JSON.parse(buf.slice(0, nl));
+				received.push(env);
+				sock.end(JSON.stringify({ type: "ack", msg_id: env.msg_id }) + "\n");
+			}
+		});
+	});
+	await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(destSock, () => resolve()); });
+	t.after(() => server.close());
+	atomicJson(taskInputPath(fChain.root, "a2-second"), buildTaskInputRecord({
+		identity: { run_id: fChain.config.task_id, node_id: "second", persona_name: "second", attempt_id: "a2-second.1", instance_id: "a2-second" },
+		brief: { task: "Do assigned work" },
+		assignment: { sub_task: "Second task" },
+		roster: [{ instance_id: "a1-first", node_id: "first", persona_name: "first", sub_task: "Do assigned work" }, { instance_id: "a2-second", node_id: "second", persona_name: "second", sub_task: "Second task" }],
+	}));
+	atomicJson(readyPath(fChain.root, "a2-second"), {
+		task_id: fChain.config.task_id, token: fChain.config.token, instance_id: "a2-second",
+		session_id: "sess-second", endpoint: destSock,
+	});
+	await fChain.start();
+	const inactiveToolsCtx = {
+		...fChain.context,
+		tools: [{ name: "read" }, { name: "bootstrap_complete" }],
+		executeTool: async () => { throw new Error("inactive coms_send must not be called through executeTool"); },
+	};
+	const handoffRes = await fChain.tools.get("bootstrap_complete").execute("id", { status: "success", summary: "Unix handoff" }, undefined, undefined, inactiveToolsCtx);
+	assert.equal(handoffRes.isError, undefined, handoffRes.content?.[0]?.text);
+	assert.equal(received.length, 1);
+	assert.equal(received[0].type, "prompt");
+	assert.equal(received[0].sender_session, "own-session");
+	assert.match(received[0].prompt, /Predecessor result/);
+	assert.equal(readJson<WorkerCompletion>(resultPath(fChain.root, fChain.config.instance_id)).delivery, "sent");
+
+	// 3. When Unix-socket delivery hits coms: unreachable:, independent mode still invokes pane fallback cleanly.
+	let paneWakeCalls = 0;
+	const fFallbackRoot = mkdtempSync(join(tmpdir(), "bootstrap-worker-fallback-"));
+	t.after(() => rmSync(fFallbackRoot, { recursive: true, force: true }));
+	const fbConfig: WorkerConfig = {
+		version: 2, task_id: "fb-1", token: "fb-tok", session_dir: fFallbackRoot, project_cwd: fFallbackRoot,
+		coms_dir: join(fFallbackRoot, "coms"), coms_project: "boot-fb-1", instance_id: "a1-first", node_id: "first",
+		persona_name: "first", attempt_id: "a1-first.1", persona: "P", tools: ["read"], sub_task: "Work",
+		topology: "chain", collaboration_mode: "independent", successor: "a2-second", handoff_protocol: 1,
+		startup_message: "bootstrap-start:fb-tok:a1-first", ready_timeout_ms: 1000,
+	};
+	const fbCfgPath = join(fFallbackRoot, "a1-first.config.json");
+	atomicJson(fbCfgPath, fbConfig);
+	mkdirSync(join(fbConfig.coms_dir, "projects", fbConfig.coms_project, "agents"), { recursive: true });
+	atomicJson(join(fbConfig.coms_dir, "projects", fbConfig.coms_project, "agents", "a1-first.json"), {
+		pid: process.pid, name: "a1-first", session_id: "fb-own", endpoint: "/fake/sock", model: "model",
+	});
+	atomicJson(join(fFallbackRoot, "release.json"), { task_id: fbConfig.task_id, token: fbConfig.token });
+	atomicJson(taskInputPath(fFallbackRoot, "a2-second"), buildTaskInputRecord({
+		identity: { run_id: fbConfig.task_id, node_id: "second", persona_name: "second", attempt_id: "a2-second.1", instance_id: "a2-second" },
+		brief: { task: "Work" }, assignment: { sub_task: "Next" },
+		roster: [{ instance_id: "a1-first", node_id: "first", persona_name: "first", sub_task: "Work" }, { instance_id: "a2-second", node_id: "second", persona_name: "second", sub_task: "Next" }],
+	}));
+	atomicJson(readyPath(fFallbackRoot, "a2-second"), {
+		task_id: fbConfig.task_id, token: fbConfig.token, instance_id: "a2-second",
+		session_id: "sess-second", endpoint: join(fFallbackRoot, "missing.sock"),
+	});
+	const fbHooks = new Map<string, Function>();
+	const fbTools = new Map<string, any>();
+	const fbCtx = {
+		model: { provider: "provider", id: "model" },
+		ui: { notify: () => {} }, shutdown: () => {}, abort: () => {},
+		tools: [{ name: "read" }, { name: "bootstrap_complete" }],
+		executeTool: async () => { throw new Error("inactive coms_send must not be called"); },
+	};
+	registerWorker({
+		registerFlag: () => {}, getFlag: (name: string) => name === "bootstrap-worker-config" ? fbCfgPath : undefined,
+		registerCommand: () => {},
+		on: (name: string, fn: Function) => fbHooks.set(name, (event: unknown, ctx = fbCtx) => fn(event, ctx)),
+		registerTool: (tool: any) => fbTools.set(tool.name, tool),
+		getActiveTools: () => ["read", "coms_send"],
+		getAllTools: () => [{ name: "read" }, { name: "coms_send" }, { name: "bootstrap_complete" }, { name: "bootstrap_read_input" }, { name: "bootstrap_verify" }],
+		setActiveTools: () => {},
+	} as any, {
+		tryPaneWake: async req => {
+			paneWakeCalls++;
+			return { outcome: "sent", handoff_id: req.handoffId, line: `[BOOTSTRAP_WAKE handoff=${req.handoffId}]` };
+		},
+	});
+	await fbHooks.get("session_start")!({}, fbCtx);
+	await fbHooks.get("before_agent_start")!({ systemPrompt: "BASE" }, fbCtx);
+	const fbRes = await fbTools.get("bootstrap_complete").execute("id", { status: "success", summary: "Fallback ok" }, undefined, undefined, fbCtx);
+	assert.equal(fbRes.isError, undefined, fbRes.content?.[0]?.text);
+	assert.equal(paneWakeCalls, 1);
+	assert.equal(fbRes.details.transport, "pane_fallback");
 });

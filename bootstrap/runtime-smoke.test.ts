@@ -619,7 +619,7 @@ test("real Pi parked loop worker receives unparked tools, skills, and explicit r
 	const toolDefs = attempt2Req.tools ?? [];
 	const completeTool = toolDefs.find(tool => tool.function?.name === "bootstrap_complete");
 	assert.ok(completeTool, "bootstrap_complete tool schema must reach provider on attempt 2");
-	assert.deepEqual(completeTool.function?.parameters?.required, ["status", "summary", "detail"]);
+	assert.deepEqual(completeTool.function?.parameters?.required, ["status", "summary"]);
 	assert.ok(toolDefs.some(tool => tool.function?.name === "read"), "core tools must be restored in attempt-2 tool inventory");
 
 	const messages = attempt2Req.messages ?? [];

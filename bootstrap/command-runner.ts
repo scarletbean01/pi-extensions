@@ -2,7 +2,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
-import { createConnection, createServer, type Server, type Socket } from "node:net";
+import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -22,7 +22,7 @@ import {
 	claimHandoff, claimJoinHandoff, evaluateHandoff, evaluateJoinHandoff, handoffClaimPath, handoffNotification,
 	handoffOfferPath, handoffSourceScope, inputDigest, isLegacyClaim, markHandoffQueued, offerHandoff,
 	parseHandoffClaim, parseHandoffOffer, parseJoinHandoffClaim, recordHandoffRejection, reviewDeliveryClaimed,
-	type HandoffOffer,
+	sendViaUnixComs, type HandoffOffer,
 } from "./handoff.ts";
 import {
 	activeKey, admission, admissionForEdge, evaluateJoinAdmission, executionOf, graphAncestors, graphPredecessors,
@@ -90,75 +90,6 @@ function clipExcerpt(text: string): string | undefined {
 	const trimmed = text.trim();
 	if (!trimmed) return undefined;
 	return trimmed.length <= MAX_EXCERPT_CHARS ? trimmed : `${trimmed.slice(0, MAX_EXCERPT_CHARS - 1)}…`;
-}
-
-async function sendViaUnixComs(
-	config: WorkerConfig,
-	senderSessionId: string,
-	senderEndpoint: string,
-	targetSessionOrInstance: string,
-	prompt: string,
-): Promise<{ delivered: boolean; error?: string; msgId?: string }> {
-	const agentsDir = join(config.coms_dir, "projects", config.coms_project, "agents");
-	let targetEndpoint: string | undefined;
-	if (existsSync(join(agentsDir, `${targetSessionOrInstance}.json`))) {
-		try {
-			targetEndpoint = readJson<{ endpoint?: string }>(join(agentsDir, `${targetSessionOrInstance}.json`)).endpoint;
-		} catch { /* fallback scan */ }
-	}
-	if (!targetEndpoint && existsSync(agentsDir)) {
-		for (const file of readdirSync(agentsDir)) {
-			if (!file.endsWith(".json")) continue;
-			try {
-				const rec = readJson<{ session_id?: string; name?: string; endpoint?: string }>(join(agentsDir, file));
-				if (rec.session_id === targetSessionOrInstance || rec.name === targetSessionOrInstance) {
-					targetEndpoint = rec.endpoint;
-					break;
-				}
-			} catch { /* continue */ }
-		}
-	}
-	if (!targetEndpoint || !existsSync(targetEndpoint)) {
-		return { delivered: false, error: `Coms endpoint unavailable for ${targetSessionOrInstance}` };
-	}
-	const msgId = `cmd-${randomUUID()}`;
-	return await new Promise(resolveSend => {
-		const socket = createConnection(targetEndpoint!);
-		let buffer = "";
-		let settled = false;
-		const finish = (res: { delivered: boolean; error?: string; msgId?: string }) => {
-			if (settled) return;
-			settled = true;
-			socket.destroy();
-			resolveSend(res);
-		};
-		socket.setTimeout(5000, () => finish({ delivered: false, error: "Coms send timed out" }));
-		socket.on("error", err => finish({ delivered: false, error: errorMessage(err) }));
-		socket.on("data", chunk => {
-			buffer += chunk.toString("utf8");
-			for (const line of buffer.split("\n")) {
-				if (!line.trim()) continue;
-				try {
-					const parsed = JSON.parse(line) as { type?: string; error?: string };
-					if (parsed.type === "ack") finish({ delivered: true, msgId });
-					else if (parsed.type === "nack") finish({ delivered: false, error: parsed.error ?? "rejected" });
-				} catch { /* wait for full line */ }
-			}
-		});
-		socket.on("connect", () => {
-			socket.write(JSON.stringify({
-				type: "prompt",
-				msg_id: msgId,
-				sender_session: senderSessionId,
-				sender_endpoint: senderEndpoint,
-				sender_name: config.instance_id,
-				sender_cwd: config.project_cwd,
-				hops: 0,
-				timestamp: new Date().toISOString(),
-				prompt,
-			}) + "\n");
-		});
-	});
 }
 
 function discoverDeclaredArtifacts(
@@ -561,7 +492,17 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 		sent.push({ name: "coms_send", params: { target: targetSession, prompt: content } });
 		if (options.sendComs) return options.sendComs(targetSession, content);
 		if (options.skipComsServer) return { delivered: true, msgId: `cmd-${randomUUID().slice(0, 8)}` };
-		return sendViaUnixComs(config, sessionId, socketPath, dest, content);
+		return sendViaUnixComs({
+			comsDir: config.coms_dir,
+			comsProject: config.coms_project,
+			senderSessionId: sessionId,
+			senderEndpoint: socketPath,
+			senderName: config.instance_id,
+			senderCwd: config.project_cwd,
+			targetSessionOrInstance: dest,
+			prompt: content,
+			msgIdPrefix: "cmd",
+		});
 	};
 
 	const runSpawnedCommand = async (): Promise<{ result?: BootstrapResult; cancelledReason?: string; cancelErrorReason?: string; terminationAttentionReason?: string; evidence: CommandEvidence }> => {

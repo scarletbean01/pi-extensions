@@ -2916,10 +2916,15 @@ test("reused loop members receive explicit revision directives, injected message
 	assert.equal(targetRev?.message?.customType, "bootstrap-revision-assignment");
 	assert.match(targetRev?.message?.content ?? "", /NEW REVISION ASSIGNMENT — Attempt a1-n1\.2/);
 	assert.match(targetRev?.message?.content ?? "", /Attempt: a1-n1\.2\./);
+	assert.match(targetRev?.message?.content ?? "", /handoff notification only wakes you.*will not restart/i);
 	assert.match(targetRev?.message?.content ?? "", /do NOT complete a1-n1\.2/);
 	assert.match(targetRev?.message?.content ?? "", /Revise build/);
 	// Latest review findings appear once cleanly (not repeated across systemPrompt, upstream-index, history, and message).
 	assert.equal((targetRev?.message?.content ?? "").split("Revise build").length - 1, 1);
+	// Builder history includes its earlier attempt (a1-n1.1) and excludes the latest reviewer attempt (a2-n2.1) already shown.
+	const targetHistory = (targetRev?.message?.content ?? "").split("Earlier attempts and review findings")[1] ?? "";
+	assert.match(targetHistory, /n1 \(a1-n1\.1\)/);
+	assert.doesNotMatch(targetHistory, /a2-n2\.1/);
 
 	// Completing attempt 2 routes attempt-2 handoff back to reviewer.
 	const completeResp = await builder.complete(complete("Revised build"));
@@ -2933,9 +2938,13 @@ test("reused loop members receive explicit revision directives, injected message
 	assert.equal(reviewerRev?.message?.customType, "bootstrap-revision-assignment");
 	assert.match(reviewerRev?.message?.content ?? "", /NEW ATTEMPT ASSIGNMENT — Attempt a2-n2\.2/);
 	assert.match(reviewerRev?.message?.content ?? "", /Attempt: a2-n2\.2\./);
+	assert.match(reviewerRev?.message?.content ?? "", /handoff notification only wakes you.*will not restart/i);
 	assert.match(reviewerRev?.message?.content ?? "", /Revised build/);
-	// Earlier attempts history excludes the latest predecessor attempt (a1-n1.2) already presented.
-	assert.doesNotMatch(reviewerRev?.message?.content ?? "", /n1 \(a1-n1\.2\)/);
+	// Reviewer history retains only reviewer entries (a2-n2.1) and excludes builder attempts and current attempt (a2-n2.2).
+	const reviewerHistory = ((reviewerRev?.message?.content ?? "").split("Earlier attempts and review findings")[1] ?? "")
+		.split("\n\nAct on")[0] ?? "";
+	assert.match(reviewerHistory, /n2 \(a2-n2\.1\)/);
+	assert.doesNotMatch(reviewerHistory, /a1-n1\.|a2-n2\.2/);
 });
 
 test("a review handoff delivered during a parked agent's active turn starts a fresh admission after settlement", async t => {
