@@ -86,7 +86,7 @@ function loaded(t: test.TestContext, model = "", exec?: (command: string, args: 
 			},
 		},
 	};
-	return { get activeTools() { return [...activeTools]; }, setActiveTools: (names: string[]) => { activeTools = [...names]; }, root, cwd, home, agentDir, stateDir: join(root, "state"), exec, ctx, tools, commands, hooks, widgets, notifications, followUps, followUpEvents, execCalls, get redraws() { return redraws; }, call: (name: string, params: unknown) => tools.get(name).execute("call-1", params, undefined, undefined, ctx) };
+	return { get activeTools() { return [...activeTools]; }, setActiveTools: (names: string[]) => { activeTools = [...names]; }, root, cwd, home, agentDir, stateDir: join(root, "state"), exec, ctx, tools, commands, hooks, widgets, notifications, followUps, followUpEvents, execCalls, get redraws() { return redraws; }, call: (name: string, params: unknown, callId = "call-1") => tools.get(name).execute(callId, params, undefined, undefined, ctx) };
 }
 
 test("dispatcher schemas stay within a reduced serialized budget", t => {
@@ -95,6 +95,8 @@ test("dispatcher schemas stay within a reduced serialized budget", t => {
 	const characters = JSON.stringify(schemas).length;
 	t.diagnostic(`Eight dispatcher schemas: ${characters} serialized characters`);
 	const validation = JSON.stringify(schemas.map(({ name, parameters }) => ({ name, parameters })), (key, value) => key === "description" ? undefined : value);
+	// Re-pinned for ticket 04 from the e6e59f8 baseline: added optional plan_id (bootstrap_generate) and auto_report (bootstrap_status),
+	// and changed inline bootstrap_generate fields (topology, task, agents, project_cwd) from required to optional so { plan_id } validates.
 	assert.equal(createHash("sha256").update(validation).digest("hex"), "902e4475e5502dc617462e34b66b049fe344ccaba89b13a2645df52547027775");
 	// Before trimming: 35,215 characters with these same JSON Schema constructors.
 	assert.ok(characters < 25000, `schema budget exceeded: ${characters}`);
@@ -3132,7 +3134,7 @@ test("bootstrap_generate dry_run stages plan_id and launches via { plan_id, requ
 	assert.equal(dry.isError, undefined, text(dry));
 	const planId = dry.details.plan_id as string;
 	assert.match(planId, /^plan-[0-9a-f]{32}$/);
-	assert.match(text(dry), new RegExp(planId));
+	assert.match(text(dry), new RegExp(`Dry run OK — no run or Host terminals created; staged plan saved as ${planId}\\.`));
 	assert.deepEqual(f.activeTools, ["read", "other_active", "bootstrap_generate"], "dry_run does not activate run tools");
 
 	// Reject combining plan_id with inline plan fields or dry_run: true.
@@ -3146,17 +3148,26 @@ test("bootstrap_generate dry_run stages plan_id and launches via { plan_id, requ
 	assert.equal(missingBoth.isError, true);
 	assert.match(text(missingBoth), /Missing required parameter/i);
 
-	// Launch via { plan_id, request_id } and verify activate-once + idempotency.
-	const launch1 = await f.call("bootstrap_generate", { plan_id: planId, request_id: "tool-staged-1" });
+	// Launch via { plan_id } twice WITHOUT request_id across distinct toolCallIds -> single run via staged:<plan_id>.
+	const launch1 = await f.call("bootstrap_generate", { plan_id: planId }, "call-no-req-1");
 	assert.equal(launch1.isError, undefined, text(launch1));
 	for (const tool of ["bootstrap_status", "bootstrap_report", "bootstrap_cancel", "bootstrap_cleanup"]) {
 		assert.ok(f.activeTools.includes(tool), tool);
 	}
 	const tabCountAfterLaunch1 = tabs.length;
-	const launch2 = await f.call("bootstrap_generate", { plan_id: planId, request_id: "tool-staged-1" });
+	const launch2 = await f.call("bootstrap_generate", { plan_id: planId }, "call-no-req-2");
 	assert.equal(launch2.isError, undefined, text(launch2));
-	assert.equal(launch2.details.task_id, launch1.details.task_id);
+	assert.equal(launch2.details.task_id, launch1.details.task_id, "omitted request_id on plan_id defaults to staged:<plan_id>");
 	assert.equal(tabs.length, tabCountAfterLaunch1);
+
+	// Explicit request_id still overrides staged:<plan_id> and replays idempotently.
+	const explicit1 = await f.call("bootstrap_generate", { plan_id: planId, request_id: "tool-staged-1" });
+	assert.equal(explicit1.isError, undefined, text(explicit1));
+	assert.notEqual(explicit1.details.task_id, launch1.details.task_id);
+	const tabCountAfterExplicit1 = tabs.length;
+	const explicit2 = await f.call("bootstrap_generate", { plan_id: planId, request_id: "tool-staged-1" });
+	assert.equal(explicit2.details.task_id, explicit1.details.task_id);
+	assert.equal(tabs.length, tabCountAfterExplicit1);
 });
 
 test("bootstrap_status suppresses duplicate cleanup triggerTurn after terminal observation while keeping wake-ups for unobserved runs", async t => {
@@ -3255,6 +3266,36 @@ test("bootstrap_status suppresses duplicate cleanup triggerTurn after terminal o
 	const repEvent = f.followUpEvents.find(ev => ev.content.includes(obsReport.taskId));
 	assert.ok(repEvent);
 	assert.equal(repEvent.triggerTurn, false, "bootstrap_report terminal observation suppresses triggerTurn");
+
+	// 4. Blocking wait race: widget completes automatic cleanup WHILE waitForStatus is blocking -> triggerTurn is suppressed.
+	const racing = await launchGraph("in-flight-race");
+	const waitingCall = f.call("bootstrap_status", { task_id: racing.taskId, wait_ms: 10_000 });
+	await new Promise<void>(resolve => setImmediate(resolve));
+	atomicJson(resultPath(racing.cfg.session_dir, racing.cfg.instance_id), completionRecord(racing.cfg, {
+		node_id: "only", agent_name: "reviewer", status: "success", summary: "Race done", detail: "",
+	}, "not_required", new Date().toISOString()));
+	await tick(4000);
+	const raceStatus = await waitingCall;
+	assert.equal(raceStatus.isError, undefined, text(raceStatus));
+	assert.equal(raceStatus.details.status, "cleaned");
+	const raceEvent = f.followUpEvents.find(ev => ev.content.includes(racing.taskId));
+	assert.ok(raceEvent, "widget cleanup during blocking wait emits display follow-up");
+	assert.equal(raceEvent.triggerTurn, false, "in-flight blocking wait must suppress triggerTurn on racing widget cleanup");
+
+	// 5. Blocking wait expires non-terminal -> unmarks in-flight wait so subsequent unattended cleanup still wakes parent.
+	const expiredWait = await launchGraph("expired-wait-wake");
+	const expiredCall = f.call("bootstrap_status", { task_id: expiredWait.taskId, wait_ms: 500 });
+	await tick(500);
+	const expiredRes = await expiredCall;
+	assert.equal(expiredRes.details.timed_out, true);
+	assert.equal(expiredRes.details.outcome.terminal, false);
+	atomicJson(resultPath(expiredWait.cfg.session_dir, expiredWait.cfg.instance_id), completionRecord(expiredWait.cfg, {
+		node_id: "only", agent_name: "reviewer", status: "success", summary: "Late done", detail: "",
+	}, "not_required", new Date().toISOString()));
+	await tick(4000);
+	const expiredEvent = f.followUpEvents.find(ev => ev.content.includes(expiredWait.taskId));
+	assert.ok(expiredEvent);
+	assert.equal(expiredEvent.triggerTurn, true, "unattended completion after timed-out wait must still wake parent");
 });
 
 test("bootstrap_status auto_report defaults and factory-managed refusals", async t => {
@@ -3327,11 +3368,44 @@ test("bootstrap_status auto_report defaults and factory-managed refusals", async
 	assert.match(text(blocking), /Report saved:/);
 	assert.match(text(blocking), /Clean review/);
 
-	// Idempotent second call with auto_report: true.
+	// Second blocking call is a no-op on disk and preserves report.json + any existing report.md.
+	const reportJsonPath = join(cleanCfg.session_dir, "report.json");
+	const reportJsonBefore = readFileSync(reportJsonPath, "utf8");
 	const again = await f.call("bootstrap_status", { task_id: cleanId, auto_report: true });
 	assert.equal(again.isError, undefined, text(again));
 	assert.equal(again.details.auto_report, true);
+	assert.equal(again.details.report_already_existed, true);
+	assert.equal(readFileSync(reportJsonPath, "utf8"), reportJsonBefore, "second auto_report must not rewrite report.json");
 	assert.match(text(again), /Clean review/);
+
+	// Pre-existing user-supplied report.json AND report.md survive blocking bootstrap_status byte-for-byte.
+	const customRun = await f.call("bootstrap_generate", {
+		topology: "team", task: "Preserve user report", project_cwd: f.cwd, request_id: "auto-rep-preserve",
+		agents: [{ node_id: "only", persona: "reviewer", sub_task: "Review" }],
+	});
+	const customId = customRun.details.task_id as string;
+	const customCfg = configs.get(customId)!;
+	atomicJson(resultPath(customCfg.session_dir, customCfg.instance_id), completionRecord(customCfg, {
+		node_id: "only", agent_name: "reviewer", status: "success", summary: "Worker summary", detail: "",
+	}, "not_required", new Date().toISOString()));
+	const explicitRep = await f.call("bootstrap_report", {
+		task_id: customId,
+		write_markdown: true,
+		results: [{ node_id: "only", status: "partial", summary: "User-supplied summary", detail: "Keep me" }],
+	});
+	assert.equal(explicitRep.isError, undefined, text(explicitRep));
+	const customJsonPath = join(customCfg.session_dir, "report.json");
+	const customMdPath = join(customCfg.session_dir, "report.md");
+	const savedJsonBytes = readFileSync(customJsonPath);
+	const savedMdBytes = readFileSync(customMdPath);
+	const statusAfterReport = await f.call("bootstrap_status", { task_id: customId, wait_ms: 1000 });
+	assert.equal(statusAfterReport.isError, undefined, text(statusAfterReport));
+	assert.equal(existsSync(customMdPath), true, "auto_report must never delete existing report.md");
+	assert.deepEqual(readFileSync(customJsonPath), savedJsonBytes, "existing report.json must survive byte-for-byte");
+	assert.deepEqual(readFileSync(customMdPath), savedMdBytes, "existing report.md must survive byte-for-byte");
+	assert.equal(statusAfterReport.details.report_already_existed, true);
+	assert.match(text(statusAfterReport), /User-supplied summary/);
+	assert.doesNotMatch(text(statusAfterReport), /Worker summary —/);
 
 	// Explicit auto_report: false suppresses report writing even with wait_ms > 0.
 	const optOutRun = await f.call("bootstrap_generate", {

@@ -1431,18 +1431,23 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	const observedTerminalRuns = new Set<string>();
+	const inFlightWaitCounts = new Map<string, number>();
+	const beginInFlightObservation = (taskId: string) => {
+		inFlightWaitCounts.set(taskId, (inFlightWaitCounts.get(taskId) ?? 0) + 1);
+	};
+	const endInFlightObservation = (taskId: string) => {
+		const next = (inFlightWaitCounts.get(taskId) ?? 0) - 1;
+		if (next <= 0) inFlightWaitCounts.delete(taskId);
+		else inFlightWaitCounts.set(taskId, next);
+	};
 	const graphs = createGraphWidgets((taskId, cwd, onCleaned) => service.statusWithCleanup(taskId, cwd, onCleaned), (taskId, message) => {
+		const suppressTurn = observedTerminalRuns.has(taskId) || (inFlightWaitCounts.get(taskId) ?? 0) > 0;
 		pi.sendMessage({ customType: "bootstrap-cleanup", content: `Run ${taskId}. ${message}`, display: true },
-			{ deliverAs: "followUp", triggerTurn: !observedTerminalRuns.has(taskId) });
+			{ deliverAs: "followUp", triggerTurn: !suppressTurn });
 	}, (taskId, cwd) => service.status(taskId, cwd));
 	// The worker extension owns this flag in Pi. The launcher argument is visible to both extensions.
 
-	const INLINE_PLAN_FIELDS = [
-		"topology", "task", "goal", "acceptance_criteria", "constraints", "use_learned_constraints",
-		"collaboration_mode", "failure_policy", "agents", "project_cwd", "coms_extension",
-		"ready_timeout_ms", "task_timeout_ms", "dependency_wait_timeout_ms", "liveness_timeout_ms",
-		"cancel_grace_ms", "cleanup", "cleanup_settle_ms", "max_total_attempts",
-	] as const;
+	const ALLOWED_PLAN_ID_KEYS = new Set(["plan_id", "request_id", "dry_run"]);
 
 	pi.registerTool({
 		name: "bootstrap_generate", label: "Bootstrap Generate",
@@ -1504,15 +1509,16 @@ export default function (pi: ExtensionAPI) {
 			})),
 			cleanup_settle_ms: Type.Optional(Type.Integer({ minimum: 0, maximum: MAX_CLEANUP_SETTLE_MS, description: "Minimum time since the last result of a still-live agent before automatic cleanup (default 3000ms)." })),
 			max_total_attempts: Type.Optional(Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER, description: "Decision-run budget; default initial attempts + loop revisions. bootstrap.json ceilings apply; launch must cover every node." })),
-			dry_run: Type.Optional(Type.Boolean({ description: "Validate and return resolved plan without creating files or Host terminals; recommended before first launch." })),
+			dry_run: Type.Optional(Type.Boolean({ description: "Validate, return resolved plan, and save a 1h plan_id without creating a run or Host terminals; recommended before first launch." })),
 		}),
 		async execute(toolCallId, params, signal, onUpdate, ctx) {
 			try {
 				if (params.plan_id !== undefined) {
 					if (params.dry_run) throw new Error("Cannot combine plan_id with dry_run: true");
-					const combined = INLINE_PLAN_FIELDS.filter(field => (params as Record<string, unknown>)[field] !== undefined);
-					if (combined.length > 0) {
-						throw new Error(`Cannot combine plan_id with inline plan field(s): ${combined.join(", ")}`);
+					const disallowed = Object.keys(params as Record<string, unknown>)
+						.filter(key => !ALLOWED_PLAN_ID_KEYS.has(key) && (params as Record<string, unknown>)[key] !== undefined);
+					if (disallowed.length > 0) {
+						throw new Error(`Cannot combine plan_id with inline plan field(s): ${disallowed.join(", ")}`);
 					}
 				} else {
 					const missingRequired = (["topology", "task", "agents", "project_cwd"] as const)
@@ -1524,14 +1530,14 @@ export default function (pi: ExtensionAPI) {
 						const { dry_run: _dryRun, plan_id: _planId, ...request } = params;
 						const staged = service.stagePlan(request as GenerateRequest, ctx.model);
 						const next = `Launch with { plan_id: "${staged.plan_id}" } (expires in 1h). Launch with the same parameters and dry_run omitted.`;
-						return response(`Dry run OK — nothing was created.\nplan_id: "${staged.plan_id}"\n${formatPlan(staged.plan)}\n${next}`, { status: "planned", plan_id: staged.plan_id, expires_at: staged.expires_at, plan: staged.plan });
+						return response(`Dry run OK — no run or Host terminals created; staged plan saved as ${staged.plan_id}.\nplan_id: "${staged.plan_id}"\n${formatPlan(staged.plan)}\n${next}`, { status: "planned", plan_id: staged.plan_id, expires_at: staged.expires_at, plan: staged.plan });
 					}
 				}
 				activate(...runTools);
 				const onManifestUpdate = (manifest: BootstrapManifest) => {
 					onUpdate?.(response(`Bootstrap ${manifest.task_id}: ${manifest.phase}`, publicManifest(manifest)));
 				};
-				const requestId = params.request_id ?? toolCallId;
+				const requestId = params.request_id ?? (params.plan_id !== undefined ? `staged:${params.plan_id}` : toolCallId);
 				const manifest = params.plan_id !== undefined
 					? await service.generateFromPlanId(params.plan_id, requestId, ctx.model, signal, onManifestUpdate)
 					: await service.generate({ ...params, request_id: requestId } as GenerateRequest, ctx.model, signal, onManifestUpdate);
@@ -1565,9 +1571,16 @@ export default function (pi: ExtensionAPI) {
 				if (params.auto_report === true && service.isFactoryManagedRun(params.task_id, ctx.cwd)) {
 					throw new Error(`auto_report is forbidden for factory-managed run "${params.task_id}"`);
 				}
-				const status = params.wait_ms ? await service.waitForStatus(params.task_id, params.wait_ms, ctx.cwd, signal) : { ...await service.statusWithCleanup(params.task_id, ctx.cwd, undefined, signal), timed_out: false };
-				observeStatus(status);
-				if (status.outcome.terminal) observedTerminalRuns.add(status.manifest.task_id);
+				const blocking = (params.wait_ms ?? 0) > 0;
+				if (blocking) beginInFlightObservation(params.task_id);
+				let status: RunStatus & { timed_out: boolean };
+				try {
+					status = params.wait_ms ? await service.waitForStatus(params.task_id, params.wait_ms, ctx.cwd, signal) : { ...await service.statusWithCleanup(params.task_id, ctx.cwd, undefined, signal), timed_out: false };
+					observeStatus(status);
+					if (status.outcome.terminal) observedTerminalRuns.add(status.manifest.task_id);
+				} finally {
+					if (blocking) endInFlightObservation(params.task_id);
+				}
 				const total = status.manifest.pane_manifest.length;
 				const isManaged = service.isFactoryManagedRun(params.task_id, ctx.cwd, status.manifest);
 				if (params.auto_report === true && isManaged) {
@@ -1584,7 +1597,7 @@ export default function (pi: ExtensionAPI) {
 					&& !status.manifest.cleanup_errors?.length
 					&& !status.manifest.session_dir_removed;
 				const autoReport = canAutoReport
-					? await service.report(params.task_id, undefined, false, buildMarkdownReport, ctx.cwd, signal)
+					? await service.autoReport(params.task_id, ctx.cwd, signal)
 					: undefined;
 				const errors = [...status.worker_errors.map(error => `agent: ${error}`), ...status.delivery_errors.map(error => `delivery: ${error}`)];
 				const next = formatAutomaticCleanup(status.manifest) ?? (status.manifest.status === "cleaned" ? "Run is cleaned up."
@@ -1598,14 +1611,14 @@ export default function (pi: ExtensionAPI) {
 					? "Needs attention: inspect the agent output or /factory inspect (direct bootstrap_cleanup and bootstrap_recover retry_delivery are forbidden for factory-managed runs)."
 					: errors.length ? "Needs attention: for a handoff that was not delivered or accepted, run bootstrap_recover (action inspect) first; it re-sends only a handoff that was demonstrably never claimed (pass source as well as agent for a join node). Otherwise inspect the agent terminal, or bootstrap_cleanup the affected nodes (agents parameter, by node ID). Do not re-run a task whose effects are uncertain without checking what it already did."
 					: status.pending.length ? `${status.cleanup_wait_reason ? `${status.cleanup_wait_reason} ` : ""}${status.timed_out ? "Still running; call again with wait_ms." : "Still running."}`
-					: autoReport ? `${status.cleanup_wait_reason ? `${status.cleanup_wait_reason} ` : ""}All agents finished; report saved automatically.`
+					: autoReport ? `${status.cleanup_wait_reason ? `${status.cleanup_wait_reason} ` : ""}${autoReport.already_existed ? "All agents finished; existing report preserved." : "All agents finished; report saved automatically."}`
 					: `${status.cleanup_wait_reason ? `${status.cleanup_wait_reason} ` : ""}All agents finished (every node reached a final state): call bootstrap_report without results.`);
 				// Read-only: the binding view never resumes management, repairs evidence or substitutes the current version for the bound one.
 				const factory_binding = isManaged ? managedBindingFor(status.manifest) : undefined;
 				const learnedLine = status.manifest.learned_constraints ? `\nLearned constraints: ${formatLearnedConstraintsSummary(status.manifest.learned_constraints)}` : "";
 				const proposalState = proposalsForRun(factory_binding, status.manifest.task_id);
 				const autoReportSection = autoReport
-					? `\nReport saved: ${autoReport.report_json}\n${formatReportDigest(autoReport.results, { nodeCounts: autoReport.node_counts, nodeCountsError: autoReport.node_counts_error, learnedConstraints: autoReport.learned_constraints })}`
+					? `\n${autoReport.already_existed ? "Report already exists" : "Report saved"}: ${autoReport.report_json}\n${formatReportDigest(autoReport.results, { nodeCounts: autoReport.node_counts, nodeCountsError: autoReport.node_counts_error, learnedConstraints: autoReport.learned_constraints })}`
 					: "";
 				const text = `Run ${status.manifest.task_id} [${status.manifest.status}/${status.manifest.phase}]: ${status.results.length}/${total} result(s); pending: ${status.pending.join(", ") || "none"}.` +
 					(status.manifest.status === "error" && status.manifest.error ? `\nRun error: ${status.manifest.error}` : "") +
@@ -1621,7 +1634,7 @@ export default function (pi: ExtensionAPI) {
 					...(proposalState.proposals?.length ? { constraint_proposals: proposalState.proposals } : {}),
 					...(proposalState.error ? { proposal_evidence_error: proposalState.error } : {}),
 					...(status.cleanup_wait_reason ? { cleanup_wait_reason: status.cleanup_wait_reason } : {}),
-					...(autoReport ? { auto_report: true, report_json: autoReport.report_json, report: { status: "saved", ...autoReport } } : {}),
+					...(autoReport ? { auto_report: true, report_json: autoReport.report_json, ...(autoReport.already_existed ? { report_already_existed: true } : {}), report: { status: autoReport.already_existed ? "existing" : "saved", ...autoReport } } : {}),
 				});
 			} catch (error) { return response(errorMessage(error), { status: "error", error: errorMessage(error) }, true); }
 		},
@@ -1687,9 +1700,21 @@ export default function (pi: ExtensionAPI) {
 						...(proposalState.error ? { proposal_evidence_error: proposalState.error } : {}),
 					}, report.run_status === "error");
 				}
-				const paths = await service.report(params.task_id, params.results as BootstrapResult[] | undefined, params.write_markdown ?? false, buildMarkdownReport, ctx.cwd, signal);
-				if (params.results === undefined || service.status(params.task_id, ctx.cwd).outcome.terminal) {
+				beginInFlightObservation(params.task_id);
+				let paths;
+				try {
+					paths = await service.report(params.task_id, params.results as BootstrapResult[] | undefined, params.write_markdown ?? false, buildMarkdownReport, ctx.cwd, signal);
+				} finally {
+					endInFlightObservation(params.task_id);
+				}
+				if (params.results === undefined) {
 					observedTerminalRuns.add(params.task_id);
+				} else {
+					try {
+						if (service.status(params.task_id, ctx.cwd).outcome.terminal) {
+							observedTerminalRuns.add(params.task_id);
+						}
+					} catch { /* Report was already saved; status check must not fail the response. */ }
 				}
 				return response(`Report saved: ${paths.report_json}${paths.report_md ? ` (+ ${paths.report_md})` : ""}\n${formatReportDigest(paths.results, { nodeCounts: paths.node_counts, nodeCountsError: paths.node_counts_error, learnedConstraints: paths.learned_constraints })}`, { status: "saved", ...paths });
 			} catch (error) { return response(errorMessage(error), { status: "error", error: errorMessage(error) }, true); }
@@ -1786,6 +1811,7 @@ export default function (pi: ExtensionAPI) {
 	});
 	pi.on("session_start", async (_event, ctx) => {
 		observedTerminalRuns.clear();
+		inFlightWaitCounts.clear();
 		stopWatchingRequests();
 		revokeManagerAuthority(activeAuthority);
 		sessionShutDown = false;
@@ -1834,6 +1860,7 @@ export default function (pi: ExtensionAPI) {
 	});
 	pi.on("session_shutdown", async () => {
 		observedTerminalRuns.clear();
+		inFlightWaitCounts.clear();
 		stopWatchingRequests();
 		revokeManagerAuthority(activeAuthority);
 		activeAuthority = undefined;

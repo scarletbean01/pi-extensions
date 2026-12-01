@@ -2,11 +2,12 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, chmodSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, chmodSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { BootstrapService, launchCommand, normalizeAgents, STAGED_PLAN_MAX_BYTES, STAGED_PLAN_TTL_MS, type ExecResult, type GenerateRequest } from "./lifecycle.ts";
+import { BootstrapService, launchCommand, normalizeAgents, STAGED_PLAN_MAX_BYTES, STAGED_PLAN_MAX_CLOCK_SKEW_MS, STAGED_PLAN_TTL_MS, type ExecResult, type GenerateRequest } from "./lifecycle.ts";
+import { handoffClaimPath, offerHandoff } from "./handoff.ts";
 import { modelMatches } from "./model-utils.ts";
 import { atomicJson, completionRecord, lockHeld, processAlive, publishExclusive, readJson, readyPath, resultPath, withRunLock, type WorkerConfig } from "./session-store.ts";
 import { gate, probeCommand } from "./test-harness.ts";
@@ -1411,7 +1412,7 @@ test("a built-in limit above a ceiling suggests setting a default", t => {
 });
 
 test("staged dry-run plans persist under staged-plans, enforce TTL/lazy pruning, and fail closed on traversal, corruption, FIFOs, symlinks, and drift", async t => {
-	t.mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
+	t.mock.timers.enable({ apis: ["Date"], now: 10_000_000_000 });
 	const f = fixture(t);
 	const outsideMarker = join(f.root, "state", "outside-marker.json");
 	mkdirSync(join(f.root, "state"), { recursive: true });
@@ -1442,7 +1443,7 @@ test("staged dry-run plans persist under staged-plans, enforce TTL/lazy pruning,
 	assert.equal(launched2.task_id, launched1.task_id);
 	assert.equal(f.calls.filter(c => c[0] === "tab" && c[1] === "create").length, createCountAfterFirst);
 
-	// Drift detection: changing persona model or skills fails closed.
+	// Drift detection: changing persona model, skills, OR persona body content fails closed.
 	writeFileSync(join(f.cwd, ".pi", "agents", "first.md"), "---\nname: first\nmodel: provider/other-model\ntools: read,bash\n---\nExact persona first\n");
 	await assert.rejects(
 		() => f.service.generateFromPlanId(staged.plan_id, "staged-req-drift-1", { provider: "provider", id: "model" }),
@@ -1451,6 +1452,11 @@ test("staged dry-run plans persist under staged-plans, enforce TTL/lazy pruning,
 	writeFileSync(join(f.cwd, ".pi", "agents", "first.md"), "---\nname: first\nmodel: provider/model\nskills: \ntools: read,bash\n---\nExact persona first\n");
 	await assert.rejects(
 		() => f.service.generateFromPlanId(staged.plan_id, "staged-req-drift-2", { provider: "provider", id: "model" }),
+		/drifted since dry_run/i,
+	);
+	writeFileSync(join(f.cwd, ".pi", "agents", "first.md"), "---\nname: first\nmodel: provider/model\ntools: read,bash\n---\nChanged persona instructions!\n");
+	await assert.rejects(
+		() => f.service.generateFromPlanId(staged.plan_id, "staged-req-drift-3", { provider: "provider", id: "model" }),
 		/drifted since dry_run/i,
 	);
 	writeFileSync(join(f.cwd, ".pi", "agents", "first.md"), "---\nname: first\nmodel: provider/model\ntools: read,bash\n---\nExact persona first\n");
@@ -1463,14 +1469,26 @@ test("staged dry-run plans persist under staged-plans, enforce TTL/lazy pruning,
 		);
 	}
 
-	// Corrupt, oversized, symlinked, and FIFO staged plan files fail closed without blocking.
+	// Corrupt, missing prereq_digest, future-dated created_at, oversized, symlinked, and FIFO staged plan files fail closed without blocking.
 	writeFileSync(join(stagedDir, "corrupt-plan.json"), "{not-json");
 	await assert.rejects(() => f.service.generateFromPlanId("corrupt-plan", "c1"), /Unusable staged plan/i);
+
+	const { prereq_digest: _omitPrereq, ...withoutPrereq } = readJson<any>(stagedFile);
+	writeFileSync(join(stagedDir, "missing-prereq.json"), JSON.stringify({ ...withoutPrereq, plan_id: "missing-prereq" }));
+	await assert.rejects(() => f.service.generateFromPlanId("missing-prereq", "c1b"), /prerequisite digest/i);
+
+	writeFileSync(join(stagedDir, "future-created.json"), JSON.stringify({
+		...readJson<any>(stagedFile),
+		plan_id: "future-created",
+		created_at: new Date(Date.now() + STAGED_PLAN_MAX_CLOCK_SKEW_MS + 60_000).toISOString(),
+		expires_at: new Date(Date.now() + STAGED_PLAN_MAX_CLOCK_SKEW_MS + 120_000).toISOString(),
+	}));
+	await assert.rejects(() => f.service.generateFromPlanId("future-created", "c1c"), /invalid TTL window/i);
 
 	writeFileSync(join(stagedDir, "tampered-ttl.json"), JSON.stringify({
 		...readJson<any>(stagedFile),
 		plan_id: "tampered-ttl",
-		expires_at: new Date(1_000_000 + STAGED_PLAN_TTL_MS * 10).toISOString(),
+		expires_at: new Date(Date.now() + STAGED_PLAN_TTL_MS * 10).toISOString(),
 	}));
 	await assert.rejects(() => f.service.generateFromPlanId("tampered-ttl", "c2"), /invalid TTL window/i);
 
@@ -1486,13 +1504,27 @@ test("staged dry-run plans persist under staged-plans, enforce TTL/lazy pruning,
 	execFileSync("mkfifo", [fifoPlan], { timeout: 5_000 });
 	await assert.rejects(() => f.service.generateFromPlanId("fifo-plan", "c5"), /non-regular file|blocking read/i);
 
-	// Expiry and lazy pruning: advance clock past 1 hour TTL, stage a second plan, and verify expired plan is pruned while outside & symlink/FIFO files are left alone.
+	// Orphaned *.tmp pruning: old .tmp is pruned while fresh .tmp is kept.
+	const oldTmp = join(stagedDir, "plan-old.json.1.tmp");
+	const freshTmp = join(stagedDir, "plan-fresh.json.2.tmp");
+	writeFileSync(oldTmp, "partial");
+	writeFileSync(freshTmp, "partial");
+	const nowSec = Date.now() / 1000;
+	const expiredMtimeSec = nowSec - 10;
+	const freshMtimeSec = nowSec + (STAGED_PLAN_TTL_MS / 1000);
+	utimesSync(oldTmp, expiredMtimeSec, expiredMtimeSec);
+	utimesSync(freshTmp, freshMtimeSec, freshMtimeSec);
+
+	// Expiry and lazy pruning: advance clock past 1 hour TTL, stage a second plan, and verify expired plan, future-dated plan, and old .tmp are pruned while outside, fresh .tmp & symlink/FIFO files are left alone.
 	t.mock.timers.tick(STAGED_PLAN_TTL_MS);
 	await assert.rejects(() => f.service.generateFromPlanId(staged.plan_id, "expired-launch"), /expired.*dry_run: true/i);
 	assert.equal(existsSync(stagedFile), false);
 
 	const staged2 = f.service.stagePlan(req, { provider: "provider", id: "model" });
 	assert.equal(existsSync(join(stagedDir, `${staged2.plan_id}.json`)), true);
+	assert.equal(existsSync(join(stagedDir, "future-created.json")), false, "future-dated staged plan must be pruned");
+	assert.equal(existsSync(oldTmp), false, "expired orphaned .tmp must be pruned");
+	assert.equal(existsSync(freshTmp), true, "fresh .tmp must not be pruned");
 	assert.equal(existsSync(outsideMarker), true, "pruning must never delete outside staged-plans");
 	assert.equal(existsSync(linkTarget), true, "pruning must never follow symlinks");
 });
@@ -1550,4 +1582,68 @@ test("waitForStatus waits out cleanup_settle_ms on succeeded on_success runs (bo
 	assert.ok(Date.now() - t0 < 500, "failed run should return immediately without waiting 5000ms settle");
 	assert.equal(failedStatus.timed_out, false);
 	assert.equal(failedStatus.manifest.status, "applied");
+
+	// 3. Live agent with settled handoff claim but pending delivery flag never holds waitForStatus up to wait_ms.
+	const pendingDelivRun = await f.service.generate({
+		topology: "chain",
+		task: "Live pending delivery",
+		project_cwd: f.cwd,
+		cleanup: "on_success",
+		cleanup_settle_ms: 20,
+		request_id: "settle-wait-pending-delivery",
+		agents: [
+			{ node_id: "n1", persona: "first", sub_task: "Step 1" },
+			{ node_id: "n2", persona: "second", sub_task: "Step 2" },
+		],
+	}, { provider: "provider", id: "model" });
+	const firstCfg = readJson<WorkerConfig>(join(pendingDelivRun.session_dir, "a1-n1.config.json"));
+	const secondCfg = readJson<WorkerConfig>(join(pendingDelivRun.session_dir, "a2-n2.config.json"));
+	const firstResPath = resultPath(firstCfg.session_dir, firstCfg.instance_id);
+	const firstCompletion = completionRecord(firstCfg, {
+		node_id: "n1", agent_name: "first", status: "success", summary: "Done 1", detail: "",
+	}, "pending", new Date().toISOString());
+	atomicJson(firstResPath, firstCompletion);
+	const offer = offerHandoff(firstCfg, firstCompletion, firstResPath);
+	atomicJson(handoffClaimPath(secondCfg.session_dir, secondCfg.instance_id), {
+		version: 1,
+		handoff_id: offer.handoff_id,
+		state: "accepted",
+		run_id: secondCfg.task_id,
+		source: { node_id: firstCfg.node_id, attempt_id: firstCfg.attempt_id, instance_id: firstCfg.instance_id, session_id: `session-${firstCfg.instance_id}` },
+		destination: offer.destination,
+		input_digest: offer.input_digest,
+		offer: "matched",
+		accepted_at: new Date().toISOString(),
+	});
+	atomicJson(resultPath(secondCfg.session_dir, secondCfg.instance_id), completionRecord(secondCfg, {
+		node_id: "n2", agent_name: "second", status: "success", summary: "Done 2", detail: "",
+	}, "not_required", new Date().toISOString()));
+	const t1 = Date.now();
+	const pendingDelivStatus = await f.service.waitForStatus(pendingDelivRun.task_id, 10_000, f.cwd);
+	assert.ok(Date.now() - t1 < 500, "pending delivery on live agent must not hold waitForStatus for wait_ms");
+	assert.equal(pendingDelivStatus.timed_out, false);
+	assert.deepEqual(pendingDelivStatus.pending, []);
+	assert.match(pendingDelivStatus.cleanup_wait_reason ?? "", /delivery \(pending\) to settle/);
+
+	// 4. Cleanup-settle hold with unparseable completed_at is capped at cleanup_settle_ms + slack (never full wait_ms).
+	const badTsRun = await f.service.generate({
+		topology: "graph",
+		task: "Capped settle hold",
+		project_cwd: f.cwd,
+		cleanup: "on_success",
+		cleanup_settle_ms: 40,
+		request_id: "settle-wait-bad-ts",
+		agents: [{ node_id: "only", persona: "first", sub_task: "Work" }],
+	}, { provider: "provider", id: "model" });
+	const badTsCfg = readJson<WorkerConfig>(join(badTsRun.session_dir, "a1-only.config.json"));
+	atomicJson(resultPath(badTsCfg.session_dir, badTsCfg.instance_id), {
+		...completionRecord(badTsCfg, { node_id: "only", agent_name: "first", status: "success", summary: "Done", detail: "" }, "not_required", "invalid-timestamp"),
+		completed_at: "not-a-date",
+	});
+	const t2 = Date.now();
+	const cappedStatus = await f.service.waitForStatus(badTsRun.task_id, 10_000, f.cwd);
+	assert.ok(Date.now() - t2 < 1000, "cleanup-settle hold must be capped at cleanup_settle_ms + slack");
+	assert.equal(cappedStatus.timed_out, false);
+	assert.equal(cappedStatus.manifest.status, "applied");
+	assert.match(cappedStatus.cleanup_wait_reason ?? "", /cleanup_settle_ms/);
 });

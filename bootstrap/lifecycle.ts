@@ -1,7 +1,7 @@
 /** Launch orchestration; Host operations go through the Host seam (host.ts). */
 import { attemptClaimedOrStarted, attemptKey, attemptNumber, blockedReviewForwardEdge, finalizeMemberAfterDecision, finalizeReview, finalizedReviewRejection, finishReviewFinalizations, readFinalization, readLoopTransition, revisionCapacity, revisionExhaustionReason, revisionReserved, finalizePath, reviewLoopFor, reviewRoutes, reviewVerdict, settleReviewFailure, type ReviewLoop, type ReviewPlan } from "./review-loop.ts";
 import { DatabaseSync } from "node:sqlite";
-import { accessSync, closeSync, constants, existsSync, fsyncSync, openSync, lstatSync, mkdirSync, readdirSync, realpathSync, rmSync, statSync } from "node:fs";
+import { accessSync, closeSync, constants, existsSync, fsyncSync, openSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
 import { createConnection } from "node:net";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { homedir } from "node:os";
@@ -168,8 +168,10 @@ interface ServiceOptions {
 }
 export const MAX_WAIT_MS = 1_800_000;
 export const STAGED_PLAN_TTL_MS = 3_600_000;
+export const STAGED_PLAN_MAX_CLOCK_SKEW_MS = 5 * 60_000;
 export const STAGED_PLAN_MAX_BYTES = 512 * 1024;
 export const STAGED_PLAN_VERSION = 1;
+const CLEANUP_SETTLE_HOLD_SLACK_MS = 250;
 
 export interface StagedPlanRecord {
 	version: 1;
@@ -177,7 +179,7 @@ export interface StagedPlanRecord {
 	created_at: string;
 	expires_at: string;
 	fingerprint: string;
-	prereq_digest?: string;
+	prereq_digest: string;
 	request: GenerateRequest;
 }
 /** One agent's observable state, derived from durable files only (never from Herdr idle status). */
@@ -1475,6 +1477,9 @@ export class BootstrapService {
 				kind: node.kind ?? "agent",
 				persona: def.name,
 				persona_file: def.file,
+				persona_content_sha256: node.kind !== "command" && def.file
+					? createHash("sha256").update(readFileSync(def.file)).digest("hex")
+					: null,
 				model: resolvedModel.model,
 				thinking: resolvedModel.thinking ?? null,
 				tools: def.tools,
@@ -1486,6 +1491,14 @@ export class BootstrapService {
 			})),
 		};
 		return createHash("sha256").update(canonicalJson(summary)).digest("hex");
+	}
+
+	private isValidStagedWindow(createdMs: number, expiresMs: number, now: number): boolean {
+		return Number.isFinite(createdMs)
+			&& Number.isFinite(expiresMs)
+			&& createdMs <= now + STAGED_PLAN_MAX_CLOCK_SKEW_MS
+			&& expiresMs > createdMs
+			&& (expiresMs - createdMs) <= STAGED_PLAN_TTL_MS;
 	}
 
 	private pruneExpiredStagedPlans(excludePlanId?: string): void {
@@ -1508,18 +1521,26 @@ export class BootstrapService {
 		const now = this.now();
 		for (const entry of entries) {
 			if (entry.isSymbolicLink() || !entry.isFile()) continue;
+			const candidate = join(dir, entry.name);
+			if (dirname(candidate) !== dir) continue;
+			if (entry.name.endsWith(".tmp")) {
+				try {
+					const st = lstatSync(candidate);
+					if (st.isFile() && !st.isSymbolicLink() && now - st.mtimeMs >= STAGED_PLAN_TTL_MS) {
+						rmSync(candidate, { force: true });
+					}
+				} catch { /* Concurrent pruner removed it or entry is unreadable; ignore. */ }
+				continue;
+			}
 			if (!entry.name.endsWith(".json")) continue;
 			const id = entry.name.slice(0, -".json".length);
 			if (excludePlanId && id === excludePlanId) continue;
 			if (!SIMPLE_ID_PATTERN.test(id) || id.includes("..")) continue;
-			const candidate = join(dir, entry.name);
-			if (dirname(candidate) !== dir) continue;
 			try {
 				const raw = readStartupJson<unknown>(candidate, `staged plan ${id}`, STAGED_PLAN_MAX_BYTES);
 				const createdMs = isRecord(raw) && typeof raw.created_at === "string" ? Date.parse(raw.created_at) : NaN;
 				const expiresMs = isRecord(raw) && typeof raw.expires_at === "string" ? Date.parse(raw.expires_at) : NaN;
-				const validWindow = Number.isFinite(createdMs) && Number.isFinite(expiresMs) && expiresMs > createdMs && (expiresMs - createdMs) <= STAGED_PLAN_TTL_MS;
-				if (!validWindow || now >= expiresMs) {
+				if (!this.isValidStagedWindow(createdMs, expiresMs, now) || now >= expiresMs) {
 					rmSync(candidate, { force: true });
 				}
 			} catch {
@@ -1551,18 +1572,19 @@ export class BootstrapService {
 		if (typeof raw.fingerprint !== "string" || !/^[0-9a-f]{64}$/.test(raw.fingerprint)) {
 			throw new Error(`Corrupt staged plan "${id}": invalid fingerprint. Re-run bootstrap_generate with dry_run: true.`);
 		}
-		if (raw.prereq_digest !== undefined && (typeof raw.prereq_digest !== "string" || !/^[0-9a-f]{64}$/.test(raw.prereq_digest))) {
-			throw new Error(`Corrupt staged plan "${id}": invalid prerequisite digest. Re-run bootstrap_generate with dry_run: true.`);
+		if (typeof raw.prereq_digest !== "string" || !/^[0-9a-f]{64}$/.test(raw.prereq_digest)) {
+			throw new Error(`Corrupt staged plan "${id}": missing or invalid prerequisite digest. Re-run bootstrap_generate with dry_run: true.`);
 		}
 		if (typeof raw.created_at !== "string" || typeof raw.expires_at !== "string") {
 			throw new Error(`Corrupt staged plan "${id}": missing timestamps. Re-run bootstrap_generate with dry_run: true.`);
 		}
 		const createdMs = Date.parse(raw.created_at);
 		const expiresMs = Date.parse(raw.expires_at);
-		if (!Number.isFinite(createdMs) || !Number.isFinite(expiresMs) || expiresMs <= createdMs || (expiresMs - createdMs) > STAGED_PLAN_TTL_MS) {
+		const now = this.now();
+		if (!this.isValidStagedWindow(createdMs, expiresMs, now)) {
 			throw new Error(`Corrupt staged plan "${id}": invalid TTL window. Re-run bootstrap_generate with dry_run: true.`);
 		}
-		if (this.now() >= expiresMs) {
+		if (now >= expiresMs) {
 			try { rmSync(file, { force: true }); } catch { /* ignore concurrent cleanup */ }
 			throw new Error(`Staged plan "${id}" has expired; re-run bootstrap_generate with dry_run: true.`);
 		}
@@ -1617,20 +1639,16 @@ export class BootstrapService {
 		this.stagedPlanPath(planId);
 		this.pruneExpiredStagedPlans(planId);
 		const staged = this.readStagedPlan(planId);
-		if (requestId !== undefined) {
-			requiredString(requestId, "request_id");
-			this.assertNotFactoryRequestId(requestId);
-		}
-		const prepared = this.prepare(staged.request, model, false, "defer");
-		this.validateFirstAttempts(prepared);
-		const liveFingerprint = this.preparedFingerprint(staged.request, model, prepared);
-		if (liveFingerprint !== staged.fingerprint) {
-			throw new Error(`Staged plan "${staged.plan_id}" drifted since dry_run (plan fingerprint changed); re-run bootstrap_generate with dry_run: true.`);
-		}
-		if (staged.prereq_digest !== undefined && this.stagedPrereqDigest(prepared) !== staged.prereq_digest) {
-			throw new Error(`Staged plan "${staged.plan_id}" drifted since dry_run (resolved persona, model, or prerequisite configuration changed); re-run bootstrap_generate with dry_run: true.`);
-		}
-		return this.generate({ ...staged.request, request_id: requestId }, model, signal, update);
+		const effectiveRequestId = requestId ?? `staged:${staged.plan_id}`;
+		requiredString(effectiveRequestId, "request_id");
+		this.assertNotFactoryRequestId(effectiveRequestId);
+		return this.generateInternal(
+			{ ...staged.request, request_id: effectiveRequestId },
+			model,
+			signal,
+			update,
+			{ plan_id: staged.plan_id, fingerprint: staged.fingerprint, prereq_digest: staged.prereq_digest },
+		);
 	}
 
 	/** Resolve a version for publication, without generating run identities, writing state or contacting Herdr. */
@@ -1995,6 +2013,16 @@ export class BootstrapService {
 	}
 
 	async generate(request: GenerateRequest, model?: { provider: string; id: string }, signal?: AbortSignal, update?: (manifest: BootstrapManifest) => void): Promise<BootstrapManifest> {
+		return this.generateInternal(request, model, signal, update);
+	}
+
+	private async generateInternal(
+		request: GenerateRequest,
+		model?: { provider: string; id: string },
+		signal?: AbortSignal,
+		update?: (manifest: BootstrapManifest) => void,
+		expectedStaged?: { plan_id: string; fingerprint: string; prereq_digest: string },
+	): Promise<BootstrapManifest> {
 		checkAbort(signal);
 		if (request.request_id !== undefined) {
 			requiredString(request.request_id, "request_id");
@@ -2015,6 +2043,14 @@ export class BootstrapService {
 		};
 		this.validateFirstAttempts(prepared);
 		const fingerprint = this.preparedFingerprint(request, model, prepared);
+		if (expectedStaged) {
+			if (fingerprint !== expectedStaged.fingerprint) {
+				throw new Error(`Staged plan "${expectedStaged.plan_id}" drifted since dry_run (plan fingerprint changed); re-run bootstrap_generate with dry_run: true.`);
+			}
+			if (this.stagedPrereqDigest(prepared) !== expectedStaged.prereq_digest) {
+				throw new Error(`Staged plan "${expectedStaged.plan_id}" drifted since dry_run (resolved persona, model, or prerequisite configuration changed); re-run bootstrap_generate with dry_run: true.`);
+			}
+		}
 		const isGraph = request.topology === "graph";
 		// A reservation predating canonical fingerprints has neither a thinking level nor allowed skills.
 		const legacyFingerprint = cleanup === "manual" && cleanupSettleMs === DEFAULT_CLEANUP_SETTLE_MS && !reviewPlan && !isGraph && allowedSkills === undefined && thinking.every(level => level === null) ? this.oldestFingerprint(request, cwd, nodes, model) : undefined;
@@ -3981,6 +4017,8 @@ export class BootstrapService {
 		checkAbort(signal);
 		const deadline = this.now() + waitMs;
 		const wallDeadline = Date.now() + waitMs;
+		let settleHoldDeadline: number | undefined;
+		let settleHoldWallDeadline: number | undefined;
 		for (;;) {
 			const managed = this.isFactoryManagedRun(taskId, cwd);
 			let status = managed ? this.status(taskId, cwd) : await this.statusWithCleanup(taskId, cwd, undefined, signal);
@@ -4003,9 +4041,25 @@ export class BootstrapService {
 				&& status.manifest.cleanup_policy?.mode === "on_success"
 				? this.evaluateAutomaticCleanup(status)
 				: undefined;
-			const waitingForAutoCleanup = Boolean(autoCleanupEval && !autoCleanupEval.ready && autoCleanupEval.transientWait && waitMs > 0);
+			const now = this.now();
+			const wallNow = Date.now();
+			let waitingForAutoCleanup = Boolean(autoCleanupEval && !autoCleanupEval.ready && autoCleanupEval.transientWait && waitMs > 0);
+			if (waitingForAutoCleanup && autoCleanupEval?.settleRemainingMs !== undefined) {
+				if (settleHoldDeadline === undefined) {
+					settleHoldDeadline = now + autoCleanupEval.settleRemainingMs + CLEANUP_SETTLE_HOLD_SLACK_MS;
+					settleHoldWallDeadline = wallNow + autoCleanupEval.settleRemainingMs + CLEANUP_SETTLE_HOLD_SLACK_MS;
+				}
+				if (
+					(settleHoldDeadline < deadline && now >= settleHoldDeadline)
+					|| (settleHoldWallDeadline !== undefined && settleHoldWallDeadline < wallDeadline && wallNow >= settleHoldWallDeadline)
+				) {
+					waitingForAutoCleanup = false;
+				}
+			}
 			const settled = baseSettled && !waitingForAutoCleanup;
-			const remaining = Math.min(deadline - this.now(), wallDeadline - Date.now());
+			const effectiveDeadline = waitingForAutoCleanup && settleHoldDeadline !== undefined ? Math.min(deadline, settleHoldDeadline) : deadline;
+			const effectiveWallDeadline = waitingForAutoCleanup && settleHoldWallDeadline !== undefined ? Math.min(wallDeadline, settleHoldWallDeadline) : wallDeadline;
+			const remaining = Math.min(effectiveDeadline - now, effectiveWallDeadline - wallNow);
 			if (settled || remaining <= 0) return { ...status, timed_out: !settled };
 			const pollInterval = this.options.statusPollMs ?? 1000;
 			const sleepMs = autoCleanupEval?.settleRemainingMs !== undefined
@@ -4029,6 +4083,64 @@ export class BootstrapService {
 		} catch (error) {
 			return { error: `Unusable upstream-index.json: ${errorMessage(error)}` };
 		}
+	}
+
+	async autoReport(taskId: string, cwd?: string, signal?: AbortSignal): Promise<{ report_json: string; already_existed: boolean; results: ReportEntry[]; node_counts?: NodeAttemptCount[]; node_counts_error?: string; learned_constraints?: LearnedConstraintsSummary } | undefined> {
+		this.assertDirectRunMutationAllowed(taskId, "bootstrap_report", cwd);
+		return withRunLock(join(this.store.indexRoot, taskId), async () => {
+			this.reconcile(this.store.load(taskId, cwd, true), true);
+			const status = this.status(taskId, cwd);
+			if (
+				status.manifest.session_dir_removed
+				|| !status.outcome.terminal
+				|| status.outcome.state === "needs_attention"
+				|| status.pending.length > 0
+				|| status.delivery_errors.length > 0
+				|| status.worker_errors.length > 0
+				|| status.manifest.status === "error"
+				|| (status.manifest.cleanup_errors?.length ?? 0) > 0
+			) {
+				return undefined;
+			}
+			const nodeCounts = this.readNodeAttemptCounts(status.manifest);
+			const learnedConstraints = status.manifest.learned_constraints
+				? { digest: status.manifest.learned_constraints.digest, used_ids: [...status.manifest.learned_constraints.used_ids] }
+				: undefined;
+			const jsonPath = join(status.manifest.session_dir, "report.json");
+			if (pathEntryExists(jsonPath)) {
+				const raw = readRegularJsonNoSymlink<unknown>(jsonPath, "report.json");
+				let existingResults: ReportEntry[];
+				let existingNotice: string | undefined;
+				if (Array.isArray(raw)) {
+					existingResults = raw as ReportEntry[];
+				} else if (isRecord(raw) && Array.isArray(raw.results)) {
+					existingResults = raw.results as ReportEntry[];
+					existingNotice = typeof raw.node_counts_error === "string" ? raw.node_counts_error : undefined;
+				} else {
+					throw new Error(`Existing report.json is malformed: ${jsonPath}`);
+				}
+				const notice = existingNotice ? { node_counts_error: existingNotice } : nodeCounts.error ? { node_counts_error: nodeCounts.error } : {};
+				return {
+					report_json: jsonPath,
+					already_existed: true,
+					results: existingResults,
+					...(nodeCounts.counts ? { node_counts: nodeCounts.counts } : {}),
+					...notice,
+					...(learnedConstraints ? { learned_constraints: learnedConstraints } : {}),
+				};
+			}
+			const collected = this.assembleReportEntries(status, undefined);
+			const notice = nodeCounts.error ? { node_counts_error: nodeCounts.error } : {};
+			atomicJson(jsonPath, nodeCounts.error ? { results: collected, ...notice } : collected);
+			return {
+				report_json: jsonPath,
+				already_existed: false,
+				results: collected,
+				...(nodeCounts.counts ? { node_counts: nodeCounts.counts } : {}),
+				...notice,
+				...(learnedConstraints ? { learned_constraints: learnedConstraints } : {}),
+			};
+		}, undefined, signal);
 	}
 
 	async report(taskId: string, results: Array<Omit<BootstrapResult, "agent_name"> & { agent_name?: string }> | undefined, markdown: boolean, render: (results: ReportEntry[], nodeCounts?: NodeAttemptCount[], nodeCountsError?: string, learnedConstraints?: LearnedConstraintsSummary) => string, cwd?: string, signal?: AbortSignal): Promise<{ report_json: string; report_md?: string; results: ReportEntry[]; node_counts?: NodeAttemptCount[]; node_counts_error?: string; learned_constraints?: LearnedConstraintsSummary }> {
@@ -4273,14 +4385,14 @@ export class BootstrapService {
 		completion: WorkerCompletion,
 		routes: Array<{ instance: string; attempt: number }>,
 		exited: boolean,
-	): { settled: boolean; waitReason?: string; transient?: boolean } {
+	): { settled: boolean; waitReason?: string } {
 		const delivery = completion.delivery as string;
 		if (routes.length === 0) {
 			if (delivery === "not_required" || delivery === "sent") return { settled: true };
 			if (delivery === "pending") {
 				return exited
 					? { settled: true }
-					: { settled: false, waitReason: `Automatic cleanup has not run yet: waiting for ${agent.node_id} delivery to settle while its agent is still live.`, transient: true };
+					: { settled: false, waitReason: `Automatic cleanup has not run yet: waiting for ${agent.node_id} delivery to settle while its agent is still live.` };
 			}
 		}
 		if (routes.length === 0 || (delivery !== "pending" && delivery !== "sent" && delivery !== "not_required" && delivery !== "failed")) {
@@ -4294,7 +4406,6 @@ export class BootstrapService {
 			return {
 				settled: false,
 				waitReason: `Automatic cleanup has not run yet: waiting for ${agent.node_id} delivery (${delivery}) to settle while its agent is still live.`,
-				transient: true,
 			};
 		}
 
@@ -4434,7 +4545,7 @@ export class BootstrapService {
 				if (loop?.reviewer === entry.instance_id && reviewVerdict(loop, completion.result) !== "approve") return { ready: false };
 
 				const delivery = this.completionDeliverySettled(session_dir, manifest, agent, completion, routes, exited);
-				if (!delivery.settled) return { ready: false, waitReason: delivery.waitReason, ...(delivery.transient ? { transientWait: true } : {}) };
+				if (!delivery.settled) return { ready: false, waitReason: delivery.waitReason };
 
 				if (!exited && (!Number.isFinite(completedAt) || now - completedAt < settleMs)) {
 					settleWindowPending = true;
