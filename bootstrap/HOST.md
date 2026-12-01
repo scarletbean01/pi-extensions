@@ -20,6 +20,19 @@ This Host contract applies to Bootstrap run nodes. Subagents launched by
 interface (see [Personas](README.md#personas) in the Bootstrap README for how
 subagents resolve and continue personas).
 
+## Dispatcher tools and activation
+
+Tool exposure is independent of Host backend selection and terminal state. All eight dispatcher Bootstrap/factory tools stay registered, but only `bootstrap_generate` starts active in a session without a non-deleted factory or a current-cwd open/uncleaned run. Tool and parameter descriptions are concise contracts; detailed operation semantics remain here and in [README.md](README.md#dispatcher-tool-activation).
+
+Activation only adds tools for the remainder of the session, preserving other extensions' loadouts:
+
+- Session startup discovers non-deleted factories read-only and activates `factory_inspect`; `/factory` also activates it. No discovery resumes management or creates a factory store.
+- A current-cwd open/uncleaned run at startup, a non-dry `bootstrap_generate` launch, `/boot`, or `/bootgraph` activates status, report, cancel, and cleanup tools. Dry-run planning alone does not.
+- Status observing delivery/handoff errors activates `bootstrap_recover`, without redelivering anything.
+- Factory inspection, status, or `/factory` observing a finished factory run with verified revision or human-response evidence activates `factory_propose_constraint`. Proposal admission still revalidates provenance; activation never grants authority or writes a learned constraint.
+
+Resource closure does not deactivate tools mid-session. New sessions and `/reload` reevaluate durable workspace/factory state. This changes only which schemas the dispatcher model sees, not ownership checks, handoff authority, cancellation, resource closure, or backend selection. `/bootgraph clear` clears widgets, not active tools.
+
 ## Operations
 
 Each operation shows the command sequence and the meaning Bootstrap assigns to

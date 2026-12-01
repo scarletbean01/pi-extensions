@@ -1,4 +1,5 @@
 import test from "node:test";
+import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
@@ -13,8 +14,23 @@ import { BootstrapService } from "./lifecycle.ts";
 import { createManagerAuthority, defaultFactoryStorePath, factoryOperations } from "../factory/operations.ts";
 import { notification, workerFromConfig } from "./test-support/chain-fixture.ts";
 
-// Pi supplies TypeBox at runtime; the tool layer only needs its schema constructors here (the runtime suite loads the real package).
-const typeboxUrl = `data:text/javascript,${encodeURIComponent('export const Type = new Proxy({}, {get: (_, name) => (...args) => ({kind: name, args})});')}`;
+// JSON Schema constructors for the TypeBox subset used by the dispatcher.
+// Keep Optional metadata non-serializable, as TypeBox does; budgets measure provider-facing JSON, not a constructor AST.
+const typeboxUrl = `data:text/javascript,${encodeURIComponent(`
+const optional = Symbol("optional");
+export const Type = {
+  String: (o = {}) => ({type: "string", ...o}), Number: (o = {}) => ({type: "number", ...o}),
+  Integer: (o = {}) => ({type: "integer", ...o}), Boolean: (o = {}) => ({type: "boolean", ...o}),
+  Any: (o = {}) => o, Literal: value => ({const: value, type: typeof value}),
+  Optional: schema => ({...schema, [optional]: true}),
+  Union: (anyOf, o = {}) => ({anyOf, ...o}),
+  Array: (items, o = {}) => ({type: "array", items, ...o}),
+  Record: (_key, value, o = {}) => ({type: "object", patternProperties: {"^.*$": value}, ...o}),
+  Object: (properties, o = {}) => {
+    const required = Object.keys(properties).filter(key => !properties[key][optional]);
+    return {type: "object", properties, ...(required.length ? {required} : {}), ...o};
+  },
+};`)}`;
 registerHooks({ resolve(specifier, context, next) {
 	return specifier === "@sinclair/typebox" ? { url: typeboxUrl, shortCircuit: true } : next(specifier, context);
 } });
@@ -49,7 +65,8 @@ function loaded(t: test.TestContext, model = "", exec?: (command: string, args: 
 	const commands = new Map<string, any>();
 	const hooks = new Map<string, Function>();
 	const flags = new Set<string>();
-	registerBootstrap({ sendMessage: (message: { content: string }) => followUps.push(message.content), registerTool: (tool: any) => tools.set(tool.name, tool), registerCommand: (name: string, command: any) => commands.set(name, command), on: (name: string, handler: Function) => hooks.set(name, handler), registerFlag: (name: string) => flags.add(name), getFlag: (name: string) => flags.has(name) && process.argv.includes(`--${name}`) ? "/worker-config" : undefined, exec: async (command: string, args: string[]) => {
+	let activeTools = ["read", "other_active"];
+	registerBootstrap({ getActiveTools: () => [...activeTools], setActiveTools: (names: string[]) => { activeTools = [...names]; }, sendMessage: (message: { content: string }) => followUps.push(message.content), registerTool: (tool: any) => { tools.set(tool.name, tool); if (tool.defaultActive !== false) activeTools.push(tool.name); }, registerCommand: (name: string, command: any) => commands.set(name, command), on: (name: string, handler: Function) => hooks.set(name, handler), registerFlag: (name: string) => flags.add(name), getFlag: (name: string) => flags.has(name) && process.argv.includes(`--${name}`) ? "/worker-config" : undefined, exec: async (command: string, args: string[]) => {
 		execCalls.push(command);
 		return exec?.(command, args) ?? { stdout: "", stderr: "", code: 0 };
 	} } as any);
@@ -68,8 +85,46 @@ function loaded(t: test.TestContext, model = "", exec?: (command: string, args: 
 			},
 		},
 	};
-	return { root, cwd, home, agentDir, stateDir: join(root, "state"), exec, ctx, tools, commands, hooks, widgets, notifications, followUps, execCalls, get redraws() { return redraws; }, call: (name: string, params: unknown) => tools.get(name).execute("call-1", params, undefined, undefined, ctx) };
+	return { get activeTools() { return [...activeTools]; }, setActiveTools: (names: string[]) => { activeTools = [...names]; }, root, cwd, home, agentDir, stateDir: join(root, "state"), exec, ctx, tools, commands, hooks, widgets, notifications, followUps, execCalls, get redraws() { return redraws; }, call: (name: string, params: unknown) => tools.get(name).execute("call-1", params, undefined, undefined, ctx) };
 }
+
+test("dispatcher schemas stay within a reduced serialized budget", t => {
+	const f = loaded(t);
+	const schemas = [...f.tools.values()].map(({ name, description, parameters }) => ({ name, description, parameters }));
+	const characters = JSON.stringify(schemas).length;
+	t.diagnostic(`Eight dispatcher schemas: ${characters} serialized characters`);
+	const validation = JSON.stringify(schemas.map(({ name, parameters }) => ({ name, parameters })), (key, value) => key === "description" ? undefined : value);
+	// Captured from e6e59f8 with the same JSON Schema constructors: only descriptions may change.
+	assert.equal(createHash("sha256").update(validation).digest("hex"), "2ab6bd38c999fb53b8c8990dea7989e2e7d9d92bf7e9c368eb6187304be07b19");
+	// Before trimming: 35,215 characters with these same JSON Schema constructors.
+	assert.ok(characters < 25000, `schema budget exceeded: ${characters}`);
+	assert.equal(schemas.length, 8);
+});
+
+test("dispatcher starts lean and commands activate management tools once without touching unrelated tools", async t => {
+	const f = loaded(t);
+	await f.hooks.get("session_start")!({}, f.ctx);
+	assert.deepEqual(f.activeTools, ["read", "other_active", "bootstrap_generate"]);
+	await reviewPlan(f);
+	assert.deepEqual(f.activeTools, ["read", "other_active", "bootstrap_generate"], "dry run stays lean");
+	await f.commands.get("boot").handler("", f.ctx);
+	for (const name of ["bootstrap_status", "bootstrap_report", "bootstrap_cancel", "bootstrap_cleanup"]) assert.ok(f.activeTools.includes(name), name);
+	assert.ok(!f.activeTools.includes("bootstrap_recover"));
+	assert.ok(!f.activeTools.includes("factory_inspect"));
+	await f.commands.get("factory").handler("list", f.ctx);
+	assert.ok(f.activeTools.includes("factory_inspect"));
+	const activated = f.activeTools;
+	await f.commands.get("bootgraph").handler("clear", f.ctx);
+	assert.deepEqual(f.activeTools, activated);
+	assert.ok(f.activeTools.includes("other_active"));
+	assert.ok(!f.activeTools.includes("other_inactive"));
+	// A different extension changes its own loadout between Bootstrap triggers.
+	f.setActiveTools([...f.activeTools.filter(name => name !== "other_active"), "other_inactive"]);
+	const switched = f.activeTools;
+	await f.commands.get("boot").handler("", f.ctx);
+	await f.commands.get("factory").handler("list", f.ctx);
+	assert.deepEqual(f.activeTools, switched, "activation preserves the latest unrelated loadout, not a startup snapshot");
+});
 
 const text = (result: any) => result.content.map((part: any) => part.text).join("\n");
 
@@ -134,6 +189,7 @@ test("bootstrap_status names the persona and unknown skill after a failed launch
 	assert.equal(status.details.agents[0].error, undefined);
 	assert.equal(existsSync(join(run.details.session_dir, "release.json")), false);
 	assert.equal(existsSync(join(run.details.session_dir, "abort.json")), true);
+	assert.ok(f.activeTools.includes("bootstrap_status"), "launch activates run management, even on readiness failure");
 	const recovery = await f.call("bootstrap_recover", { task_id: run.details.task_id, action: "retry_delivery", agent: "audit" });
 	assert.equal(recovery.details.status, "not_retried");
 	assert.ok(recovery.details.refused.includes(failure));

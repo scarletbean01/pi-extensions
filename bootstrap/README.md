@@ -173,6 +173,20 @@ Each agent process gets a Coms hop limit of `max(5, total attempt budget + 2)`. 
 
 Coms still assigns a numbered name when a requested name is already in use. A bootstrap worker checks its registered Coms name before acknowledging readiness; if Coms renamed it, launch fails immediately with an error naming the planned and assigned names.
 
+## Dispatcher tool activation
+
+Dispatcher tool descriptions are concise contracts; the reference behavior remains in this guide and [HOST.md](HOST.md). All eight tools remain registered with unchanged parameter validation. They are **activate-once** within each dispatcher session:
+
+- `bootstrap_generate` is the only initially active Bootstrap/factory tool when no non-deleted software factory and no open or uncleaned run for the session's current working directory exists. A dry run does not activate run-management tools.
+- At session start, any non-deleted published software factory activates `factory_inspect`; `/factory` activates it even with an empty store. Discovery is read-only and does not create a store or resume management.
+- An open or uncleaned run for the current working directory, a non-dry `bootstrap_generate` launch (including a failed launch), `/boot`, or `/bootgraph` activates `bootstrap_status`, `bootstrap_report`, `bootstrap_cancel`, and `bootstrap_cleanup`.
+- `bootstrap_status` observing a delivery or handoff error activates `bootstrap_recover`. Healthy status reads do not pay for its schema.
+- `factory_inspect`, `bootstrap_status`, and `/factory` observing a finished factory run eligible for a constraint proposal activate `factory_propose_constraint`. Eligibility uses the same durable revision/human-response evidence checks as proposal admission; first-pass and unfinished runs do not qualify. Activation grants no manager authority and never applies a constraint.
+
+Once activated, these tools stay active until the session ends, even after runs are cleaned or factories deleted. Bootstrap only adds its tools to the current active set; other extensions' active/inactive tools are untouched. A new session or `/reload` starts a fresh evaluation from durable state (old cleaned runs and deleted factories do not activate tools). This avoids tool-list/cache churn during a run. `/boot`, `/bootgraph`, and `/factory` remain available regardless of which tool schemas are active.
+
+The deterministic dispatcher schema budget measures serialized names, descriptions, and JSON parameter schemas: **35,215 characters before trimming → 24,041 after** (31.7% smaller; regression ceiling **25,000**), with all fields and validation constraints retained. It is a character budget, not a measured model-token or cost benchmark.
+
 ## Workflow
 
 0. `bootstrap_generate` with `dry_run: true`: validate and show the fully resolved plan (persona file and source, model, thinking level, tools, extensions, allowed skills, edges, joins, loop bodies, resolved limits and sources, cleanup policy, whole-loop ownership warnings, and a static box-drawing graph preview) without creating Host terminals or files.
