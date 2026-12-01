@@ -4,8 +4,8 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import { defaultFactoryStorePath } from "../factory/operations.ts";
-import { handoffClaimPath } from "./handoff.ts";
-import { atomicJson, completionRecord, resultPath } from "./session-store.ts";
+import { handoffClaimPath, handoffOfferPath, handoffRecoveryPath, handoffRejectionsPath } from "./handoff.ts";
+import { atomicJson, completionRecord, resultPath, STARTUP_EVIDENCE_MAX_BYTES } from "./session-store.ts";
 const { default: registerBootstrap } = await import("../bootstrap.ts");
 
 function dispatcherFixture(t: test.TestContext) {
@@ -265,17 +265,158 @@ test("status activates recovery only after observing delivery or handoff errors"
 	assert.deepEqual(d.active, tools, "later observations never deactivate tools");
 });
 
-test("handoff evidence errors activate recovery even without a recorded delivery failure", async t => {
+test("handoff evidence errors activate recovery via bootstrap_status without startup walking handoff evidence", async t => {
 	const f = dispatcherFixture(t);
 	const manifest = await f.service.generate({ topology: "chain", task: "Inspect", project_cwd: f.cwd,
 		agents: [{ persona: "builder", sub_task: "Inspect" }, { persona: "reviewer", sub_task: "Review" }] }, { provider: "provider", id: "model" });
 	atomicJson(handoffClaimPath(manifest.session_dir, manifest.pane_manifest[1].instance_id), { version: 999 });
 	const d = f.load(f.cwd, ["read", "other_active", "bootstrap_recover"]); await d.start();
-	assert.ok(d.active.includes("bootstrap_recover"), "session start retains recovery when durable handoff evidence is broken");
+	assert.ok(!d.active.includes("bootstrap_recover"), "startup reconciles without walking handoff evidence");
+	for (const tool of ["bootstrap_status", "bootstrap_report", "bootstrap_cancel", "bootstrap_cleanup"]) assert.ok(d.active.includes(tool), tool);
 	const status = await d.call("bootstrap_status", { task_id: manifest.task_id });
 	assert.equal(status.isError, undefined, JSON.stringify(status));
 	assert.ok(status.details.agents.some((a: any) => a.handoff?.problems.length));
 	assert.ok(d.active.includes("bootstrap_recover"));
+});
+
+test("startup skips FIFOs at progress, indexed local manifest, handoff, and lock paths and reconciles promptly", async t => {
+	const f = dispatcherFixture(t);
+	const manifest = await f.service.generate({ topology: "chain", task: "FIFOs on deeper evidence", project_cwd: f.cwd,
+		agents: [{ persona: "builder", sub_task: "Inspect" }, { persona: "reviewer", sub_task: "Review" }] }, { provider: "provider", id: "model" });
+	const [src, dst] = manifest.pane_manifest;
+	const localManifest = join(manifest.session_dir, "manifest.json");
+	unlinkSync(localManifest);
+	const fifos = [...new Set([
+		join(manifest.session_dir, `${src.instance_id}.progress.json`),
+		localManifest,
+		handoffOfferPath(manifest.session_dir, dst.instance_id),
+		handoffClaimPath(manifest.session_dir, dst.instance_id),
+		handoffRecoveryPath(manifest.session_dir, dst.instance_id),
+		handoffRejectionsPath(manifest.session_dir, dst.instance_id),
+		join(f.stateDir, `${manifest.task_id}.lock`),
+	])];
+	execFileSync("mkfifo", fifos, { timeout: 5_000 });
+	try {
+		const probe = spawnSync(process.execPath, ["--experimental-strip-types", "--input-type=module", "-e", `
+			import ${JSON.stringify(new URL("./test-support/chain-fixture.ts", import.meta.url).href)};
+			import assert from "node:assert/strict";
+			const { default: registerBootstrap } = await import(${JSON.stringify(new URL("../bootstrap.ts", import.meta.url).href)});
+			const ctx = { cwd: process.argv[1], hasUI: false, ui: { notify() {}, setTheme: () => ({ success: true }) } };
+			let active = ["read", "bootstrap_recover"];
+			const hooks = new Map();
+			registerBootstrap({
+				getActiveTools: () => [...active], setActiveTools: names => { active = names; },
+				registerTool: tool => { if (tool.defaultActive !== false) active.push(tool.name); }, registerCommand() {},
+				on: (name, hook) => hooks.set(name, hook),
+				exec: async () => { throw new Error("Unexpected Host operation during startup"); },
+			});
+			await hooks.get("session_start")({}, ctx);
+			await hooks.get("resources_discover")({ cwd: ctx.cwd, reason: "startup" }, ctx);
+			await hooks.get("session_shutdown")({}, ctx);
+			assert.deepEqual(active, ["read", "bootstrap_generate", "bootstrap_status", "bootstrap_report", "bootstrap_cancel", "bootstrap_cleanup"]);
+		`, f.cwd], { encoding: "utf8", timeout: 5_000, killSignal: "SIGKILL" });
+		assert.ifError(probe.error);
+		assert.equal(probe.status, 0, probe.stderr);
+	} finally {
+		for (const fifo of fifos) {
+			try { unlinkSync(fifo); } catch { /* already cleaned */ }
+		}
+	}
+});
+
+test("startup rejects oversized regular index and local manifests while reconciling valid runs", async t => {
+	const f = dispatcherFixture(t);
+	const good = await f.service.generate({ topology: "team", task: "Good run", project_cwd: f.cwd,
+		agents: [{ persona: "builder", sub_task: "Inspect" }] }, { provider: "provider", id: "model" });
+	const rawGood = JSON.parse(readFileSync(join(f.stateDir, `${good.task_id}.json`), "utf8"));
+	const oversizedPadding = "x".repeat(STARTUP_EVIDENCE_MAX_BYTES + 1024);
+
+	const bigIndexPath = join(f.stateDir, "oversized-index.json");
+	writeFileSync(bigIndexPath, JSON.stringify({ ...rawGood, task_id: "oversized-index", task: oversizedPadding }));
+
+	const bigLocalDir = join(f.cwd, ".pi", "agent-sessions", "oversized-local");
+	mkdirSync(bigLocalDir, { recursive: true });
+	writeFileSync(join(bigLocalDir, "manifest.json"), JSON.stringify({
+		...rawGood, task_id: "oversized-local", session_dir: bigLocalDir, task: oversizedPadding,
+	}));
+
+	const withGood = f.load(f.cwd, ["read", "other_active"]);
+	await withGood.start();
+	for (const tool of ["bootstrap_status", "bootstrap_report", "bootstrap_cancel", "bootstrap_cleanup"]) assert.ok(withGood.active.includes(tool), tool);
+
+	unlinkSync(join(f.stateDir, `${good.task_id}.json`));
+	unlinkSync(join(good.session_dir, "manifest.json"));
+	const withoutGood = f.load(f.cwd, ["read", "other_active", "bootstrap_status"]);
+	await withoutGood.start();
+	assert.deepEqual(withoutGood.active, ["read", "other_active", "bootstrap_generate"], "oversized index and local manifests alone do not activate run tools");
+});
+
+test("local-only run admission rejects parent-relative instance_id, missing token/phase, empty roster, mismatched dir, and symlinked sessions root", async t => {
+	const f = dispatcherFixture(t);
+	const templateRun = await f.service.generate({ topology: "team", task: "Template", project_cwd: f.cwd,
+		agents: [{ persona: "builder", sub_task: "Inspect" }] }, { provider: "provider", id: "model" });
+	const base = JSON.parse(readFileSync(join(f.stateDir, `${templateRun.task_id}.json`), "utf8"));
+	unlinkSync(join(f.stateDir, `${templateRun.task_id}.json`));
+	unlinkSync(join(templateRun.session_dir, "manifest.json"));
+
+	// Sibling evidence directory with a valid run manifest and progress FIFO to ensure no sibling escape happens.
+	const siblingDir = join(f.cwd, ".pi", "agent-sessions", "sibling-run");
+	mkdirSync(siblingDir, { recursive: true });
+	writeFileSync(join(siblingDir, "node.progress.json"), JSON.stringify({ token: "sib", updated_at: Date.now(), state: "working" }));
+
+	const writeLocal = (dirName: string, manifest: Record<string, unknown>) => {
+		const dir = join(f.cwd, ".pi", "agent-sessions", dirName);
+		mkdirSync(dir, { recursive: true });
+		writeFileSync(join(dir, "manifest.json"), JSON.stringify(manifest));
+		return dir;
+	};
+
+	const parentRelDir = writeLocal("bad-parent-rel", {
+		...base, task_id: "bad-parent-rel",
+		session_dir: join(base.project_cwd, ".pi", "agent-sessions", "bad-parent-rel"),
+		pane_manifest: [{ ...base.pane_manifest[0], instance_id: "../sibling-run/node" }],
+	});
+	assert.ok(existsSync(parentRelDir));
+	writeLocal("missing-token", {
+		...base, task_id: "missing-token", token: undefined,
+		session_dir: join(base.project_cwd, ".pi", "agent-sessions", "missing-token"),
+	});
+	writeLocal("missing-phase", {
+		...base, task_id: "missing-phase", phase: "",
+		session_dir: join(base.project_cwd, ".pi", "agent-sessions", "missing-phase"),
+	});
+	writeLocal("empty-roster", {
+		...base, task_id: "empty-roster",
+		session_dir: join(base.project_cwd, ".pi", "agent-sessions", "empty-roster"),
+		pane_manifest: [],
+	});
+	writeLocal("dir-mismatch", {
+		...base, task_id: "other-id",
+		session_dir: join(base.project_cwd, ".pi", "agent-sessions", "other-id"),
+	});
+
+	const lifecycle = ["bootstrap_status", "bootstrap_report", "bootstrap_cancel", "bootstrap_cleanup"];
+	const rejected = f.load(f.cwd, ["read", "other_active", ...lifecycle]);
+	await rejected.start();
+	assert.deepEqual(rejected.active, ["read", "other_active", "bootstrap_generate"], "invalid local-only manifests must not activate run tools");
+
+	// Also verify symlinked sessions root rejects a valid local-only manifest inside it.
+	const validDir = writeLocal("valid-local", {
+		...base, task_id: "valid-local",
+		session_dir: join(base.project_cwd, ".pi", "agent-sessions", "valid-local"),
+	});
+	const goodCheck = f.load(f.cwd, ["read", "other_active"]);
+	await goodCheck.start();
+	for (const tool of lifecycle) assert.ok(goodCheck.active.includes(tool), tool);
+
+	const realSessions = join(f.cwd, ".pi", "agent-sessions");
+	const relocatedSessions = join(f.root, "relocated-sessions");
+	renameSync(realSessions, relocatedSessions);
+	symlinkSync(relocatedSessions, realSessions);
+	assert.ok(existsSync(join(validDir, "manifest.json")));
+	const symlinkedRoot = f.load(f.cwd, ["read", "other_active", ...lifecycle]);
+	await symlinkedRoot.start();
+	assert.deepEqual(symlinkedRoot.active, ["read", "other_active", "bootstrap_generate"], "symlinked sessions root must be rejected");
 });
 
 // The authoritative proposal predicate must be read-only and match proposal admission,

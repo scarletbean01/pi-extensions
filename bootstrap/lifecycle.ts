@@ -2503,11 +2503,6 @@ export class BootstrapService {
 		return this.readStatus(this.observeManifest(this.store.load(taskId, cwd)));
 	}
 
-	/** Read run evidence without finalizing attempts, releasing ownership, or writing dispositions. */
-	passiveStatus(taskId: string, cwd?: string): RunStatus {
-		return this.readStatus(this.observeManifest(this.store.loadRegular(taskId, cwd)), false);
-	}
-
 	private directionAttempt(request: StoredRequest, cwd: string, dbPath: string) {
 		const status = this.status(request.task_id, cwd);
 		const { manifest } = status;

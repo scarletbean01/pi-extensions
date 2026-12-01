@@ -12,7 +12,7 @@ import { BootstrapService, MAX_WAIT_MS, type GenerateRequest, type RunStatus } f
 import { buildMarkdownReport, formatAgentStates, formatAutomaticCleanup, formatCancelResult, formatLaunch, formatPlan, formatRecovery, formatReportDigest, formatRunList, formatRunOutcome } from "./bootstrap/reporting.ts";
 import { createGraphWidgets } from "./bootstrap/graph-widget.ts";
 import { wakeViaComs } from "./bootstrap/recovery.ts";
-import { errorMessage, isRecord, MAX_CLEANUP_SETTLE_MS, type BootstrapManifest, type BootstrapResult } from "./bootstrap/session-store.ts";
+import { errorMessage, isRecord, MAX_CLEANUP_SETTLE_MS, pathEntryExists, type BootstrapManifest, type BootstrapResult } from "./bootstrap/session-store.ts";
 import { outputContractSchema, resultSchema } from "./bootstrap/schemas.ts";
 import { applyExtensionDefaults } from "./themeMap.ts";
 import { openBriefEditor } from "./factory/editor.ts";
@@ -1577,7 +1577,7 @@ export default function (pi: ExtensionAPI) {
 
 	pi.registerTool({
 		name: "bootstrap_recover", label: "Bootstrap Recover", defaultActive: false,
-		description: "inspect reconciles saved handoff/result/claim and live destination evidence read-only. retry_delivery re-sends the same handoff only when demonstrably unclaimed, even after the source exits; requires successor agent and source for joins. Never replaces the saved result or resets a claim; does not re-run any task. Uncertain evidence is needs_attention: send nothing, inspect effects, then make an explicit decision before cleanup and a new run. Coms acknowledgement or Host wake-up is delivery, not acceptance; check bootstrap_status. Requires Coms loaded for dispatcher authorization; uses verified Host fallback on unreachable/unknown delivery. Serialized with launch/cleanup. After Coms ack or Host wake-up, wait 30s for destination acceptance; failed/skipped re-sends retry immediately. Max 5 attempts within the destination's dependency deadline. Cleaned, cancelled, changed or uncertain runs cannot be replayed.",
+		description: "inspect reconciles saved handoff/result/claim and live destination evidence read-only. retry_delivery re-sends the same handoff only when demonstrably unclaimed, even after the source exits; requires successor agent and source for joins. Never replaces the saved result or resets a claim; does not re-run any task. Uncertain evidence is needs_attention: send nothing, inspect effects, then make an explicit decision before cleanup and a new run. Coms acknowledgement or Host wake-up is delivery, not acceptance; check bootstrap_status. Requires Coms loaded for dispatcher authorization; uses verified Host fallback on unreachable/unknown delivery. Serialized with launch/cleanup. 30s cooldown before another resend after Coms ack, Host wake-up, or pending resend; failed/skipped resends retry immediately. Max 5 attempts within the destination's dependency deadline. Cleaned, cancelled, changed or uncertain runs cannot be replayed.",
 		parameters: Type.Object({
 			task_id: Type.String({ minLength: 1, description: "The run ID" }),
 			action: Type.Union([Type.Literal("inspect"), Type.Literal("retry_delivery")], { description: "inspect: read-only reconciliation of every inbound edge handoff (or one). retry_delivery: re-send the same unclaimed handoff to one successor." }),
@@ -1747,7 +1747,7 @@ export default function (pi: ExtensionAPI) {
 		try {
 			// Discovery is read-only and must not create a factory store in ordinary sessions.
 			try {
-				if (existsSync(factoryStore)) {
+				if (pathEntryExists(factoryStore)) {
 					const factories = factory({ action: "list" });
 					if (factories.length) desired.add("factory_inspect");
 					for (const listed of factories) {
@@ -1758,20 +1758,22 @@ export default function (pi: ExtensionAPI) {
 					}
 				}
 			} catch { /* Commands can inspect unavailable evidence explicitly. */ }
-			let indexedRuns: BootstrapManifest[] = [];
-			try { indexedRuns = service.store.list(Number.MAX_SAFE_INTEGER); }
-			catch { /* Reconcile from factory and run evidence already read. */ }
-			const runs: BootstrapManifest[] = [];
-			for (const run of indexedRuns) {
-				try { if (run.status !== "cleaned" && samePath(run.project_cwd, ctx.cwd)) runs.push(run); }
-				catch { /* Skip malformed per-record evidence without aborting discovery. */ }
+			let hasOpenRun = false;
+			try {
+				for (const run of service.store.list(Number.MAX_SAFE_INTEGER)) {
+					try {
+						if (run.status !== "cleaned" && samePath(run.project_cwd, ctx.cwd)) {
+							hasOpenRun = true;
+							break;
+						}
+					} catch { /* Skip malformed per-record evidence without aborting discovery. */ }
+				}
+			} catch { /* Reconcile from factory and local run evidence already read. */ }
+			if (!hasOpenRun) {
+				try { hasOpenRun = service.store.listLocalOnly(ctx.cwd).length > 0; }
+				catch { /* Reconcile from factory and run evidence already read. */ }
 			}
-			for (const run of service.store.listLocalOnly(ctx.cwd)) runs.push(run);
-			if (runs.length) for (const name of runTools) desired.add(name);
-			for (const run of runs) {
-				try { for (const name of statusToolsFor(service.passiveStatus(run.task_id, ctx.cwd))) desired.add(name); }
-				catch { /* Keep lifecycle tools available for unreadable run evidence; do not infer recovery authority. */ }
-			}
+			if (hasOpenRun) for (const name of runTools) desired.add(name);
 		} catch {
 			// Discovery is best-effort; always reconcile any capabilities supported by evidence already read.
 		} finally {
