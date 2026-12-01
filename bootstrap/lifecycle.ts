@@ -2505,8 +2505,7 @@ export class BootstrapService {
 
 	/** Read run evidence without finalizing attempts, releasing ownership, or writing dispositions. */
 	passiveStatus(taskId: string, cwd?: string): RunStatus {
-		this.assertSafeManagedFallbackManifest(taskId, cwd);
-		return this.readStatus(this.observeManifest(this.store.load(taskId, cwd)), false);
+		return this.readStatus(this.observeManifest(this.store.loadRegular(taskId, cwd)), false);
 	}
 
 	private directionAttempt(request: StoredRequest, cwd: string, dbPath: string) {

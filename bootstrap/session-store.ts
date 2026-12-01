@@ -1381,11 +1381,26 @@ export class SessionStore {
 		const index = this.indexPath(taskId);
 		const path = existsSync(index) ? index : cwd ? join(cwd, ".pi", "agent-sessions", taskId, "manifest.json") : index;
 		if (!existsSync(path)) throw new Error(`No bootstrap session found for task_id "${taskId}". Use the task_id, not the workspace_id.`);
+		return this.readManifest(taskId, path, allowMissingSession, readJson);
+	}
+
+	/** Startup observation: reject non-regular and symlinked manifest and cleanup-policy evidence. */
+	loadRegular(taskId: string, cwd?: string): BootstrapManifest {
+		const index = this.indexPath(taskId);
+		if (!pathEntryExists(index) && cwd) {
+			const dir = join(realpathSync(cwd), ".pi", "agent-sessions", taskId);
+			return this.readManifest(taskId, join(dir, "manifest.json"), false, readRegularJsonNoSymlink, dir);
+		}
+		return this.readManifest(taskId, index, false, readRegularJsonNoSymlink);
+	}
+
+	private readManifest(taskId: string, path: string, allowMissingSession: boolean, read: <T>(path: string) => T, expectedSessionDir?: string): BootstrapManifest {
 		// Fail closed on an unsupported or malformed record; it is never rewritten, so its ownership evidence stays intact.
-		const manifest = parseManifestFields(readJson<unknown>(path), taskId);
+		const manifest = parseManifestFields(read<unknown>(path), taskId);
 		if (!isAbsolute(manifest.project_cwd) || manifest.session_dir !== join(manifest.project_cwd, ".pi", "agent-sessions", taskId)) {
 			throw new Error("Session directory does not match the recorded project root");
 		}
+		if (expectedSessionDir && manifest.session_dir !== expectedSessionDir) throw new Error("Local manifest does not match its session directory");
 		if (!manifest.session_dir_removed) {
 			try { this.assertDirectory(manifest); }
 			catch (error: any) {
@@ -1398,7 +1413,7 @@ export class SessionStore {
 			const local = cleanupPolicyPath(manifest.session_dir);
 			const policyPath = !manifest.session_dir_removed && existsSync(local) ? local : this.indexCleanupPolicyPath(taskId);
 			if (existsSync(policyPath)) {
-				const raw = readJson<Record<string, unknown>>(policyPath);
+				const raw = read<Record<string, unknown>>(policyPath);
 				const policy = parseCleanupPolicy(raw);
 				if (raw.run_id !== taskId) throw new Error("Cleanup policy belongs to a different run");
 				manifest.cleanup_policy = policy;
@@ -1419,13 +1434,37 @@ export class SessionStore {
 		const runs: BootstrapManifest[] = [];
 		for (const file of files) {
 			try {
-				const manifest = parseManifest(readJson<unknown>(join(this.indexRoot, file)), file.slice(0, -".json".length));
+				const manifest = parseManifest(readRegularJsonNoSymlink<unknown>(join(this.indexRoot, file)), file.slice(0, -".json".length));
 				if (typeof manifest.project_cwd !== "string" || !isAbsolute(manifest.project_cwd)) continue;
 				if (typeof manifest.updated_at !== "string" || !Number.isFinite(Date.parse(manifest.updated_at))) continue;
 				runs.push(manifest);
 			} catch { /* skip unreadable, malformed, or unsupported records individually */ }
 		}
 		return runs.sort((a, b) => b.updated_at.localeCompare(a.updated_at)).slice(0, limit);
+	}
+
+	/** Local fallbacks for startup discovery only; an existing index entry always takes precedence. */
+	listLocalOnly(cwd: string): BootstrapManifest[] {
+		let root: string;
+		let taskIds: string[];
+		try {
+			root = join(realpathSync(cwd), ".pi", "agent-sessions");
+			assertNoSymlinkPath(root);
+			taskIds = readdirSync(root, { withFileTypes: true }).filter(entry => entry.isDirectory()).map(entry => entry.name);
+		} catch { return []; }
+		const runs: BootstrapManifest[] = [];
+		for (const taskId of taskIds) {
+			try {
+				if (pathEntryExists(this.indexPath(taskId))) continue;
+				const dir = join(root, taskId);
+				const run = this.readManifest(taskId, join(dir, "manifest.json"), false, readRegularJsonNoSymlink, dir);
+				if (run.session_dir_removed) continue;
+				if (run.status !== "launching" && run.status !== "applied" && run.status !== "error") continue;
+				if (typeof run.updated_at !== "string" || !Number.isFinite(Date.parse(run.updated_at))) continue;
+				runs.push(run);
+			} catch { /* Skip unreadable or invalid local records individually. */ }
+		}
+		return runs;
 	}
 
 	assertDirectory(manifest: BootstrapManifest): void {

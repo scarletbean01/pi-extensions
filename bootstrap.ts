@@ -1577,7 +1577,7 @@ export default function (pi: ExtensionAPI) {
 
 	pi.registerTool({
 		name: "bootstrap_recover", label: "Bootstrap Recover", defaultActive: false,
-		description: "inspect reconciles saved handoff/result/claim and live destination evidence read-only. retry_delivery re-sends the same handoff only when demonstrably unclaimed, even after the source exits; requires successor agent and source for joins. Never replaces the saved result or resets a claim; does not re-run any task. Uncertain evidence is needs_attention: send nothing, inspect effects, then make an explicit decision before cleanup and a new run. Coms acknowledgement or Host wake-up is delivery, not acceptance; check bootstrap_status. Requires Coms loaded for dispatcher authorization; uses verified Host fallback on unreachable/unknown delivery. Serialized with launch/cleanup; 30s acknowledgement wait, at most 5 attempts within the destination's dependency deadline. Cleaned, cancelled, changed or uncertain runs cannot be replayed.",
+		description: "inspect reconciles saved handoff/result/claim and live destination evidence read-only. retry_delivery re-sends the same handoff only when demonstrably unclaimed, even after the source exits; requires successor agent and source for joins. Never replaces the saved result or resets a claim; does not re-run any task. Uncertain evidence is needs_attention: send nothing, inspect effects, then make an explicit decision before cleanup and a new run. Coms acknowledgement or Host wake-up is delivery, not acceptance; check bootstrap_status. Requires Coms loaded for dispatcher authorization; uses verified Host fallback on unreachable/unknown delivery. Serialized with launch/cleanup. After Coms ack or Host wake-up, wait 30s for destination acceptance; failed/skipped re-sends retry immediately. Max 5 attempts within the destination's dependency deadline. Cleaned, cancelled, changed or uncertain runs cannot be replayed.",
 		parameters: Type.Object({
 			task_id: Type.String({ minLength: 1, description: "The run ID" }),
 			action: Type.Union([Type.Literal("inspect"), Type.Literal("retry_delivery")], { description: "inspect: read-only reconciliation of every inbound edge handoff (or one). retry_delivery: re-send the same unclaimed handoff to one successor." }),
@@ -1740,7 +1740,7 @@ export default function (pi: ExtensionAPI) {
 		applyExtensionDefaults(import.meta.url, ctx);
 	});
 	// Pi applies transcript tool names while registering tools, including tools registered by later session_start hooks.
-	// Reconcile only after those hooks have run so setActiveTools cannot discard another extension's pending restored names.
+	// Reconcile after those hooks to preserve their restored names. Pi 1.7.0 can still clear pending names for later resources_discover hooks.
 	pi.on("resources_discover", async (_event, ctx) => {
 		if (inAgentSession()) return;
 		const desired = new Set<string>();
@@ -1766,6 +1766,7 @@ export default function (pi: ExtensionAPI) {
 				try { if (run.status !== "cleaned" && samePath(run.project_cwd, ctx.cwd)) runs.push(run); }
 				catch { /* Skip malformed per-record evidence without aborting discovery. */ }
 			}
+			for (const run of service.store.listLocalOnly(ctx.cwd)) runs.push(run);
 			if (runs.length) for (const name of runTools) desired.add(name);
 			for (const run of runs) {
 				try { for (const name of statusToolsFor(service.passiveStatus(run.task_id, ctx.cwd))) desired.add(name); }

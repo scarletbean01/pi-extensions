@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import { defaultFactoryStorePath } from "../factory/operations.ts";
 import { handoffClaimPath } from "./handoff.ts";
@@ -104,6 +105,57 @@ test("session startup skips malformed index records and still reconciles valid r
 	assert.ok(!dispatcher.active.includes("factory_inspect"));
 });
 
+test("session startup skips FIFO, directory, and symlink index entries and local FIFOs without blocking", async t => {
+	const f = dispatcherFixture(t);
+	const manifest = await f.service.generate({ topology: "team", task: "Valid alongside non-regular index entries", project_cwd: f.cwd,
+		agents: [{ persona: "builder", sub_task: "Inspect" }] }, { provider: "provider", id: "model" });
+	const valid = join(f.stateDir, `${manifest.task_id}.json`);
+	const fifo = join(f.stateDir, "corrupt-fifo.json");
+	const linkedRun = await f.service.generate({ topology: "team", task: "Run behind symlink", project_cwd: f.cwd,
+		agents: [{ persona: "builder", sub_task: "Inspect" }] }, { provider: "provider", id: "model" });
+	const linked = join(f.stateDir, `${linkedRun.task_id}.json`);
+	const target = join(f.root, "linked-target.json");
+	// Only index entries can provide run evidence in this test.
+	for (const run of [manifest, linkedRun]) unlinkSync(join(run.session_dir, "manifest.json"));
+	renameSync(linked, target);
+	symlinkSync(target, linked);
+	mkdirSync(join(f.stateDir, "corrupt-directory.json"));
+	const local = join(f.cwd, ".pi", "agent-sessions", "local-fifo");
+	mkdirSync(local);
+	const localFifo = join(local, "manifest.json");
+	execFileSync("mkfifo", [fifo, localFifo], { timeout: 5_000 });
+	try {
+		// A synchronous FIFO read would block in-process test timers. Kill the probe process on timeout instead.
+		const probe = spawnSync(process.execPath, ["--experimental-strip-types", "--input-type=module", "-e", `
+			import ${JSON.stringify(new URL("./test-support/chain-fixture.ts", import.meta.url).href)};
+			import assert from "node:assert/strict";
+			import { unlinkSync } from "node:fs";
+			const { default: registerBootstrap } = await import(${JSON.stringify(new URL("../bootstrap.ts", import.meta.url).href)});
+			const ctx = { cwd: process.argv[1], hasUI: false, ui: { notify() {}, setTheme: () => ({ success: true }) } };
+			const lifecycle = ["bootstrap_status", "bootstrap_report", "bootstrap_cancel", "bootstrap_cleanup"];
+			const startup = async () => {
+				let active = ["read", ...lifecycle];
+				const hooks = new Map();
+				registerBootstrap({
+					getActiveTools: () => [...active], setActiveTools: names => { active = names; },
+					registerTool: tool => { if (tool.defaultActive !== false) active.push(tool.name); }, registerCommand() {},
+					on: (name, hook) => hooks.set(name, hook),
+					exec: async () => { throw new Error("Unexpected Host operation during startup"); },
+				});
+				await hooks.get("session_start")({}, ctx);
+				await hooks.get("resources_discover")({ cwd: ctx.cwd, reason: "reload" }, ctx);
+				await hooks.get("session_shutdown")({}, ctx);
+				return active;
+			};
+			assert.deepEqual(await startup(), ["read", ...lifecycle, "bootstrap_generate"]);
+			unlinkSync(process.argv[2]);
+			assert.deepEqual(await startup(), ["read", "bootstrap_generate"]);
+		`, f.cwd, valid], { encoding: "utf8", timeout: 5_000, killSignal: "SIGKILL" });
+		assert.ifError(probe.error);
+		assert.equal(probe.status, 0, probe.stderr);
+	} finally { unlinkSync(fifo); unlinkSync(localFifo); }
+});
+
 test("session start reconciles Pi-restored lazy tools against durable state without touching other tools", async t => {
 	const f = dispatcherFixture(t);
 	const restoredLazy = ["bootstrap_status", "bootstrap_report", "bootstrap_recover", "bootstrap_cancel", "bootstrap_cleanup", "factory_inspect", "factory_propose_constraint"];
@@ -132,6 +184,42 @@ test("session start reconciles Pi-restored lazy tools against durable state with
 	const reloaded = f.load();
 	await reloaded.start();
 	assert.deepEqual(reloaded.active, fresh.active, "reload reevaluates cleaned runs from durable state");
+});
+
+test("reload keeps lifecycle tools for a valid local-only run, but not cleaned or invalid local manifests", async t => {
+	const f = dispatcherFixture(t);
+	const launch = (task: string) => f.service.generate({ topology: "team", task, project_cwd: f.cwd,
+		agents: [{ persona: "builder", sub_task: "Inspect" }] }, { provider: "provider", id: "model" });
+	const open = await launch("Open local-only run");
+	const cleaned = await launch("Cleaned local-only run");
+	const invalid = await launch("Invalid local-only run");
+	const linked = await launch("Symlinked local-only manifest");
+	await f.service.cleanup(cleaned.task_id);
+	for (const run of [open, cleaned, invalid, linked]) unlinkSync(join(f.stateDir, `${run.task_id}.json`));
+	writeFileSync(join(invalid.session_dir, "manifest.json"), "not JSON");
+	const linkedPath = join(linked.session_dir, "manifest.json");
+	const target = join(f.root, "local-target.json");
+	renameSync(linkedPath, target);
+	symlinkSync(target, linkedPath);
+
+	const lifecycle = ["bootstrap_status", "bootstrap_report", "bootstrap_cancel", "bootstrap_cleanup"];
+	const restored = ["read", "other_active", ...lifecycle];
+	const before = directorySnapshot(open.session_dir);
+	const resumed = f.load(f.cwd, restored);
+	await resumed.start();
+	assert.deepEqual(resumed.active, [...restored, "bootstrap_generate"]);
+	assert.deepEqual(directorySnapshot(open.session_dir), before);
+	assert.equal(existsSync(join(f.stateDir, `${open.task_id}.json`)), false, "startup must not rebuild the index");
+	const elsewhere = f.load(f.root, restored);
+	await elsewhere.start();
+	assert.deepEqual(elsewhere.active, ["read", "other_active", "bootstrap_generate"]);
+
+	// An indexed cleanup takes precedence even if the old local manifest still says open.
+	await f.service.cleanup(open.task_id, undefined, false, f.cwd);
+	writeFileSync(join(open.session_dir, "manifest.json"), Buffer.from(before.files["manifest.json"], "base64"));
+	const reloaded = f.load(f.cwd, restored);
+	await reloaded.start();
+	assert.deepEqual(reloaded.active, ["read", "other_active", "bootstrap_generate"]);
 });
 
 test("factory discovery ignores deleted factories, while commands explicitly activate tools", async t => {
