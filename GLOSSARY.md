@@ -78,6 +78,10 @@ _Avoid_: Free-text guidance, verdict
 One launch of a plan of nodes, from release to cleanup, identified by its task ID.
 _Avoid_: Job, session (for the whole launch)
 
+**Staged plan**:
+A validated dry-run plan held briefly under a `plan_id` so the follow-up launch can start it without resending the full request, while still re-checking live prerequisites before release.
+_Avoid_: Cached run, draft manifest
+
 **Run graph**:
 A view of one run’s nodes and edges, including their observed execution state. For a factory run, its topology comes from the factory definition version bound to that run’s input, not the current version.
 _Avoid_: Factory definition graph (for a specific run)
@@ -107,11 +111,11 @@ A node with more than one inbound edge, which starts only once all of them are s
 _Avoid_: Merge (for the node kind), barrier
 
 **Decision node**:
-A node whose verdict routes the run: forward on approval, back to an earlier node on rejection.
+A node—backed by an agent or a command node—whose verdict routes the run: forward on approval, back to an earlier node on rejection.
 _Avoid_: Gate, router
 
 **Verdict**:
-The approval or rejection outcome recorded on a successful decision node attempt. It is distinct from the human’s routing choice and from whether the route could be carried out.
+The approval or rejection outcome recorded on a successful decision node attempt; for a command decision node, exit code `0` records approval and an expected non-zero exit records rejection, while spawn, signal, or timeout errors fail the attempt without a verdict. It is distinct from the human’s routing choice and from whether the route could be carried out.
 _Avoid_: Response, result status
 
 **Feedback edge**:

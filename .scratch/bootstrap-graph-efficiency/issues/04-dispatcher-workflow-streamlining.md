@@ -1,0 +1,17 @@
+# 04: Streamlined dispatcher workflow (staged `plan_id`, `bootstrap_status` settle, `auto_report`, compact text)
+
+**What to build:** Eliminate redundant parent LLM turns and repeated plan payloads across the dry-run → launch → wait → report lifecycle. Have `bootstrap_generate({ dry_run: true, ... })` persist a validated staged plan under `$PI_BOOTSTRAP_STATE_DIR/staged-plans/<plan_id>.json` (1-hour TTL, lazily pruned) so the follow-up launch can pass `{ plan_id, request_id? }`, re-validating live prerequisites and failing closed on expiry, drift, or mixed inline overrides. Update `bootstrap_status(wait_ms > 0)` to wait out `cleanup_settle_ms` on `on_success` runs so automatic cleanup finishes before returning, suppress redundant `triggerTurn: true` `bootstrap-cleanup` follow-ups once the dispatcher has observed a terminal run (while keeping wake-ups for unobserved runs), add `auto_report` (default `true` on blocking standalone waits without `needs_attention`, `false` on immediate polls, forbidden/no-op on factory-managed runs), and compact healthy settled edge text in `formatAgentStates` while keeping full diagnostics on unhealthy edges and in `details`.
+
+Spec: `../spec.md` (user stories 20–27; Implementation Decisions: Track 2 — Staged dry-run plans, `bootstrap_status` settle wait, follow-up suppression, `auto_report`, and compact text; Testing Decisions: Seam 1).
+
+**Blocked by:** 01: Trim and lazy-activate dispatcher tool schemas
+
+**Status:** ready-for-agent
+
+- [ ] `bootstrap_generate({ dry_run: true, ... })` persists the validated request and resolved canonical fingerprint under `$PI_BOOTSTRAP_STATE_DIR/staged-plans/<plan_id>.json` (1-hour TTL, lazily pruned) and returns `plan_id` in both response text and `details`.
+- [ ] `bootstrap_generate({ plan_id, request_id? })` launches from the staged plan through the normal `request_id` idempotency flow, re-validates live prerequisites (personas, models, ceilings, checkout, learned constraints), fails closed if expired/corrupt/drifted, and rejects combining `plan_id` with inline plan fields (`topology`, `task`, `agents`, `project_cwd`, etc.).
+- [ ] When `wait_ms > 0` and a `cleanup: "on_success"` run finishes with outcome `succeeded` and no errors, `waitForStatus` waits out the remaining `cleanup_settle_ms` (bounded by `wait_ms`) and completes automatic cleanup before returning.
+- [ ] Once `bootstrap_status` or `bootstrap_report` returns a terminal status for a run in the current dispatcher session, the background graph widget suppresses `triggerTurn: true` on its `bootstrap-cleanup` follow-up for that run; runs whose terminal state was never observed by the parent still trigger the wake-up turn.
+- [ ] `bootstrap_status` supports `auto_report?: boolean`: defaults to `true` when `wait_ms > 0` on standalone terminal runs without `needs_attention` or errors (saving `report.json` and appending the report digest), defaults to `false` when `wait_ms` is omitted or `0`, treats omitted `auto_report` as `false` on factory-managed runs, and refuses explicit `auto_report: true` on factory-managed runs.
+- [ ] `formatAgentStates` omits 32-character handoff IDs and `[edges: ...=fired]` from LLM-facing text for healthy accepted/fired edges while keeping full handoff IDs, edge states, and causes for `queued`, `offered`, `rejected`, `pending`, `dead`, and errored edges and retaining all structured fields in tool `details`.
+- [ ] Deterministic dispatcher, cleanup, widget, and reporting tests cover all cases and pass under a bounded timeout.
