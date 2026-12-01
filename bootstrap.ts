@@ -1430,25 +1430,34 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
+	const observedTerminalRuns = new Set<string>();
 	const graphs = createGraphWidgets((taskId, cwd, onCleaned) => service.statusWithCleanup(taskId, cwd, onCleaned), (taskId, message) => {
 		pi.sendMessage({ customType: "bootstrap-cleanup", content: `Run ${taskId}. ${message}`, display: true },
-			{ deliverAs: "followUp", triggerTurn: true });
+			{ deliverAs: "followUp", triggerTurn: !observedTerminalRuns.has(taskId) });
 	}, (taskId, cwd) => service.status(taskId, cwd));
 	// The worker extension owns this flag in Pi. The launcher argument is visible to both extensions.
 
+	const INLINE_PLAN_FIELDS = [
+		"topology", "task", "goal", "acceptance_criteria", "constraints", "use_learned_constraints",
+		"collaboration_mode", "failure_policy", "agents", "project_cwd", "coms_extension",
+		"ready_timeout_ms", "task_timeout_ms", "dependency_wait_timeout_ms", "liveness_timeout_ms",
+		"cancel_grace_ms", "cleanup", "cleanup_settle_ms", "max_total_attempts",
+	] as const;
+
 	pi.registerTool({
 		name: "bootstrap_generate", label: "Bootstrap Generate",
-		description: "Launch chain/team/graph nodes in Host terminals using existing project_cwd; never creates worktrees. Give each assignment a unique node_id and persona; several assignments can use the same persona. Legacy name + sub_task still works in chain/team only. collaboration_mode defaults to independent for node-form plans; collaborative opts into peer tasks. failure_policy defaults to independent; fail_fast cancels unfinished nodes. Stores immutable briefs and validates output_contract, artifact hashes and verification before admission. read_paths/write_paths are an advisory scheduling contract, not a filesystem sandbox; overlapping writers serialize (loop bodies hold ownership until finalization). Dependencies default to require_success; legacy name form keeps allow_partial. Failed predecessors always block; blocked is not failed execution. required_checks are also what its dependent needs: missing, failed, unverified and stale evidence each block it. A handoff queued/delivered is not accepted until the successor claims the saved input; inspect bootstrap_status and use bootstrap_recover for interrupted delivery, never replay uncertain work. decision requires a string enum output_contract of approve/reject and a strict-ancestor on_reject; rejection revises the whole loop body on the same parked agents within configured budgets. Deadlines are separate: task_timeout_ms from admission, dependency_wait_timeout_ms without useful upstream progress, liveness_timeout_ms diagnostic only. Waits for every node's readiness before release. Returns task_id and pane_manifest; failed launches retain partial resources for bootstrap_cleanup. cleanup defaults to on_success for graph, manual for chain/team; retains files. Reuse request_id only for an equivalent plan (returns the original, even interrupted/failed, never launches twice); use a new key for deliberate fresh work; cancellation stops the wait on another launcher. Prefer dry_run before launch; /bootgraph shows the live graph. See bootstrap/README.md for reference.",
+		description: "Launch chain/team/graph nodes in Host terminals using existing project_cwd; never creates worktrees. Give each assignment a unique node_id and persona; several assignments can use the same persona. Legacy name + sub_task still works in chain/team only. collaboration_mode defaults to independent for node-form plans; collaborative opts into peer tasks. failure_policy defaults to independent; fail_fast cancels unfinished nodes. Stores immutable briefs and validates output_contract, artifact hashes and verification before admission. read_paths/write_paths are an advisory scheduling contract, not a filesystem sandbox; overlapping writers serialize (loop bodies hold ownership until finalization). Dependencies default to require_success; legacy name form keeps allow_partial. Failed predecessors always block; blocked is not failed execution. required_checks are also what its dependent needs: missing, failed, unverified and stale evidence each block it. A handoff queued/delivered is not accepted until the successor claims the saved input; inspect bootstrap_status and use bootstrap_recover for interrupted delivery, never replay uncertain work. decision requires a string enum output_contract of approve/reject and a strict-ancestor on_reject; rejection revises the whole loop body on the same parked agents within configured budgets. Deadlines are separate: task_timeout_ms from admission, dependency_wait_timeout_ms without useful upstream progress, liveness_timeout_ms diagnostic only. Waits for every node's readiness before release. Returns task_id and pane_manifest; failed launches retain partial resources for bootstrap_cleanup. cleanup defaults to on_success for graph, manual for chain/team; retains files. Reuse request_id only for an equivalent plan (returns the original, even interrupted/failed, never launches twice); use a new key for deliberate fresh work; cancellation stops the wait on another launcher. Prefer dry_run before launch (returns a 1h staged plan_id for lean relaunch); /bootgraph shows the live graph. See bootstrap/README.md for reference.",
 		parameters: Type.Object({
-			topology: Type.Union([Type.Literal("chain"), Type.Literal("team"), Type.Literal("graph")], { description: "Run topology: chain, team, or graph (DAG with fan-out, joins, and optional decision nodes)." }),
-			task: Type.String({ minLength: 1, description: "High-level task for the run" }),
+			plan_id: Type.Optional(Type.String({ minLength: 1, description: "Staged plan ID from dry_run (1h TTL). Omit inline plan fields when launching by plan_id." })),
+			topology: Type.Optional(Type.Union([Type.Literal("chain"), Type.Literal("team"), Type.Literal("graph")], { description: "Run topology: chain, team, or graph (DAG with fan-out, joins, and optional decision nodes)." })),
+			task: Type.Optional(Type.String({ minLength: 1, description: "High-level task for the run" })),
 			goal: Type.Optional(Type.String({ minLength: 1, description: "Shared run goal injected into every agent's bounded authoritative brief" })),
 			acceptance_criteria: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { description: "Run-wide acceptance criteria injected into agents' authoritative briefs" })),
 			constraints: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { description: "Run-wide constraints injected into agents' authoritative briefs" })),
 			use_learned_constraints: Type.Optional(Type.Boolean({ description: "Standalone opt-in to active <project_cwd>/.pi/constraints.json at launch; default false." })),
 			collaboration_mode: Type.Optional(Type.Union([Type.Literal("independent"), Type.Literal("collaborative")], { description: "independent (node-form default) rejects unsolicited peer tasks, preserving handoffs/user controls; collaborative opts in. Legacy name form retains legacy messaging." })),
 			failure_policy: Type.Optional(Type.Union([Type.Literal("independent"), Type.Literal("fail_fast")], { description: "independent (default) lets healthy nodes finish; fail_fast cancels unfinished nodes including parked loop bodies." })),
-			agents: Type.Array(Type.Object({
+			agents: Type.Optional(Type.Array(Type.Object({
 				kind: Type.Optional(Type.Union([Type.Literal("agent"), Type.Literal("command")], { description: "Node kind: agent (default) or command (runs a local executable directly with argv arguments and no model, persona, thinking level, or skills)." })),
 				node_id: Type.Optional(Type.String({ minLength: 1, description: "Case-insensitive node ID [A-Za-z0-9_.-]; defaults to persona for agents, required for commands. Used by status/report/cleanup." })),
 				persona: Type.Optional(Type.String({ minLength: 1, description: "Persona name for agent nodes; case-insensitive. May repeat across nodes. Use together with node_id. Not allowed on command nodes." })),
@@ -1481,8 +1490,8 @@ export default function (pi: ExtensionAPI) {
 				dependency_policy: Type.Optional(Type.Union([Type.Literal("require_success"), Type.Literal("allow_partial")], { description: "Dependent nodes only: require_success (node-form/all_success default), or allow_partial (legacy/allow_partial join default). Failed/blocked/skipped/cancelled sources never admit." })),
 				task_timeout_ms: Type.Optional(Type.Integer({ minimum: 100, maximum: 86400000, description: "Optional running-task duration deadline in ms per attempt for this node once admitted (overrides run-level task_timeout_ms)." })),
 				dependency_wait_timeout_ms: Type.Optional(Type.Integer({ minimum: 100, maximum: 86400000, description: "Dependent nodes: max wait in ms without useful upstream progress (overrides run-level dependency_wait_timeout_ms; default 300000ms)." })),
-			}), { minItems: 1, maxItems: 32 }),
-			project_cwd: Type.String({ minLength: 1, description: "Absolute project directory" }),
+			}), { minItems: 1, maxItems: 32 })),
+			project_cwd: Type.Optional(Type.String({ minLength: 1, description: "Absolute project directory" })),
 			request_id: Type.Optional(Type.String({ minLength: 1, description: "Equivalent plan returns original run, even failed/interrupted; changed plan refuses. Key order/persona case/explicit defaults are canonicalized. New key = fresh launch." })),
 			coms_extension: Type.Optional(Type.String({ description: "Path to coms.ts when it is not installed under project/extensions or alongside bootstrap.ts" })),
 			ready_timeout_ms: Type.Optional(Type.Integer({ minimum: 100, maximum: 300000, description: "Readiness deadline after all launchers have been submitted; default 60000ms" })),
@@ -1499,16 +1508,33 @@ export default function (pi: ExtensionAPI) {
 		}),
 		async execute(toolCallId, params, signal, onUpdate, ctx) {
 			try {
-				if (params.dry_run) {
-					const { dry_run: _dryRun, ...request } = params;
-					const plan = service.plan(request as GenerateRequest, ctx.model);
-					const next = "Launch with the same parameters and dry_run omitted.";
-					return response(`Dry run OK — nothing was created.\n${formatPlan(plan)}\n${next}`, { status: "planned", plan });
+				if (params.plan_id !== undefined) {
+					if (params.dry_run) throw new Error("Cannot combine plan_id with dry_run: true");
+					const combined = INLINE_PLAN_FIELDS.filter(field => (params as Record<string, unknown>)[field] !== undefined);
+					if (combined.length > 0) {
+						throw new Error(`Cannot combine plan_id with inline plan field(s): ${combined.join(", ")}`);
+					}
+				} else {
+					const missingRequired = (["topology", "task", "agents", "project_cwd"] as const)
+						.filter(field => (params as Record<string, unknown>)[field] === undefined);
+					if (missingRequired.length > 0) {
+						throw new Error(`Missing required parameter(s): ${missingRequired.join(", ")} (or provide plan_id)`);
+					}
+					if (params.dry_run) {
+						const { dry_run: _dryRun, plan_id: _planId, ...request } = params;
+						const staged = service.stagePlan(request as GenerateRequest, ctx.model);
+						const next = `Launch with { plan_id: "${staged.plan_id}" } (expires in 1h). Launch with the same parameters and dry_run omitted.`;
+						return response(`Dry run OK — nothing was created.\nplan_id: "${staged.plan_id}"\n${formatPlan(staged.plan)}\n${next}`, { status: "planned", plan_id: staged.plan_id, expires_at: staged.expires_at, plan: staged.plan });
+					}
 				}
 				activate(...runTools);
-				const manifest = await service.generate({ ...params, request_id: params.request_id ?? toolCallId } as GenerateRequest, ctx.model, signal, manifest => {
+				const onManifestUpdate = (manifest: BootstrapManifest) => {
 					onUpdate?.(response(`Bootstrap ${manifest.task_id}: ${manifest.phase}`, publicManifest(manifest)));
-				});
+				};
+				const requestId = params.request_id ?? toolCallId;
+				const manifest = params.plan_id !== undefined
+					? await service.generateFromPlanId(params.plan_id, requestId, ctx.model, signal, onManifestUpdate)
+					: await service.generate({ ...params, request_id: requestId } as GenerateRequest, ctx.model, signal, onManifestUpdate);
 				const failed = manifest.status === "error";
 				if (manifest.status === "applied" && (ctx.hasUI || manifest.cleanup_policy?.mode === "on_success") && !inAgentSession()) {
 					try { await graphs.attach(manifest.task_id, ctx, service.status(manifest.task_id, ctx.cwd), { pruneFinished: true }); } catch { /* The launch already succeeded. */ }
@@ -1528,17 +1554,38 @@ export default function (pi: ExtensionAPI) {
 
 	pi.registerTool({
 		name: "bootstrap_status", label: "Bootstrap Status", defaultActive: false,
-		description: "Read durable progress, ownership waits, liveness diagnosis, verification, attempts/verdicts, edges/joins, errors and run outcome by node ID. Execution states: pending, waiting, running, succeeded, partial, failed, blocked, skipped, cancelled or needs_attention. Handoff states queued, accepted, rejected are independent of execution and resource closure. An accepted handoff with no result is needs_attention, not replayed automatically: inspect effects before new work. Use bootstrap_recover to inspect unclaimed interrupted handoffs. Host idle never proves completion; liveness diagnosis never kills parked or stalled agents. Evaluates on_success automatic cleanup. Prefer wait_ms over repeated polling; returns on completion, error, task deadline or wait expiry.",
+		description: "Read durable progress, ownership waits, liveness diagnosis, verification, attempts/verdicts, edges/joins, errors and run outcome by node ID. Execution states: pending, waiting, running, succeeded, partial, failed, blocked, skipped, cancelled or needs_attention. Handoff states queued, accepted, rejected are independent of execution and resource closure. An accepted handoff with no result is needs_attention, not replayed automatically: inspect effects before new work. Use bootstrap_recover to inspect unclaimed interrupted handoffs. Host idle never proves completion; liveness diagnosis never kills parked or stalled agents. Evaluates on_success automatic cleanup. Prefer wait_ms over repeated polling; returns on completion, error, task deadline or wait expiry (waiting out on_success settle window when bounded by wait_ms).",
 		parameters: Type.Object({
 			task_id: Type.String({ minLength: 1 }),
 			wait_ms: Type.Optional(Type.Integer({ minimum: 0, maximum: MAX_WAIT_MS, description: `Block up to this long (max ${MAX_WAIT_MS}ms) until the run settles or needs attention. Default 0 (return immediately).` })),
+			auto_report: Type.Optional(Type.Boolean({ description: "Write report.json and append digest on clean terminal standalone status. Default true when wait_ms > 0, false otherwise; forbidden on factory runs." })),
 		}),
 		async execute(_id, params, signal, _update, ctx) {
 			try {
+				if (params.auto_report === true && service.isFactoryManagedRun(params.task_id, ctx.cwd)) {
+					throw new Error(`auto_report is forbidden for factory-managed run "${params.task_id}"`);
+				}
 				const status = params.wait_ms ? await service.waitForStatus(params.task_id, params.wait_ms, ctx.cwd, signal) : { ...await service.statusWithCleanup(params.task_id, ctx.cwd, undefined, signal), timed_out: false };
 				observeStatus(status);
+				if (status.outcome.terminal) observedTerminalRuns.add(status.manifest.task_id);
 				const total = status.manifest.pane_manifest.length;
 				const isManaged = service.isFactoryManagedRun(params.task_id, ctx.cwd, status.manifest);
+				if (params.auto_report === true && isManaged) {
+					throw new Error(`auto_report is forbidden for factory-managed run "${params.task_id}"`);
+				}
+				const wantAutoReport = !isManaged && (params.auto_report ?? ((params.wait_ms ?? 0) > 0));
+				const canAutoReport = wantAutoReport
+					&& status.outcome.terminal
+					&& status.outcome.state !== "needs_attention"
+					&& !status.pending.length
+					&& !status.worker_errors.length
+					&& !status.delivery_errors.length
+					&& status.manifest.status !== "error"
+					&& !status.manifest.cleanup_errors?.length
+					&& !status.manifest.session_dir_removed;
+				const autoReport = canAutoReport
+					? await service.report(params.task_id, undefined, false, buildMarkdownReport, ctx.cwd, signal)
+					: undefined;
 				const errors = [...status.worker_errors.map(error => `agent: ${error}`), ...status.delivery_errors.map(error => `delivery: ${error}`)];
 				const next = formatAutomaticCleanup(status.manifest) ?? (status.manifest.status === "cleaned" ? "Run is cleaned up."
 					: isManaged && status.manifest.status === "error"
@@ -1551,18 +1598,22 @@ export default function (pi: ExtensionAPI) {
 					? "Needs attention: inspect the agent output or /factory inspect (direct bootstrap_cleanup and bootstrap_recover retry_delivery are forbidden for factory-managed runs)."
 					: errors.length ? "Needs attention: for a handoff that was not delivered or accepted, run bootstrap_recover (action inspect) first; it re-sends only a handoff that was demonstrably never claimed (pass source as well as agent for a join node). Otherwise inspect the agent terminal, or bootstrap_cleanup the affected nodes (agents parameter, by node ID). Do not re-run a task whose effects are uncertain without checking what it already did."
 					: status.pending.length ? `${status.cleanup_wait_reason ? `${status.cleanup_wait_reason} ` : ""}${status.timed_out ? "Still running; call again with wait_ms." : "Still running."}`
+					: autoReport ? `${status.cleanup_wait_reason ? `${status.cleanup_wait_reason} ` : ""}All agents finished; report saved automatically.`
 					: `${status.cleanup_wait_reason ? `${status.cleanup_wait_reason} ` : ""}All agents finished (every node reached a final state): call bootstrap_report without results.`);
 				// Read-only: the binding view never resumes management, repairs evidence or substitutes the current version for the bound one.
 				const factory_binding = isManaged ? managedBindingFor(status.manifest) : undefined;
 				const learnedLine = status.manifest.learned_constraints ? `\nLearned constraints: ${formatLearnedConstraintsSummary(status.manifest.learned_constraints)}` : "";
 				const proposalState = proposalsForRun(factory_binding, status.manifest.task_id);
+				const autoReportSection = autoReport
+					? `\nReport saved: ${autoReport.report_json}\n${formatReportDigest(autoReport.results, { nodeCounts: autoReport.node_counts, nodeCountsError: autoReport.node_counts_error, learnedConstraints: autoReport.learned_constraints })}`
+					: "";
 				const text = `Run ${status.manifest.task_id} [${status.manifest.status}/${status.manifest.phase}]: ${status.results.length}/${total} result(s); pending: ${status.pending.join(", ") || "none"}.` +
 					(status.manifest.status === "error" && status.manifest.error ? `\nRun error: ${status.manifest.error}` : "") +
 					(factory_binding ? `\n${formatFactoryBinding(factory_binding)}` : "") +
 					learnedLine +
 					formatProposalSummaryLine(proposalState) +
 					`\n${formatAgentStates(status.agents, status.manifest.topology)}${errors.length ? `\nErrors:\n${errors.map(error => `- ${error}`).join("\n")}` : ""}` +
-					`\n${formatRunOutcome(status.outcome, status.agents)}\n${next}`;
+					`\n${formatRunOutcome(status.outcome, status.agents)}\n${next}${autoReportSection}`;
 				return response(text, {
 					...publicManifest(status.manifest), results: status.results, pending: status.pending, delivery_errors: status.delivery_errors, worker_errors: status.worker_errors,
 					agents: status.agents, outcome: status.outcome, timed_out: status.timed_out,
@@ -1570,6 +1621,7 @@ export default function (pi: ExtensionAPI) {
 					...(proposalState.proposals?.length ? { constraint_proposals: proposalState.proposals } : {}),
 					...(proposalState.error ? { proposal_evidence_error: proposalState.error } : {}),
 					...(status.cleanup_wait_reason ? { cleanup_wait_reason: status.cleanup_wait_reason } : {}),
+					...(autoReport ? { auto_report: true, report_json: autoReport.report_json, report: { status: "saved", ...autoReport } } : {}),
 				});
 			} catch (error) { return response(errorMessage(error), { status: "error", error: errorMessage(error) }, true); }
 		},
@@ -1613,6 +1665,7 @@ export default function (pi: ExtensionAPI) {
 						throw new Error(`Factory-managed run "${params.task_id}" supports only a read-only report: omit results and write_markdown (nothing is written, replaced or reconciled for it)`);
 					}
 					const report = service.readOnlyReport(params.task_id, ctx.cwd);
+					if (report.outcome.terminal) observedTerminalRuns.add(report.manifest.task_id);
 					const factory_binding = managedBindingFor(report.manifest);
 					const proposalState = proposalsForRun(factory_binding, report.manifest.task_id);
 					const proposalLine = formatProposalSummaryLine(proposalState).trimStart();
@@ -1635,6 +1688,9 @@ export default function (pi: ExtensionAPI) {
 					}, report.run_status === "error");
 				}
 				const paths = await service.report(params.task_id, params.results as BootstrapResult[] | undefined, params.write_markdown ?? false, buildMarkdownReport, ctx.cwd, signal);
+				if (params.results === undefined || service.status(params.task_id, ctx.cwd).outcome.terminal) {
+					observedTerminalRuns.add(params.task_id);
+				}
 				return response(`Report saved: ${paths.report_json}${paths.report_md ? ` (+ ${paths.report_md})` : ""}\n${formatReportDigest(paths.results, { nodeCounts: paths.node_counts, nodeCountsError: paths.node_counts_error, learnedConstraints: paths.learned_constraints })}`, { status: "saved", ...paths });
 			} catch (error) { return response(errorMessage(error), { status: "error", error: errorMessage(error) }, true); }
 		},
@@ -1729,6 +1785,7 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 	pi.on("session_start", async (_event, ctx) => {
+		observedTerminalRuns.clear();
 		stopWatchingRequests();
 		revokeManagerAuthority(activeAuthority);
 		sessionShutDown = false;
@@ -1776,6 +1833,7 @@ export default function (pi: ExtensionAPI) {
 		}
 	});
 	pi.on("session_shutdown", async () => {
+		observedTerminalRuns.clear();
 		stopWatchingRequests();
 		revokeManagerAuthority(activeAuthority);
 		activeAuthority = undefined;

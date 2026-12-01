@@ -502,7 +502,9 @@ test("status: redeliveries the dispatcher made are shown with the handoff, apart
 	assert.match(formatAgentStates(f.status().agents), /handoff in h-[0-9a-f]{32} queued: not accepted yet.*dispatcher re-sent it 1 time \(last Coms acknowledged\)/);
 	await f.second.beforeStart(fromDispatcher(d.woken[0].prompt));
 	assert.equal(f.status().agents[1].handoff?.state, "accepted");
-	assert.match(formatAgentStates(f.status().agents), /\[handoff in h-[0-9a-f]{32} accepted \(re-sent by the dispatcher\)\]/);
+	assert.match(f.status().agents[1].handoff?.handoff_id ?? "", /^h-[0-9a-f]{32}$/);
+	assert.match(formatAgentStates(f.status().agents), /\[handoff in accepted \(re-sent by the dispatcher\)\]/);
+	assert.doesNotMatch(formatAgentStates(f.status().agents), /h-[0-9a-f]{32}/);
 });
 
 // ---- the pieces the tool is made of ----

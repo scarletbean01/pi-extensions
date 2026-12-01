@@ -6,7 +6,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpath
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { BootstrapService, launchCommand, normalizeAgents, type ExecResult, type GenerateRequest } from "./lifecycle.ts";
+import { BootstrapService, launchCommand, normalizeAgents, STAGED_PLAN_MAX_BYTES, STAGED_PLAN_TTL_MS, type ExecResult, type GenerateRequest } from "./lifecycle.ts";
 import { modelMatches } from "./model-utils.ts";
 import { atomicJson, completionRecord, lockHeld, processAlive, publishExclusive, readJson, readyPath, resultPath, withRunLock, type WorkerConfig } from "./session-store.ts";
 import { gate, probeCommand } from "./test-harness.ts";
@@ -1408,4 +1408,146 @@ test("a built-in limit above a ceiling suggests setting a default", t => {
 	assert.throws(() => f.service.plan(request), /max_revisions.*built-in.*ceiling.*set a default.*graph.defaults.maxRevisions/i);
 	writeFileSync(path, JSON.stringify({ graph: { ceilings: { maxTotalAttempts: 7 } } }));
 	assert.throws(() => f.service.plan(request), /max_total_attempts.*built-in.*ceiling.*set a default.*graph.defaults.maxTotalAttempts/i);
+});
+
+test("staged dry-run plans persist under staged-plans, enforce TTL/lazy pruning, and fail closed on traversal, corruption, FIFOs, symlinks, and drift", async t => {
+	t.mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
+	const f = fixture(t);
+	const outsideMarker = join(f.root, "state", "outside-marker.json");
+	mkdirSync(join(f.root, "state"), { recursive: true });
+	writeFileSync(outsideMarker, JSON.stringify({ keep: true }));
+
+	const req: GenerateRequest = {
+		topology: "graph",
+		task: "Staged plan test",
+		project_cwd: f.cwd,
+		agents: [
+			{ node_id: "step1", persona: "first", sub_task: "Do work" },
+		],
+	};
+
+	const staged = f.service.stagePlan(req, { provider: "provider", id: "model" });
+	assert.match(staged.plan_id, /^plan-[0-9a-f]{32}$/);
+	const stagedDir = join(f.service.store.indexRoot, "staged-plans");
+	const stagedFile = join(stagedDir, `${staged.plan_id}.json`);
+	assert.equal(existsSync(stagedFile), true);
+	assert.equal(statSync(stagedFile).mode & 0o777, 0o600);
+	assert.equal(staged.plan.topology, "graph");
+
+	// Same plan_id + request_id launches once and replays idempotently.
+	const launched1 = await f.service.generateFromPlanId(staged.plan_id, "staged-req-1", { provider: "provider", id: "model" });
+	assert.equal(launched1.status, "applied");
+	const createCountAfterFirst = f.calls.filter(c => c[0] === "tab" && c[1] === "create").length;
+	const launched2 = await f.service.generateFromPlanId(staged.plan_id, "staged-req-1", { provider: "provider", id: "model" });
+	assert.equal(launched2.task_id, launched1.task_id);
+	assert.equal(f.calls.filter(c => c[0] === "tab" && c[1] === "create").length, createCountAfterFirst);
+
+	// Drift detection: changing persona model or skills fails closed.
+	writeFileSync(join(f.cwd, ".pi", "agents", "first.md"), "---\nname: first\nmodel: provider/other-model\ntools: read,bash\n---\nExact persona first\n");
+	await assert.rejects(
+		() => f.service.generateFromPlanId(staged.plan_id, "staged-req-drift-1", { provider: "provider", id: "model" }),
+		/drifted since dry_run.*dry_run: true/i,
+	);
+	writeFileSync(join(f.cwd, ".pi", "agents", "first.md"), "---\nname: first\nmodel: provider/model\nskills: \ntools: read,bash\n---\nExact persona first\n");
+	await assert.rejects(
+		() => f.service.generateFromPlanId(staged.plan_id, "staged-req-drift-2", { provider: "provider", id: "model" }),
+		/drifted since dry_run/i,
+	);
+	writeFileSync(join(f.cwd, ".pi", "agents", "first.md"), "---\nname: first\nmodel: provider/model\ntools: read,bash\n---\nExact persona first\n");
+
+	// Simple-identifier / traversal rejection.
+	for (const badId of ["", "../outside-marker", "a/b", "a\\b", "/etc/passwd", "..", ".hidden"]) {
+		await assert.rejects(
+			() => f.service.generateFromPlanId(badId, "bad-id"),
+			/plan_id|non-empty|simple identifier/i,
+		);
+	}
+
+	// Corrupt, oversized, symlinked, and FIFO staged plan files fail closed without blocking.
+	writeFileSync(join(stagedDir, "corrupt-plan.json"), "{not-json");
+	await assert.rejects(() => f.service.generateFromPlanId("corrupt-plan", "c1"), /Unusable staged plan/i);
+
+	writeFileSync(join(stagedDir, "tampered-ttl.json"), JSON.stringify({
+		...readJson<any>(stagedFile),
+		plan_id: "tampered-ttl",
+		expires_at: new Date(1_000_000 + STAGED_PLAN_TTL_MS * 10).toISOString(),
+	}));
+	await assert.rejects(() => f.service.generateFromPlanId("tampered-ttl", "c2"), /invalid TTL window/i);
+
+	writeFileSync(join(stagedDir, "oversized-plan.json"), "x".repeat(STAGED_PLAN_MAX_BYTES + 64));
+	await assert.rejects(() => f.service.generateFromPlanId("oversized-plan", "c3"), /oversized/i);
+
+	const linkTarget = join(f.root, "outside-staged.json");
+	writeFileSync(linkTarget, readFileSync(stagedFile));
+	symlinkSync(linkTarget, join(stagedDir, "linked-plan.json"));
+	await assert.rejects(() => f.service.generateFromPlanId("linked-plan", "c4"), /symlink/i);
+
+	const fifoPlan = join(stagedDir, "fifo-plan.json");
+	execFileSync("mkfifo", [fifoPlan], { timeout: 5_000 });
+	await assert.rejects(() => f.service.generateFromPlanId("fifo-plan", "c5"), /non-regular file|blocking read/i);
+
+	// Expiry and lazy pruning: advance clock past 1 hour TTL, stage a second plan, and verify expired plan is pruned while outside & symlink/FIFO files are left alone.
+	t.mock.timers.tick(STAGED_PLAN_TTL_MS);
+	await assert.rejects(() => f.service.generateFromPlanId(staged.plan_id, "expired-launch"), /expired.*dry_run: true/i);
+	assert.equal(existsSync(stagedFile), false);
+
+	const staged2 = f.service.stagePlan(req, { provider: "provider", id: "model" });
+	assert.equal(existsSync(join(stagedDir, `${staged2.plan_id}.json`)), true);
+	assert.equal(existsSync(outsideMarker), true, "pruning must never delete outside staged-plans");
+	assert.equal(existsSync(linkTarget), true, "pruning must never follow symlinks");
+});
+
+test("waitForStatus waits out cleanup_settle_ms on succeeded on_success runs (bounded by wait_ms) and skips wait on errors or wait_ms=0", async t => {
+	const f = fixture(t);
+	// 1. wait_ms > cleanup_settle_ms: waits out settle window and completes automatic cleanup before returning.
+	const run = await f.service.generate({
+		topology: "graph",
+		task: "Settle wait test",
+		project_cwd: f.cwd,
+		cleanup: "on_success",
+		cleanup_settle_ms: 60,
+		request_id: "settle-wait-1",
+		agents: [{ node_id: "only", persona: "first", sub_task: "Work" }],
+	}, { provider: "provider", id: "model" });
+	const cfg = readJson<WorkerConfig>(join(run.session_dir, "a1-only.config.json"));
+	atomicJson(resultPath(run.session_dir, cfg.instance_id), completionRecord(cfg, {
+		node_id: "only", agent_name: "first", status: "success", summary: "Done", detail: "",
+	}, "not_required", new Date().toISOString()));
+
+	// wait_ms = 0 does not wait out cleanup_settle_ms.
+	const immediate = await f.service.waitForStatus(run.task_id, 0, f.cwd);
+	assert.equal(immediate.manifest.status, "applied");
+	assert.equal(immediate.timed_out, false);
+
+	// wait_ms = 20 expires before 60ms settle window completes.
+	const shortWait = await f.service.waitForStatus(run.task_id, 20, f.cwd);
+	assert.equal(shortWait.manifest.status, "applied");
+	assert.equal(shortWait.timed_out, true);
+	assert.match(shortWait.cleanup_wait_reason ?? "", /cleanup_settle_ms/);
+
+	// wait_ms = 2000 completes settle wait and auto-cleans before returning.
+	const fullWait = await f.service.waitForStatus(run.task_id, 2000, f.cwd);
+	assert.equal(fullWait.timed_out, false);
+	assert.equal(fullWait.manifest.status, "cleaned");
+	assert.equal(fullWait.manifest.cleanup_trigger, "auto");
+
+	// 2. Non-succeeded terminal outcome returns immediately without waiting out cleanup_settle_ms.
+	const failedRun = await f.service.generate({
+		topology: "graph",
+		task: "Settle skip on failure",
+		project_cwd: f.cwd,
+		cleanup: "on_success",
+		cleanup_settle_ms: 5000,
+		request_id: "settle-wait-fail",
+		agents: [{ node_id: "only", persona: "first", sub_task: "Work" }],
+	}, { provider: "provider", id: "model" });
+	const failCfg = readJson<WorkerConfig>(join(failedRun.session_dir, "a1-only.config.json"));
+	atomicJson(resultPath(failedRun.session_dir, failCfg.instance_id), completionRecord(failCfg, {
+		node_id: "only", agent_name: "first", status: "failure", summary: "Broke", detail: "",
+	}, "not_required", new Date().toISOString()));
+	const t0 = Date.now();
+	const failedStatus = await f.service.waitForStatus(failedRun.task_id, 3000, f.cwd);
+	assert.ok(Date.now() - t0 < 500, "failed run should return immediately without waiting 5000ms settle");
+	assert.equal(failedStatus.timed_out, false);
+	assert.equal(failedStatus.manifest.status, "applied");
 });

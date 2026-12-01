@@ -61,12 +61,13 @@ function loaded(t: test.TestContext, model = "", exec?: (command: string, args: 
 	});
 	const execCalls: string[] = [];
 	const followUps: string[] = [];
+	const followUpEvents: Array<{ customType?: string; content: string; triggerTurn?: boolean }> = [];
 	const tools = new Map<string, any>();
 	const commands = new Map<string, any>();
 	const hooks = new Map<string, Function>();
 	const flags = new Set<string>();
 	let activeTools = ["read", "other_active"];
-	registerBootstrap({ getActiveTools: () => [...activeTools], setActiveTools: (names: string[]) => { activeTools = [...names]; }, sendMessage: (message: { content: string }) => followUps.push(message.content), registerTool: (tool: any) => { tools.set(tool.name, tool); if (tool.defaultActive !== false) activeTools.push(tool.name); }, registerCommand: (name: string, command: any) => commands.set(name, command), on: (name: string, handler: Function) => hooks.set(name, handler), registerFlag: (name: string) => flags.add(name), getFlag: (name: string) => flags.has(name) && process.argv.includes(`--${name}`) ? "/worker-config" : undefined, exec: async (command: string, args: string[]) => {
+	registerBootstrap({ getActiveTools: () => [...activeTools], setActiveTools: (names: string[]) => { activeTools = [...names]; }, sendMessage: (message: { customType?: string; content: string }, options?: { triggerTurn?: boolean }) => { followUps.push(message.content); followUpEvents.push({ customType: message.customType, content: message.content, triggerTurn: options?.triggerTurn }); }, registerTool: (tool: any) => { tools.set(tool.name, tool); if (tool.defaultActive !== false) activeTools.push(tool.name); }, registerCommand: (name: string, command: any) => commands.set(name, command), on: (name: string, handler: Function) => hooks.set(name, handler), registerFlag: (name: string) => flags.add(name), getFlag: (name: string) => flags.has(name) && process.argv.includes(`--${name}`) ? "/worker-config" : undefined, exec: async (command: string, args: string[]) => {
 		execCalls.push(command);
 		return exec?.(command, args) ?? { stdout: "", stderr: "", code: 0 };
 	} } as any);
@@ -85,7 +86,7 @@ function loaded(t: test.TestContext, model = "", exec?: (command: string, args: 
 			},
 		},
 	};
-	return { get activeTools() { return [...activeTools]; }, setActiveTools: (names: string[]) => { activeTools = [...names]; }, root, cwd, home, agentDir, stateDir: join(root, "state"), exec, ctx, tools, commands, hooks, widgets, notifications, followUps, execCalls, get redraws() { return redraws; }, call: (name: string, params: unknown) => tools.get(name).execute("call-1", params, undefined, undefined, ctx) };
+	return { get activeTools() { return [...activeTools]; }, setActiveTools: (names: string[]) => { activeTools = [...names]; }, root, cwd, home, agentDir, stateDir: join(root, "state"), exec, ctx, tools, commands, hooks, widgets, notifications, followUps, followUpEvents, execCalls, get redraws() { return redraws; }, call: (name: string, params: unknown) => tools.get(name).execute("call-1", params, undefined, undefined, ctx) };
 }
 
 test("dispatcher schemas stay within a reduced serialized budget", t => {
@@ -94,8 +95,7 @@ test("dispatcher schemas stay within a reduced serialized budget", t => {
 	const characters = JSON.stringify(schemas).length;
 	t.diagnostic(`Eight dispatcher schemas: ${characters} serialized characters`);
 	const validation = JSON.stringify(schemas.map(({ name, parameters }) => ({ name, parameters })), (key, value) => key === "description" ? undefined : value);
-	// Captured from e6e59f8 with the same JSON Schema constructors: only descriptions may change.
-	assert.equal(createHash("sha256").update(validation).digest("hex"), "2ab6bd38c999fb53b8c8990dea7989e2e7d9d92bf7e9c368eb6187304be07b19");
+	assert.equal(createHash("sha256").update(validation).digest("hex"), "902e4475e5502dc617462e34b66b049fe344ccaba89b13a2645df52547027775");
 	// Before trimming: 35,215 characters with these same JSON Schema constructors.
 	assert.ok(characters < 25000, `schema budget exceeded: ${characters}`);
 	assert.equal(schemas.length, 8);
@@ -3086,4 +3086,409 @@ test("/factory submit retry of an accepted reference is not pre-blocked by damag
 	assert.match(fresh.notifications.at(-1)![0], /missing retained version v2/);
 	const missing = await first.call("factory_inspect", { action: "receipt", factory_id: published.factory_id, reference: "Ref-New" });
 	assert.equal(missing.isError, true);
+});
+
+test("bootstrap_generate dry_run stages plan_id and launches via { plan_id, request_id } while rejecting mixed overrides and keeping activate-once policy", async t => {
+	const previousHerdr = { HERDR_ENV: process.env.HERDR_ENV, HERDR_PANE_ID: process.env.HERDR_PANE_ID };
+	t.after(() => {
+		for (const [key, value] of Object.entries(previousHerdr)) {
+			if (value === undefined) delete process.env[key]; else process.env[key] = value;
+		}
+	});
+	process.env.HERDR_ENV = "1";
+	process.env.HERDR_PANE_ID = "dispatcher";
+	let tabSeq = 0;
+	const tabs: Array<{ tab_id: string; pane_id: string; terminal_id: string; label: string }> = [];
+	const f = loaded(t, "provider/model", (_command, args) => {
+		const ok = (result: unknown) => ({ code: 0, stdout: JSON.stringify({ result }), stderr: "" });
+		if (args[0] === "pane" && args[1] === "get") return ok({ pane: { workspace_id: "w" } });
+		if (args[0] === "tab" && args[1] === "create") {
+			const id = String(++tabSeq);
+			const tab = { tab_id: id, pane_id: id, terminal_id: id, label: args[args.indexOf("--label") + 1] };
+			tabs.push(tab);
+			return ok({ tab, root_pane: tab });
+		}
+		if (args[0] === "pane" && args[1] === "run") {
+			const tab = tabs.find(item => item.pane_id === args[2])!;
+			const [task_id, instance_id] = tab.label.split(":");
+			const dir = join(f.cwd, ".pi", "agent-sessions", task_id);
+			const cfg = readJson<WorkerConfig>(join(dir, `${instance_id}.config.json`));
+			const ready = { task_id, token: cfg.token, instance_id, name: instance_id, pid: process.pid, session_id: instance_id, endpoint: "/unused", model: "provider/model" };
+			const registry = join(cfg.coms_dir, "projects", cfg.coms_project, "agents");
+			mkdirSync(registry, { recursive: true });
+			atomicJson(join(registry, `${instance_id}.json`), ready);
+			atomicJson(readyPath(dir, instance_id), ready);
+			return ok({});
+		}
+		if (args[0] === "api" && args[1] === "snapshot") return ok({ workspaces: [{ workspace_id: "w" }], tabs, panes: tabs });
+		if (args[0] === "tab" && args[1] === "close") return ok({});
+		return ok({});
+	});
+	await f.hooks.get("session_start")!({}, f.ctx);
+	await f.hooks.get("resources_discover")!({ cwd: f.cwd, reason: "startup" }, f.ctx);
+	assert.deepEqual(f.activeTools, ["read", "other_active", "bootstrap_generate"]);
+
+	const dry = await reviewPlan(f, true);
+	assert.equal(dry.isError, undefined, text(dry));
+	const planId = dry.details.plan_id as string;
+	assert.match(planId, /^plan-[0-9a-f]{32}$/);
+	assert.match(text(dry), new RegExp(planId));
+	assert.deepEqual(f.activeTools, ["read", "other_active", "bootstrap_generate"], "dry_run does not activate run tools");
+
+	// Reject combining plan_id with inline plan fields or dry_run: true.
+	const mixed = await f.call("bootstrap_generate", { plan_id: planId, topology: "team" });
+	assert.equal(mixed.isError, true);
+	assert.match(text(mixed), /Cannot combine plan_id with inline plan field/i);
+	const mixedDry = await f.call("bootstrap_generate", { plan_id: planId, dry_run: true });
+	assert.equal(mixedDry.isError, true);
+	assert.match(text(mixedDry), /Cannot combine plan_id with dry_run/i);
+	const missingBoth = await f.call("bootstrap_generate", {});
+	assert.equal(missingBoth.isError, true);
+	assert.match(text(missingBoth), /Missing required parameter/i);
+
+	// Launch via { plan_id, request_id } and verify activate-once + idempotency.
+	const launch1 = await f.call("bootstrap_generate", { plan_id: planId, request_id: "tool-staged-1" });
+	assert.equal(launch1.isError, undefined, text(launch1));
+	for (const tool of ["bootstrap_status", "bootstrap_report", "bootstrap_cancel", "bootstrap_cleanup"]) {
+		assert.ok(f.activeTools.includes(tool), tool);
+	}
+	const tabCountAfterLaunch1 = tabs.length;
+	const launch2 = await f.call("bootstrap_generate", { plan_id: planId, request_id: "tool-staged-1" });
+	assert.equal(launch2.isError, undefined, text(launch2));
+	assert.equal(launch2.details.task_id, launch1.details.task_id);
+	assert.equal(tabs.length, tabCountAfterLaunch1);
+});
+
+test("bootstrap_status suppresses duplicate cleanup triggerTurn after terminal observation while keeping wake-ups for unobserved runs", async t => {
+	t.mock.timers.enable({ apis: ["Date", "setInterval"], now: 1_000_000 });
+	const previousHerdr = { HERDR_ENV: process.env.HERDR_ENV, HERDR_PANE_ID: process.env.HERDR_PANE_ID };
+	t.after(() => {
+		for (const [key, value] of Object.entries(previousHerdr)) {
+			if (value === undefined) delete process.env[key]; else process.env[key] = value;
+		}
+	});
+	process.env.HERDR_ENV = "1";
+	process.env.HERDR_PANE_ID = "dispatcher";
+	let tabSeq = 0;
+	const tabs: Array<{ tab_id: string; pane_id: string; terminal_id: string; label: string }> = [];
+	const configs = new Map<string, WorkerConfig>();
+	const f = loaded(t, "provider/model", (_command, args) => {
+		const ok = (result: unknown) => ({ code: 0, stdout: JSON.stringify({ result }), stderr: "" });
+		if (args[0] === "pane" && args[1] === "get") return ok({ pane: { workspace_id: "w" } });
+		if (args[0] === "tab" && args[1] === "create") {
+			const id = String(++tabSeq);
+			const tab = { tab_id: id, pane_id: id, terminal_id: id, label: args[args.indexOf("--label") + 1] };
+			tabs.push(tab);
+			return ok({ tab, root_pane: tab });
+		}
+		if (args[0] === "pane" && args[1] === "run") {
+			const tab = tabs.find(item => item.pane_id === args[2])!;
+			const [task_id, instance_id] = tab.label.split(":");
+			const dir = join(f.cwd, ".pi", "agent-sessions", task_id);
+			const cfg = readJson<WorkerConfig>(join(dir, `${instance_id}.config.json`));
+			configs.set(task_id, cfg);
+			const ready = { task_id, token: cfg.token, instance_id, name: instance_id, pid: process.pid, session_id: instance_id, endpoint: "/unused", model: "provider/model" };
+			const registry = join(cfg.coms_dir, "projects", cfg.coms_project, "agents");
+			mkdirSync(registry, { recursive: true });
+			atomicJson(join(registry, `${instance_id}.json`), ready);
+			atomicJson(readyPath(dir, instance_id), ready);
+			return ok({});
+		}
+		if (args[0] === "api" && args[1] === "snapshot") return ok({ workspaces: [{ workspace_id: "w" }], tabs, panes: tabs });
+		if (args[0] === "tab" && args[1] === "close") {
+			const idx = tabs.findIndex(item => item.tab_id === args[2]);
+			if (idx >= 0) tabs.splice(idx, 1);
+			return ok({});
+		}
+		return ok({});
+	});
+	t.after(() => f.hooks.get("session_shutdown")!());
+	const tick = async (ms: number) => {
+		t.mock.timers.tick(ms);
+		await new Promise<void>(resolve => setImmediate(resolve));
+	};
+	const launchGraph = async (name: string) => {
+		const res = await f.call("bootstrap_generate", {
+			topology: "graph", task: name, project_cwd: f.cwd, request_id: name, cleanup: "on_success", cleanup_settle_ms: 3000,
+			agents: [{ node_id: "only", persona: "reviewer", sub_task: "Review" }],
+		});
+		const taskId = res.details.task_id as string;
+		const cfg = configs.get(taskId)!;
+		return { taskId, cfg };
+	};
+
+	// 1. Observed terminal via bootstrap_status -> widget cleanup suppresses triggerTurn.
+	const obsStatus = await launchGraph("observed-status");
+	// Non-terminal observation first does NOT suppress later wake-up if run isn't observed terminal later,
+	// so verify terminal observation suppresses triggerTurn:
+	atomicJson(resultPath(obsStatus.cfg.session_dir, obsStatus.cfg.instance_id), completionRecord(obsStatus.cfg, {
+		node_id: "only", agent_name: "reviewer", status: "success", summary: "Done", detail: "",
+	}, "not_required", new Date().toISOString()));
+	await tick(1000);
+	const immediate = await f.call("bootstrap_status", { task_id: obsStatus.taskId });
+	assert.equal(immediate.details.outcome.terminal, true);
+	await tick(3000);
+	const obsEvent = f.followUpEvents.find(ev => ev.content.includes(obsStatus.taskId));
+	assert.ok(obsEvent, "expected display cleanup follow-up message");
+	assert.equal(obsEvent.triggerTurn, false, "triggerTurn must be suppressed after terminal observation");
+
+	// 2. Unobserved terminal (only non-terminal bootstrap_status was called) -> triggerTurn stays true.
+	const unobs = await launchGraph("unobserved");
+	const nonTerminal = await f.call("bootstrap_status", { task_id: unobs.taskId });
+	assert.equal(nonTerminal.details.outcome.terminal, false);
+	atomicJson(resultPath(unobs.cfg.session_dir, unobs.cfg.instance_id), completionRecord(unobs.cfg, {
+		node_id: "only", agent_name: "reviewer", status: "success", summary: "Done", detail: "",
+	}, "not_required", new Date().toISOString()));
+	await tick(4000);
+	const unobsEvent = f.followUpEvents.find(ev => ev.content.includes(unobs.taskId));
+	assert.ok(unobsEvent);
+	assert.equal(unobsEvent.triggerTurn, true, "unobserved terminal run must still wake parent");
+
+	// 3. Observed via bootstrap_report in this session -> suppresses triggerTurn; session_start clears tracking.
+	const obsReport = await launchGraph("observed-report");
+	atomicJson(resultPath(obsReport.cfg.session_dir, obsReport.cfg.instance_id), completionRecord(obsReport.cfg, {
+		node_id: "only", agent_name: "reviewer", status: "success", summary: "Done", detail: "",
+	}, "not_required", new Date().toISOString()));
+	const rep = await f.call("bootstrap_report", { task_id: obsReport.taskId });
+	assert.equal(rep.isError, undefined, text(rep));
+	await tick(4000);
+	const repEvent = f.followUpEvents.find(ev => ev.content.includes(obsReport.taskId));
+	assert.ok(repEvent);
+	assert.equal(repEvent.triggerTurn, false, "bootstrap_report terminal observation suppresses triggerTurn");
+});
+
+test("bootstrap_status auto_report defaults and factory-managed refusals", async t => {
+	const previousHerdr = { HERDR_ENV: process.env.HERDR_ENV, HERDR_PANE_ID: process.env.HERDR_PANE_ID };
+	t.after(() => {
+		for (const [key, value] of Object.entries(previousHerdr)) {
+			if (value === undefined) delete process.env[key]; else process.env[key] = value;
+		}
+	});
+	process.env.HERDR_ENV = "1";
+	process.env.HERDR_PANE_ID = "dispatcher";
+	let tabSeq = 0;
+	const tabs: Array<{ tab_id: string; pane_id: string; terminal_id: string; label: string }> = [];
+	const configs = new Map<string, WorkerConfig>();
+	const f = loaded(t, "provider/model", (_command, args) => {
+		const ok = (result: unknown) => ({ code: 0, stdout: JSON.stringify({ result }), stderr: "" });
+		if (args[0] === "pane" && args[1] === "get") return ok({ pane: { workspace_id: "w" } });
+		if (args[0] === "tab" && args[1] === "create") {
+			const id = String(++tabSeq);
+			const tab = { tab_id: id, pane_id: id, terminal_id: id, label: args[args.indexOf("--label") + 1] };
+			tabs.push(tab);
+			return ok({ tab, root_pane: tab });
+		}
+		if (args[0] === "pane" && args[1] === "run") {
+			const tab = tabs.find(item => item.pane_id === args[2])!;
+			const [task_id, instance_id] = tab.label.split(":");
+			const dir = join(f.cwd, ".pi", "agent-sessions", task_id);
+			const cfg = readJson<WorkerConfig>(join(dir, `${instance_id}.config.json`));
+			configs.set(task_id, cfg);
+			const ready = { task_id, token: cfg.token, instance_id, name: instance_id, pid: process.pid, session_id: instance_id, endpoint: "/unused", model: "provider/model" };
+			const registry = join(cfg.coms_dir, "projects", cfg.coms_project, "agents");
+			mkdirSync(registry, { recursive: true });
+			atomicJson(join(registry, `${instance_id}.json`), ready);
+			atomicJson(readyPath(dir, instance_id), ready);
+			return ok({});
+		}
+		if (args[0] === "api" && args[1] === "snapshot") return ok({ workspaces: [{ workspace_id: "w" }], tabs, panes: tabs });
+		if (args[0] === "tab" && args[1] === "close") {
+			const idx = tabs.findIndex(item => item.tab_id === args[2]);
+			if (idx >= 0) tabs.splice(idx, 1);
+			return ok({});
+		}
+		return ok({});
+	});
+	t.after(() => f.hooks.get("session_shutdown")!());
+
+	// 1. Standalone run with wait_ms > 0: auto-cleans after settle wait, saves report.json, appends digest.
+	const cleanRun = await f.call("bootstrap_generate", {
+		topology: "graph", task: "Auto report clean", project_cwd: f.cwd, request_id: "auto-rep-1",
+		cleanup: "on_success", cleanup_settle_ms: 20,
+		agents: [{ node_id: "only", persona: "reviewer", sub_task: "Review" }],
+	});
+	const cleanId = cleanRun.details.task_id as string;
+	const cleanCfg = configs.get(cleanId)!;
+	atomicJson(resultPath(cleanCfg.session_dir, cleanCfg.instance_id), completionRecord(cleanCfg, {
+		node_id: "only", agent_name: "reviewer", status: "success", summary: "Clean review", detail: "",
+	}, "not_required", new Date().toISOString()));
+
+	// Immediate poll (wait_ms omitted) defaults auto_report to false -> no report.json written.
+	const pollNoReport = await f.call("bootstrap_status", { task_id: cleanId });
+	assert.equal(pollNoReport.isError, undefined, text(pollNoReport));
+	assert.equal(existsSync(join(cleanCfg.session_dir, "report.json")), false);
+
+	// Blocking wait_ms > 0 defaults auto_report to true -> settles cleanup, writes report.json, appends digest.
+	const blocking = await f.call("bootstrap_status", { task_id: cleanId, wait_ms: 2000 });
+	assert.equal(blocking.isError, undefined, text(blocking));
+	assert.equal(blocking.details.status, "cleaned");
+	assert.equal(blocking.details.auto_report, true);
+	assert.equal(existsSync(join(cleanCfg.session_dir, "report.json")), true);
+	assert.match(text(blocking), /Report saved:/);
+	assert.match(text(blocking), /Clean review/);
+
+	// Idempotent second call with auto_report: true.
+	const again = await f.call("bootstrap_status", { task_id: cleanId, auto_report: true });
+	assert.equal(again.isError, undefined, text(again));
+	assert.equal(again.details.auto_report, true);
+	assert.match(text(again), /Clean review/);
+
+	// Explicit auto_report: false suppresses report writing even with wait_ms > 0.
+	const optOutRun = await f.call("bootstrap_generate", {
+		topology: "team", task: "Opt out report", project_cwd: f.cwd, request_id: "auto-rep-optout",
+		agents: [{ node_id: "only", persona: "reviewer", sub_task: "Review" }],
+	});
+	const optOutId = optOutRun.details.task_id as string;
+	const optOutCfg = configs.get(optOutId)!;
+	atomicJson(resultPath(optOutCfg.session_dir, optOutCfg.instance_id), completionRecord(optOutCfg, {
+		node_id: "only", agent_name: "reviewer", status: "success", summary: "Done", detail: "",
+	}, "not_required", new Date().toISOString()));
+	const optOutRes = await f.call("bootstrap_status", { task_id: optOutId, wait_ms: 1000, auto_report: false });
+	assert.equal(optOutRes.isError, undefined, text(optOutRes));
+	assert.equal(optOutRes.details.auto_report, undefined);
+	assert.equal(existsSync(join(optOutCfg.session_dir, "report.json")), false);
+
+	// needs_attention run does not auto-write report.json even with wait_ms > 0.
+	const attnRun = await f.call("bootstrap_generate", {
+		topology: "team", task: "Attention run", project_cwd: f.cwd, request_id: "auto-rep-attn",
+		agents: [{ node_id: "only", persona: "reviewer", sub_task: "Review" }],
+	});
+	const attnId = attnRun.details.task_id as string;
+	const attnCfg = configs.get(attnId)!;
+	atomicJson(readyPath(attnCfg.session_dir, attnCfg.instance_id), { ...readJson<any>(readyPath(attnCfg.session_dir, attnCfg.instance_id)), pid: 2147483646 });
+	const attnStatus = await f.call("bootstrap_status", { task_id: attnId, wait_ms: 500 });
+	assert.equal(attnStatus.details.outcome.state, "needs_attention");
+	assert.equal(existsSync(join(attnCfg.session_dir, "report.json")), false);
+
+	// 2. Factory-managed run: omitted auto_report is false; explicit auto_report: true is refused.
+	const savedFactoryDir = process.env.PI_FACTORY_STATE_DIR;
+	process.env.PI_FACTORY_STATE_DIR = join(f.root, "factory-state");
+	t.after(() => {
+		if (savedFactoryDir === undefined) delete process.env.PI_FACTORY_STATE_DIR;
+		else process.env.PI_FACTORY_STATE_DIR = savedFactoryDir;
+	});
+	const ops = factoryOperations(defaultFactoryStorePath(), new BootstrapService({
+		exec: async (_c, args) => f.exec!( _c, args),
+		extensionDir: dirname(dirname(fileURLToPath(import.meta.url))),
+	}));
+	const published = ops({
+		action: "publish", name: "auto-rep-factory", sessionModel: { provider: "provider", id: "model", thinkingLevel: "medium" },
+		draft: { topology: "graph", task: "Factory auto report", project_cwd: f.cwd, agents: [{ node_id: "only", persona: "reviewer", sub_task: "Review" }] },
+	});
+	const authority = createManagerAuthority();
+	ops({ action: "resume", factory_id: published.factory_id, authority });
+	ops({ action: "submit", factory_id: published.factory_id, reference: "r1", brief: "Work", authority });
+	const factoryLaunch = await ops({ action: "launch", factory_id: published.factory_id, authority });
+	const fCfg = readJson<WorkerConfig>(join(factoryLaunch.manifest.session_dir, `${factoryLaunch.manifest.pane_manifest[0].instance_id}.config.json`));
+	atomicJson(resultPath(fCfg.session_dir, fCfg.instance_id), completionRecord(fCfg, {
+		node_id: "only", agent_name: "reviewer", status: "success", summary: "Factory done", detail: "",
+	}, "not_required", new Date().toISOString()));
+
+	const factoryStatusWait = await f.call("bootstrap_status", { task_id: factoryLaunch.task_id, wait_ms: 1000 });
+	assert.equal(factoryStatusWait.isError, undefined, text(factoryStatusWait));
+	assert.equal(existsSync(join(factoryLaunch.manifest.session_dir, "report.json")), false, "factory run must never auto-write report.json");
+	assert.equal(factoryStatusWait.details.auto_report, undefined);
+
+	const factoryRefused = await f.call("bootstrap_status", { task_id: factoryLaunch.task_id, auto_report: true });
+	assert.equal(factoryRefused.isError, true);
+	assert.match(text(factoryRefused), /auto_report is forbidden for factory-managed/i);
+});
+
+test("bootstrap_status compacts healthy settled graph text while keeping full diagnostics on unhealthy edges and in details", async t => {
+	const previousHerdr = { HERDR_ENV: process.env.HERDR_ENV, HERDR_PANE_ID: process.env.HERDR_PANE_ID };
+	t.after(() => {
+		for (const [key, value] of Object.entries(previousHerdr)) {
+			if (value === undefined) delete process.env[key]; else process.env[key] = value;
+		}
+	});
+	process.env.HERDR_ENV = "1";
+	process.env.HERDR_PANE_ID = "dispatcher";
+	let tabSeq = 0;
+	const tabs: Array<{ tab_id: string; pane_id: string; terminal_id: string; label: string }> = [];
+	const configs = new Map<string, WorkerConfig>();
+	const f = loaded(t, "provider/model", (_command, args) => {
+		const ok = (result: unknown) => ({ code: 0, stdout: JSON.stringify({ result }), stderr: "" });
+		if (args[0] === "pane" && args[1] === "get") return ok({ pane: { workspace_id: "w" } });
+		if (args[0] === "tab" && args[1] === "create") {
+			const id = String(++tabSeq);
+			const tab = { tab_id: id, pane_id: id, terminal_id: id, label: args[args.indexOf("--label") + 1] };
+			tabs.push(tab);
+			return ok({ tab, root_pane: tab });
+		}
+		if (args[0] === "pane" && args[1] === "run") {
+			const tab = tabs.find(item => item.pane_id === args[2])!;
+			const [task_id, instance_id] = tab.label.split(":");
+			const dir = join(f.cwd, ".pi", "agent-sessions", task_id);
+			const cfg = readJson<WorkerConfig>(join(dir, `${instance_id}.config.json`));
+			configs.set(`${task_id}:${cfg.node_id}`, cfg);
+			const ready = { task_id, token: cfg.token, instance_id, name: instance_id, pid: process.pid, session_id: instance_id, endpoint: "/unused", model: "provider/model" };
+			const registry = join(cfg.coms_dir, "projects", cfg.coms_project, "agents");
+			mkdirSync(registry, { recursive: true });
+			atomicJson(join(registry, `${instance_id}.json`), ready);
+			atomicJson(readyPath(dir, instance_id), ready);
+			return ok({});
+		}
+		if (args[0] === "api" && args[1] === "snapshot") return ok({ workspaces: [{ workspace_id: "w" }], tabs, panes: tabs });
+		if (args[0] === "tab" && args[1] === "close") return ok({});
+		return ok({});
+	});
+	t.after(() => f.hooks.get("session_shutdown")!());
+
+	const run = await f.call("bootstrap_generate", {
+		topology: "graph", task: "Compact settled graph", project_cwd: f.cwd, request_id: "compact-graph-1", cleanup: "manual",
+		agents: [
+			{ node_id: "src", persona: "reviewer", sub_task: "Source" },
+			{ node_id: "dst", persona: "reviewer", depends_on: ["src"], sub_task: "Dest" },
+		],
+	});
+	const taskId = run.details.task_id as string;
+	const cSrc = configs.get(`${taskId}:src`)!;
+	const cDst = configs.get(`${taskId}:dst`)!;
+	const compSrc = {
+		...completionRecord(cSrc, { agent_name: "reviewer", node_id: "src", status: "success", summary: "Src done", detail: "" }, "sent", new Date().toISOString()),
+		edge_deliveries: { [cDst.instance_id]: { state: "sent", updated_at: new Date().toISOString() } },
+	};
+	atomicJson(resultPath(cSrc.session_dir, cSrc.instance_id), compSrc);
+	const digest = inputDigest(compSrc.result);
+	const hId = handoffId({
+		run_id: taskId, source_attempt_id: cSrc.attempt_id!, destination_node_id: "dst",
+		destination_attempt_id: cDst.attempt_id!, input_digest: digest,
+	});
+	atomicJson(join(cDst.session_dir, `${cDst.instance_id}.from-${cSrc.instance_id}.handoff-offer.json`), {
+		version: 1, handoff_id: hId, run_id: taskId, state: "queued",
+		source: { node_id: "src", attempt_id: cSrc.attempt_id, instance_id: cSrc.instance_id, persona_name: "reviewer" },
+		destination: { node_id: "dst", attempt_id: cDst.attempt_id, instance_id: cDst.instance_id },
+		input_digest: digest, result_path: resultPath(cSrc.session_dir, cSrc.instance_id), offered_at: new Date().toISOString(),
+	});
+
+	// While queued (not yet accepted), full 32-char handoff ID and [edges: src=fired] remain visible.
+	const queuedStatus = await f.call("bootstrap_status", { task_id: taskId });
+	assert.match(text(queuedStatus), new RegExp(hId));
+	assert.match(text(queuedStatus), /\[edges: src=fired\]/);
+
+	// Once accepted and settled cleanly, 32-char handoff ID and [edges: src=fired] are omitted from LLM text, while preserved in details.
+	atomicJson(join(cDst.session_dir, `${cDst.instance_id}.from-${cSrc.instance_id}.handoff.json`), {
+		version: 1, handoff_id: hId, state: "accepted", run_id: taskId,
+		source: { node_id: "src", attempt_id: cSrc.attempt_id, instance_id: cSrc.instance_id, session_id: cSrc.instance_id },
+		destination: { node_id: "dst", attempt_id: cDst.attempt_id, instance_id: cDst.instance_id },
+		input_digest: digest, offer: "matched", accepted_at: new Date().toISOString(),
+	});
+	atomicJson(resultPath(cDst.session_dir, cDst.instance_id), completionRecord(cDst, {
+		agent_name: "reviewer", node_id: "dst", status: "success", summary: "Dst done", detail: "",
+	}, "not_required", new Date().toISOString()));
+
+	const settledStatus = await f.call("bootstrap_status", { task_id: taskId });
+	assert.doesNotMatch(text(settledStatus), /h-[0-9a-f]{32}/);
+	assert.doesNotMatch(text(settledStatus), /\[edges:/);
+	assert.match(text(settledStatus), /\[handoff in accepted\]/);
+	assert.match(text(settledStatus), /\[handoff out -> a2-dst accepted\]/);
+	const dstDetails = (settledStatus.details.agents as any[]).find(a => a.node_id === "dst");
+	assert.equal(dstDetails.handoff.handoff_id, hId);
+	assert.deepEqual(dstDetails.edge_states, { src: "fired" });
+
+	// If dst had an error / needs_attention despite accepted handoff, full handoff ID and edge state stay visible.
+	atomicJson(join(cDst.session_dir, `${cDst.instance_id}.error.json`), { version: 1, task_id: taskId, token: cDst.token, instance_id: cDst.instance_id, node_id: "dst", error: "boom", recorded_at: new Date().toISOString() });
+	const erroredStatus = await f.call("bootstrap_status", { task_id: taskId });
+	assert.match(text(erroredStatus), new RegExp(hId));
+	assert.match(text(erroredStatus), /\[edges: src=fired\]/);
 });

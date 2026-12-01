@@ -1166,8 +1166,9 @@ test("a three-node loop shows the current outbound handoff and keeps its attempt
 	assert.match(formatPlan(f.service.plan({ ...plan, project_cwd: f.cwd }, model)), /↺ 1\/3\s+↺ 1\/3\s+↺ 1\/3/);
 	await builder.complete(complete("Build one"));
 	await tester.deliverNotification(builder);
-	const oldHandoff = states(f).match(/a1-n1 .*handoff out (\S+) accepted/)?.[1];
+	const oldHandoff = f.status().agents[0].handoff_out?.handoff_id;
 	assert.ok(oldHandoff);
+	assert.match(states(f), /a1-n1 .*\[handoff out accepted\]/);
 	await tester.complete(complete("Test one"));
 	await reviewer.deliverNotification(tester);
 	await reviewer.complete(complete("Needs coverage", "revise"));
