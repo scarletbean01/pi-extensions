@@ -1,6 +1,6 @@
 // Shared per-agent model resolution utilities for bootstrap launches.
 
-import { isRecord, readStartupJson, STARTUP_EVIDENCE_MAX_BYTES } from "./session-store.ts";
+import { isRecord, readConfigJson, STARTUP_EVIDENCE_MAX_BYTES } from "./session-store.ts";
 
 export interface ResolvedModel {
 	model: string;
@@ -21,12 +21,12 @@ export function isThinkingLevel(value: unknown): value is string {
 const THINKING_CHOICES = [...THINKING_LEVELS].join(", ");
 const FULL_MODEL_ID = /^[^\s/:]+\/[^\s/]+(?:\/[^\s/]+)*$/;
 
-/** Load an optional bootstrap configuration shared by the planning validators using the guarded startup reader. */
+/** Load an optional bootstrap configuration shared by planning/widget readers using the symlink-safe guarded reader. */
 export function readBootstrapConfig(path: string): Record<string, unknown> {
 	const invalid = (reason: string) => new Error(`${path}: configuration file ${reason}`);
 	let config: unknown;
 	try {
-		config = readStartupJson<unknown>(path, "configuration file", STARTUP_EVIDENCE_MAX_BYTES);
+		config = readConfigJson<unknown>(path, "configuration file", STARTUP_EVIDENCE_MAX_BYTES);
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
 		if (error instanceof SyntaxError) throw invalid(`contains invalid JSON (${error.message})`);

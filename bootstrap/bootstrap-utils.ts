@@ -69,22 +69,25 @@ export interface AgentDef {
  * If the document has no frontmatter delimiters, the entire input is
  * returned as `body` with empty `fields`.
  */
-export function parseFrontmatter(raw: string): { fields: Record<string, string>; body: string } {
+export function parseFrontmatter(raw: string): { fields: Record<string, string>; body: string; duplicateKeys?: Set<string> } {
 	raw = raw.replace(/\r\n/g, "\n");
 	const match = raw.match(/^---[ \t]*\n([\s\S]*?)\n---[ \t]*(?:\n|$)([\s\S]*)$/);
 	if (!match) return { fields: {}, body: raw };
 	const fields: Record<string, string> = {};
+	const duplicateKeys = new Set<string>();
 	for (const line of match[1].split("\n")) {
 		const idx = line.indexOf(":");
 		if (idx > 0) {
+			const key = line.slice(0, idx).trim();
 			let value = line.slice(idx + 1).trim();
 			if (value.length >= 2 && (value[0] === '"' || value[0] === "'") && value.at(-1) === value[0]) {
 				value = value.slice(1, -1);
 			}
-			fields[line.slice(0, idx).trim()] = value;
+			if (Object.hasOwn(fields, key)) duplicateKeys.add(key);
+			fields[key] = value;
 		}
 	}
-	return { fields, body: match[2].trim() };
+	return { fields, body: match[2].trim(), ...(duplicateKeys.size > 0 ? { duplicateKeys } : {}) };
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -98,10 +101,14 @@ export function parseFrontmatter(raw: string): { fields: Record<string, string>;
 export function parseAgentFile(filePath: string): AgentDef | null {
 	try {
 		const raw = readFileSync(filePath, "utf-8");
-		const { fields: frontmatter, body } = parseFrontmatter(raw);
+		const { fields: frontmatter, body, duplicateKeys } = parseFrontmatter(raw);
 		const resolvedPath = resolve(filePath);
 		const frontmatterErrors: Record<string, string> = {};
 		const parseBooleanField = (key: "inherit_extensions" | "inherit_mcp"): boolean | undefined => {
+			if (duplicateKeys?.has(key)) {
+				frontmatterErrors[key] = `${resolvedPath} ("${key}"): duplicate frontmatter key is not allowed.`;
+				return undefined;
+			}
 			const val = frontmatter[key];
 			if (val === undefined) return undefined;
 			const normalized = val.trim().toLowerCase();

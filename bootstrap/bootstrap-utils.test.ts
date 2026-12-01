@@ -235,4 +235,20 @@ test("agent parsing supports inherit_extensions and inherit_mcp booleans and rec
 	assert.match(parsedBad?.frontmatterErrors?.inherit_extensions ?? "", /inherit_extensions.*expected "true" or "false"/);
 	assert.match(parsedBad?.frontmatterErrors?.inherit_mcp ?? "", /inherit_mcp.*expected "true" or "false"/);
 	assert.equal(scanAgents(cwd, agentDir).some(a => a.name === "bad-iso"), true);
+
+	const duplicate = write(join(cwd, ".pi", "agents", "dup-iso.md"), [
+		"---",
+		"name: dup-iso",
+		"inherit_extensions: true",
+		"inherit_extensions: false",
+		"inherit_mcp: false",
+		"inherit_mcp: true",
+		"---",
+		"Body.",
+	].join("\n"));
+	const parsedDup = parseAgentFile(duplicate);
+	assert.equal(parsedDup?.name, "dup-iso");
+	assert.match(parsedDup?.frontmatterErrors?.inherit_extensions ?? "", /inherit_extensions.*duplicate/i);
+	assert.match(parsedDup?.frontmatterErrors?.inherit_mcp ?? "", /inherit_mcp.*duplicate/i);
+	assert.equal(scanAgents(cwd, agentDir).some(a => a.name === "dup-iso"), true);
 });

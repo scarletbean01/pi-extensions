@@ -709,12 +709,35 @@ export function buildAgentPiArgs(params: {
 	comsProject: string;
 	expectedModel: string;
 	thinking?: string;
+	declaredTools?: string[];
+	herdrStateExtension?: string;
 	configPath: string;
 	allowedSkills?: string[];
 	startupMessage: string;
 	isolation: ResolvedNodeIsolation;
 }): string[] {
-	const explicitExtensions = ["-e", params.coms, ...params.personaExtensions.flatMap(ext => ["-e", ext]), "-e", params.worker];
+	const neededBuiltinsAndState: string[] = [];
+	if (!params.isolation.legacyUnisolated && !params.isolation.inheritExtensions) {
+		if (params.isolation.inheritMcp) neededBuiltinsAndState.push("builtin:mcp");
+		if (params.expectedModel.startsWith("llama.cpp/")) neededBuiltinsAndState.push("builtin:llama.cpp");
+		if (params.declaredTools?.includes("codemode")) neededBuiltinsAndState.push("builtin:codemode");
+		if (params.declaredTools?.includes("tool_search")) neededBuiltinsAndState.push("builtin:tool-search");
+		if (params.herdrStateExtension) neededBuiltinsAndState.push(params.herdrStateExtension);
+	}
+	const orderedExtensions = [
+		params.coms,
+		...params.personaExtensions,
+		...neededBuiltinsAndState,
+		params.worker,
+	];
+	const seenExtensions = new Set<string>();
+	const explicitExtensions: string[] = [];
+	for (const ext of orderedExtensions) {
+		if (!seenExtensions.has(ext)) {
+			seenExtensions.add(ext);
+			explicitExtensions.push("-e", ext);
+		}
+	}
 	const isolationFlags = params.isolation.legacyUnisolated
 		? []
 		: [
@@ -1074,6 +1097,18 @@ export class BootstrapService {
 		throw new Error(`Required Coms extension not found. Install extensions/coms.ts in the project or pass coms_extension as an absolute path. Checked: ${candidates.join(", ")}`);
 	}
 
+	/** Locate `herdr-agent-state.ts` from Pi's project or global extension directory, matching non-isolated Pi discovery. */
+	private herdrStateExtension(cwd: string, agentDir: string): string | undefined {
+		const candidates = [
+			join(cwd, ".pi", "extensions", "herdr-agent-state.ts"),
+			join(agentDir, "extensions", "herdr-agent-state.ts"),
+		];
+		for (const candidate of candidates) {
+			try { if (statSync(candidate).isFile()) { accessSync(candidate, constants.R_OK); return realpathSync(candidate); } } catch { /* try next */ }
+		}
+		return undefined;
+	}
+
 	private dispatcher(): RegistryEntry | undefined {
 		const root = join(this.env.PI_COMS_DIR ?? join(this.home, ".pi", "coms"), "projects");
 		if (!existsSync(root)) return;
@@ -1212,8 +1247,6 @@ export class BootstrapService {
 		]);
 		const globalLimits = validateGraphLimits(globalConfigPath, globalConfig.graph);
 		const projectLimits = validateGraphLimits(projectConfigPath, projectConfig.graph);
-		validateIsolationConfig(globalConfigPath, globalConfig.isolation);
-		validateIsolationConfig(projectConfigPath, projectConfig.isolation);
 		const globalIsolation = validateIsolationConfig(globalConfigPath, globalConfig.isolation);
 		const projectIsolation = validateIsolationConfig(projectConfigPath, projectConfig.isolation);
 		if (globalConfig.lanes !== undefined) {
@@ -1983,8 +2016,20 @@ export class BootstrapService {
 				}
 				mcpMode = rawMcp.mode;
 			}
-			// Pre-change bound factory definition versions lack explicit isolation/mcp fields and retain inherit behavior unchanged.
-			const isPreChange = rawExtMode === undefined || rawExtMode === "inherit_with_additions" || mcpMode === undefined;
+			// Exact pre-change bound factory versions lack explicit isolation/mcp fields (`inherit_with_additions` or omitted extensions, with no mcp field).
+			// Reject mixed shapes (e.g. modern extensions mode with absent mcp, or legacy inherit_with_additions combined with mcp).
+			const isPreChange = (rawExtMode === undefined || rawExtMode === "inherit_with_additions") && mcpMode === undefined;
+			if (!isPreChange) {
+				if ((rawExtMode === "isolated" || rawExtMode === "inherit") && mcpMode === undefined) {
+					throw new Error(`Node ${agentEntry.node.node_id}: retained mcp policy is required when extensions.mode is ${JSON.stringify(rawExtMode)}`);
+				}
+				if (rawExtMode === "inherit_with_additions" && mcpMode !== undefined) {
+					throw new Error(`Node ${agentEntry.node.node_id}: retained definition cannot mix extensions.mode "inherit_with_additions" with explicit mcp policy`);
+				}
+				if (rawExtMode === undefined && mcpMode !== undefined) {
+					throw new Error(`Node ${agentEntry.node.node_id}: retained definition has explicit mcp policy without extensions.mode`);
+				}
+			}
 			const isolation: ResolvedNodeIsolation = isPreChange
 				? { inheritExtensions: true, inheritMcp: true, legacyUnisolated: true }
 				: { inheritExtensions: rawExtMode === "inherit", inheritMcp: mcpMode === "inherit", legacyUnisolated: false };
@@ -2365,6 +2410,9 @@ export class BootstrapService {
 				let releaseCommitted = false;
 				let preserveManifests = false;
 				try {
+					const herdrStateExtension = host.backend === "herdr"
+						? this.herdrStateExtension(cwd, piAgentDir(this.env, this.home))
+						: undefined;
 					const prepareNodeLaunch = (i: number) => {
 						const { node, def, extensions, resolvedModel, isolation } = mapped[i];
 						const entry = manifest.pane_manifest[i];
@@ -2465,6 +2513,8 @@ export class BootstrapService {
 								comsProject: manifest.coms_project,
 								expectedModel: entry.expected_model,
 								thinking: resolvedModel.thinking,
+								declaredTools: config.tools,
+								herdrStateExtension,
 								configPath,
 								allowedSkills: def.allowedSkills,
 								startupMessage: config.startup_message,
@@ -2477,13 +2527,25 @@ export class BootstrapService {
 
 					let nextIndex = 0;
 					let firstError: unknown;
+					const persistRecoveryHandles = (): void => {
+						if (!preserveManifests) return;
+						try {
+							this.store.saveLaunchHandlesRecovery(manifest, durable);
+						} catch { /* best effort recovery sidecar */ }
+					};
 					const saveLaunchState = (updatePhase?: string): void => {
-						if (preserveManifests) return;
+						if (preserveManifests) {
+							persistRecoveryHandles();
+							return;
+						}
 						if (updatePhase !== undefined) manifest.phase = updatePhase;
 						try {
 							saveLaunchManifest();
 						} catch (saveError) {
-							if (saveError instanceof ManagedManifestContradictionError) preserveManifests = true;
+							if (saveError instanceof ManagedManifestContradictionError) {
+								preserveManifests = true;
+								persistRecoveryHandles();
+							}
 							if (firstError === undefined) firstError = saveError;
 							throw saveError;
 						}
@@ -2493,11 +2555,12 @@ export class BootstrapService {
 							if (firstError !== undefined || signal?.aborted) return;
 							const i = nextIndex++;
 							if (i >= mapped.length) return;
-							const { entry, launcher, nodeEnvironment } = prepareNodeLaunch(i);
-							entry.status = "creating";
-							saveLaunchState(`creating:${entry.instance_id}`);
-							update?.(manifest);
+							const entry = manifest.pane_manifest[i];
 							try {
+								const { launcher, nodeEnvironment } = prepareNodeLaunch(i);
+								entry.status = "creating";
+								saveLaunchState(`creating:${entry.instance_id}`);
+								update?.(manifest);
 								const handle = await host.launchNode({
 									name: entry.label,
 									runId: taskId,
@@ -2525,14 +2588,25 @@ export class BootstrapService {
 								saveLaunchState();
 							} catch (error) {
 								entry.error = errorMessage(error);
-								if (error instanceof ManagedManifestContradictionError) preserveManifests = true;
+								if (error instanceof ManagedManifestContradictionError) {
+									preserveManifests = true;
+									persistRecoveryHandles();
+								}
 								if (firstError === undefined) firstError = error;
 								return;
 							}
 						}
 					};
 					const workerCount = Math.min(HOST_LAUNCH_CONCURRENCY, mapped.length);
-					await Promise.allSettled(Array.from({ length: workerCount }, () => launchWorker()));
+					const workerResults = await Promise.allSettled(Array.from({ length: workerCount }, () => launchWorker()));
+					for (const workerResult of workerResults) {
+						if (workerResult.status === "rejected" && firstError === undefined) {
+							firstError = workerResult.reason;
+						}
+					}
+					if (preserveManifests) {
+						persistRecoveryHandles();
+					}
 					if (firstError !== undefined) {
 						throw firstError;
 					}
@@ -4717,6 +4791,7 @@ export class BootstrapService {
 
 	/** Verify Host ownership and close only the selected owned terminals, updating manifest state. */
 	private async closeOwnedEntries(manifest: BootstrapManifest, selected: AgentLaunch[], subset: boolean, signal?: AbortSignal): Promise<{ closed: string[] }> {
+		this.store.applyLaunchHandlesRecovery(manifest);
 		const automatic = manifest.phase === "auto-cleaning";
 		manifest.cleanup_errors = [];
 		manifest.cleanup_notes = [];
@@ -5626,6 +5701,9 @@ export class BootstrapService {
 				manifest.session_files_deleted = true;
 			}
 			this.store.save(manifest);
+			if (manifest.status === "cleaned") {
+				this.store.removeLaunchHandlesRecovery(taskId);
+			}
 			return manifest;
 		}, undefined, signal);
 	}

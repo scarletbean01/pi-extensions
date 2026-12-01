@@ -369,6 +369,22 @@ test("real Pi launched via BootstrapService isolates global extensions, MCP, and
 	assert.deepEqual(result.iso.homeLeaks(), []);
 });
 
+test("real Pi with inherit_mcp: true and isolated extensions starts ambient MCP via builtin:mcp while blocking ambient extensions and empty skills", { timeout: 60_000 }, async t => {
+	const result = await runGeneratedPiIsolationScenario(t, {
+		frontmatter: "inherit_mcp: true\nskills:\n",
+		mode: "standalone",
+	});
+	if (!result) return;
+	assert.equal(existsSync(result.ambientExtMarker), false, "ambient global extension must remain blocked when inherit_extensions is false");
+	assert.equal(existsSync(result.ambientMcpMarker), true, "ambient global MCP server must start when inherit_mcp: true (-e builtin:mcp)");
+	assert.equal(existsSync(result.personaExtMarker), true, "persona-declared extension must still load");
+	assert.equal(result.captured.skillNames.includes("ambient-skill"), false, "ambient skill must remain excluded under --no-skills");
+	assert.equal(result.captured.registeredTools.includes("ambient_tool"), false);
+	assert.ok(result.captured.registeredTools.includes("persona_tool"));
+	assert.ok(result.captured.registeredTools.includes("bootstrap_complete"));
+	assert.deepEqual(result.iso.homeLeaks(), []);
+});
+
 test("real Pi inherits ambient extensions, MCP, and skills when persona opts in via inherit_extensions and inherit_mcp", { timeout: 60_000 }, async t => {
 	const result = await runGeneratedPiIsolationScenario(t, {
 		frontmatter: "inherit_extensions: true\ninherit_mcp: true\n",
