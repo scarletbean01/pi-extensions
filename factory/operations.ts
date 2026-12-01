@@ -7789,5 +7789,22 @@ export function factoryOperations(
 		} catch (error) { throw readFailure(error); }
 		finally { db.close(); }
 	}
-	return operate;
+	return Object.assign(operate, {
+		/** Read-only discovery for dispatcher tool activation; proposal admission still revalidates all evidence. */
+		canProposeConstraint(factoryId: string, runId: string): boolean {
+			let db: DatabaseSync | undefined;
+			try {
+				if (!databaseExists(path)) return false;
+				db = openPassiveDatabase(path);
+				db.exec("PRAGMA query_only = ON; BEGIN");
+				if (selectDeletion(db, factoryId, schemaVersion(db))) return false;
+				const rows = db.prepare("SELECT * FROM factory_attempts WHERE factory_id = ? AND task_id = ? AND release_authorized = 1").all(factoryId, runId) as unknown as StoredAttempt[];
+				if (rows.length !== 1) return false;
+				const attempt = validateAttemptRow(rows[0]!);
+				verifyConstraintProposalEligibility(db, factoryId, runId, attempt.attempt_id, `attempt:${attempt.attempt_id}`);
+				return true;
+			} catch { return false; }
+			finally { db?.close(); }
+		},
+	});
 }

@@ -29,7 +29,7 @@ export function parseReviewPlan(raw: unknown): ReviewPlan {
 		!Number.isSafeInteger(raw.node_count) || Number(raw.node_count) < 1 || !Array.isArray(raw.loops) || !raw.loops.length) {
 		throw new Error("Invalid persisted review plan");
 	}
-	const instance = (value: unknown) => typeof value === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(value);
+	const instance = (value: unknown) => typeof value === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(value) && !value.includes("..");
 	const ids = new Set<string>();
 	for (const loop of raw.loops) {
 		if (!isRecord(loop) || !instance(loop.reviewer) || !instance(loop.target) || !Array.isArray(loop.members) ||
