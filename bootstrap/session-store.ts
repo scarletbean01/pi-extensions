@@ -1418,7 +1418,12 @@ export class SessionStore {
 		try { files = readdirSync(this.indexRoot).filter(file => file.endsWith(".json") && !file.startsWith("request-")); } catch { return []; }
 		const runs: BootstrapManifest[] = [];
 		for (const file of files) {
-			try { runs.push(parseManifest(readJson<unknown>(join(this.indexRoot, file)), file.slice(0, -".json".length))); } catch { /* skip unreadable or unsupported records */ }
+			try {
+				const manifest = parseManifest(readJson<unknown>(join(this.indexRoot, file)), file.slice(0, -".json".length));
+				if (typeof manifest.project_cwd !== "string" || !isAbsolute(manifest.project_cwd)) continue;
+				if (typeof manifest.updated_at !== "string" || !Number.isFinite(Date.parse(manifest.updated_at))) continue;
+				runs.push(manifest);
+			} catch { /* skip unreadable, malformed, or unsupported records individually */ }
 		}
 		return runs.sort((a, b) => b.updated_at.localeCompare(a.updated_at)).slice(0, limit);
 	}

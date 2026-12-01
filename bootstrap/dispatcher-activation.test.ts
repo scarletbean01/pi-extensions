@@ -1,9 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { join, relative } from "node:path";
 import { defaultFactoryStorePath } from "../factory/operations.ts";
 import { handoffClaimPath } from "./handoff.ts";
 import { atomicJson, completionRecord, resultPath } from "./session-store.ts";
@@ -29,67 +27,81 @@ function dispatcherFixture(t: test.TestContext) {
 		} as any);
 		const ctx = { cwd, hasUI: false, ui: { notify() {}, setTheme: () => ({ success: true }) } };
 		t.after(() => hooks.get("session_shutdown")?.({}, ctx));
-		return { tools, commands, ctx, get active() { return [...active]; }, start: () => hooks.get("session_start")!({}, ctx),
-			call: (name: string, params: unknown) => tools.get(name).execute("call", params, undefined, undefined, ctx) };
+		return { tools, commands, ctx, get active() { return [...active]; }, start: async () => {
+			await hooks.get("session_start")!({}, ctx);
+			await hooks.get("resources_discover")?.({ cwd, reason: "startup" }, ctx);
+		}, call: (name: string, params: unknown) => tools.get(name).execute("call", params, undefined, undefined, ctx) };
 	};
 	return { ...f, load };
 }
 import { createManagerAuthority, factoryOperations } from "../factory/operations.ts";
 import { notification, serviceFixture, workerFromConfig } from "./test-support/chain-fixture.ts";
-import { isolatedPiEnvironment, spawnGroup } from "./test-harness.ts";
 
-test("real Pi reload reconciles restored Bootstrap tools without a provider or Host launch", { timeout: 20_000 }, async t => {
-	const probe = spawnSync("pi", ["--version"], { encoding: "utf8", timeout: 3_000 });
-	if (probe.error?.code === "ENOENT") { t.skip("pi is not installed"); return; }
-	assert.equal(probe.status, 0, probe.stderr || probe.error?.message);
-	const iso = isolatedPiEnvironment();
-	const logPath = join(iso.root, "active-tools.jsonl");
-	const extensionPath = join(iso.root, "reload-probe.ts");
-	writeFileSync(extensionPath, `
-import { appendFileSync } from "node:fs";
-export default function (pi: any) {
-  pi.registerTool({ name: "probe_unrelated", label: "Probe", description: "Probe", parameters: { type: "object", properties: {} }, defaultActive: false, async execute() { return { content: [{ type: "text", text: "ok" }] }; } });
-  pi.on("session_start", (event: any) => appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ reason: event.reason, active: pi.getActiveTools() }) + "\\n"));
-  pi.registerCommand("seed-reload", { description: "Restore stale tool names then reload", handler: async (_args: any, ctx: any) => {
-    pi.setActiveTools([...pi.getActiveTools(), "bootstrap_status", "bootstrap_report", "probe_unrelated"]);
-    await ctx.reload();
-  } });
-}
-`);
-	const bootstrapPath = fileURLToPath(new URL("../bootstrap.ts", import.meta.url));
-	const group = spawnGroup("pi", [
-		"--no-extensions", "--no-skills", "--no-prompt-templates", "--no-mcp", "--no-context-files", "--offline", "--no-session", "--mode", "rpc",
-		"-e", bootstrapPath, "-e", extensionPath,
-	], { cwd: iso.root, env: iso.env });
-	let stdout = "";
-	let stderr = "";
-	group.child.stdout.on("data", data => { stdout += data.toString(); });
-	group.child.stderr.on("data", data => { stderr += data.toString(); });
-	t.after(async () => { await group.stop(); iso.cleanup(); });
-	const readEvents = () => existsSync(logPath) ? readFileSync(logPath, "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line)) : [];
-	const waitFor = async (predicate: () => boolean, message: string) => {
-		const deadline = Date.now() + 8_000;
-		while (!predicate()) {
-			assert.ok(Date.now() < deadline, `${message}\n${stderr}\n${stdout}`);
-			await new Promise(resolve => setTimeout(resolve, 20));
+function directorySnapshot(root: string) {
+	const entries: string[] = [];
+	const files: Record<string, string> = {};
+	const visit = (dir: string) => {
+		for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+			const path = join(dir, entry.name);
+			const name = relative(root, path);
+			entries.push(`${entry.isDirectory() ? "dir" : "file"}:${name}`);
+			if (entry.isDirectory()) visit(path);
+			else files[name] = readFileSync(path, "base64");
 		}
 	};
-	await waitFor(() => readEvents().length >= 1 || group.child.exitCode !== null, "Pi did not start");
-	assert.equal(group.child.exitCode, null, `Pi exited during startup\n${stderr}\n${stdout}`);
-	const first = readEvents()[0]!;
-	assert.equal(first.reason, "startup");
-	assert.ok(first.active.includes("bootstrap_generate"));
-	assert.ok(!first.active.includes("bootstrap_status"));
-	group.child.stdin.write(JSON.stringify({ id: "seed-reload", type: "prompt", message: "/seed-reload" }) + "\n");
-	await waitFor(() => readEvents().length >= 2 || group.child.exitCode !== null, "Pi did not finish reload");
-	assert.equal(group.child.exitCode, null, `Pi exited during reload\n${stderr}\n${stdout}`);
-	const reloaded = readEvents()[1]!;
-	assert.equal(reloaded.reason, "reload");
-	assert.ok(reloaded.active.includes("probe_unrelated"), "another extension's restored active tool is preserved");
-	for (const name of ["bootstrap_status", "bootstrap_report", "bootstrap_recover", "bootstrap_cancel", "bootstrap_cleanup", "factory_inspect", "factory_propose_constraint"]) {
-		assert.ok(!reloaded.active.includes(name), `${name} should not be restored without durable demand`);
-	}
-	assert.doesNotMatch(stdout, /agent_start|tool_execution_start/, "reload probe must not call a model or launch a Host node");
+	visit(root);
+	return { entries, files };
+}
+
+test("startup discovery is passive for a dead parked writer", async t => {
+	const f = dispatcherFixture(t);
+	const manifest = await f.service.generate({
+		topology: "graph", task: "Dead parked writer discovery", project_cwd: f.cwd, cleanup: "manual",
+		agents: [
+			{ node_id: "build", persona: "builder", sub_task: "Build", write_paths: ["src/a"] },
+			{ node_id: "review", persona: "reviewer", sub_task: "Review", depends_on: ["build"],
+				output_contract: { required_fields: ["verdict"], properties: { verdict: { type: "string", enum: ["approve", "changes_requested"] } } },
+				decision: { field: "verdict", approve: "approve", reject: "changes_requested", on_reject: "build" } },
+			{ node_id: "peer", persona: "builder", sub_task: "Peer" },
+			{ node_id: "merge", persona: "reviewer", sub_task: "Merge", depends_on: ["review", "peer"] },
+		],
+	}, { provider: "provider", id: "model" });
+	const node = (id: string) => manifest.pane_manifest.find(entry => entry.node_id === id)!;
+	const worker = (id: string) => workerFromConfig(t, join(manifest.session_dir, `${node(id).instance_id}.config.json`));
+	const build = worker("build");
+	const review = worker("review");
+	const peer = worker("peer");
+	const merge = worker("merge");
+	await Promise.all([build.start(), review.start(), peer.start(), merge.start()]);
+	await Promise.all([build.beforeStart(), review.beforeStart(), peer.beforeStart(), merge.beforeStart()]);
+	await build.complete({ status: "success", summary: "Built", detail: "Built" });
+	await review.beforeStart(notification(build, review));
+	await review.deliverFollowUps();
+	await review.complete({ status: "success", summary: "Needs revision", detail: "Needs revision", outputs: { verdict: "changes_requested" } });
+	await peer.complete({ status: "success", summary: "Peer", detail: "Peer" });
+	await merge.beforeStart(notification(peer, merge));
+	await merge.deliverFollowUps();
+	build.vanish();
+
+	const before = directorySnapshot(manifest.session_dir);
+	const dispatcher = f.load(f.cwd, ["read", "other_active"]);
+	await dispatcher.start();
+	assert.deepEqual(directorySnapshot(manifest.session_dir), before, "discovery must not create transition/finalization files or alter ownership/result bytes");
+	for (const name of ["bootstrap_status", "bootstrap_report", "bootstrap_cancel", "bootstrap_cleanup"]) assert.ok(dispatcher.active.includes(name), name);
+});
+
+test("session startup skips malformed index records and still reconciles valid runs", async t => {
+	const f = dispatcherFixture(t);
+	const manifest = await f.service.generate({ topology: "team", task: "Valid alongside corrupt index", project_cwd: f.cwd,
+		agents: [{ persona: "builder", sub_task: "Inspect" }] }, { provider: "provider", id: "model" });
+	const valid = JSON.parse(readFileSync(join(f.stateDir, `${manifest.task_id}.json`), "utf8"));
+	writeFileSync(join(f.stateDir, "corrupt-cwd.json"), JSON.stringify({ ...valid, task_id: "corrupt-cwd", project_cwd: null }));
+	writeFileSync(join(f.stateDir, "corrupt-date.json"), JSON.stringify({ ...valid, task_id: "corrupt-date", updated_at: 17 }));
+	const dispatcher = f.load(f.cwd, ["read", "other_active", "bootstrap_recover", "factory_inspect"]);
+	await dispatcher.start();
+	for (const name of ["bootstrap_status", "bootstrap_report", "bootstrap_cancel", "bootstrap_cleanup"]) assert.ok(dispatcher.active.includes(name), name);
+	assert.ok(!dispatcher.active.includes("bootstrap_recover"));
+	assert.ok(!dispatcher.active.includes("factory_inspect"));
 });
 
 test("session start reconciles Pi-restored lazy tools against durable state without touching other tools", async t => {

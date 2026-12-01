@@ -2503,6 +2503,12 @@ export class BootstrapService {
 		return this.readStatus(this.observeManifest(this.store.load(taskId, cwd)));
 	}
 
+	/** Read run evidence without finalizing attempts, releasing ownership, or writing dispositions. */
+	passiveStatus(taskId: string, cwd?: string): RunStatus {
+		this.assertSafeManagedFallbackManifest(taskId, cwd);
+		return this.readStatus(this.observeManifest(this.store.load(taskId, cwd)), false);
+	}
+
 	private directionAttempt(request: StoredRequest, cwd: string, dbPath: string) {
 		const status = this.status(request.task_id, cwd);
 		const { manifest } = status;
@@ -2725,8 +2731,8 @@ export class BootstrapService {
 		});
 	}
 
-	private readStatus(manifest: BootstrapManifest): RunStatus {
-		const repairStandalone = !this.isFactoryManagedRun(manifest.task_id, manifest.project_cwd, manifest);
+	private readStatus(manifest: BootstrapManifest, allowRepairs = true): RunStatus {
+		const repairStandalone = allowRepairs && !this.isFactoryManagedRun(manifest.task_id, manifest.project_cwd, manifest);
 		const results: BootstrapResult[] = [];
 		const pending: string[] = [];
 		const deliveryErrors: string[] = [];

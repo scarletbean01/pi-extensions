@@ -1737,8 +1737,14 @@ export default function (pi: ExtensionAPI) {
 		// when a factory operation is requested; ordinary standalone sessions remain independent.
 		activeAuthority = undefined;
 		graphs.reset();
-		if (!inAgentSession()) {
-			const desired = new Set<string>();
+		applyExtensionDefaults(import.meta.url, ctx);
+	});
+	// Pi applies transcript tool names while registering tools, including tools registered by later session_start hooks.
+	// Reconcile only after those hooks have run so setActiveTools cannot discard another extension's pending restored names.
+	pi.on("resources_discover", async (_event, ctx) => {
+		if (inAgentSession()) return;
+		const desired = new Set<string>();
+		try {
 			// Discovery is read-only and must not create a factory store in ordinary sessions.
 			try {
 				if (existsSync(factoryStore)) {
@@ -1752,15 +1758,25 @@ export default function (pi: ExtensionAPI) {
 					}
 				}
 			} catch { /* Commands can inspect unavailable evidence explicitly. */ }
-			const runs = service.store.list(Number.MAX_SAFE_INTEGER).filter(run => samePath(run.project_cwd, ctx.cwd) && run.status !== "cleaned");
+			let indexedRuns: BootstrapManifest[] = [];
+			try { indexedRuns = service.store.list(Number.MAX_SAFE_INTEGER); }
+			catch { /* Reconcile from factory and run evidence already read. */ }
+			const runs: BootstrapManifest[] = [];
+			for (const run of indexedRuns) {
+				try { if (run.status !== "cleaned" && samePath(run.project_cwd, ctx.cwd)) runs.push(run); }
+				catch { /* Skip malformed per-record evidence without aborting discovery. */ }
+			}
 			if (runs.length) for (const name of runTools) desired.add(name);
 			for (const run of runs) {
-				try { for (const name of statusToolsFor(service.status(run.task_id, ctx.cwd))) desired.add(name); }
+				try { for (const name of statusToolsFor(service.passiveStatus(run.task_id, ctx.cwd))) desired.add(name); }
 				catch { /* Keep lifecycle tools available for unreadable run evidence; do not infer recovery authority. */ }
 			}
-			reconcileLazyTools(desired);
+		} catch {
+			// Discovery is best-effort; always reconcile any capabilities supported by evidence already read.
+		} finally {
+			try { reconcileLazyTools(desired); }
+			catch { /* An unavailable tool-selection facade must not crash session startup. */ }
 		}
-		applyExtensionDefaults(import.meta.url, ctx);
 	});
 	pi.on("session_shutdown", async () => {
 		stopWatchingRequests();
