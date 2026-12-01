@@ -15,8 +15,9 @@
  * Whether the destination then runs or completes is the destination's execution record (result / disposition), never inferred from these.
  */
 import { attemptKey, attemptNumber, claimRevisionTransition, revisionReserved, reviewLoopFor, type ReviewPlan } from "./review-loop.ts";
-import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync, readdirSync } from "node:fs";
+import { createConnection } from "node:net";
 import { join } from "node:path";
 import { canonicalJson, parseTaskInput, sha256Text, taskInputPath } from "./contracts.ts";
 import { atomicJson, checkVersion, dispositionPath, errorMessage, inboundEdgesOf, isRecord, nonEmpty, parseCompletion, publishExclusive, readJson, resultPath, type AgentLaunch, type BootstrapManifest, type WorkerCompletion, type WorkerConfig } from "./session-store.ts";
@@ -860,4 +861,150 @@ export function describeHandoff(sessionDir: string, source: string, destination:
 		...(recovery?.retries.length ? { recovery: { attempts: recovery.retries.length, last_transport: recovery.retries.at(-1)!.transport, last_at: recovery.retries.at(-1)!.at } } : {}),
 		rejections: rejections.slice(-3), problems,
 	};
+}
+
+const DEFAULT_COMS_ACK_TIMEOUT_MS = 5000;
+const COMS_LINE_CAP_BYTES = 256 * 1024;
+
+function comsAckTimeoutMs(env: NodeJS.ProcessEnv = process.env): number {
+	const parsed = Number(env.PI_COMS_ACK_TIMEOUT_MS);
+	return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : DEFAULT_COMS_ACK_TIMEOUT_MS;
+}
+
+/**
+ * Send a prompt directly to a peer's Unix-socket Coms endpoint, matching Coms's framing,
+ * ACK timeout (`PI_COMS_ACK_TIMEOUT_MS`), and `coms: unreachable:` / `coms: delivery unknown:` /
+ * `coms: refused:` error contract. Used by command nodes and by independent-mode workers when
+ * `coms_send` is inactive.
+ */
+export async function sendViaUnixComs(params: {
+	comsDir: string;
+	comsProject: string;
+	senderSessionId: string;
+	senderEndpoint: string;
+	senderName: string;
+	senderCwd: string;
+	targetSessionOrInstance: string;
+	targetEndpoint?: string;
+	prompt: string;
+	msgIdPrefix?: string;
+	signal?: AbortSignal;
+	env?: NodeJS.ProcessEnv;
+}): Promise<{ delivered: boolean; error?: string; msgId?: string }> {
+	if (params.signal?.aborted) {
+		return { delivered: false, error: "coms: unreachable: aborted" };
+	}
+	const agentsDir = join(params.comsDir, "projects", params.comsProject, "agents");
+	let targetEndpoint: string | undefined;
+	const directEntry = join(agentsDir, `${params.targetSessionOrInstance}.json`);
+	if (existsSync(directEntry)) {
+		try {
+			targetEndpoint = readJson<{ endpoint?: string }>(directEntry).endpoint;
+		} catch { /* fallback scan */ }
+	}
+	if (!targetEndpoint && existsSync(agentsDir)) {
+		for (const file of readdirSync(agentsDir)) {
+			if (!file.endsWith(".json")) continue;
+			try {
+				const rec = readJson<{ session_id?: string; name?: string; endpoint?: string }>(join(agentsDir, file));
+				if (rec.session_id === params.targetSessionOrInstance || rec.name === params.targetSessionOrInstance) {
+					targetEndpoint = rec.endpoint;
+					break;
+				}
+			} catch { /* continue */ }
+		}
+	}
+	targetEndpoint ??= params.targetEndpoint;
+	if (!targetEndpoint || !existsSync(targetEndpoint)) {
+		return { delivered: false, error: `coms: unreachable: Coms endpoint unavailable for ${params.targetSessionOrInstance}` };
+	}
+	const msgId = `${params.msgIdPrefix ?? "bs"}-${randomUUID()}`;
+	const ackTimeout = comsAckTimeoutMs(params.env);
+	return await new Promise(resolveSend => {
+		const socket = createConnection(targetEndpoint!);
+		let buf = Buffer.alloc(0);
+		let connected = false;
+		let settled = false;
+		const onAbort = () => finish({
+			delivered: false,
+			error: connected ? "coms: delivery unknown: aborted" : "coms: unreachable: aborted",
+		});
+		const timer = setTimeout(() => {
+			finish({ delivered: false, error: `coms: delivery unknown: acknowledgement not received within ${ackTimeout} ms` });
+		}, ackTimeout);
+		const finish = (res: { delivered: boolean; error?: string; msgId?: string }) => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
+			params.signal?.removeEventListener("abort", onAbort);
+			try { socket.destroy(); } catch { /* ignore */ }
+			resolveSend(res);
+		};
+		if (params.signal) {
+			if (params.signal.aborted) {
+				onAbort();
+				return;
+			}
+			params.signal.addEventListener("abort", onAbort, { once: true });
+		}
+		socket.on("error", err => {
+			const msg = errorMessage(err);
+			finish({
+				delivered: false,
+				error: connected
+					? `coms: delivery unknown: transport failed before acknowledgement: ${msg}`
+					: `coms: unreachable: ${msg}`,
+			});
+		});
+		socket.on("close", () => {
+			if (!settled) {
+				finish({
+					delivered: false,
+					error: connected
+						? "coms: delivery unknown: connection closed before line received"
+						: "coms: unreachable: connection closed before connect",
+				});
+			}
+		});
+		socket.on("data", chunk => {
+			if (settled) return;
+			const nl = chunk.indexOf(0x0a);
+			const receivedBytes = buf.length + (nl >= 0 ? nl + 1 : chunk.length);
+			if (receivedBytes > COMS_LINE_CAP_BYTES) {
+				finish({
+					delivered: false,
+					error: `coms: delivery unknown: frame too large: exceeds ${COMS_LINE_CAP_BYTES}-byte Coms frame limit`,
+				});
+				return;
+			}
+			if (nl < 0) {
+				buf = Buffer.concat([buf, chunk]);
+				return;
+			}
+			const line = Buffer.concat([buf, chunk.subarray(0, nl)]).toString("utf8").trim();
+			if (!line) return;
+			try {
+				const parsed = JSON.parse(line) as { type?: string; error?: string };
+				if (parsed.type === "ack") finish({ delivered: true, msgId });
+				else if (parsed.type === "nack") finish({ delivered: false, error: `coms: refused: ${parsed.error || "rejected"}` });
+				else finish({ delivered: false, error: `coms: delivery unknown: unexpected Coms response type ${String(parsed.type)}` });
+			} catch (err) {
+				finish({ delivered: false, error: `coms: delivery unknown: ${errorMessage(err)}` });
+			}
+		});
+		socket.on("connect", () => {
+			connected = true;
+			socket.write(JSON.stringify({
+				type: "prompt",
+				msg_id: msgId,
+				sender_session: params.senderSessionId,
+				sender_endpoint: params.senderEndpoint,
+				sender_name: params.senderName,
+				sender_cwd: params.senderCwd,
+				hops: 0,
+				timestamp: new Date().toISOString(),
+				prompt: params.prompt,
+			}) + "\n");
+		});
+	});
 }

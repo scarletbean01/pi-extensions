@@ -20,7 +20,7 @@ import { assessRiskLane, captureLaneSnapshot, closedLaneBlockedDetails, isDecisi
 import { requiredChecksOf, upstreamRequiredChecks, verifyEvidence } from "./evidence.ts";
 import { inspectFactoryReleaseState, isFactoryTaskId, resolveCheckoutIdentity } from "./factory-evidence.ts";
 import {
-	assertNoSymlinkPath, atomicJson, BOOTSTRAP_LAUNCH_COMMAND, collaborationModeOf, completionRecord, delay, dependencyPolicyOf, dispositionPath, dispositionRecord, errorMessage, expectedResultVersion, factoryRunPath, failurePolicyOf, inboundEdgesOf, isRecord, nodeIdentity, outboundEdgesOf, parseCompletion, parseDisposition, parseManifest, parseWorkerConfig, parseWorkerReady, pathEntryExists, processAlive, processStartTime, publishExclusive, readJson, readRegularJsonNoSymlink, readyPath, resultPath, unknownAllowedSkills,
+	assertNoSymlinkPath, atomicJson, BOOTSTRAP_LAUNCH_COMMAND, collaborationModeOf, completionRecord, delay, dependencyPolicyOf, dispositionPath, dispositionRecord, errorMessage, expectedResultVersion, factoryRunPath, failurePolicyOf, inboundEdgesOf, isRecord, nodeIdentity, parseCompletion, parseDisposition, parseManifest, parseWorkerConfig, parseWorkerReady, pathEntryExists, processAlive, processStartTime, publishExclusive, readJson, readRegularJsonNoSymlink, readyPath, resultPath, unknownAllowedSkills,
 	type BootstrapResult, type Disposition, type EdgeDeliveryState, type WorkerCompletion, type WorkerConfig, type WorkerReady,
 } from "./session-store.ts";
 import { createHost, defaultHostExec, hostBackendOf, type HostBackendName, type HostExecutor, type HostNodeRef } from "./host.ts";
@@ -28,11 +28,11 @@ import {
 	claimOutcome, DEFAULT_CANCEL_GRACE_MS, DEFAULT_DEPENDENCY_WAIT_MS, HEARTBEAT_STALE_MS, humanWaitStartedAt, readCancelRecordSafe, readOutcomeClaimSafe, readRunCancelRecordSafe, writeCancelRecord, type CancelIdentity, type ProgressSnapshot,
 } from "./cancellation.ts";
 import {
-	BRIEF_FIELD_MAX_BYTES, enrichArtifactsWithProvenance, formatAuthoritativeBrief, formatPeerDataSection, parseTaskInput, readBoundedInput, readUpstreamIndex, resultHash, sha256Text, taskInputPath, truncateUtf8, upsertUpstreamIndex,
+	enrichArtifactsWithProvenance, formatAuthoritativeBriefWithMeta, formatPeerDataSection, parseTaskInput, readBoundedInput, readUpstreamIndex, resolvedOutboundEdges, resultHash, sha256Text, taskInputPath, truncateUtf8, upsertUpstreamIndex,
 	validateArtifactHashes, validateOutputContract, validateUpstreamAdmission,
 	type TaskInputRecord, type UpstreamIndex,
 } from "./contracts.ts";
-import { claimHandoff, claimJoinHandoff, evaluateHandoff, evaluateJoinHandoff, handoffClaimPath, handoffNotification, handoffOfferPath, handoffSourceScope, inputDigest, isLegacyClaim, latestReviewAttempt, offerMismatch, parseHandoffClaim, parseHandoffOffer, parseJoinHandoffClaim, parsePaneWakeLine, markHandoffQueued, offerHandoff, recordHandoffRejection, recordHandoffTransportOutcome, reviewDeliveryClaimed, type HandoffOffer, type RejectionKind } from "./handoff.ts";
+import { claimHandoff, claimJoinHandoff, evaluateHandoff, evaluateJoinHandoff, handoffClaimPath, handoffNotification, handoffOfferPath, handoffSourceScope, inputDigest, isLegacyClaim, latestReviewAttempt, offerMismatch, parseHandoffClaim, parseHandoffOffer, parseJoinHandoffClaim, parsePaneWakeLine, markHandoffQueued, offerHandoff, recordHandoffRejection, recordHandoffTransportOutcome, reviewDeliveryClaimed, sendViaUnixComs, type HandoffOffer, type RejectionKind } from "./handoff.ts";
 import { isComsFallbackEligibleError, tryPaneWake } from "./pane-wake.ts";
 import {
 	beginVerificationCheck, evaluateNodeVerification, finishVerificationCheck, runVerificationCommand,
@@ -46,7 +46,8 @@ import {
 function looksLikeResult(input: unknown): boolean {
 	const value = input as { status?: unknown; summary?: unknown; detail?: unknown } | undefined;
 	return !!value && ["success", "partial", "failure"].includes(value.status as string)
-		&& typeof value.summary === "string" && value.summary.length > 0 && typeof value.detail === "string";
+		&& typeof value.summary === "string" && value.summary.length > 0
+		&& (value.detail === undefined || typeof value.detail === "string");
 }
 
 /** The identities the model is told it runs under. Version 1 configurations predate nodes and attempts. */
@@ -72,7 +73,7 @@ function staticExecutionContract(config: WorkerConfig): string {
 		"## Bootstrap execution contract",
 		executionModeLine(config),
 		"Report status honestly: success means the task is done; partial means gaps remain (a dependant that requires success will not start); failure means you could not do it.",
-		"Call bootstrap_complete exactly once per assigned attempt with status, summary, detail, and optional outputs/artifacts/metrics/warnings/next_steps.",
+		"Call bootstrap_complete exactly once per assigned attempt with status, summary, and optional detail/outputs/artifacts/metrics/warnings/next_steps.",
 		"Call bootstrap_complete on its own as a separate step, not alongside other tool calls.",
 		"That tool persists your result and routes downstream handoffs automatically.",
 	];
@@ -106,6 +107,8 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 	pi.registerFlag("allowed-skills", { description: "Comma-separated skill names to advertise, or none", type: "string" });
 	let config: WorkerConfig | undefined;
 	let staticTopology: { inbound: string[]; outbound: string[] } | undefined;
+	let ownComsIdentity: { session_id: string; endpoint: string } | undefined;
+	let registeredDirectionConflict = false;
 	let authoritativeBrief: { taskId: string; text: string; digest: string } | undefined;
 	let released = false;
 	let initialized = false;
@@ -1101,8 +1104,12 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 			// Pi normally builds a fresh runtime for these, so this state is already empty. If a runtime is
 			// ever reused, drop every trace of the old run so no hook injects its persona or task again.
 			detached = true; stopTimers(); pendingChecks.clear(); parkedTools = undefined; completionReminderAttempt = undefined;
+			if (registeredDirectionConflict) {
+				pi.registerTool(completeToolDefinition(false));
+				registeredDirectionConflict = false;
+			}
 			if (originalTools) { try { pi.setActiveTools(originalTools); } catch { /* best effort */ } }
-			config = undefined; staticTopology = undefined; authoritativeBrief = undefined; originalTools = undefined; allowedSkillNames = undefined; activityAt = undefined; startedAt = undefined; cancelAborted = false;
+			config = undefined; staticTopology = undefined; ownComsIdentity = undefined; authoritativeBrief = undefined; originalTools = undefined; allowedSkillNames = undefined; activityAt = undefined; startedAt = undefined; cancelAborted = false;
 			released = initialized = completing = completionRequested = completed = holdForAttention = delivered = started = admitted = ownershipAdmitted = startupSeen = failureRecorded = false;
 			return;
 		}
@@ -1119,7 +1126,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 			if (!config.task_id || !config.token || !/^a\d+-[a-z0-9-]+$/.test(config.instance_id)) throw new Error("Invalid bootstrap child configuration");
 			staticTopology = {
 				inbound: inboundEdgesOf(config),
-				outbound: config.outbound_edges ?? (config.successor ? [config.successor] : (config.roster ? outboundEdgesOf(config.roster, config.instance_id) : [])),
+				outbound: resolvedOutboundEdges(config),
 			};
 			// The flag outlives /new, /resume and /fork: a reload of the replacement session is still not this run's worker.
 			try {
@@ -1153,11 +1160,41 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 				throw new Error(`coms name collision: wanted ${config.instance_id}, got ${registry.name}`);
 			}
 			if (registry.pid !== process.pid || registry.name !== config.instance_id || !registry.session_id || !registry.endpoint) throw new Error("Coms registry identity mismatch");
+			ownComsIdentity = { session_id: registry.session_id, endpoint: registry.endpoint };
 			if (!ctx.model) throw new Error("No model was resolved for the child");
 			if (config.expected_model && !modelMatches(config.expected_model, `${ctx.model.provider}/${ctx.model.id}`)) throw new Error("Child model does not match the launch plan");
 			originalTools = [...active];
+			const includeDirectionConflict = Boolean(config.intervention && config.factory_managed);
+			if (includeDirectionConflict !== registeredDirectionConflict) {
+				pi.registerTool(completeToolDefinition(includeDirectionConflict));
+				registeredDirectionConflict = includeDirectionConflict;
+			}
+			let initialTaskInput: TaskInputRecord | undefined;
+			const inputFile = taskInputPath(config.session_dir, attemptKey(config.review_plan, config.instance_id));
+			if (existsSync(inputFile)) {
+				try {
+					initialTaskInput = parseTaskInput(readJson<unknown>(inputFile), {
+						...ownExpectation(config),
+						attempt_id: config.review_plan ? attemptKey(config.review_plan, config.instance_id) : config.attempt_id,
+					});
+				} catch { /* corrupt/unreadable task input is surfaced on admission */ }
+			}
+			const briefMeta = formatAuthoritativeBriefWithMeta(config, initialTaskInput, staticTopology);
+			const mode = collaborationModeOf(config);
 			const tools = config.tools.length ? config.tools : active;
-			pi.setActiveTools([...new Set([...tools.filter(tool => !tool.startsWith("bootstrap_") && !tool.startsWith("factory_")), "bootstrap_complete", "bootstrap_read_input", "bootstrap_verify", ...(config.intervention && config.factory_managed ? ["bootstrap_request_direction"] : []), ...active.filter(tool => tool.startsWith("coms_"))])]);
+			const baseTools = tools.filter(tool =>
+				!tool.startsWith("bootstrap_") &&
+				!tool.startsWith("factory_") &&
+				(mode !== "independent" || !tool.startsWith("coms_")),
+			);
+			pi.setActiveTools([...new Set([
+				...baseTools,
+				"bootstrap_complete",
+				...(briefMeta.readInputActive ? ["bootstrap_read_input"] : []),
+				...(requiredChecksOf(config).length > 0 ? ["bootstrap_verify"] : []),
+				...(includeDirectionConflict ? ["bootstrap_request_direction"] : []),
+				...(mode !== "independent" ? active.filter(tool => tool.startsWith("coms_")) : []),
+			])]);
 			const runtimeEnv = hostEnv ?? process.env;
 			const paneId = runtimeEnv.HERDR_ENV === "1" ? runtimeEnv.HERDR_PANE_ID?.trim() || undefined : undefined;
 			const hcTerminalId = typeof runtimeEnv.HC_TERMINAL_ID === "string" && !runtimeEnv.HC_TERMINAL_ID.includes("\0")
@@ -1960,7 +1997,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 			return {
 				systemPrompt: `${basePrompt}\n\n## Bootstrap execution contract\n` +
 					`Your task is already finished and its result is saved. Do not redo or continue the work and do not use other tools. ` +
-					`If delivery to the next agent failed, call bootstrap_complete again with your original status, summary and detail; the saved result is kept and only the handoff is retried.` +
+					`If delivery to the next agent failed, call bootstrap_complete again with your original status and summary; the saved result is kept and only the handoff is retried.` +
 					`\n\n${config.persona}`,
 				message: {
 					customType: "bootstrap-attempt-context",
@@ -2015,9 +2052,13 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 				(config.intervention.require_route ? " A successful decision requires a human selection of a routing choice." : "") +
 				" Once selected, a route cannot change within this attempt; you may still ask for clarification.\n"
 			: "";
+		const briefMeta = formatAuthoritativeBriefWithMeta(config, taskInput, staticTopology);
+		if (briefMeta.readInputActive && !parkedTools && !pi.getActiveTools().includes("bootstrap_read_input")) {
+			pi.setActiveTools([...pi.getActiveTools(), "bootstrap_read_input"]);
+		}
 		const systemPrompt = `${basePrompt}\n\n${staticExecutionContract(config)}\n\n${config.persona}\n\n` +
 			`## Authoritative assignment instructions\n` +
-			formatAuthoritativeBrief(config, taskInput, staticTopology) +
+			briefMeta.text +
 			interventionPolicy;
 		const turnMessage = revising && isLoopRevision
 			? {
@@ -2027,6 +2068,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 					? `NEW REVISION ASSIGNMENT — Attempt ${config.attempt_id} (revision ${activeAttempt - 1} of ${loop.max_revisions}, node ${config.node_id})\n` +
 						`${identityLine(config)}\n` +
 						handoffLine +
+						wakeNote +
 						`Your earlier attempt (${prevAttemptId}) was rejected by ${sourceNodeId ?? loop.reviewer} (${sourceAttemptId ?? `${loop.reviewer}.${activeAttempt - 1}`}, ${loop.field}=${JSON.stringify(loop.reject)}).\n` +
 						`Earlier completion messages and bootstrap_complete calls in this conversation were for ${prevAttemptId} only and do NOT complete ${config.attempt_id}.\n` +
 						peerDataBody +
@@ -2035,6 +2077,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 					: `NEW ATTEMPT ASSIGNMENT — Attempt ${config.attempt_id} (iteration ${activeAttempt} of this review loop, node ${config.node_id})\n` +
 						`${identityLine(config)}\n` +
 						handoffLine +
+						wakeNote +
 						`Earlier completion messages and bootstrap_complete calls in this conversation were for ${prevAttemptId} only and do NOT complete ${config.attempt_id}.\n` +
 						peerDataBody +
 						historySection +
@@ -2093,12 +2136,41 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 		if (event.toolName === "bootstrap_complete" && looksLikeResult(event.input)) completionRequested = true;
 	});
 
-	pi.registerTool({
-		name: "bootstrap_complete", label: "Bootstrap Complete",
-		description: "Persist your final structured result and route any downstream or feedback handoffs (in a chain, graph fan-out/join, or decision node). Use only when your assigned task is finished. Each handoff is recorded durably and Coms is only the wake-up: a transport acknowledgement means it is queued, not accepted, and only the successor's own claim records acceptance. If a handoff fails, the result stays saved: call it again to retry delivery of only the undelivered edge(s) (the saved result and the same handoffs are kept).",
-		parameters: Type.Object({ ...resultFields, direction_conflict: Type.Optional(Type.String({ minLength: 1, maxLength: 2000, description: "Explain human guidance that cannot be reconciled with the assignment or bound route. Submit failure, not a verdict." })) }),
-		executionMode: "sequential",
-		async execute(_id, params, signal, _update, ctx) {
+	const completeToolDefinition = (includeDirectionConflict: boolean) => ({
+		name: "bootstrap_complete",
+		label: "Bootstrap Complete",
+		description: "Save your final result and route handoffs (chain, fan-out/join, or decision) once finished. Delivery means queued, not accepted by the successor. On delivery failure, call again to retry undelivered edges.",
+		parameters: Type.Object({
+			...resultFields,
+			detail: Type.Optional(Type.String()),
+			...(includeDirectionConflict
+				? {
+					direction_conflict: Type.Optional(Type.String({
+						minLength: 1,
+						maxLength: 2000,
+						description: "Explain human guidance that cannot be reconciled with the assignment or bound route. Submit failure, not a verdict.",
+					})),
+				}
+				: {}),
+		}),
+		executionMode: "sequential" as const,
+		async execute(
+			_id: string,
+			params: {
+				status: "success" | "partial" | "failure";
+				summary: string;
+				detail?: string;
+				artifacts?: BootstrapResult["artifacts"];
+				outputs?: BootstrapResult["outputs"];
+				metrics?: BootstrapResult["metrics"];
+				warnings?: BootstrapResult["warnings"];
+				next_steps?: BootstrapResult["next_steps"];
+				direction_conflict?: string;
+			},
+			signal: AbortSignal | undefined,
+			_update: unknown,
+			ctx: ExtensionContext & { executeTool: Function; tools?: ReadonlyArray<string | { name?: string }> },
+		) {
 			if (config?.review_plan && !admitted) throw new Error("Bootstrap worker is parked or has no admitted work");
 			if (!config || !released) { completionRequested = completed; throw new Error("Bootstrap worker is not ready"); }
 			if (delivered) return { content: [{ type: "text", text: "Result already persisted and delivered." }], details: { status: "saved" }, terminate: true };
@@ -2139,7 +2211,11 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 						return { isError: true, content: [{ type: "text", text: "Cannot complete: fail-closed cancellation error recorded." }], details: { status: "error" } };
 					}
 				}
-				const { direction_conflict, ...submitted } = params;
+				const { direction_conflict, ...rawSubmitted } = params;
+				const submitted = {
+					...rawSubmitted,
+					detail: rawSubmitted.detail === undefined ? "" : rawSubmitted.detail,
+				};
 				const managed = config.factory_managed;
 				const decision = ownLoop(config);
 				if (!existing && direction_conflict !== undefined) {
@@ -2430,23 +2506,47 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 					};
 					try {
 						let comsError: string | undefined;
-						try {
-							const response = await ctx.executeTool("coms_send", {
-								target: ready.session_id,
-								prompt: handoffNotification(config, offer, path, result.status === "failure"),
-							}, { signal }) as { isError?: boolean; content?: Array<{ type?: string; text?: string }>; result?: { content?: Array<{ type?: string; text?: string }> }; error?: string } | undefined;
-							if (response?.isError) {
-								const parts = Array.isArray(response.content)
-									? response.content
-									: Array.isArray(response.result?.content)
-									? response.result.content
-									: [];
-								comsError = parts.map(part => part?.type === "text" ? (part.text ?? "") : "").join("\n").trim()
-									|| (typeof response.error === "string" ? response.error : "")
-									|| "coms_send failed";
+						const notificationPrompt = handoffNotification(config, offer, path, result.status === "failure");
+						const callableTools = (ctx as { tools?: ReadonlyArray<string | { name?: string }> }).tools;
+						const canExecuteComsTool = !Array.isArray(callableTools)
+							|| callableTools.some(tool => (typeof tool === "string" ? tool : tool?.name) === "coms_send");
+						if (canExecuteComsTool) {
+							try {
+								const response = await ctx.executeTool("coms_send", {
+									target: ready.session_id,
+									prompt: notificationPrompt,
+								}, { signal }) as { isError?: boolean; content?: Array<{ type?: string; text?: string }>; result?: { content?: Array<{ type?: string; text?: string }> }; error?: string } | undefined;
+								if (response?.isError) {
+									const parts = Array.isArray(response.content)
+										? response.content
+										: Array.isArray(response.result?.content)
+										? response.result.content
+										: [];
+									comsError = parts.map(part => part?.type === "text" ? (part.text ?? "") : "").join("\n").trim()
+										|| (typeof response.error === "string" ? response.error : "")
+										|| "coms_send failed";
+								}
+							} catch (sendErr) {
+								comsError = errorMessage(sendErr);
 							}
-						} catch (sendErr) {
-							comsError = errorMessage(sendErr);
+						} else {
+							const sendResult = await sendViaUnixComs({
+								comsDir: config.coms_dir,
+								comsProject: config.coms_project,
+								senderSessionId: ownComsIdentity?.session_id ?? `worker-${config.instance_id}`,
+								senderEndpoint: ownComsIdentity?.endpoint ?? "",
+								senderName: config.instance_id,
+								senderCwd: config.project_cwd,
+								targetSessionOrInstance: ready.session_id,
+								targetEndpoint: ready.endpoint,
+								prompt: notificationPrompt,
+								msgIdPrefix: "bs",
+								signal,
+								env: hostEnv ?? process.env,
+							});
+							if (!sendResult.delivered) {
+								comsError = sendResult.error ?? "coms_send failed";
+							}
 						}
 						if (comsError === undefined) {
 							if (offer) offer = markHandoffQueued(config, offer, undefined, sourceScope, "coms");
@@ -2653,6 +2753,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 			}
 		},
 	});
+	pi.registerTool(completeToolDefinition(false) as any);
 
 	pi.on("tool_result", async (event) => {
 		markActivity();

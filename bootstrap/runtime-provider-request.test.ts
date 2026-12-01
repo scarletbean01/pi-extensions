@@ -202,7 +202,7 @@ test("real Pi 2-node review loop sends byte-identical wire systemPrompt on attem
 	const buildProvider = await startFakeProvider({
 		replies: [
 			{ toolCalls: [{ id: "call_b1", name: "bootstrap_complete", arguments: { status: "success", summary: "Build 1", detail: "Initial build" } }] },
-			{ toolCalls: [{ id: "call_b2", name: "bootstrap_complete", arguments: { status: "success", summary: "Build 2", detail: "Fixed edge case" } }] },
+			{ toolCalls: [{ id: "call_b2", name: "bootstrap_complete", arguments: { status: "success", summary: "Build 2" } }] },
 		],
 	});
 	const reviewProvider = await startFakeProvider({
@@ -315,16 +315,35 @@ test("real Pi 2-node review loop sends byte-identical wire systemPrompt on attem
 		return "";
 	};
 	const parseWire = (rawBody: string) => {
-		const payload = JSON.parse(rawBody) as { messages?: Array<{ role: string; content: unknown }> };
+		const payload = JSON.parse(rawBody) as {
+			messages?: Array<{ role: string; content: unknown }>;
+			tools?: Array<{ function?: { name?: string; description?: string; parameters?: { required?: string[]; properties?: Record<string, unknown> } } }>;
+		};
 		const messages = payload.messages ?? [];
 		const sysMsg = messages.find(m => ["system", "developer"].includes(m.role));
-		return { messages, systemPrompt: msgText(sysMsg?.content) };
+		const tools = payload.tools ?? [];
+		const toolNames = tools.map(tool => tool.function?.name).filter((name): name is string => typeof name === "string");
+		return { messages, systemPrompt: msgText(sysMsg?.content), tools, toolNames };
 	};
 
 	const b1 = parseWire(buildProvider.requests()[0]!.body);
 	const b2 = parseWire(buildProvider.requests()[1]!.body);
 	const r1 = parseWire(reviewProvider.requests()[0]!.body);
 	const r2 = parseWire(reviewProvider.requests()[1]!.body);
+
+	// 0. Independent mode gates out all coms_* tools and unused bootstrap_verify while keeping internal handoffs working;
+	//    bootstrap_complete omits detail from required and omits direction_conflict on non-intervention runs.
+	for (const [label, wire] of [["build#1", b1], ["build#2", b2], ["review#1", r1], ["review#2", r2]] as const) {
+		for (const omitted of ["coms_list", "coms_send", "coms_get", "coms_await", "bootstrap_verify"]) {
+			assert.equal(wire.toolNames.includes(omitted), false, `${label}: ${omitted} must not be exposed on wire`);
+		}
+		assert.ok(wire.toolNames.includes("bootstrap_read_input"), `${label}: loop member must retain bootstrap_read_input`);
+		const completeSchema = wire.tools.find(tool => tool.function?.name === "bootstrap_complete")?.function;
+		assert.ok(completeSchema, `${label}: bootstrap_complete must be exposed`);
+		assert.deepEqual(completeSchema.parameters?.required, ["status", "summary"], `${label}: detail must be optional`);
+		assert.equal("direction_conflict" in (completeSchema.parameters?.properties ?? {}), false, `${label}: direction_conflict must be omitted`);
+	}
+	assert.equal(JSON.parse(readFileSync(resultPath(root, "a1-build.2"), "utf8")).result.detail, "", "omitted detail must persist as empty string");
 
 	// 1. Byte-identical wire systemPrompt across attempt 1 and attempt 2 for both parked loop agents!
 	assert.equal(b2.systemPrompt, b1.systemPrompt, "Builder wire systemPrompt must be byte-identical across attempt 1 and attempt 2");
@@ -351,15 +370,39 @@ test("real Pi 2-node review loop sends byte-identical wire systemPrompt on attem
 
 	const b2RevMsg = msgText(b2.messages.at(-1)?.content);
 	assert.match(b2RevMsg, /NEW REVISION ASSIGNMENT — Attempt a1-build\.2/);
+	assert.match(b2RevMsg, /handoff notification only wakes you/i);
 	assert.match(b2RevMsg, /Missing edge-case test/);
 	assert.match(b2RevMsg, /Add an empty-input test/);
 	assert.equal(b2RevMsg.split("Missing edge-case test").length - 1, 1, "Latest review findings must appear once in revision message");
 	assert.doesNotMatch(b2.systemPrompt, /Missing edge-case test|Add an empty-input test/);
+
+	const r2RevMsg = msgText(r2.messages.at(-1)?.content);
+	assert.match(r2RevMsg, /NEW ATTEMPT ASSIGNMENT — Attempt a2-review\.2/);
+	assert.match(r2RevMsg, /handoff notification only wakes you/i);
 
 	buildWorker.group.child.stdin.end();
 	reviewWorker.group.child.stdin.end();
 	await Promise.all([buildWorker.group.closed, reviewWorker.group.closed]);
 	assert.equal(buildWorker.group.child.exitCode, 0, buildWorker.out.stderr);
 	assert.equal(reviewWorker.group.child.exitCode, 0, reviewWorker.out.stderr);
+	assert.deepEqual(iso.homeLeaks(), []);
+});
+
+test("isolated independent root node exposes only persona tools plus bootstrap_complete on real Pi wire payload", { timeout: 45_000 }, async t => {
+	const fixture = await setupCapture(t);
+	if (!fixture) return;
+	const { iso, config } = fixture;
+	const independentRoot: WorkerConfig = {
+		...config,
+		collaboration_mode: "independent",
+		task: "Short task",
+		sub_task: "Review the patch.",
+	};
+	const { payload, systemPrompt } = await captureProviderRequest(iso, independentRoot, coms);
+	const wireToolNames = ((payload as { tools?: Array<{ function?: { name?: string } }> }).tools ?? [])
+		.map(tool => tool.function?.name)
+		.filter((name): name is string => typeof name === "string");
+	assert.deepEqual(wireToolNames, ["read", "bootstrap_complete"]);
+	assert.doesNotMatch(systemPrompt, /bootstrap_read_input/);
 	assert.deepEqual(iso.homeLeaks(), []);
 });

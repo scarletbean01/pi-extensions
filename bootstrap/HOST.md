@@ -30,6 +30,16 @@ During `resources_discover`, after all `session_start` hooks (including on `/rel
 
 After reconciliation, activation is strictly additive for the rest of that session: a non-dry `bootstrap_generate` launch, `/boot`, or `/bootgraph` activates run tools; `/factory` activates inspection; status/error observations and eligible factory-run observations can activate recovery/proposal tools. Dry-run planning alone does not. Resource closure, factory deletion, or an observed healthy status never deactivates a tool mid-session. This changes only which schemas the dispatcher model sees, not ownership checks, handoff authority, cancellation, resource closure, or backend selection. `/bootgraph clear` clears widgets, not active tools.
 
+## Agent tools and mode gating
+
+Worker active tools are right-sized per node and `collaboration_mode`:
+
+- `bootstrap_complete` is always active with a concise description, optional `detail` (normalized to `""` before validation and persistence), and `direction_conflict` included only when human intervention is enabled on a factory-managed run.
+- `coms_list`, `coms_send`, `coms_get`, and `coms_await` are omitted from active tools in `independent` mode (remaining active in `collaborative` and `legacy` modes). Coms remains loaded for inbound wake-ups; internal handoffs use `coms_send` when callable or fall back directly to the peer's Unix-socket Coms endpoint when `coms_send` is inactive, with the same `coms: unreachable:` / `coms: delivery unknown:` fallback semantics.
+- `bootstrap_verify` is active only when the node declares non-empty `required_checks` (directly or via `output_contract`).
+- `bootstrap_read_input` is active only when the node has inbound edges, belongs to a loop body, runs in `collaborative`/`legacy` mode, or had any brief field truncated.
+- `bootstrap_request_direction` is active only when human intervention is enabled on a factory-managed run.
+
 ## Operations
 
 Each operation shows the command sequence and the meaning Bootstrap assigns to
