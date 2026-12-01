@@ -24,14 +24,9 @@ subagents resolve and continue personas).
 
 Tool exposure is independent of Host backend selection and terminal state. All eight dispatcher Bootstrap/factory tools stay registered, but only `bootstrap_generate` starts active in a session without a non-deleted factory or a current-cwd open/uncleaned run. Tool and parameter descriptions are concise contracts; detailed operation semantics remain here and in [README.md](README.md#dispatcher-tool-activation).
 
-Activation only adds tools for the remainder of the session, preserving other extensions' loadouts:
+At `session_start` (including `/reload`), after Pi restores transcript tool names and applies names pending tool registration, Bootstrap reconciles its seven lazy tools against durable state. Non-deleted factories demand `factory_inspect`; open/uncleaned current-cwd runs demand status, report, cancel, and cleanup; durable delivery/handoff errors and eligible factory attempts demand `bootstrap_recover` and `factory_propose_constraint`, respectively. Read-only discovery does not resume management or create a factory store. Restored Bootstrap lazy tools without current durable demand are removed; tools of other extensions and built-ins retain their exact active order.
 
-- Session startup discovers non-deleted factories read-only and activates `factory_inspect`; `/factory` also activates it. No discovery resumes management or creates a factory store.
-- A current-cwd open/uncleaned run at startup, a non-dry `bootstrap_generate` launch, `/boot`, or `/bootgraph` activates status, report, cancel, and cleanup tools. Dry-run planning alone does not.
-- Status observing delivery/handoff errors activates `bootstrap_recover`, without redelivering anything.
-- Factory inspection, status, or `/factory` observing a finished factory run with verified revision or human-response evidence activates `factory_propose_constraint`. Proposal admission still revalidates provenance; activation never grants authority or writes a learned constraint.
-
-Resource closure does not deactivate tools mid-session. New sessions and `/reload` reevaluate durable workspace/factory state. This changes only which schemas the dispatcher model sees, not ownership checks, handoff authority, cancellation, resource closure, or backend selection. `/bootgraph clear` clears widgets, not active tools.
+After reconciliation, activation is strictly additive for the rest of that session: a non-dry `bootstrap_generate` launch, `/boot`, or `/bootgraph` activates run tools; `/factory` activates inspection; status/error observations and eligible factory-run observations can activate recovery/proposal tools. Dry-run planning alone does not. Resource closure, factory deletion, or an observed healthy status never deactivates a tool mid-session. This changes only which schemas the dispatcher model sees, not ownership checks, handoff authority, cancellation, resource closure, or backend selection. `/bootgraph clear` clears widgets, not active tools.
 
 ## Operations
 

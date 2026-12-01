@@ -176,12 +176,23 @@ export default function (pi: ExtensionAPI) {
 
 	// Only add tools during a session: removing declarations invalidates prompt caches.
 	const runTools = ["bootstrap_status", "bootstrap_report", "bootstrap_cancel", "bootstrap_cleanup"];
+	const lazyTools = [...runTools, "bootstrap_recover", "factory_inspect", "factory_propose_constraint"];
+	const lazyToolSet = new Set(lazyTools);
 	const activate = (...names: string[]) => {
 		// Older embedding facades without tool selection keep their existing loadout.
 		if (typeof pi.getActiveTools !== "function" || typeof pi.setActiveTools !== "function") return;
 		const current = pi.getActiveTools();
 		const added = names.filter(name => !current.includes(name));
 		if (added.length) pi.setActiveTools([...current, ...added]);
+	};
+	const reconcileLazyTools = (desired: ReadonlySet<string>) => {
+		// Pi restores transcript tool names before session_start, including names held pending until extensions register them.
+		// Reconcile only Bootstrap-owned lazy tools; preserve every other tool and its current order verbatim.
+		if (typeof pi.getActiveTools !== "function" || typeof pi.setActiveTools !== "function") return;
+		const current = pi.getActiveTools();
+		const next = current.filter(name => !lazyToolSet.has(name) || desired.has(name));
+		for (const name of lazyTools) if (desired.has(name) && !next.includes(name)) next.push(name);
+		if (next.length !== current.length || next.some((name, index) => name !== current[index])) pi.setActiveTools(next);
 	};
 
 	const factoryStore = defaultFactoryStorePath();
@@ -229,19 +240,23 @@ export default function (pi: ExtensionAPI) {
 		}
 	};
 
+	const factoryHasEligibleProposal = (inspection: Inspection): boolean => !inspection.deleted
+		&& inspection.attempts.some(attempt => attempt.release_authorized && factory.canProposeConstraint(inspection.factory.factory_id, attempt.task_id));
 	const observeFactory = (inspection: Inspection) => {
-		if (inspection.deleted) return;
-		if (inspection.attempts.some(attempt => attempt.release_authorized && factory.canProposeConstraint(inspection.factory.factory_id, attempt.task_id))) activate("factory_propose_constraint");
+		if (factoryHasEligibleProposal(inspection)) activate("factory_propose_constraint");
 	};
-	const observeStatus = (status: RunStatus) => {
+	const statusToolsFor = (status: RunStatus): string[] => {
+		const tools: string[] = [];
 		const handoffs = status.agents.flatMap(agent => [agent.handoff, agent.handoff_out, ...Object.values(agent.handoffs_in ?? {}), ...Object.values(agent.handoffs_out ?? {})]);
-		if (status.delivery_errors.length || handoffs.some(handoff => handoff && (handoff.state === "rejected" || handoff.problems.length || handoff.rejections.length || handoff.transport === "failed"))) activate("bootstrap_recover");
+		if (status.delivery_errors.length || handoffs.some(handoff => handoff && (handoff.state === "rejected" || handoff.problems.length || handoff.rejections.length || handoff.transport === "failed"))) tools.push("bootstrap_recover");
 		const binding = service.verifiedFactoryBinding(status.manifest);
 		if (binding && status.outcome.terminal) {
 			const ops = samePath(binding.state_db_path, factoryStore) ? factory : factoryOperations(binding.state_db_path, service);
-			if (ops.canProposeConstraint(binding.factory_id, status.manifest.task_id)) activate("factory_propose_constraint");
+			if (ops.canProposeConstraint(binding.factory_id, status.manifest.task_id)) tools.push("factory_propose_constraint");
 		}
+		return tools;
 	};
+	const observeStatus = (status: RunStatus) => activate(...statusToolsFor(status));
 
 	const formatProposalSummaryLine = (state: { proposals?: ConstraintProposalView[]; error?: string }): string => {
 		if (state.error) return `\nConstraint proposals unavailable: ${state.error}`;
@@ -1723,9 +1738,27 @@ export default function (pi: ExtensionAPI) {
 		activeAuthority = undefined;
 		graphs.reset();
 		if (!inAgentSession()) {
+			const desired = new Set<string>();
 			// Discovery is read-only and must not create a factory store in ordinary sessions.
-			try { if (existsSync(factoryStore) && factory({ action: "list" }).length) activate("factory_inspect"); } catch { /* Commands can inspect unavailable evidence explicitly. */ }
-			if (service.store.list(Number.MAX_SAFE_INTEGER).some(run => samePath(run.project_cwd, ctx.cwd) && run.status !== "cleaned")) activate(...runTools);
+			try {
+				if (existsSync(factoryStore)) {
+					const factories = factory({ action: "list" });
+					if (factories.length) desired.add("factory_inspect");
+					for (const listed of factories) {
+						try {
+							const inspection = factory({ action: "inspect", factory_id: listed.factory_id });
+							if (factoryHasEligibleProposal(inspection)) desired.add("factory_propose_constraint");
+						} catch { /* Corrupt or unavailable evidence does not grant proposal capability. */ }
+					}
+				}
+			} catch { /* Commands can inspect unavailable evidence explicitly. */ }
+			const runs = service.store.list(Number.MAX_SAFE_INTEGER).filter(run => samePath(run.project_cwd, ctx.cwd) && run.status !== "cleaned");
+			if (runs.length) for (const name of runTools) desired.add(name);
+			for (const run of runs) {
+				try { for (const name of statusToolsFor(service.status(run.task_id, ctx.cwd))) desired.add(name); }
+				catch { /* Keep lifecycle tools available for unreadable run evidence; do not infer recovery authority. */ }
+			}
+			reconcileLazyTools(desired);
 		}
 		applyExtensionDefaults(import.meta.url, ctx);
 	});
