@@ -84,10 +84,16 @@ test("startup discovery is passive for a dead parked writer", async t => {
 	await merge.deliverFollowUps();
 	build.vanish();
 
-	const before = directorySnapshot(manifest.session_dir);
+	const factoryStateDir = join(f.root, "factory-state");
+	const snap = (dir: string) => existsSync(dir) ? directorySnapshot(dir) : undefined;
+	const beforeSession = snap(manifest.session_dir);
+	const beforeState = snap(f.stateDir);
+	const beforeFactory = snap(factoryStateDir);
 	const dispatcher = f.load(f.cwd, ["read", "other_active"]);
 	await dispatcher.start();
-	assert.deepEqual(directorySnapshot(manifest.session_dir), before, "discovery must not create transition/finalization files or alter ownership/result bytes");
+	assert.deepEqual(snap(manifest.session_dir), beforeSession, "discovery must not create transition/finalization files or alter ownership/result bytes");
+	assert.deepEqual(snap(f.stateDir), beforeState, "discovery must not modify bootstrap state index");
+	assert.deepEqual(snap(factoryStateDir), beforeFactory, "discovery must not create or modify factory state");
 	for (const name of ["bootstrap_status", "bootstrap_report", "bootstrap_cancel", "bootstrap_cleanup"]) assert.ok(dispatcher.active.includes(name), name);
 });
 
@@ -491,8 +497,68 @@ for (const kind of ["first-pass", "revision", "intervention"] as const) {
 		await reloaded.start();
 		for (const tool of ["bootstrap_status", "bootstrap_report", "bootstrap_cancel", "bootstrap_cleanup", "factory_inspect"]) assert.ok(reloaded.active.includes(tool), tool);
 		assert.ok(!reloaded.active.includes("bootstrap_recover"), "no delivery or handoff error exists");
-		assert.equal(reloaded.active.includes("factory_propose_constraint"), kind !== "first-pass", "reload reconciles proposal activation from durable evidence");
+		assert.ok(!reloaded.active.includes("factory_propose_constraint"), "reload keeps proposal tool inactive until eligibility is observed");
 		assert.deepEqual(ops({ action: "proposals", factory_id: factory.factory_id }), [], "discovery does not create proposals");
 		assert.equal(ops.canProposeConstraint(factory.factory_id, "missing-run"), false);
 	});
 }
+
+test("startup skips FIFO at a finished factory run progress file without blocking or activating proposal tool", async t => {
+	const f = dispatcherFixture(t);
+	const ops = factoryOperations(defaultFactoryStorePath(), f.service);
+	const model = { provider: "provider", id: "model", thinkingLevel: "medium" as const };
+	const factory = ops({ action: "publish", name: "fifo-prop", sessionModel: model, draft: {
+		topology: "graph", task: "Build and review", project_cwd: f.cwd,
+		agents: [
+			{ node_id: "build", persona: "builder", sub_task: "Build" },
+			{ node_id: "review", persona: "reviewer", sub_task: "Review", depends_on: ["build"],
+				output_contract: { required_fields: ["verdict"], properties: { verdict: { type: "string", enum: ["approve", "reject"] } } },
+				decision: { field: "verdict", approve: "approve", reject: "reject", on_reject: "build" } },
+		],
+	} });
+	const authority = createManagerAuthority();
+	ops({ action: "resume", factory_id: factory.factory_id, authority });
+	ops({ action: "submit", factory_id: factory.factory_id, reference: "input", brief: "Build", authority });
+	const launch = await ops({ action: "launch", factory_id: factory.factory_id, authority });
+	const [buildEntry, reviewEntry] = launch.manifest.pane_manifest;
+	const build = workerFromConfig(t, join(launch.manifest.session_dir, `${buildEntry.instance_id}.config.json`));
+	const review = workerFromConfig(t, join(launch.manifest.session_dir, `${reviewEntry.instance_id}.config.json`));
+	await build.start(); await review.start();
+	await build.beforeStart(); await review.beforeStart();
+	await build.complete({ status: "success", summary: "Built", detail: "" });
+	await review.beforeStart(notification(build, review)); await review.deliverFollowUps();
+	await review.complete({ status: "success", summary: "Fix", detail: "", outputs: { verdict: "reject" } });
+	await build.beforeStart(notification(review, build)); await build.deliverFollowUps();
+	await build.complete({ status: "success", summary: "Fixed", detail: "" });
+	await review.beforeStart(notification(build, review)); await review.deliverFollowUps();
+	await review.complete({ status: "success", summary: "Approved", detail: "", outputs: { verdict: "approve" } });
+	assert.equal(ops.canProposeConstraint(factory.factory_id, launch.task_id), true);
+
+	const progressFifo = join(launch.manifest.session_dir, `${buildEntry.instance_id}.progress.json`);
+	try { unlinkSync(progressFifo); } catch { /* absent */ }
+	execFileSync("mkfifo", [progressFifo], { timeout: 5_000 });
+	try {
+		const probe = spawnSync(process.execPath, ["--experimental-strip-types", "--input-type=module", "-e", `
+			import ${JSON.stringify(new URL("./test-support/chain-fixture.ts", import.meta.url).href)};
+			import assert from "node:assert/strict";
+			const { default: registerBootstrap } = await import(${JSON.stringify(new URL("../bootstrap.ts", import.meta.url).href)});
+			const ctx = { cwd: process.argv[1], hasUI: false, ui: { notify() {}, setTheme: () => ({ success: true }) } };
+			let active = ["read", "bootstrap_recover", "factory_propose_constraint"];
+			const hooks = new Map();
+			registerBootstrap({
+				getActiveTools: () => [...active], setActiveTools: names => { active = names; },
+				registerTool: tool => { if (tool.defaultActive !== false) active.push(tool.name); }, registerCommand() {},
+				on: (name, hook) => hooks.set(name, hook),
+				exec: async () => { throw new Error("Unexpected Host operation during startup"); },
+			});
+			await hooks.get("session_start")({}, ctx);
+			await hooks.get("resources_discover")({ cwd: ctx.cwd, reason: "startup" }, ctx);
+			await hooks.get("session_shutdown")({}, ctx);
+			assert.deepEqual(active, ["read", "bootstrap_generate", "bootstrap_status", "bootstrap_report", "bootstrap_cancel", "bootstrap_cleanup", "factory_inspect"]);
+		`, f.cwd], { encoding: "utf8", timeout: 5_000, killSignal: "SIGKILL" });
+		assert.ifError(probe.error);
+		assert.equal(probe.status, 0, probe.stderr);
+	} finally {
+		try { unlinkSync(progressFifo); } catch { /* already cleaned */ }
+	}
+});

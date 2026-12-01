@@ -2725,8 +2725,8 @@ export class BootstrapService {
 		});
 	}
 
-	private readStatus(manifest: BootstrapManifest, allowRepairs = true): RunStatus {
-		const repairStandalone = allowRepairs && !this.isFactoryManagedRun(manifest.task_id, manifest.project_cwd, manifest);
+	private readStatus(manifest: BootstrapManifest): RunStatus {
+		const repairStandalone = !this.isFactoryManagedRun(manifest.task_id, manifest.project_cwd, manifest);
 		const results: BootstrapResult[] = [];
 		const pending: string[] = [];
 		const deliveryErrors: string[] = [];

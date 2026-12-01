@@ -1750,12 +1750,6 @@ export default function (pi: ExtensionAPI) {
 				if (pathEntryExists(factoryStore)) {
 					const factories = factory({ action: "list" });
 					if (factories.length) desired.add("factory_inspect");
-					for (const listed of factories) {
-						try {
-							const inspection = factory({ action: "inspect", factory_id: listed.factory_id });
-							if (factoryHasEligibleProposal(inspection)) desired.add("factory_propose_constraint");
-						} catch { /* Corrupt or unavailable evidence does not grant proposal capability. */ }
-					}
 				}
 			} catch { /* Commands can inspect unavailable evidence explicitly. */ }
 			let hasOpenRun = false;
