@@ -1,11 +1,15 @@
 // Shared per-agent model resolution utilities for bootstrap launches.
 
-import { readFileSync } from "node:fs";
-import { isRecord } from "./session-store.ts";
+import { isRecord, readStartupJson, STARTUP_EVIDENCE_MAX_BYTES } from "./session-store.ts";
 
 export interface ResolvedModel {
 	model: string;
 	thinking?: string;
+}
+
+export interface IsolationPolicy {
+	inheritExtensions: boolean;
+	inheritMcp: boolean;
 }
 
 const THINKING_LEVELS = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
@@ -17,25 +21,61 @@ export function isThinkingLevel(value: unknown): value is string {
 const THINKING_CHOICES = [...THINKING_LEVELS].join(", ");
 const FULL_MODEL_ID = /^[^\s/:]+\/[^\s/]+(?:\/[^\s/]+)*$/;
 
-/** Load an optional bootstrap configuration shared by the planning validators. */
+/** Load an optional bootstrap configuration shared by the planning validators using the guarded startup reader. */
 export function readBootstrapConfig(path: string): Record<string, unknown> {
 	const invalid = (reason: string) => new Error(`${path}: configuration file ${reason}`);
-	let contents: string;
-	try {
-		contents = readFileSync(path, "utf8");
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
-		throw invalid(`could not be read (${(error as Error).message})`);
-	}
-
 	let config: unknown;
 	try {
-		config = JSON.parse(contents);
+		config = readStartupJson<unknown>(path, "configuration file", STARTUP_EVIDENCE_MAX_BYTES);
 	} catch (error) {
-		throw invalid(`contains invalid JSON (${(error as Error).message})`);
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
+		if (error instanceof SyntaxError) throw invalid(`contains invalid JSON (${error.message})`);
+		throw invalid(`could not be read (${(error as Error).message})`);
 	}
 	if (!isRecord(config)) throw invalid("must contain a JSON object");
 	return config;
+}
+
+/** Validate the optional `isolation` object in `bootstrap.json` fail-closed. */
+export function validateIsolationConfig(path: string, isolation: unknown): Partial<IsolationPolicy> {
+	if (isolation === undefined) return {};
+	if (!isRecord(isolation)) throw new Error(`${path}: "isolation" must be an object`);
+	const resolved: Partial<IsolationPolicy> = {};
+	for (const [key, value] of Object.entries(isolation)) {
+		if (key !== "inheritExtensions" && key !== "inheritMcp") {
+			throw new Error(`${path}: "isolation.${key}" is not a recognized key`);
+		}
+		if (value !== undefined) {
+			if (typeof value !== "boolean") {
+				throw new Error(`${path}: "isolation.${key}" must be a boolean`);
+			}
+			resolved[key] = value;
+		}
+	}
+	return resolved;
+}
+
+/**
+ * Resolve per-node isolation policy in strict precedence order:
+ * persona frontmatter -> project `bootstrap.json` -> global `bootstrap.json` -> built-in defaults (`false`, `false`).
+ */
+export function resolveIsolationPolicy(
+	persona: { file: string; inherit_extensions?: boolean; inherit_mcp?: boolean; frontmatterErrors?: Record<string, string> },
+	projectIsolation: Partial<IsolationPolicy>,
+	globalIsolation: Partial<IsolationPolicy>,
+): IsolationPolicy {
+	if (persona.frontmatterErrors?.inherit_extensions) throw new Error(persona.frontmatterErrors.inherit_extensions);
+	if (persona.frontmatterErrors?.inherit_mcp) throw new Error(persona.frontmatterErrors.inherit_mcp);
+	if (persona.inherit_extensions !== undefined && typeof persona.inherit_extensions !== "boolean") {
+		throw new Error(`${persona.file} ("inherit_extensions"): expected a boolean`);
+	}
+	if (persona.inherit_mcp !== undefined && typeof persona.inherit_mcp !== "boolean") {
+		throw new Error(`${persona.file} ("inherit_mcp"): expected a boolean`);
+	}
+	return {
+		inheritExtensions: persona.inherit_extensions ?? projectIsolation.inheritExtensions ?? globalIsolation.inheritExtensions ?? false,
+		inheritMcp: persona.inherit_mcp ?? projectIsolation.inheritMcp ?? globalIsolation.inheritMcp ?? false,
+	};
 }
 
 /** Read and validate one optional alias file, normalizing alias names to lowercase. */

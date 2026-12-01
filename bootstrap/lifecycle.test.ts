@@ -6,8 +6,9 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpath
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { BootstrapService, launchCommand, normalizeAgents, STAGED_PLAN_MAX_BYTES, STAGED_PLAN_MAX_CLOCK_SKEW_MS, STAGED_PLAN_TTL_MS, type ExecResult, type GenerateRequest } from "./lifecycle.ts";
+import { BootstrapService, HOST_LAUNCH_CONCURRENCY, launchCommand, normalizeAgents, shellQuote, STAGED_PLAN_MAX_BYTES, STAGED_PLAN_MAX_CLOCK_SKEW_MS, STAGED_PLAN_TTL_MS, type ExecResult, type GenerateRequest } from "./lifecycle.ts";
 import { handoffClaimPath, offerHandoff } from "./handoff.ts";
+import type { Host, HostCloseResult, HostDiscoveredNode, HostLaunchNodeRequest, HostNodeExistence, HostNodeHandle, HostNodeTarget, HostPreflightResult } from "./host.ts";
 import { modelMatches } from "./model-utils.ts";
 import { atomicJson, completionRecord, lockHeld, processAlive, publishExclusive, readJson, readyPath, resultPath, withRunLock, type WorkerConfig } from "./session-store.ts";
 import { gate, probeCommand } from "./test-harness.ts";
@@ -44,15 +45,15 @@ function fixture(t: test.TestContext) {
 		const ok = (value: unknown = "") => ({ code: 0, stdout: typeof value === "string" ? value : JSON.stringify({ result: value }), stderr: "" });
 		if (args[0] === "pane" && args[1] === "get") return ok({ pane: { workspace_id: "origin-workspace" } });
 		if (args[0] === "tab" && args[1] === "create") {
-			sequence++;
+			const id = ++sequence;
 			await behavior.holdCreate?.();
-			const tab = { tab_id: `t${sequence}`, pane_id: `p${sequence}`, terminal_id: `term${sequence}`, label: args[args.indexOf("--label") + 1], cwd: args[args.indexOf("--cwd") + 1] };
+			const tab = { tab_id: `t${id}`, pane_id: `p${id}`, terminal_id: `term${id}`, label: args[args.indexOf("--label") + 1], cwd: args[args.indexOf("--cwd") + 1] };
 			tabs.push(tab);
 			behavior.afterCreate?.(tab);
 			assert.equal(args[args.indexOf("--workspace") + 1], "origin-workspace");
 			assert.ok(args.includes("PI_COMS_TIMEOUT_MS=300000"));
-			if (behavior.failCreate === sequence) return { code: 1, stdout: "", stderr: "create timed out after side effect", killed: true };
-			if (behavior.malformedCreate === sequence) return ok({ tab: { tab_id: tab.tab_id } });
+			if (behavior.failCreate === id) return { code: 1, stdout: "", stderr: "create timed out after side effect", killed: true };
+			if (behavior.malformedCreate === id) return ok({ tab: { tab_id: tab.tab_id } });
 			return ok({ tab: { tab_id: tab.tab_id }, root_pane: { pane_id: tab.pane_id, terminal_id: tab.terminal_id } });
 		}
 		if (args[0] === "pane" && args[1] === "run") {
@@ -191,7 +192,7 @@ test("malformed create responses never issue pane run with unknown identifiers",
 	const run = await f.service.generate(f.request);
 	assert.equal(run.status, "error");
 	assert.match(run.error!, /pane_id/);
-	assert.equal(f.calls.filter(args => args[1] === "run").length, 0);
+	assert.equal(f.calls.some(args => args[1] === "run" && (!args[2] || args[2] === "p1")), false);
 	assert.equal(run.pane_manifest[0].tab_id, "t1");
 	assert.equal((await f.service.cleanup(run.task_id)).status, "cleaned");
 });
@@ -1647,3 +1648,335 @@ test("waitForStatus waits out cleanup_settle_ms on succeeded on_success runs (bo
 	assert.equal(cappedStatus.manifest.status, "applied");
 	assert.match(cappedStatus.cleanup_wait_reason ?? "", /cleanup_settle_ms/);
 });
+
+test("isolation policy validation rejects malformed bootstrap.json, FIFOs, symlinks, and bad persona frontmatter", t => {
+	const f = fixture(t);
+	const projectConfig = join(f.cwd, ".pi", "bootstrap.json");
+	const globalConfig = join(f.home, ".pi", "agent", "bootstrap.json");
+	mkdirSync(dirname(globalConfig), { recursive: true });
+
+	for (const [isolation, key] of [
+		[null, "isolation"],
+		[[], "isolation"],
+		["isolated", "isolation"],
+		[{ inherit_extensions: true }, "isolation.inherit_extensions"],
+		[{ unknownKey: false }, "isolation.unknownKey"],
+		[{ inheritExtensions: "true" }, "isolation.inheritExtensions"],
+		[{ inheritMcp: 1 }, "isolation.inheritMcp"],
+	] as const) {
+		writeFileSync(projectConfig, JSON.stringify({ isolation }));
+		assert.throws(() => f.service.plan(f.request), error =>
+			error instanceof Error && error.message.includes(projectConfig) && error.message.includes(`"${key}"`));
+	}
+	rmSync(projectConfig, { force: true });
+
+	// Global bootstrap.json also fails closed on malformed isolation.
+	writeFileSync(globalConfig, JSON.stringify({ isolation: { inheritMcp: "yes" } }));
+	assert.throws(() => f.service.plan(f.request), error =>
+		error instanceof Error && error.message.includes(globalConfig) && error.message.includes('"isolation.inheritMcp"'));
+	rmSync(globalConfig, { force: true });
+
+	// Guarded config reader rejects symlinks and FIFOs without hanging.
+	const target = join(f.root, "real-bootstrap.json");
+	writeFileSync(target, JSON.stringify({ isolation: { inheritExtensions: true } }));
+	symlinkSync(target, projectConfig);
+	assert.throws(() => f.service.plan(f.request), /configuration file could not be read/i);
+	rmSync(projectConfig, { force: true });
+
+	execFileSync("mkfifo", [projectConfig], { timeout: 5_000 });
+	assert.throws(() => f.service.plan(f.request), /non-regular file|configuration file could not be read/i);
+	rmSync(projectConfig, { force: true });
+
+	// Malformed persona frontmatter fails planning with persona file and field name.
+	const badPersona = join(f.cwd, ".pi", "agents", "first.md");
+	writeFileSync(badPersona, "---\nname: first\nmodel: provider/model\ninherit_extensions: yes\n---\nPrompt.\n");
+	assert.throws(() => f.service.plan(f.request), error =>
+		error instanceof Error && error.message.includes(badPersona) && error.message.includes('"inherit_extensions"'));
+	writeFileSync(badPersona, "---\nname: first\nmodel: provider/model\ninherit_mcp: 0\n---\nPrompt.\n");
+	assert.throws(() => f.service.plan(f.request), error =>
+		error instanceof Error && error.message.includes(badPersona) && error.message.includes('"inherit_mcp"'));
+});
+
+test("isolation precedence, launcher flags, legacy fingerprints, and staged plan drift", async t => {
+	const f = fixture(t);
+	const projectConfig = join(f.cwd, ".pi", "bootstrap.json");
+	const globalConfig = join(f.home, ".pi", "agent", "bootstrap.json");
+	mkdirSync(dirname(globalConfig), { recursive: true });
+	const extraExt = join(f.cwd, "extensions", "extra.ts");
+	writeFileSync(extraExt, "export default function () {}\n");
+
+	// Built-in defaults: isolated extensions, disabled MCP, --no-skills when skills: is empty, explicit -e only for coms, persona ext, worker.
+	writeFileSync(join(f.cwd, ".pi", "agents", "first.md"), "---\nname: first\nmodel: provider/model\nskills:\nextensions: extra\n---\nFirst.\n");
+	writeFileSync(join(f.cwd, ".pi", "agents", "second.md"), "---\nname: second\nmodel: provider/model\nskills: alpha\n---\nSecond.\n");
+	const defaultRun = await f.service.generate(f.request);
+	assert.equal(defaultRun.status, "applied", defaultRun.error);
+	const firstSh = readFileSync(join(defaultRun.session_dir, "a1-first.sh"), "utf8");
+	const secondSh = readFileSync(join(defaultRun.session_dir, "a2-second.sh"), "utf8");
+	for (const flag of ["'--no-extensions'", "'--no-mcp'", "'--no-prompt-templates'", "'--no-themes'", "'--offline'", "'--no-skills'"]) {
+		assert.ok(firstSh.includes(flag), `missing ${flag} in ${firstSh}`);
+	}
+	const expectedExtArgs = `'-e' ${shellQuote(realpathSync(join(f.cwd, "extensions", "coms.ts")))} '-e' ${shellQuote(realpathSync(extraExt))} '-e' ${shellQuote(realpathSync(join(f.options.extensionDir, "bootstrap", "worker.ts")))}`;
+	assert.ok(firstSh.includes(expectedExtArgs), `expected explicit -e args in ${firstSh}`);
+	assert.equal(firstSh.match(/ '-e' /g)?.length, 3, "only coms, declared extension, and worker must get -e flags");
+	assert.ok(secondSh.includes("'--no-extensions'"));
+	assert.ok(secondSh.includes("'--no-mcp'"));
+	assert.equal(secondSh.includes("'--no-skills'"), false, "non-empty allowed_skills must not pass --no-skills");
+
+	// Precedence: persona -> project -> global -> (false, false).
+	writeFileSync(globalConfig, JSON.stringify({ isolation: { inheritExtensions: true, inheritMcp: true } }));
+	writeFileSync(projectConfig, JSON.stringify({ isolation: { inheritExtensions: false } }));
+	writeFileSync(join(f.cwd, ".pi", "agents", "first.md"), "---\nname: first\nmodel: provider/model\ninherit_extensions: true\ninherit_mcp: false\n---\nFirst.\n");
+	writeFileSync(join(f.cwd, ".pi", "agents", "second.md"), "---\nname: second\nmodel: provider/model\n---\nSecond.\n");
+	const preview = f.service.plan(f.request);
+	assert.equal(preview.agents[0].inherit_extensions, true);  // persona true overrides project false
+	assert.equal(preview.agents[0].inherit_mcp, false);        // persona false overrides global true
+	assert.equal(preview.agents[1].inherit_extensions, false); // project false overrides global true
+	assert.equal(preview.agents[1].inherit_mcp, true);         // global true inherited when project & persona omit
+
+	const staged = f.service.stagePlan(f.request);
+	const stagedRun = await f.service.generateFromPlanId(staged.plan_id, "iso-prec-1");
+	assert.equal(stagedRun.status, "applied");
+	const precFirstSh = readFileSync(join(stagedRun.session_dir, "a1-first.sh"), "utf8");
+	const precSecondSh = readFileSync(join(stagedRun.session_dir, "a2-second.sh"), "utf8");
+	assert.equal(precFirstSh.includes("'--no-extensions'"), false, "inherit_extensions:true omits --no-extensions");
+	assert.ok(precFirstSh.includes("'--no-mcp'"));
+	assert.ok(precFirstSh.includes("'--no-prompt-templates'"));
+	assert.ok(precFirstSh.includes("'--no-themes'"));
+	assert.ok(precFirstSh.includes("'--offline'"));
+	assert.ok(precSecondSh.includes("'--no-extensions'"));
+	assert.equal(precSecondSh.includes("'--no-mcp'"), false, "inheritMcp:true omits --no-mcp");
+
+	// Staged plan drift rejects if bootstrap.json isolation changes after dry_run.
+	writeFileSync(projectConfig, JSON.stringify({ isolation: { inheritExtensions: true } }));
+	await assert.rejects(
+		() => f.service.generateFromPlanId(staged.plan_id, "iso-prec-drift"),
+		/drifted since dry_run/i,
+	);
+
+	// Pinned base-commit legacy chain/team fingerprints must remain identical when isolation is not overridden.
+	const compatRoot = "/tmp/bootstrap-legacy-iso-fp";
+	rmSync(compatRoot, { recursive: true, force: true });
+	t.after(() => rmSync(compatRoot, { recursive: true, force: true }));
+	const compatCwd = join(compatRoot, "proj");
+	const compatBin = join(compatRoot, "bin");
+	mkdirSync(join(compatCwd, ".pi", "agents"), { recursive: true });
+	mkdirSync(compatBin, { recursive: true });
+	writeFileSync(join(compatCwd, ".pi", "agents", "first.md"), "---\nmodel: provider/model\ntools: read\n---\nFirst.\n");
+	writeFileSync(join(compatCwd, ".pi", "agents", "second.md"), "---\nmodel: provider/model\ntools: read\n---\nSecond.\n");
+	writeFileSync(join(compatRoot, "coms.ts"), "");
+	writeFileSync(join(compatBin, "pi"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+	writeFileSync(join(compatBin, "herdr"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+	const compatService = new BootstrapService({
+		extensionDir: f.options.extensionDir,
+		stateDir: join(compatRoot, "state"),
+		home: join(compatRoot, "home"),
+		env: { PATH: compatBin, HERDR_ENV: "1", HERDR_PANE_ID: "p0" },
+		exec: f.options.exec,
+	});
+	const legacyChainStaged = compatService.stagePlan({
+		topology: "chain", task: "Legacy chain", project_cwd: compatCwd, coms_extension: join(compatRoot, "coms.ts"),
+		agents: [{ name: "first", sub_task: "Step 1" }, { name: "second", sub_task: "Step 2" }],
+	});
+	const legacyTeamStaged = compatService.stagePlan({
+		topology: "team", task: "Legacy team", project_cwd: compatCwd, coms_extension: join(compatRoot, "coms.ts"),
+		agents: [{ name: "first", sub_task: "Task 1" }, { name: "second", sub_task: "Task 2" }],
+	});
+	const chainRecord = readJson<{ fingerprint: string }>(join(compatRoot, "state", "staged-plans", `${legacyChainStaged.plan_id}.json`));
+	const teamRecord = readJson<{ fingerprint: string }>(join(compatRoot, "state", "staged-plans", `${legacyTeamStaged.plan_id}.json`));
+	assert.equal(chainRecord.fingerprint, "4114c9c7c18cddc64a283252fcbf8394a91ac35766564a083ff00641b5d3ddb8");
+	assert.equal(teamRecord.fingerprint, "ef45db1d71a9790f1c22897eba828511ad6885f8787c9f476e44772b83521d5f");
+
+	// Overriding isolation changes the fingerprint so request_id replay fails closed if isolation changes.
+	writeFileSync(join(compatCwd, ".pi", "bootstrap.json"), JSON.stringify({ isolation: { inheritExtensions: true } }));
+	const overrideChainStaged = compatService.stagePlan({
+		topology: "chain", task: "Legacy chain", project_cwd: compatCwd, coms_extension: join(compatRoot, "coms.ts"),
+		agents: [{ name: "first", sub_task: "Step 1" }, { name: "second", sub_task: "Step 2" }],
+	});
+	assert.notEqual(
+		readJson<{ fingerprint: string }>(join(compatRoot, "state", "staged-plans", `${overrideChainStaged.plan_id}.json`)).fingerprint,
+		chainRecord.fingerprint,
+	);
+});
+
+for (const backend of ["herdr", "hc"] as const) {
+	test(`bounded parallel Host launches (${backend}): concurrency <= 4, out-of-order determinism, partial fail draining, abort, and zero-orphan cleanup`, async t => {
+		const f = fixture(t);
+		const bin = join(f.root, `bin-${backend}`);
+		mkdirSync(bin, { recursive: true });
+		writeFileSync(join(bin, "pi"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+		writeFileSync(join(bin, backend), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+
+		type FakeHostState = {
+			terminals: Map<string, { label: string; instanceId: string; runId: string; tab_id?: string; pane_id?: string; terminal_id?: string; address?: string }>;
+			inFlight: number;
+			maxInFlight: number;
+			saveManifestCount: number;
+			seq: number;
+			launchMode: "success" | "fail-early" | "fail-late" | "abort-mid";
+			abortController?: AbortController;
+		};
+		const state: FakeHostState = {
+			terminals: new Map(),
+			inFlight: 0,
+			maxInFlight: 0,
+			saveManifestCount: 0,
+			seq: 0,
+			launchMode: "success",
+		};
+
+		const createFakeHost = (): Host => ({
+			backend,
+			checkAvailable() {},
+			async preflight(): Promise<HostPreflightResult> {
+				return { backend, workspace_id: backend === "herdr" ? "origin-workspace" : "hc" };
+			},
+			async launchNode(request: HostLaunchNodeRequest, signal?: AbortSignal): Promise<HostNodeHandle> {
+				state.inFlight++;
+				state.maxInFlight = Math.max(state.maxInFlight, state.inFlight);
+				const mySeq = ++state.seq;
+				const nodeIdx = Number(/^a(\d+)-/.exec(request.instanceId ?? "")?.[1] ?? mySeq);
+				try {
+					// Reverse delay within batches so higher-index nodes finish before lower-index nodes;
+					// fail-early / abort-mid fail fast on node 2 while nodes 1, 3, 4 are still in flight.
+					const delayMs = (state.launchMode === "fail-early" || state.launchMode === "abort-mid") && nodeIdx === 2
+						? 5
+						: (state.launchMode === "fail-early" || state.launchMode === "abort-mid") && nodeIdx <= 4
+						? 35
+						: (10 - (nodeIdx % 10)) * 5;
+					await new Promise(resolve => setTimeout(resolve, delayMs));
+
+					if (state.launchMode === "fail-early" && nodeIdx === 2) {
+						// Partial handle before failure (tab_created, then pane run fails)
+						if (backend === "herdr") {
+							const handle = { tab_id: `t-${mySeq}`, pane_id: `p-${mySeq}`, terminal_id: `term-${mySeq}`, host_ref: { tab_id: `t-${mySeq}`, pane_id: `p-${mySeq}`, terminal_id: `term-${mySeq}`, label: request.name } };
+							state.terminals.set(request.instanceId!, { label: request.name, instanceId: request.instanceId!, runId: request.runId!, tab_id: handle.tab_id, pane_id: handle.pane_id, terminal_id: handle.terminal_id });
+							request.onUpdate?.({ ...handle, phase: "created" });
+						}
+						throw new Error("Simulated early Host failure on node 2");
+					}
+					if (state.launchMode === "fail-late" && nodeIdx === 6) {
+						throw new Error("Simulated late Host failure on node 6");
+					}
+					if (state.launchMode === "abort-mid" && nodeIdx === 2) {
+						state.abortController?.abort();
+					}
+
+					const sessionDir = join(realpathSync(f.cwd), ".pi", "agent-sessions", request.runId!);
+					const cfg = readJson<WorkerConfig>(join(sessionDir, `${request.instanceId}.config.json`));
+					const ready = { task_id: request.runId!, token: cfg.token, instance_id: request.instanceId!, name: request.instanceId!, pid: process.pid, session_id: `session-${request.instanceId}`, endpoint: "/tmp/fake-coms", model: cfg.expected_model };
+					atomicJson(readyPath(sessionDir, request.instanceId!), ready);
+					const regDir = join(cfg.coms_dir, "projects", cfg.coms_project, "agents");
+					mkdirSync(regDir, { recursive: true });
+					atomicJson(join(regDir, `${request.instanceId}.json`), ready);
+
+					if (backend === "herdr") {
+						const tab_id = `t-${mySeq}`;
+						const pane_id = `p-${mySeq}`;
+						const terminal_id = `term-${mySeq}`;
+						const host_ref = { tab_id, pane_id, terminal_id, label: request.name };
+						state.terminals.set(request.instanceId!, { label: request.name, instanceId: request.instanceId!, runId: request.runId!, tab_id, pane_id, terminal_id });
+						request.onUpdate?.({ tab_id, pane_id, terminal_id, host_ref, phase: "created" });
+						await new Promise(resolve => setTimeout(resolve, 10));
+						if (signal?.aborted) throw new Error("Aborted during pane run");
+						request.onUpdate?.({ tab_id, pane_id, terminal_id, host_ref, phase: "submitted" });
+						return { tab_id, pane_id, terminal_id, host_ref };
+					}
+					const address = `t-${mySeq}`;
+					const host_ref = { name: `boot-${mySeq}`, address };
+					state.terminals.set(request.instanceId!, { label: request.name, instanceId: request.instanceId!, runId: request.runId!, address });
+					request.onUpdate?.({ host_ref, phase: "submitted" });
+					return { host_ref };
+				} finally {
+					state.inFlight--;
+				}
+			},
+			async nodeExists(node: HostNodeTarget): Promise<HostNodeExistence> {
+				const rec = state.terminals.get(node.instance_id);
+				return rec ? { state: "present", ref: node.host_ref } : { state: "gone" };
+			},
+			async closeNode(node: HostNodeTarget): Promise<HostCloseResult> {
+				const deleted = state.terminals.delete(node.instance_id);
+				return deleted ? { outcome: "closed" } : { outcome: "already_gone", note: `${node.instance_id}: gone` };
+			},
+			async sendWakeUp() { return { outcome: "skipped" as const, reason: "unused" }; },
+			async discoverOwnedNodes(nodes: ReadonlyArray<HostNodeTarget>): Promise<HostDiscoveredNode[]> {
+				return nodes.map(target => ({ target, existence: state.terminals.has(target.instance_id) ? { state: "present", ref: target.host_ref } : { state: "gone" } }));
+			},
+		});
+
+		const svc = new BootstrapService({
+			...f.options,
+			env: {
+				PATH: bin,
+				PI_BOOTSTRAP_HOST: backend,
+				...(backend === "herdr" ? { HERDR_ENV: "1", HERDR_PANE_ID: "caller" } : { HC_TERMINAL_ID: "caller-t0" }),
+			},
+			createHost: () => createFakeHost(),
+		});
+
+		const makeNodes = (count: number) => Array.from({ length: count }, (_, idx) => ({
+			node_id: `node-${idx + 1}`,
+			persona: idx % 2 === 0 ? "first" : "second",
+			sub_task: `Subtask ${idx + 1}`,
+		}));
+
+		// 1. All 9 nodes succeed: concurrency reaches 4, never exceeds 4, deterministic pane_manifest order despite out-of-order completions.
+		state.launchMode = "success";
+		const okRun = await svc.generate({ topology: "team", task: "Parallel 9", project_cwd: f.cwd, agents: makeNodes(9), ready_timeout_ms: 5000 });
+		assert.equal(okRun.status, "applied", okRun.error);
+		assert.equal(HOST_LAUNCH_CONCURRENCY, 4);
+		assert.equal(state.maxInFlight, 4, "concurrency must reach 4 and never exceed 4");
+		assert.deepEqual(okRun.pane_manifest.map(e => e.node_id), makeNodes(9).map(n => n.node_id));
+		assert.equal(state.terminals.size, 9);
+		assert.equal((await svc.cleanup(okRun.task_id)).status, "cleaned");
+		assert.equal(state.terminals.size, 0);
+
+		// 2. One fails early (node 2 fails while nodes 1, 3, 4 are in-flight; nodes 5..8 must not start; in-flight drained & persisted; cleanup leaves 0 terminals).
+		state.maxInFlight = 0; state.seq = 0; state.launchMode = "fail-early";
+		const earlyFail = await svc.generate({ topology: "team", task: "Early fail", project_cwd: f.cwd, agents: makeNodes(8), ready_timeout_ms: 5000 });
+		assert.equal(earlyFail.status, "error");
+		assert.match(earlyFail.error ?? "", /early Host failure/i);
+		const reloadedEarly = svc.store.load(earlyFail.task_id);
+		assert.deepEqual(reloadedEarly.pane_manifest, JSON.parse(JSON.stringify(earlyFail.pane_manifest)));
+		for (const idx of [0, 2, 3]) {
+			assert.equal(reloadedEarly.pane_manifest[idx].status, "launch_submitted", `in-flight node ${idx + 1} must be drained and persisted`);
+			assert.ok(reloadedEarly.pane_manifest[idx].host_ref, `node ${idx + 1} host_ref must be persisted`);
+		}
+		for (const idx of [4, 5, 6, 7]) {
+			assert.equal(reloadedEarly.pane_manifest[idx].status, "planned", `unstarted node ${idx + 1} must stay planned`);
+		}
+		assert.equal((await svc.cleanup(earlyFail.task_id)).status, "cleaned");
+		assert.equal(state.terminals.size, 0, "cleanup after early partial failure must leave zero terminals");
+
+		// 3. One fails late (6 nodes: batch 1 completes, node 6 fails while node 5 is in-flight; node 5 is drained and persisted; cleanup leaves 0 terminals).
+		state.maxInFlight = 0; state.seq = 0; state.launchMode = "fail-late";
+		const lateFail = await svc.generate({ topology: "team", task: "Late fail", project_cwd: f.cwd, agents: makeNodes(6), ready_timeout_ms: 5000 });
+		assert.equal(lateFail.status, "error");
+		assert.match(lateFail.error ?? "", /late Host failure/i);
+		const reloadedLate = svc.store.load(lateFail.task_id);
+		for (const idx of [0, 1, 2, 3, 4]) {
+			assert.equal(reloadedLate.pane_manifest[idx].status, "launch_submitted", `node ${idx + 1} must be drained and persisted`);
+		}
+		assert.equal((await svc.cleanup(lateFail.task_id)).status, "cleaned");
+		assert.equal(state.terminals.size, 0, "cleanup after late partial failure must leave zero terminals");
+
+		// 4. Abort mid-launch: drains all 4 in-flight launches, persists every created handle, marks cancelled, and cleanup leaves 0 terminals.
+		state.maxInFlight = 0; state.seq = 0; state.launchMode = "abort-mid";
+		state.abortController = new AbortController();
+		const abortedRun = await svc.generate({ topology: "team", task: "Abort mid", project_cwd: f.cwd, agents: makeNodes(8), ready_timeout_ms: 5000 }, undefined, state.abortController.signal);
+		assert.equal(abortedRun.status, "error");
+		assert.equal(abortedRun.phase, "cancelled");
+		const reloadedAborted = svc.store.load(abortedRun.task_id);
+		for (const [idx, entry] of reloadedAborted.pane_manifest.entries()) {
+			if (state.terminals.has(entry.instance_id)) {
+				assert.ok(entry.host_ref, `created terminal for node ${idx + 1} must be persisted in manifest`);
+				assert.notEqual(entry.status, "planned");
+			}
+		}
+		for (const idx of [4, 5, 6, 7]) {
+			assert.equal(reloadedAborted.pane_manifest[idx].status, "planned");
+		}
+		assert.equal((await svc.cleanup(abortedRun.task_id)).status, "cleaned");
+		assert.equal(state.terminals.size, 0, "cleanup after mid-launch abort must leave zero terminals");
+	});
+}

@@ -8,7 +8,7 @@ import { homedir } from "node:os";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { constants as bufferConstants } from "node:buffer";
 import { ensureSessionDir, generateTaskId, piAgentDir, resolveExtensionPaths, resolveNodeBinary, scanAgents } from "./bootstrap-utils.ts";
-import { isThinkingLevel, modelMatches, readBootstrapConfig, readModelAliases, resolveModel } from "./model-utils.ts";
+import { isThinkingLevel, modelMatches, readBootstrapConfig, readModelAliases, resolveIsolationPolicy, resolveModel, validateIsolationConfig, type IsolationPolicy } from "./model-utils.ts";
 import { checkConstraintsFit, mergeBriefConstraints, readProjectConstraints, type LearnedConstraintsSnapshot, type LearnedConstraintsSummary } from "./constraints.ts";
 import { validateInterventionPolicy, type InterventionPolicy } from "./intervention.ts";
 import { assessRiskLane, closedLanePlanningWarnings, laneAfterPath, laneBeforePath, validateLaneConfig, type LaneConfig, type RiskLaneAssessment } from "./lanes.ts";
@@ -165,7 +165,10 @@ interface ServiceOptions {
 	killProcessGroup?: (pgid: number, graceMs: number, leaderStartTime?: string) => Promise<boolean>;
 	/** Optional hc core probe override for testing Host backend selection. */
 	probeHc?: HcCoreProbe;
+	/** Optional Host factory seam for testing parallel launches and partial failures. */
+	createHost?: typeof createHost;
 }
+export const HOST_LAUNCH_CONCURRENCY = 4;
 export const MAX_WAIT_MS = 1_800_000;
 export const STAGED_PLAN_TTL_MS = 3_600_000;
 export const STAGED_PLAN_MAX_CLOCK_SKEW_MS = 5 * 60_000;
@@ -344,6 +347,8 @@ export interface PlanPreview {
 		tools?: string[];
 		extensions?: string[];
 		allowed_skills?: string[];
+		inherit_extensions?: boolean;
+		inherit_mcp?: boolean;
 		role?: string;
 		ownership?: string[];
 		read_paths?: string[];
@@ -688,6 +693,52 @@ function detachedWithoutOutcome(sessionDir: string, agent: { instance_id: string
 	try { return readJson<{ outcome_recorded?: unknown }>(path).outcome_recorded !== true; } catch { return true; }
 }
 
+export interface ResolvedNodeIsolation extends IsolationPolicy {
+	/** True only for already-published pre-change factory definition versions lacking isolation fields. */
+	legacyUnisolated?: boolean;
+}
+
+/** Build the Pi CLI argument list for a bootstrap agent node, enforcing isolated defaults unless opted out or pre-change bound. */
+export function buildAgentPiArgs(params: {
+	coms: string;
+	personaExtensions: string[];
+	worker: string;
+	instanceId: string;
+	taskId: string;
+	nodeLabelText: string;
+	comsProject: string;
+	expectedModel: string;
+	thinking?: string;
+	configPath: string;
+	allowedSkills?: string[];
+	startupMessage: string;
+	isolation: ResolvedNodeIsolation;
+}): string[] {
+	const explicitExtensions = ["-e", params.coms, ...params.personaExtensions.flatMap(ext => ["-e", ext]), "-e", params.worker];
+	const isolationFlags = params.isolation.legacyUnisolated
+		? []
+		: [
+			...(params.isolation.inheritExtensions ? [] : ["--no-extensions"]),
+			...(params.isolation.inheritMcp ? [] : ["--no-mcp"]),
+			"--no-prompt-templates",
+			"--no-themes",
+			"--offline",
+			...(params.allowedSkills !== undefined && params.allowedSkills.length === 0 ? ["--no-skills"] : []),
+		];
+	return [
+		...isolationFlags,
+		...explicitExtensions,
+		"--cname", params.instanceId,
+		"--purpose", `Bootstrap ${params.taskId}: ${params.nodeLabelText}`,
+		"--project", params.comsProject,
+		"--model", params.expectedModel,
+		...(params.thinking !== undefined ? ["--thinking", params.thinking] : []),
+		"--bootstrap-worker-config", params.configPath,
+		...(params.allowedSkills === undefined ? [] : ["--allowed-skills", params.allowedSkills.join(",") || "none"]),
+		...workerStartupMessages(params.startupMessage, params.allowedSkills !== undefined),
+	];
+}
+
 const instanceForNode = (nodeId: string, index: number) => `a${index + 1}-${nodeId.toLowerCase().replace(/[^a-z0-9-]/g, "-").slice(0, 40)}`;
 
 export class BootstrapService {
@@ -968,7 +1019,7 @@ export class BootstrapService {
 	}
 
 	private hostForBackend(backend: HostBackendName): Host {
-		return createHost(backend, { exec: this.options.exec, env: this.env });
+		return (this.options.createHost ?? createHost)(backend, { exec: this.options.exec, env: this.env });
 	}
 
 	private hostForManifest(manifest: { host_backend?: HostBackendName }): Host {
@@ -1161,6 +1212,10 @@ export class BootstrapService {
 		]);
 		const globalLimits = validateGraphLimits(globalConfigPath, globalConfig.graph);
 		const projectLimits = validateGraphLimits(projectConfigPath, projectConfig.graph);
+		validateIsolationConfig(globalConfigPath, globalConfig.isolation);
+		validateIsolationConfig(projectConfigPath, projectConfig.isolation);
+		const globalIsolation = validateIsolationConfig(globalConfigPath, globalConfig.isolation);
+		const projectIsolation = validateIsolationConfig(projectConfigPath, projectConfig.isolation);
 		if (globalConfig.lanes !== undefined) {
 			throw new Error(`${globalConfigPath}: "lanes" is only supported in project .pi/bootstrap.json`);
 		}
@@ -1182,6 +1237,7 @@ export class BootstrapService {
 					def: { name: node.node_id, description: "", tools: "", systemPrompt: "", file: "", source: undefined, allowedSkills: undefined, extensions: undefined },
 					extensions: [] as string[],
 					resolvedModel: { model: "(none)", thinking: undefined as string | undefined },
+					isolation: { inheritExtensions: false, inheritMcp: false } as ResolvedNodeIsolation,
 				};
 			}
 			const def = available.find(def => def.name.toLowerCase() === node.persona.toLowerCase());
@@ -1190,10 +1246,11 @@ export class BootstrapService {
 				if (def.allowedSkills?.includes("none")) {
 					throw new Error(`${def.file} ("skills"): An empty \`skills:\` field means no skills. A skill named "none" cannot be allowed.`);
 				}
+				const isolation: ResolvedNodeIsolation = resolveIsolationPolicy(def, projectIsolation, globalIsolation);
 				// Project extensions win; a global persona also finds extensions beside its own agents directory.
 				const extensions = resolveExtensionPaths(cwd, def.extensions ?? [], [join(dirname(dirname(def.file)), "extensions"), this.options.extensionDir])
 					.map(path => realpathSync(path));
-				return { node, def, extensions, resolvedModel: resolveModel(def, model, aliases) };
+				return { node, def, extensions, resolvedModel: resolveModel(def, model, aliases), isolation };
 			} catch (error) { throw new Error(`Node ${node.node_id}: ${errorMessage(error)}`); }
 		});
 		const coms = this.comsExtension(cwd, request.coms_extension);
@@ -1222,7 +1279,10 @@ export class BootstrapService {
 			? mapped.map(({ node, def }) => node.kind === "command" ? null : (def.allowedSkills ?? null))
 			: undefined;
 		const thinking = mapped.map(({ node, resolvedModel }) => node.kind === "command" ? null : (resolvedModel.thinking ?? null));
-		return { cwd, cleanup, cleanupSettleMs, goal, acceptance_criteria, constraints, form, collaborationMode, failurePolicy, nodes, readyTimeout, taskTimeout, dependencyWaitTimeout, livenessTimeout, cancelGrace, mapped, coms, worker, piBinary, commandNodeBinary, instances, inbound, outbound, attempts, ownershipSchedule, decisionPlan, lanes, learnedConstraints, allowedSkills, thinking };
+		const isolation = mapped.some(({ node, isolation }) => node.kind !== "command" && (isolation.inheritExtensions || isolation.inheritMcp))
+			? mapped.map(({ node, isolation }) => node.kind === "command" ? null : { inheritExtensions: isolation.inheritExtensions, inheritMcp: isolation.inheritMcp })
+			: undefined;
+		return { cwd, cleanup, cleanupSettleMs, goal, acceptance_criteria, constraints, form, collaborationMode, failurePolicy, nodes, readyTimeout, taskTimeout, dependencyWaitTimeout, livenessTimeout, cancelGrace, mapped, coms, worker, piBinary, commandNodeBinary, instances, inbound, outbound, attempts, ownershipSchedule, decisionPlan, lanes, learnedConstraints, allowedSkills, thinking, isolation };
 	}
 
 	/**
@@ -1231,7 +1291,7 @@ export class BootstrapService {
 	 * all its persona names and sets no thinking levels keeps the exact fingerprint the
 	 * previous release wrote, so old request IDs still find their runs after an upgrade.
 	 */
-	private fingerprint(request: GenerateRequest, cwd: string, nodes: PlannedNode[], readyTimeout: number, thinking: (string | null)[], model?: { provider: string; id: string }, withOutcomes = true, collaborationMode?: ResolvedCollaborationMode, failurePolicy?: FailurePolicy, withTeamPolicies = true, allowedSkills?: Array<string[] | null>, decisionPlan?: DecisionPlan, lanes?: LaneConfig, learnedConstraints?: LearnedConstraintsSnapshot): string {
+	private fingerprint(request: GenerateRequest, cwd: string, nodes: PlannedNode[], readyTimeout: number, thinking: (string | null)[], model?: { provider: string; id: string }, withOutcomes = true, collaborationMode?: ResolvedCollaborationMode, failurePolicy?: FailurePolicy, withTeamPolicies = true, allowedSkills?: Array<string[] | null>, decisionPlan?: DecisionPlan, lanes?: LaneConfig, learnedConstraints?: LearnedConstraintsSnapshot, isolation?: Array<IsolationPolicy | null>): string {
 		const hasOwnershipPaths = nodes.some(node => node.read_paths !== undefined || node.write_paths !== undefined);
 		const hasBriefOrContract = request.goal !== undefined || request.acceptance_criteria !== undefined || request.constraints !== undefined
 			|| learnedConstraints !== undefined
@@ -1300,7 +1360,10 @@ export class BootstrapService {
 		const learnedConstraintsCanonical = learnedConstraints
 			? { learned_constraints: { digest: learnedConstraints.digest, used_ids: learnedConstraints.used_ids } }
 			: {};
-		const resolved = { ...canonical, ...commandNodes, ...(allowedSkills ? { allowed_skills: allowedSkills } : {}), ...cleanupOptions, ...learnedConstraintsCanonical };
+		const isolationCanonical = isolation?.some(entry => entry !== null && (entry.inheritExtensions || entry.inheritMcp))
+			? { isolation: isolation.map(entry => entry ? { inherit_extensions: entry.inheritExtensions, inherit_mcp: entry.inheritMcp } : null) }
+			: {};
+		const resolved = { ...canonical, ...commandNodes, ...(allowedSkills ? { allowed_skills: allowedSkills } : {}), ...cleanupOptions, ...learnedConstraintsCanonical, ...isolationCanonical };
 		if (request.topology === "graph") {
 			const graphCanonical = {
 				...resolved,
@@ -1398,7 +1461,7 @@ export class BootstrapService {
 			...(livenessTimeout !== undefined ? { liveness_timeout_ms: livenessTimeout } : {}),
 			...(cancelGrace !== undefined ? { cancel_grace_ms: cancelGrace } : {}),
 			ownership_conflicts: ownershipSchedule.conflicts,
-			agents: mapped.map(({ node, def, extensions, resolvedModel }, i) => {
+			agents: mapped.map(({ node, def, extensions, resolvedModel, isolation }, i) => {
 				const decision = decisionPlan?.decisions.get(node.node_id);
 				const effectiveTaskTimeout = node.task_timeout_ms ?? taskTimeout;
 				const effectiveDepWait = node.inbound_edges.length > 0 ? (node.dependency_wait_timeout_ms ?? dependencyWaitTimeout) : undefined;
@@ -1418,6 +1481,8 @@ export class BootstrapService {
 						tools: def.tools.split(",").map(tool => tool.trim()).filter(Boolean),
 						extensions: [...new Set(extensions)],
 						...(def.allowedSkills !== undefined ? { allowed_skills: def.allowedSkills } : {}),
+						inherit_extensions: isolation.inheritExtensions,
+						inherit_mcp: isolation.inheritMcp,
 					};
 				return {
 					node_id: node.node_id, attempt_id: attempts[i], instance_id: instances[i],
@@ -1472,7 +1537,7 @@ export class BootstrapService {
 			learned_constraints: prepared.learnedConstraints
 				? { digest: prepared.learnedConstraints.digest, used_ids: prepared.learnedConstraints.used_ids }
 				: null,
-			nodes: prepared.mapped.map(({ node, def, extensions, resolvedModel }) => ({
+			nodes: prepared.mapped.map(({ node, def, extensions, resolvedModel, isolation }) => ({
 				node_id: node.node_id,
 				kind: node.kind ?? "agent",
 				persona: def.name,
@@ -1485,6 +1550,8 @@ export class BootstrapService {
 				tools: def.tools,
 				extensions: [...new Set(extensions)],
 				allowed_skills: def.allowedSkills ?? null,
+				inherit_extensions: node.kind === "command" ? null : isolation.inheritExtensions,
+				inherit_mcp: node.kind === "command" ? null : isolation.inheritMcp,
 				command: node.command ?? null,
 				args: node.args ?? null,
 				working_directory: node.working_directory ?? null,
@@ -1667,7 +1734,7 @@ export class BootstrapService {
 			max_total_attempts: decisionPlan?.max_total_attempts ?? mapped.length,
 			max_total_attempts_source: decisionPlan?.max_total_attempts_source ?? "built-in",
 			...(warnings.length ? { warnings } : {}),
-			agents: mapped.map(({ node, def, extensions, resolvedModel }) => {
+			agents: mapped.map(({ node, def, extensions, resolvedModel, isolation }) => {
 				if (node.kind === "command") {
 					return { kind: "command" as const, node };
 				}
@@ -1687,7 +1754,14 @@ export class BootstrapService {
 					thinking,
 					tools: tools.length ? { mode: "declared" as const, names: tools } : { mode: "inherit" as const },
 					skills: def.allowedSkills === undefined ? { mode: "inherit" as const } : { mode: "declared" as const, names: def.allowedSkills },
-					extensions: { mode: "inherit_with_additions" as const, declared: def.extensions ?? [], paths: [...new Set(extensions)] },
+					extensions: {
+						mode: (isolation.inheritExtensions ? "inherit" : "isolated") as "isolated" | "inherit",
+						declared: def.extensions ?? [],
+						paths: [...new Set(extensions)],
+					},
+					mcp: {
+						mode: (isolation.inheritMcp ? "inherit" : "disabled") as "disabled" | "inherit",
+					},
 				};
 			}),
 		};
@@ -1700,8 +1774,8 @@ export class BootstrapService {
 	}
 
 	private preparedFingerprint(request: GenerateRequest, model: { provider: string; id: string } | undefined,
-		{ cwd, nodes, readyTimeout, thinking, collaborationMode, failurePolicy, allowedSkills, decisionPlan, lanes, learnedConstraints }: ReturnType<BootstrapService["prepare"]>): string {
-		return this.fingerprint(request, cwd, nodes, readyTimeout, thinking, model, true, collaborationMode, failurePolicy, true, allowedSkills, decisionPlan, lanes, learnedConstraints);
+		{ cwd, nodes, readyTimeout, thinking, collaborationMode, failurePolicy, allowedSkills, decisionPlan, lanes, learnedConstraints, isolation }: ReturnType<BootstrapService["prepare"]>): string {
+		return this.fingerprint(request, cwd, nodes, readyTimeout, thinking, model, true, collaborationMode, failurePolicy, true, allowedSkills, decisionPlan, lanes, learnedConstraints, isolation);
 	}
 
 	/** Validate a retained factory definition against live prerequisites and ceilings without re-resolving aliases, personas, or defaults. */
@@ -1793,6 +1867,8 @@ export class BootstrapService {
 		const projectConfig = readBootstrapConfig(projectConfigPath);
 		const globalLimits = validateGraphLimits(globalConfigPath, globalConfig.graph);
 		const projectLimits = validateGraphLimits(projectConfigPath, projectConfig.graph);
+		validateIsolationConfig(globalConfigPath, globalConfig.isolation);
+		validateIsolationConfig(projectConfigPath, projectConfig.isolation);
 		if (globalConfig.lanes !== undefined) {
 			throw new Error(`${globalConfigPath}: "lanes" is only supported in project .pi/bootstrap.json`);
 		}
@@ -1869,7 +1945,7 @@ export class BootstrapService {
 		const mapped = definition.agents.map(entry => {
 			if (entry.node.kind === "command" || (entry as { kind?: string }).kind === "command") {
 				const agentRec = entry as unknown as Record<string, unknown>;
-				for (const forbidden of ["model", "thinking", "tools", "skills", "extensions", "system_prompt"] as const) {
+				for (const forbidden of ["model", "thinking", "tools", "skills", "extensions", "mcp", "system_prompt"] as const) {
 					if (agentRec[forbidden] !== undefined) {
 						throw new Error(`Node ${entry.node.node_id}: retained command node cannot carry ${forbidden}`);
 					}
@@ -1879,6 +1955,7 @@ export class BootstrapService {
 					def: { name: entry.node.node_id, description: "", tools: "", systemPrompt: "", file: "", allowedSkills: undefined as string[] | undefined },
 					extensions: [] as string[],
 					resolvedModel: { model: "(none)", thinking: undefined as string | undefined },
+					isolation: { inheritExtensions: false, inheritMcp: false } as ResolvedNodeIsolation,
 				};
 			}
 			const agentEntry = entry as Exclude<(typeof definition.agents)[number], { kind: "command" }>;
@@ -1894,6 +1971,23 @@ export class BootstrapService {
 			if (allowedSkills?.some(skill => skill.includes("\0") || skill === "none")) {
 				throw new Error(`Node ${agentEntry.node.node_id}: invalid retained allowed skills`);
 			}
+			const rawExtMode = (agentEntry.extensions as { mode?: unknown } | undefined)?.mode;
+			if (rawExtMode !== undefined && rawExtMode !== "isolated" && rawExtMode !== "inherit" && rawExtMode !== "inherit_with_additions") {
+				throw new Error(`Node ${agentEntry.node.node_id}: invalid retained extensions mode ${JSON.stringify(rawExtMode)}`);
+			}
+			const rawMcp = (agentEntry as { mcp?: unknown }).mcp;
+			let mcpMode: "disabled" | "inherit" | undefined;
+			if (rawMcp !== undefined) {
+				if (!isRecord(rawMcp) || (rawMcp.mode !== "disabled" && rawMcp.mode !== "inherit")) {
+					throw new Error(`Node ${agentEntry.node.node_id}: invalid retained mcp policy`);
+				}
+				mcpMode = rawMcp.mode;
+			}
+			// Pre-change bound factory definition versions lack explicit isolation/mcp fields and retain inherit behavior unchanged.
+			const isPreChange = rawExtMode === undefined || rawExtMode === "inherit_with_additions" || mcpMode === undefined;
+			const isolation: ResolvedNodeIsolation = isPreChange
+				? { inheritExtensions: true, inheritMcp: true, legacyUnisolated: true }
+				: { inheritExtensions: rawExtMode === "inherit", inheritMcp: mcpMode === "inherit", legacyUnisolated: false };
 			const extensionPaths = agentEntry.extensions?.paths ?? [];
 			for (const extPath of extensionPaths) {
 				try {
@@ -1915,12 +2009,16 @@ export class BootstrapService {
 				},
 				extensions: extensionPaths,
 				resolvedModel: { model: agentEntry.model, thinking: agentEntry.thinking },
+				isolation,
 			};
 		});
 		const allowedSkills = mapped.some(({ node, def }) => node.kind !== "command" && def.allowedSkills !== undefined)
 			? mapped.map(({ node, def }) => node.kind === "command" ? null : (def.allowedSkills ?? null))
 			: undefined;
 		const thinking = mapped.map(({ node, resolvedModel }) => node.kind === "command" ? null : (resolvedModel.thinking ?? null));
+		const isolation = mapped.some(({ node, isolation }) => node.kind !== "command" && (isolation.inheritExtensions || isolation.inheritMcp))
+			? mapped.map(({ node, isolation }) => node.kind === "command" ? null : { inheritExtensions: isolation.inheritExtensions, inheritMcp: isolation.inheritMcp })
+			: undefined;
 
 		return {
 			topology: definition.topology,
@@ -1955,6 +2053,7 @@ export class BootstrapService {
 			learnedConstraints,
 			allowedSkills,
 			thinking,
+			isolation,
 		};
 	}
 
@@ -2052,10 +2151,11 @@ export class BootstrapService {
 			}
 		}
 		const isGraph = request.topology === "graph";
+		const hasIsolationOverride = prepared.isolation !== undefined;
 		// A reservation predating canonical fingerprints has neither a thinking level nor allowed skills.
-		const legacyFingerprint = cleanup === "manual" && cleanupSettleMs === DEFAULT_CLEANUP_SETTLE_MS && !reviewPlan && !isGraph && allowedSkills === undefined && thinking.every(level => level === null) ? this.oldestFingerprint(request, cwd, nodes, model) : undefined;
+		const legacyFingerprint = !hasIsolationOverride && cleanup === "manual" && cleanupSettleMs === DEFAULT_CLEANUP_SETTLE_MS && !reviewPlan && !isGraph && allowedSkills === undefined && thinking.every(level => level === null) ? this.oldestFingerprint(request, cwd, nodes, model) : undefined;
 		// Pre-09 node-form runs lacked collaboration_mode/failure_policy (and pre-04 runs also lacked dependency_policy).
-		const usesDefaultTeamPolicies = !reviewPlan && !isGraph && collaborationMode === "independent" && failurePolicy === "independent" && !nodes.some(node => node.read_paths !== undefined || node.write_paths !== undefined);
+		const usesDefaultTeamPolicies = !hasIsolationOverride && !reviewPlan && !isGraph && collaborationMode === "independent" && failurePolicy === "independent" && !nodes.some(node => node.read_paths !== undefined || node.write_paths !== undefined);
 		const pre09Fingerprint = usesDefaultTeamPolicies ? this.fingerprint(request, cwd, nodes, readyTimeout, thinking, model, true, collaborationMode, failurePolicy, false, allowedSkills) : undefined;
 		const pre04Fingerprint = usesDefaultTeamPolicies && this.usesOutcomes(nodes) ? this.fingerprint(request, cwd, nodes, readyTimeout, thinking, model, false, collaborationMode, failurePolicy, false, allowedSkills) : undefined;
 		const launchedBeforeTeamPolicies = (taskId: string): boolean => {
@@ -2263,10 +2363,10 @@ export class BootstrapService {
 				};
 				let releaseWritten = false;
 				let releaseCommitted = false;
+				let preserveManifests = false;
 				try {
-					for (let i = 0; i < mapped.length; i++) {
-						checkAbort(signal);
-						const { node, def, extensions, resolvedModel } = mapped[i];
+					const prepareNodeLaunch = (i: number) => {
+						const { node, def, extensions, resolvedModel, isolation } = mapped[i];
 						const entry = manifest.pane_manifest[i];
 						const waits = ownershipSchedule.waitsFor.get(entry.instance_id) ?? [];
 						const config: WorkerConfig = {
@@ -2355,43 +2455,88 @@ export class BootstrapService {
 							atomicText(launcher, `#!/bin/sh\ncd ${shellQuote(cwd)} || exit 1\n${envExports}exec ${[commandNodeBinary, ...runnerArgs].map(shellQuote).join(" ")}\n`, durable);
 						} else {
 							const personaExtensions = [...new Set(extensions)].filter(ext => ext !== coms && ext !== worker);
-							const args = ["-e", coms, ...personaExtensions.flatMap(ext => ["-e", ext]), "-e", worker,
-								"--cname", entry.instance_id, "--purpose", `Bootstrap ${taskId}: ${nodeLabel(entry)}`, "--project", manifest.coms_project,
-								"--model", entry.expected_model,
-								...(resolvedModel.thinking !== undefined ? ["--thinking", resolvedModel.thinking] : []),
-								"--bootstrap-worker-config", configPath,
-								...(def.allowedSkills === undefined ? [] : ["--allowed-skills", def.allowedSkills.join(",") || "none"]),
-								...workerStartupMessages(config.startup_message, def.allowedSkills !== undefined)];
+							const args = buildAgentPiArgs({
+								coms,
+								personaExtensions,
+								worker,
+								instanceId: entry.instance_id,
+								taskId,
+								nodeLabelText: nodeLabel(entry),
+								comsProject: manifest.coms_project,
+								expectedModel: entry.expected_model,
+								thinking: resolvedModel.thinking,
+								configPath,
+								allowedSkills: def.allowedSkills,
+								startupMessage: config.startup_message,
+								isolation,
+							});
 							atomicText(launcher, `#!/bin/sh\ncd ${shellQuote(cwd)} || exit 1\n${envExports}export PI_COMS_MAX_HOPS=${shellQuote(String(comsMaxHops))}\nexec ${[piBinary, ...args].map(shellQuote).join(" ")}\n`, durable);
 						}
-						entry.status = "creating"; manifest.phase = `creating:${entry.instance_id}`; saveLaunchManifest(); update?.(manifest);
+						return { entry, launcher, nodeEnvironment };
+					};
+
+					let nextIndex = 0;
+					let firstError: unknown;
+					const saveLaunchState = (updatePhase?: string): void => {
+						if (preserveManifests) return;
+						if (updatePhase !== undefined) manifest.phase = updatePhase;
 						try {
-							const handle = await host.launchNode({
-								name: entry.label,
-								runId: taskId,
-								instanceId: entry.instance_id,
-								directory: cwd,
-								launcher,
-								environment: nodeEnvironment,
-								preflight,
-								onUpdate: partial => {
-									if (partial.tab_id !== undefined) entry.tab_id = partial.tab_id;
-									if (partial.pane_id !== undefined) entry.pane_id = partial.pane_id;
-									if (partial.terminal_id !== undefined) entry.terminal_id = partial.terminal_id;
-									if (partial.host_ref !== undefined) entry.host_ref = partial.host_ref;
-									if (partial.phase === "created") {
-										entry.status = "tab_created";
-										saveLaunchManifest();
-									}
-								},
-							}, signal);
-							entry.host_ref = handle.host_ref;
-							if (handle.tab_id !== undefined) entry.tab_id = handle.tab_id;
-							if (handle.pane_id !== undefined) entry.pane_id = handle.pane_id;
-							if (handle.terminal_id !== undefined) entry.terminal_id = handle.terminal_id;
-							entry.status = "launch_submitted"; saveLaunchManifest();
-						} catch (error) { entry.error = errorMessage(error); throw error; }
+							saveLaunchManifest();
+						} catch (saveError) {
+							if (saveError instanceof ManagedManifestContradictionError) preserveManifests = true;
+							if (firstError === undefined) firstError = saveError;
+							throw saveError;
+						}
+					};
+					const launchWorker = async (): Promise<void> => {
+						while (true) {
+							if (firstError !== undefined || signal?.aborted) return;
+							const i = nextIndex++;
+							if (i >= mapped.length) return;
+							const { entry, launcher, nodeEnvironment } = prepareNodeLaunch(i);
+							entry.status = "creating";
+							saveLaunchState(`creating:${entry.instance_id}`);
+							update?.(manifest);
+							try {
+								const handle = await host.launchNode({
+									name: entry.label,
+									runId: taskId,
+									instanceId: entry.instance_id,
+									directory: cwd,
+									launcher,
+									environment: nodeEnvironment,
+									preflight,
+									onUpdate: partial => {
+										if (partial.tab_id !== undefined) entry.tab_id = partial.tab_id;
+										if (partial.pane_id !== undefined) entry.pane_id = partial.pane_id;
+										if (partial.terminal_id !== undefined) entry.terminal_id = partial.terminal_id;
+										if (partial.host_ref !== undefined) entry.host_ref = partial.host_ref;
+										if (partial.phase === "created") {
+											entry.status = "tab_created";
+											saveLaunchState();
+										}
+									},
+								}, signal);
+								entry.host_ref = handle.host_ref;
+								if (handle.tab_id !== undefined) entry.tab_id = handle.tab_id;
+								if (handle.pane_id !== undefined) entry.pane_id = handle.pane_id;
+								if (handle.terminal_id !== undefined) entry.terminal_id = handle.terminal_id;
+								entry.status = "launch_submitted";
+								saveLaunchState();
+							} catch (error) {
+								entry.error = errorMessage(error);
+								if (error instanceof ManagedManifestContradictionError) preserveManifests = true;
+								if (firstError === undefined) firstError = error;
+								return;
+							}
+						}
+					};
+					const workerCount = Math.min(HOST_LAUNCH_CONCURRENCY, mapped.length);
+					await Promise.allSettled(Array.from({ length: workerCount }, () => launchWorker()));
+					if (firstError !== undefined) {
+						throw firstError;
 					}
+					checkAbort(signal);
 					manifest.phase = "waiting-ready"; saveLaunchManifest(); update?.(manifest);
 					const deadline = this.now() + readyTimeout;
 					while (manifest.pane_manifest.some(entry => entry.status !== "ready")) {
@@ -2457,7 +2602,7 @@ export class BootstrapService {
 					for (const entry of manifest.pane_manifest) entry.status = "released";
 					manifest.status = "applied"; manifest.phase = "released"; saveLaunchManifest(); update?.(manifest);
 				} catch (error) {
-					const preservePersistedManifests = error instanceof ManagedManifestContradictionError;
+					const preservePersistedManifests = preserveManifests || error instanceof ManagedManifestContradictionError;
 					if (releaseWritten) {
 						if (preservePersistedManifests) {
 							manifest.status = "error";

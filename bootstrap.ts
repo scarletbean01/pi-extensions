@@ -76,10 +76,17 @@ function formatFactoryBinding(binding: ManagedBinding): string {
 				lines.push(`  ${nodeId}: deterministic command node (${policy.command} in ${policy.working_directory}; no persona, model, thinking level, tools, or skills)`);
 				continue;
 			}
+			const extText = policy.extensions.mode === "isolated"
+				? `extensions isolated (--no-extensions${policy.extensions.declared.length ? `; declared: ${policy.extensions.declared.join(", ")}` : ""})`
+				: "extensions inherit live Pi extensions plus declared additions";
+			const mcpText = policy.mcp
+				? (policy.mcp.mode === "disabled" ? "mcp disabled (--no-mcp)" : "mcp inherits live Pi MCP servers")
+				: "mcp inherits live Pi MCP servers";
 			const parts = [
 				policy.tools.mode === "inherit" ? "tools inherit live Pi runtime availability" : `tools declared (${policy.tools.names.join(", ") || "none"})`,
 				policy.skills.mode === "inherit" ? "skills inherit live Pi runtime availability" : `skills declared (${policy.skills.names.join(", ") || "none"})`,
-				"extensions inherit live Pi extensions plus declared additions",
+				extText,
+				mcpText,
 			];
 			lines.push(`  ${nodeId}: ${parts.join("; ")}`);
 		}

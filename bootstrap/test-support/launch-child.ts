@@ -17,9 +17,9 @@ const ok = (value: unknown = ""): ExecResult => ({ code: 0, stdout: typeof value
 const exec = async (_command: string, args: string[]): Promise<ExecResult> => {
 	if (args[0] === "pane" && args[1] === "get") return ok({ pane: { workspace_id: "origin-workspace" } });
 	if (args[0] === "tab" && args[1] === "create") {
-		sequence++;
+		const id = ++sequence;
 		const label = args[args.indexOf("--label") + 1];
-		const tab = { tab_id: `t${process.pid}-${sequence}`, pane_id: `p${process.pid}-${sequence}`, terminal_id: `term${process.pid}-${sequence}` };
+		const tab = { tab_id: `t${process.pid}-${id}`, pane_id: `p${process.pid}-${id}`, terminal_id: `term${process.pid}-${id}` };
 		tabs.push({ pane_id: tab.pane_id, label });
 		appendFileSync(join(input.root, "tabs.log"), `${label}\n`);
 		if (input.holdCreateMs) await new Promise(resolve => setTimeout(resolve, input.holdCreateMs));

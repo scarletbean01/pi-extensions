@@ -522,7 +522,8 @@ test("Inspect node configuration shows labelled fields for agent, command, join,
 			assert.deepEqual(build.policies.tools.names, ["read", "bash"]);
 			assert.equal(build.policies.skills.mode, "inherit");
 			assert.equal(build.policies.skills.names.absence, "not applicable");
-			assert.equal(build.policies.extensions.mode, "inherit_with_additions");
+			assert.equal(build.policies.extensions.mode, "isolated");
+			assert.equal(build.policies.mcp.mode, "disabled");
 			assert.equal(build.policies.extensions.declared.absence, "no records");
 			assert.equal(build.policies.dependency.policy, "require_success");
 			assert.equal(build.policies.intervention.absence, "not applicable");

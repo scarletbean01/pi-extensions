@@ -508,7 +508,8 @@ export type FactoryNodePolicySummary =
 		thinking: string;
 		tools: { mode: "declared"; names: string[] } | { mode: "inherit"; note: string };
 		skills: { mode: "declared"; names: string[] } | { mode: "inherit"; note: string };
-		extensions: { mode: "inherit_with_additions"; declared: string[]; paths: string[]; note: string };
+		extensions: { mode: "isolated" | "inherit" | "inherit_with_additions"; declared: string[]; paths: string[]; note: string };
+		mcp?: { mode: "disabled" | "inherit"; note: string };
 		/** Present only for a node the definition opted in to ask a human for direction. */
 		intervention?: InterventionPolicy;
 	}
@@ -1049,6 +1050,11 @@ export function summarizeNodePolicies(definition: Definition): Record<string, Fa
 			continue;
 		}
 		const agentEntry = agent as Exclude<(typeof definition.agents)[number], { kind: "command" }>;
+		const extMode = agentEntry.extensions?.mode ?? "inherit_with_additions";
+		const extNote = extMode === "isolated"
+			? "Isolated (--no-extensions); loads only Coms, worker, and declared additions; extension contents are not snapshotted"
+			: "Inherits live Pi extensions plus declared additions; extension contents are not snapshotted";
+		const mcpPolicy = (agentEntry as { mcp?: { mode: "disabled" | "inherit" } }).mcp;
 		out[agentEntry.node.node_id] = {
 			node_id: agentEntry.node.node_id,
 			persona_name: agentEntry.persona_name,
@@ -1061,11 +1067,16 @@ export function summarizeNodePolicies(definition: Definition): Record<string, Fa
 				? { mode: "declared", names: [...agentEntry.skills.names] }
 				: { mode: "inherit", note: "Inherits live Pi runtime skill availability at launch" },
 			extensions: {
-				mode: "inherit_with_additions",
+				mode: extMode,
 				declared: [...(agentEntry.extensions?.declared ?? [])],
 				paths: [...(agentEntry.extensions?.paths ?? [])],
-				note: "Inherits live Pi extensions plus declared additions; extension contents are not snapshotted",
+				note: extNote,
 			},
+			...(mcpPolicy ? {
+				mcp: mcpPolicy.mode === "disabled"
+					? { mode: "disabled" as const, note: "MCP disabled (--no-mcp)" }
+					: { mode: "inherit" as const, note: "Inherits live Pi MCP servers at launch" },
+			} : {}),
 			...(agentEntry.node.intervention ? { intervention: agentEntry.node.intervention } : {}),
 		};
 	}

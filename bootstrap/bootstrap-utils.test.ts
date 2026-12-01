@@ -194,3 +194,45 @@ test("the global persona folder follows PI_CODING_AGENT_DIR and defaults to ~/.p
 	assert.deepEqual(scanAgents(join(root, "project"), piAgentDir({}, home)).map(a => a.name), ["default"]);
 	assert.deepEqual(scanAgents(join(root, "project"), piAgentDir({ PI_CODING_AGENT_DIR: join(root, "elsewhere") }, home)).map(a => a.name), ["custom"]);
 });
+
+test("agent parsing supports inherit_extensions and inherit_mcp booleans and records malformed values without hiding personas", (t) => {
+	const root = fixture(t);
+	const cwd = join(root, "project");
+	const agentDir = join(root, "agent");
+	const validTrue = write(join(cwd, ".pi", "agents", "opt-in.md"), [
+		"---",
+		"name: opt-in",
+		"inherit_extensions: true",
+		'inherit_mcp: "FALSE"',
+		"---",
+		"Body.",
+	].join("\n"));
+	assert.deepEqual(parseAgentFile(validTrue), {
+		name: "opt-in",
+		description: "",
+		tools: "",
+		systemPrompt: "Body.",
+		file: validTrue,
+		model: undefined,
+		color: undefined,
+		extensions: undefined,
+		inherit_extensions: true,
+		inherit_mcp: false,
+	});
+
+	const invalid = write(join(cwd, ".pi", "agents", "bad-iso.md"), [
+		"---",
+		"name: bad-iso",
+		"inherit_extensions: maybe",
+		"inherit_mcp: 1",
+		"---",
+		"Body.",
+	].join("\n"));
+	const parsedBad = parseAgentFile(invalid);
+	assert.equal(parsedBad?.name, "bad-iso");
+	assert.equal(parsedBad?.inherit_extensions, undefined);
+	assert.equal(parsedBad?.inherit_mcp, undefined);
+	assert.match(parsedBad?.frontmatterErrors?.inherit_extensions ?? "", /inherit_extensions.*expected "true" or "false"/);
+	assert.match(parsedBad?.frontmatterErrors?.inherit_mcp ?? "", /inherit_mcp.*expected "true" or "false"/);
+	assert.equal(scanAgents(cwd, agentDir).some(a => a.name === "bad-iso"), true);
+});

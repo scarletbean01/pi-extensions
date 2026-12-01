@@ -43,6 +43,12 @@ export interface AgentDef {
 	extensions?: string[];
 	/** Allowed skill names. An omitted list keeps all discovered skills. */
 	allowedSkills?: string[];
+	/** Opt-in escape hatch to inherit ambient Pi extensions (`--no-extensions` omitted when true). */
+	inherit_extensions?: boolean;
+	/** Opt-in escape hatch to inherit ambient Pi MCP servers (`--no-mcp` omitted when true). */
+	inherit_mcp?: boolean;
+	/** Validation errors deferred until planning so `scanAgents` does not silently hide malformed personas. */
+	frontmatterErrors?: Record<string, string>;
 	/** NEW: optional hex color string for coms identity. */
 	color?: string;
 }
@@ -93,13 +99,26 @@ export function parseAgentFile(filePath: string): AgentDef | null {
 	try {
 		const raw = readFileSync(filePath, "utf-8");
 		const { fields: frontmatter, body } = parseFrontmatter(raw);
+		const resolvedPath = resolve(filePath);
+		const frontmatterErrors: Record<string, string> = {};
+		const parseBooleanField = (key: "inherit_extensions" | "inherit_mcp"): boolean | undefined => {
+			const val = frontmatter[key];
+			if (val === undefined) return undefined;
+			const normalized = val.trim().toLowerCase();
+			if (normalized === "true") return true;
+			if (normalized === "false") return false;
+			frontmatterErrors[key] = `${resolvedPath} ("${key}"): expected "true" or "false", got ${JSON.stringify(val)}.`;
+			return undefined;
+		};
+		const inheritExtensions = parseBooleanField("inherit_extensions");
+		const inheritMcp = parseBooleanField("inherit_mcp");
 
 		return {
 			name: frontmatter.name || basename(filePath, ".md"),
 			description: frontmatter.description || "",
 			tools: frontmatter.tools || "",
 			systemPrompt: body.trim(),
-			file: resolve(filePath),
+			file: resolvedPath,
 			model: frontmatter.model || undefined,
 			...(frontmatter.thinking !== undefined ? { thinking: frontmatter.thinking } : {}),
 			color: frontmatter.color || undefined,
@@ -109,6 +128,9 @@ export function parseAgentFile(filePath: string): AgentDef | null {
 			...(frontmatter.skills !== undefined
 				? { allowedSkills: frontmatter.skills.split(",").map(s => s.trim()).filter(Boolean) }
 				: {}),
+			...(inheritExtensions !== undefined ? { inherit_extensions: inheritExtensions } : {}),
+			...(inheritMcp !== undefined ? { inherit_mcp: inheritMcp } : {}),
+			...(Object.keys(frontmatterErrors).length > 0 ? { frontmatterErrors } : {}),
 		};
 	} catch {
 		return null;
