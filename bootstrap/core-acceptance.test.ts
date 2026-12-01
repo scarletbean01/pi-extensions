@@ -389,8 +389,8 @@ test("composition: 3-stage repeat-persona chain in dirty git repo exercises brie
 		messageType: "custom",
 		message: { customType: "coms-inbound", details: { sender_session: "session-a1-review-api" }, content: w1.sent[0].params.prompt },
 	});
-	assert.match(p2.systemPrompt, /Accepted handoff: h-/);
-	assert.match(p2.systemPrompt, /add-validation/);
+	assert.match(p2.message?.content ?? "", /Accepted handoff: h-/);
+	assert.match(p2.message?.content ?? "", /add-validation/);
 	writeFileSync(join(f.cwd, "src", "api.ts"), "export const api = 2;\n");
 	await w2.verify({ action: "start", check_id: "tests", scope: ["src/api.ts"] });
 	await w2.verify({ action: "finish", check_id: "tests", result: "pass" });
@@ -407,7 +407,7 @@ test("composition: 3-stage repeat-persona chain in dirty git repo exercises brie
 		messageType: "custom",
 		message: { customType: "coms-inbound", details: { sender_session: "session-a2-implement-api" }, content: w2.sent[0].params.prompt },
 	});
-	assert.match(p3.systemPrompt, /Accepted handoff: h-/);
+	assert.match(p3.message?.content ?? "", /Accepted handoff: h-/);
 	const stage1Read = await w3.readInput({ kind: "result", node_id: "review-api" });
 	assert.match(stage1Read.content[0].text, /add-validation/);
 	const artifactRead = await w3.readInput({ kind: "artifact", node_id: "review-api", path: "review-notes.md" });
@@ -731,7 +731,7 @@ test("composition: handoff ACK vs rejection, duplicate delivery, crash after cla
 		messageType: "custom",
 		message: { customType: "coms-inbound", details: { sender_session: "session-a1-n1" }, content: handoffPrompt },
 	});
-	assert.match(n2Turn1.systemPrompt, /Accepted handoff: h-/);
+	assert.match(n2Turn1.message?.content ?? "", /Accepted handoff: h-/);
 	const n2TurnDup = await n2.beforeStart({
 		systemPrompt: "BASE",
 		messageType: "custom",
@@ -764,7 +764,7 @@ test("composition: handoff ACK vs rejection, duplicate delivery, crash after cla
 		messageType: "custom",
 		message: { customType: "coms-inbound", details: { sender_session: "disp-session" }, content: wakeCalls[0] },
 	});
-	assert.match(n3Turn.systemPrompt, /Accepted handoff: h-/);
+	assert.match(n3Turn.message?.content ?? "", /Accepted handoff: h-/);
 	// Now n3 crashes after claim (dead PID without saving result): needs_attention, never replayed.
 	atomicJson(readyPath(run.session_dir, "a3-n3"), { ...readJson<any>(readyPath(run.session_dir, "a3-n3")), pid: 2147483646 });
 	const crashStatus = f.service.status(run.task_id);

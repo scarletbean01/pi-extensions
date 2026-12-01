@@ -1983,7 +1983,7 @@ test("Slice 8b: managed workers enforce attempt-keyed immutable task input again
 			message: { customType: "coms-inbound", details: { sender_session: "session-a2-review" }, content: sendFeedback.params.prompt },
 		});
 		assert.ok(pBuild2?.systemPrompt, "Managed revision must succeed using original .1.input.json");
-		assert.match(pBuild2.systemPrompt, /a1-build\.2/);
+		assert.match(pBuild2.message?.content ?? "", /a1-build\.2/);
 		assert.equal(existsSync(taskInputPath(launched.manifest.session_dir, "a1-build.2")), false);
 	});
 

@@ -142,11 +142,11 @@ test("join starts once when parents finish simultaneously, receives all parent r
 		syncBuiltinESMExports();
 	}
 	assert.equal(publications, 2, "both workers raced to publish the same claim");
-	const prompts = [turnA?.systemPrompt, turnB?.systemPrompt].filter((p): p is string => typeof p === "string");
-	assert.equal(prompts.length, 1, "exactly one notification starts the join");
-	assert.match(prompts[0], /Predecessor result \(left\):.*Left ok/);
-	assert.match(prompts[0], /Predecessor result \(right\):.*Right ok/);
-	assert.match(prompts[0], /Accepted join handoffs:/);
+	const turns = [turnA, turnB].filter((t): t is NonNullable<typeof t> => typeof t?.systemPrompt === "string");
+	assert.equal(turns.length, 1, "exactly one notification starts the join");
+	assert.match(turns[0].message?.content ?? "", /Predecessor result \(left\):.*Left ok/);
+	assert.match(turns[0].message?.content ?? "", /Predecessor result \(right\):.*Right ok/);
+	assert.match(turns[0].message?.content ?? "", /Accepted join handoffs:/);
 
 	const midStatus = run.status();
 	const mergeMid = midStatus.agents.find(a => a.node_id === "merge")!;

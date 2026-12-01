@@ -192,7 +192,7 @@ test("the destination claims the handoff durably before any model work and recor
 	const offer = readJson<any>(offerPath(source.root));
 	assert.equal(existsSync(claimPath(source.root)), false, "nothing is accepted before the destination acts");
 	const prompt = await dest.beforeStart(notify());
-	assert.match(prompt.systemPrompt, /Predecessor result/);
+	assert.match(prompt.message?.content ?? "", /Predecessor result/);
 	const claim = readJson<any>(claimPath(source.root));
 	assert.deepEqual({ ...claim, accepted_at: undefined }, {
 		version: 1, handoff_id: offer.handoff_id, state: "accepted", run_id: "run-1", offer: "matched", input_digest: offer.input_digest, accepted_at: undefined,
@@ -243,7 +243,7 @@ for (const rejection of rejections) {
 test("after a refused notification the genuine one is still accepted", async t => {
 	const f = await destination(t);
 	assert.equal(await f.dest.beforeStart(f.notify({ sender: "intruder-session" })), undefined);
-	assert.match((await f.dest.beforeStart(f.notify())).systemPrompt, /Predecessor result/);
+	assert.match((await f.dest.beforeStart(f.notify())).message?.content ?? "", /Predecessor result/);
 	assert.equal(readJson<any>(claimPath(f.source.root)).state, "accepted");
 });
 
@@ -293,7 +293,7 @@ test("a crash before the claim leaves the handoff unclaimed, so a replayed notif
 	const next = worker(t, chainNode(2), f.source.root);
 	await next.start();
 	assert.equal(existsSync(dispositionPath(f.source.root, "a2-n2")), false, "an unclaimed handoff needs no attention");
-	assert.match((await next.beforeStart(f.notify())).systemPrompt, /Predecessor result/);
+	assert.match((await next.beforeStart(f.notify())).message?.content ?? "", /Predecessor result/);
 	assert.equal(await next.beforeStart(f.notify()), undefined);
 	assert.equal(readJson<any>(claimPath(f.source.root)).state, "accepted");
 });
@@ -333,7 +333,7 @@ test("worker-facing text says a Coms acknowledgement only queues the handoff and
 	const f = await destination(t);
 	assert.match(f.source.tools.get("bootstrap_complete").description, /queued.*not accepted.*successor/i);
 	assert.match(f.source.done.content[0].text, /handoff h-[0-9a-f]{32} queued for a2-n2.*not accepted until/i);
-	assert.match((await f.dest.beforeStart(f.notify())).systemPrompt, /handoff notification only wakes you/i);
+	assert.match((await f.dest.beforeStart(f.notify())).message?.content ?? "", /handoff notification only wakes you/i);
 });
 
 test("a blocked follower aborts duplicate notifications instead of entering completion prompt, and a second restart preserves existing disposition", async t => {
@@ -389,7 +389,7 @@ test("a premature notification before predecessor result and offer exist is reje
 	// Destination can still accept the genuine handoff once the source completes.
 	await source.complete();
 	const admitted = await dest.beforeStart(inbound(source));
-	assert.match(admitted.systemPrompt, /Predecessor result/);
+	assert.match(admitted.message?.content ?? "", /Predecessor result/);
 });
 
 test("recordHandoffRejection leaves unsupported future-version rejection logs untouched", async t => {
@@ -448,7 +448,7 @@ test("exact pane wake-up accepts a matching unclaimed offer without checking sen
 	assert.equal(dest.sentMessages[0]!.options.triggerTurn, true);
 
 	const prompt = await dest.beforeStart({ systemPrompt: "BASE", messageType: "custom", message: dest.sentMessages[0]!.message });
-	assert.match(prompt.systemPrompt, /Predecessor result/);
+	assert.match(prompt.message?.content ?? "", /Predecessor result/);
 	const claim = readJson<any>(claimPath(source.root));
 	assert.equal(claim.state, "accepted");
 	assert.equal(claim.handoff_id, offer.handoff_id);
@@ -460,7 +460,7 @@ test("pane wake-up for an already-claimed handoff is a harmless replay (after pa
 	// 1. After Coms delivery
 	const fComs = await destination(t);
 	const offerComs = readJson<any>(offerPath(fComs.source.root));
-	assert.match((await fComs.dest.beforeStart(fComs.notify())).systemPrompt, /Predecessor result/);
+	assert.match((await fComs.dest.beforeStart(fComs.notify())).message?.content ?? "", /Predecessor result/);
 	const claimAfterComs = readJson<any>(claimPath(fComs.source.root));
 
 	assert.deepEqual(await fComs.dest.input(`[BOOTSTRAP_WAKE handoff=${offerComs.handoff_id}]`), { action: "handled" });
@@ -473,7 +473,7 @@ test("pane wake-up for an already-claimed handoff is a harmless replay (after pa
 	const fPane = await destination(t);
 	const offerPane = readJson<any>(offerPath(fPane.source.root));
 	await fPane.dest.input(`[BOOTSTRAP_WAKE handoff=${offerPane.handoff_id}]`);
-	assert.match((await fPane.dest.beforeStart({ systemPrompt: "BASE", messageType: "custom", message: fPane.dest.sentMessages[0]!.message })).systemPrompt, /Predecessor result/);
+	assert.match((await fPane.dest.beforeStart({ systemPrompt: "BASE", messageType: "custom", message: fPane.dest.sentMessages[0]!.message })).message?.content ?? "", /Predecessor result/);
 	assert.deepEqual(await fPane.dest.input(`[BOOTSTRAP_WAKE handoff=${offerPane.handoff_id}]`), { action: "handled" });
 	assert.equal(fPane.dest.sentMessages.length, 1);
 	assert.equal(rejectionsOf(fPane.source.root).length, 0);
@@ -565,7 +565,7 @@ test("parked loop worker accepts a revision pane wake-up for attempt 2 and treat
 		brief: { task: "Loop", goal: "Loop" }, assignment: { sub_task: "two" }, roster,
 	}));
 	await target.start();
-	await target.beforeStart();
+	const prompt1 = await target.beforeStart();
 	await target.complete({ status: "success", summary: "Attempt 1", detail: "Initial" });
 
 	const revConfig: WorkerConfig = {
@@ -586,7 +586,8 @@ test("parked loop worker accepts a revision pane wake-up for attempt 2 and treat
 	assert.deepEqual(await target.input(`[BOOTSTRAP_WAKE handoff=${revOffer.handoff_id}]`), { action: "handled" });
 	assert.equal(target.sentMessages.length, 1);
 	const prompt2 = await target.beforeStart({ systemPrompt: "BASE", messageType: "custom", message: target.sentMessages[0]!.message });
-	assert.match(prompt2.systemPrompt, /Attempt: a1-n1\.2\./);
+	assert.equal(prompt2.systemPrompt, prompt1.systemPrompt);
+	assert.match(prompt2.message?.content ?? "", /Attempt: a1-n1\.2\./);
 	assert.equal(readJson<any>(join(target.root, "a1-n1.2.from-a2-n2.handoff.json")).handoff_id, revOffer.handoff_id);
 });
 
@@ -630,7 +631,7 @@ test("join node accepts pane wake-ups for its inbound edges and replays harmless
 	assert.deepEqual(await joinDest.input(`[BOOTSTRAP_WAKE handoff=${rightOffer.handoff_id}]`), { action: "handled" });
 	assert.equal(joinDest.sentMessages.length, 1);
 	const prompt = await joinDest.beforeStart({ systemPrompt: "BASE", messageType: "custom", message: joinDest.sentMessages[0]!.message });
-	assert.match(prompt.systemPrompt, /Accepted join handoffs:/);
+	assert.match(prompt.message?.content ?? "", /Accepted join handoffs:/);
 	const claim = readJson<any>(join(root, "a3-join.handoff.json"));
 	assert.deepEqual(claim.handoff_ids, [leftOffer.handoff_id, rightOffer.handoff_id]);
 
@@ -677,7 +678,7 @@ test("graph loop target at attempt 2 and graph join loop target resolve feedback
 	const attempt1Offer = offerHandoff(initCfg, initComp, resultPath(gRoot, "a0-init.1"), undefined, undefined, "a1-build", "a0-init", 1);
 	await buildWorker.start();
 	assert.deepEqual(await buildWorker.input(`[BOOTSTRAP_WAKE handoff=${attempt1Offer.handoff_id}]`), { action: "handled" });
-	await buildWorker.beforeStart({ systemPrompt: "BASE", messageType: "custom", message: buildWorker.sentMessages[0]!.message });
+	const gPrompt1 = await buildWorker.beforeStart({ systemPrompt: "BASE", messageType: "custom", message: buildWorker.sentMessages[0]!.message });
 	await buildWorker.complete({ status: "success", summary: "Build 1", detail: "Done 1" });
 
 	const rev1Path = resultPath(gRoot, "a2-review.1");
@@ -696,7 +697,8 @@ test("graph loop target at attempt 2 and graph join loop target resolve feedback
 	assert.deepEqual(await buildWorker.input(`[BOOTSTRAP_WAKE handoff=${attempt2Offer.handoff_id}]`), { action: "handled" });
 	assert.equal(buildWorker.sentMessages.length, 2);
 	const prompt2 = await buildWorker.beforeStart({ systemPrompt: "BASE", messageType: "custom", message: buildWorker.sentMessages[1]!.message });
-	assert.match(prompt2.systemPrompt, /Attempt: a1-build\.2\./);
+	assert.equal(prompt2.systemPrompt, gPrompt1.systemPrompt);
+	assert.match(prompt2.message?.content ?? "", /Attempt: a1-build\.2\./);
 	assert.equal(readJson<any>(join(gRoot, "a1-build.2.from-a2-review.handoff.json")).handoff_id, attempt2Offer.handoff_id);
 
 	// Replaying either attempt 2 or attempt 1 handoff while on attempt 2 is a harmless duplicate replay.
@@ -749,7 +751,7 @@ test("graph loop target at attempt 2 and graph join loop target resolve feedback
 
 	// Valid join wake-up claims attempt 1 join, completes, and parks
 	assert.deepEqual(await joinLoop.input(`[BOOTSTRAP_WAKE handoff=${lOffer.handoff_id}]`), { action: "handled" });
-	await joinLoop.beforeStart({ systemPrompt: "BASE", messageType: "custom", message: joinLoop.sentMessages[0]!.message });
+	const jPrompt1 = await joinLoop.beforeStart({ systemPrompt: "BASE", messageType: "custom", message: joinLoop.sentMessages[0]!.message });
 	await joinLoop.complete({ status: "success", summary: "Join 1", detail: "Joined" });
 
 	const jRevPath = resultPath(jRoot, "a4-review.1");
@@ -768,7 +770,8 @@ test("graph loop target at attempt 2 and graph join loop target resolve feedback
 	assert.deepEqual(await joinLoop.input(`[BOOTSTRAP_WAKE handoff=${jAttempt2Offer.handoff_id}]`), { action: "handled" });
 	assert.equal(joinLoop.sentMessages.length, 2);
 	const jPrompt2 = await joinLoop.beforeStart({ systemPrompt: "BASE", messageType: "custom", message: joinLoop.sentMessages[1]!.message });
-	assert.match(jPrompt2.systemPrompt, /Attempt: a3-join\.2\./);
+	assert.equal(jPrompt2.systemPrompt, jPrompt1.systemPrompt);
+	assert.match(jPrompt2.message?.content ?? "", /Attempt: a3-join\.2\./);
 	assert.equal(readJson<any>(join(jRoot, "a3-join.2.from-a4-review.handoff.json")).handoff_id, jAttempt2Offer.handoff_id);
 
 	// Replaying attempt 1 join handoff OR attempt 2 feedback handoff while running attempt 2 is a harmless duplicate replay
@@ -916,7 +919,7 @@ test("completing worker falls back once to pane wake-up on unreachable or delive
 		await dest.start();
 		assert.deepEqual(await dest.input(injectedLine), { action: "handled" });
 		const prompt = await dest.beforeStart({ systemPrompt: "BASE", messageType: "custom", message: dest.sentMessages[0]!.message });
-		assert.match(prompt.systemPrompt, /Predecessor result/);
+		assert.match(prompt.message?.content ?? "", /Predecessor result/);
 		assert.equal(readJson<any>(claimPath(source.root)).handoff_id, offer.handoff_id);
 	}
 });
@@ -1240,7 +1243,7 @@ test("destination accepts bare or single <hc> wrapped wake-up line and rejects n
 	assert.deepEqual(await f.dest.input(wrappedValid), { action: "handled" });
 	assert.equal(f.dest.sentMessages.length, 1);
 	const prompt = await f.dest.beforeStart({ systemPrompt: "BASE", messageType: "custom", message: f.dest.sentMessages[0]!.message });
-	assert.match(prompt.systemPrompt, /Predecessor result/);
+	assert.match(prompt.message?.content ?? "", /Predecessor result/);
 	assert.equal(readJson<any>(claimPath(f.source.root)).handoff_id, offer.handoff_id);
 });
 
@@ -1337,7 +1340,7 @@ process.exit(2);
 		await dest.start();
 		assert.deepEqual(await dest.input(`<hc from="t1">${sendCalls[0]![3]!}</hc>`), { action: "handled" });
 		const prompt = await dest.beforeStart({ systemPrompt: "BASE", messageType: "custom", message: dest.sentMessages[0]!.message });
-		assert.match(prompt.systemPrompt, /Predecessor result/);
+		assert.match(prompt.message?.content ?? "", /Predecessor result/);
 		assert.equal(readJson<any>(claimPath(source.root)).handoff_id, offer.handoff_id);
 	}
 

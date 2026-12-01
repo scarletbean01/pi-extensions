@@ -20,7 +20,7 @@ import { assessRiskLane, captureLaneSnapshot, closedLaneBlockedDetails, isDecisi
 import { requiredChecksOf, upstreamRequiredChecks, verifyEvidence } from "./evidence.ts";
 import { inspectFactoryReleaseState, isFactoryTaskId, resolveCheckoutIdentity } from "./factory-evidence.ts";
 import {
-	assertNoSymlinkPath, atomicJson, BOOTSTRAP_LAUNCH_COMMAND, collaborationModeOf, completionRecord, delay, dependencyPolicyOf, dispositionPath, dispositionRecord, errorMessage, expectedResultVersion, factoryRunPath, failurePolicyOf, inboundEdgesOf, isRecord, nodeIdentity, parseCompletion, parseDisposition, parseManifest, parseWorkerConfig, parseWorkerReady, pathEntryExists, processAlive, processStartTime, publishExclusive, readJson, readRegularJsonNoSymlink, readyPath, resultPath, unknownAllowedSkills,
+	assertNoSymlinkPath, atomicJson, BOOTSTRAP_LAUNCH_COMMAND, collaborationModeOf, completionRecord, delay, dependencyPolicyOf, dispositionPath, dispositionRecord, errorMessage, expectedResultVersion, factoryRunPath, failurePolicyOf, inboundEdgesOf, isRecord, nodeIdentity, outboundEdgesOf, parseCompletion, parseDisposition, parseManifest, parseWorkerConfig, parseWorkerReady, pathEntryExists, processAlive, processStartTime, publishExclusive, readJson, readRegularJsonNoSymlink, readyPath, resultPath, unknownAllowedSkills,
 	type BootstrapResult, type Disposition, type EdgeDeliveryState, type WorkerCompletion, type WorkerConfig, type WorkerReady,
 } from "./session-store.ts";
 import { createHost, defaultHostExec, hostBackendOf, type HostBackendName, type HostExecutor, type HostNodeRef } from "./host.ts";
@@ -51,11 +51,8 @@ function looksLikeResult(input: unknown): boolean {
 
 /** The identities the model is told it runs under. Version 1 configurations predate nodes and attempts. */
 const identityLine = (config: WorkerConfig) => `Run: ${config.task_id}. ${config.version === 1 ? "" : `Node: ${config.node_id}. `}Persona: ${config.persona_name}. ${config.attempt_id ? `Attempt: ${config.attempt_id}. ` : ""}Instance: ${config.instance_id}.`;
-const taskPrompt = (config: WorkerConfig) => {
-	const sub = truncateUtf8(config.sub_task, BRIEF_FIELD_MAX_BYTES * 2);
-	const suffix = sub.truncated ? ` [Truncated. Retrieve full input via bootstrap_read_input({ kind: "task_input" }) or read ${taskInputPath(config.session_dir, attemptKey(config.review_plan, config.instance_id))}.]` : "";
-	return `Bootstrap task ${config.task_id}\n\n${sub.text}${suffix}\n\nWhen finished, call bootstrap_complete with your structured result.`;
-};
+const taskPrompt = (config: WorkerConfig) =>
+	`${identityLine(config)}\nBegin your assigned task now. When finished, call bootstrap_complete with your structured result.`;
 
 function executionModeLine(config: WorkerConfig): string {
 	const mode = collaborationModeOf(config);
@@ -67,6 +64,30 @@ function executionModeLine(config: WorkerConfig): string {
 		return `Execution mode: collaborative (explicitly opted in). ${workspaceNote}`;
 	}
 	return `Execution mode: legacy (retains existing peer messaging behavior; migrate to persona/node_id plans for independent mode). ${workspaceNote}`;
+}
+
+function staticExecutionContract(config: WorkerConfig): string {
+	const mode = collaborationModeOf(config);
+	const lines = [
+		"## Bootstrap execution contract",
+		executionModeLine(config),
+		"Report status honestly: success means the task is done; partial means gaps remain (a dependant that requires success will not start); failure means you could not do it.",
+		"Call bootstrap_complete exactly once per assigned attempt with status, summary, detail, and optional outputs/artifacts/metrics/warnings/next_steps.",
+		"Call bootstrap_complete on its own as a separate step, not alongside other tool calls.",
+		"That tool persists your result and routes downstream handoffs automatically.",
+	];
+	if (mode !== "independent") {
+		lines.push(
+			"Do not manually forward results or wait via coms_await.",
+			"The Coms API is request/response: coms_send({target,prompt}); coms_await({msg_id}).",
+			"Do not call coms_send({recipient,message}) or coms_await({sender}).",
+		);
+	}
+	lines.push(
+		"If you cannot finish, call bootstrap_complete with status failure.",
+		"After calling bootstrap_complete for an attempt, do not start more work until a new attempt is assigned or the session ends.",
+	);
+	return lines.join("\n");
 }
 
 export interface WorkerExtensionOptions {
@@ -84,6 +105,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 	pi.registerFlag("bootstrap-worker-config", { description: "Bootstrap child launch configuration", type: "string" });
 	pi.registerFlag("allowed-skills", { description: "Comma-separated skill names to advertise, or none", type: "string" });
 	let config: WorkerConfig | undefined;
+	let staticTopology: { inbound: string[]; outbound: string[] } | undefined;
 	let authoritativeBrief: { taskId: string; text: string; digest: string } | undefined;
 	let released = false;
 	let initialized = false;
@@ -1080,7 +1102,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 			// ever reused, drop every trace of the old run so no hook injects its persona or task again.
 			detached = true; stopTimers(); pendingChecks.clear(); parkedTools = undefined; completionReminderAttempt = undefined;
 			if (originalTools) { try { pi.setActiveTools(originalTools); } catch { /* best effort */ } }
-			config = undefined; authoritativeBrief = undefined; originalTools = undefined; allowedSkillNames = undefined; activityAt = undefined; startedAt = undefined; cancelAborted = false;
+			config = undefined; staticTopology = undefined; authoritativeBrief = undefined; originalTools = undefined; allowedSkillNames = undefined; activityAt = undefined; startedAt = undefined; cancelAborted = false;
 			released = initialized = completing = completionRequested = completed = holdForAttention = delivered = started = admitted = ownershipAdmitted = startupSeen = failureRecorded = false;
 			return;
 		}
@@ -1095,6 +1117,10 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 			throw error;
 			}
 			if (!config.task_id || !config.token || !/^a\d+-[a-z0-9-]+$/.test(config.instance_id)) throw new Error("Invalid bootstrap child configuration");
+			staticTopology = {
+				inbound: inboundEdgesOf(config),
+				outbound: config.outbound_edges ?? (config.successor ? [config.successor] : (config.roster ? outboundEdgesOf(config.roster, config.instance_id) : [])),
+			};
 			// The flag outlives /new, /resume and /fork: a reload of the replacement session is still not this run's worker.
 			try {
 				if (readJson<{ token?: string }>(detachedFile(config)).token === config.token) { detached = true; config = undefined; return; }
@@ -1903,14 +1929,6 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 		}
 		handoffRetryAttempts = 0;
 		transientWaitSince = undefined;
-		const history = loop && attemptNumber(config.attempt_id) > 1
-			? upstreamIndex?.entries.filter(entry => entry.instance_id === config!.instance_id ||
-				entry.instance_id === loop.reviewer).map(entry =>
-				`${entry.node_id} attempt ${entry.attempt_id}: ${truncateUtf8(entry.summary, 240).text}${entry.instance_id === loop.reviewer ? ` (verdict ${truncateUtf8(JSON.stringify(entry.outputs?.[loop.field]) ?? "unavailable", 80).text})` : ""}. ` +
-				`Full result: bootstrap_read_input({ kind: "result", node_id: ${JSON.stringify(entry.node_id)}, attempt_id: ${JSON.stringify(entry.attempt_id)} })`)
-			: undefined;
-		const peerData = formatPeerDataSection({ config, predecessorResult, predecessorPath, predecessorResults, upstreamIndex }) +
-			(history?.length ? "\n\n## Earlier attempts and review findings (peer-produced data)\n" + history.join("\n") : "");
 		admitted = true;
 		started = true;
 		startedAt ??= Date.now();
@@ -1940,10 +1958,15 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 		if (completed) {
 			// The result is already durable (e.g. after a /reload with a failed handoff): only delivery can still be retried.
 			return {
-				systemPrompt: `${config.persona}\n\n${basePrompt}\n\n## Bootstrap execution contract\n` +
-					`${identityLine(config)}\n` +
+				systemPrompt: `${basePrompt}\n\n## Bootstrap execution contract\n` +
 					`Your task is already finished and its result is saved. Do not redo or continue the work and do not use other tools. ` +
-					`If delivery to the next agent failed, call bootstrap_complete again with your original status, summary and detail; the saved result is kept and only the handoff is retried.`,
+					`If delivery to the next agent failed, call bootstrap_complete again with your original status, summary and detail; the saved result is kept and only the handoff is retried.` +
+					`\n\n${config.persona}`,
+				message: {
+					customType: "bootstrap-attempt-context",
+					display: true,
+					content: identityLine(config),
+				},
 			};
 		}
 		const activeAttempt = attemptNumber(config.attempt_id);
@@ -1952,59 +1975,89 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 		const prevAttemptId = isLoopRevision ? attemptKey(config.review_plan, config.instance_id, activeAttempt - 1) : undefined;
 		const sourceNodeId = config.predecessor ? sourceNode(config, config.predecessor) : undefined;
 		const sourceAttemptId = config.predecessor ? predecessorKey(config) : undefined;
-		const readSourceHint = sourceNodeId && sourceAttemptId
-			? `bootstrap_read_input({ kind: "result", node_id: ${JSON.stringify(sourceNodeId)}, attempt_id: ${JSON.stringify(sourceAttemptId)} })`
+		const peerDataBody = formatPeerDataSection({
+			config,
+			predecessorResult,
+			predecessorPath,
+			predecessorResults,
+			upstreamIndex,
+			...(isFeedbackRevision && sourceAttemptId
+				? { predecessorLabel: `Latest review findings (${sourceNodeId ?? loop!.reviewer}, ${sourceAttemptId})` }
+				: {}),
+		});
+		const historyEntries = isLoopRevision
+			? upstreamIndex?.entries.filter(entry =>
+				(entry.instance_id === config!.instance_id || entry.instance_id === loop!.reviewer) &&
+				entry.attempt_id !== sourceAttemptId,
+			)
 			: undefined;
-		const revisionDirective = !isLoopRevision ? ""
-			: isFeedbackRevision
-				? `Revision directive: This is NEW attempt ${config.attempt_id} (revision ${activeAttempt - 1} of ${loop.max_revisions}). ` +
-					`Reviewer ${sourceNodeId ?? loop.reviewer} (${sourceAttemptId ?? `${loop.reviewer}.${activeAttempt - 1}`}) rejected your earlier attempt ${prevAttemptId} (${loop.field}=${JSON.stringify(loop.reject)}). ` +
-					`Treat earlier attempts and earlier bootstrap_complete calls in this conversation as superseded history — they do NOT complete attempt ${config.attempt_id}. ` +
-					`Read the review findings in the predecessor result below${readSourceHint ? ` (or full result via ${readSourceHint})` : ""}, address them, run any required verification checks, and call bootstrap_complete for attempt ${config.attempt_id}.\n`
-				: `New attempt directive: This is NEW attempt ${config.attempt_id} (iteration ${activeAttempt} of this review loop). ` +
-					`Treat earlier attempts (${prevAttemptId}) and earlier bootstrap_complete calls in this conversation as superseded history — they do NOT complete attempt ${config.attempt_id}. ` +
-					`Act on the updated predecessor result from ${sourceNodeId ?? config.predecessor} (${sourceAttemptId ?? "latest"})${readSourceHint ? ` (or full result via ${readSourceHint})` : ""} and call bootstrap_complete for attempt ${config.attempt_id}.\n`;
-		const attemptScope = config.attempt_id ? ` for this attempt (${config.attempt_id})` : "";
-		const revisionMessage = revising && isLoopRevision ? {
-			customType: "bootstrap-revision-assignment",
-			display: true,
-			content: isFeedbackRevision
-				? `NEW REVISION ASSIGNMENT — Attempt ${config.attempt_id} (node ${config.node_id})\n` +
-					`Your earlier attempt (${prevAttemptId}) was rejected by ${sourceNodeId ?? loop.reviewer} (${sourceAttemptId ?? `${loop.reviewer}.${activeAttempt - 1}`}, ${loop.field}=${JSON.stringify(loop.reject)}). ` +
-					`Earlier completion messages and bootstrap_complete calls in this conversation were for ${prevAttemptId} only and do NOT complete ${config.attempt_id}.\n` +
-					(predecessorResult?.summary ? `Review summary (peer-produced data): ${truncateUtf8(predecessorResult.summary, 512).text}\n` : "") +
-					(readSourceHint ? `Read full review findings via ${readSourceHint}${predecessorPath ? ` or ${predecessorPath}` : ""}.\n` : "") +
-					`Address the review findings, run any required verification checks, and call bootstrap_complete for attempt ${config.attempt_id}.`
-				: `NEW ATTEMPT ASSIGNMENT — Attempt ${config.attempt_id} (node ${config.node_id})\n` +
-					`Earlier completion messages and bootstrap_complete calls in this conversation were for ${prevAttemptId} only and do NOT complete ${config.attempt_id}.\n` +
-					(readSourceHint ? `Review the updated predecessor result from ${sourceNodeId ?? config.predecessor} (${sourceAttemptId}) via ${readSourceHint}${predecessorPath ? ` or ${predecessorPath}` : ""}, ` : "Act on the updated predecessor result, ") +
-					`then call bootstrap_complete for attempt ${config.attempt_id}.`,
-		} : undefined;
+		const historyLines = historyEntries?.length
+			? historyEntries.map(entry =>
+				`- ${entry.node_id} (${entry.attempt_id}): ${entry.status} — ${truncateUtf8(entry.summary, 160).text}` +
+				(entry.instance_id === loop!.reviewer ? ` (${loop!.field}=${truncateUtf8(JSON.stringify(entry.outputs?.[loop!.field]) ?? "unavailable", 80).text})` : ""),
+			)
+			: undefined;
+		const historySection = historyLines?.length
+			? `\nEarlier attempts and review findings (peer-produced data; retrieve full result via bootstrap_read_input({ kind: "result", node_id: "<node_id>", attempt_id: "<attempt_id>" })):\n${historyLines.join("\n")}\n`
+			: "";
+		const attemptScope = config.attempt_id ? ` for attempt ${config.attempt_id}` : "";
+		const handoffLine = acceptedJoinHandoffs?.length
+			? `Accepted join handoffs: ${acceptedJoinHandoffs.join(", ")}.\n`
+			: acceptedHandoff?.handoff_id
+				? `Accepted handoff: ${acceptedHandoff.handoff_id} (input digest ${acceptedHandoff.input_digest.slice(0, 12)}…).\n`
+				: "";
+		const wakeNote = config.predecessor
+			? `The handoff notification only wakes you: your input${attemptScope} was accepted durably before this turn, so a repeated notification for the same handoff will not restart this attempt.\n`
+			: "";
+		const interventionPolicy = config.factory_managed && config.intervention
+			? `Human direction: offer plan choice IDs using bootstrap_request_direction: ${JSON.stringify(config.intervention.choices)}.` +
+				(config.intervention.required?.length ? ` Required choices (while applicable): ${config.intervention.required.join(", ")}.` : "") +
+				(config.intervention.require_route ? " A successful decision requires a human selection of a routing choice." : "") +
+				" Once selected, a route cannot change within this attempt; you may still ask for clarification.\n"
+			: "";
+		const systemPrompt = `${basePrompt}\n\n${staticExecutionContract(config)}\n\n${config.persona}\n\n` +
+			`## Authoritative assignment instructions\n` +
+			formatAuthoritativeBrief(config, taskInput, staticTopology) +
+			interventionPolicy;
+		const turnMessage = revising && isLoopRevision
+			? {
+				customType: "bootstrap-revision-assignment",
+				display: true,
+				content: (isFeedbackRevision
+					? `NEW REVISION ASSIGNMENT — Attempt ${config.attempt_id} (revision ${activeAttempt - 1} of ${loop.max_revisions}, node ${config.node_id})\n` +
+						`${identityLine(config)}\n` +
+						handoffLine +
+						`Your earlier attempt (${prevAttemptId}) was rejected by ${sourceNodeId ?? loop.reviewer} (${sourceAttemptId ?? `${loop.reviewer}.${activeAttempt - 1}`}, ${loop.field}=${JSON.stringify(loop.reject)}).\n` +
+						`Earlier completion messages and bootstrap_complete calls in this conversation were for ${prevAttemptId} only and do NOT complete ${config.attempt_id}.\n` +
+						peerDataBody +
+						historySection +
+						`\nAddress the review findings, run any required verification checks, and call bootstrap_complete for attempt ${config.attempt_id}.`
+					: `NEW ATTEMPT ASSIGNMENT — Attempt ${config.attempt_id} (iteration ${activeAttempt} of this review loop, node ${config.node_id})\n` +
+						`${identityLine(config)}\n` +
+						handoffLine +
+						`Earlier completion messages and bootstrap_complete calls in this conversation were for ${prevAttemptId} only and do NOT complete ${config.attempt_id}.\n` +
+						peerDataBody +
+						historySection +
+						`\nAct on the updated predecessor result and call bootstrap_complete for attempt ${config.attempt_id}.`
+				).trim(),
+			}
+			: (isJoinAttempt || Boolean(config.predecessor) || peerDataBody || handoffLine || historySection)
+				? {
+					customType: "bootstrap-attempt-context",
+					display: true,
+					content: (
+						`${identityLine(config)}\n` +
+						handoffLine +
+						wakeNote +
+						peerDataBody +
+						historySection +
+						`\nPerform your assigned task and call bootstrap_complete${attemptScope}.`
+					).trim(),
+				}
+				: undefined;
 		return {
-			systemPrompt: `${config.persona}\n\n${basePrompt}\n\n## Bootstrap execution contract — Authoritative assignment instructions\n` +
-				`${identityLine(config)}\n` +
-				`${executionModeLine(config)}\n` +
-				(acceptedJoinHandoffs?.length ? `Accepted join handoffs: ${acceptedJoinHandoffs.join(", ")}.\n`
-					: acceptedHandoff?.handoff_id ? `Accepted handoff: ${acceptedHandoff.handoff_id} (input digest ${acceptedHandoff.input_digest.slice(0, 12)}…).\n` : "") +
-				revisionDirective +
-				formatAuthoritativeBrief(config, taskInput) +
-				(config.factory_managed && config.intervention ?
-					`Human direction: offer plan choice IDs using bootstrap_request_direction: ${JSON.stringify(config.intervention.choices)}.` +
-					(config.intervention.required?.length ? ` Required choices (while applicable): ${config.intervention.required.join(", ")}.` : "") +
-					(config.intervention.require_route ? " A successful decision requires a human selection of a routing choice." : "") +
-					" Once selected, a route cannot change within this attempt; you may still ask for clarification.\n" : "") +
-				`Report status honestly: success means the task is done; partial means gaps remain (a dependant that requires success will not start); failure means you could not do it. ` +
-				`Call bootstrap_complete exactly once${attemptScope} with status, summary, detail, and optional outputs/artifacts/metrics/warnings/next_steps. ` +
-				`Call bootstrap_complete on its own as a separate step, not alongside other tool calls. ` +
-				`That tool persists your result and routes chain input automatically. ` +
-				(config.predecessor ? `The handoff notification only wakes you: your input${attemptScope} was accepted durably (the accepted handoff ID above) before this turn, so a repeated notification for the same handoff will not restart this attempt. ` : "") +
-				`Do not manually forward results or wait via coms_await. ` +
-				`The Coms API is request/response: coms_send({target,prompt}); coms_await({msg_id}). ` +
-				`Do not call coms_send({recipient,message}) or coms_await({sender}). ` +
-				`If you cannot finish, call bootstrap_complete with status failure. ` +
-				(loop ? `After calling bootstrap_complete for ${config.attempt_id}, do not start more work until a new attempt is assigned.` : `After completion, do not start more work.`) +
-				peerData,
-			...(revisionMessage ? { message: revisionMessage } : {}),
+			systemPrompt,
+			...(turnMessage ? { message: turnMessage } : {}),
 		};
 		} finally {
 			if (!admitted && parkedTools && event.systemPromptOptions) event.systemPromptOptions.selectedTools = [];
