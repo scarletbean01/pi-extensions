@@ -55,8 +55,10 @@ test("acceptance is recorded and shown independently of execution, with the evid
 	assert.match(second.handoff!.input_digest!, /^[0-9a-f]{64}$/);
 	assert.deepEqual(second.handoff!.problems, []);
 	assert.ok(second.handoff!.accepted_at);
+	assert.match(second.handoff!.handoff_id!, /^h-[0-9a-f]{32}$/);
 	assert.equal(f.status().agents[0].handoff_out?.state, "accepted", "the source can prove its successor accepted the exact saved input");
-	assert.match(formatAgentStates(f.status().agents), /\[handoff in h-[0-9a-f]{32} accepted\]/);
+	assert.match(formatAgentStates(f.status().agents), /\[handoff in accepted\]/);
+	assert.doesNotMatch(formatAgentStates(f.status().agents), /h-[0-9a-f]{32}/);
 	await f.second.complete({ status: "success", summary: "Done", detail: "" });
 	assert.equal(f.status().agents[1].execution, "succeeded");
 	assert.equal(f.status().agents[1].handoff?.state, "accepted", "completing does not change what was accepted");
