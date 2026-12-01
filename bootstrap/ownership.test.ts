@@ -473,7 +473,7 @@ test("independent mode rejects unsolicited peer task activation while preserving
 		messageType: "custom",
 		message: { customType: "coms-inbound", details: { sender_session: "session-a1-step1" }, content: `bootstrap-handoff:${chainRun.token}:a1-step1` },
 	});
-	assert.match(accepted.systemPrompt, /Predecessor result/);
+	assert.match(accepted.message?.content ?? "", /Predecessor result/);
 });
 
 test("collaborative opt-in and legacy requests retain peer Coms messaging", async t => {

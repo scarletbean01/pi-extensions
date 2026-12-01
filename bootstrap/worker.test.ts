@@ -82,9 +82,12 @@ test("worker acknowledges its exact Coms identity and retains only persona plus 
 	assert.ok(!f.active.includes("bootstrap_generate"));
 	const input = await f.hooks.get("input")!({ text: f.config.startup_message });
 	assert.equal(input.action, "transform");
-	assert.match(input.text, /Do assigned work/);
+	assert.match(input.text, /Run: test-123\./);
+	assert.doesNotMatch(input.text, /Do assigned work/);
 	const prompt = await f.hooks.get("before_agent_start")!({ systemPrompt: "BASE" });
-	assert.ok(prompt.systemPrompt.startsWith("EXACT PERSONA SNAPSHOT"));
+	assert.ok(prompt.systemPrompt.startsWith("BASE\n\n## Bootstrap execution contract"));
+	assert.ok(prompt.systemPrompt.indexOf("## Bootstrap execution contract") < prompt.systemPrompt.indexOf("EXACT PERSONA SNAPSHOT"));
+	assert.match(prompt.systemPrompt, /Your task: Do assigned work/);
 });
 
 test("a worker with matching allowed skills reports the skills it kept and admits startup", async t => {
@@ -216,8 +219,9 @@ test("worker drops Pi's documentation and preserves the surrounding prompt", asy
 	const [beforeDocs, rest] = stockPrompt.split("\n\n<docs>\n");
 	const [, afterDocs] = rest.split("</docs>\n\n");
 	assert.ok(systemPrompt.startsWith(
-		`EXACT PERSONA SNAPSHOT\n\n${beforeDocs}\n\n${afterDocs}${extensionGuidelines}\n\n## Bootstrap execution contract`,
+		`${beforeDocs}\n\n${afterDocs}${extensionGuidelines}\n\n## Bootstrap execution contract`,
 	), systemPrompt);
+	assert.match(systemPrompt, /\n\nEXACT PERSONA SNAPSHOT\n\n## Authoritative assignment instructions/);
 });
 
 for (const [shape, fixturePrompt] of [
@@ -230,8 +234,9 @@ for (const [shape, fixturePrompt] of [
 		const basePrompt = fixturePrompt + extensionGuidelines;
 		const { systemPrompt } = await f.hooks.get("before_agent_start")!({ systemPrompt: basePrompt });
 		assert.ok(systemPrompt.startsWith(
-			`EXACT PERSONA SNAPSHOT\n\n${basePrompt}\n\n## Bootstrap execution contract`,
+			`${basePrompt}\n\n## Bootstrap execution contract`,
 		), systemPrompt);
+		assert.match(systemPrompt, /\n\nEXACT PERSONA SNAPSHOT\n\n## Authoritative assignment instructions/);
 	});
 }
 
@@ -364,7 +369,8 @@ test("followers reject wrong senders and durably consume a logical handoff only 
 	assert.equal((await f.hooks.get("tool_call")!({ toolName: "read" })).block, true);
 	event.message.details.sender_session = "expected-session";
 	const accepted = await f.hooks.get("before_agent_start")!(event);
-	assert.match(accepted.systemPrompt, /Predecessor result/);
+	assert.match(accepted.message?.content ?? "", /Predecessor result/);
+	assert.doesNotMatch(accepted.systemPrompt, /Predecessor result/);
 	assert.equal(await f.hooks.get("tool_call")!({ toolName: "read" }), undefined);
 	await f.hooks.get("before_agent_start")!(event);
 	assert.equal(f.aborts, 2);
@@ -446,8 +452,8 @@ test("predecessor input is truncated on a UTF-8 character boundary", async t => 
 	atomicJson(resultPath(f.root, "a1-first"), { result: { agent_name: "first", status: "success", summary: "x", detail: "é".repeat(30_000) }, delivery: "sent", completed_at: new Date().toISOString() });
 	await f.start();
 	const accepted = await f.hooks.get("before_agent_start")!({ systemPrompt: "BASE", messageType: "custom", message: { customType: "coms-inbound", details: { sender_session: "expected-session" }, content: "bootstrap-handoff:token:a1-first" } });
-	assert.match(accepted.systemPrompt, /Truncated/);
-	assert.ok(!accepted.systemPrompt.includes("�"));
+	assert.match(accepted.message?.content ?? "", /Truncated/);
+	assert.ok(!(accepted.message?.content ?? "").includes("�"));
 });
 
 test("a reused runtime fully detaches after /new: no old persona, task or tool restriction survives", async t => {
@@ -546,11 +552,14 @@ test("two workers of one persona keep separate assignments, identities and durab
 	await api.start();
 	const ui = fixture(t, { instance_id: "a2-review-ui", node_id: "review-ui", attempt_id: "a2-review-ui.1", sub_task: "Review the UI" }, api.root);
 	await ui.start();
+	const [apiInput, uiInput] = [await api.hooks.get("input")!({ text: api.config.startup_message }), await ui.hooks.get("input")!({ text: ui.config.startup_message })];
+	assert.match(apiInput.text, /Node: review-api\. Persona: first\. Attempt: a1-review-api\.1\. Instance: a1-review-api\./);
+	assert.match(uiInput.text, /Node: review-ui\./);
 	const [apiPrompt, uiPrompt] = [await api.hooks.get("before_agent_start")!({ systemPrompt: "BASE" }), await ui.hooks.get("before_agent_start")!({ systemPrompt: "BASE" })];
-	assert.match(apiPrompt.systemPrompt, /Node: review-api\. Persona: first\. Attempt: a1-review-api\.1\. Instance: a1-review-api\./);
+	assert.match(apiPrompt.systemPrompt, /Node: review-api/);
 	assert.match(apiPrompt.systemPrompt, /Your task: Review the API/);
 	assert.doesNotMatch(apiPrompt.systemPrompt, /Your task: Review the UI/);
-	assert.match(uiPrompt.systemPrompt, /Node: review-ui\./);
+	assert.match(uiPrompt.systemPrompt, /Node: review-ui/);
 	await api.complete({ status: "success", summary: "API fine", detail: "No findings" });
 	await ui.complete({ status: "partial", summary: "UI issues", detail: "Two findings" });
 	const [apiResult, uiResult] = [readJson<WorkerCompletion>(resultPath(api.root, "a1-review-api")), readJson<WorkerCompletion>(resultPath(api.root, "a2-review-ui"))];
@@ -567,9 +576,11 @@ test("a worker started from a version 1 (persona-keyed) configuration still work
 	atomicJson(f.configPath, { ...rest, agent_name: "first" });
 	await f.start();
 	assert.ok(existsSync(readyPath(f.root, f.config.instance_id)));
+	const input = await f.hooks.get("input")!({ text: f.config.startup_message });
+	assert.match(input.text, /Persona: first\./);
+	assert.doesNotMatch(input.text, /Attempt:/);
 	const prompt = await f.hooks.get("before_agent_start")!({ systemPrompt: "BASE" });
-	assert.match(prompt.systemPrompt, /Persona: first\./);
-	assert.doesNotMatch(prompt.systemPrompt, /Attempt:/);
+	assert.doesNotMatch(prompt.systemPrompt, /Attempt:|Node:/);
 	await f.complete();
 	const record = readJson<WorkerCompletion>(resultPath(f.root, f.config.instance_id));
 	assert.equal(record.version, undefined, "a live version 1 run is not migrated in place");
@@ -652,7 +663,7 @@ test("a successor that requires success is blocked, not failed, by a partial pre
 	const lenient = follower(t, { dependency_policy: "allow_partial" }, { status: "partial" });
 	await lenient.start();
 	const prompt = await lenient.handoff();
-	assert.match(prompt.systemPrompt, /Predecessor result: .*"status":"partial"/);
+	assert.match(prompt.message?.content ?? "", /Predecessor result \([^)]+\): partial/);
 	assert.equal(existsSync(dispositionPath(lenient.root, "a2-second")), false);
 });
 
@@ -694,7 +705,7 @@ test("a reported success with passing, current evidence admits the dependent; an
 	const ok = follower(t, requiringTests, { status: "success" });
 	recordCheck(ok, "pass");
 	await ok.start();
-	assert.match((await ok.handoff()).systemPrompt, /Predecessor result/);
+	assert.match((await ok.handoff()).message?.content ?? "", /Predecessor result/);
 	assert.equal(existsSync(dispositionPath(ok.root, "a2-second")), false);
 	const torn = follower(t, requiringTests, { status: "success" });
 	writeFileSync(verificationPath(torn.root, "a1-first"), "{torn");
@@ -826,7 +837,7 @@ test("through real workers, a check recorded with bootstrap_verify admits the ne
 			assert.equal(admitted, undefined);
 			assert.match(readJson<Disposition>(dispositionPath(a.root, "a2-n2")).reason, /check "tests" has stale evidence/);
 		} else {
-			assert.match(admitted.systemPrompt, /Predecessor result/);
+			assert.match(admitted.message?.content ?? "", /Predecessor result/);
 			assert.equal(existsSync(dispositionPath(a.root, "a2-n2")), false);
 		}
 	}
@@ -1004,4 +1015,47 @@ test("runtime-composed system prompt tells worker to call bootstrap_complete on 
 	const persisted = parseTaskInput(readJson<unknown>(taskInputPath(f.root, f.config.instance_id)), { run_id: f.config.task_id, instance_id: f.config.instance_id });
 	assert.equal(persisted.input_hash, "fbcc17e2e3473c7724ea7c9e3f3887f9920dfd299f017a5f47254dc00446753f");
 	assert.doesNotMatch(JSON.stringify(persisted), /separate step/i);
+});
+
+test("systemPrompt orders basePrompt -> static contract -> persona -> brief -> assignment and omits Coms API prose in independent mode", async t => {
+	const f = fixture(t, {
+		collaboration_mode: "independent",
+		task: "Ship feature",
+		goal: "Ship feature",
+		sub_task: "Build the core module",
+	});
+	await f.start();
+	const input = await f.hooks.get("input")!({ text: f.config.startup_message });
+	assert.equal(input.action, "transform");
+	assert.match(input.text, /Run: test-123\./);
+	assert.match(input.text, /Attempt: a1-first\.1\./);
+	assert.match(input.text, /Instance: a1-first\./);
+	assert.doesNotMatch(input.text, /Build the core module/);
+
+	const { systemPrompt, message } = await f.hooks.get("before_agent_start")!({ systemPrompt: "BASE_DEFAULT_PROMPT" });
+	assert.equal(message, undefined);
+	const contractIdx = systemPrompt.indexOf("## Bootstrap execution contract");
+	const personaIdx = systemPrompt.indexOf("EXACT PERSONA SNAPSHOT");
+	const authIdx = systemPrompt.indexOf("## Authoritative assignment instructions");
+	const taskIdx = systemPrompt.indexOf("Overall run task: Ship feature");
+	const nodeIdx = systemPrompt.indexOf("Your task: Build the core module");
+	assert.ok(systemPrompt.startsWith("BASE_DEFAULT_PROMPT\n\n## Bootstrap execution contract"));
+	assert.ok(contractIdx > 0 && personaIdx > contractIdx && authIdx > personaIdx && taskIdx > authIdx && nodeIdx > taskIdx);
+
+	const staticContract = systemPrompt.slice(contractIdx, personaIdx);
+	assert.doesNotMatch(staticContract, /test-123|a1-first|\bfirst\b|a1-first\.1/);
+	assert.doesNotMatch(staticContract, /coms_send|coms_await/);
+	assert.doesNotMatch(systemPrompt, /^Run:|Attempt:|Instance:/m);
+	assert.doesNotMatch(systemPrompt, /^Goal:/m);
+
+	// Collaborative mode retains Coms API prose in the static contract while keeping it free of IDs.
+	const fCollab = fixture(t, { collaboration_mode: "collaborative", task: "Ship feature", sub_task: "Build" });
+	await fCollab.start();
+	const collabPrompt = await fCollab.hooks.get("before_agent_start")!({ systemPrompt: "BASE_DEFAULT_PROMPT" });
+	const collabContract = collabPrompt.systemPrompt.slice(
+		collabPrompt.systemPrompt.indexOf("## Bootstrap execution contract"),
+		collabPrompt.systemPrompt.indexOf("EXACT PERSONA SNAPSHOT"),
+	);
+	assert.match(collabContract, /coms_send\(\{target,prompt\}\)/);
+	assert.doesNotMatch(collabContract, /test-123|a1-first|\bfirst\b|a1-first\.1/);
 });

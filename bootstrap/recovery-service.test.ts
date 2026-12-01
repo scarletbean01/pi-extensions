@@ -195,7 +195,7 @@ test("retry_delivery: the same handoff is re-offered after the source exited, th
 	assert.equal(offer.offered_by, "dispatcher");
 	// The destination's own admission decides: it accepts the dispatcher's wake-up for this handoff and claims it exactly once.
 	const admitted = await f.second.beforeStart(fromDispatcher(d.woken[0].prompt));
-	assert.match(admitted.systemPrompt, new RegExp(`Accepted handoff: ${report.delivery!.handoff_id}`));
+	assert.match(admitted.message?.content ?? "", new RegExp(`Accepted handoff: ${report.delivery!.handoff_id}`));
 	const claim = readJson<any>(join(f.run.session_dir, "a2-n2.handoff.json"));
 	assert.deepEqual([claim.handoff_id, claim.delivered_by, claim.source.session_id], [report.delivery!.handoff_id, "dispatcher", "session-a1-n1"]);
 	const repeat = await f.second.beforeStart(fromDispatcher(d.woken[0].prompt));
