@@ -313,6 +313,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 		if (completion.delivery === "sent" || completion.delivery === "not_required") return true;
 		return !!cfg.review_plan && !!completion.identity && reviewDeliveryClaimed(cfg.session_dir, completion,
 			reviewRoutes(cfg.session_dir, completion.identity, cfg.review_plan, completion.result,
+				// Deliberately omit contracts.ts's roster fallback: team runs share a roster with no deliverable outbound edges.
 				cfg.outbound_edges ?? (cfg.successor ? [cfg.successor] : [])));
 	};
 
@@ -2139,7 +2140,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 	const completeToolDefinition = (includeDirectionConflict: boolean) => ({
 		name: "bootstrap_complete",
 		label: "Bootstrap Complete",
-		description: "Save your final result and route handoffs (chain, fan-out/join, or decision) once finished. Delivery means queued, not accepted by the successor. On delivery failure, call again to retry undelivered edges.",
+		description: "Save your final result and route handoffs (chain, fan-out/join, or decision) once finished. Delivery means queued, not accepted by the successor. On delivery failure, call again to retry undelivered edges (the saved result is kept).",
 		parameters: Type.Object({
 			...resultFields,
 			detail: Type.Optional(Type.String()),
@@ -2228,7 +2229,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 					}
 				}
 				let rawResult = existing?.result ?? { ...submitted, agent_name: config.persona_name,
-					...(direction_conflict ? { detail: `${submitted.detail}\n\nHuman direction conflict: ${direction_conflict}` } : {}),
+					...(direction_conflict ? { detail: submitted.detail.trim() ? `${submitted.detail}\n\nHuman direction conflict: ${direction_conflict}` : `Human direction conflict: ${direction_conflict}` } : {}),
 				} as BootstrapResult;
 				let decisionApprovedByHuman = false;
 				if (managed) {
@@ -2401,6 +2402,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 				if (result.status === "failure") publishFailure(config, result.summary);
 				if (predecessorTimer) { clearInterval(predecessorTimer); predecessorTimer = undefined; }
 				if (failFastTimer) { clearInterval(failFastTimer); failFastTimer = undefined; }
+				// Deliberately omit contracts.ts's roster fallback: team runs share a roster with no deliverable outbound edges.
 				const outbound = config.outbound_edges ?? (config.successor ? [config.successor] : []);
 				let suppressHandoff = false;
 				if (loop) {
@@ -2482,8 +2484,10 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 						let comsError: string | undefined;
 						const notificationPrompt = handoffNotification(config, offer, path, result.status === "failure");
 						const callableTools = (ctx as { tools?: ReadonlyArray<string | { name?: string }> }).tools;
-						const canExecuteComsTool = !Array.isArray(callableTools)
-							|| callableTools.some(tool => (typeof tool === "string" ? tool : tool?.name) === "coms_send");
+						const hasToolsList = Array.isArray(callableTools);
+						const canExecuteComsTool = typeof ctx.executeTool === "function"
+							&& (!hasToolsList || callableTools.some(tool => (typeof tool === "string" ? tool : tool?.name) === "coms_send"));
+						let useDirectComs = !canExecuteComsTool;
 						if (canExecuteComsTool) {
 							try {
 								const response = await ctx.executeTool("coms_send", {
@@ -2503,7 +2507,13 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 							} catch (sendErr) {
 								comsError = errorMessage(sendErr);
 							}
-						} else {
+							if (!hasToolsList && comsError && /(?:unknown|inactive|not active|not found)\s+tool|tool\b.*\b(?:unknown|inactive|not active|not found)|(?:unknown|inactive|not active|not found)\b.*\bcoms_send\b|\bcoms_send\b.*\b(?:unknown|inactive|not active|not found)\b/i.test(comsError)) {
+								// Older Pi builds omit ctx.tools; if executeTool reports coms_send is unknown/inactive, fall through to direct Unix Coms.
+								comsError = undefined;
+								useDirectComs = true;
+							}
+						}
+						if (useDirectComs) {
 							const sendResult = await sendViaUnixComs({
 								comsDir: config.coms_dir,
 								comsProject: config.coms_project,

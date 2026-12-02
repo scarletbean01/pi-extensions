@@ -5139,6 +5139,75 @@ test("Fix round 1 (BLOCKING 2 & surrogate pairs): reject stdout envelope sanitiz
 	assert.equal(revisionPromptText.split("STDERR_NEEDLE_LINE").length - 1, 1);
 });
 
+test("command decision node bounds oversized/deeply-nested/non-string stdout envelopes and yields failure without verdict on excessive depth", async t => {
+	// 1. Deeply nested metrics envelope settles as status: "failure" with no verdict (no stack overflow / unsettled needs_attention).
+	const deepScript = `
+		let obj = 1;
+		for (let i = 0; i < 120; i++) obj = { n: obj };
+		process.stdout.write(JSON.stringify({ status: "success", summary: "Deep", metrics: obj }));
+		process.exit(1);
+	`;
+	const fDeep = await runFixture(t, {
+		topology: "graph",
+		task: "Deep envelope bounds",
+		agents: [
+			{ node_id: "build", persona: "first", sub_task: "Build" },
+			{
+				kind: "command",
+				node_id: "gate",
+				depends_on: ["build"],
+				command: process.execPath,
+				args: ["-e", deepScript],
+				decision: { on_reject: "build", max_revisions: 2 },
+			},
+		],
+	});
+	const buildDeep = fDeep.nodes.get("build")! as ReturnType<typeof workerFromConfig>;
+	const gateDeep = fDeep.nodes.get("gate")!;
+	await buildDeep.complete({ status: "success", summary: "Draft 1", detail: "v1" });
+	await gateDeep.deliverNotification(buildDeep);
+	const deepResult = readJson<any>(resultPath(fDeep.run.session_dir, `${gateDeep.config.instance_id}.1`));
+	assert.equal(deepResult.result.status, "failure");
+	assert.equal(deepResult.result.outputs?.verdict, undefined, "excessive-depth envelope must yield failure with no verdict");
+	assert.match(deepResult.result.summary, /depth/i);
+
+	// 2. Massive counts of warnings/next_steps/metrics are bounded and non-string warnings are stringified cleanly.
+	const bigScript = `
+		const warnings = [{ msg: "obj-warn" }, null, ...Array.from({ length: 5000 }, (_, i) => "w-" + i)];
+		const next_steps = [{ step: 1 }, ...Array.from({ length: 5000 }, (_, i) => "n-" + i)];
+		const metrics = Object.fromEntries(Array.from({ length: 5000 }, (_, i) => ["k" + i, i]));
+		process.stdout.write(JSON.stringify({ status: "success", summary: "Many", warnings, next_steps, metrics }));
+		process.exit(1);
+	`;
+	const fBig = await runFixture(t, {
+		topology: "graph",
+		task: "Massive envelope counts",
+		agents: [
+			{ node_id: "build", persona: "first", sub_task: "Build" },
+			{
+				kind: "command",
+				node_id: "gate",
+				depends_on: ["build"],
+				command: process.execPath,
+				args: ["-e", bigScript],
+				decision: { on_reject: "build", max_revisions: 2 },
+			},
+		],
+	});
+	const buildBig = fBig.nodes.get("build")! as ReturnType<typeof workerFromConfig>;
+	const gateBig = fBig.nodes.get("gate")!;
+	await buildBig.complete({ status: "success", summary: "Draft 1", detail: "v1" });
+	await gateBig.deliverNotification(buildBig);
+	const bigResult = readJson<any>(resultPath(fBig.run.session_dir, `${gateBig.config.instance_id}.1`));
+	assert.equal(bigResult.result.status, "success");
+	assert.equal(bigResult.result.outputs?.verdict, "changes_requested");
+	assert.ok((bigResult.result.warnings?.length ?? 0) <= 64, `warnings must be bounded, got ${bigResult.result.warnings?.length}`);
+	assert.ok((bigResult.result.next_steps?.length ?? 0) <= 64, `next_steps must be bounded, got ${bigResult.result.next_steps?.length}`);
+	assert.ok(Object.keys(bigResult.result.metrics ?? {}).length <= 64, `metrics must be bounded, got ${Object.keys(bigResult.result.metrics ?? {}).length}`);
+	assert.equal(bigResult.result.warnings?.[0], '{"msg":"obj-warn"}');
+	assert.equal(bigResult.result.next_steps?.[0], '{"step":1}');
+});
+
 
 
 

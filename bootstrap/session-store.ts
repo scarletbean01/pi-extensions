@@ -1615,8 +1615,58 @@ export class SessionStore {
 		}
 	}
 
+	launchHandlesErrorPath(taskId: string): string {
+		assertTaskId(taskId);
+		return join(this.indexRoot, "launch-handles-errors", `${taskId}.json`);
+	}
+
+	saveLaunchHandlesError(manifest: BootstrapManifest, errors: string[], durable = false): void {
+		const path = this.launchHandlesErrorPath(manifest.task_id);
+		if (durable) createDurableDirectoryPath(dirname(path));
+		else mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+		atomicJson(path, {
+			version: 1,
+			task_id: manifest.task_id,
+			token: manifest.token,
+			errors,
+		}, durable);
+	}
+
+	readLaunchHandlesError(manifest: BootstrapManifest): string[] {
+		const candidates = [this.launchHandlesErrorPath(manifest.task_id)];
+		if (!manifest.session_dir_removed) {
+			candidates.push(join(manifest.session_dir, "launch-recovery-error.json"));
+		}
+		const collected: string[] = [];
+		for (const candidate of candidates) {
+			if (!pathEntryExists(candidate)) continue;
+			try {
+				const rec = readStartupJson<{
+					version?: unknown;
+					task_id?: unknown;
+					token?: unknown;
+					errors?: unknown;
+				}>(candidate, `launch handle recovery error (${manifest.task_id})`);
+				if (rec?.version !== 1 || rec.task_id !== manifest.task_id || rec.token !== manifest.token || !Array.isArray(rec.errors)) {
+					collected.push(`Invalid launch handle recovery error record for "${manifest.task_id}"`);
+					continue;
+				}
+				for (const item of rec.errors) {
+					if (typeof item === "string" && item.trim() && !collected.includes(item)) {
+						collected.push(item);
+					}
+				}
+			} catch (error) {
+				const msg = `Unreadable launch handle recovery error record: ${errorMessage(error)}`;
+				if (!collected.includes(msg)) collected.push(msg);
+			}
+		}
+		return collected;
+	}
+
 	removeLaunchHandlesRecovery(taskId: string): void {
 		rmSync(this.launchHandlesRecoveryPath(taskId), { force: true });
+		rmSync(this.launchHandlesErrorPath(taskId), { force: true });
 	}
 
 	private indexCleanupPolicyPath(taskId: string): string {

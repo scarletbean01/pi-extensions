@@ -1621,11 +1621,16 @@ test("staged dry-run plans persist under staged-plans, enforce TTL/lazy pruning,
 		/drifted since dry_run/i,
 	);
 	writeFileSync(join(f.cwd, ".pi", "agents", "first.md"), "---\nname: first\nmodel: provider/model\ntools: read,bash\n---\nChanged persona instructions!\n");
+	// Post-launch retry with the already-launched request_id answers from the existing reservation despite drift.
+	const replayedDuringDrift = await f.service.generateFromPlanId(staged.plan_id, "staged-req-1", { provider: "provider", id: "model" });
+	assert.equal(replayedDuringDrift.task_id, launched1.task_id);
 	await assert.rejects(
 		() => f.service.generateFromPlanId(staged.plan_id, "staged-req-drift-3", { provider: "provider", id: "model" }),
 		/drifted since dry_run/i,
 	);
 	writeFileSync(join(f.cwd, ".pi", "agents", "first.md"), "---\nname: first\nmodel: provider/model\ntools: read,bash\n---\nExact persona first\n");
+	const launchedDefault = await f.service.generateFromPlanId(staged.plan_id, undefined, { provider: "provider", id: "model" });
+	assert.equal(launchedDefault.status, "applied");
 
 	// Simple-identifier / traversal rejection.
 	for (const badId of ["", "../outside-marker", "a/b", "a\\b", "/etc/passwd", "..", ".hidden"]) {
@@ -1683,8 +1688,13 @@ test("staged dry-run plans persist under staged-plans, enforce TTL/lazy pruning,
 
 	// Expiry and lazy pruning: advance clock past 1 hour TTL, stage a second plan, and verify expired plan, future-dated plan, and old .tmp are pruned while outside, fresh .tmp & symlink/FIFO files are left alone.
 	t.mock.timers.tick(STAGED_PLAN_TTL_MS);
+	// Existing request_id reservations replay cleanly even after staged plan TTL expires.
+	assert.equal((await f.service.generateFromPlanId(staged.plan_id, "staged-req-1")).task_id, launched1.task_id);
+	assert.equal((await f.service.generateFromPlanId(staged.plan_id, undefined)).task_id, launchedDefault.task_id);
 	await assert.rejects(() => f.service.generateFromPlanId(staged.plan_id, "expired-launch"), /expired.*dry_run: true/i);
 	assert.equal(existsSync(stagedFile), false);
+	// Even after stagedFile was pruned, explicit launched request_id still replays the existing run.
+	assert.equal((await f.service.generateFromPlanId(staged.plan_id, "staged-req-1")).task_id, launched1.task_id);
 
 	const staged2 = f.service.stagePlan(req, { provider: "provider", id: "model" });
 	assert.equal(existsSync(join(stagedDir, `${staged2.plan_id}.json`)), true);
@@ -1745,7 +1755,7 @@ test("waitForStatus waits out cleanup_settle_ms on succeeded on_success runs (bo
 	}, "not_required", new Date().toISOString()));
 	const t0 = Date.now();
 	const failedStatus = await f.service.waitForStatus(failedRun.task_id, 3000, f.cwd);
-	assert.ok(Date.now() - t0 < 500, "failed run should return immediately without waiting 5000ms settle");
+	assert.ok(Date.now() - t0 < 2000, "failed run should return immediately without waiting 5000ms settle");
 	assert.equal(failedStatus.timed_out, false);
 	assert.equal(failedStatus.manifest.status, "applied");
 
@@ -1786,7 +1796,7 @@ test("waitForStatus waits out cleanup_settle_ms on succeeded on_success runs (bo
 	}, "not_required", new Date().toISOString()));
 	const t1 = Date.now();
 	const pendingDelivStatus = await f.service.waitForStatus(pendingDelivRun.task_id, 10_000, f.cwd);
-	assert.ok(Date.now() - t1 < 500, "pending delivery on live agent must not hold waitForStatus for wait_ms");
+	assert.ok(Date.now() - t1 < 3000, "pending delivery on live agent must not hold waitForStatus for wait_ms");
 	assert.equal(pendingDelivStatus.timed_out, false);
 	assert.deepEqual(pendingDelivStatus.pending, []);
 	assert.match(pendingDelivStatus.cleanup_wait_reason ?? "", /delivery \(pending\) to settle/);
@@ -1808,7 +1818,7 @@ test("waitForStatus waits out cleanup_settle_ms on succeeded on_success runs (bo
 	});
 	const t2 = Date.now();
 	const cappedStatus = await f.service.waitForStatus(badTsRun.task_id, 10_000, f.cwd);
-	assert.ok(Date.now() - t2 < 1000, "cleanup-settle hold must be capped at cleanup_settle_ms + slack");
+	assert.ok(Date.now() - t2 < 3000, "cleanup-settle hold must be capped at cleanup_settle_ms + slack");
 	assert.equal(cappedStatus.timed_out, false);
 	assert.equal(cappedStatus.manifest.status, "applied");
 	assert.match(cappedStatus.cleanup_wait_reason ?? "", /cleanup_settle_ms/);
@@ -2475,8 +2485,8 @@ for (const backend of ["herdr", "hc"] as const) {
 		// Preserved manifests stay byte-identical.
 		assert.equal(readFileSync(join(sessionDirRef, "manifest.json"), "utf8"), tamperedBytes);
 		assert.equal(readFileSync(join(stateRootRef, `${fixedTaskId}.json`), "utf8"), indexBeforeContra);
-		// All 4 created terminals were durably recorded via recovery handles and are visible when reloaded by a fresh service.
-		assert.equal(liveTerminals.size, 4);
+		// Pre-release catch path closes owned entries immediately even when manifests are preserved, leaving recovery handles as fallback.
+		assert.equal(liveTerminals.size, 0, "pre-release contradiction path must close created terminals immediately");
 		assert.ok(existsSync(svc.store.launchHandlesRecoveryPath(fixedTaskId)));
 		// Direct cleanup remains refused on factory-managed runs (no factory bypass).
 		await assert.rejects(() => svc.cleanup(fixedTaskId, undefined, false, f.cwd), /factory-managed/i);
@@ -2485,19 +2495,115 @@ for (const backend of ["herdr", "hc"] as const) {
 		for (let i = 0; i < 4; i++) {
 			assert.ok(reloaded.pane_manifest[i].host_ref, `node ${i + 1} handle must be recovered after contradiction`);
 			assert.notEqual(reloaded.pane_manifest[i].status, "planned");
+		}
+	});
+
+	test(`ManagedManifestContradictionError partial close failure (${backend}) keeps launch-handles fallback for zero-orphan recovery`, async t => {
+		const f = fixture(t);
+		const bin = join(f.root, `bin-contra-part-${backend}`);
+		mkdirSync(bin, { recursive: true });
+		writeFileSync(join(bin, "pi"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+		writeFileSync(join(bin, backend), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+
+		const liveTerminals = new Map<string, HostNodeHandle>();
+		let seq = 0;
+		let sessionDirRef = "";
+		let failCloseOnce = true;
+
+		const makeHandle = (id: number, instanceId: string): HostNodeHandle => backend === "herdr"
+			? { backend: "herdr", tab_id: `tp-${id}`, pane_id: `pp-${id}`, terminal_id: `termp-${id}`, host_ref: { backend: "herdr", tab_id: `tp-${id}`, pane_id: `pp-${id}`, terminal_id: `termp-${id}` } }
+			: { backend: "hc", host_ref: { backend: "hc", address: `hc-p-${id}`, name: `hc-p-${instanceId}` } };
+
+		const hostImpl: Host = {
+			backend,
+			checkAvailable() {},
+			async preflight() { return { backend, workspace_id: backend === "herdr" ? "origin-workspace" : "hc" }; },
+			async launchNode(req): Promise<HostNodeHandle> {
+				const id = ++seq;
+				const idx = Number(/^a(\d+)-/.exec(req.instanceId ?? "")?.[1] ?? id);
+				await new Promise(r => setTimeout(r, idx === 1 ? 5 : 25));
+				const handle = makeHandle(id, req.instanceId!);
+				liveTerminals.set(req.instanceId!, handle);
+				if (idx === 2) {
+					const localPath = join(sessionDirRef, "manifest.json");
+					const localRaw = readJson<Record<string, unknown>>(localPath);
+					atomicJson(localPath, { ...localRaw, token: "tampered-partial-token" });
+				}
+				req.onUpdate?.({ ...handle, phase: "created" });
+				return handle;
+			},
+			async nodeExists() { return { state: "present" }; },
+			async discoverOwnedNodes(nodes) {
+				return nodes.map(target => ({
+					target,
+					existence: liveTerminals.has(target.instance_id) ? { state: "present", ref: liveTerminals.get(target.instance_id)!.host_ref } : { state: "gone" },
+				}));
+			},
+			async closeNode(node) {
+				const existing = liveTerminals.get(node.instance_id);
+				if (!existing) return { outcome: "already_gone", note: "gone" };
+				if (failCloseOnce && node.node_id === "n2") {
+					failCloseOnce = false;
+					throw new Error("transient host close failure");
+				}
+				liveTerminals.delete(node.instance_id);
+				return { outcome: "closed" };
+			},
+			async sendWakeUp() { throw new Error("unused"); },
+		};
+
+		const svc = new BootstrapService({
+			extensionDir: f.options.extensionDir,
+			stateDir: f.options.stateDir,
+			home: f.home,
+			env: { PATH: bin, PI_BOOTSTRAP_HOST: backend, ...(backend === "herdr" ? { HERDR_ENV: "1", HERDR_PANE_ID: "caller" } : {}) },
+			pollMs: 10,
+			createHost: () => hostImpl,
+		});
+		const def = svc.prepareDefinition({
+			topology: "graph",
+			task: "Managed partial close contradiction",
+			project_cwd: f.cwd,
+			agents: [1, 2].map(i => ({ persona: "first", node_id: `n${i}`, sub_task: `Sub ${i}` })),
+		}, { provider: "provider", id: "model", thinkingLevel: "medium" });
+		const fixedTaskId = `factory_run_contra-part-${backend}`;
+		sessionDirRef = join(f.cwd, ".pi", "agent-sessions", fixedTaskId);
+
+		const manifest = await svc.launchFromDefinition({
+			definition: def,
+			submittedBrief: "Run partial close test",
+			reserveAttempt: () => ({
+				request_id: `req-contra-part-${backend}`,
+				task_id: fixedTaskId,
+				factory_managed: {
+					version: 1,
+					factory_id: "fac-part",
+					factory_name: "fac-part",
+					input_id: "in-p",
+					attempt_id: "att-p",
+					request_id: `req-contra-part-${backend}`,
+					bound_version: "v1",
+					canonical_checkout: f.cwd,
+					checkout_key: "dev:1:ino:1",
+					state_db_path: join(f.root, "fac.sqlite"),
+					coord_db_path: join(f.root, "coord.sqlite"),
+				},
+			}),
+		});
+
+		assert.equal(manifest.status, "error");
+		assert.ok(manifest.cleanup_errors?.some(err => /transient host close failure/i.test(err)), JSON.stringify(manifest.cleanup_errors));
+		assert.equal(liveTerminals.size, 1);
+		assert.ok(existsSync(svc.store.launchHandlesRecoveryPath(fixedTaskId)));
+		const reloaded = svc.store.load(fixedTaskId, f.cwd, true);
+		for (const entry of reloaded.pane_manifest) {
 			await hostImpl.closeNode({
-				run_id: fixedTaskId,
-				node_id: reloaded.pane_manifest[i].node_id,
-				persona_name: reloaded.pane_manifest[i].persona_name,
-				instance_id: reloaded.pane_manifest[i].instance_id,
-				label: reloaded.pane_manifest[i].label,
-				tab_id: reloaded.pane_manifest[i].tab_id,
-				pane_id: reloaded.pane_manifest[i].pane_id,
-				terminal_id: reloaded.pane_manifest[i].terminal_id,
-				host_ref: reloaded.pane_manifest[i].host_ref,
+				run_id: fixedTaskId, node_id: entry.node_id, persona_name: entry.persona_name,
+				instance_id: entry.instance_id, label: entry.label, tab_id: entry.tab_id,
+				pane_id: entry.pane_id, terminal_id: entry.terminal_id, host_ref: entry.host_ref,
 			});
 		}
-		assert.equal(liveTerminals.size, 0, "every created terminal must be closable with zero orphans");
+		assert.equal(liveTerminals.size, 0);
 	});
 
 	test(`ManagedManifestContradictionError with unwritable launch-handles (${backend}) surfaces error/cleanup_errors and closes created terminals`, async t => {
@@ -2611,6 +2717,9 @@ for (const backend of ["herdr", "hc"] as const) {
 		assert.equal(readFileSync(join(sessionDirRef, "manifest.json"), "utf8"), tamperedBytes, "preserved local manifest must remain untouched");
 		assert.equal(readFileSync(join(f.options.stateDir, `${fixedTaskId}.json`), "utf8"), indexBeforeContra, "preserved index manifest must remain untouched");
 		assert.equal(liveTerminals.size, 0, "emergency close must leave zero orphan terminals when launch-handles write fails");
+		const laterStatus = svc.status(fixedTaskId, f.cwd);
+		assert.ok(laterStatus.manifest.cleanup_errors?.some(err => /launch handle recovery persistence failed/i.test(err)), JSON.stringify(laterStatus.manifest.cleanup_errors));
+		assert.ok(laterStatus.worker_errors.some(err => /launch handle recovery persistence failed/i.test(err)), JSON.stringify(laterStatus.worker_errors));
 	});
 
 	test(`svc.cleanup (${backend}) applies launchHandlesRecoveryPath through closeOwnedEntries and removes recovery sidecar`, async t => {

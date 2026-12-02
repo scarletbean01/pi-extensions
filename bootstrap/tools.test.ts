@@ -3422,6 +3422,28 @@ test("bootstrap_status auto_report defaults and factory-managed refusals", async
 	assert.equal(optOutRes.details.auto_report, undefined);
 	assert.equal(existsSync(join(optOutCfg.session_dir, "report.json")), false);
 
+	// Corrupt or symlinked report.json must not fail blocking bootstrap_status; returns status plus report_error.
+	const badReportRun = await f.call("bootstrap_generate", {
+		topology: "team", task: "Corrupt report.json test", project_cwd: f.cwd, request_id: "auto-rep-corrupt",
+		agents: [{ node_id: "only", persona: "reviewer", sub_task: "Review" }],
+	});
+	const badReportId = badReportRun.details.task_id as string;
+	const badReportCfg = configs.get(badReportId)!;
+	atomicJson(resultPath(badReportCfg.session_dir, badReportCfg.instance_id), completionRecord(badReportCfg, {
+		node_id: "only", agent_name: "reviewer", status: "success", summary: "Worker done", detail: "",
+	}, "not_required", new Date().toISOString()));
+	writeFileSync(join(badReportCfg.session_dir, "report.json"), "{corrupt-json");
+	const corruptStatus = await f.call("bootstrap_status", { task_id: badReportId, wait_ms: 1000 });
+	assert.equal(corruptStatus.isError, undefined, text(corruptStatus));
+	assert.equal(corruptStatus.details.outcome.state, "succeeded");
+	assert.equal(corruptStatus.details.auto_report, false);
+	assert.ok(typeof corruptStatus.details.report_error === "string" && corruptStatus.details.report_error.length > 0);
+	assert.match(text(corruptStatus), /auto-report error/i);
+
+	// auto_report schema description mentions preserving an existing report.
+	const autoReportDesc = f.tools.get("bootstrap_status").parameters.properties.auto_report.description as string;
+	assert.match(autoReportDesc, /preserv/i);
+
 	// needs_attention run does not auto-write report.json even with wait_ms > 0.
 	const attnRun = await f.call("bootstrap_generate", {
 		topology: "team", task: "Attention run", project_cwd: f.cwd, request_id: "auto-rep-attn",

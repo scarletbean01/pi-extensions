@@ -889,6 +889,20 @@ test("later clarification cannot replace approval; incompatible guidance can be 
 	assert.equal(observation.admissions, null);
 });
 
+test("direction_conflict with omitted detail has no leading blank lines", async t => {
+	const f = await fixture(t, reviewNodes());
+	const review = await admittedReviewer(t, f);
+	const res = await review.complete({
+		status: "failure",
+		summary: "Guidance conflict",
+		direction_conflict: "Conflicts with write_paths",
+	});
+	assert.equal(res.isError, undefined, res.content[0].text);
+	const st = f.service.status(f.run.task_id, f.cwd);
+	const saved = st.results.find(item => item.summary === "Guidance conflict");
+	assert.equal(saved?.detail, "Human direction conflict: Conflicts with write_paths");
+});
+
 test("only published approval mappings on decision nodes are eligible", async t => {
 	await assert.rejects(() => fixture(t, agents({ choices: [APPROVAL] }), false), /build.*only.*decision node/);
 	for (const [intervention, message] of [

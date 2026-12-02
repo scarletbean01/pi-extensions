@@ -434,6 +434,7 @@ export function formatAuthoritativeBriefWithMeta(
 	return { text: lines.join("\n") + "\n", anyTruncated, readInputActive };
 }
 
+/** Test-only convenience wrapper returning only `formatAuthoritativeBriefWithMeta(...).text`. */
 export function formatAuthoritativeBrief(
 	config: WorkerConfig,
 	taskInput?: TaskInputRecord,

@@ -1272,3 +1272,73 @@ test("bootstrap_complete accepts omitted detail, normalizes it to empty string, 
 	assert.equal(paneWakeCalls, 1);
 	assert.equal(fbRes.details.transport, "pane_fallback");
 });
+
+test("worker falls through to sendViaUnixComs without ctx.tools when executeTool reports unknown/inactive tool, trims direction_conflict without detail, and notes saved result kept on retry", async t => {
+	const root = mkdtempSync(join(tmpdir(), "bootstrap-worker-compat-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const destSock = join(root, "dest.sock");
+	const received: any[] = [];
+	const server = createServer(sock => {
+		let buf = "";
+		sock.on("data", chunk => {
+			buf += chunk.toString("utf8");
+			const nl = buf.indexOf("\n");
+			if (nl >= 0) {
+				const env = JSON.parse(buf.slice(0, nl));
+				received.push(env);
+				sock.end(JSON.stringify({ type: "ack", msg_id: env.msg_id }) + "\n");
+			}
+		});
+	});
+	await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(destSock, () => resolve()); });
+	t.after(() => server.close());
+
+	const cfg: WorkerConfig = {
+		version: 2, task_id: "compat-1", token: "tok", session_dir: root, project_cwd: root,
+		coms_dir: join(root, "coms"), coms_project: "boot-compat-1", instance_id: "a1-first", node_id: "first",
+		persona_name: "first", attempt_id: "a1-first.1", persona: "P", tools: ["read"], sub_task: "Work",
+		topology: "chain", collaboration_mode: "independent", successor: "a2-second", handoff_protocol: 1,
+		startup_message: "bootstrap-start:tok:a1-first", ready_timeout_ms: 1000,
+	};
+	const cfgPath = join(root, "a1-first.config.json");
+	atomicJson(cfgPath, cfg);
+	mkdirSync(join(cfg.coms_dir, "projects", cfg.coms_project, "agents"), { recursive: true });
+	atomicJson(join(cfg.coms_dir, "projects", cfg.coms_project, "agents", "a1-first.json"), {
+		pid: process.pid, name: "a1-first", session_id: "own-sess", endpoint: "/fake/sock", model: "model",
+	});
+	atomicJson(join(root, "release.json"), { task_id: cfg.task_id, token: cfg.token });
+	atomicJson(taskInputPath(root, "a2-second"), buildTaskInputRecord({
+		identity: { run_id: cfg.task_id, node_id: "second", persona_name: "second", attempt_id: "a2-second.1", instance_id: "a2-second" },
+		brief: { task: "Work" }, assignment: { sub_task: "Next" },
+		roster: [{ instance_id: "a1-first", node_id: "first", persona_name: "first", sub_task: "Work" }, { instance_id: "a2-second", node_id: "second", persona_name: "second", sub_task: "Next" }],
+	}));
+	atomicJson(readyPath(root, "a2-second"), {
+		task_id: cfg.task_id, token: cfg.token, instance_id: "a2-second",
+		session_id: "sess-second", endpoint: destSock,
+	});
+	const hooks = new Map<string, Function>();
+	const tools = new Map<string, any>();
+	const legacyCtx = {
+		model: { provider: "provider", id: "model" },
+		ui: { notify: () => {} }, shutdown: () => {}, abort: () => {},
+		// No ctx.tools property (older Pi), and executeTool rejects inactive coms_send.
+		executeTool: async () => ({ isError: true, content: [{ type: "text", text: "Unknown tool: coms_send" }] }),
+	};
+	registerWorker({
+		registerFlag: () => {}, getFlag: (name: string) => name === "bootstrap-worker-config" ? cfgPath : undefined,
+		registerCommand: () => {},
+		on: (name: string, fn: Function) => hooks.set(name, (event: unknown, ctx = legacyCtx) => fn(event, ctx)),
+		registerTool: (tool: any) => tools.set(tool.name, tool),
+		getActiveTools: () => ["read", "coms_send"],
+		getAllTools: () => [{ name: "read" }, { name: "coms_send" }, { name: "bootstrap_complete" }, { name: "bootstrap_read_input" }, { name: "bootstrap_verify" }],
+		setActiveTools: () => {},
+	} as any);
+	const completeDesc = tools.get("bootstrap_complete").description as string;
+	assert.match(completeDesc, /saved result is kept/i);
+
+	await hooks.get("session_start")!({}, legacyCtx);
+	await hooks.get("before_agent_start")!({ systemPrompt: "BASE" }, legacyCtx);
+	const res = await tools.get("bootstrap_complete").execute("id", { status: "success", summary: "Compat handoff" }, undefined, undefined, legacyCtx);
+	assert.equal(res.isError, undefined, res.content?.[0]?.text);
+	assert.equal(received.length, 1);
+});

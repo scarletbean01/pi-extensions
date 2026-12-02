@@ -15,7 +15,7 @@ import { spawnSync } from "node:child_process";
 import { accessSync, closeSync, constants, readdirSync, readFileSync, existsSync, fsyncSync, mkdirSync, openSync, lstatSync, realpathSync, statSync } from "node:fs";
 import { basename, delimiter, extname, isAbsolute, join, normalize, resolve, sep } from "node:path";
 import { homedir } from "node:os";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Types
@@ -49,6 +49,8 @@ export interface AgentDef {
 	inherit_mcp?: boolean;
 	/** Validation errors deferred until planning so `scanAgents` does not silently hide malformed personas. */
 	frontmatterErrors?: Record<string, string>;
+	/** SHA-256 digest of the raw persona file content captured when loaded. */
+	contentSha256?: string;
 	/** NEW: optional hex color string for coms identity. */
 	color?: string;
 }
@@ -120,7 +122,7 @@ export function parseAgentFile(filePath: string): AgentDef | null {
 		const inheritExtensions = parseBooleanField("inherit_extensions");
 		const inheritMcp = parseBooleanField("inherit_mcp");
 
-		return {
+		const agentDef: AgentDef = {
 			name: frontmatter.name || basename(filePath, ".md"),
 			description: frontmatter.description || "",
 			tools: frontmatter.tools || "",
@@ -139,6 +141,12 @@ export function parseAgentFile(filePath: string): AgentDef | null {
 			...(inheritMcp !== undefined ? { inherit_mcp: inheritMcp } : {}),
 			...(Object.keys(frontmatterErrors).length > 0 ? { frontmatterErrors } : {}),
 		};
+		// Non-enumerable so existing AgentDef deepEqual checks keep matching while stagedPrereqDigest hashes loaded bytes without re-reading disk.
+		Object.defineProperty(agentDef, "contentSha256", {
+			value: createHash("sha256").update(raw, "utf8").digest("hex"),
+			enumerable: false,
+		});
+		return agentDef;
 	} catch {
 		return null;
 	}
