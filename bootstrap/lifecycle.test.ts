@@ -1677,6 +1677,8 @@ test("isolation policy validation rejects malformed bootstrap.json, FIFOs, symli
 	rmSync(globalConfig, { force: true });
 
 	// Symlinked bootstrap.json and symlinked parent dirs pointing to regular files are read safely;
+	// dangling bootstrap.json symlinks fail closed (never silently fall back to {}),
+	// genuinely absent bootstrap.json stays "no config",
 	// FIFOs (including symlinks to FIFOs) and directories are still refused without blocking,
 	// while readStartupJson itself keeps rejecting symlinks for startup/run-discovery records.
 	const target = join(f.root, "real-bootstrap.json");
@@ -1685,6 +1687,18 @@ test("isolation policy validation rejects malformed bootstrap.json, FIFOs, symli
 	assert.equal(f.service.plan(f.request).agents[0].inherit_extensions, true);
 	assert.throws(() => readStartupJson(projectConfig, "startup record"), /symlink/i);
 	rmSync(projectConfig, { force: true });
+
+	// Genuinely absent bootstrap.json (ENOENT on path itself, no symlink) falls back to defaults.
+	assert.equal(f.service.plan(f.request).agents[0].inherit_extensions, false);
+	assert.equal(f.service.plan(f.request).agents[0].inherit_mcp, false);
+
+	// Dangling project or global bootstrap.json symlink must fail closed rather than silently falling back to {}.
+	symlinkSync(join(f.root, "missing-bootstrap-target.json"), projectConfig);
+	assert.throws(() => f.service.plan(f.request), /configuration file could not be read|unresolvable symlink/i);
+	rmSync(projectConfig, { force: true });
+	symlinkSync(join(f.root, "missing-global-target.json"), globalConfig);
+	assert.throws(() => f.service.plan(f.request), /configuration file could not be read|unresolvable symlink/i);
+	rmSync(globalConfig, { force: true });
 
 	const fifoTarget = join(f.root, "config.fifo");
 	execFileSync("mkfifo", [fifoTarget], { timeout: 5_000 });
@@ -2027,9 +2041,10 @@ for (const backend of ["herdr", "hc"] as const) {
 	});
 }
 
-test("buildAgentPiArgs and launchers include builtin:mcp, declared builtins, and herdr-agent-state.ts on herdr only", async t => {
+test("buildAgentPiArgs and launchers include builtin:mcp + companion builtins, and gate project herdr-agent-state.ts on project trust", async t => {
 	const f = fixture(t);
-	const agentExtDir = join(f.home, ".pi", "agent", "extensions");
+	const agentDir = join(f.home, ".pi", "agent");
+	const agentExtDir = join(agentDir, "extensions");
 	mkdirSync(agentExtDir, { recursive: true });
 	const globalHerdrState = join(agentExtDir, "herdr-agent-state.ts");
 	writeFileSync(globalHerdrState, "// global herdr state\n");
@@ -2037,7 +2052,7 @@ test("buildAgentPiArgs and launchers include builtin:mcp, declared builtins, and
 	writeFileSync(join(f.cwd, ".pi", "agents", "first.md"), "---\nname: first\nmodel: llama.cpp/qwen\ntools: read, codemode, tool_search\ninherit_extensions: false\ninherit_mcp: true\n---\nFirst.\n");
 	writeFileSync(join(f.cwd, ".pi", "agents", "second.md"), "---\nname: second\nmodel: provider/model\ninherit_extensions: true\ninherit_mcp: true\n---\nSecond.\n");
 
-	// Herdr backend: isolated node gets builtin:mcp, builtin:llama.cpp, builtin:codemode, builtin:tool-search, and herdr-agent-state.ts.
+	// Herdr backend: isolated node gets builtin:mcp, builtin:llama.cpp, builtin:codemode, builtin:tool-search (deduplicated), and herdr-agent-state.ts.
 	const herdrRun = await f.service.generate(f.request);
 	assert.equal(herdrRun.status, "applied", herdrRun.error);
 	const h1 = readFileSync(join(herdrRun.session_dir, "a1-first.sh"), "utf8");
@@ -2046,22 +2061,63 @@ test("buildAgentPiArgs and launchers include builtin:mcp, declared builtins, and
 	assert.equal(h1.includes("'--no-mcp'"), false);
 	for (const builtin of ["'builtin:mcp'", "'builtin:llama.cpp'", "'builtin:codemode'", "'builtin:tool-search'"]) {
 		assert.ok(h1.includes(`'-e' ${builtin}`), `missing -e ${builtin} in ${h1}`);
+		assert.equal(h1.split(`'-e' ${builtin}`).length - 1, 1, `duplicate -e ${builtin} in ${h1}`);
 	}
 	assert.ok(h1.includes(`'-e' ${shellQuote(realpathSync(globalHerdrState))}`), `missing herdr-agent-state.ts in ${h1}`);
 	assert.equal(h2.includes("'builtin:"), false, "inherit_extensions: true must not inject builtin:* -e flags");
 	assert.equal(h2.includes("herdr-agent-state.ts"), false, "inherit_extensions: true must not duplicate herdr-agent-state.ts");
 
-	// Project .pi/extensions/herdr-agent-state.ts takes precedence over global when both exist.
+	// inherit_mcp: true alone (without codemode/tool_search in tools:) still gets builtin:codemode and builtin:tool-search;
+	// inherit_mcp: false keeps all three MCP built-ins out.
+	writeFileSync(join(f.cwd, ".pi", "agents", "first.md"), "---\nname: first\nmodel: provider/model\ntools: read\ninherit_extensions: false\ninherit_mcp: true\n---\nFirst.\n");
+	writeFileSync(join(f.cwd, ".pi", "agents", "second.md"), "---\nname: second\nmodel: provider/model\ntools: read\ninherit_extensions: false\ninherit_mcp: false\n---\nSecond.\n");
+	const mcpCompanionsRun = await f.service.generate(f.request);
+	assert.equal(mcpCompanionsRun.status, "applied", mcpCompanionsRun.error);
+	const mc1 = readFileSync(join(mcpCompanionsRun.session_dir, "a1-first.sh"), "utf8");
+	const mc2 = readFileSync(join(mcpCompanionsRun.session_dir, "a2-second.sh"), "utf8");
+	for (const builtin of ["'builtin:mcp'", "'builtin:codemode'", "'builtin:tool-search'"]) {
+		assert.ok(mc1.includes(`'-e' ${builtin}`), `inherit_mcp alone must inject -e ${builtin} in ${mc1}`);
+		assert.equal(mc2.includes(builtin), false, `inherit_mcp: false must not inject ${builtin} in ${mc2}`);
+	}
+
+	// Global <agentDir>/extensions/herdr-agent-state.ts is preferred over project .pi/extensions/herdr-agent-state.ts even when project is trusted.
 	const projExtDir = join(f.cwd, ".pi", "extensions");
 	mkdirSync(projExtDir, { recursive: true });
 	const projHerdrState = join(projExtDir, "herdr-agent-state.ts");
 	writeFileSync(projHerdrState, "// project herdr state\n");
-	const herdrProjRun = await f.service.generate(f.request);
-	const hp1 = readFileSync(join(herdrProjRun.session_dir, "a1-first.sh"), "utf8");
-	assert.ok(hp1.includes(`'-e' ${shellQuote(realpathSync(projHerdrState))}`));
-	assert.equal(hp1.includes(realpathSync(globalHerdrState)), false);
+	writeFileSync(join(agentDir, "trust.json"), JSON.stringify({ [realpathSync(f.cwd)]: true }));
+	const herdrBothRun = await f.service.generate(f.request);
+	const hb1 = readFileSync(join(herdrBothRun.session_dir, "a1-first.sh"), "utf8");
+	assert.ok(hb1.includes(`'-e' ${shellQuote(realpathSync(globalHerdrState))}`));
+	assert.equal(hb1.includes(realpathSync(projHerdrState)), false);
 
-	// hc backend: never injects herdr-agent-state.ts, still injects builtin:mcp / declared builtins when isolated.
+	// Without global copy: untrusted project herdr-agent-state.ts is skipped; trusted project copy is loaded.
+	rmSync(globalHerdrState);
+	rmSync(join(agentDir, "trust.json"));
+	const herdrUntrustedRun = await f.service.generate(f.request);
+	const hu1 = readFileSync(join(herdrUntrustedRun.session_dir, "a1-first.sh"), "utf8");
+	assert.equal(hu1.includes("herdr-agent-state.ts"), false, "untrusted project herdr-agent-state.ts must be skipped");
+
+	writeFileSync(join(agentDir, "trust.json"), JSON.stringify({ [realpathSync(f.cwd)]: false }));
+	const herdrDeniedRun = await f.service.generate(f.request);
+	const hd1 = readFileSync(join(herdrDeniedRun.session_dir, "a1-first.sh"), "utf8");
+	assert.equal(hd1.includes("herdr-agent-state.ts"), false, "explicitly denied project herdr-agent-state.ts must be skipped");
+
+	writeFileSync(join(agentDir, "trust.json"), JSON.stringify({ [realpathSync(f.cwd)]: true }));
+	const herdrTrustedRun = await f.service.generate(f.request);
+	const ht1 = readFileSync(join(herdrTrustedRun.session_dir, "a1-first.sh"), "utf8");
+	assert.ok(ht1.includes(`'-e' ${shellQuote(realpathSync(projHerdrState))}`), "trusted project herdr-agent-state.ts must load when global copy is absent");
+
+	rmSync(join(agentDir, "trust.json"));
+	writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ defaultProjectTrust: "always" }));
+	const herdrDefaultAlwaysRun = await f.service.generate(f.request);
+	const ha1 = readFileSync(join(herdrDefaultAlwaysRun.session_dir, "a1-first.sh"), "utf8");
+	assert.ok(ha1.includes(`'-e' ${shellQuote(realpathSync(projHerdrState))}`), "defaultProjectTrust: always trusts project herdr-agent-state.ts");
+
+	// Restore global copy for hc check below.
+	writeFileSync(globalHerdrState, "// global herdr state\n");
+
+	// hc backend: never injects herdr-agent-state.ts, still injects builtin:mcp / companion builtins when isolated.
 	const hcBin = join(f.root, "bin-hc-ext");
 	mkdirSync(hcBin, { recursive: true });
 	writeFileSync(join(hcBin, "pi"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
@@ -2098,6 +2154,8 @@ test("buildAgentPiArgs and launchers include builtin:mcp, declared builtins, and
 	assert.equal(hcRun.status, "applied", hcRun.error);
 	const hc1 = readFileSync(join(hcRun.session_dir, "a1-first.sh"), "utf8");
 	assert.ok(hc1.includes("'-e' 'builtin:mcp'"));
+	assert.ok(hc1.includes("'-e' 'builtin:codemode'"));
+	assert.ok(hc1.includes("'-e' 'builtin:tool-search'"));
 	assert.equal(hc1.includes("herdr-agent-state.ts"), false, "hc backend must never add herdr-agent-state.ts");
 });
 
@@ -2255,6 +2313,8 @@ for (const backend of ["herdr", "hc"] as const) {
 		// All 4 created terminals were durably recorded via recovery handles and are visible when reloaded by a fresh service.
 		assert.equal(liveTerminals.size, 4);
 		assert.ok(existsSync(svc.store.launchHandlesRecoveryPath(fixedTaskId)));
+		// Direct cleanup remains refused on factory-managed runs (no factory bypass).
+		await assert.rejects(() => svc.cleanup(fixedTaskId, undefined, false, f.cwd), /factory-managed/i);
 		const freshSvc = new BootstrapService({ ...svc.options, createHost: () => hostImpl });
 		const reloaded = freshSvc.store.load(fixedTaskId, f.cwd, true);
 		for (let i = 0; i < 4; i++) {
@@ -2273,6 +2333,199 @@ for (const backend of ["herdr", "hc"] as const) {
 			});
 		}
 		assert.equal(liveTerminals.size, 0, "every created terminal must be closable with zero orphans");
+	});
+
+	test(`ManagedManifestContradictionError with unwritable launch-handles (${backend}) surfaces error/cleanup_errors and closes created terminals`, async t => {
+		const f = fixture(t);
+		const bin = join(f.root, `bin-contra-ro-${backend}`);
+		mkdirSync(bin, { recursive: true });
+		writeFileSync(join(bin, "pi"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+		writeFileSync(join(bin, backend), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+
+		const liveTerminals = new Map<string, HostNodeHandle>();
+		let seq = 0;
+		let sessionDirRef = "";
+		let tamperedBytes = "";
+		let indexBeforeContra = "";
+
+		const makeHandle = (id: number, instanceId: string): HostNodeHandle => backend === "herdr"
+			? { backend: "herdr", tab_id: `tr-${id}`, pane_id: `pr-${id}`, terminal_id: `termr-${id}`, host_ref: { backend: "herdr", tab_id: `tr-${id}`, pane_id: `pr-${id}`, terminal_id: `termr-${id}` } }
+			: { backend: "hc", host_ref: { backend: "hc", address: `hc-ro-${id}`, name: `hc-ro-${instanceId}` } };
+
+		const hostImpl: Host = {
+			backend,
+			checkAvailable() {},
+			async preflight() { return { backend, workspace_id: backend === "herdr" ? "origin-workspace" : "hc" }; },
+			async launchNode(req): Promise<HostNodeHandle> {
+				const id = ++seq;
+				const idx = Number(/^a(\d+)-/.exec(req.instanceId ?? "")?.[1] ?? id);
+				await new Promise(r => setTimeout(r, idx === 1 ? 5 : idx === 2 ? 25 : 65));
+				const handle = makeHandle(id, req.instanceId!);
+				liveTerminals.set(req.instanceId!, handle);
+				if (idx === 2) {
+					indexBeforeContra = readFileSync(join(f.options.stateDir, `${req.runId}.json`), "utf8");
+					const localPath = join(sessionDirRef, "manifest.json");
+					const localRaw = readJson<Record<string, unknown>>(localPath);
+					atomicJson(localPath, { ...localRaw, token: "tampered-ro-token" });
+					tamperedBytes = readFileSync(localPath, "utf8");
+				}
+				req.onUpdate?.({ ...handle, phase: "created" });
+				return handle;
+			},
+			async nodeExists() { return { state: "present" }; },
+			async discoverOwnedNodes(nodes) {
+				return nodes.map(target => ({
+					target,
+					existence: liveTerminals.has(target.instance_id) ? { state: "present", ref: liveTerminals.get(target.instance_id)!.host_ref } : { state: "gone" },
+				}));
+			},
+			async closeNode(node) {
+				const existing = liveTerminals.get(node.instance_id);
+				if (!existing) return { outcome: "already_gone", note: "gone" };
+				assert.deepEqual(node.host_ref, existing.host_ref, "emergency closeNode must receive handle");
+				liveTerminals.delete(node.instance_id);
+				return { outcome: "closed" };
+			},
+			async sendWakeUp() { throw new Error("unused"); },
+		};
+
+		const svc = new BootstrapService({
+			extensionDir: f.options.extensionDir,
+			stateDir: f.options.stateDir,
+			home: f.home,
+			env: { PATH: bin, PI_BOOTSTRAP_HOST: backend, ...(backend === "herdr" ? { HERDR_ENV: "1", HERDR_PANE_ID: "caller" } : {}) },
+			pollMs: 10,
+			createHost: () => hostImpl,
+		});
+		const fixedTaskId = `factory_run_contra-ro-${backend}`;
+		sessionDirRef = join(f.cwd, ".pi", "agent-sessions", fixedTaskId);
+		const launchHandlesDir = dirname(svc.store.launchHandlesRecoveryPath(fixedTaskId));
+		mkdirSync(launchHandlesDir, { recursive: true });
+		chmodSync(launchHandlesDir, 0o500);
+		t.after(() => { try { chmodSync(launchHandlesDir, 0o700); } catch { /* ignore */ } });
+		// Also test deterministic error propagation if running as uid 0 where chmod 0500 may not block writes.
+		const origSaveRecovery = svc.store.saveLaunchHandlesRecovery.bind(svc.store);
+		svc.store.saveLaunchHandlesRecovery = (m, d) => {
+			origSaveRecovery(m, d);
+			throw new Error("EACCES: injected launch-handles write failure");
+		};
+
+		const def = svc.prepareDefinition({
+			topology: "graph",
+			task: "Managed contradiction read-only recovery test",
+			project_cwd: f.cwd,
+			agents: [1, 2, 3, 4].map(i => ({ persona: "first", node_id: `n${i}`, sub_task: `Sub ${i}` })),
+		}, { provider: "provider", id: "model", thinkingLevel: "medium" });
+
+		const manifest = await svc.launchFromDefinition({
+			definition: def,
+			submittedBrief: "Run read-only recovery test",
+			reserveAttempt: () => ({
+				request_id: `req-contra-ro-${backend}`,
+				task_id: fixedTaskId,
+				factory_managed: {
+					version: 1,
+					factory_id: "fac-contra-ro",
+					factory_name: "fac-contra-ro",
+					input_id: "in-ro",
+					attempt_id: "att-ro",
+					request_id: `req-contra-ro-${backend}`,
+					bound_version: "v1",
+					canonical_checkout: f.cwd,
+					checkout_key: "dev:1:ino:1",
+					state_db_path: join(f.root, "fac.sqlite"),
+					coord_db_path: join(f.root, "coord.sqlite"),
+				},
+			}),
+		});
+
+		assert.equal(manifest.status, "error");
+		assert.match(manifest.error ?? "", /token mismatch/i);
+		assert.match(manifest.error ?? "", /launch handle recovery persistence failed/i);
+		assert.ok(manifest.cleanup_errors?.some(err => /launch handle recovery persistence failed/i.test(err)), JSON.stringify(manifest.cleanup_errors));
+		assert.equal(readFileSync(join(sessionDirRef, "manifest.json"), "utf8"), tamperedBytes, "preserved local manifest must remain untouched");
+		assert.equal(readFileSync(join(f.options.stateDir, `${fixedTaskId}.json`), "utf8"), indexBeforeContra, "preserved index manifest must remain untouched");
+		assert.equal(liveTerminals.size, 0, "emergency close must leave zero orphan terminals when launch-handles write fails");
+	});
+
+	test(`svc.cleanup (${backend}) applies launchHandlesRecoveryPath through closeOwnedEntries and removes recovery sidecar`, async t => {
+		const f = fixture(t);
+		const bin = join(f.root, `bin-rec-clean-${backend}`);
+		mkdirSync(bin, { recursive: true });
+		writeFileSync(join(bin, "pi"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+		writeFileSync(join(bin, backend), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+
+		const liveTerminals = new Map<string, HostNodeHandle>();
+		let seq = 0;
+		const makeHandle = (id: number, instanceId: string): HostNodeHandle => backend === "herdr"
+			? { backend: "herdr", tab_id: `tc-${id}`, pane_id: `pc-${id}`, terminal_id: `termc-${id}`, host_ref: { backend: "herdr", tab_id: `tc-${id}`, pane_id: `pc-${id}`, terminal_id: `termc-${id}` } }
+			: { backend: "hc", host_ref: { backend: "hc", address: `hc-c-${id}`, name: `hc-c-${instanceId}` } };
+
+		const hostImpl: Host = {
+			backend,
+			checkAvailable() {},
+			async preflight() { return { backend, workspace_id: backend === "herdr" ? "origin-workspace" : "hc" }; },
+			async launchNode(req): Promise<HostNodeHandle> {
+				const id = ++seq;
+				const handle = makeHandle(id, req.instanceId!);
+				liveTerminals.set(req.instanceId!, handle);
+				req.onUpdate?.({ ...handle, phase: "created" });
+				return handle;
+			},
+			async nodeExists() { return { state: "present" }; },
+			async discoverOwnedNodes(nodes) {
+				return nodes.map(target => ({
+					target,
+					existence: liveTerminals.has(target.instance_id) ? { state: "present", ref: liveTerminals.get(target.instance_id)!.host_ref } : { state: "gone" },
+				}));
+			},
+			async closeNode(node) {
+				const existing = liveTerminals.get(node.instance_id);
+				if (!existing) return { outcome: "already_gone", note: "gone" };
+				assert.deepEqual(node.host_ref, existing.host_ref, "closeOwnedEntries must receive recovered host_ref");
+				liveTerminals.delete(node.instance_id);
+				return { outcome: "closed" };
+			},
+			async sendWakeUp() { throw new Error("unused"); },
+		};
+
+		const svc = new BootstrapService({
+			extensionDir: f.options.extensionDir,
+			stateDir: f.options.stateDir,
+			home: f.home,
+			env: { PATH: bin, PI_BOOTSTRAP_HOST: backend, ...(backend === "herdr" ? { HERDR_ENV: "1", HERDR_PANE_ID: "caller" } : {}) },
+			pollMs: 10,
+			createHost: () => hostImpl,
+		});
+		const run = await svc.generate({
+			topology: "graph",
+			task: "Standalone recovery sidecar cleanup",
+			project_cwd: f.cwd,
+			ready_timeout_ms: 100,
+			agents: [1, 2].map(i => ({ persona: "first", node_id: `n${i}`, sub_task: `Sub ${i}` })),
+		}, { provider: "provider", id: "model" });
+		assert.equal(run.status, "error");
+		assert.equal(liveTerminals.size, 2);
+
+		// Simulate pre-handle manifest state paired with handles persisted only in launch-handles/<task>.json.
+		const persisted = svc.store.load(run.task_id, f.cwd, true);
+		svc.store.saveLaunchHandlesRecovery(persisted, true);
+		for (const entry of persisted.pane_manifest) {
+			delete entry.tab_id;
+			delete entry.pane_id;
+			delete entry.terminal_id;
+			delete entry.host_ref;
+			entry.status = "creating";
+		}
+		svc.store.save(persisted, true);
+		const recoveryFile = svc.store.launchHandlesRecoveryPath(run.task_id);
+		assert.ok(existsSync(recoveryFile));
+
+		const freshSvc = new BootstrapService({ ...svc.options, createHost: () => hostImpl });
+		const cleaned = await freshSvc.cleanup(run.task_id, undefined, false, f.cwd);
+		assert.equal(cleaned.status, "cleaned");
+		assert.equal(liveTerminals.size, 0, "cleanup via closeOwnedEntries must close all terminals recovered from launchHandlesRecoveryPath");
+		assert.equal(existsSync(recoveryFile), false, "cleanup must remove launchHandlesRecoveryPath once cleaned");
 	});
 }
 

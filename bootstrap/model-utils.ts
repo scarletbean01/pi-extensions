@@ -1,5 +1,7 @@
 // Shared per-agent model resolution utilities for bootstrap launches.
 
+import { existsSync, realpathSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { isRecord, readConfigJson, STARTUP_EVIDENCE_MAX_BYTES } from "./session-store.ts";
 
 export interface ResolvedModel {
@@ -34,6 +36,53 @@ export function readBootstrapConfig(path: string): Record<string, unknown> {
 	}
 	if (!isRecord(config)) throw invalid("must contain a JSON object");
 	return config;
+}
+
+/** Look up the closest explicit boolean trust decision for `targetPath` or an ancestor in `trustMap`. */
+export function closestTrustDecision(trustMap: Record<string, unknown>, targetPath: string): boolean | undefined {
+	let current = resolve(targetPath);
+	for (;;) {
+		if (Object.prototype.hasOwnProperty.call(trustMap, current)) {
+			const val = trustMap[current];
+			if (typeof val !== "boolean") throw new Error(`Invalid trust decision for ${current} in trust.json`);
+			return val;
+		}
+		const parent = dirname(current);
+		if (parent === current) return undefined;
+		current = parent;
+	}
+}
+
+/**
+ * Determine whether `projectCwd` is trusted according to Pi's stored trust decision
+ * (`<agentDir>/trust.json`) and fallback `defaultProjectTrust` (`<agentDir>/settings.json`).
+ * Fails closed (`false`) when unreadable, malformed, `"never"`, `"ask"`, or undecided.
+ */
+export function isProjectTrustedInStore(projectCwd: string, agentDir: string): boolean {
+	try {
+		const trustPath = join(agentDir, "trust.json");
+		let trustMap: Record<string, unknown> = {};
+		if (existsSync(trustPath)) {
+			const raw = readConfigJson<unknown>(trustPath, "trust store", STARTUP_EVIDENCE_MAX_BYTES);
+			if (!isRecord(raw)) return false;
+			trustMap = raw;
+		}
+		let canonicalCwd: string;
+		try { canonicalCwd = realpathSync(projectCwd); } catch { canonicalCwd = resolve(projectCwd); }
+		const resolvedCwd = resolve(projectCwd);
+		const canonicalDecision = closestTrustDecision(trustMap, canonicalCwd);
+		const resolvedDecision = resolvedCwd !== canonicalCwd ? closestTrustDecision(trustMap, resolvedCwd) : undefined;
+		if (canonicalDecision === false || resolvedDecision === false) return false;
+		if (typeof canonicalDecision === "boolean") return canonicalDecision;
+		if (typeof resolvedDecision === "boolean") return resolvedDecision;
+
+		const settingsPath = join(agentDir, "settings.json");
+		if (!existsSync(settingsPath)) return false;
+		const settings = readConfigJson<unknown>(settingsPath, "Pi settings", STARTUP_EVIDENCE_MAX_BYTES);
+		return isRecord(settings) && settings.defaultProjectTrust === "always";
+	} catch {
+		return false;
+	}
 }
 
 /** Validate the optional `isolation` object in `bootstrap.json` fail-closed. */

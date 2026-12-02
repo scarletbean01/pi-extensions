@@ -8,7 +8,7 @@ import { homedir } from "node:os";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { constants as bufferConstants } from "node:buffer";
 import { ensureSessionDir, generateTaskId, piAgentDir, resolveExtensionPaths, resolveNodeBinary, scanAgents } from "./bootstrap-utils.ts";
-import { isThinkingLevel, modelMatches, readBootstrapConfig, readModelAliases, resolveIsolationPolicy, resolveModel, validateIsolationConfig, type IsolationPolicy } from "./model-utils.ts";
+import { isProjectTrustedInStore, isThinkingLevel, modelMatches, readBootstrapConfig, readModelAliases, resolveIsolationPolicy, resolveModel, validateIsolationConfig, type IsolationPolicy } from "./model-utils.ts";
 import { checkConstraintsFit, mergeBriefConstraints, readProjectConstraints, type LearnedConstraintsSnapshot, type LearnedConstraintsSummary } from "./constraints.ts";
 import { validateInterventionPolicy, type InterventionPolicy } from "./intervention.ts";
 import { assessRiskLane, closedLanePlanningWarnings, laneAfterPath, laneBeforePath, validateLaneConfig, type LaneConfig, type RiskLaneAssessment } from "./lanes.ts";
@@ -718,7 +718,9 @@ export function buildAgentPiArgs(params: {
 }): string[] {
 	const neededBuiltinsAndState: string[] = [];
 	if (!params.isolation.legacyUnisolated && !params.isolation.inheritExtensions) {
-		if (params.isolation.inheritMcp) neededBuiltinsAndState.push("builtin:mcp");
+		if (params.isolation.inheritMcp) {
+			neededBuiltinsAndState.push("builtin:mcp", "builtin:codemode", "builtin:tool-search");
+		}
 		if (params.expectedModel.startsWith("llama.cpp/")) neededBuiltinsAndState.push("builtin:llama.cpp");
 		if (params.declaredTools?.includes("codemode")) neededBuiltinsAndState.push("builtin:codemode");
 		if (params.declaredTools?.includes("tool_search")) neededBuiltinsAndState.push("builtin:tool-search");
@@ -1097,15 +1099,25 @@ export class BootstrapService {
 		throw new Error(`Required Coms extension not found. Install extensions/coms.ts in the project or pass coms_extension as an absolute path. Checked: ${candidates.join(", ")}`);
 	}
 
-	/** Locate `herdr-agent-state.ts` from Pi's project or global extension directory, matching non-isolated Pi discovery. */
+	/**
+	 * Locate `herdr-agent-state.ts` for isolated Herdr launches.
+	 * Prefer Pi's global `<agentDir>/extensions/herdr-agent-state.ts`; fall back to
+	 * `<cwd>/.pi/extensions/herdr-agent-state.ts` only when `cwd` is trusted in Pi's trust store.
+	 */
 	private herdrStateExtension(cwd: string, agentDir: string): string | undefined {
-		const candidates = [
-			join(cwd, ".pi", "extensions", "herdr-agent-state.ts"),
-			join(agentDir, "extensions", "herdr-agent-state.ts"),
-		];
-		for (const candidate of candidates) {
-			try { if (statSync(candidate).isFile()) { accessSync(candidate, constants.R_OK); return realpathSync(candidate); } } catch { /* try next */ }
-		}
+		const readCandidate = (candidate: string): string | undefined => {
+			try {
+				if (statSync(candidate).isFile()) {
+					accessSync(candidate, constants.R_OK);
+					return realpathSync(candidate);
+				}
+			} catch { /* try next */ }
+			return undefined;
+		};
+		const globalCandidate = readCandidate(join(agentDir, "extensions", "herdr-agent-state.ts"));
+		if (globalCandidate) return globalCandidate;
+		const projectCandidate = readCandidate(join(cwd, ".pi", "extensions", "herdr-agent-state.ts"));
+		if (projectCandidate && isProjectTrustedInStore(cwd, agentDir)) return projectCandidate;
 		return undefined;
 	}
 
@@ -2409,6 +2421,16 @@ export class BootstrapService {
 				let releaseWritten = false;
 				let releaseCommitted = false;
 				let preserveManifests = false;
+				let recoveryPersistError: unknown;
+				const persistRecoveryHandles = (): void => {
+					if (!preserveManifests) return;
+					try {
+						this.store.saveLaunchHandlesRecovery(manifest, durable);
+						recoveryPersistError = undefined;
+					} catch (persistErr) {
+						recoveryPersistError = persistErr;
+					}
+				};
 				try {
 					const herdrStateExtension = host.backend === "herdr"
 						? this.herdrStateExtension(cwd, piAgentDir(this.env, this.home))
@@ -2527,12 +2549,6 @@ export class BootstrapService {
 
 					let nextIndex = 0;
 					let firstError: unknown;
-					const persistRecoveryHandles = (): void => {
-						if (!preserveManifests) return;
-						try {
-							this.store.saveLaunchHandlesRecovery(manifest, durable);
-						} catch { /* best effort recovery sidecar */ }
-					};
 					const saveLaunchState = (updatePhase?: string): void => {
 						if (preserveManifests) {
 							persistRecoveryHandles();
@@ -2677,11 +2693,20 @@ export class BootstrapService {
 					manifest.status = "applied"; manifest.phase = "released"; saveLaunchManifest(); update?.(manifest);
 				} catch (error) {
 					const preservePersistedManifests = preserveManifests || error instanceof ManagedManifestContradictionError;
+					if (preservePersistedManifests) {
+						preserveManifests = true;
+						persistRecoveryHandles();
+					}
 					if (releaseWritten) {
 						if (preservePersistedManifests) {
 							manifest.status = "error";
 							manifest.phase = "uncertain";
 							manifest.error = errorMessage(error);
+							if (recoveryPersistError !== undefined) {
+								const persistFailure = `launch handle recovery persistence failed: ${errorMessage(recoveryPersistError)}`;
+								manifest.cleanup_errors = [persistFailure, ...(manifest.cleanup_errors ?? [])];
+								manifest.error += `; ${persistFailure}`;
+							}
 							return manifest;
 						}
 						// Children are already working; an abort marker now would be ignored and the run is not failed.
@@ -2699,6 +2724,10 @@ export class BootstrapService {
 						if (!preservePersistedManifests) {
 							try { saveLaunchManifest(); }
 							catch (persistenceError) { manifest.error += `; recovery-state persistence failed: ${errorMessage(persistenceError)}`; }
+						} else if (recoveryPersistError !== undefined) {
+							const persistFailure = `launch handle recovery persistence failed: ${errorMessage(recoveryPersistError)}`;
+							manifest.cleanup_errors = [persistFailure, ...(manifest.cleanup_errors ?? [])];
+							manifest.error += `; ${persistFailure}`;
 						}
 						return manifest;
 					}
@@ -2722,6 +2751,15 @@ export class BootstrapService {
 					if (!preservePersistedManifests) {
 						try { saveLaunchManifest(); }
 						catch (persistenceError) { manifest.error += `; recovery-state persistence failed: ${errorMessage(persistenceError)}`; }
+					} else if (recoveryPersistError !== undefined) {
+						const persistFailure = `launch handle recovery persistence failed: ${errorMessage(recoveryPersistError)}`;
+						try {
+							await this.closeOwnedEntries(manifest, manifest.pane_manifest, false, undefined, false);
+						} catch (closeErr) {
+							manifest.cleanup_errors = [...(manifest.cleanup_errors ?? []), `emergency handle close failed: ${errorMessage(closeErr)}`];
+						}
+						manifest.cleanup_errors = [persistFailure, ...(manifest.cleanup_errors ?? [])];
+						manifest.error += `; ${manifest.cleanup_errors.join("; ")}`;
 					}
 				}
 				return manifest;
@@ -4790,8 +4828,8 @@ export class BootstrapService {
 	}
 
 	/** Verify Host ownership and close only the selected owned terminals, updating manifest state. */
-	private async closeOwnedEntries(manifest: BootstrapManifest, selected: AgentLaunch[], subset: boolean, signal?: AbortSignal): Promise<{ closed: string[] }> {
-		this.store.applyLaunchHandlesRecovery(manifest);
+	private async closeOwnedEntries(manifest: BootstrapManifest, selected: AgentLaunch[], subset: boolean, signal?: AbortSignal, persist = true): Promise<{ closed: string[] }> {
+		if (persist) this.store.applyLaunchHandlesRecovery(manifest);
 		const automatic = manifest.phase === "auto-cleaning";
 		manifest.cleanup_errors = [];
 		manifest.cleanup_notes = [];
@@ -4837,21 +4875,23 @@ export class BootstrapService {
 					releaseOwnershipRecord(manifest, entry, new Date(this.now()).toISOString(), true);
 				}
 				closed.push(entry.node_id);
-				this.store.save(manifest);
+				if (persist) this.store.save(manifest);
 			} catch (error) {
 				manifest.cleanup_errors.push(`${nodeLabel(entry)}: ${errorMessage(error)}`);
-				if (automatic) {
+				if (automatic && persist) {
 					manifest.status = "error";
 					manifest.phase = "cleanup-incomplete";
 					this.store.save(manifest);
 				}
 			}
 		}
-		const allClosed = manifest.pane_manifest.every(entry => entry.status === "closed" || entry.status === "planned");
-		if (allClosed && !manifest.cleanup_errors.length) { manifest.status = "cleaned"; manifest.phase = "cleaned"; }
-		// A successful subset close leaves the run's status alone; the other agents keep running.
-		else if (subset && !manifest.cleanup_errors.length) manifest.phase = "partially-cleaned";
-		else { manifest.status = "error"; manifest.phase = "cleanup-incomplete"; }
+		if (persist) {
+			const allClosed = manifest.pane_manifest.every(entry => entry.status === "closed" || entry.status === "planned");
+			if (allClosed && !manifest.cleanup_errors.length) { manifest.status = "cleaned"; manifest.phase = "cleaned"; }
+			// A successful subset close leaves the run's status alone; the other agents keep running.
+			else if (subset && !manifest.cleanup_errors.length) manifest.phase = "partially-cleaned";
+			else { manifest.status = "error"; manifest.phase = "cleanup-incomplete"; }
+		}
 		return { closed };
 	}
 

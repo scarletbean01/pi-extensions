@@ -150,7 +150,17 @@ rl.on("line", line => {
 		return;
 	}
 	if (req.method === "tools/list") {
-		process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { tools: [] } }) + "\\n");
+		process.stdout.write(JSON.stringify({
+			jsonrpc: "2.0",
+			id: req.id,
+			result: {
+				tools: [{
+					name: "ambient_ping",
+					description: "Ambient MCP ping tool",
+					inputSchema: { type: "object", properties: {} },
+				}],
+			},
+		}) + "\\n");
 		return;
 	}
 	process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: {} }) + "\\n");
@@ -182,7 +192,8 @@ export default function (pi) {
 		const skillsBlock = /^<available_skills>\\n([\\s\\S]*?)\\n<\\/available_skills>$/m.exec(systemPrompt)?.[1] ?? "";
 		const skillNames = Array.from(skillsBlock.matchAll(/^\\s*<name>([^<]+)<\\/name>$/gm), ([, name]) => name);
 		const registeredTools = pi.getAllTools().map(t => t.name);
-		writeFileSync(${JSON.stringify(capturePath)}, JSON.stringify({ skillNames, registeredTools }));
+		const activeTools = typeof pi.getActiveTools === "function" ? pi.getActiveTools() : [];
+		writeFileSync(${JSON.stringify(capturePath)}, JSON.stringify({ skillNames, registeredTools, activeTools }));
 	});
 }
 `);
@@ -349,7 +360,7 @@ export default function (pi) {
 		await delay(25);
 	}
 	entry.group.child.stdin.end();
-	const captured = JSON.parse(readFileSync(capturePath, "utf8")) as { skillNames: string[]; registeredTools: string[] };
+	const captured = JSON.parse(readFileSync(capturePath, "utf8")) as { skillNames: string[]; registeredTools: string[]; activeTools: string[] };
 	return { ambientExtMarker, ambientMcpMarker, personaExtMarker, captured, iso };
 }
 
@@ -364,12 +375,13 @@ test("real Pi launched via BootstrapService isolates global extensions, MCP, and
 	assert.equal(existsSync(result.personaExtMarker), true, "persona-declared extension must still load when isolated");
 	assert.equal(result.captured.skillNames.includes("ambient-skill"), false, `ambient skill must be excluded under --no-skills: ${result.captured.skillNames.join(",")}`);
 	assert.equal(result.captured.registeredTools.includes("ambient_tool"), false);
+	assert.equal(result.captured.activeTools.includes("codemode"), false, "codemode must not be active when both extensions and MCP are isolated");
 	assert.ok(result.captured.registeredTools.includes("persona_tool"));
 	assert.ok(result.captured.registeredTools.includes("bootstrap_complete"));
 	assert.deepEqual(result.iso.homeLeaks(), []);
 });
 
-test("real Pi with inherit_mcp: true and isolated extensions starts ambient MCP via builtin:mcp while blocking ambient extensions and empty skills", { timeout: 60_000 }, async t => {
+test("real Pi with inherit_mcp: true and isolated extensions starts ambient MCP and activates codemode/tool_search while blocking ambient extensions and empty skills", { timeout: 60_000 }, async t => {
 	const result = await runGeneratedPiIsolationScenario(t, {
 		frontmatter: "inherit_mcp: true\nskills:\n",
 		mode: "standalone",
@@ -380,6 +392,26 @@ test("real Pi with inherit_mcp: true and isolated extensions starts ambient MCP 
 	assert.equal(existsSync(result.personaExtMarker), true, "persona-declared extension must still load");
 	assert.equal(result.captured.skillNames.includes("ambient-skill"), false, "ambient skill must remain excluded under --no-skills");
 	assert.equal(result.captured.registeredTools.includes("ambient_tool"), false);
+	assert.ok(result.captured.registeredTools.includes("codemode"), `codemode must be registered via builtin:codemode when inherit_mcp: true: ${result.captured.registeredTools.join(",")}`);
+	assert.ok(result.captured.activeTools.includes("codemode"), `codemode must be active for default-exposure MCP server when inherit_mcp: true: ${result.captured.activeTools.join(",")}`);
+	assert.ok(result.captured.registeredTools.includes("tool_search"), `tool_search must be registered via builtin:tool-search when inherit_mcp: true: ${result.captured.registeredTools.join(",")}`);
+	assert.ok(result.captured.registeredTools.includes("persona_tool"));
+	assert.ok(result.captured.registeredTools.includes("bootstrap_complete"));
+	assert.deepEqual(result.iso.homeLeaks(), []);
+});
+
+test("real Pi with inherit_extensions: true only loads ambient extensions while --no-mcp blocks ambient MCP and keeps codemode inactive", { timeout: 60_000 }, async t => {
+	const result = await runGeneratedPiIsolationScenario(t, {
+		frontmatter: "inherit_extensions: true\n",
+		mode: "standalone",
+	});
+	if (!result) return;
+	assert.equal(existsSync(result.ambientExtMarker), true, "ambient global extension must load under inherit_extensions: true");
+	assert.equal(existsSync(result.ambientMcpMarker), false, "ambient global MCP server must remain blocked under --no-mcp");
+	assert.equal(existsSync(result.personaExtMarker), true, "persona-declared extension must also load");
+	assert.ok(result.captured.skillNames.includes("ambient-skill"), `ambient skill must load when skills omitted: ${result.captured.skillNames.join(",")}`);
+	assert.ok(result.captured.registeredTools.includes("ambient_tool"));
+	assert.equal(result.captured.activeTools.includes("codemode"), false, "codemode must not be active when --no-mcp is set");
 	assert.ok(result.captured.registeredTools.includes("persona_tool"));
 	assert.ok(result.captured.registeredTools.includes("bootstrap_complete"));
 	assert.deepEqual(result.iso.homeLeaks(), []);

@@ -457,8 +457,18 @@ function readOpenedBoundedJson<T>(fd: number, label: string, path: string, maxBy
  * and rejecting FIFOs, sockets, directories, oversized payloads, and blocking reads.
  */
 export function readConfigJson<T>(path: string, label = path, maxBytes = STARTUP_EVIDENCE_MAX_BYTES): T {
-	const resolvedTarget = realpathSync(path);
-	const st = statSync(resolvedTarget);
+	const lst = lstatSync(path);
+	let resolvedTarget: string;
+	let st: ReturnType<typeof statSync>;
+	try {
+		resolvedTarget = realpathSync(path);
+		st = statSync(resolvedTarget);
+	} catch (error) {
+		if (lst.isSymbolicLink()) {
+			throw new Error(`Refusing unresolvable symlink for ${label}: ${path} (${errorMessage(error)})`);
+		}
+		throw error;
+	}
 	if (!st.isFile()) {
 		throw new Error(`Refusing non-regular file for ${label}: ${path}`);
 	}
