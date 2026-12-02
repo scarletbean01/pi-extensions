@@ -1341,4 +1341,82 @@ test("worker falls through to sendViaUnixComs without ctx.tools when executeTool
 	const res = await tools.get("bootstrap_complete").execute("id", { status: "success", summary: "Compat handoff" }, undefined, undefined, legacyCtx);
 	assert.equal(res.isError, undefined, res.content?.[0]?.text);
 	assert.equal(received.length, 1);
+
+	// Pi's exact unknown/not-found strings fall through, whereas a wrapped delivery error must NOT fall through to direct sendViaUnixComs.
+	for (const exactNotFound of ['Tool coms_send not found', 'Tool "coms_send" not found', "Error: Tool 'coms_send' not found"]) {
+		const subRoot = mkdtempSync(join(tmpdir(), "bootstrap-worker-exact-"));
+		t.after(() => rmSync(subRoot, { recursive: true, force: true }));
+		let directCalls = 0;
+		const subSock = join(subRoot, "dest.sock");
+		const subSrv = createServer(sock => {
+			let b = "";
+			sock.on("data", chunk => {
+				b += chunk.toString("utf8");
+				const n = b.indexOf("\n");
+				if (n >= 0) { directCalls++; sock.end(JSON.stringify({ type: "ack", msg_id: JSON.parse(b.slice(0, n)).msg_id }) + "\n"); }
+			});
+		});
+		await new Promise<void>((resolve, reject) => { subSrv.once("error", reject); subSrv.listen(subSock, () => resolve()); });
+		t.after(() => subSrv.close());
+		const scfg: WorkerConfig = { ...cfg, task_id: "compat-2", session_dir: subRoot };
+		const scfgPath = join(subRoot, "a1-first.config.json");
+		atomicJson(scfgPath, scfg);
+		atomicJson(join(subRoot, "release.json"), { task_id: scfg.task_id, token: scfg.token });
+		atomicJson(taskInputPath(subRoot, "a2-second"), buildTaskInputRecord({
+			identity: { run_id: scfg.task_id, node_id: "second", persona_name: "second", attempt_id: "a2-second.1", instance_id: "a2-second" },
+			brief: { task: "Work" }, assignment: { sub_task: "Next" },
+			roster: [{ instance_id: "a1-first", node_id: "first", persona_name: "first", sub_task: "Work" }, { instance_id: "a2-second", node_id: "second", persona_name: "second", sub_task: "Next" }],
+		}));
+		atomicJson(readyPath(subRoot, "a2-second"), { task_id: scfg.task_id, token: scfg.token, instance_id: "a2-second", session_id: "sess-second", endpoint: subSock });
+		const sh = new Map<string, Function>();
+		const st = new Map<string, any>();
+		const sctx = { ...legacyCtx, executeTool: async () => ({ isError: true, content: [{ type: "text", text: exactNotFound }] }) };
+		registerWorker({
+			registerFlag: () => {}, getFlag: (name: string) => name === "bootstrap-worker-config" ? scfgPath : undefined,
+			registerCommand: () => {}, on: (name: string, fn: Function) => sh.set(name, (ev: unknown, ctx = sctx) => fn(ev, ctx)),
+			registerTool: (tool: any) => st.set(tool.name, tool), getActiveTools: () => ["read", "coms_send"],
+			getAllTools: () => [{ name: "read" }, { name: "coms_send" }, { name: "bootstrap_complete" }, { name: "bootstrap_read_input" }, { name: "bootstrap_verify" }], setActiveTools: () => {},
+		} as any);
+		await sh.get("session_start")!({}, sctx);
+		await sh.get("before_agent_start")!({ systemPrompt: "BASE" }, sctx);
+		const sres = await st.get("bootstrap_complete").execute("id", { status: "success", summary: "Fallback ok" }, undefined, undefined, sctx);
+		assert.equal(sres.isError, undefined, sres.content?.[0]?.text);
+		assert.equal(directCalls, 1, `exact string ${exactNotFound} must fall through to sendViaUnixComs`);
+	}
+
+	// Negative test: wrapped "Tool coms_send failed: coms: delivery unknown: ..." must NOT trigger direct sendViaUnixComs.
+	{
+		const negRoot = mkdtempSync(join(tmpdir(), "bootstrap-worker-neg-"));
+		t.after(() => rmSync(negRoot, { recursive: true, force: true }));
+		let directCalls = 0;
+		const negSock = join(negRoot, "dest.sock");
+		const negSrv = createServer(sock => {
+			sock.on("data", () => { directCalls++; sock.end(JSON.stringify({ type: "ack" }) + "\n"); });
+		});
+		await new Promise<void>((resolve, reject) => { negSrv.once("error", reject); negSrv.listen(negSock, () => resolve()); });
+		t.after(() => negSrv.close());
+		const ncfg: WorkerConfig = { ...cfg, task_id: "compat-neg", session_dir: negRoot };
+		const ncfgPath = join(negRoot, "a1-first.config.json");
+		atomicJson(ncfgPath, ncfg);
+		atomicJson(join(negRoot, "release.json"), { task_id: ncfg.task_id, token: ncfg.token });
+		atomicJson(taskInputPath(negRoot, "a2-second"), buildTaskInputRecord({
+			identity: { run_id: ncfg.task_id, node_id: "second", persona_name: "second", attempt_id: "a2-second.1", instance_id: "a2-second" },
+			brief: { task: "Work" }, assignment: { sub_task: "Next" },
+			roster: [{ instance_id: "a1-first", node_id: "first", persona_name: "first", sub_task: "Work" }, { instance_id: "a2-second", node_id: "second", persona_name: "second", sub_task: "Next" }],
+		}));
+		atomicJson(readyPath(negRoot, "a2-second"), { task_id: ncfg.task_id, token: ncfg.token, instance_id: "a2-second", session_id: "sess-second", endpoint: negSock });
+		const nh = new Map<string, Function>();
+		const nt = new Map<string, any>();
+		const nctx = { ...legacyCtx, executeTool: async () => ({ isError: true, content: [{ type: "text", text: "Tool coms_send failed: coms: delivery unknown: connection reset" }] }) };
+		registerWorker({
+			registerFlag: () => {}, getFlag: (name: string) => name === "bootstrap-worker-config" ? ncfgPath : undefined,
+			registerCommand: () => {}, on: (name: string, fn: Function) => nh.set(name, (ev: unknown, ctx = nctx) => fn(ev, ctx)),
+			registerTool: (tool: any) => nt.set(tool.name, tool), getActiveTools: () => ["read", "coms_send"],
+			getAllTools: () => [{ name: "read" }, { name: "coms_send" }, { name: "bootstrap_complete" }, { name: "bootstrap_read_input" }, { name: "bootstrap_verify" }], setActiveTools: () => {},
+		} as any);
+		await nh.get("session_start")!({}, nctx);
+		await nh.get("before_agent_start")!({ systemPrompt: "BASE" }, nctx);
+		await nt.get("bootstrap_complete").execute("id", { status: "success", summary: "Delivery unknown must not fall through" }, undefined, undefined, nctx);
+		assert.equal(directCalls, 0, '"Tool coms_send failed: coms: delivery unknown: ..." must NOT fall through to sendViaUnixComs');
+	}
 });

@@ -170,6 +170,20 @@ function sanitizeEnvelopeMetadata(parsed: ParsedStdoutPayload): {
 	return { metrics, warnings, next_steps };
 }
 
+function withBoundedVerdict(outputs: Record<string, unknown> | undefined, field: string, verdict: string): Record<string, unknown> {
+	const base = outputs ? { ...outputs } : {};
+	if (!Object.hasOwn(base, field) && Object.keys(base).length >= MAX_ENVELOPE_ITEMS) {
+		const trimmed: Record<string, unknown> = {};
+		for (const key of Object.keys(base).slice(0, MAX_ENVELOPE_ITEMS - 1)) {
+			trimmed[key] = base[key];
+		}
+		trimmed[field] = verdict;
+		return trimmed;
+	}
+	base[field] = verdict;
+	return base;
+}
+
 function discoverDeclaredArtifacts(
 	contract: WorkerConfig["output_contract"] | undefined,
 	projectCwd: string,
@@ -247,8 +261,12 @@ function parseCommandResultFromStdout(
 	let detail = parsed.detail !== undefined
 		? sanitizeExcerptControlChars(parsed.detail)
 		: (evidence.stdout_excerpt ?? clipExcerpt(stdout) ?? `Command ${config.command} succeeded with no output.`);
-	let outputs = parsed.outputs ? { ...parsed.outputs } : undefined;
-	let artifacts = parsed.artifacts;
+	let outputs = parsed.outputs !== undefined
+		? (sanitizeStructuredValue(parsed.outputs) as Record<string, unknown>)
+		: undefined;
+	let artifacts = parsed.artifacts !== undefined
+		? (sanitizeStructuredValue(parsed.artifacts) as ArtifactMetadata[])
+		: undefined;
 	const { metrics, warnings, next_steps } = sanitizeEnvelopeMetadata(parsed);
 	const declaredStatus = parsed.declaredStatus;
 
@@ -267,13 +285,13 @@ function parseCommandResultFromStdout(
 		summary = `Command exited 0 with non-success status (${declaredStatus})`;
 		if (decisionLoop && outputs) delete outputs[decisionLoop.field];
 	} else if (decisionLoop) {
-		if (outputs && Object.hasOwn(outputs, decisionLoop.field) && outputs[decisionLoop.field] !== decisionLoop.approve) {
+		if (parsed.outputs && Object.hasOwn(parsed.outputs, decisionLoop.field) && parsed.outputs[decisionLoop.field] !== decisionLoop.approve) {
 			status = "failure";
-			summary = `Command exited 0 but stdout output ${JSON.stringify(decisionLoop.field)} (${JSON.stringify(outputs[decisionLoop.field])}) contradicted approve verdict (${JSON.stringify(decisionLoop.approve)})`;
+			summary = `Command exited 0 but stdout output ${JSON.stringify(decisionLoop.field)} (${JSON.stringify(parsed.outputs[decisionLoop.field])}) contradicted approve verdict (${JSON.stringify(decisionLoop.approve)})`;
 			detail = `${summary}\n${detail}`;
-			delete outputs[decisionLoop.field];
+			if (outputs) delete outputs[decisionLoop.field];
 		} else {
-			outputs = { ...(outputs ?? {}), [decisionLoop.field]: decisionLoop.approve };
+			outputs = withBoundedVerdict(outputs, decisionLoop.field, decisionLoop.approve);
 		}
 	}
 
@@ -367,8 +385,13 @@ function buildNonZeroDecisionResult(
 		};
 	}
 
-	const outputs: Record<string, unknown> = { ...(parsed.outputs ?? {}), [decisionLoop.field]: decisionLoop.reject };
-	const artifacts = parsed.artifacts ?? discoverDeclaredArtifacts(config.output_contract, config.project_cwd, config.session_dir);
+	const sanitizedOutputs = parsed.outputs !== undefined
+		? (sanitizeStructuredValue(parsed.outputs) as Record<string, unknown>)
+		: undefined;
+	const outputs = withBoundedVerdict(sanitizedOutputs, decisionLoop.field, decisionLoop.reject);
+	const artifacts = parsed.artifacts !== undefined
+		? (sanitizeStructuredValue(parsed.artifacts) as ArtifactMetadata[])
+		: discoverDeclaredArtifacts(config.output_contract, config.project_cwd, config.session_dir);
 	const enrichedArtifacts = enrichArtifactsWithProvenance(artifacts, config.project_cwd, config.session_dir, {
 		node_id: config.node_id,
 		attempt_id: config.attempt_id ?? config.instance_id,

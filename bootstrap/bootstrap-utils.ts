@@ -140,12 +140,8 @@ export function parseAgentFile(filePath: string): AgentDef | null {
 			...(inheritExtensions !== undefined ? { inherit_extensions: inheritExtensions } : {}),
 			...(inheritMcp !== undefined ? { inherit_mcp: inheritMcp } : {}),
 			...(Object.keys(frontmatterErrors).length > 0 ? { frontmatterErrors } : {}),
+			contentSha256: createHash("sha256").update(raw, "utf8").digest("hex"),
 		};
-		// Non-enumerable so existing AgentDef deepEqual checks keep matching while stagedPrereqDigest hashes loaded bytes without re-reading disk.
-		Object.defineProperty(agentDef, "contentSha256", {
-			value: createHash("sha256").update(raw, "utf8").digest("hex"),
-			enumerable: false,
-		});
 		return agentDef;
 	} catch {
 		return null;

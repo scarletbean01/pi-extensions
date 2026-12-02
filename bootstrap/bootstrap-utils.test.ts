@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync, symlinkSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -19,15 +20,17 @@ function write(file: string, content = ""): string {
 
 test("agent parsing normalizes CRLF and quoted scalar metadata", (t) => {
 	const root = fixture(t);
-	const file = write(join(root, "reviewer.md"), [
+	const raw1 = [
 		"---", 'name: "Reviewer"', "description: 'Review: carefully'",
 		'tools: "read, grep"', 'model: "provider/model"', "color: '#abcdef'",
 		'extensions: "coms, minimal, "', "---", "", "Review code.", "Use care.", "",
-	].join("\r\n"));
+	].join("\r\n");
+	const file = write(join(root, "reviewer.md"), raw1);
 	assert.deepEqual(parseAgentFile(file), {
 		name: "Reviewer", description: "Review: carefully", tools: "read, grep",
 		model: "provider/model", color: "#abcdef", extensions: ["coms", "minimal"],
 		systemPrompt: "Review code.\nUse care.", file,
+		contentSha256: createHash("sha256").update(raw1, "utf8").digest("hex"),
 	});
 });
 
@@ -199,14 +202,15 @@ test("agent parsing supports inherit_extensions and inherit_mcp booleans and rec
 	const root = fixture(t);
 	const cwd = join(root, "project");
 	const agentDir = join(root, "agent");
-	const validTrue = write(join(cwd, ".pi", "agents", "opt-in.md"), [
+	const validTrueRaw = [
 		"---",
 		"name: opt-in",
 		"inherit_extensions: true",
 		'inherit_mcp: "FALSE"',
 		"---",
 		"Body.",
-	].join("\n"));
+	].join("\n");
+	const validTrue = write(join(cwd, ".pi", "agents", "opt-in.md"), validTrueRaw);
 	assert.deepEqual(parseAgentFile(validTrue), {
 		name: "opt-in",
 		description: "",
@@ -218,6 +222,7 @@ test("agent parsing supports inherit_extensions and inherit_mcp booleans and rec
 		extensions: undefined,
 		inherit_extensions: true,
 		inherit_mcp: false,
+		contentSha256: createHash("sha256").update(validTrueRaw, "utf8").digest("hex"),
 	});
 
 	const invalid = write(join(cwd, ".pi", "agents", "bad-iso.md"), [
@@ -251,4 +256,16 @@ test("agent parsing supports inherit_extensions and inherit_mcp booleans and rec
 	assert.match(parsedDup?.frontmatterErrors?.inherit_extensions ?? "", /inherit_extensions.*duplicate/i);
 	assert.match(parsedDup?.frontmatterErrors?.inherit_mcp ?? "", /inherit_mcp.*duplicate/i);
 	assert.equal(scanAgents(cwd, agentDir).some(a => a.name === "dup-iso"), true);
+
+	// scanAgents preserves distinct contentSha256 even when only body/whitespace differs.
+	const wsRoot = fixture(t);
+	const cwdA = join(wsRoot, "a");
+	const cwdB = join(wsRoot, "b");
+	write(join(cwdA, ".pi", "agents", "worker.md"), "---\nname: worker\n---\nSame prompt\n");
+	write(join(cwdB, ".pi", "agents", "worker.md"), "---\nname: worker\n---\nSame prompt   \n\n");
+	const [wa] = scanAgents(cwdA, join(wsRoot, "empty"));
+	const [wb] = scanAgents(cwdB, join(wsRoot, "empty"));
+	assert.equal(wa.systemPrompt, wb.systemPrompt);
+	assert.ok(wa.contentSha256 && wb.contentSha256);
+	assert.notEqual(wa.contentSha256, wb.contentSha256);
 });

@@ -2507,8 +2507,8 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 							} catch (sendErr) {
 								comsError = errorMessage(sendErr);
 							}
-							if (!hasToolsList && comsError && /(?:unknown|inactive|not active|not found)\s+tool|tool\b.*\b(?:unknown|inactive|not active|not found)|(?:unknown|inactive|not active|not found)\b.*\bcoms_send\b|\bcoms_send\b.*\b(?:unknown|inactive|not active|not found)\b/i.test(comsError)) {
-								// Older Pi builds omit ctx.tools; if executeTool reports coms_send is unknown/inactive, fall through to direct Unix Coms.
+							if (!hasToolsList && comsError && /^(?:Error:\s*)?(?:Tool\s+(?:"coms_send"|'coms_send'|coms_send)\s+not found|Unknown tool:\s*coms_send)$/i.test(comsError.trim())) {
+								// Older Pi builds omit ctx.tools; if executeTool reports Pi's missing/unknown coms_send error, fall through to direct Unix Coms.
 								comsError = undefined;
 								useDirectComs = true;
 							}

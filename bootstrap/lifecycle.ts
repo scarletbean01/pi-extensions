@@ -1769,18 +1769,29 @@ export class BootstrapService {
 		if (existsSync(requestPath)) {
 			const replayed = await withRunLock(join(this.store.indexRoot, requestKey), async () => {
 				if (!existsSync(requestPath)) return undefined;
-				const existing = readJson<{ fingerprint: string; task_id: string; learned_constraints_digest?: string; factory_managed?: unknown }>(requestPath);
-				if (existing.factory_managed !== undefined || this.isFactoryManagedRun(existing.task_id)) {
-					throw new Error(`Refusing direct replay of factory-managed request_id (run ${existing.task_id})`);
-				}
-				if (requestId !== undefined && requestId !== `staged:${id}` && pathEntryExists(file)) {
+				const existing = readJson<{ fingerprint: string; task_id: string; plan_id?: string; project_cwd?: string; learned_constraints_digest?: string; factory_managed?: unknown }>(requestPath);
+				let stagedMeta: { fingerprint: string; project_cwd?: string } | undefined;
+				if (pathEntryExists(file)) {
 					try {
 						const raw = readStartupJson<unknown>(file, `staged plan ${id}`, STAGED_PLAN_MAX_BYTES);
-						if (isRecord(raw) && raw.version === STAGED_PLAN_VERSION && raw.plan_id === id && typeof raw.fingerprint === "string" && existing.fingerprint !== raw.fingerprint) {
-							throw this.replayPlanMismatchError(existing);
+						if (isRecord(raw) && raw.version === STAGED_PLAN_VERSION && raw.plan_id === id && typeof raw.fingerprint === "string" && /^[0-9a-f]{64}$/.test(raw.fingerprint)) {
+							const project_cwd = isRecord(raw.request) && typeof raw.request.project_cwd === "string" ? raw.request.project_cwd : undefined;
+							stagedMeta = { fingerprint: raw.fingerprint, project_cwd };
 						}
-					} catch (error) {
-						if (error instanceof Error && /different bootstrap plan/i.test(error.message)) throw error;
+					} catch { /* Treat unreadable/corrupt staged plan as absent for legacy fallback checks below. */ }
+				}
+				const existingCwd = typeof existing.project_cwd === "string" ? existing.project_cwd : stagedMeta?.project_cwd;
+				if (existing.factory_managed !== undefined || this.isFactoryManagedRun(existing.task_id, existingCwd)) {
+					throw new Error(`Refusing direct replay of factory-managed request_id (run ${existing.task_id})`);
+				}
+				if (typeof existing.plan_id === "string") {
+					// Plan-backed reservations replay only when the same plan_id is presented (TTL/drift independent).
+					if (existing.plan_id !== id) return undefined;
+				} else {
+					// Legacy/non-plan reservations without plan_id never replay blindly unless the staged file is readable and matches fingerprint.
+					if (!stagedMeta) return undefined;
+					if (existing.fingerprint !== stagedMeta.fingerprint) {
+						throw this.replayPlanMismatchError(existing);
 					}
 				}
 				return withRunLock(join(this.store.indexRoot, existing.task_id), async () => this.reconcile(this.store.load(existing.task_id), true), undefined, signal);
@@ -2264,14 +2275,17 @@ export class BootstrapService {
 		const launchedBeforePolicies = (taskId: string): boolean => {
 			try { return this.store.load(taskId).pane_manifest.every(entry => entry.dependency_policy === undefined); } catch { return false; }
 		};
-		const samePlan = (existing: { fingerprint: string; task_id: string }) => existing.fingerprint === fingerprint || existing.fingerprint === legacyFingerprint
-			|| (pre09Fingerprint !== undefined && existing.fingerprint === pre09Fingerprint && launchedBeforeTeamPolicies(existing.task_id))
-			|| (pre04Fingerprint !== undefined && existing.fingerprint === pre04Fingerprint && launchedBeforePolicies(existing.task_id));
+		const samePlan = (existing: { fingerprint: string; task_id: string; plan_id?: string }) =>
+			(expectedStaged === undefined || existing.plan_id === undefined || existing.plan_id === expectedStaged.plan_id)
+			&& (existing.fingerprint === fingerprint || existing.fingerprint === legacyFingerprint
+				|| (pre09Fingerprint !== undefined && existing.fingerprint === pre09Fingerprint && launchedBeforeTeamPolicies(existing.task_id))
+				|| (pre04Fingerprint !== undefined && existing.fingerprint === pre04Fingerprint && launchedBeforePolicies(existing.task_id)));
 		return this.executePreparedLaunch({
 			prepared: { ...prepared, topology: request.topology, task: request.task },
 			fingerprint,
 			samePlan,
 			requestId: request.request_id,
+			planId: expectedStaged?.plan_id,
 			artifactValidation: "standalone",
 			hasExplicitCleanupPolicy: request.topology === "graph" || request.cleanup !== undefined || request.cleanup_settle_ms !== undefined,
 			signal,
@@ -2295,8 +2309,9 @@ export class BootstrapService {
 	private async executePreparedLaunch(params: {
 		prepared: ReturnType<BootstrapService["prepare"]> & { topology: "chain" | "team" | "graph"; task: string };
 		fingerprint: string;
-		samePlan: (existing: { fingerprint: string; task_id: string }) => boolean;
+		samePlan: (existing: { fingerprint: string; task_id: string; plan_id?: string }) => boolean;
 		requestId?: string;
+		planId?: string;
 		taskId?: string;
 		workspaceId?: string;
 		host?: Host;
@@ -2415,6 +2430,8 @@ export class BootstrapService {
 			const requestRecord = {
 				fingerprint,
 				task_id: taskId,
+				project_cwd: cwd,
+				...(params.planId ? { plan_id: params.planId } : {}),
 				...(learnedSummary ? { learned_constraints_digest: learnedSummary.digest } : {}),
 				...(params.factoryManaged ? { factory_managed: params.factoryManaged } : {}),
 			};
@@ -5830,7 +5847,7 @@ export class BootstrapService {
 			}
 			this.store.save(manifest);
 			if (manifest.status === "cleaned") {
-				this.store.removeLaunchHandlesRecovery(taskId);
+				this.store.removeLaunchHandlesRecovery(taskId, manifest.session_dir_removed ? undefined : manifest.session_dir);
 			}
 			return manifest;
 		}, undefined, signal);

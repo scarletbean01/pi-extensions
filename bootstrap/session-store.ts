@@ -1633,12 +1633,27 @@ export class SessionStore {
 	}
 
 	readLaunchHandlesError(manifest: BootstrapManifest): string[] {
+		const MAX_RECOVERY_ERRORS = 16;
+		const sanitizeRecoveryText = (text: string): string => {
+			const cleaned = text
+				.replace(/[\r\n\t\u2028\u2029]+/g, " ")
+				.replace(/[\x00-\x1f\x7f-\x9f]|\p{Cf}/gu, "")
+				.trim();
+			const cps = Array.from(cleaned);
+			return cps.length <= 500 ? cleaned : `${cps.slice(0, 499).join("")}…`;
+		};
 		const candidates = [this.launchHandlesErrorPath(manifest.task_id)];
-		if (!manifest.session_dir_removed) {
+		if (!manifest.session_dir_removed && manifest.status !== "cleaned") {
 			candidates.push(join(manifest.session_dir, "launch-recovery-error.json"));
 		}
 		const collected: string[] = [];
+		const pushBounded = (raw: string) => {
+			if (collected.length >= MAX_RECOVERY_ERRORS) return;
+			const safe = sanitizeRecoveryText(raw);
+			if (safe && !collected.includes(safe)) collected.push(safe);
+		};
 		for (const candidate of candidates) {
+			if (collected.length >= MAX_RECOVERY_ERRORS) break;
 			if (!pathEntryExists(candidate)) continue;
 			try {
 				const rec = readStartupJson<{
@@ -1648,25 +1663,30 @@ export class SessionStore {
 					errors?: unknown;
 				}>(candidate, `launch handle recovery error (${manifest.task_id})`);
 				if (rec?.version !== 1 || rec.task_id !== manifest.task_id || rec.token !== manifest.token || !Array.isArray(rec.errors)) {
-					collected.push(`Invalid launch handle recovery error record for "${manifest.task_id}"`);
+					pushBounded(`Invalid launch handle recovery error record for "${manifest.task_id}"`);
 					continue;
 				}
 				for (const item of rec.errors) {
-					if (typeof item === "string" && item.trim() && !collected.includes(item)) {
-						collected.push(item);
-					}
+					if (collected.length >= MAX_RECOVERY_ERRORS) break;
+					if (typeof item === "string") pushBounded(item);
 				}
 			} catch (error) {
-				const msg = `Unreadable launch handle recovery error record: ${errorMessage(error)}`;
-				if (!collected.includes(msg)) collected.push(msg);
+				pushBounded(`Unreadable launch handle recovery error record: ${errorMessage(error)}`);
 			}
 		}
 		return collected;
 	}
 
-	removeLaunchHandlesRecovery(taskId: string): void {
+	removeLaunchHandlesRecovery(taskId: string, sessionDir?: string): void {
 		rmSync(this.launchHandlesRecoveryPath(taskId), { force: true });
 		rmSync(this.launchHandlesErrorPath(taskId), { force: true });
+		if (sessionDir) {
+			const sessionError = join(sessionDir, "launch-recovery-error.json");
+			try {
+				assertNoSymlinkPath(sessionError);
+				rmSync(sessionError, { force: true });
+			} catch { /* ignore absent or unsafe path */ }
+		}
 	}
 
 	private indexCleanupPolicyPath(taskId: string): string {

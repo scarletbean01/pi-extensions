@@ -1469,4 +1469,34 @@ test("sendViaUnixComs handles refused, ack-timeout, frame-cap, blank lines befor
 		assert.equal(res.delivered, true, res.error);
 		assert.equal(overflowWarned, false, "PI_COMS_ACK_TIMEOUT_MS must be clamped to 2^31-1");
 	}
+
+	// 5. Multiple frames in one chunk (blank + ack + trailing frame)
+	{
+		const sock = join(root, "multi-frame.sock");
+		const server = createServer(conn => {
+			conn.on("data", () => {
+				conn.end("\n" + JSON.stringify({ type: "ack", msg_id: "m-multi" }) + "\n" + JSON.stringify({ type: "nack", error: "trailing" }) + "\n");
+			});
+		});
+		await new Promise<void>(r => server.listen(sock, r));
+		t.after(() => server.close());
+		const res = await sendViaUnixComs(baseParams(sock));
+		assert.equal(res.delivered, true, res.error);
+	}
+
+	// 6. Single frame split across multiple chunks
+	{
+		const sock = join(root, "split-chunk.sock");
+		const server = createServer(conn => {
+			conn.on("data", () => {
+				const frame = JSON.stringify({ type: "ack", msg_id: "m-split" }) + "\n";
+				conn.write(frame.slice(0, 10));
+				setTimeout(() => { conn.end(frame.slice(10)); }, 15);
+			});
+		});
+		await new Promise<void>(r => server.listen(sock, r));
+		t.after(() => server.close());
+		const res = await sendViaUnixComs(baseParams(sock));
+		assert.equal(res.delivered, true, res.error);
+	}
 });

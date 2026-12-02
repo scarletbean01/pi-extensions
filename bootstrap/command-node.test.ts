@@ -5206,6 +5206,75 @@ test("command decision node bounds oversized/deeply-nested/non-string stdout env
 	assert.ok(Object.keys(bigResult.result.metrics ?? {}).length <= 64, `metrics must be bounded, got ${Object.keys(bigResult.result.metrics ?? {}).length}`);
 	assert.equal(bigResult.result.warnings?.[0], '{"msg":"obj-warn"}');
 	assert.equal(bigResult.result.next_steps?.[0], '{"step":1}');
+
+	// 3. Over-deep outputs and artifacts fail closed as status: "failure" without verdict on both exit 0 and exit 1; massive outputs key counts are bounded <= 64.
+	for (const code of [0, 1]) {
+		const deepOutputsScript = `
+			let v = 1;
+			for (let i = 0; i < 600; i++) v = { n: v };
+			process.stdout.write(JSON.stringify({ outputs: { nested: v } }));
+			process.exit(${code});
+		`;
+		const fDeepOut = await runFixture(t, {
+			topology: "graph",
+			task: `Deep outputs exit ${code}`,
+			agents: [
+				{ node_id: "build", persona: "first", sub_task: "Build" },
+				{ kind: "command", node_id: "gate", depends_on: ["build"], command: process.execPath, args: ["-e", deepOutputsScript], decision: { on_reject: "build", max_revisions: 2 } },
+			],
+		});
+		const bDeepOut = fDeepOut.nodes.get("build")! as ReturnType<typeof workerFromConfig>;
+		const gDeepOut = fDeepOut.nodes.get("gate")!;
+		await bDeepOut.complete({ status: "success", summary: "Draft", detail: "v1" });
+		await gDeepOut.deliverNotification(bDeepOut);
+		const outRes = readJson<any>(resultPath(fDeepOut.run.session_dir, `${gDeepOut.config.instance_id}.1`));
+		assert.equal(outRes.result.status, "failure", `exit ${code} over-deep outputs must fail closed`);
+		assert.equal(outRes.result.outputs?.verdict, undefined, `exit ${code} over-deep outputs must yield no verdict`);
+
+		const deepArtifactsScript = `
+			let v = 1;
+			for (let i = 0; i < 600; i++) v = { n: v };
+			process.stdout.write(JSON.stringify({ status: "success", summary: "A", artifacts: [{ type: "file", path: "a.txt", action: "created", extra: v }] }));
+			process.exit(${code});
+		`;
+		const fDeepArt = await runFixture(t, {
+			topology: "graph",
+			task: `Deep artifacts exit ${code}`,
+			agents: [
+				{ node_id: "build", persona: "first", sub_task: "Build" },
+				{ kind: "command", node_id: "gate", depends_on: ["build"], command: process.execPath, args: ["-e", deepArtifactsScript], decision: { on_reject: "build", max_revisions: 2 } },
+			],
+		});
+		const bDeepArt = fDeepArt.nodes.get("build")! as ReturnType<typeof workerFromConfig>;
+		const gDeepArt = fDeepArt.nodes.get("gate")!;
+		await bDeepArt.complete({ status: "success", summary: "Draft", detail: "v1" });
+		await gDeepArt.deliverNotification(bDeepArt);
+		const artRes = readJson<any>(resultPath(fDeepArt.run.session_dir, `${gDeepArt.config.instance_id}.1`));
+		assert.equal(artRes.result.status, "failure", `exit ${code} over-deep artifacts must fail closed`);
+		assert.equal(artRes.result.outputs?.verdict, undefined, `exit ${code} over-deep artifacts must yield no verdict`);
+
+		const manyOutputsScript = `
+			const outputs = Object.fromEntries(Array.from({ length: 5000 }, (_, i) => ["k" + i, i]));
+			process.stdout.write(JSON.stringify({ outputs }));
+			process.exit(${code});
+		`;
+		const fManyOut = await runFixture(t, {
+			topology: "graph",
+			task: `Many outputs exit ${code}`,
+			agents: [
+				{ node_id: "build", persona: "first", sub_task: "Build" },
+				{ kind: "command", node_id: "gate", depends_on: ["build"], command: process.execPath, args: ["-e", manyOutputsScript], decision: { on_reject: "build", max_revisions: 2 } },
+			],
+		});
+		const bManyOut = fManyOut.nodes.get("build")! as ReturnType<typeof workerFromConfig>;
+		const gManyOut = fManyOut.nodes.get("gate")!;
+		await bManyOut.complete({ status: "success", summary: "Draft", detail: "v1" });
+		await gManyOut.deliverNotification(bManyOut);
+		const manyRes = readJson<any>(resultPath(fManyOut.run.session_dir, `${gManyOut.config.instance_id}.1`));
+		assert.equal(manyRes.result.status, "success");
+		assert.equal(manyRes.result.outputs?.verdict, code === 0 ? "approve" : "changes_requested");
+		assert.ok(Object.keys(manyRes.result.outputs ?? {}).length <= 64, `exit ${code} outputs key count must be <= 64, got ${Object.keys(manyRes.result.outputs ?? {}).length}`);
+	}
 });
 
 
