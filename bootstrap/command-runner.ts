@@ -162,17 +162,6 @@ function validatePayloadDepthAndDropProto(value: unknown, depth = 0): unknown {
 	return value;
 }
 
-function assertStructuredPayloadWithinSizeLimit(outputs: Record<string, unknown> | undefined, artifacts: ArtifactMetadata[] | undefined): void {
-	if (outputs === undefined && artifacts === undefined) return;
-	const serializedBytes = Buffer.byteLength(JSON.stringify({
-		...(outputs !== undefined ? { outputs } : {}),
-		...(artifacts !== undefined ? { artifacts } : {}),
-	}), "utf8");
-	if (serializedBytes > MAX_STDOUT_CAPTURE_BYTES) {
-		throw new Error(`Structured payload exceeds maximum serialized size (${MAX_STDOUT_CAPTURE_BYTES} bytes)`);
-	}
-}
-
 function sanitizeEnvelopeStringList(items: unknown[] | undefined): string[] | undefined {
 	if (!items) return undefined;
 	const out: string[] = [];
@@ -275,7 +264,7 @@ function parseCommandResultFromStdout(
 	const defaultSummary = `Command ${config.command} exited with code 0`;
 	let summary = parsed.summary !== undefined ? (clipExcerpt(parsed.summary) ?? defaultSummary) : defaultSummary;
 	let detail = parsed.detail !== undefined
-		? sanitizeAndClipString(parsed.detail)
+		? sanitizeExcerptControlChars(parsed.detail)
 		: (evidence.stdout_excerpt ?? clipExcerpt(stdout) ?? `Command ${config.command} succeeded with no output.`);
 	let outputs = parsed.outputs !== undefined
 		? (validatePayloadDepthAndDropProto(parsed.outputs) as Record<string, unknown>)
@@ -295,7 +284,6 @@ function parseCommandResultFromStdout(
 		attempt_id: config.attempt_id ?? config.instance_id,
 		instance_id: config.instance_id,
 	});
-	assertStructuredPayloadWithinSizeLimit(outputs, enrichedArtifacts);
 
 	let status: BootstrapResult["status"] = declaredStatus && declaredStatus !== "success" ? "failure" : "success";
 	if (status !== "success") {
@@ -309,7 +297,6 @@ function parseCommandResultFromStdout(
 			if (outputs) delete outputs[decisionLoop.field];
 		} else {
 			outputs = { ...(outputs ?? {}), [decisionLoop.field]: decisionLoop.approve };
-			assertStructuredPayloadWithinSizeLimit(outputs, enrichedArtifacts);
 		}
 	}
 
@@ -415,7 +402,6 @@ function buildNonZeroDecisionResult(
 		attempt_id: config.attempt_id ?? config.instance_id,
 		instance_id: config.instance_id,
 	});
-	assertStructuredPayloadWithinSizeLimit(outputs, enrichedArtifacts);
 	const defaultSummary = `Command ${config.command} exited with code ${exitCode} (rejected: ${decisionLoop.reject})`;
 	const summary = parsed.summary !== undefined
 		? (clipExcerpt(parsed.summary) ?? defaultSummary)

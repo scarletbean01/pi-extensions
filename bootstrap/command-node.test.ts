@@ -5255,27 +5255,108 @@ test("command decision node bounds oversized/deeply-nested/non-string stdout env
 		assert.equal(artRes.result.status, "failure", `exit ${code} over-deep artifacts must fail closed`);
 		assert.equal(artRes.result.outputs?.verdict, undefined, `exit ${code} over-deep artifacts must yield no verdict`);
 
-		// Total serialized payload exceeding 512 KiB after provenance enrichment fails closed with no verdict (216 KiB stdout -> >512 KiB enriched).
-		const oversizeScript = `
-			const artifacts = Array.from({ length: 8000 }, () => ({ type: "file", path: "a" }));
-			process.stdout.write(JSON.stringify({ status: "success", summary: "Huge artifacts", outputs: { ok: true }, artifacts }));
-			process.exit(${code});
-		`;
-		const fOver = await runFixture(t, {
+		// 2,500 and 6,000 real artifacts (within 512 KiB capture limit, even though enrichment exceeds 512 KiB) succeed with provenance intact.
+		if (code === 0) {
+			for (const count of [2500, 6000]) {
+				const fManyArt = await runFixture(t, {
+					topology: "team",
+					task: `Many real artifacts (${count})`,
+					agents: [{
+						kind: "command",
+						node_id: "bulk",
+						command: process.execPath,
+						args: ["-e", `
+							const fs = require("node:fs");
+							fs.mkdirSync("bulk-out", { recursive: true });
+							const artifacts = [];
+							for (let i = 0; i < ${count}; i++) {
+								const p = "bulk-out/f-" + i + ".txt";
+								fs.writeFileSync(p, "");
+								artifacts.push({ type: "file", path: p, action: "created" });
+							}
+							process.stdout.write(JSON.stringify({ status: "success", summary: "Bulk ok", outputs: { count: ${count} }, artifacts }));
+						`],
+					}],
+				});
+				const bDrv = fManyArt.nodes.get("bulk")!;
+				await bDrv.start();
+				await bDrv.beforeStart();
+				await bDrv.waitUntilSettled();
+				const bulkRes = readJson<any>(resultPath(fManyArt.run.session_dir, bDrv.config.instance_id));
+				assert.equal(bulkRes.result.status, "success", `${count} real artifacts within 512 KiB stdout must succeed after enrichment`);
+				assert.equal(bulkRes.result.outputs?.count, count);
+				assert.equal(bulkRes.result.artifacts?.length, count);
+				assert.equal(bulkRes.result.artifacts?.[count - 1]?.producer_node_id, "bulk");
+				assert.equal(typeof bulkRes.result.artifacts?.[count - 1]?.sha256, "string");
+				assert.equal(bulkRes.result.artifacts?.[count - 1]?.size_bytes, 0);
+			}
+
+			// Stdout exceeding 512 KiB capture limit is truncated and treated as non-JSON (plain exit-0 success without JSON outputs).
+			const fOverCapture = await runFixture(t, {
+				topology: "team",
+				task: "Stdout over 512 KiB capture behaves as non-JSON",
+				agents: [{
+					kind: "command",
+					node_id: "big_stdout",
+					command: process.execPath,
+					args: ["-e", `process.stdout.write(JSON.stringify({ outputs: { big: "x".repeat(600 * 1024) } }));`],
+				}],
+			});
+			const oDrv = fOverCapture.nodes.get("big_stdout")!;
+			await oDrv.start();
+			await oDrv.beforeStart();
+			await oDrv.waitUntilSettled();
+			const overCapRes = readJson<any>(resultPath(fOverCapture.run.session_dir, oDrv.config.instance_id));
+			assert.equal(overCapRes.result.status, "success");
+			assert.equal(overCapRes.result.outputs, undefined);
+		}
+	}
+
+	// Exit-0 detail preserves full length (> 3000 chars) with control chars escaped, while reject-path detail is clipped.
+	{
+		const fExit0 = await runFixture(t, {
+			topology: "team",
+			task: "Exit 0 detail not clipped",
+			agents: [{
+				kind: "command",
+				node_id: "plain_detail",
+				command: process.execPath,
+				args: ["-e", `console.log(JSON.stringify({ status: "success", summary: "ok", detail: ${JSON.stringify("\x1b[31mprefix\x1b[0m " + "D".repeat(3000))} }));`],
+			}],
+		});
+		const dExit0 = fExit0.nodes.get("plain_detail")!;
+		await dExit0.start();
+		await dExit0.beforeStart();
+		await dExit0.waitUntilSettled();
+		const resExit0 = readJson<any>(resultPath(fExit0.run.session_dir, dExit0.config.instance_id));
+		assert.equal(resExit0.result.status, "success");
+		assert.match(resExit0.result.detail, /\\x1b\[31mprefix\\x1b\[0m/);
+		assert.ok(resExit0.result.detail.length > 3000, `exit-0 detail must not be clipped (got ${resExit0.result.detail.length})`);
+
+		const fRej = await runFixture(t, {
 			topology: "graph",
-			task: `Oversize payload exit ${code}`,
+			task: "Reject detail clipped",
 			agents: [
 				{ node_id: "build", persona: "first", sub_task: "Build" },
-				{ kind: "command", node_id: "gate", depends_on: ["build"], command: process.execPath, args: ["-e", oversizeScript], decision: { on_reject: "build", max_revisions: 2 } },
+				{
+					kind: "command",
+					node_id: "gate",
+					depends_on: ["build"],
+					command: process.execPath,
+					args: ["-e", `console.log(JSON.stringify({ status: "success", summary: "fail", detail: ${JSON.stringify("\x1b[31mprefix\x1b[0m " + "R".repeat(3000))} })); process.exit(1);`],
+					decision: { on_reject: "build", max_revisions: 2 },
+				},
 			],
 		});
-		const bOver = fOver.nodes.get("build")! as ReturnType<typeof workerFromConfig>;
-		const gOver = fOver.nodes.get("gate")!;
-		await bOver.complete({ status: "success", summary: "Draft", detail: "v1" });
-		await gOver.deliverNotification(bOver);
-		const overRes = readJson<any>(resultPath(fOver.run.session_dir, `${gOver.config.instance_id}.1`));
-		assert.equal(overRes.result.status, "failure", `exit ${code} oversize serialized payload must fail closed`);
-		assert.equal(overRes.result.outputs?.verdict, undefined, `exit ${code} oversize serialized payload must yield no verdict`);
+		const bRej = fRej.nodes.get("build")! as ReturnType<typeof workerFromConfig>;
+		const gRej = fRej.nodes.get("gate")!;
+		await bRej.complete({ status: "success", summary: "Draft", detail: "v1" });
+		await gRej.deliverNotification(bRej);
+		const resRej = readJson<any>(resultPath(fRej.run.session_dir, `${gRej.config.instance_id}.1`));
+		assert.equal(resRej.result.status, "success");
+		assert.equal(resRej.result.outputs.verdict, "changes_requested");
+		const detailHeader = resRej.result.detail.split("\n\nstdout:")[0]!;
+		assert.ok(Array.from(detailHeader).length <= 1000, `reject detail header must be clipped <= 1000 code points, got ${Array.from(detailHeader).length}`);
 	}
 
 	// 4. Fidelity within limits (plain command node AND decision node exit 0 / exit 1):
