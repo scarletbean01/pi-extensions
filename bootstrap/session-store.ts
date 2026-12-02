@@ -2,7 +2,7 @@
 import type { InterventionPolicy } from "./intervention.ts";
 import { parseLearnedConstraintsSnapshot, type LearnedConstraintsSnapshot } from "./constraints.ts";
 import { parseLaneConfig, type LaneConfig, type RiskLaneAssessment } from "./lanes.ts";
-import { parseReviewPlan, type ReviewPlan } from "./review-plan.ts";
+import { parseReviewPlan, reviewLoopFor, type ReviewPlan } from "./review-plan.ts";
 import { closeSync, constants, existsSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
@@ -1333,6 +1333,32 @@ export function assertIdentityMatches(identity: unknown, expected: CompletionExp
 	return recorded;
 }
 
+function commandEvidenceSupportsSuccess(
+	rawReviewPlan: unknown,
+	recordedInstanceId: string,
+	result: BootstrapResult,
+	evidence: CommandEvidence,
+): boolean {
+	if (evidence.signal !== null || evidence.spawn_error !== undefined || evidence.termination_error !== undefined) {
+		return false;
+	}
+	const loop = reviewLoopFor(rawReviewPlan as ReviewPlan | undefined, recordedInstanceId);
+	if (!loop || loop.reviewer !== recordedInstanceId) {
+		return evidence.exit_code === 0;
+	}
+	const verdict = result.outputs?.[loop.field];
+	if (evidence.exit_code === 0) {
+		return verdict === loop.approve;
+	}
+	if (evidence.exit_code === null || !Number.isInteger(evidence.exit_code) || evidence.exit_code < 1 || evidence.exit_code > 255) {
+		return false;
+	}
+	if (loop.reject_exit_codes && !loop.reject_exit_codes.includes(evidence.exit_code)) {
+		return false;
+	}
+	return verdict === loop.reject;
+}
+
 /** Validate a persisted result against the node whose file it is. Throws a message suitable for the per-agent error. */
 export function parseCompletion(raw: unknown, expected: CompletionExpectation): WorkerCompletion {
 	if (!isRecord(raw) || !isRecord(raw.result)) throw new Error("malformed result record");
@@ -1362,14 +1388,14 @@ export function parseCompletion(raw: unknown, expected: CompletionExpectation): 
 	if (expected.kind === "command") {
 		if (result.command_evidence === undefined) throw new Error("missing command_evidence for command node result");
 		const evidence = parseCommandEvidence(result.command_evidence, expected);
-		if (result.status === "success" && (evidence.exit_code !== 0 || evidence.signal !== null || evidence.spawn_error !== undefined || evidence.termination_error !== undefined)) {
+		if (result.status === "success" && !commandEvidenceSupportsSuccess(raw.review_plan, recorded.instance_id, result, evidence)) {
 			throw new Error("command_evidence contradicts claimed success status");
 		}
 	} else if (expected.kind === "agent") {
 		if (result.command_evidence !== undefined) throw new Error("unexpected command_evidence on agent node result");
 	} else if (result.command_evidence !== undefined) {
 		const evidence = parseCommandEvidence(result.command_evidence);
-		if (result.status === "success" && (evidence.exit_code !== 0 || evidence.signal !== null || evidence.spawn_error !== undefined || evidence.termination_error !== undefined)) {
+		if (result.status === "success" && !commandEvidenceSupportsSuccess(raw.review_plan, recorded.instance_id, result, evidence)) {
 			throw new Error("command_evidence contradicts claimed success status");
 		}
 	}

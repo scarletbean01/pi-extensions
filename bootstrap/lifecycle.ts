@@ -408,7 +408,7 @@ function optionalTimeoutMs(value: unknown, field: string, min = 100, max = 86_40
 	return value as number;
 }
 
-const AGENT_ONLY_NODE_SETTINGS = ["persona", "name", "model", "thinking", "skills", "allowed_skills", "tools", "extensions", "intervention", "decision"] as const;
+const AGENT_ONLY_NODE_SETTINGS = ["persona", "name", "model", "thinking", "skills", "allowed_skills", "tools", "extensions", "intervention"] as const;
 const COMMAND_ONLY_NODE_SETTINGS = ["command", "args", "working_directory"] as const;
 
 /** Validate assignments and normalize the legacy `name` form into nodes. Chain order and links are derived here. */
@@ -1781,7 +1781,8 @@ export class BootstrapService {
 			...(warnings.length ? { warnings } : {}),
 			agents: mapped.map(({ node, def, extensions, resolvedModel, isolation }) => {
 				if (node.kind === "command") {
-					return { kind: "command" as const, node };
+					const decision = decisionPlan?.decisions.get(node.node_id);
+					return { kind: "command" as const, node, ...(decision ? { decision } : {}) };
 				}
 				const tools = def.tools.split(",").map(tool => tool.trim()).filter(Boolean);
 				if (!/^[^\s/:\0]+\/[^\s/\0]+(?:\/[^\s/\0]+)*$/.test(resolvedModel.model)) {
@@ -1926,8 +1927,15 @@ export class BootstrapService {
 		const decisions = new Map<string, PlannedDecision>();
 		for (const entry of definition.agents) {
 			if (!entry.decision) continue;
-			if (entry.node.kind === "command") {
-				throw new Error(`Node ${entry.node.node_id}: retained command node cannot declare decision`);
+			if (entry.decision.reject_exit_codes !== undefined) {
+				if (entry.node.kind !== "command") {
+					throw new Error(`Node ${entry.node.node_id}: retained agent node cannot declare reject_exit_codes`);
+				}
+				if (!Array.isArray(entry.decision.reject_exit_codes) || entry.decision.reject_exit_codes.length === 0 ||
+					!entry.decision.reject_exit_codes.every(c => typeof c === "number" && Number.isInteger(c) && c >= 1 && c <= 255) ||
+					new Set(entry.decision.reject_exit_codes).size !== entry.decision.reject_exit_codes.length) {
+					throw new Error(`Node ${entry.node.node_id}: retained decision has invalid reject_exit_codes`);
+				}
 			}
 			if (entry.decision.max_revisions > maxRevisionsCeiling) {
 				throw new Error(

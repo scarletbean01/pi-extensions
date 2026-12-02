@@ -1377,7 +1377,7 @@ test("planning checks the decision contract, feedback target and revision bounds
 	assert.throws(() => f.service.plan(withDecision({ on_reject: "reviewer" })), /strict ancestor/);
 	assert.throws(() => f.service.plan(withDecision({ on_reject: "nonexistent" })), /strict ancestor/);
 	assert.throws(() => f.service.plan(withDecision({ max_revisions: 0 })), /max_revisions.*between 1 and 10/);
-	assert.throws(() => f.service.plan(withDecision({ field: "missing" })), /output_contract.*enum/);
+	assert.throws(() => f.service.plan(withDecision({ approve: "ship_it" })), /output_contract.*enum/);
 	assert.throws(() => f.service.plan(withDecision({ reject: "approve" })), /output_contract.*enum/);
 	assert.throws(() => f.service.plan(withDecision({ max_revisions: 11 })), /max_revisions.*between 1 and 10/);
 	assert.throws(() => f.service.plan(withDecision({ on_exhausted: "invalid" as "failed" })), /on_exhausted.*needs_attention or failed/);
@@ -1388,6 +1388,171 @@ test("planning checks the decision contract, feedback target and revision bounds
 	assert.throws(() => f.service.plan({ ...request, agents: [
 		builder, reviewer, { ...reviewer, node_id: "second-reviewer" },
 	] }), /loop bodies overlap/);
+});
+
+test("decision shorthand defaults, output_contract auto-merge, conflict rejection, and staged plan round-trip", async t => {
+	const f = fixture(t);
+	const shorthandReq: GenerateRequest = {
+		...f.request,
+		topology: "graph",
+		agents: [
+			{ persona: "first", node_id: "builder", sub_task: "Build" },
+			{
+				persona: "second",
+				node_id: "reviewer",
+				depends_on: ["builder"],
+				sub_task: "Review",
+				decision: { on_reject: "builder" },
+			},
+		],
+	};
+	const explicitReq: GenerateRequest = {
+		...f.request,
+		topology: "graph",
+		agents: [
+			{ persona: "first", node_id: "builder", sub_task: "Build" },
+			{
+				persona: "second",
+				node_id: "reviewer",
+				depends_on: ["builder"],
+				sub_task: "Review",
+				output_contract: {
+					required_fields: ["verdict"],
+					properties: { verdict: { type: "string", enum: ["approve", "changes_requested"] } },
+				},
+				decision: { field: "verdict", approve: "approve", reject: "changes_requested", on_reject: "builder" },
+			},
+		],
+	};
+
+	const shortPlan = f.service.plan(shorthandReq);
+	const explicitPlan = f.service.plan(explicitReq);
+	const shortReviewer = shortPlan.agents.find(a => a.node_id === "reviewer")!;
+	assert.deepEqual(shortReviewer.decision, {
+		field: "verdict",
+		approve: "approve",
+		reject: "changes_requested",
+		on_reject: "builder",
+		on_exhausted: "needs_attention",
+		loop_body: ["builder", "reviewer"],
+		max_revisions: 3,
+		max_revisions_source: "built-in",
+	});
+	assert.deepEqual(shortReviewer.output_contract, {
+		required_fields: ["verdict"],
+		properties: { verdict: { type: "string", enum: ["approve", "changes_requested"] } },
+	});
+	assert.equal(shortPlan.fingerprint, explicitPlan.fingerprint, "shorthand defaults must match explicit decision+contract fingerprint");
+
+	// Existing output_contract fields/artifacts are preserved when auto-merging verdict.
+	const mergedReq: GenerateRequest = {
+		...shorthandReq,
+		agents: [
+			shorthandReq.agents[0],
+			{
+				...shorthandReq.agents[1],
+				output_contract: {
+					required_fields: ["notes"],
+					properties: { notes: { type: "string" } },
+					require_artifacts: true,
+				},
+			},
+		],
+	};
+	const mergedReviewer = f.service.plan(mergedReq).agents.find(a => a.node_id === "reviewer")!;
+	assert.deepEqual(mergedReviewer.output_contract, {
+		required_fields: ["notes", "verdict"],
+		properties: {
+			notes: { type: "string" },
+			verdict: { type: "string", enum: ["approve", "changes_requested"] },
+		},
+		require_artifacts: true,
+	});
+
+	// Already-explicit required:true property keeps output_contract unmutated.
+	const requiredPropReq: GenerateRequest = {
+		...shorthandReq,
+		agents: [
+			shorthandReq.agents[0],
+			{
+				...shorthandReq.agents[1],
+				output_contract: {
+					properties: { verdict: { type: "string", required: true, enum: ["approve", "changes_requested"] } },
+				},
+			},
+		],
+	};
+	const requiredPropReviewer = f.service.plan(requiredPropReq).agents.find(a => a.node_id === "reviewer")!;
+	assert.equal(requiredPropReviewer.output_contract?.required_fields, undefined);
+
+	// Conflicting explicit output_contract.properties[field] fails planning closed.
+	for (const badContract of [
+		{ required_fields: ["verdict"], properties: { verdict: { type: "boolean" as const } } },
+		{ required_fields: ["verdict"], properties: { verdict: { type: "string" as const, enum: ["approve", "reject"] } } },
+		{ required_fields: ["verdict"], properties: { verdict: { type: "string" as const, enum: ["approve", "changes_requested", "extra"] } } },
+		{ required_fields: ["verdict"], properties: { verdict: { type: "string" as const, enum: ["approve", "changes_requested"], min_length: 10 } } },
+	]) {
+		assert.throws(() => f.service.plan({
+			...shorthandReq,
+			agents: [shorthandReq.agents[0], { ...shorthandReq.agents[1], output_contract: badContract }],
+		}), /output_contract.*enum/);
+	}
+	assert.throws(() => f.service.plan({
+		...shorthandReq,
+		agents: [shorthandReq.agents[0], { ...shorthandReq.agents[1], decision: { approve: "same", reject: "same", on_reject: "builder" } }],
+	}), /approve and reject/);
+
+	// Staged plan round-trip works with shorthand decision.
+	const staged = f.service.stagePlan(shorthandReq);
+	const launched = await f.service.generateFromPlanId(staged.plan_id, "staged-shorthand-1");
+	assert.equal(launched.status, "applied", launched.error);
+	assert.equal(launched.review_plan?.loops[0]?.field, "verdict");
+	assert.equal(launched.review_plan?.loops[0]?.approve, "approve");
+	assert.equal(launched.review_plan?.loops[0]?.reject, "changes_requested");
+});
+
+test("reject_exit_codes planning validation allows deduplicated 1..255 on command nodes and rejects invalid or agent usage", t => {
+	const f = fixture(t);
+	// Forbidden on agent nodes
+	assert.throws(() => f.service.plan({
+		...f.request,
+		topology: "graph",
+		agents: [
+			{ persona: "first", node_id: "builder", sub_task: "Build" },
+			{ persona: "second", node_id: "reviewer", depends_on: ["builder"], sub_task: "Review", decision: { on_reject: "builder", reject_exit_codes: [1] } },
+		],
+	}), /reviewer.*reject_exit_codes/i);
+
+	// Invalid reject_exit_codes values on command nodes fail planning closed
+	for (const badCodes of [[], [0], [256], [-1], [1.5], ["1"], null] as unknown[]) {
+		assert.throws(() => f.service.plan({
+			...f.request,
+			topology: "graph",
+			agents: [
+				{ persona: "first", node_id: "builder", sub_task: "Build" },
+				{ kind: "command", node_id: "gate", command: process.execPath, depends_on: ["builder"], decision: { on_reject: "builder", reject_exit_codes: badCodes as number[] } },
+			],
+		}), /reject_exit_codes/);
+	}
+
+	// Valid reject_exit_codes deduplicates & sorts and auto-merges output_contract
+	const cmdPlan = f.service.plan({
+		...f.request,
+		topology: "graph",
+		agents: [
+			{ persona: "first", node_id: "builder", sub_task: "Build" },
+			{ kind: "command", node_id: "gate", command: process.execPath, depends_on: ["builder"], decision: { on_reject: "builder", reject_exit_codes: [2, 1, 2] } },
+		],
+	});
+	const gate = cmdPlan.agents.find(a => a.node_id === "gate")!;
+	assert.deepEqual(gate.decision?.reject_exit_codes, [1, 2]);
+	assert.equal(gate.decision?.field, "verdict");
+	assert.equal(gate.decision?.approve, "approve");
+	assert.equal(gate.decision?.reject, "changes_requested");
+	assert.deepEqual(gate.output_contract, {
+		required_fields: ["verdict"],
+		properties: { verdict: { type: "string", enum: ["approve", "changes_requested"] } },
+	});
 });
 
 test("a decision verdict must be a required output field", t => {

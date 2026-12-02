@@ -207,11 +207,6 @@ test("Slice 1 negative guards: planning and factory draft reject invalid command
 		["tools", { tools: ["bash"] }],
 		["extensions", { extensions: ["coms.ts"] }],
 		["intervention", { intervention: { choices: [{ choice_id: "stop", label: "Stop" }] } }],
-		["decision", {
-			depends_on: ["upstream"],
-			output_contract: { required_fields: ["verdict"], properties: { verdict: { type: "string", enum: ["approve", "reject"] } } },
-			decision: { field: "verdict", approve: "approve", reject: "reject", on_reject: "upstream" },
-		}],
 	];
 	for (const [setting, extra] of agentOnlyCases) {
 		const cmdEntry = {
@@ -220,10 +215,7 @@ test("Slice 1 negative guards: planning and factory draft reject invalid command
 			command: process.execPath,
 			...extra,
 		};
-		const agents = setting === "decision"
-			? [{ node_id: "upstream", persona: "first", sub_task: "Work" }, cmdEntry]
-			: [cmdEntry];
-		const req = { topology: "graph" as const, task: `Reject ${setting}`, project_cwd: f.cwd, agents };
+		const req = { topology: "graph" as const, task: `Reject ${setting}`, project_cwd: f.cwd, agents: [cmdEntry] };
 		assert.throws(
 			() => f.service.plan(req as any, model),
 			(err: Error) => err.message.includes("bad_cmd_node") && err.message.includes(setting),
@@ -236,8 +228,8 @@ test("Slice 1 negative guards: planning and factory draft reject invalid command
 		);
 	}
 
-	// Chain decision on command node also rejected (and planDecisions unit seam rejects it independently)
-	assert.throws(() => f.service.plan({
+	// Command decision nodes ARE allowed in node-form chains, graphs, and factory definitions (ADR 0007), while reject_exit_codes is forbidden on agent nodes
+	const cmdChainPlan = f.service.plan({
 		topology: "chain",
 		task: "Chain decision on command",
 		project_cwd: f.cwd,
@@ -247,30 +239,31 @@ test("Slice 1 negative guards: planning and factory draft reject invalid command
 				kind: "command",
 				node_id: "gate_cmd",
 				command: process.execPath,
-				output_contract: { required_fields: ["verdict"], properties: { verdict: { type: "string", enum: ["approve", "reject"] } } },
-				decision: { field: "verdict", approve: "approve", reject: "reject", on_reject: "build" },
+				decision: { on_reject: "build", reject_exit_codes: [2, 1, 2] },
 			},
 		],
-	} as any, model), (err: Error) => err.message.includes("gate_cmd") && err.message.includes("decision"));
+	}, model);
+	assert.deepEqual(cmdChainPlan.agents[1].decision?.reject_exit_codes, [1, 2]);
+	assert.equal(cmdChainPlan.agents[1].decision?.field, "verdict");
 
 	const emptyLimits = validateGraphLimits("test", undefined);
 	assert.throws(() => planDecisions(
 		{
 			topology: "graph",
-			task: "Direct planDecisions check",
+			task: "Agent reject_exit_codes check",
 			project_cwd: f.cwd,
 			agents: [
 				{ node_id: "build", persona: "first", sub_task: "Build" },
-				{ kind: "command", node_id: "gate_cmd", command: process.execPath, depends_on: ["build"], decision: { field: "verdict", approve: "approve", reject: "reject", on_reject: "build" } },
+				{ node_id: "review_agent", persona: "second", depends_on: ["build"], sub_task: "Review", decision: { on_reject: "build", reject_exit_codes: [1] } },
 			],
 		} as any,
 		[
 			{ node_id: "build", persona: "first", sub_task: "Build", inbound_edges: [] },
-			{ kind: "command", node_id: "gate_cmd", persona: "gate_cmd", command: process.execPath, args: [], working_directory: f.cwd, sub_task: "Run", inbound_edges: ["build"] },
+			{ node_id: "review_agent", persona: "second", sub_task: "Review", inbound_edges: ["build"] },
 		],
 		emptyLimits,
 		emptyLimits,
-	), (err: Error) => err.message.includes("gate_cmd") && err.message.includes("decision"));
+	), (err: Error) => err.message.includes("review_agent") && err.message.includes("reject_exit_codes"));
 
 	// Reject command-only settings on an agent node, naming node and setting
 	for (const [setting, extra] of [
@@ -1473,9 +1466,24 @@ test("Guards & Compatibility: v7/v5 gating, v1-command & agent-with-cmd rejectio
 	(badIntervention.agents[1].node as any).intervention = { choices: [{ choice_id: "go", label: "Go" }] };
 	assert.throws(() => f.service.prepareFromDefinition(badIntervention, { checkHerdrEnv: false }), /retained command node cannot declare intervention/);
 
-	const badDecision = structuredClone(validRetained);
-	(badDecision.agents[1] as any).decision = { field: "verdict", approve: "yes", reject: "no", on_reject: "prep", max_revisions: 1, on_exhausted: "needs_attention" };
-	assert.throws(() => f.service.prepareFromDefinition(badDecision, { checkHerdrEnv: false }), /retained command node cannot declare decision/);
+	const validCmdDecision = f.service.prepareDefinition({
+		topology: "graph",
+		task: "Retained command decision checks",
+		project_cwd: f.cwd,
+		agents: [
+			{ node_id: "prep", persona: "first", sub_task: "Prep" },
+			{ kind: "command", node_id: "ret_cmd", command: process.execPath, args: ["-e", "process.exit(0)"], depends_on: ["prep"], decision: { on_reject: "prep", reject_exit_codes: [1] } },
+		],
+	}, { ...model, thinkingLevel: "low" });
+	f.service.prepareFromDefinition(structuredClone(validCmdDecision), { checkHerdrEnv: false });
+
+	const badRejectCodes = structuredClone(validCmdDecision);
+	(badRejectCodes.agents[1] as any).decision = { ...validCmdDecision.agents[1].decision, reject_exit_codes: [0] };
+	assert.throws(() => f.service.prepareFromDefinition(badRejectCodes, { checkHerdrEnv: false }), /invalid reject_exit_codes/);
+
+	const agentRejectCodes = structuredClone(validCmdDecision);
+	(agentRejectCodes.agents[0] as any).decision = { field: "verdict", approve: "approve", reject: "changes_requested", on_reject: "prep", max_revisions: 1, on_exhausted: "needs_attention", loop_body: ["prep"], max_revisions_source: "built-in", reject_exit_codes: [1] };
+	assert.throws(() => f.service.prepareFromDefinition(agentRejectCodes, { checkHerdrEnv: false }), /retained agent node cannot declare reject_exit_codes/);
 
 	for (const forbidden of ["model", "thinking", "tools", "skills", "extensions", "system_prompt"] as const) {
 		const badField = structuredClone(validRetained);
@@ -1484,7 +1492,7 @@ test("Guards & Compatibility: v7/v5 gating, v1-command & agent-with-cmd rejectio
 	}
 
 	// 4. Direct validateDraftShape checks for command vs agent fields
-	for (const forbiddenKey of ["model", "thinking", "skills", "allowed_skills", "tools", "extensions", "intervention", "decision", "persona", "name"] as const) {
+	for (const forbiddenKey of ["model", "thinking", "skills", "allowed_skills", "tools", "extensions", "intervention", "persona", "name"] as const) {
 		assert.throws(() => validateDraftShape({
 			topology: "graph", task: "Draft check", project_cwd: f.cwd,
 			agents: [{ kind: "command", node_id: "c1", command: "echo", [forbiddenKey]: "bad" }],
@@ -4442,6 +4450,425 @@ test("Slice T4b: factory settlement, inspect, queue, and readOnlyReport show nee
 			{ instance_id: "a2-contender", node_id: "contender", persona_name: "first" },
 		],
 	}).admitted, false);
+});
+
+import { readFinalization as readReviewFinalization, revisionReserved } from "./review-loop.ts";
+import { publicInspect as inspectFactoryDefinition } from "../factory/viewer/inspect.ts";
+
+test("Command decision node: exit 0 approves, non-zero rejects with sanitized clipped excerpts, revision fixes and approves, and downstream runs", async t => {
+	const f = await runFixture(t, {
+		topology: "graph",
+		task: "Command decision revision loop",
+		cleanup: "on_success",
+		cleanup_settle_ms: 0,
+		agents: [
+			{ node_id: "build", persona: "first", sub_task: "Build until gate passes" },
+			{
+				kind: "command",
+				node_id: "gate",
+				depends_on: ["build"],
+				command: process.execPath,
+				args: [
+					"-e",
+					`const fs = require("node:fs"); if (fs.existsSync("fixed.flag")) { console.log("ALL_PASSED"); process.exit(0); } console.log("STDOUT_FAIL_INFO"); console.error("\\x1b[31mTEST_FAIL\\x1b[0m\\x07"); process.exit(1);`,
+				],
+				decision: { on_reject: "build", max_revisions: 2 },
+			},
+			{
+				kind: "command",
+				node_id: "pkg",
+				depends_on: ["gate"],
+				command: process.execPath,
+				args: ["-e", `require("node:fs").writeFileSync("packaged.flag", "done"); console.log(JSON.stringify({ packaged: true }))`],
+			},
+		],
+	});
+
+	const build = f.nodes.get("build")! as ReturnType<typeof workerFromConfig>;
+	const gate = f.nodes.get("gate")!;
+	const pkg = f.nodes.get("pkg")!;
+
+	// Intercept build's attempt 2 before_agent_start message to verify clipped sanitized command output reaches it.
+	const origBuildBeforeStart = build.beforeStart;
+	let revisionPromptText = "";
+	build.beforeStart = async (event: any) => {
+		const res = await origBuildBeforeStart(event);
+		if (res?.message?.customType === "bootstrap-revision-assignment") {
+			revisionPromptText = res.message.content;
+		}
+		return res;
+	};
+
+	// Attempt 1: build completes -> gate exits 1 -> rejects with verdict=changes_requested, sanitized excerpts, parked state
+	await build.complete({ status: "success", summary: "Draft 1", detail: "no flag yet" });
+	await gate.deliverNotification(build);
+
+	const gate1Path = resultPath(f.run.session_dir, `${gate.config.instance_id}.1`);
+	const gate1 = parseCompletion(readJson(gate1Path), {
+		run_id: f.run.task_id,
+		instance_id: gate.config.instance_id,
+		node_id: "gate",
+		persona_name: "gate",
+		attempt_id: `${gate.config.instance_id}.1`,
+		kind: "command",
+		command: gate.config.command,
+		args: gate.config.args,
+		working_directory: gate.config.working_directory,
+		version: COMMAND_VERSION,
+	});
+	assert.equal(gate1.result.status, "success");
+	assert.deepEqual(gate1.result.outputs, { verdict: "changes_requested" });
+	assert.equal(gate1.result.command_evidence?.exit_code, 1);
+	assert.match(gate1.result.command_evidence?.stderr_excerpt ?? "", /TEST_FAIL/);
+	assert.equal(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(gate1.result.command_evidence?.stderr_excerpt ?? ""), false, "control chars must be stripped/escaped from excerpt");
+	assert.equal(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(gate1.result.detail), false, "control chars must be stripped/escaped from detail");
+	assert.equal(revisionReserved(f.run.session_dir, f.run.task_id, f.run.review_plan!.loops[0], 2), true);
+	assert.equal(readReviewFinalization(f.run.session_dir, f.run.task_id, f.run.review_plan!.loops[0], gate.config.instance_id), undefined);
+
+	const midStatus = f.status();
+	assert.equal(midStatus.outcome.terminal, false);
+	assert.equal(midStatus.agents.find(a => a.node_id === "gate")?.parked, true);
+
+	// Attempt 2: build receives revision feedback containing sanitized command output, fixes flag, completes -> gate approves -> pkg runs
+	await build.deliverNotification(gate);
+	assert.match(revisionPromptText, /TEST_FAIL/);
+	assert.match(revisionPromptText, /STDOUT_FAIL_INFO/);
+	assert.match(revisionPromptText, /verdict="changes_requested"/);
+	assert.equal(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(revisionPromptText), false, "revision message must not contain raw control chars");
+
+	writeFileSync(join(f.cwd, "fixed.flag"), "ok");
+	await build.complete({ status: "success", summary: "Draft 2", detail: "fixed flag" });
+	await gate.deliverNotification(build);
+
+	const gate2Path = resultPath(f.run.session_dir, `${gate.config.instance_id}.2`);
+	const gate2 = parseCompletion(readJson(gate2Path), {
+		run_id: f.run.task_id,
+		instance_id: gate.config.instance_id,
+		node_id: "gate",
+		persona_name: "gate",
+		attempt_id: `${gate.config.instance_id}.2`,
+		kind: "command",
+		command: gate.config.command,
+		args: gate.config.args,
+		working_directory: gate.config.working_directory,
+		version: COMMAND_VERSION,
+	});
+	assert.equal(gate2.result.status, "success");
+	assert.deepEqual(gate2.result.outputs, { verdict: "approve" });
+	assert.equal(gate2.result.command_evidence?.exit_code, 0);
+	assert.ok(readReviewFinalization(f.run.session_dir, f.run.task_id, f.run.review_plan!.loops[0], gate.config.instance_id));
+
+	await pkg.deliverNotification(gate);
+	assert.equal(existsSync(join(f.cwd, "packaged.flag")), true);
+
+	const finalStatus = await f.service.statusWithCleanup(f.run.task_id, f.cwd);
+	assert.equal(finalStatus.outcome.state, "succeeded");
+	assert.equal(finalStatus.manifest.status, "cleaned", JSON.stringify(finalStatus.manifest.cleanup_errors));
+});
+
+test("Command decision node: unexpected exit codes, spawn/timeout/signal/unconfirmed-kill settle loop immediately without spending revision budget; max_revisions exhausts cleanly", async t => {
+	// 1. Unexpected exit code (outside reject_exit_codes) -> status: "failure", NO verdict, NO revision reserved
+	const fUnexp = await runFixture(t, {
+		topology: "graph",
+		task: "Unexpected exit code settles loop",
+		agents: [
+			{ node_id: "build", persona: "first", sub_task: "Build" },
+			{
+				kind: "command",
+				node_id: "gate",
+				depends_on: ["build"],
+				command: process.execPath,
+				args: ["-e", "console.error('fatal config error'); process.exit(2);"],
+				decision: { on_reject: "build", reject_exit_codes: [1], max_revisions: 3 },
+			},
+			{ node_id: "after", persona: "second", depends_on: ["gate"], sub_task: "After" },
+		],
+	});
+	const bUnexp = fUnexp.nodes.get("build")! as ReturnType<typeof workerFromConfig>;
+	const gUnexp = fUnexp.nodes.get("gate")!;
+	const aUnexp = fUnexp.nodes.get("after")! as ReturnType<typeof workerFromConfig>;
+	await bUnexp.complete({ status: "success", summary: "Draft", detail: "ok" });
+	await gUnexp.deliverNotification(bUnexp);
+
+	const gUnexpRes = readJson<any>(resultPath(fUnexp.run.session_dir, `${gUnexp.config.instance_id}.1`));
+	assert.equal(gUnexpRes.result.status, "failure");
+	assert.equal(gUnexpRes.result.outputs?.verdict, undefined);
+	assert.equal(gUnexpRes.result.command_evidence.exit_code, 2);
+	assert.equal(revisionReserved(fUnexp.run.session_dir, fUnexp.run.task_id, fUnexp.run.review_plan!.loops[0], 2), false, "unexpected exit must not spend revision budget");
+	assert.ok(readReviewFinalization(fUnexp.run.session_dir, fUnexp.run.task_id, fUnexp.run.review_plan!.loops[0], gUnexp.config.instance_id));
+	assert.equal(fUnexp.status().agents.find(a => a.node_id === "after")?.execution, "blocked");
+	assert.equal(fUnexp.status().outcome.state, "failed");
+
+	// 2. Spawn error, timeout, and signal termination -> status: "failure", NO verdict, NO revision reserved
+	for (const errCase of [
+		{ name: "spawn", command: "/nonexistent/binary/command-decision-missing", args: [] as string[], extra: {} },
+		{ name: "timeout", command: process.execPath, args: ["-e", "setTimeout(() => {}, 5000)"], extra: { task_timeout_ms: 150 } },
+		{ name: "signal", command: process.execPath, args: ["-e", "process.kill(process.pid, 'SIGTERM')"], extra: {} },
+	]) {
+		const fx = await runFixture(t, {
+			topology: "graph",
+			task: `Command decision ${errCase.name}`,
+			agents: [
+				{ node_id: "build", persona: "first", sub_task: "Build" },
+				{
+					kind: "command",
+					node_id: "gate",
+					depends_on: ["build"],
+					command: errCase.command,
+					args: errCase.args,
+					...errCase.extra,
+					decision: { on_reject: "build", max_revisions: 2 },
+				},
+			],
+		});
+		const b = fx.nodes.get("build")! as ReturnType<typeof workerFromConfig>;
+		const g = fx.nodes.get("gate")!;
+		await b.complete({ status: "success", summary: "Draft", detail: "ok" });
+		await g.deliverNotification(b);
+		const res = readJson<any>(resultPath(fx.run.session_dir, `${g.config.instance_id}.1`));
+		assert.equal(res.result.status, "failure", `${errCase.name} must record failure`);
+		assert.equal(res.result.outputs?.verdict, undefined, `${errCase.name} must have no verdict`);
+		assert.equal(revisionReserved(fx.run.session_dir, fx.run.task_id, fx.run.review_plan!.loops[0], 2), false, `${errCase.name} must not reserve revision`);
+		assert.ok(readReviewFinalization(fx.run.session_dir, fx.run.task_id, fx.run.review_plan!.loops[0], g.config.instance_id));
+		assert.equal(fx.status().outcome.state, "failed");
+	}
+
+	// 3. Unconfirmed process-group termination -> needs_attention disposition, NO result, NO revision reserved
+	const pgRun = await fUnexp.service.generate({
+		topology: "graph",
+		task: "Unconfirmed kill on command decision",
+		project_cwd: fUnexp.cwd,
+		agents: [
+			{ node_id: "build", persona: "first", sub_task: "Build" },
+			{ kind: "command", node_id: "gate", depends_on: ["build"], write_paths: ["src"], command: process.execPath, args: ["-e", "process.exit(1)"], decision: { on_reject: "build" } },
+		],
+	}, model);
+	const pgBuild = workerFromConfig(t, join(pgRun.session_dir, "a1-build.config.json"), { model });
+	await pgBuild.start();
+	await pgBuild.beforeStart();
+	await pgBuild.complete({ status: "success", summary: "Draft", detail: "ok" });
+	const pgGateCfgPath = join(pgRun.session_dir, "a2-gate.config.json");
+	const pgGateDriver = createCommandDriver(pgGateCfgPath, {
+		skipComsServer: true,
+		pollMs: 10,
+		killProcessGroup: async () => false,
+		processGroupAlive: () => true,
+	});
+	await pgGateDriver.start();
+	await pgGateDriver.beforeStart({
+		systemPrompt: "BASE",
+		messageType: "custom",
+		message: {
+			customType: "coms-inbound",
+			details: { sender_session: "session-a1-build" },
+			content: pgBuild.sent.findLast(c => c.name === "coms_send")!.params.prompt,
+		},
+	});
+	await pgGateDriver.waitUntilSettled();
+	assert.equal(existsSync(resultPath(pgRun.session_dir, "a2-gate.1")), false);
+	assert.equal(parseDisposition(readJson(dispositionPath(pgRun.session_dir, "a2-gate.1")), { run_id: pgRun.task_id, instance_id: "a2-gate", attempt_id: "a2-gate.1" }).state, "needs_attention");
+	assert.equal(revisionReserved(pgRun.session_dir, pgRun.task_id, pgRun.review_plan!.loops[0], 2), false);
+
+	// 4. Exhausting max_revisions=1 with on_exhausted="failed" settles loop as failed
+	const fExh = await runFixture(t, {
+		topology: "graph",
+		task: "Exhausted command decision",
+		agents: [
+			{ node_id: "build", persona: "first", sub_task: "Build" },
+			{ kind: "command", node_id: "gate", depends_on: ["build"], command: process.execPath, args: ["-e", "console.error('still failing'); process.exit(1)"], decision: { on_reject: "build", max_revisions: 1, on_exhausted: "failed" } },
+			{ node_id: "after", persona: "second", depends_on: ["gate"], sub_task: "After" },
+		],
+	});
+	const bExh = fExh.nodes.get("build")! as ReturnType<typeof workerFromConfig>;
+	const gExh = fExh.nodes.get("gate")!;
+	const aExh = fExh.nodes.get("after")! as ReturnType<typeof workerFromConfig>;
+	await bExh.complete({ status: "success", summary: "B1", detail: "v1" });
+	await gExh.deliverNotification(bExh);
+	await bExh.deliverNotification(gExh);
+	await bExh.complete({ status: "success", summary: "B2", detail: "v2" });
+	await gExh.deliverNotification(bExh);
+	assert.ok(readReviewFinalization(fExh.run.session_dir, fExh.run.task_id, fExh.run.review_plan!.loops[0], gExh.config.instance_id));
+	assert.equal(fExh.status().agents.find(a => a.node_id === "gate")?.execution, "failed");
+	assert.equal(fExh.status().agents.find(a => a.node_id === "after")?.execution, "blocked");
+	assert.equal(fExh.status().outcome.state, "failed");
+});
+
+test("Command decision node: stdout envelope contradictions, anti-forgery, and artifact requirements", async t => {
+	const cases = [
+		{ name: "exit 0 partial envelope", code: 0, stdout: JSON.stringify({ status: "partial", summary: "not done" }) },
+		{ name: "exit 0 failure envelope", code: 0, stdout: JSON.stringify({ status: "failure", summary: "errored" }) },
+		{ name: "exit 0 contradictory verdict", code: 0, stdout: JSON.stringify({ outputs: { verdict: "changes_requested" } }) },
+		{ name: "exit 1 forged approve envelope", code: 1, stdout: JSON.stringify({ outputs: { verdict: "approve" } }) },
+		{ name: "exit 1 forged approve plain json", code: 1, stdout: JSON.stringify({ verdict: "approve" }) },
+		{ name: "exit 1 failure envelope", code: 1, stdout: JSON.stringify({ status: "failure", summary: "crashed" }) },
+	];
+	for (const c of cases) {
+		const fx = await runFixture(t, {
+			topology: "graph",
+			task: `Envelope guard ${c.name}`,
+			agents: [
+				{ node_id: "build", persona: "first", sub_task: "Build" },
+				{
+					kind: "command",
+					node_id: "gate",
+					depends_on: ["build"],
+					command: process.execPath,
+					args: ["-e", `process.stdout.write(${JSON.stringify(c.stdout)}); process.exit(${c.code});`],
+					decision: { on_reject: "build" },
+				},
+			],
+		});
+		const b = fx.nodes.get("build")! as ReturnType<typeof workerFromConfig>;
+		const g = fx.nodes.get("gate")!;
+		await b.complete({ status: "success", summary: "Draft", detail: "ok" });
+		await g.deliverNotification(b);
+		const res = readJson<any>(resultPath(fx.run.session_dir, `${g.config.instance_id}.1`));
+		assert.equal(res.result.status, "failure", `${c.name} must fail closed`);
+		assert.equal(res.result.outputs?.verdict, undefined, `${c.name} must not record a verdict`);
+		assert.equal(revisionReserved(fx.run.session_dir, fx.run.task_id, fx.run.review_plan!.loops[0], 2), false, `${c.name} must not reserve revision`);
+		assert.equal(fx.status().outcome.state, "failed");
+	}
+
+	// Required artifact paths honored on command decision approval: missing fails closed, present approves with sha256
+	const fArtMissing = await runFixture(t, {
+		topology: "graph",
+		task: "Command decision missing artifact",
+		agents: [
+			{ node_id: "build", persona: "first", sub_task: "Build" },
+			{
+				kind: "command",
+				node_id: "gate",
+				depends_on: ["build"],
+				command: process.execPath,
+				args: ["-e", "process.exit(0)"],
+				output_contract: { required_artifact_paths: ["dist/report.txt"] },
+				decision: { on_reject: "build" },
+			},
+		],
+	});
+	const bArtM = fArtMissing.nodes.get("build")! as ReturnType<typeof workerFromConfig>;
+	const gArtM = fArtMissing.nodes.get("gate")!;
+	await bArtM.complete({ status: "success", summary: "Draft", detail: "ok" });
+	await gArtM.deliverNotification(bArtM);
+	const artMRes = readJson<any>(resultPath(fArtMissing.run.session_dir, `${gArtM.config.instance_id}.1`));
+	assert.equal(artMRes.result.status, "failure");
+	assert.equal(artMRes.result.outputs?.verdict, undefined);
+
+	const fArtOk = await runFixture(t, {
+		topology: "graph",
+		task: "Command decision present artifact",
+		agents: [
+			{ node_id: "build", persona: "first", sub_task: "Build" },
+			{
+				kind: "command",
+				node_id: "gate",
+				depends_on: ["build"],
+				command: process.execPath,
+				args: ["-e", `const fs = require("node:fs"); fs.mkdirSync("dist", { recursive: true }); fs.writeFileSync("dist/report.txt", "ok"); process.exit(0);`],
+				output_contract: { required_artifact_paths: ["dist/report.txt"] },
+				decision: { on_reject: "build" },
+			},
+		],
+	});
+	const bArtOk = fArtOk.nodes.get("build")! as ReturnType<typeof workerFromConfig>;
+	const gArtOk = fArtOk.nodes.get("gate")!;
+	await bArtOk.complete({ status: "success", summary: "Draft", detail: "ok" });
+	await gArtOk.deliverNotification(bArtOk);
+	const artOkRes = readJson<any>(resultPath(fArtOk.run.session_dir, `${gArtOk.config.instance_id}.1`));
+	assert.equal(artOkRes.result.status, "success");
+	assert.equal(artOkRes.result.outputs.verdict, "approve");
+	assert.equal(artOkRes.result.artifacts?.[0]?.path, "dist/report.txt");
+	assert.ok(artOkRes.result.artifacts?.[0]?.sha256);
+});
+
+test("Command decision node: real subprocess + real Unix Coms sockets revision loop and factory publish/inspect/launch", async t => {
+	const f = serviceFixture(t, ["first"], { independentStateRoots: true });
+	const extensionDir = realpathSync(join(import.meta.dirname, ".."));
+	const runnerPath = join(extensionDir, "bootstrap", "command-runner.ts");
+	const spawnedRunners: ReturnType<typeof spawn>[] = [];
+	t.after(() => {
+		for (const p of spawnedRunners) {
+			try { if (p.pid) process.kill(-p.pid, "SIGKILL"); } catch { /* ignore */ }
+		}
+	});
+
+	const realLoopRun = await f.service.generate({
+		topology: "graph",
+		task: "Real subprocess command decision loop",
+		project_cwd: f.cwd,
+		agents: [
+			{
+				kind: "command",
+				node_id: "cmd_build",
+				command: process.execPath,
+				args: [
+					"-e",
+					`const fs = require("node:fs"); if (fs.existsSync("attempt1.seen")) { fs.writeFileSync("built.flag", "v2"); console.log("built v2"); } else { fs.writeFileSync("attempt1.seen", "1"); console.log("built v1"); }`,
+				],
+			},
+			{
+				kind: "command",
+				node_id: "cmd_gate",
+				depends_on: ["cmd_build"],
+				command: process.execPath,
+				args: [
+					"-e",
+					`const fs = require("node:fs"); if (fs.existsSync("built.flag")) { console.log("gate pass"); process.exit(0); } console.error("missing built.flag"); process.exit(1);`,
+				],
+				decision: { on_reject: "cmd_build", reject_exit_codes: [1], max_revisions: 2 },
+			},
+		],
+	}, model);
+	assert.equal(realLoopRun.status, "applied", realLoopRun.error);
+
+	for (const entry of realLoopRun.pane_manifest) {
+		const cfgPath = join(realLoopRun.session_dir, `${entry.instance_id}.config.json`);
+		const child = spawn(process.execPath, ["--experimental-strip-types", runnerPath, "--bootstrap-worker-config", cfgPath], {
+			cwd: f.cwd,
+			detached: true,
+			stdio: "ignore",
+		});
+		spawnedRunners.push(child);
+	}
+	await Promise.all(spawnedRunners.map(child => new Promise<void>((resolveChild, rejectChild) => {
+		const timer = setTimeout(() => rejectChild(new Error("Timed out waiting for command-runner subprocesses")), 20_000);
+		child.on("exit", code => {
+			clearTimeout(timer);
+			if (code === 0) resolveChild();
+			else rejectChild(new Error(`command-runner exited with code ${code}`));
+		});
+	})));
+
+	const finalStatus = f.service.status(realLoopRun.task_id, f.cwd);
+	assert.equal(finalStatus.outcome.state, "succeeded");
+	const gateAgent = finalStatus.agents.find(a => a.node_id === "cmd_gate")!;
+	assert.equal(gateAgent.attempt_id, `${gateAgent.instance_id}.2`);
+	assert.equal(gateAgent.last_verdict, "approve");
+	assert.equal(gateAgent.finalized, true);
+
+	// Factory publish + summarizeNodePolicies + viewer inspect support command decision nodes
+	const factory = factoryOperations(join(f.root, "factory-state", "factories.sqlite"), f.service);
+	const receipt = factory({
+		action: "publish",
+		name: "cmd-decision-factory",
+		sessionModel: { ...model, thinkingLevel: "low" },
+		draft: {
+			topology: "graph",
+			task: "Factory with command decision node",
+			project_cwd: f.cwd,
+			agents: [
+				{ node_id: "build", persona: "first", sub_task: "Build" },
+				{ kind: "command", node_id: "check", command: process.execPath, args: ["-e", "process.exit(0)"], depends_on: ["build"], decision: { on_reject: "build", reject_exit_codes: [1] } },
+			],
+		},
+	});
+	const inspected = factory({ action: "inspect", factory_id: receipt.factory_id });
+	assert.equal(inspected.node_policies?.check?.kind, "command");
+	const viewerInspect = inspectFactoryDefinition(inspected as any, receipt.factory_id);
+	const checkNode = viewerInspect.definition.nodes.find((n: any) => n.id === "check")!;
+	assert.equal(checkNode.kind, "command");
+	assert.equal((checkNode.decision as any).field, "verdict");
+	assert.deepEqual((checkNode.decision as any).reject_exit_codes, [1]);
 });
 
 

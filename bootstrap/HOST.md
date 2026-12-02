@@ -39,6 +39,7 @@ Worker active tools are right-sized per node and `collaboration_mode`:
 - `bootstrap_verify` is active only when the node declares non-empty `required_checks` (directly or via `output_contract`).
 - `bootstrap_read_input` is active only when the node has inbound edges, belongs to a loop body, runs in `collaborative`/`legacy` mode, or had any brief field truncated.
 - `bootstrap_request_direction` is active only when human intervention is enabled on a factory-managed run.
+- `kind: "command"` nodes (including deterministic `decision` gates with optional `reject_exit_codes`) run directly under `bootstrap/command-runner.ts` rather than a Pi agent session and expose no interactive agent tools; exit codes, sanitized excerpts, and risk-lane gates govern loop approval, rejection, and blocking.
 
 ## Operations
 

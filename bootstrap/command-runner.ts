@@ -17,7 +17,7 @@ import {
 	type ArtifactMetadata, type TaskInputRecord, type UpstreamIndex,
 } from "./contracts.ts";
 import { requiredChecksOf } from "./evidence.ts";
-import { captureLaneSnapshot, laneBeforePath } from "./lanes.ts";
+import { evaluateDecisionApprovalRiskLane, captureLaneSnapshot, laneBeforePath, prepareLaneSnapshot, writePreparedLaneSnapshot } from "./lanes.ts";
 import {
 	claimHandoff, claimJoinHandoff, evaluateHandoff, evaluateJoinHandoff, handoffClaimPath, handoffNotification,
 	handoffOfferPath, handoffSourceScope, inputDigest, isLegacyClaim, markHandoffQueued, offerHandoff,
@@ -37,7 +37,7 @@ import {
 } from "./ownership.ts";
 import {
 	attemptKey, attemptNumber, blockedReviewForwardEdge, deadLoopMembers, finalizeMemberAfterDecision, finalizeReview,
-	readFinalization, reserveRevision, reviewLoopFor, reviewRoutes, reviewVerdict, settleReviewFailure,
+	readFinalization, reserveRevision, reviewLoopFor, reviewRoutes, reviewVerdict, revisionReserved, settleReviewFailure, type ReviewLoop,
 } from "./review-loop.ts";
 import {
 	atomicJson, commandProcessGroupPath, completionRecord, delay, dispositionPath, dispositionRecord, errorMessage,
@@ -86,10 +86,28 @@ export function buildCommandEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJ
 	return filtered;
 }
 
+function sanitizeExcerptControlChars(text: string): string {
+	const normalized = text.replace(/\r\n?/g, "\n");
+	let out = "";
+	for (const ch of normalized) {
+		if (ch === "\n" || ch === "\t") {
+			out += ch;
+			continue;
+		}
+		const cp = ch.codePointAt(0)!;
+		if ((cp >= 0x00 && cp <= 0x1f) || (cp >= 0x7f && cp <= 0x9f) || cp === 0x2028 || cp === 0x2029 || /\p{Cf}/u.test(ch)) {
+			out += cp <= 0xff ? `\\x${cp.toString(16).padStart(2, "0")}` : `\\u${cp.toString(16).padStart(4, "0")}`;
+			continue;
+		}
+		out += ch;
+	}
+	return out;
+}
+
 function clipExcerpt(text: string): string | undefined {
-	const trimmed = text.trim();
-	if (!trimmed) return undefined;
-	return trimmed.length <= MAX_EXCERPT_CHARS ? trimmed : `${trimmed.slice(0, MAX_EXCERPT_CHARS - 1)}…`;
+	const sanitized = sanitizeExcerptControlChars(text).trim();
+	if (!sanitized) return undefined;
+	return sanitized.length <= MAX_EXCERPT_CHARS ? sanitized : `${sanitized.slice(0, MAX_EXCERPT_CHARS - 1)}…`;
 }
 
 function discoverDeclaredArtifacts(
@@ -117,46 +135,64 @@ function discoverDeclaredArtifacts(
 	return found.length ? found : undefined;
 }
 
+interface ParsedStdoutPayload {
+	isEnvelope: boolean;
+	declaredStatus?: BootstrapResult["status"];
+	summary?: string;
+	detail?: string;
+	outputs?: Record<string, unknown>;
+	artifacts?: ArtifactMetadata[];
+	metrics?: Record<string, number>;
+	warnings?: string[];
+	next_steps?: string[];
+}
+
+function parseStdoutJsonPayload(stdout: string): ParsedStdoutPayload {
+	const trimmed = stdout.trim();
+	if (!trimmed.startsWith("{")) return { isEnvelope: false };
+	try {
+		const parsed = JSON.parse(trimmed) as unknown;
+		if (!isRecord(parsed)) return { isEnvelope: false };
+		const looksEnvelope = ("outputs" in parsed && isRecord(parsed.outputs))
+			|| ("status" in parsed && ["success", "partial", "failure"].includes(String(parsed.status)) && typeof parsed.summary === "string");
+		if (looksEnvelope) {
+			const declaredStatus = (parsed.status === "success" || parsed.status === "partial" || parsed.status === "failure")
+				? parsed.status : undefined;
+			return {
+				isEnvelope: true,
+				...(declaredStatus ? { declaredStatus } : {}),
+				...(typeof parsed.summary === "string" && parsed.summary.trim() ? { summary: parsed.summary } : {}),
+				...(typeof parsed.detail === "string" ? { detail: parsed.detail } : {}),
+				...(isRecord(parsed.outputs) ? { outputs: { ...parsed.outputs } } : {}),
+				...(Array.isArray(parsed.artifacts) ? { artifacts: parsed.artifacts as ArtifactMetadata[] } : {}),
+				...(isRecord(parsed.metrics) ? { metrics: parsed.metrics as Record<string, number> } : {}),
+				...(Array.isArray(parsed.warnings) ? { warnings: parsed.warnings as string[] } : {}),
+				...(Array.isArray(parsed.next_steps) ? { next_steps: parsed.next_steps as string[] } : {}),
+			};
+		}
+		return { isEnvelope: false, outputs: { ...parsed } };
+	} catch {
+		return { isEnvelope: false };
+	}
+}
+
 function parseCommandResultFromStdout(
 	stdout: string,
 	config: WorkerConfig,
 	evidence: CommandEvidence,
+	decisionLoop?: ReviewLoop,
 ): BootstrapResult {
-	const trimmed = stdout.trim();
-	let summary = `Command ${config.command} exited with code 0`;
-	let detail = clipExcerpt(stdout) ?? `Command ${config.command} succeeded with no output.`;
-	let outputs: Record<string, unknown> | undefined;
-	let artifacts: ArtifactMetadata[] | undefined;
-	let metrics: Record<string, number> | undefined;
-	let warnings: string[] | undefined;
-	let next_steps: string[] | undefined;
-	let declaredStatus: BootstrapResult["status"] | undefined;
-
-	if (trimmed.startsWith("{")) {
-		try {
-			const parsed = JSON.parse(trimmed) as unknown;
-			if (isRecord(parsed)) {
-				const looksEnvelope = ("outputs" in parsed && isRecord(parsed.outputs))
-					|| ("status" in parsed && ["success", "partial", "failure"].includes(String(parsed.status)) && typeof parsed.summary === "string");
-				if (looksEnvelope) {
-					if (parsed.status === "success" || parsed.status === "partial" || parsed.status === "failure") {
-						declaredStatus = parsed.status;
-					}
-					if (typeof parsed.summary === "string" && parsed.summary.trim()) summary = parsed.summary;
-					if (typeof parsed.detail === "string") detail = parsed.detail;
-					if (isRecord(parsed.outputs)) outputs = parsed.outputs;
-					if (Array.isArray(parsed.artifacts)) artifacts = parsed.artifacts as ArtifactMetadata[];
-					if (isRecord(parsed.metrics)) metrics = parsed.metrics as Record<string, number>;
-					if (Array.isArray(parsed.warnings)) warnings = parsed.warnings as string[];
-					if (Array.isArray(parsed.next_steps)) next_steps = parsed.next_steps as string[];
-				} else {
-					outputs = parsed;
-				}
-			}
-		} catch {
-			// Non-JSON stdout is allowed if no structured contract requires JSON fields.
-		}
-	}
+	const parsed = parseStdoutJsonPayload(stdout);
+	let summary = parsed.summary ?? `Command ${config.command} exited with code 0`;
+	let detail = parsed.detail !== undefined
+		? sanitizeExcerptControlChars(parsed.detail)
+		: (clipExcerpt(stdout) ?? `Command ${config.command} succeeded with no output.`);
+	let outputs = parsed.outputs ? { ...parsed.outputs } : undefined;
+	let artifacts = parsed.artifacts;
+	const metrics = parsed.metrics;
+	const warnings = parsed.warnings;
+	const next_steps = parsed.next_steps;
+	const declaredStatus = parsed.declaredStatus;
 
 	if (artifacts === undefined) {
 		artifacts = discoverDeclaredArtifacts(config.output_contract, config.project_cwd, config.session_dir);
@@ -168,14 +204,29 @@ function parseCommandResultFromStdout(
 		instance_id: config.instance_id,
 	});
 
+	let status: BootstrapResult["status"] = declaredStatus && declaredStatus !== "success" ? "failure" : "success";
+	if (status !== "success") {
+		summary = `Command exited 0 with non-success status (${declaredStatus})`;
+		if (decisionLoop && outputs) delete outputs[decisionLoop.field];
+	} else if (decisionLoop) {
+		if (outputs && Object.hasOwn(outputs, decisionLoop.field) && outputs[decisionLoop.field] !== decisionLoop.approve) {
+			status = "failure";
+			summary = `Command exited 0 but stdout output ${JSON.stringify(decisionLoop.field)} (${JSON.stringify(outputs[decisionLoop.field])}) contradicted approve verdict (${JSON.stringify(decisionLoop.approve)})`;
+			detail = `${summary}\n${detail}`;
+			delete outputs[decisionLoop.field];
+		} else {
+			outputs = { ...(outputs ?? {}), [decisionLoop.field]: decisionLoop.approve };
+		}
+	}
+
 	const candidate: BootstrapResult = {
 		agent_name: config.persona_name,
 		node_id: config.node_id,
-		status: declaredStatus && declaredStatus !== "success" ? "failure" : "success",
+		status,
 		summary,
 		detail,
 		...(enrichedArtifacts !== undefined ? { artifacts: enrichedArtifacts } : {}),
-		...(outputs !== undefined ? { outputs } : {}),
+		...(outputs !== undefined && Object.keys(outputs).length > 0 ? { outputs } : {}),
 		...(metrics !== undefined ? { metrics } : {}),
 		...(warnings !== undefined ? { warnings } : {}),
 		...(next_steps !== undefined ? { next_steps } : {}),
@@ -198,11 +249,105 @@ function parseCommandResultFromStdout(
 			candidate.status = "failure";
 			candidate.summary = `Command exited 0 but failed contract/verification: ${blockers.join("; ")}`;
 			candidate.detail = `${candidate.summary}\n${detail}`;
+			if (decisionLoop && candidate.outputs) {
+				delete candidate.outputs[decisionLoop.field];
+				if (Object.keys(candidate.outputs).length === 0) delete candidate.outputs;
+			}
 		}
-	} else {
-		candidate.summary = `Command exited 0 with non-success status (${declaredStatus})`;
 	}
 
+	return candidate;
+}
+
+function buildNonZeroDecisionResult(
+	exitCode: number,
+	stdoutText: string,
+	stderrText: string,
+	config: WorkerConfig,
+	evidence: CommandEvidence,
+	decisionLoop: ReviewLoop,
+): BootstrapResult {
+	const stdoutEx = clipExcerpt(stdoutText);
+	const stderrEx = clipExcerpt(stderrText);
+	const excerptBlock = [stderrEx ? `stderr:\n${stderrEx}` : undefined, stdoutEx ? `stdout:\n${stdoutEx}` : undefined].filter(Boolean).join("\n\n");
+	const expectedReject = decisionLoop.reject_exit_codes
+		? decisionLoop.reject_exit_codes.includes(exitCode)
+		: (exitCode >= 1 && exitCode <= 255);
+	if (!expectedReject) {
+		const why = `Command exited with unexpected code ${exitCode} (expected 0 or reject_exit_codes [${decisionLoop.reject_exit_codes!.join(", ")}])`;
+		return {
+			agent_name: config.persona_name,
+			node_id: config.node_id,
+			status: "failure",
+			summary: why,
+			detail: [why, excerptBlock].filter(Boolean).join("\n"),
+			command_evidence: evidence,
+		};
+	}
+
+	const parsed = parseStdoutJsonPayload(stdoutText);
+	if (parsed.isEnvelope && parsed.declaredStatus && parsed.declaredStatus !== "success") {
+		const why = `Command exited with code ${exitCode} and stdout envelope declared non-success status (${parsed.declaredStatus})`;
+		return {
+			agent_name: config.persona_name,
+			node_id: config.node_id,
+			status: "failure",
+			summary: why,
+			detail: [why, excerptBlock].filter(Boolean).join("\n"),
+			command_evidence: evidence,
+		};
+	}
+	if (parsed.outputs && Object.hasOwn(parsed.outputs, decisionLoop.field) && parsed.outputs[decisionLoop.field] !== decisionLoop.reject) {
+		const why = `Command exited with code ${exitCode} but stdout output ${JSON.stringify(decisionLoop.field)} (${JSON.stringify(parsed.outputs[decisionLoop.field])}) contradicted reject verdict (${JSON.stringify(decisionLoop.reject)})`;
+		return {
+			agent_name: config.persona_name,
+			node_id: config.node_id,
+			status: "failure",
+			summary: why,
+			detail: [why, excerptBlock].filter(Boolean).join("\n"),
+			command_evidence: evidence,
+		};
+	}
+
+	const outputs: Record<string, unknown> = { ...(parsed.outputs ?? {}), [decisionLoop.field]: decisionLoop.reject };
+	const artifacts = parsed.artifacts ?? discoverDeclaredArtifacts(config.output_contract, config.project_cwd, config.session_dir);
+	const enrichedArtifacts = enrichArtifactsWithProvenance(artifacts, config.project_cwd, config.session_dir, {
+		node_id: config.node_id,
+		attempt_id: config.attempt_id ?? config.instance_id,
+		instance_id: config.instance_id,
+	});
+	const defaultSummary = `Command ${config.command} exited with code ${exitCode} (rejected: ${decisionLoop.reject})`;
+	const summary = parsed.summary ?? defaultSummary;
+	const detail = parsed.detail !== undefined
+		? sanitizeExcerptControlChars(parsed.detail)
+		: [`Command ${config.command} exited with code ${exitCode} (${decisionLoop.field}=${decisionLoop.reject})`, excerptBlock].filter(Boolean).join("\n");
+
+	const candidate: BootstrapResult = {
+		agent_name: config.persona_name,
+		node_id: config.node_id,
+		status: "success",
+		summary,
+		detail,
+		...(enrichedArtifacts !== undefined ? { artifacts: enrichedArtifacts } : {}),
+		outputs,
+		...(parsed.metrics !== undefined ? { metrics: parsed.metrics } : {}),
+		...(parsed.warnings !== undefined ? { warnings: parsed.warnings } : {}),
+		...(parsed.next_steps !== undefined ? { next_steps: parsed.next_steps } : {}),
+		command_evidence: evidence,
+	};
+
+	const blockers: string[] = [];
+	if (config.output_contract) {
+		blockers.push(...validateOutputContract(config.output_contract, candidate, config.project_cwd, config.session_dir));
+	}
+	blockers.push(...validateArtifactHashes(candidate.artifacts, config.project_cwd, config.session_dir, config.node_id));
+	if (blockers.length) {
+		candidate.status = "failure";
+		candidate.summary = `Command exited ${exitCode} but failed contract validation: ${blockers.join("; ")}`;
+		candidate.detail = `${candidate.summary}\n${detail}`;
+		delete candidate.outputs![decisionLoop.field];
+		if (Object.keys(candidate.outputs!).length === 0) delete candidate.outputs;
+	}
 	return candidate;
 }
 
@@ -221,6 +366,7 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 	let released = false;
 	let started = false;
 	let completed = false;
+	let delivered = false;
 	let holdForAttention = false;
 	let ownershipAdmitted = false;
 	let startedAt: number | undefined;
@@ -399,7 +545,27 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 		}
 	};
 
-	const endWithoutExecuting = (state: DispositionState, reason: string, causes: CauseRef[], errMsg?: string, commandEvidence?: CommandEvidence, cfg = config) => {
+	const settleReviewDisposition = (cfg: WorkerConfig, dispFile: string, settleOptions?: { suppressCapacityEscalation?: boolean }) => {
+		if (!ownLoop(cfg) || !existsSync(dispFile)) return;
+		try {
+			const disposition = parseDisposition(readJson<unknown>(dispFile), ownExpectation(cfg));
+			if (disposition.state === "blocked" || disposition.state === "cancelled") {
+				settleReviewFailure(cfg, disposition, undefined, settleOptions);
+			}
+		} catch (error) {
+			recordFailure(`Review settlement failed: ${errorMessage(error)}`, cfg);
+		}
+	};
+
+	const endWithoutExecuting = (
+		state: DispositionState,
+		reason: string,
+		causes: CauseRef[],
+		errMsg?: string,
+		commandEvidence?: CommandEvidence,
+		cfg = config,
+		settleOptions?: { suppressCapacityEscalation?: boolean },
+	) => {
 		const dispFile = dispositionPath(cfg.session_dir, activeKey(cfg));
 		if (state !== "needs_attention" && (ownershipAdmitted || existsSync(ownershipPath(cfg.session_dir, cfg.instance_id)))) {
 			try {
@@ -409,9 +575,12 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 				recordFailure(ownMsg, cfg);
 				if (!existsSync(resultPath(cfg.session_dir, activeKey(cfg))) && !existsSync(dispFile)) {
 					try {
-						atomicJson(dispFile, dispositionRecord(cfg, "needs_attention", ownMsg, [{ node_id: cfg.node_id, state: "needs_attention", reason: ownMsg }], new Date().toISOString(), commandEvidence));
+						const record = dispositionRecord(cfg, "needs_attention", ownMsg, [{ node_id: cfg.node_id, state: "needs_attention", reason: ownMsg }], new Date().toISOString(), commandEvidence);
+						if (cfg.review_plan) publishExclusive(dispFile, JSON.stringify(record, null, 2) + "\n", Boolean(cfg.factory_managed));
+						else atomicJson(dispFile, record);
 					} catch { /* ignore */ }
 				}
+				if (cfg !== config) config = cfg;
 				completed = true;
 				heartbeat(cfg);
 				settleNow();
@@ -420,9 +589,13 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 		}
 		if (!existsSync(resultPath(cfg.session_dir, activeKey(cfg))) && !existsSync(dispFile)) {
 			try {
-				atomicJson(dispFile, dispositionRecord(cfg, state, reason, causes, new Date().toISOString(), commandEvidence));
+				const record = dispositionRecord(cfg, state, reason, causes, new Date().toISOString(), commandEvidence);
+				if (cfg.review_plan) publishExclusive(dispFile, JSON.stringify(record, null, 2) + "\n", Boolean(cfg.factory_managed));
+				else atomicJson(dispFile, record);
 			} catch { /* ignore */ }
 		}
+		settleReviewDisposition(cfg, dispFile, settleOptions);
+		if (cfg !== config) config = cfg;
 		completed = true;
 		if (state === "needs_attention") {
 			holdForAttention = true;
@@ -433,7 +606,7 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 	};
 
 	const failClosedAttention = (message: string, commandEvidence?: CommandEvidence, cfg = config) => {
-		if (completed) return;
+		if (cfg === config && completed) return;
 		endWithoutExecuting(
 			"needs_attention",
 			message,
@@ -445,7 +618,7 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 	};
 
 	const failClosedCancelError = (message: string, commandEvidence?: CommandEvidence, cfg = config) => {
-		if (completed) return;
+		if (cfg === config && completed) return;
 		recordFailure(message, cfg);
 		endWithoutExecuting(
 			"needs_attention",
@@ -458,11 +631,13 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 	};
 
 	const recordCancelled = (reason: string, commandEvidence?: CommandEvidence, settled = false, cfg = config) => {
-		if (completed) return;
-		if (started && !settled && reason.startsWith("Cancelled by fail-fast policy") && !commandEvidence) return;
+		if (!cfg || (cfg === config && completed)) return;
+		if (cfg === config && started && !settled && reason.startsWith("Cancelled by fail-fast policy") && !commandEvidence) return;
 		if (existsSync(resultPath(cfg.session_dir, activeKey(cfg)))) {
-			completed = true;
-			settleNow();
+			if (cfg === config) {
+				completed = true;
+				settleNow();
+			}
 			return;
 		}
 		try {
@@ -470,6 +645,7 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 			if (!claim.won && claim.claim.outcome !== "cancelled") return;
 		} catch (error) {
 			recordFailure(`unusable outcome claim: ${errorMessage(error)}`, cfg);
+			if (cfg !== config) config = cfg;
 			completed = true;
 			settleNow();
 			return;
@@ -773,6 +949,7 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 			};
 		}
 
+		const decisionLoop = loop && loop.reviewer === config.instance_id ? loop : undefined;
 		let result: BootstrapResult;
 		if (timedOutReason) {
 			result = {
@@ -783,14 +960,12 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 				detail: [timedOutReason, clipExcerpt(stderrText), clipExcerpt(stdoutText)].filter(Boolean).join("\n"),
 				command_evidence: evidence,
 			};
-		} else if (spawnError || terminationError || childResult.signal !== null || childResult.exitCode !== 0) {
+		} else if (spawnError || terminationError || childResult.signal !== null) {
 			const why = spawnError
 				? `Command failed to spawn (${cmd}): ${spawnError}`
 				: terminationError
 				? `Command termination could not be confirmed (${cmd}): ${terminationError}`
-				: childResult.signal !== null
-				? `Command killed by signal ${childResult.signal}`
-				: `Command exited with code ${childResult.exitCode}`;
+				: `Command killed by signal ${childResult.signal}`;
 			result = {
 				agent_name: config.persona_name,
 				node_id: config.node_id,
@@ -799,10 +974,30 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 				detail: [why, clipExcerpt(stderrText), clipExcerpt(stdoutText)].filter(Boolean).join("\n"),
 				command_evidence: evidence,
 			};
+		} else if (childResult.exitCode !== 0) {
+			if (decisionLoop && childResult.exitCode !== null) {
+				result = buildNonZeroDecisionResult(childResult.exitCode, stdoutText, stderrText, config, evidence, decisionLoop);
+			} else {
+				const why = `Command exited with code ${childResult.exitCode}`;
+				result = {
+					agent_name: config.persona_name,
+					node_id: config.node_id,
+					status: "failure",
+					summary: why,
+					detail: [why, clipExcerpt(stderrText), clipExcerpt(stdoutText)].filter(Boolean).join("\n"),
+					command_evidence: evidence,
+				};
+			}
 		} else {
-			result = parseCommandResultFromStdout(stdoutText, config, evidence);
+			result = parseCommandResultFromStdout(stdoutText, config, evidence, decisionLoop);
 		}
 		return { result, evidence };
+	};
+
+	const stripDecisionVerdict = (candidate: BootstrapResult, field: string) => {
+		if (!candidate.outputs) return;
+		delete candidate.outputs[field];
+		if (Object.keys(candidate.outputs).length === 0) delete candidate.outputs;
 	};
 
 	const executeAdmittedCommand = async () => {
@@ -824,11 +1019,70 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 		}
 		if (!result) return;
 
+		const loop = ownLoop(config);
+		const reviewer = loop?.reviewer === config.instance_id;
+		const attempt = attemptNumber(config.attempt_id);
+		const durableReview = Boolean(config.factory_managed);
+
+		if (config.lanes && loop && reviewer && result.status === "success" && reviewVerdict(loop, result) === "approve") {
+			const gate = evaluateDecisionApprovalRiskLane({
+				sessionDir: config.session_dir,
+				runId: config.task_id,
+				projectCwd: config.project_cwd,
+				lanes: config.lanes,
+				reviewPlan: config.review_plan,
+				loopMembers: loop.members,
+				reviewerInstance: loop.reviewer,
+				nodeId: config.node_id,
+				instanceId: config.instance_id,
+				attempt,
+				factoryManaged: config.factory_managed,
+				intervention: undefined,
+				decisionApprovedByHuman: false,
+				requiredChecks: config.required_checks,
+				outputContract: config.output_contract,
+				upstreamContracts: config.upstream_contracts,
+				durable: durableReview,
+			});
+			if (gate.outcome === "blocked") {
+				endWithoutExecuting("blocked", gate.blocked.reason, gate.blocked.causes, gate.blocked.reason, evidence, config, { suppressCapacityEscalation: true });
+				return;
+			}
+			if (gate.outcome === "check_blockers" || gate.outcome === "needs_human") {
+				result.status = "failure";
+				result.summary = gate.message;
+				result.detail = `${gate.message}\n${result.detail}`;
+				stripDecisionVerdict(result, loop.field);
+			}
+		}
+
+		let preparedAfter: ReturnType<typeof prepareLaneSnapshot> | undefined;
+		if (config.lanes && loop && reviewer) {
+			try {
+				preparedAfter = prepareLaneSnapshot({
+					sessionDir: config.session_dir,
+					kind: "after",
+					runId: config.task_id,
+					reviewer: loop.reviewer,
+					nodeId: config.node_id,
+					attempt,
+					projectCwd: config.project_cwd,
+					durable: durableReview,
+				});
+			} catch (error) {
+				result.status = "failure";
+				const msg = `Failed to capture post-attempt risk-lane snapshot: ${errorMessage(error)}`;
+				result.summary = msg;
+				result.detail = `${msg}\n${result.detail}`;
+				stripDecisionVerdict(result, loop.field);
+			}
+		}
+
 		const key = activeKey(config);
 		const path = resultPath(config.session_dir, key);
 		try {
 			options.beforeOutcomeClaim?.();
-			const claim = claimOutcome(config.session_dir, cancelIdentity(), "completed", new Date().toISOString(), key);
+			const claim = claimOutcome(config.session_dir, cancelIdentity(), "completed", new Date().toISOString(), key, durableReview);
 			if (!claim.won) {
 				const cancel = readCancellation();
 				if (cancel.error) {
@@ -841,6 +1095,18 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 		} catch (error) {
 			failClosedCancelError(`unusable outcome claim: ${errorMessage(error)}`, evidence);
 			return;
+		}
+
+		if (preparedAfter) {
+			try {
+				writePreparedLaneSnapshot(preparedAfter);
+			} catch (error) {
+				result.status = "failure";
+				const msg = `Failed to persist post-attempt risk-lane snapshot: ${errorMessage(error)}`;
+				result.summary = msg;
+				result.detail = `${msg}\n${result.detail}`;
+				if (loop) stripDecisionVerdict(result, loop.field);
+			}
 		}
 
 		const completion = completionRecord(config, result, "pending", new Date().toISOString());
@@ -865,76 +1131,151 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 			}
 
 			completed = true;
-			if (ownershipAdmitted) persistOwnership("released");
-			if (result.status === "failure" && failurePolicyOf(config) === "fail_fast") {
+			if (predecessorTimer) { clearInterval(predecessorTimer); predecessorTimer = undefined; }
+			if (!loop || !config.write_paths?.length) persistOwnership("released");
+			const publishFailure = (reason: string) => {
+				if (failurePolicyOf(config) !== "fail_fast") return;
 				try {
 					publishFailFast({
 						sessionDir: config.session_dir,
 						taskId: config.task_id,
 						token: config.token,
-						cause: { node_id: config.node_id, instance_id: config.instance_id, state: "failed", reason: result.summary },
+						cause: { node_id: config.node_id, instance_id: config.instance_id, state: "failed", reason },
 					});
 				} catch { /* best effort */ }
-			}
+			};
+			if (result.status === "failure") publishFailure(result.summary);
 
 			const outbound = config.outbound_edges ?? (config.successor ? [config.successor] : []);
-			if (outbound.length === 0) {
+			let suppressHandoff = false;
+			if (loop) {
+				const verdict = reviewer ? reviewVerdict(loop, result) : undefined;
+				const decision = readFinalization(config.session_dir, config.task_id, loop, loop.reviewer);
+				const execution = { ...executionFromResult(result.status), reason: result.summary };
+				if (decision) {
+					finalizeReview(config.session_dir, config.task_id, loop, attempt, undefined, decision.finalized_by, { force: true });
+					if (!reviewer && attempt > attemptNumber(decision.attempt_id)) {
+						finalizeMemberAfterDecision(config.session_dir, config.task_id, loop, config.instance_id, attempt, decision.finalized_by);
+					}
+					suppressHandoff = verdict !== "approve";
+					if (reviewer && decision.exhausted?.state === "failed") publishFailure(decision.exhausted.reason);
+				} else if (result.status === "failure") {
+					settleReviewFailure(config, execution);
+				} else if (reviewer) {
+					const exhausted = verdict === "reject"
+						? await reserveRevision(config.session_dir, config.task_id, config.review_plan!, loop, attempt + 1, durableReview)
+						: undefined;
+					const lateDecision = readFinalization(config.session_dir, config.task_id, loop, loop.reviewer);
+					if (lateDecision) {
+						finalizeReview(config.session_dir, config.task_id, loop, attempt, undefined, lateDecision.finalized_by, { force: true });
+						suppressHandoff = verdict !== "approve";
+						if (lateDecision.exhausted?.state === "failed") publishFailure(lateDecision.exhausted.reason);
+					} else {
+						if (verdict !== "reject" || exhausted) {
+							finalizeReview(
+								config.session_dir,
+								config.task_id,
+								loop,
+								attempt,
+								exhausted,
+								loop.reviewer,
+								config.factory_managed ? { managed: { plan: config.review_plan!, nonSuccess: !verdict } } : undefined,
+							);
+						}
+						if (exhausted) {
+							suppressHandoff = true;
+							if (loop.on_exhausted === "failed") publishFailure(exhausted);
+						}
+					}
+				} else if (attempt > 1) {
+					for (const dest of outbound) {
+						if (!loop.members.includes(dest)) continue;
+						const successor = parseWorkerConfig(readJson<unknown>(join(config.session_dir, `${dest}.config.json`)));
+						const adm = admissionForEdge({ ...successor, predecessor_attempt: attempt }, config.instance_id, { completion });
+						if (!adm.admit && adm.outcome === "blocked") {
+							settleReviewFailure(config, execution, adm);
+							suppressHandoff = true;
+							break;
+						}
+					}
+				}
+				if (ownershipAdmitted && (readFinalization(config.session_dir, config.task_id, loop, config.instance_id) || readFinalization(config.session_dir, config.task_id, loop, loop.reviewer))) {
+					persistOwnership("released");
+				}
+			}
+
+			const deadMembers = !suppressHandoff && loop && (!reviewer || (result.status === "success" && reviewVerdict(loop, result) === "reject"))
+				? deadLoopMembers(config.session_dir, loop, config.roster ?? [], config.instance_id)
+				: [];
+			const routes = suppressHandoff || deadMembers.length
+				? []
+				: config.review_plan && completion.identity
+				? reviewRoutes(config.session_dir, completion.identity, config.review_plan, result, outbound)
+				: outbound.map(instance => ({ instance, attempt: 1 }));
+
+			if (routes.length === 0) {
 				completion.delivery = "not_required";
 				atomicJson(path, completion);
+			} else {
+				const edgeDeliveries: Record<string, EdgeDeliveryState> = {};
+				const failedEdges: Array<[string, string]> = [];
+				const sourceScope = handoffSourceScope(config, config.instance_id);
+				for (const { instance: dest, attempt: destinationAttempt } of routes) {
+					let offer: HandoffOffer | undefined;
+					try {
+						const ready = parseWorkerReady(readJson<unknown>(readyPath(config.session_dir, dest)));
+						if (ready.task_id !== config.task_id || ready.token !== config.token || ready.instance_id !== dest) {
+							throw new Error(`Successor ${dest} readiness identity mismatch`);
+						}
+						offer = config.handoff_protocol
+							? offerHandoff(config, completion, path, undefined, undefined, dest, sourceScope, destinationAttempt)
+							: undefined;
+						const msg = handoffNotification(config, offer, path, result.status === "failure");
+						const res = await sendNotification(dest, msg);
+						if (!res.delivered) {
+							throw new Error(res.error ?? `Failed to deliver handoff notification to ${dest}`);
+						}
+						if (offer) offer = markHandoffQueued(config, offer, undefined, sourceScope);
+						edgeDeliveries[dest] = {
+							state: "sent",
+							...(offer ? { handoff_id: offer.handoff_id } : {}),
+							updated_at: new Date().toISOString(),
+						};
+					} catch (edgeError) {
+						const reason = errorMessage(edgeError);
+						const handoffId = offer?.handoff_id;
+						edgeDeliveries[dest] = {
+							state: "failed",
+							...(handoffId ? { handoff_id: handoffId } : {}),
+							error: reason,
+							updated_at: new Date().toISOString(),
+						};
+						failedEdges.push([dest, reason]);
+					}
+				}
+				if (config.topology === "graph" || config.outbound_edges !== undefined) {
+					completion.edge_deliveries = edgeDeliveries;
+				}
+				completion.delivery = failedEdges.length === 0 ? "sent" : "failed";
+				if (failedEdges.length) {
+					completion.delivery_error = failedEdges.map(([dest, reason]) => `${dest}: ${reason}`).join("; ");
+				}
+				atomicJson(path, completion);
+			}
+
+			delivered = completion.delivery === "sent" || completion.delivery === "not_required"
+				|| (Boolean(config.review_plan && completion.identity) && routes.length > 0 && reviewDeliveryClaimed(config.session_dir, completion, routes));
+			const finalized = !loop || Boolean(readFinalization(config.session_dir, config.task_id, loop, config.instance_id))
+				|| Boolean(readFinalization(config.session_dir, config.task_id, loop, loop.reviewer));
+			if (finalized || holdForAttention || !delivered) {
+				if (ownershipAdmitted) persistOwnership("released");
 				heartbeat();
 				settleNow();
 				return;
 			}
-
-			const edgeDeliveries: Record<string, EdgeDeliveryState> = {};
-			const queuedOffers: HandoffOffer[] = [];
-			const failedEdges: Array<[string, string]> = [];
-			for (const dest of outbound) {
-				let offer: HandoffOffer | undefined;
-				try {
-					const ready = parseWorkerReady(readJson<unknown>(readyPath(config.session_dir, dest)));
-					if (ready.task_id !== config.task_id || ready.token !== config.token || ready.instance_id !== dest) {
-						throw new Error(`Successor ${dest} readiness identity mismatch`);
-					}
-					const destinationAttempt = attemptNumber(config.attempt_id);
-					offer = config.handoff_protocol
-						? offerHandoff(config, completion, path, undefined, undefined, dest, config.instance_id, destinationAttempt)
-						: undefined;
-					const msg = handoffNotification(config, offer, path, result.status === "failure");
-					const res = await sendNotification(dest, msg);
-					if (!res.delivered) {
-						throw new Error(res.error ?? `Failed to deliver handoff notification to ${dest}`);
-					}
-					if (offer) offer = markHandoffQueued(config, offer, undefined, config.instance_id);
-					if (offer) queuedOffers.push(offer);
-					edgeDeliveries[dest] = {
-						state: "sent",
-						...(offer ? { handoff_id: offer.handoff_id } : {}),
-						updated_at: new Date().toISOString(),
-					};
-				} catch (edgeError) {
-					const reason = errorMessage(edgeError);
-					const handoffId = offer?.handoff_id;
-					edgeDeliveries[dest] = {
-						state: "failed",
-						...(handoffId ? { handoff_id: handoffId } : {}),
-						error: reason,
-						updated_at: new Date().toISOString(),
-					};
-					failedEdges.push([dest, reason]);
-				}
-			}
-
-			if (config.topology === "graph" || config.outbound_edges !== undefined) {
-				completion.edge_deliveries = edgeDeliveries;
-			}
-			completion.delivery = failedEdges.length === 0 ? "sent" : "failed";
-			if (failedEdges.length) {
-				completion.delivery_error = failedEdges.map(([dest, reason]) => `${dest}: ${reason}`).join("; ");
-			}
-			atomicJson(path, completion);
+			// Parked inside an open review loop: keep Coms listener and cancellation timer active for revisions or loop termination.
+			started = false;
 			heartbeat();
-			settleNow();
 		} catch (postCommitError) {
 			const msg = `Post-completion settlement failed: ${errorMessage(postCommitError)}`;
 			if (completion.delivery === "pending") {
@@ -950,107 +1291,138 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 		}
 	};
 
+	const canAdmitIdleOrParked = () => !holdForAttention && !started && (!completed || Boolean(ownLoop(config) && delivered));
+
 	let admissionInProgress = false;
 	const tryAdmitInboundMessage = async (inbound: InboundComsMessage): Promise<void> => {
-		if (completed || started || holdForAttention || admissionInProgress) return;
+		const loop = ownLoop(config);
+		const revising = Boolean(completed && loop && delivered && !holdForAttention);
+		if ((completed && !revising) || started || holdForAttention || admissionInProgress) return;
 		admissionInProgress = true;
 		try {
-			const cancel = readCancellation();
+			const currentAttempt = attemptNumber(config.attempt_id);
+			let incoming = config;
+			if (revising) {
+				if (!loop) return;
+				if (readFinalization(config.session_dir, config.task_id, loop, config.instance_id)
+					|| readFinalization(config.session_dir, config.task_id, loop, loop.reviewer)) return;
+				if (!revisionReserved(config.session_dir, config.task_id, loop, currentAttempt + 1)) return;
+				if (deadLoopMembers(config.session_dir, loop, config.roster ?? [], config.instance_id).length) return;
+				const feedback = config.instance_id === loop.target;
+				incoming = {
+					...config,
+					attempt_id: attemptKey(config.review_plan, config.instance_id, currentAttempt + 1),
+					predecessor: feedback ? loop.reviewer : config.predecessor,
+					predecessor_attempt: feedback ? currentAttempt : currentAttempt + 1,
+				};
+				const nextDisp = dispositionPath(incoming.session_dir, activeKey(incoming));
+				if (existsSync(nextDisp)) {
+					settleReviewDisposition(incoming, nextDisp);
+					config = incoming;
+					completed = true;
+					heartbeat(incoming);
+					settleNow();
+					return;
+				}
+			}
+
+			const cancel = readCancellation(incoming);
 			if (cancel.error) {
-				failClosedCancelError(cancel.error);
+				failClosedCancelError(cancel.error, undefined, incoming);
 				return;
 			}
 			if (cancel.cancelled) {
-				recordCancelled(cancel.reason ?? "Run or node cancelled");
+				recordCancelled(cancel.reason ?? "Run or node cancelled", undefined, false, incoming);
 				return;
 			}
-			if (inbound.content.startsWith(`bootstrap-cancel:${config.token}:${config.instance_id}`)) {
-				recordCancelled(inbound.content.split("\n").slice(1).join("\n").trim() || "Run or node cancelled");
+			if (inbound.content.startsWith(`bootstrap-cancel:${incoming.token}:${incoming.instance_id}`)) {
+				recordCancelled(inbound.content.split("\n").slice(1).join("\n").trim() || "Run or node cancelled", undefined, false, incoming);
 				return;
 			}
-			if (!inbound.content.includes(`bootstrap-handoff:${config.token}:`)) return;
+			if (!inbound.content.includes(`bootstrap-handoff:${incoming.token}:`)) return;
 
-			if (isManagedWorker(config)) {
-				authoritativeBrief ??= verifyFactoryReleaseAuthority(config);
-				requireManagedTaskInput(config, authoritativeBrief);
+			if (isManagedWorker(incoming)) {
+				authoritativeBrief ??= verifyFactoryReleaseAuthority(incoming);
+				requireManagedTaskInput(incoming, authoritativeBrief);
 			} else {
-				const inputFile = taskInputPath(config.session_dir, activeKey(config));
+				const inputFile = taskInputPath(incoming.session_dir, activeKey(incoming));
 				if (existsSync(inputFile)) {
-					verifyTaskInputConstraints(config, parseTaskInput(readJson<unknown>(inputFile), ownExpectation(config)));
-				} else if (config.learned_constraints !== undefined) {
+					verifyTaskInputConstraints(incoming, parseTaskInput(readJson<unknown>(inputFile), ownExpectation(incoming)));
+				} else if (incoming.learned_constraints !== undefined) {
 					throw new Error(`Missing immutable task input: ${inputFile}`);
 				}
 			}
 
-			const upstreamIndexPath = join(config.session_dir, "upstream-index.json");
-			const upstreamIndex: UpstreamIndex | undefined = existsSync(upstreamIndexPath)
-				? readUpstreamIndex(config.session_dir, config.task_id)
+			const upstreamIndexFile = join(incoming.session_dir, "upstream-index.json");
+			const upstreamIndex: UpstreamIndex | undefined = existsSync(upstreamIndexFile)
+				? readUpstreamIndex(incoming.session_dir, incoming.task_id)
 				: undefined;
 
-			if (inboundSources.length > 1) {
-				const prefix = `bootstrap-handoff:${config.token}:`;
+			const isJoin = !revising && inboundSources.length > 1;
+			if (isJoin) {
+				const prefix = `bootstrap-handoff:${incoming.token}:`;
 				const idx = inbound.content.indexOf(prefix);
 				const sourceInstanceId = idx >= 0 ? inbound.content.slice(idx + prefix.length).split(/\s/)[0] : "";
 				if (!inboundSources.includes(sourceInstanceId)) {
 					try {
-						recordHandoffRejection(config, {
+						recordHandoffRejection(incoming, {
 							at: new Date().toISOString(),
 							kind: "run",
 							severity: "notification",
-							reason: idx < 0 ? "the notification is not for this run's handoff (token mismatch)" : `${JSON.stringify(sourceInstanceId)} is not an inbound edge of ${config.instance_id}`,
+							reason: idx < 0 ? "the notification is not for this run's handoff (token mismatch)" : `${JSON.stringify(sourceInstanceId)} is not an inbound edge of ${incoming.instance_id}`,
 						});
 					} catch { /* ignore */ }
 					return;
 				}
-				const expected = parseWorkerReady(readJson<unknown>(readyPath(config.session_dir, sourceInstanceId)));
+				const expected = parseWorkerReady(readJson<unknown>(readyPath(incoming.session_dir, sourceInstanceId)));
 				const sessionOf = (srcId: string): string | undefined => {
-					try { return readJson<WorkerReady>(readyPath(config.session_dir, srcId)).session_id; } catch { return undefined; }
+					try { return readJson<WorkerReady>(readyPath(incoming.session_dir, srcId)).session_id; } catch { return undefined; }
 				};
 				const decision = evaluateJoinHandoff({
-					config,
+					config: incoming,
 					inboundInstances: inboundSources,
 					sourceInstanceId,
 					expectedSession: expected.session_id,
 					senderSession: inbound.sender_session,
 					content: inbound.content,
 					loadPredecessor: srcId => {
-						const srcLoop = reviewLoopFor(config.review_plan, srcId);
+						const srcLoop = reviewLoopFor(incoming.review_plan, srcId);
 						let srcAttempt: number | undefined;
 						if (srcLoop) {
-							const fin = readFinalization(config.session_dir, config.task_id, srcLoop, srcId);
+							const fin = readFinalization(incoming.session_dir, incoming.task_id, srcLoop, srcId);
 							if (!fin) return undefined;
 							srcAttempt = attemptNumber(fin.attempt_id);
 						}
-						const p = resultPath(config.session_dir, sourceKey(config, srcId, srcAttempt));
-						return existsSync(p) ? parseCompletion(readJson<unknown>(p), sourceExpectation(config, srcId, srcAttempt)) : undefined;
+						const p = resultPath(incoming.session_dir, sourceKey(incoming, srcId, srcAttempt));
+						return existsSync(p) ? parseCompletion(readJson<unknown>(p), sourceExpectation(incoming, srcId, srcAttempt)) : undefined;
 					},
 					sessionOf,
 				});
 				if (decision.outcome === "duplicate") return;
 				if (decision.outcome === "reject") {
-					try { recordHandoffRejection(config, decision.rejection, decision.sourceInstanceId); } catch { /* ignore */ }
+					try { recordHandoffRejection(incoming, decision.rejection, decision.sourceInstanceId); } catch { /* ignore */ }
 					if (decision.rejection.severity === "integrity") {
-						const node = sourceNode(config, decision.sourceInstanceId);
+						const node = sourceNode(incoming, decision.sourceInstanceId);
 						const reason = `Handoff rejected from ${node}: ${decision.rejection.reason}`;
-						endWithoutExecuting("needs_attention", reason, [{ node_id: node, state: "needs_attention", reason }], "Handoff validation failed");
+						endWithoutExecuting("needs_attention", reason, [{ node_id: node, state: "needs_attention", reason }], "Handoff validation failed", undefined, incoming);
 					}
 					return;
 				}
 				joinWakeSources.add(sourceInstanceId);
 				if (decision.outcome === "wait") {
-					const joinState = evaluateJoinAdmission(config, inboundSources);
+					const joinState = evaluateJoinAdmission(incoming, inboundSources);
 					if (joinState.outcome === "blocked") {
-						endWithoutExecuting("blocked", joinState.reason, joinState.causes, "Join aborted by upstream failure");
+						endWithoutExecuting("blocked", joinState.reason, joinState.causes, "Join aborted by upstream failure", undefined, incoming);
 					}
 					return;
 				}
 				for (const edge of decision.edges) {
-					const blockers = validateUpstreamAdmission({ config, predecessor: edge.predecessor, sourceInstanceId: edge.sourceInstanceId, upstreamIndex, includeChecks: false });
+					const blockers = validateUpstreamAdmission({ config: incoming, predecessor: edge.predecessor, sourceInstanceId: edge.sourceInstanceId, upstreamIndex, includeChecks: false });
 					if (blockers.length) throw new Error(blockers.join("; "));
 				}
-				const recheck = evaluateJoinAdmission(config, inboundSources);
+				const recheck = evaluateJoinAdmission(incoming, inboundSources);
 				if (recheck.outcome === "blocked") {
-					endWithoutExecuting("blocked", recheck.reason, recheck.causes, "Join aborted by upstream failure");
+					endWithoutExecuting("blocked", recheck.reason, recheck.causes, "Join aborted by upstream failure", undefined, incoming);
 					return;
 				}
 				if (recheck.outcome === "wait") {
@@ -1061,20 +1433,25 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 					startOwnershipPoll(() => void tryAdmitInboundMessage(inbound));
 					return;
 				}
-				const claimed = claimJoinHandoff(config, decision.edges);
+				const claimed = claimJoinHandoff(incoming, decision.edges);
 				if (claimed.outcome === "duplicate") return;
+				config = incoming;
+				completed = false;
+				delivered = false;
+				started = false;
+				startedAt = undefined;
+				activityAt = Date.now();
 				await executeAdmittedCommand();
 				return;
 			}
 
-			if (config.predecessor) {
-				const ready = parseWorkerReady(readJson<unknown>(readyPath(config.session_dir, config.predecessor)));
-				let incoming = config;
-				const sourceLoop = reviewLoopFor(config.review_plan, config.predecessor);
-				if (sourceLoop) {
-					const fin = readFinalization(config.session_dir, config.task_id, sourceLoop, config.predecessor);
+			if (incoming.predecessor) {
+				const ready = parseWorkerReady(readJson<unknown>(readyPath(incoming.session_dir, incoming.predecessor)));
+				const sourceLoop = reviewLoopFor(incoming.review_plan, incoming.predecessor);
+				if (!revising && sourceLoop && sourceLoop !== loop) {
+					const fin = readFinalization(incoming.session_dir, incoming.task_id, sourceLoop, incoming.predecessor);
 					if (!fin) return;
-					incoming = { ...config, predecessor_attempt: attemptNumber(fin.attempt_id) };
+					incoming = { ...incoming, predecessor_attempt: attemptNumber(fin.attempt_id) };
 				}
 				const predPath = resultPath(incoming.session_dir, predecessorKey(incoming));
 				const decision = evaluateHandoff({
@@ -1089,18 +1466,27 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 					try { recordHandoffRejection(incoming, decision.rejection); } catch { /* ignore */ }
 					if (decision.rejection.severity === "integrity") {
 						recordFailure(`Handoff rejected: ${decision.rejection.reason}`, incoming);
+						if (revising) config = incoming;
 						completed = true;
 						settleNow();
 					}
 					return;
 				}
 				const predecessor = decision.predecessor;
+				const feedback = revising && Boolean(loop) && incoming.instance_id === loop!.target;
+				if (feedback && reviewVerdict(loop!, predecessor.result) !== "reject") {
+					throw new Error("Feedback requires a rejecting review");
+				}
+				if (!revising && sourceLoop && sourceLoop !== loop &&
+					(sourceLoop.reviewer !== incoming.predecessor || reviewVerdict(sourceLoop, predecessor.result) !== "approve")) {
+					throw new Error("Forward handoff requires approval from the review loop");
+				}
 				const blockers = validateUpstreamAdmission({ config: incoming, predecessor, upstreamIndex, includeChecks: false });
 				if (blockers.length) throw new Error(blockers.join("; "));
 				const verdict = admission(incoming, { completion: predecessor });
 				if (!verdict.admit) {
 					if (verdict.outcome === "blocked") {
-						endWithoutExecuting("blocked", verdict.reason, verdict.causes, "Chain dependency failed");
+						endWithoutExecuting("blocked", verdict.reason, verdict.causes, "Chain dependency failed", undefined, incoming);
 					} else {
 						const _exhaustive: "wait" = verdict.outcome;
 						void _exhaustive;
@@ -1118,6 +1504,13 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 					return;
 				}
 				config = incoming;
+				completed = false;
+				delivered = false;
+				started = false;
+				startedAt = undefined;
+				activityAt = Date.now();
+				handoffRetryAttempts = 0;
+				transientWaitSince = undefined;
 				await executeAdmittedCommand();
 			}
 		} catch (error) {
@@ -1139,7 +1532,7 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 	};
 
 	const scheduleHandoffRetry = (inbound: { sender_session?: string; content: string }) => {
-		if (completed || started || holdForAttention || handoffRetryTimer) return;
+		if (!canAdmitIdleOrParked() || handoffRetryTimer) return;
 		transientWaitSince ??= Date.now();
 		const waitLimit = config.dependency_wait_timeout_ms ?? DEFAULT_DEPENDENCY_WAIT_MS;
 		if (Date.now() - transientWaitSince > waitLimit) {
@@ -1152,7 +1545,7 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 		handoffRetryAttempts++;
 		handoffRetryTimer = setTimeout(() => {
 			handoffRetryTimer = undefined;
-			if (!completed && !started && !holdForAttention) {
+			if (canAdmitIdleOrParked()) {
 				void tryAdmitInboundMessage(inbound);
 			}
 		}, delayMs);
@@ -1160,11 +1553,11 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 	};
 
 	const startOwnershipPoll = (retry: () => void) => {
-		if (ownershipTimer || completed || started) return;
+		if (ownershipTimer || !canAdmitIdleOrParked()) return;
 		const ownershipWaitMs = config.dependency_wait_timeout_ms ?? DEFAULT_DEPENDENCY_WAIT_MS;
 		const waitingSince = Date.now();
 		ownershipTimer = setInterval(() => {
-			if (completed || started) {
+			if (!canAdmitIdleOrParked()) {
 				if (ownershipTimer) { clearInterval(ownershipTimer); ownershipTimer = undefined; }
 				return;
 			}
@@ -1297,8 +1690,18 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 						} else if (msg.type === "prompt" && typeof msg.prompt === "string") {
 							safeWrite(JSON.stringify({ type: "ack", msg_id: msg.msg_id ?? "" }) + "\n");
 							if (msg.prompt.startsWith(`bootstrap-cancel:${config.token}:${config.instance_id}`)) {
-								if (!started) recordCancelled(msg.prompt.split("\n").slice(1).join("\n").trim() || "Cancelled");
-							} else if (released && inboundSources.length > 0) {
+								const reason = msg.prompt.split("\n").slice(1).join("\n").trim() || "Cancelled";
+								if (!started && !completed) {
+									recordCancelled(reason);
+								} else if (completed && ownLoop(config) && delivered && !holdForAttention) {
+									const loop = ownLoop(config)!;
+									const nextAttempt = attemptNumber(config.attempt_id) + 1;
+									if (revisionReserved(config.session_dir, config.task_id, loop, nextAttempt)) {
+										const next = { ...config, attempt_id: attemptKey(config.review_plan, config.instance_id, nextAttempt) };
+										recordCancelled(reason, undefined, false, next);
+									}
+								}
+							} else if (released && (inboundSources.length > 0 || ownLoop(config) !== undefined)) {
 								void tryAdmitInboundMessage({ sender_session: msg.sender_session, content: msg.prompt });
 							}
 						}
@@ -1455,7 +1858,43 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 			heartbeatTimer = setInterval(() => heartbeat(), 1000);
 			heartbeatTimer.unref?.();
 			cancelTimer = setInterval(() => {
-				if (completed || started) return;
+				if (completed) {
+					const loop = ownLoop(config);
+					if (!loop || !delivered || holdForAttention) return;
+					try {
+						let finalization = readFinalization(config.session_dir, config.task_id, loop, config.instance_id);
+						if (!finalization) {
+							const nextAttempt = attemptNumber(config.attempt_id) + 1;
+							if (revisionReserved(config.session_dir, config.task_id, loop, nextAttempt)) {
+								const next = { ...config, attempt_id: attemptKey(config.review_plan, config.instance_id, nextAttempt) };
+								const cancel = readCancellation(next);
+								if (cancel.error) { failClosedCancelError(cancel.error, undefined, next); return; }
+								if (cancel.cancelled) {
+									recordCancelled(cancel.reason ?? "Run or node cancelled", undefined, false, next);
+									return;
+								}
+								if (loop.reviewer === config.instance_id) {
+									settleReviewDisposition(next, dispositionPath(config.session_dir, activeKey(next)));
+									finalization = readFinalization(config.session_dir, config.task_id, loop, config.instance_id);
+								}
+							}
+						}
+						if (finalization) {
+							if (config.attempt_id !== finalization.attempt_id) {
+								config = { ...config, attempt_id: finalization.attempt_id };
+								startedAt = activityAt = undefined;
+							}
+							if (ownershipAdmitted) persistOwnership("released");
+							heartbeat();
+							settleNow();
+						}
+					} catch (error) {
+						recordFailure(errorMessage(error));
+						settleNow();
+					}
+					return;
+				}
+				if (started) return;
 				const cancel = readCancellation();
 				if (cancel.error) {
 					failClosedCancelError(cancel.error);
@@ -1498,9 +1937,9 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 	};
 
 	const beforeStart = async (event: { systemPrompt?: string; messageType?: string; message?: { customType?: string; details?: { sender_session?: string }; content?: string } } = {}) => {
-		if (completed) return;
-		if (!released) return;
-		if (inboundSources.length === 0) {
+		const parkedRevision = completed && Boolean(ownLoop(config)) && delivered && !holdForAttention;
+		if ((completed && !parkedRevision) || !released) return;
+		if (!parkedRevision && inboundSources.length === 0) {
 			if (!started && !holdForAttention) {
 				try {
 					if (!tryAdmitOwnership()) {

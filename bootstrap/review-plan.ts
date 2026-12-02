@@ -37,7 +37,12 @@ export function parseReviewPlan(raw: unknown): ReviewPlan {
 			!loop.members.every(id => instance(id) && !ids.has(id) && ids.add(id)) ||
 			!Number.isInteger(loop.max_revisions) || Number(loop.max_revisions) < 1 || Number(loop.max_revisions) > 10 ||
 			![loop.field, loop.approve, loop.reject].every(value => typeof value === "string" && value.length > 0) ||
-			loop.approve === loop.reject || !["needs_attention", "failed"].includes(String(loop.on_exhausted))) {
+			loop.approve === loop.reject || !["needs_attention", "failed"].includes(String(loop.on_exhausted)) ||
+			(loop.reject_exit_codes !== undefined && (
+				!Array.isArray(loop.reject_exit_codes) || loop.reject_exit_codes.length === 0 ||
+				!loop.reject_exit_codes.every(c => typeof c === "number" && Number.isInteger(c) && c >= 1 && c <= 255) ||
+				new Set(loop.reject_exit_codes).size !== loop.reject_exit_codes.length
+			))) {
 			throw new Error("Invalid persisted review loop");
 		}
 	}
