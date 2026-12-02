@@ -413,21 +413,7 @@ export function readJson<T>(path: string): T {
 	return JSON.parse(readFileSync(path, "utf8")) as T;
 }
 
-/**
- * Startup-only bounded JSON reader: rejects symlinks anywhere on the path, requires a regular
- * file via lstat + O_NONBLOCK open + fstat, and enforces a hard byte cap while reading
- * (including against growth after fstat) before calling JSON.parse.
- */
-export function readStartupJson<T>(path: string, label = path, maxBytes = STARTUP_EVIDENCE_MAX_BYTES): T {
-	assertNoSymlinkPath(path);
-	const lst = lstatSync(path);
-	if (lst.isSymbolicLink()) {
-		throw new Error(`Refusing symlinked ${label}: ${path}`);
-	}
-	if (!lst.isFile()) {
-		throw new Error(`Refusing non-regular file for ${label}: ${path}`);
-	}
-	const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+function readOpenedBoundedJson<T>(fd: number, label: string, path: string, maxBytes: number): T {
 	try {
 		const st = fstatSync(fd);
 		if (!st.isFile()) {
@@ -463,6 +449,49 @@ export function readStartupJson<T>(path: string, label = path, maxBytes = STARTU
 	} finally {
 		closeSync(fd);
 	}
+}
+
+/**
+ * Guarded bounded JSON reader for operator config files (`bootstrap.json`): allows symlinks
+ * in parent components or to the config file itself, while still resolving the target first
+ * and rejecting FIFOs, sockets, directories, oversized payloads, and blocking reads.
+ */
+export function readConfigJson<T>(path: string, label = path, maxBytes = STARTUP_EVIDENCE_MAX_BYTES): T {
+	const lst = lstatSync(path);
+	let resolvedTarget: string;
+	let st: ReturnType<typeof statSync>;
+	try {
+		resolvedTarget = realpathSync(path);
+		st = statSync(resolvedTarget);
+	} catch (error) {
+		if (lst.isSymbolicLink()) {
+			throw new Error(`Refusing unresolvable symlink for ${label}: ${path} (${errorMessage(error)})`);
+		}
+		throw error;
+	}
+	if (!st.isFile()) {
+		throw new Error(`Refusing non-regular file for ${label}: ${path}`);
+	}
+	const fd = openSync(resolvedTarget, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+	return readOpenedBoundedJson<T>(fd, label, path, maxBytes);
+}
+
+/**
+ * Startup-only bounded JSON reader: rejects symlinks anywhere on the path, requires a regular
+ * file via lstat + O_NONBLOCK open + fstat, and enforces a hard byte cap while reading
+ * (including against growth after fstat) before calling JSON.parse.
+ */
+export function readStartupJson<T>(path: string, label = path, maxBytes = STARTUP_EVIDENCE_MAX_BYTES): T {
+	assertNoSymlinkPath(path);
+	const lst = lstatSync(path);
+	if (lst.isSymbolicLink()) {
+		throw new Error(`Refusing symlinked ${label}: ${path}`);
+	}
+	if (!lst.isFile()) {
+		throw new Error(`Refusing non-regular file for ${label}: ${path}`);
+	}
+	const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+	return readOpenedBoundedJson<T>(fd, label, path, maxBytes);
 }
 
 /**
@@ -1489,6 +1518,81 @@ export class SessionStore {
 		return join(this.indexRoot, "factory-runs", `${taskId}.json`);
 	}
 
+	launchHandlesRecoveryPath(taskId: string): string {
+		assertTaskId(taskId);
+		return join(this.indexRoot, "launch-handles", `${taskId}.json`);
+	}
+
+	saveLaunchHandlesRecovery(manifest: BootstrapManifest, durable = false): void {
+		const path = this.launchHandlesRecoveryPath(manifest.task_id);
+		const handles = manifest.pane_manifest
+			.filter(entry =>
+				entry.tab_id !== undefined
+				|| entry.pane_id !== undefined
+				|| entry.terminal_id !== undefined
+				|| entry.host_ref !== undefined
+				|| (entry.status !== "planned" && entry.status !== "creating"),
+			)
+			.map(entry => ({
+				instance_id: entry.instance_id,
+				status: entry.status,
+				...(entry.tab_id !== undefined ? { tab_id: entry.tab_id } : {}),
+				...(entry.pane_id !== undefined ? { pane_id: entry.pane_id } : {}),
+				...(entry.terminal_id !== undefined ? { terminal_id: entry.terminal_id } : {}),
+				...(entry.host_ref !== undefined ? { host_ref: entry.host_ref } : {}),
+			}));
+		if (handles.length === 0) return;
+		if (durable) createDurableDirectoryPath(dirname(path));
+		else mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+		atomicJson(path, {
+			version: 1,
+			task_id: manifest.task_id,
+			token: manifest.token,
+			handles,
+		}, durable);
+	}
+
+	applyLaunchHandlesRecovery(manifest: BootstrapManifest): void {
+		const path = this.launchHandlesRecoveryPath(manifest.task_id);
+		if (!pathEntryExists(path)) return;
+		const rec = readStartupJson<{
+			version?: unknown;
+			task_id?: unknown;
+			token?: unknown;
+			handles?: Array<{
+				instance_id?: unknown;
+				status?: unknown;
+				tab_id?: unknown;
+				pane_id?: unknown;
+				terminal_id?: unknown;
+				host_ref?: unknown;
+			}>;
+		}>(path, `launch handle recovery (${manifest.task_id})`);
+		if (rec?.version !== 1 || rec.task_id !== manifest.task_id || rec.token !== manifest.token || !Array.isArray(rec.handles)) {
+			throw new Error(`Invalid launch handle recovery record for "${manifest.task_id}"`);
+		}
+		const byInstance = new Map(manifest.pane_manifest.map(entry => [entry.instance_id, entry]));
+		for (const saved of rec.handles) {
+			if (typeof saved?.instance_id !== "string") continue;
+			const entry = byInstance.get(saved.instance_id);
+			if (!entry) continue;
+			if (entry.tab_id === undefined && typeof saved.tab_id === "string") entry.tab_id = saved.tab_id;
+			if (entry.pane_id === undefined && typeof saved.pane_id === "string") entry.pane_id = saved.pane_id;
+			if (entry.terminal_id === undefined && typeof saved.terminal_id === "string") entry.terminal_id = saved.terminal_id;
+			if (entry.host_ref === undefined && isRecord(saved.host_ref)) entry.host_ref = saved.host_ref as HostNodeRef;
+			if (
+				(entry.status === "planned" || entry.status === "creating")
+				&& (saved.status === "tab_created" || saved.status === "launch_submitted" || saved.status === "closed")
+			) {
+				entry.status = saved.status;
+			}
+		}
+	}
+
+	removeLaunchHandlesRecovery(taskId: string): void {
+		rmSync(this.launchHandlesRecoveryPath(taskId), { force: true });
+	}
+
 	private indexCleanupPolicyPath(taskId: string): string {
 		return join(this.indexRoot, "cleanup-policies", `${taskId}.json`);
 	}
@@ -1525,7 +1629,9 @@ export class SessionStore {
 		const index = this.indexPath(taskId);
 		const path = existsSync(index) ? index : cwd ? join(cwd, ".pi", "agent-sessions", taskId, "manifest.json") : index;
 		if (!existsSync(path)) throw new Error(`No bootstrap session found for task_id "${taskId}". Use the task_id, not the workspace_id.`);
-		return this.readManifest(taskId, path, allowMissingSession, readJson);
+		const manifest = this.readManifest(taskId, path, allowMissingSession, readJson);
+		this.applyLaunchHandlesRecovery(manifest);
+		return manifest;
 	}
 
 	private readManifest(taskId: string, path: string, allowMissingSession: boolean, read: <T>(path: string) => T, expectedSessionDir?: string): BootstrapManifest {
@@ -1587,6 +1693,7 @@ export class SessionStore {
 	removeUnlaunchedIndex(taskId: string): void {
 		rmSync(this.indexPath(taskId), { force: true });
 		rmSync(this.indexCleanupPolicyPath(taskId), { force: true });
+		this.removeLaunchHandlesRecovery(taskId);
 	}
 
 	/** Most recently updated runs from the independent index (unreadable records are skipped). */

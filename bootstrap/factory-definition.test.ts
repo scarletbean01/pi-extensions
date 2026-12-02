@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
@@ -884,7 +885,8 @@ test("inspection preserves resolved settings even after the draft, persona, alia
 	assert.equal(review.thinking, "high");
 	assert.deepEqual(review.tools, { mode: "inherit" });
 	assert.deepEqual(review.skills, { mode: "declared", names: [] });
-	assert.deepEqual(review.extensions, { mode: "inherit_with_additions", declared: ["extra"], paths: [extension] });
+	assert.deepEqual(review.extensions, { mode: "isolated", declared: ["extra"], paths: [extension] });
+	assert.deepEqual(review.mcp, { mode: "disabled" });
 	assert.equal(review.node.sub_task, "Check the change\nPreserve this line");
 	assert.deepEqual(review.node.inbound_edges, ["build"]);
 	assert.deepEqual(review.node.required_checks, ["deterministic"]);
@@ -1781,7 +1783,8 @@ test("Slice 1 (ticket 04): explicit update increments version under stable ID wi
 	assert.equal(inspectedCurrent.node_policies?.check.tools.mode, "inherit");
 	assert.match((inspectedCurrent.node_policies?.check.tools as { note?: string }).note ?? "", /live Pi runtime/i);
 	assert.deepEqual(inspectedCurrent.node_policies?.check.skills, { mode: "declared", names: [] });
-	assert.equal(inspectedCurrent.node_policies?.build.extensions.mode, "inherit_with_additions");
+	assert.equal(inspectedCurrent.node_policies?.build.extensions.mode, "isolated");
+	assert.equal(inspectedCurrent.node_policies?.build.mcp?.mode, "disabled");
 	assert.ok(inspectedCurrent.runtime_assumptions?.not_frozen.includes("live_tool_availability"));
 	assert.ok(inspectedCurrent.runtime_assumptions?.not_frozen.includes("live_skill_availability"));
 	assert.ok(inspectedCurrent.runtime_assumptions?.not_frozen.includes("provider_catalog_and_credentials"));
@@ -2284,4 +2287,117 @@ test("Review 1 P1 (ticket 04): unmanaged update and restore remain explicit huma
 	open()({ action: "resume", factory_id: fac.factory_id, authority: owner });
 	assert.throws(() => open()({ action: "update", factory_id: fac.factory_id, draft: { ...draft, task: "Late" }, sessionModel }), /authority/i);
 	assert.deepEqual(open()({ action: "inspect", factory_id: fac.factory_id }).versions.map(v => v.version), ["v1", "v2", "v3"]);
+});
+
+test("newly published factory versions record extensions/mcp isolation policies, while pre-change bound versions launch with inherit_extensions/inherit_mcp unchanged", async t => {
+	const { root, open, draft, cwd, database, service } = fixture(t);
+	const coordinationPath = join(root, "coord.sqlite");
+	const openCoord = () => factoryOperations(database, service, undefined, { coordinationPath });
+	const comsPath = join(cwd, "extensions", "coms.ts");
+
+	// 1. Newly published factory version records resolved extensions ("isolated" | "inherit") and mcp ("disabled" | "inherit") in node_policies.
+	writeFileSync(join(cwd, ".pi", "agents", "second.md"), "---\nname: second\nskills:\ninherit_extensions: true\ninherit_mcp: false\n---\nSecond.\n");
+	writeFileSync(join(cwd, ".pi", "bootstrap.json"), JSON.stringify({ isolation: { inheritExtensions: false, inheritMcp: true } }));
+	const multiDraft: GenerateRequest = {
+		...draft,
+		agents: [
+			{ persona: "first", node_id: "build", sub_task: "Build" },
+			{ persona: "second", node_id: "review", depends_on: ["build"], sub_task: "Review" },
+		],
+	};
+	const fac = openCoord()({ action: "publish", name: "iso-policy-fac", draft: multiDraft, sessionModel });
+	const inspectedV1 = openCoord()({ action: "inspect", factory_id: fac.factory_id });
+	assert.equal(inspectedV1.node_policies?.build.extensions.mode, "isolated");
+	assert.equal(inspectedV1.node_policies?.build.mcp?.mode, "inherit");
+	assert.equal(inspectedV1.node_policies?.review.extensions.mode, "inherit");
+	assert.equal(inspectedV1.node_policies?.review.mcp?.mode, "disabled");
+
+	// Editing bootstrap.json after publication does not alter the bound version's launch flags.
+	writeFileSync(join(cwd, ".pi", "bootstrap.json"), JSON.stringify({ isolation: { inheritExtensions: true, inheritMcp: false } }));
+	const auth = createManagerAuthority({ pi_session_id: "iso-mgr" });
+	openCoord()({ action: "resume", factory_id: fac.factory_id, authority: auth });
+	openCoord()({ action: "submit", factory_id: fac.factory_id, reference: "ref-v1", brief: "Run v1", authority: auth });
+	const launchV1 = await openCoord()({ action: "launch", factory_id: fac.factory_id, authority: auth });
+	const v1BuildSh = readFileSync(join(launchV1.manifest.session_dir, "a1-build.sh"), "utf8");
+	const v1ReviewSh = readFileSync(join(launchV1.manifest.session_dir, "a2-review.sh"), "utf8");
+	assert.ok(v1BuildSh.includes("'--no-extensions'"));
+	assert.equal(v1BuildSh.includes("'--no-mcp'"), false);
+	assert.equal(v1ReviewSh.includes("'--no-extensions'"), false);
+	assert.ok(v1ReviewSh.includes("'--no-mcp'"));
+	assert.ok(v1ReviewSh.includes("'--no-skills'"));
+
+	// 2. Pre-change bound factory version fixture (extensions.mode: "inherit_with_additions", no mcp field):
+	//    digest verifies untouched, node_policies preserves inherit_with_additions, and launch uses inherit_extensions:true, inherit_mcp:true unchanged.
+	const { root: root2, draft: draft2, cwd: cwd2, service: service2 } = fixture(t);
+	const comsPath2 = join(cwd2, "extensions", "coms.ts");
+	const preChangeDef = {
+		topology: "graph" as const,
+		request_form: "nodes" as const,
+		workspace_strategy: "shared_cwd" as const,
+		project_cwd: cwd2,
+		task: "Pre-change factory task",
+		goal: "Pre-change factory task",
+		collaboration_mode: "independent" as const,
+		failure_policy: "independent" as const,
+		coms_extension: comsPath2,
+		cleanup: "on_success" as const,
+		cleanup_settle_ms: 3000,
+		ready_timeout_ms: 60000,
+		task_timeout_ms: null,
+		dependency_wait_timeout_ms: 300000,
+		liveness_timeout_ms: 600000,
+		cancel_grace_ms: 5000,
+		max_total_attempts: 1,
+		max_total_attempts_source: "built-in" as const,
+		agents: [
+			{
+				node: { node_id: "build", persona: "first", sub_task: "Build legacy", inbound_edges: [] },
+				persona_name: "first",
+				persona_file: join(cwd2, ".pi", "agents", "first.md"),
+				system_prompt: "Exact persona first",
+				model: "test-provider/test-model",
+				thinking: "medium",
+				tools: { mode: "declared" as const, names: ["read", "bash"] },
+				skills: { mode: "declared" as const, names: [] as string[] },
+				extensions: { mode: "inherit_with_additions" as const, declared: [], paths: [] as string[] },
+			},
+		],
+	};
+	const preChangeJson = JSON.stringify(preChangeDef);
+	const preChangeDigest = createHash("sha256").update(preChangeJson).digest("hex");
+	const preChangeDb = join(root2, "prechange-factory.sqlite");
+	const preChangeCoord = join(root2, "prechange-coord.sqlite");
+	const preChangeFactoryId = "11111111-1111-4111-8111-111111111111";
+	{
+		const sql = new DatabaseSync(preChangeDb);
+		try {
+			sql.exec(`
+				CREATE TABLE factories (factory_id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL UNIQUE COLLATE NOCASE, definition TEXT NOT NULL, digest TEXT NOT NULL) STRICT;
+				PRAGMA user_version = 1;
+			`);
+			sql.prepare("INSERT INTO factories (factory_id, name, definition, digest) VALUES (?, ?, ?, ?)").run(
+				preChangeFactoryId, "pre-change-fac", preChangeJson, preChangeDigest,
+			);
+		} finally { sql.close(); }
+	}
+	// Even with bootstrap.json requesting isolation, launching the pre-change bound version must keep inherit_extensions:true, inherit_mcp:true unchanged.
+	writeFileSync(join(cwd2, ".pi", "bootstrap.json"), JSON.stringify({ isolation: { inheritExtensions: false, inheritMcp: false } }));
+	const openPre = () => factoryOperations(preChangeDb, service2, undefined, { coordinationPath: preChangeCoord });
+	const inspectedPre = openPre()({ action: "inspect", factory_id: preChangeFactoryId });
+	assert.equal(inspectedPre.versions[0]?.digest, preChangeDigest);
+	assert.equal(inspectedPre.node_policies?.build.extensions.mode, "inherit_with_additions");
+	assert.equal(inspectedPre.node_policies?.build.mcp, undefined);
+
+	const preAuth = createManagerAuthority({ pi_session_id: "pre-mgr" });
+	openPre()({ action: "resume", factory_id: preChangeFactoryId, authority: preAuth });
+	const preReceipt = openPre()({ action: "submit", factory_id: preChangeFactoryId, reference: "pre-ref-1", brief: "Run pre-change", authority: preAuth });
+	assert.equal(preReceipt.bound_version, "v1");
+	// Publish v2 (new isolated default) BEFORE launching v1 input: v1 input must still launch pre-change unisolated!
+	openPre()({ action: "update", factory_id: preChangeFactoryId, draft: draft2, sessionModel, authority: preAuth });
+	const preLaunch = await openPre()({ action: "launch", factory_id: preChangeFactoryId, authority: preAuth });
+	assert.equal(preLaunch.bound_version, "v1");
+	const preSh = readFileSync(join(preLaunch.manifest.session_dir, "a1-build.sh"), "utf8");
+	for (const forbiddenFlag of ["'--no-extensions'", "'--no-mcp'", "'--no-prompt-templates'", "'--no-themes'", "'--offline'", "'--no-skills'"]) {
+		assert.equal(preSh.includes(forbiddenFlag), false, `pre-change bound version must not pass ${forbiddenFlag}: ${preSh}`);
+	}
 });

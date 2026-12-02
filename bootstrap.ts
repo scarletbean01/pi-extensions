@@ -9,6 +9,7 @@ import { piAgentDir } from "./bootstrap/bootstrap-utils.ts";
 import { constraintsFileSnapshotState, formatLearnedConstraintsSummary, readProjectConstraints } from "./bootstrap/constraints.ts";
 import { formatRiskLaneSummary } from "./bootstrap/lanes.ts";
 import { BootstrapService, MAX_WAIT_MS, type GenerateRequest, type RunStatus } from "./bootstrap/lifecycle.ts";
+import { closestTrustDecision } from "./bootstrap/model-utils.ts";
 import { buildMarkdownReport, formatAgentStates, formatAutomaticCleanup, formatCancelResult, formatLaunch, formatPlan, formatRecovery, formatReportDigest, formatRunList, formatRunOutcome } from "./bootstrap/reporting.ts";
 import { createGraphWidgets } from "./bootstrap/graph-widget.ts";
 import { wakeViaComs } from "./bootstrap/recovery.ts";
@@ -76,30 +77,23 @@ function formatFactoryBinding(binding: ManagedBinding): string {
 				lines.push(`  ${nodeId}: deterministic command node (${policy.command} in ${policy.working_directory}; no persona, model, thinking level, tools, or skills)`);
 				continue;
 			}
+			const extText = policy.extensions.mode === "isolated"
+				? `extensions isolated (--no-extensions${policy.extensions.declared.length ? `; declared: ${policy.extensions.declared.join(", ")}` : ""})`
+				: "extensions inherit live Pi extensions plus declared additions";
+			const mcpText = policy.mcp
+				? (policy.mcp.mode === "disabled" ? "mcp disabled (--no-mcp)" : "mcp inherits live Pi MCP servers")
+				: "mcp inherits live Pi MCP servers";
 			const parts = [
 				policy.tools.mode === "inherit" ? "tools inherit live Pi runtime availability" : `tools declared (${policy.tools.names.join(", ") || "none"})`,
 				policy.skills.mode === "inherit" ? "skills inherit live Pi runtime availability" : `skills declared (${policy.skills.names.join(", ") || "none"})`,
-				"extensions inherit live Pi extensions plus declared additions",
+				extText,
+				mcpText,
 			];
 			lines.push(`  ${nodeId}: ${parts.join("; ")}`);
 		}
 		lines.push("  Not frozen with the version: installed extension/skill contents, the Pi runtime, provider credentials and checkout contents.");
 	}
 	return lines.join("\n");
-}
-
-function closestTrustDecision(trustMap: Record<string, unknown>, targetPath: string): boolean | undefined {
-	let current = resolve(targetPath);
-	for (;;) {
-		if (Object.prototype.hasOwnProperty.call(trustMap, current)) {
-			const val = trustMap[current];
-			if (typeof val !== "boolean") throw new Error(`Invalid trust decision for ${current} in trust.json`);
-			return val;
-		}
-		const parent = dirname(current);
-		if (parent === current) return undefined;
-		current = parent;
-	}
 }
 
 function hasProtectedProjectResources(projectCwd: string): boolean {

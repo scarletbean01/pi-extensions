@@ -6435,7 +6435,7 @@ test("inline failure path (onBeforeReleaseError) guards, scheduler skips write t
 				const [task, instance] = tab.label.split(":");
 				const sDir = join(tab.cwd, ".pi", "agent-sessions", task);
 				const config = readJson<WorkerConfig>(join(sDir, `${instance}.config.json`));
-				if (cliPaneSeq === 1) {
+				if (args[2] === "p-cmd-1") {
 					const ready = { task_id: task, token: config.token, instance_id: instance, name: instance, pid: cliSleeper.child.pid!, session_id: `session-${instance}`, endpoint: "/tmp/fake-coms", model: config.expected_model };
 					atomicJson(readyPath(sDir, instance), ready);
 				}
