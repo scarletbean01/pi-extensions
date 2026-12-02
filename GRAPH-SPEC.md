@@ -62,6 +62,8 @@ Loop-body membership alone decides parking; there is no per-node `keep_alive`.
   "on_reject": "build-a", "max_revisions": 3, "on_exhausted": "needs_attention" }
 ```
 
+`field` (default `"verdict"`), `approve` (default `"approve"`), and `reject` (default `"changes_requested"`) are optional shorthand defaults; if `output_contract.properties[field]` is omitted, planning auto-merges `required_fields` and `properties[field] = { type: "string", enum: [approve, reject] }`. Both `agent` and `kind: "command"` nodes may declare `decision`; command decision nodes additionally accept optional `reject_exit_codes` (unique integers `1..255`), mapping exit `0` to `approve`, expected non-zero exits to `reject`, and spawn/timeout/signal/unexpected-exit/contradictory-stdout failures to `failure` (no verdict, no revision spent).
+
 Run-level: `max_total_attempts` bounds the attempts of all nodes together, so a runaway loop is bounded even with many loops. When omitted it is resolved as described in "Limits and configuration" below. Attempt limits are a property of the plan, not of a persona: personas do not carry them.
 
 Run-level `cleanup`: `on_success` (default for `graph`) or `manual`. See "Finalization and cleanup" in section 6.
@@ -71,7 +73,7 @@ Validation (all at plan time, so a dry run reports them):
 1. Node IDs exist, are unique, no self-dependency, at most 32 nodes.
 2. The graph formed by `depends_on` is acyclic. The feedback edge (`on_reject`) is not part of it.
 3. `on_reject` names a strict ancestor of the decision node. A decision node may have no successors (it is then a sink): see the two-node loop below.
-4. The decision node's `output_contract` declares `outputs.<field>` as an enum containing exactly the `approve` and `reject` values.
+4. The decision node's resolved `output_contract` declares `outputs.<field>` as an enum containing the `approve` and `reject` values (either explicit and compatible or auto-merged). `reject_exit_codes` is rejected on `agent` nodes.
 5. Loop bodies are disjoint. A node that is in a body cannot be the target of another loop.
 6. `max_revisions` is between 1 and 10. `on_exhausted` is `needs_attention` (default) or `failed`.
 7. The resolved `max_revisions` and `max_total_attempts` do not exceed the configured ceilings (see "Limits and configuration").

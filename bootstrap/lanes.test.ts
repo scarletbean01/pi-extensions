@@ -954,7 +954,6 @@ test("command-node loop target captures before-snapshot and gates closed-lane ap
 	await review.start();
 	await buildCmd.start();
 	await buildCmd.beforeStart();
-	await buildCmd.waitUntilSettled();
 	await review.beforeStart(notification(buildCmd, review));
 	await review.deliverFollowUps();
 	const res = await review.complete({ ...SUCCESS, outputs: { verdict: "approve" } });
@@ -962,6 +961,7 @@ test("command-node loop target captures before-snapshot and gates closed-lane ap
 	const disp = readJson<any>(dispositionPath(run.session_dir, `${reviewEntry.instance_id}.1`));
 	assert.equal(disp.state, "blocked");
 	assert.match(disp.reason, /auth\/cmd\.txt/);
+	await buildCmd.waitUntilSettled();
 });
 
 test("lanes-off admission does not read finalization; surviving mutant guards M14/M17/M23/M24, transient/corrupt DB, and factory per-launch lane freeze", async t => {
@@ -2066,6 +2066,117 @@ test("Blocking B2 + non-blocking worker/command-runner handoff, poll, root, non-
 		assert.equal(existsSync(join(fxCmdPoll.sess, "fail-fast.json")), false);
 		assert.equal(parseDisposition(readJson(dispositionPath(fxCmdPoll.sess, `${pollJoinId}.1`)), { run_id: fxCmdPoll.man.task_id, instance_id: pollJoinId }).state, "needs_attention");
 		resetFaults();
+	}
+});
+
+test("Command decision node risk-lane gating: contained approves, wide checks loop required_checks, closed settles blocked", async t => {
+	const makeRepo = () => {
+		const f = serviceFixture(t, ["builder", "after"], { independentStateRoots: true });
+		mkdirSync(join(f.cwd, "src"), { recursive: true });
+		mkdirSync(join(f.cwd, "docs"), { recursive: true });
+		mkdirSync(join(f.cwd, "auth"), { recursive: true });
+		writeProjectConfig(f.cwd, {
+			lanes: { contained: ["docs/**"], closed: ["auth/**"] },
+		});
+		return f;
+	};
+	const launchCmdLoop = async (f: ReturnType<typeof makeRepo>, task: string, gateArgs = ["-e", "process.exit(0)"]) => {
+		const run = await f.service.generate({
+			topology: "graph",
+			task,
+			project_cwd: f.cwd,
+			agents: [
+				{ node_id: "build", persona: "builder", required_checks: ["tests"], sub_task: "Edit" },
+				{ kind: "command", node_id: "gate", depends_on: ["build"], command: process.execPath, args: gateArgs, decision: { on_reject: "build" } },
+				{ node_id: "ship", persona: "after", depends_on: ["gate"], sub_task: "Ship" },
+			],
+		}, model);
+		const b = workerFromConfig(t, join(run.session_dir, "a1-build.config.json"), { model });
+		const g = commandFromConfig(t, join(run.session_dir, "a2-gate.config.json"));
+		const s = workerFromConfig(t, join(run.session_dir, "a3-ship.config.json"), { model });
+		await b.start();
+		await g.start();
+		await s.start();
+		await b.beforeStart();
+		return { run, b, g, s };
+	};
+
+	// 1. Contained lane: command decision exits 0 -> approves (even with contained edit during gate) and writes lane-after.json
+	{
+		const f = makeRepo();
+		const { run, b, g, s } = await launchCmdLoop(f, "Command decision contained lane");
+		writeFileSync(join(f.cwd, "docs", "note.md"), "updated docs\n");
+		assert.ok(!(await b.verify({ action: "run", check_id: "tests", command: "true" })).isError);
+		assert.ok(!(await b.complete({ status: "success", summary: "Edited docs", detail: "ok" })).isError);
+		await g.beforeStart(notification(b, g));
+		await g.waitUntilSettled();
+		const g1Path = resultPath(run.session_dir, `${g.config.instance_id}.1`);
+		assert.equal(existsSync(g1Path), true, JSON.stringify(f.service.status(run.task_id, f.cwd), null, 2));
+		const g1 = readJson<any>(g1Path);
+		assert.equal(g1.result.status, "success", JSON.stringify(g1));
+		await s.beforeStart(notification(g, s));
+		await s.deliverFollowUps();
+		await s.complete({ status: "success", summary: "Shipped", detail: "ok" });
+		const st = f.service.status(run.task_id, f.cwd);
+		assert.equal(st.outcome.state, "succeeded");
+		assert.equal(st.agents.find(a => a.node_id === "gate")?.risk_lane?.lane, "contained");
+	}
+
+	// 2. Wide lane: stale loop-body required_checks -> fails closed (status: failure, no verdict); current passing checks -> approves
+	{
+		const f = makeRepo();
+		const { run, b, g } = await launchCmdLoop(
+			f,
+			"Command decision wide lane stale checks",
+			["-e", `require("node:fs").writeFileSync(${JSON.stringify(join(f.cwd, "src", "app.ts"))}, "export const x = 1;\\n"); process.exit(0);`],
+		);
+		assert.ok(!(await b.verify({ action: "run", check_id: "tests", command: "true" })).isError);
+		assert.ok(!(await b.complete({ status: "success", summary: "Tested before wide change", detail: "ok" })).isError);
+		await g.beforeStart(notification(b, g));
+		await g.waitUntilSettled();
+		const gRes = readJson<any>(resultPath(run.session_dir, `${g.config.instance_id}.1`));
+		assert.equal(gRes.result.status, "failure");
+		assert.equal(gRes.result.outputs?.verdict, undefined);
+		assert.match(gRes.result.summary, /wide risk lane/i);
+		assert.equal(f.service.status(run.task_id, f.cwd).agents.find(a => a.node_id === "ship")?.execution, "blocked");
+	}
+
+	{
+		const f = makeRepo();
+		const { run, b, g, s } = await launchCmdLoop(f, "Command decision wide lane passing checks");
+		writeFileSync(join(f.cwd, "src", "app.ts"), "export const x = 2;\n");
+		assert.ok(!(await b.verify({ action: "run", check_id: "tests", command: "true" })).isError);
+		assert.ok(!(await b.complete({ status: "success", summary: "Edited src + tested", detail: "ok" })).isError);
+		await g.beforeStart(notification(b, g));
+		await g.waitUntilSettled();
+		const g1Path = resultPath(run.session_dir, `${g.config.instance_id}.1`);
+		assert.equal(existsSync(g1Path), true, JSON.stringify(f.service.status(run.task_id, f.cwd), null, 2));
+		const g1 = readJson<any>(g1Path);
+		assert.equal(g1.result.status, "success", JSON.stringify(g1));
+		await s.beforeStart(notification(g, s));
+		await s.deliverFollowUps();
+		await s.complete({ status: "success", summary: "Shipped", detail: "ok" });
+		const st = f.service.status(run.task_id, f.cwd);
+		assert.equal(st.outcome.state, "succeeded");
+		assert.equal(st.agents.find(a => a.node_id === "gate")?.risk_lane?.lane, "wide");
+	}
+
+	// 3. Closed lane: command decision exits 0 -> settles blocked identically to non-intervention agent decision nodes
+	{
+		const f = makeRepo();
+		const { run, b, g } = await launchCmdLoop(f, "Command decision closed lane");
+		writeFileSync(join(f.cwd, "auth", "policy.ts"), "export const allow = true;\n");
+		assert.ok(!(await b.verify({ action: "run", check_id: "tests", command: "true" })).isError);
+		assert.ok(!(await b.complete({ status: "success", summary: "Edited auth", detail: "ok" })).isError);
+		await g.beforeStart(notification(b, g));
+		await g.waitUntilSettled();
+		const st = f.service.status(run.task_id, f.cwd);
+		const gateAgent = st.agents.find(a => a.node_id === "gate")!;
+		assert.equal(gateAgent.execution, "blocked");
+		assert.match(gateAgent.execution_reason ?? "", /closed risk lane/i);
+		assert.equal(gateAgent.risk_lane?.lane, "closed");
+		assert.equal(st.agents.find(a => a.node_id === "ship")?.execution, "blocked");
+		assert.equal(st.outcome.state, "blocked");
 	}
 });
 

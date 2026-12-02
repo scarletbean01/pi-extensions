@@ -405,7 +405,7 @@ export function formatPlan(plan: PlanPreview, width = 100): string {
 			`${agent.write_paths?.length ? `\n  write_paths: ${clip(agent.write_paths.join(", "), 160)}` : ""}` +
 			`${agent.ownership_wait_for.length ? `\n  ownership_wait_for: ${agent.ownership_wait_for.join(", ")}` : ""}` +
 			`${agent.output_contract ? `\n  output_contract: ${clip(JSON.stringify(agent.output_contract), 160)}` : ""}` +
-			`${agent.decision ? `\n  decision: ${agent.decision.field} approves on ${JSON.stringify(agent.decision.approve)}, rejects on ${JSON.stringify(agent.decision.reject)}\n  on_reject: ${agent.decision.on_reject}; loop body: ${agent.decision.loop_body.join(", ")}\n  max_revisions: ${agent.decision.max_revisions} (${agent.decision.max_revisions_source}); on_exhausted: ${agent.decision.on_exhausted}` : ""}` +
+			`${agent.decision ? `\n  decision: ${agent.decision.field} approves on ${JSON.stringify(agent.decision.approve)}, rejects on ${JSON.stringify(agent.decision.reject)}${agent.decision.reject_exit_codes ? ` (reject_exit_codes: ${agent.decision.reject_exit_codes.join(", ")})` : ""}\n  on_reject: ${agent.decision.on_reject}; loop body: ${agent.decision.loop_body.join(", ")}\n  max_revisions: ${agent.decision.max_revisions} (${agent.decision.max_revisions_source}); on_exhausted: ${agent.decision.on_exhausted}` : ""}` +
 			`${agent.required_checks?.length ? `\n  required_checks: ${agent.required_checks.join(", ")}` : ""}` +
 			`${agent.dependency_policy ? `\n  dependency: ${agent.dependency_policy}` : ""}` +
 			`${agent.join_policy ? `\n  join_policy: ${agent.join_policy}` : ""}` +

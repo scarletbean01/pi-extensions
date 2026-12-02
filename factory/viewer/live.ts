@@ -25,6 +25,7 @@ function projectGraph(
     field: string;
     approve: string;
     reject: string;
+    reject_exit_codes?: number[];
     max_revisions: number;
     on_exhausted: "needs_attention" | "failed";
     loop_body: string[];
@@ -58,6 +59,7 @@ function projectGraph(
         field: entry.decision.field,
         approve: entry.decision.approve,
         reject: entry.decision.reject,
+        ...(entry.decision.reject_exit_codes ? { reject_exit_codes: [...entry.decision.reject_exit_codes] } : {}),
         max_revisions: entry.decision.max_revisions,
         on_exhausted: entry.decision.on_exhausted,
         loop_body: [...entry.decision.loop_body],

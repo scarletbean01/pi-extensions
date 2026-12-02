@@ -3779,3 +3779,45 @@ test("Fix round 1 (N1): /live matches golden base03 snapshots across 12-stage re
   assert.equal(cb3.current_attempt.process_state, "unknown");
   assert.equal(cb3.current_attempt.loop.attempt, 1);
 });
+
+test("Fix round 1 (non-blocking): /live graph feedback_edges includes reject_exit_codes for command decision nodes", async t => {
+  const f = serviceFixture(t, ["builder"]);
+  const statePath = join(f.root, "factories.sqlite");
+  const coordinationPath = join(f.root, "factory-coordination.sqlite");
+  const viewerEnv = { PATH: join(f.root, "bin"), PI_BOOTSTRAP_STATE_DIR: f.stateDir };
+  const ops = factoryOperations(statePath, f.service, { coordinationPath });
+  const draft: GenerateRequest = {
+    project_cwd: f.cwd,
+    topology: "graph",
+    task: "Command decision live viewer",
+    agents: [
+      { node_id: "build", persona: "builder", sub_task: "Build" },
+      {
+        kind: "command",
+        node_id: "gate",
+        depends_on: ["build"],
+        command: process.execPath,
+        args: ["-e", "process.exit(0)"],
+        decision: { on_reject: "build", reject_exit_codes: [1, 2], max_revisions: 2 },
+      },
+    ],
+  };
+  const sessionModel = { provider: "test-provider", id: "test-model", thinkingLevel: "medium" as const };
+  const fac = ops({ action: "publish", name: "cmd-live-reject-codes", draft, sessionModel });
+  const auth = createManagerAuthority({ pi_session_id: "s-cmd-live" });
+  ops({ action: "resume", factory_id: fac.factory_id, authority: auth });
+  ops({ action: "submit", factory_id: fac.factory_id, authority: auth, reference: "r-cmd", brief: "B" });
+  await ops({ action: "launch", factory_id: fac.factory_id, authority: auth });
+  revokeManagerAuthority(auth);
+
+  await verifyReadOnlyViewer(
+    { stateDirs: f.root, viewerOptions: { statePath, coordinationPath, env: viewerEnv, home: f.home } },
+    async viewer => {
+      const live = await (await fetch(`${viewer.url}/api/factories/${fac.factory_id}/live`)).json() as any;
+      assert.equal(live.graph.feedback_edges.length, 1);
+      assert.deepEqual(live.graph.feedback_edges[0].reject_exit_codes, [1, 2]);
+      const gateNode = live.graph.nodes.find((n: any) => n.id === "gate")!;
+      assert.equal(gateNode.kind, "command");
+    },
+  );
+});

@@ -59,7 +59,7 @@ test("publication rejects invalid executable definitions without touching the cu
 		[{ agents: [{ ...draft.agents[0], output_contract: { required_artifact_paths: ["."] } }] }, /required_artifact_paths.*must be files/i],
 		[{ agents: [{ ...draft.agents[0], output_contract: { required_artifact_paths: [".pi"] } }] }, /required_artifact_paths.*must be files/i],
 		[{ agents: [{ ...draft.agents[0], output_contract: { required_artifact_paths: [".pi/agent-sessions"] } }] }, /required_artifact_paths.*must be files/i],
-		[{ agents: [draft.agents[0], { ...review, output_contract: {} }] }, /decision for review.*output_contract/],
+		[{ agents: [draft.agents[0], { ...review, output_contract: { properties: { verdict: { type: "number" } } } as any }] }, /decision for review.*output_contract|output_contract\.properties\.verdict/],
 		[{ agents: [draft.agents[0], { ...review, decision: { ...decision, on_reject: "review" } }] }, /decision for review.*strict ancestor/],
 		[{ agents: [draft.agents[0], { ...review, decision: { ...decision, max_revisions: 11 } }] }, /max_revisions for review/],
 		[{ agents: [draft.agents[0], review], max_total_attempts: 1 }, /max_total_attempts.*first attempt/],

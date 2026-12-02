@@ -362,7 +362,7 @@ function projectNode(knownIds: ReadonlySet<string>, factoryId: string, version: 
 	const id = n.node_id;
 	const isCommand = n.kind === "command" || ("kind" in entry && entry.kind === "command");
 	const agentEntry = isCommand ? undefined : (entry as Exclude<RetainedAgent, { kind: "command" }>);
-	const decision = agentEntry?.decision;
+	const decision = entry.decision;
 	const inbound = inboundEdgesOf(n);
 	const dependencyPolicy = inbound.length > 0
 		? (() => {
@@ -457,9 +457,10 @@ function projectNode(knownIds: ReadonlySet<string>, factoryId: string, version: 
 				max_revisions: decision.max_revisions,
 				max_revisions_source: decision.max_revisions_source,
 				on_exhausted: decision.on_exhausted,
+				...(decision.reject_exit_codes ? { reject_exit_codes: [...decision.reject_exit_codes] } : {}),
 				explanation: verifiedFeedback
-					? `Routes on "${decision.field}": "${decision.approve}" approves; "${decision.reject}" feeds back to "${decision.on_reject}" (max ${decision.max_revisions} revisions, on exhausted: ${decision.on_exhausted}).`
-					: `Routes on "${decision.field}": "${decision.approve}" approves; "${decision.reject}" feedback target could not be verified in ${version} (max ${decision.max_revisions} revisions, on exhausted: ${decision.on_exhausted}).`,
+					? `Routes on "${decision.field}": "${decision.approve}" approves; "${decision.reject}" feeds back to "${decision.on_reject}" (max ${decision.max_revisions} revisions, on exhausted: ${decision.on_exhausted}${decision.reject_exit_codes ? `, reject exit codes: ${decision.reject_exit_codes.join(", ")}` : ""}).`
+					: `Routes on "${decision.field}": "${decision.approve}" approves; "${decision.reject}" feedback target could not be verified in ${version} (max ${decision.max_revisions} revisions, on exhausted: ${decision.on_exhausted}${decision.reject_exit_codes ? `, reject exit codes: ${decision.reject_exit_codes.join(", ")}` : ""}).`,
 			}
 			: { absence: "not applicable" as const, explanation: "This node is not a decision node." },
 		feedback_target: feedbackLink

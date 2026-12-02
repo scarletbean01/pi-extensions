@@ -95,9 +95,9 @@ test("dispatcher schemas stay within a reduced serialized budget", t => {
 	const characters = JSON.stringify(schemas).length;
 	t.diagnostic(`Eight dispatcher schemas: ${characters} serialized characters`);
 	const validation = JSON.stringify(schemas.map(({ name, parameters }) => ({ name, parameters })), (key, value) => key === "description" ? undefined : value);
-	// Re-pinned for ticket 04 from the e6e59f8 baseline: added optional plan_id (bootstrap_generate) and auto_report (bootstrap_status),
-	// and changed inline bootstrap_generate fields (topology, task, agents, project_cwd) from required to optional so { plan_id } validates.
-	assert.equal(createHash("sha256").update(validation).digest("hex"), "902e4475e5502dc617462e34b66b049fe344ccaba89b13a2645df52547027775");
+	// Re-pinned for ticket 06 from ticket 04's 902e4475: made decision.field/approve/reject optional with shorthand defaults,
+	// and added optional decision.reject_exit_codes (1..255) for command decision nodes.
+	assert.equal(createHash("sha256").update(validation).digest("hex"), "0c716d62da477907f22185ab647eaa62fbe48b3d00a1d123a605f60f7a3ebab0");
 	// Before trimming: 35,215 characters with these same JSON Schema constructors.
 	assert.ok(characters < 25000, `schema budget exceeded: ${characters}`);
 	assert.equal(schemas.length, 8);
@@ -3565,4 +3565,74 @@ test("bootstrap_status compacts healthy settled graph text while keeping full di
 	const erroredStatus = await f.call("bootstrap_status", { task_id: taskId });
 	assert.match(text(erroredStatus), new RegExp(hId));
 	assert.match(text(erroredStatus), /\[edges: src=fired\]/);
+});
+
+test("bootstrap_generate supports shorthand decision defaults and command decision nodes across dry_run and staged launch", async t => {
+	const savedEnv = { HERDR_ENV: process.env.HERDR_ENV, HERDR_PANE_ID: process.env.HERDR_PANE_ID };
+	t.after(() => {
+		if (savedEnv.HERDR_ENV === undefined) delete process.env.HERDR_ENV;
+		else process.env.HERDR_ENV = savedEnv.HERDR_ENV;
+		if (savedEnv.HERDR_PANE_ID === undefined) delete process.env.HERDR_PANE_ID;
+		else process.env.HERDR_PANE_ID = savedEnv.HERDR_PANE_ID;
+	});
+	process.env.HERDR_ENV = "1";
+	process.env.HERDR_PANE_ID = "dispatcher";
+	let tabSeq = 0;
+	const tabs: Array<{ tab_id: string; pane_id: string; terminal_id: string; label: string }> = [];
+	const f = loaded(t, "provider/model", (_command, args) => {
+		const ok = (result: unknown) => ({ code: 0, stdout: JSON.stringify({ result }), stderr: "" });
+		if (args[0] === "pane" && args[1] === "get") return ok({ pane: { workspace_id: "w" } });
+		if (args[0] === "tab" && args[1] === "create") {
+			const id = String(++tabSeq);
+			const tab = { tab_id: id, pane_id: id, terminal_id: id, label: args[args.indexOf("--label") + 1] };
+			tabs.push(tab);
+			return ok({ tab, root_pane: tab });
+		}
+		if (args[0] === "pane" && args[1] === "run") {
+			const tab = tabs.find(item => item.pane_id === args[2])!;
+			const [task_id, instance_id] = tab.label.split(":");
+			const dir = join(f.cwd, ".pi", "agent-sessions", task_id);
+			const cfg = readJson<WorkerConfig>(join(dir, `${instance_id}.config.json`));
+			const ready = { task_id, token: cfg.token, instance_id, name: instance_id, pid: process.pid, session_id: instance_id, endpoint: "/unused", model: cfg.kind === "command" ? "(none)" : "provider/model" };
+			const registry = join(cfg.coms_dir, "projects", cfg.coms_project, "agents");
+			mkdirSync(registry, { recursive: true });
+			atomicJson(join(registry, `${instance_id}.json`), ready);
+			atomicJson(readyPath(dir, instance_id), ready);
+			return ok({});
+		}
+		if (args[0] === "api" && args[1] === "snapshot") return ok({ workspaces: [{ workspace_id: "w" }], tabs, panes: tabs });
+		if (args[0] === "tab" && args[1] === "close") {
+			const idx = tabs.findIndex(item => item.tab_id === args[2]);
+			if (idx >= 0) tabs.splice(idx, 1);
+			return ok({});
+		}
+		return ok({});
+	});
+	t.after(() => f.hooks.get("session_shutdown")!());
+	await f.hooks.get("session_start")!({}, f.ctx);
+	const dry = await f.call("bootstrap_generate", {
+		topology: "graph",
+		task: "Shorthand and command decision dry run",
+		project_cwd: f.cwd,
+		dry_run: true,
+		agents: [
+			{ node_id: "build", persona: "reviewer", sub_task: "Build" },
+			{ kind: "command", node_id: "test_cmd", command: process.execPath, args: ["-e", "process.exit(0)"], depends_on: ["build"], decision: { on_reject: "build", reject_exit_codes: [1, 2] } },
+		],
+	});
+	assert.equal(dry.isError, undefined, text(dry));
+	const plan = dry.details.plan as any;
+	const cmdNode = plan.agents.find((a: any) => a.node_id === "test_cmd");
+	assert.equal(cmdNode.decision.field, "verdict");
+	assert.equal(cmdNode.decision.approve, "approve");
+	assert.equal(cmdNode.decision.reject, "changes_requested");
+	assert.deepEqual(cmdNode.decision.reject_exit_codes, [1, 2]);
+	assert.deepEqual(cmdNode.output_contract, {
+		required_fields: ["verdict"],
+		properties: { verdict: { type: "string", enum: ["approve", "changes_requested"] } },
+	});
+	assert.match(text(dry), /reject_exit_codes: 1, 2/);
+	const launched = await f.call("bootstrap_generate", { plan_id: dry.details.plan_id, request_id: "cmd-dec-staged" });
+	assert.equal(launched.isError, undefined, text(launched));
+	assert.equal((launched.details.review_plan as any)?.loops[0]?.reject_exit_codes?.join(","), "1,2");
 });

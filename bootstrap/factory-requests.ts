@@ -411,8 +411,11 @@ export function verifyBoundReviewPlan(definition: BoundDirectionDefinition, plan
 	const instance = (node: string) => roster.find(agent => agent.node_id === node)?.instance_id;
 	if (!plan || plan.node_count !== definition.agents.length || plan.max_total_attempts !== definition.max_total_attempts || plan.loops.length !== decisions.length || decisions.some(({ node, decision: d }) => {
 		const loop = plan.loops.find(candidate => candidate.reviewer === instance(node.node_id));
+		const dCodes = d?.reject_exit_codes ?? [];
+		const lCodes = loop?.reject_exit_codes ?? [];
 		return !loop || !d || loop.field !== d.field || loop.approve !== d.approve || loop.reject !== d.reject ||
 			loop.target !== instance(d.on_reject) || loop.max_revisions !== d.max_revisions || loop.on_exhausted !== d.on_exhausted ||
+			dCodes.length !== lCodes.length || dCodes.some((c, index) => c !== lCodes[index]) ||
 			loop.members.length !== d.loop_body.length || d.loop_body.some((member, index) => instance(member) !== loop.members[index]);
 	})) throw new Error("Run decision does not match the bound definition");
 }

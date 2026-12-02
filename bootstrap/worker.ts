@@ -16,7 +16,7 @@ import {
 } from "./node-admission.ts";
 import { decideAdmission, effectiveDependencyPolicy, executionFromResult, type AdmissionDecision, type CauseRef, type DispositionState, type ExecutionState, type NodeExecution } from "./outcomes.ts";
 import { awaitDirection, createRequest, directionProcess, findOpenRequest, inTransaction, openRequestDatabase, readDecisionDirection, recordDirectionDelivery, setReceiverWaiting, terminateNodeRequests, type DirectionReceiver } from "./factory-requests.ts";
-import { assessRiskLane, captureLaneSnapshot, closedLaneBlockedDetails, isDecisionInterventionEnabled, laneBeforePath, prepareLaneSnapshot, verifyLoopRequiredChecks, writePreparedLaneSnapshot } from "./lanes.ts";
+import { captureLaneSnapshot, evaluateDecisionApprovalRiskLane, laneBeforePath, prepareLaneSnapshot, writePreparedLaneSnapshot } from "./lanes.ts";
 import { requiredChecksOf, upstreamRequiredChecks, verifyEvidence } from "./evidence.ts";
 import { inspectFactoryReleaseState, isFactoryTaskId, resolveCheckoutIdentity } from "./factory-evidence.ts";
 import {
@@ -2281,65 +2281,39 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 				const attempt = attemptNumber(config.attempt_id);
 				const initialVerdict = decision?.reviewer === config.instance_id ? reviewVerdict(decision, result) : undefined;
 				if (!existing && config.lanes && decision?.reviewer === config.instance_id && result.status !== "failure" && initialVerdict === "approve") {
-					const assessment = assessRiskLane({
+					const gate = evaluateDecisionApprovalRiskLane({
 						sessionDir: config.session_dir,
 						runId: config.task_id,
 						projectCwd: config.project_cwd,
 						lanes: config.lanes,
+						reviewPlan: config.review_plan,
+						loopMembers: decision.members,
 						reviewerInstance: decision.reviewer,
-						reviewerNodeId: config.node_id,
+						nodeId: config.node_id,
+						instanceId: config.instance_id,
 						attempt,
-						liveIfNoAfterSnapshot: true,
+						factoryManaged: config.factory_managed,
+						intervention: config.intervention,
+						decisionApprovedByHuman,
+						requiredChecks: config.required_checks,
+						outputContract: config.output_contract,
+						upstreamContracts: config.upstream_contracts,
+						durable: durableReview,
 					});
-					if (assessment.lane === "closed" && !isDecisionInterventionEnabled(config)) {
-						try {
-							captureLaneSnapshot({
-								sessionDir: config.session_dir,
-								kind: "after",
-								runId: config.task_id,
-								reviewer: decision.reviewer,
-								nodeId: config.node_id,
-								attempt,
-								projectCwd: config.project_cwd,
-								durable: durableReview,
-							});
-						} catch { /* best effort before settling blocked */ }
-						const blocked = closedLaneBlockedDetails(config.node_id, assessment);
-						endWithoutExecuting("blocked", blocked.reason, blocked.causes, blocked.reason, config, { suppressCapacityEscalation: true });
+					if (gate.outcome === "blocked") {
+						endWithoutExecuting("blocked", gate.blocked.reason, gate.blocked.causes, gate.blocked.reason, config, { suppressCapacityEscalation: true });
 						if (predecessorTimer) { clearInterval(predecessorTimer); predecessorTimer = undefined; }
 						if (failFastTimer) { clearInterval(failFastTimer); failFastTimer = undefined; }
 						ctx.shutdown();
-						return { content: [{ type: "text", text: blocked.reason }], details: { status: "blocked", risk_lane: assessment } };
+						return { content: [{ type: "text", text: gate.blocked.reason }], details: { status: "blocked", risk_lane: gate.assessment } };
 					}
-					if (assessment.lane === "closed" && !decisionApprovedByHuman) {
+					if (gate.outcome === "needs_human") {
 						completionRequested = false;
-						const pathsText = assessment.deciding_paths.length > 0 ? assessment.deciding_paths.join(", ") : (assessment.reason ?? "unknown scope");
-						return {
-							isError: true,
-							content: [{ type: "text", text: `Cannot approve in closed risk lane (${pathsText}): a recorded human approval choice is required for this attempt via bootstrap_request_direction.` }],
-							details: { status: "error", risk_lane: assessment },
-						};
+						return { isError: true, content: [{ type: "text", text: gate.message }], details: { status: "error", risk_lane: gate.assessment } };
 					}
-					if (assessment.lane === "wide" || assessment.lane === "closed") {
-						const loopChecks = verifyLoopRequiredChecks({
-							sessionDir: config.session_dir,
-							projectCwd: config.project_cwd,
-							taskId: config.task_id,
-							loopMembers: decision.members,
-							reviewPlan: config.review_plan,
-							attempt,
-							selfInstanceId: config.instance_id,
-							selfContract: { required_checks: config.required_checks, output_contract: config.output_contract },
-							upstreamContracts: config.upstream_contracts,
-						});
-						if (loopChecks.blockers.length > 0) {
-							completionRequested = false;
-							return {
-								isError: true,
-								content: [{ type: "text", text: `Cannot approve in ${assessment.lane} risk lane without passing and current required checks across the loop body: ${loopChecks.blockers.join("; ")}` }],
-								details: { status: "error", blockers: loopChecks.blockers, risk_lane: assessment },
-							};
-						}
+					if (gate.outcome === "check_blockers") {
+						completionRequested = false;
+						return { isError: true, content: [{ type: "text", text: gate.message }], details: { status: "error", blockers: gate.blockers, risk_lane: gate.assessment } };
 					}
 				}
 				let preparedAfter: ReturnType<typeof prepareLaneSnapshot> | undefined;
