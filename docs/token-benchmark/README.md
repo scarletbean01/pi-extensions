@@ -425,9 +425,9 @@ Byte-level inspection of the retained `a1-build.provider-requests.jsonl` capture
 
 ### Adoption gate & limitations
 
-- **Adoption gate note (`Follow-up optimizations` item 1)**: The earlier Follow-up item 1 gated prompt-layout changes on improving cache share and reducing uncached input and cost while preserving correct results and handoffs. This rerun meets the **uncached-input and total-token reduction** gate across every workload (`−27.6%` to `−36.5%` uncached input on non-noisy comparisons, `−28.3%` to `−43.0%` total tokens) while preserving results and handoffs, and proves the prerequisite byte-identical prefix for loop agents; however, **median cache share did not increase** (`47.1% → 23.4%` on parallel reads, `18.3% → 16.7%` on reads + join, `65.0% → 64.4%` end-to-end on model-dispatched reads, and `20.4% → 0.0%` on review loop) and **cost savings remain noisy** due to provider-side cache-hit variance.
+- **Adoption gate note (`Follow-up optimizations` item 1)**: The earlier Follow-up item 1 gated prompt-layout changes on improving cache share and reducing uncached input and cost while preserving correct results and handoffs. In this rerun, the **uncached-input gate was met in 5 of 6 comparisons** — no-op `−28.7%` (`3,730 → 2,658`), reads + join `−29.4%` (`17,134 → 12,099`), model-dispatched workers `−30.2%` (`8,340 → 5,824`), review loop `−27.6%` (`19,455 → 14,088`), and model-dispatched parent `−36.5%` (`10,031 → 6,371`) — while **parallel reads rose +0.6%** at the median (`8,340 → 8,392`, within a noisy `952–10,948` `AFTER` range; its total tokens still fell `30.3%`, `15,904 → 11,093`). Total tokens fell `28.3%–43.0%` across every workload while preserving results and handoffs, and the prerequisite byte-identical prefix for loop agents is proven; however, the **cache-share part of the gate was not met** (`47.1% → 23.4%` on parallel reads, `18.3% → 16.7%` on reads + join, `47.1% → 46.8%` on model-dispatched workers, `65.0% → 64.4%` end-to-end on model-dispatched reads, and `20.4% → 0.0%` on review loop), and cost savings remain noisy due to provider-side cache-hit variance.
 - **Limitations and confounds**:
-  1. **Non-interleaved schedule**: All `BEFORE` trials ran sequentially from `16:43:21Z` to `16:51:26Z` and all `AFTER` trials ran from `16:51:48Z` to `16:54:46Z` on 2026-12-02, so provider-side cache load/routing across time is not interleaved.
+  1. **Non-interleaved schedule**: On 2026-12-02, `BEFORE` session starts span `16:43:21Z` to `16:51:26Z` and `AFTER` session starts span `16:51:48Z` to `16:54:46Z` (first-to-last session start timestamps in the retained transcripts), so provider-side cache load/routing across time is not interleaved.
   2. **Back-to-back trials within each workload**: Trials 1–3 of a workload ran back-to-back, so later trials can hit warm provider caches (e.g., `AFTER` `parallel-reads` trial 2 at `91.3%` cache share).
   3. **Model-dispatched `AFTER` open-run confound**: Prior `AFTER` scripted runs (`cleanup: "manual"`) left open runs in the shared `PI_BOOTSTRAP_STATE_DIR`, activating 5 of 8 Bootstrap tools instead of 1 on Turn 1 of `after/model-dispatched`.
   4. **Different active tool sets**: `AFTER` workers expose 7 tools vs. 12 in `BEFORE` (gating out `coms_*` and `bootstrap_verify`); `AFTER` `model-dispatched` parents expose 9 tools vs. 12 in `BEFORE` (`bootstrap_recover`, `factory_inspect`, and `factory_propose_constraint` inactive).
@@ -501,14 +501,17 @@ for w in ("noop", "parallel-reads", "reads-plus-join", "model-dispatched", "revi
             print(f"  parent turns={med_rng(pturns)} in={med_rng(pi)} cr={med_rng(pcr)} out={med_rng(po)} tot={med_rng(ptot)} cost={statistics.median(pcost):.7f} | e2e tot={med_rng(etot)} share={med_rng(ecs)}% cost={statistics.median(ecost):.7f}")
 
 for v in ("before", "after"):
-    b2_in, b2_cr, b2_cost, same, diffs = [], [], [], [], []
+    b2_in, b2_cr, b2_cost, same, diffs, lens, same_key, same_tools = [], [], [], [], [], [], [], []
     for n in (1, 2, 3):
         b_sess = glob.glob(f"{E}/{v}/review-loop/trial-{n}/build-*.jsonl")[0]
         b2 = sum_jsonl(b_sess)[1][1]
         b2_in.append(b2["input"]); b2_cr.append(b2["cacheRead"]); b2_cost.append(round(b2["cost"]["total"], 7))
         reqs = [json.loads(l) for l in open(f"{E}/{v}/review-loop/trial-{n}/a1-build.provider-requests.jsonl")]
         i1, i2 = reqs[0]["instructions"], reqs[1]["instructions"]
+        lens.append((len(i1), len(i2)))
         same.append(i1 == i2)
         diffs.append(next((k for k, (a, b) in enumerate(zip(i1, i2)) if a != b), None))
-    print(f"review-loop build#2 {v:6s}: in={b2_in} cr={b2_cr} cost={b2_cost} redacted_identical={same} diff_idx={diffs}")
+        same_key.append(reqs[0]["prompt_cache_key"] == reqs[1]["prompt_cache_key"])
+        same_tools.append(reqs[0]["tools_sha256"] == reqs[1]["tools_sha256"])
+    print(f"review-loop build#2 {v:6s}: in={b2_in} cr={b2_cr} cost={b2_cost} redacted_lens={lens} redacted_identical={same} diff_idx={diffs} same_key={same_key} same_tools={same_tools}")
 ```
