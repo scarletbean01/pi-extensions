@@ -47,7 +47,7 @@ A software factory is managed from an interactive Pi session with an available H
 Opens an editor for JSON `{ "name": "<unique-name>", "draft": { ...bootstrap_generate fields... } }`, validates the executable plan (graph topology, dependencies, contracts, checks, decision loops, limits, and `intervention` policies) without launching, and asks for explicit confirmation.
 
 - Publication creates immutable version `v1` under a stable UUID `factory_id` without creating a run or resuming management.
-- Resolved persona prompts, models, thinking levels, limits, and declared tool/skill/extension policies (and for `kind: "command"` nodes, their command, `args`, and canonical `working_directory`) are frozen into the version. Inherited tools/skills/extensions, installed extension/skill contents, the Pi runtime, provider credentials, and checkout contents remain live runtime inputs (`runtime_assumptions.not_frozen`).
+- Resolved persona prompts, models, thinking levels, limits, and declared tool/skill/extension/MCP isolation policies (`extensions.mode`: `"isolated" | "inherit"`, `mcp.mode`: `"disabled" | "inherit"`, defaulting to isolated/disabled for newly published versions while preserving `"inherit"` on pre-change bound versions; and for `kind: "command"` nodes, their command, `args`, `working_directory`, and any `decision.reject_exit_codes`) are frozen into the version. Inherited tools/skills/extensions/MCP servers, installed extension/skill contents, the Pi runtime, provider credentials, and checkout contents remain live runtime inputs (`runtime_assumptions.not_frozen`).
 
 ### Node kinds: `agent` (default) and deterministic `command` nodes
 
@@ -129,7 +129,7 @@ Use the live footer for at-a-glance state, and drill down through authoritative 
      - `preflight` / `compatibility` / `ceiling`: live prerequisites (`project_cwd`, writable sessions, `coms_extension`, `pi`, the selected Host executable `herdr` or `hc`, `required_artifact_paths`, `graph.ceilings` in `bootstrap.json`) failed for the head's bound version.
      - `uncertain`: missing, corrupt, or contradictory storage/release/index evidence blocks launching safely.
 3. **Receipt lookup:** `/factory receipt <factory-id> <reference>` (shows bound version, current disposition, latest attempt, `settlement`, and `node_counts`).
-4. **Run & graph status:** `bootstrap_status({ task_id })`, `/boot <task-id>`, `/bootgraph <task-id>`, and read-only `bootstrap_report({ task_id })` (note: passing `results` or `write_markdown` to `bootstrap_report` is refused for factory-managed runs).
+4. **Run & graph status:** `bootstrap_status({ task_id })` (note: omitted `auto_report` stays `false` and `auto_report: true` is refused on factory-managed runs), `/boot <task-id>`, `/bootgraph <task-id>`, and read-only `bootstrap_report({ task_id })` (note: passing `results` or `write_markdown` to `bootstrap_report` is refused for factory-managed runs).
 5. **Handoff recovery evidence:** `bootstrap_recover({ task_id, action: "inspect" })` (read-only) and `/factory redeliver <factory-id> <successor-node> [source-node]` (resends only a demonstrably unclaimed handoff under managing authority).
 
 ---
