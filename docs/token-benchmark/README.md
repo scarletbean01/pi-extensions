@@ -303,3 +303,160 @@ To reproduce, load the baseline source from the commit above and the current ext
 ## Documentation check
 
 `bootstrap/README.md` and `bootstrap/HOST.md` were checked. Their completion descriptions already cover successful terminating results, retries that find delivery settled, and the refusal or delivery cases that keep the turn open. No stale token or cost claim was found, so neither file needed an edit.
+
+## Bootstrap graph efficiency rerun (bootstrap-graph-efficiency)
+
+This section extends the benchmark with matched before/after measurements across all existing graph workloads (three trials each) plus a new 2-node review-loop workload (`build` → `review` reject → `build` attempt 2 → `review` approve), dispatcher tool schema size measurements, and wire `systemPrompt` byte-identity verification. Earlier sections above remain unchanged historical records.
+
+### Variants, isolation, and provenance
+
+- **BEFORE** (`baseline` worktree): detached at `e6e59f8` (integration base before tickets 01–07).
+- **AFTER** (`wt-07b` worktree, branch `ticket/bge-07b`): `a4198cb` (integration branch with tickets 01–06 and 07 part A merged).
+- **Model & runtime**: Pi `1.7.0` (`/usr/bin/pi`), `hc` `0.1.22`, model `openai/gpt-6.1-terra` with `thinking: low`, persona `scout` (workloads 1–4) and `loop-scout` (workload 5, identical to `scout` plus a non-modifying `before_provider_request` observer extension `capture-sysprompt.ts` that logs wire `instructions` bytes, SHA-256, and tool names without adding tools or prompt text).
+- **Environment isolation**: Each variant ran inside a private `hc` core server on a short `/tmp` Unix socket (`HC_SOCKET`) with isolated `HOME`, `PI_BOOTSTRAP_STATE_DIR`, `PI_COMS_DIR`, and `PI_CODING_AGENT_DIR` (symlinking `auth.json`, `models-store.json`, `bootstrap.json`, and `scout.md` read-only, with a clean `settings.json` containing `defaultProjectTrust: "never"` and no ambient user extensions or packages). Keeping `PI_CODING_AGENT_DIR` isolated prevented `BEFORE` (which omits `--no-extensions`) from colliding with the globally installed `~/.pi/agent/extensions/{bootstrap.ts,coms.ts}`. In an un-isolated operator environment, `BEFORE` would also pay ambient extension and MCP discovery overhead that `AFTER` blocks by default via `--no-extensions --no-mcp --no-prompt-templates --no-themes --offline --no-skills`.
+- **Launcher provenance**: Every trial inspected each generated worker `.sh` launcher and verified that `-e` resolved `<worktree>/coms.ts` and `<worktree>/bootstrap/worker.ts` from the variant's own worktree (`e6e59f8` vs `a4198cb`) and never `~/.pi/agent/extensions/`.
+- **Checkout**: No-op, parallel reads, reads + join, and model-dispatched parallel reads ran read-only against `/home/deplague/Projects/log-rotator`. The `review-loop` workload ran against a clean tracked `git clone` of `/home/deplague/Projects/log-rotator` because `/home/deplague/Projects/log-rotator` currently contains an untracked `.pi/bootstrap.json` enabling risk `lanes` alongside a 671 MiB untracked `target/` build directory, which exceeds Bootstrap's 64 MiB `MAX_SNAPSHOT_BYTES` risk-lane snapshot limit (`Snapshot exceeded 67108864 bytes`) and blocks standalone `decision` approvals as a `closed` lane; the tracked clone preserves identical `AGENTS.md`, `Cargo.toml`, and `ui/AGENTS.md`.
+
+### Dispatcher tool schema sizes (idle and active)
+
+Measured directly from real Pi `1.7.0` (`@sinclair/typebox`) `before_provider_request` `payload.tools` against a local fake OpenAI-completions provider (`--no-extensions --no-skills --no-prompt-templates --no-mcp --no-context-files --offline --no-session --no-builtin-tools --mode rpc -e <worktree>/bootstrap.ts`) with isolated empty `PI_BOOTSTRAP_STATE_DIR` and `PI_FACTORY_STATE_DIR`:
+
+- **Normalized definitions (`JSON.stringify(tools.map(({ name, description, parameters }) => ...))`)** match the serialization contract used elsewhere in this document; **wire `payload.tools`** measures the full OpenAI function-tool array `{ type: "function", function: { name, description, parameters } }` sent over HTTP.
+- Token estimates use `ceil(chars / 4)` and remain framing-dependent estimates, not provider-reported token counts. Note that `bootstrap/tools.test.ts` reports `35,215 → 24,582` characters using a minimal TypeBox stub; both real `@sinclair/typebox` and the test stub record the same `10,633`-character reduction from schema trimming across all 8 tools.
+
+| Variant & state | Active Bootstrap/factory tools | Definition chars | Est. tokens | Wire `payload.tools` chars | Wire est. tokens |
+|---|---|---:|---:|---:|---:|
+| BEFORE (`e6e59f8`) idle | All 8 (`bootstrap_generate`, `bootstrap_status`, `bootstrap_report`, `bootstrap_recover`, `bootstrap_cancel`, `bootstrap_cleanup`, `factory_inspect`, `factory_propose_constraint`) | 34,212 | 8,553 | 34,460 | 8,615 |
+| BEFORE (`e6e59f8`) active | All 8 | 34,212 | 8,553 | 34,460 | 8,615 |
+| AFTER (`a4198cb`) idle | 1 (`bootstrap_generate` only) | 12,843 | 3,211 | 12,874 | 3,219 |
+| AFTER (`a4198cb`) active | All 8 | 23,579 | 5,895 | 23,827 | 5,957 |
+| **Idle saving (lazy activation + trimming)** | 7 lazy tools omitted | **21,369 (62.5%)** | **5,342** | **21,586 (62.6%)** | **5,396** |
+| **Active saving (trimming only)** | All 8 active | **10,633 (31.1%)** | **2,658** | **10,633 (30.9%)** | **2,658** |
+
+### Workload prompts for this rerun
+
+- **No-op, parallel reads, and reads + join**: identical graph topology, node IDs, `read_paths`, `join_policy: "all_success"`, `cleanup: "manual"`, `task_timeout_ms: 60000`, and `sub_task` texts from Setup and prompts above, using trial IDs `bge07b-{1,2,3}-noop-graph`, `bge07b-{1,2,3}-read-graph`, and `bge07b-{1,2,3}-join-graph`.
+- **Model-dispatched parallel reads**: parent Pi (`--no-extensions --no-skills --no-prompt-templates --no-mcp --no-context-files --offline -e <worktree>/bootstrap.ts --mode rpc --model openai/gpt-6.1-terra --thinking low`) received the matched prompt below with trial IDs `bge07b-{1,2,3}-md-graph` (using `cleanup: "on_success"` so both `BEFORE` and `AFTER` exercise their automatic cleanup and reporting paths):
+
+```text
+Run a read-only parallel-read graph in /home/deplague/Projects/log-rotator using bootstrap_generate:
+- topology: "graph", task: "Read-only token benchmark", goal: "Return short exact answers for a matched token trial.", constraints: ["Do not edit project files."], task_timeout_ms: 60000, cleanup: "on_success".
+- Two nodes, both with persona: "scout":
+  1. node_id: "rust", read_paths: ["Cargo.toml"], sub_task: "Use the read tool once on Cargo.toml (offset 1, limit 6). Give [package] name and edition as name|edition. This is a read-only benchmark. Do not write any files or run unrelated tools. Call bootstrap_complete with status success, the exact answer as summary, and a short detail. Trial ID: bge07b-<N>-md-graph."
+  2. node_id: "ui", read_paths: ["ui/AGENTS.md"], sub_task: "Use the read tool once on ui/AGENTS.md (offset 1, limit 7). Give frontend language and bundler as language|bundler. This is a read-only benchmark. Do not write any files or run unrelated tools. Call bootstrap_complete with status success, the exact answer as summary, and a short detail. Trial ID: bge07b-<N>-md-graph."
+First call bootstrap_generate with dry_run: true. Then launch it (using plan_id if returned, otherwise the same plan), then call bootstrap_status with wait_ms: 60000. If the report is not already saved, call bootstrap_report without results. Finally reply with ONLY <rust_summary>|<ui_summary> (no markdown).
+```
+
+- **2-node review loop** (`build` → `review` reject → `build` attempt 2 → `review` approve): scripted launch with `topology: "graph"`, `cleanup: "manual"`, `task_timeout_ms: 60000`, persona `loop-scout`, explicit `output_contract` (`required_fields: ["verdict"]`, `verdict` enum `["approve", "changes_requested"]`) and explicit `decision: { field: "verdict", approve: "approve", reject: "changes_requested", on_reject: "build", max_revisions: 2 }` (so `BEFORE`, which predates shorthand defaults, runs the identical plan), and trial IDs `bge07b-{1,2,3}-loop-graph`:
+
+  - **`build`** (`node_id: "build"`):
+
+```text
+This is a read-only review-loop benchmark. Do not read or write any files. On your initial attempt (attempt 1), call bootstrap_complete with status "success", summary "DRAFT_V1", and detail "Initial draft without token". On a revision attempt (attempt 2, or whenever reviewer feedback asks for CHECK_TOKEN_OK), call bootstrap_complete with status "success", summary "DRAFT_V2: CHECK_TOKEN_OK", and detail "Addressed review finding". Trial ID: bge07b-<N>-loop-graph.
+```
+
+  - **`review`** (`node_id: "review"`, `depends_on: ["build"]`):
+
+```text
+This is a read-only review-loop benchmark. Do not read or write any files. Inspect the upstream build summary you received: if it does NOT contain the exact substring "CHECK_TOKEN_OK", reject it by calling bootstrap_complete with status "success", summary "Missing CHECK_TOKEN_OK", detail "Add CHECK_TOKEN_OK to the build summary.", and outputs {"verdict": "changes_requested"}. If it DOES contain "CHECK_TOKEN_OK", approve it by calling bootstrap_complete with status "success", summary "Approved CHECK_TOKEN_OK", detail "Verified CHECK_TOKEN_OK.", and outputs {"verdict": "approve"}. Trial ID: bge07b-<N>-loop-graph.
+```
+
+Every `review-loop` trial in both `BEFORE` (3/3) and `AFTER` (3/3) was verified from persisted `.result.json` records to execute `build` attempt 1 (`DRAFT_V1`) → `review` attempt 1 (`verdict: "changes_requested"`) → `build` attempt 2 (`DRAFT_V2: CHECK_TOKEN_OK`) → `review` attempt 2 (`verdict: "approve"`), with zero discarded trials.
+
+### Matched worker measurements across all five workloads (3 trials each)
+
+All figures below are **measured** from the retained transcripts under [`evidence/bootstrap-graph-efficiency/`](evidence/bootstrap-graph-efficiency/). `cacheWrite` was `0` in every trial. Cache share is `cacheRead / (uncached input + cacheRead)`. Each cell gives `median (min–max)` across 3 matched trials.
+
+| Workload | Variant | Parent turns | Worker uncached input | Worker `cacheRead` | Worker output | Worker total tokens | Worker cache share | Pi-estimated worker cost |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| No-op | BEFORE | 0 | 3,730 (3,730–3,733) | 0 (0–0) | 31 (31–32) | 3,761 (3,761–3,765) | 0.0% (0.0–0.0%) | $0.0038850 ($0.0038850–$0.0038930) |
+| No-op | AFTER | 0 | 2,658 (2,658–2,659) | 0 (0–0) | 39 (39–45) | 2,698 (2,697–2,703) | 0.0% (0.0–0.0%) | $0.0028540 ($0.0028530–$0.0028830) |
+| Parallel reads | BEFORE | 0 | 8,340 (8,304–12,052) | 7,424 (3,712–7,424) | 140 (140–140) | 15,904 (15,868–15,904) | 47.1% (23.5–47.2%) | $0.0094112 ($0.0093752–$0.0129376) |
+| Parallel reads | AFTER | 0 | 8,392 (952–10,948) | 2,560 (0–9,984) | 145 (145–145) | 11,093 (11,081–11,097) | 23.4% (0.0–91.3%) | $0.0092450 ($0.0021762–$0.0116730) |
+| Reads + join | BEFORE | 0 | 17,134 (13,259–17,156) | 3,840 (3,840–7,680) | 185 (184–189) | 21,163 (21,124–21,180) | 18.3% (18.3–36.7%) | $0.0182680 ($0.0145680–$0.0182710) |
+| Reads + join | AFTER | 0 | 12,099 (9,592–14,557) | 2,432 (0–4,992) | 192 (188–194) | 14,745 (14,725–14,776) | 16.7% (0.0–34.2%) | $0.0131906 ($0.0108016–$0.0154970) |
+| Model-dispatched reads (workers) | BEFORE | 5 (5–5) | 8,340 (8,328–12,016) | 7,424 (3,712–7,424) | 140 (138–140) | 15,890 (15,868–15,904) | 47.1% (23.6–47.1%) | $0.0094112 ($0.0093892–$0.0129016) |
+| Model-dispatched reads (workers) | AFTER | 4 (4–5) | 5,824 (3,516–5,832) | 5,120 (5,120–7,424) | 145 (145–149) | 11,089 (11,085–11,101) | 46.8% (46.7–67.9%) | $0.0068050 ($0.0046122–$0.0068330) |
+| Review loop | BEFORE | 0 | 19,455 (19,420–24,519) | 4,992 (0–5,120) | 184 (184–184) | 24,703 (24,596–24,759) | 20.4% (0.0–20.8%) | $0.0206310 ($0.0205896–$0.0254390) |
+| Review loop | AFTER | 0 | 14,088 (8,097–14,092) | 0 (0–6,016) | 151 (151–151) | 14,243 (14,239–14,264) | 0.0% (0.0–42.6%) | $0.0148430 ($0.0091528–$0.0148470) |
+
+Median worker total-token reductions: **−28.3%** on no-op (`3,761 → 2,698`), **−30.3%** on parallel reads (`15,904 → 11,093`), **−30.3%** on reads + join (`21,163 → 14,745`), **−30.2%** on model-dispatched workers (`15,890 → 11,089`), and **−42.3%** on review loop (`24,703 → 14,243`, where `review` also dropped from 3 turns to 2 turns because `bootstrap_read_input` lookup was unnecessary).
+
+### Model-dispatched parallel reads: parent and end-to-end comparison
+
+| Metric (3 trials each; `median (min–max)`) | BEFORE (`e6e59f8`) | AFTER (`a4198cb`) | Median change |
+|---|---:|---:|---:|
+| Parent LLM turns | 5 (5–5) | 4 (4–5) | −1 turn (−20.0%) |
+| Parent uncached input | 10,031 (1,738–12,737) | 6,371 (6,365–18,814) | −3,660 (−36.5%) |
+| Parent `cacheRead` | 34,304 (31,616–42,624) | 16,896 (11,136–16,896) | −17,408 (−50.7%) |
+| Parent output | 687 (683–689) | 393 (393–444) | −294 (−42.8%) |
+| Parent total tokens | 45,040 (45,018–45,051) | 23,660 (23,654–30,394) | −21,380 (−47.5%) |
+| Parent Pi-estimated cost | $0.0151612 ($0.0073142–$0.0177528) | $0.0091808 ($0.0091748–$0.0215908) | −$0.0059804 (−39.4%) |
+| **End-to-end total tokens** (parent + workers) | **60,930 (60,886–60,955)** | **34,745 (34,743–41,495)** | **−26,185 (−43.0%)** |
+| **End-to-end cache share of input** | 65.0% (63.3–83.2%) | 64.4% (39.7–71.1%) | −0.6 pp |
+| **End-to-end Pi-estimated cost** | **$0.0271420 ($0.0167254–$0.0280628)** | **$0.0159798 ($0.0137930–$0.0284238)** | **−$0.0111622 (−41.1%)** |
+
+Workflow notes from the retained parent transcripts:
+- Every `BEFORE` trial used 5 parent turns (`bootstrap_generate` dry run → `bootstrap_generate` re-emitting the entire `agents[]` JSON → `bootstrap_status(wait_ms: 60000)` → `bootstrap_report` → final reply), spending 288 + 283 = 571 output tokens on the first two turns.
+- In `AFTER`, trials 2 and 3 used 4 turns (`bootstrap_generate` dry run → `bootstrap_generate({ plan_id })` taking 38 / 37 output tokens → `bootstrap_status(wait_ms: 60000)` with automatic `auto_report` and `on_success` settle cleanup → final reply), while trial 1 still called `bootstrap_report` explicitly (5 turns). Turn 1 dropped from `8,126` tokens (`BEFORE`) to `5,253` tokens (`AFTER`) from lazy tool activation + schema trimming.
+
+### Review-loop KV-cache reuse and wire `systemPrompt` byte comparison
+
+| `build` attempt-2 turn & wire `systemPrompt` | BEFORE (`e6e59f8`, trials 1 / 2 / 3) | AFTER (`a4198cb`, trials 1 / 2 / 3) |
+|---|---|---|
+| Wire `systemPrompt` UTF-8 bytes (attempt 1 → attempt 2) | **8,585 → 10,627** (0/3 identical) | **6,891 → 6,891** (3/3 byte-identical) |
+| Wire `systemPrompt` SHA-256 identical across attempts | `false / false / false` | `true / true / true` |
+| Exposed worker tools (from `payload.input[0].tools`) | 12 (`coms_*` + `bootstrap_verify` included) | 7 (`coms_*` + `bootstrap_verify` gated out) |
+| `build` attempt-2 uncached input tokens | 5,150 / 5,119 / 5,136 (median **5,136**) | 3,699 / 3,693 / 879 (median **3,693**) |
+| `build` attempt-2 `cacheRead` tokens | 0 / 0 / 0 (median **0**) | 0 / 0 / 2,816 (median **0**, max **2,816**) |
+| `build` attempt-2 cache share | 0.0% / 0.0% / 0.0% | 0.0% / 0.0% / **76.2%** |
+| `build` attempt-2 Pi-estimated cost | $0.0053300 / $0.0052990 / $0.0053160 (median **$0.0053160**) | $0.0038790 / $0.0038730 / $0.0011998 (median **$0.0038730**) |
+
+Byte-level inspection of the retained `a1-build.provider-requests.jsonl` captures:
+- **BEFORE**: `instructions` diverges at character offset `5,178`, where `Attempt: a1-build.1.` mutates to `Attempt: a1-build.2.` and revision directives are injected into `systemPrompt` (+2,042 UTF-8 bytes). Because the system prefix mutates, server-side KV-cache reuse on attempt 2 is impossible (`cacheRead = 0` in 3/3 trials).
+- **AFTER**: `instructions` (`6,891` UTF-8 bytes), `tools` (7 entries), and `prompt_cache_key` are byte-identical across attempt 1 and attempt 2 in all 3/3 trials (`review` is likewise byte-identical across attempts). Server-side OpenAI prompt caching depends on backend routing/timing/TTL across requests: trials 1 and 2 AFTER recorded `cacheRead = 0` despite byte-identical `instructions` and matching `prompt_cache_key`, whereas trial 3 AFTER recorded **2,816 `cacheRead`** (`879` uncached input; **76.2%** cache share on `build` attempt 2) and **3,200 `cacheRead`** (`894` uncached input; **78.2%** cache share on `review` attempt 2), and our pre-benchmark isolated smoke run on `wt-07b` likewise recorded **2,816 `cacheRead`** (`890` uncached input; **76.0%** cache share on `build` attempt 2) and **3,200 `cacheRead`** (`899` uncached input; **78.1%** cache share on `review` attempt 2).
+
+### Evidence and redaction verification
+
+The 78 redacted JSONL files (worker transcripts, `model-dispatched` parent transcripts, and `review-loop` `*.provider-requests.jsonl` wire captures across all 30 trials) are stored under [`evidence/bootstrap-graph-efficiency/`](evidence/bootstrap-graph-efficiency/). All transcripts were processed with [`redact-evidence.py`](redact-evidence.py) (`95` total files under `evidence/`, `project_context=60`, `rules=66`, `home-path replacements=0`, usage snapshots unchanged, and the 17 pre-existing files in `evidence/baseline/` and `evidence/rerun/` unmodified). For `*.provider-requests.jsonl`, `<rules>`, `<project_context>`, and `<available_skills>` blocks inside `instructions` were additionally replaced with byte-count placeholders while retaining pre-redaction `instructions_bytes` and `instructions_sha256` digests. A post-redaction scan found zero secret tokens and zero unallowed `/home/deplague` paths outside `~/Projects/log-rotator` and the benchmark worktrees.
+
+Reproduce the medians and `build` attempt-2 byte-identity/cache checks directly from the retained files:
+
+```python
+import glob, json, statistics
+
+E = "docs/token-benchmark/evidence/bootstrap-graph-efficiency"
+
+def sum_jsonl(path):
+    totals = {"input": 0, "cacheRead": 0, "cacheWrite": 0, "output": 0, "total": 0, "cost": 0.0, "turns": 0}
+    per_turn = []
+    for line in open(path):
+        e = json.loads(line)
+        m = e.get("message", {})
+        if e.get("type") != "message" or m.get("role") != "assistant":
+            continue
+        u = m.get("usage") or {}
+        if u.get("totalTokens", 0) > 0 or m.get("stopReason") != "aborted":
+            per_turn.append(u)
+            for k in ("input", "cacheRead", "cacheWrite", "output"):
+                totals[k] += u.get(k, 0)
+            totals["total"] += u.get("totalTokens", 0)
+            totals["cost"] += (u.get("cost") or {}).get("total", 0.0)
+            totals["turns"] += u.get("totalTokens", 0) > 0
+    return totals, per_turn
+
+for w in ("noop", "parallel-reads", "reads-plus-join", "model-dispatched", "review-loop"):
+    for v in ("before", "after"):
+        wtot, wcost, ptot, pturns = [], [], [], []
+        for n in (1, 2, 3):
+            files = sorted(glob.glob(f"{E}/{v}/{w}/trial-{n}/*.jsonl"))
+            workers = [sum_jsonl(f)[0] for f in files if not f.endswith(".provider-requests.jsonl") and "/parent-" not in f]
+            parents = [sum_jsonl(f)[0] for f in files if "/parent-" in f]
+            wtot.append(sum(x["total"] for x in workers))
+            wcost.append(sum(x["cost"] for x in workers))
+            if parents:
+                ptot.append(parents[0]["total"])
+                pturns.append(parents[0]["turns"])
+        print(w, v, "worker_total_med=", statistics.median(wtot), "worker_cost_med=", round(statistics.median(wcost), 7),
+              ("parent_total_med=" + str(statistics.median(ptot)) + " turns=" + str(pturns)) if ptot else "")
+```
