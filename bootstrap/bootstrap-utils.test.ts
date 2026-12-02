@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync, symlinkSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -19,15 +20,17 @@ function write(file: string, content = ""): string {
 
 test("agent parsing normalizes CRLF and quoted scalar metadata", (t) => {
 	const root = fixture(t);
-	const file = write(join(root, "reviewer.md"), [
+	const raw1 = [
 		"---", 'name: "Reviewer"', "description: 'Review: carefully'",
 		'tools: "read, grep"', 'model: "provider/model"', "color: '#abcdef'",
 		'extensions: "coms, minimal, "', "---", "", "Review code.", "Use care.", "",
-	].join("\r\n"));
+	].join("\r\n");
+	const file = write(join(root, "reviewer.md"), raw1);
 	assert.deepEqual(parseAgentFile(file), {
 		name: "Reviewer", description: "Review: carefully", tools: "read, grep",
 		model: "provider/model", color: "#abcdef", extensions: ["coms", "minimal"],
 		systemPrompt: "Review code.\nUse care.", file,
+		contentSha256: createHash("sha256").update(raw1, "utf8").digest("hex"),
 	});
 });
 
@@ -193,4 +196,76 @@ test("the global persona folder follows PI_CODING_AGENT_DIR and defaults to ~/.p
 	write(join(root, "elsewhere", "agents", "custom.md"), "---\nname: custom\n---\nCustom folder");
 	assert.deepEqual(scanAgents(join(root, "project"), piAgentDir({}, home)).map(a => a.name), ["default"]);
 	assert.deepEqual(scanAgents(join(root, "project"), piAgentDir({ PI_CODING_AGENT_DIR: join(root, "elsewhere") }, home)).map(a => a.name), ["custom"]);
+});
+
+test("agent parsing supports inherit_extensions and inherit_mcp booleans and records malformed values without hiding personas", (t) => {
+	const root = fixture(t);
+	const cwd = join(root, "project");
+	const agentDir = join(root, "agent");
+	const validTrueRaw = [
+		"---",
+		"name: opt-in",
+		"inherit_extensions: true",
+		'inherit_mcp: "FALSE"',
+		"---",
+		"Body.",
+	].join("\n");
+	const validTrue = write(join(cwd, ".pi", "agents", "opt-in.md"), validTrueRaw);
+	assert.deepEqual(parseAgentFile(validTrue), {
+		name: "opt-in",
+		description: "",
+		tools: "",
+		systemPrompt: "Body.",
+		file: validTrue,
+		model: undefined,
+		color: undefined,
+		extensions: undefined,
+		inherit_extensions: true,
+		inherit_mcp: false,
+		contentSha256: createHash("sha256").update(validTrueRaw, "utf8").digest("hex"),
+	});
+
+	const invalid = write(join(cwd, ".pi", "agents", "bad-iso.md"), [
+		"---",
+		"name: bad-iso",
+		"inherit_extensions: maybe",
+		"inherit_mcp: 1",
+		"---",
+		"Body.",
+	].join("\n"));
+	const parsedBad = parseAgentFile(invalid);
+	assert.equal(parsedBad?.name, "bad-iso");
+	assert.equal(parsedBad?.inherit_extensions, undefined);
+	assert.equal(parsedBad?.inherit_mcp, undefined);
+	assert.match(parsedBad?.frontmatterErrors?.inherit_extensions ?? "", /inherit_extensions.*expected "true" or "false"/);
+	assert.match(parsedBad?.frontmatterErrors?.inherit_mcp ?? "", /inherit_mcp.*expected "true" or "false"/);
+	assert.equal(scanAgents(cwd, agentDir).some(a => a.name === "bad-iso"), true);
+
+	const duplicate = write(join(cwd, ".pi", "agents", "dup-iso.md"), [
+		"---",
+		"name: dup-iso",
+		"inherit_extensions: true",
+		"inherit_extensions: false",
+		"inherit_mcp: false",
+		"inherit_mcp: true",
+		"---",
+		"Body.",
+	].join("\n"));
+	const parsedDup = parseAgentFile(duplicate);
+	assert.equal(parsedDup?.name, "dup-iso");
+	assert.match(parsedDup?.frontmatterErrors?.inherit_extensions ?? "", /inherit_extensions.*duplicate/i);
+	assert.match(parsedDup?.frontmatterErrors?.inherit_mcp ?? "", /inherit_mcp.*duplicate/i);
+	assert.equal(scanAgents(cwd, agentDir).some(a => a.name === "dup-iso"), true);
+
+	// scanAgents preserves distinct contentSha256 even when only body/whitespace differs.
+	const wsRoot = fixture(t);
+	const cwdA = join(wsRoot, "a");
+	const cwdB = join(wsRoot, "b");
+	write(join(cwdA, ".pi", "agents", "worker.md"), "---\nname: worker\n---\nSame prompt\n");
+	write(join(cwdB, ".pi", "agents", "worker.md"), "---\nname: worker\n---\nSame prompt   \n\n");
+	const [wa] = scanAgents(cwdA, join(wsRoot, "empty"));
+	const [wb] = scanAgents(cwdB, join(wsRoot, "empty"));
+	assert.equal(wa.systemPrompt, wb.systemPrompt);
+	assert.ok(wa.contentSha256 && wb.contentSha256);
+	assert.notEqual(wa.contentSha256, wb.contentSha256);
 });

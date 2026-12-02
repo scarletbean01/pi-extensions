@@ -32,7 +32,7 @@ test("a rejected review revises the same two agents and approval finalizes both"
 	assert.match(states(f), /a1-n1 .*Original build.*attempt 1\/3, parked/);
 	await builder.complete(complete("Unexpected editing while parked")).catch(() => undefined);
 	assert.match(states(f), /a1-n1 .*Original build.*attempt 1\/3, parked/);
-	await reviewer.deliverNotification(builder);
+	const firstReview = await reviewer.deliverNotification(builder);
 	await reviewer.complete(complete("Invalid result", "try again"));
 	assert.match(states(f), /a2-n2 .*\[execution running\].*attempt 1\/3/);
 	await reviewer.complete(complete("Add missing coverage", "revise"));
@@ -45,15 +45,17 @@ test("a rejected review revises the same two agents and approval finalizes both"
 	assert.match(states(f), /a2-n2 .*Add missing coverage.*attempt 1\/3, parked/);
 	const feedback = await builder.readInput({ kind: "result", node_id: "n2", attempt_id: "a2-n2.1" });
 	assert.throws(() => readPreviousCompletion(JSON.parse(feedback.details.text), { run_id: f.run.task_id, instance_id: reviewer.config.instance_id }), /Unsupported result record version 5/);
+	assert.doesNotMatch(revision?.systemPrompt ?? "", /Earlier attempts|Add missing coverage|Attempt:/);
 	await builder.complete({
 		...complete("Coverage added"),
-		detail: `Builder revision prompt: ${JSON.stringify(revision?.systemPrompt)}\nBuilder retrieved feedback: ${JSON.stringify(feedback.details.text)}`,
+		detail: `Builder revision message: ${JSON.stringify(revision?.message?.content)}\nBuilder retrieved feedback: ${JSON.stringify(feedback.details.text)}`,
 	});
 	const nextReview = await reviewer.deliverNotification(builder);
+	assert.equal(nextReview?.systemPrompt, firstReview?.systemPrompt);
 	const history = await reviewer.readInput({ kind: "result", node_id: "n2", attempt_id: "a2-n2.1" });
 	await reviewer.complete({
 		...complete("Coverage approved", "approve"),
-		detail: `Reviewer revision prompt: ${JSON.stringify(nextReview?.systemPrompt)}\nReviewer retrieved history: ${JSON.stringify(history.details.text)}`,
+		detail: `Reviewer revision message: ${JSON.stringify(nextReview?.message?.content)}\nReviewer retrieved history: ${JSON.stringify(history.details.text)}`,
 	});
 
 	assert.match(statusText(f), /Run outcome: succeeded/);
@@ -61,9 +63,9 @@ test("a rejected review revises the same two agents and approval finalizes both"
 	assert.match(states(f), /a2-n2 .*: done.*Coverage approved.*attempt 2\/3, finalized/);
 	assert.match(await reportText(f), /Coverage added[^\n]*\n[^\n]*Coverage approved/);
 	const report = await markdownReport(f);
-	assert.match(report, /Builder revision prompt: [^\n]*Earlier attempts and review findings/);
+	assert.match(report, /Builder revision message: [^\n]*Earlier attempts and review findings/);
 	assert.match(report, /Builder retrieved feedback: [^\n]*Add missing coverage/);
-	assert.match(report, /Reviewer revision prompt: [^\n]*verdict \\"revise\\"/);
+	assert.match(report, /Reviewer revision message: [^\n]*verdict=\\"revise\\"/);
 	assert.match(report, /Reviewer retrieved history: [^\n]*Add missing coverage/);
 });
 
@@ -1164,8 +1166,9 @@ test("a three-node loop shows the current outbound handoff and keeps its attempt
 	assert.match(formatPlan(f.service.plan({ ...plan, project_cwd: f.cwd }, model)), /↺ 1\/3\s+↺ 1\/3\s+↺ 1\/3/);
 	await builder.complete(complete("Build one"));
 	await tester.deliverNotification(builder);
-	const oldHandoff = states(f).match(/a1-n1 .*handoff out (\S+) accepted/)?.[1];
+	const oldHandoff = f.status().agents[0].handoff_out?.handoff_id;
 	assert.ok(oldHandoff);
+	assert.match(states(f), /a1-n1 .*\[handoff out accepted\]/);
 	await tester.complete(complete("Test one"));
 	await reviewer.deliverNotification(tester);
 	await reviewer.complete(complete("Needs coverage", "revise"));
@@ -2908,27 +2911,41 @@ test("reused loop members receive explicit revision directives, injected message
 	assert.match(feedbackNotif.message.content, /Destination attempt: a1-n1\.2\./);
 	assert.match(feedbackNotif.message.content, /New attempt a1-n1\.2: treat earlier attempts as history/);
 
-	// Target revision receives authoritative revision directive in systemPrompt and injected message.
+	// Target revision keeps systemPrompt free of per-attempt directives and receives revision context in injected message.
 	const targetRev = await builder.deliverNotification(reviewer);
-	assert.match(targetRev?.systemPrompt ?? "", /Attempt: a1-n1\.2\./);
-	assert.match(targetRev?.systemPrompt ?? "", /Revision directive: This is NEW attempt a1-n1\.2/);
-	assert.match(targetRev?.systemPrompt ?? "", /do NOT complete attempt a1-n1\.2/);
+	assert.doesNotMatch(targetRev?.systemPrompt ?? "", /Attempt:|Revision directive:|Revise build/);
 	assert.equal(targetRev?.message?.customType, "bootstrap-revision-assignment");
 	assert.match(targetRev?.message?.content ?? "", /NEW REVISION ASSIGNMENT — Attempt a1-n1\.2/);
+	assert.match(targetRev?.message?.content ?? "", /Attempt: a1-n1\.2\./);
+	assert.match(targetRev?.message?.content ?? "", /handoff notification only wakes you.*will not restart/i);
+	assert.match(targetRev?.message?.content ?? "", /do NOT complete a1-n1\.2/);
 	assert.match(targetRev?.message?.content ?? "", /Revise build/);
+	// Latest review findings appear once cleanly (not repeated across systemPrompt, upstream-index, history, and message).
+	assert.equal((targetRev?.message?.content ?? "").split("Revise build").length - 1, 1);
+	// Builder history includes its earlier attempt (a1-n1.1) and excludes the latest reviewer attempt (a2-n2.1) already shown.
+	const targetHistory = (targetRev?.message?.content ?? "").split("Earlier attempts and review findings")[1] ?? "";
+	assert.match(targetHistory, /n1 \(a1-n1\.1\)/);
+	assert.doesNotMatch(targetHistory, /a2-n2\.1/);
 
 	// Completing attempt 2 routes attempt-2 handoff back to reviewer.
 	const completeResp = await builder.complete(complete("Revised build"));
 	assert.match(completeResp.content?.[0]?.text ?? "", /Result persisted for attempt a1-n1\.2;.*parked/);
 
-	// Reviewer's attempt-2 re-review receives new-attempt directive and injected message.
+	// Reviewer's attempt-2 re-review keeps systemPrompt free of per-attempt directives and receives attempt context in injected message.
 	const reviewNotif = reviewer.notificationFrom(builder);
 	assert.match(reviewNotif.message.content, /Destination attempt: a2-n2\.2\./);
 	const reviewerRev = await reviewer.deliverNotification(builder);
-	assert.match(reviewerRev?.systemPrompt ?? "", /Attempt: a2-n2\.2\./);
-	assert.match(reviewerRev?.systemPrompt ?? "", /New attempt directive: This is NEW attempt a2-n2\.2/);
+	assert.doesNotMatch(reviewerRev?.systemPrompt ?? "", /Attempt:|New attempt directive:|Revised build/);
 	assert.equal(reviewerRev?.message?.customType, "bootstrap-revision-assignment");
 	assert.match(reviewerRev?.message?.content ?? "", /NEW ATTEMPT ASSIGNMENT — Attempt a2-n2\.2/);
+	assert.match(reviewerRev?.message?.content ?? "", /Attempt: a2-n2\.2\./);
+	assert.match(reviewerRev?.message?.content ?? "", /handoff notification only wakes you.*will not restart/i);
+	assert.match(reviewerRev?.message?.content ?? "", /Revised build/);
+	// Reviewer history retains only reviewer entries (a2-n2.1) and excludes builder attempts and current attempt (a2-n2.2).
+	const reviewerHistory = ((reviewerRev?.message?.content ?? "").split("Earlier attempts and review findings")[1] ?? "")
+		.split("\n\nAct on")[0] ?? "";
+	assert.match(reviewerHistory, /n2 \(a2-n2\.1\)/);
+	assert.doesNotMatch(reviewerHistory, /a1-n1\.|a2-n2\.2/);
 });
 
 test("a review handoff delivered during a parked agent's active turn starts a fresh admission after settlement", async t => {

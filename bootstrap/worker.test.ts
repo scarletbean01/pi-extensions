@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { atomicJson, dispositionPath, parseWorkerReady, readJson, readyPath, resultPath, type Disposition, type WorkerCompletion, type WorkerConfig } from "./session-store.ts";
@@ -82,9 +83,12 @@ test("worker acknowledges its exact Coms identity and retains only persona plus 
 	assert.ok(!f.active.includes("bootstrap_generate"));
 	const input = await f.hooks.get("input")!({ text: f.config.startup_message });
 	assert.equal(input.action, "transform");
-	assert.match(input.text, /Do assigned work/);
+	assert.match(input.text, /Run: test-123\./);
+	assert.doesNotMatch(input.text, /Do assigned work/);
 	const prompt = await f.hooks.get("before_agent_start")!({ systemPrompt: "BASE" });
-	assert.ok(prompt.systemPrompt.startsWith("EXACT PERSONA SNAPSHOT"));
+	assert.ok(prompt.systemPrompt.startsWith("BASE\n\n## Bootstrap execution contract"));
+	assert.ok(prompt.systemPrompt.indexOf("## Bootstrap execution contract") < prompt.systemPrompt.indexOf("EXACT PERSONA SNAPSHOT"));
+	assert.match(prompt.systemPrompt, /Your task: Do assigned work/);
 });
 
 test("a worker with matching allowed skills reports the skills it kept and admits startup", async t => {
@@ -216,8 +220,9 @@ test("worker drops Pi's documentation and preserves the surrounding prompt", asy
 	const [beforeDocs, rest] = stockPrompt.split("\n\n<docs>\n");
 	const [, afterDocs] = rest.split("</docs>\n\n");
 	assert.ok(systemPrompt.startsWith(
-		`EXACT PERSONA SNAPSHOT\n\n${beforeDocs}\n\n${afterDocs}${extensionGuidelines}\n\n## Bootstrap execution contract`,
+		`${beforeDocs}\n\n${afterDocs}${extensionGuidelines}\n\n## Bootstrap execution contract`,
 	), systemPrompt);
+	assert.match(systemPrompt, /\n\nEXACT PERSONA SNAPSHOT\n\n## Authoritative assignment instructions/);
 });
 
 for (const [shape, fixturePrompt] of [
@@ -230,8 +235,9 @@ for (const [shape, fixturePrompt] of [
 		const basePrompt = fixturePrompt + extensionGuidelines;
 		const { systemPrompt } = await f.hooks.get("before_agent_start")!({ systemPrompt: basePrompt });
 		assert.ok(systemPrompt.startsWith(
-			`EXACT PERSONA SNAPSHOT\n\n${basePrompt}\n\n## Bootstrap execution contract`,
+			`${basePrompt}\n\n## Bootstrap execution contract`,
 		), systemPrompt);
+		assert.match(systemPrompt, /\n\nEXACT PERSONA SNAPSHOT\n\n## Authoritative assignment instructions/);
 	});
 }
 
@@ -364,7 +370,8 @@ test("followers reject wrong senders and durably consume a logical handoff only 
 	assert.equal((await f.hooks.get("tool_call")!({ toolName: "read" })).block, true);
 	event.message.details.sender_session = "expected-session";
 	const accepted = await f.hooks.get("before_agent_start")!(event);
-	assert.match(accepted.systemPrompt, /Predecessor result/);
+	assert.match(accepted.message?.content ?? "", /Predecessor result/);
+	assert.doesNotMatch(accepted.systemPrompt, /Predecessor result/);
 	assert.equal(await f.hooks.get("tool_call")!({ toolName: "read" }), undefined);
 	await f.hooks.get("before_agent_start")!(event);
 	assert.equal(f.aborts, 2);
@@ -446,8 +453,8 @@ test("predecessor input is truncated on a UTF-8 character boundary", async t => 
 	atomicJson(resultPath(f.root, "a1-first"), { result: { agent_name: "first", status: "success", summary: "x", detail: "é".repeat(30_000) }, delivery: "sent", completed_at: new Date().toISOString() });
 	await f.start();
 	const accepted = await f.hooks.get("before_agent_start")!({ systemPrompt: "BASE", messageType: "custom", message: { customType: "coms-inbound", details: { sender_session: "expected-session" }, content: "bootstrap-handoff:token:a1-first" } });
-	assert.match(accepted.systemPrompt, /Truncated/);
-	assert.ok(!accepted.systemPrompt.includes("�"));
+	assert.match(accepted.message?.content ?? "", /Truncated/);
+	assert.ok(!(accepted.message?.content ?? "").includes("�"));
 });
 
 test("a reused runtime fully detaches after /new: no old persona, task or tool restriction survives", async t => {
@@ -546,11 +553,14 @@ test("two workers of one persona keep separate assignments, identities and durab
 	await api.start();
 	const ui = fixture(t, { instance_id: "a2-review-ui", node_id: "review-ui", attempt_id: "a2-review-ui.1", sub_task: "Review the UI" }, api.root);
 	await ui.start();
+	const [apiInput, uiInput] = [await api.hooks.get("input")!({ text: api.config.startup_message }), await ui.hooks.get("input")!({ text: ui.config.startup_message })];
+	assert.match(apiInput.text, /Node: review-api\. Persona: first\. Attempt: a1-review-api\.1\. Instance: a1-review-api\./);
+	assert.match(uiInput.text, /Node: review-ui\./);
 	const [apiPrompt, uiPrompt] = [await api.hooks.get("before_agent_start")!({ systemPrompt: "BASE" }), await ui.hooks.get("before_agent_start")!({ systemPrompt: "BASE" })];
-	assert.match(apiPrompt.systemPrompt, /Node: review-api\. Persona: first\. Attempt: a1-review-api\.1\. Instance: a1-review-api\./);
+	assert.match(apiPrompt.systemPrompt, /Node: review-api/);
 	assert.match(apiPrompt.systemPrompt, /Your task: Review the API/);
 	assert.doesNotMatch(apiPrompt.systemPrompt, /Your task: Review the UI/);
-	assert.match(uiPrompt.systemPrompt, /Node: review-ui\./);
+	assert.match(uiPrompt.systemPrompt, /Node: review-ui/);
 	await api.complete({ status: "success", summary: "API fine", detail: "No findings" });
 	await ui.complete({ status: "partial", summary: "UI issues", detail: "Two findings" });
 	const [apiResult, uiResult] = [readJson<WorkerCompletion>(resultPath(api.root, "a1-review-api")), readJson<WorkerCompletion>(resultPath(api.root, "a2-review-ui"))];
@@ -567,9 +577,11 @@ test("a worker started from a version 1 (persona-keyed) configuration still work
 	atomicJson(f.configPath, { ...rest, agent_name: "first" });
 	await f.start();
 	assert.ok(existsSync(readyPath(f.root, f.config.instance_id)));
+	const input = await f.hooks.get("input")!({ text: f.config.startup_message });
+	assert.match(input.text, /Persona: first\./);
+	assert.doesNotMatch(input.text, /Attempt:/);
 	const prompt = await f.hooks.get("before_agent_start")!({ systemPrompt: "BASE" });
-	assert.match(prompt.systemPrompt, /Persona: first\./);
-	assert.doesNotMatch(prompt.systemPrompt, /Attempt:/);
+	assert.doesNotMatch(prompt.systemPrompt, /Attempt:|Node:/);
 	await f.complete();
 	const record = readJson<WorkerCompletion>(resultPath(f.root, f.config.instance_id));
 	assert.equal(record.version, undefined, "a live version 1 run is not migrated in place");
@@ -652,7 +664,7 @@ test("a successor that requires success is blocked, not failed, by a partial pre
 	const lenient = follower(t, { dependency_policy: "allow_partial" }, { status: "partial" });
 	await lenient.start();
 	const prompt = await lenient.handoff();
-	assert.match(prompt.systemPrompt, /Predecessor result: .*"status":"partial"/);
+	assert.match(prompt.message?.content ?? "", /Predecessor result \([^)]+\): partial/);
 	assert.equal(existsSync(dispositionPath(lenient.root, "a2-second")), false);
 });
 
@@ -694,7 +706,7 @@ test("a reported success with passing, current evidence admits the dependent; an
 	const ok = follower(t, requiringTests, { status: "success" });
 	recordCheck(ok, "pass");
 	await ok.start();
-	assert.match((await ok.handoff()).systemPrompt, /Predecessor result/);
+	assert.match((await ok.handoff()).message?.content ?? "", /Predecessor result/);
 	assert.equal(existsSync(dispositionPath(ok.root, "a2-second")), false);
 	const torn = follower(t, requiringTests, { status: "success" });
 	writeFileSync(verificationPath(torn.root, "a1-first"), "{torn");
@@ -826,7 +838,7 @@ test("through real workers, a check recorded with bootstrap_verify admits the ne
 			assert.equal(admitted, undefined);
 			assert.match(readJson<Disposition>(dispositionPath(a.root, "a2-n2")).reason, /check "tests" has stale evidence/);
 		} else {
-			assert.match(admitted.systemPrompt, /Predecessor result/);
+			assert.match(admitted.message?.content ?? "", /Predecessor result/);
 			assert.equal(existsSync(dispositionPath(a.root, "a2-n2")), false);
 		}
 	}
@@ -1004,4 +1016,407 @@ test("runtime-composed system prompt tells worker to call bootstrap_complete on 
 	const persisted = parseTaskInput(readJson<unknown>(taskInputPath(f.root, f.config.instance_id)), { run_id: f.config.task_id, instance_id: f.config.instance_id });
 	assert.equal(persisted.input_hash, "fbcc17e2e3473c7724ea7c9e3f3887f9920dfd299f017a5f47254dc00446753f");
 	assert.doesNotMatch(JSON.stringify(persisted), /separate step/i);
+});
+
+test("systemPrompt orders basePrompt -> static contract -> persona -> brief -> assignment and omits Coms API prose in independent mode", async t => {
+	const f = fixture(t, {
+		collaboration_mode: "independent",
+		task: "Ship feature",
+		goal: "Ship feature",
+		sub_task: "Build the core module",
+	});
+	await f.start();
+	const input = await f.hooks.get("input")!({ text: f.config.startup_message });
+	assert.equal(input.action, "transform");
+	assert.match(input.text, /Run: test-123\./);
+	assert.match(input.text, /Attempt: a1-first\.1\./);
+	assert.match(input.text, /Instance: a1-first\./);
+	assert.doesNotMatch(input.text, /Build the core module/);
+
+	const { systemPrompt, message } = await f.hooks.get("before_agent_start")!({ systemPrompt: "BASE_DEFAULT_PROMPT" });
+	assert.equal(message, undefined);
+	const contractIdx = systemPrompt.indexOf("## Bootstrap execution contract");
+	const personaIdx = systemPrompt.indexOf("EXACT PERSONA SNAPSHOT");
+	const authIdx = systemPrompt.indexOf("## Authoritative assignment instructions");
+	const taskIdx = systemPrompt.indexOf("Overall run task: Ship feature");
+	const nodeIdx = systemPrompt.indexOf("Your task: Build the core module");
+	assert.ok(systemPrompt.startsWith("BASE_DEFAULT_PROMPT\n\n## Bootstrap execution contract"));
+	assert.ok(contractIdx > 0 && personaIdx > contractIdx && authIdx > personaIdx && taskIdx > authIdx && nodeIdx > taskIdx);
+
+	const staticContract = systemPrompt.slice(contractIdx, personaIdx);
+	assert.doesNotMatch(staticContract, /test-123|a1-first|\bfirst\b|a1-first\.1/);
+	assert.doesNotMatch(staticContract, /coms_send|coms_await/);
+	assert.doesNotMatch(systemPrompt, /^Run:|Attempt:|Instance:/m);
+	assert.doesNotMatch(systemPrompt, /^Goal:/m);
+
+	// Collaborative mode retains Coms API prose in the static contract while keeping it free of IDs.
+	const fCollab = fixture(t, { collaboration_mode: "collaborative", task: "Ship feature", sub_task: "Build" });
+	await fCollab.start();
+	const collabPrompt = await fCollab.hooks.get("before_agent_start")!({ systemPrompt: "BASE_DEFAULT_PROMPT" });
+	const collabContract = collabPrompt.systemPrompt.slice(
+		collabPrompt.systemPrompt.indexOf("## Bootstrap execution contract"),
+		collabPrompt.systemPrompt.indexOf("EXACT PERSONA SNAPSHOT"),
+	);
+	assert.match(collabContract, /coms_send\(\{target,prompt\}\)/);
+	assert.doesNotMatch(collabContract, /test-123|a1-first|\bfirst\b|a1-first\.1/);
+});
+
+test("worker gates coms_*, bootstrap_verify, bootstrap_read_input, and direction_conflict by mode and node configuration", async t => {
+	// 1. Isolated root in independent mode with no required_checks and no truncated brief omits coms_*, bootstrap_verify, and bootstrap_read_input.
+	const isoRoot = fixture(t, {
+		collaboration_mode: "independent",
+		tools: ["read", "coms_send"],
+		task: "Short task",
+		sub_task: "Short sub_task",
+	});
+	atomicJson(taskInputPath(isoRoot.root, isoRoot.config.instance_id), buildTaskInputRecord({
+		identity: { run_id: isoRoot.config.task_id, node_id: isoRoot.config.node_id, persona_name: isoRoot.config.persona_name, attempt_id: isoRoot.config.attempt_id!, instance_id: isoRoot.config.instance_id },
+		brief: { task: "Short task" },
+		assignment: { sub_task: "Short sub_task" },
+		roster: [{ instance_id: isoRoot.config.instance_id, node_id: isoRoot.config.node_id, persona_name: isoRoot.config.persona_name, sub_task: "Short sub_task" }],
+	}));
+	await isoRoot.start();
+	for (const omitted of ["coms_list", "coms_send", "coms_get", "coms_await", "bootstrap_verify", "bootstrap_read_input", "bootstrap_request_direction"]) {
+		assert.equal(isoRoot.active.includes(omitted), false, `${omitted} must be inactive on isolated root`);
+	}
+	assert.deepEqual(isoRoot.active, ["read", "bootstrap_complete"]);
+	const isoPrompt = await isoRoot.hooks.get("before_agent_start")!({ systemPrompt: "BASE" });
+	assert.doesNotMatch(isoPrompt.systemPrompt, /bootstrap_read_input/);
+
+	// 2. Collaborative and legacy modes keep coms_* and bootstrap_read_input active; bootstrap_verify stays gated on required_checks.
+	for (const mode of ["collaborative", "legacy"] as const) {
+		const fMode = fixture(t, { collaboration_mode: mode });
+		await fMode.start();
+		for (const expected of ["coms_send", "coms_get", "coms_await", "bootstrap_read_input", "bootstrap_complete"]) {
+			assert.ok(fMode.active.includes(expected), `${mode} mode must include ${expected}`);
+		}
+		assert.equal(fMode.active.includes("bootstrap_verify"), false, `${mode} without required_checks omits bootstrap_verify`);
+	}
+
+	// 3. bootstrap_verify activates when required_checks is non-empty directly or on output_contract.
+	const withNodeChecks = fixture(t, { collaboration_mode: "independent", required_checks: ["tests"] });
+	await withNodeChecks.start();
+	assert.ok(withNodeChecks.active.includes("bootstrap_verify"));
+	const withContractChecks = fixture(t, { collaboration_mode: "independent", output_contract: { required_checks: ["lint"] } });
+	await withContractChecks.start();
+	assert.ok(withContractChecks.active.includes("bootstrap_verify"));
+
+	// 4. bootstrap_read_input activates in independent mode for inbound edges, loop membership, or truncated brief fields.
+	const withInbound = fixture(t, { collaboration_mode: "independent", inbound_edges: ["a0-prev"], predecessor: "a0-prev" });
+	await withInbound.start();
+	assert.ok(withInbound.active.includes("bootstrap_read_input"));
+	assert.equal(withInbound.active.includes("coms_send"), false);
+
+	const withLoop = fixture(t, {
+		version: 5,
+		collaboration_mode: "independent",
+		review_plan: {
+			max_total_attempts: 4, max_total_attempts_source: "built-in", node_count: 2,
+			loops: [{ reviewer: "a2-rev", target: "a1-first", members: ["a1-first", "a2-rev"], field: "verdict", approve: "approve", reject: "changes_requested", max_revisions: 1, on_exhausted: "needs_attention" }],
+		},
+	});
+	await withLoop.start();
+	assert.ok(withLoop.active.includes("bootstrap_read_input"));
+
+	const withTruncated = fixture(t, { collaboration_mode: "independent", task: "x".repeat(3000) });
+	await withTruncated.start();
+	assert.ok(withTruncated.active.includes("bootstrap_read_input"));
+
+	// 5. direction_conflict schema is gated on factory_managed + intervention.
+	const nonInterventionProps = isoRoot.tools.get("bootstrap_complete").parameters.args[0];
+	assert.equal("direction_conflict" in nonInterventionProps, false);
+	const withIntervention = fixture(t, {
+		collaboration_mode: "independent",
+		factory_managed: {
+			version: 1,
+			factory_id: "fac-1",
+			factory_name: "demo",
+			input_id: "in-1",
+			attempt_id: "att-1",
+			request_id: "req-1",
+			bound_version: "v1",
+			canonical_checkout: isoRoot.root,
+			checkout_key: "dev:1:ino:1",
+			state_db_path: join(isoRoot.root, "state.db"),
+			coord_db_path: join(isoRoot.root, "coord.db"),
+		},
+		intervention: { choices: [{ choice_id: "ok", label: "OK" }] },
+	});
+	await withIntervention.start();
+	const interventionProps = withIntervention.tools.get("bootstrap_complete").parameters.args[0];
+	assert.equal("direction_conflict" in interventionProps, true);
+	assert.ok(withIntervention.active.includes("bootstrap_request_direction"));
+});
+
+test("bootstrap_complete accepts omitted detail, normalizes it to empty string, trims description, and delivers independent handoffs via Unix Coms when coms_send is inactive", async t => {
+	// 1. Omitted detail passes tool_call guard and persists as "".
+	const f = fixture(t, { collaboration_mode: "independent" });
+	await f.start();
+	await f.hooks.get("before_agent_start")!({ systemPrompt: "BASE" });
+	const completeDef = f.tools.get("bootstrap_complete");
+	assert.equal(completeDef.parameters.args[0].detail.kind, "Optional");
+	assert.match(completeDef.description, /queued.*not accepted.*successor/i);
+	assert.ok(completeDef.description.length <= 240, `description too long: ${completeDef.description.length}`);
+
+	const guard = await f.hooks.get("tool_call")!({
+		toolName: "bootstrap_complete",
+		input: { status: "success", summary: "No detail needed" },
+	});
+	assert.equal(guard, undefined);
+	const done = await f.tools.get("bootstrap_complete").execute("id", { status: "success", summary: "No detail needed" }, undefined, undefined, f.context);
+	assert.equal(done.isError, undefined, done.content?.[0]?.text);
+	const saved = readJson<WorkerCompletion>(resultPath(f.root, f.config.instance_id));
+	assert.equal(saved.result.detail, "");
+	assert.equal(saved.result.summary, "No detail needed");
+
+	// 2. When ctx.tools excludes coms_send (simulating real Pi in independent mode), internal handoff uses direct Unix-socket Coms delivery.
+	const fChain = fixture(t, {
+		collaboration_mode: "independent",
+		topology: "chain",
+		successor: "a2-second",
+		handoff_protocol: 1,
+	});
+	const destSock = join(fChain.root, "dest.sock");
+	const received: any[] = [];
+	const server = createServer(sock => {
+		let buf = "";
+		sock.on("data", chunk => {
+			buf += chunk.toString("utf8");
+			const nl = buf.indexOf("\n");
+			if (nl >= 0) {
+				const env = JSON.parse(buf.slice(0, nl));
+				received.push(env);
+				sock.end(JSON.stringify({ type: "ack", msg_id: env.msg_id }) + "\n");
+			}
+		});
+	});
+	await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(destSock, () => resolve()); });
+	t.after(() => server.close());
+	atomicJson(taskInputPath(fChain.root, "a2-second"), buildTaskInputRecord({
+		identity: { run_id: fChain.config.task_id, node_id: "second", persona_name: "second", attempt_id: "a2-second.1", instance_id: "a2-second" },
+		brief: { task: "Do assigned work" },
+		assignment: { sub_task: "Second task" },
+		roster: [{ instance_id: "a1-first", node_id: "first", persona_name: "first", sub_task: "Do assigned work" }, { instance_id: "a2-second", node_id: "second", persona_name: "second", sub_task: "Second task" }],
+	}));
+	atomicJson(readyPath(fChain.root, "a2-second"), {
+		task_id: fChain.config.task_id, token: fChain.config.token, instance_id: "a2-second",
+		session_id: "sess-second", endpoint: destSock,
+	});
+	await fChain.start();
+	const inactiveToolsCtx = {
+		...fChain.context,
+		tools: [{ name: "read" }, { name: "bootstrap_complete" }],
+		executeTool: async () => { throw new Error("inactive coms_send must not be called through executeTool"); },
+	};
+	const handoffRes = await fChain.tools.get("bootstrap_complete").execute("id", { status: "success", summary: "Unix handoff" }, undefined, undefined, inactiveToolsCtx);
+	assert.equal(handoffRes.isError, undefined, handoffRes.content?.[0]?.text);
+	assert.equal(received.length, 1);
+	assert.equal(received[0].type, "prompt");
+	assert.equal(received[0].sender_session, "own-session");
+	assert.match(received[0].prompt, /Predecessor result/);
+	assert.equal(readJson<WorkerCompletion>(resultPath(fChain.root, fChain.config.instance_id)).delivery, "sent");
+
+	// 3. When Unix-socket delivery hits coms: unreachable:, independent mode still invokes pane fallback cleanly.
+	let paneWakeCalls = 0;
+	const fFallbackRoot = mkdtempSync(join(tmpdir(), "bootstrap-worker-fallback-"));
+	t.after(() => rmSync(fFallbackRoot, { recursive: true, force: true }));
+	const fbConfig: WorkerConfig = {
+		version: 2, task_id: "fb-1", token: "fb-tok", session_dir: fFallbackRoot, project_cwd: fFallbackRoot,
+		coms_dir: join(fFallbackRoot, "coms"), coms_project: "boot-fb-1", instance_id: "a1-first", node_id: "first",
+		persona_name: "first", attempt_id: "a1-first.1", persona: "P", tools: ["read"], sub_task: "Work",
+		topology: "chain", collaboration_mode: "independent", successor: "a2-second", handoff_protocol: 1,
+		startup_message: "bootstrap-start:fb-tok:a1-first", ready_timeout_ms: 1000,
+	};
+	const fbCfgPath = join(fFallbackRoot, "a1-first.config.json");
+	atomicJson(fbCfgPath, fbConfig);
+	mkdirSync(join(fbConfig.coms_dir, "projects", fbConfig.coms_project, "agents"), { recursive: true });
+	atomicJson(join(fbConfig.coms_dir, "projects", fbConfig.coms_project, "agents", "a1-first.json"), {
+		pid: process.pid, name: "a1-first", session_id: "fb-own", endpoint: "/fake/sock", model: "model",
+	});
+	atomicJson(join(fFallbackRoot, "release.json"), { task_id: fbConfig.task_id, token: fbConfig.token });
+	atomicJson(taskInputPath(fFallbackRoot, "a2-second"), buildTaskInputRecord({
+		identity: { run_id: fbConfig.task_id, node_id: "second", persona_name: "second", attempt_id: "a2-second.1", instance_id: "a2-second" },
+		brief: { task: "Work" }, assignment: { sub_task: "Next" },
+		roster: [{ instance_id: "a1-first", node_id: "first", persona_name: "first", sub_task: "Work" }, { instance_id: "a2-second", node_id: "second", persona_name: "second", sub_task: "Next" }],
+	}));
+	atomicJson(readyPath(fFallbackRoot, "a2-second"), {
+		task_id: fbConfig.task_id, token: fbConfig.token, instance_id: "a2-second",
+		session_id: "sess-second", endpoint: join(fFallbackRoot, "missing.sock"),
+	});
+	const fbHooks = new Map<string, Function>();
+	const fbTools = new Map<string, any>();
+	const fbCtx = {
+		model: { provider: "provider", id: "model" },
+		ui: { notify: () => {} }, shutdown: () => {}, abort: () => {},
+		tools: [{ name: "read" }, { name: "bootstrap_complete" }],
+		executeTool: async () => { throw new Error("inactive coms_send must not be called"); },
+	};
+	registerWorker({
+		registerFlag: () => {}, getFlag: (name: string) => name === "bootstrap-worker-config" ? fbCfgPath : undefined,
+		registerCommand: () => {},
+		on: (name: string, fn: Function) => fbHooks.set(name, (event: unknown, ctx = fbCtx) => fn(event, ctx)),
+		registerTool: (tool: any) => fbTools.set(tool.name, tool),
+		getActiveTools: () => ["read", "coms_send"],
+		getAllTools: () => [{ name: "read" }, { name: "coms_send" }, { name: "bootstrap_complete" }, { name: "bootstrap_read_input" }, { name: "bootstrap_verify" }],
+		setActiveTools: () => {},
+	} as any, {
+		tryPaneWake: async req => {
+			paneWakeCalls++;
+			return { outcome: "sent", handoff_id: req.handoffId, line: `[BOOTSTRAP_WAKE handoff=${req.handoffId}]` };
+		},
+	});
+	await fbHooks.get("session_start")!({}, fbCtx);
+	await fbHooks.get("before_agent_start")!({ systemPrompt: "BASE" }, fbCtx);
+	const fbRes = await fbTools.get("bootstrap_complete").execute("id", { status: "success", summary: "Fallback ok" }, undefined, undefined, fbCtx);
+	assert.equal(fbRes.isError, undefined, fbRes.content?.[0]?.text);
+	assert.equal(paneWakeCalls, 1);
+	assert.equal(fbRes.details.transport, "pane_fallback");
+});
+
+test("worker falls through to sendViaUnixComs without ctx.tools when executeTool reports unknown/inactive tool, trims direction_conflict without detail, and notes saved result kept on retry", async t => {
+	const root = mkdtempSync(join(tmpdir(), "bootstrap-worker-compat-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const destSock = join(root, "dest.sock");
+	const received: any[] = [];
+	const server = createServer(sock => {
+		let buf = "";
+		sock.on("data", chunk => {
+			buf += chunk.toString("utf8");
+			const nl = buf.indexOf("\n");
+			if (nl >= 0) {
+				const env = JSON.parse(buf.slice(0, nl));
+				received.push(env);
+				sock.end(JSON.stringify({ type: "ack", msg_id: env.msg_id }) + "\n");
+			}
+		});
+	});
+	await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(destSock, () => resolve()); });
+	t.after(() => server.close());
+
+	const cfg: WorkerConfig = {
+		version: 2, task_id: "compat-1", token: "tok", session_dir: root, project_cwd: root,
+		coms_dir: join(root, "coms"), coms_project: "boot-compat-1", instance_id: "a1-first", node_id: "first",
+		persona_name: "first", attempt_id: "a1-first.1", persona: "P", tools: ["read"], sub_task: "Work",
+		topology: "chain", collaboration_mode: "independent", successor: "a2-second", handoff_protocol: 1,
+		startup_message: "bootstrap-start:tok:a1-first", ready_timeout_ms: 1000,
+	};
+	const cfgPath = join(root, "a1-first.config.json");
+	atomicJson(cfgPath, cfg);
+	mkdirSync(join(cfg.coms_dir, "projects", cfg.coms_project, "agents"), { recursive: true });
+	atomicJson(join(cfg.coms_dir, "projects", cfg.coms_project, "agents", "a1-first.json"), {
+		pid: process.pid, name: "a1-first", session_id: "own-sess", endpoint: "/fake/sock", model: "model",
+	});
+	atomicJson(join(root, "release.json"), { task_id: cfg.task_id, token: cfg.token });
+	atomicJson(taskInputPath(root, "a2-second"), buildTaskInputRecord({
+		identity: { run_id: cfg.task_id, node_id: "second", persona_name: "second", attempt_id: "a2-second.1", instance_id: "a2-second" },
+		brief: { task: "Work" }, assignment: { sub_task: "Next" },
+		roster: [{ instance_id: "a1-first", node_id: "first", persona_name: "first", sub_task: "Work" }, { instance_id: "a2-second", node_id: "second", persona_name: "second", sub_task: "Next" }],
+	}));
+	atomicJson(readyPath(root, "a2-second"), {
+		task_id: cfg.task_id, token: cfg.token, instance_id: "a2-second",
+		session_id: "sess-second", endpoint: destSock,
+	});
+	const hooks = new Map<string, Function>();
+	const tools = new Map<string, any>();
+	const legacyCtx = {
+		model: { provider: "provider", id: "model" },
+		ui: { notify: () => {} }, shutdown: () => {}, abort: () => {},
+		// No ctx.tools property (older Pi), and executeTool rejects inactive coms_send.
+		executeTool: async () => ({ isError: true, content: [{ type: "text", text: "Unknown tool: coms_send" }] }),
+	};
+	registerWorker({
+		registerFlag: () => {}, getFlag: (name: string) => name === "bootstrap-worker-config" ? cfgPath : undefined,
+		registerCommand: () => {},
+		on: (name: string, fn: Function) => hooks.set(name, (event: unknown, ctx = legacyCtx) => fn(event, ctx)),
+		registerTool: (tool: any) => tools.set(tool.name, tool),
+		getActiveTools: () => ["read", "coms_send"],
+		getAllTools: () => [{ name: "read" }, { name: "coms_send" }, { name: "bootstrap_complete" }, { name: "bootstrap_read_input" }, { name: "bootstrap_verify" }],
+		setActiveTools: () => {},
+	} as any);
+	const completeDesc = tools.get("bootstrap_complete").description as string;
+	assert.match(completeDesc, /saved result is kept/i);
+
+	await hooks.get("session_start")!({}, legacyCtx);
+	await hooks.get("before_agent_start")!({ systemPrompt: "BASE" }, legacyCtx);
+	const res = await tools.get("bootstrap_complete").execute("id", { status: "success", summary: "Compat handoff" }, undefined, undefined, legacyCtx);
+	assert.equal(res.isError, undefined, res.content?.[0]?.text);
+	assert.equal(received.length, 1);
+
+	// Pi's exact unknown/not-found strings fall through, whereas a wrapped delivery error must NOT fall through to direct sendViaUnixComs.
+	for (const exactNotFound of ['Tool coms_send not found', 'Tool "coms_send" not found', "Error: Tool 'coms_send' not found"]) {
+		const subRoot = mkdtempSync(join(tmpdir(), "bootstrap-worker-exact-"));
+		t.after(() => rmSync(subRoot, { recursive: true, force: true }));
+		let directCalls = 0;
+		const subSock = join(subRoot, "dest.sock");
+		const subSrv = createServer(sock => {
+			let b = "";
+			sock.on("data", chunk => {
+				b += chunk.toString("utf8");
+				const n = b.indexOf("\n");
+				if (n >= 0) { directCalls++; sock.end(JSON.stringify({ type: "ack", msg_id: JSON.parse(b.slice(0, n)).msg_id }) + "\n"); }
+			});
+		});
+		await new Promise<void>((resolve, reject) => { subSrv.once("error", reject); subSrv.listen(subSock, () => resolve()); });
+		t.after(() => subSrv.close());
+		const scfg: WorkerConfig = { ...cfg, task_id: "compat-2", session_dir: subRoot };
+		const scfgPath = join(subRoot, "a1-first.config.json");
+		atomicJson(scfgPath, scfg);
+		atomicJson(join(subRoot, "release.json"), { task_id: scfg.task_id, token: scfg.token });
+		atomicJson(taskInputPath(subRoot, "a2-second"), buildTaskInputRecord({
+			identity: { run_id: scfg.task_id, node_id: "second", persona_name: "second", attempt_id: "a2-second.1", instance_id: "a2-second" },
+			brief: { task: "Work" }, assignment: { sub_task: "Next" },
+			roster: [{ instance_id: "a1-first", node_id: "first", persona_name: "first", sub_task: "Work" }, { instance_id: "a2-second", node_id: "second", persona_name: "second", sub_task: "Next" }],
+		}));
+		atomicJson(readyPath(subRoot, "a2-second"), { task_id: scfg.task_id, token: scfg.token, instance_id: "a2-second", session_id: "sess-second", endpoint: subSock });
+		const sh = new Map<string, Function>();
+		const st = new Map<string, any>();
+		const sctx = { ...legacyCtx, executeTool: async () => ({ isError: true, content: [{ type: "text", text: exactNotFound }] }) };
+		registerWorker({
+			registerFlag: () => {}, getFlag: (name: string) => name === "bootstrap-worker-config" ? scfgPath : undefined,
+			registerCommand: () => {}, on: (name: string, fn: Function) => sh.set(name, (ev: unknown, ctx = sctx) => fn(ev, ctx)),
+			registerTool: (tool: any) => st.set(tool.name, tool), getActiveTools: () => ["read", "coms_send"],
+			getAllTools: () => [{ name: "read" }, { name: "coms_send" }, { name: "bootstrap_complete" }, { name: "bootstrap_read_input" }, { name: "bootstrap_verify" }], setActiveTools: () => {},
+		} as any);
+		await sh.get("session_start")!({}, sctx);
+		await sh.get("before_agent_start")!({ systemPrompt: "BASE" }, sctx);
+		const sres = await st.get("bootstrap_complete").execute("id", { status: "success", summary: "Fallback ok" }, undefined, undefined, sctx);
+		assert.equal(sres.isError, undefined, sres.content?.[0]?.text);
+		assert.equal(directCalls, 1, `exact string ${exactNotFound} must fall through to sendViaUnixComs`);
+	}
+
+	// Negative test: wrapped "Tool coms_send failed: coms: delivery unknown: ..." must NOT trigger direct sendViaUnixComs.
+	{
+		const negRoot = mkdtempSync(join(tmpdir(), "bootstrap-worker-neg-"));
+		t.after(() => rmSync(negRoot, { recursive: true, force: true }));
+		let directCalls = 0;
+		const negSock = join(negRoot, "dest.sock");
+		const negSrv = createServer(sock => {
+			sock.on("data", () => { directCalls++; sock.end(JSON.stringify({ type: "ack" }) + "\n"); });
+		});
+		await new Promise<void>((resolve, reject) => { negSrv.once("error", reject); negSrv.listen(negSock, () => resolve()); });
+		t.after(() => negSrv.close());
+		const ncfg: WorkerConfig = { ...cfg, task_id: "compat-neg", session_dir: negRoot };
+		const ncfgPath = join(negRoot, "a1-first.config.json");
+		atomicJson(ncfgPath, ncfg);
+		atomicJson(join(negRoot, "release.json"), { task_id: ncfg.task_id, token: ncfg.token });
+		atomicJson(taskInputPath(negRoot, "a2-second"), buildTaskInputRecord({
+			identity: { run_id: ncfg.task_id, node_id: "second", persona_name: "second", attempt_id: "a2-second.1", instance_id: "a2-second" },
+			brief: { task: "Work" }, assignment: { sub_task: "Next" },
+			roster: [{ instance_id: "a1-first", node_id: "first", persona_name: "first", sub_task: "Work" }, { instance_id: "a2-second", node_id: "second", persona_name: "second", sub_task: "Next" }],
+		}));
+		atomicJson(readyPath(negRoot, "a2-second"), { task_id: ncfg.task_id, token: ncfg.token, instance_id: "a2-second", session_id: "sess-second", endpoint: negSock });
+		const nh = new Map<string, Function>();
+		const nt = new Map<string, any>();
+		const nctx = { ...legacyCtx, executeTool: async () => ({ isError: true, content: [{ type: "text", text: "Tool coms_send failed: coms: delivery unknown: connection reset" }] }) };
+		registerWorker({
+			registerFlag: () => {}, getFlag: (name: string) => name === "bootstrap-worker-config" ? ncfgPath : undefined,
+			registerCommand: () => {}, on: (name: string, fn: Function) => nh.set(name, (ev: unknown, ctx = nctx) => fn(ev, ctx)),
+			registerTool: (tool: any) => nt.set(tool.name, tool), getActiveTools: () => ["read", "coms_send"],
+			getAllTools: () => [{ name: "read" }, { name: "coms_send" }, { name: "bootstrap_complete" }, { name: "bootstrap_read_input" }, { name: "bootstrap_verify" }], setActiveTools: () => {},
+		} as any);
+		await nh.get("session_start")!({}, nctx);
+		await nh.get("before_agent_start")!({ systemPrompt: "BASE" }, nctx);
+		await nt.get("bootstrap_complete").execute("id", { status: "success", summary: "Delivery unknown must not fall through" }, undefined, undefined, nctx);
+		assert.equal(directCalls, 0, '"Tool coms_send failed: coms: delivery unknown: ..." must NOT fall through to sendViaUnixComs');
+	}
 });

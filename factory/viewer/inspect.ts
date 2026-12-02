@@ -330,14 +330,31 @@ function projectAgentPolicies(agentEntry: Exclude<RetainedAgent, { kind: "comman
 			names: { absence: "not applicable" as const, explanation: "Inherited skills are discovered from live Pi runtime availability at launch." },
 			explanation: "Inherits live Pi runtime skill availability at launch.",
 		};
+	const extMode = agentEntry.extensions.mode;
 	const extensions = {
-		mode: agentEntry.extensions.mode,
+		mode: extMode,
 		declared: agentEntry.extensions.declared.length > 0
 			? agentEntry.extensions.declared.map(ext => (ext.includes("/") || ext.includes("\\")) ? basename(ext) : ext)
-			: { absence: "no records" as const, explanation: "No extra extensions declared beyond inherited live Pi extensions." },
-		explanation: "Inherits live Pi extensions plus any declared additions.",
+			: {
+				absence: "no records" as const,
+				explanation: extMode === "isolated"
+					? "No extra extensions declared beyond Coms and the Bootstrap worker."
+					: "No extra extensions declared beyond inherited live Pi extensions.",
+			},
+		explanation: extMode === "isolated"
+			? "Isolated (--no-extensions); loads only Coms, worker, and any declared additions."
+			: "Inherits live Pi extensions plus any declared additions.",
 	};
-	return { tools, skills, extensions };
+	const mcpMode = (agentEntry as { mcp?: { mode: "disabled" | "inherit" } }).mcp?.mode;
+	const mcp = mcpMode === "disabled"
+		? { mode: "disabled" as const, explanation: "MCP disabled (--no-mcp)." }
+		: {
+			mode: "inherit" as const,
+			explanation: mcpMode === "inherit"
+				? "Inherits live Pi MCP servers at launch."
+				: "Pre-change version: inherits live Pi MCP servers at launch.",
+		};
+	return { tools, skills, extensions, mcp };
 }
 
 function projectNode(knownIds: ReadonlySet<string>, factoryId: string, version: string, entry: RetainedAgent, definition: NonNullable<Inspection["definition"]>) {
@@ -345,7 +362,7 @@ function projectNode(knownIds: ReadonlySet<string>, factoryId: string, version: 
 	const id = n.node_id;
 	const isCommand = n.kind === "command" || ("kind" in entry && entry.kind === "command");
 	const agentEntry = isCommand ? undefined : (entry as Exclude<RetainedAgent, { kind: "command" }>);
-	const decision = agentEntry?.decision;
+	const decision = entry.decision;
 	const inbound = inboundEdgesOf(n);
 	const dependencyPolicy = inbound.length > 0
 		? (() => {
@@ -384,6 +401,7 @@ function projectNode(knownIds: ReadonlySet<string>, factoryId: string, version: 
 			tools: { absence: "not applicable" as const, explanation: "Command nodes do not configure Pi tools." },
 			skills: { absence: "not applicable" as const, explanation: "Command nodes do not advertise Pi skills." },
 			extensions: { absence: "not applicable" as const, explanation: "Command nodes do not load Pi extensions." },
+			mcp: { absence: "not applicable" as const, explanation: "Command nodes do not connect to MCP servers." },
 		};
 	const checks = requiredChecksOf(n);
 	const relationships = [
@@ -439,9 +457,10 @@ function projectNode(knownIds: ReadonlySet<string>, factoryId: string, version: 
 				max_revisions: decision.max_revisions,
 				max_revisions_source: decision.max_revisions_source,
 				on_exhausted: decision.on_exhausted,
+				...(decision.reject_exit_codes ? { reject_exit_codes: [...decision.reject_exit_codes] } : {}),
 				explanation: verifiedFeedback
-					? `Routes on "${decision.field}": "${decision.approve}" approves; "${decision.reject}" feeds back to "${decision.on_reject}" (max ${decision.max_revisions} revisions, on exhausted: ${decision.on_exhausted}).`
-					: `Routes on "${decision.field}": "${decision.approve}" approves; "${decision.reject}" feedback target could not be verified in ${version} (max ${decision.max_revisions} revisions, on exhausted: ${decision.on_exhausted}).`,
+					? `Routes on "${decision.field}": "${decision.approve}" approves; "${decision.reject}" feeds back to "${decision.on_reject}" (max ${decision.max_revisions} revisions, on exhausted: ${decision.on_exhausted}${decision.reject_exit_codes ? `, reject exit codes: ${decision.reject_exit_codes.join(", ")}` : ""}).`
+					: `Routes on "${decision.field}": "${decision.approve}" approves; "${decision.reject}" feedback target could not be verified in ${version} (max ${decision.max_revisions} revisions, on exhausted: ${decision.on_exhausted}${decision.reject_exit_codes ? `, reject exit codes: ${decision.reject_exit_codes.join(", ")}` : ""}).`,
 			}
 			: { absence: "not applicable" as const, explanation: "This node is not a decision node." },
 		feedback_target: feedbackLink

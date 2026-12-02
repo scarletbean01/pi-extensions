@@ -2,9 +2,9 @@
 import type { InterventionPolicy } from "./intervention.ts";
 import { parseLearnedConstraintsSnapshot, type LearnedConstraintsSnapshot } from "./constraints.ts";
 import { parseLaneConfig, type LaneConfig, type RiskLaneAssessment } from "./lanes.ts";
-import { parseReviewPlan, type ReviewPlan } from "./review-plan.ts";
-import { closeSync, constants, existsSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { parseReviewPlan, reviewLoopFor, type ReviewPlan } from "./review-plan.ts";
+import { closeSync, constants, existsSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import {
 	COLLABORATION_MODES, DEPENDENCY_POLICIES, DISPOSITION_STATES, FAILURE_POLICIES, JOIN_POLICIES, WORKSPACE_STRATEGY,
@@ -382,12 +382,116 @@ export interface WorkerCompletion {
 	completed_at: string;
 }
 
+export const STARTUP_EVIDENCE_MAX_BYTES = 512 * 1024;
+export const SIMPLE_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,119}$/;
+
 export function assertTaskId(id: string): void {
 	if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,119}$/.test(id)) throw new Error("Invalid bootstrap task_id");
 }
 
+export function assertSimpleIdentifier(value: unknown, field: string): string {
+	const text = nonEmpty(value, field);
+	if (!SIMPLE_ID_PATTERN.test(text) || text.includes("..")) {
+		throw new Error(`${field} must be a simple identifier`);
+	}
+	return text;
+}
+
+export function hasParentSegment(path: string): boolean {
+	return path.split(/[\\/]/).includes("..");
+}
+
+export function isLexicallyContainedPath(root: string, candidate: string): boolean {
+	if (!root || !candidate || root.includes("\0") || candidate.includes("\0") || hasParentSegment(root) || hasParentSegment(candidate)) return false;
+	const normRoot = resolve(root);
+	const normCandidate = resolve(normRoot, candidate);
+	const rel = relative(normRoot, normCandidate);
+	return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+}
+
 export function readJson<T>(path: string): T {
 	return JSON.parse(readFileSync(path, "utf8")) as T;
+}
+
+function readOpenedBoundedJson<T>(fd: number, label: string, path: string, maxBytes: number): T {
+	try {
+		const st = fstatSync(fd);
+		if (!st.isFile()) {
+			throw new Error(`Refusing non-regular file for ${label}: ${path}`);
+		}
+		if (st.size > maxBytes) {
+			throw new Error(`Refusing oversized ${label} (${st.size} > ${maxBytes} bytes): ${path}`);
+		}
+		const chunks: Buffer[] = [];
+		let total = 0;
+		const chunkSize = 65_536;
+		while (true) {
+			const remaining = maxBytes - total;
+			const toRead = Math.min(chunkSize, remaining + 1);
+			const buf = Buffer.allocUnsafe(toRead);
+			let bytesRead = 0;
+			try {
+				bytesRead = readSync(fd, buf, 0, toRead, null);
+			} catch (error: any) {
+				if (error?.code === "EAGAIN" || error?.code === "EWOULDBLOCK") {
+					throw new Error(`Refusing blocking read for ${label}: ${path}`);
+				}
+				throw error;
+			}
+			if (bytesRead === 0) break;
+			total += bytesRead;
+			if (total > maxBytes) {
+				throw new Error(`Refusing oversized ${label} (> ${maxBytes} bytes): ${path}`);
+			}
+			chunks.push(bytesRead === toRead ? buf : buf.subarray(0, bytesRead));
+		}
+		return JSON.parse(Buffer.concat(chunks, total).toString("utf8")) as T;
+	} finally {
+		closeSync(fd);
+	}
+}
+
+/**
+ * Guarded bounded JSON reader for operator config files (`bootstrap.json`): allows symlinks
+ * in parent components or to the config file itself, while still resolving the target first
+ * and rejecting FIFOs, sockets, directories, oversized payloads, and blocking reads.
+ */
+export function readConfigJson<T>(path: string, label = path, maxBytes = STARTUP_EVIDENCE_MAX_BYTES): T {
+	const lst = lstatSync(path);
+	let resolvedTarget: string;
+	let st: ReturnType<typeof statSync>;
+	try {
+		resolvedTarget = realpathSync(path);
+		st = statSync(resolvedTarget);
+	} catch (error) {
+		if (lst.isSymbolicLink()) {
+			throw new Error(`Refusing unresolvable symlink for ${label}: ${path} (${errorMessage(error)})`);
+		}
+		throw error;
+	}
+	if (!st.isFile()) {
+		throw new Error(`Refusing non-regular file for ${label}: ${path}`);
+	}
+	const fd = openSync(resolvedTarget, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+	return readOpenedBoundedJson<T>(fd, label, path, maxBytes);
+}
+
+/**
+ * Startup-only bounded JSON reader: rejects symlinks anywhere on the path, requires a regular
+ * file via lstat + O_NONBLOCK open + fstat, and enforces a hard byte cap while reading
+ * (including against growth after fstat) before calling JSON.parse.
+ */
+export function readStartupJson<T>(path: string, label = path, maxBytes = STARTUP_EVIDENCE_MAX_BYTES): T {
+	assertNoSymlinkPath(path);
+	const lst = lstatSync(path);
+	if (lst.isSymbolicLink()) {
+		throw new Error(`Refusing symlinked ${label}: ${path}`);
+	}
+	if (!lst.isFile()) {
+		throw new Error(`Refusing non-regular file for ${label}: ${path}`);
+	}
+	const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+	return readOpenedBoundedJson<T>(fd, label, path, maxBytes);
 }
 
 /**
@@ -785,14 +889,14 @@ function normalizeIdentity(raw: Record<string, unknown>, version: 1 | 2 | 3 | 4)
 		return { node_id: persona, persona_name: persona };
 	}
 	const node = nonEmpty(raw.node_id, "node_id");
-	if (!NODE_ID_PATTERN.test(node)) throw new Error(`node_id is not a valid node ID: ${node}`);
-	return { node_id: node, persona_name: nonEmpty(raw.persona_name, "persona_name"), attempt_id: nonEmpty(raw.attempt_id, "attempt_id") };
+	if (!NODE_ID_PATTERN.test(node) || node.includes("..")) throw new Error(`node_id is not a valid node ID: ${node}`);
+	return { node_id: node, persona_name: nonEmpty(raw.persona_name, "persona_name"), attempt_id: assertSimpleIdentifier(raw.attempt_id, "attempt_id") };
 }
 
 function checkEdgeList(value: unknown, field: string): void {
 	if (value === undefined) return;
 	if (!Array.isArray(value)) throw new Error(`${field} must be an array of non-empty strings`);
-	for (const item of value) nonEmpty(item, field);
+	for (const item of value) assertSimpleIdentifier(item, field);
 }
 
 function isJoinNode(entry: unknown): boolean {
@@ -848,18 +952,27 @@ export function parseFactoryManagedInfo(raw: unknown): FactoryManagedInfo {
 	if (!/^dev:\d+:ino:\d+$/.test(checkout_key)) {
 		throw new Error("Invalid factory_managed.checkout_key");
 	}
+	const request_id = nonEmpty(raw.request_id, "factory_managed.request_id");
+	if (/[\s/\\\x00-\x1f\x7f]/.test(request_id) || request_id.includes("..")) {
+		throw new Error("Invalid factory_managed.request_id");
+	}
+	const assertContainedAbs = (value: unknown, field: string): string => {
+		const path = nonEmpty(value, field);
+		if (!isAbsolute(path) || hasParentSegment(path)) throw new Error(`${field} must be an absolute path without parent traversal`);
+		return path;
+	};
 	return {
 		version: 1,
-		factory_id: nonEmpty(raw.factory_id, "factory_managed.factory_id"),
+		factory_id: assertSimpleIdentifier(raw.factory_id, "factory_managed.factory_id"),
 		factory_name: nonEmpty(raw.factory_name, "factory_managed.factory_name"),
-		input_id: nonEmpty(raw.input_id, "factory_managed.input_id"),
-		attempt_id: nonEmpty(raw.attempt_id, "factory_managed.attempt_id"),
-		request_id: nonEmpty(raw.request_id, "factory_managed.request_id"),
+		input_id: assertSimpleIdentifier(raw.input_id, "factory_managed.input_id"),
+		attempt_id: assertSimpleIdentifier(raw.attempt_id, "factory_managed.attempt_id"),
+		request_id,
 		bound_version: raw.bound_version,
-		canonical_checkout: nonEmpty(raw.canonical_checkout, "factory_managed.canonical_checkout"),
+		canonical_checkout: assertContainedAbs(raw.canonical_checkout, "factory_managed.canonical_checkout"),
 		checkout_key,
-		state_db_path: nonEmpty(raw.state_db_path, "factory_managed.state_db_path"),
-		coord_db_path: nonEmpty(raw.coord_db_path, "factory_managed.coord_db_path"),
+		state_db_path: assertContainedAbs(raw.state_db_path, "factory_managed.state_db_path"),
+		coord_db_path: assertContainedAbs(raw.coord_db_path, "factory_managed.coord_db_path"),
 	};
 }
 
@@ -972,6 +1085,7 @@ export function parseCoordAnchor(raw: unknown): CoordAnchor {
 
 /** Validate a persisted manifest and normalize it to the in-memory shape. Throws a clear error for anything unreadable. */
 function parseManifestFields(raw: unknown, taskId: string): BootstrapManifest {
+	assertTaskId(taskId);
 	if (!isRecord(raw)) throw new Error(`Invalid bootstrap manifest for "${taskId}"`);
 	if (raw.factory_managed !== undefined) parseFactoryManagedInfo(raw.factory_managed);
 	if (raw.topology === "graph" && (raw.version === 1 || raw.version === 2)) throw new Error(`Unsupported topology ${JSON.stringify(raw.topology)} for "${taskId}"`);
@@ -1017,6 +1131,10 @@ function parseManifestFields(raw: unknown, taskId: string): BootstrapManifest {
 			checkPolicy(entry);
 			checkNodeKindFields(entry, version);
 			checkEdgeList(entry.inbound_edges, "inbound_edges");
+			checkEdgeList(entry.ownership_wait_for, "ownership_wait_for");
+			if (entry.predecessor !== undefined) assertSimpleIdentifier(entry.predecessor, "predecessor");
+			if (entry.successor !== undefined) assertSimpleIdentifier(entry.successor, "successor");
+			if (entry.expected_coms_name !== undefined) assertSimpleIdentifier(entry.expected_coms_name, "expected_coms_name");
 			if (entry.host_ref !== undefined) {
 				if (!isRecord(entry.host_ref)) throw new Error("host_ref must be an object");
 				if (raw.host_backend === "hc") {
@@ -1024,7 +1142,7 @@ function parseManifestFields(raw: unknown, taskId: string): BootstrapManifest {
 					nonEmpty(entry.host_ref.address, "host_ref.address");
 				}
 			}
-			const instance = nonEmpty(entry.instance_id, "instance_id");
+			const instance = assertSimpleIdentifier(entry.instance_id, "instance_id");
 			if (nodes.has(identity.node_id.toLowerCase())) throw new Error(`duplicate node ID ${identity.node_id}`);
 			if (instances.has(instance)) throw new Error(`duplicate instance ${instance}`);
 			nodes.add(identity.node_id.toLowerCase()); instances.add(instance);
@@ -1036,6 +1154,61 @@ function parseManifestFields(raw: unknown, taskId: string): BootstrapManifest {
 	}
 	if (raw.topology === "graph") checkGraphVersion(version, pane_manifest.some(isJoinNode), "manifest");
 	return { ...raw, ...(cleanup_policy && { cleanup_policy }), version, pane_manifest } as unknown as BootstrapManifest;
+}
+
+function validateStartupManifestFields(
+	manifest: BootstrapManifest,
+	taskId: string,
+	options: { localOnly?: boolean; expectedSessionDir?: string } = {},
+): BootstrapManifest {
+	const allowedStatuses = options.localOnly
+		? (["launching", "applied", "error"] as const)
+		: (["launching", "applied", "error", "cleaned"] as const);
+	if (!(allowedStatuses as readonly unknown[]).includes(manifest.status)) {
+		throw new Error(`Invalid manifest status ${JSON.stringify(manifest.status)}`);
+	}
+	nonEmpty(manifest.phase, "phase");
+	nonEmpty(manifest.token, "token");
+	nonEmpty(manifest.task, "task");
+	nonEmpty(manifest.workspace_id, "workspace_id");
+	nonEmpty(manifest.coms_project, "coms_project");
+	if (typeof manifest.created_at !== "string" || !Number.isFinite(Date.parse(manifest.created_at))) {
+		throw new Error("Invalid manifest created_at");
+	}
+	if (typeof manifest.updated_at !== "string" || !Number.isFinite(Date.parse(manifest.updated_at))) {
+		throw new Error("Invalid manifest updated_at");
+	}
+	const projectCwd = nonEmpty(manifest.project_cwd, "project_cwd");
+	if (!isAbsolute(projectCwd) || hasParentSegment(projectCwd)) {
+		throw new Error("Invalid manifest project_cwd");
+	}
+	const sessionDir = nonEmpty(manifest.session_dir, "session_dir");
+	if (!isAbsolute(sessionDir) || hasParentSegment(sessionDir) || sessionDir !== join(projectCwd, ".pi", "agent-sessions", taskId)) {
+		throw new Error("Session directory does not match the recorded project root");
+	}
+	if (options.expectedSessionDir && sessionDir !== options.expectedSessionDir) {
+		throw new Error("Local manifest does not match its session directory");
+	}
+	if (manifest.pane_manifest.length === 0) {
+		throw new Error("Manifest roster cannot be empty");
+	}
+	for (const entry of manifest.pane_manifest) {
+		if (entry.working_directory !== undefined && !isLexicallyContainedPath(projectCwd, entry.working_directory)) {
+			throw new Error("Command working_directory escapes project_cwd");
+		}
+		for (const field of ["read_paths", "write_paths"] as const) {
+			const paths = entry[field];
+			if (paths === undefined) continue;
+			if (!Array.isArray(paths)) throw new Error(`${field} must be an array`);
+			for (const p of paths) {
+				const rel = nonEmpty(p, field);
+				if (isAbsolute(rel) || rel.includes("\\") || hasParentSegment(rel)) {
+					throw new Error(`${field} must stay relative within project_cwd`);
+				}
+			}
+		}
+	}
+	return manifest;
 }
 
 function validateAutomaticCleanup(manifest: BootstrapManifest): BootstrapManifest {
@@ -1160,6 +1333,32 @@ export function assertIdentityMatches(identity: unknown, expected: CompletionExp
 	return recorded;
 }
 
+function commandEvidenceSupportsSuccess(
+	rawReviewPlan: unknown,
+	recordedInstanceId: string,
+	result: BootstrapResult,
+	evidence: CommandEvidence,
+): boolean {
+	if (evidence.signal !== null || evidence.spawn_error !== undefined || evidence.termination_error !== undefined) {
+		return false;
+	}
+	const loop = reviewLoopFor(rawReviewPlan as ReviewPlan | undefined, recordedInstanceId);
+	if (!loop || loop.reviewer !== recordedInstanceId) {
+		return evidence.exit_code === 0;
+	}
+	const verdict = result.outputs?.[loop.field];
+	if (evidence.exit_code === 0) {
+		return verdict === loop.approve;
+	}
+	if (evidence.exit_code === null || !Number.isInteger(evidence.exit_code) || evidence.exit_code < 1 || evidence.exit_code > 255) {
+		return false;
+	}
+	if (loop.reject_exit_codes && !loop.reject_exit_codes.includes(evidence.exit_code)) {
+		return false;
+	}
+	return verdict === loop.reject;
+}
+
 /** Validate a persisted result against the node whose file it is. Throws a message suitable for the per-agent error. */
 export function parseCompletion(raw: unknown, expected: CompletionExpectation): WorkerCompletion {
 	if (!isRecord(raw) || !isRecord(raw.result)) throw new Error("malformed result record");
@@ -1189,14 +1388,14 @@ export function parseCompletion(raw: unknown, expected: CompletionExpectation): 
 	if (expected.kind === "command") {
 		if (result.command_evidence === undefined) throw new Error("missing command_evidence for command node result");
 		const evidence = parseCommandEvidence(result.command_evidence, expected);
-		if (result.status === "success" && (evidence.exit_code !== 0 || evidence.signal !== null || evidence.spawn_error !== undefined || evidence.termination_error !== undefined)) {
+		if (result.status === "success" && !commandEvidenceSupportsSuccess(raw.review_plan, recorded.instance_id, result, evidence)) {
 			throw new Error("command_evidence contradicts claimed success status");
 		}
 	} else if (expected.kind === "agent") {
 		if (result.command_evidence !== undefined) throw new Error("unexpected command_evidence on agent node result");
 	} else if (result.command_evidence !== undefined) {
 		const evidence = parseCommandEvidence(result.command_evidence);
-		if (result.status === "success" && (evidence.exit_code !== 0 || evidence.signal !== null || evidence.spawn_error !== undefined || evidence.termination_error !== undefined)) {
+		if (result.status === "success" && !commandEvidenceSupportsSuccess(raw.review_plan, recorded.instance_id, result, evidence)) {
 			throw new Error("command_evidence contradicts claimed success status");
 		}
 	}
@@ -1345,6 +1544,151 @@ export class SessionStore {
 		return join(this.indexRoot, "factory-runs", `${taskId}.json`);
 	}
 
+	launchHandlesRecoveryPath(taskId: string): string {
+		assertTaskId(taskId);
+		return join(this.indexRoot, "launch-handles", `${taskId}.json`);
+	}
+
+	saveLaunchHandlesRecovery(manifest: BootstrapManifest, durable = false): void {
+		const path = this.launchHandlesRecoveryPath(manifest.task_id);
+		const handles = manifest.pane_manifest
+			.filter(entry =>
+				entry.tab_id !== undefined
+				|| entry.pane_id !== undefined
+				|| entry.terminal_id !== undefined
+				|| entry.host_ref !== undefined
+				|| (entry.status !== "planned" && entry.status !== "creating"),
+			)
+			.map(entry => ({
+				instance_id: entry.instance_id,
+				status: entry.status,
+				...(entry.tab_id !== undefined ? { tab_id: entry.tab_id } : {}),
+				...(entry.pane_id !== undefined ? { pane_id: entry.pane_id } : {}),
+				...(entry.terminal_id !== undefined ? { terminal_id: entry.terminal_id } : {}),
+				...(entry.host_ref !== undefined ? { host_ref: entry.host_ref } : {}),
+			}));
+		if (handles.length === 0) return;
+		if (durable) createDurableDirectoryPath(dirname(path));
+		else mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+		atomicJson(path, {
+			version: 1,
+			task_id: manifest.task_id,
+			token: manifest.token,
+			handles,
+		}, durable);
+	}
+
+	applyLaunchHandlesRecovery(manifest: BootstrapManifest): void {
+		const path = this.launchHandlesRecoveryPath(manifest.task_id);
+		if (!pathEntryExists(path)) return;
+		const rec = readStartupJson<{
+			version?: unknown;
+			task_id?: unknown;
+			token?: unknown;
+			handles?: Array<{
+				instance_id?: unknown;
+				status?: unknown;
+				tab_id?: unknown;
+				pane_id?: unknown;
+				terminal_id?: unknown;
+				host_ref?: unknown;
+			}>;
+		}>(path, `launch handle recovery (${manifest.task_id})`);
+		if (rec?.version !== 1 || rec.task_id !== manifest.task_id || rec.token !== manifest.token || !Array.isArray(rec.handles)) {
+			throw new Error(`Invalid launch handle recovery record for "${manifest.task_id}"`);
+		}
+		const byInstance = new Map(manifest.pane_manifest.map(entry => [entry.instance_id, entry]));
+		for (const saved of rec.handles) {
+			if (typeof saved?.instance_id !== "string") continue;
+			const entry = byInstance.get(saved.instance_id);
+			if (!entry) continue;
+			if (entry.tab_id === undefined && typeof saved.tab_id === "string") entry.tab_id = saved.tab_id;
+			if (entry.pane_id === undefined && typeof saved.pane_id === "string") entry.pane_id = saved.pane_id;
+			if (entry.terminal_id === undefined && typeof saved.terminal_id === "string") entry.terminal_id = saved.terminal_id;
+			if (entry.host_ref === undefined && isRecord(saved.host_ref)) entry.host_ref = saved.host_ref as HostNodeRef;
+			if (
+				(entry.status === "planned" || entry.status === "creating")
+				&& (saved.status === "tab_created" || saved.status === "launch_submitted" || saved.status === "closed")
+			) {
+				entry.status = saved.status;
+			}
+		}
+	}
+
+	launchHandlesErrorPath(taskId: string): string {
+		assertTaskId(taskId);
+		return join(this.indexRoot, "launch-handles-errors", `${taskId}.json`);
+	}
+
+	saveLaunchHandlesError(manifest: BootstrapManifest, errors: string[], durable = false): void {
+		const path = this.launchHandlesErrorPath(manifest.task_id);
+		if (durable) createDurableDirectoryPath(dirname(path));
+		else mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+		atomicJson(path, {
+			version: 1,
+			task_id: manifest.task_id,
+			token: manifest.token,
+			errors,
+		}, durable);
+	}
+
+	readLaunchHandlesError(manifest: BootstrapManifest): string[] {
+		const MAX_RECOVERY_ERRORS = 16;
+		const sanitizeRecoveryText = (text: string): string => {
+			const cleaned = text
+				.replace(/[\r\n\t\u2028\u2029]+/g, " ")
+				.replace(/[\x00-\x1f\x7f-\x9f]|\p{Cf}/gu, "")
+				.trim();
+			const cps = Array.from(cleaned);
+			return cps.length <= 500 ? cleaned : `${cps.slice(0, 499).join("")}…`;
+		};
+		const candidates = [this.launchHandlesErrorPath(manifest.task_id)];
+		if (!manifest.session_dir_removed && manifest.status !== "cleaned") {
+			candidates.push(join(manifest.session_dir, "launch-recovery-error.json"));
+		}
+		const collected: string[] = [];
+		const pushBounded = (raw: string) => {
+			if (collected.length >= MAX_RECOVERY_ERRORS) return;
+			const safe = sanitizeRecoveryText(raw);
+			if (safe && !collected.includes(safe)) collected.push(safe);
+		};
+		for (const candidate of candidates) {
+			if (collected.length >= MAX_RECOVERY_ERRORS) break;
+			if (!pathEntryExists(candidate)) continue;
+			try {
+				const rec = readStartupJson<{
+					version?: unknown;
+					task_id?: unknown;
+					token?: unknown;
+					errors?: unknown;
+				}>(candidate, `launch handle recovery error (${manifest.task_id})`);
+				if (rec?.version !== 1 || rec.task_id !== manifest.task_id || rec.token !== manifest.token || !Array.isArray(rec.errors)) {
+					pushBounded(`Invalid launch handle recovery error record for "${manifest.task_id}"`);
+					continue;
+				}
+				for (const item of rec.errors) {
+					if (collected.length >= MAX_RECOVERY_ERRORS) break;
+					if (typeof item === "string") pushBounded(item);
+				}
+			} catch (error) {
+				pushBounded(`Unreadable launch handle recovery error record: ${errorMessage(error)}`);
+			}
+		}
+		return collected;
+	}
+
+	removeLaunchHandlesRecovery(taskId: string, sessionDir?: string): void {
+		rmSync(this.launchHandlesRecoveryPath(taskId), { force: true });
+		rmSync(this.launchHandlesErrorPath(taskId), { force: true });
+		if (sessionDir) {
+			const sessionError = join(sessionDir, "launch-recovery-error.json");
+			try {
+				assertNoSymlinkPath(sessionError);
+				rmSync(sessionError, { force: true });
+			} catch { /* ignore absent or unsafe path */ }
+		}
+	}
+
 	private indexCleanupPolicyPath(taskId: string): string {
 		return join(this.indexRoot, "cleanup-policies", `${taskId}.json`);
 	}
@@ -1381,11 +1725,18 @@ export class SessionStore {
 		const index = this.indexPath(taskId);
 		const path = existsSync(index) ? index : cwd ? join(cwd, ".pi", "agent-sessions", taskId, "manifest.json") : index;
 		if (!existsSync(path)) throw new Error(`No bootstrap session found for task_id "${taskId}". Use the task_id, not the workspace_id.`);
+		const manifest = this.readManifest(taskId, path, allowMissingSession, readJson);
+		this.applyLaunchHandlesRecovery(manifest);
+		return manifest;
+	}
+
+	private readManifest(taskId: string, path: string, allowMissingSession: boolean, read: <T>(path: string) => T, expectedSessionDir?: string): BootstrapManifest {
 		// Fail closed on an unsupported or malformed record; it is never rewritten, so its ownership evidence stays intact.
-		const manifest = parseManifestFields(readJson<unknown>(path), taskId);
+		const manifest = parseManifestFields(read<unknown>(path), taskId);
 		if (!isAbsolute(manifest.project_cwd) || manifest.session_dir !== join(manifest.project_cwd, ".pi", "agent-sessions", taskId)) {
 			throw new Error("Session directory does not match the recorded project root");
 		}
+		if (expectedSessionDir && manifest.session_dir !== expectedSessionDir) throw new Error("Local manifest does not match its session directory");
 		if (!manifest.session_dir_removed) {
 			try { this.assertDirectory(manifest); }
 			catch (error: any) {
@@ -1396,9 +1747,37 @@ export class SessionStore {
 		}
 		if (!manifest.cleanup_policy) {
 			const local = cleanupPolicyPath(manifest.session_dir);
-			const policyPath = !manifest.session_dir_removed && existsSync(local) ? local : this.indexCleanupPolicyPath(taskId);
-			if (existsSync(policyPath)) {
-				const raw = readJson<Record<string, unknown>>(policyPath);
+			const policyPath = !manifest.session_dir_removed && pathEntryExists(local) ? local : this.indexCleanupPolicyPath(taskId);
+			if (pathEntryExists(policyPath)) {
+				const raw = read<Record<string, unknown>>(policyPath);
+				const policy = parseCleanupPolicy(raw);
+				if (raw.run_id !== taskId) throw new Error("Cleanup policy belongs to a different run");
+				manifest.cleanup_policy = policy;
+			}
+		}
+		return validateAutomaticCleanup(manifest);
+	}
+
+	private readStartupRecord(
+		taskId: string,
+		path: string,
+		label: string,
+		options: { localOnly?: boolean; expectedSessionDir?: string } = {},
+	): BootstrapManifest {
+		const manifest = validateStartupManifestFields(
+			parseManifestFields(readStartupJson<unknown>(path, label), taskId),
+			taskId,
+			options,
+		);
+		if (options.localOnly) {
+			if (manifest.session_dir_removed) throw new Error("Local manifest marked session_dir_removed");
+			this.assertDirectory(manifest);
+		}
+		if (!manifest.cleanup_policy && (manifest.cleanup_trigger !== undefined || manifest.cleanup_at !== undefined)) {
+			const local = cleanupPolicyPath(manifest.session_dir);
+			const policyPath = !manifest.session_dir_removed && pathEntryExists(local) ? local : this.indexCleanupPolicyPath(taskId);
+			if (pathEntryExists(policyPath)) {
+				const raw = readStartupJson<Record<string, unknown>>(policyPath, `cleanup policy (${taskId})`);
 				const policy = parseCleanupPolicy(raw);
 				if (raw.run_id !== taskId) throw new Error("Cleanup policy belongs to a different run");
 				manifest.cleanup_policy = policy;
@@ -1410,17 +1789,58 @@ export class SessionStore {
 	removeUnlaunchedIndex(taskId: string): void {
 		rmSync(this.indexPath(taskId), { force: true });
 		rmSync(this.indexCleanupPolicyPath(taskId), { force: true });
+		this.removeLaunchHandlesRecovery(taskId);
 	}
 
 	/** Most recently updated runs from the independent index (unreadable records are skipped). */
 	list(limit = 10): BootstrapManifest[] {
 		let files: string[];
-		try { files = readdirSync(this.indexRoot).filter(file => file.endsWith(".json") && !file.startsWith("request-")); } catch { return []; }
+		try {
+			assertNoSymlinkPath(this.indexRoot);
+			const rootStat = lstatSync(this.indexRoot);
+			if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) return [];
+			files = readdirSync(this.indexRoot).filter(file => file.endsWith(".json") && !file.startsWith("request-"));
+		} catch { return []; }
 		const runs: BootstrapManifest[] = [];
 		for (const file of files) {
-			try { runs.push(parseManifest(readJson<unknown>(join(this.indexRoot, file)), file.slice(0, -".json".length))); } catch { /* skip unreadable or unsupported records */ }
+			try {
+				const taskId = file.slice(0, -".json".length);
+				assertTaskId(taskId);
+				const manifest = this.readStartupRecord(taskId, join(this.indexRoot, file), `index manifest (${taskId})`);
+				runs.push(manifest);
+			} catch { /* skip unreadable, malformed, or unsupported records individually */ }
 		}
 		return runs.sort((a, b) => b.updated_at.localeCompare(a.updated_at)).slice(0, limit);
+	}
+
+	/** Local fallbacks for startup discovery only; an existing index entry always takes precedence. */
+	listLocalOnly(cwd: string): BootstrapManifest[] {
+		let root: string;
+		let taskIds: string[];
+		try {
+			root = join(realpathSync(cwd), ".pi", "agent-sessions");
+			assertNoSymlinkPath(root);
+			const rootStat = lstatSync(root);
+			if (!rootStat.isDirectory() || rootStat.isSymbolicLink() || realpathSync(root) !== resolve(root)) return [];
+			taskIds = readdirSync(root, { withFileTypes: true }).filter(entry => entry.isDirectory()).map(entry => entry.name);
+		} catch { return []; }
+		const runs: BootstrapManifest[] = [];
+		for (const taskId of taskIds) {
+			try {
+				assertTaskId(taskId);
+				const indexFile = this.indexPath(taskId);
+				assertNoSymlinkPath(indexFile);
+				if (pathEntryExists(indexFile)) continue;
+				const dir = join(root, taskId);
+				const dirStat = lstatSync(dir);
+				if (!dirStat.isDirectory() || dirStat.isSymbolicLink() || realpathSync(dir) !== resolve(dir)) continue;
+				runs.push(this.readStartupRecord(taskId, join(dir, "manifest.json"), `local manifest (${taskId})`, {
+					localOnly: true,
+					expectedSessionDir: dir,
+				}));
+			} catch { /* Skip unreadable or invalid local records individually. */ }
+		}
+		return runs;
 	}
 
 	assertDirectory(manifest: BootstrapManifest): void {

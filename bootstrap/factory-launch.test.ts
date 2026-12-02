@@ -1983,7 +1983,7 @@ test("Slice 8b: managed workers enforce attempt-keyed immutable task input again
 			message: { customType: "coms-inbound", details: { sender_session: "session-a2-review" }, content: sendFeedback.params.prompt },
 		});
 		assert.ok(pBuild2?.systemPrompt, "Managed revision must succeed using original .1.input.json");
-		assert.match(pBuild2.systemPrompt, /a1-build\.2/);
+		assert.match(pBuild2.message?.content ?? "", /a1-build\.2/);
 		assert.equal(existsSync(taskInputPath(launched.manifest.session_dir, "a1-build.2")), false);
 	});
 
@@ -6435,7 +6435,7 @@ test("inline failure path (onBeforeReleaseError) guards, scheduler skips write t
 				const [task, instance] = tab.label.split(":");
 				const sDir = join(tab.cwd, ".pi", "agent-sessions", task);
 				const config = readJson<WorkerConfig>(join(sDir, `${instance}.config.json`));
-				if (cliPaneSeq === 1) {
+				if (args[2] === "p-cmd-1") {
 					const ready = { task_id: task, token: config.token, instance_id: instance, name: instance, pid: cliSleeper.child.pid!, session_id: `session-${instance}`, endpoint: "/tmp/fake-coms", model: config.expected_model };
 					atomicJson(readyPath(sDir, instance), ready);
 				}

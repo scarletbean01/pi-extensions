@@ -3,13 +3,18 @@ import type { GenerateRequest, PlannedNode } from "./lifecycle.ts";
 import { pathsOverlap } from "./ownership.ts";
 import { isRecord, nonEmpty } from "./session-store.ts";
 
+export const DEFAULT_DECISION_FIELD = "verdict";
+export const DEFAULT_DECISION_APPROVE = "approve";
+export const DEFAULT_DECISION_REJECT = "changes_requested";
+
 export interface RequestedDecision {
-	field: string;
-	approve: string;
-	reject: string;
+	field?: string;
+	approve?: string;
+	reject?: string;
 	on_reject: string;
 	max_revisions?: number;
 	on_exhausted?: "needs_attention" | "failed";
+	reject_exit_codes?: number[];
 }
 
 type LimitKey = "maxRevisions" | "maxTotalAttempts";
@@ -21,9 +26,16 @@ interface GraphLimits {
 
 type LimitSource = "request" | "project" | "global" | "built-in";
 
-export interface PlannedDecision extends Required<RequestedDecision> {
+export interface PlannedDecision {
+	field: string;
+	approve: string;
+	reject: string;
+	on_reject: string;
+	max_revisions: number;
+	on_exhausted: "needs_attention" | "failed";
 	max_revisions_source: LimitSource;
 	loop_body: string[];
+	reject_exit_codes?: number[];
 }
 
 function validateLimit(value: unknown, key: LimitKey, label: string): number {
@@ -84,9 +96,6 @@ export function planDecisions(request: GenerateRequest, nodes: PlannedNode[], pr
 	const requests = new Map<string, RequestedDecision>();
 	for (const agent of request.agents) {
 		if (agent.decision === undefined) continue;
-		if (agent.kind === "command") {
-			throw new Error(`Node ${(agent.node_id ?? "(unknown command node)").trim()}: command node cannot declare decision`);
-		}
 		if ((request.topology !== "chain" && request.topology !== "graph") || agent.name !== undefined) {
 			throw new Error("decision is only supported on node-form chains and graphs (use persona and node_id)");
 		}
@@ -124,9 +133,28 @@ export function planDecisions(request: GenerateRequest, nodes: PlannedNode[], pr
 		if (decision === undefined) continue;
 		const label = `decision for ${node.node_id}`;
 		if (!isRecord(decision)) throw new Error(`${label} must be an object`);
-		const field = nonEmpty(decision.field, `${label}.field`);
-		const approve = nonEmpty(decision.approve, `${label}.approve`);
-		const reject = nonEmpty(decision.reject, `${label}.reject`);
+		let rejectExitCodes: number[] | undefined;
+		if (decision.reject_exit_codes !== undefined) {
+			if (node.kind !== "command") {
+				throw new Error(`Node ${node.node_id}: reject_exit_codes is only supported on command nodes`);
+			}
+			if (!Array.isArray(decision.reject_exit_codes) || decision.reject_exit_codes.length === 0) {
+				throw new Error(`${label}.reject_exit_codes must be a non-empty array of integers between 1 and 255`);
+			}
+			const deduped = new Set<number>();
+			for (let idx = 0; idx < decision.reject_exit_codes.length; idx++) {
+				const code = decision.reject_exit_codes[idx];
+				if (typeof code !== "number" || !Number.isInteger(code) || code < 1 || code > 255) {
+					throw new Error(`${label}.reject_exit_codes[${idx}] must be an integer between 1 and 255`);
+				}
+				deduped.add(code);
+			}
+			rejectExitCodes = [...deduped].sort((a, b) => a - b);
+		}
+		const field = decision.field === undefined ? DEFAULT_DECISION_FIELD : nonEmpty(decision.field, `${label}.field`);
+		if (field === "__proto__") throw new Error(`${label}.field: reserved property name`);
+		const approve = decision.approve === undefined ? DEFAULT_DECISION_APPROVE : nonEmpty(decision.approve, `${label}.approve`);
+		const reject = decision.reject === undefined ? DEFAULT_DECISION_REJECT : nonEmpty(decision.reject, `${label}.reject`);
 		const target = nonEmpty(decision.on_reject, `${label}.on_reject`).trim().toLowerCase();
 		const targetNode = nodes.find(candidate => candidate.node_id.toLowerCase() === target);
 		const strictAncestors = collectReachable(node.node_id, inboundById, false);
@@ -134,18 +162,43 @@ export function planDecisions(request: GenerateRequest, nodes: PlannedNode[], pr
 			throw new Error(`${label}.on_reject must name a strict ancestor`);
 		}
 
-		const property = node.output_contract?.properties?.[field];
-		const validRoutedValue = (value: string) => property?.type === "string"
-			&& (!property.enum || property.enum.includes(value))
-			&& (property.min_length === undefined || value.length >= property.min_length)
-			&& (property.max_length === undefined || value.length <= property.max_length);
-		if (property?.type !== "string" || property.enum?.length !== 2 || approve === reject
-			|| !property.enum.includes(approve) || !property.enum.includes(reject)
-			|| !validRoutedValue(approve) || !validRoutedValue(reject)) {
-			throw new Error(`${label}: output_contract must declare "${field}" as a string enum of exactly the approve and reject values`);
-		}
-		if (property.required !== true && !node.output_contract?.required_fields?.includes(field)) {
-			throw new Error(`${label}: output_contract verdict field "${field}" must be required`);
+		const existingProps = node.output_contract?.properties;
+		const property = existingProps && Object.hasOwn(existingProps, field) ? existingProps[field] : undefined;
+		if (property !== undefined) {
+			const validRoutedValue = (value: string) => property.type === "string"
+				&& (!property.enum || property.enum.includes(value))
+				&& (property.min_length === undefined || value.length >= property.min_length)
+				&& (property.max_length === undefined || value.length <= property.max_length);
+			if (property.type !== "string" || property.enum?.length !== 2 || approve === reject
+				|| !property.enum.includes(approve) || !property.enum.includes(reject)
+				|| !validRoutedValue(approve) || !validRoutedValue(reject)) {
+				throw new Error(`${label}: output_contract must declare "${field}" as a string enum of exactly the approve and reject values`);
+			}
+			if (property.required !== true && !node.output_contract?.required_fields?.includes(field)) {
+				throw new Error(`${label}: output_contract verdict field "${field}" must be required`);
+			}
+		} else {
+			if (approve === reject) {
+				throw new Error(`${label}: approve and reject values must differ (cannot both be ${JSON.stringify(approve)})`);
+			}
+			const existingContract = node.output_contract;
+			const existingRequired = existingContract?.required_fields ?? [];
+			const required_fields = existingRequired.includes(field) ? existingRequired : [...existingRequired, field];
+			const properties = {
+				...(existingContract?.properties ?? {}),
+				[field]: { type: "string" as const, enum: [approve, reject] },
+			};
+			if (required_fields.length > 32) {
+				throw new Error(`Invalid output_contract.required_fields for ${node.node_id}: at most 32 strings allowed`);
+			}
+			if (Object.keys(properties).length > 32) {
+				throw new Error(`Invalid output_contract.properties for ${node.node_id}: at most 32 properties allowed`);
+			}
+			node.output_contract = {
+				...(existingContract ?? {}),
+				required_fields,
+				properties,
+			};
 		}
 		const on_exhausted = decision.on_exhausted === undefined ? "needs_attention" : decision.on_exhausted;
 		if (on_exhausted !== "needs_attention" && on_exhausted !== "failed") {
@@ -175,6 +228,7 @@ export function planDecisions(request: GenerateRequest, nodes: PlannedNode[], pr
 		decisions.set(node.node_id, {
 			field, approve, reject, on_reject: targetNode.node_id, on_exhausted, loop_body,
 			max_revisions: revisions.value, max_revisions_source: revisions.source,
+			...(rejectExitCodes !== undefined ? { reject_exit_codes: rejectExitCodes } : {}),
 		});
 	}
 	const unitOf = new Map<string, string>();

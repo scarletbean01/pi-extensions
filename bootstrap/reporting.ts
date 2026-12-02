@@ -58,7 +58,7 @@ export function formatLaunch(manifest: BootstrapManifest): string {
  * Handoff delivery, acceptance and rejection, said apart: queued only means Coms acknowledged a notification. A refused handoff says what to do, because
  * nothing was accepted or run for it and nothing retries it on its own.
  */
-function handoffText(direction: "in" | "out", view: HandoffView, showDestination = false): string {
+function handoffText(direction: "in" | "out", view: HandoffView, showDestination = false, nodeErrored = false): string {
 	const id = view.handoff_id ?? "(receipt without an ID)";
 	const resent = view.recovery ? `; dispatcher re-sent it ${view.recovery.attempts} time${view.recovery.attempts === 1 ? "" : "s"} (last ${view.recovery.last_transport === "acknowledged" ? "Coms acknowledged" : view.recovery.last_transport === "pane_fallback" ? "pane fallback sent" : view.recovery.last_transport === "in_progress" ? "pane fallback in progress" : view.recovery.last_transport === "skipped" ? "pane fallback skipped" : view.recovery.last_transport === "failed" ? "send failed" : "send not confirmed"})` : "";
 	const peer = direction === "in" ? view.source : view.destination;
@@ -68,7 +68,10 @@ function handoffText(direction: "in" | "out", view: HandoffView, showDestination
 	}
 	const rejection = view.rejections.at(-1);
 	switch (view.state) {
-		case "accepted": return ` [handoff ${direction}${target} ${id} accepted${view.legacy ? " (previous release's receipt)" : view.delivered_by === "dispatcher" ? " (re-sent by the dispatcher)" : ""}]`;
+		case "accepted": {
+			const healthy = view.problems.length === 0 && view.rejections.length === 0 && !view.not_delivered_reason && !nodeErrored;
+			return ` [handoff ${direction}${target}${healthy ? "" : ` ${id}`} accepted${view.legacy ? " (previous release's receipt)" : view.delivered_by === "dispatcher" ? " (re-sent by the dispatcher)" : ""}]`;
+		}
 		case "rejected": return ` [handoff ${direction}${target} ${id} rejected: ${clip(rejection?.reason ?? "no reason recorded", 160)}; nothing ran for this handoff; inspect ${view.source}'s saved result, then bootstrap_cleanup and relaunch with a new request_id (no automatic retry)]`;
 		case "queued": return ` [handoff ${direction}${target} ${id} queued: not accepted yet${direction === "in" ? ` (${peer} sent it and ${view.transport === "pane_fallback" ? "pane fallback delivered the wake-up" : "Coms acknowledged the message"}; acceptance is recorded only by this node)` : view.transport === "pane_fallback" ? " (via pane fallback)" : ""}${rejection ? `; last notification refused: ${clip(rejection.reason, 100)}` : ""}${resent}]`;
 		case "offered": return ` [handoff ${direction}${target} ${id} offered: not delivered yet${view.transport === "skipped" ? ` (pane fallback skipped: ${clip(view.transport_reason ?? "skipped", 120)})` : view.transport === "failed" ? ` (${clip(view.transport_reason ?? "delivery failed", 120)})` : ""}${resent}]`;
@@ -112,6 +115,7 @@ function ownershipHolderText(holder: NonNullable<AgentState["ownership_waiting_o
 /** Per-agent progress for bootstrap_status, ordered as planned. */
 export function formatAgentStates(agents: AgentState[], topology?: BootstrapManifest["topology"]): string {
 	const isGraph = topology === "graph";
+	const byInstance = new Map(agents.map(agent => [agent.instance_id, agent]));
 	return agents.map(agent => {
 		const live = agent.state !== "done" && agent.state !== "closed";
 		const seconds = (ms: number) => `${Math.round(ms / 1000)}s`;
@@ -132,15 +136,27 @@ export function formatAgentStates(agents: AgentState[], topology?: BootstrapMani
 			: "";
 		const outcome = agent.result_status ? ` ${agent.result_status}: ${clip(agent.summary ?? "")}` : "";
 		const delivery = agent.delivery === "failed" || agent.delivery === "pending" ? ` [handoff ${agent.delivery}]` : "";
+		const selfErrored = Boolean(agent.error || agent.execution === "needs_attention");
+		const outErroredFor = (view: HandoffView): boolean => {
+			const dest = byInstance.get(view.destination);
+			return selfErrored || agent.delivery === "failed" || Boolean(dest && (dest.error || dest.execution === "needs_attention"));
+		};
 		const handoffsOut = agent.handoffs_out
-			? Object.values(agent.handoffs_out).map(view => handoffText("out", view, true)).join("")
-			: (agent.handoff_out ? handoffText("out", agent.handoff_out) : "");
+			? Object.values(agent.handoffs_out).map(view => handoffText("out", view, true, outErroredFor(view))).join("")
+			: (agent.handoff_out ? handoffText("out", agent.handoff_out, false, outErroredFor(agent.handoff_out)) : "");
+		const inboundViews = agent.handoffs_in
+			? Object.values(agent.handoffs_in)
+			: (agent.handoff ? [agent.handoff] : []);
 		const handoffsIn = agent.handoffs_in
-			? Object.values(agent.handoffs_in).map(view => handoffText("in", view, true)).join("")
-			: (agent.handoff ? handoffText("in", agent.handoff) : "");
+			? Object.values(agent.handoffs_in).map(view => handoffText("in", view, true, selfErrored)).join("")
+			: (agent.handoff ? handoffText("in", agent.handoff, false, selfErrored) : "");
 		const handoffs = handoffsIn + handoffsOut;
 		const edgeEntries = agent.edge_states ? Object.entries(agent.edge_states) : [];
-		const edgeStates = isGraph && edgeEntries.length
+		const allEdgesFired = edgeEntries.every(([, s]) => s === "fired");
+		const hasUnsettledOrErroredInbound = selfErrored
+			|| agent.execution_causes.length > 0
+			|| inboundViews.some(view => view.state !== "accepted" || view.problems.length > 0 || view.rejections.length > 0 || Boolean(view.not_delivered_reason));
+		const edgeStates = isGraph && edgeEntries.length && (!allEdgesFired || hasUnsettledOrErroredInbound)
 			? ` [edges: ${edgeEntries.map(([src, s]) => `${src}=${s}`).join(", ")}]`
 			: "";
 		const pendingEdges = edgeEntries.filter(([, s]) => s === "pending").map(([src]) => src);
@@ -381,14 +397,15 @@ export function formatPlan(plan: PlanPreview, width = 100): string {
 				`\n  working_directory ${agent.working_directory}`
 			: `- ${agent.instance_id}${agent.step ? ` (step ${agent.step})` : ""}: ${agent.node_id.toLowerCase() === (agent.persona_name ?? agent.node_id).toLowerCase() ? "" : `node ${agent.node_id}, `}persona ${agent.persona_name} from ${agent.persona_file}${agent.persona_source ? ` [${agent.persona_source}]` : ""}` +
 				`\n  model ${agent.model}; thinking ${agent.thinking ?? "(default)"}; tools ${(agent.tools ?? []).join(", ") || "(unrestricted)"}${agent.extensions?.length ? `; extensions ${agent.extensions.join(", ")}` : ""}` +
-				`; allowed skills: ${agent.allowed_skills === undefined ? "all" : agent.allowed_skills.join(", ") || "none"}`) +
+				`; allowed skills: ${agent.allowed_skills === undefined ? "all" : agent.allowed_skills.join(", ") || "none"}` +
+				`${agent.inherit_extensions || agent.inherit_mcp ? `; inherit: ${[agent.inherit_extensions ? "extensions" : "", agent.inherit_mcp ? "mcp" : ""].filter(Boolean).join(", ")}` : ""}`) +
 			`${agent.role ? `\n  role: ${clip(agent.role, 160)}` : ""}` +
 			`${agent.ownership?.length ? `\n  ownership: ${clip(agent.ownership.join(", "), 160)}` : ""}` +
 			`${agent.read_paths?.length ? `\n  read_paths: ${clip(agent.read_paths.join(", "), 160)}` : ""}` +
 			`${agent.write_paths?.length ? `\n  write_paths: ${clip(agent.write_paths.join(", "), 160)}` : ""}` +
 			`${agent.ownership_wait_for.length ? `\n  ownership_wait_for: ${agent.ownership_wait_for.join(", ")}` : ""}` +
 			`${agent.output_contract ? `\n  output_contract: ${clip(JSON.stringify(agent.output_contract), 160)}` : ""}` +
-			`${agent.decision ? `\n  decision: ${agent.decision.field} approves on ${JSON.stringify(agent.decision.approve)}, rejects on ${JSON.stringify(agent.decision.reject)}\n  on_reject: ${agent.decision.on_reject}; loop body: ${agent.decision.loop_body.join(", ")}\n  max_revisions: ${agent.decision.max_revisions} (${agent.decision.max_revisions_source}); on_exhausted: ${agent.decision.on_exhausted}` : ""}` +
+			`${agent.decision ? `\n  decision: ${agent.decision.field} approves on ${JSON.stringify(agent.decision.approve)}, rejects on ${JSON.stringify(agent.decision.reject)}${agent.decision.reject_exit_codes ? ` (reject_exit_codes: ${agent.decision.reject_exit_codes.join(", ")})` : ""}\n  on_reject: ${agent.decision.on_reject}; loop body: ${agent.decision.loop_body.join(", ")}\n  max_revisions: ${agent.decision.max_revisions} (${agent.decision.max_revisions_source}); on_exhausted: ${agent.decision.on_exhausted}` : ""}` +
 			`${agent.required_checks?.length ? `\n  required_checks: ${agent.required_checks.join(", ")}` : ""}` +
 			`${agent.dependency_policy ? `\n  dependency: ${agent.dependency_policy}` : ""}` +
 			`${agent.join_policy ? `\n  join_policy: ${agent.join_policy}` : ""}` +

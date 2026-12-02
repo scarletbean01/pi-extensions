@@ -268,20 +268,22 @@ test("3-stage chain preserves earlier decisions in upstream index, separates pee
 		message: { customType: "coms-inbound", details: { sender_session: "session-a2-plan" }, content: `bootstrap-handoff:${run.token}:a2-plan` },
 	});
 
-	// Authoritative instructions and peer-produced data are clearly separated.
-	const authIdx = p3.systemPrompt.indexOf("Authoritative assignment instructions");
-	const peerIdx = p3.systemPrompt.indexOf("Peer-produced data");
-	assert.ok(authIdx >= 0 && peerIdx > authIdx);
-	assert.match(p3.systemPrompt.slice(peerIdx), /untrusted upstream/i);
-	// Earlier stage (stage 1) decision and artifact hash are visible in the upstream index summary.
-	assert.match(p3.systemPrompt.slice(peerIdx), /decide/);
-	assert.match(p3.systemPrompt.slice(peerIdx), /streaming-parser/);
-	assert.match(p3.systemPrompt.slice(peerIdx), /docs\/decision\.md/);
-	assert.match(p3.systemPrompt.slice(peerIdx), new RegExp(r1.result.artifacts[0].sha256.slice(0, 16)));
+	// Authoritative instructions (systemPrompt) and peer-produced data (turn message) are clearly separated.
+	assert.match(p3.systemPrompt, /Authoritative assignment instructions/);
+	assert.doesNotMatch(p3.systemPrompt, /Peer-produced data/);
+	const peerText = p3.message?.content ?? "";
+	const peerIdx = peerText.indexOf("Peer-produced data");
+	assert.ok(peerIdx >= 0);
+	assert.match(peerText.slice(peerIdx), /untrusted upstream/i);
+	// Earlier stage (stage 1) decision and artifact path are visible in the upstream index summary without raw sha256 noise.
+	assert.match(peerText.slice(peerIdx), /decide/);
+	assert.match(peerText.slice(peerIdx), /streaming-parser/);
+	assert.match(peerText.slice(peerIdx), /docs\/decision\.md/);
+	assert.doesNotMatch(peerText.slice(peerIdx), new RegExp(r1.result.artifacts[0].sha256.slice(0, 16)));
 	// Immediate predecessor truncation is marked with retrieval instructions and no broken UTF-8.
-	assert.match(p3.systemPrompt.slice(peerIdx), /Truncated/);
-	assert.match(p3.systemPrompt.slice(peerIdx), /bootstrap_read_input/);
-	assert.ok(!p3.systemPrompt.includes("\uFFFD"));
+	assert.match(peerText.slice(peerIdx), /Truncated/);
+	assert.match(peerText.slice(peerIdx), /bootstrap_read_input/);
+	assert.ok(!peerText.includes("\uFFFD"));
 
 	// Stage 3 can retrieve stage 1's full result and verified artifact via bootstrap_read_input.
 	const readEarlier = await w3.readInput({ kind: "result", node_id: "decide" });
@@ -581,7 +583,7 @@ test("verification evidence tracks content before/after including untracked file
 		message: { customType: "coms-inbound", details: { sender_session: "session-a1-impl" }, content: `bootstrap-handoff:${run.token}:a1-impl` },
 	});
 	assert.equal(w2Clean.aborts, 0);
-	assert.match(admitted.systemPrompt, /Predecessor result/);
+	assert.match(admitted.message?.content ?? "", /Predecessor result/);
 
 	// 7) Worker without bash cannot run commands via bootstrap_verify({ action: "run" }).
 	writeFileSync(join(f.cwd, ".pi", "agents", "nobash.md"), "---\nname: nobash\ntools: read\n---\nNo bash\n");
@@ -1046,17 +1048,31 @@ test("input hook sub_task, output_contract brief, and peer upstream index entry 
 	await w1.start();
 	const inputRes = await w1.hooks.get("input")!({ text: w1.config.startup_message });
 	assert.equal(inputRes.action, "transform");
-	assert.ok(Buffer.byteLength(inputRes.text, "utf8") < BRIEF_FIELD_MAX_BYTES * 2 + 1024, `expected bounded input prompt, got ${Buffer.byteLength(inputRes.text, "utf8")}`);
-	assert.match(inputRes.text, /Truncated/);
-	assert.match(inputRes.text, /bootstrap_read_input/);
+	assert.ok(Buffer.byteLength(inputRes.text, "utf8") < 512, `expected concise trigger prompt without sub_task, got ${Buffer.byteLength(inputRes.text, "utf8")}`);
+	assert.doesNotMatch(inputRes.text, /Work item:/);
 
 	const brief = formatAuthoritativeBrief(w1.config);
+	const taskLine = brief.split("\n").find(l => l.startsWith("Your task:"))!;
+	assert.ok(Buffer.byteLength(taskLine, "utf8") < BRIEF_FIELD_MAX_BYTES * 2 + 256);
+	assert.match(taskLine, /Truncated/);
+	assert.match(taskLine, /bootstrap_read_input/);
 	const ocLine = brief.split("\n").find(l => l.startsWith("Required output contract:"))!;
 	assert.match(ocLine, /Truncated/);
 	assert.match(ocLine, /bootstrap_read_input/);
 
 	const peer = formatPeerDataSection({
-		config: { ...w1.config, instance_id: "a2-n2" },
+		config: {
+			...w1.config,
+			session_dir: join(f.root, "synthetic-graph"),
+			topology: "graph",
+			instance_id: "a3-n3",
+			inbound_edges: ["a2-n2"],
+			roster: [
+				{ instance_id: "a1-n1", node_id: "n1", persona_name: "implementer", sub_task: "1" },
+				{ instance_id: "a2-n2", node_id: "n2", persona_name: "implementer", inbound_edges: ["a1-n1"], sub_task: "2" },
+				{ instance_id: "a3-n3", node_id: "n3", persona_name: "implementer", inbound_edges: ["a2-n2"], sub_task: "3" },
+			],
+		},
 		upstreamIndex: {
 			version: 2,
 			run_id: run.task_id,
@@ -1283,4 +1299,136 @@ test("standalone plan and generate accept an existing ordinary regular-file ance
 	});
 	assert.equal(saved.isError, undefined, saved.content?.[0]?.text);
 	assert.equal(saved.details.status, "saved");
+});
+
+test("brief deduplicates identical goal, replaces roster with 1-line neighbor orientation in independent mode, and filters upstream-index to strict non-direct ancestors", async t => {
+	const f = serviceFixture(t);
+	const { formatAuthoritativeBrief, formatPeerDataSection } = await import("./contracts.ts");
+	const model = { provider: "provider", id: "model" };
+
+	// 1. Omitted goal or goal identical to task omits duplicate Goal: line; isolated root in independent mode omits roster and neighbor line.
+	const teamRun = await f.service.generate({
+		topology: "team",
+		task: "Audit auth module",
+		goal: "Audit auth module",
+		project_cwd: f.cwd,
+		agents: [
+			{ node_id: "audit-a", persona: "reviewer", sub_task: "Inspect auth handlers" },
+			{ node_id: "audit-b", persona: "implementer", sub_task: "Inspect auth tests" },
+		],
+	}, model);
+	const teamConfig = readJson<WorkerConfig>(join(teamRun.session_dir, "a1-audit-a.config.json"));
+	const teamInput = readJson<any>(join(teamRun.session_dir, "a1-audit-a.input.json"));
+	const teamBrief = formatAuthoritativeBrief(teamConfig, teamInput);
+	assert.match(teamBrief, /^Overall run task: Audit auth module$/m);
+	assert.doesNotMatch(teamBrief, /^Goal:/m);
+	assert.doesNotMatch(teamBrief, /Run roster/);
+	assert.doesNotMatch(teamBrief, /Upstream:|Downstream:/);
+	assert.doesNotMatch(teamBrief, /Inspect auth tests/);
+
+	// 2. Collaborative mode keeps bounded run roster.
+	const collabRun = await f.service.generate({
+		topology: "team",
+		task: "Audit auth module",
+		collaboration_mode: "collaborative",
+		project_cwd: f.cwd,
+		agents: [
+			{ node_id: "audit-a", persona: "reviewer", sub_task: "Inspect auth handlers" },
+			{ node_id: "audit-b", persona: "implementer", sub_task: "Inspect auth tests" },
+		],
+	}, model);
+	const collabBrief = formatAuthoritativeBrief(readJson<WorkerConfig>(join(collabRun.session_dir, "a1-audit-a.config.json")));
+	assert.match(collabBrief, /Run roster/);
+	assert.match(collabBrief, /a2-audit-b \(audit-b, persona implementer\): Inspect auth tests/);
+
+	// 3. Multi-branch DAG in independent mode emits 1-line neighbor orientation and strict non-direct ancestors in upstream-index.
+	const dagRun = await f.service.generate({
+		topology: "graph",
+		task: "Multi-branch build and merge",
+		project_cwd: f.cwd,
+		agents: [
+			{ node_id: "root-a", persona: "reviewer", sub_task: "Root A" },
+			{ node_id: "mid-a", persona: "implementer", depends_on: ["root-a"], sub_task: "Mid A" },
+			{ node_id: "side-b", persona: "reviewer", sub_task: "Side B" },
+			{ node_id: "join-ab", persona: "verifier", depends_on: ["mid-a", "side-b"], sub_task: "Join A and B" },
+		],
+	}, model);
+	const midBrief = formatAuthoritativeBrief(readJson<WorkerConfig>(join(dagRun.session_dir, "a2-mid-a.config.json")));
+	assert.doesNotMatch(midBrief, /Run roster/);
+	assert.match(midBrief, /^Upstream: root-a \| Downstream: join-ab$/m);
+	const rootBrief = formatAuthoritativeBrief(readJson<WorkerConfig>(join(dagRun.session_dir, "a1-root-a.config.json")));
+	assert.match(rootBrief, /^Downstream: mid-a$/m);
+	const joinConfig = readJson<WorkerConfig>(join(dagRun.session_dir, "a4-join-ab.config.json"));
+	const joinBrief = formatAuthoritativeBrief(joinConfig);
+	assert.match(joinBrief, /^Upstream: mid-a, side-b$/m);
+
+	const fakeSha = "f".repeat(64);
+	const peer = formatPeerDataSection({
+		config: joinConfig,
+		predecessorResults: [
+			{
+				instanceId: "a2-mid-a",
+				nodeId: "mid-a",
+				path: join(dagRun.session_dir, "a2-mid-a.result.json"),
+				result: {
+					agent_name: "implementer",
+					node_id: "mid-a",
+					status: "success",
+					summary: "Mid A built artifact",
+					detail: "Detailed mid-a notes",
+					outputs: { ok: true },
+					artifacts: [{
+						type: "file", path: "out/mid.txt", action: "created", description: "Mid output",
+						sha256: fakeSha, size_bytes: 42, producer_node_id: "mid-a", producer_attempt_id: "a2-mid-a.1", producer_instance_id: "a2-mid-a",
+					}],
+					verification: [{ check_id: "tests", result: "pass", attempt_id: "a2-mid-a.1", completed_at: new Date().toISOString(), scope_kind: "declared", applicability: "current" }],
+				},
+			},
+			{
+				instanceId: "a3-side-b",
+				nodeId: "side-b",
+				path: join(dagRun.session_dir, "a3-side-b.result.json"),
+				result: { agent_name: "reviewer", node_id: "side-b", status: "success", summary: "Side B ready", detail: "Side B ready" },
+			},
+		],
+		upstreamIndex: {
+			version: 2,
+			run_id: dagRun.task_id,
+			updated_at: new Date().toISOString(),
+			entries: [
+				{
+					node_id: "root-a", persona_name: "reviewer", attempt_id: "a1-root-a.1", instance_id: "a1-root-a",
+					status: "success", summary: "Root A findings", completed_at: new Date().toISOString(),
+					result_path: join(dagRun.session_dir, "a1-root-a.result.json"), result_hash: "1".repeat(64),
+				},
+				{
+					node_id: "mid-a", persona_name: "implementer", attempt_id: "a2-mid-a.1", instance_id: "a2-mid-a",
+					status: "success", summary: "Mid A built artifact", completed_at: new Date().toISOString(),
+					result_path: join(dagRun.session_dir, "a2-mid-a.result.json"), result_hash: "2".repeat(64),
+				},
+				{
+					node_id: "side-b", persona_name: "reviewer", attempt_id: "a3-side-b.1", instance_id: "a3-side-b",
+					status: "success", summary: "Side B ready", completed_at: new Date().toISOString(),
+					result_path: join(dagRun.session_dir, "a3-side-b.result.json"), result_hash: "3".repeat(64),
+				},
+				{
+					node_id: "unrelated-x", persona_name: "reviewer", attempt_id: "a9-unrelated-x.1", instance_id: "a9-unrelated-x",
+					status: "success", summary: "Unrelated branch secret", completed_at: new Date().toISOString(),
+					result_path: join(dagRun.session_dir, "a9-unrelated-x.result.json"), result_hash: "4".repeat(64),
+				},
+			],
+		},
+	});
+	// Upstream index contains only strict non-direct ancestor root-a (not direct predecessors mid-a/side-b, nor unrelated-x).
+	const [indexPart] = peer.split("Predecessor result (");
+	assert.match(indexPart, /root-a/);
+	assert.doesNotMatch(indexPart, /mid-a|side-b|unrelated-x/);
+	assert.doesNotMatch(peer, new RegExp(fakeSha));
+	assert.doesNotMatch(peer, /a1-root-a\.result\.json|a2-mid-a\.result\.json/);
+	assert.match(peer, /Predecessor result \(mid-a\): success — Mid A built artifact/);
+	assert.match(peer, /Detail: Detailed mid-a notes/);
+	assert.match(peer, /Artifacts: out\/mid\.txt \(created\) — Mid output/);
+	assert.match(peer, /Verification: tests:pass\/current/);
+	// When detail equals summary, Detail: is omitted for side-b.
+	assert.doesNotMatch(peer, /Detail: Side B ready/);
 });

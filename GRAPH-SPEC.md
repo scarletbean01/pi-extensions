@@ -62,6 +62,8 @@ Loop-body membership alone decides parking; there is no per-node `keep_alive`.
   "on_reject": "build-a", "max_revisions": 3, "on_exhausted": "needs_attention" }
 ```
 
+`field` (default `"verdict"`), `approve` (default `"approve"`), and `reject` (default `"changes_requested"`) are optional shorthand defaults; if `output_contract.properties[field]` is omitted, planning auto-merges `required_fields` and `properties[field] = { type: "string", enum: [approve, reject] }`. Both `agent` and `kind: "command"` nodes may declare `decision`; command decision nodes additionally accept optional `reject_exit_codes` (unique integers `1..255`), mapping exit `0` to `approve`, expected non-zero exits to `reject`, and spawn/timeout/signal/unexpected-exit/contradictory-stdout failures to `failure` (no verdict, no revision spent).
+
 Run-level: `max_total_attempts` bounds the attempts of all nodes together, so a runaway loop is bounded even with many loops. When omitted it is resolved as described in "Limits and configuration" below. Attempt limits are a property of the plan, not of a persona: personas do not carry them.
 
 Run-level `cleanup`: `on_success` (default for `graph`) or `manual`. See "Finalization and cleanup" in section 6.
@@ -71,7 +73,7 @@ Validation (all at plan time, so a dry run reports them):
 1. Node IDs exist, are unique, no self-dependency, at most 32 nodes.
 2. The graph formed by `depends_on` is acyclic. The feedback edge (`on_reject`) is not part of it.
 3. `on_reject` names a strict ancestor of the decision node. A decision node may have no successors (it is then a sink): see the two-node loop below.
-4. The decision node's `output_contract` declares `outputs.<field>` as an enum containing exactly the `approve` and `reject` values.
+4. The decision node's resolved `output_contract` declares `outputs.<field>` as an enum containing the `approve` and `reject` values (either explicit and compatible or auto-merged). `reject_exit_codes` is rejected on `agent` nodes.
 5. Loop bodies are disjoint. A node that is in a body cannot be the target of another loop.
 6. `max_revisions` is between 1 and 10. `on_exhausted` is `needs_attention` (default) or `failed`.
 7. The resolved `max_revisions` and `max_total_attempts` do not exceed the configured ceilings (see "Limits and configuration").
@@ -204,7 +206,7 @@ Automatic cleanup
 - Action: identical to `bootstrap_cleanup` with no selectors. All owned tabs and agents are closed and the run becomes `cleaned`. Session files and reports are retained (automatic cleanup never uses `delete_session_files`), so `bootstrap_report` still works afterwards. The manifest records `cleanup_trigger: "auto"` and the time.
 - Not triggered by any other outcome. A `failed`, `blocked`, `partial`, `cancelled`, `skipped` or `needs_attention` run keeps its tabs for inspection and recovery, and is cleaned up manually.
 - Evaluated by a watcher in the dispatcher (the same poller as the widget, which runs even when no widget is shown) and lazily by every `bootstrap_status` and `/boot <task_id>` read, so a missed trigger is caught. It runs under the run lock and is idempotent: with several evaluators, exactly one performs the cleanup.
-- Visible to the orchestrator: the model-facing text of `bootstrap_status` says the run succeeded and was cleaned up automatically and points to `bootstrap_report`. The watcher also sends a follow-up message (as `subagent-widget.ts` does for `subagent-result`), because tool `details` only feed the UI.
+- Visible to the orchestrator: the model-facing text of `bootstrap_status` says the run succeeded and was cleaned up automatically and points to `bootstrap_report` (or appends the digest directly when `auto_report` runs on a blocking `bootstrap_status(wait_ms > 0)` call, which also waits out `cleanup_settle_ms` bounded by `wait_ms`). The watcher also sends a `bootstrap-cleanup` follow-up message (as `subagent-widget.ts` does for `subagent-result`), because tool `details` only feed the UI; once `bootstrap_status` or `bootstrap_report` has observed a terminal status for that run in the current dispatcher session, `triggerTurn: true` is suppressed on that follow-up while remaining active for unobserved runs.
 - Failure: cleanup errors are retained with recovery data, status shows them, and `bootstrap_cleanup` retries.
 - Limitation: if the dispatcher session ends before the run succeeds, nothing is watching. The next `bootstrap_status` or `/boot` read, or `/bootgraph <task_id>` re-arming the watcher, completes the cleanup.
 
@@ -273,7 +275,7 @@ Reuse and structure
 ## 10. Compatibility
 
 - `chain` and `team` requests, manifests, configs, results and fingerprints are unchanged. Existing chain tests must pass untouched.
-- Graph runs, and chains with a `decision`, use new manifest and config versions. Runs containing any `kind: "command"` node use record version `7` (`COMMAND_VERSION`); manifests without command nodes keep versions `1`–`6`. A previous release rejects newer versions rather than misreading them. Do not mix releases within a run.
+- Graph runs, and chains with a `decision`, use new manifest and config versions. Runs containing any `kind: "command"` node use record version `7` (`COMMAND_VERSION`), decision runs with active `.pi/bootstrap.json` `"lanes"` use version `8` (`LANE_VERSION`), and runs launched with `.pi/constraints.json` use version `9` (`CONSTRAINTS_VERSION`); manifests without those features keep versions `1`–`6`. A previous release rejects newer versions rather than misreading them. Do not mix releases within a run.
 - A chain stays a first-class topology. It is equivalent to a graph whose nodes each have one `depends_on`.
 - Automatic cleanup is the default only for `graph`. `chain` and `team` keep manual cleanup unless `cleanup: "on_success"` is requested. `cleanup` is an additive optional field, so omitting it preserves legacy fingerprints.
 

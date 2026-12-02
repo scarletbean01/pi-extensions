@@ -612,25 +612,23 @@ test("real Pi parked loop worker receives unparked tools, skills, and explicit r
 	assert.equal(claim.destination.attempt_id, "a1-n1.2");
 	assert.equal(claim.handoff_id, run.offer.handoff_id);
 
-	// Initial attempt-2 request (turn 2, with no post-bootstrap_complete request on attempt 1) must carry restored tools, skills, schema, identity, findings, and an unambiguous revision directive.
+	// Initial attempt-2 request (turn 2, with no post-bootstrap_complete request on attempt 1) must keep byte-identical systemPrompt with restored tools/skills, and deliver identity, findings, and revision directive in the injected message.
 	assert.equal(run.captured.length, 3, `Expected 1 attempt-1 turn + 1 attempt-2 turn + 1 bounded continuation turn, got ${run.captured.length}`);
+	const attempt1SystemPrompt = messageText((run.captured[0]!.body.messages ?? []).find(m => ["system", "developer"].includes(m.role))?.content);
 	const attempt2Req = run.captured[1]!.body;
 	const toolDefs = attempt2Req.tools ?? [];
 	const completeTool = toolDefs.find(tool => tool.function?.name === "bootstrap_complete");
 	assert.ok(completeTool, "bootstrap_complete tool schema must reach provider on attempt 2");
-	assert.deepEqual(completeTool.function?.parameters?.required, ["status", "summary", "detail"]);
+	assert.deepEqual(completeTool.function?.parameters?.required, ["status", "summary"]);
 	assert.ok(toolDefs.some(tool => tool.function?.name === "read"), "core tools must be restored in attempt-2 tool inventory");
 
 	const messages = attempt2Req.messages ?? [];
 	const systemPrompt = messageText(messages.find(m => ["system", "developer"].includes(m.role))?.content);
-	assert.match(systemPrompt, /Attempt: a1-n1\.2\./);
+	assert.equal(systemPrompt, attempt1SystemPrompt, "Attempt-2 wire systemPrompt must be byte-for-byte identical to attempt 1");
 	assert.doesNotMatch(systemPrompt, /<tools>\s*\(none\)/, "Attempt-2 system prompt must not advertise <tools>(none) after unparking");
 	assert.match(systemPrompt, /- read:/, "Attempt-2 system prompt must include restored tool descriptions");
 	assert.match(systemPrompt, /<name>rev-skill<\/name>/, "Attempt-2 system prompt must preserve allowed skills after unparking");
-	assert.match(systemPrompt, /Revision directive:.*a1-n1\.2/i);
-	assert.match(systemPrompt, /superseded history|do NOT complete attempt a1-n1\.2/i);
-	assert.match(systemPrompt, /missing edge-case test for empty input/);
-	assert.match(systemPrompt, /Finding 1: Add a test covering empty input/);
+	assert.doesNotMatch(systemPrompt, /Attempt:|Revision directive:|missing edge-case test for empty input/);
 	assert.match(systemPrompt, /bootstrap_read_input/);
 
 	// Attempt-1 tool result in conversation history must not tell a parked loop worker it is permanently done.
@@ -639,11 +637,14 @@ test("real Pi parked loop worker receives unparked tools, skills, and explicit r
 	assert.doesNotMatch(messageText(attempt1ToolResult.content), /you are done and need not wait/i);
 	assert.match(messageText(attempt1ToolResult.content), /a1-n1\.1.*parked/i);
 
-	// The last message on the revision turn must be an explicit revision directive referencing attempt 2 and the review findings.
+	// The last message on the revision turn must carry attempt-2 identity, revision directive, and the review findings once.
 	const lastMsg = messageText(messages[messages.length - 1]?.content);
 	assert.match(lastMsg, /NEW REVISION ASSIGNMENT.*a1-n1\.2/);
+	assert.match(lastMsg, /Attempt: a1-n1\.2\./);
+	assert.match(lastMsg, /do NOT complete a1-n1\.2/i);
 	assert.match(lastMsg, /a1-n1\.1/);
 	assert.match(lastMsg, /missing edge-case test for empty input/);
+	assert.match(lastMsg, /Finding 1: Add a test covering empty input/);
 	assert.match(lastMsg, /bootstrap_complete/);
 
 	// Bounded continuation (turn 3) must ask once for attempt 2 completion without replaying or resetting the claim.
@@ -1462,6 +1463,8 @@ test("real Pi worker records pane_id when running in Herdr and omits it otherwis
 			capturedBodies.push(body);
 			const callNum = capturedBodies.length;
 			const lastText = messageText(body.messages?.at(-1)?.content);
+			const hasHandoffWake = body.messages?.some((m: { role: string; content: unknown }) =>
+				m.role !== "system" && m.role !== "developer" && messageText(m.content).includes("bootstrap-handoff:"));
 			const chunk = (delta: object, finish: string | null) =>
 				`data: ${JSON.stringify({ id: `chatcmpl-wake-${callNum}`, object: "chat.completion.chunk", created: 0, model: "model", choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`;
 			res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
@@ -1477,7 +1480,7 @@ test("real Pi worker records pane_id when running in Herdr and omits it otherwis
 					}],
 				}, null));
 				res.write(chunk({}, "tool_calls"));
-			} else if (lastText.includes("bootstrap-handoff:")) {
+			} else if (hasHandoffWake) {
 				res.write(chunk({
 					role: "assistant",
 					tool_calls: [{

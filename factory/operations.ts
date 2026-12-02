@@ -209,7 +209,7 @@ function requireAuthority(authority: unknown): AuthorityRecord {
 	return record;
 }
 
-type List = { action: "list"; all?: boolean; include_damaged?: boolean };
+type List = { action: "list"; all?: boolean; include_damaged?: boolean; busy_timeout_ms?: number };
 type Identities = { action: "identities" };
 type Inspect = { action: "inspect"; factory_id: string; version?: string };
 type PublicationTarget = { action: "publication_target"; factory_id: string };
@@ -508,7 +508,8 @@ export type FactoryNodePolicySummary =
 		thinking: string;
 		tools: { mode: "declared"; names: string[] } | { mode: "inherit"; note: string };
 		skills: { mode: "declared"; names: string[] } | { mode: "inherit"; note: string };
-		extensions: { mode: "inherit_with_additions"; declared: string[]; paths: string[]; note: string };
+		extensions: { mode: "isolated" | "inherit" | "inherit_with_additions"; declared: string[]; paths: string[]; note: string };
+		mcp?: { mode: "disabled" | "inherit"; note: string };
 		/** Present only for a node the definition opted in to ask a human for direction. */
 		intervention?: InterventionPolicy;
 	}
@@ -1049,6 +1050,11 @@ export function summarizeNodePolicies(definition: Definition): Record<string, Fa
 			continue;
 		}
 		const agentEntry = agent as Exclude<(typeof definition.agents)[number], { kind: "command" }>;
+		const extMode = agentEntry.extensions?.mode ?? "inherit_with_additions";
+		const extNote = extMode === "isolated"
+			? "Isolated (--no-extensions); loads only Coms, worker, and declared additions; extension contents are not snapshotted"
+			: "Inherits live Pi extensions plus declared additions; extension contents are not snapshotted";
+		const mcpPolicy = (agentEntry as { mcp?: { mode: "disabled" | "inherit" } }).mcp;
 		out[agentEntry.node.node_id] = {
 			node_id: agentEntry.node.node_id,
 			persona_name: agentEntry.persona_name,
@@ -1061,11 +1067,16 @@ export function summarizeNodePolicies(definition: Definition): Record<string, Fa
 				? { mode: "declared", names: [...agentEntry.skills.names] }
 				: { mode: "inherit", note: "Inherits live Pi runtime skill availability at launch" },
 			extensions: {
-				mode: "inherit_with_additions",
+				mode: extMode,
 				declared: [...(agentEntry.extensions?.declared ?? [])],
 				paths: [...(agentEntry.extensions?.paths ?? [])],
-				note: "Inherits live Pi extensions plus declared additions; extension contents are not snapshotted",
+				note: extNote,
 			},
+			...(mcpPolicy ? {
+				mcp: mcpPolicy.mode === "disabled"
+					? { mode: "disabled" as const, note: "MCP disabled (--no-mcp)" }
+					: { mode: "inherit" as const, note: "Inherits live Pi MCP servers at launch" },
+			} : {}),
 			...(agentEntry.node.intervention ? { intervention: agentEntry.node.intervention } : {}),
 		};
 	}
@@ -7308,6 +7319,9 @@ export function factoryOperations(
 			if (request.include_damaged !== undefined && typeof request.include_damaged !== "boolean") {
 				throw new Error('Factory list "include_damaged" must be a boolean');
 			}
+			if (request.busy_timeout_ms !== undefined && (!Number.isInteger(request.busy_timeout_ms) || request.busy_timeout_ms < 0 || request.busy_timeout_ms > 5000)) {
+				throw new Error('Factory list "busy_timeout_ms" must be an integer between 0 and 5000');
+			}
 		}
 		if (request.action === "verify_manager") requireAuthority(request.authority);
 		assertNoSymlinkComponents(path);
@@ -7321,7 +7335,8 @@ export function factoryOperations(
 		if (hasCoord) assertPassiveDatabase(coordPath);
 		const db = openPassiveDatabase(path);
 		try {
-			db.exec("PRAGMA busy_timeout = 5000");
+			const busyTimeoutMs = request.action === "list" && request.busy_timeout_ms !== undefined ? request.busy_timeout_ms : 5000;
+			db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs}`);
 			if (hasCoord) db.prepare("ATTACH DATABASE ? AS coord").run(coordPath);
 			db.exec("PRAGMA query_only = ON; BEGIN");
 			const version = schemaVersion(db);
@@ -7789,5 +7804,22 @@ export function factoryOperations(
 		} catch (error) { throw readFailure(error); }
 		finally { db.close(); }
 	}
-	return operate;
+	return Object.assign(operate, {
+		/** Read-only discovery for dispatcher tool activation; proposal admission still revalidates all evidence. */
+		canProposeConstraint(factoryId: string, runId: string): boolean {
+			let db: DatabaseSync | undefined;
+			try {
+				if (!databaseExists(path)) return false;
+				db = openPassiveDatabase(path);
+				db.exec("PRAGMA query_only = ON; BEGIN");
+				if (selectDeletion(db, factoryId, schemaVersion(db))) return false;
+				const rows = db.prepare("SELECT * FROM factory_attempts WHERE factory_id = ? AND task_id = ? AND release_authorized = 1").all(factoryId, runId) as unknown as StoredAttempt[];
+				if (rows.length !== 1) return false;
+				const attempt = validateAttemptRow(rows[0]!);
+				verifyConstraintProposalEligibility(db, factoryId, runId, attempt.attempt_id, `attempt:${attempt.attempt_id}`);
+				return true;
+			} catch { return false; }
+			finally { db?.close(); }
+		},
+	});
 }

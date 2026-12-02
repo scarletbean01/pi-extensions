@@ -117,13 +117,14 @@ test("a launcher killed between reservation and release is reconciled by the ret
 	for (let waited = 0; !existsSync(logged); waited += 20) { assert.ok(waited < 10_000, "launcher never reached tab creation"); await new Promise(resolve => setTimeout(resolve, 20)); }
 	victim.kill("SIGKILL");
 	await new Promise(resolve => victim.once("close", resolve));
+	const tabsBeforeRetry = readFileSync(logged, "utf8").trim().split("\n").length;
 	const retry = await run([input({})], launcher);
 	assert.equal(retry.code, 0, retry.stderr);
 	const outcome = JSON.parse(retry.stdout);
 	assert.equal(outcome.error, undefined);
 	assert.equal(outcome.status, "error");
 	assert.equal(outcome.phase, "interrupted");
-	assert.equal(readFileSync(logged, "utf8").trim().split("\n").length, 1, "the retry did not launch again");
+	assert.equal(readFileSync(logged, "utf8").trim().split("\n").length, tabsBeforeRetry, "the retry did not launch again");
 	// The reconciliation told any waiting children to stop.
 	const [taskId] = readdirSync(join(p.cwd, ".pi", "agent-sessions"));
 	assert.equal(existsSync(join(p.cwd, ".pi", "agent-sessions", taskId, "abort.json")), true);

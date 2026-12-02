@@ -49,14 +49,16 @@ test("a queued handoff the worker rejects is never shown as accepted or running,
 test("acceptance is recorded and shown independently of execution, with the evidence", async t => {
 	const f = await launched(t);
 	await f.first.complete({ status: "success", summary: "Built", detail: "" });
-	assert.match((await f.second.beforeStart(f.notification())).systemPrompt, /Accepted handoff: h-/);
+	assert.match((await f.second.beforeStart(f.notification())).message?.content ?? "", /Accepted handoff: h-/);
 	const second = f.status().agents[1];
 	assert.equal(second.handoff?.state, "accepted");
 	assert.match(second.handoff!.input_digest!, /^[0-9a-f]{64}$/);
 	assert.deepEqual(second.handoff!.problems, []);
 	assert.ok(second.handoff!.accepted_at);
+	assert.match(second.handoff!.handoff_id!, /^h-[0-9a-f]{32}$/);
 	assert.equal(f.status().agents[0].handoff_out?.state, "accepted", "the source can prove its successor accepted the exact saved input");
-	assert.match(formatAgentStates(f.status().agents), /\[handoff in h-[0-9a-f]{32} accepted\]/);
+	assert.match(formatAgentStates(f.status().agents), /\[handoff in accepted\]/);
+	assert.doesNotMatch(formatAgentStates(f.status().agents), /h-[0-9a-f]{32}/);
 	await f.second.complete({ status: "success", summary: "Done", detail: "" });
 	assert.equal(f.status().agents[1].execution, "succeeded");
 	assert.equal(f.status().agents[1].handoff?.state, "accepted", "completing does not change what was accepted");
@@ -138,7 +140,7 @@ test("a run launched before durable handoffs (configurations without the protoco
 	await first.complete({ status: "success", summary: "Built", detail: "" });
 	assert.doesNotMatch(first.sent[0].params.prompt, /handoff-id:/);
 	const admitted = await second.beforeStart({ systemPrompt: "BASE", messageType: "custom", message: { customType: "coms-inbound", details: { sender_session: "session-a1-n1" }, content: first.sent[0].params.prompt } });
-	assert.match(admitted.systemPrompt, /Predecessor result/);
+	assert.match(admitted.message?.content ?? "", /Predecessor result/);
 	const view = f.service.status(run.task_id).agents[1].handoff!;
 	assert.deepEqual([view.state, view.legacy, view.handoff_id], ["accepted", true, undefined]);
 });

@@ -769,6 +769,91 @@ export function closedLaneBlockedDetails(nodeId: string, assessment: RiskLaneAss
 	return { reason, causes: [{ node_id: nodeId, state: "blocked", reason }] };
 }
 
+export type DecisionApprovalLaneGate =
+	| { outcome: "proceed"; assessment?: RiskLaneAssessment }
+	| { outcome: "blocked"; assessment: RiskLaneAssessment; blocked: { reason: string; causes: CauseRef[] } }
+	| { outcome: "needs_human"; assessment: RiskLaneAssessment; message: string }
+	| { outcome: "check_blockers"; assessment: RiskLaneAssessment; blockers: string[]; message: string };
+
+/** Shared risk-lane approval gate enforced identically by agent workers and command decision nodes. */
+export function evaluateDecisionApprovalRiskLane(params: {
+	sessionDir: string;
+	runId: string;
+	projectCwd: string;
+	lanes: LaneConfig | undefined;
+	reviewPlan?: ReviewPlan;
+	loopMembers: ReadonlyArray<string>;
+	reviewerInstance: string;
+	nodeId: string;
+	instanceId: string;
+	attempt: number;
+	factoryManaged?: unknown;
+	intervention?: InterventionPolicy;
+	decisionApprovedByHuman: boolean;
+	requiredChecks?: string[];
+	outputContract?: { required_checks?: string[] };
+	upstreamContracts?: Record<string, { required_checks?: string[]; output_contract?: { required_checks?: string[] } }>;
+	durable?: boolean;
+}): DecisionApprovalLaneGate {
+	if (!params.lanes) return { outcome: "proceed" };
+	const assessment = assessRiskLane({
+		sessionDir: params.sessionDir,
+		runId: params.runId,
+		projectCwd: params.projectCwd,
+		lanes: params.lanes,
+		reviewerInstance: params.reviewerInstance,
+		reviewerNodeId: params.nodeId,
+		attempt: params.attempt,
+		liveIfNoAfterSnapshot: true,
+	});
+	if (assessment.lane === "closed" && !isDecisionInterventionEnabled({ factory_managed: params.factoryManaged, intervention: params.intervention })) {
+		try {
+			captureLaneSnapshot({
+				sessionDir: params.sessionDir,
+				kind: "after",
+				runId: params.runId,
+				reviewer: params.reviewerInstance,
+				nodeId: params.nodeId,
+				attempt: params.attempt,
+				projectCwd: params.projectCwd,
+				durable: Boolean(params.durable),
+			});
+		} catch { /* best effort before settling blocked */ }
+		const blocked = closedLaneBlockedDetails(params.nodeId, assessment);
+		return { outcome: "blocked", assessment, blocked };
+	}
+	if (assessment.lane === "closed" && !params.decisionApprovedByHuman) {
+		const pathsText = assessment.deciding_paths.length > 0 ? assessment.deciding_paths.join(", ") : (assessment.reason ?? "unknown scope");
+		return {
+			outcome: "needs_human",
+			assessment,
+			message: `Cannot approve in closed risk lane (${pathsText}): a recorded human approval choice is required for this attempt via bootstrap_request_direction.`,
+		};
+	}
+	if (assessment.lane === "wide" || assessment.lane === "closed") {
+		const loopChecks = verifyLoopRequiredChecks({
+			sessionDir: params.sessionDir,
+			projectCwd: params.projectCwd,
+			taskId: params.runId,
+			loopMembers: params.loopMembers,
+			reviewPlan: params.reviewPlan,
+			attempt: params.attempt,
+			selfInstanceId: params.instanceId,
+			selfContract: { required_checks: params.requiredChecks, output_contract: params.outputContract },
+			upstreamContracts: params.upstreamContracts,
+		});
+		if (loopChecks.blockers.length > 0) {
+			return {
+				outcome: "check_blockers",
+				assessment,
+				blockers: loopChecks.blockers,
+				message: `Cannot approve in ${assessment.lane} risk lane without passing and current required checks across the loop body: ${loopChecks.blockers.join("; ")}`,
+			};
+		}
+	}
+	return { outcome: "proceed", assessment };
+}
+
 /** Single-line human-readable summary of a risk-lane assessment for status, request, and report views. */
 export function formatRiskLaneSummary(riskLane: RiskLaneAssessment): string {
 	if (riskLane.deciding_paths.length > 0) {
