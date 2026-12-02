@@ -144,6 +144,35 @@ function sanitizeStructuredValue(value: unknown, depth = 0): unknown {
 	return value;
 }
 
+function validatePayloadDepthAndDropProto(value: unknown, depth = 0): unknown {
+	if (depth > MAX_STRUCTURED_DEPTH) {
+		throw new Error(`Structured envelope exceeds maximum depth (${MAX_STRUCTURED_DEPTH})`);
+	}
+	if (Array.isArray(value)) {
+		return value.map(item => validatePayloadDepthAndDropProto(item, depth + 1));
+	}
+	if (isRecord(value)) {
+		const out: Record<string, unknown> = {};
+		for (const key of Object.keys(value)) {
+			if (key === "__proto__") continue;
+			out[key] = validatePayloadDepthAndDropProto(value[key], depth + 1);
+		}
+		return out;
+	}
+	return value;
+}
+
+function assertStructuredPayloadWithinSizeLimit(outputs: Record<string, unknown> | undefined, artifacts: ArtifactMetadata[] | undefined): void {
+	if (outputs === undefined && artifacts === undefined) return;
+	const serializedBytes = Buffer.byteLength(JSON.stringify({
+		...(outputs !== undefined ? { outputs } : {}),
+		...(artifacts !== undefined ? { artifacts } : {}),
+	}), "utf8");
+	if (serializedBytes > MAX_STDOUT_CAPTURE_BYTES) {
+		throw new Error(`Structured payload exceeds maximum serialized size (${MAX_STDOUT_CAPTURE_BYTES} bytes)`);
+	}
+}
+
 function sanitizeEnvelopeStringList(items: unknown[] | undefined): string[] | undefined {
 	if (!items) return undefined;
 	const out: string[] = [];
@@ -168,20 +197,6 @@ function sanitizeEnvelopeMetadata(parsed: ParsedStdoutPayload): {
 	const next_steps = sanitizeEnvelopeStringList(parsed.next_steps);
 	const metrics = parsed.metrics !== undefined ? (sanitizeStructuredValue(parsed.metrics) as Record<string, number>) : undefined;
 	return { metrics, warnings, next_steps };
-}
-
-function withBoundedVerdict(outputs: Record<string, unknown> | undefined, field: string, verdict: string): Record<string, unknown> {
-	const base = outputs ? { ...outputs } : {};
-	if (!Object.hasOwn(base, field) && Object.keys(base).length >= MAX_ENVELOPE_ITEMS) {
-		const trimmed: Record<string, unknown> = {};
-		for (const key of Object.keys(base).slice(0, MAX_ENVELOPE_ITEMS - 1)) {
-			trimmed[key] = base[key];
-		}
-		trimmed[field] = verdict;
-		return trimmed;
-	}
-	base[field] = verdict;
-	return base;
 }
 
 function discoverDeclaredArtifacts(
@@ -257,15 +272,16 @@ function parseCommandResultFromStdout(
 	decisionLoop?: ReviewLoop,
 ): BootstrapResult {
 	const parsed = parseStdoutJsonPayload(stdout);
-	let summary = parsed.summary ?? `Command ${config.command} exited with code 0`;
+	const defaultSummary = `Command ${config.command} exited with code 0`;
+	let summary = parsed.summary !== undefined ? (clipExcerpt(parsed.summary) ?? defaultSummary) : defaultSummary;
 	let detail = parsed.detail !== undefined
-		? sanitizeExcerptControlChars(parsed.detail)
+		? sanitizeAndClipString(parsed.detail)
 		: (evidence.stdout_excerpt ?? clipExcerpt(stdout) ?? `Command ${config.command} succeeded with no output.`);
 	let outputs = parsed.outputs !== undefined
-		? (sanitizeStructuredValue(parsed.outputs) as Record<string, unknown>)
+		? (validatePayloadDepthAndDropProto(parsed.outputs) as Record<string, unknown>)
 		: undefined;
 	let artifacts = parsed.artifacts !== undefined
-		? (sanitizeStructuredValue(parsed.artifacts) as ArtifactMetadata[])
+		? (validatePayloadDepthAndDropProto(parsed.artifacts) as ArtifactMetadata[])
 		: undefined;
 	const { metrics, warnings, next_steps } = sanitizeEnvelopeMetadata(parsed);
 	const declaredStatus = parsed.declaredStatus;
@@ -279,6 +295,7 @@ function parseCommandResultFromStdout(
 		attempt_id: config.attempt_id ?? config.instance_id,
 		instance_id: config.instance_id,
 	});
+	assertStructuredPayloadWithinSizeLimit(outputs, enrichedArtifacts);
 
 	let status: BootstrapResult["status"] = declaredStatus && declaredStatus !== "success" ? "failure" : "success";
 	if (status !== "success") {
@@ -291,7 +308,8 @@ function parseCommandResultFromStdout(
 			detail = `${summary}\n${detail}`;
 			if (outputs) delete outputs[decisionLoop.field];
 		} else {
-			outputs = withBoundedVerdict(outputs, decisionLoop.field, decisionLoop.approve);
+			outputs = { ...(outputs ?? {}), [decisionLoop.field]: decisionLoop.approve };
+			assertStructuredPayloadWithinSizeLimit(outputs, enrichedArtifacts);
 		}
 	}
 
@@ -385,18 +403,19 @@ function buildNonZeroDecisionResult(
 		};
 	}
 
-	const sanitizedOutputs = parsed.outputs !== undefined
-		? (sanitizeStructuredValue(parsed.outputs) as Record<string, unknown>)
+	const validatedOutputs = parsed.outputs !== undefined
+		? (validatePayloadDepthAndDropProto(parsed.outputs) as Record<string, unknown>)
 		: undefined;
-	const outputs = withBoundedVerdict(sanitizedOutputs, decisionLoop.field, decisionLoop.reject);
+	const outputs: Record<string, unknown> = { ...(validatedOutputs ?? {}), [decisionLoop.field]: decisionLoop.reject };
 	const artifacts = parsed.artifacts !== undefined
-		? (sanitizeStructuredValue(parsed.artifacts) as ArtifactMetadata[])
+		? (validatePayloadDepthAndDropProto(parsed.artifacts) as ArtifactMetadata[])
 		: discoverDeclaredArtifacts(config.output_contract, config.project_cwd, config.session_dir);
 	const enrichedArtifacts = enrichArtifactsWithProvenance(artifacts, config.project_cwd, config.session_dir, {
 		node_id: config.node_id,
 		attempt_id: config.attempt_id ?? config.instance_id,
 		instance_id: config.instance_id,
 	});
+	assertStructuredPayloadWithinSizeLimit(outputs, enrichedArtifacts);
 	const defaultSummary = `Command ${config.command} exited with code ${exitCode} (rejected: ${decisionLoop.reject})`;
 	const summary = parsed.summary !== undefined
 		? (clipExcerpt(parsed.summary) ?? defaultSummary)

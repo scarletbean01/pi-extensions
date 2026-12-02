@@ -5207,29 +5207,31 @@ test("command decision node bounds oversized/deeply-nested/non-string stdout env
 	assert.equal(bigResult.result.warnings?.[0], '{"msg":"obj-warn"}');
 	assert.equal(bigResult.result.next_steps?.[0], '{"step":1}');
 
-	// 3. Over-deep outputs and artifacts fail closed as status: "failure" without verdict on both exit 0 and exit 1; massive outputs key counts are bounded <= 64.
+	// 3. Over-deep (600 & 20,000 levels) outputs and artifacts fail closed as status: "failure" without verdict on both exit 0 and exit 1, and serialized outputs/artifacts oversize (> 512 KiB) fails closed too.
 	for (const code of [0, 1]) {
-		const deepOutputsScript = `
-			let v = 1;
-			for (let i = 0; i < 600; i++) v = { n: v };
-			process.stdout.write(JSON.stringify({ outputs: { nested: v } }));
-			process.exit(${code});
-		`;
-		const fDeepOut = await runFixture(t, {
-			topology: "graph",
-			task: `Deep outputs exit ${code}`,
-			agents: [
-				{ node_id: "build", persona: "first", sub_task: "Build" },
-				{ kind: "command", node_id: "gate", depends_on: ["build"], command: process.execPath, args: ["-e", deepOutputsScript], decision: { on_reject: "build", max_revisions: 2 } },
-			],
-		});
-		const bDeepOut = fDeepOut.nodes.get("build")! as ReturnType<typeof workerFromConfig>;
-		const gDeepOut = fDeepOut.nodes.get("gate")!;
-		await bDeepOut.complete({ status: "success", summary: "Draft", detail: "v1" });
-		await gDeepOut.deliverNotification(bDeepOut);
-		const outRes = readJson<any>(resultPath(fDeepOut.run.session_dir, `${gDeepOut.config.instance_id}.1`));
-		assert.equal(outRes.result.status, "failure", `exit ${code} over-deep outputs must fail closed`);
-		assert.equal(outRes.result.outputs?.verdict, undefined, `exit ${code} over-deep outputs must yield no verdict`);
+		for (const depth of [600, 20000]) {
+			const deepOutputsScript = `
+				let v = 1;
+				for (let i = 0; i < ${depth}; i++) v = { n: v };
+				process.stdout.write(JSON.stringify({ outputs: { nested: v } }));
+				process.exit(${code});
+			`;
+			const fDeepOut = await runFixture(t, {
+				topology: "graph",
+				task: `Deep (${depth}) outputs exit ${code}`,
+				agents: [
+					{ node_id: "build", persona: "first", sub_task: "Build" },
+					{ kind: "command", node_id: "gate", depends_on: ["build"], command: process.execPath, args: ["-e", deepOutputsScript], decision: { on_reject: "build", max_revisions: 2 } },
+				],
+			});
+			const bDeepOut = fDeepOut.nodes.get("build")! as ReturnType<typeof workerFromConfig>;
+			const gDeepOut = fDeepOut.nodes.get("gate")!;
+			await bDeepOut.complete({ status: "success", summary: "Draft", detail: "v1" });
+			await gDeepOut.deliverNotification(bDeepOut);
+			const outRes = readJson<any>(resultPath(fDeepOut.run.session_dir, `${gDeepOut.config.instance_id}.1`));
+			assert.equal(outRes.result.status, "failure", `exit ${code} depth-${depth} outputs must fail closed`);
+			assert.equal(outRes.result.outputs?.verdict, undefined, `exit ${code} depth-${depth} outputs must yield no verdict`);
+		}
 
 		const deepArtifactsScript = `
 			let v = 1;
@@ -5253,27 +5255,108 @@ test("command decision node bounds oversized/deeply-nested/non-string stdout env
 		assert.equal(artRes.result.status, "failure", `exit ${code} over-deep artifacts must fail closed`);
 		assert.equal(artRes.result.outputs?.verdict, undefined, `exit ${code} over-deep artifacts must yield no verdict`);
 
-		const manyOutputsScript = `
-			const outputs = Object.fromEntries(Array.from({ length: 5000 }, (_, i) => ["k" + i, i]));
-			process.stdout.write(JSON.stringify({ outputs }));
+		// Total serialized payload exceeding 512 KiB after provenance enrichment fails closed with no verdict (216 KiB stdout -> >512 KiB enriched).
+		const oversizeScript = `
+			const artifacts = Array.from({ length: 8000 }, () => ({ type: "file", path: "a" }));
+			process.stdout.write(JSON.stringify({ status: "success", summary: "Huge artifacts", outputs: { ok: true }, artifacts }));
 			process.exit(${code});
 		`;
-		const fManyOut = await runFixture(t, {
+		const fOver = await runFixture(t, {
 			topology: "graph",
-			task: `Many outputs exit ${code}`,
+			task: `Oversize payload exit ${code}`,
 			agents: [
 				{ node_id: "build", persona: "first", sub_task: "Build" },
-				{ kind: "command", node_id: "gate", depends_on: ["build"], command: process.execPath, args: ["-e", manyOutputsScript], decision: { on_reject: "build", max_revisions: 2 } },
+				{ kind: "command", node_id: "gate", depends_on: ["build"], command: process.execPath, args: ["-e", oversizeScript], decision: { on_reject: "build", max_revisions: 2 } },
 			],
 		});
-		const bManyOut = fManyOut.nodes.get("build")! as ReturnType<typeof workerFromConfig>;
-		const gManyOut = fManyOut.nodes.get("gate")!;
-		await bManyOut.complete({ status: "success", summary: "Draft", detail: "v1" });
-		await gManyOut.deliverNotification(bManyOut);
-		const manyRes = readJson<any>(resultPath(fManyOut.run.session_dir, `${gManyOut.config.instance_id}.1`));
-		assert.equal(manyRes.result.status, "success");
-		assert.equal(manyRes.result.outputs?.verdict, code === 0 ? "approve" : "changes_requested");
-		assert.ok(Object.keys(manyRes.result.outputs ?? {}).length <= 64, `exit ${code} outputs key count must be <= 64, got ${Object.keys(manyRes.result.outputs ?? {}).length}`);
+		const bOver = fOver.nodes.get("build")! as ReturnType<typeof workerFromConfig>;
+		const gOver = fOver.nodes.get("gate")!;
+		await bOver.complete({ status: "success", summary: "Draft", detail: "v1" });
+		await gOver.deliverNotification(bOver);
+		const overRes = readJson<any>(resultPath(fOver.run.session_dir, `${gOver.config.instance_id}.1`));
+		assert.equal(overRes.result.status, "failure", `exit ${code} oversize serialized payload must fail closed`);
+		assert.equal(overRes.result.outputs?.verdict, undefined, `exit ${code} oversize serialized payload must yield no verdict`);
+	}
+
+	// 4. Fidelity within limits (plain command node AND decision node exit 0 / exit 1):
+	//    long strings (3000 chars), 100-item arrays, ZWJ emoji ("\u{1F468}\u200D\u{1F469}"), depth <= 32, 5000 keys,
+	//    and output_contract required_fields beyond key 64 & required_artifact_paths pass through unmodified.
+	const fidelityScript = `
+		let nested = "leaf";
+		for (let i = 0; i < 10; i++) nested = { level: i, child: nested };
+		const outputs = Object.fromEntries(Array.from({ length: 5000 }, (_, i) => ["k" + i, i]));
+		outputs.long = "y".repeat(3000);
+		outputs.list = Array.from({ length: 100 }, (_, i) => "item-" + i);
+		outputs.emoji = "\\u{1F468}\\u200D\\u{1F469}";
+		outputs.nested = nested;
+		outputs.late_required = "present-past-64";
+		process.stdout.write(JSON.stringify({ status: "success", summary: "Transform ok", outputs }));
+	`;
+
+	// Plain command node with output_contract required_fields beyond 64th key + required_artifact_paths:
+	const fPlain = await runFixture(t, {
+		topology: "team",
+		task: "Plain command fidelity within bounds",
+		agents: [{
+			kind: "command",
+			node_id: "transform",
+			command: process.execPath,
+			args: ["-e", `require("node:fs").writeFileSync("out-artifact.txt", "ok\\n"); ${fidelityScript}`],
+			output_contract: {
+				required_fields: ["late_required"],
+				required_artifact_paths: ["out-artifact.txt"],
+				require_artifacts: true,
+			},
+		}],
+	});
+	const tDriver = fPlain.nodes.get("transform")!;
+	await tDriver.start();
+	await tDriver.beforeStart();
+	await tDriver.waitUntilSettled();
+	const plainRes = readJson<any>(resultPath(fPlain.run.session_dir, tDriver.config.instance_id));
+	assert.equal(plainRes.result.status, "success");
+	assert.equal(plainRes.result.outputs.long, "y".repeat(3000));
+	assert.equal(plainRes.result.outputs.list.length, 100);
+	assert.equal(plainRes.result.outputs.emoji, "\u{1F468}\u200D\u{1F469}");
+	assert.equal(plainRes.result.outputs.k4999, 4999);
+	assert.equal(plainRes.result.outputs.late_required, "present-past-64");
+	assert.equal(plainRes.result.artifacts?.[0]?.path, "out-artifact.txt");
+
+	// Decision command nodes (exit 0 approve & exit 1 reject) preserve all outputs + inject verdict:
+	for (const code of [0, 1]) {
+		const fDec = await runFixture(t, {
+			topology: "graph",
+			task: `Decision fidelity exit ${code}`,
+			agents: [
+				{ node_id: "build", persona: "first", sub_task: "Build" },
+				{
+					kind: "command",
+					node_id: "gate",
+					depends_on: ["build"],
+					command: process.execPath,
+					args: ["-e", `require("node:fs").writeFileSync("dec-artifact.txt", "ok\\n"); ${fidelityScript} process.exit(${code});`],
+					output_contract: {
+						required_fields: ["verdict", "late_required"],
+						required_artifact_paths: ["dec-artifact.txt"],
+						require_artifacts: true,
+					},
+					decision: { on_reject: "build", max_revisions: 2 },
+				},
+			],
+		});
+		const bDec = fDec.nodes.get("build")! as ReturnType<typeof workerFromConfig>;
+		const gDec = fDec.nodes.get("gate")!;
+		await bDec.complete({ status: "success", summary: "Draft", detail: "v1" });
+		await gDec.deliverNotification(bDec);
+		const decRes = readJson<any>(resultPath(fDec.run.session_dir, `${gDec.config.instance_id}.1`));
+		assert.equal(decRes.result.status, "success");
+		assert.equal(decRes.result.outputs.verdict, code === 0 ? "approve" : "changes_requested");
+		assert.equal(decRes.result.outputs.long, "y".repeat(3000));
+		assert.equal(decRes.result.outputs.list.length, 100);
+		assert.equal(decRes.result.outputs.emoji, "\u{1F468}\u200D\u{1F469}");
+		assert.equal(decRes.result.outputs.k4999, 4999);
+		assert.equal(decRes.result.outputs.late_required, "present-past-64");
+		assert.equal(decRes.result.artifacts?.[0]?.path, "dec-artifact.txt");
 	}
 });
 

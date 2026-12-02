@@ -582,8 +582,6 @@ test("factory list validates busy_timeout_ms bounds and startup discovery passes
 		agents: [{ node_id: "b", persona: "builder", sub_task: "Build" }],
 	} });
 	const dbPath = defaultFactoryStorePath();
-	const locker = execFileSync; // unused; spawn child below to hold exclusive SQLite lock
-	void locker;
 	const { spawn } = await import("node:child_process");
 	const holder = spawn(process.execPath, ["-e", `
 		const { DatabaseSync } = require("node:sqlite");
