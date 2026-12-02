@@ -314,28 +314,28 @@ This section extends the benchmark with matched before/after measurements across
 - **AFTER** (`wt-07b` worktree, branch `ticket/bge-07b`): `a4198cb` (integration branch with tickets 01–06 and 07 part A merged).
 - **Model & runtime**: Pi `1.7.0` (`/usr/bin/pi`), `hc` `0.1.22`, model `openai/gpt-6.1-terra` with `thinking: low`, persona `scout` (workloads 1–4) and `loop-scout` (workload 5, identical to `scout` plus a non-modifying `before_provider_request` observer extension `capture-sysprompt.ts` that logs wire `instructions` bytes, SHA-256, and tool names without adding tools or prompt text).
 - **Environment isolation**: Each variant ran inside a private `hc` core server on a short `/tmp` Unix socket (`HC_SOCKET`) with isolated `HOME`, `PI_BOOTSTRAP_STATE_DIR`, `PI_COMS_DIR`, and `PI_CODING_AGENT_DIR` (symlinking `auth.json`, `models-store.json`, `bootstrap.json`, and `scout.md` read-only, with a clean `settings.json` containing `defaultProjectTrust: "never"` and no ambient user extensions or packages). Keeping `PI_CODING_AGENT_DIR` isolated prevented `BEFORE` (which omits `--no-extensions`) from colliding with the globally installed `~/.pi/agent/extensions/{bootstrap.ts,coms.ts}`. In an un-isolated operator environment, `BEFORE` would also pay ambient extension and MCP discovery overhead that `AFTER` blocks by default via `--no-extensions --no-mcp --no-prompt-templates --no-themes --offline --no-skills`.
-- **Launcher provenance**: Every trial inspected each generated worker `.sh` launcher and verified that `-e` resolved `<worktree>/coms.ts` and `<worktree>/bootstrap/worker.ts` from the variant's own worktree (`e6e59f8` vs `a4198cb`) and never `~/.pi/agent/extensions/`.
+- **Launcher provenance (recorded during execution; `.sh` files not retained)**: Every trial inspected each generated worker `.sh` launcher during the run and verified that `-e` resolved `<worktree>/coms.ts` and `<worktree>/bootstrap/worker.ts` from the variant's own worktree (`e6e59f8` vs `a4198cb`) and never `~/.pi/agent/extensions/`.
 - **Checkout**: No-op, parallel reads, reads + join, and model-dispatched parallel reads ran read-only against `/home/deplague/Projects/log-rotator`. The `review-loop` workload ran against a clean tracked `git clone` of `/home/deplague/Projects/log-rotator` because `/home/deplague/Projects/log-rotator` currently contains an untracked `.pi/bootstrap.json` enabling risk `lanes` alongside a 671 MiB untracked `target/` build directory, which exceeds Bootstrap's 64 MiB `MAX_SNAPSHOT_BYTES` risk-lane snapshot limit (`Snapshot exceeded 67108864 bytes`) and blocks standalone `decision` approvals as a `closed` lane; the tracked clone preserves identical `AGENTS.md`, `Cargo.toml`, and `ui/AGENTS.md`.
 
 ### Dispatcher tool schema sizes (idle and active)
 
-Measured directly from real Pi `1.7.0` (`@sinclair/typebox`) `before_provider_request` `payload.tools` against a local fake OpenAI-completions provider (`--no-extensions --no-skills --no-prompt-templates --no-mcp --no-context-files --offline --no-session --no-builtin-tools --mode rpc -e <worktree>/bootstrap.ts`) with isolated empty `PI_BOOTSTRAP_STATE_DIR` and `PI_FACTORY_STATE_DIR`:
+The idle and active dispatcher schema measurements below are **recorded from a non-committed fake-provider harness** against real Pi `1.7.0` (`@sinclair/typebox`) `before_provider_request` `payload.tools` (`--no-extensions --no-skills --no-prompt-templates --no-mcp --no-context-files --offline --no-session --no-builtin-tools --mode rpc -e <worktree>/bootstrap.ts`) with isolated empty `PI_BOOTSTRAP_STATE_DIR` and `PI_FACTORY_STATE_DIR`. In the retained `evidence/bootstrap-graph-efficiency/` transcripts, all 8 `BEFORE` Bootstrap/factory schemas are preserved in `toolsAdded` of `before/model-dispatched` parent JSONL files, whereas only 5 of the 8 `AFTER` schemas (`bootstrap_generate`, `bootstrap_status`, `bootstrap_report`, `bootstrap_cancel`, `bootstrap_cleanup`) appear in `toolsAdded` of `after/model-dispatched` parent JSONL files; the `AFTER` idle single-tool payload and the remaining 3 `AFTER` schemas (`bootstrap_recover`, `factory_inspect`, `factory_propose_constraint`) are **recorded from that non-committed fake-provider harness and are not recomputable from retained files**.
 
 - **Normalized definitions (`JSON.stringify(tools.map(({ name, description, parameters }) => ...))`)** match the serialization contract used elsewhere in this document; **wire `payload.tools`** measures the full OpenAI function-tool array `{ type: "function", function: { name, description, parameters } }` sent over HTTP.
 - Token estimates use `ceil(chars / 4)` and remain framing-dependent estimates, not provider-reported token counts. Note that `bootstrap/tools.test.ts` reports `35,215 → 24,582` characters using a minimal TypeBox stub; both real `@sinclair/typebox` and the test stub record the same `10,633`-character reduction from schema trimming across all 8 tools.
 
-| Variant & state | Active Bootstrap/factory tools | Definition chars | Est. tokens | Wire `payload.tools` chars | Wire est. tokens |
-|---|---|---:|---:|---:|---:|
-| BEFORE (`e6e59f8`) idle | All 8 (`bootstrap_generate`, `bootstrap_status`, `bootstrap_report`, `bootstrap_recover`, `bootstrap_cancel`, `bootstrap_cleanup`, `factory_inspect`, `factory_propose_constraint`) | 34,212 | 8,553 | 34,460 | 8,615 |
-| BEFORE (`e6e59f8`) active | All 8 | 34,212 | 8,553 | 34,460 | 8,615 |
-| AFTER (`a4198cb`) idle | 1 (`bootstrap_generate` only) | 12,843 | 3,211 | 12,874 | 3,219 |
-| AFTER (`a4198cb`) active | All 8 | 23,579 | 5,895 | 23,827 | 5,957 |
-| **Idle saving (lazy activation + trimming)** | 7 lazy tools omitted | **21,369 (62.5%)** | **5,342** | **21,586 (62.6%)** | **5,396** |
-| **Active saving (trimming only)** | All 8 active | **10,633 (31.1%)** | **2,658** | **10,633 (30.9%)** | **2,658** |
+| Variant & state | Active Bootstrap/factory tools | Definition chars | Est. tokens | Wire `payload.tools` chars | Wire est. tokens | Provenance |
+|---|---|---:|---:|---:|---:|---|
+| BEFORE (`e6e59f8`) idle | All 8 (`bootstrap_generate`, `bootstrap_status`, `bootstrap_report`, `bootstrap_recover`, `bootstrap_cancel`, `bootstrap_cleanup`, `factory_inspect`, `factory_propose_constraint`) | 34,212 | 8,553 | 34,460 | 8,615 | Recorded (non-committed harness); all 8 defs also in `before/model-dispatched` `toolsAdded` |
+| BEFORE (`e6e59f8`) active | All 8 | 34,212 | 8,553 | 34,460 | 8,615 | Recorded (non-committed harness) |
+| AFTER (`a4198cb`) idle | 1 (`bootstrap_generate` only) | 12,843 | 3,211 | 12,874 | 3,219 | Recorded (non-committed harness; not recomputable from retained files) |
+| AFTER (`a4198cb`) active | All 8 | 23,579 | 5,895 | 23,827 | 5,957 | Recorded (non-committed harness; 5/8 defs in `after/model-dispatched` `toolsAdded`, 3 from harness) |
+| **Idle saving (lazy activation + trimming)** | 7 lazy tools omitted | **21,369 (62.5%)** | **5,342** | **21,586 (62.6%)** | **5,396** | Computed from recorded harness figures above |
+| **Active saving (trimming only)** | All 8 active | **10,633 (31.1%)** | **2,658** | **10,633 (30.9%)** | **2,658** | Computed from recorded harness figures above |
 
 ### Workload prompts for this rerun
 
-- **No-op, parallel reads, and reads + join**: identical graph topology, node IDs, `read_paths`, `join_policy: "all_success"`, `cleanup: "manual"`, `task_timeout_ms: 60000`, and `sub_task` texts from Setup and prompts above, using trial IDs `bge07b-{1,2,3}-noop-graph`, `bge07b-{1,2,3}-read-graph`, and `bge07b-{1,2,3}-join-graph`.
+- **No-op, parallel reads, and reads + join**: identical `GenerateRequest` topology, node IDs, `read_paths`, `join_policy: "all_success"`, `cleanup: "manual"`, `task_timeout_ms: 60000`, and `sub_task` texts from Setup and prompts above, using trial IDs `bge07b-{1,2,3}-noop-graph`, `bge07b-{1,2,3}-read-graph`, and `bge07b-{1,2,3}-join-graph`. Because `AFTER` scripted worker `.jsonl` transcripts do not store the `before_agent_start`-injected `systemPrompt` (`sub_task` is absent from user messages), the identical-`sub_task` match is verified directly from retained evidence only for `model-dispatched` (parent prompt) and `review-loop` (`*.provider-requests.jsonl` `instructions`), and holds by construction (identical `GenerateRequest` inputs) for `noop`, `parallel-reads`, and `reads-plus-join`.
 - **Model-dispatched parallel reads**: parent Pi (`--no-extensions --no-skills --no-prompt-templates --no-mcp --no-context-files --offline -e <worktree>/bootstrap.ts --mode rpc --model openai/gpt-6.1-terra --thinking low`) received the matched prompt below with trial IDs `bge07b-{1,2,3}-md-graph` (using `cleanup: "on_success"` so both `BEFORE` and `AFTER` exercise their automatic cleanup and reporting paths):
 
 ```text
@@ -361,11 +361,11 @@ This is a read-only review-loop benchmark. Do not read or write any files. On yo
 This is a read-only review-loop benchmark. Do not read or write any files. Inspect the upstream build summary you received: if it does NOT contain the exact substring "CHECK_TOKEN_OK", reject it by calling bootstrap_complete with status "success", summary "Missing CHECK_TOKEN_OK", detail "Add CHECK_TOKEN_OK to the build summary.", and outputs {"verdict": "changes_requested"}. If it DOES contain "CHECK_TOKEN_OK", approve it by calling bootstrap_complete with status "success", summary "Approved CHECK_TOKEN_OK", detail "Verified CHECK_TOKEN_OK.", and outputs {"verdict": "approve"}. Trial ID: bge07b-<N>-loop-graph.
 ```
 
-Every `review-loop` trial in both `BEFORE` (3/3) and `AFTER` (3/3) was verified from persisted `.result.json` records to execute `build` attempt 1 (`DRAFT_V1`) → `review` attempt 1 (`verdict: "changes_requested"`) → `build` attempt 2 (`DRAFT_V2: CHECK_TOKEN_OK`) → `review` attempt 2 (`verdict: "approve"`), with zero discarded trials.
+Every `review-loop` trial in both `BEFORE` (3/3) and `AFTER` (3/3) executed `build` attempt 1 (`DRAFT_V1`) → `review` attempt 1 (`verdict: "changes_requested"`) → `build` attempt 2 (`DRAFT_V2: CHECK_TOKEN_OK`) → `review` attempt 2 (`verdict: "approve"`), verified from the persisted `.result.json` files during the run (recorded; `.result.json` files were not copied into `evidence/`, though the same `bootstrap_complete` tool calls and arguments are preserved in the retained worker `.jsonl` transcripts) with zero discarded trials.
 
 ### Matched worker measurements across all five workloads (3 trials each)
 
-All figures below are **measured** from the retained transcripts under [`evidence/bootstrap-graph-efficiency/`](evidence/bootstrap-graph-efficiency/). `cacheWrite` was `0` in every trial. Cache share is `cacheRead / (uncached input + cacheRead)`. Each cell gives `median (min–max)` across 3 matched trials.
+All figures below are **measured** from the retained transcripts under [`evidence/bootstrap-graph-efficiency/`](evidence/bootstrap-graph-efficiency/). `cacheWrite` was `0` in every trial. Cache share is `cacheRead / (uncached input + cacheRead)`. Each cell gives `median (min–max)` across 3 matched trials; because each column's median is taken independently, component medians do not sum to the median total (for example, `parallel-reads` AFTER: `8,392 + 2,560 + 145 = 11,097 ≠ 11,093`).
 
 | Workload | Variant | Parent turns | Worker uncached input | Worker `cacheRead` | Worker output | Worker total tokens | Worker cache share | Pi-estimated worker cost |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
@@ -380,9 +380,13 @@ All figures below are **measured** from the retained transcripts under [`evidenc
 | Review loop | BEFORE | 0 | 19,455 (19,420–24,519) | 4,992 (0–5,120) | 184 (184–184) | 24,703 (24,596–24,759) | 20.4% (0.0–20.8%) | $0.0206310 ($0.0205896–$0.0254390) |
 | Review loop | AFTER | 0 | 14,088 (8,097–14,092) | 0 (0–6,016) | 151 (151–151) | 14,243 (14,239–14,264) | 0.0% (0.0–42.6%) | $0.0148430 ($0.0091528–$0.0148470) |
 
-Median worker total-token reductions: **−28.3%** on no-op (`3,761 → 2,698`), **−30.3%** on parallel reads (`15,904 → 11,093`), **−30.3%** on reads + join (`21,163 → 14,745`), **−30.2%** on model-dispatched workers (`15,890 → 11,089`), and **−42.3%** on review loop (`24,703 → 14,243`, where `review` also dropped from 3 turns to 2 turns because `bootstrap_read_input` lookup was unnecessary).
+Median worker total-token reductions are **28.3–42.3%** across workloads: −28.3% on no-op (`3,761 → 2,698`), −30.3% on parallel reads (`15,904 → 11,093`), −30.3% on reads + join (`21,163 → 14,745`), −30.2% on model-dispatched workers (`15,890 → 11,089`), and −42.3% on review loop (`24,703 → 14,243`, where `review` also dropped from 3 turns to 2 turns because `bootstrap_read_input` lookup was unnecessary).
+
+**Token savings vs. cost**: Token reductions are 28–42% per workload (and 43.0% end-to-end in model-dispatched reads), but Pi-estimated cost changes are much smaller and noisier because provider-side cache hits vary sharply across single requests. For example, parallel-reads median worker cost moved only −1.8% (`$0.0094112 → $0.0092450`) despite −30.3% fewer total tokens, median cache share fell for parallel reads (`47.1% → 23.4%`) and for the review loop (`20.4% → 0.0%`), and the model-dispatched end-to-end cost ranges overlap (`AFTER` max `$0.0284238` exceeds `BEFORE` max `$0.0280628`). Provider cache-hit variance is the main source of cost noise across these 3-trial groups.
 
 ### Model-dispatched parallel reads: parent and end-to-end comparison
+
+As with the worker table, each row takes the independent median across 3 trials, so component rows do not sum to totals.
 
 | Metric (3 trials each; `median (min–max)`) | BEFORE (`e6e59f8`) | AFTER (`a4198cb`) | Median change |
 |---|---:|---:|---:|
@@ -393,34 +397,60 @@ Median worker total-token reductions: **−28.3%** on no-op (`3,761 → 2,698`),
 | Parent total tokens | 45,040 (45,018–45,051) | 23,660 (23,654–30,394) | −21,380 (−47.5%) |
 | Parent Pi-estimated cost | $0.0151612 ($0.0073142–$0.0177528) | $0.0091808 ($0.0091748–$0.0215908) | −$0.0059804 (−39.4%) |
 | **End-to-end total tokens** (parent + workers) | **60,930 (60,886–60,955)** | **34,745 (34,743–41,495)** | **−26,185 (−43.0%)** |
-| **End-to-end cache share of input** | 65.0% (63.3–83.2%) | 64.4% (39.7–71.1%) | −0.6 pp |
-| **End-to-end Pi-estimated cost** | **$0.0271420 ($0.0167254–$0.0280628)** | **$0.0159798 ($0.0137930–$0.0284238)** | **−$0.0111622 (−41.1%)** |
+| End-to-end cache share of input | 65.0% (63.3–83.2%) | 64.4% (39.7–71.1%) | −0.6 pp |
+| End-to-end Pi-estimated cost | $0.0271420 ($0.0167254–$0.0280628) | $0.0159798 ($0.0137930–$0.0284238) | −$0.0111622 (−41.1%) |
 
-Workflow notes from the retained parent transcripts:
+Workflow notes and state-dir confound from the retained parent transcripts:
+- **Open-run lazy-activation confound in `AFTER`**: The retained `after/model-dispatched` parent `toolsAdded` lists **9 tools** (4 built-in `read`, `bash`, `edit`, `write` plus **5** Bootstrap tools: `bootstrap_generate`, `bootstrap_status`, `bootstrap_report`, `bootstrap_cancel`, `bootstrap_cleanup`), rather than the idle loadout of 1 Bootstrap tool (`bootstrap_generate`). Because the earlier `AFTER` scripted trials used `cleanup: "manual"` and left open `<task_id>.json` manifests for `/home/deplague/Projects/log-rotator` in the shared variant `PI_BOOTSTRAP_STATE_DIR`, `resources_discover` (`bootstrap.ts` ~line 1850) activated the 4 run-management tools at session start, leaving only `bootstrap_recover`, `factory_inspect`, and `factory_propose_constraint` lazily hidden. Consequently, Turn 1's token drop (`8,126` `BEFORE` → `5,253` `AFTER`) reflects schema trimming across all five active Bootstrap tools plus lazy hiding of `bootstrap_recover`, `factory_inspect`, and `factory_propose_constraint` (not lazy hiding of the four run-management tools).
 - Every `BEFORE` trial used 5 parent turns (`bootstrap_generate` dry run → `bootstrap_generate` re-emitting the entire `agents[]` JSON → `bootstrap_status(wait_ms: 60000)` → `bootstrap_report` → final reply), spending 288 + 283 = 571 output tokens on the first two turns.
-- In `AFTER`, trials 2 and 3 used 4 turns (`bootstrap_generate` dry run → `bootstrap_generate({ plan_id })` taking 38 / 37 output tokens → `bootstrap_status(wait_ms: 60000)` with automatic `auto_report` and `on_success` settle cleanup → final reply), while trial 1 still called `bootstrap_report` explicitly (5 turns). Turn 1 dropped from `8,126` tokens (`BEFORE`) to `5,253` tokens (`AFTER`) from lazy tool activation + schema trimming.
+- In `AFTER`, trials 2 and 3 used 4 turns (`bootstrap_generate` dry run → `bootstrap_generate({ plan_id })` taking 38 / 37 output tokens → `bootstrap_status(wait_ms: 60000)` with automatic `auto_report` and `on_success` settle cleanup → final reply), while trial 1 still called `bootstrap_report` explicitly (5 turns).
 
 ### Review-loop KV-cache reuse and wire `systemPrompt` byte comparison
 
-| `build` attempt-2 turn & wire `systemPrompt` | BEFORE (`e6e59f8`, trials 1 / 2 / 3) | AFTER (`a4198cb`, trials 1 / 2 / 3) |
-|---|---|---|
-| Wire `systemPrompt` UTF-8 bytes (attempt 1 → attempt 2) | **8,585 → 10,627** (0/3 identical) | **6,891 → 6,891** (3/3 byte-identical) |
-| Wire `systemPrompt` SHA-256 identical across attempts | `false / false / false` | `true / true / true` |
-| Exposed worker tools (from `payload.input[0].tools`) | 12 (`coms_*` + `bootstrap_verify` included) | 7 (`coms_*` + `bootstrap_verify` gated out) |
-| `build` attempt-2 uncached input tokens | 5,150 / 5,119 / 5,136 (median **5,136**) | 3,699 / 3,693 / 879 (median **3,693**) |
-| `build` attempt-2 `cacheRead` tokens | 0 / 0 / 0 (median **0**) | 0 / 0 / 2,816 (median **0**, max **2,816**) |
-| `build` attempt-2 cache share | 0.0% / 0.0% / 0.0% | 0.0% / 0.0% / **76.2%** |
-| `build` attempt-2 Pi-estimated cost | $0.0053300 / $0.0052990 / $0.0053160 (median **$0.0053160**) | $0.0038790 / $0.0038730 / $0.0011998 (median **$0.0038730**) |
+| `build` attempt-2 turn & wire `systemPrompt` | BEFORE (`e6e59f8`, trials 1 / 2 / 3) | AFTER (`a4198cb`, trials 1 / 2 / 3) | Provenance |
+|---|---|---|---|
+| Pre-redaction wire `systemPrompt` UTF-8 bytes (attempt 1 → attempt 2) | 8,585 → 10,627 (0/3 identical) | 6,891 → 6,891 (3/3 identical) | Recorded pre-redaction metadata (`instructions_bytes`) |
+| Pre-redaction wire `systemPrompt` SHA-256 identical across attempts | `false / false / false` | `true / true / true` | Recorded pre-redaction metadata (`instructions_sha256`) |
+| Retained redacted `instructions` chars (attempt 1 → attempt 2) | **4,589 → 6,621** (0/3 identical) | **2,899 → 2,899** (3/3 identical) | Measured from retained `*.provider-requests.jsonl` |
+| Exposed worker tools (from captured `tools` field) | 12 (`coms_*` + `bootstrap_verify` included) | 7 (`coms_*` + `bootstrap_verify` gated out) | Measured from retained `*.provider-requests.jsonl` |
+| `build` attempt-2 uncached input tokens | 5,150 / 5,119 / 5,136 (median **5,136**) | 3,699 / 3,693 / 879 (median **3,693**) | Measured from retained worker `.jsonl` |
+| `build` attempt-2 `cacheRead` tokens | 0 / 0 / 0 (median **0**) | 0 / 0 / 2,816 (median **0**, max **2,816**) | Measured from retained worker `.jsonl` |
+| `build` attempt-2 cache share | 0.0% / 0.0% / 0.0% | 0.0% / 0.0% / **76.2%** | Measured from retained worker `.jsonl` |
+| `build` attempt-2 Pi-estimated cost | $0.0053300 / $0.0052990 / $0.0053160 (median $0.0053160) | $0.0038790 / $0.0038730 / $0.0011998 (median $0.0038730) | Measured from retained worker `.jsonl` |
 
 Byte-level inspection of the retained `a1-build.provider-requests.jsonl` captures:
-- **BEFORE**: `instructions` diverges at character offset `5,178`, where `Attempt: a1-build.1.` mutates to `Attempt: a1-build.2.` and revision directives are injected into `systemPrompt` (+2,042 UTF-8 bytes). Because the system prefix mutates, server-side KV-cache reuse on attempt 2 is impossible (`cacheRead = 0` in 3/3 trials).
-- **AFTER**: `instructions` (`6,891` UTF-8 bytes), `tools` (7 entries), and `prompt_cache_key` are byte-identical across attempt 1 and attempt 2 in all 3/3 trials (`review` is likewise byte-identical across attempts). Server-side OpenAI prompt caching depends on backend routing/timing/TTL across requests: trials 1 and 2 AFTER recorded `cacheRead = 0` despite byte-identical `instructions` and matching `prompt_cache_key`, whereas trial 3 AFTER recorded **2,816 `cacheRead`** (`879` uncached input; **76.2%** cache share on `build` attempt 2) and **3,200 `cacheRead`** (`894` uncached input; **78.2%** cache share on `review` attempt 2), and our pre-benchmark isolated smoke run on `wt-07b` likewise recorded **2,816 `cacheRead`** (`890` uncached input; **76.0%** cache share on `build` attempt 2) and **3,200 `cacheRead`** (`899` uncached input; **78.1%** cache share on `review` attempt 2).
+- **BEFORE**: `instructions` mutates mid-prefix between attempts (`8,585 → 10,627` pre-redaction UTF-8 bytes, differing SHA-256 in 3/3 trials; pre-redaction divergence at character offset `5,178`, recorded; retained redacted `instructions` `4,589 → 6,621` chars, diverging at character `1,214`, measured), where `Attempt: a1-build.1.` changes to `Attempt: a1-build.2.` and revision directives are injected into `systemPrompt` — preventing full-prefix reuse across attempts (though ~5 KB of static prefix + tools before the divergence remain shared, and `review` read `5,120` / `4,992` cached tokens inside its 3-turn attempt sequence). `build` attempt-2 `cacheRead` was `0` in 3/3 `BEFORE` trials and `0` in 2/3 `AFTER` trials, so `0/3` `BEFORE` alone does not isolate the mutation as the sole cause of zero `cacheRead`.
+- **AFTER**: `instructions` (`6,891` pre-redaction UTF-8 bytes, recorded; `2,899` redacted chars, measured), `tools` (7 entries), and `prompt_cache_key` are byte-identical across attempt 1 and attempt 2 in all 3/3 trials (`review` is likewise byte-identical across attempts). Server-side OpenAI prompt caching depends on backend routing/timing/TTL across requests: trials 1 and 2 AFTER recorded `cacheRead = 0` despite byte-identical `instructions` and matching `prompt_cache_key`, whereas trial 3 AFTER recorded **2,816 `cacheRead`** (`879` uncached input; **76.2%** cache share on `build` attempt 2) and **3,200 `cacheRead`** (`894` uncached input; **78.2%** cache share on `review` attempt 2). (An earlier pre-benchmark isolated smoke test on `wt-07b` also observed cache reads, but no evidence from that smoke run was retained and it is excluded from supporting evidence.)
+- **Conclusion**: the precondition (`systemPrompt` byte-identical with matching `prompt_cache_key` and `tools_sha256` across attempt 1 and attempt 2) is proven 3/3 AFTER and refuted 3/3 BEFORE; a provider cache hit on attempt 2 was observed in 1 of 3 AFTER trials vs. 0 of 3 BEFORE, and the medians are equal (`0`), so KV-cache reuse is shown possible rather than reliably observed across trials.
+
+### Adoption gate & limitations
+
+- **Adoption gate note (`Follow-up optimizations` item 1)**: The earlier Follow-up item 1 gated prompt-layout changes on improving cache share and reducing uncached input and cost while preserving correct results and handoffs. This rerun meets the **uncached-input and total-token reduction** gate across every workload (`−27.6%` to `−36.5%` uncached input on non-noisy comparisons, `−28.3%` to `−43.0%` total tokens) while preserving results and handoffs, and proves the prerequisite byte-identical prefix for loop agents; however, **median cache share did not increase** (`47.1% → 23.4%` on parallel reads, `18.3% → 16.7%` on reads + join, `65.0% → 64.4%` end-to-end on model-dispatched reads, and `20.4% → 0.0%` on review loop) and **cost savings remain noisy** due to provider-side cache-hit variance.
+- **Limitations and confounds**:
+  1. **Non-interleaved schedule**: All `BEFORE` trials ran sequentially from `16:43:21Z` to `16:51:26Z` and all `AFTER` trials ran from `16:51:48Z` to `16:54:46Z` on 2026-12-02, so provider-side cache load/routing across time is not interleaved.
+  2. **Back-to-back trials within each workload**: Trials 1–3 of a workload ran back-to-back, so later trials can hit warm provider caches (e.g., `AFTER` `parallel-reads` trial 2 at `91.3%` cache share).
+  3. **Model-dispatched `AFTER` open-run confound**: Prior `AFTER` scripted runs (`cleanup: "manual"`) left open runs in the shared `PI_BOOTSTRAP_STATE_DIR`, activating 5 of 8 Bootstrap tools instead of 1 on Turn 1 of `after/model-dispatched`.
+  4. **Different active tool sets**: `AFTER` workers expose 7 tools vs. 12 in `BEFORE` (gating out `coms_*` and `bootstrap_verify`); `AFTER` `model-dispatched` parents expose 9 tools vs. 12 in `BEFORE` (`bootstrap_recover`, `factory_inspect`, and `factory_propose_constraint` inactive).
+  5. **`review-loop` checkout**: Ran on a clean tracked clone of `log-rotator` rather than the dirty checkout with untracked `.pi/bootstrap.json` + 671 MiB `target/`.
+  6. **Zero-token aborted join entries**: Each `reads-plus-join` `join` transcript (3 in `BEFORE`, 3 in `AFTER`) retains one zero-usage `stopReason: "aborted"` entry from waiting on its second inbound handoff; these contribute 0 tokens and are excluded from LLM turn counts.
 
 ### Evidence and redaction verification
 
-The 78 redacted JSONL files (worker transcripts, `model-dispatched` parent transcripts, and `review-loop` `*.provider-requests.jsonl` wire captures across all 30 trials) are stored under [`evidence/bootstrap-graph-efficiency/`](evidence/bootstrap-graph-efficiency/). All transcripts were processed with [`redact-evidence.py`](redact-evidence.py) (`95` total files under `evidence/`, `project_context=60`, `rules=66`, `home-path replacements=0`, usage snapshots unchanged, and the 17 pre-existing files in `evidence/baseline/` and `evidence/rerun/` unmodified). For `*.provider-requests.jsonl`, `<rules>`, `<project_context>`, and `<available_skills>` blocks inside `instructions` were additionally replaced with byte-count placeholders while retaining pre-redaction `instructions_bytes` and `instructions_sha256` digests. A post-redaction scan found zero secret tokens and zero unallowed `/home/deplague` paths outside `~/Projects/log-rotator` and the benchmark worktrees.
+The 78 redacted JSONL files (worker transcripts, `model-dispatched` parent transcripts, and `review-loop` `*.provider-requests.jsonl` wire captures across all 30 trials) are stored under [`evidence/bootstrap-graph-efficiency/`](evidence/bootstrap-graph-efficiency/). All transcripts were processed with [`redact-evidence.py`](redact-evidence.py) (`95` total files under `evidence/`, `project_context=60`, `rules=66`, `home-path replacements=0`, usage snapshots unchanged, and the 17 pre-existing files in `evidence/baseline/` and `evidence/rerun/` unmodified).
 
-Reproduce the medians and `build` attempt-2 byte-identity/cache checks directly from the retained files:
+Because `redact-evidence.py` only structurally redacts `type: "message"` `role: "system"` entries (`sections`), the `<available_skills>`, `<project_context>`, and `<rules>` blocks inside `instructions` of the 12 `*.provider-requests.jsonl` files were additionally replaced inline with `[REDACTED <label>: <utf8_bytes> bytes]` placeholders during evidence export (outside `redact-evidence.py`) before running `redact-evidence.py`, using the transformation below while retaining pre-redaction `instructions_bytes` and `instructions_sha256` metadata:
+
+```python
+import re
+for tag, label in (("available_skills", "skills inventory"), ("project_context", "project context"), ("rules", "global rules")):
+    instructions = re.sub(rf"<{tag}>[\s\S]*?</{tag}>",
+        lambda m: f"<{tag}>\n[REDACTED {label}: {len(m.group(0)[len(tag)+2:-len(tag)-3].strip().encode('utf-8'))} bytes]\n</{tag}>",
+        instructions)
+```
+
+A post-redaction scan found zero secret tokens and zero unallowed `/home/deplague` paths outside `~/Projects/log-rotator` and the benchmark worktrees.
+
+Reproduce all worker, parent, end-to-end, `build` attempt-2, and redacted `instructions` byte-identity checks directly from the retained files:
 
 ```python
 import glob, json, statistics
@@ -445,18 +475,40 @@ def sum_jsonl(path):
             totals["turns"] += u.get("totalTokens", 0) > 0
     return totals, per_turn
 
+def med_rng(vals):
+    return f"{statistics.median(vals)} ({min(vals)}–{max(vals)})"
+
 for w in ("noop", "parallel-reads", "reads-plus-join", "model-dispatched", "review-loop"):
     for v in ("before", "after"):
-        wtot, wcost, ptot, pturns = [], [], [], []
+        wi, wcr, wo, wtot, wcs, wcost = [], [], [], [], [], []
+        pturns, pi, pcr, po, ptot, pcost, etot, ecs, ecost = [], [], [], [], [], [], [], [], []
         for n in (1, 2, 3):
             files = sorted(glob.glob(f"{E}/{v}/{w}/trial-{n}/*.jsonl"))
             workers = [sum_jsonl(f)[0] for f in files if not f.endswith(".provider-requests.jsonl") and "/parent-" not in f]
             parents = [sum_jsonl(f)[0] for f in files if "/parent-" in f]
-            wtot.append(sum(x["total"] for x in workers))
+            wi.append(sum(x["input"] for x in workers)); wcr.append(sum(x["cacheRead"] for x in workers))
+            wo.append(sum(x["output"] for x in workers)); wtot.append(sum(x["total"] for x in workers))
             wcost.append(sum(x["cost"] for x in workers))
+            wcs.append(round(100 * wcr[-1] / (wi[-1] + wcr[-1]), 1) if (wi[-1] + wcr[-1]) else 0.0)
             if parents:
-                ptot.append(parents[0]["total"])
-                pturns.append(parents[0]["turns"])
-        print(w, v, "worker_total_med=", statistics.median(wtot), "worker_cost_med=", round(statistics.median(wcost), 7),
-              ("parent_total_med=" + str(statistics.median(ptot)) + " turns=" + str(pturns)) if ptot else "")
+                p = parents[0]
+                pturns.append(p["turns"]); pi.append(p["input"]); pcr.append(p["cacheRead"])
+                po.append(p["output"]); ptot.append(p["total"]); pcost.append(p["cost"])
+                etot.append(wtot[-1] + p["total"]); ecost.append(wcost[-1] + p["cost"])
+                ecs.append(round(100 * (wcr[-1] + p["cacheRead"]) / (wi[-1] + wcr[-1] + p["input"] + p["cacheRead"]), 1))
+        print(f"{w:17s} {v:6s} | in={med_rng(wi)} cr={med_rng(wcr)} out={med_rng(wo)} tot={med_rng(wtot)} share={med_rng(wcs)}% cost={statistics.median(wcost):.7f}")
+        if ptot:
+            print(f"  parent turns={med_rng(pturns)} in={med_rng(pi)} cr={med_rng(pcr)} out={med_rng(po)} tot={med_rng(ptot)} cost={statistics.median(pcost):.7f} | e2e tot={med_rng(etot)} share={med_rng(ecs)}% cost={statistics.median(ecost):.7f}")
+
+for v in ("before", "after"):
+    b2_in, b2_cr, b2_cost, same, diffs = [], [], [], [], []
+    for n in (1, 2, 3):
+        b_sess = glob.glob(f"{E}/{v}/review-loop/trial-{n}/build-*.jsonl")[0]
+        b2 = sum_jsonl(b_sess)[1][1]
+        b2_in.append(b2["input"]); b2_cr.append(b2["cacheRead"]); b2_cost.append(round(b2["cost"]["total"], 7))
+        reqs = [json.loads(l) for l in open(f"{E}/{v}/review-loop/trial-{n}/a1-build.provider-requests.jsonl")]
+        i1, i2 = reqs[0]["instructions"], reqs[1]["instructions"]
+        same.append(i1 == i2)
+        diffs.append(next((k for k, (a, b) in enumerate(zip(i1, i2)) if a != b), None))
+    print(f"review-loop build#2 {v:6s}: in={b2_in} cr={b2_cr} cost={b2_cost} redacted_identical={same} diff_idx={diffs}")
 ```
