@@ -199,7 +199,8 @@ test("real dry-run response for a decision plan does not report review-loop exec
 	assert.equal(res.isError, undefined);
 	const text = res.content.map((part: any) => part.text).join("\n");
 	assert.match(text, /Dry run OK — no run or Host terminals created; staged plan saved as plan-[0-9a-f]{32}\./);
-	assert.match(text, /Launch with the same parameters and dry_run omitted\./);
+	assert.match(text, /Launch with \{ plan_id: "plan-[0-9a-f]{32}" \} \(expires in 1h\)\./);
+	assert.doesNotMatch(text, /Launch with the same parameters and dry_run omitted\./);
 	assert.doesNotMatch(text, /review-loop execution is pending/i);
 	assertNoStaleGraphUnavailability(text, "bootstrap_generate dry-run response");
 });

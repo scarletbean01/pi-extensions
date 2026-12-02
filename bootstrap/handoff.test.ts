@@ -3,10 +3,12 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
 import { spawn } from "node:child_process";
+import { createServer } from "node:net";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { sendViaUnixComs } from "./handoff.ts";
 import { atomicJson, dispositionPath, readJson, readyPath, resultPath, type Disposition, type WorkerCompletion, type WorkerConfig } from "./session-store.ts";
 import { buildTaskInputRecord, taskInputPath } from "./contracts.ts";
 
@@ -1385,5 +1387,116 @@ process.exit(2);
 		assert.equal(offer.state, "offered");
 		assert.equal(offer.transport, "failed");
 		assert.match(offer.transport_reason, /unavailable/i);
+	}
+});
+
+test("sendViaUnixComs handles refused, ack-timeout, frame-cap, blank lines before ack, and clamped timeout", async t => {
+	const root = mkdtempSync(join(tmpdir(), "bootstrap-unix-coms-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const baseParams = (sock: string, env?: NodeJS.ProcessEnv) => ({
+		comsDir: join(root, "coms"),
+		comsProject: "boot-unix-test",
+		senderSessionId: "sender-sess",
+		senderEndpoint: join(root, "sender.sock"),
+		senderName: "a1-n1",
+		senderCwd: root,
+		targetSessionOrInstance: "a2-n2",
+		targetEndpoint: sock,
+		prompt: "Wake up",
+		env,
+	});
+
+	// 1. Refused (nack)
+	{
+		const sock = join(root, "nack.sock");
+		const server = createServer(conn => {
+			conn.on("data", () => {
+				conn.end(JSON.stringify({ type: "nack", error: "blocked by policy" }) + "\n");
+			});
+		});
+		await new Promise<void>(r => server.listen(sock, r));
+		t.after(() => server.close());
+		const res = await sendViaUnixComs(baseParams(sock));
+		assert.equal(res.delivered, false);
+		assert.match(res.error ?? "", /^coms: refused: blocked by policy/);
+	}
+
+	// 2. ACK timeout (and oversized PI_COMS_ACK_TIMEOUT_MS clamping without overflow)
+	{
+		const sock = join(root, "timeout.sock");
+		const server = createServer(conn => {
+			conn.on("data", () => { /* intentionally silent */ });
+		});
+		await new Promise<void>(r => server.listen(sock, r));
+		t.after(() => server.close());
+		const res = await sendViaUnixComs(baseParams(sock, { PI_COMS_ACK_TIMEOUT_MS: "50" }));
+		assert.equal(res.delivered, false);
+		assert.match(res.error ?? "", /^coms: delivery unknown: acknowledgement not received within 50 ms/);
+	}
+
+	// 3. Oversized ACK frame (> 256 KiB)
+	{
+		const sock = join(root, "frame.sock");
+		const server = createServer(conn => {
+			conn.on("data", () => {
+				conn.end(JSON.stringify({ type: "ack", pad: "x".repeat(260 * 1024) }) + "\n");
+			});
+		});
+		await new Promise<void>(r => server.listen(sock, r));
+		t.after(() => server.close());
+		const res = await sendViaUnixComs(baseParams(sock));
+		assert.equal(res.delivered, false);
+		assert.match(res.error ?? "", /^coms: delivery unknown: frame too large:/);
+	}
+
+	// 4. Blank line before ack in the same chunk (and oversized PI_COMS_ACK_TIMEOUT_MS clamped to 2^31-1)
+	{
+		const sock = join(root, "blank-ack.sock");
+		const server = createServer(conn => {
+			conn.on("data", () => {
+				conn.end("\n   \n" + JSON.stringify({ type: "ack", msg_id: "m1" }) + "\n");
+			});
+		});
+		await new Promise<void>(r => server.listen(sock, r));
+		t.after(() => server.close());
+		let overflowWarned = false;
+		const onWarning = (w: Error) => {
+			if (w.name === "TimeoutOverflowWarning") overflowWarned = true;
+		};
+		process.on("warning", onWarning);
+		t.after(() => process.removeListener("warning", onWarning));
+		const res = await sendViaUnixComs(baseParams(sock, { PI_COMS_ACK_TIMEOUT_MS: "999999999999" }));
+		assert.equal(res.delivered, true, res.error);
+		assert.equal(overflowWarned, false, "PI_COMS_ACK_TIMEOUT_MS must be clamped to 2^31-1");
+	}
+
+	// 5. Multiple frames in one chunk (blank + ack + trailing frame)
+	{
+		const sock = join(root, "multi-frame.sock");
+		const server = createServer(conn => {
+			conn.on("data", () => {
+				conn.end("\n" + JSON.stringify({ type: "ack", msg_id: "m-multi" }) + "\n" + JSON.stringify({ type: "nack", error: "trailing" }) + "\n");
+			});
+		});
+		await new Promise<void>(r => server.listen(sock, r));
+		t.after(() => server.close());
+		const res = await sendViaUnixComs(baseParams(sock));
+		assert.equal(res.delivered, true, res.error);
+	}
+
+	// 6. Single frame split across multiple chunks
+	{
+		const sock = join(root, "split-chunk.sock");
+		const server = createServer(conn => {
+			conn.on("data", () => {
+				const frame = JSON.stringify({ type: "ack", msg_id: "m-split" }) + "\n";
+				conn.write(frame.slice(0, 10));
+				setTimeout(() => { conn.end(frame.slice(10)); }, 15);
+			});
+		});
+		await new Promise<void>(r => server.listen(sock, r));
+		t.after(() => server.close());
+		const res = await sendViaUnixComs(baseParams(sock));
+		assert.equal(res.delivered, true, res.error);
 	}
 });

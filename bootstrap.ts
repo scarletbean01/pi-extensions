@@ -1524,7 +1524,7 @@ export default function (pi: ExtensionAPI) {
 					if (params.dry_run) {
 						const { dry_run: _dryRun, plan_id: _planId, ...request } = params;
 						const staged = service.stagePlan(request as GenerateRequest, ctx.model);
-						const next = `Launch with { plan_id: "${staged.plan_id}" } (expires in 1h). Launch with the same parameters and dry_run omitted.`;
+						const next = `Launch with { plan_id: "${staged.plan_id}" } (expires in 1h).`;
 						return response(`Dry run OK — no run or Host terminals created; staged plan saved as ${staged.plan_id}.\nplan_id: "${staged.plan_id}"\n${formatPlan(staged.plan)}\n${next}`, { status: "planned", plan_id: staged.plan_id, expires_at: staged.expires_at, plan: staged.plan });
 					}
 				}
@@ -1559,7 +1559,7 @@ export default function (pi: ExtensionAPI) {
 		parameters: Type.Object({
 			task_id: Type.String({ minLength: 1 }),
 			wait_ms: Type.Optional(Type.Integer({ minimum: 0, maximum: MAX_WAIT_MS, description: `Block up to this long (max ${MAX_WAIT_MS}ms) until the run settles or needs attention. Default 0 (return immediately).` })),
-			auto_report: Type.Optional(Type.Boolean({ description: "Write report.json and append digest on clean terminal standalone status. Default true when wait_ms > 0, false otherwise; forbidden on factory runs." })),
+			auto_report: Type.Optional(Type.Boolean({ description: "Write report.json (preserving any existing report) and append digest on clean terminal standalone status. Default true when wait_ms > 0, false otherwise; forbidden on factory runs." })),
 		}),
 		async execute(_id, params, signal, _update, ctx) {
 			try {
@@ -1606,6 +1606,7 @@ export default function (pi: ExtensionAPI) {
 					? "Needs attention: inspect the agent output or /factory inspect (direct bootstrap_cleanup and bootstrap_recover retry_delivery are forbidden for factory-managed runs)."
 					: errors.length ? "Needs attention: for a handoff that was not delivered or accepted, run bootstrap_recover (action inspect) first; it re-sends only a handoff that was demonstrably never claimed (pass source as well as agent for a join node). Otherwise inspect the agent terminal, or bootstrap_cleanup the affected nodes (agents parameter, by node ID). Do not re-run a task whose effects are uncertain without checking what it already did."
 					: status.pending.length ? `${status.cleanup_wait_reason ? `${status.cleanup_wait_reason} ` : ""}${status.timed_out ? "Still running; call again with wait_ms." : "Still running."}`
+					: autoReport?.report_error ? `${status.cleanup_wait_reason ? `${status.cleanup_wait_reason} ` : ""}All agents finished; automatic report failed (${autoReport.report_error}). Call bootstrap_report explicitly.`
 					: autoReport ? `${status.cleanup_wait_reason ? `${status.cleanup_wait_reason} ` : ""}${autoReport.already_existed ? "All agents finished; existing report preserved." : "All agents finished; report saved automatically."}`
 					: `${status.cleanup_wait_reason ? `${status.cleanup_wait_reason} ` : ""}All agents finished (every node reached a final state): call bootstrap_report without results.`);
 				// Read-only: the binding view never resumes management, repairs evidence or substitutes the current version for the bound one.
@@ -1613,7 +1614,9 @@ export default function (pi: ExtensionAPI) {
 				const learnedLine = status.manifest.learned_constraints ? `\nLearned constraints: ${formatLearnedConstraintsSummary(status.manifest.learned_constraints)}` : "";
 				const proposalState = proposalsForRun(factory_binding, status.manifest.task_id);
 				const autoReportSection = autoReport
-					? `\n${autoReport.already_existed ? "Report already exists" : "Report saved"}: ${autoReport.report_json}\n${formatReportDigest(autoReport.results, { nodeCounts: autoReport.node_counts, nodeCountsError: autoReport.node_counts_error, learnedConstraints: autoReport.learned_constraints })}`
+					? (autoReport.report_error
+						? `\nAuto-report error (${autoReport.report_json}): ${autoReport.report_error}`
+						: `\n${autoReport.already_existed ? "Report already exists" : "Report saved"}: ${autoReport.report_json}\n${formatReportDigest(autoReport.results, { nodeCounts: autoReport.node_counts, nodeCountsError: autoReport.node_counts_error, learnedConstraints: autoReport.learned_constraints })}`)
 					: "";
 				const text = `Run ${status.manifest.task_id} [${status.manifest.status}/${status.manifest.phase}]: ${status.results.length}/${total} result(s); pending: ${status.pending.join(", ") || "none"}.` +
 					(status.manifest.status === "error" && status.manifest.error ? `\nRun error: ${status.manifest.error}` : "") +
@@ -1629,7 +1632,11 @@ export default function (pi: ExtensionAPI) {
 					...(proposalState.proposals?.length ? { constraint_proposals: proposalState.proposals } : {}),
 					...(proposalState.error ? { proposal_evidence_error: proposalState.error } : {}),
 					...(status.cleanup_wait_reason ? { cleanup_wait_reason: status.cleanup_wait_reason } : {}),
-					...(autoReport ? { auto_report: true, report_json: autoReport.report_json, ...(autoReport.already_existed ? { report_already_existed: true } : {}), report: { status: autoReport.already_existed ? "existing" : "saved", ...autoReport } } : {}),
+					...(autoReport
+						? (autoReport.report_error
+							? { auto_report: false, report_json: autoReport.report_json, report_error: autoReport.report_error }
+							: { auto_report: true, report_json: autoReport.report_json, ...(autoReport.already_existed ? { report_already_existed: true } : {}), report: { status: autoReport.already_existed ? "existing" : "saved", ...autoReport } })
+						: {}),
 				});
 			} catch (error) { return response(errorMessage(error), { status: "error", error: errorMessage(error) }, true); }
 		},
@@ -1826,7 +1833,7 @@ export default function (pi: ExtensionAPI) {
 			// Discovery is read-only and must not create a factory store in ordinary sessions.
 			try {
 				if (pathEntryExists(factoryStore)) {
-					const factories = factory({ action: "list" });
+					const factories = factory({ action: "list", busy_timeout_ms: 200 });
 					if (factories.length) desired.add("factory_inspect");
 				}
 			} catch { /* Commands can inspect unavailable evidence explicitly. */ }

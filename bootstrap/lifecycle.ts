@@ -1587,8 +1587,20 @@ export class BootstrapService {
 				kind: node.kind ?? "agent",
 				persona: def.name,
 				persona_file: def.file,
-				persona_content_sha256: node.kind !== "command" && def.file
-					? createHash("sha256").update(readFileSync(def.file)).digest("hex")
+				persona_content_sha256: node.kind !== "command"
+					? (def.contentSha256 ?? createHash("sha256").update(canonicalJson({
+						name: def.name,
+						description: def.description,
+						tools: def.tools,
+						systemPrompt: def.systemPrompt,
+						model: def.model ?? null,
+						thinking: def.thinking ?? null,
+						extensions: def.extensions ?? null,
+						allowedSkills: def.allowedSkills ?? null,
+						inherit_extensions: def.inherit_extensions ?? null,
+						inherit_mcp: def.inherit_mcp ?? null,
+						color: def.color ?? null,
+					})).digest("hex"))
 					: null,
 				model: resolvedModel.model,
 				thinking: resolvedModel.thinking ?? null,
@@ -1748,12 +1760,46 @@ export class BootstrapService {
 		update?: (manifest: BootstrapManifest) => void,
 	): Promise<BootstrapManifest> {
 		checkAbort(signal);
-		this.stagedPlanPath(planId);
-		this.pruneExpiredStagedPlans(planId);
-		const staged = this.readStagedPlan(planId);
-		const effectiveRequestId = requestId ?? `staged:${staged.plan_id}`;
+		const { id, file } = this.stagedPlanPath(planId);
+		const effectiveRequestId = requestId ?? `staged:${id}`;
 		requiredString(effectiveRequestId, "request_id");
 		this.assertNotFactoryRequestId(effectiveRequestId);
+		const requestKey = createHash("sha256").update(effectiveRequestId).digest("hex");
+		const requestPath = join(this.store.indexRoot, `request-${requestKey}.json`);
+		if (existsSync(requestPath)) {
+			const replayed = await withRunLock(join(this.store.indexRoot, requestKey), async () => {
+				if (!existsSync(requestPath)) return undefined;
+				const existing = readJson<{ fingerprint: string; task_id: string; plan_id?: string; project_cwd?: string; learned_constraints_digest?: string; factory_managed?: unknown }>(requestPath);
+				let stagedMeta: { fingerprint: string; project_cwd?: string } | undefined;
+				if (pathEntryExists(file)) {
+					try {
+						const raw = readStartupJson<unknown>(file, `staged plan ${id}`, STAGED_PLAN_MAX_BYTES);
+						if (isRecord(raw) && raw.version === STAGED_PLAN_VERSION && raw.plan_id === id && typeof raw.fingerprint === "string" && /^[0-9a-f]{64}$/.test(raw.fingerprint)) {
+							const project_cwd = isRecord(raw.request) && typeof raw.request.project_cwd === "string" ? raw.request.project_cwd : undefined;
+							stagedMeta = { fingerprint: raw.fingerprint, project_cwd };
+						}
+					} catch { /* Treat unreadable/corrupt staged plan as absent for legacy fallback checks below. */ }
+				}
+				const existingCwd = typeof existing.project_cwd === "string" ? existing.project_cwd : stagedMeta?.project_cwd;
+				if (existing.factory_managed !== undefined || this.isFactoryManagedRun(existing.task_id, existingCwd)) {
+					throw new Error(`Refusing direct replay of factory-managed request_id (run ${existing.task_id})`);
+				}
+				if (typeof existing.plan_id === "string") {
+					// Plan-backed reservations replay only when the same plan_id is presented (TTL/drift independent).
+					if (existing.plan_id !== id) return undefined;
+				} else {
+					// Legacy/non-plan reservations without plan_id never replay blindly unless the staged file is readable and matches fingerprint.
+					if (!stagedMeta) return undefined;
+					if (existing.fingerprint !== stagedMeta.fingerprint) {
+						throw this.replayPlanMismatchError(existing);
+					}
+				}
+				return withRunLock(join(this.store.indexRoot, existing.task_id), async () => this.reconcile(this.store.load(existing.task_id), true), undefined, signal);
+			}, undefined, signal);
+			if (replayed) return replayed;
+		}
+		this.pruneExpiredStagedPlans(id);
+		const staged = this.readStagedPlan(id);
 		return this.generateInternal(
 			{ ...staged.request, request_id: effectiveRequestId },
 			model,
@@ -2229,14 +2275,17 @@ export class BootstrapService {
 		const launchedBeforePolicies = (taskId: string): boolean => {
 			try { return this.store.load(taskId).pane_manifest.every(entry => entry.dependency_policy === undefined); } catch { return false; }
 		};
-		const samePlan = (existing: { fingerprint: string; task_id: string }) => existing.fingerprint === fingerprint || existing.fingerprint === legacyFingerprint
-			|| (pre09Fingerprint !== undefined && existing.fingerprint === pre09Fingerprint && launchedBeforeTeamPolicies(existing.task_id))
-			|| (pre04Fingerprint !== undefined && existing.fingerprint === pre04Fingerprint && launchedBeforePolicies(existing.task_id));
+		const samePlan = (existing: { fingerprint: string; task_id: string; plan_id?: string }) =>
+			(expectedStaged === undefined || existing.plan_id === undefined || existing.plan_id === expectedStaged.plan_id)
+			&& (existing.fingerprint === fingerprint || existing.fingerprint === legacyFingerprint
+				|| (pre09Fingerprint !== undefined && existing.fingerprint === pre09Fingerprint && launchedBeforeTeamPolicies(existing.task_id))
+				|| (pre04Fingerprint !== undefined && existing.fingerprint === pre04Fingerprint && launchedBeforePolicies(existing.task_id)));
 		return this.executePreparedLaunch({
 			prepared: { ...prepared, topology: request.topology, task: request.task },
 			fingerprint,
 			samePlan,
 			requestId: request.request_id,
+			planId: expectedStaged?.plan_id,
 			artifactValidation: "standalone",
 			hasExplicitCleanupPolicy: request.topology === "graph" || request.cleanup !== undefined || request.cleanup_settle_ms !== undefined,
 			signal,
@@ -2260,8 +2309,9 @@ export class BootstrapService {
 	private async executePreparedLaunch(params: {
 		prepared: ReturnType<BootstrapService["prepare"]> & { topology: "chain" | "team" | "graph"; task: string };
 		fingerprint: string;
-		samePlan: (existing: { fingerprint: string; task_id: string }) => boolean;
+		samePlan: (existing: { fingerprint: string; task_id: string; plan_id?: string }) => boolean;
 		requestId?: string;
+		planId?: string;
 		taskId?: string;
 		workspaceId?: string;
 		host?: Host;
@@ -2380,6 +2430,8 @@ export class BootstrapService {
 			const requestRecord = {
 				fingerprint,
 				task_id: taskId,
+				project_cwd: cwd,
+				...(params.planId ? { plan_id: params.planId } : {}),
 				...(learnedSummary ? { learned_constraints_digest: learnedSummary.digest } : {}),
 				...(params.factoryManaged ? { factory_managed: params.factoryManaged } : {}),
 			};
@@ -2437,6 +2489,32 @@ export class BootstrapService {
 						recoveryPersistError = undefined;
 					} catch (persistErr) {
 						recoveryPersistError = persistErr;
+					}
+				};
+				const recordRecoveryPersistFailure = (extraErrors: string[] = []): void => {
+					const allErrors = [...extraErrors];
+					if (recoveryPersistError !== undefined) {
+						allErrors.unshift(`launch handle recovery persistence failed: ${errorMessage(recoveryPersistError)}`);
+					}
+					if (!allErrors.length) return;
+					manifest.cleanup_errors = allErrors;
+					manifest.error += `; ${allErrors.join("; ")}`;
+					if (recoveryPersistError === undefined) return;
+					try {
+						this.store.saveLaunchHandlesError(manifest, allErrors, durable);
+					} catch {
+						try {
+							if (params.factoryManaged) {
+								assertNoSymlinkPath(sessionDir);
+								if (!lstatSync(sessionDir).isDirectory()) throw new Error("Session directory is not a directory");
+							}
+							atomicJson(join(sessionDir, "launch-recovery-error.json"), {
+								version: 1,
+								task_id: taskId,
+								token: manifest.token,
+								errors: allErrors,
+							}, durable);
+						} catch { /* best effort when both indexRoot and sessionDir are unwritable */ }
 					}
 				};
 				try {
@@ -2710,11 +2788,7 @@ export class BootstrapService {
 							manifest.status = "error";
 							manifest.phase = "uncertain";
 							manifest.error = errorMessage(error);
-							if (recoveryPersistError !== undefined) {
-								const persistFailure = `launch handle recovery persistence failed: ${errorMessage(recoveryPersistError)}`;
-								manifest.cleanup_errors = [persistFailure, ...(manifest.cleanup_errors ?? [])];
-								manifest.error += `; ${persistFailure}`;
-							}
+							recordRecoveryPersistFailure();
 							return manifest;
 						}
 						// Children are already working; an abort marker now would be ignored and the run is not failed.
@@ -2732,10 +2806,8 @@ export class BootstrapService {
 						if (!preservePersistedManifests) {
 							try { saveLaunchManifest(); }
 							catch (persistenceError) { manifest.error += `; recovery-state persistence failed: ${errorMessage(persistenceError)}`; }
-						} else if (recoveryPersistError !== undefined) {
-							const persistFailure = `launch handle recovery persistence failed: ${errorMessage(recoveryPersistError)}`;
-							manifest.cleanup_errors = [persistFailure, ...(manifest.cleanup_errors ?? [])];
-							manifest.error += `; ${persistFailure}`;
+						} else {
+							recordRecoveryPersistFailure();
 						}
 						return manifest;
 					}
@@ -2759,15 +2831,13 @@ export class BootstrapService {
 					if (!preservePersistedManifests) {
 						try { saveLaunchManifest(); }
 						catch (persistenceError) { manifest.error += `; recovery-state persistence failed: ${errorMessage(persistenceError)}`; }
-					} else if (recoveryPersistError !== undefined) {
-						const persistFailure = `launch handle recovery persistence failed: ${errorMessage(recoveryPersistError)}`;
+					} else {
 						try {
 							await this.closeOwnedEntries(manifest, manifest.pane_manifest, false, undefined, false);
 						} catch (closeErr) {
 							manifest.cleanup_errors = [...(manifest.cleanup_errors ?? []), `emergency handle close failed: ${errorMessage(closeErr)}`];
 						}
-						manifest.cleanup_errors = [persistFailure, ...(manifest.cleanup_errors ?? [])];
-						manifest.error += `; ${manifest.cleanup_errors.join("; ")}`;
+						recordRecoveryPersistFailure(manifest.cleanup_errors ?? []);
 					}
 				}
 				return manifest;
@@ -3243,6 +3313,18 @@ export class BootstrapService {
 		const pending: string[] = [];
 		const deliveryErrors: string[] = [];
 		const workerErrors: string[] = [];
+		const recoveryErrors = this.store.readLaunchHandlesError(manifest);
+		if (recoveryErrors.length) {
+			const existing = new Set(manifest.cleanup_errors ?? []);
+			manifest.cleanup_errors = [...(manifest.cleanup_errors ?? [])];
+			for (const err of recoveryErrors) {
+				if (!existing.has(err)) {
+					manifest.cleanup_errors.push(err);
+					existing.add(err);
+				}
+				workerErrors.push(`run: ${err}`);
+			}
+		}
 		const agents: AgentState[] = [];
 		const humanWaits = new Set<string>();
 		const unsettledReviews = new Set<string>();
@@ -4350,7 +4432,7 @@ export class BootstrapService {
 		}
 	}
 
-	async autoReport(taskId: string, cwd?: string, signal?: AbortSignal): Promise<{ report_json: string; already_existed: boolean; results: ReportEntry[]; node_counts?: NodeAttemptCount[]; node_counts_error?: string; learned_constraints?: LearnedConstraintsSummary } | undefined> {
+	async autoReport(taskId: string, cwd?: string, signal?: AbortSignal): Promise<{ report_json: string; already_existed: boolean; results: ReportEntry[]; report_error?: string; node_counts?: NodeAttemptCount[]; node_counts_error?: string; learned_constraints?: LearnedConstraintsSummary } | undefined> {
 		this.assertDirectRunMutationAllowed(taskId, "bootstrap_report", cwd);
 		return withRunLock(join(this.store.indexRoot, taskId), async () => {
 			this.reconcile(this.store.load(taskId, cwd, true), true);
@@ -4372,39 +4454,54 @@ export class BootstrapService {
 				? { digest: status.manifest.learned_constraints.digest, used_ids: [...status.manifest.learned_constraints.used_ids] }
 				: undefined;
 			const jsonPath = join(status.manifest.session_dir, "report.json");
-			if (pathEntryExists(jsonPath)) {
-				const raw = readRegularJsonNoSymlink<unknown>(jsonPath, "report.json");
-				let existingResults: ReportEntry[];
-				let existingNotice: string | undefined;
-				if (Array.isArray(raw)) {
-					existingResults = raw as ReportEntry[];
-				} else if (isRecord(raw) && Array.isArray(raw.results)) {
-					existingResults = raw.results as ReportEntry[];
-					existingNotice = typeof raw.node_counts_error === "string" ? raw.node_counts_error : undefined;
-				} else {
-					throw new Error(`Existing report.json is malformed: ${jsonPath}`);
+			let existedBefore = false;
+			try {
+				existedBefore = pathEntryExists(jsonPath);
+				if (existedBefore) {
+					const raw = readRegularJsonNoSymlink<unknown>(jsonPath, "report.json");
+					let existingResults: ReportEntry[];
+					let existingNotice: string | undefined;
+					if (Array.isArray(raw)) {
+						existingResults = raw as ReportEntry[];
+					} else if (isRecord(raw) && Array.isArray(raw.results)) {
+						existingResults = raw.results as ReportEntry[];
+						existingNotice = typeof raw.node_counts_error === "string" ? raw.node_counts_error : undefined;
+					} else {
+						throw new Error(`Existing report.json is malformed: ${jsonPath}`);
+					}
+					const notice = existingNotice ? { node_counts_error: existingNotice } : nodeCounts.error ? { node_counts_error: nodeCounts.error } : {};
+					return {
+						report_json: jsonPath,
+						already_existed: true,
+						results: existingResults,
+						...(nodeCounts.counts ? { node_counts: nodeCounts.counts } : {}),
+						...notice,
+						...(learnedConstraints ? { learned_constraints: learnedConstraints } : {}),
+					};
 				}
-				const notice = existingNotice ? { node_counts_error: existingNotice } : nodeCounts.error ? { node_counts_error: nodeCounts.error } : {};
+				const collected = this.assembleReportEntries(status, undefined);
+				const notice = nodeCounts.error ? { node_counts_error: nodeCounts.error } : {};
+				atomicJson(jsonPath, nodeCounts.error ? { results: collected, ...notice } : collected);
 				return {
 					report_json: jsonPath,
-					already_existed: true,
-					results: existingResults,
+					already_existed: false,
+					results: collected,
+					...(nodeCounts.counts ? { node_counts: nodeCounts.counts } : {}),
+					...notice,
+					...(learnedConstraints ? { learned_constraints: learnedConstraints } : {}),
+				};
+			} catch (error) {
+				const notice = nodeCounts.error ? { node_counts_error: nodeCounts.error } : {};
+				return {
+					report_json: jsonPath,
+					already_existed: existedBefore,
+					results: [],
+					report_error: errorMessage(error),
 					...(nodeCounts.counts ? { node_counts: nodeCounts.counts } : {}),
 					...notice,
 					...(learnedConstraints ? { learned_constraints: learnedConstraints } : {}),
 				};
 			}
-			const collected = this.assembleReportEntries(status, undefined);
-			const notice = nodeCounts.error ? { node_counts_error: nodeCounts.error } : {};
-			atomicJson(jsonPath, nodeCounts.error ? { results: collected, ...notice } : collected);
-			return {
-				report_json: jsonPath,
-				already_existed: false,
-				results: collected,
-				...(nodeCounts.counts ? { node_counts: nodeCounts.counts } : {}),
-				...notice,
-				...(learnedConstraints ? { learned_constraints: learnedConstraints } : {}),
-			};
 		}, undefined, signal);
 	}
 
@@ -5750,7 +5847,7 @@ export class BootstrapService {
 			}
 			this.store.save(manifest);
 			if (manifest.status === "cleaned") {
-				this.store.removeLaunchHandlesRecovery(taskId);
+				this.store.removeLaunchHandlesRecovery(taskId, manifest.session_dir_removed ? undefined : manifest.session_dir);
 			}
 			return manifest;
 		}, undefined, signal);

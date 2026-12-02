@@ -864,11 +864,14 @@ export function describeHandoff(sessionDir: string, source: string, destination:
 }
 
 const DEFAULT_COMS_ACK_TIMEOUT_MS = 5000;
+const MAX_COMS_ACK_TIMEOUT_MS = 2_147_483_647;
 const COMS_LINE_CAP_BYTES = 256 * 1024;
 
 function comsAckTimeoutMs(env: NodeJS.ProcessEnv = process.env): number {
 	const parsed = Number(env.PI_COMS_ACK_TIMEOUT_MS);
-	return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : DEFAULT_COMS_ACK_TIMEOUT_MS;
+	return Number.isFinite(parsed) && parsed > 0
+		? Math.min(Math.floor(parsed), MAX_COMS_ACK_TIMEOUT_MS)
+		: DEFAULT_COMS_ACK_TIMEOUT_MS;
 }
 
 /**
@@ -967,29 +970,35 @@ export async function sendViaUnixComs(params: {
 			}
 		});
 		socket.on("data", chunk => {
-			if (settled) return;
-			const nl = chunk.indexOf(0x0a);
-			const receivedBytes = buf.length + (nl >= 0 ? nl + 1 : chunk.length);
-			if (receivedBytes > COMS_LINE_CAP_BYTES) {
-				finish({
-					delivered: false,
-					error: `coms: delivery unknown: frame too large: exceeds ${COMS_LINE_CAP_BYTES}-byte Coms frame limit`,
-				});
+			let offset = 0;
+			while (!settled && offset < chunk.length) {
+				const slice = chunk.subarray(offset);
+				const nl = slice.indexOf(0x0a);
+				const receivedBytes = buf.length + (nl >= 0 ? nl + 1 : slice.length);
+				if (receivedBytes > COMS_LINE_CAP_BYTES) {
+					finish({
+						delivered: false,
+						error: `coms: delivery unknown: frame too large: exceeds ${COMS_LINE_CAP_BYTES}-byte Coms frame limit`,
+					});
+					return;
+				}
+				if (nl < 0) {
+					buf = Buffer.concat([buf, slice]);
+					return;
+				}
+				const line = Buffer.concat([buf, slice.subarray(0, nl)]).toString("utf8").trim();
+				buf = Buffer.alloc(0);
+				offset += nl + 1;
+				if (!line) continue;
+				try {
+					const parsed = JSON.parse(line) as { type?: string; error?: string };
+					if (parsed.type === "ack") finish({ delivered: true, msgId });
+					else if (parsed.type === "nack") finish({ delivered: false, error: `coms: refused: ${parsed.error || "rejected"}` });
+					else finish({ delivered: false, error: `coms: delivery unknown: unexpected Coms response type ${String(parsed.type)}` });
+				} catch (err) {
+					finish({ delivered: false, error: `coms: delivery unknown: ${errorMessage(err)}` });
+				}
 				return;
-			}
-			if (nl < 0) {
-				buf = Buffer.concat([buf, chunk]);
-				return;
-			}
-			const line = Buffer.concat([buf, chunk.subarray(0, nl)]).toString("utf8").trim();
-			if (!line) return;
-			try {
-				const parsed = JSON.parse(line) as { type?: string; error?: string };
-				if (parsed.type === "ack") finish({ delivered: true, msgId });
-				else if (parsed.type === "nack") finish({ delivered: false, error: `coms: refused: ${parsed.error || "rejected"}` });
-				else finish({ delivered: false, error: `coms: delivery unknown: unexpected Coms response type ${String(parsed.type)}` });
-			} catch (err) {
-				finish({ delivered: false, error: `coms: delivery unknown: ${errorMessage(err)}` });
 			}
 		});
 		socket.on("connect", () => {

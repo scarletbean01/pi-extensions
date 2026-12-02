@@ -51,6 +51,8 @@ import { evaluateNodeVerification } from "./verification.ts";
 
 const MAX_STDOUT_CAPTURE_BYTES = 512 * 1024;
 const MAX_EXCERPT_CHARS = 1000;
+const MAX_STRUCTURED_DEPTH = 32;
+const MAX_ENVELOPE_ITEMS = 64;
 
 interface InboundComsMessage {
 	sender_session?: string;
@@ -120,18 +122,70 @@ function sanitizeAndClipString(text: string): string {
 	return clipCodePoints(sanitizeExcerptControlChars(text), MAX_EXCERPT_CHARS);
 }
 
-function sanitizeStructuredValue(value: unknown): unknown {
+function sanitizeStructuredValue(value: unknown, depth = 0): unknown {
+	if (depth > MAX_STRUCTURED_DEPTH) {
+		throw new Error(`Structured envelope exceeds maximum depth (${MAX_STRUCTURED_DEPTH})`);
+	}
 	if (typeof value === "string") return sanitizeAndClipString(value);
-	if (Array.isArray(value)) return value.map(item => sanitizeStructuredValue(item));
+	if (Array.isArray(value)) {
+		return value.slice(0, MAX_ENVELOPE_ITEMS).map(item => sanitizeStructuredValue(item, depth + 1));
+	}
 	if (isRecord(value)) {
 		const out: Record<string, unknown> = {};
+		let count = 0;
 		for (const key of Object.keys(value)) {
 			if (key === "__proto__") continue;
-			out[sanitizeAndClipString(key)] = sanitizeStructuredValue(value[key]);
+			if (count >= MAX_ENVELOPE_ITEMS) break;
+			count++;
+			out[sanitizeAndClipString(key)] = sanitizeStructuredValue(value[key], depth + 1);
 		}
 		return out;
 	}
 	return value;
+}
+
+function validatePayloadDepthAndDropProto(value: unknown, depth = 0): unknown {
+	if (depth > MAX_STRUCTURED_DEPTH) {
+		throw new Error(`Structured envelope exceeds maximum depth (${MAX_STRUCTURED_DEPTH})`);
+	}
+	if (Array.isArray(value)) {
+		return value.map(item => validatePayloadDepthAndDropProto(item, depth + 1));
+	}
+	if (isRecord(value)) {
+		const out: Record<string, unknown> = {};
+		for (const key of Object.keys(value)) {
+			if (key === "__proto__") continue;
+			out[key] = validatePayloadDepthAndDropProto(value[key], depth + 1);
+		}
+		return out;
+	}
+	return value;
+}
+
+function sanitizeEnvelopeStringList(items: unknown[] | undefined): string[] | undefined {
+	if (!items) return undefined;
+	const out: string[] = [];
+	for (const item of items.slice(0, MAX_ENVELOPE_ITEMS)) {
+		const sanitized = sanitizeStructuredValue(item);
+		if (typeof sanitized === "string") {
+			out.push(sanitized);
+		} else if (sanitized !== undefined && sanitized !== null) {
+			const encoded = JSON.stringify(sanitized);
+			out.push(sanitizeAndClipString(encoded ?? String(sanitized)));
+		}
+	}
+	return out;
+}
+
+function sanitizeEnvelopeMetadata(parsed: ParsedStdoutPayload): {
+	metrics?: Record<string, number>;
+	warnings?: string[];
+	next_steps?: string[];
+} {
+	const warnings = sanitizeEnvelopeStringList(parsed.warnings);
+	const next_steps = sanitizeEnvelopeStringList(parsed.next_steps);
+	const metrics = parsed.metrics !== undefined ? (sanitizeStructuredValue(parsed.metrics) as Record<string, number>) : undefined;
+	return { metrics, warnings, next_steps };
 }
 
 function discoverDeclaredArtifacts(
@@ -207,15 +261,18 @@ function parseCommandResultFromStdout(
 	decisionLoop?: ReviewLoop,
 ): BootstrapResult {
 	const parsed = parseStdoutJsonPayload(stdout);
-	let summary = parsed.summary ?? `Command ${config.command} exited with code 0`;
+	const defaultSummary = `Command ${config.command} exited with code 0`;
+	let summary = parsed.summary !== undefined ? (clipExcerpt(parsed.summary) ?? defaultSummary) : defaultSummary;
 	let detail = parsed.detail !== undefined
 		? sanitizeExcerptControlChars(parsed.detail)
-		: (clipExcerpt(stdout) ?? `Command ${config.command} succeeded with no output.`);
-	let outputs = parsed.outputs ? { ...parsed.outputs } : undefined;
-	let artifacts = parsed.artifacts;
-	const metrics = parsed.metrics;
-	const warnings = parsed.warnings;
-	const next_steps = parsed.next_steps;
+		: (evidence.stdout_excerpt ?? clipExcerpt(stdout) ?? `Command ${config.command} succeeded with no output.`);
+	let outputs = parsed.outputs !== undefined
+		? (validatePayloadDepthAndDropProto(parsed.outputs) as Record<string, unknown>)
+		: undefined;
+	let artifacts = parsed.artifacts !== undefined
+		? (validatePayloadDepthAndDropProto(parsed.artifacts) as ArtifactMetadata[])
+		: undefined;
+	const { metrics, warnings, next_steps } = sanitizeEnvelopeMetadata(parsed);
 	const declaredStatus = parsed.declaredStatus;
 
 	if (artifacts === undefined) {
@@ -233,11 +290,11 @@ function parseCommandResultFromStdout(
 		summary = `Command exited 0 with non-success status (${declaredStatus})`;
 		if (decisionLoop && outputs) delete outputs[decisionLoop.field];
 	} else if (decisionLoop) {
-		if (outputs && Object.hasOwn(outputs, decisionLoop.field) && outputs[decisionLoop.field] !== decisionLoop.approve) {
+		if (parsed.outputs && Object.hasOwn(parsed.outputs, decisionLoop.field) && parsed.outputs[decisionLoop.field] !== decisionLoop.approve) {
 			status = "failure";
-			summary = `Command exited 0 but stdout output ${JSON.stringify(decisionLoop.field)} (${JSON.stringify(outputs[decisionLoop.field])}) contradicted approve verdict (${JSON.stringify(decisionLoop.approve)})`;
+			summary = `Command exited 0 but stdout output ${JSON.stringify(decisionLoop.field)} (${JSON.stringify(parsed.outputs[decisionLoop.field])}) contradicted approve verdict (${JSON.stringify(decisionLoop.approve)})`;
 			detail = `${summary}\n${detail}`;
-			delete outputs[decisionLoop.field];
+			if (outputs) delete outputs[decisionLoop.field];
 		} else {
 			outputs = { ...(outputs ?? {}), [decisionLoop.field]: decisionLoop.approve };
 		}
@@ -291,8 +348,8 @@ function buildNonZeroDecisionResult(
 	evidence: CommandEvidence,
 	decisionLoop: ReviewLoop,
 ): BootstrapResult {
-	const stdoutEx = clipExcerpt(stdoutText);
-	const stderrEx = clipExcerpt(stderrText);
+	const stdoutEx = evidence.stdout_excerpt;
+	const stderrEx = evidence.stderr_excerpt;
 	const excerptBlock = [stderrEx ? `stderr:\n${stderrEx}` : undefined, stdoutEx ? `stdout:\n${stdoutEx}` : undefined].filter(Boolean).join("\n\n");
 	const expectedReject = decisionLoop.reject_exit_codes
 		? decisionLoop.reject_exit_codes.includes(exitCode)
@@ -333,8 +390,13 @@ function buildNonZeroDecisionResult(
 		};
 	}
 
-	const outputs: Record<string, unknown> = { ...(parsed.outputs ?? {}), [decisionLoop.field]: decisionLoop.reject };
-	const artifacts = parsed.artifacts ?? discoverDeclaredArtifacts(config.output_contract, config.project_cwd, config.session_dir);
+	const validatedOutputs = parsed.outputs !== undefined
+		? (validatePayloadDepthAndDropProto(parsed.outputs) as Record<string, unknown>)
+		: undefined;
+	const outputs: Record<string, unknown> = { ...(validatedOutputs ?? {}), [decisionLoop.field]: decisionLoop.reject };
+	const artifacts = parsed.artifacts !== undefined
+		? (validatePayloadDepthAndDropProto(parsed.artifacts) as ArtifactMetadata[])
+		: discoverDeclaredArtifacts(config.output_contract, config.project_cwd, config.session_dir);
 	const enrichedArtifacts = enrichArtifactsWithProvenance(artifacts, config.project_cwd, config.session_dir, {
 		node_id: config.node_id,
 		attempt_id: config.attempt_id ?? config.instance_id,
@@ -348,9 +410,7 @@ function buildNonZeroDecisionResult(
 	const detail = parsed.detail !== undefined
 		? [clippedDetail ?? `Command ${config.command} exited with code ${exitCode} (${decisionLoop.field}=${decisionLoop.reject})`, excerptBlock].filter(Boolean).join("\n\n")
 		: [`Command ${config.command} exited with code ${exitCode} (${decisionLoop.field}=${decisionLoop.reject})`, excerptBlock].filter(Boolean).join("\n");
-	const warnings = parsed.warnings?.map(w => (typeof w === "string" ? sanitizeAndClipString(w) : sanitizeStructuredValue(w) as string));
-	const nextSteps = parsed.next_steps?.map(s => (typeof s === "string" ? sanitizeAndClipString(s) : sanitizeStructuredValue(s) as string));
-	const metrics = parsed.metrics !== undefined ? (sanitizeStructuredValue(parsed.metrics) as Record<string, number>) : undefined;
+	const { metrics, warnings, next_steps: nextSteps } = sanitizeEnvelopeMetadata(parsed);
 
 	const candidate: BootstrapResult = {
 		agent_name: config.persona_name,
@@ -940,6 +1000,8 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 			: missingExitObservation
 			? "command exited without exit code or signal observation"
 			: undefined;
+		const stdoutExcerpt = clipExcerpt(stdoutText);
+		const stderrExcerpt = clipExcerpt(stderrText);
 		const evidence: CommandEvidence = {
 			version: 1,
 			command: cmd,
@@ -956,8 +1018,8 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 			...(pgKilled ? { process_group_killed: true } : {}),
 			stdout_bytes: stdoutBytes,
 			stderr_bytes: stderrBytes,
-			...(clipExcerpt(stdoutText) ? { stdout_excerpt: clipExcerpt(stdoutText) } : {}),
-			...(clipExcerpt(stderrText) ? { stderr_excerpt: clipExcerpt(stderrText) } : {}),
+			...(stdoutExcerpt ? { stdout_excerpt: stdoutExcerpt } : {}),
+			...(stderrExcerpt ? { stderr_excerpt: stderrExcerpt } : {}),
 		};
 
 		if (cancelErrorReason) {
@@ -995,7 +1057,7 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 				node_id: config.node_id,
 				status: "failure",
 				summary: timedOutReason,
-				detail: [timedOutReason, clipExcerpt(stderrText), clipExcerpt(stdoutText)].filter(Boolean).join("\n"),
+				detail: [timedOutReason, stderrExcerpt, stdoutExcerpt].filter(Boolean).join("\n"),
 				command_evidence: evidence,
 			};
 		} else if (spawnError || terminationError || childResult.signal !== null) {
@@ -1009,25 +1071,39 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 				node_id: config.node_id,
 				status: "failure",
 				summary: why,
-				detail: [why, clipExcerpt(stderrText), clipExcerpt(stdoutText)].filter(Boolean).join("\n"),
+				detail: [why, stderrExcerpt, stdoutExcerpt].filter(Boolean).join("\n"),
 				command_evidence: evidence,
 			};
-		} else if (childResult.exitCode !== 0) {
-			if (decisionLoop && childResult.exitCode !== null) {
-				result = buildNonZeroDecisionResult(childResult.exitCode, stdoutText, stderrText, config, evidence, decisionLoop);
-			} else {
-				const why = `Command exited with code ${childResult.exitCode}`;
+		} else {
+			try {
+				if (childResult.exitCode !== 0) {
+					if (decisionLoop && childResult.exitCode !== null) {
+						result = buildNonZeroDecisionResult(childResult.exitCode, stdoutText, stderrText, config, evidence, decisionLoop);
+					} else {
+						const why = `Command exited with code ${childResult.exitCode}`;
+						result = {
+							agent_name: config.persona_name,
+							node_id: config.node_id,
+							status: "failure",
+							summary: why,
+							detail: [why, stderrExcerpt, stdoutExcerpt].filter(Boolean).join("\n"),
+							command_evidence: evidence,
+						};
+					}
+				} else {
+					result = parseCommandResultFromStdout(stdoutText, config, evidence, decisionLoop);
+				}
+			} catch (envelopeErr) {
+				const why = `Command stdout envelope is invalid: ${errorMessage(envelopeErr)}`;
 				result = {
 					agent_name: config.persona_name,
 					node_id: config.node_id,
 					status: "failure",
 					summary: why,
-					detail: [why, clipExcerpt(stderrText), clipExcerpt(stdoutText)].filter(Boolean).join("\n"),
+					detail: [why, stderrExcerpt, stdoutExcerpt].filter(Boolean).join("\n"),
 					command_evidence: evidence,
 				};
 			}
-		} else {
-			result = parseCommandResultFromStdout(stdoutText, config, evidence, decisionLoop);
 		}
 		return { result, evidence };
 	};
@@ -1184,6 +1260,7 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 			};
 			if (result.status === "failure") publishFailure(result.summary);
 
+			// Deliberately omit contracts.ts's roster fallback: team runs share a roster with no deliverable outbound edges.
 			const outbound = config.outbound_edges ?? (config.successor ? [config.successor] : []);
 			let suppressHandoff = false;
 			if (loop) {

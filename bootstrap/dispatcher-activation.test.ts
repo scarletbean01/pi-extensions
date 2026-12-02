@@ -562,3 +562,50 @@ test("startup skips FIFO at a finished factory run progress file without blockin
 		try { unlinkSync(progressFifo); } catch { /* already cleaned */ }
 	}
 });
+
+test("factory list validates busy_timeout_ms bounds and startup discovery passes busy_timeout_ms: 200", async t => {
+	const f = dispatcherFixture(t);
+	const ops = factoryOperations(defaultFactoryStorePath(), f.service);
+	assert.deepEqual(ops({ action: "list", busy_timeout_ms: 0 }), []);
+	assert.deepEqual(ops({ action: "list", busy_timeout_ms: 5000 }), []);
+	for (const bad of [5001, -1, 1.5, "7"]) {
+		assert.throws(
+			() => ops({ action: "list", busy_timeout_ms: bad as any }),
+			/busy_timeout_ms.*integer between 0 and 5000/,
+			`expected validation error for busy_timeout_ms=${JSON.stringify(bad)}`,
+		);
+	}
+
+	const model = { provider: "provider", id: "model", thinkingLevel: "medium" as const };
+	ops({ action: "publish", name: "lock-probe", sessionModel: model, draft: {
+		topology: "team", task: "Lock test", project_cwd: f.cwd,
+		agents: [{ node_id: "b", persona: "builder", sub_task: "Build" }],
+	} });
+	const dbPath = defaultFactoryStorePath();
+	const { spawn } = await import("node:child_process");
+	const holder = spawn(process.execPath, ["-e", `
+		const { DatabaseSync } = require("node:sqlite");
+		const db = new DatabaseSync(process.argv[1]);
+		db.exec("PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE;");
+		process.stdout.write("LOCKED\\n");
+		setInterval(() => {}, 1000);
+	`, dbPath], { stdio: ["ignore", "pipe", "pipe"] });
+	t.after(() => { try { holder.kill("SIGKILL"); } catch { /* ignore */ } });
+	await new Promise<void>((resolve, reject) => {
+		let out = "";
+		holder.stdout.on("data", d => {
+			out += d.toString();
+			if (out.includes("LOCKED")) resolve();
+		});
+		holder.once("error", reject);
+		holder.once("exit", code => reject(new Error(`lock holder exited early: ${code}`)));
+	});
+
+	const startedAt = Date.now();
+	const d = f.load(f.cwd);
+	await d.start();
+	const elapsed = Date.now() - startedAt;
+	// With busy_timeout_ms: 200, startup gives up quickly (~200ms) instead of stalling for 5000ms.
+	assert.ok(elapsed < 2000, `startup discovery stalled under SQLite lock (${elapsed}ms); expected busy_timeout_ms: 200`);
+	assert.ok(!d.active.includes("factory_inspect"), "exclusive-locked store during startup timeout stays fail-closed");
+});

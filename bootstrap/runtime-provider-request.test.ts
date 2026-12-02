@@ -345,9 +345,11 @@ test("real Pi 2-node review loop sends byte-identical wire systemPrompt on attem
 	}
 	assert.equal(JSON.parse(readFileSync(resultPath(root, "a1-build.2"), "utf8")).result.detail, "", "omitted detail must persist as empty string");
 
-	// 1. Byte-identical wire systemPrompt across attempt 1 and attempt 2 for both parked loop agents!
+	// 1. Byte-identical wire systemPrompt and tools across attempt 1 and attempt 2 for both parked loop agents!
 	assert.equal(b2.systemPrompt, b1.systemPrompt, "Builder wire systemPrompt must be byte-identical across attempt 1 and attempt 2");
 	assert.equal(r2.systemPrompt, r1.systemPrompt, "Reviewer wire systemPrompt must be byte-identical across attempt 1 and attempt 2");
+	assert.deepEqual(b2.tools, b1.tools, "Builder wire tools must be identical across attempt 1 and attempt 2");
+	assert.deepEqual(r2.tools, r1.tools, "Reviewer wire tools must be identical across attempt 1 and attempt 2");
 
 	// 2. Shared prefix (Pi basePrompt + static Bootstrap contract) is byte-identical across builder and reviewer personas!
 	const splitAtPersona = (sys: string, personaText: string) => sys.split(`\n\n${personaText}\n\n`)[0]!;

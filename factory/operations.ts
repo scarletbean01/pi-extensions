@@ -209,7 +209,7 @@ function requireAuthority(authority: unknown): AuthorityRecord {
 	return record;
 }
 
-type List = { action: "list"; all?: boolean; include_damaged?: boolean };
+type List = { action: "list"; all?: boolean; include_damaged?: boolean; busy_timeout_ms?: number };
 type Identities = { action: "identities" };
 type Inspect = { action: "inspect"; factory_id: string; version?: string };
 type PublicationTarget = { action: "publication_target"; factory_id: string };
@@ -7319,6 +7319,9 @@ export function factoryOperations(
 			if (request.include_damaged !== undefined && typeof request.include_damaged !== "boolean") {
 				throw new Error('Factory list "include_damaged" must be a boolean');
 			}
+			if (request.busy_timeout_ms !== undefined && (!Number.isInteger(request.busy_timeout_ms) || request.busy_timeout_ms < 0 || request.busy_timeout_ms > 5000)) {
+				throw new Error('Factory list "busy_timeout_ms" must be an integer between 0 and 5000');
+			}
 		}
 		if (request.action === "verify_manager") requireAuthority(request.authority);
 		assertNoSymlinkComponents(path);
@@ -7332,7 +7335,8 @@ export function factoryOperations(
 		if (hasCoord) assertPassiveDatabase(coordPath);
 		const db = openPassiveDatabase(path);
 		try {
-			db.exec("PRAGMA busy_timeout = 5000");
+			const busyTimeoutMs = request.action === "list" && request.busy_timeout_ms !== undefined ? request.busy_timeout_ms : 5000;
+			db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs}`);
 			if (hasCoord) db.prepare("ATTACH DATABASE ? AS coord").run(coordPath);
 			db.exec("PRAGMA query_only = ON; BEGIN");
 			const version = schemaVersion(db);
