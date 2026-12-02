@@ -11,7 +11,7 @@ Spec: `../spec.md` (user story 41; Testing Decisions: Seam 4; Further Notes).
 - [ ] Full deterministic and runtime bootstrap test suites pass cleanly under bounded timeouts with zero leaked home/tmp artifacts.
 - [ ] The committed token benchmark doc records before/after dispatcher tool schema sizes (idle and active) and repeated matched runs for no-op, parallel reads, reads + join, model-dispatched parallel reads, and the new 2-node review-loop workload (reporting parent turns, worker uncached/cached/output tokens, cache share, and Pi-estimated cost, with private prompt material redacted per the existing redaction contract if transcripts are retained).
 - [ ] The review-loop benchmark demonstrates KV-cache reuse on attempt 2 of the parked loop-body agent compared to the pre-change baseline.
-- [ ] Bootstrap documentation, factory version documentation, and the `bootstrap` / `orchestrator` skills accurately document the new persona prompt prefix order, isolated launch default & escape hatch, `decision` shorthand, command decision nodes, staged `plan_id`, `auto_report`, and lazy dispatcher tool activation.
+- [x] Bootstrap documentation, factory version documentation, and the `bootstrap` / `orchestrator` skills accurately document the new persona prompt prefix order, isolated launch default & escape hatch, `decision` shorthand, command decision nodes, staged `plan_id`, `auto_report`, and lazy dispatcher tool activation.
 
 ## Progress note: part A merged (ticket head 5ed1d7c)
 
