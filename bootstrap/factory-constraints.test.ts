@@ -454,10 +454,10 @@ test("standalone opt-in fails closed on overflow and works with lanes + command 
 	await dep.start();
 	await cmd.start();
 	await cmd.beforeStart();
-	await cmd.waitUntilSettled();
 	await rev.beforeStart(notification(cmd, rev));
 	await rev.deliverFollowUps();
 	await rev.complete({ status: "success", summary: "ok", detail: "ok", outputs: { verdict: "approve" } });
+	await cmd.waitUntilSettled();
 	await dep.beforeStart(notification(rev, dep));
 	await dep.deliverFollowUps();
 	await dep.complete({ status: "success", summary: "deployed", detail: "ok" });

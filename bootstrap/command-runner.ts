@@ -104,10 +104,34 @@ function sanitizeExcerptControlChars(text: string): string {
 	return out;
 }
 
+function clipCodePoints(text: string, maxCodePoints = MAX_EXCERPT_CHARS): string {
+	const cps = Array.from(text);
+	if (cps.length <= maxCodePoints) return text;
+	return `${cps.slice(0, Math.max(0, maxCodePoints - 1)).join("")}…`;
+}
+
 function clipExcerpt(text: string): string | undefined {
 	const sanitized = sanitizeExcerptControlChars(text).trim();
 	if (!sanitized) return undefined;
-	return sanitized.length <= MAX_EXCERPT_CHARS ? sanitized : `${sanitized.slice(0, MAX_EXCERPT_CHARS - 1)}…`;
+	return clipCodePoints(sanitized, MAX_EXCERPT_CHARS);
+}
+
+function sanitizeAndClipString(text: string): string {
+	return clipCodePoints(sanitizeExcerptControlChars(text), MAX_EXCERPT_CHARS);
+}
+
+function sanitizeStructuredValue(value: unknown): unknown {
+	if (typeof value === "string") return sanitizeAndClipString(value);
+	if (Array.isArray(value)) return value.map(item => sanitizeStructuredValue(item));
+	if (isRecord(value)) {
+		const out: Record<string, unknown> = {};
+		for (const key of Object.keys(value)) {
+			if (key === "__proto__") continue;
+			out[sanitizeAndClipString(key)] = sanitizeStructuredValue(value[key]);
+		}
+		return out;
+	}
+	return value;
 }
 
 function discoverDeclaredArtifacts(
@@ -317,10 +341,16 @@ function buildNonZeroDecisionResult(
 		instance_id: config.instance_id,
 	});
 	const defaultSummary = `Command ${config.command} exited with code ${exitCode} (rejected: ${decisionLoop.reject})`;
-	const summary = parsed.summary ?? defaultSummary;
+	const summary = parsed.summary !== undefined
+		? (clipExcerpt(parsed.summary) ?? defaultSummary)
+		: defaultSummary;
+	const clippedDetail = parsed.detail !== undefined ? clipExcerpt(parsed.detail) : undefined;
 	const detail = parsed.detail !== undefined
-		? sanitizeExcerptControlChars(parsed.detail)
+		? [clippedDetail ?? `Command ${config.command} exited with code ${exitCode} (${decisionLoop.field}=${decisionLoop.reject})`, excerptBlock].filter(Boolean).join("\n\n")
 		: [`Command ${config.command} exited with code ${exitCode} (${decisionLoop.field}=${decisionLoop.reject})`, excerptBlock].filter(Boolean).join("\n");
+	const warnings = parsed.warnings?.map(w => (typeof w === "string" ? sanitizeAndClipString(w) : sanitizeStructuredValue(w) as string));
+	const nextSteps = parsed.next_steps?.map(s => (typeof s === "string" ? sanitizeAndClipString(s) : sanitizeStructuredValue(s) as string));
+	const metrics = parsed.metrics !== undefined ? (sanitizeStructuredValue(parsed.metrics) as Record<string, number>) : undefined;
 
 	const candidate: BootstrapResult = {
 		agent_name: config.persona_name,
@@ -330,9 +360,9 @@ function buildNonZeroDecisionResult(
 		detail,
 		...(enrichedArtifacts !== undefined ? { artifacts: enrichedArtifacts } : {}),
 		outputs,
-		...(parsed.metrics !== undefined ? { metrics: parsed.metrics } : {}),
-		...(parsed.warnings !== undefined ? { warnings: parsed.warnings } : {}),
-		...(parsed.next_steps !== undefined ? { next_steps: parsed.next_steps } : {}),
+		...(metrics !== undefined ? { metrics } : {}),
+		...(warnings !== undefined ? { warnings } : {}),
+		...(nextSteps !== undefined ? { next_steps: nextSteps } : {}),
 		command_evidence: evidence,
 	};
 
@@ -437,19 +467,27 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 		run_id: cfg.task_id,
 		node_id: cfg.node_id,
 		persona_name: cfg.persona_name,
-		attempt_id: cfg.attempt_id,
+		...(cfg.attempt_id !== undefined ? { attempt_id: cfg.attempt_id } : {}),
 		instance_id: cfg.instance_id,
 	});
 
 	const readCancellation = (cfg = config): { cancelled: boolean; reason?: string; error?: string } => {
+		const expected = cancelIdentity(cfg);
+		const claim = readOutcomeClaimSafe(cfg.session_dir, expected, activeKey(cfg));
+		if (claim.error) return { cancelled: false, error: claim.error };
+		if (claim.claim?.outcome === "completed") return { cancelled: false };
 		const ff = readFailFast(cfg.session_dir, cfg.task_id, cfg.token);
 		if (ff.error) return { cancelled: false, error: ff.error };
-		const node = readCancelRecordSafe(cfg.session_dir, cancelIdentity(cfg));
+		const node = readCancelRecordSafe(cfg.session_dir, cfg.review_plan ? { ...expected, attempt_id: undefined } : expected);
 		if (node.error) return { cancelled: false, error: node.error };
-		if (node.record) return { cancelled: true, reason: node.record.reason };
-		const run = readRunCancelRecordSafe(cfg.session_dir, cfg.task_id, cfg.token);
+		const rec = node.record;
+		if (rec && (!cfg.review_plan || !rec.identity.attempt_id || rec.identity.attempt_id === expected.attempt_id)) {
+			return { cancelled: true, reason: rec.reason };
+		}
+		const run = readRunCancelRecordSafe(cfg.session_dir, cfg.task_id);
 		if (run.error) return { cancelled: false, error: run.error };
 		if (run.record) return { cancelled: true, reason: run.record.reason };
+		if (claim.claim?.outcome === "cancelled") return { cancelled: true, reason: "Cancelled concurrently with completion" };
 		if (ff.record && ff.record.cause.instance_id !== cfg.instance_id) {
 			return { cancelled: true, reason: `Cancelled by fail-fast policy after ${ff.record.cause.node_id} failed: ${ff.record.cause.reason}` };
 		}

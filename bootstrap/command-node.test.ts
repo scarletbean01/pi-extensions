@@ -15,7 +15,7 @@ import { sourceExpectation } from "./node-admission.ts";
 import { evaluateOwnershipDependencies, failFastPath, ownershipPath, ownershipRecord, parseOwnershipRecord } from "./ownership.ts";
 import { formatPlan } from "./reporting.ts";
 import {
-	atomicJson, COMMAND_VERSION, commandProcessGroupPath, dispositionPath, parseManifest, parseWorkerConfig, processStartTime,
+	atomicJson, COMMAND_VERSION, commandProcessGroupPath, dispositionPath, parseManifest, parseWorkerConfig, processGroupAlive, processStartTime,
 	type BootstrapManifest, type WorkerConfig,
 } from "./session-store.ts";
 import * as previousV5 from "./test-support/previous-v5-session-store.ts";
@@ -4869,6 +4869,274 @@ test("Command decision node: real subprocess + real Unix Coms sockets revision l
 	assert.equal(checkNode.kind, "command");
 	assert.equal((checkNode.decision as any).field, "verdict");
 	assert.deepEqual((checkNode.decision as any).reject_exit_codes, [1]);
+
+	const auth = createManagerAuthority({ pi_session_id: "cmd-decision-launch" });
+	factory({ action: "resume", factory_id: receipt.factory_id, authority: auth });
+	factory({ action: "submit", factory_id: receipt.factory_id, reference: "cmd-launch-1", brief: "Launch command decision", authority: auth });
+	const launched = await factory({ action: "launch", factory_id: receipt.factory_id, authority: auth });
+	revokeManagerAuthority(auth);
+	assert.equal(launched.manifest.review_plan?.loops.length, 1);
+	assert.equal(launched.manifest.review_plan?.loops[0].field, "verdict");
+	assert.equal(launched.manifest.review_plan?.loops[0].reject, "changes_requested");
+	assert.deepEqual(launched.manifest.review_plan?.loops[0].reject_exit_codes, [1]);
+});
+
+test("Fix round 1 (BLOCKING 1): cancelling running or parked command loop members records cancelled and rejects genuinely mismatched cancel records", async t => {
+	// (a) Cancel DURING a running command decision node -> cancelled (never needs_attention), pgid dead, ownership released, no revision spent
+	{
+		const f = serviceFixture(t, ["first"], { independentStateRoots: true });
+		const run = await f.service.generate({
+			topology: "graph",
+			task: "Cancel running command decision",
+			project_cwd: f.cwd,
+			agents: [
+				{ node_id: "build", persona: "first", sub_task: "Build" },
+				{
+					kind: "command",
+					node_id: "gate",
+					depends_on: ["build"],
+					write_paths: ["src"],
+					command: process.execPath,
+					args: ["-e", "setTimeout(() => {}, 10000)"],
+					decision: { on_reject: "build", max_revisions: 2 },
+				},
+			],
+		}, model);
+		assert.equal(run.status, "applied", run.error);
+		const build = workerFromConfig(t, join(run.session_dir, "a1-build.config.json"), { model });
+		const gate = createCommandDriver(join(run.session_dir, "a2-gate.config.json"), { skipComsServer: true, pollMs: 15 });
+		t.after(() => gate.shutdown("quit"));
+		await build.start();
+		await build.beforeStart();
+		await gate.start();
+		await build.complete({ status: "success", summary: "Built", detail: "ok" });
+		const wakePromise = gate.beforeStart({
+			systemPrompt: "BASE",
+			messageType: "custom",
+			message: {
+				customType: "coms-inbound",
+				details: { sender_session: "session-a1-build" },
+				content: build.sent.findLast(c => c.name === "coms_send")!.params.prompt,
+			},
+		});
+		const pgFile = commandProcessGroupPath(run.session_dir, "a2-gate.1");
+		for (let i = 0; i < 100 && !existsSync(pgFile); i++) await new Promise(r => setTimeout(r, 15));
+		assert.equal(existsSync(pgFile), true, "running command decision node must publish .pgid.json");
+		const pg = readJson<any>(pgFile);
+		await f.service.cancel(run.task_id, { cwd: f.cwd, agents: ["gate"], reason: "Operator cancelled running gate" });
+		await Promise.all([wakePromise, gate.waitUntilSettled()]);
+
+		assert.equal(processGroupAlive(pg.pgid, pg.start_time), false, "cancelled command pgid must be killed");
+		assert.equal(existsSync(resultPath(run.session_dir, "a2-gate.1")), false);
+		const disp = readJson<any>(dispositionPath(run.session_dir, "a2-gate.1"));
+		assert.equal(disp.state, "cancelled");
+		assert.equal(disp.reason, "Operator cancelled running gate");
+		assert.equal(parseOwnershipRecord(readJson(ownershipPath(run.session_dir, "a2-gate")), { run_id: run.task_id, instance_id: "a2-gate" }).state, "released");
+		assert.equal(revisionReserved(run.session_dir, run.task_id, run.review_plan!.loops[0], 2), false);
+		const st = f.service.status(run.task_id, f.cwd);
+		assert.equal(st.agents.find(a => a.node_id === "gate")?.execution, "cancelled");
+	}
+
+	// (b) Cancel while a command member of a loop is PARKED waiting for revision -> cancelled on reserved attempt 2 (never needs_attention)
+	{
+		const f = serviceFixture(t, [], { independentStateRoots: true });
+		const run = await f.service.generate({
+			topology: "graph",
+			task: "Cancel parked command loop member",
+			project_cwd: f.cwd,
+			agents: [
+				{
+					kind: "command",
+					node_id: "cmd_build",
+					write_paths: ["src"],
+					command: process.execPath,
+					args: ["-e", "process.exit(0)"],
+				},
+				{
+					kind: "command",
+					node_id: "cmd_gate",
+					depends_on: ["cmd_build"],
+					command: process.execPath,
+					args: ["-e", "process.exit(1)"],
+					decision: { on_reject: "cmd_build", max_revisions: 2 },
+				},
+			],
+		}, model);
+		assert.equal(run.status, "applied", run.error);
+		const cmdBuildInst = run.pane_manifest.find(e => e.node_id === "cmd_build")!.instance_id;
+		const cmdGateInst = run.pane_manifest.find(e => e.node_id === "cmd_gate")!.instance_id;
+		const cmdBuild = createCommandDriver(join(run.session_dir, `${cmdBuildInst}.config.json`), { skipComsServer: true, pollMs: 15 });
+		const cmdGate = createCommandDriver(join(run.session_dir, `${cmdGateInst}.config.json`), { skipComsServer: true, pollMs: 15 });
+		t.after(() => cmdBuild.shutdown("quit"));
+		t.after(() => cmdGate.shutdown("quit"));
+		await cmdBuild.start();
+		await cmdGate.start();
+		await cmdBuild.beforeStart();
+		await cmdGate.beforeStart({
+			systemPrompt: "BASE",
+			messageType: "custom",
+			message: {
+				customType: "coms-inbound",
+				details: { sender_session: `session-${cmdBuildInst}` },
+				content: cmdBuild.sent.findLast(c => c.name === "coms_send")!.params.prompt,
+			},
+		});
+		// cmdBuild is now parked waiting on attempt 2, while cmdGate finished attempt 1 (reject -> reserved attempt 2) and is also parked
+		assert.equal(revisionReserved(run.session_dir, run.task_id, run.review_plan!.loops[0], 2), true);
+		await f.service.cancel(run.task_id, { cwd: f.cwd, agents: ["cmd_build"], reason: "Cancelled parked command loop member" });
+		await Promise.all([cmdBuild.waitUntilSettled(), cmdGate.waitUntilSettled()]);
+
+		const bDisp = readJson<any>(dispositionPath(run.session_dir, `${cmdBuildInst}.2`));
+		assert.equal(bDisp.state, "cancelled");
+		assert.equal(bDisp.reason, "Cancelled parked command loop member");
+		assert.equal(parseOwnershipRecord(readJson(ownershipPath(run.session_dir, cmdBuildInst)), { run_id: run.task_id, instance_id: cmdBuildInst }).state, "released");
+		assert.equal(f.service.status(run.task_id, f.cwd).agents.find(a => a.node_id === "cmd_build")?.execution, "cancelled");
+	}
+
+	// (c) Non-review command node cancel unchanged, and genuinely mismatched cancel record still fails closed as needs_attention
+	{
+		const f = serviceFixture(t, [], { independentStateRoots: true });
+		const plainRun = await f.service.generate({
+			topology: "graph",
+			task: "Plain non-review command cancel",
+			project_cwd: f.cwd,
+			agents: [
+				{
+					kind: "command",
+					node_id: "job",
+					write_paths: ["src"],
+					command: process.execPath,
+					args: ["-e", "setTimeout(() => {}, 10000)"],
+				},
+			],
+		}, model);
+		const dJob = createCommandDriver(join(plainRun.session_dir, "a1-job.config.json"), { skipComsServer: true, pollMs: 15 });
+		t.after(() => dJob.shutdown("quit"));
+		await dJob.start();
+		const jobRun = dJob.beforeStart();
+		const jobPgFile = commandProcessGroupPath(plainRun.session_dir, "a1-job");
+		for (let i = 0; i < 100 && !existsSync(jobPgFile); i++) await new Promise(r => setTimeout(r, 15));
+		assert.equal(existsSync(jobPgFile), true);
+		await f.service.cancel(plainRun.task_id, { cwd: f.cwd, agents: ["job"], reason: "Operator stopped non-review command" });
+		await Promise.all([jobRun, dJob.waitUntilSettled()]);
+		const jobDisp = readJson<any>(dispositionPath(plainRun.session_dir, "a1-job"));
+		assert.equal(jobDisp.state, "cancelled");
+		assert.equal(jobDisp.reason, "Operator stopped non-review command");
+
+		const mismatchRun = await f.service.generate({
+			topology: "graph",
+			task: "Mismatched cancel identity fails closed",
+			project_cwd: f.cwd,
+			agents: [
+				{
+					kind: "command",
+					node_id: "build",
+					command: process.execPath,
+					args: ["-e", "process.exit(0)"],
+				},
+				{
+					kind: "command",
+					node_id: "gate",
+					depends_on: ["build"],
+					command: process.execPath,
+					args: ["-e", "process.exit(0)"],
+					decision: { on_reject: "build" },
+				},
+			],
+		}, model);
+		writeCancelRecord(mismatchRun.session_dir, {
+			identity: {
+				run_id: "wrong-run-id",
+				node_id: "gate",
+				persona_name: "gate",
+				instance_id: "a2-gate",
+			},
+			scope: "node",
+			reason: "Tampered run_id",
+			requestedAt: new Date().toISOString(),
+			graceMs: 50,
+		});
+		const dGate = createCommandDriver(join(mismatchRun.session_dir, "a2-gate.config.json"), { skipComsServer: true, pollMs: 15 });
+		await dGate.start();
+		await dGate.waitUntilSettled();
+		const gateDisp = readJson<any>(dispositionPath(mismatchRun.session_dir, "a2-gate.1"));
+		assert.equal(gateDisp.state, "needs_attention");
+		assert.match(gateDisp.reason, /unusable cancel record/i);
+	}
+});
+
+test("Fix round 1 (BLOCKING 2 & surrogate pairs): reject stdout envelope sanitizes and bounds all fields, always appends stderr/stdout excerpts, and clips on code points", async t => {
+	const bigScript = `
+		const payload = {
+			status: "success",
+			outputs: { count: 3 },
+			summary: "\\x1b[31mbad\\x1b[0m\\x07 " + "S".repeat(1200),
+			detail: "\\x1b]0;OSC_TITLE\\x07\\r\\n" + "D".repeat(50000),
+			warnings: ["\\x1b[33mwarn\\x07 " + "W".repeat(1200)],
+			next_steps: ["\\x1b[32mnext\\x07 " + "N".repeat(1200)],
+			metrics: { note: "\\x1b[35mmetric\\x07 " + "M".repeat(1200), failures: 3 }
+		};
+		console.log(JSON.stringify(payload));
+		console.error("STDERR_" + "NEEDLE_LINE \\x1b[31mred\\x07 " + "🚀".repeat(520));
+		process.exit(1);
+	`;
+	const f = await runFixture(t, {
+		topology: "graph",
+		task: "Reject envelope sanitization and surrogate clipping",
+		agents: [
+			{ node_id: "build", persona: "first", sub_task: "Build" },
+			{
+				kind: "command",
+				node_id: "gate",
+				depends_on: ["build"],
+				command: process.execPath,
+				args: ["-e", bigScript],
+				decision: { on_reject: "build", max_revisions: 2 },
+			},
+		],
+	});
+	const build = f.nodes.get("build")! as ReturnType<typeof workerFromConfig>;
+	const gate = f.nodes.get("gate")!;
+	const origBuildBeforeStart = build.beforeStart;
+	let revisionPromptText = "";
+	build.beforeStart = async (event: any) => {
+		const res = await origBuildBeforeStart(event);
+		if (res?.message?.customType === "bootstrap-revision-assignment") {
+			revisionPromptText = res.message.content;
+		}
+		return res;
+	};
+
+	await build.complete({ status: "success", summary: "Draft 1", detail: "v1" });
+	await gate.deliverNotification(build);
+	await build.deliverNotification(gate);
+
+	const gRes = readJson<any>(resultPath(f.run.session_dir, `${gate.config.instance_id}.1`));
+	assert.equal(gRes.result.status, "success");
+	assert.equal(gRes.result.outputs.verdict, "changes_requested");
+	const rawControlRe = /[\x00-\x08\x0b-\x1f\x7f-\x9f]/;
+	assert.equal(rawControlRe.test(gRes.result.summary), false);
+	assert.ok(Array.from(gRes.result.summary).length <= 1000, "summary clipped to 1000 code points");
+	assert.match(gRes.result.summary, /\\x1b\[31mbad\\x1b\[0m\\x07/);
+
+	assert.equal(rawControlRe.test(gRes.result.detail), false);
+	assert.ok(gRes.result.detail.length < 4000, `50KB envelope detail must be clipped, got ${gRes.result.detail.length}`);
+	assert.equal((gRes.result.detail as any).isWellFormed?.() ?? true, true, "surrogate pairs in clipped excerpt must not be split");
+	assert.match(gRes.result.detail, /STDERR_NEEDLE_LINE/);
+	assert.match(gRes.result.detail, /\\x1b\]0;OSC_TITLE\\x07/);
+	assert.equal(gRes.result.detail.split("STDERR_NEEDLE_LINE").length - 1, 1);
+
+	assert.equal(rawControlRe.test(gRes.result.warnings[0]), false);
+	assert.ok(Array.from(gRes.result.warnings[0]).length <= 1000);
+	assert.equal(rawControlRe.test(gRes.result.next_steps[0]), false);
+	assert.ok(Array.from(gRes.result.next_steps[0]).length <= 1000);
+	assert.equal(rawControlRe.test(String(gRes.result.metrics.note)), false);
+	assert.ok(Array.from(String(gRes.result.metrics.note)).length <= 1000);
+	assert.equal(gRes.result.metrics.failures, 3);
+
+	assert.equal(rawControlRe.test(revisionPromptText), false, "revision message to on_reject must contain zero raw control characters");
+	assert.match(revisionPromptText, /STDERR_NEEDLE_LINE/);
+	assert.equal(revisionPromptText.split("STDERR_NEEDLE_LINE").length - 1, 1);
 });
 
 

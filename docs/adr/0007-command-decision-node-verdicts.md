@@ -12,4 +12,5 @@ Command nodes may now declare `decision`. Exit code `0` records `status: "succes
 ## Consequences
 
 - `command-runner.ts` synthesizes `outputs[field]` automatically for command decision nodes while preserving optional artifact checks in `output_contract`.
+- Shipped `128+n` behavior: only a real OS signal terminating the direct child process (`signal !== null`) records `failure` without spending revision budget; exit codes such as `143` (from a script trapping `SIGTERM`) or `137` (from a `/bin/sh -c` wrapper whose child was killed by `SIGKILL`) arrive as normal non-zero exit codes and record `reject`, spending a revision unless excluded. Set `reject_exit_codes` (e.g. `[1]`) on wrapper scripts when `128+n` exits should fail instead of rejecting.
 - In software factories with risk lanes, an approving command decision node evaluates risk lanes identically to an agent decision node; a `closed` risk lane settles `blocked` because a command node cannot request human approval.
