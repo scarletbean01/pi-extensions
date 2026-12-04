@@ -10,7 +10,7 @@ import { piHarnessDocs } from "./pi-harness-docs.mjs";
 import { resultFields } from "./schemas.ts";
 import {
 	activeKey, admission, admissionForEdge, evaluateJoinAdmission, executionOf, graphAncestors, graphPredecessors,
-	isCorruptDbError, isManagedWorker, isTransientDbError, ownExpectation, ownershipExpectation, ownLoop, predecessorExpectation, predecessorKey,
+	hasUnclaimedPredecessorFailure, isCorruptDbError, isManagedWorker, isTransientDbError, ownExpectation, ownershipExpectation, ownLoop, predecessorExpectation, predecessorKey,
 	predecessorNode, predecessorRecord, requireManagedTaskInput as sharedRequireManagedTaskInput, sourceExpectation,
 	sourceKey, sourceNode, sourceRecord, verifyFactoryReleaseAuthority, verifyTaskInputConstraints,
 } from "./node-admission.ts";
@@ -32,7 +32,7 @@ import {
 	validateArtifactHashes, validateOutputContract, validateUpstreamAdmission,
 	type TaskInputRecord, type UpstreamIndex,
 } from "./contracts.ts";
-import { claimHandoff, claimJoinHandoff, evaluateHandoff, evaluateJoinHandoff, handoffClaimPath, handoffNotification, handoffOfferPath, handoffSourceScope, inputDigest, isLegacyClaim, latestReviewAttempt, offerMismatch, parseHandoffClaim, parseHandoffOffer, parseJoinHandoffClaim, parsePaneWakeLine, markHandoffQueued, offerHandoff, recordHandoffRejection, recordHandoffTransportOutcome, reviewDeliveryClaimed, sendViaUnixComs, type HandoffOffer, type RejectionKind } from "./handoff.ts";
+import { claimHandoff, claimJoinHandoff, evaluateHandoff, evaluateJoinHandoff, findPendingReleaseOffer, handoffClaimPath, handoffNotification, handoffOfferPath, handoffSourceScope, inputDigest, isLegacyClaim, latestReviewAttempt, offerMismatch, parseHandoffClaim, parseHandoffOffer, parseJoinHandoffClaim, parsePaneWakeLine, markHandoffQueued, offerHandoff, recordHandoffRejection, recordHandoffTransportOutcome, reviewDeliveryClaimed, sendViaUnixComs, validateOfferIdentity, type HandoffOffer, type RejectionKind } from "./handoff.ts";
 import { isComsFallbackEligibleError, tryPaneWake } from "./pane-wake.ts";
 import {
 	beginVerificationCheck, evaluateNodeVerification, finishVerificationCheck, runVerificationCommand,
@@ -96,6 +96,8 @@ export interface WorkerExtensionOptions {
 	createHost?: typeof createHost;
 	hostExec?: HostExecutor;
 	env?: NodeJS.ProcessEnv;
+	/** Test-only barrier awaited inside the pre-release loop before checking `release.json`. */
+	holdRelease?: Promise<void>;
 }
 
 export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {}) {
@@ -154,6 +156,9 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 	let originalTools: string[] | undefined;
 	let parkedTools: string[] | undefined;
 	let startingHandoffId: string | undefined;
+	let preReleaseAbortInFlight = false;
+	let preReleaseWakeDropped = false;
+	let releaseScanPending = false;
 	const deferredHandoffs = new Map<string, Parameters<ExtensionAPI["sendMessage"]>[0]>();
 	/** Attempt key for which we already issued our single bounded completion reminder before settling. */
 	let completionReminderAttempt: string | undefined;
@@ -950,7 +955,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 						if (record.completion?.result.status === "failure" && record.completion.delivery !== "sent") throw new Error(`Upstream failure: ${record.completion.result.summary}`);
 					} else {
 						const closedEdge = awaitedLoop && blockedReviewForwardEdge(awaitedLoop, finalization, predecessorNode(config), execution, record.completion?.result);
-						const decision = closedEdge ?? (execution && (record.disposition || record.completion!.delivery !== "sent") ? admission(config, record) : undefined);
+						const decision = closedEdge ?? (execution && (record.disposition || record.completion!.delivery !== "sent" || hasUnclaimedPredecessorFailure(incoming, record)) ? admission(incoming, record) : undefined);
 						if (decision && !decision.admit && decision.outcome === "blocked") { endWithoutExecuting("blocked", decision.reason, decision.causes, "Chain dependency failed"); ctx.shutdown(); return; }
 					}
 					const ownershipWait = record.completion && handoffOwnershipWait(incoming);
@@ -998,6 +1003,9 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 
 	const failStartup = (error: unknown, ctx: ExtensionContext) => {
 		released = false;
+		preReleaseAbortInFlight = false;
+		preReleaseWakeDropped = false;
+		releaseScanPending = false;
 		authoritativeBrief = undefined;
 		const message = errorMessage(error);
 		recordFailure(message);
@@ -1016,7 +1024,12 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 		initialized = true;
 		activeCtx = ctx;
 		const deadline = Date.now() + config.ready_timeout_ms;
+		let waitedForRelease = false;
 		while (!released) {
+			if (options?.holdRelease) {
+				waitedForRelease = true;
+				await options.holdRelease;
+			}
 			const preCancel = readCancellation();
 			if (preCancel.error) {
 				failClosedCancelError(preCancel.error, ctx);
@@ -1044,8 +1057,9 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 				released = true;
 				break;
 			}
+			waitedForRelease = true;
 			if (Date.now() >= deadline) throw new Error("Dispatcher did not release the bootstrap readiness barrier");
-			await delay(100);
+			await delay(25);
 		}
 		// After a reload, durable state decides what this instance may still do; never redo finished work.
 		if (config.review_plan) {
@@ -1094,6 +1108,11 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 		}
 		if (!completed && checkAndApplyFailFast(ctx)) return;
 		startWorkerTimers(ctx);
+		if (waitedForRelease || preReleaseWakeDropped) {
+			preReleaseWakeDropped = false;
+			if (preReleaseAbortInFlight) releaseScanPending = true;
+			else admitPendingOffersOnRelease(ctx);
+		}
 	};
 
 	pi.on("session_start", async (event, ctx) => {
@@ -1111,7 +1130,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 			}
 			if (originalTools) { try { pi.setActiveTools(originalTools); } catch { /* best effort */ } }
 			config = undefined; staticTopology = undefined; ownComsIdentity = undefined; authoritativeBrief = undefined; originalTools = undefined; allowedSkillNames = undefined; activityAt = undefined; startedAt = undefined; cancelAborted = false;
-			released = initialized = completing = completionRequested = completed = holdForAttention = delivered = started = admitted = ownershipAdmitted = startupSeen = failureRecorded = false;
+			released = initialized = completing = completionRequested = completed = holdForAttention = delivered = started = admitted = ownershipAdmitted = startupSeen = failureRecorded = preReleaseAbortInFlight = preReleaseWakeDropped = releaseScanPending = false;
 			return;
 		}
 		try {
@@ -1365,18 +1384,8 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 			return { action: "handled" };
 		}
 		const destKey = attemptKey(incoming.review_plan, incoming.instance_id, attemptNumber(incoming.attempt_id));
-		const validateOfferForWake = (offer: HandoffOffer, expectedSource: string): { kind: RejectionKind; reason: string } | undefined => {
-			if (offer.run_id !== incoming.task_id) return { kind: "run", reason: `the offer was made for run ${offer.run_id}, not ${incoming.task_id}` };
-			if (offer.source.instance_id !== expectedSource) return { kind: "sender", reason: `the offer is from ${offer.source.instance_id}, not ${expectedSource}` };
-			if (offer.destination.instance_id !== incoming.instance_id || offer.destination.node_id !== incoming.node_id) {
-				return { kind: "destination", reason: `the offer is addressed to destination node ${offer.destination.node_id} (${offer.destination.instance_id}), not ${incoming.node_id} (${incoming.instance_id})` };
-			}
-			if (incoming.attempt_id !== undefined && offer.destination.attempt_id !== incoming.attempt_id) {
-				return { kind: "attempt", reason: `the offer is for destination attempt ${offer.destination.attempt_id}, not ${incoming.attempt_id}` };
-			}
-			if (offer.handoff_id !== wakeHandoffId) return { kind: "conflict", reason: `pane wake-up names handoff ${wakeHandoffId}, but the offer is ${offer.handoff_id}` };
-			return undefined;
-		};
+		const validateOfferForWake = (offer: HandoffOffer, expectedSource: string): { kind: RejectionKind; reason: string } | undefined =>
+			validateOfferIdentity(offer, incoming, expectedSource, wakeHandoffId);
 		const dispatchPaneWake = (offer: HandoffOffer) => {
 			if (typeof pi.sendMessage !== "function") {
 				recordWakeRejection(incoming, "conflict", "runtime cannot dispatch pane wake-up message (sendMessage unavailable)", offer.source.instance_id);
@@ -1481,9 +1490,46 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 		return { action: "handled" };
 	};
 
+	const admitPendingOffersOnRelease = (ctx: ExtensionContext) => {
+		if (!config || !released || detached || holdForAttention || failureRecorded || preReleaseAbortInFlight) return;
+		if (!config.handoff_protocol || typeof pi.sendMessage !== "function") return;
+		const loop = ownLoop(config);
+		const parkedReload = completed && Boolean(loop) && delivered;
+		if (!parkedReload && (completed || started)) return;
+		let incoming = config;
+		let revising = false;
+		if (parkedReload && loop) {
+			const nextAttempt = attemptNumber(config.attempt_id) + 1;
+			if (readFinalization(config.session_dir, config.task_id, loop, config.instance_id)) return;
+			if (!revisionReserved(config.session_dir, config.task_id, loop, nextAttempt)) return;
+			revising = true;
+			const feedback = config.instance_id === loop.target;
+			incoming = {
+				...config,
+				attempt_id: attemptKey(config.review_plan, config.instance_id, nextAttempt),
+				predecessor: feedback ? loop.reviewer : config.predecessor,
+				predecessor_attempt: feedback ? nextAttempt - 1 : nextAttempt,
+			};
+		}
+		const { sources } = resolveWakeInbound(incoming, revising || (!!loop && attemptNumber(incoming.attempt_id) > 1));
+		const scan = findPendingReleaseOffer(incoming, sources, { revising });
+		if (scan.status === "wake" || scan.status === "mismatch") {
+			void handlePaneWake(scan.offer.handoff_id, ctx);
+		} else if (scan.status === "corrupt") {
+			try {
+				recordHandoffRejection(incoming, { at: new Date().toISOString(), kind: "offer", severity: "integrity", reason: scan.reason }, scan.sourceInstanceId);
+			} catch { /* project storage unavailable */ }
+			recordFailure(`Handoff rejected: ${scan.reason}`, incoming);
+			ctx.shutdown();
+		}
+	};
+
 	pi.on("input", async (event, ctx) => {
 		if (!config) return;
-		if (!initialized || !released) return { action: "handled" as const };
+		if (!initialized || !released) {
+			preReleaseWakeDropped = true;
+			return { action: "handled" as const };
+		}
 		if (event.text !== config.startup_message) {
 			const wakeHandoffId = !event.images?.length ? parsePaneWakeLine(event.text) : undefined;
 			if (!wakeHandoffId) return;
@@ -1543,7 +1589,14 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 
 	pi.on("before_agent_start", async (event, ctx) => {
 		try {
-		if (!config || !released) { if (pi.getFlag("bootstrap-worker-config") && !detached) ctx.abort(); return; }
+		if (!config || !released) {
+			if (pi.getFlag("bootstrap-worker-config") && !detached) {
+				preReleaseWakeDropped = true;
+				preReleaseAbortInFlight = true;
+				ctx.abort();
+			}
+			return;
+		}
 		// A notification that is refused or replayed must not take away the tools of work that was already accepted.
 		const handoffWake = event.messageType === "custom" && isHandoffInbound(event.message);
 		startingHandoffId = handoffWake ? event.message.details?.msg_id : undefined;
@@ -3006,6 +3059,8 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 	});
 
 	pi.on("agent_settled", async (event, ctx) => {
+		const settledPreReleaseAbort = preReleaseAbortInFlight;
+		preReleaseAbortInFlight = false;
 		startingHandoffId = undefined;
 		if (!config || !released) return;
 		if (completed) {
@@ -3017,6 +3072,9 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 				// Pi is idle at this boundary. The fresh start runs the same durable
 				// admission checks as an idle Coms notification, including cancellation and finalization.
 				pi.sendMessage(message, { deliverAs: "followUp", triggerTurn: true });
+			} else if ((settledPreReleaseAbort || releaseScanPending) && ownLoop(config) && delivered && !holdForAttention) {
+				releaseScanPending = false;
+				admitPendingOffersOnRelease(ctx);
 			}
 			return;
 		}
@@ -3026,12 +3084,20 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 			recordCancelled(cancel.reason ?? "Run or node cancelled", ctx, true);
 			return;
 		}
+		if ((settledPreReleaseAbort || releaseScanPending) && !started && !holdForAttention && !failureRecorded) {
+			releaseScanPending = false;
+			admitPendingOffersOnRelease(ctx);
+			return;
+		}
 		if (!started || !admitted) return;
 		recordFailure(event.aborted ? "Worker was aborted before recording a result" : "Worker settled without calling bootstrap_complete");
 		ctx.shutdown();
 	});
 
 	pi.on("session_shutdown", async (event) => {
+		preReleaseAbortInFlight = false;
+		preReleaseWakeDropped = false;
+		releaseScanPending = false;
 		deferredHandoffs.clear();
 		stopTimers();
 		const replaced = event.reason === "new" || event.reason === "resume" || event.reason === "fork";

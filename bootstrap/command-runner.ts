@@ -19,14 +19,14 @@ import {
 import { requiredChecksOf } from "./evidence.ts";
 import { evaluateDecisionApprovalRiskLane, captureLaneSnapshot, laneBeforePath, prepareLaneSnapshot, writePreparedLaneSnapshot } from "./lanes.ts";
 import {
-	claimHandoff, claimJoinHandoff, evaluateHandoff, evaluateJoinHandoff, handoffClaimPath, handoffNotification,
+	claimHandoff, claimJoinHandoff, evaluateHandoff, evaluateJoinHandoff, findPendingReleaseOffer, handoffClaimPath, handoffNotification,
 	handoffOfferPath, handoffSourceScope, inputDigest, isLegacyClaim, markHandoffQueued, offerHandoff,
 	parseHandoffClaim, parseHandoffOffer, parseJoinHandoffClaim, recordHandoffRejection, reviewDeliveryClaimed,
 	sendViaUnixComs, type HandoffOffer,
 } from "./handoff.ts";
 import {
 	activeKey, admission, admissionForEdge, evaluateJoinAdmission, executionOf, graphAncestors, graphPredecessors,
-	isCorruptDbError, isManagedWorker, isTransientDbError, ownExpectation, ownershipExpectation, ownLoop, predecessorExpectation, predecessorKey,
+	hasUnclaimedPredecessorFailure, isCorruptDbError, isManagedWorker, isTransientDbError, ownExpectation, ownershipExpectation, ownLoop, predecessorExpectation, predecessorKey,
 	predecessorNode, predecessorRecord, requireManagedTaskInput, sourceExpectation, sourceKey, sourceNode,
 	sourceRecord, verifyFactoryReleaseAuthority, verifyTaskInputConstraints,
 } from "./node-admission.ts";
@@ -57,6 +57,7 @@ const MAX_ENVELOPE_ITEMS = 64;
 interface InboundComsMessage {
 	sender_session?: string;
 	content: string;
+	ignoreSender?: boolean;
 }
 
 export interface CommandDriverOptions {
@@ -69,6 +70,8 @@ export interface CommandDriverOptions {
 	processGroupAlive?: (pgid: number, leaderStartTime?: string) => boolean;
 	writeProcessGroup?: (path: string, text: string, durable: boolean) => boolean;
 	beforeOutcomeClaim?: () => void;
+	/** Test-only barrier awaited inside the pre-release loop before checking `release.json`. */
+	holdRelease?: Promise<void>;
 }
 
 const ALLOWED_COMMAND_ENV_VARS = new Set([
@@ -467,6 +470,7 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 	let childCancelPromise: Promise<void> | undefined;
 	let activeShutdownPromise: Promise<void> | undefined;
 	let stopped = false;
+	let preReleaseWakeDropped = false;
 
 	let heartbeatTimer: ReturnType<typeof setInterval> | undefined;
 	let cancelTimer: ReturnType<typeof setInterval> | undefined;
@@ -1499,6 +1503,7 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 					sourceInstanceId,
 					expectedSession: expected.session_id,
 					senderSession: inbound.sender_session,
+					ignoreSender: inbound.ignoreSender,
 					content: inbound.content,
 					loadPredecessor: srcId => {
 						const srcLoop = reviewLoopFor(incoming.review_plan, srcId);
@@ -1573,6 +1578,7 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 					config: incoming,
 					expectedSession: ready.session_id,
 					senderSession: inbound.sender_session,
+					ignoreSender: inbound.ignoreSender,
 					content: inbound.content,
 					loadPredecessor: () => parseCompletion(readJson<unknown>(predPath), predecessorExpectation(incoming)),
 				});
@@ -1751,7 +1757,7 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 				} else if (config.predecessor) {
 					const rec = predecessorRecord(config);
 					const execState = executionOf(rec);
-					if (execState && (rec.disposition || rec.completion!.delivery !== "sent")) {
+					if (execState && (rec.disposition || rec.completion!.delivery !== "sent" || hasUnclaimedPredecessorFailure(config, rec))) {
 						const dec = admission(config, rec);
 						if (!dec.admit && dec.outcome === "blocked") {
 							endWithoutExecuting("blocked", dec.reason, dec.causes, "Chain dependency failed");
@@ -1816,8 +1822,12 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 										recordCancelled(reason, undefined, false, next);
 									}
 								}
-							} else if (released && (inboundSources.length > 0 || ownLoop(config) !== undefined)) {
-								void tryAdmitInboundMessage({ sender_session: msg.sender_session, content: msg.prompt });
+							} else if (inboundSources.length > 0 || ownLoop(config) !== undefined) {
+								if (released) {
+									void tryAdmitInboundMessage({ sender_session: msg.sender_session, content: msg.prompt });
+								} else {
+									preReleaseWakeDropped = true;
+								}
 							}
 						}
 					} catch { /* ignore malformed frame */ }
@@ -1863,7 +1873,12 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 			heartbeat();
 
 			const deadline = Date.now() + config.ready_timeout_ms;
+			let waitedForRelease = false;
 			while (!released) {
+				if (options.holdRelease) {
+					waitedForRelease = true;
+					await options.holdRelease;
+				}
 				if (existsSync(join(config.session_dir, "abort.json"))) {
 					throw new Error("Dispatcher aborted the bootstrap run");
 				}
@@ -1899,6 +1914,7 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 					return;
 				}
 				if (Date.now() >= deadline) throw new Error("Dispatcher did not release the bootstrap readiness barrier");
+				waitedForRelease = true;
 				await delay(pollIntervalMs);
 			}
 
@@ -2043,6 +2059,35 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 				startRoot();
 			} else {
 				startPredecessorWatcher();
+				const shouldScanOffers = waitedForRelease || preReleaseWakeDropped;
+				preReleaseWakeDropped = false;
+				if (shouldScanOffers && released && !stopped && !completed && !started && !holdForAttention && config.handoff_protocol) {
+					const scan = findPendingReleaseOffer(config, inboundSources);
+					if (scan.status === "wake") {
+						await tryAdmitInboundMessage({
+							content: handoffNotification({ ...config, instance_id: scan.sourceInstanceId }, scan.offer, scan.offer.result_path, false),
+							ignoreSender: true,
+						});
+					} else if (scan.status === "mismatch") {
+						try {
+							recordHandoffRejection(config, { at: new Date().toISOString(), kind: scan.rejection.kind, severity: "notification", reason: scan.rejection.reason, handoff_id: scan.offer.handoff_id }, scan.sourceInstanceId);
+						} catch { /* ignore */ }
+					} else if (scan.status === "corrupt") {
+						const reason = scan.isJoin
+							? `Handoff rejected from ${sourceNode(config, scan.sourceInstanceId)}: ${scan.reason}`
+							: scan.reason;
+						try {
+							recordHandoffRejection(config, { at: new Date().toISOString(), kind: "offer", severity: "integrity", reason }, scan.sourceInstanceId);
+						} catch { /* ignore */ }
+						if (scan.isJoin) {
+							endWithoutExecuting("needs_attention", reason, [{ node_id: sourceNode(config, scan.sourceInstanceId), state: "needs_attention", reason }], "Handoff validation failed");
+						} else {
+							recordFailure(`Handoff rejected: ${reason}`);
+							completed = true;
+							settleNow();
+						}
+					}
+				}
 			}
 		} catch (error) {
 			recordFailure(errorMessage(error));

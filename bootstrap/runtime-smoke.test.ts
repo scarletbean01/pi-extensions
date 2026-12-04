@@ -2090,3 +2090,120 @@ test("real Pi two-node review loop completes build, review rejection, and build 
 	assert.equal(reviewWorker.group.child.exitCode, 0, reviewWorker.out.stderr);
 	assert.deepEqual(iso.homeLeaks(), []);
 });
+
+test("real fast root command-runner -> real Pi + Coms successor completes in graph, chain, and allowed-skills modes", { timeout: 45_000 }, async t => {
+	if (!gate(t, piReady) || !gate(t, comsReady)) return;
+	for (const scenario of [
+		{ name: "graph", topology: "graph" as const, allowedSkills: false },
+		{ name: "chain", topology: "chain" as const, allowedSkills: false },
+		{ name: "graph+allowedSkills", topology: "graph" as const, allowedSkills: true },
+	]) {
+		const iso = isolatedPiEnvironment();
+		const provider = await startFakeProvider({
+			replies: [
+				{ toolCalls: [{ name: "bootstrap_complete", arguments: { status: "success", summary: `Done ${scenario.name}`, detail: "Accepted fast root command handoff" } }] },
+				"Completed.",
+			],
+		});
+		const root = iso.root;
+		const providerPath = join(root, "fake-provider.ts");
+		writeFileSync(providerPath, fakeProviderExtensionSource(provider.baseUrl));
+		const taskId = `smoke-fast-cmd-${scenario.name.replace(/[^a-z0-9]/gi, "-")}`;
+		const token = "fast-cmd-token";
+		const roster = [
+			{
+				instance_id: "a1-first-cmd", node_id: "first_cmd", persona_name: "command", sub_task: "Run command",
+				kind: "command" as const, command: process.execPath, args: ["-e", "console.log(JSON.stringify({ ok: true }))"],
+			},
+			{ instance_id: "a2-second", node_id: "second", persona_name: "worker", sub_task: "Finish after first_cmd" },
+		];
+		const cmdConfig: WorkerConfig = {
+			version: 7, task_id: taskId, token, session_dir: root, project_cwd: root,
+			coms_dir: iso.comsDir, coms_project: taskId, instance_id: "a1-first-cmd", node_id: "first_cmd", persona_name: "command", attempt_id: "a1-first-cmd.1",
+			kind: "command", command: process.execPath, args: ["-e", "console.log(JSON.stringify({ ok: true }))"],
+			persona: "", tools: [], sub_task: "Run command", topology: scenario.topology,
+			...(scenario.topology === "graph" ? { inbound_edges: [], outbound_edges: ["a2-second"] } : { successor: "a2-second" }),
+			handoff_protocol: 1, roster, startup_message: `bootstrap-start:${token}:a1-first-cmd`, ready_timeout_ms: 15_000,
+		};
+		const agentConfig: WorkerConfig = {
+			version: 7, task_id: taskId, token, session_dir: root, project_cwd: root,
+			coms_dir: iso.comsDir, coms_project: taskId, instance_id: "a2-second", node_id: "second", persona_name: "worker", attempt_id: "a2-second.1",
+			persona: "Call bootstrap_complete immediately.", tools: [], sub_task: "Finish after first_cmd", topology: scenario.topology,
+			...(scenario.topology === "graph" ? { inbound_edges: ["a1-first-cmd"], predecessor: "a1-first-cmd" } : { predecessor: "a1-first-cmd" }),
+			dependency_policy: "require_success", dependency_wait_timeout_ms: 5_000, handoff_protocol: 1, roster,
+			startup_message: `bootstrap-start:${token}:a2-second`, ready_timeout_ms: 15_000,
+		};
+		const cmdConfigPath = join(root, "a1-first-cmd.config.json");
+		const agentConfigPath = join(root, "a2-second.config.json");
+		atomicJson(cmdConfigPath, cmdConfig);
+		atomicJson(agentConfigPath, agentConfig);
+		atomicJson(taskInputPath(root, "a1-first-cmd"), buildTaskInputRecord({
+			identity: { run_id: taskId, node_id: "first_cmd", persona_name: "command", attempt_id: "a1-first-cmd.1", instance_id: "a1-first-cmd" },
+			brief: { task: "Fast root cmd runtime" }, assignment: { sub_task: "Run command" }, roster,
+		}));
+		atomicJson(taskInputPath(root, "a2-second"), buildTaskInputRecord({
+			identity: { run_id: taskId, node_id: "second", persona_name: "worker", attempt_id: "a2-second.1", instance_id: "a2-second" },
+			brief: { task: "Fast root cmd runtime" }, assignment: { sub_task: "Finish after first_cmd" }, roster,
+		}));
+		atomicJson(join(root, "upstream-index.json"), { version: 2, run_id: taskId, updated_at: new Date().toISOString(), entries: [] });
+
+		const cmdRunner = spawnGroup(process.execPath, [
+			"--experimental-strip-types", join(extensionDir, "bootstrap", "command-runner.ts"),
+			"--bootstrap-worker-config", cmdConfigPath,
+		], { cwd: root, env: iso.env });
+		const piArgs = [
+			...isolated, "-e", providerPath, "--model", "bootstrap-fake/model", "-e", coms, "-e", join(extensionDir, "bootstrap", "worker.ts"),
+			"--cname", agentConfig.instance_id, "--project", agentConfig.coms_project, "--bootstrap-worker-config", agentConfigPath,
+			...(scenario.allowedSkills ? ["--allowed-skills", "none"] : []),
+		];
+		const agentProc = spawnGroup("pi", piArgs, { cwd: root, env: iso.env });
+		const cmdOut = { stdout: "", stderr: "" };
+		const agentOut = { stdout: "", stderr: "" };
+		cmdRunner.child.stdout.on("data", d => { cmdOut.stdout += d.toString(); });
+		cmdRunner.child.stderr.on("data", d => { cmdOut.stderr += d.toString(); });
+		agentProc.child.stdout.on("data", d => { agentOut.stdout += d.toString(); });
+		agentProc.child.stderr.on("data", d => { agentOut.stderr += d.toString(); });
+
+		try {
+			const until = async (predicate: () => boolean, message: string, allowExit = false) => {
+				const deadline = Date.now() + 20_000;
+				while (!predicate()) {
+					if (!allowExit) {
+						assert.equal(agentProc.child.exitCode, null, `${scenario.name}: ${message}: agent exited\n${agentOut.stderr}\n${agentOut.stdout}`);
+					}
+					assert.ok(Date.now() < deadline, `${scenario.name}: ${message}\ncmd stderr:${cmdOut.stderr}\nagent stderr:${agentOut.stderr}\nagent stdout:${agentOut.stdout}`);
+					await delay(20);
+				}
+			};
+			if (scenario.allowedSkills) {
+				// Wait for Pi RPC startup and send /bootstrap-launch <startup_message> just like lifecycle.ts does
+				await until(() => agentOut.stdout.length >= 0 && cmdRunner.child.exitCode === null, "startup");
+				await delay(300);
+				agentProc.child.stdin.write(JSON.stringify({ id: "launch", type: "prompt", message: `/bootstrap-launch ${agentConfig.startup_message}` }) + "\n");
+			}
+			await until(() => existsSync(readyPath(root, "a1-first-cmd")) && existsSync(readyPath(root, "a2-second")), "nodes did not become ready");
+			atomicJson(join(root, "release.json"), { task_id: taskId, token });
+			if (!scenario.allowedSkills) {
+				agentProc.child.stdin.write(JSON.stringify({ id: "activate", type: "prompt", message: agentConfig.startup_message }) + "\n");
+			}
+
+			await until(() => existsSync(resultPath(root, "a2-second")), "agent successor did not record result", true);
+			await cmdRunner.closed;
+			agentProc.child.stdin.end();
+			await agentProc.closed;
+
+			assert.equal(cmdRunner.child.exitCode, 0, cmdOut.stderr);
+			assert.equal(agentProc.child.exitCode, 0, agentOut.stderr);
+			assert.equal(provider.requests().length, 1, `${scenario.name}: expected 1 provider call`);
+			assert.equal(readJson<WorkerCompletion>(resultPath(root, "a2-second")).result.status, "success");
+			const scope = scenario.topology === "graph" ? "a1-first-cmd" : undefined;
+			assert.equal(readJson<HandoffClaim>(handoffClaimPath(root, "a2-second", scope)).state, "accepted");
+			assert.deepEqual(iso.homeLeaks(), []);
+		} finally {
+			await cmdRunner.stop();
+			await agentProc.stop();
+			await provider.close();
+			iso.cleanup();
+		}
+	}
+});

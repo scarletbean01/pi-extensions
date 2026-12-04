@@ -14,7 +14,7 @@
  *
  * Whether the destination then runs or completes is the destination's execution record (result / disposition), never inferred from these.
  */
-import { attemptKey, attemptNumber, claimRevisionTransition, revisionReserved, reviewLoopFor, type ReviewPlan } from "./review-loop.ts";
+import { attemptKey, attemptNumber, claimRevisionTransition, readFinalization, revisionReserved, reviewLoopFor, type ReviewPlan } from "./review-loop.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readdirSync } from "node:fs";
 import { createConnection } from "node:net";
@@ -463,6 +463,95 @@ export function parsePaneWakeLine(text: string): string | undefined {
 	if (bare) return bare;
 	const unwrapped = stripSingleHcWakeWrapper(text);
 	return unwrapped !== undefined ? PANE_WAKE_PATTERN.exec(unwrapped)?.[1] : undefined;
+}
+
+/** Validate that a parsed offer targets this run, expected source, destination node/instance/attempt, and optional handoff ID. */
+export function validateOfferIdentity(
+	offer: HandoffOffer,
+	config: Pick<WorkerConfig, "task_id" | "instance_id" | "node_id" | "attempt_id">,
+	expectedSource: string,
+	expectedHandoffId?: string,
+): { kind: RejectionKind; reason: string } | undefined {
+	if (offer.run_id !== config.task_id) return { kind: "run", reason: `the offer was made for run ${offer.run_id}, not ${config.task_id}` };
+	if (offer.source.instance_id !== expectedSource) return { kind: "sender", reason: `the offer is from ${offer.source.instance_id}, not ${expectedSource}` };
+	if (offer.destination.instance_id !== config.instance_id || offer.destination.node_id !== config.node_id) {
+		return { kind: "destination", reason: `the offer is addressed to destination node ${offer.destination.node_id} (${offer.destination.instance_id}), not ${config.node_id} (${config.instance_id})` };
+	}
+	if (config.attempt_id !== undefined && offer.destination.attempt_id !== config.attempt_id) {
+		return { kind: "attempt", reason: `the offer is for destination attempt ${offer.destination.attempt_id}, not ${config.attempt_id}` };
+	}
+	if (expectedHandoffId !== undefined && offer.handoff_id !== expectedHandoffId) {
+		return { kind: "conflict", reason: `pane wake-up names handoff ${expectedHandoffId}, but the offer is ${offer.handoff_id}` };
+	}
+	return undefined;
+}
+
+export type PendingReleaseOfferScan =
+	| { status: "none" }
+	| { status: "wake"; sourceInstanceId: string; offer: HandoffOffer }
+	| { status: "mismatch"; sourceInstanceId: string; offer: HandoffOffer; rejection: { kind: RejectionKind; reason: string } }
+	| { status: "corrupt"; sourceInstanceId: string; reason: string; isJoin: boolean };
+
+/**
+ * Inspect already-written, unclaimed durable offers addressed to `config`'s current attempt when crossing the release barrier.
+ * Joins wake only once every inbound edge has an offer on disk (preserving missing-notification timeouts when later branches lag).
+ */
+export function findPendingReleaseOffer(
+	config: WorkerConfig,
+	sources: string[],
+	options: { revising?: boolean } = {},
+): PendingReleaseOfferScan {
+	if (!config.handoff_protocol || sources.length === 0) return { status: "none" };
+	const ownLoopCfg = reviewLoopFor(config.review_plan, config.instance_id);
+	const destKey = attemptKey(config.review_plan, config.instance_id, attemptNumber(config.attempt_id));
+	const isJoin = !options.revising && sources.length > 1;
+	if (isJoin) {
+		if (existsSync(handoffClaimPath(config.session_dir, destKey))) return { status: "none" };
+		const offerFiles: Array<{ src: string; file: string }> = [];
+		for (const src of sources) {
+			const srcLoop = reviewLoopFor(config.review_plan, src);
+			if (srcLoop && srcLoop !== ownLoopCfg && !readFinalization(config.session_dir, config.task_id, srcLoop, src)) {
+				return { status: "none" };
+			}
+			const file = handoffOfferPath(config.session_dir, destKey, src);
+			if (!existsSync(file)) return { status: "none" };
+			offerFiles.push({ src, file });
+		}
+		let firstParseError: { src: string; error: unknown } | undefined;
+		for (const entry of offerFiles) {
+			try {
+				const offer = parseHandoffOffer(readJson<unknown>(entry.file));
+				const mismatch = validateOfferIdentity(offer, config, entry.src);
+				if (mismatch) {
+					return { status: "mismatch", sourceInstanceId: entry.src, offer, rejection: mismatch };
+				}
+				return { status: "wake", sourceInstanceId: entry.src, offer };
+			} catch (error) {
+				firstParseError ??= { src: entry.src, error };
+			}
+		}
+		if (firstParseError) {
+			return { status: "corrupt", sourceInstanceId: firstParseError.src, reason: `the handoff offer is unusable: ${errorMessage(firstParseError.error)}`, isJoin: true };
+		}
+		return { status: "none" };
+	}
+	const src = sources[0]!;
+	const srcLoop = reviewLoopFor(config.review_plan, src);
+	if (!options.revising && srcLoop && srcLoop !== ownLoopCfg && !readFinalization(config.session_dir, config.task_id, srcLoop, src)) {
+		return { status: "none" };
+	}
+	const scope = handoffSourceScope(config, src);
+	if (existsSync(handoffClaimPath(config.session_dir, destKey, scope))) return { status: "none" };
+	const offerFile = handoffOfferPath(config.session_dir, destKey, scope);
+	if (!existsSync(offerFile)) return { status: "none" };
+	try {
+		const offer = parseHandoffOffer(readJson<unknown>(offerFile));
+		const mismatch = validateOfferIdentity(offer, config, src);
+		if (mismatch) return { status: "mismatch", sourceInstanceId: src, offer, rejection: mismatch };
+		return { status: "wake", sourceInstanceId: src, offer };
+	} catch (error) {
+		return { status: "corrupt", sourceInstanceId: src, reason: `the handoff offer is unusable: ${errorMessage(error)}`, isJoin: false };
+	}
 }
 
 export type HandoffDecision =
