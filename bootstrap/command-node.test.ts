@@ -11,12 +11,12 @@ import { planDecisions, validateGraphLimits } from "./decisions.ts";
 import { buildCommandEnv, createCommandDriver } from "./command-runner.ts";
 import { writeCancelRecord } from "./cancellation.ts";
 import { BootstrapService, type ExecResult } from "./lifecycle.ts";
-import { handoffClaimPath, handoffOfferPath, parseHandoffOffer } from "./handoff.ts";
+import { handoffClaimPath, handoffOfferPath, handoffRejectionsPath, parseHandoffOffer } from "./handoff.ts";
 import { sourceExpectation } from "./node-admission.ts";
 import { evaluateOwnershipDependencies, failFastPath, ownershipPath, ownershipRecord, parseOwnershipRecord } from "./ownership.ts";
 import { formatPlan } from "./reporting.ts";
 import {
-	atomicJson, COMMAND_VERSION, commandProcessGroupPath, delay, dispositionPath, parseManifest, parseWorkerConfig, processGroupAlive, processStartTime,
+	atomicJson, COMMAND_VERSION, commandProcessGroupPath, completionRecord, delay, dispositionPath, parseManifest, parseWorkerConfig, processGroupAlive, processStartTime,
 	readJson, readyPath, resultPath, type BootstrapManifest, type WorkerCompletion, type WorkerConfig,
 } from "./session-store.ts";
 import * as previousV5 from "./test-support/previous-v5-session-store.ts";
@@ -5949,6 +5949,210 @@ test("Pre-release fast root command race: join, review loop attempt 1, and faili
 		const st = f.service.status(run.task_id, f.cwd);
 		assert.equal(st.outcome.state, "failed");
 		assert.equal(st.agents.find(a => a.node_id === "next_node")?.execution, "blocked");
+	}
+});
+
+test("Command-runner release scan: already-released start/restart, invalid/corrupt offer refusals, join mismatch/corrupt, and watcher failure isolation", async t => {
+	const waitForCondition = async (fn: () => boolean, label: string, timeoutMs = 4000) => {
+		const deadline = Date.now() + timeoutMs;
+		while (!fn()) {
+			if (Date.now() >= deadline) throw new Error(`Timed out waiting for: ${label}`);
+			await delay(15);
+		}
+	};
+
+	// 1. release.json already present on first check + offer already on disk (fresh start and restart, no holdRelease)
+	for (const mode of ["fresh", "restart"] as const) {
+		const f = serviceFixture(t, []);
+		const run = await f.service.generate({
+			topology: "graph",
+			task: `Already released cmd (${mode})`,
+			project_cwd: f.cwd,
+			dependency_wait_timeout_ms: 5_000,
+			agents: [
+				{ kind: "command", node_id: "root_cmd", command: process.execPath, args: ["-e", "console.log(JSON.stringify({ n: 1 }))"] },
+				{ kind: "command", node_id: "next_cmd", depends_on: ["root_cmd"], command: process.execPath, args: ["-e", "console.log(JSON.stringify({ ok: true }))"] },
+			],
+		}, model);
+		const rootInst = run.pane_manifest.find(e => e.node_id === "root_cmd")!.instance_id;
+		const nextInst = run.pane_manifest.find(e => e.node_id === "next_cmd")!.instance_id;
+		rmSync(readyPath(run.session_dir, rootInst), { force: true });
+
+		const root = createCommandDriver(join(run.session_dir, `${rootInst}.config.json`), { skipComsServer: false, pollMs: 5 });
+		t.after(() => root.shutdown("reload"));
+		await root.start();
+		await root.waitUntilSettled();
+		assert.equal(existsSync(handoffOfferPath(run.session_dir, nextInst, rootInst)), true);
+		assert.equal(existsSync(handoffClaimPath(run.session_dir, nextInst, rootInst)), false);
+
+		if (mode === "fresh") rmSync(readyPath(run.session_dir, nextInst), { force: true });
+		const next = createCommandDriver(join(run.session_dir, `${nextInst}.config.json`), { skipComsServer: false, pollMs: 10 });
+		t.after(() => next.shutdown("reload"));
+		await next.start();
+		await next.waitUntilSettled();
+		assert.equal(existsSync(handoffClaimPath(run.session_dir, nextInst, rootInst)), true);
+		assert.equal(f.service.status(run.task_id, f.cwd).outcome.state, "succeeded");
+	}
+
+	// 2. Command-runner release-time scan refuses wrong run, wrong attempt, tampered digest, and corrupt offer immediately (integrity)
+	for (const badCase of ["wrong_run", "wrong_attempt", "tampered_digest", "corrupt_json"] as const) {
+		const f = serviceFixture(t, []);
+		const run = await f.service.generate({
+			topology: "graph",
+			task: `Command refusal ${badCase}`,
+			project_cwd: f.cwd,
+			dependency_wait_timeout_ms: 60_000,
+			agents: [
+				{ kind: "command", node_id: "root_cmd", command: process.execPath, args: ["-e", "console.log(JSON.stringify({ n: 1 }))"] },
+				{ kind: "command", node_id: "next_cmd", depends_on: ["root_cmd"], command: process.execPath, args: ["-e", "console.log(JSON.stringify({ ok: true }))"] },
+			],
+		}, model);
+		const rootInst = run.pane_manifest.find(e => e.node_id === "root_cmd")!.instance_id;
+		const nextInst = run.pane_manifest.find(e => e.node_id === "next_cmd")!.instance_id;
+		rmSync(join(run.session_dir, "release.json"), { force: true });
+		rmSync(readyPath(run.session_dir, rootInst), { force: true });
+		rmSync(readyPath(run.session_dir, nextInst), { force: true });
+
+		const gate = deferredGate();
+		const next = createCommandDriver(join(run.session_dir, `${nextInst}.config.json`), { skipComsServer: false, pollMs: 10, holdRelease: gate.promise });
+		t.after(() => next.shutdown("reload"));
+		const startNext = next.start();
+		await waitForCondition(() => existsSync(readyPath(run.session_dir, nextInst)), `next_cmd ready (${badCase})`);
+
+		atomicJson(join(run.session_dir, "release.json"), { task_id: run.task_id, token: run.token });
+		const root = createCommandDriver(join(run.session_dir, `${rootInst}.config.json`), { skipComsServer: false, pollMs: 5 });
+		t.after(() => root.shutdown("reload"));
+		await root.start();
+		await root.waitUntilSettled();
+
+		const offerFile = handoffOfferPath(run.session_dir, nextInst, rootInst);
+		if (badCase === "corrupt_json") {
+			writeFileSync(offerFile, "{corrupt-json");
+		} else {
+			const offer = parseHandoffOffer(readJson<unknown>(offerFile));
+			atomicJson(offerFile, {
+				...offer,
+				...(badCase === "wrong_run" ? { run_id: "other-run" } : {}),
+				...(badCase === "wrong_attempt" ? { destination: { ...offer.destination, attempt_id: `${nextInst}.2` } } : {}),
+				...(badCase === "tampered_digest" ? { input_digest: "0".repeat(64) } : {}),
+			});
+		}
+
+		gate.resolve();
+		await startNext;
+		await next.waitUntilSettled();
+		assert.equal(existsSync(handoffClaimPath(run.session_dir, nextInst, rootInst)), false, badCase);
+		assert.equal(existsSync(resultPath(run.session_dir, nextInst)), false, badCase);
+		assert.equal(existsSync(join(run.session_dir, `${nextInst}.error.json`)), true, `${badCase}: must record error promptly`);
+		const rej = readJson<{ rejections: Array<{ severity: string }> }>(handoffRejectionsPath(run.session_dir, nextInst, rootInst));
+		assert.equal(rej.rejections[0]?.severity, "integrity", `${badCase}: must record integrity rejection`);
+	}
+
+	// 3. Join release-time scan with corrupt or mismatched second offer fails closed immediately without claim
+	for (const joinBad of ["corrupt", "mismatch"] as const) {
+		const f = serviceFixture(t, []);
+		const run = await f.service.generate({
+			topology: "graph",
+			task: `Command join ${joinBad}`,
+			project_cwd: f.cwd,
+			dependency_wait_timeout_ms: 60_000,
+			agents: [
+				{ kind: "command", node_id: "left_cmd", command: process.execPath, args: ["-e", "console.log(JSON.stringify({ l: 1 }))"] },
+				{ kind: "command", node_id: "right_cmd", command: process.execPath, args: ["-e", "console.log(JSON.stringify({ r: 2 }))"] },
+				{ kind: "command", node_id: "join_cmd", depends_on: ["left_cmd", "right_cmd"], command: process.execPath, args: ["-e", "console.log(JSON.stringify({ ok: true }))"] },
+			],
+		}, model);
+		const leftInst = run.pane_manifest.find(e => e.node_id === "left_cmd")!.instance_id;
+		const rightInst = run.pane_manifest.find(e => e.node_id === "right_cmd")!.instance_id;
+		const joinInst = run.pane_manifest.find(e => e.node_id === "join_cmd")!.instance_id;
+		rmSync(join(run.session_dir, "release.json"), { force: true });
+		for (const id of [leftInst, rightInst, joinInst]) rmSync(readyPath(run.session_dir, id), { force: true });
+
+		const gate = deferredGate();
+		const joinDriver = createCommandDriver(join(run.session_dir, `${joinInst}.config.json`), { skipComsServer: false, pollMs: 10, holdRelease: gate.promise });
+		t.after(() => joinDriver.shutdown("reload"));
+		const startJoin = joinDriver.start();
+		await waitForCondition(() => existsSync(readyPath(run.session_dir, joinInst)), `join_cmd ready (${joinBad})`);
+
+		atomicJson(join(run.session_dir, "release.json"), { task_id: run.task_id, token: run.token });
+		const left = createCommandDriver(join(run.session_dir, `${leftInst}.config.json`), { skipComsServer: false, pollMs: 5 });
+		const right = createCommandDriver(join(run.session_dir, `${rightInst}.config.json`), { skipComsServer: false, pollMs: 5 });
+		t.after(() => { void left.shutdown("reload"); void right.shutdown("reload"); });
+		await Promise.all([left.start(), right.start()]);
+		await Promise.all([left.waitUntilSettled(), right.waitUntilSettled()]);
+
+		const rightOfferFile = handoffOfferPath(run.session_dir, joinInst, rightInst);
+		if (joinBad === "corrupt") {
+			writeFileSync(rightOfferFile, "{corrupt-json");
+		} else {
+			const offer = parseHandoffOffer(readJson<unknown>(rightOfferFile));
+			atomicJson(rightOfferFile, { ...offer, run_id: "other-run" });
+		}
+
+		gate.resolve();
+		await startJoin;
+		await joinDriver.waitUntilSettled();
+		assert.equal(existsSync(handoffClaimPath(run.session_dir, joinInst)), false, joinBad);
+		assert.equal(existsSync(resultPath(run.session_dir, joinInst)), false, joinBad);
+		const st = f.service.status(run.task_id, f.cwd);
+		assert.equal(st.agents.find(a => a.node_id === "join_cmd")?.execution, "needs_attention", joinBad);
+		const rej = readJson<{ rejections: Array<{ severity: string }> }>(handoffRejectionsPath(run.session_dir, joinInst, rightInst));
+		assert.equal(rej.rejections[0]?.severity, "integrity", joinBad);
+	}
+
+	// 4. Isolate startPredecessorWatcher hasUnclaimedPredecessorFailure branch (no offer on disk so scan is a no-op)
+	{
+		t.mock.timers.enable({ apis: ["Date", "setInterval"], now: 1_000_000 });
+		const f = serviceFixture(t, []);
+		const run = await f.service.generate({
+			topology: "graph",
+			task: "Command watcher failure isolation",
+			project_cwd: f.cwd,
+			dependency_wait_timeout_ms: 60_000,
+			agents: [
+				{ kind: "command", node_id: "root_cmd", command: process.execPath, args: ["-e", "process.exit(1)"] },
+				{ kind: "command", node_id: "next_cmd", depends_on: ["root_cmd"], command: process.execPath, args: ["-e", "console.log('{}')"] },
+			],
+		}, model);
+		const rootInst = run.pane_manifest.find(e => e.node_id === "root_cmd")!.instance_id;
+		const nextInst = run.pane_manifest.find(e => e.node_id === "next_cmd")!.instance_id;
+		const rootCfg = parseWorkerConfig(readJson<unknown>(join(run.session_dir, `${rootInst}.config.json`)));
+		// Write only the failed completion with delivery: "sent" and NO offer on disk so the release scan finds nothing.
+		atomicJson(resultPath(run.session_dir, rootInst), completionRecord(rootCfg, {
+			agent_name: rootCfg.persona_name,
+			node_id: "root_cmd",
+			status: "failure",
+			summary: "Root exited 1",
+			detail: "",
+			command_evidence: {
+				version: 1,
+				command: rootCfg.command!,
+				args: rootCfg.args ?? [],
+				working_directory: rootCfg.working_directory ?? f.cwd,
+				exit_code: 1,
+				signal: null,
+				started_at: new Date(1_000_000).toISOString(),
+				finished_at: new Date(1_000_000).toISOString(),
+				duration_ms: 0,
+				stdout_bytes: 0,
+				stderr_bytes: 0,
+			},
+		}, "sent", new Date(1_000_000).toISOString()));
+
+		const next = createCommandDriver(join(run.session_dir, `${nextInst}.config.json`), { skipComsServer: true, pollMs: 10 });
+		t.after(() => next.shutdown("reload"));
+		await next.start();
+		assert.equal(existsSync(dispositionPath(run.session_dir, nextInst)), false);
+		t.mock.timers.tick(100);
+		await next.waitUntilSettled();
+		const disp = parseDisposition(readJson<unknown>(dispositionPath(run.session_dir, nextInst)), {
+			run_id: run.task_id,
+			instance_id: nextInst,
+			node_id: "next_cmd",
+			kind: "command",
+		});
+		assert.equal(disp.state, "blocked");
+		assert.deepEqual(disp.causes.map(c => [c.node_id, c.state]), [["root_cmd", "failed"]]);
 	}
 });
 

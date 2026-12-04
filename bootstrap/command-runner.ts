@@ -26,7 +26,7 @@ import {
 } from "./handoff.ts";
 import {
 	activeKey, admission, admissionForEdge, evaluateJoinAdmission, executionOf, graphAncestors, graphPredecessors,
-	hasUnclaimedPredecessorFailure, isCorruptDbError, isManagedWorker, isTransientDbError, ownExpectation, ownershipExpectation, ownLoop, predecessorExpectation, predecessorKey,
+	hasUnclaimedPredecessorFailure, isCorruptDbError, isManagedWorker, isOfferResultFailure, isTransientDbError, ownExpectation, ownershipExpectation, ownLoop, predecessorExpectation, predecessorKey,
 	predecessorNode, predecessorRecord, requireManagedTaskInput, sourceExpectation, sourceKey, sourceNode,
 	sourceRecord, verifyFactoryReleaseAuthority, verifyTaskInputConstraints,
 } from "./node-admission.ts";
@@ -470,7 +470,6 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 	let childCancelPromise: Promise<void> | undefined;
 	let activeShutdownPromise: Promise<void> | undefined;
 	let stopped = false;
-	let preReleaseWakeDropped = false;
 
 	let heartbeatTimer: ReturnType<typeof setInterval> | undefined;
 	let cancelTimer: ReturnType<typeof setInterval> | undefined;
@@ -1822,12 +1821,8 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 										recordCancelled(reason, undefined, false, next);
 									}
 								}
-							} else if (inboundSources.length > 0 || ownLoop(config) !== undefined) {
-								if (released) {
-									void tryAdmitInboundMessage({ sender_session: msg.sender_session, content: msg.prompt });
-								} else {
-									preReleaseWakeDropped = true;
-								}
+							} else if (released && (inboundSources.length > 0 || ownLoop(config) !== undefined)) {
+								void tryAdmitInboundMessage({ sender_session: msg.sender_session, content: msg.prompt });
 							}
 						}
 					} catch { /* ignore malformed frame */ }
@@ -1873,12 +1868,8 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 			heartbeat();
 
 			const deadline = Date.now() + config.ready_timeout_ms;
-			let waitedForRelease = false;
 			while (!released) {
-				if (options.holdRelease) {
-					waitedForRelease = true;
-					await options.holdRelease;
-				}
+				if (options.holdRelease) await options.holdRelease;
 				if (existsSync(join(config.session_dir, "abort.json"))) {
 					throw new Error("Dispatcher aborted the bootstrap run");
 				}
@@ -1914,7 +1905,6 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 					return;
 				}
 				if (Date.now() >= deadline) throw new Error("Dispatcher did not release the bootstrap readiness barrier");
-				waitedForRelease = true;
 				await delay(pollIntervalMs);
 			}
 
@@ -2059,19 +2049,14 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 				startRoot();
 			} else {
 				startPredecessorWatcher();
-				const shouldScanOffers = waitedForRelease || preReleaseWakeDropped;
-				preReleaseWakeDropped = false;
-				if (shouldScanOffers && released && !stopped && !completed && !started && !holdForAttention && config.handoff_protocol) {
+				if (released && !stopped && !completed && !started && !holdForAttention && config.handoff_protocol) {
 					const scan = findPendingReleaseOffer(config, inboundSources);
-					if (scan.status === "wake") {
+					if (scan.status === "wake" || scan.status === "mismatch") {
+						const failed = isOfferResultFailure(config, scan.offer);
 						await tryAdmitInboundMessage({
-							content: handoffNotification({ ...config, instance_id: scan.sourceInstanceId }, scan.offer, scan.offer.result_path, false),
+							content: handoffNotification({ ...config, instance_id: scan.sourceInstanceId }, scan.offer, scan.offer.result_path, failed),
 							ignoreSender: true,
 						});
-					} else if (scan.status === "mismatch") {
-						try {
-							recordHandoffRejection(config, { at: new Date().toISOString(), kind: scan.rejection.kind, severity: "notification", reason: scan.rejection.reason, handoff_id: scan.offer.handoff_id }, scan.sourceInstanceId);
-						} catch { /* ignore */ }
 					} else if (scan.status === "corrupt") {
 						const reason = scan.isJoin
 							? `Handoff rejected from ${sourceNode(config, scan.sourceInstanceId)}: ${scan.reason}`

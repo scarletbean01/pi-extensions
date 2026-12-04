@@ -1541,7 +1541,6 @@ test("real Pi worker records pane_id when running in Herdr and omits it otherwis
 		}],
 	});
 	// Notice: no a1-first.ready.json is written; pane wake-up does not require sender identity.
-	const offer = offerHandoff(srcConfig, srcCompletion, srcResultFile);
 	const destConfigPath = join(root, "a2-follower.config.json");
 	atomicJson(destConfigPath, destConfig);
 	atomicJson(join(root, "release.json"), { task_id: destConfig.task_id, token: destConfig.token });
@@ -1587,6 +1586,9 @@ test("real Pi worker records pane_id when running in Herdr and omits it otherwis
 
 	workerProc.group.child.stdin.write(JSON.stringify({ id: "activate", type: "prompt", message: destConfig.startup_message }) + "\n");
 	await workerProc.until(() => workerProc.stdout().includes('"id":"activate"'), "Follower startup prompt was not consumed");
+
+	// Predecessor writes its offer after destination crossed release (so startup scan did not already consume it).
+	const offer = offerHandoff(srcConfig, srcCompletion, srcResultFile);
 
 	// Exact wake-up naming an unknown handoff refuses safely without claiming or calling provider.
 	workerProc.group.child.stdin.write(JSON.stringify({ id: "unknown-wake", type: "prompt", message: `[BOOTSTRAP_WAKE handoff=h-${"0".repeat(32)}]` }) + "\n");
@@ -2176,9 +2178,9 @@ test("real fast root command-runner -> real Pi + Coms successor completes in gra
 				}
 			};
 			if (scenario.allowedSkills) {
-				// Wait for Pi RPC startup and send /bootstrap-launch <startup_message> just like lifecycle.ts does
-				await until(() => agentOut.stdout.length >= 0 && cmdRunner.child.exitCode === null, "startup");
-				await delay(300);
+				// Probe Pi RPC command registration so /bootstrap-launch runs only after extension commands are ready
+				agentProc.child.stdin.write('{"id":"ready-probe","type":"get_commands"}\n');
+				await until(() => agentOut.stdout.includes('"id":"ready-probe"') && cmdRunner.child.exitCode === null, "Pi RPC did not respond to get_commands");
 				agentProc.child.stdin.write(JSON.stringify({ id: "launch", type: "prompt", message: `/bootstrap-launch ${agentConfig.startup_message}` }) + "\n");
 			}
 			await until(() => existsSync(readyPath(root, "a1-first-cmd")) && existsSync(readyPath(root, "a2-second")), "nodes did not become ready");

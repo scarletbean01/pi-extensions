@@ -1653,3 +1653,158 @@ test("predecessorTimer settles blocked promptly on a failed predecessor with del
 	assert.deepEqual(record.causes.map(c => [c.node_id, c.state]), [["a1-first", "failed"]]);
 	assert.equal(f.shutdowns, 1);
 });
+
+test("worker claims pre-existing unclaimed offer when release.json is already present on first check and fails closed on corrupt join offer", async t => {
+	// 1. release.json already present on first check + offer already on disk (no holdRelease) -> worker starts, scans, claims, and runs
+	for (const mode of ["fresh", "restart"] as const) {
+		const root = mkdtempSync(join(tmpdir(), `bootstrap-worker-already-rel-${mode}-`));
+		t.after(() => rmSync(root, { recursive: true, force: true }));
+		const taskId = `already-rel-${mode}`;
+		const roster = [
+			{ instance_id: "a1-first", node_id: "first", persona_name: "first", sub_task: "First" },
+			{ instance_id: "a2-second", node_id: "second", persona_name: "second", sub_task: "Second" },
+		];
+		const firstCfg: WorkerConfig = {
+			version: 3, task_id: taskId, token: "token", session_dir: root, project_cwd: root,
+			coms_dir: join(root, "coms"), coms_project: `boot-${taskId}`, instance_id: "a1-first", node_id: "first", persona_name: "first", attempt_id: "a1-first.1",
+			persona: "First", tools: [], sub_task: "First", topology: "graph", outbound_edges: ["a2-second"], handoff_protocol: 1, roster,
+			startup_message: "bootstrap-start:token:a1-first", ready_timeout_ms: 2000,
+		};
+		const secondCfg: WorkerConfig = {
+			version: 3, task_id: taskId, token: "token", session_dir: root, project_cwd: root,
+			coms_dir: join(root, "coms"), coms_project: `boot-${taskId}`, instance_id: "a2-second", node_id: "second", persona_name: "second", attempt_id: "a2-second.1",
+			persona: "Second", tools: ["read"], sub_task: "Second", topology: "graph", inbound_edges: ["a1-first"], predecessor: "a1-first", dependency_policy: "require_success", handoff_protocol: 1, roster,
+			startup_message: "bootstrap-start:token:a2-second", ready_timeout_ms: 2000,
+		};
+		const secondCfgPath = join(root, "a2-second.config.json");
+		atomicJson(secondCfgPath, secondCfg);
+		const regDir = join(secondCfg.coms_dir, "projects", secondCfg.coms_project, "agents");
+		mkdirSync(regDir, { recursive: true });
+		atomicJson(join(regDir, "a2-second.json"), { pid: process.pid, name: "a2-second", session_id: "own-second", endpoint: "/fake/second", model: "provider/model" });
+		atomicJson(readyPath(root, "a1-first"), { version: 1, task_id: taskId, token: "token", instance_id: "a1-first", pid: process.pid, name: "a1-first", session_id: "sess-first", endpoint: "/fake/first", model: "(none)" });
+		if (mode === "restart") {
+			atomicJson(readyPath(root, "a2-second"), { version: 1, task_id: taskId, token: "token", instance_id: "a2-second", pid: 999999, name: "a2-second", session_id: "old-second", endpoint: "/fake/second", model: "provider/model" });
+		}
+		atomicJson(taskInputPath(root, "a2-second"), buildTaskInputRecord({
+			identity: { run_id: taskId, node_id: "second", persona_name: "second", attempt_id: "a2-second.1", instance_id: "a2-second" },
+			brief: { task: "Already released" }, assignment: { sub_task: "Second" }, roster,
+		}));
+		const firstResPath = resultPath(root, "a1-first");
+		const firstComp = completionRecord(firstCfg, { status: "success", summary: "First ok", detail: "Output" }, "sent", new Date().toISOString());
+		atomicJson(firstResPath, firstComp);
+		const offer = offerHandoff(firstCfg, firstComp, firstResPath, undefined, undefined, "a2-second", "a1-first");
+		markHandoffQueued(firstCfg, offer, undefined, "a1-first");
+		atomicJson(join(root, "release.json"), { task_id: taskId, token: "token" });
+
+		const hooks = new Map<string, Function>();
+		const followUps: any[] = [];
+		const notifications: Array<{ msg: string; level?: string }> = [];
+		let active = ["read", "coms_send", "bootstrap_generate"];
+		const ctx = {
+			model: { provider: "provider", id: "model" },
+			ui: { notify: (msg: string, level?: string) => notifications.push({ msg, level }) },
+			shutdown: () => {},
+			abort: () => {},
+			executeTool: async () => ({ content: [], details: { msg_id: "m" } }),
+		};
+		registerWorker({
+			registerFlag: () => {},
+			getFlag: (name: string) => name === "bootstrap-worker-config" ? secondCfgPath : undefined,
+			registerCommand: () => {},
+			on: (name: string, fn: Function) => hooks.set(name, (ev: unknown, c = ctx) => fn(ev, c)),
+			registerTool: () => {},
+			sendMessage: (msg: unknown) => followUps.push(msg),
+			getActiveTools: () => active,
+			getAllTools: () => [...active, "bootstrap_complete", "bootstrap_read_input", "bootstrap_verify"].map(name => ({ name })),
+			setActiveTools: (names: string[]) => { active = names; },
+		} as any);
+		t.after(async () => { await hooks.get("session_shutdown")?.({ reason: "reload" }, ctx); });
+
+		await hooks.get("session_start")!({}, ctx);
+		assert.equal(followUps.length, 1, `${mode}: pre-existing offer must be dispatched when release.json is already present`);
+		const admitted = await hooks.get("before_agent_start")!({ systemPrompt: "BASE", messageType: "custom", message: followUps.shift() });
+		assert.ok(admitted?.systemPrompt, `${mode}: worker must admit turn`);
+		assert.equal(existsSync(handoffClaimPath(root, "a2-second", "a1-first")), true);
+		assert.equal(notifications.some(n => n.msg.includes("Pane wake-up refused")), false);
+	}
+
+	// 2. Join with holdRelease and a corrupt second offer fails closed without a join claim
+	{
+		const root = mkdtempSync(join(tmpdir(), "bootstrap-worker-join-corrupt-"));
+		t.after(() => rmSync(root, { recursive: true, force: true }));
+		const taskId = "join-corrupt-run";
+		const roster = [
+			{ instance_id: "a1-left", node_id: "left", persona_name: "first", sub_task: "Left" },
+			{ instance_id: "a2-right", node_id: "right", persona_name: "first", sub_task: "Right" },
+			{ instance_id: "a3-join", node_id: "join", persona_name: "second", sub_task: "Join" },
+		];
+		const leftCfg: WorkerConfig = {
+			version: 4, task_id: taskId, token: "token", session_dir: root, project_cwd: root,
+			coms_dir: join(root, "coms"), coms_project: `boot-${taskId}`, instance_id: "a1-left", node_id: "left", persona_name: "first", attempt_id: "a1-left.1",
+			persona: "L", tools: [], sub_task: "Left", topology: "graph", outbound_edges: ["a3-join"], handoff_protocol: 1, roster,
+			startup_message: "bootstrap-start:token:a1-left", ready_timeout_ms: 2000,
+		};
+		const rightCfg: WorkerConfig = { ...leftCfg, instance_id: "a2-right", node_id: "right", attempt_id: "a2-right.1", sub_task: "Right" };
+		const joinCfg: WorkerConfig = {
+			version: 4, task_id: taskId, token: "token", session_dir: root, project_cwd: root,
+			coms_dir: join(root, "coms"), coms_project: `boot-${taskId}`, instance_id: "a3-join", node_id: "join", persona_name: "second", attempt_id: "a3-join.1",
+			persona: "J", tools: ["read"], sub_task: "Join", topology: "graph", inbound_edges: ["a1-left", "a2-right"], dependency_policy: "require_success", handoff_protocol: 1, roster,
+			startup_message: "bootstrap-start:token:a3-join", ready_timeout_ms: 2000,
+		};
+		const joinCfgPath = join(root, "a3-join.config.json");
+		atomicJson(joinCfgPath, joinCfg);
+		const regDir = join(joinCfg.coms_dir, "projects", joinCfg.coms_project, "agents");
+		mkdirSync(regDir, { recursive: true });
+		atomicJson(join(regDir, "a3-join.json"), { pid: process.pid, name: "a3-join", session_id: "own-join", endpoint: "/fake/join", model: "provider/model" });
+		atomicJson(readyPath(root, "a1-left"), { version: 1, task_id: taskId, token: "token", instance_id: "a1-left", pid: process.pid, name: "a1-left", session_id: "sess-left", endpoint: "/fake/left", model: "(none)" });
+		atomicJson(readyPath(root, "a2-right"), { version: 1, task_id: taskId, token: "token", instance_id: "a2-right", pid: process.pid, name: "a2-right", session_id: "sess-right", endpoint: "/fake/right", model: "(none)" });
+		atomicJson(taskInputPath(root, "a3-join"), buildTaskInputRecord({
+			identity: { run_id: taskId, node_id: "join", persona_name: "second", attempt_id: "a3-join.1", instance_id: "a3-join" },
+			brief: { task: "Join corrupt" }, assignment: { sub_task: "Join" }, roster,
+		}));
+		const leftComp = completionRecord(leftCfg, { status: "success", summary: "L ok", detail: "L" }, "sent", new Date().toISOString());
+		const rightComp = completionRecord(rightCfg, { status: "success", summary: "R ok", detail: "R" }, "sent", new Date().toISOString());
+		atomicJson(resultPath(root, "a1-left"), leftComp);
+		atomicJson(resultPath(root, "a2-right"), rightComp);
+		offerHandoff(leftCfg, leftComp, resultPath(root, "a1-left"), undefined, undefined, "a3-join", "a1-left");
+		writeFileSync(handoffOfferPath(root, "a3-join", "a2-right"), "{corrupt-json");
+
+		let rel!: () => void;
+		const gate = new Promise<void>(r => { rel = r; });
+		const hooks = new Map<string, Function>();
+		const followUps: any[] = [];
+		let shutdowns = 0;
+		let active = ["read", "coms_send", "bootstrap_generate"];
+		const ctx = {
+			model: { provider: "provider", id: "model" },
+			ui: { notify: () => {} },
+			shutdown: () => { shutdowns++; },
+			abort: () => {},
+			executeTool: async () => ({ content: [], details: { msg_id: "m" } }),
+		};
+		registerWorker({
+			registerFlag: () => {},
+			getFlag: (name: string) => name === "bootstrap-worker-config" ? joinCfgPath : undefined,
+			registerCommand: () => {},
+			on: (name: string, fn: Function) => hooks.set(name, (ev: unknown, c = ctx) => fn(ev, c)),
+			registerTool: () => {},
+			sendMessage: (msg: unknown) => followUps.push(msg),
+			getActiveTools: () => active,
+			getAllTools: () => [...active, "bootstrap_complete", "bootstrap_read_input", "bootstrap_verify"].map(name => ({ name })),
+			setActiveTools: (names: string[]) => { active = names; },
+		} as any, { holdRelease: gate });
+		t.after(async () => { await hooks.get("session_shutdown")?.({ reason: "reload" }, ctx); });
+
+		const startP = hooks.get("session_start")!({}, ctx);
+		const deadline = Date.now() + 2000;
+		while (!existsSync(readyPath(root, "a3-join")) && Date.now() < deadline) await delay(10);
+		atomicJson(join(root, "release.json"), { task_id: taskId, token: "token" });
+		rel();
+		await startP;
+		assert.equal(followUps.length, 1);
+		await hooks.get("before_agent_start")!({ systemPrompt: "BASE", messageType: "custom", message: followUps.shift() });
+		assert.equal(existsSync(handoffClaimPath(root, "a3-join")), false);
+		assert.equal(shutdowns, 1);
+		assert.equal(readJson<{ rejections: Array<{ kind: string; severity: string }> }>(handoffRejectionsPath(root, "a3-join", "a2-right")).rejections[0]?.severity, "integrity");
+	}
+});

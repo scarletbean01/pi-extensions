@@ -453,6 +453,23 @@ export function hasUnclaimedPredecessorFailure(
 		&& !existsSync(handoffClaimPath(config.session_dir, activeKey(config), handoffSourceScope(config)));
 }
 
+/** Return true when `offer.result_path` parses as a valid completion with `status === "failure"`. */
+export function isOfferResultFailure(
+	config: WorkerConfig,
+	offer: { source: { instance_id: string; attempt_id: string }; result_path: string },
+): boolean {
+	try {
+		if (existsSync(offer.result_path)) {
+			const comp = parseCompletion(
+				readJson<unknown>(offer.result_path),
+				sourceExpectation(config, offer.source.instance_id, attemptNumber(offer.source.attempt_id)),
+			);
+			return comp.result.status === "failure";
+		}
+	} catch { /* admission validates the saved result */ }
+	return false;
+}
+
 export function evaluateJoinAdmission(config: WorkerConfig, inbound: string[]):
 	| { outcome: "admit" }
 	| { outcome: "wait"; pendingSources: string[] }
