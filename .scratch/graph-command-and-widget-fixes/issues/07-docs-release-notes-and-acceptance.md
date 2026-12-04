@@ -21,3 +21,4 @@ Spec: `../spec.md`.
 - [ ] `GLOSSARY.md` uses **Direct run** and **Loop badge** consistently with the docs.
 - [ ] Full focused suites and `node bootstrap/run-tests.ts runtime` pass except the unchanged baseline failures, with counts recorded.
 - [ ] Before/after fixture renders are recorded in `findings/`.
+- [ ] README (~621) and HOST.md (~42) say the release-time offer scan also runs after a restart (follow-up from ticket 00's review).

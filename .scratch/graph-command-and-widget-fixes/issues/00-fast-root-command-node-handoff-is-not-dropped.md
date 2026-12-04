@@ -17,13 +17,21 @@ Spec: `../spec.md` (Decisions: parity rule). Re-verify every cited line against 
 
 **Delegation tier:** agy `gemini-4-hydrogen-high`
 
-**Status:** not started
+**Status:** done — merged to feature/graph-command-and-widget-fixes
 
-- [ ] A deterministic test reproduces the race without timing luck (a root command that finishes immediately and a successor held at `released === false` until after the handoff is delivered over real Coms) for each of: command root to agent, command root to command, chain form, fan-out from a command root. It fails before the fix and passes after.
-- [ ] A join whose last inbound root is a fast command completes, and a review loop with a command root completes attempt 1.
-- [ ] A handoff delivered before release is claimed exactly once after release (no double claim, no lost offer); an offer for a different attempt or run, or one that fails verification, is still refused.
-- [ ] Pane wake-ups received before release are not lost (the offer path handles them or they are replayed).
-- [ ] When the root command fails (`status: "failure"`) and the successor had dropped the wake-up, the successor settles `blocked` promptly, not after `dependency_wait_timeout_ms`.
-- [ ] Runs that already worked (agent roots, slow command roots, `team`) are unchanged; existing `command-node`, `handoff`, `worker`/runtime, `lifecycle` and `review-loop` suites pass.
-- [ ] The full end-to-end repro (`findings/repro-root-cmd.ts` scenarios 1, 3, 5) no longer gets stuck, or the report says why it could not be run (it needs a real `pi` in a PTY).
-- [ ] `bootstrap/README.md` and `bootstrap/HOST.md` contain no claim contradicted by this change.
+- [x] A deterministic test reproduces the race without timing luck (a root command that finishes immediately and a successor held at `released === false` until after the handoff is delivered over real Coms) for each of: command root to agent, command root to command, chain form, fan-out from a command root. It fails before the fix and passes after.
+- [x] A join whose last inbound root is a fast command completes, and a review loop with a command root completes attempt 1.
+- [x] A handoff delivered before release is claimed exactly once after release (no double claim, no lost offer); an offer for a different attempt or run, or one that fails verification, is still refused.
+- [x] Pane wake-ups received before release are not lost (the offer path handles them or they are replayed).
+- [x] When the root command fails (`status: "failure"`) and the successor had dropped the wake-up, the successor settles `blocked` promptly, not after `dependency_wait_timeout_ms`.
+- [x] Runs that already worked (agent roots, slow command roots, `team`) are unchanged; existing `command-node`, `handoff`, `worker`/runtime, `lifecycle` and `review-loop` suites pass.
+- [x] The full end-to-end repro (`findings/repro-root-cmd.ts` scenarios 1, 3, 5) no longer gets stuck, or the report says why it could not be run (it needs a real `pi` in a PTY).
+- [x] `bootstrap/README.md` and `bootstrap/HOST.md` contain no claim contradicted by this change.
+
+## Verification note (merged, ticket head 32b8597, merge 41e21ab)
+
+- Approach: offer scan on release. On every release crossing (including a restart after release) the worker and the command runner process an already-written, unclaimed durable offer for the current attempt through the normal evaluate, admission, ownership and exclusive-claim path (`findPendingReleaseOffer` / `validateOfferIdentity` in `bootstrap/handoff.ts`). A failed predecessor with `delivery: "sent"` and an unclaimed offer now settles the successor `blocked` (`hasUnclaimedPredecessorFailure`, `isOfferResultFailure` in `bootstrap/node-admission.ts`). Worker release poll 100 ms to 25 ms (builder measured 0.24% CPU over 5 s against 0.14% at 50 ms; reviewer judged it reasonable, not re-measured). A mismatched or corrupt offer found by the command-runner scan fails the node at once like the live path.
+- Review: two Opus medium rounds. Round 1: PASS, no blocking findings, 5 non-blocking (the scan was not restart-safe, mismatch handling differed in the command runner, no command-runner refusal tests, watcher change untested, an unmentioned `admission(incoming, …)` change). All fixed in round 2 (commit 32b8597); round 2: PASS, no blocking or non-blocking findings.
+- Tests: focused 7 suites 404/404; `node bootstrap/run-tests.ts runtime` 60/60; the 8 new or changed tests 3 more runs each, no flakes; the new tests fail on the base and on round-1 code; the watcher sub-case hangs when `hasUnclaimedPredecessorFailure` is forced false (mutation check); end-to-end repro (`findings/repro-root-cmd.ts`, real Pi in a PTY) scenarios 1-5 all succeed. 8 existing tests were edited (7 in `handoff.test.ts`, 1 in `runtime-smoke.test.ts`): reviewed as legitimate fixture corrections, since the always-on scan now correctly claims an offer left on disk across startup.
+- Pre-existing flake, unrelated: `command-node.test.ts` "bounds oversized" (~line 5141) fails about 3 in 10 runs on the base and 1 in 10 on the head (a 130 KiB stdout write immediately before `process.exit(1)`). Track separately.
+- Open non-blocking follow-ups: (1) README ~621 and HOST.md ~42 could add "including after a restart" (ticket 07 docs); (2) the scan's join-only mismatch branch (first offer bad) and its all-corrupt branch are never executed, add a case where the left offer is the bad one (ticket 03 tests); (3) the command-node watcher sub-case hangs instead of failing an assertion without the fix, give it a bounded wait (ticket 03 tests); (4) several scenarios are bundled per `test()`, so the first failure hides the rest.

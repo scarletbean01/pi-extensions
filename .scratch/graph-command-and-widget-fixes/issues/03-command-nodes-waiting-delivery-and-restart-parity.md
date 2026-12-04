@@ -23,3 +23,4 @@ Spec: `../spec.md` (Decisions: parity rule). Findings: `../findings/cmd-findings
 - [ ] A parked command node restarted while its loop is open re-parks on its latest attempt; a command already spawned without a result is still never re-run.
 - [ ] New tests cover each behaviour; existing command-node, review-loop, handoff, recovery and lifecycle suites pass.
 - [ ] `bootstrap/README.md` and `bootstrap/HOST.md` contain no claim contradicted by this change.
+- [ ] Follow-ups from ticket 00's review: add a scan test where the first (left) join offer is the bad one and an all-corrupt join test; give the command-node failed-predecessor watcher test a bounded wait; consider splitting bundled multi-scenario tests.
