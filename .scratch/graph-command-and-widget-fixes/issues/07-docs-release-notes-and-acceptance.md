@@ -1,0 +1,23 @@
+# 07: Docs, release notes and acceptance
+
+**What to build:** Bring the docs in line with tickets 00–06 and run the full suites.
+
+- `bootstrap/README.md`, `bootstrap/HOST.md`, `GRAPH-SPEC.md` (§3 command nodes, §5, §9 widget: loop badge, lossless vertical, horizontal tiers) and `bootstrap/RELEASE-NOTES.md`: describe command-node behaviour in direct-run review loops (parity with factory runs), the widget's layout tiers and loop badge, and the cleanup items. Remove any stale claim. Use **direct run** as the term; check `GLOSSARY.md` is consistent.
+- Note the follow-ups this work leaves open, if any, in the tickets they came from.
+- Run the full focused test set and `node bootstrap/run-tests.ts runtime` under a bounded timeout and record the counts and the baseline failures in the verification note.
+- Manual acceptance: render the twelve fixtures in `../findings/repro-graph-widget.ts` at widths 60, 100 and 160 and attach the before/after of scenarios 2, 3, 4, 5, 9 and 10 (a note in `findings/`).
+
+The orchestrator (not the builder) syncs the orchestrator skill guides outside the repo (`~/.agents/skills/orchestrator`) after merge, as `memory/orchestrator-skill-sync` requires.
+
+Spec: `../spec.md`.
+
+**Blocked by:** 00, 01, 02, 03, 04, 05, 06
+
+**Delegation tier:** agy `gemini-4-hydrogen-high`
+
+**Status:** not started
+
+- [ ] README, HOST.md, GRAPH-SPEC.md and RELEASE-NOTES.md describe the shipped behaviour, with no stale claim (docs test `bootstrap/docs.test.ts` passes).
+- [ ] `GLOSSARY.md` uses **Direct run** and **Loop badge** consistently with the docs.
+- [ ] Full focused suites and `node bootstrap/run-tests.ts runtime` pass except the unchanged baseline failures, with counts recorded.
+- [ ] Before/after fixture renders are recorded in `findings/`.

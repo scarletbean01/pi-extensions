@@ -1,0 +1,438 @@
+============================================================================================
+SCENARIO: 1. Wide fan-out / fan-in (1 -> 6 -> 6 -> 1, 14 nodes)
+DESC: Wide parallel fan-out with running timers, joining back to a single integrator.
+--- width=60 | layout=VERTICAL | lines=13 | maxCharLen=60 | COLOR_STRIPPED ---
+● run r-wide · graph · 14 nodes · running · 03:05
+✓ planner
+↓ planner→worker-auth✓,worker-api✓,worker-ui✓,worker-db✓,wo…
+✓ worke…  ● worke…  ● worke…  ✗ worke…  ✓ worke…  ◌ worke…
+↓ worker-auth→check-auth✓ · worker-api→check-api…
+  worker-ui→check-ui… · worker-db→check-db✗
+  worker-cli→check-cli✓ · worker-docs→check-docs…
+✓ check…  ◌ check…  ◌ check…  ⊘ check…  ✓ check…  ◌ check…
+↓ check-auth→integrator✓ · check-api→integrator…
+  check-ui→integrator… · check-db→integrator✗
+  check-cli→integrator✓ · check-docs→integrator…
+⊘ integrator
+5 pending · 1 error · bootstrap_status
+--- width=100 | layout=HORIZONTAL | lines=8 | maxCharLen=72 ---
+● run r-wide · graph · 14 nodes · running · 03:05
+✓ planner ──┬──▶ ✓ worker-auth      ──▶ ✓ check-auth ──┬─✗▶ ⊘ integrator
+            ├──▶ ● worker-api 00:42 ╌╌▶ ◌ check-api  ╌╌┤
+            ├──▶ ● worker-ui 01:05  ╌╌▶ ◌ check-ui   ╌╌┤
+            ├──▶ ✗ worker-db        ─✗▶ ⊘ check-db   ─✗┤
+            ├──▶ ✓ worker-cli       ──▶ ✓ check-cli  ──┤
+            └╌╌▶ ◌ worker-docs      ╌╌▶ ◌ check-docs ╌╌┘
+5 pending · 1 error · bootstrap_status
+--- width=160 | layout=HORIZONTAL | lines=8 | maxCharLen=72 ---
+● run r-wide · graph · 14 nodes · running · 03:05
+✓ planner ──┬──▶ ✓ worker-auth      ──▶ ✓ check-auth ──┬─✗▶ ⊘ integrator
+            ├──▶ ● worker-api 00:42 ╌╌▶ ◌ check-api  ╌╌┤
+            ├──▶ ● worker-ui 01:05  ╌╌▶ ◌ check-ui   ╌╌┤
+            ├──▶ ✗ worker-db        ─✗▶ ⊘ check-db   ─✗┤
+            ├──▶ ✓ worker-cli       ──▶ ✓ check-cli  ──┤
+            └╌╌▶ ◌ worker-docs      ╌╌▶ ◌ check-docs ╌╌┘
+5 pending · 1 error · bootstrap_status
+============================================================================================
+SCENARIO: 2. Diamond-of-diamonds (planar nested 1->2->4->2->1, 10 nodes)
+DESC: Planar nested diamond with ZERO edge crossings: root -> 2 mid-routers -> 4 leaves -> 2 joins -> final.
+--- width=60 | layout=VERTICAL | lines=11 | maxCharLen=51 ---
+● run r-dod · graph · 10 nodes · running · 01:32
+✓ root
+↓ root→branch-a✓,branch-b✓
+✓ branch-a  ✓ branch-b
+↓ branch-a→a1✓,a2✓ · branch-b→b1✓,b2✓
+✓ a1  ● a2 00:18  ✓ b1  ● b2 00:24
+↓ a1→join-a✓ · a2→join-a… · b1→join-b✓ · b2→join-b…
+◌ join-a  ◌ join-b
+↓ join-a→final… · join-b→final…
+◌ final
+4 pending · 0 errors · bootstrap_status
+--- width=100 | layout=VERTICAL | lines=11 | maxCharLen=51 ---
+● run r-dod · graph · 10 nodes · running · 01:32
+✓ root
+↓ root→branch-a✓,branch-b✓
+✓ branch-a  ✓ branch-b
+↓ branch-a→a1✓,a2✓ · branch-b→b1✓,b2✓
+✓ a1  ● a2 00:18  ✓ b1  ● b2 00:24
+↓ a1→join-a✓ · a2→join-a… · b1→join-b✓ · b2→join-b…
+◌ join-a  ◌ join-b
+↓ join-a→final… · join-b→final…
+◌ final
+4 pending · 0 errors · bootstrap_status
+--- width=160 | layout=VERTICAL | lines=11 | maxCharLen=51 ---
+● run r-dod · graph · 10 nodes · running · 01:32
+✓ root
+↓ root→branch-a✓,branch-b✓
+✓ branch-a  ✓ branch-b
+↓ branch-a→a1✓,a2✓ · branch-b→b1✓,b2✓
+✓ a1  ● a2 00:18  ✓ b1  ● b2 00:24
+↓ a1→join-a✓ · a2→join-a… · b1→join-b✓ · b2→join-b…
+◌ join-a  ◌ join-b
+↓ join-a→final… · join-b→final…
+◌ final
+4 pending · 0 errors · bootstrap_status
+============================================================================================
+SCENARIO: 3. Long skip edges & asymmetric branch lengths (6 nodes)
+DESC: Parallel branches of different depth (1-step vs 3-step) plus a root->final skip edge.
+--- width=60 | layout=VERTICAL | lines=11 | maxCharLen=54 ---
+● run r-skip-multi · graph · 6 nodes · running · 01:15
+✓ spec
+↓ spec→fast-lint✓,build-core✓,release✓
+✓ fast-lint  ✓ build-core
+↓ fast-lint→release✓ · build-core→test-core✓
+● test-core 00:31
+↓
+◌ review-core
+↓ review-core→release…
+◌ release
+2 pending · 0 errors · bootstrap_status
+--- width=100 | layout=VERTICAL | lines=11 | maxCharLen=54 ---
+● run r-skip-multi · graph · 6 nodes · running · 01:15
+✓ spec
+↓ spec→fast-lint✓,build-core✓,release✓
+✓ fast-lint  ✓ build-core
+↓ fast-lint→release✓ · build-core→test-core✓
+● test-core 00:31
+↓
+◌ review-core
+↓ review-core→release…
+◌ release
+2 pending · 0 errors · bootstrap_status
+--- width=160 | layout=VERTICAL | lines=11 | maxCharLen=54 ---
+● run r-skip-multi · graph · 6 nodes · running · 01:15
+✓ spec
+↓ spec→fast-lint✓,build-core✓,release✓
+✓ fast-lint  ✓ build-core
+↓ fast-lint→release✓ · build-core→test-core✓
+● test-core 00:31
+↓
+◌ review-core
+↓ review-core→release…
+◌ release
+2 pending · 0 errors · bootstrap_status
+============================================================================================
+SCENARIO: 4. Loops nested in parallel graph branches (8 nodes, GRAPH-SPEC example)
+DESC: Exact GRAPH-SPEC.md section 3/9 example: two parallel scout->build->review loops joining at merge->next.
+--- width=60 | layout=VERTICAL | lines=13 | maxCharLen=49 ---
+● run r-loops · graph · 8 nodes · running · 02:14
+✓ scout-a  ✓ scout-b
+↓ scout-a→build-a✓ · scout-b→build-b✓
+● build-a 00:45  ⏸ build-b
+↺ 2/4 (changes_requested)  ↺ 1/4
+↓ build-a→review-a… · build-b→review-b✓
+⏸ review-a  ✓ review-b
+↺ 2/4 (changes_requested)  ↺ 1/4 (approve)
+↓ review-a→merge… · review-b→merge✓
+◌ merge
+↓
+◌ next
+3 pending · 0 errors · bootstrap_status
+--- width=100 | layout=HORIZONTAL | lines=6 | maxCharLen=76 ---
+● run r-loops · graph · 8 nodes · running · 02:14
+✓ scout-a ──▶ ● build-a 00:45       ╌╌▶ ⏸ review-a ╌╌┬╌╌▶ ◌ merge ╌╌▶ ◌ next
+              ↺ 2/4 (changes_requested) ↺ 2/4 (changes_requested)
+✓ scout-b ──▶ ⏸ build-b             ──▶ ✓ review-b ──┘
+              ↺ 1/4                     ↺ 1/4 (approve)
+3 pending · 0 errors · bootstrap_status
+--- width=160 | layout=HORIZONTAL | lines=6 | maxCharLen=76 ---
+● run r-loops · graph · 8 nodes · running · 02:14
+✓ scout-a ──▶ ● build-a 00:45       ╌╌▶ ⏸ review-a ╌╌┬╌╌▶ ◌ merge ╌╌▶ ◌ next
+              ↺ 2/4 (changes_requested) ↺ 2/4 (changes_requested)
+✓ scout-b ──▶ ⏸ build-b             ──▶ ✓ review-b ──┘
+              ↺ 1/4                     ↺ 1/4 (approve)
+3 pending · 0 errors · bootstrap_status
+============================================================================================
+SCENARIO: 5. Convoluted 18-node DAG (fan-outs, joins, crossings, skip edges, loops, height cap)
+DESC: Large convoluted DAG hitting vertical fallback AND DEFAULT_MAX_HEIGHT=24 cap, hiding final stages.
+--- width=60 | layout=VERTICAL | lines=24 | maxCharLen=58 | HEIGHT_CAPPED ---
+● run r-conv18 · graph · 18 nodes · running · 06:52
+✓ intake
+↓ intake→scout-fe✓,scout-be✓,scout-db✓,smoke-check✓
+✓ scout-fe  ✓ scout-be  ✓ scout-db
+↓ scout-fe→contract✓,impl-fe✓ · scout-be→contract✓,schema✓
+  scout-db→schema✓
+✓ contract  ✓ schema
+↓ contract→impl-fe✓,impl-be✓,rev-be✓,release-notes✓
+  schema→impl-be✓,migrate-db✓,security✓
+● impl-fe 00:55  ✗ migrate-db  ⏸ impl-be
+↺ 2/4 (changes_requested)  ↺ 1/4
+↓ impl-fe→rev-fe… · migrate-db→e2e-test✗ · impl-be→rev-be✓
+⏸ rev-fe  ● rev-be 00:22
+↺ 2/4 (changes_requested)  ↺ 1/4
+↓ rev-fe→e2e-test…,perf-bench…
+  rev-be→e2e-test…,security…,perf-bench…
+⊘ e2e-test  ◌ security  ◌ perf-bench
+↓ e2e-test→stage-env✗ · security→stage-env…
+  perf-bench→stage-env…
+⊘ stage-env
+↓ stage-env→smoke-check✗,release-notes✗
+◌ smoke-check  ◌ release-notes
++1 more
+9 pending · 1 error · bootstrap_status
+--- width=100 | layout=VERTICAL | lines=21 | maxCharLen=91 ---
+● run r-conv18 · graph · 18 nodes · running · 06:52
+✓ intake
+↓ intake→scout-fe✓,scout-be✓,scout-db✓,smoke-check✓
+✓ scout-fe  ✓ scout-be  ✓ scout-db
+↓ scout-fe→contract✓,impl-fe✓ · scout-be→contract✓,schema✓ · scout-db→schema✓
+✓ contract  ✓ schema
+↓ contract→impl-fe✓,impl-be✓,rev-be✓,release-notes✓ · schema→impl-be✓,migrate-db✓,security✓
+● impl-fe 00:55  ✗ migrate-db  ⏸ impl-be
+↺ 2/4 (changes_requested)  ↺ 1/4
+↓ impl-fe→rev-fe… · migrate-db→e2e-test✗ · impl-be→rev-be✓
+⏸ rev-fe  ● rev-be 00:22
+↺ 2/4 (changes_requested)  ↺ 1/4
+↓ rev-fe→e2e-test…,perf-bench… · rev-be→e2e-test…,security…,perf-bench…
+⊘ e2e-test  ◌ security  ◌ perf-bench
+↓ e2e-test→stage-env✗ · security→stage-env… · perf-bench→stage-env…
+⊘ stage-env
+↓ stage-env→smoke-check✗,release-notes✗
+◌ smoke-check  ◌ release-notes
+↓ smoke-check→deploy-prod… · release-notes→deploy-prod…
+◌ deploy-prod
+9 pending · 1 error · bootstrap_status
+--- width=160 | layout=VERTICAL | lines=21 | maxCharLen=91 ---
+● run r-conv18 · graph · 18 nodes · running · 06:52
+✓ intake
+↓ intake→scout-fe✓,scout-be✓,scout-db✓,smoke-check✓
+✓ scout-fe  ✓ scout-be  ✓ scout-db
+↓ scout-fe→contract✓,impl-fe✓ · scout-be→contract✓,schema✓ · scout-db→schema✓
+✓ contract  ✓ schema
+↓ contract→impl-fe✓,impl-be✓,rev-be✓,release-notes✓ · schema→impl-be✓,migrate-db✓,security✓
+● impl-fe 00:55  ✗ migrate-db  ⏸ impl-be
+↺ 2/4 (changes_requested)  ↺ 1/4
+↓ impl-fe→rev-fe… · migrate-db→e2e-test✗ · impl-be→rev-be✓
+⏸ rev-fe  ● rev-be 00:22
+↺ 2/4 (changes_requested)  ↺ 1/4
+↓ rev-fe→e2e-test…,perf-bench… · rev-be→e2e-test…,security…,perf-bench…
+⊘ e2e-test  ◌ security  ◌ perf-bench
+↓ e2e-test→stage-env✗ · security→stage-env… · perf-bench→stage-env…
+⊘ stage-env
+↓ stage-env→smoke-check✗,release-notes✗
+◌ smoke-check  ◌ release-notes
+↓ smoke-check→deploy-prod… · release-notes→deploy-prod…
+◌ deploy-prod
+9 pending · 1 error · bootstrap_status
+============================================================================================
+SCENARIO: 6. Convoluted 12-node graph WITH explicit feedback/cycle edges in inboundEdges
+DESC: Defensive cycle handling inverts build/review level order by cutting forward edge instead of feedback edge.
+--- width=60 | layout=VERTICAL | lines=21 | maxCharLen=51 ---
+● run r-cycles · graph · 12 nodes · running · 01:30
+cycle edge: build-a→review-a
+cycle edge: build-b→review-b
+⏸ review-a  ✓ start  ● review-b 00:08
+↺ 2/3 (reject)  ↺ 1/3
+↓ review-a→build-a…,join-1…
+  start→build-a…,build-b…,verify-2…
+  review-b→build-b…,join-2…
+● build-a 00:12  ⏸ build-b
+↺ 2/3 (reject)  ↺ 1/3
+↓ build-a→cross-c… · build-b→cross-c…
+◌ cross-c
+↓ cross-c→join-1…,join-2…
+◌ join-1  ◌ join-2
+↓ join-1→verify-1… · join-2→verify-1…,verify-2…
+◌ verify-1  ◌ verify-2
+↓ verify-1→gate… · verify-2→gate…
+◌ gate
+↓
+◌ ship
+5 pending · 0 errors · bootstrap_status
+--- width=100 | layout=VERTICAL | lines=19 | maxCharLen=91 ---
+● run r-cycles · graph · 12 nodes · running · 01:30
+cycle edge: build-a→review-a
+cycle edge: build-b→review-b
+⏸ review-a  ✓ start  ● review-b 00:08
+↺ 2/3 (reject)  ↺ 1/3
+↓ review-a→build-a…,join-1… · start→build-a…,build-b…,verify-2… · review-b→build-b…,join-2…
+● build-a 00:12  ⏸ build-b
+↺ 2/3 (reject)  ↺ 1/3
+↓ build-a→cross-c… · build-b→cross-c…
+◌ cross-c
+↓ cross-c→join-1…,join-2…
+◌ join-1  ◌ join-2
+↓ join-1→verify-1… · join-2→verify-1…,verify-2…
+◌ verify-1  ◌ verify-2
+↓ verify-1→gate… · verify-2→gate…
+◌ gate
+↓
+◌ ship
+5 pending · 0 errors · bootstrap_status
+--- width=160 | layout=VERTICAL | lines=19 | maxCharLen=91 ---
+● run r-cycles · graph · 12 nodes · running · 01:30
+cycle edge: build-a→review-a
+cycle edge: build-b→review-b
+⏸ review-a  ✓ start  ● review-b 00:08
+↺ 2/3 (reject)  ↺ 1/3
+↓ review-a→build-a…,join-1… · start→build-a…,build-b…,verify-2… · review-b→build-b…,join-2…
+● build-a 00:12  ⏸ build-b
+↺ 2/3 (reject)  ↺ 1/3
+↓ build-a→cross-c… · build-b→cross-c…
+◌ cross-c
+↓ cross-c→join-1…,join-2…
+◌ join-1  ◌ join-2
+↓ join-1→verify-1… · join-2→verify-1…,verify-2…
+◌ verify-1  ◌ verify-2
+↓ verify-1→gate… · verify-2→gate…
+◌ gate
+↓
+◌ ship
+5 pending · 0 errors · bootstrap_status
+============================================================================================
+SCENARIO: 7. Horizontal collision: up_skew broken Z-bar + loop annotation severing connector
+DESC: Stays horizontal at 60/100/160, yet draws disconnected ┌───┘ AND cuts ┬ off with loop text.
+--- width=60 | layout=HORIZONTAL | lines=6 | maxCharLen=55 ---
+● run r-hbug-upskew · graph · 4 nodes · running · 00:10
+✓ a ──┬──────▶ ● c 00:05
+↺ 2/4 (changes_requested)
+      ┌───┘
+✓ b ──────┴╌╌▶ ◌ d
+2 pending · 0 errors · bootstrap_status
+--- width=100 | layout=HORIZONTAL | lines=6 | maxCharLen=55 ---
+● run r-hbug-upskew · graph · 4 nodes · running · 00:10
+✓ a ──┬──────▶ ● c 00:05
+↺ 2/4 (changes_requested)
+      ┌───┘
+✓ b ──────┴╌╌▶ ◌ d
+2 pending · 0 errors · bootstrap_status
+--- width=160 | layout=HORIZONTAL | lines=6 | maxCharLen=55 ---
+● run r-hbug-upskew · graph · 4 nodes · running · 00:10
+✓ a ──┬──────▶ ● c 00:05
+↺ 2/4 (changes_requested)
+      ┌───┘
+✓ b ──────┴╌╌▶ ◌ d
+2 pending · 0 errors · bootstrap_status
+============================================================================================
+SCENARIO: 8. Horizontal collision: star trunks overwritten by loop annotations
+DESC: Loop annotation widens col0 by len+1-gapWidth, letting text bleed directly through vertical trunk │ in both gaps.
+--- width=60 | layout=HORIZONTAL | lines=5 | maxCharLen=59 ---
+● run r-hbug-loop-trunk · graph · 4 nodes · running · 00:20
+✓ root             ──┬──▶ ● left 00:10 ╌╌┬╌╌▶ ◌ merge
+↺ 2/4 (changes_requested) ↺ 2/3 (changes_requested)
+                     └──▶ ✓ right      ──┘
+2 pending · 0 errors · bootstrap_status
+--- width=100 | layout=HORIZONTAL | lines=5 | maxCharLen=59 ---
+● run r-hbug-loop-trunk · graph · 4 nodes · running · 00:20
+✓ root             ──┬──▶ ● left 00:10 ╌╌┬╌╌▶ ◌ merge
+↺ 2/4 (changes_requested) ↺ 2/3 (changes_requested)
+                     └──▶ ✓ right      ──┘
+2 pending · 0 errors · bootstrap_status
+--- width=160 | layout=HORIZONTAL | lines=5 | maxCharLen=59 ---
+● run r-hbug-loop-trunk · graph · 4 nodes · running · 00:20
+✓ root             ──┬──▶ ● left 00:10 ╌╌┬╌╌▶ ◌ merge
+↺ 2/4 (changes_requested) ↺ 2/3 (changes_requested)
+                     └──▶ ✓ right      ──┘
+2 pending · 0 errors · bootstrap_status
+============================================================================================
+SCENARIO: 9. Vertical silent node drop & color loss (12 parallel nodes at width 60)
+DESC: 12 nodes * 4 min budget + 11 * 2 gap = 70 > 60: nodes 11 and 12 are silently dropped with no +2 more, ANSI stripped, loop misaligned.
+--- width=60 | layout=VERTICAL | lines=12 | maxCharLen=60 | COLOR_STRIPPED ---
+● run r-drop12 · graph · 15 nodes · running · 00:50
+✓ root
+↓ root→svc-1✓,svc-2✓,svc-3✓,svc-4✓,svc-5✓,svc-6✓,svc-7✓,svc…
+● s…  ✓ s…  ◌ s…  ● s…  ✓ s…  ◌ s…  ● s…  ✓ s…  ◌ s…  ● s… …
+↺ 2/4 (reject)
+↓ svc-1→sink… · svc-2→sink… · svc-3→sink… · svc-4→sink…
+  svc-5→sink… · svc-6→sink… · svc-7→sink… · svc-8→sink…
+  svc-9→sink… · svc-10→sink… · svc-11→sink… · svc-12→sink…
+◌ sink
+↓ sink→after…
+◌ after
+10 pending · 0 errors · bootstrap_status
+--- width=100 | layout=VERTICAL | lines=11 | maxCharLen=100 ---
+● run r-drop12 · graph · 15 nodes · running · 00:50
+✓ root
+↓ root→svc-1✓,svc-2✓,svc-3✓,svc-4✓,svc-5✓,svc-6✓,svc-7✓,svc-8✓,svc-9✓,svc-10✓,svc-11✓,svc-12✓,after…
+● svc…  ✓ svc…  ◌ svc…  ● svc…  ✓ svc…  ◌ svc…  ● svc…  ✓ svc…  ◌ svc…  ● svc…  ✓ svc…  ◌ svc…
+↺ 2/4 (reject)
+↓ svc-1→sink… · svc-2→sink… · svc-3→sink… · svc-4→sink… · svc-5→sink… · svc-6→sink… · svc-7→sink…
+  svc-8→sink… · svc-9→sink… · svc-10→sink… · svc-11→sink… · svc-12→sink…
+◌ sink
+↓ sink→after…
+◌ after
+10 pending · 0 errors · bootstrap_status
+--- width=160 | layout=VERTICAL | lines=11 | maxCharLen=155 ---
+● run r-drop12 · graph · 15 nodes · running · 00:50
+✓ root
+↓ root→svc-1✓,svc-2✓,svc-3✓,svc-4✓,svc-5✓,svc-6✓,svc-7✓,svc-8✓,svc-9✓,svc-10✓,svc-11✓,svc-12✓,after…
+● svc-1 00…  ✓ svc-2  ◌ svc-3  ● svc-4 00…  ✓ svc-5  ◌ svc-6  ● svc-7 00…  ✓ svc-8  ◌ svc-9  ● svc-10 0…  ✓ svc-11  ◌ svc-12
+↺ 2/4 (reject)
+↓ svc-1→sink… · svc-2→sink… · svc-3→sink… · svc-4→sink… · svc-5→sink… · svc-6→sink… · svc-7→sink… · svc-8→sink… · svc-9→sink… · svc-10→sink… · svc-11→sink…
+  svc-12→sink…
+◌ sink
+↓ sink→after…
+◌ after
+10 pending · 0 errors · bootstrap_status
+============================================================================================
+SCENARIO: 10. 2x2 complete bipartite K2,2 (4 nodes) forced to vertical at width 160
+DESC: Simple 4-node full bipartite join hits kind==='complex' regardless of available width.
+--- width=60 | layout=VERTICAL | lines=5 | maxCharLen=47 ---
+● run r-k22 · graph · 4 nodes · running · 00:15
+✓ a  ✓ b
+↓ a→c✓,d✓ · b→c✓,d…
+● c 00:05  ◌ d
+2 pending · 0 errors · bootstrap_status
+--- width=100 | layout=VERTICAL | lines=5 | maxCharLen=47 ---
+● run r-k22 · graph · 4 nodes · running · 00:15
+✓ a  ✓ b
+↓ a→c✓,d✓ · b→c✓,d…
+● c 00:05  ◌ d
+2 pending · 0 errors · bootstrap_status
+--- width=160 | layout=VERTICAL | lines=5 | maxCharLen=47 ---
+● run r-k22 · graph · 4 nodes · running · 00:15
+✓ a  ✓ b
+↓ a→c✓,d✓ · b→c✓,d…
+● c 00:05  ◌ d
+2 pending · 0 errors · bootstrap_status
+============================================================================================
+SCENARIO: 11. Horizontal loop + skip edge detaching bypass track
+DESC: Bypass └────┘ is rendered below the loop annotation line, detached from both ┬ junctions.
+--- width=60 | layout=HORIZONTAL | lines=5 | maxCharLen=58 ---
+● run r-hbug-skip-loop · graph · 3 nodes · running · 00:15
+✓ a ──┬──▶ ● b 00:05 ╌╌┬╌╌▶ ◌ c
+↺ 2/3 (reject)
+      └────────────────┘
+1 pending · 0 errors · bootstrap_status
+--- width=100 | layout=HORIZONTAL | lines=5 | maxCharLen=58 ---
+● run r-hbug-skip-loop · graph · 3 nodes · running · 00:15
+✓ a ──┬──▶ ● b 00:05 ╌╌┬╌╌▶ ◌ c
+↺ 2/3 (reject)
+      └────────────────┘
+1 pending · 0 errors · bootstrap_status
+--- width=160 | layout=HORIZONTAL | lines=5 | maxCharLen=58 ---
+● run r-hbug-skip-loop · graph · 3 nodes · running · 00:15
+✓ a ──┬──▶ ● b 00:05 ╌╌┬╌╌▶ ◌ c
+↺ 2/3 (reject)
+      └────────────────┘
+1 pending · 0 errors · bootstrap_status
+============================================================================================
+SCENARIO: 12. Mid-run layout snap: 3-node loop body width inflation + running timer at width 100
+DESC: Same 5-column parallel graph flips from HORIZONTAL (plan/waiting) to VERTICAL (running with changes_requested) at width 100!
+--- width=60 | layout=VERTICAL | lines=14 | maxCharLen=48 ---
+● run r-snap · graph · 9 nodes · running · 01:28
+✓ scout-a  ✓ scout-b
+↓ scout-a→build-a✓ · scout-b→build-b✓
+● build-a 00:45  ✓ build-b
+↺ 2/4 (changes_requested)
+↓ build-a→test-a… · build-b→test-b✓
+⏸ test-a  ✓ test-b
+↺ 2/4 (changes_requested)
+↓ test-a→review-a… · test-b→review-b✓
+⏸ review-a  ✓ review-b
+↺ 2/4 (changes_requested)
+↓ review-a→merge… · review-b→merge✓
+◌ merge
+4 pending · 0 errors · bootstrap_status
+--- width=100 | layout=HORIZONTAL | lines=5 | maxCharLen=91 ---
+● run r-snap · graph · 9 nodes · running · 01:28
+✓ scout-a ──▶ ● build-a 00:45       ╌╌▶ ⏸ test-a              ╌╌▶ ⏸ review-a ╌╌┬╌╌▶ ◌ merge
+              ↺ 2/4 (changes_requested) ↺ 2/4 (changes_requested) ↺ 2/4 (changes_requested)
+✓ scout-b ──▶ ✓ build-b             ──▶ ✓ test-b              ──▶ ✓ review-b ──┘
+4 pending · 0 errors · bootstrap_status
+--- width=160 | layout=HORIZONTAL | lines=5 | maxCharLen=91 ---
+● run r-snap · graph · 9 nodes · running · 01:28
+✓ scout-a ──▶ ● build-a 00:45       ╌╌▶ ⏸ test-a              ╌╌▶ ⏸ review-a ╌╌┬╌╌▶ ◌ merge
+              ↺ 2/4 (changes_requested) ↺ 2/4 (changes_requested) ↺ 2/4 (changes_requested)
+✓ scout-b ──▶ ✓ build-b             ──▶ ✓ test-b              ──▶ ✓ review-b ──┘
+4 pending · 0 errors · bootstrap_status

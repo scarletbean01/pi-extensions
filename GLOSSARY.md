@@ -78,6 +78,10 @@ _Avoid_: Free-text guidance, verdict
 One launch of a plan of nodes, from release to cleanup, identified by its task ID.
 _Avoid_: Job, session (for the whole launch)
 
+**Direct run**:
+A run launched by the `bootstrap` tool itself, with no factory managing it. It has the same node behaviour as a factory run; a factory adds only supervision and durable records around it.
+_Avoid_: Standalone run, unmanaged run
+
 **Staged plan**:
 A validated dry-run plan held briefly under a `plan_id` so the follow-up launch can start it without resending the full request, while still re-checking live prerequisites before release.
 _Avoid_: Cached run, draft manifest
@@ -121,6 +125,10 @@ _Avoid_: Response, result status
 **Feedback edge**:
 The edge a rejecting decision node follows back to the earlier node it asks to revise.
 _Avoid_: Back edge, retry edge
+
+**Loop badge**:
+The compact `↺ n/m` marker the run graph shows on a loop-body node, giving its attempt number and attempt limit. Only the decision node also shows its latest verdict.
+_Avoid_: Loop annotation, retry counter
 
 **Loop body**:
 The nodes from a feedback edge's target forward to its decision node, inclusive; they are re-run together on each revision.
