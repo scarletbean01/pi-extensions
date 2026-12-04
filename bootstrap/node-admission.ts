@@ -1,6 +1,7 @@
 /** Shared pure admission, release-verification, and record-reading helpers for agent workers and deterministic command nodes. */
 import { existsSync, lstatSync } from "node:fs";
 import { join } from "node:path";
+import { handoffClaimPath, handoffSourceScope } from "./handoff.ts";
 import { requiredChecksOf, upstreamRequiredChecks, verifyEvidence } from "./evidence.ts";
 import { inspectFactoryReleaseState, isFactoryTaskId, resolveCheckoutIdentity } from "./factory-evidence.ts";
 import { readDecisionDirection } from "./factory-requests.ts";
@@ -441,6 +442,32 @@ export function admission(
 		if (laneBlocked) return laneBlocked;
 	}
 	return admissionForEdge(config, config.predecessor!, record);
+}
+
+/** True when a single-predecessor result is a failure whose handoff was never claimed by this destination attempt. */
+export function hasUnclaimedPredecessorFailure(
+	config: WorkerConfig,
+	record: { completion?: WorkerCompletion; disposition?: Disposition },
+): boolean {
+	return record.completion?.result.status === "failure"
+		&& !existsSync(handoffClaimPath(config.session_dir, activeKey(config), handoffSourceScope(config)));
+}
+
+/** Return true when `offer.result_path` parses as a valid completion with `status === "failure"`. */
+export function isOfferResultFailure(
+	config: WorkerConfig,
+	offer: { source: { instance_id: string; attempt_id: string }; result_path: string },
+): boolean {
+	try {
+		if (existsSync(offer.result_path)) {
+			const comp = parseCompletion(
+				readJson<unknown>(offer.result_path),
+				sourceExpectation(config, offer.source.instance_id, attemptNumber(offer.source.attempt_id)),
+			);
+			return comp.result.status === "failure";
+		}
+	} catch { /* admission validates the saved result */ }
+	return false;
 }
 
 export function evaluateJoinAdmission(config: WorkerConfig, inbound: string[]):

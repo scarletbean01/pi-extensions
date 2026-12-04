@@ -442,6 +442,8 @@ test("exact pane wake-up accepts a matching unclaimed offer without checking sen
 	rmSync(readyPath(source.root, "a1-n1"), { force: true });
 	const dest = worker(t, chainNode(2), source.root);
 	await dest.start();
+	// Discard startup release-scan message so this test exercises the pane wake-up input path.
+	dest.sentMessages.length = 0;
 
 	const inputResult = await dest.input(`[BOOTSTRAP_WAKE handoff=${offer.handoff_id}]`);
 	assert.deepEqual(inputResult, { action: "handled" });
@@ -461,6 +463,7 @@ test("exact pane wake-up accepts a matching unclaimed offer without checking sen
 test("pane wake-up for an already-claimed handoff is a harmless replay (after pane wake or Coms delivery)", async t => {
 	// 1. After Coms delivery
 	const fComs = await destination(t);
+	fComs.dest.sentMessages.length = 0;
 	const offerComs = readJson<any>(offerPath(fComs.source.root));
 	assert.match((await fComs.dest.beforeStart(fComs.notify())).message?.content ?? "", /Predecessor result/);
 	const claimAfterComs = readJson<any>(claimPath(fComs.source.root));
@@ -473,6 +476,7 @@ test("pane wake-up for an already-claimed handoff is a harmless replay (after pa
 
 	// 2. After an earlier pane wake-up
 	const fPane = await destination(t);
+	fPane.dest.sentMessages.length = 0;
 	const offerPane = readJson<any>(offerPath(fPane.source.root));
 	await fPane.dest.input(`[BOOTSTRAP_WAKE handoff=${offerPane.handoff_id}]`);
 	assert.match((await fPane.dest.beforeStart({ systemPrompt: "BASE", messageType: "custom", message: fPane.dest.sentMessages[0]!.message })).message?.content ?? "", /Predecessor result/);
@@ -484,6 +488,7 @@ test("pane wake-up for an already-claimed handoff is a harmless replay (after pa
 test("pane wake-up naming no offer, a wrong ID, or an offer for another attempt or run refuses safely without claiming", async t => {
 	// 1. Missing offer
 	const fMissing = await destination(t);
+	fMissing.dest.sentMessages.length = 0;
 	const offerMissing = readJson<any>(offerPath(fMissing.source.root));
 	rmSync(offerPath(fMissing.source.root));
 	assert.deepEqual(await fMissing.dest.input(`[BOOTSTRAP_WAKE handoff=${offerMissing.handoff_id}]`), { action: "handled" });
@@ -493,6 +498,7 @@ test("pane wake-up naming no offer, a wrong ID, or an offer for another attempt 
 
 	// 2. Unknown handoff ID when a different offer is on disk (does not poison valid offer)
 	const fWrongId = await destination(t);
+	fWrongId.dest.sentMessages.length = 0;
 	const validOffer = readJson<any>(offerPath(fWrongId.source.root));
 	assert.deepEqual(await fWrongId.dest.input(`[BOOTSTRAP_WAKE handoff=h-${"0".repeat(32)}]`), { action: "handled" });
 	assert.equal(fWrongId.dest.sentMessages.length, 0);
@@ -503,6 +509,7 @@ test("pane wake-up naming no offer, a wrong ID, or an offer for another attempt 
 
 	// 3. Offer for a different run
 	const fOtherRun = await destination(t);
+	fOtherRun.dest.sentMessages.length = 0;
 	const offerOtherRun = readJson<any>(offerPath(fOtherRun.source.root));
 	atomicJson(offerPath(fOtherRun.source.root), { ...offerOtherRun, run_id: "other-run" });
 	assert.deepEqual(await fOtherRun.dest.input(`[BOOTSTRAP_WAKE handoff=${offerOtherRun.handoff_id}]`), { action: "handled" });
@@ -512,6 +519,7 @@ test("pane wake-up naming no offer, a wrong ID, or an offer for another attempt 
 
 	// 4. Offer for a different destination attempt
 	const fOtherAttempt = await destination(t);
+	fOtherAttempt.dest.sentMessages.length = 0;
 	const offerOtherAttempt = readJson<any>(offerPath(fOtherAttempt.source.root));
 	atomicJson(offerPath(fOtherAttempt.source.root), { ...offerOtherAttempt, destination: { ...offerOtherAttempt.destination, attempt_id: "a2-n2.2" } });
 	assert.deepEqual(await fOtherAttempt.dest.input(`[BOOTSTRAP_WAKE handoff=${offerOtherAttempt.handoff_id}]`), { action: "handled" });
@@ -522,6 +530,7 @@ test("pane wake-up naming no offer, a wrong ID, or an offer for another attempt 
 
 test("any input not matching the exact pane wake-up form passes through untouched", async t => {
 	const f = await destination(t);
+	f.dest.sentMessages.length = 0;
 	const offer = readJson<any>(offerPath(f.source.root));
 	const nonMatching = [
 		`[BOOTSTRAP_WAKE handoff=${offer.handoff_id}] extra`,
@@ -629,6 +638,7 @@ test("join node accepts pane wake-ups for its inbound edges and replays harmless
 	const leftOffer = offerHandoff(leftCfg, leftComp, resultPath(root, "a1-left"), undefined, undefined, "a3-join", "a1-left");
 	const rightOffer = offerHandoff(rightCfg, rightComp, resultPath(root, "a2-right"), undefined, undefined, "a3-join", "a2-right");
 	await joinDest.start();
+	joinDest.sentMessages.length = 0;
 
 	assert.deepEqual(await joinDest.input(`[BOOTSTRAP_WAKE handoff=${rightOffer.handoff_id}]`), { action: "handled" });
 	assert.equal(joinDest.sentMessages.length, 1);
@@ -679,6 +689,7 @@ test("graph loop target at attempt 2 and graph join loop target resolve feedback
 	await upsertUpstreamIndex(gRoot, "graph-loop-1", { node_id: "init", persona_name: "first", attempt_id: "a0-init.1", instance_id: "a0-init", status: "success", summary: "Init", completed_at: initComp.completed_at, result_path: resultPath(gRoot, "a0-init.1"), result_hash: resultHash(initComp.result) });
 	const attempt1Offer = offerHandoff(initCfg, initComp, resultPath(gRoot, "a0-init.1"), undefined, undefined, "a1-build", "a0-init", 1);
 	await buildWorker.start();
+	buildWorker.sentMessages.length = 0;
 	assert.deepEqual(await buildWorker.input(`[BOOTSTRAP_WAKE handoff=${attempt1Offer.handoff_id}]`), { action: "handled" });
 	const gPrompt1 = await buildWorker.beforeStart({ systemPrompt: "BASE", messageType: "custom", message: buildWorker.sentMessages[0]!.message });
 	await buildWorker.complete({ status: "success", summary: "Build 1", detail: "Done 1" });
@@ -745,6 +756,7 @@ test("graph loop target at attempt 2 and graph join loop target resolve feedback
 	const lOffer = offerHandoff(leftCfg, lComp, resultPath(jRoot, "a1-left.1"), undefined, undefined, "a3-join", "a1-left", 1);
 	const rOffer = offerHandoff(rightCfg, rComp, resultPath(jRoot, "a2-right.1"), undefined, undefined, "a3-join", "a2-right", 1);
 	await joinLoop.start();
+	joinLoop.sentMessages.length = 0;
 
 	// Mismatched join wake-up refuses without claiming
 	assert.deepEqual(await joinLoop.input(`[BOOTSTRAP_WAKE handoff=h-${"f".repeat(32)}]`), { action: "handled" });
@@ -1222,6 +1234,7 @@ test("destination accepts bare or single <hc> wrapped wake-up line and rejects n
 	// End-to-end through destination worker input hook: single wrapper claims matching unclaimed offer;
 	// rejected forms pass through untouched; wrong-offer still refuses without claiming.
 	const f = await destination(t);
+	f.dest.sentMessages.length = 0;
 	const offer = readJson<any>(offerPath(f.source.root));
 	const wrappedValid = `<hc from="t1 a1-n1" reach="hc send t1 when done">[BOOTSTRAP_WAKE handoff=${offer.handoff_id}]</hc>`;
 

@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { factoryOperations, createManagerAuthority, revokeManagerAuthority } from "../factory/operations.ts";
@@ -10,13 +11,13 @@ import { planDecisions, validateGraphLimits } from "./decisions.ts";
 import { buildCommandEnv, createCommandDriver } from "./command-runner.ts";
 import { writeCancelRecord } from "./cancellation.ts";
 import { BootstrapService, type ExecResult } from "./lifecycle.ts";
-import { handoffClaimPath } from "./handoff.ts";
+import { handoffClaimPath, handoffOfferPath, handoffRejectionsPath, parseHandoffOffer } from "./handoff.ts";
 import { sourceExpectation } from "./node-admission.ts";
 import { evaluateOwnershipDependencies, failFastPath, ownershipPath, ownershipRecord, parseOwnershipRecord } from "./ownership.ts";
 import { formatPlan } from "./reporting.ts";
 import {
-	atomicJson, COMMAND_VERSION, commandProcessGroupPath, dispositionPath, parseManifest, parseWorkerConfig, processGroupAlive, processStartTime,
-	type BootstrapManifest, type WorkerConfig,
+	atomicJson, COMMAND_VERSION, commandProcessGroupPath, completionRecord, delay, dispositionPath, parseManifest, parseWorkerConfig, processGroupAlive, processStartTime,
+	readJson, readyPath, resultPath, type BootstrapManifest, type WorkerCompletion, type WorkerConfig,
 } from "./session-store.ts";
 import * as previousV5 from "./test-support/previous-v5-session-store.ts";
 import { model, serviceFixture } from "./test-support/chain-fixture.ts";
@@ -303,8 +304,7 @@ test("Slice 1 negative guards: planning and factory draft reject invalid command
 	}), /unknown setting "depends_onn"/);
 });
 
-import { existsSync, readFileSync, rmSync } from "node:fs";
-import { parseCompletion, parseDisposition, readJson, resultPath, type CommandEvidence } from "./session-store.ts";
+import { parseCompletion, parseDisposition, type CommandEvidence } from "./session-store.ts";
 import { formatAgentStates, formatReportDigest, formatRunOutcome, buildMarkdownReport } from "./reporting.ts";
 import { runFixture, workerFromConfig } from "./test-support/chain-fixture.ts";
 
@@ -614,7 +614,6 @@ test("Slice 2 negative guards: missing/damaged/contradictory command_evidence fa
 
 import { spawn } from "node:child_process";
 import { readdirSync } from "node:fs";
-import { delay } from "./session-store.ts";
 
 function pidAlive(pid: number): boolean {
 	try { process.kill(pid, 0); }
@@ -5438,6 +5437,722 @@ test("command decision node bounds oversized/deeply-nested/non-string stdout env
 		assert.equal(decRes.result.outputs.k4999, 4999);
 		assert.equal(decRes.result.outputs.late_required, "present-past-64");
 		assert.equal(decRes.result.artifacts?.[0]?.path, "dec-artifact.txt");
+	}
+});
+
+function deferredGate() {
+	let resolve!: () => void;
+	const promise = new Promise<void>(r => { resolve = r; });
+	return { promise, resolve };
+}
+
+async function createRealComsAgentHarness(
+	t: test.TestContext,
+	configPath: string,
+	options: { holdRelease?: Promise<void>; sessionId?: string } = {},
+) {
+	const { default: registerWorker } = await import("./worker.ts");
+	const config = readJson<WorkerConfig>(configPath);
+	const ownSession = options.sessionId ?? `session-${config.instance_id}-realcoms`;
+	const sockPath = join(tmpdir(), `bs-test-agent-${process.pid}-${Math.random().toString(36).slice(2, 10)}.sock`);
+	const hooks = new Map<string, Function>();
+	const tools = new Map<string, any>();
+	let active = ["read", "bash", "coms_send", "coms_get", "coms_await", "bootstrap_generate"];
+	let aborts = 0;
+	let shutdowns = 0;
+	let admittedTurns = 0;
+	let lastAdmittedPrompt: any;
+	let ackedPrompts = 0;
+	let inTurn = false;
+	const followUpQueue: any[] = [];
+	const context = {
+		model,
+		ui: { notify: () => {} },
+		shutdown: () => { shutdowns++; },
+		abort: () => { aborts++; abortedInCurrentTurn = true; },
+		executeTool: async () => ({ content: [], details: { msg_id: "msg1" } }),
+	};
+	let abortedInCurrentTurn = false;
+	const runTurn = async (message: any) => {
+		inTurn = true;
+		try {
+			abortedInCurrentTurn = false;
+			const result = await hooks.get("before_agent_start")!({ systemPrompt: "BASE", messageType: "custom", message }, context);
+			if (abortedInCurrentTurn) {
+				await hooks.get("agent_settled")?.({ aborted: true }, context);
+			} else {
+				admittedTurns++;
+				lastAdmittedPrompt = result;
+			}
+		} finally {
+			inTurn = false;
+			if (followUpQueue.length > 0 && shutdowns === 0) {
+				const next = followUpQueue.shift();
+				queueMicrotask(() => { void runTurn(next); });
+			}
+		}
+	};
+	const dispatchFollowUp = (message: any) => {
+		if (inTurn) {
+			followUpQueue.push(message);
+			return;
+		}
+		queueMicrotask(() => { void runTurn(message); });
+	};
+	const server = createServer(conn => {
+		let buf = "";
+		conn.on("data", chunk => {
+			buf += chunk.toString("utf8");
+			const lines = buf.split("\n");
+			buf = lines.pop() ?? "";
+			for (const line of lines) {
+				if (!line.trim()) continue;
+				const msg = JSON.parse(line) as { type?: string; msg_id?: string; sender_session?: string; prompt?: string };
+				if (msg.type === "ping") {
+					conn.write(JSON.stringify({ type: "pong" }) + "\n");
+				} else if (msg.type === "prompt" && typeof msg.prompt === "string") {
+					ackedPrompts++;
+					conn.write(JSON.stringify({ type: "ack", msg_id: msg.msg_id ?? "" }) + "\n");
+					dispatchFollowUp({
+						customType: "coms-inbound",
+						content: msg.prompt,
+						display: true,
+						details: { msg_id: msg.msg_id, sender_session: msg.sender_session },
+					});
+				}
+			}
+		});
+	});
+	await new Promise<void>((resolveBind, rejectBind) => {
+		server.once("error", rejectBind);
+		server.listen(sockPath, () => {
+			server.off("error", rejectBind);
+			resolveBind();
+		});
+	});
+	const registryDir = join(config.coms_dir, "projects", config.coms_project, "agents");
+	mkdirSync(registryDir, { recursive: true });
+	const registryFile = join(registryDir, `${config.instance_id}.json`);
+	atomicJson(registryFile, {
+		pid: process.pid,
+		name: config.instance_id,
+		session_id: ownSession,
+		endpoint: sockPath,
+		cwd: config.project_cwd,
+		model: `${model.provider}/${model.id}`,
+	});
+	t.after(async () => {
+		await hooks.get("session_shutdown")?.({ reason: "reload" }, context);
+		server.close();
+		rmSync(sockPath, { force: true });
+		rmSync(registryFile, { force: true });
+	});
+	registerWorker({
+		registerFlag: () => {},
+		getFlag: (name: string) => name === "bootstrap-worker-config" ? configPath : undefined,
+		registerCommand: () => {},
+		on: (name: string, handler: Function) => hooks.set(name, handler),
+		registerTool: (tool: any) => tools.set(tool.name, tool),
+		sendMessage: (message: unknown) => dispatchFollowUp(message),
+		getActiveTools: () => active,
+		getAllTools: () => [...active, "bootstrap_complete", "bootstrap_read_input", "bootstrap_verify"].map(name => ({ name })),
+		setActiveTools: (names: string[]) => { active = names; },
+	} as any, { holdRelease: options.holdRelease });
+	return {
+		config,
+		get aborts() { return aborts; },
+		get shutdowns() { return shutdowns; },
+		get admittedTurns() { return admittedTurns; },
+		get ackedPrompts() { return ackedPrompts; },
+		get lastAdmittedPrompt() { return lastAdmittedPrompt; },
+		start: () => hooks.get("session_start")!({}, context),
+		complete: (params: Record<string, unknown>) => tools.get("bootstrap_complete").execute("id", params, undefined, undefined, context),
+		waitUntilAdmitted: async (timeoutMs = 3000) => {
+			const deadline = Date.now() + timeoutMs;
+			while (admittedTurns === 0 && shutdowns === 0 && Date.now() < deadline) await delay(15);
+		},
+		waitUntilShutdown: async (timeoutMs = 3000) => {
+			const deadline = Date.now() + timeoutMs;
+			while (shutdowns === 0 && Date.now() < deadline) await delay(15);
+		},
+	};
+}
+
+test("Pre-release fast root command race: root cmd -> agent, root cmd -> cmd, chain, and fan-out over real Coms", async t => {
+	const waitForCondition = async (fn: () => boolean, label: string, timeoutMs = 4000) => {
+		const deadline = Date.now() + timeoutMs;
+		while (!fn()) {
+			if (Date.now() >= deadline) throw new Error(`Timed out waiting for: ${label}`);
+			await delay(15);
+		}
+	};
+
+	// 1. Graph: fast command root -> agent successor held at released === false
+	{
+		const f = serviceFixture(t, ["worker"]);
+		const run = await f.service.generate({
+			topology: "graph",
+			task: "Fast root cmd to agent over real Coms",
+			project_cwd: f.cwd,
+			dependency_wait_timeout_ms: 5_000,
+			agents: [
+				{ kind: "command", node_id: "root_cmd", command: process.execPath, args: ["-e", "console.log(JSON.stringify({ ok: true }))"] },
+				{ node_id: "next_agent", persona: "worker", depends_on: ["root_cmd"], sub_task: "Consume root_cmd" },
+			],
+		}, model);
+		const rootInst = run.pane_manifest.find(e => e.node_id === "root_cmd")!.instance_id;
+		const nextInst = run.pane_manifest.find(e => e.node_id === "next_agent")!.instance_id;
+		rmSync(join(run.session_dir, "release.json"), { force: true });
+		rmSync(readyPath(run.session_dir, rootInst), { force: true });
+		rmSync(readyPath(run.session_dir, nextInst), { force: true });
+
+		const gate = deferredGate();
+		const next = await createRealComsAgentHarness(t, join(run.session_dir, `${nextInst}.config.json`), { holdRelease: gate.promise });
+		const startNext = next.start();
+		await waitForCondition(() => existsSync(readyPath(run.session_dir, nextInst)), "next_agent ready");
+
+		atomicJson(join(run.session_dir, "release.json"), { task_id: run.task_id, token: run.token });
+		const root = createCommandDriver(join(run.session_dir, `${rootInst}.config.json`), { skipComsServer: false, pollMs: 5 });
+		t.after(() => root.shutdown("reload"));
+		await root.start();
+		await root.waitUntilSettled();
+
+		const rootComp = readJson<WorkerCompletion>(resultPath(run.session_dir, rootInst));
+		assert.equal(rootComp.delivery, "sent");
+		const offer = parseHandoffOffer(readJson<unknown>(handoffOfferPath(run.session_dir, nextInst, rootInst)));
+		assert.equal(offer.state, "queued");
+		await waitForCondition(() => next.aborts >= 1, "pre-release Coms wake aborted while released===false");
+		assert.equal(existsSync(handoffClaimPath(run.session_dir, nextInst, rootInst)), false);
+
+		gate.resolve();
+		await startNext;
+		await next.waitUntilAdmitted();
+		assert.equal(next.admittedTurns, 1, "agent successor must admit handoff after release");
+		assert.equal(existsSync(handoffClaimPath(run.session_dir, nextInst, rootInst)), true);
+		await next.complete({ status: "success", summary: "Done", detail: "Finished" });
+		assert.equal(f.service.status(run.task_id, f.cwd).outcome.state, "succeeded");
+	}
+
+	// 2. Graph: fast command root -> command successor held at released === false
+	{
+		const f = serviceFixture(t, []);
+		const run = await f.service.generate({
+			topology: "graph",
+			task: "Fast root cmd to cmd over real Coms",
+			project_cwd: f.cwd,
+			dependency_wait_timeout_ms: 5_000,
+			agents: [
+				{ kind: "command", node_id: "root_cmd", command: process.execPath, args: ["-e", "console.log(JSON.stringify({ n: 7 }))"] },
+				{ kind: "command", node_id: "next_cmd", depends_on: ["root_cmd"], command: process.execPath, args: ["-e", "console.log(JSON.stringify({ ok: true }))"] },
+			],
+		}, model);
+		const rootInst = run.pane_manifest.find(e => e.node_id === "root_cmd")!.instance_id;
+		const nextInst = run.pane_manifest.find(e => e.node_id === "next_cmd")!.instance_id;
+		rmSync(join(run.session_dir, "release.json"), { force: true });
+		rmSync(readyPath(run.session_dir, rootInst), { force: true });
+		rmSync(readyPath(run.session_dir, nextInst), { force: true });
+
+		const gate = deferredGate();
+		const next = createCommandDriver(join(run.session_dir, `${nextInst}.config.json`), { skipComsServer: false, pollMs: 10, holdRelease: gate.promise });
+		t.after(() => next.shutdown("reload"));
+		const startNext = next.start();
+		await waitForCondition(() => existsSync(readyPath(run.session_dir, nextInst)), "next_cmd ready");
+
+		atomicJson(join(run.session_dir, "release.json"), { task_id: run.task_id, token: run.token });
+		const root = createCommandDriver(join(run.session_dir, `${rootInst}.config.json`), { skipComsServer: false, pollMs: 5 });
+		t.after(() => root.shutdown("reload"));
+		await root.start();
+		await root.waitUntilSettled();
+
+		assert.equal(readJson<WorkerCompletion>(resultPath(run.session_dir, rootInst)).delivery, "sent");
+		assert.equal(parseHandoffOffer(readJson<unknown>(handoffOfferPath(run.session_dir, nextInst, rootInst))).state, "queued");
+		assert.equal(existsSync(handoffClaimPath(run.session_dir, nextInst, rootInst)), false);
+
+		gate.resolve();
+		await startNext;
+		await next.waitUntilSettled();
+		assert.equal(existsSync(handoffClaimPath(run.session_dir, nextInst, rootInst)), true);
+		assert.equal(f.service.status(run.task_id, f.cwd).outcome.state, "succeeded");
+	}
+
+	// 3. Chain form: fast command root -> agent successor held at released === false
+	{
+		const f = serviceFixture(t, ["worker"]);
+		const run = await f.service.generate({
+			topology: "chain",
+			task: "Chain fast root cmd to agent",
+			project_cwd: f.cwd,
+			dependency_wait_timeout_ms: 5_000,
+			agents: [
+				{ kind: "command", node_id: "root_cmd", command: process.execPath, args: ["-e", "console.log(JSON.stringify({ ok: true }))"] },
+				{ node_id: "next_agent", persona: "worker", sub_task: "Consume chain root_cmd" },
+			],
+		}, model);
+		const rootInst = run.pane_manifest[0]!.instance_id;
+		const nextInst = run.pane_manifest[1]!.instance_id;
+		rmSync(join(run.session_dir, "release.json"), { force: true });
+		rmSync(readyPath(run.session_dir, rootInst), { force: true });
+		rmSync(readyPath(run.session_dir, nextInst), { force: true });
+
+		const gate = deferredGate();
+		const next = await createRealComsAgentHarness(t, join(run.session_dir, `${nextInst}.config.json`), { holdRelease: gate.promise });
+		const startNext = next.start();
+		await waitForCondition(() => existsSync(readyPath(run.session_dir, nextInst)), "chain next_agent ready");
+
+		atomicJson(join(run.session_dir, "release.json"), { task_id: run.task_id, token: run.token });
+		const root = createCommandDriver(join(run.session_dir, `${rootInst}.config.json`), { skipComsServer: false, pollMs: 5 });
+		t.after(() => root.shutdown("reload"));
+		await root.start();
+		await root.waitUntilSettled();
+
+		assert.equal(readJson<WorkerCompletion>(resultPath(run.session_dir, rootInst)).delivery, "sent");
+		await waitForCondition(() => next.aborts >= 1, "chain pre-release Coms wake aborted");
+		gate.resolve();
+		await startNext;
+		await next.waitUntilAdmitted();
+		assert.equal(next.admittedTurns, 1);
+		await next.complete({ status: "success", summary: "Chain ok", detail: "Done" });
+		assert.equal(f.service.status(run.task_id, f.cwd).outcome.state, "succeeded");
+	}
+
+	// 4. Fan-out from a fast command root -> [agent, command] both held at released === false
+	{
+		const f = serviceFixture(t, ["worker"]);
+		const run = await f.service.generate({
+			topology: "graph",
+			task: "Fan-out from fast root cmd",
+			project_cwd: f.cwd,
+			dependency_wait_timeout_ms: 5_000,
+			agents: [
+				{ kind: "command", node_id: "root_cmd", command: process.execPath, args: ["-e", "console.log(JSON.stringify({ fan: true }))"] },
+				{ node_id: "branch_agent", persona: "worker", depends_on: ["root_cmd"], sub_task: "Branch agent" },
+				{ kind: "command", node_id: "branch_cmd", depends_on: ["root_cmd"], command: process.execPath, args: ["-e", "console.log(JSON.stringify({ ok: true }))"] },
+			],
+		}, model);
+		const rootInst = run.pane_manifest.find(e => e.node_id === "root_cmd")!.instance_id;
+		const agentInst = run.pane_manifest.find(e => e.node_id === "branch_agent")!.instance_id;
+		const cmdInst = run.pane_manifest.find(e => e.node_id === "branch_cmd")!.instance_id;
+		rmSync(join(run.session_dir, "release.json"), { force: true });
+		for (const id of [rootInst, agentInst, cmdInst]) rmSync(readyPath(run.session_dir, id), { force: true });
+
+		const gateA = deferredGate();
+		const gateB = deferredGate();
+		const branchA = await createRealComsAgentHarness(t, join(run.session_dir, `${agentInst}.config.json`), { holdRelease: gateA.promise });
+		const branchB = createCommandDriver(join(run.session_dir, `${cmdInst}.config.json`), { skipComsServer: false, pollMs: 10, holdRelease: gateB.promise });
+		t.after(() => branchB.shutdown("reload"));
+		const startA = branchA.start();
+		const startB = branchB.start();
+		await waitForCondition(() => existsSync(readyPath(run.session_dir, agentInst)) && existsSync(readyPath(run.session_dir, cmdInst)), "fan-out successors ready");
+
+		atomicJson(join(run.session_dir, "release.json"), { task_id: run.task_id, token: run.token });
+		const root = createCommandDriver(join(run.session_dir, `${rootInst}.config.json`), { skipComsServer: false, pollMs: 5 });
+		t.after(() => root.shutdown("reload"));
+		await root.start();
+		await root.waitUntilSettled();
+
+		assert.equal(readJson<WorkerCompletion>(resultPath(run.session_dir, rootInst)).delivery, "sent");
+		await waitForCondition(() => branchA.aborts >= 1 && branchA.ackedPrompts >= 1, "branch_agent received pre-release Coms wake");
+
+		gateA.resolve();
+		gateB.resolve();
+		await Promise.all([startA, startB]);
+		await Promise.all([branchA.waitUntilAdmitted(), branchB.waitUntilSettled()]);
+		assert.equal(branchA.admittedTurns, 1);
+		await branchA.complete({ status: "success", summary: "Branch A done", detail: "Ok" });
+		assert.equal(f.service.status(run.task_id, f.cwd).outcome.state, "succeeded");
+	}
+});
+
+test("Pre-release fast root command race: join, review loop attempt 1, and failing root command", async t => {
+	const waitForCondition = async (fn: () => boolean, label: string, timeoutMs = 4000) => {
+		const deadline = Date.now() + timeoutMs;
+		while (!fn()) {
+			if (Date.now() >= deadline) throw new Error(`Timed out waiting for: ${label}`);
+			await delay(15);
+		}
+	};
+
+	// 1. Join whose last inbound root is a fast command (both roots finish before join crosses released===true)
+	{
+		const f = serviceFixture(t, ["worker"]);
+		const run = await f.service.generate({
+			topology: "graph",
+			task: "Join with fast root command",
+			project_cwd: f.cwd,
+			dependency_wait_timeout_ms: 5_000,
+			agents: [
+				{ kind: "command", node_id: "cmd_left", command: process.execPath, args: ["-e", "console.log(JSON.stringify({ l: 1 }))"] },
+				{ kind: "command", node_id: "cmd_right", command: process.execPath, args: ["-e", "console.log(JSON.stringify({ r: 2 }))"] },
+				{ node_id: "join_agent", persona: "worker", depends_on: ["cmd_left", "cmd_right"], sub_task: "Join both" },
+			],
+		}, model);
+		const leftInst = run.pane_manifest.find(e => e.node_id === "cmd_left")!.instance_id;
+		const rightInst = run.pane_manifest.find(e => e.node_id === "cmd_right")!.instance_id;
+		const joinInst = run.pane_manifest.find(e => e.node_id === "join_agent")!.instance_id;
+		rmSync(join(run.session_dir, "release.json"), { force: true });
+		for (const id of [leftInst, rightInst, joinInst]) rmSync(readyPath(run.session_dir, id), { force: true });
+
+		const gate = deferredGate();
+		const joinNode = await createRealComsAgentHarness(t, join(run.session_dir, `${joinInst}.config.json`), { holdRelease: gate.promise });
+		const startJoin = joinNode.start();
+		await waitForCondition(() => existsSync(readyPath(run.session_dir, joinInst)), "join_agent ready");
+
+		atomicJson(join(run.session_dir, "release.json"), { task_id: run.task_id, token: run.token });
+		const left = createCommandDriver(join(run.session_dir, `${leftInst}.config.json`), { skipComsServer: false, pollMs: 5 });
+		const right = createCommandDriver(join(run.session_dir, `${rightInst}.config.json`), { skipComsServer: false, pollMs: 5 });
+		t.after(() => { void left.shutdown("reload"); void right.shutdown("reload"); });
+		await Promise.all([left.start(), right.start()]);
+		await Promise.all([left.waitUntilSettled(), right.waitUntilSettled()]);
+
+		await waitForCondition(() => joinNode.aborts >= 2, "join received both pre-release Coms wakes");
+		assert.equal(existsSync(handoffClaimPath(run.session_dir, joinInst)), false);
+
+		gate.resolve();
+		await startJoin;
+		await joinNode.waitUntilAdmitted();
+		assert.equal(joinNode.admittedTurns, 1);
+		assert.equal(existsSync(handoffClaimPath(run.session_dir, joinInst)), true);
+		await joinNode.complete({ status: "success", summary: "Joined", detail: "Ok" });
+		assert.equal(f.service.status(run.task_id, f.cwd).outcome.state, "succeeded");
+	}
+
+	// 2. Review loop with a fast command root completes attempt 1 cleanly
+	{
+		const f = serviceFixture(t, ["reviewer"]);
+		const run = await f.service.generate({
+			topology: "graph",
+			task: "Review loop with fast command root",
+			project_cwd: f.cwd,
+			dependency_wait_timeout_ms: 5_000,
+			agents: [
+				{ kind: "command", node_id: "cmd_build", command: process.execPath, args: ["-e", "console.log(JSON.stringify({ built: true }))"] },
+				{
+					node_id: "review",
+					persona: "reviewer",
+					depends_on: ["cmd_build"],
+					sub_task: "Review cmd_build",
+					decision: { on_reject: "cmd_build", max_revisions: 2 },
+				},
+			],
+		}, model);
+		const buildInst = run.pane_manifest.find(e => e.node_id === "cmd_build")!.instance_id;
+		const revInst = run.pane_manifest.find(e => e.node_id === "review")!.instance_id;
+		rmSync(join(run.session_dir, "release.json"), { force: true });
+		rmSync(readyPath(run.session_dir, buildInst), { force: true });
+		rmSync(readyPath(run.session_dir, revInst), { force: true });
+
+		const gate = deferredGate();
+		const rev = await createRealComsAgentHarness(t, join(run.session_dir, `${revInst}.config.json`), { holdRelease: gate.promise });
+		const startRev = rev.start();
+		await waitForCondition(() => existsSync(readyPath(run.session_dir, revInst)), "reviewer ready");
+
+		atomicJson(join(run.session_dir, "release.json"), { task_id: run.task_id, token: run.token });
+		const build = createCommandDriver(join(run.session_dir, `${buildInst}.config.json`), { skipComsServer: false, pollMs: 5 });
+		t.after(() => build.shutdown("reload"));
+		await build.start();
+		await waitForCondition(() => existsSync(resultPath(run.session_dir, `${buildInst}.1`)), "cmd_build attempt 1 completed");
+		await waitForCondition(() => rev.aborts >= 1, "reviewer aborted pre-release wake");
+
+		gate.resolve();
+		await startRev;
+		await rev.waitUntilAdmitted();
+		assert.equal(rev.admittedTurns, 1);
+		await rev.complete({ status: "success", summary: "Approved", detail: "LGTM", outputs: { verdict: "approve" } });
+		assert.equal(f.service.status(run.task_id, f.cwd).outcome.state, "succeeded");
+	}
+
+	// 2b. Review loop with command root -> command decision gate completes attempt 1
+	{
+		const f = serviceFixture(t, []);
+		const run = await f.service.generate({
+			topology: "graph",
+			task: "Review loop with command root and command decision gate",
+			project_cwd: f.cwd,
+			dependency_wait_timeout_ms: 5_000,
+			agents: [
+				{ kind: "command", node_id: "cmd_build", command: process.execPath, args: ["-e", "console.log(JSON.stringify({ built: true }))"] },
+				{
+					kind: "command",
+					node_id: "cmd_gate",
+					depends_on: ["cmd_build"],
+					command: process.execPath,
+					args: ["-e", "console.log(JSON.stringify({ ok: true }))"],
+					decision: { on_reject: "cmd_build", max_revisions: 2 },
+				},
+			],
+		}, model);
+		const buildInst = run.pane_manifest.find(e => e.node_id === "cmd_build")!.instance_id;
+		const gateInst = run.pane_manifest.find(e => e.node_id === "cmd_gate")!.instance_id;
+		rmSync(join(run.session_dir, "release.json"), { force: true });
+		rmSync(readyPath(run.session_dir, buildInst), { force: true });
+		rmSync(readyPath(run.session_dir, gateInst), { force: true });
+
+		const releaseGate = deferredGate();
+		const gateDriver = createCommandDriver(join(run.session_dir, `${gateInst}.config.json`), { skipComsServer: false, pollMs: 10, holdRelease: releaseGate.promise });
+		t.after(() => gateDriver.shutdown("reload"));
+		const startGate = gateDriver.start();
+		await waitForCondition(() => existsSync(readyPath(run.session_dir, gateInst)), "cmd_gate ready");
+
+		atomicJson(join(run.session_dir, "release.json"), { task_id: run.task_id, token: run.token });
+		const buildDriver = createCommandDriver(join(run.session_dir, `${buildInst}.config.json`), { skipComsServer: false, pollMs: 5 });
+		t.after(() => buildDriver.shutdown("reload"));
+		await buildDriver.start();
+		await waitForCondition(() => existsSync(resultPath(run.session_dir, `${buildInst}.1`)), "cmd_build.1 completed");
+
+		releaseGate.resolve();
+		await startGate;
+		await Promise.all([buildDriver.waitUntilSettled(), gateDriver.waitUntilSettled()]);
+		assert.equal(f.service.status(run.task_id, f.cwd).outcome.state, "succeeded");
+	}
+
+	// 3. Failing fast root command (status: "failure") settles agent & command successors blocked promptly (not dependency_wait_timeout_ms)
+	for (const successorKind of ["agent", "command"] as const) {
+		const f = serviceFixture(t, successorKind === "agent" ? ["worker"] : []);
+		const run = await f.service.generate({
+			topology: "graph",
+			task: `Failing root cmd -> ${successorKind}`,
+			project_cwd: f.cwd,
+			dependency_wait_timeout_ms: 60_000,
+			agents: [
+				{ kind: "command", node_id: "root_cmd", command: process.execPath, args: ["-e", "process.exit(1)"] },
+				successorKind === "agent"
+					? { node_id: "next_node", persona: "worker", depends_on: ["root_cmd"], sub_task: "Should block" }
+					: { kind: "command", node_id: "next_node", depends_on: ["root_cmd"], command: process.execPath, args: ["-e", "console.log('{}')"] },
+			],
+		}, model);
+		const rootInst = run.pane_manifest.find(e => e.node_id === "root_cmd")!.instance_id;
+		const nextInst = run.pane_manifest.find(e => e.node_id === "next_node")!.instance_id;
+		rmSync(join(run.session_dir, "release.json"), { force: true });
+		rmSync(readyPath(run.session_dir, rootInst), { force: true });
+		rmSync(readyPath(run.session_dir, nextInst), { force: true });
+
+		const gate = deferredGate();
+		const next = successorKind === "agent"
+			? await createRealComsAgentHarness(t, join(run.session_dir, `${nextInst}.config.json`), { holdRelease: gate.promise })
+			: createCommandDriver(join(run.session_dir, `${nextInst}.config.json`), { skipComsServer: false, pollMs: 10, holdRelease: gate.promise });
+		if (successorKind === "command") t.after(() => (next as ReturnType<typeof createCommandDriver>).shutdown("reload"));
+		const startNext = next.start();
+		await waitForCondition(() => existsSync(readyPath(run.session_dir, nextInst)), "next_node ready");
+
+		atomicJson(join(run.session_dir, "release.json"), { task_id: run.task_id, token: run.token });
+		const root = createCommandDriver(join(run.session_dir, `${rootInst}.config.json`), { skipComsServer: false, pollMs: 5 });
+		t.after(() => root.shutdown("reload"));
+		await root.start();
+		await root.waitUntilSettled();
+
+		assert.equal(readJson<WorkerCompletion>(resultPath(run.session_dir, rootInst)).delivery, "sent");
+		gate.resolve();
+		await startNext;
+		if (successorKind === "agent") await (next as Awaited<ReturnType<typeof createRealComsAgentHarness>>).waitUntilShutdown(3000);
+		else await (next as ReturnType<typeof createCommandDriver>).waitUntilSettled();
+
+		const st = f.service.status(run.task_id, f.cwd);
+		assert.equal(st.outcome.state, "failed");
+		assert.equal(st.agents.find(a => a.node_id === "next_node")?.execution, "blocked");
+	}
+});
+
+test("Command-runner release scan: already-released start/restart, invalid/corrupt offer refusals, join mismatch/corrupt, and watcher failure isolation", async t => {
+	const waitForCondition = async (fn: () => boolean, label: string, timeoutMs = 4000) => {
+		const deadline = Date.now() + timeoutMs;
+		while (!fn()) {
+			if (Date.now() >= deadline) throw new Error(`Timed out waiting for: ${label}`);
+			await delay(15);
+		}
+	};
+
+	// 1. release.json already present on first check + offer already on disk (fresh start and restart, no holdRelease)
+	for (const mode of ["fresh", "restart"] as const) {
+		const f = serviceFixture(t, []);
+		const run = await f.service.generate({
+			topology: "graph",
+			task: `Already released cmd (${mode})`,
+			project_cwd: f.cwd,
+			dependency_wait_timeout_ms: 5_000,
+			agents: [
+				{ kind: "command", node_id: "root_cmd", command: process.execPath, args: ["-e", "console.log(JSON.stringify({ n: 1 }))"] },
+				{ kind: "command", node_id: "next_cmd", depends_on: ["root_cmd"], command: process.execPath, args: ["-e", "console.log(JSON.stringify({ ok: true }))"] },
+			],
+		}, model);
+		const rootInst = run.pane_manifest.find(e => e.node_id === "root_cmd")!.instance_id;
+		const nextInst = run.pane_manifest.find(e => e.node_id === "next_cmd")!.instance_id;
+		rmSync(readyPath(run.session_dir, rootInst), { force: true });
+
+		const root = createCommandDriver(join(run.session_dir, `${rootInst}.config.json`), { skipComsServer: false, pollMs: 5 });
+		t.after(() => root.shutdown("reload"));
+		await root.start();
+		await root.waitUntilSettled();
+		assert.equal(existsSync(handoffOfferPath(run.session_dir, nextInst, rootInst)), true);
+		assert.equal(existsSync(handoffClaimPath(run.session_dir, nextInst, rootInst)), false);
+
+		if (mode === "fresh") rmSync(readyPath(run.session_dir, nextInst), { force: true });
+		const next = createCommandDriver(join(run.session_dir, `${nextInst}.config.json`), { skipComsServer: false, pollMs: 10 });
+		t.after(() => next.shutdown("reload"));
+		await next.start();
+		await next.waitUntilSettled();
+		assert.equal(existsSync(handoffClaimPath(run.session_dir, nextInst, rootInst)), true);
+		assert.equal(f.service.status(run.task_id, f.cwd).outcome.state, "succeeded");
+	}
+
+	// 2. Command-runner release-time scan refuses wrong run, wrong attempt, tampered digest, and corrupt offer immediately (integrity)
+	for (const badCase of ["wrong_run", "wrong_attempt", "tampered_digest", "corrupt_json"] as const) {
+		const f = serviceFixture(t, []);
+		const run = await f.service.generate({
+			topology: "graph",
+			task: `Command refusal ${badCase}`,
+			project_cwd: f.cwd,
+			dependency_wait_timeout_ms: 60_000,
+			agents: [
+				{ kind: "command", node_id: "root_cmd", command: process.execPath, args: ["-e", "console.log(JSON.stringify({ n: 1 }))"] },
+				{ kind: "command", node_id: "next_cmd", depends_on: ["root_cmd"], command: process.execPath, args: ["-e", "console.log(JSON.stringify({ ok: true }))"] },
+			],
+		}, model);
+		const rootInst = run.pane_manifest.find(e => e.node_id === "root_cmd")!.instance_id;
+		const nextInst = run.pane_manifest.find(e => e.node_id === "next_cmd")!.instance_id;
+		rmSync(join(run.session_dir, "release.json"), { force: true });
+		rmSync(readyPath(run.session_dir, rootInst), { force: true });
+		rmSync(readyPath(run.session_dir, nextInst), { force: true });
+
+		const gate = deferredGate();
+		const next = createCommandDriver(join(run.session_dir, `${nextInst}.config.json`), { skipComsServer: false, pollMs: 10, holdRelease: gate.promise });
+		t.after(() => next.shutdown("reload"));
+		const startNext = next.start();
+		await waitForCondition(() => existsSync(readyPath(run.session_dir, nextInst)), `next_cmd ready (${badCase})`);
+
+		atomicJson(join(run.session_dir, "release.json"), { task_id: run.task_id, token: run.token });
+		const root = createCommandDriver(join(run.session_dir, `${rootInst}.config.json`), { skipComsServer: false, pollMs: 5 });
+		t.after(() => root.shutdown("reload"));
+		await root.start();
+		await root.waitUntilSettled();
+
+		const offerFile = handoffOfferPath(run.session_dir, nextInst, rootInst);
+		if (badCase === "corrupt_json") {
+			writeFileSync(offerFile, "{corrupt-json");
+		} else {
+			const offer = parseHandoffOffer(readJson<unknown>(offerFile));
+			atomicJson(offerFile, {
+				...offer,
+				...(badCase === "wrong_run" ? { run_id: "other-run" } : {}),
+				...(badCase === "wrong_attempt" ? { destination: { ...offer.destination, attempt_id: `${nextInst}.2` } } : {}),
+				...(badCase === "tampered_digest" ? { input_digest: "0".repeat(64) } : {}),
+			});
+		}
+
+		gate.resolve();
+		await startNext;
+		await next.waitUntilSettled();
+		assert.equal(existsSync(handoffClaimPath(run.session_dir, nextInst, rootInst)), false, badCase);
+		assert.equal(existsSync(resultPath(run.session_dir, nextInst)), false, badCase);
+		assert.equal(existsSync(join(run.session_dir, `${nextInst}.error.json`)), true, `${badCase}: must record error promptly`);
+		const rej = readJson<{ rejections: Array<{ severity: string }> }>(handoffRejectionsPath(run.session_dir, nextInst, rootInst));
+		assert.equal(rej.rejections[0]?.severity, "integrity", `${badCase}: must record integrity rejection`);
+	}
+
+	// 3. Join release-time scan with corrupt or mismatched second offer fails closed immediately without claim
+	for (const joinBad of ["corrupt", "mismatch"] as const) {
+		const f = serviceFixture(t, []);
+		const run = await f.service.generate({
+			topology: "graph",
+			task: `Command join ${joinBad}`,
+			project_cwd: f.cwd,
+			dependency_wait_timeout_ms: 60_000,
+			agents: [
+				{ kind: "command", node_id: "left_cmd", command: process.execPath, args: ["-e", "console.log(JSON.stringify({ l: 1 }))"] },
+				{ kind: "command", node_id: "right_cmd", command: process.execPath, args: ["-e", "console.log(JSON.stringify({ r: 2 }))"] },
+				{ kind: "command", node_id: "join_cmd", depends_on: ["left_cmd", "right_cmd"], command: process.execPath, args: ["-e", "console.log(JSON.stringify({ ok: true }))"] },
+			],
+		}, model);
+		const leftInst = run.pane_manifest.find(e => e.node_id === "left_cmd")!.instance_id;
+		const rightInst = run.pane_manifest.find(e => e.node_id === "right_cmd")!.instance_id;
+		const joinInst = run.pane_manifest.find(e => e.node_id === "join_cmd")!.instance_id;
+		rmSync(join(run.session_dir, "release.json"), { force: true });
+		for (const id of [leftInst, rightInst, joinInst]) rmSync(readyPath(run.session_dir, id), { force: true });
+
+		const gate = deferredGate();
+		const joinDriver = createCommandDriver(join(run.session_dir, `${joinInst}.config.json`), { skipComsServer: false, pollMs: 10, holdRelease: gate.promise });
+		t.after(() => joinDriver.shutdown("reload"));
+		const startJoin = joinDriver.start();
+		await waitForCondition(() => existsSync(readyPath(run.session_dir, joinInst)), `join_cmd ready (${joinBad})`);
+
+		atomicJson(join(run.session_dir, "release.json"), { task_id: run.task_id, token: run.token });
+		const left = createCommandDriver(join(run.session_dir, `${leftInst}.config.json`), { skipComsServer: false, pollMs: 5 });
+		const right = createCommandDriver(join(run.session_dir, `${rightInst}.config.json`), { skipComsServer: false, pollMs: 5 });
+		t.after(() => { void left.shutdown("reload"); void right.shutdown("reload"); });
+		await Promise.all([left.start(), right.start()]);
+		await Promise.all([left.waitUntilSettled(), right.waitUntilSettled()]);
+
+		const rightOfferFile = handoffOfferPath(run.session_dir, joinInst, rightInst);
+		if (joinBad === "corrupt") {
+			writeFileSync(rightOfferFile, "{corrupt-json");
+		} else {
+			const offer = parseHandoffOffer(readJson<unknown>(rightOfferFile));
+			atomicJson(rightOfferFile, { ...offer, run_id: "other-run" });
+		}
+
+		gate.resolve();
+		await startJoin;
+		await joinDriver.waitUntilSettled();
+		assert.equal(existsSync(handoffClaimPath(run.session_dir, joinInst)), false, joinBad);
+		assert.equal(existsSync(resultPath(run.session_dir, joinInst)), false, joinBad);
+		const st = f.service.status(run.task_id, f.cwd);
+		assert.equal(st.agents.find(a => a.node_id === "join_cmd")?.execution, "needs_attention", joinBad);
+		const rej = readJson<{ rejections: Array<{ severity: string }> }>(handoffRejectionsPath(run.session_dir, joinInst, rightInst));
+		assert.equal(rej.rejections[0]?.severity, "integrity", joinBad);
+	}
+
+	// 4. Isolate startPredecessorWatcher hasUnclaimedPredecessorFailure branch (no offer on disk so scan is a no-op)
+	{
+		t.mock.timers.enable({ apis: ["Date", "setInterval"], now: 1_000_000 });
+		const f = serviceFixture(t, []);
+		const run = await f.service.generate({
+			topology: "graph",
+			task: "Command watcher failure isolation",
+			project_cwd: f.cwd,
+			dependency_wait_timeout_ms: 60_000,
+			agents: [
+				{ kind: "command", node_id: "root_cmd", command: process.execPath, args: ["-e", "process.exit(1)"] },
+				{ kind: "command", node_id: "next_cmd", depends_on: ["root_cmd"], command: process.execPath, args: ["-e", "console.log('{}')"] },
+			],
+		}, model);
+		const rootInst = run.pane_manifest.find(e => e.node_id === "root_cmd")!.instance_id;
+		const nextInst = run.pane_manifest.find(e => e.node_id === "next_cmd")!.instance_id;
+		const rootCfg = parseWorkerConfig(readJson<unknown>(join(run.session_dir, `${rootInst}.config.json`)));
+		// Write only the failed completion with delivery: "sent" and NO offer on disk so the release scan finds nothing.
+		atomicJson(resultPath(run.session_dir, rootInst), completionRecord(rootCfg, {
+			agent_name: rootCfg.persona_name,
+			node_id: "root_cmd",
+			status: "failure",
+			summary: "Root exited 1",
+			detail: "",
+			command_evidence: {
+				version: 1,
+				command: rootCfg.command!,
+				args: rootCfg.args ?? [],
+				working_directory: rootCfg.working_directory ?? f.cwd,
+				exit_code: 1,
+				signal: null,
+				started_at: new Date(1_000_000).toISOString(),
+				finished_at: new Date(1_000_000).toISOString(),
+				duration_ms: 0,
+				stdout_bytes: 0,
+				stderr_bytes: 0,
+			},
+		}, "sent", new Date(1_000_000).toISOString()));
+
+		const next = createCommandDriver(join(run.session_dir, `${nextInst}.config.json`), { skipComsServer: true, pollMs: 10 });
+		t.after(() => next.shutdown("reload"));
+		await next.start();
+		assert.equal(existsSync(dispositionPath(run.session_dir, nextInst)), false);
+		t.mock.timers.tick(100);
+		await next.waitUntilSettled();
+		const disp = parseDisposition(readJson<unknown>(dispositionPath(run.session_dir, nextInst)), {
+			run_id: run.task_id,
+			instance_id: nextInst,
+			node_id: "next_cmd",
+			kind: "command",
+		});
+		assert.equal(disp.state, "blocked");
+		assert.deepEqual(disp.causes.map(c => [c.node_id, c.state]), [["root_cmd", "failed"]]);
 	}
 });
 
