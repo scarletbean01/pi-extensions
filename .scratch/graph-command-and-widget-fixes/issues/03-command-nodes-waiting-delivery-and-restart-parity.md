@@ -12,15 +12,22 @@ Spec: `../spec.md` (Decisions: parity rule). Findings: `../findings/cmd-findings
 
 **Delegation tier:** agy `gemini-4-hydrogen-high`
 
-**Status:** not started
+**Status:** done — merged to feature/graph-command-and-widget-fixes
 
-- [ ] A command node downstream of a loop whose decision node fails or exhausts on attempt 2+ settles `blocked` promptly (well before `dependency_wait_timeout_ms`), in graph and chain topology, direct and factory-managed alike.
-- [ ] A waiting command node whose own `blocked` disposition was written by `bootstrap_cancel` settles without waiting for a timeout.
-- [ ] A command node waiting on a write-ownership holder that is not its graph ancestor does not fail with "No upstream progress" while the holder is active.
-- [ ] In a chain loop, `completion.edge_deliveries` is present for a command node and `bootstrap_status`/cleanup see the per-edge outcome.
-- [ ] Delivery from a command node to an agent successor whose Coms socket is unreachable falls back to the pane wake-up and records `transport`/`transport_reason` on the offer.
-- [ ] `.ready.json` of a command node in a Host carries `host_ref` (and `pane_id` in herdr); `bootstrap_recover retry_delivery` to a command destination reports an explicit not-wake-able reason.
-- [ ] A parked command node restarted while its loop is open re-parks on its latest attempt; a command already spawned without a result is still never re-run.
-- [ ] New tests cover each behaviour; existing command-node, review-loop, handoff, recovery and lifecycle suites pass.
-- [ ] `bootstrap/README.md` and `bootstrap/HOST.md` contain no claim contradicted by this change.
-- [ ] Follow-ups from ticket 00's review: add a scan test where the first (left) join offer is the bad one and an all-corrupt join test; give the command-node failed-predecessor watcher test a bounded wait; consider splitting bundled multi-scenario tests.
+- [x] A command node downstream of a loop whose decision node fails or exhausts on attempt 2+ settles `blocked` promptly (well before `dependency_wait_timeout_ms`), in graph and chain topology, direct and factory-managed alike.
+- [x] A waiting command node whose own `blocked` disposition was written by `bootstrap_cancel` settles without waiting for a timeout.
+- [x] A command node waiting on a write-ownership holder that is not its graph ancestor does not fail with "No upstream progress" while the holder is active.
+- [x] In a chain loop, `completion.edge_deliveries` is present for a command node and `bootstrap_status`/cleanup see the per-edge outcome.
+- [x] Delivery from a command node to an agent successor whose Coms socket is unreachable falls back to the pane wake-up and records `transport`/`transport_reason` on the offer.
+- [x] `.ready.json` of a command node in a Host carries `host_ref` (and `pane_id` in herdr); `bootstrap_recover retry_delivery` to a command destination reports an explicit not-wake-able reason.
+- [x] A parked command node restarted while its loop is open re-parks on its latest attempt; a command already spawned without a result is still never re-run.
+- [x] New tests cover each behaviour; existing command-node, review-loop, handoff, recovery and lifecycle suites pass.
+- [x] `bootstrap/README.md` and `bootstrap/HOST.md` contain no claim contradicted by this change.
+- [x] Follow-ups from ticket 00's review: add a scan test where the first (left) join offer is the bad one and an all-corrupt join test; give the command-node failed-predecessor watcher test a bounded wait; consider splitting bundled multi-scenario tests.
+
+## Verification note (merged, ticket head 8996046, merge 77f4263)
+
+- Change: four commits. Part 1 (5ffc890) waiting watcher parity; part 2 (bf5e253) delivery and Host readiness parity (`edge_deliveries` in chain loops, pane-wake fallback with `transport`/`transport_reason`, `host_ref`/`pane_id` in `.ready.json`, explicit not-wake-able reason for command destinations in `pane-wake.ts` and `recovery.ts`); part 3 (00e256c) restart parity for parked loop command nodes; follow-up commit (8996046) ticket 00 test follow-ups (left_corrupt, left_mismatch, all_corrupt join scans, bounded wait for the failed-predecessor watcher test, release-scan subtests split) and docs. About 15 helpers moved from `worker.ts` into `node-admission.ts` and are shared by `worker.ts` and `command-runner.ts`.
+- Review: one Opus medium round, PASS, no blocking findings. Reviewer compared every moved helper with the old `worker.ts` code (equivalent; the only agent-side change is that no pane wake-up goes to a command destination), reverted each fix in a scratch copy and saw its test fail, and checked that a spawned command cannot be re-run or double-claimed after restart.
+- Tests: 10-file targeted run 542/542 (reviewer, twice); builder's focused batch 566/566; `node bootstrap/run-tests.ts runtime` 60/60. Baseline failure: `lanes.test.ts:1832` (reproduces on base).
+- Open non-blocking (carried to ticket 06): part 3 tests have no bounded wait (they hang to the 280 s file timeout instead of failing when the fix is reverted); the live human-wait path in the shared `upstreamHumanWait` is covered only by the new command-node test; the `retry_delivery` guard in `recovery.ts` and the one in `executePaneWake` overlap and neither is tested alone; the own-disposition check appears in both the watcher and `cancelTimer` and neither is tested alone; a loop member restarting with an undelivered result exits in `command-runner.ts` while the worker stays up (remaining parity difference); the runner releases ownership on restart when a non-`needs_attention` disposition exists and the worker does not; unused imports (3 in `command-runner.ts`, 3 in `worker.ts`), a duplicate `cancellation.ts` import in `node-admission.ts`, a near-copy of the record-outcome helper in `command-runner.ts`, two subtests that still bundle several cases.

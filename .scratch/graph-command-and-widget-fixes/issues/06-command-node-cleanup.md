@@ -24,3 +24,4 @@ Spec: `../spec.md`. Findings: `../findings/cmd-findings.md` P2-1, P2-2, P3-1. Re
 - [ ] Legacy `name` plus `kind: "command"` in chain/team fails planning with a clear message.
 - [ ] The live `hc` command-node test passes where `hc` is present and skips cleanly otherwise.
 - [ ] `bootstrap/README.md` and `bootstrap/HOST.md` contain no claim contradicted by this change.
+- [ ] Follow-ups from ticket 03 review: bounded waits in the part-3 restart tests; tests for the `retry_delivery` and `executePaneWake` command-destination guards and the own-disposition check each on its own; decide the two remaining restart parity differences (undelivered-result exit vs stay up; ownership release on restart); remove unused imports and the near-duplicate record-outcome helper; split the two bundled subtests.
