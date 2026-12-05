@@ -1088,6 +1088,16 @@ test("planned nodes carry inbound edges for chains and none for teams without ch
 	const reservationFp = (requestId: string) =>
 		readJson<{ fingerprint: string }>(join(service.store.indexRoot, `request-${createHash("sha256").update(requestId).digest("hex")}.json`)).fingerprint;
 
+	const mixed = service.plan({
+		topology: "graph", task: "Compat mixed", project_cwd: cwd, coms_extension: coms,
+		agents: [
+			{ node_id: "plan", persona: "first", sub_task: "Plan it" },
+			{ kind: "command", node_id: "check", command: "/bin/true", depends_on: ["plan"] },
+		],
+	}, { provider: "session", id: "model" });
+	// Captured on ticket 06 base (272c0d4), including the dispatcher model.
+	assert.equal(mixed.fingerprint, "0ef064fd0496c5decb25a838a4507e50e5b164d5a4b974da73f78f697b2913bd");
+
 	const chainReq: GenerateRequest = {
 		topology: "chain", task: "Compat chain", project_cwd: cwd, coms_extension: coms, ready_timeout_ms: 100, request_id: "compat-chain",
 		agents: [

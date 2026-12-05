@@ -377,7 +377,7 @@ export function formatPlan(plan: PlanPreview, width = 100): string {
 		return base;
 	};
 	const header = [
-		`${plan.topology} in ${plan.project_cwd} (workspace: ${plan.workspace_strategy}; readiness timeout ${plan.ready_timeout_ms}ms${deadlines.length ? `; ${deadlines.join("; ")}` : ""}; Coms ${plan.coms_extension})`,
+		`${plan.topology} in ${plan.project_cwd} (workspace: ${plan.workspace_strategy}; readiness timeout ${plan.ready_timeout_ms}ms${deadlines.length ? `; ${deadlines.join("; ")}` : ""}${plan.coms_extension ? `; Coms ${plan.coms_extension}` : ""})`,
 		`  collaboration: ${collabNote}; failure_policy: ${plan.failure_policy}`,
 		`  ownership_contract: shared-cwd path declarations are an advisory scheduling contract unless backed by external enforcement or separate workspaces`,
 		...(plan.goal ? [`  goal: ${clip(plan.goal, 200)}`] : []),

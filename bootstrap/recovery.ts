@@ -12,7 +12,7 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import {
 	currentAttempt, handoffClaimPath, handoffId, handoffNotification, handoffOfferPath, handoffRecoveryPath, handoffRejectionsPath, inputDigest, isLegacyClaim, offerHandoff, offerMismatch, parseHandoffClaim, parseHandoffOffer, parseHandoffRecovery, parseHandoffRejections, parseJoinHandoffClaim,
-	type HandoffClaim, type HandoffRecovery, type HandoffRetry,
+	sendViaUnixComs, type HandoffClaim, type HandoffRecovery, type HandoffRetry,
 } from "./handoff.ts";
 import {
 	atomicJson, dependencyPolicyOf, dispositionPath, errorMessage, expectationFor, nodeLabel, inboundEdgesOf, parseCompletion, parseDisposition, parseWorkerConfig, parseWorkerReady, processAlive, readJson, readyPath, resultPath,
@@ -712,8 +712,10 @@ export async function retryDelivery(manifest: BootstrapManifest, source: AgentLa
 	if (before.verdict !== "retry_delivery") return refuse(`${before.reason}. Nothing was sent`);
 	const destinationConfig = parseWorkerConfig(readJson<unknown>(join(dir, `${destination.instance_id}.config.json`)));
 	if (!destinationConfig.handoff_protocol) return refuse(`${destination.node_id} was launched before durable handoffs: it cannot verify a redelivery from the dispatcher, so only its own predecessor can notify it. Nothing was sent`);
-	if (!deps.senderSession) return refuse("the dispatcher has no Coms identity in this session, so the successor could not verify a message from it (load Coms in this session). Nothing was sent");
-	if (!deps.wake) return refuse("no way to attempt a Coms wake-up from this session (Coms is not available). Nothing was sent");
+	const direct = destinationConfig.kind === "command" && (!deps.senderSession || !deps.wake);
+	if (!direct && !deps.senderSession) return refuse("the dispatcher has no Coms identity in this session, so the successor could not verify a message from it (load Coms in this session). Nothing was sent");
+	if (!direct && !deps.wake) return refuse("no way to attempt a Coms wake-up from this session (Coms is not available). Nothing was sent");
+	const senderSession = deps.senderSession ?? `bootstrap-dispatcher-${manifest.task_id}`;
 	let sourceConfig = parseWorkerConfig(readJson<unknown>(join(dir, `${source.instance_id}.config.json`)));
 	if (manifest.review_plan) sourceConfig = { ...sourceConfig, attempt_id: source.attempt_id };
 	const resultFile = resultPath(dir, recordKey(manifest, source));
@@ -738,9 +740,9 @@ export async function retryDelivery(manifest: BootstrapManifest, source: AgentLa
 	const record: HandoffRecovery = existingRecovery
 		?? { version: 1, run_id: manifest.task_id, handoff_id: offer.handoff_id, input_digest: offer.input_digest, source: source.instance_id, destination: destination.instance_id, retries: [] };
 	const previous = record.retries.at(-1);
-	const retry = previous?.transport === "in_progress" && previous.sender_session === deps.senderSession
+	const retry = previous?.transport === "in_progress" && previous.sender_session === senderSession
 		? previous
-		: { seq: record.retries.length + 1, at: new Date(now()).toISOString(), sender_session: deps.senderSession, transport: "pending" } satisfies HandoffRetry;
+		: { seq: record.retries.length + 1, at: new Date(now()).toISOString(), sender_session: senderSession, transport: "pending" } satisfies HandoffRetry;
 	if (retry !== previous) record.retries.push(retry);
 	retry.at = new Date(now()).toISOString();
 	retry.transport = "pending";
@@ -752,7 +754,18 @@ export async function retryDelivery(manifest: BootstrapManifest, source: AgentLa
 	let paneResult: PaneWakeResult | undefined;
 	let fallbackAttempted = false;
 	try {
-		await deps.wake(ready.session_id, handoffNotification(sourceConfig, offer, resultFile, completion.result.status === "failure"), deps.signal);
+		const prompt = handoffNotification(sourceConfig, offer, resultFile, completion.result.status === "failure");
+		if (direct) {
+			const sent = await sendViaUnixComs({
+				comsDir: destinationConfig.coms_dir, comsProject: destinationConfig.coms_project,
+				senderSessionId: senderSession, senderEndpoint: "", senderName: "bootstrap-dispatcher",
+				senderCwd: manifest.project_cwd, targetSessionOrInstance: ready.session_id,
+				targetEndpoint: ready.endpoint, prompt, signal: deps.signal,
+			});
+			if (!sent.delivered) throw new Error(sent.error ?? "coms: delivery unknown: no acknowledgement");
+		} else {
+			await deps.wake!(ready.session_id, prompt, deps.signal);
+		}
 		retry.transport = "acknowledged"; retry.acknowledged_at = new Date(now()).toISOString();
 	} catch (error) {
 		comsError = errorMessage(error);

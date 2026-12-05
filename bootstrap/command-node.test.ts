@@ -25,6 +25,48 @@ import * as previousV5 from "./test-support/previous-v5-session-store.ts";
 import { makeFakeHcExec } from "./test-support/fake-hc.ts";
 import { commandFromConfig, model, notification, serviceFixture } from "./test-support/chain-fixture.ts";
 
+test("pure-command staged plans need no Coms extension and survive dispatcher model changes", async t => {
+	const f = serviceFixture(t, [], { independentStateRoots: true });
+	rmSync(join(f.cwd, "extensions", "coms.ts"));
+	const { plan, plan_id } = f.service.stagePlan({
+		topology: "graph", task: "Command-only staged plan", project_cwd: f.cwd,
+		coms_extension: join(f.cwd, "missing-coms.ts"),
+		agents: [{ kind: "command", node_id: "check", command: "/bin/true" }],
+	}, model);
+	assert.doesNotMatch(formatPlan(plan), /; Coms /);
+	const run = await f.service.generateFromPlanId(plan_id, undefined, { provider: "other", id: "model" });
+	assert.equal(run.status, "applied", run.error);
+	assert.equal(f.configs[0].kind, "command");
+});
+
+test("retry_delivery reaches a command node without dispatcher Coms", { timeout: 8000 }, async t => {
+	const f = serviceFixture(t, [], { independentStateRoots: true });
+	const run = await f.service.generate({
+		topology: "graph", task: "Direct command redelivery", project_cwd: f.cwd, cleanup: "manual",
+		agents: [
+			{ kind: "command", node_id: "src", command: "/bin/true" },
+			{ kind: "command", node_id: "dst", command: "/bin/true", depends_on: ["src"] },
+		],
+	});
+	assert.equal(run.status, "applied", run.error);
+	const [source, destination] = run.pane_manifest;
+	const path = (instance: string) => join(run.session_dir, `${instance}.config.json`);
+	const dst = createCommandDriver(path(destination.instance_id), { pollMs: 10 });
+	const src = createCommandDriver(path(source.instance_id), {
+		skipComsServer: true, pollMs: 10,
+		sendComs: async () => ({ delivered: false, error: "coms: unreachable: offline" }),
+	});
+	t.after(async () => { await src.shutdown("reload"); await dst.shutdown("reload"); });
+	await dst.start();
+	await src.start();
+	await src.beforeStart();
+	await src.waitUntilSettled();
+	const recovered = await f.service.recover(run.task_id, { action: "retry_delivery", agent: "dst" });
+	assert.equal(recovered.delivery?.transport, "acknowledged", recovered.refused ?? recovered.delivery?.error);
+	await dst.waitUntilSettled();
+	assert.ok(existsSync(handoffClaimPath(run.session_dir, destination.instance_id, source.instance_id)));
+});
+
 test("Slice 1: command node dry-run planning, zero-persona plan, fingerprint, factory publish/inspect", t => {
 	const f = serviceFixture(t, [], { independentStateRoots: true });
 	const subDir = join(f.cwd, "scripts");

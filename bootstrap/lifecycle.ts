@@ -1298,7 +1298,7 @@ export class BootstrapService {
 				return { node, def, extensions, resolvedModel: resolveModel(def, model, aliases), isolation };
 			} catch (error) { throw new Error(`Node ${node.node_id}: ${errorMessage(error)}`); }
 		});
-		const coms = this.comsExtension(cwd, request.coms_extension);
+		const coms = hasAgentNode || artifactValidation === "publication" ? this.comsExtension(cwd, request.coms_extension) : "";
 		const worker = realpathSync(join(this.options.extensionDir, "bootstrap", "worker.ts"));
 		accessSync(worker, constants.R_OK);
 		const hasCommandNode = nodes.some(node => node.kind === "command");
@@ -1337,6 +1337,7 @@ export class BootstrapService {
 	 * previous release wrote, so old request IDs still find their runs after an upgrade.
 	 */
 	private fingerprint(request: GenerateRequest, cwd: string, nodes: PlannedNode[], readyTimeout: number, thinking: (string | null)[], model?: { provider: string; id: string }, withOutcomes = true, collaborationMode?: ResolvedCollaborationMode, failurePolicy?: FailurePolicy, withTeamPolicies = true, allowedSkills?: Array<string[] | null>, decisionPlan?: DecisionPlan, lanes?: LaneConfig, learnedConstraints?: LearnedConstraintsSnapshot, isolation?: Array<IsolationPolicy | null>): string {
+		if (nodes.every(node => node.kind === "command")) model = undefined;
 		const hasOwnershipPaths = nodes.some(node => node.read_paths !== undefined || node.write_paths !== undefined);
 		const hasBriefOrContract = request.goal !== undefined || request.acceptance_criteria !== undefined || request.constraints !== undefined
 			|| learnedConstraints !== undefined
