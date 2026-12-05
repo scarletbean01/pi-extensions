@@ -7,6 +7,8 @@ import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { runSupervised } from "./test-harness.ts";
+import { findExecutableOnPath } from "./host.ts";
+import { BootstrapService } from "./lifecycle.ts";
 import {
 	assertPrivatePath, command, createSignalForwarder, extractHolderPids, formatOrphanWarning, isKillablePid, json, localAddress, payload, readCoreStatus, stopCoreWithFallback, successful,
 	type CommandResult, type CoreIdentity,
@@ -58,6 +60,63 @@ async function until<T>(what: string, read: () => T | undefined | Promise<T | un
 	} while (Date.now() < end);
 	throw new Error(`Timed out waiting for ${what}`);
 }
+
+test("live hc runs and cleans up a single command node", {
+	skip: process.platform !== "linux" || !findExecutableOnPath("hc", process.env)
+		? "UNVERIFIED: the isolated hc smoke test requires Linux and hc on PATH"
+		: !hcLiveEnabled(process.env) && `UNVERIFIED: live hc tests require ${HC_LIVE_GATE}=1`,
+	timeout: 60_000,
+}, async t => {
+	const root = mkdtempSync(join(realpathSync("/tmp"), "bootstrap-hc-command-"));
+	installHcShims(root);
+	const env = buildHcEnvironment(root, process.env);
+	let identity: CoreIdentity | undefined;
+	let startPid: number | undefined;
+	t.after(async () => {
+		if (identity || startPid !== undefined || existsSync(env.HC_SOCKET!)) {
+			const stopped = await stopCoreWithFallback(root, env, { identity, startPid });
+			assert.ok(stopped.stopped, `Isolated hc core did not stop: ${JSON.stringify(stopped)}; ${stopOrphanCommand(env)}`);
+		}
+		rmSync(root, { recursive: true, force: true });
+	});
+	for (const path of [env.HOME, env.TMPDIR, env.XDG_CONFIG_HOME, env.XDG_CACHE_HOME,
+		env.XDG_DATA_HOME, env.XDG_STATE_HOME, env.XDG_RUNTIME_DIR]) {
+		mkdirSync(path!, { mode: 0o700 });
+		assertPrivatePath(root, path!);
+	}
+	const start = await command(root, env, "hc", ["server", "start", "--json"], 15_000);
+	const pid = payload(start)?.pid;
+	if (isKillablePid(pid)) startPid = pid;
+	successful(start, "hc server start");
+	({ identity } = await readCoreStatus(root, env));
+
+	const cwd = join(root, "project");
+	mkdirSync(cwd);
+	const service = new BootstrapService({
+		exec: async (binary, args) => {
+			const result = await command(root, env, binary, args, 10_000);
+			return { ...result, code: result.code ?? 1, killed: result.timedOut };
+		},
+		extensionDir: fileURLToPath(new URL("..", import.meta.url)), stateDir: join(root, "bootstrap-state"),
+		home: env.HOME, env: { ...env, PI_BOOTSTRAP_HOST: "hc", BOOTSTRAP_NODE: process.execPath },
+	});
+	const run = await service.generate({
+		topology: "graph", task: "Live hc command smoke test", project_cwd: cwd,
+		cleanup_settle_ms: 0, ready_timeout_ms: 10_000,
+		agents: [{ kind: "command", node_id: "check", command: "/bin/true" }],
+	});
+	assert.equal(run.host_backend, "hc");
+	assert.equal(run.status, "applied", run.error);
+	const status = await service.waitForStatus(run.task_id, 10_000, cwd);
+	assert.equal(status.outcome.state, "succeeded", JSON.stringify(status));
+	assert.equal(status.agents[0]?.command_evidence?.exit_code, 0);
+	assert.equal((await service.autoReport(run.task_id, cwd))?.results[0]?.command_evidence?.exit_code, 0);
+	const cleaned = await until("command node auto-cleanup", async () => {
+		const state = await service.statusWithCleanup(run.task_id, cwd);
+		return state.manifest.status === "cleaned" ? state.manifest : undefined;
+	});
+	assert.equal(cleaned.cleanup_trigger, "auto");
+});
 
 test("live hc spike (a–i)", {
 	skip: !hcLiveEnabled(process.env) && `UNVERIFIED: live hc tests require ${HC_LIVE_GATE}=1`,
