@@ -3097,6 +3097,19 @@ exit 1
 	assert.equal(herdrCalls, 0, "failed Node check must never call Herdr");
 	assert.equal(existsSync(join(cwd, ".pi", "agent-sessions")), false, "failed Node check must not create session files");
 
+	// An old Node on both the runtime and PATH is also rejected before any tab is created.
+	const oldNodeBin = join(fakeNodeExecDir, "nodejs");
+	const oldNodePath = join(emptyBin, "node");
+	symlinkSync(oldNodeScript, oldNodeBin);
+	symlinkSync(node24Script, oldNodePath);
+	const oldNodeSvc = new BootstrapService({
+		exec: makeExec(emptyBin), extensionDir, stateDir: join(root, "state-old"), home,
+		execPath: oldNodeBin, env: { PATH: emptyBin, HERDR_ENV: "1", HERDR_PANE_ID: "caller" },
+	});
+	await assert.rejects(oldNodeSvc.generate(cmdReq), /Node v20\.11\.0.*Node v24\.11\.0.*Install Node 26\+.*BOOTSTRAP_NODE/);
+	assert.equal(herdrCalls, 0, "below-floor Node candidates must be rejected before any Host call");
+	rmSync(oldNodePath);
+
 	// Agent-only plans still succeed without node on PATH
 	const agentOnlyPlan = noNodeSvc.plan({
 		topology: "graph",
