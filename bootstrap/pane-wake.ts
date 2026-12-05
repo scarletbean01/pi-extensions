@@ -10,7 +10,7 @@ import { existsSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import {
 	formatPaneWakeLine, handoffClaimPath, handoffOfferPath, isJoinClaim, isLegacyClaim, markHandoffQueued,
-	parseHandoffClaim, parseHandoffOffer, parseJoinHandoffClaim, recordHandoffTransportOutcome, type HandoffOffer,
+	parseHandoffClaim, parseHandoffOffer, parseJoinHandoffClaim, tryRecordHandoffTransportOutcome, type HandoffOffer,
 } from "./handoff.ts";
 import {
 	createHost, defaultHostExec, hostBackendOf,
@@ -759,12 +759,6 @@ export async function resolveComsDeliveryWithFallback(params: {
 }): Promise<{ sent: true; offer?: HandoffOffer; transport?: "coms" | "pane_fallback" } | { sent: false; offer?: HandoffOffer; transport?: "failed" | "skipped"; error: string }> {
 	const { config, dest, ready, sourceScope, comsError, signal } = params;
 	let offer = params.offer;
-	const safeRecordOutcome = (transport: "failed" | "skipped", reason: string) => {
-		if (!offer) return;
-		try {
-			offer = recordHandoffTransportOutcome(config, offer, { transport, reason }, sourceScope);
-		} catch { /* best-effort; caller still receives offer.handoff_id and failure details */ }
-	};
 	if (comsError === undefined) {
 		if (offer) offer = markHandoffQueued(config, offer, undefined, sourceScope, "coms");
 		return { sent: true, offer, ...(offer ? { transport: "coms" as const } : {}) };
@@ -806,7 +800,7 @@ export async function resolveComsDeliveryWithFallback(params: {
 			offer = markHandoffQueued(config, offer, undefined, sourceScope, "pane_fallback");
 			return { sent: true, offer, transport: "pane_fallback" };
 		}
-		safeRecordOutcome(fallback.outcome, fallback.reason);
+		offer = tryRecordHandoffTransportOutcome(config, offer, { transport: fallback.outcome, reason: fallback.reason }, sourceScope);
 		return {
 			sent: false,
 			offer,
@@ -814,6 +808,6 @@ export async function resolveComsDeliveryWithFallback(params: {
 			error: `${comsError} (pane fallback ${fallback.outcome}: ${fallback.reason})`,
 		};
 	}
-	safeRecordOutcome("failed", comsError);
+	offer = tryRecordHandoffTransportOutcome(config, offer, { transport: "failed", reason: comsError }, sourceScope);
 	return { sent: false, offer, ...(offer ? { transport: "failed" as const } : {}), error: comsError };
 }

@@ -7044,7 +7044,7 @@ test("Ticket 03 Part 1 (P1-1): command-runner waiting watcher parity (loop failu
 		assert.equal(st.agents.find(a => a.node_id === "after_cmd")?.execution, "blocked");
 	});
 
-	await t.test("waiting command node settles immediately on ownDisposition even while predecessor has no outcome yet", async t => {
+	for (const poll of ["cancelTimer", "predecessor watcher"] as const) await t.test(`${poll} independently settles an idle command node with its own disposition`, async t => {
 		const f = serviceFixture(t, ["first"], { independentStateRoots: true });
 		const run = await f.service.generate({
 			topology: "graph",
@@ -7059,14 +7059,27 @@ test("Ticket 03 Part 1 (P1-1): command-runner waiting watcher parity (loop failu
 		}, model);
 		assert.equal(run.status, "applied", run.error);
 		const afterEntry = run.pane_manifest.find(e => e.node_id === "after_cmd")!;
-		const afterCmd = commandFromConfig(t, join(run.session_dir, `${afterEntry.instance_id}.config.json`), { pollMs: 10 });
-		await afterCmd.start();
+		// Run one poll only, without letting the other guard hide a regression.
+		const ticks = new Map<number, () => void>();
+		const setRealInterval = globalThis.setInterval;
+		const interval = t.mock.method(globalThis, "setInterval", (tick: () => void, ms: number) => {
+			if (ms === 10 || ms === 100) ticks.set(ms, tick);
+			return setRealInterval(tick, ticks.has(ms) ? 60_000 : ms);
+		});
+		let stopped = false;
+		const afterCmd = createCommandDriver(join(run.session_dir, `${afterEntry.instance_id}.config.json`), {
+			pollMs: 10, skipComsServer: true, onShutdown: () => { stopped = true; },
+		});
+		t.after(() => afterCmd.shutdown("reload"));
+		try { await afterCmd.start(); } finally { interval.mock.restore(); }
+		assert.equal(ticks.size, 2, "expected both cancel and predecessor polls");
 
 		atomicJson(
 			dispositionPath(run.session_dir, afterEntry.instance_id),
 			dispositionRecord({ ...afterCmd.config, task_id: run.task_id }, "blocked", "Dispatcher propagated blocked", [], new Date().toISOString()),
 		);
-		await settleWithin(afterCmd, 2000, "isolated ownDisposition");
+		ticks.get(poll === "cancelTimer" ? 10 : 100)!();
+		assert.equal(stopped, true, `${poll} must settle on its own without the other poll`);
 		const st = f.service.status(run.task_id, f.cwd);
 		assert.equal(st.agents.find(a => a.node_id === "after_cmd")?.execution, "blocked");
 	});
@@ -7348,33 +7361,29 @@ test("Ticket 03 Part 2 (P1-2): command-runner chain-loop edge_deliveries, pane-w
 		]);
 	});
 
-	await t.test("command node records transport=failed and transport_reason on offer when pane fallback fails, and skips PTY wake for command destinations", async t => {
+	for (const kind of ["agent", "command"] as const) await t.test(`command handoff records the failed or skipped pane fallback: ${kind} destination`, async t => {
 		const f = serviceFixture(t, ["second"], { independentStateRoots: true });
 		const run = await f.service.generate({
 			topology: "graph",
-			task: "P1-2 fallback failure and command destination skip",
+			task: `P1-2 pane fallback to ${kind}`,
 			project_cwd: f.cwd,
 			cleanup: "manual",
 			agents: [
 				{ kind: "command", node_id: "cmd_root", command: process.execPath, args: ["-e", "console.log(JSON.stringify({ built: true }))"] },
-				{ node_id: "agent_dst", persona: "second", depends_on: ["cmd_root"], sub_task: "Agent" },
-				{ kind: "command", node_id: "cmd_dst", depends_on: ["cmd_root"], command: process.execPath, args: ["-e", "process.exit(0)"] },
+				kind === "agent"
+					? { node_id: "dst", persona: "second", depends_on: ["cmd_root"], sub_task: "Agent" }
+					: { kind: "command", node_id: "dst", depends_on: ["cmd_root"], command: "/bin/true" },
 			],
 		}, model);
 		assert.equal(run.status, "applied", run.error);
-		const rootEntry = run.pane_manifest.find(e => e.node_id === "cmd_root")!;
-		const agentEntry = run.pane_manifest.find(e => e.node_id === "agent_dst")!;
-		const cmdDstEntry = run.pane_manifest.find(e => e.node_id === "cmd_dst")!;
-
-		let wakeAttemptedForCmd = false;
+		const [rootEntry, destination] = run.pane_manifest;
+		let wakeAttempts = 0;
 		const cmdDrv = createCommandDriver(join(run.session_dir, `${rootEntry.instance_id}.config.json`), {
 			skipComsServer: true,
 			pollMs: 10,
 			sendComs: async () => ({ delivered: false, error: "coms: delivery unknown: ack timeout" }),
-			tryPaneWake: async req => {
-				if (req.destinationInstance === cmdDstEntry.instance_id) {
-					wakeAttemptedForCmd = true;
-				}
+			tryPaneWake: async () => {
+				wakeAttempts++;
 				return { outcome: "failed", reason: "herdr send-text exited 1" };
 			},
 		});
@@ -7383,25 +7392,18 @@ test("Ticket 03 Part 2 (P1-2): command-runner chain-loop edge_deliveries, pane-w
 		await cmdDrv.beforeStart();
 		await cmdDrv.waitUntilSettled();
 
-		assert.equal(wakeAttemptedForCmd, false, "must never call tryPaneWake for a command destination");
-		const agentOffer = parseHandoffOffer(readJson<unknown>(handoffOfferPath(run.session_dir, agentEntry.instance_id, rootEntry.instance_id)));
-		assert.equal(agentOffer.state, "offered");
-		assert.equal(agentOffer.transport, "failed");
-		assert.match(agentOffer.transport_reason ?? "", /herdr send-text exited 1/);
-
-		const cmdOffer = parseHandoffOffer(readJson<unknown>(handoffOfferPath(run.session_dir, cmdDstEntry.instance_id, rootEntry.instance_id)));
-		assert.equal(cmdOffer.state, "offered");
-		assert.equal(cmdOffer.transport, "skipped");
-		assert.match(cmdOffer.transport_reason ?? "", /command node destination .* does not support PTY pane wake-up/i);
-
+		const transport = kind === "agent" ? "failed" : "skipped";
+		assert.equal(wakeAttempts, kind === "agent" ? 1 : 0);
+		const offer = parseHandoffOffer(readJson<unknown>(handoffOfferPath(run.session_dir, destination.instance_id, rootEntry.instance_id)));
+		assert.equal(offer.state, "offered");
+		assert.equal(offer.transport, transport);
+		assert.match(offer.transport_reason ?? "", kind === "agent" ? /herdr send-text exited 1/ : /command node destination .* does not support PTY pane wake-up/i);
 		const comp = readJson<WorkerCompletion>(resultPath(run.session_dir, rootEntry.instance_id));
 		assert.equal(comp.delivery, "failed");
-		assert.equal(comp.edge_deliveries?.[agentEntry.instance_id]?.transport, "failed");
-		assert.equal(comp.edge_deliveries?.[cmdDstEntry.instance_id]?.transport, "skipped");
+		assert.equal(comp.edge_deliveries?.[destination.instance_id]?.transport, transport);
 	});
 
-	await t.test("command node .ready.json carries host_ref (and pane_id in herdr) and recovery reports explicit non-wakeable reason for command destination", async t => {
-		// 1. Herdr host_ref + pane_id in .ready.json + recovery retry_delivery to command destination
+	const startHerdrCommandDestination = async (t: test.TestContext) => {
 		const f = serviceFixture(t, [], { independentStateRoots: true });
 		const run = await f.service.generate({
 			topology: "graph",
@@ -7425,10 +7427,17 @@ test("Ticket 03 Part 2 (P1-2): command-runner chain-loop edge_deliveries, pane-w
 		});
 		t.after(() => dstDrv.shutdown("reload"));
 		await dstDrv.start();
+		return { f, run, srcEntry, dstEntry };
+	};
+	await t.test("command readiness records the Herdr host_ref and pane_id", async t => {
+		const { run, dstEntry } = await startHerdrCommandDestination(t);
 		const dstReady = readJson<Record<string, unknown>>(readyPath(run.session_dir, dstEntry.instance_id));
 		assert.deepEqual(dstReady.host_ref, { backend: "herdr", pane_id: dstEntry.pane_id });
 		assert.equal(dstReady.pane_id, dstEntry.pane_id);
+	});
 
+	await t.test("retry_delivery skips the pane fallback before reaching the Host for a command destination", async t => {
+		const { f, run, srcEntry } = await startHerdrCommandDestination(t);
 		// Simulate src_cmd completed with failed delivery to dst_cmd, then run bootstrap_recover retry_delivery with unreachable Coms.
 		const srcDrv = createCommandDriver(join(run.session_dir, `${srcEntry.instance_id}.config.json`), {
 			skipComsServer: true,
@@ -7440,15 +7449,19 @@ test("Ticket 03 Part 2 (P1-2): command-runner chain-loop edge_deliveries, pane-w
 		await srcDrv.beforeStart();
 		await srcDrv.waitUntilSettled();
 
+		let paneWakeCalled = false;
 		const rec = await f.service.recover(run.task_id, { action: "retry_delivery", agent: "dst_cmd" }, {
+			paneWake: async () => { paneWakeCalled = true; return { outcome: "failed", reason: "must not call the Host" }; },
 			senderSession: "disp-session",
 			wake: async () => { throw new Error("coms: unreachable: destination socket closed"); },
 		});
 		assert.equal(rec.delivery?.transport, "skipped");
 		assert.match(rec.delivery?.error ?? "", /command node destination .* does not support PTY pane wake-up/i);
-		assert.doesNotMatch(rec.delivery?.error ?? "", /has no pane_id or host_ref/i);
+		assert.equal(paneWakeCalled, false);
+	});
 
-		// 2. hc host_ref in .ready.json (no pane_id)
+	await t.test("command readiness records the hc host_ref without pane_id", async t => {
+		const f = serviceFixture(t, [], { independentStateRoots: true });
 		const fakeHc = makeFakeHcExec({ cwd: f.cwd, callerTerminalId: "hc-caller", acknowledge: true });
 		const hcDir = join(f.root, "hc-ready");
 		mkdirSync(hcDir, { recursive: true });
@@ -7511,8 +7524,81 @@ test("Ticket 03 Part 3 (P1-3): parked loop command node restart parity (target, 
 		}
 	};
 
-	await t.test("parked decision gate, intermediate, and root target re-park on latest attempt across restarts (direct and factory)", async t => {
-		for (const mode of ["direct", "factory"] as const) {
+	const settleWithin = async (label: string, ...drivers: Array<ReturnType<typeof createCommandDriver>>) => {
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		try {
+			await Promise.race([
+				Promise.all(drivers.map(driver => driver.waitUntilSettled())),
+				new Promise<never>((_, reject) => {
+					timer = setTimeout(() => reject(new Error(`Timed out after 4000ms waiting for ${label} to settle`)), 4000);
+				}),
+			]);
+		} finally { clearTimeout(timer); }
+	};
+
+	await t.test("a restarted loop command with an undelivered result stays live without rerunning", async t => {
+		const f = serviceFixture(t, [], { independentStateRoots: true });
+		const runs = join(f.cwd, "attempts.json");
+		const run = await f.service.generate({
+			topology: "graph", task: "Restart with undelivered result", project_cwd: f.cwd, cleanup: "manual",
+			agents: [
+				{ kind: "command", node_id: "build", command: process.execPath, args: ["-e", countScript(runs)] },
+				{ kind: "command", node_id: "review", command: "/bin/true", depends_on: ["build"], decision: { on_reject: "build" } },
+			],
+		});
+		assert.equal(run.status, "applied", run.error);
+		const entry = run.pane_manifest[0];
+		const path = join(run.session_dir, `${entry.instance_id}.config.json`);
+		const driver = createCommandDriver(path, { skipComsServer: true, sendComs: async () => ({ delivered: false, error: "coms: unreachable: offline" }) });
+		t.after(() => driver.shutdown("reload"));
+		await driver.start();
+		await driver.beforeStart();
+		await settleWithin("original build after failed delivery", driver);
+		const result = resultPath(run.session_dir, entry.attempt_id!);
+		const completion = readJson<WorkerCompletion>(result);
+		assert.equal(completion.delivery, "failed");
+
+		const restarted = commandFromConfig(t, path, { pollMs: 10 });
+		await restarted.start();
+		await restarted.beforeStart();
+		await assertStillParked(restarted, "build after undelivered result");
+		assert.deepEqual(readJson(runs), [entry.attempt_id]);
+		assert.deepEqual(readJson(result), completion);
+	});
+
+	await t.test("a restarted command with a saved disposition leaves ownership unchanged", async t => {
+		const f = serviceFixture(t, [], { independentStateRoots: true });
+		const run = await f.service.generate({
+			topology: "graph", task: "Restart with a disposition", project_cwd: f.cwd, cleanup: "manual",
+			agents: [
+				{ kind: "command", node_id: "source", command: "/bin/true" },
+				{ kind: "command", node_id: "build", command: "/bin/false", depends_on: ["source"], write_paths: ["work.txt"] },
+			],
+		});
+		assert.equal(run.status, "applied", run.error);
+		const entry = run.pane_manifest[1];
+		const path = join(run.session_dir, `${entry.instance_id}.config.json`);
+		const driver = commandFromConfig(t, path, { pollMs: 10 });
+		const config = driver.config;
+		const ownership = ownershipPath(run.session_dir, entry.instance_id);
+		const at = new Date().toISOString();
+		const record = ownershipRecord({
+			identity: { run_id: run.task_id, instance_id: config.instance_id, node_id: config.node_id, persona_name: config.persona_name, attempt_id: config.attempt_id! },
+			state: "admitted", write_paths: config.write_paths, admitted_at: at, updated_at: at,
+		});
+		atomicJson(ownership, record);
+		const disposition = dispositionPath(run.session_dir, entry.instance_id);
+		const saved = dispositionRecord(config, "blocked", "Already blocked", [], at);
+		atomicJson(disposition, saved);
+		await driver.start();
+		await settleWithin("build after saved disposition", driver);
+		assert.deepEqual(readJson(ownership), record);
+		assert.deepEqual(readJson(disposition), saved);
+		assert.equal(existsSync(commandProcessGroupPath(run.session_dir, entry.instance_id)), false);
+	});
+
+	for (const mode of ["direct", "factory"] as const) {
+		await t.test(`${mode}: parked decision gate, intermediate, and root target re-park on latest attempt across restarts`, async t => {
 			const f = serviceFixture(t, [], { independentStateRoots: true });
 			const buildLog = join(f.cwd, `build-${mode}.json`);
 			const midLog = join(f.cwd, `mid-${mode}.json`);
@@ -7618,15 +7704,15 @@ test("Ticket 03 Part 3 (P1-3): parked loop command node restart parity (target, 
 			await mid.beforeStart(notification(build, mid));
 			await gate.beforeStart(notification(mid, gate));
 
-			await Promise.all([build.waitUntilSettled(), mid.waitUntilSettled(), gate.waitUntilSettled()]);
+			await settleWithin(`${mode} build, mid, and gate after attempt 3`, build, mid, gate);
 			const st = f.service.status(taskId, f.cwd);
 			assert.equal(st.outcome.state, "succeeded", `${mode}: ${JSON.stringify(st.worker_errors)}`);
 			assert.deepEqual(readJson(buildLog), [`${build.config.instance_id}.1`, `${build.config.instance_id}.2`, `${build.config.instance_id}.3`]);
 			assert.deepEqual(readJson(midLog), [`${mid.config.instance_id}.1`, `${mid.config.instance_id}.2`, `${mid.config.instance_id}.3`]);
 			assert.deepEqual(readJson(gateLog), [`${gate.config.instance_id}.1`, `${gate.config.instance_id}.2`, `${gate.config.instance_id}.3`]);
 			assert.equal(parseOwnershipRecord(readJson(ownershipPath(sessionDir, build.config.instance_id)), { run_id: taskId, instance_id: build.config.instance_id }).state, "released");
-		}
-	});
+		});
+	}
 
 	await t.test("restarted parked root target admits pending revision offer already on disk via real Coms", async t => {
 		const f = serviceFixture(t, [], { independentStateRoots: true });
@@ -7686,14 +7772,14 @@ test("Ticket 03 Part 3 (P1-3): parked loop command node restart parity (target, 
 		// Now let restarted build cross release -> re-parks on attempt 1, scans build.2 pending offer, runs build.2 -> gate.2 approves!
 		buildRestartHold.resolve();
 		await startRestartedBuild;
-		await Promise.all([build.waitUntilSettled(), gate.waitUntilSettled()]);
+		await settleWithin("restarted build and gate after pending revision", build, gate);
 		const st2 = f.service.status(run.task_id, f.cwd);
 		assert.equal(st2.outcome.state, "succeeded", JSON.stringify({ st2, files: readdirSync(run.session_dir) }));
 		assert.deepEqual(readJson(buildLog), [`${buildEntry.instance_id}.1`, `${buildEntry.instance_id}.2`]);
 	});
 
-	await t.test("restarted attempt 2+ root loop target that already claimed or spawned without result fails closed as needs_attention and never re-runs", async t => {
-		for (const crashedAfter of ["claim_only", "pgid_spawned"] as const) {
+	for (const crashedAfter of ["claim_only", "pgid_spawned"] as const) {
+		await t.test(`restarted attempt 2+ root loop target fails closed after ${crashedAfter} and never re-runs`, async t => {
 			const f = serviceFixture(t, [], { independentStateRoots: true });
 			const runMarker = join(f.cwd, `ran-${crashedAfter}.json`);
 			const run = await f.service.generate({
@@ -7749,7 +7835,7 @@ test("Ticket 03 Part 3 (P1-3): parked loop command node restart parity (target, 
 
 			const restarted = commandFromConfig(t, join(run.session_dir, `${buildEntry.instance_id}.config.json`), { pollMs: 10 });
 			await restarted.start();
-			await restarted.waitUntilSettled();
+			await settleWithin(`restarted build after ${crashedAfter}`, restarted);
 
 			assert.deepEqual(readJson(runMarker), [`${buildEntry.instance_id}.1`], `${crashedAfter}: attempt 2 must NEVER re-run on restart`);
 			assert.equal(existsSync(resultPath(run.session_dir, att2Key)), false);
@@ -7765,8 +7851,8 @@ test("Ticket 03 Part 3 (P1-3): parked loop command node restart parity (target, 
 			assert.match(disp.reason, crashedAfter === "pgid_spawned" ? /already started/i : /was accepted/i);
 			const st = f.service.status(run.task_id, f.cwd);
 			assert.equal(st.agents.find(a => a.node_id === "build")?.execution, "needs_attention");
-		}
-	});
+		});
+	}
 });
 
 

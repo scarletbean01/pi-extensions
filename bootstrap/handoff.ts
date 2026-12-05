@@ -353,6 +353,18 @@ export function recordHandoffTransportOutcome(
 	return updated;
 }
 
+/** Best effort: if writing fails, retain the offer identity for the delivery diagnostics. */
+export function tryRecordHandoffTransportOutcome(
+	config: WorkerConfig,
+	offer: HandoffOffer | undefined,
+	outcome: { transport: "failed" | "skipped"; reason: string },
+	sourceScope?: string,
+): HandoffOffer | undefined {
+	if (!offer) return undefined;
+	try { return recordHandoffTransportOutcome(config, offer, outcome, sourceScope); }
+	catch { return offer; }
+}
+
 /** The wake-up message: the original marker first (what receivers key on), then the handoff it is about. The destination still verifies it against the durable offer. */
 export function handoffNotification(config: WorkerConfig, offer: HandoffOffer | undefined, resultFile: string, failed: boolean): string {
 	const destinationAttempt = offer ? attemptNumber(offer.destination.attempt_id) : 1;
