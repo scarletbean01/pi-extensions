@@ -4620,6 +4620,7 @@ export class BootstrapService {
 				...(observed?.execution_reason && observed.execution !== savedState ? { execution_reason: observed.execution_reason } : {}),
 				...(observed?.execution_causes.length ? { causes: observed.execution_causes } : {}),
 				...(undeliveredEdges.length ? { undelivered_edges: undeliveredEdges } : {}),
+				...(observedAgent?.command_evidence ? { command_evidence: observedAgent.command_evidence } : {}),
 				...(observedAgent?.risk_lane ? { risk_lane: observedAgent.risk_lane } : {}),
 			};
 		});

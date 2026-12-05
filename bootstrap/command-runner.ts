@@ -1259,6 +1259,7 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 		try {
 			if (existsSync(join(config.session_dir, "upstream-index.json"))) {
 				await upsertUpstreamIndex(config.session_dir, config.task_id, {
+					kind: "command",
 					node_id: config.node_id,
 					persona_name: config.persona_name,
 					attempt_id: config.attempt_id ?? config.instance_id,

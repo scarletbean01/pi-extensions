@@ -11,7 +11,7 @@ import { validateDraftShape } from "../factory/draft.ts";
 import { planDecisions, validateGraphLimits } from "./decisions.ts";
 import { buildCommandEnv, createCommandDriver } from "./command-runner.ts";
 import { writeCancelRecord } from "./cancellation.ts";
-import { buildTaskInputRecord, parseTaskInput, sha256Text, taskInputPath } from "./contracts.ts";
+import { buildTaskInputRecord, formatPeerDataSection, parseTaskInput, readValidatedUpstreamIndex, sha256Text, taskInputPath } from "./contracts.ts";
 import { BootstrapService, type ExecResult, type GenerateRequest } from "./lifecycle.ts";
 import { handoffClaimPath, handoffOfferPath, handoffRejectionsPath, parseHandoffOffer } from "./handoff.ts";
 import { sourceExpectation } from "./node-admission.ts";
@@ -760,6 +760,21 @@ test("Slice 3 E2E: fan-out -> command-node join merge -> agent consumer, write_p
 	assert.equal(mergeReport.command_evidence?.exit_code, 0);
 	assert.match(formatAgentStates(finalStatus.agents, finalStatus.manifest.topology), /merge \(command\).*exit=0/);
 	assert.match(formatReportDigest(finalReport.results), /merge \(command\): success.*command=.*exit=0/);
+
+	const explicit = finalReport.results.map(({ node_id, summary, detail }) => ({ node_id, summary, detail, status: "success" as const }));
+	const report = await f.service.report(f.run.task_id, explicit, false, buildMarkdownReport, f.cwd);
+	assert.deepEqual(report.results.find(r => r.node_id === "merge")?.command_evidence, mergeReport.command_evidence);
+
+	// The command and older (kind-less) agent entries coexist in the v2 index.
+	const index = readValidatedUpstreamIndex(f.run.session_dir, f.run.task_id, f.run.pane_manifest)!;
+	const legacy = index.entries.find(e => e.node_id === "root");
+	assert.ok(legacy);
+	assert.equal(legacy.kind, undefined);
+	assert.equal(index.entries.find(e => e.node_id === "merge")?.kind, "command");
+	const config = { ...consumer.config, instance_id: "downstream", inbound_edges: [consumer.config.instance_id] };
+	const peer = formatPeerDataSection({ config, upstreamIndex: index });
+	assert.match(peer, /merge \(command merge, attempt /);
+	assert.match(peer, /root \(persona first, attempt /);
 
 	// Negative dependency_policy check: partial predecessor blocks require_success command node without spawning it
 	const markerFile = join(f.cwd, "should-never-run.txt");

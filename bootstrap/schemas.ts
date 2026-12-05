@@ -39,6 +39,7 @@ export const outputContractSchema = Type.Object({
 	required_checks: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { description: "Verification check IDs that must have passing, current evidence" })),
 });
 
+// Command evidence is taken from durable status records, not supplied by report callers.
 export const resultSchema = Type.Object({
 	node_id: Type.Optional(Type.String({ minLength: 1, description: "The planned node (assignment) this result belongs to. Required when several nodes use the same persona." })),
 	agent_name: Type.Optional(Type.String({ minLength: 1, description: "Persona name; sufficient only when exactly one node uses that persona." })),
