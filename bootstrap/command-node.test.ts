@@ -6243,170 +6243,225 @@ test("Repro A: direct-run graph and chain review loops with command target, inte
 
 	for (const topology of ["graph", "chain"] as const) {
 		for (const role of ["target", "intermediate", "decision"] as const) {
-			const directResults: string[] = [];
-			const factoryResults: string[] = [];
-			for (const mode of ["direct", "factory"] as const) {
-				const dep = (parent: string) => topology === "graph" ? { depends_on: [parent] } : {};
-				const agents: GenerateRequest["agents"] = role === "target"
-					? [
-						{ kind: "command", node_id: "build", command: process.execPath, args: ["-e", inspectScript] },
-						{
-							node_id: "gate",
-							persona: "second",
-							...dep("build"),
-							sub_task: "Review build",
-							decision: { on_reject: "build", max_revisions: 2 },
-						},
-					]
-					: role === "intermediate"
-					? [
-						{ node_id: "build", persona: "first", sub_task: "Build" },
-						{ kind: "command", node_id: "mid", ...dep("build"), command: process.execPath, args: ["-e", inspectScript] },
-						{
-							node_id: "gate",
-							persona: "second",
-							...dep("mid"),
-							sub_task: "Review mid",
-							decision: { on_reject: "build", max_revisions: 2 },
-						},
-					]
-					: [
-						{ node_id: "build", persona: "first", sub_task: "Build" },
-						{
-							kind: "command",
-							node_id: "gate",
-							...dep("build"),
-							command: process.execPath,
-							args: ["-e", gateScript],
-							decision: { on_reject: "build", max_revisions: 2 },
-						},
-					];
-				const personas = role === "target" ? ["second"] : role === "intermediate" ? ["first", "second"] : ["first"];
-				const ctx = await launchDirectOrFactory(
-					mode,
-					{ topology, task: `Repro A ${topology} ${role}`, cleanup: "manual", project_cwd: "", agents },
-					personas,
-					`${topology}-${role}-${mode}`,
-				);
+			await t.test(`${topology} ${role}: direct and factory complete attempt 2+ with use_learned_constraints`, async t => {
+				const directResults: string[] = [];
+				const factoryResults: string[] = [];
+				for (const mode of ["direct", "factory"] as const) {
+					const dep = (parent: string) => topology === "graph" ? { depends_on: [parent] } : {};
+					const agents: GenerateRequest["agents"] = role === "target"
+						? [
+							{ kind: "command", node_id: "build", command: process.execPath, args: ["-e", inspectScript] },
+							{
+								node_id: "gate",
+								persona: "second",
+								...dep("build"),
+								sub_task: "Review build",
+								decision: { on_reject: "build", max_revisions: 2 },
+							},
+						]
+						: role === "intermediate"
+						? [
+							{ node_id: "build", persona: "first", sub_task: "Build" },
+							{ kind: "command", node_id: "mid", ...dep("build"), command: process.execPath, args: ["-e", inspectScript] },
+							{
+								node_id: "gate",
+								persona: "second",
+								...dep("mid"),
+								sub_task: "Review mid",
+								decision: { on_reject: "build", max_revisions: 2 },
+							},
+						]
+						: [
+							{ node_id: "build", persona: "first", sub_task: "Build" },
+							{
+								kind: "command",
+								node_id: "gate",
+								...dep("build"),
+								command: process.execPath,
+								args: ["-e", gateScript],
+								decision: { on_reject: "build", max_revisions: 2 },
+							},
+						];
+					const personas = role === "target" ? ["second"] : role === "intermediate" ? ["first", "second"] : ["first"];
+					const ctx = await launchDirectOrFactory(
+						mode,
+						{ topology, task: `Repro A ${topology} ${role}`, cleanup: "manual", project_cwd: "", agents },
+						personas,
+						`${topology}-${role}-${mode}`,
+					);
 
-				if (role === "target") {
-					const build = ctx.drivers.get("build")! as ReturnType<typeof commandFromConfig>;
-					const gate = ctx.drivers.get("gate")! as ReturnType<typeof workerFromConfig>;
-					await build.beforeStart();
-					await gate.beforeStart(notification(build, gate));
-					await gate.complete({ status: "success", summary: "Reject 1", detail: "fix 1", outputs: { verdict: "changes_requested" } });
-					await build.beforeStart(notification(gate, build));
-					await gate.beforeStart(notification(build, gate));
-					await gate.complete({ status: "success", summary: "Reject 2", detail: "fix 2", outputs: { verdict: "changes_requested" } });
-					await build.beforeStart(notification(gate, build));
-					await gate.beforeStart(notification(build, gate));
-					await gate.complete({ status: "success", summary: "Approved", detail: "ok", outputs: { verdict: "approve" } });
-					assertImmutableInputAcrossAttempts(ctx.sessionDir, build.config.instance_id, [1, 2, 3]);
-				} else if (role === "intermediate") {
-					const build = ctx.drivers.get("build")! as ReturnType<typeof workerFromConfig>;
-					const mid = ctx.drivers.get("mid")! as ReturnType<typeof commandFromConfig>;
-					const gate = ctx.drivers.get("gate")! as ReturnType<typeof workerFromConfig>;
-					await build.beforeStart();
-					await build.complete({ status: "success", summary: "Draft 1", detail: "v1" });
-					await mid.beforeStart(notification(build, mid));
-					await gate.beforeStart(notification(mid, gate));
-					await gate.complete({ status: "success", summary: "Reject 1", detail: "fix 1", outputs: { verdict: "changes_requested" } });
-					await build.beforeStart(notification(gate, build));
-					await build.complete({ status: "success", summary: "Draft 2", detail: "v2" });
-					await mid.beforeStart(notification(build, mid));
-					await gate.beforeStart(notification(mid, gate));
-					await gate.complete({ status: "success", summary: "Reject 2", detail: "fix 2", outputs: { verdict: "changes_requested" } });
-					await build.beforeStart(notification(gate, build));
-					await build.complete({ status: "success", summary: "Draft 3", detail: "v3" });
-					await mid.beforeStart(notification(build, mid));
-					await gate.beforeStart(notification(mid, gate));
-					await gate.complete({ status: "success", summary: "Approved", detail: "ok", outputs: { verdict: "approve" } });
-					assertImmutableInputAcrossAttempts(ctx.sessionDir, mid.config.instance_id, [1, 2, 3]);
-				} else {
-					const build = ctx.drivers.get("build")! as ReturnType<typeof workerFromConfig>;
-					const gate = ctx.drivers.get("gate")! as ReturnType<typeof commandFromConfig>;
-					await build.beforeStart();
-					await build.complete({ status: "success", summary: "Draft 1", detail: "v1" });
-					await gate.beforeStart(notification(build, gate));
-					await build.beforeStart(notification(gate, build));
-					await build.complete({ status: "success", summary: "Draft 2", detail: "v2" });
-					await gate.beforeStart(notification(build, gate));
-					await build.beforeStart(notification(gate, build));
-					await build.complete({ status: "success", summary: "Draft 3", detail: "v3" });
-					await gate.beforeStart(notification(build, gate));
-					assertImmutableInputAcrossAttempts(ctx.sessionDir, gate.config.instance_id, [1, 2, 3]);
+					if (role === "target") {
+						const build = ctx.drivers.get("build")! as ReturnType<typeof commandFromConfig>;
+						const gate = ctx.drivers.get("gate")! as ReturnType<typeof workerFromConfig>;
+						await build.beforeStart();
+						await gate.beforeStart(notification(build, gate));
+						await gate.complete({ status: "success", summary: "Reject 1", detail: "fix 1", outputs: { verdict: "changes_requested" } });
+						await build.beforeStart(notification(gate, build));
+						await gate.beforeStart(notification(build, gate));
+						await gate.complete({ status: "success", summary: "Reject 2", detail: "fix 2", outputs: { verdict: "changes_requested" } });
+						await build.beforeStart(notification(gate, build));
+						await gate.beforeStart(notification(build, gate));
+						await gate.complete({ status: "success", summary: "Approved", detail: "ok", outputs: { verdict: "approve" } });
+						assertImmutableInputAcrossAttempts(ctx.sessionDir, build.config.instance_id, [1, 2, 3]);
+					} else if (role === "intermediate") {
+						const build = ctx.drivers.get("build")! as ReturnType<typeof workerFromConfig>;
+						const mid = ctx.drivers.get("mid")! as ReturnType<typeof commandFromConfig>;
+						const gate = ctx.drivers.get("gate")! as ReturnType<typeof workerFromConfig>;
+						await build.beforeStart();
+						await build.complete({ status: "success", summary: "Draft 1", detail: "v1" });
+						await mid.beforeStart(notification(build, mid));
+						await gate.beforeStart(notification(mid, gate));
+						await gate.complete({ status: "success", summary: "Reject 1", detail: "fix 1", outputs: { verdict: "changes_requested" } });
+						await build.beforeStart(notification(gate, build));
+						await build.complete({ status: "success", summary: "Draft 2", detail: "v2" });
+						await mid.beforeStart(notification(build, mid));
+						await gate.beforeStart(notification(mid, gate));
+						await gate.complete({ status: "success", summary: "Reject 2", detail: "fix 2", outputs: { verdict: "changes_requested" } });
+						await build.beforeStart(notification(gate, build));
+						await build.complete({ status: "success", summary: "Draft 3", detail: "v3" });
+						await mid.beforeStart(notification(build, mid));
+						await gate.beforeStart(notification(mid, gate));
+						await gate.complete({ status: "success", summary: "Approved", detail: "ok", outputs: { verdict: "approve" } });
+						assertImmutableInputAcrossAttempts(ctx.sessionDir, mid.config.instance_id, [1, 2, 3]);
+					} else {
+						const build = ctx.drivers.get("build")! as ReturnType<typeof workerFromConfig>;
+						const gate = ctx.drivers.get("gate")! as ReturnType<typeof commandFromConfig>;
+						await build.beforeStart();
+						await build.complete({ status: "success", summary: "Draft 1", detail: "v1" });
+						await gate.beforeStart(notification(build, gate));
+						await build.beforeStart(notification(gate, build));
+						await build.complete({ status: "success", summary: "Draft 2", detail: "v2" });
+						await gate.beforeStart(notification(build, gate));
+						await build.beforeStart(notification(gate, build));
+						await build.complete({ status: "success", summary: "Draft 3", detail: "v3" });
+						await gate.beforeStart(notification(build, gate));
+						assertImmutableInputAcrossAttempts(ctx.sessionDir, gate.config.instance_id, [1, 2, 3]);
+					}
+
+					const st = ctx.f.service.status(ctx.taskId, ctx.f.cwd);
+					assert.equal(st.outcome.state, "succeeded", `${topology}/${role}/${mode} expected succeeded, got ${st.outcome.state}: ${JSON.stringify(st.worker_errors)}`);
+					const summary = st.agents.map(a => `${a.node_id}:${a.attempt_id}:${a.execution}`).join(",");
+					if (mode === "direct") directResults.push(summary);
+					else factoryResults.push(summary);
 				}
-
-				const st = ctx.f.service.status(ctx.taskId, ctx.f.cwd);
-				assert.equal(st.outcome.state, "succeeded", `${topology}/${role}/${mode} expected succeeded, got ${st.outcome.state}: ${JSON.stringify(st.worker_errors)}`);
-				const summary = st.agents.map(a => `${a.node_id}:${a.attempt_id}:${a.execution}`).join(",");
-				if (mode === "direct") directResults.push(summary);
-				else factoryResults.push(summary);
-			}
-			assert.deepEqual(directResults, factoryResults, `${topology}/${role}: direct and factory outcomes must match`);
-		}
-	}
-
-	// Negative fail-closed guards on attempt 2 with use_learned_constraints: true
-	for (const fault of ["missing", "tampered"] as const) {
-		const f = serviceFixture(t, ["first"], { independentStateRoots: true });
-		setupConstraints(f.cwd);
-		const run = await f.service.generate({
-			topology: "graph",
-			task: `Attempt 2 ${fault} immutable input`,
-			use_learned_constraints: true,
-			cleanup: "manual",
-			project_cwd: f.cwd,
-			agents: [
-				{ node_id: "build", persona: "first", sub_task: "Build" },
-				{
-					kind: "command",
-					node_id: "gate",
-					depends_on: ["build"],
-					command: process.execPath,
-					args: ["-e", gateScript],
-					decision: { on_reject: "build", max_revisions: 2 },
-				},
-			],
-		}, model);
-		assert.equal(run.status, "applied", run.error);
-		const build = workerFromConfig(t, join(run.session_dir, "a1-build.config.json"), { model });
-		const gate = commandFromConfig(t, join(run.session_dir, "a2-gate.config.json"));
-		await build.start();
-		await gate.start();
-		await build.beforeStart();
-		await build.complete({ status: "success", summary: "Draft 1", detail: "v1" });
-		await gate.beforeStart(notification(build, gate));
-		await build.beforeStart(notification(gate, build));
-		await build.complete({ status: "success", summary: "Draft 2", detail: "v2" });
-
-		const gateInput1 = taskInputPath(run.session_dir, "a2-gate.1");
-		if (fault === "missing") {
-			rmSync(gateInput1);
-		} else {
-			const orig = parseTaskInput(readJson<unknown>(gateInput1), {
-				run_id: run.task_id,
-				node_id: "gate",
-				instance_id: "a2-gate",
-				attempt_id: "a2-gate.1",
+				assert.deepEqual(directResults, factoryResults, `${topology}/${role}: direct and factory outcomes must match`);
 			});
-			atomicJson(gateInput1, buildTaskInputRecord({
-				identity: orig.identity,
-				brief: { ...orig.brief, constraints: ["[c1] tampered rule"] },
-				assignment: orig.assignment,
-				roster: orig.roster,
-			}));
-		}
 
-		await gate.beforeStart(notification(build, gate));
-		const st = f.service.status(run.task_id, f.cwd);
-		assert.equal(st.outcome.state, "needs_attention", `attempt 2 ${fault} input must fail closed`);
-		const gateState = st.agents.find(a => a.node_id === "gate")!;
-		assert.equal(gateState.execution, "needs_attention");
-		if (fault === "missing") {
-			assert.match(gateState.error ?? "", /Missing immutable task input/i);
-		} else {
-			assert.match(gateState.error ?? "", /constraints does not match/i);
+			for (const fault of ["missing", "tampered"] as const) {
+				await t.test(`${topology} ${role}: attempt 2 fails closed on ${fault} attempt-1 input with use_learned_constraints`, async () => {
+					const dep = (parent: string) => topology === "graph" ? { depends_on: [parent] } : {};
+					const agents: GenerateRequest["agents"] = role === "target"
+						? [
+							{ kind: "command", node_id: "build", command: process.execPath, args: ["-e", inspectScript] },
+							{
+								node_id: "gate",
+								persona: "second",
+								...dep("build"),
+								sub_task: "Review build",
+								decision: { on_reject: "build", max_revisions: 2 },
+							},
+						]
+						: role === "intermediate"
+						? [
+							{ node_id: "build", persona: "first", sub_task: "Build" },
+							{ kind: "command", node_id: "mid", ...dep("build"), command: process.execPath, args: ["-e", inspectScript] },
+							{
+								node_id: "gate",
+								persona: "second",
+								...dep("mid"),
+								sub_task: "Review mid",
+								decision: { on_reject: "build", max_revisions: 2 },
+							},
+						]
+						: [
+							{ node_id: "build", persona: "first", sub_task: "Build" },
+							{
+								kind: "command",
+								node_id: "gate",
+								...dep("build"),
+								command: process.execPath,
+								args: ["-e", gateScript],
+								decision: { on_reject: "build", max_revisions: 2 },
+							},
+						];
+					const personas = role === "target" ? ["second"] : role === "intermediate" ? ["first", "second"] : ["first"];
+					const ctx = await launchDirectOrFactory(
+						"direct",
+						{ topology, task: `Attempt 2 ${topology} ${role} ${fault}`, cleanup: "manual", project_cwd: "", agents },
+						personas,
+						`neg-${topology}-${role}-${fault}`,
+					);
+
+					const cmdNodeId = role === "target" ? "build" : role === "intermediate" ? "mid" : "gate";
+					const cmdDriver = ctx.drivers.get(cmdNodeId)! as ReturnType<typeof commandFromConfig>;
+					const cmdInst = cmdDriver.config.instance_id;
+					const cmdInput1 = taskInputPath(ctx.sessionDir, `${cmdInst}.1`);
+					const applyFault = () => {
+						if (fault === "missing") {
+							rmSync(cmdInput1);
+						} else {
+							const orig = parseTaskInput(readJson<unknown>(cmdInput1), {
+								run_id: ctx.taskId,
+								node_id: cmdNodeId,
+								instance_id: cmdInst,
+								attempt_id: `${cmdInst}.1`,
+							});
+							atomicJson(cmdInput1, buildTaskInputRecord({
+								identity: orig.identity,
+								brief: { ...orig.brief, constraints: ["[c1] tampered rule"] },
+								assignment: orig.assignment,
+								roster: orig.roster,
+							}));
+						}
+					};
+
+					if (role === "target") {
+						const build = cmdDriver;
+						const gate = ctx.drivers.get("gate")! as ReturnType<typeof workerFromConfig>;
+						await build.beforeStart();
+						await gate.beforeStart(notification(build, gate));
+						await gate.complete({ status: "success", summary: "Reject 1", detail: "fix 1", outputs: { verdict: "changes_requested" } });
+						applyFault();
+						await build.beforeStart(notification(gate, build));
+					} else if (role === "intermediate") {
+						const build = ctx.drivers.get("build")! as ReturnType<typeof workerFromConfig>;
+						const mid = cmdDriver;
+						const gate = ctx.drivers.get("gate")! as ReturnType<typeof workerFromConfig>;
+						await build.beforeStart();
+						await build.complete({ status: "success", summary: "Draft 1", detail: "v1" });
+						await mid.beforeStart(notification(build, mid));
+						await gate.beforeStart(notification(mid, gate));
+						await gate.complete({ status: "success", summary: "Reject 1", detail: "fix 1", outputs: { verdict: "changes_requested" } });
+						await build.beforeStart(notification(gate, build));
+						await build.complete({ status: "success", summary: "Draft 2", detail: "v2" });
+						applyFault();
+						await mid.beforeStart(notification(build, mid));
+					} else {
+						const build = ctx.drivers.get("build")! as ReturnType<typeof workerFromConfig>;
+						const gate = cmdDriver;
+						await build.beforeStart();
+						await build.complete({ status: "success", summary: "Draft 1", detail: "v1" });
+						await gate.beforeStart(notification(build, gate));
+						await build.beforeStart(notification(gate, build));
+						await build.complete({ status: "success", summary: "Draft 2", detail: "v2" });
+						applyFault();
+						await gate.beforeStart(notification(build, gate));
+					}
+
+					const st = ctx.f.service.status(ctx.taskId, ctx.f.cwd);
+					assert.equal(st.outcome.state, "needs_attention", `${topology}/${role}/${fault} attempt 2 must fail closed`);
+					const cmdState = st.agents.find(a => a.node_id === cmdNodeId)!;
+					assert.equal(cmdState.execution, "needs_attention");
+					if (fault === "missing") {
+						assert.match(cmdState.error ?? "", /Missing immutable task input/i);
+						assert.ok((cmdState.error ?? "").includes(`${cmdInst}.1.input.json`), `expected attempt-1 input path in error: ${cmdState.error}`);
+						assert.equal((cmdState.error ?? "").includes(`${cmdInst}.2.input.json`), false, `unexpected attempt-2 input path in error: ${cmdState.error}`);
+					} else {
+						assert.match(cmdState.error ?? "", /constraints does not match/i);
+						assert.doesNotMatch(cmdState.error ?? "", /Missing immutable task input/i);
+					}
+				});
+			}
 		}
 	}
 });
@@ -6524,116 +6579,236 @@ test("Repro B: graph review-loop revision populates BOOTSTRAP_PREDECESSOR_PATHS 
 		return { sessionDir, setupInst, buildInst, gateInst, predByAttempt };
 	};
 
-	// 1. Graph root command target (direct vs factory, attempts 1, 2, 3)
-	for (const mode of ["direct", "factory"] as const) {
-		const res = await runCase(mode, "graph", false, 3);
-		assert.deepEqual(res.predByAttempt[1], {}, `${mode} root attempt 1 must stay {}`);
-		assert.deepEqual(res.predByAttempt[2], {
-			cmd_gate: resultPath(res.sessionDir, `${res.gateInst}.1`),
-		}, `${mode} root attempt 2 must include cmd_gate.1 result path`);
-		assert.deepEqual(res.predByAttempt[3], {
-			cmd_gate: resultPath(res.sessionDir, `${res.gateInst}.2`),
-		}, `${mode} root attempt 3 must include cmd_gate.2 result path`);
-	}
+	await t.test("graph root command target (direct vs factory, attempts 1, 2, 3)", async () => {
+		for (const mode of ["direct", "factory"] as const) {
+			const res = await runCase(mode, "graph", false, 3);
+			assert.deepEqual(res.predByAttempt[1], {}, `${mode} root attempt 1 must stay {}`);
+			assert.deepEqual(res.predByAttempt[2], {
+				cmd_gate: resultPath(res.sessionDir, `${res.gateInst}.1`),
+			}, `${mode} root attempt 2 must include cmd_gate.1 result path`);
+			assert.deepEqual(res.predByAttempt[3], {
+				cmd_gate: resultPath(res.sessionDir, `${res.gateInst}.2`),
+			}, `${mode} root attempt 3 must include cmd_gate.2 result path`);
+		}
+	});
 
-	// 2. Graph non-root command target (direct vs factory, attempts 1, 2)
-	for (const mode of ["direct", "factory"] as const) {
-		const res = await runCase(mode, "graph", true, 2);
-		assert.deepEqual(res.predByAttempt[1], {
-			setup: resultPath(res.sessionDir, `${res.setupInst}.1`),
-		}, `${mode} non-root attempt 1 must keep setup.1`);
-		assert.deepEqual(res.predByAttempt[2], {
-			setup: resultPath(res.sessionDir, `${res.setupInst}.1`),
-			cmd_gate: resultPath(res.sessionDir, `${res.gateInst}.1`),
-		}, `${mode} non-root attempt 2 must include both setup.1 and cmd_gate.1`);
-	}
+	await t.test("graph non-root command target (direct vs factory, attempts 1, 2)", async () => {
+		for (const mode of ["direct", "factory"] as const) {
+			const res = await runCase(mode, "graph", true, 2);
+			assert.deepEqual(res.predByAttempt[1], {
+				setup: resultPath(res.sessionDir, `${res.setupInst}.1`),
+			}, `${mode} non-root attempt 1 must keep setup.1`);
+			assert.deepEqual(res.predByAttempt[2], {
+				setup: resultPath(res.sessionDir, `${res.setupInst}.1`),
+				cmd_gate: resultPath(res.sessionDir, `${res.gateInst}.1`),
+			}, `${mode} non-root attempt 2 must include both setup.1 and cmd_gate.1`);
+		}
+	});
 
-	// 3. Chain non-root command target (direct, attempt 1 & attempt 2 unchanged)
-	{
-		const res = await runCase("direct", "chain", true, 2);
-		assert.deepEqual(res.predByAttempt[1], {
-			setup: resultPath(res.sessionDir, `${res.setupInst}.1`),
-		});
-		assert.deepEqual(res.predByAttempt[2], {
-			cmd_gate: resultPath(res.sessionDir, `${res.gateInst}.1`),
-		});
-	}
+	await t.test("chain non-root command target (direct vs factory, attempts 1, 2 unchanged)", async () => {
+		for (const mode of ["direct", "factory"] as const) {
+			const res = await runCase(mode, "chain", true, 2);
+			assert.deepEqual(res.predByAttempt[1], {
+				setup: resultPath(res.sessionDir, `${res.setupInst}.1`),
+			}, `${mode} chain attempt 1 must keep setup.1`);
+			assert.deepEqual(res.predByAttempt[2], {
+				cmd_gate: resultPath(res.sessionDir, `${res.gateInst}.1`),
+			}, `${mode} chain attempt 2 must keep cmd_gate.1`);
+		}
+	});
 
-	// 4. Graph join command target (left, right -> cmd_build -> cmd_gate; direct and factory)
-	for (const mode of ["direct", "factory"] as const) {
-		const f = serviceFixture(t, [], { independentStateRoots: true });
-		const plan: GenerateRequest = {
-			topology: "graph",
-			task: `Repro B graph join mode=${mode}`,
-			cleanup: "manual",
-			project_cwd: f.cwd,
-			agents: [
-				{ kind: "command", node_id: "left", command: process.execPath, args: ["-e", "console.log(JSON.stringify({ l: 1 }))"] },
-				{ kind: "command", node_id: "right", command: process.execPath, args: ["-e", "console.log(JSON.stringify({ r: 2 }))"] },
-				{ kind: "command", node_id: "cmd_build", depends_on: ["left", "right"], command: process.execPath, args: ["-e", targetScript] },
-				{
-					kind: "command",
-					node_id: "cmd_gate",
-					depends_on: ["cmd_build"],
-					command: process.execPath,
-					args: ["-e", gateScript, "2"],
-					decision: { on_reject: "cmd_build", max_revisions: 1 },
-				},
-			],
-		};
-		let taskId: string;
-		let sessionDir: string;
-		let paneManifest: BootstrapManifest["pane_manifest"];
-		if (mode === "direct") {
-			const run = await f.service.generate(plan, model);
+	await t.test("graph join command target (direct vs factory)", async t => {
+		for (const mode of ["direct", "factory"] as const) {
+			const f = serviceFixture(t, [], { independentStateRoots: true });
+			const plan: GenerateRequest = {
+				topology: "graph",
+				task: `Repro B graph join mode=${mode}`,
+				cleanup: "manual",
+				project_cwd: f.cwd,
+				agents: [
+					{ kind: "command", node_id: "left", command: process.execPath, args: ["-e", "console.log(JSON.stringify({ l: 1 }))"] },
+					{ kind: "command", node_id: "right", command: process.execPath, args: ["-e", "console.log(JSON.stringify({ r: 2 }))"] },
+					{ kind: "command", node_id: "cmd_build", depends_on: ["left", "right"], command: process.execPath, args: ["-e", targetScript] },
+					{
+						kind: "command",
+						node_id: "cmd_gate",
+						depends_on: ["cmd_build"],
+						command: process.execPath,
+						args: ["-e", gateScript, "2"],
+						decision: { on_reject: "cmd_build", max_revisions: 1 },
+					},
+				],
+			};
+			let taskId: string;
+			let sessionDir: string;
+			let paneManifest: BootstrapManifest["pane_manifest"];
+			if (mode === "direct") {
+				const run = await f.service.generate(plan, model);
+				assert.equal(run.status, "applied", run.error);
+				taskId = run.task_id;
+				sessionDir = run.session_dir;
+				paneManifest = run.pane_manifest;
+			} else {
+				const factory = factoryOperations(join(f.root, "factory-state", "factories.sqlite"), f.service);
+				const pub = factory({ action: "publish", name: "repro-b-graph-join", draft: plan, sessionModel: { ...model, thinkingLevel: "low" } });
+				const auth = createManagerAuthority({ pi_session_id: "mgr-b-join" });
+				t.after(() => revokeManagerAuthority(auth));
+				factory({ action: "resume", factory_id: pub.factory_id, authority: auth });
+				factory({ action: "submit", factory_id: pub.factory_id, reference: "ref-b-join", brief: plan.task, authority: auth });
+				const launched = await factory({ action: "launch", factory_id: pub.factory_id, authority: auth });
+				taskId = launched.task_id;
+				sessionDir = launched.manifest.session_dir;
+				paneManifest = launched.manifest.pane_manifest;
+			}
+			const drivers = new Map<string, ReturnType<typeof commandFromConfig>>();
+			for (const entry of paneManifest) {
+				const drv = commandFromConfig(t, join(sessionDir, `${entry.instance_id}.config.json`));
+				await drv.start();
+				drivers.set(entry.node_id, drv);
+			}
+			const left = drivers.get("left")!;
+			const right = drivers.get("right")!;
+			const build = drivers.get("cmd_build")!;
+			const gate = drivers.get("cmd_gate")!;
+			await left.beforeStart();
+			await right.beforeStart();
+			await build.beforeStart(notification(left, build));
+			await build.beforeStart(notification(right, build));
+			await gate.beforeStart(notification(build, gate));
+			await build.beforeStart(notification(gate, build));
+			await gate.beforeStart(notification(build, gate));
+
+			const st = f.service.status(taskId, f.cwd);
+			assert.equal(st.outcome.state, "succeeded", `${mode} join: ${JSON.stringify(st.worker_errors)}`);
+			const att1 = readJson<WorkerCompletion>(resultPath(sessionDir, `${build.config.instance_id}.1`));
+			const att2 = readJson<WorkerCompletion>(resultPath(sessionDir, `${build.config.instance_id}.2`));
+			assert.deepEqual(att1.result.outputs?.pred, {
+				left: resultPath(sessionDir, `${left.config.instance_id}.1`),
+				right: resultPath(sessionDir, `${right.config.instance_id}.1`),
+			});
+			assert.deepEqual(att2.result.outputs?.pred, {
+				left: resultPath(sessionDir, `${left.config.instance_id}.1`),
+				right: resultPath(sessionDir, `${right.config.instance_id}.1`),
+				cmd_gate: resultPath(sessionDir, `${gate.config.instance_id}.1`),
+			});
+		}
+	});
+
+	await t.test("downstream of finalized 2-attempt loop: non-root target revision and graph join both receive finalized attempt", async t => {
+		// 1. Non-root command target downstream of a finalized 2-attempt loop
+		{
+			const f = serviceFixture(t, [], { independentStateRoots: true });
+			const run = await f.service.generate({
+				topology: "graph",
+				task: "Non-root target after finalized 2-attempt loop",
+				cleanup: "manual",
+				project_cwd: f.cwd,
+				agents: [
+					{ kind: "command", node_id: "prev_build", command: process.execPath, args: ["-e", "console.log(JSON.stringify({ ok: true }))"] },
+					{
+						kind: "command",
+						node_id: "prev_gate",
+						depends_on: ["prev_build"],
+						command: process.execPath,
+						args: ["-e", gateScript, "2"],
+						decision: { on_reject: "prev_build", max_revisions: 1 },
+					},
+					{ kind: "command", node_id: "cmd_build", depends_on: ["prev_gate"], command: process.execPath, args: ["-e", targetScript] },
+					{
+						kind: "command",
+						node_id: "cmd_gate",
+						depends_on: ["cmd_build"],
+						command: process.execPath,
+						args: ["-e", gateScript, "2"],
+						decision: { on_reject: "cmd_build", max_revisions: 1 },
+					},
+				],
+			}, model);
 			assert.equal(run.status, "applied", run.error);
-			taskId = run.task_id;
-			sessionDir = run.session_dir;
-			paneManifest = run.pane_manifest;
-		} else {
-			const factory = factoryOperations(join(f.root, "factory-state", "factories.sqlite"), f.service);
-			const pub = factory({ action: "publish", name: "repro-b-graph-join", draft: plan, sessionModel: { ...model, thinkingLevel: "low" } });
-			const auth = createManagerAuthority({ pi_session_id: "mgr-b-join" });
-			t.after(() => revokeManagerAuthority(auth));
-			factory({ action: "resume", factory_id: pub.factory_id, authority: auth });
-			factory({ action: "submit", factory_id: pub.factory_id, reference: "ref-b-join", brief: plan.task, authority: auth });
-			const launched = await factory({ action: "launch", factory_id: pub.factory_id, authority: auth });
-			taskId = launched.task_id;
-			sessionDir = launched.manifest.session_dir;
-			paneManifest = launched.manifest.pane_manifest;
-		}
-		const drivers = new Map<string, ReturnType<typeof commandFromConfig>>();
-		for (const entry of paneManifest) {
-			const drv = commandFromConfig(t, join(sessionDir, `${entry.instance_id}.config.json`));
-			await drv.start();
-			drivers.set(entry.node_id, drv);
-		}
-		const left = drivers.get("left")!;
-		const right = drivers.get("right")!;
-		const build = drivers.get("cmd_build")!;
-		const gate = drivers.get("cmd_gate")!;
-		await left.beforeStart();
-		await right.beforeStart();
-		await build.beforeStart(notification(left, build));
-		await build.beforeStart(notification(right, build));
-		await gate.beforeStart(notification(build, gate));
-		await build.beforeStart(notification(gate, build));
-		await gate.beforeStart(notification(build, gate));
+			const drivers = new Map<string, ReturnType<typeof commandFromConfig>>();
+			for (const entry of run.pane_manifest) {
+				const drv = commandFromConfig(t, join(run.session_dir, `${entry.instance_id}.config.json`));
+				await drv.start();
+				drivers.set(entry.node_id, drv);
+			}
+			const prevBuild = drivers.get("prev_build")!;
+			const prevGate = drivers.get("prev_gate")!;
+			const cmdBuild = drivers.get("cmd_build")!;
+			const cmdGate = drivers.get("cmd_gate")!;
 
-		const st = f.service.status(taskId, f.cwd);
-		assert.equal(st.outcome.state, "succeeded", `${mode} join: ${JSON.stringify(st.worker_errors)}`);
-		const att1 = readJson<WorkerCompletion>(resultPath(sessionDir, `${build.config.instance_id}.1`));
-		const att2 = readJson<WorkerCompletion>(resultPath(sessionDir, `${build.config.instance_id}.2`));
-		assert.deepEqual(att1.result.outputs?.pred, {
-			left: resultPath(sessionDir, `${left.config.instance_id}.1`),
-			right: resultPath(sessionDir, `${right.config.instance_id}.1`),
-		});
-		assert.deepEqual(att2.result.outputs?.pred, {
-			left: resultPath(sessionDir, `${left.config.instance_id}.1`),
-			right: resultPath(sessionDir, `${right.config.instance_id}.1`),
-			cmd_gate: resultPath(sessionDir, `${gate.config.instance_id}.1`),
-		});
-	}
+			await prevBuild.beforeStart();
+			await prevGate.beforeStart(notification(prevBuild, prevGate)); // attempt 1 rejects
+			await prevBuild.beforeStart(notification(prevGate, prevBuild));
+			await prevGate.beforeStart(notification(prevBuild, prevGate)); // attempt 2 approves & finalizes
+			await cmdBuild.beforeStart(notification(prevGate, cmdBuild));
+			await cmdGate.beforeStart(notification(cmdBuild, cmdGate)); // attempt 1 rejects
+			await cmdBuild.beforeStart(notification(cmdGate, cmdBuild));
+			await cmdGate.beforeStart(notification(cmdBuild, cmdGate)); // attempt 2 approves
+
+			const st = f.service.status(run.task_id, f.cwd);
+			assert.equal(st.outcome.state, "succeeded");
+			const att1 = readJson<WorkerCompletion>(resultPath(run.session_dir, `${cmdBuild.config.instance_id}.1`));
+			const att2 = readJson<WorkerCompletion>(resultPath(run.session_dir, `${cmdBuild.config.instance_id}.2`));
+			assert.deepEqual(att1.result.outputs?.pred, {
+				prev_gate: resultPath(run.session_dir, `${prevGate.config.instance_id}.2`),
+			});
+			assert.deepEqual(att2.result.outputs?.pred, {
+				prev_gate: resultPath(run.session_dir, `${prevGate.config.instance_id}.2`),
+				cmd_gate: resultPath(run.session_dir, `${cmdGate.config.instance_id}.1`),
+			});
+		}
+
+		// 2. Graph join command node downstream of a finalized 2-attempt loop
+		{
+			const f = serviceFixture(t, [], { independentStateRoots: true });
+			const run = await f.service.generate({
+				topology: "graph",
+				task: "Join downstream of finalized 2-attempt loop",
+				cleanup: "manual",
+				project_cwd: f.cwd,
+				agents: [
+					{ kind: "command", node_id: "prev_build", command: process.execPath, args: ["-e", "console.log(JSON.stringify({ ok: true }))"] },
+					{
+						kind: "command",
+						node_id: "prev_gate",
+						depends_on: ["prev_build"],
+						command: process.execPath,
+						args: ["-e", gateScript, "2"],
+						decision: { on_reject: "prev_build", max_revisions: 1 },
+					},
+					{ kind: "command", node_id: "other", command: process.execPath, args: ["-e", "console.log(JSON.stringify({ other: true }))"] },
+					{ kind: "command", node_id: "join_cmd", depends_on: ["prev_gate", "other"], command: process.execPath, args: ["-e", targetScript] },
+				],
+			}, model);
+			assert.equal(run.status, "applied", run.error);
+			const drivers = new Map<string, ReturnType<typeof commandFromConfig>>();
+			for (const entry of run.pane_manifest) {
+				const drv = commandFromConfig(t, join(run.session_dir, `${entry.instance_id}.config.json`));
+				await drv.start();
+				drivers.set(entry.node_id, drv);
+			}
+			const prevBuild = drivers.get("prev_build")!;
+			const prevGate = drivers.get("prev_gate")!;
+			const other = drivers.get("other")!;
+			const joinCmd = drivers.get("join_cmd")!;
+
+			await prevBuild.beforeStart();
+			await prevGate.beforeStart(notification(prevBuild, prevGate)); // attempt 1 rejects
+			await prevBuild.beforeStart(notification(prevGate, prevBuild));
+			await prevGate.beforeStart(notification(prevBuild, prevGate)); // attempt 2 approves
+			await other.beforeStart();
+			await joinCmd.beforeStart(notification(prevGate, joinCmd));
+			await joinCmd.beforeStart(notification(other, joinCmd));
+
+			const st = f.service.status(run.task_id, f.cwd);
+			assert.equal(st.outcome.state, "succeeded");
+			const att1 = readJson<WorkerCompletion>(resultPath(run.session_dir, `${joinCmd.config.instance_id}.1`));
+			assert.deepEqual(att1.result.outputs?.pred, {
+				prev_gate: resultPath(run.session_dir, `${prevGate.config.instance_id}.2`),
+				other: resultPath(run.session_dir, `${other.config.instance_id}.1`),
+			});
+		}
+	});
 });
 
 
