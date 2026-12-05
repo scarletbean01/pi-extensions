@@ -9,18 +9,18 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import {
-	formatPaneWakeLine, handoffClaimPath, handoffOfferPath, isJoinClaim, isLegacyClaim,
-	parseHandoffClaim, parseHandoffOffer, parseJoinHandoffClaim, type HandoffOffer,
+	formatPaneWakeLine, handoffClaimPath, handoffOfferPath, isJoinClaim, isLegacyClaim, markHandoffQueued,
+	parseHandoffClaim, parseHandoffOffer, parseJoinHandoffClaim, recordHandoffTransportOutcome, type HandoffOffer,
 } from "./handoff.ts";
 import {
 	createHost, defaultHostExec, hostBackendOf,
-	type Host, type HostBackendName, type HostNodeRef, type HostNodeTarget,
+	type Host, type HostBackendName, type HostExecutor, type HostNodeRef, type HostNodeTarget,
 } from "./host.ts";
 import type { PaneWakeExec, PaneWakeExecResult } from "./host-herdr.ts";
 import { attemptKey, attemptNumber, type ReviewPlan } from "./review-plan.ts";
 import {
-	atomicJson, errorMessage, isRecord, parseManifest, parseWorkerReady, processAlive, processStartTime,
-	publishExclusive, readJson, readyPath, type BootstrapManifest, type WorkerReady,
+	atomicJson, errorMessage, isRecord, parseManifest, parseWorkerConfig, parseWorkerReady, processAlive, processStartTime,
+	publishExclusive, readJson, readyPath, type BootstrapManifest, type NodeKind, type WorkerConfig, type WorkerReady,
 } from "./session-store.ts";
 
 export type { PaneWakeExec, PaneWakeExecResult };
@@ -558,6 +558,11 @@ export async function executePaneWake(
 		}
 	}
 
+	const manifestEntry = manifest?.pane_manifest.find(entry => entry.instance_id === destInstance);
+	if (manifestEntry?.kind === "command" || (!manifestEntry && isCommandDestination(request.sessionDir, ready.task_id, destInstance, undefined, manifest))) {
+		return { outcome: "skipped", reason: `command node destination ${destInstance} does not support PTY pane wake-up` };
+	}
+
 	const readyRef = isRecord(ready.host_ref) ? ready.host_ref : undefined;
 	const paneId = host.backend === "herdr"
 		? (asNonEmptyString(ready.pane_id) ?? asNonEmptyString(readyRef?.pane_id))
@@ -573,7 +578,6 @@ export async function executePaneWake(
 		return { outcome: "skipped", reason: `destination ${destInstance} readiness record has no host_ref` };
 	}
 
-	const manifestEntry = manifest?.pane_manifest.find(entry => entry.instance_id === destInstance);
 	if (host.backend === "hc" && manifestEntry && isRecord(manifestEntry.host_ref)) {
 		const manifestAddress = asNonEmptyString(manifestEntry.host_ref.address);
 		if (manifestAddress && manifestAddress !== address) {
@@ -706,4 +710,110 @@ export async function tryPaneWake(request: PaneWakeRequest): Promise<PaneWakeRes
 		env: request.env ?? process.env,
 	});
 	return host.sendWakeUp(request);
+}
+
+/** Return true when durable records identify `destInstance` as a non-PTY `kind: "command"` destination. */
+export function isCommandDestination(
+	sessionDir: string,
+	taskId: string,
+	destInstance: string,
+	roster?: ReadonlyArray<{ instance_id: string; kind?: NodeKind }>,
+	manifest?: BootstrapManifest,
+): boolean {
+	const rosterEntry = roster?.find(item => item.instance_id === destInstance);
+	if (rosterEntry?.kind !== undefined) return rosterEntry.kind === "command";
+	const manifestEntry = manifest?.pane_manifest.find(entry => entry.instance_id === destInstance);
+	if (manifestEntry?.kind !== undefined) return manifestEntry.kind === "command";
+	if (!manifest) {
+		const manifestFile = join(sessionDir, "manifest.json");
+		if (existsSync(manifestFile)) {
+			try {
+				const parsed = parseManifest(readJson<unknown>(manifestFile), taskId);
+				const entry = parsed.pane_manifest.find(item => item.instance_id === destInstance);
+				if (entry?.kind !== undefined) return entry.kind === "command";
+			} catch { /* fall through to config check */ }
+		}
+	}
+	const cfgFile = join(sessionDir, `${destInstance}.config.json`);
+	if (existsSync(cfgFile)) {
+		try {
+			return parseWorkerConfig(readJson<unknown>(cfgFile)).kind === "command";
+		} catch { /* ignore unreadable config */ }
+	}
+	return false;
+}
+
+/** Finalize a handoff edge delivery after Coms, falling back to Host PTY wake-up for eligible agent errors and recording transport outcome. */
+export async function resolveComsDeliveryWithFallback(params: {
+	config: WorkerConfig;
+	offer: HandoffOffer | undefined;
+	dest: string;
+	ready: WorkerReady;
+	sourceScope: string | undefined;
+	comsError: string | undefined;
+	signal?: AbortSignal;
+	tryPaneWake?: typeof tryPaneWake;
+	createHost?: typeof createHost;
+	hostExec?: HostExecutor;
+	env?: NodeJS.ProcessEnv;
+}): Promise<{ sent: true; offer?: HandoffOffer; transport?: "coms" | "pane_fallback" } | { sent: false; offer?: HandoffOffer; transport?: "failed" | "skipped"; error: string }> {
+	const { config, dest, ready, sourceScope, comsError, signal } = params;
+	let offer = params.offer;
+	const safeRecordOutcome = (transport: "failed" | "skipped", reason: string) => {
+		if (!offer) return;
+		try {
+			offer = recordHandoffTransportOutcome(config, offer, { transport, reason }, sourceScope);
+		} catch { /* best-effort; caller still receives offer.handoff_id and failure details */ }
+	};
+	if (comsError === undefined) {
+		if (offer) offer = markHandoffQueued(config, offer, undefined, sourceScope, "coms");
+		return { sent: true, offer, ...(offer ? { transport: "coms" as const } : {}) };
+	}
+	if (!signal?.aborted && offer && isComsFallbackEligibleError(comsError)) {
+		let fallback: PaneWakeResult;
+		if (isCommandDestination(config.session_dir, config.task_id, dest, config.roster)) {
+			fallback = { outcome: "skipped", reason: `command node destination ${dest} does not support PTY pane wake-up` };
+		} else {
+			try {
+				const wakeReq: PaneWakeRequest = {
+					sessionDir: config.session_dir,
+					destinationAttempt: offer.destination.attempt_id,
+					handoffId: offer.handoff_id,
+					destinationInstance: dest,
+					sourceInstance: config.instance_id,
+					reviewPlan: config.review_plan,
+					topology: config.topology,
+					signal,
+				};
+				if (params.tryPaneWake) {
+					fallback = await params.tryPaneWake(wakeReq);
+				} else {
+					const manifestFile = join(config.session_dir, "manifest.json");
+					const backend: HostBackendName = existsSync(manifestFile)
+						? hostBackendOf(parseManifest(readJson<unknown>(manifestFile), config.task_id))
+						: config.host_backend
+							?? (isRecord(ready.host_ref) && typeof ready.host_ref.address === "string" && !ready.pane_id && typeof ready.host_ref.pane_id !== "string"
+								? "hc"
+								: "herdr");
+					const host = (params.createHost ?? createHost)(backend, { exec: params.hostExec ?? defaultHostExec, env: params.env ?? process.env });
+					fallback = await host.sendWakeUp(wakeReq);
+				}
+			} catch (fallbackErr) {
+				fallback = { outcome: "failed", reason: errorMessage(fallbackErr) };
+			}
+		}
+		if (fallback.outcome === "sent") {
+			offer = markHandoffQueued(config, offer, undefined, sourceScope, "pane_fallback");
+			return { sent: true, offer, transport: "pane_fallback" };
+		}
+		safeRecordOutcome(fallback.outcome, fallback.reason);
+		return {
+			sent: false,
+			offer,
+			transport: fallback.outcome,
+			error: `${comsError} (pane fallback ${fallback.outcome}: ${fallback.reason})`,
+		};
+	}
+	safeRecordOutcome("failed", comsError);
+	return { sent: false, offer, ...(offer ? { transport: "failed" as const } : {}), error: comsError };
 }
