@@ -136,10 +136,48 @@ function truncatePlain(text: string, maxWidth: number, ellipsis = "…"): string
 	return prefix + ellipsis;
 }
 
-function truncateVisible(text: string, maxWidth: number): string {
+function truncateVisible(text: string, maxWidth: number, ellipsis = "…"): string {
 	if (maxWidth <= 0) return "";
 	if (visibleLength(text) <= maxWidth) return text;
-	return truncatePlain(stripAnsi(text), maxWidth);
+	const ellipsisWidth = visibleLength(ellipsis);
+	if (maxWidth < ellipsisWidth) return "";
+	const budget = maxWidth - ellipsisWidth;
+	let out = "";
+	let width = 0;
+	let activeSgr = false;
+	let idx = 0;
+	let done = false;
+	const re = /\x1b\[[0-9;]*m/g;
+	const appendPlain = (chunk: string) => {
+		for (const { segment } of graphemes.segment(chunk)) {
+			const w = graphemeWidth(segment);
+			if (width + w > budget) {
+				done = true;
+				return;
+			}
+			width += w;
+			out += segment;
+		}
+	};
+	while (!done && idx < text.length) {
+		re.lastIndex = idx;
+		const match = re.exec(text);
+		if (!match) {
+			appendPlain(text.slice(idx));
+			break;
+		}
+		if (match.index > idx) {
+			appendPlain(text.slice(idx, match.index));
+			if (done) break;
+		}
+		const seq = match[0];
+		out += seq;
+		activeSgr = seq !== "\x1b[0m" && seq !== "\x1b[m";
+		idx = match.index + seq.length;
+	}
+	out += ellipsis;
+	if (activeSgr) out += "\x1b[0m";
+	return out;
 }
 
 /** Clip plain widget notices to fit without breaking graphemes. */
@@ -183,9 +221,9 @@ function formatNodeText(node: GraphViewNode, useColors: boolean, theme?: GraphTh
 	return `${glyph} ${label}${elapsed}`;
 }
 
-function formatLoopAnnotation(node: GraphViewNode, useColors: boolean, theme?: GraphTheme): string | undefined {
+function formatLoopAnnotation(node: GraphViewNode, useColors: boolean, theme?: GraphTheme, includeVerdict = true): string | undefined {
 	if (!node.loop) return undefined;
-	const verdict = node.loop.lastVerdict ? ` (${node.loop.lastVerdict})` : "";
+	const verdict = includeVerdict && node.loop.lastVerdict ? ` (${node.loop.lastVerdict})` : "";
 	return colorize(theme, useColors, "dim", `↺ ${node.loop.attempt}/${node.loop.maxAttempts}${verdict}`);
 }
 
@@ -206,10 +244,49 @@ function computeLayout(nodes: GraphViewNode[]): LayoutData {
 	const orderIndex = new Map(nodes.map((n, i) => [n.id, i]));
 	const outbound = new Map<string, string[]>(nodes.map(n => [n.id, []]));
 
+	const rawOutbound = new Map<string, string[]>(nodes.map(n => [n.id, []]));
+	const validInDegree = new Map<string, number>(nodes.map(n => [n.id, 0]));
+	for (const node of nodes) {
+		for (const src of node.inboundEdges) {
+			if (!byId.has(src)) continue;
+			rawOutbound.get(src)!.push(node.id);
+			validInDegree.set(node.id, (validInDegree.get(node.id) ?? 0) + 1);
+		}
+	}
+
 	const levelOf = new Map<string, number>();
 	const visiting = new Set<string>();
 	const cycleEdges: LayoutData["cycleEdges"] = [];
 	const cyclicParents = new Map<string, Set<string>>();
+
+	const recordCycleEdge = (source: string, destination: string) => {
+		const parents = cyclicParents.get(destination) ?? new Set();
+		if (!parents.has(source)) cycleEdges.push({ source, destination });
+		parents.add(source);
+		cyclicParents.set(destination, parents);
+	};
+
+	// Cut feedback back-edges in forward reachability order from roots first, so
+	// cycles through a loop keep forward loop order (e.g. build before review).
+	const forwardVisited = new Set<string>();
+	const forwardVisiting = new Set<string>();
+	function forwardVisit(id: string): void {
+		forwardVisited.add(id);
+		forwardVisiting.add(id);
+		for (const dst of rawOutbound.get(id) ?? []) {
+			if (forwardVisiting.has(dst)) {
+				recordCycleEdge(id, dst);
+				continue;
+			}
+			if (!forwardVisited.has(dst)) forwardVisit(dst);
+		}
+		forwardVisiting.delete(id);
+	}
+	for (const node of nodes) {
+		if ((validInDegree.get(node.id) ?? 0) === 0 && !forwardVisited.has(node.id)) {
+			forwardVisit(node.id);
+		}
+	}
 
 	function computeLevel(id: string): number {
 		const cached = levelOf.get(id);
@@ -219,11 +296,9 @@ function computeLayout(nodes: GraphViewNode[]): LayoutData {
 		let maxParent = -1;
 		for (const src of node.inboundEdges) {
 			if (!byId.has(src)) continue;
+			if (cyclicParents.get(id)?.has(src)) continue;
 			if (visiting.has(src)) {
-				const parents = cyclicParents.get(id) ?? new Set();
-				if (!parents.has(src)) cycleEdges.push({ source: src, destination: id });
-				parents.add(src);
-				cyclicParents.set(id, parents);
+				recordCycleEdge(src, id);
 				continue;
 			}
 			maxParent = Math.max(maxParent, computeLevel(src));
@@ -483,20 +558,33 @@ function renderHorizontal(
 		gapWidths.push(hasSkew ? 12 : hasStar || hasSkipTap ? 8 : 5);
 	}
 
-	// Leave room between annotations on the same row while keeping the node columns aligned.
+	const skipEdge = skipEdges[0];
+	const gapConnectorOnAnnotationRow = (l: number, r: number): string | undefined => {
+		const gWidth = gapWidths[l];
+		const comp = gapComponents[l].find(c => r >= c.minR && r < c.maxR);
+		const hasSkipTap = r === 0 && skipEdge !== undefined && (skipEdge.l1 === l || skipEdge.l2 - 1 === l);
+		if ((comp && (comp.kind === "star" || comp.kind === "down_skew" || comp.kind === "up_skew")) || hasSkipTap) {
+			return gWidth === 12 ? "   │        " : "   │    ";
+		}
+		return undefined;
+	};
+
+	// Keep loop annotations inside their own column whenever any annotation or vertical
+	// connector follows on that row, so annotations never overwrite gap trunks.
 	for (let r = 0; r < numRows; r++) {
-		let hasLaterAnnotation = false;
+		let hasRightContent = false;
 		for (let l = numCols - 1; l >= 0; l--) {
+			const hasGapConn = l < numCols - 1 && gapConnectorOnAnnotationRow(l, r) !== undefined;
+			if (hasGapConn) hasRightContent = true;
 			const node = levels[l][r];
 			const annotation = node && formatLoopAnnotation(node, useColors, theme);
 			if (!annotation) continue;
-			if (hasLaterAnnotation) colWidths[l] = Math.max(colWidths[l], visibleLength(annotation) + 1 - gapWidths[l]);
-			hasLaterAnnotation = true;
+			if (hasRightContent) colWidths[l] = Math.max(colWidths[l], visibleLength(annotation));
+			hasRightContent = true;
 		}
 	}
 
 	const lines: BodyLine[] = [];
-	const skipEdge = skipEdges[0];
 
 	for (let r = 0; r < numRows; r++) {
 		let line = "";
@@ -621,7 +709,12 @@ function renderHorizontal(
 
 				const loopText = node ? formatLoopAnnotation(node, useColors, theme) : undefined;
 				if (loopText) hasAnnotation = true;
-				annotationLine += padVisible(loopText ?? "", colWidths[l] + gWidth);
+				const gapConn = gapConnectorOnAnnotationRow(l, r);
+				if (gapConn) {
+					annotationLine += `${padVisible(loopText ?? "", colWidths[l])}${gapConn}`;
+				} else {
+					annotationLine += padVisible(loopText ?? "", colWidths[l] + gWidth);
+				}
 			} else {
 				if (node) line += nodeText;
 				const loopText = node ? formatLoopAnnotation(node, useColors, theme) : undefined;
@@ -645,15 +738,12 @@ function renderHorizontal(
 				spacer += " ".repeat(colWidths[l]);
 				const comp = gapComponents[l].find(c => r >= c.minR && r + 1 <= c.maxR);
 				const gWidth = gapWidths[l];
-				if (comp && comp.kind === "down_skew" && comp.minR === r) {
-					const diag = comp.edges.find(e => e.sr === r && e.dr === r + 1)!;
+				if (comp && (comp.kind === "down_skew" || comp.kind === "up_skew") && comp.minR === r) {
+					const diag = comp.kind === "down_skew"
+						? comp.edges.find(e => e.sr === r && e.dr === r + 1)!
+						: comp.edges.find(e => e.sr === r + 1 && e.dr === r)!;
 					const bar = diag.state === "dead" ? colorize(theme, useColors, "error", "└─✗─┐")
 						: colorize(theme, useColors, diag.state === "fired" ? "success" : "dim", diag.state === "fired" || !useColors ? "└───┐" : "└╌╌╌┐");
-					spacer += `   ${bar}    `;
-				} else if (comp && comp.kind === "up_skew" && comp.minR === r) {
-					const diag = comp.edges.find(e => e.sr === r + 1 && e.dr === r)!;
-					const bar = diag.state === "dead" ? colorize(theme, useColors, "error", "┌─✗─┘")
-						: colorize(theme, useColors, diag.state === "fired" ? "success" : "dim", diag.state === "fired" || !useColors ? "┌───┘" : "┌╌╌╌┘");
 					spacer += `   ${bar}    `;
 				} else if (comp && comp.kind === "star") {
 					spacer += gWidth === 12 ? "   │        " : "   │    ";
@@ -698,10 +788,39 @@ function edgeStateMark(state: GraphEdgeState | undefined): { mark: string; color
 	return { mark: "…", color: "dim" };
 }
 
+function formatVerticalNode(node: GraphViewNode, maxBudget: number, useColors: boolean, theme?: GraphTheme): string {
+	const raw = formatNodeText(node, useColors, theme);
+	const fullLoop = formatLoopAnnotation(node, useColors, theme, true);
+	if (fullLoop) {
+		const withFull = `${raw} ${fullLoop}`;
+		if (visibleLength(withFull) <= maxBudget) return withFull;
+		const compactLoop = formatLoopAnnotation(node, useColors, theme, false)!;
+		const withCompact = `${raw} ${compactLoop}`;
+		if (visibleLength(withCompact) <= maxBudget) return withCompact;
+		const glyph = nodeGlyph(node, useColors, theme);
+		const label = node.label ?? node.id;
+		const elapsed = node.state === "running" && node.elapsedMs !== undefined ? ` ${formatDuration(node.elapsedMs)}` : "";
+		const prefixLen = visibleLength(glyph) + 1;
+		const loopLen = visibleLength(compactLoop);
+		const availLabel = maxBudget - prefixLen - 1 - loopLen;
+		if (availLabel >= 4) {
+			return `${glyph} ${truncatePlain(`${label}${elapsed}`, availLabel)} ${compactLoop}`;
+		}
+		return truncateVisible(withCompact, maxBudget);
+	}
+	if (visibleLength(raw) <= maxBudget) return raw;
+	const glyph = nodeGlyph(node, useColors, theme);
+	const label = node.label ?? node.id;
+	const elapsed = node.state === "running" && node.elapsedMs !== undefined ? ` ${formatDuration(node.elapsedMs)}` : "";
+	const prefixLen = visibleLength(glyph) + 1;
+	if (prefixLen >= maxBudget) return truncateVisible(raw, maxBudget);
+	const avail = maxBudget - prefixLen;
+	return `${glyph} ${truncatePlain(`${label}${elapsed}`, avail)}`;
+}
+
 /**
- * Render the vertical fallback: one level per row, parallel nodes side by side, labels truncated.
- * Emits explicit edge annotations whenever connectivity between levels is not a simple full join/chain,
- * or in live mode when a level has multiple branches so edge states remain visible.
+ * Render the vertical fallback: one or more wrapped rows per level, parallel nodes side by side,
+ * per-node loop badges attached to their own node, and explicit edge annotations.
  */
 function renderVertical(
 	layout: LayoutData,
@@ -722,27 +841,40 @@ function renderVertical(
 		const gap = "  ";
 		const count = col.length;
 		const totalGap = gap.length * Math.max(0, count - 1);
-		const perNodeBudget = Math.max(4, Math.floor((safeWidth - totalGap) / Math.max(1, count)));
+		const perNodeBudget = Math.floor((safeWidth - totalGap) / Math.max(1, count));
+		const fullNodes = col.map(node => formatVerticalNode(node, safeWidth, useColors, theme));
+		const fullRowWidth = fullNodes.reduce((sum, text) => sum + visibleLength(text), 0) + totalGap;
 
-		const formattedNodes = col.map(node => {
-			const raw = formatNodeText(node, useColors, theme);
-			if (visibleLength(raw) <= perNodeBudget) return raw;
-			const glyph = nodeGlyph(node, useColors, theme);
-			const label = node.label ?? node.id;
-			const elapsed = node.state === "running" && node.elapsedMs !== undefined ? ` ${formatDuration(node.elapsedMs)}` : "";
-			const prefixLen = visibleLength(glyph) + 1;
-			const avail = Math.max(1, perNodeBudget - prefixLen);
-			return `${glyph} ${truncatePlain(`${label}${elapsed}`, avail)}`;
-		});
-
-		const row = truncateVisible(formattedNodes.join(gap), safeWidth);
-		lines.push({ text: row, nodeIds: col.map(n => n.id) });
-
-		const loopAnnotations = col
-			.map(n => formatLoopAnnotation(n, useColors, theme))
-			.filter((a): a is string => Boolean(a));
-		if (loopAnnotations.length > 0) {
-			lines.push({ text: truncateVisible(loopAnnotations.join(gap), safeWidth), nodeIds: [] });
+		if (fullRowWidth <= safeWidth) {
+			lines.push({ text: fullNodes.join(gap), nodeIds: col.map(n => n.id) });
+		} else if (perNodeBudget >= 11) {
+			const compactNodes = col.map(node => formatVerticalNode(node, perNodeBudget, useColors, theme));
+			lines.push({ text: truncateVisible(compactNodes.join(gap), safeWidth), nodeIds: col.map(n => n.id) });
+		} else {
+			let currentItems: Array<{ id: string; text: string; width: number }> = [];
+			let currentWidth = 0;
+			for (let i = 0; i < col.length; i++) {
+				const text = fullNodes[i];
+				const itemWidth = visibleLength(text);
+				const added = currentItems.length === 0 ? itemWidth : gap.length + itemWidth;
+				if (currentItems.length > 0 && currentWidth + added > safeWidth) {
+					lines.push({
+						text: currentItems.map(item => item.text).join(gap),
+						nodeIds: currentItems.map(item => item.id),
+					});
+					currentItems = [{ id: col[i].id, text, width: itemWidth }];
+					currentWidth = itemWidth;
+				} else {
+					currentItems.push({ id: col[i].id, text, width: itemWidth });
+					currentWidth += added;
+				}
+			}
+			if (currentItems.length > 0) {
+				lines.push({
+					text: currentItems.map(item => item.text).join(gap),
+					nodeIds: currentItems.map(item => item.id),
+				});
+			}
 		}
 
 		if (l < layout.levels.length - 1) {
@@ -839,22 +971,32 @@ function renderFooter(model: GraphViewModel, width: number, useColors: boolean, 
 	return truncateVisible(text, width);
 }
 
-function applyHeightCap(
+export interface RenderedGraphLines {
+	output: string;
+	keptBody: BodyLine[];
+	hiddenNodes: number;
+}
+
+function applyHeightCapDetailed(
 	header: string,
 	body: BodyLine[],
 	footer: string | undefined,
 	totalNodes: number,
 	maxHeight: number,
 	width: number,
-): string[] {
+): RenderedGraphLines {
 	const cap = Math.max(1, Math.floor(maxHeight));
-	if (cap === 1) return [header];
-	if (footer && cap === 2) return [header, footer];
+	if (cap === 1) return { output: header, keptBody: [], hiddenNodes: totalNodes };
+	if (footer && cap === 2) return { output: `${header}\n${footer}`, keptBody: [], hiddenNodes: totalNodes };
 
 	const overhead = footer ? 2 : 1;
 	const bodyBudget = cap - overhead;
 	if (body.length <= bodyBudget) {
-		return [header, ...body.map(b => b.text), ...(footer ? [footer] : [])];
+		return {
+			output: [header, ...body.map(b => b.text), ...(footer ? [footer] : [])].join("\n"),
+			keptBody: body,
+			hiddenNodes: 0,
+		};
 	}
 
 	const keep = Math.max(0, bodyBudget - 1);
@@ -865,25 +1007,30 @@ function applyHeightCap(
 	}
 	const hiddenNodes = Math.max(0, totalNodes - visibleNodes.size);
 	if (hiddenNodes === 0) {
-		return [header, ...body.slice(0, bodyBudget).map(b => b.text), ...(footer ? [footer] : [])];
+		const trimmedBody = body.slice(0, bodyBudget);
+		return {
+			output: [header, ...trimmedBody.map(b => b.text), ...(footer ? [footer] : [])].join("\n"),
+			keptBody: trimmedBody,
+			hiddenNodes: 0,
+		};
 	}
 
-	return [
-		header,
-		...keptBody.map(b => b.text),
-		truncateVisible(`+${hiddenNodes} more`, width),
-		...(footer ? [footer] : []),
-	];
+	return {
+		output: [
+			header,
+			...keptBody.map(b => b.text),
+			truncateVisible(`+${hiddenNodes} more`, width),
+			...(footer ? [footer] : []),
+		].join("\n"),
+		keptBody,
+		hiddenNodes,
+	};
 }
 
 /**
- * Pure deterministic graph renderer.
- *
- * Lays nodes out left-to-right by longest path from roots with barycenter row ordering.
- * Falls back to a vertical one-level-per-row layout when horizontal lanes exceed `width`
- * or edges cannot be drawn unambiguously, and caps output height with `+N more` hidden nodes.
+ * Render the graph and return both the final text and kept body lines with `nodeIds` metadata.
  */
-export function renderGraph(model: GraphViewModel, width: number, theme?: GraphTheme): string {
+export function renderGraphWithLines(model: GraphViewModel, width: number, theme?: GraphTheme): RenderedGraphLines {
 	const safeWidth = Math.max(4, Math.floor(width));
 	const isLive = model.mode !== "plan";
 	const useColors = isLive && theme !== undefined;
@@ -893,7 +1040,7 @@ export function renderGraph(model: GraphViewModel, width: number, theme?: GraphT
 	const footer = renderFooter(model, safeWidth, useColors, theme);
 
 	if (model.nodes.length === 0) {
-		return applyHeightCap(header, [{ text: "(no nodes)", nodeIds: [] }], footer, 0, maxHeight, safeWidth).join("\n");
+		return applyHeightCapDetailed(header, [{ text: "(no nodes)", nodeIds: [] }], footer, 0, maxHeight, safeWidth);
 	}
 
 	const layout = computeLayout(model.nodes);
@@ -901,5 +1048,16 @@ export function renderGraph(model: GraphViewModel, width: number, theme?: GraphT
 	body.unshift(...layout.cycleEdges.map(({ source, destination }) => ({
 		text: truncateVisible(`cycle edge: ${source}→${destination}`, safeWidth), nodeIds: [],
 	})));
-	return applyHeightCap(header, body, footer, model.nodes.length, maxHeight, safeWidth).join("\n");
+	return applyHeightCapDetailed(header, body, footer, model.nodes.length, maxHeight, safeWidth);
+}
+
+/**
+ * Pure deterministic graph renderer.
+ *
+ * Lays nodes out left-to-right by longest path from roots with barycenter row ordering.
+ * Falls back to a vertical wrapped layout when horizontal lanes exceed `width`
+ * or edges cannot be drawn unambiguously, and caps output height with `+N more` hidden nodes.
+ */
+export function renderGraph(model: GraphViewModel, width: number, theme?: GraphTheme): string {
+	return renderGraphWithLines(model, width, theme).output;
 }

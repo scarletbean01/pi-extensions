@@ -506,7 +506,7 @@ Calling `bootstrap_generate` with `dry_run: true` prints the resolved limits, cl
   max_total_attempts: 17 (built-in)
 plan · graph · 7 nodes
 ◌ scout-a ──▶ ◌ build-a ──▶ ◌ review-a ──┬──▶ ◌ merge
-              ↺ 1/4         ↺ 1/4
+              ↺ 1/4         ↺ 1/4        │
 ◌ scout-b ──▶ ◌ build-b ──▶ ◌ review-b ──┘
               ↺ 1/3         ↺ 1/3
 ```
@@ -593,7 +593,7 @@ In an interactive dispatcher session, a successful non-dry `bootstrap_generate` 
 
 - Nodes: `◌` pending or waiting, `●` running (with `MM:SS`), `✓` succeeded, `◐` partial, `✗` failed, `⊘` blocked, `↷` skipped, `⊗` cancelled, `!` needs attention, `⏸` parked.
 - Live edges: solid `──▶` fired, dashed `╌╌▶` pending, cut `─✗▶` dead.
-- Loops: `↺ attempt/maxAttempts` (and last verdict if known). Narrow terminals switch to a vertical level-by-level layout, and tall graphs trim with `+N more`.
+- Loops: `↺ attempt/maxAttempts` on loop-body nodes, with the latest verdict shown only on the decision node. Narrow terminals switch to a vertical level-by-level layout (wrapping wide levels across rows without dropping nodes), and tall graphs trim with `+N more`.
 
 Example live frame (a diamond where `right` failed and blocked `merge`):
 
@@ -609,8 +609,8 @@ And a live loop in progress (from the two-node chain loop example above, while `
 
 ```text
 ● run build-and-review-the-parser-fix-f35b0913-ecdb-47ac-aa54-29c14e7a2052 · chain · 2 nodes · inco…
-⏸ build               ──▶ ● review 00:15
-↺ 2/4 (changes_requested) ↺ 2/4 (changes_requested)
+⏸ build ──▶ ● review 00:15
+↺ 2/4       ↺ 2/4 (changes_requested)
 2 pending · 0 errors · bootstrap_status
 ```
 
