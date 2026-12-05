@@ -1,7 +1,7 @@
 /** Shared pure admission, release-verification, and record-reading helpers for agent workers and deterministic command nodes. */
 import { existsSync, lstatSync } from "node:fs";
 import { join } from "node:path";
-import { humanWaitStartedAt, type ProgressSnapshot } from "./cancellation.ts";
+import { HEARTBEAT_STALE_MS, humanWaitStartedAt, type ProgressSnapshot } from "./cancellation.ts";
 import { hostBackendOf, type HostBackendName, type HostNodeRef } from "./host-backend.ts";
 import { handoffClaimPath, handoffSourceScope, latestReviewAttempt, reviewDeliveryClaimed } from "./handoff.ts";
 import { requiredChecksOf, upstreamRequiredChecks, verifyEvidence } from "./evidence.ts";
@@ -18,7 +18,6 @@ import {
 	parseCompletion, parseDisposition, parseManifest, parseWorkerReady, pathEntryExists, processAlive, readJson, readRegularJsonNoSymlink, readyPath, resultPath,
 	type CompletionExpectation, type Disposition, type WorkerCompletion, type WorkerConfig,
 } from "./session-store.ts";
-import { HEARTBEAT_STALE_MS } from "./cancellation.ts";
 
 /** What a worker's own result file must say about itself. */
 export function ownExpectation(config: WorkerConfig): CompletionExpectation {

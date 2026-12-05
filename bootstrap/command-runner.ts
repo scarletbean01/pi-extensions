@@ -18,20 +18,20 @@ import {
 } from "./contracts.ts";
 import { requiredChecksOf } from "./evidence.ts";
 import { evaluateDecisionApprovalRiskLane, captureLaneSnapshot, laneBeforePath, prepareLaneSnapshot, writePreparedLaneSnapshot } from "./lanes.ts";
-import { createHost, defaultHostExec, type HostExecutor } from "./host.ts";
+import { createHost, type HostExecutor } from "./host.ts";
 import {
 	claimHandoff, claimJoinHandoff, evaluateHandoff, evaluateJoinHandoff, findPendingReleaseOffer, handoffClaimPath, handoffNotification,
 	handoffOfferPath, handoffSourceScope, inputDigest, isLegacyClaim, latestReviewAttempt, offerHandoff,
-	parseHandoffClaim, parseHandoffOffer, parseJoinHandoffClaim, recordHandoffRejection, recordHandoffTransportOutcome, reviewDeliveryClaimed,
+	parseHandoffClaim, parseHandoffOffer, parseJoinHandoffClaim, recordHandoffRejection, reviewDeliveryClaimed, tryRecordHandoffTransportOutcome,
 	sendViaUnixComs, type HandoffOffer,
 } from "./handoff.ts";
 import { resolveComsDeliveryWithFallback, tryPaneWake } from "./pane-wake.ts";
 import {
 	activeKey, admission, admissionForEdge, deliverySettled, evaluateJoinAdmission, evaluateSinglePredecessorStatus, executionOf,
 	findStalledOwnershipHolders, graphAncestors, graphPredecessors, handoffOwnershipWait, hasHumanWait,
-	hasUnclaimedPredecessorFailure, isCorruptDbError, isManagedWorker, isOfferResultFailure, isTransientDbError,
+	isCorruptDbError, isManagedWorker, isOfferResultFailure, isTransientDbError,
 	latestUpstreamProgress, ownExpectation, ownershipExpectation, ownLoop, predecessorExpectation, predecessorKey,
-	predecessorNode, predecessorRecord, processState, progressTimestamp, readUpstreamProgress, requireManagedTaskInput,
+	predecessorNode, processState, progressTimestamp, readUpstreamProgress, requireManagedTaskInput,
 	resolveReadyHostMetadata, sourceExpectation, sourceKey, sourceNode, sourceRecord, upstreamHumanWait, verifyFactoryReleaseAuthority,
 	verifyStandaloneTaskInput, workingChainPredecessor, humanWait,
 } from "./node-admission.ts";
@@ -79,6 +79,8 @@ export interface CommandDriverOptions {
 	processGroupAlive?: (pgid: number, leaderStartTime?: string) => boolean;
 	writeProcessGroup?: (path: string, text: string, durable: boolean) => boolean;
 	beforeOutcomeClaim?: () => void;
+	/** Lets tests drive cancellation and predecessor polls independently of wall-clock timing. */
+	scheduleIdlePoll?: (kind: "cancel" | "predecessor", tick: () => void, intervalMs: number) => ReturnType<typeof setInterval>;
 	/** Test-only barrier awaited inside the pre-release loop before checking `release.json`. */
 	holdRelease?: Promise<void>;
 }
@@ -528,6 +530,8 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 	};
 
 	const pollIntervalMs = options.pollMs ?? 50;
+	const scheduleIdlePoll: NonNullable<CommandDriverOptions["scheduleIdlePoll"]> =
+		options.scheduleIdlePoll ?? ((_kind, tick, intervalMs) => setInterval(tick, intervalMs));
 	const killPg = options.killProcessGroup ?? killProcessGroup;
 	const pgAlive = options.processGroupAlive ?? processGroupAlive;
 	const writePg = options.writeProcessGroup ?? publishExclusive;
@@ -1259,6 +1263,7 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 		try {
 			if (existsSync(join(config.session_dir, "upstream-index.json"))) {
 				await upsertUpstreamIndex(config.session_dir, config.task_id, {
+					kind: "command",
 					node_id: config.node_id,
 					persona_name: config.persona_name,
 					attempt_id: config.attempt_id ?? config.instance_id,
@@ -1368,12 +1373,6 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 				const sourceScope = handoffSourceScope(config, config.instance_id);
 				for (const { instance: dest, attempt: destinationAttempt } of routes) {
 					let offer: HandoffOffer | undefined;
-					const safeRecordFailedOutcome = (reason: string) => {
-						if (!offer) return;
-						try {
-							offer = recordHandoffTransportOutcome(config, offer, { transport: "failed", reason }, sourceScope);
-						} catch { /* best-effort; caller still receives offer.handoff_id and failure details */ }
-					};
 					try {
 						const ready = parseWorkerReady(readJson<unknown>(readyPath(config.session_dir, dest)));
 						if (ready.task_id !== config.task_id || ready.token !== config.token || ready.instance_id !== dest) {
@@ -1416,7 +1415,7 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 						}
 					} catch (edgeError) {
 						const reason = errorMessage(edgeError);
-						safeRecordFailedOutcome(reason);
+						offer = tryRecordHandoffTransportOutcome(config, offer, { transport: "failed", reason }, sourceScope);
 						const handoffId = offer?.handoff_id;
 						edgeDeliveries[dest] = {
 							state: "failed",
@@ -1775,7 +1774,7 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 		const predecessors = config.topology === "graph" ? graphPredecessors(config) : undefined;
 		const upstreamInstances = predecessors ? graphAncestors(predecessors, inboundSources) : (awaitedLoop?.members ?? inboundSources);
 		const sourcePaths = new Map(inboundSources.map(src => [src, predecessors ? graphAncestors(predecessors, [src]) : upstreamInstances]));
-		predecessorTimer = setInterval(() => {
+		predecessorTimer = scheduleIdlePoll("predecessor", () => {
 			if (completed || started || holdForAttention) return;
 			const ownDisposition = dispositionPath(config.session_dir, activeKey(config));
 			if (existsSync(ownDisposition)) {
@@ -2053,14 +2052,14 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 						if (existingOwn.state === "admitted") ownershipAdmitted = true;
 					} catch { /* retain unusable ownership record */ }
 				}
+				// Without settled delivery a restarted command runner cannot re-park for revisions.
+				// Exit so a rejected review surfaces the dead feedback edge instead of waiting indefinitely.
 				if (finalized || !delivered) {
 					if (finalized && ownershipAdmitted) persistOwnership("released");
 					heartbeat();
 					settleNow();
 					return;
 				}
-				// Re-park inside an open review loop: keep Coms listener, heartbeat, and cancellation/finalization watcher active.
-				started = false;
 				heartbeat();
 			}
 			if (!completed) {
@@ -2091,7 +2090,7 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 				const existingDisp = dispositionPath(config.session_dir, activeKey(config));
 				if (existsSync(existingDisp) || (config.review_plan && existsSync(errorFile()))) {
 					settleReviewDisposition(config, existingDisp);
-					releaseOwnershipForDisposition(existingDisp);
+					// Like the agent worker, leave the saved disposition and ownership untouched on restart.
 					completed = true;
 					holdForAttention = true;
 					settleNow();
@@ -2134,7 +2133,7 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 
 			heartbeatTimer = setInterval(() => heartbeat(), 1000);
 			heartbeatTimer.unref?.();
-			cancelTimer = setInterval(() => {
+			cancelTimer = scheduleIdlePoll("cancel", () => {
 				if (completed) {
 					const loop = ownLoop(config);
 					if (!loop || !delivered || holdForAttention) return;

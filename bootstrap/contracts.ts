@@ -103,6 +103,7 @@ export interface TaskInputRecord {
 }
 
 export interface UpstreamIndexEntry {
+	kind?: NodeKind;
 	node_id: string;
 	persona_name: string;
 	attempt_id: string;
@@ -910,7 +911,8 @@ export function formatPeerDataSection(params: {
 			const outputsStr = out ? ` outputs=${out.text}${out.truncated ? "…[Truncated]" : ""}` : "";
 			const artStr = art ? ` artifacts=[${art.text}${art.truncated ? "…[Truncated]" : ""}]` : "";
 			const verStr = ver ? ` checks=[${ver.text}${ver.truncated ? "…[Truncated]" : ""}]` : "";
-			const line = `- ${e.node_id} (persona ${e.persona_name}, attempt ${e.attempt_id}): ${e.status} — ${summary.text}${summary.truncated ? "…[Truncated]" : ""}${outputsStr}${artStr}${verStr}`;
+			const producer = e.kind === "command" ? `command ${e.node_id}` : `persona ${e.persona_name}`;
+			const line = `- ${e.node_id} (${producer}, attempt ${e.attempt_id}): ${e.status} — ${summary.text}${summary.truncated ? "…[Truncated]" : ""}${outputsStr}${artStr}${verStr}`;
 			return { line, truncated: summary.truncated || !!out?.truncated || !!art?.truncated || !!ver?.truncated };
 		});
 		const lines = ["Upstream results index:", ...bounded.lines];

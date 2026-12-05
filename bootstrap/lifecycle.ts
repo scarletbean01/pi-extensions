@@ -417,6 +417,9 @@ export function normalizeAgents(topology: "chain" | "team" | "graph", requested:
 	if (topology === "graph" && requested.some(agent => agent.name !== undefined && agent.kind !== "command")) {
 		throw new Error("Graph topology requires the node form (persona with optional node_id), not the legacy name form");
 	}
+	if (topology !== "graph" && requested.some(agent => agent.kind === "command") && requested.some(agent => agent.kind !== "command" && agent.name !== undefined)) {
+		throw new Error(`${topology} topology cannot mix legacy name assignments with command nodes; use persona and node_id for agent nodes`);
+	}
 	if (topology !== "graph" && requested.some(agent => agent.depends_on !== undefined)) {
 		throw new Error(`depends_on is only supported for topology "graph"`);
 	}
@@ -1298,7 +1301,7 @@ export class BootstrapService {
 				return { node, def, extensions, resolvedModel: resolveModel(def, model, aliases), isolation };
 			} catch (error) { throw new Error(`Node ${node.node_id}: ${errorMessage(error)}`); }
 		});
-		const coms = this.comsExtension(cwd, request.coms_extension);
+		const coms = hasAgentNode || artifactValidation === "publication" ? this.comsExtension(cwd, request.coms_extension) : "";
 		const worker = realpathSync(join(this.options.extensionDir, "bootstrap", "worker.ts"));
 		accessSync(worker, constants.R_OK);
 		const hasCommandNode = nodes.some(node => node.kind === "command");
@@ -1336,7 +1339,8 @@ export class BootstrapService {
 	 * all its persona names and sets no thinking levels keeps the exact fingerprint the
 	 * previous release wrote, so old request IDs still find their runs after an upgrade.
 	 */
-	private fingerprint(request: GenerateRequest, cwd: string, nodes: PlannedNode[], readyTimeout: number, thinking: (string | null)[], model?: { provider: string; id: string }, withOutcomes = true, collaborationMode?: ResolvedCollaborationMode, failurePolicy?: FailurePolicy, withTeamPolicies = true, allowedSkills?: Array<string[] | null>, decisionPlan?: DecisionPlan, lanes?: LaneConfig, learnedConstraints?: LearnedConstraintsSnapshot, isolation?: Array<IsolationPolicy | null>): string {
+	private fingerprint(request: GenerateRequest, cwd: string, nodes: PlannedNode[], readyTimeout: number, thinking: (string | null)[], model?: { provider: string; id: string }, withOutcomes = true, collaborationMode?: ResolvedCollaborationMode, failurePolicy?: FailurePolicy, withTeamPolicies = true, allowedSkills?: Array<string[] | null>, decisionPlan?: DecisionPlan, lanes?: LaneConfig, learnedConstraints?: LearnedConstraintsSnapshot, isolation?: Array<IsolationPolicy | null>, legacyCommandModel = false): string {
+		if (!legacyCommandModel && nodes.every(node => node.kind === "command")) model = undefined;
 		const hasOwnershipPaths = nodes.some(node => node.read_paths !== undefined || node.write_paths !== undefined);
 		const hasBriefOrContract = request.goal !== undefined || request.acceptance_criteria !== undefined || request.constraints !== undefined
 			|| learnedConstraints !== undefined
@@ -1866,8 +1870,8 @@ export class BootstrapService {
 	}
 
 	private preparedFingerprint(request: GenerateRequest, model: { provider: string; id: string } | undefined,
-		{ cwd, nodes, readyTimeout, thinking, collaborationMode, failurePolicy, allowedSkills, decisionPlan, lanes, learnedConstraints, isolation }: ReturnType<BootstrapService["prepare"]>): string {
-		return this.fingerprint(request, cwd, nodes, readyTimeout, thinking, model, true, collaborationMode, failurePolicy, true, allowedSkills, decisionPlan, lanes, learnedConstraints, isolation);
+		{ cwd, nodes, readyTimeout, thinking, collaborationMode, failurePolicy, allowedSkills, decisionPlan, lanes, learnedConstraints, isolation }: ReturnType<BootstrapService["prepare"]>, legacyCommandModel = false): string {
+		return this.fingerprint(request, cwd, nodes, readyTimeout, thinking, model, true, collaborationMode, failurePolicy, true, allowedSkills, decisionPlan, lanes, learnedConstraints, isolation, legacyCommandModel);
 	}
 
 	/** Validate a retained factory definition against live prerequisites and ceilings without re-resolving aliases, personas, or defaults. */
@@ -2263,6 +2267,9 @@ export class BootstrapService {
 		}
 		const isGraph = request.topology === "graph";
 		const hasIsolationOverride = prepared.isolation !== undefined;
+		// Old pure-command reservations hashed the dispatcher model. Match them only with the original model.
+		const legacyCommandFingerprint = model && request.request_id && nodes.every(node => node.kind === "command")
+			? this.preparedFingerprint(request, model, prepared, true) : undefined;
 		// A reservation predating canonical fingerprints has neither a thinking level nor allowed skills.
 		const legacyFingerprint = !hasIsolationOverride && cleanup === "manual" && cleanupSettleMs === DEFAULT_CLEANUP_SETTLE_MS && !reviewPlan && !isGraph && allowedSkills === undefined && thinking.every(level => level === null) ? this.oldestFingerprint(request, cwd, nodes, model) : undefined;
 		// Pre-09 node-form runs lacked collaboration_mode/failure_policy (and pre-04 runs also lacked dependency_policy).
@@ -2278,6 +2285,7 @@ export class BootstrapService {
 		const samePlan = (existing: { fingerprint: string; task_id: string; plan_id?: string }) =>
 			(expectedStaged === undefined || existing.plan_id === undefined || existing.plan_id === expectedStaged.plan_id)
 			&& (existing.fingerprint === fingerprint || existing.fingerprint === legacyFingerprint
+				|| (legacyCommandFingerprint !== undefined && existing.fingerprint === legacyCommandFingerprint)
 				|| (pre09Fingerprint !== undefined && existing.fingerprint === pre09Fingerprint && launchedBeforeTeamPolicies(existing.task_id))
 				|| (pre04Fingerprint !== undefined && existing.fingerprint === pre04Fingerprint && launchedBeforePolicies(existing.task_id)));
 		return this.executePreparedLaunch({
@@ -4619,6 +4627,7 @@ export class BootstrapService {
 				...(observed?.execution_reason && observed.execution !== savedState ? { execution_reason: observed.execution_reason } : {}),
 				...(observed?.execution_causes.length ? { causes: observed.execution_causes } : {}),
 				...(undeliveredEdges.length ? { undelivered_edges: undeliveredEdges } : {}),
+				...(observedAgent?.command_evidence ? { command_evidence: observedAgent.command_evidence } : {}),
 				...(observedAgent?.risk_lane ? { risk_lane: observedAgent.risk_lane } : {}),
 			};
 		});

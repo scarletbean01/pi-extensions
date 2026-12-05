@@ -1088,6 +1088,16 @@ test("planned nodes carry inbound edges for chains and none for teams without ch
 	const reservationFp = (requestId: string) =>
 		readJson<{ fingerprint: string }>(join(service.store.indexRoot, `request-${createHash("sha256").update(requestId).digest("hex")}.json`)).fingerprint;
 
+	const mixed = service.plan({
+		topology: "graph", task: "Compat mixed", project_cwd: cwd, coms_extension: coms,
+		agents: [
+			{ node_id: "plan", persona: "first", sub_task: "Plan it" },
+			{ kind: "command", node_id: "check", command: "/bin/true", depends_on: ["plan"] },
+		],
+	}, { provider: "session", id: "model" });
+	// Captured on ticket 06 base (272c0d4), including the dispatcher model.
+	assert.equal(mixed.fingerprint, "0ef064fd0496c5decb25a838a4507e50e5b164d5a4b974da73f78f697b2913bd");
+
 	const chainReq: GenerateRequest = {
 		topology: "chain", task: "Compat chain", project_cwd: cwd, coms_extension: coms, ready_timeout_ms: 100, request_id: "compat-chain",
 		agents: [
@@ -1242,6 +1252,28 @@ test("planned nodes carry inbound edges for chains and none for teams without ch
 		agents: [{ name: "first", sub_task: "a" }, { name: "second", sub_task: "b" }],
 	});
 	assert.equal(reservationFp("legacy-team"), "006429304fc0f19bb8b1ee9ca547d339e09b4ceb9edbc1aa7183b9cd52d470c8");
+
+	await t.test("a pure-command request_id reserved before model-independent fingerprints still replays", async () => {
+		const request: GenerateRequest = {
+			topology: "graph", task: "Compat command replay", project_cwd: cwd, coms_extension: coms, request_id: "old-command",
+			agents: [{ kind: "command", node_id: "check", command: "/bin/true" }],
+		};
+		const originalModel = { provider: "session", id: "model" };
+		const run = await service.generate(request, originalModel);
+		assert.equal(run.status, "applied", run.error);
+		// Captured on 272c0d4, when pure-command reservations still hashed the dispatcher model.
+		const oldFingerprint = "9fb1e6d461f1d03d5795c8c67d39a3881d3353f61e3aed2862016df2287c79d7";
+		assert.notEqual(reservationFp("old-command"), oldFingerprint);
+		assert.equal((await service.generate(request, { provider: "other", id: "model" })).task_id, run.task_id);
+		const file = join(service.store.indexRoot, `request-${createHash("sha256").update("old-command").digest("hex")}.json`);
+		atomicJson(file, { ...readJson<Record<string, unknown>>(file), fingerprint: oldFingerprint });
+		const tabCreations = seq;
+		assert.equal((await service.generate(request, originalModel)).task_id, run.task_id);
+		await assert.rejects(service.generate(request, { provider: "other", id: "model" }), /different bootstrap plan/);
+		await assert.rejects(service.generate({ ...request, agents: [{ ...request.agents[0], args: ["different"] }] }, originalModel), /different bootstrap plan/);
+		assert.equal(seq, tabCreations, "replay must not launch another Host terminal");
+		assert.equal(reservationFp("old-command"), oldFingerprint, "replay must not rewrite the reservation");
+	});
 });
 
 function decisionChain(f: ReturnType<typeof fixture>): GenerateRequest {

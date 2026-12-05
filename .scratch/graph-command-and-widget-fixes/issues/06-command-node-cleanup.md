@@ -25,3 +25,10 @@ Spec: `../spec.md`. Findings: `../findings/cmd-findings.md` P2-1, P2-2, P3-1. Re
 - [ ] The live `hc` command-node test passes where `hc` is present and skips cleanly otherwise.
 - [ ] `bootstrap/README.md` and `bootstrap/HOST.md` contain no claim contradicted by this change.
 - [ ] Follow-ups from ticket 03 review: bounded waits in the part-3 restart tests; tests for the `retry_delivery` and `executePaneWake` command-destination guards and the own-disposition check each on its own; decide the two remaining restart parity differences (undelivered-result exit vs stay up; ownership release on restart); remove unused imports and the near-duplicate record-outcome helper; split the two bundled subtests.
+
+## Builder verification note
+
+- The tracked eight-tool serialization in `bootstrap/tools.test.ts` measures 24,582 characters on base `272c0d4` and 24,680 after the changes (+98 of the allowed +300). The dispatcher parameter-schema digest did not change.
+- The stored mixed agent/command fingerprint on base and head is `0ef064fd0496c5decb25a838a4507e50e5b164d5a4b974da73f78f697b2913bd`. Existing agent-only fingerprint fixtures still pass.
+- Focused tests: 696 passed, 2 opt-in live tests skipped; runtime: 60 passed. The full deterministic batch had 1,800 passes and only the four known baseline failures (`hc-live-isolation` ×3 in the hc caller cgroup, `lanes.test.ts:1832`). The new live command smoke test passed from a separate user service (outside the hc caller cgroup) and skipped cleanly when `hc` was removed from `PATH`.
+- Each of the four guard tests failed when only its corresponding guard was disabled, with the other production guards intact.

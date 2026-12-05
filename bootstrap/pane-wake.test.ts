@@ -11,7 +11,7 @@ import { buildTaskInputRecord, taskInputPath } from "./contracts.ts";
 import { claimHandoff, claimJoinHandoff, handoffClaimPath, handoffOfferPath, offerHandoff } from "./handoff.ts";
 import { createHost } from "./host.ts";
 import { tryPaneWake } from "./pane-wake.ts";
-import { atomicJson, completionRecord, processStartTime, readyPath, resultPath, type WorkerConfig } from "./session-store.ts";
+import { atomicJson, COMMAND_VERSION, completionRecord, processStartTime, readyPath, resultPath, type WorkerConfig } from "./session-store.ts";
 import { makeFakeHcExec } from "./test-support/fake-hc.ts";
 
 function installFakeHerdr(t: test.TestContext, options: {
@@ -159,6 +159,17 @@ test("tryPaneWake sends the exact single-line wake-up when all preconditions hol
 			["pane", "send-keys", "pane-42", "Enter"],
 		]);
 	}
+});
+
+test("the Host pane-wake path never injects input into a command destination", async t => {
+	const fake = installFakeHerdr(t);
+	const { sessionDir, destCfg, offer } = setupChainFixture(fake.root, { paneId: "pane-42" });
+	atomicJson(join(sessionDir, `${destCfg.instance_id}.config.json`), {
+		...destCfg, version: COMMAND_VERSION, kind: "command", command: "/bin/true", args: [], working_directory: fake.root,
+	});
+	const result = await tryPaneWake({ sessionDir, destinationAttempt: offer.destination.attempt_id, handoffId: offer.handoff_id, env: fake.env });
+	assert.deepEqual(result, { outcome: "skipped", reason: `command node destination ${destCfg.instance_id} does not support PTY pane wake-up` });
+	assert.deepEqual(fake.calls(), []);
 });
 
 test("tryPaneWake skips without invoking herdr when readiness has no pane_id or process is dead", async t => {

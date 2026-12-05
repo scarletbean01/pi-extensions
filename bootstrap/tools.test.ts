@@ -98,9 +98,17 @@ test("dispatcher schemas stay within a reduced serialized budget", t => {
 	// Re-pinned for ticket 06 from ticket 04's 902e4475: made decision.field/approve/reject optional with shorthand defaults,
 	// and added optional decision.reject_exit_codes (1..255) for command decision nodes.
 	assert.equal(createHash("sha256").update(validation).digest("hex"), "0c716d62da477907f22185ab647eaa62fbe48b3d00a1d123a605f60f7a3ebab0");
-	// Before trimming: 35,215 characters with these same JSON Schema constructors.
-	assert.ok(characters < 25000, `schema budget exceeded: ${characters}`);
+	// Ticket 06 base (272c0d4): 24,582 characters; command-node discoverability may add at most 300.
+	assert.ok(characters <= 24582 + 300, `schema budget exceeded: ${characters}`);
 	assert.equal(schemas.length, 8);
+});
+
+test("bootstrap_generate and /boot help introduce command-node assignments up front", async t => {
+	const f = loaded(t);
+	await f.commands.get("boot").handler("", f.ctx);
+	for (const text of [f.tools.get("bootstrap_generate").description, f.notifications[0]?.[0]]) {
+		assert.match(text?.slice(0, 360) ?? "", /kind: "command".*command.*args.*working_directory.*no persona/);
+	}
 });
 
 test("dispatcher starts lean and commands activate management tools once without touching unrelated tools", async t => {
