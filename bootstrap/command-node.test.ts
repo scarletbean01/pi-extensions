@@ -17,7 +17,7 @@ import { sourceExpectation } from "./node-admission.ts";
 import { evaluateOwnershipDependencies, failFastPath, ownershipPath, ownershipRecord, parseOwnershipRecord } from "./ownership.ts";
 import { formatPlan } from "./reporting.ts";
 import {
-	atomicJson, COMMAND_VERSION, commandProcessGroupPath, completionRecord, delay, dispositionPath, parseManifest, parseWorkerConfig, processGroupAlive, processStartTime,
+	atomicJson, COMMAND_VERSION, commandProcessGroupPath, completionRecord, delay, dispositionPath, dispositionRecord, parseManifest, parseWorkerConfig, processGroupAlive, processStartTime,
 	readJson, readyPath, resultPath, type BootstrapManifest, type WorkerCompletion, type WorkerConfig,
 } from "./session-store.ts";
 import * as previousV5 from "./test-support/previous-v5-session-store.ts";
@@ -6810,6 +6810,322 @@ test("Repro B: graph review-loop revision populates BOOTSTRAP_PREDECESSOR_PATHS 
 		}
 	});
 });
+
+test("Ticket 03 Part 1 (P1-1): command-runner waiting watcher parity (loop failure/exhaustion, ownDisposition, non-ancestor ownership wait)", async t => {
+	const settleWithin = async (driver: ReturnType<typeof commandFromConfig>, ms: number, label: string) => {
+		const outcome = await Promise.race([
+			driver.waitUntilSettled().then(() => "settled" as const),
+			delay(ms).then(() => "timed_out" as const),
+		]);
+		assert.equal(outcome, "settled", `${label}: timed out after ${ms}ms instead of settling promptly`);
+	};
+
+	const gateFailOnAttempt2Script = [
+		"const id = process.env.BOOTSTRAP_ATTEMPT_ID || '';",
+		"if (id.endsWith('.1')) process.exit(1);",
+		"process.exit(2);",
+	].join(" ");
+
+	for (const topology of ["graph", "chain"] as const) {
+		for (const mode of ["direct", "factory"] as const) {
+			for (const scenario of ["exhausts_attempt_2", "fails_attempt_2"] as const) {
+				await t.test(`${topology} ${mode} ${scenario}: downstream command settles blocked promptly`, async t => {
+					const f = serviceFixture(t, [], { independentStateRoots: true });
+					const dep = (parent: string) => topology === "graph" ? { depends_on: [parent] } : {};
+					const plan: GenerateRequest = {
+						topology,
+						task: `P1-1 ${topology} ${mode} ${scenario}`,
+						project_cwd: f.cwd,
+						cleanup: "manual",
+						dependency_wait_timeout_ms: 60_000,
+						agents: [
+							{ kind: "command", node_id: "build", command: process.execPath, args: ["-e", "console.log(JSON.stringify({ ok: true }))"] },
+							{
+								kind: "command",
+								node_id: "gate",
+								...dep("build"),
+								command: process.execPath,
+								args: ["-e", scenario === "exhausts_attempt_2" ? "process.exit(1)" : gateFailOnAttempt2Script],
+								decision: {
+									on_reject: "build",
+									max_revisions: 1,
+									on_exhausted: "failed",
+									...(scenario === "fails_attempt_2" ? { reject_exit_codes: [1] } : {}),
+								},
+							},
+							{ kind: "command", node_id: "after_cmd", ...dep("gate"), command: process.execPath, args: ["-e", "console.log(JSON.stringify({ done: true }))"] },
+						],
+					};
+					let taskId: string;
+					let sessionDir: string;
+					let paneManifest: BootstrapManifest["pane_manifest"];
+					if (mode === "direct") {
+						const run = await f.service.generate(plan, model);
+						assert.equal(run.status, "applied", run.error);
+						taskId = run.task_id;
+						sessionDir = run.session_dir;
+						paneManifest = run.pane_manifest;
+					} else {
+						const factory = factoryOperations(join(f.root, "factory-state", "factories.sqlite"), f.service);
+						const pub = factory({
+							action: "publish",
+							name: `p1-1-${topology}-${scenario}`.replace(/_/g, "-"),
+							draft: plan,
+							sessionModel: { ...model, thinkingLevel: "low" },
+						});
+						const auth = createManagerAuthority({ pi_session_id: `mgr-p1-1-${topology}-${scenario}` });
+						t.after(() => revokeManagerAuthority(auth));
+						factory({ action: "resume", factory_id: pub.factory_id, authority: auth });
+						factory({ action: "submit", factory_id: pub.factory_id, reference: `ref-${topology}-${scenario}`, brief: plan.task, authority: auth });
+						const launched = await factory({ action: "launch", factory_id: pub.factory_id, authority: auth });
+						taskId = launched.task_id;
+						sessionDir = launched.manifest.session_dir;
+						paneManifest = launched.manifest.pane_manifest;
+					}
+					const drivers = new Map<string, ReturnType<typeof commandFromConfig>>();
+					for (const entry of paneManifest) {
+						const drv = commandFromConfig(t, join(sessionDir, `${entry.instance_id}.config.json`), { pollMs: 10 });
+						await drv.start();
+						drivers.set(entry.node_id, drv);
+					}
+					const build = drivers.get("build")!;
+					const gate = drivers.get("gate")!;
+					const afterCmd = drivers.get("after_cmd")!;
+
+					await build.beforeStart();
+					await gate.beforeStart(notification(build, gate)); // attempt 1 rejects & reserves attempt 2
+					await build.beforeStart(notification(gate, build)); // attempt 2 builds
+					await gate.beforeStart(notification(build, gate)); // attempt 2 exhausts or fails
+
+					await settleWithin(afterCmd, 2000, `${topology} ${mode} ${scenario}`);
+					const st = f.service.status(taskId, f.cwd);
+					const afterStatus = st.agents.find(a => a.node_id === "after_cmd");
+					assert.equal(afterStatus?.execution, "blocked", `expected blocked, got ${JSON.stringify(afterStatus)}`);
+				});
+			}
+		}
+	}
+
+	await t.test("waiting command node settles blocked promptly when bootstrap_cancel writes ownDisposition via propagateBlockedChain", async t => {
+		const f = serviceFixture(t, ["first"], { independentStateRoots: true });
+		const run = await f.service.generate({
+			topology: "graph",
+			task: "P1-1 cancel ownDisposition",
+			project_cwd: f.cwd,
+			cleanup: "manual",
+			dependency_wait_timeout_ms: 60_000,
+			agents: [
+				{ node_id: "build", persona: "first", sub_task: "Build" },
+				{ kind: "command", node_id: "after_cmd", depends_on: ["build"], command: process.execPath, args: ["-e", "process.exit(0)"] },
+			],
+		}, model);
+		assert.equal(run.status, "applied", run.error);
+		const buildEntry = run.pane_manifest.find(e => e.node_id === "build")!;
+		const afterEntry = run.pane_manifest.find(e => e.node_id === "after_cmd")!;
+		const build = workerFromConfig(t, join(run.session_dir, `${buildEntry.instance_id}.config.json`), { model });
+		const afterCmd = commandFromConfig(t, join(run.session_dir, `${afterEntry.instance_id}.config.json`), { pollMs: 10 });
+		await build.start();
+		await afterCmd.start();
+
+		await f.service.cancel(run.task_id, { agents: ["build"], reason: "Operator cancelled build" });
+		assert.equal(existsSync(dispositionPath(run.session_dir, afterEntry.instance_id)), true, "propagateBlockedChain must write after_cmd disposition");
+		await settleWithin(afterCmd, 2000, "ownDisposition cancel");
+		const st = f.service.status(run.task_id, f.cwd);
+		assert.equal(st.agents.find(a => a.node_id === "after_cmd")?.execution, "blocked");
+	});
+
+	await t.test("waiting command node settles immediately on ownDisposition even while predecessor has no outcome yet", async t => {
+		const f = serviceFixture(t, ["first"], { independentStateRoots: true });
+		const run = await f.service.generate({
+			topology: "graph",
+			task: "P1-1 isolated ownDisposition",
+			project_cwd: f.cwd,
+			cleanup: "manual",
+			dependency_wait_timeout_ms: 60_000,
+			agents: [
+				{ node_id: "build", persona: "first", sub_task: "Build" },
+				{ kind: "command", node_id: "after_cmd", depends_on: ["build"], command: process.execPath, args: ["-e", "process.exit(0)"] },
+			],
+		}, model);
+		assert.equal(run.status, "applied", run.error);
+		const afterEntry = run.pane_manifest.find(e => e.node_id === "after_cmd")!;
+		const afterCmd = commandFromConfig(t, join(run.session_dir, `${afterEntry.instance_id}.config.json`), { pollMs: 10 });
+		await afterCmd.start();
+
+		atomicJson(
+			dispositionPath(run.session_dir, afterEntry.instance_id),
+			dispositionRecord({ ...afterCmd.config, task_id: run.task_id }, "blocked", "Dispatcher propagated blocked", [], new Date().toISOString()),
+		);
+		await settleWithin(afterCmd, 2000, "isolated ownDisposition");
+		const st = f.service.status(run.task_id, f.cwd);
+		assert.equal(st.agents.find(a => a.node_id === "after_cmd")?.execution, "blocked");
+	});
+
+	await t.test("upstream decision node cancelled on attempt 2 settles downstream command blocked promptly", async t => {
+		const f = serviceFixture(t, [], { independentStateRoots: true });
+		const run = await f.service.generate({
+			topology: "graph",
+			task: "P1-1 upstream decision cancelled attempt 2",
+			project_cwd: f.cwd,
+			cleanup: "manual",
+			dependency_wait_timeout_ms: 60_000,
+			agents: [
+				{ kind: "command", node_id: "build", command: process.execPath, args: ["-e", "console.log(JSON.stringify({ ok: true }))"] },
+				{ kind: "command", node_id: "gate", depends_on: ["build"], command: process.execPath, args: ["-e", "process.exit(1)"], decision: { on_reject: "build", max_revisions: 2 } },
+				{ kind: "command", node_id: "after_cmd", depends_on: ["gate"], command: process.execPath, args: ["-e", "console.log(JSON.stringify({ ok: true }))"] },
+			],
+		}, model);
+		assert.equal(run.status, "applied", run.error);
+		const drivers = new Map<string, ReturnType<typeof commandFromConfig>>();
+		for (const entry of run.pane_manifest) {
+			const drv = commandFromConfig(t, join(run.session_dir, `${entry.instance_id}.config.json`), { pollMs: 10 });
+			await drv.start();
+			drivers.set(entry.node_id, drv);
+		}
+		const build = drivers.get("build")!;
+		const gate = drivers.get("gate")!;
+		const afterCmd = drivers.get("after_cmd")!;
+
+		await build.beforeStart();
+		await gate.beforeStart(notification(build, gate)); // attempt 1 rejects & reserves attempt 2
+		await f.service.cancel(run.task_id, { agents: ["gate"], reason: "Operator cancelled gate on attempt 2" });
+
+		await settleWithin(afterCmd, 2000, "gate cancelled attempt 2");
+		const st = f.service.status(run.task_id, f.cwd);
+		assert.equal(st.agents.find(a => a.node_id === "after_cmd")?.execution, "blocked");
+	});
+
+	await t.test("waiting command node on active non-ancestor write-ownership holder does not fail with No upstream progress", async t => {
+		t.mock.timers.enable({ apis: ["Date", "setInterval"], now: 1_000_000 });
+		const f = serviceFixture(t, ["first"], { independentStateRoots: true });
+		const run = await f.service.generate({
+			topology: "graph",
+			task: "P1-1 non-ancestor ownership wait",
+			project_cwd: f.cwd,
+			cleanup: "manual",
+			dependency_wait_timeout_ms: 500,
+			agents: [
+				{ node_id: "holder", persona: "first", sub_task: "Hold shared.txt", write_paths: ["shared.txt"] },
+				{ node_id: "parent", persona: "first", sub_task: "Produce input" },
+				{ kind: "command", node_id: "after_cmd", depends_on: ["parent"], write_paths: ["shared.txt"], command: process.execPath, args: ["-e", "console.log(JSON.stringify({ ok: true }))"] },
+			],
+		}, model);
+		assert.equal(run.status, "applied", run.error);
+		const holder = workerFromConfig(t, join(run.session_dir, `${run.pane_manifest.find(e => e.node_id === "holder")!.instance_id}.config.json`), { model });
+		const parent = workerFromConfig(t, join(run.session_dir, `${run.pane_manifest.find(e => e.node_id === "parent")!.instance_id}.config.json`), { model });
+		const afterCmd = commandFromConfig(t, join(run.session_dir, `${run.pane_manifest.find(e => e.node_id === "after_cmd")!.instance_id}.config.json`), { pollMs: 10 });
+		await holder.start();
+		await parent.start();
+		await afterCmd.start();
+		await holder.beforeStart();
+		await parent.beforeStart();
+
+		// Parent finishes and delivers handoff to after_cmd; after_cmd is now waiting on non-ancestor holder's write_paths.
+		await parent.complete({ status: "success", summary: "Parent done", detail: "" });
+		await afterCmd.beforeStart(notification(parent, afterCmd));
+
+		// Advance past dependency_wait_timeout_ms (500ms) while holder remains actively working.
+		for (let i = 0; i < 4; i++) {
+			t.mock.timers.tick(200);
+			await holder.hooks.get("tool_execution_start")?.({});
+		}
+		const mid = f.service.status(run.task_id, f.cwd);
+		const midAfter = mid.agents.find(a => a.node_id === "after_cmd")!;
+		assert.equal(midAfter.execution, "waiting", `after_cmd must stay waiting while holder is active, got: ${JSON.stringify(midAfter)}`);
+		assert.deepEqual(mid.worker_errors, []);
+
+		// Holder finishes -> after_cmd acquires ownership and completes.
+		await holder.complete({ status: "success", summary: "Holder done", detail: "" });
+		t.mock.timers.tick(50);
+		await settleWithin(afterCmd, 2000, "after_cmd after holder releases ownership");
+		const done = f.service.status(run.task_id, f.cwd);
+		assert.equal(done.outcome.state, "succeeded");
+	});
+
+	await t.test("waiting command node on stalled non-ancestor write-ownership holder settles needs_attention naming holder", async t => {
+		t.mock.timers.enable({ apis: ["Date", "setInterval"], now: 1_000_000 });
+		const f = serviceFixture(t, ["first"], { independentStateRoots: true });
+		const run = await f.service.generate({
+			topology: "graph",
+			task: "P1-1 stalled non-ancestor ownership wait",
+			project_cwd: f.cwd,
+			cleanup: "manual",
+			dependency_wait_timeout_ms: 500,
+			agents: [
+				{ node_id: "holder", persona: "first", sub_task: "Hold shared.txt", write_paths: ["shared.txt"] },
+				{ node_id: "parent", persona: "first", sub_task: "Produce input" },
+				{ kind: "command", node_id: "after_cmd", depends_on: ["parent"], write_paths: ["shared.txt"], command: process.execPath, args: ["-e", "process.exit(0)"] },
+			],
+		}, model);
+		assert.equal(run.status, "applied", run.error);
+		const holder = workerFromConfig(t, join(run.session_dir, `${run.pane_manifest.find(e => e.node_id === "holder")!.instance_id}.config.json`), { model });
+		const parent = workerFromConfig(t, join(run.session_dir, `${run.pane_manifest.find(e => e.node_id === "parent")!.instance_id}.config.json`), { model });
+		const afterCmd = commandFromConfig(t, join(run.session_dir, `${run.pane_manifest.find(e => e.node_id === "after_cmd")!.instance_id}.config.json`), { pollMs: 10 });
+		await holder.start();
+		await parent.start();
+		await afterCmd.start();
+		await holder.beforeStart();
+		await parent.beforeStart();
+		await parent.complete({ status: "success", summary: "Parent done", detail: "" });
+		await afterCmd.beforeStart(notification(parent, afterCmd));
+
+		// Advance past dependency_wait_timeout_ms without any holder activity.
+		t.mock.timers.tick(650);
+		await settleWithin(afterCmd, 2000, "stalled holder timeout");
+		const st = f.service.status(run.task_id, f.cwd);
+		const afterStatus = st.agents.find(a => a.node_id === "after_cmd")!;
+		assert.equal(afterStatus.execution, "needs_attention");
+		assert.match(afterStatus.execution_reason ?? "", /Timed out waiting for write ownership held by holder/);
+		assert.doesNotMatch(afterStatus.execution_reason ?? "", /No upstream progress/);
+	});
+
+	await t.test("waiting command node respects live human-wait marker on predecessor", async t => {
+		t.mock.timers.enable({ apis: ["Date", "setInterval"], now: 1_000_000 });
+		const f = serviceFixture(t, ["first"], { independentStateRoots: true });
+		const run = await f.service.generate({
+			topology: "graph",
+			task: "P1-1 human wait marker",
+			project_cwd: f.cwd,
+			cleanup: "manual",
+			dependency_wait_timeout_ms: 500,
+			agents: [
+				{ node_id: "build", persona: "first", sub_task: "Build" },
+				{ kind: "command", node_id: "after_cmd", depends_on: ["build"], command: process.execPath, args: ["-e", "console.log(JSON.stringify({ ok: true }))"] },
+			],
+		}, model);
+		assert.equal(run.status, "applied", run.error);
+		const buildEntry = run.pane_manifest.find(e => e.node_id === "build")!;
+		const afterEntry = run.pane_manifest.find(e => e.node_id === "after_cmd")!;
+		const build = workerFromConfig(t, join(run.session_dir, `${buildEntry.instance_id}.config.json`), { model });
+		const afterCmd = commandFromConfig(t, join(run.session_dir, `${afterEntry.instance_id}.config.json`), { pollMs: 10 });
+		await build.start();
+		await afterCmd.start();
+		await build.beforeStart();
+
+		// Simulate live human wait on build with frozen activity_at and fresh heartbeat updated_at.
+		const progressFile = join(run.session_dir, `${buildEntry.instance_id}.progress.json`);
+		for (let i = 0; i < 4; i++) {
+			t.mock.timers.tick(200);
+			atomicJson(progressFile, {
+				token: run.token,
+				state: "working",
+				started_at: 1_000_000,
+				activity_at: 1_000_000,
+				waiting_for_human_since: 1_000_050,
+				updated_at: Date.now(),
+			});
+		}
+		const mid = f.service.status(run.task_id, f.cwd);
+		assert.equal(mid.agents.find(a => a.node_id === "after_cmd")?.execution, "waiting");
+		assert.deepEqual(mid.worker_errors, []);
+
+		await build.complete({ status: "success", summary: "Done", detail: "" });
+		await afterCmd.beforeStart(notification(build, afterCmd));
+		await settleWithin(afterCmd, 2000, "after_cmd after human wait");
+		assert.equal(f.service.status(run.task_id, f.cwd).outcome.state, "succeeded");
+	});
+});
+
 
 
 

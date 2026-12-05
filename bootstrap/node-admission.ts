@@ -1,20 +1,23 @@
 /** Shared pure admission, release-verification, and record-reading helpers for agent workers and deterministic command nodes. */
 import { existsSync, lstatSync } from "node:fs";
 import { join } from "node:path";
-import { handoffClaimPath, handoffSourceScope } from "./handoff.ts";
+import { humanWaitStartedAt, type ProgressSnapshot } from "./cancellation.ts";
+import { handoffClaimPath, handoffSourceScope, latestReviewAttempt } from "./handoff.ts";
 import { requiredChecksOf, upstreamRequiredChecks, verifyEvidence } from "./evidence.ts";
 import { inspectFactoryReleaseState, isFactoryTaskId, resolveCheckoutIdentity } from "./factory-evidence.ts";
 import { readDecisionDirection } from "./factory-requests.ts";
 import { assessRiskLane, closedLaneBlockedDetails, verifyLoopRequiredChecks } from "./lanes.ts";
 import { decideAdmission, effectiveDependencyPolicy, executionFromResult, type AdmissionDecision, type CauseRef, type NodeExecution } from "./outcomes.ts";
+import { ownershipPath, parseOwnershipRecord, type OwnershipAdmissionRecord, type OwnershipWaitDetail } from "./ownership.ts";
 import { attemptKey, attemptNumber, blockedReviewForwardEdge, readFinalization, reviewLoopFor, reviewVerdict, type ReviewLoop } from "./review-loop.ts";
 import { formatLearnedConstraintLine } from "./constraints.ts";
 import { parseTaskInput, sha256Text, taskInputPath, type TaskInputRecord } from "./contracts.ts";
 import {
 	assertNoSymlinkPath, dependencyPolicyOf, dispositionPath, errorMessage, expectedResultVersion, factoryRunPath, inboundEdgesOf,
-	parseCompletion, parseDisposition, parseManifest, pathEntryExists, readJson, readRegularJsonNoSymlink, resultPath,
+	parseCompletion, parseDisposition, parseManifest, parseWorkerReady, pathEntryExists, processAlive, readJson, readRegularJsonNoSymlink, readyPath, resultPath,
 	type CompletionExpectation, type Disposition, type WorkerCompletion, type WorkerConfig,
 } from "./session-store.ts";
+import { HEARTBEAT_STALE_MS } from "./cancellation.ts";
 
 /** What a worker's own result file must say about itself. */
 export function ownExpectation(config: WorkerConfig): CompletionExpectation {
@@ -558,4 +561,223 @@ export function evaluateJoinAdmission(config: WorkerConfig, inbound: string[]):
 	if (blockedReasons.length > 0) return { outcome: "blocked", reason: blockedReasons.join("; "), causes: allCauses };
 	if (pendingSources.length > 0) return { outcome: "wait", pendingSources };
 	return { outcome: "admit" };
+}
+
+/** Evaluate a single-predecessor edge, resolving awaited review-loop finalization before checking admission. */
+export function evaluateSinglePredecessorStatus(
+	config: WorkerConfig,
+	awaitedLoop: ReviewLoop | undefined,
+): {
+	finalization: ReturnType<typeof readFinalization>;
+	incoming: WorkerConfig;
+	record: { completion?: WorkerCompletion; disposition?: Disposition };
+	execution: NodeExecution | undefined;
+	blocked?: Extract<AdmissionDecision, { admit: false; outcome: "blocked" }>;
+} {
+	const finalization = awaitedLoop && readFinalization(config.session_dir, config.task_id, awaitedLoop, config.predecessor!);
+	const incoming = finalization ? { ...config, predecessor_attempt: attemptNumber(finalization.attempt_id) } : config;
+	const record = (!awaitedLoop || finalization) ? predecessorRecord(incoming) : {};
+	const execution = executionOf(record);
+	let blocked: Extract<AdmissionDecision, { admit: false; outcome: "blocked" }> | undefined;
+	if (config.version !== 1) {
+		const closedEdge = awaitedLoop && blockedReviewForwardEdge(awaitedLoop, finalization, predecessorNode(config), execution, record.completion?.result);
+		const decision = closedEdge ?? (execution && (record.disposition || record.completion!.delivery !== "sent" || hasUnclaimedPredecessorFailure(incoming, record))
+			? admission(incoming, record, finalization)
+			: undefined);
+		if (decision && !decision.admit && decision.outcome === "blocked") {
+			blocked = decision;
+		}
+	}
+	return { finalization, incoming, record, execution, blocked };
+}
+
+/** Extract the best available useful-activity timestamp from a progress snapshot (never raw heartbeat if activity/start exists). */
+export function progressTimestamp(p: ProgressSnapshot): number {
+	if (Number.isFinite(p.activity_at)) return p.activity_at!;
+	if (Number.isFinite(p.started_at)) return p.started_at!;
+	return p.updated_at;
+}
+
+/** Inspect whether an instance's readiness record still corresponds to a live OS process. */
+export function processState(config: WorkerConfig, id: string): "alive" | "exited" | "unknown" {
+	try {
+		const ready = parseWorkerReady(readJson<unknown>(readyPath(config.session_dir, id)));
+		if (ready.task_id === config.task_id && ready.token === config.token && ready.instance_id === id) {
+			return processAlive(ready) ? "alive" : "exited";
+		}
+	} catch { /* unreadable readiness is not proof of life */ }
+	return "unknown";
+}
+
+/** Classify whether an upstream instance has an active or lost human direction wait. */
+export function humanWait(config: WorkerConfig, id: string, p: ProgressSnapshot | undefined): "live" | "lost" | undefined {
+	if (!p || p.token !== config.token || humanWaitStartedAt(p) === undefined) return undefined;
+	return Date.now() - p.updated_at <= HEARTBEAT_STALE_MS && processState(config, id) === "alive" ? "live" : "lost";
+}
+
+export interface UpstreamProgress {
+	snapshot?: ProgressSnapshot;
+	activity?: number;
+	settled?: boolean;
+}
+
+/** Read the latest attempt's progress, completion, and disposition activity timestamps for one upstream instance. */
+export function readInstanceProgress(config: WorkerConfig, id: string, predecessors?: Map<string, string[]>): UpstreamProgress {
+	const node: UpstreamProgress = {};
+	const bump = (ts: number) => {
+		if (Number.isFinite(ts) && (node.activity === undefined || ts > node.activity)) node.activity = ts;
+	};
+	const member = config.roster?.find(m => m.instance_id === id);
+	const predId = (member ? inboundEdgesOf(member)[0] : undefined)
+		?? predecessors?.get(id)?.[0]
+		?? (member ? config.roster?.[config.roster.indexOf(member) - 1]?.instance_id : undefined);
+	const current = config.review_plan && member
+		? latestReviewAttempt({
+			dir: config.session_dir,
+			runId: config.task_id,
+			plan: config.review_plan,
+			instance: id,
+			node: member.node_id,
+			predecessor: predId,
+		})
+		: undefined;
+	const key = attemptKey(config.review_plan, id, current?.number);
+	const expected = { ...sourceExpectation(config, id), ...(config.review_plan ? { attempt_id: key } : {}) };
+	try {
+		const p = readJson<ProgressSnapshot>(join(config.session_dir, `${id}.progress.json`));
+		if (p.token === config.token && (!config.review_plan || p.attempt_id === key)) {
+			node.snapshot = p;
+			if (p.state === "working") bump(progressTimestamp(p));
+		}
+	} catch { /* no progress yet */ }
+	try {
+		const res = resultPath(config.session_dir, key);
+		if (existsSync(res)) {
+			bump(Date.parse(parseCompletion(readJson<unknown>(res), expected).completed_at));
+			node.settled = true;
+		}
+	} catch { /* ignore */ }
+	try {
+		const disp = dispositionPath(config.session_dir, key);
+		if (existsSync(disp)) {
+			bump(Date.parse(parseDisposition(readJson<unknown>(disp), expected).recorded_at));
+			node.settled = true;
+		}
+	} catch { /* ignore */ }
+	return node;
+}
+
+/** Read progress snapshots and settled timestamps across a set of upstream instances. */
+export function readUpstreamProgress(
+	config: WorkerConfig,
+	upstreamInstances: Iterable<string>,
+	predecessors?: Map<string, string[]>,
+): Map<string, UpstreamProgress> {
+	const progress = new Map<string, UpstreamProgress>();
+	for (const id of upstreamInstances) progress.set(id, readInstanceProgress(config, id, predecessors));
+	return progress;
+}
+
+/** Return the most recent activity timestamp across `instances`, or undefined if none recorded any. */
+export function latestInstanceActivity(
+	config: WorkerConfig,
+	instances: Iterable<string>,
+	predecessors?: Map<string, string[]>,
+): number | undefined {
+	let latest: number | undefined;
+	for (const id of instances) {
+		const activity = readInstanceProgress(config, id, predecessors).activity;
+		if (activity !== undefined && (latest === undefined || activity > latest)) latest = activity;
+	}
+	return latest;
+}
+
+/** Return the latest activity timestamp across `ids` in `nodes`, bounded below by `fallbackTs`. */
+export function latestUpstreamProgress(nodes: Map<string, UpstreamProgress>, ids: Iterable<string>, fallbackTs: number): number {
+	return Math.max(fallbackTs, ...Array.from(ids, id => nodes.get(id)?.activity ?? fallbackTs));
+}
+
+/** True when any unsettled upstream node currently records a human wait marker. */
+export function hasHumanWait(nodes: Map<string, UpstreamProgress>): boolean {
+	return Array.from(nodes.values()).some(({ snapshot, settled }) => !settled && snapshot && humanWaitStartedAt(snapshot) !== undefined);
+}
+
+/** Walk unresolved dependency paths from `source` to check whether a live or lost human wait explains waiting. */
+export function upstreamHumanWait(
+	config: WorkerConfig,
+	source: string,
+	nodes: Map<string, UpstreamProgress>,
+	predecessors?: Map<string, string[]>,
+): "live" | "lost" | undefined {
+	const visit = new Set([source]);
+	let lost = false;
+	for (const id of visit) {
+		const node = nodes.get(id);
+		if (node?.settled) continue;
+		const p = node?.snapshot;
+		const wait = humanWait(config, id, p);
+		if (wait === "live") return "live";
+		if (wait === "lost") lost = true;
+		if (p?.state === "working" || p?.state === "completed" || processState(config, id) === "exited") continue;
+		for (const parent of predecessors?.get(id) ?? []) visit.add(parent);
+	}
+	return lost ? "lost" : undefined;
+}
+
+/** Find an actively working predecessor along a chain when the immediate predecessor is waiting upstream. */
+export function workingChainPredecessor(
+	config: WorkerConfig,
+	instanceId: string,
+	progress: ProgressSnapshot | undefined,
+): { id: string; progress: ProgressSnapshot } | undefined {
+	if (!progress || progress.token !== config.token) return undefined;
+	if (progress.state === "working") return { id: instanceId, progress };
+	if (progress.state === "waiting" && config.roster?.length) {
+		const idx = config.roster.findIndex(m => m.instance_id === instanceId);
+		for (let j = idx - 1; j >= 0; j--) {
+			try {
+				const id = config.roster[j].instance_id;
+				const up = readJson<ProgressSnapshot>(join(config.session_dir, `${id}.progress.json`));
+				if (up.token === config.token && up.state === "working") return { id, progress: up };
+			} catch { /* try earlier */ }
+		}
+	}
+	return undefined;
+}
+
+/** Return this node's ownership record when it is currently waiting on write-ownership holders. */
+export function handoffOwnershipWait(cfg: WorkerConfig): OwnershipAdmissionRecord | undefined {
+	const path = ownershipPath(cfg.session_dir, cfg.instance_id);
+	if (cfg.version === 1 || !existsSync(path)) return undefined;
+	const record = parseOwnershipRecord(readJson<unknown>(path), ownershipExpectation(cfg));
+	if (record.state === "waiting") return record;
+	return undefined;
+}
+
+/** Identify any write-ownership holders that are uncertain or stalled past `dependencyWaitMs`. */
+export function findStalledOwnershipHolders(
+	cfg: WorkerConfig,
+	waitingOn: OwnershipWaitDetail[],
+	ownershipWaitSince: string | undefined,
+	waitingSince: number,
+	dependencyWaitMs: number,
+	predecessors?: Map<string, string[]>,
+): { stalled: OwnershipWaitDetail[]; reason: string; causes: CauseRef[]; message: string } | undefined {
+	const recordedWait = ownershipWaitSince ? Date.parse(ownershipWaitSince) : Number.NaN;
+	const stalled = waitingOn.filter(holder => {
+		if (holder.status === "uncertain") return true;
+		const loop = reviewLoopFor(cfg.review_plan, holder.instance_id);
+		const latest = latestInstanceActivity(cfg, loop?.members ?? [holder.instance_id], predecessors);
+		const lastActivity = latest ?? (Number.isFinite(recordedWait) ? recordedWait : waitingSince);
+		return Date.now() - lastActivity > dependencyWaitMs;
+	});
+	if (stalled.length === 0) return undefined;
+	const reason = `Timed out waiting for write ownership held by ${stalled.map(holder => holder.node_id).join(", ")}`;
+	const causes: CauseRef[] = stalled.map((holder): CauseRef => ({
+		node_id: holder.node_id,
+		state: holder.status === "uncertain" ? "needs_attention" : "running",
+		reason: holder.status === "uncertain" ? holder.reason : `${holder.reason}; no useful progress for ${dependencyWaitMs}ms`,
+	}));
+	const message = [reason, ...causes.map(cause => `${cause.node_id}: ${cause.reason}`)].join("; ");
+	return { stalled, reason, causes, message };
 }
