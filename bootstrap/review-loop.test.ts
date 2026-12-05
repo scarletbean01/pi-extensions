@@ -1181,8 +1181,8 @@ test("a three-node loop shows the current outbound handoff and keeps its attempt
 	t.mock.timers.tick(2_000);
 	assert.equal(frame(), [
 		"● run review-run · chain · 3 nodes · incomplete · 00:02",
-		"⏸ n1  ──▶ ⏸ tester ──▶ ⏸ n2",
-		"↺ 2/3     ↺ 1/3        ↺ 1/3 (revise)",
+		"⏸ n1 ──▶ ⏸ tester ──▶ ⏸ n2",
+		"↺ 2/3    ↺ 1/3        ↺ 1/3 (revise)",
 		"3 pending · 0 errors · bootstrap_status",
 	].join("\n"));
 

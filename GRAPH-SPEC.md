@@ -256,7 +256,7 @@ Rendering
 - Edge style follows edge state (from `edgeState`): solid `──▶` fired, dim `╌╌▶` pending, a marked cut for dead edges, so a waiting join shows which inbound edge it is waiting on.
 - Feedback edges are not routed as lines. A loop-body node shows a compact loop badge `↺ attempt/max`; only the decision node also shows its latest verdict.
 - Header: run ID, topology, node count, run outcome and elapsed time. Footer: pending and error counts with a pointer to `bootstrap_status`.
-- If the lanes do not fit in `width`, it falls back to a vertical form with one level per row and parallel nodes side by side. Labels are truncated. Above a height cap it shows `+N more`.
+- If the lanes do not fit in `width`, it falls back to a vertical form with parallel nodes side by side, wrapping wide levels onto additional rows so no node or loop badge is dropped. Above a height cap it shows `+N more`.
 
 Example:
 

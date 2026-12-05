@@ -214,11 +214,16 @@ function outcomeGlyph(outcome: string | undefined, useColors: boolean, theme?: G
 	return colorize(theme, useColors, STATE_COLOR[state], STATE_GLYPH[state]);
 }
 
-function formatNodeText(node: GraphViewNode, useColors: boolean, theme?: GraphTheme): string {
+function formatNodeParts(node: GraphViewNode, useColors: boolean, theme?: GraphTheme): { glyph: string; text: string; full: string } {
 	const glyph = nodeGlyph(node, useColors, theme);
 	const label = node.label ?? node.id;
 	const elapsed = node.state === "running" && node.elapsedMs !== undefined ? ` ${formatDuration(node.elapsedMs)}` : "";
-	return `${glyph} ${label}${elapsed}`;
+	const text = `${label}${elapsed}`;
+	return { glyph, text, full: `${glyph} ${text}` };
+}
+
+function formatNodeText(node: GraphViewNode, useColors: boolean, theme?: GraphTheme): string {
+	return formatNodeParts(node, useColors, theme).full;
 }
 
 function formatLoopAnnotation(node: GraphViewNode, useColors: boolean, theme?: GraphTheme, includeVerdict = true): string | undefined {
@@ -495,6 +500,7 @@ function renderHorizontal(
 	isLive: boolean,
 	useColors: boolean,
 	theme?: GraphTheme,
+	includeVerdict = true,
 ): BodyLine[] | null {
 	const { levels, levelOf, outbound } = layout;
 	if (levels.length === 0) return [];
@@ -569,17 +575,21 @@ function renderHorizontal(
 		return undefined;
 	};
 
-	// Keep loop annotations inside their own column whenever any annotation or vertical
-	// connector follows on that row, so annotations never overwrite gap trunks.
+	// Keep loop annotations inside their own column when gap l has a vertical trunk on row r;
+	// otherwise allow spilling into gap l up to 1 space before the next column (byte-identical to base).
 	for (let r = 0; r < numRows; r++) {
 		let hasRightContent = false;
 		for (let l = numCols - 1; l >= 0; l--) {
 			const hasGapConn = l < numCols - 1 && gapConnectorOnAnnotationRow(l, r) !== undefined;
 			if (hasGapConn) hasRightContent = true;
 			const node = levels[l][r];
-			const annotation = node && formatLoopAnnotation(node, useColors, theme);
+			const annotation = node && formatLoopAnnotation(node, useColors, theme, includeVerdict);
 			if (!annotation) continue;
-			if (hasRightContent) colWidths[l] = Math.max(colWidths[l], visibleLength(annotation));
+			if (hasGapConn) {
+				colWidths[l] = Math.max(colWidths[l], visibleLength(annotation));
+			} else if (hasRightContent) {
+				colWidths[l] = Math.max(colWidths[l], visibleLength(annotation) + 1 - gapWidths[l]);
+			}
 			hasRightContent = true;
 		}
 	}
@@ -707,7 +717,7 @@ function renderHorizontal(
 				const isRowEmptyAfter = !hasMoreRight && !hasActiveConnector;
 				line += isRowEmptyAfter ? nodeText : `${padNode}${connector}`;
 
-				const loopText = node ? formatLoopAnnotation(node, useColors, theme) : undefined;
+				const loopText = node ? formatLoopAnnotation(node, useColors, theme, includeVerdict) : undefined;
 				if (loopText) hasAnnotation = true;
 				const gapConn = gapConnectorOnAnnotationRow(l, r);
 				if (gapConn) {
@@ -717,7 +727,7 @@ function renderHorizontal(
 				}
 			} else {
 				if (node) line += nodeText;
-				const loopText = node ? formatLoopAnnotation(node, useColors, theme) : undefined;
+				const loopText = node ? formatLoopAnnotation(node, useColors, theme, includeVerdict) : undefined;
 				if (loopText) hasAnnotation = true;
 				if (loopText) annotationLine += loopText;
 			}
@@ -788,34 +798,52 @@ function edgeStateMark(state: GraphEdgeState | undefined): { mark: string; color
 	return { mark: "…", color: "dim" };
 }
 
+// Minimum per-node budget (glyph + space + >=9 label/ellipsis chars) to compact
+// multiple non-loop nodes onto a single vertical row; matches existing w=24 snapshots
+// while preventing unreadable label squeezes and dropped loop badges on wider levels.
+const MIN_VERTICAL_COMPACT_BUDGET = 11;
+const MIN_VERTICAL_COMPACT_LABEL_CHARS = 9;
+
 function formatVerticalNode(node: GraphViewNode, maxBudget: number, useColors: boolean, theme?: GraphTheme): string {
-	const raw = formatNodeText(node, useColors, theme);
+	const { glyph, text, full } = formatNodeParts(node, useColors, theme);
 	const fullLoop = formatLoopAnnotation(node, useColors, theme, true);
-	if (fullLoop) {
-		const withFull = `${raw} ${fullLoop}`;
-		if (visibleLength(withFull) <= maxBudget) return withFull;
-		const compactLoop = formatLoopAnnotation(node, useColors, theme, false)!;
-		const withCompact = `${raw} ${compactLoop}`;
-		if (visibleLength(withCompact) <= maxBudget) return withCompact;
-		const glyph = nodeGlyph(node, useColors, theme);
-		const label = node.label ?? node.id;
-		const elapsed = node.state === "running" && node.elapsedMs !== undefined ? ` ${formatDuration(node.elapsedMs)}` : "";
-		const prefixLen = visibleLength(glyph) + 1;
-		const loopLen = visibleLength(compactLoop);
-		const availLabel = maxBudget - prefixLen - 1 - loopLen;
-		if (availLabel >= 4) {
-			return `${glyph} ${truncatePlain(`${label}${elapsed}`, availLabel)} ${compactLoop}`;
-		}
-		return truncateVisible(withCompact, maxBudget);
-	}
-	if (visibleLength(raw) <= maxBudget) return raw;
-	const glyph = nodeGlyph(node, useColors, theme);
-	const label = node.label ?? node.id;
-	const elapsed = node.state === "running" && node.elapsedMs !== undefined ? ` ${formatDuration(node.elapsedMs)}` : "";
+	if (fullLoop && visibleLength(`${full} ${fullLoop}`) <= maxBudget) return `${full} ${fullLoop}`;
+
+	const compactLoop = formatLoopAnnotation(node, useColors, theme, false);
+	const suffix = compactLoop ? ` ${compactLoop}` : "";
+	if (visibleLength(`${full}${suffix}`) <= maxBudget) return `${full}${suffix}`;
+
 	const prefixLen = visibleLength(glyph) + 1;
-	if (prefixLen >= maxBudget) return truncateVisible(raw, maxBudget);
-	const avail = maxBudget - prefixLen;
-	return `${glyph} ${truncatePlain(`${label}${elapsed}`, avail)}`;
+	const suffixLen = visibleLength(suffix);
+	const availWithBadge = maxBudget - prefixLen - suffixLen;
+	// Drop verdict before badge, and badge before label if even a 4-char label + badge won't fit.
+	if (compactLoop && availWithBadge >= 4) {
+		return `${glyph} ${truncatePlain(text, availWithBadge)}${suffix}`;
+	}
+	const availLabel = maxBudget - prefixLen;
+	if (availLabel >= 2) {
+		return `${glyph} ${truncatePlain(text, availLabel)}`;
+	}
+	return truncateVisible(full, maxBudget);
+}
+
+function canCompactVerticalRow(col: GraphViewNode[], perNodeBudget: number, useColors: boolean, theme?: GraphTheme): string[] | null {
+	if (perNodeBudget < MIN_VERTICAL_COMPACT_BUDGET) return null;
+	if (col.some(n => n.loop !== undefined)) return null;
+	const rendered: string[] = [];
+	const plainRendered = new Set<string>();
+	for (const node of col) {
+		const { glyph, text } = formatNodeParts(node, useColors, theme);
+		const prefixLen = visibleLength(glyph) + 1;
+		const avail = perNodeBudget - prefixLen;
+		if (visibleLength(text) > avail && avail < MIN_VERTICAL_COMPACT_LABEL_CHARS) return null;
+		const formatted = formatVerticalNode(node, perNodeBudget, useColors, theme);
+		const plain = stripAnsi(formatted);
+		if (plainRendered.has(plain)) return null;
+		plainRendered.add(plain);
+		rendered.push(formatted);
+	}
+	return rendered;
 }
 
 /**
@@ -844,14 +872,14 @@ function renderVertical(
 		const perNodeBudget = Math.floor((safeWidth - totalGap) / Math.max(1, count));
 		const fullNodes = col.map(node => formatVerticalNode(node, safeWidth, useColors, theme));
 		const fullRowWidth = fullNodes.reduce((sum, text) => sum + visibleLength(text), 0) + totalGap;
+		const compactNodes = fullRowWidth > safeWidth ? canCompactVerticalRow(col, perNodeBudget, useColors, theme) : null;
 
 		if (fullRowWidth <= safeWidth) {
 			lines.push({ text: fullNodes.join(gap), nodeIds: col.map(n => n.id) });
-		} else if (perNodeBudget >= 11) {
-			const compactNodes = col.map(node => formatVerticalNode(node, perNodeBudget, useColors, theme));
+		} else if (compactNodes) {
 			lines.push({ text: truncateVisible(compactNodes.join(gap), safeWidth), nodeIds: col.map(n => n.id) });
 		} else {
-			let currentItems: Array<{ id: string; text: string; width: number }> = [];
+			let currentItems: Array<{ id: string; text: string }> = [];
 			let currentWidth = 0;
 			for (let i = 0; i < col.length; i++) {
 				const text = fullNodes[i];
@@ -862,10 +890,10 @@ function renderVertical(
 						text: currentItems.map(item => item.text).join(gap),
 						nodeIds: currentItems.map(item => item.id),
 					});
-					currentItems = [{ id: col[i].id, text, width: itemWidth }];
+					currentItems = [{ id: col[i].id, text }];
 					currentWidth = itemWidth;
 				} else {
-					currentItems.push({ id: col[i].id, text, width: itemWidth });
+					currentItems.push({ id: col[i].id, text });
 					currentWidth += added;
 				}
 			}
@@ -1044,7 +1072,10 @@ export function renderGraphWithLines(model: GraphViewModel, width: number, theme
 	}
 
 	const layout = computeLayout(model.nodes);
-	const body = renderHorizontal(layout, safeWidth, isLive, useColors, theme) ?? renderVertical(layout, safeWidth, isLive, useColors, theme);
+	const hasLoopVerdict = layout.levels.some(col => col.some(n => Boolean(n.loop?.lastVerdict)));
+	const body = renderHorizontal(layout, safeWidth, isLive, useColors, theme, true)
+		?? (hasLoopVerdict ? renderHorizontal(layout, safeWidth, isLive, useColors, theme, false) : null)
+		?? renderVertical(layout, safeWidth, isLive, useColors, theme);
 	body.unshift(...layout.cycleEdges.map(({ source, destination }) => ({
 		text: truncateVisible(`cycle edge: ${source}→${destination}`, safeWidth), nodeIds: [],
 	})));

@@ -1035,6 +1035,162 @@ test("defensive cycle cut breaks feedback edge and preserves build-before-review
 	}
 });
 
+const loopProbeVertical: Parameters<typeof renderGraph>[0] = {
+	mode: "live",
+	runId: "r-vprobe",
+	topology: "graph",
+	outcome: "running",
+	elapsedMs: 30_000,
+	pendingCount: 4,
+	errorCount: 0,
+	nodes: [
+		{ id: "r1", inboundEdges: [], state: "succeeded" },
+		{ id: "r2", inboundEdges: [], state: "succeeded" },
+		{ id: "worker-0", inboundEdges: ["r1", "r2"], state: "running", loop: { attempt: 2, maxAttempts: 4 }, edgeStates: { r1: "fired", r2: "fired" } },
+		{ id: "worker-1", inboundEdges: ["r1", "r2"], state: "running", loop: { attempt: 2, maxAttempts: 4 }, edgeStates: { r1: "fired", r2: "fired" } },
+		{ id: "worker-2", inboundEdges: ["r1", "r2"], state: "running", loop: { attempt: 2, maxAttempts: 4 }, edgeStates: { r1: "fired", r2: "fired" } },
+		{ id: "worker-3", inboundEdges: ["r1", "r2"], state: "running", loop: { attempt: 2, maxAttempts: 4 }, edgeStates: { r1: "fired", r2: "fired" } },
+	],
+};
+
+test("vertical mode wraps instead of squeezing labels or dropping loop badges (widths 50, 54, 60)", () => {
+	for (const width of [50, 54, 60]) {
+		const out = renderGraph(loopProbeVertical, width, fakeTheme);
+		const plain = stripAnsi(out);
+		assertBalancedAnsi(out, `loopProbeVertical w=${width}`);
+		for (const line of plain.split("\n")) {
+			assert.ok(visibleWidth(line) <= width, `w=${width} exceeded width: ${line}`);
+		}
+		for (let i = 0; i < 4; i++) {
+			const nodeLine = plain.split("\n").find(l => !l.startsWith("↓") && !l.startsWith("  ") && new RegExp(`\\bworker-${i}\\b`).test(l));
+			assert.ok(nodeLine, `w=${width} missing full distinguishable label worker-${i}:\n${plain}`);
+			assert.match(nodeLine, new RegExp(`worker-${i}\\s+↺ 2/4`), `w=${width} missing loop badge next to worker-${i}:\n${nodeLine}`);
+		}
+	}
+});
+
+test("tight horizontal layouts drop verdict text before falling back to vertical", () => {
+	const scenario12DecisionOnly: Parameters<typeof renderGraph>[0] = {
+		mode: "live",
+		runId: "r-snap-dec",
+		topology: "graph",
+		outcome: "running",
+		elapsedMs: 88_000,
+		pendingCount: 4,
+		errorCount: 0,
+		nodes: [
+			{ id: "scout-a", inboundEdges: [], state: "succeeded" },
+			{ id: "scout-b", inboundEdges: [], state: "succeeded" },
+			{ id: "build-a", inboundEdges: ["scout-a"], state: "running", elapsedMs: 45_000, edgeStates: { "scout-a": "fired" }, loop: { attempt: 2, maxAttempts: 4 } },
+			{ id: "build-b", inboundEdges: ["scout-b"], state: "succeeded", edgeStates: { "scout-b": "fired" } },
+			{ id: "test-a", inboundEdges: ["build-a"], state: "parked", edgeStates: { "build-a": "pending" }, loop: { attempt: 2, maxAttempts: 4 } },
+			{ id: "test-b", inboundEdges: ["build-b"], state: "succeeded", edgeStates: { "build-b": "fired" } },
+			{ id: "review-a", inboundEdges: ["test-a"], state: "parked", edgeStates: { "test-a": "pending" }, loop: { attempt: 2, maxAttempts: 4, lastVerdict: "changes_requested" } },
+			{ id: "review-b", inboundEdges: ["test-b"], state: "succeeded", edgeStates: { "test-b": "fired" } },
+			{ id: "merge", inboundEdges: ["review-a", "review-b"], state: "waiting", edgeStates: { "review-a": "pending", "review-b": "fired" } },
+		],
+	};
+
+	for (const width of [80, 100, 160]) {
+		const plain = stripAnsi(renderGraph(scenario12DecisionOnly, width, fakeTheme));
+		assert.match(plain, /▶/, `scenario12DecisionOnly at w=${width} must stay horizontal\n${plain}`);
+		assert.doesNotMatch(plain, /^↓/m, `scenario12DecisionOnly at w=${width} must not fall back to vertical\n${plain}`);
+		assert.match(plain, /↺ 2\/4/, `scenario12DecisionOnly at w=${width} must keep loop badge`);
+		assertConnectorIntegrity(plain, `scenario12DecisionOnly w=${width}`);
+		for (const line of plain.split("\n")) assert.ok(visibleWidth(line) <= width);
+	}
+
+	const scenario12AllVerdicts: Parameters<typeof renderGraph>[0] = {
+		...scenario12DecisionOnly,
+		nodes: scenario12DecisionOnly.nodes.map(n =>
+			n.loop ? { ...n, loop: { ...n.loop, lastVerdict: "changes_requested" } } : n,
+		),
+	};
+	const plain100 = stripAnsi(renderGraph(scenario12AllVerdicts, 100, fakeTheme));
+	assert.match(plain100, /▶/, `scenario12AllVerdicts at w=100 must stay horizontal by dropping verdicts\n${plain100}`);
+	assert.doesNotMatch(plain100, /^↓/m);
+	assert.match(plain100, /↺ 2\/4/);
+	assertConnectorIntegrity(plain100, "scenario12AllVerdicts w=100");
+
+	const rootFanoutLoop: Parameters<typeof renderGraph>[0] = {
+		mode: "live",
+		runId: "r-fan-loop",
+		topology: "graph",
+		outcome: "running",
+		pendingCount: 2,
+		errorCount: 0,
+		nodes: [
+			{ id: "root", inboundEdges: [], state: "succeeded", loop: { attempt: 2, maxAttempts: 4, lastVerdict: "changes_requested" } },
+			{ id: "left", inboundEdges: ["root"], state: "running", elapsedMs: 10_000, edgeStates: { root: "fired" } },
+			{ id: "right", inboundEdges: ["root"], state: "succeeded", edgeStates: { root: "fired" } },
+		],
+	};
+	for (const width of [40, 60]) {
+		const plain = stripAnsi(renderGraph(rootFanoutLoop, width, fakeTheme));
+		assert.match(plain, /▶/, `rootFanoutLoop at w=${width} must stay horizontal\n${plain}`);
+		assert.doesNotMatch(plain, /^↓/m);
+		assert.match(plain, /↺ 2\/4/);
+		assertConnectorIntegrity(plain, `rootFanoutLoop w=${width}`);
+		for (const line of plain.split("\n")) assert.ok(visibleWidth(line) <= width);
+	}
+});
+
+test("clean horizontal loop chains keep byte-identical column spacing when gaps have no trunk", () => {
+	const fourNodeLoopChain = renderGraph(
+		{
+			mode: "live",
+			runId: "r-chain4",
+			topology: "chain",
+			outcome: "running",
+			elapsedMs: 60_000,
+			pendingCount: 2,
+			errorCount: 0,
+			nodes: [
+				{ id: "build", inboundEdges: [], state: "succeeded", loop: { attempt: 2, maxAttempts: 4 } },
+				{ id: "review", inboundEdges: ["build"], state: "succeeded", edgeStates: { build: "fired" }, loop: { attempt: 2, maxAttempts: 4, lastVerdict: "approve" } },
+				{ id: "fix", inboundEdges: ["review"], state: "waiting", edgeStates: { review: "pending" }, loop: { attempt: 1, maxAttempts: 4 } },
+				{ id: "audit", inboundEdges: ["fix"], state: "pending", edgeStates: { fix: "pending" }, loop: { attempt: 1, maxAttempts: 4 } },
+			],
+		},
+		100,
+	);
+	assert.equal(
+		fourNodeLoopChain,
+		[
+			"● run r-chain4 · chain · 4 nodes · running · 01:00",
+			"✓ build ──▶ ✓ review    ╌╌▶ ◌ fix ╌╌▶ ◌ audit",
+			"↺ 2/4       ↺ 2/4 (approve) ↺ 1/4     ↺ 1/4",
+			"2 pending · 0 errors · bootstrap_status",
+		].join("\n"),
+	);
+
+	const chainLoopVerdict = renderGraph(
+		{
+			mode: "live",
+			runId: "r-chain2v",
+			topology: "chain",
+			outcome: "running",
+			elapsedMs: 15_000,
+			pendingCount: 1,
+			errorCount: 0,
+			nodes: [
+				{ id: "build", inboundEdges: [], state: "parked", loop: { attempt: 2, maxAttempts: 4, lastVerdict: "changes_requested" } },
+				{ id: "review", inboundEdges: ["build"], state: "running", elapsedMs: 5_000, edgeStates: { build: "pending" }, loop: { attempt: 2, maxAttempts: 4, lastVerdict: "changes_requested" } },
+			],
+		},
+		100,
+	);
+	assert.equal(
+		chainLoopVerdict,
+		[
+			"● run r-chain2v · chain · 2 nodes · running · 00:15",
+			"⏸ build               ╌╌▶ ● review 00:05",
+			"↺ 2/4 (changes_requested) ↺ 2/4 (changes_requested)",
+			"1 pending · 0 errors · bootstrap_status",
+		].join("\n"),
+	);
+});
+
 test("property test: deterministic fixture and generated graphs never drop nodes, exceed width, or break ANSI", () => {
 	function mulberry32(seed: number) {
 		let a = seed >>> 0;
@@ -1100,10 +1256,13 @@ test("property test: deterministic fixture and generated graphs never drop nodes
 		{ name: "Sample F", model: sampleF },
 		{ name: "Sample G", model: sampleG },
 		{ name: "Skip+Loop", model: sampleSkipLoop },
+		{ name: "LoopProbeVertical", model: loopProbeVertical },
 	];
 
 	for (const { name, model } of [...fixtures, ...generated]) {
-		for (const width of [60, 100, 160]) {
+		const widths = name === "LoopProbeVertical" ? [50, 54, 60] : [60, 100, 160];
+		const nodeById = new Map(model.nodes.map(n => [n.id, n]));
+		for (const width of widths) {
 			const detailed1 = renderGraphWithLines(model, width, fakeTheme);
 			const out1 = renderGraph(model, width, fakeTheme);
 			const out2 = renderGraph(model, width, fakeTheme);
@@ -1119,9 +1278,11 @@ test("property test: deterministic fixture and generated graphs never drop nodes
 				assert.ok(visibleWidth(line) <= width, `${name} w=${width} line width ${visibleWidth(line)} > ${width}: ${line}`);
 			}
 
+			const isHorizontal = plain.includes("▶");
 			// nodeIds list only actually drawn nodes, and drawn + hidden === total
 			const seenNodeIds = new Set<string>();
-			for (const bodyLine of detailed1.keptBody) {
+			for (let idx = 0; idx < detailed1.keptBody.length; idx++) {
+				const bodyLine = detailed1.keptBody[idx];
 				const plainBodyLine = stripAnsi(bodyLine.text);
 				for (const id of bodyLine.nodeIds) {
 					assert.ok(!seenNodeIds.has(id), `${name} w=${width}: duplicate nodeId ${id}`);
@@ -1129,10 +1290,23 @@ test("property test: deterministic fixture and generated graphs never drop nodes
 					const escaped = id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 					const exactRe = new RegExp(`(?:^|\\s)[◌●✓◐✗⊘↷⊗!⏸] ${escaped}(?:$|\\s)`);
 					if (!exactRe.test(plainBodyLine)) {
-						// Truncated node on a tight vertical row still draws its glyph and a prefix of id + "…"
-						const tokens = [...plainBodyLine.matchAll(/(?:^|\s)[◌●✓◐✗⊘↷⊗!⏸] ([^\s…]+)…]?/g)].map(m => m[1]);
-						const matchesPrefix = tokens.some(tok => id.startsWith(tok));
-						assert.ok(matchesPrefix, `${name} w=${width}: nodeId ${id} (or prefix) missing from its own line: ${plainBodyLine}`);
+						// Truncated node on a tight compact row must still keep at least 6 chars of id prefix + "…"
+						const tokens = [...plainBodyLine.matchAll(/(?:^|\s)[◌●✓◐✗⊘↷⊗!⏸] ([^\s…]+…)/g)].map(m => m[1]);
+						const matchesPrefix = tokens.some(tok => {
+							const stem = tok.slice(0, -1);
+							return stem.length >= Math.min(id.length, 6) && id.startsWith(stem);
+						});
+						assert.ok(matchesPrefix, `${name} w=${width}: nodeId ${id} missing or ambiguously truncated on line: ${plainBodyLine}`);
+					}
+					const node = nodeById.get(id)!;
+					if (node.loop) {
+						const badge = `↺ ${node.loop.attempt}/${node.loop.maxAttempts}`;
+						if (isHorizontal) {
+							const annPlain = stripAnsi(detailed1.keptBody[idx + 1]?.text ?? "");
+							assert.ok(annPlain.includes(badge), `${name} w=${width}: horizontal loop badge ${badge} missing below ${id}\n${plain}`);
+						} else {
+							assert.ok(plainBodyLine.includes(badge), `${name} w=${width}: vertical loop badge ${badge} missing on ${id}'s line: ${plainBodyLine}`);
+						}
 					}
 				}
 			}
@@ -1141,7 +1315,7 @@ test("property test: deterministic fixture and generated graphs never drop nodes
 			assert.equal(moreCount, detailed1.hiddenNodes, `${name} w=${width}: +N more must equal hiddenNodes`);
 			assert.equal(seenNodeIds.size + moreCount, model.nodes.length, `${name} w=${width}: drawn (${seenNodeIds.size}) + more (${moreCount}) !== ${model.nodes.length}\n${plain}`);
 
-			// ANSI color survives on every live node line and edge line
+			// ANSI color survives on every live node line
 			if (model.mode !== "plan") {
 				for (const bodyLine of detailed1.keptBody) {
 					if (bodyLine.nodeIds.length > 0) {
@@ -1150,7 +1324,7 @@ test("property test: deterministic fixture and generated graphs never drop nodes
 				}
 			}
 
-			if (plain.includes("▶")) {
+			if (isHorizontal) {
 				assertConnectorIntegrity(plain, `${name} w=${width}`);
 			}
 		}
