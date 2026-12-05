@@ -7044,7 +7044,7 @@ test("Ticket 03 Part 1 (P1-1): command-runner waiting watcher parity (loop failu
 		assert.equal(st.agents.find(a => a.node_id === "after_cmd")?.execution, "blocked");
 	});
 
-	for (const poll of ["cancelTimer", "predecessor watcher"] as const) await t.test(`${poll} independently settles an idle command node with its own disposition`, async t => {
+	for (const poll of ["cancel", "predecessor"] as const) await t.test(`${poll} poll independently settles an idle command node with its own disposition`, async t => {
 		const f = serviceFixture(t, ["first"], { independentStateRoots: true });
 		const run = await f.service.generate({
 			topology: "graph",
@@ -7060,25 +7060,25 @@ test("Ticket 03 Part 1 (P1-1): command-runner waiting watcher parity (loop failu
 		assert.equal(run.status, "applied", run.error);
 		const afterEntry = run.pane_manifest.find(e => e.node_id === "after_cmd")!;
 		// Run one poll only, without letting the other guard hide a regression.
-		const ticks = new Map<number, () => void>();
-		const setRealInterval = globalThis.setInterval;
-		const interval = t.mock.method(globalThis, "setInterval", (tick: () => void, ms: number) => {
-			if (ms === 10 || ms === 100) ticks.set(ms, tick);
-			return setRealInterval(tick, ticks.has(ms) ? 60_000 : ms);
-		});
+		const ticks = new Map<string, () => void>();
 		let stopped = false;
 		const afterCmd = createCommandDriver(join(run.session_dir, `${afterEntry.instance_id}.config.json`), {
-			pollMs: 10, skipComsServer: true, onShutdown: () => { stopped = true; },
+			skipComsServer: true, onShutdown: () => { stopped = true; },
+			scheduleIdlePoll: (kind, tick) => {
+				ticks.set(kind, tick);
+				return setInterval(() => {}, 60_000); // Driver owns timer cleanup; the test drives the tick.
+			},
 		});
 		t.after(() => afterCmd.shutdown("reload"));
-		try { await afterCmd.start(); } finally { interval.mock.restore(); }
-		assert.equal(ticks.size, 2, "expected both cancel and predecessor polls");
+		await afterCmd.start();
+		const tick = ticks.get(poll);
+		assert.ok(tick, `expected the ${poll} poll to be scheduled`);
 
 		atomicJson(
 			dispositionPath(run.session_dir, afterEntry.instance_id),
 			dispositionRecord({ ...afterCmd.config, task_id: run.task_id }, "blocked", "Dispatcher propagated blocked", [], new Date().toISOString()),
 		);
-		ticks.get(poll === "cancelTimer" ? 10 : 100)!();
+		tick();
 		assert.equal(stopped, true, `${poll} must settle on its own without the other poll`);
 		const st = f.service.status(run.task_id, f.cwd);
 		assert.equal(st.agents.find(a => a.node_id === "after_cmd")?.execution, "blocked");
@@ -7536,21 +7536,23 @@ test("Ticket 03 Part 3 (P1-3): parked loop command node restart parity (target, 
 		} finally { clearTimeout(timer); }
 	};
 
-	await t.test("a restarted loop command with an undelivered result stays live without rerunning", async t => {
+	await t.test("an undelivered loop command exits on restart and redelivery followed by rejection surfaces needs_attention", async t => {
 		const f = serviceFixture(t, [], { independentStateRoots: true });
 		const runs = join(f.cwd, "attempts.json");
 		const run = await f.service.generate({
 			topology: "graph", task: "Restart with undelivered result", project_cwd: f.cwd, cleanup: "manual",
 			agents: [
 				{ kind: "command", node_id: "build", command: process.execPath, args: ["-e", countScript(runs)] },
-				{ kind: "command", node_id: "review", command: "/bin/true", depends_on: ["build"], decision: { on_reject: "build" } },
+				{ kind: "command", node_id: "review", command: "/bin/false", depends_on: ["build"], decision: { on_reject: "build" } },
 			],
 		});
 		assert.equal(run.status, "applied", run.error);
-		const entry = run.pane_manifest[0];
+		const [entry, reviewer] = run.pane_manifest;
 		const path = join(run.session_dir, `${entry.instance_id}.config.json`);
 		const driver = createCommandDriver(path, { skipComsServer: true, sendComs: async () => ({ delivered: false, error: "coms: unreachable: offline" }) });
 		t.after(() => driver.shutdown("reload"));
+		const review = commandFromConfig(t, join(run.session_dir, `${reviewer.instance_id}.config.json`), { pollMs: 10 });
+		await review.start();
 		await driver.start();
 		await driver.beforeStart();
 		await settleWithin("original build after failed delivery", driver);
@@ -7558,10 +7560,35 @@ test("Ticket 03 Part 3 (P1-3): parked loop command node restart parity (target, 
 		const completion = readJson<WorkerCompletion>(result);
 		assert.equal(completion.delivery, "failed");
 
-		const restarted = commandFromConfig(t, path, { pollMs: 10 });
-		await restarted.start();
-		await restarted.beforeStart();
-		await assertStillParked(restarted, "build after undelivered result");
+		const runner = fileURLToPath(new URL("./command-runner.ts", import.meta.url));
+		const restarted = spawn(process.execPath, [runner, "--bootstrap-worker-config", path], { cwd: f.cwd, stdio: "ignore" });
+		t.after(() => { if (restarted.exitCode === null && restarted.signalCode === null) restarted.kill("SIGKILL"); });
+		await waitForCondition(() => restarted.exitCode !== null || restarted.signalCode !== null, "undelivered command runner to exit");
+		assert.equal(restarted.exitCode, 0);
+		assert.equal(readJson<{ pid: number }>(readyPath(run.session_dir, entry.instance_id)).pid, restarted.pid, "restart published its own readiness");
+
+		let prompt: string | undefined;
+		const sender = "test-dispatcher";
+		const recovered = await f.service.recover(run.task_id, { action: "retry_delivery", agent: "review" }, {
+			senderSession: sender,
+			wake: async (_target, content) => { prompt = content; },
+		});
+		assert.equal(recovered.delivery?.transport, "acknowledged", recovered.refused ?? recovered.delivery?.error);
+		assert.ok(prompt);
+		const wake = { messageType: "custom", message: { customType: "coms-inbound", details: { sender_session: sender }, content: prompt } };
+		await review.beforeStart(wake);
+		const claimPath = handoffClaimPath(run.session_dir, reviewer.attempt_id!, entry.instance_id);
+		const claim = readFileSync(claimPath, "utf8");
+		const reviewResult = resultPath(run.session_dir, reviewer.attempt_id!);
+		const rejection = readFileSync(reviewResult, "utf8");
+		assert.equal(JSON.parse(rejection).result.outputs.verdict, "changes_requested");
+		await review.beforeStart(wake);
+		assert.equal(readFileSync(claimPath, "utf8"), claim);
+		assert.equal(readFileSync(reviewResult, "utf8"), rejection);
+
+		const status = await f.service.waitForStatus(run.task_id, 2000, f.cwd);
+		assert.equal(status.outcome.state, "needs_attention", JSON.stringify(status.agents));
+		assert.match(status.agents.find(a => a.node_id === "review")?.execution_reason ?? "", /feedback edge.*dead.*build.*exited/i);
 		assert.deepEqual(readJson(runs), [entry.attempt_id]);
 		assert.deepEqual(readJson(result), completion);
 	});

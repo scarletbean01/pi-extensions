@@ -79,6 +79,8 @@ export interface CommandDriverOptions {
 	processGroupAlive?: (pgid: number, leaderStartTime?: string) => boolean;
 	writeProcessGroup?: (path: string, text: string, durable: boolean) => boolean;
 	beforeOutcomeClaim?: () => void;
+	/** Lets tests drive cancellation and predecessor polls independently of wall-clock timing. */
+	scheduleIdlePoll?: (kind: "cancel" | "predecessor", tick: () => void, intervalMs: number) => ReturnType<typeof setInterval>;
 	/** Test-only barrier awaited inside the pre-release loop before checking `release.json`. */
 	holdRelease?: Promise<void>;
 }
@@ -528,6 +530,8 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 	};
 
 	const pollIntervalMs = options.pollMs ?? 50;
+	const scheduleIdlePoll: NonNullable<CommandDriverOptions["scheduleIdlePoll"]> =
+		options.scheduleIdlePoll ?? ((_kind, tick, intervalMs) => setInterval(tick, intervalMs));
 	const killPg = options.killProcessGroup ?? killProcessGroup;
 	const pgAlive = options.processGroupAlive ?? processGroupAlive;
 	const writePg = options.writeProcessGroup ?? publishExclusive;
@@ -1770,7 +1774,7 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 		const predecessors = config.topology === "graph" ? graphPredecessors(config) : undefined;
 		const upstreamInstances = predecessors ? graphAncestors(predecessors, inboundSources) : (awaitedLoop?.members ?? inboundSources);
 		const sourcePaths = new Map(inboundSources.map(src => [src, predecessors ? graphAncestors(predecessors, [src]) : upstreamInstances]));
-		predecessorTimer = setInterval(() => {
+		predecessorTimer = scheduleIdlePoll("predecessor", () => {
 			if (completed || started || holdForAttention) return;
 			const ownDisposition = dispositionPath(config.session_dir, activeKey(config));
 			if (existsSync(ownDisposition)) {
@@ -2048,14 +2052,14 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 						if (existingOwn.state === "admitted") ownershipAdmitted = true;
 					} catch { /* retain unusable ownership record */ }
 				}
-				if (finalized) {
-					if (ownershipAdmitted) persistOwnership("released");
+				// Without settled delivery a restarted command runner cannot re-park for revisions.
+				// Exit so a rejected review surfaces the dead feedback edge instead of waiting indefinitely.
+				if (finalized || !delivered) {
+					if (finalized && ownershipAdmitted) persistOwnership("released");
 					heartbeat();
 					settleNow();
 					return;
 				}
-				// Keep the loop member alive after reload, but only park for revision if delivery settled.
-				started = !delivered;
 				heartbeat();
 			}
 			if (!completed) {
@@ -2129,13 +2133,13 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 
 			heartbeatTimer = setInterval(() => heartbeat(), 1000);
 			heartbeatTimer.unref?.();
-			cancelTimer = setInterval(() => {
+			cancelTimer = scheduleIdlePoll("cancel", () => {
 				if (completed) {
 					const loop = ownLoop(config);
-					if (!loop || holdForAttention) return;
+					if (!loop || !delivered || holdForAttention) return;
 					try {
 						let finalization = readFinalization(config.session_dir, config.task_id, loop, config.instance_id);
-						if (!finalization && delivered) {
+						if (!finalization) {
 							const nextAttempt = attemptNumber(config.attempt_id) + 1;
 							if (revisionReserved(config.session_dir, config.task_id, loop, nextAttempt)) {
 								const next = { ...config, attempt_id: attemptKey(config.review_plan, config.instance_id, nextAttempt) };
