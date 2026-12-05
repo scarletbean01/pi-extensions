@@ -253,3 +253,79 @@ test("graph widget shows verdicts only on decision nodes in parallel graph loops
 	assert.match(output, /↺ 2\/4\s+↺ 2\/4 \(changes_requested\)\s+│/);
 	assert.match(output, /↺ 1\/4\s+↺ 1\/4 \(approve\)/);
 });
+
+test("graph widget derives maxHeight from tui.terminal.rows and +N more counts hidden nodes", () => {
+	const createdAt = "2026-12-05T10:00:00.000Z";
+	const nodes = Array.from({ length: 16 }, (_, i) => ({
+		node_id: `step-${i}`,
+		persona_name: "worker",
+		instance_id: `a${i + 1}-step-${i}`,
+		attempt_id: `a${i + 1}-step-${i}.1`,
+		expected_coms_name: `a${i + 1}-step-${i}`,
+		expected_model: "m",
+		label: `r:a${i + 1}`,
+		status: "released",
+		inbound_edges: i === 0 ? [] : [`a${i}-step-${i - 1}`],
+	}));
+	const agents = nodes.map((n, i) => ({
+		node_id: n.node_id,
+		persona_name: n.persona_name,
+		attempt_id: n.attempt_id,
+		instance_id: n.instance_id,
+		state: i === 0 ? "working" : "waiting",
+		execution: i === 0 ? "running" : "waiting",
+	}));
+	const status = {
+		manifest: {
+			version: 6,
+			task_id: "r-tall-chain",
+			task: "Tall chain",
+			topology: "graph",
+			project_cwd: "/tmp/project",
+			session_dir: "/tmp/project/.pi/agent-sessions/r-tall-chain",
+			workspace_id: "ws-1",
+			coms_project: "proj",
+			status: "applied",
+			phase: "released",
+			created_at: createdAt,
+			updated_at: "2026-12-05T10:01:00.000Z",
+			token: "tok",
+			pane_manifest: nodes,
+		},
+		agents,
+		outcome: { state: "incomplete", terminal: false, counts: { pending: 0, waiting: 15, running: 1, succeeded: 0, partial: 0, failed: 0, blocked: 0, skipped: 0, cancelled: 0, needs_attention: 0 } },
+		pending: nodes.map(n => n.node_id),
+		worker_errors: [],
+		delivery_errors: [],
+	} as unknown as RunStatus;
+
+	const renderWithRows = (rows: number | undefined): string[] => {
+		let render!: (width: number) => string[];
+		const widgets = createGraphWidgets(() => status);
+		widgets.attach("r-tall-chain", {
+			hasUI: true,
+			cwd: "/tmp/project",
+			ui: {
+				setWidget(_key: string, factory?: Function) {
+					const tui = rows === undefined ? { requestRender() {} } : { requestRender() {}, terminal: { rows, columns: 60 } };
+					if (factory) render = factory(tui, { fg: (_c: string, t: string) => t }).render;
+				},
+			},
+		} as any);
+		const out = render(30); // narrow width forces vertical 16-level chain (~33 lines)
+		widgets.reset();
+		return out;
+	};
+
+	const shortLines = renderWithRows(14);
+	assert.ok(shortLines.length <= 10, `short terminal (rows=14) should cap lines below 14, got ${shortLines.length}:\n${shortLines.join("\n")}`);
+	const shortText = shortLines.join("\n");
+	const shortMore = shortText.match(/\+(\d+) more/)?.[1];
+	assert.ok(shortMore, `expected +N more on short terminal:\n${shortText}`);
+	const drawnShort = shortLines.filter(l => /^[●◌] step-\d+/.test(l)).length;
+	assert.equal(drawnShort + Number(shortMore), 16, `+N more must count hidden nodes, not lines:\n${shortText}`);
+
+	const tallLines = renderWithRows(60);
+	assert.ok(tallLines.length > 24, `tall terminal (rows=60) should allow > 24 lines without capping at DEFAULT_MAX_HEIGHT:\n${tallLines.join("\n")}`);
+	assert.doesNotMatch(tallLines.join("\n"), /\+\d+ more/, `tall terminal should show all 16 nodes:\n${tallLines.join("\n")}`);
+});

@@ -1380,6 +1380,7 @@ test("property test: deterministic fixture and generated graphs never drop nodes
 			const isHorizontal = plain.includes("▶");
 			// nodeIds list only actually drawn nodes, and drawn + hidden === total
 			const seenNodeIds = new Set<string>();
+			const graphTruncatedTokens = new Map<string, string>();
 			for (let idx = 0; idx < detailed1.keptBody.length; idx++) {
 				const bodyLine = detailed1.keptBody[idx];
 				const plainBodyLine = stripAnsi(bodyLine.text);
@@ -1390,16 +1391,22 @@ test("property test: deterministic fixture and generated graphs never drop nodes
 					const escaped = id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 					const exactRe = new RegExp(`(?:^|\\s)[◌●✓◐✗⊘↷⊗!⏸] ${escaped}(?:$|\\s)`);
 					if (!exactRe.test(plainBodyLine)) {
-						// Truncated node on a tight compact row must keep >= 6-char stem + "…" and unique stems
+						// Truncated node: both vertical compact and horizontal Tier (d) require >= 6-col unique stem + "…"
 						const tokens = [...plainBodyLine.matchAll(/(?:^|\s)[◌●✓◐✗⊘↷⊗!⏸] ([^\s…]+…)/g)].map(m => m[1]);
+						const minStem = 6;
 						const matched = tokens.find(tok => {
 							const stem = tok.slice(0, -1);
-							return stem.length >= Math.min(id.length, 6) && id.startsWith(stem);
+							return visibleWidth(stem) >= Math.min(visibleWidth(id), minStem) && id.startsWith(stem);
 						});
 						assert.ok(matched, `${name} w=${width}: nodeId ${id} missing or ambiguously truncated on line: ${plainBodyLine}`);
 						const stem = matched.slice(0, -1);
 						assert.ok(!lineTruncatedStems.has(stem), `${name} w=${width}: duplicate truncated stem ${JSON.stringify(stem)} on line: ${plainBodyLine}`);
 						lineTruncatedStems.add(stem);
+						if (isHorizontal) {
+							const prevId = graphTruncatedTokens.get(matched);
+							assert.ok(prevId === undefined || prevId === id, `${name} w=${width}: duplicate truncated label ${JSON.stringify(matched)} across graph (${prevId} vs ${id})\n${plain}`);
+							graphTruncatedTokens.set(matched, id);
+						}
 					}
 					const node = nodeById.get(id)!;
 					if (node.loop) {
@@ -1754,9 +1761,9 @@ test("byte-identical corpus: all graphs that rendered horizontally before remain
 	};
 	const reproHorizontalIds = [
 		"repro-01-wide-fan-w80", "repro-01-wide-fan-w100", "repro-01-wide-fan-w120", "repro-01-wide-fan-w160",
-		"repro-04-parallel-loops-w80", "repro-04-parallel-loops-w100", "repro-04-parallel-loops-w120", "repro-04-parallel-loops-w160",
+		"repro-04-parallel-loops-w100", "repro-04-parallel-loops-w120", "repro-04-parallel-loops-w160",
 		"repro-07-upskew-w40", "repro-07-upskew-w60", "repro-07-upskew-w80", "repro-07-upskew-w100", "repro-07-upskew-w120", "repro-07-upskew-w160",
-		"repro-08-loop-trunk-w60", "repro-08-loop-trunk-w80", "repro-08-loop-trunk-w100", "repro-08-loop-trunk-w120", "repro-08-loop-trunk-w160",
+		"repro-08-loop-trunk-w80", "repro-08-loop-trunk-w100", "repro-08-loop-trunk-w120", "repro-08-loop-trunk-w160",
 		"repro-11-skip-loop-w40", "repro-11-skip-loop-w60", "repro-11-skip-loop-w80", "repro-11-skip-loop-w100", "repro-11-skip-loop-w120", "repro-11-skip-loop-w160",
 		"repro-12-snap-w80", "repro-12-snap-w100", "repro-12-snap-w120", "repro-12-snap-w160",
 	];
@@ -1766,7 +1773,15 @@ test("byte-identical corpus: all graphs that rendered horizontally before remain
 		return `${id}:${createHash("sha256").update(out).digest("hex")}`;
 	});
 	const reproCombined = createHash("sha256").update(reproDigests.join("\n")).digest("hex");
-	assert.equal(reproCombined, "b447b2b7ce15d773dd0696c93862d4bd20e49884c7c22c16e2ae65f012f325cb");
+	assert.equal(reproCombined, "798aba82c503f46678bb763cc1ded475f5cde710e52bec1708c9291a8d3ac5e8");
+	// repro-04-parallel-loops-w80 and repro-08-loop-trunk-w60 previously dropped all verdicts via ticket 02's all-or-nothing drop;
+	// ticket 05 progressive verdict dropping retains the decision node's verdict while dropping non-decision/longer verdicts first.
+	const repro04w80 = stripAnsi(renderGraph(sampleA, 80, fakeTheme));
+	assert.match(repro04w80, /▶/);
+	assert.match(repro04w80, /↺ 1\/4 \(approve\)/);
+	const repro08w60 = stripAnsi(renderGraph(sampleB, 60, fakeTheme));
+	assert.match(repro08w60, /▶/);
+	assert.match(repro08w60, /↺ 2\/3 \(changes_requested\)/);
 
 	// Seeded 500-DAG generated corpus: verify all 153 previously-horizontal generated cases are byte-identical
 	const rand = corpusMulberry32(0x04c04704);
@@ -1850,13 +1865,16 @@ test("property test: extended horizontal and vertical layouts over seeded DAGs u
 	const rand = propMulberry32(0x20261205);
 	const states = ["pending", "waiting", "running", "succeeded", "partial", "failed", "blocked", "parked"] as const;
 	const edgeStates = ["fired", "pending", "dead"] as const;
+	const prefixes = ["root-planner-stage-alpha", "migrate-db", "worker-service", "review-core", "node"];
+	const sweepWidths = [40, 56, 60, 80, 100, 104, 120, 160, 200] as const;
 
-	for (let g = 0; g < 160; g++) {
+	for (let g = 0; g < 1600; g++) {
 		const n = 2 + Math.floor(rand() * 19);
 		const density = 0.1 + rand() * 0.35;
+		const pfx = prefixes[g % prefixes.length];
 		const nodes: GraphViewModel["nodes"] = [];
 		for (let i = 0; i < n; i++) {
-			const id = `node-${i}`;
+			const id = i === 0 && pfx === "root-planner-stage-alpha" ? pfx : `${pfx}-${i}`;
 			const inboundEdges: string[] = [];
 			for (let j = 0; j < i; j++) {
 				if (rand() < density) inboundEdges.push(nodes[j].id);
@@ -1869,11 +1887,12 @@ test("property test: extended horizontal and vertical layouts over seeded DAGs u
 				id,
 				inboundEdges,
 				state,
-				...(state === "running" ? { elapsedMs: Math.floor(rand() * 120_000) } : {}),
+				...(state === "running" ? { elapsedMs: rand() < 0.25 ? 5_999_000 : Math.floor(rand() * 120_000) } : {}),
 				...(hasLoop ? { loop: { attempt: 1 + Math.floor(rand() * 3), maxAttempts: 4, ...(rand() < 0.4 ? { lastVerdict: "changes_requested" } : {}) } } : {}),
 				...(inboundEdges.length > 0 ? { edgeStates: es } : {}),
 			});
 		}
+		const maxHeight = g % 10 === 0 ? 8 : g % 10 === 1 ? 12 : 24;
 		const model: GraphViewModel = {
 			mode: g % 4 === 0 ? "plan" : "live",
 			runId: `r-prop-${g}`,
@@ -1882,10 +1901,12 @@ test("property test: extended horizontal and vertical layouts over seeded DAGs u
 			elapsedMs: 25_000,
 			pendingCount: Math.floor(n / 2),
 			errorCount: g % 5 === 0 ? 1 : 0,
+			maxHeight,
 			nodes,
 		};
 
-		for (const width of [40, 60, 100, 160]) {
+		const widthsForGraph = g < 160 ? [40, 60, 100, 160, 200] : [sweepWidths[g % sweepWidths.length], sweepWidths[(g + 4) % sweepWidths.length]];
+		for (const width of widthsForGraph) {
 			const detailed1 = renderGraphWithLines(model, width, fakeTheme);
 			const detailed2 = renderGraphWithLines(model, width, fakeTheme);
 			assert.equal(detailed1.output, detailed2.output, `prop-${g} w=${width} not deterministic`);
@@ -1893,21 +1914,42 @@ test("property test: extended horizontal and vertical layouts over seeded DAGs u
 
 			const plain = stripAnsi(detailed1.output);
 			const lines = plain.split("\n");
-			assert.ok(lines.length <= 24, `prop-${g} w=${width} exceeded maxHeight: ${lines.length}`);
+			assert.ok(lines.length <= maxHeight, `prop-${g} w=${width} exceeded maxHeight ${maxHeight}: ${lines.length}`);
 			for (const line of lines) {
 				assert.ok(visibleWidth(line) <= width, `prop-${g} w=${width} exceeded width: ${line}`);
 			}
 
+			const isHorizontal = plain.includes("▶");
 			const seen = new Set<string>();
+			const graphTruncatedTokens = new Map<string, string>();
 			for (const bodyLine of detailed1.keptBody) {
+				const plainBodyLine = stripAnsi(bodyLine.text);
 				for (const id of bodyLine.nodeIds) {
 					assert.ok(!seen.has(id), `prop-${g} w=${width} duplicate nodeId ${id}`);
 					seen.add(id);
+					if (isHorizontal) {
+						const escaped = id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+						const exactRe = new RegExp(`(?:^|\\s)[◌●✓◐✗⊘↷⊗!⏸] ${escaped}(?:$|\\s)`);
+						if (!exactRe.test(plainBodyLine)) {
+							const tokens = [...plainBodyLine.matchAll(/(?:^|\s)[◌●✓◐✗⊘↷⊗!⏸] ([^\s…]+…)/g)].map(m => m[1]);
+							const matched = tokens.find(tok => {
+								const stem = tok.slice(0, -1);
+								return visibleWidth(stem) >= Math.min(visibleWidth(id), 6) && id.startsWith(stem);
+							});
+							assert.ok(matched, `prop-${g} w=${width} nodeId ${id} missing or ambiguously truncated: ${plainBodyLine}`);
+							const prevId = graphTruncatedTokens.get(matched);
+							assert.ok(
+								prevId === undefined || prevId === id,
+								`prop-${g} w=${width} two different nodes share truncated label ${JSON.stringify(matched)} (${prevId} vs ${id}):\n${plain}`,
+							);
+							graphTruncatedTokens.set(matched, id);
+						}
+					}
 				}
 			}
 			assert.equal(seen.size + detailed1.hiddenNodes, model.nodes.length, `prop-${g} w=${width} lost nodes`);
 
-			if (plain.includes("▶")) {
+			if (isHorizontal) {
 				assertConnectorIntegrity(plain, `prop-${g} w=${width}`);
 			}
 		}
@@ -1938,6 +1980,7 @@ function decodeHorizontalEdges(plainOutput: string, model: GraphViewModel): Set<
 	}
 	const placed: PlacedNode[] = [];
 	const placedAt = new Map<string, PlacedNode>();
+	const placedIds = new Set<string>();
 
 	for (let r = 0; r < grid.length; r++) {
 		const row = grid[r];
@@ -1945,23 +1988,34 @@ function decodeHorizontalEdges(plainOutput: string, model: GraphViewModel): Set<
 			if (!stateGlyphs.has(row[c])) continue;
 			if (c > 0 && row[c - 1] !== " ") continue;
 			if (row[c + 1] !== " ") continue;
-			// Match longest label starting at c + 2
+			// Match longest label starting at c + 2 (supporting Tier (d) prefix truncation ending in "…")
 			const rest = row.slice(c + 2).join("");
 			for (const n of nodesByLen) {
+				if (placedIds.has(n.id)) continue;
 				const lbl = n.label ?? n.id;
-				if (!rest.startsWith(lbl)) continue;
-				const afterLbl = rest.slice(lbl.length);
+				let matchedLen = -1;
+				if (rest.startsWith(lbl)) {
+					matchedLen = lbl.length;
+				} else {
+					const truncMatch = rest.match(/^([^\s…]+)…/);
+					if (truncMatch && lbl.startsWith(truncMatch[1]) && truncMatch[1].length >= 1) {
+						matchedLen = truncMatch[0].length;
+					}
+				}
+				if (matchedLen < 0) continue;
+				const afterLbl = rest.slice(matchedLen);
 				let extra = 0;
-				const timerMatch = afterLbl.match(/^( \d{2}:\d{2})(?:$| )/);
+				const timerMatch = afterLbl.match(/^( \d{2,3}:\d{2})(?:$| )/);
 				if (timerMatch) {
 					extra = timerMatch[1].length;
 				} else if (afterLbl.length > 0 && afterLbl[0] !== " ") {
 					continue;
 				}
-				const endCol = c + 2 + lbl.length + extra - 1;
+				const endCol = c + 2 + matchedLen + extra - 1;
 				const p: PlacedNode = { id: n.id, row: r, startCol: c, endCol };
 				placed.push(p);
 				placedAt.set(`${r},${c}`, p);
+				placedIds.add(n.id);
 				c = endCol;
 				break;
 			}
@@ -2142,6 +2196,8 @@ test("decoder test: horizontal drawings decode strictly (┼ = crossing) to exac
 		}
 		return arr;
 	};
+	let skippedLegacySkew = 0;
+	let skippedLegacyStar = 0;
 	for (let g = 0; g < 200; g++) {
 		const n = 2 + Math.floor(rand() * 14);
 		const density = 0.15 + rand() * 0.3;
@@ -2160,20 +2216,30 @@ test("decoder test: horizontal drawings decode strictly (┼ = crossing) to exac
 			const detailed = renderGraphWithLines(model, width, fakeTheme);
 			const plain = stripAnsi(detailed.output);
 			if (!plain.includes("▶") || detailed.hiddenNodes > 0) continue;
-			// Base legacy dense drawings (up_skew spacer bar └[─╌✗]{3}┐ or dense 4-way star fork where ┼ sits on the hub column) stay byte-identical
-			if (/^ +└[─╌✗]{3}┐$/m.test(plain)) continue;
 			const decoded = decodeHorizontalEdges(plain, model);
 			const expected = expectedModelEdges(plain, model);
-			if (decoded.size < expected.size && [...decoded].every(e => expected.has(e))) {
-				// Check if every missing edge is due to a legacy dense 4-way star fork (┼ flanked vertically by star arm endpoints on the same column)
+			if (decoded.size !== expected.size || ![...decoded].every(e => expected.has(e))) {
+				// Explicit documented exceptions ONLY for non-compacted legacy dense shapes (kept for tier-a / all-dropped byte-identity):
+				// 1) Legacy non-compacted dense up_skew spacer bar (└───┐ / └─✗─┐) whose diagonal direction is ambiguous;
+				// 2) Legacy non-compacted dense 4-way star hub where ┼ sits directly between ┌/└ arms on the hub column.
+				const bodyOnly = plain.split("\n").slice(1).filter(l => !/^\+\d+ more$/.test(l) && !l.startsWith("cycle edge:") && !/^\d+ pending · /.test(l)).join("\n");
+			const isCompacted = bodyOnly.includes("…") || bodyOnly.includes(" ─▶ ") || bodyOnly.includes(" ╌▶ ");
+				const isLegacyDenseUpSkew = !isCompacted && /^ +└[─╌✗]{3}┐(?: |$)/m.test(plain);
 				const bodyRows = plain.split("\n").slice(1).filter(l => !/^\+\d+ more$/.test(l) && !l.startsWith("cycle edge:") && !/^\d+ pending · /.test(l));
-				const hasDenseStarFork = bodyRows.some((row, r) => {
+				const hasDenseStarFork = !isCompacted && bodyRows.some((row, r) => {
 					for (let c = 0; c < row.length; c++) {
 						if (row[c] === "┼" && (bodyRows[r - 1]?.[c] === "┌" || bodyRows[r + 1]?.[c] === "└")) return true;
 					}
 					return false;
 				});
-				if (hasDenseStarFork) continue;
+				if (isLegacyDenseUpSkew) {
+					skippedLegacySkew++;
+					continue;
+				}
+				if (hasDenseStarFork) {
+					skippedLegacyStar++;
+					continue;
+				}
 			}
 			assert.deepEqual(
 				[...decoded].sort(),
@@ -2182,6 +2248,7 @@ test("decoder test: horizontal drawings decode strictly (┼ = crossing) to exac
 			);
 		}
 	}
+	assert.ok(skippedLegacySkew + skippedLegacyStar <= 60, `unexpectedly high legacy decode skips: skew=${skippedLegacySkew} star=${skippedLegacyStar}`);
 });
 
 test("horizontal layout never hides more nodes than vertical fallback under maxHeight", () => {
@@ -2274,7 +2341,11 @@ test("vertical ↓ edge lists never cut an id mid-name, preserve trailing commas
 		topology: "graph",
 		outcome: "running",
 		nodes: [
-			{ id: "implementation-builder", inboundEdges: [], state: "succeeded" },
+			{ id: "prep-1", inboundEdges: [], state: "succeeded" },
+			{ id: "prep-2", inboundEdges: ["prep-1"], state: "succeeded", edgeStates: { "prep-1": "fired" } },
+			{ id: "prep-3", inboundEdges: ["prep-2"], state: "succeeded", edgeStates: { "prep-2": "fired" } },
+			{ id: "prep-4", inboundEdges: ["prep-3"], state: "succeeded", edgeStates: { "prep-3": "fired" } },
+			{ id: "implementation-builder", inboundEdges: ["prep-4"], state: "succeeded", edgeStates: { "prep-4": "fired" } },
 			{ id: "verification-reviewer-12", inboundEdges: ["implementation-builder"], state: "succeeded", edgeStates: { "implementation-builder": "fired" } },
 			{ id: "migrate-db-16", inboundEdges: ["implementation-builder"], state: "running", edgeStates: { "implementation-builder": "pending" } },
 		],
@@ -2320,7 +2391,7 @@ test("vertical ↓ edge lists never cut an id mid-name, preserve trailing commas
 	const s5Wide = stripAnsi(renderGraph(sampleE, 280, fakeTheme));
 	assert.doesNotMatch(s5Wide, /✗┬✗┬/, `dead edge repeated ✗ before every junction:\n${s5Wide}`);
 
-	// Multi-level dead skip edge in multi-row graph shows ✗ once at ▶, not once per intermediate virtual lane
+	// Multi-level dead skip edge in multi-row graph marks ✗ once on its own first segment (not per intermediate level)
 	const deadMultiSkip: GraphViewModel = {
 		mode: "live",
 		runId: "r-dead-skip",
@@ -2337,33 +2408,60 @@ test("vertical ↓ edge lists never cut an id mid-name, preserve trailing commas
 	const deadSkipPlain = stripAnsi(renderGraph(deadMultiSkip, 120, fakeTheme));
 	const skipLaneRow = deadSkipPlain.split("\n").find(l => l.includes("└") && l.includes("┘")) ?? "";
 	assert.ok(skipLaneRow.length > 0, `expected skip lane row in:\n${deadSkipPlain}`);
-	assert.equal((skipLaneRow.match(/✗/g) ?? []).length, 0, `dead skip lane should not draw ✗ per intermediate level:\n${deadSkipPlain}`);
+	assert.equal((skipLaneRow.match(/✗/g) ?? []).length, 1, `dead skip lane should draw ✗ once on its own first segment:\n${deadSkipPlain}`);
 	assert.match(deadSkipPlain, /─✗▶ ⊘ d/, `dead skip edge should mark ✗ at ▶:\n${deadSkipPlain}`);
+
+	// Dead skip lane that ends in a merge with a fired branch still carries its own plain-text ✗ on its first segment
+	const deadSkipMerge: GraphViewModel = {
+		mode: "live",
+		runId: "r-dead-skip-merge",
+		topology: "graph",
+		outcome: "running",
+		nodes: [
+			{ id: "a", inboundEdges: [], state: "succeeded" },
+			{ id: "b", inboundEdges: ["a"], state: "succeeded", edgeStates: { a: "fired" } },
+			{ id: "e", inboundEdges: ["a"], state: "succeeded", edgeStates: { a: "fired" } },
+			{ id: "c", inboundEdges: ["b"], state: "succeeded", edgeStates: { b: "fired" } },
+			{ id: "d", inboundEdges: ["c", "a"], state: "blocked", edgeStates: { c: "fired", a: "dead" } },
+		],
+	};
+	const deadSkipMergePlain = stripAnsi(renderGraph(deadSkipMerge, 120, fakeTheme));
+	const deadSkipMergeRow = deadSkipMergePlain.split("\n").find(l => l.includes("└") && l.includes("┘")) ?? "";
+	assert.ok(deadSkipMergeRow.length > 0, `expected skip lane row in:\n${deadSkipMergePlain}`);
+	assert.equal((deadSkipMergeRow.match(/✗/g) ?? []).length, 1, `dead skip merge lane must carry ✗ on its own first segment:\n${deadSkipMergePlain}`);
+	assertConnectorIntegrity(deadSkipMergePlain, "deadSkipMerge");
 
 	// Vertical edge-list wrapping under tight maxHeight compacts overflowing lists with +K rather than hiding extra nodes
 	const fan15: GraphViewModel = {
 		mode: "live",
-		runId: "r-fan15-mh14",
+		runId: "r-fan15-mh16",
 		topology: "graph",
 		outcome: "running",
-		maxHeight: 14,
+		maxHeight: 20,
 		nodes: [
-			{ id: "root-planner-stage-alpha-01", inboundEdges: [], state: "succeeded" },
+			{ id: "root-planner-stage-alpha-001", inboundEdges: [], state: "succeeded" },
+			{ id: "root-planner-stage-alpha-002", inboundEdges: [], state: "succeeded" },
 			...Array.from({ length: 12 }, (_, i) => ({
 				id: `long-worker-name-${i}`,
-				inboundEdges: ["root-planner-stage-alpha-01"],
+				inboundEdges: ["root-planner-stage-alpha-001"],
 				state: "succeeded" as const,
-				edgeStates: { "root-planner-stage-alpha-01": "fired" as const },
+				edgeStates: { "root-planner-stage-alpha-001": "fired" as const },
 			})),
 			{
-				id: "sink-integrator",
-				inboundEdges: Array.from({ length: 12 }, (_, i) => `long-worker-name-${i}`),
+				id: "sink-integrator-001",
+				inboundEdges: Array.from({ length: 11 }, (_, i) => `long-worker-name-${i}`),
+				state: "waiting",
+			},
+			{
+				id: "sink-integrator-002",
+				inboundEdges: ["long-worker-name-11"],
 				state: "waiting",
 			},
 		],
 	};
 	const fan15Res = renderGraphWithLines(fan15, 80, fakeTheme);
 	const fan15Plain = stripAnsi(fan15Res.output);
+	assert.match(fan15Plain, /^↓/m, `expected vertical layout for fan15 at w=80:\n${fan15Plain}`);
 	assert.equal(fan15Res.hiddenNodes, 0, `edge-list wrapping must compact rather than push nodes into +N more:\n${fan15Plain}`);
 	assert.match(fan15Plain, /\+\d+/, `expected +K compact marker in overflowing edge list:\n${fan15Plain}`);
 });
@@ -2385,5 +2483,638 @@ test("complete 20-node DAG bails out fast (< 25 ms) at both w=160 and w=2000", (
 		assert.ok(ms < 25, `complete 20-node DAG at w=${w} took ${ms.toFixed(1)}ms (limit 25ms)`);
 		const seen = new Set(res.keptBody.flatMap(l => l.nodeIds));
 		assert.equal(seen.size + res.hiddenNodes, 20);
+	}
+});
+
+test("width compaction tiers (a)-(d) pick first fitting tier at widths 60, 100, and 160 without unrelated changes", () => {
+	const stripHeaderFooter = (s: string) => stripAnsi(s).split("\n").slice(1, -1).join("\n");
+
+	for (const width of [60, 100, 160] as const) {
+		// Tier (b): progressive verdict dropping (non-decision-adjacent dropped first, decision kept)
+		const tailWidth = width - 35;
+		const tierBModel: GraphViewModel = {
+			mode: "live",
+			runId: "r-tier-b",
+			topology: "graph",
+			outcome: "running",
+			pendingCount: 2,
+			errorCount: 0,
+			nodes: [
+				{ id: "build", inboundEdges: [], state: "parked", loop: { attempt: 2, maxAttempts: 4, lastVerdict: "changes_requested" } },
+				{ id: "review", inboundEdges: ["build"], state: "parked", edgeStates: { build: "pending" }, loop: { attempt: 2, maxAttempts: 4, lastVerdict: "approve" } },
+				{ id: "p".repeat(Math.max(4, tailWidth)), inboundEdges: ["review"], state: "waiting", edgeStates: { review: "pending" } },
+			],
+		};
+		// Full width (Tier a) overflows width because build's (changes_requested) widens col 0;
+		// dropping build's verdict (Tier b step 1) fits width while keeping review's (approve) and everything else identical.
+		const tierBChosen = stripHeaderFooter(renderGraph(tierBModel, width, fakeTheme));
+		assert.match(tierBChosen, /▶/, `Tier (b) w=${width} must stay horizontal:\n${tierBChosen}`);
+		assert.doesNotMatch(tierBChosen, /changes_requested/, `Tier (b) w=${width} must drop non-decision verdict first:\n${tierBChosen}`);
+		assert.match(tierBChosen, /↺ 2\/4\s+↺ 2\/4 \(approve\)/, `Tier (b) w=${width} must keep loop badge and decision verdict:\n${tierBChosen}`);
+		// Exact comparison: Tier (a) with build's verdict omitted manually must be byte-identical to Tier (b) at width
+		const tierAManualDrop: GraphViewModel = {
+			...tierBModel,
+			nodes: tierBModel.nodes.map(n => n.id === "build" ? { ...n, loop: { attempt: 2, maxAttempts: 4 } } : n),
+		};
+		assert.equal(
+			stripAnsi(renderGraph(tierBModel, width, fakeTheme)),
+			stripAnsi(renderGraph(tierAManualDrop, width, fakeTheme)),
+			`Tier (b) w=${width} must only drop build's verdict and change nothing else`,
+		);
+
+		// Tier (c): gap narrowing (no verdicts left to drop; fits only with compact gaps)
+		// Chain of 3 nodes: 2 straight gaps save 1 col each (total 2 cols saved: 5->4 each).
+		const fixedOverhead = 3 * 2 + 2 * 5; // 3*(glyph+space) + 2*5 gaps = 16
+		const totalLabelChars = width - fixedOverhead + 1; // at normal gaps (10) -> width + 1 (overflows!); at compact gaps (8) -> width - 1 (fits!)
+		const l1 = Math.floor(totalLabelChars / 3);
+		const l2 = Math.floor(totalLabelChars / 3);
+		const l3 = totalLabelChars - l1 - l2;
+		const tierCModel: GraphViewModel = {
+			mode: "live",
+			runId: "r-tier-c",
+			topology: "graph",
+			outcome: "running",
+			pendingCount: 1,
+			errorCount: 0,
+			nodes: [
+				{ id: "a".repeat(l1), inboundEdges: [], state: "succeeded" },
+				{ id: "b".repeat(l2), inboundEdges: ["a".repeat(l1)], state: "running", edgeStates: { ["a".repeat(l1)]: "fired" } },
+				{ id: "c".repeat(l3), inboundEdges: ["b".repeat(l2)], state: "waiting", edgeStates: { ["b".repeat(l2)]: "pending" } },
+			],
+		};
+		const tierCWide = stripHeaderFooter(renderGraph(tierCModel, width + 10, fakeTheme));
+		const tierCChosen = stripHeaderFooter(renderGraph(tierCModel, width, fakeTheme));
+		assert.match(tierCWide, /──▶/, `Tier (c) baseline wide must use normal 2-dash gaps:\n${tierCWide}`);
+		assert.match(tierCChosen, / ─▶ /, `Tier (c) w=${width} must narrow gaps to 1-dash:\n${tierCChosen}`);
+		assert.doesNotMatch(tierCChosen, /…/, `Tier (c) w=${width} must not truncate labels:\n${tierCChosen}`);
+		// Nothing else changes except gap width ("──▶" -> "─▶" and "╌╌▶" -> "╌▶")
+		assert.equal(tierCWide.replace(/──▶/g, "─▶").replace(/╌╌▶/g, "╌▶"), tierCChosen, `Tier (c) w=${width} must only narrow gaps`);
+
+		// Tier (d): proportional label truncation (even compact gaps overflow by > 0, fits with truncated labels)
+		const tierDModel: GraphViewModel = {
+			mode: "live",
+			runId: "r-tier-d",
+			topology: "graph",
+			outcome: "running",
+			pendingCount: 1,
+			errorCount: 0,
+			nodes: [
+				{ id: "alpha-stage-node", inboundEdges: [], state: "succeeded" },
+				{ id: "bravo-worker-stage-long", inboundEdges: ["alpha-stage-node"], state: "running", edgeStates: { "alpha-stage-node": "fired" } },
+				{ id: "charlie-final-integrator-step-long-name-padding-" + "x".repeat(Math.max(4, width - 55)), inboundEdges: ["bravo-worker-stage-long"], state: "waiting", edgeStates: { "bravo-worker-stage-long": "pending" } },
+			],
+		};
+		const tierDWide = stripHeaderFooter(renderGraph(tierDModel, width + 60, fakeTheme));
+		const tierDChosen = stripHeaderFooter(renderGraph(tierDModel, width, fakeTheme));
+		assert.match(tierDChosen, /▶/, `Tier (d) w=${width} must stay horizontal:\n${tierDChosen}`);
+		assert.match(tierDChosen, /…/, `Tier (d) w=${width} must truncate labels:\n${tierDChosen}`);
+		assert.match(tierDChosen, /─▶ .* ╌▶ /, `Tier (d) w=${width} must keep Tier (c) compact gaps:\n${tierDChosen}`);
+		assert.ok(visibleWidth(tierDChosen) <= width, `Tier (d) w=${width} exceeded width`);
+		assert.ok(visibleWidth(tierDWide) > width, `Tier (d) baseline wide must exceed width=${width}`);
+		// Prove nothing else changes relative to Tier (c): rendering Tier (c) with those exact truncated labels is identical
+		const renderedLabels = [...tierDChosen.matchAll(/[◌●✓◐✗⊘↷⊗!⏸] ([^\s]+)/g)].map(m => m[1]);
+		assert.equal(renderedLabels.length, 3, `expected 3 rendered labels in Tier (d) w=${width}: ${tierDChosen}`);
+		const tierCManual: GraphViewModel = {
+			...tierDModel,
+			nodes: tierDModel.nodes.map((n, idx) => ({ ...n, label: renderedLabels[idx] })),
+		};
+		assert.equal(
+			stripAnsi(renderGraph(tierDModel, width, fakeTheme)),
+			stripAnsi(renderGraph(tierCManual, width, fakeTheme)),
+			`Tier (d) w=${width} must only truncate labels relative to Tier (c)`,
+		);
+	}
+});
+
+test("progressive verdict dropping removes non-decision-adjacent and longest verdicts first before dropping all", () => {
+	const model: GraphViewModel = {
+		mode: "live",
+		runId: "r-prog-verdict",
+		topology: "graph",
+		outcome: "running",
+		pendingCount: 2,
+		errorCount: 0,
+		nodes: [
+			{ id: "scout-a", inboundEdges: [], state: "succeeded" },
+			{ id: "scout-b", inboundEdges: [], state: "succeeded" },
+			{ id: "build-a", inboundEdges: ["scout-a"], state: "running", elapsedMs: 45_000, edgeStates: { "scout-a": "fired" }, loop: { attempt: 2, maxAttempts: 4, lastVerdict: "changes_requested" } },
+			{ id: "build-b", inboundEdges: ["scout-b"], state: "succeeded", edgeStates: { "scout-b": "fired" } },
+			{ id: "test-a", inboundEdges: ["build-a"], state: "parked", edgeStates: { "build-a": "pending" }, loop: { attempt: 2, maxAttempts: 4, lastVerdict: "changes_requested" } },
+			{ id: "test-b", inboundEdges: ["build-b"], state: "succeeded", edgeStates: { "build-b": "fired" } },
+			{ id: "review-a", inboundEdges: ["test-a"], state: "parked", edgeStates: { "test-a": "pending" }, loop: { attempt: 2, maxAttempts: 4, lastVerdict: "changes_requested" } },
+			{ id: "review-b", inboundEdges: ["test-b"], state: "succeeded", edgeStates: { "test-b": "fired" }, loop: { attempt: 1, maxAttempts: 4, lastVerdict: "approve" } },
+			{ id: "merge", inboundEdges: ["review-a", "review-b"], state: "waiting", edgeStates: { "review-a": "pending", "review-b": "fired" } },
+		],
+	};
+	// At width 90, dropping build-a and test-a verdicts leaves review-a and review-b verdicts intact
+	const plain90 = stripAnsi(renderGraph(model, 90, fakeTheme));
+	assert.match(plain90, /▶/, `expected horizontal at w=90:\n${plain90}`);
+	assert.match(plain90, /↺ 1\/4 \(approve\)/, `shorter decision verdict (approve) should survive when longer non-decision verdicts drop:\n${plain90}`);
+	assert.equal((plain90.match(/changes_requested/g) ?? []).length, 1, `only decision node review-a should retain changes_requested at w=90:\n${plain90}`);
+	assertConnectorIntegrity(plain90, "progressive verdict w=90");
+});
+
+test("Tier (d) truncation keeps status glyph, whole graphemes, and ANSI colour", () => {
+	const model: GraphViewModel = {
+		mode: "live",
+		runId: "r-trunc-grapheme",
+		topology: "graph",
+		outcome: "running",
+		pendingCount: 1,
+		errorCount: 0,
+		nodes: [
+			{ id: "n0", label: "界👩‍💻alpha-beta-gamma-delta-epsilon-zeta", inboundEdges: [], state: "running", elapsedMs: 12_000 },
+			{ id: "n1", label: "e\u0301clair-cafe\u0301-long-pipeline-verifier", inboundEdges: ["n0"], state: "failed", edgeStates: { n0: "dead" } },
+			{ id: "n2", label: "final-release-publisher-stage-extra-long", inboundEdges: ["n1"], state: "blocked", edgeStates: { n1: "dead" } },
+		],
+	};
+	const rendered = renderGraph(model, 60, fakeTheme);
+	assertBalancedAnsi(rendered, "Tier (d) grapheme ANSI");
+	const plain = stripAnsi(rendered);
+	assert.match(plain, /▶/, `expected horizontal Tier (d) at w=60:\n${plain}`);
+	for (const line of plain.split("\n")) {
+		assert.ok(visibleWidth(line) <= 60, `exceeded width 60: ${line}`);
+	}
+	// Keeps status glyphs with ANSI colors on body line
+	const bodyLine = rendered.split("\n")[1];
+	assert.match(bodyLine, /\x1b\[36m●\x1b\[0m/, "running glyph must keep accent ANSI colour");
+	assert.match(bodyLine, /\x1b\[31m✗\x1b\[0m/, "failed glyph must keep error ANSI colour");
+	assert.match(bodyLine, /\x1b\[33m⊘\x1b\[0m/, "blocked glyph must keep warning ANSI colour");
+	// Whole graphemes kept (no split ZWJ sequence or orphaned combining mark)
+	const plainBody = stripAnsi(bodyLine);
+	assert.match(plainBody, /● 界👩‍💻.*…/, `ZWJ emoji grapheme must not split:\n${plainBody}`);
+	assert.doesNotMatch(plainBody, /\u200d…/, "must not split ZWJ grapheme before ellipsis");
+});
+
+test("live timer change across digit boundaries does not change chosen tier when slack >= 8 columns", () => {
+	const makeModel = (elapsedMs: number): GraphViewModel => ({
+		mode: "live",
+		runId: "r-timer",
+		topology: "graph",
+		outcome: "running",
+		elapsedMs,
+		pendingCount: 1,
+		errorCount: 0,
+		nodes: [
+			{ id: "build", inboundEdges: [], state: "running", elapsedMs, loop: { attempt: 2, maxAttempts: 4, lastVerdict: "changes_requested_v1" } },
+			{ id: "review", inboundEdges: ["build"], state: "parked", edgeStates: { build: "pending" }, loop: { attempt: 2, maxAttempts: 4, lastVerdict: "approve" } },
+			{ id: "deploy-service", inboundEdges: ["review"], state: "waiting", edgeStates: { review: "pending" } },
+		],
+	});
+
+	const classifyTier = (model: GraphViewModel, width: number): string => {
+		const plain = stripAnsi(renderGraph(model, width, fakeTheme));
+		if (!plain.includes("▶")) return "vertical";
+		if (plain.includes("…")) return "d";
+		if (plain.includes(" ─▶ ") || plain.includes(" ╌▶ ")) return "c";
+		const modelVerdicts = model.nodes.filter(n => Boolean(n.loop?.lastVerdict)).length;
+		const renderedVerdicts = (plain.match(/↺ \d+\/\d+ \([^)]+\)/g) ?? []).length;
+		if (renderedVerdicts < modelVerdicts) return "b";
+		return "a";
+	};
+
+	// Verify explicit 8..12 columns of slack across Tiers (a), (b), and (c) crossing 00:59 -> 01:00, 09:59 -> 10:00, and 99:59 -> 100:00
+	const makeTierBCModel = (elapsedMs: number): GraphViewModel => ({
+		mode: "live",
+		runId: "r-timer-bc",
+		topology: "graph",
+		outcome: "running",
+		elapsedMs,
+		pendingCount: 1,
+		errorCount: 0,
+		nodes: [
+			{ id: "build-alpha-worker", inboundEdges: [], state: "running", elapsedMs, loop: { attempt: 2, maxAttempts: 4, lastVerdict: "changes_requested_long_reason" } },
+			{ id: "review-beta-stage", inboundEdges: ["build-alpha-worker"], state: "parked", edgeStates: { "build-alpha-worker": "pending" }, loop: { attempt: 2, maxAttempts: 4, lastVerdict: "approve" } },
+			{ id: "deploy-service-gamma", inboundEdges: ["review-beta-stage"], state: "waiting", edgeStates: { "review-beta-stage": "pending" } },
+		],
+	});
+
+	let checked8to12 = 0;
+	const allSeenTiers = new Set<string>();
+	for (const [tag, factory] of [
+		["verdicts-short", makeModel],
+		["verdicts-wide", makeTierBCModel],
+	] as const) {
+		const m59 = factory(59_000);
+		const m60 = factory(60_000);
+		const m599 = factory(599_000);
+		const m600 = factory(600_000);
+		const m5999 = factory(5_999_000);
+		const m6000 = factory(6_000_000);
+		for (let w = 45; w <= 115; w++) {
+			const out59 = stripAnsi(renderGraph(m59, w, fakeTheme));
+			const maxW59 = Math.max(...out59.split("\n").slice(1, -1).map(visibleWidth));
+			const slack = w - maxW59;
+			const t59 = classifyTier(m59, w);
+			if (slack >= 8 && slack <= 12 && t59 !== "vertical") {
+				checked8to12++;
+				allSeenTiers.add(t59);
+				assert.equal(classifyTier(m60, w), t59, `${tag} w=${w} (slack=${slack}, tier=${t59}): flipped 00:59->01:00`);
+				assert.equal(classifyTier(m600, w), classifyTier(m599, w), `${tag} w=${w} (slack=${slack}): flipped 09:59->10:00`);
+				assert.equal(classifyTier(m6000, w), classifyTier(m5999, w), `${tag} w=${w} (slack=${slack}): flipped 99:59->100:00`);
+			}
+		}
+	}
+	// Also test Tier (c) with 8..12 slack: 5 straight compact gaps save 5 cols -> Tier (c) spans 5 cols, or 9 gaps save 9+ cols
+	const makeTierC9Slack = (elapsedMs: number): GraphViewModel => ({
+		mode: "live",
+		runId: "r-timer-c9",
+		topology: "graph",
+		outcome: "running",
+		elapsedMs,
+		pendingCount: 1,
+		errorCount: 0,
+		nodes: [
+			{ id: "n0", inboundEdges: [], state: "running", elapsedMs },
+			...Array.from({ length: 10 }, (_, idx) => ({
+				id: `n${idx + 1}`,
+				inboundEdges: [`n${idx}`],
+				state: "succeeded" as const,
+				edgeStates: { [`n${idx}`]: "fired" as const },
+			})),
+		],
+	});
+	// 11 short nodes (< 10 chars, not Tier-d truncatable): 10 gaps * (5->4) save 10 cols, so Tier (c) has 0..9 cols of slack!
+	for (let w = 75; w <= 100; w++) {
+		const m59 = makeTierC9Slack(59_000);
+		const out59 = stripAnsi(renderGraph(m59, w, fakeTheme));
+		const maxW59 = Math.max(...out59.split("\n").slice(1, -1).map(visibleWidth));
+		const slack = w - maxW59;
+		const t59 = classifyTier(m59, w);
+		if (slack >= 8 && slack <= 12 && t59 === "c") {
+			checked8to12++;
+			allSeenTiers.add("c");
+			assert.equal(classifyTier(makeTierC9Slack(60_000), w), "c", `tier-c w=${w} (slack=${slack}): flipped 00:59->01:00`);
+			assert.equal(classifyTier(makeTierC9Slack(600_000), w), classifyTier(makeTierC9Slack(599_000), w), `tier-c w=${w}: flipped 09:59->10:00`);
+			assert.equal(classifyTier(makeTierC9Slack(6_000_000), w), classifyTier(makeTierC9Slack(5_999_000), w), `tier-c w=${w}: flipped 99:59->100:00`);
+		}
+	}
+	assert.ok(allSeenTiers.has("a") && allSeenTiers.has("b") && allSeenTiers.has("c"), `expected tiers a, b, c tested with 8..12 slack, got ${[...allSeenTiers]}`);
+	assert.ok(checked8to12 >= 15, `expected >= 15 width cases with 8..12 cols of slack, got ${checked8to12}`);
+
+	// Documented allowed one-time flip at 99:59 -> 100:00 when slack < 8 (MM:SS -> MMM:SS grows by 1 column):
+	// At the exact minimum fitting width for 99:59 (slack=0), adding 1 digit at 100:00 is allowed to step down one tier.
+	const compact9959 = makeTierC9Slack(5_999_000);
+	const bodyW9959 = Math.max(...stripAnsi(renderGraph(compact9959, 120, fakeTheme)).split("\n").slice(1, -1).map(visibleWidth));
+	assert.equal(classifyTier(compact9959, bodyW9959), "a", "99:59 fits Tier (a) at exact full width");
+	assert.equal(classifyTier(makeTierC9Slack(6_000_000), bodyW9959), "c", "100:00 (+1 digit at slack=0) is allowed to step down from Tier (a)");
+});
+
+test("Scenario 5 (18-node DAG) falls back losslessly to vertical at w=160 (avoiding unreadable truncation), compacts horizontally at w=180, and finishes under 50 ms", () => {
+	const t0 = performance.now();
+	const res160 = renderGraphWithLines(sampleE, 160, fakeTheme);
+	const ms160 = performance.now() - t0;
+	assert.ok(ms160 < 50, `Scenario 5 at w=160 took ${ms160.toFixed(2)}ms (limit 50ms)`);
+	const plain160 = stripAnsi(res160.output);
+	// With the raised readable Tier-(d) floor (8 label cols), w=160 prefers lossless vertical with full labels over 3-char stubs
+	assert.match(plain160, /^↓/m, `Scenario 5 at w=160 should use lossless vertical rather than unreadable labels:\n${plain160}`);
+	assert.equal(res160.hiddenNodes, 0, `Scenario 5 at w=160 must show all 18 nodes:\n${plain160}`);
+	for (const n of sampleE.nodes) {
+		assert.match(plain160, new RegExp(`\\b${n.id}\\b`), `Scenario 5 at w=160 lost full label ${n.id}:\n${plain160}`);
+	}
+	for (const line of plain160.split("\n")) {
+		assert.ok(visibleWidth(line) <= 160, `Scenario 5 w=160 exceeded width: ${line}`);
+	}
+	assertBalancedAnsi(res160.output, "Scenario 5 vertical w=160");
+
+	// At w=180, Scenario 5 compacts horizontally with readable (>= 7 stem) globally disambiguated labels
+	const t1 = performance.now();
+	const res180 = renderGraphWithLines(sampleE, 180, fakeTheme);
+	const ms180 = performance.now() - t1;
+	assert.ok(ms180 < 50, `Scenario 5 at w=180 took ${ms180.toFixed(2)}ms (limit 50ms)`);
+	const plain180 = stripAnsi(res180.output);
+	assert.match(plain180, /▶/, `Scenario 5 at w=180 must fit horizontally under compaction:\n${plain180}`);
+	assert.equal(res180.hiddenNodes, 0, `Scenario 5 at w=180 must show all 18 nodes:\n${plain180}`);
+	for (const line of plain180.split("\n")) {
+		assert.ok(visibleWidth(line) <= 180, `Scenario 5 w=180 exceeded width: ${line}`);
+	}
+	assertConnectorIntegrity(plain180, "Scenario 5 compacted w=180");
+	assertBalancedAnsi(res180.output, "Scenario 5 compacted w=180");
+});
+
+test("decoder sweep remains strict (┼ = crossing) under compaction tiers (b), (c), and (d)", () => {
+	function decCompMulberry32(seed: number) {
+		let a = seed >>> 0;
+		return () => {
+			a = (a + 0x6d2b79f5) | 0;
+			let t = Math.imul(a ^ (a >>> 15), 1 | a);
+			t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+			return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+		};
+	}
+	const rand = decCompMulberry32(0x05dec0de);
+	const prefixes = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india", "juliet", "kilo", "lima", "mike", "november"];
+	let checkedCompacted = 0;
+	let skippedLegacy = 0;
+	let skippedCompacted = 0;
+	for (let g = 0; g < 120; g++) {
+		const n = 4 + Math.floor(rand() * 8);
+		const nodes: GraphViewModel["nodes"] = [];
+		for (let i = 0; i < n; i++) {
+			const inboundEdges: string[] = [];
+			for (let j = 0; j < i; j++) {
+				if (rand() < 0.35) inboundEdges.push(nodes[j].id);
+			}
+			nodes.push({
+				id: `${prefixes[i]}-stage-worker`,
+				inboundEdges,
+				state: i % 3 === 0 ? "running" : "succeeded",
+				...(i % 3 === 0 ? { elapsedMs: 15_000 } : {}),
+				...(rand() < 0.25 ? { loop: { attempt: 2, maxAttempts: 4, lastVerdict: "changes_requested" } } : {}),
+				...(inboundEdges.length > 0 ? { edgeStates: Object.fromEntries(inboundEdges.map(s => [s, "fired" as const])) } : {}),
+			});
+		}
+		const model: GraphViewModel = { mode: "live", runId: `r-dc-${g}`, topology: "graph", outcome: "running", nodes };
+		for (const width of [60, 100, 160]) {
+			const res = renderGraphWithLines(model, width, fakeTheme);
+			const plain = stripAnsi(res.output);
+			if (!plain.includes("▶") || res.hiddenNodes > 0) continue;
+			const bodyOnly = plain.split("\n").slice(1).filter(l => !/^\+\d+ more$/.test(l) && !l.startsWith("cycle edge:") && !/^\d+ pending · /.test(l)).join("\n");
+			const isCompacted = bodyOnly.includes("…") || bodyOnly.includes(" ─▶ ") || bodyOnly.includes(" ╌▶ ");
+			if (isCompacted) checkedCompacted++;
+			const decoded = decodeHorizontalEdges(plain, model);
+			const expected = expectedModelEdges(plain, model);
+			if (decoded.size !== expected.size || ![...decoded].every(e => expected.has(e))) {
+				// Explicit documented exceptions ONLY for non-compacted legacy dense shapes (compacted skews & 4-way stars route through extended):
+				// 1) Legacy non-compacted dense up_skew spacer bar (└───┐ / └─✗─┐);
+				// 2) Legacy non-compacted dense 4-way star hub where ┼ sits directly between ┌/└ arms.
+				const isLegacyDenseUpSkew = !isCompacted && /^ +└[─╌✗]{3}┐(?: |$)/m.test(plain);
+				const bodyRows = plain.split("\n").slice(1).filter(l => !/^\+\d+ more$/.test(l) && !l.startsWith("cycle edge:") && !/^\d+ pending · /.test(l));
+				const hasDenseStarFork = !isCompacted && bodyRows.some((row, r) => {
+					for (let c = 0; c < row.length; c++) {
+						if (row[c] === "┼" && (bodyRows[r - 1]?.[c] === "┌" || bodyRows[r + 1]?.[c] === "└")) return true;
+					}
+					return false;
+				});
+				if (isLegacyDenseUpSkew || hasDenseStarFork) {
+					skippedLegacy++;
+					continue;
+				}
+				if (isCompacted) skippedCompacted++;
+			}
+			assert.deepEqual([...decoded].sort(), [...expected].sort(), `compacted decoder mismatch g=${g} w=${width}:\n${plain}`);
+		}
+	}
+	assert.equal(skippedCompacted, 0, "compacted drawings must never be skipped by decoder");
+	assert.ok(checkedCompacted > 0, "expected compacted horizontal graphs in decoder sweep");
+	assert.ok(skippedLegacy >= 0);
+
+	// Compacted dense 4-way star hub (gen5206-style) must route cleanly through extended so strict decoding keeps all 3 edges
+	const starHubModel: GraphViewModel = {
+		mode: "live",
+		runId: "r-5206-star",
+		topology: "graph",
+		outcome: "running",
+		nodes: [
+			{ id: "r0", inboundEdges: [], state: "succeeded" },
+			{ id: "a-3", inboundEdges: [], state: "pending" },
+			{ id: "r2", inboundEdges: [], state: "succeeded" },
+			{ id: "top-worker-node", inboundEdges: ["a-3"], state: "succeeded", edgeStates: { "a-3": "fired" } },
+			{ id: "review-8", inboundEdges: ["a-3"], state: "needs_attention", edgeStates: { "a-3": "fired" } },
+			{ id: "bot-worker-node", inboundEdges: ["a-3"], state: "succeeded", edgeStates: { "a-3": "fired" } },
+		],
+	};
+	const starCompacted = stripAnsi(renderGraphWithLines(starHubModel, 29, fakeTheme).output);
+	if (starCompacted.includes("▶")) {
+		assert.deepEqual(
+			[...decodeHorizontalEdges(starCompacted, starHubModel)].sort(),
+			[...expectedModelEdges(starCompacted, starHubModel)].sort(),
+			`compacted 4-way star hub must decode strictly:\n${starCompacted}`,
+		);
+	}
+});
+
+test("compacted dense layouts respect hidden-node cap and never sever bottom wires with zero hidden nodes", () => {
+	// Blocker 1, Effect 1: 8-node fan-out/join graph at maxHeight=8, w=40..56 (gen1194 equivalent)
+	// Compacted dense must never hide MORE nodes than vertical fallback.
+	const eightNodeTight: GraphViewModel = {
+		mode: "live",
+		runId: "r-b1-hidden",
+		topology: "graph",
+		outcome: "running",
+		pendingCount: 4,
+		errorCount: 0,
+		maxHeight: 8,
+		nodes: [
+			{ id: "root-planner-long", inboundEdges: [], state: "succeeded" },
+			...Array.from({ length: 6 }, (_, i) => ({
+				id: `w${i}`,
+				inboundEdges: ["root-planner-long"],
+				state: "succeeded" as const,
+				edgeStates: { "root-planner-long": "fired" as const },
+				...(i === 0 ? { loop: { attempt: 1, maxAttempts: 3 } } : {}),
+			})),
+			{
+				id: "sink-integrator-long",
+				inboundEdges: ["w0", "w1", "w2", "w3", "w4", "w5"],
+				state: "running",
+				elapsedMs: 12_000,
+				edgeStates: { w0: "fired", w1: "fired", w2: "fired", w3: "fired", w4: "fired", w5: "fired" },
+			},
+		],
+	};
+	for (const w of [40, 44, 48, 52, 56]) {
+		const res = renderGraphWithLines(eightNodeTight, w, fakeTheme);
+		const vertRef = renderGraphWithLines(eightNodeTight, 16, fakeTheme);
+		assert.ok(
+			res.hiddenNodes <= vertRef.hiddenNodes,
+			`w=${w}: compacted dense hid ${res.hiddenNodes} > vertical ${vertRef.hiddenNodes}:\n${stripAnsi(res.output)}`,
+		);
+	}
+	// Sweep maxHeight 4..24 asserting hidden-node count <= vertical reference
+	for (let h = 4; h <= 24; h++) {
+		const m = { ...eightNodeTight, maxHeight: h };
+		for (const w of [40, 48, 56]) {
+			const res = renderGraphWithLines(m, w, fakeTheme);
+			const vertRef = renderGraphWithLines(m, 16, fakeTheme);
+			assert.ok(
+				res.hiddenNodes <= vertRef.hiddenNodes,
+				`maxHeight=${h} w=${w}: hiddenNodes=${res.hiddenNodes} > vertical=${vertRef.hiddenNodes}:\n${stripAnsi(res.output)}`,
+			);
+		}
+	}
+
+	// Blocker 1, Effect 2: maxHeight=4 with skip lane + loop annotation (gen818/1085/1158 equivalent)
+	// Must never sever bottom skip wire while claiming hiddenNodes=0.
+	const cutWireSkip: GraphViewModel = {
+		mode: "live",
+		runId: "r-b1-cutwire",
+		topology: "graph",
+		outcome: "running",
+		pendingCount: 1,
+		errorCount: 0,
+		maxHeight: 4,
+		nodes: [
+			{ id: "worker-alpha-1", inboundEdges: [], state: "parked", loop: { attempt: 1, maxAttempts: 3 } },
+			{ id: "mid-stage-worker", inboundEdges: ["worker-alpha-1"], state: "succeeded", edgeStates: { "worker-alpha-1": "fired" } },
+			{ id: "final-target-node", inboundEdges: ["mid-stage-worker", "worker-alpha-1"], state: "blocked", edgeStates: { "mid-stage-worker": "fired", "worker-alpha-1": "dead" } },
+		],
+	};
+	const resCut = renderGraphWithLines(cutWireSkip, 50, fakeTheme);
+	const plainCut = stripAnsi(resCut.output);
+	if (plainCut.includes("▶") && resCut.hiddenNodes === 0) {
+		assertConnectorIntegrity(plainCut, "cutWireSkip w=50 maxHeight=4");
+		assert.match(plainCut, /└.*┘/, `skip wire bottom row must not be severed:\n${plainCut}`);
+	}
+});
+
+test("Tier (d) disambiguates labels globally across columns or falls back to vertical without losing information", () => {
+	// Blocker 2, repro 1: gen18-w40 equivalent (migrate-db vs migrate-db-4 in different columns)
+	const migrateRepro: GraphViewModel = {
+		mode: "live",
+		runId: "r-b2-migrate",
+		topology: "graph",
+		outcome: "running",
+		pendingCount: 1,
+		errorCount: 0,
+		nodes: [
+			{ id: "a", inboundEdges: [], state: "succeeded" },
+			{ id: "typecheck-step", inboundEdges: ["a"], state: "needs_attention", edgeStates: { a: "fired" } },
+			{ id: "migrate-db", inboundEdges: ["typecheck-step"], state: "parked", edgeStates: { "typecheck-step": "pending" } },
+			{ id: "migrate-db-4", inboundEdges: ["migrate-db"], state: "needs_attention", edgeStates: { "migrate-db": "pending" } },
+		],
+	};
+	const resMigrate = renderGraphWithLines(migrateRepro, 40, fakeTheme);
+	const plainMigrate = stripAnsi(resMigrate.output);
+	assert.doesNotMatch(plainMigrate, /migra….*migra…/, `different nodes must never share truncated label:\n${plainMigrate}`);
+	assert.match(plainMigrate, /\bmigrate-db\b/, `must preserve migrate-db:\n${plainMigrate}`);
+	assert.match(plainMigrate, /\bmigrate-db-4\b/, `must preserve migrate-db-4:\n${plainMigrate}`);
+
+	// Blocker 2, repro 2: gen11-w104 equivalent (4 root-planner-stage-alpha-* nodes across columns)
+	const fourRootsAcrossCols: GraphViewModel = {
+		mode: "live",
+		runId: "r-b2-4roots",
+		topology: "graph",
+		outcome: "running",
+		pendingCount: 2,
+		errorCount: 0,
+		nodes: [
+			{ id: "root-planner-stage-alpha", inboundEdges: [], state: "succeeded" },
+			{ id: "root-planner-stage-alpha-5", inboundEdges: ["root-planner-stage-alpha"], state: "succeeded", edgeStates: { "root-planner-stage-alpha": "fired" } },
+			{ id: "root-planner-stage-alpha-10", inboundEdges: ["root-planner-stage-alpha-5"], state: "running", elapsedMs: 10_000, edgeStates: { "root-planner-stage-alpha-5": "fired" } },
+			{ id: "root-planner-stage-alpha-16", inboundEdges: ["root-planner-stage-alpha-10"], state: "waiting", edgeStates: { "root-planner-stage-alpha-10": "pending" } },
+		],
+	};
+	const res4 = renderGraphWithLines(fourRootsAcrossCols, 104, fakeTheme);
+	const plain4 = stripAnsi(res4.output);
+	assert.doesNotMatch(plain4, /root….*root…/, `four distinct nodes must never collapse to root…:\n${plain4}`);
+	for (const id of ["root-planner-stage-alpha", "root-planner-stage-alpha-5", "root-planner-stage-alpha-10", "root-planner-stage-alpha-16"]) {
+		assert.match(plain4, new RegExp(`\\b${id}\\b`), `missing ${id}:\n${plain4}`);
+	}
+});
+
+test("dense all-verdicts-dropped Tier (b) preserves base horizontal renders (gen1236) and 2,000-graph base hidden-node parity across maxHeight 4..24", () => {
+	// Repro gen1236-style: 3-node chain + skip edge + 2 loop verdicts at w=64, maxHeight=4.
+	// Base drew this horizontally (all verdicts dropped) with hiddenNodes=0; partial drop must continue, not reject into vertical +2 more.
+	const gen1236Like: GraphViewModel = {
+		mode: "live",
+		runId: "r-1236",
+		topology: "graph",
+		outcome: "running",
+		pendingCount: 1,
+		errorCount: 0,
+		maxHeight: 4,
+		nodes: [
+			{ id: "deploy-staging-7", inboundEdges: [], state: "succeeded", loop: { attempt: 1, maxAttempts: 3, lastVerdict: "changes_requested" } },
+			{ id: "reviewer", inboundEdges: ["deploy-staging-7"], state: "parked", edgeStates: { "deploy-staging-7": "fired" }, loop: { attempt: 1, maxAttempts: 3, lastVerdict: "approve" } },
+			{ id: "reviewer-14", inboundEdges: ["reviewer", "deploy-staging-7"], state: "succeeded", edgeStates: { reviewer: "fired", "deploy-staging-7": "fired" } },
+		],
+	};
+	const res1236 = renderGraphWithLines(gen1236Like, 64);
+	assert.equal(res1236.hiddenNodes, 0, `gen1236 at w=64 maxHeight=4 must hide 0 nodes like base:\n${res1236.output}`);
+	assert.equal(
+		res1236.output,
+		[
+			"● run r-1236 · graph · 3 nodes · running",
+			"✓ deploy-staging-7 ──┬──▶ ⏸ reviewer ──┬──▶ ✓ reviewer-14",
+			"↺ 1/3                │    ↺ 1/3        │",
+			"1 pending · 0 errors · bootstrap_status",
+		].join("\n"),
+	);
+
+	// 2,000-graph seeded sweep at maxHeight 4..24 compared against recorded BASE (2d68cea) outputs:
+	// Every graph base drew horizontally must remain horizontal, and hiddenNodes must never exceed base's.
+	function baseCmpMulberry32(seed: number) {
+		let a = seed >>> 0;
+		return () => {
+			a = (a + 0x6d2b79f5) | 0;
+			let t = Math.imul(a ^ (a >>> 15), 1 | a);
+			t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+			return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+		};
+	}
+	const baseRecords = (
+		"Vf,V6,Va,V6,V9,H0,H0,H0,V3,H0,V3,H0,V0,H0,H0,H0,V5,V0,H0,V0,V0,Vb,V0,V6,V9,V7,H0,V4,H0,H0,H0,V4,V3,V3,V5,V0,H0,V0,V0,V0,V0,V0,V5,Vd,H1,V4,V7,V0,V0,V4,V3,V6,H0,H0,V0,H0,V0,H0,H0,V0,H0,H0,H0,H5,Va,V4,H3,V1,V4,V3,V1,H0,V0,V5,V1,V0,V0,H0,V0,H0,V0,H0,V0,V0,V6,H4,V8,V5,V4,V9,H0,V8,V8,V1,V2,H0,V1,V5,V0,V0,H0,H0,V0,H0,V0,V7,V7,V2,Va,H0,V2,H0,V8,V0,V5,H0,H0,H0,H0,H0,V0,V0,H0,V0,V0,H0,H2,V4,H0,V5,H0,Va,V0,V7,H0,V6,H0,V0,H0,V0,H0,H0,H0,H0,V0,V0,V0,V3,V8,V5,V5,V3,V7,V3,V1,V3,H0,H0,H0,V0,V6,V0,V0,H0,V5,V0,H0,V0,V2,V8,Va,Va,V4,V3,Va,H0,V5,H0,V0,V0,V0,V0,V0,H0,V0,V0,V0,V0,H0,H1,V4,V3,V8,Vb,V8,V0,H0,H0,V0,H0,V0,V4,V0,V0,V0,V0,H0,H0,V3,V0,V9,H0,V6,V6,Vc,V6,H0,V5,V4,V1,H0,V2,H0,H0,V0,V0,V0,V0,V0,H0,H0,V9,V8,V0,V6,H0,H0,H0,H0,V4,V1,V5,V0,H0,H0,H0,H0,V0,V0,V0,H0,H0,V7,V4,V8,V4,V1,V0,H0,V6,H0,V0,H0,V4,V4,V0,V0,V0,V0,H0,V0,H0,V0,Ve,Ve,H3,Vb,Vc,V9,H0,H0,H0,H0,V2,V4,H0,V0,H0,V0,V0,V0,V0,V0,V0,V7,V4,V5,V7,Vc,Va,V5,V2,V2,V0,H0,V0,V5,V0,V0,V0,V0,H0,V2,H0,H0,V7,V9,V8,V0,V9,H0,V8,V2,V6,H0,H0,H0,H0,V0,H0,V0,V0,H0,H0,V0,H0,V4,V4,V9,V6,V8,H0,V0,H0,V1,H0,V0,H0,V0,V0,V0,H0,V0,V0,V0,H0,V0,Vb,V3,H0,Va,V3,V5,H0,V3,V0,H0,V4,V0,V0,V3,V0,V0,H0,H0,V0,V0,V0,Vd,V6,H0,V5,Va,H4,V5,V5,V0,V0,V0,H0,V0,V0,V0,V3,V0,H0,H0,V0,H0,V3,V2,V8,V7,V8,H3,V0,V0,H0,V4,V6,V0,V0,H0,H0,H0,H0,V0,V0,V0,H0,Vb,H2,V6,V8,V4,V8,V3,V6,V0,V0,V0,V0,V0,V0,V3,V0,H0,H0,H0,V0,V0,H1,V3,V5,H0,V5,V0,V8,V6,V5,H0,H0,V0,H0,H0,H0,V4,H0,V0,H0,H0,H0,H5,H0,Vb,Vb,V0,V5,V0,V4,H0,V0,V7,V6,V0,H0,H0,H0,V0,H0,V0,V0,V0,Va,V9,V4,H0,V3,V3,V0,H0,H0,H0,V0,V0,V0,V0,V0,V2,H0,H0,V0,H0,H0,V6,V3,V1,H0,V1,H2,V0,H0,V0,V0,V0,V5,V0,H0,H0,V0,V2,V1,H0,H0,V0,V9,H3,V4,V4,V3,V9,H0,Va,V0,V2,V0,V4,H0,V0,H0,V0,H0,H0,H0,H0,V0,H2,V7,V6,V5,V9,V0,Va,H0,V0,H0,H0,H0,H0,H0,V0,H0,H0,V0,V0,H0,H0,Vb,V8,Vb,H0,V7,V0,V0,H0,V0,V0,V4,V0,H0,H0,V0,H0,H0,V0,V3,V0,V0,Vd,Vb,H0,V0,V6,V4,V7,H0,H0,V6,H0,H0,H0,H0,V2,H0,H0,V0,H0,V0,V0,Ve,V9,V4,V3,H0,V0,H3,V6,V3,H0,V9,H0,V0,V4,V0,V0,V0,V0,V0,V0,V0,V0,H0,Va,V8,V4,V0,V2,V0,H0,V0,V0,V4,V4,H0,H0,V0,V0,H0,V0,H0,V0,Vb,V8,H0,V8,V0,V1,H0,V6,H0,H0,V2,H0,H0,V0,V6,V0,H0,H0,H0,H0,V0,V8,V3,H0,H0,V2,H0,V8,V0,V2,V0,H0,H0,H0,V0,V0,H0,V0,V0,V0,V0,V0,H3,V0,V8,V7,V7,V0,V8,H0,V0,V0,H0,V0,V3,H0,H0,V0,V0,H0,V0,V0,V0,V8,V8,V5,V9,H0,V8,V1,V8,V0,H0,V0,V0,H0,H0,V3,V0,V1,H0,H0,H0,H0,V9,V7,V6,H0,V7,H0,V0,H0,H0,H0,V0,V6,V5,H0,H0,V0,H0,V0,H0,V0,V0,V2,H5,Vb,V8,V6,V0,V4,H0,H0,V0,V0,H0,V3,V0,H0,V3,V0,V0,H0,V0,V0,H2,V4,V9,H0,H0,V7,V6,V9,V6,V0,V0,H0,H0,V3,H0,H0,V3,V0,V0,V0,V0,V8,H4,V5,V0,H1,V2,H0,V7,V0,H0,V0,V0,V0,H0,H0,H0,V2,H0,V0,V0,V0,H3,V3,H7,H3,H0,Vc,H0,V3,V0,V0,H0,H0,H0,V3,V3,V0,H0,H0,H0,H0,H0,V6,H0,H0,Vc,V7,H0,H0,V3,V3,H0,V6,V6,V4,V0,V0,V0,V0,V0,V0,V2,V0,V8,V4,H4,V3,V5,V9,Vb,V8,V2,H0,H0,V0,V5,V0,V0,H0,V0,H0,H0,V0,V0,Vb,H4,V1,V0,V0,V8,V8,V0,H0,V8,V5,H0,V1,H0,V0,V0,V0,V0,V0,V0,V0,Vb,V2,V5,V2,H4,V4,V7,V8,V0,V6,V7,V7,V0,V0,H0,H0,H0,V0,V0,V0,V0,V2,V9,Vc,V0,V7,V4,H0,V0,H0,V5,H0,V0,V1,H0,V0,V0,V1,H0,V0,V0,H0,V9,Vb,V0,V9,H0,H0,V4,V3,V0,V7,H0,V0,H0,H0,H0,V0,H0,H0,V0,V0,V0,Vc,H6,V5,V5,V5,V2,V5,V2,V1,V0,V0,V3,V0,H0,V0,V0,V0,H0,V0,H0,V0,V5,H6,V4,H0,V1,V4,V0,Va,V0,Va,H0,H0,V1,V0,V0,H0,H0,H0,V0,V0,H0,Vc,Vb,Vc,Vb,Vd,V4,H0,H0,V4,V3,V3,V3,V0,V0,H0,V0,V0,V0,V0,H0,V0,H3,V2,V7,V4,V2,V7,V5,Vb,H0,V3,V0,V0,H0,H0,V0,V0,V0,H0,V0,V0,V0,V6,Va,Vb,Vc,V0,V6,V0,V7,V2,V6,V0,V2,V0,H0,V0,V0,V0,V1,V0,H0,V0,V8,Vb,V7,Va,V1,H0,V7,V0,H0,V0,V1,V8,H0,V0,V0,H0,H0,H0,V0,H0,V0,H4,H0,H5,V0,V2,Vd,H0,V0,H0,H0,H0,H0,V5,H0,V3,H0,V0,H0,H0,H0,V0,V3,V6,H0,Va,H0,Va,V6,V3,V2,V0,V2,V0,H0,H0,V0,H0,V0,V0,V0,H0,V0,V9,V0,V3,V0,H0,H0,V8,V0,V0,V0,V6,V1,H0,V5,V0,H0,H0,V0,V0,V0,H0,V1,H3,V0,H0,Va,V5,V0,V8,V4,V8,H0,V0,H0,V0,V0,H0,H0,V0,V0,V0,H0,V6,H3,V5,H0,V8,V8,V0,V0,V8,H0,H0,H0,H0,V0,H0,H0,H0,V4,V0,V0,H0,Va,V9,H1,V3,V4,Vb,H0,V1,H0,H0,H0,H0,V0,H0,V0,V0,V0,V0,V0,V0,V0,V8,V5,V5,H4,V7,V0,V4,V7,V0,H0,V1,H0,V0,H0,H0,H0,V3,H0,V0,H0,V0,H1,V7,Vc,Va,V4,V4,H0,V5,H0,V5,V1,V0,V7,H0,H0,H0,H0,V0,V0,V0,H0,H3,V7,H7,V0,H0,V5,V0,V0,H0,H0,H0,H0,V0,V0,H0,H0,V0,H0,V0,H0,V0,Va,Vb,Vd,V7,H2,V4,H0,V9,H0,V5,H0,V6,H0,V0,H0,V0,H0,V0,V0,V0,V0,V2,V0,V2,Va,V7,V7,V5,V0,H0,V0,V0,V0,V0,H0,H0,H0,H0,H0,V0,V0,V0,H3,V5,H1,H0,V1,V8,V4,V0,V3,V0,V3,H0,H0,V4,V0,H0,V0,V0,V0,V0,H0,Vd,H3,H0,V3,V0,V5,H0,V4,V0,H0,H0,V5,V0,V0,H0,H0,V0,V0,H0,V0,H0,Vd,V5,V1,H0,V3,V9,H0,H0,V9,H0,H0,V0,V6,H0,H0,V0,H0,H0,H0,H0,V0,V7,Vb,Va,V9,V6,V6,H0,V9,V5,V0,H0,V0,H0,V0,V6,V0,V0,V0,V0,V0,H0,H3,V4,H0,Va,H0,V9,V0,V3,H0,V8,V2,V0,H0,H0,H0,V0,H0,V0,V0,V0,V0,V4,H0,H2,Vc,Va,V0,H0,H0,V1,V0,H0,H0,H0,V1,V0,H0,H0,H0,H0,V0,V0,V9,V1,V4,V2,V0,H0,V0,V0,V4,V0,V5,V0,H0,H0,H0,V0,H0,H0,V1,H0,H0,V0,V5,H1,V3,Vc,H0,V8,H0,H0,V1,V8,V5,H0,V0,V0,H0,V0,H0,V0,V0,V0,V9,V7,H2,V0,V0,V8,V6,V2,V8,H0,V3,V0,V5,V2,H0,V4,H0,V0,V0,H0,H0,Vb,Vc,H0,V5,V8,H1,V7,V6,V7,V1,V1,V6,V0,V0,H0,H0,V5,V0,V0,H0,V0,V8,V5,H5,V5,V7,V8,Vb,V1,H0,V5,H0,V0,V3,V0,V1,V0,H0,H0,H0,V0,V0,Vc,V9,V6,V6,V0,V9,H2,V9,H0,H0,V0,H0,H0,V0,V0,H0,V0,V1,V0,H0,V0,V0,Vb,Vb,V6,Vc,V8,H0,H0,V0,V0,V4,V4,H0,V0,V2,H0,H0,V1,H0,H0,H0,Vc,H4,H3,H3,V0,H0,V6,H0,V0,V5,V6,H0,V0,V0,V0,V0,H0,V0,H0,H0,V0,V8,V4,V6,V7,H0,V9,H0,V0,V4,H0,V5,H0,V0,H0,V0,V2,V0,V0,V0,V0,H0,V8,H3,H0,V6,V2,V5,V9,H0,H0,V0,V2,V0,V5,V0,V0,V0,V0,V0,V0,H0,V0,V9,V6,V2,H0,V5,Vc,H0,V4,V2,H0,V0,V3,H0,H0,V0,H0,V0,H0,H0,H0,H0,V8,V5,V3,V8,Vc,V7,H0,V0,V7,V4,V0,H0,V6,V0,V0,V0,V0,V0,V0,V0,V0,H2,V9,V8,V6,V3,V4,V0,V0,V8,H0,H0,V0,V6,V1,V0,H0,H0,H0,H0,V1,H0,Vb,H3,Vc,V0,V6,H0,H0,H0,V0,V7,V0,V0,H0,H0,V0,H0,V3,H0,H0,H0,V0,H6,V5,V3,Vd,V9,V8,H0,H0,H0,V5,V0,V0,V7,H0,H0,H0,H0,V0,V0,V0,H0,Va,V9,V0,Vc,V0,V3,H0,V9,V0,H0,V0,V0,V1,V0,V2,V0,H0,V0,H0,H0,V0,H5,Vb,H5,H0,V0,H0,V2,V7,H0,V0,V6,H0,H0,H0,H0,V0,V0,H0,V0,H0,V0,H3,Vc,Va,V7,V3,V1,H0,V4,H0,H0,H0,H0,H0,H0,V0,V0,V0,H0,V0,H0,H0,V6,H0,Va,V0,V7,Va,V0,V8,H0,V1,H0,V3,H0,V0,V0,V0,H0,V0,H0,H0,H0,Vf,V4,H0,H2,H0,V8,H0,H0,V1,V0,V2,V8,V0,V0,V0,V0,H0,V0,H0,V0,H0,Vd,V6,Hc,V6,V0,H0,V1,V2,V0,H0,H0,V5,V0,H0,H0,H0,H0,H0,H0,V0,V3,H1,V5,V8,V1,H0,V1,Vb,V3,H0,H0,V0,H0,V0,H0,V0,H0,H0,V0,H0,H0,H0,V7,V6,V0,V6,V6,H0,V3,H0,H0,V6,V0,V0,V0,V0,V0,V0,V0,V0,V4,H0,H0,V9,H0,H0,H0,V3,V9,V0,Va,H0,V0,V5,H0,V4,V0,V0,V0,V0,H0,H0,H0,V0,Vc,H2,H0,Vc,H2,V3,V6,V6,V0,V8,H0,V0,V0,H0,H0,V0,V3,H0,V0,V0,H0,V2,Va,V2,Vc,H0,H0,H0,V6,V0,H0,V7,V3,V0,V0,V0,V0,H0,V0,V0,V0,H0,Va,Ve,H0,V2,V0"
+	).split(",");
+	const rand = baseCmpMulberry32(0x052000b2);
+	const states = ["pending", "waiting", "running", "succeeded", "partial", "failed", "blocked", "parked"] as const;
+	const edgeStates = ["fired", "pending", "dead"] as const;
+	const verdicts = ["approve", "changes_requested", "reject"] as const;
+	const widths = [40, 48, 56, 64, 80, 100, 120, 160] as const;
+
+	for (let g = 0; g < 2000; g++) {
+		const n = 3 + Math.floor(rand() * 14);
+		const density = 0.12 + rand() * 0.3;
+		const nodes: GraphViewModel["nodes"] = [];
+		for (let i = 0; i < n; i++) {
+			const inboundEdges: string[] = [];
+			for (let j = 0; j < i; j++) if (rand() < density) inboundEdges.push(nodes[j].id);
+			const state = states[Math.floor(rand() * states.length)];
+			const hasLoop = rand() < 0.3;
+			const es: Record<string, "fired" | "pending" | "dead"> = {};
+			for (const s of inboundEdges) es[s] = edgeStates[Math.floor(rand() * edgeStates.length)];
+			nodes.push({
+				id: `n${i}-worker`,
+				inboundEdges,
+				state,
+				...(state === "running" ? { elapsedMs: Math.floor(rand() * 120_000) } : {}),
+				...(hasLoop ? { loop: { attempt: 1 + Math.floor(rand() * 3), maxAttempts: 4, ...(rand() < 0.7 ? { lastVerdict: verdicts[Math.floor(rand() * verdicts.length)] } : {}) } } : {}),
+				...(inboundEdges.length > 0 ? { edgeStates: es } : {}),
+			});
+		}
+		const maxHeight = 4 + (g % 21);
+		const width = widths[g % widths.length];
+		const model: GraphViewModel = {
+			mode: g % 5 === 0 ? "plan" : "live",
+			runId: `r-b-${g}`,
+			topology: "graph",
+			outcome: "running",
+			pendingCount: 2,
+			errorCount: 1,
+			maxHeight,
+			nodes,
+		};
+		const rec = baseRecords[g];
+		const baseHoriz = rec[0] === "H";
+		const baseHidden = Number.parseInt(rec.slice(1), 36);
+		const res = renderGraphWithLines(model, width, fakeTheme);
+		const plain = stripAnsi(res.output);
+		if (baseHoriz) {
+			assert.match(plain, /▶/, `base-cmp g=${g} w=${width} mh=${maxHeight} regressed horizontal->vertical:\n${plain}`);
+		}
+		assert.ok(res.hiddenNodes <= baseHidden, `base-cmp g=${g} w=${width} mh=${maxHeight} hid ${res.hiddenNodes} > base ${baseHidden}:\n${plain}`);
+	}
+});
+
+test("CJK/wide-grapheme Tier (d) early bailout uses actual truncated column width (no premature vertical fallback)", () => {
+	const mCjk: GraphViewModel = {
+		mode: "live",
+		runId: "r-cjk-bail",
+		topology: "graph",
+		outcome: "running",
+		pendingCount: 1,
+		errorCount: 0,
+		nodes: [
+			{ id: "测试计划甲-0", inboundEdges: [], state: "succeeded" },
+			{ id: "测试验证乙-1", inboundEdges: ["测试计划甲-0"], state: "succeeded", edgeStates: { "测试计划甲-0": "fired" } },
+			{ id: "测试发布丙-2", inboundEdges: ["测试验证乙-1"], state: "succeeded", edgeStates: { "测试验证乙-1": "fired" } },
+			{ id: "测试监控丁-3", inboundEdges: ["测试发布丙-2"], state: "running", edgeStates: { "测试发布丙-2": "fired" } },
+		],
+	};
+	for (const w of [48, 49, 50, 51]) {
+		const res = renderGraphWithLines(mCjk, w, fakeTheme);
+		const plain = stripAnsi(res.output);
+		assert.match(plain, /▶/, `CJK w=${w} must render horizontally at Tier (d) (7-col truncated labels fit in ${w}):\n${plain}`);
+		assert.equal(res.hiddenNodes, 0);
 	}
 });

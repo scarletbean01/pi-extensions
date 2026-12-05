@@ -7,6 +7,15 @@ import { dispositionPath, expectationFor, inboundEdgesOf, parseCompletion, parse
 
 const MAX_READ_FAILURES = 3;
 
+function deriveWidgetMaxHeight(tui: unknown, noticeLines: number): number | undefined {
+	const t = tui as { terminal?: { rows?: unknown }; rows?: unknown } | undefined;
+	const rawRows = typeof t?.terminal?.rows === "number" ? t.terminal.rows : typeof t?.rows === "number" ? t.rows : undefined;
+	if (rawRows === undefined || !Number.isFinite(rawRows) || rawRows <= 0) return undefined;
+	const rows = Math.floor(rawRows);
+	const reserved = Math.max(4, Math.ceil(rows * 0.25));
+	return Math.max(1, rows - reserved - noticeLines);
+}
+
 function settled(status: RunStatus): boolean {
 	const { manifest, outcome } = status;
 	if (manifest.status === "error" || manifest.status === "cleaned" || manifest.session_dir_removed) return true;
@@ -188,8 +197,13 @@ export function createGraphWidgets(
 					redraw = () => tui.requestRender();
 					return {
 						render(width) {
-							const lines = frame.graph ? renderGraph(frame.graph, width, theme).split("\n") : [];
 							const notices = frame.notice?.split("\n").map(line => clipGraphText(line, width));
+							const noticeLines = notices ? (frame.graph ? notices.length : 1) : 0;
+							const maxHeight = frame.graph?.maxHeight ?? deriveWidgetMaxHeight(tui, noticeLines);
+							const graphModel = frame.graph && maxHeight !== undefined && frame.graph.maxHeight === undefined
+								? { ...frame.graph, maxHeight }
+								: frame.graph;
+							const lines = graphModel ? renderGraph(graphModel, width, theme).split("\n") : [];
 							if (notices) lines.unshift(...(frame.graph ? notices : [clipGraphText(`Run ${taskId} · ${notices[0]}`, width)]));
 							return lines;
 						},
