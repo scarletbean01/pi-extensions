@@ -1612,6 +1612,7 @@ test("Blocking B2 + non-blocking worker/command-runner handoff, poll, root, non-
 	type FaultHook = {
 		onVerifyFactoryReleaseAuthority?: () => void;
 		onEvaluateJoinAdmission?: () => void;
+		onEvaluateSinglePredecessorStatus?: () => void;
 		onAdmission?: () => void;
 		onReadDecisionDirection?: () => void;
 	};
@@ -1631,6 +1632,10 @@ test("Blocking B2 + non-blocking worker/command-runner handoff, poll, root, non-
 		export function evaluateJoinAdmission(...args) {
 			globalThis.__b2Fault?.onEvaluateJoinAdmission?.();
 			return real.evaluateJoinAdmission(...args);
+		}
+		export function evaluateSinglePredecessorStatus(...args) {
+			globalThis.__b2Fault?.onEvaluateSinglePredecessorStatus?.();
+			return real.evaluateSinglePredecessorStatus(...args);
 		}
 		export function admission(...args) {
 			globalThis.__b2Fault?.onAdmission?.();
@@ -1655,7 +1660,12 @@ test("Blocking B2 + non-blocking worker/command-runner handoff, poll, root, non-
 		},
 	});
 	const { default: registerWorkerFault } = await import("./worker.ts?b2fault=1");
-	const { createCommandDriver: createCmdFault } = await import("./command-runner.ts?b2fault=1");
+	const { createCommandDriver } = await import("./command-runner.ts?b2fault=1");
+	const createCmdFault = (cfgPath: string, { pollMs }: { pollMs: number }) => {
+		const driver = createCommandDriver(cfgPath, { pollMs, skipComsServer: true });
+		t.after(() => driver.shutdown("reload"));
+		return driver;
+	};
 
 	const makeBusyErr = () => Object.assign(new Error("database is busy (injected)"), { errcode: 5, code: "ERR_SQLITE_ERROR" });
 	const makeCorruptErr = () => Object.assign(new Error("database disk image is malformed (injected)"), { errcode: 26, code: "ERR_SQLITE_ERROR" });
@@ -1691,6 +1701,7 @@ test("Blocking B2 + non-blocking worker/command-runner handoff, poll, root, non-
 	const resetFaults = () => {
 		faultState.onVerifyFactoryReleaseAuthority = undefined;
 		faultState.onEvaluateJoinAdmission = undefined;
+		faultState.onEvaluateSinglePredecessorStatus = undefined;
 		faultState.onAdmission = undefined;
 		faultState.onReadDecisionDirection = undefined;
 	};
@@ -1813,27 +1824,35 @@ test("Blocking B2 + non-blocking worker/command-runner handoff, poll, root, non-
 			resetFaults();
 			await d.hooks.get("session_shutdown")?.({ reason: "quit" }, d.ctx);
 		}
+	}
 
-		// Non-coms wake transient (bootstrap-ownership-admit at worker.ts:1255): retries via scheduleHandoffRetry with display:false and succeeds when transient clears
-		const chainCmdId = fx.inst("join_w"); // separate follower instance; deliver a bootstrap-ownership-admit wake with fault in verifyFactoryReleaseAuthority
-		const jw = await mountFaultWorker(join(fx.sess, `${chainCmdId}.config.json`));
+	// Non-Coms ownership wake: start the join before publishing upstream offers.
+	// Starting it after approval correctly queues a visible pane wake on release, not the hidden DB retry under test.
+	{
+		const fx = await setupClosedFactory("b2-non-coms-wait");
+		const joinId = fx.inst("join_w");
+		const jw = await mountFaultWorker(join(fx.sess, `${joinId}.config.json`));
 		try {
+			assert.equal(jw.followUps.length, 0, "no upstream offer should wake the join on release");
+			const wake = { customType: "bootstrap-ownership-admit", content: "admit wake", display: true, details: { token: jw.cfg.token, instance_id: jw.cfg.instance_id } };
 			faultState.onVerifyFactoryReleaseAuthority = () => { throw makeBusyErr(); };
-			await jw.hooks.get("before_agent_start")!({
-				systemPrompt: "BASE",
-				messageType: "custom",
-				message: { customType: "bootstrap-ownership-admit", content: "admit wake", display: true, details: { token: jw.cfg.token, instance_id: jw.cfg.instance_id } },
-			}, jw.ctx);
-			assertNoErrorOrFailFast(fx.sess, chainCmdId);
+			await jw.hooks.get("before_agent_start")!({ systemPrompt: "BASE", messageType: "custom", message: wake }, jw.ctx);
+			assertNoErrorOrFailFast(fx.sess, joinId);
 			assert.equal(jw.shutdowns.count, 0);
-			// Poll until the 50ms backoff wake arrives in followUps
 			for (let i = 0; i < 40 && jw.followUps.length === 0; i++) await sleep(10);
 			assert.equal(jw.followUps.length, 1, "non-coms transient must schedule wake retry instead of dropping silently");
-			assert.equal(jw.followUps[0]!.display, false);
+			const retry = jw.followUps[0]!;
+			assert.deepEqual(retry, { ...wake, display: false });
 			resetFaults();
-			// Now feed real handoff notification to confirm worker wasn't failed or poisoned
+			await jw.hooks.get("before_agent_start")!({ systemPrompt: "BASE", messageType: "custom", message: retry }, jw.ctx);
+			assertNoErrorOrFailFast(fx.sess, joinId);
+			assert.equal(jw.followUps.length, 1, "the cleared fault must not schedule another retry");
+			// The hidden wake is not an upstream handoff. Publish both offers, then admit through the real notification.
+			const { wR } = await fx.approveUpstream();
 			await jw.hooks.get("before_agent_start")!(notification(wR, { config: jw.cfg } as any), jw.ctx);
 			assert.equal(jw.shutdowns.count, 0);
+			const done = await jw.tools.get("bootstrap_complete").execute("join-ok", SUCCESS, undefined, undefined, jw.ctx);
+			assert.ok(!done.isError, done.content[0].text);
 		} finally {
 			resetFaults();
 			await jw.hooks.get("session_shutdown")?.({ reason: "quit" }, jw.ctx);
@@ -1969,7 +1988,7 @@ test("Blocking B2 + non-blocking worker/command-runner handoff, poll, root, non-
 			const cp = await mountFaultWorker(join(fxChainPoll.sess, `${deployId}.config.json`));
 			try {
 				faultState.onEvaluateJoinAdmission = () => { throw makeBusyErr(); };
-				faultState.onAdmission = () => { throw makeBusyErr(); };
+				faultState.onEvaluateSinglePredecessorStatus = () => { throw makeBusyErr(); };
 				// Tick past 1000ms (< 2500ms dependencyWaitMs): transient must NOT fail or write disposition
 				t.mock.timers.tick(1100);
 				assertNoErrorOrFailFast(fxJoinPoll.sess, joinId);
@@ -2001,38 +2020,41 @@ test("Blocking B2 + non-blocking worker/command-runner handoff, poll, root, non-
 	{
 		resetFaults();
 		const fx = await setupClosedFactory("b2-cmd-faults");
-		const { wR } = await fx.approveUpstream();
 		const joinCmdId = fx.inst("join_cmd");
 		const chainCmdId = fx.inst("chain_cmd");
-
-		// 5a: command-runner join recheck wait (:1075) via readDecisionDirection SQLITE_BUSY -> retry -> clear -> succeeds
+		// Start before offers exist so the release scan cannot admit these commands before fault injection.
 		const cJoin = createCmdFault(join(fx.sess, `${joinCmdId}.config.json`), { pollMs: 40 });
+		const cChain = createCmdFault(join(fx.sess, `${chainCmdId}.config.json`), { pollMs: 40 });
 		await cJoin.start();
+		await cChain.start();
+		const { wR } = await fx.approveUpstream();
+
+		// 5a: command-runner join recheck wait via readDecisionDirection SQLITE_BUSY -> retry -> clear -> succeeds
 		faultState.onReadDecisionDirection = () => { throw makeBusyErr(); };
 		await cJoin.beforeStart(notification(wR, { config: readJson(join(fx.sess, `${joinCmdId}.config.json`)) } as any));
 		assertNoErrorOrFailFast(fx.sess, joinCmdId);
 		assert.equal(existsSync(dispositionPath(fx.sess, `${joinCmdId}.1`)), false);
+		assert.equal(existsSync(resultPath(fx.sess, `${joinCmdId}.1`)), false, "the join must wait for the injected fault to clear");
 		resetFaults();
 		await cJoin.waitUntilSettled();
 		assert.equal(readJson<any>(resultPath(fx.sess, `${joinCmdId}.1`)).result.status, "success");
 
-		// 5b: command-runner catch transient (:1144) -> retry -> succeeds
-		const cChain = createCmdFault(join(fx.sess, `${chainCmdId}.config.json`), { pollMs: 40 });
-		await cChain.start();
+		// 5b: command-runner catch transient -> retry -> succeeds
 		faultState.onAdmission = () => { throw makeBusyErr(); };
 		await cChain.beforeStart(notification(wR, { config: readJson(join(fx.sess, `${chainCmdId}.config.json`)) } as any));
 		assertNoErrorOrFailFast(fx.sess, chainCmdId);
 		assert.equal(existsSync(dispositionPath(fx.sess, `${chainCmdId}.1`)), false);
+		assert.equal(existsSync(resultPath(fx.sess, `${chainCmdId}.1`)), false, "the command must wait for the injected fault to clear");
 		resetFaults();
 		await cChain.waitUntilSettled();
 		assert.equal(readJson<any>(resultPath(fx.sess, `${chainCmdId}.1`)).result.status, "success");
 
 		// 5c: command-runner catch corrupt (:1148) -> needs_attention without fail-fast.json
 		const fxCmdBad = await setupClosedFactory("b2-cmd-catch-corrupt");
-		const { wR: wrCmdBad } = await fxCmdBad.approveUpstream();
 		const chainCmdBadId = fxCmdBad.inst("chain_cmd");
 		const cChainBad = createCmdFault(join(fxCmdBad.sess, `${chainCmdBadId}.config.json`), { pollMs: 40 });
 		await cChainBad.start();
+		const { wR: wrCmdBad } = await fxCmdBad.approveUpstream();
 		faultState.onReadDecisionDirection = () => { throw makeCorruptErr(); };
 		await cChainBad.beforeStart(notification(wrCmdBad, { config: readJson(join(fxCmdBad.sess, `${chainCmdBadId}.config.json`)) } as any));
 		await cChainBad.waitUntilSettled();
@@ -2043,12 +2065,9 @@ test("Blocking B2 + non-blocking worker/command-runner handoff, poll, root, non-
 
 		// 5d: command-runner poll transient (:1268 within wait -> ok, past wait -> needs_attention) & poll corrupt (:1269 -> needs_attention)
 		const fxCmdPoll = await setupClosedFactory("b2-cmd-poll", { depWaitMs: 300 });
-		const { wR: wrCmdPoll } = await fxCmdPoll.approveUpstream();
-		const rCmdPollPath = resultPath(fxCmdPoll.sess, `${wrCmdPoll.config.instance_id}.1`);
-		atomicJson(rCmdPollPath, { ...readJson<any>(rCmdPollPath), delivery: "pending" });
 		const pollChainId = fxCmdPoll.inst("chain_cmd");
 		const cPollTrans = createCmdFault(join(fxCmdPoll.sess, `${pollChainId}.config.json`), { pollMs: 100 });
-		faultState.onAdmission = () => { throw makeBusyErr(); };
+		faultState.onEvaluateSinglePredecessorStatus = () => { throw makeBusyErr(); };
 		await cPollTrans.start();
 		await sleep(140); // first poll at 100ms hits transient < 300ms
 		assert.equal(existsSync(dispositionPath(fxCmdPoll.sess, `${pollChainId}.1`)), false);
@@ -2060,7 +2079,7 @@ test("Blocking B2 + non-blocking worker/command-runner handoff, poll, root, non-
 
 		const pollJoinId = fxCmdPoll.inst("join_cmd");
 		const cPollCorrupt = createCmdFault(join(fxCmdPoll.sess, `${pollJoinId}.config.json`), { pollMs: 100 });
-		faultState.onReadDecisionDirection = () => { throw makeCorruptErr(); };
+		faultState.onEvaluateJoinAdmission = () => { throw makeCorruptErr(); };
 		await cPollCorrupt.start();
 		await cPollCorrupt.waitUntilSettled();
 		assert.equal(existsSync(join(fxCmdPoll.sess, "fail-fast.json")), false);
