@@ -19,3 +19,4 @@ Spec: `../spec.md`. Findings: `../findings/widget-findings.md` A4, B9, scenarios
 - [ ] The vertical fallback's `+N more` counts hidden nodes and every other node is drawn (extends the ticket 02 property test).
 - [ ] `bootstrap/README.md`, `bootstrap/HOST.md` and `GRAPH-SPEC.md` §9 contain no claim contradicted by this change.
 - [ ] Verdict text is dropped progressively (per node, least important first) before the whole layout loses its verdicts or falls back to vertical (ticket 02 currently drops all verdicts at once).
+- [ ] Follow-ups from ticket 04 review: put the dead-lane `✗` on the lane's own first segment; when the dense layout cannot fit, retry the extended layout with width compaction before falling back to vertical.

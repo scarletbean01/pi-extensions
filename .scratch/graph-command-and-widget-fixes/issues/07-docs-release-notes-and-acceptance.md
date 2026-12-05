@@ -23,3 +23,4 @@ Spec: `../spec.md`.
 - [ ] Before/after fixture renders are recorded in `findings/`.
 - [ ] README (~621) and HOST.md (~42) say the release-time offer scan also runs after a restart (follow-up from ticket 00's review).
 - [ ] README and HOST.md state that a graph join command node downstream of a finalized review loop receives the finalized attempt's result in `BOOTSTRAP_PREDECESSOR_PATHS` even on attempt 1 (follow-up from ticket 01's review).
+- [ ] Ticket 04 follow-ups: decide and apply the `graph-view.ts` dedupe (second horizontal renderer ~680 lines: shared edge styling, shared loop-annotation widening, one barycenter helper, possible migration of clean dense layouts onto the extended renderer); state in `GRAPH-SPEC.md` §9 that legacy dense drawings keep `┼` forks in stars and some right-to-left merge shapes (Sample C).
