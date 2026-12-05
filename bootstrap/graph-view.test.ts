@@ -1191,6 +1191,51 @@ test("clean horizontal loop chains keep byte-identical column spacing when gaps 
 	);
 });
 
+test("vertical mode declines ambiguous label truncation for distinct states and wraps instead (2-5 nodes)", () => {
+	const states = ["running", "succeeded", "waiting", "parked", "failed"] as const;
+	const makeProbe = (count: number): Parameters<typeof renderGraph>[0] => ({
+		mode: "live",
+		runId: `r-ambig-${count}`,
+		topology: "graph",
+		outcome: "running",
+		pendingCount: count,
+		errorCount: 0,
+		nodes: [
+			{ id: "r1", inboundEdges: [], state: "succeeded" },
+			{ id: "r2", inboundEdges: [], state: "succeeded" },
+			...Array.from({ length: count }, (_, i) => ({
+				id: `svc-long-name-${i}`,
+				inboundEdges: ["r1", "r2"],
+				state: states[i % states.length],
+				edgeStates: { r1: "fired" as const, r2: "fired" as const },
+			})),
+		],
+	});
+
+	// Specific reviewer probe: 4 nodes svc-long-name-0..3 in different states at w=60
+	const out60 = renderGraph(makeProbe(4), 60, fakeTheme);
+	const plain60 = stripAnsi(out60);
+	assertBalancedAnsi(out60, "svc-long-name-0..3 w=60");
+	for (let i = 0; i < 4; i++) {
+		assert.match(plain60, new RegExp(`\\bsvc-long-name-${i}\\b`), `w=60 must not truncate svc-long-name-${i}:\n${plain60}`);
+	}
+
+	// Sweep 2-5 nodes with shared 9+ char prefix across widths 30..70
+	for (const count of [2, 3, 4, 5]) {
+		const model = makeProbe(count);
+		for (const width of [30, 40, 50, 60, 70]) {
+			const out = renderGraph(model, width, fakeTheme);
+			const plain = stripAnsi(out);
+			for (const line of plain.split("\n")) {
+				assert.ok(visibleWidth(line) <= width, `count=${count} w=${width} exceeded width: ${line}`);
+			}
+			for (let i = 0; i < count; i++) {
+				assert.match(plain, new RegExp(`\\bsvc-long-name-${i}\\b`), `count=${count} w=${width} lost distinguishable svc-long-name-${i}:\n${plain}`);
+			}
+		}
+	}
+});
+
 test("property test: deterministic fixture and generated graphs never drop nodes, exceed width, or break ANSI", () => {
 	function mulberry32(seed: number) {
 		let a = seed >>> 0;
@@ -1210,7 +1255,7 @@ test("property test: deterministic fixture and generated graphs never drop nodes
 		const n = 1 + Math.floor(rand() * 20);
 		const nodes: Parameters<typeof renderGraph>[0]["nodes"] = [];
 		for (let i = 0; i < n; i++) {
-			const id = `n${i}-${g % 3 === 0 ? "worker-node" : "svc"}`;
+			const id = g % 4 === 1 ? `worker-shared-${i}` : `n${i}-${g % 3 === 0 ? "worker-node" : "svc"}`;
 			const inboundEdges: string[] = [];
 			for (let j = 0; j < i; j++) {
 				if (rand() < (i === 0 ? 0 : 0.35)) inboundEdges.push(nodes[j].id);
@@ -1257,6 +1302,25 @@ test("property test: deterministic fixture and generated graphs never drop nodes
 		{ name: "Sample G", model: sampleG },
 		{ name: "Skip+Loop", model: sampleSkipLoop },
 		{ name: "LoopProbeVertical", model: loopProbeVertical },
+		{
+			name: "SharedPrefixProbe",
+			model: {
+				mode: "live",
+				runId: "r-prefix4",
+				topology: "graph",
+				outcome: "running",
+				pendingCount: 4,
+				errorCount: 0,
+				nodes: [
+					{ id: "r1", inboundEdges: [], state: "succeeded" },
+					{ id: "r2", inboundEdges: [], state: "succeeded" },
+					{ id: "svc-long-name-0", inboundEdges: ["r1", "r2"], state: "running", edgeStates: { r1: "fired", r2: "fired" } },
+					{ id: "svc-long-name-1", inboundEdges: ["r1", "r2"], state: "succeeded", edgeStates: { r1: "fired", r2: "fired" } },
+					{ id: "svc-long-name-2", inboundEdges: ["r1", "r2"], state: "waiting", edgeStates: { r1: "fired", r2: "fired" } },
+					{ id: "svc-long-name-3", inboundEdges: ["r1", "r2"], state: "parked", edgeStates: { r1: "fired", r2: "fired" } },
+				],
+			},
+		},
 	];
 
 	for (const { name, model } of [...fixtures, ...generated]) {
@@ -1284,19 +1348,23 @@ test("property test: deterministic fixture and generated graphs never drop nodes
 			for (let idx = 0; idx < detailed1.keptBody.length; idx++) {
 				const bodyLine = detailed1.keptBody[idx];
 				const plainBodyLine = stripAnsi(bodyLine.text);
+				const lineTruncatedStems = new Set<string>();
 				for (const id of bodyLine.nodeIds) {
 					assert.ok(!seenNodeIds.has(id), `${name} w=${width}: duplicate nodeId ${id}`);
 					seenNodeIds.add(id);
 					const escaped = id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 					const exactRe = new RegExp(`(?:^|\\s)[◌●✓◐✗⊘↷⊗!⏸] ${escaped}(?:$|\\s)`);
 					if (!exactRe.test(plainBodyLine)) {
-						// Truncated node on a tight compact row must still keep at least 6 chars of id prefix + "…"
+						// Truncated node on a tight compact row must keep >= 6-char stem + "…" and unique stems
 						const tokens = [...plainBodyLine.matchAll(/(?:^|\s)[◌●✓◐✗⊘↷⊗!⏸] ([^\s…]+…)/g)].map(m => m[1]);
-						const matchesPrefix = tokens.some(tok => {
+						const matched = tokens.find(tok => {
 							const stem = tok.slice(0, -1);
 							return stem.length >= Math.min(id.length, 6) && id.startsWith(stem);
 						});
-						assert.ok(matchesPrefix, `${name} w=${width}: nodeId ${id} missing or ambiguously truncated on line: ${plainBodyLine}`);
+						assert.ok(matched, `${name} w=${width}: nodeId ${id} missing or ambiguously truncated on line: ${plainBodyLine}`);
+						const stem = matched.slice(0, -1);
+						assert.ok(!lineTruncatedStems.has(stem), `${name} w=${width}: duplicate truncated stem ${JSON.stringify(stem)} on line: ${plainBodyLine}`);
+						lineTruncatedStems.add(stem);
 					}
 					const node = nodeById.get(id)!;
 					if (node.loop) {

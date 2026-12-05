@@ -831,17 +831,16 @@ function canCompactVerticalRow(col: GraphViewNode[], perNodeBudget: number, useC
 	if (perNodeBudget < MIN_VERTICAL_COMPACT_BUDGET) return null;
 	if (col.some(n => n.loop !== undefined)) return null;
 	const rendered: string[] = [];
-	const plainRendered = new Set<string>();
+	const plainStems = new Set<string>();
 	for (const node of col) {
 		const { glyph, text } = formatNodeParts(node, useColors, theme);
 		const prefixLen = visibleLength(glyph) + 1;
 		const avail = perNodeBudget - prefixLen;
 		if (visibleLength(text) > avail && avail < MIN_VERTICAL_COMPACT_LABEL_CHARS) return null;
-		const formatted = formatVerticalNode(node, perNodeBudget, useColors, theme);
-		const plain = stripAnsi(formatted);
-		if (plainRendered.has(plain)) return null;
-		plainRendered.add(plain);
-		rendered.push(formatted);
+		const stem = visibleLength(text) <= avail ? text : truncatePlain(text, avail);
+		if (plainStems.has(stem)) return null;
+		plainStems.add(stem);
+		rendered.push(formatVerticalNode(node, perNodeBudget, useColors, theme));
 	}
 	return rendered;
 }
