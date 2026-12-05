@@ -22,3 +22,4 @@ Spec: `../spec.md`.
 - [ ] Full focused suites and `node bootstrap/run-tests.ts runtime` pass except the unchanged baseline failures, with counts recorded.
 - [ ] Before/after fixture renders are recorded in `findings/`.
 - [ ] README (~621) and HOST.md (~42) say the release-time offer scan also runs after a restart (follow-up from ticket 00's review).
+- [ ] README and HOST.md state that a graph join command node downstream of a finalized review loop receives the finalized attempt's result in `BOOTSTRAP_PREDECESSOR_PATHS` even on attempt 1 (follow-up from ticket 01's review).
