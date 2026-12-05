@@ -248,6 +248,12 @@ function minHorizontalNodeWidth(node: GraphViewNode, useColors: boolean, theme?:
 	return visibleLength(glyph) + 1 + minLabel + visibleLength(elapsed);
 }
 
+function isAmbiguousTruncatedLabel(rawLabel: string, clipped: string, allLabels: string[]): boolean {
+	if (!clipped.endsWith("…")) return false;
+	const prefix = clipped.slice(0, -1);
+	return allLabels.some(other => other !== rawLabel && (other.startsWith(prefix) || other === clipped));
+}
+
 /**
  * Compute the smallest column width >= minHorizontalNodeWidth that keeps every truncated label
  * in `col` distinguishable from every other label in the entire graph.
@@ -270,13 +276,9 @@ function disambiguatedColFloor(col: GraphViewNode[], allLabels: string[], useCol
 		for (const { rawLabel, prefixWidth, rawLen } of meta) {
 			const availLabel = w - prefixWidth;
 			if (availLabel >= rawLen) continue;
-			const stemWithEllipsis = truncatePlain(rawLabel, availLabel);
-			if (stemWithEllipsis.endsWith("…")) {
-				const prefix = stemWithEllipsis.slice(0, -1);
-				if (allLabels.some(other => other !== rawLabel && (other.startsWith(prefix) || other === stemWithEllipsis))) {
-					ambiguous = true;
-					break;
-				}
+			if (isAmbiguousTruncatedLabel(rawLabel, truncatePlain(rawLabel, availLabel), allLabels)) {
+				ambiguous = true;
+				break;
 			}
 		}
 		if (!ambiguous) return w;
@@ -288,6 +290,23 @@ function formatLoopAnnotation(node: GraphViewNode, useColors: boolean, theme?: G
 	if (!node.loop) return undefined;
 	const verdict = includeVerdict && node.loop.lastVerdict ? ` (${node.loop.lastVerdict})` : "";
 	return colorize(theme, useColors, "dim", `↺ ${node.loop.attempt}/${node.loop.maxAttempts}${verdict}`);
+}
+
+function sortByBarycenter<N extends { id: string }>(
+	col: N[], positions: Map<string, number>, neighbors: (node: N) => string[], order: (node: N) => number,
+): void {
+	const scores = new Map<string, number>();
+	for (const node of col) {
+		const linked = neighbors(node).filter(id => positions.has(id));
+		const score = linked.length === 0
+			? positions.get(node.id)!
+			: linked.reduce((sum, id) => sum + positions.get(id)!, 0) / linked.length;
+		scores.set(node.id, score);
+	}
+	col.sort((a, b) => {
+		const diff = scores.get(a.id)! - scores.get(b.id)!;
+		return diff !== 0 ? diff : order(a) - order(b);
+	});
 }
 
 interface LayoutData {
@@ -394,36 +413,29 @@ function computeLayout(nodes: GraphViewNode[]): LayoutData {
 	};
 	syncRows();
 
-	const sortByBarycenter = (col: GraphViewNode[], neighbors: (n: GraphViewNode) => string[]) => {
-		const scores = new Map<string, number>();
-		for (const node of col) {
-			const linked = neighbors(node).filter(id => rowOf.has(id));
-			if (linked.length === 0) {
-				scores.set(node.id, rowOf.get(node.id)!);
-			} else {
-				const sum = linked.reduce((acc, id) => acc + rowOf.get(id)!, 0);
-				scores.set(node.id, sum / linked.length);
-			}
-		}
-		col.sort((a, b) => {
-			const diff = scores.get(a.id)! - scores.get(b.id)!;
-			if (diff !== 0) return diff;
-			return orderIndex.get(a.id)! - orderIndex.get(b.id)!;
-		});
-	};
-
+	const originalIndex = (node: GraphViewNode) => orderIndex.get(node.id)!;
 	for (let pass = 0; pass < 2; pass++) {
 		for (let l = 1; l <= maxLevel; l++) {
-			sortByBarycenter(levels[l], n => n.inboundEdges);
+			sortByBarycenter(levels[l], rowOf, n => n.inboundEdges, originalIndex);
 			syncRows();
 		}
 		for (let l = maxLevel - 1; l >= 0; l--) {
-			sortByBarycenter(levels[l], n => outbound.get(n.id) ?? []);
+			sortByBarycenter(levels[l], rowOf, n => outbound.get(n.id) ?? [], originalIndex);
 			syncRows();
 		}
 	}
 
 	return { levels, levelOf, rowOf, outbound, cycleEdges };
+}
+
+function edgeColor(state: GraphEdgeState | undefined): string {
+	return state === "fired" ? "success" : state === "dead" ? "error" : "dim";
+}
+
+function horizontalEdgeGlyph(state: GraphEdgeState | undefined, isLive: boolean, markCut = false): string {
+	if (!isLive) return "─";
+	if (state === "dead") return markCut ? "✗" : "─";
+	return state === "fired" ? "─" : "╌";
 }
 
 function edgeSegment(
@@ -434,23 +446,11 @@ function edgeSegment(
 	useColors: boolean,
 	theme?: GraphTheme,
 ): string {
-	if (!isLive) {
-		return `${"─".repeat(length)}${arrow ? "▶" : ""}`;
-	}
-	let glyph: string;
-	let color: string;
-	if (state === "fired") {
-		glyph = `${"─".repeat(length)}${arrow ? "▶" : ""}`;
-		color = "success";
-	} else if (state === "dead") {
-		const bar = length <= 1 ? "✗".repeat(length) : `${"─".repeat(length - 1)}✗`;
-		glyph = `${bar}${arrow ? "▶" : ""}`;
-		color = "error";
-	} else {
-		glyph = `${"╌".repeat(length)}${arrow ? "▶" : ""}`;
-		color = "dim";
-	}
-	return useColors && theme ? theme.fg(color, glyph) : glyph;
+	const markCut = isLive && state === "dead" && length > 0;
+	const bar = horizontalEdgeGlyph(state, isLive).repeat(markCut ? length - 1 : length)
+		+ (markCut ? horizontalEdgeGlyph(state, isLive, true) : "");
+	const glyph = `${bar}${arrow ? "▶" : ""}`;
+	return isLive ? colorize(theme, useColors, edgeColor(state), glyph) : glyph;
 }
 
 function combineOutEdgeStates(states: Array<GraphEdgeState | undefined>): GraphEdgeState | undefined {
@@ -472,6 +472,35 @@ function combineInEdgeStates(states: Array<GraphEdgeState | undefined>): GraphEd
 function padVisible(text: string, targetWidth: number): string {
 	const len = visibleLength(text);
 	return len >= targetWidth ? text : `${text}${" ".repeat(targetWidth - len)}`;
+}
+
+/** Badges may use empty gap space, but must not overwrite trunks or the next column. */
+function widenForLoopAnnotations(
+	colWidths: number[], gapWidths: number[], row: number,
+	annotationAt: (col: number, row: number) => string | undefined,
+	gapHasTrunk: (col: number, row: number) => boolean,
+	hasCell?: (col: number, row: number) => boolean,
+): void {
+	let hasRightContent = false;
+	for (let l = colWidths.length - 1; l >= 0; l--) {
+		const hasGapConn = l < gapWidths.length && gapHasTrunk(l, row);
+		if (hasGapConn) hasRightContent = true;
+		const annotation = annotationAt(l, row);
+		if (!annotation) {
+			if (hasCell?.(l, row)) hasRightContent = true;
+			continue;
+		}
+		if (hasGapConn) {
+			colWidths[l] = Math.max(colWidths[l], visibleLength(annotation));
+		} else if (hasRightContent) {
+			colWidths[l] = Math.max(colWidths[l], visibleLength(annotation) + 1 - gapWidths[l]);
+		}
+		hasRightContent = true;
+	}
+}
+
+function padLoopAnnotation(text: string | undefined, colWidth: number, gapWidth: number, trunk: string | undefined): string {
+	return trunk ? `${padVisible(text ?? "", colWidth)}${trunk}` : padVisible(text ?? "", colWidth + gapWidth);
 }
 
 interface BodyLine {
@@ -647,7 +676,10 @@ function renderHorizontalDense(
 	const compactGaps = options.compactGaps === true;
 	const droppedVerdicts = options.droppedVerdicts;
 	const colMaxWidths = options.colMaxWidths;
-	const includeVerdictFor = (node: GraphViewNode) => !droppedVerdicts?.has(node.id);
+	const annotationAt = (l: number, r: number) => {
+		const node = levels[l][r];
+		return node && formatLoopAnnotation(node, useColors, theme, !droppedVerdicts?.has(node.id));
+	};
 
 	const numCols = levels.length;
 	const numRows = Math.max(...levels.map(col => col.length));
@@ -733,23 +765,9 @@ function renderHorizontalDense(
 		return undefined;
 	};
 
-	// Keep loop annotations inside their own column when gap l has a vertical trunk on row r;
-	// otherwise allow spilling into gap l up to 1 space before the next column (byte-identical to base).
+	const gapHasTrunk = (l: number, r: number) => gapConnectorOnAnnotationRow(l, r) !== undefined;
 	for (let r = 0; r < numRows; r++) {
-		let hasRightContent = false;
-		for (let l = numCols - 1; l >= 0; l--) {
-			const hasGapConn = l < numCols - 1 && gapConnectorOnAnnotationRow(l, r) !== undefined;
-			if (hasGapConn) hasRightContent = true;
-			const node = levels[l][r];
-			const annotation = node && formatLoopAnnotation(node, useColors, theme, includeVerdictFor(node));
-			if (!annotation) continue;
-			if (hasGapConn) {
-				colWidths[l] = Math.max(colWidths[l], visibleLength(annotation));
-			} else if (hasRightContent) {
-				colWidths[l] = Math.max(colWidths[l], visibleLength(annotation) + 1 - gapWidths[l]);
-			}
-			hasRightContent = true;
-		}
+		widenForLoopAnnotations(colWidths, gapWidths, r, annotationAt, gapHasTrunk);
 	}
 
 	const lines: BodyLine[] = [];
@@ -877,17 +895,12 @@ function renderHorizontalDense(
 				const isRowEmptyAfter = !hasMoreRight && !hasActiveConnector;
 				line += isRowEmptyAfter ? nodeText : `${padNode}${connector}`;
 
-				const loopText = node ? formatLoopAnnotation(node, useColors, theme, includeVerdictFor(node)) : undefined;
+				const loopText = annotationAt(l, r);
 				if (loopText) hasAnnotation = true;
-				const gapConn = gapConnectorOnAnnotationRow(l, r);
-				if (gapConn) {
-					annotationLine += `${padVisible(loopText ?? "", colWidths[l])}${gapConn}`;
-				} else {
-					annotationLine += padVisible(loopText ?? "", colWidths[l] + gWidth);
-				}
+				annotationLine += padLoopAnnotation(loopText, colWidths[l], gWidth, gapConnectorOnAnnotationRow(l, r));
 			} else {
 				if (node) line += nodeText;
-				const loopText = node ? formatLoopAnnotation(node, useColors, theme, includeVerdictFor(node)) : undefined;
+				const loopText = annotationAt(l, r);
 				if (loopText) hasAnnotation = true;
 				if (loopText) annotationLine += loopText;
 			}
@@ -1084,30 +1097,14 @@ function buildExtendedLevels(layout: LayoutData): { extLevels: ExtNode[][]; byId
 	};
 	syncPos();
 
-	const sortExtBarycenter = (col: ExtNode[], neighbors: (n: ExtNode) => string[]) => {
-		const scores = new Map<string, number>();
-		for (const node of col) {
-			const linked = neighbors(node).filter(id => posOf.has(id));
-			if (linked.length === 0) {
-				scores.set(node.id, posOf.get(node.id)!);
-			} else {
-				const sum = linked.reduce((acc, id) => acc + posOf.get(id)!, 0);
-				scores.set(node.id, sum / linked.length);
-			}
-		}
-		col.sort((a, b) => {
-			const diff = scores.get(a.id)! - scores.get(b.id)!;
-			return diff !== 0 ? diff : a.orderKey - b.orderKey;
-		});
-	};
-
+	const originalIndex = (node: ExtNode) => node.orderKey;
 	for (let pass = 0; pass < 4; pass++) {
 		for (let l = 1; l < numCols; l++) {
-			sortExtBarycenter(extLevels[l], n => n.inbound);
+			sortByBarycenter(extLevels[l], posOf, n => n.inbound, originalIndex);
 			syncPos();
 		}
 		for (let l = numCols - 2; l >= 0; l--) {
-			sortExtBarycenter(extLevels[l], n => n.outbound.map(o => o.dstId));
+			sortByBarycenter(extLevels[l], posOf, n => n.outbound.map(o => o.dstId), originalIndex);
 			syncPos();
 		}
 	}
@@ -1416,13 +1413,10 @@ function renderGapGrid(
 					: cell.outStates.length > 0 && cell.inStates.length === 0
 						? combineOutEdgeStates(cell.outStates)
 						: combineInEdgeStates([...cell.outStates, ...cell.inStates]);
-				const hState = isLive ? (rawHState ?? "pending") : rawHState;
 
 				if (cell.isArrow) {
 					ch = "▶";
-					if (isLive) {
-						color = hState === "fired" ? "success" : hState === "dead" ? "error" : "dim";
-					}
+					if (isLive) color = edgeColor(rawHState);
 				} else if (!cell.n && !cell.s) {
 					const nextCell = grid[r][c + 1];
 					const nextIsArrow = nextCell?.isArrow === true;
@@ -1436,16 +1430,8 @@ function renderGapGrid(
 						}
 					}
 					const isInitialDeadStub = startsFromRealNode && !hasPriorJunction && nextCell !== undefined && (nextCell.n || nextCell.s);
-					if (isLive && hState === "dead" && (nextIsArrow || isInitialDeadStub)) {
-						ch = "✗";
-						color = "error";
-					} else if (isLive && hState === "pending") {
-						ch = "╌";
-						color = "dim";
-					} else {
-						ch = "─";
-						if (isLive) color = hState === "fired" ? "success" : hState === "dead" ? "error" : "dim";
-					}
+					ch = horizontalEdgeGlyph(rawHState, isLive, nextIsArrow || isInitialDeadStub);
+					if (isLive) color = edgeColor(rawHState);
 				} else {
 					ch = BOX_GLYPH_BY_MASK[mask];
 				}
@@ -1598,7 +1584,10 @@ function assembleExtendedLines(
 	} = prepared;
 	const droppedVerdicts = options.droppedVerdicts;
 	const colMaxWidths = options.colMaxWidths;
-	const includeVerdictFor = (node: GraphViewNode) => !droppedVerdicts?.has(node.id);
+	const annotationAt = (l: number, r: number) => {
+		const node = gridNodeAt[l][r]?.realNode;
+		return node && formatLoopAnnotation(node, useColors, theme, !droppedVerdicts?.has(node.id));
+	};
 
 	const colWidths = layout.levels.map((col, l) =>
 		Math.max(0, ...col.map(n => visibleLength(formatNodeText(n, useColors, theme, colMaxWidths?.[l])))),
@@ -1608,25 +1597,9 @@ function assembleExtendedLines(
 	const gapHasVerticalBelowRow = (l: number, r: number): boolean =>
 		gapPlans[l].edges.some(e => Math.min(e.sr, e.dr) <= r && Math.max(e.sr, e.dr) > r);
 
+	const hasCellAt = (l: number, r: number) => gridNodeAt[l][r] !== undefined;
 	for (let r = 0; r < numRows; r++) {
-		if (!hasAnnotationRow[r]) continue;
-		let hasRightContent = false;
-		for (let l = numCols - 1; l >= 0; l--) {
-			const hasGapConn = l < numCols - 1 && gapHasVerticalBelowRow(l, r);
-			if (hasGapConn) hasRightContent = true;
-			const node = gridNodeAt[l][r]?.realNode;
-			const annotation = node && formatLoopAnnotation(node, useColors, theme, includeVerdictFor(node));
-			if (!annotation) {
-				if (gridNodeAt[l][r]) hasRightContent = true;
-				continue;
-			}
-			if (hasGapConn) {
-				colWidths[l] = Math.max(colWidths[l], visibleLength(annotation));
-			} else if (hasRightContent) {
-				colWidths[l] = Math.max(colWidths[l], visibleLength(annotation) + 1 - gapWidths[l]);
-			}
-			hasRightContent = true;
-		}
+		if (hasAnnotationRow[r]) widenForLoopAnnotations(colWidths, gapWidths, r, annotationAt, gapHasVerticalBelowRow, hasCellAt);
 	}
 
 	const lines: BodyLine[] = [];
@@ -1638,8 +1611,8 @@ function assembleExtendedLines(
 		for (let l = 0; l < numCols; l++) {
 			const ext = gridNodeAt[l][r];
 			if (ext?.realNode) rowNodeIds.push(ext.realNode.id);
-			const vChar = isLive && (ext?.virtualState === "pending" || ext?.virtualState === undefined) ? "╌" : "─";
-			const vColor = ext?.virtualState === "dead" ? "error" : ext?.virtualState === "fired" ? "success" : "dim";
+			const vChar = horizontalEdgeGlyph(ext?.virtualState, isLive);
+			const vColor = edgeColor(ext?.virtualState);
 			let vText = "";
 			if (ext && !ext.realNode) {
 				const w = colWidths[l];
@@ -1677,16 +1650,10 @@ function assembleExtendedLines(
 			const aSub = annSubRow[r];
 			let annLine = "";
 			for (let l = 0; l < numCols; l++) {
-				const node = gridNodeAt[l][r]?.realNode;
-				const loopText = node ? formatLoopAnnotation(node, useColors, theme, includeVerdictFor(node)) : undefined;
+				const loopText = annotationAt(l, r);
 				if (l < numCols - 1) {
 					const gapStr = renderedGaps[l].textRows[aSub];
-					const gapHasContent = gapStr.trim().length > 0;
-					if (gapHasContent) {
-						annLine += `${padVisible(loopText ?? "", colWidths[l])}${gapStr}`;
-					} else {
-						annLine += padVisible(loopText ?? "", colWidths[l] + gapWidths[l]);
-					}
+					annLine += padLoopAnnotation(loopText, colWidths[l], gapWidths[l], gapStr.trim() ? gapStr : undefined);
 				} else if (loopText) {
 					annLine += loopText;
 				}
@@ -1748,7 +1715,7 @@ function formatVerticalNode(node: GraphViewNode, maxBudget: number, useColors: b
 	return truncateVisible(full, maxBudget);
 }
 
-function canCompactVerticalRow(col: GraphViewNode[], perNodeBudget: number, useColors: boolean, theme?: GraphTheme): string[] | null {
+function canCompactVerticalRow(col: GraphViewNode[], perNodeBudget: number, allLabels: string[], useColors: boolean, theme?: GraphTheme): string[] | null {
 	if (perNodeBudget < MIN_VERTICAL_COMPACT_BUDGET) return null;
 	if (col.some(n => n.loop !== undefined)) return null;
 	const rendered: string[] = [];
@@ -1760,6 +1727,7 @@ function canCompactVerticalRow(col: GraphViewNode[], perNodeBudget: number, useC
 		if (visibleLength(text) > avail && avail < MIN_VERTICAL_COMPACT_LABEL_CHARS) return null;
 		const stem = visibleLength(text) <= avail ? text : truncatePlain(text, avail);
 		if (plainStems.has(stem)) return null;
+		if (stem !== text && isAmbiguousTruncatedLabel(node.label ?? node.id, stem, allLabels)) return null;
 		plainStems.add(stem);
 		rendered.push(formatVerticalNode(node, perNodeBudget, useColors, theme));
 	}
@@ -1780,6 +1748,7 @@ function renderVertical(
 ): BodyLine[] {
 	const lines: BodyLine[] = [];
 	const safeWidth = Math.max(4, width);
+	const allLabels = [...new Set(layout.levels.flat().map(node => node.label ?? node.id))];
 	const nodeById = new Map<string, GraphViewNode>();
 	for (const level of layout.levels) {
 		for (const node of level) nodeById.set(node.id, node);
@@ -1793,7 +1762,7 @@ function renderVertical(
 		const perNodeBudget = Math.floor((safeWidth - totalGap) / Math.max(1, count));
 		const fullNodes = col.map(node => formatVerticalNode(node, safeWidth, useColors, theme));
 		const fullRowWidth = fullNodes.reduce((sum, text) => sum + visibleLength(text), 0) + totalGap;
-		const compactNodes = fullRowWidth > safeWidth ? canCompactVerticalRow(col, perNodeBudget, useColors, theme) : null;
+		const compactNodes = fullRowWidth > safeWidth ? canCompactVerticalRow(col, perNodeBudget, allLabels, useColors, theme) : null;
 
 		if (fullRowWidth <= safeWidth) {
 			lines.push({ text: fullNodes.join(gap), nodeIds: col.map(n => n.id) });

@@ -120,7 +120,7 @@ test("docs/factory-guide.md matches actual registered /factory commands, tool li
 	assert.match(factoryGuide, /16 KiB UTF-8 \(16,384 bytes\)/);
 	assert.match(factoryGuide, /32 queued inputs/);
 	assert.match(factoryGuide, /upstream-index\.json/);
-	assert.match(factoryGuide, /Standalone runs and manual edits are NOT coordinated/i);
+	assert.match(factoryGuide, /Direct runs and manual edits are NOT coordinated/i);
 	assert.match(factoryGuide, /Cleanup is NOT proof that external effects stopped/i);
 	assert.match(factoryGuide, /Uncertain execution is NEVER replayed/i);
 	assert.match(factoryGuide, /report-only/i);
@@ -138,6 +138,17 @@ test("RELEASE-NOTES cover graphs, review loops, v6 compatibility, known limitati
 
 	const currentReleaseSection = releaseNotes.split(/^#\s+Hardened team\/chain core release\b/m)[0];
 	assertNoStaleGraphUnavailability(currentReleaseSection, "RELEASE-NOTES.md");
+});
+
+test("command-node docs describe restart delivery and finalized join input in direct runs", () => {
+	const host = readFileSync(join(bootstrapDir, "HOST.md"), "utf8");
+	for (const [name, text] of [["README.md", readme], ["HOST.md", host]]) {
+		assert.match(text, /release\.json[^\n]*including after a restart[^\n]*release-time scan/, name);
+		assert.match(text, /graph join command[^\n]*finalized attempt[^\n]*even on attempt 1/i, name);
+	}
+	assert.match(releaseNotes, /with an undelivered result it \*\*exits\*\*/);
+	assert.match(releaseNotes, /Factory publication and retained definitions still require `coms\.ts`/);
+	assert.match(releaseNotes, /staged but not launched[^\n]*fresh dry run/);
 });
 
 test("real dry-run response for a decision plan does not report review-loop execution as pending", async t => {
