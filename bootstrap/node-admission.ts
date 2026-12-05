@@ -258,6 +258,26 @@ export function requireManagedTaskInput(
 	return parsed;
 }
 
+/** Verify the immutable attempt-1 task input for a standalone (direct-run) node on any attempt. */
+export function verifyStandaloneTaskInput(cfg: WorkerConfig): TaskInputRecord | undefined {
+	const inputKey = attemptKey(cfg.review_plan, cfg.instance_id);
+	const inputFile = taskInputPath(cfg.session_dir, inputKey);
+	assertNoSymlinkPath(inputFile);
+	if (!pathEntryExists(inputFile)) {
+		if (cfg.learned_constraints !== undefined) {
+			throw new Error(`Missing immutable task input: ${inputFile}`);
+		}
+		return undefined;
+	}
+	const expectedAttemptId = cfg.review_plan ? inputKey : cfg.attempt_id;
+	const parsed = parseTaskInput(readRegularJsonNoSymlink<unknown>(inputFile, "immutable task input"), {
+		...ownExpectation(cfg),
+		attempt_id: expectedAttemptId,
+	});
+	verifyTaskInputConstraints(cfg, parsed);
+	return parsed;
+}
+
 export function graphPredecessors(config: WorkerConfig): Map<string, string[]> {
 	let nodes: ReadonlyArray<{ instance_id: string; predecessor?: string; inbound_edges?: string[] }> = config.roster ?? [];
 	// V3 graph rosters omit dependencies, but their manifest records the graph.

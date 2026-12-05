@@ -12,7 +12,7 @@ import {
 	type CancelIdentity, type ProgressSnapshot,
 } from "./cancellation.ts";
 import {
-	enrichArtifactsWithProvenance, parseTaskInput, readUpstreamIndex, resultHash, taskInputPath,
+	enrichArtifactsWithProvenance, readUpstreamIndex, resultHash, taskInputPath,
 	upstreamIndexPath, upsertUpstreamIndex, validateArtifactHashes, validateOutputContract, validateUpstreamAdmission,
 	type ArtifactMetadata, type TaskInputRecord, type UpstreamIndex,
 } from "./contracts.ts";
@@ -28,7 +28,7 @@ import {
 	activeKey, admission, admissionForEdge, evaluateJoinAdmission, executionOf, graphAncestors, graphPredecessors,
 	hasUnclaimedPredecessorFailure, isCorruptDbError, isManagedWorker, isOfferResultFailure, isTransientDbError, ownExpectation, ownershipExpectation, ownLoop, predecessorExpectation, predecessorKey,
 	predecessorNode, predecessorRecord, requireManagedTaskInput, sourceExpectation, sourceKey, sourceNode,
-	sourceRecord, verifyFactoryReleaseAuthority, verifyTaskInputConstraints,
+	sourceRecord, verifyFactoryReleaseAuthority, verifyStandaloneTaskInput,
 } from "./node-admission.ts";
 import { executionFromResult, type CauseRef, type DispositionState } from "./outcomes.ts";
 import {
@@ -792,12 +792,23 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 		if (pathEntryExists(pgFile)) {
 			throw new Error(`Command process group record already exists for ${key}`);
 		}
+		const loop = ownLoop(config);
+		const inbound = inboundEdgesOf(config);
+		const revising = Boolean(loop && attemptNumber(config.attempt_id) > 1);
+		const predSources = revising && config.predecessor && !inbound.includes(config.predecessor)
+			? [...inbound, config.predecessor]
+			: inbound;
 		const predecessorsMap: Record<string, string> = {};
-		for (const src of inboundEdgesOf(config)) {
+		for (const src of predSources) {
 			const srcNode = sourceNode(config, src);
-			const sKey = sourceKey(config, src);
+			const srcLoop = reviewLoopFor(config.review_plan, src);
+			const fin = srcLoop && srcLoop !== loop
+				? readFinalization(config.session_dir, config.task_id, srcLoop, src)
+				: undefined;
+			const sKey = sourceKey(config, src, fin ? attemptNumber(fin.attempt_id) : undefined);
 			predecessorsMap[srcNode] = resultPath(config.session_dir, sKey);
 		}
+		const inputKey = attemptKey(config.review_plan, config.instance_id);
 		const env: NodeJS.ProcessEnv = {
 			...buildCommandEnv(process.env),
 			PWD: wd,
@@ -808,12 +819,11 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 			BOOTSTRAP_SESSION_DIR: config.session_dir,
 			BOOTSTRAP_PROJECT_CWD: config.project_cwd,
 			BOOTSTRAP_WORKING_DIRECTORY: wd,
-			BOOTSTRAP_TASK_INPUT_PATH: taskInputPath(config.session_dir, key),
+			BOOTSTRAP_TASK_INPUT_PATH: taskInputPath(config.session_dir, inputKey),
 			BOOTSTRAP_UPSTREAM_INDEX_PATH: upstreamIndexPath(config.session_dir),
 			BOOTSTRAP_PREDECESSOR_PATHS: JSON.stringify(predecessorsMap),
 		};
 
-		const loop = ownLoop(config);
 		if (config.lanes && loop?.target === config.instance_id && !pathEntryExists(laneBeforePath(config.session_dir, loop.reviewer, attemptNumber(config.attempt_id)))) {
 			try {
 				captureLaneSnapshot({
@@ -1417,9 +1427,9 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 		const revising = Boolean(completed && loop && delivered && !holdForAttention);
 		if ((completed && !revising) || started || holdForAttention || admissionInProgress) return;
 		admissionInProgress = true;
+		let incoming = config;
 		try {
 			const currentAttempt = attemptNumber(config.attempt_id);
-			let incoming = config;
 			if (revising) {
 				if (!loop) return;
 				if (readFinalization(config.session_dir, config.task_id, loop, config.instance_id)
@@ -1463,12 +1473,7 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 				authoritativeBrief ??= verifyFactoryReleaseAuthority(incoming);
 				requireManagedTaskInput(incoming, authoritativeBrief);
 			} else {
-				const inputFile = taskInputPath(incoming.session_dir, activeKey(incoming));
-				if (existsSync(inputFile)) {
-					verifyTaskInputConstraints(incoming, parseTaskInput(readJson<unknown>(inputFile), ownExpectation(incoming)));
-				} else if (incoming.learned_constraints !== undefined) {
-					throw new Error(`Missing immutable task input: ${inputFile}`);
-				}
+				verifyStandaloneTaskInput(incoming);
 			}
 
 			const upstreamIndexFile = join(incoming.session_dir, "upstream-index.json");
@@ -1640,11 +1645,13 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 			}
 			if (isCorruptDbError(error)) {
 				const reason = `Command node admission requires attention: ${errorMessage(error)}`;
-				endWithoutExecuting("needs_attention", reason, [{ node_id: config.node_id, state: "needs_attention", reason }], reason);
+				endWithoutExecuting("needs_attention", reason, [{ node_id: incoming.node_id, state: "needs_attention", reason }], reason, undefined, incoming);
 				return;
 			}
-			recordFailure(`Command node admission failed: ${errorMessage(error)}`);
+			if (revising) config = incoming;
+			recordFailure(`Command node admission failed: ${errorMessage(error)}`, incoming);
 			completed = true;
+			heartbeat(incoming);
 			settleNow();
 		} finally {
 			admissionInProgress = false;
@@ -1885,12 +1892,7 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 						const rel = readJson<{ task_id: string; token: string; factory_managed?: unknown }>(releasePath);
 						if (rel.task_id !== config.task_id || rel.token !== config.token) throw new Error("Invalid bootstrap release token");
 						if (rel.factory_managed !== undefined) throw new Error("Contradictory release marker: factory_managed metadata on standalone run");
-						const inputFile = taskInputPath(config.session_dir, activeKey(config));
-						if (existsSync(inputFile)) {
-							verifyTaskInputConstraints(config, parseTaskInput(readJson<unknown>(inputFile), ownExpectation(config)));
-						} else if (config.learned_constraints !== undefined) {
-							throw new Error(`Missing immutable task input: ${inputFile}`);
-						}
+						verifyStandaloneTaskInput(config);
 					}
 					released = true;
 					break;
