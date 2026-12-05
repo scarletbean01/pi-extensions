@@ -5633,7 +5633,8 @@ test("Pre-release fast root command race: root cmd -> agent, root cmd -> cmd, ch
 		assert.equal(next.admittedTurns, 1, "agent successor must admit handoff after release");
 		assert.equal(existsSync(handoffClaimPath(run.session_dir, nextInst, rootInst)), true);
 		await next.complete({ status: "success", summary: "Done", detail: "Finished" });
-		assert.equal(f.service.status(run.task_id, f.cwd).outcome.state, "succeeded");
+		const st2 = f.service.status(run.task_id, f.cwd);
+		assert.equal(st2.outcome.state, "succeeded", JSON.stringify({ st2, files: readdirSync(run.session_dir) }));
 	}
 
 	// 2. Graph: fast command root -> command successor held at released === false
@@ -5675,7 +5676,8 @@ test("Pre-release fast root command race: root cmd -> agent, root cmd -> cmd, ch
 		await startNext;
 		await next.waitUntilSettled();
 		assert.equal(existsSync(handoffClaimPath(run.session_dir, nextInst, rootInst)), true);
-		assert.equal(f.service.status(run.task_id, f.cwd).outcome.state, "succeeded");
+		const st2 = f.service.status(run.task_id, f.cwd);
+		assert.equal(st2.outcome.state, "succeeded", JSON.stringify({ st2, files: readdirSync(run.session_dir) }));
 	}
 
 	// 3. Chain form: fast command root -> agent successor held at released === false
@@ -5715,7 +5717,8 @@ test("Pre-release fast root command race: root cmd -> agent, root cmd -> cmd, ch
 		await next.waitUntilAdmitted();
 		assert.equal(next.admittedTurns, 1);
 		await next.complete({ status: "success", summary: "Chain ok", detail: "Done" });
-		assert.equal(f.service.status(run.task_id, f.cwd).outcome.state, "succeeded");
+		const st2 = f.service.status(run.task_id, f.cwd);
+		assert.equal(st2.outcome.state, "succeeded", JSON.stringify({ st2, files: readdirSync(run.session_dir) }));
 	}
 
 	// 4. Fan-out from a fast command root -> [agent, command] both held at released === false
@@ -5762,7 +5765,8 @@ test("Pre-release fast root command race: root cmd -> agent, root cmd -> cmd, ch
 		await Promise.all([branchA.waitUntilAdmitted(), branchB.waitUntilSettled()]);
 		assert.equal(branchA.admittedTurns, 1);
 		await branchA.complete({ status: "success", summary: "Branch A done", detail: "Ok" });
-		assert.equal(f.service.status(run.task_id, f.cwd).outcome.state, "succeeded");
+		const st2 = f.service.status(run.task_id, f.cwd);
+		assert.equal(st2.outcome.state, "succeeded", JSON.stringify({ st2, files: readdirSync(run.session_dir) }));
 	}
 });
 
@@ -5816,7 +5820,8 @@ test("Pre-release fast root command race: join, review loop attempt 1, and faili
 		assert.equal(joinNode.admittedTurns, 1);
 		assert.equal(existsSync(handoffClaimPath(run.session_dir, joinInst)), true);
 		await joinNode.complete({ status: "success", summary: "Joined", detail: "Ok" });
-		assert.equal(f.service.status(run.task_id, f.cwd).outcome.state, "succeeded");
+		const st2 = f.service.status(run.task_id, f.cwd);
+		assert.equal(st2.outcome.state, "succeeded", JSON.stringify({ st2, files: readdirSync(run.session_dir) }));
 	}
 
 	// 2. Review loop with a fast command root completes attempt 1 cleanly
@@ -5861,7 +5866,8 @@ test("Pre-release fast root command race: join, review loop attempt 1, and faili
 		await rev.waitUntilAdmitted();
 		assert.equal(rev.admittedTurns, 1);
 		await rev.complete({ status: "success", summary: "Approved", detail: "LGTM", outputs: { verdict: "approve" } });
-		assert.equal(f.service.status(run.task_id, f.cwd).outcome.state, "succeeded");
+		const st2 = f.service.status(run.task_id, f.cwd);
+		assert.equal(st2.outcome.state, "succeeded", JSON.stringify({ st2, files: readdirSync(run.session_dir) }));
 	}
 
 	// 2b. Review loop with command root -> command decision gate completes attempt 1
@@ -5905,7 +5911,8 @@ test("Pre-release fast root command race: join, review loop attempt 1, and faili
 		releaseGate.resolve();
 		await startGate;
 		await Promise.all([buildDriver.waitUntilSettled(), gateDriver.waitUntilSettled()]);
-		assert.equal(f.service.status(run.task_id, f.cwd).outcome.state, "succeeded");
+		const st2 = f.service.status(run.task_id, f.cwd);
+		assert.equal(st2.outcome.state, "succeeded", JSON.stringify({ st2, files: readdirSync(run.session_dir) }));
 	}
 
 	// 3. Failing fast root command (status: "failure") settles agent & command successors blocked promptly (not dependency_wait_timeout_ms)
@@ -5994,7 +6001,8 @@ test("Command-runner release scan: already-released start/restart, invalid/corru
 		await next.start();
 		await next.waitUntilSettled();
 		assert.equal(existsSync(handoffClaimPath(run.session_dir, nextInst, rootInst)), true);
-		assert.equal(f.service.status(run.task_id, f.cwd).outcome.state, "succeeded");
+		const st2 = f.service.status(run.task_id, f.cwd);
+		assert.equal(st2.outcome.state, "succeeded", JSON.stringify({ st2, files: readdirSync(run.session_dir) }));
 	}
 
 	// 2. Command-runner release-time scan refuses wrong run, wrong attempt, tampered digest, and corrupt offer immediately (integrity)
@@ -7124,7 +7132,8 @@ test("Ticket 03 Part 1 (P1-1): command-runner waiting watcher parity (loop failu
 		await build.complete({ status: "success", summary: "Done", detail: "" });
 		await afterCmd.beforeStart(notification(build, afterCmd));
 		await settleWithin(afterCmd, 2000, "after_cmd after human wait");
-		assert.equal(f.service.status(run.task_id, f.cwd).outcome.state, "succeeded");
+		const st2 = f.service.status(run.task_id, f.cwd);
+		assert.equal(st2.outcome.state, "succeeded", JSON.stringify({ st2, files: readdirSync(run.session_dir) }));
 	});
 });
 
@@ -7374,6 +7383,289 @@ test("Ticket 03 Part 2 (P1-2): command-runner chain-loop edge_deliveries, pane-w
 		const hcReady = readJson<Record<string, unknown>>(readyPath(hcRun.session_dir, hcEntry.instance_id));
 		assert.deepEqual(hcReady.host_ref, { backend: "hc", address: hcEntry.terminal_id ?? "hc-term-99" });
 		assert.equal(hcReady.pane_id, undefined);
+	});
+});
+
+test("Ticket 03 Part 3 (P1-3): parked loop command node restart parity (target, intermediate, gate, pending revision offer, and fail-closed guards)", async t => {
+	const countScript = (markerFile: string) => [
+		"const fs = require('node:fs');",
+		`const p = ${JSON.stringify(markerFile)};`,
+		"const prev = fs.existsSync(p) ? JSON.parse(fs.readFileSync(p, 'utf8')) : [];",
+		"prev.push(process.env.BOOTSTRAP_ATTEMPT_ID);",
+		"fs.writeFileSync(p, JSON.stringify(prev));",
+		"console.log(JSON.stringify({ attempt: process.env.BOOTSTRAP_ATTEMPT_ID }));",
+	].join(" ");
+
+	const assertStillParked = async (driver: ReturnType<typeof createCommandDriver>, label: string, onSettled?: () => string) => {
+		const outcome = await Promise.race([
+			driver.waitUntilSettled().then(() => "settled" as const),
+			delay(150).then(() => "parked" as const),
+		]);
+		assert.equal(outcome, "parked", `${label}: restarted parked command node must stay parked while loop is open${outcome === "settled" && onSettled ? ` (${onSettled()})` : ""}`);
+	};
+	const waitForCondition = async (fn: () => boolean, label: string, timeoutMs = 4000) => {
+		const deadline = Date.now() + timeoutMs;
+		while (!fn()) {
+			if (Date.now() >= deadline) throw new Error(`Timed out waiting for ${label}`);
+			await delay(10);
+		}
+	};
+
+	await t.test("parked decision gate, intermediate, and root target re-park on latest attempt across restarts (direct and factory)", async t => {
+		for (const mode of ["direct", "factory"] as const) {
+			const f = serviceFixture(t, [], { independentStateRoots: true });
+			const buildLog = join(f.cwd, `build-${mode}.json`);
+			const midLog = join(f.cwd, `mid-${mode}.json`);
+			const gateLog = join(f.cwd, `gate-${mode}.json`);
+			const gateScript = [
+				"const fs = require('node:fs');",
+				`const p = ${JSON.stringify(gateLog)};`,
+				"const prev = fs.existsSync(p) ? JSON.parse(fs.readFileSync(p, 'utf8')) : [];",
+				"prev.push(process.env.BOOTSTRAP_ATTEMPT_ID);",
+				"fs.writeFileSync(p, JSON.stringify(prev));",
+				"const n = Number((process.env.BOOTSTRAP_ATTEMPT_ID || '').split('.').pop());",
+				"process.exit(n >= 3 ? 0 : 1);",
+			].join(" ");
+			const plan: GenerateRequest = {
+				topology: "graph",
+				task: `P1-3 parked restart ${mode}`,
+				project_cwd: f.cwd,
+				cleanup: "manual",
+				agents: [
+					{ kind: "command", node_id: "build", write_paths: ["work.txt"], command: process.execPath, args: ["-e", countScript(buildLog)] },
+					{ kind: "command", node_id: "mid", depends_on: ["build"], command: process.execPath, args: ["-e", countScript(midLog)] },
+					{
+						kind: "command",
+						node_id: "gate",
+						depends_on: ["mid"],
+						command: process.execPath,
+						args: ["-e", gateScript],
+						decision: { on_reject: "build", max_revisions: 2 },
+					},
+				],
+			};
+			let taskId: string;
+			let sessionDir: string;
+			let paneManifest: BootstrapManifest["pane_manifest"];
+			if (mode === "direct") {
+				const run = await f.service.generate(plan, model);
+				assert.equal(run.status, "applied", run.error);
+				taskId = run.task_id;
+				sessionDir = run.session_dir;
+				paneManifest = run.pane_manifest;
+			} else {
+				const factory = factoryOperations(join(f.root, "factory-state", "factories.sqlite"), f.service);
+				const pub = factory({ action: "publish", name: `p1-3-${mode}`, draft: plan, sessionModel: { ...model, thinkingLevel: "low" } });
+				const auth = createManagerAuthority({ pi_session_id: `mgr-p1-3-${mode}` });
+				t.after(() => revokeManagerAuthority(auth));
+				factory({ action: "resume", factory_id: pub.factory_id, authority: auth });
+				factory({ action: "submit", factory_id: pub.factory_id, reference: `ref-${mode}`, brief: plan.task, authority: auth });
+				const launched = await factory({ action: "launch", factory_id: pub.factory_id, authority: auth });
+				taskId = launched.task_id;
+				sessionDir = launched.manifest.session_dir;
+				paneManifest = launched.manifest.pane_manifest;
+			}
+
+			const cfgOf = (nodeId: string) => join(sessionDir, `${paneManifest.find(e => e.node_id === nodeId)!.instance_id}.config.json`);
+			let build = commandFromConfig(t, cfgOf("build"), { pollMs: 10 });
+			let mid = commandFromConfig(t, cfgOf("mid"), { pollMs: 10 });
+			let gate = commandFromConfig(t, cfgOf("gate"), { pollMs: 10 });
+			await build.start();
+			await mid.start();
+			await gate.start();
+
+			// Attempt 1: build -> mid -> both park BEFORE gate runs; restart parked build and mid while loop is open!
+			await build.beforeStart();
+			await mid.beforeStart(notification(build, mid));
+			const mid1Notif = notification(mid, gate);
+			assert.equal(parseOwnershipRecord(readJson(ownershipPath(sessionDir, build.config.instance_id)), { run_id: taskId, instance_id: build.config.instance_id }).state, "admitted");
+
+			await build.shutdown("reload");
+			await mid.shutdown("reload");
+			build = commandFromConfig(t, cfgOf("build"), { pollMs: 10 });
+			mid = commandFromConfig(t, cfgOf("mid"), { pollMs: 10 });
+			await build.start();
+			await mid.start();
+			await assertStillParked(build, `${mode} build attempt 1`);
+			await assertStillParked(mid, `${mode} mid attempt 1`);
+			assert.equal(parseOwnershipRecord(readJson(ownershipPath(sessionDir, build.config.instance_id)), { run_id: taskId, instance_id: build.config.instance_id }).state, "admitted");
+
+			// Gate runs attempt 1 (rejects, offers build.2, parks), then restarts while parked on attempt 1
+			await gate.beforeStart(mid1Notif);
+			const gate1Notif = notification(gate, build);
+			await gate.shutdown("reload");
+			gate = commandFromConfig(t, cfgOf("gate"), { pollMs: 10 });
+			await gate.start();
+			await assertStillParked(gate, `${mode} gate attempt 1`);
+
+			// Attempt 2: build.2 -> mid.2 -> gate.2 rejects and parks
+			await build.beforeStart(gate1Notif);
+			await mid.beforeStart(notification(build, mid));
+			await gate.beforeStart(notification(mid, gate));
+			const gate2Notif = notification(gate, build);
+
+			// Restart parked gate on attempt 2 (must restore attempt 2, NOT exit on attempt 1)
+			await gate.shutdown("reload");
+			gate = commandFromConfig(t, cfgOf("gate"), { pollMs: 10 });
+			await gate.start();
+			await assertStillParked(gate, `${mode} gate attempt 2`, () => JSON.stringify({
+				status: f.service.status(taskId, f.cwd).agents.find(a => a.node_id === "gate"),
+				files: readdirSync(sessionDir),
+			}));
+
+			// Attempt 3: deliver gate.2 feedback -> build.3 -> mid.3 -> gate.3 approves & finalizes
+			await build.beforeStart(gate2Notif);
+			await mid.beforeStart(notification(build, mid));
+			await gate.beforeStart(notification(mid, gate));
+
+			await Promise.all([build.waitUntilSettled(), mid.waitUntilSettled(), gate.waitUntilSettled()]);
+			const st = f.service.status(taskId, f.cwd);
+			assert.equal(st.outcome.state, "succeeded", `${mode}: ${JSON.stringify(st.worker_errors)}`);
+			assert.deepEqual(readJson(buildLog), [`${build.config.instance_id}.1`, `${build.config.instance_id}.2`, `${build.config.instance_id}.3`]);
+			assert.deepEqual(readJson(midLog), [`${mid.config.instance_id}.1`, `${mid.config.instance_id}.2`, `${mid.config.instance_id}.3`]);
+			assert.deepEqual(readJson(gateLog), [`${gate.config.instance_id}.1`, `${gate.config.instance_id}.2`, `${gate.config.instance_id}.3`]);
+			assert.equal(parseOwnershipRecord(readJson(ownershipPath(sessionDir, build.config.instance_id)), { run_id: taskId, instance_id: build.config.instance_id }).state, "released");
+		}
+	});
+
+	await t.test("restarted parked root target admits pending revision offer already on disk via real Coms", async t => {
+		const f = serviceFixture(t, [], { independentStateRoots: true });
+		const buildLog = join(f.cwd, "root-target-log.json");
+		const run = await f.service.generate({
+			topology: "graph",
+			task: "P1-3 restart picks up pending revision offer",
+			project_cwd: f.cwd,
+			cleanup: "manual",
+			agents: [
+				{ kind: "command", node_id: "build", command: process.execPath, args: ["-e", countScript(buildLog)] },
+				{
+					kind: "command",
+					node_id: "gate",
+					depends_on: ["build"],
+					command: process.execPath,
+					args: ["-e", "process.exit(process.env.BOOTSTRAP_ATTEMPT_ID.endsWith('.1') ? 1 : 0)"],
+					decision: { on_reject: "build", max_revisions: 1 },
+				},
+			],
+		}, model);
+		assert.equal(run.status, "applied", run.error);
+		const buildEntry = run.pane_manifest.find(e => e.node_id === "build")!;
+		const gateEntry = run.pane_manifest.find(e => e.node_id === "gate")!;
+		rmSync(readyPath(run.session_dir, buildEntry.instance_id), { force: true });
+		rmSync(readyPath(run.session_dir, gateEntry.instance_id), { force: true });
+
+		const gateHold = deferredGate();
+		const buildRestartHold = deferredGate();
+		let build = createCommandDriver(join(run.session_dir, `${buildEntry.instance_id}.config.json`), { skipComsServer: false, pollMs: 10 });
+		const gate = createCommandDriver(join(run.session_dir, `${gateEntry.instance_id}.config.json`), { skipComsServer: false, pollMs: 10, holdRelease: gateHold.promise });
+		t.after(() => { void build.shutdown("reload"); void gate.shutdown("reload"); });
+		const startGate = gate.start();
+		await waitForCondition(() => existsSync(readyPath(run.session_dir, gateEntry.instance_id)), "gate ready");
+		await build.start();
+
+		// Wait until build finishes attempt 1 and delivers to gate (which is held pre-release), then restart build held at pre-release barrier.
+		await waitForCondition(() => {
+			const p = resultPath(run.session_dir, `${buildEntry.instance_id}.1`);
+			return existsSync(p) && readJson<WorkerCompletion>(p).delivery === "sent";
+		}, "build.1 delivered");
+		await build.shutdown("reload");
+		build = createCommandDriver(join(run.session_dir, `${buildEntry.instance_id}.config.json`), { skipComsServer: false, pollMs: 10, holdRelease: buildRestartHold.promise });
+		t.after(() => build.shutdown("reload"));
+		const startRestartedBuild = build.start();
+		await waitForCondition(() => existsSync(readyPath(run.session_dir, buildEntry.instance_id)), "restarted build ready");
+
+		// Release gate -> gate.1 rejects, ACKs Coms on restarting build (ignored pre-release), writes build.2 offer, and stays parked!
+		gateHold.resolve();
+		await startGate;
+		await waitForCondition(() => {
+			const p = resultPath(run.session_dir, `${gateEntry.instance_id}.1`);
+			return existsSync(p) && readJson<WorkerCompletion>(p).delivery === "sent";
+		}, "gate.1 delivered");
+		assert.equal(existsSync(resultPath(run.session_dir, `${buildEntry.instance_id}.2`)), false, "build must not run attempt 2 before crossing release");
+
+		// Now let restarted build cross release -> re-parks on attempt 1, scans build.2 pending offer, runs build.2 -> gate.2 approves!
+		buildRestartHold.resolve();
+		await startRestartedBuild;
+		await Promise.all([build.waitUntilSettled(), gate.waitUntilSettled()]);
+		const st2 = f.service.status(run.task_id, f.cwd);
+		assert.equal(st2.outcome.state, "succeeded", JSON.stringify({ st2, files: readdirSync(run.session_dir) }));
+		assert.deepEqual(readJson(buildLog), [`${buildEntry.instance_id}.1`, `${buildEntry.instance_id}.2`]);
+	});
+
+	await t.test("restarted attempt 2+ root loop target that already claimed or spawned without result fails closed as needs_attention and never re-runs", async t => {
+		for (const crashedAfter of ["claim_only", "pgid_spawned"] as const) {
+			const f = serviceFixture(t, [], { independentStateRoots: true });
+			const runMarker = join(f.cwd, `ran-${crashedAfter}.json`);
+			const run = await f.service.generate({
+				topology: "graph",
+				task: `P1-3 fail-closed restart ${crashedAfter}`,
+				project_cwd: f.cwd,
+				cleanup: "manual",
+				agents: [
+					{ kind: "command", node_id: "build", command: process.execPath, args: ["-e", countScript(runMarker)] },
+					{
+						kind: "command",
+						node_id: "gate",
+						depends_on: ["build"],
+						command: process.execPath,
+						args: ["-e", "process.exit(1)"],
+						decision: { on_reject: "build", max_revisions: 1 },
+					},
+				],
+			}, model);
+			assert.equal(run.status, "applied", run.error);
+			const buildEntry = run.pane_manifest.find(e => e.node_id === "build")!;
+			const gateEntry = run.pane_manifest.find(e => e.node_id === "gate")!;
+			const build = commandFromConfig(t, join(run.session_dir, `${buildEntry.instance_id}.config.json`), { pollMs: 10 });
+			const gate = commandFromConfig(t, join(run.session_dir, `${gateEntry.instance_id}.config.json`), { pollMs: 10 });
+			await build.start();
+			await gate.start();
+			await build.beforeStart();
+			await gate.beforeStart(notification(build, gate)); // attempt 1 rejects & reserves attempt 2
+
+			// Claim attempt 2 on build, then simulate crash before result (either claim_only or pgid_spawned)
+			const att2Key = `${buildEntry.instance_id}.2`;
+			const offer = parseHandoffOffer(readJson<unknown>(handoffOfferPath(run.session_dir, att2Key, gateEntry.instance_id)));
+			atomicJson(handoffClaimPath(run.session_dir, att2Key, gateEntry.instance_id), {
+				version: 1,
+				handoff_id: offer.handoff_id,
+				state: "accepted",
+				run_id: run.task_id,
+				source: { ...offer.source, session_id: `session-${gateEntry.instance_id}` },
+				destination: offer.destination,
+				input_digest: offer.input_digest,
+				offer: "matched",
+				accepted_at: new Date().toISOString(),
+			});
+			if (crashedAfter === "pgid_spawned") {
+				atomicJson(commandProcessGroupPath(run.session_dir, att2Key), {
+					version: 1,
+					identity: { run_id: run.task_id, node_id: "build", persona_name: "build", attempt_id: att2Key, instance_id: buildEntry.instance_id },
+					pgid: 2147483645,
+					started_at: new Date().toISOString(),
+				});
+			}
+			await build.shutdown("reload");
+
+			const restarted = commandFromConfig(t, join(run.session_dir, `${buildEntry.instance_id}.config.json`), { pollMs: 10 });
+			await restarted.start();
+			await restarted.waitUntilSettled();
+
+			assert.deepEqual(readJson(runMarker), [`${buildEntry.instance_id}.1`], `${crashedAfter}: attempt 2 must NEVER re-run on restart`);
+			assert.equal(existsSync(resultPath(run.session_dir, att2Key)), false);
+			assert.equal(existsSync(dispositionPath(run.session_dir, att2Key)), true, `${crashedAfter}: must persist attempt-2 needs_attention disposition`);
+			const disp = parseDisposition(readJson<unknown>(dispositionPath(run.session_dir, att2Key)), {
+				run_id: run.task_id,
+				instance_id: buildEntry.instance_id,
+				node_id: "build",
+				attempt_id: att2Key,
+				kind: "command",
+			});
+			assert.equal(disp.state, "needs_attention");
+			assert.match(disp.reason, crashedAfter === "pgid_spawned" ? /already started/i : /was accepted/i);
+			const st = f.service.status(run.task_id, f.cwd);
+			assert.equal(st.agents.find(a => a.node_id === "build")?.execution, "needs_attention");
+		}
 	});
 });
 

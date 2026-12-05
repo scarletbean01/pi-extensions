@@ -21,13 +21,13 @@ import { evaluateDecisionApprovalRiskLane, captureLaneSnapshot, laneBeforePath, 
 import { createHost, defaultHostExec, type HostExecutor } from "./host.ts";
 import {
 	claimHandoff, claimJoinHandoff, evaluateHandoff, evaluateJoinHandoff, findPendingReleaseOffer, handoffClaimPath, handoffNotification,
-	handoffOfferPath, handoffSourceScope, inputDigest, isLegacyClaim, offerHandoff,
+	handoffOfferPath, handoffSourceScope, inputDigest, isLegacyClaim, latestReviewAttempt, offerHandoff,
 	parseHandoffClaim, parseHandoffOffer, parseJoinHandoffClaim, recordHandoffRejection, recordHandoffTransportOutcome, reviewDeliveryClaimed,
 	sendViaUnixComs, type HandoffOffer,
 } from "./handoff.ts";
 import { resolveComsDeliveryWithFallback, tryPaneWake } from "./pane-wake.ts";
 import {
-	activeKey, admission, admissionForEdge, evaluateJoinAdmission, evaluateSinglePredecessorStatus, executionOf,
+	activeKey, admission, admissionForEdge, deliverySettled, evaluateJoinAdmission, evaluateSinglePredecessorStatus, executionOf,
 	findStalledOwnershipHolders, graphAncestors, graphPredecessors, handoffOwnershipWait, hasHumanWait,
 	hasUnclaimedPredecessorFailure, isCorruptDbError, isManagedWorker, isOfferResultFailure, isTransientDbError,
 	latestUpstreamProgress, ownExpectation, ownershipExpectation, ownLoop, predecessorExpectation, predecessorKey,
@@ -2016,72 +2016,120 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 				await delay(pollIntervalMs);
 			}
 
-			// Restart / already settled checks
-			if (existsSync(resultPath(config.session_dir, activeKey(config)))) {
-				parseCompletion(readJson<unknown>(resultPath(config.session_dir, activeKey(config))), ownExpectation(config));
-				completed = true;
-				settleNow();
-				return;
+			// Restart / already settled checks: restore latest review-loop attempt before inspecting durable state.
+			if (config.review_plan) {
+				const latest = latestReviewAttempt({
+					dir: config.session_dir,
+					runId: config.task_id,
+					plan: config.review_plan,
+					instance: config.instance_id,
+					node: config.node_id,
+					predecessor: config.predecessor,
+				});
+				if (latest.number > 1) {
+					config = {
+						...config,
+						attempt_id: attemptKey(config.review_plan, config.instance_id, latest.number),
+						predecessor: latest.source,
+						predecessor_attempt: latest.sourceAttempt,
+					};
+				}
 			}
-			const existingPgFile = commandProcessGroupPath(config.session_dir, activeKey(config));
-			let hadLiveOrphanOnRestart = false;
-			let priorPgRecord: CommandProcessGroupRecord | undefined;
-			if (pathEntryExists(existingPgFile)) {
-				try {
-					priorPgRecord = parseCommandProcessGroupRecord(
-						readRegularJsonNoSymlink<unknown>(existingPgFile, "command process group record"),
-						ownExpectation(config),
-					);
-				} catch (error) {
-					const reason = `unusable process group record on restart: ${errorMessage(error)}`;
-					endWithoutExecuting("needs_attention", reason, [{ node_id: config.node_id, state: "needs_attention", reason }], reason);
+			const priorPath = resultPath(config.session_dir, activeKey(config));
+			if (existsSync(priorPath)) {
+				const prior = parseCompletion(readJson<unknown>(priorPath), ownExpectation(config));
+				completed = true;
+				const loop = ownLoop(config);
+				if (!loop) {
+					settleNow();
 					return;
 				}
-				if (pgAlive(priorPgRecord.pgid, priorPgRecord.start_time)) {
-					hadLiveOrphanOnRestart = true;
-					const killed = await killPg(priorPgRecord.pgid, config.cancel_grace_ms ?? DEFAULT_CANCEL_GRACE_MS, priorPgRecord.start_time);
-					if (!killed || pgAlive(priorPgRecord.pgid, priorPgRecord.start_time)) {
-						const reason = `restarted command node found live orphaned process group ${priorPgRecord.pgid} and could not confirm termination`;
+				delivered = deliverySettled(config, prior);
+				const finalized = Boolean(readFinalization(config.session_dir, config.task_id, loop, config.instance_id))
+					|| Boolean(readFinalization(config.session_dir, config.task_id, loop, loop.reviewer));
+				if (config.write_paths?.length && existsSync(ownershipPath(config.session_dir, config.instance_id))) {
+					try {
+						const existingOwn = parseOwnershipRecord(readJson<unknown>(ownershipPath(config.session_dir, config.instance_id)), ownershipExpectation(config));
+						if (existingOwn.state === "admitted") ownershipAdmitted = true;
+					} catch { /* retain unusable ownership record */ }
+				}
+				if (finalized || !delivered) {
+					if (finalized && ownershipAdmitted) persistOwnership("released");
+					heartbeat();
+					settleNow();
+					return;
+				}
+				// Re-park inside an open review loop: keep Coms listener, heartbeat, and cancellation/finalization watcher active.
+				started = false;
+				heartbeat();
+			}
+			if (!completed) {
+				const existingPgFile = commandProcessGroupPath(config.session_dir, activeKey(config));
+				let hadLiveOrphanOnRestart = false;
+				let priorPgRecord: CommandProcessGroupRecord | undefined;
+				if (pathEntryExists(existingPgFile)) {
+					try {
+						priorPgRecord = parseCommandProcessGroupRecord(
+							readRegularJsonNoSymlink<unknown>(existingPgFile, "command process group record"),
+							ownExpectation(config),
+						);
+					} catch (error) {
+						const reason = `unusable process group record on restart: ${errorMessage(error)}`;
 						endWithoutExecuting("needs_attention", reason, [{ node_id: config.node_id, state: "needs_attention", reason }], reason);
 						return;
 					}
+					if (pgAlive(priorPgRecord.pgid, priorPgRecord.start_time)) {
+						hadLiveOrphanOnRestart = true;
+						const killed = await killPg(priorPgRecord.pgid, config.cancel_grace_ms ?? DEFAULT_CANCEL_GRACE_MS, priorPgRecord.start_time);
+						if (!killed || pgAlive(priorPgRecord.pgid, priorPgRecord.start_time)) {
+							const reason = `restarted command node found live orphaned process group ${priorPgRecord.pgid} and could not confirm termination`;
+							endWithoutExecuting("needs_attention", reason, [{ node_id: config.node_id, state: "needs_attention", reason }], reason);
+							return;
+						}
+					}
 				}
-			}
-			if (existsSync(dispositionPath(config.session_dir, activeKey(config)))) {
-				completed = true;
-				holdForAttention = true;
-				settleNow();
-				return;
-			}
-			const postCancel = readCancellation();
-			if (postCancel.error) {
-				failClosedCancelError(postCancel.error);
-				return;
-			}
-			if (postCancel.cancelled) {
-				const baseReason = postCancel.reason ?? "Run or node cancelled";
-				const cancelReason = hadLiveOrphanOnRestart
-					? `${baseReason} (stopped orphaned command process group; prior side effects could not be undone)`
-					: baseReason;
-				recordCancelled(cancelReason);
-				return;
-			}
-			if (priorPgRecord) {
-				const reason = `command process group ${priorPgRecord.pgid} was already started before this command node restarted; the command is not re-run automatically`;
-				endWithoutExecuting("needs_attention", reason, [{ node_id: config.node_id, state: "needs_attention", reason }], "Command node restarted after spawning its command");
-				return;
-			}
+				const existingDisp = dispositionPath(config.session_dir, activeKey(config));
+				if (existsSync(existingDisp) || (config.review_plan && existsSync(errorFile()))) {
+					settleReviewDisposition(config, existingDisp);
+					releaseOwnershipForDisposition(existingDisp);
+					completed = true;
+					holdForAttention = true;
+					settleNow();
+					return;
+				}
+				const postCancel = readCancellation();
+				if (postCancel.error) {
+					failClosedCancelError(postCancel.error);
+					return;
+				}
+				if (postCancel.cancelled) {
+					const baseReason = postCancel.reason ?? "Run or node cancelled";
+					const cancelReason = hadLiveOrphanOnRestart
+						? `${baseReason} (stopped orphaned command process group; prior side effects could not be undone)`
+						: baseReason;
+					recordCancelled(cancelReason);
+					return;
+				}
+				if (priorPgRecord) {
+					const reason = `command process group ${priorPgRecord.pgid} was already started before this command node restarted; the command is not re-run automatically`;
+					endWithoutExecuting("needs_attention", reason, [{ node_id: config.node_id, state: "needs_attention", reason }], "Command node restarted after spawning its command");
+					return;
+				}
 
-			if (inboundSources.length > 1 && existsSync(handoffClaimPath(config.session_dir, activeKey(config)))) {
-				const claim = parseJoinHandoffClaim(readJson<unknown>(handoffClaimPath(config.session_dir, activeKey(config))));
-				const reason = `join handoffs (${claim.handoff_ids.join(", ")}) were accepted but no result was recorded before this command node restarted; the command is not re-run automatically`;
-				endWithoutExecuting("needs_attention", reason, [{ node_id: config.node_id, state: "needs_attention", reason }], "Command node restarted after accepting its task");
-				return;
-			}
-			if (inboundSources.length === 1 && existsSync(handoffClaimPath(config.session_dir, activeKey(config), handoffSourceScope(config)))) {
-				const reason = `handoff from ${predecessorNode(config)} was accepted but no result was recorded before this command node restarted; the command is not re-run automatically`;
-				endWithoutExecuting("needs_attention", reason, [{ node_id: config.node_id, state: "needs_attention", reason }], "Command node restarted after accepting its task");
-				return;
+				const attemptNum = attemptNumber(config.attempt_id);
+				const isJoinRestart = inboundSources.length > 1 && attemptNum === 1;
+				const hasSingleClaim = !isJoinRestart && (inboundSources.length >= 1 || (attemptNum > 1 && Boolean(config.predecessor)));
+				if (isJoinRestart && existsSync(handoffClaimPath(config.session_dir, activeKey(config)))) {
+					const claim = parseJoinHandoffClaim(readJson<unknown>(handoffClaimPath(config.session_dir, activeKey(config))));
+					const reason = `join handoffs (${claim.handoff_ids.join(", ")}) were accepted but no result was recorded before this command node restarted; the command is not re-run automatically`;
+					endWithoutExecuting("needs_attention", reason, [{ node_id: config.node_id, state: "needs_attention", reason }], "Command node restarted after accepting its task");
+					return;
+				}
+				if (hasSingleClaim && existsSync(handoffClaimPath(config.session_dir, activeKey(config), handoffSourceScope(config)))) {
+					const reason = `handoff from ${predecessorNode(config)} was accepted but no result was recorded before this command node restarted; the command is not re-run automatically`;
+					endWithoutExecuting("needs_attention", reason, [{ node_id: config.node_id, state: "needs_attention", reason }], "Command node restarted after accepting its task");
+					return;
+				}
 			}
 
 			heartbeatTimer = setInterval(() => heartbeat(), 1000);
@@ -2145,6 +2193,57 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 			}, pollIntervalMs);
 			cancelTimer.unref?.();
 
+			const scanPendingOffers = async () => {
+				if (!released || stopped || holdForAttention || !config.handoff_protocol) return;
+				const loop = ownLoop(config);
+				const parkedReload = completed && Boolean(loop) && delivered;
+				if (!parkedReload && (completed || started)) return;
+				let incoming = config;
+				let revising = false;
+				let sources = inboundSources;
+				if (parkedReload && loop) {
+					const nextAttempt = attemptNumber(config.attempt_id) + 1;
+					if (readFinalization(config.session_dir, config.task_id, loop, config.instance_id)
+						|| readFinalization(config.session_dir, config.task_id, loop, loop.reviewer)) return;
+					if (!revisionReserved(config.session_dir, config.task_id, loop, nextAttempt)) return;
+					revising = true;
+					const feedback = config.instance_id === loop.target;
+					incoming = {
+						...config,
+						attempt_id: attemptKey(config.review_plan, config.instance_id, nextAttempt),
+						predecessor: feedback ? loop.reviewer : config.predecessor,
+						predecessor_attempt: feedback ? nextAttempt - 1 : nextAttempt,
+					};
+					sources = incoming.predecessor ? [incoming.predecessor] : inboundSources;
+				} else if (sources.length === 0) {
+					return;
+				}
+				const scan = findPendingReleaseOffer(incoming, sources, { revising });
+				if (scan.status === "wake" || scan.status === "mismatch") {
+					const failed = isOfferResultFailure(incoming, scan.offer);
+					await tryAdmitInboundMessage({
+						content: handoffNotification({ ...incoming, instance_id: scan.sourceInstanceId }, scan.offer, scan.offer.result_path, failed),
+						ignoreSender: true,
+					});
+				} else if (scan.status === "corrupt") {
+					const reason = scan.isJoin
+						? `Handoff rejected from ${sourceNode(incoming, scan.sourceInstanceId)}: ${scan.reason}`
+						: scan.reason;
+					try {
+						recordHandoffRejection(incoming, { at: new Date().toISOString(), kind: "offer", severity: "integrity", reason }, scan.sourceInstanceId);
+					} catch { /* ignore */ }
+					if (scan.isJoin) {
+						endWithoutExecuting("needs_attention", reason, [{ node_id: sourceNode(incoming, scan.sourceInstanceId), state: "needs_attention", reason }], "Handoff validation failed", undefined, incoming);
+					} else {
+						if (revising) config = incoming;
+						recordFailure(`Handoff rejected: ${reason}`, incoming);
+						completed = true;
+						heartbeat(incoming);
+						settleNow();
+					}
+				}
+			};
+
 			if (inboundSources.length === 0) {
 				const startRoot = () => {
 					if (completed || started || holdForAttention) return;
@@ -2162,35 +2261,14 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 				};
 				if (options.skipComsServer) {
 					// Wait for explicit beforeStart() in runFixture, mirroring workerFromConfig.
+					await scanPendingOffers();
 					return;
 				}
 				startRoot();
+				await scanPendingOffers();
 			} else {
 				startPredecessorWatcher();
-				if (released && !stopped && !completed && !started && !holdForAttention && config.handoff_protocol) {
-					const scan = findPendingReleaseOffer(config, inboundSources);
-					if (scan.status === "wake" || scan.status === "mismatch") {
-						const failed = isOfferResultFailure(config, scan.offer);
-						await tryAdmitInboundMessage({
-							content: handoffNotification({ ...config, instance_id: scan.sourceInstanceId }, scan.offer, scan.offer.result_path, failed),
-							ignoreSender: true,
-						});
-					} else if (scan.status === "corrupt") {
-						const reason = scan.isJoin
-							? `Handoff rejected from ${sourceNode(config, scan.sourceInstanceId)}: ${scan.reason}`
-							: scan.reason;
-						try {
-							recordHandoffRejection(config, { at: new Date().toISOString(), kind: "offer", severity: "integrity", reason }, scan.sourceInstanceId);
-						} catch { /* ignore */ }
-						if (scan.isJoin) {
-							endWithoutExecuting("needs_attention", reason, [{ node_id: sourceNode(config, scan.sourceInstanceId), state: "needs_attention", reason }], "Handoff validation failed");
-						} else {
-							recordFailure(`Handoff rejected: ${reason}`);
-							completed = true;
-							settleNow();
-						}
-					}
-				}
+				await scanPendingOffers();
 			}
 		} catch (error) {
 			recordFailure(errorMessage(error));

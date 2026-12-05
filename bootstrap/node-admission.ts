@@ -3,14 +3,14 @@ import { existsSync, lstatSync } from "node:fs";
 import { join } from "node:path";
 import { humanWaitStartedAt, type ProgressSnapshot } from "./cancellation.ts";
 import { hostBackendOf, type HostBackendName, type HostNodeRef } from "./host-backend.ts";
-import { handoffClaimPath, handoffSourceScope, latestReviewAttempt } from "./handoff.ts";
+import { handoffClaimPath, handoffSourceScope, latestReviewAttempt, reviewDeliveryClaimed } from "./handoff.ts";
 import { requiredChecksOf, upstreamRequiredChecks, verifyEvidence } from "./evidence.ts";
 import { inspectFactoryReleaseState, isFactoryTaskId, resolveCheckoutIdentity } from "./factory-evidence.ts";
 import { readDecisionDirection } from "./factory-requests.ts";
 import { assessRiskLane, closedLaneBlockedDetails, verifyLoopRequiredChecks } from "./lanes.ts";
 import { decideAdmission, effectiveDependencyPolicy, executionFromResult, type AdmissionDecision, type CauseRef, type NodeExecution } from "./outcomes.ts";
 import { ownershipPath, parseOwnershipRecord, type OwnershipAdmissionRecord, type OwnershipWaitDetail } from "./ownership.ts";
-import { attemptKey, attemptNumber, blockedReviewForwardEdge, readFinalization, reviewLoopFor, reviewVerdict, type ReviewLoop } from "./review-loop.ts";
+import { attemptKey, attemptNumber, blockedReviewForwardEdge, readFinalization, reviewLoopFor, reviewRoutes, reviewVerdict, type ReviewLoop } from "./review-loop.ts";
 import { formatLearnedConstraintLine } from "./constraints.ts";
 import { parseTaskInput, sha256Text, taskInputPath, type TaskInputRecord } from "./contracts.ts";
 import {
@@ -816,4 +816,13 @@ export function resolveReadyHostMetadata(
 		...(hostRef ? { host_ref: hostRef } : {}),
 		...(useHerdrRef && paneId ? { pane_id: paneId } : {}),
 	};
+}
+
+/** True when a completion's outbound handoffs are sent, unneeded, or already claimed by every routed successor. */
+export function deliverySettled(cfg: WorkerConfig, completion: WorkerCompletion): boolean {
+	if (completion.delivery === "sent" || completion.delivery === "not_required") return true;
+	return !!cfg.review_plan && !!completion.identity && reviewDeliveryClaimed(cfg.session_dir, completion,
+		reviewRoutes(cfg.session_dir, completion.identity, cfg.review_plan, completion.result,
+			// Deliberately omit contracts.ts's roster fallback: team runs share a roster with no deliverable outbound edges.
+			cfg.outbound_edges ?? (cfg.successor ? [cfg.successor] : [])));
 }

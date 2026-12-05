@@ -9,7 +9,7 @@ import { modelMatches } from "./model-utils.ts";
 import { piHarnessDocs } from "./pi-harness-docs.mjs";
 import { resultFields } from "./schemas.ts";
 import {
-	activeKey, admission, admissionForEdge, evaluateJoinAdmission, evaluateSinglePredecessorStatus, executionOf,
+	activeKey, admission, admissionForEdge, deliverySettled, evaluateJoinAdmission, evaluateSinglePredecessorStatus, executionOf,
 	findStalledOwnershipHolders, graphAncestors, graphPredecessors, handoffOwnershipWait, hasHumanWait, hasUnclaimedPredecessorFailure,
 	humanWait, isCorruptDbError, isManagedWorker, isOfferResultFailure, isTransientDbError, latestUpstreamProgress, ownExpectation,
 	ownershipExpectation, ownLoop, predecessorExpectation, predecessorKey, predecessorNode, predecessorRecord, processState,
@@ -35,7 +35,7 @@ import {
 	validateArtifactHashes, validateOutputContract, validateUpstreamAdmission,
 	type TaskInputRecord, type UpstreamIndex,
 } from "./contracts.ts";
-import { claimHandoff, claimJoinHandoff, evaluateHandoff, evaluateJoinHandoff, findPendingReleaseOffer, handoffClaimPath, handoffNotification, handoffOfferPath, handoffSourceScope, inputDigest, isLegacyClaim, latestReviewAttempt, offerMismatch, parseHandoffClaim, parseHandoffOffer, parseJoinHandoffClaim, parsePaneWakeLine, offerHandoff, recordHandoffRejection, recordHandoffTransportOutcome, reviewDeliveryClaimed, sendViaUnixComs, validateOfferIdentity, type HandoffOffer, type RejectionKind } from "./handoff.ts";
+import { claimHandoff, claimJoinHandoff, evaluateHandoff, evaluateJoinHandoff, findPendingReleaseOffer, handoffClaimPath, handoffNotification, handoffOfferPath, handoffSourceScope, inputDigest, isLegacyClaim, latestReviewAttempt, offerMismatch, parseHandoffClaim, parseHandoffOffer, parseJoinHandoffClaim, parsePaneWakeLine, offerHandoff, recordHandoffRejection, recordHandoffTransportOutcome, sendViaUnixComs, validateOfferIdentity, type HandoffOffer, type RejectionKind } from "./handoff.ts";
 import { resolveComsDeliveryWithFallback, tryPaneWake } from "./pane-wake.ts";
 import {
 	beginVerificationCheck, evaluateNodeVerification, finishVerificationCheck, runVerificationCommand,
@@ -314,13 +314,6 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 		admitted = false;
 		parkedTools ??= pi.getActiveTools();
 		pi.setActiveTools([]);
-	};
-	const deliverySettled = (cfg: WorkerConfig, completion: WorkerCompletion): boolean => {
-		if (completion.delivery === "sent" || completion.delivery === "not_required") return true;
-		return !!cfg.review_plan && !!completion.identity && reviewDeliveryClaimed(cfg.session_dir, completion,
-			reviewRoutes(cfg.session_dir, completion.identity, cfg.review_plan, completion.result,
-				// Deliberately omit contracts.ts's roster fallback: team runs share a roster with no deliverable outbound edges.
-				cfg.outbound_edges ?? (cfg.successor ? [cfg.successor] : [])));
 	};
 
 	const refreshParkedDelivery = () => {
