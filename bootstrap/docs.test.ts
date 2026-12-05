@@ -120,7 +120,7 @@ test("docs/factory-guide.md matches actual registered /factory commands, tool li
 	assert.match(factoryGuide, /16 KiB UTF-8 \(16,384 bytes\)/);
 	assert.match(factoryGuide, /32 queued inputs/);
 	assert.match(factoryGuide, /upstream-index\.json/);
-	assert.match(factoryGuide, /Standalone runs and manual edits are NOT coordinated/i);
+	assert.match(factoryGuide, /Direct runs and manual edits are NOT coordinated/i);
 	assert.match(factoryGuide, /Cleanup is NOT proof that external effects stopped/i);
 	assert.match(factoryGuide, /Uncertain execution is NEVER replayed/i);
 	assert.match(factoryGuide, /report-only/i);

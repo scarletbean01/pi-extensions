@@ -284,7 +284,8 @@ Reuse and structure
 
 ## 10. Compatibility
 
-- Existing agent-plan fingerprints and persisted-state versions are unchanged in the command-node and widget update. Pure-command direct runs no longer hash the dispatcher model. If a pure-command plan was staged but not launched with the earlier fingerprint, stage a fresh dry run if its launch cannot be verified.
+- The command-node and widget update keeps `chain` and `team` request formats and the manifest, config, and result schemas and versions unchanged. Chains and teams that mixed legacy `name` assignments with command nodes must migrate the agents to `persona` and `node_id`; other existing requests remain compatible.
+- Existing agent-plan fingerprints are unchanged. Pure-command direct runs no longer hash the dispatcher model. If a pure-command plan was staged but not launched with the earlier fingerprint, stage a fresh dry run if its launch cannot be verified.
 - Graph runs, and chains with a `decision`, use new manifest and config versions. Runs containing any `kind: "command"` node use record version `7` (`COMMAND_VERSION`), decision runs with active `.pi/bootstrap.json` `"lanes"` use version `8` (`LANE_VERSION`), and runs launched with `.pi/constraints.json` use version `9` (`CONSTRAINTS_VERSION`); manifests without those features keep versions `1`–`6`. A previous release rejects newer versions rather than misreading them. Do not mix releases within a run.
 - A chain stays a first-class topology. It is equivalent to a graph whose nodes each have one `depends_on`.
 - Automatic cleanup is the default only for `graph`. `chain` and `team` keep manual cleanup unless `cleanup: "on_success"` is requested. `cleanup` is an additive optional field, so omitting it preserves legacy fingerprints.
