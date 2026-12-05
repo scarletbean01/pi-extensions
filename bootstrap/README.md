@@ -593,7 +593,7 @@ In an interactive dispatcher session, a successful non-dry `bootstrap_generate` 
 
 - Nodes: `◌` pending or waiting, `●` running (with `MM:SS`), `✓` succeeded, `◐` partial, `✗` failed, `⊘` blocked, `↷` skipped, `⊗` cancelled, `!` needs attention, `⏸` parked.
 - Live edges: solid `──▶` fired, dashed `╌╌▶` pending, cut `─✗▶` dead.
-- Loops: `↺ attempt/maxAttempts` on loop-body nodes, with the latest verdict shown only on the decision node. Narrow terminals switch to a vertical level-by-level layout (wrapping wide levels across rows without dropping nodes), and tall graphs trim with `+N more`.
+- Loops: `↺ attempt/maxAttempts` on loop-body nodes, with the latest verdict shown only on the decision node. When horizontal lanes do not fit the terminal width—or when a height cap would hide more nodes horizontally than in vertical mode—it switches to a vertical level-by-level layout (wrapping wide levels and long edge lists without dropping nodes or loop badges), and tall graphs trim with `+N more`.
 
 Example live frame (a diamond where `right` failed and blocked `merge`):
 
