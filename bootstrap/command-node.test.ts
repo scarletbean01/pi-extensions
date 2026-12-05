@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { factoryOperations, createManagerAuthority, revokeManagerAuthority } from "../factory/operations.ts";
 import { buildQueueView, deriveRunOutcome as deriveQueueOutcome, formatQueueTable } from "../factory/queue.ts";
 import { validateDraftShape } from "../factory/draft.ts";
@@ -21,6 +22,7 @@ import {
 	readJson, readyPath, resultPath, type BootstrapManifest, type WorkerCompletion, type WorkerConfig,
 } from "./session-store.ts";
 import * as previousV5 from "./test-support/previous-v5-session-store.ts";
+import { makeFakeHcExec } from "./test-support/fake-hc.ts";
 import { commandFromConfig, model, notification, serviceFixture } from "./test-support/chain-fixture.ts";
 
 test("Slice 1: command node dry-run planning, zero-persona plan, fingerprint, factory publish/inspect", t => {
@@ -7123,6 +7125,255 @@ test("Ticket 03 Part 1 (P1-1): command-runner waiting watcher parity (loop failu
 		await afterCmd.beforeStart(notification(build, afterCmd));
 		await settleWithin(afterCmd, 2000, "after_cmd after human wait");
 		assert.equal(f.service.status(run.task_id, f.cwd).outcome.state, "succeeded");
+	});
+});
+
+test("Ticket 03 Part 2 (P1-2): command-runner chain-loop edge_deliveries, pane-wake fallback, Host ready metadata, and recovery non-wakeable guard", async t => {
+	await t.test("chain review loop writes completion.edge_deliveries for command nodes and status/auto-cleanup see per-edge outcome", async t => {
+		const f = serviceFixture(t, [], { independentStateRoots: true });
+		const run = await f.service.generate({
+			topology: "chain",
+			task: "P1-2 chain loop edge_deliveries",
+			project_cwd: f.cwd,
+			cleanup: "on_success",
+			cleanup_settle_ms: 0,
+			agents: [
+				{ kind: "command", node_id: "build", command: process.execPath, args: ["-e", "console.log(JSON.stringify({ ok: true }))"] },
+				{
+					kind: "command",
+					node_id: "gate",
+					command: process.execPath,
+					args: ["-e", "process.exit(process.env.BOOTSTRAP_ATTEMPT_ID.endsWith('.1') ? 1 : 0)"],
+					decision: { on_reject: "build", max_revisions: 1 },
+				},
+			],
+		}, model);
+		assert.equal(run.status, "applied", run.error);
+		const buildEntry = run.pane_manifest.find(e => e.node_id === "build")!;
+		const gateEntry = run.pane_manifest.find(e => e.node_id === "gate")!;
+		const build = commandFromConfig(t, join(run.session_dir, `${buildEntry.instance_id}.config.json`), { pollMs: 10 });
+		const gate = commandFromConfig(t, join(run.session_dir, `${gateEntry.instance_id}.config.json`), { pollMs: 10 });
+		await build.start();
+		await gate.start();
+
+		await build.beforeStart();
+		await gate.beforeStart(notification(build, gate)); // attempt 1 rejects
+		await build.beforeStart(notification(gate, build)); // attempt 2 builds
+		await gate.beforeStart(notification(build, gate)); // attempt 2 approves
+		await build.waitUntilSettled();
+		await gate.waitUntilSettled();
+
+		const buildAtt1 = readJson<WorkerCompletion>(resultPath(run.session_dir, `${buildEntry.instance_id}.1`));
+		const gateAtt1 = readJson<WorkerCompletion>(resultPath(run.session_dir, `${gateEntry.instance_id}.1`));
+		const buildAtt2 = readJson<WorkerCompletion>(resultPath(run.session_dir, `${buildEntry.instance_id}.2`));
+		assert.equal(buildAtt1.edge_deliveries?.[gateEntry.instance_id]?.state, "sent");
+		assert.equal(buildAtt1.edge_deliveries?.[gateEntry.instance_id]?.transport, "coms");
+		assert.ok(buildAtt1.edge_deliveries?.[gateEntry.instance_id]?.handoff_id);
+		assert.equal(gateAtt1.edge_deliveries?.[buildEntry.instance_id]?.state, "sent");
+		assert.equal(gateAtt1.edge_deliveries?.[buildEntry.instance_id]?.transport, "coms");
+		assert.equal(buildAtt2.edge_deliveries?.[gateEntry.instance_id]?.state, "sent");
+
+		const st = f.service.status(run.task_id, f.cwd);
+		assert.equal(st.outcome.state, "succeeded");
+		const cleaned = await f.service.statusWithCleanup(run.task_id, f.cwd);
+		assert.equal(cleaned.manifest.status, "cleaned", JSON.stringify(cleaned.manifest.cleanup_errors));
+	});
+
+	await t.test("command node falls back to Herdr pane wake-up when agent successor Coms socket is unreachable and records transport on offer", async t => {
+		const f = serviceFixture(t, ["second"], { independentStateRoots: true });
+		const run = await f.service.generate({
+			topology: "graph",
+			task: "P1-2 command-to-agent pane fallback",
+			project_cwd: f.cwd,
+			cleanup: "manual",
+			agents: [
+				{ kind: "command", node_id: "cmd_root", command: process.execPath, args: ["-e", "console.log(JSON.stringify({ built: true }))"] },
+				{ node_id: "agent_dst", persona: "second", depends_on: ["cmd_root"], sub_task: "Consume command output" },
+			],
+		}, model);
+		assert.equal(run.status, "applied", run.error);
+		const cmdEntry = run.pane_manifest.find(e => e.node_id === "cmd_root")!;
+		const agentEntry = run.pane_manifest.find(e => e.node_id === "agent_dst")!;
+
+		// Remove agent_dst's Coms socket/registry so real sendViaUnixComs fails with coms: unreachable:, and record pane_id on its ready file.
+		const agentCfg = readJson<WorkerConfig>(join(run.session_dir, `${agentEntry.instance_id}.config.json`));
+		const registryFile = join(agentCfg.coms_dir, "projects", run.coms_project, "agents", `${agentEntry.instance_id}.json`);
+		rmSync(registryFile, { force: true });
+		const agentReady = readJson<Record<string, unknown>>(readyPath(run.session_dir, agentEntry.instance_id));
+		atomicJson(readyPath(run.session_dir, agentEntry.instance_id), {
+			...agentReady,
+			pane_id: agentEntry.pane_id,
+			host_ref: { backend: "herdr", pane_id: agentEntry.pane_id },
+		});
+
+		const herdrCalls: string[][] = [];
+		const hostExec = async (_cmd: string, args: string[]) => {
+			herdrCalls.push(args);
+			if (args[0] === "pane" && args[1] === "get") return { code: 0, stdout: JSON.stringify({ result: { pane: { pane_id: args[2] } } }), stderr: "" };
+			return { code: 0, stdout: "{}", stderr: "" };
+		};
+
+		const cmdDrv = createCommandDriver(join(run.session_dir, `${cmdEntry.instance_id}.config.json`), {
+			skipComsServer: false,
+			pollMs: 10,
+			hostExec,
+			env: { ...process.env, HERDR_ENV: "1", HERDR_PANE_ID: cmdEntry.pane_id! },
+		});
+		t.after(() => cmdDrv.shutdown("reload"));
+		await cmdDrv.start();
+		await cmdDrv.beforeStart();
+		await cmdDrv.waitUntilSettled();
+
+		const offer = parseHandoffOffer(readJson<unknown>(handoffOfferPath(run.session_dir, agentEntry.instance_id, cmdEntry.instance_id)));
+		assert.equal(offer.state, "queued");
+		assert.equal(offer.transport, "pane_fallback");
+		assert.equal(offer.transport_reason, undefined);
+		const comp = readJson<WorkerCompletion>(resultPath(run.session_dir, cmdEntry.instance_id));
+		assert.equal(comp.delivery, "sent");
+		assert.equal(comp.edge_deliveries?.[agentEntry.instance_id]?.state, "sent");
+		assert.equal(comp.edge_deliveries?.[agentEntry.instance_id]?.transport, "pane_fallback");
+		assert.deepEqual(herdrCalls, [
+			["pane", "get", agentEntry.pane_id!],
+			["pane", "send-text", agentEntry.pane_id!, `[BOOTSTRAP_WAKE handoff=${offer.handoff_id}]`],
+			["pane", "send-keys", agentEntry.pane_id!, "Enter"],
+		]);
+	});
+
+	await t.test("command node records transport=failed and transport_reason on offer when pane fallback fails, and skips PTY wake for command destinations", async t => {
+		const f = serviceFixture(t, ["second"], { independentStateRoots: true });
+		const run = await f.service.generate({
+			topology: "graph",
+			task: "P1-2 fallback failure and command destination skip",
+			project_cwd: f.cwd,
+			cleanup: "manual",
+			agents: [
+				{ kind: "command", node_id: "cmd_root", command: process.execPath, args: ["-e", "console.log(JSON.stringify({ built: true }))"] },
+				{ node_id: "agent_dst", persona: "second", depends_on: ["cmd_root"], sub_task: "Agent" },
+				{ kind: "command", node_id: "cmd_dst", depends_on: ["cmd_root"], command: process.execPath, args: ["-e", "process.exit(0)"] },
+			],
+		}, model);
+		assert.equal(run.status, "applied", run.error);
+		const rootEntry = run.pane_manifest.find(e => e.node_id === "cmd_root")!;
+		const agentEntry = run.pane_manifest.find(e => e.node_id === "agent_dst")!;
+		const cmdDstEntry = run.pane_manifest.find(e => e.node_id === "cmd_dst")!;
+
+		let wakeAttemptedForCmd = false;
+		const cmdDrv = createCommandDriver(join(run.session_dir, `${rootEntry.instance_id}.config.json`), {
+			skipComsServer: true,
+			pollMs: 10,
+			sendComs: async () => ({ delivered: false, error: "coms: delivery unknown: ack timeout" }),
+			tryPaneWake: async req => {
+				if (req.destinationInstance === cmdDstEntry.instance_id) {
+					wakeAttemptedForCmd = true;
+				}
+				return { outcome: "failed", reason: "herdr send-text exited 1" };
+			},
+		});
+		t.after(() => cmdDrv.shutdown("reload"));
+		await cmdDrv.start();
+		await cmdDrv.beforeStart();
+		await cmdDrv.waitUntilSettled();
+
+		assert.equal(wakeAttemptedForCmd, false, "must never call tryPaneWake for a command destination");
+		const agentOffer = parseHandoffOffer(readJson<unknown>(handoffOfferPath(run.session_dir, agentEntry.instance_id, rootEntry.instance_id)));
+		assert.equal(agentOffer.state, "offered");
+		assert.equal(agentOffer.transport, "failed");
+		assert.match(agentOffer.transport_reason ?? "", /herdr send-text exited 1/);
+
+		const cmdOffer = parseHandoffOffer(readJson<unknown>(handoffOfferPath(run.session_dir, cmdDstEntry.instance_id, rootEntry.instance_id)));
+		assert.equal(cmdOffer.state, "offered");
+		assert.equal(cmdOffer.transport, "skipped");
+		assert.match(cmdOffer.transport_reason ?? "", /command node destination .* does not support PTY pane wake-up/i);
+
+		const comp = readJson<WorkerCompletion>(resultPath(run.session_dir, rootEntry.instance_id));
+		assert.equal(comp.delivery, "failed");
+		assert.equal(comp.edge_deliveries?.[agentEntry.instance_id]?.transport, "failed");
+		assert.equal(comp.edge_deliveries?.[cmdDstEntry.instance_id]?.transport, "skipped");
+	});
+
+	await t.test("command node .ready.json carries host_ref (and pane_id in herdr) and recovery reports explicit non-wakeable reason for command destination", async t => {
+		// 1. Herdr host_ref + pane_id in .ready.json + recovery retry_delivery to command destination
+		const f = serviceFixture(t, [], { independentStateRoots: true });
+		const run = await f.service.generate({
+			topology: "graph",
+			task: "P1-2 ready metadata and recovery",
+			project_cwd: f.cwd,
+			cleanup: "manual",
+			agents: [
+				{ kind: "command", node_id: "src_cmd", command: process.execPath, args: ["-e", "console.log(JSON.stringify({ ok: true }))"] },
+				{ kind: "command", node_id: "dst_cmd", depends_on: ["src_cmd"], command: process.execPath, args: ["-e", "process.exit(0)"] },
+			],
+		}, model);
+		assert.equal(run.status, "applied", run.error);
+		const srcEntry = run.pane_manifest.find(e => e.node_id === "src_cmd")!;
+		const dstEntry = run.pane_manifest.find(e => e.node_id === "dst_cmd")!;
+		rmSync(readyPath(run.session_dir, dstEntry.instance_id), { force: true });
+
+		const dstDrv = createCommandDriver(join(run.session_dir, `${dstEntry.instance_id}.config.json`), {
+			skipComsServer: false,
+			pollMs: 10,
+			env: { ...process.env, HERDR_ENV: "1", HERDR_PANE_ID: dstEntry.pane_id! },
+		});
+		t.after(() => dstDrv.shutdown("reload"));
+		await dstDrv.start();
+		const dstReady = readJson<Record<string, unknown>>(readyPath(run.session_dir, dstEntry.instance_id));
+		assert.deepEqual(dstReady.host_ref, { backend: "herdr", pane_id: dstEntry.pane_id });
+		assert.equal(dstReady.pane_id, dstEntry.pane_id);
+
+		// Simulate src_cmd completed with failed delivery to dst_cmd, then run bootstrap_recover retry_delivery with unreachable Coms.
+		const srcDrv = createCommandDriver(join(run.session_dir, `${srcEntry.instance_id}.config.json`), {
+			skipComsServer: true,
+			pollMs: 10,
+			sendComs: async () => ({ delivered: false, error: "coms: unreachable: socket missing" }),
+		});
+		t.after(() => srcDrv.shutdown("reload"));
+		await srcDrv.start();
+		await srcDrv.beforeStart();
+		await srcDrv.waitUntilSettled();
+
+		const rec = await f.service.recover(run.task_id, { action: "retry_delivery", agent: "dst_cmd" }, {
+			senderSession: "disp-session",
+			wake: async () => { throw new Error("coms: unreachable: destination socket closed"); },
+		});
+		assert.equal(rec.delivery?.transport, "skipped");
+		assert.match(rec.delivery?.error ?? "", /command node destination .* does not support PTY pane wake-up/i);
+		assert.doesNotMatch(rec.delivery?.error ?? "", /has no pane_id or host_ref/i);
+
+		// 2. hc host_ref in .ready.json (no pane_id)
+		const fakeHc = makeFakeHcExec({ cwd: f.cwd, callerTerminalId: "hc-caller", acknowledge: true });
+		const hcDir = join(f.root, "hc-ready");
+		mkdirSync(hcDir, { recursive: true });
+		const hcBin = join(hcDir, "bin");
+		mkdirSync(hcBin, { recursive: true });
+		writeFileSync(join(hcBin, "hc"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+		const hcSvc = new BootstrapService({
+			exec: fakeHc.exec,
+			extensionDir: dirname(dirname(fileURLToPath(import.meta.url))),
+			stateDir: join(hcDir, "state"),
+			home: f.home,
+			pollMs: 5,
+			env: { PATH: `${hcBin}:${dirname(process.execPath)}`, HC_TERMINAL_ID: "hc-caller" },
+		});
+		const hcRun = await hcSvc.generate({
+			topology: "graph",
+			task: "P1-2 hc ready metadata",
+			project_cwd: f.cwd,
+			cleanup: "manual",
+			agents: [{ kind: "command", node_id: "hc_cmd", command: process.execPath, args: ["-e", "process.exit(0)"] }],
+		});
+		assert.equal(hcRun.status, "applied", hcRun.error);
+		const hcEntry = hcRun.pane_manifest[0]!;
+		rmSync(readyPath(hcRun.session_dir, hcEntry.instance_id), { force: true });
+		const hcDrv = createCommandDriver(join(hcRun.session_dir, `${hcEntry.instance_id}.config.json`), {
+			skipComsServer: true,
+			pollMs: 10,
+			env: { ...process.env, HC_TERMINAL_ID: hcEntry.terminal_id ?? "hc-term-99" },
+		});
+		t.after(() => hcDrv.shutdown("reload"));
+		await hcDrv.start();
+		const hcReady = readJson<Record<string, unknown>>(readyPath(hcRun.session_dir, hcEntry.instance_id));
+		assert.deepEqual(hcReady.host_ref, { backend: "hc", address: hcEntry.terminal_id ?? "hc-term-99" });
+		assert.equal(hcReady.pane_id, undefined);
 	});
 });
 

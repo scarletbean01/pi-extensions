@@ -13,7 +13,7 @@ import {
 	findStalledOwnershipHolders, graphAncestors, graphPredecessors, handoffOwnershipWait, hasHumanWait, hasUnclaimedPredecessorFailure,
 	humanWait, isCorruptDbError, isManagedWorker, isOfferResultFailure, isTransientDbError, latestUpstreamProgress, ownExpectation,
 	ownershipExpectation, ownLoop, predecessorExpectation, predecessorKey, predecessorNode, predecessorRecord, processState,
-	progressTimestamp, readUpstreamProgress, requireManagedTaskInput as sharedRequireManagedTaskInput, sourceExpectation,
+	progressTimestamp, readUpstreamProgress, requireManagedTaskInput as sharedRequireManagedTaskInput, resolveReadyHostMetadata, sourceExpectation,
 	sourceKey, sourceNode, sourceRecord, upstreamHumanWait, verifyFactoryReleaseAuthority, verifyTaskInputConstraints,
 	workingChainPredecessor,
 } from "./node-admission.ts";
@@ -26,7 +26,7 @@ import {
 	assertNoSymlinkPath, atomicJson, BOOTSTRAP_LAUNCH_COMMAND, collaborationModeOf, completionRecord, delay, dependencyPolicyOf, dispositionPath, dispositionRecord, errorMessage, expectedResultVersion, factoryRunPath, failurePolicyOf, inboundEdgesOf, isRecord, nodeIdentity, parseCompletion, parseDisposition, parseManifest, parseWorkerConfig, parseWorkerReady, pathEntryExists, processStartTime, publishExclusive, readJson, readRegularJsonNoSymlink, readyPath, resultPath, unknownAllowedSkills,
 	type BootstrapResult, type Disposition, type EdgeDeliveryState, type WorkerCompletion, type WorkerConfig, type WorkerReady,
 } from "./session-store.ts";
-import { createHost, defaultHostExec, hostBackendOf, type HostBackendName, type HostExecutor, type HostNodeRef } from "./host.ts";
+import { createHost, defaultHostExec, type HostExecutor } from "./host.ts";
 import {
 	claimOutcome, DEFAULT_CANCEL_GRACE_MS, DEFAULT_DEPENDENCY_WAIT_MS, HEARTBEAT_STALE_MS, readCancelRecordSafe, readOutcomeClaimSafe, readRunCancelRecordSafe, writeCancelRecord, type CancelIdentity, type ProgressSnapshot,
 } from "./cancellation.ts";
@@ -35,8 +35,8 @@ import {
 	validateArtifactHashes, validateOutputContract, validateUpstreamAdmission,
 	type TaskInputRecord, type UpstreamIndex,
 } from "./contracts.ts";
-import { claimHandoff, claimJoinHandoff, evaluateHandoff, evaluateJoinHandoff, findPendingReleaseOffer, handoffClaimPath, handoffNotification, handoffOfferPath, handoffSourceScope, inputDigest, isLegacyClaim, latestReviewAttempt, offerMismatch, parseHandoffClaim, parseHandoffOffer, parseJoinHandoffClaim, parsePaneWakeLine, markHandoffQueued, offerHandoff, recordHandoffRejection, recordHandoffTransportOutcome, reviewDeliveryClaimed, sendViaUnixComs, validateOfferIdentity, type HandoffOffer, type RejectionKind } from "./handoff.ts";
-import { isComsFallbackEligibleError, tryPaneWake } from "./pane-wake.ts";
+import { claimHandoff, claimJoinHandoff, evaluateHandoff, evaluateJoinHandoff, findPendingReleaseOffer, handoffClaimPath, handoffNotification, handoffOfferPath, handoffSourceScope, inputDigest, isLegacyClaim, latestReviewAttempt, offerMismatch, parseHandoffClaim, parseHandoffOffer, parseJoinHandoffClaim, parsePaneWakeLine, offerHandoff, recordHandoffRejection, recordHandoffTransportOutcome, reviewDeliveryClaimed, sendViaUnixComs, validateOfferIdentity, type HandoffOffer, type RejectionKind } from "./handoff.ts";
+import { resolveComsDeliveryWithFallback, tryPaneWake } from "./pane-wake.ts";
 import {
 	beginVerificationCheck, evaluateNodeVerification, finishVerificationCheck, runVerificationCommand,
 	type StartedVerificationCheck,
@@ -1081,37 +1081,12 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 				...(includeDirectionConflict ? ["bootstrap_request_direction"] : []),
 				...(mode !== "independent" ? active.filter(tool => tool.startsWith("coms_")) : []),
 			])]);
-			const runtimeEnv = hostEnv ?? process.env;
-			const paneId = runtimeEnv.HERDR_ENV === "1" ? runtimeEnv.HERDR_PANE_ID?.trim() || undefined : undefined;
-			const hcTerminalId = typeof runtimeEnv.HC_TERMINAL_ID === "string" && !runtimeEnv.HC_TERMINAL_ID.includes("\0")
-				? runtimeEnv.HC_TERMINAL_ID.trim() || undefined
-				: undefined;
-			let recordedBackend: HostBackendName | undefined = config.host_backend;
-			const manifestFile = join(config.session_dir, "manifest.json");
-			if (!recordedBackend && existsSync(manifestFile)) {
-				try {
-					recordedBackend = hostBackendOf(parseManifest(readJson<unknown>(manifestFile), config.task_id));
-				} catch { /* unreadable manifest is surfaced on fallback if needed */ }
-			}
-			const useHcRef = recordedBackend === "hc"
-				? Boolean(hcTerminalId)
-				: recordedBackend === "herdr"
-					? false
-					: Boolean(hcTerminalId);
-			const useHerdrRef = recordedBackend === "hc"
-				? false
-				: Boolean(paneId);
-			const hostRef: HostNodeRef | undefined = useHcRef
-				? { backend: "hc", address: hcTerminalId! }
-				: useHerdrRef
-					? { backend: "herdr", pane_id: paneId! }
-					: undefined;
+			const readyMeta = resolveReadyHostMetadata(config, hostEnv ?? process.env);
 			const ready: WorkerReady = {
 				version: 1, task_id: config.task_id, token: config.token, instance_id: config.instance_id,
 				pid: process.pid, name: registry.name, session_id: registry.session_id, endpoint: registry.endpoint,
 				model: `${ctx.model.provider}/${ctx.model.id}`, start_time: processStartTime(process.pid),
-				...(hostRef ? { host_ref: hostRef } : {}),
-				...(useHerdrRef && paneId ? { pane_id: paneId } : {}),
+				...readyMeta,
 			};
 			const flag = pi.getFlag("allowed-skills");
 			const allowed = typeof flag === "string" ? new Set(flag.split(",").filter(name => name !== "none")) : undefined;
@@ -2443,53 +2418,19 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 								comsError = sendResult.error ?? "coms_send failed";
 							}
 						}
-						if (comsError === undefined) {
-							if (offer) offer = markHandoffQueued(config, offer, undefined, sourceScope, "coms");
-							return { sent: true, offer, ...(offer ? { transport: "coms" as const } : {}) };
-						}
-						if (!signal?.aborted && offer && isComsFallbackEligibleError(comsError)) {
-							let fallback: Awaited<ReturnType<typeof tryPaneWake>>;
-							try {
-								const wakeReq = {
-									sessionDir: config.session_dir,
-									destinationAttempt: offer.destination.attempt_id,
-									handoffId: offer.handoff_id,
-									destinationInstance: dest,
-									sourceInstance: config.instance_id,
-									reviewPlan: config.review_plan,
-									topology: config.topology,
-									signal,
-								};
-								if (injectedPaneWake) {
-									fallback = await injectedPaneWake(wakeReq);
-								} else {
-									const manifestFile = join(config.session_dir, "manifest.json");
-									const backend: HostBackendName = existsSync(manifestFile)
-										? hostBackendOf(parseManifest(readJson<unknown>(manifestFile), config.task_id))
-										: config.host_backend
-											?? (isRecord(ready.host_ref) && typeof ready.host_ref.address === "string" && !ready.pane_id && typeof ready.host_ref.pane_id !== "string"
-												? "hc"
-												: "herdr");
-									const host = hostFactory(backend, { exec: hostExec, env: hostEnv ?? process.env });
-									fallback = await host.sendWakeUp(wakeReq);
-								}
-							} catch (fallbackErr) {
-								fallback = { outcome: "failed", reason: errorMessage(fallbackErr) };
-							}
-							if (fallback.outcome === "sent") {
-								offer = markHandoffQueued(config, offer, undefined, sourceScope, "pane_fallback");
-								return { sent: true, offer, transport: "pane_fallback" };
-							}
-							safeRecordOutcome(fallback.outcome, fallback.reason);
-							return {
-								sent: false,
-								offer,
-								transport: fallback.outcome,
-								error: `${comsError} (pane fallback ${fallback.outcome}: ${fallback.reason})`,
-							};
-						}
-						safeRecordOutcome("failed", comsError);
-						return { sent: false, offer, ...(offer ? { transport: "failed" as const } : {}), error: comsError };
+						return await resolveComsDeliveryWithFallback({
+							config,
+							offer,
+							dest,
+							ready,
+							sourceScope,
+							comsError,
+							signal,
+							tryPaneWake: injectedPaneWake,
+							createHost: hostFactory,
+							hostExec,
+							env: hostEnv ?? process.env,
+						});
 					} catch (postOfferErr) {
 						const reason = errorMessage(postOfferErr);
 						safeRecordOutcome("failed", reason);

@@ -758,20 +758,24 @@ export async function retryDelivery(manifest: BootstrapManifest, source: AgentLa
 		comsError = errorMessage(error);
 		if (isComsFallbackEligibleError(comsError)) {
 			fallbackAttempted = true;
-			const wakePane = deps.paneWake ?? tryPaneWake;
-			try {
-				paneResult = await wakePane({
-					sessionDir: dir,
-					destinationAttempt: manifest.review_plan ? destination.attempt_id ?? destInput.identity.attempt_id : destInput.identity.attempt_id,
-					destinationInstance: destination.instance_id,
-					handoffId: offer.handoff_id,
-					sourceInstance: source.instance_id,
-					topology: manifest.topology,
-					...(manifest.review_plan ? { reviewPlan: manifest.review_plan } : {}),
-					signal: deps.signal,
-				});
-			} catch (paneError) {
-				paneResult = { outcome: "failed", reason: errorMessage(paneError) };
+			if (destinationConfig.kind === "command") {
+				paneResult = { outcome: "skipped", reason: `command node destination ${destination.instance_id} does not support PTY pane wake-up` };
+			} else {
+				const wakePane = deps.paneWake ?? tryPaneWake;
+				try {
+					paneResult = await wakePane({
+						sessionDir: dir,
+						destinationAttempt: manifest.review_plan ? destination.attempt_id ?? destInput.identity.attempt_id : destInput.identity.attempt_id,
+						destinationInstance: destination.instance_id,
+						handoffId: offer.handoff_id,
+						sourceInstance: source.instance_id,
+						topology: manifest.topology,
+						...(manifest.review_plan ? { reviewPlan: manifest.review_plan } : {}),
+						signal: deps.signal,
+					});
+				} catch (paneError) {
+					paneResult = { outcome: "failed", reason: errorMessage(paneError) };
+				}
 			}
 			if (paneResult.outcome === "sent") retry.transport = "pane_fallback";
 			else if (paneResult.outcome === "skipped") {

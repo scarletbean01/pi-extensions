@@ -18,19 +18,21 @@ import {
 } from "./contracts.ts";
 import { requiredChecksOf } from "./evidence.ts";
 import { evaluateDecisionApprovalRiskLane, captureLaneSnapshot, laneBeforePath, prepareLaneSnapshot, writePreparedLaneSnapshot } from "./lanes.ts";
+import { createHost, defaultHostExec, type HostExecutor } from "./host.ts";
 import {
 	claimHandoff, claimJoinHandoff, evaluateHandoff, evaluateJoinHandoff, findPendingReleaseOffer, handoffClaimPath, handoffNotification,
-	handoffOfferPath, handoffSourceScope, inputDigest, isLegacyClaim, markHandoffQueued, offerHandoff,
-	parseHandoffClaim, parseHandoffOffer, parseJoinHandoffClaim, recordHandoffRejection, reviewDeliveryClaimed,
+	handoffOfferPath, handoffSourceScope, inputDigest, isLegacyClaim, offerHandoff,
+	parseHandoffClaim, parseHandoffOffer, parseJoinHandoffClaim, recordHandoffRejection, recordHandoffTransportOutcome, reviewDeliveryClaimed,
 	sendViaUnixComs, type HandoffOffer,
 } from "./handoff.ts";
+import { resolveComsDeliveryWithFallback, tryPaneWake } from "./pane-wake.ts";
 import {
 	activeKey, admission, admissionForEdge, evaluateJoinAdmission, evaluateSinglePredecessorStatus, executionOf,
 	findStalledOwnershipHolders, graphAncestors, graphPredecessors, handoffOwnershipWait, hasHumanWait,
 	hasUnclaimedPredecessorFailure, isCorruptDbError, isManagedWorker, isOfferResultFailure, isTransientDbError,
 	latestUpstreamProgress, ownExpectation, ownershipExpectation, ownLoop, predecessorExpectation, predecessorKey,
 	predecessorNode, predecessorRecord, processState, progressTimestamp, readUpstreamProgress, requireManagedTaskInput,
-	sourceExpectation, sourceKey, sourceNode, sourceRecord, upstreamHumanWait, verifyFactoryReleaseAuthority,
+	resolveReadyHostMetadata, sourceExpectation, sourceKey, sourceNode, sourceRecord, upstreamHumanWait, verifyFactoryReleaseAuthority,
 	verifyStandaloneTaskInput, workingChainPredecessor, humanWait,
 } from "./node-admission.ts";
 import { executionFromResult, type CauseRef, type DispositionState } from "./outcomes.ts";
@@ -67,6 +69,10 @@ export interface CommandDriverOptions {
 	skipComsServer?: boolean;
 	sessionId?: string;
 	sendComs?: (targetSession: string, prompt: string) => Promise<{ delivered: boolean; error?: string; msgId?: string }>;
+	tryPaneWake?: typeof tryPaneWake;
+	createHost?: typeof createHost;
+	hostExec?: HostExecutor;
+	env?: NodeJS.ProcessEnv;
 	onShutdown?: () => void;
 	pollMs?: number;
 	killProcessGroup?: (pgid: number, graceMs: number, leaderStartTime?: string) => Promise<boolean>;
@@ -790,6 +796,7 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 			targetSessionOrInstance: dest,
 			prompt: content,
 			msgIdPrefix: "cmd",
+			env: options.env ?? process.env,
 		});
 	};
 
@@ -1361,6 +1368,12 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 				const sourceScope = handoffSourceScope(config, config.instance_id);
 				for (const { instance: dest, attempt: destinationAttempt } of routes) {
 					let offer: HandoffOffer | undefined;
+					const safeRecordFailedOutcome = (reason: string) => {
+						if (!offer) return;
+						try {
+							offer = recordHandoffTransportOutcome(config, offer, { transport: "failed", reason }, sourceScope);
+						} catch { /* best-effort; caller still receives offer.handoff_id and failure details */ }
+					};
 					try {
 						const ready = parseWorkerReady(readJson<unknown>(readyPath(config.session_dir, dest)));
 						if (ready.task_id !== config.task_id || ready.token !== config.token || ready.instance_id !== dest) {
@@ -1371,28 +1384,51 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 							: undefined;
 						const msg = handoffNotification(config, offer, path, result.status === "failure");
 						const res = await sendNotification(dest, msg);
-						if (!res.delivered) {
-							throw new Error(res.error ?? `Failed to deliver handoff notification to ${dest}`);
+						const edgeResult = await resolveComsDeliveryWithFallback({
+							config,
+							offer,
+							dest,
+							ready,
+							sourceScope,
+							comsError: res.delivered ? undefined : (res.error ?? `Failed to deliver handoff notification to ${dest}`),
+							tryPaneWake: options.tryPaneWake,
+							createHost: options.createHost,
+							hostExec: options.hostExec,
+							env: options.env ?? process.env,
+						});
+						if (edgeResult.sent) {
+							edgeDeliveries[dest] = {
+								state: "sent",
+								...(edgeResult.offer ? { handoff_id: edgeResult.offer.handoff_id } : {}),
+								...(edgeResult.transport ? { transport: edgeResult.transport } : {}),
+								updated_at: new Date().toISOString(),
+							};
+						} else {
+							const handoffId = edgeResult.offer?.handoff_id;
+							edgeDeliveries[dest] = {
+								state: "failed",
+								error: edgeResult.error,
+								...(handoffId ? { handoff_id: handoffId } : {}),
+								...(edgeResult.transport ? { transport: edgeResult.transport } : {}),
+								updated_at: new Date().toISOString(),
+							};
+							failedEdges.push([dest, edgeResult.error]);
 						}
-						if (offer) offer = markHandoffQueued(config, offer, undefined, sourceScope);
-						edgeDeliveries[dest] = {
-							state: "sent",
-							...(offer ? { handoff_id: offer.handoff_id } : {}),
-							updated_at: new Date().toISOString(),
-						};
 					} catch (edgeError) {
 						const reason = errorMessage(edgeError);
+						safeRecordFailedOutcome(reason);
 						const handoffId = offer?.handoff_id;
 						edgeDeliveries[dest] = {
 							state: "failed",
 							...(handoffId ? { handoff_id: handoffId } : {}),
+							...(offer ? { transport: "failed" as const } : {}),
 							error: reason,
 							updated_at: new Date().toISOString(),
 						};
 						failedEdges.push([dest, reason]);
 					}
 				}
-				if (config.topology === "graph" || config.outbound_edges !== undefined) {
+				if (config.review_plan || config.topology === "graph" || config.outbound_edges !== undefined) {
 					completion.edge_deliveries = edgeDeliveries;
 				}
 				completion.delivery = failedEdges.length === 0 ? "sent" : "failed";
@@ -1939,6 +1975,7 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 				endpoint: socketPath,
 				model: "(none)",
 				...(processStartTime(process.pid) ? { start_time: processStartTime(process.pid) } : {}),
+				...resolveReadyHostMetadata(config, options.env ?? process.env),
 			};
 			atomicJson(readyPath(config.session_dir, config.instance_id), ready);
 			heartbeat();

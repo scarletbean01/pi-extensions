@@ -2,6 +2,7 @@
 import { existsSync, lstatSync } from "node:fs";
 import { join } from "node:path";
 import { humanWaitStartedAt, type ProgressSnapshot } from "./cancellation.ts";
+import { hostBackendOf, type HostBackendName, type HostNodeRef } from "./host-backend.ts";
 import { handoffClaimPath, handoffSourceScope, latestReviewAttempt } from "./handoff.ts";
 import { requiredChecksOf, upstreamRequiredChecks, verifyEvidence } from "./evidence.ts";
 import { inspectFactoryReleaseState, isFactoryTaskId, resolveCheckoutIdentity } from "./factory-evidence.ts";
@@ -780,4 +781,39 @@ export function findStalledOwnershipHolders(
 	}));
 	const message = [reason, ...causes.map(cause => `${cause.node_id}: ${cause.reason}`)].join("; ");
 	return { stalled, reason, causes, message };
+}
+
+/** Resolve `host_ref` and `pane_id` metadata to persist in `.ready.json` from the node's Host environment. */
+export function resolveReadyHostMetadata(
+	config: Pick<WorkerConfig, "session_dir" | "task_id" | "host_backend">,
+	env: NodeJS.ProcessEnv = process.env,
+): { host_ref?: HostNodeRef; pane_id?: string } {
+	const paneId = env.HERDR_ENV === "1" ? env.HERDR_PANE_ID?.trim() || undefined : undefined;
+	const hcTerminalId = typeof env.HC_TERMINAL_ID === "string" && !env.HC_TERMINAL_ID.includes("\0")
+		? env.HC_TERMINAL_ID.trim() || undefined
+		: undefined;
+	let recordedBackend: HostBackendName | undefined = config.host_backend;
+	const manifestFile = join(config.session_dir, "manifest.json");
+	if (!recordedBackend && existsSync(manifestFile)) {
+		try {
+			recordedBackend = hostBackendOf(parseManifest(readJson<unknown>(manifestFile), config.task_id));
+		} catch { /* unreadable manifest is surfaced on fallback if needed */ }
+	}
+	const useHcRef = recordedBackend === "hc"
+		? Boolean(hcTerminalId)
+		: recordedBackend === "herdr"
+			? false
+			: Boolean(hcTerminalId);
+	const useHerdrRef = recordedBackend === "hc"
+		? false
+		: Boolean(paneId);
+	const hostRef: HostNodeRef | undefined = useHcRef
+		? { backend: "hc", address: hcTerminalId! }
+		: useHerdrRef
+			? { backend: "herdr", pane_id: paneId! }
+			: undefined;
+	return {
+		...(hostRef ? { host_ref: hostRef } : {}),
+		...(useHerdrRef && paneId ? { pane_id: paneId } : {}),
+	};
 }
