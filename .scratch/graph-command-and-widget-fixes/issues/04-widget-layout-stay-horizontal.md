@@ -22,3 +22,4 @@ Spec: `../spec.md` (Decisions: visual contract, never loses information). Findin
 - [ ] Property test over generated DAGs (random fan-out/fan-in, skip edges, up to 20 nodes): no line exceeds `width`, no node lost, no overwritten connector, deterministic output for equal input.
 - [ ] Planning-time cost stays bounded: rendering the 18-node fixture takes under 50 ms in the test machine's run, recorded in the verification note.
 - [ ] `bootstrap/README.md`, `bootstrap/HOST.md` and `GRAPH-SPEC.md` §9 contain no claim contradicted by this change.
+- [ ] Follow-ups from ticket 02 review: in a horizontal layout cut by the height limit the last drawn node keeps its `↺` badge row (one root fanning out to 12 loop nodes at w=40 shows `n10` without its badge above `+1 more`); vertical edge-annotation lines do not silently cut an edge list.
