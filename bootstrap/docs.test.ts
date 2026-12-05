@@ -140,6 +140,17 @@ test("RELEASE-NOTES cover graphs, review loops, v6 compatibility, known limitati
 	assertNoStaleGraphUnavailability(currentReleaseSection, "RELEASE-NOTES.md");
 });
 
+test("command-node docs describe restart delivery and finalized join input in direct runs", () => {
+	const host = readFileSync(join(bootstrapDir, "HOST.md"), "utf8");
+	for (const [name, text] of [["README.md", readme], ["HOST.md", host]]) {
+		assert.match(text, /release\.json[^\n]*including after a restart[^\n]*release-time scan/, name);
+		assert.match(text, /graph join command[^\n]*finalized attempt[^\n]*even on attempt 1/i, name);
+	}
+	assert.match(releaseNotes, /with an undelivered result it \*\*exits\*\*/);
+	assert.match(releaseNotes, /Factory publication and retained definitions still require `coms\.ts`/);
+	assert.match(releaseNotes, /staged but not launched[^\n]*fresh dry run/);
+});
+
 test("real dry-run response for a decision plan does not report review-loop execution as pending", async t => {
 	const root = mkdtempSync(join(tmpdir(), "bootstrap-docs-dryrun-"));
 	const cwd = join(root, "project");

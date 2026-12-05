@@ -64,6 +64,8 @@ Loop-body membership alone decides parking; there is no per-node `keep_alive`.
 
 `field` (default `"verdict"`), `approve` (default `"approve"`), and `reject` (default `"changes_requested"`) are optional shorthand defaults; if `output_contract.properties[field]` is omitted, planning auto-merges `required_fields` and `properties[field] = { type: "string", enum: [approve, reject] }`. Both `agent` and `kind: "command"` nodes may declare `decision`; command decision nodes additionally accept optional `reject_exit_codes` (unique integers `1..255`), mapping exit `0` to `approve`, expected non-zero exits to `reject`, and spawn/timeout/signal/unexpected-exit/contradictory-stdout failures to `failure` (no verdict, no revision spent).
 
+Command nodes run under Node 26+ without a Pi session. In chains or teams containing commands, agent assignments must use `persona` and `node_id`; mixed legacy `name` assignments are rejected. A pure-command direct run needs neither the `coms.ts` extension nor a dispatcher model. Factory publication and retained definitions still require `coms.ts` for pure-command plans; see the [command-node prerequisites](bootstrap/README.md#prerequisites).
+
 Run-level: `max_total_attempts` bounds the attempts of all nodes together, so a runaway loop is bounded even with many loops. When omitted it is resolved as described in "Limits and configuration" below. Attempt limits are a property of the plan, not of a persona: personas do not carry them.
 
 Run-level `cleanup`: `on_success` (default for `graph`) or `manual`. See "Finalization and cleanup" in section 6.
@@ -168,6 +170,10 @@ Join admission: a join agent is admitted once, when every inbound edge is `fired
 8. A loop-body node that fails during a revision (for example the builder's attempt 2 returns `failure`): the loop settles at once. The decision node's attempt n+1 ends `blocked`, with the failed attempt as its cause, as a chain successor of a failed node does. Its forward edges are `dead`, it writes the finalize records for the body, and no further revision is spent.
 9. Counters (`revision` per loop, attempts per run) are durable, so a restarted agent or dispatcher cannot reset them. `max_total_attempts` is enforced at admission.
 
+Command loop members follow the same admission and revision rules in direct runs and factory runs. Each attempt uses and verifies the immutable attempt-1 `BOOTSTRAP_TASK_INPUT_PATH` (a legacy direct-run record without the file can continue if learned constraints are off). For a graph revision target, `BOOTSTRAP_PREDECESSOR_PATHS` contains the rejecting reviewer's result in addition to declared inbound results. A graph join command downstream of a different, finalized loop receives the finalized attempt's result there even on attempt 1. Waiting command nodes honour dispatcher dispositions and unresolved upstream loop finalization, human waits, and ownership waits. If a dependency cannot admit the command, it can settle `blocked` without spawning.
+
+Once delivery settles, a command loop member parks on its Coms endpoint; it exits when finalized or terminated. On restart it restores the latest attempt and scans for durable offers, including pending revision offers if it can re-park. If its saved result is still undelivered, a command runner exits instead of staying alive and refreshing delivery as an agent worker does. Neither replays an already claimed or spawned attempt without a result. For delivery fallback and Host readiness metadata, see the [Host contract](bootstrap/HOST.md#agent-tools-and-mode-gating).
+
 ## 6. Agent lifecycle for parked nodes
 
 ```
@@ -216,6 +222,7 @@ Automatic cleanup
 - Offer, claim, rejection and recovery records are scoped by destination attempt and source. Attempt scoping and its file names are fixed in stage 1 (loops) and the per-source scoping in stage 2 (joins).
 - Record naming is chosen at plan time and never changes during a run. In a plan with any `decision`, every node uses attempt- and source-scoped names from attempt 1. A plan without a decision keeps today's names exactly (`<dest>.handoff-offer.json`, `<dest>.handoff.json`, `<instance>.result.json`). Nothing is ever renamed.
 - Fan-out delivery state is tracked per outbound edge. A retried `bootstrap_complete` re-sends only the edges not yet delivered, from the saved result, and never re-runs the task. `bootstrap_recover` judges each edge on its own with the existing verdicts.
+- Both workers and command runners scan unclaimed durable offers when crossing the release barrier, including after a restart. A fast root command's notification may arrive before the successor is released; the persisted offer still goes through normal verification and claim after release.
 - A join's acceptance is one exclusive record that lists the claimed inbound handoff IDs, so two parents finishing together cannot start the join twice.
 - Results are attempt-scoped (`<instance>.<n>.result.json`) with a pointer to the latest; `upstream-index.json` records every attempt, keyed by node and attempt.
 - All new records carry versions with versioned readers. An unsupported version is reported and left untouched.
@@ -251,20 +258,23 @@ Behaviour
 
 Rendering
 
-- A pure function `renderGraph(model, width, theme)` lays nodes out left to right by dependency level (longest path from the roots), with parallel chains as lanes. Skip edges across intermediate levels route through pass-through lanes, row order uses barycenter and adjacent-swap passes with sparse row alignment for planar fan-outs, and general `m×n` joins route orthogonally across per-edge gap columns (where `┼` marks crossings in extended layouts; non-compacted dense tier (a) and all-verdicts-dropped tier (b) keep their legacy 4-way star hubs and `└───┐` skews for base byte-identity, while compacted gaps route skews and 4-way star hubs through the decodable extended layout). When horizontal lanes exceed `width`, it compacts in order before falling back to vertical: (a) full labels and verdicts, (b) progressive per-node verdict dropping (non-decision-adjacent and longest verdicts first, keeping `↺ n/m`), (c) narrowed gaps, and (d) globally disambiguated proportional label truncation down to a readable floor (≥ 6 visible stem columns + `…`, i.e. 7–8 label columns for labels ≥ 10 columns) keeping the status glyph, whole graphemes, and ANSI colour (retrying the extended layout with compaction if the dense layout cannot fit or fails height-cap checks). Layout is fully deterministic.
+- The pure function `renderGraph(model, width, theme)` lays nodes out left to right by longest dependency path, with parallel chains as lanes. The extended horizontal layout uses pass-through lanes for skip edges, barycenter and adjacent-swap ordering with sparse rows for planar fan-outs, and per-edge gap columns for general `m×n` joins. In this layout `┼` is strictly a crossing. Legacy dense layouts keep `┼` forks in 4-way stars and some right-to-left merges (`└───┐` skews, as in Sample C). This applies to dense tiers (a) and (b), including partial verdict drops. With compacted gaps, these shapes route through the extended layout.
+- Horizontal tiers are (a) full labels and verdicts, (b) progressive per-node verdict dropping (non-decision-adjacent and longest verdicts first, keeping `↺ n/m`), (c) narrower gaps, and (d) proportional label truncation with graph-wide disambiguation. Tier (d) keeps the glyph, whole graphemes and ANSI colour, with a floor of 7–8 label columns including `…` for labels at least 10 columns long, raised when needed to distinguish labels. When dense drawing cannot fit or fails its applicable height checks, the renderer tries the extended layout with the same tiers before falling back to vertical. Layout is deterministic.
 - Node glyph and colour follow execution state: `◌` pending or waiting, `●` running (with elapsed time), `✓` succeeded, `◐` partial, `✗` failed, `⊘` blocked, `!` needs attention, `⏸` parked.
 - Edge style follows edge state (from `edgeState`): solid `──▶` fired, dim `╌╌▶` pending, a marked cut `─✗▶` before the destination arrow for dead edges—plus `✗` on a dead skip lane's first pass-through segment and, in extended layouts, once on a dead edge's initial source stub before its first junction (so dead branches remain marked even when merging with live/pending branches), so a waiting join shows which inbound edge it is waiting on.
-- Feedback edges are not routed as lines. A loop-body node shows a compact loop badge `↺ attempt/max`; only the decision node also shows its latest verdict.
+- Feedback edges are not routed as lines. A loop-body node shows a compact loop badge `↺ n/m`; only the decision node also shows its latest verdict. Annotation rows keep badges and verdicts in their node columns without overwriting connector trunks.
 - Header: run ID, topology, node count, run outcome and elapsed time. Footer: pending and error counts with a pointer to `bootstrap_status`.
-- If the compacted lanes still do not fit in `width`—or a compacted/extended horizontal layout would hide more nodes under the height cap than vertical mode (or sever bottom wires without hiding nodes; non-compacted dense tier (a) and all-verdicts-dropped dense tier (b) keep base acceptance for byte-identity)—it falls back to a vertical form with parallel nodes side by side, wrapping wide levels onto additional rows and long edge lists at comma boundaries (compacting overflow lists with `+K` rather than cutting an ID or hiding extra nodes). The widget derives its height cap from the terminal row count when available (defaulting to 24); above the height cap it shows `+N more` counting hidden nodes (never hiding an extra node solely to keep a cut row's badge).
+- If the compacted lanes still do not fit in `width`—or a compacted/extended horizontal layout would hide more nodes under the height cap than vertical mode (or sever bottom wires without hiding nodes; non-compacted dense tier (a) and all-verdicts-dropped dense tier (b) keep base acceptance for byte-identity)—it falls back to a vertical form with parallel nodes side by side, wrapping wide levels onto additional rows and long edge lists at comma boundaries (compacting overflow lists with `+K` at the height cap; at very narrow widths an individual over-long ID or its marker can still be clipped). The widget derives its height cap from the terminal row count when available (defaulting to 24); above the height cap it shows `+N more` counting hidden nodes (never hiding an extra node solely to keep a cut row's badge).
 
 Example:
 
 ```
- ● run r-3f9a · graph · 8 nodes · running · 02:14
- ✓ scout-a ──▶ ● build-a ──▶ ◌ review-a ──┐
-               ↺ 1/3                       ├─▶ ◌ merge ──▶ ◌ next
- ✓ scout-b ──▶ ✓ build-b ──▶ ⏸ review-b ──┘
+● run r-loops · graph · 8 nodes · running · 02:14
+✓ scout-a ──▶ ● build-a 00:45 ╌╌▶ ⏸ review-a                ╌╌┬╌╌▶ ◌ merge ╌╌▶ ◌ next
+              ↺ 2/4               ↺ 2/4 (changes_requested)   │
+✓ scout-b ──▶ ⏸ build-b       ──▶ ✓ review-b                ──┘
+              ↺ 1/4               ↺ 1/4 (approve)
+3 pending · 0 errors · bootstrap_status
 ```
 
 Reuse and structure
@@ -274,7 +284,7 @@ Reuse and structure
 
 ## 10. Compatibility
 
-- `chain` and `team` requests, manifests, configs, results and fingerprints are unchanged. Existing chain tests must pass untouched.
+- Existing agent-plan fingerprints and persisted-state versions are unchanged in the command-node and widget update. Pure-command direct runs no longer hash the dispatcher model. If a pure-command plan was staged but not launched with the earlier fingerprint, stage a fresh dry run if its launch cannot be verified.
 - Graph runs, and chains with a `decision`, use new manifest and config versions. Runs containing any `kind: "command"` node use record version `7` (`COMMAND_VERSION`), decision runs with active `.pi/bootstrap.json` `"lanes"` use version `8` (`LANE_VERSION`), and runs launched with `.pi/constraints.json` use version `9` (`CONSTRAINTS_VERSION`); manifests without those features keep versions `1`–`6`. A previous release rejects newer versions rather than misreading them. Do not mix releases within a run.
 - A chain stays a first-class topology. It is equivalent to a graph whose nodes each have one `depends_on`.
 - Automatic cleanup is the default only for `graph`. `chain` and `team` keep manual cleanup unless `cleanup: "on_success"` is requested. `cleanup` is an additive optional field, so omitting it preserves legacy fingerprints.
