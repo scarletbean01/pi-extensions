@@ -493,8 +493,9 @@ function classifyGapComponents(edges: GapEdge[]): GapComponent[] {
 }
 
 /**
- * Render the left-to-right box-drawing graph. Returns null if the layout does not fit in `width`
- * or if edges cannot be drawn unambiguously without crossings.
+ * Render the left-to-right box-drawing graph. Returns null if the layout does not fit in `width`.
+ * Uses the dense fast-path whenever the graph has no multi-row/multi-skip edges, overlapping
+ * gap components, or complex m x n bundles (keeping clean legacy graphs byte-identical).
  */
 function renderHorizontal(
 	layout: LayoutData,
@@ -504,6 +505,19 @@ function renderHorizontal(
 	theme?: GraphTheme,
 	includeVerdict = true,
 ): BodyLine[] | null {
+	const dense = renderHorizontalDense(layout, width, isLive, useColors, theme, includeVerdict);
+	if (dense !== "unsupported") return dense;
+	return renderHorizontalExtended(layout, width, isLive, useColors, theme, includeVerdict);
+}
+
+function renderHorizontalDense(
+	layout: LayoutData,
+	width: number,
+	isLive: boolean,
+	useColors: boolean,
+	theme?: GraphTheme,
+	includeVerdict = true,
+): BodyLine[] | null | "unsupported" {
 	const { levels, levelOf, outbound } = layout;
 	if (levels.length === 0) return [];
 
@@ -525,10 +539,8 @@ function renderHorizontal(
 		}
 	}
 
-	// Skip-level edges are drawn as horizontal bypass tracks when numRows === 1 and endpoints don't collide;
-	// multi-row skip-level graphs fall back to vertical layout with explicit edge annotations.
-	if (skipEdges.length > 0) {
-		if (numRows > 1 || skipEdges.length > 1) return null;
+	if (skipEdges.length > 0 && (numRows > 1 || skipEdges.length > 1)) {
+		return "unsupported";
 	}
 
 	// Analyze each column gap independently.
@@ -552,8 +564,8 @@ function renderHorizontal(
 		}
 		const comps = classifyGapComponents(edges);
 		for (let i = 0; i < comps.length; i++) {
-			if (comps[i].kind === "complex") return null;
-			if (i > 0 && comps[i].minR <= comps[i - 1].maxR) return null; // Overlapping components in same gap
+			if (comps[i].kind === "complex") return "unsupported";
+			if (i > 0 && comps[i].minR <= comps[i - 1].maxR) return "unsupported";
 			if (comps[i].kind === "down_skew" || comps[i].kind === "up_skew") {
 				spacerAfterRow[comps[i].minR] = true;
 			}
@@ -789,6 +801,653 @@ function renderHorizontal(
 		const bypassLine = `${" ".repeat(prefixWidth)}${track}`;
 		if (visibleLength(bypassLine) > width) return null;
 		lines.push({ text: bypassLine, nodeIds: [] });
+	}
+
+	return lines;
+}
+
+interface ExtNode {
+	id: string;
+	realNode?: GraphViewNode;
+	virtualState?: GraphEdgeState;
+	level: number;
+	orderKey: number;
+	inbound: string[];
+	outbound: Array<{ dstId: string; state?: GraphEdgeState }>;
+}
+
+interface ExtGapEdge {
+	srcId: string;
+	dstId: string;
+	sr: number;
+	dr: number;
+	state?: GraphEdgeState;
+	srcIsVirtual: boolean;
+	dstIsVirtual: boolean;
+}
+
+interface ExtGapPlan {
+	mode: "empty" | "straight" | "disjoint_1col" | "single_dir" | "mixed";
+	width: number;
+	edges: ExtGapEdge[];
+	xOfSrc: Map<number, number>;       // for disjoint_1col / single_dir (single col per src, or shared x=3)
+	xOutOfSrc: Map<number, number>;    // for mixed downward src
+	xMidOfSrc: Map<number, number>;    // for mixed upward src
+	xInOfDst: Map<number, number>;     // for mixed downward dst
+	busIndexByEdge: Map<ExtGapEdge, { afterRow: number; offset: number }>;
+	spacersAfterRow: number[];
+}
+
+interface GridCell {
+	n: boolean;
+	e: boolean;
+	s: boolean;
+	w: boolean;
+	outStates: Array<GraphEdgeState | undefined>;
+	inStates: Array<GraphEdgeState | undefined>;
+	vStates: Array<GraphEdgeState | undefined>;
+	isArrow?: boolean;
+}
+
+const BOX_GLYPH_BY_MASK = [
+	" ", "│", "─", "└",
+	"│", "│", "┌", "├",
+	"─", "┘", "─", "┴",
+	"┐", "┤", "┬", "┼",
+];
+
+function buildExtendedLevels(layout: LayoutData): { extLevels: ExtNode[][]; byId: Map<string, ExtNode> } {
+	const { levels, levelOf, outbound } = layout;
+	const numCols = levels.length;
+	const extLevels: ExtNode[][] = Array.from({ length: numCols }, () => []);
+	const byId = new Map<string, ExtNode>();
+	const realNodeById = new Map<string, GraphViewNode>();
+
+	for (let l = 0; l < numCols; l++) {
+		levels[l].forEach((node, idx) => {
+			realNodeById.set(node.id, node);
+			const ext: ExtNode = {
+				id: node.id,
+				realNode: node,
+				level: l,
+				orderKey: idx,
+				inbound: [],
+				outbound: [],
+			};
+			extLevels[l].push(ext);
+			byId.set(ext.id, ext);
+		});
+	}
+
+	let skipSeq = 0;
+	let orderSeq = 1000;
+	for (let l = 0; l < numCols; l++) {
+		for (const src of levels[l]) {
+			const seenTargets = new Set<string>();
+			for (const tid of outbound.get(src.id) ?? []) {
+				if (seenTargets.has(tid)) continue;
+				seenTargets.add(tid);
+				const l2 = levelOf.get(tid);
+				if (l2 === undefined || l2 <= l) continue;
+				const dstNode = realNodeById.get(tid)!;
+				const state = dstNode.edgeStates?.[src.id];
+				if (l2 - l === 1) {
+					byId.get(src.id)!.outbound.push({ dstId: tid, state });
+					byId.get(tid)!.inbound.push(src.id);
+				} else {
+					const sIdx = skipSeq++;
+					let prevId = src.id;
+					for (let mid = l + 1; mid < l2; mid++) {
+						const vId = `__v_${sIdx}_${mid}`;
+						const vNode: ExtNode = {
+							id: vId,
+							virtualState: state,
+							level: mid,
+							orderKey: orderSeq++,
+							inbound: [prevId],
+							outbound: [],
+						};
+						extLevels[mid].push(vNode);
+						byId.set(vId, vNode);
+						byId.get(prevId)!.outbound.push({ dstId: vId, state });
+						prevId = vId;
+					}
+					byId.get(prevId)!.outbound.push({ dstId: tid, state });
+					byId.get(tid)!.inbound.push(prevId);
+				}
+			}
+		}
+	}
+
+	// Crossing reduction: 4 barycenter sweeps + adjacent-swap refinement.
+	const posOf = new Map<string, number>();
+	const syncPos = () => {
+		posOf.clear();
+		for (const col of extLevels) col.forEach((n, i) => posOf.set(n.id, i));
+	};
+	syncPos();
+
+	const sortExtBarycenter = (col: ExtNode[], neighbors: (n: ExtNode) => string[]) => {
+		const scores = new Map<string, number>();
+		for (const node of col) {
+			const linked = neighbors(node).filter(id => posOf.has(id));
+			if (linked.length === 0) {
+				scores.set(node.id, posOf.get(node.id)!);
+			} else {
+				const sum = linked.reduce((acc, id) => acc + posOf.get(id)!, 0);
+				scores.set(node.id, sum / linked.length);
+			}
+		}
+		col.sort((a, b) => {
+			const diff = scores.get(a.id)! - scores.get(b.id)!;
+			return diff !== 0 ? diff : a.orderKey - b.orderKey;
+		});
+	};
+
+	for (let pass = 0; pass < 4; pass++) {
+		for (let l = 1; l < numCols; l++) {
+			sortExtBarycenter(extLevels[l], n => n.inbound);
+			syncPos();
+		}
+		for (let l = numCols - 2; l >= 0; l--) {
+			sortExtBarycenter(extLevels[l], n => n.outbound.map(o => o.dstId));
+			syncPos();
+		}
+	}
+
+	const pairCrossings = (u: ExtNode, v: ExtNode, getNeighbors: (n: ExtNode) => string[]): number => {
+		const nu = getNeighbors(u).map(id => posOf.get(id)!).filter(p => p !== undefined);
+		const nv = getNeighbors(v).map(id => posOf.get(id)!).filter(p => p !== undefined);
+		let c = 0;
+		for (const pu of nu) {
+			for (const pv of nv) {
+				if (pu > pv) c++;
+			}
+		}
+		return c;
+	};
+
+	for (let sweep = 0; sweep < 2; sweep++) {
+		for (let l = 0; l < numCols; l++) {
+			const col = extLevels[l];
+			for (let i = 0; i < col.length - 1; i++) {
+				const a = col[i];
+				const b = col[i + 1];
+				const curr =
+					(l > 0 ? pairCrossings(a, b, n => n.inbound) : 0) +
+					(l < numCols - 1 ? pairCrossings(a, b, n => n.outbound.map(o => o.dstId)) : 0);
+				const swapped =
+					(l > 0 ? pairCrossings(b, a, n => n.inbound) : 0) +
+					(l < numCols - 1 ? pairCrossings(b, a, n => n.outbound.map(o => o.dstId)) : 0);
+				if (swapped < curr) {
+					col[i] = b;
+					col[i + 1] = a;
+					posOf.set(b.id, i);
+					posOf.set(a.id, i + 1);
+				}
+			}
+		}
+	}
+
+	return { extLevels, byId };
+}
+
+function assignSparseRows(extLevels: ExtNode[][]): { rowOf: Map<string, number>; numRows: number } {
+	const numCols = extLevels.length;
+	let anchorL = 0;
+	for (let l = 1; l < numCols; l++) {
+		if (extLevels[l].length > extLevels[anchorL].length) anchorL = l;
+	}
+
+	const rawRowOf = new Map<string, number>();
+	extLevels[anchorL].forEach((node, idx) => rawRowOf.set(node.id, idx));
+
+	const alignColumn = (l: number, neighborRows: (n: ExtNode) => number[]) => {
+		let prevRow = -1;
+		for (const node of extLevels[l]) {
+			const rows = neighborRows(node);
+			const desired = rows.length > 0 ? Math.min(...rows) : prevRow + 1;
+			const assigned = Math.max(prevRow + 1, desired);
+			rawRowOf.set(node.id, assigned);
+			prevRow = assigned;
+		}
+	};
+
+	for (let l = anchorL - 1; l >= 0; l--) {
+		alignColumn(l, n => n.outbound.map(o => rawRowOf.get(o.dstId)!).filter(r => r !== undefined));
+	}
+	for (let l = anchorL + 1; l < numCols; l++) {
+		alignColumn(l, n => n.inbound.map(id => rawRowOf.get(id)!).filter(r => r !== undefined));
+	}
+
+	const usedRows = [...new Set(rawRowOf.values())].sort((a, b) => a - b);
+	const compressedIndex = new Map(usedRows.map((r, idx) => [r, idx]));
+	const rowOf = new Map<string, number>();
+	for (const [id, r] of rawRowOf) rowOf.set(id, compressedIndex.get(r)!);
+	return { rowOf, numRows: usedRows.length };
+}
+
+function planGapRoute(edges: ExtGapEdge[], numRows: number): ExtGapPlan {
+	const xOfSrc = new Map<number, number>();
+	const xOutOfSrc = new Map<number, number>();
+	const xMidOfSrc = new Map<number, number>();
+	const xInOfDst = new Map<number, number>();
+	const busIndexByEdge = new Map<ExtGapEdge, { afterRow: number; offset: number }>();
+	const spacersAfterRow = Array.from({ length: Math.max(0, numRows - 1) }, () => 0);
+
+	if (edges.length === 0) {
+		return { mode: "empty", width: 5, edges, xOfSrc, xOutOfSrc, xMidOfSrc, xInOfDst, busIndexByEdge, spacersAfterRow };
+	}
+
+	const downward = edges.filter(e => e.sr < e.dr);
+	const upward = edges.filter(e => e.sr > e.dr);
+	if (downward.length === 0 && upward.length === 0) {
+		return { mode: "straight", width: 5, edges, xOfSrc, xOutOfSrc, xMidOfSrc, xInOfDst, busIndexByEdge, spacersAfterRow };
+	}
+
+	// Check if all connected components are non-complex and strictly row-disjoint (can share 1 vertical track at x=3).
+	const comps = classifyGapComponents(edges.map(e => ({ srcId: e.srcId, dstId: e.dstId, sr: e.sr, dr: e.dr, state: e.state })));
+	const allDisjointStars = comps.every((c, i) => c.kind !== "complex" && (i === 0 || c.minR > comps[i - 1].maxR));
+	if (allDisjointStars) {
+		for (const e of edges) {
+			if (e.sr !== e.dr) xOfSrc.set(e.sr, 3);
+		}
+		return { mode: "disjoint_1col", width: 8, edges, xOfSrc, xOutOfSrc, xMidOfSrc, xInOfDst, busIndexByEdge, spacersAfterRow };
+	}
+
+	// Single-direction non-straight edges (all downward or all upward): 1 column per distinct non-straight source, 0 spacers.
+	if (upward.length === 0 || downward.length === 0) {
+		const isDown = upward.length === 0;
+		const nonStraight = isDown ? downward : upward;
+		const srcs = [...new Set(nonStraight.map(e => e.sr))].sort((a, b) => (isDown ? b - a : a - b));
+		srcs.forEach((sr, idx) => xOfSrc.set(sr, 3 + 2 * idx));
+		return {
+			mode: "single_dir",
+			width: 2 * srcs.length + 6,
+			edges,
+			xOfSrc,
+			xOutOfSrc,
+			xMidOfSrc,
+			xInOfDst,
+			busIndexByEdge,
+			spacersAfterRow,
+		};
+	}
+
+	// Mixed downward and upward edges: xOut (downward srcs desc) < xMid (upward srcs asc) < xIn (downward dsts asc).
+	const downSrcs = [...new Set(downward.map(e => e.sr))].sort((a, b) => b - a);
+	const upSrcs = [...new Set(upward.map(e => e.sr))].sort((a, b) => a - b);
+	const downDsts = [...new Set(downward.map(e => e.dr))].sort((a, b) => a - b);
+
+	let colIdx = 0;
+	for (const sr of downSrcs) xOutOfSrc.set(sr, 3 + 2 * colIdx++);
+	for (const sr of upSrcs) xMidOfSrc.set(sr, 3 + 2 * colIdx++);
+	for (const dr of downDsts) xInOfDst.set(dr, 3 + 2 * colIdx++);
+
+	for (const sr of [...downSrcs].sort((a, b) => a - b)) {
+		const edgesFromSr = downward.filter(e => e.sr === sr).sort((a, b) => b.dr - a.dr);
+		edgesFromSr.forEach((e, offset) => busIndexByEdge.set(e, { afterRow: sr, offset }));
+		spacersAfterRow[sr] = edgesFromSr.length;
+	}
+
+	return {
+		mode: "mixed",
+		width: 2 * colIdx + 6,
+		edges,
+		xOfSrc,
+		xOutOfSrc,
+		xMidOfSrc,
+		xInOfDst,
+		busIndexByEdge,
+		spacersAfterRow,
+	};
+}
+
+function renderGapGrid(
+	plan: ExtGapPlan,
+	numRows: number,
+	nodeSubRow: number[],
+	spacerStartSubRow: number[],
+	totalSubRows: number,
+	isLive: boolean,
+	useColors: boolean,
+	theme?: GraphTheme,
+): { textRows: string[]; hasActiveAtNodeRow: boolean[] } {
+	const w = plan.width;
+	const grid: GridCell[][] = Array.from({ length: totalSubRows }, () =>
+		Array.from({ length: w }, () => ({ n: false, e: false, s: false, w: false, outStates: [], inStates: [], vStates: [] })),
+	);
+	const hasActiveAtNodeRow = Array.from({ length: numRows }, () => false);
+
+	const drawH = (r: number, c1: number, c2: number, state: GraphEdgeState | undefined, bucket: "out" | "in") => {
+		for (let c = c1; c <= c2; c++) {
+			const cell = grid[r][c];
+			if (c > c1) cell.w = true;
+			if (c < c2) cell.e = true;
+			if (bucket === "out") cell.outStates.push(state);
+			else cell.inStates.push(state);
+		}
+	};
+	const drawV = (c: number, r1: number, r2: number, state: GraphEdgeState | undefined) => {
+		const lo = Math.min(r1, r2);
+		const hi = Math.max(r1, r2);
+		for (let r = lo; r <= hi; r++) {
+			const cell = grid[r][c];
+			if (r > lo) cell.n = true;
+			if (r < hi) cell.s = true;
+			cell.vStates.push(state);
+		}
+	};
+
+	// Track per-row maxOutX and minInX so straight edges split cleanly between outStates and inStates.
+	const maxOutXByRow = Array.from({ length: numRows }, () => -1);
+	const minInXByRow = Array.from({ length: numRows }, () => w);
+	for (const e of plan.edges) {
+		if (e.sr === e.dr) continue;
+		if (plan.mode === "disjoint_1col" || plan.mode === "single_dir") {
+			const x = plan.xOfSrc.get(e.sr)!;
+			maxOutXByRow[e.sr] = Math.max(maxOutXByRow[e.sr], x);
+			minInXByRow[e.dr] = Math.min(minInXByRow[e.dr], x);
+		} else if (plan.mode === "mixed") {
+			if (e.sr < e.dr) {
+				const xo = plan.xOutOfSrc.get(e.sr)!;
+				const xi = plan.xInOfDst.get(e.dr)!;
+				maxOutXByRow[e.sr] = Math.max(maxOutXByRow[e.sr], xo);
+				minInXByRow[e.dr] = Math.min(minInXByRow[e.dr], xi);
+			} else {
+				const xm = plan.xMidOfSrc.get(e.sr)!;
+				maxOutXByRow[e.sr] = Math.max(maxOutXByRow[e.sr], xm);
+				minInXByRow[e.dr] = Math.min(minInXByRow[e.dr], xm);
+			}
+		}
+	}
+
+	for (const e of plan.edges) {
+		hasActiveAtNodeRow[e.sr] = true;
+		hasActiveAtNodeRow[e.dr] = true;
+		const leftCol = e.srcIsVirtual ? 0 : 1;
+		const rightCol = e.dstIsVirtual ? w - 1 : w - 2;
+		const srSub = nodeSubRow[e.sr];
+		const drSub = nodeSubRow[e.dr];
+		if (!e.dstIsVirtual) grid[drSub][w - 2].isArrow = true;
+
+		if (e.sr === e.dr) {
+			const outEnd = Math.min(rightCol, maxOutXByRow[e.sr]);
+			const inStart = Math.max(leftCol, minInXByRow[e.dr]);
+			const midEnd = Math.min(rightCol, inStart);
+			if (outEnd >= leftCol) {
+				drawH(srSub, leftCol, outEnd, e.state, "out");
+				if (outEnd < midEnd) drawH(srSub, outEnd, midEnd, e.state, "in");
+			} else {
+				drawH(srSub, leftCol, midEnd, e.state, "out");
+			}
+			if (inStart <= rightCol) drawH(srSub, inStart, rightCol, e.state, "in");
+			continue;
+		}
+
+		if (plan.mode === "disjoint_1col" || plan.mode === "single_dir") {
+			const x = plan.xOfSrc.get(e.sr)!;
+			drawH(srSub, leftCol, x, e.state, "out");
+			drawV(x, srSub, drSub, e.state);
+			drawH(drSub, x, rightCol, e.state, "in");
+		} else if (plan.mode === "mixed") {
+			if (e.sr > e.dr) {
+				const xm = plan.xMidOfSrc.get(e.sr)!;
+				drawH(srSub, leftCol, xm, e.state, "out");
+				drawV(xm, srSub, drSub, e.state);
+				drawH(drSub, xm, rightCol, e.state, "in");
+			} else {
+				const xo = plan.xOutOfSrc.get(e.sr)!;
+				const xi = plan.xInOfDst.get(e.dr)!;
+				const bus = plan.busIndexByEdge.get(e)!;
+				const busSub = spacerStartSubRow[bus.afterRow] + bus.offset;
+				drawH(srSub, leftCol, xo, e.state, "out");
+				drawV(xo, srSub, busSub, e.state);
+				drawH(busSub, xo, xi, e.state, "out");
+				drawV(xi, busSub, drSub, e.state);
+				drawH(drSub, xi, rightCol, e.state, "in");
+			}
+		}
+	}
+
+	const textRows: string[] = [];
+	for (let r = 0; r < totalSubRows; r++) {
+		let out = "";
+		let runColor: string | undefined;
+		let runText = "";
+		const flushRun = () => {
+			if (!runText) return;
+			out += runColor ? colorize(theme, useColors, runColor, runText) : runText;
+			runText = "";
+		};
+
+		for (let c = 0; c < w; c++) {
+			const cell = grid[r][c];
+			const mask = (cell.n ? 1 : 0) | (cell.e ? 2 : 0) | (cell.s ? 4 : 0) | (cell.w ? 8 : 0);
+			let ch = " ";
+			let color: string | undefined;
+
+			if (mask !== 0) {
+				const hState = cell.inStates.length > 0 && cell.outStates.length === 0
+					? combineInEdgeStates(cell.inStates)
+					: cell.outStates.length > 0 && cell.inStates.length === 0
+						? combineOutEdgeStates(cell.outStates)
+						: combineInEdgeStates([...cell.outStates, ...cell.inStates]);
+
+				if (cell.isArrow) {
+					ch = "▶";
+					if (isLive) {
+						color = hState === "fired" ? "success" : hState === "dead" ? "error" : "dim";
+					}
+				} else if (!cell.n && !cell.s) {
+					// Horizontal segment
+					const nextCell = grid[r][c + 1];
+					const nextIsJunction = nextCell !== undefined && (nextCell.n || nextCell.s);
+					const nextIsArrow = nextCell?.isArrow === true;
+					if (isLive && hState === "dead" && (nextIsArrow || (nextIsJunction && c > 1))) {
+						ch = "✗";
+						color = "error";
+					} else if (isLive && hState === "pending") {
+						ch = "╌";
+						color = "dim";
+					} else {
+						ch = "─";
+						if (isLive) color = hState === "fired" ? "success" : hState === "dead" ? "error" : "dim";
+					}
+				} else {
+					ch = BOX_GLYPH_BY_MASK[mask];
+					// Junctions and vertical trunks remain uncolored like renderHorizontalDense.
+				}
+			}
+
+			if (color !== runColor) {
+				flushRun();
+				runColor = color;
+			}
+			runText += ch;
+		}
+		flushRun();
+		textRows.push(out);
+	}
+
+	return { textRows, hasActiveAtNodeRow };
+}
+
+function renderHorizontalExtended(
+	layout: LayoutData,
+	width: number,
+	isLive: boolean,
+	useColors: boolean,
+	theme?: GraphTheme,
+	includeVerdict = true,
+): BodyLine[] | null {
+	const { levels } = layout;
+	if (levels.length === 0) return [];
+	const numCols = levels.length;
+
+	// Fast lower bound before building virtual pass-through nodes.
+	const baseColWidths = levels.map(col => Math.max(0, ...col.map(n => visibleLength(formatNodeText(n, useColors, theme)))));
+	const minPossibleWidth = baseColWidths.reduce((a, b) => a + b, 0) + Math.max(0, numCols - 1) * 5;
+	if (minPossibleWidth > width) return null;
+
+	const { extLevels, byId } = buildExtendedLevels(layout);
+	const { rowOf, numRows } = assignSparseRows(extLevels);
+
+	const gridNodeAt: Array<Array<ExtNode | undefined>> = Array.from({ length: numCols }, () =>
+		Array.from({ length: numRows }, () => undefined),
+	);
+	for (let l = 0; l < numCols; l++) {
+		for (const node of extLevels[l]) {
+			gridNodeAt[l][rowOf.get(node.id)!] = node;
+		}
+	}
+
+	// Plan every gap.
+	const gapPlans: ExtGapPlan[] = [];
+	for (let l = 0; l < numCols - 1; l++) {
+		const edges: ExtGapEdge[] = [];
+		for (const src of extLevels[l]) {
+			const sr = rowOf.get(src.id)!;
+			for (const out of src.outbound) {
+				const dst = byId.get(out.dstId)!;
+				if (dst.level !== l + 1) continue;
+				const dr = rowOf.get(dst.id)!;
+				edges.push({
+					srcId: src.id,
+					dstId: dst.id,
+					sr,
+					dr,
+					state: out.state,
+					srcIsVirtual: src.realNode === undefined,
+					dstIsVirtual: dst.realNode === undefined,
+				});
+			}
+		}
+		gapPlans.push(planGapRoute(edges, numRows));
+	}
+
+	const gapWidths = gapPlans.map(p => p.width);
+	const colWidths = [...baseColWidths];
+
+	// Determine annotation rows and global spacer row counts.
+	const hasAnnotationRow = Array.from({ length: numRows }, (_, r) =>
+		gridNodeAt.some(col => {
+			const node = col[r]?.realNode;
+			return Boolean(node && formatLoopAnnotation(node, useColors, theme, includeVerdict));
+		}),
+	);
+	const globalSpacersAfterRow = Array.from({ length: Math.max(0, numRows - 1) }, (_, r) =>
+		Math.max(0, ...gapPlans.map(p => p.spacersAfterRow[r] ?? 0)),
+	);
+
+	// Keep loop annotations inside their own column when gap l has a vertical trunk crossing row r's annotation line.
+	const gapHasVerticalBelowRow = (l: number, r: number): boolean =>
+		gapPlans[l].edges.some(e => Math.min(e.sr, e.dr) <= r && Math.max(e.sr, e.dr) > r);
+
+	for (let r = 0; r < numRows; r++) {
+		if (!hasAnnotationRow[r]) continue;
+		let hasRightContent = false;
+		for (let l = numCols - 1; l >= 0; l--) {
+			const hasGapConn = l < numCols - 1 && gapHasVerticalBelowRow(l, r);
+			if (hasGapConn) hasRightContent = true;
+			const node = gridNodeAt[l][r]?.realNode;
+			const annotation = node && formatLoopAnnotation(node, useColors, theme, includeVerdict);
+			if (!annotation) {
+				if (gridNodeAt[l][r]) hasRightContent = true;
+				continue;
+			}
+			if (hasGapConn) {
+				colWidths[l] = Math.max(colWidths[l], visibleLength(annotation));
+			} else if (hasRightContent) {
+				colWidths[l] = Math.max(colWidths[l], visibleLength(annotation) + 1 - gapWidths[l]);
+			}
+			hasRightContent = true;
+		}
+	}
+
+	const nodeSubRow: number[] = [];
+	const annSubRow: number[] = [];
+	const spacerStartSubRow: number[] = [];
+	let totalSubRows = 0;
+	for (let r = 0; r < numRows; r++) {
+		nodeSubRow.push(totalSubRows++);
+		annSubRow.push(hasAnnotationRow[r] ? totalSubRows++ : -1);
+		spacerStartSubRow.push(totalSubRows);
+		if (r < numRows - 1) totalSubRows += globalSpacersAfterRow[r];
+	}
+
+	const renderedGaps = gapPlans.map(plan =>
+		renderGapGrid(plan, numRows, nodeSubRow, spacerStartSubRow, totalSubRows, isLive, useColors, theme),
+	);
+
+	const lines: BodyLine[] = [];
+	for (let r = 0; r < numRows; r++) {
+		const nSub = nodeSubRow[r];
+		let line = "";
+		const rowNodeIds: string[] = [];
+
+		for (let l = 0; l < numCols; l++) {
+			const ext = gridNodeAt[l][r];
+			if (ext?.realNode) rowNodeIds.push(ext.realNode.id);
+			const cellText = ext?.realNode
+				? formatNodeText(ext.realNode, useColors, theme)
+				: ext
+					? edgeSegment(ext.virtualState, colWidths[l], false, isLive, useColors, theme)
+					: "";
+			const hasMoreRight =
+				gridNodeAt.slice(l + 1).some(c => c[r] !== undefined) ||
+				renderedGaps.slice(l).some(g => g.textRows[nSub].trim().length > 0);
+			if (l < numCols - 1) {
+				if (!hasMoreRight) {
+					line += cellText;
+				} else {
+					line += `${cellText ? padVisible(cellText, colWidths[l]) : " ".repeat(colWidths[l])}${renderedGaps[l].textRows[nSub]}`;
+				}
+			} else if (cellText) {
+				line += cellText;
+			}
+		}
+
+		const trimmedLine = line.trimEnd();
+		if (visibleLength(trimmedLine) > width) return null;
+		const hasAnn = hasAnnotationRow[r];
+		lines.push({ text: trimmedLine, nodeIds: rowNodeIds, ...(hasAnn ? { keepWithNext: true } : {}) });
+
+		if (hasAnn) {
+			const aSub = annSubRow[r];
+			let annLine = "";
+			for (let l = 0; l < numCols; l++) {
+				const node = gridNodeAt[l][r]?.realNode;
+				const loopText = node ? formatLoopAnnotation(node, useColors, theme, includeVerdict) : undefined;
+				if (l < numCols - 1) {
+					const gapStr = renderedGaps[l].textRows[aSub];
+					const gapHasContent = gapStr.trim().length > 0;
+					if (gapHasContent) {
+						annLine += `${padVisible(loopText ?? "", colWidths[l])}${gapStr}`;
+					} else {
+						annLine += padVisible(loopText ?? "", colWidths[l] + gapWidths[l]);
+					}
+				} else if (loopText) {
+					annLine += loopText;
+				}
+			}
+			const trimmedAnn = annLine.trimEnd();
+			if (visibleLength(trimmedAnn) > width) return null;
+			lines.push({ text: trimmedAnn, nodeIds: [] });
+		}
+
+		if (r < numRows - 1) {
+			for (let s = 0; s < globalSpacersAfterRow[r]; s++) {
+				const sSub = spacerStartSubRow[r] + s;
+				let spacerLine = "";
+				for (let l = 0; l < numCols - 1; l++) {
+					spacerLine += " ".repeat(colWidths[l]) + renderedGaps[l].textRows[sSub];
+				}
+				const trimmedSpacer = spacerLine.trimEnd();
+				if (visibleLength(trimmedSpacer) > width) return null;
+				lines.push({ text: trimmedSpacer, nodeIds: [] });
+			}
+		}
 	}
 
 	return lines;
@@ -1130,12 +1789,24 @@ export function renderGraphWithLines(model: GraphViewModel, width: number, theme
 
 	const layout = computeLayout(model.nodes);
 	const hasLoopVerdict = layout.levels.some(col => col.some(n => Boolean(n.loop?.lastVerdict)));
-	const body = renderHorizontal(layout, safeWidth, isLive, useColors, theme, true)
-		?? (hasLoopVerdict ? renderHorizontal(layout, safeWidth, isLive, useColors, theme, false) : null)
-		?? renderVertical(layout, safeWidth, isLive, useColors, theme);
-	body.unshift(...layout.cycleEdges.map(({ source, destination }) => ({
+	const bodyBudget = Math.max(0, Math.floor(maxHeight) - (footer ? 2 : 1));
+	const cycleHeaderLines: BodyLine[] = layout.cycleEdges.map(({ source, destination }) => ({
 		text: truncateVisible(`cycle edge: ${source}→${destination}`, safeWidth), nodeIds: [],
-	})));
+	}));
+	const fitsWithoutSeveringBottom = (candidate: BodyLine[]): boolean => {
+		const totalLines = cycleHeaderLines.length + candidate.length;
+		if (totalLines <= bodyBudget || bodyBudget === 0) return true;
+		const res = applyHeightCapDetailed(header, [...cycleHeaderLines, ...candidate], footer, model.nodes.length, maxHeight, safeWidth);
+		return res.hiddenNodes > 0;
+	};
+	const hWithVerdict = renderHorizontal(layout, safeWidth, isLive, useColors, theme, true);
+	let body = hWithVerdict && fitsWithoutSeveringBottom(hWithVerdict) ? hWithVerdict : null;
+	if (!body && hasLoopVerdict) {
+		const hNoVerdict = renderHorizontal(layout, safeWidth, isLive, useColors, theme, false);
+		if (hNoVerdict && fitsWithoutSeveringBottom(hNoVerdict)) body = hNoVerdict;
+	}
+	if (!body) body = renderVertical(layout, safeWidth, isLive, useColors, theme);
+	body.unshift(...cycleHeaderLines);
 	return applyHeightCapDetailed(header, body, footer, model.nodes.length, maxHeight, safeWidth);
 }
 

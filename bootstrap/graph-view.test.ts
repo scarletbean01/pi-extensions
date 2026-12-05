@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { renderGraph, renderGraphWithLines, type GraphTheme } from "./graph-view.ts";
+import { createHash } from "node:crypto";
+import { renderGraph, renderGraphWithLines, type GraphTheme, type GraphViewModel } from "./graph-view.ts";
 
 const ANSI_COLOR: Record<string, string> = {
 	dim: "2",
@@ -711,6 +712,7 @@ function toDisplayCells(line: string): string[] {
 
 function assertConnectorIntegrity(plainOutput: string, label: string): void {
 	const lines = plainOutput.split("\n");
+	const hasHeightCap = lines.some(l => /^\+\d+ more$/.test(l));
 	const bodyLines = lines.slice(1).filter(l =>
 		!/^\+\d+ more$/.test(l) &&
 		!l.startsWith("cycle edge:") &&
@@ -731,7 +733,7 @@ function assertConnectorIntegrity(plainOutput: string, label: string): void {
 				const above = grid[r - 1]?.[c];
 				assert.ok(above && downChars.has(above), `${label}: '${ch}' at (${r},${c}) disconnected above (found ${JSON.stringify(above)})\n${plainOutput}`);
 			}
-			if (downChars.has(ch)) {
+			if (downChars.has(ch) && !(hasHeightCap && r === grid.length - 1)) {
 				const below = grid[r + 1]?.[c];
 				assert.ok(below && upChars.has(below), `${label}: '${ch}' at (${r},${c}) disconnected below (found ${JSON.stringify(below)})\n${plainOutput}`);
 			}
@@ -981,12 +983,12 @@ test("up_skew draws a connected └───┐ glyph pair connecting ┬ above 
 	assertConnectorIntegrity(liveDead, "up_skew live dead");
 });
 
-test("vertical mode at width 60 wraps without dropping nodes, preserves ANSI color, and attaches loop badges to their own node", () => {
-	const outF = renderGraph(sampleF, 60, fakeTheme);
+test("vertical mode at width 50 wraps without dropping nodes, preserves ANSI color, and attaches loop badges to their own node (w=60 stays horizontal)", () => {
+	const outF = renderGraph(sampleF, 50, fakeTheme);
 	const plainF = stripAnsi(outF);
-	assertBalancedAnsi(outF, "Sample F w=60");
+	assertBalancedAnsi(outF, "Sample F w=50");
 	for (const line of plainF.split("\n")) {
-		assert.ok(visibleWidth(line) <= 60, `Sample F line exceeded width 60: ${line}`);
+		assert.ok(visibleWidth(line) <= 50, `Sample F line exceeded width 50: ${line}`);
 	}
 	for (let i = 1; i <= 12; i++) {
 		assert.match(plainF, new RegExp(`\\bsvc-${i}\\b`), `Sample F missing svc-${i}`);
@@ -1001,6 +1003,15 @@ test("vertical mode at width 60 wraps without dropping nodes, preserves ANSI col
 	const svc6Line = plainF.split("\n").find(l => !l.startsWith("↓") && !l.startsWith("  ") && /\bsvc-6\b/.test(l));
 	assert.ok(svc6Line, "svc-6 line must exist");
 	assert.match(svc6Line, /svc-6.*↺ 2\/4 \(reject\)/);
+
+	// At w=60 Sample F fits horizontally with all 12 nodes and intact connectors
+	const outF60 = renderGraph(sampleF, 60, fakeTheme);
+	const plainF60 = stripAnsi(outF60);
+	assert.match(plainF60, /▶/, `Sample F w=60 should stay horizontal:\n${plainF60}`);
+	assertConnectorIntegrity(plainF60, "Sample F w=60");
+	for (let i = 1; i <= 12; i++) {
+		assert.match(plainF60, new RegExp(`\\bsvc-${i}\\b`), `Sample F w=60 missing svc-${i}`);
+	}
 
 	const outE = renderGraph(sampleE, 60, fakeTheme);
 	const plainE = stripAnsi(outE);
@@ -1031,7 +1042,14 @@ test("defensive cycle cut breaks feedback edge and preserves build-before-review
 		const buildALineIdx = lines.findIndex(l => /\bbuild-a\b/.test(l) && !l.startsWith("cycle edge:") && !l.startsWith("↓"));
 		const reviewALineIdx = lines.findIndex(l => /\breview-a\b/.test(l) && !l.startsWith("cycle edge:") && !l.startsWith("↓"));
 		assert.ok(buildALineIdx >= 0 && reviewALineIdx >= 0);
-		assert.ok(buildALineIdx < reviewALineIdx, `build-a must precede review-a at w=${width}\n${plain}`);
+		if (buildALineIdx === reviewALineIdx) {
+			assert.ok(
+				lines[buildALineIdx].indexOf("build-a") < lines[reviewALineIdx].indexOf("review-a"),
+				`build-a must precede review-a horizontally at w=${width}\n${plain}`,
+			);
+		} else {
+			assert.ok(buildALineIdx < reviewALineIdx, `build-a must precede review-a at w=${width}\n${plain}`);
+		}
 	}
 });
 
@@ -1053,18 +1071,33 @@ const loopProbeVertical: Parameters<typeof renderGraph>[0] = {
 	],
 };
 
-test("vertical mode wraps instead of squeezing labels or dropping loop badges (widths 50, 54, 60)", () => {
+test("loopProbeVertical wraps cleanly when forced vertical (w=22) and renders horizontally at w=50..60 with loop badges below", () => {
+	const out22 = renderGraph(loopProbeVertical, 22, fakeTheme);
+	const plain22 = stripAnsi(out22);
+	assertBalancedAnsi(out22, "loopProbeVertical w=22");
+	for (const line of plain22.split("\n")) {
+		assert.ok(visibleWidth(line) <= 22, `w=22 exceeded width: ${line}`);
+	}
+	for (let i = 0; i < 4; i++) {
+		const nodeLine = plain22.split("\n").find(l => !l.startsWith("↓") && !l.startsWith("  ") && new RegExp(`\\bworker-${i}\\b`).test(l));
+		assert.ok(nodeLine, `w=22 missing full distinguishable label worker-${i}:\n${plain22}`);
+		assert.match(nodeLine, new RegExp(`worker-${i}\\s+↺ 2/4`), `w=22 missing loop badge next to worker-${i}:\n${nodeLine}`);
+	}
+
 	for (const width of [50, 54, 60]) {
 		const out = renderGraph(loopProbeVertical, width, fakeTheme);
 		const plain = stripAnsi(out);
 		assertBalancedAnsi(out, `loopProbeVertical w=${width}`);
+		assert.match(plain, /▶/, `loopProbeVertical w=${width} should render horizontally\n${plain}`);
+		assertConnectorIntegrity(plain, `loopProbeVertical w=${width}`);
 		for (const line of plain.split("\n")) {
 			assert.ok(visibleWidth(line) <= width, `w=${width} exceeded width: ${line}`);
 		}
 		for (let i = 0; i < 4; i++) {
-			const nodeLine = plain.split("\n").find(l => !l.startsWith("↓") && !l.startsWith("  ") && new RegExp(`\\bworker-${i}\\b`).test(l));
-			assert.ok(nodeLine, `w=${width} missing full distinguishable label worker-${i}:\n${plain}`);
-			assert.match(nodeLine, new RegExp(`worker-${i}\\s+↺ 2/4`), `w=${width} missing loop badge next to worker-${i}:\n${nodeLine}`);
+			const lines = plain.split("\n");
+			const rowIdx = lines.findIndex(l => new RegExp(`\\bworker-${i}\\b`).test(l));
+			assert.ok(rowIdx >= 0, `w=${width} missing worker-${i}:\n${plain}`);
+			assert.match(lines[rowIdx + 1] ?? "", /↺ 2\/4/, `w=${width} missing loop badge below worker-${i}`);
 		}
 	}
 });
@@ -1448,5 +1481,409 @@ test("vertical edge-annotation lines wrap long edge lists instead of silently cu
 	const joinedArrows = arrowLines.join(" ");
 	for (let i = 1; i <= 12; i++) {
 		assert.match(joinedArrows, new RegExp(`\\bsvc-${i}✓`), `target svc-${i}✓ missing from ↓ edge lines:\n${arrowLines.join("\n")}`);
+	}
+});
+
+const scenario2DiamondOfDiamonds: GraphViewModel = {
+	mode: "live",
+	runId: "r-dod",
+	topology: "graph",
+	outcome: "running",
+	elapsedMs: 92_000,
+	pendingCount: 4,
+	errorCount: 0,
+	nodes: [
+		{ id: "root", inboundEdges: [], state: "succeeded" },
+		{ id: "branch-a", inboundEdges: ["root"], state: "succeeded", edgeStates: { root: "fired" } },
+		{ id: "branch-b", inboundEdges: ["root"], state: "succeeded", edgeStates: { root: "fired" } },
+		{ id: "a1", inboundEdges: ["branch-a"], state: "succeeded", edgeStates: { "branch-a": "fired" } },
+		{ id: "a2", inboundEdges: ["branch-a"], state: "running", elapsedMs: 18_000, edgeStates: { "branch-a": "fired" } },
+		{ id: "b1", inboundEdges: ["branch-b"], state: "succeeded", edgeStates: { "branch-b": "fired" } },
+		{ id: "b2", inboundEdges: ["branch-b"], state: "running", elapsedMs: 24_000, edgeStates: { "branch-b": "fired" } },
+		{ id: "join-a", inboundEdges: ["a1", "a2"], state: "waiting", edgeStates: { a1: "fired", a2: "pending" } },
+		{ id: "join-b", inboundEdges: ["b1", "b2"], state: "waiting", edgeStates: { b1: "fired", b2: "pending" } },
+		{ id: "final", inboundEdges: ["join-a", "join-b"], state: "pending", edgeStates: { "join-a": "pending", "join-b": "pending" } },
+	],
+};
+
+const scenario3AsymSkip: GraphViewModel = {
+	mode: "live",
+	runId: "r-skip-multi",
+	topology: "graph",
+	outcome: "running",
+	elapsedMs: 75_000,
+	pendingCount: 2,
+	errorCount: 0,
+	nodes: [
+		{ id: "spec", inboundEdges: [], state: "succeeded" },
+		{ id: "fast-lint", inboundEdges: ["spec"], state: "succeeded", edgeStates: { spec: "fired" } },
+		{ id: "build-core", inboundEdges: ["spec"], state: "succeeded", edgeStates: { spec: "fired" } },
+		{ id: "test-core", inboundEdges: ["build-core"], state: "running", elapsedMs: 31_000, edgeStates: { "build-core": "fired" } },
+		{ id: "review-core", inboundEdges: ["test-core"], state: "waiting", edgeStates: { "test-core": "pending" } },
+		{ id: "release", inboundEdges: ["fast-lint", "review-core", "spec"], state: "pending", edgeStates: { "fast-lint": "fired", "review-core": "pending", spec: "fired" } },
+	],
+};
+
+const scenario10K22: GraphViewModel = {
+	mode: "live",
+	runId: "r-k22",
+	topology: "graph",
+	outcome: "running",
+	elapsedMs: 15_000,
+	pendingCount: 2,
+	errorCount: 0,
+	nodes: [
+		{ id: "a", inboundEdges: [], state: "succeeded" },
+		{ id: "b", inboundEdges: [], state: "succeeded" },
+		{ id: "c", inboundEdges: ["a", "b"], state: "running", elapsedMs: 5_000, edgeStates: { a: "fired", b: "fired" } },
+		{ id: "d", inboundEdges: ["a", "b"], state: "waiting", edgeStates: { a: "fired", b: "pending" } },
+	],
+};
+
+const scenario12Snap: GraphViewModel = {
+	mode: "live",
+	runId: "r-snap",
+	topology: "graph",
+	outcome: "running",
+	elapsedMs: 88_000,
+	pendingCount: 4,
+	errorCount: 0,
+	nodes: [
+		{ id: "scout-a", inboundEdges: [], state: "succeeded" },
+		{ id: "scout-b", inboundEdges: [], state: "succeeded" },
+		{ id: "build-a", inboundEdges: ["scout-a"], state: "running", elapsedMs: 45_000, edgeStates: { "scout-a": "fired" }, loop: { attempt: 2, maxAttempts: 4 } },
+		{ id: "build-b", inboundEdges: ["scout-b"], state: "succeeded", edgeStates: { "scout-b": "fired" } },
+		{ id: "test-a", inboundEdges: ["build-a"], state: "parked", edgeStates: { "build-a": "pending" }, loop: { attempt: 2, maxAttempts: 4 } },
+		{ id: "test-b", inboundEdges: ["build-b"], state: "succeeded", edgeStates: { "build-b": "fired" } },
+		{ id: "review-a", inboundEdges: ["test-a"], state: "parked", edgeStates: { "test-a": "pending" }, loop: { attempt: 2, maxAttempts: 4, lastVerdict: "changes_requested" } },
+		{ id: "review-b", inboundEdges: ["test-b"], state: "succeeded", edgeStates: { "test-b": "fired" } },
+		{ id: "merge", inboundEdges: ["review-a", "review-b"], state: "waiting", edgeStates: { "review-a": "pending", "review-b": "fired" } },
+	],
+};
+
+test("Scenarios 2, 3, 10 and 12 render horizontally at width 160 with connected 2D box-drawing structure", () => {
+	for (const [name, model] of [
+		["Scenario 2 (diamond-of-diamonds)", scenario2DiamondOfDiamonds],
+		["Scenario 3 (asymmetric skip edges)", scenario3AsymSkip],
+		["Scenario 10 (K2,2)", scenario10K22],
+		["Scenario 12 (parallel loops)", scenario12Snap],
+	] as const) {
+		for (const width of [100, 160]) {
+			const detailed = renderGraphWithLines(model, width, fakeTheme);
+			const plain = stripAnsi(detailed.output);
+			assert.match(plain, /▶/, `${name} at w=${width} must render horizontally\n${plain}`);
+			assert.doesNotMatch(plain, /^↓/m, `${name} at w=${width} must not fall back to vertical\n${plain}`);
+			assert.equal(detailed.hiddenNodes, 0, `${name} at w=${width} must show all nodes`);
+			for (const line of plain.split("\n")) {
+				assert.ok(visibleWidth(line) <= width, `${name} at w=${width} exceeded width: ${line}`);
+			}
+			for (const n of model.nodes) {
+				assert.match(plain, new RegExp(`\\b${n.id}\\b`), `${name} at w=${width} missing node ${n.id}\n${plain}`);
+			}
+			assertConnectorIntegrity(plain, `${name} w=${width}`);
+			assertBalancedAnsi(detailed.output, `${name} w=${width}`);
+		}
+	}
+
+	// K2,2 specifically contains a crossing glyph ┼
+	const k22Plain = stripAnsi(renderGraph(scenario10K22, 160, fakeTheme));
+	assert.match(k22Plain, /┼/, `K2,2 must draw orthogonal crossing with ┼:\n${k22Plain}`);
+});
+
+test("Scenario 5 (18-node DAG) stays lossless at w=160, renders horizontally when wide enough, and finishes under 50 ms", () => {
+	const t0 = performance.now();
+	const detailed160 = renderGraphWithLines(sampleE, 160, fakeTheme);
+	const elapsedMs = performance.now() - t0;
+	assert.ok(elapsedMs < 50, `18-node fixture took ${elapsedMs.toFixed(2)}ms (limit 50ms)`);
+
+	const plain160 = stripAnsi(detailed160.output);
+	assertBalancedAnsi(detailed160.output, "Scenario 5 w=160");
+	for (const line of plain160.split("\n")) {
+		assert.ok(visibleWidth(line) <= 160, `Scenario 5 w=160 exceeded width: ${line}`);
+	}
+	const drawnIds = new Set(detailed160.keptBody.flatMap(l => l.nodeIds));
+	assert.equal(drawnIds.size + detailed160.hiddenNodes, sampleE.nodes.length, "Scenario 5 w=160 must be lossless");
+	if (plain160.includes("▶")) {
+		assertConnectorIntegrity(plain160, "Scenario 5 w=160");
+	}
+
+	// At wide terminal width (280), Scenario 5 renders horizontally with full connector integrity
+	const wideOut = renderGraphWithLines(sampleE, 280, fakeTheme);
+	const widePlain = stripAnsi(wideOut.output);
+	assert.match(widePlain, /▶/, `Scenario 5 at w=280 must render horizontally\n${widePlain}`);
+	assert.doesNotMatch(widePlain, /^↓/m);
+	assert.equal(wideOut.hiddenNodes, 0);
+	assertConnectorIntegrity(widePlain, "Scenario 5 w=280");
+	assertBalancedAnsi(wideOut.output, "Scenario 5 w=280");
+});
+
+test("general m x n joins, X-crossings, overlapping stars, and multi-skip DAGs render horizontally with intact connectors", () => {
+	const xCrossing: GraphViewModel = {
+		mode: "live",
+		runId: "r-xcross",
+		topology: "graph",
+		outcome: "running",
+		nodes: [
+			{ id: "a", inboundEdges: [], state: "succeeded" },
+			{ id: "b", inboundEdges: [], state: "succeeded" },
+			{ id: "c", inboundEdges: ["b"], state: "running", edgeStates: { b: "fired" } },
+			{ id: "d", inboundEdges: ["a"], state: "waiting", edgeStates: { a: "pending" } },
+		],
+	};
+	const k33: GraphViewModel = {
+		mode: "live",
+		runId: "r-k33",
+		topology: "graph",
+		outcome: "running",
+		nodes: [
+			{ id: "s1", inboundEdges: [], state: "succeeded" },
+			{ id: "s2", inboundEdges: [], state: "succeeded" },
+			{ id: "s3", inboundEdges: [], state: "failed" },
+			{ id: "d1", inboundEdges: ["s1", "s2", "s3"], state: "blocked", edgeStates: { s1: "fired", s2: "fired", s3: "dead" } },
+			{ id: "d2", inboundEdges: ["s1", "s2", "s3"], state: "blocked", edgeStates: { s1: "fired", s2: "pending", s3: "dead" } },
+			{ id: "d3", inboundEdges: ["s1", "s2", "s3"], state: "waiting", edgeStates: { s1: "fired", s2: "pending", s3: "pending" } },
+		],
+	};
+	const overlappingStars: GraphViewModel = {
+		mode: "plan",
+		topology: "graph",
+		nodes: [
+			{ id: "a", inboundEdges: [] },
+			{ id: "b", inboundEdges: [] },
+			{ id: "w", inboundEdges: ["a"] },
+			{ id: "x", inboundEdges: ["b"] },
+			{ id: "y", inboundEdges: ["a"] },
+			{ id: "z", inboundEdges: ["b"] },
+		],
+	};
+	const multiSkip: GraphViewModel = {
+		mode: "live",
+		runId: "r-mskip",
+		topology: "graph",
+		outcome: "running",
+		nodes: [
+			{ id: "n0", inboundEdges: [], state: "succeeded" },
+			{ id: "n1", inboundEdges: ["n0"], state: "succeeded", edgeStates: { n0: "fired" } },
+			{ id: "n2", inboundEdges: ["n1", "n0"], state: "running", edgeStates: { n1: "fired", n0: "fired" } },
+			{ id: "n3", inboundEdges: ["n2", "n1", "n0"], state: "waiting", edgeStates: { n2: "pending", n1: "fired", n0: "fired" } },
+		],
+	};
+
+	for (const [name, model] of [
+		["X-crossing", xCrossing],
+		["K3,3", k33],
+		["Overlapping stars", overlappingStars],
+		["Multi-skip", multiSkip],
+	] as const) {
+		const rendered = renderGraph(model, 160, fakeTheme);
+		const plain = stripAnsi(rendered);
+		assert.match(plain, /▶/, `${name} must render horizontally at w=160\n${plain}`);
+		assert.doesNotMatch(plain, /^↓/m, `${name} must not fall back to vertical\n${plain}`);
+		assertConnectorIntegrity(plain, name);
+		assertBalancedAnsi(rendered, name);
+	}
+	const k33Plain = stripAnsi(renderGraph(k33, 160, fakeTheme));
+	assert.match(k33Plain, /┼/, "K3,3 must use ┼");
+	const xPlain = stripAnsi(renderGraph(xCrossing, 160, fakeTheme));
+	assert.match(xPlain, /✓ a ╌╌▶ ◌ d/, "barycenter untangles 2x2 X-crossing into planar parallel edges");
+	assert.match(xPlain, /✓ b ──▶ ● c/, "barycenter untangles 2x2 X-crossing into planar parallel edges");
+});
+
+test("byte-identical corpus: all graphs that rendered horizontally before remain byte-identical", () => {
+	function corpusMulberry32(seed: number) {
+		let a = seed >>> 0;
+		return () => {
+			a = (a + 0x6d2b79f5) | 0;
+			let t = Math.imul(a ^ (a >>> 15), 1 | a);
+			t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+			return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+		};
+	}
+
+	const reproByName: Record<string, GraphViewModel> = {
+		"repro-01-wide-fan": {
+			mode: "live", runId: "r-wide", topology: "graph", outcome: "running", elapsedMs: 185_000, pendingCount: 5, errorCount: 1,
+			nodes: [
+				{ id: "planner", inboundEdges: [], state: "succeeded" },
+				{ id: "worker-auth", inboundEdges: ["planner"], state: "succeeded", edgeStates: { planner: "fired" } },
+				{ id: "worker-api", inboundEdges: ["planner"], state: "running", elapsedMs: 42_000, edgeStates: { planner: "fired" } },
+				{ id: "worker-ui", inboundEdges: ["planner"], state: "running", elapsedMs: 65_000, edgeStates: { planner: "fired" } },
+				{ id: "worker-db", inboundEdges: ["planner"], state: "failed", edgeStates: { planner: "fired" } },
+				{ id: "worker-cli", inboundEdges: ["planner"], state: "succeeded", edgeStates: { planner: "fired" } },
+				{ id: "worker-docs", inboundEdges: ["planner"], state: "waiting", edgeStates: { planner: "pending" } },
+				{ id: "check-auth", inboundEdges: ["worker-auth"], state: "succeeded", edgeStates: { "worker-auth": "fired" } },
+				{ id: "check-api", inboundEdges: ["worker-api"], state: "waiting", edgeStates: { "worker-api": "pending" } },
+				{ id: "check-ui", inboundEdges: ["worker-ui"], state: "waiting", edgeStates: { "worker-ui": "pending" } },
+				{ id: "check-db", inboundEdges: ["worker-db"], state: "blocked", edgeStates: { "worker-db": "dead" } },
+				{ id: "check-cli", inboundEdges: ["worker-cli"], state: "succeeded", edgeStates: { "worker-cli": "fired" } },
+				{ id: "check-docs", inboundEdges: ["worker-docs"], state: "pending", edgeStates: { "worker-docs": "pending" } },
+				{ id: "integrator", inboundEdges: ["check-auth", "check-api", "check-ui", "check-db", "check-cli", "check-docs"], state: "blocked", edgeStates: { "check-auth": "fired", "check-api": "pending", "check-ui": "pending", "check-db": "dead", "check-cli": "fired", "check-docs": "pending" } },
+			],
+		},
+		"repro-04-parallel-loops": sampleA,
+		"repro-07-upskew": sampleC,
+		"repro-08-loop-trunk": sampleB,
+		"repro-11-skip-loop": sampleSkipLoop,
+		"repro-12-snap": scenario12Snap,
+	};
+	const reproHorizontalIds = [
+		"repro-01-wide-fan-w80", "repro-01-wide-fan-w100", "repro-01-wide-fan-w120", "repro-01-wide-fan-w160",
+		"repro-04-parallel-loops-w80", "repro-04-parallel-loops-w100", "repro-04-parallel-loops-w120", "repro-04-parallel-loops-w160",
+		"repro-07-upskew-w40", "repro-07-upskew-w60", "repro-07-upskew-w80", "repro-07-upskew-w100", "repro-07-upskew-w120", "repro-07-upskew-w160",
+		"repro-08-loop-trunk-w60", "repro-08-loop-trunk-w80", "repro-08-loop-trunk-w100", "repro-08-loop-trunk-w120", "repro-08-loop-trunk-w160",
+		"repro-11-skip-loop-w40", "repro-11-skip-loop-w60", "repro-11-skip-loop-w80", "repro-11-skip-loop-w100", "repro-11-skip-loop-w120", "repro-11-skip-loop-w160",
+		"repro-12-snap-w80", "repro-12-snap-w100", "repro-12-snap-w120", "repro-12-snap-w160",
+	];
+	const reproDigests = reproHorizontalIds.map(id => {
+		const m = id.match(/^(.*)-w(\d+)$/)!;
+		const out = renderGraph(reproByName[m[1]], Number(m[2]), fakeTheme);
+		return `${id}:${createHash("sha256").update(out).digest("hex")}`;
+	});
+	const reproCombined = createHash("sha256").update(reproDigests.join("\n")).digest("hex");
+	assert.equal(reproCombined, "b447b2b7ce15d773dd0696c93862d4bd20e49884c7c22c16e2ae65f012f325cb");
+
+	// Seeded 500-DAG generated corpus: verify all 153 previously-horizontal generated cases are byte-identical
+	const rand = corpusMulberry32(0x04c04704);
+	const states = ["pending", "waiting", "running", "succeeded", "partial", "failed", "blocked", "parked"] as const;
+	const edgeStates = ["fired", "pending", "dead"] as const;
+	const genWidths = [40, 60, 80, 100, 120, 160, 200] as const;
+	const genHorizontalIndices = new Set([
+		1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17, 18, 19, 20, 21, 22, 23, 25, 27, 28, 29, 30, 31, 32, 33, 34,
+		36, 37, 38, 39, 40, 42, 43, 47, 50, 52, 53, 54, 55, 57, 58, 61, 62, 63, 66, 67, 68, 69, 71, 74, 76, 77, 78, 79,
+		81, 82, 83, 85, 87, 89, 90, 92, 94, 96, 97, 99, 100, 102, 104, 108, 109, 111, 115, 116, 119, 122, 124, 125, 126,
+		127, 128, 129, 131, 136, 138, 139, 150, 156, 158, 159, 165, 166, 167, 168, 170, 171, 172, 173, 179, 199, 210, 218,
+		221, 235, 240, 241, 246, 252, 256, 261, 264, 266, 267, 270, 271, 275, 287, 291, 294, 302, 303, 321, 331, 332, 341,
+		342, 352, 366, 377, 393, 408, 410, 422, 425, 434, 437, 439, 440, 447, 448, 455, 460, 474, 479, 482, 490, 493, 496, 498,
+	]);
+	const genDigests: string[] = [];
+	for (let g = 0; g < 500; g++) {
+		const n = g < 180 ? 2 + Math.floor(rand() * 6) : 2 + Math.floor(rand() * 19);
+		const density = g < 180 ? 0.25 : 0.12 + rand() * 0.35;
+		const nodes: GraphViewModel["nodes"] = [];
+		for (let i = 0; i < n; i++) {
+			const id = `n${i}`;
+			const inboundEdges: string[] = [];
+			if (g < 100 && i > 0) {
+				const parentCount = rand() < 0.2 ? 2 : 1;
+				for (let p = 0; p < parentCount; p++) {
+					const srcIdx = Math.floor(rand() * i);
+					if (!inboundEdges.includes(nodes[srcIdx].id)) inboundEdges.push(nodes[srcIdx].id);
+				}
+			} else {
+				for (let j = 0; j < i; j++) {
+					if (rand() < density) inboundEdges.push(nodes[j].id);
+				}
+			}
+			const state = states[Math.floor(rand() * states.length)];
+			const hasLoop = rand() < 0.2;
+			const es: Record<string, "fired" | "pending" | "dead"> = {};
+			for (const src of inboundEdges) es[src] = edgeStates[Math.floor(rand() * edgeStates.length)];
+			nodes.push({
+				id,
+				inboundEdges,
+				state,
+				...(state === "running" ? { elapsedMs: Math.floor(rand() * 120_000) } : {}),
+				...(hasLoop ? { loop: { attempt: 1 + Math.floor(rand() * 3), maxAttempts: 4, ...(rand() < 0.4 ? { lastVerdict: rand() < 0.5 ? "approve" : "changes_requested" } : {}) } } : {}),
+				...(inboundEdges.length > 0 ? { edgeStates: es } : {}),
+			});
+		}
+		if (g >= 400 && g % 5 === 0 && nodes.length >= 3) {
+			nodes[1].inboundEdges.push(nodes[2].id);
+		}
+		const width = genWidths[g % genWidths.length];
+		const model: GraphViewModel = {
+			mode: g % 4 === 0 ? "plan" : "live",
+			runId: `r-${g}`,
+			topology: "graph",
+			outcome: "running",
+			elapsedMs: 30_000,
+			pendingCount: Math.floor(n / 2),
+			errorCount: g % 4 === 1 ? 1 : 0,
+			nodes,
+		};
+		if (genHorizontalIndices.has(g)) {
+			const out = renderGraph(model, width, g % 3 !== 0 ? fakeTheme : undefined);
+			const id = `gen-${String(g).padStart(3, "0")}-w${width}`;
+			genDigests.push(`${id}:${createHash("sha256").update(out).digest("hex")}`);
+		}
+	}
+	const genCombined = createHash("sha256").update(genDigests.join("\n")).digest("hex");
+	assert.equal(genCombined, "855e7523e85c8ebfcff0605ae23fed9d3ac4bf2473011db4ed74e3d5d4bbfaa4");
+});
+
+test("property test: extended horizontal and vertical layouts over seeded DAGs up to 20 nodes preserve all invariants", () => {
+	function propMulberry32(seed: number) {
+		let a = seed >>> 0;
+		return () => {
+			a = (a + 0x6d2b79f5) | 0;
+			let t = Math.imul(a ^ (a >>> 15), 1 | a);
+			t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+			return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+		};
+	}
+	const rand = propMulberry32(0x20261205);
+	const states = ["pending", "waiting", "running", "succeeded", "partial", "failed", "blocked", "parked"] as const;
+	const edgeStates = ["fired", "pending", "dead"] as const;
+
+	for (let g = 0; g < 160; g++) {
+		const n = 2 + Math.floor(rand() * 19);
+		const density = 0.1 + rand() * 0.35;
+		const nodes: GraphViewModel["nodes"] = [];
+		for (let i = 0; i < n; i++) {
+			const id = `node-${i}`;
+			const inboundEdges: string[] = [];
+			for (let j = 0; j < i; j++) {
+				if (rand() < density) inboundEdges.push(nodes[j].id);
+			}
+			const state = states[Math.floor(rand() * states.length)];
+			const hasLoop = rand() < 0.2;
+			const es: Record<string, "fired" | "pending" | "dead"> = {};
+			for (const src of inboundEdges) es[src] = edgeStates[Math.floor(rand() * edgeStates.length)];
+			nodes.push({
+				id,
+				inboundEdges,
+				state,
+				...(state === "running" ? { elapsedMs: Math.floor(rand() * 120_000) } : {}),
+				...(hasLoop ? { loop: { attempt: 1 + Math.floor(rand() * 3), maxAttempts: 4, ...(rand() < 0.4 ? { lastVerdict: "changes_requested" } : {}) } } : {}),
+				...(inboundEdges.length > 0 ? { edgeStates: es } : {}),
+			});
+		}
+		const model: GraphViewModel = {
+			mode: g % 4 === 0 ? "plan" : "live",
+			runId: `r-prop-${g}`,
+			topology: "graph",
+			outcome: "running",
+			elapsedMs: 25_000,
+			pendingCount: Math.floor(n / 2),
+			errorCount: g % 5 === 0 ? 1 : 0,
+			nodes,
+		};
+
+		for (const width of [40, 60, 100, 160]) {
+			const detailed1 = renderGraphWithLines(model, width, fakeTheme);
+			const detailed2 = renderGraphWithLines(model, width, fakeTheme);
+			assert.equal(detailed1.output, detailed2.output, `prop-${g} w=${width} not deterministic`);
+			assertBalancedAnsi(detailed1.output, `prop-${g} w=${width}`);
+
+			const plain = stripAnsi(detailed1.output);
+			const lines = plain.split("\n");
+			assert.ok(lines.length <= 24, `prop-${g} w=${width} exceeded maxHeight: ${lines.length}`);
+			for (const line of lines) {
+				assert.ok(visibleWidth(line) <= width, `prop-${g} w=${width} exceeded width: ${line}`);
+			}
+
+			const seen = new Set<string>();
+			for (const bodyLine of detailed1.keptBody) {
+				for (const id of bodyLine.nodeIds) {
+					assert.ok(!seen.has(id), `prop-${g} w=${width} duplicate nodeId ${id}`);
+					seen.add(id);
+				}
+			}
+			assert.equal(seen.size + detailed1.hiddenNodes, model.nodes.length, `prop-${g} w=${width} lost nodes`);
+
+			if (plain.includes("▶")) {
+				assertConnectorIntegrity(plain, `prop-${g} w=${width}`);
+			}
+		}
 	}
 });
