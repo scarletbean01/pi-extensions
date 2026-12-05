@@ -705,6 +705,15 @@ function renderHorizontalDense(
 				spacerAfterRow[comps[i].minR] = true;
 			}
 		}
+		if (compactGaps) {
+			const hasStraightByRow = new Set<number>(edges.filter(e => e.sr === e.dr).map(e => e.sr));
+			const hasFourWayHub = comps.some(c => {
+				if (c.kind !== "star") return false;
+				const hub = c.srcs.length === 1 ? c.srcs[0] : c.dsts[0];
+				return hasStraightByRow.has(hub) && c.minR < hub && c.maxR > hub;
+			});
+			if (hasFourWayHub) return "unsupported";
+		}
 		gapComponents.push(comps);
 
 		const hasSkew = comps.some(c => c.kind === "down_skew" || c.kind === "up_skew");
@@ -2121,9 +2130,13 @@ export function renderGraphWithLines(model: GraphViewModel, width: number, theme
 	const allLabels = [...new Set(layout.levels.flat().map(n => n.label ?? n.id))];
 	const fullColWidths = layout.levels.map(col => Math.max(0, ...col.map(n => visibleLength(formatNodeText(n, useColors, theme)))));
 	const floorColWidths = layout.levels.map(col => disambiguatedColFloor(col, allLabels, useColors, theme));
+	// Wide graphemes (CJK/emoji) can truncate 1 column narrower than floorColWidths; use actual rendered floor widths for exact lower bound.
+	const actualFloorColWidths = layout.levels.map((col, l) =>
+		Math.max(0, ...col.map(n => visibleLength(formatNodeText(n, useColors, theme, floorColWidths[l])))),
+	);
 	const allowGapAndLabelCompaction = safeWidth >= MIN_WIDTH_FOR_GAP_LABEL_COMPACTION;
 	const minNormalWidth = fullColWidths.reduce((a, b) => a + b, 0) + Math.max(0, layout.levels.length - 1) * 5;
-	const minPossibleFloorWidth = floorColWidths.reduce((a, b) => a + b, 0) + Math.max(0, layout.levels.length - 1) * 4;
+	const minPossibleFloorWidth = actualFloorColWidths.reduce((a, b) => a + b, 0) + Math.max(0, layout.levels.length - 1) * 4;
 	const canTruncateAnyCol = floorColWidths.some((w, l) => w < fullColWidths[l]);
 
 	const isAcceptableHorizontal = (candidate: BodyLine[]): boolean => {
@@ -2147,7 +2160,11 @@ export function renderGraphWithLines(model: GraphViewModel, width: number, theme
 					droppedVerdicts: new Set(verdictDropOrder.slice(0, i)),
 				});
 				if (res === "unsupported") return "unsupported";
-				if (res) return isAcceptableHorizontal(res) ? res : null;
+				if (res) {
+					// All verdicts dropped matches base's denseNoVerdict path (exempt for base parity);
+					// partial drops check isAcceptableHorizontal and continue trying further drops / tiers (c)-(d) on rejection.
+					if (i === verdictDropOrder.length || isAcceptableHorizontal(res)) return res;
+				}
 			}
 		}
 

@@ -2196,6 +2196,8 @@ test("decoder test: horizontal drawings decode strictly (┼ = crossing) to exac
 		}
 		return arr;
 	};
+	let skippedLegacySkew = 0;
+	let skippedLegacyStar = 0;
 	for (let g = 0; g < 200; g++) {
 		const n = 2 + Math.floor(rand() * 14);
 		const density = 0.15 + rand() * 0.3;
@@ -2217,18 +2219,27 @@ test("decoder test: horizontal drawings decode strictly (┼ = crossing) to exac
 			const decoded = decodeHorizontalEdges(plain, model);
 			const expected = expectedModelEdges(plain, model);
 			if (decoded.size !== expected.size || ![...decoded].every(e => expected.has(e))) {
-				// Explicit documented exceptions for base legacy dense shapes (kept for tier-a byte-identity):
+				// Explicit documented exceptions ONLY for non-compacted legacy dense shapes (kept for tier-a / all-dropped byte-identity):
 				// 1) Legacy non-compacted dense up_skew spacer bar (└───┐ / └─✗─┐) whose diagonal direction is ambiguous;
-				// 2) Legacy dense 4-way star hub where ┼ sits directly between ┌/└ arms on the hub column.
-				const isLegacyDenseUpSkew = /^ +└[─╌✗]{3}┐(?: |$)/m.test(plain);
+				// 2) Legacy non-compacted dense 4-way star hub where ┼ sits directly between ┌/└ arms on the hub column.
+				const bodyOnly = plain.split("\n").slice(1).filter(l => !/^\+\d+ more$/.test(l) && !l.startsWith("cycle edge:") && !/^\d+ pending · /.test(l)).join("\n");
+			const isCompacted = bodyOnly.includes("…") || bodyOnly.includes(" ─▶ ") || bodyOnly.includes(" ╌▶ ");
+				const isLegacyDenseUpSkew = !isCompacted && /^ +└[─╌✗]{3}┐(?: |$)/m.test(plain);
 				const bodyRows = plain.split("\n").slice(1).filter(l => !/^\+\d+ more$/.test(l) && !l.startsWith("cycle edge:") && !/^\d+ pending · /.test(l));
-				const hasDenseStarFork = bodyRows.some((row, r) => {
+				const hasDenseStarFork = !isCompacted && bodyRows.some((row, r) => {
 					for (let c = 0; c < row.length; c++) {
 						if (row[c] === "┼" && (bodyRows[r - 1]?.[c] === "┌" || bodyRows[r + 1]?.[c] === "└")) return true;
 					}
 					return false;
 				});
-				if (isLegacyDenseUpSkew || hasDenseStarFork) continue;
+				if (isLegacyDenseUpSkew) {
+					skippedLegacySkew++;
+					continue;
+				}
+				if (hasDenseStarFork) {
+					skippedLegacyStar++;
+					continue;
+				}
 			}
 			assert.deepEqual(
 				[...decoded].sort(),
@@ -2237,6 +2248,7 @@ test("decoder test: horizontal drawings decode strictly (┼ = crossing) to exac
 			);
 		}
 	}
+	assert.ok(skippedLegacySkew + skippedLegacyStar <= 60, `unexpectedly high legacy decode skips: skew=${skippedLegacySkew} star=${skippedLegacyStar}`);
 });
 
 test("horizontal layout never hides more nodes than vertical fallback under maxHeight", () => {
@@ -2793,6 +2805,8 @@ test("decoder sweep remains strict (┼ = crossing) under compaction tiers (b), 
 	const rand = decCompMulberry32(0x05dec0de);
 	const prefixes = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india", "juliet", "kilo", "lima", "mike", "november"];
 	let checkedCompacted = 0;
+	let skippedLegacy = 0;
+	let skippedCompacted = 0;
 	for (let g = 0; g < 120; g++) {
 		const n = 4 + Math.floor(rand() * 8);
 		const nodes: GraphViewModel["nodes"] = [];
@@ -2815,27 +2829,59 @@ test("decoder sweep remains strict (┼ = crossing) under compaction tiers (b), 
 			const res = renderGraphWithLines(model, width, fakeTheme);
 			const plain = stripAnsi(res.output);
 			if (!plain.includes("▶") || res.hiddenNodes > 0) continue;
-			if (plain.includes("…") || plain.includes(" ─▶ ") || plain.includes(" ╌▶ ")) checkedCompacted++;
+			const bodyOnly = plain.split("\n").slice(1).filter(l => !/^\+\d+ more$/.test(l) && !l.startsWith("cycle edge:") && !/^\d+ pending · /.test(l)).join("\n");
+			const isCompacted = bodyOnly.includes("…") || bodyOnly.includes(" ─▶ ") || bodyOnly.includes(" ╌▶ ");
+			if (isCompacted) checkedCompacted++;
 			const decoded = decodeHorizontalEdges(plain, model);
 			const expected = expectedModelEdges(plain, model);
 			if (decoded.size !== expected.size || ![...decoded].every(e => expected.has(e))) {
-				// Explicit documented exceptions ONLY for non-compacted legacy dense shapes (compacted skews route through extended Z-jogs):
-				// 1) Legacy non-compacted dense up_skew spacer bar (└───┐ / └─✗─┐) whose diagonal direction is ambiguous;
-				// 2) Legacy dense 4-way star hub where ┼ sits directly between ┌/└ arms on the hub column.
-				const isLegacyDenseUpSkew = /^ +└[─╌✗]{3}┐(?: |$)/m.test(plain) && !plain.includes(" ─▶ ") && !plain.includes(" ╌▶ ");
+				// Explicit documented exceptions ONLY for non-compacted legacy dense shapes (compacted skews & 4-way stars route through extended):
+				// 1) Legacy non-compacted dense up_skew spacer bar (└───┐ / └─✗─┐);
+				// 2) Legacy non-compacted dense 4-way star hub where ┼ sits directly between ┌/└ arms.
+				const isLegacyDenseUpSkew = !isCompacted && /^ +└[─╌✗]{3}┐(?: |$)/m.test(plain);
 				const bodyRows = plain.split("\n").slice(1).filter(l => !/^\+\d+ more$/.test(l) && !l.startsWith("cycle edge:") && !/^\d+ pending · /.test(l));
-				const hasDenseStarFork = bodyRows.some((row, r) => {
+				const hasDenseStarFork = !isCompacted && bodyRows.some((row, r) => {
 					for (let c = 0; c < row.length; c++) {
 						if (row[c] === "┼" && (bodyRows[r - 1]?.[c] === "┌" || bodyRows[r + 1]?.[c] === "└")) return true;
 					}
 					return false;
 				});
-				if (isLegacyDenseUpSkew || hasDenseStarFork) continue;
+				if (isLegacyDenseUpSkew || hasDenseStarFork) {
+					skippedLegacy++;
+					continue;
+				}
+				if (isCompacted) skippedCompacted++;
 			}
 			assert.deepEqual([...decoded].sort(), [...expected].sort(), `compacted decoder mismatch g=${g} w=${width}:\n${plain}`);
 		}
 	}
+	assert.equal(skippedCompacted, 0, "compacted drawings must never be skipped by decoder");
 	assert.ok(checkedCompacted > 0, "expected compacted horizontal graphs in decoder sweep");
+	assert.ok(skippedLegacy >= 0);
+
+	// Compacted dense 4-way star hub (gen5206-style) must route cleanly through extended so strict decoding keeps all 3 edges
+	const starHubModel: GraphViewModel = {
+		mode: "live",
+		runId: "r-5206-star",
+		topology: "graph",
+		outcome: "running",
+		nodes: [
+			{ id: "r0", inboundEdges: [], state: "succeeded" },
+			{ id: "a-3", inboundEdges: [], state: "pending" },
+			{ id: "r2", inboundEdges: [], state: "succeeded" },
+			{ id: "top-worker-node", inboundEdges: ["a-3"], state: "succeeded", edgeStates: { "a-3": "fired" } },
+			{ id: "review-8", inboundEdges: ["a-3"], state: "needs_attention", edgeStates: { "a-3": "fired" } },
+			{ id: "bot-worker-node", inboundEdges: ["a-3"], state: "succeeded", edgeStates: { "a-3": "fired" } },
+		],
+	};
+	const starCompacted = stripAnsi(renderGraphWithLines(starHubModel, 29, fakeTheme).output);
+	if (starCompacted.includes("▶")) {
+		assert.deepEqual(
+			[...decodeHorizontalEdges(starCompacted, starHubModel)].sort(),
+			[...expectedModelEdges(starCompacted, starHubModel)].sort(),
+			`compacted 4-way star hub must decode strictly:\n${starCompacted}`,
+		);
+	}
 });
 
 test("compacted dense layouts respect hidden-node cap and never sever bottom wires with zero hidden nodes", () => {
@@ -2954,5 +3000,121 @@ test("Tier (d) disambiguates labels globally across columns or falls back to ver
 	assert.doesNotMatch(plain4, /root….*root…/, `four distinct nodes must never collapse to root…:\n${plain4}`);
 	for (const id of ["root-planner-stage-alpha", "root-planner-stage-alpha-5", "root-planner-stage-alpha-10", "root-planner-stage-alpha-16"]) {
 		assert.match(plain4, new RegExp(`\\b${id}\\b`), `missing ${id}:\n${plain4}`);
+	}
+});
+
+test("dense all-verdicts-dropped Tier (b) preserves base horizontal renders (gen1236) and 2,000-graph base hidden-node parity across maxHeight 4..24", () => {
+	// Repro gen1236-style: 3-node chain + skip edge + 2 loop verdicts at w=64, maxHeight=4.
+	// Base drew this horizontally (all verdicts dropped) with hiddenNodes=0; partial drop must continue, not reject into vertical +2 more.
+	const gen1236Like: GraphViewModel = {
+		mode: "live",
+		runId: "r-1236",
+		topology: "graph",
+		outcome: "running",
+		pendingCount: 1,
+		errorCount: 0,
+		maxHeight: 4,
+		nodes: [
+			{ id: "deploy-staging-7", inboundEdges: [], state: "succeeded", loop: { attempt: 1, maxAttempts: 3, lastVerdict: "changes_requested" } },
+			{ id: "reviewer", inboundEdges: ["deploy-staging-7"], state: "parked", edgeStates: { "deploy-staging-7": "fired" }, loop: { attempt: 1, maxAttempts: 3, lastVerdict: "approve" } },
+			{ id: "reviewer-14", inboundEdges: ["reviewer", "deploy-staging-7"], state: "succeeded", edgeStates: { reviewer: "fired", "deploy-staging-7": "fired" } },
+		],
+	};
+	const res1236 = renderGraphWithLines(gen1236Like, 64);
+	assert.equal(res1236.hiddenNodes, 0, `gen1236 at w=64 maxHeight=4 must hide 0 nodes like base:\n${res1236.output}`);
+	assert.equal(
+		res1236.output,
+		[
+			"● run r-1236 · graph · 3 nodes · running",
+			"✓ deploy-staging-7 ──┬──▶ ⏸ reviewer ──┬──▶ ✓ reviewer-14",
+			"↺ 1/3                │    ↺ 1/3        │",
+			"1 pending · 0 errors · bootstrap_status",
+		].join("\n"),
+	);
+
+	// 2,000-graph seeded sweep at maxHeight 4..24 compared against recorded BASE (2d68cea) outputs:
+	// Every graph base drew horizontally must remain horizontal, and hiddenNodes must never exceed base's.
+	function baseCmpMulberry32(seed: number) {
+		let a = seed >>> 0;
+		return () => {
+			a = (a + 0x6d2b79f5) | 0;
+			let t = Math.imul(a ^ (a >>> 15), 1 | a);
+			t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+			return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+		};
+	}
+	const baseRecords = (
+		"Vf,V6,Va,V6,V9,H0,H0,H0,V3,H0,V3,H0,V0,H0,H0,H0,V5,V0,H0,V0,V0,Vb,V0,V6,V9,V7,H0,V4,H0,H0,H0,V4,V3,V3,V5,V0,H0,V0,V0,V0,V0,V0,V5,Vd,H1,V4,V7,V0,V0,V4,V3,V6,H0,H0,V0,H0,V0,H0,H0,V0,H0,H0,H0,H5,Va,V4,H3,V1,V4,V3,V1,H0,V0,V5,V1,V0,V0,H0,V0,H0,V0,H0,V0,V0,V6,H4,V8,V5,V4,V9,H0,V8,V8,V1,V2,H0,V1,V5,V0,V0,H0,H0,V0,H0,V0,V7,V7,V2,Va,H0,V2,H0,V8,V0,V5,H0,H0,H0,H0,H0,V0,V0,H0,V0,V0,H0,H2,V4,H0,V5,H0,Va,V0,V7,H0,V6,H0,V0,H0,V0,H0,H0,H0,H0,V0,V0,V0,V3,V8,V5,V5,V3,V7,V3,V1,V3,H0,H0,H0,V0,V6,V0,V0,H0,V5,V0,H0,V0,V2,V8,Va,Va,V4,V3,Va,H0,V5,H0,V0,V0,V0,V0,V0,H0,V0,V0,V0,V0,H0,H1,V4,V3,V8,Vb,V8,V0,H0,H0,V0,H0,V0,V4,V0,V0,V0,V0,H0,H0,V3,V0,V9,H0,V6,V6,Vc,V6,H0,V5,V4,V1,H0,V2,H0,H0,V0,V0,V0,V0,V0,H0,H0,V9,V8,V0,V6,H0,H0,H0,H0,V4,V1,V5,V0,H0,H0,H0,H0,V0,V0,V0,H0,H0,V7,V4,V8,V4,V1,V0,H0,V6,H0,V0,H0,V4,V4,V0,V0,V0,V0,H0,V0,H0,V0,Ve,Ve,H3,Vb,Vc,V9,H0,H0,H0,H0,V2,V4,H0,V0,H0,V0,V0,V0,V0,V0,V0,V7,V4,V5,V7,Vc,Va,V5,V2,V2,V0,H0,V0,V5,V0,V0,V0,V0,H0,V2,H0,H0,V7,V9,V8,V0,V9,H0,V8,V2,V6,H0,H0,H0,H0,V0,H0,V0,V0,H0,H0,V0,H0,V4,V4,V9,V6,V8,H0,V0,H0,V1,H0,V0,H0,V0,V0,V0,H0,V0,V0,V0,H0,V0,Vb,V3,H0,Va,V3,V5,H0,V3,V0,H0,V4,V0,V0,V3,V0,V0,H0,H0,V0,V0,V0,Vd,V6,H0,V5,Va,H4,V5,V5,V0,V0,V0,H0,V0,V0,V0,V3,V0,H0,H0,V0,H0,V3,V2,V8,V7,V8,H3,V0,V0,H0,V4,V6,V0,V0,H0,H0,H0,H0,V0,V0,V0,H0,Vb,H2,V6,V8,V4,V8,V3,V6,V0,V0,V0,V0,V0,V0,V3,V0,H0,H0,H0,V0,V0,H1,V3,V5,H0,V5,V0,V8,V6,V5,H0,H0,V0,H0,H0,H0,V4,H0,V0,H0,H0,H0,H5,H0,Vb,Vb,V0,V5,V0,V4,H0,V0,V7,V6,V0,H0,H0,H0,V0,H0,V0,V0,V0,Va,V9,V4,H0,V3,V3,V0,H0,H0,H0,V0,V0,V0,V0,V0,V2,H0,H0,V0,H0,H0,V6,V3,V1,H0,V1,H2,V0,H0,V0,V0,V0,V5,V0,H0,H0,V0,V2,V1,H0,H0,V0,V9,H3,V4,V4,V3,V9,H0,Va,V0,V2,V0,V4,H0,V0,H0,V0,H0,H0,H0,H0,V0,H2,V7,V6,V5,V9,V0,Va,H0,V0,H0,H0,H0,H0,H0,V0,H0,H0,V0,V0,H0,H0,Vb,V8,Vb,H0,V7,V0,V0,H0,V0,V0,V4,V0,H0,H0,V0,H0,H0,V0,V3,V0,V0,Vd,Vb,H0,V0,V6,V4,V7,H0,H0,V6,H0,H0,H0,H0,V2,H0,H0,V0,H0,V0,V0,Ve,V9,V4,V3,H0,V0,H3,V6,V3,H0,V9,H0,V0,V4,V0,V0,V0,V0,V0,V0,V0,V0,H0,Va,V8,V4,V0,V2,V0,H0,V0,V0,V4,V4,H0,H0,V0,V0,H0,V0,H0,V0,Vb,V8,H0,V8,V0,V1,H0,V6,H0,H0,V2,H0,H0,V0,V6,V0,H0,H0,H0,H0,V0,V8,V3,H0,H0,V2,H0,V8,V0,V2,V0,H0,H0,H0,V0,V0,H0,V0,V0,V0,V0,V0,H3,V0,V8,V7,V7,V0,V8,H0,V0,V0,H0,V0,V3,H0,H0,V0,V0,H0,V0,V0,V0,V8,V8,V5,V9,H0,V8,V1,V8,V0,H0,V0,V0,H0,H0,V3,V0,V1,H0,H0,H0,H0,V9,V7,V6,H0,V7,H0,V0,H0,H0,H0,V0,V6,V5,H0,H0,V0,H0,V0,H0,V0,V0,V2,H5,Vb,V8,V6,V0,V4,H0,H0,V0,V0,H0,V3,V0,H0,V3,V0,V0,H0,V0,V0,H2,V4,V9,H0,H0,V7,V6,V9,V6,V0,V0,H0,H0,V3,H0,H0,V3,V0,V0,V0,V0,V8,H4,V5,V0,H1,V2,H0,V7,V0,H0,V0,V0,V0,H0,H0,H0,V2,H0,V0,V0,V0,H3,V3,H7,H3,H0,Vc,H0,V3,V0,V0,H0,H0,H0,V3,V3,V0,H0,H0,H0,H0,H0,V6,H0,H0,Vc,V7,H0,H0,V3,V3,H0,V6,V6,V4,V0,V0,V0,V0,V0,V0,V2,V0,V8,V4,H4,V3,V5,V9,Vb,V8,V2,H0,H0,V0,V5,V0,V0,H0,V0,H0,H0,V0,V0,Vb,H4,V1,V0,V0,V8,V8,V0,H0,V8,V5,H0,V1,H0,V0,V0,V0,V0,V0,V0,V0,Vb,V2,V5,V2,H4,V4,V7,V8,V0,V6,V7,V7,V0,V0,H0,H0,H0,V0,V0,V0,V0,V2,V9,Vc,V0,V7,V4,H0,V0,H0,V5,H0,V0,V1,H0,V0,V0,V1,H0,V0,V0,H0,V9,Vb,V0,V9,H0,H0,V4,V3,V0,V7,H0,V0,H0,H0,H0,V0,H0,H0,V0,V0,V0,Vc,H6,V5,V5,V5,V2,V5,V2,V1,V0,V0,V3,V0,H0,V0,V0,V0,H0,V0,H0,V0,V5,H6,V4,H0,V1,V4,V0,Va,V0,Va,H0,H0,V1,V0,V0,H0,H0,H0,V0,V0,H0,Vc,Vb,Vc,Vb,Vd,V4,H0,H0,V4,V3,V3,V3,V0,V0,H0,V0,V0,V0,V0,H0,V0,H3,V2,V7,V4,V2,V7,V5,Vb,H0,V3,V0,V0,H0,H0,V0,V0,V0,H0,V0,V0,V0,V6,Va,Vb,Vc,V0,V6,V0,V7,V2,V6,V0,V2,V0,H0,V0,V0,V0,V1,V0,H0,V0,V8,Vb,V7,Va,V1,H0,V7,V0,H0,V0,V1,V8,H0,V0,V0,H0,H0,H0,V0,H0,V0,H4,H0,H5,V0,V2,Vd,H0,V0,H0,H0,H0,H0,V5,H0,V3,H0,V0,H0,H0,H0,V0,V3,V6,H0,Va,H0,Va,V6,V3,V2,V0,V2,V0,H0,H0,V0,H0,V0,V0,V0,H0,V0,V9,V0,V3,V0,H0,H0,V8,V0,V0,V0,V6,V1,H0,V5,V0,H0,H0,V0,V0,V0,H0,V1,H3,V0,H0,Va,V5,V0,V8,V4,V8,H0,V0,H0,V0,V0,H0,H0,V0,V0,V0,H0,V6,H3,V5,H0,V8,V8,V0,V0,V8,H0,H0,H0,H0,V0,H0,H0,H0,V4,V0,V0,H0,Va,V9,H1,V3,V4,Vb,H0,V1,H0,H0,H0,H0,V0,H0,V0,V0,V0,V0,V0,V0,V0,V8,V5,V5,H4,V7,V0,V4,V7,V0,H0,V1,H0,V0,H0,H0,H0,V3,H0,V0,H0,V0,H1,V7,Vc,Va,V4,V4,H0,V5,H0,V5,V1,V0,V7,H0,H0,H0,H0,V0,V0,V0,H0,H3,V7,H7,V0,H0,V5,V0,V0,H0,H0,H0,H0,V0,V0,H0,H0,V0,H0,V0,H0,V0,Va,Vb,Vd,V7,H2,V4,H0,V9,H0,V5,H0,V6,H0,V0,H0,V0,H0,V0,V0,V0,V0,V2,V0,V2,Va,V7,V7,V5,V0,H0,V0,V0,V0,V0,H0,H0,H0,H0,H0,V0,V0,V0,H3,V5,H1,H0,V1,V8,V4,V0,V3,V0,V3,H0,H0,V4,V0,H0,V0,V0,V0,V0,H0,Vd,H3,H0,V3,V0,V5,H0,V4,V0,H0,H0,V5,V0,V0,H0,H0,V0,V0,H0,V0,H0,Vd,V5,V1,H0,V3,V9,H0,H0,V9,H0,H0,V0,V6,H0,H0,V0,H0,H0,H0,H0,V0,V7,Vb,Va,V9,V6,V6,H0,V9,V5,V0,H0,V0,H0,V0,V6,V0,V0,V0,V0,V0,H0,H3,V4,H0,Va,H0,V9,V0,V3,H0,V8,V2,V0,H0,H0,H0,V0,H0,V0,V0,V0,V0,V4,H0,H2,Vc,Va,V0,H0,H0,V1,V0,H0,H0,H0,V1,V0,H0,H0,H0,H0,V0,V0,V9,V1,V4,V2,V0,H0,V0,V0,V4,V0,V5,V0,H0,H0,H0,V0,H0,H0,V1,H0,H0,V0,V5,H1,V3,Vc,H0,V8,H0,H0,V1,V8,V5,H0,V0,V0,H0,V0,H0,V0,V0,V0,V9,V7,H2,V0,V0,V8,V6,V2,V8,H0,V3,V0,V5,V2,H0,V4,H0,V0,V0,H0,H0,Vb,Vc,H0,V5,V8,H1,V7,V6,V7,V1,V1,V6,V0,V0,H0,H0,V5,V0,V0,H0,V0,V8,V5,H5,V5,V7,V8,Vb,V1,H0,V5,H0,V0,V3,V0,V1,V0,H0,H0,H0,V0,V0,Vc,V9,V6,V6,V0,V9,H2,V9,H0,H0,V0,H0,H0,V0,V0,H0,V0,V1,V0,H0,V0,V0,Vb,Vb,V6,Vc,V8,H0,H0,V0,V0,V4,V4,H0,V0,V2,H0,H0,V1,H0,H0,H0,Vc,H4,H3,H3,V0,H0,V6,H0,V0,V5,V6,H0,V0,V0,V0,V0,H0,V0,H0,H0,V0,V8,V4,V6,V7,H0,V9,H0,V0,V4,H0,V5,H0,V0,H0,V0,V2,V0,V0,V0,V0,H0,V8,H3,H0,V6,V2,V5,V9,H0,H0,V0,V2,V0,V5,V0,V0,V0,V0,V0,V0,H0,V0,V9,V6,V2,H0,V5,Vc,H0,V4,V2,H0,V0,V3,H0,H0,V0,H0,V0,H0,H0,H0,H0,V8,V5,V3,V8,Vc,V7,H0,V0,V7,V4,V0,H0,V6,V0,V0,V0,V0,V0,V0,V0,V0,H2,V9,V8,V6,V3,V4,V0,V0,V8,H0,H0,V0,V6,V1,V0,H0,H0,H0,H0,V1,H0,Vb,H3,Vc,V0,V6,H0,H0,H0,V0,V7,V0,V0,H0,H0,V0,H0,V3,H0,H0,H0,V0,H6,V5,V3,Vd,V9,V8,H0,H0,H0,V5,V0,V0,V7,H0,H0,H0,H0,V0,V0,V0,H0,Va,V9,V0,Vc,V0,V3,H0,V9,V0,H0,V0,V0,V1,V0,V2,V0,H0,V0,H0,H0,V0,H5,Vb,H5,H0,V0,H0,V2,V7,H0,V0,V6,H0,H0,H0,H0,V0,V0,H0,V0,H0,V0,H3,Vc,Va,V7,V3,V1,H0,V4,H0,H0,H0,H0,H0,H0,V0,V0,V0,H0,V0,H0,H0,V6,H0,Va,V0,V7,Va,V0,V8,H0,V1,H0,V3,H0,V0,V0,V0,H0,V0,H0,H0,H0,Vf,V4,H0,H2,H0,V8,H0,H0,V1,V0,V2,V8,V0,V0,V0,V0,H0,V0,H0,V0,H0,Vd,V6,Hc,V6,V0,H0,V1,V2,V0,H0,H0,V5,V0,H0,H0,H0,H0,H0,H0,V0,V3,H1,V5,V8,V1,H0,V1,Vb,V3,H0,H0,V0,H0,V0,H0,V0,H0,H0,V0,H0,H0,H0,V7,V6,V0,V6,V6,H0,V3,H0,H0,V6,V0,V0,V0,V0,V0,V0,V0,V0,V4,H0,H0,V9,H0,H0,H0,V3,V9,V0,Va,H0,V0,V5,H0,V4,V0,V0,V0,V0,H0,H0,H0,V0,Vc,H2,H0,Vc,H2,V3,V6,V6,V0,V8,H0,V0,V0,H0,H0,V0,V3,H0,V0,V0,H0,V2,Va,V2,Vc,H0,H0,H0,V6,V0,H0,V7,V3,V0,V0,V0,V0,H0,V0,V0,V0,H0,Va,Ve,H0,V2,V0"
+	).split(",");
+	const rand = baseCmpMulberry32(0x052000b2);
+	const states = ["pending", "waiting", "running", "succeeded", "partial", "failed", "blocked", "parked"] as const;
+	const edgeStates = ["fired", "pending", "dead"] as const;
+	const verdicts = ["approve", "changes_requested", "reject"] as const;
+	const widths = [40, 48, 56, 64, 80, 100, 120, 160] as const;
+
+	for (let g = 0; g < 2000; g++) {
+		const n = 3 + Math.floor(rand() * 14);
+		const density = 0.12 + rand() * 0.3;
+		const nodes: GraphViewModel["nodes"] = [];
+		for (let i = 0; i < n; i++) {
+			const inboundEdges: string[] = [];
+			for (let j = 0; j < i; j++) if (rand() < density) inboundEdges.push(nodes[j].id);
+			const state = states[Math.floor(rand() * states.length)];
+			const hasLoop = rand() < 0.3;
+			const es: Record<string, "fired" | "pending" | "dead"> = {};
+			for (const s of inboundEdges) es[s] = edgeStates[Math.floor(rand() * edgeStates.length)];
+			nodes.push({
+				id: `n${i}-worker`,
+				inboundEdges,
+				state,
+				...(state === "running" ? { elapsedMs: Math.floor(rand() * 120_000) } : {}),
+				...(hasLoop ? { loop: { attempt: 1 + Math.floor(rand() * 3), maxAttempts: 4, ...(rand() < 0.7 ? { lastVerdict: verdicts[Math.floor(rand() * verdicts.length)] } : {}) } } : {}),
+				...(inboundEdges.length > 0 ? { edgeStates: es } : {}),
+			});
+		}
+		const maxHeight = 4 + (g % 21);
+		const width = widths[g % widths.length];
+		const model: GraphViewModel = {
+			mode: g % 5 === 0 ? "plan" : "live",
+			runId: `r-b-${g}`,
+			topology: "graph",
+			outcome: "running",
+			pendingCount: 2,
+			errorCount: 1,
+			maxHeight,
+			nodes,
+		};
+		const rec = baseRecords[g];
+		const baseHoriz = rec[0] === "H";
+		const baseHidden = Number.parseInt(rec.slice(1), 36);
+		const res = renderGraphWithLines(model, width, fakeTheme);
+		const plain = stripAnsi(res.output);
+		if (baseHoriz) {
+			assert.match(plain, /▶/, `base-cmp g=${g} w=${width} mh=${maxHeight} regressed horizontal->vertical:\n${plain}`);
+		}
+		assert.ok(res.hiddenNodes <= baseHidden, `base-cmp g=${g} w=${width} mh=${maxHeight} hid ${res.hiddenNodes} > base ${baseHidden}:\n${plain}`);
+	}
+});
+
+test("CJK/wide-grapheme Tier (d) early bailout uses actual truncated column width (no premature vertical fallback)", () => {
+	const mCjk: GraphViewModel = {
+		mode: "live",
+		runId: "r-cjk-bail",
+		topology: "graph",
+		outcome: "running",
+		pendingCount: 1,
+		errorCount: 0,
+		nodes: [
+			{ id: "测试计划甲-0", inboundEdges: [], state: "succeeded" },
+			{ id: "测试验证乙-1", inboundEdges: ["测试计划甲-0"], state: "succeeded", edgeStates: { "测试计划甲-0": "fired" } },
+			{ id: "测试发布丙-2", inboundEdges: ["测试验证乙-1"], state: "succeeded", edgeStates: { "测试验证乙-1": "fired" } },
+			{ id: "测试监控丁-3", inboundEdges: ["测试发布丙-2"], state: "running", edgeStates: { "测试发布丙-2": "fired" } },
+		],
+	};
+	for (const w of [48, 49, 50, 51]) {
+		const res = renderGraphWithLines(mCjk, w, fakeTheme);
+		const plain = stripAnsi(res.output);
+		assert.match(plain, /▶/, `CJK w=${w} must render horizontally at Tier (d) (7-col truncated labels fit in ${w}):\n${plain}`);
+		assert.equal(res.hiddenNodes, 0);
 	}
 });
