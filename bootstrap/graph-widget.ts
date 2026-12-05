@@ -47,6 +47,7 @@ function recordedTime({ manifest, agents }: RunStatus): number {
 
 function liveGraph({ manifest, agents, outcome, pending, worker_errors, delivery_errors }: RunStatus, observedAt: number): GraphViewModel {
 	const byInstance = new Map(agents.map(agent => [agent.instance_id, agent]));
+	const decisionInstances = new Set(manifest.review_plan?.loops.map(loop => loop.reviewer));
 	const cleaned = manifest.status === "cleaned";
 	return {
 		mode: "live",
@@ -60,6 +61,7 @@ function liveGraph({ manifest, agents, outcome, pending, worker_errors, delivery
 		nodes: manifest.pane_manifest.map(entry => {
 			const agent = byInstance.get(entry.instance_id)!;
 			const parents = inboundEdgesOf(entry).map(id => byInstance.get(id)).filter(parent => parent !== undefined);
+			const isDecision = decisionInstances.has(entry.instance_id);
 			return {
 				id: agent.node_id,
 				inboundEdges: parents.map(parent => parent.node_id),
@@ -69,7 +71,7 @@ function liveGraph({ manifest, agents, outcome, pending, worker_errors, delivery
 				...(agent.attempt_limit && agent.attempt_limit > 1 ? { loop: {
 					attempt: attemptNumber(agent.attempt_id),
 					maxAttempts: agent.attempt_limit,
-					lastVerdict: agent.last_verdict,
+					...(isDecision && agent.last_verdict ? { lastVerdict: agent.last_verdict } : {}),
 				} } : {}),
 			};
 		}),

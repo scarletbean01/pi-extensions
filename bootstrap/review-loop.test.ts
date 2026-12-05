@@ -1181,8 +1181,8 @@ test("a three-node loop shows the current outbound handoff and keeps its attempt
 	t.mock.timers.tick(2_000);
 	assert.equal(frame(), [
 		"● run review-run · chain · 3 nodes · incomplete · 00:02",
-		"⏸ n1       ──▶ ⏸ tester   ──▶ ⏸ n2",
-		"↺ 2/3 (revise) ↺ 1/3 (revise) ↺ 1/3 (revise)",
+		"⏸ n1 ──▶ ⏸ tester ──▶ ⏸ n2",
+		"↺ 2/3    ↺ 1/3        ↺ 1/3 (revise)",
 		"3 pending · 0 errors · bootstrap_status",
 	].join("\n"));
 
@@ -1249,7 +1249,7 @@ for (const cleanup of ["on_success", "manual"] as const) {
 			assert.doesNotMatch(cleaned, /cleaned up automatically/);
 		}
 		assert.match(cleaned, /✓ n1.*✓ n2/);
-		assert.match(cleaned, /↺ 1\/3 \(approve\)\s+↺ 1\/3 \(approve\)/);
+		assert.match(cleaned, /↺ 1\/3\s+↺ 1\/3 \(approve\)/);
 		const finalRedraws = redraws;
 		t.mock.timers.tick(20_000);
 		assert.equal(frame(), cleaned);
