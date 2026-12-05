@@ -251,12 +251,12 @@ Behaviour
 
 Rendering
 
-- A pure function `renderGraph(model, width, theme)` lays nodes out left to right by dependency level (longest path from the roots), with parallel chains as lanes. Row order uses a barycenter pass to reduce crossings. Layout is fully deterministic.
+- A pure function `renderGraph(model, width, theme)` lays nodes out left to right by dependency level (longest path from the roots), with parallel chains as lanes. Skip edges across intermediate levels route through pass-through lanes, row order uses barycenter and adjacent-swap passes with sparse row alignment for planar fan-outs, and general `m×n` joins route orthogonally across gap columns (drawing crossings with `┼`). Layout is fully deterministic.
 - Node glyph and colour follow execution state: `◌` pending or waiting, `●` running (with elapsed time), `✓` succeeded, `◐` partial, `✗` failed, `⊘` blocked, `!` needs attention, `⏸` parked.
 - Edge style follows edge state (from `edgeState`): solid `──▶` fired, dim `╌╌▶` pending, a marked cut for dead edges, so a waiting join shows which inbound edge it is waiting on.
 - Feedback edges are not routed as lines. A loop-body node shows a compact loop badge `↺ attempt/max`; only the decision node also shows its latest verdict.
 - Header: run ID, topology, node count, run outcome and elapsed time. Footer: pending and error counts with a pointer to `bootstrap_status`.
-- If the lanes do not fit in `width`, it falls back to a vertical form with parallel nodes side by side, wrapping wide levels onto additional rows so no node or loop badge is dropped. Above a height cap it shows `+N more`.
+- If the lanes do not fit in `width` (or a horizontal height cap would sever bottom wires without hiding nodes), it falls back to a vertical form with parallel nodes side by side, wrapping wide levels onto additional rows and long edge lists at comma boundaries so no node, edge list, or loop badge is dropped. Above a height cap it shows `+N more` while keeping the last drawn node's loop badge row.
 
 Example:
 

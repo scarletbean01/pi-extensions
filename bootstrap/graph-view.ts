@@ -1813,9 +1813,10 @@ export function renderGraphWithLines(model: GraphViewModel, width: number, theme
 /**
  * Pure deterministic graph renderer.
  *
- * Lays nodes out left-to-right by longest path from roots with barycenter row ordering.
- * Falls back to a vertical wrapped layout when horizontal lanes exceed `width`
- * or edges cannot be drawn unambiguously, and caps output height with `+N more` hidden nodes.
+ * Lays nodes out left-to-right by longest path from roots with crossing reduction, sparse planar
+ * row alignment, skip-edge pass-through lanes, and multi-column orthogonal gap routing.
+ * Falls back to a vertical wrapped layout when horizontal lanes exceed `width`,
+ * and caps output height with `+N more` hidden nodes while keeping loop badge rows intact.
  */
 export function renderGraph(model: GraphViewModel, width: number, theme?: GraphTheme): string {
 	return renderGraphWithLines(model, width, theme).output;
