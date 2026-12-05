@@ -419,6 +419,8 @@ function padVisible(text: string, targetWidth: number): string {
 interface BodyLine {
 	text: string;
 	nodeIds: string[];
+	/** True when the immediately following line is this row's loop annotation (`↺ ...`). */
+	keepWithNext?: boolean;
 }
 
 interface GapEdge {
@@ -735,7 +737,7 @@ function renderHorizontal(
 
 		const trimmedLine = line.trimEnd();
 		if (visibleLength(trimmedLine) > width) return null;
-		lines.push({ text: trimmedLine, nodeIds: rowNodeIds });
+		lines.push({ text: trimmedLine, nodeIds: rowNodeIds, ...(hasAnnotation ? { keepWithNext: true } : {}) });
 		if (hasAnnotation) {
 			const trimmedAnn = annotationLine.trimEnd();
 			if (visibleLength(trimmedAnn) > width) return null;
@@ -924,48 +926,101 @@ function renderVertical(
 			if (isSimpleToSingleNext && (!isLive || col.length === 1)) {
 				lines.push({ text: colorize(theme, useColors, "dim", "↓"), nodeIds: [] });
 			} else {
-				const outParts: Array<{ plain: string; colored: string }> = [];
+				interface TargetToken {
+					plain: string;
+					colored: string;
+				}
+				interface OutEdgeGroup {
+					srcId: string;
+					plain: string;
+					colored: string;
+					targets: TargetToken[];
+				}
+				const outGroups: OutEdgeGroup[] = [];
 				for (const n of col) {
-					const targets = layout.outbound.get(n.id) ?? [];
-					if (targets.length === 0) continue;
+					const targetIds = layout.outbound.get(n.id) ?? [];
+					if (targetIds.length === 0) continue;
 					if (!isLive) {
-						const text = `${n.id}→${targets.join(",")}`;
-						outParts.push({ plain: text, colored: colorize(theme, useColors, "dim", text) });
+						const targets = targetIds.map(tid => ({
+							plain: tid,
+							colored: colorize(theme, useColors, "dim", tid),
+						}));
+						const text = `${n.id}→${targetIds.join(",")}`;
+						outGroups.push({ srcId: n.id, plain: text, colored: colorize(theme, useColors, "dim", text), targets });
 					} else {
-						const tagged = targets.map(tid => {
+						const targets = targetIds.map(tid => {
 							const { mark, color } = edgeStateMark(nodeById.get(tid)?.edgeStates?.[n.id]);
 							const plain = `${tid}${mark}`;
 							return { plain, colored: colorize(theme, useColors, color, plain) };
 						});
-						const plain = `${n.id}→${tagged.map(t => t.plain).join(",")}`;
-						const colored = `${colorize(theme, useColors, "dim", `${n.id}→`)}${tagged.map(t => t.colored).join(colorize(theme, useColors, "dim", ","))}`;
-						outParts.push({ plain, colored });
+						const plain = `${n.id}→${targets.map(t => t.plain).join(",")}`;
+						const colored = `${colorize(theme, useColors, "dim", `${n.id}→`)}${targets.map(t => t.colored).join(colorize(theme, useColors, "dim", ","))}`;
+						outGroups.push({ srcId: n.id, plain, colored, targets });
 					}
 				}
-				if (outParts.length === 0) {
+				if (outGroups.length === 0) {
 					lines.push({ text: colorize(theme, useColors, "dim", "↓"), nodeIds: [] });
 				} else {
+					const commaDim = colorize(theme, useColors, "dim", ",");
+					const sepDim = colorize(theme, useColors, "dim", " · ");
 					let currentPlain = "↓ ";
 					let currentColored = colorize(theme, useColors, "dim", "↓ ");
-					for (let i = 0; i < outParts.length; i++) {
-						const sep = i === 0 || currentPlain === "  " ? "" : " · ";
-						const candidatePlain = `${currentPlain}${sep}${outParts[i].plain}`;
-						if (visibleLength(candidatePlain) <= safeWidth || currentPlain === "↓ " || currentPlain === "  ") {
+					let hasContent = false;
+					let lineWasTargetContinuation = false;
+					const flushLine = () => {
+						lines.push({
+							text: visibleLength(currentPlain) <= safeWidth ? currentColored : truncateVisible(currentColored, safeWidth),
+							nodeIds: [],
+						});
+					};
+					for (const group of outGroups) {
+						const sepPlain = hasContent ? " · " : "";
+						const candidatePlain = `${currentPlain}${sepPlain}${group.plain}`;
+						if (!lineWasTargetContinuation && visibleLength(candidatePlain) <= safeWidth) {
 							currentPlain = candidatePlain;
-							currentColored = `${currentColored}${colorize(theme, useColors, "dim", sep)}${outParts[i].colored}`;
-						} else {
-							lines.push({
-								text: visibleLength(currentPlain) <= safeWidth ? currentColored : truncateVisible(currentColored, safeWidth),
-								nodeIds: [],
-							});
-							currentPlain = `  ${outParts[i].plain}`;
-							currentColored = `  ${outParts[i].colored}`;
+							currentColored = `${currentColored}${hasContent ? sepDim : ""}${group.colored}`;
+							hasContent = true;
+							continue;
 						}
+						if (hasContent) {
+							flushLine();
+							currentPlain = "  ";
+							currentColored = "  ";
+							hasContent = false;
+							lineWasTargetContinuation = false;
+						}
+						if (visibleLength(`${currentPlain}${group.plain}`) <= safeWidth) {
+							currentPlain = `${currentPlain}${group.plain}`;
+							currentColored = `${currentColored}${group.colored}`;
+							hasContent = true;
+							continue;
+						}
+						// Single source's target list exceeds safeWidth: wrap at comma boundaries.
+						const srcPrefixPlain = `${group.srcId}→`;
+						const srcPrefixColored = colorize(theme, useColors, "dim", srcPrefixPlain);
+						currentPlain = `${currentPlain}${srcPrefixPlain}`;
+						currentColored = `${currentColored}${srcPrefixColored}`;
+						for (let tIdx = 0; tIdx < group.targets.length; tIdx++) {
+							const tok = group.targets[tIdx];
+							const comma = tIdx === 0 ? "" : ",";
+							const trailingCommaReserve = tIdx < group.targets.length - 1 ? 1 : 0;
+							if (tIdx === 0 || visibleLength(`${currentPlain}${comma}${tok.plain}`) + trailingCommaReserve <= safeWidth) {
+								currentPlain = `${currentPlain}${comma}${tok.plain}`;
+								currentColored = `${currentColored}${comma ? commaDim : ""}${tok.colored}`;
+							} else {
+								if (visibleLength(currentPlain) + 1 <= safeWidth) {
+									currentPlain = `${currentPlain},`;
+									currentColored = `${currentColored}${commaDim}`;
+								}
+								flushLine();
+								currentPlain = `    ${tok.plain}`;
+								currentColored = `    ${tok.colored}`;
+								lineWasTargetContinuation = true;
+							}
+						}
+						hasContent = true;
 					}
-					lines.push({
-						text: visibleLength(currentPlain) <= safeWidth ? currentColored : truncateVisible(currentColored, safeWidth),
-						nodeIds: [],
-					});
+					if (hasContent) flushLine();
 				}
 			}
 		}
@@ -1026,7 +1081,10 @@ function applyHeightCapDetailed(
 		};
 	}
 
-	const keep = Math.max(0, bodyBudget - 1);
+	let keep = Math.max(0, bodyBudget - 1);
+	while (keep > 0 && body[keep - 1]?.keepWithNext) {
+		keep--;
+	}
 	const keptBody = body.slice(0, keep);
 	const visibleNodes = new Set<string>();
 	for (const line of keptBody) {

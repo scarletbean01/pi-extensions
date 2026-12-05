@@ -1398,3 +1398,55 @@ test("property test: deterministic fixture and generated graphs never drop nodes
 		}
 	}
 });
+
+test("horizontal height cap preserves the last drawn node's loop badge row", () => {
+	const model: Parameters<typeof renderGraph>[0] = {
+		mode: "live",
+		runId: "r-loop12",
+		topology: "graph",
+		outcome: "running",
+		pendingCount: 12,
+		errorCount: 0,
+		nodes: [
+			{ id: "root", inboundEdges: [], state: "succeeded" },
+			...Array.from({ length: 12 }, (_, i) => ({
+				id: `n${i}`,
+				inboundEdges: ["root"],
+				state: "running" as const,
+				edgeStates: { root: "fired" as const },
+				loop: { attempt: 1, maxAttempts: 4 },
+			})),
+		],
+	};
+
+	const detailed = renderGraphWithLines(model, 40, fakeTheme);
+	const plain = stripAnsi(detailed.output);
+	assert.match(plain, /▶/, `expected horizontal layout at w=40\n${plain}`);
+	assert.match(plain, /\+\d+ more/, `expected height cap at default maxHeight=24\n${plain}`);
+
+	for (let idx = 0; idx < detailed.keptBody.length; idx++) {
+		const line = detailed.keptBody[idx];
+		if (line.nodeIds.some(id => id !== "root")) {
+			const annPlain = stripAnsi(detailed.keptBody[idx + 1]?.text ?? "");
+			assert.match(annPlain, /↺ 1\/4/, `loop badge row missing below ${line.nodeIds.join(",")}\n${plain}`);
+		}
+	}
+});
+
+test("vertical edge-annotation lines wrap long edge lists instead of silently cutting targets", () => {
+	const out = renderGraph(sampleF, 50, fakeTheme);
+	const plain = stripAnsi(out);
+	assert.match(plain, /^↓/m, `expected vertical layout for Sample F at w=50\n${plain}`);
+	for (const line of plain.split("\n")) {
+		assert.ok(visibleWidth(line) <= 50, `line exceeded width 50: ${line}`);
+	}
+	assertBalancedAnsi(out, "Sample F vertical edge list w=50");
+	for (let i = 1; i <= 12; i++) {
+		assert.match(plain, new RegExp(`root→.*svc-${i}\\b|\\bsvc-${i}✓`, "s"), `edge root->svc-${i} was silently cut from edge annotation\n${plain}`);
+	}
+	const arrowLines = plain.split("\n").filter(l => l.startsWith("↓") || /^  /.test(l));
+	const joinedArrows = arrowLines.join(" ");
+	for (let i = 1; i <= 12; i++) {
+		assert.match(joinedArrows, new RegExp(`\\bsvc-${i}✓`), `target svc-${i}✓ missing from ↓ edge lines:\n${arrowLines.join("\n")}`);
+	}
+});
