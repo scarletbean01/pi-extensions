@@ -187,6 +187,16 @@ test("Slice 1: command node dry-run planning, zero-persona plan, fingerprint, fa
 	assert.equal((inspected.node_policies?.verify_cmd as any).persona_name, undefined);
 });
 
+for (const topology of ["chain", "team"] as const) {
+	test(`${topology} planning rejects legacy name assignments mixed with command nodes`, t => {
+		const f = serviceFixture(t, ["first"]);
+		assert.throws(() => f.service.plan({
+			topology, task: "Mixed legacy and command nodes", project_cwd: f.cwd,
+			agents: [{ name: "first", sub_task: "Prepare" }, { kind: "command", node_id: "check", command: "/bin/true" }],
+		}, model), /cannot mix legacy name.*command nodes.*persona/);
+	});
+}
+
 test("Slice 1 negative guards: planning and factory draft reject invalid command nodes, agent-only settings, command-only on agent, and decisions", t => {
 	const f = serviceFixture(t, ["first", "second"], { independentStateRoots: true });
 	const factory = factoryOperations(join(f.root, "factory-state", "factories.sqlite"), f.service);

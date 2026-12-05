@@ -417,6 +417,9 @@ export function normalizeAgents(topology: "chain" | "team" | "graph", requested:
 	if (topology === "graph" && requested.some(agent => agent.name !== undefined && agent.kind !== "command")) {
 		throw new Error("Graph topology requires the node form (persona with optional node_id), not the legacy name form");
 	}
+	if (topology !== "graph" && requested.some(agent => agent.kind === "command") && requested.some(agent => agent.kind !== "command" && agent.name !== undefined)) {
+		throw new Error(`${topology} topology cannot mix legacy name assignments with command nodes; use persona and node_id for agent nodes`);
+	}
 	if (topology !== "graph" && requested.some(agent => agent.depends_on !== undefined)) {
 		throw new Error(`depends_on is only supported for topology "graph"`);
 	}
