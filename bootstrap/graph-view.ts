@@ -55,8 +55,8 @@ export interface GraphTheme {
 }
 
 const DEFAULT_MAX_HEIGHT = 24;
-const MIN_HORIZONTAL_LABEL_WIDTH = 4;
-const MIN_TRUNCATE_ELIGIBLE_LABEL_WIDTH = 6;
+const MIN_HORIZONTAL_LABEL_WIDTH = 8;
+const MIN_TRUNCATE_ELIGIBLE_LABEL_WIDTH = 10;
 const MIN_WIDTH_FOR_GAP_LABEL_COMPACTION = 28;
 const ANSI_RE = /\x1b\[[0-9;]*m/g;
 
@@ -243,34 +243,37 @@ function minHorizontalNodeWidth(node: GraphViewNode, useColors: boolean, theme?:
 	const label = node.label ?? node.id;
 	const elapsed = node.state === "running" && node.elapsedMs !== undefined ? ` ${formatDuration(node.elapsedMs)}` : "";
 	const labelLen = visibleLength(label);
-	// Never truncate labels of <= 5 cols just to save 1 col; otherwise floor at MIN_HORIZONTAL_LABEL_WIDTH (4 = 3 chars + "…").
+	// Never truncate labels of <= 9 cols just to save 1-2 cols; otherwise floor at MIN_HORIZONTAL_LABEL_WIDTH (8 = 7 stem cols + "…").
 	const minLabel = labelLen < MIN_TRUNCATE_ELIGIBLE_LABEL_WIDTH ? labelLen : MIN_HORIZONTAL_LABEL_WIDTH;
 	return visibleLength(glyph) + 1 + minLabel + visibleLength(elapsed);
 }
 
 /**
- * Compute the smallest column width >= MIN_HORIZONTAL_LABEL_WIDTH that keeps distinct labels
- * in the same column distinguishable (never truncating a label to a prefix shared by another
- * distinct label in the same column).
+ * Compute the smallest column width >= minHorizontalNodeWidth that keeps every truncated label
+ * in `col` distinguishable from every other label in the entire graph.
  */
-function disambiguatedColFloor(col: GraphViewNode[], useColors: boolean, theme?: GraphTheme): number {
+function disambiguatedColFloor(col: GraphViewNode[], allLabels: string[], useColors: boolean, theme?: GraphTheme): number {
 	if (col.length === 0) return 0;
 	const floor = Math.max(0, ...col.map(n => minHorizontalNodeWidth(n, useColors, theme)));
 	const full = Math.max(0, ...col.map(n => visibleLength(formatNodeText(n, useColors, theme))));
-	const uniqueLabels = [...new Set(col.map(n => n.label ?? n.id))];
-	if (uniqueLabels.length <= 1) return floor;
+	if (allLabels.length <= 1 || floor >= full) return floor;
+
+	const meta = col.map(n => {
+		const rawLabel = n.label ?? n.id;
+		const elapsed = n.state === "running" && n.elapsedMs !== undefined ? ` ${formatDuration(n.elapsedMs)}` : "";
+		const prefixWidth = visibleLength(nodeGlyph(n, useColors, theme)) + 1 + visibleLength(elapsed);
+		return { rawLabel, prefixWidth, rawLen: visibleLength(rawLabel) };
+	});
 
 	for (let w = floor; w < full; w++) {
 		let ambiguous = false;
-		for (const n of col) {
-			const rawLabel = n.label ?? n.id;
-			const rendered = stripAnsi(formatNodeText(n, useColors, theme, w));
-			const glyph = stripAnsi(nodeGlyph(n, useColors, theme));
-			const elapsed = n.state === "running" && n.elapsedMs !== undefined ? ` ${formatDuration(n.elapsedMs)}` : "";
-			const stem = rendered.slice(glyph.length + 1, elapsed ? rendered.length - elapsed.length : undefined);
-			if (stem.endsWith("…")) {
-				const prefix = stem.slice(0, -1);
-				if (uniqueLabels.some(other => other !== rawLabel && other.startsWith(prefix))) {
+		for (const { rawLabel, prefixWidth, rawLen } of meta) {
+			const availLabel = w - prefixWidth;
+			if (availLabel >= rawLen) continue;
+			const stemWithEllipsis = truncatePlain(rawLabel, availLabel);
+			if (stemWithEllipsis.endsWith("…")) {
+				const prefix = stemWithEllipsis.slice(0, -1);
+				if (allLabels.some(other => other !== rawLabel && (other.startsWith(prefix) || other === stemWithEllipsis))) {
 					ambiguous = true;
 					break;
 				}
@@ -698,6 +701,7 @@ function renderHorizontalDense(
 			if (comps[i].kind === "complex") return "unsupported";
 			if (i > 0 && comps[i].minR <= comps[i - 1].maxR) return "unsupported";
 			if (comps[i].kind === "down_skew" || comps[i].kind === "up_skew") {
+				if (compactGaps) return "unsupported";
 				spacerAfterRow[comps[i].minR] = true;
 			}
 		}
@@ -2114,11 +2118,15 @@ export function renderGraphWithLines(model: GraphViewModel, width: number, theme
 
 	const verdictDropOrder = orderVerdictNodesForDrop(layout);
 	const allDroppedVerdicts = new Set(verdictDropOrder);
+	const allLabels = [...new Set(layout.levels.flat().map(n => n.label ?? n.id))];
 	const fullColWidths = layout.levels.map(col => Math.max(0, ...col.map(n => visibleLength(formatNodeText(n, useColors, theme)))));
-	const floorColWidths = layout.levels.map(col => disambiguatedColFloor(col, useColors, theme));
+	const floorColWidths = layout.levels.map(col => disambiguatedColFloor(col, allLabels, useColors, theme));
 	const allowGapAndLabelCompaction = safeWidth >= MIN_WIDTH_FOR_GAP_LABEL_COMPACTION;
+	const minNormalWidth = fullColWidths.reduce((a, b) => a + b, 0) + Math.max(0, layout.levels.length - 1) * 5;
+	const minPossibleFloorWidth = floorColWidths.reduce((a, b) => a + b, 0) + Math.max(0, layout.levels.length - 1) * 4;
+	const canTruncateAnyCol = floorColWidths.some((w, l) => w < fullColWidths[l]);
 
-	const isAcceptableExtended = (candidate: BodyLine[]): boolean => {
+	const isAcceptableHorizontal = (candidate: BodyLine[]): boolean => {
 		const totalLines = cycleHeaderLines.length + candidate.length;
 		if (totalLines <= bodyBudget || bodyBudget === 0) return true;
 		const hRes = applyHeightCapDetailed(header, [...cycleHeaderLines, ...candidate], footer, model.nodes.length, maxHeight, safeWidth);
@@ -2127,30 +2135,36 @@ export function renderGraphWithLines(model: GraphViewModel, width: number, theme
 	};
 
 	const tryDenseWithCompaction = (): BodyLine[] | null | "unsupported" => {
-		// Tier (a): full labels & full verdicts
-		const tierA = renderHorizontalDense(layout, safeWidth, isLive, useColors, theme);
-		if (tierA === "unsupported") return "unsupported";
-		if (tierA) return tierA;
+		if (minNormalWidth <= safeWidth) {
+			// Tier (a): full labels & full verdicts (kept unchecked for base tier-(a) byte identity)
+			const tierA = renderHorizontalDense(layout, safeWidth, isLive, useColors, theme);
+			if (tierA === "unsupported") return "unsupported";
+			if (tierA) return tierA;
 
-		// Tier (b): progressive verdict dropping (least important / longest first)
-		for (let i = 1; i <= verdictDropOrder.length; i++) {
-			const res = renderHorizontalDense(layout, safeWidth, isLive, useColors, theme, {
-				droppedVerdicts: new Set(verdictDropOrder.slice(0, i)),
-			});
-			if (res && res !== "unsupported") return res;
+			// Tier (b): progressive verdict dropping (least important / longest first)
+			for (let i = 1; i <= verdictDropOrder.length; i++) {
+				const res = renderHorizontalDense(layout, safeWidth, isLive, useColors, theme, {
+					droppedVerdicts: new Set(verdictDropOrder.slice(0, i)),
+				});
+				if (res === "unsupported") return "unsupported";
+				if (res) return isAcceptableHorizontal(res) ? res : null;
+			}
 		}
 
-		if (!allowGapAndLabelCompaction) return null;
+		if (!allowGapAndLabelCompaction || minPossibleFloorWidth > safeWidth) return null;
 
 		// Tier (c): narrow gaps
 		const tierC = renderHorizontalDense(layout, safeWidth, isLive, useColors, theme, {
 			droppedVerdicts: allDroppedVerdicts,
 			compactGaps: true,
 		});
-		if (tierC && tierC !== "unsupported") return tierC;
+		if (tierC === "unsupported") return "unsupported";
+		if (tierC) return isAcceptableHorizontal(tierC) ? tierC : null;
 
-		// Tier (d): proportional label truncation down to readable floor
-		return fitHorizontalProportionally(fullColWidths, floorColWidths, colMaxWidths => {
+		if (!canTruncateAnyCol) return null;
+
+		// Tier (d): proportional label truncation down to globally disambiguated readable floor
+		const tierD = fitHorizontalProportionally(fullColWidths, floorColWidths, colMaxWidths => {
 			const res = renderHorizontalDense(layout, safeWidth, isLive, useColors, theme, {
 				droppedVerdicts: allDroppedVerdicts,
 				compactGaps: true,
@@ -2158,19 +2172,17 @@ export function renderGraphWithLines(model: GraphViewModel, width: number, theme
 			});
 			return res === "unsupported" ? null : res;
 		});
+		return tierD && isAcceptableHorizontal(tierD) ? tierD : null;
 	};
 
 	const tryExtendedWithCompaction = (): BodyLine[] | null => {
 		if (layout.levels.length === 0) return [];
-		const minPossibleFloorWidth = floorColWidths.reduce((a, b) => a + b, 0) + Math.max(0, layout.levels.length - 1) * 4;
 		if (minPossibleFloorWidth > safeWidth) return null;
 
-		const prepNormal = prepareExtendedGrid(layout, isLive, useColors, theme, false);
-		if (!prepNormal) return null;
-
 		let fit: BodyLine[] | null = null;
-		const minNormalWidth = fullColWidths.reduce((a, b) => a + b, 0) + Math.max(0, layout.levels.length - 1) * 5;
 		if (minNormalWidth <= safeWidth) {
+			const prepNormal = prepareExtendedGrid(layout, isLive, useColors, theme, false);
+			if (!prepNormal) return null;
 			// Tier (a)
 			fit = assembleExtendedLines(layout, prepNormal, safeWidth, isLive, useColors, theme);
 			// Tier (b)
@@ -2192,7 +2204,7 @@ export function renderGraphWithLines(model: GraphViewModel, width: number, theme
 					droppedVerdicts: allDroppedVerdicts,
 				});
 				// Tier (d)
-				if (!fit) {
+				if (!fit && canTruncateAnyCol) {
 					fit = fitHorizontalProportionally(fullColWidths, floorColWidths, colMaxWidths =>
 						assembleExtendedLines(layout, prepCompact, safeWidth, isLive, useColors, theme, {
 							droppedVerdicts: allDroppedVerdicts,
@@ -2203,7 +2215,7 @@ export function renderGraphWithLines(model: GraphViewModel, width: number, theme
 			}
 		}
 
-		return fit && isAcceptableExtended(fit) ? fit : null;
+		return fit && isAcceptableHorizontal(fit) ? fit : null;
 	};
 
 	const denseResult = tryDenseWithCompaction();
