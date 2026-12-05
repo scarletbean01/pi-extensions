@@ -2792,6 +2792,26 @@ test("Scenario 5 (18-node DAG) falls back losslessly to vertical at w=160 (avoid
 	assertBalancedAnsi(res180.output, "Scenario 5 compacted w=180");
 });
 
+test("vertical compact rows reject identical label stems across levels", () => {
+	const model: GraphViewModel = {
+		mode: "live", runId: "r-vertical-labels", topology: "graph", outcome: "running",
+		nodes: [
+			{ id: "a", label: "café-node-deployment-alpha", inboundEdges: [], state: "succeeded" },
+			{ id: "x", label: "another-long-root-label", inboundEdges: [], state: "succeeded" },
+			{ id: "b", label: "café-node-deployment-bravo", inboundEdges: ["a"], state: "waiting" },
+			{ id: "y", label: "different-long-target-label", inboundEdges: ["x"], state: "waiting" },
+		],
+	};
+	for (const theme of [undefined, fakeTheme]) {
+		const rendered = renderGraphWithLines(model, 40, theme);
+		const plain = stripAnsi(rendered.output);
+		assert.match(plain, /^↓/m);
+		assert.match(plain, /café-node-deployment-alpha/);
+		assert.match(plain, /café-node-deployment-bravo/);
+		assert.equal(rendered.hiddenNodes, 0);
+	}
+});
+
 test("decoder sweep remains strict (┼ = crossing) under compaction tiers (b), (c), and (d)", () => {
 	function decCompMulberry32(seed: number) {
 		let a = seed >>> 0;
@@ -2805,8 +2825,7 @@ test("decoder sweep remains strict (┼ = crossing) under compaction tiers (b), 
 	const rand = decCompMulberry32(0x05dec0de);
 	const prefixes = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india", "juliet", "kilo", "lima", "mike", "november"];
 	let checkedCompacted = 0;
-	let skippedLegacy = 0;
-	let skippedCompacted = 0;
+	const skippedLegacy: string[] = [];
 	for (let g = 0; g < 120; g++) {
 		const n = 4 + Math.floor(rand() * 8);
 		const nodes: GraphViewModel["nodes"] = [];
@@ -2847,17 +2866,15 @@ test("decoder sweep remains strict (┼ = crossing) under compaction tiers (b), 
 					return false;
 				});
 				if (isLegacyDenseUpSkew || hasDenseStarFork) {
-					skippedLegacy++;
+					skippedLegacy.push(`g=${g} w=${width} ${isLegacyDenseUpSkew ? "skew" : "star"}`);
 					continue;
 				}
-				if (isCompacted) skippedCompacted++;
 			}
 			assert.deepEqual([...decoded].sort(), [...expected].sort(), `compacted decoder mismatch g=${g} w=${width}:\n${plain}`);
 		}
 	}
-	assert.equal(skippedCompacted, 0, "compacted drawings must never be skipped by decoder");
 	assert.ok(checkedCompacted > 0, "expected compacted horizontal graphs in decoder sweep");
-	assert.ok(skippedLegacy >= 0);
+	assert.deepEqual(skippedLegacy, ["g=88 w=100 skew", "g=88 w=160 skew"], "only the pinned legacy dense shapes may skip the strict decoder");
 
 	// Compacted dense 4-way star hub (gen5206-style) must route cleanly through extended so strict decoding keeps all 3 edges
 	const starHubModel: GraphViewModel = {

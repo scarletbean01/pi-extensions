@@ -248,6 +248,12 @@ function minHorizontalNodeWidth(node: GraphViewNode, useColors: boolean, theme?:
 	return visibleLength(glyph) + 1 + minLabel + visibleLength(elapsed);
 }
 
+function isAmbiguousTruncatedLabel(rawLabel: string, clipped: string, allLabels: string[]): boolean {
+	if (!clipped.endsWith("…")) return false;
+	const prefix = clipped.slice(0, -1);
+	return allLabels.some(other => other !== rawLabel && (other.startsWith(prefix) || other === clipped));
+}
+
 /**
  * Compute the smallest column width >= minHorizontalNodeWidth that keeps every truncated label
  * in `col` distinguishable from every other label in the entire graph.
@@ -270,13 +276,9 @@ function disambiguatedColFloor(col: GraphViewNode[], allLabels: string[], useCol
 		for (const { rawLabel, prefixWidth, rawLen } of meta) {
 			const availLabel = w - prefixWidth;
 			if (availLabel >= rawLen) continue;
-			const stemWithEllipsis = truncatePlain(rawLabel, availLabel);
-			if (stemWithEllipsis.endsWith("…")) {
-				const prefix = stemWithEllipsis.slice(0, -1);
-				if (allLabels.some(other => other !== rawLabel && (other.startsWith(prefix) || other === stemWithEllipsis))) {
-					ambiguous = true;
-					break;
-				}
+			if (isAmbiguousTruncatedLabel(rawLabel, truncatePlain(rawLabel, availLabel), allLabels)) {
+				ambiguous = true;
+				break;
 			}
 		}
 		if (!ambiguous) return w;
@@ -1748,7 +1750,7 @@ function formatVerticalNode(node: GraphViewNode, maxBudget: number, useColors: b
 	return truncateVisible(full, maxBudget);
 }
 
-function canCompactVerticalRow(col: GraphViewNode[], perNodeBudget: number, useColors: boolean, theme?: GraphTheme): string[] | null {
+function canCompactVerticalRow(col: GraphViewNode[], perNodeBudget: number, allLabels: string[], useColors: boolean, theme?: GraphTheme): string[] | null {
 	if (perNodeBudget < MIN_VERTICAL_COMPACT_BUDGET) return null;
 	if (col.some(n => n.loop !== undefined)) return null;
 	const rendered: string[] = [];
@@ -1760,6 +1762,7 @@ function canCompactVerticalRow(col: GraphViewNode[], perNodeBudget: number, useC
 		if (visibleLength(text) > avail && avail < MIN_VERTICAL_COMPACT_LABEL_CHARS) return null;
 		const stem = visibleLength(text) <= avail ? text : truncatePlain(text, avail);
 		if (plainStems.has(stem)) return null;
+		if (stem !== text && isAmbiguousTruncatedLabel(node.label ?? node.id, stem, allLabels)) return null;
 		plainStems.add(stem);
 		rendered.push(formatVerticalNode(node, perNodeBudget, useColors, theme));
 	}
@@ -1780,6 +1783,7 @@ function renderVertical(
 ): BodyLine[] {
 	const lines: BodyLine[] = [];
 	const safeWidth = Math.max(4, width);
+	const allLabels = [...new Set(layout.levels.flat().map(node => node.label ?? node.id))];
 	const nodeById = new Map<string, GraphViewNode>();
 	for (const level of layout.levels) {
 		for (const node of level) nodeById.set(node.id, node);
@@ -1793,7 +1797,7 @@ function renderVertical(
 		const perNodeBudget = Math.floor((safeWidth - totalGap) / Math.max(1, count));
 		const fullNodes = col.map(node => formatVerticalNode(node, safeWidth, useColors, theme));
 		const fullRowWidth = fullNodes.reduce((sum, text) => sum + visibleLength(text), 0) + totalGap;
-		const compactNodes = fullRowWidth > safeWidth ? canCompactVerticalRow(col, perNodeBudget, useColors, theme) : null;
+		const compactNodes = fullRowWidth > safeWidth ? canCompactVerticalRow(col, perNodeBudget, allLabels, useColors, theme) : null;
 
 		if (fullRowWidth <= safeWidth) {
 			lines.push({ text: fullNodes.join(gap), nodeIds: col.map(n => n.id) });
