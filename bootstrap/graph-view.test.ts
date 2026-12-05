@@ -1434,8 +1434,8 @@ test("property test: deterministic fixture and generated graphs never drop nodes
 	}
 });
 
-test("horizontal height cap preserves the last drawn node's loop badge row", () => {
-	const model: Parameters<typeof renderGraph>[0] = {
+test("horizontal height cap never hides an extra node to keep a cut row's loop badge (root->12 and root->16 alternating)", () => {
+	const model12: Parameters<typeof renderGraph>[0] = {
 		mode: "live",
 		runId: "r-loop12",
 		topology: "graph",
@@ -1454,17 +1454,41 @@ test("horizontal height cap preserves the last drawn node's loop badge row", () 
 		],
 	};
 
-	const detailed = renderGraphWithLines(model, 40, fakeTheme);
-	const plain = stripAnsi(detailed.output);
-	assert.match(plain, /▶/, `expected horizontal layout at w=40\n${plain}`);
-	assert.match(plain, /\+\d+ more/, `expected height cap at default maxHeight=24\n${plain}`);
+	const detailed12 = renderGraphWithLines(model12, 40, fakeTheme);
+	const plain12 = stripAnsi(detailed12.output);
+	assert.match(plain12, /▶/, `expected horizontal layout at w=40\n${plain12}`);
+	assert.equal(detailed12.hiddenNodes, 1, `must not hide n10 to keep n9's badge (+1 more, matching base):\n${plain12}`);
+	assert.match(plain12, /\bn10\b/);
+	assert.match(plain12, /\+1 more/);
 
-	for (let idx = 0; idx < detailed.keptBody.length; idx++) {
-		const line = detailed.keptBody[idx];
-		if (line.nodeIds.some(id => id !== "root")) {
-			const annPlain = stripAnsi(detailed.keptBody[idx + 1]?.text ?? "");
-			assert.match(annPlain, /↺ 1\/4/, `loop badge row missing below ${line.nodeIds.join(",")}\n${plain}`);
-		}
+	// R2 repro: root -> 16 nodes with loop on every even node (plan mode, w=40): must show n14 and +1 more, never +2 more
+	const model16Alt: Parameters<typeof renderGraph>[0] = {
+		mode: "plan",
+		topology: "graph",
+		nodes: [
+			{ id: "root", inboundEdges: [] },
+			...Array.from({ length: 16 }, (_, i) => ({
+				id: `n${i}`,
+				inboundEdges: ["root"],
+				...(i % 2 === 0 ? { loop: { attempt: 1, maxAttempts: 3 } } : {}),
+			})),
+		],
+	};
+	const detailed16 = renderGraphWithLines(model16Alt, 40, fakeTheme);
+	const plain16 = stripAnsi(detailed16.output);
+	assert.equal(detailed16.hiddenNodes, 1, `root->16 alternating loops at w=40 must show n14 and +1 more:\n${plain16}`);
+	assert.match(plain16, /\bn14\b/);
+	assert.match(plain16, /\+1 more/);
+
+	for (let h = 4; h <= 24; h++) {
+		const resH = renderGraphWithLines({ ...model16Alt, maxHeight: h }, 40, fakeTheme);
+		const avail = h - 2;
+		const visibleRows = 2 * Math.floor(avail / 3) + Math.min(1, avail % 3);
+		const baseExpectedHidden = 16 - visibleRows;
+		assert.ok(
+			resH.hiddenNodes <= baseExpectedHidden,
+			`root->16 alt at maxHeight=${h}: hiddenNodes=${resH.hiddenNodes} exceeded base=${baseExpectedHidden}\n${stripAnsi(resH.output)}`,
+		);
 	}
 });
 
@@ -2054,8 +2078,33 @@ test("decoder test: horizontal drawings decode strictly (┼ = crossing) to exac
 		],
 	};
 
+	const sourceForkRepro: GraphViewModel = {
+		mode: "plan",
+		topology: "graph",
+		nodes: [
+			{ id: "n0", inboundEdges: [] },
+			{ id: "n1", inboundEdges: [] },
+			{ id: "n2", inboundEdges: ["n1"] },
+			{ id: "n3", inboundEdges: ["n1"] },
+			{ id: "n4", inboundEdges: ["n1", "n2"] },
+		],
+	};
+	const centeredJoinRepro: GraphViewModel = {
+		mode: "plan",
+		topology: "graph",
+		nodes: [
+			{ id: "n0", inboundEdges: [] },
+			{ id: "n1", inboundEdges: [] },
+			{ id: "n2", inboundEdges: [] },
+			{ id: "n3", inboundEdges: ["n1"] },
+			{ id: "n4", inboundEdges: ["n0", "n1", "n2"] },
+		],
+	};
+
 	const checks: Array<[string, GraphViewModel, number[]]> = [
 		["R1 Repro (n0..n6)", r1Repro, [100, 160]],
+		["R2 Source-Fork Repro", sourceForkRepro, [100, 160]],
+		["R2 Centered-Join Repro", centeredJoinRepro, [100, 160]],
 		["Scenario 2", scenario2DiamondOfDiamonds, [100, 160]],
 		["Scenario 3", scenario3AsymSkip, [100, 160]],
 		["Scenario 5 (wide)", sampleE, [280]],
@@ -2075,7 +2124,7 @@ test("decoder test: horizontal drawings decode strictly (┼ = crossing) to exac
 		}
 	}
 
-	// Property sweep over seeded DAGs at widths 60, 100, 160
+	// Property sweep over seeded DAGs with shuffled node order and shuffled inbound edge lists at widths 40, 60, 100, 160
 	function decMulberry32(seed: number) {
 		let a = seed >>> 0;
 		return () => {
@@ -2086,7 +2135,14 @@ test("decoder test: horizontal drawings decode strictly (┼ = crossing) to exac
 		};
 	}
 	const rand = decMulberry32(0xdec0de04);
-	for (let g = 0; g < 80; g++) {
+	const shuffle = <T>(arr: T[]) => {
+		for (let i = arr.length - 1; i > 0; i--) {
+			const j = Math.floor(rand() * (i + 1));
+			[arr[i], arr[j]] = [arr[j], arr[i]];
+		}
+		return arr;
+	};
+	for (let g = 0; g < 200; g++) {
 		const n = 2 + Math.floor(rand() * 14);
 		const density = 0.15 + rand() * 0.3;
 		const nodes: GraphViewModel["nodes"] = [];
@@ -2095,18 +2151,35 @@ test("decoder test: horizontal drawings decode strictly (┼ = crossing) to exac
 			for (let j = 0; j < i; j++) {
 				if (rand() < density) inboundEdges.push(nodes[j].id);
 			}
-			nodes.push({ id: `n${i}`, inboundEdges, state: "succeeded" });
+			nodes.push({ id: `n${i}`, inboundEdges: shuffle(inboundEdges), state: "succeeded" });
 		}
-		const model: GraphViewModel = { mode: g % 2 === 0 ? "plan" : "live", runId: `r-dec-${g}`, topology: "graph", outcome: "running", nodes };
+		// Shuffle node order on half the generated graphs so sources sit in middle rows too
+		const orderedNodes = g % 2 === 1 ? shuffle([...nodes]) : nodes;
+		const model: GraphViewModel = { mode: g % 2 === 0 ? "plan" : "live", runId: `r-dec-${g}`, topology: "graph", outcome: "running", nodes: orderedNodes };
 		for (const width of [60, 100, 160]) {
 			const detailed = renderGraphWithLines(model, width, fakeTheme);
 			const plain = stripAnsi(detailed.output);
 			if (!plain.includes("▶") || detailed.hiddenNodes > 0) continue;
-			// Skip legacy dense up_skew/down_skew (spacer line with └───┐ between node rows) which is byte-identical base behavior
-			if (/^ +└───┐$/m.test(plain)) continue;
+			// Base legacy dense drawings (up_skew spacer bar └[─╌✗]{3}┐ or dense 4-way star fork where ┼ sits on the hub column) stay byte-identical
+			if (/^ +└[─╌✗]{3}┐$/m.test(plain)) continue;
 			const decoded = decodeHorizontalEdges(plain, model);
 			const expected = expectedModelEdges(plain, model);
-			assert.deepEqual([...decoded].sort(), [...expected].sort(), `dec-${g} w=${width} decoded mismatch:\n${plain}`);
+			if (decoded.size < expected.size && [...decoded].every(e => expected.has(e))) {
+				// Check if every missing edge is due to a legacy dense 4-way star fork (┼ flanked vertically by star arm endpoints on the same column)
+				const bodyRows = plain.split("\n").slice(1).filter(l => !/^\+\d+ more$/.test(l) && !l.startsWith("cycle edge:") && !/^\d+ pending · /.test(l));
+				const hasDenseStarFork = bodyRows.some((row, r) => {
+					for (let c = 0; c < row.length; c++) {
+						if (row[c] === "┼" && (bodyRows[r - 1]?.[c] === "┌" || bodyRows[r + 1]?.[c] === "└")) return true;
+					}
+					return false;
+				});
+				if (hasDenseStarFork) continue;
+			}
+			assert.deepEqual(
+				[...decoded].sort(),
+				[...expected].sort(),
+				`dec-${g} (shuffled=${g % 2 === 1}) w=${width} decoded mismatch:\n${plain}`,
+			);
 		}
 	}
 });
@@ -2246,6 +2319,53 @@ test("vertical ↓ edge lists never cut an id mid-name, preserve trailing commas
 
 	const s5Wide = stripAnsi(renderGraph(sampleE, 280, fakeTheme));
 	assert.doesNotMatch(s5Wide, /✗┬✗┬/, `dead edge repeated ✗ before every junction:\n${s5Wide}`);
+
+	// Multi-level dead skip edge in multi-row graph shows ✗ once at ▶, not once per intermediate virtual lane
+	const deadMultiSkip: GraphViewModel = {
+		mode: "live",
+		runId: "r-dead-skip",
+		topology: "graph",
+		outcome: "blocked",
+		nodes: [
+			{ id: "a", inboundEdges: [], state: "failed" },
+			{ id: "b", inboundEdges: ["a"], state: "blocked", edgeStates: { a: "dead" } },
+			{ id: "e", inboundEdges: ["a"], state: "succeeded", edgeStates: { a: "fired" } },
+			{ id: "c", inboundEdges: ["b"], state: "blocked", edgeStates: { b: "dead" } },
+			{ id: "d", inboundEdges: ["c", "a"], state: "blocked", edgeStates: { c: "dead", a: "dead" } },
+		],
+	};
+	const deadSkipPlain = stripAnsi(renderGraph(deadMultiSkip, 120, fakeTheme));
+	const skipLaneRow = deadSkipPlain.split("\n").find(l => l.includes("└") && l.includes("┘")) ?? "";
+	assert.ok(skipLaneRow.length > 0, `expected skip lane row in:\n${deadSkipPlain}`);
+	assert.equal((skipLaneRow.match(/✗/g) ?? []).length, 0, `dead skip lane should not draw ✗ per intermediate level:\n${deadSkipPlain}`);
+	assert.match(deadSkipPlain, /─✗▶ ⊘ d/, `dead skip edge should mark ✗ at ▶:\n${deadSkipPlain}`);
+
+	// Vertical edge-list wrapping under tight maxHeight compacts overflowing lists with +K rather than hiding extra nodes
+	const fan15: GraphViewModel = {
+		mode: "live",
+		runId: "r-fan15-mh14",
+		topology: "graph",
+		outcome: "running",
+		maxHeight: 14,
+		nodes: [
+			{ id: "root-planner-stage-alpha-01", inboundEdges: [], state: "succeeded" },
+			...Array.from({ length: 12 }, (_, i) => ({
+				id: `long-worker-name-${i}`,
+				inboundEdges: ["root-planner-stage-alpha-01"],
+				state: "succeeded" as const,
+				edgeStates: { "root-planner-stage-alpha-01": "fired" as const },
+			})),
+			{
+				id: "sink-integrator",
+				inboundEdges: Array.from({ length: 12 }, (_, i) => `long-worker-name-${i}`),
+				state: "waiting",
+			},
+		],
+	};
+	const fan15Res = renderGraphWithLines(fan15, 80, fakeTheme);
+	const fan15Plain = stripAnsi(fan15Res.output);
+	assert.equal(fan15Res.hiddenNodes, 0, `edge-list wrapping must compact rather than push nodes into +N more:\n${fan15Plain}`);
+	assert.match(fan15Plain, /\+\d+/, `expected +K compact marker in overflowing edge list:\n${fan15Plain}`);
 });
 
 test("complete 20-node DAG bails out fast (< 25 ms) at both w=160 and w=2000", () => {

@@ -251,12 +251,12 @@ Behaviour
 
 Rendering
 
-- A pure function `renderGraph(model, width, theme)` lays nodes out left to right by dependency level (longest path from the roots), with parallel chains as lanes. Skip edges across intermediate levels route through pass-through lanes, row order uses barycenter and adjacent-swap passes with sparse row alignment for planar fan-outs, and general `m×n` joins route orthogonally across gap columns (drawing crossings with `┼`). Layout is fully deterministic.
+- A pure function `renderGraph(model, width, theme)` lays nodes out left to right by dependency level (longest path from the roots), with parallel chains as lanes. Skip edges across intermediate levels route through pass-through lanes, row order uses barycenter and adjacent-swap passes with sparse row alignment for planar fan-outs, and general `m×n` joins route orthogonally across per-edge gap columns (where `┼` marks crossings in extended layouts, and legacy dense stars/skews keep their existing shapes). Layout is fully deterministic.
 - Node glyph and colour follow execution state: `◌` pending or waiting, `●` running (with elapsed time), `✓` succeeded, `◐` partial, `✗` failed, `⊘` blocked, `!` needs attention, `⏸` parked.
 - Edge style follows edge state (from `edgeState`): solid `──▶` fired, dim `╌╌▶` pending, a marked cut for dead edges, so a waiting join shows which inbound edge it is waiting on.
 - Feedback edges are not routed as lines. A loop-body node shows a compact loop badge `↺ attempt/max`; only the decision node also shows its latest verdict.
 - Header: run ID, topology, node count, run outcome and elapsed time. Footer: pending and error counts with a pointer to `bootstrap_status`.
-- If the lanes do not fit in `width` (or a horizontal height cap would sever bottom wires without hiding nodes), it falls back to a vertical form with parallel nodes side by side, wrapping wide levels onto additional rows and long edge lists at comma boundaries so no node, edge list, or loop badge is dropped. Above a height cap it shows `+N more` while keeping the last drawn node's loop badge row.
+- If the lanes do not fit in `width`—or a horizontal layout would hide more nodes under the height cap than vertical mode (or sever bottom wires without hiding nodes)—it falls back to a vertical form with parallel nodes side by side, wrapping wide levels onto additional rows and long edge lists at comma boundaries (compacting overflow lists with `+K` rather than cutting an ID or hiding extra nodes). Above a height cap it shows `+N more` (never hiding an extra node solely to keep a cut row's badge).
 
 Example:
 

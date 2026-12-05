@@ -1037,9 +1037,17 @@ function planGapRoute(edges: ExtGapEdge[], numRows: number): ExtGapPlan {
 		};
 	}
 
-	// Disjoint straight/star components have zero cross-component ambiguity and share 1 vertical column at x=3.
+	// Disjoint straight/star components share 1 vertical column at x=3 only when no hub would get all 4 arms (┼).
 	const comps = classifyGapComponents(edges.map(e => ({ srcId: e.srcId, dstId: e.dstId, sr: e.sr, dr: e.dr, state: e.state })));
-	const allDisjointStars = comps.every((c, i) => (c.kind === "straight" || c.kind === "star") && (i === 0 || c.minR > comps[i - 1].maxR));
+	const hasStraightByRow = new Set<number>(edges.filter(e => e.sr === e.dr).map(e => e.sr));
+	const hasFourWayHub = comps.some(c => {
+		if (c.kind !== "star") return false;
+		const hub = c.srcs.length === 1 ? c.srcs[0] : c.dsts[0];
+		return hasStraightByRow.has(hub) && c.minR < hub && c.maxR > hub;
+	});
+	const allDisjointStars =
+		!hasFourWayHub &&
+		comps.every((c, i) => (c.kind === "straight" || c.kind === "star") && (i === 0 || c.minR > comps[i - 1].maxR));
 	if (allDisjointStars) {
 		return {
 			mode: "disjoint_1col",
@@ -1412,10 +1420,12 @@ function renderHorizontalExtended(
 		for (let l = 0; l < numCols; l++) {
 			const ext = gridNodeAt[l][r];
 			if (ext?.realNode) rowNodeIds.push(ext.realNode.id);
+			const vChar = isLive && (ext?.virtualState === "pending" || ext?.virtualState === undefined) ? "╌" : "─";
+			const vColor = ext?.virtualState === "dead" ? "error" : ext?.virtualState === "fired" ? "success" : "dim";
 			const cellText = ext?.realNode
 				? formatNodeText(ext.realNode, useColors, theme)
 				: ext
-					? edgeSegment(ext.virtualState, colWidths[l], false, isLive, useColors, theme)
+					? colorize(theme, useColors, vColor, vChar.repeat(colWidths[l]))
 					: "";
 			const hasMoreRight =
 				gridNodeAt.slice(l + 1).some(c => c[r] !== undefined) ||
@@ -1539,6 +1549,7 @@ function renderVertical(
 	isLive: boolean,
 	useColors: boolean,
 	theme?: GraphTheme,
+	compactEdges = false,
 ): BodyLine[] {
 	const lines: BodyLine[] = [];
 	const safeWidth = Math.max(4, width);
@@ -1677,6 +1688,37 @@ function renderVertical(
 							hasContent = true;
 							continue;
 						}
+						if (compactEdges) {
+							// Keep overflowing target list to 1 line using whole-ID fit + explicit +K count (never cut an ID mid-name).
+							const srcPrefixPlain = `${group.srcId}→`;
+							const srcPrefixColored = colorize(theme, useColors, "dim", srcPrefixPlain);
+							let fitPlain = `${currentPlain}${srcPrefixPlain}`;
+							let fitColored = `${currentColored}${srcPrefixColored}`;
+							let taken = 0;
+							for (let tIdx = 0; tIdx < group.targets.length; tIdx++) {
+								const tok = group.targets[tIdx];
+								const comma = tIdx === 0 ? "" : ",";
+								const rem = group.targets.length - (tIdx + 1);
+								const suffixPlain = rem > 0 ? `,+${rem}` : "";
+								if (visibleLength(`${fitPlain}${comma}${tok.plain}${suffixPlain}`) <= safeWidth) {
+									fitPlain = `${fitPlain}${comma}${tok.plain}`;
+									fitColored = `${fitColored}${comma ? commaDim : ""}${tok.colored}`;
+									taken = tIdx + 1;
+								} else {
+									break;
+								}
+							}
+							const remaining = group.targets.length - taken;
+							if (remaining > 0) {
+								const marker = `${taken > 0 ? "," : ""}+${remaining}`;
+								fitPlain += marker;
+								fitColored += colorize(theme, useColors, "dim", marker);
+							}
+							currentPlain = fitPlain;
+							currentColored = fitColored;
+							hasContent = true;
+							continue;
+						}
 						// Single source's target list exceeds safeWidth: wrap at comma boundaries without cutting IDs.
 						const srcPrefixPlain = `${group.srcId}→`;
 						const srcPrefixColored = colorize(theme, useColors, "dim", srcPrefixPlain);
@@ -1773,7 +1815,8 @@ function applyHeightCapDetailed(
 	};
 
 	// Check base keep BEFORE backing off keepWithNext so rows where all nodes already fit are never hidden.
-	if (Math.max(0, totalNodes - countVisible(baseKeep)) === 0) {
+	const baseVisible = countVisible(baseKeep);
+	if (Math.max(0, totalNodes - baseVisible) === 0) {
 		const trimmedBody = body.slice(0, bodyBudget);
 		return {
 			output: [header, ...trimmedBody.map(b => b.text), ...(footer ? [footer] : [])].join("\n"),
@@ -1786,8 +1829,8 @@ function applyHeightCapDetailed(
 	while (keep > 0 && body[keep - 1]?.keepWithNext) {
 		keep--;
 	}
-	// If backing off would leave no visible nodes at all, keep the node row without its badge rather than an empty graph.
-	if (countVisible(keep) === 0) {
+	// Never hide an extra node solely to keep a cut row's badge.
+	if (countVisible(keep) < baseVisible) {
 		keep = baseKeep;
 	}
 	const keptBody = body.slice(0, keep);
@@ -1828,6 +1871,34 @@ export function renderGraphWithLines(model: GraphViewModel, width: number, theme
 		text: truncateVisible(`cycle edge: ${source}→${destination}`, safeWidth), nodeIds: [],
 	}));
 
+	let cachedVertical: BodyLine[] | null = null;
+	let cachedVerticalHidden: number | null = null;
+	const getVertical = () => {
+		if (!cachedVertical) {
+			const fullVert = renderVertical(layout, safeWidth, isLive, useColors, theme, false);
+			const fullRes = applyHeightCapDetailed(header, [...cycleHeaderLines, ...fullVert], footer, model.nodes.length, maxHeight, safeWidth);
+			if (fullRes.hiddenNodes > 0) {
+				const compactVert = renderVertical(layout, safeWidth, isLive, useColors, theme, true);
+				const compactRes = applyHeightCapDetailed(header, [...cycleHeaderLines, ...compactVert], footer, model.nodes.length, maxHeight, safeWidth);
+				if (compactRes.hiddenNodes < fullRes.hiddenNodes) {
+					cachedVertical = compactVert;
+					cachedVerticalHidden = compactRes.hiddenNodes;
+				} else {
+					cachedVertical = fullVert;
+					cachedVerticalHidden = fullRes.hiddenNodes;
+				}
+			} else {
+				cachedVertical = fullVert;
+				cachedVerticalHidden = fullRes.hiddenNodes;
+			}
+		}
+		return cachedVertical;
+	};
+	const getVerticalHidden = () => {
+		if (cachedVerticalHidden === null) getVertical();
+		return cachedVerticalHidden!;
+	};
+
 	const denseWithVerdict = renderHorizontalDense(layout, safeWidth, isLive, useColors, theme, true);
 	if (denseWithVerdict !== "unsupported") {
 		let denseBody = denseWithVerdict;
@@ -1835,23 +1906,10 @@ export function renderGraphWithLines(model: GraphViewModel, width: number, theme
 			const denseNoVerdict = renderHorizontalDense(layout, safeWidth, isLive, useColors, theme, false);
 			if (denseNoVerdict !== "unsupported") denseBody = denseNoVerdict;
 		}
-		const body = denseBody ?? renderVertical(layout, safeWidth, isLive, useColors, theme);
+		const body = denseBody ?? getVertical();
 		body.unshift(...cycleHeaderLines);
 		return applyHeightCapDetailed(header, body, footer, model.nodes.length, maxHeight, safeWidth);
 	}
-
-	let cachedVertical: BodyLine[] | null = null;
-	let cachedVerticalHidden: number | null = null;
-	const getVertical = () => {
-		if (!cachedVertical) cachedVertical = renderVertical(layout, safeWidth, isLive, useColors, theme);
-		return cachedVertical;
-	};
-	const getVerticalHidden = () => {
-		if (cachedVerticalHidden === null) {
-			cachedVerticalHidden = applyHeightCapDetailed(header, [...cycleHeaderLines, ...getVertical()], footer, model.nodes.length, maxHeight, safeWidth).hiddenNodes;
-		}
-		return cachedVerticalHidden;
-	};
 
 	const isAcceptableExtended = (candidate: BodyLine[]): boolean => {
 		const totalLines = cycleHeaderLines.length + candidate.length;
