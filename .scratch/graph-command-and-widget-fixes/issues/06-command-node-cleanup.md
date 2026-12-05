@@ -35,3 +35,5 @@ Spec: `../spec.md`. Findings: `../findings/cmd-findings.md` P2-1, P2-2, P3-1. Re
 - Tests: focused 13 files 681/681 (twice); `node bootstrap/run-tests.ts runtime` 60/60. Baselines: `lanes.test.ts:1832`, 3 `hc-live-isolation`.
 - Open for ticket 07 (docs/release notes): factory publication and retained definitions still require `coms.ts` for pure-command plans (README says "direct run"); a pure-command run staged but not launched before this change may need a fresh dry-run (historic with-model hashes cannot be recovered without the original model); the dispatcher's needs_attention reason says "parked agent build exited" for a command node (pre-existing wording); `scheduleIdlePoll` is a documented test-only option on `CommandDriverOptions`.
 - Ticket 07 documents the dispatcher wording in the release notes rather than changing the shared diagnostic, which can describe multiple dead loop members and is pinned by agent-loop tests.
+
+> Correction (ticket 07): the `lanes.test.ts:1832` failure mentioned above was not a pre-existing baseline; it is a stale fixture exposed by ticket 00 and fixed in ticket 07 (see its final verification note).
