@@ -592,8 +592,8 @@ In an interactive dispatcher session, a successful non-dry `bootstrap_generate` 
 **What the symbols mean:**
 
 - Nodes: `◌` pending or waiting, `●` running (with `MM:SS`), `✓` succeeded, `◐` partial, `✗` failed, `⊘` blocked, `↷` skipped, `⊗` cancelled, `!` needs attention, `⏸` parked.
-- Live edges: solid `──▶` fired, dashed `╌╌▶` pending, cut `─✗▶` dead.
-- Loops: `↺ attempt/maxAttempts` on loop-body nodes, with the latest verdict shown only on the decision node. When horizontal lanes do not fit the terminal width—or when a height cap would hide more nodes horizontally than in vertical mode—it switches to a vertical level-by-level layout (wrapping wide levels and long edge lists without dropping nodes or loop badges), and tall graphs trim with `+N more`.
+- Live edges: solid `──▶` fired, dashed `╌╌▶` pending, cut `─✗▶` dead (dead skip lanes carry `✗` on their first segment).
+- Loops: `↺ attempt/maxAttempts` on loop-body nodes, with the latest verdict shown only on the decision node. Under tight terminal width, horizontal layouts compact in order—dropping verdicts progressively (keeping `↺ n/m`), narrowing connector gaps, and truncating unambiguous labels while keeping status glyphs and ANSI colour—before switching to a vertical level-by-level layout (wrapping wide levels and long edge lists without dropping nodes or loop badges), or when a height cap would hide more nodes horizontally than in vertical mode. Tall graphs cap height from the terminal when available (defaulting to 24) and trim with `+N more` counting hidden nodes.
 
 Example live frame (a diamond where `right` failed and blocked `merge`):
 
