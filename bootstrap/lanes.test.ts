@@ -1846,6 +1846,7 @@ test("Blocking B2 + non-blocking worker/command-runner handoff, poll, root, non-
 			resetFaults();
 			await jw.hooks.get("before_agent_start")!({ systemPrompt: "BASE", messageType: "custom", message: retry }, jw.ctx);
 			assertNoErrorOrFailFast(fx.sess, joinId);
+			await sleep(250); // outlast the >=100 ms retry backoff so a late extra retry is observed
 			assert.equal(jw.followUps.length, 1, "the cleared fault must not schedule another retry");
 			// The hidden wake is not an upstream handoff. Publish both offers, then admit through the real notification.
 			const { wR } = await fx.approveUpstream();
@@ -2065,9 +2066,12 @@ test("Blocking B2 + non-blocking worker/command-runner handoff, poll, root, non-
 
 		// 5d: command-runner poll transient (:1268 within wait -> ok, past wait -> needs_attention) & poll corrupt (:1269 -> needs_attention)
 		const fxCmdPoll = await setupClosedFactory("b2-cmd-poll", { depWaitMs: 300 });
+		const { wR: wrCmdPoll } = await fxCmdPoll.approveUpstream();
+		const rCmdPollPath = resultPath(fxCmdPoll.sess, `${wrCmdPoll.config.instance_id}.1`);
+		atomicJson(rCmdPollPath, { ...readJson<any>(rCmdPollPath), delivery: "pending" });
 		const pollChainId = fxCmdPoll.inst("chain_cmd");
 		const cPollTrans = createCmdFault(join(fxCmdPoll.sess, `${pollChainId}.config.json`), { pollMs: 100 });
-		faultState.onEvaluateSinglePredecessorStatus = () => { throw makeBusyErr(); };
+		faultState.onAdmission = () => { throw makeBusyErr(); };
 		await cPollTrans.start();
 		await sleep(140); // first poll at 100ms hits transient < 300ms
 		assert.equal(existsSync(dispositionPath(fxCmdPoll.sess, `${pollChainId}.1`)), false);
@@ -2079,7 +2083,7 @@ test("Blocking B2 + non-blocking worker/command-runner handoff, poll, root, non-
 
 		const pollJoinId = fxCmdPoll.inst("join_cmd");
 		const cPollCorrupt = createCmdFault(join(fxCmdPoll.sess, `${pollJoinId}.config.json`), { pollMs: 100 });
-		faultState.onEvaluateJoinAdmission = () => { throw makeCorruptErr(); };
+		faultState.onReadDecisionDirection = () => { throw makeCorruptErr(); };
 		await cPollCorrupt.start();
 		await cPollCorrupt.waitUntilSettled();
 		assert.equal(existsSync(join(fxCmdPoll.sess, "fail-fast.json")), false);
