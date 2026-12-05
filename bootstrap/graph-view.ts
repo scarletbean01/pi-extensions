@@ -497,19 +497,6 @@ function classifyGapComponents(edges: GapEdge[]): GapComponent[] {
  * Uses the dense fast-path whenever the graph has no multi-row/multi-skip edges, overlapping
  * gap components, or complex m x n bundles (keeping clean legacy graphs byte-identical).
  */
-function renderHorizontal(
-	layout: LayoutData,
-	width: number,
-	isLive: boolean,
-	useColors: boolean,
-	theme?: GraphTheme,
-	includeVerdict = true,
-): BodyLine[] | null {
-	const dense = renderHorizontalDense(layout, width, isLive, useColors, theme, includeVerdict);
-	if (dense !== "unsupported") return dense;
-	return renderHorizontalExtended(layout, width, isLive, useColors, theme, includeVerdict);
-}
-
 function renderHorizontalDense(
 	layout: LayoutData,
 	width: number,
@@ -826,15 +813,20 @@ interface ExtGapEdge {
 	dstIsVirtual: boolean;
 }
 
+interface ExtEdgeRoute {
+	edge: ExtGapEdge;
+	kind: "straight" | "col1" | "zjog";
+	x1: number;
+	x2?: number;
+	afterRow?: number;
+	busOffset?: number;
+}
+
 interface ExtGapPlan {
-	mode: "empty" | "straight" | "disjoint_1col" | "single_dir" | "mixed";
+	mode: "empty" | "straight" | "disjoint_1col" | "general";
 	width: number;
 	edges: ExtGapEdge[];
-	xOfSrc: Map<number, number>;       // for disjoint_1col / single_dir (single col per src, or shared x=3)
-	xOutOfSrc: Map<number, number>;    // for mixed downward src
-	xMidOfSrc: Map<number, number>;    // for mixed upward src
-	xInOfDst: Map<number, number>;     // for mixed downward dst
-	busIndexByEdge: Map<ExtGapEdge, { afterRow: number; offset: number }>;
+	routes: ExtEdgeRoute[];
 	spacersAfterRow: number[];
 }
 
@@ -1028,77 +1020,115 @@ function assignSparseRows(extLevels: ExtNode[][]): { rowOf: Map<string, number>;
 }
 
 function planGapRoute(edges: ExtGapEdge[], numRows: number): ExtGapPlan {
-	const xOfSrc = new Map<number, number>();
-	const xOutOfSrc = new Map<number, number>();
-	const xMidOfSrc = new Map<number, number>();
-	const xInOfDst = new Map<number, number>();
-	const busIndexByEdge = new Map<ExtGapEdge, { afterRow: number; offset: number }>();
 	const spacersAfterRow = Array.from({ length: Math.max(0, numRows - 1) }, () => 0);
 
 	if (edges.length === 0) {
-		return { mode: "empty", width: 5, edges, xOfSrc, xOutOfSrc, xMidOfSrc, xInOfDst, busIndexByEdge, spacersAfterRow };
+		return { mode: "empty", width: 5, edges, routes: [], spacersAfterRow };
 	}
 
-	const downward = edges.filter(e => e.sr < e.dr);
-	const upward = edges.filter(e => e.sr > e.dr);
-	if (downward.length === 0 && upward.length === 0) {
-		return { mode: "straight", width: 5, edges, xOfSrc, xOutOfSrc, xMidOfSrc, xInOfDst, busIndexByEdge, spacersAfterRow };
-	}
-
-	// Check if all connected components are non-complex and strictly row-disjoint (can share 1 vertical track at x=3).
-	const comps = classifyGapComponents(edges.map(e => ({ srcId: e.srcId, dstId: e.dstId, sr: e.sr, dr: e.dr, state: e.state })));
-	const allDisjointStars = comps.every((c, i) => c.kind !== "complex" && (i === 0 || c.minR > comps[i - 1].maxR));
-	if (allDisjointStars) {
-		for (const e of edges) {
-			if (e.sr !== e.dr) xOfSrc.set(e.sr, 3);
-		}
-		return { mode: "disjoint_1col", width: 8, edges, xOfSrc, xOutOfSrc, xMidOfSrc, xInOfDst, busIndexByEdge, spacersAfterRow };
-	}
-
-	// Single-direction non-straight edges (all downward or all upward): 1 column per distinct non-straight source, 0 spacers.
-	if (upward.length === 0 || downward.length === 0) {
-		const isDown = upward.length === 0;
-		const nonStraight = isDown ? downward : upward;
-		const srcs = [...new Set(nonStraight.map(e => e.sr))].sort((a, b) => (isDown ? b - a : a - b));
-		srcs.forEach((sr, idx) => xOfSrc.set(sr, 3 + 2 * idx));
+	const nonStraight = edges.filter(e => e.sr !== e.dr);
+	if (nonStraight.length === 0) {
 		return {
-			mode: "single_dir",
-			width: 2 * srcs.length + 6,
+			mode: "straight",
+			width: 5,
 			edges,
-			xOfSrc,
-			xOutOfSrc,
-			xMidOfSrc,
-			xInOfDst,
-			busIndexByEdge,
+			routes: edges.map(edge => ({ edge, kind: "straight", x1: 0 })),
 			spacersAfterRow,
 		};
 	}
 
-	// Mixed downward and upward edges: xOut (downward srcs desc) < xMid (upward srcs asc) < xIn (downward dsts asc).
-	const downSrcs = [...new Set(downward.map(e => e.sr))].sort((a, b) => b - a);
-	const upSrcs = [...new Set(upward.map(e => e.sr))].sort((a, b) => a - b);
-	const downDsts = [...new Set(downward.map(e => e.dr))].sort((a, b) => a - b);
-
-	let colIdx = 0;
-	for (const sr of downSrcs) xOutOfSrc.set(sr, 3 + 2 * colIdx++);
-	for (const sr of upSrcs) xMidOfSrc.set(sr, 3 + 2 * colIdx++);
-	for (const dr of downDsts) xInOfDst.set(dr, 3 + 2 * colIdx++);
-
-	for (const sr of [...downSrcs].sort((a, b) => a - b)) {
-		const edgesFromSr = downward.filter(e => e.sr === sr).sort((a, b) => b.dr - a.dr);
-		edgesFromSr.forEach((e, offset) => busIndexByEdge.set(e, { afterRow: sr, offset }));
-		spacersAfterRow[sr] = edgesFromSr.length;
+	// Disjoint straight/star components have zero cross-component ambiguity and share 1 vertical column at x=3.
+	const comps = classifyGapComponents(edges.map(e => ({ srcId: e.srcId, dstId: e.dstId, sr: e.sr, dr: e.dr, state: e.state })));
+	const allDisjointStars = comps.every((c, i) => (c.kind === "straight" || c.kind === "star") && (i === 0 || c.minR > comps[i - 1].maxR));
+	if (allDisjointStars) {
+		return {
+			mode: "disjoint_1col",
+			width: 8,
+			edges,
+			routes: edges.map(edge => ({ edge, kind: edge.sr === edge.dr ? "straight" : "col1", x1: 3 })),
+			spacersAfterRow,
+		};
 	}
 
+	// General unambiguous routing: 1 dedicated routing column per non-straight edge (or 2 columns + spacer Z-jog
+	// when both sr has E-continuation and dr has W-continuation) so ┼ is strictly a crossing and never a junction.
+	const hasStraight = new Set<number>(edges.filter(e => e.sr === e.dr).map(e => e.sr));
+	const hasAnySrc = new Set<number>(edges.map(e => e.sr));
+	const inCount = new Map<number, number>();
+	for (const e of nonStraight) inCount.set(e.dr, (inCount.get(e.dr) ?? 0) + 1);
+
+	const m2Edges = new Set<ExtGapEdge>();
+	const srcsWithM2 = new Set<number>();
+	for (const e of nonStraight) {
+		if (!hasStraight.has(e.dr) && (inCount.get(e.dr) ?? 0) === 1 && !hasAnySrc.has(e.dr)) {
+			m2Edges.add(e);
+			srcsWithM2.add(e.sr);
+		}
+	}
+
+	const m1Edges = new Set<ExtGapEdge>();
+	const m1AssignedForSrc = new Set<number>();
+	const no1ColOutOnRow = new Set<number>(srcsWithM2);
+	for (const e of nonStraight) {
+		if (m2Edges.has(e)) continue;
+		if (
+			!hasStraight.has(e.sr) &&
+			!no1ColOutOnRow.has(e.sr) &&
+			!m1AssignedForSrc.has(e.sr) &&
+			!srcsWithM2.has(e.dr) &&
+			!m1AssignedForSrc.has(e.dr)
+		) {
+			m1Edges.add(e);
+			m1AssignedForSrc.add(e.sr);
+			no1ColOutOnRow.add(e.dr);
+		}
+	}
+
+	const zjogEdges = nonStraight.filter(e => !m1Edges.has(e) && !m2Edges.has(e));
+	const zjogOutOrder = [...zjogEdges].sort((a, b) => b.sr - a.sr || b.dr - a.dr);
+	const m1Order = [...m1Edges].sort((a, b) => a.sr - b.sr || a.dr - b.dr);
+	const m2Order = [...m2Edges].sort((a, b) => b.sr - a.sr || b.dr - a.dr);
+	const zjogInOrder = [...zjogEdges].sort((a, b) => a.dr - b.dr || a.sr - b.sr);
+
+	let colIdx = 0;
+	const xOutMap = new Map<ExtGapEdge, number>();
+	const x1ColMap = new Map<ExtGapEdge, number>();
+	const xInMap = new Map<ExtGapEdge, number>();
+
+	for (const e of zjogOutOrder) xOutMap.set(e, 3 + 2 * colIdx++);
+	for (const e of m1Order) x1ColMap.set(e, 3 + 2 * colIdx++);
+	for (const e of m2Order) x1ColMap.set(e, 3 + 2 * colIdx++);
+	for (const e of zjogInOrder) xInMap.set(e, 3 + 2 * colIdx++);
+
+	// Order Z-jog spacer rows per gap band so nested Z-jogs minimize crossings.
+	const busMap = new Map<ExtGapEdge, { afterRow: number; offset: number }>();
+	for (let r = 0; r < numRows - 1; r++) {
+		const bandZjogs = zjogEdges
+			.filter(e => Math.min(e.sr, e.dr) === r)
+			.sort((a, b) => (a.sr === b.sr ? b.dr - a.dr : b.sr - a.sr));
+		bandZjogs.forEach((e, offset) => busMap.set(e, { afterRow: r, offset }));
+		spacersAfterRow[r] = bandZjogs.length;
+	}
+
+	const routes: ExtEdgeRoute[] = edges.map(edge => {
+		if (edge.sr === edge.dr) return { edge, kind: "straight", x1: 0 };
+		if (x1ColMap.has(edge)) return { edge, kind: "col1", x1: x1ColMap.get(edge)! };
+		const bus = busMap.get(edge)!;
+		return {
+			edge,
+			kind: "zjog",
+			x1: xOutMap.get(edge)!,
+			x2: xInMap.get(edge)!,
+			afterRow: bus.afterRow,
+			busOffset: bus.offset,
+		};
+	});
+
 	return {
-		mode: "mixed",
+		mode: "general",
 		width: 2 * colIdx + 6,
 		edges,
-		xOfSrc,
-		xOutOfSrc,
-		xMidOfSrc,
-		xInOfDst,
-		busIndexByEdge,
+		routes,
 		spacersAfterRow,
 	};
 }
@@ -1139,30 +1169,21 @@ function renderGapGrid(
 		}
 	};
 
-	// Track per-row maxOutX and minInX so straight edges split cleanly between outStates and inStates.
 	const maxOutXByRow = Array.from({ length: numRows }, () => -1);
 	const minInXByRow = Array.from({ length: numRows }, () => w);
-	for (const e of plan.edges) {
-		if (e.sr === e.dr) continue;
-		if (plan.mode === "disjoint_1col" || plan.mode === "single_dir") {
-			const x = plan.xOfSrc.get(e.sr)!;
-			maxOutXByRow[e.sr] = Math.max(maxOutXByRow[e.sr], x);
-			minInXByRow[e.dr] = Math.min(minInXByRow[e.dr], x);
-		} else if (plan.mode === "mixed") {
-			if (e.sr < e.dr) {
-				const xo = plan.xOutOfSrc.get(e.sr)!;
-				const xi = plan.xInOfDst.get(e.dr)!;
-				maxOutXByRow[e.sr] = Math.max(maxOutXByRow[e.sr], xo);
-				minInXByRow[e.dr] = Math.min(minInXByRow[e.dr], xi);
-			} else {
-				const xm = plan.xMidOfSrc.get(e.sr)!;
-				maxOutXByRow[e.sr] = Math.max(maxOutXByRow[e.sr], xm);
-				minInXByRow[e.dr] = Math.min(minInXByRow[e.dr], xm);
-			}
+	for (const route of plan.routes) {
+		const e = route.edge;
+		if (route.kind === "col1") {
+			maxOutXByRow[e.sr] = Math.max(maxOutXByRow[e.sr], route.x1);
+			minInXByRow[e.dr] = Math.min(minInXByRow[e.dr], route.x1);
+		} else if (route.kind === "zjog") {
+			maxOutXByRow[e.sr] = Math.max(maxOutXByRow[e.sr], route.x1);
+			minInXByRow[e.dr] = Math.min(minInXByRow[e.dr], route.x2!);
 		}
 	}
 
-	for (const e of plan.edges) {
+	for (const route of plan.routes) {
+		const e = route.edge;
 		hasActiveAtNodeRow[e.sr] = true;
 		hasActiveAtNodeRow[e.dr] = true;
 		const leftCol = e.srcIsVirtual ? 0 : 1;
@@ -1171,7 +1192,7 @@ function renderGapGrid(
 		const drSub = nodeSubRow[e.dr];
 		if (!e.dstIsVirtual) grid[drSub][w - 2].isArrow = true;
 
-		if (e.sr === e.dr) {
+		if (route.kind === "straight") {
 			const outEnd = Math.min(rightCol, maxOutXByRow[e.sr]);
 			const inStart = Math.max(leftCol, minInXByRow[e.dr]);
 			const midEnd = Math.min(rightCol, inStart);
@@ -1182,31 +1203,19 @@ function renderGapGrid(
 				drawH(srSub, leftCol, midEnd, e.state, "out");
 			}
 			if (inStart <= rightCol) drawH(srSub, inStart, rightCol, e.state, "in");
-			continue;
-		}
-
-		if (plan.mode === "disjoint_1col" || plan.mode === "single_dir") {
-			const x = plan.xOfSrc.get(e.sr)!;
-			drawH(srSub, leftCol, x, e.state, "out");
-			drawV(x, srSub, drSub, e.state);
-			drawH(drSub, x, rightCol, e.state, "in");
-		} else if (plan.mode === "mixed") {
-			if (e.sr > e.dr) {
-				const xm = plan.xMidOfSrc.get(e.sr)!;
-				drawH(srSub, leftCol, xm, e.state, "out");
-				drawV(xm, srSub, drSub, e.state);
-				drawH(drSub, xm, rightCol, e.state, "in");
-			} else {
-				const xo = plan.xOutOfSrc.get(e.sr)!;
-				const xi = plan.xInOfDst.get(e.dr)!;
-				const bus = plan.busIndexByEdge.get(e)!;
-				const busSub = spacerStartSubRow[bus.afterRow] + bus.offset;
-				drawH(srSub, leftCol, xo, e.state, "out");
-				drawV(xo, srSub, busSub, e.state);
-				drawH(busSub, xo, xi, e.state, "out");
-				drawV(xi, busSub, drSub, e.state);
-				drawH(drSub, xi, rightCol, e.state, "in");
-			}
+		} else if (route.kind === "col1") {
+			drawH(srSub, leftCol, route.x1, e.state, "out");
+			drawV(route.x1, srSub, drSub, e.state);
+			drawH(drSub, route.x1, rightCol, e.state, "in");
+		} else {
+			const xOut = route.x1;
+			const xIn = route.x2!;
+			const busSub = spacerStartSubRow[route.afterRow!] + route.busOffset!;
+			drawH(srSub, leftCol, xOut, e.state, "out");
+			drawV(xOut, srSub, busSub, e.state);
+			drawH(busSub, xOut, xIn, e.state, "out");
+			drawV(xIn, busSub, drSub, e.state);
+			drawH(drSub, xIn, rightCol, e.state, "in");
 		}
 	}
 
@@ -1228,11 +1237,12 @@ function renderGapGrid(
 			let color: string | undefined;
 
 			if (mask !== 0) {
-				const hState = cell.inStates.length > 0 && cell.outStates.length === 0
+				const rawHState = cell.inStates.length > 0 && cell.outStates.length === 0
 					? combineInEdgeStates(cell.inStates)
 					: cell.outStates.length > 0 && cell.inStates.length === 0
 						? combineOutEdgeStates(cell.outStates)
 						: combineInEdgeStates([...cell.outStates, ...cell.inStates]);
+				const hState = isLive ? (rawHState ?? "pending") : rawHState;
 
 				if (cell.isArrow) {
 					ch = "▶";
@@ -1240,11 +1250,12 @@ function renderGapGrid(
 						color = hState === "fired" ? "success" : hState === "dead" ? "error" : "dim";
 					}
 				} else if (!cell.n && !cell.s) {
-					// Horizontal segment
 					const nextCell = grid[r][c + 1];
-					const nextIsJunction = nextCell !== undefined && (nextCell.n || nextCell.s);
+					const prevCell = grid[r][c - 1];
 					const nextIsArrow = nextCell?.isArrow === true;
-					if (isLive && hState === "dead" && (nextIsArrow || (nextIsJunction && c > 1))) {
+					// Show dead cut ✗ once before ▶ or once on an initial dead source stub (c === 2), never before every junction.
+					const isInitialDeadStub = c === 2 && prevCell !== undefined && !prevCell.n && !prevCell.s && prevCell.e && !prevCell.w && nextCell !== undefined && (nextCell.n || nextCell.s);
+					if (isLive && hState === "dead" && (nextIsArrow || isInitialDeadStub)) {
 						ch = "✗";
 						color = "error";
 					} else if (isLive && hState === "pending") {
@@ -1256,7 +1267,6 @@ function renderGapGrid(
 					}
 				} else {
 					ch = BOX_GLYPH_BY_MASK[mask];
-					// Junctions and vertical trunks remain uncolored like renderHorizontalDense.
 				}
 			}
 
@@ -1281,14 +1291,27 @@ function renderHorizontalExtended(
 	theme?: GraphTheme,
 	includeVerdict = true,
 ): BodyLine[] | null {
-	const { levels } = layout;
+	const { levels, levelOf, outbound } = layout;
 	if (levels.length === 0) return [];
 	const numCols = levels.length;
 
-	// Fast lower bound before building virtual pass-through nodes.
+	// Fast lower bound & dense-skip bailout before building virtual pass-through nodes.
 	const baseColWidths = levels.map(col => Math.max(0, ...col.map(n => visibleLength(formatNodeText(n, useColors, theme)))));
 	const minPossibleWidth = baseColWidths.reduce((a, b) => a + b, 0) + Math.max(0, numCols - 1) * 5;
 	if (minPossibleWidth > width) return null;
+
+	let totalVirtualNodes = 0;
+	for (let l = 0; l < numCols; l++) {
+		for (const node of levels[l]) {
+			for (const tid of outbound.get(node.id) ?? []) {
+				const l2 = levelOf.get(tid);
+				if (l2 !== undefined && l2 > l + 1) {
+					totalVirtualNodes += l2 - l - 1;
+					if (totalVirtualNodes > 100) return null;
+				}
+			}
+		}
+	}
 
 	const { extLevels, byId } = buildExtendedLevels(layout);
 	const { rowOf, numRows } = assignSparseRows(extLevels);
@@ -1654,7 +1677,7 @@ function renderVertical(
 							hasContent = true;
 							continue;
 						}
-						// Single source's target list exceeds safeWidth: wrap at comma boundaries.
+						// Single source's target list exceeds safeWidth: wrap at comma boundaries without cutting IDs.
 						const srcPrefixPlain = `${group.srcId}→`;
 						const srcPrefixColored = colorize(theme, useColors, "dim", srcPrefixPlain);
 						currentPlain = `${currentPlain}${srcPrefixPlain}`;
@@ -1663,11 +1686,11 @@ function renderVertical(
 							const tok = group.targets[tIdx];
 							const comma = tIdx === 0 ? "" : ",";
 							const trailingCommaReserve = tIdx < group.targets.length - 1 ? 1 : 0;
-							if (tIdx === 0 || visibleLength(`${currentPlain}${comma}${tok.plain}`) + trailingCommaReserve <= safeWidth) {
+							if (visibleLength(`${currentPlain}${comma}${tok.plain}`) + trailingCommaReserve <= safeWidth) {
 								currentPlain = `${currentPlain}${comma}${tok.plain}`;
 								currentColored = `${currentColored}${comma ? commaDim : ""}${tok.colored}`;
 							} else {
-								if (visibleLength(currentPlain) + 1 <= safeWidth) {
+								if (tIdx > 0 && visibleLength(currentPlain) + 1 <= safeWidth) {
 									currentPlain = `${currentPlain},`;
 									currentColored = `${currentColored}${commaDim}`;
 								}
@@ -1740,17 +1763,17 @@ function applyHeightCapDetailed(
 		};
 	}
 
-	let keep = Math.max(0, bodyBudget - 1);
-	while (keep > 0 && body[keep - 1]?.keepWithNext) {
-		keep--;
-	}
-	const keptBody = body.slice(0, keep);
-	const visibleNodes = new Set<string>();
-	for (const line of keptBody) {
-		for (const id of line.nodeIds) visibleNodes.add(id);
-	}
-	const hiddenNodes = Math.max(0, totalNodes - visibleNodes.size);
-	if (hiddenNodes === 0) {
+	const baseKeep = Math.max(0, bodyBudget - 1);
+	const countVisible = (sliceEnd: number): number => {
+		const visible = new Set<string>();
+		for (let i = 0; i < sliceEnd; i++) {
+			for (const id of body[i].nodeIds) visible.add(id);
+		}
+		return visible.size;
+	};
+
+	// Check base keep BEFORE backing off keepWithNext so rows where all nodes already fit are never hidden.
+	if (Math.max(0, totalNodes - countVisible(baseKeep)) === 0) {
 		const trimmedBody = body.slice(0, bodyBudget);
 		return {
 			output: [header, ...trimmedBody.map(b => b.text), ...(footer ? [footer] : [])].join("\n"),
@@ -1758,6 +1781,17 @@ function applyHeightCapDetailed(
 			hiddenNodes: 0,
 		};
 	}
+
+	let keep = baseKeep;
+	while (keep > 0 && body[keep - 1]?.keepWithNext) {
+		keep--;
+	}
+	// If backing off would leave no visible nodes at all, keep the node row without its badge rather than an empty graph.
+	if (countVisible(keep) === 0) {
+		keep = baseKeep;
+	}
+	const keptBody = body.slice(0, keep);
+	const hiddenNodes = Math.max(0, totalNodes - countVisible(keep));
 
 	return {
 		output: [
@@ -1793,19 +1827,47 @@ export function renderGraphWithLines(model: GraphViewModel, width: number, theme
 	const cycleHeaderLines: BodyLine[] = layout.cycleEdges.map(({ source, destination }) => ({
 		text: truncateVisible(`cycle edge: ${source}→${destination}`, safeWidth), nodeIds: [],
 	}));
-	const fitsWithoutSeveringBottom = (candidate: BodyLine[]): boolean => {
+
+	const denseWithVerdict = renderHorizontalDense(layout, safeWidth, isLive, useColors, theme, true);
+	if (denseWithVerdict !== "unsupported") {
+		let denseBody = denseWithVerdict;
+		if (!denseBody && hasLoopVerdict) {
+			const denseNoVerdict = renderHorizontalDense(layout, safeWidth, isLive, useColors, theme, false);
+			if (denseNoVerdict !== "unsupported") denseBody = denseNoVerdict;
+		}
+		const body = denseBody ?? renderVertical(layout, safeWidth, isLive, useColors, theme);
+		body.unshift(...cycleHeaderLines);
+		return applyHeightCapDetailed(header, body, footer, model.nodes.length, maxHeight, safeWidth);
+	}
+
+	let cachedVertical: BodyLine[] | null = null;
+	let cachedVerticalHidden: number | null = null;
+	const getVertical = () => {
+		if (!cachedVertical) cachedVertical = renderVertical(layout, safeWidth, isLive, useColors, theme);
+		return cachedVertical;
+	};
+	const getVerticalHidden = () => {
+		if (cachedVerticalHidden === null) {
+			cachedVerticalHidden = applyHeightCapDetailed(header, [...cycleHeaderLines, ...getVertical()], footer, model.nodes.length, maxHeight, safeWidth).hiddenNodes;
+		}
+		return cachedVerticalHidden;
+	};
+
+	const isAcceptableExtended = (candidate: BodyLine[]): boolean => {
 		const totalLines = cycleHeaderLines.length + candidate.length;
 		if (totalLines <= bodyBudget || bodyBudget === 0) return true;
-		const res = applyHeightCapDetailed(header, [...cycleHeaderLines, ...candidate], footer, model.nodes.length, maxHeight, safeWidth);
-		return res.hiddenNodes > 0;
+		const hRes = applyHeightCapDetailed(header, [...cycleHeaderLines, ...candidate], footer, model.nodes.length, maxHeight, safeWidth);
+		if (hRes.hiddenNodes === 0) return false; // Bottom wires severed with no +N more
+		return hRes.hiddenNodes <= getVerticalHidden();
 	};
-	const hWithVerdict = renderHorizontal(layout, safeWidth, isLive, useColors, theme, true);
-	let body = hWithVerdict && fitsWithoutSeveringBottom(hWithVerdict) ? hWithVerdict : null;
-	if (!body && hasLoopVerdict) {
-		const hNoVerdict = renderHorizontal(layout, safeWidth, isLive, useColors, theme, false);
-		if (hNoVerdict && fitsWithoutSeveringBottom(hNoVerdict)) body = hNoVerdict;
+
+	const extWithVerdict = renderHorizontalExtended(layout, safeWidth, isLive, useColors, theme, true);
+	let body: BodyLine[] | null = extWithVerdict && isAcceptableExtended(extWithVerdict) ? extWithVerdict : null;
+	if (!body && extWithVerdict === null && hasLoopVerdict) {
+		const extNoVerdict = renderHorizontalExtended(layout, safeWidth, isLive, useColors, theme, false);
+		if (extNoVerdict && isAcceptableExtended(extNoVerdict)) body = extNoVerdict;
 	}
-	if (!body) body = renderVertical(layout, safeWidth, isLive, useColors, theme);
+	if (!body) body = getVertical();
 	body.unshift(...cycleHeaderLines);
 	return applyHeightCapDetailed(header, body, footer, model.nodes.length, maxHeight, safeWidth);
 }

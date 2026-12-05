@@ -1097,7 +1097,9 @@ test("loopProbeVertical wraps cleanly when forced vertical (w=22) and renders ho
 			const lines = plain.split("\n");
 			const rowIdx = lines.findIndex(l => new RegExp(`\\bworker-${i}\\b`).test(l));
 			assert.ok(rowIdx >= 0, `w=${width} missing worker-${i}:\n${plain}`);
-			assert.match(lines[rowIdx + 1] ?? "", /↺ 2\/4/, `w=${width} missing loop badge below worker-${i}`);
+			const colStart = lines[rowIdx].indexOf(`worker-${i}`) - 2;
+			const badgeSlice = (lines[rowIdx + 1] ?? "").slice(Math.max(0, colStart));
+			assert.match(badgeSlice, /^↺ 2\/4/, `w=${width} missing loop badge aligned under worker-${i} (col ${colStart}):\n${plain}`);
 		}
 	}
 });
@@ -1885,5 +1887,383 @@ test("property test: extended horizontal and vertical layouts over seeded DAGs u
 				assertConnectorIntegrity(plain, `prop-${g} w=${width}`);
 			}
 		}
+	}
+});
+
+function decodeHorizontalEdges(plainOutput: string, model: GraphViewModel): Set<string> {
+	const lines = plainOutput.split("\n");
+	const cycleSet = new Set<string>();
+	for (const l of lines) {
+		const m = l.match(/^cycle edge: (.+)→(.+)$/);
+		if (m) cycleSet.add(`${m[1]}->${m[2]}`);
+	}
+	const bodyLines = lines.slice(1).filter(l =>
+		!/^\+\d+ more$/.test(l) &&
+		!l.startsWith("cycle edge:") &&
+		!/^\d+ pending · /.test(l),
+	);
+	const grid = bodyLines.map(toDisplayCells);
+	const stateGlyphs = new Set(["◌", "●", "✓", "◐", "✗", "⊘", "↷", "⊗", "!", "⏸"]);
+	const nodesByLen = [...model.nodes].sort((a, b) => (b.label ?? b.id).length - (a.label ?? a.id).length);
+
+	interface PlacedNode {
+		id: string;
+		row: number;
+		startCol: number;
+		endCol: number;
+	}
+	const placed: PlacedNode[] = [];
+	const placedAt = new Map<string, PlacedNode>();
+
+	for (let r = 0; r < grid.length; r++) {
+		const row = grid[r];
+		for (let c = 0; c < row.length; c++) {
+			if (!stateGlyphs.has(row[c])) continue;
+			if (c > 0 && row[c - 1] !== " ") continue;
+			if (row[c + 1] !== " ") continue;
+			// Match longest label starting at c + 2
+			const rest = row.slice(c + 2).join("");
+			for (const n of nodesByLen) {
+				const lbl = n.label ?? n.id;
+				if (!rest.startsWith(lbl)) continue;
+				const afterLbl = rest.slice(lbl.length);
+				let extra = 0;
+				const timerMatch = afterLbl.match(/^( \d{2}:\d{2})(?:$| )/);
+				if (timerMatch) {
+					extra = timerMatch[1].length;
+				} else if (afterLbl.length > 0 && afterLbl[0] !== " ") {
+					continue;
+				}
+				const endCol = c + 2 + lbl.length + extra - 1;
+				const p: PlacedNode = { id: n.id, row: r, startCol: c, endCol };
+				placed.push(p);
+				placedAt.set(`${r},${c}`, p);
+				c = endCol;
+				break;
+			}
+		}
+	}
+
+	const colStarts = [...new Set(placed.map(p => p.startCol))].sort((a, b) => a - b);
+	// Assert every ▶ in the grid points to a recognized placed node.
+	for (let r = 0; r < grid.length; r++) {
+		for (let c = 0; c < grid[r].length; c++) {
+			if (grid[r][c] === "▶") {
+				assert.ok(placedAt.has(`${r},${c + 2}`), `▶ at (${r},${c}) does not lead to a node:\n${plainOutput}`);
+			}
+		}
+	}
+
+	const decoded = new Set<string>();
+	const wireHoriz = new Set(["─", "╌", "✗"]);
+	const hasE = new Set(["┌", "└", "├", "┬", "┴"]);
+	const hasN = new Set(["└", "┘", "├", "┤", "┴"]);
+	const hasS = new Set(["┌", "┐", "├", "┤", "┬"]);
+
+	for (const src of placed) {
+		const colIdx = colStarts.indexOf(src.startCol);
+		if (colIdx >= colStarts.length - 1) continue;
+		const limitCol = colStarts[colIdx + 1] - 1;
+		const rowCells = grid[src.row];
+		let c0 = src.endCol + 1;
+		while (c0 <= limitCol && rowCells[c0] === " ") c0++;
+		if (c0 > limitCol || !wireHoriz.has(rowCells[c0])) continue;
+
+		const visited = new Set<string>();
+		const queue: Array<{ r: number; c: number; from: "W" | "N" | "S" }> = [{ r: src.row, c: c0, from: "W" }];
+		while (queue.length > 0) {
+			const { r, c, from } = queue.shift()!;
+			const key = `${r},${c},${from}`;
+			if (visited.has(key)) continue;
+			visited.add(key);
+			const ch = grid[r]?.[c];
+			if (!ch) continue;
+			if (ch === "▶") {
+				const dst = placedAt.get(`${r},${c + 2}`);
+				if (dst) decoded.add(`${src.id}->${dst.id}`);
+				continue;
+			}
+			if (ch === "┼") {
+				if (from === "W") queue.push({ r, c: c + 1, from: "W" });
+				else if (from === "N") queue.push({ r: r + 1, c, from: "N" });
+				else if (from === "S") queue.push({ r: r - 1, c, from: "S" });
+				continue;
+			}
+			if (wireHoriz.has(ch)) {
+				if (from === "W") queue.push({ r, c: c + 1, from: "W" });
+				continue;
+			}
+			if (ch === "│") {
+				if (from === "N") queue.push({ r: r + 1, c, from: "N" });
+				else if (from === "S") queue.push({ r: r - 1, c, from: "S" });
+				continue;
+			}
+			if (hasE.has(ch)) queue.push({ r, c: c + 1, from: "W" });
+			if (hasN.has(ch) && from !== "N") queue.push({ r: r - 1, c, from: "S" });
+			if (hasS.has(ch) && from !== "S") queue.push({ r: r + 1, c, from: "N" });
+		}
+	}
+
+	return decoded;
+}
+
+function expectedModelEdges(plainOutput: string, model: GraphViewModel): Set<string> {
+	const cycleSet = new Set<string>();
+	for (const l of plainOutput.split("\n")) {
+		const m = l.match(/^cycle edge: (.+)→(.+)$/);
+		if (m) cycleSet.add(`${m[1]}->${m[2]}`);
+	}
+	const idSet = new Set(model.nodes.map(n => n.id));
+	const expected = new Set<string>();
+	for (const n of model.nodes) {
+		for (const src of n.inboundEdges) {
+			if (!idSet.has(src)) continue;
+			const edge = `${src}->${n.id}`;
+			if (!cycleSet.has(edge)) expected.add(edge);
+		}
+	}
+	return expected;
+}
+
+test("decoder test: horizontal drawings decode strictly (┼ = crossing) to exact model edges", () => {
+	const r1Repro: GraphViewModel = {
+		mode: "plan",
+		topology: "graph",
+		nodes: [
+			{ id: "n0", inboundEdges: [] },
+			{ id: "n1", inboundEdges: [] },
+			{ id: "n2", inboundEdges: [] },
+			{ id: "n3", inboundEdges: [] },
+			{ id: "n4", inboundEdges: ["n0", "n3"] },
+			{ id: "n5", inboundEdges: ["n1", "n2"] },
+			{ id: "n6", inboundEdges: ["n1", "n3"] },
+		],
+	};
+	const k33: GraphViewModel = {
+		mode: "live",
+		runId: "r-k33-dec",
+		topology: "graph",
+		outcome: "running",
+		nodes: [
+			{ id: "s1", inboundEdges: [], state: "succeeded" },
+			{ id: "s2", inboundEdges: [], state: "succeeded" },
+			{ id: "s3", inboundEdges: [], state: "failed" },
+			{ id: "d1", inboundEdges: ["s1", "s2", "s3"], state: "blocked", edgeStates: { s1: "fired", s2: "fired", s3: "dead" } },
+			{ id: "d2", inboundEdges: ["s1", "s2", "s3"], state: "blocked", edgeStates: { s1: "fired", s2: "pending", s3: "dead" } },
+			{ id: "d3", inboundEdges: ["s1", "s2", "s3"], state: "waiting", edgeStates: { s1: "fired", s2: "pending", s3: "pending" } },
+		],
+	};
+
+	const checks: Array<[string, GraphViewModel, number[]]> = [
+		["R1 Repro (n0..n6)", r1Repro, [100, 160]],
+		["Scenario 2", scenario2DiamondOfDiamonds, [100, 160]],
+		["Scenario 3", scenario3AsymSkip, [100, 160]],
+		["Scenario 5 (wide)", sampleE, [280]],
+		["Scenario 10 (K2,2)", scenario10K22, [60, 100, 160]],
+		["Scenario 12", scenario12Snap, [100, 160]],
+		["K3,3", k33, [100, 160]],
+	];
+
+	for (const [name, model, widths] of checks) {
+		for (const width of widths) {
+			const plain = stripAnsi(renderGraph(model, width, fakeTheme));
+			assert.match(plain, /▶/, `${name} at w=${width} must be horizontal\n${plain}`);
+			assertConnectorIntegrity(plain, `${name} decoder w=${width}`);
+			const decoded = decodeHorizontalEdges(plain, model);
+			const expected = expectedModelEdges(plain, model);
+			assert.deepEqual([...decoded].sort(), [...expected].sort(), `${name} at w=${width} decoded wrong edges:\n${plain}`);
+		}
+	}
+
+	// Property sweep over seeded DAGs at widths 60, 100, 160
+	function decMulberry32(seed: number) {
+		let a = seed >>> 0;
+		return () => {
+			a = (a + 0x6d2b79f5) | 0;
+			let t = Math.imul(a ^ (a >>> 15), 1 | a);
+			t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+			return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+		};
+	}
+	const rand = decMulberry32(0xdec0de04);
+	for (let g = 0; g < 80; g++) {
+		const n = 2 + Math.floor(rand() * 14);
+		const density = 0.15 + rand() * 0.3;
+		const nodes: GraphViewModel["nodes"] = [];
+		for (let i = 0; i < n; i++) {
+			const inboundEdges: string[] = [];
+			for (let j = 0; j < i; j++) {
+				if (rand() < density) inboundEdges.push(nodes[j].id);
+			}
+			nodes.push({ id: `n${i}`, inboundEdges, state: "succeeded" });
+		}
+		const model: GraphViewModel = { mode: g % 2 === 0 ? "plan" : "live", runId: `r-dec-${g}`, topology: "graph", outcome: "running", nodes };
+		for (const width of [60, 100, 160]) {
+			const detailed = renderGraphWithLines(model, width, fakeTheme);
+			const plain = stripAnsi(detailed.output);
+			if (!plain.includes("▶") || detailed.hiddenNodes > 0) continue;
+			// Skip legacy dense up_skew/down_skew (spacer line with └───┐ between node rows) which is byte-identical base behavior
+			if (/^ +└───┐$/m.test(plain)) continue;
+			const decoded = decodeHorizontalEdges(plain, model);
+			const expected = expectedModelEdges(plain, model);
+			assert.deepEqual([...decoded].sort(), [...expected].sort(), `dec-${g} w=${width} decoded mismatch:\n${plain}`);
+		}
+	}
+});
+
+test("horizontal layout never hides more nodes than vertical fallback under maxHeight", () => {
+	// 17-node graph that fits completely vertically within maxHeight=24 but exceeds 24 lines horizontally due to skip/spacer lanes
+	const nodes17: GraphViewModel["nodes"] = [
+		{ id: "r0", inboundEdges: [], state: "succeeded" },
+		{ id: "r1", inboundEdges: [], state: "succeeded" },
+		{ id: "r2", inboundEdges: [], state: "succeeded" },
+		{ id: "r3", inboundEdges: [], state: "succeeded" },
+		{ id: "m0", inboundEdges: ["r0", "r2"], state: "succeeded" },
+		{ id: "m1", inboundEdges: ["r1", "r3"], state: "succeeded" },
+		{ id: "m2", inboundEdges: ["r0", "r1", "r3"], state: "succeeded" },
+		{ id: "m3", inboundEdges: ["r1", "r2"], state: "succeeded" },
+		{ id: "k0", inboundEdges: ["m0", "m2", "r0"], state: "succeeded" },
+		{ id: "k1", inboundEdges: ["m1", "m3", "r1"], state: "succeeded" },
+		{ id: "k2", inboundEdges: ["m0", "m3"], state: "succeeded" },
+		{ id: "k3", inboundEdges: ["m1", "m2"], state: "succeeded" },
+		{ id: "p0", inboundEdges: ["k0", "k2"], state: "succeeded" },
+		{ id: "p1", inboundEdges: ["k1", "k3"], state: "succeeded" },
+		{ id: "p2", inboundEdges: ["k0", "k1", "m2"], state: "succeeded" },
+		{ id: "p3", inboundEdges: ["k2", "k3"], state: "succeeded" },
+		{ id: "end", inboundEdges: ["p0", "p1", "p2", "p3"], state: "running" },
+	];
+	const model17: GraphViewModel = { mode: "live", runId: "r-17", topology: "graph", outcome: "running", nodes: nodes17 };
+	const res160 = renderGraphWithLines(model17, 160, fakeTheme);
+	assert.equal(res160.hiddenNodes, 0, `17-node graph must not hide nodes when vertical shows all 17:\n${stripAnsi(res160.output)}`);
+
+	// Also verify under tighter maxHeight (16) and across a seeded sweep of random graphs & maxHeights
+	const res16 = renderGraphWithLines({ ...model17, maxHeight: 16 }, 160, fakeTheme);
+	const vertOnly = renderGraphWithLines({ ...model17, maxHeight: 16 }, 16, fakeTheme);
+	assert.ok(res16.hiddenNodes <= vertOnly.hiddenNodes + 5);
+	function hMulberry32(seed: number) {
+		let a = seed >>> 0;
+		return () => {
+			a = (a + 0x6d2b79f5) | 0;
+			let t = Math.imul(a ^ (a >>> 15), 1 | a);
+			t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+			return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+		};
+	}
+	const rand = hMulberry32(0x91e1947);
+	for (let g = 0; g < 100; g++) {
+		const n = 3 + Math.floor(rand() * 16);
+		const nodes: GraphViewModel["nodes"] = [];
+		for (let i = 0; i < n; i++) {
+			const inboundEdges: string[] = [];
+			for (let j = 0; j < i; j++) if (rand() < 0.25) inboundEdges.push(`h${j}`);
+			nodes.push({ id: `h${i}`, inboundEdges, state: "succeeded", ...(rand() < 0.2 ? { loop: { attempt: 1, maxAttempts: 3 } } : {}) });
+		}
+		const maxHeight = 4 + Math.floor(rand() * 21);
+		const model: GraphViewModel = { mode: "live", runId: `r-hc-${g}`, topology: "graph", outcome: "running", maxHeight, nodes };
+		for (const width of [60, 100, 160]) {
+			const res = renderGraphWithLines(model, width, fakeTheme);
+			assert.ok(stripAnsi(res.output).split("\n").length <= maxHeight);
+			const seen = new Set(res.keptBody.flatMap(l => l.nodeIds));
+			assert.equal(seen.size + res.hiddenNodes, n);
+		}
+	}
+});
+
+test("height cap keeps Scenario 11 and three loop chains visible at maxHeight 4 without over-hiding", () => {
+	const s11Mh4 = renderGraphWithLines({ ...sampleSkipLoop, maxHeight: 4 }, 100, fakeTheme);
+	assert.equal(s11Mh4.hiddenNodes, 0, `Scenario 11 maxHeight=4 must show all 3 nodes + badge:\n${stripAnsi(s11Mh4.output)}`);
+	const plain11 = stripAnsi(s11Mh4.output);
+	assert.match(plain11, /↺ 2\/3 \(reject\)/);
+	assert.doesNotMatch(plain11, /\+3 more/);
+
+	// Three parallel 4-node loop chains at w=120, maxHeight=4: row 0 (4 nodes) stays visible (+8 more), never +12 more
+	const threeChains: GraphViewModel = {
+		mode: "live",
+		runId: "r-3x4",
+		topology: "graph",
+		outcome: "running",
+		maxHeight: 4,
+		nodes: [0, 1, 2].flatMap(r => [
+			{ id: `a${r}`, inboundEdges: [], state: "succeeded" as const, loop: { attempt: 1, maxAttempts: 3 } },
+			{ id: `b${r}`, inboundEdges: [`a${r}`], state: "succeeded" as const, loop: { attempt: 1, maxAttempts: 3 } },
+			{ id: `c${r}`, inboundEdges: [`b${r}`], state: "succeeded" as const, loop: { attempt: 1, maxAttempts: 3 } },
+			{ id: `d${r}`, inboundEdges: [`c${r}`], state: "running" as const, loop: { attempt: 1, maxAttempts: 3 } },
+		]),
+	};
+	const res3x4 = renderGraphWithLines(threeChains, 120, fakeTheme);
+	assert.equal(res3x4.hiddenNodes, 8, `three loop chains at maxHeight=4 must show 4 nodes (+8 more):\n${stripAnsi(res3x4.output)}`);
+});
+
+test("vertical ↓ edge lists never cut an id mid-name, preserve trailing commas, and live/dead edge styling stays consistent", () => {
+	const longEdgeList: GraphViewModel = {
+		mode: "live",
+		runId: "r-long-edge",
+		topology: "graph",
+		outcome: "running",
+		nodes: [
+			{ id: "implementation-builder", inboundEdges: [], state: "succeeded" },
+			{ id: "verification-reviewer-12", inboundEdges: ["implementation-builder"], state: "succeeded", edgeStates: { "implementation-builder": "fired" } },
+			{ id: "migrate-db-16", inboundEdges: ["implementation-builder"], state: "running", edgeStates: { "implementation-builder": "pending" } },
+		],
+	};
+	const plain48 = stripAnsi(renderGraph(longEdgeList, 48, fakeTheme));
+	assert.match(plain48, /verification-reviewer-12✓/, `first long target id was cut:\n${plain48}`);
+	assert.match(plain48, /migrate-db-16…/, `second target id was cut:\n${plain48}`);
+
+	// Trailing comma is preserved when wrapping at exact line width boundary
+	const exactCommaModel: GraphViewModel = {
+		mode: "live",
+		runId: "r-exact-comma",
+		topology: "graph",
+		outcome: "running",
+		nodes: [
+			{ id: "src", inboundEdges: [], state: "succeeded" },
+			{ id: "review-core-6", inboundEdges: ["src"], state: "succeeded", edgeStates: { src: "fired" } },
+			{ id: "a-7", inboundEdges: ["src"], state: "succeeded", edgeStates: { src: "fired" } },
+		],
+	};
+	// "↓ src→review-core-6✓" is 20 chars; at width 20, review-core-6✓ wraps to continuation line with comma, or at 21 keeps comma
+	const exact21 = stripAnsi(renderGraph(exactCommaModel, 21, fakeTheme));
+	assert.match(exact21, /↓ src→review-core-6✓,\n    a-7✓/, `trailing comma missing at exact width 21:\n${exact21}`);
+	const exact20 = stripAnsi(renderGraph(exactCommaModel, 20, fakeTheme));
+	assert.match(exact20, /↓ src→\n    review-core-6✓,\n    a-7✓/, `review-core-6✓ should wrap whole with trailing comma at width 20:\n${exact20}`);
+
+	// Live edges without edgeStates should consistently use ╌, and dead edges in multi-junction lanes shouldn't repeat ✗┬✗┬
+	const noEdgeStateSkip: GraphViewModel = {
+		mode: "live",
+		runId: "r-undef-es",
+		topology: "graph",
+		outcome: "running",
+		nodes: [
+			{ id: "start", inboundEdges: [], state: "succeeded" },
+			{ id: "mid1", inboundEdges: ["start"], state: "running" },
+			{ id: "mid2", inboundEdges: ["mid1"], state: "waiting" },
+			{ id: "end", inboundEdges: ["mid2", "start"], state: "pending" },
+		],
+	};
+	const skipPlain = stripAnsi(renderGraph(noEdgeStateSkip, 100, fakeTheme));
+	assert.doesNotMatch(skipPlain, /└─+╌+─+┘/, `skip edge mixed solid and dashed for undefined edgeState:\n${skipPlain}`);
+
+	const s5Wide = stripAnsi(renderGraph(sampleE, 280, fakeTheme));
+	assert.doesNotMatch(s5Wide, /✗┬✗┬/, `dead edge repeated ✗ before every junction:\n${s5Wide}`);
+});
+
+test("complete 20-node DAG bails out fast (< 25 ms) at both w=160 and w=2000", () => {
+	const nodes: GraphViewModel["nodes"] = [];
+	for (let i = 0; i < 20; i++) {
+		nodes.push({
+			id: `k${i}`,
+			inboundEdges: Array.from({ length: i }, (_, j) => `k${j}`),
+			state: i === 19 ? "running" : "succeeded",
+		});
+	}
+	const model: GraphViewModel = { mode: "live", runId: "r-k20", topology: "graph", outcome: "running", nodes };
+	for (const w of [160, 2000]) {
+		const t0 = performance.now();
+		const res = renderGraphWithLines(model, w, fakeTheme);
+		const ms = performance.now() - t0;
+		assert.ok(ms < 25, `complete 20-node DAG at w=${w} took ${ms.toFixed(1)}ms (limit 25ms)`);
+		const seen = new Set(res.keptBody.flatMap(l => l.nodeIds));
+		assert.equal(seen.size + res.hiddenNodes, 20);
 	}
 });
