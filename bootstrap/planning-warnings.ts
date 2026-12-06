@@ -158,3 +158,20 @@ export function sharedCheckoutPlanningWarnings(
 		...verificationWarnings(nodes, reachable),
 	];
 }
+
+function isReadOnlyWriteToolRisk(entry: { node: PlanningWarningNode & { kind?: string }; def: { tools: string } }): boolean {
+	if (entry.node.kind === "command" || canWrite(entry.node)) return false;
+	const tools = entry.def.tools.split(",").map(tool => tool.trim()).filter(Boolean);
+	return tools.length === 0 || tools.includes("edit") || tools.includes("write");
+}
+
+/** Informational warning for documented read-only Agent Nodes whose Persona omits `tools:` or lists `edit`/`write`. */
+export function readOnlyWriteToolWarnings(
+	entries: ReadonlyArray<{ node: PlanningWarningNode & { kind?: string }; def: { tools: string } }>,
+): string[] {
+	const flagged = entries.filter(isReadOnlyWriteToolRisk).map(({ node }) => node.node_id);
+	if (!flagged.length) return [];
+	return [
+		`Read-only write-tool warning: read-only nodes ${flagged.join(", ")} resolve to Personas that omit tools: or list edit/write, so they keep write tools and editing prompt rules. Restrict the Persona's tools: (for example read-only tools plus bash) if that is unintended.`,
+	];
+}

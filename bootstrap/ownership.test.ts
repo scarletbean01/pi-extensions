@@ -1087,3 +1087,61 @@ test("invalid fail-fast evidence denies admission and recovery and retains atten
 
 	}
 });
+
+test("dry-run warns when read-only agent nodes can edit or write, never blocking launch", async t => {
+	const f = serviceFixture(t);
+	const persona = (name: string, tools?: string) => writeFileSync(join(f.cwd, ".pi", "agents", `${name}.md`), `---\nname: ${name}\nmodel: provider/model\n${tools === undefined ? "" : `tools: ${tools}\n`}---\nPersona ${name}\n`);
+	persona("inherits");
+	persona("empty-tools", "");
+	persona("editor", "read,edit");
+	persona("creator", "read,write");
+	persona("scout", "read,grep,bash");
+	const request: GenerateRequest = {
+		topology: "graph", task: "Tool hygiene", project_cwd: f.cwd,
+		agents: [
+			{ node_id: "omitted", persona: "inherits", read_paths: ["src"], sub_task: "Look" },
+			{ node_id: "empty-tools", persona: "empty-tools", read_paths: ["src"], write_paths: [], sub_task: "Look" },
+			{ node_id: "explicit-edit", persona: "editor", read_paths: ["src"], sub_task: "Look" },
+			{ node_id: "explicit-write", persona: "creator", read_paths: ["src"], write_paths: [], sub_task: "Look" },
+			{ node_id: "bash-only", persona: "scout", read_paths: ["src"], sub_task: "Look" },
+			{ node_id: "writer-node", persona: "inherits", read_paths: ["src"], write_paths: ["out"], sub_task: "Write" },
+			{ node_id: "no-reads", persona: "inherits", sub_task: "Anything" },
+			{ node_id: "empty-reads", persona: "inherits", read_paths: [], sub_task: "Anything" },
+			{ node_id: "cmd", kind: "command", read_paths: ["src"], command: process.execPath, args: ["-e", "process.exit(0)"], sub_task: "Run" },
+		],
+	};
+	const plan = f.service.plan(request);
+	const warnings = plan.warnings?.filter(value => /read-only write-tool warning/i.test(value)) ?? [];
+	assert.equal(warnings.length, 1, "one aggregate warning");
+	for (const expected of ["omitted", "empty-tools", "explicit-edit", "explicit-write"]) {
+		assert.match(warnings[0], new RegExp(`\\b${expected}\\b`));
+	}
+	for (const unwarned of ["bash-only", "writer-node", "no-reads", "empty-reads", "cmd"]) {
+		assert.doesNotMatch(warnings[0], new RegExp(`\\b${unwarned}\\b`));
+	}
+	assert.match(formatPlan(plan), /warning: Read-only write-tool warning:/);
+
+	const staged = f.service.stagePlan(request);
+	assert.deepEqual(staged.plan.warnings, plan.warnings);
+	assert.equal(f.calls.length, 0, "dry-run warnings never launch tabs");
+
+	const cleanPlan = f.service.plan({
+		topology: "graph", task: "Clean read-only tools", project_cwd: f.cwd,
+		agents: [
+			{ node_id: "bash-only", persona: "scout", read_paths: ["src"], sub_task: "Look" },
+			{ node_id: "writer-node", persona: "inherits", read_paths: ["src"], write_paths: ["out"], sub_task: "Write" },
+			{ node_id: "no-reads", persona: "inherits", sub_task: "Anything" },
+			{ node_id: "cmd", kind: "command", read_paths: ["src"], command: process.execPath, args: ["-e", "process.exit(0)"], sub_task: "Run" },
+		],
+	});
+	assert.equal(cleanPlan.warnings?.some(value => /read-only write-tool warning/i.test(value)) ?? false, false);
+	assert.doesNotMatch(formatPlan(cleanPlan), /read-only write-tool warning/i);
+
+	const stagedRun = await f.service.generateFromPlanId(staged.plan_id, "launch-staged-despite-warnings");
+	assert.equal(stagedRun.status, "applied");
+	assert.equal(stagedRun.pane_manifest.length, request.agents.length, "staged launch proceeds despite warnings");
+
+	const directRun = await f.service.generate(request);
+	assert.equal(directRun.status, "applied");
+	assert.equal(directRun.pane_manifest.length, request.agents.length, "direct launch proceeds despite warnings");
+});

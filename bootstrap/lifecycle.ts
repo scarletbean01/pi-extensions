@@ -12,7 +12,7 @@ import { effectiveAllowedSkills, isProjectTrustedInStore, isThinkingLevel, model
 import { checkConstraintsFit, mergeBriefConstraints, readProjectConstraints, type LearnedConstraintsSnapshot, type LearnedConstraintsSummary } from "./constraints.ts";
 import { validateInterventionPolicy, type InterventionPolicy } from "./intervention.ts";
 import { assessRiskLane, closedLanePlanningWarnings, laneAfterPath, laneBeforePath, validateLaneConfig, type LaneConfig, type RiskLaneAssessment } from "./lanes.ts";
-import { sharedCheckoutPlanningWarnings } from "./planning-warnings.ts";
+import { readOnlyWriteToolWarnings, sharedCheckoutPlanningWarnings } from "./planning-warnings.ts";
 import { planDecisions, validateGraphLimits, type DecisionPlan, type PlannedDecision, type RequestedDecision } from "./decisions.ts";
 import { aggregateRun, decideAdmission, DEPENDENCY_POLICIES, deriveEdgeState, effectiveDependencyPolicy, executionFromResult, JOIN_POLICIES, NOT_EXECUTED_STATES, type CauseRef, type DependencyPolicy, type EdgeState, type EvidenceStatus, type ExecutionState, type JoinPolicy, type RunOutcome } from "./outcomes.ts";
 import { requiredChecksOf, verifyEvidence } from "./evidence.ts";
@@ -1490,6 +1490,7 @@ export class BootstrapService {
 		const warnings = [
 			...closedLanePlanningWarnings(nodes, decisionPlan?.decisions, lanes, { factoryManaged: false }),
 			...sharedCheckoutPlanningWarnings(nodes, decisionPlan?.decisions, lanes, ownershipSchedule.conflicts),
+			...readOnlyWriteToolWarnings(mapped),
 		];
 		const effectiveConstraints = mergeBriefConstraints(constraints, learnedConstraints);
 		return {
