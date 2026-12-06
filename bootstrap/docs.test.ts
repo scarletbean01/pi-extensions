@@ -173,7 +173,7 @@ test("Bootstrap and project docs use dependent, not dependant", () => {
 
 test("prompt-hygiene release notes and factory version docs cover the upgrade", () => {
 	const currentRelease = releaseNotes.split(/^# /m)[1]!;
-	for (const snippet of ["--no-skills", "inherit_skills: true", "context_files: false", "read-only write-tool warning", "schemas", "`partial`", "`failure`", "fresh dry run"]) {
+	for (const snippet of ["--no-skills", "inherit_skills: true", "context_files: false", "read-only write-tool warning", "parameter names, types, optionality, and validation are unchanged", "`partial`", "`failure`", "fresh dry run"]) {
 		assert.ok(currentRelease.includes(snippet), `Current release notes missing: ${snippet}`);
 	}
 	assert.match(factoryVersions, /`skills:`[^\n]*`\{ mode: "declared", names: \[\] \}`/);
