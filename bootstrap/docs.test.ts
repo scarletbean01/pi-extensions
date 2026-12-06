@@ -17,6 +17,9 @@ const { default: registerWorker } = await import("./worker.ts");
 const bootstrapDir = dirname(fileURLToPath(import.meta.url));
 const repoRoot = dirname(bootstrapDir);
 const readme = readFileSync(join(bootstrapDir, "README.md"), "utf8");
+const host = readFileSync(join(bootstrapDir, "HOST.md"), "utf8");
+const migration = readFileSync(join(bootstrapDir, "MIGRATION.md"), "utf8");
+const factoryVersions = readFileSync(join(repoRoot, "docs", "factory-versions.md"), "utf8");
 const releaseNotes = readFileSync(join(bootstrapDir, "RELEASE-NOTES.md"), "utf8");
 const factoryGuide = readFileSync(join(repoRoot, "docs", "factory-guide.md"), "utf8");
 const viewerDocPath = join(repoRoot, "docs", "factory-web-viewer.md");
@@ -140,8 +143,39 @@ test("RELEASE-NOTES cover graphs, review loops, v6 compatibility, known limitati
 	assertNoStaleGraphUnavailability(currentReleaseSection, "RELEASE-NOTES.md");
 });
 
+test("launch docs cover the omitted-skills default, context opt-out, and Attempt status", () => {
+	for (const [name, text] of [["README.md", readme], ["HOST.md", host], ["MIGRATION.md", migration]]) {
+		assert.doesNotMatch(text, /(?:default|(?:missing|omitted|no) [^.\n]*(?:`skills:`|field))[^.\n]*(?:keeps?|loads?|advertises?|told about|\|) (?:every|all) (?:discovered )?skills?\b/i, name);
+	}
+	assert.match(readme, /\| no `skills:` line \| no skills by default/);
+	assert.match(host, /`--no-skills`[^\n]*`skills:`[^\n]*omitted[^\n]*`inherit_skills: true`/);
+	for (const [name, text] of [["README.md", readme], ["HOST.md", host]]) {
+		assert.match(text, /`--allowed-skills none`/, name);
+		assert.match(text, /`context_files: false`/, name);
+		assert.match(text, /`--no-context-files`/, name);
+	}
+	assert.match(readme, /`isolation\.inheritSkills: true`/);
+	assert.match(readme, /`isolation\.contextFiles: false`/);
+	assert.match(readme, /read-only write-tool warning/i);
+	assert.match(readme, /\*\*Attempt status\*\*/);
+	assert.match(readme, /`success`: all required assignment criteria are met/);
+	assert.match(readme, /`partial`: usable work[^\n]*non-mandatory[^\n]*dependent requiring success/);
+	assert.match(readme, /`failure`: no usable result[^\n]*mandatory criterion failed/);
+	assert.match(readme, /Unexpected Agent termination is recorded externally/);
+	assert.doesNotMatch(readme, /\bdependants?\b|`partial` means gaps remain/i);
+});
+
+test("prompt-hygiene release notes and factory version docs cover the upgrade", () => {
+	const currentRelease = releaseNotes.split(/^# /m)[1]!;
+	for (const snippet of ["--no-skills", "inherit_skills: true", "context_files: false", "read-only write-tool warning", "schemas", "`partial`", "`failure`", "fresh dry run"]) {
+		assert.ok(currentRelease.includes(snippet), `Current release notes missing: ${snippet}`);
+	}
+	assert.match(factoryVersions, /`skills:`[^\n]*`\{ mode: "declared", names: \[\] \}`/);
+	assert.match(factoryVersions, /`context_files\.mode`[^\n]*`disabled`[^\n]*`inherit`/);
+	assert.match(factoryVersions, /recorded `skills\.mode` as `inherit`[^\n]*live/);
+});
+
 test("command-node docs describe restart delivery and finalized join input in direct runs", () => {
-	const host = readFileSync(join(bootstrapDir, "HOST.md"), "utf8");
 	for (const [name, text] of [["README.md", readme], ["HOST.md", host]]) {
 		assert.match(text, /release\.json[^\n]*including after a restart[^\n]*release-time scan/, name);
 		assert.match(text, /graph join command[^\n]*finalized attempt[^\n]*even on attempt 1/i, name);

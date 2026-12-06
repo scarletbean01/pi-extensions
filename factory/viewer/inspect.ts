@@ -361,7 +361,7 @@ function projectAgentPolicies(agentEntry: Exclude<RetainedAgent, { kind: "comman
 			mode: "inherit" as const,
 			explanation: contextFilesMode === "inherit"
 				? "Loads repository context files at launch."
-				: "Pre-change version: loads repository context files at launch.",
+				: "No context-file policy recorded; loads repository context files at launch.",
 		};
 	return { tools, skills, extensions, mcp, context_files };
 }

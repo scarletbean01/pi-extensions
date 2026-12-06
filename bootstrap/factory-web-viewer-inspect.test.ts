@@ -391,6 +391,10 @@ test("Inspect definition and versions report restore provenance, runtime assumpt
 				assert.equal(legacy.versions[0].created_at.absence, "not applicable");
 				assert.match(legacy.versions[0].created_at.explanation, /legacy schema v1/i);
 				assert.equal(legacy.versions[0].restored_from.absence, "not applicable");
+				assert.deepEqual(legacy.definition.nodes[0].policies.context_files, {
+					mode: "inherit",
+					explanation: "No context-file policy recorded; loads repository context files at launch.",
+				});
 			},
 		);
 	}
@@ -526,6 +530,10 @@ test("Inspect node configuration shows labelled fields for agent, command, join,
 			assert.equal(build.policies.skills.names.absence, "not applicable");
 			assert.equal(build.policies.extensions.mode, "isolated");
 			assert.equal(build.policies.mcp.mode, "disabled");
+			assert.deepEqual(build.policies.context_files, {
+				mode: "inherit",
+				explanation: "Loads repository context files at launch.",
+			});
 			assert.equal(build.policies.extensions.declared.absence, "no records");
 			assert.equal(build.policies.dependency.policy, "require_success");
 			assert.equal(build.policies.intervention.absence, "not applicable");
