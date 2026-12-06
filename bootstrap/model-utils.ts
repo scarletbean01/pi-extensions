@@ -12,6 +12,8 @@ export interface ResolvedModel {
 export interface IsolationPolicy {
 	inheritExtensions: boolean;
 	inheritMcp: boolean;
+	/** Whether omitted `skills:` keeps every discovered ambient skill (`--no-skills` omitted). Defaults to `false`. */
+	inheritSkills: boolean;
 }
 
 const THINKING_LEVELS = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
@@ -91,7 +93,7 @@ export function validateIsolationConfig(path: string, isolation: unknown): Parti
 	if (!isRecord(isolation)) throw new Error(`${path}: "isolation" must be an object`);
 	const resolved: Partial<IsolationPolicy> = {};
 	for (const [key, value] of Object.entries(isolation)) {
-		if (key !== "inheritExtensions" && key !== "inheritMcp") {
+		if (key !== "inheritExtensions" && key !== "inheritMcp" && key !== "inheritSkills") {
 			throw new Error(`${path}: "isolation.${key}" is not a recognized key`);
 		}
 		if (value !== undefined) {
@@ -106,25 +108,43 @@ export function validateIsolationConfig(path: string, isolation: unknown): Parti
 
 /**
  * Resolve per-node isolation policy in strict precedence order:
- * persona frontmatter -> project `bootstrap.json` -> global `bootstrap.json` -> built-in defaults (`false`, `false`).
+ * persona frontmatter -> project `bootstrap.json` -> global `bootstrap.json` -> built-in defaults (all `false`).
+ *
+ * An explicit `skills:` field (empty or not) pins the persona's allowed skills: it wins over project/global
+ * `isolation.inheritSkills` (resolving to `false`) but conflicts with persona `inherit_skills: true`, which fails closed.
  */
 export function resolveIsolationPolicy(
-	persona: { file: string; inherit_extensions?: boolean; inherit_mcp?: boolean; frontmatterErrors?: Record<string, string> },
+	persona: { file: string; inherit_extensions?: boolean; inherit_mcp?: boolean; inherit_skills?: boolean; allowedSkills?: string[]; frontmatterErrors?: Record<string, string> },
 	projectIsolation: Partial<IsolationPolicy>,
 	globalIsolation: Partial<IsolationPolicy>,
 ): IsolationPolicy {
 	if (persona.frontmatterErrors?.inherit_extensions) throw new Error(persona.frontmatterErrors.inherit_extensions);
 	if (persona.frontmatterErrors?.inherit_mcp) throw new Error(persona.frontmatterErrors.inherit_mcp);
+	if (persona.frontmatterErrors?.inherit_skills) throw new Error(persona.frontmatterErrors.inherit_skills);
 	if (persona.inherit_extensions !== undefined && typeof persona.inherit_extensions !== "boolean") {
 		throw new Error(`${persona.file} ("inherit_extensions"): expected a boolean`);
 	}
 	if (persona.inherit_mcp !== undefined && typeof persona.inherit_mcp !== "boolean") {
 		throw new Error(`${persona.file} ("inherit_mcp"): expected a boolean`);
 	}
+	if (persona.inherit_skills !== undefined && typeof persona.inherit_skills !== "boolean") {
+		throw new Error(`${persona.file} ("inherit_skills"): expected a boolean`);
+	}
+	if (persona.inherit_skills === true && persona.allowedSkills !== undefined) {
+		throw new Error(`${persona.file} ("skills", "inherit_skills"): an explicit \`skills:\` field cannot be combined with \`inherit_skills: true\`; remove one of them.`);
+	}
 	return {
 		inheritExtensions: persona.inherit_extensions ?? projectIsolation.inheritExtensions ?? globalIsolation.inheritExtensions ?? false,
 		inheritMcp: persona.inherit_mcp ?? projectIsolation.inheritMcp ?? globalIsolation.inheritMcp ?? false,
+		inheritSkills: persona.allowedSkills !== undefined
+			? false
+			: persona.inherit_skills ?? projectIsolation.inheritSkills ?? globalIsolation.inheritSkills ?? false,
 	};
+}
+
+/** The skill allowlist a launched agent receives: its declared list, else none unless skill inheritance resolved to `true` (`undefined` means unrestricted). */
+export function effectiveAllowedSkills(declared: string[] | undefined, isolation: Pick<IsolationPolicy, "inheritSkills">): string[] | undefined {
+	return declared ?? (isolation.inheritSkills ? undefined : []);
 }
 
 /** Read and validate one optional alias file, normalizing alias names to lowercase. */

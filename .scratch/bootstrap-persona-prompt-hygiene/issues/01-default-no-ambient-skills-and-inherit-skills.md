@@ -4,13 +4,13 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Omitting `skills:` on a **Persona** launches Pi with `--no-skills` by default and shows no advertised **Skills** in dry-run preview.
-- [ ] Explicit `skills:` allowlists (non-empty or empty) keep working identically, and an explicit `skills:` field on a **Persona** overrides project/global `isolation.inheritSkills: true` cleanly without error.
-- [ ] `inherit_skills` in **Persona** frontmatter and `isolation.inheritSkills` in project/global Bootstrap configuration follow strict precedence (**Persona** → project → global → `false`) and omit `--no-skills` when resolved to `true`.
-- [ ] Duplicate or non-boolean `inherit_skills` / `isolation.inheritSkills` values fail closed during planning with a clear error naming the source and key.
-- [ ] Combining an explicit `skills:` field (empty or non-empty) with `inherit_skills: true` in the same **Persona** fails closed during planning with a clear error naming the **Persona** file and conflicting keys.
-- [ ] Dry-run previews surface `inherit_skills` alongside `inherit_extensions` and `inherit_mcp`, and newly published factory definitions record `skills` as `declared` (`[]`) when omitted and not inheriting or `inherit` when `inheritSkills` resolves to `true`.
-- [ ] Standalone legacy `chain`/`team` `request_id` fingerprints stay unchanged when isolation stays at defaults and no explicit `skills:` is set, while changing `inherit_skills` differentiates the request fingerprint.
-- [ ] Mocked-Host lifecycle tests and isolated real-Pi fake-provider tests verify that omitting `skills:` sends no `<skills>` / `<available_skills>` block while `inherit_skills: true` includes discovered ambient **Skills** (updating any pre-existing tests that asserted omitted `skills:` inherited ambient skills).
+- [x] Omitting `skills:` on a **Persona** launches Pi with `--no-skills` by default and shows no advertised **Skills** in dry-run preview.
+- [x] Explicit `skills:` allowlists (non-empty or empty) keep working identically, and an explicit `skills:` field on a **Persona** overrides project/global `isolation.inheritSkills: true` cleanly without error.
+- [x] `inherit_skills` in **Persona** frontmatter and `isolation.inheritSkills` in project/global Bootstrap configuration follow strict precedence (**Persona** → project → global → `false`) and omit `--no-skills` when resolved to `true`.
+- [x] Duplicate or non-boolean `inherit_skills` / `isolation.inheritSkills` values fail closed during planning with a clear error naming the source and key.
+- [x] Combining an explicit `skills:` field (empty or non-empty) with `inherit_skills: true` in the same **Persona** fails closed during planning with a clear error naming the **Persona** file and conflicting keys.
+- [x] Dry-run previews surface `inherit_skills` alongside `inherit_extensions` and `inherit_mcp`, and newly published factory definitions record `skills` as `declared` (`[]`) when omitted and not inheriting or `inherit` when `inheritSkills` resolves to `true`.
+- [x] Standalone legacy `chain`/`team` `request_id` fingerprints stay unchanged when isolation stays at defaults and no explicit `skills:` is set, while changing `inherit_skills` differentiates the request fingerprint.
+- [x] Mocked-Host lifecycle tests and isolated real-Pi fake-provider tests verify that omitting `skills:` sends no `<skills>` / `<available_skills>` block while `inherit_skills: true` includes discovered ambient **Skills** (updating any pre-existing tests that asserted omitted `skills:` inherited ambient skills).

@@ -879,7 +879,7 @@ test("inspection preserves resolved settings even after the draft, persona, alia
 	assert.equal(build.model, "test-provider/test-model");
 	assert.equal(build.thinking, "medium");
 	assert.deepEqual(build.tools, { mode: "declared", names: ["read", "bash"] });
-	assert.deepEqual(build.skills, { mode: "inherit" });
+	assert.deepEqual(build.skills, { mode: "declared", names: [] }, "omitted skills: records no ambient skills (ADR 0008)");
 	assert.equal(review.system_prompt, "Preserved review prompt");
 	assert.equal(review.model, "test-provider/review-model");
 	assert.equal(review.thinking, "high");
@@ -1719,6 +1719,7 @@ test("missing or contradictory factory_state evidence fails closed without defau
 
 test("Slice 1 (ticket 04): explicit update increments version under stable ID without affecting management or queue, rejects invalid drafts, and exposes version history & policy inheritance", t => {
 	const { open, draft, cwd, configs } = fixture(t);
+	writeFileSync(join(cwd, ".pi", "agents", "first.md"), "---\nname: first\ntools: read,bash\ninherit_skills: true\n---\nExact persona first\n");
 	writeFileSync(join(cwd, ".pi", "agents", "second.md"), "---\nname: second\nskills:\n---\nSecond prompt\n");
 	const f1 = open()({ action: "publish", name: "quality", draft, sessionModel });
 	assert.equal(f1.current_version, "v1");
@@ -2013,7 +2014,7 @@ test("Slice 3c (ticket 04): binding view reports bound and current versions sepa
 	assert.equal(older.bound_matches_current, false);
 	assert.equal(older.bound_retained, true);
 	assert.deepEqual(older.node_policies?.build.tools, { mode: "declared", names: ["read"] });
-	assert.equal(older.node_policies?.build.skills.mode, "inherit");
+	assert.deepEqual(older.node_policies?.build.skills, { mode: "declared", names: [] });
 	assert.ok(older.runtime_assumptions.not_frozen.includes("live_skill_availability"));
 	assert.equal(open()({ action: "binding", factory_id: fac.factory_id, bound_version: "v2" }).bound_matches_current, true);
 	assert.throws(() => open()({ action: "binding", factory_id: fac.factory_id, bound_version: "vX" }), /version token/);
@@ -2040,7 +2041,7 @@ test("Slice 3c (ticket 04): binding view reports bound and current versions sepa
 	assert.match(noPointer.current_error ?? "", /pointer/i);
 	assert.equal(noPointer.bound_retained, true);
 	assert.equal(noPointer.error, undefined);
-	assert.equal(noPointer.node_policies?.build.skills.mode, "inherit");
+	assert.deepEqual(noPointer.node_policies?.build.skills, { mode: "declared", names: [] });
 	// A bound version that is itself lost stays unretained: nothing else is substituted for it.
 	const noPointerLostBound = open()({ action: "binding", factory_id: fac.factory_id, bound_version: "v1" });
 	assert.equal(noPointerLostBound.bound_retained, false);
@@ -2204,7 +2205,7 @@ test("Slice 6 (ticket 04): inspect shows the inheriting policies of every versio
 	const inspected = open()({ action: "inspect", factory_id: fac.factory_id });
 	assert.deepEqual(Object.keys(inspected.bound_policies ?? {}).sort(), ["v1", "v2"], "only versions the queue is bound to, never the current one");
 	assert.deepEqual(inspected.bound_policies?.v1.build.tools, { mode: "declared", names: ["read"] });
-	assert.equal(inspected.bound_policies?.v1.build.skills.mode, "inherit");
+	assert.deepEqual(inspected.bound_policies?.v1.build.skills, { mode: "declared", names: [] });
 	assert.equal(inspected.bound_policies?.v2.build.tools.mode, "inherit");
 	assert.deepEqual(inspected.bound_policies?.v2.build.skills, { mode: "declared", names: ["pinned"] });
 	assert.deepEqual(inspected.node_policies.build.tools, { mode: "declared", names: ["read", "bash"] });
@@ -2289,6 +2290,33 @@ test("Review 1 P1 (ticket 04): unmanaged update and restore remain explicit huma
 	assert.deepEqual(open()({ action: "inspect", factory_id: fac.factory_id }).versions.map(v => v.version), ["v1", "v2", "v3"]);
 });
 
+test("newly published factory versions record skills as inherit only when skill inheritance resolves true, and launch accordingly", async t => {
+	const { root, draft, cwd, database, service } = fixture(t);
+	const openCoord = () => factoryOperations(database, service, undefined, { coordinationPath: join(root, "coord.sqlite") });
+	writeFileSync(join(cwd, ".pi", "agents", "second.md"), "---\nname: second\nskills: pinned\n---\nSecond.\n");
+	writeFileSync(join(cwd, ".pi", "bootstrap.json"), JSON.stringify({ isolation: { inheritSkills: true } }));
+	const multiDraft: GenerateRequest = {
+		...draft,
+		agents: [
+			{ persona: "first", node_id: "build", sub_task: "Build" },
+			{ persona: "second", node_id: "review", depends_on: ["build"], sub_task: "Review" },
+		],
+	};
+	const fac = openCoord()({ action: "publish", name: "inherit-skills-fac", draft: multiDraft, sessionModel });
+	const { definition } = openCoord()({ action: "inspect", factory_id: fac.factory_id });
+	assert.deepEqual(definition.agents[0].skills, { mode: "inherit" });
+	assert.deepEqual(definition.agents[1].skills, { mode: "declared", names: ["pinned"] }, "an explicit skills field beats configured inheritance");
+	const auth = createManagerAuthority({ pi_session_id: "inherit-skills-mgr" });
+	openCoord()({ action: "resume", factory_id: fac.factory_id, authority: auth });
+	openCoord()({ action: "submit", factory_id: fac.factory_id, reference: "ref-skills", brief: "Run it", authority: auth });
+	const launch = await openCoord()({ action: "launch", factory_id: fac.factory_id, authority: auth });
+	const buildSh = readFileSync(join(launch.manifest.session_dir, "a1-build.sh"), "utf8");
+	const reviewSh = readFileSync(join(launch.manifest.session_dir, "a2-review.sh"), "utf8");
+	assert.doesNotMatch(buildSh, /--no-skills|--allowed-skills/);
+	assert.match(reviewSh, /'--allowed-skills' 'pinned'/);
+	assert.doesNotMatch(reviewSh, /--no-skills/);
+});
+
 test("newly published factory versions record extensions/mcp isolation policies, while pre-change bound versions launch with inherit_extensions/inherit_mcp unchanged", async t => {
 	const { root, open, draft, cwd, database, service } = fixture(t);
 	const coordinationPath = join(root, "coord.sqlite");
@@ -2325,6 +2353,7 @@ test("newly published factory versions record extensions/mcp isolation policies,
 	assert.equal(v1ReviewSh.includes("'--no-extensions'"), false);
 	assert.ok(v1ReviewSh.includes("'--no-mcp'"));
 	assert.ok(v1ReviewSh.includes("'--no-skills'"));
+	assert.ok(v1BuildSh.includes("'--no-skills'"), "a persona omitting skills: launches without ambient skills");
 
 	// 2. Pre-change bound factory version fixture (extensions.mode: "inherit_with_additions", no mcp field):
 	//    digest verifies untouched, node_policies preserves inherit_with_additions, and launch uses inherit_extensions:true, inherit_mcp:true unchanged.

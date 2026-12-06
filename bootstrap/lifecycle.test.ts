@@ -141,7 +141,7 @@ test("launchers keep task metacharacters out of CLI parsing and preserve quoted 
 	assert.equal(f.calls.find(args => args[1] === "run")!.length, 4);
 });
 
-test("launchers pass named and empty allowed skills and omit the flag for unrestricted personas", async t => {
+test("launchers pass named, empty and omitted allowed skills; omitted skills advertise none by default", async t => {
 	const f = fixture(t);
 	const dir = join(f.cwd, ".pi", "agents");
 	writeFileSync(join(dir, "first.md"), "---\nmodel: provider/model\nskills: Review, search\n---\nReview.");
@@ -156,9 +156,130 @@ test("launchers pass named and empty allowed skills and omit the flag for unrest
 		const message = f.configs[index].startup_message;
 		assert.ok(launcher(id).endsWith(`'/bootstrap-launch ${message}' '${message}'\n`));
 	}
-	assert.doesNotMatch(launcher("a3-third"), /--allowed-skills/);
-	assert.doesNotMatch(launcher("a3-third"), /\/bootstrap-launch/);
-	assert.ok(launcher("a3-third").endsWith(`'${f.configs[2].startup_message}'\n`));
+	// Omitting `skills:` behaves exactly like an explicit empty `skills:` (ADR 0008): no ambient skills are advertised.
+	assert.match(launcher("a3-third"), /'--no-skills'/);
+	assert.match(launcher("a3-third"), /'--allowed-skills' 'none'/);
+	const thirdMessage = f.configs[2].startup_message;
+	assert.ok(launcher("a3-third").endsWith(`'/bootstrap-launch ${thirdMessage}' '${thirdMessage}'\n`));
+});
+
+test("dry-run preview shows no advertised skills for an omitted skills field and keeps the declared list explicit", async t => {
+	const f = fixture(t);
+	const dir = join(f.cwd, ".pi", "agents");
+	writeFileSync(join(dir, "first.md"), "---\nmodel: provider/model\n---\nOmitted.");
+	writeFileSync(join(dir, "second.md"), "---\nmodel: provider/model\nskills: review, search\n---\nDeclared.");
+	const plan = f.service.plan(f.request);
+	assert.deepEqual(plan.agents[0].allowed_skills, []);
+	assert.equal(plan.agents[0].inherit_skills, false);
+	assert.deepEqual(plan.agents[1].allowed_skills, ["review", "search"]);
+	assert.equal(plan.agents[1].inherit_skills, false);
+	assert.match(formatPlan(plan), /allowed skills: none/);
+	assert.doesNotMatch(formatPlan(plan), /allowed skills: all/);
+});
+
+test("inherit_skills and isolation.inheritSkills follow persona, project, global, false precedence and omit --no-skills when inheriting", async t => {
+	const f = fixture(t);
+	const dir = join(f.cwd, ".pi", "agents");
+	const projectConfig = join(f.cwd, ".pi", "bootstrap.json");
+	const globalConfig = join(f.home, ".pi", "agent", "bootstrap.json");
+	mkdirSync(dirname(globalConfig), { recursive: true });
+	const persona = (name: string, frontmatter: string) => writeFileSync(join(dir, `${name}.md`), `---\nmodel: provider/model\n${frontmatter}---\n${name}.`);
+	const inheritFlags = (plan: ReturnType<BootstrapService["plan"]>) => plan.agents.map(agent => [agent.inherit_skills, agent.allowed_skills]);
+
+	// Built-in default: no ambient skills.
+	persona("first", "");
+	persona("second", "");
+	assert.deepEqual(inheritFlags(f.service.plan(f.request)), [[false, []], [false, []]]);
+
+	// Global opt-in applies to both; project false overrides global; persona overrides project.
+	writeFileSync(globalConfig, JSON.stringify({ isolation: { inheritSkills: true } }));
+	assert.deepEqual(inheritFlags(f.service.plan(f.request)), [[true, undefined], [true, undefined]]);
+	writeFileSync(projectConfig, JSON.stringify({ isolation: { inheritSkills: false } }));
+	assert.deepEqual(inheritFlags(f.service.plan(f.request)), [[false, []], [false, []]]);
+	persona("first", "inherit_skills: true\n");
+	assert.deepEqual(inheritFlags(f.service.plan(f.request)), [[true, undefined], [false, []]]);
+	writeFileSync(projectConfig, JSON.stringify({ isolation: { inheritSkills: true } }));
+	persona("second", "inherit_skills: false\n");
+	const preview = f.service.plan(f.request);
+	assert.deepEqual(inheritFlags(preview), [[true, undefined], [false, []]]);
+	assert.match(formatPlan(preview), /allowed skills: all; inherit: skills/);
+	assert.match(formatPlan(preview), /allowed skills: none\n/);
+
+	// Launchers: an inheriting node advertises everything (no --no-skills / --allowed-skills); the lean node keeps --no-skills.
+	const run = await f.service.generate(f.request);
+	assert.equal(run.status, "applied", run.error);
+	const first = readFileSync(join(run.session_dir, "a1-first.sh"), "utf8");
+	const second = readFileSync(join(run.session_dir, "a2-second.sh"), "utf8");
+	assert.doesNotMatch(first, /--no-skills|--allowed-skills|\/bootstrap-launch/);
+	assert.match(first, /'--no-extensions'/, "skill inheritance leaves the other isolation flags alone");
+	assert.match(second, /'--no-skills'/);
+	assert.match(second, /'--allowed-skills' 'none'/);
+});
+
+test("an explicit skills field wins over configured skill inheritance, while persona inherit_skills true conflicts with it", async t => {
+	const f = fixture(t);
+	const dir = join(f.cwd, ".pi", "agents");
+	const persona = (name: string, frontmatter: string) => writeFileSync(join(dir, `${name}.md`), `---\nmodel: provider/model\n${frontmatter}---\n${name}.`);
+	writeFileSync(join(f.cwd, ".pi", "bootstrap.json"), JSON.stringify({ isolation: { inheritSkills: true } }));
+	persona("first", "skills: review\n");
+	persona("second", "skills:\n");
+	const preview = f.service.plan(f.request);
+	assert.deepEqual(preview.agents.map(agent => [agent.inherit_skills, agent.allowed_skills]), [[false, ["review"]], [false, []]]);
+	const run = await f.service.generate(f.request);
+	assert.equal(run.status, "applied", run.error);
+	assert.match(readFileSync(join(run.session_dir, "a1-first.sh"), "utf8"), /'--allowed-skills' 'review'/);
+	assert.match(readFileSync(join(run.session_dir, "a2-second.sh"), "utf8"), /'--no-skills'/);
+	// An explicit persona `inherit_skills: false` next to an explicit list is harmless.
+	persona("first", "skills: review\ninherit_skills: false\n");
+	assert.deepEqual(f.service.plan(f.request).agents[0].allowed_skills, ["review"]);
+
+	// Contradiction: an explicit skills field (non-empty or empty) with inherit_skills: true fails closed naming file and keys.
+	for (const [skills, label] of [["skills: review\n", "non-empty"], ["skills:\n", "empty"]] as const) {
+		persona("first", `${skills}inherit_skills: true\n`);
+		const personaPath = join(dir, "first.md");
+		const attempt = () => f.service.plan(f.request);
+		assert.throws(attempt, error => error instanceof Error && error.message.includes(personaPath) && error.message.includes('"skills"') && error.message.includes('"inherit_skills"') && error.message.includes("Node first"), label);
+		await assert.rejects(f.service.generate(f.request), /inherit_skills/, label);
+	}
+	assert.equal(f.calls.filter(args => args[0] === "tab" && args[1] === "create").length, 2, "a rejected plan creates no tabs");
+});
+
+test("duplicate or non-boolean inherit_skills and isolation.inheritSkills fail closed naming the source and key", t => {
+	const f = fixture(t);
+	const dir = join(f.cwd, ".pi", "agents");
+	const personaPath = join(dir, "first.md");
+	const projectConfig = join(f.cwd, ".pi", "bootstrap.json");
+	const globalConfig = join(f.home, ".pi", "agent", "bootstrap.json");
+	mkdirSync(dirname(globalConfig), { recursive: true });
+	const persona = (frontmatter: string) => writeFileSync(personaPath, `---\nmodel: provider/model\n${frontmatter}---\nPersona.`);
+	persona("inherit_skills: true\ninherit_skills: false\n");
+	assert.throws(() => f.service.plan(f.request), error => error instanceof Error && error.message.includes(personaPath) && error.message.includes('"inherit_skills"') && /duplicate frontmatter key/.test(error.message));
+	persona("inherit_skills: yes\n");
+	assert.throws(() => f.service.plan(f.request), error => error instanceof Error && error.message.includes(personaPath) && error.message.includes('"inherit_skills"') && error.message.includes('expected "true" or "false"'));
+	persona("");
+	writeFileSync(projectConfig, JSON.stringify({ isolation: { inheritSkills: "true" } }));
+	assert.throws(() => f.service.plan(f.request), error => error instanceof Error && error.message.includes(projectConfig) && error.message.includes('"isolation.inheritSkills" must be a boolean'));
+	rmSync(projectConfig);
+	writeFileSync(globalConfig, JSON.stringify({ isolation: { inheritSkills: 1 } }));
+	assert.throws(() => f.service.plan(f.request), error => error instanceof Error && error.message.includes(globalConfig) && error.message.includes('"isolation.inheritSkills" must be a boolean'));
+});
+
+test("changing inherit_skills changes the request fingerprint while defaults leave it unchanged", async t => {
+	const f = fixture(t);
+	const request = { ...f.request, request_id: "inherit-skills-fp" };
+	const file = join(f.cwd, ".pi", "agents", "first.md");
+	const persona = (frontmatter: string) => writeFileSync(file, `---\nmodel: provider/model\ntools: read,bash\n${frontmatter}---\nExact persona first\n`);
+	persona("");
+	const original = await f.service.generate(request);
+	assert.equal(original.status, "applied");
+	// An explicit `inherit_skills: false` is the default and matches the original plan.
+	persona("inherit_skills: false\n");
+	assert.equal((await f.service.generate(request)).task_id, original.task_id);
+	persona("inherit_skills: true\n");
+	await assert.rejects(f.service.generate(request), /different bootstrap plan/);
+	const staged = (extra: string) => { persona(extra); return readJson<{ fingerprint: string }>(join(f.options.stateDir, "staged-plans", `${f.service.stagePlan(f.request).plan_id}.json`)).fingerprint; };
+	assert.notEqual(staged("inherit_skills: true\n"), staged(""));
+	assert.equal(staged("inherit_skills: false\n"), staged(""));
 });
 
 test("chain order derives safe instance links and explicit follower startup messages", async t => {
@@ -1114,14 +1235,14 @@ test("planned nodes carry inbound edges for chains and none for teams without ch
 		"plan · chain · 3 nodes\n" +
 		"◌ plan ──▶ ◌ build ──▶ ◌ check\n" +
 		"- a1-plan (step 1): node plan, persona first from <CWD>/.pi/agents/first.md [.pi]\n" +
-		"  model provider/model; thinking (default); tools read, bash; allowed skills: all\n" +
+		"  model provider/model; thinking (default); tools read, bash; allowed skills: none\n" +
 		"  task: Plan it\n" +
 		"- a2-build (step 2): node build, persona second from <CWD>/.pi/agents/second.md [.pi]\n" +
-		"  model provider/model; thinking (default); tools read, write; allowed skills: all\n" +
+		"  model provider/model; thinking (default); tools read, write; allowed skills: none\n" +
 		"  dependency: require_success\n" +
 		"  task: Build it\n" +
 		"- a3-check (step 3): node check, persona first from <CWD>/.pi/agents/first.md [.pi]\n" +
-		"  model provider/model; thinking (default); tools read, bash; allowed skills: all\n" +
+		"  model provider/model; thinking (default); tools read, bash; allowed skills: none\n" +
 		"  dependency: require_success\n" +
 		"  task: Check it",
 	);
@@ -1197,10 +1318,10 @@ test("planned nodes carry inbound edges for chains and none for teams without ch
 		"◌ a\n" +
 		"◌ b\n" +
 		"- a1-a: node a, persona first from <CWD>/.pi/agents/first.md [.pi]\n" +
-		"  model provider/model; thinking (default); tools read, bash; allowed skills: all\n" +
+		"  model provider/model; thinking (default); tools read, bash; allowed skills: none\n" +
 		"  task: Task A\n" +
 		"- a2-b: node b, persona second from <CWD>/.pi/agents/second.md [.pi]\n" +
-		"  model provider/model; thinking (default); tools read, write; allowed skills: all\n" +
+		"  model provider/model; thinking (default); tools read, write; allowed skills: none\n" +
 		"  task: Task B",
 	);
 	const teamRun = await service.generate(teamReq);
