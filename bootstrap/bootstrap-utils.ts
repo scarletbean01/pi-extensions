@@ -49,6 +49,8 @@ export interface AgentDef {
 	inherit_extensions?: boolean;
 	/** Opt-in escape hatch to inherit ambient Pi MCP servers (`--no-mcp` omitted when true). */
 	inherit_mcp?: boolean;
+	/** Opt-out toggle for Pi's automatic repository context-file loading (`--no-context-files` added when false). */
+	context_files?: boolean;
 	/** Validation errors deferred until planning so `scanAgents` does not silently hide malformed personas. */
 	frontmatterErrors?: Record<string, string>;
 	/** SHA-256 digest of the raw persona file content captured when loaded. */
@@ -108,7 +110,7 @@ export function parseAgentFile(filePath: string): AgentDef | null {
 		const { fields: frontmatter, body, duplicateKeys } = parseFrontmatter(raw);
 		const resolvedPath = resolve(filePath);
 		const frontmatterErrors: Record<string, string> = {};
-		const parseBooleanField = (key: "inherit_extensions" | "inherit_mcp" | "inherit_skills"): boolean | undefined => {
+		const parseBooleanField = (key: "inherit_extensions" | "inherit_mcp" | "inherit_skills" | "context_files"): boolean | undefined => {
 			if (duplicateKeys?.has(key)) {
 				frontmatterErrors[key] = `${resolvedPath} ("${key}"): duplicate frontmatter key is not allowed.`;
 				return undefined;
@@ -124,6 +126,7 @@ export function parseAgentFile(filePath: string): AgentDef | null {
 		const inheritExtensions = parseBooleanField("inherit_extensions");
 		const inheritMcp = parseBooleanField("inherit_mcp");
 		const inheritSkills = parseBooleanField("inherit_skills");
+		const contextFiles = parseBooleanField("context_files");
 
 		const agentDef: AgentDef = {
 			name: frontmatter.name || basename(filePath, ".md"),
@@ -143,6 +146,7 @@ export function parseAgentFile(filePath: string): AgentDef | null {
 			...(inheritExtensions !== undefined ? { inherit_extensions: inheritExtensions } : {}),
 			...(inheritMcp !== undefined ? { inherit_mcp: inheritMcp } : {}),
 			...(inheritSkills !== undefined ? { inherit_skills: inheritSkills } : {}),
+			...(contextFiles !== undefined ? { context_files: contextFiles } : {}),
 			...(Object.keys(frontmatterErrors).length > 0 ? { frontmatterErrors } : {}),
 			contentSha256: createHash("sha256").update(raw, "utf8").digest("hex"),
 		};

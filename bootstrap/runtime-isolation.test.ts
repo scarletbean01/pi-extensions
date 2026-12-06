@@ -89,6 +89,7 @@ async function runGeneratedPiIsolationScenario(
 	opts: {
 		frontmatter: string;
 		mode: "standalone" | "prechange_factory";
+		projectAgentsMd?: string;
 	},
 ) {
 	const iso = isolatedPiEnvironment();
@@ -193,15 +194,18 @@ export default function (pi) {
 		const skillNames = Array.from(skillsBlock.matchAll(/^\\s*<name>([^<]+)<\\/name>$/gm), ([, name]) => name);
 		const registeredTools = pi.getAllTools().map(t => t.name);
 		const activeTools = typeof pi.getActiveTools === "function" ? pi.getActiveTools() : [];
-		writeFileSync(${JSON.stringify(capturePath)}, JSON.stringify({ skillNames, registeredTools, activeTools }));
+		writeFileSync(${JSON.stringify(capturePath)}, JSON.stringify({ systemPrompt, skillNames, registeredTools, activeTools }));
 	});
 }
 `);
 	writeFileSync(join(project, ".pi", "agents", "worker.md"), `---\nname: worker\nmodel: bootstrap-fake/model\nextensions: ${providerPath}, ${personaExtPath}\n${opts.frontmatter}---\nYou are the isolation test worker.\n`);
+	if (opts.projectAgentsMd !== undefined) {
+		writeFileSync(join(project, "AGENTS.md"), opts.projectAgentsMd);
+	}
 
-	// Real Pi shim in RPC mode: intentionally does NOT force --no-extensions/--no-mcp/--no-skills so launcher flags govern isolation.
+	// Real Pi shim in RPC mode: intentionally does NOT force --no-extensions/--no-mcp/--no-skills/--no-context-files so launcher flags govern isolation.
 	const realPi = executableOnPath("pi", iso.env);
-	writeFileSync(join(bin, "pi"), `#!/bin/sh\nexec ${shellQuote(realPi)} --mode rpc --no-session --no-context-files "$@"\n`, { mode: 0o700 });
+	writeFileSync(join(bin, "pi"), `#!/bin/sh\nexec ${shellQuote(realPi)} --mode rpc --no-session "$@"\n`, { mode: 0o700 });
 	writeFileSync(join(bin, "herdr"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
 	const env = { ...iso.env, PATH: `${bin}:${iso.env.PATH}`, HERDR_ENV: "1", HERDR_PANE_ID: "iso-dispatcher" };
 
@@ -362,7 +366,7 @@ export default function (pi) {
 		await delay(25);
 	}
 	entry.group.child.stdin.end();
-	const captured = JSON.parse(readFileSync(capturePath, "utf8")) as { skillNames: string[]; registeredTools: string[]; activeTools: string[] };
+	const captured = JSON.parse(readFileSync(capturePath, "utf8")) as { systemPrompt: string; skillNames: string[]; registeredTools: string[]; activeTools: string[] };
 	return { ambientExtMarker, ambientMcpMarker, personaExtMarker, captured, iso };
 }
 
@@ -458,4 +462,28 @@ test("real Pi launched from a pre-change bound factory version keeps inherit_ext
 	assert.ok(result.captured.skillNames.includes("ambient-skill"));
 	assert.ok(result.captured.registeredTools.includes("ambient_tool"));
 	assert.deepEqual(result.iso.homeLeaks(), []);
+});
+
+test("real Pi launched via BootstrapService loads AGENTS.md by default and skips <project_context> when context_files is false", { timeout: 120_000 }, async t => {
+	const sentinel = "BOOTSTRAP_CONTEXT_SENTINEL_9f3a2c";
+	const agentsMd = `# Repo Rules\nFollow ${sentinel}.\n`;
+	const defaultPersona = await runGeneratedPiIsolationScenario(t, {
+		frontmatter: "",
+		mode: "standalone",
+		projectAgentsMd: agentsMd,
+	});
+	if (!defaultPersona) return;
+	assert.match(defaultPersona.captured.systemPrompt, /<project_context>/);
+	assert.match(defaultPersona.captured.systemPrompt, new RegExp(sentinel));
+	assert.deepEqual(defaultPersona.iso.homeLeaks(), []);
+
+	const optedOut = await runGeneratedPiIsolationScenario(t, {
+		frontmatter: "context_files: false\n",
+		mode: "standalone",
+		projectAgentsMd: agentsMd,
+	});
+	if (!optedOut) return;
+	assert.doesNotMatch(optedOut.captured.systemPrompt, /<project_context>/);
+	assert.doesNotMatch(optedOut.captured.systemPrompt, new RegExp(sentinel));
+	assert.deepEqual(optedOut.iso.homeLeaks(), []);
 });

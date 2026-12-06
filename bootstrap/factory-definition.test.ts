@@ -2426,7 +2426,39 @@ test("newly published factory versions record extensions/mcp isolation policies,
 	const preLaunch = await openPre()({ action: "launch", factory_id: preChangeFactoryId, authority: preAuth });
 	assert.equal(preLaunch.bound_version, "v1");
 	const preSh = readFileSync(join(preLaunch.manifest.session_dir, "a1-build.sh"), "utf8");
-	for (const forbiddenFlag of ["'--no-extensions'", "'--no-mcp'", "'--no-prompt-templates'", "'--no-themes'", "'--offline'", "'--no-skills'"]) {
+	for (const forbiddenFlag of ["'--no-extensions'", "'--no-mcp'", "'--no-prompt-templates'", "'--no-themes'", "'--offline'", "'--no-skills'", "'--no-context-files'"]) {
 		assert.equal(preSh.includes(forbiddenFlag), false, `pre-change bound version must not pass ${forbiddenFlag}: ${preSh}`);
 	}
+});
+
+test("newly published factory versions record context_files disabled/inherit and launch bound policy regardless of later config edits", async t => {
+	const { root, draft, cwd, database, service } = fixture(t);
+	const openCoord = () => factoryOperations(database, service, undefined, { coordinationPath: join(root, "coord.sqlite") });
+	writeFileSync(join(cwd, ".pi", "agents", "first.md"), "---\nname: first\ntools: read,bash\ncontext_files: true\n---\nFirst.\n");
+	writeFileSync(join(cwd, ".pi", "agents", "second.md"), "---\nname: second\nskills:\n---\nSecond.\n");
+	writeFileSync(join(cwd, ".pi", "bootstrap.json"), JSON.stringify({ isolation: { contextFiles: false } }));
+	const multiDraft: GenerateRequest = {
+		...draft,
+		agents: [
+			{ persona: "first", node_id: "build", sub_task: "Build" },
+			{ persona: "second", node_id: "review", depends_on: ["build"], sub_task: "Review" },
+		],
+	};
+	const fac = openCoord()({ action: "publish", name: "ctx-policy-fac", draft: multiDraft, sessionModel });
+	const inspected = openCoord()({ action: "inspect", factory_id: fac.factory_id });
+	assert.deepEqual((inspected.definition.agents[0] as any).context_files, { mode: "inherit" });
+	assert.deepEqual((inspected.definition.agents[1] as any).context_files, { mode: "disabled" });
+	assert.equal(inspected.node_policies?.build.context_files?.mode, "inherit");
+	assert.equal(inspected.node_policies?.review.context_files?.mode, "disabled");
+
+	// Mutating bootstrap.json after publication does not alter the bound version's --no-context-files flags.
+	writeFileSync(join(cwd, ".pi", "bootstrap.json"), JSON.stringify({ isolation: { contextFiles: true } }));
+	const auth = createManagerAuthority({ pi_session_id: "ctx-mgr" });
+	openCoord()({ action: "resume", factory_id: fac.factory_id, authority: auth });
+	openCoord()({ action: "submit", factory_id: fac.factory_id, reference: "ref-ctx", brief: "Run ctx", authority: auth });
+	const launch = await openCoord()({ action: "launch", factory_id: fac.factory_id, authority: auth });
+	const buildSh = readFileSync(join(launch.manifest.session_dir, "a1-build.sh"), "utf8");
+	const reviewSh = readFileSync(join(launch.manifest.session_dir, "a2-review.sh"), "utf8");
+	assert.doesNotMatch(buildSh, /--no-context-files/);
+	assert.match(reviewSh, /'--no-context-files'/);
 });
