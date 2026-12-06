@@ -99,6 +99,8 @@ Empty or missing evidence distinguishes three machine-readable `absence` values 
 
 In Inspect, three fields carry explicit documented defaults rather than typed-absence wrappers: `queue_head` omits undefined top-level `input_id`, `reference`, and `bound_version` while `queue_head.input` carries the typed absence; `definition.limits.max_total_attempts_source` defaults to `"built-in"` when unset; and `definition.restored_from` falls back to `"not applicable"` when the inspected version is absent from `versions`.
 
+The Inspect API reports each Agent node's repository context policy under `policies.context_files`. `disabled` means Pi skips the files; `inherit` means Pi loads them at launch. If no policy was recorded, the API explains the load-at-launch default rather than inferring the version's age. For Command nodes the policy is `not applicable`. See [factory version policies](factory-versions.md).
+
 ### Version-bound navigation
 
 - **Live Graph to Inspect:** Each node's `configuration_link` (`View configuration`) carries `(factory_id, version, node_id)` in the run's `bound_version`, even after newer definitions are published.

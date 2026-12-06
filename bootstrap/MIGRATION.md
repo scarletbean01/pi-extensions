@@ -27,7 +27,7 @@ You can also switch a persona to a full ID, for example `model: openai/gpt-5`. K
 
 ## Check the migrated persona
 
-Use flat scalar frontmatter. If you add `skills:`, write the exact names from the skills' `SKILL.md` files as a comma-separated list. An empty field advertises zero skills. An omitted field keeps all skills Pi discovers. Check any `extensions:` paths against Bootstrap's [extension lookup rules](README.md#prerequisites), especially if they previously resolved relative to another tool's directory.
+Use flat scalar frontmatter. If you add `skills:`, write the exact names from the skills' `SKILL.md` files as a comma-separated list. An empty field advertises no Skills. Omitting `skills:` also advertises none by default. If a Persona relied on ambient Skills, list the ones it needs or explicitly opt in with `inherit_skills: true` (or `isolation.inheritSkills: true` in `bootstrap.json`). See [Allowed skills](README.md#allowed-skills) for precedence. Check any `extensions:` paths against Bootstrap's [extension lookup rules](README.md#prerequisites), especially if they previously resolved relative to another tool's directory.
 
 Call `bootstrap_generate` with `dry_run: true` and the migrated persona. Check the persona file and source, resolved model, thinking level and allowed skills in the plan. Pi checks skill discovery when the agent starts. If the launch reports an unknown name, correct the spelling or make the skill discoverable by Pi, then run again.
 
