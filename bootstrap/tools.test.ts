@@ -233,6 +233,28 @@ test("a dry run shows each persona's allowed skills without checking discovery o
 	assert.match(text(result), /allowed skills: all; inherit: skills/);
 });
 
+test("dry-run surfaces context_files policy and bootstrap_generate schema omits context_files", async t => {
+	const f = loaded(t, "provider/model");
+	const dir = join(f.cwd, ".pi", "agents");
+	writeFileSync(join(dir, "reviewer.md"), "---\nmodel: provider/model\n---\nReview.");
+	writeFileSync(join(dir, "scout.md"), "---\nmodel: provider/model\ncontext_files: false\n---\nScout.");
+	const generate = f.tools.get("bootstrap_generate");
+	assert.equal("context_files" in generate.parameters.properties, false, "top-level schema must not expose context_files");
+	assert.equal("context_files" in generate.parameters.properties.agents.items.properties, false, "per-agent schema must not expose context_files");
+
+	const result = await f.call("bootstrap_generate", {
+		topology: "team", task: "Inspect context policy", project_cwd: f.cwd, dry_run: true,
+		agents: [
+			{ persona: "reviewer", sub_task: "Review" },
+			{ persona: "scout", sub_task: "Scout" },
+		],
+	});
+	assert.equal(result.isError, undefined, text(result));
+	assert.deepEqual(result.details.plan.agents.map((agent: any) => agent.context_files), [true, false]);
+	assert.match(text(result), /a2-scout:[\s\S]*context_files: disabled/);
+	assert.doesNotMatch(text(result).split("- a2-scout")[0], /context_files:/);
+});
+
 test("bootstrap_generate rejects a skill named none during planning in both launch modes", async t => {
 	const f = loaded(t);
 	const persona = join(f.cwd, ".pi", "agents", "reviewer.md");

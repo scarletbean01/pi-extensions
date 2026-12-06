@@ -282,6 +282,105 @@ test("changing inherit_skills changes the request fingerprint while defaults lea
 	assert.equal(staged("inherit_skills: false\n"), staged(""));
 });
 
+test("context_files and isolation.contextFiles follow persona, project, global, true precedence and emit --no-context-files when false", async t => {
+	const f = fixture(t);
+	const dir = join(f.cwd, ".pi", "agents");
+	const projectConfig = join(f.cwd, ".pi", "bootstrap.json");
+	const globalConfig = join(f.home, ".pi", "agent", "bootstrap.json");
+	mkdirSync(dirname(globalConfig), { recursive: true });
+	const persona = (name: string, frontmatter: string) => writeFileSync(join(dir, `${name}.md`), `---\nmodel: provider/model\n${frontmatter}---\n${name}.`);
+	const contextFlags = (plan: ReturnType<BootstrapService["plan"]>) => plan.agents.map(agent => agent.context_files);
+
+	// Built-in default: repository context files are loaded.
+	persona("first", "");
+	persona("second", "");
+	assert.deepEqual(contextFlags(f.service.plan(f.request)), [true, true]);
+
+	// Global false disables both; project true overrides global; persona false overrides project.
+	writeFileSync(globalConfig, JSON.stringify({ isolation: { contextFiles: false } }));
+	assert.deepEqual(contextFlags(f.service.plan(f.request)), [false, false]);
+	writeFileSync(projectConfig, JSON.stringify({ isolation: { contextFiles: true } }));
+	assert.deepEqual(contextFlags(f.service.plan(f.request)), [true, true]);
+	persona("first", "context_files: false\n");
+	assert.deepEqual(contextFlags(f.service.plan(f.request)), [false, true]);
+
+	// Project false disables both; coding persona with context_files: true opts back in.
+	writeFileSync(projectConfig, JSON.stringify({ isolation: { contextFiles: false } }));
+	persona("first", "context_files: true\n");
+	persona("second", "");
+	assert.deepEqual(contextFlags(f.service.plan(f.request)), [true, false]);
+
+	// Launchers: false adds --no-context-files while true omits it.
+	const run = await f.service.generate(f.request);
+	assert.equal(run.status, "applied", run.error);
+	const first = readFileSync(join(run.session_dir, "a1-first.sh"), "utf8");
+	const second = readFileSync(join(run.session_dir, "a2-second.sh"), "utf8");
+	assert.doesNotMatch(first, /--no-context-files/);
+	assert.match(second, /'--no-context-files'/);
+	assert.match(first, /'--no-extensions'/, "context_files leaves the other isolation flags alone");
+});
+
+test("duplicate or non-boolean context_files and isolation.contextFiles fail closed, and staged plans detect context_files drift", async t => {
+	const f = fixture(t);
+	const dir = join(f.cwd, ".pi", "agents");
+	const personaPath = join(dir, "first.md");
+	const projectConfig = join(f.cwd, ".pi", "bootstrap.json");
+	const globalConfig = join(f.home, ".pi", "agent", "bootstrap.json");
+	mkdirSync(dirname(globalConfig), { recursive: true });
+	const persona = (frontmatter: string) => writeFileSync(personaPath, `---\nmodel: provider/model\n${frontmatter}---\nPersona.`);
+
+	persona("context_files: true\ncontext_files: false\n");
+	assert.throws(() => f.service.plan(f.request), error =>
+		error instanceof Error && error.message.includes(personaPath) && error.message.includes('"context_files"') && /duplicate frontmatter key/.test(error.message));
+	persona("context_files: yes\n");
+	assert.throws(() => f.service.plan(f.request), error =>
+		error instanceof Error && error.message.includes(personaPath) && error.message.includes('"context_files"') && error.message.includes('expected "true" or "false"'));
+	persona("");
+	writeFileSync(projectConfig, JSON.stringify({ isolation: { contextFiles: "false" } }));
+	assert.throws(() => f.service.plan(f.request), error =>
+		error instanceof Error && error.message.includes(projectConfig) && error.message.includes('"isolation.contextFiles" must be a boolean'));
+	rmSync(projectConfig);
+	writeFileSync(globalConfig, JSON.stringify({ isolation: { contextFiles: 0 } }));
+	assert.throws(() => f.service.plan(f.request), error =>
+		error instanceof Error && error.message.includes(globalConfig) && error.message.includes('"isolation.contextFiles" must be a boolean'));
+	rmSync(globalConfig);
+
+	// Staged plan drift detects context_files changes in bootstrap.json or persona frontmatter.
+	const staged = f.service.stagePlan(f.request);
+	writeFileSync(projectConfig, JSON.stringify({ isolation: { contextFiles: false } }));
+	await assert.rejects(() => f.service.generateFromPlanId(staged.plan_id, "ctx-drift-1"), /drifted since dry_run/i);
+	rmSync(projectConfig);
+	persona("context_files: false\n");
+	await assert.rejects(() => f.service.generateFromPlanId(staged.plan_id, "ctx-drift-2"), /drifted since dry_run/i);
+});
+
+test("changing context_files changes the request fingerprint while defaults leave it unchanged", async t => {
+	const f = fixture(t);
+	const request = { ...f.request, request_id: "context-files-fp" };
+	const file = join(f.cwd, ".pi", "agents", "first.md");
+	const persona = (frontmatter: string) => writeFileSync(file, `---\nmodel: provider/model\ntools: read,bash\n${frontmatter}---\nExact persona first\n`);
+	persona("");
+	const original = await f.service.generate(request);
+	assert.equal(original.status, "applied");
+	// An explicit `context_files: true` is the default and matches the original plan.
+	persona("context_files: true\n");
+	assert.equal((await f.service.generate(request)).task_id, original.task_id);
+	// Opting out changes the fingerprint so retrying with the same request_id fails closed.
+	persona("context_files: false\n");
+	await assert.rejects(f.service.generate(request), /different bootstrap plan/);
+	const staged = (extra: string) => { persona(extra); return readJson<{ fingerprint: string }>(join(f.options.stateDir, "staged-plans", `${f.service.stagePlan(f.request).plan_id}.json`)).fingerprint; };
+	assert.notEqual(staged("context_files: false\n"), staged(""));
+	assert.equal(staged("context_files: true\n"), staged(""));
+
+	// Configured isolation.contextFiles: true matches omitted; isolation.contextFiles: false differentiates it.
+	persona("");
+	const cfgPath = join(f.cwd, ".pi", "bootstrap.json");
+	writeFileSync(cfgPath, JSON.stringify({ isolation: { contextFiles: true } }));
+	assert.equal((await f.service.generate(request)).task_id, original.task_id);
+	writeFileSync(cfgPath, JSON.stringify({ isolation: { contextFiles: false } }));
+	await assert.rejects(f.service.generate(request), /different bootstrap plan/);
+});
+
 test("chain order derives safe instance links and explicit follower startup messages", async t => {
 	const f = fixture(t);
 	const run = await f.service.generate({ ...f.request, topology: "chain", agents: [{ name: "second", sub_task: "b", step: 2 }, { name: "first", sub_task: "a", step: 1 }] });
@@ -3099,10 +3198,15 @@ test("prepareFromDefinition rejects mixed retained isolation/mcp shapes fail-clo
 	delete missingMcp.agents[0].mcp;
 	assert.throws(() => f.service.prepareFromDefinition(missingMcp, { checkHerdrEnv: false }), /retained mcp policy/i);
 
-	// 2. inherit_with_additions combined with explicit mcp must fail closed.
+	// 2. inherit_with_additions combined with explicit mcp or context_files must fail closed.
 	const mixedLegacy = structuredClone(def) as any;
 	mixedLegacy.agents[0].extensions.mode = "inherit_with_additions";
 	assert.throws(() => f.service.prepareFromDefinition(mixedLegacy, { checkHerdrEnv: false }), /mix.*inherit_with_additions/i);
+
+	// 3. invalid retained context_files policy must fail closed.
+	const badCtx = structuredClone(def) as any;
+	badCtx.agents[0].context_files = { mode: "enabled" };
+	assert.throws(() => f.service.prepareFromDefinition(badCtx, { checkHerdrEnv: false }), /invalid retained context_files policy/i);
 });
 
 for (const backend of ["herdr", "hc"] as const) {

@@ -354,7 +354,16 @@ function projectAgentPolicies(agentEntry: Exclude<RetainedAgent, { kind: "comman
 				? "Inherits live Pi MCP servers at launch."
 				: "Pre-change version: inherits live Pi MCP servers at launch.",
 		};
-	return { tools, skills, extensions, mcp };
+	const contextFilesMode = (agentEntry as { context_files?: { mode: "disabled" | "inherit" } }).context_files?.mode;
+	const context_files = contextFilesMode === "disabled"
+		? { mode: "disabled" as const, explanation: "Project context files disabled (--no-context-files)." }
+		: {
+			mode: "inherit" as const,
+			explanation: contextFilesMode === "inherit"
+				? "Loads repository context files at launch."
+				: "Pre-change version: loads repository context files at launch.",
+		};
+	return { tools, skills, extensions, mcp, context_files };
 }
 
 function projectNode(knownIds: ReadonlySet<string>, factoryId: string, version: string, entry: RetainedAgent, definition: NonNullable<Inspection["definition"]>) {
@@ -402,6 +411,7 @@ function projectNode(knownIds: ReadonlySet<string>, factoryId: string, version: 
 			skills: { absence: "not applicable" as const, explanation: "Command nodes do not advertise Pi skills." },
 			extensions: { absence: "not applicable" as const, explanation: "Command nodes do not load Pi extensions." },
 			mcp: { absence: "not applicable" as const, explanation: "Command nodes do not connect to MCP servers." },
+			context_files: { absence: "not applicable" as const, explanation: "Command nodes do not load repository context files." },
 		};
 	const checks = requiredChecksOf(n);
 	const relationships = [

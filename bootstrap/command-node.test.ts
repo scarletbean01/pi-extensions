@@ -1554,14 +1554,14 @@ test("Guards & Compatibility: v7/v5 gating, v1-command & agent-with-cmd rejectio
 	(agentRejectCodes.agents[0] as any).decision = { field: "verdict", approve: "approve", reject: "changes_requested", on_reject: "prep", max_revisions: 1, on_exhausted: "needs_attention", loop_body: ["prep"], max_revisions_source: "built-in", reject_exit_codes: [1] };
 	assert.throws(() => f.service.prepareFromDefinition(agentRejectCodes, { checkHerdrEnv: false }), /retained agent node cannot declare reject_exit_codes/);
 
-	for (const forbidden of ["model", "thinking", "tools", "skills", "extensions", "system_prompt"] as const) {
+	for (const forbidden of ["model", "thinking", "tools", "skills", "extensions", "mcp", "context_files", "system_prompt"] as const) {
 		const badField = structuredClone(validRetained);
 		(badField.agents[1] as any)[forbidden] = "injected";
 		assert.throws(() => f.service.prepareFromDefinition(badField, { checkHerdrEnv: false }), new RegExp(`cannot carry ${forbidden}`));
 	}
 
 	// 4. Direct validateDraftShape checks for command vs agent fields
-	for (const forbiddenKey of ["model", "thinking", "skills", "allowed_skills", "tools", "extensions", "intervention", "persona", "name"] as const) {
+	for (const forbiddenKey of ["model", "thinking", "skills", "allowed_skills", "tools", "extensions", "context_files", "intervention", "persona", "name"] as const) {
 		assert.throws(() => validateDraftShape({
 			topology: "graph", task: "Draft check", project_cwd: f.cwd,
 			agents: [{ kind: "command", node_id: "c1", command: "echo", [forbiddenKey]: "bad" }],
