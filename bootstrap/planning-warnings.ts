@@ -1,3 +1,4 @@
+import { parseToolList } from "./bootstrap-utils.ts";
 import type { PlannedDecision } from "./decisions.ts";
 import type { LaneConfig } from "./lanes.ts";
 
@@ -161,7 +162,7 @@ export function sharedCheckoutPlanningWarnings(
 
 function isReadOnlyWriteToolRisk(entry: { node: PlanningWarningNode & { kind?: string }; def: { tools: string } }): boolean {
 	if (entry.node.kind === "command" || canWrite(entry.node)) return false;
-	const tools = entry.def.tools.split(",").map(tool => tool.trim()).filter(Boolean);
+	const tools = parseToolList(entry.def.tools);
 	return tools.length === 0 || tools.includes("edit") || tools.includes("write");
 }
 

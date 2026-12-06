@@ -7,7 +7,7 @@ import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { homedir } from "node:os";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { constants as bufferConstants } from "node:buffer";
-import { ensureSessionDir, generateTaskId, piAgentDir, resolveExtensionPaths, resolveNodeBinary, scanAgents } from "./bootstrap-utils.ts";
+import { ensureSessionDir, generateTaskId, parseToolList, piAgentDir, resolveExtensionPaths, resolveNodeBinary, scanAgents } from "./bootstrap-utils.ts";
 import { effectiveAllowedSkills, isProjectTrustedInStore, isThinkingLevel, modelMatches, readBootstrapConfig, readModelAliases, resolveIsolationPolicy, resolveModel, validateIsolationConfig, type IsolationPolicy } from "./model-utils.ts";
 import { checkConstraintsFit, mergeBriefConstraints, readProjectConstraints, type LearnedConstraintsSnapshot, type LearnedConstraintsSummary } from "./constraints.ts";
 import { validateInterventionPolicy, type InterventionPolicy } from "./intervention.ts";
@@ -118,6 +118,23 @@ export interface PlannedNode {
 	predecessor?: string;
 	successor?: string;
 }
+
+interface RetainedFactoryAgent {
+	node: PlannedNode;
+	decision?: PlannedDecision;
+	persona_name: string;
+	persona_file: string;
+	system_prompt: string;
+	model: string;
+	thinking: string;
+	tools: { mode: "declared"; names: string[] } | { mode: "inherit" };
+	skills: { mode: "declared"; names: string[] } | { mode: "inherit" };
+	extensions: { mode: "isolated" | "inherit"; declared: string[]; paths: string[] };
+	mcp: { mode: "disabled" | "inherit" };
+	context_files?: { mode: "disabled" | "inherit" };
+}
+
+type RetainedFactoryNode = RetainedFactoryAgent | { kind: "command"; node: PlannedNode; decision?: PlannedDecision };
 
 function plannedOutboundEdges(nodes: ReadonlyArray<PlannedNode>, nodeId: string): string[] {
 	return nodes.filter(other => other.inbound_edges.includes(nodeId)).map(other => other.node_id);
@@ -701,6 +718,17 @@ function detachedWithoutOutcome(sessionDir: string, agent: { instance_id: string
 export interface ResolvedNodeIsolation extends IsolationPolicy {
 	/** True only for already-published pre-change factory definition versions lacking isolation fields. */
 	legacyUnisolated?: boolean;
+}
+
+const COMMAND_NODE_ISOLATION: ResolvedNodeIsolation = {
+	inheritExtensions: false,
+	inheritMcp: false,
+	inheritSkills: false,
+	contextFiles: true,
+};
+
+function hasNonDefaultIsolation(isolation: IsolationPolicy): boolean {
+	return isolation.inheritExtensions || isolation.inheritMcp || isolation.inheritSkills || !isolation.contextFiles;
 }
 
 /** Build the Pi CLI argument list for a bootstrap agent node, enforcing isolated defaults unless opted out or pre-change bound. */
@@ -1288,7 +1316,7 @@ export class BootstrapService {
 					def: { name: node.node_id, description: "", tools: "", systemPrompt: "", file: "", source: undefined, allowedSkills: undefined, extensions: undefined },
 					extensions: [] as string[],
 					resolvedModel: { model: "(none)", thinking: undefined as string | undefined },
-					isolation: { inheritExtensions: false, inheritMcp: false, inheritSkills: false, contextFiles: true } as ResolvedNodeIsolation,
+					isolation: COMMAND_NODE_ISOLATION,
 				};
 			}
 			const def = available.find(def => def.name.toLowerCase() === node.persona.toLowerCase());
@@ -1330,7 +1358,7 @@ export class BootstrapService {
 			? mapped.map(({ node, def }) => node.kind === "command" ? null : (def.allowedSkills ?? null))
 			: undefined;
 		const thinking = mapped.map(({ node, resolvedModel }) => node.kind === "command" ? null : (resolvedModel.thinking ?? null));
-		const isolation = mapped.some(({ node, isolation }) => node.kind !== "command" && (isolation.inheritExtensions || isolation.inheritMcp || isolation.inheritSkills || !isolation.contextFiles))
+		const isolation = mapped.some(({ node, isolation }) => node.kind !== "command" && hasNonDefaultIsolation(isolation))
 			? mapped.map(({ node, isolation }) => node.kind === "command" ? null : { inheritExtensions: isolation.inheritExtensions, inheritMcp: isolation.inheritMcp, inheritSkills: isolation.inheritSkills, contextFiles: isolation.contextFiles })
 			: undefined;
 		return { cwd, cleanup, cleanupSettleMs, goal, acceptance_criteria, constraints, form, collaborationMode, failurePolicy, nodes, readyTimeout, taskTimeout, dependencyWaitTimeout, livenessTimeout, cancelGrace, mapped, coms, worker, piBinary, commandNodeBinary, instances, inbound, outbound, attempts, ownershipSchedule, decisionPlan, lanes, learnedConstraints, allowedSkills, thinking, isolation };
@@ -1413,7 +1441,7 @@ export class BootstrapService {
 			? { learned_constraints: { digest: learnedConstraints.digest, used_ids: learnedConstraints.used_ids } }
 			: {};
 		// `inherit_skills` is recorded only when true and `context_files` only when false so fingerprints written before they existed still match.
-		const isolationCanonical = isolation?.some(entry => entry !== null && (entry.inheritExtensions || entry.inheritMcp || entry.inheritSkills || !entry.contextFiles))
+		const isolationCanonical = isolation?.some(entry => entry !== null && hasNonDefaultIsolation(entry))
 			? {
 				isolation: isolation.map(entry => entry
 					? {
@@ -1541,7 +1569,7 @@ export class BootstrapService {
 						persona_source: def.source,
 						model: resolvedModel.model,
 						...(resolvedModel.thinking !== undefined ? { thinking: resolvedModel.thinking } : {}),
-						tools: def.tools.split(",").map(tool => tool.trim()).filter(Boolean),
+						tools: parseToolList(def.tools),
 						extensions: [...new Set(extensions)],
 						...(effectiveAllowedSkills(def.allowedSkills, isolation) !== undefined ? { allowed_skills: effectiveAllowedSkills(def.allowedSkills, isolation) } : {}),
 						inherit_extensions: isolation.inheritExtensions,
@@ -1849,12 +1877,12 @@ export class BootstrapService {
 			max_total_attempts: decisionPlan?.max_total_attempts ?? mapped.length,
 			max_total_attempts_source: decisionPlan?.max_total_attempts_source ?? "built-in",
 			...(warnings.length ? { warnings } : {}),
-			agents: mapped.map(({ node, def, extensions, resolvedModel, isolation }) => {
+			agents: mapped.map<RetainedFactoryNode>(({ node, def, extensions, resolvedModel, isolation }) => {
 				if (node.kind === "command") {
 					const decision = decisionPlan?.decisions.get(node.node_id);
-					return { kind: "command" as const, node, ...(decision ? { decision } : {}) };
+					return { kind: "command", node, ...(decision ? { decision } : {}) };
 				}
-				const tools = def.tools.split(",").map(tool => tool.trim()).filter(Boolean);
+				const tools = parseToolList(def.tools);
 				if (!/^[^\s/:\0]+\/[^\s/\0]+(?:\/[^\s/\0]+)*$/.test(resolvedModel.model)) {
 					throw new Error(`Node ${node.node_id}: model must resolve to a full provider/model ID (got ${JSON.stringify(resolvedModel.model)})`);
 				}
@@ -1864,25 +1892,23 @@ export class BootstrapService {
 				if (!isThinkingLevel(thinking)) {
 					throw new Error(`Node ${node.node_id}: model ${resolvedModel.model} has no valid resolved thinking level; declare a thinking level in the persona or model alias before publishing`);
 				}
+				const skillNames = effectiveAllowedSkills(def.allowedSkills, isolation);
 				return {
 					node, decision: decisionPlan?.decisions.get(node.node_id), persona_name: def.name, persona_file: def.file,
 					system_prompt: def.systemPrompt, model: resolvedModel.model,
 					thinking,
-					tools: tools.length ? { mode: "declared" as const, names: tools } : { mode: "inherit" as const },
-					skills: (() => {
-						const names = effectiveAllowedSkills(def.allowedSkills, isolation);
-						return names === undefined ? { mode: "inherit" as const } : { mode: "declared" as const, names };
-					})(),
+					tools: tools.length ? { mode: "declared", names: tools } : { mode: "inherit" },
+					skills: skillNames === undefined ? { mode: "inherit" } : { mode: "declared", names: skillNames },
 					extensions: {
-						mode: (isolation.inheritExtensions ? "inherit" : "isolated") as "isolated" | "inherit",
+						mode: isolation.inheritExtensions ? "inherit" : "isolated",
 						declared: def.extensions ?? [],
 						paths: [...new Set(extensions)],
 					},
 					mcp: {
-						mode: (isolation.inheritMcp ? "inherit" : "disabled") as "disabled" | "inherit",
+						mode: isolation.inheritMcp ? "inherit" : "disabled",
 					},
 					context_files: {
-						mode: (isolation.contextFiles ? "inherit" : "disabled") as "disabled" | "inherit",
+						mode: isolation.contextFiles ? "inherit" : "disabled",
 					},
 				};
 			}),
@@ -2084,7 +2110,7 @@ export class BootstrapService {
 					def: { name: entry.node.node_id, description: "", tools: "", systemPrompt: "", file: "", allowedSkills: undefined as string[] | undefined },
 					extensions: [] as string[],
 					resolvedModel: { model: "(none)", thinking: undefined as string | undefined },
-					isolation: { inheritExtensions: false, inheritMcp: false, inheritSkills: false, contextFiles: true } as ResolvedNodeIsolation,
+					isolation: COMMAND_NODE_ISOLATION,
 				};
 			}
 			const agentEntry = entry as Exclude<(typeof definition.agents)[number], { kind: "command" }>;
@@ -2112,7 +2138,7 @@ export class BootstrapService {
 				}
 				mcpMode = rawMcp.mode;
 			}
-			const rawContextFiles = (agentEntry as { context_files?: unknown }).context_files;
+			const rawContextFiles: unknown = agentEntry.context_files;
 			let contextFilesMode: "disabled" | "inherit" | undefined;
 			if (rawContextFiles !== undefined) {
 				if (!isRecord(rawContextFiles) || (rawContextFiles.mode !== "disabled" && rawContextFiles.mode !== "inherit")) {
@@ -2171,7 +2197,7 @@ export class BootstrapService {
 			? mapped.map(({ node, def }) => node.kind === "command" ? null : (def.allowedSkills ?? null))
 			: undefined;
 		const thinking = mapped.map(({ node, resolvedModel }) => node.kind === "command" ? null : (resolvedModel.thinking ?? null));
-		const isolation = mapped.some(({ node, isolation }) => node.kind !== "command" && (isolation.inheritExtensions || isolation.inheritMcp || isolation.inheritSkills || !isolation.contextFiles))
+		const isolation = mapped.some(({ node, isolation }) => node.kind !== "command" && hasNonDefaultIsolation(isolation))
 			? mapped.map(({ node, isolation }) => node.kind === "command" ? null : { inheritExtensions: isolation.inheritExtensions, inheritMcp: isolation.inheritMcp, inheritSkills: isolation.inheritSkills, contextFiles: isolation.contextFiles })
 			: undefined;
 
@@ -2582,7 +2608,7 @@ export class BootstrapService {
 							coms_dir: this.env.PI_COMS_DIR ?? join(this.home, ".pi", "coms"), coms_project: manifest.coms_project,
 							instance_id: entry.instance_id, node_id: node.node_id, persona_name: def.name, attempt_id: entry.attempt_id,
 							persona: def.systemPrompt, expected_model: entry.expected_model,
-							tools: def.tools.split(",").map(tool => tool.trim()).filter(Boolean), sub_task: node.sub_task,
+							tools: parseToolList(def.tools), sub_task: node.sub_task,
 							topology: prepared.topology, step: node.step, predecessor: entry.predecessor, successor: entry.successor,
 							...(prepared.topology === "graph" ? { inbound_edges: inbound[i], outbound_edges: outbound[i] } : {}),
 							dependency_policy: node.dependency_policy,

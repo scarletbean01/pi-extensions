@@ -354,7 +354,7 @@ function projectAgentPolicies(agentEntry: Exclude<RetainedAgent, { kind: "comman
 				? "Inherits live Pi MCP servers at launch."
 				: "Pre-change version: inherits live Pi MCP servers at launch.",
 		};
-	const contextFilesMode = (agentEntry as { context_files?: { mode: "disabled" | "inherit" } }).context_files?.mode;
+	const contextFilesMode = agentEntry.context_files?.mode;
 	const context_files = contextFilesMode === "disabled"
 		? { mode: "disabled" as const, explanation: "Project context files disabled (--no-context-files)." }
 		: {
