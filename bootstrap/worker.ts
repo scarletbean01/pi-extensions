@@ -75,7 +75,7 @@ function staticExecutionContract(config: WorkerConfig): string {
 	const lines = [
 		"## Bootstrap execution contract",
 		executionModeLine(config),
-		"Report status honestly: success means the task is done; partial means gaps remain (a dependant that requires success will not start); failure means you could not do it.",
+		"Attempt status: success: all required assignment criteria are met; partial: usable work was delivered, non-mandatory criteria are unmet, and a dependent requiring success will not start; failure: no usable result was produced or a mandatory criterion failed.",
 		"Call bootstrap_complete exactly once per assigned attempt with status, summary, and optional detail/outputs/artifacts/metrics/warnings/next_steps.",
 		"Call bootstrap_complete on its own as a separate step, not alongside other tool calls.",
 		"That tool persists your result and routes downstream handoffs automatically.",
@@ -88,7 +88,7 @@ function staticExecutionContract(config: WorkerConfig): string {
 		);
 	}
 	lines.push(
-		"If you cannot finish, call bootstrap_complete with status failure.",
+		"If a tool error or blocker prevents completion and you can still act, call bootstrap_complete with partial or failure as defined above. Unexpected Agent termination is recorded externally.",
 		"After calling bootstrap_complete for an attempt, do not start more work until a new attempt is assigned or the session ends.",
 	);
 	return lines.join("\n");
@@ -2019,7 +2019,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 	const completeToolDefinition = (includeDirectionConflict: boolean) => ({
 		name: "bootstrap_complete",
 		label: "Bootstrap Complete",
-		description: "Save your final result and route handoffs (chain, fan-out/join, or decision) once finished. Delivery means queued, not accepted by the successor. On delivery failure, call again to retry undelivered edges (the saved result is kept).",
+		description: "Save your result and route handoffs (chain, fan-out/join, decision). Delivery means queued, not accepted by the successor. On delivery failure, call again for undelivered edges; the saved result is kept.",
 		parameters: Type.Object({
 			...resultFields,
 			detail: Type.Optional(Type.String()),
@@ -2028,7 +2028,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 					direction_conflict: Type.Optional(Type.String({
 						minLength: 1,
 						maxLength: 2000,
-						description: "Explain human guidance that cannot be reconciled with the assignment or bound route. Submit failure, not a verdict.",
+						description: "Human guidance that conflicts with the assignment or bound route. Submit failure, not a verdict.",
 					})),
 				}
 				: {}),
@@ -2611,12 +2611,12 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 
 	pi.registerTool({
 		name: "bootstrap_request_direction", label: "Bootstrap Request Direction",
-		description: "Ask a human for direction when your assignment is unclear or needs a decision you must not guess. Offer a nonempty subset of your plan choices (all required ones included); a human selects one or explicitly declines. Your work waits here with no deadline of its own, then continues. A decline permits only work your assignment and plan already authorize; otherwise report that you cannot proceed. Only a node enabled by its definition may ask.",
+		description: "If enabled, ask a human to clarify the assignment or make a decision you must not guess. Offer a nonempty subset of plan choices, including all required choices. Wait without a deadline for a choice or explicit decline. If declined, do only authorized work or report that you cannot proceed.",
 		parameters: Type.Object({
 			question: Type.String({ description: "What you need decided" }),
 			reason: Type.String({ description: "Why you cannot decide this yourself" }),
-			evidence: Type.Optional(Type.Array(Type.String(), { description: "Evidence or references the human should see" })),
-			choices: Type.Array(Type.String(), { description: "choice_id values from your plan choices to offer" }),
+			evidence: Type.Optional(Type.Array(Type.String(), { description: "Evidence or references for the human" })),
+			choices: Type.Array(Type.String(), { description: "Plan choice_id values to offer" }),
 			recommendation: Type.Optional(Type.Object({ choice_id: Type.String(), rationale: Type.Optional(Type.String()) })),
 		}),
 		executionMode: "sequential",
@@ -2707,12 +2707,12 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 	pi.registerTool({
 		name: "bootstrap_read_input",
 		label: "Bootstrap Read Input",
-		description: "Retrieve full bounded slices of your immutable task input, the upstream-results index, an earlier node's (or earlier attempt's) full result, or a verified upstream file artifact.",
+		description: "Read bounded slices of immutable task input, the upstream-results index, an earlier node or attempt's full result, or a verified upstream file artifact.",
 		parameters: Type.Object({
 			kind: Type.Union([Type.Literal("task_input"), Type.Literal("upstream_index"), Type.Literal("result"), Type.Literal("artifact")]),
 			attempt_id: Type.Optional(Type.String({ description: "Select a specific earlier attempt for kind=result" })),
-			node_id: Type.Optional(Type.String({ description: "Target node_id or instance_id (required for kind=\"result\", optional for kind=\"artifact\" hash verification)" })),
-			path: Type.Optional(Type.String({ description: "Artifact path relative to project_cwd (required for kind=\"artifact\")" })),
+			node_id: Type.Optional(Type.String({ description: "node_id or instance_id (required for result; optional for artifact hash check)" })),
+			path: Type.Optional(Type.String({ description: "Path relative to project_cwd (required for artifact)" })),
 			offset: Type.Optional(Type.Integer({ minimum: 0, description: "UTF-8 byte offset (default 0)" })),
 			max_bytes: Type.Optional(Type.Integer({ minimum: 1, maximum: 65536, description: "Max bytes to return (default 32768, max 65536)" })),
 		}),
@@ -2745,11 +2745,11 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 	pi.registerTool({
 		name: "bootstrap_verify",
 		label: "Bootstrap Verify",
-		description: "Record or run a verification check with before/after repository content snapshots (including untracked files). Historical checks are preserved; edits during a check or unestablished scopes mark applicability unknown (unverified), and edits after a check mark applicability stale.",
+		description: "Record or run a check with before/after repository snapshots (including untracked files). Keep check history; edits during a check or unknown scope make it unverified, and later edits make it stale.",
 		parameters: Type.Object({
 			action: Type.Union([Type.Literal("start"), Type.Literal("finish"), Type.Literal("run"), Type.Literal("status")]),
 			check_id: Type.Optional(Type.String({ description: "Check identifier (required for start, finish, run)" })),
-			scope: Type.Optional(Type.Array(Type.String(), { description: "Optional reliable relative paths/globs for this check; omit for conservative full-project snapshot" })),
+			scope: Type.Optional(Type.Array(Type.String(), { description: "Relative paths/globs for this check; omit for a full-project snapshot" })),
 			result: Type.Optional(Type.Union([Type.Literal("pass"), Type.Literal("fail"), Type.Literal("error")], { description: "Check outcome (required for finish)" })),
 			command: Type.Optional(Type.String({ description: "Shell command (only for action=\"run\" when bash is allowed)" })),
 			detail: Type.Optional(Type.String()),
@@ -2842,7 +2842,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 					type: "custom_message",
 					customType: "bootstrap-completion-reminder",
 					content: `Attempt ${attemptLabel} is still active and has not recorded a result via bootstrap_complete.${revisionNote} ` +
-						`Do not redo work you already completed in this attempt; finish any remaining work for ${attemptLabel} and call bootstrap_complete with your structured result (or status: "failure" if you cannot finish).`,
+						`Do not redo work you already completed in this attempt; finish any remaining work for ${attemptLabel} and call bootstrap_complete with your structured result. Use partial if usable work was delivered but non-mandatory criteria are unmet, and failure if no usable result exists or a mandatory criterion failed.`,
 					display: true,
 				},
 			],

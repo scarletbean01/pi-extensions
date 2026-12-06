@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
@@ -768,11 +769,14 @@ test("an unresolved predecessor is waited on, never replayed past: no handoff me
 	assert.equal(existsSync(resultPath(f.root, "a2-second")), false);
 });
 
-test("worker instructions explain what each outcome means for dependants", async t => {
+test("execution contract states one Attempt status rule and reports blockers only while the Agent can still act", async t => {
 	const f = fixture(t);
 	await f.start();
 	const { systemPrompt } = await f.hooks.get("before_agent_start")!({ systemPrompt: "BASE" });
-	assert.match(systemPrompt, /success means the task is done; partial means gaps remain \(a dependant that requires success will not start\); failure means you could not do it/);
+	assert.match(systemPrompt, /Attempt status: success: all required assignment criteria are met; partial: usable work was delivered, non-mandatory criteria are unmet, and a dependent requiring success will not start; failure: no usable result was produced or a mandatory criterion failed/);
+	assert.doesNotMatch(systemPrompt, /\bdependant\b|If you cannot finish, call bootstrap_complete with status failure/);
+	assert.match(systemPrompt, /If a tool error or blocker prevents completion and you can still act, call bootstrap_complete with partial or failure as defined above/);
+	assert.match(systemPrompt, /Unexpected Agent termination is recorded externally/);
 });
 
 test("a version 1 follower keeps the original behavior: an upstream failure is recorded as its own failure result", async t => {
@@ -1806,5 +1810,37 @@ test("worker claims pre-existing unclaimed offer when release.json is already pr
 		assert.equal(existsSync(handoffClaimPath(root, "a3-join")), false);
 		assert.equal(shutdowns, 1);
 		assert.equal(readJson<{ rejections: Array<{ kind: string; severity: string }> }>(handoffRejectionsPath(root, "a3-join", "a2-right")).rejections[0]?.severity, "integrity");
+	}
+});
+
+test("registered Bootstrap tool definitions shrink without changing parameter schemas", async t => {
+	const direct = fixture(t);
+	const managed = fixture(t, {
+		factory_managed: {
+			version: 1, factory_id: "fac-1", factory_name: "demo", input_id: "in-1", attempt_id: "att-1",
+			request_id: "req-1", bound_version: "v1", canonical_checkout: direct.root, checkout_key: "dev:1:ino:1",
+			state_db_path: join(direct.root, "state.db"), coord_db_path: join(direct.root, "coord.db"),
+		},
+		intervention: { choices: [{ choice_id: "ok", label: "OK" }] },
+	});
+	await direct.start();
+	await managed.start();
+
+	// Pre-trim baselines: tool name, hash of description-free parameters, serialized tool length.
+	const baselines = [
+		[direct, "bootstrap_complete", "d89920dafbacb709ff71696ecff1a698faacb781505d69d0e09142286f284758", 1954],
+		[managed, "bootstrap_complete", "cbb2f2ff42e5be9b2d2e2e448d2ee9acdeb7ad9db844feef714f6f7bece118d7", 2196], // With direction_conflict.
+		[direct, "bootstrap_read_input", "da498b1e0373cf00e52b4f24da5a328b533783b058652fc672e295ea5ff36f03", 1237],
+		[direct, "bootstrap_verify", "68e13813bee1671acf693d1f8098510c578e13fde767bcd8bab2fe5ea6d6ba0d", 1391],
+		[managed, "bootstrap_request_direction", "0c0a72339e4f322cf1dff183447f55456e5b2f34059bff731a57f83713f621b1", 1179],
+	] as const;
+	for (const [fixture, name, schemaHash, baselineLength] of baselines) {
+		const tool = fixture.tools.get(name);
+		assert.ok(tool, `${name} must be registered`);
+		const { description, parameters } = tool;
+		const schema = JSON.stringify(parameters, (key, value) => key === "description" && typeof value === "string" ? undefined : value);
+		assert.equal(createHash("sha256").update(schema).digest("hex"), schemaHash, `${name} parameter schema changed`);
+		const length = JSON.stringify({ name, description, parameters }).length;
+		assert.ok(length < baselineLength, `${name} serialized length ${length} should be below ${baselineLength}`);
 	}
 });

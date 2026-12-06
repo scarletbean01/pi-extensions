@@ -3014,6 +3014,9 @@ test("agent_before_settle issues at most one bounded completion reminder per att
 	assert.equal(first?.entries?.length, 1);
 	assert.equal(first?.entries?.[0]?.customType, "bootstrap-completion-reminder");
 	assert.match(first?.entries?.[0]?.content ?? "", /Attempt a1-n1\.1 is still active/);
+	const reminder: string = first?.entries?.[0]?.content ?? "";
+	assert.match(reminder, /Use partial if usable work was delivered but non-mandatory criteria are unmet, and failure if no usable result exists or a mandatory criterion failed/);
+	assert.doesNotMatch(reminder, /or status: "failure" if you cannot finish/);
 	// Second invocation on the same attempt is bounded and returns undefined so agent_settled fails closed.
 	assert.equal(await beforeSettle({ outcome: "completed", entries: [] }, builder.context), undefined);
 
