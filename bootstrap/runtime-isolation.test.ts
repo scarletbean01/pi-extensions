@@ -246,8 +246,10 @@ export default function (pi) {
 	let instanceId = "";
 	let startupMessage = "";
 
+	// Omitting `skills:` now launches with an empty allowlist (and its startup message) unless `inherit_skills: true` opts in.
+	const advertisesAllowedSkills = (frontmatter: string) => /^skills:/m.test(frontmatter) || !/^inherit_skills:\s*true\s*$/m.test(frontmatter);
 	if (opts.mode === "standalone") {
-		const hasSkillsFlag = /^skills:/m.test(opts.frontmatter);
+		const hasSkillsFlag = advertisesAllowedSkills(opts.frontmatter);
 		const request: GenerateRequest = {
 			topology: "chain",
 			task: "Test Pi isolation runtime",
@@ -341,7 +343,7 @@ export default function (pi) {
 
 	const entry = groups.find(g => g.instanceId === instanceId)!;
 	assert.ok(entry, "worker group was spawned");
-	const hasSkillsFlag = opts.mode === "standalone" && /^skills:/m.test(opts.frontmatter);
+	const hasSkillsFlag = opts.mode === "standalone" && advertisesAllowedSkills(opts.frontmatter);
 	const deadline = Date.now() + 25_000;
 	while (
 		!existsSync(readyPath(sessionDir, instanceId))
@@ -409,7 +411,7 @@ test("real Pi with inherit_extensions: true only loads ambient extensions while 
 	assert.equal(existsSync(result.ambientExtMarker), true, "ambient global extension must load under inherit_extensions: true");
 	assert.equal(existsSync(result.ambientMcpMarker), false, "ambient global MCP server must remain blocked under --no-mcp");
 	assert.equal(existsSync(result.personaExtMarker), true, "persona-declared extension must also load");
-	assert.ok(result.captured.skillNames.includes("ambient-skill"), `ambient skill must load when skills omitted: ${result.captured.skillNames.join(",")}`);
+	assert.equal(result.captured.skillNames.includes("ambient-skill"), false, `omitted skills: advertises no ambient skill even with inherit_extensions: true: ${result.captured.skillNames.join(",")}`);
 	assert.ok(result.captured.registeredTools.includes("ambient_tool"));
 	assert.equal(result.captured.activeTools.includes("codemode"), false, "codemode must not be active when --no-mcp is set");
 	assert.ok(result.captured.registeredTools.includes("persona_tool"));
@@ -417,16 +419,27 @@ test("real Pi with inherit_extensions: true only loads ambient extensions while 
 	assert.deepEqual(result.iso.homeLeaks(), []);
 });
 
-test("real Pi inherits ambient extensions, MCP, and skills when persona opts in via inherit_extensions and inherit_mcp", { timeout: 60_000 }, async t => {
+test("real Pi launched via BootstrapService advertises no ambient skills when skills is omitted and all of them under inherit_skills: true", { timeout: 120_000 }, async t => {
+	const omitted = await runGeneratedPiIsolationScenario(t, { frontmatter: "", mode: "standalone" });
+	if (!omitted) return;
+	assert.deepEqual(omitted.captured.skillNames, [], `omitted skills: must send no <available_skills> entries: ${omitted.captured.skillNames.join(",")}`);
+	assert.deepEqual(omitted.iso.homeLeaks(), []);
+	const inherited = await runGeneratedPiIsolationScenario(t, { frontmatter: "inherit_skills: true\n", mode: "standalone" });
+	if (!inherited) return;
+	assert.ok(inherited.captured.skillNames.includes("ambient-skill"), `inherit_skills: true must advertise ambient skills: ${inherited.captured.skillNames.join(",")}`);
+	assert.deepEqual(inherited.iso.homeLeaks(), []);
+});
+
+test("real Pi inherits ambient extensions, MCP, and skills when persona opts in via inherit_extensions, inherit_mcp and inherit_skills", { timeout: 60_000 }, async t => {
 	const result = await runGeneratedPiIsolationScenario(t, {
-		frontmatter: "inherit_extensions: true\ninherit_mcp: true\n",
+		frontmatter: "inherit_extensions: true\ninherit_mcp: true\ninherit_skills: true\n",
 		mode: "standalone",
 	});
 	if (!result) return;
 	assert.equal(existsSync(result.ambientExtMarker), true, "ambient global extension must load under inherit_extensions: true");
 	assert.equal(existsSync(result.ambientMcpMarker), true, "ambient global MCP server must start under inherit_mcp: true");
 	assert.equal(existsSync(result.personaExtMarker), true, "persona-declared extension must also load");
-	assert.ok(result.captured.skillNames.includes("ambient-skill"), `ambient skill must load when skills omitted: ${result.captured.skillNames.join(",")}`);
+	assert.ok(result.captured.skillNames.includes("ambient-skill"), `ambient skill must load under inherit_skills: true: ${result.captured.skillNames.join(",")}`);
 	assert.ok(result.captured.registeredTools.includes("ambient_tool"));
 	assert.ok(result.captured.registeredTools.includes("persona_tool"));
 	assert.ok(result.captured.registeredTools.includes("bootstrap_complete"));

@@ -41,8 +41,10 @@ export interface AgentDef {
 	thinking?: string;
 	/** Additional extension names or paths from CSV frontmatter. */
 	extensions?: string[];
-	/** Allowed skill names. An omitted list keeps all discovered skills. */
+	/** Allowed skill names. Omitted advertises none (`--no-skills`) unless `inherit_skills` opts in. */
 	allowedSkills?: string[];
+	/** Opt-in escape hatch to keep every ambient Pi skill when `skills:` is omitted (`--no-skills` omitted when true). */
+	inherit_skills?: boolean;
 	/** Opt-in escape hatch to inherit ambient Pi extensions (`--no-extensions` omitted when true). */
 	inherit_extensions?: boolean;
 	/** Opt-in escape hatch to inherit ambient Pi MCP servers (`--no-mcp` omitted when true). */
@@ -106,7 +108,7 @@ export function parseAgentFile(filePath: string): AgentDef | null {
 		const { fields: frontmatter, body, duplicateKeys } = parseFrontmatter(raw);
 		const resolvedPath = resolve(filePath);
 		const frontmatterErrors: Record<string, string> = {};
-		const parseBooleanField = (key: "inherit_extensions" | "inherit_mcp"): boolean | undefined => {
+		const parseBooleanField = (key: "inherit_extensions" | "inherit_mcp" | "inherit_skills"): boolean | undefined => {
 			if (duplicateKeys?.has(key)) {
 				frontmatterErrors[key] = `${resolvedPath} ("${key}"): duplicate frontmatter key is not allowed.`;
 				return undefined;
@@ -121,6 +123,7 @@ export function parseAgentFile(filePath: string): AgentDef | null {
 		};
 		const inheritExtensions = parseBooleanField("inherit_extensions");
 		const inheritMcp = parseBooleanField("inherit_mcp");
+		const inheritSkills = parseBooleanField("inherit_skills");
 
 		const agentDef: AgentDef = {
 			name: frontmatter.name || basename(filePath, ".md"),
@@ -139,6 +142,7 @@ export function parseAgentFile(filePath: string): AgentDef | null {
 				: {}),
 			...(inheritExtensions !== undefined ? { inherit_extensions: inheritExtensions } : {}),
 			...(inheritMcp !== undefined ? { inherit_mcp: inheritMcp } : {}),
+			...(inheritSkills !== undefined ? { inherit_skills: inheritSkills } : {}),
 			...(Object.keys(frontmatterErrors).length > 0 ? { frontmatterErrors } : {}),
 			contentSha256: createHash("sha256").update(raw, "utf8").digest("hex"),
 		};

@@ -398,7 +398,7 @@ export function formatPlan(plan: PlanPreview, width = 100): string {
 			: `- ${agent.instance_id}${agent.step ? ` (step ${agent.step})` : ""}: ${agent.node_id.toLowerCase() === (agent.persona_name ?? agent.node_id).toLowerCase() ? "" : `node ${agent.node_id}, `}persona ${agent.persona_name} from ${agent.persona_file}${agent.persona_source ? ` [${agent.persona_source}]` : ""}` +
 				`\n  model ${agent.model}; thinking ${agent.thinking ?? "(default)"}; tools ${(agent.tools ?? []).join(", ") || "(unrestricted)"}${agent.extensions?.length ? `; extensions ${agent.extensions.join(", ")}` : ""}` +
 				`; allowed skills: ${agent.allowed_skills === undefined ? "all" : agent.allowed_skills.join(", ") || "none"}` +
-				`${agent.inherit_extensions || agent.inherit_mcp ? `; inherit: ${[agent.inherit_extensions ? "extensions" : "", agent.inherit_mcp ? "mcp" : ""].filter(Boolean).join(", ")}` : ""}`) +
+				`${agent.inherit_extensions || agent.inherit_mcp || agent.inherit_skills ? `; inherit: ${[agent.inherit_extensions ? "extensions" : "", agent.inherit_mcp ? "mcp" : "", agent.inherit_skills ? "skills" : ""].filter(Boolean).join(", ")}` : ""}`) +
 			`${agent.role ? `\n  role: ${clip(agent.role, 160)}` : ""}` +
 			`${agent.ownership?.length ? `\n  ownership: ${clip(agent.ownership.join(", "), 160)}` : ""}` +
 			`${agent.read_paths?.length ? `\n  read_paths: ${clip(agent.read_paths.join(", "), 160)}` : ""}` +

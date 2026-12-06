@@ -214,19 +214,23 @@ test("a dry run shows each persona's allowed skills without checking discovery o
 	writeFileSync(join(dir, "reviewer.md"), '---\nmodel: provider/model\nskills: "missing-skill, Review"\n---\nReview.');
 	writeFileSync(join(dir, "scout.md"), "---\nmodel: provider/model\nskills:\n---\nScout.");
 	writeFileSync(join(dir, "general.md"), "---\nmodel: provider/model\n---\nHelp.");
+	writeFileSync(join(dir, "ambient.md"), "---\nmodel: provider/model\ninherit_skills: true\n---\nHelp with every ambient skill.");
 	const result = await f.call("bootstrap_generate", {
 		topology: "team", task: "Review", project_cwd: f.cwd, dry_run: true,
 		agents: [
 			{ persona: "reviewer", sub_task: "Review it", skills: ["override"] },
 			{ persona: "scout", sub_task: "Scout it" },
 			{ persona: "general", sub_task: "Help out" },
+			{ persona: "ambient", sub_task: "Help broadly" },
 		],
 	});
 	assert.equal(result.isError, undefined, text(result));
-	assert.deepEqual(result.details.plan.agents.map((agent: any) => agent.allowed_skills), [["missing-skill", "Review"], [], undefined]);
+	// Omitted skills: advertises none (same as an empty list); only inherit_skills: true keeps every ambient skill.
+	assert.deepEqual(result.details.plan.agents.map((agent: any) => agent.allowed_skills), [["missing-skill", "Review"], [], [], undefined]);
+	assert.deepEqual(result.details.plan.agents.map((agent: any) => agent.inherit_skills), [false, false, false, true]);
 	assert.match(text(result), /allowed skills: missing-skill, Review/);
-	assert.match(text(result), /allowed skills: none/);
-	assert.match(text(result), /allowed skills: all/);
+	assert.equal(text(result).match(/allowed skills: none/g)?.length, 2);
+	assert.match(text(result), /allowed skills: all; inherit: skills/);
 });
 
 test("bootstrap_generate rejects a skill named none during planning in both launch modes", async t => {

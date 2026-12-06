@@ -4294,7 +4294,7 @@ test("Slice 3 (ticket 04): bootstrap_status for a factory-managed run shows boun
 	mkdirSync(join(cwd, "extensions"), { recursive: true });
 	mkdirSync(bin, { recursive: true });
 	writeFileSync(join(cwd, "extensions", "coms.ts"), "export default function () {}\n");
-	writeFileSync(join(cwd, ".pi", "agents", "worker.md"), "---\nname: worker\ntools: read\n---\nWork.\n");
+	writeFileSync(join(cwd, ".pi", "agents", "worker.md"), "---\nname: worker\ntools: read\ninherit_skills: true\n---\nWork.\n");
 	writeFileSync(join(bin, "pi"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
 	writeFileSync(join(bin, "herdr"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
 	const savedEnv = Object.fromEntries(["HOME", "PATH", "PI_CODING_AGENT_DIR", "PI_BOOTSTRAP_STATE_DIR", "PI_FACTORY_STATE_DIR", "PI_COMS_DIR", "PI_FACTORY_COORDINATION_DIR", "HERDR_ENV", "HERDR_PANE_ID"].map(key => [key, process.env[key]]));
@@ -4407,7 +4407,7 @@ test("Slice 4 (ticket 04): a killed launch of a later-version input keeps its bo
 		mkdirSync(join(repo, ".pi", "agents"), { recursive: true });
 		mkdirSync(join(repo, "extensions"), { recursive: true });
 		writeFileSync(join(repo, "extensions", "coms.ts"), "export default function () {}\n");
-		writeFileSync(join(repo, ".pi", "agents", "worker.md"), "---\nname: worker\ntools: read\n---\nWorker.\n");
+		writeFileSync(join(repo, ".pi", "agents", "worker.md"), "---\nname: worker\ntools: read\ninherit_skills: true\n---\nWorker.\n");
 		const stateDir = join(root, `bs-${killPhase}`);
 		const db = join(root, `fs-${killPhase}`, "factories.sqlite");
 		const svc = new BootstrapService({ exec: async () => ({ code: 0, stdout: "", stderr: "" }), extensionDir, stateDir, home: iso.home, env: baseEnv });
@@ -5168,7 +5168,7 @@ function toolObserver(t: test.TestContext, fix: ReturnType<typeof launchFixture>
 async function releasedRun(t: test.TestContext, options: { complete?: boolean } = {}) {
 	const fix = launchFixture(t);
 	const { cwd, open } = fix;
-	writeFileSync(join(cwd, ".pi", "agents", "builder.md"), "---\nname: builder\ntools: read\nmodel: test-provider/m1:low\n---\nV1 prompt.\n");
+	writeFileSync(join(cwd, ".pi", "agents", "builder.md"), "---\nname: builder\ntools: read\ninherit_skills: true\nmodel: test-provider/m1:low\n---\nV1 prompt.\n");
 	const draft: GenerateRequest = { project_cwd: cwd, topology: "graph", task: "V1", agents: [{ persona: "builder", node_id: "build", sub_task: "Build" }] };
 	const fac = open()({ action: "publish", name: "report-fac", draft, sessionModel });
 	const auth = createManagerAuthority({ pi_session_id: "mgr-report" });

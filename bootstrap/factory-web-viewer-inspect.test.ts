@@ -398,6 +398,8 @@ test("Inspect definition and versions report restore provenance, runtime assumpt
 
 test("Inspect node configuration shows labelled fields for agent, command, join, decision, policies, checks, and limits", async t => {
 	const f = serviceFixture(t, ["builder", "reviewer"]);
+	// The builder persona opts in to ambient skills so the viewer's inherited-skills rendering stays covered.
+	writeFileSync(join(f.cwd, ".pi", "agents", "builder.md"), "---\nname: builder\ntools: read,bash\ninherit_skills: true\n---\nExact persona builder\n");
 	writeFileSync(join(f.cwd, ".pi", "agents", "checker.md"), "---\nname: checker\nskills: \n---\nExact persona checker\n");
 	writeFileSync(join(f.cwd, ".pi", "agents", "skilled.md"), "---\nname: skilled\nskills: skill-a, skill-b\nextensions: coms\n---\nExact persona skilled\n");
 	mkdirSync(join(f.cwd, ".pi", "skills", "skill-a"), { recursive: true });
