@@ -1056,7 +1056,7 @@ export function summarizeNodePolicies(definition: Definition): Record<string, Fa
 			? "Isolated (--no-extensions); loads only Coms, worker, and declared additions; extension contents are not snapshotted"
 			: "Inherits live Pi extensions plus declared additions; extension contents are not snapshotted";
 		const mcpPolicy = (agentEntry as { mcp?: { mode: "disabled" | "inherit" } }).mcp;
-		const contextFilesPolicy = (agentEntry as { context_files?: { mode: "disabled" | "inherit" } }).context_files;
+		const contextFilesMode = agentEntry.context_files?.mode;
 		out[agentEntry.node.node_id] = {
 			node_id: agentEntry.node.node_id,
 			persona_name: agentEntry.persona_name,
@@ -1079,11 +1079,14 @@ export function summarizeNodePolicies(definition: Definition): Record<string, Fa
 					? { mode: "disabled" as const, note: "MCP disabled (--no-mcp)" }
 					: { mode: "inherit" as const, note: "Inherits live Pi MCP servers at launch" },
 			} : {}),
-			...(contextFilesPolicy ? {
-				context_files: contextFilesPolicy.mode === "disabled"
-					? { mode: "disabled" as const, note: "Project context files disabled (--no-context-files)" }
-					: { mode: "inherit" as const, note: "Loads repository context files at launch" },
-			} : {}),
+			context_files: contextFilesMode === "disabled"
+				? { mode: "disabled", note: "Project context files disabled (--no-context-files)" }
+				: {
+					mode: "inherit",
+					note: contextFilesMode === "inherit"
+						? "Loads repository context files at launch"
+						: "No context-file policy recorded; loads repository context files at launch.",
+				},
 			...(agentEntry.node.intervention ? { intervention: agentEntry.node.intervention } : {}),
 		};
 	}

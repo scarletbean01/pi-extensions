@@ -33,6 +33,23 @@ test("a rejected review revises the same two agents and approval finalizes both"
 	await builder.complete(complete("Unexpected editing while parked")).catch(() => undefined);
 	assert.match(states(f), /a1-n1 .*Original build.*attempt 1\/3, parked/);
 	const firstReview = await reviewer.deliverNotification(builder);
+	const firstPrompt = firstReview?.systemPrompt;
+	assert.ok(firstPrompt);
+	assert.match(firstPrompt, /^BASE\n\n## Bootstrap execution contract\n/);
+	// ADR 0005: keep the static prefix before Persona, run and node content.
+	const sections = [
+		"Attempt status: success: all required assignment criteria are met; partial: usable work was delivered, non-mandatory criteria are unmet, and a dependent requiring success will not start; failure: no usable result was produced or a mandatory criterion failed.",
+		"Unexpected Agent termination is recorded externally.",
+		"Exact persona second",
+		"Overall run task: Two steps",
+		"Node: n2",
+	];
+	let previous = -1;
+	for (const section of sections) {
+		const index = firstPrompt.indexOf(section);
+		assert.ok(index > previous, `Missing or out-of-order prompt section: ${section}`);
+		previous = index;
+	}
 	await reviewer.complete(complete("Invalid result", "try again"));
 	assert.match(states(f), /a2-n2 .*\[execution running\].*attempt 1\/3/);
 	await reviewer.complete(complete("Add missing coverage", "revise"));
@@ -51,7 +68,7 @@ test("a rejected review revises the same two agents and approval finalizes both"
 		detail: `Builder revision message: ${JSON.stringify(revision?.message?.content)}\nBuilder retrieved feedback: ${JSON.stringify(feedback.details.text)}`,
 	});
 	const nextReview = await reviewer.deliverNotification(builder);
-	assert.equal(nextReview?.systemPrompt, firstReview?.systemPrompt);
+	assert.equal(nextReview?.systemPrompt, firstPrompt, "review attempts must emit byte-identical system prompts");
 	const history = await reviewer.readInput({ kind: "result", node_id: "n2", attempt_id: "a2-n2.1" });
 	await reviewer.complete({
 		...complete("Coverage approved", "approve"),

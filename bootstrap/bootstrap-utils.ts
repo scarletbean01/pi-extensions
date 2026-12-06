@@ -100,6 +100,10 @@ export function parseFrontmatter(raw: string): { fields: Record<string, string>;
 // Agent file scanning
 // ─────────────────────────────────────────────────────────────────────────────
 
+export function parseToolList(tools: string): string[] {
+	return tools.split(",").map(tool => tool.trim()).filter(Boolean);
+}
+
 /**
  * Parse a single agent .md file. Returns null on I/O errors.
  * Missing or empty names fall back to the filename without `.md`.

@@ -2416,6 +2416,10 @@ test("newly published factory versions record extensions/mcp isolation policies,
 	assert.equal(inspectedPre.versions[0]?.digest, preChangeDigest);
 	assert.equal(inspectedPre.node_policies?.build.extensions.mode, "inherit_with_additions");
 	assert.equal(inspectedPre.node_policies?.build.mcp, undefined);
+	assert.deepEqual(inspectedPre.node_policies?.build.context_files, {
+		mode: "inherit",
+		note: "No context-file policy recorded; loads repository context files at launch.",
+	});
 
 	const preAuth = createManagerAuthority({ pi_session_id: "pre-mgr" });
 	openPre()({ action: "resume", factory_id: preChangeFactoryId, authority: preAuth });
