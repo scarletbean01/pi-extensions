@@ -21,7 +21,7 @@ A directory with a `SKILL.md` that Pi advertises to the model by name and descri
 _Avoid_: Plugin, command
 
 **Allowed skills**:
-The skills Pi advertises in a persona's agent prompts. Omitting `skills:` keeps every discovered skill; an explicit empty list advertises none. This saves prompt context; it does not restrict access to skill files.
+The **Skill** entries Pi advertises in a **Persona**'s **Agent** prompts. Omitting `skills:` advertises none unless skill inheritance is explicitly enabled; an explicit empty list also advertises none. This saves prompt context; it does not restrict access to skill files.
 _Avoid_: Skill filter, skill whitelist
 
 **Thinking level**:
@@ -105,6 +105,10 @@ _Avoid_: Retry, try, run (for a single execution)
 **Attempt output**:
 What an attempt recorded as its report when it finished: its status, summary and detail, plus any verification, warnings and next steps it listed. People see it in scrubbed, bounded form. It is not a transcript or a log, and it does not exist until the attempt has finished.
 _Avoid_: Log, transcript, agent message, agent output
+
+**Attempt status**:
+The outcome an **Agent** reports in its **Attempt output**: `success` when all required assignment criteria are met, `partial` when usable work was delivered with non-mandatory criteria unmet, and `failure` when no usable result was produced or a mandatory criterion failed.
+_Avoid_: Execution state (which also covers non-executed states such as blocked, skipped or cancelled), verdict
 
 **Edge**:
 A dependency from a source node to a destination node: the destination needs the source's result.
