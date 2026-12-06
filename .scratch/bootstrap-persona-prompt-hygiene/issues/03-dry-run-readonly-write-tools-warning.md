@@ -4,10 +4,10 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Dry-run planning emits a concise warning naming any read-only **Agent** **Node** (`read_paths` non-empty and `write_paths` omitted/empty) whose **Persona** omits `tools:`.
-- [ ] Dry-run planning emits the warning when a read-only **Agent** **Node**'s **Persona** explicitly includes `edit` or `write` in `tools:`.
-- [ ] Dry-run planning does not emit this warning for read-only **Agent** **Nodes** whose **Persona** declares read-only tools plus `bash` (without `edit` or `write`), nor for **Command nodes** or nodes that declare `write_paths` (or omit `read_paths`).
-- [ ] The warning is purely informational and never prevents launching the planned **Run**.
-- [ ] End-to-end `BootstrapService` planning and launch tests cover omitted `tools:`, explicit `edit`/`write`, `bash`-only read-only **Personas**, writer nodes, and successful launch despite warnings.
+- [x] Dry-run planning emits a concise warning naming any read-only **Agent** **Node** (`read_paths` non-empty and `write_paths` omitted/empty) whose **Persona** omits `tools:`.
+- [x] Dry-run planning emits the warning when a read-only **Agent** **Node**'s **Persona** explicitly includes `edit` or `write` in `tools:`.
+- [x] Dry-run planning does not emit this warning for read-only **Agent** **Nodes** whose **Persona** declares read-only tools plus `bash` (without `edit` or `write`), nor for **Command nodes** or nodes that declare `write_paths` (or omit `read_paths`).
+- [x] The warning is purely informational and never prevents launching the planned **Run**.
+- [x] End-to-end `BootstrapService` planning and launch tests cover omitted `tools:`, explicit `edit`/`write`, `bash`-only read-only **Personas**, writer nodes, and successful launch despite warnings.
