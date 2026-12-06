@@ -2,7 +2,7 @@
 
 Bootstrap personas previously inherited every discovered global and project skill whenever `skills:` was omitted, adding ~3,000+ tokens of ambient skill inventory per turn on typical environments and diverging from `subagent-widget`'s lean no-skills default.
 
-Omitting `skills:` now defaults to no advertised skills (`--no-skills`). Personas and `bootstrap.json` (`inherit_skills: true` / `isolation.inheritSkills: true`) provide an explicit opt-in escape hatch (failing closed if combined with an explicit `skills:` field).
+Omitting `skills:` now defaults to no advertised skills (`--no-skills`). Opt in with `inherit_skills: true` in Persona frontmatter or `isolation.inheritSkills: true` in `bootstrap.json`. Declaring both `inherit_skills: true` and an explicit `skills:` field (even if empty) in the same Persona makes planning fail. An explicit `skills:` field overrides configured `isolation.inheritSkills: true` without error.
 
 ## Considered options
 
