@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, globSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -162,7 +162,13 @@ test("launch docs cover the omitted-skills default, context opt-out, and Attempt
 	assert.match(readme, /`partial`: usable work[^\n]*non-mandatory[^\n]*dependent requiring success/);
 	assert.match(readme, /`failure`: no usable result[^\n]*mandatory criterion failed/);
 	assert.match(readme, /Unexpected Agent termination is recorded externally/);
-	assert.doesNotMatch(readme, /\bdependants?\b|`partial` means gaps remain/i);
+	assert.doesNotMatch(readme, /`partial` means gaps remain/i);
+});
+
+test("Bootstrap and project docs use dependent, not dependant", () => {
+	for (const path of globSync(["docs/**/*.md", "bootstrap/*.md"], { cwd: repoRoot })) {
+		assert.doesNotMatch(readFileSync(join(repoRoot, path), "utf8"), /\bdependants?\b/i, path);
+	}
 });
 
 test("prompt-hygiene release notes and factory version docs cover the upgrade", () => {
