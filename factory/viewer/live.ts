@@ -5,6 +5,7 @@ import {
   assertRegularFileIfExists,
   assertRunEvidenceConsistent,
   resolveRunObservations,
+  type ResolvedRunObservations,
 } from "./attempt-resolution.ts";
 import { headSummary, nodeLink, type TypedAbsence } from "./inspect.ts";
 import { deletionMarkerFields } from "./sanitize.ts";
@@ -15,8 +16,11 @@ function projectGraph(
   factoryId: string,
   release: ReleasedFactoryRun,
   blockedPaths: readonly string[],
+  onRunObservations?: (resolved: ResolvedRunObservations) => void,
 ) {
-  const { observations, depEdges, bound_version, definition } = resolveRunObservations(factoryId, release, blockedPaths);
+  const resolved = resolveRunObservations(factoryId, release, blockedPaths);
+  onRunObservations?.(resolved);
+  const { observations, depEdges, bound_version, definition } = resolved;
   const nodeIds = new Set(definition.agents.map(entry => entry.node.node_id));
   const feedbackEdges: Array<{
     from: string;
@@ -154,6 +158,7 @@ export function liveSnapshot(
   inspection: Inspection,
   releases: ReleasedFactoryRun[],
   blockedPaths: readonly string[] = [],
+  onRunObservations?: (resolved: ResolvedRunObservations) => void,
 ) {
   const { factory, attempts, capacity, head_status } = inspection;
   const deletionFields = deletionMarkerFields(inspection, blockedPaths);
@@ -225,7 +230,7 @@ export function liveSnapshot(
     }
     const attempt = active[0];
     try {
-      const graph = projectGraph(factory.factory_id, releases[0], blockedPaths);
+      const graph = projectGraph(factory.factory_id, releases[0], blockedPaths, onRunObservations);
       const outcome = aggregateRun(graph.nodes.map(node => node.status));
       const baseFields = {
         ...base,
