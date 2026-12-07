@@ -13,3 +13,5 @@
 - [ ] Automated documentation consistency tests verify `/bootsteer` registration and help text, check that updated docs reference **Steering notes** accurately across both `herdr` and `hc` **Host backends**, and enforce `GLOSSARY.md` avoided synonyms (`comment`, `directive`, `prompt patch`) on model-facing descriptions.
 
 Review follow-up (ticket 02): the README sentence "An initial inline token is treated as a `task_id` only when it matches an active steerable run" needs an exception for `list`, which accepts any known run ID, including finished ones.
+
+Review follow-ups (ticket 04): add a test that settles a steered factory run and checks `/factory inspect` still shows its steering (the historical read in factory/operations.ts is untested). Fix HOST.md: the "10 most recent in LLM-facing summaries" wording does not hold for `factory_inspect`, which returns raw JSON with up to 100 notes per run.
