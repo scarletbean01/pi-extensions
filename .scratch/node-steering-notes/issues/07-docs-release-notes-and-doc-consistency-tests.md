@@ -11,3 +11,5 @@
 - [ ] Factory web viewer documentation documents read-only **Steering note** display across `live`, `inspect`, and `output` views, `GET`-only guarantees, and `session_dir_removed` degradation.
 - [ ] Release notes include a clear entry summarizing `/bootsteer` and **Steering notes** across Direct runs, Software factory runs, `/bootgraph`, and the read-only Factory web viewer.
 - [ ] Automated documentation consistency tests verify `/bootsteer` registration and help text, check that updated docs reference **Steering notes** accurately across both `herdr` and `hc` **Host backends**, and enforce `GLOSSARY.md` avoided synonyms (`comment`, `directive`, `prompt patch`) on model-facing descriptions.
+
+Review follow-up (ticket 02): the README sentence "An initial inline token is treated as a `task_id` only when it matches an active steerable run" needs an exception for `list`, which accepts any known run ID, including finished ones.
