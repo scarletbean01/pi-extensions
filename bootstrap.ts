@@ -339,6 +339,8 @@ export default function (pi: ExtensionAPI) {
 
 	let activeAuthority: ManagerAuthority | undefined;
 	let activeBinding: SessionBinding | undefined;
+	let activeProjectCwd: string | undefined;
+	let steeringCompletionCache: { expiresAt: number; cwd: string; entries: ReturnType<BootstrapService["listSteerableRuns"]> } | undefined;
 	let sessionShutDown = false;
 
 	const currentBinding = (ctx: { sessionManager?: { getSessionId?: () => string; getSessionFile?: () => string | undefined } }): SessionBinding => ({
@@ -1838,15 +1840,32 @@ export default function (pi: ExtensionAPI) {
 		const selected = await ctx.ui.select("Select an active Run to steer", choices);
 		return typeof selected === "string" ? runs[choices.indexOf(selected)]?.task_id : undefined;
 	};
+	const attachedSteeringRuns = (ctx: ExtensionCommandContext, taskIds: string[]): ReturnType<BootstrapService["listSteerableRuns"]> =>
+		taskIds.map(taskId => {
+			const manifest = service.store.load(taskId, ctx.cwd, true);
+			return {
+				task_id: manifest.task_id,
+				topology: manifest.topology,
+				status: manifest.status,
+				phase: manifest.phase,
+				project_cwd: manifest.project_cwd,
+				steerable_nodes: service.listSteerableNodes(taskId).length,
+				factory_managed: Boolean(manifest.factory_managed),
+			};
+		});
 	const resolveDefaultSteeringRun = async (
 		ctx: ExtensionCommandContext,
 		allowFinishedAttached = false,
 		interactive = false,
 	): Promise<string | undefined> => {
 		const attached = graphs.attachedTaskIds();
+		const activeRuns = service.listSteerableRuns(ctx.cwd, { failOnUnreadableLocalEvidence: true });
 		const activeAttached = attached.filter(id => service.isSteerableRun(id));
 		if (activeAttached.length === 1) return activeAttached[0]!;
-		const activeRuns = service.listSteerableRuns(ctx.cwd);
+		if (activeAttached.length > 1) {
+			if (interactive) return pickActiveSteeringRun(ctx, attachedSteeringRuns(ctx, activeAttached));
+			throw new Error(`Multiple active runs are attached in /bootgraph (${activeAttached.join(", ")}); specify <task_id>`);
+		}
 		if (activeRuns.length === 1) return activeRuns[0]!.task_id;
 		if (activeRuns.length > 1) {
 			if (interactive) return pickActiveSteeringRun(ctx, activeRuns);
@@ -1892,11 +1911,19 @@ export default function (pi: ExtensionAPI) {
 		ctx.ui.notify(`Added steering note ${created.note_id} for ${created.node_id} in run ${created.task_id} (${deliveryHint}).`, "info");
 	};
 	const bootsteerCompletions = (prefix: string) => {
-		if (inAgentSession()) return null;
+		if (inAgentSession() || !activeProjectCwd) return null;
 		try {
-			const runs = service.listSteerableRuns();
+			const now = Date.now();
+			if (!steeringCompletionCache || steeringCompletionCache.cwd !== activeProjectCwd || now >= steeringCompletionCache.expiresAt) {
+				steeringCompletionCache = {
+					cwd: activeProjectCwd,
+					expiresAt: now + COMPLETION_CACHE_TTL_MS,
+					entries: service.listSteerableRuns(activeProjectCwd),
+				};
+			}
+			const runs = steeringCompletionCache.entries;
 			const runById = new Map(runs.map(run => [run.task_id, run]));
-			const attachedActive = graphs.attachedTaskIds().filter(id => service.isSteerableRun(id));
+			const attachedActive = graphs.attachedTaskIds().filter(id => runById.has(id));
 			const defaultRun = attachedActive.length === 1
 				? attachedActive[0]
 				: runs.length === 1 ? runs[0]!.task_id : undefined;
@@ -1907,12 +1934,12 @@ export default function (pi: ExtensionAPI) {
 			const runItem = (run: typeof runs[number], commandPrefix = "") =>
 				add(`${commandPrefix}${run.task_id}`, run.task_id, `${run.topology} ${run.factory_managed ? "factory" : "direct"}; ${run.steerable_nodes} eligible Agent Nodes`);
 			const nodeItems = (taskId: string, commandPrefix = "") => {
-				for (const node of service.listSteerableNodes(taskId)) {
+				for (const node of service.listSteerableNodes(taskId, activeProjectCwd)) {
 					add(`${commandPrefix}${node.node_id}`, node.node_id, `${node.persona_name}; ${node.state === "waiting_for_human" ? "human-wait" : node.state}; pending ${node.pending_steering}, consumed ${node.consumed_steering}`);
 				}
 			};
 			const noteItems = (taskId: string, commandPrefix = "", partial = "") => {
-				for (const note of service.listSteeringNotes(taskId).filter(item => item.state === "pending" && item.note_id.startsWith(partial))) {
+				for (const note of service.listSteeringNotes(taskId, { cwd: activeProjectCwd }).filter(item => item.state === "pending" && item.note_id.startsWith(partial))) {
 					add(`${commandPrefix}${note.note_id}`, note.note_id, `pending note for node ${note.node_id}`);
 				}
 			};
@@ -1990,7 +2017,9 @@ export default function (pi: ExtensionAPI) {
 						if (!selected) return;
 						taskId = selected;
 					} else if (tokens.length === 1) {
-						if (isActiveSteeringRun(tokens[0]!, ctx)) {
+						if (service.hasRun(tokens[0]!, ctx.cwd)) {
+							taskId = tokens[0]!;
+						} else if (isActiveSteeringRun(tokens[0]!, ctx)) {
 							taskId = tokens[0]!;
 						} else {
 							let defaultRun: string | undefined;
@@ -2091,6 +2120,8 @@ export default function (pi: ExtensionAPI) {
 		revokeManagerAuthority(activeAuthority);
 		sessionShutDown = false;
 		activeBinding = currentBinding(ctx);
+		activeProjectCwd = ctx.cwd;
+		steeringCompletionCache = undefined;
 		// Factory manager capabilities require OS boot/process identity and are created lazily only
 		// when a factory operation is requested; ordinary standalone sessions remain independent.
 		activeAuthority = undefined;
@@ -2140,6 +2171,8 @@ export default function (pi: ExtensionAPI) {
 		revokeManagerAuthority(activeAuthority);
 		activeAuthority = undefined;
 		activeBinding = undefined;
+		activeProjectCwd = undefined;
+		steeringCompletionCache = undefined;
 		sessionShutDown = true;
 		graphs.reset();
 	});
