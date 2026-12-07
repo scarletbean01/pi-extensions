@@ -759,6 +759,7 @@ test("steering docs in README.md and HOST.md document active mid-flight delivery
 		assert.match(doc, /\/bootsteer/, `${label} must document /bootsteer`);
 		assert.match(doc, /bootstrap_complete/, `${label} must document bootstrap_complete steering guard`);
 		assert.match(doc, /Human wait/i, `${label} must document Human wait steering behavior`);
-		assert.match(doc, /steer/i, `${label} must document mid-flight steer delivery`);
+		assert.match(doc, /\bsteer\b/i, `${label} must document mid-flight steer delivery`);
+		assert.match(doc, /unseen|message_start|context/i, `${label} must document unseen poll-claim guard/delivery tracking`);
 	}
 });

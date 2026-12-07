@@ -597,12 +597,176 @@ test("real Pi worker keeps wire systemPrompt byte-identical with startup and mid
 	assert.match(req2.allText, /Mid-flight steer instruction/);
 	assert.match(req2.allText, /Authority boundary:/);
 	assert.match(req3.allText, /Late complete-guard instruction/);
+	assert.equal(req3.allText.split("Late complete-guard instruction").length - 1, 1, "complete_guard note text must not be duplicated into turn context");
 
 	const records = readSteeringRecords(root, { task_id: workerConfig.task_id, run_token: workerConfig.token });
 	assert.equal(records.claims.get(nStartup.note_id)?.delivery_mode, "startup");
 	assert.equal(records.claims.get(nMidFlight.note_id)?.delivery_mode, "steer");
 	assert.equal(records.claims.get(nGuardId)?.delivery_mode, "complete_guard");
 	assert.equal(records.claims.get(nMidFlight.note_id)?.attempt_id, "a1-build.1");
+
+	worker.child.stdin.end();
+	await worker.closed;
+	assert.equal(worker.child.exitCode, 0, out.stderr);
+	assert.deepEqual(iso.homeLeaks(), []);
+});
+
+test("real Pi worker blocks delayed bootstrap_complete when a poll-claimed steer note has not yet entered provider context", { timeout: 60_000 }, async t => {
+	const iso = isolatedPiEnvironment();
+	const root = iso.root;
+	const extensionDir = dirname(dirname(fileURLToPath(import.meta.url)));
+	if (!gate(t, await probeCommand("pi", ["--no-extensions", "--version"], iso.env))) { iso.cleanup(); return; }
+	if (!gate(t, { ok: existsSync(coms), reason: `Coms extension not found at ${coms}` })) { iso.cleanup(); return; }
+	if (!comsOverride && !gate(t, await probeComsSocket(iso.comsDir))) { iso.cleanup(); return; }
+
+	const project = "bootstrap-wire-delayed-steer";
+	const workerConfig: WorkerConfig = {
+		version: 2, task_id: "wire-delayed-steer-1", token: "wire-delayed-token", session_dir: root, project_cwd: root,
+		coms_dir: iso.comsDir, coms_project: project, instance_id: "a1-build", node_id: "build", persona_name: "builder", attempt_id: "a1-build.1",
+		persona: "You are the builder persona.", tools: ["bash"], task: "Ship module cleanly", goal: "Ship module cleanly", sub_task: "Build the module",
+		topology: "chain", collaboration_mode: "independent", startup_message: "bootstrap-start:wire-delayed-token:a1-build", ready_timeout_ms: 15_000,
+	};
+
+	let nDelayedId = "";
+	const calls: Array<{ body: string; expected: boolean }> = [];
+	const server = createHttpServer((req, res) => {
+		const chunks: Buffer[] = [];
+		req.on("data", chunk => chunks.push(chunk));
+		req.on("end", () => {
+			const callIndex = calls.length;
+			const body = Buffer.concat(chunks).toString("utf8");
+			const expected = callIndex < 3;
+			calls.push({ body, expected });
+			if (!expected) {
+				res.writeHead(503, { "content-type": "application/json" });
+				res.end(JSON.stringify({ error: { message: "unexpected model call", type: "unexpected_call" } }));
+				return;
+			}
+			const chunk = (delta: object, finish: string | null) =>
+				`data: ${JSON.stringify({ id: "chatcmpl-delayed-steer", object: "chat.completion.chunk", created: 0, model: "model", choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`;
+			const sendToolCall = (toolCall: { id: string; name: string; arguments: Record<string, unknown> }) => {
+				res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+				res.write(chunk({
+					role: "assistant",
+					tool_calls: [{ index: 0, id: toolCall.id, type: "function", function: { name: toolCall.name, arguments: JSON.stringify(toolCall.arguments) } }],
+				}, null));
+				res.write(chunk({}, "tool_calls"));
+				res.write(`data: ${JSON.stringify({ id: "chatcmpl-delayed-steer", object: "chat.completion.chunk", created: 0, model: "model", choices: [], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } })}\n\n`);
+				res.end("data: [DONE]\n\n");
+			};
+			if (callIndex === 0) {
+				sendToolCall({ id: "call_work", name: "bash", arguments: { command: "echo working" } });
+				return;
+			}
+			if (callIndex === 1) {
+				// Simulate a steering note arriving & getting poll-claimed while the model response for bootstrap_complete is in flight.
+				nDelayedId = createSteeringNoteRecord({
+					sessionDir: root, taskId: workerConfig.task_id, runToken: workerConfig.token,
+					nodeId: workerConfig.node_id, instanceId: workerConfig.instance_id, text: "Delayed poll steer during bootstrap_complete",
+				}).note_id;
+				const deadline = Date.now() + 10_000;
+				const waitForPollClaim = () => {
+					if (existsSync(steeringClaimPath(root, nDelayedId)) || Date.now() >= deadline) {
+						setTimeout(() => {
+							sendToolCall({
+								id: "call_delayed_complete",
+								name: "bootstrap_complete",
+								arguments: { status: "success", summary: "Early finish", detail: "Before seeing poll steer" },
+							});
+						}, 300);
+						return;
+					}
+					setTimeout(waitForPollClaim, 25);
+				};
+				setTimeout(waitForPollClaim, 100);
+				return;
+			}
+			sendToolCall({
+				id: "call_final_complete",
+				name: "bootstrap_complete",
+				arguments: { status: "success", summary: "Final finish", detail: "Addressed delayed steer" },
+			});
+		});
+	});
+	await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", () => resolve()); });
+	const addr = server.address();
+	assert.ok(addr && typeof addr !== "string");
+	const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+	const providerPath = join(root, "delayed-steer-provider.ts");
+	writeFileSync(providerPath, fakeProviderExtensionSource(baseUrl));
+	const configPath = join(root, "a1-build.config.json");
+	atomicJson(configPath, workerConfig);
+	atomicJson(taskInputPath(root, "a1-build"), buildTaskInputRecord({
+		identity: { run_id: workerConfig.task_id, node_id: "build", persona_name: "builder", attempt_id: "a1-build.1", instance_id: "a1-build" },
+		brief: { task: "Ship module cleanly", goal: "Ship module cleanly" },
+		assignment: { sub_task: "Build the module" },
+		roster: [{ instance_id: "a1-build", node_id: "build", persona_name: "builder", step: 1, sub_task: "Build the module" }],
+	}));
+	atomicJson(join(root, "upstream-index.json"), { version: 2, run_id: workerConfig.task_id, updated_at: new Date().toISOString(), entries: [] });
+
+	const isolatedArgs = ["--no-extensions", "--no-skills", "--no-prompt-templates", "--no-mcp", "--no-context-files", "--offline", "--no-session", "--mode", "rpc"];
+	const worker = spawnGroup("pi", [
+		...isolatedArgs, "-e", providerPath, "--model", "bootstrap-fake/model", "-e", coms, "-e", join(extensionDir, "bootstrap", "worker.ts"),
+		"--cname", workerConfig.instance_id, "--project", workerConfig.coms_project, "--bootstrap-worker-config", configPath,
+	], { cwd: root, env: iso.env });
+	const out = { stdout: "", stderr: "" };
+	worker.child.stdout.on("data", data => { out.stdout += data.toString(); });
+	worker.child.stderr.on("data", data => { out.stderr += data.toString(); });
+	t.after(async () => {
+		await worker.stop();
+		await new Promise<void>(resolve => { server.closeAllConnections(); server.close(() => resolve()); });
+		iso.cleanup();
+	});
+
+	const until = async (predicate: () => boolean, message: string) => {
+		const deadline = Date.now() + 30_000;
+		while (!predicate()) {
+			assert.equal(worker.child.exitCode, null, `${message}: worker exited\n${out.stderr}\n${out.stdout}`);
+			assert.ok(Date.now() < deadline, `${message}\nstderr: ${out.stderr}\nstdout: ${out.stdout}`);
+			await delay(25);
+		}
+	};
+
+	await until(() => existsSync(readyPath(root, "a1-build")), "Worker did not acknowledge readiness");
+	atomicJson(join(root, "release.json"), { task_id: workerConfig.task_id, token: workerConfig.token });
+	worker.child.stdin.write(JSON.stringify({ id: "activate-build", type: "prompt", message: workerConfig.startup_message }) + "\n");
+
+	await until(() => existsSync(resultPath(root, "a1-build")) && out.stdout.includes('"type":"agent_settled"'), "Delayed-steer worker did not complete");
+	await delay(150);
+
+	assert.equal(calls.filter(c => !c.expected).length, 0, "Unexpected provider call");
+	assert.equal(calls.length, 3, `Expected 3 provider requests (initial, early bootstrap_complete blocked, final complete), got ${calls.length}`);
+
+	const msgText = (content: unknown): string => {
+		if (typeof content === "string") return content;
+		if (Array.isArray(content)) return content.map(part => typeof part === "string" ? part : (part as { text?: string })?.text ?? "").join("");
+		return "";
+	};
+	const parseWire = (rawBody: string) => {
+		const payload = JSON.parse(rawBody) as { messages?: Array<{ role: string; content: unknown }> };
+		const messages = payload.messages ?? [];
+		const sysMsg = messages.find(m => ["system", "developer"].includes(m.role));
+		return {
+			systemPrompt: msgText(sysMsg?.content),
+			allText: messages.filter(m => !["system", "developer"].includes(m.role)).map(m => msgText(m.content)).join("\n---\n"),
+		};
+	};
+	const req1 = parseWire(calls[0]!.body);
+	const req2 = parseWire(calls[1]!.body);
+	const req3 = parseWire(calls[2]!.body);
+
+	assert.equal(req2.systemPrompt, req1.systemPrompt);
+	assert.equal(req3.systemPrompt, req1.systemPrompt);
+	assert.doesNotMatch(req2.allText, /Delayed poll steer during bootstrap_complete/, "callIndex=1 happened before poll claim");
+	assert.match(req3.allText, /Delayed poll steer during bootstrap_complete/, "bootstrap_complete guard must ensure note enters subsequent provider context");
+
+	const records = readSteeringRecords(root, { task_id: workerConfig.task_id, run_token: workerConfig.token });
+	assert.equal(records.claims.get(nDelayedId)?.delivery_mode, "steer");
+
+	const result = JSON.parse(readFileSync(resultPath(root, "a1-build"), "utf8"));
+	assert.equal(result.result.status, "success");
+	assert.equal(result.result.summary, "Final finish");
 
 	worker.child.stdin.end();
 	await worker.closed;

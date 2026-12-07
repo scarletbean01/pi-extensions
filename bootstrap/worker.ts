@@ -3,7 +3,7 @@ import { attemptKey, attemptNumber, deadLoopMembers, finalizeMemberAfterDecision
 import type { ExtensionAPI, ExtensionContext } from "@mariozechner/pi-coding-agent";
 import { Type } from "@sinclair/typebox";
 import { randomUUID } from "node:crypto";
-import { existsSync, lstatSync, readdirSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { modelMatches } from "./model-utils.ts";
 import { piHarnessDocs } from "./pi-harness-docs.mjs";
@@ -23,7 +23,7 @@ import { captureLaneSnapshot, evaluateDecisionApprovalRiskLane, laneBeforePath, 
 import { requiredChecksOf, upstreamRequiredChecks, verifyEvidence } from "./evidence.ts";
 import { inspectFactoryReleaseState, isFactoryTaskId, resolveCheckoutIdentity } from "./factory-evidence.ts";
 import {
-	assertNoSymlinkPath, atomicJson, BOOTSTRAP_LAUNCH_COMMAND, collaborationModeOf, completionRecord, delay, dependencyPolicyOf, dispositionPath, dispositionRecord, errorMessage, expectedResultVersion, factoryRunPath, failurePolicyOf, inboundEdgesOf, nodeIdentity, parseCompletion, parseDisposition, parseWorkerConfig, parseWorkerReady, pathEntryExists, processStartTime, publishExclusive, readJson, readRegularJsonNoSymlink, readyPath, resultPath, unknownAllowedSkills,
+	assertNoSymlinkPath, atomicJson, BOOTSTRAP_LAUNCH_COMMAND, collaborationModeOf, completionRecord, delay, dependencyPolicyOf, dispositionPath, dispositionRecord, errorMessage, expectedResultVersion, factoryRunPath, failurePolicyOf, inboundEdgesOf, isBootstrapLockTimeout, nodeIdentity, parseCompletion, parseDisposition, parseWorkerConfig, parseWorkerReady, pathEntryExists, processStartTime, publishExclusive, readJson, readRegularJsonNoSymlink, readyPath, resultPath, unknownAllowedSkills,
 	type BootstrapResult, type Disposition, type EdgeDeliveryState, type WorkerCompletion, type WorkerConfig, type WorkerReady,
 } from "./session-store.ts";
 import { createHost, defaultHostExec, type HostExecutor } from "./host.ts";
@@ -162,7 +162,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 	let handoffRetryTimer: ReturnType<typeof setTimeout> | undefined;
 	let handoffRetryAttempts = 0;
 	let transientWaitSince: number | undefined;
-	let activeCtx: { shutdown: () => void } | undefined;
+	let activeCtx: { shutdown: () => void; abort?: () => void; ui?: { notify?: (message: string, level?: string) => void } } | undefined;
 	/** Toolset before bootstrap restricted it, restored if this runtime is ever reused for a replacement session. */
 	let originalTools: string[] | undefined;
 	let parkedTools: string[] | undefined;
@@ -186,8 +186,79 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 	for (const event of ["turn_start", "tool_execution_start"] as const) pi.on(event as any, async () => { markActivity(); });
 	const isHandoffInbound = (message: { customType?: unknown } | undefined): boolean =>
 		message?.customType === "coms-inbound" || message?.customType === "bootstrap-pane-wake";
+	const unseenPollSteering = new Map<string, SteeringNoteRecord>();
+	const unseenSteerPath = (cfg: WorkerConfig) => join(cfg.session_dir, `${activeKey(cfg)}.unseen-steer.json`);
+	const persistUnseenPollSteering = (cfg: WorkerConfig) => {
+		try {
+			const path = unseenSteerPath(cfg);
+			if (unseenPollSteering.size === 0) {
+				rmSync(path, { force: true });
+				return;
+			}
+			const notes = [...unseenPollSteering.values()].sort((a, b) => (a.seq - b.seq) || a.note_id.localeCompare(b.note_id));
+			atomicJson(path, {
+				version: 1,
+				task_id: cfg.task_id,
+				attempt_id: cfg.attempt_id ?? cfg.instance_id,
+				notes,
+			});
+		} catch { /* best effort when session storage is unavailable */ }
+	};
+	const addUnseenPollSteering = (cfg: WorkerConfig, notes: readonly SteeringNoteRecord[]) => {
+		if (notes.length === 0) return;
+		for (const note of notes) unseenPollSteering.set(note.note_id, note);
+		persistUnseenPollSteering(cfg);
+	};
+	const extractSteeringNoteIds = (message: { role?: unknown; customType?: unknown; details?: unknown } | undefined): string[] => {
+		if (!message || (message.role !== undefined && message.role !== "custom") || message.customType !== "bootstrap-steering-note") return [];
+		const details = message.details as { note_ids?: unknown } | undefined;
+		return Array.isArray(details?.note_ids)
+			? details.note_ids.filter((id): id is string => typeof id === "string")
+			: [];
+	};
+	const markSteeringNotesSeen = (noteIds: readonly string[], cfg = config) => {
+		if (!cfg || noteIds.length === 0 || unseenPollSteering.size === 0) return;
+		let changed = false;
+		for (const id of noteIds) {
+			if (unseenPollSteering.delete(id)) changed = true;
+		}
+		if (changed) persistUnseenPollSteering(cfg);
+	};
+	const clearUnseenPollSteering = (cfg = config) => {
+		unseenPollSteering.clear();
+		if (cfg) {
+			try { rmSync(unseenSteerPath(cfg), { force: true }); } catch { /* ignore */ }
+		}
+	};
+	const restoreUnseenPollSteering = (cfg: WorkerConfig) => {
+		unseenPollSteering.clear();
+		const path = unseenSteerPath(cfg);
+		if (!existsSync(path)) return;
+		try {
+			const data = readRegularJsonNoSymlink<{
+				version?: unknown;
+				task_id?: unknown;
+				attempt_id?: unknown;
+				notes?: unknown;
+			}>(path, "unseen steering state");
+			if (
+				data?.version === 1
+				&& data.task_id === cfg.task_id
+				&& data.attempt_id === (cfg.attempt_id ?? cfg.instance_id)
+				&& Array.isArray(data.notes)
+			) {
+				for (const note of data.notes) {
+					if (note && typeof note === "object" && typeof (note as SteeringNoteRecord).note_id === "string") {
+						unseenPollSteering.set((note as SteeringNoteRecord).note_id, note as SteeringNoteRecord);
+					}
+				}
+			}
+		} catch { /* ignore unreadable unseen-steer sidecar on reload */ }
+	};
+
 	pi.on("message_start", async ({ message }) => {
 		markActivity();
+		markSteeringNotesSeen(extractSteeringNoteIds(message as { role?: unknown; customType?: unknown; details?: unknown }));
 		if (!config || !released || !completed || holdForAttention || !ownLoop(config) || message.role !== "custom" || !isHandoffInbound(message)) return;
 		const id = message.details?.msg_id;
 		if (typeof id !== "string" || id === startingHandoffId || typeof message.content !== "string" || !message.content.includes(`bootstrap-handoff:${config.token}:`)) return;
@@ -195,6 +266,14 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 		// Remember the original envelope, including sender identity; no claim or tool restoration here.
 		const { customType, content, display, details } = message;
 		deferredHandoffs.set(id, { customType, content, display, details });
+	});
+	pi.on("context", async (event) => {
+		if (!config || unseenPollSteering.size === 0 || !Array.isArray(event?.messages)) return;
+		const seenIds: string[] = [];
+		for (const msg of event.messages as Array<{ role?: unknown; customType?: unknown; details?: unknown }>) {
+			seenIds.push(...extractSteeringNoteIds(msg));
+		}
+		if (seenIds.length > 0) markSteeringNotesSeen(seenIds);
 	});
 	const clearSteeringTimer = () => {
 		if (steeringTimer) { clearInterval(steeringTimer); steeringTimer = undefined; }
@@ -318,6 +397,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 		closeOpenRequests(cfg, "cancelled");
 		completed = true;
 		clearSteeringTimer();
+		clearUnseenPollSteering(cfg);
 		if (cfg !== config) finishBlockedRevision(cfg);
 		else stopTimers();
 		ctx.shutdown();
@@ -326,6 +406,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 	const park = () => {
 		admitted = false;
 		clearSteeringTimer();
+		clearUnseenPollSteering();
 		parkedTools ??= pi.getActiveTools();
 		pi.setActiveTools([]);
 	};
@@ -474,6 +555,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 		completed = true;
 		holdForAttention = true;
 		clearSteeringTimer();
+		clearUnseenPollSteering(cfg);
 	};
 
 	const checkAndApplyFailFast = (ctx?: { abort?: () => void; shutdown: () => void }, cfg = config): boolean => {
@@ -584,7 +666,6 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 		cfg: WorkerConfig,
 		attemptId: string,
 		notes: readonly SteeringNoteRecord[],
-		deliveryMode: Extract<SteeringDeliveryMode, "steer" | "complete_guard">,
 	): string => {
 		const block = formatSteeringNotesBlock(notes);
 		if (block && typeof pi.sendMessage === "function") {
@@ -597,14 +678,14 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 					node_id: cfg.node_id,
 					attempt_id: attemptId,
 					note_ids: notes.map(note => note.note_id),
-					delivery_mode: deliveryMode,
+					delivery_mode: "steer" satisfies SteeringDeliveryMode,
 				},
 			}, { deliverAs: "steer", triggerTurn: true });
 		}
 		return block;
 	};
 
-	const pollMidFlightSteering = (ctxRef: { abort?: () => void; shutdown: () => void } | undefined = activeCtx): void => {
+	const pollMidFlightSteering = (ctxRef: { abort?: () => void; shutdown: () => void; ui?: { notify?: (message: string, level?: string) => void } } | undefined = activeCtx): void => {
 		if (
 			!config || detached || !released || !admitted || !started
 			|| completed || completing || completionRequested || holdForAttention
@@ -629,6 +710,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 				recordKey: activeAttemptKey,
 			});
 		} catch (error) {
+			if (isBootstrapLockTimeout(error)) return;
 			if (ctxRef) failClosedCancelError(`Steering validation failed: ${errorMessage(error)}`, ctxRef, cfg);
 			else {
 				holdForAttention = true;
@@ -663,6 +745,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 				recordKey: activeAttemptKey,
 				deliveryMode: "steer",
 				durable: Boolean(cfg.factory_managed),
+				lockWaitMs: 200,
 				isCancelled: () => {
 					if (
 						!config || config !== cfg || detached || completed || completing
@@ -675,6 +758,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 				},
 			});
 		} catch (error) {
+			if (isBootstrapLockTimeout(error)) return;
 			if (ctxRef) failClosedCancelError(`Steering validation failed: ${errorMessage(error)}`, ctxRef, cfg);
 			else {
 				holdForAttention = true;
@@ -684,10 +768,17 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 			return;
 		}
 		if (claimed.length === 0) return;
-		sendSteeringTurnMessage(cfg, activeAttemptId, claimed, "steer");
+		addUnseenPollSteering(cfg, claimed);
+		try {
+			sendSteeringTurnMessage(cfg, activeAttemptId, claimed);
+		} catch (error) {
+			try {
+				ctxRef?.ui?.notify?.(`Mid-flight steering delivery failed: ${errorMessage(error)}`, "error");
+			} catch { /* best effort */ }
+		}
 	};
 
-	const startSteeringTimer = (ctx: { abort?: () => void; shutdown: () => void }) => {
+	const startSteeringTimer = (ctx: { abort?: () => void; shutdown: () => void; ui?: { notify?: (message: string, level?: string) => void } }) => {
 		if (!config || completed || holdForAttention || detached || steeringTimer) return;
 		steeringTimer = setInterval(() => {
 			if (!config || completed || holdForAttention || detached) {
@@ -1117,6 +1208,8 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 			endWithoutExecuting("needs_attention", reason, [{ node_id: config.node_id, state: "needs_attention", reason }], "Worker restarted after accepting its task");
 		}
 		if (!completed && checkAndApplyFailFast(ctx)) return;
+		if (!completed && !holdForAttention) restoreUnseenPollSteering(config);
+		else clearUnseenPollSteering(config);
 		startWorkerTimers(ctx);
 		admitPendingOffersOnRelease(ctx);
 	};
@@ -1129,7 +1222,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 		if (reason === "new" || reason === "resume" || reason === "fork") {
 			// Pi normally builds a fresh runtime for these, so this state is already empty. If a runtime is
 			// ever reused, drop every trace of the old run so no hook injects its persona or task again.
-			detached = true; stopTimers(); pendingChecks.clear(); parkedTools = undefined; completionReminderAttempt = undefined;
+			detached = true; stopTimers(); unseenPollSteering.clear(); pendingChecks.clear(); parkedTools = undefined; completionReminderAttempt = undefined;
 			if (registeredDirectionConflict) {
 				pi.registerTool(completeToolDefinition(false));
 				registeredDirectionConflict = false;
@@ -1734,6 +1827,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 			}
 		}
 		if (started && wasAdmitted && !completed && !holdForAttention && !revising && inboundMsg?.customType === "bootstrap-steering-note") {
+			markSteeringNotesSeen(extractSteeringNoteIds({ role: "custom", customType: inboundMsg.customType, details: inboundMsg.details }), incoming);
 			admitted = wasAdmitted;
 			const basePrompt = event.systemPrompt.replace(piHarnessDocs, "");
 			return { systemPrompt: buildAttemptSystemPrompt(basePrompt, incoming, taskInput) };
@@ -2180,6 +2274,12 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 				ctx.shutdown();
 				return;
 			}
+			if (unseenPollSteering.size > 0) {
+				const merged = new Map<string, SteeringNoteRecord>();
+				for (const note of unseenPollSteering.values()) merged.set(note.note_id, note);
+				for (const note of claimedSteering) merged.set(note.note_id, note);
+				claimedSteering = [...merged.values()].sort((a, b) => (a.seq - b.seq) || a.note_id.localeCompare(b.note_id));
+			}
 		}
 		const steeringSection = claimedSteering.length > 0 ? formatSteeringNotesBlock(claimedSteering) : "";
 		if (steeringSection) {
@@ -2187,6 +2287,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 				? { ...turnMessage, content: `${turnMessage.content}\n\n${steeringSection}` }
 				: { customType: "bootstrap-attempt-context", display: true, content: `${identityLine(config)}\n\n${steeringSection}` };
 		}
+		if (!humanWaitOnStart.waiting && unseenPollSteering.size > 0) clearUnseenPollSteering(config);
 		startSteeringTimer(ctx);
 		return {
 			systemPrompt,
@@ -2247,14 +2348,22 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 						},
 					});
 				} catch (error) {
+					if (isBootstrapLockTimeout(error)) {
+						return { block: true, reason: `Cannot complete yet: steering lock is busy; retry bootstrap_complete (${errorMessage(error)}).` };
+					}
 					failClosedCancelError(`Steering validation failed: ${errorMessage(error)}`, ctx, config);
 					return { block: true, reason: `Steering validation failed: ${errorMessage(error)}` };
 				}
-				if (claimed.length > 0) {
-					const block = sendSteeringTurnMessage(config, activeAttemptId, claimed, "complete_guard");
+				const combined = new Map<string, SteeringNoteRecord>();
+				for (const note of unseenPollSteering.values()) combined.set(note.note_id, note);
+				for (const note of claimed) combined.set(note.note_id, note);
+				if (combined.size > 0) {
+					const notesToPresent = [...combined.values()].sort((a, b) => (a.seq - b.seq) || a.note_id.localeCompare(b.note_id));
+					clearUnseenPollSteering(config);
+					const block = formatSteeringNotesBlock(notesToPresent);
 					return {
 						block: true,
-						reason: `Cannot complete yet: ${claimed.length} new human steering note(s) arrived for node "${config.node_id}" before completion. Address the steering note(s) below within your assignment and boundaries, then call bootstrap_complete again.\n\n${block}`,
+						reason: `Cannot complete yet: ${notesToPresent.length} human steering note(s) arrived for node "${config.node_id}" and have not yet been addressed before completion. Address the steering note(s) below within your assignment and boundaries, then call bootstrap_complete again.\n\n${block}`,
 					};
 				}
 			}
@@ -2523,6 +2632,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 				}
 				completed = true;
 				clearSteeringTimer();
+				clearUnseenPollSteering(config);
 				const loop = ownLoop(config);
 				if (!loop || !config.write_paths?.length) persistOwnership("released");
 				if (result.status === "failure") publishFailure(config, result.summary);
@@ -2851,10 +2961,10 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 				});
 			} finally { db.close(); }
 			pendingDirectionId = undefined;
-			pollMidFlightSteering();
 		} catch (error) {
 			return { isError: true, content: [{ type: "text", text: `Could not record receipt of answer to ${result.requestId}: ${errorMessage(error)}. Do not replay or continue this attempt.` }], details: { status: "delivery_uncertain", request_id: result.requestId } };
 		}
+		pollMidFlightSteering();
 	});
 
 	pi.registerTool({

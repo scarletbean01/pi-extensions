@@ -811,6 +811,7 @@ export function claimPendingSteeringNotes(params: {
 	recordKey?: string;
 	deliveryMode: SteeringDeliveryMode;
 	durable?: boolean;
+	lockWaitMs?: number;
 	isCancelled?: () => boolean;
 }): SteeringNoteRecord[] {
 	assertTaskId(params.taskId);
@@ -849,7 +850,7 @@ export function claimPendingSteeringNotes(params: {
 			}
 		}
 		return claimed;
-	});
+	}, params.lockWaitMs);
 }
 
 /** Format claimed FIFO steering notes with explicit authority-boundary framing for turn messages (never systemPrompt). */
