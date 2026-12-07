@@ -27,6 +27,7 @@ import {
 	type StoredConstraintProposal,
 } from "../bootstrap/constraint-proposals.ts";
 import { reviewVerdict, revisionReserved } from "../bootstrap/review-loop.ts";
+import { readSteeringRecords } from "../bootstrap/steering.ts";
 import { attemptNumber } from "../bootstrap/review-plan.ts";
 import type { InterventionPolicy } from "../bootstrap/intervention.ts";
 import type { RecoveryDeps, RecoveryReport } from "../bootstrap/recovery.ts";
@@ -4210,6 +4211,31 @@ export function factoryOperations(
 			if (!isSafeEvidenceToken(target)) return false;
 			return runRequests.some(r => r.request_id === target);
 		}
+		if (prefix === "steering") {
+			if (!isSafeEvidenceToken(target)) return false;
+			const records = readSteeringRecords(sessionDir, { task_id: runId, run_token: status.manifest.token });
+			const note = records.notes.find(item => item.note_id === target);
+			const claim = records.claims.get(target);
+			if (!note || !claim || records.cancels.has(target)) return false;
+			const pane = status.manifest.pane_manifest.find(entry =>
+				entry.instance_id === note.instance_id && entry.node_id === note.node_id && entry.kind !== "command",
+			);
+			if (!pane || note.task_id !== runId || claim.task_id !== runId || claim.node_id !== pane.node_id || claim.instance_id !== pane.instance_id) {
+				return false;
+			}
+			const claimAttemptId = claim.attempt_id;
+			let claimAttemptValid = pane.attempt_id === claimAttemptId;
+			const plan = status.manifest.review_plan;
+			const loop = plan?.loops.find(item => item.members.includes(pane.instance_id));
+			if (!claimAttemptValid && plan && loop && claimAttemptId.startsWith(`${pane.instance_id}.`)) {
+				const suffix = claimAttemptId.slice(pane.instance_id.length + 1);
+				if (/^[1-9]\d*$/.test(suffix)) {
+					const n = Number(suffix);
+					claimAttemptValid = n === 1 || (n <= loop.max_revisions + 1 && revisionReserved(sessionDir, runId, loop, n));
+				}
+			}
+			return claimAttemptValid;
+		}
 		if (prefix === "artifact") {
 			const recordedArtifacts = new Set<string>();
 			for (const entry of status.manifest.pane_manifest) {
@@ -4322,7 +4348,7 @@ export function factoryOperations(
 		}
 		const hadIntervention = runRequests.some(
 			r => Boolean(r.response_recorded && r.response !== undefined && (r.state === "responded" || r.consumption === "consumed")),
-		);
+		) || evidenceRef.startsWith("steering:");
 		let hadRevision = false;
 		if (status.manifest.review_plan) {
 			for (const loop of status.manifest.review_plan.loops) {

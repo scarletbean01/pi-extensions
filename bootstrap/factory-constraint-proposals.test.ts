@@ -11,6 +11,7 @@ import { createManagerAuthority, factoryOperations, revokeManagerAuthority } fro
 import { notification, serviceFixture, workerFromConfig } from "./test-support/chain-fixture.ts";
 import { inTransaction, openRequestDatabase, terminateNodeRequests } from "./factory-requests.ts";
 import { BootstrapService } from "./lifecycle.ts";
+import { cancelSteeringNoteRecord, claimPendingSteeringNotes, createSteeringNoteRecord, steeringClaimPath } from "./steering.ts";
 import { atomicJson, readJson, readyPath, type WorkerConfig } from "./session-store.ts";
 
 const typeboxUrl = `data:text/javascript,${encodeURIComponent('export const Type = new Proxy({}, {get: (_, name) => (...args) => ({kind: name, args})});')}`;
@@ -125,7 +126,7 @@ function proposalFactoryFixture(t: test.TestContext, personas = ["builder", "rev
 async function runSimpleLoop(
 	t: test.TestContext,
 	fx: ReturnType<typeof proposalFactoryFixture>,
-	options: { reviseFirst: boolean; intervention?: boolean },
+	options: { reviseFirst: boolean; intervention?: boolean; steerBuild?: { attemptId?: string; attemptSuffix?: number; claim?: boolean; cancel?: boolean } },
 ) {
 	const ops = fx.open();
 	const fac = ops({
@@ -170,6 +171,40 @@ async function runSimpleLoop(
 	await build.beforeStart();
 	await review.beforeStart();
 
+	let steeringNoteId: string | undefined;
+	if (options.steerBuild) {
+		const note = createSteeringNoteRecord({
+			sessionDir: launch.manifest.session_dir,
+			taskId: launch.task_id,
+			runToken: launch.manifest.token,
+			nodeId: buildCfg.node_id,
+			instanceId: buildCfg.instance_id,
+			text: "Keep the reusable implementation rule in mind.",
+			durable: true,
+		});
+		steeringNoteId = note.note_id;
+		if (options.steerBuild.cancel) {
+			cancelSteeringNoteRecord({
+				sessionDir: launch.manifest.session_dir,
+				taskId: launch.task_id,
+				runToken: launch.manifest.token,
+				noteId: note.note_id,
+				durable: true,
+			});
+		} else if (options.steerBuild.claim !== false) {
+			claimPendingSteeringNotes({
+				sessionDir: launch.manifest.session_dir,
+				taskId: launch.task_id,
+				runToken: launch.manifest.token,
+				nodeId: buildCfg.node_id,
+				instanceId: buildCfg.instance_id,
+				attemptId: options.steerBuild.attemptId ?? (options.steerBuild.attemptSuffix !== undefined ? `${buildCfg.instance_id}.${options.steerBuild.attemptSuffix}` : undefined) ?? buildCfg.attempt_id ?? `${buildCfg.instance_id}.1`,
+				deliveryMode: "steer",
+				durable: true,
+			});
+		}
+	}
+
 	if (options.intervention) {
 		const waiting = build.requestDirection({ question: "Clarify scope?", reason: "Ambiguous", choices: ["proceed"] });
 		let reqId: string | undefined;
@@ -197,7 +232,7 @@ async function runSimpleLoop(
 	await review.complete({ status: "success", summary: "LGTM", detail: "Approved", outputs: { verdict: "approve" } });
 	const settled = await ops({ action: "settle_run", factory_id: fac.factory_id, authority });
 	assert.equal(settled.settled, true, settled.reason);
-	return { fac, authority, launch, buildCfg, reviewCfg };
+	return { fac, authority, launch, buildCfg, reviewCfg, steeringNoteId };
 }
 
 test("Slice 2: schema v12 migration, eligibility (revision/intervention vs first-pass success), dedupe, conflicts, confirm/reject/retire, and ETag/binding guards", async t => {
@@ -2533,4 +2568,115 @@ test("Slice 5c: resolve_constraint_conflict guards, hasExactCommittedEntry, aban
 	assert.equal(opsAb({ action: "proposals", factory_id: cAb.factoryId })[0]!.file_sync_state, "abandoned");
 });
 // Note on fsyncSync / fsyncDirectory: crash power-loss fsync ordering is OS/filesystem-level and not unit-observable via file contents without syscall interception; pre-rename ETag checks, atomic rename, mode preservation, and real SIGKILL two-phase SQLite recovery are tested directly above.
+
+test("ticket 06: a durably consumed steering note admits and confirms an intervention constraint proposal", async t => {
+	const fx = proposalFactoryFixture(t);
+	const run = await runSimpleLoop(t, fx, { reviseFirst: false, intervention: false, steerBuild: {} });
+	assert.ok(run.steeringNoteId);
+	const ops = fx.open();
+	const proposal = ops({
+		action: "propose_constraint",
+		factory_id: run.fac.factory_id,
+		authority: run.authority,
+		text: "Preserve the runtime guidance that prevented repeated implementation drift",
+		run_id: run.launch.task_id,
+		attempt_id: `${run.buildCfg.instance_id}.1`,
+		evidence_ref: `steering:${run.steeringNoteId}`,
+	});
+	assert.equal(proposal.proposal.outcome, "pending");
+
+	const db = new DatabaseSync(fx.dbPath, { readOnly: true });
+	try {
+		const row = db.prepare("SELECT eligibility_json FROM factory_constraint_proposals WHERE proposal_id = ?").get(proposal.proposal.proposal_id) as { eligibility_json: string };
+		assert.equal(JSON.parse(row.eligibility_json).kind, "intervention");
+		assert.equal(JSON.parse(row.eligibility_json).evidence_ref, `steering:${run.steeringNoteId}`);
+		assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 13, "steering evidence must not migrate the proposal schema");
+	} finally {
+		db.close();
+	}
+
+	const confirmed = await ops({
+		action: "confirm_constraint",
+		factory_id: run.fac.factory_id,
+		proposal_id: proposal.proposal.proposal_id,
+		authority: run.authority,
+		confirm: async () => true,
+	});
+	assert.equal(confirmed.confirmed, true);
+	const learned = readProjectConstraints(fx.cwd)!.entries.find(entry => entry.id === proposal.proposal.assigned_constraint_id);
+	assert.equal(learned?.status, "active");
+	assert.equal(learned?.provenance.run_id, run.launch.task_id);
+	assert.equal(learned?.provenance.evidence_ref, `steering:${run.steeringNoteId}`);
+
+	const missingRef = `steering:${run.steeringNoteId}-forged`;
+	assert.throws(() => ops({
+		action: "propose_constraint",
+		factory_id: run.fac.factory_id,
+		authority: run.authority,
+		text: "A forged steering reference cannot establish eligibility",
+		run_id: run.launch.task_id,
+		attempt_id: `${run.buildCfg.instance_id}.1`,
+		evidence_ref: missingRef,
+	}), /evidence_ref/i);
+});
+
+test("ticket 06: pending, cancelled, mismatched-attempt, and removed-session steering evidence fails closed", async t => {
+	const cases = [
+		{ name: "pending and then unconsumed", steerBuild: { claim: false } },
+		{ name: "cancelled", steerBuild: { cancel: true } },
+		{ name: "mismatched attempt", steerBuild: { attemptSuffix: 99 } },
+	] as const;
+	for (const scenario of cases) {
+		const fx = proposalFactoryFixture(t);
+		const run = await runSimpleLoop(t, fx, { reviseFirst: false, intervention: false, steerBuild: scenario.steerBuild });
+		assert.ok(run.steeringNoteId);
+		assert.throws(() => fx.open()({
+			action: "propose_constraint",
+			factory_id: run.fac.factory_id,
+			authority: run.authority,
+			text: `Reject ${scenario.name} steering evidence`,
+			run_id: run.launch.task_id,
+			attempt_id: `${run.buildCfg.instance_id}.1`,
+			evidence_ref: `steering:${run.steeringNoteId}`,
+		}), /evidence_ref|intervention|first-pass/i, scenario.name);
+	}
+
+	const fxRemoved = proposalFactoryFixture(t);
+	const removedRun = await runSimpleLoop(t, fxRemoved, { reviseFirst: false, intervention: false, steerBuild: {} });
+	assert.ok(removedRun.steeringNoteId);
+	// The run evidence is gone before a new proposal can persist cached eligibility.
+	rmSync(removedRun.launch.manifest.session_dir, { recursive: true, force: true });
+	assert.throws(() => fxRemoved.open()({
+		action: "propose_constraint",
+		factory_id: removedRun.fac.factory_id,
+		authority: removedRun.authority,
+		text: "Cannot infer eligibility after steering evidence is removed",
+		run_id: removedRun.launch.task_id,
+		attempt_id: `${removedRun.buildCfg.instance_id}.1`,
+		evidence_ref: `steering:${removedRun.steeringNoteId}`,
+	}), /session evidence is unavailable/i);
+});
+
+test("ticket 06: steering claim identity must match the factory run and note node", async t => {
+	const fx = proposalFactoryFixture(t);
+	const run = await runSimpleLoop(t, fx, { reviseFirst: false, intervention: false, steerBuild: {} });
+	assert.ok(run.steeringNoteId);
+	const claimPath = steeringClaimPath(run.launch.manifest.session_dir, run.steeringNoteId);
+	const originalClaim = readJson<Record<string, unknown>>(claimPath);
+	const propose = () => fx.open()({
+		action: "propose_constraint",
+		factory_id: run.fac.factory_id,
+		authority: run.authority,
+		text: "Reject steering claim identity tampering",
+		run_id: run.launch.task_id,
+		attempt_id: `${run.buildCfg.instance_id}.1`,
+		evidence_ref: `steering:${run.steeringNoteId}`,
+	});
+
+	for (const [field, value] of [["task_id", "foreign-run"], ["node_id", "foreign-node"]] as const) {
+		atomicJson(claimPath, { ...originalClaim, [field]: value });
+		assert.throws(propose, /steering|claim|task_id|identity|evidence_ref/i, `${field} mismatch`);
+		atomicJson(claimPath, originalClaim);
+	}
+});
 
