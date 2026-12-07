@@ -6056,6 +6056,9 @@ export class BootstrapService {
 					try {
 						loaded = this.store.load(entry.name, cwd, true);
 					} catch (error) {
+						// A leftover directory with an unreadable local manifest is not evidence of an active run.
+						// An indexed record, however, is a known run and must still fail closed when unreadable.
+						if (!pathEntryExists(indexManifest)) continue;
 						throw new Error(`Cannot inspect run "${entry.name}" for steering: ${errorMessage(error)}`);
 					}
 					if (this.sameProjectPath(loaded.project_cwd, cwd)) {
