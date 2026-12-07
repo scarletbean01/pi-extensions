@@ -1891,42 +1891,18 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 		}
 		const activeAttempt = attemptNumber(config.attempt_id);
 		const isLoopRevision = !!loop && activeAttempt > 1;
-		let claimedSteering: SteeringNoteRecord[] = [];
-		try {
-			const cancel = readCancellation(config);
-			if (cancel.error) {
-				admitted = false;
-				failClosedCancelError(cancel.error, ctx, config);
-				return;
-			}
-			if (cancel.cancelled) {
-				admitted = false;
-				ctx.abort();
-				recordCancelled(cancel.reason ?? "Run or node cancelled", ctx, false, config);
-				return;
-			}
-			claimedSteering = claimPendingSteeringNotes({
-				sessionDir: config.session_dir,
-				taskId: config.task_id,
-				runToken: config.token,
-				nodeId: config.node_id,
-				instanceId: config.instance_id,
-				attemptId: config.attempt_id ?? config.instance_id,
-				deliveryMode: revising && isLoopRevision ? "revision" : "startup",
-				durable: Boolean(config.factory_managed),
-				isCancelled: () => {
-					const latestCancel = readCancellation(config);
-					return Boolean(latestCancel.cancelled || latestCancel.error);
-				},
-			});
-		} catch (error) {
+		const cancel = readCancellation(config);
+		if (cancel.error) {
 			admitted = false;
-			ctx.abort();
-			recordFailure(`Steering validation failed: ${errorMessage(error)}`, config);
-			ctx.shutdown();
+			failClosedCancelError(cancel.error, ctx, config);
 			return;
 		}
-		const steeringSection = claimedSteering.length > 0 ? formatSteeringNotesBlock(claimedSteering) : "";
+		if (cancel.cancelled) {
+			admitted = false;
+			ctx.abort();
+			recordCancelled(cancel.reason ?? "Run or node cancelled", ctx, false, config);
+			return;
+		}
 		const isFeedbackRevision = isLoopRevision && config.instance_id === loop.target;
 		const prevAttemptId = isLoopRevision ? attemptKey(config.review_plan, config.instance_id, activeAttempt - 1) : undefined;
 		const sourceNodeId = config.predecessor ? sourceNode(config, config.predecessor) : undefined;
@@ -2017,6 +1993,32 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 					).trim(),
 				}
 				: undefined;
+		// Claim pending steering notes as late as possible—after all steps that can throw—right before returning
+		// the turn message. Writing `.claim.json` marks each claimed note "consumed" (at-most-once delivery claim).
+		let claimedSteering: SteeringNoteRecord[] = [];
+		try {
+			claimedSteering = claimPendingSteeringNotes({
+				sessionDir: config.session_dir,
+				taskId: config.task_id,
+				runToken: config.token,
+				nodeId: config.node_id,
+				instanceId: config.instance_id,
+				attemptId: config.attempt_id ?? config.instance_id,
+				deliveryMode: revising && isLoopRevision ? "revision" : "startup",
+				durable: Boolean(config.factory_managed),
+				isCancelled: () => {
+					const latestCancel = readCancellation(config);
+					return Boolean(latestCancel.cancelled || latestCancel.error);
+				},
+			});
+		} catch (error) {
+			admitted = false;
+			ctx.abort();
+			recordFailure(`Steering validation failed: ${errorMessage(error)}`, config);
+			ctx.shutdown();
+			return;
+		}
+		const steeringSection = claimedSteering.length > 0 ? formatSteeringNotesBlock(claimedSteering) : "";
 		if (steeringSection) {
 			turnMessage = turnMessage
 				? { ...turnMessage, content: `${turnMessage.content}\n\n${steeringSection}` }

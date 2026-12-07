@@ -1819,9 +1819,14 @@ export default function (pi: ExtensionAPI) {
 		if (!match) return undefined;
 		return { token: match[1]!, rest: match[2] ?? "" };
 	};
+	const isActiveSteeringRun = (taskId: string, ctx: ExtensionCommandContext): boolean => {
+		const attached = graphs.attachedTaskIds();
+		if (attached.includes(taskId) && service.isSteerableRun(taskId)) return true;
+		return service.isSteerableRun(taskId, ctx.cwd);
+	};
 	const resolveDefaultSteeringRun = (ctx: ExtensionCommandContext, allowFinishedAttached = false): string => {
 		const attached = graphs.attachedTaskIds();
-		const activeAttached = attached.filter(id => service.isSteerableRun(id, ctx.cwd));
+		const activeAttached = attached.filter(id => service.isSteerableRun(id));
 		if (activeAttached.length === 1) return activeAttached[0]!;
 		if (activeAttached.length > 1) {
 			throw new Error(`Multiple active runs are attached in /bootgraph (${activeAttached.join(", ")}); specify <task_id>`);
@@ -1857,11 +1862,28 @@ export default function (pi: ExtensionAPI) {
 					if (tokens.length === 0) {
 						taskId = resolveDefaultSteeringRun(ctx, true);
 					} else if (tokens.length === 1) {
-						if (service.hasRun(tokens[0]!, ctx.cwd)) {
+						if (isActiveSteeringRun(tokens[0]!, ctx)) {
 							taskId = tokens[0]!;
 						} else {
-							taskId = resolveDefaultSteeringRun(ctx, true);
-							nodeId = tokens[0]!;
+							let defaultRun: string | undefined;
+							try { defaultRun = resolveDefaultSteeringRun(ctx, true); }
+							catch (err) {
+								if (!/No active steerable runs|Multiple active runs/i.test(errorMessage(err))) throw err;
+							}
+							const isNodeInDefault = defaultRun
+								? service.store.load(defaultRun, ctx.cwd, true).pane_manifest.some(
+									entry => entry.node_id.toLowerCase() === tokens[0]!.toLowerCase(),
+								)
+								: false;
+							if (isNodeInDefault && defaultRun) {
+								taskId = defaultRun;
+								nodeId = tokens[0]!;
+							} else if (service.hasRun(tokens[0]!, ctx.cwd)) {
+								taskId = tokens[0]!;
+							} else {
+								taskId = resolveDefaultSteeringRun(ctx, true);
+								nodeId = tokens[0]!;
+							}
 						}
 					} else {
 						taskId = tokens[0]!;
@@ -1896,7 +1918,7 @@ export default function (pi: ExtensionAPI) {
 					let taskId: string;
 					let noteId: string;
 					if (tokens.length === 1) {
-						if (service.hasRun(tokens[0]!, ctx.cwd)) {
+						if (isActiveSteeringRun(tokens[0]!, ctx)) {
 							throw new Error("Usage: /bootsteer cancel <task_id> <note_id> (missing note_id)");
 						}
 						taskId = resolveDefaultSteeringRun(ctx);
@@ -1912,7 +1934,7 @@ export default function (pi: ExtensionAPI) {
 				let taskId: string;
 				let nodeId: string;
 				let instruction: string;
-				if (service.hasRun(first.token, ctx.cwd)) {
+				if (isActiveSteeringRun(first.token, ctx)) {
 					taskId = first.token;
 					const second = splitFirstToken(first.rest);
 					if (!second) {
@@ -1929,9 +1951,9 @@ export default function (pi: ExtensionAPI) {
 				const nodes = service.listSteerableNodes(taskId, ctx.cwd);
 				const targetNode = nodes.find(node => node.node_id === created.node_id);
 				const deliveryHint = targetNode?.state === "running"
-					? "will be delivered mid-flight on active attempt"
+					? "queued; mid-flight delivery on active attempts is not yet implemented (claimed only if a later revision starts)"
 					: targetNode?.state === "waiting_for_human"
-						? "queued until open direction request is answered"
+						? "queued (direction request open; mid-flight delivery is not yet implemented)"
 						: `queued for ${targetNode?.state ?? "next"} attempt`;
 				ctx.ui.notify(`Added steering note ${created.note_id} for ${created.node_id} in run ${created.task_id} (${deliveryHint}).`, "info");
 			} catch (error) {

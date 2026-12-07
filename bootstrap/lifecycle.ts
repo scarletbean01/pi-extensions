@@ -5938,6 +5938,11 @@ export class BootstrapService {
 		return Boolean(cwd && pathEntryExists(join(cwd, ".pi", "agent-sessions", taskId, "manifest.json")));
 	}
 
+	private sameProjectPath(a: string, b: string): boolean {
+		const canonical = (path: string) => { try { return realpathSync(path); } catch { return resolve(path); } };
+		return canonical(a) === canonical(b);
+	}
+
 	private steeringContext(taskId: string, cwd?: string): {
 		status: RunStatus;
 		runContext: SteeringRunContext;
@@ -5978,11 +5983,34 @@ export class BootstrapService {
 		return { status, runContext, nodesByInstance };
 	}
 
+	/**
+	 * True when `taskId` is an active steerable run (in `cwd` when specified).
+	 * Returns false for missing, cleaned, error, settled, or other-project runs;
+	 * surfaces corruption/validation errors on otherwise-eligible runs.
+	 */
 	isSteerableRun(taskId: string, cwd?: string): boolean {
+		try { assertTaskId(taskId); } catch { return false; }
+		const indexPath = join(this.store.indexRoot, `${taskId}.json`);
+		const localPath = cwd ? join(cwd, ".pi", "agent-sessions", taskId, "manifest.json") : undefined;
+		if (!pathEntryExists(indexPath) && !(localPath && pathEntryExists(localPath))) {
+			return false;
+		}
+		let manifest: BootstrapManifest;
+		try {
+			manifest = this.observeManifest(this.store.load(taskId, cwd, true));
+		} catch (error) {
+			throw new Error(`Cannot inspect run "${taskId}" for steering: ${errorMessage(error)}`);
+		}
+		if (cwd && !this.sameProjectPath(manifest.project_cwd, cwd)) {
+			return false;
+		}
+		if (manifest.status === "cleaned" || manifest.status === "error" || manifest.session_dir_removed) {
+			return false;
+		}
 		try {
 			return this.listSteerableNodes(taskId, cwd).length > 0;
-		} catch {
-			return false;
+		} catch (error) {
+			throw new Error(`Cannot inspect run "${taskId}" for steering: ${errorMessage(error)}`);
 		}
 	}
 
@@ -5996,10 +6024,44 @@ export class BootstrapService {
 		factory_managed: boolean;
 	}> {
 		const byTask = new Map<string, BootstrapManifest>();
-		for (const m of this.store.list(Number.MAX_SAFE_INTEGER)) byTask.set(m.task_id, m);
+		for (const m of this.store.list(Number.MAX_SAFE_INTEGER)) {
+			if (cwd && !this.sameProjectPath(m.project_cwd, cwd)) continue;
+			byTask.set(m.task_id, m);
+		}
 		if (cwd) {
 			for (const m of this.store.listLocalOnly(cwd)) {
-				if (!byTask.has(m.task_id)) byTask.set(m.task_id, m);
+				if (!byTask.has(m.task_id) && this.sameProjectPath(m.project_cwd, cwd)) {
+					byTask.set(m.task_id, m);
+				}
+			}
+			let sessionsRoot: string | undefined;
+			try {
+				const candidate = join(realpathSync(cwd), ".pi", "agent-sessions");
+				if (pathEntryExists(candidate)) {
+					assertNoSymlinkPath(candidate);
+					if (lstatSync(candidate).isDirectory()) sessionsRoot = candidate;
+				}
+			} catch (error) {
+				throw new Error(`Cannot inspect local bootstrap sessions for steering: ${errorMessage(error)}`);
+			}
+			if (sessionsRoot) {
+				for (const entry of readdirSync(sessionsRoot, { withFileTypes: true })) {
+					if (!entry.isDirectory()) continue;
+					try { assertTaskId(entry.name); } catch { continue; }
+					if (byTask.has(entry.name)) continue;
+					const localManifest = join(sessionsRoot, entry.name, "manifest.json");
+					const indexManifest = join(this.store.indexRoot, `${entry.name}.json`);
+					if (!pathEntryExists(localManifest) && !pathEntryExists(indexManifest)) continue;
+					let loaded: BootstrapManifest;
+					try {
+						loaded = this.store.load(entry.name, cwd, true);
+					} catch (error) {
+						throw new Error(`Cannot inspect run "${entry.name}" for steering: ${errorMessage(error)}`);
+					}
+					if (this.sameProjectPath(loaded.project_cwd, cwd)) {
+						byTask.set(loaded.task_id, loaded);
+					}
+				}
 			}
 		}
 		const out: Array<{
@@ -6026,7 +6088,9 @@ export class BootstrapService {
 						factory_managed: Boolean(manifest.factory_managed),
 					});
 				}
-			} catch { /* skip unreadable runs individually */ }
+			} catch (error) {
+				throw new Error(`Cannot inspect run "${manifest.task_id}" for steering: ${errorMessage(error)}`);
+			}
 		}
 		return out;
 	}

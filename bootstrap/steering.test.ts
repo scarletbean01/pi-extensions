@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { registerHooks } from "node:module";
@@ -7,14 +8,14 @@ import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { createManagerAuthority, factoryOperations } from "../factory/operations.ts";
-import { writeCancelRecord, writeRunCancelRecord } from "./cancellation.ts";
+import { claimOutcome, writeCancelRecord, writeRunCancelRecord } from "./cancellation.ts";
 import { buildTaskInputRecord, taskInputPath } from "./contracts.ts";
 import { handoffOfferPath, inputDigest, markHandoffQueued, offerHandoff } from "./handoff.ts";
 import { BootstrapService } from "./lifecycle.ts";
 import { reserveRevision } from "./review-loop.ts";
 import {
-	atomicJson, completionRecord, readyPath, resultPath, SessionStore,
-	type BootstrapManifest, type WorkerConfig,
+	atomicJson, completionRecord, dispositionPath, dispositionRecord, publishExclusive,
+	readyPath, resultPath, SessionStore, type BootstrapManifest, type WorkerConfig,
 } from "./session-store.ts";
 import { serviceFixture } from "./test-support/chain-fixture.ts";
 
@@ -204,7 +205,12 @@ function seedRunManifest(
 	return manifest;
 }
 
-function workerFixture(t: test.TestContext, overrides: Partial<WorkerConfig> = {}, sameRoot?: string) {
+function workerFixture(
+	t: test.TestContext,
+	overrides: Partial<WorkerConfig> = {},
+	sameRoot?: string,
+	options: { onSetActiveTools?: (names: string[]) => void; getActiveTools?: (current: string[]) => string[] } = {},
+) {
 	const root = sameRoot ?? mkdtempSync(join(tmpdir(), "bootstrap-steering-worker-"));
 	t.after(async () => {
 		await hooks.get("session_shutdown")?.({ reason: "test_cleanup" }, context);
@@ -263,9 +269,9 @@ function workerFixture(t: test.TestContext, overrides: Partial<WorkerConfig> = {
 		on: (name: string, handler: Function) => hooks.set(name, (event: unknown, ctx = context) => handler(event, ctx)),
 		registerTool: (tool: any) => tools.set(tool.name, tool),
 		sendMessage: (message: any, options: any) => sentMessages.push({ message, options }),
-		getActiveTools: () => active,
+		getActiveTools: () => options.getActiveTools ? options.getActiveTools(active) : active,
 		getAllTools: () => [...active, "bootstrap_complete", "bootstrap_read_input", "bootstrap_verify"].map(name => ({ name })),
-		setActiveTools: (names: string[]) => { active = names; },
+		setActiveTools: (names: string[]) => { options.onSetActiveTools?.(names); active = names; },
 	} as any);
 	return {
 		root, config, configPath, hooks, tools, commands, context, sentMessages,
@@ -963,6 +969,391 @@ test("finalized loop node rejects new steering notes, /bootsteer list and cancel
 	f.store.save(loaded);
 	await f.service.cleanup(run.task_id, undefined, true, f.cwd);
 	assert.throws(() => f.service.listSteeringNotes(run.task_id, { cwd: f.cwd }), /unavailable/i);
+});
+
+function runSteeringContender(args: string[]): Promise<any> {
+	const contenderPath = join(dirname(fileURLToPath(import.meta.url)), "test-support", "steering-contender.ts");
+	return new Promise((resolve, reject) => {
+		const child = spawn(process.execPath, [contenderPath, ...args], { stdio: ["ignore", "pipe", "pipe"] });
+		let stdout = "";
+		let stderr = "";
+		child.stdout.on("data", chunk => { stdout += chunk; });
+		child.stderr.on("data", chunk => { stderr += chunk; });
+		child.on("close", code => {
+			if (code !== 0) {
+				reject(new Error(`Contender exited ${code}: ${stderr}`));
+				return;
+			}
+			try { resolve(JSON.parse(stdout)); }
+			catch (err) { reject(new Error(`Invalid contender output (${stdout}): ${err}`)); }
+		});
+	});
+}
+
+test("multi-process concurrent create preserves strictly unique seqs, and concurrent claim-vs-cancel never both succeed", async t => {
+	const root = mkdtempSync(join(tmpdir(), "bootstrap-steering-mp-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const sessionDir = join(root, "session");
+	mkdirSync(sessionDir, { recursive: true });
+	const taskId = "mp-run-1";
+	const runToken = "tok-mp-1";
+
+	// 1. Concurrent create across 8 separate processes produces unique contiguous seqs [1..8] without data loss.
+	const createStartAt = String(Date.now() + 250);
+	const createResults = await Promise.all(
+		Array.from({ length: 8 }, (_, idx) => runSteeringContender([
+			"create", sessionDir, taskId, runToken, "build", "a1-build", `Concurrent note ${idx + 1}`, createStartAt,
+		])),
+	);
+	assert.equal(createResults.length, 8);
+	const afterCreate = steering.readSteeringRecords(sessionDir, { task_id: taskId, run_token: runToken });
+	assert.equal(afterCreate.notes.length, 8);
+	assert.deepEqual(afterCreate.notes.map(n => n.seq), [1, 2, 3, 4, 5, 6, 7, 8]);
+	assert.equal(new Set(afterCreate.notes.map(n => n.note_id)).size, 8);
+
+	// 2. Concurrent claim-vs-cancel across multiple processes resolves exclusively per round.
+	for (let round = 0; round < 4; round++) {
+		const roundDir = join(root, `race-round-${round}`);
+		mkdirSync(roundDir, { recursive: true });
+		const note = steering.createSteeringNoteRecord({
+			sessionDir: roundDir, taskId, runToken, nodeId: "build", instanceId: "a1-build", text: `Race round ${round}`,
+		});
+		const startAt = String(Date.now() + 200);
+		const claimPromises = Array.from({ length: 3 }, (_, i) => runSteeringContender([
+			"claim", roundDir, taskId, runToken, "build", "a1-build", `a1-build.${i + 1}`, startAt,
+		]));
+		const cancelPromises = Array.from({ length: 3 }, () => runSteeringContender([
+			"cancel", roundDir, taskId, runToken, note.note_id, startAt,
+		]));
+		const [claimOutcomes, cancelOutcomes] = await Promise.all([
+			Promise.all(claimPromises),
+			Promise.all(cancelPromises),
+		]);
+		const totalClaimed = claimOutcomes.reduce((sum, res) => sum + (res.claimed as string[]).length, 0);
+		const totalCancelled = cancelOutcomes.filter(res => res.ok === true).length;
+		assert.equal(totalClaimed + totalCancelled, 1, `round ${round}: exactly one claim or cancel must win`);
+		assert.ok(totalClaimed <= 1, "at most one claimer can claim the note");
+		assert.ok(totalCancelled <= 1, "at most one canceller can cancel the note");
+		const finalRecords = steering.readSteeringRecords(roundDir, { task_id: taskId, run_token: runToken });
+		assert.equal(finalRecords.claims.has(note.note_id) && finalRecords.cancels.has(note.note_id), false);
+		assert.equal(finalRecords.claims.has(note.note_id) || finalRecords.cancels.has(note.note_id), true);
+	}
+});
+
+test("claim cannot overwrite an existing claim file, and duplicate-seq and orphan-cancellation checks fail closed", t => {
+	const root = mkdtempSync(join(tmpdir(), "bootstrap-steering-guards-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const sessionDir = join(root, "session");
+	mkdirSync(sessionDir, { recursive: true });
+
+	const note = steering.createSteeringNoteRecord({
+		sessionDir, taskId: "run-guard-1", runToken: "tok-g1", nodeId: "build", instanceId: "a1-build", text: "Guard note",
+	});
+	const firstClaim = steering.claimPendingSteeringNotes({
+		sessionDir, taskId: "run-guard-1", runToken: "tok-g1", nodeId: "build", instanceId: "a1-build",
+		attemptId: "a1-build.1", deliveryMode: "startup",
+	});
+	assert.equal(firstClaim.length, 1);
+
+	const claimFile = steering.steeringClaimPath(sessionDir, note.note_id);
+	const originalBytes = readFileSync(claimFile, "utf8");
+
+	// A later attempt cannot reclaim or overwrite the existing claim file.
+	const secondClaim = steering.claimPendingSteeringNotes({
+		sessionDir, taskId: "run-guard-1", runToken: "tok-g1", nodeId: "build", instanceId: "a1-build",
+		attemptId: "a1-build.2", deliveryMode: "revision",
+	});
+	assert.deepEqual(secondClaim, []);
+	assert.equal(readFileSync(claimFile, "utf8"), originalBytes);
+
+	// Direct publishExclusive onto an existing claim path refuses overwrite and keeps original bytes intact.
+	const overwritten = publishExclusive(claimFile, JSON.stringify({
+		version: 1, note_id: note.note_id, task_id: "run-guard-1", run_token: "tok-g1",
+		node_id: "build", instance_id: "a1-build", attempt_id: "a1-build.2",
+		claimed_at: new Date().toISOString(), delivery_mode: "revision",
+	}) + "\n");
+	assert.equal(overwritten, false, "publishExclusive must never overwrite an existing claim file");
+	assert.equal(readFileSync(claimFile, "utf8"), originalBytes);
+
+	// Duplicate sequence numbers fail explicitly.
+	const dupDir = join(root, "dup-seq");
+	mkdirSync(join(dupDir, "steering"), { recursive: true });
+	const now = new Date().toISOString();
+	atomicJson(steering.steeringNotePath(dupDir, "sn-0001-aaaa"), {
+		version: 1, note_id: "sn-0001-aaaa", seq: 1, task_id: "run-dup", run_token: "tok-dup",
+		node_id: "build", instance_id: "a1-build", created_at: now, author: "human", text: "One",
+	});
+	atomicJson(steering.steeringNotePath(dupDir, "sn-0002-bbbb"), {
+		version: 1, note_id: "sn-0002-bbbb", seq: 1, task_id: "run-dup", run_token: "tok-dup",
+		node_id: "build", instance_id: "a1-build", created_at: now, author: "human", text: "Dup seq",
+	});
+	assert.throws(() => steering.readSteeringRecords(dupDir), /duplicate.*sequence/i);
+
+	// Orphan cancellation record without matching note fails explicitly.
+	const orphanCancelDir = join(root, "orphan-cancel");
+	mkdirSync(join(orphanCancelDir, "steering"), { recursive: true });
+	atomicJson(steering.steeringCancelPath(orphanCancelDir, "orphan-c1"), {
+		version: 1, note_id: "orphan-c1", task_id: "run-oc", run_token: "tok-oc",
+		cancelled_at: now, cancelled_by: "human",
+	});
+	assert.throws(() => steering.readSteeringRecords(orphanCancelDir), /orphan.*cancellation.*without.*note/i);
+});
+
+test("claimPendingSteeringNotes honors isCancelled, run-cancel, disposition (attempt & instance), and outcome-claim early returns", t => {
+	const root = mkdtempSync(join(tmpdir(), "bootstrap-steering-early-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const taskId = "early-run-1";
+	const runToken = "tok-e1";
+
+	const cases: Array<{ name: string; setup: (sessionDir: string) => { isCancelled?: () => boolean } }> = [
+		{
+			name: "isCancelled callback",
+			setup: () => ({ isCancelled: () => true }),
+		},
+		{
+			name: "run-cancel record",
+			setup: sessionDir => {
+				writeRunCancelRecord(sessionDir, {
+					run_id: taskId, reason: "Run cancelled", requestedAt: new Date().toISOString(), graceMs: 1000,
+				});
+				return {};
+			},
+		},
+		{
+			name: "attempt-scoped disposition record",
+			setup: sessionDir => {
+				atomicJson(
+					dispositionPath(sessionDir, "a1-build.2"),
+					dispositionRecord({
+						version: 5, task_id: taskId, node_id: "build", persona_name: "implementer",
+						attempt_id: "a1-build.2", instance_id: "a1-build",
+					} as WorkerConfig, "cancelled", "Attempt disposed"),
+				);
+				return {};
+			},
+		},
+		{
+			name: "instance-scoped disposition record",
+			setup: sessionDir => {
+				atomicJson(
+					dispositionPath(sessionDir, "a1-build"),
+					dispositionRecord({
+						version: 5, task_id: taskId, node_id: "build", persona_name: "implementer",
+						attempt_id: "a1-build", instance_id: "a1-build",
+					} as WorkerConfig, "blocked", "Instance disposed"),
+				);
+				return {};
+			},
+		},
+		{
+			name: "outcome-claim record",
+			setup: sessionDir => {
+				claimOutcome(sessionDir, {
+					run_id: taskId, node_id: "build", persona_name: "implementer",
+					attempt_id: "a1-build.2", instance_id: "a1-build",
+				}, "completed", new Date().toISOString(), "a1-build.2");
+				return {};
+			},
+		},
+	];
+
+	for (const tc of cases) {
+		const sessionDir = join(root, tc.name.replace(/[^a-z0-9]+/gi, "-"));
+		mkdirSync(sessionDir, { recursive: true });
+		steering.createSteeringNoteRecord({
+			sessionDir, taskId, runToken, nodeId: "build", instanceId: "a1-build", text: `Note for ${tc.name}`,
+		});
+		const extra = tc.setup(sessionDir);
+		const claimed = steering.claimPendingSteeringNotes({
+			sessionDir, taskId, runToken, nodeId: "build", instanceId: "a1-build",
+			attemptId: "a1-build.2", deliveryMode: "revision", ...extra,
+		});
+		assert.deepEqual(claimed, [], `${tc.name} must prevent claiming`);
+		const records = steering.readSteeringRecords(sessionDir, { task_id: taskId, run_token: runToken });
+		assert.equal(records.claims.size, 0, `${tc.name} must write no claim file`);
+	}
+});
+
+test("finalized loop node inside a still-active run rejects steering with finalized error while active sibling remains steerable", async t => {
+	const f = setupDispatcherEnv(t);
+	const reviewPlan = {
+		max_total_attempts: 6,
+		max_total_attempts_source: "request" as const,
+		node_count: 3,
+		loops: [{
+			target: "a1-build",
+			reviewer: "a2-review",
+			members: ["a1-build", "a2-review"],
+			field: "verdict",
+			approve: "approve",
+			reject: "changes_requested",
+			on_reject: "build",
+			max_revisions: 2,
+			on_exhausted: "needs_attention" as const,
+		}],
+	};
+	const run = seedRunManifest(f.store, f.cwd, "active-with-final-loop", {
+		topology: "chain",
+		reviewPlan,
+		nodes: [
+			{ node_id: "build", instance_id: "a1-build", persona_name: "implementer", successor: "a2-review" },
+			{ node_id: "review", instance_id: "a2-review", persona_name: "reviewer", predecessor: "a1-build", successor: "a3-deploy" },
+			{ node_id: "deploy", instance_id: "a3-deploy", persona_name: "implementer", predecessor: "a2-review" },
+		],
+	});
+	const noteBeforeFinal = f.service.addSteeringNote(run.task_id, "build", "Pre-finalization note", f.cwd);
+
+	atomicJson(resultPath(run.session_dir, "a1-build.1"), completionRecord({
+		version: 5, review_plan: reviewPlan, task_id: run.task_id, node_id: "build", persona_name: "implementer",
+		attempt_id: "a1-build.1", instance_id: "a1-build",
+	} as WorkerConfig, { agent_name: "implementer", node_id: "build", status: "success", summary: "Built", detail: "Ok" }, "sent", new Date().toISOString()));
+	atomicJson(resultPath(run.session_dir, "a2-review.1"), completionRecord({
+		version: 5, review_plan: reviewPlan, task_id: run.task_id, node_id: "review", persona_name: "reviewer",
+		attempt_id: "a2-review.1", instance_id: "a2-review",
+	} as WorkerConfig, { agent_name: "reviewer", node_id: "review", status: "success", summary: "Approved", detail: "Ok", outputs: { verdict: "approve" } }, "sent", new Date().toISOString()));
+	const { finalizeReview, finalizeMemberAfterDecision } = await import("./review-loop.ts");
+	finalizeReview(run.session_dir, run.task_id, reviewPlan.loops[0]!, 1, undefined, "a2-review");
+	finalizeMemberAfterDecision(run.session_dir, run.task_id, reviewPlan.loops[0]!, "a1-build", 1, "a2-review");
+
+	// Run itself is still active (deploy has not completed).
+	const status = f.service.status(run.task_id, f.cwd);
+	assert.equal(status.outcome.terminal, false);
+
+	// Node-level finalized check must fire (not run-level "settled").
+	assert.throws(
+		() => f.service.addSteeringNote(run.task_id, "build", "Too late", f.cwd),
+		err => err instanceof Error && /finalized/i.test(err.message) && !/settled/i.test(err.message),
+	);
+	// Pure check confirms finalized inside an active run.
+	const pureCheck = steering.resolveNodeSteerability(
+		{ status: "applied", phase: "released", session_dir_removed: false, run_cancelled: false, outcome_terminal: false },
+		{ node_id: "build", instance_id: "a1-build", kind: "agent", execution: "succeeded", parked: false, finalized: true, state: "done" },
+	);
+	assert.equal(pureCheck.steerable, false);
+	if (!pureCheck.steerable) assert.equal(pureCheck.stateLabel, "finalized");
+
+	// Sibling active node still accepts notes while build's unclaimed note projects unconsumed.
+	const deployNote = f.service.addSteeringNote(run.task_id, "deploy", "Verify rollout", f.cwd);
+	assert.equal(deployNote.state, "pending");
+	const notes = f.service.listSteeringNotes(run.task_id, { cwd: f.cwd });
+	assert.equal(notes.find(n => n.note_id === noteBeforeFinal.note_id)?.state, "unconsumed");
+});
+
+test("/bootsteer treats first token as run id only for active in-project runs, surfaces corrupt runs, and reports queued on running nodes", async t => {
+	const f = setupDispatcherEnv(t);
+	const bootsteer = f.commands.get("bootsteer");
+
+	// 1. Cleaned run named "build" in same project must NOT hijack `/bootsteer build ...`.
+	const cleanedBuild = seedRunManifest(f.store, f.cwd, "build", {
+		status: "cleaned",
+		phase: "cleaned",
+		nodes: [{ node_id: "other", instance_id: "a1-other", persona_name: "implementer" }],
+	});
+	cleanedBuild.pane_manifest[0]!.status = "closed";
+	f.store.save(cleanedBuild);
+
+	// 2. Active run named "review" in ANOTHER project must NOT hijack `/bootsteer review ...`.
+	const otherProject = join(f.root, "other-project");
+	mkdirSync(otherProject, { recursive: true });
+	seedRunManifest(f.store, otherProject, "review", {
+		nodes: [{ node_id: "other", instance_id: "a1-other", persona_name: "implementer" }],
+	});
+
+	// 3. Active run in current project has nodes "build" and "review".
+	const activeRun = seedRunManifest(f.store, f.cwd, "active-proj-run", {
+		nodes: [
+			{ node_id: "build", instance_id: "a1-build", persona_name: "implementer" },
+			{ node_id: "review", instance_id: "a2-review", persona_name: "reviewer" },
+		],
+	});
+
+	// Mark "build" as running via working progress snapshot; verify notification says "queued" (not "mid-flight delivery").
+	atomicJson(join(activeRun.session_dir, "a1-build.progress.json"), {
+		token: activeRun.token,
+		attempt_id: "a1-build",
+		state: "working",
+		updated_at: Date.now(),
+	});
+	f.notifications.length = 0;
+	await bootsteer.handler("build Fix X", f.ctx);
+	const buildMsg = f.notifications.at(-1)?.[0] ?? "";
+	assert.equal(f.notifications.at(-1)?.[1], "info", buildMsg);
+	assert.match(buildMsg, /queued/i);
+	assert.doesNotMatch(buildMsg, /will be delivered mid-flight/i);
+
+	f.notifications.length = 0;
+	await bootsteer.handler("review Fix Y", f.ctx);
+	assert.equal(f.notifications.at(-1)?.[1], "info", f.notifications.at(-1)?.[0]);
+
+	const activeNotes = f.service.listSteeringNotes("active-proj-run", { cwd: f.cwd });
+	assert.deepEqual(activeNotes.map(n => [n.node_id, n.text]), [
+		["build", "Fix X"],
+		["review", "Fix Y"],
+	]);
+
+	// `/bootsteer list build` also treats "build" as node_id on active-proj-run rather than cleaned run "build".
+	f.notifications.length = 0;
+	await bootsteer.handler("list build", f.ctx);
+	assert.equal(f.notifications.at(-1)?.[1], "info");
+	assert.match(f.notifications.at(-1)?.[0] ?? "", /Fix X/);
+
+	// 4. Corrupt active run in same cwd must surface its error instead of silently routing omitted-task_id commands to activeRun.
+	const corruptRun = seedRunManifest(f.store, f.cwd, "corrupt-run-1", {
+		nodes: [{ node_id: "build", instance_id: "a1-build", persona_name: "implementer" }],
+	});
+	mkdirSync(join(corruptRun.session_dir, "steering"), { recursive: true });
+	writeFileSync(join(corruptRun.session_dir, "steering", "broken.note.json"), "{corrupt-json");
+
+	assert.throws(() => f.service.isSteerableRun("corrupt-run-1", f.cwd), /corrupt-run-1|JSON|steering/i);
+	assert.throws(() => f.service.listSteerableRuns(f.cwd), /corrupt-run-1|JSON|steering/i);
+
+	f.notifications.length = 0;
+	await bootsteer.handler("build Should fail on corrupt run", f.ctx);
+	assert.equal(f.notifications.at(-1)?.[1], "error");
+	assert.match(f.notifications.at(-1)?.[0] ?? "", /corrupt-run-1/i);
+	// Healthy run did NOT silently receive the note.
+	assert.equal(f.service.listSteeringNotes("active-proj-run", { cwd: f.cwd }).length, 2);
+
+	// Explicit task_id on healthy run still works even while corrupt-run-1 exists.
+	f.notifications.length = 0;
+	await bootsteer.handler("active-proj-run build Explicit healthy note", f.ctx);
+	assert.equal(f.notifications.at(-1)?.[1], "info");
+	assert.equal(f.service.listSteeringNotes("active-proj-run", { cwd: f.cwd }).length, 3);
+});
+
+test("worker does not claim steering notes if before_agent_start throws before returning, and U+200D emoji / soft hyphen are accepted", async t => {
+	// Emoji ZWJ sequences and soft hyphen are allowed while bidi controls remain rejected.
+	const emojiText = "Check 👨‍👩‍👧 and 🏳️‍🌈 handling";
+	assert.equal(steering.validateSteeringNoteText(emojiText), emojiText);
+	assert.equal(steering.validateSteeringNoteText("co\u00ADoperate"), "co\u00ADoperate");
+	assert.equal(steering.scrubSteeringNoteText("Check 👨‍👩‍👧 handling"), "Check 👨‍👩‍👧 handling");
+	assert.doesNotMatch(steering.scrubSteeringNoteText(emojiText), /\[ctrl\]/);
+	assert.throws(() => steering.validateSteeringNoteText("bad\u202Ebidi"), /bidi|control|format/i);
+	assert.throws(() => steering.validateSteeringNoteText("bad\u2066lri"), /bidi|control|format/i);
+	assert.throws(() => steering.validateSteeringNoteText("bad\u061Calm"), /bidi|control|format/i);
+
+	// Worker throwing before returning turn message must NOT leave claimed .claim.json records.
+	let throwOnSetActiveTools = false;
+	const wf = workerFixture(t, { sub_task: "x".repeat(5000) }, undefined, {
+		getActiveTools: current => throwOnSetActiveTools ? current.filter(n => n !== "bootstrap_read_input") : current,
+		onSetActiveTools: names => {
+			if (throwOnSetActiveTools && names.includes("bootstrap_read_input")) {
+				throw new Error("Simulated setActiveTools failure");
+			}
+		},
+	});
+	steering.createSteeringNoteRecord({
+		sessionDir: wf.root, taskId: wf.config.task_id, runToken: wf.config.token,
+		nodeId: "build", instanceId: "a1-build", text: "Must stay unclaimed on throw",
+	});
+	await wf.start();
+	throwOnSetActiveTools = true;
+	await assert.rejects(
+		() => wf.hooks.get("before_agent_start")!({ systemPrompt: "BASE_PROMPT" }),
+		/Simulated setActiveTools failure/,
+	);
+	const records = steering.readSteeringRecords(wf.root, { task_id: wf.config.task_id, run_token: wf.config.token });
+	assert.equal(records.claims.size, 0, "note must remain unclaimed if before_agent_start throws before returning");
 });
 
 

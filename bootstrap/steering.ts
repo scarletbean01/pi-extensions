@@ -19,6 +19,11 @@ export const STEERING_MAX_RECORD_BYTES = 64 * 1024;
 
 export const STEERING_DELIVERY_MODES = ["startup", "revision", "steer", "complete_guard"] as const;
 export type SteeringDeliveryMode = typeof STEERING_DELIVERY_MODES[number];
+/**
+ * Projected lifecycle state of a steering note.
+ * Note: `"consumed"` means a worker attempt has durably written an exclusive `.claim.json`
+ * record for the note (just before returning the turn message), guaranteeing at-most-once delivery.
+ */
 export type SteeringEffectiveState = "pending" | "consumed" | "cancelled" | "unconsumed";
 
 export interface SteeringNoteRecord {
@@ -97,10 +102,10 @@ const NOTE_KEYS = new Set(["version", "note_id", "seq", "task_id", "run_token", 
 const CANCEL_KEYS = new Set(["version", "note_id", "task_id", "run_token", "cancelled_at", "cancelled_by"]);
 const CLAIM_KEYS = new Set(["version", "note_id", "task_id", "run_token", "node_id", "instance_id", "attempt_id", "claimed_at", "delivery_mode"]);
 
-// Disallows NUL, C0 controls other than \n/\t, DEL, C1 controls, Unicode line/para separators, and format/bidi characters.
-const UNSAFE_STEERING_CONTROL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u2028\u2029]|\p{Cf}/u;
-// Scrubbing pattern matching factory viewer sanitization for display output.
-const SCRUB_CONTROL_AND_FORMAT_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u034F\u115F\u1160\u180B-\u180D\u2800\u3164\uFE00-\uFE0D\uFFA0\u2028\u2029\u{E0100}-\u{E01EF}\p{Cf}]+/gu;
+// Disallows NUL, C0 controls other than \n/\t, DEL, C1 controls, Unicode line/para separators, and bidi/disallowed format characters (allowing U+200D ZWJ for emoji sequences and U+00AD soft hyphen).
+const UNSAFE_STEERING_CONTROL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u2028\u2029]|[\p{Cf}--[\u00AD\u200D]]/v;
+// Scrubbing pattern matching factory viewer sanitization for display output, preserving U+200D ZWJ and U+00AD soft hyphen.
+const SCRUB_CONTROL_AND_FORMAT_RE = /(?:[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u034F\u115F\u1160\u180B-\u180D\u2800\u3164\uFE00-\uFE0D\uFFA0\u2028\u2029\u{E0100}-\u{E01EF}]|[\p{Cf}--[\u00AD\u200D]])+/gv;
 const VARIATION_SELECTORS_RE = /[\uFE0E\uFE0F]+/g;
 const SPOOFED_TRUNCATION_MARKER_RE = /(?:…\s*)?\[truncated,\s*[0-9\uFF10-\uFF19]+(?:,[0-9\uFF10-\uFF19]+)*\s+characters?\s+omitted\]/gi;
 const PATH_DELIM_LOOKAHEAD = String.raw`(?!$|[\s"'<>()\[\]{}\`*,;|\/~]|[A-Za-z]:[\\/]|file:\/\/)`;
@@ -163,7 +168,7 @@ export function validateSteeringNoteText(rawText: unknown): string {
 	}
 	const normalized = rawText.replace(/\r\n?/g, "\n");
 	if (UNSAFE_STEERING_CONTROL_RE.test(normalized)) {
-		throw new Error("Steering note text cannot contain escape sequences, unsafe control characters, or zero-width/bidi format characters (normal newlines and tabs are allowed)");
+		throw new Error("Steering note text cannot contain escape sequences, unsafe control characters, or bidi/disallowed format characters (newlines, tabs, U+200D ZWJ, and soft hyphens are allowed)");
 	}
 	const trimmed = normalized.trim();
 	if (!trimmed) {
@@ -565,7 +570,10 @@ export function resolveNodeSteerability(
 	};
 }
 
-/** Pure projection from durable records + observed run/node state. Never mutates historical records. */
+/**
+ * Pure projection from durable records + observed run/node state. Never mutates historical records.
+ * A note with a durable `.claim.json` projects as `"consumed"` (meaning claimed by a worker attempt).
+ */
 export function projectSteeringNotes(
 	records: SteeringRecordSet,
 	run: SteeringRunContext,
@@ -756,6 +764,7 @@ export function claimPendingSteeringNotes(params: {
 		if (pathEntryExists(dispositionPath(params.sessionDir, attemptId))) return [];
 		if (pathEntryExists(dispositionPath(params.sessionDir, instanceId))) return [];
 		if (pathEntryExists(outcomeClaimPath(params.sessionDir, attemptId))) return [];
+		if (pathEntryExists(outcomeClaimPath(params.sessionDir, instanceId))) return [];
 		const records = readSteeringRecords(params.sessionDir, { task_id: params.taskId, run_token: params.runToken });
 		const claimed: SteeringNoteRecord[] = [];
 		const now = new Date().toISOString();
