@@ -182,7 +182,7 @@ test("core release keeps optional capabilities unreachable and rejects unsupport
 		"bootstrap_recover", "bootstrap_report", "bootstrap_status",
 		"factory_inspect", "factory_propose_constraint",
 	]);
-	assert.deepEqual(registeredCommands, ["factory", "boot", "bootgraph"]);
+	assert.deepEqual(registeredCommands, ["factory", "boot", "bootgraph", "bootsteer"]);
 	const factoryInspect = registeredTools.find(t => t.name === "factory_inspect")!;
 	assert.equal(factoryInspect.parameters.kind, "Object", "Pi tool schema must have an object root");
 	assert.equal(factoryInspect.parameters.args[0].action.kind, "Union");
