@@ -5,11 +5,13 @@ import { resolve, join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { BootstrapService } from "../../bootstrap/lifecycle.ts";
 import { parseVersionToken } from "../../bootstrap/factory-records.ts";
+import { assertTaskId, isLexicallyContainedPath, parseManifest, pathEntryExists, readStartupJson, STARTUP_EVIDENCE_MAX_BYTES, type BootstrapManifest } from "../../bootstrap/session-store.ts";
 import { factoryOperations, validateSubmissionReference, type Inspection, type ReleasedFactoryRun } from "../operations.ts";
 import { publicInspect } from "./inspect.ts";
 import { liveSnapshot } from "./live.ts";
-import { loadRetainedRunForOutput, nodeOutputSnapshot, type NodeOutputSnapshotOptions } from "./output.ts";
+import { enforceOutputResponseBudget, loadRetainedRunForOutput, nodeOutputSnapshot, type NodeOutputSnapshotOptions } from "./output.ts";
 import { absentProposalsSnapshot, proposalsSnapshot, unavailableProposalsSnapshot } from "./proposals.ts";
+import { viewerSteeringForHistoricalManifest, viewerSteeringForRelease, type ViewerSteeringSnapshot } from "./steering.ts";
 import { queueSnapshot, receiptSnapshot, unavailableQueueSnapshot } from "./queue.ts";
 import { absentRequestsSnapshot, collectRequestBlockedPaths, createViewerDirectionReader, projectViewerDeletion, requestsSnapshot, sanitizeOperatorText, unavailableRequestsSnapshot } from "./requests.ts";
 
@@ -58,6 +60,52 @@ function isLoopbackHostHeader(hostHeader: string | undefined): boolean {
 function safeUnavailable(factory_id: string, view: string) {
   return { factory_id, evidence: "unavailable", absence: "evidence unavailable", explanation: `${view} evidence is unavailable.` };
 }
+function historicalManifest(indexRoot: string, factoryId: string, inspection: Inspection): BootstrapManifest | undefined {
+  const ended = inspection.attempts.findLast(attempt => attempt.release_authorized && (attempt.state === "settled" || attempt.state === "cleared"));
+  if (!ended) return undefined;
+  try {
+    assertTaskId(ended.task_id);
+    const manifestPath = join(indexRoot, `${ended.task_id}.json`);
+    if (!pathEntryExists(manifestPath) || !isLexicallyContainedPath(indexRoot, manifestPath)) return undefined;
+    const manifest = parseManifest(readStartupJson<unknown>(manifestPath, "historical run manifest", STARTUP_EVIDENCE_MAX_BYTES), ended.task_id);
+    const managed = manifest.factory_managed;
+    if (managed?.factory_id !== factoryId || managed.attempt_id !== ended.attempt_id || managed.bound_version !== ended.bound_version) return undefined;
+    return manifest;
+  } catch {
+    return undefined;
+  }
+}
+
+function steeringForView(
+  factoryId: string,
+  inspection: Inspection,
+  releases: ReleasedFactoryRun[],
+  indexRoot: string,
+  blockedPaths: readonly string[],
+): ViewerSteeringSnapshot {
+  if (releases.length === 1) return viewerSteeringForRelease(releases[0], blockedPaths);
+  const manifest = historicalManifest(indexRoot, factoryId, inspection);
+  if (manifest) return viewerSteeringForHistoricalManifest(manifest, blockedPaths);
+  if (inspection.attempts.some(attempt => attempt.release_authorized)) {
+    return { evidence: "unavailable", absence: "evidence unavailable", explanation: "Steering notes are unavailable because historical run session evidence could not be verified." };
+  }
+  return viewerSteeringForHistoricalManifest(undefined, blockedPaths);
+}
+
+function withLiveSteering<T extends Record<string, any>>(snapshot: T, steering: ViewerSteeringSnapshot): T {
+  const graph = snapshot.graph;
+  if (graph && Array.isArray(graph.nodes) && steering.evidence === "available" && steering.notes) {
+    for (const node of graph.nodes) {
+      const notes = steering.notes.filter(note => note.node_id === node.id);
+      node.steering = {
+        pending_count: notes.filter(note => note.state === "pending").length,
+        consumed_count: notes.filter(note => note.state === "consumed").length,
+      };
+    }
+  }
+  return { ...snapshot, steering };
+}
+
 function json(res: ServerResponse, status: number, value: unknown) {
   res.writeHead(status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", "x-content-type-options": "nosniff" });
   res.end(JSON.stringify(value));
@@ -246,7 +294,9 @@ export async function startViewer(
             const targetQuery = (node !== undefined || targetFactory !== undefined || notRetained)
               ? { ...(node !== undefined ? { node } : {}), ...(targetFactory !== undefined ? { targetFactory } : {}), ...(notRetained ? { notRetained: true } : {}) }
               : undefined;
-            json(res, 200, publicInspect(result, id, targetQuery, blockedPaths)); return;
+            const { inspection, releases } = inspectLive(id);
+            const steering = steeringForView(id, inspection, releases, indexRoot, blockedPaths);
+            json(res, 200, { ...publicInspect(result, id, targetQuery, blockedPaths), steering }); return;
           }
           if (view === "queue") {
             const filter = url.searchParams.get("filter") ?? "open";
@@ -318,10 +368,15 @@ export async function startViewer(
             if (outcome.kind === "not_found") {
               json(res, 404, { error: outcome.error }); return;
             }
-            json(res, 200, outcome.body); return;
+            const outputRelease = releases[0] ?? outputOpts.retainedRelease;
+            const steering = outputRelease
+              ? viewerSteeringForRelease(outputRelease, blockedPaths)
+              : steeringForView(id, inspection, releases, indexRoot, blockedPaths);
+            json(res, 200, enforceOutputResponseBudget({ ...outcome.body, steering })); return;
           }
           const { inspection, releases } = inspectLive(id);
-          json(res, 200, liveSnapshot(inspection, releases, blockedPaths)); return;
+          const steering = steeringForView(id, inspection, releases, indexRoot, blockedPaths);
+          json(res, 200, withLiveSteering(liveSnapshot(inspection, releases, blockedPaths), steering)); return;
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
           if (/^Factory not found\b/.test(message)) { json(res, 404, { error: "Factory not found" }); return; }

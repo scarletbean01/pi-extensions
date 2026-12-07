@@ -4445,6 +4445,48 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 					assert.match(appM7.content.textContent, /Recovered B summary/);
 					appM7.assertSafeDom();
 				}
+
+				// Ticket 05: live and output views render each steering state as plain text and expose unavailable evidence.
+				{
+					const steeringNotes = [
+						{ note_id: "sn-0001-a", node_id: "node_a", state: "pending", created_at: "2026-12-07T00:00:00.000Z", text: "pending <script>alert(1)</script>" },
+						{ note_id: "sn-0002-b", node_id: "node_a", state: "consumed", attempt_id: "a.1", created_at: "2026-12-07T00:00:01.000Z", claimed_at: "2026-12-07T00:00:02.000Z", text: "consumed note" },
+						{ note_id: "sn-0003-c", node_id: "node_a", state: "cancelled", created_at: "2026-12-07T00:00:03.000Z", cancelled_at: "2026-12-07T00:00:04.000Z", text: "cancelled note" },
+						{ note_id: "sn-0004-d", node_id: "node_a", state: "unconsumed", created_at: "2026-12-07T00:00:05.000Z", text: "unconsumed note" },
+					];
+					const appSteering = bootApp("?factory=fac_steering&view=live", async url => {
+						if (url === "/api/factories") return jsonResp(200, [{ factory_id: "fac_steering", name: "Steering", current_version: "v1", management: "managed" }]);
+						if (url === "/api/factories/fac_steering/live") return jsonResp(200, {
+							factory_id: "fac_steering", current_version: "v1", state: "running", reason: "Running",
+							run: { run_id: "run-steering", attempt_id: "a-run", bound_version: "v1" },
+							graph: { evidence: "available", bound_version: "v1", topology: "graph", nodes: [{ id: "node_a", kind: "agent", status: "running", current_attempt: { attempt_id: "a.1", attempt_number: 1, max_attempts: 1, instance_id: "i-a", process_state: "alive", resource_state: "released" }, steering: { notes: steeringNotes, pending_count: 1, consumed_count: 1 } }], edges: [] },
+							steering: { evidence: "available", notes: steeringNotes, count: 4, omitted_count: 0 },
+						});
+						if (url === "/api/factories/fac_steering/output?node=node_a") return jsonResp(200, { factory_id: "fac_steering", node_id: "node_a", evidence: "available", steering: { evidence: "available", notes: steeringNotes }, attempts: [{ attempt_id: "a.1", attempt_number: 1, max_attempts: 1, status: "succeeded", status_text: "Succeeded", evidence: "available", summary: "Built" }] });
+						throw new Error(`Unexpected URL ${url}`);
+					});
+					await flushMicrotasks();
+					assert.match(appSteering.content.textContent, /Steering notes/);
+					for (const stateName of ["pending", "consumed", "cancelled", "unconsumed"]) assert.match(appSteering.content.textContent, new RegExp(stateName));
+					assert.match(appSteering.content.textContent, /a\.1/);
+					assert.match(appSteering.content.textContent, /pending <script>alert\(1\)<\/script>/);
+					assert.equal(collectAllElements(appSteering.content).some(node => node.tagName === "script"), false, "steering text must never become markup");
+					const steeringGraphNode = collectAllElements(appSteering.content).find(node => node.getAttribute("data-node-id") === "node_a")!;
+					for (const fn of steeringGraphNode.listeners.get("click") ?? []) fn({});
+					await flushMicrotasks();
+					assert.ok(collectAllElements(appSteering.content).filter(node => node.classList.contains("steering-notes")).length >= 2, "live run and selected Attempt output should both show steering details");
+					appSteering.assertSafeDom();
+
+					const unavailable = bootApp("?factory=fac_unavailable&view=live", async url => {
+						if (url === "/api/factories") return jsonResp(200, [{ factory_id: "fac_unavailable", name: "Unavailable", current_version: "v1", management: "managed" }]);
+						if (url === "/api/factories/fac_unavailable/live") return jsonResp(200, { factory_id: "fac_unavailable", state: "ended", run: null, graph: { evidence: "not applicable", absence: "not applicable", explanation: "Historical" }, steering: { evidence: "unavailable", absence: "evidence unavailable", explanation: "Steering notes are unavailable because the session directory was removed." } });
+						throw new Error(`Unexpected URL ${url}`);
+					});
+					await flushMicrotasks();
+					assert.match(unavailable.content.textContent, /Steering notes are unavailable/);
+					assert.match(unavailable.content.textContent, /Evidence unavailable/);
+					unavailable.assertSafeDom();
+				}
 			}
 		},
 	);
