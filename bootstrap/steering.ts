@@ -1,6 +1,6 @@
 /** Durable file-backed steering notes: validation, scrubbing, atomic note/cancel storage, exclusive claims, and pure state projection. */
 import { randomUUID } from "node:crypto";
-import { lstatSync, mkdirSync, readdirSync } from "node:fs";
+import { lstatSync, mkdirSync, opendirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { ExecutionState } from "./outcomes.ts";
@@ -441,6 +441,7 @@ export interface SteeringRecordSet {
 export function readSteeringRecords(
 	sessionDir: string,
 	expected?: { task_id?: string; run_token?: string },
+	options: { maxEntries?: number } = {},
 ): SteeringRecordSet {
 	assertSessionDirectorySafe(sessionDir);
 	const dir = steeringDirPath(sessionDir);
@@ -453,7 +454,25 @@ export function readSteeringRecords(
 		throw new Error(`Refusing symlinked or non-directory steering directory: ${dir}`);
 	}
 
-	const entries = readdirSync(dir).sort();
+	const maxEntries = options.maxEntries;
+	if (maxEntries !== undefined && (!Number.isInteger(maxEntries) || maxEntries < 0)) {
+		throw new Error("Steering directory maxEntries must be a non-negative integer");
+	}
+	const directory = opendirSync(dir);
+	const entries: string[] = [];
+	try {
+		for (;;) {
+			const entry = directory.readSync();
+			if (!entry) break;
+			if (maxEntries !== undefined && entries.length >= maxEntries) {
+				throw new Error(`Steering directory entry cap exceeded (${maxEntries})`);
+			}
+			entries.push(entry.name);
+		}
+	} finally {
+		directory.closeSync();
+	}
+	entries.sort();
 	const notes: SteeringNoteRecord[] = [];
 	const notesById = new Map<string, SteeringNoteRecord>();
 	const seenSeq = new Set<number>();

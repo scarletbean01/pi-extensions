@@ -10,22 +10,54 @@ import {
 	type SteeringNodeState,
 } from "../../bootstrap/steering.ts";
 import type { ReleasedFactoryRun } from "../operations.ts";
-import { resolveRunObservations } from "./attempt-resolution.ts";
+import type { ResolvedRunObservations } from "./attempt-resolution.ts";
 
 export const VIEWER_STEERING_MAX_NOTES = 20;
+export const VIEWER_STEERING_MAX_DIRECTORY_ENTRIES = 256;
 export const VIEWER_STEERING_TEXT_MAX_CHARS = 240;
+
+export interface ViewerSteeringNote {
+	note_id: string;
+	task_id: string;
+	node_id: string;
+	state: ProjectedSteeringNote["state"];
+	created_at: string;
+	text: string;
+	attempt_id?: string;
+	claimed_at?: string;
+	delivery_mode?: ProjectedSteeringNote["delivery_mode"];
+	cancelled_at?: string;
+}
+
+export interface ViewerSteeringNodeCount {
+	node_id: string;
+	pending_count: number;
+	consumed_count: number;
+}
 
 export interface ViewerSteeringSnapshot {
 	evidence: "available" | "unavailable" | "not applicable";
-	notes?: Array<Omit<ProjectedSteeringNote, "text"> & { text: string }>;
+	task_id?: string;
+	attempt_id?: string;
+	notes?: ViewerSteeringNote[];
+	node_counts?: ViewerSteeringNodeCount[];
 	count?: number;
 	omitted_count?: number;
 	absence?: "not applicable" | "evidence unavailable";
 	explanation?: string;
 }
 
-function unavailable(explanation: string): ViewerSteeringSnapshot {
-	return { evidence: "unavailable", absence: "evidence unavailable", explanation };
+function runIdentity(manifest?: BootstrapManifest, attemptId?: string): Pick<ViewerSteeringSnapshot, "task_id" | "attempt_id"> {
+	if (!manifest) return {};
+	const resolvedAttemptId = attemptId ?? manifest.factory_managed?.attempt_id;
+	return {
+		task_id: manifest.task_id,
+		...(resolvedAttemptId ? { attempt_id: resolvedAttemptId } : {}),
+	};
+}
+
+function unavailable(explanation: string, manifest?: BootstrapManifest, attemptId?: string): ViewerSteeringSnapshot {
+	return { evidence: "unavailable", ...runIdentity(manifest, attemptId), absence: "evidence unavailable", explanation };
 }
 
 function runContext(manifest: BootstrapManifest, states: ExecutionState[], terminalOverride?: boolean) {
@@ -55,22 +87,46 @@ function project(
 	nodesByInstance: ReadonlyMap<string, SteeringNodeState>,
 	states: ExecutionState[],
 	terminalOverride?: boolean,
+	attemptId?: string,
 ): ViewerSteeringSnapshot {
 	if (manifest.session_dir_removed) {
-		return unavailable("Steering notes are unavailable because the run session directory was removed.");
+		return unavailable("Steering notes are unavailable because the run session directory was removed.", manifest, attemptId);
 	}
 	if (!existsSync(manifest.session_dir)) {
-		return unavailable("Steering notes are unavailable because the run session directory is missing.");
+		return unavailable("Steering notes are unavailable because the run session directory is missing.", manifest, attemptId);
 	}
 	try {
-		const records = readSteeringRecords(manifest.session_dir, { task_id: manifest.task_id, run_token: manifest.token });
+		const records = readSteeringRecords(
+			manifest.session_dir,
+			{ task_id: manifest.task_id, run_token: manifest.token },
+			{ maxEntries: VIEWER_STEERING_MAX_DIRECTORY_ENTRIES },
+		);
 		const cancellation = readRunCancelRecordSafe(manifest.session_dir, manifest.task_id);
-		if (cancellation.error) return unavailable("Run cancellation evidence could not be verified alongside steering notes.");
+		if (cancellation.error) return unavailable("Run cancellation evidence could not be verified alongside steering notes.", manifest, attemptId);
 		const context = runContext(manifest, states, terminalOverride);
 		context.run_cancelled ||= Boolean(cancellation.record);
 		const all = projectSteeringNotes(records, context, nodesByInstance);
-		const notes = all.slice(0, VIEWER_STEERING_MAX_NOTES).map(note => ({
-			...note,
+		const counts = new Map<string, { pending_count: number; consumed_count: number }>();
+		for (const note of all) {
+			let count = counts.get(note.node_id);
+			if (!count) {
+				count = { pending_count: 0, consumed_count: 0 };
+				counts.set(note.node_id, count);
+			}
+			if (note.state === "pending") count.pending_count += 1;
+			if (note.state === "consumed") count.consumed_count += 1;
+		}
+		const selected = all.slice(-VIEWER_STEERING_MAX_NOTES);
+		const notes: ViewerSteeringNote[] = selected.map(note => ({
+			note_id: note.note_id,
+			task_id: note.task_id,
+			node_id: note.node_id,
+			state: note.state,
+			created_at: note.created_at,
+			...(note.attempt_id ? { attempt_id: note.attempt_id } : {}),
+			...(note.claimed_at ? { claimed_at: note.claimed_at } : {}),
+			...(note.delivery_mode ? { delivery_mode: note.delivery_mode } : {}),
+			...(note.cancelled_at ? { cancelled_at: note.cancelled_at } : {}),
 			text: scrubSteeringNoteText(note.text, {
 				maxChars: VIEWER_STEERING_TEXT_MAX_CHARS,
 				singleLine: false,
@@ -80,13 +136,15 @@ function project(
 		}));
 		return {
 			evidence: "available",
+			...runIdentity(manifest, attemptId),
 			notes,
+			node_counts: [...counts].map(([node_id, count]) => ({ node_id, ...count })),
 			count: all.length,
 			omitted_count: Math.max(0, all.length - notes.length),
 			...(all.length > notes.length ? { explanation: `${all.length - notes.length} older steering notes omitted.` } : {}),
 		};
 	} catch {
-		return unavailable("Steering note records are missing, damaged, or could not be verified.");
+		return unavailable("Steering note records are missing, damaged, or could not be verified.", manifest, attemptId);
 	}
 }
 
@@ -94,37 +152,45 @@ function project(
 export function viewerSteeringForRelease(
 	release: ReleasedFactoryRun | undefined,
 	blockedPaths: readonly string[] = [],
+	resolved?: ResolvedRunObservations,
 ): ViewerSteeringSnapshot {
 	if (!release) {
 		return { evidence: "not applicable", absence: "not applicable", explanation: "No verified run is displayed." };
 	}
 	if (release.manifest.session_dir_removed) {
-		return unavailable("Steering notes are unavailable because the run session directory was removed.");
+		return unavailable("Steering notes are unavailable because the run session directory was removed.", release.manifest, release.attempt_id);
 	}
 	if (!existsSync(release.manifest.session_dir)) {
-		return unavailable("Steering notes are unavailable because the run session directory is missing.");
+		return unavailable("Steering notes are unavailable because the run session directory is missing.", release.manifest, release.attempt_id);
 	}
-	try {
-		const resolved = resolveRunObservations(release.manifest.factory_managed?.factory_id ?? "", release, blockedPaths);
-		const states: ExecutionState[] = [];
-		const nodes = new Map<string, SteeringNodeState>();
-		for (const [nodeId, observation] of resolved.observations) {
-			states.push(observation.status);
-			nodes.set(observation.instance_id, {
-				node_id: nodeId,
-				instance_id: observation.instance_id,
-				kind: resolved.roster.get(nodeId)?.kind,
-				execution: observation.status,
-				parked: observation.parked,
-				finalized: observation.finalized,
-				...(observation.waiting_for_human_since ? { wait_reason: "human" as const } : {}),
-				state: observation.status === "running" ? "working" : observation.status === "waiting" || observation.status === "pending" ? "waiting" : observation.status === "needs_attention" ? "error" : observation.status === "succeeded" || observation.status === "partial" || observation.status === "failed" || observation.status === "blocked" || observation.status === "skipped" || observation.status === "cancelled" ? "closed" : "pending",
-			});
-		}
-		return project(release.manifest, blockedPaths, nodes, states);
-	} catch {
-		return unavailable("Steering note evidence could not be verified for the displayed run.");
+	if (!resolved) {
+		return unavailable("Steering note evidence is unavailable because verified run observations were not supplied.", release.manifest, release.attempt_id);
 	}
+	if (
+		resolved.manifest.task_id !== release.manifest.task_id
+		|| resolved.manifest.token !== release.manifest.token
+		|| resolved.manifest.session_dir !== release.manifest.session_dir
+		|| resolved.manifest.factory_managed?.attempt_id !== release.attempt_id
+		|| resolved.bound_version !== release.bound_version
+	) {
+		return unavailable("Steering note evidence does not match the displayed run observations.", release.manifest, release.attempt_id);
+	}
+	const states: ExecutionState[] = [];
+	const nodes = new Map<string, SteeringNodeState>();
+	for (const [nodeId, observation] of resolved.observations) {
+		states.push(observation.status);
+		nodes.set(observation.instance_id, {
+			node_id: nodeId,
+			instance_id: observation.instance_id,
+			kind: resolved.roster.get(nodeId)?.kind,
+			execution: observation.status,
+			parked: observation.parked,
+			finalized: observation.finalized,
+			...(observation.waiting_for_human_since ? { wait_reason: "human" as const } : {}),
+			state: observation.status === "running" ? "working" : observation.status === "waiting" || observation.status === "pending" ? "waiting" : observation.status === "needs_attention" ? "error" : observation.status === "succeeded" || observation.status === "partial" || observation.status === "failed" || observation.status === "blocked" || observation.status === "skipped" || observation.status === "cancelled" ? "closed" : "pending",
+		});
+	}
+	return project(release.manifest, blockedPaths, nodes, states, undefined, release.attempt_id);
 }
 
 /** Project retained notes for a verified manifest whose run has already ended. */
@@ -133,5 +199,5 @@ export function viewerSteeringForHistoricalManifest(
 	blockedPaths: readonly string[] = [],
 ): ViewerSteeringSnapshot {
 	if (!manifest) return { evidence: "not applicable", absence: "not applicable", explanation: "No historical run is displayed." };
-	return project(manifest, blockedPaths, new Map(), [], true);
+	return project(manifest, blockedPaths, new Map(), [], true, manifest.factory_managed?.attempt_id);
 }

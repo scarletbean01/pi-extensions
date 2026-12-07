@@ -4460,14 +4460,17 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 							factory_id: "fac_steering", current_version: "v1", state: "running", reason: "Running",
 							run: { run_id: "run-steering", attempt_id: "a-run", bound_version: "v1" },
 							graph: { evidence: "available", bound_version: "v1", topology: "graph", nodes: [{ id: "node_a", kind: "agent", status: "running", current_attempt: { attempt_id: "a.1", attempt_number: 1, max_attempts: 1, instance_id: "i-a", process_state: "alive", resource_state: "released" }, steering: { notes: steeringNotes, pending_count: 1, consumed_count: 1 } }], edges: [] },
-							steering: { evidence: "available", notes: steeringNotes, count: 4, omitted_count: 0 },
+							steering: { evidence: "available", task_id: "run-steering", attempt_id: "a-run", notes: steeringNotes, count: 4, omitted_count: 0 },
 						});
 						if (url === "/api/factories/fac_steering/output?node=node_a") return jsonResp(200, { factory_id: "fac_steering", node_id: "node_a", evidence: "available", steering: { evidence: "available", notes: steeringNotes }, attempts: [{ attempt_id: "a.1", attempt_number: 1, max_attempts: 1, status: "succeeded", status_text: "Succeeded", evidence: "available", summary: "Built" }] });
 						throw new Error(`Unexpected URL ${url}`);
 					});
 					await flushMicrotasks();
-					assert.match(appSteering.content.textContent, /Steering notes/);
-					for (const stateName of ["pending", "consumed", "cancelled", "unconsumed"]) assert.match(appSteering.content.textContent, new RegExp(stateName));
+					assert.equal(collectAllElements(appSteering.content).find(node => node.classList.contains("steering-notes"))?.children[0]?.textContent, "Steering notes — Run run-steering · Attempt a-run");
+					const steeringBadges = collectAllElements(appSteering.content)
+						.filter(node => node.classList.contains("steering-note-heading"))
+						.map(heading => heading.children[0]?.textContent);
+					assert.deepEqual(steeringBadges, ["◦ Pending", "✓ Consumed", "⊗ Cancelled", "! Unconsumed"]);
 					assert.match(appSteering.content.textContent, /a\.1/);
 					assert.match(appSteering.content.textContent, /pending <script>alert\(1\)<\/script>/);
 					assert.equal(collectAllElements(appSteering.content).some(node => node.tagName === "script"), false, "steering text must never become markup");

@@ -23,6 +23,7 @@ import {
 	validateIsoTimestamp,
 	type ProjectedCause,
 	type ResolvedNodeObservation,
+	type ResolvedRunObservations,
 } from "./attempt-resolution.ts";
 import type { TypedAbsence } from "./inspect.ts";
 import {
@@ -925,7 +926,7 @@ function projectAttemptFromObservation(
 
 export type OutputSnapshotOutcome =
 	| { kind: "not_found"; error: string }
-	| { kind: "ok"; body: Record<string, unknown> };
+	| { kind: "ok"; body: Record<string, unknown>; runObservations?: ResolvedRunObservations };
 
 export function findRetainedEndedAttempt(inspection: Inspection) {
 	const hasUnreleased = inspection.attempts.some(a => !a.historical && !a.release_authorized);
@@ -935,7 +936,7 @@ export function findRetainedEndedAttempt(inspection: Inspection) {
 	);
 }
 
-function readVerifiedRetainedIndexManifest(
+export function readVerifiedRetainedIndexManifest(
 	indexRoot: string,
 	ended: NonNullable<ReturnType<typeof findRetainedEndedAttempt>>,
 	factoryId: string,
@@ -1175,5 +1176,6 @@ export function nodeOutputSnapshot(
 	return {
 		kind: "ok",
 		body: enforceOutputResponseBudget(body),
+		runObservations: resolved,
 	};
 }

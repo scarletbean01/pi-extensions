@@ -231,7 +231,10 @@ function absenceNode(value) {
 
 function renderSteeringNotesSection(steering, nodeId) {
   const section = el("section", undefined, { class: "section steering-notes" });
-  section.append(el("h4", "Steering notes"));
+  const runIdentity = [];
+  if (typeof steering?.task_id === "string" && steering.task_id) runIdentity.push(`Run ${steering.task_id}`);
+  if (typeof steering?.attempt_id === "string" && steering.attempt_id) runIdentity.push(`Attempt ${steering.attempt_id}`);
+  section.append(el("h4", `Steering notes${runIdentity.length ? ` — ${runIdentity.join(" · ")}` : ""}`));
   if (!steering || typeof steering !== "object") {
     section.append(absenceNode({ absence: "evidence unavailable", explanation: "Steering note evidence was not provided." }));
     return section;
@@ -249,7 +252,7 @@ function renderSteeringNotesSection(steering, nodeId) {
       const state = ["pending", "consumed", "cancelled", "unconsumed"].includes(note.state) ? note.state : "unavailable";
       const item = el("li", undefined, { class: "collection-item steering-note" });
       const heading = el("div", undefined, { class: "steering-note-heading" });
-      heading.append(statusPill(state, state), document.createTextNode(" "), el("code", String(note.note_id || "unknown")));
+      heading.append(statusPill(state), document.createTextNode(" "), el("code", String(note.note_id || "unknown")));
       if (note.node_id) heading.append(document.createTextNode(" · Node "), el("code", String(note.node_id)));
       item.append(heading);
       const facts = [];

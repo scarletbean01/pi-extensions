@@ -5,11 +5,12 @@ import { resolve, join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { BootstrapService } from "../../bootstrap/lifecycle.ts";
 import { parseVersionToken } from "../../bootstrap/factory-records.ts";
-import { assertTaskId, isLexicallyContainedPath, parseManifest, pathEntryExists, readStartupJson, STARTUP_EVIDENCE_MAX_BYTES, type BootstrapManifest } from "../../bootstrap/session-store.ts";
+import type { BootstrapManifest } from "../../bootstrap/session-store.ts";
 import { factoryOperations, validateSubmissionReference, type Inspection, type ReleasedFactoryRun } from "../operations.ts";
 import { publicInspect } from "./inspect.ts";
 import { liveSnapshot } from "./live.ts";
-import { enforceOutputResponseBudget, loadRetainedRunForOutput, nodeOutputSnapshot, type NodeOutputSnapshotOptions } from "./output.ts";
+import { resolveRunObservations, type ResolvedRunObservations } from "./attempt-resolution.ts";
+import { enforceOutputResponseBudget, findRetainedEndedAttempt, loadRetainedRunForOutput, nodeOutputSnapshot, readVerifiedRetainedIndexManifest, type NodeOutputSnapshotOptions } from "./output.ts";
 import { absentProposalsSnapshot, proposalsSnapshot, unavailableProposalsSnapshot } from "./proposals.ts";
 import { viewerSteeringForHistoricalManifest, viewerSteeringForRelease, type ViewerSteeringSnapshot } from "./steering.ts";
 import { queueSnapshot, receiptSnapshot, unavailableQueueSnapshot } from "./queue.ts";
@@ -61,19 +62,8 @@ function safeUnavailable(factory_id: string, view: string) {
   return { factory_id, evidence: "unavailable", absence: "evidence unavailable", explanation: `${view} evidence is unavailable.` };
 }
 function historicalManifest(indexRoot: string, factoryId: string, inspection: Inspection): BootstrapManifest | undefined {
-  const ended = inspection.attempts.findLast(attempt => attempt.release_authorized && (attempt.state === "settled" || attempt.state === "cleared"));
-  if (!ended) return undefined;
-  try {
-    assertTaskId(ended.task_id);
-    const manifestPath = join(indexRoot, `${ended.task_id}.json`);
-    if (!pathEntryExists(manifestPath) || !isLexicallyContainedPath(indexRoot, manifestPath)) return undefined;
-    const manifest = parseManifest(readStartupJson<unknown>(manifestPath, "historical run manifest", STARTUP_EVIDENCE_MAX_BYTES), ended.task_id);
-    const managed = manifest.factory_managed;
-    if (managed?.factory_id !== factoryId || managed.attempt_id !== ended.attempt_id || managed.bound_version !== ended.bound_version) return undefined;
-    return manifest;
-  } catch {
-    return undefined;
-  }
+  const ended = findRetainedEndedAttempt(inspection);
+  return ended ? readVerifiedRetainedIndexManifest(indexRoot, ended, factoryId) : undefined;
 }
 
 function steeringForView(
@@ -83,7 +73,14 @@ function steeringForView(
   indexRoot: string,
   blockedPaths: readonly string[],
 ): ViewerSteeringSnapshot {
-  if (releases.length === 1) return viewerSteeringForRelease(releases[0], blockedPaths);
+  if (releases.length === 1) {
+    try {
+      const resolved = resolveRunObservations(factoryId, releases[0]!, blockedPaths);
+      return viewerSteeringForRelease(releases[0], blockedPaths, resolved);
+    } catch {
+      return { evidence: "unavailable", absence: "evidence unavailable", explanation: "Steering note evidence could not be verified for the displayed run." };
+    }
+  }
   const manifest = historicalManifest(indexRoot, factoryId, inspection);
   if (manifest) return viewerSteeringForHistoricalManifest(manifest, blockedPaths);
   if (inspection.attempts.some(attempt => attempt.release_authorized)) {
@@ -92,18 +89,23 @@ function steeringForView(
   return viewerSteeringForHistoricalManifest(undefined, blockedPaths);
 }
 
+function publicSteering(steering: ViewerSteeringSnapshot): Omit<ViewerSteeringSnapshot, "node_counts"> {
+  const { node_counts: _nodeCounts, ...projection } = steering;
+  return projection;
+}
+
 function withLiveSteering<T extends Record<string, any>>(snapshot: T, steering: ViewerSteeringSnapshot): T {
   const graph = snapshot.graph;
-  if (graph && Array.isArray(graph.nodes) && steering.evidence === "available" && steering.notes) {
+  if (graph && Array.isArray(graph.nodes) && steering.evidence === "available") {
     for (const node of graph.nodes) {
-      const notes = steering.notes.filter(note => note.node_id === node.id);
+      const counts = steering.node_counts?.find(item => item.node_id === node.id);
       node.steering = {
-        pending_count: notes.filter(note => note.state === "pending").length,
-        consumed_count: notes.filter(note => note.state === "consumed").length,
+        pending_count: counts?.pending_count ?? 0,
+        consumed_count: counts?.consumed_count ?? 0,
       };
     }
   }
-  return { ...snapshot, steering };
+  return { ...snapshot, steering: publicSteering(steering) };
 }
 
 function json(res: ServerResponse, status: number, value: unknown) {
@@ -294,9 +296,18 @@ export async function startViewer(
             const targetQuery = (node !== undefined || targetFactory !== undefined || notRetained)
               ? { ...(node !== undefined ? { node } : {}), ...(targetFactory !== undefined ? { targetFactory } : {}), ...(notRetained ? { notRetained: true } : {}) }
               : undefined;
-            const { inspection, releases } = inspectLive(id);
-            const steering = steeringForView(id, inspection, releases, indexRoot, blockedPaths);
-            json(res, 200, { ...publicInspect(result, id, targetQuery, blockedPaths), steering }); return;
+            let steering: ViewerSteeringSnapshot;
+            try {
+              const { inspection, releases } = inspectLive(id);
+              steering = steeringForView(id, inspection, releases, indexRoot, blockedPaths);
+            } catch {
+              steering = {
+                evidence: "unavailable",
+                absence: "evidence unavailable",
+                explanation: "Steering note evidence could not be inspected independently.",
+              };
+            }
+            json(res, 200, { ...publicInspect(result, id, targetQuery, blockedPaths), steering: publicSteering(steering) }); return;
           }
           if (view === "queue") {
             const filter = url.searchParams.get("filter") ?? "open";
@@ -370,13 +381,17 @@ export async function startViewer(
             }
             const outputRelease = releases[0] ?? outputOpts.retainedRelease;
             const steering = outputRelease
-              ? viewerSteeringForRelease(outputRelease, blockedPaths)
+              ? viewerSteeringForRelease(outputRelease, blockedPaths, outcome.runObservations)
               : steeringForView(id, inspection, releases, indexRoot, blockedPaths);
-            json(res, 200, enforceOutputResponseBudget({ ...outcome.body, steering })); return;
+            json(res, 200, enforceOutputResponseBudget({ ...outcome.body, steering: publicSteering(steering) })); return;
           }
           const { inspection, releases } = inspectLive(id);
-          const steering = steeringForView(id, inspection, releases, indexRoot, blockedPaths);
-          json(res, 200, withLiveSteering(liveSnapshot(inspection, releases, blockedPaths), steering)); return;
+          let runObservations: ResolvedRunObservations | undefined;
+          const snapshot = liveSnapshot(inspection, releases, blockedPaths, resolved => { runObservations = resolved; });
+          const steering = releases.length === 1
+            ? viewerSteeringForRelease(releases[0], blockedPaths, runObservations)
+            : steeringForView(id, inspection, releases, indexRoot, blockedPaths);
+          json(res, 200, withLiveSteering(snapshot, steering)); return;
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
           if (/^Factory not found\b/.test(message)) { json(res, 404, { error: "Factory not found" }); return; }
