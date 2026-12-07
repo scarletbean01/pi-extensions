@@ -6014,7 +6014,7 @@ export class BootstrapService {
 		}
 	}
 
-	listSteerableRuns(cwd?: string): Array<{
+	listSteerableRuns(cwd?: string, options: { failOnUnreadableLocalEvidence?: boolean } = {}): Array<{
 		task_id: string;
 		topology: BootstrapManifest["topology"];
 		status: BootstrapManifest["status"];
@@ -6045,18 +6045,38 @@ export class BootstrapService {
 				throw new Error(`Cannot inspect local bootstrap sessions for steering: ${errorMessage(error)}`);
 			}
 			if (sessionsRoot) {
+				const hasSessionEvidence = (sessionDir: string): boolean => {
+					try { return readdirSync(sessionDir).some(name => name !== "manifest.json"); }
+					catch { return true; }
+				};
 				for (const entry of readdirSync(sessionsRoot, { withFileTypes: true })) {
 					if (!entry.isDirectory()) continue;
 					try { assertTaskId(entry.name); } catch { continue; }
 					if (byTask.has(entry.name)) continue;
-					const localManifest = join(sessionsRoot, entry.name, "manifest.json");
+					const sessionDir = join(sessionsRoot, entry.name);
+					const localManifest = join(sessionDir, "manifest.json");
 					const indexManifest = join(this.store.indexRoot, `${entry.name}.json`);
-					if (!pathEntryExists(localManifest) && !pathEntryExists(indexManifest)) continue;
+					if (!pathEntryExists(localManifest) && !pathEntryExists(indexManifest)) {
+						if (options.failOnUnreadableLocalEvidence && hasSessionEvidence(sessionDir)) {
+							throw new Error(`Cannot inspect local run "${entry.name}" for steering: session evidence remains but no readable manifest is available. Pass an explicit task_id to steer a known run without implicit discovery.`);
+						}
+						continue;
+					}
 					let loaded: BootstrapManifest;
 					try {
 						loaded = this.store.load(entry.name, cwd, true);
 					} catch (error) {
-						throw new Error(`Cannot inspect run "${entry.name}" for steering: ${errorMessage(error)}`);
+						// A directory containing only an unloadable manifest may be a harmless orphan. Other
+						// session files are evidence that implicit selection must not silently ignore a run.
+						if (!pathEntryExists(indexManifest)) {
+							if (options.failOnUnreadableLocalEvidence) {
+								if (hasSessionEvidence(sessionDir)) {
+									throw new Error(`Cannot inspect local run "${entry.name}" for steering: its manifest is unreadable but session evidence remains. Pass an explicit task_id to steer a known run without implicit discovery.`);
+								}
+							}
+							continue;
+						}
+						throw new Error(`Cannot inspect run "${entry.name}" for steering: ${errorMessage(error)}. Pass an explicit task_id to steer a known run without implicit discovery.`);
 					}
 					if (this.sameProjectPath(loaded.project_cwd, cwd)) {
 						byTask.set(loaded.task_id, loaded);

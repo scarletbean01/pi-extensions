@@ -91,6 +91,10 @@ function setupDispatcherEnv(t: test.TestContext) {
 	const hooks = new Map<string, Function>();
 	const widgets = new Map<string, { render(width: number): string[] }>();
 	const notifications: Array<[string, string]> = [];
+	const selectCalls: Array<{ title: string; options: string[] }> = [];
+	const editorCalls: string[] = [];
+	const selectResponses: Array<string | undefined> = [];
+	const editorResponses: Array<string | undefined> = [];
 	let activeTools = ["read"];
 
 	registerBootstrap({
@@ -111,6 +115,14 @@ function setupDispatcherEnv(t: test.TestContext) {
 		hasUI: true,
 		ui: {
 			notify: (message: string, level: string) => notifications.push([message, level]),
+			select: async (title: string, options: string[]) => {
+				selectCalls.push({ title, options: [...options] });
+				return selectResponses.shift();
+			},
+			editor: async (title: string) => {
+				editorCalls.push(title);
+				return editorResponses.shift();
+			},
 			setTheme: () => ({ success: true }),
 			setWidget(key: string, factory?: Function) {
 				if (factory) widgets.set(key, factory({ requestRender: () => {} }, { fg: (_c: string, txt: string) => txt }));
@@ -121,7 +133,7 @@ function setupDispatcherEnv(t: test.TestContext) {
 	const store = new SessionStore(stateDir);
 	const extensionDir = dirname(dirname(fileURLToPath(import.meta.url)));
 	const service = new BootstrapService({ exec: async () => ({ stdout: "", stderr: "", code: 0 }), extensionDir });
-	return { root, cwd, home, stateDir, agentDir, store, service, tools, commands, hooks, widgets, notifications, ctx };
+	return { root, cwd, home, stateDir, agentDir, store, service, tools, commands, hooks, widgets, notifications, selectCalls, editorCalls, selectResponses, editorResponses, ctx };
 }
 
 function seedRunManifest(
@@ -544,14 +556,17 @@ test("inline /bootsteer supports active-run defaulting, disambiguation, list, ca
 	assert.equal(notesA.length, 1);
 	assert.equal(notesA[0]?.text, "Keep functions small");
 
-	// Second active run makes omitted task_id ambiguous.
+	// With multiple active runs, inline shorthand asks instead of guessing; Esc has no side effect.
 	seedRunManifest(f.store, f.cwd, "run-b", {
 		nodes: [{ node_id: "build", instance_id: "a1-build", persona_name: "implementer" }],
 	});
 	f.notifications.length = 0;
+	f.selectCalls.length = 0;
 	await bootsteer.handler("build Ambiguous note", f.ctx);
-	assert.equal(f.notifications.at(-1)?.[1], "error");
-	assert.match(f.notifications.at(-1)?.[0] ?? "", /Multiple active runs/i);
+	assert.equal(f.selectCalls.length, 1);
+	assert.match(f.selectCalls[0]!.title, /Run/i);
+	assert.equal(f.service.listSteeringNotes("run-a", { cwd: f.cwd }).length, 1);
+	assert.equal(f.service.listSteeringNotes("run-b", { cwd: f.cwd }).length, 0);
 
 	// Attaching one run in /bootgraph resolves the ambiguity automatically.
 	await f.commands.get("bootgraph").handler("run-b", f.ctx);
@@ -598,6 +613,251 @@ test("inline /bootsteer supports active-run defaulting, disambiguation, list, ca
 	await bootsteer.handler(`cancel run-a ${notesA[1]!.note_id}`, f.ctx);
 	assert.equal(f.notifications.at(-1)?.[1], "error");
 	assert.match(f.notifications.at(-1)?.[0] ?? "", /consumed/i);
+});
+
+test("guided /bootsteer picks runs and agent nodes, edits multiline notes, and cleanly aborts pickers/editors", async t => {
+	const f = setupDispatcherEnv(t);
+	const bootsteer = f.commands.get("bootsteer");
+	const run = seedRunManifest(f.store, f.cwd, "guided-single", {
+		topology: "graph",
+		nodes: [
+			{ node_id: "build", instance_id: "a1-build", persona_name: "implementer" },
+			{ node_id: "review", instance_id: "a2-review", persona_name: "reviewer" },
+			{ node_id: "cmd", instance_id: "a3-cmd", kind: "command" },
+		],
+	});
+	f.service.addSteeringNote(run.task_id, "build", "Already consumed", f.cwd);
+	steering.claimPendingSteeringNotes({
+		sessionDir: run.session_dir, taskId: run.task_id, runToken: run.token,
+		nodeId: "build", instanceId: "a1-build", attemptId: "a1-build.1", deliveryMode: "startup",
+	});
+	// Add pending notes after the consumed note so the picker shows both counters.
+	f.service.addSteeringNote(run.task_id, "build", "Still pending", f.cwd);
+	f.service.addSteeringNote(run.task_id, "build", "Another pending", f.cwd);
+	const noteList = f.service.listSteeringNotes(run.task_id, { cwd: f.cwd });
+	assert.equal(noteList.filter(note => note.state === "pending").length, 2);
+	assert.equal(noteList.filter(note => note.state === "consumed").length, 1);
+
+	f.selectResponses.push("build — implementer — waiting — pending: 2, consumed: 1");
+	f.editorResponses.push("Keep the existing API.\nAdd regression coverage too.");
+	await bootsteer.handler("", f.ctx);
+	assert.equal(f.selectCalls.length, 1, "one active run should auto-skip the run picker");
+	assert.match(f.selectCalls[0]!.title, /Agent Node/i);
+	assert.deepEqual(f.selectCalls[0]!.options, [
+		"build — implementer — waiting — pending: 2, consumed: 1",
+		"review — reviewer — waiting — pending: 0, consumed: 0",
+	]);
+	assert.equal(f.editorCalls.length, 1);
+	const created = f.service.listSteeringNotes(run.task_id, { cwd: f.cwd }).at(-1);
+	assert.equal(created?.text, "Keep the existing API.\nAdd regression coverage too.");
+	assert.match(f.notifications.at(-1)?.[0] ?? "", new RegExp(`${created?.note_id}.*build.*queued`, "is"));
+
+	// With multiple active runs, no-argument flow presents contextual run choices first.
+	const second = seedRunManifest(f.store, f.cwd, "guided-team", {
+		topology: "team",
+		nodes: [{ node_id: "ship", instance_id: "b1-ship", persona_name: "implementer" }],
+	});
+	f.selectCalls.length = 0;
+	f.selectResponses.push(
+		"guided-team — team — direct — 1 active nodes",
+		"ship — implementer — waiting — pending: 0, consumed: 0",
+	);
+	f.editorResponses.push("Factory note\nsecond line");
+	await bootsteer.handler("", f.ctx);
+	assert.equal(f.selectCalls.length, 2);
+	assert.match(f.selectCalls[0]!.title, /Run/i);
+	assert.ok(f.selectCalls[0]!.options.some(option => option.includes("guided-single — graph — direct — 2 active nodes")));
+	assert.ok(f.selectCalls[0]!.options.some(option => option.includes("guided-team — team — direct — 1 active nodes")));
+	assert.equal(f.service.listSteeringNotes(second.task_id, { cwd: f.cwd }).at(-1)?.text, "Factory note\nsecond line");
+
+	// A multi-run inline command asks instead of selecting an arbitrary run.
+	f.selectCalls.length = 0;
+	f.selectResponses.push("guided-team — team — direct — 1 active nodes");
+	await bootsteer.handler("ship Fix deployment checks", f.ctx);
+	assert.equal(f.selectCalls.length, 1);
+	assert.match(f.selectCalls[0]!.title, /Run/i);
+	assert.equal(f.service.listSteeringNotes(second.task_id, { cwd: f.cwd }).at(-1)?.text, "Fix deployment checks");
+
+	// Esc from the Run picker, Agent Node picker, or editor, and empty editor input record nothing.
+	const beforeCancel = f.service.listSteeringNotes(second.task_id, { cwd: f.cwd }).length;
+	f.selectCalls.length = 0;
+	f.notifications.length = 0;
+	f.selectResponses.push(undefined);
+	await bootsteer.handler("", f.ctx);
+	assert.equal(f.service.listSteeringNotes(second.task_id, { cwd: f.cwd }).length, beforeCancel);
+	f.selectResponses.push("guided-team — team — direct — 1 active nodes", undefined);
+	await bootsteer.handler("", f.ctx);
+	assert.equal(f.selectCalls.at(-1)?.title, "Select an eligible Agent Node");
+	assert.equal(f.service.listSteeringNotes(second.task_id, { cwd: f.cwd }).length, beforeCancel);
+	f.selectResponses.push("guided-team — team — direct — 1 active nodes", "ship — implementer — waiting — pending: 0, consumed: 0");
+	f.editorResponses.push(undefined);
+	await bootsteer.handler("", f.ctx);
+	assert.equal(f.service.listSteeringNotes(second.task_id, { cwd: f.cwd }).length, beforeCancel);
+	f.selectResponses.push("guided-team — team — direct — 1 active nodes", "ship — implementer — waiting — pending: 0, consumed: 0");
+	f.editorResponses.push("");
+	await bootsteer.handler("", f.ctx);
+	assert.equal(f.service.listSteeringNotes(second.task_id, { cwd: f.cwd }).length, beforeCancel);
+	assert.equal(f.notifications.some(([, level]) => level === "error"), false, "editor cancellation and empty submission should not notify an error");
+});
+
+test("/bootsteer cancel without a note ID picks a pending note and picker cancellation is a no-op", async t => {
+	const f = setupDispatcherEnv(t);
+	const run = seedRunManifest(f.store, f.cwd, "cancel-picker");
+	const first = f.service.addSteeringNote(run.task_id, "build", "Review the edge cases", f.cwd);
+	const second = f.service.addSteeringNote(run.task_id, "build", "Check the error path", f.cwd);
+	const bootsteer = f.commands.get("bootsteer");
+
+	f.selectResponses.push(`${first.note_id} — build — Review the edge cases`);
+	await bootsteer.handler("cancel", f.ctx);
+	assert.equal(f.service.listSteeringNotes(run.task_id, { cwd: f.cwd }).find(note => note.note_id === first.note_id)?.state, "cancelled");
+	assert.equal(f.service.listSteeringNotes(run.task_id, { cwd: f.cwd }).find(note => note.note_id === second.note_id)?.state, "pending");
+	assert.equal(f.selectCalls.length, 1, "one active run should auto-skip the Run picker");
+	assert.match(f.selectCalls[0]!.title, /pending/i);
+
+	const before = f.service.listSteeringNotes(run.task_id, { cwd: f.cwd }).map(note => note.state);
+	f.selectResponses.push(undefined);
+	await bootsteer.handler("cancel", f.ctx);
+	assert.deepEqual(f.service.listSteeringNotes(run.task_id, { cwd: f.cwd }).map(note => note.state), before);
+});
+
+test("/bootsteer completions include subcommands, active runs, eligible nodes, and pending note IDs", async t => {
+	const f = setupDispatcherEnv(t);
+	const run = seedRunManifest(f.store, f.cwd, "completion-run", {
+		nodes: [
+			{ node_id: "build", instance_id: "a1-build", persona_name: "implementer" },
+			{ node_id: "command", instance_id: "a2-command", kind: "command" },
+		],
+	});
+	const pending = f.service.addSteeringNote(run.task_id, "build", "Pending note", f.cwd);
+	await f.hooks.get("session_start")!({}, f.ctx);
+	const cmd = f.commands.get("bootsteer");
+	const values = (prefix: string) => (cmd.getArgumentCompletions(prefix) ?? []).map((item: any) => item.value);
+
+	assert.ok(values("").includes("list"));
+	assert.ok(values("").includes("cancel"));
+	assert.ok(values("").includes("completion-run"));
+	assert.ok(values("completion-run ").includes("completion-run build"));
+	assert.ok(!values("completion-run ").some((value: string) => value.includes("command")));
+	assert.ok(values("cancel ").includes(`cancel ${pending.note_id}`));
+	assert.ok(values(`cancel completion-run `).includes(`cancel completion-run ${pending.note_id}`));
+});
+
+test("implicit steering discovery fails for corrupt local-only runs with session evidence but skips junk manifests", async t => {
+	const f = setupDispatcherEnv(t);
+	const active = seedRunManifest(f.store, f.cwd, "healthy-active");
+	const junk = join(f.cwd, ".pi", "agent-sessions", "stale-session-dir");
+	mkdirSync(junk, { recursive: true });
+	writeFileSync(join(junk, "manifest.json"), "{not json");
+
+	const localOnly = seedRunManifest(f.store, f.cwd, "local-evidence-run");
+	rmSync(join(f.store.indexRoot, `${localOnly.task_id}.json`));
+	mkdirSync(join(localOnly.session_dir, "steering"), { recursive: true });
+	writeFileSync(join(localOnly.session_dir, "manifest.json"), "{also not json");
+	const incomplete = join(f.cwd, ".pi", "agent-sessions", "zz-incomplete-run");
+	mkdirSync(incomplete, { recursive: true });
+	writeFileSync(join(incomplete, "a1-build.progress.json"), "{}");
+
+	// Non-implicit list paths can ignore untrusted candidates; implicit selection rejects evidence without a manifest.
+	assert.deepEqual(f.service.listSteerableRuns(f.cwd).map(run => run.task_id), [active.task_id]);
+	assert.throws(
+		() => f.service.listSteerableRuns(f.cwd, { failOnUnreadableLocalEvidence: true }),
+		/explicit task_id/i,
+	);
+	f.notifications.length = 0;
+	await f.commands.get("bootsteer").handler("build Implicit must fail", f.ctx);
+	assert.equal(f.notifications.at(-1)?.[1], "error");
+	assert.match(f.notifications.at(-1)?.[0] ?? "", /local-evidence-run.*explicit task_id/i);
+	assert.equal(f.service.listSteeringNotes(active.task_id, { cwd: f.cwd }).length, 0);
+
+	// An explicit healthy target bypasses implicit discovery of the corrupt local-only candidate.
+	await f.commands.get("bootsteer").handler("healthy-active build Explicit target", f.ctx);
+	assert.equal(f.service.listSteeringNotes(active.task_id, { cwd: f.cwd }).length, 1);
+
+	const indexed = seedRunManifest(f.store, f.cwd, "known-but-unreadable");
+	writeFileSync(join(f.store.indexRoot, `${indexed.task_id}.json`), "{not json");
+	assert.throws(() => f.service.listSteerableRuns(f.cwd), /known-but-unreadable|JSON|manifest/i);
+});
+
+test("/bootsteer non-interactive ambiguity errors require an explicit task_id", async t => {
+	const f = setupDispatcherEnv(t);
+	seedRunManifest(f.store, f.cwd, "noninteractive-a");
+	seedRunManifest(f.store, f.cwd, "noninteractive-b");
+	(f.ctx as any).hasUI = false;
+	await f.commands.get("bootsteer").handler("build A note", f.ctx);
+	assert.equal(f.notifications.at(-1)?.[1], "error");
+	assert.match(f.notifications.at(-1)?.[0] ?? "", /multiple active runs.*explicit task_id|specify <task_id>/i);
+
+	f.notifications.length = 0;
+	await f.commands.get("bootsteer").handler("", f.ctx);
+	assert.equal(f.notifications.at(-1)?.[1], "error");
+	assert.match(f.notifications.at(-1)?.[0] ?? "", /interactive.*ui/i);
+});
+
+test("bootsteer completions stay within the current project and refresh after a short TTL", async t => {
+	const f = setupDispatcherEnv(t);
+	const local = seedRunManifest(f.store, f.cwd, "completion-local", {
+		nodes: [{ node_id: "local-node", instance_id: "a1-local", persona_name: "implementer" }],
+	});
+	const otherCwd = join(f.root, "other-project");
+	mkdirSync(otherCwd, { recursive: true });
+	seedRunManifest(f.store, otherCwd, "completion-other", {
+		nodes: [{ node_id: "foreign-node", instance_id: "b1-foreign", persona_name: "implementer" }],
+	});
+	await f.hooks.get("session_start")!({}, f.ctx);
+	const cmd = f.commands.get("bootsteer");
+	const values = (prefix: string) => (cmd.getArgumentCompletions(prefix) ?? []).map((item: any) => item.value);
+	const realNow = Date.now;
+	let now = realNow();
+	Date.now = () => now;
+	try {
+		const initial = values("");
+		assert.ok(initial.includes(local.task_id));
+		assert.ok(initial.includes("local-node"));
+		assert.ok(!initial.includes("completion-other"));
+		assert.ok(!initial.includes("foreign-node"));
+
+		const added = seedRunManifest(f.store, f.cwd, "completion-added");
+		assert.ok(!values("").includes(added.task_id), "completion entries should remain cached during the short TTL");
+		now += 2001;
+		assert.ok(values("").includes(added.task_id), "expired completions should refresh from the current project");
+	} finally {
+		Date.now = realNow;
+	}
+});
+
+test("/bootsteer list prefers a known finished task_id over prompting for active runs", async t => {
+	const f = setupDispatcherEnv(t);
+	const finished = seedRunManifest(f.store, f.cwd, "finished-list-target", { status: "cleaned", phase: "cleaned" });
+	finished.pane_manifest[0]!.status = "closed";
+	f.store.save(finished);
+	const finishedNote = steering.createSteeringNoteRecord({
+		sessionDir: finished.session_dir, taskId: finished.task_id, runToken: finished.token,
+		nodeId: "build", instanceId: "a1-build", text: "Historical note",
+	});
+	seedRunManifest(f.store, f.cwd, "active-list-a");
+	seedRunManifest(f.store, f.cwd, "active-list-b");
+	await f.commands.get("bootsteer").handler(`list ${finished.task_id}`, f.ctx);
+	assert.equal(f.selectCalls.length, 0);
+	assert.match(f.notifications.at(-1)?.[0] ?? "", new RegExp(finishedNote.note_id));
+	assert.match(f.notifications.at(-1)?.[0] ?? "", /Historical note/);
+});
+
+test("/bootsteer resolves multiple attached runs from the attached set, not an unrelated local run", async t => {
+	const f = setupDispatcherEnv(t);
+	const attachedA = seedRunManifest(f.store, f.cwd, "attached-a");
+	const attachedB = seedRunManifest(f.store, f.cwd, "attached-b");
+	const local = seedRunManifest(f.store, f.cwd, "unattached-local");
+	await f.commands.get("bootgraph").handler(attachedA.task_id, f.ctx);
+	await f.commands.get("bootgraph").handler(attachedB.task_id, f.ctx);
+	f.selectResponses.push("attached-b — chain — direct — 1 active nodes");
+	await f.commands.get("bootsteer").handler("build Only attached", f.ctx);
+	assert.equal(f.selectCalls.length, 1);
+	assert.deepEqual(f.selectCalls[0]!.options, [
+		"attached-a — chain — direct — 1 active nodes",
+		"attached-b — chain — direct — 1 active nodes",
+	]);
+	assert.equal(f.service.listSteeringNotes(attachedB.task_id, { cwd: f.cwd })[0]?.text, "Only attached");
+	assert.equal(f.service.listSteeringNotes(local.task_id, { cwd: f.cwd }).length, 0);
 });
 
 test("worker claims Waiting FIFO steering notes on Attempt 1 startup without mutating systemPrompt", async t => {
@@ -1291,10 +1551,12 @@ test("/bootsteer treats first token as run id only for active in-project runs, s
 		["review", "Fix Y"],
 	]);
 
-	// `/bootsteer list build` also treats "build" as node_id on active-proj-run rather than cleaned run "build".
+	// An exact known task_id wins for list, even when another active Run has the same node_id.
 	f.notifications.length = 0;
 	await bootsteer.handler("list build", f.ctx);
 	assert.equal(f.notifications.at(-1)?.[1], "info");
+	assert.match(f.notifications.at(-1)?.[0] ?? "", /No steering notes recorded for run build/);
+	await bootsteer.handler("list active-proj-run build", f.ctx);
 	assert.match(f.notifications.at(-1)?.[0] ?? "", /Fix X/);
 
 	// 4. Corrupt active run in same cwd must surface its error instead of silently routing omitted-task_id commands to activeRun.
