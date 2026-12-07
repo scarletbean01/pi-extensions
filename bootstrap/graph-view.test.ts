@@ -144,6 +144,42 @@ test("renderGraph applies height cap with +N more", () => {
 	);
 });
 
+test("renderGraph shows compact pending and consumed steering indicators without changing clean graphs", () => {
+	const base: GraphViewModel = {
+		mode: "plan",
+		topology: "chain",
+		nodes: [
+			{ id: "build", inboundEdges: [] },
+			{ id: "review", inboundEdges: ["build"] },
+		],
+	};
+	const clean = renderGraph(base, 80);
+	assert.equal(clean, "plan · chain · 2 nodes\n◌ build ──▶ ◌ review");
+
+	const steered = renderGraph({
+		...base,
+		nodes: [
+			{ id: "build", inboundEdges: [], pendingSteering: 2, consumedSteering: 1 },
+			{ id: "review", inboundEdges: ["build"], consumedSteering: 3 },
+		],
+	}, 80);
+	assert.match(steered, /build ↥2✓1/);
+	assert.match(steered, /review ✓3/);
+
+	const narrow = renderGraph({
+		mode: "live", topology: "team", maxHeight: 4,
+		nodes: Array.from({ length: 8 }, (_, index) => ({
+			id: `node-${index}`,
+			inboundEdges: [],
+			...(index === 0 ? { pendingSteering: 12, consumedSteering: 3 } : {}),
+		})),
+	}, 20);
+	assert.ok(narrow.split("\n").length <= 4, narrow);
+	assert.ok(narrow.split("\n").every(line => line.length <= 20), narrow);
+	assert.match(narrow, /↥12✓3/);
+	assert.match(narrow, /\+\d+ more/);
+});
+
 test("renderGraph live mode renders status glyphs, colours, elapsed time, loops, and footer", () => {
 	const output = renderGraph(
 		{

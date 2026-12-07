@@ -36,7 +36,7 @@ import { closeSync, constants, existsSync, fstatSync, fsyncSync, lstatSync, mkdi
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import type { BootstrapService } from "../bootstrap/lifecycle.ts";
+import type { BootstrapService, SteeringProjection } from "../bootstrap/lifecycle.ts";
 import { reserveFactoryRunIndex } from "../bootstrap/factory-index.ts";
 import {
 	evaluateTerminallySupersededStructure,
@@ -722,6 +722,8 @@ export type Inspection = {
 	runtime_assumptions: RuntimeAssumptions;
 	/** Outstanding items that stay listed until resolved, so a missed notification never hides them: failed or unresolved runs and uncertain evidence. */
 	attention: AttentionItem[];
+	/** Steering-note projection grouped by released run; unavailable history is explicit after session-file deletion. */
+	steering_runs?: Array<{ task_id: string; attempt_id: string; run_status: string; steering: SteeringProjection }>;
 	/** Human-direction requests (pending, resolved, cancelled or failed) with response and consumption as separate observations. Absent while unmanaged. */
 	requests?: DirectionRequestView[];
 	/** Request evidence is independent of authority to stop execution or release a proven-safe hold. */
@@ -7707,6 +7709,32 @@ export function factoryOperations(
 					const att = attemptByInput.get(item.input_id);
 					return att ? { ...item, attempt: att } : item;
 				});
+				const steeringRuns = bootstrap.status
+					? ev.attempts.filter(attempt => attempt.release_authorized).map(attempt => {
+						try {
+							const runStatus = bootstrap.status!(attempt.task_id, attempt.canonical_checkout);
+							return runStatus.steering ? {
+								task_id: attempt.task_id,
+								attempt_id: attempt.attempt_id,
+								run_status: runStatus.manifest.status,
+								steering: runStatus.steering,
+							} : undefined;
+						} catch (error) {
+							const sessionDir = join(attempt.canonical_checkout, ".pi", "agent-sessions", attempt.task_id);
+							return {
+								task_id: attempt.task_id,
+								attempt_id: attempt.attempt_id,
+								run_status: attempt.run?.status ?? attempt.state,
+								steering: {
+									available: false,
+									unavailable_reason: (error as NodeJS.ErrnoException)?.code === "ENOENT" || !existsSync(sessionDir)
+										? "session_dir_removed" as const
+										: "run_evidence_unavailable" as const,
+								},
+							};
+						}
+					}).filter((item): item is NonNullable<typeof item> => item !== undefined)
+					: undefined;
 				const bound_policies: Record<string, Record<string, FactoryNodePolicySummary>> = {};
 				for (const boundVersion of new Set([...verifiedQueue.map(item => item.bound_version), ...attempts.map(item => item.bound_version)])) {
 					const retained = catalog.definitionsByVersion.get(boundVersion);
@@ -7720,6 +7748,7 @@ export function factoryOperations(
 					versions: catalog.versions,
 					...(node_policies ? { node_policies } : {}),
 					bound_policies,
+					...(steeringRuns?.length ? { steering_runs: steeringRuns } : {}),
 					...(!checkoutBasis.head_bound ? { checkout_evidence_stand_in: checkoutBasis.version } : {}),
 					runtime_assumptions: FACTORY_RUNTIME_ASSUMPTIONS,
 					queue: queueWithAttempts,

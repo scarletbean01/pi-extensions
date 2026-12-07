@@ -75,6 +75,8 @@ function liveGraph({ manifest, agents, outcome, pending, worker_errors, delivery
 				id: agent.node_id,
 				inboundEdges: parents.map(parent => parent.node_id),
 				state: agent.parked ? "parked" : agent.execution,
+				...(agent.pending_steering ? { pendingSteering: agent.pending_steering } : {}),
+				...(agent.consumed_steering ? { consumedSteering: agent.consumed_steering } : {}),
 				elapsedMs: agent.elapsed_ms,
 				edgeStates: agent.edge_states,
 				...(agent.attempt_limit && agent.attempt_limit > 1 ? { loop: {

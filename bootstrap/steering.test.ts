@@ -499,12 +499,23 @@ test("lifecycle steering validates targets uniformly across direct and factory r
 	factory({ action: "resume", factory_id: pub.factory_id, authority });
 	factory({ action: "submit", factory_id: pub.factory_id, reference: "steer-ref-1", brief: "Implement safely.", authority });
 	const launched = await factory({ action: "launch", factory_id: pub.factory_id, authority });
-	const beforeInspect = JSON.stringify(factory({ action: "inspect", factory_id: pub.factory_id }));
-	const factoryNote = sf.service.addSteeringNote(launched.task_id, "build", "Check factory edge cases.", sf.cwd);
+	const beforeInspect = factory({ action: "inspect", factory_id: pub.factory_id });
+	const factoryNote = sf.service.addSteeringNote(launched.task_id, "build", "Check /srv/private/factory-token edge cases.", sf.cwd);
 	assert.equal(factoryNote.state, "pending");
 	assert.equal(sf.service.listSteeringNotes(launched.task_id, { cwd: sf.cwd }).length, 1);
-	const afterInspect = JSON.stringify(factory({ action: "inspect", factory_id: pub.factory_id }));
-	assert.equal(afterInspect, beforeInspect, "steering must never mutate a factory definition version");
+	const afterInspect = factory({ action: "inspect", factory_id: pub.factory_id });
+	assert.deepEqual(afterInspect.definition, beforeInspect.definition, "inspection must not mutate a factory definition version");
+	assert.deepEqual(afterInspect.versions, beforeInspect.versions, "inspection must not publish or rebind a factory definition version");
+	const inspectedRun = afterInspect.steering_runs?.find((run: any) => run.task_id === launched.task_id);
+	assert.equal(inspectedRun?.steering.available, true);
+	assert.equal(inspectedRun?.steering.notes[0]?.note_id, factoryNote.note_id);
+	assert.equal(inspectedRun?.steering.notes[0]?.text, "Check [redacted-path] edge cases.");
+	assert.doesNotMatch(JSON.stringify(inspectedRun?.steering), /factory-token/);
+	const removedManifest = sf.service.store.load(launched.task_id, sf.cwd);
+	sf.service.store.save({ ...removedManifest, session_dir_removed: true, session_files_deleted: true });
+	const removedInspection = factory({ action: "inspect", factory_id: pub.factory_id });
+	assert.deepEqual(removedInspection.steering_runs?.find((run: any) => run.task_id === launched.task_id)?.steering,
+		{ available: false, unavailable_reason: "session_dir_removed" });
 
 	// Settled/cancelled run rejects new steering notes and projects pending notes as unconsumed.
 	writeRunCancelRecord(direct.session_dir, {
@@ -516,6 +527,73 @@ test("lifecycle steering validates targets uniformly across direct and factory r
 	assert.throws(() => f.service.addSteeringNote(direct.task_id, "build", "Too late", f.cwd), /cancelled/i);
 	const afterCancel = f.service.listSteeringNotes(direct.task_id, { cwd: f.cwd });
 	assert.equal(afterCancel[0]?.state, "unconsumed");
+});
+
+test("bootstrap_status and bootstrap_report expose scrubbed steering projections and session-file unavailability", async t => {
+	const f = setupDispatcherEnv(t);
+	const manifest = seedRunManifest(f.store, f.cwd, "visibility-run", {
+		topology: "graph",
+		nodes: [{ node_id: "build", instance_id: "a1-build", persona_name: "implementer" }],
+	});
+	const note = f.service.addSteeringNote(manifest.task_id, "build", `Inspect /srv/private/customer-token before finishing. ${"x".repeat(600)}`, f.cwd);
+	const claimed = steering.claimPendingSteeringNotes({
+		sessionDir: manifest.session_dir, taskId: manifest.task_id, runToken: manifest.token,
+		nodeId: "build", instanceId: "a1-build", attemptId: "a1-build", deliveryMode: "steer",
+	});
+	assert.equal(claimed.length, 1);
+	atomicJson(resultPath(manifest.session_dir, "a1-build"), completionRecord({
+		version: manifest.version, task_id: manifest.task_id, instance_id: "a1-build",
+		node_id: "build", persona_name: "implementer", attempt_id: "a1-build",
+	} as WorkerConfig, { agent_name: "implementer", node_id: "build", status: "success", summary: "Done", detail: "Built safely." }, "not_required", new Date().toISOString()));
+
+	const status = await f.tools.get("bootstrap_status").execute("status-visibility", { task_id: manifest.task_id }, undefined, undefined, f.ctx);
+	assert.equal(status.details.steering.available, true);
+	assert.deepEqual(status.details.steering.nodes, [{ node_id: "build", pending: 0, consumed: 1 }]);
+	assert.equal(status.details.steering.notes[0].note_id, note.note_id);
+	assert.equal(status.details.steering.notes[0].state, "consumed");
+	assert.equal(status.details.steering.notes[0].attempt_id, "a1-build");
+	assert.ok(Array.from(status.details.steering.notes[0].text).length <= 240);
+	assert.doesNotMatch(JSON.stringify(status.details.steering), /\/srv\/private|customer-token/);
+	assert.doesNotMatch(status.content[0].text, /customer-token/);
+	assert.match(status.content[0].text, /Steering notes/);
+	assert.match(status.content[0].text, /build.*consumed/i);
+
+	const report = await f.tools.get("bootstrap_report").execute("report-visibility", { task_id: manifest.task_id, write_markdown: true }, undefined, undefined, f.ctx);
+	assert.equal(report.details.steering.available, true);
+	assert.equal(report.details.steering.notes[0].note_id, note.note_id);
+	assert.doesNotMatch(JSON.stringify(report.details.steering), /\/srv\/private|customer-token/);
+	assert.match(report.content[0].text, /Steering notes/);
+	assert.match(report.content[0].text, /Per-node counts: build \(0 pending, 1 consumed\)/);
+	assert.match(readFileSync(report.details.report_md, "utf8"), /Per-node counts: build \(0 pending, 1 consumed\)/);
+
+	const boundedManifest = seedRunManifest(f.store, f.cwd, "visibility-bounded", {
+		topology: "graph",
+		nodes: [{ node_id: "build", instance_id: "bounded-build", persona_name: "implementer" }],
+	});
+	for (let index = 0; index < 101; index++) f.service.addSteeringNote(boundedManifest.task_id, "build", `Bounded summary ${index}`, f.cwd);
+	const bounded = await f.tools.get("bootstrap_status").execute("status-bounded", { task_id: boundedManifest.task_id }, undefined, undefined, f.ctx);
+	assert.equal(bounded.details.steering.total_notes, 101);
+	assert.equal(bounded.details.steering.displayed_notes, 100);
+	assert.equal(bounded.details.steering.notes.length, 100);
+	assert.equal(bounded.details.steering.truncated, true);
+	assert.match(bounded.content[0].text, /1 additional note\(s\) omitted/);
+
+	const removed = seedRunManifest(f.store, f.cwd, "visibility-deleted", { sessionDirRemoved: true, status: "cleaned", phase: "cleaned" });
+	const unavailable = await f.tools.get("bootstrap_status").execute("status-deleted", { task_id: removed.task_id }, undefined, undefined, f.ctx);
+	assert.deepEqual(unavailable.details.steering, { available: false, unavailable_reason: "session_dir_removed" });
+	assert.match(unavailable.content[0].text, /steering notes unavailable.*session directory/i);
+	const unavailableReport = await f.tools.get("bootstrap_report").execute("report-deleted", { task_id: removed.task_id }, undefined, undefined, f.ctx);
+	assert.equal(unavailableReport.details.status, "unavailable");
+	assert.deepEqual(unavailableReport.details.steering, { available: false, unavailable_reason: "session_dir_removed" });
+	assert.match(unavailableReport.content[0].text, /Report unavailable.*Steering notes are unavailable/i);
+
+	const missing = seedRunManifest(f.store, f.cwd, "visibility-missing", { status: "cleaned", phase: "cleaned" });
+	rmSync(missing.session_dir, { recursive: true, force: true });
+	const missingStatus = await f.tools.get("bootstrap_status").execute("status-missing", { task_id: missing.task_id }, undefined, undefined, f.ctx);
+	assert.deepEqual(missingStatus.details.steering, { available: false, unavailable_reason: "session_dir_removed" });
+	const missingReport = await f.tools.get("bootstrap_report").execute("report-missing", { task_id: missing.task_id }, undefined, undefined, f.ctx);
+	assert.equal(missingReport.details.status, "unavailable");
+	assert.deepEqual(missingReport.details.steering, { available: false, unavailable_reason: "session_dir_removed" });
 });
 
 test("inline /bootsteer supports active-run defaulting, disambiguation, list, cancel, race safety, and registers no LLM tool", async t => {
