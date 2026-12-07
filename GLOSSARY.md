@@ -216,6 +216,10 @@ _Avoid_: Approval as a synonym for a successful result or admitted successor
 Two separate observations. Recorded: the manager's single saved answer. Consumed: the waiting attempt durably claimed it before continuing. A recorded response can stay unconsumed forever if cancellation or failure wins; it never revives a dead attempt.
 _Avoid_: Delivered, acknowledged
 
+**Steering note**:
+A human-authored runtime instruction attached to one **Agent** **Node** in an active **Run** that guides execution within that node's existing assignment, write scope, and **Risk lane** rules without modifying any **Factory definition version**. It is recorded pending, may be cancelled before claim, is consumed once by an active or next **Attempt**, and never revives a finished attempt.
+_Avoid_: Comment, directive, prompt patch
+
 **Risk lane**:
 A deterministic classification (`contained`, `wide`, or `closed`) of a decision attempt's approval requirement derived strictly from project `.pi/bootstrap.json` `"lanes"` globs and repository snapshots of the loop body's changed paths (`<reviewer>.1.lane-before.json` against `<reviewer>.<n>.lane-after.json`). Most restrictive lane wins (`contained` < `wide` < `closed`), unmatched paths and unknown change scopes fail closed to at least `wide`, models never assign a lane, and `closed` requires a recorded human approval choice for that attempt (or settles `blocked` when the decision node cannot request human approval).
 _Avoid_: Trust level, self-declared risk
@@ -225,5 +229,5 @@ A validated project rule in `<project>/.pi/constraints.json` (`id`, `text`, `pro
 _Avoid_: Dynamic prompt patch, per-node rule
 
 **Constraint proposal**:
-A persisted candidate rule (`add` or `retire`) recorded in `factory_constraint_proposals` (schema version 12) after a finished factory run that required at least one revision or human intervention, carrying provenance (`run_id`, `attempt_id`, `evidence_ref`), optional `conflicting_ids`, deterministic normalization digest, and outcome (`pending`, `confirmed`, `rejected`, or `dropped_duplicate`). Only human confirmation (`/factory review-proposal`, `/factory retire-constraint`, or `/factory resolve-conflict`) can write, retire, or abandon entries in `.pi/constraints.json`.
+A persisted candidate rule (`add` or `retire`) recorded in `factory_constraint_proposals` (schema version 12) after a finished factory run that required at least one revision or human intervention (a **Direction request** or consumed **Steering note**), carrying provenance (`run_id`, `attempt_id`, `evidence_ref`), optional `conflicting_ids`, deterministic normalization digest, and outcome (`pending`, `confirmed`, `rejected`, or `dropped_duplicate`). Only human confirmation (`/factory review-proposal`, `/factory retire-constraint`, or `/factory resolve-conflict`) can write, retire, or abandon entries in `.pi/constraints.json`.
 _Avoid_: Auto-applied rule, silent rule change
