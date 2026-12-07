@@ -4234,6 +4234,37 @@ export function factoryOperations(
 		return candidate;
 	}
 
+	function consumedSteeringNoteIds(
+		status: ReturnType<NonNullable<NonReleaseEvidenceReader["status"]>>,
+		runId: string,
+	): string[] {
+		const sessionDir = status.manifest.session_dir;
+		const records = readSteeringRecords(sessionDir, { task_id: runId, run_token: status.manifest.token });
+		const consumed: string[] = [];
+		for (const note of records.notes) {
+			const claim = records.claims.get(note.note_id);
+			if (!claim || records.cancels.has(note.note_id)) continue;
+			const pane = status.manifest.pane_manifest.find(entry =>
+				entry.instance_id === note.instance_id && entry.node_id === note.node_id && entry.kind !== "command",
+			);
+			if (!pane || note.task_id !== runId || claim.task_id !== runId || claim.node_id !== pane.node_id || claim.instance_id !== pane.instance_id) continue;
+			if (pane.attempt_id === claim.attempt_id) {
+				consumed.push(note.note_id);
+				continue;
+			}
+			const plan = status.manifest.review_plan;
+			const loop = plan?.loops.find(item => item.members.includes(pane.instance_id));
+			if (!plan || !loop || !claim.attempt_id.startsWith(`${pane.instance_id}.`)) continue;
+			const suffix = claim.attempt_id.slice(pane.instance_id.length + 1);
+			if (!/^[1-9]\d*$/.test(suffix)) continue;
+			const attempt = Number(suffix);
+			if (attempt === 1 || (attempt <= loop.max_revisions + 1 && revisionReserved(sessionDir, runId, loop, attempt))) {
+				consumed.push(note.note_id);
+			}
+		}
+		return consumed;
+	}
+
 	function resolveEvidenceRefInRun(
 		db: DatabaseSync,
 		factoryId: string,
@@ -4242,6 +4273,7 @@ export function factoryOperations(
 		runId: string,
 		evidenceRef: string,
 		runRequests: DirectionRequestView[],
+		consumedSteering: ReadonlySet<string>,
 	): boolean {
 		const sessionDir = status.manifest.session_dir;
 		const colon = evidenceRef.indexOf(":");
@@ -4287,6 +4319,10 @@ export function factoryOperations(
 		if (prefix === "request") {
 			if (!isSafeEvidenceToken(target)) return false;
 			return runRequests.some(r => r.request_id === target);
+		}
+		if (prefix === "steering") {
+			if (!isSafeEvidenceToken(target)) return false;
+			return consumedSteering.has(target);
 		}
 		if (prefix === "artifact") {
 			const recordedArtifacts = new Set<string>();
@@ -4395,12 +4431,22 @@ export function factoryOperations(
 
 		// Check durable human intervention (must have a recorded human response, never just an unanswered open/closed ask) or loop revision evidence.
 		const runRequests = listRequests(db, factoryId).map(requestView).filter(r => r.task_id === runId && r.attempt_id === factoryAttempt.attempt_id);
-		if (!resolveEvidenceRefInRun(db, factoryId, factoryAttempt, status, runId, evidenceRef, runRequests)) {
-			throw new Error(`Constraint proposal evidence_ref ${JSON.stringify(evidenceRef)} does not resolve to a recorded result, attempt, or direction request for run ${runId}`);
-		}
-		const hadIntervention = runRequests.some(
+		const hadDirectionIntervention = runRequests.some(
 			r => Boolean(r.response_recorded && r.response !== undefined && (r.state === "responded" || r.consumption === "consumed")),
 		);
+		let consumedSteering = new Set<string>();
+		let consumedSteeringReadError: unknown;
+		try {
+			consumedSteering = new Set(consumedSteeringNoteIds(status, runId));
+		} catch (error) {
+			consumedSteeringReadError = error;
+		}
+		if (consumedSteeringReadError && evidenceRef.startsWith("steering:")) {
+			throw new Error(`Constraint proposal Steering evidence is unavailable: ${errorMessage(consumedSteeringReadError)}`);
+		}
+		if (!resolveEvidenceRefInRun(db, factoryId, factoryAttempt, status, runId, evidenceRef, runRequests, consumedSteering)) {
+			throw new Error(`Constraint proposal evidence_ref ${JSON.stringify(evidenceRef)} does not resolve to a recorded result, attempt, direction request, or consumed Steering note for run ${runId}`);
+		}
 		let hadRevision = false;
 		if (status.manifest.review_plan) {
 			for (const loop of status.manifest.review_plan.loops) {
@@ -4430,8 +4476,12 @@ export function factoryOperations(
 				hadRevision = status.agents.some(a => attemptNumber(a.attempt_id) >= 2);
 			}
 		}
+		if (consumedSteeringReadError && !hadRevision && !hadDirectionIntervention) {
+			throw new Error(`Constraint proposal Steering evidence is unavailable: ${errorMessage(consumedSteeringReadError)}`);
+		}
+		const hadIntervention = hadDirectionIntervention || consumedSteering.size > 0;
 		if (!hadRevision && !hadIntervention) {
-			throw new Error(`Constraint proposal rejected: run ${runId} had neither a loop revision nor a human intervention (first-pass runs are not eligible)`);
+			throw new Error(`Constraint proposal rejected: run ${runId} had neither a loop revision nor a human intervention (human-responded Direction request or durably consumed Steering note; first-pass runs are not eligible)`);
 		}
 		return {
 			canonicalCheckout: factoryAttempt.canonical_checkout,
