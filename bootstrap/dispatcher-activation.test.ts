@@ -5,6 +5,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, symlinkSy
 import { join, relative } from "node:path";
 import { defaultFactoryStorePath } from "../factory/operations.ts";
 import { handoffClaimPath, handoffOfferPath, handoffRecoveryPath, handoffRejectionsPath } from "./handoff.ts";
+import { claimPendingSteeringNotes, createSteeringNoteRecord } from "./steering.ts";
 import { atomicJson, completionRecord, resultPath, STARTUP_EVIDENCE_MAX_BYTES } from "./session-store.ts";
 const { default: registerBootstrap } = await import("../bootstrap.ts");
 
@@ -426,8 +427,8 @@ test("local-only run admission rejects parent-relative instance_id, missing toke
 });
 
 // The authoritative proposal predicate must be read-only and match proposal admission,
-// including first-pass, unfinished, revision and human-response cases.
-for (const kind of ["first-pass", "revision", "intervention"] as const) {
+// including first-pass, unfinished, revision, human-response, and consumed-Steering-note cases.
+for (const kind of ["first-pass", "revision", "intervention", "steering"] as const) {
 	test(`proposal discovery uses recorded ${kind} run evidence`, async t => {
 		const f = dispatcherFixture(t);
 		const ops = factoryOperations(defaultFactoryStorePath(), f.service);
@@ -458,6 +459,28 @@ for (const kind of ["first-pass", "revision", "intervention"] as const) {
 		const review = workerFromConfig(t, join(launch.manifest.session_dir, `${reviewEntry.instance_id}.config.json`));
 		await build.start(); await review.start();
 		await build.beforeStart(); await review.beforeStart();
+		if (kind === "steering") {
+			const note = createSteeringNoteRecord({
+				sessionDir: launch.manifest.session_dir,
+				taskId: launch.task_id,
+				runToken: launch.manifest.token,
+				nodeId: buildEntry.node_id,
+				instanceId: buildEntry.instance_id,
+				text: "Keep the implementation within the existing assignment.",
+				durable: true,
+			});
+			claimPendingSteeringNotes({
+				sessionDir: launch.manifest.session_dir,
+				taskId: launch.task_id,
+				runToken: launch.manifest.token,
+				nodeId: buildEntry.node_id,
+				instanceId: buildEntry.instance_id,
+				attemptId: buildEntry.attempt_id,
+				deliveryMode: "steer",
+				durable: true,
+			});
+			assert.ok(note.note_id);
+		}
 		if (kind === "intervention") {
 			const waiting = build.requestDirection({ question: "Proceed?", reason: "Clarify", choices: ["proceed"] });
 			let requestId: string | undefined;

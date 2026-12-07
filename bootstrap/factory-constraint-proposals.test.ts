@@ -126,7 +126,7 @@ function proposalFactoryFixture(t: test.TestContext, personas = ["builder", "rev
 async function runSimpleLoop(
 	t: test.TestContext,
 	fx: ReturnType<typeof proposalFactoryFixture>,
-	options: { reviseFirst: boolean; intervention?: boolean; steerBuild?: { attemptId?: string; attemptSuffix?: number; claim?: boolean; cancel?: boolean } },
+	options: { reviseFirst: boolean; intervention?: boolean; unansweredRequest?: boolean; steerBuild?: { attemptId?: string; attemptSuffix?: number; claim?: boolean; cancel?: boolean } },
 ) {
 	const ops = fx.open();
 	const fac = ops({
@@ -141,7 +141,7 @@ async function runSimpleLoop(
 					node_id: "build",
 					persona: "builder",
 					sub_task: "Build feature",
-					...(options.intervention ? { intervention: { choices: [{ choice_id: "proceed", label: "Proceed" }] } } : {}),
+					...(options.intervention || options.unansweredRequest ? { intervention: { choices: [{ choice_id: "proceed", label: "Proceed" }] } } : {}),
 				},
 				{
 					node_id: "review",
@@ -205,15 +205,21 @@ async function runSimpleLoop(
 		}
 	}
 
-	if (options.intervention) {
+	let directionRequestId: string | undefined;
+	if (options.intervention || options.unansweredRequest) {
 		const waiting = build.requestDirection({ question: "Clarify scope?", reason: "Ambiguous", choices: ["proceed"] });
-		let reqId: string | undefined;
-		for (let i = 0; i < 50 && !reqId; i++) {
-			reqId = ops({ action: "requests", factory_id: fac.factory_id }).find(r => r.state === "pending")?.request_id;
-			if (!reqId) await new Promise(r => setTimeout(r, 15));
+		for (let i = 0; i < 50 && !directionRequestId; i++) {
+			directionRequestId = ops({ action: "requests", factory_id: fac.factory_id }).find(r => r.state === "pending")?.request_id;
+			if (!directionRequestId) await new Promise(r => setTimeout(r, 15));
 		}
-		assert.ok(reqId);
-		ops({ action: "respond_request", factory_id: fac.factory_id, request_id: reqId, authority, response: { kind: "choice", choice_id: "proceed" } });
+		assert.ok(directionRequestId);
+		if (options.intervention) {
+			ops({ action: "respond_request", factory_id: fac.factory_id, request_id: directionRequestId, authority, response: { kind: "choice", choice_id: "proceed" } });
+		} else {
+			const requestDb = openRequestDatabase(fx.dbPath);
+			try { inTransaction(requestDb, () => terminateNodeRequests(requestDb, launch.attempt_id, buildCfg.node_id, "closed")); }
+			finally { requestDb.close(); }
+		}
 		await waiting;
 	}
 
@@ -232,7 +238,7 @@ async function runSimpleLoop(
 	await review.complete({ status: "success", summary: "LGTM", detail: "Approved", outputs: { verdict: "approve" } });
 	const settled = await ops({ action: "settle_run", factory_id: fac.factory_id, authority });
 	assert.equal(settled.settled, true, settled.reason);
-	return { fac, authority, launch, buildCfg, reviewCfg, steeringNoteId };
+	return { fac, authority, launch, buildCfg, reviewCfg, steeringNoteId, directionRequestId };
 }
 
 test("Slice 2: schema v12 migration, eligibility (revision/intervention vs first-pass success), dedupe, conflicts, confirm/reject/retire, and ETag/binding guards", async t => {
@@ -2617,19 +2623,60 @@ test("ticket 06: a durably consumed steering note admits and confirms an interve
 		run_id: run.launch.task_id,
 		attempt_id: `${run.buildCfg.instance_id}.1`,
 		evidence_ref: missingRef,
-	}), /evidence_ref/i);
+	}), /Constraint proposal evidence_ref .* does not resolve/);
+
+	for (const [index, evidenceRef] of [
+		`result:${run.buildCfg.instance_id}.1`,
+		`attempt:${run.launch.attempt_id}`,
+	].entries()) {
+		const alternate = ops({
+			action: "propose_constraint",
+			factory_id: run.fac.factory_id,
+			authority: run.authority,
+			text: `A consumed Steering note also qualifies evidence ${index}`,
+			run_id: run.launch.task_id,
+			attempt_id: `${run.buildCfg.instance_id}.1`,
+			evidence_ref: evidenceRef,
+		});
+		assert.equal(alternate.proposal.outcome, "pending");
+	}
+
+	const requestFx = proposalFactoryFixture(t);
+	const requestRun = await runSimpleLoop(t, requestFx, { reviseFirst: false, unansweredRequest: true, steerBuild: {} });
+	assert.ok(requestRun.steeringNoteId);
+	assert.ok(requestRun.directionRequestId);
+	const requestProposal = requestFx.open()({
+		action: "propose_constraint",
+		factory_id: requestRun.fac.factory_id,
+		authority: requestRun.authority,
+		text: "A consumed Steering note qualifies a closed request evidence reference",
+		run_id: requestRun.launch.task_id,
+		attempt_id: `${requestRun.buildCfg.instance_id}.1`,
+		evidence_ref: `request:${requestRun.directionRequestId}`,
+	});
+	assert.equal(requestProposal.proposal.outcome, "pending");
+	const requestDb = new DatabaseSync(requestFx.dbPath, { readOnly: true });
+	try {
+		const row = requestDb.prepare("SELECT eligibility_json FROM factory_constraint_proposals WHERE proposal_id = ?").get(requestProposal.proposal.proposal_id) as { eligibility_json: string };
+		assert.equal(JSON.parse(row.eligibility_json).kind, "intervention", "the unanswered request is not itself the intervention evidence");
+	} finally {
+		requestDb.close();
+	}
 });
 
 test("ticket 06: pending, cancelled, mismatched-attempt, and removed-session steering evidence fails closed", async t => {
 	const cases = [
-		{ name: "pending and then unconsumed", steerBuild: { claim: false } },
-		{ name: "cancelled", steerBuild: { cancel: true } },
-		{ name: "mismatched attempt", steerBuild: { attemptSuffix: 99 } },
+		{ name: "pending and then unconsumed", steerBuild: { claim: false }, evidence: "attempt" },
+		{ name: "cancelled", steerBuild: { cancel: true }, evidence: "attempt" },
+		{ name: "mismatched attempt", steerBuild: { attemptSuffix: 99 }, evidence: "steering" },
 	] as const;
 	for (const scenario of cases) {
 		const fx = proposalFactoryFixture(t);
 		const run = await runSimpleLoop(t, fx, { reviseFirst: false, intervention: false, steerBuild: scenario.steerBuild });
 		assert.ok(run.steeringNoteId);
+		const evidenceRef = scenario.evidence === "attempt" ? `attempt:${run.launch.attempt_id}` : `steering:${run.steeringNoteId}`;
+		const expectedError = scenario.evidence === "attempt"
+			? /had neither a loop revision nor a human intervention/ : /Constraint proposal evidence_ref .* does not resolve/;
 		assert.throws(() => fx.open()({
 			action: "propose_constraint",
 			factory_id: run.fac.factory_id,
@@ -2637,8 +2684,8 @@ test("ticket 06: pending, cancelled, mismatched-attempt, and removed-session ste
 			text: `Reject ${scenario.name} steering evidence`,
 			run_id: run.launch.task_id,
 			attempt_id: `${run.buildCfg.instance_id}.1`,
-			evidence_ref: `steering:${run.steeringNoteId}`,
-		}), /evidence_ref|intervention|first-pass/i, scenario.name);
+			evidence_ref: evidenceRef,
+		}), expectedError, scenario.name);
 	}
 
 	const fxRemoved = proposalFactoryFixture(t);
@@ -2673,9 +2720,12 @@ test("ticket 06: steering claim identity must match the factory run and note nod
 		evidence_ref: `steering:${run.steeringNoteId}`,
 	});
 
-	for (const [field, value] of [["task_id", "foreign-run"], ["node_id", "foreign-node"]] as const) {
+	for (const [field, value, expectedError] of [
+		["task_id", "foreign-run", /Steering record task_id mismatch/],
+		["node_id", "foreign-node", /Steering claim .*identity mismatch/],
+	] as const) {
 		atomicJson(claimPath, { ...originalClaim, [field]: value });
-		assert.throws(propose, /steering|claim|task_id|identity|evidence_ref/i, `${field} mismatch`);
+		assert.throws(propose, expectedError, `${field} mismatch`);
 		atomicJson(claimPath, originalClaim);
 	}
 });
