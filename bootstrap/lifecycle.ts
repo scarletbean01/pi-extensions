@@ -41,6 +41,10 @@ import {
 	type CollaborationMode, type FailurePolicy, type OwnershipAdmissionRecord, type OwnershipConflict, type OwnershipStatus, type OwnershipWaitDetail, type ResolvedCollaborationMode, type WorkspaceStrategy,
 } from "./ownership.ts";
 import {
+	cancelSteeringNoteRecord, createSteeringNoteRecord, projectSteeringNotes, readSteeringRecords, resolveNodeSteerability,
+	type ProjectedSteeringNote, type SteerableNodeMode, type SteeringNodeState, type SteeringRunContext,
+} from "./steering.ts";
+import {
 	createHost, executableOnPath, findExecutableOnPath, hostBackendOf, launchCommand, requireSupportedHost, resolveExplicitOrContextHost, selectHostBackend,
 	type HcCoreProbe, type Host, type HostBackendName, type HostPreflightResult,
 } from "./host.ts";
@@ -5926,6 +5930,232 @@ export class BootstrapService {
 			}
 			return manifest;
 		}, undefined, signal);
+	}
+
+	hasRun(taskId: string, cwd?: string): boolean {
+		try { assertTaskId(taskId); } catch { return false; }
+		if (pathEntryExists(join(this.store.indexRoot, `${taskId}.json`))) return true;
+		return Boolean(cwd && pathEntryExists(join(cwd, ".pi", "agent-sessions", taskId, "manifest.json")));
+	}
+
+	private steeringContext(taskId: string, cwd?: string): {
+		status: RunStatus;
+		runContext: SteeringRunContext;
+		nodesByInstance: Map<string, SteeringNodeState>;
+	} {
+		assertTaskId(taskId);
+		const status = this.status(taskId, cwd);
+		const { manifest } = status;
+		let runCancelled = manifest.status === "error" && manifest.phase === "cancelled";
+		if (!manifest.session_dir_removed && pathEntryExists(manifest.session_dir)) {
+			const runCancel = readRunCancelRecordSafe(manifest.session_dir, manifest.task_id);
+			if (runCancel.error) throw new Error(runCancel.error);
+			if (runCancel.record) runCancelled = true;
+		}
+		const runContext: SteeringRunContext = {
+			status: manifest.status,
+			phase: manifest.phase,
+			session_dir_removed: Boolean(manifest.session_dir_removed),
+			run_cancelled: runCancelled,
+			outcome_terminal: status.outcome.terminal,
+			outcome_state: status.outcome.state,
+		};
+		const nodesByInstance = new Map<string, SteeringNodeState>();
+		for (const agent of status.agents) {
+			nodesByInstance.set(agent.instance_id, {
+				node_id: agent.node_id,
+				instance_id: agent.instance_id,
+				kind: agent.kind,
+				execution: agent.execution,
+				parked: agent.parked,
+				finalized: agent.finalized,
+				wait_reason: agent.wait_reason,
+				cancelling: agent.cancelling,
+				state: agent.state,
+				error: agent.error,
+			});
+		}
+		return { status, runContext, nodesByInstance };
+	}
+
+	isSteerableRun(taskId: string, cwd?: string): boolean {
+		try {
+			return this.listSteerableNodes(taskId, cwd).length > 0;
+		} catch {
+			return false;
+		}
+	}
+
+	listSteerableRuns(cwd?: string): Array<{
+		task_id: string;
+		topology: BootstrapManifest["topology"];
+		status: BootstrapManifest["status"];
+		phase: string;
+		project_cwd: string;
+		steerable_nodes: number;
+		factory_managed: boolean;
+	}> {
+		const byTask = new Map<string, BootstrapManifest>();
+		for (const m of this.store.list(Number.MAX_SAFE_INTEGER)) byTask.set(m.task_id, m);
+		if (cwd) {
+			for (const m of this.store.listLocalOnly(cwd)) {
+				if (!byTask.has(m.task_id)) byTask.set(m.task_id, m);
+			}
+		}
+		const out: Array<{
+			task_id: string;
+			topology: BootstrapManifest["topology"];
+			status: BootstrapManifest["status"];
+			phase: string;
+			project_cwd: string;
+			steerable_nodes: number;
+			factory_managed: boolean;
+		}> = [];
+		for (const manifest of byTask.values()) {
+			if (manifest.status === "cleaned" || manifest.status === "error" || manifest.session_dir_removed) continue;
+			try {
+				const nodes = this.listSteerableNodes(manifest.task_id, cwd);
+				if (nodes.length > 0) {
+					out.push({
+						task_id: manifest.task_id,
+						topology: manifest.topology,
+						status: manifest.status,
+						phase: manifest.phase,
+						project_cwd: manifest.project_cwd,
+						steerable_nodes: nodes.length,
+						factory_managed: Boolean(manifest.factory_managed),
+					});
+				}
+			} catch { /* skip unreadable runs individually */ }
+		}
+		return out;
+	}
+
+	listSteerableNodes(taskId: string, cwd?: string): Array<{
+		node_id: string;
+		instance_id: string;
+		persona_name: string;
+		state: SteerableNodeMode;
+		pending_steering: number;
+		consumed_steering: number;
+	}> {
+		const { status, runContext, nodesByInstance } = this.steeringContext(taskId, cwd);
+		if (runContext.session_dir_removed || runContext.status === "cleaned" || runContext.status === "error" || runContext.run_cancelled || runContext.outcome_terminal) {
+			return [];
+		}
+		const records = readSteeringRecords(status.manifest.session_dir, { task_id: status.manifest.task_id, run_token: status.manifest.token });
+		const projected = projectSteeringNotes(records, runContext, nodesByInstance);
+		const out: Array<{
+			node_id: string;
+			instance_id: string;
+			persona_name: string;
+			state: SteerableNodeMode;
+			pending_steering: number;
+			consumed_steering: number;
+		}> = [];
+		for (const entry of status.manifest.pane_manifest) {
+			const nodeState = nodesByInstance.get(entry.instance_id);
+			if (!nodeState) continue;
+			const eligibility = resolveNodeSteerability(runContext, nodeState);
+			if (!eligibility.steerable) continue;
+			const nodeNotes = projected.filter(note => note.instance_id === entry.instance_id);
+			out.push({
+				node_id: entry.node_id,
+				instance_id: entry.instance_id,
+				persona_name: entry.persona_name,
+				state: eligibility.mode,
+				pending_steering: nodeNotes.filter(note => note.state === "pending").length,
+				consumed_steering: nodeNotes.filter(note => note.state === "consumed").length,
+			});
+		}
+		return out;
+	}
+
+	addSteeringNote(taskId: string, nodeId: string, text: string, cwd?: string): ProjectedSteeringNote {
+		const { status, runContext, nodesByInstance } = this.steeringContext(taskId, cwd);
+		const { manifest } = status;
+		if (manifest.session_dir_removed || manifest.status === "cleaned") {
+			throw new Error(`Run "${taskId}" is cleaned or its session directory is unavailable`);
+		}
+		if (manifest.status === "error") {
+			throw new Error(`Run "${taskId}" is in error state (${manifest.phase}) and cannot accept steering notes`);
+		}
+		if (runContext.run_cancelled) {
+			throw new Error(`Run "${taskId}" is cancelled and cannot accept steering notes`);
+		}
+		if (runContext.outcome_terminal) {
+			throw new Error(`Run "${taskId}" has already settled (${status.outcome.state}) and cannot accept steering notes`);
+		}
+		const wantedNode = assertSimpleIdentifier(nodeId, "node_id").toLowerCase();
+		const entry = manifest.pane_manifest.find(item => item.node_id.toLowerCase() === wantedNode);
+		if (!entry) {
+			throw new Error(`Unknown node_id "${nodeId}" in run "${taskId}"`);
+		}
+		const nodeState = nodesByInstance.get(entry.instance_id);
+		if (!nodeState) {
+			throw new Error(`Node "${entry.node_id}" state is unavailable in run "${taskId}"`);
+		}
+		const eligibility = resolveNodeSteerability(runContext, nodeState);
+		if (!eligibility.steerable) {
+			throw new Error(eligibility.reason);
+		}
+		const record = createSteeringNoteRecord({
+			sessionDir: manifest.session_dir,
+			taskId: manifest.task_id,
+			runToken: manifest.token,
+			nodeId: entry.node_id,
+			instanceId: entry.instance_id,
+			text,
+			durable: Boolean(manifest.factory_managed),
+		});
+		return {
+			note_id: record.note_id,
+			seq: record.seq,
+			task_id: record.task_id,
+			node_id: record.node_id,
+			instance_id: record.instance_id,
+			created_at: record.created_at,
+			author: record.author,
+			text: record.text,
+			state: "pending",
+		};
+	}
+
+	listSteeringNotes(taskId: string, options: { nodeId?: string; cwd?: string } = {}): ProjectedSteeringNote[] {
+		const { status, runContext, nodesByInstance } = this.steeringContext(taskId, options.cwd);
+		const { manifest } = status;
+		if (manifest.session_dir_removed) {
+			throw new Error(`Session files are unavailable for run "${taskId}"`);
+		}
+		let instanceFilter: string | undefined;
+		if (options.nodeId !== undefined) {
+			const wantedNode = assertSimpleIdentifier(options.nodeId, "node_id").toLowerCase();
+			const entry = manifest.pane_manifest.find(item => item.node_id.toLowerCase() === wantedNode);
+			if (!entry) {
+				throw new Error(`Unknown node_id "${options.nodeId}" in run "${taskId}"`);
+			}
+			instanceFilter = entry.instance_id;
+		}
+		const records = readSteeringRecords(manifest.session_dir, { task_id: manifest.task_id, run_token: manifest.token });
+		const projected = projectSteeringNotes(records, runContext, nodesByInstance);
+		return instanceFilter ? projected.filter(note => note.instance_id === instanceFilter) : projected;
+	}
+
+	cancelSteeringNote(taskId: string, noteId: string, cwd?: string): ProjectedSteeringNote {
+		const { status, runContext, nodesByInstance } = this.steeringContext(taskId, cwd);
+		const { manifest } = status;
+		if (manifest.session_dir_removed) {
+			throw new Error(`Session files are unavailable for run "${taskId}"`);
+		}
+		return cancelSteeringNoteRecord({
+			sessionDir: manifest.session_dir,
+			taskId: manifest.task_id,
+			runToken: manifest.token,
+			noteId,
+			runContext,
+			nodesByInstance,
+			durable: Boolean(manifest.factory_managed),
+		});
 	}
 }
 

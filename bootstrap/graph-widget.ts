@@ -109,7 +109,7 @@ export function createGraphWidgets(
 	pureReadStatus?: BootstrapService["status"],
 ) {
 	let session = 0;
-	const watches = new Map<string, { taskId: string; cwd: string; removeWidget(): void; stop(): void; frame: WidgetFrame }>();
+	const watches = new Map<string, { taskId: string; cwd: string; removeWidget(): void; stop(): void; frame: WidgetFrame; hasWidget(): boolean }>();
 
 	function pruneFinishedWatches(excludeKey: string): Promise<void> | undefined {
 		if (!pureReadStatus) return undefined;
@@ -232,7 +232,9 @@ export function createGraphWidgets(
 			timer.unref();
 		}
 		if (widgetRegistered || timer) watches.set(key, {
-			taskId, cwd: ctx.cwd, frame, stop, removeWidget() {
+			taskId, cwd: ctx.cwd, frame, stop,
+			hasWidget: () => widgetRegistered,
+			removeWidget() {
 				removeWidget();
 				if (!auto || stopped) {
 					stop();
@@ -264,6 +266,9 @@ export function createGraphWidgets(
 				return status.then(current => finishAttach(current));
 			}
 			return finishAttach(status);
+		},
+		attachedTaskIds(): string[] {
+			return [...watches.values()].filter(watch => watch.hasWidget()).map(watch => watch.taskId);
 		},
 		clear() {
 			for (const watch of watches.values()) watch.removeWidget();
