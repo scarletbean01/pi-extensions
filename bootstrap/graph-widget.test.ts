@@ -95,6 +95,8 @@ test("graph widget renders compact ↺ n/m on loop-body nodes and shows lastVerd
 				instance_id: "a1-build-a",
 				state: "working",
 				execution: "running",
+				pending_steering: 2,
+				consumed_steering: 1,
 				elapsed_ms: 15_000,
 			},
 			{
@@ -160,6 +162,7 @@ test("graph widget renders compact ↺ n/m on loop-body nodes and shows lastVerd
 	const verdictMatches = output.match(/changes_requested/g) ?? [];
 	assert.equal(verdictMatches.length, 1, `expected only decision node to show verdict:\n${output}`);
 	assert.match(output, /↺ 2\/4\s+↺ 1\/4\s+↺ 1\/4 \(changes_requested\)/);
+	assert.match(output, /build-a.*↥2✓1/);
 });
 
 test("graph widget shows verdicts only on decision nodes in parallel graph loops without breaking connectors", () => {

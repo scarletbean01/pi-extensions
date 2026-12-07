@@ -5,7 +5,7 @@ import { formatRiskLaneSummary } from "./lanes.ts";
 import { aggregateRun, executionFromResult, type CauseRef, type ExecutionState, type RunOutcome } from "./outcomes.ts";
 import { renderGraph } from "./graph-view.ts";
 import { nodeIdentity, nodeLabel, type BootstrapManifest, type CommandEvidence, type ReportEntry } from "./session-store.ts";
-import type { AgentState, CancelResult, PlanPreview } from "./lifecycle.ts";
+import type { AgentState, CancelResult, PlanPreview, SteeringProjection } from "./lifecycle.ts";
 import type { HandoffView } from "./handoff.ts";
 import type { RecoveryReport } from "./recovery.ts";
 
@@ -184,7 +184,10 @@ export function formatAgentStates(agents: AgentState[], topology?: BootstrapMani
 			? commandEvidenceBadge(agent.command_evidence, agent.command, agent.working_directory)
 			: "";
 		const laneBadge = agent.risk_lane ? ` [lane: ${formatRiskLaneSummary(agent.risk_lane)}]` : "";
-		return `- ${agent.instance_id} (${nodeIdentity(agent)}): ${agent.state}${heartbeat}${liveness}${wait}${duration}${cancelling}${outcome}${delivery}${handoffs}${edgeStates}${joinSummary}${checks}${agent.error ? ` — ${clip(agent.error)}` : ""}${reason} [execution ${agent.execution}${why}]${cmdBadge}${evidence}${ownership}${attempt}${unreviewed}${agent.last_verdict ? ` [last verdict: ${clip(agent.last_verdict)}]` : ""}${laneBadge}`;
+		const steeringBadge = agent.pending_steering || agent.consumed_steering
+			? ` [steering: ${agent.pending_steering ?? 0} pending, ${agent.consumed_steering ?? 0} consumed]`
+			: "";
+		return `- ${agent.instance_id} (${nodeIdentity(agent)}): ${agent.state}${heartbeat}${liveness}${wait}${duration}${cancelling}${outcome}${delivery}${handoffs}${edgeStates}${joinSummary}${checks}${agent.error ? ` — ${clip(agent.error)}` : ""}${reason} [execution ${agent.execution}${why}]${cmdBadge}${evidence}${ownership}${attempt}${unreviewed}${agent.last_verdict ? ` [last verdict: ${clip(agent.last_verdict)}]` : ""}${laneBadge}${steeringBadge}`;
 	}).join("\n");
 }
 
@@ -201,6 +204,26 @@ function formatReviewHistory(result: ReportEntry): string[] {
 	];
 }
 
+export function formatSteeringProjection(steering?: SteeringProjection): string {
+	if (!steering) return "";
+	if (!steering.available) return steering.unavailable_reason === "session_dir_removed"
+		? "Steering notes unavailable: the session directory was removed or is unavailable; note history cannot be read."
+		: `Steering notes unavailable: run evidence could not be read; note history is unavailable. ${steering.error}`;
+	const countLine = `Steering notes: ${steering.pending_count} pending, ${steering.consumed_count} consumed, ${steering.cancelled_count} cancelled, ${steering.unconsumed_count} unconsumed.`;
+	const nodeCounts = steering.nodes
+		.filter(node => node.pending > 0 || node.consumed > 0)
+		.map(node => `${node.node_id} (${node.pending} pending, ${node.consumed} consumed)`);
+	const visibleNotes = steering.notes.slice(-10);
+	const notes = visibleNotes.map(note => {
+		const metadata = [note.state, note.attempt_id ? `attempt ${note.attempt_id}` : "", `created ${note.created_at}`,
+			note.claimed_at ? `claimed ${note.claimed_at}` : "", note.cancelled_at ? `cancelled ${note.cancelled_at}` : ""].filter(Boolean).join("; ");
+		return `- ${note.note_id} (${note.node_id}; ${metadata}): ${note.text}`;
+	});
+	const omitted = Math.max(0, steering.total_notes - visibleNotes.length);
+	if (omitted) notes.push(`- ${omitted} additional note(s) omitted from this bounded view.`);
+	return [countLine, ...(nodeCounts.length ? [`Per-node counts: ${nodeCounts.join("; ")}.`] : []), ...notes].join("\n");
+}
+
 export function formatNodeAttemptCounts(nodeCounts: NodeAttemptCount[]): string {
 	return nodeCounts
 		.map(item => `${item.node_id} (${item.attempts} attempt${item.attempts === 1 ? "" : "s"}, ${item.rollbacks} rollback${item.rollbacks === 1 ? "" : "s"})`)
@@ -208,12 +231,13 @@ export function formatNodeAttemptCounts(nodeCounts: NodeAttemptCount[]): string 
 }
 
 /** Compact report digest so the dispatcher need not re-read report.json to answer the user. */
-export function formatReportDigest(results: ReportEntry[], options: { runOutcome?: string; nodeCounts?: NodeAttemptCount[]; nodeCountsError?: string; learnedConstraints?: LearnedConstraintsSummary } = {}): string {
+export function formatReportDigest(results: ReportEntry[], options: { runOutcome?: string; nodeCounts?: NodeAttemptCount[]; nodeCountsError?: string; learnedConstraints?: LearnedConstraintsSummary; steering?: SteeringProjection } = {}): string {
 	const { counts, notExecuted, names, cancelledAfterCompleted, outcome, attention } = tally(results);
 	return [`${counts.success} success, ${counts.partial} partial, ${counts.failure} failure${attention}.${notExecuted ? ` Not executed: ${names.join(", ")}.` : ""}${cancelledAfterCompleted ? ` Cancelled after completing: ${cancelledAfterCompleted}.` : ""}`,
 		// A caller holding the run's own outcome supplies it: the tally of these entries cannot see nodes that have no entry.
 		options.runOutcome ?? `Run outcome: ${outcome}.`,
 		...(options.learnedConstraints ? [`Learned constraints: ${formatLearnedConstraintsSummary(options.learnedConstraints)}`] : []),
+		...(options.steering ? [formatSteeringProjection(options.steering)] : []),
 		...results.map(result => {
 			const reason = reportReason(result);
 			const causes = result.causes?.length ? ` (caused by ${result.causes.map(cause => `${cause.node_id} ${cause.state}`).join(", ")})` : "";
@@ -231,11 +255,12 @@ export function formatReportDigest(results: ReportEntry[], options: { runOutcome
 	].join("\n");
 }
 
-export function buildMarkdownReport(results: ReportEntry[], nodeCounts?: NodeAttemptCount[], nodeCountsError?: string, learnedConstraints?: LearnedConstraintsSummary): string {
+export function buildMarkdownReport(results: ReportEntry[], nodeCounts?: NodeAttemptCount[], nodeCountsError?: string, learnedConstraints?: LearnedConstraintsSummary, steering?: SteeringProjection): string {
 	const lines = ["# Bootstrap Results", ""];
 	if (learnedConstraints) {
 		lines.push(`Learned constraints: ${formatLearnedConstraintsSummary(learnedConstraints)}`, "");
 	}
+	if (steering) lines.push("## Steering notes", "", formatSteeringProjection(steering), "");
 	const { counts, notExecuted, cancelledAfterCompleted, outcome, attention } = tally(results);
 	let warnings = 0;
 	for (const result of results) {

@@ -32,6 +32,10 @@ export interface GraphViewNode {
 	label?: string;
 	inboundEdges: string[];
 	state?: GraphNodeState;
+	/** Number of currently pending human steering notes for this node. */
+	pendingSteering?: number;
+	/** Number of durably consumed human steering notes for this node. */
+	consumedSteering?: number;
 	elapsedMs?: number;
 	loop?: GraphLoopInfo;
 	edgeStates?: Record<string, GraphEdgeState>;
@@ -217,12 +221,18 @@ function outcomeGlyph(outcome: string | undefined, useColors: boolean, theme?: G
 	return colorize(theme, useColors, STATE_COLOR[state], STATE_GLYPH[state]);
 }
 
+function steeringBadge(node: GraphViewNode): string {
+	const pending = Math.max(0, Math.floor(node.pendingSteering ?? 0));
+	const consumed = Math.max(0, Math.floor(node.consumedSteering ?? 0));
+	return pending || consumed ? ` ${pending ? `↥${pending}` : ""}${consumed ? `✓${consumed}` : ""}` : "";
+}
+
 function formatNodeParts(node: GraphViewNode, useColors: boolean, theme?: GraphTheme): { glyph: string; text: string; full: string } {
 	const glyph = nodeGlyph(node, useColors, theme);
 	const label = node.label ?? node.id;
 	const elapsed = node.state === "running" && node.elapsedMs !== undefined ? ` ${formatDuration(node.elapsedMs)}` : "";
 	const text = `${label}${elapsed}`;
-	return { glyph, text, full: `${glyph} ${text}` };
+	return { glyph, text, full: `${glyph} ${text}${steeringBadge(node)}` };
 }
 
 function formatNodeText(node: GraphViewNode, useColors: boolean, theme?: GraphTheme, maxWidth?: number): string {
@@ -230,11 +240,14 @@ function formatNodeText(node: GraphViewNode, useColors: boolean, theme?: GraphTh
 	if (maxWidth === undefined || visibleLength(full) <= maxWidth) return full;
 	const label = node.label ?? node.id;
 	const elapsed = node.state === "running" && node.elapsedMs !== undefined ? ` ${formatDuration(node.elapsedMs)}` : "";
-	const availLabel = maxWidth - visibleLength(glyph) - 1 - visibleLength(elapsed);
+	const badge = steeringBadge(node);
+	const fixedSuffix = `${elapsed}${badge}`;
+	const availLabel = maxWidth - visibleLength(glyph) - 1 - visibleLength(fixedSuffix);
 	if (availLabel >= 1) {
 		const clipped = visibleLength(label) <= availLabel ? label : truncateVisible(label, availLabel);
-		return `${glyph} ${clipped}${elapsed}`;
+		return `${glyph} ${clipped}${fixedSuffix}`;
 	}
+	if (badge && maxWidth >= visibleLength(glyph) + visibleLength(badge)) return `${glyph}${badge}`;
 	return truncateVisible(full, maxWidth);
 }
 
@@ -242,10 +255,11 @@ function minHorizontalNodeWidth(node: GraphViewNode, useColors: boolean, theme?:
 	const glyph = nodeGlyph(node, useColors, theme);
 	const label = node.label ?? node.id;
 	const elapsed = node.state === "running" && node.elapsedMs !== undefined ? ` ${formatDuration(node.elapsedMs)}` : "";
+	const badge = steeringBadge(node);
 	const labelLen = visibleLength(label);
 	// Never truncate labels of <= 9 cols just to save 1-2 cols; otherwise floor at MIN_HORIZONTAL_LABEL_WIDTH (8 = 7 stem cols + "…").
 	const minLabel = labelLen < MIN_TRUNCATE_ELIGIBLE_LABEL_WIDTH ? labelLen : MIN_HORIZONTAL_LABEL_WIDTH;
-	return visibleLength(glyph) + 1 + minLabel + visibleLength(elapsed);
+	return visibleLength(glyph) + 1 + minLabel + visibleLength(elapsed) + visibleLength(badge);
 }
 
 function isAmbiguousTruncatedLabel(rawLabel: string, clipped: string, allLabels: string[]): boolean {
@@ -267,7 +281,7 @@ function disambiguatedColFloor(col: GraphViewNode[], allLabels: string[], useCol
 	const meta = col.map(n => {
 		const rawLabel = n.label ?? n.id;
 		const elapsed = n.state === "running" && n.elapsedMs !== undefined ? ` ${formatDuration(n.elapsedMs)}` : "";
-		const prefixWidth = visibleLength(nodeGlyph(n, useColors, theme)) + 1 + visibleLength(elapsed);
+		const prefixWidth = visibleLength(nodeGlyph(n, useColors, theme)) + 1 + visibleLength(elapsed) + visibleLength(steeringBadge(n));
 		return { rawLabel, prefixWidth, rawLen: visibleLength(rawLabel) };
 	});
 
@@ -1698,16 +1712,19 @@ function formatVerticalNode(node: GraphViewNode, maxBudget: number, useColors: b
 	if (fullLoop && visibleLength(`${full} ${fullLoop}`) <= maxBudget) return `${full} ${fullLoop}`;
 
 	const compactLoop = formatLoopAnnotation(node, useColors, theme, false);
-	const suffix = compactLoop ? ` ${compactLoop}` : "";
-	if (visibleLength(`${full}${suffix}`) <= maxBudget) return `${full}${suffix}`;
+	const loopSuffix = compactLoop ? ` ${compactLoop}` : "";
+	if (visibleLength(`${full}${loopSuffix}`) <= maxBudget) return `${full}${loopSuffix}`;
 
+	const badge = steeringBadge(node);
+	const suffix = `${loopSuffix}${badge}`;
 	const prefixLen = visibleLength(glyph) + 1;
 	const suffixLen = visibleLength(suffix);
 	const availWithBadge = maxBudget - prefixLen - suffixLen;
-	// Drop verdict before badge, and badge before label if even a 4-char label + badge won't fit.
-	if (compactLoop && availWithBadge >= 4) {
+	// Keep loop and steering markers attached to their node; truncate the label first.
+	if (suffix && availWithBadge >= (compactLoop ? 4 : 1)) {
 		return `${glyph} ${truncatePlain(text, availWithBadge)}${suffix}`;
 	}
+	if (badge && maxBudget >= visibleLength(glyph) + visibleLength(badge)) return `${glyph}${badge}`;
 	const availLabel = maxBudget - prefixLen;
 	if (availLabel >= 2) {
 		return `${glyph} ${truncatePlain(text, availLabel)}`;
