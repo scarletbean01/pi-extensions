@@ -1956,6 +1956,10 @@ function lockTimeout(path: string, pid: number | undefined): Error {
 	return new Error(`Bootstrap run is locked by another process (pid ${pid ?? "unknown"}). Retry later, or remove ${path} if that process is gone.`);
 }
 
+export function isBootstrapLockTimeout(error: unknown): boolean {
+	return error instanceof Error && /^Bootstrap run is locked by another process\b/.test(error.message);
+}
+
 async function acquireFileLock(path: string, waitMs: number, signal?: AbortSignal): Promise<void> {
 	checkAbort(signal);
 	mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
@@ -1978,9 +1982,9 @@ function releaseFileLock(path: string): void {
 const syncLockWait = new Int32Array(new SharedArrayBuffer(4));
 
 /** Serialize short synchronous record publications. The lock holder performs no asynchronous work. */
-export function withSyncRunLock<T>(key: string, action: () => T): T {
+export function withSyncRunLock<T>(key: string, action: () => T, waitMs = 5000): T {
 	const path = `${key}.lock`;
-	const deadline = performance.now() + 5000;
+	const deadline = performance.now() + waitMs;
 	for (;;) {
 		const result = tryAcquireFileLock(path);
 		if (result.acquired) {

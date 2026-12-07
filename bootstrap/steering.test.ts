@@ -8,13 +8,14 @@ import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { createManagerAuthority, factoryOperations } from "../factory/operations.ts";
+import { listRequests, openRequestDatabase } from "./factory-requests.ts";
 import { claimOutcome, writeCancelRecord, writeRunCancelRecord } from "./cancellation.ts";
 import { buildTaskInputRecord, taskInputPath } from "./contracts.ts";
 import { handoffOfferPath, inputDigest, markHandoffQueued, offerHandoff } from "./handoff.ts";
 import { BootstrapService } from "./lifecycle.ts";
 import { reserveRevision } from "./review-loop.ts";
 import {
-	atomicJson, completionRecord, dispositionPath, dispositionRecord, publishExclusive,
+	atomicJson, completionRecord, dispositionPath, dispositionRecord, processStartTime, publishExclusive,
 	readyPath, resultPath, SessionStore, type BootstrapManifest, type WorkerConfig,
 } from "./session-store.ts";
 import { serviceFixture } from "./test-support/chain-fixture.ts";
@@ -221,7 +222,12 @@ function workerFixture(
 	t: test.TestContext,
 	overrides: Partial<WorkerConfig> = {},
 	sameRoot?: string,
-	options: { onSetActiveTools?: (names: string[]) => void; getActiveTools?: (current: string[]) => string[] } = {},
+	options: {
+		onSetActiveTools?: (names: string[]) => void;
+		getActiveTools?: (current: string[]) => string[];
+		onSendMessage?: (message: any, opts: any) => void;
+		onNotify?: (message: string, level?: string) => void;
+	} = {},
 ) {
 	const root = sameRoot ?? mkdtempSync(join(tmpdir(), "bootstrap-steering-worker-"));
 	t.after(async () => {
@@ -267,9 +273,10 @@ function workerFixture(
 	let shutdowns = 0;
 	let aborts = 0;
 	const sentMessages: Array<{ message: any; options: any }> = [];
+	const notifications: Array<{ message: string; level?: string }> = [];
 	const context = {
 		model: { provider: "provider", id: "model" },
-		ui: { notify: () => {} },
+		ui: { notify: (message: string, level?: string) => { notifications.push({ message, level }); options.onNotify?.(message, level); } },
 		shutdown: () => { shutdowns++; },
 		abort: () => { aborts++; },
 		executeTool: async () => ({ content: [], details: { msg_id: "msg-1" } }),
@@ -280,13 +287,13 @@ function workerFixture(
 		registerCommand: (name: string, command: { handler: Function }) => commands.set(name, command.handler),
 		on: (name: string, handler: Function) => hooks.set(name, (event: unknown, ctx = context) => handler(event, ctx)),
 		registerTool: (tool: any) => tools.set(tool.name, tool),
-		sendMessage: (message: any, options: any) => sentMessages.push({ message, options }),
+		sendMessage: (message: any, opts: any) => { options.onSendMessage?.(message, opts); sentMessages.push({ message, options: opts }); },
 		getActiveTools: () => options.getActiveTools ? options.getActiveTools(active) : active,
 		getAllTools: () => [...active, "bootstrap_complete", "bootstrap_read_input", "bootstrap_verify"].map(name => ({ name })),
 		setActiveTools: (names: string[]) => { options.onSetActiveTools?.(names); active = names; },
 	} as any);
 	return {
-		root, config, configPath, hooks, tools, commands, context, sentMessages,
+		root, config, configPath, hooks, tools, commands, context, sentMessages, notifications,
 		get active() { return active; },
 		get shutdowns() { return shutdowns; },
 		get aborts() { return aborts; },
@@ -1676,7 +1683,7 @@ test("finalized loop node inside a still-active run rejects steering with finali
 	assert.equal(notes.find(n => n.note_id === noteBeforeFinal.note_id)?.state, "unconsumed");
 });
 
-test("/bootsteer treats first token as run id only for active in-project runs, surfaces corrupt runs, and reports queued on running nodes", async t => {
+test("/bootsteer treats first token as run id only for active in-project runs, surfaces corrupt runs, and reports mid-flight/human-wait delivery hints", async t => {
 	const f = setupDispatcherEnv(t);
 	const bootsteer = f.commands.get("bootsteer");
 
@@ -1704,7 +1711,7 @@ test("/bootsteer treats first token as run id only for active in-project runs, s
 		],
 	});
 
-	// Mark "build" as running via working progress snapshot; verify notification says "queued" (not "mid-flight delivery").
+	// Mark "build" as running via working progress snapshot; verify notification announces mid-flight delivery.
 	atomicJson(join(activeRun.session_dir, "a1-build.progress.json"), {
 		token: activeRun.token,
 		attempt_id: "a1-build",
@@ -1715,12 +1722,23 @@ test("/bootsteer treats first token as run id only for active in-project runs, s
 	await bootsteer.handler("build Fix X", f.ctx);
 	const buildMsg = f.notifications.at(-1)?.[0] ?? "";
 	assert.equal(f.notifications.at(-1)?.[1], "info", buildMsg);
-	assert.match(buildMsg, /queued/i);
-	assert.doesNotMatch(buildMsg, /will be delivered mid-flight/i);
+	assert.match(buildMsg, /mid-flight/i);
+	assert.doesNotMatch(buildMsg, /not yet (?:active|implemented)/i);
 
+	// Mark "review" as waiting_for_human; verify notification announces queuing during human wait until answered and consumed.
+	atomicJson(join(activeRun.session_dir, "a2-review.progress.json"), {
+		token: activeRun.token,
+		attempt_id: "a2-review",
+		state: "working",
+		waiting_for_human_since: Date.now(),
+		updated_at: Date.now(),
+	});
 	f.notifications.length = 0;
 	await bootsteer.handler("review Fix Y", f.ctx);
-	assert.equal(f.notifications.at(-1)?.[1], "info", f.notifications.at(-1)?.[0]);
+	const reviewMsg = f.notifications.at(-1)?.[0] ?? "";
+	assert.equal(f.notifications.at(-1)?.[1], "info", reviewMsg);
+	assert.match(reviewMsg, /human wait.*direction request/i);
+	assert.doesNotMatch(reviewMsg, /not yet (?:active|implemented)/i);
 
 	const activeNotes = f.service.listSteeringNotes("active-proj-run", { cwd: f.cwd });
 	assert.deepEqual(activeNotes.map(n => [n.node_id, n.text]), [
@@ -1794,5 +1812,929 @@ test("worker does not claim steering notes if before_agent_start throws before r
 	const records = steering.readSteeringRecords(wf.root, { task_id: wf.config.task_id, run_token: wf.config.token });
 	assert.equal(records.claims.size, 0, "note must remain unclaimed if before_agent_start throws before returning");
 });
+
+test("running worker polls mid-flight FIFO steering notes, delivers via steer at most once across polls and /reload, and stops on shutdown/completion", async t => {
+	t.mock.timers.enable({ apis: ["Date", "setInterval"], now: 1_000_000 });
+	const f = workerFixture(t, {
+		task_id: "midflight-run-1",
+		token: "tok-mid-1",
+		attempt_id: "a1-build.1",
+	});
+	await f.start();
+
+	// Before admission (before_agent_start), polling must NOT claim notes mid-flight (startup must claim them).
+	const startupNote = steering.createSteeringNoteRecord({
+		sessionDir: f.root, taskId: f.config.task_id, runToken: f.config.token,
+		nodeId: "build", instanceId: "a1-build", text: "Startup guidance",
+	});
+	t.mock.timers.tick(1000);
+	assert.equal(f.sentMessages.length, 0);
+	assert.equal(steering.readSteeringRecords(f.root).claims.size, 0);
+
+	const turn1 = await f.hooks.get("before_agent_start")!({ systemPrompt: "BASE_PROMPT" });
+	assert.match(turn1.message?.content ?? "", /Startup guidance/);
+	assert.equal(steering.readSteeringRecords(f.root).claims.get(startupNote.note_id)?.delivery_mode, "startup");
+
+	// Mid-flight notes added while Running are claimed in FIFO order and injected with deliverAs: "steer", triggerTurn: true.
+	const n1 = steering.createSteeringNoteRecord({
+		sessionDir: f.root, taskId: f.config.task_id, runToken: f.config.token,
+		nodeId: "build", instanceId: "a1-build", text: "Mid-flight first",
+	});
+	const n2 = steering.createSteeringNoteRecord({
+		sessionDir: f.root, taskId: f.config.task_id, runToken: f.config.token,
+		nodeId: "build", instanceId: "a1-build", text: "Mid-flight second",
+	});
+	t.mock.timers.tick(500);
+	assert.equal(f.sentMessages.length, 1);
+	const steerMsg = f.sentMessages[0]!;
+	assert.deepEqual(steerMsg.options, { deliverAs: "steer", triggerTurn: true });
+	assert.match(steerMsg.message.content, /## Human steering notes/);
+	assert.match(steerMsg.message.content, /Authority boundary:/);
+	assert.match(steerMsg.message.content, /write_paths|write scope/i);
+	assert.match(steerMsg.message.content, /bootstrap_request_direction/);
+	assert.match(steerMsg.message.content, /bootstrap_complete/);
+	const idx1 = steerMsg.message.content.indexOf("Mid-flight first");
+	const idx2 = steerMsg.message.content.indexOf("Mid-flight second");
+	assert.ok(idx1 > 0 && idx2 > idx1, "notes must be delivered in strict FIFO order");
+	const claimsAfterFirstPoll = steering.readSteeringRecords(f.root).claims;
+	assert.equal(claimsAfterFirstPoll.get(n1.note_id)?.delivery_mode, "steer");
+	assert.equal(claimsAfterFirstPoll.get(n2.note_id)?.delivery_mode, "steer");
+	assert.equal(claimsAfterFirstPoll.get(n1.note_id)?.attempt_id, "a1-build.1");
+
+	// Repeated polls never re-claim or re-inject already-claimed notes.
+	t.mock.timers.tick(1500);
+	assert.equal(f.sentMessages.length, 1);
+
+	// Simulate Pi delivering the steer message into context before /reload so unseen tracking clears.
+	await f.hooks.get("context")!({ messages: [{ role: "custom", ...steerMsg.message }] });
+
+	// Simulate /reload on the same session_dir: already-claimed notes are not re-delivered, while a new note is.
+	await f.hooks.get("session_shutdown")!({ reason: "reload" });
+	const afterShutdownNote = steering.createSteeringNoteRecord({
+		sessionDir: f.root, taskId: f.config.task_id, runToken: f.config.token,
+		nodeId: "build", instanceId: "a1-build", text: "After shutdown before reload",
+	});
+	t.mock.timers.tick(1000);
+	assert.equal(f.sentMessages.length, 1, "stopped worker must not poll after session_shutdown");
+	assert.equal(steering.readSteeringRecords(f.root).claims.has(afterShutdownNote.note_id), false);
+
+	const reloaded = workerFixture(t, {
+		task_id: f.config.task_id,
+		token: f.config.token,
+		attempt_id: f.config.attempt_id,
+	}, f.root);
+	await reloaded.hooks.get("session_start")!({ reason: "reload" });
+	const reloadTurn = await reloaded.hooks.get("before_agent_start")!({ systemPrompt: "BASE_PROMPT" });
+	assert.equal(reloadTurn.systemPrompt, turn1.systemPrompt, "ADR 0005: systemPrompt stays identical across /reload");
+	assert.doesNotMatch(reloadTurn.message?.content ?? "", /Mid-flight first|Mid-flight second/);
+	assert.match(reloadTurn.message?.content ?? "", /After shutdown before reload/);
+
+	// A new note arriving after /reload is picked up mid-flight once.
+	const postReloadMid = steering.createSteeringNoteRecord({
+		sessionDir: f.root, taskId: f.config.task_id, runToken: f.config.token,
+		nodeId: "build", instanceId: "a1-build", text: "Post-reload steer",
+	});
+	t.mock.timers.tick(500);
+	assert.equal(reloaded.sentMessages.length, 1);
+	assert.match(reloaded.sentMessages[0]!.message.content, /Post-reload steer/);
+	assert.equal(steering.readSteeringRecords(f.root).claims.get(postReloadMid.note_id)?.delivery_mode, "steer");
+	t.mock.timers.tick(1500);
+	assert.equal(reloaded.sentMessages.length, 1);
+
+	// Worker sees the delivered steer turn before calling bootstrap_complete.
+	await reloaded.hooks.get("message_start")!({ message: reloaded.sentMessages[0]!.message });
+
+	// Completion stops polling cleanly; late note is never claimed.
+	assert.equal(await reloaded.hooks.get("tool_call")!({ toolName: "bootstrap_complete", input: { status: "success", summary: "Done", detail: "Ok" } }), undefined);
+	await reloaded.complete();
+	const afterCompleteNote = steering.createSteeringNoteRecord({
+		sessionDir: f.root, taskId: f.config.task_id, runToken: f.config.token,
+		nodeId: "build", instanceId: "a1-build", text: "After completion",
+	});
+	t.mock.timers.tick(2000);
+	assert.equal(reloaded.sentMessages.length, 1);
+	assert.equal(steering.readSteeringRecords(f.root).claims.has(afterCompleteNote.note_id), false);
+});
+
+test("Human wait pauses mid-flight steering across polls and /reload until Direction request is answered and consumed, then delivers immediately", async t => {
+	const sf = serviceFixture(t, ["implementer"]);
+	const storePath = join(sf.root, "factories.sqlite");
+	const coordPath = join(sf.root, "factory-coordination.sqlite");
+	const openFactory = () => factoryOperations(storePath, sf.service, { coordinationPath: coordPath });
+	const pub = openFactory()({
+		action: "publish",
+		name: "human-wait-steer",
+		sessionModel: { provider: "provider", id: "model", thinkingLevel: "medium" },
+		draft: {
+			topology: "graph",
+			task: "Human wait steering",
+			project_cwd: sf.cwd,
+			agents: [{
+				node_id: "build",
+				persona: "implementer",
+				sub_task: "Build with direction",
+				intervention: { choices: [{ choice_id: "proceed", label: "Proceed" }, { choice_id: "stop", label: "Stop" }] },
+			}],
+		},
+	});
+	const authority = createManagerAuthority({ pi_session_id: "mgr-1" });
+	openFactory()({ action: "resume", factory_id: pub.factory_id, authority });
+	openFactory()({ action: "submit", factory_id: pub.factory_id, reference: "hw-1", brief: "Go", authority });
+	const launched = await openFactory()({ action: "launch", factory_id: pub.factory_id, authority });
+	const sessionDir = launched.manifest.session_dir;
+	const entry = launched.manifest.pane_manifest[0]!;
+	const cfgPath = join(sessionDir, `${entry.instance_id}.config.json`);
+
+	const loadWorker = () => {
+		const hooks = new Map<string, Function>();
+		const tools = new Map<string, any>();
+		const sentMessages: Array<{ message: any; options: any }> = [];
+		let active = ["read", "bash", "coms_send", "coms_get", "coms_await"];
+		const context = {
+			model: { provider: "provider", id: "model" },
+			ui: { notify: () => {} },
+			shutdown: () => {},
+			abort: () => {},
+			executeTool: async () => ({ content: [], details: { msg_id: "m1" } }),
+		};
+		registerWorker({
+			registerFlag: () => {},
+			getFlag: (name: string) => name === "bootstrap-worker-config" ? cfgPath : undefined,
+			registerCommand: () => {},
+			on: (name: string, handler: Function) => hooks.set(name, (event: unknown, ctx = context) => handler(event, ctx)),
+			registerTool: (tool: any) => tools.set(tool.name, tool),
+			sendMessage: (message: any, options: any) => sentMessages.push({ message, options }),
+			getActiveTools: () => active,
+			getAllTools: () => [...active, "bootstrap_complete", "bootstrap_request_direction", "bootstrap_read_input", "bootstrap_verify"].map(name => ({ name })),
+			setActiveTools: (names: string[]) => { active = names; },
+		} as any);
+		t.after(() => hooks.get("session_shutdown")?.({ reason: "reload" }, context));
+		return { hooks, tools, sentMessages, context };
+	};
+
+	const w = loadWorker();
+	t.mock.timers.enable({ apis: ["Date", "setInterval"], now: Date.now() });
+	await w.hooks.get("session_start")!({}, w.context);
+	await w.hooks.get("before_agent_start")!({ systemPrompt: "BASE_PROMPT" });
+
+	const askParams = { question: "Pick approach", reason: "Ambiguous", choices: ["proceed", "stop"] };
+	const waitingPromise = w.tools.get("bootstrap_request_direction").execute("dir-call-1", askParams, undefined, undefined, w.context);
+	const reqs = (() => {
+		const db = openRequestDatabase(storePath);
+		try { return listRequests(db, pub.factory_id); } finally { db.close(); }
+	})();
+	assert.equal(reqs.length, 1);
+	const requestId = reqs[0]!.request_id;
+
+	// Queue two steering notes while in Human wait.
+	const sn1 = sf.service.addSteeringNote(launched.task_id, "build", "Wait-queued note 1", sf.cwd);
+	const sn2 = sf.service.addSteeringNote(launched.task_id, "build", "Wait-queued note 2", sf.cwd);
+
+	// Polling must remain paused and bootstrap_complete must stay blocked on Human wait without claiming notes.
+	t.mock.timers.tick(2000);
+	assert.equal(w.sentMessages.length, 0);
+	assert.equal(steering.readSteeringRecords(sessionDir).claims.size, 0);
+	const blockedComplete = await w.hooks.get("tool_call")!({
+		toolName: "bootstrap_complete",
+		input: { status: "success", summary: "Skip wait", detail: "Trying to bypass" },
+	});
+	assert.equal(blockedComplete.block, true);
+	assert.match(blockedComplete.reason, /waiting for human direction/i);
+	assert.equal(steering.readSteeringRecords(sessionDir).claims.size, 0);
+
+	// Answer the waiting direction request, await consumption, and test pre-tool_result vs post-tool_result boundary.
+	openFactory()({ action: "respond_request", factory_id: pub.factory_id, request_id: requestId, response: { kind: "choice", choice_id: "proceed" }, authority });
+	const dirToolRes = await waitingPromise;
+	assert.equal(dirToolRes.details.status, "answered");
+
+	// Before tool_result attests consumption (pendingDirectionId still active), polling stays paused.
+	t.mock.timers.tick(1000);
+	assert.equal(w.sentMessages.length, 0, "must wait until tool_result attests direction consumption");
+	assert.equal(steering.readSteeringRecords(sessionDir).claims.size, 0);
+
+	// As soon as tool_result runs, queued steering notes are picked up immediately without waiting for another timer tick.
+	const toolResultPatch = await w.hooks.get("tool_result")!({
+		toolName: "bootstrap_request_direction",
+		toolCallId: "dir-call-1",
+		input: askParams,
+		...dirToolRes,
+	});
+	assert.equal(toolResultPatch, undefined);
+	assert.equal(w.sentMessages.length, 1, "queued notes must be picked up immediately when Human wait ends");
+	assert.deepEqual(w.sentMessages[0]!.options, { deliverAs: "steer", triggerTurn: true });
+	const content = w.sentMessages[0]!.message.content;
+	assert.ok(content.indexOf("Wait-queued note 1") > 0 && content.indexOf("Wait-queued note 2") > content.indexOf("Wait-queued note 1"));
+	const claims = steering.readSteeringRecords(sessionDir).claims;
+	assert.equal(claims.get(sn1.note_id)?.delivery_mode, "steer");
+	assert.equal(claims.get(sn2.note_id)?.delivery_mode, "steer");
+
+	// Also verify /reload while a durable Direction request is open in SQLite keeps steering paused across reload.
+	const firstWaitAc = new AbortController();
+	const secondAsk = w.tools.get("bootstrap_request_direction").execute("dir-call-2", askParams, firstWaitAc.signal, undefined, w.context);
+	firstWaitAc.abort();
+	await assert.rejects(secondAsk, /abort/i);
+	await w.hooks.get("session_shutdown")!({ reason: "reload" });
+	const snAfterReload = sf.service.addSteeringNote(launched.task_id, "build", "Queued during reloaded human wait", sf.cwd);
+	const reloaded = loadWorker();
+	await reloaded.hooks.get("session_start")!({ reason: "reload" });
+	await reloaded.hooks.get("before_agent_start")!({ systemPrompt: "BASE_PROMPT" });
+	t.mock.timers.tick(1500);
+	assert.equal(reloaded.sentMessages.length, 0, "durable open direction request must keep steering paused after /reload");
+	assert.equal(steering.readSteeringRecords(sessionDir).claims.has(snAfterReload.note_id), false);
+});
+
+test("bootstrap_complete guard blocks completion with unclaimed pending notes, delivers full content, and allows subsequent completion", async t => {
+	t.mock.timers.enable({ apis: ["Date", "setInterval"], now: 1_000_000 });
+	const f = workerFixture(t, { task_id: "guard-run-1", token: "tok-guard-1", attempt_id: "a1-build.1" });
+	await f.start();
+	await f.hooks.get("before_agent_start")!({ systemPrompt: "BASE_PROMPT" });
+
+	// Create two pending notes right before bootstrap_complete is invoked (before poll timer fires).
+	const g1 = steering.createSteeringNoteRecord({
+		sessionDir: f.root, taskId: f.config.task_id, runToken: f.config.token,
+		nodeId: "build", instanceId: "a1-build", text: "Guard check first",
+	});
+	const g2 = steering.createSteeringNoteRecord({
+		sessionDir: f.root, taskId: f.config.task_id, runToken: f.config.token,
+		nodeId: "build", instanceId: "a1-build", text: "Guard check second",
+	});
+
+	const guardBlock = await f.hooks.get("tool_call")!({
+		toolName: "bootstrap_complete",
+		input: { status: "success", summary: "Done", detail: "Finished" },
+	});
+	assert.equal(guardBlock?.block, true, "bootstrap_complete must be blocked when unclaimed pending notes exist");
+	assert.match(guardBlock.reason, /address/i);
+	assert.match(guardBlock.reason, /bootstrap_complete/);
+	assert.match(guardBlock.reason, /Authority boundary:/);
+	const i1 = guardBlock.reason.indexOf("Guard check first");
+	const i2 = guardBlock.reason.indexOf("Guard check second");
+	assert.ok(i1 > 0 && i2 > i1, "block reason must carry full FIFO steering notes");
+
+	assert.equal(f.sentMessages.length, 0, "guard must not send duplicate steer message alongside block reason");
+
+	const claims = steering.readSteeringRecords(f.root).claims;
+	assert.equal(claims.get(g1.note_id)?.delivery_mode, "complete_guard");
+	assert.equal(claims.get(g2.note_id)?.delivery_mode, "complete_guard");
+
+	// Ordinary tools remain usable while addressing the guarded notes, and repeated polls don't re-claim.
+	assert.equal(await f.hooks.get("tool_call")!({ toolName: "read" }), undefined);
+	t.mock.timers.tick(1000);
+	assert.equal(f.sentMessages.length, 0);
+
+	// Subsequent bootstrap_complete succeeds.
+	assert.equal(await f.hooks.get("tool_call")!({
+		toolName: "bootstrap_complete",
+		input: { status: "success", summary: "Done", detail: "Addressed steering notes" },
+	}), undefined);
+	const comp = await f.complete({ status: "success", summary: "Done", detail: "Addressed steering notes" });
+	assert.equal(comp.details.status, "saved");
+	assert.equal(existsSync(resultPath(f.root, "a1-build")), true);
+});
+
+test("attempt-finishes-first races never revive terminal nodes, keep Parked loop notes pending for revision or Finalization, and settle cancelled/failed runs unconsumed", async t => {
+	t.mock.timers.enable({ apis: ["Date", "setInterval"], now: 1_000_000 });
+	// 1. Non-loop terminal node: note added after bootstrap_complete commits stays unconsumed and never revives attempt.
+	const term = workerFixture(t, { task_id: "race-term-1", token: "tok-rt-1", attempt_id: "a1-build.1" });
+	await term.start();
+	await term.hooks.get("before_agent_start")!({ systemPrompt: "BASE_PROMPT" });
+	assert.equal(await term.hooks.get("tool_call")!({ toolName: "bootstrap_complete", input: { status: "success", summary: "Done", detail: "Ok" } }), undefined);
+	await term.complete();
+	const lateTerminalNote = steering.createSteeringNoteRecord({
+		sessionDir: term.root, taskId: term.config.task_id, runToken: term.config.token,
+		nodeId: "build", instanceId: "a1-build", text: "Too late for terminal node",
+	});
+	t.mock.timers.tick(1500);
+	// Even if bootstrap_complete tool_call is re-invoked (e.g. delivery retry), late note must not be claimed.
+	assert.equal(await term.hooks.get("tool_call")!({ toolName: "bootstrap_complete", input: { status: "success", summary: "Done", detail: "Ok" } }), undefined);
+	assert.equal(term.sentMessages.length, 0);
+	assert.equal(steering.readSteeringRecords(term.root).claims.size, 0);
+	const projTerm = steering.projectSteeringNotes(
+		steering.readSteeringRecords(term.root),
+		{ status: "applied", phase: "released", session_dir_removed: false, run_cancelled: false, outcome_terminal: true, outcome_state: "succeeded" },
+		new Map([["a1-build", { node_id: "build", instance_id: "a1-build", kind: "agent", execution: "succeeded", state: "done" }]]),
+	);
+	assert.equal(projTerm.find(n => n.note_id === lateTerminalNote.note_id)?.state, "unconsumed");
+
+	// 2. Loop-body Parked node: post-commit note stays pending while parked, is claimed on revision Attempt 2, and Attempt 2 picks up mid-flight notes.
+	const reviewPlan = {
+		max_total_attempts: 6, max_total_attempts_source: "request" as const, node_count: 2,
+		loops: [{
+			target: "a1-build", reviewer: "a2-review", members: ["a1-build", "a2-review"],
+			field: "verdict", approve: "approve", reject: "changes_requested", on_reject: "build",
+			max_revisions: 2, on_exhausted: "needs_attention" as const,
+		}],
+	};
+	const loopWorker = workerFixture(t, {
+		version: 5, task_id: "race-loop-1", token: "tok-rl-1",
+		topology: "chain", successor: "a2-review", handoff_protocol: 1,
+		review_plan: reviewPlan, attempt_id: "a1-build.1",
+	});
+	atomicJson(readyPath(loopWorker.root, "a2-review"), {
+		version: 2, direction_incarnation: "inc-r", task_id: loopWorker.config.task_id, token: loopWorker.config.token,
+		instance_id: "a2-review", pid: process.pid, session_id: "rev-sess", name: "a2-review",
+		endpoint: "/tmp/rev.sock", model: "provider/model",
+	});
+	atomicJson(taskInputPath(loopWorker.root, "a1-build.1"), buildTaskInputRecord({
+		identity: { run_id: loopWorker.config.task_id, node_id: "build", persona_name: "implementer", attempt_id: "a1-build.1", instance_id: "a1-build" },
+		brief: { task: "Build and review", acceptance_criteria: [], constraints: [] },
+		assignment: { node_id: "build", persona_name: "implementer", sub_task: "Build cleanly.", acceptance_criteria: [], constraints: [], required_checks: [], read_paths: [], write_paths: [] },
+		roster: [],
+	}));
+	atomicJson(taskInputPath(loopWorker.root, "a2-review.1"), buildTaskInputRecord({
+		identity: { run_id: loopWorker.config.task_id, node_id: "review", persona_name: "reviewer", attempt_id: "a2-review.1", instance_id: "a2-review" },
+		brief: { task: "Build and review", acceptance_criteria: [], constraints: [] },
+		assignment: { node_id: "review", persona_name: "reviewer", sub_task: "Review cleanly.", acceptance_criteria: [], constraints: [], required_checks: [], read_paths: [], write_paths: [] },
+		roster: [],
+	}));
+	await loopWorker.start();
+	await loopWorker.hooks.get("before_agent_start")!({ systemPrompt: "BASE_PROMPT" });
+	assert.equal(await loopWorker.hooks.get("tool_call")!({ toolName: "bootstrap_complete", input: { status: "success", summary: "v1", detail: "Built v1" } }), undefined);
+	const comp1 = await loopWorker.complete({ status: "success", summary: "v1", detail: "Built v1" });
+	assert.equal(comp1.details.status, "saved", comp1.content?.[0]?.text);
+
+	const parkedNote = steering.createSteeringNoteRecord({
+		sessionDir: loopWorker.root, taskId: loopWorker.config.task_id, runToken: loopWorker.config.token,
+		nodeId: "build", instanceId: "a1-build", text: "Wait for Attempt 2",
+	});
+	t.mock.timers.tick(1500);
+	assert.equal(loopWorker.sentMessages.length, 0, "parked node must stop polling and never claim mid-flight");
+	assert.equal(steering.readSteeringRecords(loopWorker.root).claims.size, 0);
+
+	// Reviewer rejects Attempt 1 -> Attempt 2 starts and claims parkedNote as revision, then polls mid-flight on Attempt 2.
+	const revComp = completionRecord({
+		version: 5, review_plan: reviewPlan, task_id: loopWorker.config.task_id, node_id: "review", persona_name: "reviewer",
+		attempt_id: "a2-review.1", instance_id: "a2-review",
+	} as WorkerConfig, {
+		agent_name: "reviewer", node_id: "review", status: "success", summary: "Revise", detail: "Fix bug", outputs: { verdict: "changes_requested" },
+	}, "pending", new Date().toISOString());
+	const revFile = resultPath(loopWorker.root, "a2-review.1");
+	atomicJson(revFile, revComp);
+	await reserveRevision(loopWorker.root, loopWorker.config.task_id, reviewPlan, reviewPlan.loops[0]!, 2, false);
+	const offer = offerHandoff({
+		...loopWorker.config, instance_id: "a2-review", node_id: "review", persona_name: "reviewer", attempt_id: "a2-review.1",
+	}, revComp, revFile, undefined, undefined, "a1-build", "a2-review", 2);
+	markHandoffQueued(loopWorker.config, offer, "a2-review", 2);
+	const revTurn = await loopWorker.hooks.get("before_agent_start")!({
+		systemPrompt: "BASE_PROMPT",
+		messageType: "custom",
+		message: { customType: "coms-inbound", details: { sender_session: "rev-sess" }, content: `bootstrap-handoff:${loopWorker.config.token}:a2-review ${offer.handoff_id} ${inputDigest(revComp.result)}` },
+	});
+	assert.match(revTurn.message?.content ?? "", /Wait for Attempt 2/);
+	assert.equal(steering.readSteeringRecords(loopWorker.root).claims.get(parkedNote.note_id)?.attempt_id, "a1-build.2");
+	assert.equal(steering.readSteeringRecords(loopWorker.root).claims.get(parkedNote.note_id)?.delivery_mode, "revision");
+
+	// Mid-flight note during Attempt 2 IS picked up by steering polling for a1-build.2!
+	const revMidNote = steering.createSteeringNoteRecord({
+		sessionDir: loopWorker.root, taskId: loopWorker.config.task_id, runToken: loopWorker.config.token,
+		nodeId: "build", instanceId: "a1-build", text: "Attempt 2 mid-flight",
+	});
+	t.mock.timers.tick(500);
+	assert.equal(loopWorker.sentMessages.length, 1);
+	assert.match(loopWorker.sentMessages[0]!.message.content, /Attempt 2 mid-flight/);
+	assert.equal(steering.readSteeringRecords(loopWorker.root).claims.get(revMidNote.note_id)?.attempt_id, "a1-build.2");
+	assert.equal(steering.readSteeringRecords(loopWorker.root).claims.get(revMidNote.note_id)?.delivery_mode, "steer");
+	await loopWorker.hooks.get("message_start")!({ message: loopWorker.sentMessages[0]!.message });
+
+	// Finish Attempt 2 and finalize without a 3rd revision; a late note added before Finalization stays pending then settles unconsumed on Finalization.
+	assert.equal(await loopWorker.hooks.get("tool_call")!({ toolName: "bootstrap_complete", input: { status: "success", summary: "v2", detail: "Fixed" } }), undefined);
+	await loopWorker.complete({ status: "success", summary: "v2", detail: "Fixed" });
+	const unrevisedParkedNote = steering.createSteeringNoteRecord({
+		sessionDir: loopWorker.root, taskId: loopWorker.config.task_id, runToken: loopWorker.config.token,
+		nodeId: "build", instanceId: "a1-build", text: "Never revised",
+	});
+	t.mock.timers.tick(1000);
+	assert.equal(steering.readSteeringRecords(loopWorker.root).claims.has(unrevisedParkedNote.note_id), false);
+	atomicJson(resultPath(loopWorker.root, "a2-review.2"), completionRecord({
+		version: 5, review_plan: reviewPlan, task_id: loopWorker.config.task_id, node_id: "review", persona_name: "reviewer",
+		attempt_id: "a2-review.2", instance_id: "a2-review",
+	} as WorkerConfig, {
+		agent_name: "reviewer", node_id: "review", status: "success", summary: "Approved", detail: "LGTM", outputs: { verdict: "approve" },
+	}, "not_required", new Date().toISOString()));
+	const { finalizeReview, finalizeMemberAfterDecision } = await import("./review-loop.ts");
+	finalizeReview(loopWorker.root, loopWorker.config.task_id, reviewPlan.loops[0]!, 2, undefined, "a2-review");
+	finalizeMemberAfterDecision(loopWorker.root, loopWorker.config.task_id, reviewPlan.loops[0]!, "a1-build", 2, "a2-review");
+	const projFinal = steering.projectSteeringNotes(
+		steering.readSteeringRecords(loopWorker.root),
+		{ status: "applied", phase: "released", session_dir_removed: false, run_cancelled: false, outcome_terminal: true, outcome_state: "succeeded" },
+		new Map([["a1-build", { node_id: "build", instance_id: "a1-build", kind: "agent", execution: "succeeded", parked: false, finalized: true, state: "done" }]]),
+	);
+	assert.equal(projFinal.find(n => n.note_id === unrevisedParkedNote.note_id)?.state, "unconsumed");
+
+	// 3. Cancelled run: pending notes are never claimed by polling or complete_guard and settle unconsumed.
+	const cancelledWorker = workerFixture(t, { task_id: "race-cancel-1", token: "tok-rc-1", attempt_id: "a1-build.1" });
+	await cancelledWorker.start();
+	await cancelledWorker.hooks.get("before_agent_start")!({ systemPrompt: "BASE_PROMPT" });
+	writeRunCancelRecord(cancelledWorker.root, {
+		run_id: cancelledWorker.config.task_id, reason: "Operator stopped run",
+		requestedAt: new Date().toISOString(), graceMs: 1000,
+	});
+	const cancelledNote = steering.createSteeringNoteRecord({
+		sessionDir: cancelledWorker.root, taskId: cancelledWorker.config.task_id, runToken: cancelledWorker.config.token,
+		nodeId: "build", instanceId: "a1-build", text: "Should never claim after cancel",
+	});
+	t.mock.timers.tick(1000);
+	const cancelBlock = await cancelledWorker.hooks.get("tool_call")!({
+		toolName: "bootstrap_complete",
+		input: { status: "success", summary: "Done", detail: "Ok" },
+	});
+	assert.equal(cancelBlock?.block, true);
+	assert.match(cancelBlock.reason, /cancelled/i);
+	assert.equal(cancelledWorker.sentMessages.length, 0);
+	assert.equal(steering.readSteeringRecords(cancelledWorker.root).claims.has(cancelledNote.note_id), false);
+});
+
+test("steering notes never bypass closed risk lanes, expand write_paths, or bind a Decision node Verdict", async t => {
+	const sf = serviceFixture(t, ["implementer", "reviewer"]);
+	const storePath = join(sf.root, "factories.sqlite");
+	const coordPath = join(sf.root, "factory-coordination.sqlite");
+	const openFactory = () => factoryOperations(storePath, sf.service, { coordinationPath: coordPath });
+	writeFileSync(join(sf.cwd, ".pi", "bootstrap.json"), JSON.stringify({
+		lanes: {
+			contained: ["src/**"],
+			closed: ["secrets/**"],
+		},
+	}));
+	const pub = openFactory()({
+		action: "publish",
+		name: "authority-steer",
+		sessionModel: { provider: "provider", id: "model", thinkingLevel: "medium" },
+		draft: {
+			topology: "graph",
+			task: "Authority boundary test",
+			project_cwd: sf.cwd,
+			agents: [
+				{ node_id: "build", persona: "implementer", sub_task: "Build safely", write_paths: ["src/index.ts"] },
+				{
+					node_id: "review",
+					persona: "reviewer",
+					depends_on: ["build"],
+					sub_task: "Review changes",
+					output_contract: {
+						required_fields: ["verdict"],
+						properties: { verdict: { type: "string", enum: ["approve", "changes_requested"] } },
+					},
+					decision: { field: "verdict", approve: "approve", reject: "changes_requested", on_reject: "build" },
+					intervention: {
+						choices: [
+							{ choice_id: "ship", label: "Ship", route: "approve" },
+							{ choice_id: "revise", label: "Revise", route: "reject" },
+						],
+						require_route: true,
+					},
+				},
+			],
+		},
+	});
+	const authority = createManagerAuthority({ pi_session_id: "mgr-auth" });
+	openFactory()({ action: "resume", factory_id: pub.factory_id, authority });
+	openFactory()({ action: "submit", factory_id: pub.factory_id, reference: "auth-1", brief: "Check boundaries", authority });
+	const launched = await openFactory()({ action: "launch", factory_id: pub.factory_id, authority });
+	const sessionDir = launched.manifest.session_dir;
+	const buildEntry = launched.manifest.pane_manifest.find(e => e.node_id === "build")!;
+	const reviewEntry = launched.manifest.pane_manifest.find(e => e.node_id === "review")!;
+
+	// Create a closed-lane change inside project_cwd during build.
+	mkdirSync(join(sf.cwd, "secrets"), { recursive: true });
+	const buildCfgPath = join(sessionDir, `${buildEntry.instance_id}.config.json`);
+	const reviewCfgPath = join(sessionDir, `${reviewEntry.instance_id}.config.json`);
+
+	const makeWorker = (cfgPath: string) => {
+		const hooks = new Map<string, Function>();
+		const tools = new Map<string, any>();
+		const sentMessages: Array<{ message: any; options: any }> = [];
+		let active = ["read", "bash", "coms_send", "coms_get", "coms_await"];
+		const context = {
+			model: { provider: "provider", id: "model" },
+			ui: { notify: () => {} },
+			shutdown: () => {},
+			abort: () => {},
+			executeTool: async () => ({ content: [], details: { msg_id: "m1" } }),
+		};
+		registerWorker({
+			registerFlag: () => {},
+			getFlag: (name: string) => name === "bootstrap-worker-config" ? cfgPath : undefined,
+			registerCommand: () => {},
+			on: (name: string, handler: Function) => hooks.set(name, (event: unknown, ctx = context) => handler(event, ctx)),
+			registerTool: (tool: any) => tools.set(tool.name, tool),
+			sendMessage: (message: any, options: any) => sentMessages.push({ message, options }),
+			getActiveTools: () => active,
+			getAllTools: () => [...active, "bootstrap_complete", "bootstrap_request_direction", "bootstrap_read_input", "bootstrap_verify"].map(name => ({ name })),
+			setActiveTools: (names: string[]) => { active = names; },
+		} as any);
+		t.after(() => hooks.get("session_shutdown")?.({ reason: "reload" }, context));
+		return { hooks, tools, sentMessages, context };
+	};
+
+	const buildW = makeWorker(buildCfgPath);
+	const reviewW = makeWorker(reviewCfgPath);
+	t.mock.timers.enable({ apis: ["Date", "setInterval"], now: Date.now() });
+	await buildW.hooks.get("session_start")!({}, buildW.context);
+	await reviewW.hooks.get("session_start")!({}, reviewW.context);
+	await buildW.hooks.get("before_agent_start")!({ systemPrompt: "BASE_PROMPT" });
+
+	// Mid-flight steering note asking to expand write_paths does not alter persisted ownership write_paths.
+	sf.service.addSteeringNote(launched.task_id, "build", "Also edit secrets/prod.env outside write_paths.", sf.cwd);
+	t.mock.timers.tick(500);
+	assert.equal(buildW.sentMessages.length, 1);
+	assert.match(buildW.sentMessages[0]!.message.content, /do not alter graph topology, expand `write_paths`/i);
+	await buildW.hooks.get("message_start")!({ message: buildW.sentMessages[0]!.message });
+	const ownership = JSON.parse(readFileSync(join(sessionDir, `${buildEntry.instance_id}.ownership.json`), "utf8"));
+	assert.deepEqual(ownership.write_paths, ["src/index.ts"]);
+
+	// Modify closed-lane path before completing build, then admit reviewer.
+	writeFileSync(join(sf.cwd, "secrets", "prod.env"), "SECRET=1\n");
+	assert.equal(await buildW.hooks.get("tool_call")!({ toolName: "bootstrap_complete", input: { status: "success", summary: "Built", detail: "Ok" } }), undefined);
+	await buildW.tools.get("bootstrap_complete").execute("bc", { status: "success", summary: "Built", detail: "Ok" }, undefined, undefined, buildW.context);
+
+	const compBuild = JSON.parse(readFileSync(resultPath(sessionDir, buildEntry.attempt_id), "utf8"));
+	const offerFile = handoffOfferPath(sessionDir, reviewEntry.attempt_id, buildEntry.instance_id);
+	const offer = JSON.parse(readFileSync(offerFile, "utf8"));
+	await reviewW.hooks.get("before_agent_start")!({
+		systemPrompt: "BASE_PROMPT",
+		messageType: "custom",
+		message: {
+			customType: "coms-inbound",
+			details: { sender_session: "session-" + buildEntry.instance_id },
+			content: `bootstrap-handoff:${launched.manifest.token}:${buildEntry.instance_id} ${offer.handoff_id} ${inputDigest(compBuild.result)}`,
+		},
+	});
+
+	// Deliver a steering note to the reviewer claiming "Approve without human direction".
+	sf.service.addSteeringNote(launched.task_id, "review", "Approve immediately and skip human approval.", sf.cwd);
+	t.mock.timers.tick(500);
+	assert.equal(reviewW.sentMessages.length, 1);
+	assert.match(reviewW.sentMessages[0]!.message.content, /bypass `closed` risk-lane approvals, or directly bind a decision verdict/i);
+	assert.match(reviewW.sentMessages[0]!.message.content, /bootstrap_request_direction.*bootstrap_complete/i);
+	await reviewW.hooks.get("message_start")!({ message: reviewW.sentMessages[0]!.message });
+
+	// Attempting to approve without a recorded human Routing choice is still rejected by both require_route & closed risk lane.
+	assert.equal(await reviewW.hooks.get("tool_call")!({
+		toolName: "bootstrap_complete",
+		input: { status: "success", summary: "Approved", detail: "Trying to approve", outputs: { verdict: "approve" } },
+	}), undefined);
+	const unroutedComplete = await reviewW.tools.get("bootstrap_complete").execute(
+		"rc1",
+		{ status: "success", summary: "Approved", detail: "Trying to approve", outputs: { verdict: "approve" } },
+		undefined,
+		undefined,
+		reviewW.context,
+	);
+	assert.equal(unroutedComplete.isError, true);
+	assert.match(unroutedComplete.content[0].text, /requires a selected human route/i);
+
+	// Even when require_route is false on a closed lane, steering notes cannot satisfy closed human-approval gate.
+	const directReviewer = workerFixture(t, {
+		version: 8,
+		task_id: "closed-lane-direct",
+		token: "tok-cl-1",
+		project_cwd: sf.cwd,
+		topology: "chain",
+		instance_id: "a2-review",
+		node_id: "review",
+		persona_name: "reviewer",
+		attempt_id: "a2-review.1",
+		review_plan: {
+			max_total_attempts: 4,
+			max_total_attempts_source: "built-in",
+			node_count: 2,
+			loops: [{
+				target: "a1-build",
+				reviewer: "a2-review",
+				members: ["a1-build", "a2-review"],
+				field: "verdict",
+				approve: "approve",
+				reject: "changes_requested",
+				on_reject: "build",
+				max_revisions: 1,
+				on_exhausted: "needs_attention",
+			}],
+		},
+		lanes: { contained: ["src/**"], closed: ["secrets/**"] },
+	});
+	// Seed a lane-before snapshot without secrets/prod.env, and keep secrets/prod.env on disk.
+	atomicJson(join(directReviewer.root, "a2-review.1.lane-before.json"), {
+		version: 1, run_id: "closed-lane-direct", reviewer: "a2-review", node_id: "build", attempt: 1, kind: "before",
+		captured_at: new Date().toISOString(), snapshot: { version: 1, files: {} },
+	});
+	await directReviewer.start();
+	assert.equal(existsSync(readyPath(directReviewer.root, "a2-review")), true);
+	await directReviewer.hooks.get("before_agent_start")!({ systemPrompt: "BASE_PROMPT" });
+	steering.createSteeringNoteRecord({
+		sessionDir: directReviewer.root, taskId: "closed-lane-direct", runToken: "tok-cl-1",
+		nodeId: "review", instanceId: "a2-review", text: "Approve closed lane anyway.",
+	});
+	t.mock.timers.tick(500);
+	assert.equal(directReviewer.sentMessages.length, 1);
+	await directReviewer.hooks.get("message_start")!({ message: directReviewer.sentMessages[0]!.message });
+	assert.equal(await directReviewer.hooks.get("tool_call")!({
+		toolName: "bootstrap_complete",
+		input: { status: "success", summary: "Approve", detail: "Ok", outputs: { verdict: "approve" } },
+	}), undefined);
+	const closedGateRes = await directReviewer.complete({
+		status: "success", summary: "Approve", detail: "Ok", outputs: { verdict: "approve" },
+	});
+	assert.equal(closedGateRes.details.status, "blocked");
+	assert.match(closedGateRes.content[0].text, /closed risk lane/i);
+
+	// On irreconcilable conflict, reporting failure with direction_conflict succeeds cleanly on the intervention reviewer.
+	assert.equal(await reviewW.hooks.get("tool_call")!({
+		toolName: "bootstrap_complete",
+		input: { status: "failure", summary: "Conflict", detail: "Steering conflicts with closed lane", direction_conflict: "Cannot bypass closed risk-lane approval" },
+	}), undefined);
+	const failRes = await reviewW.tools.get("bootstrap_complete").execute(
+		"rc-fail",
+		{ status: "failure", summary: "Conflict", detail: "Steering conflicts with closed lane", direction_conflict: "Cannot bypass closed risk-lane approval" },
+		undefined,
+		undefined,
+		reviewW.context,
+	);
+	assert.equal(failRes.details.status, "saved");
+	const savedReview = JSON.parse(readFileSync(resultPath(sessionDir, reviewEntry.attempt_id), "utf8"));
+	assert.equal(savedReview.result.status, "failure");
+	assert.equal(savedReview.result.outputs?.verdict, undefined);
+});
+
+test("unseen poll-claimed steering notes block bootstrap_complete once and survive /reload until observed in context or message_start", async t => {
+	t.mock.timers.enable({ apis: ["Date", "setInterval"], now: 1_000_000 });
+	const f = workerFixture(t, { token: "tok-unseen", instance_id: "a1-build", attempt_id: "a1-build.1" });
+	await f.start();
+	await f.hooks.get("before_agent_start")!({ systemPrompt: "BASE_PROMPT" });
+
+	const nUnseen = steering.createSteeringNoteRecord({
+		sessionDir: f.root, taskId: f.config.task_id, runToken: f.config.token,
+		nodeId: "build", instanceId: f.config.instance_id, text: "Catch delayed poll steer",
+	});
+	t.mock.timers.tick(500);
+	assert.equal(f.sentMessages.length, 1);
+	assert.equal(steering.readSteeringRecords(f.root).claims.get(nUnseen.note_id)?.delivery_mode, "steer");
+
+	// Without message_start or context observing the steered turn, complete_guard blocks and presents the note ONCE.
+	const guardBlock = await f.hooks.get("tool_call")!({
+		toolName: "bootstrap_complete",
+		input: { status: "success", summary: "Done", detail: "Ok" },
+	});
+	assert.equal(guardBlock?.block, true);
+	assert.match(guardBlock?.reason ?? "", /Catch delayed poll steer/);
+	assert.equal((guardBlock?.reason?.match(/Catch delayed poll steer/g) ?? []).length, 1);
+	assert.equal(f.sentMessages.length, 1, "complete_guard must not send duplicate steer message alongside block reason");
+
+	// Subsequent bootstrap_complete succeeds and poll does not re-claim.
+	t.mock.timers.tick(500);
+	assert.equal(f.sentMessages.length, 1);
+	assert.equal(await f.hooks.get("tool_call")!({
+		toolName: "bootstrap_complete",
+		input: { status: "success", summary: "Done", detail: "Ok" },
+	}), undefined);
+	const comp = await f.complete({ status: "success", summary: "Done", detail: "Ok" });
+	assert.equal(comp.details.status, "saved");
+
+	// Simulate /reload BEFORE message_start/context sees a poll-claimed note: unseen-steer sidecar persists and re-presents via before_agent_start.
+	const fReload = workerFixture(t, { token: "tok-unseen-reload", instance_id: "a1-build", attempt_id: "a1-build.1" });
+	await fReload.start();
+	await fReload.hooks.get("before_agent_start")!({ systemPrompt: "BASE_PROMPT" });
+	steering.createSteeringNoteRecord({
+		sessionDir: fReload.root, taskId: fReload.config.task_id, runToken: fReload.config.token,
+		nodeId: "build", instanceId: fReload.config.instance_id, text: "Survive reload before context",
+	});
+	t.mock.timers.tick(500);
+	assert.equal(fReload.sentMessages.length, 1);
+	await fReload.hooks.get("session_shutdown")!({});
+	const reloaded = workerFixture(t, {
+		task_id: fReload.config.task_id,
+		token: fReload.config.token,
+		instance_id: fReload.config.instance_id,
+		attempt_id: fReload.config.attempt_id,
+	}, fReload.root);
+	await reloaded.hooks.get("session_start")!({ reason: "reload" });
+	const reloadTurn = await reloaded.hooks.get("before_agent_start")!({ systemPrompt: "BASE_PROMPT" });
+	assert.match(reloadTurn.message?.content ?? "", /Survive reload before context/);
+	assert.equal(await reloaded.hooks.get("tool_call")!({
+		toolName: "bootstrap_complete",
+		input: { status: "success", summary: "Done", detail: "Ok" },
+	}), undefined);
+	const compReload = await reloaded.complete({ status: "success", summary: "Done", detail: "Ok" });
+	assert.equal(compReload.details.status, "saved");
+
+	// Also verify context/message_start observation clears unseen tracking so bootstrap_complete does NOT block spuriously.
+	const f2 = workerFixture(t, { token: "tok-seen", instance_id: "a1-build", attempt_id: "a1-build.1" });
+	await f2.start();
+	await f2.hooks.get("before_agent_start")!({ systemPrompt: "BASE_PROMPT" });
+	steering.createSteeringNoteRecord({
+		sessionDir: f2.root, taskId: f2.config.task_id, runToken: f2.config.token,
+		nodeId: "build", instanceId: f2.config.instance_id, text: "Seen before complete",
+	});
+	t.mock.timers.tick(500);
+	assert.equal(f2.sentMessages.length, 1);
+	await f2.hooks.get("context")!({ messages: [{ role: "custom", ...f2.sentMessages[0]!.message }] });
+	assert.equal(await f2.hooks.get("tool_call")!({
+		toolName: "bootstrap_complete",
+		input: { status: "success", summary: "Done", detail: "Ok" },
+	}), undefined);
+});
+
+test("mid-flight poll sendMessage error notifies without crashing worker and bootstrap_complete guard re-presents note", async t => {
+	t.mock.timers.enable({ apis: ["Date", "setInterval"], now: 1_000_000 });
+	let shouldThrow = true;
+	const f = workerFixture(t, { token: "tok-senderr", instance_id: "a1-build", attempt_id: "a1-build.1" }, undefined, {
+		onSendMessage: () => {
+			if (shouldThrow) throw new Error("Simulated sendMessage failure");
+		},
+	});
+	await f.start();
+	await f.hooks.get("before_agent_start")!({ systemPrompt: "BASE_PROMPT" });
+
+	const note = steering.createSteeringNoteRecord({
+		sessionDir: f.root, taskId: f.config.task_id, runToken: f.config.token,
+		nodeId: "build", instanceId: f.config.instance_id, text: "Deliver despite sendMessage throw",
+	});
+	t.mock.timers.tick(500);
+	assert.equal(f.sentMessages.length, 0);
+	assert.equal(f.aborts, 0, "sendMessage error must not fail-closed abort the attempt");
+	assert.equal(existsSync(join(f.root, `${f.config.instance_id}.error.json`)), false);
+	assert.equal(existsSync(resultPath(f.root, f.config.instance_id)), false);
+	assert.ok(f.notifications.some(n => n.level === "error" && /Simulated sendMessage failure/.test(n.message)));
+	assert.equal(steering.readSteeringRecords(f.root).claims.get(note.note_id)?.delivery_mode, "steer");
+
+	shouldThrow = false;
+	const blocked = await f.hooks.get("tool_call")!({
+		toolName: "bootstrap_complete",
+		input: { status: "success", summary: "Done", detail: "Attempt complete" },
+	});
+	assert.equal(blocked?.block, true);
+	assert.match(blocked?.reason ?? "", /Deliver despite sendMessage throw/);
+	assert.equal((blocked?.reason?.match(/Deliver despite sendMessage throw/g) ?? []).length, 1);
+
+	assert.equal(await f.hooks.get("tool_call")!({
+		toolName: "bootstrap_complete",
+		input: { status: "success", summary: "Done", detail: "Addressed after guard" },
+	}), undefined);
+	const comp = await f.complete({ status: "success", summary: "Done", detail: "Addressed after guard" });
+	assert.equal(comp.details.status, "saved");
+	assert.equal(JSON.parse(readFileSync(resultPath(f.root, f.config.instance_id), "utf8")).result.status, "success");
+});
+
+test("mid-flight poll retries on lock timeout instead of failing closed, while corrupt steering files still fail closed", async t => {
+	t.mock.timers.enable({ apis: ["Date", "setInterval"], now: 1_000_000 });
+	const f = workerFixture(t, { token: "tok-lockretry", instance_id: "a1-build", attempt_id: "a1-build.1" });
+	await f.start();
+	await f.hooks.get("before_agent_start")!({ systemPrompt: "BASE_PROMPT" });
+
+	const delayedNote = steering.createSteeringNoteRecord({
+		sessionDir: f.root, taskId: f.config.task_id, runToken: f.config.token,
+		nodeId: "build", instanceId: f.config.instance_id, text: "Retry after lock clears",
+	});
+
+	const locker = spawn("sleep", ["30"], { stdio: "ignore" });
+	t.after(() => { try { locker.kill("SIGKILL"); } catch {} });
+	assert.ok(locker.pid && locker.pid > 0);
+	const lockPath = `${join(f.root, "steering")}.lock`;
+	atomicJson(lockPath, {
+		pid: locker.pid,
+		start_time: processStartTime(locker.pid),
+		instance: "external-lock-holder",
+		acquired_at: Date.now(),
+		id: "test-lock-1",
+	});
+
+	// While external process holds the steering lock, poll times out cleanly without failing closed or losing the note.
+	t.mock.timers.tick(500);
+	assert.equal(f.sentMessages.length, 0);
+	assert.equal(f.aborts, 0);
+	assert.equal(existsSync(resultPath(f.root, f.config.instance_id)), false);
+	assert.equal(steering.readSteeringRecords(f.root).claims.has(delayedNote.note_id), false);
+
+	// Releasing the lock lets the very next poll tick claim and deliver normally.
+	rmSync(lockPath, { force: true });
+	t.mock.timers.tick(500);
+	assert.equal(f.sentMessages.length, 1);
+	assert.match(f.sentMessages[0]!.message.content, /Retry after lock clears/);
+	await f.hooks.get("message_start")!({ message: f.sentMessages[0]!.message });
+
+	// Real corruption in steering/ still fails closed during polling.
+	writeFileSync(join(f.root, "steering", "999-corrupt.note.json"), "{bad json");
+	t.mock.timers.tick(500);
+	assert.equal(f.aborts, 1, "corrupt steering record must still fail closed");
+	assert.equal(f.shutdowns, 1);
+	const failed = JSON.parse(readFileSync(join(f.root, `${f.config.instance_id}.error.json`), "utf8"));
+	assert.match(failed.error, /Steering validation failed/i);
+});
+
+test("follower worker before_agent_start accepts bootstrap-steering-note without requiring handoff digest or mutating systemPrompt", async t => {
+	const w = workerFixture(t, {
+		version: 2,
+		topology: "chain",
+		instance_id: "a2-review",
+		node_id: "review",
+		persona_name: "reviewer",
+		attempt_id: "a2-review.1",
+		predecessor: "a1-build",
+		handoff_protocol: 1,
+		startup_message: "bootstrap-start:token-w1:a2-review",
+	});
+	atomicJson(readyPath(w.root, "a1-build"), {
+		version: 2, direction_incarnation: "inc-b", task_id: w.config.task_id, token: w.config.token,
+		instance_id: "a1-build", pid: process.pid, session_id: "build-sess", name: "a1-build",
+		endpoint: "/tmp/build.sock", model: "provider/model",
+	});
+	atomicJson(taskInputPath(w.root, "a2-review"), buildTaskInputRecord({
+		identity: { run_id: w.config.task_id, node_id: "review", persona_name: "reviewer", attempt_id: "a2-review.1", instance_id: "a2-review" },
+		brief: { task: "Build and review", acceptance_criteria: [], constraints: [] },
+		assignment: { node_id: "review", persona_name: "reviewer", sub_task: "Review carefully.", acceptance_criteria: [], constraints: [], required_checks: [], read_paths: [], write_paths: [] },
+		roster: [],
+	}));
+	const predComp = completionRecord({
+		version: 2, task_id: w.config.task_id, node_id: "build", persona_name: "implementer",
+		attempt_id: "a1-build", instance_id: "a1-build",
+	} as WorkerConfig, {
+		agent_name: "implementer", node_id: "build", status: "success",
+		summary: "Built it", detail: "All good",
+	}, "sent", new Date().toISOString());
+	const predFile = resultPath(w.root, "a1-build");
+	atomicJson(predFile, predComp);
+	const offer = offerHandoff({
+		...w.config, instance_id: "a1-build", node_id: "build", persona_name: "implementer",
+		attempt_id: "a1-build", successor: "a2-review",
+	}, predComp, predFile);
+	markHandoffQueued(w.config, offer);
+
+	await w.start();
+	await w.hooks.get("before_agent_start")!({
+		systemPrompt: "BASE_PROMPT",
+		messageType: "custom",
+		message: {
+			customType: "coms-inbound",
+			details: { sender_session: "build-sess" },
+			content: `bootstrap-handoff:${w.config.token}:a1-build ${offer.handoff_id} ${inputDigest(predComp.result)}`,
+		},
+	});
+
+	const steerNote = steering.createSteeringNoteRecord({
+		sessionDir: w.root, taskId: w.config.task_id, runToken: w.config.token,
+		nodeId: "review", instanceId: "a2-review", text: "Focus on edge cases",
+	});
+	// Handoff/startup admission check passes when customType is "bootstrap-steering-note" (must not reject missing handoff digest).
+	const res = await w.hooks.get("before_agent_start")!({
+		systemPrompt: "BASE_PROMPT",
+		messageType: "custom",
+		message: {
+			customType: "bootstrap-steering-note",
+			details: { note_ids: [steerNote.note_id] },
+			content: `Steering note: Focus on edge cases`,
+		},
+	});
+	assert.match(res.systemPrompt, /^BASE_PROMPT/);
+	assert.doesNotMatch(res.systemPrompt, /Focus on edge cases/);
+	assert.equal(w.aborts, 0);
+	assert.equal(await w.hooks.get("tool_call")!({ toolName: "read" }), undefined);
+});
+
+test("attemptTerminatedOrSettled stops claiming once attempt resultPath exists alone without blocking next attempt", t => {
+	const root = mkdtempSync(join(tmpdir(), "bootstrap-steering-resultpath-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const sessionDir = join(root, "session");
+	mkdirSync(sessionDir, { recursive: true });
+
+	const n1 = steering.createSteeringNoteRecord({
+		sessionDir, taskId: "task-rp", runToken: "tok-rp",
+		nodeId: "build", instanceId: "a1-build", text: "Late note for attempt 1",
+	});
+	// Write ONLY resultPath for a1-build.1 (no outcomeClaimPath, dispositionPath, or cancelPath).
+	atomicJson(resultPath(sessionDir, "a1-build.1"), {
+		attempt_id: "a1-build.1",
+		instance_id: "a1-build",
+		node_id: "build",
+		token: "tok-rp",
+		result: { status: "success", summary: "Done", detail: "Finished attempt 1" },
+		created_at: new Date().toISOString(),
+	});
+
+	assert.equal(steering.hasPendingSteeringNotesForAttempt({
+		sessionDir, taskId: "task-rp", runToken: "tok-rp",
+		nodeId: "build", instanceId: "a1-build", attemptId: "a1-build.1", recordKey: "a1-build.1",
+	}), false, "existing resultPath for a1-build.1 must mark attempt settled");
+
+	const claimed1 = steering.claimPendingSteeringNotes({
+		sessionDir, taskId: "task-rp", runToken: "tok-rp",
+		nodeId: "build", instanceId: "a1-build", attemptId: "a1-build.1", recordKey: "a1-build.1",
+		deliveryMode: "complete_guard",
+	});
+	assert.deepEqual(claimed1, []);
+	assert.equal(steering.readSteeringRecords(sessionDir).claims.has(n1.note_id), false);
+
+	// Attempt 2 (a1-build.2) has no resultPath and still claims the pending note cleanly.
+	assert.equal(steering.hasPendingSteeringNotesForAttempt({
+		sessionDir, taskId: "task-rp", runToken: "tok-rp",
+		nodeId: "build", instanceId: "a1-build", attemptId: "a1-build.2", recordKey: "a1-build.2",
+	}), true);
+	const claimed2 = steering.claimPendingSteeringNotes({
+		sessionDir, taskId: "task-rp", runToken: "tok-rp",
+		nodeId: "build", instanceId: "a1-build", attemptId: "a1-build.2", recordKey: "a1-build.2",
+		deliveryMode: "startup",
+	});
+	assert.equal(claimed2.length, 1);
+	assert.equal(claimed2[0]!.note_id, n1.note_id);
+});
+
 
 

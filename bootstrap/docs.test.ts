@@ -748,3 +748,18 @@ test("model-facing tool descriptions and factory docs are Host-backend-neutral a
 		assert.match(doc, /\bherdr\b/i, `${label} must document herdr backend support`);
 	}
 });
+
+test("steering docs in README.md and HOST.md document active mid-flight delivery without stale queued-only claims", () => {
+	for (const [label, doc] of [
+		["bootstrap/README.md", readme],
+		["bootstrap/HOST.md", host],
+	] as const) {
+		assert.doesNotMatch(doc, /mid-flight delivery[^\n.]*not yet (?:active|implemented)/i, `${label} still has stale mid-flight unavailability claim`);
+		assert.doesNotMatch(doc, /queued in the durable store only/i, `${label} still claims running notes are queued-only`);
+		assert.match(doc, /\/bootsteer/, `${label} must document /bootsteer`);
+		assert.match(doc, /bootstrap_complete/, `${label} must document bootstrap_complete steering guard`);
+		assert.match(doc, /Human wait/i, `${label} must document Human wait steering behavior`);
+		assert.match(doc, /\bsteer\b/i, `${label} must document mid-flight steer delivery`);
+		assert.match(doc, /unseen|message_start|context/i, `${label} must document unseen poll-claim guard/delivery tracking`);
+	}
+});
