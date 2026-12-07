@@ -385,6 +385,27 @@ test("steering store persists atomic FIFO notes, exclusive claims, and fails clo
 	assert.throws(() => steering.readSteeringRecords(symSession), /symlink/i);
 });
 
+test("steering reader stops at its configured directory-entry cap", t => {
+	const root = mkdtempSync(join(tmpdir(), "bootstrap-steering-cap-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const sessionDir = join(root, "session");
+	mkdirSync(sessionDir, { recursive: true });
+	for (let i = 0; i < 3; i++) {
+		steering.createSteeringNoteRecord({
+			sessionDir,
+			taskId: "run-cap",
+			runToken: "tok-cap",
+			nodeId: "build",
+			instanceId: "a1-build",
+			text: `Note ${i + 1}`,
+		});
+	}
+	assert.throws(
+		() => steering.readSteeringRecords(sessionDir, { task_id: "run-cap", run_token: "tok-cap" }, { maxEntries: 2 }),
+		/entry cap|maximum.*entr/i,
+	);
+});
+
 test("pure projection derives pending, consumed, cancelled, and unconsumed without mutating historical records", () => {
 	const baseNotes = [
 		{

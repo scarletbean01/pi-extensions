@@ -1457,3 +1457,5 @@ export function resolveRunObservations(
 
 	return { roster, runBlockedPaths, observations, contexts, depEdges, bound_version, manifest, definition };
 }
+
+export type ResolvedRunObservations = ReturnType<typeof resolveRunObservations>;

@@ -229,6 +229,49 @@ function absenceNode(value) {
   return wrap;
 }
 
+function renderSteeringNotesSection(steering, nodeId) {
+  const section = el("section", undefined, { class: "section steering-notes" });
+  const runIdentity = [];
+  if (typeof steering?.task_id === "string" && steering.task_id) runIdentity.push(`Run ${steering.task_id}`);
+  if (typeof steering?.attempt_id === "string" && steering.attempt_id) runIdentity.push(`Attempt ${steering.attempt_id}`);
+  section.append(el("h4", `Steering notes${runIdentity.length ? ` — ${runIdentity.join(" · ")}` : ""}`));
+  if (!steering || typeof steering !== "object") {
+    section.append(absenceNode({ absence: "evidence unavailable", explanation: "Steering note evidence was not provided." }));
+    return section;
+  }
+  if (steering.evidence === "unavailable" || steering.evidence === "not applicable" || isAbsenceObject(steering)) {
+    section.append(absenceNode(steering));
+    return section;
+  }
+  const notes = Array.isArray(steering.notes) ? steering.notes.filter(note => note && typeof note === "object" && (!nodeId || note.node_id === nodeId)) : [];
+  if (!notes.length) {
+    section.append(el("p", nodeId ? "No steering notes recorded for this node." : "No steering notes recorded.", { class: "grey-text text-darken-3" }));
+  } else {
+    const list = el("ul", undefined, { class: "collection steering-note-list" });
+    for (const note of notes) {
+      const state = ["pending", "consumed", "cancelled", "unconsumed"].includes(note.state) ? note.state : "unavailable";
+      const item = el("li", undefined, { class: "collection-item steering-note" });
+      const heading = el("div", undefined, { class: "steering-note-heading" });
+      heading.append(statusPill(state), document.createTextNode(" "), el("code", String(note.note_id || "unknown")));
+      if (note.node_id) heading.append(document.createTextNode(" · Node "), el("code", String(note.node_id)));
+      item.append(heading);
+      const facts = [];
+      if (note.created_at) facts.push(`Created ${note.created_at}`);
+      if (note.attempt_id) facts.push(`Consuming attempt ${note.attempt_id}`);
+      if (note.claimed_at) facts.push(`Claimed ${note.claimed_at}`);
+      if (note.cancelled_at) facts.push(`Cancelled ${note.cancelled_at}`);
+      if (facts.length) item.append(el("p", facts.join(" · "), { class: "grey-text text-darken-3 steering-note-meta" }));
+      item.append(el("div", typeof note.text === "string" ? note.text : "", { class: "output-text steering-note-text" }));
+      list.append(item);
+    }
+    section.append(list);
+  }
+  if (typeof steering.omitted_count === "number" && steering.omitted_count > 0) {
+    section.append(el("p", steering.explanation || `${steering.omitted_count} steering notes omitted.`, { class: "grey-text text-darken-3" }));
+  }
+  return section;
+}
+
 function renderValue(value, fallbackLabel) {
   if (isAbsenceObject(value)) return absenceNode(value);
   if (value === null || value === undefined) {
@@ -1208,9 +1251,12 @@ function renderAttemptOutputBody(slot, data, errorInfo, ds) {
     : (data.latest_attempt && typeof data.latest_attempt === "object" ? [data.latest_attempt] : []);
   if (attempts.length === 0) {
     clearRenderedEntries();
-    slot.replaceChildren(absenceNode(isAbsenceObject(data)
+    const nodes = [];
+    if (data.steering) nodes.push(renderSteeringNotesSection(data.steering, data.node_id));
+    nodes.push(absenceNode(isAbsenceObject(data)
       ? data
       : { absence: "evidence unavailable", explanation: data.explanation || "Attempt output evidence is unavailable." }));
+    slot.replaceChildren(...nodes);
     return;
   }
 
@@ -1219,6 +1265,7 @@ function renderAttemptOutputBody(slot, data, errorInfo, ds) {
   const nextTrackedDisclosures = new Map();
   const nextFocusTargets = new Map();
   const nodes = [];
+  if (data.steering) nodes.push(renderSteeringNotesSection(data.steering, data.node_id));
 
   attempts.forEach((att, idx) => {
     const attKey = getAttemptDisclosureKey(att, idx, seenKeys);
@@ -2189,6 +2236,13 @@ function syncHeadSlot(headSlot, headStatus, prevSig) {
   return nextSig;
 }
 
+function syncSteeringSlot(steeringSlot, steering, prevSig) {
+  const nextSig = steering && typeof steering === "object" ? JSON.stringify(steering) : "";
+  if (nextSig === prevSig) return nextSig;
+  steeringSlot.replaceChildren(renderSteeringNotesSection(steering));
+  return nextSig;
+}
+
 function syncFactsGrid(factsEl, factNodesMap, factOrderRef, data) {
   const nextFacts = buildLiveFactsList(data);
   const diff = planKeyedDiff(factOrderRef.order, nextFacts, (f) => f.key);
@@ -2252,12 +2306,14 @@ function mountOrPatchLiveView(data, transition, stale) {
     const factNodesMap = new Map();
     const factOrderRef = { order: [] };
     const headSlot = el("div");
+    const steeringSlot = el("div");
     const graphSlot = el("div");
 
     const staleSig = syncStaleSlot(staleSlot, stale, null);
     const blockerSig = syncBlockerSlot(blockerSlot, data?.launch_blocker, null);
     syncFactsGrid(factsEl, factNodesMap, factOrderRef, data);
     const headSig = syncHeadSlot(headSlot, data?.head_status, null);
+    const steeringSig = syncSteeringSlot(steeringSlot, data?.steering, null);
 
     let graphCtrl = null;
     let fallbackGraphSig = "";
@@ -2273,7 +2329,7 @@ function mountOrPatchLiveView(data, transition, stale) {
       graphSlot.append(banner(graphFallback.pillKey, undefined, "Run graph", graphFallback.reason));
     }
 
-    dom.content.replaceChildren(staleSlot, announcer, stateBanner, blockerSlot, factsEl, headSlot, graphSlot);
+    dom.content.replaceChildren(staleSlot, announcer, stateBanner, blockerSlot, factsEl, headSlot, steeringSlot, graphSlot);
     if (transition?.mode === "next-run") {
       setTextIfChanged(announcer, `Switched to run ${data.run?.run_id || "unknown"} (${stateVal}).`);
     }
@@ -2293,6 +2349,8 @@ function mountOrPatchLiveView(data, transition, stale) {
       factOrderRef,
       headSlot,
       headSig,
+      steeringSlot,
+      steeringSig,
       graphSlot,
       graphCtrl,
       fallbackGraphSig,
@@ -2307,6 +2365,7 @@ function mountOrPatchLiveView(data, transition, stale) {
   ld.blockerSig = syncBlockerSlot(ld.blockerSlot, data?.launch_blocker, ld.blockerSig);
   syncFactsGrid(ld.factsEl, ld.factNodesMap, ld.factOrderRef, data);
   ld.headSig = syncHeadSlot(ld.headSlot, data?.head_status, ld.headSig);
+  ld.steeringSig = syncSteeringSlot(ld.steeringSlot, data?.steering, ld.steeringSig);
 
   if (hasRenderableGraph(data)) {
     ld.fallbackGraphSig = "";
@@ -2365,6 +2424,7 @@ function renderLiveView(container, data) {
   container.append(facts);
   const headBlock = renderHeadStatusBlock(data?.head_status);
   if (headBlock) container.append(headBlock);
+  container.append(renderSteeringNotesSection(data?.steering));
   if (hasRenderableGraph(data)) {
     const detailPanel = el("section", undefined, { class: "card", "aria-live": "polite" });
     const detailBody = el("div", undefined, { class: "card-content" });
@@ -2588,6 +2648,7 @@ function renderInspectView(container, data) {
   }
   attnSec.append(attnBody);
   container.append(attnSec);
+  container.append(renderSteeringNotesSection(data.steering));
 
   /* Target node banner if query targeted a specific node/factory */
   let focusAnchor = "";

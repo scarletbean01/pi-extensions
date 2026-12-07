@@ -67,6 +67,8 @@
     failed: { symbol: "✕", label: "Failed", tone: "tone-error" },
     skipped: { symbol: "↷", label: "Skipped", tone: "tone-muted" },
     cancelled: { symbol: "⊗", label: "Cancelled", tone: "tone-muted" },
+    consumed: { symbol: "✓", label: "Consumed", tone: "tone-ok" },
+    unconsumed: { symbol: "!", label: "Unconsumed", tone: "tone-warn" },
     needs_attention: { symbol: "?", label: "Uncertain", tone: "tone-warn" },
     available: { symbol: "✓", label: "Available", tone: "tone-ok" },
     unavailable: { symbol: "!", label: "Unavailable", tone: "tone-error" },

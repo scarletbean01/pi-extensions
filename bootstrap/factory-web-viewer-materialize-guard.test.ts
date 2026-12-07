@@ -247,6 +247,12 @@ const PERMANENT_CLASS_ALLOWLIST = new Set([
 	// 9. Wrapping for long identifiers
 	"mono",
 	"output-text",
+	"steering-notes",
+	"steering-note-list",
+	"steering-note",
+	"steering-note-heading",
+	"steering-note-meta",
+	"steering-note-text",
 ]);
 
 const TEMPORARY_LEGACY_CLASS_ALLOWLIST = new Set<string>();
@@ -339,6 +345,9 @@ const PERMANENT_STYLE_SELECTORS_BY_CATEGORY = {
 		"dd",
 		".chip", // allow long server-supplied chip labels to wrap at narrow viewports
 		".output-text",
+		".steering-note-list",
+		".steering-note-heading",
+		".steering-note-meta",
 	],
 	// 10. Contrast fixes and content-link underlines
 	category10ContrastAndUnderlines: [
