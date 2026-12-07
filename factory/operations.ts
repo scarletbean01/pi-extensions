@@ -37,7 +37,8 @@ import { closeSync, constants, existsSync, fstatSync, fsyncSync, lstatSync, mkdi
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import type { BootstrapService } from "../bootstrap/lifecycle.ts";
+import type { BootstrapService, SteeringProjection } from "../bootstrap/lifecycle.ts";
+import { readSteeringRecords, scrubSteeringNoteText, STEERING_DISPLAY_MAX_CHARS } from "../bootstrap/steering.ts";
 import { reserveFactoryRunIndex } from "../bootstrap/factory-index.ts";
 import {
 	evaluateTerminallySupersededStructure,
@@ -567,10 +568,82 @@ export interface AttemptSummary {
 		release_marker_present: boolean;
 		abort_marker_present: boolean;
 		outcome?: unknown;
+		session_dir_removed?: boolean;
 		pending?: string[];
 		worker_errors?: string[];
 		delivery_errors?: string[];
 		learned_constraints?: { digest: string; used_ids: string[] };
+	};
+}
+
+function readSteeringProjectionForAttempt(attempt: AttemptSummary, expectedTokenDigest: string | null | undefined): SteeringProjection | undefined {
+	const sessionDir = join(attempt.canonical_checkout, ".pi", "agent-sessions", attempt.task_id);
+	if (attempt.run?.session_dir_removed || !existsSync(sessionDir)) {
+		return { available: false, unavailable_reason: "session_dir_removed" };
+	}
+	let records: ReturnType<typeof readSteeringRecords>;
+	try {
+		records = readSteeringRecords(sessionDir, { task_id: attempt.task_id });
+		if (records.notes.length && (!expectedTokenDigest || records.notes.some(note => digest(note.run_token) !== expectedTokenDigest))) {
+			throw new Error("Steering run_token mismatch with the authorized factory attempt");
+		}
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException)?.code === "ENOENT" && !existsSync(sessionDir)) {
+			return { available: false, unavailable_reason: "session_dir_removed" };
+		}
+		return {
+			available: false,
+			unavailable_reason: "run_evidence_unavailable",
+			error: scrubSteeringNoteText(errorMessage(error), {
+				maxChars: STEERING_DISPLAY_MAX_CHARS,
+				blockedPaths: [attempt.canonical_checkout, sessionDir],
+				redactGenericPaths: true,
+			}),
+		};
+	}
+	if (records.notes.length === 0) return undefined;
+	const outcome = attempt.run?.outcome as { terminal?: unknown } | undefined;
+	const settled = attempt.state === "settled" || attempt.state === "cleared"
+		|| attempt.run?.status === "cleaned" || attempt.run?.status === "error" || outcome?.terminal === true;
+	const projected = records.notes.map(note => {
+		const claim = records.claims.get(note.note_id);
+		const cancel = records.cancels.get(note.note_id);
+		const state = claim ? "consumed" as const : cancel ? "cancelled" as const : settled ? "unconsumed" as const : "pending" as const;
+		return {
+			note_id: note.note_id,
+			node_id: note.node_id,
+			state,
+			created_at: note.created_at,
+			text: scrubSteeringNoteText(note.text, {
+				maxChars: STEERING_DISPLAY_MAX_CHARS,
+				blockedPaths: [attempt.canonical_checkout, sessionDir],
+				redactGenericPaths: true,
+			}),
+			...(claim ? { attempt_id: claim.attempt_id, claimed_at: claim.claimed_at, delivery_mode: claim.delivery_mode } : {}),
+			...(cancel ? { cancelled_at: cancel.cancelled_at } : {}),
+		};
+	});
+	const counts = { pending: 0, consumed: 0, cancelled: 0, unconsumed: 0 };
+	const nodes = new Map<string, { node_id: string; pending: number; consumed: number }>();
+	for (const note of projected) {
+		counts[note.state]++;
+		const node = nodes.get(note.node_id) ?? { node_id: note.node_id, pending: 0, consumed: 0 };
+		if (note.state === "pending") node.pending++;
+		if (note.state === "consumed") node.consumed++;
+		nodes.set(note.node_id, node);
+	}
+	const notes = projected.slice(-100);
+	return {
+		available: true,
+		total_notes: projected.length,
+		displayed_notes: notes.length,
+		truncated: projected.length > notes.length,
+		pending_count: counts.pending,
+		consumed_count: counts.consumed,
+		cancelled_count: counts.cancelled,
+		unconsumed_count: counts.unconsumed,
+		nodes: [...nodes.values()],
+		notes,
 	};
 }
 
@@ -723,6 +796,8 @@ export type Inspection = {
 	runtime_assumptions: RuntimeAssumptions;
 	/** Outstanding items that stay listed until resolved, so a missed notification never hides them: failed or unresolved runs and uncertain evidence. */
 	attention: AttentionItem[];
+	/** Steering-note projection grouped by released run; unavailable history is explicit after session-file deletion. */
+	steering_runs?: Array<{ task_id: string; attempt_id: string; run_status: string; steering: SteeringProjection }>;
 	/** Human-direction requests (pending, resolved, cancelled or failed) with response and consumption as separate observations. Absent while unmanaged. */
 	requests?: DirectionRequestView[];
 	/** Request evidence is independent of authority to stop execution or release a proven-safe hold. */
@@ -2938,6 +3013,7 @@ type InspectLaunchEvidenceParams = {
 	attemptTokenDigests?: Map<string, string | null>;
 	attemptNonceDigests?: Map<string, string | null>;
 	attemptCheckoutKeys?: Map<string, string>;
+	steeringByTask?: Map<string, SteeringProjection | undefined>;
 	factoryHold: StoredFactoryHold | undefined;
 	checkoutHold: StoredCheckoutHold | undefined;
 	checkoutHoldConflictError?: string;
@@ -3179,10 +3255,12 @@ function inspectLaunchEvidenceDetail(params: InspectLaunchEvidenceParams): {
 			try {
 				const st = bootstrap.status(attempt.task_id, attemptCheckout);
 				observedRunManifest = st.manifest;
+				params.steeringByTask?.set(attempt.task_id, st.steering);
 				run = {
 					status: st.manifest.status,
 					phase: st.manifest.phase,
 					...(st.manifest.error !== undefined ? { error: st.manifest.error } : {}),
+					session_dir_removed: Boolean(st.manifest.session_dir_removed),
 					release_marker_present: releaseMarkerPresent,
 					abort_marker_present: abortMarkerPresent,
 					outcome: st.outcome,
@@ -7693,6 +7771,7 @@ export function factoryOperations(
 				try { proposals = listProposalRows(db, factoryId).map(proposalView); }
 				catch (error) { proposalEvidenceError = errorMessage(error); }
 				const proposalSyncBlockers = proposals?.filter(p => p.outcome === "confirmed" && (p.file_sync_state === "pending_write" || p.file_sync_state === "conflict")) ?? [];
+				const steeringByTask = new Map<string, SteeringProjection | undefined>();
 				const { interventions, ...ev } = inspectLaunchEvidence({
 					...evidenceParams(checkoutEvidenceFor(launchTarget, attemptCheckoutKeysFor(attempts, checkoutKeys, launchTarget.project_cwd))),
 					pendingRequests: requests?.filter(item => item.can_respond || item.can_redeliver || item.reconciliation === "uncertain"),
@@ -7705,6 +7784,7 @@ export function factoryOperations(
 					attemptTokenDigests: tokenDigests,
 					attemptNonceDigests: nonceDigests,
 					attemptCheckoutKeys: checkoutKeys,
+					steeringByTask,
 					factoryHold,
 				});
 				const proposalHeadError = proposalEvidenceError
@@ -7733,6 +7813,17 @@ export function factoryOperations(
 					const att = attemptByInput.get(item.input_id);
 					return att ? { ...item, attempt: att } : item;
 				});
+				const steeringRuns = ev.attempts.filter(attempt => attempt.release_authorized).map(attempt => {
+					const steering = steeringByTask.has(attempt.task_id)
+						? steeringByTask.get(attempt.task_id)
+						: readSteeringProjectionForAttempt(attempt, tokenDigests.get(attempt.attempt_id));
+					return steering ? {
+						task_id: attempt.task_id,
+						attempt_id: attempt.attempt_id,
+						run_status: attempt.run?.status ?? attempt.state,
+						steering,
+					} : undefined;
+				}).filter((item): item is NonNullable<typeof item> => item !== undefined);
 				const bound_policies: Record<string, Record<string, FactoryNodePolicySummary>> = {};
 				for (const boundVersion of new Set([...verifiedQueue.map(item => item.bound_version), ...attempts.map(item => item.bound_version)])) {
 					const retained = catalog.definitionsByVersion.get(boundVersion);
@@ -7746,6 +7837,7 @@ export function factoryOperations(
 					versions: catalog.versions,
 					...(node_policies ? { node_policies } : {}),
 					bound_policies,
+					...(steeringRuns?.length ? { steering_runs: steeringRuns } : {}),
 					...(!checkoutBasis.head_bound ? { checkout_evidence_stand_in: checkoutBasis.version } : {}),
 					runtime_assumptions: FACTORY_RUNTIME_ASSUMPTIONS,
 					queue: queueWithAttempts,

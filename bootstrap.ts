@@ -11,7 +11,7 @@ import { constraintsFileSnapshotState, formatLearnedConstraintsSummary, readProj
 import { formatRiskLaneSummary } from "./bootstrap/lanes.ts";
 import { BootstrapService, MAX_WAIT_MS, type GenerateRequest, type RunStatus } from "./bootstrap/lifecycle.ts";
 import { closestTrustDecision } from "./bootstrap/model-utils.ts";
-import { buildMarkdownReport, formatAgentStates, formatAutomaticCleanup, formatCancelResult, formatLaunch, formatPlan, formatRecovery, formatReportDigest, formatRunList, formatRunOutcome } from "./bootstrap/reporting.ts";
+import { buildMarkdownReport, formatAgentStates, formatAutomaticCleanup, formatCancelResult, formatLaunch, formatPlan, formatRecovery, formatReportDigest, formatRunList, formatRunOutcome, formatSteeringProjection } from "./bootstrap/reporting.ts";
 import { createGraphWidgets } from "./bootstrap/graph-widget.ts";
 import { wakeViaComs } from "./bootstrap/recovery.ts";
 import { errorMessage, isRecord, MAX_CLEANUP_SETTLE_MS, pathEntryExists, type BootstrapManifest, type BootstrapResult } from "./bootstrap/session-store.ts";
@@ -1437,7 +1437,7 @@ export default function (pi: ExtensionAPI) {
 		if (next <= 0) inFlightWaitCounts.delete(taskId);
 		else inFlightWaitCounts.set(taskId, next);
 	};
-	const graphs = createGraphWidgets((taskId, cwd, onCleaned) => service.statusWithCleanup(taskId, cwd, onCleaned), (taskId, message) => {
+	const graphs = createGraphWidgets((taskId, cwd, onCleaned) => service.statusWithCleanup(taskId, cwd, onCleaned, undefined, true), (taskId, message) => {
 		const suppressTurn = observedTerminalRuns.has(taskId) || (inFlightWaitCounts.get(taskId) ?? 0) > 0;
 		pi.sendMessage({ customType: "bootstrap-cleanup", content: `Run ${taskId}. ${message}`, display: true },
 			{ deliverAs: "followUp", triggerTurn: !suppressTurn });
@@ -1573,7 +1573,7 @@ export default function (pi: ExtensionAPI) {
 				if (blocking) beginInFlightObservation(params.task_id);
 				let status: RunStatus & { timed_out: boolean };
 				try {
-					status = params.wait_ms ? await service.waitForStatus(params.task_id, params.wait_ms, ctx.cwd, signal) : { ...await service.statusWithCleanup(params.task_id, ctx.cwd, undefined, signal), timed_out: false };
+					status = params.wait_ms ? await service.waitForStatus(params.task_id, params.wait_ms, ctx.cwd, signal, true) : { ...await service.statusWithCleanup(params.task_id, ctx.cwd, undefined, signal, true), timed_out: false };
 					observeStatus(status);
 					if (status.outcome.terminal) observedTerminalRuns.add(status.manifest.task_id);
 				} finally {
@@ -1619,7 +1619,7 @@ export default function (pi: ExtensionAPI) {
 				const autoReportSection = autoReport
 					? (autoReport.report_error
 						? `\nAuto-report error (${autoReport.report_json}): ${autoReport.report_error}`
-						: `\n${autoReport.already_existed ? "Report already exists" : "Report saved"}: ${autoReport.report_json}\n${formatReportDigest(autoReport.results, { nodeCounts: autoReport.node_counts, nodeCountsError: autoReport.node_counts_error, learnedConstraints: autoReport.learned_constraints })}`)
+						: `\n${autoReport.already_existed ? "Report already exists" : "Report saved"}: ${autoReport.report_json}\n${formatReportDigest(autoReport.results, { nodeCounts: autoReport.node_counts, nodeCountsError: autoReport.node_counts_error, learnedConstraints: autoReport.learned_constraints, steering: autoReport.steering })}`)
 					: "";
 				const text = `Run ${status.manifest.task_id} [${status.manifest.status}/${status.manifest.phase}]: ${status.results.length}/${total} result(s); pending: ${status.pending.join(", ") || "none"}.` +
 					(status.manifest.status === "error" && status.manifest.error ? `\nRun error: ${status.manifest.error}` : "") +
@@ -1627,10 +1627,11 @@ export default function (pi: ExtensionAPI) {
 					learnedLine +
 					formatProposalSummaryLine(proposalState) +
 					`\n${formatAgentStates(status.agents, status.manifest.topology)}${errors.length ? `\nErrors:\n${errors.map(error => `- ${error}`).join("\n")}` : ""}` +
-					`\n${formatRunOutcome(status.outcome, status.agents)}\n${next}${autoReportSection}`;
+					`\n${formatSteeringProjection(status.steering)}\n${formatRunOutcome(status.outcome, status.agents)}\n${next}${autoReportSection}`;
 				return response(text, {
 					...publicManifest(status.manifest), results: status.results, pending: status.pending, delivery_errors: status.delivery_errors, worker_errors: status.worker_errors,
 					agents: status.agents, outcome: status.outcome, timed_out: status.timed_out,
+					...(status.steering ? { steering: status.steering } : {}),
 					...(factory_binding ? { factory_binding } : {}),
 					...(proposalState.proposals?.length ? { constraint_proposals: proposalState.proposals } : {}),
 					...(proposalState.error ? { proposal_evidence_error: proposalState.error } : {}),
@@ -1693,17 +1694,26 @@ export default function (pi: ExtensionAPI) {
 						...(factory_binding ? [formatFactoryBinding(factory_binding)] : []),
 						...(proposalLine ? [proposalLine] : []),
 						...(report.issues.length ? [`Evidence gaps:\n${report.issues.map(issue => `- ${issue}`).join("\n")}`] : []),
-						formatReportDigest(report.results, { runOutcome: formatRunOutcome(report.outcome, report.agents), nodeCounts: report.node_counts, learnedConstraints: report.learned_constraints }),
+						formatReportDigest(report.results, { runOutcome: formatRunOutcome(report.outcome, report.agents), nodeCounts: report.node_counts, learnedConstraints: report.learned_constraints, steering: report.steering }),
 					].join("\n");
 					return response(text, {
 						...publicManifest(report.manifest),
 						status: report.complete ? "read_only" : "read_only_incomplete", run_status: report.run_status, read_only: true, complete: report.complete, issues: report.issues,
 						outcome: report.outcome, results: report.results, unreported: report.unreported,
+						...(report.steering ? { steering: report.steering } : {}),
 						...(report.node_counts ? { node_counts: report.node_counts } : {}),
 						...(factory_binding ? { factory_binding } : {}),
 						...(proposalState.proposals?.length ? { constraint_proposals: proposalState.proposals } : {}),
 						...(proposalState.error ? { proposal_evidence_error: proposalState.error } : {}),
 					}, report.run_status === "error");
+				}
+				const observed = service.statusForVisibility(params.task_id, ctx.cwd);
+				if (observed.manifest.session_dir_removed) {
+					const issues = ["Session files were removed; recorded results cannot be collected", "Steering notes are unavailable because session files were removed"];
+					const steering = observed.steering ?? { available: false as const, unavailable_reason: "session_dir_removed" as const };
+					return response(`Report unavailable for run ${params.task_id}: ${issues.join("; ")}.`, {
+						...publicManifest(observed.manifest), status: "unavailable", read_only: true, complete: false, issues, steering,
+					}, true);
 				}
 				beginInFlightObservation(params.task_id);
 				let paths;
@@ -1721,7 +1731,7 @@ export default function (pi: ExtensionAPI) {
 						}
 					} catch { /* Report was already saved; status check must not fail the response. */ }
 				}
-				return response(`Report saved: ${paths.report_json}${paths.report_md ? ` (+ ${paths.report_md})` : ""}\n${formatReportDigest(paths.results, { nodeCounts: paths.node_counts, nodeCountsError: paths.node_counts_error, learnedConstraints: paths.learned_constraints })}`, { status: "saved", ...paths });
+				return response(`Report saved: ${paths.report_json}${paths.report_md ? ` (+ ${paths.report_md})` : ""}\n${formatReportDigest(paths.results, { nodeCounts: paths.node_counts, nodeCountsError: paths.node_counts_error, learnedConstraints: paths.learned_constraints, steering: paths.steering })}`, { status: "saved", ...paths });
 			} catch (error) { return response(errorMessage(error), { status: "error", error: errorMessage(error) }, true); }
 		},
 	});
@@ -1788,7 +1798,7 @@ export default function (pi: ExtensionAPI) {
 			const taskId = typeof args === "string" ? args.trim() : "";
 			try {
 				if (taskId) {
-					const status = await service.statusWithCleanup(taskId, ctx.cwd);
+					const status = await service.statusWithCleanup(taskId, ctx.cwd, undefined, undefined, true);
 					const cleanup = formatAutomaticCleanup(status.manifest) ?? status.cleanup_wait_reason;
 					const learnedLine = status.manifest.learned_constraints ? `\nLearned constraints: ${formatLearnedConstraintsSummary(status.manifest.learned_constraints)}` : "";
 					ctx.ui.notify(`Run ${taskId} [${status.manifest.status}/${status.manifest.phase}]${learnedLine}\n${formatAgentStates(status.agents, status.manifest.topology)}\n${formatRunOutcome(status.outcome, status.agents)}${cleanup ? `\n${cleanup}` : ""}`, status.worker_errors.length || status.delivery_errors.length || status.manifest.cleanup_errors?.length ? "warning" : "info");
