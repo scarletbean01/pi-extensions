@@ -501,6 +501,11 @@ for (const kind of ["first-pass", "revision", "intervention", "steering"] as con
 			await review.beforeStart(notification(build, review)); await review.deliverFollowUps();
 		}
 		await review.complete({ status: "success", summary: "Approved", detail: "", outputs: { verdict: "approve" } });
+		if (kind === "revision" || kind === "intervention") {
+			const steeringDir = join(launch.manifest.session_dir, "steering");
+			mkdirSync(steeringDir, { recursive: true });
+			writeFileSync(join(steeringDir, "junk.note.json"), "{ malformed");
+		}
 		assert.equal(ops.canProposeConstraint(factory.factory_id, launch.task_id), kind !== "first-pass");
 		for (const [index, trigger] of triggers.entries()) {
 			const d = dispatchers[index]!;

@@ -2730,3 +2730,84 @@ test("ticket 06: steering claim identity must match the factory run and note nod
 	}
 });
 
+test("ticket 06 fix 2: malformed steering evidence does not block independent intervention evidence", async t => {
+	const corruptSteeringFile = (sessionDir: string) => {
+		const dir = join(sessionDir, "steering");
+		mkdirSync(dir, { recursive: true });
+		writeFileSync(join(dir, "junk.note.json"), "{ malformed");
+	};
+
+	const fxRevision = proposalFactoryFixture(t);
+	const revisionRun = await runSimpleLoop(t, fxRevision, { reviseFirst: true });
+	corruptSteeringFile(revisionRun.launch.manifest.session_dir);
+	const revisionOps = fxRevision.open();
+	assert.equal(revisionOps.canProposeConstraint(revisionRun.fac.factory_id, revisionRun.launch.task_id), true);
+	const revisionProposal = revisionOps({
+		action: "propose_constraint",
+		factory_id: revisionRun.fac.factory_id,
+		authority: revisionRun.authority,
+		text: "Revision evidence survives unrelated malformed steering files",
+		run_id: revisionRun.launch.task_id,
+		attempt_id: `${revisionRun.buildCfg.instance_id}.2`,
+		evidence_ref: `result:${revisionRun.reviewCfg.instance_id}.1`,
+	});
+	const confirmedRevision = await revisionOps({
+		action: "confirm_constraint",
+		factory_id: revisionRun.fac.factory_id,
+		proposal_id: revisionProposal.proposal.proposal_id,
+		authority: revisionRun.authority,
+		confirm: async () => true,
+	});
+	assert.equal(confirmedRevision.confirmed, true);
+	assert.throws(() => revisionOps({
+		action: "propose_constraint",
+		factory_id: revisionRun.fac.factory_id,
+		authority: revisionRun.authority,
+		text: "Steering evidence remains strict when the store is corrupt",
+		run_id: revisionRun.launch.task_id,
+		attempt_id: `${revisionRun.buildCfg.instance_id}.2`,
+		evidence_ref: "steering:sn-forged",
+	}), /Constraint proposal Steering evidence is unavailable/);
+
+	const fxRequest = proposalFactoryFixture(t);
+	const requestRun = await runSimpleLoop(t, fxRequest, { reviseFirst: false, intervention: true });
+	assert.ok(requestRun.directionRequestId);
+	corruptSteeringFile(requestRun.launch.manifest.session_dir);
+	const requestOps = fxRequest.open();
+	assert.equal(requestOps.canProposeConstraint(requestRun.fac.factory_id, requestRun.launch.task_id), true);
+	const requestProposal = requestOps({
+		action: "propose_constraint",
+		factory_id: requestRun.fac.factory_id,
+		authority: requestRun.authority,
+		text: "Answered request evidence survives unrelated malformed steering files",
+		run_id: requestRun.launch.task_id,
+		attempt_id: `${requestRun.buildCfg.instance_id}.1`,
+		evidence_ref: `request:${requestRun.directionRequestId}`,
+	});
+	const confirmedRequest = await requestOps({
+		action: "confirm_constraint",
+		factory_id: requestRun.fac.factory_id,
+		proposal_id: requestProposal.proposal.proposal_id,
+		authority: requestRun.authority,
+		confirm: async () => true,
+	});
+	assert.equal(confirmedRequest.confirmed, true);
+
+	const fxSteeringOnly = proposalFactoryFixture(t);
+	const steeringRun = await runSimpleLoop(t, fxSteeringOnly, { reviseFirst: false, steerBuild: {} });
+	assert.ok(steeringRun.steeringNoteId);
+	corruptSteeringFile(steeringRun.launch.manifest.session_dir);
+	const steeringOps = fxSteeringOnly.open();
+	for (const evidenceRef of [`attempt:${steeringRun.launch.attempt_id}`, `steering:${steeringRun.steeringNoteId}`]) {
+		assert.throws(() => steeringOps({
+			action: "propose_constraint",
+			factory_id: steeringRun.fac.factory_id,
+			authority: steeringRun.authority,
+			text: `Steering-only eligibility fails closed for ${evidenceRef}`,
+			run_id: steeringRun.launch.task_id,
+			attempt_id: `${steeringRun.buildCfg.instance_id}.1`,
+			evidence_ref: evidenceRef,
+		}), /Constraint proposal Steering evidence is unavailable/);
+	}
+});
+

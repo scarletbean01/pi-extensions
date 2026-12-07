@@ -4431,13 +4431,22 @@ export function factoryOperations(
 
 		// Check durable human intervention (must have a recorded human response, never just an unanswered open/closed ask) or loop revision evidence.
 		const runRequests = listRequests(db, factoryId).map(requestView).filter(r => r.task_id === runId && r.attempt_id === factoryAttempt.attempt_id);
-		const consumedSteering = new Set(consumedSteeringNoteIds(status, runId));
+		const hadDirectionIntervention = runRequests.some(
+			r => Boolean(r.response_recorded && r.response !== undefined && (r.state === "responded" || r.consumption === "consumed")),
+		);
+		let consumedSteering = new Set<string>();
+		let consumedSteeringReadError: unknown;
+		try {
+			consumedSteering = new Set(consumedSteeringNoteIds(status, runId));
+		} catch (error) {
+			consumedSteeringReadError = error;
+		}
+		if (consumedSteeringReadError && evidenceRef.startsWith("steering:")) {
+			throw new Error(`Constraint proposal Steering evidence is unavailable: ${errorMessage(consumedSteeringReadError)}`);
+		}
 		if (!resolveEvidenceRefInRun(db, factoryId, factoryAttempt, status, runId, evidenceRef, runRequests, consumedSteering)) {
 			throw new Error(`Constraint proposal evidence_ref ${JSON.stringify(evidenceRef)} does not resolve to a recorded result, attempt, direction request, or consumed Steering note for run ${runId}`);
 		}
-		const hadIntervention = runRequests.some(
-			r => Boolean(r.response_recorded && r.response !== undefined && (r.state === "responded" || r.consumption === "consumed")),
-		) || consumedSteering.size > 0;
 		let hadRevision = false;
 		if (status.manifest.review_plan) {
 			for (const loop of status.manifest.review_plan.loops) {
@@ -4467,6 +4476,10 @@ export function factoryOperations(
 				hadRevision = status.agents.some(a => attemptNumber(a.attempt_id) >= 2);
 			}
 		}
+		if (consumedSteeringReadError && !hadRevision && !hadDirectionIntervention) {
+			throw new Error(`Constraint proposal Steering evidence is unavailable: ${errorMessage(consumedSteeringReadError)}`);
+		}
+		const hadIntervention = hadDirectionIntervention || consumedSteering.size > 0;
 		if (!hadRevision && !hadIntervention) {
 			throw new Error(`Constraint proposal rejected: run ${runId} had neither a loop revision nor a human intervention (human-responded Direction request or durably consumed Steering note; first-pass runs are not eligible)`);
 		}
@@ -7955,15 +7968,6 @@ export function factoryOperations(
 				const rows = db.prepare("SELECT * FROM factory_attempts WHERE factory_id = ? AND task_id = ? AND release_authorized = 1").all(factoryId, runId) as unknown as StoredAttempt[];
 				if (rows.length !== 1) return false;
 				const attempt = validateAttemptRow(rows[0]!);
-				if (bootstrap.status) {
-					const status = bootstrap.status(runId, attempt.canonical_checkout);
-					for (const noteId of consumedSteeringNoteIds(status, runId)) {
-						try {
-							verifyConstraintProposalEligibility(db, factoryId, runId, attempt.attempt_id, `steering:${noteId}`);
-							return true;
-						} catch { /* try the next valid consumed note; final eligibility still fails closed below */ }
-					}
-				}
 				verifyConstraintProposalEligibility(db, factoryId, runId, attempt.attempt_id, `attempt:${attempt.attempt_id}`);
 				return true;
 			} catch { return false; }
