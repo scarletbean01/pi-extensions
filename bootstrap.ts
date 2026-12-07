@@ -1914,9 +1914,9 @@ export default function (pi: ExtensionAPI) {
 		const created = service.addSteeringNote(taskId, nodeId, instruction, ctx.cwd);
 		const targetNode = service.listSteerableNodes(taskId, ctx.cwd).find(node => node.node_id === created.node_id);
 		const deliveryHint = targetNode?.state === "running"
-			? "queued; mid-flight delivery on active attempts is not yet implemented (claimed only if a later revision starts)"
+			? "will be delivered mid-flight on the active attempt"
 			: targetNode?.state === "waiting_for_human"
-				? "queued (direction request open; mid-flight delivery is not yet implemented)"
+				? "queued during human wait; delivered once the open direction request is answered and consumed"
 				: `queued for ${targetNode?.state ?? "next"} attempt`;
 		ctx.ui.notify(`Added steering note ${created.note_id} for ${created.node_id} in run ${created.task_id} (${deliveryHint}).`, "info");
 	};

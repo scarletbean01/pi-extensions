@@ -6,7 +6,7 @@ import { join, resolve } from "node:path";
 import type { ExecutionState } from "./outcomes.ts";
 import {
 	assertNoSymlinkPath, assertSimpleIdentifier, assertTaskId, atomicJson, createDurableDirectoryPath,
-	dispositionPath, isLexicallyContainedPath, isRecord, pathEntryExists, publishExclusive, readStartupJson, withSyncRunLock,
+	dispositionPath, isLexicallyContainedPath, isRecord, pathEntryExists, publishExclusive, readStartupJson, resultPath, withSyncRunLock,
 	type BootstrapManifest, type NodeKind,
 } from "./session-store.ts";
 import { cancelPath, outcomeClaimPath, runCancelPath } from "./cancellation.ts";
@@ -732,6 +732,51 @@ export function cancelSteeringNoteRecord(params: {
 	});
 }
 
+function attemptTerminatedOrSettled(
+	sessionDir: string,
+	instanceId: string,
+	attemptId: string,
+	recordKey?: string,
+): boolean {
+	if (pathEntryExists(runCancelPath(sessionDir))) return true;
+	const keys = new Set([instanceId, attemptId, ...(recordKey ? [recordKey] : [])]);
+	for (const key of keys) {
+		if (pathEntryExists(cancelPath(sessionDir, key))) return true;
+		if (pathEntryExists(dispositionPath(sessionDir, key))) return true;
+		if (pathEntryExists(outcomeClaimPath(sessionDir, key))) return true;
+		if (pathEntryExists(resultPath(sessionDir, key))) return true;
+	}
+	return false;
+}
+
+/** Check whether any unclaimed, uncancelled pending steering notes exist for a node attempt without taking a lock. */
+export function hasPendingSteeringNotesForAttempt(params: {
+	sessionDir: string;
+	taskId: string;
+	runToken: string;
+	nodeId: string;
+	instanceId: string;
+	attemptId: string;
+	recordKey?: string;
+}): boolean {
+	assertTaskId(params.taskId);
+	const nodeId = assertSimpleIdentifier(params.nodeId, "node_id");
+	const instanceId = assertSimpleIdentifier(params.instanceId, "instance_id");
+	const attemptId = assertSimpleIdentifier(params.attemptId, "attempt_id");
+	const recordKey = params.recordKey !== undefined ? assertSimpleIdentifier(params.recordKey, "record_key") : undefined;
+	assertSessionDirectorySafe(params.sessionDir);
+	const dir = steeringDirPath(params.sessionDir);
+	if (!pathEntryExists(dir)) return false;
+	if (attemptTerminatedOrSettled(params.sessionDir, instanceId, attemptId, recordKey)) return false;
+	const records = readSteeringRecords(params.sessionDir, { task_id: params.taskId, run_token: params.runToken });
+	return records.notes.some(note =>
+		note.instance_id === instanceId
+		&& note.node_id === nodeId
+		&& !records.claims.has(note.note_id)
+		&& !records.cancels.has(note.note_id),
+	);
+}
+
 /**
  * Atomically claim all currently pending, non-cancelled FIFO steering notes for a node attempt.
  * Uses both a short synchronous lock and `publishExclusive` so duplicate polls, concurrent
@@ -744,6 +789,7 @@ export function claimPendingSteeringNotes(params: {
 	nodeId: string;
 	instanceId: string;
 	attemptId: string;
+	recordKey?: string;
 	deliveryMode: SteeringDeliveryMode;
 	durable?: boolean;
 	isCancelled?: () => boolean;
@@ -752,6 +798,7 @@ export function claimPendingSteeringNotes(params: {
 	const nodeId = assertSimpleIdentifier(params.nodeId, "node_id");
 	const instanceId = assertSimpleIdentifier(params.instanceId, "instance_id");
 	const attemptId = assertSimpleIdentifier(params.attemptId, "attempt_id");
+	const recordKey = params.recordKey !== undefined ? assertSimpleIdentifier(params.recordKey, "record_key") : undefined;
 	assertSessionDirectorySafe(params.sessionDir);
 	const dir = steeringDirPath(params.sessionDir);
 	if (!pathEntryExists(dir)) return [];
@@ -759,12 +806,7 @@ export function claimPendingSteeringNotes(params: {
 	const durable = Boolean(params.durable);
 	return withSyncRunLock(join(params.sessionDir, STEERING_DIR_NAME), () => {
 		if (params.isCancelled?.()) return [];
-		if (pathEntryExists(runCancelPath(params.sessionDir))) return [];
-		if (pathEntryExists(cancelPath(params.sessionDir, instanceId))) return [];
-		if (pathEntryExists(dispositionPath(params.sessionDir, attemptId))) return [];
-		if (pathEntryExists(dispositionPath(params.sessionDir, instanceId))) return [];
-		if (pathEntryExists(outcomeClaimPath(params.sessionDir, attemptId))) return [];
-		if (pathEntryExists(outcomeClaimPath(params.sessionDir, instanceId))) return [];
+		if (attemptTerminatedOrSettled(params.sessionDir, instanceId, attemptId, recordKey)) return [];
 		const records = readSteeringRecords(params.sessionDir, { task_id: params.taskId, run_token: params.runToken });
 		const claimed: SteeringNoteRecord[] = [];
 		const now = new Date().toISOString();
