@@ -208,17 +208,19 @@ export function formatSteeringProjection(steering?: SteeringProjection): string 
 	if (!steering) return "";
 	if (!steering.available) return steering.unavailable_reason === "session_dir_removed"
 		? "Steering notes unavailable: the session directory was removed or is unavailable; note history cannot be read."
-		: "Steering notes unavailable: run evidence could not be read; note history is unavailable.";
+		: `Steering notes unavailable: run evidence could not be read; note history is unavailable. ${steering.error}`;
 	const countLine = `Steering notes: ${steering.pending_count} pending, ${steering.consumed_count} consumed, ${steering.cancelled_count} cancelled, ${steering.unconsumed_count} unconsumed.`;
 	const nodeCounts = steering.nodes
 		.filter(node => node.pending > 0 || node.consumed > 0)
 		.map(node => `${node.node_id} (${node.pending} pending, ${node.consumed} consumed)`);
-	const notes = steering.notes.map(note => {
+	const visibleNotes = steering.notes.slice(-10);
+	const notes = visibleNotes.map(note => {
 		const metadata = [note.state, note.attempt_id ? `attempt ${note.attempt_id}` : "", `created ${note.created_at}`,
 			note.claimed_at ? `claimed ${note.claimed_at}` : "", note.cancelled_at ? `cancelled ${note.cancelled_at}` : ""].filter(Boolean).join("; ");
 		return `- ${note.note_id} (${note.node_id}; ${metadata}): ${note.text}`;
 	});
-	if (steering.truncated) notes.push(`- ${steering.total_notes - steering.displayed_notes} additional note(s) omitted from this bounded view.`);
+	const omitted = Math.max(0, steering.total_notes - visibleNotes.length);
+	if (omitted) notes.push(`- ${omitted} additional note(s) omitted from this bounded view.`);
 	return [countLine, ...(nodeCounts.length ? [`Per-node counts: ${nodeCounts.join("; ")}.`] : []), ...notes].join("\n");
 }
 

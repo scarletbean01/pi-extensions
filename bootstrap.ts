@@ -1437,7 +1437,7 @@ export default function (pi: ExtensionAPI) {
 		if (next <= 0) inFlightWaitCounts.delete(taskId);
 		else inFlightWaitCounts.set(taskId, next);
 	};
-	const graphs = createGraphWidgets((taskId, cwd, onCleaned) => service.statusWithCleanup(taskId, cwd, onCleaned), (taskId, message) => {
+	const graphs = createGraphWidgets((taskId, cwd, onCleaned) => service.statusWithCleanup(taskId, cwd, onCleaned, undefined, true), (taskId, message) => {
 		const suppressTurn = observedTerminalRuns.has(taskId) || (inFlightWaitCounts.get(taskId) ?? 0) > 0;
 		pi.sendMessage({ customType: "bootstrap-cleanup", content: `Run ${taskId}. ${message}`, display: true },
 			{ deliverAs: "followUp", triggerTurn: !suppressTurn });
@@ -1573,7 +1573,7 @@ export default function (pi: ExtensionAPI) {
 				if (blocking) beginInFlightObservation(params.task_id);
 				let status: RunStatus & { timed_out: boolean };
 				try {
-					status = params.wait_ms ? await service.waitForStatus(params.task_id, params.wait_ms, ctx.cwd, signal) : { ...await service.statusWithCleanup(params.task_id, ctx.cwd, undefined, signal), timed_out: false };
+					status = params.wait_ms ? await service.waitForStatus(params.task_id, params.wait_ms, ctx.cwd, signal, true) : { ...await service.statusWithCleanup(params.task_id, ctx.cwd, undefined, signal, true), timed_out: false };
 					observeStatus(status);
 					if (status.outcome.terminal) observedTerminalRuns.add(status.manifest.task_id);
 				} finally {
@@ -1707,7 +1707,7 @@ export default function (pi: ExtensionAPI) {
 						...(proposalState.error ? { proposal_evidence_error: proposalState.error } : {}),
 					}, report.run_status === "error");
 				}
-				const observed = service.status(params.task_id, ctx.cwd);
+				const observed = service.statusForVisibility(params.task_id, ctx.cwd);
 				if (observed.manifest.session_dir_removed) {
 					const issues = ["Session files were removed; recorded results cannot be collected", "Steering notes are unavailable because session files were removed"];
 					const steering = observed.steering ?? { available: false as const, unavailable_reason: "session_dir_removed" as const };
@@ -1798,7 +1798,7 @@ export default function (pi: ExtensionAPI) {
 			const taskId = typeof args === "string" ? args.trim() : "";
 			try {
 				if (taskId) {
-					const status = await service.statusWithCleanup(taskId, ctx.cwd);
+					const status = await service.statusWithCleanup(taskId, ctx.cwd, undefined, undefined, true);
 					const cleanup = formatAutomaticCleanup(status.manifest) ?? status.cleanup_wait_reason;
 					const learnedLine = status.manifest.learned_constraints ? `\nLearned constraints: ${formatLearnedConstraintsSummary(status.manifest.learned_constraints)}` : "";
 					ctx.ui.notify(`Run ${taskId} [${status.manifest.status}/${status.manifest.phase}]${learnedLine}\n${formatAgentStates(status.agents, status.manifest.topology)}\n${formatRunOutcome(status.outcome, status.agents)}${cleanup ? `\n${cleanup}` : ""}`, status.worker_errors.length || status.delivery_errors.length || status.manifest.cleanup_errors?.length ? "warning" : "info");

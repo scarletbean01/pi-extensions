@@ -511,11 +511,19 @@ test("lifecycle steering validates targets uniformly across direct and factory r
 	factory({ action: "resume", factory_id: pub.factory_id, authority });
 	factory({ action: "submit", factory_id: pub.factory_id, reference: "steer-ref-1", brief: "Implement safely.", authority });
 	const launched = await factory({ action: "launch", factory_id: pub.factory_id, authority });
+	const originalStatus = sf.service.status.bind(sf.service);
+	let statusCalls = 0;
+	sf.service.status = ((taskId: string, cwd?: string) => { statusCalls++; return originalStatus(taskId, cwd); }) as typeof sf.service.status;
+	const callsBeforeFirstInspect = statusCalls;
 	const beforeInspect = factory({ action: "inspect", factory_id: pub.factory_id });
+	const callsPerInspect = statusCalls - callsBeforeFirstInspect;
+	assert.equal(beforeInspect.steering_runs, undefined, "runs with no steering notes emit no zero-count projection");
 	const factoryNote = sf.service.addSteeringNote(launched.task_id, "build", "Check /srv/private/factory-token edge cases.", sf.cwd);
 	assert.equal(factoryNote.state, "pending");
 	assert.equal(sf.service.listSteeringNotes(launched.task_id, { cwd: sf.cwd }).length, 1);
+	const callsBeforeAfterInspect = statusCalls;
 	const afterInspect = factory({ action: "inspect", factory_id: pub.factory_id });
+	assert.equal(statusCalls - callsBeforeAfterInspect, callsPerInspect, "steering inspection must not repeat full status reads");
 	assert.deepEqual(afterInspect.definition, beforeInspect.definition, "inspection must not mutate a factory definition version");
 	assert.deepEqual(afterInspect.versions, beforeInspect.versions, "inspection must not publish or rebind a factory definition version");
 	const inspectedRun = afterInspect.steering_runs?.find((run: any) => run.task_id === launched.task_id);
@@ -523,6 +531,31 @@ test("lifecycle steering validates targets uniformly across direct and factory r
 	assert.equal(inspectedRun?.steering.notes[0]?.note_id, factoryNote.note_id);
 	assert.equal(inspectedRun?.steering.notes[0]?.text, "Check [redacted-path] edge cases.");
 	assert.doesNotMatch(JSON.stringify(inspectedRun?.steering), /factory-token/);
+
+	const steeringDir = join(launched.manifest.session_dir, "steering");
+	const notePath = steering.steeringNotePath(launched.manifest.session_dir, factoryNote.note_id);
+	const noteRecord = JSON.parse(readFileSync(notePath, "utf8"));
+	atomicJson(notePath, { ...noteRecord, run_token: "unauthorized-token" });
+	const mismatchInspection = factory({ action: "inspect", factory_id: pub.factory_id });
+	const mismatchedRun = mismatchInspection.steering_runs?.find((run: any) => run.task_id === launched.task_id);
+	assert.equal(mismatchedRun?.steering.available, false);
+	assert.match(mismatchedRun?.steering.error ?? "", /run_token mismatch/);
+	assert.deepEqual(mismatchInspection.uncertainty, afterInspect.uncertainty, "Steering token mismatch must not make factory evidence uncertain");
+	atomicJson(notePath, noteRecord);
+	writeFileSync(join(steeringDir, "stray.txt"), "not a steering record");
+	const callsBeforeCorruptInspect = statusCalls;
+	const corruptInspection = factory({ action: "inspect", factory_id: pub.factory_id });
+	assert.equal(statusCalls - callsBeforeCorruptInspect, callsPerInspect, "corrupt notes must not cause a duplicate status read");
+	const corruptRun = corruptInspection.steering_runs?.find((run: any) => run.task_id === launched.task_id);
+	assert.equal(corruptRun?.steering.available, false);
+	assert.equal(corruptRun?.steering.unavailable_reason, "run_evidence_unavailable");
+	assert.match(corruptRun?.steering.error ?? "", /stray\.txt/);
+	assert.deepEqual(corruptInspection.uncertainty, afterInspect.uncertainty, "corrupt Steering records must not make factory evidence uncertain");
+	assert.deepEqual(corruptInspection.attempts[0]?.uncertainty, afterInspect.attempts[0]?.uncertainty);
+	assert.doesNotThrow(() => factory({ action: "inspect", factory_id: pub.factory_id }), "the inspection backing factory queue remains readable");
+	assert.throws(() => sf.service.listSteeringNotes(launched.task_id, { cwd: sf.cwd }), /stray\.txt/, "/bootsteer continues to report malformed durable records explicitly");
+	rmSync(join(steeringDir, "stray.txt"));
+
 	const removedManifest = sf.service.store.load(launched.task_id, sf.cwd);
 	sf.service.store.save({ ...removedManifest, session_dir_removed: true, session_files_deleted: true });
 	const removedInspection = factory({ action: "inspect", factory_id: pub.factory_id });
@@ -578,6 +611,23 @@ test("bootstrap_status and bootstrap_report expose scrubbed steering projections
 	assert.match(report.content[0].text, /Per-node counts: build \(0 pending, 1 consumed\)/);
 	assert.match(readFileSync(report.details.report_md, "utf8"), /Per-node counts: build \(0 pending, 1 consumed\)/);
 
+	const emptyManifest = seedRunManifest(f.store, f.cwd, "visibility-empty", {
+		topology: "graph",
+		nodes: [{ node_id: "build", instance_id: "empty-build", persona_name: "implementer" }],
+	});
+	atomicJson(resultPath(emptyManifest.session_dir, "empty-build"), completionRecord({
+		version: emptyManifest.version, task_id: emptyManifest.task_id, instance_id: "empty-build",
+		node_id: "build", persona_name: "implementer", attempt_id: "empty-build",
+	} as WorkerConfig, { agent_name: "implementer", node_id: "build", status: "success", summary: "Done", detail: "Built safely." }, "not_required", new Date().toISOString()));
+	const emptyStatus = await f.tools.get("bootstrap_status").execute("status-empty", { task_id: emptyManifest.task_id }, undefined, undefined, f.ctx);
+	assert.equal(Object.hasOwn(emptyStatus.details, "steering"), false);
+	assert.equal(Object.hasOwn(emptyStatus.details.agents[0], "pending_steering"), false);
+	assert.doesNotMatch(emptyStatus.content[0].text, /Steering notes/);
+	const emptyReport = await f.tools.get("bootstrap_report").execute("report-empty", { task_id: emptyManifest.task_id, write_markdown: true }, undefined, undefined, f.ctx);
+	assert.equal(Object.hasOwn(emptyReport.details, "steering"), false);
+	assert.doesNotMatch(emptyReport.content[0].text, /Steering notes/);
+	assert.doesNotMatch(readFileSync(emptyReport.details.report_md, "utf8"), /Steering notes/);
+
 	const boundedManifest = seedRunManifest(f.store, f.cwd, "visibility-bounded", {
 		topology: "graph",
 		nodes: [{ node_id: "build", instance_id: "bounded-build", persona_name: "implementer" }],
@@ -589,6 +639,33 @@ test("bootstrap_status and bootstrap_report expose scrubbed steering projections
 	assert.equal(bounded.details.steering.notes.length, 100);
 	assert.equal(bounded.details.steering.truncated, true);
 	assert.match(bounded.content[0].text, /1 additional note\(s\) omitted/);
+	assert.equal((bounded.content[0].text.match(/Bounded summary \d+/g) ?? []).length, 10);
+	assert.match(bounded.content[0].text, /Bounded summary 91/);
+	assert.match(bounded.content[0].text, /Bounded summary 100/);
+	assert.doesNotMatch(bounded.content[0].text, /Bounded summary 90/);
+
+	const corruptManifest = seedRunManifest(f.store, f.cwd, "visibility-corrupt", {
+		topology: "graph",
+		nodes: [{ node_id: "build", instance_id: "corrupt-build", persona_name: "implementer" }],
+	});
+	f.service.addSteeringNote(corruptManifest.task_id, "build", "Keep the error explicit.", f.cwd);
+	atomicJson(resultPath(corruptManifest.session_dir, "corrupt-build"), completionRecord({
+		version: corruptManifest.version, task_id: corruptManifest.task_id, instance_id: "corrupt-build",
+		node_id: "build", persona_name: "implementer", attempt_id: "corrupt-build",
+	} as WorkerConfig, { agent_name: "implementer", node_id: "build", status: "success", summary: "Done", detail: "Built safely." }, "not_required", new Date().toISOString()));
+	writeFileSync(join(corruptManifest.session_dir, "steering", "stray.txt"), "corrupt");
+	const corruptStatus = f.service.status(corruptManifest.task_id, f.cwd);
+	assert.equal(corruptStatus.steering?.available, false);
+	assert.equal(corruptStatus.steering?.unavailable_reason, "run_evidence_unavailable");
+	assert.match(corruptStatus.steering?.error ?? "", /stray\.txt/);
+	assert.doesNotThrow(() => f.service.statusWithCleanup(corruptManifest.task_id, f.cwd));
+	assert.throws(() => f.service.listSteeringNotes(corruptManifest.task_id, { cwd: f.cwd }), /stray\.txt/);
+	const corruptToolStatus = await f.tools.get("bootstrap_status").execute("status-corrupt", { task_id: corruptManifest.task_id }, undefined, undefined, f.ctx);
+	assert.equal(corruptToolStatus.details.steering.unavailable_reason, "run_evidence_unavailable");
+	assert.match(corruptToolStatus.content[0].text, /stray\.txt/);
+	const corruptReport = await f.tools.get("bootstrap_report").execute("report-corrupt", { task_id: corruptManifest.task_id }, undefined, undefined, f.ctx);
+	assert.equal(corruptReport.details.steering.unavailable_reason, "run_evidence_unavailable");
+	assert.match(corruptReport.content[0].text, /stray\.txt/);
 
 	const removed = seedRunManifest(f.store, f.cwd, "visibility-deleted", { sessionDirRemoved: true, status: "cleaned", phase: "cleaned" });
 	const unavailable = await f.tools.get("bootstrap_status").execute("status-deleted", { task_id: removed.task_id }, undefined, undefined, f.ctx);
@@ -601,6 +678,7 @@ test("bootstrap_status and bootstrap_report expose scrubbed steering projections
 
 	const missing = seedRunManifest(f.store, f.cwd, "visibility-missing", { status: "cleaned", phase: "cleaned" });
 	rmSync(missing.session_dir, { recursive: true, force: true });
+	assert.throws(() => f.service.status(missing.task_id, f.cwd), /ENOENT|no such file/i, "ordinary status remains strict for evidence/eligibility callers");
 	const missingStatus = await f.tools.get("bootstrap_status").execute("status-missing", { task_id: missing.task_id }, undefined, undefined, f.ctx);
 	assert.deepEqual(missingStatus.details.steering, { available: false, unavailable_reason: "session_dir_removed" });
 	const missingReport = await f.tools.get("bootstrap_report").execute("report-missing", { task_id: missing.task_id }, undefined, undefined, f.ctx);

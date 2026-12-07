@@ -336,7 +336,8 @@ export type SteeringProjection =
 		nodes: Array<{ node_id: string; pending: number; consumed: number }>;
 		notes: SteeringDisplayNote[];
 	}
-	| { available: false; unavailable_reason: "session_dir_removed" | "run_evidence_unavailable" };
+	| { available: false; unavailable_reason: "session_dir_removed" }
+	| { available: false; unavailable_reason: "run_evidence_unavailable"; error: string };
 
 /** Read-only report of a factory-managed run. `complete` is true only when every node's outcome is recorded and nothing is pending or in error. */
 export interface ReadOnlyReport {
@@ -3192,6 +3193,12 @@ export class BootstrapService {
 
 	status(taskId: string, cwd?: string): RunStatus {
 		this.assertSafeManagedFallbackManifest(taskId, cwd);
+		return this.readStatus(this.observeManifest(this.store.load(taskId, cwd)));
+	}
+
+	/** Visibility-only read that can render an explicit unavailable result after session files are removed. */
+	statusForVisibility(taskId: string, cwd?: string): RunStatus {
+		this.assertSafeManagedFallbackManifest(taskId, cwd);
 		return this.readStatus(this.observeManifest(this.store.load(taskId, cwd, true)));
 	}
 
@@ -3417,7 +3424,7 @@ export class BootstrapService {
 		});
 	}
 
-	private steeringProjection(manifest: BootstrapManifest, agents: AgentState[], outcome: RunOutcome): SteeringProjection {
+	private steeringProjection(manifest: BootstrapManifest, agents: AgentState[], outcome: RunOutcome): SteeringProjection | undefined {
 		if (manifest.session_dir_removed) return { available: false, unavailable_reason: "session_dir_removed" };
 		const cancelled = readRunCancelRecordSafe(manifest.session_dir, manifest.task_id);
 		// readStatus already reports corrupt cancellation evidence as a worker error; projection must not hide that existing status.
@@ -3444,8 +3451,25 @@ export class BootstrapService {
 				error: agent.error,
 			});
 		}
-		const records = readSteeringRecords(manifest.session_dir, { task_id: manifest.task_id, run_token: manifest.token });
+		let records: ReturnType<typeof readSteeringRecords>;
+		try {
+			records = readSteeringRecords(manifest.session_dir, { task_id: manifest.task_id, run_token: manifest.token });
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException)?.code === "ENOENT" && !existsSync(manifest.session_dir)) {
+				return { available: false, unavailable_reason: "session_dir_removed" };
+			}
+			return {
+				available: false,
+				unavailable_reason: "run_evidence_unavailable",
+				error: scrubSteeringNoteText(errorMessage(error), {
+					maxChars: STEERING_DISPLAY_MAX_CHARS,
+					blockedPaths: [manifest.project_cwd, manifest.session_dir],
+					redactGenericPaths: true,
+				}),
+			};
+		}
 		const projected = projectSteeringNotes(records, runContext, nodesByInstance);
+		if (projected.length === 0) return undefined;
 		const counts = { pending: 0, consumed: 0, cancelled: 0, unconsumed: 0 };
 		for (const note of projected) counts[note.state]++;
 		const perNode = new Map(manifest.pane_manifest.map(entry => [entry.node_id, { node_id: entry.node_id, pending: 0, consumed: 0 }]));
@@ -3455,7 +3479,7 @@ export class BootstrapService {
 			if (note.state === "pending") node.pending++;
 			else if (note.state === "consumed") node.consumed++;
 		}
-		const notes: SteeringDisplayNote[] = projected.slice(0, 100).map(note => ({
+		const notes: SteeringDisplayNote[] = projected.slice(-100).map(note => ({
 			note_id: note.note_id,
 			node_id: note.node_id,
 			state: note.state,
@@ -4442,7 +4466,8 @@ export class BootstrapService {
 			manifest, results, pending: pending.filter(node => !settledByReview.has(node) && !settledPending.has(node) && !deadFeedbackMembers.has(node)),
 			delivery_errors: deliveryErrors, worker_errors: workerErrors, agents, outcome,
 		};
-		status.steering = this.steeringProjection(manifest, agents, outcome);
+		const steering = this.steeringProjection(manifest, agents, outcome);
+		if (steering) status.steering = steering;
 		const cleanupEval = this.evaluateAutomaticCleanup(status);
 		if (!cleanupEval.ready && cleanupEval.waitReason) status.cleanup_wait_reason = cleanupEval.waitReason;
 		return status;
@@ -4542,7 +4567,7 @@ export class BootstrapService {
 	 * Block until the run settles (no pending agents), needs attention (any worker or delivery error,
 	 * a failed or cleaned run), or the wait expires. Replaces turn-by-turn polling by the dispatcher.
 	 */
-	async waitForStatus(taskId: string, waitMs: number, cwd?: string, signal?: AbortSignal): Promise<RunStatus & { timed_out: boolean }> {
+	async waitForStatus(taskId: string, waitMs: number, cwd?: string, signal?: AbortSignal, allowMissingSessionForVisibility = false): Promise<RunStatus & { timed_out: boolean }> {
 		if (!Number.isInteger(waitMs) || waitMs < 0 || waitMs > MAX_WAIT_MS) throw new Error(`wait_ms must be an integer between 0 and ${MAX_WAIT_MS}`);
 		checkAbort(signal);
 		const deadline = this.now() + waitMs;
@@ -4551,7 +4576,9 @@ export class BootstrapService {
 		let settleHoldWallDeadline: number | undefined;
 		for (;;) {
 			const managed = this.isFactoryManagedRun(taskId, cwd);
-			let status = managed ? this.status(taskId, cwd) : await this.statusWithCleanup(taskId, cwd, undefined, signal);
+			let status = managed
+				? (allowMissingSessionForVisibility ? this.statusForVisibility(taskId, cwd) : this.status(taskId, cwd))
+				: await this.statusWithCleanup(taskId, cwd, undefined, signal, allowMissingSessionForVisibility);
 			const expired = managed ? [] : status.agents.filter(agent => agent.execution === "running" && agent.deadline_exceeded && !agent.cancelling);
 			if (expired.length) {
 				for (const agent of expired) {
@@ -4562,7 +4589,7 @@ export class BootstrapService {
 						signal,
 					});
 				}
-				status = await this.statusWithCleanup(taskId, cwd, undefined, signal);
+				status = await this.statusWithCleanup(taskId, cwd, undefined, signal, allowMissingSessionForVisibility);
 			}
 			const baseSettled = !status.pending.length || status.worker_errors.length > 0 || status.delivery_errors.length > 0
 				|| status.manifest.status === "error" || status.manifest.status === "cleaned" || !!status.manifest.session_dir_removed;
@@ -4723,7 +4750,7 @@ export class BootstrapService {
 		if (!this.isFactoryManagedRun(taskId, cwd)) {
 			throw new Error(`Run "${taskId}" is not factory-managed; use bootstrap_report to persist a standalone report`);
 		}
-		const status = this.status(taskId, cwd);
+		const status = this.statusForVisibility(taskId, cwd);
 		const manifest = status.manifest;
 		const results = this.assembleReportEntries(status, undefined, { allowUnreported: true });
 		const reported = new Set(results.map(entry => entry.node_id));
@@ -4735,7 +4762,9 @@ export class BootstrapService {
 		if (manifest.status === "error") issues.push(manifest.error ? `Run error: ${manifest.error}` : `Run is in error state (${manifest.phase})`);
 		else if (manifest.status !== "applied") issues.push(`Run status is ${manifest.status}/${manifest.phase}, not a released run`);
 		if (manifest.session_dir_removed) issues.push(manifest.session_files_deleted ? "Session files were explicitly deleted; recorded results are unavailable" : "Session files are unavailable (the project directory is missing); recorded results are unavailable");
-		if (status.steering && !status.steering.available) issues.push("Steering notes are unavailable because session files were removed");
+		if (status.steering && !status.steering.available) issues.push(status.steering.unavailable_reason === "session_dir_removed"
+			? "Steering notes are unavailable because session files were removed"
+			: `Steering notes are unavailable: ${status.steering.error}`);
 		if (status.pending.length) issues.push(`Pending: ${status.pending.join(", ")}`);
 		for (const error of status.delivery_errors) issues.push(`Delivery error: ${error}`);
 		for (const error of status.worker_errors) issues.push(`Worker error: ${error}`);
@@ -4887,13 +4916,16 @@ export class BootstrapService {
 	}
 
 	/** Read and, for an eligible run, evaluate automatic cleanup under the dispatcher run lock. */
-	statusWithCleanup(taskId: string, cwd?: string, onCleaned?: (status: RunStatus) => void, signal?: AbortSignal): RunStatus | Promise<RunStatus> {
+	statusWithCleanup(taskId: string, cwd?: string, onCleaned?: (status: RunStatus) => void, signal?: AbortSignal, allowMissingSessionForVisibility = false): RunStatus | Promise<RunStatus> {
 		checkAbort(signal);
-		const observed = this.status(taskId, cwd);
+		const observed = allowMissingSessionForVisibility ? this.statusForVisibility(taskId, cwd) : this.status(taskId, cwd);
+		if (allowMissingSessionForVisibility && observed.manifest.session_dir_removed) return observed;
 		if (this.isFactoryManagedRun(taskId, cwd, observed.manifest)) return observed;
 		if (!this.evaluateAutomaticCleanup(observed).ready) return observed;
 		return withRunLock(join(this.store.indexRoot, taskId), async () => {
-			const manifest = this.reconcile(this.store.load(taskId, cwd), true);
+			const loaded = this.store.load(taskId, cwd, allowMissingSessionForVisibility);
+			if (allowMissingSessionForVisibility && loaded.session_dir_removed) return this.readStatus(this.observeManifest(loaded));
+			const manifest = this.reconcile(loaded, true);
 			const status = this.readStatus(manifest);
 			if (!this.evaluateAutomaticCleanup(status).ready) return status;
 
