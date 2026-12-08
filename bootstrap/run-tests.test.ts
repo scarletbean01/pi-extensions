@@ -39,7 +39,7 @@ test("a suite runs on isolated Pi state and passes through its exit status", { t
 	if (!gate(t, spawnReady)) return;
 	const dir = fixtureDir(t, {
 		"a.test.ts": `import test from "node:test"; import assert from "node:assert/strict"; import { homedir } from "node:os";
-			test("env is isolated", () => { assert.match(process.env.PI_CODING_AGENT_DIR, /bootstrap-host-/); assert.match(homedir(), /bootstrap-host-/); assert.equal(process.env.OPENAI_API_KEY, undefined); });`,
+			test("env is isolated and Node's test timeout is forwarded", () => { assert.match(process.env.PI_CODING_AGENT_DIR, /bootstrap-host-/); assert.match(homedir(), /bootstrap-host-/); assert.equal(process.env.OPENAI_API_KEY, undefined); assert.ok(process.execArgv.includes("--test-timeout=30000")); });`,
 		"runtime-b.test.ts": `import test from "node:test"; test("must not run in deterministic", () => { throw new Error("wrong suite"); });`,
 	});
 	const result = await runSuite({ suite: "deterministic", dir, env: { ...process.env, OPENAI_API_KEY: "leak-me" }, timeoutMs: 30_000, out: quiet });

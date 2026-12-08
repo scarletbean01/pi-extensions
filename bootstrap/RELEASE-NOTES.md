@@ -6,6 +6,13 @@
 - **Execution contract:** The contract and settle reminder distinguish `partial` (usable work with non-mandatory criteria unmet) from `failure` (no usable result or a mandatory criterion failed). An Agent reports a blocker only while it can still act; unexpected termination is recorded externally. Descriptions for `bootstrap_complete`, `bootstrap_read_input`, `bootstrap_verify`, and `bootstrap_request_direction` are shorter; parameter names, types, optionality, and validation are unchanged.
 - **Upgrade:** Unlaunched staged plans from before the upgrade report drift on first launch after upgrading; create a fresh dry run. Published factory definition versions keep their recorded Allowed skills, including ambient inheritance if recorded. Newly published versions record the resolved Allowed skills and context-file policy; versions without a context-file policy continue to load repository context files. See [factory version policies](../docs/factory-versions.md).
 
+# Runtime Steering notes
+
+## What is new
+
+- **Human-authored `/bootsteer` for Direct runs and Software factory runs:** Operators can use a guided picker/editor or inline commands to add, list, and cancel durable **Steering notes** for eligible Agent nodes. Notes queue for Waiting and Parked nodes, arrive mid-flight for Running nodes, and remain queued during Human wait until its Direction request is answered and consumed. Command nodes and terminal nodes are not steerable; notes stay within the node's assignment, write scope, Risk lane, and Decision node Verdict rules and never mutate `systemPrompt` or a Factory definition version ([ADR 0005](../docs/adr/0005-stable-prompt-prefix-and-immutable-loop-system-prompt.md), [ADR 0009](../docs/adr/0009-file-backed-steering-notes-in-turn-messages.md)).
+- **Auditable across operator surfaces and Host backends:** File-backed notes behave the same on `herdr` and `hc`. `/bootgraph`, `bootstrap_status`, `bootstrap_report`, and `/factory inspect` expose steering state; the read-only Factory Web Viewer displays scrubbed notes in live, inspect, and output views over `GET`-only routes. Consumed notes on finished factory runs also qualify for human-reviewed Constraint proposals. Default cleanup retains steering records; deleting session files requires explicit `delete_session_files: true`.
+
 # Command-node review loops and graph widget fixes
 
 ## What is new

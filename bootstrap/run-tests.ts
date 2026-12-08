@@ -6,7 +6,7 @@
  *   node bootstrap/run-tests.ts live            # independent opt-ins: real Herdr or an isolated hc core
  *   node bootstrap/run-tests.ts all             # deterministic + runtime (never live)
  *
- * Flags: --strict (same as PI_BOOTSTRAP_TEST_STRICT=1: missing capabilities fail instead of being skipped), --timeout-ms <n>.
+ * Flags: --strict (same as PI_BOOTSTRAP_TEST_STRICT=1: missing capabilities fail instead of being skipped), --timeout-ms <n> (also applied as Node's per-test timeout).
  * Files are assigned to suites by name: `live-*.test.ts`, `runtime-*.test.ts`, everything else `*.test.ts` is deterministic.
  * Exit status 0 means every selected test passed; skipped tests are printed as UNVERIFIED and are not coverage.
  */
@@ -106,7 +106,7 @@ export async function runSuite(options: SuiteOptions): Promise<SuiteResult> {
 	let output = "";
 	let timedOut = false;
 	try {
-		const group = spawnGroup(process.execPath, ["--test", ...files.map(name => join(options.dir, name))], { cwd: options.dir, env });
+		const group = spawnGroup(process.execPath, ["--test", `--test-timeout=${timeoutMs}`, ...files.map(name => join(options.dir, name))], { cwd: options.dir, env });
 		const collect = (data: Buffer) => { const text = data.toString(); output += text; options.out?.write(text); };
 		group.child.stdout.on("data", collect);
 		group.child.stderr.on("data", collect);

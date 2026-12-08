@@ -763,3 +763,67 @@ test("steering docs in README.md and HOST.md document active mid-flight delivery
 		assert.match(doc, /unseen|message_start|context/i, `${label} must document unseen poll-claim guard/delivery tracking`);
 	}
 });
+
+test("/bootsteer registration, help, cross-surface docs, and both Host backends stay aligned", () => {
+	const dispatcher = registeredDispatcherSurface();
+	const command = dispatcher.commands.get("bootsteer");
+	assert.ok(command, "Bootstrap must register the human-only /bootsteer command");
+	const help = command.description ?? "";
+	for (const syntax of [
+		"/bootsteer [task_id] <node_id> <instruction>",
+		"/bootsteer list [task_id] [node_id]",
+		"/bootsteer cancel [task_id] [note_id]",
+	]) assert.ok(help.includes(syntax), `/bootsteer help must include ${syntax}`);
+	assert.match(help, /human-authored runtime steering notes/i);
+	assert.match(readme, /`\/bootsteer list`[^.]*any known `task_id`, including a finished run/i, "list must accept known finished task IDs even though inline adds require an active run");
+	assert.equal(dispatcher.tools.has("bootstrap_steer"), false, "Steering remains human-authored, with no coordinator LLM tool");
+
+	for (const [label, doc] of [
+		["bootstrap/README.md", readme],
+		["docs/factory-guide.md", factoryGuide],
+		["docs/factory-web-viewer.md", viewerDoc],
+		["bootstrap/RELEASE-NOTES.md", releaseNotes],
+	] as const) {
+		assert.match(doc, /\/bootsteer|Steering notes/i, `${label} must cover Steering notes`);
+		assert.match(doc, /\bherdr\b/i, `${label} must account for the herdr Host backend`);
+		assert.match(doc, /\bhc\b/i, `${label} must account for the hc Host backend`);
+	}
+
+	for (const [label, doc] of [["bootstrap/README.md", readme], ["bootstrap/HOST.md", host]] as const) {
+		for (const lifecycleState of ["Waiting", "Parked", "Running", "Human wait"]) {
+			assert.match(doc, new RegExp(lifecycleState, "i"), `${label} must describe ${lifecycleState} steering behavior`);
+		}
+		assert.match(doc, /Command nodes[\s\S]*terminal/i, `${label} must exclude Command and terminal nodes`);
+		assert.match(doc, /ADR 0005[\s\S]*ADR 0009|ADR 0009[\s\S]*ADR 0005/, `${label} must preserve both prompt and steering ADR behavior`);
+		assert.match(doc, /delete_session_files=true/, `${label} must describe explicit session-file deletion`);
+	}
+
+	assert.match(factoryGuide, /Software factory[\s\S]*Factory definition version[\s\S]*\/factory inspect[\s\S]*Constraint proposals/i);
+	assert.match(factoryGuide, /up to 100 notes per run/i);
+	const viewerSteering = /^### Steering notes\n([\s\S]*?)(?=^### |^---)/m.exec(viewerDoc)?.[1] ?? "";
+	assert.ok(viewerSteering, "Factory Web Viewer guide must have a Steering notes section");
+	for (const term of ["live", "inspect", "output", "scrubbed", "GET", "405 Method Not Allowed", "session_dir_removed", "evidence unavailable"]) {
+		assert.ok(viewerSteering.includes(term), `Factory Web Viewer Steering notes section missing ${term}`);
+	}
+	for (const term of ["Direct runs", "Software factory runs", "/bootgraph", "Factory Web Viewer", "`GET`-only", "Constraint proposals"]) {
+		assert.ok(releaseNotes.includes(term), `Release notes must summarize steering across ${term}`);
+	}
+});
+
+test("model-facing descriptions enforce the Steering note glossary's avoided synonyms", () => {
+	const avoidedMatch = /\*\*Steering note\*\*:[\s\S]*?_Avoid_:\s*([^\n]+)/.exec(glossary);
+	assert.ok(avoidedMatch, "GLOSSARY.md must retain the Steering note avoided-synonym list");
+	const avoided = avoidedMatch[1]!.split(",").map(term => term.trim()).filter(Boolean);
+	assert.ok(avoided.length > 0);
+	const escaped = avoided.map(term => term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+	const forbidden = new RegExp(`\\b(?:${escaped.join("|")})\\b`, "i");
+	const dispatcher = registeredDispatcherSurface();
+	const worker = registeredWorkerSurface();
+	const descriptions = [
+		...Array.from(dispatcher.tools.values()).flatMap(tool => [tool.description, ...collectDescriptions(tool.parameters)]),
+		...Array.from(worker.tools.values()).flatMap(tool => [tool.description, ...collectDescriptions(tool.parameters)]),
+	];
+	for (const description of descriptions) {
+		assert.doesNotMatch(description, forbidden, `Model-facing description uses avoided Steering note vocabulary: ${description}`);
+	}
+});
