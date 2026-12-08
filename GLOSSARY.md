@@ -231,3 +231,11 @@ _Avoid_: Dynamic prompt patch, per-node rule
 **Constraint proposal**:
 A persisted candidate rule (`add` or `retire`) recorded in `factory_constraint_proposals` (schema version 12) after a finished factory run that required at least one revision or human intervention (a **Direction request** or consumed **Steering note**), carrying provenance (`run_id`, `attempt_id`, `evidence_ref`), optional `conflicting_ids`, deterministic normalization digest, and outcome (`pending`, `confirmed`, `rejected`, or `dropped_duplicate`). Only human confirmation (`/factory review-proposal`, `/factory retire-constraint`, or `/factory resolve-conflict`) can write, retire, or abandon entries in `.pi/constraints.json`.
 _Avoid_: Auto-applied rule, silent rule change
+
+**Write scope**:
+The repository paths a **Node** is authorized to modify during an **Attempt**, checked mechanically against observed working-tree changes and distinct from advisory writer serialization.
+_Avoid_: File lock, sandbox, ownership (for mechanical path enforcement)
+
+**Factory blueprint**:
+A reusable starter plan and **Persona** set used to pre-populate a draft before publishing an immutable **Factory definition version** for a **Software factory**.
+_Avoid_: Droid, preset, workflow template

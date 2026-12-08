@@ -1,0 +1,31 @@
+# Wayfinder: Factory alignment
+
+## Destination
+
+Buildable specifications for aligning the Bootstrap **Software factory** across the local-engine arc (`P0`–`P3` of [`docs/factory-alignment-roadmap.md`](../../docs/factory-alignment-roadmap.md)): a typechecked and modularized verification substrate with scalable working-tree snapshots and mechanical **Write scope** enforcement (`P0`), **Factory blueprints** with protected specification tests and upstream acceptance-gap auditing (`P1`), two-half throughput and quality/value telemetry (`P2`), and digest-pinned lazy institutional memory with held-out proposal checks (`P3`).
+
+## Notes
+
+- Consult [`GLOSSARY.md`](../../GLOSSARY.md), [`docs/factory-alignment-roadmap.md`](../../docs/factory-alignment-roadmap.md), [`docs/factory-guide.md`](../../docs/factory-guide.md), [`GRAPH-SPEC.md`](../../GRAPH-SPEC.md), [`bootstrap/README.md`](../../bootstrap/README.md), and [`docs/adr/`](../../docs/adr/) (`0001`–`0009`); verify current source files rather than relying on older `.scratch/` plans.
+- Consult the engineering `wayfinder`, `domain-modeling`, `codebase-design`, and `prototype` guides plus the productivity `grilling` guide when working tickets on this map.
+- **Tracker convention:** Local markdown under `.scratch/factory-alignment/` (`map.md` + `issues/NN-<slug>.md`). Refer to every ticket by its full title wrapping its link, never by bare numbers or slugs.
+- **Phase-sliced graduation:** Self-contained phase clusters (starting with the `P0` verification and structural substrate once its four tickets resolve) may graduate directly to `to-spec` → `to-tickets` without waiting for downstream `P1`–`P3` decisions to clear.
+- **Standing architectural guardrails:** Preserve ADRs `0001`–`0009`, batch any justified `factories.sqlite` (currently `v13`) or `manifest.json` / `WorkerCompletion` (currently `v9`) schema changes deliberately rather than bumping per feature, and keep dispatcher LLM tools within the 8-tool / `24,882`-character serialized ceiling in [`bootstrap/tools.test.ts`](../../bootstrap/tools.test.ts) unless a resolved decision explicitly justifies an ADR and budget change.
+- **Settled prior art:** Runtime **Steering notes** (`/bootsteer`, [ADR 0009](../../docs/adr/0009-file-backed-steering-notes-in-turn-messages.md), [`.scratch/node-steering-notes/`](../node-steering-notes/spec.md)) are shipped on `main` (`46eafd1`); downstream telemetry and **Constraint proposal** decisions consume their durable `steering/` records as-is.
+- **Forward compatibility with worktrees:** Even though multi-worktree concurrency is out of scope for this map, `P0` snapshot and **Write scope** decisions must not hardcode single-checkout assumptions that would block per-run git worktrees later.
+
+## Decisions so far
+
+<!-- the index: one line per closed ticket, enough to judge relevance, then zoom the link for the detail the ticket holds -->
+
+## Not yet specified
+
+- Exact starter **Factory blueprint** catalog, **Persona** distribution location (bundled reference templates vs. `/factory publish` interactive scaffolding), and scratchpad mutation-probe conventions once loop topology and **Write scope** enforcement settle.
+- Coordinated storage and manifest migration batching plan across `P0`–`P3`, combining any new persisted fields required by **Write scope**, attempt token ledgers, post-settlement outcome markers, and digest-pinned institutional memory into minimal version bumps.
+- Whether path-derived **Risk lanes** remain strictly approval-depth gates at **Decision nodes** or ever influence conditional node skipping while lazy node launch remains out of scope.
+
+## Out of scope
+
+- Re-designing or modifying `/bootsteer` runtime **Steering notes** ([ADR 0009](../../docs/adr/0009-file-backed-steering-notes-in-turn-messages.md)), which are already implemented and merged on `main`.
+- `P4` boundary expansions from [`docs/factory-alignment-roadmap.md`](../../docs/factory-alignment-roadmap.md): per-run git worktree concurrency (`workspace_strategy: "worktree"`), Linux OS worker sandboxing (`bwrap`/Landlock/cgroups), and external Jira/Linear/GitHub intake or draft-PR CLI adapters.
+- Autonomous post-merge deployment, autonomous incident remediation, or unattended comment-triggered PR auto-fix loops (`/autofix-pr`-style workflows).
