@@ -962,6 +962,42 @@ test("implicit steering discovery fails for corrupt local-only runs with session
 	assert.throws(() => f.service.listSteerableRuns(f.cwd), /known-but-unreadable|JSON|manifest/i);
 });
 
+test("steering discovery skips indexed runs with missing session folders and explicit task IDs explain why they cannot be steered", async t => {
+	const f = setupDispatcherEnv(t);
+	const stale = seedRunManifest(f.store, f.cwd, "stale-missing-session");
+	const healthy = seedRunManifest(f.store, f.cwd, "healthy-after-stale");
+	rmSync(stale.session_dir, { recursive: true, force: true });
+
+	assert.deepEqual(
+		f.service.listSteerableRuns(f.cwd, { failOnUnreadableLocalEvidence: true }).map(run => run.task_id),
+		[healthy.task_id],
+		"a genuinely missing indexed session folder must not hide other steerable runs",
+	);
+	assert.equal(f.service.isSteerableRun(stale.task_id, f.cwd), false);
+	assert.throws(
+		() => f.service.addSteeringNote(stale.task_id, "build", "Cannot be delivered", f.cwd),
+		/session folder no longer exists/i,
+	);
+
+	f.notifications.length = 0;
+	await f.commands.get("bootsteer").handler(`${stale.task_id} build Explicit stale target`, f.ctx);
+	assert.equal(f.notifications.at(-1)?.[1], "error");
+	assert.match(f.notifications.at(-1)?.[0] ?? "", /session folder no longer exists/i);
+
+	const symlinked = seedRunManifest(f.store, f.cwd, "symlinked-session");
+	rmSync(symlinked.session_dir, { recursive: true, force: true });
+	symlinkSync(healthy.session_dir, symlinked.session_dir);
+	assert.throws(() => f.service.listSteerableRuns(f.cwd), /symlink/i, "a symlinked session folder is an error, not a missing folder");
+
+	const unsafeProject = join(f.root, "unsafe-project");
+	mkdirSync(unsafeProject, { recursive: true });
+	const danglingParent = seedRunManifest(f.store, unsafeProject, "dangling-session-parent");
+	const sessionsRoot = join(unsafeProject, ".pi", "agent-sessions");
+	rmSync(sessionsRoot, { recursive: true, force: true });
+	symlinkSync(join(unsafeProject, ".pi", "missing-sessions"), sessionsRoot);
+	assert.throws(() => f.service.isSteerableRun(danglingParent.task_id), /symlink/i, "a dangling symlinked parent is not a genuinely missing session folder");
+});
+
 test("/bootsteer non-interactive ambiguity errors require an explicit task_id", async t => {
 	const f = setupDispatcherEnv(t);
 	seedRunManifest(f.store, f.cwd, "noninteractive-a");

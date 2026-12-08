@@ -6084,13 +6084,39 @@ export class BootstrapService {
 		return canonical(a) === canonical(b);
 	}
 
+	private sessionFolderMissing(manifest: BootstrapManifest): boolean {
+		assertNoSymlinkPath(manifest.session_dir);
+		if (manifest.session_dir_removed) return true;
+		try {
+			lstatSync(manifest.session_dir);
+			return false;
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return true;
+			throw error;
+		}
+	}
+
 	private steeringContext(taskId: string, cwd?: string): {
 		status: RunStatus;
 		runContext: SteeringRunContext;
 		nodesByInstance: Map<string, SteeringNodeState>;
 	} {
 		assertTaskId(taskId);
-		const status = this.status(taskId, cwd);
+		const storedManifest = this.store.load(taskId, cwd, true);
+		if (storedManifest.session_dir_removed) {
+			try { this.sessionFolderMissing(storedManifest); }
+			catch (error) { throw new Error(`Cannot inspect run "${taskId}" for steering: ${errorMessage(error)}`); }
+			throw new Error(`Run "${taskId}" session folder no longer exists; steering is unavailable`);
+		}
+		let status: RunStatus;
+		try {
+			status = this.status(taskId, cwd);
+		} catch (error) {
+			if (this.sessionFolderMissing(storedManifest)) {
+				throw new Error(`Run "${taskId}" session folder no longer exists; steering is unavailable`);
+			}
+			throw error;
+		}
 		const { manifest } = status;
 		let runCancelled = manifest.status === "error" && manifest.phase === "cancelled";
 		if (!manifest.session_dir_removed && pathEntryExists(manifest.session_dir)) {
@@ -6145,7 +6171,12 @@ export class BootstrapService {
 		if (cwd && !this.sameProjectPath(manifest.project_cwd, cwd)) {
 			return false;
 		}
-		if (manifest.status === "cleaned" || manifest.status === "error" || manifest.session_dir_removed) {
+		if (manifest.session_dir_removed) {
+			try { this.sessionFolderMissing(manifest); }
+			catch (error) { throw new Error(`Cannot inspect run "${taskId}" for steering: ${errorMessage(error)}`); }
+			return false;
+		}
+		if (manifest.status === "cleaned" || manifest.status === "error") {
 			return false;
 		}
 		try {
@@ -6237,6 +6268,11 @@ export class BootstrapService {
 		for (const manifest of byTask.values()) {
 			if (manifest.status === "cleaned" || manifest.status === "error" || manifest.session_dir_removed) continue;
 			try {
+				if (this.sessionFolderMissing(manifest)) continue;
+			} catch (error) {
+				throw new Error(`Cannot inspect run "${manifest.task_id}" for steering: ${errorMessage(error)}`);
+			}
+			try {
 				const nodes = this.listSteerableNodes(manifest.task_id, cwd);
 				if (nodes.length > 0) {
 					out.push({
@@ -6250,6 +6286,11 @@ export class BootstrapService {
 					});
 				}
 			} catch (error) {
+				try {
+					if (this.sessionFolderMissing(manifest)) continue;
+				} catch (inspectionError) {
+					throw new Error(`Cannot inspect run "${manifest.task_id}" for steering: ${errorMessage(inspectionError)}`);
+				}
 				throw new Error(`Cannot inspect run "${manifest.task_id}" for steering: ${errorMessage(error)}`);
 			}
 		}
