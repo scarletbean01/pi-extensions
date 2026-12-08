@@ -104,6 +104,8 @@ export interface WorkerExtensionOptions {
 	env?: NodeJS.ProcessEnv;
 	/** Test-only barrier awaited inside the pre-release loop before checking `release.json`. */
 	holdRelease?: Promise<void>;
+	/** Test-only steering lock wait override in ms. */
+	steeringLockWaitMs?: number;
 }
 
 export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {}) {
@@ -426,7 +428,12 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 		if (!cfg) return;
 		if (cfg !== config) holdForAttention = true;
 		failureRecorded = true;
-		if (cfg === config) clearSteeringTimer();
+		if (cfg === config) {
+			clearSteeringTimer();
+			clearUnseenPollSteering(cfg);
+		} else {
+			try { rmSync(unseenSteerPath(cfg), { force: true }); } catch { /* ignore */ }
+		}
 		closeOpenRequests(cfg, "failed");
 		try { atomicJson(errorFile(cfg), { error: message }); } catch { /* cleanup may have removed session files */ }
 		if (initialized && failurePolicyOf(cfg) === "fail_fast") {
@@ -754,7 +761,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 				recordKey: activeAttemptKey,
 				deliveryMode: "steer",
 				durable: Boolean(cfg.factory_managed),
-				lockWaitMs: 200,
+				lockWaitMs: options?.steeringLockWaitMs ?? 200,
 				isCancelled: () => {
 					if (
 						!config || config !== cfg || detached || completed || completing
@@ -1324,6 +1331,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 				version: 1, task_id: config.task_id, token: config.token, instance_id: config.instance_id,
 				pid: process.pid, name: registry.name, session_id: registry.session_id, endpoint: registry.endpoint,
 				model: `${ctx.model.provider}/${ctx.model.id}`, start_time: processStartTime(process.pid),
+				steering: 1,
 				...readyMeta,
 			};
 			const flag = pi.getFlag("allowed-skills");
@@ -2266,6 +2274,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 					recordKey: activeKey(config),
 					deliveryMode: revising && isLoopRevision ? "revision" : "startup",
 					durable: Boolean(config.factory_managed),
+					...(options?.steeringLockWaitMs !== undefined ? { lockWaitMs: options.steeringLockWaitMs } : {}),
 					isCancelled: () => {
 						const latestCancel = readCancellation(config);
 						return Boolean(latestCancel.cancelled || latestCancel.error);
@@ -2348,6 +2357,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 						recordKey: activeAttemptKey,
 						deliveryMode: "complete_guard",
 						durable: Boolean(config.factory_managed),
+						...(options?.steeringLockWaitMs !== undefined ? { lockWaitMs: options.steeringLockWaitMs } : {}),
 						isCancelled: () => {
 							const latest = readCancellation();
 							return Boolean(latest.cancelled || latest.error || completed || completing || completionRequested || holdForAttention || failureRecorded || cancelAborted);
