@@ -685,6 +685,20 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 		return block;
 	};
 
+	const stopSteeringPollForInvalidRecords = (
+		cfg: WorkerConfig,
+		error: unknown,
+		ctxRef: { ui?: { notify?: (message: string, level?: string) => void } } | undefined,
+	): void => {
+		clearSteeringTimer();
+		try {
+			ctxRef?.ui?.notify?.(
+				`Mid-flight steering polling stopped for node "${cfg.node_id}" in run "${cfg.task_id}" because steering records could not be validated: ${errorMessage(error)}. The attempt remains active; inspect the run's steering folder.`,
+				"warning",
+			);
+		} catch { /* best-effort operator warning */ }
+	};
+
 	const pollMidFlightSteering = (ctxRef: { abort?: () => void; shutdown: () => void; ui?: { notify?: (message: string, level?: string) => void } } | undefined = activeCtx): void => {
 		if (
 			!config || detached || !released || !admitted || !started
@@ -711,12 +725,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 			});
 		} catch (error) {
 			if (isBootstrapLockTimeout(error)) return;
-			if (ctxRef) failClosedCancelError(`Steering validation failed: ${errorMessage(error)}`, ctxRef, cfg);
-			else {
-				holdForAttention = true;
-				recordFailure(`Steering validation failed: ${errorMessage(error)}`, cfg);
-				clearSteeringTimer();
-			}
+			stopSteeringPollForInvalidRecords(cfg, error, ctxRef);
 			return;
 		}
 		if (!hasPending) return;
@@ -759,12 +768,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 			});
 		} catch (error) {
 			if (isBootstrapLockTimeout(error)) return;
-			if (ctxRef) failClosedCancelError(`Steering validation failed: ${errorMessage(error)}`, ctxRef, cfg);
-			else {
-				holdForAttention = true;
-				recordFailure(`Steering validation failed: ${errorMessage(error)}`, cfg);
-				clearSteeringTimer();
-			}
+			stopSteeringPollForInvalidRecords(cfg, error, ctxRef);
 			return;
 		}
 		if (claimed.length === 0) return;
@@ -2268,11 +2272,13 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 					},
 				});
 			} catch (error) {
-				admitted = false;
-				ctx.abort();
-				recordFailure(`Steering validation failed: ${errorMessage(error)}`, config);
-				ctx.shutdown();
-				return;
+				if (!isBootstrapLockTimeout(error)) {
+					admitted = false;
+					ctx.abort();
+					recordFailure(`Steering validation failed: ${errorMessage(error)}`, config);
+					ctx.shutdown();
+					return;
+				}
 			}
 			if (unseenPollSteering.size > 0) {
 				const merged = new Map<string, SteeringNoteRecord>();

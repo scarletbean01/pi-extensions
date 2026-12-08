@@ -1836,6 +1836,11 @@ export default function (pi: ExtensionAPI) {
 		if (attached.includes(taskId) && service.isSteerableRun(taskId)) return true;
 		return service.isSteerableRun(taskId, ctx.cwd);
 	};
+	const isMissingSessionSteeringRun = (taskId: string, ctx: ExtensionCommandContext): boolean => {
+		if (!service.hasRun(taskId, ctx.cwd)) return false;
+		const manifest = service.store.load(taskId, ctx.cwd, true);
+		return manifest.status === "applied" && manifest.phase === "released" && manifest.session_dir_removed === true;
+	};
 	const formatSteerableRunChoice = (run: ReturnType<BootstrapService["listSteerableRuns"]>[number]): string =>
 		`${run.task_id} — ${run.topology} — ${run.factory_managed ? "factory" : "direct"} — ${run.steerable_nodes} active nodes`;
 	const formatSteerableNodeChoice = (node: ReturnType<BootstrapService["listSteerableNodes"]>[number]): string => {
@@ -2104,7 +2109,7 @@ export default function (pi: ExtensionAPI) {
 				let taskId: string;
 				let nodeId: string;
 				let instruction: string;
-				if (isActiveSteeringRun(first.token, ctx)) {
+				if (isActiveSteeringRun(first.token, ctx) || isMissingSessionSteeringRun(first.token, ctx)) {
 					taskId = first.token;
 					const second = splitFirstToken(first.rest);
 					if (!second) throw new Error("Usage: /bootsteer <task_id> <node_id> <instruction>");

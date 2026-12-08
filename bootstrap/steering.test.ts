@@ -962,6 +962,42 @@ test("implicit steering discovery fails for corrupt local-only runs with session
 	assert.throws(() => f.service.listSteerableRuns(f.cwd), /known-but-unreadable|JSON|manifest/i);
 });
 
+test("steering discovery skips indexed runs with missing session folders and explicit task IDs explain why they cannot be steered", async t => {
+	const f = setupDispatcherEnv(t);
+	const stale = seedRunManifest(f.store, f.cwd, "stale-missing-session");
+	const healthy = seedRunManifest(f.store, f.cwd, "healthy-after-stale");
+	rmSync(stale.session_dir, { recursive: true, force: true });
+
+	assert.deepEqual(
+		f.service.listSteerableRuns(f.cwd, { failOnUnreadableLocalEvidence: true }).map(run => run.task_id),
+		[healthy.task_id],
+		"a genuinely missing indexed session folder must not hide other steerable runs",
+	);
+	assert.equal(f.service.isSteerableRun(stale.task_id, f.cwd), false);
+	assert.throws(
+		() => f.service.addSteeringNote(stale.task_id, "build", "Cannot be delivered", f.cwd),
+		/session folder no longer exists/i,
+	);
+
+	f.notifications.length = 0;
+	await f.commands.get("bootsteer").handler(`${stale.task_id} build Explicit stale target`, f.ctx);
+	assert.equal(f.notifications.at(-1)?.[1], "error");
+	assert.match(f.notifications.at(-1)?.[0] ?? "", /session folder no longer exists/i);
+
+	const symlinked = seedRunManifest(f.store, f.cwd, "symlinked-session");
+	rmSync(symlinked.session_dir, { recursive: true, force: true });
+	symlinkSync(healthy.session_dir, symlinked.session_dir);
+	assert.throws(() => f.service.listSteerableRuns(f.cwd), /symlink/i, "a symlinked session folder is an error, not a missing folder");
+
+	const unsafeProject = join(f.root, "unsafe-project");
+	mkdirSync(unsafeProject, { recursive: true });
+	const danglingParent = seedRunManifest(f.store, unsafeProject, "dangling-session-parent");
+	const sessionsRoot = join(unsafeProject, ".pi", "agent-sessions");
+	rmSync(sessionsRoot, { recursive: true, force: true });
+	symlinkSync(join(unsafeProject, ".pi", "missing-sessions"), sessionsRoot);
+	assert.throws(() => f.service.isSteerableRun(danglingParent.task_id), /symlink/i, "a dangling symlinked parent is not a genuinely missing session folder");
+});
+
 test("/bootsteer non-interactive ambiguity errors require an explicit task_id", async t => {
 	const f = setupDispatcherEnv(t);
 	seedRunManifest(f.store, f.cwd, "noninteractive-a");
@@ -2574,7 +2610,7 @@ test("mid-flight poll sendMessage error notifies without crashing worker and boo
 	assert.equal(JSON.parse(readFileSync(resultPath(f.root, f.config.instance_id), "utf8")).result.status, "success");
 });
 
-test("mid-flight poll retries on lock timeout instead of failing closed, while corrupt steering files still fail closed", async t => {
+test("mid-flight lock timeouts retry while corrupt steering files stop polling with a warning and completion stays fail-closed", async t => {
 	t.mock.timers.enable({ apis: ["Date", "setInterval"], now: 1_000_000 });
 	const f = workerFixture(t, { token: "tok-lockretry", instance_id: "a1-build", attempt_id: "a1-build.1" });
 	await f.start();
@@ -2611,13 +2647,82 @@ test("mid-flight poll retries on lock timeout instead of failing closed, while c
 	assert.match(f.sentMessages[0]!.message.content, /Retry after lock clears/);
 	await f.hooks.get("message_start")!({ message: f.sentMessages[0]!.message });
 
-	// Real corruption in steering/ still fails closed during polling.
+	// Corruption stops mid-flight polling and surfaces a warning without failing the running attempt.
+	const laterNote = steering.createSteeringNoteRecord({
+		sessionDir: f.root, taskId: f.config.task_id, runToken: f.config.token,
+		nodeId: "build", instanceId: f.config.instance_id, text: "Polling has stopped",
+	});
 	writeFileSync(join(f.root, "steering", "999-corrupt.note.json"), "{bad json");
 	t.mock.timers.tick(500);
-	assert.equal(f.aborts, 1, "corrupt steering record must still fail closed");
+	assert.equal(f.aborts, 0, "corrupt steering record must not abort the running attempt from the poll");
+	assert.equal(f.shutdowns, 0);
+	assert.equal(existsSync(join(f.root, `${f.config.instance_id}.error.json`)), false);
+	assert.ok(f.notifications.some(n => n.level === "warning" && /steering.*poll.*stopped|poll.*steering.*stopped/i.test(n.message)));
+
+	const warningCount = f.notifications.filter(n => n.level === "warning").length;
+	t.mock.timers.tick(1000);
+	assert.equal(existsSync(steering.steeringClaimPath(f.root, laterNote.note_id)), false, "the stopped timer must not poll again");
+	assert.equal(f.notifications.filter(n => n.level === "warning").length, warningCount);
+
+	// The completion guard still fails closed when the same corrupt evidence reaches bootstrap_complete.
+	const blocked = await f.hooks.get("tool_call")!({
+		toolName: "bootstrap_complete",
+		input: { status: "success", summary: "Done", detail: "Attempt complete" },
+	});
+	assert.equal(blocked?.block, true);
+	assert.match(blocked?.reason ?? "", /Steering validation failed/i);
+	assert.equal(f.aborts, 1);
 	assert.equal(f.shutdowns, 1);
 	const failed = JSON.parse(readFileSync(join(f.root, `${f.config.instance_id}.error.json`), "utf8"));
 	assert.match(failed.error, /Steering validation failed/i);
+});
+
+test("startup steering lock timeout skips the claim, starts polling, and leaves bootstrap_complete guard active", async t => {
+	t.mock.timers.enable({ apis: ["Date", "setInterval"], now: 1_000_000 });
+	const f = workerFixture(t, { token: "tok-startuplock", instance_id: "a1-build", attempt_id: "a1-build.1" });
+	await f.start();
+	const startupNote = steering.createSteeringNoteRecord({
+		sessionDir: f.root, taskId: f.config.task_id, runToken: f.config.token,
+		nodeId: "build", instanceId: f.config.instance_id, text: "Startup note picked up later",
+	});
+
+	const locker = spawn("sleep", ["30"], { stdio: "ignore" });
+	t.after(() => { try { locker.kill("SIGKILL"); } catch {} });
+	assert.ok(locker.pid && locker.pid > 0);
+	const lockPath = `${join(f.root, "steering")}.lock`;
+	atomicJson(lockPath, {
+		pid: locker.pid,
+		start_time: processStartTime(locker.pid),
+		instance: "external-startup-lock-holder",
+		acquired_at: Date.now(),
+		id: "test-startup-lock",
+	});
+
+	const turn = await f.hooks.get("before_agent_start")!({ systemPrompt: "BASE_PROMPT" });
+	assert.ok(turn?.systemPrompt, "a startup lock timeout must not fail the attempt");
+	assert.equal(f.aborts, 0);
+	assert.equal(existsSync(join(f.root, `${f.config.instance_id}.error.json`)), false);
+	assert.equal(steering.readSteeringRecords(f.root).claims.has(startupNote.note_id), false);
+
+	// The completion guard can claim and present the still-pending startup note before the first poll tick.
+	rmSync(lockPath, { force: true });
+	const blocked = await f.hooks.get("tool_call")!({
+		toolName: "bootstrap_complete",
+		input: { status: "success", summary: "Done", detail: "Attempt complete" },
+	});
+	assert.equal(blocked?.block, true);
+	assert.match(blocked?.reason ?? "", /Startup note picked up later/);
+	assert.equal(steering.readSteeringRecords(f.root).claims.get(startupNote.note_id)?.delivery_mode, "complete_guard");
+
+	// The timer was started despite the startup claim timeout and can pick up a later note.
+	const polledNote = steering.createSteeringNoteRecord({
+		sessionDir: f.root, taskId: f.config.task_id, runToken: f.config.token,
+		nodeId: "build", instanceId: f.config.instance_id, text: "Polling started after timeout",
+	});
+	t.mock.timers.tick(500);
+	assert.equal(f.sentMessages.length, 1);
+	assert.match(f.sentMessages[0]!.message.content, /Polling started after timeout/);
+	assert.equal(steering.readSteeringRecords(f.root).claims.get(polledNote.note_id)?.delivery_mode, "steer");
 });
 
 test("follower worker before_agent_start accepts bootstrap-steering-note without requiring handoff digest or mutating systemPrompt", async t => {
