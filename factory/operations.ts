@@ -26,8 +26,10 @@ import {
 	type ProposalEligibilityRecord,
 	type StoredConstraintProposal,
 } from "../bootstrap/constraint-proposals.ts";
-import { reviewVerdict, revisionReserved } from "../bootstrap/review-loop.ts";
+import { attemptKey, finalizePath, reviewLoopFor, reviewVerdict, revisionReserved } from "../bootstrap/review-loop.ts";
 import { attemptNumber } from "../bootstrap/review-plan.ts";
+import { currentAttempt } from "../bootstrap/handoff.ts";
+import { cancelPath, readRunCancelRecordSafe } from "../bootstrap/cancellation.ts";
 import type { InterventionPolicy } from "../bootstrap/intervention.ts";
 import type { RecoveryDeps, RecoveryReport } from "../bootstrap/recovery.ts";
 import type { SettlementObservations } from "../bootstrap/factory-settlement.ts";
@@ -37,7 +39,10 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { BootstrapService, SteeringProjection } from "../bootstrap/lifecycle.ts";
-import { readSteeringRecords, scrubSteeringNoteText, STEERING_DISPLAY_MAX_CHARS } from "../bootstrap/steering.ts";
+import {
+	projectSteeringNotes, readSteeringRecords, scrubSteeringNoteText, STEERING_DISPLAY_MAX_CHARS,
+	summarizeSteeringProjection, type SteeringNodeState, type SteeringRunContext,
+} from "../bootstrap/steering.ts";
 import { reserveFactoryRunIndex } from "../bootstrap/factory-index.ts";
 import {
 	evaluateTerminallySupersededStructure,
@@ -97,6 +102,7 @@ import {
 	atomicJson,
 	coordAnchorPath,
 	coordMetaRecordDigest,
+	dispositionPath,
 	errorMessage,
 	factoryRunPath,
 	parseCompletion,
@@ -601,49 +607,79 @@ function readSteeringProjectionForAttempt(attempt: AttemptSummary, expectedToken
 		};
 	}
 	if (records.notes.length === 0) return undefined;
-	const outcome = attempt.run?.outcome as { terminal?: unknown } | undefined;
-	const settled = attempt.state === "settled" || attempt.state === "cleared"
-		|| attempt.run?.status === "cleaned" || attempt.run?.status === "error" || outcome?.terminal === true;
-	const projected = records.notes.map(note => {
-		const claim = records.claims.get(note.note_id);
-		const cancel = records.cancels.get(note.note_id);
-		const state = claim ? "consumed" as const : cancel ? "cancelled" as const : settled ? "unconsumed" as const : "pending" as const;
-		return {
-			note_id: note.note_id,
-			node_id: note.node_id,
-			state,
-			created_at: note.created_at,
-			text: scrubSteeringNoteText(note.text, {
-				maxChars: STEERING_DISPLAY_MAX_CHARS,
-				blockedPaths: [attempt.canonical_checkout, sessionDir],
-				redactGenericPaths: true,
-			}),
-			...(claim ? { attempt_id: claim.attempt_id, claimed_at: claim.claimed_at, delivery_mode: claim.delivery_mode } : {}),
-			...(cancel ? { cancelled_at: cancel.cancelled_at } : {}),
-		};
-	});
-	const counts = { pending: 0, consumed: 0, cancelled: 0, unconsumed: 0 };
-	const nodes = new Map<string, { node_id: string; pending: number; consumed: number }>();
-	for (const note of projected) {
-		counts[note.state]++;
-		const node = nodes.get(note.node_id) ?? { node_id: note.node_id, pending: 0, consumed: 0 };
-		if (note.state === "pending") node.pending++;
-		if (note.state === "consumed") node.consumed++;
-		nodes.set(note.node_id, node);
+	let manifest: BootstrapManifest | undefined;
+	try {
+		const manifestFile = join(sessionDir, "manifest.json");
+		if (pathEntryExists(manifestFile)) {
+			manifest = parseManifest(readRegularJsonNoSymlink<unknown>(manifestFile, "run manifest"), attempt.task_id);
+		}
+	} catch {
+		manifest = undefined;
 	}
-	const notes = projected.slice(-100);
-	return {
-		available: true,
-		total_notes: projected.length,
-		displayed_notes: notes.length,
-		truncated: projected.length > notes.length,
-		pending_count: counts.pending,
-		consumed_count: counts.consumed,
-		cancelled_count: counts.cancelled,
-		unconsumed_count: counts.unconsumed,
-		nodes: [...nodes.values()],
-		notes,
+	const runCancel = readRunCancelRecordSafe(sessionDir, attempt.task_id);
+	const outcome = attempt.run?.outcome as { terminal?: unknown; state?: unknown } | undefined;
+	const settled = attempt.historical === true
+		|| attempt.settlement?.settled === true
+		|| attempt.state === "settled"
+		|| attempt.state === "cleared"
+		|| attempt.run?.status === "cleaned"
+		|| attempt.run?.status === "error"
+		|| outcome?.terminal === true;
+	const runContext: SteeringRunContext = {
+		status: attempt.run?.status ?? manifest?.status ?? "applied",
+		phase: attempt.run?.phase ?? manifest?.phase ?? "released",
+		session_dir_removed: false,
+		run_cancelled: Boolean(runCancel.record) || (attempt.run?.status === "error" && attempt.run?.phase === "cancelled"),
+		outcome_terminal: settled,
+		...(typeof outcome?.state === "string" ? { outcome_state: outcome.state } : {}),
 	};
+	const nodesByInstance = new Map<string, SteeringNodeState>();
+	const pendingNodes = Array.isArray(attempt.run?.pending) ? new Set(attempt.run.pending) : undefined;
+	const inspectNodeState = (instanceId: string, nodeId: string, kind?: BootstrapManifest["pane_manifest"][number]["kind"]): SteeringNodeState => {
+		const base = { node_id: nodeId, instance_id: instanceId, ...(kind ? { kind } : {}) };
+		if (settled || runContext.run_cancelled) {
+			return { ...base, execution: "succeeded" };
+		}
+		if (pendingNodes && !pendingNodes.has(nodeId)) {
+			return { ...base, execution: "succeeded" };
+		}
+		const manifestEntry = manifest?.pane_manifest.find(e => e.instance_id === instanceId);
+		const loop = reviewLoopFor(manifest?.review_plan, instanceId);
+		const latestAttempt = loop && manifest?.review_plan && manifestEntry
+			? currentAttempt(manifest, manifestEntry)?.number ?? 1
+			: 1;
+		const key = loop && manifest?.review_plan ? attemptKey(manifest.review_plan, instanceId, latestAttempt) : instanceId;
+		const finalized = Boolean(
+			loop && (pathEntryExists(finalizePath(sessionDir, instanceId)) || pathEntryExists(finalizePath(sessionDir, loop.reviewer))),
+		);
+		if (finalized) return { ...base, execution: "succeeded", finalized: true };
+		if (pathEntryExists(cancelPath(sessionDir, instanceId))) return { ...base, execution: "cancelled" };
+		if (
+			pathEntryExists(join(sessionDir, `${key}.error.json`))
+			|| (latestAttempt === 1 && pathEntryExists(join(sessionDir, `${instanceId}.error.json`)))
+		) {
+			return { ...base, execution: "needs_attention", error: "worker error" };
+		}
+		if (pathEntryExists(dispositionPath(sessionDir, key))) return { ...base, execution: "cancelled" };
+		if (pathEntryExists(resultPath(sessionDir, key))) {
+			return loop ? { ...base, execution: "succeeded", parked: true } : { ...base, execution: "succeeded" };
+		}
+		return { ...base, execution: "running" };
+	};
+	for (const entry of manifest?.pane_manifest ?? []) {
+		nodesByInstance.set(entry.instance_id, inspectNodeState(entry.instance_id, entry.node_id, entry.kind));
+	}
+	for (const note of records.notes) {
+		if (!nodesByInstance.has(note.instance_id)) {
+			nodesByInstance.set(note.instance_id, inspectNodeState(note.instance_id, note.node_id));
+		}
+	}
+	const projected = projectSteeringNotes(records, runContext, nodesByInstance);
+	return summarizeSteeringProjection({
+		projected,
+		blockedPaths: [attempt.canonical_checkout, sessionDir],
+		nodeIds: manifest?.pane_manifest.map(entry => entry.node_id),
+	});
 }
 
 export interface ClearanceEligibility {

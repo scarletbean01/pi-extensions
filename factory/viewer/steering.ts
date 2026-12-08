@@ -6,6 +6,7 @@ import {
 	projectSteeringNotes,
 	readSteeringRecords,
 	scrubSteeringNoteText,
+	SteeringDirectoryCapError,
 	type ProjectedSteeringNote,
 	type SteeringNodeState,
 } from "../../bootstrap/steering.ts";
@@ -13,7 +14,7 @@ import type { ReleasedFactoryRun } from "../operations.ts";
 import type { ResolvedRunObservations } from "./attempt-resolution.ts";
 
 export const VIEWER_STEERING_MAX_NOTES = 20;
-export const VIEWER_STEERING_MAX_DIRECTORY_ENTRIES = 256;
+export const VIEWER_STEERING_MAX_DIRECTORY_ENTRIES = 512;
 export const VIEWER_STEERING_TEXT_MAX_CHARS = 240;
 
 export interface ViewerSteeringNote {
@@ -40,6 +41,7 @@ export interface ViewerSteeringSnapshot {
 	task_id?: string;
 	attempt_id?: string;
 	notes?: ViewerSteeringNote[];
+	/** Per-node counts covering all nodes in the run, even when `notes`/`count`/`omitted_count` are scoped to one node. */
 	node_counts?: ViewerSteeringNodeCount[];
 	count?: number;
 	omitted_count?: number;
@@ -143,9 +145,18 @@ function project(
 			node_counts: [...counts].map(([node_id, count]) => ({ node_id, ...count })),
 			count: scopedNotes.length,
 			omitted_count: Math.max(0, scopedNotes.length - notes.length),
-			...(scopedNotes.length > notes.length ? { explanation: `${scopedNotes.length - notes.length} older steering notes omitted.` } : {}),
+			...(scopedNotes.length > notes.length
+				? {
+					explanation: nodeId
+						? `${scopedNotes.length - notes.length} older steering notes for this node omitted.`
+						: `${scopedNotes.length - notes.length} older steering notes omitted.`,
+				}
+				: {}),
 		};
-	} catch {
+	} catch (error) {
+		if (error instanceof SteeringDirectoryCapError) {
+			return unavailable(`Steering directory contains too many records (exceeds ${VIEWER_STEERING_MAX_DIRECTORY_ENTRIES} entry scan limit).`, manifest, attemptId);
+		}
 		return unavailable("Steering note records are missing, damaged, or could not be verified.", manifest, attemptId);
 	}
 }
