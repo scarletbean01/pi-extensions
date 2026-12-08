@@ -88,6 +88,7 @@ function project(
 	states: ExecutionState[],
 	terminalOverride?: boolean,
 	attemptId?: string,
+	nodeId?: string,
 ): ViewerSteeringSnapshot {
 	if (manifest.session_dir_removed) {
 		return unavailable("Steering notes are unavailable because the run session directory was removed.", manifest, attemptId);
@@ -116,7 +117,8 @@ function project(
 			if (note.state === "pending") count.pending_count += 1;
 			if (note.state === "consumed") count.consumed_count += 1;
 		}
-		const selected = all.slice(-VIEWER_STEERING_MAX_NOTES);
+		const scopedNotes = nodeId ? all.filter(note => note.node_id === nodeId) : all;
+		const selected = scopedNotes.slice(-VIEWER_STEERING_MAX_NOTES);
 		const notes: ViewerSteeringNote[] = selected.map(note => ({
 			note_id: note.note_id,
 			task_id: note.task_id,
@@ -139,9 +141,9 @@ function project(
 			...runIdentity(manifest, attemptId),
 			notes,
 			node_counts: [...counts].map(([node_id, count]) => ({ node_id, ...count })),
-			count: all.length,
-			omitted_count: Math.max(0, all.length - notes.length),
-			...(all.length > notes.length ? { explanation: `${all.length - notes.length} older steering notes omitted.` } : {}),
+			count: scopedNotes.length,
+			omitted_count: Math.max(0, scopedNotes.length - notes.length),
+			...(scopedNotes.length > notes.length ? { explanation: `${scopedNotes.length - notes.length} older steering notes omitted.` } : {}),
 		};
 	} catch {
 		return unavailable("Steering note records are missing, damaged, or could not be verified.", manifest, attemptId);
@@ -153,6 +155,7 @@ export function viewerSteeringForRelease(
 	release: ReleasedFactoryRun | undefined,
 	blockedPaths: readonly string[] = [],
 	resolved?: ResolvedRunObservations,
+	nodeId?: string,
 ): ViewerSteeringSnapshot {
 	if (!release) {
 		return { evidence: "not applicable", absence: "not applicable", explanation: "No verified run is displayed." };
@@ -190,14 +193,15 @@ export function viewerSteeringForRelease(
 			state: observation.status === "running" ? "working" : observation.status === "waiting" || observation.status === "pending" ? "waiting" : observation.status === "needs_attention" ? "error" : observation.status === "succeeded" || observation.status === "partial" || observation.status === "failed" || observation.status === "blocked" || observation.status === "skipped" || observation.status === "cancelled" ? "closed" : "pending",
 		});
 	}
-	return project(release.manifest, blockedPaths, nodes, states, undefined, release.attempt_id);
+	return project(release.manifest, blockedPaths, nodes, states, undefined, release.attempt_id, nodeId);
 }
 
 /** Project retained notes for a verified manifest whose run has already ended. */
 export function viewerSteeringForHistoricalManifest(
 	manifest: BootstrapManifest | undefined,
 	blockedPaths: readonly string[] = [],
+	nodeId?: string,
 ): ViewerSteeringSnapshot {
 	if (!manifest) return { evidence: "not applicable", absence: "not applicable", explanation: "No historical run is displayed." };
-	return project(manifest, blockedPaths, new Map(), [], true, manifest.factory_managed?.attempt_id);
+	return project(manifest, blockedPaths, new Map(), [], true, manifest.factory_managed?.attempt_id, nodeId);
 }
