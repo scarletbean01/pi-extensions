@@ -15,7 +15,7 @@ import { handoffOfferPath, inputDigest, markHandoffQueued, offerHandoff } from "
 import { BootstrapService } from "./lifecycle.ts";
 import { reserveRevision } from "./review-loop.ts";
 import {
-	atomicJson, completionRecord, dispositionPath, dispositionRecord, processStartTime, publishExclusive,
+	atomicJson, completionRecord, dispositionPath, dispositionRecord, parseWorkerReady, processStartTime, publishExclusive,
 	readyPath, resultPath, SessionStore, type BootstrapManifest, type WorkerConfig,
 } from "./session-store.ts";
 import { serviceFixture } from "./test-support/chain-fixture.ts";
@@ -213,6 +213,7 @@ function seedRunManifest(
 			name: entry.instance_id,
 			endpoint: `/tmp/sock-${entry.instance_id}`,
 			model: "provider/model",
+			...(entry.kind !== "command" ? { steering: 1 } : {}),
 		});
 	}
 	return manifest;
@@ -227,6 +228,7 @@ function workerFixture(
 		getActiveTools?: (current: string[]) => string[];
 		onSendMessage?: (message: any, opts: any) => void;
 		onNotify?: (message: string, level?: string) => void;
+		steeringLockWaitMs?: number;
 	} = {},
 ) {
 	const root = sameRoot ?? mkdtempSync(join(tmpdir(), "bootstrap-steering-worker-"));
@@ -291,7 +293,7 @@ function workerFixture(
 		getActiveTools: () => options.getActiveTools ? options.getActiveTools(active) : active,
 		getAllTools: () => [...active, "bootstrap_complete", "bootstrap_read_input", "bootstrap_verify"].map(name => ({ name })),
 		setActiveTools: (names: string[]) => { options.onSetActiveTools?.(names); active = names; },
-	} as any);
+	} as any, options.steeringLockWaitMs !== undefined ? { steeringLockWaitMs: options.steeringLockWaitMs } : {});
 	return {
 		root, config, configPath, hooks, tools, commands, context, sentMessages, notifications,
 		get active() { return active; },
@@ -570,19 +572,24 @@ test("lifecycle steering validates targets uniformly across direct and factory r
 	assert.match(mismatchedRun?.steering.error ?? "", /run_token mismatch/);
 	assert.deepEqual(mismatchInspection.uncertainty, afterInspect.uncertainty, "Steering token mismatch must not make factory evidence uncertain");
 	atomicJson(notePath, noteRecord);
+	// Non-record stray files in steering/ are ignored cleanly; genuinely corrupt record files surface an unavailability error.
 	writeFileSync(join(steeringDir, "stray.txt"), "not a steering record");
+	assert.doesNotThrow(() => sf.service.listSteeringNotes(launched.task_id, { cwd: sf.cwd }));
+	rmSync(join(steeringDir, "stray.txt"));
+
+	writeFileSync(join(steeringDir, "broken.note.json"), "{not a steering record");
 	const callsBeforeCorruptInspect = statusCalls;
 	const corruptInspection = factory({ action: "inspect", factory_id: pub.factory_id });
 	assert.equal(statusCalls - callsBeforeCorruptInspect, callsPerInspect, "corrupt notes must not cause a duplicate status read");
 	const corruptRun = corruptInspection.steering_runs?.find((run: any) => run.task_id === launched.task_id);
 	assert.equal(corruptRun?.steering.available, false);
 	assert.equal(corruptRun?.steering.unavailable_reason, "run_evidence_unavailable");
-	assert.match(corruptRun?.steering.error ?? "", /stray\.txt/);
+	assert.match(corruptRun?.steering.error ?? "", /broken\.note\.json|JSON|steering/i);
 	assert.deepEqual(corruptInspection.uncertainty, afterInspect.uncertainty, "corrupt Steering records must not make factory evidence uncertain");
 	assert.deepEqual(corruptInspection.attempts[0]?.uncertainty, afterInspect.attempts[0]?.uncertainty);
 	assert.doesNotThrow(() => factory({ action: "inspect", factory_id: pub.factory_id }), "the inspection backing factory queue remains readable");
-	assert.throws(() => sf.service.listSteeringNotes(launched.task_id, { cwd: sf.cwd }), /stray\.txt/, "/bootsteer continues to report malformed durable records explicitly");
-	rmSync(join(steeringDir, "stray.txt"));
+	assert.throws(() => sf.service.listSteeringNotes(launched.task_id, { cwd: sf.cwd }), /broken\.note\.json|JSON|steering/i, "/bootsteer continues to report malformed durable records explicitly");
+	rmSync(join(steeringDir, "broken.note.json"));
 
 	const removedManifest = sf.service.store.load(launched.task_id, sf.cwd);
 	sf.service.store.save({ ...removedManifest, session_dir_removed: true, session_files_deleted: true });
@@ -681,19 +688,19 @@ test("bootstrap_status and bootstrap_report expose scrubbed steering projections
 		version: corruptManifest.version, task_id: corruptManifest.task_id, instance_id: "corrupt-build",
 		node_id: "build", persona_name: "implementer", attempt_id: "corrupt-build",
 	} as WorkerConfig, { agent_name: "implementer", node_id: "build", status: "success", summary: "Done", detail: "Built safely." }, "not_required", new Date().toISOString()));
-	writeFileSync(join(corruptManifest.session_dir, "steering", "stray.txt"), "corrupt");
+	writeFileSync(join(corruptManifest.session_dir, "steering", "broken.note.json"), "{corrupt");
 	const corruptStatus = f.service.status(corruptManifest.task_id, f.cwd);
 	assert.equal(corruptStatus.steering?.available, false);
 	assert.equal(corruptStatus.steering?.unavailable_reason, "run_evidence_unavailable");
-	assert.match(corruptStatus.steering?.error ?? "", /stray\.txt/);
+	assert.match(corruptStatus.steering?.error ?? "", /broken\.note\.json|JSON|steering/i);
 	assert.doesNotThrow(() => f.service.statusWithCleanup(corruptManifest.task_id, f.cwd));
-	assert.throws(() => f.service.listSteeringNotes(corruptManifest.task_id, { cwd: f.cwd }), /stray\.txt/);
+	assert.throws(() => f.service.listSteeringNotes(corruptManifest.task_id, { cwd: f.cwd }), /broken\.note\.json|JSON|steering/i);
 	const corruptToolStatus = await f.tools.get("bootstrap_status").execute("status-corrupt", { task_id: corruptManifest.task_id }, undefined, undefined, f.ctx);
 	assert.equal(corruptToolStatus.details.steering.unavailable_reason, "run_evidence_unavailable");
-	assert.match(corruptToolStatus.content[0].text, /stray\.txt/);
+	assert.match(corruptToolStatus.content[0].text, /broken\.note\.json|JSON|steering/i);
 	const corruptReport = await f.tools.get("bootstrap_report").execute("report-corrupt", { task_id: corruptManifest.task_id }, undefined, undefined, f.ctx);
 	assert.equal(corruptReport.details.steering.unavailable_reason, "run_evidence_unavailable");
-	assert.match(corruptReport.content[0].text, /stray\.txt/);
+	assert.match(corruptReport.content[0].text, /broken\.note\.json|JSON|steering/i);
 
 	const removed = seedRunManifest(f.store, f.cwd, "visibility-deleted", { sessionDirRemoved: true, status: "cleaned", phase: "cleaned" });
 	const unavailable = await f.tools.get("bootstrap_status").execute("status-deleted", { task_id: removed.task_id }, undefined, undefined, f.ctx);
@@ -941,25 +948,32 @@ test("implicit steering discovery fails for corrupt local-only runs with session
 	mkdirSync(incomplete, { recursive: true });
 	writeFileSync(join(incomplete, "a1-build.progress.json"), "{}");
 
-	// Non-implicit list paths can ignore untrusted candidates; implicit selection rejects evidence without a manifest.
+	// Implicit discovery skips unreadable local-only runs with a warning instead of disabling healthy runs; junk orphan manifests are ignored quietly.
 	assert.deepEqual(f.service.listSteerableRuns(f.cwd).map(run => run.task_id), [active.task_id]);
-	assert.throws(
-		() => f.service.listSteerableRuns(f.cwd, { failOnUnreadableLocalEvidence: true }),
-		/explicit task_id/i,
-	);
+	const discovered = f.service.discoverSteerableRuns(f.cwd, { failOnUnreadableLocalEvidence: true });
+	assert.deepEqual(discovered.runs.map(run => run.task_id), [active.task_id]);
+	assert.deepEqual(discovered.skipped.map(item => item.task_id).sort(), ["local-evidence-run", "zz-incomplete-run"]);
 	f.notifications.length = 0;
-	await f.commands.get("bootsteer").handler("build Implicit must fail", f.ctx);
-	assert.equal(f.notifications.at(-1)?.[1], "error");
-	assert.match(f.notifications.at(-1)?.[0] ?? "", /local-evidence-run.*explicit task_id/i);
-	assert.equal(f.service.listSteeringNotes(active.task_id, { cwd: f.cwd }).length, 0);
-
-	// An explicit healthy target bypasses implicit discovery of the corrupt local-only candidate.
-	await f.commands.get("bootsteer").handler("healthy-active build Explicit target", f.ctx);
+	await f.commands.get("bootsteer").handler("build Note while unreadable run exists", f.ctx);
+	assert.ok(
+		f.notifications.some(([msg, level]) => level === "warning" && /local-evidence-run/.test(msg) && /implicit run selection/i.test(msg)),
+		`Expected warning naming skipped run and implicit ambiguity, got: ${JSON.stringify(f.notifications)}`,
+	);
+	assert.equal(f.notifications.at(-1)?.[1], "info");
 	assert.equal(f.service.listSteeringNotes(active.task_id, { cwd: f.cwd }).length, 1);
+
+	// An explicit healthy target works without triggering implicit discovery warnings.
+	f.notifications.length = 0;
+	await f.commands.get("bootsteer").handler("healthy-active build Explicit target", f.ctx);
+	assert.equal(f.notifications.at(-1)?.[1], "info");
+	assert.equal(f.service.listSteeringNotes(active.task_id, { cwd: f.cwd }).length, 2);
 
 	const indexed = seedRunManifest(f.store, f.cwd, "known-but-unreadable");
 	writeFileSync(join(f.store.indexRoot, `${indexed.task_id}.json`), "{not json");
-	assert.throws(() => f.service.listSteerableRuns(f.cwd), /known-but-unreadable|JSON|manifest/i);
+	const withIndexedCorrupt = f.service.discoverSteerableRuns(f.cwd);
+	assert.deepEqual(withIndexedCorrupt.runs.map(run => run.task_id), [active.task_id]);
+	assert.ok(withIndexedCorrupt.skipped.some(item => item.task_id === "known-but-unreadable"));
+	assert.throws(() => f.service.isSteerableRun("known-but-unreadable", f.cwd), /known-but-unreadable|JSON|manifest/i);
 });
 
 test("steering discovery skips indexed runs with missing session folders and explicit task IDs explain why they cannot be steered", async t => {
@@ -987,7 +1001,10 @@ test("steering discovery skips indexed runs with missing session folders and exp
 	const symlinked = seedRunManifest(f.store, f.cwd, "symlinked-session");
 	rmSync(symlinked.session_dir, { recursive: true, force: true });
 	symlinkSync(healthy.session_dir, symlinked.session_dir);
-	assert.throws(() => f.service.listSteerableRuns(f.cwd), /symlink/i, "a symlinked session folder is an error, not a missing folder");
+	const withSymlink = f.service.discoverSteerableRuns(f.cwd);
+	assert.deepEqual(withSymlink.runs.map(run => run.task_id), [healthy.task_id]);
+	assert.ok(withSymlink.skipped.some(item => item.task_id === "symlinked-session" && /symlink/i.test(item.reason)));
+	assert.throws(() => f.service.isSteerableRun(symlinked.task_id, f.cwd), /symlink/i, "a symlinked session folder must fail closed on explicit check");
 
 	const unsafeProject = join(f.root, "unsafe-project");
 	mkdirSync(unsafeProject, { recursive: true });
@@ -1790,7 +1807,7 @@ test("/bootsteer treats first token as run id only for active in-project runs, s
 	await bootsteer.handler("list active-proj-run build", f.ctx);
 	assert.match(f.notifications.at(-1)?.[0] ?? "", /Fix X/);
 
-	// 4. Corrupt active run in same cwd must surface its error instead of silently routing omitted-task_id commands to activeRun.
+	// 4. Corrupt active run in same cwd is skipped with a warning during implicit discovery instead of disabling healthy runs, while explicit targeting still fails closed.
 	const corruptRun = seedRunManifest(f.store, f.cwd, "corrupt-run-1", {
 		nodes: [{ node_id: "build", instance_id: "a1-build", persona_name: "implementer" }],
 	});
@@ -1798,20 +1815,29 @@ test("/bootsteer treats first token as run id only for active in-project runs, s
 	writeFileSync(join(corruptRun.session_dir, "steering", "broken.note.json"), "{corrupt-json");
 
 	assert.throws(() => f.service.isSteerableRun("corrupt-run-1", f.cwd), /corrupt-run-1|JSON|steering/i);
-	assert.throws(() => f.service.listSteerableRuns(f.cwd), /corrupt-run-1|JSON|steering/i);
+	const discoveredWithCorrupt = f.service.discoverSteerableRuns(f.cwd);
+	assert.deepEqual(discoveredWithCorrupt.runs.map(run => run.task_id), ["active-proj-run"]);
+	assert.ok(discoveredWithCorrupt.skipped.some(item => item.task_id === "corrupt-run-1"));
 
 	f.notifications.length = 0;
-	await bootsteer.handler("build Should fail on corrupt run", f.ctx);
+	await bootsteer.handler("build Note while corrupt sibling exists", f.ctx);
+	assert.ok(
+		f.notifications.some(([msg, level]) => level === "warning" && /corrupt-run-1/i.test(msg) && /implicit run selection/i.test(msg)),
+		`Expected warning naming skipped corrupt run and implicit ambiguity, got: ${JSON.stringify(f.notifications)}`,
+	);
+	assert.equal(f.notifications.at(-1)?.[1], "info");
+	assert.equal(f.service.listSteeringNotes("active-proj-run", { cwd: f.cwd }).length, 3);
+
+	f.notifications.length = 0;
+	await bootsteer.handler("corrupt-run-1 build Should fail closed explicitly", f.ctx);
 	assert.equal(f.notifications.at(-1)?.[1], "error");
-	assert.match(f.notifications.at(-1)?.[0] ?? "", /corrupt-run-1/i);
-	// Healthy run did NOT silently receive the note.
-	assert.equal(f.service.listSteeringNotes("active-proj-run", { cwd: f.cwd }).length, 2);
+	assert.match(f.notifications.at(-1)?.[0] ?? "", /corrupt-run-1|JSON|steering/i);
 
 	// Explicit task_id on healthy run still works even while corrupt-run-1 exists.
 	f.notifications.length = 0;
 	await bootsteer.handler("active-proj-run build Explicit healthy note", f.ctx);
 	assert.equal(f.notifications.at(-1)?.[1], "info");
-	assert.equal(f.service.listSteeringNotes("active-proj-run", { cwd: f.cwd }).length, 3);
+	assert.equal(f.service.listSteeringNotes("active-proj-run", { cwd: f.cwd }).length, 4);
 });
 
 test("worker does not claim steering notes if before_agent_start throws before returning, and U+200D emoji / soft hyphen are accepted", async t => {
@@ -2535,7 +2561,7 @@ test("unseen poll-claimed steering notes block bootstrap_complete once and survi
 	});
 	t.mock.timers.tick(500);
 	assert.equal(fReload.sentMessages.length, 1);
-	await fReload.hooks.get("session_shutdown")!({});
+	await fReload.hooks.get("session_shutdown")!({ reason: "reload" });
 	const reloaded = workerFixture(t, {
 		task_id: fReload.config.task_id,
 		token: fReload.config.token,
@@ -2679,7 +2705,7 @@ test("mid-flight lock timeouts retry while corrupt steering files stop polling w
 
 test("startup steering lock timeout skips the claim, starts polling, and leaves bootstrap_complete guard active", async t => {
 	t.mock.timers.enable({ apis: ["Date", "setInterval"], now: 1_000_000 });
-	const f = workerFixture(t, { token: "tok-startuplock", instance_id: "a1-build", attempt_id: "a1-build.1" });
+	const f = workerFixture(t, { token: "tok-startuplock", instance_id: "a1-build", attempt_id: "a1-build.1" }, undefined, { steeringLockWaitMs: 50 });
 	await f.start();
 	const startupNote = steering.createSteeringNoteRecord({
 		sessionDir: f.root, taskId: f.config.task_id, runToken: f.config.token,
@@ -2839,6 +2865,707 @@ test("attemptTerminatedOrSettled stops claiming once attempt resultPath exists a
 	});
 	assert.equal(claimed2.length, 1);
 	assert.equal(claimed2[0]!.note_id, n1.note_id);
+});
+
+test("B1: corrupt cancel.json in finished run does not block /bootsteer, attached run resolves first, and implicit skips warn clearly", async t => {
+	const f = setupDispatcherEnv(t);
+	const bootsteer = f.commands.get("bootsteer");
+
+	// Finished run (all nodes have results -> outcome.terminal) with corrupt cancel.json.
+	const finishedWithCorruptCancel = seedRunManifest(f.store, f.cwd, "finished-corrupt-cancel", {
+		nodes: [{ node_id: "build", instance_id: "a1-build", persona_name: "implementer" }],
+	});
+	const finishedNote = steering.createSteeringNoteRecord({
+		sessionDir: finishedWithCorruptCancel.session_dir,
+		taskId: finishedWithCorruptCancel.task_id,
+		runToken: finishedWithCorruptCancel.token,
+		nodeId: "build",
+		instanceId: "a1-build",
+		text: "Finished run note",
+	});
+	atomicJson(resultPath(finishedWithCorruptCancel.session_dir, "a1-build"), completionRecord({
+		version: finishedWithCorruptCancel.version,
+		task_id: finishedWithCorruptCancel.task_id,
+		instance_id: "a1-build",
+		node_id: "build",
+		persona_name: "implementer",
+		attempt_id: "a1-build",
+	} as WorkerConfig, { agent_name: "implementer", node_id: "build", status: "success", summary: "Done", detail: "Ok" }, "not_required", new Date().toISOString()));
+	writeFileSync(join(finishedWithCorruptCancel.session_dir, "cancel.json"), "{corrupt-cancel-json");
+
+	const healthy = seedRunManifest(f.store, f.cwd, "healthy-b1", {
+		nodes: [{ node_id: "build", instance_id: "a1-build", persona_name: "implementer" }],
+	});
+
+	// Finished run with corrupt cancel.json is cleanly non-steerable without causing a skipped error.
+	const disc = f.service.discoverSteerableRuns(f.cwd);
+	assert.deepEqual(disc.runs.map(r => r.task_id), [healthy.task_id]);
+	assert.deepEqual(disc.skipped, []);
+	assert.equal(f.service.listSteeringNotes(finishedWithCorruptCancel.task_id, { cwd: f.cwd }).find(n => n.note_id === finishedNote.note_id)?.state, "unconsumed");
+
+	// Corrupt active sibling + attached /bootgraph run: attached run resolves first without scanning all runs.
+	const corruptSibling = seedRunManifest(f.store, f.cwd, "corrupt-sibling-b1", {
+		nodes: [{ node_id: "build", instance_id: "a1-build", persona_name: "implementer" }],
+	});
+	mkdirSync(join(corruptSibling.session_dir, "steering"), { recursive: true });
+	writeFileSync(join(corruptSibling.session_dir, "steering", "bad.note.json"), "{corrupt");
+
+	await f.commands.get("bootgraph").handler(healthy.task_id, f.ctx);
+	const originalDiscover = BootstrapService.prototype.discoverSteerableRuns;
+	let discoverCalls = 0;
+	BootstrapService.prototype.discoverSteerableRuns = function (...args: any[]) {
+		discoverCalls++;
+		return originalDiscover.apply(this, args as any);
+	};
+	try {
+		f.notifications.length = 0;
+		await bootsteer.handler("build Attached first skips full scan", f.ctx);
+		assert.equal(discoverCalls, 0, "attached /bootgraph run must resolve before scanning all runs");
+		assert.equal(f.notifications.at(-1)?.[1], "info");
+		assert.equal(f.service.listSteeringNotes(healthy.task_id, { cwd: f.cwd }).length, 1);
+	} finally {
+		BootstrapService.prototype.discoverSteerableRuns = originalDiscover;
+	}
+
+	// Completions still work for healthy run and surface a warning for skipped corrupt sibling instead of swallowing.
+	await f.hooks.get("session_start")!({}, f.ctx);
+	f.notifications.length = 0;
+	const comps = (bootsteer.getArgumentCompletions("") ?? []).map((item: any) => item.value);
+	assert.ok(comps.includes(healthy.task_id));
+	assert.ok(!comps.includes(corruptSibling.task_id));
+	assert.ok(f.notifications.some(([msg, level]) => level === "warning" && /corrupt-sibling-b1/.test(msg)));
+});
+
+test("S1: dispatcher requires live worker process_state === alive while keeping legitimately waiting nodes steerable and projections intact", async t => {
+	const f = setupDispatcherEnv(t);
+	const noReady = seedRunManifest(f.store, f.cwd, "no-ready-run", {
+		nodes: [{ node_id: "build", instance_id: "a1-build", persona_name: "implementer" }],
+	});
+	rmSync(readyPath(noReady.session_dir, "a1-build"), { force: true });
+
+	const deadWorker = seedRunManifest(f.store, f.cwd, "dead-worker-run", {
+		nodes: [{ node_id: "build", instance_id: "a1-build", persona_name: "implementer" }],
+	});
+	atomicJson(readyPath(deadWorker.session_dir, "a1-build"), {
+		version: 2, direction_incarnation: "inc-dead", task_id: deadWorker.task_id, token: deadWorker.token,
+		instance_id: "a1-build", pid: 999_991, session_id: "s-dead", name: "a1-build", endpoint: "/tmp/s-dead",
+		model: "provider/model", steering: 1,
+	});
+
+	const chainRun = seedRunManifest(f.store, f.cwd, "live-waiting-chain", {
+		topology: "chain",
+		nodes: [
+			{ node_id: "build", instance_id: "a1-build", persona_name: "implementer", successor: "a2-review" },
+			{ node_id: "review", instance_id: "a2-review", persona_name: "reviewer", predecessor: "a1-build" },
+		],
+	});
+
+	assert.deepEqual(f.service.listSteerableNodes(noReady.task_id, f.cwd), []);
+	assert.throws(() => f.service.addSteeringNote(noReady.task_id, "build", "Should fail", f.cwd), /no live worker/i);
+	assert.deepEqual(f.service.listSteerableNodes(deadWorker.task_id, f.cwd), []);
+	assert.throws(() => f.service.addSteeringNote(deadWorker.task_id, "build", "Should fail", f.cwd), /exited|needs_attention|error/i);
+
+	assert.deepEqual(f.service.listSteerableRuns(f.cwd).map(r => r.task_id), [chainRun.task_id]);
+	const waitingNodes = f.service.listSteerableNodes(chainRun.task_id, f.cwd);
+	assert.deepEqual(waitingNodes.map(n => [n.node_id, n.state]), [["build", "waiting"], ["review", "waiting"]]);
+	const waitingNote = f.service.addSteeringNote(chainRun.task_id, "review", "Steer downstream waiting node", f.cwd);
+	assert.equal(waitingNote.target_mode, "waiting");
+
+	// Pure projection (viewer/report) leaves nodes without process_state as pending while run is active.
+	const preCreated = steering.createSteeringNoteRecord({
+		sessionDir: noReady.session_dir, taskId: noReady.task_id, runToken: noReady.token,
+		nodeId: "build", instanceId: "a1-build", text: "Projected pending without process_state",
+	});
+	const status = f.service.status(noReady.task_id, f.cwd);
+	assert.equal(status.steering?.available, true);
+	assert.equal(status.steering?.notes.find(n => n.note_id === preCreated.note_id)?.state, "pending");
+});
+
+test("S2: bootsteerCompletions returns null past 2 tokens, caches per-run nodes/notes, and pre-filters 200 historical runs", async t => {
+	const f = setupDispatcherEnv(t);
+	const bootsteer = f.commands.get("bootsteer");
+	const active = seedRunManifest(f.store, f.cwd, "perf-active");
+	const note = f.service.addSteeringNote(active.task_id, "build", "Pending", f.cwd);
+	await f.hooks.get("session_start")!({}, f.ctx);
+
+	let discoverCalls = 0;
+	let nodeCalls = 0;
+	let noteCalls = 0;
+	const origDiscover = BootstrapService.prototype.discoverSteerableRuns;
+	const origNodes = BootstrapService.prototype.listSteerableNodes;
+	const origNotes = BootstrapService.prototype.listSteeringNotes;
+	BootstrapService.prototype.discoverSteerableRuns = function (...args: any[]) { discoverCalls++; return origDiscover.apply(this, args as any); };
+	BootstrapService.prototype.listSteerableNodes = function (...args: any[]) { nodeCalls++; return origNodes.apply(this, args as any); };
+	BootstrapService.prototype.listSteeringNotes = function (...args: any[]) { noteCalls++; return origNotes.apply(this, args as any); };
+	try {
+		// Past 2 tokens must return null immediately without calling discovery.
+		assert.equal(bootsteer.getArgumentCompletions(`${active.task_id} build `), null);
+		assert.equal(bootsteer.getArgumentCompletions(`${active.task_id} build hello`), null);
+		assert.equal(bootsteer.getArgumentCompletions(`build my instruction`), null);
+		assert.equal(bootsteer.getArgumentCompletions(`cancel ${active.task_id} ${note.note_id} `), null);
+		assert.equal(bootsteer.getArgumentCompletions(`list ${active.task_id} build `), null);
+		assert.equal(discoverCalls, 0);
+		assert.equal(nodeCalls, 0);
+		assert.equal(noteCalls, 0);
+
+		// Within TTL, per-run node and note lists are cached after first fetch.
+		const runItems1 = bootsteer.getArgumentCompletions(`${active.task_id} `);
+		const nodesAfterFirst = nodeCalls;
+		const runItems2 = bootsteer.getArgumentCompletions(`${active.task_id} b`);
+		assert.ok((runItems1 ?? []).some((item: any) => item.value === `${active.task_id} build`));
+		assert.ok((runItems2 ?? []).some((item: any) => item.value === `${active.task_id} build`));
+		assert.equal(discoverCalls, 1);
+		assert.equal(nodeCalls, nodesAfterFirst, "node list must be cached across keystrokes within TTL");
+
+		const cancelItems1 = bootsteer.getArgumentCompletions(`cancel ${active.task_id} `);
+		const notesAfterFirst = noteCalls;
+		const cancelItems2 = bootsteer.getArgumentCompletions(`cancel ${active.task_id} sn-`);
+		assert.ok((cancelItems1 ?? []).some((item: any) => item.value === `cancel ${active.task_id} ${note.note_id}`));
+		assert.ok((cancelItems2 ?? []).some((item: any) => item.value === `cancel ${active.task_id} ${note.note_id}`));
+		assert.equal(notesAfterFirst, 1);
+		assert.equal(noteCalls, 1, "note list must be cached across keystrokes within TTL");
+	} finally {
+		BootstrapService.prototype.discoverSteerableRuns = origDiscover;
+		BootstrapService.prototype.listSteerableNodes = origNodes;
+		BootstrapService.prototype.listSteeringNotes = origNotes;
+	}
+
+	// 200 historical runs pre-filter: status() must only run for the active candidate, not the 200 historical runs.
+	for (let i = 0; i < 200; i++) {
+		const hist = seedRunManifest(f.store, f.cwd, `hist-run-${i}`);
+		if (i % 2 === 0) {
+			rmSync(readyPath(hist.session_dir, "a1-build"), { force: true });
+		} else {
+			atomicJson(resultPath(hist.session_dir, "a1-build"), completionRecord({
+				version: hist.version, task_id: hist.task_id, instance_id: "a1-build",
+				node_id: "build", persona_name: "implementer", attempt_id: "a1-build",
+			} as WorkerConfig, { agent_name: "implementer", node_id: "build", status: "success", summary: "Done", detail: "Ok" }, "not_required", new Date().toISOString()));
+		}
+	}
+	let statusCalls = 0;
+	const origStatus = f.service.status.bind(f.service);
+	(f.service as any).status = (...args: any[]) => { statusCalls++; return origStatus(...args); };
+	try {
+		const t0 = Date.now();
+		const { runs } = f.service.discoverSteerableRuns(f.cwd);
+		const elapsed = Date.now() - t0;
+		assert.deepEqual(runs.map(r => r.task_id), [active.task_id]);
+		assert.equal(statusCalls, 1, "pre-filter must avoid calling status() on 200 historical runs");
+		assert.ok(elapsed < 500, `200 historical runs discovery took ${elapsed}ms (expected < 500ms)`);
+	} finally {
+		(f.service as any).status = origStatus;
+	}
+});
+
+test("S3: workers record steering: 1, older ready records remain readable, /bootsteer refuses nodes lacking capability, and foreign unknown fields/versions do not abort worker", async t => {
+	// 1. Worker writes steering: 1 on startup; parseWorkerReady accepts older ready records without steering field.
+	const w = workerFixture(t, { token: "tok-cap1", instance_id: "a1-build", attempt_id: "a1-build.1" });
+	await w.start();
+	const writtenReady = parseWorkerReady(JSON.parse(readFileSync(readyPath(w.root, "a1-build"), "utf8")));
+	assert.equal(writtenReady.steering, 1);
+	const legacyReadyV1 = parseWorkerReady({
+		version: 1, task_id: "r1", token: "t1", instance_id: "a1-build", session_id: "s1", pid: process.pid,
+	});
+	assert.equal(legacyReadyV1.steering, undefined);
+
+	// 2. /bootsteer refuses nodes whose ready record lacks steering capability.
+	const f = setupDispatcherEnv(t);
+	const legacyRun = seedRunManifest(f.store, f.cwd, "legacy-worker-run", {
+		nodes: [
+			{ node_id: "legacy", instance_id: "a1-legacy", persona_name: "implementer" },
+			{ node_id: "modern", instance_id: "a2-modern", persona_name: "reviewer" },
+		],
+	});
+	atomicJson(readyPath(legacyRun.session_dir, "a1-legacy"), {
+		version: 1, task_id: legacyRun.task_id, token: legacyRun.token,
+		instance_id: "a1-legacy", pid: process.pid, session_id: "s-leg", name: "a1-legacy", endpoint: "/tmp/leg", model: "provider/model",
+	});
+	assert.deepEqual(f.service.listSteerableNodes(legacyRun.task_id, f.cwd).map(n => n.node_id), ["modern"]);
+	assert.throws(() => f.service.addSteeringNote(legacyRun.task_id, "legacy", "Should refuse", f.cwd), /steering capability/i);
+
+	// 3. Unknown fields/versions in records belonging to OTHER nodes do not abort a worker's attempt.
+	const w2 = workerFixture(t, { token: "tok-foreign-schema", instance_id: "a1-build", attempt_id: "a1-build.1" });
+	await w2.start();
+	const ownNote = steering.createSteeringNoteRecord({
+		sessionDir: w2.root, taskId: w2.config.task_id, runToken: w2.config.token,
+		nodeId: "build", instanceId: "a1-build", text: "Own v1 note still delivered",
+	});
+	mkdirSync(join(w2.root, "steering"), { recursive: true });
+	atomicJson(join(w2.root, "steering", "sn-9001-v2.note.json"), {
+		version: 2, note_id: "sn-9001-v2", seq: 9001, task_id: w2.config.task_id, run_token: w2.config.token,
+		node_id: "review", instance_id: "a2-review", created_at: new Date().toISOString(), author: "human",
+		text: "Future note for another node", future_flag: true,
+	});
+	atomicJson(join(w2.root, "steering", "sn-9001-v2.cancel.json"), {
+		version: 2, note_id: "sn-9001-v2", task_id: w2.config.task_id, run_token: w2.config.token,
+		cancelled_at: new Date().toISOString(), cancelled_by: "human", reason: "typo",
+	});
+	atomicJson(join(w2.root, "steering", "sn-9002-extra.note.json"), {
+		version: 1, note_id: "sn-9002-extra", seq: 9002, task_id: w2.config.task_id, run_token: w2.config.token,
+		node_id: "review", instance_id: "a2-review", created_at: new Date().toISOString(), author: "human",
+		text: "Extra field note", extra_metadata: { source: "ui" },
+	});
+	atomicJson(join(w2.root, "steering", "sn-9002-extra.claim.json"), {
+		version: 2, note_id: "sn-9002-extra", task_id: w2.config.task_id, run_token: w2.config.token,
+		node_id: "review", instance_id: "a2-review", attempt_id: "a2-review.1",
+		claimed_at: new Date().toISOString(), delivery_mode: "future_mode",
+	});
+	const turn = await w2.hooks.get("before_agent_start")!({ systemPrompt: "BASE_PROMPT" });
+	assert.match(turn?.message?.content ?? "", /Own v1 note still delivered/);
+	assert.equal(w2.aborts, 0);
+	assert.equal(steering.readSteeringRecords(w2.root, {
+		task_id: w2.config.task_id, run_token: w2.config.token, node_id: "build", instance_id: "a1-build",
+	}).claims.has(ownNote.note_id), true);
+
+	// Unknown field in a record belonging to THIS node still fails closed.
+	atomicJson(join(w2.root, "steering", "sn-9003-ownbad.note.json"), {
+		version: 1, note_id: "sn-9003-ownbad", seq: 9003, task_id: w2.config.task_id, run_token: w2.config.token,
+		node_id: "build", instance_id: "a1-build", created_at: new Date().toISOString(), author: "human",
+		text: "Bad own note", unexpected_field: 1,
+	});
+	const blocked = await w2.hooks.get("tool_call")!({
+		toolName: "bootstrap_complete",
+		input: { status: "success", summary: "Done", detail: "Ok" },
+	});
+	assert.equal(blocked?.block, true);
+	assert.match(blocked?.reason ?? "", /Steering validation failed/i);
+	assert.equal(w2.aborts, 1);
+});
+
+test("S4: post-write avoids listSteerableNodes, parked hint mentions revision, failed add echoes typed text, and concurrent finish warns", async t => {
+	const f = setupDispatcherEnv(t);
+	const bootsteer = f.commands.get("bootsteer");
+	const reviewPlan = {
+		max_total_attempts: 4, max_total_attempts_source: "request" as const, node_count: 2,
+		loops: [{
+			target: "a1-build", reviewer: "a2-review", members: ["a1-build", "a2-review"],
+			field: "verdict", approve: "approve", reject: "changes_requested", on_reject: "build",
+			max_revisions: 2, on_exhausted: "needs_attention" as const,
+		}],
+	};
+	const run = seedRunManifest(f.store, f.cwd, "s4-run", {
+		topology: "chain",
+		reviewPlan,
+		nodes: [
+			{ node_id: "build", instance_id: "a1-build", persona_name: "implementer", successor: "a2-review" },
+			{ node_id: "review", instance_id: "a2-review", persona_name: "reviewer", predecessor: "a1-build" },
+		],
+	});
+	// Make build Parked: completed attempt 1 inside an unfinalized loop.
+	atomicJson(resultPath(run.session_dir, "a1-build.1"), completionRecord({
+		version: 5, review_plan: reviewPlan, task_id: run.task_id, node_id: "build", persona_name: "implementer",
+		attempt_id: "a1-build.1", instance_id: "a1-build",
+	} as WorkerConfig, { agent_name: "implementer", node_id: "build", status: "success", summary: "Built", detail: "Ok" }, "sent", new Date().toISOString()));
+
+	let listNodesCallsAfterAdd = 0;
+	let addEntered = false;
+	const origListNodes = BootstrapService.prototype.listSteerableNodes;
+	const origAddNote = BootstrapService.prototype.addSteeringNote;
+	BootstrapService.prototype.addSteeringNote = function (...args: any[]) { addEntered = true; return origAddNote.apply(this, args as any); };
+	BootstrapService.prototype.listSteerableNodes = function (...args: any[]) {
+		if (addEntered) listNodesCallsAfterAdd++;
+		return origListNodes.apply(this, args as any);
+	};
+	try {
+		f.notifications.length = 0;
+		await bootsteer.handler(`${run.task_id} build Focus on edge cases`, f.ctx);
+		assert.equal(listNodesCallsAfterAdd, 0, "post-write notification must not re-scan listSteerableNodes");
+		assert.equal(f.notifications.at(-1)?.[1], "info");
+		assert.match(f.notifications.at(-1)?.[0] ?? "", /delivered only if a revision happens/i);
+	} finally {
+		BootstrapService.prototype.listSteerableNodes = origListNodes;
+		BootstrapService.prototype.addSteeringNote = origAddNote;
+	}
+
+	// Failed inline add echoes typed text back.
+	f.notifications.length = 0;
+	await bootsteer.handler(`${run.task_id} build ${"x".repeat(2005)}`, f.ctx);
+	assert.equal(f.notifications.at(-1)?.[1], "error");
+	assert.match(f.notifications.at(-1)?.[0] ?? "", /2,000-character limit/);
+	assert.match(f.notifications.at(-1)?.[0] ?? "", /x{50,}/, "failed inline add must echo typed text back");
+
+	// Failed guided add echoes typed text back.
+	const nonLoop = seedRunManifest(f.store, f.cwd, "s4-guided-echo", {
+		nodes: [{ node_id: "build", instance_id: "a1-build", persona_name: "implementer" }],
+	});
+	await f.commands.get("bootgraph").handler(nonLoop.task_id, f.ctx);
+	f.selectResponses.push("build — implementer — waiting — pending: 0, consumed: 0");
+	const guidedTyped = "My carefully composed multi-line guidance\nSecond line";
+	f.editorResponses.push(guidedTyped);
+	const origEditor = f.ctx.ui.editor;
+	f.ctx.ui.editor = async () => {
+		// Node completes while the human is typing in the guided editor.
+		const text = f.editorResponses.shift();
+		atomicJson(resultPath(nonLoop.session_dir, "a1-build"), completionRecord({
+			version: nonLoop.version, task_id: nonLoop.task_id, instance_id: "a1-build",
+			node_id: "build", persona_name: "implementer", attempt_id: "a1-build",
+		} as WorkerConfig, { agent_name: "implementer", node_id: "build", status: "success", summary: "Done", detail: "Ok" }, "not_required", new Date().toISOString()));
+		return text;
+	};
+	try {
+		f.notifications.length = 0;
+		await bootsteer.handler("", f.ctx);
+		assert.equal(f.notifications.at(-1)?.[1], "error");
+		assert.match(f.notifications.at(-1)?.[0] ?? "", /My carefully composed multi-line guidance/);
+		assert.match(f.notifications.at(-1)?.[0] ?? "", /Second line/);
+	} finally {
+		f.ctx.ui.editor = origEditor;
+	}
+
+	// Concurrent finish between pre-write eligibility check and post-write check: warn instead of claiming "queued for next attempt".
+	const raceRun = seedRunManifest(f.store, f.cwd, "s4-concurrent-finish", {
+		nodes: [{ node_id: "build", instance_id: "a1-build", persona_name: "implementer" }],
+	});
+	await f.commands.get("bootgraph").handler(raceRun.task_id, f.ctx);
+	const origStatus = BootstrapService.prototype.status;
+	let statusCount = 0;
+	BootstrapService.prototype.status = function (taskId: string, cwd?: string) {
+		if (taskId === raceRun.task_id) {
+			statusCount++;
+			if (statusCount === 3) {
+				atomicJson(resultPath(raceRun.session_dir, "a1-build"), completionRecord({
+					version: raceRun.version, task_id: raceRun.task_id, instance_id: "a1-build",
+					node_id: "build", persona_name: "implementer", attempt_id: "a1-build",
+				} as WorkerConfig, { agent_name: "implementer", node_id: "build", status: "success", summary: "Done", detail: "Ok" }, "not_required", new Date().toISOString()));
+			}
+		}
+		return origStatus.call(this, taskId, cwd);
+	};
+	try {
+		f.notifications.length = 0;
+		await bootsteer.handler(`${raceRun.task_id} build Concurrent finish note`, f.ctx);
+		assert.equal(f.notifications.at(-1)?.[1], "warning");
+		assert.match(f.notifications.at(-1)?.[0] ?? "", /finished concurrently.*unconsumed/i);
+		assert.doesNotMatch(f.notifications.at(-1)?.[0] ?? "", /queued for next attempt/i);
+	} finally {
+		BootstrapService.prototype.status = origStatus;
+	}
+});
+
+test("F1/F2/F7: stray files in steering/ do not fail startup or complete_guard, 200-note cap enforces limit, and recordFailure clears unseen sidecar", async t => {
+	// F1: stray non-record files do not fail worker startup claim or bootstrap_complete guard.
+	const w = workerFixture(t, { token: "tok-f1", instance_id: "a1-build", attempt_id: "a1-build.1" });
+	await w.start();
+	const sDir = join(w.root, "steering");
+	mkdirSync(sDir, { recursive: true });
+	writeFileSync(join(sDir, "stray.txt"), "human notes");
+	writeFileSync(join(sDir, ".sn-0001.note.json.swp"), "vim swap");
+	writeFileSync(join(sDir, "sn-0001.note.json~"), "emacs backup");
+	writeFileSync(join(sDir, "sn-0001.note.json.bak"), "backup");
+	writeFileSync(join(sDir, ".DS_Store"), "mac");
+	writeFileSync(join(sDir, "readme.json"), "{not-a-steering-record");
+
+	const startupNote = steering.createSteeringNoteRecord({
+		sessionDir: w.root, taskId: w.config.task_id, runToken: w.config.token,
+		nodeId: "build", instanceId: w.config.instance_id, text: "Startup survives stray files",
+	});
+	const turn = await w.hooks.get("before_agent_start")!({ systemPrompt: "BASE_PROMPT" });
+	assert.match(turn?.message?.content ?? "", /Startup survives stray files/);
+	assert.equal(w.aborts, 0);
+
+	const lateNote = steering.createSteeringNoteRecord({
+		sessionDir: w.root, taskId: w.config.task_id, runToken: w.config.token,
+		nodeId: "build", instanceId: w.config.instance_id, text: "Guard survives stray files",
+	});
+	const blocked = await w.hooks.get("tool_call")!({
+		toolName: "bootstrap_complete",
+		input: { status: "success", summary: "Done", detail: "Ok" },
+	});
+	assert.equal(blocked?.block, true);
+	assert.match(blocked?.reason ?? "", /Guard survives stray files/);
+	assert.equal(w.aborts, 0);
+	assert.equal(steering.readSteeringRecords(w.root).claims.get(startupNote.note_id)?.delivery_mode, "startup");
+	assert.equal(steering.readSteeringRecords(w.root).claims.get(lateNote.note_id)?.delivery_mode, "complete_guard");
+
+	// F2: 200-note cap per run enforced cleanly at add time.
+	const capRoot = mkdtempSync(join(tmpdir(), "bootstrap-steering-run-cap-"));
+	t.after(() => rmSync(capRoot, { recursive: true, force: true }));
+	for (let i = 0; i < steering.STEERING_MAX_NOTES_PER_RUN; i++) {
+		steering.createSteeringNoteRecord({
+			sessionDir: capRoot, taskId: "run-max-cap", runToken: "tok-cap",
+			nodeId: "build", instanceId: "a1-build", text: `Cap note ${i + 1}`,
+		});
+	}
+	assert.throws(
+		() => steering.createSteeringNoteRecord({
+			sessionDir: capRoot, taskId: "run-max-cap", runToken: "tok-cap",
+			nodeId: "build", instanceId: "a1-build", text: "Note 201",
+		}),
+		/limit reached.*200/i,
+	);
+
+	// F7: recordFailure / failClosedCancelError clears the unseen-steer sidecar.
+	t.mock.timers.enable({ apis: ["Date", "setInterval"], now: 1_000_000 });
+	const wFail = workerFixture(t, { token: "tok-f7-clear", instance_id: "a1-build", attempt_id: "a1-build.1" });
+	await wFail.start();
+	await wFail.hooks.get("before_agent_start")!({ systemPrompt: "BASE_PROMPT" });
+	steering.createSteeringNoteRecord({
+		sessionDir: wFail.root, taskId: wFail.config.task_id, runToken: wFail.config.token,
+		nodeId: "build", instanceId: wFail.config.instance_id, text: "Unseen before failClosedCancelError",
+	});
+	t.mock.timers.tick(500);
+	const sidecar = join(wFail.root, `${wFail.config.instance_id}.unseen-steer.json`);
+	assert.equal(existsSync(sidecar), true, "unseen-steer sidecar must exist after poll claim");
+	writeFileSync(join(wFail.root, "cancel.json"), "{corrupt-cancel");
+	const blockedByCancel = await wFail.hooks.get("tool_call")!({
+		toolName: "bootstrap_complete",
+		input: { status: "success", summary: "Done", detail: "Ok" },
+	});
+	assert.equal(blockedByCancel?.block, true);
+	assert.equal(existsSync(sidecar), false, "failClosedCancelError/recordFailure must clear unseen-steer sidecar");
+});
+
+test("F3: factory inspect fallback steering projection marks finished nodes unconsumed instead of pending", async t => {
+	const f = serviceFixture(t, ["builder", "deployer"]);
+	const statePath = join(f.root, "factories.sqlite");
+	const ops = factoryOperations(statePath, f.service);
+	const fac = ops({
+		action: "publish",
+		name: "f3-fallback-unconsumed",
+		draft: {
+			project_cwd: f.cwd,
+			topology: "graph",
+			task: "Check fallback projection",
+			agents: [
+				{ node_id: "build", persona: "builder", sub_task: "Build" },
+				{ node_id: "deploy", persona: "deployer", sub_task: "Deploy", depends_on: ["build"] },
+			],
+		},
+		sessionModel: { provider: "test", id: "model", thinkingLevel: "medium" },
+	});
+	const authority = createManagerAuthority({ pi_session_id: "f3-session" });
+	ops({ action: "resume", factory_id: fac.factory_id, authority });
+	ops({ action: "submit", factory_id: fac.factory_id, authority, reference: "f3-ref", brief: "Brief" });
+	const launched = await ops({ action: "launch", factory_id: fac.factory_id, authority });
+
+	const buildEntry = launched.manifest.pane_manifest.find(e => e.node_id === "build")!;
+	const deployEntry = launched.manifest.pane_manifest.find(e => e.node_id === "deploy")!;
+	const unconsumedOnBuild = steering.createSteeringNoteRecord({
+		sessionDir: launched.manifest.session_dir, taskId: launched.task_id, runToken: launched.manifest.token,
+		nodeId: "build", instanceId: buildEntry.instance_id, text: "Late note for finished build",
+	});
+	const pendingOnDeploy = steering.createSteeringNoteRecord({
+		sessionDir: launched.manifest.session_dir, taskId: launched.task_id, runToken: launched.manifest.token,
+		nodeId: "deploy", instanceId: deployEntry.instance_id, text: "Pending note for deploy",
+	});
+	// Finish build (non-loop) while deploy is still active -> run is not settled yet.
+	const buildCfg = JSON.parse(readFileSync(join(launched.manifest.session_dir, `${buildEntry.instance_id}.config.json`), "utf8")) as WorkerConfig;
+	atomicJson(
+		resultPath(launched.manifest.session_dir, buildEntry.instance_id),
+		completionRecord(buildCfg, { agent_name: "builder", node_id: "build", status: "success", summary: "Done", detail: "Ok" }, "sent", new Date().toISOString()),
+	);
+
+	// Force the readSteeringProjectionForAttempt fallback by calling factoryOperations with a read-only service stub lacking status().
+	const statusOnlyFallback = factoryOperations(statePath, {
+		store: f.service.store,
+		getEnvironment: () => f.service.getEnvironment(),
+	} as unknown as BootstrapService);
+	const inspected = statusOnlyFallback({ action: "inspect", factory_id: fac.factory_id });
+	const steeringRun = inspected.steering_runs?.find((r: any) => r.task_id === launched.task_id);
+	assert.ok(steeringRun?.steering.available);
+	const byId = new Map(steeringRun.steering.notes.map((n: any) => [n.note_id, n]));
+	assert.equal((byId.get(unconsumedOnBuild.note_id) as any)?.state, "unconsumed", "finished node must project unconsumed, not pending");
+	assert.equal((byId.get(pendingOnDeploy.note_id) as any)?.state, "pending", "active sibling must stay pending");
+});
+
+test("F4: /bootsteer list and cancel handle stale runs in every status without raw ENOENT, check project path, and keep calm info for cleaned finished runs", async t => {
+	const f = setupDispatcherEnv(t);
+	const bootsteer = f.commands.get("bootsteer");
+
+	for (const [taskId, status, phase] of [
+		["stale-launching", "launching", "creating"],
+		["stale-applying", "applied", "applying"],
+		["stale-error", "error", "failed"],
+	] as const) {
+		const m = seedRunManifest(f.store, f.cwd, taskId, { status, phase });
+		rmSync(m.session_dir, { recursive: true, force: true });
+
+		for (const cmd of [`${taskId} build Hi`, `list ${taskId}`, `cancel ${taskId}`, `cancel ${taskId} sn-0001`]) {
+			f.notifications.length = 0;
+			await bootsteer.handler(cmd, f.ctx);
+			const msg = f.notifications.at(-1)?.[0] ?? "";
+			assert.equal(f.notifications.at(-1)?.[1], "error", `${cmd} -> ${msg}`);
+			assert.match(msg, /session folder no longer exists/i, cmd);
+			assert.doesNotMatch(msg, /ENOENT/i, cmd);
+		}
+	}
+
+	// Finished cleaned run with deleted session files keeps a calm info message on /bootsteer list.
+	const cleaned = seedRunManifest(f.store, f.cwd, "finished-cleaned-f4", { status: "cleaned", phase: "cleaned", sessionDirRemoved: true });
+	rmSync(cleaned.session_dir, { recursive: true, force: true });
+	f.notifications.length = 0;
+	await bootsteer.handler(`list ${cleaned.task_id}`, f.ctx);
+	assert.equal(f.notifications.at(-1)?.[1], "info");
+	assert.match(f.notifications.at(-1)?.[0] ?? "", /Session files were removed for finished run/i);
+
+	// Stale run from another project with deleted session dir must not hijack implicit/inline routing in current project.
+	const otherDir = join(f.root, "other-project-f4");
+	mkdirSync(otherDir, { recursive: true });
+	const foreignStale = seedRunManifest(f.store, otherDir, "build", { status: "applied", phase: "released", sessionDirRemoved: true });
+	rmSync(foreignStale.session_dir, { recursive: true, force: true });
+	const activeLocal = seedRunManifest(f.store, f.cwd, "local-active-f4", {
+		nodes: [{ node_id: "build", instance_id: "a1-build", persona_name: "implementer" }],
+	});
+	f.notifications.length = 0;
+	await bootsteer.handler("build Should target local active run", f.ctx);
+	assert.equal(f.notifications.at(-1)?.[1], "info");
+	assert.equal(f.service.listSteeringNotes(activeLocal.task_id, { cwd: f.cwd }).length, 1);
+});
+
+test("S5/S6: lived-in index fixture supports every /bootsteer form, completions, cancel preview scrubbing, and cancel-vs-claim exclusivity", async t => {
+	const f = setupDispatcherEnv(t);
+	const bootsteer = f.commands.get("bootsteer");
+
+	// 1. Stale applied/released run with deleted session dir
+	const stale = seedRunManifest(f.store, f.cwd, "lived-stale-applied", { status: "applied", phase: "released" });
+	rmSync(stale.session_dir, { recursive: true, force: true });
+
+	// 2. Cleaned runs (with & without session_dir_removed)
+	const cleanedRemoved = seedRunManifest(f.store, f.cwd, "lived-cleaned-removed", { status: "cleaned", phase: "cleaned", sessionDirRemoved: true });
+	rmSync(cleanedRemoved.session_dir, { recursive: true, force: true });
+	seedRunManifest(f.store, f.cwd, "lived-cleaned-kept", { status: "cleaned", phase: "cleaned" });
+
+	// 3. Another project's run
+	const otherProj = join(f.root, "lived-other-project");
+	mkdirSync(otherProj, { recursive: true });
+	seedRunManifest(f.store, otherProj, "lived-foreign-active");
+
+	// 4. v3 (graph without join) & v4 (graph with join) manifests
+	const v3Run = seedRunManifest(f.store, f.cwd, "lived-v3-graph", {
+		topology: "graph",
+		nodes: [
+			{ node_id: "plan", instance_id: "a1-plan", persona_name: "planner", successor: "a2-build" },
+			{ node_id: "build", instance_id: "a2-build", persona_name: "implementer", inbound_edges: ["a1-plan"] },
+		],
+	});
+	assert.equal(v3Run.version, 3);
+	const v4SessionDir = join(f.cwd, ".pi", "agent-sessions", "lived-v4-join");
+	mkdirSync(v4SessionDir, { recursive: true });
+	const nowIso = new Date().toISOString();
+	const v4Manifest: BootstrapManifest = {
+		version: 4,
+		task_id: "lived-v4-join",
+		task: "v4 join graph",
+		topology: "graph",
+		project_cwd: f.cwd,
+		session_dir: v4SessionDir,
+		workspace_id: "ws-1",
+		coms_project: "boot-lived-v4-join",
+		status: "applied",
+		phase: "released",
+		created_at: nowIso,
+		updated_at: nowIso,
+		token: "tok-v4",
+		pane_manifest: [
+			{ kind: "agent", node_id: "left", persona_name: "implementer", instance_id: "a1-left", attempt_id: "a1-left", expected_coms_name: "a1-left", expected_model: "p/m", label: "lived-v4-join:a1-left", status: "released" },
+			{ kind: "agent", node_id: "right", persona_name: "implementer", instance_id: "a2-right", attempt_id: "a2-right", expected_coms_name: "a2-right", expected_model: "p/m", label: "lived-v4-join:a2-right", status: "released" },
+			{ kind: "agent", node_id: "joiner", persona_name: "reviewer", instance_id: "a3-joiner", attempt_id: "a3-joiner", expected_coms_name: "a3-joiner", expected_model: "p/m", label: "lived-v4-join:a3-joiner", inbound_edges: ["a1-left", "a2-right"], status: "released" },
+		],
+	};
+	f.store.save(v4Manifest);
+	atomicJson(join(v4SessionDir, "release.json"), { task_id: v4Manifest.task_id, token: v4Manifest.token });
+	for (const e of v4Manifest.pane_manifest) {
+		atomicJson(readyPath(v4SessionDir, e.instance_id), {
+			version: 2, direction_incarnation: `inc-${e.instance_id}`, task_id: v4Manifest.task_id, token: v4Manifest.token,
+			instance_id: e.instance_id, pid: process.pid, session_id: `s-${e.instance_id}`, name: e.instance_id, endpoint: `/tmp/${e.instance_id}`, model: "p/m", steering: 1,
+		});
+	}
+
+	// 5. Empty session dir
+	mkdirSync(join(f.cwd, ".pi", "agent-sessions", "lived-empty-dir"), { recursive: true });
+
+	// 6. Corrupt cancel.json in a finished run
+	const finishedBadCancel = seedRunManifest(f.store, f.cwd, "lived-finished-bad-cancel");
+	atomicJson(resultPath(finishedBadCancel.session_dir, "a1-build"), completionRecord({
+		version: finishedBadCancel.version, task_id: finishedBadCancel.task_id, instance_id: "a1-build",
+		node_id: "build", persona_name: "implementer", attempt_id: "a1-build",
+	} as WorkerConfig, { agent_name: "implementer", node_id: "build", status: "success", summary: "Done", detail: "Ok" }, "not_required", nowIso));
+	writeFileSync(join(finishedBadCancel.session_dir, "cancel.json"), "{broken-cancel");
+
+	// 7. Stray files in steering/ of active v3Run
+	mkdirSync(join(v3Run.session_dir, "steering"), { recursive: true });
+	writeFileSync(join(v3Run.session_dir, "steering", "notes.txt"), "stray");
+	writeFileSync(join(v3Run.session_dir, "steering", ".sn-0001.note.json.swp"), "swap");
+
+	await f.hooks.get("session_start")!({}, f.ctx);
+
+	// Argument completions against the lived-in index
+	const vals = (p: string) => (bootsteer.getArgumentCompletions(p) ?? []).map((x: any) => x.value);
+	const rootComps = vals("");
+	assert.ok(rootComps.includes("lived-v3-graph"));
+	assert.ok(rootComps.includes("lived-v4-join"));
+	assert.ok(!rootComps.includes("lived-stale-applied"));
+	assert.ok(!rootComps.includes("lived-cleaned-removed"));
+	assert.ok(!rootComps.includes("lived-foreign-active"));
+	assert.ok(!rootComps.includes("lived-finished-bad-cancel"));
+	assert.ok(vals("lived-v4-join ").includes("lived-v4-join joiner"));
+	assert.equal(bootsteer.getArgumentCompletions("lived-v4-join joiner "), null);
+
+	// Explicit inline add + attach v3Run for defaulted forms
+	await bootsteer.handler("lived-v3-graph build Inline v3 note", f.ctx);
+	await f.commands.get("bootgraph").handler("lived-v3-graph", f.ctx);
+	await bootsteer.handler("plan Defaulted inline v3 note", f.ctx);
+
+	// Guided flow on attached v3Run
+	f.selectResponses.push("build — implementer — waiting — pending: 1, consumed: 0");
+	f.editorResponses.push("Guided v3 note");
+	await bootsteer.handler("", f.ctx);
+
+	// List forms
+	f.notifications.length = 0;
+	await bootsteer.handler("list", f.ctx);
+	assert.match(f.notifications.at(-1)?.[0] ?? "", /Inline v3 note/);
+	await bootsteer.handler("list lived-v3-graph plan", f.ctx);
+	assert.match(f.notifications.at(-1)?.[0] ?? "", /Defaulted inline v3 note/);
+	assert.doesNotMatch(f.notifications.at(-1)?.[0] ?? "", /Inline v3 note/);
+	await bootsteer.handler(`list ${cleanedRemoved.task_id}`, f.ctx);
+	assert.equal(f.notifications.at(-1)?.[1], "info");
+	await bootsteer.handler(`list ${stale.task_id}`, f.ctx);
+	assert.equal(f.notifications.at(-1)?.[1], "error");
+	assert.doesNotMatch(f.notifications.at(-1)?.[0] ?? "", /ENOENT/);
+
+	// Cancel preview scrubbing: private path and oversized text are scrubbed & bounded in picker choices
+	const secretNote = f.service.addSteeringNote(
+		"lived-v3-graph",
+		"build",
+		`Inspect ${f.cwd}/secrets/api-key.txt ${"z".repeat(300)}`,
+		f.cwd,
+	);
+	const seenChoices: string[][] = [];
+	const origSelect = f.ctx.ui.select;
+	f.ctx.ui.select = async (_title: string, choices: string[]) => {
+		seenChoices.push(choices);
+		return choices.find(c => c.startsWith(secretNote.note_id));
+	};
+	try {
+		f.notifications.length = 0;
+		await bootsteer.handler("cancel lived-v3-graph", f.ctx);
+		assert.equal(f.notifications.at(-1)?.[1], "info");
+		assert.match(f.notifications.at(-1)?.[0] ?? "", new RegExp(`Cancelled steering note ${secretNote.note_id}`));
+		const secretChoice = seenChoices[0]?.find(c => c.startsWith(secretNote.note_id)) ?? "";
+		assert.doesNotMatch(secretChoice, /secrets\/api-key\.txt/);
+		assert.match(secretChoice, /\[redacted-path\]/);
+		assert.ok(secretChoice.length < 320);
+	} finally {
+		f.ctx.ui.select = origSelect;
+	}
+
+	// Cancel-vs-claim edge cases & exclusivity
+	const v3Notes = f.service.listSteeringNotes("lived-v3-graph", { cwd: f.cwd });
+	const planNote = v3Notes.find(n => n.node_id === "plan")!;
+	// Claim planNote exclusively; duplicate claim returns empty; cancelling claimed fails; cancelling already-cancelled fails.
+	const firstClaim = steering.claimPendingSteeringNotes({
+		sessionDir: v3Run.session_dir, taskId: v3Run.task_id, runToken: v3Run.token,
+		nodeId: "plan", instanceId: "a1-plan", attemptId: "a1-plan", deliveryMode: "startup",
+	});
+	assert.deepEqual(firstClaim.map(n => n.note_id), [planNote.note_id]);
+	const dupClaim = steering.claimPendingSteeringNotes({
+		sessionDir: v3Run.session_dir, taskId: v3Run.task_id, runToken: v3Run.token,
+		nodeId: "plan", instanceId: "a1-plan", attemptId: "a1-plan.2", deliveryMode: "revision",
+	});
+	assert.deepEqual(dupClaim, []);
+	assert.throws(() => f.service.cancelSteeringNote(v3Run.task_id, planNote.note_id, f.cwd), /already consumed/i);
+	assert.throws(() => f.service.cancelSteeringNote(v3Run.task_id, secretNote.note_id, f.cwd), /already cancelled/i);
 });
 
 
