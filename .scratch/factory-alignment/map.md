@@ -18,6 +18,11 @@ Buildable specifications for aligning the Bootstrap **Software factory** across 
 
 <!-- the index: one line per closed ticket, enough to judge relevance, then zoom the link for the detail the ticket holds -->
 
+- [Define the static typecheck gate and zero-install dependency resolution](issues/01-define-static-typecheck-gate.md#resolution): Clear the strict production baseline, then run the zero-install check as a named suite included in `all`.
+- [Choose module boundaries for decomposing factory operations and run lifecycle](issues/02-choose-module-boundaries-for-operations-and-lifecycle.md#resolution): Keep the existing facades, split by workflow without changing transaction or lock ownership, and give telemetry, launch memory, and attempt snapshots separate seams.
+- [Specify scalable working-tree snapshotting across Git and non-Git checkouts](issues/03-specify-scalable-working-tree-snapshotting.md#resolution): Use bounded byte-exact filesystem snapshots across checkout types and version the evidence locally.
+- [Define mechanical write-scope enforcement and shared-checkout writer attribution](issues/04-define-mechanical-write-scope-and-writer-attribution.md#resolution): Use checkout-exclusive observation for blocking enforcement and Risk lanes; fail a proven violation without routing a revision.
+
 ## Not yet specified
 
 - Exact starter **Factory blueprint** catalog, **Persona** distribution location (bundled reference templates vs. `/factory publish` interactive scaffolding), and scratchpad mutation-probe conventions once loop topology and **Write scope** enforcement settle.
