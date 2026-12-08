@@ -140,7 +140,7 @@ Definition nodes opted in via `intervention: { choices, required?, require_route
 
 - **Discovering requests (even after a missed alert):**
   - `/factory requests <factory-id>` lists every request with its durable state (`pending`, `resolved`, `cancelled`, `closed`), `response_recorded`, `consumption`, `verdict`, `admissions`, `risk_lane` (derived lane, deciding paths, and approval requirement when `.pi/bootstrap.json` `"lanes"` are active), `revision` capacity, `can_respond`, `can_redeliver`, and `reconciliation`.
-  - `/factory inspect <factory-id>` includes `requests` and keeps pending/uncertain ones in `attention` until resolved; when `.pi/bootstrap.json` configures `lanes.closed`, `definition.warnings` flags any decision node whose loop body could touch closed paths without an `intervention` `route: "approve"` choice.
+  - `/factory inspect <factory-id>` includes `requests` and keeps pending/uncertain ones in `attention` until resolved; it also exposes scrubbed, bounded `steering_runs` for released runs. When `.pi/bootstrap.json` configures `lanes.closed`, `definition.warnings` flags any decision node whose loop body could touch closed paths without an `intervention` `route: "approve"` choice.
 - **Answering a request:**
   - `/factory respond <factory-id> <request-id>` (interactive managing session only; agents have no tool to answer). Shows any derived `Risk lane` summary alongside question, reason, evidence, and revision capacity.
   - Select one presented choice (optionally with guidance) or explicitly decline (not approval; free text alone is never accepted as a response).
@@ -154,6 +154,14 @@ Definition nodes opted in via `intervention: { choices, required?, require_route
 - **Waking an unconsumed response:** if a response is recorded (`response_recorded: true`, `consumption: "awaiting_consumption"`, `can_redeliver: true`), `/factory wake <factory-id> <request-id>` resends only the wake-up to the verified waiting invocation.
 
 ---
+
+### Runtime Steering notes
+
+`/bootsteer` attaches human-authored **Steering notes** to an eligible **Agent** **Node** in an active **Software factory** run using the same file-backed lifecycle as a **Direct run**. The note belongs to that run's session evidence—not its published **Factory definition version**—so steering never changes or rebinds the immutable version selected when the input was admitted. It behaves identically on the `herdr` and `hc` **Host backends** and does not depend on Host pane typing or Coms push.
+
+Notes for **Waiting** and **Parked** nodes wait for the next **Attempt**; adding one to a **Parked** loop-body node does not cause a revision. **Running** nodes receive notes mid-flight after their current tool call. Notes added during **Human wait** stay queued until the open **Direction request** is answered and consumed. **Command nodes** and terminal/finalized/cancelled nodes cannot receive notes; notes never revive a finished attempt. They guide only the node's existing assignment, write scope, **Risk lane**, and **Decision node** **Verdict** rules: they cannot expand write ownership, alter graph topology, bypass `closed` approval, or bind a verdict.
+
+Read-only `/factory inspect <factory-id>` includes scrubbed, bounded `steering_runs` details for released runs alongside status, attempts, and direction requests (up to 100 notes per run in the structured result); this inspection does not mutate a **Factory definition version**. By default `bootstrap_cleanup` retains the session-directory steering records. Only explicit `delete_session_files: true` removes them. Once a factory run is finished, a durably consumed **Steering note** qualifies it as human-intervention evidence for post-run **Constraint proposals**; proposal eligibility verifies the note and its exclusive claim. A proposal may cite `steering:<note_id>` or other valid run evidence, but a person must still confirm any proposed change before `.pi/constraints.json` is written. See [ADR 0009](adr/0009-file-backed-steering-notes-in-turn-messages.md) for the durable turn-message design and [Factory Web Viewer](factory-web-viewer.md) for read-only visibility.
 
 ## 6. Stop, takeover, launch retry, cancellation, settlement, and clearance
 

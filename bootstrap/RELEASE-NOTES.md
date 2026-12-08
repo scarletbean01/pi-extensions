@@ -1,3 +1,10 @@
+# Runtime Steering notes
+
+## What is new
+
+- **Human-authored `/bootsteer` for Direct runs and Software factory runs:** Operators can use a guided picker/editor or inline commands to add, list, and cancel durable **Steering notes** for eligible Agent nodes. Notes queue for Waiting and Parked nodes, arrive mid-flight for Running nodes, and remain queued during Human wait until its Direction request is answered and consumed. Command nodes and terminal nodes are not steerable; notes stay within the node's assignment, write scope, Risk lane, and Decision node Verdict rules and never mutate `systemPrompt` or a Factory definition version ([ADR 0005](../docs/adr/0005-stable-prompt-prefix-and-immutable-loop-system-prompt.md), [ADR 0009](../docs/adr/0009-file-backed-steering-notes-in-turn-messages.md)).
+- **Auditable across operator surfaces and Host backends:** File-backed notes behave the same on `herdr` and `hc`. `/bootgraph`, `bootstrap_status`, `bootstrap_report`, and `/factory inspect` expose steering state; the read-only Factory Web Viewer displays scrubbed notes in live, inspect, and output views over `GET`-only routes. Consumed notes on finished factory runs also qualify for human-reviewed Constraint proposals. Default cleanup retains steering records; deleting session files requires explicit `delete_session_files: true`.
+
 # Persona prompt defaults and Attempt status
 
 - **Allowed skills:** A Persona that omits `skills:` now advertises no Skills (`--no-skills` and `--allowed-skills none`). List the Skills you need, or opt into ambient Skills with `inherit_skills: true` or `isolation.inheritSkills: true`. An explicit `skills:` field overrides configured inheritance; pairing it with `inherit_skills: true` in the same Persona fails planning.

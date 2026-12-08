@@ -67,6 +67,104 @@ function collectDescriptions(node: unknown, out: string[] = []): string[] {
 	return out;
 }
 
+function extractHeadingSection(text: string, heading: string): string {
+	const lines = text.split(/\r?\n/);
+	const start = lines.findIndex(line => line.trim() === heading);
+	if (start < 0) return "";
+	const headingLevel = heading.match(/^#+/)![0].length;
+	let end = start + 1;
+	while (end < lines.length) {
+		const nextHeading = /^(#+)\s/.exec(lines[end]!);
+		if (nextHeading && nextHeading[1]!.length <= headingLevel) break;
+		end++;
+	}
+	return lines.slice(start + 1, end).join("\n");
+}
+
+function extractParagraph(text: string, prefix: string): string {
+	const lines = text.split(/\r?\n/);
+	const start = lines.findIndex(line => line.startsWith(prefix));
+	if (start < 0) return "";
+	let end = start + 1;
+	while (end < lines.length && lines[end]!.trim() !== "") end++;
+	return lines.slice(start, end).join("\n");
+}
+
+function extractReadmeSteering(text: string): string {
+	return /^- `\/bootsteer` attaches[^\r\n]*$/m.exec(text)?.[0] ?? "";
+}
+
+function extractHostSteering(text: string): string {
+	return [
+		extractParagraph(text, "Tool exposure is independent of Host backend selection"),
+		extractParagraph(text, "`/bootgraph` and its live widget"),
+		extractParagraph(text, "When `bootstrap_complete` durably saves"),
+	].filter(Boolean).join("\n\n");
+}
+
+function assertSteeringDocSections(docs: { readme: string; host: string; factoryGuide: string; viewerDoc: string; releaseNotes: string }): void {
+	const readmeSteering = extractReadmeSteering(docs.readme);
+	assert.ok(readmeSteering, "bootstrap/README.md is missing its /bootsteer paragraph");
+	assert.match(readmeSteering, /Direct run[\s\S]*Software factory/i);
+	assert.match(readmeSteering, /Waiting[\s\S]*Parked[\s\S]*Running[\s\S]*Human wait/i);
+	assert.match(readmeSteering, /Command nodes[\s\S]*terminal\/finalized\/cancelled/i);
+	assert.match(readmeSteering, /assignment[\s\S]*write scope[\s\S]*Risk lane[\s\S]*Decision node[\s\S]*Verdict/i);
+	assert.match(readmeSteering, /`failure` \(or `partial` when usable work remains\)/i, "conflict reporting must allow partial when usable work remains");
+	assert.match(readmeSteering, /ADR 0005[\s\S]*ADR 0009/);
+	assert.match(readmeSteering, /delete_session_files=true/);
+	assert.match(readmeSteering, /\bherdr\b[\s\S]*\bhc\b/i);
+
+	const hostSteering = extractHostSteering(docs.host);
+	assert.ok(hostSteering, "bootstrap/HOST.md is missing its Steering-note paragraphs");
+	assert.match(hostSteering, /\/bootsteer[\s\S]*herdr[\s\S]*hc/i);
+	assert.match(hostSteering, /Waiting Attempt 1[\s\S]*Running[\s\S]*Human wait/i);
+	assert.match(hostSteering, /Command nodes[\s\S]*terminal[\s\S]*finalized[\s\S]*cancelled/i);
+	assert.match(hostSteering, /bootstrap_complete[\s\S]*ADR 0005[\s\S]*ADR 0009/);
+	assert.match(hostSteering, /up to 100[\s\S]*10 most recent[\s\S]*raw structured JSON with up to 100/i);
+	assert.match(hostSteering, /delete_session_files=true/);
+
+	const factorySteering = extractHeadingSection(docs.factoryGuide, "### Runtime Steering notes");
+	assert.ok(factorySteering, "docs/factory-guide.md is missing Runtime Steering notes");
+	assert.match(factorySteering, /Software factory[\s\S]*Direct run/i);
+	assert.match(factorySteering, /Factory definition version[\s\S]*immutable/i);
+	assert.match(factorySteering, /herdr[\s\S]*hc/i);
+	assert.match(factorySteering, /Waiting[\s\S]*Parked[\s\S]*Running[\s\S]*Human wait/i);
+	assert.match(factorySteering, /Command nodes[\s\S]*terminal\/finalized\/cancelled/i);
+	assert.match(factorySteering, /\/factory inspect[\s\S]*up to 100 notes per run/i);
+	assert.match(factorySteering, /durably consumed[\s\S]*Constraint proposals[\s\S]*exclusive claim/i);
+
+	const viewerSteering = extractHeadingSection(docs.viewerDoc, "### Steering notes");
+	assert.ok(viewerSteering, "docs/factory-web-viewer.md is missing Steering notes");
+	for (const term of ["live", "inspect", "output", "scrubbed", "GET", "405 Method Not Allowed", "session_dir_removed", "evidence unavailable", "herdr", "hc"]) {
+		assert.ok(viewerSteering.includes(term), `Factory Web Viewer Steering notes section missing ${term}`);
+	}
+
+	const releaseSteering = extractHeadingSection(docs.releaseNotes, "# Runtime Steering notes");
+	assert.ok(releaseSteering, "bootstrap/RELEASE-NOTES.md is missing Runtime Steering notes");
+	for (const term of ["Direct runs", "Software factory runs", "/bootgraph", "Factory Web Viewer", "`GET`-only", "Constraint proposals", "herdr", "hc"]) {
+		assert.ok(releaseSteering.includes(term), `Release notes Steering section missing ${term}`);
+	}
+}
+
+function removeHeadingSection(text: string, heading: string): string {
+	const lines = text.split(/\r?\n/);
+	const start = lines.findIndex(line => line.trim() === heading);
+	if (start < 0) return text;
+	const headingLevel = heading.match(/^#+/)![0].length;
+	let end = start + 1;
+	while (end < lines.length) {
+		const nextHeading = /^(#+)\s/.exec(lines[end]!);
+		if (nextHeading && nextHeading[1]!.length <= headingLevel) break;
+		end++;
+	}
+	return [...lines.slice(0, start), ...lines.slice(end)].join("\n");
+}
+
+function removeParagraph(text: string, prefix: string): string {
+	const paragraph = extractParagraph(text, prefix);
+	return paragraph ? text.replace(paragraph, "") : text;
+}
+
 function assertNoStaleGraphUnavailability(text: string, sourceLabel: string) {
 	// Strip parenthetical "(and parking outside loops)" so the legitimately-unavailable parking-outside-loops clause doesn't trip loop checks.
 	const normalized = text.replace(/\(and parking outside loops\)/gi, "");
@@ -172,7 +270,8 @@ test("Bootstrap and project docs use dependent, not dependant", () => {
 });
 
 test("prompt-hygiene release notes and factory version docs cover the upgrade", () => {
-	const currentRelease = releaseNotes.split(/^# /m)[1]!;
+	assert.ok(releaseNotes.indexOf("# Runtime Steering notes") < releaseNotes.indexOf("# Persona prompt defaults and Attempt status"), "newest release section must be first");
+	const currentRelease = extractHeadingSection(releaseNotes, "# Persona prompt defaults and Attempt status");
 	for (const snippet of ["--no-skills", "inherit_skills: true", "context_files: false", "read-only write-tool warning", "parameter names, types, optionality, and validation are unchanged", "`partial`", "`failure`", "fresh dry run"]) {
 		assert.ok(currentRelease.includes(snippet), `Current release notes missing: ${snippet}`);
 	}
@@ -750,10 +849,11 @@ test("model-facing tool descriptions and factory docs are Host-backend-neutral a
 });
 
 test("steering docs in README.md and HOST.md document active mid-flight delivery without stale queued-only claims", () => {
-	for (const [label, doc] of [
-		["bootstrap/README.md", readme],
-		["bootstrap/HOST.md", host],
-	] as const) {
+	const readmeSteering = extractReadmeSteering(readme);
+	const hostSteering = extractHostSteering(host);
+	assert.ok(readmeSteering, "bootstrap/README.md /bootsteer paragraph is required");
+	assert.ok(hostSteering, "bootstrap/HOST.md Steering-note paragraphs are required");
+	for (const [label, doc] of [["bootstrap/README.md", readmeSteering], ["bootstrap/HOST.md", hostSteering]] as const) {
 		assert.doesNotMatch(doc, /mid-flight delivery[^\n.]*not yet (?:active|implemented)/i, `${label} still has stale mid-flight unavailability claim`);
 		assert.doesNotMatch(doc, /queued in the durable store only/i, `${label} still claims running notes are queued-only`);
 		assert.match(doc, /\/bootsteer/, `${label} must document /bootsteer`);
@@ -761,5 +861,58 @@ test("steering docs in README.md and HOST.md document active mid-flight delivery
 		assert.match(doc, /Human wait/i, `${label} must document Human wait steering behavior`);
 		assert.match(doc, /\bsteer\b/i, `${label} must document mid-flight steer delivery`);
 		assert.match(doc, /unseen|message_start|context/i, `${label} must document unseen poll-claim guard/delivery tracking`);
+	}
+});
+
+test("/bootsteer registration, help, cross-surface docs, and both Host backends stay aligned", () => {
+	const dispatcher = registeredDispatcherSurface();
+	const command = dispatcher.commands.get("bootsteer");
+	assert.ok(command, "Bootstrap must register the human-only /bootsteer command");
+	const help = command.description ?? "";
+	for (const syntax of [
+		"/bootsteer [task_id] <node_id> <instruction>",
+		"/bootsteer list [task_id] [node_id]",
+		"/bootsteer cancel [task_id] [note_id]",
+	]) assert.ok(help.includes(syntax), `/bootsteer help must include ${syntax}`);
+	assert.match(help, /human-authored runtime steering notes/i);
+	assert.equal(dispatcher.tools.has("bootstrap_steer"), false, "Steering remains human-authored, with no coordinator LLM tool");
+
+	const docs = { readme, host, factoryGuide, viewerDoc, releaseNotes };
+	assertSteeringDocSections(docs);
+	assert.match(extractReadmeSteering(readme), /`\/bootsteer list`[^.]*any known `task_id`, including a finished run/i, "list must accept known finished task IDs even though inline adds require an active run");
+
+	// Each assertion is tied to the actual feature section/paragraph, so deleting that text must fail the guard.
+	const withoutReadme = { ...docs, readme: readme.replace(/^- `\/bootsteer` attaches[^\r\n]*(?:\r?\n)?/m, "") };
+	assert.throws(() => assertSteeringDocSections(withoutReadme), /bootstrap\/README\.md is missing/);
+
+	let hostWithoutSteering = host;
+	for (const prefix of [
+		"Tool exposure is independent of Host backend selection",
+		"`/bootgraph` and its live widget",
+		"When `bootstrap_complete` durably saves",
+	]) hostWithoutSteering = removeParagraph(hostWithoutSteering, prefix);
+	assert.throws(() => assertSteeringDocSections({ ...docs, host: hostWithoutSteering }), /bootstrap\/HOST\.md is missing/);
+
+	assert.throws(() => assertSteeringDocSections({ ...docs, factoryGuide: removeHeadingSection(factoryGuide, "### Runtime Steering notes") }), /docs\/factory-guide\.md is missing/);
+	assert.throws(() => assertSteeringDocSections({ ...docs, viewerDoc: removeHeadingSection(viewerDoc, "### Steering notes") }), /docs\/factory-web-viewer\.md is missing/);
+	assert.throws(() => assertSteeringDocSections({ ...docs, releaseNotes: removeHeadingSection(releaseNotes, "# Runtime Steering notes") }), /bootstrap\/RELEASE-NOTES\.md is missing/);
+});
+
+test("model-facing descriptions enforce the Steering note glossary's avoided synonyms", () => {
+	const avoidedMatch = /\*\*Steering note\*\*:[\s\S]*?_Avoid_:\s*([^\n]+)/.exec(glossary);
+	assert.ok(avoidedMatch, "GLOSSARY.md must retain the Steering note avoided-synonym list");
+	const avoided = avoidedMatch[1]!.split(",").map(term => term.trim()).filter(Boolean);
+	assert.ok(avoided.length > 0);
+	const escaped = avoided.map(term => term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+	const forbidden = new RegExp(`\\b(?:${escaped.map(term => `${term}(?:s|es)?`).join("|")})\\b`, "i");
+	assert.match("comments directives prompt patches", forbidden, "Avoided glossary synonyms must also be caught in plural form");
+	const dispatcher = registeredDispatcherSurface();
+	const worker = registeredWorkerSurface();
+	const descriptions = [
+		...Array.from(dispatcher.tools.values()).flatMap(tool => [tool.description, ...collectDescriptions(tool.parameters)]),
+		...Array.from(worker.tools.values()).flatMap(tool => [tool.description, ...collectDescriptions(tool.parameters)]),
+	];
+	for (const description of descriptions) {
+		assert.doesNotMatch(description, forbidden, `Model-facing description uses avoided Steering note vocabulary: ${description}`);
 	}
 });

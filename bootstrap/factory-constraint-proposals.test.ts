@@ -2664,6 +2664,22 @@ test("ticket 06: a durably consumed steering note admits and confirms an interve
 	}
 });
 
+test("ticket 07 follow-up: /factory inspect retains Steering notes for a settled steered run", async t => {
+	const fx = proposalFactoryFixture(t);
+	const run = await runSimpleLoop(t, fx, { reviseFirst: false, intervention: false, steerBuild: {} });
+	assert.ok(run.steeringNoteId);
+
+	const inspection = fx.open()({ action: "inspect", factory_id: run.fac.factory_id });
+	assert.equal(inspection.attempts.find((item: any) => item.task_id === run.launch.task_id)?.state, "settled");
+	const inspectedRun = inspection.steering_runs?.find((item: any) => item.task_id === run.launch.task_id);
+	assert.ok(inspectedRun, "historical released runs must retain a steering projection after settlement");
+	assert.equal(inspectedRun.steering.available, true);
+	assert.equal(inspectedRun.steering.notes[0]?.note_id, run.steeringNoteId);
+	assert.equal(inspectedRun.steering.notes[0]?.state, "consumed");
+	assert.equal(inspectedRun.steering.notes[0]?.attempt_id, `${run.buildCfg.instance_id}.1`);
+	assert.equal(inspectedRun.steering.notes[0]?.text, "Keep the reusable implementation rule in mind.");
+});
+
 test("ticket 06: pending, cancelled, mismatched-attempt, and removed-session steering evidence fails closed", async t => {
 	const cases = [
 		{ name: "pending and then unconsumed", steerBuild: { claim: false }, evidence: "attempt" },
