@@ -3568,5 +3568,153 @@ test("S5/S6: lived-in index fixture supports every /bootsteer form, completions,
 	assert.throws(() => f.service.cancelSteeringNote(v3Run.task_id, secretNote.note_id, f.cwd), /already cancelled/i);
 });
 
+test("follow-up fix 1: completion warnings deduplicate across TTL refreshes and discovery failures cache for TTL", async t => {
+	const f = setupDispatcherEnv(t);
+	const bootsteer = f.commands.get("bootsteer");
+	seedRunManifest(f.store, f.cwd, "healthy-comp-1");
+	const corrupt = seedRunManifest(f.store, f.cwd, "corrupt-comp-1");
+	mkdirSync(join(corrupt.session_dir, "steering"), { recursive: true });
+	writeFileSync(join(corrupt.session_dir, "steering", "bad-comp.note.json"), "{corrupt");
+
+	await f.hooks.get("session_start")!({}, f.ctx);
+	const realNow = Date.now;
+	let now = realNow();
+	Date.now = () => now;
+	try {
+		f.notifications.length = 0;
+		bootsteer.getArgumentCompletions("");
+		assert.equal(f.notifications.filter(([, lvl]) => lvl === "warning").length, 1);
+
+		// Advance past 2s TTL: same skipped run+reason must NOT warn repeatedly.
+		now += 2001;
+		bootsteer.getArgumentCompletions("");
+		assert.equal(f.notifications.filter(([, lvl]) => lvl === "warning").length, 1);
+
+		// When discoverSteerableRuns throws, cache failure for TTL so keystrokes do not re-run or re-notify.
+		now += 2001;
+		let throwDiscoverCalls = 0;
+		const origDiscover = BootstrapService.prototype.discoverSteerableRuns;
+		BootstrapService.prototype.discoverSteerableRuns = () => {
+			throwDiscoverCalls++;
+			throw new Error("Simulated sessionsRoot failure");
+		};
+		try {
+			f.notifications.length = 0;
+			assert.equal(bootsteer.getArgumentCompletions(""), null);
+			assert.equal(bootsteer.getArgumentCompletions("h"), null);
+			assert.equal(bootsteer.getArgumentCompletions("he"), null);
+			assert.equal(throwDiscoverCalls, 1, "discovery failure must be cached for the TTL");
+			assert.equal(f.notifications.filter(([, lvl]) => lvl === "warning").length, 1);
+
+			// After TTL expires, same error still does not spam warnings.
+			now += 2001;
+			assert.equal(bootsteer.getArgumentCompletions(""), null);
+			assert.equal(throwDiscoverCalls, 2);
+			assert.equal(f.notifications.filter(([, lvl]) => lvl === "warning").length, 1);
+		} finally {
+			BootstrapService.prototype.discoverSteerableRuns = origDiscover;
+		}
+	} finally {
+		Date.now = realNow;
+	}
+});
+
+test("follow-up fix 2: /bootsteer list does not rewrite unrelated errors containing unavailable/ENOENT as missing session folder", async t => {
+	const f = setupDispatcherEnv(t);
+	const bootsteer = f.commands.get("bootsteer");
+	const run = seedRunManifest(f.store, f.cwd, "unrelated-err-run");
+	const origListNotes = BootstrapService.prototype.listSteeringNotes;
+	BootstrapService.prototype.listSteeringNotes = () => {
+		throw new Error("Steering validation failed: ENOENT unavailable in nested claim metadata");
+	};
+	try {
+		f.notifications.length = 0;
+		await bootsteer.handler(`list ${run.task_id}`, f.ctx);
+		assert.equal(f.notifications.at(-1)?.[1], "error");
+		assert.match(f.notifications.at(-1)?.[0] ?? "", /nested claim metadata/);
+		assert.doesNotMatch(f.notifications.at(-1)?.[0] ?? "", /session folder no longer exists/i);
+	} finally {
+		BootstrapService.prototype.listSteeringNotes = origListNotes;
+	}
+});
+
+test("follow-up fix 3: launching runs without ready records stay steerable until released", async t => {
+	const f = setupDispatcherEnv(t);
+	const launching = seedRunManifest(f.store, f.cwd, "launching-no-ready", {
+		status: "launching",
+		phase: "creating",
+		nodes: [{ node_id: "build", instance_id: "a1-build", persona_name: "implementer" }],
+	});
+	launching.pane_manifest[0]!.status = "launch_submitted";
+	f.store.save(launching);
+	rmSync(join(launching.session_dir, "release.json"), { force: true });
+	rmSync(readyPath(launching.session_dir, "a1-build"), { force: true });
+	const lockFile = `${join(f.store.indexRoot, launching.task_id)}.lock`;
+	atomicJson(lockFile, {
+		pid: process.pid,
+		start_time: processStartTime(process.pid),
+		instance: "test-launcher",
+		acquired_at: Date.now(),
+		id: "test-launch-lock",
+	});
+	t.after(() => rmSync(lockFile, { force: true }));
+
+	assert.deepEqual(f.service.discoverSteerableRuns(f.cwd).runs.map(r => r.task_id), [launching.task_id]);
+	const nodes = f.service.listSteerableNodes(launching.task_id, f.cwd);
+	assert.deepEqual(nodes.map(n => [n.node_id, n.state]), [["build", "waiting"]]);
+	const note = f.service.addSteeringNote(launching.task_id, "build", "Queued during launch", f.cwd);
+	assert.equal(note.target_mode, "waiting");
+
+	// Once released without ready evidence, it must be refused.
+	rmSync(lockFile, { force: true });
+	atomicJson(join(launching.session_dir, "release.json"), { task_id: launching.task_id, token: launching.token });
+	launching.status = "applied";
+	launching.phase = "released";
+	launching.pane_manifest[0]!.status = "released";
+	f.store.save(launching);
+	assert.deepEqual(f.service.listSteerableNodes(launching.task_id, f.cwd), []);
+	assert.throws(() => f.service.addSteeringNote(launching.task_id, "build", "Too late", f.cwd), /no live worker/i);
+});
+
+test("follow-up fix 4: skipped-run reasons always name the offending file", t => {
+	const f = setupDispatcherEnv(t);
+	const badNoteRun = seedRunManifest(f.store, f.cwd, "bad-note-file-run");
+	mkdirSync(join(badNoteRun.session_dir, "steering"), { recursive: true });
+	writeFileSync(join(badNoteRun.session_dir, "steering", "broken-target.note.json"), "{not-valid-json");
+
+	const badCancelRun = seedRunManifest(f.store, f.cwd, "bad-cancel-file-run");
+	writeFileSync(join(badCancelRun.session_dir, "cancel.json"), "{not-valid-cancel");
+
+	const badLocalRun = seedRunManifest(f.store, f.cwd, "bad-local-manifest-run");
+	rmSync(join(f.store.indexRoot, `${badLocalRun.task_id}.json`), { force: true });
+	writeFileSync(join(badLocalRun.session_dir, "manifest.json"), "{not-valid-manifest");
+	writeFileSync(join(badLocalRun.session_dir, "a1-build.progress.json"), "{}");
+
+	const { skipped } = f.service.discoverSteerableRuns(f.cwd, { failOnUnreadableLocalEvidence: true });
+	const byId = new Map(skipped.map(s => [s.task_id, s.reason]));
+	assert.match(byId.get(badNoteRun.task_id) ?? "", /broken-target\.note\.json/);
+	assert.match(byId.get(badCancelRun.task_id) ?? "", /cancel\.json/);
+	assert.match(byId.get(badLocalRun.task_id) ?? "", /manifest\.json/);
+});
+
+test("follow-up fix 5: inline /bootsteer <task_id> <node> for run lacking steering capability reports capability refusal", async t => {
+	const f = setupDispatcherEnv(t);
+	const bootsteer = f.commands.get("bootsteer");
+	const legacy = seedRunManifest(f.store, f.cwd, "legacy-cap-run");
+	atomicJson(readyPath(legacy.session_dir, "a1-build"), {
+		version: 1, task_id: legacy.task_id, token: legacy.token,
+		instance_id: "a1-build", pid: process.pid, session_id: "s-legacy", name: "a1-build", endpoint: "/tmp/s-legacy", model: "provider/model",
+	});
+	// Even with another healthy steerable run present, targeting legacy-cap-run must not treat legacy-cap-run as a node_id.
+	seedRunManifest(f.store, f.cwd, "healthy-other-run");
+
+	f.notifications.length = 0;
+	await bootsteer.handler("legacy-cap-run build Inline instruction", f.ctx);
+	assert.equal(f.notifications.at(-1)?.[1], "error");
+	assert.match(f.notifications.at(-1)?.[0] ?? "", /steering capability/i);
+	assert.doesNotMatch(f.notifications.at(-1)?.[0] ?? "", /Unknown node_id "legacy-cap-run"/i);
+});
+
+
 
 
