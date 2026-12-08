@@ -6,8 +6,8 @@ import { join, resolve } from "node:path";
 import type { ExecutionState } from "./outcomes.ts";
 import {
 	assertNoSymlinkPath, assertSimpleIdentifier, assertTaskId, atomicJson, createDurableDirectoryPath,
-	dispositionPath, isLexicallyContainedPath, isRecord, pathEntryExists, publishExclusive, readStartupJson, resultPath, withSyncRunLock,
-	type BootstrapManifest, type NodeKind,
+	dispositionPath, errorMessage, isLexicallyContainedPath, isRecord, pathEntryExists, publishExclusive, readStartupJson, resultPath, withSyncRunLock,
+	type AgentLaunch, type BootstrapManifest, type NodeKind,
 } from "./session-store.ts";
 import { cancelPath, outcomeClaimPath, runCancelPath } from "./cancellation.ts";
 
@@ -24,6 +24,22 @@ export class SteeringDirectoryCapError extends Error {
 		this.name = "SteeringDirectoryCapError";
 	}
 }
+
+export class MissingSteeringSessionError extends Error {
+	readonly cleaned: boolean;
+	constructor(taskId: string, cleaned = false) {
+		super(`Run "${taskId}" session folder no longer exists; steering is unavailable`);
+		this.name = "MissingSteeringSessionError";
+		this.cleaned = cleaned;
+	}
+}
+
+export const LAUNCH_PANE_STATES: ReadonlySet<AgentLaunch["status"]> = new Set([
+	"planned",
+	"creating",
+	"tab_created",
+	"launch_submitted",
+]);
 
 class UnsupportedSteeringSchemaError extends Error {
 	constructor(message: string) {
@@ -112,6 +128,7 @@ export interface SteeringNodeState {
 	state?: "pending" | "waiting" | "working" | "done" | "error" | "closed";
 	error?: string;
 	process_state?: "alive" | "exited" | "unknown";
+	resource_status?: AgentLaunch["status"];
 	steering_capable?: boolean;
 }
 
@@ -558,59 +575,80 @@ export function readSteeringRecords(
 	const cancels = new Map<string, SteeringCancelRecord>();
 	const claims = new Map<string, SteeringClaimRecord>();
 
+	const wrapFileError = (name: string, error: unknown): Error => {
+		if (error instanceof SteeringDirectoryCapError || (error as NodeJS.ErrnoException)?.code === "ENOENT") {
+			return error as Error;
+		}
+		const msg = errorMessage(error);
+		return msg.includes(name) ? (error instanceof Error ? error : new Error(msg)) : new Error(`Invalid steering record ${name}: ${msg}`);
+	};
+
 	for (const name of noteFiles) {
 		const fullPath = join(dir, name);
-		const noteId = assertSimpleIdentifier(name.slice(0, -".note.json".length), "note_id");
-		const raw = readStartupJson<unknown>(fullPath, `steering note (${name})`, STEERING_MAX_RECORD_BYTES);
+		let raw: unknown;
 		try {
-			const note = parseNoteRecord(raw, noteId, expected);
-			if (seenSeq.has(note.seq)) {
-				throw new Error(`Duplicate steering note sequence number ${note.seq}`);
+			const noteId = assertSimpleIdentifier(name.slice(0, -".note.json".length), "note_id");
+			raw = readStartupJson<unknown>(fullPath, `steering note (${name})`, STEERING_MAX_RECORD_BYTES);
+			try {
+				const note = parseNoteRecord(raw, noteId, expected);
+				if (seenSeq.has(note.seq)) {
+					throw new Error(`Duplicate steering note sequence number ${note.seq}`);
+				}
+				seenSeq.add(note.seq);
+				notes.push(note);
+				notesById.set(note.note_id, note);
+			} catch (error) {
+				if (error instanceof UnsupportedSteeringSchemaError && isForeignNodeRecord(raw, expected)) {
+					ignoredForeignNoteIds.add(noteId);
+					continue;
+				}
+				throw error;
 			}
-			seenSeq.add(note.seq);
-			notes.push(note);
-			notesById.set(note.note_id, note);
 		} catch (error) {
-			if (error instanceof UnsupportedSteeringSchemaError && isForeignNodeRecord(raw, expected)) {
-				ignoredForeignNoteIds.add(noteId);
-				continue;
-			}
-			throw error;
+			throw wrapFileError(name, error);
 		}
 	}
 
 	for (const name of cancelFiles) {
 		const fullPath = join(dir, name);
-		const noteId = assertSimpleIdentifier(name.slice(0, -".cancel.json".length), "note_id");
-		if (ignoredForeignNoteIds.has(noteId)) continue;
-		const raw = readStartupJson<unknown>(fullPath, `steering cancellation (${name})`, STEERING_MAX_RECORD_BYTES);
 		try {
-			cancels.set(noteId, parseCancelRecord(raw, noteId, expected));
-		} catch (error) {
-			const note = notesById.get(noteId);
-			if (error instanceof UnsupportedSteeringSchemaError && note && isForeignNodeRecord(note, expected)) {
-				continue;
+			const noteId = assertSimpleIdentifier(name.slice(0, -".cancel.json".length), "note_id");
+			if (ignoredForeignNoteIds.has(noteId)) continue;
+			const raw = readStartupJson<unknown>(fullPath, `steering cancellation (${name})`, STEERING_MAX_RECORD_BYTES);
+			try {
+				cancels.set(noteId, parseCancelRecord(raw, noteId, expected));
+			} catch (error) {
+				const note = notesById.get(noteId);
+				if (error instanceof UnsupportedSteeringSchemaError && note && isForeignNodeRecord(note, expected)) {
+					continue;
+				}
+				throw error;
 			}
-			throw error;
+		} catch (error) {
+			throw wrapFileError(name, error);
 		}
 	}
 
 	for (const name of claimFiles) {
 		const fullPath = join(dir, name);
-		const noteId = assertSimpleIdentifier(name.slice(0, -".claim.json".length), "note_id");
-		if (ignoredForeignNoteIds.has(noteId)) continue;
-		const raw = readStartupJson<unknown>(fullPath, `steering claim (${name})`, STEERING_MAX_RECORD_BYTES);
 		try {
-			claims.set(noteId, parseClaimRecord(raw, noteId, expected));
-		} catch (error) {
-			const note = notesById.get(noteId);
-			if (
-				error instanceof UnsupportedSteeringSchemaError
-				&& (isForeignNodeRecord(raw, expected) || (note && isForeignNodeRecord(note, expected)))
-			) {
-				continue;
+			const noteId = assertSimpleIdentifier(name.slice(0, -".claim.json".length), "note_id");
+			if (ignoredForeignNoteIds.has(noteId)) continue;
+			const raw = readStartupJson<unknown>(fullPath, `steering claim (${name})`, STEERING_MAX_RECORD_BYTES);
+			try {
+				claims.set(noteId, parseClaimRecord(raw, noteId, expected));
+			} catch (error) {
+				const note = notesById.get(noteId);
+				if (
+					error instanceof UnsupportedSteeringSchemaError
+					&& (isForeignNodeRecord(raw, expected) || (note && isForeignNodeRecord(note, expected)))
+				) {
+					continue;
+				}
+				throw error;
 			}
-			throw error;
+		} catch (error) {
+			throw wrapFileError(name, error);
 		}
 	}
 
@@ -691,7 +729,11 @@ export function resolveNodeSteerability(
 		};
 	}
 	if (options.requireLiveWorker) {
-		if (node.process_state !== "alive") {
+		const isLaunchingNode = node.resource_status !== undefined
+			? LAUNCH_PANE_STATES.has(node.resource_status)
+			: run.status === "launching";
+		const allowedUnknownWhileLaunching = node.process_state === "unknown" && isLaunchingNode;
+		if (node.process_state !== "alive" && !allowedUnknownWhileLaunching) {
 			const label = node.process_state === "exited" ? "exited" : "no_live_worker";
 			return {
 				steerable: false,
@@ -699,7 +741,7 @@ export function resolveNodeSteerability(
 				reason: `Node "${node.node_id}" has no live worker process (${node.process_state ?? "unknown"}) and cannot receive steering notes`,
 			};
 		}
-		if (node.steering_capable === false) {
+		if (node.process_state === "alive" && node.steering_capable === false) {
 			return {
 				steerable: false,
 				stateLabel: "unsupported",

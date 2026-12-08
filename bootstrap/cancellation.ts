@@ -303,7 +303,7 @@ export function readRunCancelRecordSafe(dir: string, runId: string): { record?: 
 		if (!pathEntryExists(path)) return {};
 		return { record: parseRunCancelRecord(readRegularJsonNoSymlink(path), runId) };
 	} catch (error) {
-		return { error: `unusable run cancel record: ${errorMessage(error)}` };
+		return { error: `unusable run cancel record (cancel.json): ${errorMessage(error)}` };
 	}
 }
 

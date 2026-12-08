@@ -41,12 +41,12 @@ import {
 	type CollaborationMode, type FailurePolicy, type OwnershipAdmissionRecord, type OwnershipConflict, type OwnershipStatus, type OwnershipWaitDetail, type ResolvedCollaborationMode, type WorkspaceStrategy,
 } from "./ownership.ts";
 import {
-	cancelSteeringNoteRecord, createSteeringNoteRecord, projectSteeringNotes, readSteeringRecords, resolveNodeSteerability,
+	cancelSteeringNoteRecord, createSteeringNoteRecord, LAUNCH_PANE_STATES, MissingSteeringSessionError, projectSteeringNotes, readSteeringRecords, resolveNodeSteerability,
 	scrubSteeringNoteText, steeringClaimPath, STEERING_DISPLAY_MAX_CHARS, summarizeSteeringProjection,
 	type ProjectedSteeringNote, type SteerableNodeMode, type SteeringDisplayNote, type SteeringNodeState,
 	type SteeringProjection, type SteeringRunContext,
 } from "./steering.ts";
-export type { SteeringDisplayNote, SteeringProjection };
+export { MissingSteeringSessionError, type SteeringDisplayNote, type SteeringProjection };
 import {
 	createHost, executableOnPath, findExecutableOnPath, hostBackendOf, launchCommand, requireSupportedHost, resolveExplicitOrContextHost, selectHostBackend,
 	type HcCoreProbe, type Host, type HostBackendName, type HostPreflightResult,
@@ -6052,14 +6052,14 @@ export class BootstrapService {
 		if (storedManifest.session_dir_removed) {
 			try { this.sessionFolderMissing(storedManifest); }
 			catch (error) { throw new Error(`Cannot inspect run "${taskId}" for steering: ${errorMessage(error)}`); }
-			throw new Error(`Run "${taskId}" session folder no longer exists; steering is unavailable`);
+			throw new MissingSteeringSessionError(taskId, storedManifest.status === "cleaned");
 		}
 		let status: RunStatus;
 		try {
 			status = this.status(taskId, cwd);
 		} catch (error) {
 			if (this.sessionFolderMissing(storedManifest) || ((error as NodeJS.ErrnoException)?.code === "ENOENT" && !existsSync(storedManifest.session_dir))) {
-				throw new Error(`Run "${taskId}" session folder no longer exists; steering is unavailable`);
+				throw new MissingSteeringSessionError(taskId, storedManifest.status === "cleaned");
 			}
 			throw error;
 		}
@@ -6107,6 +6107,7 @@ export class BootstrapService {
 				state: agent.state,
 				error: agent.error,
 				process_state: agent.process_state,
+				resource_status: agent.resource,
 				...(steeringCapable !== undefined ? { steering_capable: steeringCapable } : {}),
 			});
 		}
@@ -6147,6 +6148,21 @@ export class BootstrapService {
 		} catch (error) {
 			throw new Error(`Cannot inspect run "${taskId}" for steering: ${errorMessage(error)}`);
 		}
+	}
+
+	/**
+	 * True when `taskId` names an active, non-terminal in-project run (even if its nodes
+	 * are currently ineligible for steering, e.g. older workers lacking steering capability).
+	 */
+	isActiveNonTerminalRun(taskId: string, cwd?: string): boolean {
+		try { assertTaskId(taskId); } catch { return false; }
+		if (!this.hasRun(taskId, cwd)) return false;
+		const manifest = this.observeManifest(this.store.load(taskId, cwd, true));
+		if (cwd && !this.sameProjectPath(manifest.project_cwd, cwd)) return false;
+		if (manifest.session_dir_removed || manifest.status === "cleaned" || manifest.status === "error") return false;
+		if (this.sessionFolderMissing(manifest)) return false;
+		const { status } = this.steeringContext(taskId, cwd);
+		return !status.outcome.terminal;
 	}
 
 	discoverSteerableRuns(cwd?: string, options: { failOnUnreadableLocalEvidence?: boolean } = {}): {
@@ -6213,12 +6229,17 @@ export class BootstrapService {
 							if (options.failOnUnreadableLocalEvidence && hasSessionEvidence(sessionDir)) {
 								skipped.push({
 									task_id: entry.name,
-									reason: "manifest is unreadable while session evidence remains",
+									reason: `manifest.json is unreadable while session evidence remains (${errorMessage(error)})`,
 								});
 							}
 							continue;
 						}
-						skipped.push({ task_id: entry.name, reason: errorMessage(error) });
+						const msg = errorMessage(error);
+						const fileHint = `${entry.name}.json`;
+						skipped.push({
+							task_id: entry.name,
+							reason: msg.includes(".json") ? msg : `${fileHint}: ${msg}`,
+						});
 						continue;
 					}
 					if (this.sameProjectPath(loaded.project_cwd, cwd)) {
@@ -6241,20 +6262,18 @@ export class BootstrapService {
 			try {
 				if (this.sessionFolderMissing(manifest)) continue;
 				// Cheap pre-filter before full status(): a run cannot be steered unless at least one
-				// non-command node has a live worker process, and in non-loop runs has not yet finished.
+				// non-command node has a live worker process or is still launching, and in non-loop runs has not yet finished.
 				const liveWorkerIds = new Set(liveWorkersIn(manifest.session_dir));
-				const hasLiveAgent = manifest.pane_manifest.some(
-					entry => entry.kind !== "command" && liveWorkerIds.has(entry.instance_id),
-				);
-				if (!hasLiveAgent) continue;
+				const canPotentiallySteer = (entry: BootstrapManifest["pane_manifest"][number]) =>
+					entry.kind !== "command" && (liveWorkerIds.has(entry.instance_id) || LAUNCH_PANE_STATES.has(entry.status));
+				if (!manifest.pane_manifest.some(canPotentiallySteer)) continue;
 				if (!manifest.review_plan) {
-					const allLiveAgentsFinished = manifest.pane_manifest.every(
-						entry => entry.kind === "command"
-							|| !liveWorkerIds.has(entry.instance_id)
+					const allPotentiallySteerableFinished = manifest.pane_manifest.every(
+						entry => !canPotentiallySteer(entry)
 							|| pathEntryExists(resultPath(manifest.session_dir, entry.instance_id))
 							|| pathEntryExists(dispositionPath(manifest.session_dir, entry.instance_id)),
 					);
-					if (allLiveAgentsFinished) continue;
+					if (allPotentiallySteerableFinished) continue;
 				}
 				const nodes = this.listSteerableNodes(manifest.task_id, cwd);
 				if (nodes.length > 0) {
@@ -6422,7 +6441,7 @@ export class BootstrapService {
 		const { status, runContext, nodesByInstance } = this.steeringContext(taskId, options.cwd);
 		const { manifest } = status;
 		if (manifest.session_dir_removed) {
-			throw new Error(`Session files are unavailable for run "${taskId}"`);
+			throw new MissingSteeringSessionError(taskId, manifest.status === "cleaned");
 		}
 		let instanceFilter: string | undefined;
 		if (options.nodeId !== undefined) {
@@ -6438,7 +6457,7 @@ export class BootstrapService {
 			records = readSteeringRecords(manifest.session_dir, { task_id: manifest.task_id, run_token: manifest.token });
 		} catch (error) {
 			if ((error as NodeJS.ErrnoException)?.code === "ENOENT" && !existsSync(manifest.session_dir)) {
-				throw new Error(`Run "${taskId}" session folder no longer exists; steering is unavailable`);
+				throw new MissingSteeringSessionError(taskId, manifest.status === "cleaned");
 			}
 			throw error;
 		}
@@ -6450,7 +6469,7 @@ export class BootstrapService {
 		const { status, runContext, nodesByInstance } = this.steeringContext(taskId, cwd);
 		const { manifest } = status;
 		if (manifest.session_dir_removed) {
-			throw new Error(`Session files are unavailable for run "${taskId}"`);
+			throw new MissingSteeringSessionError(taskId, manifest.status === "cleaned");
 		}
 		try {
 			return cancelSteeringNoteRecord({
@@ -6464,7 +6483,7 @@ export class BootstrapService {
 			});
 		} catch (error) {
 			if ((error as NodeJS.ErrnoException)?.code === "ENOENT" && !existsSync(manifest.session_dir)) {
-				throw new Error(`Run "${taskId}" session folder no longer exists; steering is unavailable`);
+				throw new MissingSteeringSessionError(taskId, manifest.status === "cleaned");
 			}
 			throw error;
 		}

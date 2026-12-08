@@ -6,7 +6,7 @@ import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { piAgentDir } from "./bootstrap/bootstrap-utils.ts";
-import { scrubSteeringNoteText, STEERING_DISPLAY_MAX_CHARS } from "./bootstrap/steering.ts";
+import { MissingSteeringSessionError, scrubSteeringNoteText, STEERING_DISPLAY_MAX_CHARS } from "./bootstrap/steering.ts";
 import { constraintsFileSnapshotState, formatLearnedConstraintsSummary, readProjectConstraints } from "./bootstrap/constraints.ts";
 import { formatRiskLaneSummary } from "./bootstrap/lanes.ts";
 import { BootstrapService, MAX_WAIT_MS, type GenerateRequest, type RunStatus } from "./bootstrap/lifecycle.ts";
@@ -341,6 +341,7 @@ export default function (pi: ExtensionAPI) {
 	let activeBinding: SessionBinding | undefined;
 	let activeProjectCwd: string | undefined;
 	let activeUi: ExtensionContext["ui"] | undefined;
+	const steeringCompletionWarnedKeys = new Set<string>();
 	let steeringCompletionCache: {
 		expiresAt: number;
 		cwd: string;
@@ -348,7 +349,7 @@ export default function (pi: ExtensionAPI) {
 		skipped: Array<{ task_id: string; reason: string }>;
 		nodesByRun: Map<string, ReturnType<BootstrapService["listSteerableNodes"]>>;
 		notesByRun: Map<string, ReturnType<BootstrapService["listSteeringNotes"]>>;
-		warnedKeys: Set<string>;
+		failedReason?: string;
 	} | undefined;
 	let sessionShutDown = false;
 
@@ -2007,34 +2008,50 @@ export default function (pi: ExtensionAPI) {
 		if (!isSubcommand && (parts.length > 2 || (parts.length === 2 && trailingSpace))) return null;
 		if (isSubcommand && (parts.length > 3 || (parts.length === 3 && trailingSpace))) return null;
 		const warnOnce = (key: string, message: string) => {
-			if (!steeringCompletionCache) {
-				activeUi?.notify?.(message, "warning");
-				return;
-			}
-			if (!steeringCompletionCache.warnedKeys.has(key)) {
-				steeringCompletionCache.warnedKeys.add(key);
+			if (!steeringCompletionWarnedKeys.has(key)) {
+				steeringCompletionWarnedKeys.add(key);
 				activeUi?.notify?.(message, "warning");
 			}
 		};
 		try {
 			const now = Date.now();
 			if (!steeringCompletionCache || steeringCompletionCache.cwd !== activeProjectCwd || now >= steeringCompletionCache.expiresAt) {
-				const { runs, skipped } = service.discoverSteerableRuns(activeProjectCwd);
-				steeringCompletionCache = {
-					cwd: activeProjectCwd,
-					expiresAt: now + COMPLETION_CACHE_TTL_MS,
-					entries: runs,
-					skipped,
-					nodesByRun: new Map(),
-					notesByRun: new Map(),
-					warnedKeys: new Set(),
-				};
-				if (skipped.length > 0) {
-					steeringCompletionCache.warnedKeys.add("skipped");
-					warnSkippedSteeringRuns(activeUi, skipped);
+				try {
+					const { runs, skipped } = service.discoverSteerableRuns(activeProjectCwd);
+					steeringCompletionCache = {
+						cwd: activeProjectCwd,
+						expiresAt: now + COMPLETION_CACHE_TTL_MS,
+						entries: runs,
+						skipped,
+						nodesByRun: new Map(),
+						notesByRun: new Map(),
+					};
+					const unwarnedSkipped = skipped.filter(item => {
+						const key = `skipped:${item.task_id}:${item.reason}`;
+						if (steeringCompletionWarnedKeys.has(key)) return false;
+						steeringCompletionWarnedKeys.add(key);
+						return true;
+					});
+					if (unwarnedSkipped.length > 0) {
+						warnSkippedSteeringRuns(activeUi, unwarnedSkipped);
+					}
+				} catch (error) {
+					const msg = errorMessage(error);
+					steeringCompletionCache = {
+						cwd: activeProjectCwd,
+						expiresAt: now + COMPLETION_CACHE_TTL_MS,
+						entries: [],
+						skipped: [],
+						nodesByRun: new Map(),
+						notesByRun: new Map(),
+						failedReason: msg,
+					};
+					warnOnce(`discover:${msg}`, `Steering completion discovery warning: ${msg}`);
+					return null;
 				}
 			}
 			const cache = steeringCompletionCache;
+			if (cache.failedReason !== undefined) return null;
 			const runs = cache.entries;
 			const runById = new Map(runs.map(run => [run.task_id, run]));
 			const attachedActive = graphs.attachedTaskIds().filter(id => runById.has(id));
@@ -2048,8 +2065,9 @@ export default function (pi: ExtensionAPI) {
 					cache.nodesByRun.set(taskId, nodes);
 					return nodes;
 				} catch (error) {
+					const msg = errorMessage(error);
 					cache.nodesByRun.set(taskId, []);
-					warnOnce(`nodes:${taskId}`, `Steering completion warning for run ${taskId}: ${errorMessage(error)}`);
+					warnOnce(`nodes:${taskId}:${msg}`, `Steering completion warning for run ${taskId}: ${msg}`);
 					return [];
 				}
 			};
@@ -2060,8 +2078,9 @@ export default function (pi: ExtensionAPI) {
 					cache.notesByRun.set(taskId, notes);
 					return notes;
 				} catch (error) {
+					const msg = errorMessage(error);
 					cache.notesByRun.set(taskId, []);
-					warnOnce(`notes:${taskId}`, `Steering completion warning for run ${taskId}: ${errorMessage(error)}`);
+					warnOnce(`notes:${taskId}:${msg}`, `Steering completion warning for run ${taskId}: ${msg}`);
 					return [];
 				}
 			};
@@ -2116,7 +2135,8 @@ export default function (pi: ExtensionAPI) {
 			}
 			return items.size ? [...items.values()] : null;
 		} catch (error) {
-			activeUi?.notify?.(`Steering completion discovery warning: ${errorMessage(error)}`, "warning");
+			const msg = errorMessage(error);
+			warnOnce(`outer:${msg}`, `Steering completion discovery warning: ${msg}`);
 			return null;
 		}
 	};
@@ -2184,16 +2204,12 @@ export default function (pi: ExtensionAPI) {
 					try {
 						notes = service.listSteeringNotes(taskId, { nodeId, cwd: ctx.cwd });
 					} catch (error) {
-						const msg = errorMessage(error);
-						if (/session folder no longer exists|unavailable|ENOENT/i.test(msg)) {
-							try {
-								const manifest = service.store.load(taskId, ctx.cwd, true);
-								if (manifest.status === "cleaned") {
-									ctx.ui.notify(`Session files were removed for finished run ${taskId}; steering history is unavailable.`, "info");
-									return;
-								}
-							} catch { /* fall through to friendly error */ }
-							throw new Error(`Run "${taskId}" session folder no longer exists; steering is unavailable`);
+						if (error instanceof MissingSteeringSessionError) {
+							if (error.cleaned) {
+								ctx.ui.notify(`Session files were removed for finished run ${taskId}; steering history is unavailable.`, "info");
+								return;
+							}
+							throw error;
 						}
 						throw error;
 					}
@@ -2248,7 +2264,13 @@ export default function (pi: ExtensionAPI) {
 				let taskId: string;
 				let nodeId: string;
 				let instruction: string;
-				if (isActiveSteeringRun(first.token, ctx) || isMissingSessionSteeringRun(first.token, ctx)) {
+				const isExplicitNonTerminalRun = (
+					isActiveSteeringRun(first.token, ctx)
+					|| isMissingSessionSteeringRun(first.token, ctx)
+					|| (graphs.attachedTaskIds().includes(first.token) && service.isActiveNonTerminalRun(first.token))
+					|| service.isActiveNonTerminalRun(first.token, ctx.cwd)
+				);
+				if (isExplicitNonTerminalRun) {
 					taskId = first.token;
 					const second = splitFirstToken(first.rest);
 					if (!second) throw new Error("Usage: /bootsteer <task_id> <node_id> <instruction>");
@@ -2277,6 +2299,7 @@ export default function (pi: ExtensionAPI) {
 		activeProjectCwd = ctx.cwd;
 		activeUi = ctx.ui;
 		steeringCompletionCache = undefined;
+		steeringCompletionWarnedKeys.clear();
 		// Factory manager capabilities require OS boot/process identity and are created lazily only
 		// when a factory operation is requested; ordinary standalone sessions remain independent.
 		activeAuthority = undefined;
@@ -2329,6 +2352,7 @@ export default function (pi: ExtensionAPI) {
 		activeProjectCwd = undefined;
 		activeUi = undefined;
 		steeringCompletionCache = undefined;
+		steeringCompletionWarnedKeys.clear();
 		sessionShutDown = true;
 		graphs.reset();
 	});
