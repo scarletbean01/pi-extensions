@@ -6,7 +6,7 @@ import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { piAgentDir } from "./bootstrap/bootstrap-utils.ts";
-import { scrubSteeringNoteText, STEERING_DISPLAY_MAX_CHARS } from "./bootstrap/steering.ts";
+import { MissingSteeringSessionError, scrubSteeringNoteText, STEERING_DISPLAY_MAX_CHARS } from "./bootstrap/steering.ts";
 import { constraintsFileSnapshotState, formatLearnedConstraintsSummary, readProjectConstraints } from "./bootstrap/constraints.ts";
 import { formatRiskLaneSummary } from "./bootstrap/lanes.ts";
 import { BootstrapService, MAX_WAIT_MS, type GenerateRequest, type RunStatus } from "./bootstrap/lifecycle.ts";
@@ -340,7 +340,17 @@ export default function (pi: ExtensionAPI) {
 	let activeAuthority: ManagerAuthority | undefined;
 	let activeBinding: SessionBinding | undefined;
 	let activeProjectCwd: string | undefined;
-	let steeringCompletionCache: { expiresAt: number; cwd: string; entries: ReturnType<BootstrapService["listSteerableRuns"]> } | undefined;
+	let activeUi: ExtensionContext["ui"] | undefined;
+	const steeringCompletionWarnedKeys = new Set<string>();
+	let steeringCompletionCache: {
+		expiresAt: number;
+		cwd: string;
+		entries: ReturnType<BootstrapService["listSteerableRuns"]>;
+		skipped: Array<{ task_id: string; reason: string }>;
+		nodesByRun: Map<string, ReturnType<BootstrapService["listSteerableNodes"]>>;
+		notesByRun: Map<string, ReturnType<BootstrapService["listSteeringNotes"]>>;
+		failedReason?: string;
+	} | undefined;
 	let sessionShutDown = false;
 
 	const currentBinding = (ctx: { sessionManager?: { getSessionId?: () => string; getSessionFile?: () => string | undefined } }): SessionBinding => ({
@@ -1838,8 +1848,13 @@ export default function (pi: ExtensionAPI) {
 	};
 	const isMissingSessionSteeringRun = (taskId: string, ctx: ExtensionCommandContext): boolean => {
 		if (!service.hasRun(taskId, ctx.cwd)) return false;
-		const manifest = service.store.load(taskId, ctx.cwd, true);
-		return manifest.status === "applied" && manifest.phase === "released" && manifest.session_dir_removed === true;
+		try {
+			const manifest = service.store.load(taskId, ctx.cwd, true);
+			if (!samePath(manifest.project_cwd, ctx.cwd)) return false;
+			return Boolean(manifest.session_dir_removed);
+		} catch {
+			return false;
+		}
 	};
 	const formatSteerableRunChoice = (run: ReturnType<BootstrapService["listSteerableRuns"]>[number]): string =>
 		`${run.task_id} — ${run.topology} — ${run.factory_managed ? "factory" : "direct"} — ${run.steerable_nodes} active nodes`;
@@ -1855,39 +1870,79 @@ export default function (pi: ExtensionAPI) {
 		const selected = await ctx.ui.select("Select an active Run to steer", choices);
 		return typeof selected === "string" ? runs[choices.indexOf(selected)]?.task_id : undefined;
 	};
-	const attachedSteeringRuns = (ctx: ExtensionCommandContext, taskIds: string[]): ReturnType<BootstrapService["listSteerableRuns"]> =>
-		taskIds.map(taskId => {
-			const manifest = service.store.load(taskId, ctx.cwd, true);
-			return {
-				task_id: manifest.task_id,
-				topology: manifest.topology,
-				status: manifest.status,
-				phase: manifest.phase,
-				project_cwd: manifest.project_cwd,
-				steerable_nodes: service.listSteerableNodes(taskId).length,
-				factory_managed: Boolean(manifest.factory_managed),
-			};
-		});
+	const attachedSteeringRuns = (ctx: ExtensionCommandContext, taskIds: string[]): ReturnType<BootstrapService["listSteerableRuns"]> => {
+		const out: ReturnType<BootstrapService["listSteerableRuns"]> = [];
+		for (const taskId of taskIds) {
+			try {
+				const manifest = service.store.load(taskId, ctx.cwd, true);
+				out.push({
+					task_id: manifest.task_id,
+					topology: manifest.topology,
+					status: manifest.status,
+					phase: manifest.phase,
+					project_cwd: manifest.project_cwd,
+					steerable_nodes: service.listSteerableNodes(taskId).length,
+					factory_managed: Boolean(manifest.factory_managed),
+				});
+			} catch { /* broken attached runs are reported via skipped warning */ }
+		}
+		return out;
+	};
+	const warnSkippedSteeringRuns = (
+		ui: { notify?: (message: string, level?: "info" | "warning" | "error") => void } | undefined,
+		skipped: ReadonlyArray<{ task_id: string; reason: string }>,
+	): void => {
+		if (skipped.length === 0) return;
+		const details = skipped.map(item => `${item.task_id} (${item.reason})`).join("; ");
+		ui?.notify?.(
+			`Skipped ${skipped.length} unreadable run(s) during steering discovery: ${details}. Implicit run selection may not match a skipped run if one of them was your intended target; pass an explicit <task_id> to target a specific run.`,
+			"warning",
+		);
+	};
 	const resolveDefaultSteeringRun = async (
 		ctx: ExtensionCommandContext,
 		allowFinishedAttached = false,
 		interactive = false,
 	): Promise<string | undefined> => {
 		const attached = graphs.attachedTaskIds();
-		const activeRuns = service.listSteerableRuns(ctx.cwd, { failOnUnreadableLocalEvidence: true });
-		const activeAttached = attached.filter(id => service.isSteerableRun(id));
-		if (activeAttached.length === 1) return activeAttached[0]!;
+		const activeAttached: string[] = [];
+		const skippedAttached: Array<{ task_id: string; reason: string }> = [];
+		for (const id of attached) {
+			try {
+				if (service.isSteerableRun(id)) activeAttached.push(id);
+			} catch (err) {
+				skippedAttached.push({ task_id: id, reason: errorMessage(err) });
+			}
+		}
+		if (activeAttached.length === 1) {
+			warnSkippedSteeringRuns(ctx.ui, skippedAttached);
+			return activeAttached[0]!;
+		}
 		if (activeAttached.length > 1) {
+			warnSkippedSteeringRuns(ctx.ui, skippedAttached);
 			if (interactive) return pickActiveSteeringRun(ctx, attachedSteeringRuns(ctx, activeAttached));
 			throw new Error(`Multiple active runs are attached in /bootgraph (${activeAttached.join(", ")}); specify <task_id>`);
 		}
+		const { runs: activeRuns, skipped: discoveredSkipped } = service.discoverSteerableRuns(ctx.cwd, { failOnUnreadableLocalEvidence: true });
+		const seenSkipped = new Set(skippedAttached.map(item => item.task_id));
+		const skipped = [...skippedAttached];
+		for (const item of discoveredSkipped) {
+			if (!seenSkipped.has(item.task_id)) {
+				seenSkipped.add(item.task_id);
+				skipped.push(item);
+			}
+		}
+		warnSkippedSteeringRuns(ctx.ui, skipped);
 		if (activeRuns.length === 1) return activeRuns[0]!.task_id;
 		if (activeRuns.length > 1) {
 			if (interactive) return pickActiveSteeringRun(ctx, activeRuns);
 			throw new Error(`Multiple active runs exist (${activeRuns.map(run => run.task_id).join(", ")}); specify <task_id>`);
 		}
 		if (allowFinishedAttached && attached.length === 1) return attached[0]!;
-		throw new Error("No active steerable runs found. Launch a run or pass an explicit <task_id>");
+		const skippedSuffix = skipped.length > 0
+			? ` (${skipped.length} run(s) skipped due to errors: ${skipped.map(item => item.task_id).join(", ")})`
+			: "";
+		throw new Error(`No active steerable runs found${skippedSuffix}. Launch a run or pass an explicit <task_id>`);
 	};
 	const pickSteerableNode = async (ctx: ExtensionCommandContext, taskId: string) => {
 		const nodes = service.listSteerableNodes(taskId, ctx.cwd);
@@ -1916,32 +1971,119 @@ export default function (pi: ExtensionAPI) {
 		return typeof selected === "string" ? pending[choices.indexOf(selected)]?.note_id : undefined;
 	};
 	const addAndNotifySteeringNote = (ctx: ExtensionCommandContext, taskId: string, nodeId: string, instruction: string): void => {
-		const created = service.addSteeringNote(taskId, nodeId, instruction, ctx.cwd);
-		const targetNode = service.listSteerableNodes(taskId, ctx.cwd).find(node => node.node_id === created.node_id);
-		const deliveryHint = targetNode?.state === "running"
-			? "will be delivered mid-flight on the active attempt"
-			: targetNode?.state === "waiting_for_human"
-				? "queued during human wait; delivered once the open direction request is answered and consumed"
-				: `queued for ${targetNode?.state ?? "next"} attempt`;
+		steeringCompletionCache = undefined;
+		let created: ReturnType<BootstrapService["addSteeringNote"]>;
+		try {
+			created = service.addSteeringNote(taskId, nodeId, instruction, ctx.cwd);
+		} catch (error) {
+			const echoed = scrubSteeringNoteText(instruction, {
+				maxChars: Math.max(2500, Array.from(instruction).length),
+				singleLine: false,
+			});
+			throw new Error(`${errorMessage(error)}${echoed ? `\nEntered text:\n${echoed}` : ""}`);
+		}
+		if (created.concurrently_finished) {
+			ctx.ui.notify(
+				`Added steering note ${created.note_id} for ${created.node_id} in run ${created.task_id}, but the node finished concurrently (${created.post_state_label ?? "settled"}); the note was not queued for a next attempt and remains recorded as unconsumed.`,
+				"warning",
+			);
+			return;
+		}
+		const deliveryHint = created.state === "consumed"
+			? "claimed on the active attempt"
+			: created.target_mode === "running"
+				? "will be delivered mid-flight on the active attempt"
+				: created.target_mode === "waiting_for_human"
+					? "queued during human wait; delivered once the open direction request is answered and consumed"
+					: created.target_mode === "parked"
+						? "queued for parked node; delivered only if a revision happens"
+						: "queued for next attempt";
 		ctx.ui.notify(`Added steering note ${created.note_id} for ${created.node_id} in run ${created.task_id} (${deliveryHint}).`, "info");
 	};
 	const bootsteerCompletions = (prefix: string) => {
 		if (inAgentSession() || !activeProjectCwd) return null;
+		const parts = prefix.trim().split(/\s+/).filter(Boolean);
+		const trailingSpace = /\s$/.test(prefix);
+		const isSubcommand = parts[0] === "list" || parts[0] === "cancel";
+		if (!isSubcommand && (parts.length > 2 || (parts.length === 2 && trailingSpace))) return null;
+		if (isSubcommand && (parts.length > 3 || (parts.length === 3 && trailingSpace))) return null;
+		const warnOnce = (key: string, message: string) => {
+			if (!steeringCompletionWarnedKeys.has(key)) {
+				steeringCompletionWarnedKeys.add(key);
+				activeUi?.notify?.(message, "warning");
+			}
+		};
 		try {
 			const now = Date.now();
 			if (!steeringCompletionCache || steeringCompletionCache.cwd !== activeProjectCwd || now >= steeringCompletionCache.expiresAt) {
-				steeringCompletionCache = {
-					cwd: activeProjectCwd,
-					expiresAt: now + COMPLETION_CACHE_TTL_MS,
-					entries: service.listSteerableRuns(activeProjectCwd),
-				};
+				try {
+					const { runs, skipped } = service.discoverSteerableRuns(activeProjectCwd);
+					steeringCompletionCache = {
+						cwd: activeProjectCwd,
+						expiresAt: now + COMPLETION_CACHE_TTL_MS,
+						entries: runs,
+						skipped,
+						nodesByRun: new Map(),
+						notesByRun: new Map(),
+					};
+					const unwarnedSkipped = skipped.filter(item => {
+						const key = `skipped:${item.task_id}:${item.reason}`;
+						if (steeringCompletionWarnedKeys.has(key)) return false;
+						steeringCompletionWarnedKeys.add(key);
+						return true;
+					});
+					if (unwarnedSkipped.length > 0) {
+						warnSkippedSteeringRuns(activeUi, unwarnedSkipped);
+					}
+				} catch (error) {
+					const msg = errorMessage(error);
+					steeringCompletionCache = {
+						cwd: activeProjectCwd,
+						expiresAt: now + COMPLETION_CACHE_TTL_MS,
+						entries: [],
+						skipped: [],
+						nodesByRun: new Map(),
+						notesByRun: new Map(),
+						failedReason: msg,
+					};
+					warnOnce(`discover:${msg}`, `Steering completion discovery warning: ${msg}`);
+					return null;
+				}
 			}
-			const runs = steeringCompletionCache.entries;
+			const cache = steeringCompletionCache;
+			if (cache.failedReason !== undefined) return null;
+			const runs = cache.entries;
 			const runById = new Map(runs.map(run => [run.task_id, run]));
 			const attachedActive = graphs.attachedTaskIds().filter(id => runById.has(id));
 			const defaultRun = attachedActive.length === 1
 				? attachedActive[0]
 				: runs.length === 1 ? runs[0]!.task_id : undefined;
+			const getCachedNodes = (taskId: string) => {
+				if (cache.nodesByRun.has(taskId)) return cache.nodesByRun.get(taskId)!;
+				try {
+					const nodes = service.listSteerableNodes(taskId, activeProjectCwd);
+					cache.nodesByRun.set(taskId, nodes);
+					return nodes;
+				} catch (error) {
+					const msg = errorMessage(error);
+					cache.nodesByRun.set(taskId, []);
+					warnOnce(`nodes:${taskId}:${msg}`, `Steering completion warning for run ${taskId}: ${msg}`);
+					return [];
+				}
+			};
+			const getCachedNotes = (taskId: string) => {
+				if (cache.notesByRun.has(taskId)) return cache.notesByRun.get(taskId)!;
+				try {
+					const notes = service.listSteeringNotes(taskId, { cwd: activeProjectCwd });
+					cache.notesByRun.set(taskId, notes);
+					return notes;
+				} catch (error) {
+					const msg = errorMessage(error);
+					cache.notesByRun.set(taskId, []);
+					warnOnce(`notes:${taskId}:${msg}`, `Steering completion warning for run ${taskId}: ${msg}`);
+					return [];
+				}
+			};
 			const items = new Map<string, { value: string; label: string; description?: string }>();
 			const add = (value: string, label: string, description?: string) => {
 				if (value.startsWith(prefix)) items.set(value, { value, label, ...(description ? { description } : {}) });
@@ -1949,17 +2091,15 @@ export default function (pi: ExtensionAPI) {
 			const runItem = (run: typeof runs[number], commandPrefix = "") =>
 				add(`${commandPrefix}${run.task_id}`, run.task_id, `${run.topology} ${run.factory_managed ? "factory" : "direct"}; ${run.steerable_nodes} eligible Agent Nodes`);
 			const nodeItems = (taskId: string, commandPrefix = "") => {
-				for (const node of service.listSteerableNodes(taskId, activeProjectCwd)) {
+				for (const node of getCachedNodes(taskId)) {
 					add(`${commandPrefix}${node.node_id}`, node.node_id, `${node.persona_name}; ${node.state === "waiting_for_human" ? "human-wait" : node.state}; pending ${node.pending_steering}, consumed ${node.consumed_steering}`);
 				}
 			};
 			const noteItems = (taskId: string, commandPrefix = "", partial = "") => {
-				for (const note of service.listSteeringNotes(taskId, { cwd: activeProjectCwd }).filter(item => item.state === "pending" && item.note_id.startsWith(partial))) {
+				for (const note of getCachedNotes(taskId).filter(item => item.state === "pending" && item.note_id.startsWith(partial))) {
 					add(`${commandPrefix}${note.note_id}`, note.note_id, `pending note for node ${note.node_id}`);
 				}
 			};
-			const parts = prefix.trim().split(/\s+/).filter(Boolean);
-			const trailingSpace = /\s$/.test(prefix);
 			if (parts.length === 0 || (parts.length === 1 && !trailingSpace)) {
 				for (const subcommand of ["list", "cancel"]) add(subcommand, subcommand, "");
 				for (const run of runs) runItem(run);
@@ -1994,7 +2134,9 @@ export default function (pi: ExtensionAPI) {
 				if (run) nodeItems(run.task_id, `${run.task_id} `);
 			}
 			return items.size ? [...items.values()] : null;
-		} catch {
+		} catch (error) {
+			const msg = errorMessage(error);
+			warnOnce(`outer:${msg}`, `Steering completion discovery warning: ${msg}`);
 			return null;
 		}
 	};
@@ -2058,12 +2200,24 @@ export default function (pi: ExtensionAPI) {
 							}
 						}
 					} else { taskId = tokens[0]!; nodeId = tokens[1]!; }
-					const notes = service.listSteeringNotes(taskId, { nodeId, cwd: ctx.cwd });
+					let notes: ReturnType<BootstrapService["listSteeringNotes"]>;
+					try {
+						notes = service.listSteeringNotes(taskId, { nodeId, cwd: ctx.cwd });
+					} catch (error) {
+						if (error instanceof MissingSteeringSessionError) {
+							if (error.cleaned) {
+								ctx.ui.notify(`Session files were removed for finished run ${taskId}; steering history is unavailable.`, "info");
+								return;
+							}
+							throw error;
+						}
+						throw error;
+					}
 					if (notes.length === 0) {
 						ctx.ui.notify(`No steering notes recorded for run ${taskId}${nodeId ? ` (node ${nodeId})` : ""}.`, "info");
 						return;
 					}
-					const manifest = service.store.load(taskId, ctx.cwd);
+					const manifest = service.store.load(taskId, ctx.cwd, true);
 					const { home } = service.getEnvironment();
 					const blockedPaths = [manifest.session_dir, manifest.project_cwd, home];
 					const lines = notes.map(note => {
@@ -2103,13 +2257,20 @@ export default function (pi: ExtensionAPI) {
 						noteId = selected;
 					}
 					const cancelled = service.cancelSteeringNote(taskId, noteId, ctx.cwd);
+					steeringCompletionCache = undefined;
 					ctx.ui.notify(`Cancelled steering note ${cancelled.note_id} for node ${cancelled.node_id} in run ${cancelled.task_id}.`, "info");
 					return;
 				}
 				let taskId: string;
 				let nodeId: string;
 				let instruction: string;
-				if (isActiveSteeringRun(first.token, ctx) || isMissingSessionSteeringRun(first.token, ctx)) {
+				const isExplicitNonTerminalRun = (
+					isActiveSteeringRun(first.token, ctx)
+					|| isMissingSessionSteeringRun(first.token, ctx)
+					|| (graphs.attachedTaskIds().includes(first.token) && service.isActiveNonTerminalRun(first.token))
+					|| service.isActiveNonTerminalRun(first.token, ctx.cwd)
+				);
+				if (isExplicitNonTerminalRun) {
 					taskId = first.token;
 					const second = splitFirstToken(first.rest);
 					if (!second) throw new Error("Usage: /bootsteer <task_id> <node_id> <instruction>");
@@ -2136,7 +2297,9 @@ export default function (pi: ExtensionAPI) {
 		sessionShutDown = false;
 		activeBinding = currentBinding(ctx);
 		activeProjectCwd = ctx.cwd;
+		activeUi = ctx.ui;
 		steeringCompletionCache = undefined;
+		steeringCompletionWarnedKeys.clear();
 		// Factory manager capabilities require OS boot/process identity and are created lazily only
 		// when a factory operation is requested; ordinary standalone sessions remain independent.
 		activeAuthority = undefined;
@@ -2187,7 +2350,9 @@ export default function (pi: ExtensionAPI) {
 		activeAuthority = undefined;
 		activeBinding = undefined;
 		activeProjectCwd = undefined;
+		activeUi = undefined;
 		steeringCompletionCache = undefined;
+		steeringCompletionWarnedKeys.clear();
 		sessionShutDown = true;
 		graphs.reset();
 	});

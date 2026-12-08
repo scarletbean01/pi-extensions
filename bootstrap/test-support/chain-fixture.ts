@@ -61,7 +61,17 @@ export function serviceFixture(t: test.TestContext, personas: Iterable<string> =
 			const sessionDir = join(cwd, ".pi", "agent-sessions", task);
 			const config = readJson<WorkerConfig>(join(sessionDir, `${instance}.config.json`));
 			configs.push(config);
-			const ready = { task_id: task, token: config.token, instance_id: instance, name: instance, pid: process.pid, session_id: `session-${instance}`, endpoint: "/tmp/fake-coms", model: config.expected_model };
+			const ready = {
+				task_id: task,
+				token: config.token,
+				instance_id: instance,
+				name: instance,
+				pid: process.pid,
+				session_id: `session-${instance}`,
+				endpoint: "/tmp/fake-coms",
+				model: config.expected_model,
+				...(config.kind !== "command" ? { steering: 1 } : {}),
+			};
 			atomicJson(readyPath(sessionDir, instance), ready);
 			const registryDir = join(config.coms_dir, "projects", config.coms_project, "agents");
 			mkdirSync(registryDir, { recursive: true });

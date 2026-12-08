@@ -6,16 +6,47 @@ import { join, resolve } from "node:path";
 import type { ExecutionState } from "./outcomes.ts";
 import {
 	assertNoSymlinkPath, assertSimpleIdentifier, assertTaskId, atomicJson, createDurableDirectoryPath,
-	dispositionPath, isLexicallyContainedPath, isRecord, pathEntryExists, publishExclusive, readStartupJson, resultPath, withSyncRunLock,
-	type BootstrapManifest, type NodeKind,
+	dispositionPath, errorMessage, isLexicallyContainedPath, isRecord, pathEntryExists, publishExclusive, readStartupJson, resultPath, withSyncRunLock,
+	type AgentLaunch, type BootstrapManifest, type NodeKind,
 } from "./session-store.ts";
 import { cancelPath, outcomeClaimPath, runCancelPath } from "./cancellation.ts";
 
 export const STEERING_VERSION = 1 as const;
 export const STEERING_DIR_NAME = "steering";
 export const STEERING_NOTE_MAX_CHARS = 2000;
+export const STEERING_MAX_NOTES_PER_RUN = 200;
 export const STEERING_DISPLAY_MAX_CHARS = 240;
 export const STEERING_MAX_RECORD_BYTES = 64 * 1024;
+
+export class SteeringDirectoryCapError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = "SteeringDirectoryCapError";
+	}
+}
+
+export class MissingSteeringSessionError extends Error {
+	readonly cleaned: boolean;
+	constructor(taskId: string, cleaned = false) {
+		super(`Run "${taskId}" session folder no longer exists; steering is unavailable`);
+		this.name = "MissingSteeringSessionError";
+		this.cleaned = cleaned;
+	}
+}
+
+export const LAUNCH_PANE_STATES: ReadonlySet<AgentLaunch["status"]> = new Set([
+	"planned",
+	"creating",
+	"tab_created",
+	"launch_submitted",
+]);
+
+class UnsupportedSteeringSchemaError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = "UnsupportedSteeringSchemaError";
+	}
+}
 
 export const STEERING_DELIVERY_MODES = ["startup", "revision", "steer", "complete_guard"] as const;
 export type SteeringDeliveryMode = typeof STEERING_DELIVERY_MODES[number];
@@ -96,7 +127,38 @@ export interface SteeringNodeState {
 	cancelling?: boolean;
 	state?: "pending" | "waiting" | "working" | "done" | "error" | "closed";
 	error?: string;
+	process_state?: "alive" | "exited" | "unknown";
+	resource_status?: AgentLaunch["status"];
+	steering_capable?: boolean;
 }
+
+export interface SteeringDisplayNote {
+	note_id: string;
+	node_id: string;
+	state: ProjectedSteeringNote["state"];
+	created_at: string;
+	text: string;
+	attempt_id?: string;
+	claimed_at?: string;
+	cancelled_at?: string;
+	delivery_mode?: SteeringDeliveryMode;
+}
+
+export type SteeringProjection =
+	| {
+		available: true;
+		total_notes: number;
+		displayed_notes: number;
+		truncated: boolean;
+		pending_count: number;
+		consumed_count: number;
+		cancelled_count: number;
+		unconsumed_count: number;
+		nodes: Array<{ node_id: string; pending: number; consumed: number }>;
+		notes: SteeringDisplayNote[];
+	}
+	| { available: false; unavailable_reason: "session_dir_removed" }
+	| { available: false; unavailable_reason: "run_evidence_unavailable"; error: string };
 
 const NOTE_KEYS = new Set(["version", "note_id", "seq", "task_id", "run_token", "node_id", "instance_id", "created_at", "author", "text"]);
 const CANCEL_KEYS = new Set(["version", "note_id", "task_id", "run_token", "cancelled_at", "cancelled_by"]);
@@ -287,7 +349,7 @@ function ensureSteeringDir(sessionDir: string, durable = false): string {
 function assertNoUnknownKeys(raw: Record<string, unknown>, allowed: ReadonlySet<string>, label: string): void {
 	for (const key of Object.keys(raw)) {
 		if (!allowed.has(key)) {
-			throw new Error(`Malformed ${label}: unknown field ${JSON.stringify(key)}`);
+			throw new UnsupportedSteeringSchemaError(`Malformed ${label}: unknown field ${JSON.stringify(key)}`);
 		}
 	}
 }
@@ -320,7 +382,7 @@ function parseNoteRecord(
 	if (!isRecord(raw)) throw new Error(`Malformed steering note (${expectedNoteId}): must be an object`);
 	assertNoUnknownKeys(raw, NOTE_KEYS, `steering note (${expectedNoteId})`);
 	if (raw.version !== STEERING_VERSION) {
-		throw new Error(`Unsupported steering note version ${JSON.stringify(raw.version)} in ${expectedNoteId}`);
+		throw new UnsupportedSteeringSchemaError(`Unsupported steering note version ${JSON.stringify(raw.version)} in ${expectedNoteId}`);
 	}
 	const noteId = assertSimpleIdentifier(raw.note_id, "note_id");
 	if (noteId !== expectedNoteId) {
@@ -363,7 +425,7 @@ function parseCancelRecord(
 	if (!isRecord(raw)) throw new Error(`Malformed steering cancellation (${expectedNoteId}): must be an object`);
 	assertNoUnknownKeys(raw, CANCEL_KEYS, `steering cancellation (${expectedNoteId})`);
 	if (raw.version !== STEERING_VERSION) {
-		throw new Error(`Unsupported steering cancellation version ${JSON.stringify(raw.version)} in ${expectedNoteId}`);
+		throw new UnsupportedSteeringSchemaError(`Unsupported steering cancellation version ${JSON.stringify(raw.version)} in ${expectedNoteId}`);
 	}
 	const noteId = assertSimpleIdentifier(raw.note_id, "note_id");
 	if (noteId !== expectedNoteId) {
@@ -396,7 +458,7 @@ function parseClaimRecord(
 	if (!isRecord(raw)) throw new Error(`Malformed steering claim (${expectedNoteId}): must be an object`);
 	assertNoUnknownKeys(raw, CLAIM_KEYS, `steering claim (${expectedNoteId})`);
 	if (raw.version !== STEERING_VERSION) {
-		throw new Error(`Unsupported steering claim version ${JSON.stringify(raw.version)} in ${expectedNoteId}`);
+		throw new UnsupportedSteeringSchemaError(`Unsupported steering claim version ${JSON.stringify(raw.version)} in ${expectedNoteId}`);
 	}
 	const noteId = assertSimpleIdentifier(raw.note_id, "note_id");
 	if (noteId !== expectedNoteId) {
@@ -433,14 +495,33 @@ export interface SteeringRecordSet {
 	claims: Map<string, SteeringClaimRecord>;
 }
 
+function isSteeringRecordFilename(name: string): boolean {
+	if (!name || name.startsWith(".") || name.startsWith("#")) return false;
+	if (name.endsWith("~") || name.endsWith(".tmp") || name.endsWith(".bak") || name.endsWith(".swp") || name.endsWith(".swo")) {
+		return false;
+	}
+	return name.endsWith(".note.json") || name.endsWith(".cancel.json") || name.endsWith(".claim.json");
+}
+
+function isForeignNodeRecord(raw: unknown, expected?: { node_id?: string; instance_id?: string }): boolean {
+	if (!expected?.instance_id && !expected?.node_id) return false;
+	if (!isRecord(raw)) return false;
+	if (expected.instance_id !== undefined && typeof raw.instance_id === "string" && raw.instance_id !== expected.instance_id) return true;
+	if (expected.node_id !== undefined && typeof raw.node_id === "string" && raw.node_id !== expected.node_id) return true;
+	return false;
+}
+
 /**
  * Read and validate all durable steering records from `<sessionDir>/steering/`.
- * Missing `steering/` resolves cleanly to an empty record set; symlinks, non-regular
- * files, orphan claims/cancellations, or malformed JSON fail with explicit validation errors.
+ * Missing `steering/` resolves cleanly to an empty record set; non-record files
+ * (non-.json, swap/backup files) are ignored; symlinks, orphan claims/cancellations,
+ * or malformed JSON fail with explicit validation errors. When `expected.node_id` or
+ * `expected.instance_id` is supplied, unknown fields/versions in records belonging
+ * to other nodes are ignored instead of aborting the reader's node.
  */
 export function readSteeringRecords(
 	sessionDir: string,
-	expected?: { task_id?: string; run_token?: string },
+	expected?: { task_id?: string; run_token?: string; node_id?: string; instance_id?: string },
 	options: { maxEntries?: number } = {},
 ): SteeringRecordSet {
 	assertSessionDirectorySafe(sessionDir);
@@ -465,7 +546,7 @@ export function readSteeringRecords(
 			const entry = directory.readSync();
 			if (!entry) break;
 			if (maxEntries !== undefined && entries.length >= maxEntries) {
-				throw new Error(`Steering directory entry cap exceeded (${maxEntries})`);
+				throw new SteeringDirectoryCapError(`Steering directory entry cap exceeded (${maxEntries})`);
 			}
 			entries.push(entry.name);
 		}
@@ -473,43 +554,102 @@ export function readSteeringRecords(
 		directory.closeSync();
 	}
 	entries.sort();
-	const notes: SteeringNoteRecord[] = [];
-	const notesById = new Map<string, SteeringNoteRecord>();
-	const seenSeq = new Set<number>();
-	const cancels = new Map<string, SteeringCancelRecord>();
-	const claims = new Map<string, SteeringClaimRecord>();
-
+	const noteFiles: string[] = [];
+	const cancelFiles: string[] = [];
+	const claimFiles: string[] = [];
 	for (const name of entries) {
-		if (name.endsWith(".tmp")) continue;
+		if (!isSteeringRecordFilename(name)) continue;
 		const fullPath = join(dir, name);
 		if (!isLexicallyContainedPath(dir, fullPath)) {
 			throw new Error(`Steering entry escapes steering directory: ${name}`);
 		}
-		if (name.endsWith(".note.json")) {
+		if (name.endsWith(".note.json")) noteFiles.push(name);
+		else if (name.endsWith(".cancel.json")) cancelFiles.push(name);
+		else if (name.endsWith(".claim.json")) claimFiles.push(name);
+	}
+
+	const notes: SteeringNoteRecord[] = [];
+	const notesById = new Map<string, SteeringNoteRecord>();
+	const ignoredForeignNoteIds = new Set<string>();
+	const seenSeq = new Set<number>();
+	const cancels = new Map<string, SteeringCancelRecord>();
+	const claims = new Map<string, SteeringClaimRecord>();
+
+	const wrapFileError = (name: string, error: unknown): Error => {
+		if (error instanceof SteeringDirectoryCapError || (error as NodeJS.ErrnoException)?.code === "ENOENT") {
+			return error as Error;
+		}
+		const msg = errorMessage(error);
+		return msg.includes(name) ? (error instanceof Error ? error : new Error(msg)) : new Error(`Invalid steering record ${name}: ${msg}`);
+	};
+
+	for (const name of noteFiles) {
+		const fullPath = join(dir, name);
+		let raw: unknown;
+		try {
 			const noteId = assertSimpleIdentifier(name.slice(0, -".note.json".length), "note_id");
-			const raw = readStartupJson<unknown>(fullPath, `steering note (${name})`, STEERING_MAX_RECORD_BYTES);
-			const note = parseNoteRecord(raw, noteId, expected);
-			if (seenSeq.has(note.seq)) {
-				throw new Error(`Duplicate steering note sequence number ${note.seq}`);
+			raw = readStartupJson<unknown>(fullPath, `steering note (${name})`, STEERING_MAX_RECORD_BYTES);
+			try {
+				const note = parseNoteRecord(raw, noteId, expected);
+				if (seenSeq.has(note.seq)) {
+					throw new Error(`Duplicate steering note sequence number ${note.seq}`);
+				}
+				seenSeq.add(note.seq);
+				notes.push(note);
+				notesById.set(note.note_id, note);
+			} catch (error) {
+				if (error instanceof UnsupportedSteeringSchemaError && isForeignNodeRecord(raw, expected)) {
+					ignoredForeignNoteIds.add(noteId);
+					continue;
+				}
+				throw error;
 			}
-			seenSeq.add(note.seq);
-			notes.push(note);
-			notesById.set(note.note_id, note);
-			continue;
+		} catch (error) {
+			throw wrapFileError(name, error);
 		}
-		if (name.endsWith(".cancel.json")) {
+	}
+
+	for (const name of cancelFiles) {
+		const fullPath = join(dir, name);
+		try {
 			const noteId = assertSimpleIdentifier(name.slice(0, -".cancel.json".length), "note_id");
+			if (ignoredForeignNoteIds.has(noteId)) continue;
 			const raw = readStartupJson<unknown>(fullPath, `steering cancellation (${name})`, STEERING_MAX_RECORD_BYTES);
-			cancels.set(noteId, parseCancelRecord(raw, noteId, expected));
-			continue;
+			try {
+				cancels.set(noteId, parseCancelRecord(raw, noteId, expected));
+			} catch (error) {
+				const note = notesById.get(noteId);
+				if (error instanceof UnsupportedSteeringSchemaError && note && isForeignNodeRecord(note, expected)) {
+					continue;
+				}
+				throw error;
+			}
+		} catch (error) {
+			throw wrapFileError(name, error);
 		}
-		if (name.endsWith(".claim.json")) {
+	}
+
+	for (const name of claimFiles) {
+		const fullPath = join(dir, name);
+		try {
 			const noteId = assertSimpleIdentifier(name.slice(0, -".claim.json".length), "note_id");
+			if (ignoredForeignNoteIds.has(noteId)) continue;
 			const raw = readStartupJson<unknown>(fullPath, `steering claim (${name})`, STEERING_MAX_RECORD_BYTES);
-			claims.set(noteId, parseClaimRecord(raw, noteId, expected));
-			continue;
+			try {
+				claims.set(noteId, parseClaimRecord(raw, noteId, expected));
+			} catch (error) {
+				const note = notesById.get(noteId);
+				if (
+					error instanceof UnsupportedSteeringSchemaError
+					&& (isForeignNodeRecord(raw, expected) || (note && isForeignNodeRecord(note, expected)))
+				) {
+					continue;
+				}
+				throw error;
+			}
+		} catch (error) {
+			throw wrapFileError(name, error);
 		}
-		throw new Error(`Malformed steering directory entry: ${name}`);
 	}
 
 	for (const [noteId, cancel] of cancels) {
@@ -546,6 +686,7 @@ export type SteerableNodeMode = "waiting" | "running" | "parked" | "waiting_for_
 export function resolveNodeSteerability(
 	run: SteeringRunContext,
 	node: SteeringNodeState,
+	options: { requireLiveWorker?: boolean } = {},
 ): { steerable: true; mode: SteerableNodeMode } | { steerable: false; stateLabel: string; reason: string } {
 	if (run.session_dir_removed || run.status === "cleaned") {
 		return { steerable: false, stateLabel: "cleaned", reason: "Run is cleaned or its session directory is unavailable" };
@@ -573,20 +714,42 @@ export function resolveNodeSteerability(
 		const label = node.execution === "needs_attention" ? "needs_attention" : (node.state ?? "error");
 		return { steerable: false, stateLabel: label, reason: `Node "${node.node_id}" is in ${label} state and cannot receive steering notes` };
 	}
-	if (node.parked) {
-		return { steerable: true, mode: "parked" };
+	const potentialMode: SteerableNodeMode | undefined = node.parked
+		? "parked"
+		: (node.execution === "pending" || node.execution === "waiting")
+			? "waiting"
+			: node.execution === "running"
+				? (node.wait_reason === "human" ? "waiting_for_human" : "running")
+				: undefined;
+	if (!potentialMode) {
+		return {
+			steerable: false,
+			stateLabel: node.execution,
+			reason: `Node "${node.node_id}" is in ${node.execution} state and cannot receive steering notes`,
+		};
 	}
-	if (node.execution === "pending" || node.execution === "waiting") {
-		return { steerable: true, mode: "waiting" };
+	if (options.requireLiveWorker) {
+		const isLaunchingNode = node.resource_status !== undefined
+			? LAUNCH_PANE_STATES.has(node.resource_status)
+			: run.status === "launching";
+		const allowedUnknownWhileLaunching = node.process_state === "unknown" && isLaunchingNode;
+		if (node.process_state !== "alive" && !allowedUnknownWhileLaunching) {
+			const label = node.process_state === "exited" ? "exited" : "no_live_worker";
+			return {
+				steerable: false,
+				stateLabel: label,
+				reason: `Node "${node.node_id}" has no live worker process (${node.process_state ?? "unknown"}) and cannot receive steering notes`,
+			};
+		}
+		if (node.process_state === "alive" && node.steering_capable === false) {
+			return {
+				steerable: false,
+				stateLabel: "unsupported",
+				reason: `Node "${node.node_id}" does not advertise steering capability in its ready record; steering notes cannot be delivered to it`,
+			};
+		}
 	}
-	if (node.execution === "running") {
-		return { steerable: true, mode: node.wait_reason === "human" ? "waiting_for_human" : "running" };
-	}
-	return {
-		steerable: false,
-		stateLabel: node.execution,
-		reason: `Node "${node.node_id}" is in ${node.execution} state and cannot receive steering notes`,
-	};
+	return { steerable: true, mode: potentialMode };
 }
 
 /**
@@ -647,6 +810,61 @@ export function projectSteeringNotes(
 	});
 }
 
+/** Shared bounded, scrubbed steering summary projection for status, report, and /factory inspect. */
+export function summarizeSteeringProjection(params: {
+	projected: readonly ProjectedSteeringNote[];
+	blockedPaths: readonly string[];
+	nodeIds?: readonly string[];
+	maxNotes?: number;
+	maxChars?: number;
+	redactGenericPaths?: boolean;
+}): Extract<SteeringProjection, { available: true }> {
+	const counts = { pending: 0, consumed: 0, cancelled: 0, unconsumed: 0 };
+	const perNode = new Map<string, { node_id: string; pending: number; consumed: number }>(
+		(params.nodeIds ?? []).map(nodeId => [nodeId, { node_id: nodeId, pending: 0, consumed: 0 }]),
+	);
+	for (const note of params.projected) {
+		counts[note.state]++;
+		let node = perNode.get(note.node_id);
+		if (!node) {
+			node = { node_id: note.node_id, pending: 0, consumed: 0 };
+			perNode.set(note.node_id, node);
+		}
+		if (note.state === "pending") node.pending++;
+		else if (note.state === "consumed") node.consumed++;
+	}
+	const maxNotes = params.maxNotes ?? 100;
+	const maxChars = params.maxChars ?? STEERING_DISPLAY_MAX_CHARS;
+	const redactGenericPaths = params.redactGenericPaths ?? true;
+	const notes: SteeringDisplayNote[] = params.projected.slice(-maxNotes).map(note => ({
+		note_id: note.note_id,
+		node_id: note.node_id,
+		state: note.state,
+		created_at: note.created_at,
+		text: scrubSteeringNoteText(note.text, {
+			maxChars,
+			blockedPaths: params.blockedPaths,
+			redactGenericPaths,
+		}),
+		...(note.attempt_id ? { attempt_id: note.attempt_id } : {}),
+		...(note.claimed_at ? { claimed_at: note.claimed_at } : {}),
+		...(note.cancelled_at ? { cancelled_at: note.cancelled_at } : {}),
+		...(note.delivery_mode ? { delivery_mode: note.delivery_mode } : {}),
+	}));
+	return {
+		available: true,
+		total_notes: params.projected.length,
+		displayed_notes: notes.length,
+		truncated: params.projected.length > notes.length,
+		pending_count: counts.pending,
+		consumed_count: counts.consumed,
+		cancelled_count: counts.cancelled,
+		unconsumed_count: counts.unconsumed,
+		nodes: [...perNode.values()],
+		notes,
+	};
+}
+
 export function createSteeringNoteRecord(params: {
 	sessionDir: string;
 	taskId: string;
@@ -668,6 +886,9 @@ export function createSteeringNoteRecord(params: {
 
 	return withSyncRunLock(join(params.sessionDir, STEERING_DIR_NAME), () => {
 		const existing = readSteeringRecords(params.sessionDir, { task_id: params.taskId, run_token: params.runToken });
+		if (existing.notes.length >= STEERING_MAX_NOTES_PER_RUN) {
+			throw new Error(`Steering note limit reached for run "${params.taskId}" (maximum ${STEERING_MAX_NOTES_PER_RUN} notes per run)`);
+		}
 		const maxSeq = existing.notes.reduce((max, item) => Math.max(max, item.seq), 0);
 		const seq = maxSeq + 1;
 		const noteId = `sn-${String(seq).padStart(4, "0")}-${randomUUID().slice(0, 6)}`;
@@ -787,7 +1008,12 @@ export function hasPendingSteeringNotesForAttempt(params: {
 	const dir = steeringDirPath(params.sessionDir);
 	if (!pathEntryExists(dir)) return false;
 	if (attemptTerminatedOrSettled(params.sessionDir, instanceId, attemptId, recordKey)) return false;
-	const records = readSteeringRecords(params.sessionDir, { task_id: params.taskId, run_token: params.runToken });
+	const records = readSteeringRecords(params.sessionDir, {
+		task_id: params.taskId,
+		run_token: params.runToken,
+		node_id: nodeId,
+		instance_id: instanceId,
+	});
 	return records.notes.some(note =>
 		note.instance_id === instanceId
 		&& note.node_id === nodeId
@@ -827,7 +1053,12 @@ export function claimPendingSteeringNotes(params: {
 	return withSyncRunLock(join(params.sessionDir, STEERING_DIR_NAME), () => {
 		if (params.isCancelled?.()) return [];
 		if (attemptTerminatedOrSettled(params.sessionDir, instanceId, attemptId, recordKey)) return [];
-		const records = readSteeringRecords(params.sessionDir, { task_id: params.taskId, run_token: params.runToken });
+		const records = readSteeringRecords(params.sessionDir, {
+			task_id: params.taskId,
+			run_token: params.runToken,
+			node_id: nodeId,
+			instance_id: instanceId,
+		});
 		const claimed: SteeringNoteRecord[] = [];
 		const now = new Date().toISOString();
 		for (const note of records.notes) {

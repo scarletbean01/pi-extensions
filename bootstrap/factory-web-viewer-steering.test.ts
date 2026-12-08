@@ -4,7 +4,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { createManagerAuthority, factoryOperations, revokeManagerAuthority } from "../factory/operations.ts";
 import { resolveRunObservations } from "../factory/viewer/attempt-resolution.ts";
-import { viewerSteeringForRelease } from "../factory/viewer/steering.ts";
+import { VIEWER_STEERING_MAX_DIRECTORY_ENTRIES, viewerSteeringForRelease } from "../factory/viewer/steering.ts";
 import { createViewerReader, startViewer } from "../factory/viewer/server.ts";
 import { cancelSteeringNoteRecord, claimPendingSteeringNotes, createSteeringNoteRecord } from "./steering.ts";
 import { atomicJson, completionRecord, readJson, resultPath, type WorkerConfig } from "./session-store.ts";
@@ -69,6 +69,7 @@ test("Factory viewer caps run-wide and node output steering notes independently"
 			assert.deepEqual(outputBody.steering.notes.map((note: any) => note.note_id), reviewNotes.slice(1).map(note => note.note_id));
 			assert.equal(outputBody.steering.count, 21);
 			assert.equal(outputBody.steering.omitted_count, 1);
+			assert.match(outputBody.steering.explanation ?? "", /1 older steering notes? for this node omitted/i);
 		},
 	);
 });
@@ -368,7 +369,40 @@ test("Factory viewer fails soft when the steering directory exceeds its entry ca
 		instanceId: launched.manifest.pane_manifest[0]!.instance_id,
 		text: "Baseline note.",
 	});
-	for (let i = 0; i < 256; i++) {
+	for (let i = 0; i < 199; i++) {
+		const noteId = `extra-${i}`;
+		writeFileSync(
+			join(launched.manifest.session_dir, "steering", `${noteId}.note.json`),
+			JSON.stringify({ ...note, note_id: noteId, seq: i + 2 }),
+			{ mode: 0o600 },
+		);
+		writeFileSync(
+			join(launched.manifest.session_dir, "steering", `${noteId}.claim.json`),
+			JSON.stringify({
+				version: 1,
+				note_id: noteId,
+				task_id: launched.task_id,
+				run_token: launched.manifest.token,
+				node_id: "build",
+				instance_id: launched.manifest.pane_manifest[0]!.instance_id,
+				attempt_id: launched.manifest.pane_manifest[0]!.attempt_id,
+				claimed_at: new Date().toISOString(),
+				delivery_mode: "startup",
+			}),
+			{ mode: 0o600 },
+		);
+	}
+
+	await verifyReadOnlyViewer(
+		{ stateDirs: f.root, viewerOptions: { statePath, coordinationPath, env: { PATH: join(f.root, "bin") }, home: f.home } },
+		async viewer => {
+			const withinCap = await (await fetch(`${viewer.url}/api/factories/${fac.factory_id}/live`)).json() as any;
+			assert.equal(withinCap.steering?.evidence, "available", "200 notes with claims must fit inside the viewer scan limit");
+			assert.equal(withinCap.steering?.count, 200);
+		},
+	);
+
+	for (let i = 199; i < VIEWER_STEERING_MAX_DIRECTORY_ENTRIES; i++) {
 		const noteId = `extra-${i}`;
 		writeFileSync(
 			join(launched.manifest.session_dir, "steering", `${noteId}.note.json`),
@@ -386,6 +420,7 @@ test("Factory viewer fails soft when the steering directory exceeds its entry ca
 			assert.equal(body.state, "running");
 			assert.equal(body.steering?.evidence, "unavailable");
 			assert.equal(body.steering?.absence, "evidence unavailable");
+			assert.match(body.steering?.explanation ?? "", /too many records/i);
 			assert.equal("notes" in body.steering, false, "an over-cap directory must not return a partial note list");
 		},
 	);

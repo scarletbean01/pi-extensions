@@ -356,6 +356,8 @@ export interface WorkerReady {
 	host_ref?: HostNodeRef;
 	/** Herdr pane ID recorded from the worker's Herdr environment when running inside a Herdr pane. */
 	pane_id?: string;
+	/** Steering protocol capability recorded by workers (1 = file-backed steering notes). Absent on older readiness records. */
+	steering?: number;
 }
 
 /** Who a result belongs to; version 2 completions record it so a misplaced or foreign file is detected on read. */
@@ -1518,6 +1520,9 @@ export function parseWorkerReady(raw: unknown): WorkerReady {
 	if (raw.start_time !== undefined && typeof raw.start_time !== "string") throw new Error("start_time must be a string");
 	if (raw.host_ref !== undefined && !isRecord(raw.host_ref)) throw new Error("host_ref must be an object");
 	if (raw.pane_id !== undefined) nonEmpty(raw.pane_id, "pane_id");
+	if (raw.steering !== undefined && (typeof raw.steering !== "number" || !Number.isInteger(raw.steering) || raw.steering < 1)) {
+		throw new Error("steering must be a positive integer");
+	}
 	for (const field of ["kept_skills", "unmatched_skills"] as const) {
 		const names = raw[field];
 		if (names === undefined) continue;
