@@ -72,17 +72,18 @@ function steeringForView(
   releases: ReleasedFactoryRun[],
   indexRoot: string,
   blockedPaths: readonly string[],
+  nodeId?: string,
 ): ViewerSteeringSnapshot {
   if (releases.length === 1) {
     try {
       const resolved = resolveRunObservations(factoryId, releases[0]!, blockedPaths);
-      return viewerSteeringForRelease(releases[0], blockedPaths, resolved);
+      return viewerSteeringForRelease(releases[0], blockedPaths, resolved, nodeId);
     } catch {
       return { evidence: "unavailable", absence: "evidence unavailable", explanation: "Steering note evidence could not be verified for the displayed run." };
     }
   }
   const manifest = historicalManifest(indexRoot, factoryId, inspection);
-  if (manifest) return viewerSteeringForHistoricalManifest(manifest, blockedPaths);
+  if (manifest) return viewerSteeringForHistoricalManifest(manifest, blockedPaths, nodeId);
   if (inspection.attempts.some(attempt => attempt.release_authorized)) {
     return { evidence: "unavailable", absence: "evidence unavailable", explanation: "Steering notes are unavailable because historical run session evidence could not be verified." };
   }
@@ -381,8 +382,8 @@ export async function startViewer(
             }
             const outputRelease = releases[0] ?? outputOpts.retainedRelease;
             const steering = outputRelease
-              ? viewerSteeringForRelease(outputRelease, blockedPaths, outcome.runObservations)
-              : steeringForView(id, inspection, releases, indexRoot, blockedPaths);
+              ? viewerSteeringForRelease(outputRelease, blockedPaths, outcome.runObservations, nodeId)
+              : steeringForView(id, inspection, releases, indexRoot, blockedPaths, nodeId);
             json(res, 200, enforceOutputResponseBudget({ ...outcome.body, steering: publicSteering(steering) })); return;
           }
           const { inspection, releases } = inspectLive(id);

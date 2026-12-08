@@ -14,7 +14,7 @@ import { verifyReadOnlyViewer } from "./test-support/factory-viewer-fixture.ts";
 
 const sessionModel = { provider: "test-provider", id: "test-model", thinkingLevel: "medium" as const };
 
-test("Factory viewer keeps the newest steering notes and counts every projected state per node", { timeout: 30_000 }, async t => {
+test("Factory viewer caps run-wide and node output steering notes independently", { timeout: 30_000 }, async t => {
 	const f = serviceFixture(t, ["builder"]);
 	const statePath = join(f.root, "factories.sqlite");
 	const coordinationPath = join(f.root, "factory-coordination.sqlite");
@@ -47,8 +47,8 @@ test("Factory viewer keeps the newest steering notes and counts every projected 
 		instanceId: entryFor(nodeId).instance_id,
 		text,
 	});
+	const reviewNotes = Array.from({ length: 21 }, (_, i) => createFor("review", `review note ${i + 1}`));
 	const buildNotes = Array.from({ length: 21 }, (_, i) => createFor("build", `build note ${i + 1}`));
-	const reviewNotes = Array.from({ length: 2 }, (_, i) => createFor("review", `review note ${i + 1}`));
 
 	await verifyReadOnlyViewer(
 		{ stateDirs: f.root, viewerOptions: { statePath, coordinationPath, env: { PATH: join(f.root, "bin") }, home: f.home } },
@@ -56,12 +56,19 @@ test("Factory viewer keeps the newest steering notes and counts every projected 
 			const response = await fetch(`${viewer.url}/api/factories/${fac.factory_id}/live`);
 			assert.equal(response.status, 200);
 			const body = await response.json() as any;
-			assert.deepEqual(body.steering.notes.map((note: any) => note.note_id), [...buildNotes.slice(3), ...reviewNotes].map(note => note.note_id));
-			assert.equal(body.steering.count, 23);
-			assert.equal(body.steering.omitted_count, 3);
+			assert.deepEqual(body.steering.notes.map((note: any) => note.note_id), buildNotes.slice(1).map(note => note.note_id));
+			assert.equal(body.steering.count, 42);
+			assert.equal(body.steering.omitted_count, 22);
 			const graphNodes = new Map(body.graph.nodes.map((node: any) => [node.id, node]));
 			assert.deepEqual((graphNodes.get("build") as any).steering, { pending_count: 21, consumed_count: 0 });
-			assert.deepEqual((graphNodes.get("review") as any).steering, { pending_count: 2, consumed_count: 0 });
+			assert.deepEqual((graphNodes.get("review") as any).steering, { pending_count: 21, consumed_count: 0 });
+
+			const outputResponse = await fetch(`${viewer.url}/api/factories/${fac.factory_id}/output?node=review`);
+			assert.equal(outputResponse.status, 200);
+			const outputBody = await outputResponse.json() as any;
+			assert.deepEqual(outputBody.steering.notes.map((note: any) => note.note_id), reviewNotes.slice(1).map(note => note.note_id));
+			assert.equal(outputBody.steering.count, 21);
+			assert.equal(outputBody.steering.omitted_count, 1);
 		},
 	);
 });

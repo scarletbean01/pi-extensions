@@ -243,7 +243,7 @@ function renderSteeringNotesSection(steering, nodeId) {
     section.append(absenceNode(steering));
     return section;
   }
-  const notes = Array.isArray(steering.notes) ? steering.notes.filter(note => note && typeof note === "object" && (!nodeId || note.node_id === nodeId)) : [];
+  const notes = Array.isArray(steering.notes) ? steering.notes.filter(note => note && typeof note === "object") : [];
   if (!notes.length) {
     section.append(el("p", nodeId ? "No steering notes recorded for this node." : "No steering notes recorded.", { class: "grey-text text-darken-3" }));
   } else {
