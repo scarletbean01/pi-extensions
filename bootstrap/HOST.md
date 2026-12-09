@@ -83,7 +83,7 @@ Choose the backend once, in this order:
    Validate the identity with that Host. If both contexts are present, hc wins
    as a Bootstrap selection rule. The hc caller identity is represented by
    `HC_TERMINAL_ID`. **Verified — source: `hc schema` (`terminal.run` caller
-   and `terminal.get`); Herdr context: current `bootstrap/lifecycle.ts`.**
+   and `terminal.get`); Herdr context: current `bootstrap/host.ts`.**
 3. With no Host context, select hc only when its binary is on `PATH` and
    `hc server status` answers. Otherwise fail clearly, naming both `hc`
    (herdr-core) and `herdr` as the available choices. **Verified — command

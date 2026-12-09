@@ -21,7 +21,7 @@ import { decideAdmission, effectiveDependencyPolicy, executionFromResult, type A
 import { awaitDirection, createRequest, directionProcess, findOpenRequest, inTransaction, openRequestDatabase, readDecisionDirection, recordDirectionDelivery, setReceiverWaiting, terminateNodeRequests, type DirectionReceiver } from "./factory-requests.ts";
 import { captureLaneSnapshot, evaluateDecisionApprovalRiskLane, laneBeforePath, prepareLaneSnapshot, writePreparedLaneSnapshot } from "./lanes.ts";
 import type { SnapshotFileCacheEntry, SnapshotOptions } from "./snapshot.ts";
-import { captureWriteScopeBefore, persistPreparedWriteScope, prepareWriteScopeCompletion, recordWriteScopeOnAttemptEnd, writeScopeModeOf, type PreparedWriteScopeCompletion } from "./write-scope.ts";
+import { captureWriteScopeBefore, persistPreparedWriteScope, prepareWriteScopeCompletion, recordWriteScopeOnAttemptEnd, settleWriteScopeOnAbnormalEnd, writeScopeModeOf, type PreparedWriteScopeCompletion } from "./write-scope.ts";
 import { requiredChecksOf, upstreamRequiredChecks, verifyEvidence } from "./evidence.ts";
 import { inspectFactoryReleaseState, isFactoryTaskId, resolveCheckoutIdentity } from "./factory-evidence.ts";
 import {
@@ -380,6 +380,19 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 		return { cancelled: false };
 	};
 
+	const settleWriteScopeAbnormal = (cfg: WorkerConfig | undefined, reason: string) => {
+		if (!cfg) return;
+		settleWriteScopeOnAbnormalEnd({
+			sessionDir: cfg.session_dir,
+			key: activeKey(cfg),
+			instanceId: cfg.instance_id,
+			attemptId: cfg.attempt_id ?? cfg.instance_id,
+			mode: writeScopeModeOf(cfg),
+			allowedPaths: cfg.write_scope_paths ?? cfg.write_paths ?? [],
+			reason,
+		});
+	};
+
 	const failClosedCancelError = (message: string, ctx: { abort?: () => void; shutdown: () => void }, cfg = config) => {
 		holdForAttention = true;
 		recordFailure(message, cfg);
@@ -418,6 +431,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 			} catch { /* project storage unavailable */ }
 		}
 		settleReviewDisposition(cfg, dispFile);
+		settleWriteScopeAbnormal(cfg, reason);
 		if (ownershipAdmitted) persistOwnership("released");
 		closeOpenRequests(cfg, "cancelled");
 		completed = true;
@@ -458,6 +472,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 			try { rmSync(unseenSteerPath(cfg), { force: true }); } catch { /* ignore */ }
 		}
 		closeOpenRequests(cfg, "failed");
+		settleWriteScopeAbnormal(cfg, message);
 		try { atomicJson(errorFile(cfg), { error: message }); } catch { /* cleanup may have removed session files */ }
 		if (initialized && failurePolicyOf(cfg) === "fail_fast") {
 			try {
@@ -579,6 +594,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 			else atomicJson(destPath, record);
 		} catch { /* project storage unavailable */ }
 		settleReviewDisposition(cfg, destPath, options);
+		settleWriteScopeAbnormal(cfg, reason);
 		if (state !== "needs_attention" && (ownershipAdmitted || (cfg.predecessor && existsSync(ownershipPath(cfg.session_dir, cfg.instance_id))))) {
 			try { persistOwnership("released"); } catch { /* retain unusable ownership record */ }
 		}
@@ -2217,14 +2233,16 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 		const attemptKeyForScope = activeKey(config);
 		if (!completed && writeScopeBeforeKey !== attemptKeyForScope) {
 			writeScopeBeforeKey = attemptKeyForScope;
-			captureWriteScopeBefore({
-				sessionDir: config.session_dir,
-				projectCwd: config.project_cwd,
-				key: attemptKeyForScope,
-				instanceId: config.instance_id,
-				attemptId: config.attempt_id ?? config.instance_id,
-				snapshotOptions: { ...options.snapshotOptions, fileHashCache: writeScopeHashCache },
-			});
+			try {
+				captureWriteScopeBefore({
+					sessionDir: config.session_dir,
+					projectCwd: config.project_cwd,
+					key: attemptKeyForScope,
+					instanceId: config.instance_id,
+					attemptId: config.attempt_id ?? config.instance_id,
+					snapshotOptions: { ...options.snapshotOptions, fileHashCache: writeScopeHashCache },
+				});
+			} catch { /* warning-only observation best-effort */ }
 		}
 		const isFeedbackRevision = isLoopRevision && config.instance_id === loop.target;
 		const prevAttemptId = isLoopRevision ? attemptKey(config.review_plan, config.instance_id, activeAttempt - 1) : undefined;

@@ -19,7 +19,7 @@ import {
 import { requiredChecksOf } from "./evidence.ts";
 import { evaluateDecisionApprovalRiskLane, captureLaneSnapshot, laneBeforePath, prepareLaneSnapshot, writePreparedLaneSnapshot } from "./lanes.ts";
 import type { SnapshotOptions } from "./snapshot.ts";
-import { captureWriteScopeBefore, persistPreparedWriteScope, prepareWriteScopeCompletion, recordWriteScopeOnAttemptEnd, writeScopeModeOf, type PreparedWriteScopeCompletion } from "./write-scope.ts";
+import { captureWriteScopeBefore, persistPreparedWriteScope, prepareWriteScopeCompletion, recordWriteScopeOnAttemptEnd, settleWriteScopeOnAbnormalEnd, writeScopeModeOf, type PreparedWriteScopeCompletion } from "./write-scope.ts";
 import { createHost, type HostExecutor } from "./host.ts";
 import {
 	claimHandoff, claimJoinHandoff, evaluateHandoff, evaluateJoinHandoff, findPendingReleaseOffer, handoffClaimPath, handoffNotification,
@@ -648,8 +648,21 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 		return false;
 	};
 
+	const settleWriteScopeAbnormal = (cfg: WorkerConfig, reason: string) => {
+		settleWriteScopeOnAbnormalEnd({
+			sessionDir: cfg.session_dir,
+			key: activeKey(cfg),
+			instanceId: cfg.instance_id,
+			attemptId: cfg.attempt_id ?? cfg.instance_id,
+			mode: writeScopeModeOf(cfg),
+			allowedPaths: cfg.write_scope_paths ?? cfg.write_paths ?? [],
+			reason,
+		});
+	};
+
 	const recordFailure = (message: string, cfg = config) => {
 		holdForAttention = true;
+		settleWriteScopeAbnormal(cfg, message);
 		try { atomicJson(errorFile(cfg), { error: message }); } catch { /* ignore */ }
 		if (failurePolicyOf(cfg) === "fail_fast") {
 			try {
@@ -721,6 +734,7 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 			} catch { /* ignore */ }
 		}
 		settleReviewDisposition(cfg, dispFile, settleOptions);
+		settleWriteScopeAbnormal(cfg, reason);
 		if (cfg !== config) config = cfg;
 		completed = true;
 		if (state === "needs_attention") {
@@ -813,20 +827,6 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 		const args = validateCommandArgs(config.args, `args for ${config.node_id}`);
 		const wd = resolveCommandWorkingDirectory(config.project_cwd, config.working_directory ?? config.project_cwd, `working_directory for ${config.node_id}`);
 
-		let preparedWriteScope: PreparedWriteScopeCompletion | undefined;
-		try {
-			preparedWriteScope = prepareWriteScopeCompletion({
-				sessionDir: config.session_dir,
-				projectCwd: config.project_cwd,
-				key: activeKey(config),
-				instanceId: config.instance_id,
-				attemptId: config.attempt_id ?? config.instance_id,
-				mode: writeScopeModeOf(config),
-				allowedPaths: config.write_scope_paths ?? config.write_paths ?? [],
-				snapshotOptions: options.snapshotOptions,
-			});
-		} catch { /* warning-only observation best-effort */ }
-
 		const key = activeKey(config);
 		const pgFile = commandProcessGroupPath(config.session_dir, key);
 		if (pathEntryExists(pgFile)) {
@@ -881,14 +881,16 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 			}
 		}
 
-		captureWriteScopeBefore({
-			sessionDir: config.session_dir,
-			projectCwd: config.project_cwd,
-			key: activeKey(config),
-			instanceId: config.instance_id,
-			attemptId: config.attempt_id ?? config.instance_id,
-			snapshotOptions: options.snapshotOptions,
-		});
+		try {
+			captureWriteScopeBefore({
+				sessionDir: config.session_dir,
+				projectCwd: config.project_cwd,
+				key: activeKey(config),
+				instanceId: config.instance_id,
+				attemptId: config.attempt_id ?? config.instance_id,
+				snapshotOptions: options.snapshotOptions,
+			});
+		} catch { /* warning-only observation best-effort */ }
 
 		const startedIso = new Date().toISOString();
 		const startMs = Date.now();

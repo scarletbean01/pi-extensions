@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { createCommandDriver } from "./command-runner.ts";
@@ -8,8 +9,8 @@ import { parseManifest, parseWorkerConfig, resultPath } from "./session-store.ts
 import { model, runFixture, serviceFixture, workerFromConfig } from "./test-support/chain-fixture.ts";
 import {
 	captureWriteScopeBefore, DEFAULT_WRITE_SCOPE_MODE, evaluateWriteScopePaths, matchesWriteScopePattern,
-	normalizeWriteScopePaths, prepareWriteScopeCompletion, resolveWriteScopeMode, validateWriteScopeConfig,
-	writeScopeBeforePath, writeScopeModeOf, writeScopePath,
+	normalizeWriteScopePaths, persistPreparedWriteScope, prepareWriteScopeCompletion, resolveWriteScopeMode,
+	validateWriteScopeConfig, writeScopeBeforePath, writeScopeModeOf, writeScopePath,
 } from "./write-scope.ts";
 
 function writeProjectFile(root: string, relPath: string, content: string): void {
@@ -80,31 +81,60 @@ test("mode resolution follows explicit -> project -> global -> built-in and vali
 	assert.deepEqual(resolveWriteScopeMode({}), { mode: DEFAULT_WRITE_SCOPE_MODE, source: "built-in" });
 });
 
-test("Direct run binds warning_only at launch and does not reread project/global config on revision or recovery", async t => {
-	const f = serviceFixture(t, ["worker", "reviewer"], { independentStateRoots: true });
-	const projectCfgPath = join(f.cwd, ".pi", "bootstrap.json");
+test("Direct run binds mode at launch and does not reread project/global config on revision or recovery", async t => {
+	const f = await runFixture(t, {
+		topology: "chain", task: "bound mode chain", cleanup: "manual",
+		agents: [
+			{ node_id: "worker", persona: "worker", sub_task: "edit", step: 1, write_paths: ["src/**"] },
+			{ node_id: "reviewer", persona: "reviewer", sub_task: "review", step: 2, decision: { on_reject: "worker", approve: "approve", reject: "reject", max_revisions: 1 } },
+		],
+	});
+	// Re-launch in a fresh project configured with blocking, then flip to warning_only before driving attempt 2.
+	const f2 = serviceFixture(t, ["worker", "reviewer"], { independentStateRoots: true });
+	const projectCfgPath = join(f2.cwd, ".pi", "bootstrap.json");
 	mkdirSync(join(projectCfgPath, ".."), { recursive: true });
-	writeFileSync(projectCfgPath, JSON.stringify({ writeScope: { mode: "warning_only" } }));
+	writeFileSync(projectCfgPath, JSON.stringify({ writeScope: { mode: "blocking" } }));
 
-	const run = await f.service.generate({
-		topology: "chain", task: "bound mode chain", project_cwd: f.cwd, cleanup: "manual",
+	const run = await f2.service.generate({
+		topology: "chain", task: "bound mode revision", project_cwd: f2.cwd, cleanup: "manual",
 		agents: [
 			{ node_id: "worker", persona: "worker", sub_task: "edit", step: 1, write_paths: ["src/**"] },
 			{ node_id: "reviewer", persona: "reviewer", sub_task: "review", step: 2, decision: { on_reject: "worker", approve: "approve", reject: "reject", max_revisions: 1 } },
 		],
 	}, model);
 	assert.equal(run.status, "applied", run.error);
-	assert.equal(writeScopeModeOf(run), "warning_only");
+	assert.equal(writeScopeModeOf(run), "blocking");
 
-	// Flip project config to blocking after launch.
-	writeFileSync(projectCfgPath, JSON.stringify({ writeScope: { mode: "blocking" } }));
+	// Flip project config to warning_only after launch.
+	writeFileSync(projectCfgPath, JSON.stringify({ writeScope: { mode: "warning_only" } }));
 
-	// Status, recovery, and subsequent attempt still observe the bound warning_only mode.
-	const status = await f.service.status(run.task_id, { cwd: f.cwd });
-	assert.equal(writeScopeModeOf(status.manifest), "warning_only");
-	const recovered = await f.service.recover(run.task_id, { action: "inspect", cwd: f.cwd });
+	// Drive attempt 1 -> reject -> attempt 2 -> approve through real workers.
+	const w = await workerFromConfig(t, cfgPath(run, run.pane_manifest[0].instance_id));
+	const r = await workerFromConfig(t, cfgPath(run, run.pane_manifest[1].instance_id));
+	await w.start();
+	await r.start();
+	await w.beforeStart();
+	writeProjectFile(f2.cwd, "src/a.ts", "v1\n");
+	await w.complete({ summary: "attempt 1", detail: "v1", status: "success" });
+
+	const sentToR = w.sent.findLast(c => c.name === "coms_send");
+	await r.beforeStart({ systemPrompt: "BASE", messageType: "custom", message: { customType: "coms-inbound", details: { sender_session: `session-${w.config.instance_id}` }, content: sentToR?.params.prompt } });
+	await r.complete({ summary: "reject 1", detail: "revise", status: "success", outputs: { verdict: "reject" } });
+
+	const sentToW = r.sent.findLast(c => c.name === "coms_send");
+	await w.hooks.get("agent_settled")?.({ aborted: false }, w.context);
+	await w.beforeStart({ systemPrompt: "BASE", messageType: "custom", message: { customType: "coms-inbound", details: { sender_session: `session-${r.config.instance_id}` }, content: sentToW?.params.prompt } });
+	writeProjectFile(f2.cwd, "src/a.ts", "v2\n");
+	await w.complete({ summary: "attempt 2", detail: "v2", status: "success" });
+
+	const attempt2Key = `${run.pane_manifest[0].instance_id}.2`;
+	const attempt2Record = JSON.parse(readFileSync(writeScopePath(run.session_dir, attempt2Key), "utf8"));
+	assert.equal(attempt2Record.assessment.mode, "blocking");
+	assert.equal(writeScopeModeOf(parseWorkerConfig(JSON.parse(readFileSync(cfgPath(run, run.pane_manifest[0].instance_id), "utf8")))), "blocking");
+	const recovered = await f2.service.recover(run.task_id, { action: "inspect", cwd: f2.cwd });
 	assert.equal(recovered.task_id, run.task_id);
-	assert.equal(writeScopeModeOf(parseWorkerConfig(JSON.parse(readFileSync(cfgPath(run, run.pane_manifest[0].instance_id), "utf8")))), "warning_only");
+	assert.equal(writeScopeModeOf((await f2.service.status(run.task_id, { cwd: f2.cwd })).manifest), "blocking");
+	assert.ok(f.run.task_id);
 });
 
 test("Agent node: legitimate in-scope change is clean; out-of-scope change is flagged warning-only without failing attempt", async t => {
@@ -386,8 +416,8 @@ test("incomplete evidence and concurrent overlapping attempts report unknown sco
 	}
 
 	// 3. Direct unit check: missing before record or corrupt after record yields unknown.
-	const missingSession = join(f.cwd, ".tmp-missing-before");
-	mkdirSync(missingSession, { recursive: true });
+	const missingSession = mkdtempSync(join(tmpdir(), "write-scope-missing-"));
+	t.after(() => rmSync(missingSession, { recursive: true, force: true }));
 	const preparedMissing = prepareWriteScopeCompletion({
 		sessionDir: missingSession, projectCwd: f.cwd, key: "a1-node", instanceId: "a1-node", attemptId: "a1-node.1",
 		mode: "warning_only", allowedPaths: ["src/**"],
@@ -406,8 +436,8 @@ test("incomplete evidence and concurrent overlapping attempts report unknown sco
 	assert.ok(statusCorrupt.worker_errors.some(err => err.includes("write-scope")));
 
 	// 4. captureWriteScopeBefore is idempotent for the same attempt key.
-	const bDir = join(f.cwd, ".tmp-before-idem");
-	mkdirSync(bDir, { recursive: true });
+	const bDir = mkdtempSync(join(tmpdir(), "write-scope-idem-"));
+	t.after(() => rmSync(bDir, { recursive: true, force: true }));
 	assert.equal(captureWriteScopeBefore({ sessionDir: bDir, projectCwd: f.cwd, key: "k1", instanceId: "a1-n", attemptId: "a1-n.1" }).captured, true);
 	assert.equal(captureWriteScopeBefore({ sessionDir: bDir, projectCwd: f.cwd, key: "k1", instanceId: "a1-n", attemptId: "a1-n.1" }).alreadyExists, true);
 	assert.ok(existsSync(resultPath(runIncomplete.session_dir, key)));
@@ -449,4 +479,138 @@ test("review loop captures independent per-attempt before/after snapshots across
 	assert.deepEqual(workerReport.review_history?.attempts[0].write_scope?.violations, ["outside.txt"]);
 	assert.equal(workerReport.review_history?.attempts[1].write_scope?.status, "clean");
 	assert.deepEqual(workerReport.review_history?.attempts[1].write_scope?.changed_paths, ["src/file.ts"]);
+});
+
+test("sibling starting, writing, and finishing during before-snapshot walk is flagged concurrent (unknown, not attributable violation)", async t => {
+	const f = serviceFixture(t, ["worker"], { independentStateRoots: true });
+	writeProjectFile(f.cwd, "src/a.txt", "a0\n");
+	writeProjectFile(f.cwd, "b.txt", "b0\n");
+
+	const sessionDir = mkdtempSync(join(tmpdir(), "write-scope-race-"));
+	t.after(() => rmSync(sessionDir, { recursive: true, force: true }));
+
+	let siblingRan = false;
+	const aCapture = captureWriteScopeBefore({
+		sessionDir,
+		projectCwd: f.cwd,
+		key: "a1-nodeA",
+		instanceId: "a1-nodeA",
+		attemptId: "a1-nodeA.1",
+		snapshotOptions: {
+			onBeforeRead(relPosix) {
+				if (siblingRan || relPosix !== "src/a.txt") return;
+				siblingRan = true;
+				// Sibling B starts, writes b.txt, and finishes while A's before-snapshot is still walking.
+				captureWriteScopeBefore({
+					sessionDir,
+					projectCwd: f.cwd,
+					key: "a2-nodeB",
+					instanceId: "a2-nodeB",
+					attemptId: "a2-nodeB.1",
+				});
+				writeProjectFile(f.cwd, "b.txt", "b1-from-sibling\n");
+				const bDone = prepareWriteScopeCompletion({
+					sessionDir,
+					projectCwd: f.cwd,
+					key: "a2-nodeB",
+					instanceId: "a2-nodeB",
+					attemptId: "a2-nodeB.1",
+					mode: "warning_only",
+					allowedPaths: ["b.txt"],
+				});
+				persistPreparedWriteScope(bDone);
+			},
+		},
+	});
+	assert.equal(aCapture.captured, true);
+	assert.equal(siblingRan, true);
+
+	const aDone = prepareWriteScopeCompletion({
+		sessionDir,
+		projectCwd: f.cwd,
+		key: "a1-nodeA",
+		instanceId: "a1-nodeA",
+		attemptId: "a1-nodeA.1",
+		mode: "warning_only",
+		allowedPaths: ["src/**"],
+	});
+	persistPreparedWriteScope(aDone);
+
+	assert.equal(aDone.record.assessment.status, "unknown");
+	assert.equal(aDone.record.assessment.attributable, false);
+	assert.deepEqual(aDone.record.assessment.violations, []);
+	assert.ok(aDone.record.assessment.concurrent_writers?.includes("a2-nodeB"));
+
+	const bAfter = JSON.parse(readFileSync(writeScopePath(sessionDir, "a2-nodeB"), "utf8"));
+	assert.equal(bAfter.assessment.status, "unknown");
+	assert.equal(bAfter.assessment.attributable, false);
+	assert.ok(bAfter.assessment.concurrent_writers?.includes("a1-nodeA"));
+});
+
+test("abnormal-end attempts (cancelled) settle write-scope as unknown without poisoning later attempts", async t => {
+	const f = serviceFixture(t, ["worker"], { independentStateRoots: true });
+	writeProjectFile(f.cwd, "src/ok.ts", "v0\n");
+
+	const run = await f.service.generate({
+		topology: "team", task: "abnormal end settlement", project_cwd: f.cwd, cleanup: "manual",
+		agents: [
+			{ node_id: "cancelled_node", persona: "worker", sub_task: "will be cancelled", write_paths: ["src/**"] },
+			{ node_id: "later_node", persona: "worker", sub_task: "runs after cancel", write_paths: ["src/**"] },
+		],
+	}, model);
+	assert.equal(run.status, "applied", run.error);
+
+	// Attempt 1 captures before, then is cancelled via service.cancel() before completion.
+	const w1 = await workerFromConfig(t, cfgPath(run, run.pane_manifest[0].instance_id));
+	await w1.start();
+	await w1.beforeStart();
+	assert.ok(existsSync(writeScopeBeforePath(run.session_dir, run.pane_manifest[0].instance_id)));
+	await f.service.cancel(run.task_id, { agents: ["cancelled_node"], reason: "aborted", cwd: f.cwd });
+	await w1.beforeStart();
+
+	// Cancelled node's write-scope record must be settled as unknown.
+	const cancelledScope = JSON.parse(readFileSync(writeScopePath(run.session_dir, run.pane_manifest[0].instance_id), "utf8"));
+	assert.equal(cancelledScope.assessment.status, "unknown");
+	assert.equal(cancelledScope.assessment.attributable, false);
+
+	// Attempt 2 starts after Attempt 1 settled and completes cleanly without being poisoned by Attempt 1.
+	const w2 = await workerFromConfig(t, cfgPath(run, run.pane_manifest[1].instance_id));
+	await w2.start();
+	await w2.beforeStart();
+	writeProjectFile(f.cwd, "src/ok.ts", "v1\n");
+	await w2.complete({ summary: "later succeeded", detail: "ok", status: "success" });
+
+	const status = await f.service.status(run.task_id, { cwd: f.cwd });
+	const byId = new Map(status.agents.map(a => [a.node_id, a]));
+	assert.equal(byId.get("cancelled_node")?.write_scope?.status, "unknown");
+	assert.equal(byId.get("later_node")?.write_scope?.status, "clean");
+	assert.equal(byId.get("later_node")?.write_scope?.attributable, true);
+});
+
+test("captureWriteScopeBefore errors degrade safely without throwing or changing attempt outcomes", async t => {
+	const f = serviceFixture(t, ["worker"], { independentStateRoots: true });
+	const notADir = join(f.cwd, "not-a-dir");
+	writeFileSync(notADir, "file");
+
+	const res = captureWriteScopeBefore({
+		sessionDir: notADir,
+		projectCwd: f.cwd,
+		key: "a1-err",
+		instanceId: "a1-err",
+		attemptId: "a1-err.1",
+	});
+	assert.equal(res.captured, false);
+	assert.ok(res.error);
+
+	const completion = prepareWriteScopeCompletion({
+		sessionDir: notADir,
+		projectCwd: f.cwd,
+		key: "a1-err",
+		instanceId: "a1-err",
+		attemptId: "a1-err.1",
+		mode: "warning_only",
+		allowedPaths: ["src/**"],
+	});
+	assert.equal(completion.record.assessment.status, "unknown");
+	assert.equal(completion.record.assessment.attributable, false);
 });

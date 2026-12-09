@@ -1,4 +1,4 @@
-import { readdirSync, realpathSync } from "node:fs";
+import { readdirSync, realpathSync, rmSync } from "node:fs";
 import path from "node:path";
 import { globToRegExp } from "./ownership.ts";
 import { atomicJson, pathEntryExists, publishExclusive, readRegularJsonNoSymlink } from "./session-store.ts";
@@ -63,10 +63,17 @@ export interface PreparedWriteScopeCompletion {
 }
 
 const BEFORE_SUFFIX = ".write-scope-before.json";
+const OBSERVING_SUFFIX = ".write-scope-observing.json";
 const AFTER_SUFFIX = ".write-scope.json";
+const RESULT_SUFFIX = ".result.json";
+const DISPOSITION_SUFFIX = ".disposition.json";
 
 export function writeScopeBeforePath(sessionDir: string, key: string): string {
 	return path.join(sessionDir, `${key}${BEFORE_SUFFIX}`);
+}
+
+export function writeScopeObservingPath(sessionDir: string, key: string): string {
+	return path.join(sessionDir, `${key}${OBSERVING_SUFFIX}`);
 }
 
 export function writeScopePath(sessionDir: string, key: string): string {
@@ -222,18 +229,27 @@ function scanSessionWriteScopeKeys(
 	} catch {
 		return { concurrentAtStart: [], completedAtStart: [], allBeforeKeys: [] };
 	}
-	const beforeKeys: string[] = [];
+	const beforeSet = new Set<string>();
 	const afterKeys = new Set<string>();
 	for (const name of entries) {
 		if (name.endsWith(BEFORE_SUFFIX)) {
 			const key = name.slice(0, -BEFORE_SUFFIX.length);
-			if (key && key !== selfKey) beforeKeys.push(key);
+			if (key && key !== selfKey) beforeSet.add(key);
+		} else if (name.endsWith(OBSERVING_SUFFIX)) {
+			const key = name.slice(0, -OBSERVING_SUFFIX.length);
+			if (key && key !== selfKey) beforeSet.add(key);
 		} else if (name.endsWith(AFTER_SUFFIX)) {
 			const key = name.slice(0, -AFTER_SUFFIX.length);
 			if (key && key !== selfKey) afterKeys.add(key);
+		} else if (name.endsWith(RESULT_SUFFIX)) {
+			const key = name.slice(0, -RESULT_SUFFIX.length);
+			if (key && key !== selfKey) afterKeys.add(key);
+		} else if (name.endsWith(DISPOSITION_SUFFIX)) {
+			const key = name.slice(0, -DISPOSITION_SUFFIX.length);
+			if (key && key !== selfKey) afterKeys.add(key);
 		}
 	}
-	beforeKeys.sort();
+	const beforeKeys = [...beforeSet].sort();
 	const concurrentAtStart: string[] = [];
 	const completedAtStart: string[] = [];
 	for (const key of beforeKeys) {
@@ -253,12 +269,20 @@ export function captureWriteScopeBefore(options: {
 	nowIso?: () => string;
 }): { captured: boolean; alreadyExists?: boolean; error?: string } {
 	const filePath = writeScopeBeforePath(options.sessionDir, options.key);
-	if (pathEntryExists(filePath)) {
-		return { captured: false, alreadyExists: true };
-	}
+	const observingPath = writeScopeObservingPath(options.sessionDir, options.key);
+	let publishedObserving = false;
 	try {
-		const snapshot = captureSnapshot(options.projectCwd, undefined, options.snapshotOptions);
+		if (pathEntryExists(filePath)) {
+			return { captured: false, alreadyExists: true };
+		}
+		// Scan and publish an observing marker BEFORE captureSnapshot so any sibling attempt
+		// that starts, writes, and finishes during the snapshot walk is detected as overlapping.
 		const scan = scanSessionWriteScopeKeys(options.sessionDir, options.key);
+		publishedObserving = publishExclusive(
+			observingPath,
+			`${JSON.stringify({ version: 1, key: options.key, instance_id: options.instanceId, attempt_id: options.attemptId })}\n`,
+		);
+		const snapshot = captureSnapshot(options.projectCwd, undefined, options.snapshotOptions);
 		const record: WriteScopeBeforeRecord = {
 			version: 1,
 			instance_id: options.instanceId,
@@ -273,6 +297,10 @@ export function captureWriteScopeBefore(options: {
 		return published ? { captured: true } : { captured: false, alreadyExists: true };
 	} catch (error) {
 		return { captured: false, error: error instanceof Error ? error.message : String(error) };
+	} finally {
+		if (publishedObserving) {
+			try { rmSync(observingPath, { force: true }); } catch { /* best effort */ }
+		}
 	}
 }
 
@@ -281,8 +309,8 @@ export function readWriteScopeBeforeSafe(
 	key: string,
 ): { exists: boolean; record?: WriteScopeBeforeRecord; error?: string } {
 	const filePath = writeScopeBeforePath(sessionDir, key);
-	if (!pathEntryExists(filePath)) return { exists: false };
 	try {
+		if (!pathEntryExists(filePath)) return { exists: false };
 		const raw = readRegularJsonNoSymlink<unknown>(filePath, "write-scope-before");
 		if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
 			return { exists: true, error: `${filePath} must be a JSON object` };
@@ -302,8 +330,8 @@ export function readWriteScopeRecordSafe(
 	key: string,
 ): { exists: boolean; record?: WriteScopeRecord; error?: string } {
 	const filePath = writeScopePath(sessionDir, key);
-	if (!pathEntryExists(filePath)) return { exists: false };
 	try {
+		if (!pathEntryExists(filePath)) return { exists: false };
 		const raw = readRegularJsonNoSymlink<unknown>(filePath, "write-scope");
 		if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
 			return { exists: true, error: `${filePath} must be a JSON object` };
@@ -545,10 +573,55 @@ export function recordWriteScopeOnAttemptEnd(options: {
 	allowedPaths: readonly string[];
 	snapshotOptions?: SnapshotOptions;
 }): void {
-	const outPath = writeScopePath(options.sessionDir, options.key);
-	if (pathEntryExists(outPath)) return;
-	const prepared = prepareWriteScopeCompletion(options);
-	persistPreparedWriteScope(prepared);
+	try {
+		const outPath = writeScopePath(options.sessionDir, options.key);
+		if (pathEntryExists(outPath)) return;
+		const prepared = prepareWriteScopeCompletion(options);
+		persistPreparedWriteScope(prepared);
+	} catch { /* warning-only observation best-effort */ }
+}
+
+/**
+ * Settles an attempt's write-scope record as `unknown` when the attempt ends abnormally
+ * (cancel, failure, timeout, or lost claim) so its before-snapshot does not linger as an active writer.
+ */
+export function settleWriteScopeOnAbnormalEnd(options: {
+	sessionDir: string;
+	key: string;
+	instanceId: string;
+	attemptId: string;
+	mode: WriteScopeMode;
+	allowedPaths: readonly string[];
+	reason: string;
+}): void {
+	try {
+		try { rmSync(writeScopeObservingPath(options.sessionDir, options.key), { force: true }); } catch { /* best effort */ }
+		const outPath = writeScopePath(options.sessionDir, options.key);
+		if (pathEntryExists(outPath)) return;
+		const beforeExists = pathEntryExists(writeScopeBeforePath(options.sessionDir, options.key));
+		if (!beforeExists) return;
+		const record: WriteScopeRecord = {
+			version: 1,
+			instance_id: options.instanceId,
+			attempt_id: options.attemptId,
+			key: options.key,
+			captured_at: new Date().toISOString(),
+			before_complete: false,
+			after_complete: false,
+			after_reason: options.reason,
+			assessment: {
+				version: 1,
+				mode: options.mode,
+				status: "unknown",
+				allowed_paths: [...options.allowedPaths],
+				changed_paths: [],
+				violations: [],
+				attributable: false,
+				reason: options.reason,
+			},
+		};
+		atomicJson(outPath, record);
+	} catch { /* warning-only observation best-effort */ }
 }
 
 export function applyIntraRunConcurrencyAttribution(
