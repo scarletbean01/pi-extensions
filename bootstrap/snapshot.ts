@@ -13,13 +13,13 @@ export const MAX_SNAPSHOT_HASH_CACHE_ENTRIES = 10_000;
 const READ_CHUNK_BYTES = 256 * 1024;
 const SUPPORTS_EXECUTABLE_MODE = process.platform !== "win32";
 
-export type SnapshotEntryKind = "file" | "symlink";
+export type SnapshotEntryKind = "file" | "symlink" | "other";
 
 export interface SnapshotFileEntry {
 	kind: SnapshotEntryKind;
-	sha256: string;
-	size: number;
-	/** POSIX executable bit state where supported; omitted for symlinks and platforms without POSIX mode bits. */
+	sha256?: string;
+	size?: number;
+	/** POSIX executable bit state where supported; omitted for symlinks, non-regular entries, and platforms without POSIX mode bits. */
 	executable?: boolean;
 	/** Exact symlink target string when `kind === "symlink"`. */
 	target?: string;
@@ -202,7 +202,7 @@ export function captureSnapshot(
 	}
 
 	const memoKey = options?.snapshotCache
-		? `${root}\0${scope === undefined ? "*" : JSON.stringify(scope)}`
+		? `${root}\0${maxFiles}\0${maxBytes}\0${maxTimeMs}\0${scope === undefined ? "*" : JSON.stringify(scope)}`
 		: undefined;
 	if (memoKey) {
 		const cachedSnapshot = options!.snapshotCache!.get(memoKey);
@@ -268,7 +268,24 @@ export function captureSnapshot(
 		const budgetErr = timeExceeded();
 		if (budgetErr) return budgetErr;
 
-		const verifyDirectory = (phase: string): string | undefined => {
+		const isRelevantName = (name: string): boolean => {
+			const relPosix = relDir ? posix.join(relDir, name) : name;
+			if (isExcludedEntry(relPosix, name)) return false;
+			if (!matchers) return true;
+			return matchesScope(relPosix, matchers) || shouldDescendDir(relPosix, matchers);
+		};
+
+		const relevantNamesEqual = (a: string[], b: string[]): boolean => {
+			const fa = a.filter(isRelevantName);
+			const fb = b.filter(isRelevantName);
+			if (fa.length !== fb.length) return false;
+			for (let i = 0; i < fa.length; i++) {
+				if (fa[i] !== fb[i]) return false;
+			}
+			return true;
+		};
+
+		const verifyDirectory = (phase: string, baselineEntries: string[]): string | undefined => {
 			let curStat: Stats;
 			try {
 				curStat = lstatSync(dir);
@@ -285,9 +302,6 @@ export function captureSnapshot(
 			) {
 				return `Concurrent mutation detected on directory ${relDir || "."} (${phase})`;
 			}
-			if (curStat.mtimeMs !== expectedDirStat.mtimeMs || curStat.ctimeMs !== expectedDirStat.ctimeMs) {
-				return `Concurrent mutation detected in directory ${relDir || "."} (${phase})`;
-			}
 			let realDir: string;
 			try {
 				realDir = realpathSync(dir);
@@ -296,6 +310,17 @@ export function captureSnapshot(
 			}
 			if (realDir !== dir || (realDir !== root && !realDir.startsWith(rootPrefix))) {
 				return `Concurrent mutation detected: directory ${relDir || "."} escaped project root (${phase})`;
+			}
+			if (curStat.mtimeMs !== expectedDirStat.mtimeMs || curStat.ctimeMs !== expectedDirStat.ctimeMs) {
+				let currentEntries: string[];
+				try {
+					currentEntries = readdirSync(dir).sort();
+				} catch (error) {
+					return `Failed to re-read directory ${relDir || "."} (${phase}): ${errorMessage(error)}`;
+				}
+				if (!relevantNamesEqual(baselineEntries, currentEntries)) {
+					return `Concurrent mutation detected in directory ${relDir || "."} (${phase})`;
+				}
 			}
 			return undefined;
 		};
@@ -307,7 +332,7 @@ export function captureSnapshot(
 			return `Failed to read directory ${relDir || "."}: ${errorMessage(error)}`;
 		}
 
-		const postReaddirErr = verifyDirectory("after readdir");
+		const postReaddirErr = verifyDirectory("after readdir", entries);
 		if (postReaddirErr) return postReaddirErr;
 
 		for (const name of entries) {
@@ -374,7 +399,8 @@ export function captureSnapshot(
 			}
 
 			if (!stat.isFile()) {
-				return `Unsupported non-regular file kind at ${relPosix}`;
+				files[relPosix] = { kind: "other" };
+				continue;
 			}
 
 			if (stat.size > maxBytes || totalBytes + stat.size > maxBytes) {
@@ -497,7 +523,7 @@ export function captureSnapshot(
 			}
 		}
 
-		return verifyDirectory("after walk");
+		return verifyDirectory("after walk", entries);
 	};
 
 	let rootStat: Stats | undefined;

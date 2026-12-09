@@ -102,6 +102,7 @@ export function snapshotScope(
 	});
 	const legacyFiles: Record<string, LegacySnapshotFileEntry> = {};
 	for (const [relPosix, entry] of Object.entries(snap.files)) {
+		if (entry.kind === "other") continue;
 		if (entry.kind === "symlink") {
 			const target = entry.target ?? "";
 			legacyFiles[relPosix] = {
@@ -110,8 +111,8 @@ export function snapshotScope(
 			};
 		} else {
 			legacyFiles[relPosix] = {
-				sha256: entry.sha256,
-				size: entry.size,
+				sha256: entry.sha256!,
+				size: entry.size!,
 			};
 		}
 	}
@@ -260,12 +261,24 @@ function validateSnapshotObject(raw: unknown, recordVersion: 2 | 3, label: strin
 		throw new Error(`malformed verification record (${label}.files must be an object)`);
 	}
 	for (const [key, entry] of Object.entries(raw.files)) {
-		if (!key || !isRecord(entry) || typeof entry.sha256 !== "string" || typeof entry.size !== "number") {
+		if (!key || !isRecord(entry)) {
 			throw new Error(`malformed verification record (${label} has invalid file entry ${JSON.stringify(key)})`);
 		}
 		if (recordVersion === VERIFICATION_RECORD_VERSION) {
-			if (entry.kind !== "file" && entry.kind !== "symlink") {
+			if (entry.kind !== "file" && entry.kind !== "symlink" && entry.kind !== "other") {
 				throw new Error(`malformed verification record (${label} entry ${JSON.stringify(key)} missing valid kind)`);
+			}
+			if (entry.kind === "other") {
+				if ((entry.sha256 !== undefined && typeof entry.sha256 !== "string") || (entry.size !== undefined && typeof entry.size !== "number")) {
+					throw new Error(`malformed verification record (${label} entry ${JSON.stringify(key)} has invalid metadata)`);
+				}
+				if (entry.executable !== undefined || entry.target !== undefined) {
+					throw new Error(`malformed verification record (${label} entry ${JSON.stringify(key)} has unexpected fields for kind "other")`);
+				}
+				continue;
+			}
+			if (typeof entry.sha256 !== "string" || typeof entry.size !== "number") {
+				throw new Error(`malformed verification record (${label} has invalid file entry ${JSON.stringify(key)})`);
 			}
 			if (entry.kind === "symlink" && typeof entry.target !== "string") {
 				throw new Error(`malformed verification record (${label} symlink ${JSON.stringify(key)} missing target)`);
@@ -273,6 +286,8 @@ function validateSnapshotObject(raw: unknown, recordVersion: 2 | 3, label: strin
 			if (entry.executable !== undefined && typeof entry.executable !== "boolean") {
 				throw new Error(`malformed verification record (${label} entry ${JSON.stringify(key)} has invalid executable flag)`);
 			}
+		} else if (typeof entry.sha256 !== "string" || typeof entry.size !== "number") {
+			throw new Error(`malformed verification record (${label} has invalid file entry ${JSON.stringify(key)})`);
 		}
 	}
 }

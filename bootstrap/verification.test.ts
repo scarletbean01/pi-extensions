@@ -717,43 +717,140 @@ test("FIFO swapped in mid-capture does not hang and yields incomplete snapshot",
 	assert.equal(verifyEvidence(session, identity.instance_id, project, ["fifo-swap"], identity.run_id)[0].status, "unverified");
 });
 
-test("non-regular file kinds (FIFO, Unix socket) yield incomplete snapshot unless outside declared scope", { timeout: 5_000 }, async t => {
+test("non-regular file kinds (socket, FIFO) record kind 'other' in v3 without opening and skip cleanly in lane-v1 snapshotScope", { timeout: 5_000 }, async t => {
 	if (process.platform === "win32") return;
 	const { root, session } = makeSession(t);
 	const project = join(root, "proj");
 	mkdirSync(join(project, "src"), { recursive: true });
-	mkdirSync(join(project, "run"), { recursive: true });
+	mkdirSync(join(project, "dist"), { recursive: true });
 	writeFileSync(join(project, "src", "app.ts"), "export const ok = 1;\n");
 
-	const fifoPath = join(project, "run", "pipe");
-	execFileSync("mkfifo", [fifoPath]);
-
-	const snapFifo = captureSnapshot(project);
-	assert.equal(snapFifo.complete, false);
-	assert.equal(snapFifo.scope_kind, "unknown");
-	assert.match(snapFifo.reason ?? "", /non-regular/i);
-
-	const checkFifo = runCheck(session, project, "fifo-check");
-	assert.equal(checkFifo.applicability, "unknown");
-	assert.equal(verifyEvidence(session, identity.instance_id, project, ["fifo-check"], identity.run_id)[0].status, "unverified");
-
-	// Declared scope outside run/ stays complete and passing
-	const scoped = runCheck(session, project, "scoped-src", { scope: ["src/**"] });
-	assert.equal(scoped.applicability, "current");
-	assert.equal(verifyEvidence(session, identity.instance_id, project, ["scoped-src"], identity.run_id)[0].status, "passing");
-
-	// Unix socket in scope also yields incomplete snapshot
-	unlinkSync(fifoPath);
-	const sockPath = join(project, "run", "dev.sock");
+	// 1. Socket at dist/dev.sock stays complete in both captureSnapshot and snapshotScope
+	const sockPath = join(project, "dist", "dev.sock");
 	const srv = createServer();
 	await new Promise<void>(resolveListen => srv.listen(sockPath, resolveListen));
 	try {
 		const snapSock = captureSnapshot(project);
-		assert.equal(snapSock.complete, false);
-		assert.match(snapSock.reason ?? "", /non-regular/i);
+		assert.equal(snapSock.complete, true);
+		assert.deepEqual(snapSock.files["dist/dev.sock"], { kind: "other" });
+
+		const laneSock = snapshotScope(project);
+		assert.equal(laneSock.complete, true);
+		assert.equal("dist/dev.sock" in laneSock.files, false, "lane-v1 snapshotScope must continue skipping non-regular entries");
+
+		// Verification v3 check passes with socket present, then detects removal and kind change
+		const checkSock = runCheck(session, project, "sock-check");
+		assert.equal(checkSock.applicability, "current");
+		assert.equal(verifyEvidence(session, identity.instance_id, project, ["sock-check"], identity.run_id)[0].status, "passing");
+
+		// Removing socket is detected as stale
+		unlinkSync(sockPath);
+		assert.equal(verifyEvidence(session, identity.instance_id, project, ["sock-check"], identity.run_id)[0].status, "stale");
 	} finally {
 		await new Promise<void>(resolveClose => srv.close(() => resolveClose()));
 	}
+
+	// 2. FIFO presence, appearance, and kind replacement (FIFO -> regular file) are tracked without opening/hanging
+	const fifoPath = join(project, "dist", "pipe");
+	const beforeFifoCheck = runCheck(session, project, "fifo-appear");
+	assert.equal(verifyEvidence(session, identity.instance_id, project, ["fifo-appear"], identity.run_id)[0].status, "passing");
+
+	execFileSync("mkfifo", [fifoPath]);
+	assert.equal(verifyEvidence(session, identity.instance_id, project, ["fifo-appear"], identity.run_id)[0].status, "stale");
+
+	const withFifoCheck = runCheck(session, project, "fifo-kind");
+	assert.deepEqual(withFifoCheck.record.after_snapshot.files["dist/pipe"], { kind: "other" });
+	assert.equal(verifyEvidence(session, identity.instance_id, project, ["fifo-kind"], identity.run_id)[0].status, "passing");
+
+	// Replacing FIFO with a regular file changes kind ("other" -> "file") -> stale
+	unlinkSync(fifoPath);
+	writeFileSync(fifoPath, "regular-now");
+	assert.equal(verifyEvidence(session, identity.instance_id, project, ["fifo-kind"], identity.run_id)[0].status, "stale");
+	assert.equal(beforeFifoCheck.record.version, VERIFICATION_RECORD_VERSION);
+});
+
+test("directory mtime/ctime change ignores unrelated or excluded entries and marks relevant creates incomplete", t => {
+	const { root } = makeSession(t);
+
+	// 1. Scoped check ["src/**"] with unrelated top-level file created mid-capture stays complete
+	const p1 = join(root, "p-unrelated");
+	mkdirSync(join(p1, "src"), { recursive: true });
+	writeFileSync(join(p1, "src", "a.ts"), "export const a = 1;\n");
+	let createdUnrelated = false;
+	const sUnrelated = captureSnapshot(p1, ["src/**"], {
+		onBeforeRead(rel) {
+			if (!createdUnrelated && rel === "src/a.ts") {
+				createdUnrelated = true;
+				writeFileSync(join(p1, "unrelated.log"), "noise\n");
+			}
+		},
+	});
+	assert.equal(sUnrelated.complete, true, sUnrelated.reason);
+	assert.deepEqual(Object.keys(sUnrelated.files), ["src/a.ts"]);
+
+	// 2. Scoped check ["src/**"] and conservative check with excluded root node_modules created mid-capture stay complete
+	const p2 = join(root, "p-nm");
+	mkdirSync(join(p2, "src"), { recursive: true });
+	writeFileSync(join(p2, "src", "a.ts"), "export const a = 1;\n");
+	let createdNm = false;
+	const sNm = captureSnapshot(p2, ["src/**"], {
+		onBeforeRead(rel) {
+			if (!createdNm && rel === "src/a.ts") {
+				createdNm = true;
+				mkdirSync(join(p2, "node_modules"), { recursive: true });
+			}
+		},
+	});
+	assert.equal(sNm.complete, true, sNm.reason);
+
+	const p3 = join(root, "p-nm-full");
+	mkdirSync(join(p3, "src"), { recursive: true });
+	writeFileSync(join(p3, "src", "a.ts"), "export const a = 1;\n");
+	let createdNmFull = false;
+	const sNmFull = captureSnapshot(p3, undefined, {
+		onBeforeRead(rel) {
+			if (!createdNmFull && rel === "src/a.ts") {
+				createdNmFull = true;
+				mkdirSync(join(p3, "node_modules"), { recursive: true });
+			}
+		},
+	});
+	assert.equal(sNmFull.complete, true, sNmFull.reason);
+
+	// 3. Relevant create inside scoped directory marks capture incomplete
+	const p4 = join(root, "p-rel");
+	mkdirSync(join(p4, "src"), { recursive: true });
+	writeFileSync(join(p4, "src", "a.ts"), "export const a = 1;\n");
+	writeFileSync(join(p4, "src", "b.ts"), "export const b = 2;\n");
+	let createdRel = false;
+	const sRel = captureSnapshot(p4, ["src/**"], {
+		onBeforeRead(rel) {
+			if (!createdRel && rel === "src/a.ts") {
+				createdRel = true;
+				writeFileSync(join(p4, "src", "0new.ts"), "export const n = 0;\n");
+			}
+		},
+	});
+	assert.equal(sRel.complete, false);
+	assert.match(sRel.reason ?? "", /Concurrent mutation/i);
+});
+
+test("snapshotCache key includes maxFiles, maxBytes, and maxTimeMs", t => {
+	const { root } = makeSession(t);
+	const project = join(root, "proj");
+	mkdirSync(project, { recursive: true });
+	writeFileSync(join(project, "a.txt"), "aaaa");
+	writeFileSync(join(project, "b.txt"), "bbbb");
+
+	const cache = new Map();
+	assert.equal(captureSnapshot(project, undefined, { maxFiles: 1, snapshotCache: cache }).complete, false);
+	assert.equal(captureSnapshot(project, undefined, { maxFiles: 1000, snapshotCache: cache }).complete, true);
+
+	assert.equal(captureSnapshot(project, undefined, { maxBytes: 1, snapshotCache: cache }).complete, false);
+	assert.equal(captureSnapshot(project, undefined, { maxBytes: 1000, snapshotCache: cache }).complete, true);
+
+	assert.equal(captureSnapshot(project, undefined, { maxTimeMs: 0, snapshotCache: cache }).complete, false);
+	assert.equal(captureSnapshot(project, undefined, { maxTimeMs: 10_000, snapshotCache: cache }).complete, true);
 });
 
 test("ancestor directory swapped mid-walk (outside or inside project) and directory-level creation yield incomplete snapshots", t => {
@@ -991,12 +1088,22 @@ test("verification evaluation and status memoize snapshots per (realpath cwd, sc
 		finishVerificationCheck(run.session_dir, idObj, started, { result: res });
 	}
 
+	const hashCache = (svc as any).snapshotFileHashCache as Map<string, unknown>;
+	const realFileA = realpathSync(fileA);
+	const origGet = hashCache.get.bind(hashCache);
+	let statusFileReads = 0;
+	hashCache.get = (key: string) => {
+		if (key === realFileA) statusFileReads++;
+		return origGet(key);
+	};
+
 	t.mock.timers.enable({ apis: ["Date"], now: Date.now() + 10_000 });
 	let status;
 	try {
 		status = svc.status(run.task_id);
 	} finally {
 		t.mock.timers.reset();
+		hashCache.get = origGet;
 	}
 	assert.deepEqual(status.agents[0].evidence, [
 		{ check: "c1", status: "passing" },
@@ -1010,6 +1117,6 @@ test("verification evaluation and status memoize snapshots per (realpath cwd, sc
 	]);
 	assert.equal(status.agents[0].verification?.length, 2);
 	assert.equal(status.agents[1].verification?.length, 3);
-	const hashCache = (svc as any).snapshotFileHashCache as Map<string, unknown>;
-	assert.ok(hashCache.has(realpathSync(fileA)), "BootstrapService.status() must pass snapshotFileHashCache through verification evaluation");
+	assert.equal(statusFileReads, 2, "BootstrapService.status() must capture only once per unique (cwd, scope) across all nodes and checks");
+	assert.ok(hashCache.has(realFileA), "BootstrapService.status() must pass snapshotFileHashCache through verification evaluation");
 });
