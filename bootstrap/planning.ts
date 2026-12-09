@@ -260,6 +260,8 @@ export interface RetainedFactoryDefinition {
 	cancel_grace_ms: number;
 	max_total_attempts: number;
 	max_total_attempts_source: DecisionPlan["max_total_attempts_source"];
+	write_scope_mode: WriteScopeMode;
+	write_scope_mode_source: WriteScopeModeSource;
 	warnings?: string[];
 	agents: RetainedFactoryNode[];
 }
@@ -1350,7 +1352,7 @@ export function prepareFactoryDefinition(
 	sessionModel?: { provider: string; id: string; thinkingLevel?: string },
 ): RetainedFactoryDefinition {
 	const prepared = preparePlan(deps, request, sessionModel, true, "publication");
-	const { cwd, cleanup, cleanupSettleMs, goal, acceptance_criteria, constraints, form, collaborationMode, failurePolicy, readyTimeout, taskTimeout, dependencyWaitTimeout, livenessTimeout, cancelGrace, mapped, coms, decisionPlan, lanes } = prepared;
+	const { cwd, cleanup, cleanupSettleMs, goal, acceptance_criteria, constraints, form, collaborationMode, failurePolicy, writeScope, readyTimeout, taskTimeout, dependencyWaitTimeout, livenessTimeout, cancelGrace, mapped, coms, decisionPlan, lanes } = prepared;
 	validateFirstAttempts(prepared);
 	const warnings = closedLanePlanningWarnings(prepared.nodes, decisionPlan?.decisions, lanes, { factoryManaged: true });
 	return {
@@ -1362,6 +1364,8 @@ export function prepareFactoryDefinition(
 		liveness_timeout_ms: livenessTimeout ?? DEFAULT_LIVENESS_MS, cancel_grace_ms: cancelGrace ?? DEFAULT_CANCEL_GRACE_MS,
 		max_total_attempts: decisionPlan?.max_total_attempts ?? mapped.length,
 		max_total_attempts_source: decisionPlan?.max_total_attempts_source ?? "built-in",
+		write_scope_mode: writeScope.mode,
+		write_scope_mode_source: writeScope.source,
 		...(warnings.length ? { warnings } : {}),
 		agents: mapped.map<RetainedFactoryNode>(({ node, def, extensions, resolvedModel, isolation }) => {
 			if (node.kind === "command") {
@@ -1497,6 +1501,23 @@ export function prepareFromRetainedDefinition(
 		throw new Error(`${globalConfigPath}: "lanes" is only supported in project .pi/bootstrap.json`);
 	}
 	const lanes = validateLaneConfig(projectConfigPath, projectConfig.lanes);
+	const liveWriteScope = resolveWriteScopeMode({
+		project: validateWriteScopeConfig(projectConfigPath, projectConfig.writeScope),
+		global: validateWriteScopeConfig(globalConfigPath, globalConfig.writeScope),
+	});
+	const frozenWriteScopeMode = definition.write_scope_mode ?? DEFAULT_WRITE_SCOPE_MODE;
+	if (!(WRITE_SCOPE_MODES as readonly unknown[]).includes(frozenWriteScopeMode)) {
+		throw new Error(`Invalid retained write_scope_mode ${JSON.stringify(frozenWriteScopeMode)}`);
+	}
+	const frozenWriteScopeSource = definition.write_scope_mode_source ?? "built-in";
+	if (!( ["explicit", "project", "global", "built-in"] as readonly unknown[]).includes(frozenWriteScopeSource)) {
+		throw new Error(`Invalid retained write_scope_mode_source ${JSON.stringify(frozenWriteScopeSource)}`);
+	}
+	const writeScope: ResolvedWriteScopeMode = frozenWriteScopeMode === "blocking"
+		? { mode: "blocking", source: frozenWriteScopeSource }
+		: liveWriteScope.mode === "blocking"
+			? { mode: "blocking", source: liveWriteScope.source }
+			: { mode: frozenWriteScopeMode, source: frozenWriteScopeSource };
 	const launchEvidence = resolveLaunchTimeEvidence({
 		cwd,
 		constraints,
@@ -1693,7 +1714,7 @@ export function prepareFromRetainedDefinition(
 		form,
 		collaborationMode,
 		failurePolicy,
-		writeScope: { mode: DEFAULT_WRITE_SCOPE_MODE, source: "built-in" as const },
+		writeScope,
 		nodes,
 		readyTimeout,
 		taskTimeout,

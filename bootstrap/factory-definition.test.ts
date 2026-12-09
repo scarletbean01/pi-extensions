@@ -39,6 +39,82 @@ test("explicit publication makes a complete v1 discoverable by a stable ID witho
 	assert.deepEqual(configs, []);
 });
 
+test("Factory draft explicit Write scope mode uses Direct-run precedence", t => {
+	const { cwd, home, open, draft } = fixture(t);
+	const projectConfigPath = join(cwd, ".pi", "bootstrap.json");
+	mkdirSync(join(projectConfigPath, ".."), { recursive: true });
+	writeFileSync(projectConfigPath, JSON.stringify({ writeScope: { mode: "warning_only" } }));
+	const globalConfigPath = join(home, ".pi", "agent", "bootstrap.json");
+	mkdirSync(join(globalConfigPath, ".."), { recursive: true });
+	writeFileSync(globalConfigPath, JSON.stringify({ writeScope: { mode: "blocking" } }));
+
+	const factory = open()({
+		action: "publish", name: "explicit-write-scope",
+		draft: { ...draft, write_scope_mode: "warning_only" }, sessionModel,
+	});
+	const published = open()({ action: "inspect", factory_id: factory.factory_id }).definition;
+	assert.equal(published?.write_scope_mode, "warning_only");
+	assert.equal(published?.write_scope_mode_source, "explicit");
+});
+
+test("Factory publication freezes the resolved Write scope mode in its definition version", t => {
+	const { cwd, home, open, draft } = fixture(t);
+	const projectConfigPath = join(cwd, ".pi", "bootstrap.json");
+	mkdirSync(join(projectConfigPath, ".."), { recursive: true });
+	writeFileSync(projectConfigPath, JSON.stringify({ writeScope: { mode: "blocking" } }));
+
+	const factory = open()({ action: "publish", name: "frozen-write-scope", draft, sessionModel });
+	const published = open()({ action: "inspect", factory_id: factory.factory_id }).definition;
+	assert.equal(published?.write_scope_mode, "blocking");
+	assert.equal(published?.write_scope_mode_source, "project");
+
+	writeFileSync(projectConfigPath, JSON.stringify({ writeScope: { mode: "warning_only" } }));
+	const globalConfigPath = join(home, ".pi", "agent", "bootstrap.json");
+	mkdirSync(join(globalConfigPath, ".."), { recursive: true });
+	writeFileSync(globalConfigPath, JSON.stringify({ writeScope: { mode: "warning_only" } }));
+	const retained = open()({ action: "inspect", factory_id: factory.factory_id }).definition;
+	assert.equal(retained?.write_scope_mode, "blocking");
+	assert.equal(retained?.write_scope_mode_source, "project");
+});
+
+test("a queued input keeps its published version when live policy strengthens at launch", async t => {
+	const { cwd, open, draft, configs } = fixture(t);
+	const projectConfigPath = join(cwd, ".pi", "bootstrap.json");
+	const factory = open()({ action: "publish", name: "strengthened-write-scope", draft, sessionModel });
+	const authority = createManagerAuthority();
+	open()({ action: "resume", factory_id: factory.factory_id, authority });
+	const receipt = open()({ action: "submit", factory_id: factory.factory_id, reference: "queued-before-policy-change", brief: "Run the published version", authority });
+	assert.equal(receipt.bound_version, "v1");
+	assert.equal(open()({ action: "inspect", factory_id: factory.factory_id }).definition?.write_scope_mode, "warning_only");
+
+	mkdirSync(join(projectConfigPath, ".."), { recursive: true });
+	writeFileSync(projectConfigPath, JSON.stringify({ writeScope: { mode: "blocking" } }));
+	const launched = await open()({ action: "launch", factory_id: factory.factory_id, authority });
+	assert.equal(launched.input_id, receipt.input_id);
+	assert.equal(launched.bound_version, "v1");
+	assert.equal(launched.manifest.factory_managed?.bound_version, "v1");
+	assert.equal(launched.manifest.write_scope_mode, "blocking");
+	assert.equal(configs[0]?.write_scope_mode, "blocking");
+	assert.equal(open()({ action: "receipt", factory_id: factory.factory_id, input_id: receipt.input_id }).bound_version, "v1");
+	assert.equal(open()({ action: "inspect", factory_id: factory.factory_id }).definition?.write_scope_mode, "warning_only");
+});
+
+test("live warning-only config cannot weaken a published blocking Write scope mode", async t => {
+	const { cwd, open, draft, configs } = fixture(t);
+	const projectConfigPath = join(cwd, ".pi", "bootstrap.json");
+	mkdirSync(join(projectConfigPath, ".."), { recursive: true });
+	writeFileSync(projectConfigPath, JSON.stringify({ writeScope: { mode: "blocking" } }));
+	const factory = open()({ action: "publish", name: "protected-write-scope", draft, sessionModel });
+	const authority = createManagerAuthority();
+	open()({ action: "resume", factory_id: factory.factory_id, authority });
+	open()({ action: "submit", factory_id: factory.factory_id, reference: "published-blocking", brief: "Keep blocking", authority });
+
+	writeFileSync(projectConfigPath, JSON.stringify({ writeScope: { mode: "warning_only" } }));
+	const launched = await open()({ action: "launch", factory_id: factory.factory_id, authority });
+	assert.equal(launched.manifest.write_scope_mode, "blocking");
+	assert.equal(configs[0]?.write_scope_mode, "blocking");
+});
+
 test("publication rejects invalid executable definitions without touching the current version", t => {
 	const { open, draft, configs } = fixture(t);
 	const receipt = open()({ action: "publish", name: "quality", draft, sessionModel });
