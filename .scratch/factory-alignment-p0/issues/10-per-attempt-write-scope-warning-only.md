@@ -4,7 +4,7 @@
 
 **Blocked by:** 08.
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [x] Capture happens at per-attempt before/after points in both the agent worker and the command runner; a run-wide baseline is not a substitute.
 - [x] Observed project-relative net changes are compared with `write_paths`: renames affect source and destination; a symlink path's permission never authorizes its target; omitted or empty `write_paths` permits no observed change (including Command nodes); `read_paths`, `required_artifact_paths` and output contracts never grant writes; create-then-delete or edit-then-revert with identical endpoints is not a violation.
