@@ -7,7 +7,8 @@ import { captureSnapshot, diffSnapshots, type RepoSnapshot, type SnapshotOptions
 export const WRITE_SCOPE_MODES = ["warning_only", "blocking"] as const;
 export type WriteScopeMode = (typeof WRITE_SCOPE_MODES)[number];
 export const DEFAULT_WRITE_SCOPE_MODE: WriteScopeMode = "warning_only";
-export type WriteScopeModeSource = "explicit" | "project" | "global" | "built-in";
+export const WRITE_SCOPE_MODE_SOURCES = ["explicit", "project", "global", "built-in"] as const;
+export type WriteScopeModeSource = (typeof WRITE_SCOPE_MODE_SOURCES)[number];
 export type WriteScopeStatus = "clean" | "violation" | "unknown";
 
 export interface WriteScopeConfig {

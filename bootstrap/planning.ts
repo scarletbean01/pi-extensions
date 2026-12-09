@@ -18,7 +18,7 @@ import { planDecisions, validateGraphLimits, type DecisionPlan, type PlannedDeci
 import { validateInterventionPolicy, type InterventionPolicy } from "./intervention.ts";
 import { closedLanePlanningWarnings, validateLaneConfig, type LaneConfig } from "./lanes.ts";
 import {
-	DEFAULT_WRITE_SCOPE_MODE, normalizeWriteScopePaths, resolveWriteScopeMode, validateWriteScopeConfig, WRITE_SCOPE_MODES,
+	DEFAULT_WRITE_SCOPE_MODE, normalizeWriteScopePaths, resolveWriteScopeMode, validateWriteScopeConfig, WRITE_SCOPE_MODES, WRITE_SCOPE_MODE_SOURCES,
 	type ResolvedWriteScopeMode, type WriteScopeMode, type WriteScopeModeSource,
 } from "./write-scope.ts";
 import { launchTimeEvidenceFingerprintFields, resolveLaunchTimeEvidence, summarizeLaunchTimeEvidence, type LaunchTimeEvidence } from "./launch-evidence.ts";
@@ -260,8 +260,8 @@ export interface RetainedFactoryDefinition {
 	cancel_grace_ms: number;
 	max_total_attempts: number;
 	max_total_attempts_source: DecisionPlan["max_total_attempts_source"];
-	write_scope_mode: WriteScopeMode;
-	write_scope_mode_source: WriteScopeModeSource;
+	write_scope_mode?: WriteScopeMode;
+	write_scope_mode_source?: WriteScopeModeSource;
 	warnings?: string[];
 	agents: RetainedFactoryNode[];
 }
@@ -1510,7 +1510,7 @@ export function prepareFromRetainedDefinition(
 		throw new Error(`Invalid retained write_scope_mode ${JSON.stringify(frozenWriteScopeMode)}`);
 	}
 	const frozenWriteScopeSource = definition.write_scope_mode_source ?? "built-in";
-	if (!( ["explicit", "project", "global", "built-in"] as readonly unknown[]).includes(frozenWriteScopeSource)) {
+	if (!(WRITE_SCOPE_MODE_SOURCES as readonly unknown[]).includes(frozenWriteScopeSource)) {
 		throw new Error(`Invalid retained write_scope_mode_source ${JSON.stringify(frozenWriteScopeSource)}`);
 	}
 	const writeScope: ResolvedWriteScopeMode = frozenWriteScopeMode === "blocking"

@@ -6,9 +6,11 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { createManagerAuthority, factoryOperations, MAX_BRIEF_BYTES, MAX_QUEUED_INPUTS, revokeManagerAuthority } from "../factory/operations.ts";
+import { buildFactoryPointerRow, buildFactoryVersionRow, sha256Hex } from "./factory-records.ts";
+import { writeScopeModeOf } from "./write-scope.ts";
 import type { GenerateRequest } from "./lifecycle.ts";
 import { isolatedPiEnvironment, runSupervised, spawnGroup } from "./test-harness.ts";
-import { serviceFixture, workerFromConfig } from "./test-support/chain-fixture.ts";
+import { notification, serviceFixture, workerFromConfig } from "./test-support/chain-fixture.ts";
 
 const sessionModel = { provider: "test-provider", id: "test-model", thinkingLevel: "medium" };
 
@@ -21,6 +23,38 @@ function fixture(t: test.TestContext) {
 		agents: [{ persona: "first", node_id: "build", sub_task: "Build the change" }],
 	};
 	return { ...run, draft, database, open };
+}
+
+function removePublishedWriteScopeFields(database: string, factoryId: string): void {
+	const db = new DatabaseSync(database);
+	try {
+		const factory = db.prepare("SELECT factory_id, definition FROM factories WHERE factory_id = ?").get(factoryId) as
+			| { factory_id: string; definition: string }
+			| undefined;
+		assert.ok(factory);
+		const definition = JSON.parse(factory.definition) as Record<string, unknown>;
+		delete definition.write_scope_mode;
+		delete definition.write_scope_mode_source;
+		const encoded = JSON.stringify(definition);
+		const digest = sha256Hex(encoded);
+		const rawVersion = db.prepare("SELECT factory_id, version, version_num, definition, digest, restored_from_version, created_at FROM factory_versions WHERE factory_id = ? AND version = 'v1'").get(factoryId) as
+			| { factory_id: string; version: string; version_num: number; definition: string; digest: string; restored_from_version: string | null; created_at: string }
+			| undefined;
+		assert.ok(rawVersion);
+		const version = buildFactoryVersionRow({ ...rawVersion, definition: encoded, digest });
+		db.prepare("UPDATE factory_versions SET definition = ?, digest = ?, record_digest = ? WHERE factory_id = ? AND version = 'v1'")
+			.run(version.definition, version.digest, version.record_digest, factoryId);
+		db.prepare("UPDATE factories SET definition = ?, digest = ? WHERE factory_id = ?").run(encoded, digest, factoryId);
+		const rawPointer = db.prepare("SELECT factory_id, current_version, current_version_num, definition_digest, updated_at FROM factory_pointers WHERE factory_id = ?").get(factoryId) as
+			| { factory_id: string; current_version: string; current_version_num: number; definition_digest: string; updated_at: string }
+			| undefined;
+		assert.ok(rawPointer);
+		const pointer = buildFactoryPointerRow({ ...rawPointer, definition_digest: digest });
+		db.prepare("UPDATE factory_pointers SET definition_digest = ?, record_digest = ? WHERE factory_id = ?")
+			.run(pointer.definition_digest, pointer.record_digest, factoryId);
+	} finally {
+		db.close();
+	}
 }
 
 test("explicit publication makes a complete v1 discoverable by a stable ID without launching", t => {
@@ -39,8 +73,8 @@ test("explicit publication makes a complete v1 discoverable by a stable ID witho
 	assert.deepEqual(configs, []);
 });
 
-test("Factory draft explicit Write scope mode uses Direct-run precedence", t => {
-	const { cwd, home, open, draft } = fixture(t);
+test("Factory draft explicit Write scope mode uses Direct-run precedence and remains bound at launch", async t => {
+	const { cwd, home, open, draft, configs } = fixture(t);
 	const projectConfigPath = join(cwd, ".pi", "bootstrap.json");
 	mkdirSync(join(projectConfigPath, ".."), { recursive: true });
 	writeFileSync(projectConfigPath, JSON.stringify({ writeScope: { mode: "warning_only" } }));
@@ -50,11 +84,42 @@ test("Factory draft explicit Write scope mode uses Direct-run precedence", t => 
 
 	const factory = open()({
 		action: "publish", name: "explicit-write-scope",
-		draft: { ...draft, write_scope_mode: "warning_only" }, sessionModel,
+		draft: { ...draft, write_scope_mode: "blocking" }, sessionModel,
 	});
 	const published = open()({ action: "inspect", factory_id: factory.factory_id }).definition;
-	assert.equal(published?.write_scope_mode, "warning_only");
+	assert.equal(published?.write_scope_mode, "blocking");
 	assert.equal(published?.write_scope_mode_source, "explicit");
+	const authority = createManagerAuthority();
+	open()({ action: "resume", factory_id: factory.factory_id, authority });
+	open()({ action: "submit", factory_id: factory.factory_id, reference: "explicit-mode", brief: "Launch explicit mode", authority });
+	const launched = await open()({ action: "launch", factory_id: factory.factory_id, authority });
+	assert.equal(launched.manifest.write_scope_mode, "blocking");
+	assert.equal(configs[0]?.write_scope_mode, "blocking");
+});
+
+test("legacy retained definitions default to built-in warning_only and can be strengthened by live policy", async t => {
+	for (const liveMode of [undefined, "blocking"] as const) await t.test(liveMode ?? "built-in", async t => {
+		const { cwd, database, service, open, draft, configs } = fixture(t);
+		const factory = open()({ action: "publish", name: `legacy-write-scope-${liveMode ?? "default"}`, draft, sessionModel });
+		removePublishedWriteScopeFields(database, factory.factory_id);
+		const definition = open()({ action: "inspect", factory_id: factory.factory_id }).definition;
+		assert.equal(definition?.write_scope_mode, undefined);
+		assert.equal(definition?.write_scope_mode_source, undefined);
+		if (liveMode) {
+			const configPath = join(cwd, ".pi", "bootstrap.json");
+			writeFileSync(configPath, JSON.stringify({ writeScope: { mode: liveMode } }));
+		}
+		const prepared = service.prepareFromDefinition(definition!);
+		assert.deepEqual(prepared.writeScope, liveMode
+			? { mode: "blocking", source: "project" }
+			: { mode: "warning_only", source: "built-in" });
+		const authority = createManagerAuthority();
+		open()({ action: "resume", factory_id: factory.factory_id, authority });
+		open()({ action: "submit", factory_id: factory.factory_id, reference: "legacy", brief: "Launch legacy version", authority });
+		const launched = await open()({ action: "launch", factory_id: factory.factory_id, authority });
+		assert.equal(writeScopeModeOf(launched.manifest), liveMode ?? "warning_only");
+		assert.equal(writeScopeModeOf(configs[0]!), liveMode ?? "warning_only");
+	});
 });
 
 test("Factory publication freezes the resolved Write scope mode in its definition version", t => {
@@ -72,6 +137,21 @@ test("Factory publication freezes the resolved Write scope mode in its definitio
 	const globalConfigPath = join(home, ".pi", "agent", "bootstrap.json");
 	mkdirSync(join(globalConfigPath, ".."), { recursive: true });
 	writeFileSync(globalConfigPath, JSON.stringify({ writeScope: { mode: "warning_only" } }));
+	const retained = open()({ action: "inspect", factory_id: factory.factory_id }).definition;
+	assert.equal(retained?.write_scope_mode, "blocking");
+	assert.equal(retained?.write_scope_mode_source, "project");
+});
+
+test("restore preserves the published Write scope mode and source", t => {
+	const { cwd, open, draft } = fixture(t);
+	const configPath = join(cwd, ".pi", "bootstrap.json");
+	mkdirSync(join(configPath, ".."), { recursive: true });
+	writeFileSync(configPath, JSON.stringify({ writeScope: { mode: "blocking" } }));
+	const factory = open()({ action: "publish", name: "restored-write-scope", draft, sessionModel });
+	writeFileSync(configPath, JSON.stringify({ writeScope: { mode: "warning_only" } }));
+	open()({ action: "update", factory_id: factory.factory_id, draft: { ...draft, task: "Warning-only version" }, sessionModel });
+	const restored = open()({ action: "restore", factory_id: factory.factory_id, from_version: "v1" });
+	assert.equal(restored.version, "v3");
 	const retained = open()({ action: "inspect", factory_id: factory.factory_id }).definition;
 	assert.equal(retained?.write_scope_mode, "blocking");
 	assert.equal(retained?.write_scope_mode_source, "project");
@@ -97,6 +177,56 @@ test("a queued input keeps its published version when live policy strengthens at
 	assert.equal(configs[0]?.write_scope_mode, "blocking");
 	assert.equal(open()({ action: "receipt", factory_id: factory.factory_id, input_id: receipt.input_id }).bound_version, "v1");
 	assert.equal(open()({ action: "inspect", factory_id: factory.factory_id }).definition?.write_scope_mode, "warning_only");
+});
+
+test("factory review-loop revisions retain the effective Write scope mode after live config changes", async t => {
+	const { cwd, service, open, configs } = fixture(t);
+	const projectConfigPath = join(cwd, ".pi", "bootstrap.json");
+	const draft: GenerateRequest = {
+		project_cwd: cwd,
+		topology: "graph",
+		task: "Bound Write scope across factory revisions",
+		agents: [
+			{ persona: "first", node_id: "build", sub_task: "Build", write_paths: ["src/**"] },
+			{
+				persona: "second", node_id: "review", depends_on: ["build"], sub_task: "Review",
+				output_contract: { required_fields: ["verdict"], properties: { verdict: { type: "string", enum: ["approve", "revise"] } } },
+				decision: { field: "verdict", approve: "approve", reject: "revise", on_reject: "build", max_revisions: 1 },
+			},
+		],
+	};
+	const factory = open()({ action: "publish", name: "revised-write-scope", draft, sessionModel });
+	assert.equal(open()({ action: "inspect", factory_id: factory.factory_id }).definition?.write_scope_mode, "warning_only");
+	mkdirSync(join(projectConfigPath, ".."), { recursive: true });
+	writeFileSync(projectConfigPath, JSON.stringify({ writeScope: { mode: "blocking" } }));
+	const authority = createManagerAuthority();
+	open()({ action: "resume", factory_id: factory.factory_id, authority });
+	open()({ action: "submit", factory_id: factory.factory_id, reference: "revise-mode", brief: "Keep the launch-bound mode", authority });
+	const launched = await open()({ action: "launch", factory_id: factory.factory_id, authority });
+	assert.equal(launched.manifest.write_scope_mode, "blocking", "live config strengthens the published warning_only mode at launch");
+	assert.ok(configs.every(config => config.write_scope_mode === "blocking"));
+
+	writeFileSync(projectConfigPath, JSON.stringify({ writeScope: { mode: "warning_only" } }));
+	const dir = launched.manifest.session_dir;
+	const buildEntry = launched.manifest.pane_manifest.find(entry => entry.node_id === "build")!;
+	const reviewEntry = launched.manifest.pane_manifest.find(entry => entry.node_id === "review")!;
+	const build = workerFromConfig(t, join(dir, `${buildEntry.instance_id}.config.json`), { model: { provider: "test-provider", id: "test-model" } });
+	const review = workerFromConfig(t, join(dir, `${reviewEntry.instance_id}.config.json`), { model: { provider: "test-provider", id: "test-model" } });
+	await build.start();
+	await review.start();
+	await build.beforeStart();
+	await build.complete({ status: "success", summary: "First build", detail: "" });
+	await review.beforeStart(notification(build, review));
+	await review.complete({ status: "success", summary: "Request one revision", detail: "", outputs: { verdict: "revise" } });
+	await build.beforeStart(notification(review, build));
+	await build.complete({ status: "success", summary: "Revised build", detail: "" });
+	await review.beforeStart(notification(build, review));
+	await review.complete({ status: "success", summary: "Approve revision", detail: "", outputs: { verdict: "approve" } });
+
+	const status = service.status(launched.task_id, { cwd });
+	const revisedBuild = status.agents.find(agent => agent.node_id === "build");
+	assert.equal(revisedBuild?.attempt_id, `${buildEntry.instance_id}.2`);
+	assert.equal(revisedBuild?.write_scope?.mode, "blocking", "the actual revision assessment keeps the effective launch-bound mode after live config is lowered");
 });
 
 test("live warning-only config cannot weaken a published blocking Write scope mode", async t => {
