@@ -26,7 +26,7 @@ import type { ReviewPlan } from "./review-loop.ts";
 import {
 	assertNoSymlinkPath, assertSimpleIdentifier, checkAbort, DEFAULT_CLEANUP_SETTLE_MS, errorMessage,
 	formatCommandDisplay, isLexicallyContainedPath, isRecord, MAX_CLEANUP_SETTLE_MS, NODE_ID_PATTERN,
-	pathEntryExists, readJson, readStartupJson, SessionStore, SIMPLE_ID_PATTERN, atomicText,
+	pathEntryExists, readJson, readStartupJson, resolveCommandWorkingDirectory, SessionStore, SIMPLE_ID_PATTERN, atomicText,
 	validateCommandArgs, validateCommandString, withRunLock,
 	type BootstrapManifest, type CleanupMode, type NodeKind,
 } from "./session-store.ts";
@@ -602,9 +602,6 @@ export function normalizeAgents(topology: "chain" | "team" | "graph", requested:
 	});
 }
 
-// Required here because `validateCommandWorkingDirectory` is imported from session-store.
-import { resolveCommandWorkingDirectory } from "./session-store.ts";
-
 /** True when `ancestor` names a strict parent directory of `descendant` on component boundaries. */
 function isStrictAncestorPath(ancestor: string, descendant: string): boolean {
 	if (ancestor === descendant) return false;
@@ -1086,10 +1083,10 @@ export function buildPlanPreview(
 				...(node.read_paths !== undefined ? { read_paths: node.read_paths } : {}),
 				...(node.write_paths !== undefined ? { write_paths: node.write_paths } : {}),
 				ownership_wait_for: ownershipSchedule.waitsFor.get(instances[i]) ?? [],
-				...(decision ? { decision } : {}),
 				...(node.acceptance_criteria !== undefined ? { acceptance_criteria: node.acceptance_criteria } : {}),
 				...(node.constraints !== undefined ? { constraints: node.constraints } : {}),
 				...(node.output_contract !== undefined ? { output_contract: node.output_contract } : {}),
+				...(decision ? { decision } : {}),
 				...(node.required_checks !== undefined ? { required_checks: node.required_checks } : {}),
 				step: node.step,
 				predecessor: inbound[i][0], successor: outbound[i][0],

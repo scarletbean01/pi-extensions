@@ -16,7 +16,7 @@ import { requiredChecksOf } from "./evidence.ts";
 import { generateFactoryTaskId, ManagedManifestContradictionError, readAndValidateManagedManifest } from "./factory-evidence.ts";
 import { HANDOFF_PROTOCOL } from "./handoff.ts";
 import type { Host, HostPreflightResult } from "./host.ts";
-import { launchTimeEvidenceFingerprintFields, persistRunLaunchTimeEvidence, summarizeLaunchTimeEvidence } from "./launch-evidence.ts";
+import { assertLaunchTimeEvidencePinned, launchTimeEvidenceFingerprintFields, summarizeLaunchTimeEvidence } from "./launch-evidence.ts";
 import { effectiveAllowedSkills, isProjectTrustedInStore, modelMatches } from "./model-utils.ts";
 import { WORKSPACE_STRATEGY } from "./ownership.ts";
 import {
@@ -171,8 +171,7 @@ function checkAllowedSkills(entry: AgentLaunch, ready: WorkerReady): void {
  * Prefer Pi's global `<agentDir>/extensions/herdr-agent-state.ts`; fall back to
  * `<cwd>/.pi/extensions/herdr-agent-state.ts` only when `cwd` is trusted in Pi's trust store.
  */
-function herdrStateExtension(extensionDir: string, cwd: string, agentDir: string): string | undefined {
-	void extensionDir;
+function herdrStateExtension(cwd: string, agentDir: string): string | undefined {
 	const readCandidate = (candidate: string): string | undefined => {
 		try {
 			if (statSync(candidate).isFile()) {
@@ -365,7 +364,8 @@ export async function executePreparedLaunch(
 				}
 			}
 			atomicJson(upstreamIndexPath(sessionDir), { version: 2, run_id: taskId, updated_at: new Date().toISOString(), entries: [] }, durable);
-			persistRunLaunchTimeEvidence({ sessionDir, evidence: launchEvidence, manifest, durable });
+			// Reserved seam for later memory work to persist launch-time evidence before Host startup (currently before the launch rollback try block).
+			assertLaunchTimeEvidencePinned({ evidence: launchEvidence, manifest });
 			const saveLaunchManifest = (): void => {
 				if (params.factoryManaged) assertManagedLocalManifestIntact(manifest);
 				deps.store.save(manifest, durable);
@@ -411,7 +411,7 @@ export async function executePreparedLaunch(
 			};
 			try {
 				const herdrExt = host.backend === "herdr"
-					? herdrStateExtension(deps.extensionDir, cwd, piAgentDir(deps.env, deps.home))
+					? herdrStateExtension(cwd, piAgentDir(deps.env, deps.home))
 					: undefined;
 				const prepareNodeLaunch = (i: number) => {
 					const { node, def, extensions, resolvedModel, isolation } = mapped[i];

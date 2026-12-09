@@ -88,18 +88,16 @@ export function validateLaunchTimeEvidenceForLaunch(
 }
 
 /**
- * Persist run-scoped launch-time evidence into `sessionDir` before any Host starts.
- * Capture and persistence never run inside `beforeRelease`.
+ * Assert that the manifest carries digest-pinned launch-time evidence matching planning before any
+ * Host starts (and never inside `beforeRelease`).
  *
- * For `learned_constraints`, evidence is already pinned in `manifest.json`, `<key>.input.json`,
- * and `<instance>.config.json`; later memory artifacts (e.g. pinned session-dir shards) persist here
- * after validating digest alignment with the manifest.
+ * This is the reserved seam where later memory work (e.g. P3 pinned session-dir shards) will
+ * persist its launch-time evidence before Host startup. Note that in `launch.ts` this seam
+ * currently sits before the launch rollback `try` block.
  */
-export function persistRunLaunchTimeEvidence(params: {
-	sessionDir: string;
+export function assertLaunchTimeEvidencePinned(params: {
 	evidence: LaunchTimeEvidence;
 	manifest: Pick<BootstrapManifest, "learned_constraints">;
-	durable: boolean;
 }): void {
 	validateLaunchTimeEvidenceForLaunch(params.evidence, params.manifest);
 }

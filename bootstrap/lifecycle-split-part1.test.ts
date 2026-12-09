@@ -5,7 +5,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { buildTaskInputRecord } from "./contracts.ts";
 import {
-	persistRunLaunchTimeEvidence,
+	assertLaunchTimeEvidencePinned,
 	resolveLaunchTimeEvidence,
 	summarizeLaunchTimeEvidence,
 	validateLaunchTimeEvidenceForLaunch,
@@ -86,7 +86,7 @@ test("module boundary: lifecycle.ts delegates planning and launch while preservi
 	const launchCodeOnly = launchSrc.replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, "");
 	assert.doesNotMatch(launchCodeOnly, /\bPlanPreview\b/, "bootstrap/launch.ts must consume prepared launch data, not PlanPreview");
 	assert.match(launchCodeOnly, /\bPreparedPlan\b|\bPreparedLaunchData\b/);
-	assert.match(launchCodeOnly, /\bpersistRunLaunchTimeEvidence\b/);
+	assert.match(launchCodeOnly, /\bassertLaunchTimeEvidencePinned\b/);
 	assert.match(launchCodeOnly, /\bPromise\.allSettled\b/);
 
 	// Planning never launches Host nodes or publishes release.json.
@@ -138,11 +138,9 @@ test("launch-time evidence seam resolves, validates pre-Host persistence, and ve
 	});
 
 	validateLaunchTimeEvidenceForLaunch(evidence, { learned_constraints: evidence.learned_constraints });
-	persistRunLaunchTimeEvidence({
-		sessionDir: fx.root,
+	assertLaunchTimeEvidencePinned({
 		evidence,
 		manifest: { learned_constraints: evidence.learned_constraints },
-		durable: false,
 	});
 
 	assert.throws(
@@ -202,4 +200,32 @@ test("launch-time evidence seam resolves, validates pre-Host persistence, and ve
 		() => verifyLaunchTimeEvidenceAtAdmission(cfg, tamperedInput),
 		/does not match worker config/i,
 	);
+});
+
+test("planPreview preserves original agent entry key order (decision after output_contract)", t => {
+	const fx = serviceFixture(t);
+	const preview = fx.service.plan({
+		project_cwd: fx.cwd,
+		topology: "graph",
+		task: "Key order check",
+		agents: [
+			{ persona: "first", node_id: "build", sub_task: "Build" },
+			{
+				persona: "second",
+				node_id: "review",
+				depends_on: ["build"],
+				required_checks: ["tests"],
+				decision: { on_reject: "build" },
+				sub_task: "Review",
+			},
+		],
+	}, { provider: "test-provider", id: "test-model" });
+	const keys = Object.keys(preview.agents[1]!);
+	const waitIdx = keys.indexOf("ownership_wait_for");
+	const contractIdx = keys.indexOf("output_contract");
+	const decisionIdx = keys.indexOf("decision");
+	const checksIdx = keys.indexOf("required_checks");
+	assert.ok(waitIdx >= 0 && contractIdx > waitIdx);
+	assert.equal(decisionIdx, contractIdx + 1);
+	assert.equal(checksIdx, decisionIdx + 1);
 });
