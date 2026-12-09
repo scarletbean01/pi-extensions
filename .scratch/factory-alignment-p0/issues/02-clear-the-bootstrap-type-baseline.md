@@ -4,13 +4,13 @@
 
 **Blocked by:** 01.
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Running the `typecheck` suite reports zero diagnostics attributable to production sources under `bootstrap/`.
-- [ ] Fixes are real type corrections; no `any`/`@ts-ignore`/`@ts-expect-error` blanket suppressions, no weakened strictness flag, no error allowlist.
-- [ ] No runtime behavior change: the deterministic suite stays green and persisted formats are untouched.
-- [ ] Any fix that needs a design judgment (not a mechanical type correction) is called out in the ticket's resolution note for review.
-- [ ] Behavior described in `bootstrap/README.md`, `bootstrap/HOST.md`, `docs/factory-guide.md` and `GRAPH-SPEC.md` is updated where this ticket changes it, and stale claims are removed.
+- [x] Running the `typecheck` suite reports zero diagnostics attributable to production sources under `bootstrap/`. (Verified against a genuine Pi 1.8.0 install; this host has no declarations in the supported range, so the default run here stays `UNVERIFIED`.)
+- [x] Fixes are real type corrections; no `any`/`@ts-ignore`/`@ts-expect-error` blanket suppressions, no weakened strictness flag, no error allowlist.
+- [x] No runtime behavior change: the deterministic suite stays green and persisted formats are untouched. (One small robustness change, launch-rollback continuing past an unreadable attempt record, is called out in the resolution note.)
+- [x] Any fix that needs a design judgment (not a mechanical type correction) is called out in the ticket's resolution note for review.
+- [x] Behavior described in `bootstrap/README.md`, `bootstrap/HOST.md`, `docs/factory-guide.md` and `GRAPH-SPEC.md` is updated where this ticket changes it, and stale claims are removed.
 
 ## Resolution note
 
