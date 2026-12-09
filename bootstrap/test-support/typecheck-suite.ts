@@ -9,9 +9,13 @@ export const TYPECHECK_PI_ROOT_ENV = "PI_BOOTSTRAP_TYPECHECK_PI_ROOT";
 const SUPPORTED_NODE_TYPES_MAJOR = 22;
 const VERSION_PROBE_TIMEOUT_MS = 10_000;
 const KILL_GRACE_MS = 1_000;
+const SUPPORTED_PI_VERSION_RANGE = "1.5.x–1.8.0";
 const PI_PACKAGE_NAMES = ["@earendil-works/pi-coding-agent", "@mariozechner/pi-coding-agent"] as const;
+const AGENT_CORE_PACKAGE_NAMES = ["@earendil-works/pi-agent-core", "@mariozechner/pi-agent-core"] as const;
 const AI_PACKAGE_NAMES = ["@earendil-works/pi-ai", "@mariozechner/pi-ai"] as const;
+const AI_SUBPATHS = ["compat", "models", "oauth", "providers/all"] as const;
 const TUI_PACKAGE_NAMES = ["@earendil-works/pi-tui", "@mariozechner/pi-tui"] as const;
+const TYPEBOX_SUBPATHS = ["compile", "value"] as const;
 
 export interface TypecheckOptions {
 	/** Extension checkout root containing bootstrap.ts, coms.ts, and the production source directories. */
@@ -40,18 +44,27 @@ interface PackageDeclaration {
 }
 interface DeclarationSet {
 	pi: PackageDeclaration;
+	agentCore: PackageDeclaration;
 	ai: PackageDeclaration;
+	aiSubpaths: Record<typeof AI_SUBPATHS[number], string>;
 	tui: PackageDeclaration;
 	typebox: PackageDeclaration;
+	typeboxSubpaths: Record<typeof TYPEBOX_SUBPATHS[number], string>;
 	node: PackageDeclaration;
 	typeRoots: string;
+}
+interface PackageMetadata {
+	name: string;
+	version: string;
+	types?: string;
+	raw: Record<string, unknown>;
 }
 
 function isWithin(parent: string, target: string): boolean {
 	const rel = relative(parent, target);
 	return rel === "" || (!rel.startsWith(`..${sep}`) && rel !== ".." && !isAbsolute(rel));
 }
-function readPackage(packageDir: string): { name: string; version: string; types?: string } | undefined {
+function readPackage(packageDir: string): PackageMetadata | undefined {
 	try {
 		const file = join(packageDir, "package.json");
 		if (!lstatSync(file).isFile()) return undefined;
@@ -60,22 +73,57 @@ function readPackage(packageDir: string): { name: string; version: string; types
 		const value = parsed as Record<string, unknown>;
 		if (typeof value.name !== "string" || typeof value.version !== "string") return undefined;
 		const typePath = typeof value.types === "string" ? value.types : typeof value.typings === "string" ? value.typings : undefined;
-		return { name: value.name, version: value.version, types: typePath };
+		return { name: value.name, version: value.version, types: typePath, raw: value };
 	} catch {
 		return undefined;
 	}
 }
+function packageDeclarationPath(packageDir: string, path: string): string | undefined {
+	const declarationPath = resolve(packageDir, path);
+	if (!isWithin(resolve(packageDir), declarationPath)) return undefined;
+	try { return statSync(declarationPath).isFile() ? realpathSync(declarationPath) : undefined; } catch { return undefined; }
+}
 function typeEntry(packageDir: string, packageName: string): PackageDeclaration | undefined {
 	const metadata = readPackage(packageDir);
 	if (!metadata || !metadata.types) return undefined;
-	const declarationPath = resolve(packageDir, metadata.types);
-	if (!isWithin(resolve(packageDir), declarationPath)) return undefined;
-	try {
-		if (!statSync(declarationPath).isFile()) return undefined;
-		return { name: packageName, version: metadata.version, packageDir: resolve(packageDir), declarationPath: realpathSync(declarationPath) };
-	} catch {
-		return undefined;
+	const declarationPath = packageDeclarationPath(packageDir, metadata.types);
+	if (!declarationPath) return undefined;
+	return { name: packageName, version: metadata.version, packageDir: resolve(packageDir), declarationPath };
+}
+function exportTypeTargets(value: unknown): string[] {
+	if (!value || typeof value !== "object") return [];
+	const object = value as Record<string, unknown>;
+	const targets = typeof object.types === "string" ? [object.types] : [];
+	return [...targets, ...Object.entries(object).filter(([key]) => key !== "types").flatMap(([, child]) => exportTypeTargets(child))];
+}
+function packageSubpathDeclaration(pkg: PackageDeclaration, subpath: string): string | undefined {
+	const metadata = readPackage(pkg.packageDir);
+	if (!metadata) return undefined;
+	const candidates: string[] = [];
+	const exports = metadata.raw.exports;
+	if (exports && typeof exports === "object") {
+		const exportEntry = (exports as Record<string, unknown>)[`./${subpath}`];
+		candidates.push(...exportTypeTargets(exportEntry));
 	}
+	const typesVersions = metadata.raw.typesVersions;
+	if (typesVersions && typeof typesVersions === "object") {
+		for (const versionMap of Object.values(typesVersions as Record<string, unknown>)) {
+			if (!versionMap || typeof versionMap !== "object") continue;
+			const value = (versionMap as Record<string, unknown>)[subpath];
+			if (Array.isArray(value)) candidates.push(...value.filter((entry): entry is string => typeof entry === "string"));
+		}
+	}
+	if (metadata.types) {
+		const typeFile = metadata.types;
+		const extension = typeFile.endsWith(".d.mts") ? ".d.mts" : ".d.ts";
+		const base = dirname(typeFile);
+		candidates.push(join(base, `${subpath}${extension}`), join(base, subpath, `index${extension}`));
+	}
+	for (const candidate of candidates) {
+		const declarationPath = packageDeclarationPath(pkg.packageDir, candidate);
+		if (declarationPath) return declarationPath;
+	}
+	return undefined;
 }
 function nodeModulesDirs(root: string): string[] {
 	const result: string[] = [];
@@ -175,28 +223,73 @@ function resolvePiRoot(env: NodeJS.ProcessEnv, projectRoot: string): { root?: st
 	const root = piPackageRootFromExecutable(env);
 	return root ? { root } : { issue: `could not discover the packaged Pi root from the pi executable on PATH; set ${TYPECHECK_PI_ROOT_ENV}` };
 }
+function isSupportedPiVersion(version: string): boolean {
+	const match = /^(\d+)\.(\d+)\.(\d+)(?:\+[0-9A-Za-z.-]+)?$/.exec(version);
+	if (!match) return false;
+	const [, majorText, minorText, patchText] = match;
+	const major = Number(majorText), minor = Number(minorText), patch = Number(patchText);
+	return major === 1 && minor >= 5 && (minor < 8 || (minor === 8 && patch === 0));
+}
 function declarationSet(root: string): { declarations?: DeclarationSet; issues: string[] } {
-	const issues: string[] = [];
-	let main: PackageDeclaration | undefined;
 	const rootMetadata = readPackage(root);
+	let main: PackageDeclaration | undefined;
 	if (rootMetadata && PI_PACKAGE_NAMES.includes(rootMetadata.name as typeof PI_PACKAGE_NAMES[number])) {
 		main = typeEntry(root, rootMetadata.name);
-		if (!main) issues.push(`Pi package at ${root} has no valid TypeScript declarations in its package manifest`);
+		if (!main) return { issues: [`Pi package at ${root} has no valid TypeScript declarations; set ${TYPECHECK_PI_ROOT_ENV} to an npm-installed @earendil-works/pi-coding-agent package root`] };
+	} else {
+		main = findPackage(root, PI_PACKAGE_NAMES);
 	}
-	main ??= findPackage(root, PI_PACKAGE_NAMES);
-	if (!main) issues.push(`Pi coding-agent declarations not found under ${root}`);
+	if (!main) return { issues: [`Pi coding-agent declarations not found under ${root}; set ${TYPECHECK_PI_ROOT_ENV} to an npm-installed @earendil-works/pi-coding-agent package root`] };
+
+	const issues: string[] = [];
+	const agentCore = findPackage(root, AGENT_CORE_PACKAGE_NAMES, main);
+	if (!agentCore) issues.push(`Pi agent-core declarations not found under ${root}`);
 	const ai = findPackage(root, AI_PACKAGE_NAMES, main);
 	if (!ai) issues.push(`Pi AI declarations not found under ${root}`);
 	const tui = findPackage(root, TUI_PACKAGE_NAMES, main);
 	if (!tui) issues.push(`Pi TUI declarations not found under ${root}`);
 	const typebox = findPackage(root, ["typebox", "@sinclair/typebox"], main);
 	if (!typebox) issues.push(`Pi-packaged TypeBox declarations not found under ${root}`);
-	const nodeTypes = main ? findNodeTypes(root, main) : {};
+	const nodeTypes = findNodeTypes(root, main);
 	if (!nodeTypes.declaration) issues.push(nodeTypes.unsupported ?? `Node 22 declarations (@types/node) not found under ${root}`);
-	if (issues.length || !main || !ai || !tui || !typebox || !nodeTypes.declaration || !nodeTypes.typeRoots) return { issues };
+
+	const aiSubpaths = {} as Record<typeof AI_SUBPATHS[number], string>;
+	if (ai) {
+		for (const subpath of AI_SUBPATHS) {
+			const declaration = packageSubpathDeclaration(ai, subpath);
+			if (declaration) aiSubpaths[subpath] = declaration;
+			else issues.push(`Pi AI declaration for ./${subpath} not found in ${ai.version}`);
+		}
+	}
+	const typeboxSubpaths = {} as Record<typeof TYPEBOX_SUBPATHS[number], string>;
+	if (typebox) {
+		for (const subpath of TYPEBOX_SUBPATHS) {
+			const declaration = packageSubpathDeclaration(typebox, subpath);
+			if (declaration) typeboxSubpaths[subpath] = declaration;
+			else issues.push(`Pi-packaged TypeBox declaration for ./${subpath} not found in ${typebox.version}`);
+		}
+	}
+
+	if (!isSupportedPiVersion(main.version)) {
+		issues.push(`Pi version ${main.version} is outside the supported range ${SUPPORTED_PI_VERSION_RANGE} described in bootstrap/README.md`);
+	}
+	if (ai && tui && (ai.version !== main.version || tui.version !== main.version)) {
+		issues.push(`Pi package versions do not match: Pi ${main.version}, Pi AI ${ai.version}, Pi TUI ${tui.version}`);
+	}
+	if (issues.length || !agentCore || !ai || !tui || !typebox || !nodeTypes.declaration || !nodeTypes.typeRoots) return { issues };
 	return {
 		issues,
-		declarations: { pi: main, ai, tui, typebox, node: nodeTypes.declaration, typeRoots: nodeTypes.typeRoots },
+		declarations: {
+			pi: main,
+			agentCore,
+			ai,
+			aiSubpaths,
+			tui,
+			typebox,
+			typeboxSubpaths,
+			node: nodeTypes.declaration,
+			typeRoots: nodeTypes.typeRoots,
+		},
 	};
 }
 
@@ -230,6 +323,7 @@ export function productionTypecheckRoots(projectRoot: string): string[] {
 function formatDeclarations(declarations: DeclarationSet): string {
 	return [
 		`Pi ${declarations.pi.version}`,
+		`Pi agent-core ${declarations.agentCore.version}`,
 		`Pi AI ${declarations.ai.version}`,
 		`Pi TUI ${declarations.tui.version}`,
 		`TypeBox ${declarations.typebox.version}`,
@@ -238,6 +332,10 @@ function formatDeclarations(declarations: DeclarationSet): string {
 }
 function output(options: TypecheckOptions, text: string): void {
 	options.out?.write(`${text}\n`);
+}
+function errorDetail(error: unknown): string {
+	if (!(error instanceof Error)) return String(error);
+	return `${error.message}${"code" in error ? ` (${String(error.code)})` : ""}`;
 }
 function unverified(options: TypecheckOptions, reason: string, files: string[]): TypecheckResult {
 	const strict = options.strict ?? options.env?.PI_BOOTSTRAP_TEST_STRICT === "1";
@@ -264,13 +362,20 @@ export async function runTypecheck(options: TypecheckOptions): Promise<Typecheck
 	const declarations = declarationSet(piRoot.root!);
 	if (declarations.issues.length) return unverified(options, declarations.issues.join("; "), files);
 
-	// Validate every required declaration before even probing `tsc --version`, so bad package paths never produce compiler noise.
-	const probe = await runSupervised(compiler.path!, ["--version"], {
-		cwd: projectRoot,
-		env,
-		timeoutMs: VERSION_PROBE_TIMEOUT_MS,
-		graceMs: KILL_GRACE_MS,
-	});
+	// The prerequisite checks above keep missing or invalid declarations out of compiler diagnostics.
+	let probe: Awaited<ReturnType<typeof runSupervised>>;
+	try {
+		probe = await runSupervised(compiler.path!, ["--version"], {
+			cwd: projectRoot,
+			env,
+			timeoutMs: VERSION_PROBE_TIMEOUT_MS,
+			graceMs: KILL_GRACE_MS,
+		});
+	} catch (error) {
+		const summary = `FAILED: could not start compiler version probe: ${errorDetail(error)}`;
+		output(options, summary);
+		return { exitCode: 1, ran: true, timedOut: false, compilerPath: compiler.path, piRoot: piRoot.root, files, output: "", summary };
+	}
 	if (probe.timedOut) {
 		const summary = `FAILED: TypeScript compiler version probe timed out after ${VERSION_PROBE_TIMEOUT_MS} ms`;
 		output(options, summary);
@@ -294,15 +399,26 @@ export async function runTypecheck(options: TypecheckOptions): Promise<Typecheck
 	try {
 		tempRoot = mkdtempSync(join(tmpdir(), "bootstrap-typecheck-"));
 		const d = declarations.declarations!;
+		const aiViewPath = join(tempRoot, "pi-ai-extension-view.d.ts");
+		writeFileSync(aiViewPath, `export * from ${JSON.stringify(d.ai.declarationPath)};\nexport { Type, Static, TSchema } from ${JSON.stringify(d.typebox.declarationPath)};\n`, { mode: 0o600 });
 		const aliases: Record<string, string[]> = {
 			"@mariozechner/pi-coding-agent": [d.pi.declarationPath],
 			"@earendil-works/pi-coding-agent": [d.pi.declarationPath],
-			"@mariozechner/pi-ai": [d.ai.declarationPath],
-			"@earendil-works/pi-ai": [d.ai.declarationPath],
+			"@mariozechner/pi-agent-core": [d.agentCore.declarationPath],
+			"@earendil-works/pi-agent-core": [d.agentCore.declarationPath],
 			"@mariozechner/pi-tui": [d.tui.declarationPath],
 			"@earendil-works/pi-tui": [d.tui.declarationPath],
+			"typebox": [d.typebox.declarationPath],
 			"@sinclair/typebox": [d.typebox.declarationPath],
 		};
+		for (const name of AI_PACKAGE_NAMES) {
+			aliases[name] = [aiViewPath];
+			for (const subpath of AI_SUBPATHS) aliases[`${name}/${subpath}`] = [d.aiSubpaths[subpath]];
+		}
+		for (const subpath of TYPEBOX_SUBPATHS) {
+			aliases[`typebox/${subpath}`] = [d.typeboxSubpaths[subpath]];
+			aliases[`@sinclair/typebox/${subpath}`] = [d.typeboxSubpaths[subpath]];
+		}
 		const config = {
 			compilerOptions: {
 				target: "ES2024",
@@ -323,12 +439,28 @@ export async function runTypecheck(options: TypecheckOptions): Promise<Typecheck
 		const configPath = join(tempRoot, "tsconfig.json");
 		writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 });
 		const timeoutMs = options.timeoutMs ?? 300_000;
-		const result = await runSupervised(compiler.path!, ["--project", configPath], {
-			cwd: projectRoot,
-			env,
-			timeoutMs,
-			graceMs: options.graceMs ?? KILL_GRACE_MS,
-		});
+		let result: Awaited<ReturnType<typeof runSupervised>>;
+		try {
+			result = await runSupervised(compiler.path!, ["--project", configPath], {
+				cwd: projectRoot,
+				env,
+				timeoutMs,
+				graceMs: options.graceMs ?? KILL_GRACE_MS,
+			});
+		} catch (error) {
+			const status = `FAILED: could not start compiler: ${errorDetail(error)}`;
+			output(options, status);
+			return {
+				exitCode: 1,
+				ran: true,
+				timedOut: false,
+				compilerPath: compiler.path,
+				piRoot: piRoot.root,
+				files,
+				output: "",
+				summary: `${compilerLine}\n${declarationLine}\n${caveat}\n${status}`,
+			};
+		}
 		const compilerOutput = result.stdout + result.stderr;
 		if (compilerOutput) options.out?.write(compilerOutput);
 		const status = result.timedOut

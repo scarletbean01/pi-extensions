@@ -71,7 +71,7 @@ export async function runSuite(options: SuiteOptions): Promise<SuiteResult> {
 			projectRoot: resolve(options.dir, ".."),
 			env: options.env,
 			strict: options.strict,
-			timeoutMs: options.timeoutMs,
+			timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS.typecheck,
 			graceMs: options.graceMs,
 			out: options.out,
 		});
@@ -121,7 +121,7 @@ export async function runSuite(options: SuiteOptions): Promise<SuiteResult> {
 	let output = "";
 	let timedOut = false;
 	try {
-		const group = spawnGroup(process.execPath, ["--test", `--test-timeout=${timeoutMs}`, ...files.map(name => join(options.dir, name))], { cwd: options.dir, env });
+		const group = spawnGroup(process.execPath, ["--test", ...files.map(name => join(options.dir, name))], { cwd: options.dir, env });
 		const collect = (data: Buffer) => { const text = data.toString(); output += text; options.out?.write(text); };
 		group.child.stdout.on("data", collect);
 		group.child.stderr.on("data", collect);
