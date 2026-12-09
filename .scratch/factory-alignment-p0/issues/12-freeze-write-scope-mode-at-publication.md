@@ -4,7 +4,7 @@
 
 **Blocked by:** 04, 10.
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [x] The mode is resolved and frozen at publication using the same precedence as a Direct run; no SQLite or manifest version bump.
 - [x] At launch, live operator policy is rechecked and may require stricter behavior but never weakens a published requirement; the effective mode is bound to the run and not reread on revisions or recovery.
