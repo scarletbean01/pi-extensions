@@ -19,7 +19,7 @@ Non-goals (this release)
 
 - No nested or overlapping loops. A node belongs to at most one loop body.
 - No LLM-decided routing. Routing reads a validated structured field of a node's result.
-- No worktrees or per-node workspaces (`shared_cwd` stays). Ownership remains an advisory scheduling contract.
+- No worktrees or per-node workspaces (`shared_cwd` stays). Ownership serialization remains advisory scheduling, paired with per-attempt write-scope observation (`warning_only` by default) comparing net filesystem changes against `write_paths`.
 - No automatic replay of a node whose effects are uncertain. No exactly-once side-effect guarantee.
 - No quorum/any joins and no dynamic graph changes after launch.
 - No central scheduler, runtime owner, concurrency slots or lazy launch: agents drive execution (ADR 0001) and every agent is launched at release, as today.
@@ -230,7 +230,7 @@ Automatic cleanup
 ## 8. Cross-cutting behaviour
 
 - **Evidence**: required checks are judged per attempt and per inbound edge. A revision invalidates its predecessors' evidence through the existing staleness rules.
-- **Ownership**: unchanged semantics outside loops. Parallel branches with disjoint `write_paths` run together; overlapping writers serialize in plan order. A loop body holds its ownership until finalization (section 6), so an overlapping writer waits for the whole loop.
+- **Ownership & Write scope observation**: unchanged scheduling semantics outside loops. Parallel branches with disjoint `write_paths` run together; overlapping writers serialize in plan order. A loop body holds its ownership until finalization (section 6), so an overlapping writer waits for the whole loop. Separately, every agent and command attempt captures per-attempt before/after snapshots (`bootstrap/snapshot.ts`) and observes net project-relative changes against `write_paths` (`warning_only` by default). The existing `explicit -> project -> global -> built-in` precedence resolves Direct-run mode at launch and freezes a Factory version's selected mode at publication. At Factory launch, live operator policy can strengthen but never weaken the published mode; the effective mode is bound to the run and is not reread on revisions or recovery, while queued inputs retain their bound Factory version. This adds no SQLite or run-manifest version bump. This change freezes mode selection only: until Ticket 11's blocking-outcome enforcement lands, a `blocking` Write scope assessment is persisted as evidence but does not itself fail an Agent or Command attempt. Renames affect source and destination, symlink paths never authorize their targets, omitted/empty `write_paths` permit no net change, `read_paths`/`required_artifact_paths`/`output_contract` never grant writes, identical before/after endpoints are clean, and incomplete evidence or concurrent overlapping attempts within the same run report `unknown` without failing warning-only runs (writes from other runs on the same checkout are not detected until checkout-exclusive observation lands).
 - **Cancel**: node cancellation propagates through the dependency graph and the loop body, parked agents included. `force_close` behaves as today.
 - **`fail_fast`**: a failure cancels every unfinished node, including parked ones.
 - **Timeouts**: `task_timeout_ms` applies per attempt. A join's dependency wait is measured from the latest useful progress across all upstream nodes. A parked node's wait follows its decision node's progress. Parked agents are never diagnosed as stalled.

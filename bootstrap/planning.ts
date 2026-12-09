@@ -17,6 +17,10 @@ import { canonicalJson, resolvePublishableRequiredArtifactPath, resolveStandalon
 import { planDecisions, validateGraphLimits, type DecisionPlan, type PlannedDecision, type RequestedDecision } from "./decisions.ts";
 import { validateInterventionPolicy, type InterventionPolicy } from "./intervention.ts";
 import { closedLanePlanningWarnings, validateLaneConfig, type LaneConfig } from "./lanes.ts";
+import {
+	DEFAULT_WRITE_SCOPE_MODE, normalizeWriteScopePaths, resolveWriteScopeMode, validateWriteScopeConfig, WRITE_SCOPE_MODES, WRITE_SCOPE_MODE_SOURCES,
+	type ResolvedWriteScopeMode, type WriteScopeMode, type WriteScopeModeSource,
+} from "./write-scope.ts";
 import { launchTimeEvidenceFingerprintFields, resolveLaunchTimeEvidence, summarizeLaunchTimeEvidence, type LaunchTimeEvidence } from "./launch-evidence.ts";
 import { effectiveAllowedSkills, isThinkingLevel, readBootstrapConfig, readModelAliases, resolveIsolationPolicy, resolveModel, validateIsolationConfig, type IsolationPolicy } from "./model-utils.ts";
 import { DEPENDENCY_POLICIES, JOIN_POLICIES, type DependencyPolicy, type JoinPolicy } from "./outcomes.ts";
@@ -56,6 +60,7 @@ export interface RequestedAgent {
 	ownership?: string[];
 	read_paths?: string[];
 	write_paths?: string[];
+	write_scope_paths?: string[];
 	acceptance_criteria?: string[];
 	constraints?: string[];
 	output_contract?: OutputContract;
@@ -91,6 +96,7 @@ export interface PlannedNode {
 	ownership?: string[];
 	read_paths?: string[];
 	write_paths?: string[];
+	write_scope_paths?: string[];
 	acceptance_criteria?: string[];
 	constraints?: string[];
 	output_contract?: OutputContract;
@@ -119,6 +125,7 @@ export interface GenerateRequest {
 	use_learned_constraints?: boolean;
 	collaboration_mode?: string;
 	failure_policy?: string;
+	write_scope_mode?: WriteScopeMode;
 	agents: RequestedAgent[];
 	project_cwd: string;
 	request_id?: string;
@@ -153,6 +160,8 @@ export interface PlanPreview {
 	workspace_strategy: WorkspaceStrategy;
 	collaboration_mode: ResolvedCollaborationMode;
 	failure_policy: FailurePolicy;
+	write_scope_mode?: WriteScopeMode;
+	write_scope_mode_source?: WriteScopeModeSource;
 	task: string;
 	goal?: string;
 	acceptance_criteria?: string[];
@@ -251,6 +260,8 @@ export interface RetainedFactoryDefinition {
 	cancel_grace_ms: number;
 	max_total_attempts: number;
 	max_total_attempts_source: DecisionPlan["max_total_attempts_source"];
+	write_scope_mode?: WriteScopeMode;
+	write_scope_mode_source?: WriteScopeModeSource;
 	warnings?: string[];
 	agents: RetainedFactoryNode[];
 }
@@ -275,6 +286,7 @@ export interface PreparedPlan {
 	form: "legacy" | "nodes";
 	collaborationMode: ResolvedCollaborationMode;
 	failurePolicy: FailurePolicy;
+	writeScope: ResolvedWriteScopeMode;
 	nodes: PlannedNode[];
 	readyTimeout: number;
 	taskTimeout?: number;
@@ -451,6 +463,10 @@ export function normalizeAgents(topology: "chain" | "team" | "graph", requested:
 		const rawWritePaths = optionalStringList(agent.write_paths, `write_paths for ${nodeId}`);
 		const read_paths = rawReadPaths ? (projectCwd ? normalizeOwnershipPaths(projectCwd, rawReadPaths, `read_paths for ${nodeId}`) : rawReadPaths) : undefined;
 		const write_paths = rawWritePaths ? (projectCwd ? normalizeOwnershipPaths(projectCwd, rawWritePaths, `write_paths for ${nodeId}`) : rawWritePaths) : undefined;
+		const rawWriteScopePaths = rawWritePaths && projectCwd ? normalizeWriteScopePaths(projectCwd, rawWritePaths, `write_paths for ${nodeId}`) : undefined;
+		const write_scope_paths = rawWriteScopePaths && write_paths && JSON.stringify(rawWriteScopePaths) !== JSON.stringify(write_paths)
+			? rawWriteScopePaths
+			: undefined;
 		const acceptance_criteria = optionalStringList(agent.acceptance_criteria, `acceptance_criteria for ${nodeId}`, 32);
 		const constraints = optionalStringList(agent.constraints, `constraints for ${nodeId}`, 32);
 		const output_contract = agent.output_contract !== undefined ? validateOutputContractSyntax(agent.output_contract, nodeId) : undefined;
@@ -493,6 +509,7 @@ export function normalizeAgents(topology: "chain" | "team" | "graph", requested:
 			...(ownership !== undefined ? { ownership } : {}),
 			...(read_paths !== undefined ? { read_paths } : {}),
 			...(write_paths !== undefined ? { write_paths } : {}),
+			...(write_scope_paths !== undefined ? { write_scope_paths } : {}),
 			...(acceptance_criteria !== undefined ? { acceptance_criteria } : {}),
 			...(constraints !== undefined ? { constraints } : {}),
 			...(output_contract !== undefined ? { output_contract } : {}),
@@ -767,6 +784,16 @@ export function preparePlan(
 	if (globalConfig.lanes !== undefined) {
 		throw new Error(`${globalConfigPath}: "lanes" is only supported in project .pi/bootstrap.json`);
 	}
+	if (request.write_scope_mode !== undefined && !(WRITE_SCOPE_MODES as readonly unknown[]).includes(request.write_scope_mode)) {
+		throw new Error(`write_scope_mode must be ${WRITE_SCOPE_MODES.join(" or ")}`);
+	}
+	const globalWriteScope = validateWriteScopeConfig(globalConfigPath, globalConfig.writeScope);
+	const projectWriteScope = validateWriteScopeConfig(projectConfigPath, projectConfig.writeScope);
+	const writeScope = resolveWriteScopeMode({
+		explicit: request.write_scope_mode,
+		project: projectWriteScope,
+		global: globalWriteScope,
+	});
 	const lanes = validateLaneConfig(projectConfigPath, projectConfig.lanes);
 	const launchEvidence = resolveLaunchTimeEvidence({
 		cwd,
@@ -836,7 +863,7 @@ export function preparePlan(
 		: undefined;
 	return {
 		topology: request.topology, task: request.task, cwd, cleanup, cleanupSettleMs, goal, acceptance_criteria, constraints,
-		form, collaborationMode, failurePolicy, nodes, readyTimeout, taskTimeout, dependencyWaitTimeout, livenessTimeout, cancelGrace,
+		form, collaborationMode, failurePolicy, writeScope, nodes, readyTimeout, taskTimeout, dependencyWaitTimeout, livenessTimeout, cancelGrace,
 		mapped, coms, worker, piBinary, commandNodeBinary, instances, inbound, outbound, attempts, ownershipSchedule,
 		decisionPlan, lanes, launchEvidence, learnedConstraints, allowedSkills, thinking, isolation,
 	};
@@ -870,6 +897,7 @@ function computePlanFingerprint(
 	launchEvidence?: LaunchTimeEvidence,
 	isolation?: Array<IsolationPolicy | null>,
 	legacyCommandModel = false,
+	writeScopeMode: WriteScopeMode = DEFAULT_WRITE_SCOPE_MODE,
 ): string {
 	if (!legacyCommandModel && nodes.every(node => node.kind === "command")) model = undefined;
 	const learnedConstraints = launchEvidence?.learned_constraints;
@@ -952,7 +980,7 @@ function computePlanFingerprint(
 				: null),
 		}
 		: {};
-	const resolved = { ...canonical, ...commandNodes, ...(allowedSkills ? { allowed_skills: allowedSkills } : {}), ...cleanupOptions, ...launchEvidenceCanonical, ...isolationCanonical };
+	const resolved = { ...canonical, ...commandNodes, ...(allowedSkills ? { allowed_skills: allowedSkills } : {}), ...cleanupOptions, ...launchEvidenceCanonical, ...isolationCanonical, ...(writeScopeMode !== DEFAULT_WRITE_SCOPE_MODE ? { write_scope_mode: writeScopeMode } : {}) };
 	if (request.topology === "graph") {
 		const graphCanonical = {
 			...resolved,
@@ -1000,10 +1028,10 @@ function computePlanFingerprint(
 function preparedFingerprint(
 	request: GenerateRequest,
 	model: { provider: string; id: string } | undefined,
-	{ cwd, nodes, readyTimeout, thinking, collaborationMode, failurePolicy, allowedSkills, decisionPlan, lanes, launchEvidence, isolation }: PreparedPlan,
+	{ cwd, nodes, readyTimeout, thinking, collaborationMode, failurePolicy, allowedSkills, decisionPlan, lanes, launchEvidence, isolation, writeScope }: PreparedPlan,
 	legacyCommandModel = false,
 ): string {
-	return computePlanFingerprint(request, cwd, nodes, readyTimeout, thinking, model, true, collaborationMode, failurePolicy, true, allowedSkills, decisionPlan, lanes, launchEvidence, isolation, legacyCommandModel);
+	return computePlanFingerprint(request, cwd, nodes, readyTimeout, thinking, model, true, collaborationMode, failurePolicy, true, allowedSkills, decisionPlan, lanes, launchEvidence, isolation, legacyCommandModel, writeScope.mode);
 }
 
 /** Fingerprint written before canonical fingerprints existed; only a legacy-form request can match one. */
@@ -1040,7 +1068,9 @@ export function buildPlanPreview(
 		...(lanes ? { lanes } : {}),
 		...(evidenceSummary.learned_constraints ? { learned_constraints: evidenceSummary.learned_constraints } : {}),
 		...(warnings.length ? { warnings } : {}),
-		topology: request.topology, workspace_strategy: WORKSPACE_STRATEGY, collaboration_mode: collaborationMode, failure_policy: failurePolicy, task: request.task,
+		topology: request.topology, workspace_strategy: WORKSPACE_STRATEGY, collaboration_mode: collaborationMode, failure_policy: failurePolicy,
+		...(prepared.writeScope.mode !== DEFAULT_WRITE_SCOPE_MODE || prepared.writeScope.source !== "built-in" ? { write_scope_mode: prepared.writeScope.mode, write_scope_mode_source: prepared.writeScope.source } : {}),
+		task: request.task,
 		...(goal !== undefined ? { goal } : {}),
 		...(acceptance_criteria !== undefined ? { acceptance_criteria } : {}),
 		...(effectiveConstraints !== undefined ? { constraints: effectiveConstraints } : {}),
@@ -1136,6 +1166,7 @@ function stagedPrereqDigest(prepared: PreparedPlan): string {
 		cleanup_settle_ms: prepared.cleanupSettleMs,
 		max_total_attempts: prepared.decisionPlan?.max_total_attempts ?? null,
 		lanes: prepared.lanes ?? null,
+		...(prepared.writeScope.mode !== DEFAULT_WRITE_SCOPE_MODE ? { write_scope_mode: prepared.writeScope.mode } : {}),
 		learned_constraints: evidenceSummary.learned_constraints ?? null,
 		nodes: prepared.mapped.map(({ node, def, extensions, resolvedModel, isolation }) => ({
 			node_id: node.node_id,
@@ -1321,7 +1352,7 @@ export function prepareFactoryDefinition(
 	sessionModel?: { provider: string; id: string; thinkingLevel?: string },
 ): RetainedFactoryDefinition {
 	const prepared = preparePlan(deps, request, sessionModel, true, "publication");
-	const { cwd, cleanup, cleanupSettleMs, goal, acceptance_criteria, constraints, form, collaborationMode, failurePolicy, readyTimeout, taskTimeout, dependencyWaitTimeout, livenessTimeout, cancelGrace, mapped, coms, decisionPlan, lanes } = prepared;
+	const { cwd, cleanup, cleanupSettleMs, goal, acceptance_criteria, constraints, form, collaborationMode, failurePolicy, writeScope, readyTimeout, taskTimeout, dependencyWaitTimeout, livenessTimeout, cancelGrace, mapped, coms, decisionPlan, lanes } = prepared;
 	validateFirstAttempts(prepared);
 	const warnings = closedLanePlanningWarnings(prepared.nodes, decisionPlan?.decisions, lanes, { factoryManaged: true });
 	return {
@@ -1333,6 +1364,8 @@ export function prepareFactoryDefinition(
 		liveness_timeout_ms: livenessTimeout ?? DEFAULT_LIVENESS_MS, cancel_grace_ms: cancelGrace ?? DEFAULT_CANCEL_GRACE_MS,
 		max_total_attempts: decisionPlan?.max_total_attempts ?? mapped.length,
 		max_total_attempts_source: decisionPlan?.max_total_attempts_source ?? "built-in",
+		write_scope_mode: writeScope.mode,
+		write_scope_mode_source: writeScope.source,
 		...(warnings.length ? { warnings } : {}),
 		agents: mapped.map<RetainedFactoryNode>(({ node, def, extensions, resolvedModel, isolation }) => {
 			if (node.kind === "command") {
@@ -1468,6 +1501,23 @@ export function prepareFromRetainedDefinition(
 		throw new Error(`${globalConfigPath}: "lanes" is only supported in project .pi/bootstrap.json`);
 	}
 	const lanes = validateLaneConfig(projectConfigPath, projectConfig.lanes);
+	const liveWriteScope = resolveWriteScopeMode({
+		project: validateWriteScopeConfig(projectConfigPath, projectConfig.writeScope),
+		global: validateWriteScopeConfig(globalConfigPath, globalConfig.writeScope),
+	});
+	const frozenWriteScopeMode = definition.write_scope_mode ?? DEFAULT_WRITE_SCOPE_MODE;
+	if (!(WRITE_SCOPE_MODES as readonly unknown[]).includes(frozenWriteScopeMode)) {
+		throw new Error(`Invalid retained write_scope_mode ${JSON.stringify(frozenWriteScopeMode)}`);
+	}
+	const frozenWriteScopeSource = definition.write_scope_mode_source ?? "built-in";
+	if (!(WRITE_SCOPE_MODE_SOURCES as readonly unknown[]).includes(frozenWriteScopeSource)) {
+		throw new Error(`Invalid retained write_scope_mode_source ${JSON.stringify(frozenWriteScopeSource)}`);
+	}
+	const writeScope: ResolvedWriteScopeMode = frozenWriteScopeMode === "blocking"
+		? { mode: "blocking", source: frozenWriteScopeSource }
+		: liveWriteScope.mode === "blocking"
+			? { mode: "blocking", source: liveWriteScope.source }
+			: { mode: frozenWriteScopeMode, source: frozenWriteScopeSource };
 	const launchEvidence = resolveLaunchTimeEvidence({
 		cwd,
 		constraints,
@@ -1664,6 +1714,7 @@ export function prepareFromRetainedDefinition(
 		form,
 		collaborationMode,
 		failurePolicy,
+		writeScope,
 		nodes,
 		readyTimeout,
 		taskTimeout,

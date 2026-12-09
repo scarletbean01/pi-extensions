@@ -2,6 +2,7 @@ import { attemptNumber } from "./review-plan.ts";
 import type { NodeAttemptCount } from "./contracts.ts";
 import { formatLearnedConstraintsSummary, type LearnedConstraintsSummary } from "./constraints.ts";
 import { formatRiskLaneSummary } from "./lanes.ts";
+import { formatWriteScopeSummary } from "./write-scope.ts";
 import { aggregateRun, executionFromResult, type CauseRef, type ExecutionState, type RunOutcome } from "./outcomes.ts";
 import { renderGraph } from "./graph-view.ts";
 import { nodeIdentity, nodeLabel, type BootstrapManifest, type CommandEvidence, type ReportEntry } from "./session-store.ts";
@@ -185,10 +186,11 @@ export function formatAgentStates(agents: AgentState[], topology?: BootstrapMani
 			? commandEvidenceBadge(agent.command_evidence, agent.command, agent.working_directory)
 			: "";
 		const laneBadge = agent.risk_lane ? ` [lane: ${formatRiskLaneSummary(agent.risk_lane)}]` : "";
+		const writeScopeBadge = agent.write_scope ? ` [write_scope: ${formatWriteScopeSummary(agent.write_scope)}]` : "";
 		const steeringBadge = agent.pending_steering || agent.consumed_steering
 			? ` [steering: ${agent.pending_steering ?? 0} pending, ${agent.consumed_steering ?? 0} consumed]`
 			: "";
-		return `- ${agent.instance_id} (${nodeIdentity(agent)}): ${agent.state}${heartbeat}${liveness}${wait}${duration}${cancelling}${outcome}${delivery}${handoffs}${edgeStates}${joinSummary}${checks}${agent.error ? ` — ${clip(agent.error)}` : ""}${reason} [execution ${agent.execution}${why}]${cmdBadge}${evidence}${ownership}${attempt}${unreviewed}${agent.last_verdict ? ` [last verdict: ${clip(agent.last_verdict)}]` : ""}${laneBadge}${steeringBadge}`;
+		return `- ${agent.instance_id} (${nodeIdentity(agent)}): ${agent.state}${heartbeat}${liveness}${wait}${duration}${cancelling}${outcome}${delivery}${handoffs}${edgeStates}${joinSummary}${checks}${agent.error ? ` — ${clip(agent.error)}` : ""}${reason} [execution ${agent.execution}${why}]${cmdBadge}${evidence}${ownership}${attempt}${unreviewed}${agent.last_verdict ? ` [last verdict: ${clip(agent.last_verdict)}]` : ""}${laneBadge}${writeScopeBadge}${steeringBadge}`;
 	}).join("\n");
 }
 
@@ -199,7 +201,7 @@ function formatReviewHistory(result: ReportEntry): string[] {
 	const counter = (number: number) => `${number}/${history.attempt_limit}`;
 	const verdicts = history.attempts.flatMap(attempt => attempt.verdict ? [`${counter(attempt.number)} ${clip(attempt.verdict)}`] : []);
 	return [
-		...history.attempts.map(attempt => `  - Attempt ${counter(attempt.number)}${attempt.unreviewed ? " (unreviewed)" : ""}: ${attempt.state} — ${clip(attempt.summary)}${attempt.risk_lane ? ` [lane: ${formatRiskLaneSummary(attempt.risk_lane)}]` : ""}`),
+		...history.attempts.map(attempt => `  - Attempt ${counter(attempt.number)}${attempt.unreviewed ? " (unreviewed)" : ""}: ${attempt.state} — ${clip(attempt.summary)}${attempt.risk_lane ? ` [lane: ${formatRiskLaneSummary(attempt.risk_lane)}]` : ""}${attempt.write_scope ? ` [write_scope: ${formatWriteScopeSummary(attempt.write_scope)}]` : ""}`),
 		...(verdicts.length ? [`  Verdict history: ${verdicts.join(" → ")}`] : []),
 		...(history.ended ? [`  Loop ended: ${clip(history.ended)}`] : []),
 	];
@@ -246,7 +248,8 @@ export function formatReportDigest(results: ReportEntry[], options: { runOutcome
 			const next = "next_steps" in result && result.next_steps?.length ? ` (next: ${clip(result.next_steps.join("; "), 160)})` : "";
 			const cmdBadge = result.command_evidence ? commandEvidenceBadge(result.command_evidence) : "";
 			const laneBadge = result.risk_lane ? ` [lane: ${formatRiskLaneSummary(result.risk_lane)}]` : "";
-			return `- ${resultLabel(result)}: ${reportStatus(result)} — ${clip(result.summary)}${reason ? ` — ${clip(reason)}` : ""}${causes}${cmdBadge}${undelivered}${next}${laneBadge}`;
+			const writeScopeBadge = result.write_scope ? ` [write_scope: ${formatWriteScopeSummary(result.write_scope)}]` : "";
+			return `- ${resultLabel(result)}: ${reportStatus(result)} — ${clip(result.summary)}${reason ? ` — ${clip(reason)}` : ""}${causes}${cmdBadge}${undelivered}${next}${laneBadge}${writeScopeBadge}`;
 		}),
 		...results.filter(result => result.review_history).flatMap(result => [
 			`Attempts for ${resultLabel(result)}:`, ...formatReviewHistory(result),
@@ -268,6 +271,7 @@ export function buildMarkdownReport(results: ReportEntry[], nodeCounts?: NodeAtt
 		if (isNotExecutedEntry(result)) {
 			lines.push(`### ${result.status === "cancelled" ? "🛑" : result.status === "skipped" ? "⏭️" : "⛔"} ${resultLabel(result)}`, `Status: ${result.status} (not executed)`, `Summary: ${result.summary}`);
 			if (result.risk_lane) lines.push(`Risk lane: ${formatRiskLaneSummary(result.risk_lane)}`);
+			if (result.write_scope) lines.push(`Write scope: ${formatWriteScopeSummary(result.write_scope)}`);
 			if (result.command_evidence) {
 				const ev = result.command_evidence;
 				lines.push(`Command: ${ev.command}${ev.args.length ? ` ${JSON.stringify(ev.args)}` : ""}`, `Working directory: ${ev.working_directory}`, `Exit result: ${exitSummary(ev)} (duration=${ev.duration_ms}ms, stdout=${ev.stdout_bytes}B, stderr=${ev.stderr_bytes}B${ev.process_group_killed ? `, pgid=${ev.process_group_id} killed` : ""}${ev.termination_error ? `, termination_error=${ev.termination_error}` : ""})`);
@@ -280,6 +284,7 @@ export function buildMarkdownReport(results: ReportEntry[], nodeCounts?: NodeAtt
 		const icon = status === "success" ? "✅" : status === "partial" || status === "needs_attention" ? "⚠️" : "❌";
 		lines.push(`### ${icon} ${resultLabel(result)}`, `Status: ${status}`, `Summary: ${result.summary}`);
 		if (result.risk_lane) lines.push(`Risk lane: ${formatRiskLaneSummary(result.risk_lane)}`);
+		if (result.write_scope) lines.push(`Write scope: ${formatWriteScopeSummary(result.write_scope)}`);
 		if (result.command_evidence) {
 			const ev = result.command_evidence;
 			lines.push(`Command: ${ev.command}${ev.args.length ? ` ${JSON.stringify(ev.args)}` : ""}`, `Working directory: ${ev.working_directory}`, `Exit result: ${exitSummary(ev)} (duration=${ev.duration_ms}ms, stdout=${ev.stdout_bytes}B, stderr=${ev.stderr_bytes}B${ev.process_group_killed ? `, pgid=${ev.process_group_id} killed` : ""}${ev.termination_error ? `, termination_error=${ev.termination_error}` : ""})`);
@@ -414,6 +419,7 @@ export function formatPlan(plan: PlanPreview, width = 100): string {
 		...(plan.cleanup ? [`  cleanup: ${plan.cleanup}${plan.cleanup === "on_success" ? ` (settle window ${plan.cleanup_settle_ms}ms)` : ""}`] : []),
 		...(plan.max_total_attempts !== undefined ? [`  max_total_attempts: ${plan.max_total_attempts} (${plan.max_total_attempts_source})`] : []),
 		...(plan.lanes ? [`  risk_lanes: contained=[${plan.lanes.contained.join(", ") || "none"}], closed=[${plan.lanes.closed.join(", ") || "none"}], unmatched=wide`] : []),
+		...(plan.write_scope_mode ? [`  write_scope: ${plan.write_scope_mode} (${plan.write_scope_mode_source})`] : []),
 		...(plan.warnings?.length ? plan.warnings.map(warning => `  warning: ${warning}`) : []),
 		...graph.split("\n"),
 	];

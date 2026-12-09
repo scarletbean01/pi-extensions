@@ -18,6 +18,8 @@ import {
 } from "./contracts.ts";
 import { requiredChecksOf } from "./evidence.ts";
 import { evaluateDecisionApprovalRiskLane, captureLaneSnapshot, laneBeforePath, prepareLaneSnapshot, writePreparedLaneSnapshot } from "./lanes.ts";
+import type { SnapshotOptions } from "./snapshot.ts";
+import { captureWriteScopeBefore, persistPreparedWriteScope, prepareWriteScopeCompletion, recordWriteScopeOnAttemptEnd, settleWriteScopeOnAbnormalEnd, writeScopeModeOf, type PreparedWriteScopeCompletion } from "./write-scope.ts";
 import { createHost, type HostExecutor } from "./host.ts";
 import {
 	claimHandoff, claimJoinHandoff, evaluateHandoff, evaluateJoinHandoff, findPendingReleaseOffer, handoffClaimPath, handoffNotification,
@@ -83,6 +85,8 @@ export interface CommandDriverOptions {
 	scheduleIdlePoll?: (kind: "cancel" | "predecessor", tick: () => void, intervalMs: number) => ReturnType<typeof setInterval>;
 	/** Test-only barrier awaited inside the pre-release loop before checking `release.json`. */
 	holdRelease?: Promise<void>;
+	/** Test-only snapshot options for write-scope observation. */
+	snapshotOptions?: SnapshotOptions;
 }
 
 const ALLOWED_COMMAND_ENV_VARS = new Set([
@@ -644,8 +648,22 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 		return false;
 	};
 
-	const recordFailure = (message: string, cfg = config) => {
+	const settleWriteScopeAbnormal = (cfg: WorkerConfig, reason: string, writerMaySurvive = false) => {
+		settleWriteScopeOnAbnormalEnd({
+			sessionDir: cfg.session_dir,
+			key: activeKey(cfg),
+			instanceId: cfg.instance_id,
+			attemptId: cfg.attempt_id ?? cfg.instance_id,
+			mode: writeScopeModeOf(cfg),
+			allowedPaths: cfg.write_scope_paths ?? cfg.write_paths ?? [],
+			reason,
+			...(writerMaySurvive ? { writerMaySurvive: true } : {}),
+		});
+	};
+
+	const recordFailure = (message: string, cfg = config, writerMaySurvive = false) => {
 		holdForAttention = true;
+		settleWriteScopeAbnormal(cfg, message, writerMaySurvive);
 		try { atomicJson(errorFile(cfg), { error: message }); } catch { /* ignore */ }
 		if (failurePolicyOf(cfg) === "fail_fast") {
 			try {
@@ -686,7 +704,7 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 		errMsg?: string,
 		commandEvidence?: CommandEvidence,
 		cfg = config,
-		settleOptions?: { suppressCapacityEscalation?: boolean },
+		settleOptions?: { suppressCapacityEscalation?: boolean; writerMaySurvive?: boolean },
 	) => {
 		const dispFile = dispositionPath(cfg.session_dir, activeKey(cfg));
 		if (state !== "needs_attention" && (ownershipAdmitted || existsSync(ownershipPath(cfg.session_dir, cfg.instance_id)))) {
@@ -717,6 +735,7 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 			} catch { /* ignore */ }
 		}
 		settleReviewDisposition(cfg, dispFile, settleOptions);
+		settleWriteScopeAbnormal(cfg, reason, settleOptions?.writerMaySurvive);
 		if (cfg !== config) config = cfg;
 		completed = true;
 		if (state === "needs_attention") {
@@ -736,12 +755,13 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 			message,
 			commandEvidence,
 			cfg,
+			{ writerMaySurvive: true },
 		);
 	};
 
 	const failClosedCancelError = (message: string, commandEvidence?: CommandEvidence, cfg = config) => {
 		if (cfg === config && completed) return;
-		recordFailure(message, cfg);
+		recordFailure(message, cfg, true);
 		endWithoutExecuting(
 			"needs_attention",
 			message,
@@ -749,6 +769,7 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 			message,
 			commandEvidence,
 			cfg,
+			{ writerMaySurvive: true },
 		);
 	};
 
@@ -862,6 +883,17 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 				// Fail closed on missing baseline snapshot when the decision node evaluates risk lanes.
 			}
 		}
+
+		try {
+			captureWriteScopeBefore({
+				sessionDir: config.session_dir,
+				projectCwd: config.project_cwd,
+				key: activeKey(config),
+				instanceId: config.instance_id,
+				attemptId: config.attempt_id ?? config.instance_id,
+				snapshotOptions: options.snapshotOptions,
+			});
+		} catch { /* warning-only observation best-effort */ }
 
 		const startedIso = new Date().toISOString();
 		const startMs = Date.now();
@@ -1194,6 +1226,18 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 				durable: durableReview,
 			});
 			if (gate.outcome === "blocked") {
+				try {
+					recordWriteScopeOnAttemptEnd({
+						sessionDir: config.session_dir,
+						projectCwd: config.project_cwd,
+						key: activeKey(config),
+						instanceId: config.instance_id,
+						attemptId: config.attempt_id ?? config.instance_id,
+						mode: writeScopeModeOf(config),
+						allowedPaths: config.write_scope_paths ?? config.write_paths ?? [],
+						snapshotOptions: options.snapshotOptions,
+					});
+				} catch { /* warning-only observation best-effort */ }
 				endWithoutExecuting("blocked", gate.blocked.reason, gate.blocked.causes, gate.blocked.reason, evidence, config, { suppressCapacityEscalation: true });
 				return;
 			}
@@ -1227,6 +1271,20 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 			}
 		}
 
+		let preparedWriteScope: PreparedWriteScopeCompletion | undefined;
+		try {
+			preparedWriteScope = prepareWriteScopeCompletion({
+				sessionDir: config.session_dir,
+				projectCwd: config.project_cwd,
+				key: activeKey(config),
+				instanceId: config.instance_id,
+				attemptId: config.attempt_id ?? config.instance_id,
+				mode: writeScopeModeOf(config),
+				allowedPaths: config.write_scope_paths ?? config.write_paths ?? [],
+				snapshotOptions: options.snapshotOptions,
+			});
+		} catch { /* warning-only observation best-effort */ }
+
 		const key = activeKey(config);
 		const path = resultPath(config.session_dir, key);
 		try {
@@ -1256,6 +1314,11 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 				result.detail = `${msg}\n${result.detail}`;
 				if (loop) stripDecisionVerdict(result, loop.field);
 			}
+		}
+		if (preparedWriteScope) {
+			try {
+				persistPreparedWriteScope(preparedWriteScope);
+			} catch { /* warning-only observation best-effort */ }
 		}
 
 		const completion = completionRecord(config, result, "pending", new Date().toISOString());
@@ -2074,7 +2137,7 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 						);
 					} catch (error) {
 						const reason = `unusable process group record on restart: ${errorMessage(error)}`;
-						endWithoutExecuting("needs_attention", reason, [{ node_id: config.node_id, state: "needs_attention", reason }], reason);
+						endWithoutExecuting("needs_attention", reason, [{ node_id: config.node_id, state: "needs_attention", reason }], reason, undefined, config, { writerMaySurvive: true });
 						return;
 					}
 					if (pgAlive(priorPgRecord.pgid, priorPgRecord.start_time)) {
@@ -2082,7 +2145,7 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 						const killed = await killPg(priorPgRecord.pgid, config.cancel_grace_ms ?? DEFAULT_CANCEL_GRACE_MS, priorPgRecord.start_time);
 						if (!killed || pgAlive(priorPgRecord.pgid, priorPgRecord.start_time)) {
 							const reason = `restarted command node found live orphaned process group ${priorPgRecord.pgid} and could not confirm termination`;
-							endWithoutExecuting("needs_attention", reason, [{ node_id: config.node_id, state: "needs_attention", reason }], reason);
+							endWithoutExecuting("needs_attention", reason, [{ node_id: config.node_id, state: "needs_attention", reason }], reason, undefined, config, { writerMaySurvive: true });
 							return;
 						}
 					}

@@ -20,6 +20,8 @@ import {
 import { decideAdmission, effectiveDependencyPolicy, executionFromResult, type AdmissionDecision, type CauseRef, type DispositionState, type ExecutionState, type NodeExecution } from "./outcomes.ts";
 import { awaitDirection, createRequest, directionProcess, findOpenRequest, inTransaction, openRequestDatabase, readDecisionDirection, recordDirectionDelivery, setReceiverWaiting, terminateNodeRequests, type DirectionReceiver } from "./factory-requests.ts";
 import { captureLaneSnapshot, evaluateDecisionApprovalRiskLane, laneBeforePath, prepareLaneSnapshot, writePreparedLaneSnapshot } from "./lanes.ts";
+import type { SnapshotFileCacheEntry, SnapshotOptions } from "./snapshot.ts";
+import { captureWriteScopeBefore, persistPreparedWriteScope, prepareWriteScopeCompletion, recordWriteScopeOnAttemptEnd, settleWriteScopeOnAbnormalEnd, writeScopeModeOf, type PreparedWriteScopeCompletion } from "./write-scope.ts";
 import { requiredChecksOf, upstreamRequiredChecks, verifyEvidence } from "./evidence.ts";
 import { inspectFactoryReleaseState, isFactoryTaskId, resolveCheckoutIdentity } from "./factory-evidence.ts";
 import {
@@ -111,6 +113,8 @@ export interface WorkerExtensionOptions {
 	holdRelease?: Promise<void>;
 	/** Test-only steering lock wait override in ms. */
 	steeringLockWaitMs?: number;
+	/** Test-only snapshot options for write-scope observation. */
+	snapshotOptions?: SnapshotOptions;
 }
 
 export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {}) {
@@ -186,6 +190,8 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 	/** Start of the attempt's execution clock, shifted forward by completed human waits. */
 	let startedAt: number | undefined;
 	const pendingChecks = new Map<string, StartedVerificationCheck>();
+	let writeScopeBeforeKey: string | undefined;
+	const writeScopeHashCache = new Map<string, SnapshotFileCacheEntry>();
 	const markActivity = () => {
 		const now = Date.now();
 		if (!config || !released || waitingForHumanSince !== undefined || activityAt === now) return;
@@ -374,11 +380,25 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 		return { cancelled: false };
 	};
 
+	const settleWriteScopeAbnormal = (cfg: WorkerConfig | undefined, reason: string, writerMaySurvive = false) => {
+		if (!cfg) return;
+		settleWriteScopeOnAbnormalEnd({
+			sessionDir: cfg.session_dir,
+			key: activeKey(cfg),
+			instanceId: cfg.instance_id,
+			attemptId: cfg.attempt_id ?? cfg.instance_id,
+			mode: writeScopeModeOf(cfg),
+			allowedPaths: cfg.write_scope_paths ?? cfg.write_paths ?? [],
+			reason,
+			...(writerMaySurvive ? { writerMaySurvive: true } : {}),
+		});
+	};
+
 	const failClosedCancelError = (message: string, ctx: { abort?: () => void; shutdown: () => void }, cfg = config) => {
 		holdForAttention = true;
-		recordFailure(message, cfg);
 		stopTimers();
 		ctx.abort?.();
+		recordFailure(message, cfg, cfg === config && started);
 		ctx.shutdown();
 	};
 
@@ -392,7 +412,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 		}
 	};
 
-	const recordCancelled = (reason: string, ctx: { shutdown: () => void }, settled = false, cfg = config) => {
+	const recordCancelled = (reason: string, ctx: { shutdown: () => void }, settled = false, cfg = config, writerMaySurvive = false) => {
 		if (!cfg || (cfg === config && completed)) return;
 		if (cfg === config && started && !settled && reason.startsWith("Cancelled by fail-fast policy")) return;
 		if (existsSync(resultPath(cfg.session_dir, activeKey(cfg)))) return;
@@ -412,6 +432,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 			} catch { /* project storage unavailable */ }
 		}
 		settleReviewDisposition(cfg, dispFile);
+		settleWriteScopeAbnormal(cfg, reason, writerMaySurvive);
 		if (ownershipAdmitted) persistOwnership("released");
 		closeOpenRequests(cfg, "cancelled");
 		completed = true;
@@ -441,7 +462,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 	const errorFile = (cfg = config!) => join(cfg.session_dir, `${activeKey(cfg)}.error.json`);
 	/** Written when the user replaces this worker's session, so a later /reload of the replacement never revives the worker role. */
 	const detachedFile = (cfg: WorkerConfig) => join(cfg.session_dir, `${cfg.instance_id}.detached.json`);
-	const recordFailure = (message: string, cfg = config) => {
+	const recordFailure = (message: string, cfg = config, writerMaySurvive = false) => {
 		if (!cfg) return;
 		if (cfg !== config) holdForAttention = true;
 		failureRecorded = true;
@@ -452,6 +473,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 			try { rmSync(unseenSteerPath(cfg), { force: true }); } catch { /* ignore */ }
 		}
 		closeOpenRequests(cfg, "failed");
+		settleWriteScopeAbnormal(cfg, message, writerMaySurvive);
 		try { atomicJson(errorFile(cfg), { error: message }); } catch { /* cleanup may have removed session files */ }
 		if (initialized && failurePolicyOf(cfg) === "fail_fast") {
 			try {
@@ -573,6 +595,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 			else atomicJson(destPath, record);
 		} catch { /* project storage unavailable */ }
 		settleReviewDisposition(cfg, destPath, options);
+		settleWriteScopeAbnormal(cfg, reason);
 		if (state !== "needs_attention" && (ownershipAdmitted || (cfg.predecessor && existsSync(ownershipPath(cfg.session_dir, cfg.instance_id))))) {
 			try { persistOwnership("released"); } catch { /* retain unusable ownership record */ }
 		}
@@ -859,8 +882,8 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 				const cancel = readCancellation();
 				if (cancel.error) { failClosedCancelError(cancel.error, ctx); return; }
 				if (cancel.cancelled) {
-					recordCancelled(cancel.reason ?? "Run or node cancelled", ctx);
 					if (!cancelAborted) { cancelAborted = true; ctx.abort(); }
+					recordCancelled(cancel.reason ?? "Run or node cancelled", ctx);
 					return;
 				}
 				if (checkAndApplyFailFast(ctx)) return;
@@ -947,8 +970,8 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 			const cancel = readCancellation();
 			if (cancel.error) { failClosedCancelError(cancel.error, ctx); return; }
 			if (cancel.cancelled) {
-				if (!started) recordCancelled(cancel.reason ?? "Run or node cancelled", ctx);
 				if (!cancelAborted) { cancelAborted = true; ctx.abort(); }
+				if (!started) recordCancelled(cancel.reason ?? "Run or node cancelled", ctx);
 			}
 		}, 1000);
 		cancelTimer.unref?.();
@@ -1025,8 +1048,8 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 				const cancel = readCancellation();
 				if (cancel.error) { failClosedCancelError(cancel.error, ctx); return; }
 				if (cancel.cancelled) {
-					recordCancelled(cancel.reason ?? "Run or node cancelled", ctx);
 					if (!cancelAborted) { cancelAborted = true; ctx.abort(); }
+					recordCancelled(cancel.reason ?? "Run or node cancelled", ctx);
 					return;
 				}
 				if (inboundSources.length > 1) {
@@ -1251,6 +1274,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 			// Pi normally builds a fresh runtime for these, so this state is already empty. If a runtime is
 			// ever reused, drop every trace of the old run so no hook injects its persona or task again.
 			detached = true; stopTimers(); unseenPollSteering.clear(); pendingChecks.clear(); parkedTools = undefined; completionReminderAttempt = undefined;
+			writeScopeBeforeKey = undefined; writeScopeHashCache.clear();
 			if (registeredDirectionConflict) {
 				pi.registerTool(completeToolDefinition(false));
 				registeredDirectionConflict = false;
@@ -2207,6 +2231,20 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 			recordCancelled(cancel.reason ?? "Run or node cancelled", ctx, false, config);
 			return;
 		}
+		const attemptKeyForScope = activeKey(config);
+		if (!completed && writeScopeBeforeKey !== attemptKeyForScope) {
+			writeScopeBeforeKey = attemptKeyForScope;
+			try {
+				captureWriteScopeBefore({
+					sessionDir: config.session_dir,
+					projectCwd: config.project_cwd,
+					key: attemptKeyForScope,
+					instanceId: config.instance_id,
+					attemptId: config.attempt_id ?? config.instance_id,
+					snapshotOptions: { ...options.snapshotOptions, fileHashCache: writeScopeHashCache },
+				});
+			} catch { /* warning-only observation best-effort */ }
+		}
 		const isFeedbackRevision = isLoopRevision && config.instance_id === loop.target;
 		const prevAttemptId = isLoopRevision ? attemptKey(config.review_plan, config.instance_id, activeAttempt - 1) : undefined;
 		const sourceNodeId = config.predecessor ? sourceNode(config, config.predecessor) : undefined;
@@ -2582,6 +2620,18 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 						durable: durableReview,
 					});
 					if (gate.outcome === "blocked") {
+						try {
+							recordWriteScopeOnAttemptEnd({
+								sessionDir: config.session_dir,
+								projectCwd: config.project_cwd,
+								key: activeKey(config),
+								instanceId: config.instance_id,
+								attemptId: config.attempt_id ?? config.instance_id,
+								mode: writeScopeModeOf(config),
+								allowedPaths: config.write_scope_paths ?? config.write_paths ?? [],
+								snapshotOptions: { ...options.snapshotOptions, fileHashCache: writeScopeHashCache },
+							});
+						} catch { /* warning-only observation best-effort */ }
 						endWithoutExecuting("blocked", gate.blocked.reason, gate.blocked.causes, gate.blocked.reason, config, { suppressCapacityEscalation: true });
 						if (predecessorTimer) { clearInterval(predecessorTimer); predecessorTimer = undefined; }
 						if (failFastTimer) { clearInterval(failFastTimer); failFastTimer = undefined; }
@@ -2615,6 +2665,21 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 						const msg = `Failed to capture post-attempt risk-lane snapshot: ${errorMessage(error)}`;
 						return { isError: true, content: [{ type: "text", text: msg }], details: { status: "error" } };
 					}
+				}
+				let preparedWriteScope: PreparedWriteScopeCompletion | undefined;
+				if (!existing) {
+					try {
+						preparedWriteScope = prepareWriteScopeCompletion({
+							sessionDir: config.session_dir,
+							projectCwd: config.project_cwd,
+							key: activeKey(config),
+							instanceId: config.instance_id,
+							attemptId: config.attempt_id ?? config.instance_id,
+							mode: writeScopeModeOf(config),
+							allowedPaths: config.write_scope_paths ?? config.write_paths ?? [],
+							snapshotOptions: { ...options.snapshotOptions, fileHashCache: writeScopeHashCache },
+						});
+					} catch { /* warning-only observation best-effort */ }
 				}
 				if (!existing) {
 					let claim: ReturnType<typeof claimOutcome>;
@@ -2654,6 +2719,11 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 							ctx.shutdown();
 							return { isError: true, content: [{ type: "text", text: msg }], details: { status: "error" } };
 						}
+					}
+					if (preparedWriteScope) {
+						try {
+							persistPreparedWriteScope(preparedWriteScope);
+						} catch { /* warning-only observation best-effort */ }
 					}
 				}
 				const completion = completionRecord(config, result, "pending", existing?.completed_at ?? new Date().toISOString());
@@ -3312,17 +3382,21 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 		if (!config || !initialized || completed || failureRecorded || event.reason === "reload") return;
 		const cancel = readCancellation();
 		if (cancel.error) {
-			if (!existsSync(errorFile())) recordFailure(cancel.error);
+			if (!existsSync(errorFile())) recordFailure(cancel.error, config, replaced && started);
 			return;
 		}
 		if (cancel.cancelled) {
-			recordCancelled(cancel.reason ?? "Run or node cancelled", { shutdown: () => {} });
+			recordCancelled(cancel.reason ?? "Run or node cancelled", { shutdown: () => {} }, false, config, replaced && started);
 			return;
 		}
 		// Keep a more specific error written earlier (possibly by a previous instance before a reload).
 		if (existsSync(errorFile())) return;
-		recordFailure(replaced
-			? `Worker session was replaced (/${event.reason}) before recording a result`
-			: "Worker exited before recording a result");
+		recordFailure(
+			replaced
+				? `Worker session was replaced (/${event.reason}) before recording a result`
+				: "Worker exited before recording a result",
+			config,
+			replaced && started,
+		);
 	});
 }

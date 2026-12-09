@@ -13,6 +13,7 @@ import {
 import type { ArtifactMetadata, OutputContract, RosterEntry, VerificationSummary } from "./contracts.ts";
 import type { HandoffTransport } from "./handoff.ts";
 import { HOST_BACKENDS, type HostBackendName, type HostNodeRef } from "./host-backend.ts";
+import { WRITE_SCOPE_MODES, type WriteScopeAssessment, type WriteScopeMode } from "./write-scope.ts";
 
 /**
  * Identities (see the bootstrap README): the run is the public `task_id`; a node is one planned assignment;
@@ -99,13 +100,14 @@ export type ReportEntry = ((BootstrapResult & { execution_state?: ExecutionState
 	kind?: NodeKind;
 	review_history?: ReportReviewHistory;
 	risk_lane?: RiskLaneAssessment;
+	write_scope?: WriteScopeAssessment;
 	undelivered_edges?: Array<{ destination: string; reason: string }>;
 };
 
 export interface ReportReviewHistory {
 	version: 1;
 	attempt_limit: number;
-	attempts: Array<{ number: number; state: ExecutionState; summary: string; verdict?: string; unreviewed?: boolean; risk_lane?: RiskLaneAssessment }>;
+	attempts: Array<{ number: number; state: ExecutionState; summary: string; verdict?: string; unreviewed?: boolean; risk_lane?: RiskLaneAssessment; write_scope?: WriteScopeAssessment }>;
 	/** Present on the decision node once the loop settles. */
 	ended?: string;
 }
@@ -160,6 +162,8 @@ export interface AgentLaunch {
 	read_paths?: string[];
 	/** Declared writable paths within project_cwd (advisory shared-cwd ownership). */
 	write_paths?: string[];
+	/** Lexical write-scope patterns (without resolving symlinks inside project_cwd). */
+	write_scope_paths?: string[];
 	/** Earlier conflicting writers (instance_ids) this node waits for in deterministic plan order. */
 	ownership_wait_for?: string[];
 }
@@ -213,6 +217,8 @@ export interface BootstrapManifest {
 	workspace_strategy?: WorkspaceStrategy;
 	/** Host backend selected when the run launched; absent on legacy runs (read as "herdr"). */
 	host_backend?: HostBackendName;
+	/** Write scope observation mode resolved at launch; absent on built-in default ("warning_only"). */
+	write_scope_mode?: WriteScopeMode;
 	task_id: string;
 	task: string;
 	topology: Topology;
@@ -312,7 +318,9 @@ export interface WorkerConfig {
 	ownership?: string[];
 	read_paths?: string[];
 	write_paths?: string[];
+	write_scope_paths?: string[];
 	ownership_wait_for?: string[];
+	write_scope_mode?: WriteScopeMode;
 	collaboration_mode?: ResolvedCollaborationMode;
 	failure_policy?: FailurePolicy;
 	node_acceptance_criteria?: string[];
@@ -764,6 +772,9 @@ function checkRunPolicies(raw: Record<string, unknown>): void {
 	if (raw.workspace_strategy !== undefined && raw.workspace_strategy !== WORKSPACE_STRATEGY) {
 		throw new Error(`Unsupported workspace_strategy ${JSON.stringify(raw.workspace_strategy)}: this release supports "${WORKSPACE_STRATEGY}" only. The record was left untouched`);
 	}
+	if (raw.write_scope_mode !== undefined && !(WRITE_SCOPE_MODES as readonly unknown[]).includes(raw.write_scope_mode)) {
+		throw new Error(`write_scope_mode must be ${WRITE_SCOPE_MODES.join(" or ")}`);
+	}
 }
 
 export function validateCommandString(value: unknown, field = "command"): string {
@@ -1199,7 +1210,7 @@ function validateStartupManifestFields(
 		if (entry.working_directory !== undefined && !isLexicallyContainedPath(projectCwd, entry.working_directory)) {
 			throw new Error("Command working_directory escapes project_cwd");
 		}
-		for (const field of ["read_paths", "write_paths"] as const) {
+		for (const field of ["read_paths", "write_paths", "write_scope_paths"] as const) {
 			const paths = entry[field];
 			if (paths === undefined) continue;
 			if (!Array.isArray(paths)) throw new Error(`${field} must be an array`);

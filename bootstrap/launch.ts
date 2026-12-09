@@ -19,6 +19,7 @@ import type { Host, HostPreflightResult } from "./host.ts";
 import { assertLaunchTimeEvidencePinned, launchTimeEvidenceFingerprintFields, summarizeLaunchTimeEvidence } from "./launch-evidence.ts";
 import { effectiveAllowedSkills, isProjectTrustedInStore, modelMatches } from "./model-utils.ts";
 import { WORKSPACE_STRATEGY } from "./ownership.ts";
+import { DEFAULT_WRITE_SCOPE_MODE } from "./write-scope.ts";
 import {
 	assertManagedSessionParent, replayPlanMismatchError, requiredString, validateRequiredArtifactPaths,
 	type PreparedLaunchData, type PreparedPlan, type ResolvedNodeIsolation, type RetainedFactoryDefinition,
@@ -214,7 +215,7 @@ export async function executePreparedLaunch(
 	const durable = !!params.durableWrites;
 	const {
 		cwd, cleanup, cleanupSettleMs, goal, acceptance_criteria, constraints, form,
-		collaborationMode, failurePolicy, nodes, readyTimeout, taskTimeout, dependencyWaitTimeout,
+		collaborationMode, failurePolicy, writeScope, nodes, readyTimeout, taskTimeout, dependencyWaitTimeout,
 		livenessTimeout, cancelGrace, mapped, coms, worker, piBinary, commandNodeBinary,
 		instances, inbound, outbound, attempts, ownershipSchedule, decisionPlan, lanes,
 		launchEvidence, learnedConstraints,
@@ -278,6 +279,7 @@ export async function executePreparedLaunch(
 				project_cwd: cwd, session_dir: sessionDir, workspace_id: workspaceId, coms_project: `boot-${taskId}`,
 				dispatcher_coms_name: dispatcher?.name, dispatcher_session_id: dispatcher?.session_id,
 				status: "launching", phase: "planned", token: randomUUID(), created_at: new Date().toISOString(), updated_at: new Date().toISOString(),
+				...(writeScope.mode !== DEFAULT_WRITE_SCOPE_MODE || writeScope.source !== "built-in" ? { write_scope_mode: writeScope.mode } : {}),
 				...(taskTimeout !== undefined ? { task_timeout_ms: taskTimeout } : {}),
 				...(dependencyWaitTimeout !== undefined ? { dependency_wait_timeout_ms: dependencyWaitTimeout } : {}),
 				...(livenessTimeout !== undefined ? { liveness_timeout_ms: livenessTimeout } : {}),
@@ -298,6 +300,7 @@ export async function executePreparedLaunch(
 						...(requiredChecksOf(node).length ? { required_checks: requiredChecksOf(node) } : {}),
 						...(node.read_paths !== undefined ? { read_paths: node.read_paths } : {}),
 						...(node.write_paths !== undefined ? { write_paths: node.write_paths } : {}),
+						...(node.write_scope_paths !== undefined ? { write_scope_paths: node.write_scope_paths } : {}),
 						...(waits.length ? { ownership_wait_for: waits } : {}),
 						...(effectiveTaskTimeout !== undefined ? { task_timeout_ms: effectiveTaskTimeout } : {}),
 						...(effectiveDepWait !== undefined ? { dependency_wait_timeout_ms: effectiveDepWait } : {}),
@@ -433,6 +436,7 @@ export async function executePreparedLaunch(
 						...(node.join_policy !== undefined ? { join_policy: node.join_policy } : {}),
 						collaboration_mode: collaborationMode,
 						failure_policy: failurePolicy,
+						...(writeScope.mode !== DEFAULT_WRITE_SCOPE_MODE || writeScope.source !== "built-in" ? { write_scope_mode: writeScope.mode } : {}),
 						// Chains and graphs hand results over durably: the source records an offer, the destination claims it before model work (handoff.ts).
 						...(prepared.topology === "chain" || prepared.topology === "graph" ? { handoff_protocol: HANDOFF_PROTOCOL } : {}),
 						startup_message: `bootstrap-start:${manifest.token}:${entry.instance_id}`, ready_timeout_ms: readyTimeout + nodes.length * 30_000 + 15_000,
@@ -448,6 +452,7 @@ export async function executePreparedLaunch(
 						...(node.ownership !== undefined ? { ownership: node.ownership } : {}),
 						...(node.read_paths !== undefined ? { read_paths: node.read_paths } : {}),
 						...(node.write_paths !== undefined ? { write_paths: node.write_paths } : {}),
+						...(node.write_scope_paths !== undefined ? { write_scope_paths: node.write_scope_paths } : {}),
 						...(waits.length ? { ownership_wait_for: waits } : {}),
 						...(node.acceptance_criteria !== undefined ? { node_acceptance_criteria: node.acceptance_criteria } : {}),
 						...(node.constraints !== undefined ? { node_constraints: node.constraints } : {}),
