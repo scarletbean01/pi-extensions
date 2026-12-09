@@ -4,7 +4,7 @@
 
 **Blocked by:** 06.
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [x] Passive status/report/steering observation never repairs or auto-cleans; repair and auto-cleanup are a separate seam.
 - [x] Cancellation, recovery, repair and cleanup keep the run-lock protocol, including the direct-run pre-lock cancellation intent that the readiness barrier observes.
