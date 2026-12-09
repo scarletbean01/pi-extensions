@@ -91,12 +91,52 @@ A view of one run’s nodes and edges, including their observed execution state.
 _Avoid_: Factory definition graph (for a specific run)
 
 **Node**:
-One planned assignment in a run, with its own ID, backed by an agent or a deterministic command (`kind: "command"`).
+One assignment in a **Run**, declared in the initial plan or instantiated by a **Parent node**, with its own ID, executed by a **Node runner** (such as a Pi **Agent**, a **Command node**, a **Delegate node**, or a **CI/CD node**).
 _Avoid_: Task (for the assignment), step, member
 
+**Node runner**:
+The execution backend bound to a **Node**'s kind, declaring its capabilities and running each **Attempt** within Bootstrap's shared lifecycle invariants.
+_Avoid_: Executor, plugin, driver
+
 **Command node**:
-A deterministic node (`kind: "command"`) executed directly as a spawn `argv` command without a Pi session or language model, recording real exit, signal, and process-group `command_evidence`.
+A deterministic **Node** (`kind: "command"`) executed directly as a spawn `argv` command without a Pi session or language model, recording real exit, signal, and process-group `command_evidence`.
 _Avoid_: Shell step, script hook
+
+**Delegate node**:
+A **Node** (`kind: "delegate"`) backed by an external local CLI coding harness run through a **Node runner** rather than a Pi **Agent**.
+_Avoid_: Wrapper node, delegate-wrapper, external agent
+
+**CI/CD node**:
+A **Node** (`kind: "cicd"`) that runs an external CI/CD operation through a provider-agnostic **Node runner**.
+_Avoid_: GitHub node, action step, pipeline hook
+
+**Root node**:
+A top-level **Node** declared in a **Run**'s initial plan at depth `0`, with no **Parent node**.
+_Avoid_: Master node, orchestrator
+
+**Parent node**:
+An active **Node** authorized by a **Delegation envelope** to decompose its assignment by instantiating **Child nodes** inside the same **Run** and synthesizing their reported results.
+_Avoid_: Manager node, supervisor, composite container
+
+**Child node**:
+A **Node** instantiated at runtime by a **Parent node** within its **Delegation envelope**, executing as a first-class **Node** of the same **Run** and reporting back to its parent. Distinct from a **Subagent**, which is a short-lived non-node Pi session.
+_Avoid_: Subagent (for a node of a run), worker child, sub-run
+
+**Delegation envelope**:
+The immutable plan-time bounds on a **Parent node**—its frozen child profile catalog, depth, fan-out, node, concurrency, and attempt ceilings, and delegatable **Write scope**—frozen in the run manifest and **Factory definition version**.
+_Avoid_: Spawn policy, dynamic config
+
+**Child expansion**:
+One durable, idempotent instantiation of a bounded batch of **Child nodes** (and optional intra-batch **Edges**) committed by a **Parent node** during an **Attempt**.
+_Avoid_: Dynamic mutation, sub-launch
+
+**Subtree**:
+A **Parent node** together with all **Child nodes** instantiated beneath it recursively within the same **Run**.
+_Avoid_: Subgraph run, nested run
+
+**Child wait**:
+The state of an active **Parent node** whose **Attempt** is blocked awaiting the terminal outcomes of a committed **Child expansion**. Distinct from **Parked** (between attempts) and **Human wait** (awaiting a **Direction request**); its duration counts toward the parent's subtree deadline except while an active descendant is in **Human wait**.
+_Avoid_: Parked (for an active parent awaiting children), child pause, suspended parent
 
 **Attempt**:
 One execution of a node. A revision is a new attempt of the same node by the same agent. (In a software factory, a launch attempt is a different thing: one try to launch an input as a run.)
@@ -119,7 +159,7 @@ A node with more than one inbound edge, which starts only once all of them are s
 _Avoid_: Merge (for the node kind), barrier
 
 **Decision node**:
-A node—backed by an agent or a command node—whose verdict routes the run: forward on approval, back to an earlier node on rejection.
+A **Node** whose **Node runner** supports verdicts—such as an **Agent**, **Command node**, **Delegate node**, or **CI/CD node**—routing the **Run** forward on approval or back to an earlier **Node** on rejection.
 _Avoid_: Gate, router
 
 **Verdict**:
@@ -162,8 +202,12 @@ _Avoid_: Purged factory, stopped factory, archived factory
 An accepted input whose receipt is retained permanently but which is removed from launch eligibility after direct human confirmation and commit-time revalidation.
 _Avoid_: Deleted input, cancelled run
 
+**Execution handle**:
+The durable record a **Node runner** publishes before starting work so cancellation and **Settlement** can verify whether local processes or external jobs can still act, independent of the **Host**.
+_Avoid_: Pidfile, pgid record, job handle
+
 **Settlement**:
-Reliable evidence that no original attempt, revision or in-flight tool of a run can still act. Settlement (or proof that a launch never released) is what frees a factory's capacity holds.
+Reliable evidence that no original **Attempt**, revision, in-flight local process, or external job of a **Run** can still act, tracked across local execution and external/remote axes. **Settlement** (or proof that a launch never released) is what frees a factory's **Capacity holds**.
 _Avoid_: Done, finished, closed
 
 **Operator clearance**:

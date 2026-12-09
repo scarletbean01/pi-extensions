@@ -2,9 +2,9 @@ import { randomUUID } from "node:crypto";
 import { buildFactoryPointerRow, buildFactoryVersionRow, buildStateRow, parseVersionToken, type StoredFactory } from "../bootstrap/factory-records.ts";
 import { errorMessage } from "../bootstrap/session-store.ts";
 import { validateDraftShape } from "./draft.ts";
+import { authorityMatches, requireAuthority } from "./authority.ts";
 import {
 	assertFactoryMutable,
-	authorityMatches,
 	digest,
 	ensureCurrentSchema,
 	ensureV6Schema,
@@ -12,7 +12,6 @@ import {
 	insertInitialControl,
 	loadFactoryVersionCatalog,
 	openWritableDb,
-	requireAuthority,
 	resolveBoundVersion,
 	schemaVersion,
 	selectDeletion,

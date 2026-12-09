@@ -1,5 +1,5 @@
-import { randomBytes, randomUUID } from "node:crypto";
-import { closeSync, constants, existsSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { closeSync, constants, existsSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -9,22 +9,14 @@ import type { NodeAttemptCount } from "../bootstrap/contracts.ts";
 import {
 	inspectFactoryReleaseState,
 	parseNormalizedFactoryManagedInfo,
-	PROVEN_NON_RELEASE_ERROR,
-	verifyFactoryNonReleaseEvidence,
-	verifyTerminallySupersededNonReleaseAttempt,
-	type StoredAttemptWithRowId,
 } from "../bootstrap/factory-evidence.ts";
 import {
-	buildAttemptRow,
-	buildCheckoutHoldRow,
-	buildFactoryHoldRow,
 	buildFactoryPointerRow,
 	buildFactoryVersionRow,
 	buildStateRow,
 	managerRecordDigest,
 	MISSING_DELETION_TABLE_ERROR,
 	parseVersionToken,
-	QUEUED_DISPOSITIONS,
 	sha256Hex,
 	stateRecordDigest,
 	VALID_HOLD_STATES,
@@ -70,118 +62,13 @@ import {
 	pathEntryExists,
 	readJson,
 	type BootstrapManifest,
-	type FactoryManagedInfo,
 } from "../bootstrap/session-store.ts";
-
-export const MAX_BRIEF_BYTES = 16 * 1024;
-export const MAX_QUEUED_INPUTS = 32;
-export const MAX_REFERENCE_BYTES = 256;
+import type { ManagerAuthority } from "./authority.ts";
 
 export type Definition = ReturnType<BootstrapService["prepareDefinition"]>;
 export type SessionModel = Parameters<BootstrapService["prepareDefinition"]>[1];
 
-export interface SessionBinding {
-	pi_session_id?: string;
-	pi_session_file?: string;
-}
-
-export interface ManagerAuthority {
-	readonly incarnation_id: string;
-}
-
-export interface AuthorityRecord {
-	incarnation_id: string;
-	secret_digest: string;
-	pi_session_id: string | null;
-	pi_session_file: string | null;
-	pid: number;
-	revoked: boolean;
-}
-
-const authorities = new WeakMap<ManagerAuthority, AuthorityRecord>();
-const revokedIncarnations = new Set<string>();
-
 export const digest = sha256Hex;
-
-function processIncarnation(pid: number): { boot: string; start: string } {
-	try {
-		const boot = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
-		const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
-		const afterCommand = stat.slice(stat.lastIndexOf(")") + 2).trim().split(/\s+/);
-		const start = afterCommand[19]; // proc stat field 22 (starttime)
-		if (!/^[0-9a-f-]{36}$/i.test(boot) || !/^\d+$/.test(start ?? "")) throw new Error("invalid process incarnation evidence");
-		return { boot, start };
-	} catch (error) {
-		throw new Error(`Cannot establish durable process incarnation identity for PID ${pid}; refusing management without boot and process-start evidence (${errorMessage(error)})`);
-	}
-}
-
-function managerIncarnationId(pid: number): string {
-	const identity = processIncarnation(pid);
-	return `${randomUUID()}|${identity.boot}|${pid}|${identity.start}`;
-}
-
-export function priorManagerCanStillRun(manager: StoredManager): boolean {
-	// A live Pi process may have replaced /new or /resume'd its session. Its old authority was
-	// explicitly revoked by the extension lifecycle, so PID identity alone must not strand takeover.
-	if (manager.pid === process.pid && revokedIncarnations.has(manager.incarnation_id)) return false;
-	const parts = manager.incarnation_id.split("|");
-	if (parts.length !== 4 || !/^[0-9a-f-]{36}$/i.test(parts[0]) || !/^[0-9a-f-]{36}$/i.test(parts[1]) || !/^\d+$/.test(parts[2]) || !/^\d+$/.test(parts[3])) throw new Error("Recorded manager incarnation identity is unavailable or damaged; refusing takeover");
-	if (Number(parts[2]) !== manager.pid) throw new Error("Recorded manager incarnation PID does not match manager record; refusing takeover");
-	const currentBoot = processIncarnation(process.pid).boot;
-	if (parts[1] !== currentBoot) return false;
-	try { return processIncarnation(manager.pid).start === parts[3]; }
-	catch (error) {
-		if (/ENOENT|ESRCH/.test(errorMessage(error))) return false;
-		throw error;
-	}
-}
-
-export function createManagerAuthority(binding?: SessionBinding): ManagerAuthority {
-	const incarnation_id = managerIncarnationId(process.pid);
-	const secret = randomBytes(32).toString("hex");
-	const handle: ManagerAuthority = Object.freeze({ incarnation_id });
-	authorities.set(handle, {
-		incarnation_id,
-		secret_digest: digest(secret),
-		pi_session_id: typeof binding?.pi_session_id === "string" && binding.pi_session_id.length > 0 ? binding.pi_session_id : null,
-		pi_session_file: typeof binding?.pi_session_file === "string" && binding.pi_session_file.length > 0 ? binding.pi_session_file : null,
-		pid: process.pid,
-		revoked: false,
-	});
-	return handle;
-}
-
-export function revokeManagerAuthority(authority: ManagerAuthority | undefined): void {
-	if (!authority) return;
-	const record = authorities.get(authority);
-	if (record) { record.revoked = true; revokedIncarnations.add(record.incarnation_id); }
-}
-
-export function requireAuthority(authority: unknown): AuthorityRecord {
-	if (!authority || typeof authority !== "object") {
-		throw new Error("Untrusted or missing managing session authority; explicitly resume management in an interactive Pi session");
-	}
-	const record = authorities.get(authority as ManagerAuthority);
-	if (!record) {
-		throw new Error("Untrusted managing session authority; authority cannot be forged or inherited from saved state");
-	}
-	if (record.revoked) {
-		throw new Error("Managing session authority has been closed or replaced; explicitly resume management in the active session");
-	}
-	return record;
-}
-
-export function authorityMatches(row: StoredManager, record: AuthorityRecord): boolean {
-	return (
-		!record.revoked
-		&& row.incarnation_id === record.incarnation_id
-		&& row.authority_digest === record.secret_digest
-		&& row.pi_session_id === record.pi_session_id
-		&& row.pi_session_file === record.pi_session_file
-		&& row.pid === record.pid
-	);
-}
 
 export type List = { action: "list"; all?: boolean; include_damaged?: boolean; busy_timeout_ms?: number };
 export type Identities = { action: "identities" };
@@ -422,71 +309,9 @@ export interface ClearanceEligibility {
 	consequences: string;
 }
 
-export const CLEARANCE_ACTION = "Record an operator clearance for this exact run: release both its factory capacity hold and its checkout hold, and retire its input from launch eligibility.";
-export const CLEARANCE_CONSEQUENCES = "VERIFY FIRST that no process of this run is still running; confirmation is your own assurance, the factory cannot check it. Past execution is not resolved: its recorded outcome and every source record are kept, no effect is undone, and nothing is launched or replayed on its behalf (intentional repetition needs a new submission). Effects of the original run on the checkout are unknown. If its work can still resume, it will conflict with whatever uses the checkout next. Confirmation never overrides evidence that conflicting work may still resume.";
-
-/** The current released attempt that owns the factory's capacity holds, if any. */
-export function heldReleasedAttempt(view: Pick<Inspection, "attempts">): AttemptSummary | undefined {
-	return view.attempts.find(item => !item.historical && item.release_authorized && item.state === "released");
-}
-
-/** Both holds must belong to exactly this attempt's run in this factory database. */
-export function assertOwnsBothHolds(db: DatabaseSync, factoryId: string, attempt: Pick<StoredAttempt, "attempt_id" | "task_id" | "canonical_checkout">, factoryDbPath: string, subject: string): { fHold: StoredFactoryHold; cHold: StoredCheckoutHold } {
-	const fHold = selectFactoryHold(db, factoryId);
-	const cHold = selectCheckoutHold(db, attempt.canonical_checkout);
-	if (!fHold || !cHold || fHold.attempt_id !== attempt.attempt_id || cHold.attempt_id !== attempt.attempt_id || fHold.task_id !== attempt.task_id || cHold.task_id !== attempt.task_id || cHold.factory_db_path !== realpathSync(factoryDbPath)) throw new Error(`${subject} does not own both capacity holds`);
-	return { fHold, cHold };
-}
-
 export interface AttentionItem { kind: "failed_run" | "uncertain" | "intervention" | "constraint_proposal" | "report_notice"; attempt_id?: string; input_id?: string; task_id?: string; request_id?: string; proposal_id?: string; reason: string }
 
 export type AttemptSettlement = SettlementObservations & { capacity_release: "held" | "released"; settled_at?: string; released_holds?: { factory_held_at: string; checkout_held_at: string } };
-
-const SETTLEMENT_PREFIX = "settlement:";
-export function encodeSettlement(obs: SettlementObservations, settledAt: string, holds: { factory_held_at: string; checkout_held_at: string }): string {
-	// The hold rows are deleted on settlement; their history is kept here, inside the digest-protected attempt record.
-	return SETTLEMENT_PREFIX + JSON.stringify({ ...obs, capacity_release: "released", settled_at: settledAt, released_holds: holds });
-}
-export function decodeSettlement(error: string | null): AttemptSettlement | undefined {
-	if (!error?.startsWith(SETTLEMENT_PREFIX)) return undefined;
-	try {
-		const value = JSON.parse(error.slice(SETTLEMENT_PREFIX.length)) as Partial<AttemptSettlement> | null;
-		const intents = ["none", "requested", "unknown"], closures = ["closed", "unknown"];
-		if (!value || typeof value !== "object"
-			|| !intents.includes(value.cancellation?.intent as string)
-			|| !closures.includes(value.resource_closure?.state as string)
-			|| value.execution_settlement?.state !== "settled" || typeof value.execution_settlement.reason !== "string"
-			|| value.capacity_release !== "released" || typeof value.settled_at !== "string"
-			|| typeof value.outcome !== "string" || !Array.isArray(value.attention)) return undefined;
-		return value as AttemptSettlement;
-	} catch { return undefined; }
-}
-
-function validObservations(value: unknown): value is SettlementObservations {
-	const obs = value as Partial<SettlementObservations> | null;
-	return Boolean(obs && typeof obs === "object"
-		&& ["none", "requested", "unknown"].includes(obs.cancellation?.intent as string)
-		&& ["closed", "unknown"].includes(obs.resource_closure?.state as string)
-		&& ["settled", "unsettled", "unknown"].includes(obs.execution_settlement?.state as string) && typeof obs.execution_settlement?.reason === "string"
-		&& typeof obs.outcome === "string" && Array.isArray(obs.resume_risk) && Array.isArray(obs.attention));
-}
-
-const CLEARANCE_PREFIX = "clearance:";
-export function encodeClearance(record: ClearanceRecord): string { return CLEARANCE_PREFIX + JSON.stringify(record); }
-export function decodeClearance(error: string | null): ClearanceRecord | undefined {
-	if (!error?.startsWith(CLEARANCE_PREFIX)) return undefined;
-	try {
-		const value = JSON.parse(error.slice(CLEARANCE_PREFIX.length)) as Partial<ClearanceRecord> | null;
-		if (!value || typeof value !== "object"
-			|| typeof value.cleared_at !== "string" || typeof value.reason !== "string" || !value.reason
-			|| typeof value.evidence !== "string" || !value.evidence || value.acknowledged_unknown_effects !== true
-			|| typeof value.prior_input_disposition !== "string" || !Array.isArray(value.missing_or_contradictory)
-			|| !validObservations(value.observations) || !value.source_records?.input || typeof value.source_records.input !== "object" || !value.source_records.factory_hold || !value.source_records.checkout_hold || !("managed_run" in value.source_records)
-			|| !value.released_holds
-			|| typeof value.released_holds.factory_held_at !== "string" || typeof value.released_holds.checkout_held_at !== "string") return undefined;
-		return value as ClearanceRecord;
-	} catch { return undefined; }
-}
 
 export interface InputReceipt {
 	factory_id: string;
@@ -787,7 +612,7 @@ export const MANAGED_RUN_TABLE_SQL = `
 	CREATE INDEX coord.managed_runs_checkout_key_idx ON managed_runs(checkout_key);
 `;
 
-export function validateToken(value: unknown, label: string, maxBytes = MAX_REFERENCE_BYTES): string {
+export function validateToken(value: unknown, label: string, maxBytes = 256): string {
 	if (typeof value !== "string" || value.length === 0) {
 		throw new Error(`${label} must be a non-empty literal token`);
 	}
@@ -801,27 +626,6 @@ export function validateToken(value: unknown, label: string, maxBytes = MAX_REFE
 		throw new Error(`${label} exceeds ${maxBytes} UTF-8 bytes`);
 	}
 	return value;
-}
-
-export function validateSubmissionReference(value: unknown): string {
-	return validateToken(value, "reference");
-}
-
-export function validateBrief(value: unknown): { brief: string; brief_bytes: number; brief_digest: string } {
-	if (typeof value !== "string") {
-		throw new Error("Brief must be plain UTF-8 text");
-	}
-	if (!value.isWellFormed()) {
-		throw new Error("Brief must be well-formed UTF-8 text");
-	}
-	if (value.trim().length === 0) {
-		throw new Error("Brief must be nonblank plain text");
-	}
-	const brief_bytes = Buffer.byteLength(value, "utf8");
-	if (brief_bytes > MAX_BRIEF_BYTES) {
-		throw new Error(`Brief exceeds the 16 KiB (${MAX_BRIEF_BYTES} UTF-8 bytes) limit (got ${brief_bytes} bytes)`);
-	}
-	return { brief: value, brief_bytes, brief_digest: digest(value) };
 }
 
 export function syncDirectory(path: string): void {
@@ -1520,35 +1324,6 @@ export function verifyInputRow(row: StoredInput, currentVersion?: string): Input
 	};
 }
 
-export function verifyAttemptRow(row: StoredAttempt, currentVersion?: string): AttemptSummary {
-	const validated = validateAttemptRow(row);
-	return {
-		attempt_id: validated.attempt_id,
-		factory_id: validated.factory_id,
-		input_id: validated.input_id,
-		bound_version: validated.bound_version,
-		...(currentVersion !== undefined ? { current_version: currentVersion } : {}),
-		request_id: validated.request_id,
-		task_id: validated.task_id,
-		canonical_checkout: validated.canonical_checkout,
-		state: validated.state,
-		release_authorized: validated.release_authorized === 1,
-		release_authorized_at: validated.release_authorized_at,
-		error: validated.state === "settled" || validated.state === "cleared" ? null : validated.error,
-		...(validated.state === "settled" && decodeSettlement(validated.error) ? { settlement: decodeSettlement(validated.error)! } : {}),
-		...(validated.state === "cleared" && decodeClearance(validated.error) ? { clearance: decodeClearance(validated.error)! } : {}),
-		...(validated.state === "proven_not_released" ? {
-			non_release_proof: { status: "proven" as const, reason: validated.error ?? "release permission was never committed" },
-			retry_eligibility: { eligible: true, reason: "attempt is durably fenced from release" },
-		} : {
-			non_release_proof: { status: "not_proven" as const, reason: validated.release_authorized === 1 ? "release permission was committed" : "authoritative non-release evidence is incomplete" },
-			retry_eligibility: { eligible: false, reason: validated.release_authorized === 1 ? "release permission was committed" : "authoritative non-release evidence is incomplete" },
-		}),
-		created_at: validated.created_at,
-		updated_at: validated.updated_at,
-	};
-}
-
 export const verifyFactoryHoldRow = validateFactoryHoldRow;
 export const verifyCheckoutHoldRow = validateCheckoutHoldRow;
 export const verifyManagedRunRow = validateManagedRunRow;
@@ -1590,59 +1365,6 @@ export function verifyEstablishedState(
 	}
 	verifyManagerRow(manager);
 	return { state: verifiedState, manager };
-}
-
-export function verifyQueueCompleteness(identity: Identity, inputs: StoredInput[], lastInputPosition: number, currentVersion?: string): InputReceipt[] {
-	const verified = inputs.map(row => verifyInputRow(row, currentVersion));
-	if (verified.length !== lastInputPosition) {
-		throw new Error(
-			`Factory storage corruption detected for "${identity.name}" (${identity.factory_id}): expected ${lastInputPosition} contiguous queued inputs, found ${verified.length}`,
-		);
-	}
-	for (let i = 0; i < verified.length; i++) {
-		if (verified[i]!.queue_position !== i + 1) {
-			throw new Error(
-				`Factory storage corruption detected for "${identity.name}" (${identity.factory_id}): missing or non-contiguous queue position ${i + 1}`,
-			);
-		}
-	}
-	return verified;
-}
-
-/** Active attempts are not waiting, except for a proven non-release that still needs explicit retry. */
-export function waitingInputs<T extends Pick<StoredInput, "input_id" | "disposition">>(inputs: readonly T[], attempts: readonly Pick<AttemptSummary, "input_id" | "state">[]): T[] {
-	const latestState = new Map(attempts.map(attempt => [attempt.input_id, attempt.state]));
-	return inputs.filter(input => QUEUED_DISPOSITIONS.has(input.disposition) || (input.disposition === "launching" && latestState.get(input.input_id) === "proven_not_released"));
-}
-
-/** The earliest waiting input keeps its place even if blocked or awaiting retry. */
-export function firstWaitingInput<T extends Pick<StoredInput, "input_id" | "disposition" | "queue_position">>(inputs: readonly T[], attempts: readonly Pick<AttemptSummary, "input_id" | "state">[]): T | undefined {
-	return waitingInputs(inputs, attempts).reduce<T | undefined>((head, input) => !head || input.queue_position < head.queue_position ? input : head, undefined);
-}
-
-export function queueOccupancy(inputs: readonly Pick<StoredInput, "input_id" | "disposition">[], attempts: readonly Pick<AttemptSummary, "input_id" | "state">[]): number {
-	const latestState = new Map<string, string>();
-	for (const attempt of attempts) latestState.set(attempt.input_id, attempt.state);
-	return inputs.filter(input => QUEUED_DISPOSITIONS.has(input.disposition) || (input.disposition === "launching" && ["reserved", "failed_before_release", "proven_not_released"].includes(latestState.get(input.input_id) ?? ""))).length;
-}
-
-export function verifyQueueSummary(
-	identity: Identity,
-	lastInputPosition: number,
-	inputCount: number,
-	minPos: number,
-	maxPos: number,
-): void {
-	if (inputCount !== lastInputPosition) {
-		throw new Error(
-			`Factory storage corruption detected for "${identity.name}" (${identity.factory_id}): expected ${lastInputPosition} queued inputs, found ${inputCount}`,
-		);
-	}
-	if (lastInputPosition > 0 && (minPos !== 1 || maxPos !== lastInputPosition)) {
-		throw new Error(
-			`Factory storage corruption detected for "${identity.name}" (${identity.factory_id}): missing or out-of-range queue positions (expected 1..${lastInputPosition}, got ${minPos}..${maxPos})`,
-		);
-	}
 }
 
 export function insertInitialControl(db: DatabaseSync, factoryId: string, timestamp: string): void {
@@ -2038,246 +1760,17 @@ export function openWritableWithOptionalCoord(mainPath: string, coordPath: strin
 	return { db, hasCoord };
 }
 
-export function selectAttemptsWithTokens(db: DatabaseSync, factoryId: string, currentVersion?: string): {
-	attempts: AttemptSummary[];
-	tokenDigests: Map<string, string | null>;
-	nonceDigests: Map<string, string | null>;
-	checkoutKeys: Map<string, string>;
-} {
-	const rows = db.prepare(
-		`SELECT attempt_id, factory_id, input_id, bound_version, request_id, task_id, canonical_checkout, checkout_key, state,
-			release_authorized, release_authorized_at, release_token_digest, release_nonce_digest, error, created_at, updated_at, record_digest
-		FROM factory_attempts WHERE factory_id = ? ORDER BY created_at ASC, rowid ASC`,
-	).all(factoryId) as StoredAttempt[];
-	const tokenDigests = new Map<string, string | null>();
-	const nonceDigests = new Map<string, string | null>();
-	const checkoutKeys = new Map<string, string>();
-	const attempts = rows.map(row => {
-		const summaryRow = verifyAttemptRow(row, currentVersion);
-		tokenDigests.set(row.attempt_id, row.release_token_digest);
-		nonceDigests.set(row.attempt_id, row.release_nonce_digest);
-		checkoutKeys.set(row.attempt_id, row.checkout_key);
-		return summaryRow;
-	});
-	return { attempts, tokenDigests, nonceDigests, checkoutKeys };
-}
-
-export function hasConsistentUnreleasedHoldBinding(params: {
-	attempt: Pick<StoredAttempt, "attempt_id" | "input_id" | "bound_version" | "request_id" | "task_id" | "canonical_checkout" | "checkout_key" | "release_authorized" | "release_authorized_at" | "release_token_digest" | "release_nonce_digest">;
-	input: InputReceipt;
-	fHold: StoredFactoryHold | undefined;
-	cHold: StoredCheckoutHold | undefined;
-	mRun: StoredManagedRun | undefined;
-	factoryId: string;
-	factoryName: string;
-	canonicalDb: string;
-	expectedHoldState: "reserved" | "failed_before_release";
-}): boolean {
-	const { attempt, input, fHold, cHold, mRun, factoryId, factoryName, canonicalDb, expectedHoldState } = params;
-	return Boolean(
-		attempt.release_authorized === 0
-		&& attempt.release_authorized_at === null
-		&& attempt.release_token_digest === null
-		&& attempt.release_nonce_digest === null
-		&& input.factory_id === factoryId
-		&& input.bound_version === attempt.bound_version
-		&& input.disposition === "launching"
-		&& fHold && cHold && mRun
-		&& fHold.state === expectedHoldState
-		&& cHold.state === expectedHoldState
-		&& fHold.attempt_id === attempt.attempt_id
-		&& fHold.input_id === attempt.input_id
-		&& fHold.request_id === attempt.request_id
-		&& fHold.task_id === attempt.task_id
-		&& cHold.attempt_id === attempt.attempt_id
-		&& cHold.input_id === attempt.input_id
-		&& cHold.request_id === attempt.request_id
-		&& cHold.task_id === attempt.task_id
-		&& cHold.factory_id === factoryId
-		&& cHold.factory_name === factoryName
-		&& cHold.factory_db_path === canonicalDb
-		&& cHold.canonical_checkout === attempt.canonical_checkout
-		&& cHold.checkout_key === attempt.checkout_key
-		&& mRun.attempt_id === attempt.attempt_id
-		&& mRun.factory_id === factoryId
-		&& mRun.factory_name === factoryName
-		&& mRun.factory_db_path === canonicalDb
-		&& mRun.input_id === attempt.input_id
-		&& mRun.request_id_digest === digest(attempt.request_id)
-		&& mRun.canonical_checkout === attempt.canonical_checkout
-		&& mRun.checkout_key === attempt.checkout_key
-	);
-}
-
-export function verifyTerminallySupersededRunRowInDb(
-	db: DatabaseSync,
-	runRow: StoredManagedRun,
-	factoryName: string,
-	factoryDbPath: string,
-	coordDbPath: string,
-	bootstrap: NonReleaseEvidenceReader,
-): boolean {
-	try {
-		const raw = db.prepare(
-			`SELECT rowid, attempt_id, factory_id, input_id, bound_version, request_id, task_id, canonical_checkout, checkout_key, state,
-				release_authorized, release_authorized_at, release_token_digest, release_nonce_digest, error, created_at, updated_at, record_digest
-			FROM main.factory_attempts WHERE attempt_id = ?`,
-		).get(runRow.attempt_id) as StoredAttemptWithRowId | undefined;
-		if (!raw) return false;
-		const attempt = validateAttemptRow(raw);
-		if (
-			attempt.factory_id !== runRow.factory_id
-			|| attempt.input_id !== runRow.input_id
-			|| attempt.task_id !== runRow.task_id
-			|| attempt.canonical_checkout !== runRow.canonical_checkout
-			|| attempt.checkout_key !== runRow.checkout_key
-			|| runRow.factory_name !== factoryName
-			|| runRow.factory_db_path !== factoryDbPath
-			|| runRow.request_id_digest !== digest(attempt.request_id)
-		) {
-			return false;
-		}
-		const inputRaw = db.prepare(
-			"SELECT input_id, factory_id, reference, queue_position, bound_version, disposition, brief, brief_bytes, brief_digest, accepted_at, record_digest FROM main.factory_inputs WHERE input_id = ?",
-		).get(attempt.input_id) as StoredInput | undefined;
-		if (!inputRaw) return false;
-		const inputRow = validateInputRow(inputRaw);
-		const meta: FactoryManagedInfo = {
-			version: 1,
-			factory_id: runRow.factory_id,
-			factory_name: factoryName,
-			input_id: attempt.input_id,
-			attempt_id: attempt.attempt_id,
-			request_id: attempt.request_id,
-			bound_version: attempt.bound_version,
-			canonical_checkout: attempt.canonical_checkout,
-			checkout_key: attempt.checkout_key,
-			state_db_path: factoryDbPath,
-			coord_db_path: coordDbPath,
-		};
-		if (!bootstrap.validateFactoryNonReleaseEvidence) return false;
-		const res = verifyTerminallySupersededNonReleaseAttempt({ db, attempt: raw, inputRow, meta });
-		return res.matched && res.ok;
-	} catch {
-		return false;
-	}
-}
-
-export function retireSupersededNonReleaseManagedRuns(
-	db: DatabaseSync,
-	params: {
-		factoryId: string;
-		factoryName: string;
-		factoryDbPath: string;
-		coordDbPath: string;
-		bootstrap: NonReleaseEvidenceReader;
-		inputId?: string;
-	},
-): { retired: number; kept: RetirementDiagnostic[] } {
-	const { factoryId, factoryName, factoryDbPath, coordDbPath, bootstrap, inputId } = params;
-	const rows = (inputId !== undefined
-		? db.prepare(
-			`SELECT rowid, attempt_id, factory_id, input_id, bound_version, request_id, task_id, canonical_checkout, checkout_key, state,
-				release_authorized, release_authorized_at, release_token_digest, release_nonce_digest, error, created_at, updated_at, record_digest
-			FROM main.factory_attempts WHERE factory_id = ? AND input_id = ? AND state = 'proven_not_released' ORDER BY created_at ASC, rowid ASC`,
-		).all(factoryId, inputId)
-		: db.prepare(
-			`SELECT rowid, attempt_id, factory_id, input_id, bound_version, request_id, task_id, canonical_checkout, checkout_key, state,
-				release_authorized, release_authorized_at, release_token_digest, release_nonce_digest, error, created_at, updated_at, record_digest
-			FROM main.factory_attempts WHERE factory_id = ? AND state = 'proven_not_released' ORDER BY created_at ASC, rowid ASC`,
-		).all(factoryId)) as StoredAttemptWithRowId[];
-	let retired = 0;
-	const kept: RetirementDiagnostic[] = [];
-	const recordKeptIfRowExists = (attemptId: string, taskId: string, reason: string) => {
-		try {
-			if (db.prepare("SELECT 1 AS x FROM coord.managed_runs WHERE task_id = ? OR attempt_id = ? LIMIT 1").get(taskId, attemptId)) {
-				kept.push({ attempt_id: attemptId, task_id: taskId, reason });
-			}
-		} catch {
-			kept.push({ attempt_id: attemptId, task_id: taskId, reason });
-		}
+export function attachPassiveCoordInTransaction(db: DatabaseSync, coordPath: string): { mainVersion: SchemaVer; coordVersion: number } {
+	db.exec("PRAGMA busy_timeout = 5000");
+	db.prepare("ATTACH DATABASE ? AS coord").run(coordPath);
+	db.exec("PRAGMA query_only = ON; BEGIN");
+	return {
+		mainVersion: schemaVersion(db),
+		coordVersion: Number(db.prepare("PRAGMA coord.user_version").get()?.user_version),
 	};
-	for (const raw of rows) {
-		try {
-			const attempt = validateAttemptRow(raw);
-			if (!bootstrap.validateFactoryNonReleaseEvidence) {
-				recordKeptIfRowExists(attempt.attempt_id, attempt.task_id, "Authoritative non-release evidence reader is unavailable");
-				continue;
-			}
-			const inputRaw = db.prepare(
-				"SELECT input_id, factory_id, reference, queue_position, bound_version, disposition, brief, brief_bytes, brief_digest, accepted_at, record_digest FROM main.factory_inputs WHERE input_id = ?",
-			).get(attempt.input_id) as StoredInput | undefined;
-			if (!inputRaw) {
-				recordKeptIfRowExists(attempt.attempt_id, attempt.task_id, `Input ${attempt.input_id} is missing`);
-				continue;
-			}
-			const inputRow = validateInputRow(inputRaw);
-			const meta: FactoryManagedInfo = {
-				version: 1,
-				factory_id: factoryId,
-				factory_name: factoryName,
-				input_id: attempt.input_id,
-				attempt_id: attempt.attempt_id,
-				request_id: attempt.request_id,
-				bound_version: attempt.bound_version,
-				canonical_checkout: attempt.canonical_checkout,
-				checkout_key: attempt.checkout_key,
-				state_db_path: factoryDbPath,
-				coord_db_path: coordDbPath,
-			};
-			const res = verifyTerminallySupersededNonReleaseAttempt({ db, attempt: raw, inputRow, meta });
-			if (!res.matched) {
-				// Normal proven_not_released rows waiting for retry are not superseded; only diagnose settled/cleared inputs with leftover unretired rows.
-				if (inputRow.disposition === "settled" || inputRow.disposition === "cleared") {
-					recordKeptIfRowExists(attempt.attempt_id, attempt.task_id, `Attempt ${attempt.attempt_id} has no later terminal sibling`);
-				}
-				continue;
-			}
-			if (!res.ok) {
-				recordKeptIfRowExists(attempt.attempt_id, attempt.task_id, res.reason);
-				continue;
-			}
-			if (!res.managedRunPresent) continue;
-			const deleted = db.prepare("DELETE FROM coord.managed_runs WHERE task_id = ? AND attempt_id = ?").run(attempt.task_id, attempt.attempt_id);
-			if (Number(deleted.changes) > 0) retired += Number(deleted.changes);
-		} catch (error) {
-			recordKeptIfRowExists(raw.attempt_id, raw.task_id, errorMessage(error));
-		}
-	}
-	return { retired, kept };
 }
 
-export function hasUnretiredSupersededManagedRun(factoryDbPath: string, coordPath: string, factoryId: string): boolean {
-	if (!databaseExists(factoryDbPath) || !databaseExists(coordPath)) return false;
-	assertNoSymlinkComponents(factoryDbPath);
-	assertNoSymlinkComponents(coordPath);
-	assertPassiveDatabase(coordPath);
-	const db = openPassiveDatabase(factoryDbPath);
-	try {
-		db.exec("PRAGMA busy_timeout = 5000");
-		db.prepare("ATTACH DATABASE ? AS coord").run(coordPath);
-		db.exec("PRAGMA query_only = ON; BEGIN");
-		if (schemaVersion(db) < 4 || Number(db.prepare("PRAGMA coord.user_version").get()?.user_version) !== 2) return false;
-		return Boolean(db.prepare(
-			`SELECT 1 AS x FROM coord.managed_runs m
-			JOIN main.factory_attempts a ON a.attempt_id = m.attempt_id
-			WHERE a.factory_id = ? AND a.state = 'proven_not_released' LIMIT 1`,
-		).get(factoryId));
-	} catch {
-		return false;
-	} finally {
-		db.close();
-	}
-}
-
-export function reconcileProvenNonRelease(db: DatabaseSync, factoryId: string, factoryDbPath: string, coordPath: string, factoryName: string, bootstrap: NonReleaseEvidenceReader): RetirementDiagnostic[] {
-	// Takeover is called only after the exact prior manager process is fenced. An intact reserved
-	// attempt can therefore be fenced too, but only with its exact run manifest/sidecar, both holds,
-	// managed-run association and no release marker. Marker absence alone is never proof.
-	const attempts = db.prepare(`SELECT attempt_id, factory_id, input_id, bound_version, request_id, task_id, canonical_checkout, checkout_key, state,
-		release_authorized, release_authorized_at, release_token_digest, release_nonce_digest, error, created_at, updated_at, record_digest
-		FROM factory_attempts WHERE factory_id = ? AND state IN ('failed_before_release', 'reserved', 'proven_not_released') ORDER BY created_at, rowid`).all(factoryId) as StoredAttempt[];
-	if (attempts.length === 0) return [];
+export function withAttachedCoordOnOpenDb<T>(db: DatabaseSync, coordPath: string, fn: (canonicalCoord: string) => T): T {
 	// ATTACH with a write-capable connection creates a missing database. Never let takeover turn
 	// lost coordination evidence into an empty store outside rollback.
 	assertNoSymlinkComponents(coordPath);
@@ -2295,105 +1788,31 @@ export function reconcileProvenNonRelease(db: DatabaseSync, factoryId: string, f
 		db.prepare("SELECT task_id FROM coord.checkout_holds LIMIT 0").all();
 		const continuity = inspectCoordContinuityReadOnly(coordPath, db);
 		if (continuity.error) throw new Error(`Cannot prove non-release with invalid coordination continuity: ${continuity.error}`);
-		const canonicalCoord = realpathSync(coordPath);
-		for (const raw of attempts) {
-			if (raw.state === "proven_not_released") continue;
-			const attempt = validateAttemptRow(raw);
-			const inputRaw = db.prepare("SELECT * FROM factory_inputs WHERE input_id = ?").get(attempt.input_id) as StoredInput | undefined;
-			if (!inputRaw) continue;
-			const input = validateInputRow(inputRaw);
-			const fh = selectFactoryHold(db, factoryId);
-			const ch = selectCheckoutHold(db, attempt.canonical_checkout);
-			if (!fh || !ch) continue;
-			const vf = validateFactoryHoldRow(fh);
-			const vc = validateCheckoutHoldRow(ch);
-			const run = db.prepare("SELECT * FROM coord.managed_runs WHERE task_id = ?").get(attempt.task_id) as StoredManagedRun | undefined;
-			if (!run) continue;
-			const verifiedRun = validateManagedRunRow(run);
-			if (!hasConsistentUnreleasedHoldBinding({
-				attempt,
-				input,
-				fHold: vf,
-				cHold: vc,
-				mRun: verifiedRun,
-				factoryId,
-				factoryName,
-				canonicalDb: factoryDbPath,
-				expectedHoldState: attempt.state as "reserved" | "failed_before_release",
-			})) continue;
-			const sessionDir = join(attempt.canonical_checkout, ".pi", "agent-sessions", attempt.task_id);
-			const releasePath = join(sessionDir, "release.json");
-			// Existing or unreadable release evidence is contradictory/unknown, never repair it.
-			try { if (pathEntryExists(releasePath)) continue; } catch { continue; }
-			try {
-				validateNonReleaseEvidence(attempt, factoryId, factoryName, factoryDbPath, canonicalCoord, bootstrap);
-			} catch { continue; }
-			const next = buildAttemptRow({ ...attempt, state: "proven_not_released", error: PROVEN_NON_RELEASE_ERROR, updated_at: new Date().toISOString() });
-			db.prepare("UPDATE factory_attempts SET state = ?, error = ?, updated_at = ?, record_digest = ? WHERE attempt_id = ? AND state = ? AND release_authorized = 0").run(next.state, next.error, next.updated_at, next.record_digest, next.attempt_id, attempt.state);
-			const nextFactoryHold = buildFactoryHoldRow({ ...vf, state: "failed_before_release", updated_at: next.updated_at });
-			db.prepare("UPDATE factory_holds SET state = ?, updated_at = ?, record_digest = ? WHERE factory_id = ? AND attempt_id = ?").run(nextFactoryHold.state, nextFactoryHold.updated_at, nextFactoryHold.record_digest, factoryId, attempt.attempt_id);
-			const nextCheckoutHold = buildCheckoutHoldRow({ ...vc, state: "failed_before_release", updated_at: next.updated_at });
-			db.prepare("UPDATE coord.checkout_holds SET state = ?, updated_at = ?, record_digest = ? WHERE canonical_checkout = ? AND attempt_id = ?").run(nextCheckoutHold.state, nextCheckoutHold.updated_at, nextCheckoutHold.record_digest, vc.canonical_checkout, attempt.attempt_id);
-		}
-		return retireSupersededNonReleaseManagedRuns(db, {
-			factoryId,
-			factoryName,
-			factoryDbPath,
-			coordDbPath: canonicalCoord,
-			bootstrap,
-		}).kept;
+		return fn(realpathSync(coordPath));
 	} finally { try { db.exec("DETACH DATABASE coord"); } catch { /* no attachment after a failed attach */ } }
 }
 
-// A reservation can be inspected before Bootstrap writes any files. Once launch has
-// failed, its exact persisted state still requires raw evidence even if the local
-// manifest (or the whole session directory) has disappeared. This is applicability,
-// not proof: only the authoritative evaluator below can establish non-release.
-export function requiresNonReleaseEvidence(attempt: { release_authorized: boolean | number; state: string; canonical_checkout: string; task_id: string }): boolean {
-	return !attempt.release_authorized && (
-		attempt.state === "proven_not_released"
-		|| attempt.state === "failed_before_release"
-		|| pathEntryExists(join(attempt.canonical_checkout, ".pi", "agent-sessions", attempt.task_id, "manifest.json"))
-	);
-}
-
-export function validateNonReleaseEvidence(attempt: Pick<StoredAttempt, "task_id" | "input_id" | "attempt_id" | "request_id" | "bound_version" | "canonical_checkout" | "checkout_key">, factoryId: string, factoryName: string, factoryDbPath: string, coordDbPath: string, bootstrap: NonReleaseEvidenceReader): void {
-	if (!bootstrap.validateFactoryNonReleaseEvidence) throw new Error("Authoritative non-release evidence reader is unavailable");
-	bootstrap.validateFactoryNonReleaseEvidence(attempt.task_id, { version: 1, factory_id: factoryId, factory_name: factoryName, input_id: attempt.input_id, attempt_id: attempt.attempt_id, request_id: attempt.request_id, bound_version: attempt.bound_version, canonical_checkout: attempt.canonical_checkout, checkout_key: attempt.checkout_key, state_db_path: factoryDbPath, coord_db_path: coordDbPath });
-}
-
-export function checkSelfSessionPreReleaseNonRelease(
-	attempt: Pick<StoredAttempt, "task_id" | "input_id" | "attempt_id" | "request_id" | "bound_version" | "canonical_checkout" | "checkout_key" | "release_authorized" | "release_authorized_at" | "release_token_digest" | "release_nonce_digest">,
-	factoryId: string,
-	factoryName: string,
-	factoryDbPath: string,
-	coordDbPath: string,
-	bootstrap: NonReleaseEvidenceReader,
-): { ok: true } | { ok: false; reason: string } {
-	if (attempt.release_authorized !== 0 || attempt.release_authorized_at !== null || attempt.release_token_digest !== null || attempt.release_nonce_digest !== null) {
-		return { ok: false, reason: "release permission metadata is present" };
+export function selectAttemptRowsWithTokens(db: DatabaseSync, factoryId: string): {
+	rows: StoredAttempt[];
+	tokenDigests: Map<string, string | null>;
+	nonceDigests: Map<string, string | null>;
+	checkoutKeys: Map<string, string>;
+} {
+	const rows = db.prepare(
+		`SELECT attempt_id, factory_id, input_id, bound_version, request_id, task_id, canonical_checkout, checkout_key, state,
+			release_authorized, release_authorized_at, release_token_digest, release_nonce_digest, error, created_at, updated_at, record_digest
+		FROM factory_attempts WHERE factory_id = ? ORDER BY created_at ASC, rowid ASC`,
+	).all(factoryId) as StoredAttempt[];
+	const tokenDigests = new Map<string, string | null>();
+	const nonceDigests = new Map<string, string | null>();
+	const checkoutKeys = new Map<string, string>();
+	for (const row of rows) {
+		const validated = validateAttemptRow(row);
+		tokenDigests.set(validated.attempt_id, validated.release_token_digest);
+		nonceDigests.set(validated.attempt_id, validated.release_nonce_digest);
+		checkoutKeys.set(validated.attempt_id, validated.checkout_key);
 	}
-	if (!bootstrap.validateFactoryPreReleaseAbortAndExit) {
-		return { ok: false, reason: "pre-release non-release evidence verifier is unavailable" };
-	}
-	return bootstrap.validateFactoryPreReleaseAbortAndExit(attempt.task_id, {
-		version: 1,
-		factory_id: factoryId,
-		factory_name: factoryName,
-		input_id: attempt.input_id,
-		attempt_id: attempt.attempt_id,
-		request_id: attempt.request_id,
-		bound_version: attempt.bound_version,
-		canonical_checkout: attempt.canonical_checkout,
-		checkout_key: attempt.checkout_key,
-		state_db_path: factoryDbPath,
-		coord_db_path: coordDbPath,
-	});
-}
-
-export function verifyHistoricalNonReleaseRun(attempt: StoredAttempt, factoryId: string, factoryName: string, factoryDbPath: string, coordDbPath: string, bootstrap: NonReleaseEvidenceReader): void {
-	if (attempt.state !== "proven_not_released" || attempt.release_authorized !== 0 || attempt.release_authorized_at !== null || attempt.release_token_digest !== null || attempt.release_nonce_digest !== null || attempt.error !== PROVEN_NON_RELEASE_ERROR) throw new Error(`Attempt ${attempt.attempt_id} is not an exact proven non-release history row`);
-	validateNonReleaseEvidence(attempt, factoryId, factoryName, factoryDbPath, coordDbPath, bootstrap);
+	return { rows, tokenDigests, nonceDigests, checkoutKeys };
 }
 
 export function selectFactoryHold(db: DatabaseSync, factoryId: string): StoredFactoryHold | undefined {

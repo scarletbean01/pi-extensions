@@ -2,8 +2,7 @@ import { existsSync, lstatSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { cancelPath, readRunCancelRecordSafe } from "../bootstrap/cancellation.ts";
-import { listProposalRows, proposalView, type ProposalEligibilityRecord } from "../bootstrap/constraint-proposals.ts";
-import { deriveNodeAttemptCountsFromIndex, readValidatedUpstreamIndex, upstreamIndexPath, type NodeAttemptCount } from "../bootstrap/contracts.ts";
+import { listProposalRows, proposalView } from "../bootstrap/constraint-proposals.ts";
 import {
 	evaluateTerminallySupersededStructure,
 	readAndValidateManagedManifest,
@@ -15,7 +14,6 @@ import {
 	MISSING_DELETION_TABLE_ERROR,
 	parseVersionToken,
 	VALID_HOLD_STATES,
-	validateAttemptRow,
 	type StoredAttempt,
 	type StoredCheckoutHold,
 	type StoredFactory,
@@ -54,17 +52,34 @@ import {
 	type SteeringRunContext,
 } from "../bootstrap/steering.ts";
 import {
-	assertNoSymlinkComponents,
-	authorityMatches,
+	firstWaitingInput,
+	MAX_QUEUED_INPUTS,
+	queueOccupancy,
+	validateSubmissionReference,
+	verifyQueueCompleteness,
+	verifyQueueSummary,
+} from "./admission.ts";
+import { authorityMatches, requireAuthority } from "./authority.ts";
+import { verifyConstraintProposalEligibility } from "./proposals.ts";
+import { reconciledRequests } from "./requests.ts";
+import {
 	checkSelfSessionPreReleaseNonRelease,
 	CLEARANCE_ACTION,
 	CLEARANCE_CONSEQUENCES,
-	databaseExists,
 	decodeClearance,
 	decodeSettlement,
+	requiresNonReleaseEvidence,
+	selectAttemptsWithTokens,
+	validateNonReleaseEvidence,
+	verifyAttemptRow,
+	verifyHistoricalNonReleaseRun,
+	verifyTerminallySupersededRunRowInDb,
+} from "./settlement.ts";
+import {
+	assertNoSymlinkComponents,
+	databaseExists,
 	digest,
 	FACTORY_RUNTIME_ASSUMPTIONS,
-	firstWaitingInput,
 	hasAcceptedInputs,
 	hasTable,
 	inspectCoordContinuityReadOnly,
@@ -72,15 +87,10 @@ import {
 	isFactoryStopped,
 	loadFactoryVersionCatalog,
 	loadReadCatalog,
-	MAX_QUEUED_INPUTS,
 	openPassiveReadTransaction,
-	queueOccupancy,
 	readFailure,
-	requireAuthority,
-	requiresNonReleaseEvidence,
 	resolveBoundVersion,
 	schemaVersion,
-	selectAttemptsWithTokens,
 	selectCheckoutHoldsForFactory,
 	selectCheckoutHoldsForIdentity,
 	selectDeletion,
@@ -95,18 +105,11 @@ import {
 	summary,
 	toDeletionInfo,
 	unmanagedFactoryError,
-	validateNonReleaseEvidence,
-	validateSubmissionReference,
 	validateToken,
-	verifyAttemptRow,
 	verifyEstablishedState,
-	verifyHistoricalNonReleaseRun,
 	verifyInputRow,
 	verifyPointerRow,
-	verifyQueueCompleteness,
-	verifyQueueSummary,
 	verifyStoredFactory,
-	verifyTerminallySupersededRunRowInDb,
 	withDeletionMetadata,
 	type AttemptSummary,
 	type AttentionItem,
@@ -131,6 +134,7 @@ import {
 	type ReadCatalog,
 	type VerifyManager,
 } from "./storage.ts";
+import { deriveAttemptNodeCounts } from "./telemetry.ts";
 
 function readSteeringProjectionForAttempt(attempt: AttemptSummary, expectedTokenDigest: string | null | undefined): SteeringProjection | undefined {
 	const sessionDir = join(attempt.canonical_checkout, ".pi", "agent-sessions", attempt.task_id);
@@ -498,42 +502,6 @@ function inspectCrossRootHoldProof(
 		return undefined;
 	} catch (error) {
 		return `Checkout hold for ${checkoutHold.task_id} failed release proof check: ${errorMessage(error)}`;
-	}
-}
-
-export function deriveAttemptNodeCounts(params: {
-	taskId: string;
-	sessionDir: string;
-	manifest?: Pick<BootstrapManifest, "version" | "status" | "session_dir_removed" | "pane_manifest">;
-	requirePresent: boolean;
-}): { node_counts?: NodeAttemptCount[]; node_counts_error?: string } {
-	const { taskId, sessionDir, manifest, requirePresent } = params;
-	if (manifest?.version === 1 || manifest?.session_dir_removed) return {};
-	let resolvedManifest = manifest;
-	if (!resolvedManifest) {
-		const mPath = join(sessionDir, "manifest.json");
-		try {
-			if (!pathEntryExists(mPath)) {
-				if (!pathEntryExists(upstreamIndexPath(sessionDir))) return {};
-				return { node_counts_error: `upstream-index.json exists for ${taskId} without a readable run manifest` };
-			}
-			resolvedManifest = parseManifest(readRegularJsonNoSymlink<unknown>(mPath, "run manifest.json"), taskId);
-		} catch (error) {
-			return { node_counts_error: `Unable to read run manifest for node counts (${taskId}): ${errorMessage(error)}` };
-		}
-		if (resolvedManifest.version === 1 || resolvedManifest.session_dir_removed) return {};
-	}
-	try {
-		const index = readValidatedUpstreamIndex(sessionDir, taskId, resolvedManifest.pane_manifest);
-		if (!index) {
-			if (requirePresent && (resolvedManifest.status === "applied" || resolvedManifest.status === "cleaned")) {
-				return { node_counts_error: `Missing upstream-index.json for released run ${taskId}` };
-			}
-			return {};
-		}
-		return { node_counts: deriveNodeAttemptCountsFromIndex(index, resolvedManifest.pane_manifest) };
-	} catch (error) {
-		return { node_counts_error: `Unusable upstream-index.json for ${taskId}: ${errorMessage(error)}` };
 	}
 }
 
@@ -1392,19 +1360,10 @@ export interface PassiveInspectionContext {
 	coordPath: string;
 	bootstrap: FactoryBootstrapService;
 	observeReleased?: FactoryOperationsOptions["observeReleased"];
-	reconciledRequests: (db: DatabaseSync, factoryId: string) => DirectionRequestView[];
-	verifyConstraintProposalEligibility: (
-		db: DatabaseSync,
-		factoryId: string,
-		runId: string,
-		attemptId: string,
-		evidenceRef: string,
-		storedEligibilityJson?: string | null,
-	) => { canonicalCheckout: string; factoryAttempt: StoredAttempt; eligibility: ProposalEligibilityRecord };
 }
 
 export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: PassiveReadRequest): unknown {
-	const { path, coordPath, bootstrap, observeReleased, reconciledRequests } = ctx;
+	const { path, coordPath, bootstrap, observeReleased } = ctx;
 	if (request.action !== "list" && request.action !== "identities" && request.action !== "inspect" && request.action !== "publication_target" && request.action !== "receipt" && request.action !== "verify_manager" && request.action !== "binding" && request.action !== "proposals") {
 		throw new Error("Unknown factory operation");
 	}
@@ -1747,7 +1706,7 @@ export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: 
 			checkoutBasis = { ...(stand.headBound ? {} : { version: stand.version }), head_bound: stand.headBound || !head };
 			let requests: DirectionRequestView[] | undefined;
 			let requestEvidenceError: string | undefined;
-			try { requests = reconciledRequests(db, factoryId); }
+			try { requests = reconciledRequests(db, path, bootstrap, factoryId); }
 			catch (error) { requestEvidenceError = errorMessage(error); }
 			let proposals: ReturnType<typeof proposalView>[] | undefined;
 			let proposalEvidenceError: string | undefined;
@@ -1918,7 +1877,7 @@ export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: 
 
 /** Read-only discovery for dispatcher tool activation; proposal admission still revalidates all evidence. */
 export function canProposeConstraintPassive(
-	ctx: Pick<PassiveInspectionContext, "path" | "verifyConstraintProposalEligibility">,
+	ctx: Pick<PassiveInspectionContext, "path" | "bootstrap">,
 	factoryId: string,
 	runId: string,
 ): boolean {
@@ -1929,8 +1888,8 @@ export function canProposeConstraintPassive(
 		if (selectDeletion(db, factoryId, schemaVersion(db))) return false;
 		const rows = db.prepare("SELECT * FROM factory_attempts WHERE factory_id = ? AND task_id = ? AND release_authorized = 1").all(factoryId, runId) as unknown as StoredAttempt[];
 		if (rows.length !== 1) return false;
-		const attempt = validateAttemptRow(rows[0]!);
-		ctx.verifyConstraintProposalEligibility(db, factoryId, runId, attempt.attempt_id, `attempt:${attempt.attempt_id}`);
+		const attempt = verifyAttemptRow(rows[0]!);
+		verifyConstraintProposalEligibility(ctx.bootstrap, db, factoryId, runId, attempt.attempt_id, `attempt:${attempt.attempt_id}`);
 		return true;
 	} catch { return false; }
 	finally { db?.close(); }
