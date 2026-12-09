@@ -51,6 +51,7 @@ function response(text: string, details: Record<string, unknown>, isError = fals
 
 type LegacyCommandToolExecutor = (name: string, args: Record<string, unknown>, options?: { signal?: AbortSignal }) => Promise<unknown>;
 type LegacyCommandToolResult = { isError?: boolean; content: Array<{ type: string; text?: string }> };
+// In Pi 1.8 executeTool returns {toolCall, result, isError}, but wakeViaComs expects top-level content; failed coms_send in bootstrap_recover therefore throws while reading content.map. ExtensionCommandContext has no executeTool, so /factory redeliver also fails. Both defects predate ticket 02 and remain follow-ups; preserve the legacy runtime behavior here.
 function commandWakeViaComs(ctx: ExtensionContext): ReturnType<typeof wakeViaComs> {
 	const candidate = (ctx as ExtensionContext & { executeTool?: unknown }).executeTool;
 	const executeTool = typeof candidate === "function" ? candidate as LegacyCommandToolExecutor : undefined;
@@ -1211,7 +1212,7 @@ export default function (pi: ExtensionAPI) {
 									action: target.action,
 									factoryId: target.factory_id,
 									factoryName: target.factory_name,
-									proposalId: target.proposal_id ?? proposalId,
+									proposalId: target.proposal_id,
 									text: target.text,
 									constraintId: target.constraint_id ?? target.assigned_constraint_id,
 									provenance: target.provenance,

@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { BootstrapService, HOST_LAUNCH_CONCURRENCY, launchCommand, normalizeAgents, shellQuote, STAGED_PLAN_MAX_BYTES, STAGED_PLAN_MAX_CLOCK_SKEW_MS, STAGED_PLAN_TTL_MS, type ExecResult, type GenerateRequest } from "./lifecycle.ts";
 import { scanAgents } from "./bootstrap-utils.ts";
 import { handoffClaimPath, offerHandoff } from "./handoff.ts";
-import type { Host, HostCloseResult, HostDiscoveredNode, HostLaunchNodeRequest, HostNodeExistence, HostNodeHandle, HostNodeTarget, HostPreflightResult } from "./host.ts";
+import type { Host, HostCloseResult, HostDiscoveredNode, HostExecutor, HostLaunchNodeRequest, HostNodeExistence, HostNodeHandle, HostNodeTarget, HostPreflightResult } from "./host.ts";
 import { modelMatches } from "./model-utils.ts";
 import { atomicJson, completionRecord, lockHeld, processAlive, publishExclusive, readJson, readStartupJson, readyPath, resultPath, withRunLock, type WorkerConfig } from "./session-store.ts";
 import { gate, probeCommand } from "./test-harness.ts";
@@ -95,6 +95,31 @@ function fixture(t: test.TestContext) {
 	const request: GenerateRequest = { task: "Test launch", topology: "team", project_cwd: cwd, agents: [{ name: "first", sub_task: "First task" }, { name: "second", sub_task: "Second task" }], ready_timeout_ms: 100 };
 	return { root, cwd, home, argsFile, options, service, request, calls, tabs, behavior, configs };
 }
+
+test("Host executor adapter honors caller timeouts without injecting a new default", async t => {
+	const f = fixture(t);
+	const observedTimeouts: Array<number | undefined> = [];
+	let hostExec: HostExecutor | undefined;
+	const service = new BootstrapService({
+		...f.options,
+		exec: async (_command, _args, options) => {
+			observedTimeouts.push(options.timeout);
+			return { code: 0, stdout: "", stderr: "" };
+		},
+		createHost: (backend, options) => {
+			hostExec = options.exec;
+			return { backend } as Host;
+		},
+	});
+	const hostForBackend = Reflect.get(service, "hostForBackend") as (backend: "herdr") => Host;
+	hostForBackend.call(service, "herdr");
+	assert.ok(hostExec);
+
+	await hostExec("probe", [], { timeoutMs: 60_000 });
+	await hostExec("probe", [], { timeout: 20_000, timeoutMs: 60_000 });
+	await hostExec("probe", [], {});
+	assert.deepEqual(observedTimeouts, [60_000, 20_000, undefined]);
+});
 
 test("preflight rejects an empty run before creating session files or tabs", async t => {
 	const f = fixture(t);

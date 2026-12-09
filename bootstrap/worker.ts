@@ -1158,11 +1158,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 		activeCtx = ctx;
 		const deadline = Date.now() + config.ready_timeout_ms;
 		while (!released) {
-			if (currentWorkerConfig() !== config) return;
-			if (options?.holdRelease) {
-				await options.holdRelease;
-				if (currentWorkerConfig() !== config) return;
-			}
+			if (options?.holdRelease) await options.holdRelease;
 			const preCancel = readCancellation();
 			if (preCancel.error) {
 				failClosedCancelError(preCancel.error, ctx);
@@ -1172,16 +1168,17 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 				recordCancelled(preCancel.reason ?? "Cancelled before release", ctx);
 				return;
 			}
-			if (existsSync(join(config.session_dir, "abort.json"))) throw new Error("Dispatcher aborted the bootstrap run");
-			const releasePath = join(config.session_dir, "release.json");
-			const managed = isManagedWorker(config);
+			const waitingConfig = currentWorkerConfig()!;
+			if (existsSync(join(waitingConfig.session_dir, "abort.json"))) throw new Error("Dispatcher aborted the bootstrap run");
+			const releasePath = join(waitingConfig.session_dir, "release.json");
+			const managed = isManagedWorker(waitingConfig);
 			if (managed ? pathEntryExists(releasePath) : existsSync(releasePath)) {
 				if (managed) {
-					authoritativeBrief = verifyFactoryReleaseAuthority(config);
-					requireManagedTaskInput(config);
+					authoritativeBrief = verifyFactoryReleaseAuthority(waitingConfig);
+					requireManagedTaskInput(waitingConfig);
 				} else {
 					const release = readJson<{ task_id: string; token: string; factory_managed?: unknown }>(releasePath);
-					if (release.task_id !== config.task_id || release.token !== config.token) throw new Error("Invalid bootstrap release token");
+					if (release.task_id !== waitingConfig.task_id || release.token !== waitingConfig.token) throw new Error("Invalid bootstrap release token");
 					if (release.factory_managed !== undefined) {
 						throw new Error("Contradictory release marker: factory_managed metadata on standalone run");
 					}
@@ -1276,27 +1273,26 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 			throw error;
 			}
 			config = parsedConfig;
-			{
-			const config = parsedConfig;
-			if (!parsedConfig.task_id || !parsedConfig.token || !/^a\d+-[a-z0-9-]+$/.test(parsedConfig.instance_id)) throw new Error("Invalid bootstrap child configuration");
+			const startupConfig = parsedConfig;
+			if (!startupConfig.task_id || !startupConfig.token || !/^a\d+-[a-z0-9-]+$/.test(startupConfig.instance_id)) throw new Error("Invalid bootstrap child configuration");
 			staticTopology = {
-				inbound: inboundEdgesOf(parsedConfig),
-				outbound: resolvedOutboundEdges(parsedConfig),
+				inbound: inboundEdgesOf(startupConfig),
+				outbound: resolvedOutboundEdges(startupConfig),
 			};
 			// The flag outlives /new, /resume and /fork: a reload of the replacement session is still not this run's worker.
 			try {
-				if (readJson<{ token?: string }>(detachedFile(parsedConfig)).token === parsedConfig.token) { detached = true; clearWorkerConfig(); return; }
+				if (readJson<{ token?: string }>(detachedFile(startupConfig)).token === startupConfig.token) { detached = true; clearWorkerConfig(); return; }
 			} catch { /* never replaced */ }
 			const active = pi.getActiveTools();
 			const registered = new Set(pi.getAllTools().map(tool => tool.name));
-			for (const tool of ["coms_send", ...parsedConfig.tools]) {
+			for (const tool of ["coms_send", ...startupConfig.tools]) {
 				if (!registered.has(tool)) throw new Error(`Required tool is unavailable: ${tool}`);
 			}
 			// Startup hooks run in extension order; Coms is loaded before this extension. Find the
 			// registration this process actually wrote so a collision cannot be mistaken for the
 			// pre-existing registry entry at the requested name.
 			type ComsRegistration = { pid?: number; name?: string; session_id?: string; endpoint?: string; model?: string; started_at?: string };
-			const registryDir = join(parsedConfig.coms_dir, "projects", parsedConfig.coms_project, "agents");
+			const registryDir = join(startupConfig.coms_dir, "projects", startupConfig.coms_project, "agents");
 			let ownRegistrations: ComsRegistration[] = [];
 			try {
 				ownRegistrations = readdirSync(registryDir).filter(file => file.endsWith(".json")).flatMap(file => {
@@ -1307,36 +1303,36 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 				});
 			} catch { /* Coms may not have created its registry directory */ }
 			ownRegistrations.sort((a, b) => (Date.parse(b.started_at ?? "") || 0) - (Date.parse(a.started_at ?? "") || 0));
-			const ownRegistration = ownRegistrations.find(entry => entry.name === parsedConfig.instance_id) ?? ownRegistrations[0];
-			const expectedRegistryPath = join(registryDir, `${parsedConfig.instance_id}.json`);
+			const ownRegistration = ownRegistrations.find(entry => entry.name === startupConfig.instance_id) ?? ownRegistrations[0];
+			const expectedRegistryPath = join(registryDir, `${startupConfig.instance_id}.json`);
 			if (!ownRegistration && !existsSync(expectedRegistryPath)) throw new Error("Coms did not register the expected child identity");
 			const registry = ownRegistration ?? readRegularJsonNoSymlink<ComsRegistration>(expectedRegistryPath, "Coms registry entry");
-			if (ownRegistration && typeof registry.name === "string" && registry.name !== parsedConfig.instance_id) {
-				throw new Error(`coms name collision: wanted ${config.instance_id}, got ${registry.name}`);
+			if (ownRegistration && typeof registry.name === "string" && registry.name !== startupConfig.instance_id) {
+				throw new Error(`coms name collision: wanted ${startupConfig.instance_id}, got ${registry.name}`);
 			}
-			if (registry.pid !== process.pid || registry.name !== config.instance_id || !registry.session_id || !registry.endpoint) throw new Error("Coms registry identity mismatch");
+			if (registry.pid !== process.pid || registry.name !== startupConfig.instance_id || !registry.session_id || !registry.endpoint) throw new Error("Coms registry identity mismatch");
 			ownComsIdentity = { session_id: registry.session_id, endpoint: registry.endpoint };
 			if (!ctx.model) throw new Error("No model was resolved for the child");
-			if (config.expected_model && !modelMatches(config.expected_model, `${ctx.model.provider}/${ctx.model.id}`)) throw new Error("Child model does not match the launch plan");
+			if (startupConfig.expected_model && !modelMatches(startupConfig.expected_model, `${ctx.model.provider}/${ctx.model.id}`)) throw new Error("Child model does not match the launch plan");
 			originalTools = [...active];
-			const includeDirectionConflict = Boolean(config.intervention && config.factory_managed);
+			const includeDirectionConflict = Boolean(startupConfig.intervention && startupConfig.factory_managed);
 			if (includeDirectionConflict !== registeredDirectionConflict) {
 				pi.registerTool(completeToolDefinition(includeDirectionConflict));
 				registeredDirectionConflict = includeDirectionConflict;
 			}
 			let initialTaskInput: TaskInputRecord | undefined;
-			const inputFile = taskInputPath(config.session_dir, attemptKey(config.review_plan, config.instance_id));
+			const inputFile = taskInputPath(startupConfig.session_dir, attemptKey(startupConfig.review_plan, startupConfig.instance_id));
 			if (existsSync(inputFile)) {
 				try {
 					initialTaskInput = parseTaskInput(readJson<unknown>(inputFile), {
-						...ownExpectation(config),
-						attempt_id: config.review_plan ? attemptKey(config.review_plan, config.instance_id) : config.attempt_id,
+						...ownExpectation(startupConfig),
+						attempt_id: startupConfig.review_plan ? attemptKey(startupConfig.review_plan, startupConfig.instance_id) : startupConfig.attempt_id,
 					});
 				} catch { /* corrupt/unreadable task input is surfaced on admission */ }
 			}
-			const briefMeta = formatAuthoritativeBriefWithMeta(config, initialTaskInput, staticTopology);
-			const mode = collaborationModeOf(config);
-			const tools = config.tools.length ? config.tools : active;
+			const briefMeta = formatAuthoritativeBriefWithMeta(startupConfig, initialTaskInput, staticTopology);
+			const mode = collaborationModeOf(startupConfig);
+			const tools = startupConfig.tools.length ? startupConfig.tools : active;
 			const baseTools = tools.filter(tool =>
 				!tool.startsWith("bootstrap_") &&
 				!tool.startsWith("factory_") &&
@@ -1346,13 +1342,13 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 				...baseTools,
 				"bootstrap_complete",
 				...(briefMeta.readInputActive ? ["bootstrap_read_input"] : []),
-				...(requiredChecksOf(config).length > 0 ? ["bootstrap_verify"] : []),
+				...(requiredChecksOf(startupConfig).length > 0 ? ["bootstrap_verify"] : []),
 				...(includeDirectionConflict ? ["bootstrap_request_direction"] : []),
 				...(mode !== "independent" ? active.filter(tool => tool.startsWith("coms_")) : []),
 			])]);
-			const readyMeta = resolveReadyHostMetadata(config, hostEnv ?? process.env);
+			const readyMeta = resolveReadyHostMetadata(startupConfig, hostEnv ?? process.env);
 			const ready: WorkerReady = {
-				version: 1, task_id: config.task_id, token: config.token, instance_id: config.instance_id,
+				version: 1, task_id: startupConfig.task_id, token: startupConfig.token, instance_id: startupConfig.instance_id,
 				pid: process.pid, name: registry.name, session_id: registry.session_id, endpoint: registry.endpoint,
 				model: `${ctx.model.provider}/${ctx.model.id}`, start_time: processStartTime(process.pid),
 				steering: 1,
@@ -1380,16 +1376,15 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 				return;
 			}
 			// Reload preserves the report from the original launch without replaying its startup command.
-			if (allowed && existsSync(readyPath(config.session_dir, config.instance_id))) {
-				const prior = parseWorkerReady(readJson<unknown>(readyPath(config.session_dir, config.instance_id)));
-				if (prior.task_id !== config.task_id || prior.token !== config.token || prior.instance_id !== config.instance_id) {
+			if (allowed && existsSync(readyPath(startupConfig.session_dir, startupConfig.instance_id))) {
+				const prior = parseWorkerReady(readJson<unknown>(readyPath(startupConfig.session_dir, startupConfig.instance_id)));
+				if (prior.task_id !== startupConfig.task_id || prior.token !== startupConfig.token || prior.instance_id !== startupConfig.instance_id) {
 					throw new Error("Previous readiness identity mismatch");
 				}
 				ready.kept_skills = prior.kept_skills;
 				ready.unmatched_skills = prior.unmatched_skills;
 			}
-			await finishStartup(ready, ctx, config);
-			}
+			await finishStartup(ready, ctx, startupConfig);
 		} catch (error) { failStartup(error, ctx); }
 	});
 
@@ -2453,9 +2448,10 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 			_update: unknown,
 			ctx: ExtensionToolContext,
 		): Promise<AgentToolResult<unknown>> {
-			const config = currentWorkerConfig();
-			if (config?.review_plan && !admitted) throw new Error("Bootstrap worker is parked or has no admitted work");
-			if (!config || !released) { completionRequested = completed; throw new Error("Bootstrap worker is not ready"); }
+			const initialConfig = currentWorkerConfig();
+			if (initialConfig?.review_plan && !admitted) throw new Error("Bootstrap worker is parked or has no admitted work");
+			if (!initialConfig || !released) { completionRequested = completed; throw new Error("Bootstrap worker is not ready"); }
+			let config: WorkerConfig = initialConfig;
 			if (delivered) return { content: [{ type: "text", text: "Result already persisted and delivered." }], details: { status: "saved" }, terminate: true };
 			if (completing) throw new Error("Completion is already in progress");
 			completing = true;
@@ -2679,6 +2675,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 						...(completion.result.artifacts ? { artifacts: completion.result.artifacts } : {}),
 						...(completion.result.verification ? { verification: completion.result.verification } : {}),
 					});
+					config = currentWorkerConfig()!;
 				}
 				completed = true;
 				clearSteeringTimer();
@@ -2709,6 +2706,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 						const exhausted = verdict === "reject"
 							? await reserveRevision(config.session_dir, config.task_id, config.review_plan!, loop, attempt + 1, Boolean(config.factory_managed))
 							: undefined;
+						config = currentWorkerConfig()!;
 						const lateDecision = readFinalization(config.session_dir, config.task_id, loop, loop.reviewer);
 						if (lateDecision) {
 							finalizeReview(config.session_dir, config.task_id, loop, attempt, undefined, lateDecision.finalized_by, { force: true });
@@ -2780,6 +2778,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 									target: ready.session_id,
 									prompt: notificationPrompt,
 								}, { signal }) as { isError?: boolean; content?: Array<{ type?: string; text?: string }>; result?: { content?: Array<{ type?: string; text?: string }> }; error?: string } | undefined;
+								config = currentWorkerConfig()!;
 								if (response?.isError) {
 									const parts = Array.isArray(response.content)
 										? response.content
@@ -2791,6 +2790,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 										|| "coms_send failed";
 								}
 							} catch (sendErr) {
+								config = currentWorkerConfig()!;
 								comsError = errorMessage(sendErr);
 							}
 							if (!hasToolsList && comsError && /^(?:Error:\s*)?(?:Tool\s+(?:"coms_send"|'coms_send'|coms_send)\s+not found|Unknown tool:\s*coms_send)$/i.test(comsError.trim())) {
@@ -2814,6 +2814,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 								signal,
 								env: hostEnv ?? process.env,
 							});
+							config = currentWorkerConfig()!;
 							if (!sendResult.delivered) {
 								comsError = sendResult.error ?? "coms_send failed";
 							}
@@ -2832,6 +2833,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 							env: hostEnv ?? process.env,
 						});
 					} catch (postOfferErr) {
+						config = currentWorkerConfig()!;
 						const reason = errorMessage(postOfferErr);
 						safeRecordOutcome("failed", reason);
 						return { sent: false, offer, ...(offer ? { transport: "failed" as const } : {}), error: reason };
@@ -2883,6 +2885,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 						}
 						try {
 							const edgeResult = await deliverHandoffEdge(dest, destinationAttempt, config.instance_id);
+							config = currentWorkerConfig()!;
 							if (edgeResult.sent) {
 								if (edgeResult.offer) queuedOffers.push(edgeResult.offer);
 								edgeDeliveries[dest] = {
@@ -2903,6 +2906,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 								failedEdges.push([dest, edgeResult.error]);
 							}
 						} catch (edgeError) {
+							config = currentWorkerConfig()!;
 							const message = errorMessage(edgeError);
 							const handoffId = edgeDeliveries[dest]?.handoff_id;
 							edgeDeliveries[dest] = {
@@ -2948,8 +2952,9 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 				const successor = config.successor;
 				let handoffOffer: HandoffOffer | undefined;
 				if (successor) {
-					const chainScope = config.review_plan ? config.instance_id : undefined;
+					const chainScope = config.review_plan || config.outbound_edges !== undefined ? config.instance_id : undefined;
 					const chainResult = await deliverHandoffEdge(successor, 1, chainScope);
+					config = currentWorkerConfig()!;
 					if (!chainResult.sent) throw new Error(chainResult.error);
 					handoffOffer = chainResult.offer;
 					completion.delivery = "sent";
@@ -2970,6 +2975,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 				};
 			} catch (error) {
 				// Nothing was persisted: the worker may keep working instead of being locked out of its tools.
+				config = currentWorkerConfig()!;
 				if (!completed) completionRequested = false;
 				const path = resultPath(config.session_dir, activeKey(config));
 				if (existsSync(path)) {

@@ -381,7 +381,6 @@ export function validateProposalRow(row: StoredConstraintProposal): StoredConstr
 			|| !row.file_sync_state || !FILE_SYNC_STATES.has(row.file_sync_state)
 			|| !isDigestOrMissing(row.expected_before_digest)
 			|| !SHA256_HEX.test(row.expected_after_digest ?? "")
-
 		) {
 			fail("confirmed proposal has missing or invalid commit fields");
 		}

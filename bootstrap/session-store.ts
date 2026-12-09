@@ -708,7 +708,7 @@ export function checkVersion(value: unknown, what: string, absentIsV1: boolean, 
 	if (typeof version !== "number" || !readable.includes(version)) {
 		throw new Error(`Unsupported ${what} version ${JSON.stringify(value)}${subject}: this release reads version${readable.length > 1 ? "s" : ""} ${readable.length === 2 ? readable.join(" and ") : readable.join(", ")}. The record was left untouched; inspect or clean it up with a release that supports it`);
 	}
-	return version as number;
+	return version;
 }
 
 /**

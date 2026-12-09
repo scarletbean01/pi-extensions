@@ -55,7 +55,7 @@ import {
 export { executableOnPath, launchCommand };
 
 export interface ExecResult { stdout: string; stderr: string; code: number; killed?: boolean; truncated?: boolean }
-export type Executor = (command: string, args: string[], options: { signal?: AbortSignal; timeout: number; cwd?: string; maxBuffer?: number }) => Promise<ExecResult>;
+export type Executor = (command: string, args: string[], options: { signal?: AbortSignal; timeout?: number; cwd?: string; maxBuffer?: number }) => Promise<ExecResult>;
 /**
  * One requested assignment. Either the legacy form (`name` is both the persona and the node ID) or the explicit form
  * (`persona` plus an optional `node_id`, which defaults to the persona name). `predecessor`/`successor` name node IDs.
@@ -1048,10 +1048,9 @@ export class BootstrapService {
 		return { key, attempt_id, current, expected: { ...expectationFor(manifest, entry), attempt_id } };
 	}
 
-	private readAttemptForCancel(manifest: BootstrapManifest, entry: AgentLaunch, problems: Map<string, string>, continueOnError = true) {
+	private readAttemptForCancel(manifest: BootstrapManifest, entry: AgentLaunch, problems: Map<string, string>) {
 		try { return this.attemptRecord(manifest, entry); }
 		catch (error) {
-			if (!continueOnError) throw error;
 			problems.set(entry.instance_id, `${nodeLabel(entry)}: ${errorMessage(error)}`);
 			return undefined;
 		}
@@ -1091,10 +1090,13 @@ export class BootstrapService {
 	}
 
 	private hostForBackend(backend: HostBackendName): Host {
-		const exec: HostExecutor = (command, args, options) => this.options.exec(command, args, {
-			...(options ?? {}),
-			timeout: options?.timeout ?? 15_000,
-		});
+		const exec: HostExecutor = (command, args, options) => {
+			const timeout = options?.timeout ?? options?.timeoutMs;
+			return this.options.exec(command, args, {
+				...(options ?? {}),
+				...(timeout !== undefined ? { timeout } : {}),
+			});
+		};
 		return (this.options.createHost ?? createHost)(backend, { exec, env: this.env });
 	}
 
@@ -2916,7 +2918,7 @@ export class BootstrapService {
 						const nowIso = new Date(this.now()).toISOString();
 						const graceMs = manifest.cancel_grace_ms ?? DEFAULT_CANCEL_GRACE_MS;
 						try {
-							this.persistPreReleaseCancel(manifest, manifest.error, "run", manifest.pane_manifest, nowIso, graceMs, true, new Map(), false);
+							this.persistPreReleaseCancel(manifest, manifest.error, "run", manifest.pane_manifest, nowIso, graceMs, true, new Map());
 						} catch { /* best effort */ }
 					}
 					if (!preservePersistedManifests) {
@@ -3953,7 +3955,7 @@ export class BootstrapService {
 				let cancelledRejection: Disposition | undefined;
 				if (loop && finalization?.finalized_by === "dispatcher" && existsSync(dispositionFile)) {
 					try {
-						cancelledRejection = this.readCancelledRejection(manifest, entry, loop, attemptId ?? key, completion.result, finalization);
+						cancelledRejection = this.readCancelledRejection(manifest, entry, loop, key, completion.result, finalization);
 					} catch (error) {
 						state.error = errorMessage(error);
 						workerErrors.push(`${label}: ${state.error}`);
@@ -5239,7 +5241,7 @@ export class BootstrapService {
 						try {
 							const comp = parseCompletion(readJson<unknown>(predResPath), predRecord.expected);
 							const reviewLoop = reviewLoopFor(manifest.review_plan, pred.instance_id);
-							const cancelledDisp = reviewLoop && this.readCancelledRejection(manifest, pred, reviewLoop, predRecord.attempt_id ?? predRecord.key, comp.result);
+							const cancelledDisp = reviewLoop && this.readCancelledRejection(manifest, pred, reviewLoop, predRecord.key, comp.result);
 							if (cancelledDisp) {
 								predExec = cancelledDisp;
 							} else if (reviewLoop && reviewLoop.reviewer === pred.instance_id && !reviewLoop.members.includes(entry.instance_id)) {
@@ -5321,7 +5323,6 @@ export class BootstrapService {
 		graceMs: number,
 		writeDispositions: boolean,
 		problems: Map<string, string>,
-		continueOnAttemptError = true,
 	): void {
 		if (scope === "run") {
 			writeRunCancelRecord(manifest.session_dir, { run_id: manifest.task_id, reason, requestedAt: nowIso, graceMs });
@@ -5330,7 +5331,7 @@ export class BootstrapService {
 			}
 		}
 		for (const entry of entries) {
-			const attempt = this.readAttemptForCancel(manifest, entry, problems, continueOnAttemptError);
+			const attempt = this.readAttemptForCancel(manifest, entry, problems);
 			if (!attempt) continue;
 			const { key, attempt_id } = attempt;
 			writeCancelRecord(manifest.session_dir, { identity: this.cancelIdentity(manifest, entry), scope, reason, requestedAt: nowIso, graceMs });
@@ -5638,7 +5639,7 @@ export class BootstrapService {
 					try {
 						const finalization = readFinalization(manifest.session_dir, manifest.task_id, loop, entry.instance_id, manifest.topology, manifest.version);
 						if (finalization) {
-							if (this.readCancelledRejection(manifest, entry, loop, attempt_id ?? key, completedResult, finalization)) {
+							if (this.readCancelledRejection(manifest, entry, loop, key, completedResult, finalization)) {
 								already_settled.push(entry.node_id);
 								if (forceClose && entry.status !== "closed" && entry.status !== "planned") forceCloseTargets.push(entry);
 							} else {
