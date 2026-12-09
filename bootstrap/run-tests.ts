@@ -4,10 +4,11 @@
  *   node bootstrap/run-tests.ts deterministic   # unit/service/worker tests: temp files, fake Herdr, no real Pi
  *   node bootstrap/run-tests.ts runtime         # installed Pi/Coms in RPC mode, isolated state, fake local provider
  *   node bootstrap/run-tests.ts live            # independent opt-ins: real Herdr or an isolated hc core
- *   node bootstrap/run-tests.ts all             # deterministic + runtime (never live)
+ *   node bootstrap/run-tests.ts typecheck       # strict production typecheck against installed Pi declarations
+ *   node bootstrap/run-tests.ts all             # deterministic + runtime (never live or typecheck)
  *
- * Flags: --strict (same as PI_BOOTSTRAP_TEST_STRICT=1: missing capabilities fail instead of being skipped), --timeout-ms <n>.
- * Files are assigned to suites by name: `live-*.test.ts`, `runtime-*.test.ts`, everything else `*.test.ts` is deterministic.
+ * Flags: --strict (same as PI_BOOTSTRAP_TEST_STRICT=1 for missing capabilities), --timeout-ms <n>.
+ * Files are assigned to test suites by name: `live-*.test.ts`, `runtime-*.test.ts`, everything else `*.test.ts` is deterministic.
  * Exit status 0 means every selected test passed; skipped tests are printed as UNVERIFIED and are not coverage.
  */
 import { readdirSync } from "node:fs";
@@ -15,11 +16,13 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isolatedPiEnvironment, spawnGroup } from "./test-harness.ts";
 import { HC_LIVE_FILE, HC_LIVE_FINDINGS_DIR, HC_LIVE_GATE, HC_LIVE_ONLY, hcLiveEnabled } from "./test-support/hc-live-env.ts";
+import { runTypecheck } from "./test-support/typecheck-suite.ts";
 
-export const SUITES = ["deterministic", "runtime", "live"] as const;
+export const SUITES = ["deterministic", "runtime", "live", "typecheck"] as const;
+export const ALL_SUITES = ["deterministic", "runtime"] as const;
 export type Suite = typeof SUITES[number];
 
-const DEFAULT_TIMEOUT_MS: Record<Suite, number> = { deterministic: 180_000, runtime: 300_000, live: 600_000 };
+const DEFAULT_TIMEOUT_MS: Record<Suite, number> = { deterministic: 180_000, runtime: 300_000, live: 600_000, typecheck: 300_000 };
 
 export function classifyTestFile(name: string): Suite | undefined {
 	if (!name.endsWith(".test.ts")) return undefined;
@@ -29,6 +32,7 @@ export function classifyTestFile(name: string): Suite | undefined {
 }
 
 export function suiteFiles(dir: string, suite: Suite): string[] {
+	if (suite === "typecheck") return [];
 	return readdirSync(dir).filter(name => classifyTestFile(name) === suite).sort();
 }
 
@@ -62,6 +66,17 @@ function notRun(options: SuiteOptions, files: string[], reason: string): SuiteRe
 }
 
 export async function runSuite(options: SuiteOptions): Promise<SuiteResult> {
+	if (options.suite === "typecheck") {
+		const result = await runTypecheck({
+			projectRoot: resolve(options.dir, ".."),
+			env: options.env,
+			strict: options.strict,
+			timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS.typecheck,
+			graceMs: options.graceMs,
+			out: options.out,
+		});
+		return { ...result, skipped: 0, leaks: [], isolatedRoot: "" };
+	}
 	const parent = options.env ?? process.env;
 	const strict = options.strict ?? parent.PI_BOOTSTRAP_TEST_STRICT === "1";
 	let files = suiteFiles(options.dir, options.suite);
@@ -138,9 +153,9 @@ async function main(argv: string[]): Promise<number> {
 	const timeoutIndex = argv.indexOf("--timeout-ms");
 	const timeoutMs = timeoutIndex >= 0 ? Number(argv[timeoutIndex + 1]) : undefined;
 	if (timeoutIndex >= 0 && args.includes(argv[timeoutIndex + 1])) args.splice(args.indexOf(argv[timeoutIndex + 1]), 1);
-	const suites: Suite[] | undefined = requested === "all" ? ["deterministic", "runtime"] : (SUITES as readonly string[]).includes(requested) ? [requested as Suite] : undefined;
+	const suites: Suite[] | undefined = requested === "all" ? [...ALL_SUITES] : (SUITES as readonly string[]).includes(requested) ? [requested as Suite] : undefined;
 	if (!suites || (timeoutMs !== undefined && !(timeoutMs > 0))) {
-		process.stderr.write("usage: node bootstrap/run-tests.ts <deterministic|runtime|live|all> [--strict] [--timeout-ms <n>]\n");
+		process.stderr.write("usage: node bootstrap/run-tests.ts <deterministic|runtime|live|typecheck|all> [--strict] [--timeout-ms <n>]\n");
 		return 2;
 	}
 	let status = 0;
