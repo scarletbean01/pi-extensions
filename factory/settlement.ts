@@ -34,6 +34,8 @@ import {
 	assertLaunchStorageSchema,
 	assertNoSymlinkComponents,
 	assertPassiveDatabase,
+	decodeStoredAttemptRow,
+	decodeStoredAttemptWithRowId,
 	attachPassiveCoordInTransaction,
 	databaseExists,
 	digest,
@@ -410,7 +412,7 @@ export function retireSupersededNonReleaseManagedRuns(
 			`SELECT rowid, attempt_id, factory_id, input_id, bound_version, request_id, task_id, canonical_checkout, checkout_key, state,
 				release_authorized, release_authorized_at, release_token_digest, release_nonce_digest, error, created_at, updated_at, record_digest
 			FROM main.factory_attempts WHERE factory_id = ? AND state = 'proven_not_released' ORDER BY created_at ASC, rowid ASC`,
-		).all(factoryId)) as StoredAttemptWithRowId[];
+		).all(factoryId)).map(decodeStoredAttemptWithRowId);
 	let retired = 0;
 	const kept: RetirementDiagnostic[] = [];
 	const recordKeptIfRowExists = (attemptId: string, taskId: string, reason: string) => {
@@ -506,7 +508,7 @@ export function reconcileProvenNonRelease(
 	// managed-run association and no release marker. Marker absence alone is never proof.
 	const attempts = db.prepare(`SELECT attempt_id, factory_id, input_id, bound_version, request_id, task_id, canonical_checkout, checkout_key, state,
 		release_authorized, release_authorized_at, release_token_digest, release_nonce_digest, error, created_at, updated_at, record_digest
-		FROM factory_attempts WHERE factory_id = ? AND state IN ('failed_before_release', 'reserved', 'proven_not_released') ORDER BY created_at, rowid`).all(factoryId) as StoredAttempt[];
+		FROM factory_attempts WHERE factory_id = ? AND state IN ('failed_before_release', 'reserved', 'proven_not_released') ORDER BY created_at, rowid`).all(factoryId).map(decodeStoredAttemptRow);
 	if (attempts.length === 0) return [];
 	return withAttachedCoordOnOpenDb(db, coordPath, canonicalCoord => {
 		for (const raw of attempts) {

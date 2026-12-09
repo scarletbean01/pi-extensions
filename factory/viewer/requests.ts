@@ -351,7 +351,6 @@ export function createViewerDirectionReader(indexRoot: string) {
 		) {
 			return "cancelled";
 		}
-		if (disp?.state === "failed") return "failed";
 		if (outcome.claim || disp) {
 			throw new Error("Original attempt has terminal evidence without a result");
 		}

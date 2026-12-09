@@ -70,6 +70,95 @@ export type SessionModel = Parameters<BootstrapService["prepareDefinition"]>[1];
 
 export const digest = sha256Hex;
 
+type DatabaseRow = Record<string, unknown>;
+
+function databaseRow(value: unknown): DatabaseRow {
+	if (value === null || typeof value !== "object" || Array.isArray(value)) {
+		throw new Error("Factory storage returned a malformed row");
+	}
+	return value as DatabaseRow;
+}
+
+function textColumn(row: DatabaseRow, name: string): string {
+	const value = row[name];
+	if (typeof value !== "string") throw new Error(`Factory storage returned a non-text ${name} column`);
+	return value;
+}
+
+function nullableTextColumn(row: DatabaseRow, name: string): string | null {
+	const value = row[name];
+	if (value !== null && typeof value !== "string") throw new Error(`Factory storage returned an invalid nullable text ${name} column`);
+	return value;
+}
+
+function integerColumn(row: DatabaseRow, name: string): number {
+	const value = row[name];
+	if (typeof value !== "number" || !Number.isSafeInteger(value)) throw new Error(`Factory storage returned an invalid integer ${name} column`);
+	return value;
+}
+
+export function decodeStoredFactoryRow(value: unknown): StoredFactory {
+	const row = databaseRow(value);
+	return { factory_id: textColumn(row, "factory_id"), name: textColumn(row, "name"), definition: textColumn(row, "definition"), digest: textColumn(row, "digest") };
+}
+
+export function decodeStoredFactoryVersionRow(value: unknown): StoredFactoryVersion {
+	const row = databaseRow(value);
+	return {
+		factory_id: textColumn(row, "factory_id"), version: textColumn(row, "version"), version_num: integerColumn(row, "version_num"),
+		definition: textColumn(row, "definition"), digest: textColumn(row, "digest"), restored_from_version: nullableTextColumn(row, "restored_from_version"),
+		created_at: textColumn(row, "created_at"), record_digest: textColumn(row, "record_digest"),
+	};
+}
+
+export function decodeStoredInputRow(value: unknown): StoredInput {
+	const row = databaseRow(value);
+	return {
+		input_id: textColumn(row, "input_id"), factory_id: textColumn(row, "factory_id"), reference: textColumn(row, "reference"),
+		queue_position: integerColumn(row, "queue_position"), bound_version: textColumn(row, "bound_version"), disposition: textColumn(row, "disposition"),
+		brief: textColumn(row, "brief"), brief_bytes: integerColumn(row, "brief_bytes"), brief_digest: textColumn(row, "brief_digest"),
+		accepted_at: textColumn(row, "accepted_at"), record_digest: textColumn(row, "record_digest"),
+	};
+}
+
+export function decodeStoredAttemptRow(value: unknown): StoredAttempt {
+	const row = databaseRow(value);
+	return {
+		attempt_id: textColumn(row, "attempt_id"), factory_id: textColumn(row, "factory_id"), input_id: textColumn(row, "input_id"),
+		bound_version: textColumn(row, "bound_version"), request_id: textColumn(row, "request_id"), task_id: textColumn(row, "task_id"),
+		canonical_checkout: textColumn(row, "canonical_checkout"), checkout_key: textColumn(row, "checkout_key"), state: textColumn(row, "state"),
+		release_authorized: integerColumn(row, "release_authorized"), release_authorized_at: nullableTextColumn(row, "release_authorized_at"),
+		release_token_digest: nullableTextColumn(row, "release_token_digest"), release_nonce_digest: nullableTextColumn(row, "release_nonce_digest"),
+		error: nullableTextColumn(row, "error"), created_at: textColumn(row, "created_at"), updated_at: textColumn(row, "updated_at"),
+		record_digest: textColumn(row, "record_digest"),
+	};
+}
+
+export function decodeStoredAttemptWithRowId(value: unknown): StoredAttempt & { rowid: number } {
+	const row = databaseRow(value);
+	return { ...decodeStoredAttemptRow(row), rowid: integerColumn(row, "rowid") };
+}
+
+export function decodeStoredCheckoutHoldRow(value: unknown): StoredCheckoutHold {
+	const row = databaseRow(value);
+	return {
+		canonical_checkout: textColumn(row, "canonical_checkout"), checkout_key: textColumn(row, "checkout_key"), factory_id: textColumn(row, "factory_id"),
+		factory_name: textColumn(row, "factory_name"), factory_db_path: textColumn(row, "factory_db_path"), attempt_id: textColumn(row, "attempt_id"),
+		input_id: textColumn(row, "input_id"), request_id: textColumn(row, "request_id"), task_id: textColumn(row, "task_id"), state: textColumn(row, "state"),
+		held_at: textColumn(row, "held_at"), updated_at: textColumn(row, "updated_at"), record_digest: textColumn(row, "record_digest"),
+	};
+}
+
+export function decodeStoredManagedRunRow(value: unknown): StoredManagedRun {
+	const row = databaseRow(value);
+	return {
+		task_id: textColumn(row, "task_id"), request_id_digest: textColumn(row, "request_id_digest"), factory_id: textColumn(row, "factory_id"),
+		factory_name: textColumn(row, "factory_name"), factory_db_path: textColumn(row, "factory_db_path"), input_id: textColumn(row, "input_id"),
+		attempt_id: textColumn(row, "attempt_id"), canonical_checkout: textColumn(row, "canonical_checkout"), checkout_key: textColumn(row, "checkout_key"),
+		created_at: textColumn(row, "created_at"), record_digest: textColumn(row, "record_digest"),
+	};
+}
+
 export type List = { action: "list"; all?: boolean; include_damaged?: boolean; busy_timeout_ms?: number };
 export type Identities = { action: "identities" };
 export type Inspect = { action: "inspect"; factory_id: string; version?: string };
@@ -265,7 +354,7 @@ export interface AttemptSummary {
 	state: string;
 	release_authorized: boolean;
 	release_authorized_at: string | null;
-	error: string | null;
+	error?: string | null;
 	created_at: string;
 	updated_at: string;
 	uncertainty?: string[];
@@ -383,7 +472,7 @@ export type Inspection = {
 	bound_policies?: Record<string, Record<string, FactoryNodePolicySummary>>;
 	runtime_assumptions: RuntimeAssumptions;
 	/** Outstanding items that stay listed until resolved, so a missed notification never hides them: failed or unresolved runs and uncertain evidence. */
-	attention: AttentionItem[];
+	attention?: AttentionItem[];
 	/** Steering-note projection grouped by released run; unavailable history is explicit after session-file deletion. */
 	steering_runs?: Array<{ task_id: string; attempt_id: string; run_status: string; steering: SteeringProjection }>;
 	/** Human-direction requests (pending, resolved, cancelled or failed) with response and consumption as separate observations. Absent while unmanaged. */
@@ -913,7 +1002,7 @@ export function ensureV2Schema(db: DatabaseSync): SchemaVer {
 			PRAGMA user_version = 2;
 		`);
 	} else if (version === 1) {
-		const existingFactories = db.prepare("SELECT factory_id, name, definition, digest FROM factories").all() as StoredFactory[];
+		const existingFactories = db.prepare("SELECT factory_id, name, definition, digest FROM factories").all().map(decodeStoredFactoryRow);
 		for (const row of existingFactories) verifyStoredFactory(row);
 		db.exec(`
 			${MANAGER_TABLE_SQL}
@@ -998,7 +1087,7 @@ export function ensureV5Schema(db: DatabaseSync): SchemaVer {
 	const prior = ensureV4Schema(db);
 	const current = schemaVersion(db);
 	if (current === 4) {
-		const existingFactories = db.prepare("SELECT factory_id, name, definition, digest FROM factories").all() as StoredFactory[];
+		const existingFactories = db.prepare("SELECT factory_id, name, definition, digest FROM factories").all().map(decodeStoredFactoryRow);
 		for (const row of existingFactories) verifyStoredFactory(row);
 		db.exec(`
 			${FACTORY_VERSION_TABLE_SQL}
@@ -1098,7 +1187,7 @@ export function loadFactoryVersionCatalog(
 	const pointer = verifyPointerRow(selectPointer(db, factoryRow.factory_id), factoryRow);
 	const rows = db.prepare(
 		"SELECT factory_id, version, version_num, definition, digest, restored_from_version, created_at, record_digest FROM factory_versions WHERE factory_id = ? ORDER BY version_num ASC",
-	).all(factoryRow.factory_id) as StoredFactoryVersion[];
+	).all(factoryRow.factory_id).map(decodeStoredFactoryVersionRow);
 
 	const definitionsByVersion = new Map<string, Definition>();
 	const rawByVersion = new Map<string, { definition: string; digest: string }>();
@@ -1206,7 +1295,7 @@ export function loadReadCatalog(db: DatabaseSync, schemaVer: SchemaVer, factoryR
 		catch (error) { pointerError = errorMessage(error); }
 		const rows = db.prepare(
 			"SELECT factory_id, version, version_num, definition, digest, restored_from_version, created_at, record_digest FROM factory_versions WHERE factory_id = ? ORDER BY version_num ASC",
-		).all(factoryRow.factory_id) as StoredFactoryVersion[];
+		).all(factoryRow.factory_id).map(decodeStoredFactoryVersionRow);
 		const rowByNum = new Map<number, StoredFactoryVersion>();
 		for (const row of rows) {
 			if (rowByNum.has(row.version_num)) throw strictError;
@@ -1802,7 +1891,7 @@ export function selectAttemptRowsWithTokens(db: DatabaseSync, factoryId: string)
 		`SELECT attempt_id, factory_id, input_id, bound_version, request_id, task_id, canonical_checkout, checkout_key, state,
 			release_authorized, release_authorized_at, release_token_digest, release_nonce_digest, error, created_at, updated_at, record_digest
 		FROM factory_attempts WHERE factory_id = ? ORDER BY created_at ASC, rowid ASC`,
-	).all(factoryId) as StoredAttempt[];
+	).all(factoryId).map(decodeStoredAttemptRow);
 	const tokenDigests = new Map<string, string | null>();
 	const nonceDigests = new Map<string, string | null>();
 	const checkoutKeys = new Map<string, string>();
@@ -1841,13 +1930,13 @@ export function selectCheckoutHoldsForIdentity(db: DatabaseSync, paths: string[]
 		FROM coord.checkout_holds WHERE checkout_key = ?`,
 	);
 	for (const p of new Set(paths)) {
-		for (const row of byPathStmt.all(p) as StoredCheckoutHold[]) {
+		for (const row of byPathStmt.all(p).map(decodeStoredCheckoutHoldRow)) {
 			const verified = verifyCheckoutHoldRow(row);
 			byPath.set(verified.canonical_checkout, verified);
 		}
 	}
 	for (const k of new Set(keys)) {
-		for (const row of byKeyStmt.all(k) as StoredCheckoutHold[]) {
+		for (const row of byKeyStmt.all(k).map(decodeStoredCheckoutHoldRow)) {
 			const verified = verifyCheckoutHoldRow(row);
 			byPath.set(verified.canonical_checkout, verified);
 		}
@@ -1859,7 +1948,7 @@ export function selectCheckoutHoldsForFactory(db: DatabaseSync, factoryId: strin
 	const rows = db.prepare(
 		`SELECT canonical_checkout, checkout_key, factory_id, factory_name, factory_db_path, attempt_id, input_id, request_id, task_id, state, held_at, updated_at, record_digest
 		FROM coord.checkout_holds WHERE factory_id = ? AND factory_db_path = ?`,
-	).all(factoryId, factoryDbPath) as StoredCheckoutHold[];
+	).all(factoryId, factoryDbPath).map(decodeStoredCheckoutHoldRow);
 	return rows.map(verifyCheckoutHoldRow);
 }
 
@@ -1867,7 +1956,7 @@ export function selectManagedRunsForFactory(db: DatabaseSync, factoryId: string,
 	const rows = db.prepare(
 		`SELECT task_id, request_id_digest, factory_id, factory_name, factory_db_path, input_id, attempt_id, canonical_checkout, checkout_key, created_at, record_digest
 		FROM coord.managed_runs WHERE factory_id = ? AND factory_db_path = ?`,
-	).all(factoryId, factoryDbPath) as StoredManagedRun[];
+	).all(factoryId, factoryDbPath).map(decodeStoredManagedRunRow);
 	return rows.map(verifyManagedRunRow);
 }
 
@@ -1875,7 +1964,7 @@ export function selectManagedRunsForCheckout(db: DatabaseSync, canonicalCheckout
 	const rows = db.prepare(
 		`SELECT task_id, request_id_digest, factory_id, factory_name, factory_db_path, input_id, attempt_id, canonical_checkout, checkout_key, created_at, record_digest
 		FROM coord.managed_runs WHERE canonical_checkout = ? ORDER BY created_at ASC, rowid ASC`,
-	).all(canonicalCheckout) as StoredManagedRun[];
+	).all(canonicalCheckout).map(decodeStoredManagedRunRow);
 	return rows.map(verifyManagedRunRow);
 }
 
@@ -1883,7 +1972,7 @@ export function selectManagedRunsForCheckoutKey(db: DatabaseSync, checkoutKey: s
 	const rows = db.prepare(
 		`SELECT task_id, request_id_digest, factory_id, factory_name, factory_db_path, input_id, attempt_id, canonical_checkout, checkout_key, created_at, record_digest
 		FROM coord.managed_runs WHERE checkout_key = ? ORDER BY created_at ASC, rowid ASC`,
-	).all(checkoutKey) as StoredManagedRun[];
+	).all(checkoutKey).map(decodeStoredManagedRunRow);
 	return rows.map(verifyManagedRunRow);
 }
 

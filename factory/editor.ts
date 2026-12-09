@@ -1,4 +1,5 @@
 import type { ExtensionCommandContext } from "@mariozechner/pi-coding-agent";
+import type { Editor as PiEditor } from "@mariozechner/pi-tui";
 
 function sanitizeControlChar(ch: string): string {
 	const code = ch.charCodeAt(0);
@@ -12,70 +13,91 @@ function sanitizeLineForDisplay(line: string): string {
 	return line.replace(/[\x00-\x1f\x7f-\x9f]/g, sanitizeControlChar);
 }
 
+function privateEditorMethod(editor: PiEditor, name: string): ((...args: unknown[]) => unknown) | undefined {
+	const method: unknown = Reflect.get(editor, name);
+	if (typeof method !== "function") return undefined;
+	return (...args: unknown[]) => Reflect.apply(method, editor, args);
+}
+
+function isEditorState(value: unknown): value is { lines: string[] } {
+	if (value === null || typeof value !== "object") return false;
+	const lines: unknown = Reflect.get(value, "lines");
+	return Array.isArray(lines) && lines.every((line: unknown) => typeof line === "string");
+}
+
+function withDisplayLines<R>(editor: PiEditor, render: () => R): R {
+	const state: unknown = Reflect.get(editor, "state");
+	if (!isEditorState(state)) throw new Error("Pi Editor state is unavailable");
+	const original = state.lines;
+	Reflect.set(state, "lines", original.map(sanitizeLineForDisplay));
+	try {
+		return render();
+	} finally {
+		Reflect.set(state, "lines", original);
+	}
+}
+
+function installRawBriefBehavior(editor: PiEditor, onExactSubmit?: (text: string) => void): void {
+	const definePrivateMethod = (name: string, value: (...args: unknown[]) => unknown) => {
+		Object.defineProperty(editor, name, { configurable: true, writable: true, value });
+	};
+
+	const layoutText = privateEditorMethod(editor, "layoutText");
+	if (layoutText) definePrivateMethod("layoutText", (...args) => withDisplayLines(editor, () => layoutText(...args)));
+	const buildVisualLineMap = privateEditorMethod(editor, "buildVisualLineMap");
+	if (buildVisualLineMap) definePrivateMethod("buildVisualLineMap", (...args) => withDisplayLines(editor, () => buildVisualLineMap(...args)));
+	const normalizeText = privateEditorMethod(editor, "normalizeText");
+	if (normalizeText) definePrivateMethod("normalizeText", (text) => typeof text === "string" ? text : "");
+	const expandPasteMarkers = privateEditorMethod(editor, "expandPasteMarkers");
+	if (expandPasteMarkers) definePrivateMethod("expandPasteMarkers", (text) => typeof text === "string" ? text : "");
+
+	const cancelAutocomplete = privateEditorMethod(editor, "cancelAutocomplete");
+	const exitHistoryBrowsing = privateEditorMethod(editor, "exitHistoryBrowsing");
+	const pushUndoSnapshot = privateEditorMethod(editor, "pushUndoSnapshot");
+	const insertTextAtCursorInternal = privateEditorMethod(editor, "insertTextAtCursorInternal");
+	if (cancelAutocomplete && exitHistoryBrowsing && pushUndoSnapshot && insertTextAtCursorInternal) {
+		definePrivateMethod("handlePaste", (pastedText) => {
+			if (typeof pastedText !== "string" || !pastedText) return;
+			cancelAutocomplete();
+			exitHistoryBrowsing();
+			Reflect.set(editor, "lastAction", null);
+			pushUndoSnapshot();
+			insertTextAtCursorInternal(pastedText);
+		});
+	}
+
+	const submitValue = privateEditorMethod(editor, "submitValue");
+	if (submitValue) definePrivateMethod("submitValue", () => {
+		const exact = editor.getText();
+		const savedOnSubmit = editor.onSubmit;
+		editor.onSubmit = undefined;
+		try {
+			submitValue();
+		} finally {
+			editor.onSubmit = savedOnSubmit;
+		}
+		if (onExactSubmit) onExactSubmit(exact);
+		else savedOnSubmit?.(exact);
+	});
+}
+
+function editorIsInPaste(editor: PiEditor): boolean {
+	return Reflect.get(editor, "isInPaste") === true;
+}
+
 /**
- * Subclass Pi's TUI Editor so bracketed pastes and submissions preserve exact UTF-8 payloads
- * (CRLF, CR, tabs, controls, leading/trailing whitespace, and literal `/~.` or `[paste #...]` text)
- * while sanitizing control characters in rendered TUI rows.
+ * Create a Pi Editor that preserves exact bracketed-paste payloads and submissions while sanitizing controls in rendered rows.
+ * Pi's editing hooks are private, so the extension patches those runtime methods without weakening their public types.
  */
-export function createRawBriefEditorClass<T extends new (...args: any[]) => any>(EditorBase: T) {
+export function createRawBriefEditorClass(EditorBase: typeof PiEditor) {
 	return class RawBriefEditor extends EditorBase {
-		private readonly onExactSubmit?: (text: string) => void;
-
-		constructor(...args: any[]) {
-			const [tui, editorTheme, onExactSubmit] = args;
-			super(tui, editorTheme);
-			this.onExactSubmit = typeof onExactSubmit === "function" ? onExactSubmit : undefined;
-		}
-
-		normalizeText(text: string): string {
-			return text;
-		}
-
-		expandPasteMarkers(text: string): string {
-			return text;
-		}
-
-		handlePaste(pastedText: string): void {
-			if (!pastedText) return;
-			this.cancelAutocomplete();
-			this.exitHistoryBrowsing();
-			this.lastAction = null;
-			this.pushUndoSnapshot();
-			this.insertTextAtCursorInternal(pastedText);
-		}
-
-		private withDisplayLines<R>(fn: () => R): R {
-			const original = this.state.lines;
-			this.state.lines = original.map(sanitizeLineForDisplay);
-			try {
-				return fn();
-			} finally {
-				this.state.lines = original;
-			}
-		}
-
-		layoutText(contentWidth: number) {
-			return this.withDisplayLines(() => super.layoutText(contentWidth));
-		}
-
-		buildVisualLineMap(width: number) {
-			return this.withDisplayLines(() => super.buildVisualLineMap(width));
-		}
-
-		submitValue(): void {
-			const exact = this.getText();
-			const savedOnSubmit = this.onSubmit;
-			this.onSubmit = undefined;
-			try {
-				super.submitValue();
-			} finally {
-				this.onSubmit = savedOnSubmit;
-			}
-			if (this.onExactSubmit) {
-				this.onExactSubmit(exact);
-			} else {
-				this.onSubmit?.(exact);
-			}
+		constructor(
+			tui: ConstructorParameters<typeof PiEditor>[0],
+			theme: ConstructorParameters<typeof PiEditor>[1],
+			onExactSubmit?: (text: string) => void,
+		) {
+			super(tui, theme);
+			installRawBriefBehavior(this, onExactSubmit);
 		}
 	};
 }
@@ -110,7 +132,7 @@ export async function openBriefEditor(ctx: ExtensionCommandContext, title: strin
 				render: (width: number) => container.render(width),
 				invalidate: () => container.invalidate(),
 				handleInput: (data: string) => {
-					if (!editor.isInPaste && keybindings.matches(data, "tui.select.cancel")) {
+					if (!editorIsInPaste(editor) && keybindings.matches(data, "tui.select.cancel")) {
 						done(undefined);
 						return;
 					}

@@ -52,6 +52,8 @@ import {
 	assertLaunchStorageSchema,
 	assertNoSymlinkComponents,
 	databaseExists,
+	decodeStoredAttemptRow,
+	decodeStoredInputRow,
 	digest,
 	ensureCoordSchema,
 	ensureCurrentSchema,
@@ -142,7 +144,7 @@ export async function launchOrRetryFactory(ctx: LaunchContext, request: Launch |
 			const catalog = loadFactoryVersionCatalog(ro, version, factoryRow, { strictHistory: false });
 			const inputs = ro.prepare(
 				"SELECT input_id, factory_id, reference, queue_position, bound_version, disposition, brief, brief_bytes, brief_digest, accepted_at, record_digest FROM factory_inputs WHERE factory_id = ? ORDER BY queue_position ASC",
-			).all(factoryId) as StoredInput[];
+			).all(factoryId).map(decodeStoredInputRow);
 			const { state, manager } = verifyEstablishedState(factoryRow, selectState(ro, factoryId), selectManager(ro, factoryId), inputs.length > 0);
 			if (!manager) {
 				throw unmanagedFactoryError(factoryRow);
@@ -269,7 +271,7 @@ export async function launchOrRetryFactory(ctx: LaunchContext, request: Launch |
 				ensureCurrentSchema(db);
 				const inputs = db.prepare(
 					"SELECT input_id, factory_id, reference, queue_position, bound_version, disposition, brief, brief_bytes, brief_digest, accepted_at, record_digest FROM factory_inputs WHERE factory_id = ? ORDER BY queue_position ASC",
-				).all(factoryId) as StoredInput[];
+				).all(factoryId).map(decodeStoredInputRow);
 				const { state, manager } = verifyEstablishedState(factoryRow, selectState(db, factoryId), selectManager(db, factoryId), inputs.length > 0);
 				if (!manager) {
 					throw unmanagedFactoryError(factoryRow);
@@ -677,7 +679,7 @@ export async function launchOrRetryFactory(ctx: LaunchContext, request: Launch |
 				) {
 					throw new Error(`Hold mismatch at release gate for attempt ${committedAttemptId}`);
 				}
-				const historicalRows = retryRequest ? db.prepare(`SELECT attempt_id, factory_id, input_id, bound_version, request_id, task_id, canonical_checkout, checkout_key, state, release_authorized, release_authorized_at, release_token_digest, release_nonce_digest, error, created_at, updated_at, record_digest FROM factory_attempts WHERE input_id = ? AND attempt_id <> ? ORDER BY created_at, rowid`).all(headInput.input_id, committedAttemptId) as StoredAttempt[] : [];
+				const historicalRows = retryRequest ? db.prepare(`SELECT attempt_id, factory_id, input_id, bound_version, request_id, task_id, canonical_checkout, checkout_key, state, release_authorized, release_authorized_at, release_token_digest, release_nonce_digest, error, created_at, updated_at, record_digest FROM factory_attempts WHERE input_id = ? AND attempt_id <> ? ORDER BY created_at, rowid`).all(headInput.input_id, committedAttemptId).map(decodeStoredAttemptRow) : [];
 				const isReleaseGateSupersededRun = (run: StoredManagedRun): boolean =>
 					run.factory_id === factoryId && run.factory_db_path === committedFactoryDbPath
 						? verifyTerminallySupersededRunRowInDb(db, run, factoryRow.name, committedFactoryDbPath!, committedCoordDbPath!, bootstrap)

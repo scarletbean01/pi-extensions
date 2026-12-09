@@ -78,6 +78,8 @@ import {
 import {
 	assertNoSymlinkComponents,
 	databaseExists,
+	decodeStoredAttemptRow,
+	decodeStoredInputRow,
 	digest,
 	FACTORY_RUNTIME_ASSUMPTIONS,
 	hasAcceptedInputs,
@@ -233,7 +235,7 @@ function readSteeringProjectionForAttempt(attempt: AttemptSummary, expectedToken
 	return summarizeSteeringProjection({
 		projected,
 		blockedPaths: [attempt.canonical_checkout, sessionDir],
-		nodeIds: manifest?.pane_manifest.map(entry => entry.node_id),
+		...(manifest ? { nodeIds: manifest.pane_manifest.map(entry => entry.node_id) } : {}),
 	});
 }
 
@@ -626,9 +628,9 @@ export function inspectLaunchEvidenceDetail(params: InspectLaunchEvidenceParams)
 				release_token_digest: attemptTokenDigests?.get(item.attempt_id) ?? null,
 				release_nonce_digest: attemptNonceDigests?.get(item.attempt_id) ?? null,
 				has_terminal_record: item.state === "settled"
-					? Boolean(item.settlement ?? decodeSettlement(item.error))
+					? Boolean(item.settlement ?? decodeSettlement(item.error ?? null))
 					: item.state === "cleared"
-						? Boolean(item.clearance ?? decodeClearance(item.error))
+						? Boolean(item.clearance ?? decodeClearance(item.error ?? null))
 						: false,
 			}));
 		const hasActiveHold = Boolean(
@@ -657,7 +659,7 @@ export function inspectLaunchEvidenceDetail(params: InspectLaunchEvidenceParams)
 				release_authorized_at: attempt.release_authorized_at,
 				release_token_digest: attemptTokenDigest,
 				release_nonce_digest: attemptNonceDigest,
-				error: attempt.error,
+				error: attempt.error ?? null,
 			},
 			inputRow,
 			siblings,
@@ -673,7 +675,7 @@ export function inspectLaunchEvidenceDetail(params: InspectLaunchEvidenceParams)
 	const enrichedAttempts = attempts.map(attempt => {
 		if (attempt.state === "settled") {
 			const { error: _persisted, ...rest } = attempt;
-			const settlement = attempt.settlement ?? decodeSettlement(attempt.error);
+			const settlement = attempt.settlement ?? decodeSettlement(attempt.error ?? null);
 			const bad = !settlement || !attempt.release_authorized ? [`Settled attempt ${attempt.attempt_id} has no readable settlement record`] : [];
 			const counts = deriveAttemptNodeCounts({ taskId: attempt.task_id, sessionDir: join(attempt.canonical_checkout, ".pi", "agent-sessions", attempt.task_id), requirePresent: true });
 			for (const item of bad) uncertainty.push(item);
@@ -681,7 +683,7 @@ export function inspectLaunchEvidenceDetail(params: InspectLaunchEvidenceParams)
 		}
 		if (attempt.state === "cleared") {
 			const { error: _persisted, ...rest } = attempt;
-			const clearance = attempt.clearance ?? decodeClearance(attempt.error);
+			const clearance = attempt.clearance ?? decodeClearance(attempt.error ?? null);
 			const bad = !clearance || !attempt.release_authorized ? [`Cleared attempt ${attempt.attempt_id} has no readable clearance record`] : [];
 			const counts = deriveAttemptNodeCounts({ taskId: attempt.task_id, sessionDir: join(attempt.canonical_checkout, ".pi", "agent-sessions", attempt.task_id), requirePresent: false });
 			for (const item of bad) uncertainty.push(item);
@@ -1354,6 +1356,15 @@ export function inspectLaunchEvidence(
 }
 
 export type PassiveReadRequest = FactoryRead | VerifyManager | ListProposals;
+export type PassiveReadResult =
+	| Factory[]
+	| Identity[]
+	| Inspection
+	| InputReceipt
+	| Factory
+	| (Omit<Factory, "current_version"> & { current_version?: string })
+	| BindingView
+	| ProposalsListResult;
 
 export interface PassiveInspectionContext {
 	path: string;
@@ -1362,7 +1373,7 @@ export interface PassiveInspectionContext {
 	observeReleased?: FactoryOperationsOptions["observeReleased"];
 }
 
-export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: PassiveReadRequest): unknown {
+export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: PassiveReadRequest): PassiveReadResult {
 	const { path, coordPath, bootstrap, observeReleased } = ctx;
 	if (request.action !== "list" && request.action !== "identities" && request.action !== "inspect" && request.action !== "publication_target" && request.action !== "receipt" && request.action !== "verify_manager" && request.action !== "binding" && request.action !== "proposals") {
 		throw new Error("Unknown factory operation");
@@ -1391,11 +1402,12 @@ export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: 
 	const busyTimeoutMs = request.action === "list" && request.busy_timeout_ms !== undefined ? request.busy_timeout_ms : 5000;
 	let db: DatabaseSync | undefined;
 	try {
-		db = openPassiveReadTransaction(path, {
+		const connection = openPassiveReadTransaction(path, {
 			...(hasCoord ? { coordPath } : {}),
 			busyTimeoutMs,
 		});
-		const version = schemaVersion(db);
+		db = connection;
+		const version = schemaVersion(connection);
 		if (version === 0) {
 			if (request.action === "list" || request.action === "identities") return [];
 			throw missing(request.factory_id);
@@ -1498,12 +1510,12 @@ export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: 
 				}
 				let currentVersion = "v1";
 				if (version >= 5) {
-					const ptr = verifyPointerRow(selectPointer(db, identity.factory_id), identity);
+					const ptr = verifyPointerRow(selectPointer(connection, identity.factory_id), identity);
 					currentVersion = ptr.current_version;
 				}
 				let deletionRow: StoredFactoryDeletion | undefined;
 				try {
-					deletionRow = selectDeletion(db, identity.factory_id, version);
+					deletionRow = selectDeletion(connection, identity.factory_id, version);
 				} catch (error) {
 					if (!includeDamaged) throw error;
 					return [{
@@ -1617,7 +1629,7 @@ export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: 
 					liveCheckout = liveIdentity.canonical_checkout;
 					liveCheckoutKey = liveIdentity.checkout_key;
 				} catch { /* handled in inspectLaunchEvidence */ }
-				return collectCheckoutEvidence(db, {
+				return collectCheckoutEvidence(connection, {
 					coordVersion: coordCheck.coordVersion,
 					retainedCheckout: target.project_cwd,
 					liveCheckout,
@@ -1673,7 +1685,7 @@ export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: 
 			}
 			const inputs = db.prepare(
 				"SELECT input_id, factory_id, reference, queue_position, bound_version, disposition, brief, brief_bytes, brief_digest, accepted_at, record_digest FROM factory_inputs WHERE factory_id = ? ORDER BY queue_position ASC",
-			).all(factoryId) as StoredInput[];
+			).all(factoryId).map(decodeStoredInputRow);
 			const { state, manager } = verifyEstablishedState(row, selectState(db, factoryId), selectManager(db, factoryId), inputs.length > 0);
 			const { attempts, tokenDigests, nonceDigests, checkoutKeys } = version >= 4
 				? selectAttemptsWithTokens(db, factoryId, catalog.currentVersion)
@@ -1886,7 +1898,7 @@ export function canProposeConstraintPassive(
 		if (!databaseExists(ctx.path)) return false;
 		db = openPassiveReadTransaction(ctx.path, { busyTimeoutMs: 0 });
 		if (selectDeletion(db, factoryId, schemaVersion(db))) return false;
-		const rows = db.prepare("SELECT * FROM factory_attempts WHERE factory_id = ? AND task_id = ? AND release_authorized = 1").all(factoryId, runId) as unknown as StoredAttempt[];
+		const rows = db.prepare("SELECT * FROM factory_attempts WHERE factory_id = ? AND task_id = ? AND release_authorized = 1").all(factoryId, runId).map(decodeStoredAttemptRow);
 		if (rows.length !== 1) return false;
 		const attempt = verifyAttemptRow(rows[0]!);
 		verifyConstraintProposalEligibility(ctx.bootstrap, db, factoryId, runId, attempt.attempt_id, `attempt:${attempt.attempt_id}`);

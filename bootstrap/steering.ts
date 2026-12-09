@@ -110,7 +110,7 @@ export interface ProjectedSteeringNote {
 export interface SteeringRunContext {
 	status: BootstrapManifest["status"];
 	phase: string;
-	session_dir_removed: boolean;
+	session_dir_removed?: boolean;
 	run_cancelled: boolean;
 	outcome_terminal: boolean;
 	outcome_state?: string;

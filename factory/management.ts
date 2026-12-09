@@ -28,6 +28,7 @@ import {
 	alreadyDeletedResult,
 	assertFactoryMutable,
 	databaseExists,
+	decodeStoredInputRow,
 	deleteTargetChangedError,
 	ensureCurrentSchema,
 	hasAcceptedInputs,
@@ -91,7 +92,7 @@ function collectDeleteBlockers(
 	const catalog = loadReadCatalog(db, version, factoryRow);
 	const inputs = db.prepare(
 		"SELECT input_id, factory_id, reference, queue_position, bound_version, disposition, brief, brief_bytes, brief_digest, accepted_at, record_digest FROM factory_inputs WHERE factory_id = ? ORDER BY queue_position ASC",
-	).all(factoryId) as StoredInput[];
+	).all(factoryId).map(decodeStoredInputRow);
 	const verifiedInputs = verifyQueueCompleteness(factoryRow, inputs, state.last_input_position, catalog.currentVersion);
 	const { attempts, tokenDigests, nonceDigests, checkoutKeys } = version >= 4
 		? selectAttemptsWithTokens(db, factoryId, catalog.currentVersion)

@@ -83,7 +83,20 @@ const WRITE_TOOLS = "read,grep,find,ls,bash,edit,write";
 const THINKING_OVERRIDES = ["low", "medium", "high", "xhigh"] as const;
 const MAX_LAST_LINE_CHARS = 512;
 type ThinkingOverride = (typeof THINKING_OVERRIDES)[number];
-type SubagentThinkingLevel = ThinkingLevel | "max";
+type SubagentThinkingLevel = ThinkingLevel | "off" | "minimal" | "max";
+
+function isThinkingOverride(value: unknown): value is ThinkingOverride {
+	return typeof value === "string" && THINKING_OVERRIDES.some(level => level === value);
+}
+
+function textToolResult(text: string, options: { isError?: boolean; terminate?: boolean } = {}) {
+	return {
+		content: [{ type: "text" as const, text }],
+		details: undefined,
+		...(options.isError ? { isError: true } : {}),
+		...(options.terminate ? { terminate: true } : {}),
+	};
+}
 const MAX_RESULT_BYTES = 8000;
 const MAX_BATCH_BYTES = 8192;
 const MAX_BATCH_TURNS = 32;
@@ -374,7 +387,7 @@ function parseCommandOptions(input: string): ParsedCommand {
 		}
 		if (!value) {
 			const parsed = readCommandValue(rest);
-			value = parsed.value;
+			value = parsed.value ?? "";
 			rest = parsed.rest;
 		}
 		if (!value) return { options, rest: "", error: `Missing value for --${flag}` };
@@ -1366,6 +1379,7 @@ export default function (pi: ExtensionAPI, options: SubagentWidgetOptions = {}) 
 
 	pi.registerTool({
 		name: "subagent_create",
+		label: "subagent_create",
 		description: "Start a background subagent; results arrive as a follow-up. Model override only by user request. Skills and write access are per launch.",
 		parameters: Type.Object({
 			task: Type.String({ description: "Task for the subagent." }),
@@ -1384,40 +1398,36 @@ export default function (pi: ExtensionAPI, options: SubagentWidgetOptions = {}) 
 		execute: async (callId, args, _signal, _onUpdate, ctx) => {
 			widgetCtx = ctx;
 			if (args.persona !== undefined && args.writeAccess) {
-				return { isError: true, content: [{ type: "text", text: "Cannot combine --write with --persona; the persona's tools determine access." }] };
+				return textToolResult("Cannot combine --write with --persona; the persona's tools determine access.", { isError: true });
 			}
 			if (args.persona === undefined && args.thinking === undefined) {
-				return {
-					isError: true,
-					content: [{ type: "text", text: "Thinking level is required when no persona is specified (low, medium, high, or xhigh)." }],
-				};
+				return textToolResult("Thinking level is required when no persona is specified (low, medium, high, or xhigh).", { isError: true });
 			}
-			if (args.thinking !== undefined && !THINKING_OVERRIDES.includes(args.thinking)) {
-				return {
-					isError: true,
-					content: [{ type: "text", text: "Thinking must be one of: low, medium, high, xhigh" }],
-				};
+			const rawThinking: unknown = args.thinking;
+			const thinking = isThinkingOverride(rawThinking) ? rawThinking : undefined;
+			if (rawThinking !== undefined && thinking === undefined) {
+				return textToolResult("Thinking must be one of: low, medium, high, xhigh", { isError: true });
 			}
 			const parentModel = resolveParentModel(ctx);
 			let resolvedPersona: ResolvedPersona | undefined;
 			if (args.persona !== undefined) {
 				const resolution = resolvePersona(args.persona, ctx.cwd, parentModel);
 				if (resolution.error) {
-					return { isError: true, content: [{ type: "text", text: resolution.error }] };
+					return textToolResult(resolution.error, { isError: true });
 				}
 				resolvedPersona = resolution.persona;
 			}
 			const skillResolution = resolveLaunchSkillPaths(resolvedPersona, args.skills, ctx.cwd);
 			if (skillResolution.error) {
-				return { isError: true, content: [{ type: "text", text: skillResolution.error }] };
+				return textToolResult(skillResolution.error, { isError: true });
 			}
 			const generation = lifecycleGeneration;
 			try { await ensureSessionsDirectory(); }
 			catch (error) {
-				return { isError: true, content: [{ type: "text", text: `Could not create subagent sessions directory: ${error instanceof Error ? error.message : String(error)}` }] };
+				return textToolResult(`Could not create subagent sessions directory: ${error instanceof Error ? error.message : String(error)}`, { isError: true });
 			}
 			if (shuttingDown || lifecycleGeneration !== generation) {
-				return { content: [{ type: "text", text: "Subagent launch cancelled before it started." }] };
+				return textToolResult("Subagent launch cancelled before it started.");
 			}
 			const id = nextId++;
 			const state: SubState = {
@@ -1443,20 +1453,18 @@ export default function (pi: ExtensionAPI, options: SubagentWidgetOptions = {}) 
 			updateWidgets();
 
 			// Fire-and-forget
-			scheduleAgent(state, args.task, ctx, { model: args.model, thinking: args.thinking, skills: skillResolution.paths, writeAccess: args.writeAccess }, "tool");
+			scheduleAgent(state, args.task, ctx, { model: args.model, thinking, skills: skillResolution.paths, writeAccess: args.writeAccess }, "tool");
 			if (state.status === "error") {
-				return { isError: true, content: [{ type: "text", text: state.error ?? `Could not launch subagent #${id}.` }] };
+				return textToolResult(state.error ?? `Could not launch subagent #${id}.`, { isError: true });
 			}
 
-			return {
-				content: [{ type: "text", text: `Subagent #${id} ${pool.isQueued(state) ? "queued" : "spawned"}.` }],
-				terminate: true,
-			};
+			return textToolResult(`Subagent #${id} ${pool.isQueued(state) ? "queued" : "spawned"}.`, { terminate: true });
 		},
 	});
 
 	pi.registerTool({
 		name: "subagent_continue",
+		label: "subagent_continue",
 		description: "Continue a finished subagent, using its stored model and thinking unless overridden.",
 		defaultActive: false,
 		parameters: Type.Object({
@@ -1474,50 +1482,50 @@ export default function (pi: ExtensionAPI, options: SubagentWidgetOptions = {}) 
 		execute: async (callId, args, _signal, _onUpdate, ctx) => {
 			widgetCtx = ctx;
 			if ((args as { persona?: unknown }).persona !== undefined) {
-				return { isError: true, content: [{ type: "text", text: "persona cannot be passed to subagent_continue; a subagent keeps its launch persona." }] };
+				return textToolResult("persona cannot be passed to subagent_continue; a subagent keeps its launch persona.", { isError: true });
 			}
 			const state = agents.get(args.id);
 			if (!state) {
-				return { content: [{ type: "text", text: `Error: No subagent #${args.id} found.` }] };
+				return textToolResult(`Error: No subagent #${args.id} found.`);
 			}
 			if (state.persona && args.writeAccess) {
-				return { isError: true, content: [{ type: "text", text: "Cannot use --write to continue a persona subagent; its stored persona tools determine access." }] };
+				return textToolResult("Cannot use --write to continue a persona subagent; its stored persona tools determine access.", { isError: true });
 			}
 			if (state.status === "running") {
-				return { content: [{ type: "text", text: `Error: Subagent #${args.id} is ${pool.isQueued(state) ? "queued" : "still running"}.` }] };
+				return textToolResult(`Error: Subagent #${args.id} is ${pool.isQueued(state) ? "queued" : "still running"}.`);
 			}
 			const skillResolution = resolveLaunchSkillPaths(state.persona, args.skills, ctx.cwd, true);
 			if (skillResolution.error) {
-				return { isError: true, content: [{ type: "text", text: skillResolution.error }] };
+				return textToolResult(skillResolution.error, { isError: true });
 			}
+			const rawThinking: unknown = args.thinking;
+			const thinking = isThinkingOverride(rawThinking) ? rawThinking : undefined;
 			const generation = lifecycleGeneration;
 			try { await ensureSessionsDirectory(); }
 			catch (error) {
-				return { isError: true, content: [{ type: "text", text: `Could not create subagent sessions directory: ${error instanceof Error ? error.message : String(error)}` }] };
+				return textToolResult(`Could not create subagent sessions directory: ${error instanceof Error ? error.message : String(error)}`, { isError: true });
 			}
 			if (shuttingDown || lifecycleGeneration !== generation || agents.get(state.id) !== state) {
-				return { content: [{ type: "text", text: `Subagent #${state.id} continuation cancelled before it started.` }] };
+				return textToolResult(`Subagent #${state.id} continuation cancelled before it started.`);
 			}
 
 			// Directory setup yields even on a cache hit: recheck before reserving the ID.
-			if (state.proc || pool.isQueued(state)) return { isError: true, content: [{ type: "text", text: `Subagent #${state.id} is already busy.` }] };
-			scheduleAgent(state, args.prompt, ctx, { model: args.model, thinking: args.thinking, skills: skillResolution.paths, writeAccess: args.writeAccess, isContinuation: true }, "tool");
+			if (state.proc || pool.isQueued(state)) return textToolResult(`Subagent #${state.id} is already busy.`, { isError: true });
+			scheduleAgent(state, args.prompt, ctx, { model: args.model, thinking, skills: skillResolution.paths, writeAccess: args.writeAccess, isContinuation: true }, "tool");
 			if (state.continueError) {
-				return { isError: true, content: [{ type: "text", text: state.continueError }] };
+				return textToolResult(state.continueError, { isError: true });
 			}
 			ctx.ui.notify(pool.isQueued(state)
 				? `Queued Subagent #${args.id} continuation (Turn ${state.turnCount + 1})…`
 				: `Continuing Subagent #${args.id} (Turn ${state.turnCount})…`, "info");
 
-			return {
-				content: [{ type: "text", text: `Subagent #${args.id} ${pool.isQueued(state) ? "queued" : "continuing"}.` }],
-				terminate: true,
-			};
+			return textToolResult(`Subagent #${args.id} ${pool.isQueued(state) ? "queued" : "continuing"}.`, { terminate: true });
 		},
 	});
 
 	pi.registerTool({
 		name: "subagent_remove",
+		label: "subagent_remove",
 		description: "Remove a subagent and stop it if running.",
 		defaultActive: false,
 		parameters: Type.Object({
@@ -1527,17 +1535,16 @@ export default function (pi: ExtensionAPI, options: SubagentWidgetOptions = {}) 
 			widgetCtx = ctx;
 			const { found } = removeSubagent(args.id, ctx);
 			if (!found) {
-				return { content: [{ type: "text", text: `Error: No subagent #${args.id} found.` }] };
+				return textToolResult(`Error: No subagent #${args.id} found.`);
 			}
 
-			return {
-				content: [{ type: "text", text: `Subagent #${args.id} removed successfully.` }],
-			};
+			return textToolResult(`Subagent #${args.id} removed successfully.`);
 		},
 	});
 
 	pi.registerTool({
 		name: "subagent_list",
+		label: "subagent_list",
 		description: "List subagents; pass id for latest usage, diagnostics and full transcript path.",
 		defaultActive: false,
 		parameters: Type.Object({ id: Type.Optional(Type.Number()) }),
@@ -1548,10 +1555,10 @@ export default function (pi: ExtensionAPI, options: SubagentWidgetOptions = {}) 
 				// While a turn is queued or running, the stored result belongs to the previous turn.
 				const current = s?.latestResult && s.status !== "running" && !queued ? s.latestResult : undefined;
 				const text = current ? resultDetails(current) : s ? `#${s.id}: ${queued ? "queued" : s.status}` : `Unknown subagent #${args.id}`;
-				return { content: [{ type: "text", text }] };
+				return textToolResult(text);
 			}
 			if (agents.size === 0) {
-				return { content: [{ type: "text", text: "No active subagents." }] };
+				return textToolResult("No active subagents.");
 			}
 
 			const list = Array.from(agents.values()).map(s => {
@@ -1561,9 +1568,7 @@ export default function (pi: ExtensionAPI, options: SubagentWidgetOptions = {}) 
 				return `#${s.id} [${queued ? "QUEUED" : s.status.toUpperCase()}] (${meta}) - ${capLinePrefix((s.queuedTask ?? s.task).replace(/\s+/g, " ").trim(), 96).value}${continueNote}`;
 			}).join("\n");
 
-			return {
-				content: [{ type: "text", text: `Subagents:\n${list}` }],
-			};
+			return textToolResult(`Subagents:\n${list}`);
 		},
 	});
 	// ── /sub [--persona <name>] [--model <model>] [--thinking <level>] [--skills <list>] [--write] [--notify-only] <task> ──
@@ -1774,7 +1779,7 @@ export default function (pi: ExtensionAPI, options: SubagentWidgetOptions = {}) 
 			const msg = total === 0
 				? "No subagents to clear."
 				: `Cleared ${total} subagent${total !== 1 ? "s" : ""}${killed > 0 ? ` (${killed} killed)` : ""}.`;
-			ctx.ui.notify(msg, total === 0 ? "info" : "success");
+			ctx.ui.notify(msg, "info");
 		},
 	});
 

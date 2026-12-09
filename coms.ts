@@ -13,7 +13,7 @@
  * Usage: pi -e extensions/coms.ts
  */
 
-import type { ExtensionAPI, ExtensionContext, Theme } from "@mariozechner/pi-coding-agent";
+import type { AgentToolResult, ExtensionAPI, ExtensionContext, Theme } from "@mariozechner/pi-coding-agent";
 import { DynamicBorder } from "@mariozechner/pi-coding-agent";
 import { Text, Container, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@mariozechner/pi-tui";
 import type { AutocompleteItem } from "@mariozechner/pi-tui";
@@ -1520,6 +1520,10 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
+	type ComsGetDetails =
+		| { status: "error"; error: string }
+		| { status: "complete"; response: unknown; error: string | null }
+		| { status: "pending" };
 	pi.registerTool({
 		name: "coms_get",
 		label: "Coms Get",
@@ -1528,7 +1532,7 @@ export default function (pi: ExtensionAPI) {
 		parameters: Type.Object({
 			msg_id: Type.String({ description: "msg_id returned by coms_send." }),
 		}),
-		async execute(_callId, params) {
+		async execute(_callId, params): Promise<AgentToolResult<ComsGetDetails>> {
 			const entry = pendingReplies.get(params.msg_id);
 			if (!entry) {
 				return {
@@ -1566,6 +1570,7 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
+	type ComsAwaitDetails = { error: string } | { response: unknown };
 	pi.registerTool({
 		name: "coms_await",
 		label: "Coms Await",
@@ -1575,7 +1580,7 @@ export default function (pi: ExtensionAPI) {
 			msg_id: Type.String({ description: "msg_id returned by coms_send." }),
 			timeout_ms: Type.Optional(Type.Number({ description: "Override the default timeout (ms)." })),
 		}),
-		async execute(_callId, params) {
+		async execute(_callId, params): Promise<AgentToolResult<ComsAwaitDetails>> {
 			const entry = pendingReplies.get(params.msg_id);
 			if (!entry) {
 				return {

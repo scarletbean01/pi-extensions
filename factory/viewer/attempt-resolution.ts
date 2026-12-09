@@ -25,6 +25,7 @@ import {
 	effectiveDependencyPolicy,
 	executionFromResult,
 	type CauseRef,
+	type DependencyPolicy,
 	type EdgeState,
 	type EvidenceStatus,
 	type ExecutionState,
@@ -367,6 +368,14 @@ function verifyRegularHandoffFiles(
 	}
 }
 
+interface DependencyEdgeObservation {
+	from: string;
+	to: string;
+	kind: "dependency";
+	dependency_policy: DependencyPolicy;
+	state: EdgeState;
+}
+
 export interface ResolvedNodeObservation {
 	attempt_id?: string;
 	attempt_number: number;
@@ -407,7 +416,7 @@ export interface ResolvedNodeObservation {
 	waiting_for_human_since?: string;
 	result_status?: "success" | "partial" | "failure";
 	summary?: string;
-	command?: { exit_code: number | null; signal: NodeJS.Signals | null; duration_ms: number };
+	command?: { exit_code: number | null; signal: string | null; duration_ms: number };
 	waiting_on?: string[];
 	loop?: ReviewLoop;
 	review_rejected_closure?: ReturnType<typeof blockedReviewForwardEdge>;

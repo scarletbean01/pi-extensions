@@ -5,7 +5,7 @@
  *   node bootstrap/run-tests.ts runtime         # installed Pi/Coms in RPC mode, isolated state, fake local provider
  *   node bootstrap/run-tests.ts live            # independent opt-ins: real Herdr or an isolated hc core
  *   node bootstrap/run-tests.ts typecheck       # strict production typecheck against installed Pi declarations
- *   node bootstrap/run-tests.ts all             # deterministic + runtime (never live or typecheck)
+ *   node bootstrap/run-tests.ts all             # deterministic + typecheck + runtime (never live)
  *
  * Flags: --strict (same as PI_BOOTSTRAP_TEST_STRICT=1 for missing capabilities), --timeout-ms <n>.
  * Files are assigned to test suites by name: `live-*.test.ts`, `runtime-*.test.ts`, everything else `*.test.ts` is deterministic.
@@ -19,7 +19,7 @@ import { HC_LIVE_FILE, HC_LIVE_FINDINGS_DIR, HC_LIVE_GATE, HC_LIVE_ONLY, hcLiveE
 import { runTypecheck } from "./test-support/typecheck-suite.ts";
 
 export const SUITES = ["deterministic", "runtime", "live", "typecheck"] as const;
-export const ALL_SUITES = ["deterministic", "runtime"] as const;
+export const ALL_SUITES = ["deterministic", "typecheck", "runtime"] as const;
 export type Suite = typeof SUITES[number];
 
 const DEFAULT_TIMEOUT_MS: Record<Suite, number> = { deterministic: 180_000, runtime: 300_000, live: 600_000, typecheck: 300_000 };
@@ -147,6 +147,19 @@ export async function runSuite(options: SuiteOptions): Promise<SuiteResult> {
 	}
 }
 
+export async function runSuites(
+	suites: readonly Suite[],
+	options: Omit<SuiteOptions, "suite">,
+	onSuiteStart?: (suite: Suite) => void,
+): Promise<SuiteResult[]> {
+	const results: SuiteResult[] = [];
+	for (const suite of suites) {
+		onSuiteStart?.(suite);
+		results.push(await runSuite({ ...options, suite }));
+	}
+	return results;
+}
+
 async function main(argv: string[]): Promise<number> {
 	const args = argv.filter(arg => !arg.startsWith("--"));
 	const requested = args[0];
@@ -158,13 +171,13 @@ async function main(argv: string[]): Promise<number> {
 		process.stderr.write("usage: node bootstrap/run-tests.ts <deterministic|runtime|live|typecheck|all> [--strict] [--timeout-ms <n>]\n");
 		return 2;
 	}
-	let status = 0;
-	for (const suite of suites) {
-		process.stdout.write(`\n== bootstrap ${suite} suite ==\n`);
-		const result = await runSuite({ suite, dir: dirname(fileURLToPath(import.meta.url)), strict: argv.includes("--strict") || undefined, timeoutMs, out: process.stdout });
-		status ||= result.exitCode;
-	}
-	return status;
+	const results = await runSuites(suites, {
+		dir: dirname(fileURLToPath(import.meta.url)),
+		strict: argv.includes("--strict") || undefined,
+		timeoutMs,
+		out: process.stdout,
+	}, suite => process.stdout.write(`\n== bootstrap ${suite} suite ==\n`));
+	return results.reduce((status, result) => status || result.exitCode, 0);
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) process.exitCode = await main(process.argv.slice(2));
