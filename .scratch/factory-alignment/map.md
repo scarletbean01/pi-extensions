@@ -22,10 +22,10 @@ Buildable specifications for aligning the Bootstrap **Software factory** across 
 - [Choose module boundaries for decomposing factory operations and run lifecycle](issues/02-choose-module-boundaries-for-operations-and-lifecycle.md#resolution): Keep the existing facades, split by workflow without changing transaction or lock ownership, and give telemetry, launch memory, and attempt snapshots separate seams.
 - [Specify scalable working-tree snapshotting across Git and non-Git checkouts](issues/03-specify-scalable-working-tree-snapshotting.md#resolution): Use bounded byte-exact filesystem snapshots across checkout types and version the evidence locally.
 - [Define mechanical write-scope enforcement and shared-checkout writer attribution](issues/04-define-mechanical-write-scope-and-writer-attribution.md#resolution): Use checkout-exclusive observation for blocking enforcement and Risk lanes; fail a proven violation without routing a revision.
+- [Decide review-loop topology and protected-test structure for factory blueprints](issues/05-decide-blueprint-loop-topology-and-protected-tests.md#resolution): Keep disjoint loops (concentric deferred); three bundled blueprints with blocking Write scope, test-author outside the loop, and a sink acceptance-auditor.
 
 ## Not yet specified
 
-- Exact starter **Factory blueprint** catalog, **Persona** distribution location (bundled reference templates vs. `/factory publish` interactive scaffolding), and scratchpad mutation-probe conventions once loop topology and **Write scope** enforcement settle.
 - Coordinated storage and manifest migration batching plan across `P0`–`P3`, combining any new persisted fields required by **Write scope**, attempt token ledgers, post-settlement outcome markers, and digest-pinned institutional memory into minimal version bumps.
 - Whether path-derived **Risk lanes** remain strictly approval-depth gates at **Decision nodes** or ever influence conditional node skipping while lazy node launch remains out of scope.
 
