@@ -150,6 +150,7 @@ export class BootstrapService {
 		return join(dir, "factory-coordination.sqlite");
 	}
 
+	// Safe only because every wrapped callback is synchronous (no `await` inside the window); a future async passive method must not reuse this counter.
 	private withPassiveObservation<T>(fn: () => T): T {
 		this.passiveObservationDepth++;
 		try { return fn(); }

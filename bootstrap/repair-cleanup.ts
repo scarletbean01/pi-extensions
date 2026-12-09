@@ -10,8 +10,8 @@ import { closeSync, existsSync, fsyncSync, openSync, rmSync } from "node:fs";
 import { createConnection } from "node:net";
 import { join } from "node:path";
 import {
-	claimOutcome, computeDownstreamBlockers, DEFAULT_CANCEL_GRACE_MS, graceRemainingMs,
-	readCancelRecordSafe, writeCancelRecord, writeRunCancelRecord,
+	cancelPath, claimOutcome, computeDownstreamBlockers, DEFAULT_CANCEL_GRACE_MS, graceRemainingMs,
+	readCancelRecordSafe, runCancelPath, writeCancelRecord, writeRunCancelRecord,
 	type CancelRecord, type ProgressSnapshot,
 } from "./cancellation.ts";
 import { type LearnedConstraintsSummary } from "./constraints.ts";
@@ -1267,7 +1267,7 @@ async function cancelEntries(
 				}
 			}
 			if (finalizedLoop) {
-				try { rmSync(join(manifest.session_dir, `${entry.instance_id}.cancel.json`), { force: true }); } catch { /* best effort */ }
+				try { rmSync(cancelPath(manifest.session_dir, entry.instance_id), { force: true }); } catch { /* best effort */ }
 			} else if (loop && claimCancelledNextAttempt(entry, (current?.number ?? 1) + 1, loop)) {
 				cancelled.push(entry.node_id);
 				continue;
@@ -1423,7 +1423,7 @@ async function cancelRun(
 			factoryGate(manifest, () => {
 				writeRunCancelRecord(manifest.session_dir, { run_id: taskId, reason, requestedAt: nowIso, graceMs });
 				// The intent is acknowledged to the operator, so it must be crash-durable: flush the file and its directory entry.
-				for (const target of [join(manifest.session_dir, "cancel.json"), manifest.session_dir]) {
+				for (const target of [runCancelPath(manifest.session_dir), manifest.session_dir]) {
 					const fd = openSync(target, "r");
 					try { fsyncSync(fd); } finally { closeSync(fd); }
 				}
