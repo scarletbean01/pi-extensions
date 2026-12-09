@@ -4,7 +4,7 @@
 
 **Blocked by:** None (can start immediately).
 
-**Status:** done
+**Status:** ready-for-agent
 
 - [x] The runner accepts `typecheck` as a suite name with `deterministic` and `runtime` behavior unchanged; `deterministic` still runs without Pi or `tsc`.
 - [x] The compiler and the packaged Pi root are discovered with explicit overrides for both; declaration paths are validated before the compiler is invoked, and a bad path produces one clear message instead of compiler noise.
