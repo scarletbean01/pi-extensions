@@ -34,6 +34,10 @@ A software factory is managed from an interactive Pi session with an available H
 - **Worker sessions are fenced.** Factory mutating commands (`/factory publish`, `update`, `restore`, `resume`, `takeover`, `stop`, `discard`, `delete`, `submit`, `launch`, `retry`, `cancel`, `settle`, `clear`, `redeliver`, `respond`, `wake`) refuse to run inside Bootstrap worker sessions (`--bootstrap-worker-config`).
 - **Agent tools cannot consent or mutate.** The model-facing `factory_inspect` tool only supports `action: "list" | "inspect" | "receipt"`. There is no agent-facing tool for deleting a factory. Human confirmations (`publish`, `update`, `restore`, `takeover`, `stop`, `discard`, `delete`, `retry`, `cancel`, `clear`, `respond`) require direct interactive UI confirmation bound to the exact target.
 
+### Production typecheck gate
+
+Maintainers can run `node bootstrap/run-tests.ts typecheck` from the extension checkout to check Bootstrap, factory, Coms and widget production TypeScript against real declarations from a supported Pi package installation. The check uses preinstalled `tsc` and Pi declarations only: set `PI_BOOTSTRAP_TYPECHECK_TSC` and/or `PI_BOOTSTRAP_TYPECHECK_PI_ROOT` to override discovery. It writes its strict ESM/Bundler `noEmit` config under the system temporary directory, not into the extension checkout. Missing compiler or declarations reports `UNVERIFIED` by default and fails with `--strict`; compiler diagnostics fail in either mode. The Node 22 declaration package does not establish Node 26 type coverage. Until the production baseline is clean, this gate is not included in `node bootstrap/run-tests.ts all`.
+
 ---
 
 ## 2. Publishing and evolving definitions
