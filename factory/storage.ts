@@ -2249,11 +2249,14 @@ export function retireSupersededNonReleaseManagedRuns(
 
 export function hasUnretiredSupersededManagedRun(factoryDbPath: string, coordPath: string, factoryId: string): boolean {
 	if (!databaseExists(factoryDbPath) || !databaseExists(coordPath)) return false;
-	let db: DatabaseSync | undefined;
+	assertNoSymlinkComponents(factoryDbPath);
+	assertNoSymlinkComponents(coordPath);
+	assertPassiveDatabase(coordPath);
+	const db = openPassiveDatabase(factoryDbPath);
 	try {
-		assertNoSymlinkComponents(factoryDbPath);
-		assertNoSymlinkComponents(coordPath);
-		db = openPassiveReadTransaction(factoryDbPath, { coordPath });
+		db.exec("PRAGMA busy_timeout = 5000");
+		db.prepare("ATTACH DATABASE ? AS coord").run(coordPath);
+		db.exec("PRAGMA query_only = ON; BEGIN");
 		if (schemaVersion(db) < 4 || Number(db.prepare("PRAGMA coord.user_version").get()?.user_version) !== 2) return false;
 		return Boolean(db.prepare(
 			`SELECT 1 AS x FROM coord.managed_runs m
@@ -2263,7 +2266,7 @@ export function hasUnretiredSupersededManagedRun(factoryDbPath: string, coordPat
 	} catch {
 		return false;
 	} finally {
-		db?.close();
+		db.close();
 	}
 }
 

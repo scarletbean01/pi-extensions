@@ -162,7 +162,7 @@ test("passive inspect throws mapped hot-journal message on coordination DB and l
 	assert.deepEqual(readFileSync(journalPath), journalBefore, "passive inspect must leave coord hot journal intact");
 });
 
-test("hasUnretiredSupersededManagedRun returns false on corrupt or hot-journal coord DB without throwing", t => {
+test("hasUnretiredSupersededManagedRun returns false on corrupt or hot-journal coord DB and fails closed on symlinked coord DB", t => {
 	const run = serviceFixture(t);
 	const dbPath = join(run.root, "factories.sqlite");
 	const coordPath = join(run.root, "factory-coordination.sqlite");
@@ -178,11 +178,34 @@ test("hasUnretiredSupersededManagedRun returns false on corrupt or hot-journal c
 		},
 		sessionModel,
 	});
+	// 1. Corrupt coordination file -> returns false without throwing.
 	writeFileSync(coordPath, "not a sqlite database");
 	assert.equal(hasUnretiredSupersededManagedRun(dbPath, coordPath, fac.factory_id), false);
+
+	// 2. Real hot journal on coordination DB -> returns false and leaves journal intact.
+	const hotCoordPath = join(run.root, "hot-coord.sqlite");
+	const script = `import { DatabaseSync } from "node:sqlite";
+		const db = new DatabaseSync(process.argv[1]);
+		db.exec("PRAGMA journal_mode = DELETE; PRAGMA user_version = 2; CREATE TABLE checkout_holds(x TEXT);");
+		db.exec("BEGIN IMMEDIATE;");
+		db.prepare("INSERT INTO checkout_holds VALUES (?)").run("x".repeat(3 * 1024 * 1024));
+		process.kill(process.pid, "SIGKILL");`;
+	const killed = spawnSync(process.execPath, ["--input-type=module", "-e", script, hotCoordPath]);
+	assert.equal(killed.signal, "SIGKILL", killed.stderr?.toString());
+	assert.equal(existsSync(`${hotCoordPath}-journal`), true);
+	const journalBefore = readFileSync(`${hotCoordPath}-journal`);
+	assert.equal(hasUnretiredSupersededManagedRun(dbPath, hotCoordPath, fac.factory_id), false);
+	assert.deepEqual(readFileSync(`${hotCoordPath}-journal`), journalBefore);
+
+	// 3. Symlinked coordination path -> propagates guard error as on main.
+	const targetCoord = join(run.root, "real-coord-target.sqlite");
+	const symlinkCoord = join(run.root, "symlink-coord.sqlite");
+	writeFileSync(targetCoord, "");
+	symlinkSync(targetCoord, symlinkCoord);
+	assert.throws(() => hasUnretiredSupersededManagedRun(dbPath, symlinkCoord, fac.factory_id), /symlink/i);
 });
 
-test("canProposeConstraint returns false immediately without waiting 5s when DB is locked", t => {
+test("canProposeConstraint returns false immediately without waiting 5s when DB has an EXCLUSIVE lock", t => {
 	const run = serviceFixture(t);
 	const dbPath = join(run.root, "factories.sqlite");
 	const ops = factoryOperations(dbPath, run.service);
@@ -199,7 +222,7 @@ test("canProposeConstraint returns false immediately without waiting 5s when DB 
 	});
 	const writer = new DatabaseSync(dbPath);
 	try {
-		writer.exec("BEGIN IMMEDIATE");
+		writer.exec("BEGIN EXCLUSIVE; UPDATE factories SET name = name;");
 		const start = Date.now();
 		assert.equal(ops.canProposeConstraint(fac.factory_id, "run-nonexistent"), false);
 		const elapsedMs = Date.now() - start;
@@ -348,7 +371,7 @@ test("facade preserves all expected value/type exports and sync/async return con
 	assert.equal(MAX_QUEUED_INPUTS, 32);
 	assert.equal(MAX_REFERENCE_BYTES, 256);
 
-	// Type exports surface check (type-checked via `import type` above + declaration surface match)
+	// Type-export compatibility is checked statically by tsc / the typecheck gate (erased at runtime under --experimental-strip-types).
 	const _typeSanity: [
 		SessionBinding?, ManagerAuthority?, DeleteFactoryTarget?, FactoryDeletionInfo?, DeleteFactoryResult?,
 		FactoryCancellationTarget?, ClearanceTarget?, ClearanceDecision?, ClearanceRecord?,
@@ -361,22 +384,6 @@ test("facade preserves all expected value/type exports and sync/async return con
 		LaunchResult?, LaunchCommitBoundary?, FactoryOperationsOptions?, ReleasedFactoryRun?,
 	] = [];
 	assert.equal(_typeSanity.length, 0);
-
-	const opsSource = readFileSync(join(repoRoot, "factory", "operations.ts"), "utf8");
-	const expectedTypeExports = [
-		"AttemptSettlement", "AttemptSummary", "AttentionItem", "BindingView", "CapacityView",
-		"ClearanceDecision", "ClearanceEligibility", "ClearanceRecord", "ClearanceTarget",
-		"ConstraintConfirmationBinding", "ConstraintConfirmationTarget", "ConstraintConflictDecision", "ConstraintConflictTarget",
-		"DeleteFactoryResult", "DeleteFactoryTarget", "ExhaustionConfirmation", "Factory",
-		"FactoryCancellationTarget", "FactoryDeletionInfo", "FactoryNodePolicySummary", "FactoryOperationsOptions",
-		"FactoryRead", "FactoryVersionSummary", "HeadStatus", "FactoryIdentity", "InputDisposition",
-		"InputReceipt", "Inspection", "LaunchCommitBoundary", "LaunchResult", "ManagementState",
-		"ManagerAuthority", "ProposalsListResult", "ReleasedFactoryRun", "RequestsListResult",
-		"RetirementDiagnostic", "RuntimeAssumptions", "SessionBinding", "UpdateResult",
-	];
-	for (const typeName of expectedTypeExports) {
-		assert.match(opsSource, new RegExp(`\\b${typeName}\\b`), `Missing exported type ${typeName} in factory/operations.ts`);
-	}
 
 	// Sync vs async return contracts on every dispatched action
 	const run = serviceFixture(t);
@@ -400,14 +407,24 @@ test("facade preserves all expected value/type exports and sync/async return con
 	};
 	const assertSyncThrows = (label: string, invoke: () => unknown) => {
 		let threw = false;
+		let res: unknown;
 		try {
-			const res = invoke();
-			assert.equal(res instanceof Promise, false, `${label} must throw synchronously, not reject asynchronously`);
-		} catch {
+			res = invoke();
+		} catch (error) {
+			if (error instanceof assert.AssertionError) throw error;
 			threw = true;
+		}
+		if (!threw) {
+			assert.equal(res instanceof Promise, false, `${label} must throw synchronously, not reject asynchronously`);
+			assert.notEqual(typeof (res as { then?: unknown } | null)?.then, "function", `${label} must not return a thenable`);
 		}
 		assert.equal(threw, true, `${label} was expected to throw synchronously`);
 	};
+	// Self-check: an async return must fail assertSyncThrows rather than being swallowed.
+	assert.throws(() => assertSyncThrows("async-probe", () => Promise.resolve(1)), assert.AssertionError);
+	const rejectedProbe = Promise.reject(new Error("x"));
+	rejectedProbe.catch(() => {});
+	assert.throws(() => assertSyncThrows("async-reject-probe", () => rejectedProbe), assert.AssertionError);
 	const assertAsync = async (label: string, invoke: () => unknown) => {
 		const res = invoke();
 		assert.equal(res instanceof Promise, true, `${label} must return a Promise`);
