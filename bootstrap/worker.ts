@@ -380,7 +380,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 		return { cancelled: false };
 	};
 
-	const settleWriteScopeAbnormal = (cfg: WorkerConfig | undefined, reason: string) => {
+	const settleWriteScopeAbnormal = (cfg: WorkerConfig | undefined, reason: string, writerMaySurvive = false) => {
 		if (!cfg) return;
 		settleWriteScopeOnAbnormalEnd({
 			sessionDir: cfg.session_dir,
@@ -390,6 +390,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 			mode: writeScopeModeOf(cfg),
 			allowedPaths: cfg.write_scope_paths ?? cfg.write_paths ?? [],
 			reason,
+			...(writerMaySurvive ? { writerMaySurvive: true } : {}),
 		});
 	};
 
@@ -411,7 +412,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 		}
 	};
 
-	const recordCancelled = (reason: string, ctx: { shutdown: () => void }, settled = false, cfg = config) => {
+	const recordCancelled = (reason: string, ctx: { shutdown: () => void }, settled = false, cfg = config, writerMaySurvive = false) => {
 		if (!cfg || (cfg === config && completed)) return;
 		if (cfg === config && started && !settled && reason.startsWith("Cancelled by fail-fast policy")) return;
 		if (existsSync(resultPath(cfg.session_dir, activeKey(cfg)))) return;
@@ -431,7 +432,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 			} catch { /* project storage unavailable */ }
 		}
 		settleReviewDisposition(cfg, dispFile);
-		settleWriteScopeAbnormal(cfg, reason);
+		settleWriteScopeAbnormal(cfg, reason, writerMaySurvive);
 		if (ownershipAdmitted) persistOwnership("released");
 		closeOpenRequests(cfg, "cancelled");
 		completed = true;
@@ -881,8 +882,8 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 				const cancel = readCancellation();
 				if (cancel.error) { failClosedCancelError(cancel.error, ctx); return; }
 				if (cancel.cancelled) {
-					recordCancelled(cancel.reason ?? "Run or node cancelled", ctx);
 					if (!cancelAborted) { cancelAborted = true; ctx.abort(); }
+					recordCancelled(cancel.reason ?? "Run or node cancelled", ctx);
 					return;
 				}
 				if (checkAndApplyFailFast(ctx)) return;
@@ -969,8 +970,8 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 			const cancel = readCancellation();
 			if (cancel.error) { failClosedCancelError(cancel.error, ctx); return; }
 			if (cancel.cancelled) {
-				if (!started) recordCancelled(cancel.reason ?? "Run or node cancelled", ctx);
 				if (!cancelAborted) { cancelAborted = true; ctx.abort(); }
+				if (!started) recordCancelled(cancel.reason ?? "Run or node cancelled", ctx);
 			}
 		}, 1000);
 		cancelTimer.unref?.();
@@ -1047,8 +1048,8 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 				const cancel = readCancellation();
 				if (cancel.error) { failClosedCancelError(cancel.error, ctx); return; }
 				if (cancel.cancelled) {
-					recordCancelled(cancel.reason ?? "Run or node cancelled", ctx);
 					if (!cancelAborted) { cancelAborted = true; ctx.abort(); }
+					recordCancelled(cancel.reason ?? "Run or node cancelled", ctx);
 					return;
 				}
 				if (inboundSources.length > 1) {
@@ -3385,7 +3386,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 			return;
 		}
 		if (cancel.cancelled) {
-			recordCancelled(cancel.reason ?? "Run or node cancelled", { shutdown: () => {} });
+			recordCancelled(cancel.reason ?? "Run or node cancelled", { shutdown: () => {} }, false, config, replaced && started);
 			return;
 		}
 		// Keep a more specific error written earlier (possibly by a previous instance before a reload).

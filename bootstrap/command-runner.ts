@@ -648,7 +648,7 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 		return false;
 	};
 
-	const settleWriteScopeAbnormal = (cfg: WorkerConfig, reason: string) => {
+	const settleWriteScopeAbnormal = (cfg: WorkerConfig, reason: string, writerMaySurvive = false) => {
 		settleWriteScopeOnAbnormalEnd({
 			sessionDir: cfg.session_dir,
 			key: activeKey(cfg),
@@ -657,12 +657,13 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 			mode: writeScopeModeOf(cfg),
 			allowedPaths: cfg.write_scope_paths ?? cfg.write_paths ?? [],
 			reason,
+			...(writerMaySurvive ? { writerMaySurvive: true } : {}),
 		});
 	};
 
-	const recordFailure = (message: string, cfg = config) => {
+	const recordFailure = (message: string, cfg = config, writerMaySurvive = false) => {
 		holdForAttention = true;
-		settleWriteScopeAbnormal(cfg, message);
+		settleWriteScopeAbnormal(cfg, message, writerMaySurvive);
 		try { atomicJson(errorFile(cfg), { error: message }); } catch { /* ignore */ }
 		if (failurePolicyOf(cfg) === "fail_fast") {
 			try {
@@ -703,7 +704,7 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 		errMsg?: string,
 		commandEvidence?: CommandEvidence,
 		cfg = config,
-		settleOptions?: { suppressCapacityEscalation?: boolean },
+		settleOptions?: { suppressCapacityEscalation?: boolean; writerMaySurvive?: boolean },
 	) => {
 		const dispFile = dispositionPath(cfg.session_dir, activeKey(cfg));
 		if (state !== "needs_attention" && (ownershipAdmitted || existsSync(ownershipPath(cfg.session_dir, cfg.instance_id)))) {
@@ -734,7 +735,7 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 			} catch { /* ignore */ }
 		}
 		settleReviewDisposition(cfg, dispFile, settleOptions);
-		settleWriteScopeAbnormal(cfg, reason);
+		settleWriteScopeAbnormal(cfg, reason, settleOptions?.writerMaySurvive);
 		if (cfg !== config) config = cfg;
 		completed = true;
 		if (state === "needs_attention") {
@@ -754,12 +755,13 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 			message,
 			commandEvidence,
 			cfg,
+			{ writerMaySurvive: true },
 		);
 	};
 
 	const failClosedCancelError = (message: string, commandEvidence?: CommandEvidence, cfg = config) => {
 		if (cfg === config && completed) return;
-		recordFailure(message, cfg);
+		recordFailure(message, cfg, true);
 		endWithoutExecuting(
 			"needs_attention",
 			message,
@@ -767,6 +769,7 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 			message,
 			commandEvidence,
 			cfg,
+			{ writerMaySurvive: true },
 		);
 	};
 

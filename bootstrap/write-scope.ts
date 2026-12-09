@@ -54,6 +54,7 @@ export interface WriteScopeRecord {
 	after_complete: boolean;
 	before_reason?: string;
 	after_reason?: string;
+	writer_may_survive?: boolean;
 	assessment: WriteScopeAssessment;
 }
 
@@ -66,7 +67,6 @@ const BEFORE_SUFFIX = ".write-scope-before.json";
 const OBSERVING_SUFFIX = ".write-scope-observing.json";
 const AFTER_SUFFIX = ".write-scope.json";
 const RESULT_SUFFIX = ".result.json";
-const DISPOSITION_SUFFIX = ".disposition.json";
 
 export function writeScopeBeforePath(sessionDir: string, key: string): string {
 	return path.join(sessionDir, `${key}${BEFORE_SUFFIX}`);
@@ -240,12 +240,14 @@ function scanSessionWriteScopeKeys(
 			if (key && key !== selfKey) beforeSet.add(key);
 		} else if (name.endsWith(AFTER_SUFFIX)) {
 			const key = name.slice(0, -AFTER_SUFFIX.length);
-			if (key && key !== selfKey) afterKeys.add(key);
+			if (key && key !== selfKey) {
+				const parsed = readWriteScopeRecordSafe(sessionDir, key);
+				if (parsed.record && !parsed.record.writer_may_survive) {
+					afterKeys.add(key);
+				}
+			}
 		} else if (name.endsWith(RESULT_SUFFIX)) {
 			const key = name.slice(0, -RESULT_SUFFIX.length);
-			if (key && key !== selfKey) afterKeys.add(key);
-		} else if (name.endsWith(DISPOSITION_SUFFIX)) {
-			const key = name.slice(0, -DISPOSITION_SUFFIX.length);
 			if (key && key !== selfKey) afterKeys.add(key);
 		}
 	}
@@ -271,8 +273,10 @@ export function captureWriteScopeBefore(options: {
 	const filePath = writeScopeBeforePath(options.sessionDir, options.key);
 	const observingPath = writeScopeObservingPath(options.sessionDir, options.key);
 	let publishedObserving = false;
+	let beforePublishedOrExists = false;
 	try {
 		if (pathEntryExists(filePath)) {
+			beforePublishedOrExists = true;
 			return { captured: false, alreadyExists: true };
 		}
 		// Scan and publish an observing marker BEFORE captureSnapshot so any sibling attempt
@@ -294,11 +298,12 @@ export function captureWriteScopeBefore(options: {
 			completed_at_start: scan.completedAtStart,
 		};
 		const published = publishExclusive(filePath, `${JSON.stringify(record, null, 2)}\n`);
+		beforePublishedOrExists = true;
 		return published ? { captured: true } : { captured: false, alreadyExists: true };
 	} catch (error) {
 		return { captured: false, error: error instanceof Error ? error.message : String(error) };
 	} finally {
-		if (publishedObserving) {
+		if (publishedObserving && beforePublishedOrExists) {
 			try { rmSync(observingPath, { force: true }); } catch { /* best effort */ }
 		}
 	}
@@ -593,22 +598,28 @@ export function settleWriteScopeOnAbnormalEnd(options: {
 	mode: WriteScopeMode;
 	allowedPaths: readonly string[];
 	reason: string;
+	writerMaySurvive?: boolean;
 }): void {
 	try {
-		try { rmSync(writeScopeObservingPath(options.sessionDir, options.key), { force: true }); } catch { /* best effort */ }
 		const outPath = writeScopePath(options.sessionDir, options.key);
 		if (pathEntryExists(outPath)) return;
-		const beforeExists = pathEntryExists(writeScopeBeforePath(options.sessionDir, options.key));
-		if (!beforeExists) return;
+		const beforeRead = readWriteScopeBeforeSafe(options.sessionDir, options.key);
+		if (!beforeRead.exists) return;
+		try { rmSync(writeScopeObservingPath(options.sessionDir, options.key), { force: true }); } catch { /* best effort */ }
+		const before = beforeRead.record;
 		const record: WriteScopeRecord = {
 			version: 1,
 			instance_id: options.instanceId,
 			attempt_id: options.attemptId,
 			key: options.key,
 			captured_at: new Date().toISOString(),
-			before_complete: false,
+			...(before ? { before_captured_at: before.captured_at } : {}),
+			before_complete: Boolean(before?.snapshot.complete),
 			after_complete: false,
+			...(before && !before.snapshot.complete && before.snapshot.reason ? { before_reason: before.snapshot.reason } : {}),
+			...(beforeRead.error ? { before_reason: beforeRead.error } : {}),
 			after_reason: options.reason,
+			...(options.writerMaySurvive ? { writer_may_survive: true } : {}),
 			assessment: {
 				version: 1,
 				mode: options.mode,
