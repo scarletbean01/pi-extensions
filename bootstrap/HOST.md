@@ -181,6 +181,10 @@ The hc schema documents a 7501 record with `state` and optional `app`, `kind`,
 
 The remaining unverified items — (1) whether a real `pi` agent launched through `hc run … launcher` receives an `<hc from="…" [reach="…"]>` wrapper, (2) the unaltered-env terminal self-probe (`hc server status --json`, `hc get --json "$HC_TERMINAL_ID"`), whether `hc` injects `HC_SESSION`/`HC_SOCKET` when unset, and `HC_SCOPE`-preserving fixture sends (not selected in run 5), (3) the visible effect of `message=` (accepted by `hc`, not shown in `hc get` `status`), and (4) real non-idle Pi transitions, end-to-end Pi capability-query negotiation, and an actual blocked Pi dialog and wake-up tested end to end — stay explicitly tagged unverified. Run 5 verified startup reporting from a real Pi in an isolated hc terminal and hc's handling of the fixture-sent Pi status payloads.
 
+## Static production typecheck
+
+The `typecheck` suite is a local compiler check, not a Host integration test: `node bootstrap/run-tests.ts typecheck` runs strict, no-emit TypeScript checking against the real declarations shipped with a supported Pi installation and does not create Host terminals. It requires a preinstalled `tsc` and Pi declarations, discoverable from `PATH` and the `pi` executable; override them with `PI_BOOTSTRAP_TYPECHECK_TSC` and `PI_BOOTSTRAP_TYPECHECK_PI_ROOT`. Missing prerequisites print `UNVERIFIED` by default and fail with `--strict`, while compiler diagnostics fail in both modes. The config is temporary and outside the extension checkout. Node 22 declarations do not establish Node 26 type coverage. This suite is deliberately not part of `all` until the production baseline is clean; see the [test runner guide](README.md#tests).
+
 ## Live spike procedure
 
 Run this only after the operator approves the live hc check. **Start the live
