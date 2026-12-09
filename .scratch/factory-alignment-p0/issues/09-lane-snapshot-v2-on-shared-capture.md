@@ -4,7 +4,7 @@
 
 **Blocked by:** 08.
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [x] Lane snapshots are written at v2 using the shared capture, with no SQLite or manifest bump.
 - [x] Unknown or incomplete scope keeps the existing floor: `closed` when a closed lane is configured, otherwise `wide`.
