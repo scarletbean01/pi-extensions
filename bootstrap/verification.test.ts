@@ -1,0 +1,671 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, truncateSync, unlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { verifyEvidence } from "./evidence.ts";
+import { atomicJson, readJson } from "./session-store.ts";
+import {
+	captureSnapshot,
+	DEFAULT_SNAPSHOT_MAX_BYTES,
+	diffSnapshots,
+	type SnapshotOptions,
+} from "./snapshot.ts";
+import {
+	beginVerificationCheck,
+	evaluateApplicability,
+	evaluateNodeVerification,
+	finishVerificationCheck,
+	readVerificationRecords,
+	runVerificationCommand,
+	VERIFICATION_RECORD_VERSION,
+	verificationPath,
+} from "./verification.ts";
+
+const identity = {
+	run_id: "run-v3",
+	node_id: "impl",
+	persona_name: "builder",
+	attempt_id: "a1-impl.1",
+	instance_id: "a1-impl",
+};
+
+function git(cwd: string, ...args: string[]): string {
+	return execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "protocol.file.allow=always", ...args], {
+		cwd,
+		encoding: "utf8",
+	}).trim();
+}
+
+function makeSession(t: test.TestContext): { root: string; session: string } {
+	const root = mkdtempSync(join(tmpdir(), "bootstrap-ver-v3-"));
+	const session = join(root, "session");
+	mkdirSync(session, { recursive: true });
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	return { root, session };
+}
+
+function runCheck(
+	session: string,
+	project: string,
+	checkId: string,
+	options: {
+		scope?: string[];
+		result?: "pass" | "fail" | "error";
+		during?: () => void;
+		snapshotOptions?: SnapshotOptions;
+	} = {},
+) {
+	const started = beginVerificationCheck(project, checkId, options.scope, options.snapshotOptions);
+	options.during?.();
+	return finishVerificationCheck(
+		session,
+		identity,
+		started,
+		{ result: options.result ?? "pass" },
+		identity.instance_id,
+		options.snapshotOptions,
+	);
+}
+
+test("shared snapshot serves Git, non-Git, linked worktree, and subdirectory checkouts identically without relying on Git state", t => {
+	const { root, session } = makeSession(t);
+
+	// 1. Non-Git project
+	const nonGit = join(root, "non-git");
+	mkdirSync(join(nonGit, "src"), { recursive: true });
+	writeFileSync(join(nonGit, "src", "app.ts"), "export const v = 1;\n");
+
+	// 2. Main Git repo + linked worktree + subdirectory project
+	const repo = join(root, "git-repo");
+	mkdirSync(join(repo, "packages", "sub", "src"), { recursive: true });
+	writeFileSync(join(repo, "root.txt"), "root\n");
+	writeFileSync(join(repo, "packages", "sub", "src", "app.ts"), "export const v = 1;\n");
+	git(repo, "init");
+	git(repo, "add", ".");
+	git(repo, "commit", "-m", "initial");
+
+	const wt = join(root, "linked-wt");
+	git(repo, "worktree", "add", "-b", "feat", wt);
+	writeFileSync(join(wt, "packages", "sub", "src", "untracked.ts"), "export const u = 1;\n");
+
+	const subProj = join(repo, "packages", "sub");
+
+	const snapNonGit = captureSnapshot(nonGit);
+	const snapSub = captureSnapshot(subProj);
+	const snapWt = captureSnapshot(wt);
+
+	assert.equal(snapNonGit.complete, true);
+	assert.equal(snapSub.complete, true);
+	assert.equal(snapWt.complete, true);
+
+	assert.deepEqual(Object.keys(snapNonGit.files), ["src/app.ts"]);
+	assert.deepEqual(Object.keys(snapSub.files), ["src/app.ts"]);
+	assert.equal(snapSub.files["src/app.ts"].sha256, snapNonGit.files["src/app.ts"].sha256);
+
+	// Linked worktree has .git as a gitdir pointer file; it must be excluded while working tree files are captured.
+	assert.ok(!(".git" in snapWt.files));
+	assert.ok("root.txt" in snapWt.files);
+	assert.ok("packages/sub/src/app.ts" in snapWt.files);
+	assert.ok("packages/sub/src/untracked.ts" in snapWt.files);
+
+	// Verification check on linked worktree passes, and even if HEAD stays identical, modifying a tracked/untracked file marks it stale.
+	const wtCheck = runCheck(session, wt, "wt-tests");
+	assert.equal(wtCheck.record.version, VERIFICATION_RECORD_VERSION);
+	assert.equal(wtCheck.applicability, "current");
+	assert.deepEqual(verifyEvidence(session, identity.instance_id, wt, ["wt-tests"], identity.run_id).map(e => e.status), ["passing"]);
+
+	const headBefore = git(wt, "rev-parse", "HEAD");
+	writeFileSync(join(wt, "packages", "sub", "src", "app.ts"), "export const v = 2;\n");
+	assert.equal(git(wt, "rev-parse", "HEAD"), headBefore);
+	assert.deepEqual(verifyEvidence(session, identity.instance_id, wt, ["wt-tests"], identity.run_id).map(e => e.status), ["stale"]);
+});
+
+test("identity covers path presence, kind, executable state, regular-file bytes, and symlink target without following outside links", t => {
+	const { root, session } = makeSession(t);
+	const outside = join(root, "outside");
+	const project = join(root, "project");
+	mkdirSync(outside, { recursive: true });
+	mkdirSync(join(project, "bin"), { recursive: true });
+	writeFileSync(join(outside, "secret.txt"), "top-secret-v1\n");
+	writeFileSync(join(outside, "other.txt"), "other-secret\n");
+	mkdirSync(join(outside, "dir"), { recursive: true });
+	writeFileSync(join(outside, "dir", "inside.txt"), "must-not-walk\n");
+
+	const scriptPath = join(project, "bin", "run.sh");
+	writeFileSync(scriptPath, "#!/bin/sh\necho ok\n", { mode: 0o644 });
+	const outLinkPath = join(project, "ext-link");
+	const dirLinkPath = join(project, "ext-dir-link");
+	const brokenLinkPath = join(project, "broken-link");
+	const cycleLinkPath = join(project, "cycle-link");
+	symlinkSync(join(outside, "secret.txt"), outLinkPath);
+	symlinkSync(join(outside, "dir"), dirLinkPath);
+	symlinkSync("./does-not-exist", brokenLinkPath);
+	symlinkSync(".", cycleLinkPath);
+
+	const checkRes = runCheck(session, project, "identity-check");
+	assert.equal(checkRes.applicability, "current");
+	const snap = checkRes.record.after_snapshot;
+	assert.equal(snap.files["bin/run.sh"].kind, "file");
+	if (process.platform !== "win32") {
+		assert.equal(snap.files["bin/run.sh"].executable, false);
+	}
+	assert.equal(snap.files["ext-link"].kind, "symlink");
+	assert.equal(snap.files["ext-link"].target, join(outside, "secret.txt"));
+	assert.equal(snap.files["ext-dir-link"].kind, "symlink");
+	assert.equal(snap.files["ext-dir-link"].target, join(outside, "dir"));
+	assert.equal(snap.files["broken-link"].kind, "symlink");
+	assert.equal(snap.files["broken-link"].target, "./does-not-exist");
+	assert.equal(snap.files["cycle-link"].kind, "symlink");
+	assert.equal(snap.files["cycle-link"].target, ".");
+	assert.ok(!("ext-dir-link/inside.txt" in snap.files), "must not follow directory symlink outside project");
+
+	// Editing the outside target file does NOT follow the symlink or alter the project snapshot.
+	writeFileSync(join(outside, "secret.txt"), "top-secret-v2\n");
+	assert.equal(verifyEvidence(session, identity.instance_id, project, ["identity-check"], identity.run_id)[0].status, "passing");
+
+	// Changing executable state with identical file bytes invalidates applicability.
+	if (process.platform !== "win32") {
+		chmodSync(scriptPath, 0o755);
+		const evMode = evaluateApplicability(checkRes.record, project);
+		assert.equal(evMode.applicability, "stale");
+		assert.deepEqual(evMode.changed_paths, ["bin/run.sh"]);
+		assert.equal(verifyEvidence(session, identity.instance_id, project, ["identity-check"], identity.run_id)[0].status, "stale");
+		chmodSync(scriptPath, 0o644);
+		assert.equal(verifyEvidence(session, identity.instance_id, project, ["identity-check"], identity.run_id)[0].status, "passing");
+	}
+
+	// Retargeting a symlink invalidates applicability even when both targets are outside the project.
+	unlinkSync(outLinkPath);
+	symlinkSync(join(outside, "other.txt"), outLinkPath);
+	const evSymlink = evaluateApplicability(checkRes.record, project);
+	assert.equal(evSymlink.applicability, "stale");
+	assert.deepEqual(evSymlink.changed_paths, ["ext-link"]);
+
+	// Replacing a symlink with a regular file whose content equals "symlink:<target>" or "<target>" is detected by kind!
+	const refreshed = runCheck(session, project, "identity-check");
+	assert.equal(refreshed.applicability, "current");
+	unlinkSync(brokenLinkPath);
+	writeFileSync(brokenLinkPath, "./does-not-exist");
+	const evKind = evaluateApplicability(refreshed.record, project);
+	assert.equal(evKind.applicability, "stale");
+	assert.deepEqual(evKind.changed_paths, ["broken-link"]);
+
+	// Same-size regular file overwrite invalidates applicability.
+	const refreshed2 = runCheck(session, project, "identity-check");
+	writeFileSync(brokenLinkPath, "./does-not-exist".replace("does", "DOES"));
+	assert.equal(evaluateApplicability(refreshed2.record, project).applicability, "stale");
+});
+
+test("inclusions and exclusions: includes ignored/untracked and nested node_modules/submodules, excludes root node_modules, root .pi/agent-sessions, and root/nested .git", t => {
+	const { root, session } = makeSession(t);
+	const project = join(root, "repo");
+	mkdirSync(join(project, "src"), { recursive: true });
+	mkdirSync(join(project, "node_modules", "pkg"), { recursive: true });
+	mkdirSync(join(project, "packages", "web", "node_modules", "dep"), { recursive: true });
+	mkdirSync(join(project, ".pi", "agent-sessions", "run-1"), { recursive: true });
+	mkdirSync(join(project, "packages", "web", ".pi", "agent-sessions"), { recursive: true });
+	mkdirSync(join(project, "vendor", "nested-repo"), { recursive: true });
+	mkdirSync(join(project, "vendor", "submodule-like"), { recursive: true });
+
+	writeFileSync(join(project, ".gitignore"), "*.log\ndist/\n");
+	writeFileSync(join(project, "src", "main.ts"), "export const main = 1;\n");
+	writeFileSync(join(project, "debug.log"), "ignored-file\n");
+	mkdirSync(join(project, "dist"), { recursive: true });
+	writeFileSync(join(project, "dist", "bundle.js"), "ignored-dir-file\n");
+	writeFileSync(join(project, "untracked.txt"), "untracked-content\n");
+	writeFileSync(join(project, ".pi", "bootstrap.json"), "{}\n");
+	writeFileSync(join(project, ".pi", "agent-sessions", "run-1", "manifest.json"), "{}\n");
+	writeFileSync(join(project, "packages", "web", ".pi", "agent-sessions", "note.txt"), "nested-ok\n");
+	writeFileSync(join(project, "node_modules", "pkg", "index.js"), "excluded-root-nm\n");
+	writeFileSync(join(project, "packages", "web", "node_modules", "dep", "index.js"), "included-nested-nm\n");
+
+	git(project, "init");
+	git(project, "add", ".gitignore", "src/main.ts", ".pi/bootstrap.json");
+	git(project, "commit", "-m", "init");
+
+	// Real nested Git repo inside vendor/nested-repo
+	writeFileSync(join(project, "vendor", "nested-repo", "lib.ts"), "export const lib = 1;\n");
+	git(project, "init", "vendor/nested-repo");
+	git(join(project, "vendor", "nested-repo"), "add", "lib.ts");
+	git(join(project, "vendor", "nested-repo"), "commit", "-m", "nested init");
+	writeFileSync(join(project, "vendor", "nested-repo", "nested-untracked.ts"), "export const u = 2;\n");
+
+	// Submodule-style .git file pointer inside vendor/submodule-like
+	writeFileSync(join(project, "vendor", "submodule-like", ".git"), "gitdir: ../../.git/modules/vendor/submodule-like\n");
+	writeFileSync(join(project, "vendor", "submodule-like", "mod.ts"), "export const m = 1;\n");
+
+	const snap = captureSnapshot(project);
+	assert.equal(snap.complete, true);
+	assert.equal(snap.scope_kind, "conservative");
+
+	// Exclusions
+	const keys = Object.keys(snap.files);
+	assert.ok(!keys.some(k => k === ".git" || k.startsWith(".git/")));
+	assert.ok(!keys.some(k => k === "node_modules" || k.startsWith("node_modules/")));
+	assert.ok(!keys.some(k => k === ".pi/agent-sessions" || k.startsWith(".pi/agent-sessions/")));
+	assert.ok(!keys.some(k => k.includes("/.git/") || k.endsWith("/.git")));
+
+	// Inclusions
+	assert.ok("debug.log" in snap.files, "ignored file must be included");
+	assert.ok("dist/bundle.js" in snap.files, "ignored directory file must be included");
+	assert.ok("untracked.txt" in snap.files, "untracked file must be included");
+	assert.ok(".pi/bootstrap.json" in snap.files, ".pi/bootstrap.json must be included");
+	assert.ok("packages/web/.pi/agent-sessions/note.txt" in snap.files, "nested .pi/agent-sessions must be included");
+	assert.ok("packages/web/node_modules/dep/index.js" in snap.files, "nested node_modules must be included");
+	assert.ok("vendor/nested-repo/lib.ts" in snap.files, "nested repo checked-out file must be captured");
+	assert.ok("vendor/nested-repo/nested-untracked.ts" in snap.files, "nested repo untracked file must be captured");
+	assert.ok("vendor/submodule-like/mod.ts" in snap.files, "submodule checked-out file must be captured");
+
+	// Editing a nested repo file or an ignored file marks a conservative verification check stale.
+	const check = runCheck(session, project, "full-check");
+	assert.equal(check.applicability, "current");
+	writeFileSync(join(project, "vendor", "nested-repo", "lib.ts"), "export const lib = 2;\n");
+	assert.equal(verifyEvidence(session, identity.instance_id, project, ["full-check"], identity.run_id)[0].status, "stale");
+
+	const check2 = runCheck(session, project, "full-check");
+	writeFileSync(join(project, "debug.log"), "ignored-file-v2\n");
+	assert.equal(verifyEvidence(session, identity.instance_id, project, ["full-check"], identity.run_id)[0].status, "stale");
+});
+
+test("Git index.lock alone does not invalidate capture", t => {
+	const { root, session } = makeSession(t);
+	const project = join(root, "repo");
+	mkdirSync(join(project, "src"), { recursive: true });
+	writeFileSync(join(project, "src", "a.ts"), "export const a = 1;\n");
+	git(project, "init");
+	git(project, "add", ".");
+	git(project, "commit", "-m", "init");
+
+	// Create root .git/index.lock (even unreadable) and nested .git/index.lock
+	const rootLock = join(project, ".git", "index.lock");
+	writeFileSync(rootLock, "locked\n");
+	if (process.platform !== "win32") chmodSync(rootLock, 0o000);
+	try {
+		mkdirSync(join(project, "sub", ".git"), { recursive: true });
+		writeFileSync(join(project, "sub", ".git", "index.lock"), "nested-lock\n");
+		writeFileSync(join(project, "sub", "b.ts"), "export const b = 1;\n");
+
+		const res = runCheck(session, project, "lock-check");
+		assert.equal(res.record.before_snapshot.complete, true);
+		assert.equal(res.record.after_snapshot.complete, true);
+		assert.equal(res.applicability, "current");
+		assert.equal(verifyEvidence(session, identity.instance_id, project, ["lock-check"], identity.run_id)[0].status, "passing");
+	} finally {
+		try { chmodSync(rootLock, 0o600); } catch { /* ignore */ }
+	}
+});
+
+test("declared scope filters capture while omitted scope covers whole project outside exclusions", t => {
+	const { root, session } = makeSession(t);
+	const project = join(root, "proj");
+	mkdirSync(join(project, "src"), { recursive: true });
+	mkdirSync(join(project, "docs"), { recursive: true });
+	writeFileSync(join(project, "src", "index.ts"), "export const x = 1;\n");
+	writeFileSync(join(project, "docs", "guide.md"), "guide v1\n");
+
+	const scoped = runCheck(session, project, "scoped-check", { scope: ["src/**"] });
+	assert.equal(scoped.record.scope_kind, "declared");
+	assert.deepEqual(Object.keys(scoped.record.after_snapshot.files), ["src/index.ts"]);
+	assert.equal(scoped.applicability, "current");
+
+	// Outside-scope edit leaves scoped check passing, but invalidates conservative check
+	const full = runCheck(session, project, "full-check");
+	assert.equal(full.record.scope_kind, "conservative");
+	writeFileSync(join(project, "docs", "guide.md"), "guide v2\n");
+	assert.equal(verifyEvidence(session, identity.instance_id, project, ["scoped-check"], identity.run_id)[0].status, "passing");
+	assert.equal(verifyEvidence(session, identity.instance_id, project, ["full-check"], identity.run_id)[0].status, "stale");
+
+	// Empty or escaping scope produces incomplete snapshot and unverified check
+	const empty = runCheck(session, project, "empty-scope", { scope: [] });
+	assert.equal(empty.record.after_snapshot.complete, false);
+	assert.equal(empty.applicability, "unknown");
+	assert.equal(verifyEvidence(session, identity.instance_id, project, ["empty-scope"], identity.run_id)[0].status, "unverified");
+
+	const escaping = runCheck(session, project, "escaping-scope", { scope: ["src/../../etc/passwd"] });
+	assert.equal(escaping.record.after_snapshot.complete, false);
+	assert.equal(escaping.applicability, "unknown");
+	assert.equal(verifyEvidence(session, identity.instance_id, project, ["escaping-scope"], identity.run_id)[0].status, "unverified");
+});
+
+test("unreadable paths yield incomplete snapshots and unverified checks (unless outside declared scope)", t => {
+	if (process.platform === "win32" || process.getuid?.() === 0) return;
+	const { root, session } = makeSession(t);
+	const project = join(root, "proj");
+	mkdirSync(join(project, "src"), { recursive: true });
+	mkdirSync(join(project, "locked-dir"), { recursive: true });
+	const secretFile = join(project, "src", "secret.txt");
+	const lockedDirFile = join(project, "locked-dir", "hidden.txt");
+	writeFileSync(join(project, "src", "ok.txt"), "ok\n");
+	writeFileSync(secretFile, "no-read\n");
+	writeFileSync(lockedDirFile, "hidden\n");
+
+	chmodSync(secretFile, 0o000);
+	try {
+		const unreadableFileCheck = runCheck(session, project, "unreadable-file");
+		assert.equal(unreadableFileCheck.record.before_snapshot.complete, false);
+		assert.equal(unreadableFileCheck.record.scope_kind, "unknown");
+		assert.equal(unreadableFileCheck.applicability, "unknown");
+		assert.equal(verifyEvidence(session, identity.instance_id, project, ["unreadable-file"], identity.run_id)[0].status, "unverified");
+		const nodeEval = evaluateNodeVerification(session, identity.instance_id, project, ["unreadable-file"], identity.run_id);
+		assert.ok(nodeEval.blockers.some(b => /unreadable-file.*unknown/i.test(b)));
+
+		// Scoped check pruning secretFile stays passing even when locked-dir is chmod 000.
+		chmodSync(secretFile, 0o600);
+		chmodSync(join(project, "locked-dir"), 0o000);
+		const scopedOk = runCheck(session, project, "scoped-ok", { scope: ["src/ok.txt"] });
+		assert.equal(scopedOk.applicability, "current");
+		assert.equal(verifyEvidence(session, identity.instance_id, project, ["scoped-ok"], identity.run_id)[0].status, "passing");
+
+		// Unreadable directory in scope marks check unverified
+		const unreadableDirCheck = runCheck(session, project, "unreadable-dir");
+		assert.equal(unreadableDirCheck.record.after_snapshot.complete, false);
+		assert.equal(verifyEvidence(session, identity.instance_id, project, ["unreadable-dir"], identity.run_id)[0].status, "unverified");
+	} finally {
+		try { chmodSync(secretFile, 0o600); } catch { /* ignore */ }
+		try { chmodSync(join(project, "locked-dir"), 0o700); } catch { /* ignore */ }
+	}
+});
+
+test("detected concurrent mutation during capture yields incomplete snapshot and unverified check", t => {
+	const { root, session } = makeSession(t);
+	const project = join(root, "proj");
+	mkdirSync(project, { recursive: true });
+	const target = join(project, "data.txt");
+	const linkPath = join(project, "link.txt");
+	writeFileSync(target, "initial-data\n");
+	symlinkSync("a", linkPath);
+
+	// 1. In-place length change right before open/read
+	const mutContent = captureSnapshot(project, undefined, {
+		onBeforeRead(rel) {
+			if (rel === "data.txt") writeFileSync(target, "mutated-longer-data\n");
+		},
+	});
+	assert.equal(mutContent.complete, false);
+	assert.equal(mutContent.scope_kind, "unknown");
+	assert.match(mutContent.reason ?? "", /Concurrent mutation/i);
+
+	// 2. Atomic rename replacement right before open
+	writeFileSync(target, "initial-data\n");
+	const staging = join(root, "staging.txt");
+	const mutRename = captureSnapshot(project, undefined, {
+		onBeforeRead(rel) {
+			if (rel === "data.txt") {
+				writeFileSync(staging, "same-len-123\n");
+				renameSync(staging, target);
+			}
+		},
+	});
+	assert.equal(mutRename.complete, false);
+	assert.match(mutRename.reason ?? "", /Concurrent mutation/i);
+
+	// 3. Regular file replaced with symlink right before open (O_NOFOLLOW -> ELOOP)
+	const mutSymlinkSwap = captureSnapshot(project, undefined, {
+		onBeforeRead(rel) {
+			if (rel === "data.txt") {
+				unlinkSync(target);
+				symlinkSync("other", target);
+			}
+		},
+	});
+	assert.equal(mutSymlinkSwap.complete, false);
+	assert.match(mutSymlinkSwap.reason ?? "", /Concurrent mutation/i);
+
+	// Restore regular file and verify deletion race
+	unlinkSync(target);
+	writeFileSync(target, "initial-data\n");
+	const mutDelete = captureSnapshot(project, undefined, {
+		onBeforeRead(rel) {
+			if (rel === "data.txt") unlinkSync(target);
+		},
+	});
+	assert.equal(mutDelete.complete, false);
+	assert.match(mutDelete.reason ?? "", /Concurrent mutation/i);
+
+	// 4. Symlink target mutated during read
+	writeFileSync(target, "initial-data\n");
+	const mutLink = captureSnapshot(project, undefined, {
+		onBeforeRead(rel) {
+			if (rel === "link.txt") {
+				unlinkSync(linkPath);
+				symlinkSync("b", linkPath);
+			}
+		},
+	});
+	assert.equal(mutLink.complete, false);
+	assert.match(mutLink.reason ?? "", /Concurrent mutation/i);
+
+	// Passing verification check whose snapshot experienced concurrent mutation becomes unverified
+	let mutatedOnce = false;
+	const checkMut = runCheck(session, project, "mut-check", {
+		snapshotOptions: {
+			onBeforeRead(rel) {
+				if (!mutatedOnce && rel === "data.txt") {
+					mutatedOnce = true;
+					writeFileSync(target, "changed-mid-snap\n");
+				}
+			},
+		},
+	});
+	assert.equal(checkMut.record.before_snapshot.complete, false);
+	assert.equal(checkMut.applicability, "unknown");
+	assert.equal(verifyEvidence(session, identity.instance_id, project, ["mut-check"], identity.run_id)[0].status, "unverified");
+});
+
+test("file, byte (including single oversized untracked file), and time budget exhaustion yield incomplete snapshots and unverified checks", t => {
+	const { root, session } = makeSession(t);
+	const project = join(root, "proj");
+	mkdirSync(project, { recursive: true });
+	for (let i = 0; i < 6; i++) {
+		writeFileSync(join(project, `f${i}.txt`), "0123456789");
+	}
+
+	// File budget exhaustion
+	const fileBudget = runCheck(session, project, "file-budget", {
+		snapshotOptions: { maxFiles: 3 },
+	});
+	assert.equal(fileBudget.record.before_snapshot.complete, false);
+	assert.match(fileBudget.record.before_snapshot.reason ?? "", /exceeded 3 files/);
+	assert.equal(fileBudget.applicability, "unknown");
+	assert.equal(verifyEvidence(session, identity.instance_id, project, ["file-budget"], identity.run_id)[0].status, "unverified");
+
+	// Byte budget exhaustion (custom small budget)
+	const byteBudget = runCheck(session, project, "byte-budget", {
+		snapshotOptions: { maxBytes: 25 },
+	});
+	assert.equal(byteBudget.record.before_snapshot.complete, false);
+	assert.match(byteBudget.record.before_snapshot.reason ?? "", /exceeded 25 bytes/);
+	assert.equal(verifyEvidence(session, identity.instance_id, project, ["byte-budget"], identity.run_id)[0].status, "unverified");
+
+	// Time budget exhaustion (deterministic clock)
+	let tick = 0;
+	const timeBudget = runCheck(session, project, "time-budget", {
+		snapshotOptions: {
+			maxTimeMs: 5,
+			nowMs: () => {
+				tick += 3;
+				return tick;
+			},
+		},
+	});
+	assert.equal(timeBudget.record.before_snapshot.complete, false);
+	assert.match(timeBudget.record.before_snapshot.reason ?? "", /time budget/);
+	assert.equal(verifyEvidence(session, identity.instance_id, project, ["time-budget"], identity.run_id)[0].status, "unverified");
+
+	// Single oversized untracked file exceeding DEFAULT_SNAPSHOT_MAX_BYTES (sparse file -> 0 disk blocks, instant)
+	const hugeUntracked = join(project, "oversized-untracked.bin");
+	writeFileSync(hugeUntracked, "");
+	truncateSync(hugeUntracked, DEFAULT_SNAPSHOT_MAX_BYTES + 4096);
+	const oversizedRes = runCheck(session, project, "oversized-default");
+	assert.equal(oversizedRes.record.before_snapshot.complete, false);
+	assert.match(oversizedRes.record.before_snapshot.reason ?? "", /bytes/);
+	assert.equal(oversizedRes.applicability, "unknown");
+	assert.equal(verifyEvidence(session, identity.instance_id, project, ["oversized-default"], identity.run_id)[0].status, "unverified");
+});
+
+test("verification v3 scales past the old 5,000-file limit", t => {
+	const { root, session } = makeSession(t);
+	const project = join(root, "large");
+	mkdirSync(project, { recursive: true });
+	for (let i = 0; i < 5_100; i++) {
+		writeFileSync(join(project, `file-${String(i).padStart(4, "0")}.txt`), "");
+	}
+
+	const res = runCheck(session, project, "large-check");
+	assert.equal(res.record.version, VERIFICATION_RECORD_VERSION);
+	assert.equal(res.record.before_snapshot.complete, true);
+	assert.equal(res.record.after_snapshot.complete, true);
+	assert.equal(Object.keys(res.record.after_snapshot.files).length, 5_100);
+	assert.equal(res.applicability, "current");
+	assert.equal(verifyEvidence(session, identity.instance_id, project, ["large-check"], identity.run_id)[0].status, "passing");
+});
+
+test("verification v3 reads legacy v2 records as history only, never compares them with v3 snapshots, and rerunning appends v3", async t => {
+	const { root, session } = makeSession(t);
+	const project = join(root, "proj");
+	mkdirSync(project, { recursive: true });
+	const filePath = join(project, "app.ts");
+	writeFileSync(filePath, "export const x = 1;\n");
+
+	// Capture real hash using current snapshot so the legacy v2 file has matching sha256/size (proving we refuse comparison by version, not hash mismatch!)
+	const currentSnap = captureSnapshot(project);
+	const legacyEntry = {
+		sha256: currentSnap.files["app.ts"].sha256,
+		size: currentSnap.files["app.ts"].size,
+	};
+	const legacySnapshot = {
+		captured_at: "2026-11-01T00:00:00.000Z",
+		project_cwd: currentSnap.project_cwd,
+		scope_kind: "conservative",
+		complete: true,
+		files: { "app.ts": legacyEntry },
+	};
+	const legacyRecord = {
+		version: 2,
+		check_id: "tests",
+		result: "pass",
+		identity,
+		started_at: "2026-11-01T00:00:00.000Z",
+		completed_at: "2026-11-01T00:00:01.000Z",
+		scope_kind: "conservative",
+		before_snapshot: legacySnapshot,
+		after_snapshot: legacySnapshot,
+		changed_during_check: [],
+	};
+	const vPath = verificationPath(session, identity.instance_id);
+	atomicJson(vPath, {
+		version: 2,
+		identity,
+		records: [legacyRecord],
+	});
+
+	// 1. Legacy v2 records stay readable as history.
+	const readRecords = readVerificationRecords(session, identity.instance_id, identity.run_id);
+	assert.equal(readRecords.length, 1);
+	assert.equal(readRecords[0].version, 2);
+
+	// 2. Legacy v2 record is NEVER compared with v3 snapshots, even though sha256 & size match!
+	const legacyEval = evaluateApplicability(readRecords[0], project);
+	assert.equal(legacyEval.applicability, "unknown");
+	assert.match(legacyEval.reason ?? "", /Legacy verification record.*version 2/i);
+
+	const evidenceBeforeRerun = verifyEvidence(session, identity.instance_id, project, ["tests"], identity.run_id);
+	assert.equal(evidenceBeforeRerun[0].status, "unverified");
+
+	// A legacy v2 failed record still reports "failed" while remaining readable history.
+	const v2FailPath = verificationPath(session, "a1-impl-v2fail");
+	const v2FailId = { ...identity, instance_id: "a1-impl-v2fail", attempt_id: "a1-impl-v2fail.1" };
+	atomicJson(v2FailPath, {
+		version: 2,
+		identity: v2FailId,
+		records: [{ ...legacyRecord, result: "fail", detail: "old failure", identity: v2FailId }],
+	});
+	assert.equal(verifyEvidence(session, "a1-impl-v2fail", project, ["tests"], identity.run_id)[0].status, "failed");
+
+	// Malformed v2 (version 3 record inside version 2 file) and malformed v3 (symlink missing target) fail closed on read.
+	const badV2Path = verificationPath(session, "a1-impl-badv2");
+	const badV2Id = { ...identity, instance_id: "a1-impl-badv2", attempt_id: "a1-impl-badv2.1" };
+	atomicJson(badV2Path, {
+		version: 2,
+		identity: badV2Id,
+		records: [{ ...legacyRecord, version: 3, identity: badV2Id }],
+	});
+	assert.throws(() => readVerificationRecords(session, "a1-impl-badv2", identity.run_id), /malformed verification record/i);
+
+	const badV3Path = verificationPath(session, "a1-impl-badv3");
+	const badV3Id = { ...identity, instance_id: "a1-impl-badv3", attempt_id: "a1-impl-badv3.1" };
+	atomicJson(badV3Path, {
+		version: 3,
+		identity: badV3Id,
+		records: [{
+			...legacyRecord,
+			version: 3,
+			identity: badV3Id,
+			before_snapshot: currentSnap,
+			after_snapshot: {
+				...currentSnap,
+				files: { "bad-link": { kind: "symlink", sha256: "abc", size: 3 } },
+			},
+		}],
+	});
+	assert.throws(() => readVerificationRecords(session, "a1-impl-badv3", identity.run_id), /missing target/i);
+
+	// Missing kind in a v3 snapshot entry also fails closed.
+	atomicJson(badV3Path, {
+		version: 3,
+		identity: badV3Id,
+		records: [{ ...legacyRecord, version: 3, identity: badV3Id }],
+	});
+	assert.throws(() => readVerificationRecords(session, "a1-impl-badv3", identity.run_id), /missing valid kind/i);
+
+	const nodeEvalBefore = evaluateNodeVerification(session, identity.instance_id, project, ["tests"], identity.run_id);
+	assert.equal(nodeEvalBefore.evaluations[0].history_count, 1);
+	assert.equal(nodeEvalBefore.evaluations[0].applicability, "unknown");
+	assert.ok(nodeEvalBefore.blockers.some(b => /tests.*unknown/i.test(b)));
+
+	// 3. Rerunning the check appends a v3 record, preserves the v2 record as history, upgrades file to v3, and passes!
+	const rerun = await runVerificationCommand({
+		sessionDir: session,
+		projectCwd: project,
+		identity,
+		checkId: "tests",
+		command: "true",
+	});
+	assert.equal(rerun.record.version, 3);
+	assert.equal(rerun.history_count, 2);
+	assert.equal(rerun.applicability, "current");
+
+	const persisted = readJson<any>(vPath);
+	assert.equal(persisted.version, 3);
+	assert.equal(persisted.records.length, 2);
+	assert.equal(persisted.records[0].version, 2);
+	assert.equal(persisted.records[1].version, 3);
+
+	assert.equal(verifyEvidence(session, identity.instance_id, project, ["tests"], identity.run_id)[0].status, "passing");
+
+	// 4. Unsupported versions (e.g. version 1 or 4) still fail closed without overwriting.
+	const v4Json = JSON.stringify({ version: 4, identity, records: [] });
+	writeFileSync(vPath, v4Json);
+	assert.throws(() => readVerificationRecords(session, identity.instance_id, identity.run_id), /Unsupported verification file version 4/);
+	const started = beginVerificationCheck(project, "tests");
+	assert.throws(() => finishVerificationCheck(session, identity, started, { result: "pass" }), /Unsupported verification file version 4/);
+	assert.equal(readFileSync(vPath, "utf8"), v4Json, "unsupported verification file must not be overwritten");
+});
+
+test("diffSnapshots detects presence, kind, executable, content, and symlink target changes", t => {
+	const base = {
+		"a.txt": { kind: "file" as const, sha256: "aaa", size: 3, executable: false },
+		"l.txt": { kind: "symlink" as const, sha256: "bbb", size: 3, target: "foo" },
+	};
+	assert.deepEqual(diffSnapshots(base, {
+		"a.txt": { kind: "file" as const, sha256: "aaa", size: 3, executable: false },
+		"l.txt": { kind: "symlink" as const, sha256: "bbb", size: 3, target: "foo" },
+	}), []);
+	assert.deepEqual(diffSnapshots(base, {
+		"a.txt": { kind: "file" as const, sha256: "aaa", size: 3, executable: true },
+		"l.txt": { kind: "symlink" as const, sha256: "bbb", size: 3, target: "bar" },
+		"new.txt": { kind: "file" as const, sha256: "ccc", size: 1, executable: false },
+	}), ["a.txt", "l.txt", "new.txt"]);
+});

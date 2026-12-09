@@ -1,38 +1,43 @@
-/** Verification evidence with before/after working-tree content snapshots and applicability evaluation. */
-import { createHash } from "node:crypto";
+/** Verification evidence (v3) with bounded byte-exact before/after working-tree snapshots and applicability evaluation. */
 import { execFile } from "node:child_process";
-import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync } from "node:fs";
-import { isAbsolute, join, posix, relative, resolve } from "node:path";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
 import { promisify } from "node:util";
-import { assertIdentityMatches, atomicJson, errorMessage, readJson, type CompletionExpectation, type CompletionIdentity } from "./session-store.ts";
-import { canGlobMatchDescendant, globToRegExp } from "./ownership.ts";
 import type { VerificationSummary } from "./contracts.ts";
+import { assertIdentityMatches, atomicJson, errorMessage, isRecord, readJson, type CompletionExpectation, type CompletionIdentity } from "./session-store.ts";
+import {
+	captureSnapshot,
+	diffSnapshots,
+	MAX_SNAPSHOT_HASH_CACHE_ENTRIES,
+	type LegacySnapshotFileEntry,
+	type RepoSnapshot,
+	type SnapshotEntryKind,
+	type SnapshotFileCacheEntry,
+	type SnapshotFileEntry,
+	type SnapshotOptions,
+} from "./snapshot.ts";
 
 const execFileAsync = promisify(execFile);
 
+export const VERIFICATION_RECORD_VERSION = 3;
+export const LEGACY_VERIFICATION_RECORD_VERSION = 2;
+/** Legacy lane-v1 snapshot bounds retained for `snapshotScope` until lane snapshot v2 lands. */
 export const MAX_SNAPSHOT_FILES = 5000;
 export const MAX_SNAPSHOT_BYTES = 64 * 1024 * 1024;
-export const MAX_SNAPSHOT_HASH_CACHE_ENTRIES = 10_000;
 
-export interface SnapshotFileEntry {
-	sha256: string;
-	size: number;
-}
-
-export interface RepoSnapshot {
-	captured_at: string;
-	project_cwd: string;
-	scope_kind: "declared" | "conservative" | "unknown";
-	scope?: string[];
-	complete: boolean;
-	reason?: string;
-	/** Informational only — never relied upon alone for applicability. */
-	git_head?: string;
-	files: Record<string, SnapshotFileEntry>;
-}
+export {
+	diffSnapshots,
+	MAX_SNAPSHOT_HASH_CACHE_ENTRIES,
+	type LegacySnapshotFileEntry,
+	type RepoSnapshot,
+	type SnapshotEntryKind,
+	type SnapshotFileCacheEntry,
+	type SnapshotFileEntry,
+	type SnapshotOptions,
+};
 
 export interface VerificationRecord {
-	version: 2;
+	version: 2 | 3;
 	check_id: string;
 	name?: string;
 	command?: string;
@@ -49,7 +54,7 @@ export interface VerificationRecord {
 }
 
 export interface VerificationFile {
-	version: 2;
+	version: 2 | 3;
 	identity: CompletionIdentity;
 	records: VerificationRecord[];
 }
@@ -80,264 +85,45 @@ export function verificationPath(sessionDir: string, instanceId: string): string
 	return join(sessionDir, `${instanceId}.verification.json`);
 }
 
-function normalizeScopePattern(projectCwd: string, raw: string): { pattern: string; isDirPrefix: boolean; regex?: RegExp } {
-	const trimmed = raw.trim().replace(/\\/g, "/").replace(/^\.\//, "");
-	if (!trimmed || trimmed.includes("\0") || isAbsolute(trimmed) || trimmed === ".." || trimmed.startsWith("../") || trimmed.includes("/../")) {
-		throw new Error(`Invalid verification scope entry "${raw}": must stay relative to project_cwd`);
-	}
-	const isDirPrefix = trimmed.endsWith("/");
-	const clean = isDirPrefix ? trimmed.slice(0, -1) : trimmed;
-	if (!clean) {
-		return { pattern: ".", isDirPrefix: true };
-	}
-	if (/[*?]/.test(clean)) {
-		const globPattern = isDirPrefix && clean !== "**" && !clean.endsWith("/**") ? `${clean}/**` : clean;
-		return { pattern: globPattern, isDirPrefix: false, regex: globToRegExp(globPattern) };
-	}
-	// Verify resolved target stays within projectCwd.
-	const target = resolve(projectCwd, clean);
-	const rel = relative(projectCwd, target);
-	if (rel.startsWith("..") || isAbsolute(rel)) {
-		throw new Error(`Verification scope entry escapes project_cwd: ${raw}`);
-	}
-	return { pattern: clean, isDirPrefix };
-}
-
-function matchesScope(relPosix: string, matchers: ReturnType<typeof normalizeScopePattern>[]): boolean {
-	for (const m of matchers) {
-		if (m.pattern === ".") return true;
-		if (m.regex) {
-			if (m.regex.test(relPosix)) return true;
-			continue;
-		}
-		if (m.isDirPrefix) {
-			if (relPosix.startsWith(m.pattern + "/")) return true;
-		} else if (relPosix === m.pattern || relPosix.startsWith(m.pattern + "/")) {
-			return true;
-		}
-	}
-	return false;
-}
-
-function shouldDescendDir(relPosix: string, matchers: ReturnType<typeof normalizeScopePattern>[]): boolean {
-	const dirSegs = relPosix.split("/");
-	for (const m of matchers) {
-		if (m.pattern === ".") return true;
-		if (m.regex) {
-			if (m.pattern === "**" || canGlobMatchDescendant(m.pattern.split("/"), dirSegs)) return true;
-			continue;
-		}
-		if (relPosix === m.pattern || relPosix.startsWith(m.pattern + "/") || m.pattern.startsWith(relPosix + "/")) {
-			return true;
-		}
-	}
-	return false;
-}
-
-function readGitHeadInfo(projectCwd: string): string | undefined {
-	try {
-		const headPath = join(projectCwd, ".git", "HEAD");
-		if (!existsSync(headPath)) return undefined;
-		const head = readFileSync(headPath, "utf8").trim();
-		if (head.startsWith("ref: ")) {
-			const refPath = join(projectCwd, ".git", head.slice(5).trim());
-			if (existsSync(refPath)) return readFileSync(refPath, "utf8").trim();
-		}
-		return head;
-	} catch {
-		return undefined;
-	}
-}
-
 /**
- * Capture content hashes of relevant files in `projectCwd` (including untracked files, without relying on Git or commit IDs).
- * Declared scope limits hashing to matching paths; omitted scope snapshots the full working tree conservatively.
+ * Legacy-bounded `snapshotScope` wrapper (5,000 files / 64 MiB) kept for v1 lane snapshots.
+ * Verification v3 calls `captureSnapshot` directly with scalable bounds.
  */
-export interface SnapshotFileCacheEntry {
-	dev: number;
-	ino: number;
-	size: number;
-	mtimeMs: number;
-	ctimeMs: number;
-	sha256: string;
-}
-
 export function snapshotScope(
 	projectCwd: string,
 	scope?: string[],
-	options?: { fileHashCache?: Map<string, SnapshotFileCacheEntry>; maxFileHashCacheEntries?: number },
+	options?: SnapshotOptions,
 ): RepoSnapshot {
-	const captured_at = new Date().toISOString();
-	const root = existsSync(projectCwd) ? realpathSync(projectCwd) : resolve(projectCwd);
-	const git_head = readGitHeadInfo(root);
-
-	if (scope !== undefined && scope.length === 0) {
-		return {
-			captured_at,
-			project_cwd: root,
-			scope_kind: "unknown",
-			scope,
-			complete: false,
-			reason: "Empty declared scope; relevance cannot be established",
-			...(git_head ? { git_head } : {}),
-			files: {},
-		};
-	}
-
-	let matchers: ReturnType<typeof normalizeScopePattern>[] | undefined;
-	if (scope !== undefined) {
-		try {
-			matchers = scope.map(entry => normalizeScopePattern(root, entry));
-		} catch (error) {
-			return {
-				captured_at,
-				project_cwd: root,
-				scope_kind: "unknown",
-				scope,
-				complete: false,
-				reason: errorMessage(error),
-				...(git_head ? { git_head } : {}),
-				files: {},
-			};
-		}
-	}
-
-	const scope_kind: RepoSnapshot["scope_kind"] = matchers ? "declared" : "conservative";
-	const files: Record<string, SnapshotFileEntry> = {};
-	let totalBytes = 0;
-	let fileCount = 0;
-
-	const walk = (dir: string, relDir: string): string | undefined => {
-		let entries: string[];
-		try {
-			entries = readdirSync(dir).sort();
-		} catch (error) {
-			return `Failed to read directory ${relDir || "."}: ${errorMessage(error)}`;
-		}
-		for (const name of entries) {
-			const relPosix = relDir ? posix.join(relDir, name) : name;
-			if (relPosix === ".git" || relPosix === "node_modules" || relPosix === ".pi/agent-sessions") continue;
-			const full = join(dir, name);
-			let stat;
-			try {
-				stat = lstatSync(full);
-			} catch (error) {
-				return `Failed to stat ${relPosix}: ${errorMessage(error)}`;
-			}
-			if (stat.isDirectory()) {
-				if (matchers && !shouldDescendDir(relPosix, matchers)) continue;
-				const err = walk(full, relPosix);
-				if (err) return err;
-				continue;
-			}
-			if (matchers && !matchesScope(relPosix, matchers)) continue;
-			fileCount++;
-			if (fileCount > MAX_SNAPSHOT_FILES) {
-				return `Snapshot exceeded ${MAX_SNAPSHOT_FILES} files`;
-			}
-			if (stat.isSymbolicLink()) {
-				try {
-					const target = readlinkSync(full);
-					const sha256 = createHash("sha256").update(`symlink:${target}`).digest("hex");
-					files[relPosix] = { sha256, size: target.length };
-				} catch (error) {
-					return `Failed to read symlink ${relPosix}: ${errorMessage(error)}`;
-				}
-				continue;
-			}
-			if (!stat.isFile()) continue;
-			totalBytes += stat.size;
-			if (totalBytes > MAX_SNAPSHOT_BYTES) {
-				return `Snapshot exceeded ${MAX_SNAPSHOT_BYTES} bytes`;
-			}
-			const cache = options?.fileHashCache;
-			const maxCacheEntries = Math.max(1, options?.maxFileHashCacheEntries ?? MAX_SNAPSHOT_HASH_CACHE_ENTRIES);
-			const nowMs = Date.now();
-			const cacheSafe = Boolean(cache && nowMs - stat.mtimeMs >= 2000 && nowMs - stat.ctimeMs >= 2000);
-			const cached = cacheSafe ? cache!.get(full) : undefined;
-			if (cached && cached.dev === stat.dev && cached.ino === stat.ino && cached.size === stat.size && cached.mtimeMs === stat.mtimeMs && cached.ctimeMs === stat.ctimeMs) {
-				cache!.delete(full);
-				cache!.set(full, cached);
-				files[relPosix] = { sha256: cached.sha256, size: cached.size };
-				continue;
-			}
-			try {
-				const content = readFileSync(full);
-				const sha256 = createHash("sha256").update(content).digest("hex");
-				files[relPosix] = { sha256, size: content.length };
-				if (cacheSafe) {
-					if (cache!.has(full)) cache!.delete(full);
-					cache!.set(full, {
-						dev: stat.dev,
-						ino: stat.ino,
-						size: content.length,
-						mtimeMs: stat.mtimeMs,
-						ctimeMs: stat.ctimeMs,
-						sha256,
-					});
-					while (cache!.size > maxCacheEntries) {
-						const oldest = cache!.keys().next().value;
-						if (oldest === undefined) break;
-						cache!.delete(oldest);
-					}
-				}
-			} catch (error) {
-				return `Failed to read ${relPosix}: ${errorMessage(error)}`;
-			}
-		}
-		return undefined;
-	};
-
-	const walkError = walk(root, "");
-	if (walkError) {
-		return {
-			captured_at,
-			project_cwd: root,
-			scope_kind: "unknown",
-			...(scope ? { scope } : {}),
-			complete: false,
-			reason: walkError,
-			...(git_head ? { git_head } : {}),
-			files,
-		};
-	}
-
-	return {
-		captured_at,
-		project_cwd: root,
-		scope_kind,
-		...(scope ? { scope } : {}),
-		complete: true,
-		...(git_head ? { git_head } : {}),
-		files,
-	};
+	return captureSnapshot(projectCwd, scope, {
+		maxFiles: MAX_SNAPSHOT_FILES,
+		maxBytes: MAX_SNAPSHOT_BYTES,
+		...options,
+	});
 }
 
-export function diffSnapshots(a: Record<string, SnapshotFileEntry>, b: Record<string, SnapshotFileEntry>): string[] {
-	const changed = new Set<string>();
-	for (const path of Object.keys(a)) {
-		if (!b[path] || b[path].sha256 !== a[path].sha256) changed.add(path);
-	}
-	for (const path of Object.keys(b)) {
-		if (!a[path]) changed.add(path);
-	}
-	return [...changed].sort();
-}
-
-export function beginVerificationCheck(projectCwd: string, checkId: string, scope?: string[]): StartedVerificationCheck {
-	const before_snapshot = snapshotScope(projectCwd, scope);
+export function beginVerificationCheck(
+	projectCwd: string,
+	checkId: string,
+	scope?: string[],
+	snapshotOptions?: SnapshotOptions,
+): StartedVerificationCheck {
+	const before_snapshot = captureSnapshot(projectCwd, scope, snapshotOptions);
 	return {
 		check_id: checkId,
 		started_at: new Date().toISOString(),
 		scope_kind: before_snapshot.scope_kind,
-		...(scope ? { scope } : {}),
+		...(scope !== undefined ? { scope } : {}),
 		before_snapshot,
 	};
 }
 
-export function appendVerificationRecord(sessionDir: string, record: VerificationRecord, recordKey = record.identity.instance_id): VerificationFile {
+export function appendVerificationRecord(
+	sessionDir: string,
+	record: VerificationRecord,
+	recordKey = record.identity.instance_id,
+): VerificationFile {
 	const path = verificationPath(sessionDir, recordKey);
-	let current: VerificationFile = { version: 2, identity: record.identity, records: [] };
+	let current: VerificationFile = { version: VERIFICATION_RECORD_VERSION, identity: record.identity, records: [] };
 	if (existsSync(path)) {
 		current = parseVerificationFile(readJson<unknown>(path), {
 			run_id: record.identity.run_id,
@@ -348,7 +134,7 @@ export function appendVerificationRecord(sessionDir: string, record: Verificatio
 		});
 	}
 	const next: VerificationFile = {
-		version: 2,
+		version: VERIFICATION_RECORD_VERSION,
 		identity: current.identity,
 		records: [...current.records, record],
 	};
@@ -362,6 +148,7 @@ export function finishVerificationCheck(
 	started: StartedVerificationCheck,
 	outcome: { result: "pass" | "fail" | "error"; detail?: string; name?: string; command?: string },
 	recordKey = identity.instance_id,
+	snapshotOptions?: SnapshotOptions,
 ): {
 	record: VerificationRecord;
 	applicability: VerificationApplicability;
@@ -369,13 +156,13 @@ export function finishVerificationCheck(
 	changed_paths?: string[];
 	history_count: number;
 } {
-	const after_snapshot = snapshotScope(started.before_snapshot.project_cwd, started.scope);
+	const after_snapshot = captureSnapshot(started.before_snapshot.project_cwd, started.scope, snapshotOptions);
 	const changed_during_check = started.before_snapshot.complete && after_snapshot.complete
 		? diffSnapshots(started.before_snapshot.files, after_snapshot.files)
 		: [];
 	const scope_kind = !started.before_snapshot.complete || !after_snapshot.complete ? "unknown" : started.scope_kind;
 	const record: VerificationRecord = {
-		version: 2,
+		version: VERIFICATION_RECORD_VERSION,
 		check_id: started.check_id,
 		...(outcome.name ? { name: outcome.name } : {}),
 		...(outcome.command ? { command: outcome.command } : {}),
@@ -385,13 +172,13 @@ export function finishVerificationCheck(
 		started_at: started.started_at,
 		completed_at: new Date().toISOString(),
 		scope_kind,
-		...(started.scope ? { scope: started.scope } : {}),
+		...(started.scope !== undefined ? { scope: started.scope } : {}),
 		before_snapshot: started.before_snapshot,
 		after_snapshot,
 		changed_during_check,
 	};
 	const file = appendVerificationRecord(sessionDir, record, recordKey);
-	const evalResult = evaluateApplicability(record, started.before_snapshot.project_cwd);
+	const evalResult = evaluateApplicability(record, started.before_snapshot.project_cwd, snapshotOptions);
 	const history_count = file.records.filter(r => r.check_id === started.check_id).length;
 	return { record, ...evalResult, history_count };
 }
@@ -406,8 +193,9 @@ export async function runVerificationCommand(params: {
 	scope?: string[];
 	name?: string;
 	timeoutMs?: number;
+	snapshotOptions?: SnapshotOptions;
 }) {
-	const started = beginVerificationCheck(params.projectCwd, params.checkId, params.scope);
+	const started = beginVerificationCheck(params.projectCwd, params.checkId, params.scope, params.snapshotOptions);
 	let result: "pass" | "fail" | "error" = "pass";
 	let detail = "";
 	try {
@@ -426,7 +214,7 @@ export async function runVerificationCommand(params: {
 		detail,
 		name: params.name,
 		command: params.command,
-	}, params.recordKey);
+	}, params.recordKey, params.snapshotOptions);
 }
 
 function parseVerificationIdentity(raw: unknown, expected: Partial<CompletionExpectation>, label: string): CompletionIdentity {
@@ -440,10 +228,39 @@ function parseVerificationIdentity(raw: unknown, expected: Partial<CompletionExp
 	return assertIdentityMatches(raw, expected as CompletionExpectation, label);
 }
 
+function validateSnapshotObject(raw: unknown, recordVersion: 2 | 3, label: string): void {
+	if (!isRecord(raw)) throw new Error(`malformed verification record (${label} must be an object)`);
+	if (typeof raw.captured_at !== "string" || typeof raw.project_cwd !== "string" || typeof raw.complete !== "boolean") {
+		throw new Error(`malformed verification record (${label} missing metadata)`);
+	}
+	if (raw.scope_kind !== "declared" && raw.scope_kind !== "conservative" && raw.scope_kind !== "unknown") {
+		throw new Error(`malformed verification record (${label} has invalid scope_kind)`);
+	}
+	if (!isRecord(raw.files)) {
+		throw new Error(`malformed verification record (${label}.files must be an object)`);
+	}
+	for (const [key, entry] of Object.entries(raw.files)) {
+		if (!key || !isRecord(entry) || typeof entry.sha256 !== "string" || typeof entry.size !== "number") {
+			throw new Error(`malformed verification record (${label} has invalid file entry ${JSON.stringify(key)})`);
+		}
+		if (recordVersion === VERIFICATION_RECORD_VERSION) {
+			if (entry.kind !== "file" && entry.kind !== "symlink") {
+				throw new Error(`malformed verification record (${label} entry ${JSON.stringify(key)} missing valid kind)`);
+			}
+			if (entry.kind === "symlink" && typeof entry.target !== "string") {
+				throw new Error(`malformed verification record (${label} symlink ${JSON.stringify(key)} missing target)`);
+			}
+			if (entry.executable !== undefined && typeof entry.executable !== "boolean") {
+				throw new Error(`malformed verification record (${label} entry ${JSON.stringify(key)} has invalid executable flag)`);
+			}
+		}
+	}
+}
+
 function parseVerificationFile(raw: unknown, expected: Partial<CompletionExpectation>): VerificationFile {
 	if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("malformed verification record file");
 	const file = raw as Record<string, unknown>;
-	if (file.version !== 2) {
+	if (file.version !== LEGACY_VERIFICATION_RECORD_VERSION && file.version !== VERIFICATION_RECORD_VERSION) {
 		throw new Error(`Unsupported verification file version ${JSON.stringify(file.version)}`);
 	}
 	if (!Array.isArray(file.records)) {
@@ -453,13 +270,20 @@ function parseVerificationFile(raw: unknown, expected: Partial<CompletionExpecta
 	for (const entry of file.records) {
 		if (!entry || typeof entry !== "object" || Array.isArray(entry)) throw new Error("malformed verification record entry");
 		const rec = entry as Record<string, unknown>;
-		if (rec.version !== 2) throw new Error(`Unsupported verification record version ${JSON.stringify(rec.version)}`);
+		if (rec.version !== LEGACY_VERIFICATION_RECORD_VERSION && rec.version !== VERIFICATION_RECORD_VERSION) {
+			throw new Error(`Unsupported verification record version ${JSON.stringify(rec.version)}`);
+		}
+		if (file.version === LEGACY_VERIFICATION_RECORD_VERSION && rec.version !== LEGACY_VERIFICATION_RECORD_VERSION) {
+			throw new Error(`malformed verification record (version ${String(rec.version)} inside version 2 file)`);
+		}
 		if (typeof rec.check_id !== "string" || !rec.check_id) throw new Error("malformed verification record (missing check_id)");
 		if (rec.result !== "pass" && rec.result !== "fail" && rec.result !== "error") throw new Error("malformed verification record (invalid result)");
 		if (typeof rec.started_at !== "string" || typeof rec.completed_at !== "string") throw new Error("malformed verification record (missing timestamps)");
 		if (rec.scope_kind !== "declared" && rec.scope_kind !== "conservative" && rec.scope_kind !== "unknown") throw new Error("malformed verification record (invalid scope_kind)");
-		if (!rec.before_snapshot || typeof rec.before_snapshot !== "object" || !rec.after_snapshot || typeof rec.after_snapshot !== "object") {
-			throw new Error("malformed verification record (missing snapshots)");
+		validateSnapshotObject(rec.before_snapshot, rec.version, "before_snapshot");
+		validateSnapshotObject(rec.after_snapshot, rec.version, "after_snapshot");
+		if (rec.changed_during_check !== undefined && (!Array.isArray(rec.changed_during_check) || rec.changed_during_check.some(item => typeof item !== "string"))) {
+			throw new Error("malformed verification record (invalid changed_during_check)");
 		}
 		parseVerificationIdentity(rec.identity, fileIdentity, "verification record");
 	}
@@ -475,7 +299,14 @@ export function readVerificationRecords(sessionDir: string, instanceId: string, 
 export function evaluateApplicability(
 	record: VerificationRecord,
 	projectCwd: string,
+	snapshotOptions?: SnapshotOptions,
 ): { applicability: VerificationApplicability; reason?: string; changed_paths?: string[] } {
+	if (record.version !== VERIFICATION_RECORD_VERSION) {
+		return {
+			applicability: "unknown",
+			reason: `Legacy verification record (version ${record.version}) is history only and cannot be compared with v3 snapshots; rerun check for current verification`,
+		};
+	}
 	if (record.scope_kind === "unknown" || !record.before_snapshot?.complete || !record.after_snapshot?.complete) {
 		return {
 			applicability: "unknown",
@@ -492,7 +323,7 @@ export function evaluateApplicability(
 			changed_paths: during,
 		};
 	}
-	const current = snapshotScope(projectCwd, record.scope);
+	const current = captureSnapshot(projectCwd, record.scope, snapshotOptions);
 	if (!current.complete || current.scope_kind === "unknown") {
 		return {
 			applicability: "unknown",
@@ -517,6 +348,7 @@ export function evaluateNodeVerification(
 	requiredChecks?: string[],
 	expectedRunId?: string,
 	recordKey = instanceId,
+	snapshotOptions?: SnapshotOptions,
 ): {
 	evaluations: VerificationEvaluation[];
 	summaries: VerificationSummary[];
@@ -534,7 +366,7 @@ export function evaluateNodeVerification(
 	const evalMap = new Map<string, VerificationEvaluation>();
 	for (const [checkId, list] of byCheck.entries()) {
 		const latest = list[list.length - 1];
-		const app = evaluateApplicability(latest, projectCwd);
+		const app = evaluateApplicability(latest, projectCwd, snapshotOptions);
 		const evaluation: VerificationEvaluation = {
 			check_id: checkId,
 			result: latest.result,
