@@ -184,6 +184,26 @@ test("glob matching covers **, dotfiles, trailing slashes, case sensitivity, mix
 	assert.deepEqual(internalClosedSymlink.deciding_paths, ["auth/token.ts"]);
 });
 
+test("non-captured changed paths retain legacy live symlink resolution with explicit symlink targets", t => {
+	const root = mkdtempSync(join(tmpdir(), "bootstrap-lane-legacy-links-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const project = join(root, "project");
+	mkdirSync(join(project, "docs"), { recursive: true });
+	mkdirSync(join(project, "auth", "nest"), { recursive: true });
+	writeFileSync(join(project, "docs", "secret"), "contained target");
+	symlinkSync("../auth/nest", join(project, "docs", "alias"));
+	symlinkSync("alias/../secret", join(project, "docs", "link"));
+	const lanes = validateLaneConfig("/p/.pi/bootstrap.json", { contained: ["docs/**"], closed: ["auth/**"] })!;
+
+	const result = assessChangedPaths(lanes, ["docs/link"], project, {
+		// This is the legacy non-captured API: targets resolve live/lexically, not against captured topology.
+		symlinks: { "docs/link": "alias/../secret", "docs/alias": "../auth/nest" },
+	});
+	assert.equal(result.lane, "contained");
+	assert.deepEqual(result.changed_paths, ["docs/link", "docs/secret"]);
+	assert.equal(result.unknown_scope, undefined);
+});
+
 test("assessRiskLane derives lane from before/after snapshots and fails closed on missing, truncated, incomplete, or digest-tampered snapshots", t => {
 	const root = mkdtempSync(join(tmpdir(), "bootstrap-lane-snap-"));
 	t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -749,6 +769,18 @@ test("snapshot-backed lane assessment trusts only digest-covered roots and path 
 	assert.equal(literalPath.lane, "closed");
 	assert.ok(literalPath.changed_paths?.includes("docs/link\\part"));
 	assert.ok(literalPath.changed_paths?.includes("auth/key"));
+
+	// Whitespace-only names are valid exact captured keys, even though non-captured API inputs are trimmed.
+	const whitespaceProject = join(root, "whitespace-project");
+	const whitespaceSession = join(root, "whitespace-session");
+	mkdirSync(whitespaceProject, { recursive: true });
+	mkdirSync(whitespaceSession, { recursive: true });
+	captureLaneSnapshot({ sessionDir: whitespaceSession, kind: "before", runId: "whitespace", reviewer: "reviewer", nodeId: "review", attempt: 1, projectCwd: whitespaceProject });
+	writeFileSync(join(whitespaceProject, " "), "captured exact name");
+	captureLaneSnapshot({ sessionDir: whitespaceSession, kind: "after", runId: "whitespace", reviewer: "reviewer", nodeId: "review", attempt: 1, projectCwd: whitespaceProject });
+	const whitespace = assessRiskLane({ sessionDir: whitespaceSession, runId: "whitespace", projectCwd: whitespaceProject, lanes, reviewerInstance: "reviewer", reviewerNodeId: "review", attempt: 1, liveIfNoAfterSnapshot: false });
+	assert.deepEqual(whitespace.changed_paths, [" "]);
+	assert.equal(whitespace.unknown_scope, undefined);
 
 	// After both snapshots are persisted, a live replacement symlink cannot alter classification of a captured regular-file edit.
 	const liveProject = join(root, "live-project");

@@ -239,32 +239,6 @@ function resolveExistingPrefix(targetPath: string): string {
 }
 
 /**
- * Resolve a symlink target's path components in filesystem order against the LIVE filesystem: each `..` pops the
- * parent of the component's real path (resolving any intermediate symlinks) rather than lexically collapsing a
- * symlink component. Returns `ok: false` when `..` follows a component that cannot be resolved, which callers
- * must treat as unsafe. Only used for live/no-recorded-target resolution; historical targets resolve through
- * `resolveRecordedLinkTarget` so post-capture checkout mutations cannot change their classification.
- */
-function resolveLinkTargetComponents(baseDir: string, linkTarget: string): { ok: true; resolved: string } | { ok: false } {
-	let current = isAbsolute(linkTarget) ? resolve(sep) : baseDir;
-	for (const segment of linkTarget.split("/")) {
-		if (segment === "" || segment === ".") continue;
-		if (segment === "..") {
-			let real: string;
-			try {
-				real = realpathSync(current);
-			} catch {
-				return { ok: false };
-			}
-			current = dirname(real);
-			continue;
-		}
-		current = join(current, segment);
-	}
-	return { ok: true, resolved: current };
-}
-
-/**
  * Resolve a symlink target purely from the captured snapshot topology of the endpoint it belongs to: intermediate
  * symlinks are expanded from their RECORDED targets, `..` pops the last expanded component, and the live filesystem
  * is never consulted, so checkout mutations after capture cannot change the historical resolution.
@@ -337,7 +311,7 @@ function normalizeCandidatePath(
 	realProject: string,
 	capturedPath = false,
 ): { ok: true; relPosix: string } | { ok: false; reason: string } {
-	if (typeof rawPath !== "string" || !rawPath.trim() || rawPath.includes("\0")) {
+	if (typeof rawPath !== "string" || (capturedPath ? rawPath.length === 0 : !rawPath.trim()) || rawPath.includes("\0")) {
 		return { ok: false, reason: `Invalid changed path ${JSON.stringify(rawPath)}` };
 	}
 	// Captured snapshot keys are exact POSIX filesystem names; never reinterpret backslashes or whitespace.
@@ -347,8 +321,7 @@ function normalizeCandidatePath(
 		}
 		return { ok: true, relPosix: rawPath };
 	}
-	// Whitespace is a valid filesystem-path character; trim only for the empty-input check above.
-	const slash = rawPath.replaceAll("\\", "/").replace(/\/+/g, "/");
+	const slash = rawPath.trim().replaceAll("\\", "/").replace(/\/+/g, "/");
 	if (slash.startsWith("/") || /^[A-Za-z]:\//.test(slash)) {
 		const resolved = resolveExistingPrefix(slash);
 		const rel = relative(realProject, resolved);
@@ -421,20 +394,15 @@ function inspectSymlinkTarget(
 		const recordedRel = resolved.rel;
 		return { escapes: false, ...(recordedRel !== relPosix ? { resolvedRel: recordedRel } : {}) };
 	}
-	const walked = resolveLinkTargetComponents(dirname(full), linkTarget);
-	if (!walked.ok) {
-		return { escapes: true, reason: `Symlink ${relPosix} -> ${linkTarget} cannot be resolved safely against the filesystem` };
-	}
-	const rawResolved = resolveExistingPrefix(walked.resolved);
+	const rawResolved = isAbsolute(linkTarget)
+		? resolveExistingPrefix(linkTarget)
+		: resolveExistingPrefix(resolve(dirname(full), linkTarget));
 	const rel = relative(realProject, rawResolved);
 	if (rel.startsWith("..") || isAbsolute(rel)) {
 		return { escapes: true, reason: `Symlink ${relPosix} -> ${linkTarget} escapes project_cwd` };
 	}
 	const resolvedRel = rel.split(sep).join("/").replace(/\/+$/, "");
-	if (!resolvedRel) {
-		return { escapes: true, reason: `Symlink ${relPosix} -> ${linkTarget} resolves to project root` };
-	}
-	return { escapes: false, ...(resolvedRel !== relPosix ? { resolvedRel } : {}) };
+	return { escapes: false, ...(resolvedRel && resolvedRel !== relPosix ? { resolvedRel } : {}) };
 }
 
 export type ChangedPathEntry = string | { path: string; oldPath?: string };
@@ -497,17 +465,17 @@ export function assessChangedPaths(
 			continue;
 		}
 		normalizedChanged.add(norm.relPosix);
-		// Classify a (possibly retargeted) symlink against every recorded target: the baseline target and the current target,
-		// each resolved against the symlink topology captured with that endpoint.
-		const recordedTargets: Array<{ target: string; topology?: Record<string, string>; projectCwd?: string }> = [];
-		const nextTarget = options.symlinks?.[norm.relPosix];
-		const prevTarget = options.previousSymlinks?.[norm.relPosix];
-		if (typeof nextTarget === "string") recordedTargets.push({ target: nextTarget, topology: options.symlinks, projectCwd: options.symlinkProjectCwd });
-		if (typeof prevTarget === "string" && prevTarget !== nextTarget) recordedTargets.push({ target: prevTarget, topology: options.previousSymlinks, projectCwd: options.previousSymlinkProjectCwd });
 		let escaped = false;
 		let escapeReason: string | undefined;
 		const resolvedRels: string[] = [];
-		if (recordedTargets.length > 0) {
+		if (options.capturedEvidence) {
+			// Classify a (possibly retargeted) symlink against every recorded target: the baseline target and the current target,
+			// each resolved against the symlink topology captured with that endpoint.
+			const recordedTargets: Array<{ target: string; topology?: Record<string, string>; projectCwd?: string }> = [];
+			const nextTarget = options.symlinks?.[norm.relPosix];
+			const prevTarget = options.previousSymlinks?.[norm.relPosix];
+			if (typeof nextTarget === "string") recordedTargets.push({ target: nextTarget, topology: options.symlinks, projectCwd: options.symlinkProjectCwd });
+			if (typeof prevTarget === "string" && prevTarget !== nextTarget) recordedTargets.push({ target: prevTarget, topology: options.previousSymlinks, projectCwd: options.previousSymlinkProjectCwd });
 			for (const { target, topology, projectCwd: capturedRoot } of recordedTargets) {
 				const inspected = inspectSymlinkTarget(norm.relPosix, realProject, target, topology, capturedRoot);
 				if (inspected.escapes) {
@@ -517,8 +485,8 @@ export function assessChangedPaths(
 					resolvedRels.push(inspected.resolvedRel);
 				}
 			}
-		} else if (!options.capturedEvidence) {
-			const symlink = inspectSymlinkTarget(norm.relPosix, realProject);
+		} else {
+			const symlink = inspectSymlinkTarget(norm.relPosix, realProject, options.symlinks?.[norm.relPosix]);
 			if (symlink.escapes) {
 				escaped = true;
 				escapeReason = symlink.reason;
