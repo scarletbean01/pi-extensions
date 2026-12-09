@@ -139,7 +139,7 @@ The state of an active **Parent node** whose **Attempt** is blocked awaiting the
 _Avoid_: Parked (for an active parent awaiting children), child pause, suspended parent
 
 **Attempt**:
-One execution of a node. A revision is a new attempt of the same node by the same agent. (In a software factory, a launch attempt is a different thing: one try to launch an input as a run.)
+One execution of a **Node**. An ordinary revision uses the same **Agent**; **Model escalation** uses a fresh one for the same Node.
 _Avoid_: Retry, try, run (for a single execution)
 
 **Attempt output**:
@@ -166,6 +166,14 @@ _Avoid_: Gate, router
 The approval or rejection outcome recorded on a successful decision node attempt; for a command decision node, exit code `0` records approval and an expected non-zero exit records rejection, while spawn, signal, or timeout errors fail the attempt without a verdict. It is distinct from the human’s routing choice and from whether the route could be carried out.
 _Avoid_: Response, result status
 
+**Blocker finding**:
+A review finding that identifies an unresolved reason the work cannot proceed under the existing assignment.
+_Avoid_: Nit, advisory finding, verdict
+
+**Advisory finding**:
+A review finding worth recording that does not prevent the work from proceeding under the existing assignment.
+_Avoid_: Blocker finding, revision request, approval verdict
+
 **Feedback edge**:
 The edge a rejecting decision node follows back to the earlier node it asks to revise.
 _Avoid_: Back edge, retry edge
@@ -177,6 +185,10 @@ _Avoid_: Loop annotation, retry counter
 **Loop body**:
 The nodes from a feedback edge's target forward to its decision node, inclusive; they are re-run together on each revision.
 _Avoid_: Cycle, loop (for the set of nodes)
+
+**Model escalation**:
+A planned continuation of a **Run** in which a fresh fallback **Agent** takes up the existing assignment with its saved review history after the ordinary review loop cannot continue.
+_Avoid_: Model swap, ordinary revision, Factory input retry
 
 **Parked**:
 The state of a loop-body agent that has submitted an attempt and waits, alive and idle, for a revision or finalization.

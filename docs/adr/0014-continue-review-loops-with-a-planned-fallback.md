@@ -1,0 +1,3 @@
+# Continue review loops with a planned fallback
+
+When an opted-in structured review loop reaches its revision limit on a valid rejection, continue the same Run with one plan-bound fallback pass: a fresh Agent takes up the same builder Node and checkout, and the same reviewer judges the result. Protect capacity for that pass within the Run's overall attempt cap and retain write ownership through the transition, so the fallback can be reviewed without risking a second writer. A live model swap would blur which Agent did the work; a new Factory input would give up continuity of the assignment, review history, and checkout reservation.
