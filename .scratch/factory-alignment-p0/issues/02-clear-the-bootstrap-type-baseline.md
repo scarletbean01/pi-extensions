@@ -18,13 +18,13 @@ Strict typechecking against genuine Pi 1.8.0 declarations reports zero diagnosti
 
 ### Design judgments in 984fa33 and round-one preservation
 
-- The Host executor now maps `timeoutMs` to the executor's `timeout` while preserving an explicit `timeout`, and adds no wrapper default because the pre-ticket wrapper forwarded options unchanged.
+- The Host executor maps `timeoutMs` to the executor's `timeout` using the same `timeoutMs ?? timeout` precedence as the Host implementations; current Host callers pass equal values, and no wrapper default is added because the pre-ticket wrapper forwarded options unchanged.
 - Startup replacement continues through the existing `failStartup` record/notify/shutdown path; it no longer returns silently while waiting for release.
 - `bootstrap_complete` refreshes its local narrowed config after asynchronous boundaries so its attempt identity follows the live config, as the prior closure-based reads did.
-- Graph handoffs retain their source-instance scope, detected by review-plan or graph outbound-edge metadata because `WorkerConfig.topology` intentionally excludes the graph variant; edge identity is required for graph delivery/claim records.
+- The graph/review-plan/outbound-edge handoff branch returns before the later `chainScope` expression; TypeScript therefore narrows the remaining path so `chainScope` is always `undefined`, both before and after this fix. Graph edge delivery/claim records continue to use edge identity.
 - Inbound event normalization validates the Pi payload shape while keeping handoff admission string-only and preserving block-form steering/retry messages.
 - The direction-conflict callback remains `unknown` because Pi 1.8 does not infer the TypeBox string at this tool boundary; a narrow runtime check provides safe narrowing, unreachable through the registered schema, and saved-result retries still ignore new-result input.
-- The launch-rollback cancellation call supplies its required diagnostics map for typing but retains the existing best-effort handling of unreadable attempts; no stricter cancellation policy remains.
+- The launch-rollback cancellation call now supplies a diagnostics map for unreadable attempts. Before this change, the omitted map made `problems.set(...)` throw a `TypeError` inside the best-effort outer catch, skipping cancel records and cancelled dispositions for all remaining entries; with the map, rollback continues through them. This is accepted as a small robustness change.
 - The proposal confirmation detail uses `target.proposal_id` as before; the argument fallback was removed to preserve the prior user-visible wording.
 - The Pi command/tool adapter retains its pre-existing runtime shape rather than adapting Pi 1.8 results; the known API mismatch is recorded below, not fixed in this type-only ticket.
 - The `pi-harness-docs.d.mts` sidecar only types the sibling `pi-harness-docs.mjs` export and must be kept in sync; it adds no runtime fallback.

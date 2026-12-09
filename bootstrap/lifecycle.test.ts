@@ -118,7 +118,7 @@ test("Host executor adapter honors caller timeouts without injecting a new defau
 	await hostExec("probe", [], { timeoutMs: 60_000 });
 	await hostExec("probe", [], { timeout: 20_000, timeoutMs: 60_000 });
 	await hostExec("probe", [], {});
-	assert.deepEqual(observedTimeouts, [60_000, 20_000, undefined]);
+	assert.deepEqual(observedTimeouts, [60_000, 60_000, undefined]);
 });
 
 test("preflight rejects an empty run before creating session files or tabs", async t => {

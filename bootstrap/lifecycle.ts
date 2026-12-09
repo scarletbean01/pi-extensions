@@ -1091,7 +1091,7 @@ export class BootstrapService {
 
 	private hostForBackend(backend: HostBackendName): Host {
 		const exec: HostExecutor = (command, args, options) => {
-			const timeout = options?.timeout ?? options?.timeoutMs;
+			const timeout = options?.timeoutMs ?? options?.timeout;
 			return this.options.exec(command, args, {
 				...(options ?? {}),
 				...(timeout !== undefined ? { timeout } : {}),
