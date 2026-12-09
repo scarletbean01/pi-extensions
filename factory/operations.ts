@@ -1615,14 +1615,15 @@ export function factoryOperations(
 			// A cheap, strictly read-only list for the managing session's alerts: it never resumes, repairs or settles anything.
 			const factoryId = validateToken(request.factory_id, "factory_id");
 			if (!databaseExists(path)) throw new Error(`Factory storage is missing; direction evidence for ${factoryId} cannot be verified`);
-			const db = openPassiveReadTransaction(path);
+			let db: DatabaseSync | undefined;
 			try {
+				db = openPassiveReadTransaction(path);
 				const version = schemaVersion(db);
 				if (version === 0 || !db.prepare("SELECT 1 FROM factories WHERE factory_id = ?").get(factoryId)) throw missing(factoryId);
 				const deletionRow = selectDeletion(db, factoryId, version);
 				return withDeletionMetadata(reconciledRequests(db, factoryId), deletionRow);
 			} catch (error) { throw readFailure(error); }
-			finally { db.close(); }
+			finally { db?.close(); }
 		}
 		if (request.action === "respond_request" || request.action === "redeliver_response") {
 			const factoryId = validateToken(request.factory_id, "factory_id");
@@ -3888,6 +3889,7 @@ export function factoryOperations(
 		}
 
 		return runPassiveReadOperation(passiveContext(), request as PassiveReadRequest);
+		// Preserves main's pre-existing TDZ ReferenceError in `requests` on an unknown factory ID (see docs/factory-web-viewer.md); do not remove in this refactor.
 		const missing = (id = "") => new Error(`Factory not found: ${id}`);
 	}
 	function passiveContext(): PassiveInspectionContext {

@@ -237,7 +237,7 @@ Artifact-path matching collects normalized literal, trailing-separator-stripped,
 ## 6. Known limits
 
 - **Residual TOCTOU window in handoff reads:** A time-of-check/time-of-use gap remains between the viewer's `O_NONBLOCK | O_NOFOLLOW` + `fstat` pre-check and `describeHandoff`'s path-based read in `bootstrap/handoff.ts`. Swapping a regular handoff file for a FIFO in that window requires local write access to the session directory and is outside the viewer's threat model.
-- **Direct unknown-factory guard on Requests:** `GET /api/factories/:id/requests` verifies `factory_id` against `op({ action: "identities" })` directly in `server.ts` to return HTTP `404`, because `/factory requests` in `factory/operations.ts` (~line 4342) currently throws a `ReferenceError` on an unknown ID (`missing` is referenced before its `const` declaration at ~line 6665—a pre-existing defect left untouched).
+- **Direct unknown-factory guard on Requests:** `GET /api/factories/:id/requests` verifies `factory_id` against `op({ action: "identities" })` directly in `server.ts` to return HTTP `404`, because `/factory requests` in `factory/operations.ts` (~line 1622) currently throws a `ReferenceError` on an unknown ID (`missing` is referenced before its `const` declaration at ~line 3893—a pre-existing defect left untouched).
 - **Conservative generic path scrubbing:** Operator text containing genuine path-like tokens (starting with `/`, `~`, `file://`, or a drive letter) is redacted to `[redacted-path]`.
 - **No historical run graph browser or action controls:** Live Graph shows only the active or most recent observed run; all factory actions stay in Pi.
 

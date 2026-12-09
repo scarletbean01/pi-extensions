@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { existsSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { dirname, join } from "node:path";
 import test from "node:test";
@@ -21,7 +22,47 @@ import {
 	summarizeNodePolicies,
 	validateFactoryToken,
 	validateSubmissionReference,
+	type AttemptSettlement,
+	type AttemptSummary,
+	type AttentionItem,
+	type BindingView,
+	type CapacityView,
+	type ClearanceDecision,
+	type ClearanceEligibility,
+	type ClearanceRecord,
+	type ClearanceTarget,
+	type ConstraintConfirmationBinding,
+	type ConstraintConfirmationTarget,
+	type ConstraintConflictDecision,
+	type ConstraintConflictTarget,
+	type DeleteFactoryResult,
+	type DeleteFactoryTarget,
+	type ExhaustionConfirmation,
+	type Factory,
+	type FactoryCancellationTarget,
+	type FactoryDeletionInfo,
+	type FactoryIdentity,
+	type FactoryNodePolicySummary,
+	type FactoryOperationsOptions,
+	type FactoryRead,
+	type FactoryVersionSummary,
+	type HeadStatus,
+	type InputDisposition,
+	type InputReceipt,
+	type Inspection,
+	type LaunchCommitBoundary,
+	type LaunchResult,
+	type ManagementState,
+	type ManagerAuthority,
+	type ProposalsListResult,
+	type ReleasedFactoryRun,
+	type RequestsListResult,
+	type RetirementDiagnostic,
+	type RuntimeAssumptions,
+	type SessionBinding,
+	type UpdateResult,
 } from "../factory/operations.ts";
+import { hasUnretiredSupersededManagedRun } from "../factory/storage.ts";
 import type { GenerateRequest } from "./lifecycle.ts";
 import { serviceFixture } from "./test-support/chain-fixture.ts";
 
@@ -69,7 +110,7 @@ test("passive receipt lookup and other non-inspect reads do not require or touch
 	ops({ action: "resume", factory_id: fac.factory_id, authority: auth });
 	const submitted = ops({ action: "submit", factory_id: fac.factory_id, reference: "ref-no-coord", brief: "Brief body", authority: auth });
 
-	// Place a symlink at coordPath (which assertPassiveDatabase rejects) and a WAL sidecar.
+	// Place a symlink at coordPath (which assertPassiveDatabase rejects).
 	const realTarget = join(run.root, "real-coord.sqlite");
 	writeFileSync(realTarget, "");
 	symlinkSync(realTarget, coordPath);
@@ -86,6 +127,87 @@ test("passive receipt lookup and other non-inspect reads do not require or touch
 
 	// By contrast, inspect needs coordination continuity when coordPath exists and reports the symlink uncertainty rather than mutating.
 	assert.throws(() => ops({ action: "inspect", factory_id: fac.factory_id }), /symlink/i);
+});
+
+test("passive inspect throws mapped hot-journal message on coordination DB and leaves journal intact", t => {
+	const run = serviceFixture(t);
+	const dbPath = join(run.root, "factories.sqlite");
+	const coordPath = join(run.root, "factory-coordination.sqlite");
+	const ops = factoryOperations(dbPath, run.service, { coordinationPath: coordPath });
+	const draft: GenerateRequest = {
+		project_cwd: run.cwd,
+		topology: "graph",
+		task: "Coord hot journal test",
+		agents: [{ persona: "first", node_id: "build", sub_task: "Build" }],
+	};
+	const fac = ops({ action: "publish", name: "coord-hot", draft, sessionModel });
+
+	const script = `import { DatabaseSync } from "node:sqlite";
+		const db = new DatabaseSync(process.argv[1]);
+		db.exec("PRAGMA journal_mode = DELETE; PRAGMA user_version = 2; CREATE TABLE checkout_holds(x TEXT);");
+		db.exec("BEGIN IMMEDIATE;");
+		db.prepare("INSERT INTO checkout_holds VALUES (?)").run("x".repeat(3 * 1024 * 1024));
+		process.kill(process.pid, "SIGKILL");`;
+	const killed = spawnSync(process.execPath, ["--input-type=module", "-e", script, coordPath]);
+	assert.equal(killed.signal, "SIGKILL", killed.stderr?.toString());
+	const journalPath = `${coordPath}-journal`;
+	assert.equal(existsSync(journalPath), true, "expected real SQLite hot journal on coordination DB");
+	const journalBefore = readFileSync(journalPath);
+
+	assert.throws(
+		() => ops({ action: "inspect", factory_id: fac.factory_id }),
+		/Factory evidence is unreadable without recovering a hot SQLite journal; read-only inspection left it intact/,
+	);
+	assert.equal(existsSync(journalPath), true);
+	assert.deepEqual(readFileSync(journalPath), journalBefore, "passive inspect must leave coord hot journal intact");
+});
+
+test("hasUnretiredSupersededManagedRun returns false on corrupt or hot-journal coord DB without throwing", t => {
+	const run = serviceFixture(t);
+	const dbPath = join(run.root, "factories.sqlite");
+	const coordPath = join(run.root, "factory-coordination.sqlite");
+	const ops = factoryOperations(dbPath, run.service, { coordinationPath: coordPath });
+	const fac = ops({
+		action: "publish",
+		name: "superseded-corrupt-coord",
+		draft: {
+			project_cwd: run.cwd,
+			topology: "graph",
+			task: "Corrupt coord check",
+			agents: [{ persona: "first", node_id: "build", sub_task: "Build" }],
+		},
+		sessionModel,
+	});
+	writeFileSync(coordPath, "not a sqlite database");
+	assert.equal(hasUnretiredSupersededManagedRun(dbPath, coordPath, fac.factory_id), false);
+});
+
+test("canProposeConstraint returns false immediately without waiting 5s when DB is locked", t => {
+	const run = serviceFixture(t);
+	const dbPath = join(run.root, "factories.sqlite");
+	const ops = factoryOperations(dbPath, run.service);
+	const fac = ops({
+		action: "publish",
+		name: "busy-can-propose",
+		draft: {
+			project_cwd: run.cwd,
+			topology: "graph",
+			task: "Busy check",
+			agents: [{ persona: "first", node_id: "build", sub_task: "Build" }],
+		},
+		sessionModel,
+	});
+	const writer = new DatabaseSync(dbPath);
+	try {
+		writer.exec("BEGIN IMMEDIATE");
+		const start = Date.now();
+		assert.equal(ops.canProposeConstraint(fac.factory_id, "run-nonexistent"), false);
+		const elapsedMs = Date.now() - start;
+		assert.ok(elapsedMs < 1500, `Expected immediate false on busy DB without 5s wait, got ${elapsedMs}ms`);
+	} finally {
+		try { writer.exec("ROLLBACK"); } catch {}
+		writer.close();
+	}
 });
 
 test("passive inspection never upgrades a v12 database while publication/update keeps its complete transaction", t => {
@@ -138,7 +260,77 @@ test("passive inspection never upgrades a v12 database while publication/update 
 	assert.equal(afterFault.versions.length, 1);
 });
 
-test("facade preserves all expected exports and sync/async return contracts", () => {
+test("inspectLaunchEvidence preserves main failed_before_release clearance message", t => {
+	const run = serviceFixture(t);
+	const dbPath = join(run.root, "factories.sqlite");
+	const coordPath = join(run.root, "factory-coordination.sqlite");
+	const draft: GenerateRequest = {
+		project_cwd: run.cwd,
+		topology: "graph",
+		task: "Clearance message check",
+		agents: [{ persona: "first", node_id: "build", sub_task: "Build" }],
+	};
+	const ops = factoryOperations(dbPath, run.service, { coordinationPath: coordPath });
+	const fac = ops({ action: "publish", name: "clearance-msg", draft, sessionModel });
+	const inspected = ops({ action: "inspect", factory_id: fac.factory_id });
+	const def = inspected.definition!;
+	const evidence = inspectLaunchEvidence({
+		factory: { factory_id: fac.factory_id, name: fac.name },
+		factoryDbPath: dbPath,
+		coordDbPath: coordPath,
+		definition: def,
+		currentVersion: "v1",
+		definitionsByVersion: new Map([["v1", def]]),
+		managed: true,
+		inputs: [{
+			factory_id: fac.factory_id,
+			input_id: "in-1",
+			reference: "ref-1",
+			bound_version: "v1",
+			disposition: "launching",
+			queue_position: 1,
+			brief: "b",
+			brief_bytes: 1,
+			accepted_at: new Date().toISOString(),
+		}],
+		attempts: [{
+			attempt_id: "att-1",
+			factory_id: fac.factory_id,
+			input_id: "in-1",
+			bound_version: "v1",
+			request_id: "factory_run_req_1",
+			task_id: "factory_run_1",
+			canonical_checkout: run.cwd,
+			state: "failed_before_release",
+			release_authorized: false,
+			release_authorized_at: null,
+			error: "failed",
+			created_at: new Date().toISOString(),
+			updated_at: new Date().toISOString(),
+		}],
+		factoryHold: {
+			factory_id: fac.factory_id,
+			attempt_id: "att-1",
+			input_id: "in-1",
+			request_id: "factory_run_req_1",
+			task_id: "factory_run_1",
+			state: "failed_before_release",
+			held_at: new Date().toISOString(),
+			updated_at: new Date().toISOString(),
+			record_digest: "0".repeat(64),
+		},
+		checkoutHold: undefined,
+		checkoutManagedRuns: [],
+		factoryCheckoutHolds: [],
+		managedRuns: [],
+		bootstrap: run.service,
+	});
+	const reason = evidence.attempts[0]?.clearance_eligibility?.reason ?? "";
+	assert.match(reason, /to prove non-release for \/factory retry, or exit Pi and run \/factory takeover/);
+});
+
+test("facade preserves all expected value/type exports and sync/async return contracts", async t => {
+	// Value exports
 	assert.equal(typeof factoryOperations, "function");
 	assert.equal(typeof createManagerAuthority, "function");
 	assert.equal(typeof revokeManagerAuthority, "function");
@@ -155,4 +347,103 @@ test("facade preserves all expected exports and sync/async return contracts", ()
 	assert.equal(MAX_BRIEF_BYTES, 16 * 1024);
 	assert.equal(MAX_QUEUED_INPUTS, 32);
 	assert.equal(MAX_REFERENCE_BYTES, 256);
+
+	// Type exports surface check (type-checked via `import type` above + declaration surface match)
+	const _typeSanity: [
+		SessionBinding?, ManagerAuthority?, DeleteFactoryTarget?, FactoryDeletionInfo?, DeleteFactoryResult?,
+		FactoryCancellationTarget?, ClearanceTarget?, ClearanceDecision?, ClearanceRecord?,
+		RetirementDiagnostic?, ExhaustionConfirmation?, ConstraintConfirmationTarget?,
+		ConstraintConfirmationBinding?, ConstraintConflictTarget?, ConstraintConflictDecision?,
+		FactoryRead?, InputDisposition?, FactoryIdentity?, ManagementState?, Factory?,
+		RequestsListResult?, ProposalsListResult?, FactoryNodePolicySummary?, FactoryVersionSummary?,
+		AttemptSummary?, ClearanceEligibility?, AttentionItem?, AttemptSettlement?, InputReceipt?,
+		CapacityView?, HeadStatus?, RuntimeAssumptions?, Inspection?, UpdateResult?, BindingView?,
+		LaunchResult?, LaunchCommitBoundary?, FactoryOperationsOptions?, ReleasedFactoryRun?,
+	] = [];
+	assert.equal(_typeSanity.length, 0);
+
+	const opsSource = readFileSync(join(repoRoot, "factory", "operations.ts"), "utf8");
+	const expectedTypeExports = [
+		"AttemptSettlement", "AttemptSummary", "AttentionItem", "BindingView", "CapacityView",
+		"ClearanceDecision", "ClearanceEligibility", "ClearanceRecord", "ClearanceTarget",
+		"ConstraintConfirmationBinding", "ConstraintConfirmationTarget", "ConstraintConflictDecision", "ConstraintConflictTarget",
+		"DeleteFactoryResult", "DeleteFactoryTarget", "ExhaustionConfirmation", "Factory",
+		"FactoryCancellationTarget", "FactoryDeletionInfo", "FactoryNodePolicySummary", "FactoryOperationsOptions",
+		"FactoryRead", "FactoryVersionSummary", "HeadStatus", "FactoryIdentity", "InputDisposition",
+		"InputReceipt", "Inspection", "LaunchCommitBoundary", "LaunchResult", "ManagementState",
+		"ManagerAuthority", "ProposalsListResult", "ReleasedFactoryRun", "RequestsListResult",
+		"RetirementDiagnostic", "RuntimeAssumptions", "SessionBinding", "UpdateResult",
+	];
+	for (const typeName of expectedTypeExports) {
+		assert.match(opsSource, new RegExp(`\\b${typeName}\\b`), `Missing exported type ${typeName} in factory/operations.ts`);
+	}
+
+	// Sync vs async return contracts on every dispatched action
+	const run = serviceFixture(t);
+	const dbPath = join(run.root, "factories.sqlite");
+	const coordPath = join(run.root, "factory-coordination.sqlite");
+	const ops = factoryOperations(dbPath, run.service, { coordinationPath: coordPath });
+	const draft: GenerateRequest = {
+		project_cwd: run.cwd,
+		topology: "graph",
+		task: "Sync async contract test",
+		agents: [{ persona: "first", node_id: "build", sub_task: "Build" }],
+	};
+	const auth = createManagerAuthority({ pi_session_id: "mgr-sync-async" });
+	t.after(() => revokeManagerAuthority(auth));
+
+	const assertSync = (label: string, invoke: () => unknown) => {
+		const res = invoke();
+		assert.equal(res instanceof Promise, false, `${label} must return synchronously, not a Promise`);
+		assert.notEqual(typeof (res as { then?: unknown } | null)?.then, "function", `${label} must not return a thenable`);
+		return res;
+	};
+	const assertSyncThrows = (label: string, invoke: () => unknown) => {
+		let threw = false;
+		try {
+			const res = invoke();
+			assert.equal(res instanceof Promise, false, `${label} must throw synchronously, not reject asynchronously`);
+		} catch {
+			threw = true;
+		}
+		assert.equal(threw, true, `${label} was expected to throw synchronously`);
+	};
+	const assertAsync = async (label: string, invoke: () => unknown) => {
+		const res = invoke();
+		assert.equal(res instanceof Promise, true, `${label} must return a Promise`);
+		await Promise.resolve(res).catch(() => {});
+	};
+
+	const fac = assertSync("publish", () => ops({ action: "publish", name: "sync-async", draft, sessionModel })) as Factory;
+	assertSync("list", () => ops({ action: "list" }));
+	assertSync("identities", () => ops({ action: "identities" }));
+	assertSync("inspect", () => ops({ action: "inspect", factory_id: fac.factory_id }));
+	assertSync("publication_target", () => ops({ action: "publication_target", factory_id: fac.factory_id }));
+	assertSync("binding", () => ops({ action: "binding", factory_id: fac.factory_id, bound_version: "v1" }));
+	assertSync("update", () => ops({ action: "update", factory_id: fac.factory_id, draft: { ...draft, task: "Updated" }, sessionModel }));
+	assertSync("restore", () => ops({ action: "restore", factory_id: fac.factory_id, from_version: "v1" }));
+	assertSync("resume", () => ops({ action: "resume", factory_id: fac.factory_id, authority: auth }));
+	assertSync("verify_manager", () => ops({ action: "verify_manager", factory_id: fac.factory_id, authority: auth }));
+	assertSync("submit", () => ops({ action: "submit", factory_id: fac.factory_id, reference: "ref-sync", brief: "Brief", authority: auth }));
+	assertSync("receipt", () => ops({ action: "receipt", factory_id: fac.factory_id, reference: "ref-sync" }));
+	assertSync("requests", () => ops({ action: "requests", factory_id: fac.factory_id }));
+	assertSync("proposals", () => ops({ action: "proposals", factory_id: fac.factory_id }));
+	assertSync("stop", () => ops({ action: "stop", factory_id: fac.factory_id, authority: auth }));
+	assertSyncThrows("respond_request", () => ops({ action: "respond_request", factory_id: fac.factory_id, request_id: "req-missing", response: { kind: "decline" }, authority: auth }));
+	assertSyncThrows("redeliver_response", () => ops({ action: "redeliver_response", factory_id: fac.factory_id, request_id: "req-missing", authority: auth }));
+	assertSyncThrows("propose_constraint", () => ops({ action: "propose_constraint", factory_id: fac.factory_id, authority: auth, text: "Rule", run_id: "run-none", attempt_id: "att-none", evidence_ref: "result:none" }));
+	assertSyncThrows("takeover", () => ops({ action: "takeover", factory_id: fac.factory_id, authority: auth, confirmed_manager_incarnation_id: auth.incarnation_id }));
+
+	await assertAsync("discard", () => ops({ action: "discard", factory_id: fac.factory_id, input_id: "in-none", authority: auth, confirm: async () => false }));
+	await assertAsync("delete", () => ops({ action: "delete", factory_id: fac.factory_id, authority: auth, confirm: async () => false }));
+	await assertAsync("launch", () => ops({ action: "launch", factory_id: fac.factory_id, authority: auth }));
+	await assertAsync("retry_launch", () => ops({ action: "retry_launch", factory_id: fac.factory_id, input_id: "in-none", previous_attempt_id: "att-none", confirmed: true, authority: auth }));
+	await assertAsync("cancel_run", () => ops({ action: "cancel_run", factory_id: fac.factory_id, input_id: "in-none", attempt_id: "att-none", task_id: "task-none", authority: auth, confirm: async () => false }));
+	await assertAsync("settle_run", () => ops({ action: "settle_run", factory_id: fac.factory_id, authority: auth }));
+	await assertAsync("clear_hold", () => ops({ action: "clear_hold", factory_id: fac.factory_id, input_id: "in-none", attempt_id: "att-none", task_id: "task-none", authority: auth, confirm: async () => undefined }));
+	await assertAsync("redeliver_handoff", () => ops({ action: "redeliver_handoff", factory_id: fac.factory_id, authority: auth, agent: "build" }));
+	await assertAsync("confirm_constraint", () => ops({ action: "confirm_constraint", factory_id: fac.factory_id, proposal_id: "p-none", authority: auth, confirm: async () => false }));
+	await assertAsync("reject_constraint", () => ops({ action: "reject_constraint", factory_id: fac.factory_id, proposal_id: "p-none", authority: auth, confirm: async () => false }));
+	await assertAsync("retire_constraint", () => ops({ action: "retire_constraint", factory_id: fac.factory_id, constraint_id: "c-none", authority: auth, confirm: async () => false }));
+	await assertAsync("resolve_constraint_conflict", () => ops({ action: "resolve_constraint_conflict", factory_id: fac.factory_id, proposal_id: "p-none", authority: auth, confirm: async () => "cancel" }));
 });

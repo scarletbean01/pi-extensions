@@ -1857,11 +1857,12 @@ export function openPassiveReadTransaction(
 	options: { coordPath?: string; busyTimeoutMs?: number } = {},
 ): DatabaseSync {
 	const busyTimeoutMs = options.busyTimeoutMs ?? 5000;
-	if (options.coordPath !== undefined) {
-		assertPassiveDatabase(options.coordPath);
-	}
-	const db = openPassiveDatabase(dbPath);
+	let db: DatabaseSync | undefined;
 	try {
+		if (options.coordPath !== undefined) {
+			assertPassiveDatabase(options.coordPath);
+		}
+		db = openPassiveDatabase(dbPath);
 		db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs}`);
 		if (options.coordPath !== undefined) {
 			db.prepare("ATTACH DATABASE ? AS coord").run(options.coordPath);
@@ -1869,8 +1870,10 @@ export function openPassiveReadTransaction(
 		db.exec("PRAGMA query_only = ON; BEGIN");
 		return db;
 	} catch (error) {
-		try { db.close(); } catch { /* best-effort close */ }
-		throw error;
+		if (db) {
+			try { db.close(); } catch { /* best-effort close */ }
+		}
+		throw readFailure(error);
 	}
 }
 
@@ -2246,10 +2249,11 @@ export function retireSupersededNonReleaseManagedRuns(
 
 export function hasUnretiredSupersededManagedRun(factoryDbPath: string, coordPath: string, factoryId: string): boolean {
 	if (!databaseExists(factoryDbPath) || !databaseExists(coordPath)) return false;
-	assertNoSymlinkComponents(factoryDbPath);
-	assertNoSymlinkComponents(coordPath);
-	const db = openPassiveReadTransaction(factoryDbPath, { coordPath });
+	let db: DatabaseSync | undefined;
 	try {
+		assertNoSymlinkComponents(factoryDbPath);
+		assertNoSymlinkComponents(coordPath);
+		db = openPassiveReadTransaction(factoryDbPath, { coordPath });
 		if (schemaVersion(db) < 4 || Number(db.prepare("PRAGMA coord.user_version").get()?.user_version) !== 2) return false;
 		return Boolean(db.prepare(
 			`SELECT 1 AS x FROM coord.managed_runs m
@@ -2259,7 +2263,7 @@ export function hasUnretiredSupersededManagedRun(factoryDbPath: string, coordPat
 	} catch {
 		return false;
 	} finally {
-		db.close();
+		db?.close();
 	}
 }
 

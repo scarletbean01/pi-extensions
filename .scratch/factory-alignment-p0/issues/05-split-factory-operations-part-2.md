@@ -2,6 +2,8 @@
 
 **What to build:** The remaining factory workflows move into their own modules behind the same facade: input admission and FIFO launch, direction/exhaustion requests, constraint proposals, and settlement/clearance/retirement. See the Module boundaries decisions in the [P0 spec](../../factory-alignment/spec-p0.md).
 
+Note from part 1: move the workflow-specific code that part 1 left in `factory/storage.ts` (manager authority, settlement/clearance codecs, retirement/non-release reconciliation, input validation, queue helpers) into its workflow modules.
+
 **Blocked by:** 04.
 
 **Status:** ready-for-agent

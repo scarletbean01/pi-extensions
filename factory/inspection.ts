@@ -1215,7 +1215,7 @@ export function inspectLaunchEvidenceDetail(params: InspectLaunchEvidenceParams)
 		const base = { holds, missing_or_contradictory: missing, evidence_problems: evidenceProblems, evidence_unreadable: settlement?.evidence_unreadable === true, resume_risk: resumeRisk, action: CLEARANCE_ACTION, consequences: CLEARANCE_CONSEQUENCES };
 		if (!attempt.release_authorized || attempt.state !== "released") {
 			const reason = attempt.state === "failed_before_release"
-				? `Release permission for this attempt is not durably fenced for clearance (state failed_before_release); run /factory settle ${factory.factory_id} once nodes exit to prove non-release for /factory retry ${factory.factory_id} ${attempt.input_id} ${attempt.attempt_id}, or exit Pi and run /factory takeover ${factory.factory_id} if the launch was interrupted`
+				? `Release permission for this attempt is not durably fenced for clearance (state failed_before_release); run /factory settle ${factory.factory_id} once nodes exit to prove non-release for /factory retry, or exit Pi and run /factory takeover ${factory.factory_id} if the launch was interrupted`
 				: `Release permission for this attempt is not durably fenced (state ${attempt.state}); the original launch may still release, so it cannot be cleared`;
 			return { eligible: false, reason, ...base };
 		}
@@ -1430,11 +1430,12 @@ export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: 
 	// Receipt lookup and other passive reads do not require or attach the coordination database.
 	const hasCoord = request.action === "inspect" && databaseExists(coordPath);
 	const busyTimeoutMs = request.action === "list" && request.busy_timeout_ms !== undefined ? request.busy_timeout_ms : 5000;
-	const db = openPassiveReadTransaction(path, {
-		...(hasCoord ? { coordPath } : {}),
-		busyTimeoutMs,
-	});
+	let db: DatabaseSync | undefined;
 	try {
+		db = openPassiveReadTransaction(path, {
+			...(hasCoord ? { coordPath } : {}),
+			busyTimeoutMs,
+		});
 		const version = schemaVersion(db);
 		if (version === 0) {
 			if (request.action === "list" || request.action === "identities") return [];
@@ -1912,7 +1913,7 @@ export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: 
 		}
 		return { ...receipt, ...deletionFields };
 	} catch (error) { throw readFailure(error); }
-	finally { db.close(); }
+	finally { db?.close(); }
 }
 
 /** Read-only discovery for dispatcher tool activation; proposal admission still revalidates all evidence. */
@@ -1924,7 +1925,7 @@ export function canProposeConstraintPassive(
 	let db: DatabaseSync | undefined;
 	try {
 		if (!databaseExists(ctx.path)) return false;
-		db = openPassiveReadTransaction(ctx.path);
+		db = openPassiveReadTransaction(ctx.path, { busyTimeoutMs: 0 });
 		if (selectDeletion(db, factoryId, schemaVersion(db))) return false;
 		const rows = db.prepare("SELECT * FROM factory_attempts WHERE factory_id = ? AND task_id = ? AND release_authorized = 1").all(factoryId, runId) as unknown as StoredAttempt[];
 		if (rows.length !== 1) return false;
