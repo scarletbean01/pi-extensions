@@ -1,0 +1,452 @@
+import assert from "node:assert/strict";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import test from "node:test";
+import { createCommandDriver } from "./command-runner.ts";
+import { buildMarkdownReport, formatPlan } from "./reporting.ts";
+import { parseManifest, parseWorkerConfig, resultPath } from "./session-store.ts";
+import { model, runFixture, serviceFixture, workerFromConfig } from "./test-support/chain-fixture.ts";
+import {
+	captureWriteScopeBefore, DEFAULT_WRITE_SCOPE_MODE, evaluateWriteScopePaths, matchesWriteScopePattern,
+	normalizeWriteScopePaths, prepareWriteScopeCompletion, resolveWriteScopeMode, validateWriteScopeConfig,
+	writeScopeBeforePath, writeScopeModeOf, writeScopePath,
+} from "./write-scope.ts";
+
+function writeProjectFile(root: string, relPath: string, content: string): void {
+	const full = join(root, relPath);
+	mkdirSync(join(full, ".."), { recursive: true });
+	writeFileSync(full, content);
+}
+
+function cfgPath(run: { session_dir: string }, instanceId: string): string {
+	return join(run.session_dir, `${instanceId}.config.json`);
+}
+
+test("mode resolution follows explicit -> project -> global -> built-in and validates writeScope config", async t => {
+	const f = serviceFixture(t, ["worker"], { independentStateRoots: true });
+	const globalCfgPath = join(f.home, ".pi", "agent", "bootstrap.json");
+	const projectCfgPath = join(f.cwd, ".pi", "bootstrap.json");
+	mkdirSync(join(globalCfgPath, ".."), { recursive: true });
+	mkdirSync(join(projectCfgPath, ".."), { recursive: true });
+
+	// Built-in default is warning_only and omitted from manifest/WorkerConfig/plan when built-in.
+	const builtInPlan = f.service.plan({
+		topology: "team", task: "built-in mode", project_cwd: f.cwd,
+		agents: [{ node_id: "worker", persona: "worker", sub_task: "check" }],
+	}, model);
+	assert.equal(builtInPlan.write_scope_mode, undefined);
+	assert.doesNotMatch(formatPlan(builtInPlan), /write_scope:/);
+
+	// Global config overrides built-in.
+	writeFileSync(globalCfgPath, JSON.stringify({ writeScope: { mode: "blocking" } }));
+	const globalPlan = f.service.plan({
+		topology: "team", task: "global mode", project_cwd: f.cwd,
+		agents: [{ node_id: "worker", persona: "worker", sub_task: "check" }],
+	}, model);
+	assert.equal(globalPlan.write_scope_mode, "blocking");
+	assert.equal(globalPlan.write_scope_mode_source, "global");
+	assert.match(formatPlan(globalPlan), /write_scope: blocking \(global\)/);
+
+	// Project config overrides global.
+	writeFileSync(projectCfgPath, JSON.stringify({ writeScope: { mode: "warning_only" } }));
+	const projectPlan = f.service.plan({
+		topology: "team", task: "project mode", project_cwd: f.cwd,
+		agents: [{ node_id: "worker", persona: "worker", sub_task: "check" }],
+	}, model);
+	assert.equal(projectPlan.write_scope_mode, "warning_only");
+	assert.equal(projectPlan.write_scope_mode_source, "project");
+
+	// Explicit overrides project and global, and binds onto the Direct run manifest/WorkerConfig.
+	const run = await f.service.generate({
+		topology: "team", task: "explicit bound mode", project_cwd: f.cwd, cleanup: "manual",
+		write_scope_mode: "blocking",
+		agents: [{ node_id: "worker", persona: "worker", sub_task: "check" }],
+	}, model);
+	assert.equal(run.status, "applied", run.error);
+	assert.equal(run.write_scope_mode, "blocking");
+	assert.equal(writeScopeModeOf(f.configs[0]), "blocking");
+
+	// Mutating .pi/bootstrap.json after launch must NOT change the Direct run's bound mode.
+	writeFileSync(projectCfgPath, JSON.stringify({ writeScope: { mode: "warning_only" } }));
+	writeFileSync(globalCfgPath, JSON.stringify({ writeScope: { mode: "warning_only" } }));
+	const persistedManifest = parseManifest(JSON.parse(readFileSync(join(run.session_dir, "manifest.json"), "utf8")), run.task_id);
+	const persistedConfig = parseWorkerConfig(JSON.parse(readFileSync(cfgPath(run, run.pane_manifest[0].instance_id), "utf8")));
+	assert.equal(writeScopeModeOf(persistedManifest), "blocking");
+	assert.equal(writeScopeModeOf(persistedConfig), "blocking");
+
+	// Invalid config fails closed.
+	assert.throws(() => validateWriteScopeConfig(projectCfgPath, { mode: "strict" }), /writeScope\.mode/);
+	assert.throws(() => validateWriteScopeConfig(projectCfgPath, { extra: true }), /unknown writeScope key/);
+	assert.deepEqual(resolveWriteScopeMode({}), { mode: DEFAULT_WRITE_SCOPE_MODE, source: "built-in" });
+});
+
+test("Direct run binds warning_only at launch and does not reread project/global config on revision or recovery", async t => {
+	const f = serviceFixture(t, ["worker", "reviewer"], { independentStateRoots: true });
+	const projectCfgPath = join(f.cwd, ".pi", "bootstrap.json");
+	mkdirSync(join(projectCfgPath, ".."), { recursive: true });
+	writeFileSync(projectCfgPath, JSON.stringify({ writeScope: { mode: "warning_only" } }));
+
+	const run = await f.service.generate({
+		topology: "chain", task: "bound mode chain", project_cwd: f.cwd, cleanup: "manual",
+		agents: [
+			{ node_id: "worker", persona: "worker", sub_task: "edit", step: 1, write_paths: ["src/**"] },
+			{ node_id: "reviewer", persona: "reviewer", sub_task: "review", step: 2, decision: { on_reject: "worker", approve: "approve", reject: "reject", max_revisions: 1 } },
+		],
+	}, model);
+	assert.equal(run.status, "applied", run.error);
+	assert.equal(writeScopeModeOf(run), "warning_only");
+
+	// Flip project config to blocking after launch.
+	writeFileSync(projectCfgPath, JSON.stringify({ writeScope: { mode: "blocking" } }));
+
+	// Status, recovery, and subsequent attempt still observe the bound warning_only mode.
+	const status = await f.service.status(run.task_id, { cwd: f.cwd });
+	assert.equal(writeScopeModeOf(status.manifest), "warning_only");
+	const recovered = await f.service.recover(run.task_id, { action: "inspect", cwd: f.cwd });
+	assert.equal(recovered.task_id, run.task_id);
+	assert.equal(writeScopeModeOf(parseWorkerConfig(JSON.parse(readFileSync(cfgPath(run, run.pane_manifest[0].instance_id), "utf8")))), "warning_only");
+});
+
+test("Agent node: legitimate in-scope change is clean; out-of-scope change is flagged warning-only without failing attempt", async t => {
+	const f = serviceFixture(t, ["worker"], { independentStateRoots: true });
+	writeProjectFile(f.cwd, "src/ok.ts", "export const v = 1;\n");
+	writeProjectFile(f.cwd, "other/untouched.ts", "export const x = 1;\n");
+
+	const run = await f.service.generate({
+		topology: "team", task: "agent write scope", project_cwd: f.cwd, cleanup: "manual",
+		agents: [
+			{ node_id: "in_scope", persona: "worker", sub_task: "modify src/ok.ts", write_paths: ["src/**"] },
+		],
+	}, model);
+	assert.equal(run.status, "applied", run.error);
+
+	const w = await workerFromConfig(t, cfgPath(run, run.pane_manifest[0].instance_id));
+	await w.start();
+	await w.beforeStart();
+	writeProjectFile(f.cwd, "src/ok.ts", "export const v = 2;\n");
+	await w.complete({ summary: "updated src/ok.ts", detail: "ok", status: "success" });
+
+	const statusClean = await f.service.status(run.task_id, { cwd: f.cwd });
+	assert.equal(statusClean.outcome.state, "succeeded");
+	assert.equal(statusClean.agents[0].write_scope?.status, "clean");
+	assert.deepEqual(statusClean.agents[0].write_scope?.changed_paths, ["src/ok.ts"]);
+	assert.deepEqual(statusClean.agents[0].write_scope?.violations, []);
+	assert.equal(statusClean.agents[0].write_scope?.attributable, true);
+
+	// Second run: agent writes outside write_paths; warning-only still succeeds and surfaces violation in status & report.
+	const run2 = await f.service.generate({
+		topology: "team", task: "agent out of scope", project_cwd: f.cwd, cleanup: "manual",
+		agents: [
+			{ node_id: "out_scope", persona: "worker", sub_task: "modify other/untouched.ts", write_paths: ["src/**"] },
+		],
+	}, model);
+	assert.equal(run2.status, "applied", run2.error);
+	const w2 = await workerFromConfig(t, cfgPath(run2, run2.pane_manifest[0].instance_id));
+	await w2.start();
+	await w2.beforeStart();
+	writeProjectFile(f.cwd, "other/untouched.ts", "export const x = 2;\n");
+	await w2.complete({ summary: "updated outside", detail: "oops", status: "success" });
+
+	const statusViol = await f.service.status(run2.task_id, { cwd: f.cwd });
+	assert.equal(statusViol.outcome.state, "succeeded");
+	assert.equal(statusViol.agents[0].execution, "succeeded");
+	assert.equal(statusViol.agents[0].write_scope?.status, "violation");
+	assert.deepEqual(statusViol.agents[0].write_scope?.violations, ["other/untouched.ts"]);
+	const report = await f.service.report(run2.task_id, undefined, true, buildMarkdownReport, f.cwd);
+	assert.equal(report.results[0].write_scope?.status, "violation");
+	assert.match(readFileSync(report.report_md!, "utf8"), /Write scope: violation \(1 out-of-scope: other\/untouched\.ts/);
+});
+
+test("Command node: omitted and empty write_paths permit no change; in-scope change is clean", async t => {
+	const f = serviceFixture(t, [], { independentStateRoots: true });
+	writeProjectFile(f.cwd, "allowed/out.txt", "before\n");
+
+	const run = await f.service.generate({
+		topology: "team", task: "command write scope", project_cwd: f.cwd, cleanup: "manual",
+		agents: [
+			{
+				kind: "command", node_id: "cmd_omitted",
+				command: process.execPath,
+				args: ["-e", "require('node:fs').writeFileSync('rogue.txt', 'hi')"],
+			},
+			{
+				kind: "command", node_id: "cmd_empty",
+				command: process.execPath,
+				args: ["-e", "require('node:fs').writeFileSync('empty-rogue.txt', 'hi')"],
+				write_paths: [],
+			},
+			{
+				kind: "command", node_id: "cmd_allowed",
+				command: process.execPath,
+				args: ["-e", "require('node:fs').writeFileSync('allowed/out.txt', 'after')"],
+				write_paths: ["allowed/out.txt"],
+			},
+		],
+	});
+	assert.equal(run.status, "applied", run.error);
+
+	// Run sequentially so they don't overlap in the shared checkout.
+	for (const entry of run.pane_manifest) {
+		const drv = createCommandDriver(cfgPath(run, entry.instance_id), { pollMs: 10 });
+		t.after(async () => { await drv.shutdown("reload"); });
+		await drv.start();
+		await drv.beforeStart();
+		await drv.waitUntilSettled();
+	}
+
+	const status = await f.service.status(run.task_id, { cwd: f.cwd });
+	assert.equal(status.outcome.state, "succeeded");
+	const byId = new Map(status.agents.map(a => [a.node_id, a]));
+	assert.equal(byId.get("cmd_omitted")?.write_scope?.status, "violation");
+	assert.deepEqual(byId.get("cmd_omitted")?.write_scope?.violations, ["rogue.txt"]);
+	assert.equal(byId.get("cmd_empty")?.write_scope?.status, "violation");
+	assert.deepEqual(byId.get("cmd_empty")?.write_scope?.violations, ["empty-rogue.txt"]);
+	assert.equal(byId.get("cmd_allowed")?.write_scope?.status, "clean");
+	assert.deepEqual(byId.get("cmd_allowed")?.write_scope?.violations, []);
+});
+
+test("omitted write_paths on Agent, read_paths, and required_artifact_paths outside write_paths never grant writes", async t => {
+	const f = serviceFixture(t, ["worker"], { independentStateRoots: true });
+	writeProjectFile(f.cwd, "docs/spec.md", "spec\n");
+	writeProjectFile(f.cwd, "src/ok.ts", "ok\n");
+
+	const run = await f.service.generate({
+		topology: "team", task: "non-granting fields", project_cwd: f.cwd, cleanup: "manual",
+		agents: [
+			{
+				node_id: "omitted_agent", persona: "worker", sub_task: "write without write_paths",
+				read_paths: ["docs/**"],
+			},
+			{
+				node_id: "artifact_outside", persona: "worker", sub_task: "write required artifact outside write_paths",
+				read_paths: ["docs/**"],
+				write_paths: ["src/**"],
+				output_contract: { required_artifact_paths: ["artifacts/out.json"] },
+			},
+		],
+	}, model);
+	assert.equal(run.status, "applied", run.error);
+
+	const w1 = await workerFromConfig(t, cfgPath(run, run.pane_manifest[0].instance_id));
+	await w1.start();
+	await w1.beforeStart();
+	writeProjectFile(f.cwd, "docs/spec.md", "mutated read_path\n");
+	await w1.complete({ summary: "wrote read_path", detail: "done", status: "success" });
+
+	const w2 = await workerFromConfig(t, cfgPath(run, run.pane_manifest[1].instance_id));
+	await w2.start();
+	await w2.beforeStart();
+	writeProjectFile(f.cwd, "artifacts/out.json", "{\"ok\":true}\n");
+	await w2.complete({
+		summary: "wrote required artifact", detail: "done", status: "success",
+		artifacts: [{ path: "artifacts/out.json", description: "artifact" }],
+	});
+
+	const status = await f.service.status(run.task_id, { cwd: f.cwd });
+	assert.equal(status.outcome.state, "succeeded");
+	const byId = new Map(status.agents.map(a => [a.node_id, a]));
+	assert.equal(byId.get("omitted_agent")?.write_scope?.status, "violation");
+	assert.deepEqual(byId.get("omitted_agent")?.write_scope?.violations, ["docs/spec.md"]);
+	assert.equal(byId.get("artifact_outside")?.write_scope?.status, "violation");
+	assert.deepEqual(byId.get("artifact_outside")?.write_scope?.violations, ["artifacts/out.json"]);
+});
+
+test("rename across scope boundary reports source and destination; create-then-delete and edit-then-revert are clean", async t => {
+	const f = serviceFixture(t, ["worker"], { independentStateRoots: true });
+	writeProjectFile(f.cwd, "src/move-out.ts", "export const a = 1;\n");
+	writeProjectFile(f.cwd, "outside/move-in.ts", "export const b = 2;\n");
+	writeProjectFile(f.cwd, "outside/reverted.ts", "original\n");
+
+	const run = await f.service.generate({
+		topology: "team", task: "rename and net-zero edits", project_cwd: f.cwd, cleanup: "manual",
+		agents: [
+			{ node_id: "in_to_out", persona: "worker", sub_task: "rename out", write_paths: ["src/**"] },
+			{ node_id: "out_to_in", persona: "worker", sub_task: "rename in", write_paths: ["src/**"] },
+			{ node_id: "net_zero", persona: "worker", sub_task: "create/delete and edit/revert", write_paths: ["src/**"] },
+		],
+	}, model);
+	assert.equal(run.status, "applied", run.error);
+
+	const w1 = await workerFromConfig(t, cfgPath(run, run.pane_manifest[0].instance_id));
+	await w1.start();
+	await w1.beforeStart();
+	mkdirSync(join(f.cwd, "outside"), { recursive: true });
+	renameSync(join(f.cwd, "src/move-out.ts"), join(f.cwd, "outside/moved-out.ts"));
+	await w1.complete({ summary: "renamed out", detail: "done", status: "success" });
+
+	const w2 = await workerFromConfig(t, cfgPath(run, run.pane_manifest[1].instance_id));
+	await w2.start();
+	await w2.beforeStart();
+	renameSync(join(f.cwd, "outside/move-in.ts"), join(f.cwd, "src/moved-in.ts"));
+	await w2.complete({ summary: "renamed in", detail: "done", status: "success" });
+
+	const w3 = await workerFromConfig(t, cfgPath(run, run.pane_manifest[2].instance_id));
+	await w3.start();
+	await w3.beforeStart();
+	writeProjectFile(f.cwd, "outside/temp.txt", "ephemeral\n");
+	rmSync(join(f.cwd, "outside/temp.txt"));
+	writeProjectFile(f.cwd, "outside/reverted.ts", "changed\n");
+	writeProjectFile(f.cwd, "outside/reverted.ts", "original\n");
+	await w3.complete({ summary: "net zero", detail: "done", status: "success" });
+
+	const status = await f.service.status(run.task_id, { cwd: f.cwd });
+	const byId = new Map(status.agents.map(a => [a.node_id, a]));
+	assert.equal(byId.get("in_to_out")?.write_scope?.status, "violation");
+	assert.deepEqual(byId.get("in_to_out")?.write_scope?.violations, ["outside/moved-out.ts"]);
+	assert.equal(byId.get("out_to_in")?.write_scope?.status, "violation");
+	assert.deepEqual(byId.get("out_to_in")?.write_scope?.violations, ["outside/move-in.ts"]);
+	assert.equal(byId.get("net_zero")?.write_scope?.status, "clean");
+	assert.deepEqual(byId.get("net_zero")?.write_scope?.changed_paths, []);
+});
+
+test("symlink path permission never authorizes its target (pre-existing or runtime-created)", async t => {
+	const f = serviceFixture(t, ["worker"], { independentStateRoots: true });
+	writeProjectFile(f.cwd, "real/secret.ts", "secret = 1\n");
+	symlinkSync(join(f.cwd, "real"), join(f.cwd, "alias"));
+
+	const normalizedLexical = normalizeWriteScopePaths(f.cwd, ["alias/**"]);
+	assert.deepEqual(normalizedLexical, ["alias/**"]);
+	assert.equal(matchesWriteScopePattern("real/secret.ts", "alias/**"), false);
+	assert.deepEqual(evaluateWriteScopePaths(["real/secret.ts"], normalizedLexical), ["real/secret.ts"]);
+
+	const run = await f.service.generate({
+		topology: "team", task: "symlink target protection", project_cwd: f.cwd, cleanup: "manual",
+		agents: [
+			{ node_id: "sym_writer", persona: "worker", sub_task: "write through symlink target", write_paths: ["alias/**"] },
+		],
+	}, model);
+	assert.equal(run.status, "applied", run.error);
+	assert.deepEqual(f.configs[0].write_scope_paths, ["alias/**"]);
+
+	const w = await workerFromConfig(t, cfgPath(run, run.pane_manifest[0].instance_id));
+	await w.start();
+	await w.beforeStart();
+	writeProjectFile(f.cwd, "real/secret.ts", "secret = 2\n");
+	await w.complete({ summary: "modified target", detail: "done", status: "success" });
+
+	const status = await f.service.status(run.task_id, { cwd: f.cwd });
+	assert.equal(status.outcome.state, "succeeded");
+	assert.equal(status.agents[0].write_scope?.status, "violation");
+	assert.deepEqual(status.agents[0].write_scope?.violations, ["real/secret.ts"]);
+});
+
+test("incomplete evidence and concurrent overlapping attempts report unknown scope without failing warning-only runs", async t => {
+	const f = serviceFixture(t, ["worker"], { independentStateRoots: true });
+	writeProjectFile(f.cwd, "src/a.ts", "a\n");
+	writeProjectFile(f.cwd, "src/b.ts", "b\n");
+
+	// 1. Incomplete snapshot due to snapshotOptions budget exhaustion on Command node.
+	const runIncomplete = await f.service.generate({
+		topology: "team", task: "incomplete snapshot", project_cwd: f.cwd, cleanup: "manual",
+		agents: [{
+			kind: "command", node_id: "budgeted",
+			command: process.execPath,
+			args: ["-e", "require('node:fs').writeFileSync('other.txt', 'mutated')"],
+			write_paths: ["src/**"],
+		}],
+	}, model);
+	assert.equal(runIncomplete.status, "applied", runIncomplete.error);
+	const drvBudget = createCommandDriver(cfgPath(runIncomplete, runIncomplete.pane_manifest[0].instance_id), { pollMs: 10, snapshotOptions: { maxFiles: 1 } });
+	t.after(async () => { await drvBudget.shutdown("reload"); });
+	await drvBudget.start();
+	await drvBudget.beforeStart();
+	await drvBudget.waitUntilSettled();
+
+	const statusIncomplete = await f.service.status(runIncomplete.task_id, { cwd: f.cwd });
+	assert.equal(statusIncomplete.outcome.state, "succeeded");
+	assert.equal(statusIncomplete.agents[0].write_scope?.status, "unknown");
+	assert.equal(statusIncomplete.agents[0].write_scope?.attributable, false);
+	assert.match(statusIncomplete.agents[0].write_scope?.reason ?? "", /incomplete/);
+
+	// 2. Concurrent overlapping warning-only attempts in shared checkout report unknown without failing.
+	const runConcurrent = await f.service.generate({
+		topology: "team", task: "concurrent overlap", project_cwd: f.cwd, cleanup: "manual",
+		agents: [
+			{ node_id: "writer_a", persona: "worker", sub_task: "write a", write_paths: ["src/a.ts"] },
+			{ node_id: "writer_b", persona: "worker", sub_task: "write b", write_paths: ["src/b.ts"] },
+		],
+	}, model);
+	assert.equal(runConcurrent.status, "applied", runConcurrent.error);
+	const wa = await workerFromConfig(t, cfgPath(runConcurrent, runConcurrent.pane_manifest[0].instance_id));
+	const wb = await workerFromConfig(t, cfgPath(runConcurrent, runConcurrent.pane_manifest[1].instance_id));
+	await wa.start();
+	await wb.start();
+	await wa.beforeStart();
+	await wb.beforeStart();
+	writeProjectFile(f.cwd, "outside-shared.txt", "whose?\n");
+	await wa.complete({ summary: "a done", detail: "done", status: "success" });
+	await wb.complete({ summary: "b done", detail: "done", status: "success" });
+
+	const statusConcurrent = await f.service.status(runConcurrent.task_id, { cwd: f.cwd });
+	assert.equal(statusConcurrent.outcome.state, "succeeded");
+	for (const agent of statusConcurrent.agents) {
+		assert.equal(agent.write_scope?.status, "unknown");
+		assert.equal(agent.write_scope?.attributable, false);
+		assert.ok((agent.write_scope?.concurrent_writers?.length ?? 0) >= 1);
+	}
+
+	// 3. Direct unit check: missing before record or corrupt after record yields unknown.
+	const missingSession = join(f.cwd, ".tmp-missing-before");
+	mkdirSync(missingSession, { recursive: true });
+	const preparedMissing = prepareWriteScopeCompletion({
+		sessionDir: missingSession, projectCwd: f.cwd, key: "a1-node", instanceId: "a1-node", attemptId: "a1-node.1",
+		mode: "warning_only", allowedPaths: ["src/**"],
+	});
+	assert.equal(preparedMissing.record.assessment.status, "unknown");
+	assert.equal(preparedMissing.record.assessment.attributable, false);
+
+	// Corrupt .write-scope.json surfaces in worker_errors and marks status unknown without crashing status().
+	const key = runIncomplete.pane_manifest[0].instance_id;
+	const beforePath = writeScopeBeforePath(runIncomplete.session_dir, key);
+	const afterPath = writeScopePath(runIncomplete.session_dir, key);
+	assert.ok(existsSync(beforePath));
+	writeFileSync(afterPath, "{corrupt json");
+	const statusCorrupt = await f.service.status(runIncomplete.task_id, { cwd: f.cwd });
+	assert.equal(statusCorrupt.agents[0].write_scope?.status, "unknown");
+	assert.ok(statusCorrupt.worker_errors.some(err => err.includes("write-scope")));
+
+	// 4. captureWriteScopeBefore is idempotent for the same attempt key.
+	const bDir = join(f.cwd, ".tmp-before-idem");
+	mkdirSync(bDir, { recursive: true });
+	assert.equal(captureWriteScopeBefore({ sessionDir: bDir, projectCwd: f.cwd, key: "k1", instanceId: "a1-n", attemptId: "a1-n.1" }).captured, true);
+	assert.equal(captureWriteScopeBefore({ sessionDir: bDir, projectCwd: f.cwd, key: "k1", instanceId: "a1-n", attemptId: "a1-n.1" }).alreadyExists, true);
+	assert.ok(existsSync(resultPath(runIncomplete.session_dir, key)));
+});
+
+test("review loop captures independent per-attempt before/after snapshots across revisions", async t => {
+	const f = await runFixture(t, {
+		topology: "chain", task: "per-attempt snapshots", cleanup: "manual",
+		agents: [
+			{ node_id: "worker", persona: "worker", sub_task: "edit", step: 1, write_paths: ["src/**"] },
+			{ node_id: "reviewer", persona: "reviewer", sub_task: "review", step: 2, decision: { on_reject: "worker", approve: "approve", reject: "reject", max_revisions: 1 } },
+		],
+	});
+	writeProjectFile(f.cwd, "src/file.ts", "v0\n");
+	writeProjectFile(f.cwd, "outside.txt", "v0\n");
+
+	const worker = f.nodes.get("worker")!;
+	const reviewer = f.nodes.get("reviewer")!;
+
+	// Attempt 1: worker modifies outside.txt (violation).
+	writeProjectFile(f.cwd, "outside.txt", "v1\n");
+	await worker.complete({ summary: "attempt 1", detail: "wrote outside.txt", status: "success" });
+
+	await reviewer.deliverNotification(worker);
+	await reviewer.complete({ summary: "reject 1", detail: "fix scope", status: "success", outputs: { verdict: "reject" } });
+
+	// Attempt 2: worker modifies only src/file.ts (clean for attempt 2, not contaminated by attempt 1's outside.txt).
+	await worker.deliverNotification(reviewer);
+	writeProjectFile(f.cwd, "src/file.ts", "v2\n");
+	await worker.complete({ summary: "attempt 2", detail: "wrote src/file.ts", status: "success" });
+
+	await reviewer.deliverNotification(worker);
+	await reviewer.complete({ summary: "approve 2", detail: "ok", status: "success", outputs: { verdict: "approve" } });
+
+	const report = await f.report();
+	const workerReport = report.results.find(r => r.node_id === "worker")!;
+	assert.equal(workerReport.review_history?.attempts.length, 2);
+	assert.equal(workerReport.review_history?.attempts[0].write_scope?.status, "violation");
+	assert.deepEqual(workerReport.review_history?.attempts[0].write_scope?.violations, ["outside.txt"]);
+	assert.equal(workerReport.review_history?.attempts[1].write_scope?.status, "clean");
+	assert.deepEqual(workerReport.review_history?.attempts[1].write_scope?.changed_paths, ["src/file.ts"]);
+});

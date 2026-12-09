@@ -18,6 +18,8 @@ import {
 } from "./contracts.ts";
 import { requiredChecksOf } from "./evidence.ts";
 import { evaluateDecisionApprovalRiskLane, captureLaneSnapshot, laneBeforePath, prepareLaneSnapshot, writePreparedLaneSnapshot } from "./lanes.ts";
+import type { SnapshotOptions } from "./snapshot.ts";
+import { captureWriteScopeBefore, persistPreparedWriteScope, prepareWriteScopeCompletion, recordWriteScopeOnAttemptEnd, writeScopeModeOf, type PreparedWriteScopeCompletion } from "./write-scope.ts";
 import { createHost, type HostExecutor } from "./host.ts";
 import {
 	claimHandoff, claimJoinHandoff, evaluateHandoff, evaluateJoinHandoff, findPendingReleaseOffer, handoffClaimPath, handoffNotification,
@@ -83,6 +85,8 @@ export interface CommandDriverOptions {
 	scheduleIdlePoll?: (kind: "cancel" | "predecessor", tick: () => void, intervalMs: number) => ReturnType<typeof setInterval>;
 	/** Test-only barrier awaited inside the pre-release loop before checking `release.json`. */
 	holdRelease?: Promise<void>;
+	/** Test-only snapshot options for write-scope observation. */
+	snapshotOptions?: SnapshotOptions;
 }
 
 const ALLOWED_COMMAND_ENV_VARS = new Set([
@@ -809,6 +813,20 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 		const args = validateCommandArgs(config.args, `args for ${config.node_id}`);
 		const wd = resolveCommandWorkingDirectory(config.project_cwd, config.working_directory ?? config.project_cwd, `working_directory for ${config.node_id}`);
 
+		let preparedWriteScope: PreparedWriteScopeCompletion | undefined;
+		try {
+			preparedWriteScope = prepareWriteScopeCompletion({
+				sessionDir: config.session_dir,
+				projectCwd: config.project_cwd,
+				key: activeKey(config),
+				instanceId: config.instance_id,
+				attemptId: config.attempt_id ?? config.instance_id,
+				mode: writeScopeModeOf(config),
+				allowedPaths: config.write_scope_paths ?? config.write_paths ?? [],
+				snapshotOptions: options.snapshotOptions,
+			});
+		} catch { /* warning-only observation best-effort */ }
+
 		const key = activeKey(config);
 		const pgFile = commandProcessGroupPath(config.session_dir, key);
 		if (pathEntryExists(pgFile)) {
@@ -862,6 +880,15 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 				// Fail closed on missing baseline snapshot when the decision node evaluates risk lanes.
 			}
 		}
+
+		captureWriteScopeBefore({
+			sessionDir: config.session_dir,
+			projectCwd: config.project_cwd,
+			key: activeKey(config),
+			instanceId: config.instance_id,
+			attemptId: config.attempt_id ?? config.instance_id,
+			snapshotOptions: options.snapshotOptions,
+		});
 
 		const startedIso = new Date().toISOString();
 		const startMs = Date.now();
@@ -1194,6 +1221,18 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 				durable: durableReview,
 			});
 			if (gate.outcome === "blocked") {
+				try {
+					recordWriteScopeOnAttemptEnd({
+						sessionDir: config.session_dir,
+						projectCwd: config.project_cwd,
+						key: activeKey(config),
+						instanceId: config.instance_id,
+						attemptId: config.attempt_id ?? config.instance_id,
+						mode: writeScopeModeOf(config),
+						allowedPaths: config.write_scope_paths ?? config.write_paths ?? [],
+						snapshotOptions: options.snapshotOptions,
+					});
+				} catch { /* warning-only observation best-effort */ }
 				endWithoutExecuting("blocked", gate.blocked.reason, gate.blocked.causes, gate.blocked.reason, evidence, config, { suppressCapacityEscalation: true });
 				return;
 			}
@@ -1227,6 +1266,20 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 			}
 		}
 
+		let preparedWriteScope: PreparedWriteScopeCompletion | undefined;
+		try {
+			preparedWriteScope = prepareWriteScopeCompletion({
+				sessionDir: config.session_dir,
+				projectCwd: config.project_cwd,
+				key: activeKey(config),
+				instanceId: config.instance_id,
+				attemptId: config.attempt_id ?? config.instance_id,
+				mode: writeScopeModeOf(config),
+				allowedPaths: config.write_scope_paths ?? config.write_paths ?? [],
+				snapshotOptions: options.snapshotOptions,
+			});
+		} catch { /* warning-only observation best-effort */ }
+
 		const key = activeKey(config);
 		const path = resultPath(config.session_dir, key);
 		try {
@@ -1256,6 +1309,11 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 				result.detail = `${msg}\n${result.detail}`;
 				if (loop) stripDecisionVerdict(result, loop.field);
 			}
+		}
+		if (preparedWriteScope) {
+			try {
+				persistPreparedWriteScope(preparedWriteScope);
+			} catch { /* warning-only observation best-effort */ }
 		}
 
 		const completion = completionRecord(config, result, "pending", new Date().toISOString());

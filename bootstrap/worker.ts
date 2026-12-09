@@ -20,6 +20,8 @@ import {
 import { decideAdmission, effectiveDependencyPolicy, executionFromResult, type AdmissionDecision, type CauseRef, type DispositionState, type ExecutionState, type NodeExecution } from "./outcomes.ts";
 import { awaitDirection, createRequest, directionProcess, findOpenRequest, inTransaction, openRequestDatabase, readDecisionDirection, recordDirectionDelivery, setReceiverWaiting, terminateNodeRequests, type DirectionReceiver } from "./factory-requests.ts";
 import { captureLaneSnapshot, evaluateDecisionApprovalRiskLane, laneBeforePath, prepareLaneSnapshot, writePreparedLaneSnapshot } from "./lanes.ts";
+import type { SnapshotFileCacheEntry, SnapshotOptions } from "./snapshot.ts";
+import { captureWriteScopeBefore, persistPreparedWriteScope, prepareWriteScopeCompletion, recordWriteScopeOnAttemptEnd, writeScopeModeOf, type PreparedWriteScopeCompletion } from "./write-scope.ts";
 import { requiredChecksOf, upstreamRequiredChecks, verifyEvidence } from "./evidence.ts";
 import { inspectFactoryReleaseState, isFactoryTaskId, resolveCheckoutIdentity } from "./factory-evidence.ts";
 import {
@@ -111,6 +113,8 @@ export interface WorkerExtensionOptions {
 	holdRelease?: Promise<void>;
 	/** Test-only steering lock wait override in ms. */
 	steeringLockWaitMs?: number;
+	/** Test-only snapshot options for write-scope observation. */
+	snapshotOptions?: SnapshotOptions;
 }
 
 export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {}) {
@@ -186,6 +190,8 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 	/** Start of the attempt's execution clock, shifted forward by completed human waits. */
 	let startedAt: number | undefined;
 	const pendingChecks = new Map<string, StartedVerificationCheck>();
+	let writeScopeBeforeKey: string | undefined;
+	const writeScopeHashCache = new Map<string, SnapshotFileCacheEntry>();
 	const markActivity = () => {
 		const now = Date.now();
 		if (!config || !released || waitingForHumanSince !== undefined || activityAt === now) return;
@@ -1251,6 +1257,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 			// Pi normally builds a fresh runtime for these, so this state is already empty. If a runtime is
 			// ever reused, drop every trace of the old run so no hook injects its persona or task again.
 			detached = true; stopTimers(); unseenPollSteering.clear(); pendingChecks.clear(); parkedTools = undefined; completionReminderAttempt = undefined;
+			writeScopeBeforeKey = undefined; writeScopeHashCache.clear();
 			if (registeredDirectionConflict) {
 				pi.registerTool(completeToolDefinition(false));
 				registeredDirectionConflict = false;
@@ -2207,6 +2214,18 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 			recordCancelled(cancel.reason ?? "Run or node cancelled", ctx, false, config);
 			return;
 		}
+		const attemptKeyForScope = activeKey(config);
+		if (!completed && writeScopeBeforeKey !== attemptKeyForScope) {
+			writeScopeBeforeKey = attemptKeyForScope;
+			captureWriteScopeBefore({
+				sessionDir: config.session_dir,
+				projectCwd: config.project_cwd,
+				key: attemptKeyForScope,
+				instanceId: config.instance_id,
+				attemptId: config.attempt_id ?? config.instance_id,
+				snapshotOptions: { ...options.snapshotOptions, fileHashCache: writeScopeHashCache },
+			});
+		}
 		const isFeedbackRevision = isLoopRevision && config.instance_id === loop.target;
 		const prevAttemptId = isLoopRevision ? attemptKey(config.review_plan, config.instance_id, activeAttempt - 1) : undefined;
 		const sourceNodeId = config.predecessor ? sourceNode(config, config.predecessor) : undefined;
@@ -2582,6 +2601,18 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 						durable: durableReview,
 					});
 					if (gate.outcome === "blocked") {
+						try {
+							recordWriteScopeOnAttemptEnd({
+								sessionDir: config.session_dir,
+								projectCwd: config.project_cwd,
+								key: activeKey(config),
+								instanceId: config.instance_id,
+								attemptId: config.attempt_id ?? config.instance_id,
+								mode: writeScopeModeOf(config),
+								allowedPaths: config.write_scope_paths ?? config.write_paths ?? [],
+								snapshotOptions: { ...options.snapshotOptions, fileHashCache: writeScopeHashCache },
+							});
+						} catch { /* warning-only observation best-effort */ }
 						endWithoutExecuting("blocked", gate.blocked.reason, gate.blocked.causes, gate.blocked.reason, config, { suppressCapacityEscalation: true });
 						if (predecessorTimer) { clearInterval(predecessorTimer); predecessorTimer = undefined; }
 						if (failFastTimer) { clearInterval(failFastTimer); failFastTimer = undefined; }
@@ -2615,6 +2646,21 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 						const msg = `Failed to capture post-attempt risk-lane snapshot: ${errorMessage(error)}`;
 						return { isError: true, content: [{ type: "text", text: msg }], details: { status: "error" } };
 					}
+				}
+				let preparedWriteScope: PreparedWriteScopeCompletion | undefined;
+				if (!existing) {
+					try {
+						preparedWriteScope = prepareWriteScopeCompletion({
+							sessionDir: config.session_dir,
+							projectCwd: config.project_cwd,
+							key: activeKey(config),
+							instanceId: config.instance_id,
+							attemptId: config.attempt_id ?? config.instance_id,
+							mode: writeScopeModeOf(config),
+							allowedPaths: config.write_scope_paths ?? config.write_paths ?? [],
+							snapshotOptions: { ...options.snapshotOptions, fileHashCache: writeScopeHashCache },
+						});
+					} catch { /* warning-only observation best-effort */ }
 				}
 				if (!existing) {
 					let claim: ReturnType<typeof claimOutcome>;
@@ -2654,6 +2700,11 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 							ctx.shutdown();
 							return { isError: true, content: [{ type: "text", text: msg }], details: { status: "error" } };
 						}
+					}
+					if (preparedWriteScope) {
+						try {
+							persistPreparedWriteScope(preparedWriteScope);
+						} catch { /* warning-only observation best-effort */ }
 					}
 				}
 				const completion = completionRecord(config, result, "pending", existing?.completed_at ?? new Date().toISOString());

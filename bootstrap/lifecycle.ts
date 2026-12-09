@@ -37,6 +37,10 @@ import { chainEdges, inspectRun, retryDelivery, type RecoveryDeps, type Recovery
 import { observeSettlement, type SettlementObservations } from "./factory-settlement.ts";
 import { evaluateNodeVerification, verificationPath, type RepoSnapshot, type SnapshotFileCacheEntry, type SnapshotOptions, type VerificationEvaluation } from "./verification.ts";
 import {
+	applyIntraRunConcurrencyAttribution, DEFAULT_WRITE_SCOPE_MODE, normalizeWriteScopePaths, readWriteScopeBeforeSafe, readWriteScopeRecordSafe, resolveWriteScopeMode, validateWriteScopeConfig, WRITE_SCOPE_MODES, writeScopeModeOf,
+	type WriteScopeAssessment, type WriteScopeMode, type WriteScopeModeSource,
+} from "./write-scope.ts";
+import {
 	COLLABORATION_MODES, computeOwnershipSchedule, evaluateOwnershipDependencies, FAILURE_POLICIES, normalizeOwnershipPaths, ownershipPath, ownershipRecord, parseOwnershipRecord, readFailFast, WORKSPACE_STRATEGY,
 	type CollaborationMode, type FailurePolicy, type OwnershipAdmissionRecord, type OwnershipConflict, type OwnershipStatus, type OwnershipWaitDetail, type ResolvedCollaborationMode, type WorkspaceStrategy,
 } from "./ownership.ts";
@@ -76,6 +80,7 @@ export interface RequestedAgent {
 	ownership?: string[];
 	read_paths?: string[];
 	write_paths?: string[];
+	write_scope_paths?: string[];
 	acceptance_criteria?: string[];
 	constraints?: string[];
 	output_contract?: OutputContract;
@@ -110,6 +115,7 @@ export interface PlannedNode {
 	ownership?: string[];
 	read_paths?: string[];
 	write_paths?: string[];
+	write_scope_paths?: string[];
 	acceptance_criteria?: string[];
 	constraints?: string[];
 	output_contract?: OutputContract;
@@ -158,6 +164,7 @@ export interface GenerateRequest {
 	use_learned_constraints?: boolean;
 	collaboration_mode?: string;
 	failure_policy?: string;
+	write_scope_mode?: WriteScopeMode;
 	agents: RequestedAgent[];
 	project_cwd: string;
 	request_id?: string;
@@ -285,6 +292,7 @@ export interface AgentState {
 	ownership_wait_for?: string[];
 	ownership_status?: OwnershipStatus;
 	ownership_waiting_on?: OwnershipWaitDetail[];
+	write_scope?: WriteScopeAssessment;
 	error?: string;
 }
 export interface CancelOptions {
@@ -348,6 +356,8 @@ export interface PlanPreview {
 	workspace_strategy: WorkspaceStrategy;
 	collaboration_mode: ResolvedCollaborationMode;
 	failure_policy: FailurePolicy;
+	write_scope_mode?: WriteScopeMode;
+	write_scope_mode_source?: WriteScopeModeSource;
 	task: string;
 	goal?: string;
 	acceptance_criteria?: string[];
@@ -519,6 +529,10 @@ export function normalizeAgents(topology: "chain" | "team" | "graph", requested:
 		const rawWritePaths = optionalStringList(agent.write_paths, `write_paths for ${nodeId}`);
 		const read_paths = rawReadPaths ? (projectCwd ? normalizeOwnershipPaths(projectCwd, rawReadPaths, `read_paths for ${nodeId}`) : rawReadPaths) : undefined;
 		const write_paths = rawWritePaths ? (projectCwd ? normalizeOwnershipPaths(projectCwd, rawWritePaths, `write_paths for ${nodeId}`) : rawWritePaths) : undefined;
+		const rawWriteScopePaths = rawWritePaths && projectCwd ? normalizeWriteScopePaths(projectCwd, rawWritePaths, `write_paths for ${nodeId}`) : undefined;
+		const write_scope_paths = rawWriteScopePaths && write_paths && JSON.stringify(rawWriteScopePaths) !== JSON.stringify(write_paths)
+			? rawWriteScopePaths
+			: undefined;
 		const acceptance_criteria = optionalStringList(agent.acceptance_criteria, `acceptance_criteria for ${nodeId}`, 32);
 		const constraints = optionalStringList(agent.constraints, `constraints for ${nodeId}`, 32);
 		const output_contract = agent.output_contract !== undefined ? validateOutputContractSyntax(agent.output_contract, nodeId) : undefined;
@@ -561,6 +575,7 @@ export function normalizeAgents(topology: "chain" | "team" | "graph", requested:
 			...(ownership !== undefined ? { ownership } : {}),
 			...(read_paths !== undefined ? { read_paths } : {}),
 			...(write_paths !== undefined ? { write_paths } : {}),
+			...(write_scope_paths !== undefined ? { write_scope_paths } : {}),
 			...(acceptance_criteria !== undefined ? { acceptance_criteria } : {}),
 			...(constraints !== undefined ? { constraints } : {}),
 			...(output_contract !== undefined ? { output_contract } : {}),
@@ -1317,6 +1332,16 @@ export class BootstrapService {
 		if (globalConfig.lanes !== undefined) {
 			throw new Error(`${globalConfigPath}: "lanes" is only supported in project .pi/bootstrap.json`);
 		}
+		if (request.write_scope_mode !== undefined && !(WRITE_SCOPE_MODES as readonly unknown[]).includes(request.write_scope_mode)) {
+			throw new Error(`write_scope_mode must be ${WRITE_SCOPE_MODES.join(" or ")}`);
+		}
+		const globalWriteScope = validateWriteScopeConfig(globalConfigPath, globalConfig.writeScope);
+		const projectWriteScope = validateWriteScopeConfig(projectConfigPath, projectConfig.writeScope);
+		const writeScope = resolveWriteScopeMode({
+			explicit: request.write_scope_mode,
+			project: projectWriteScope,
+			global: globalWriteScope,
+		});
 		const lanes = validateLaneConfig(projectConfigPath, projectConfig.lanes);
 		const learnedConstraints = request.use_learned_constraints === true ? readProjectConstraints(cwd) : undefined;
 		checkConstraintsFit(constraints, learnedConstraints);
@@ -1380,7 +1405,7 @@ export class BootstrapService {
 		const isolation = mapped.some(({ node, isolation }) => node.kind !== "command" && hasNonDefaultIsolation(isolation))
 			? mapped.map(({ node, isolation }) => node.kind === "command" ? null : { inheritExtensions: isolation.inheritExtensions, inheritMcp: isolation.inheritMcp, inheritSkills: isolation.inheritSkills, contextFiles: isolation.contextFiles })
 			: undefined;
-		return { cwd, cleanup, cleanupSettleMs, goal, acceptance_criteria, constraints, form, collaborationMode, failurePolicy, nodes, readyTimeout, taskTimeout, dependencyWaitTimeout, livenessTimeout, cancelGrace, mapped, coms, worker, piBinary, commandNodeBinary, instances, inbound, outbound, attempts, ownershipSchedule, decisionPlan, lanes, learnedConstraints, allowedSkills, thinking, isolation };
+		return { cwd, cleanup, cleanupSettleMs, goal, acceptance_criteria, constraints, form, collaborationMode, failurePolicy, writeScope, nodes, readyTimeout, taskTimeout, dependencyWaitTimeout, livenessTimeout, cancelGrace, mapped, coms, worker, piBinary, commandNodeBinary, instances, inbound, outbound, attempts, ownershipSchedule, decisionPlan, lanes, learnedConstraints, allowedSkills, thinking, isolation };
 	}
 
 	/**
@@ -1389,7 +1414,7 @@ export class BootstrapService {
 	 * all its persona names and sets no thinking levels keeps the exact fingerprint the
 	 * previous release wrote, so old request IDs still find their runs after an upgrade.
 	 */
-	private fingerprint(request: GenerateRequest, cwd: string, nodes: PlannedNode[], readyTimeout: number, thinking: (string | null)[], model?: { provider: string; id: string }, withOutcomes = true, collaborationMode?: ResolvedCollaborationMode, failurePolicy?: FailurePolicy, withTeamPolicies = true, allowedSkills?: Array<string[] | null>, decisionPlan?: DecisionPlan, lanes?: LaneConfig, learnedConstraints?: LearnedConstraintsSnapshot, isolation?: Array<IsolationPolicy | null>, legacyCommandModel = false): string {
+	private fingerprint(request: GenerateRequest, cwd: string, nodes: PlannedNode[], readyTimeout: number, thinking: (string | null)[], model?: { provider: string; id: string }, withOutcomes = true, collaborationMode?: ResolvedCollaborationMode, failurePolicy?: FailurePolicy, withTeamPolicies = true, allowedSkills?: Array<string[] | null>, decisionPlan?: DecisionPlan, lanes?: LaneConfig, learnedConstraints?: LearnedConstraintsSnapshot, isolation?: Array<IsolationPolicy | null>, legacyCommandModel = false, writeScopeMode: WriteScopeMode = DEFAULT_WRITE_SCOPE_MODE): string {
 		if (!legacyCommandModel && nodes.every(node => node.kind === "command")) model = undefined;
 		const hasOwnershipPaths = nodes.some(node => node.read_paths !== undefined || node.write_paths !== undefined);
 		const hasBriefOrContract = request.goal !== undefined || request.acceptance_criteria !== undefined || request.constraints !== undefined
@@ -1472,7 +1497,7 @@ export class BootstrapService {
 					: null),
 			}
 			: {};
-		const resolved = { ...canonical, ...commandNodes, ...(allowedSkills ? { allowed_skills: allowedSkills } : {}), ...cleanupOptions, ...learnedConstraintsCanonical, ...isolationCanonical };
+		const resolved = { ...canonical, ...commandNodes, ...(allowedSkills ? { allowed_skills: allowedSkills } : {}), ...cleanupOptions, ...learnedConstraintsCanonical, ...isolationCanonical, ...(writeScopeMode !== DEFAULT_WRITE_SCOPE_MODE ? { write_scope_mode: writeScopeMode } : {}) };
 		if (request.topology === "graph") {
 			const graphCanonical = {
 				...resolved,
@@ -1561,7 +1586,9 @@ export class BootstrapService {
 			...(lanes ? { lanes } : {}),
 			...(learnedConstraints ? { learned_constraints: { digest: learnedConstraints.digest, used_ids: [...learnedConstraints.used_ids] } } : {}),
 			...(warnings.length ? { warnings } : {}),
-			topology: request.topology, workspace_strategy: WORKSPACE_STRATEGY, collaboration_mode: collaborationMode, failure_policy: failurePolicy, task: request.task,
+			topology: request.topology, workspace_strategy: WORKSPACE_STRATEGY, collaboration_mode: collaborationMode, failure_policy: failurePolicy,
+			...(prepared.writeScope.mode !== DEFAULT_WRITE_SCOPE_MODE || prepared.writeScope.source !== "built-in" ? { write_scope_mode: prepared.writeScope.mode, write_scope_mode_source: prepared.writeScope.source } : {}),
+			task: request.task,
 			...(goal !== undefined ? { goal } : {}),
 			...(acceptance_criteria !== undefined ? { acceptance_criteria } : {}),
 			...(effectiveConstraints !== undefined ? { constraints: effectiveConstraints } : {}),
@@ -1646,6 +1673,7 @@ export class BootstrapService {
 			cleanup_settle_ms: prepared.cleanupSettleMs,
 			max_total_attempts: prepared.decisionPlan?.max_total_attempts ?? null,
 			lanes: prepared.lanes ?? null,
+			write_scope_mode: prepared.writeScope.mode,
 			learned_constraints: prepared.learnedConstraints
 				? { digest: prepared.learnedConstraints.digest, used_ids: prepared.learnedConstraints.used_ids }
 				: null,
@@ -1941,8 +1969,8 @@ export class BootstrapService {
 	}
 
 	private preparedFingerprint(request: GenerateRequest, model: { provider: string; id: string } | undefined,
-		{ cwd, nodes, readyTimeout, thinking, collaborationMode, failurePolicy, allowedSkills, decisionPlan, lanes, learnedConstraints, isolation }: ReturnType<BootstrapService["prepare"]>, legacyCommandModel = false): string {
-		return this.fingerprint(request, cwd, nodes, readyTimeout, thinking, model, true, collaborationMode, failurePolicy, true, allowedSkills, decisionPlan, lanes, learnedConstraints, isolation, legacyCommandModel);
+		{ cwd, nodes, readyTimeout, thinking, collaborationMode, failurePolicy, allowedSkills, decisionPlan, lanes, learnedConstraints, isolation, writeScope }: ReturnType<BootstrapService["prepare"]>, legacyCommandModel = false): string {
+		return this.fingerprint(request, cwd, nodes, readyTimeout, thinking, model, true, collaborationMode, failurePolicy, true, allowedSkills, decisionPlan, lanes, learnedConstraints, isolation, legacyCommandModel, writeScope.mode);
 	}
 
 	/** Validate a retained factory definition against live prerequisites and ceilings without re-resolving aliases, personas, or defaults. */
@@ -2232,6 +2260,7 @@ export class BootstrapService {
 			form,
 			collaborationMode,
 			failurePolicy,
+			writeScope: { mode: DEFAULT_WRITE_SCOPE_MODE, source: "built-in" as const },
 			nodes,
 			readyTimeout,
 			taskTimeout,
@@ -2420,7 +2449,7 @@ export class BootstrapService {
 	}): Promise<BootstrapManifest> {
 		const { prepared, fingerprint, samePlan, signal, update } = params;
 		const durable = !!params.durableWrites;
-		const { cwd, cleanup, cleanupSettleMs, goal, acceptance_criteria, constraints, form, collaborationMode, failurePolicy, nodes, readyTimeout, taskTimeout, dependencyWaitTimeout, livenessTimeout, cancelGrace, mapped, coms, worker, piBinary, commandNodeBinary, instances, inbound, outbound, attempts, ownershipSchedule, decisionPlan, lanes, learnedConstraints } = prepared;
+		const { cwd, cleanup, cleanupSettleMs, goal, acceptance_criteria, constraints, form, collaborationMode, failurePolicy, writeScope, nodes, readyTimeout, taskTimeout, dependencyWaitTimeout, livenessTimeout, cancelGrace, mapped, coms, worker, piBinary, commandNodeBinary, instances, inbound, outbound, attempts, ownershipSchedule, decisionPlan, lanes, learnedConstraints } = prepared;
 		const effectiveConstraints = mergeBriefConstraints(constraints, learnedConstraints);
 		const learnedSummary: LearnedConstraintsSummary | undefined = learnedConstraints
 			? { digest: learnedConstraints.digest, used_ids: [...learnedConstraints.used_ids] }
@@ -2481,6 +2510,7 @@ export class BootstrapService {
 				project_cwd: cwd, session_dir: sessionDir, workspace_id: workspaceId, coms_project: `boot-${taskId}`,
 				dispatcher_coms_name: dispatcher?.name, dispatcher_session_id: dispatcher?.session_id,
 				status: "launching", phase: "planned", token: randomUUID(), created_at: new Date().toISOString(), updated_at: new Date().toISOString(),
+				...(writeScope.mode !== DEFAULT_WRITE_SCOPE_MODE || writeScope.source !== "built-in" ? { write_scope_mode: writeScope.mode } : {}),
 				...(taskTimeout !== undefined ? { task_timeout_ms: taskTimeout } : {}),
 				...(dependencyWaitTimeout !== undefined ? { dependency_wait_timeout_ms: dependencyWaitTimeout } : {}),
 				...(livenessTimeout !== undefined ? { liveness_timeout_ms: livenessTimeout } : {}),
@@ -2501,6 +2531,7 @@ export class BootstrapService {
 						...(requiredChecksOf(node).length ? { required_checks: requiredChecksOf(node) } : {}),
 						...(node.read_paths !== undefined ? { read_paths: node.read_paths } : {}),
 						...(node.write_paths !== undefined ? { write_paths: node.write_paths } : {}),
+						...(node.write_scope_paths !== undefined ? { write_scope_paths: node.write_scope_paths } : {}),
 						...(waits.length ? { ownership_wait_for: waits } : {}),
 						...(effectiveTaskTimeout !== undefined ? { task_timeout_ms: effectiveTaskTimeout } : {}),
 						...(effectiveDepWait !== undefined ? { dependency_wait_timeout_ms: effectiveDepWait } : {}),
@@ -2634,6 +2665,7 @@ export class BootstrapService {
 							...(node.join_policy !== undefined ? { join_policy: node.join_policy } : {}),
 							collaboration_mode: collaborationMode,
 							failure_policy: failurePolicy,
+							...(writeScope.mode !== DEFAULT_WRITE_SCOPE_MODE || writeScope.source !== "built-in" ? { write_scope_mode: writeScope.mode } : {}),
 							// Chains and graphs hand results over durably: the source records an offer, the destination claims it before model work (handoff.ts).
 							...(prepared.topology === "chain" || prepared.topology === "graph" ? { handoff_protocol: HANDOFF_PROTOCOL } : {}),
 							startup_message: `bootstrap-start:${manifest.token}:${entry.instance_id}`, ready_timeout_ms: readyTimeout + nodes.length * 30_000 + 15_000,
@@ -2649,6 +2681,7 @@ export class BootstrapService {
 							...(node.ownership !== undefined ? { ownership: node.ownership } : {}),
 							...(node.read_paths !== undefined ? { read_paths: node.read_paths } : {}),
 							...(node.write_paths !== undefined ? { write_paths: node.write_paths } : {}),
+							...(node.write_scope_paths !== undefined ? { write_scope_paths: node.write_scope_paths } : {}),
 							...(waits.length ? { ownership_wait_for: waits } : {}),
 							...(node.acceptance_criteria !== undefined ? { node_acceptance_criteria: node.acceptance_criteria } : {}),
 							...(node.constraints !== undefined ? { node_constraints: node.constraints } : {}),
@@ -3102,6 +3135,71 @@ export class BootstrapService {
 		});
 	}
 
+	private readAttemptWriteScope(
+		manifest: BootstrapManifest,
+		entry: AgentLaunch,
+		number: number,
+		agentExecution?: ExecutionState,
+	): { assessment?: WriteScopeAssessment; error?: string } {
+		if (manifest.session_dir_removed) return {};
+		const key = attemptKey(manifest.review_plan, entry.instance_id, number);
+		const allowed = entry.write_scope_paths ?? entry.write_paths ?? [];
+		const mode = writeScopeModeOf(manifest);
+		const rec = readWriteScopeRecordSafe(manifest.session_dir, key);
+		if (rec.exists) {
+			if (rec.error) {
+				return {
+					assessment: {
+						version: 1,
+						mode,
+						status: "unknown",
+						allowed_paths: allowed,
+						changed_paths: [],
+						violations: [],
+						attributable: false,
+						reason: rec.error,
+						error: rec.error,
+					},
+					error: `${nodeLabel(entry)}: ${rec.error}`,
+				};
+			}
+			return { assessment: rec.record!.assessment };
+		}
+		const before = readWriteScopeBeforeSafe(manifest.session_dir, key);
+		if (!before.exists) return {};
+		if (before.error) {
+			return {
+				assessment: {
+					version: 1,
+					mode,
+					status: "unknown",
+					allowed_paths: allowed,
+					changed_paths: [],
+					violations: [],
+					attributable: false,
+					reason: before.error,
+					error: before.error,
+				},
+				error: `${nodeLabel(entry)}: ${before.error}`,
+			};
+		}
+		if (agentExecution && agentExecution !== "running" && agentExecution !== "waiting" && agentExecution !== "pending") {
+			return {
+				assessment: {
+					version: 1,
+					mode,
+					status: "unknown",
+					allowed_paths: allowed,
+					changed_paths: [],
+					violations: [],
+					attributable: false,
+					reason: "After-attempt snapshot was not recorded",
+				},
+			};
+		}
+		return {};
+	}
+
 	/** Reports and status read the same attempt-scoped, identity-checked records. */
 	private reviewAttempt(manifest: BootstrapManifest, entry: AgentLaunch, number: number, loop: ReviewLoop): ReportReviewHistory["attempts"][number] | undefined {
 		const key = attemptKey(manifest.review_plan, entry.instance_id, number);
@@ -3114,14 +3212,16 @@ export class BootstrapService {
 			const route = entry.instance_id === loop.reviewer ? reviewVerdict(loop, result) : undefined;
 			const verdict = route && loop[route];
 			const risk_lane = this.decisionAttemptRiskLane(manifest, entry, number, false);
-			return { number, state: executionFromResult(result.status).state, summary: result.summary, ...(verdict ? { verdict } : {}), ...(risk_lane ? { risk_lane } : {}) };
+			const writeScope = this.readAttemptWriteScope(manifest, entry, number, executionFromResult(result.status).state);
+			return { number, state: executionFromResult(result.status).state, summary: result.summary, ...(verdict ? { verdict } : {}), ...(risk_lane ? { risk_lane } : {}), ...(writeScope.assessment ? { write_scope: writeScope.assessment } : {}) };
 		}
 		const dispositionFile = dispositionPath(manifest.session_dir, key);
 		if (existsSync(dispositionFile)) {
 			try {
 				const disposition = parseDisposition(readJson<unknown>(dispositionFile), expected);
 				const risk_lane = this.decisionAttemptRiskLane(manifest, entry, number, false);
-				return { number, state: disposition.state, summary: disposition.reason, ...(risk_lane ? { risk_lane } : {}) };
+				const writeScope = this.readAttemptWriteScope(manifest, entry, number, disposition.state);
+				return { number, state: disposition.state, summary: disposition.reason, ...(risk_lane ? { risk_lane } : {}), ...(writeScope.assessment ? { write_scope: writeScope.assessment } : {}) };
 			} catch (error) { throw new Error(`${nodeLabel(entry)} attempt ${number}: ${errorMessage(error)}`); }
 		}
 	}
@@ -4431,6 +4531,28 @@ export class BootstrapService {
 				return { ...holder, human_wait_node_id: humanWaitNode };
 			});
 		}
+		const writeScopeEntries: Array<{ key: string; agent: AgentState; write_scope?: WriteScopeAssessment }> = [];
+		for (const agent of agents) {
+			const entry = entryByInstance.get(agent.instance_id);
+			if (!entry) continue;
+			const attempt = attemptNumber(agent.attempt_id);
+			const read = this.readAttemptWriteScope(manifest, entry, attempt, agent.execution);
+			if (read.error) workerErrors.push(read.error);
+			if (read.assessment) {
+				agent.write_scope = read.assessment;
+				writeScopeEntries.push({
+					key: attemptKey(manifest.review_plan, agent.instance_id, attempt),
+					agent,
+					write_scope: read.assessment,
+				});
+			}
+		}
+		if (writeScopeEntries.length > 1) {
+			applyIntraRunConcurrencyAttribution(writeScopeEntries);
+			for (const item of writeScopeEntries) {
+				if (item.write_scope) item.agent.write_scope = item.write_scope;
+			}
+		}
 		const outcome = aggregateRun([...agents.map(agent => unsettledReviews.has(agent.node_id) ? "waiting" as const : agent.execution), ...(failFastInfo.error ? ["needs_attention" as const] : [])]);
 		// Exhaustion needs an operator's attention, but leaves no attempt that can still run.
 		if (settledAttention > 0 && settledAttention === outcome.counts.needs_attention &&
@@ -4810,6 +4932,7 @@ export class BootstrapService {
 				...(undeliveredEdges.length ? { undelivered_edges: undeliveredEdges } : {}),
 				...(observedAgent?.command_evidence ? { command_evidence: observedAgent.command_evidence } : {}),
 				...(observedAgent?.risk_lane ? { risk_lane: observedAgent.risk_lane } : {}),
+				...(observedAgent?.write_scope ? { write_scope: observedAgent.write_scope } : {}),
 			};
 		});
 		if (!options.allowUnreported && seen.size + notExecuted.size !== entries.length) throw new Error(`Report must include exactly one result for each planned agent${notExecuted.size ? ` that executed (${[...notExecuted.keys()].map(entry => entry.node_id).join(", ")} did not execute and are reported from their records)` : ""}`);
@@ -4826,6 +4949,7 @@ export class BootstrapService {
 				causes: agent.execution_causes,
 				...(agent.command_evidence ? { command_evidence: agent.command_evidence } : {}),
 				...(agent.risk_lane ? { risk_lane: agent.risk_lane } : {}),
+				...(agent.write_scope ? { write_scope: agent.write_scope } : {}),
 			});
 		}
 		// Plan order for the nodes the report supplied no order for; explicit results keep the order they were given.
@@ -4846,8 +4970,9 @@ export class BootstrapService {
 			if (last?.number === latest) {
 				last.state = agent.execution;
 				if (!last.risk_lane && agent.risk_lane) last.risk_lane = agent.risk_lane;
+				if (!last.write_scope && agent.write_scope) last.write_scope = agent.write_scope;
 			} else if (agent.execution_reason && agent.finalized) {
-				attempts.push({ number: latest, state: agent.execution, summary: agent.execution_reason, ...(agent.risk_lane ? { risk_lane: agent.risk_lane } : {}) });
+				attempts.push({ number: latest, state: agent.execution, summary: agent.execution_reason, ...(agent.risk_lane ? { risk_lane: agent.risk_lane } : {}), ...(agent.write_scope ? { write_scope: agent.write_scope } : {}) });
 			}
 			const ended = loop.reviewer === agent.instance_id && agent.finalized
 				? agent.execution === "succeeded" && last?.verdict === loop.approve
