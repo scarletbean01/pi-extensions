@@ -371,7 +371,9 @@ test("facade preserves all expected value/type exports and sync/async return con
 	assert.equal(MAX_QUEUED_INPUTS, 32);
 	assert.equal(MAX_REFERENCE_BYTES, 256);
 
-	// Type-export compatibility is checked statically by tsc / the typecheck gate (erased at runtime under --experimental-strip-types).
+	// What this verifies: every expected type name is exported in factory/operations.ts's `export type { ... }` facade block.
+	// What this does NOT verify: full type shapes at runtime (types are erased under --experimental-strip-types, and the
+	// typecheck gate skips *.test.ts while ~20 of these 39 types have no production importer).
 	const _typeSanity: [
 		SessionBinding?, ManagerAuthority?, DeleteFactoryTarget?, FactoryDeletionInfo?, DeleteFactoryResult?,
 		FactoryCancellationTarget?, ClearanceTarget?, ClearanceDecision?, ClearanceRecord?,
@@ -384,6 +386,34 @@ test("facade preserves all expected value/type exports and sync/async return con
 		LaunchResult?, LaunchCommitBoundary?, FactoryOperationsOptions?, ReleasedFactoryRun?,
 	] = [];
 	assert.equal(_typeSanity.length, 0);
+
+	const opsSrc = readFileSync(join(repoRoot, "factory", "operations.ts"), "utf8");
+	const exportedTypeNames = new Set<string>();
+	for (const blockMatch of opsSrc.matchAll(/^export\s+type\s*\{([\s\S]*?)\}\s*;/gm)) {
+		for (const item of blockMatch[1]!.split(",")) {
+			const trimmed = item.trim();
+			if (!trimmed) continue;
+			const aliasMatch = /\bas\s+([A-Za-z0-9_]+)$/.exec(trimmed);
+			exportedTypeNames.add(aliasMatch ? aliasMatch[1]! : trimmed);
+		}
+	}
+	for (const declMatch of opsSrc.matchAll(/^export\s+(?:type|interface)\s+([A-Za-z0-9_]+)\b/gm)) {
+		exportedTypeNames.add(declMatch[1]!);
+	}
+	const expectedTypeExports = [
+		"AttemptSettlement", "AttemptSummary", "AttentionItem", "BindingView", "CapacityView",
+		"ClearanceDecision", "ClearanceEligibility", "ClearanceRecord", "ClearanceTarget",
+		"ConstraintConfirmationBinding", "ConstraintConfirmationTarget", "ConstraintConflictDecision", "ConstraintConflictTarget",
+		"DeleteFactoryResult", "DeleteFactoryTarget", "ExhaustionConfirmation", "Factory",
+		"FactoryCancellationTarget", "FactoryDeletionInfo", "FactoryNodePolicySummary", "FactoryOperationsOptions",
+		"FactoryRead", "FactoryVersionSummary", "HeadStatus", "FactoryIdentity", "InputDisposition",
+		"InputReceipt", "Inspection", "LaunchCommitBoundary", "LaunchResult", "ManagementState",
+		"ManagerAuthority", "ProposalsListResult", "ReleasedFactoryRun", "RequestsListResult",
+		"RetirementDiagnostic", "RuntimeAssumptions", "SessionBinding", "UpdateResult",
+	];
+	for (const typeName of expectedTypeExports) {
+		assert.ok(exportedTypeNames.has(typeName), `Missing type export "${typeName}" in factory/operations.ts export type block`);
+	}
 
 	// Sync vs async return contracts on every dispatched action
 	const run = serviceFixture(t);
