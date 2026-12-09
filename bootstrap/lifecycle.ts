@@ -35,7 +35,7 @@ import {
 import { currentAttempt, describeHandoff, HANDOFF_PROTOCOL, handoffClaimPath, handoffOfferPath, handoffId, inputDigest, isLegacyClaim, parseHandoffClaim, reviewDeliveryClaimed, type HandoffView } from "./handoff.ts";
 import { chainEdges, inspectRun, retryDelivery, type RecoveryDeps, type RecoveryReport, type RecoveryRequest } from "./recovery.ts";
 import { observeSettlement, type SettlementObservations } from "./factory-settlement.ts";
-import { evaluateNodeVerification, verificationPath, type SnapshotFileCacheEntry, type VerificationEvaluation } from "./verification.ts";
+import { evaluateNodeVerification, verificationPath, type RepoSnapshot, type SnapshotFileCacheEntry, type SnapshotOptions, type VerificationEvaluation } from "./verification.ts";
 import {
 	COLLABORATION_MODES, computeOwnershipSchedule, evaluateOwnershipDependencies, FAILURE_POLICIES, normalizeOwnershipPaths, ownershipPath, ownershipRecord, parseOwnershipRecord, readFailFast, WORKSPACE_STRATEGY,
 	type CollaborationMode, type FailurePolicy, type OwnershipAdmissionRecord, type OwnershipConflict, type OwnershipStatus, type OwnershipWaitDetail, type ResolvedCollaborationMode, type WorkspaceStrategy,
@@ -3617,6 +3617,10 @@ export class BootstrapService {
 			if (workingTarget) return set({ settled: false });
 			return set({ settled: true, scope: bootstrapMatching ? bootstrapMatching.scope : "run", reason: activeCancel.reason });
 		};
+		const statusSnapshotOptions: SnapshotOptions = {
+			fileHashCache: this.snapshotFileHashCache,
+			snapshotCache: new Map<string, RepoSnapshot>(),
+		};
 		for (const entry of manifest.pane_manifest) {
 			const label = nodeLabel(entry);
 			const key = keyFor(entry);
@@ -4100,17 +4104,33 @@ export class BootstrapService {
 				}
 				else state.execution = heartbeat === "working" ? "running" : heartbeat === "waiting" ? "waiting" : "pending";
 			}
+			let nodeVerification: ReturnType<typeof evaluateNodeVerification> | undefined;
 			if (available && existsSync(verificationPath(manifest.session_dir, key))) {
 				try {
-					const ver = evaluateNodeVerification(manifest.session_dir, entry.instance_id, manifest.project_cwd, undefined, manifest.task_id, key);
-					if (ver.evaluations.length) state.verification = ver.evaluations;
+					nodeVerification = evaluateNodeVerification(manifest.session_dir, entry.instance_id, manifest.project_cwd, undefined, manifest.task_id, key, statusSnapshotOptions);
+					if (nodeVerification.evaluations.length) state.verification = nodeVerification.evaluations;
 				} catch (error) {
 					workerErrors.push(`${label}: unusable verification record: ${errorMessage(error)}`);
 				}
 			}
 			if (state.error && state.state !== "done" && state.state !== "closed") state.state = "error";
 			// Evidence for the checks this node must pass, against the project as it is now.
-			if (available && entry.required_checks?.length) state.evidence = verifyEvidence(manifest.session_dir, entry.instance_id, manifest.project_cwd, entry.required_checks, manifest.task_id, key).map(({ check, status }) => ({ check, status }));
+			if (available && entry.required_checks?.length) {
+				if (nodeVerification) {
+					const byCheckId = new Map(nodeVerification.evaluations.map(ev => [ev.check_id, ev]));
+					state.evidence = entry.required_checks.map(check => {
+						const ev = byCheckId.get(check);
+						const status: EvidenceStatus = !ev ? "missing"
+							: ev.result !== "pass" ? "failed"
+							: ev.applicability === "current" ? "passing"
+							: ev.applicability === "stale" ? "stale"
+							: "unverified";
+						return { check, status };
+					});
+				} else {
+					state.evidence = verifyEvidence(manifest.session_dir, entry.instance_id, manifest.project_cwd, entry.required_checks, manifest.task_id, key, statusSnapshotOptions).map(({ check, status }) => ({ check, status }));
+				}
+			}
 		}
 		const stateByInstance = new Map(agents.map(agent => [agent.instance_id, agent]));
 		const settledPending = new Set<string>();

@@ -1,4 +1,5 @@
 /** Verification evidence (v3) with bounded byte-exact before/after working-tree snapshots and applicability evaluation. */
+import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
@@ -86,7 +87,7 @@ export function verificationPath(sessionDir: string, instanceId: string): string
 }
 
 /**
- * Legacy-bounded `snapshotScope` wrapper (5,000 files / 64 MiB) kept for v1 lane snapshots.
+ * Legacy-bounded `snapshotScope` wrapper (5,000 files / 64 MiB, legacy entry shape) kept for v1 lane snapshots.
  * Verification v3 calls `captureSnapshot` directly with scalable bounds.
  */
 export function snapshotScope(
@@ -94,11 +95,30 @@ export function snapshotScope(
 	scope?: string[],
 	options?: SnapshotOptions,
 ): RepoSnapshot {
-	return captureSnapshot(projectCwd, scope, {
+	const snap = captureSnapshot(projectCwd, scope, {
 		maxFiles: MAX_SNAPSHOT_FILES,
 		maxBytes: MAX_SNAPSHOT_BYTES,
 		...options,
 	});
+	const legacyFiles: Record<string, LegacySnapshotFileEntry> = {};
+	for (const [relPosix, entry] of Object.entries(snap.files)) {
+		if (entry.kind === "symlink") {
+			const target = entry.target ?? "";
+			legacyFiles[relPosix] = {
+				sha256: createHash("sha256").update(`symlink:${target}`).digest("hex"),
+				size: target.length,
+			};
+		} else {
+			legacyFiles[relPosix] = {
+				sha256: entry.sha256,
+				size: entry.size,
+			};
+		}
+	}
+	return {
+		...snap,
+		files: legacyFiles as unknown as Record<string, SnapshotFileEntry>,
+	};
 }
 
 export function beginVerificationCheck(
@@ -364,9 +384,12 @@ export function evaluateNodeVerification(
 	const evaluations: VerificationEvaluation[] = [];
 	const summaries: VerificationSummary[] = [];
 	const evalMap = new Map<string, VerificationEvaluation>();
+	const passOptions: SnapshotOptions = snapshotOptions?.snapshotCache
+		? snapshotOptions
+		: { ...snapshotOptions, snapshotCache: new Map() };
 	for (const [checkId, list] of byCheck.entries()) {
 		const latest = list[list.length - 1];
-		const app = evaluateApplicability(latest, projectCwd, snapshotOptions);
+		const app = evaluateApplicability(latest, projectCwd, passOptions);
 		const evaluation: VerificationEvaluation = {
 			check_id: checkId,
 			result: latest.result,

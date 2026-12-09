@@ -1,7 +1,7 @@
 /** Bounded, byte-exact filesystem snapshot capture shared across verification, lanes, and write-scope checks. */
 import { createHash } from "node:crypto";
 import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, type Stats } from "node:fs";
-import { isAbsolute, join, posix, relative, resolve } from "node:path";
+import { isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import { canGlobMatchDescendant, globToRegExp } from "./ownership.ts";
 import { errorMessage } from "./session-store.ts";
 
@@ -62,9 +62,13 @@ export interface SnapshotOptions {
 	maxTimeMs?: number;
 	fileHashCache?: Map<string, SnapshotFileCacheEntry>;
 	maxFileHashCacheEntries?: number;
+	/** Per-pass memoization cache keyed by resolved project root and scope. */
+	snapshotCache?: Map<string, RepoSnapshot>;
 	nowMs?: () => number;
 	/** Test-only fault-injection hook invoked immediately before reading a file or symlink. */
 	onBeforeRead?: (relPosix: string, fullPath: string, kind: SnapshotEntryKind) => void;
+	/** Test-only fault-injection hook invoked after hashing each chunk during a regular-file read. */
+	onReadChunk?: (relPosix: string, fullPath: string, chunkIndex: number) => void;
 }
 
 interface ScopeMatcher {
@@ -197,10 +201,23 @@ export function captureSnapshot(
 		};
 	}
 
+	const memoKey = options?.snapshotCache
+		? `${root}\0${scope === undefined ? "*" : JSON.stringify(scope)}`
+		: undefined;
+	if (memoKey) {
+		const cachedSnapshot = options!.snapshotCache!.get(memoKey);
+		if (cachedSnapshot) return cachedSnapshot;
+	}
+
+	const finish = (snapshot: RepoSnapshot): RepoSnapshot => {
+		if (memoKey) options!.snapshotCache!.set(memoKey, snapshot);
+		return snapshot;
+	};
+
 	const git_head = readGitHeadInfo(root);
 
 	if (scope !== undefined && scope.length === 0) {
-		return {
+		return finish({
 			captured_at,
 			project_cwd: root,
 			scope_kind: "unknown",
@@ -209,7 +226,7 @@ export function captureSnapshot(
 			reason: "Empty declared scope; relevance cannot be established",
 			...(git_head ? { git_head } : {}),
 			files: {},
-		};
+		});
 	}
 
 	let matchers: ScopeMatcher[] | undefined;
@@ -217,7 +234,7 @@ export function captureSnapshot(
 		try {
 			matchers = scope.map(entry => normalizeScopePattern(root, entry));
 		} catch (error) {
-			return {
+			return finish({
 				captured_at,
 				project_cwd: root,
 				scope_kind: "unknown",
@@ -226,7 +243,7 @@ export function captureSnapshot(
 				reason: errorMessage(error),
 				...(git_head ? { git_head } : {}),
 				files: {},
-			};
+			});
 		}
 	}
 
@@ -243,12 +260,45 @@ export function captureSnapshot(
 	const cache = options?.fileHashCache;
 	const maxCacheEntries = Math.max(1, options?.maxFileHashCacheEntries ?? MAX_SNAPSHOT_HASH_CACHE_ENTRIES);
 	const readBuffer = Buffer.allocUnsafe(READ_CHUNK_BYTES);
+	const rootPrefix = root.endsWith(sep) ? root : `${root}${sep}`;
 	let totalBytes = 0;
 	let fileCount = 0;
 
-	const walk = (dir: string, relDir: string): string | undefined => {
+	const walk = (dir: string, relDir: string, expectedDirStat: Stats): string | undefined => {
 		const budgetErr = timeExceeded();
 		if (budgetErr) return budgetErr;
+
+		const verifyDirectory = (phase: string): string | undefined => {
+			let curStat: Stats;
+			try {
+				curStat = lstatSync(dir);
+			} catch (error) {
+				if (isEnoent(error)) {
+					return `Concurrent mutation detected: directory ${relDir || "."} disappeared (${phase})`;
+				}
+				return `Failed to stat directory ${relDir || "."} (${phase}): ${errorMessage(error)}`;
+			}
+			if (
+				!curStat.isDirectory()
+				|| curStat.dev !== expectedDirStat.dev
+				|| curStat.ino !== expectedDirStat.ino
+			) {
+				return `Concurrent mutation detected on directory ${relDir || "."} (${phase})`;
+			}
+			if (curStat.mtimeMs !== expectedDirStat.mtimeMs || curStat.ctimeMs !== expectedDirStat.ctimeMs) {
+				return `Concurrent mutation detected in directory ${relDir || "."} (${phase})`;
+			}
+			let realDir: string;
+			try {
+				realDir = realpathSync(dir);
+			} catch (error) {
+				return `Concurrent mutation detected resolving directory ${relDir || "."} (${phase}): ${errorMessage(error)}`;
+			}
+			if (realDir !== dir || (realDir !== root && !realDir.startsWith(rootPrefix))) {
+				return `Concurrent mutation detected: directory ${relDir || "."} escaped project root (${phase})`;
+			}
+			return undefined;
+		};
 
 		let entries: string[];
 		try {
@@ -256,6 +306,9 @@ export function captureSnapshot(
 		} catch (error) {
 			return `Failed to read directory ${relDir || "."}: ${errorMessage(error)}`;
 		}
+
+		const postReaddirErr = verifyDirectory("after readdir");
+		if (postReaddirErr) return postReaddirErr;
 
 		for (const name of entries) {
 			const timeErr = timeExceeded();
@@ -277,7 +330,7 @@ export function captureSnapshot(
 
 			if (stat.isDirectory()) {
 				if (matchers && !shouldDescendDir(relPosix, matchers)) continue;
-				const err = walk(full, relPosix);
+				const err = walk(full, relPosix, stat);
 				if (err) return err;
 				continue;
 			}
@@ -320,7 +373,9 @@ export function captureSnapshot(
 				continue;
 			}
 
-			if (!stat.isFile()) continue;
+			if (!stat.isFile()) {
+				return `Unsupported non-regular file kind at ${relPosix}`;
+			}
 
 			if (stat.size > maxBytes || totalBytes + stat.size > maxBytes) {
 				return `Snapshot exceeded ${maxBytes} bytes`;
@@ -355,7 +410,7 @@ export function captureSnapshot(
 
 			let fd: number;
 			try {
-				fd = openSync(full, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+				fd = openSync(full, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
 			} catch (error) {
 				if (isConcurrentOpenError(error)) {
 					return `Concurrent mutation detected on ${relPosix}: ${errorMessage(error)}`;
@@ -367,6 +422,11 @@ export function captureSnapshot(
 			let bytesRead = 0;
 			let afterFdStat: Stats;
 			try {
+				const openFdStat = fstatSync(fd);
+				if (!openFdStat.isFile() || !statsMatch(stat, openFdStat)) {
+					return `Concurrent mutation detected on ${relPosix}`;
+				}
+				let chunkIndex = 0;
 				while (true) {
 					const chunkTimeErr = timeExceeded();
 					if (chunkTimeErr) return chunkTimeErr;
@@ -376,7 +436,11 @@ export function captureSnapshot(
 					if (totalBytes + bytesRead > maxBytes) {
 						return `Snapshot exceeded ${maxBytes} bytes`;
 					}
+					if (bytesRead > stat.size) {
+						return `Concurrent mutation detected on ${relPosix}: file grew during read`;
+					}
 					hash.update(readBuffer.subarray(0, n));
+					options?.onReadChunk?.(relPosix, full, chunkIndex++);
 				}
 				afterFdStat = fstatSync(fd);
 			} catch (error) {
@@ -433,12 +497,23 @@ export function captureSnapshot(
 			}
 		}
 
-		return undefined;
+		return verifyDirectory("after walk");
 	};
 
-	const walkError = walk(root, "");
+	let rootStat: Stats | undefined;
+	let rootWalkErr: string | undefined;
+	try {
+		rootStat = lstatSync(root);
+		if (!rootStat.isDirectory()) {
+			rootWalkErr = `Failed to read directory .: project root is not a directory`;
+		}
+	} catch (error) {
+		rootWalkErr = `Failed to read directory .: ${errorMessage(error)}`;
+	}
+
+	const walkError = rootWalkErr ?? walk(root, "", rootStat!);
 	if (walkError) {
-		return {
+		return finish({
 			captured_at,
 			project_cwd: root,
 			scope_kind: "unknown",
@@ -447,10 +522,10 @@ export function captureSnapshot(
 			reason: walkError,
 			...(git_head ? { git_head } : {}),
 			files,
-		};
+		});
 	}
 
-	return {
+	return finish({
 		captured_at,
 		project_cwd: root,
 		scope_kind,
@@ -458,7 +533,7 @@ export function captureSnapshot(
 		complete: true,
 		...(git_head ? { git_head } : {}),
 		files,
-	};
+	});
 }
 
 export function snapshotEntriesEqual(

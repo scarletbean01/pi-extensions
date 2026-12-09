@@ -1,11 +1,15 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, truncateSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, truncateSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { createHash } from "node:crypto";
+import { fileURLToPath } from "node:url";
 import { verifyEvidence } from "./evidence.ts";
-import { atomicJson, readJson } from "./session-store.ts";
+import { BootstrapService, type ExecResult } from "./lifecycle.ts";
+import { atomicJson, readJson, readyPath, type WorkerConfig } from "./session-store.ts";
 import {
 	captureSnapshot,
 	DEFAULT_SNAPSHOT_MAX_BYTES,
@@ -19,6 +23,7 @@ import {
 	finishVerificationCheck,
 	readVerificationRecords,
 	runVerificationCommand,
+	snapshotScope,
 	VERIFICATION_RECORD_VERSION,
 	verificationPath,
 } from "./verification.ts";
@@ -668,4 +673,343 @@ test("diffSnapshots detects presence, kind, executable, content, and symlink tar
 		"l.txt": { kind: "symlink" as const, sha256: "bbb", size: 3, target: "bar" },
 		"new.txt": { kind: "file" as const, sha256: "ccc", size: 1, executable: false },
 	}), ["a.txt", "l.txt", "new.txt"]);
+});
+
+test("FIFO swapped in mid-capture does not hang and yields incomplete snapshot", { timeout: 5_000 }, t => {
+	if (process.platform === "win32") return;
+	const { root, session } = makeSession(t);
+	const project = join(root, "proj");
+	mkdirSync(project, { recursive: true });
+	const file = join(project, "x.txt");
+	writeFileSync(file, "x");
+
+	const snap = captureSnapshot(project, undefined, {
+		maxTimeMs: 1000,
+		onBeforeRead(rel) {
+			if (rel === "x.txt") {
+				unlinkSync(file);
+				execFileSync("mkfifo", [file]);
+			}
+		},
+	});
+	assert.equal(snap.complete, false);
+	assert.equal(snap.scope_kind, "unknown");
+	assert.match(snap.reason ?? "", /Concurrent mutation/i);
+
+	// Also verify through check evaluation -> unverified
+	writeFileSync(join(project, "y.txt"), "y");
+	unlinkSync(file);
+	writeFileSync(file, "x");
+	let swapped = false;
+	const res = runCheck(session, project, "fifo-swap", {
+		snapshotOptions: {
+			maxTimeMs: 1000,
+			onBeforeRead(rel) {
+				if (!swapped && rel === "x.txt") {
+					swapped = true;
+					unlinkSync(file);
+					execFileSync("mkfifo", [file]);
+				}
+			},
+		},
+	});
+	assert.equal(res.applicability, "unknown");
+	assert.equal(verifyEvidence(session, identity.instance_id, project, ["fifo-swap"], identity.run_id)[0].status, "unverified");
+});
+
+test("non-regular file kinds (FIFO, Unix socket) yield incomplete snapshot unless outside declared scope", { timeout: 5_000 }, async t => {
+	if (process.platform === "win32") return;
+	const { root, session } = makeSession(t);
+	const project = join(root, "proj");
+	mkdirSync(join(project, "src"), { recursive: true });
+	mkdirSync(join(project, "run"), { recursive: true });
+	writeFileSync(join(project, "src", "app.ts"), "export const ok = 1;\n");
+
+	const fifoPath = join(project, "run", "pipe");
+	execFileSync("mkfifo", [fifoPath]);
+
+	const snapFifo = captureSnapshot(project);
+	assert.equal(snapFifo.complete, false);
+	assert.equal(snapFifo.scope_kind, "unknown");
+	assert.match(snapFifo.reason ?? "", /non-regular/i);
+
+	const checkFifo = runCheck(session, project, "fifo-check");
+	assert.equal(checkFifo.applicability, "unknown");
+	assert.equal(verifyEvidence(session, identity.instance_id, project, ["fifo-check"], identity.run_id)[0].status, "unverified");
+
+	// Declared scope outside run/ stays complete and passing
+	const scoped = runCheck(session, project, "scoped-src", { scope: ["src/**"] });
+	assert.equal(scoped.applicability, "current");
+	assert.equal(verifyEvidence(session, identity.instance_id, project, ["scoped-src"], identity.run_id)[0].status, "passing");
+
+	// Unix socket in scope also yields incomplete snapshot
+	unlinkSync(fifoPath);
+	const sockPath = join(project, "run", "dev.sock");
+	const srv = createServer();
+	await new Promise<void>(resolveListen => srv.listen(sockPath, resolveListen));
+	try {
+		const snapSock = captureSnapshot(project);
+		assert.equal(snapSock.complete, false);
+		assert.match(snapSock.reason ?? "", /non-regular/i);
+	} finally {
+		await new Promise<void>(resolveClose => srv.close(() => resolveClose()));
+	}
+});
+
+test("ancestor directory swapped mid-walk (outside or inside project) and directory-level creation yield incomplete snapshots", t => {
+	const { root } = makeSession(t);
+
+	// 1. Based on probe/escape2.ts: rename directory outside project and replace with symlink mid-walk
+	const proj1 = join(root, "p1");
+	const outside = join(root, "outside");
+	mkdirSync(join(proj1, "b", "c1"), { recursive: true });
+	mkdirSync(join(proj1, "b", "c2"), { recursive: true });
+	writeFileSync(join(proj1, "b", "c1", "f.txt"), "f\n");
+	let done1 = false;
+	const snapEsc = captureSnapshot(proj1, undefined, {
+		onBeforeRead(rel) {
+			if (!done1 && rel === "b/c1/f.txt") {
+				done1 = true;
+				renameSync(join(proj1, "b"), outside);
+				writeFileSync(join(outside, "c2", "secret.txt"), "OUTSIDE\n");
+				symlinkSync(outside, join(proj1, "b"));
+			}
+		},
+	});
+	assert.equal(snapEsc.complete, false);
+	assert.equal(snapEsc.scope_kind, "unknown");
+	assert.match(snapEsc.reason ?? "", /Concurrent mutation/i);
+	assert.ok(!("b/c2/secret.txt" in snapEsc.files), "must never return complete snapshot containing outside symlink-walked files");
+
+	// 2. Ancestor swapped to another directory inside project
+	const projIn = join(root, "p-in");
+	mkdirSync(join(projIn, "b", "c1"), { recursive: true });
+	mkdirSync(join(projIn, "other"), { recursive: true });
+	writeFileSync(join(projIn, "b", "c1", "f.txt"), "f\n");
+	let doneIn = false;
+	const snapIn = captureSnapshot(projIn, undefined, {
+		onBeforeRead(rel) {
+			if (!doneIn && rel === "b/c1/f.txt") {
+				doneIn = true;
+				renameSync(join(projIn, "b"), join(projIn, "other", "b"));
+				symlinkSync("other/b", join(projIn, "b"));
+			}
+		},
+	});
+	assert.equal(snapIn.complete, false);
+	assert.match(snapIn.reason ?? "", /Concurrent mutation/i);
+
+	// 3. Directory-level creation (missed-create in already-listed dir)
+	const proj2 = join(root, "p2");
+	mkdirSync(join(proj2, "d"), { recursive: true });
+	writeFileSync(join(proj2, "d", "a.txt"), "a");
+	writeFileSync(join(proj2, "d", "b.txt"), "b");
+	let done2 = false;
+	const snapCreate = captureSnapshot(proj2, undefined, {
+		onBeforeRead(rel) {
+			if (!done2 && rel === "d/a.txt") {
+				done2 = true;
+				writeFileSync(join(proj2, "d", "0new.txt"), "x");
+			}
+		},
+	});
+	assert.equal(snapCreate.complete, false);
+	assert.equal(snapCreate.scope_kind, "unknown");
+	assert.match(snapCreate.reason ?? "", /Concurrent mutation/i);
+});
+
+test("real git submodule add and in-read growth/append guards work end to end", t => {
+	const { root, session } = makeSession(t);
+
+	// 1. Real git submodule add
+	const subOrigin = join(root, "sub-origin");
+	mkdirSync(subOrigin, { recursive: true });
+	writeFileSync(join(subOrigin, "sub.ts"), "export const sub = 1;\n");
+	git(subOrigin, "init");
+	git(subOrigin, "add", "sub.ts");
+	git(subOrigin, "commit", "-m", "sub init");
+
+	const parent = join(root, "parent");
+	mkdirSync(parent, { recursive: true });
+	writeFileSync(join(parent, "main.ts"), "export const main = 1;\n");
+	git(parent, "init");
+	git(parent, "add", "main.ts");
+	git(parent, "commit", "-m", "parent init");
+	git(parent, "submodule", "add", subOrigin, "vendor/sub");
+	git(parent, "commit", "-m", "add submodule");
+
+	const snapSub = captureSnapshot(parent);
+	assert.equal(snapSub.complete, true);
+	assert.ok("vendor/sub/sub.ts" in snapSub.files);
+	assert.ok(!("vendor/sub/.git" in snapSub.files));
+
+	const subCheck = runCheck(session, parent, "sub-check");
+	assert.equal(subCheck.applicability, "current");
+	const headBefore = git(parent, "rev-parse", "HEAD");
+	writeFileSync(join(parent, "vendor", "sub", "sub.ts"), "export const sub = 2;\n");
+	assert.equal(git(parent, "rev-parse", "HEAD"), headBefore);
+	assert.equal(verifyEvidence(session, identity.instance_id, parent, ["sub-check"], identity.run_id)[0].status, "stale");
+
+	// 2. Growth-during-read exercising in-read byte budget guard on an untracked file
+	const growBudgetFile = join(parent, "grow-budget.bin");
+	writeFileSync(growBudgetFile, Buffer.alloc(300 * 1024, 0x61));
+	const snapGrowBudget = captureSnapshot(parent, ["grow-budget.bin"], {
+		maxBytes: 310 * 1024,
+		onReadChunk(rel, full, chunkIdx) {
+			if (rel === "grow-budget.bin" && chunkIdx === 0) {
+				appendFileSync(full, Buffer.alloc(30 * 1024, 0x62));
+			}
+		},
+	});
+	assert.equal(snapGrowBudget.complete, false);
+	assert.match(snapGrowBudget.reason ?? "", /exceeded .* bytes/i);
+
+	// 3. Appended-to file stops immediately as soon as bytesRead > stat.size (even within byte budget)
+	const growStatFile = join(parent, "grow-stat.bin");
+	writeFileSync(growStatFile, Buffer.alloc(600 * 1024, 0x61)); // 3 chunks at 256 KiB
+	let chunksHashed = 0;
+	const snapGrowStat = captureSnapshot(parent, ["grow-stat.bin"], {
+		maxBytes: 10 * 1024 * 1024,
+		onReadChunk(rel, full, chunkIdx) {
+			if (rel === "grow-stat.bin") {
+				chunksHashed++;
+				if (chunkIdx === 0) {
+					appendFileSync(full, Buffer.alloc(500 * 1024, 0x62));
+				}
+			}
+		},
+	});
+	assert.equal(snapGrowStat.complete, false);
+	assert.match(snapGrowStat.reason ?? "", /grew during read/i);
+	assert.equal(chunksHashed, 2, "must stop on the chunk exceeding stat.size without reading further chunks");
+});
+
+test("verification evaluation and status memoize snapshots per (realpath cwd, scope) per pass and preserve lane-v1 snapshotScope shape", async t => {
+	const { root, session } = makeSession(t);
+	const project = join(root, "proj");
+	mkdirSync(join(project, "src"), { recursive: true });
+	const fileA = join(project, "src", "a.ts");
+	const linkPath = join(project, "src", "link");
+	writeFileSync(fileA, "export const a = 1;\n", { mode: 0o755 });
+	symlinkSync("a.ts", linkPath);
+
+	// 1. Legacy lane-v1 wrapper keeps { sha256, size } entry shape and symlink: target hash
+	const legacySnap = snapshotScope(project);
+	assert.equal(legacySnap.complete, true);
+	assert.deepEqual(Object.keys(legacySnap.files["src/a.ts"]).sort(), ["sha256", "size"]);
+	assert.deepEqual(Object.keys(legacySnap.files["src/link"]).sort(), ["sha256", "size"]);
+	assert.equal(
+		legacySnap.files["src/link"].sha256,
+		createHash("sha256").update("symlink:a.ts").digest("hex"),
+	);
+
+	// 2. Memoization: 2 conservative checks + 2 identical scoped checks perform only 1 capture per unique (cwd, scope)
+	runCheck(session, project, "c1");
+	runCheck(session, project, "c2");
+	runCheck(session, project, "s1", { scope: ["src/a.ts"] });
+	runCheck(session, project, "s2", { scope: ["src/a.ts"] });
+
+	let evalReads = 0;
+	const evalRes = evaluateNodeVerification(session, identity.instance_id, project, ["c1", "c2", "s1", "s2"], identity.run_id, identity.instance_id, {
+		onBeforeRead(rel) {
+			if (rel === "src/a.ts") evalReads++;
+		},
+	});
+	assert.equal(evalRes.blockers.length, 0);
+	assert.equal(evalReads, 2, "expected 1 capture for conservative scope + 1 capture for ['src/a.ts']");
+
+	let verifyReads = 0;
+	const verRes = verifyEvidence(session, identity.instance_id, project, ["c1", "c2", "s1", "s2"], identity.run_id, identity.instance_id, {
+		onBeforeRead(rel) {
+			if (rel === "src/a.ts") verifyReads++;
+		},
+	});
+	assert.deepEqual(verRes.map(v => v.status), ["passing", "passing", "passing", "passing"]);
+	assert.equal(verifyReads, 2, "expected 1 capture per unique scope in verifyEvidence");
+
+	// 3. BootstrapService.status() evaluates verification + evidence accurately with shared snapshotFileHashCache and no duplicate evaluation
+	const binDir = join(root, "bin");
+	const stateDir = join(root, "state");
+	const homeDir = join(root, "home");
+	mkdirSync(join(project, ".pi", "agents"), { recursive: true });
+	mkdirSync(join(project, "extensions"), { recursive: true });
+	mkdirSync(binDir, { recursive: true });
+	mkdirSync(homeDir, { recursive: true });
+	writeFileSync(join(binDir, "pi"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+	writeFileSync(join(binDir, "herdr"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+	writeFileSync(join(project, "extensions", "coms.ts"), "export default function () {}\n");
+	writeFileSync(join(project, ".pi", "agents", "builder.md"), "---\nname: builder\ntools: read\n---\nBuild.\n");
+	const oldSec = Math.floor((Date.now() - 10_000) / 1000);
+	utimesSync(fileA, oldSec, oldSec);
+	const extensionDir = dirname(dirname(fileURLToPath(import.meta.url)));
+	const env = { ...process.env, HOME: homeDir, PATH: `${binDir}:${process.env.PATH ?? ""}`, PI_BOOTSTRAP_STATE_DIR: stateDir, HERDR_ENV: "1", HERDR_PANE_ID: "caller" };
+	const tabs: Array<{ tab_id: string; pane_id: string; terminal_id: string; label: string }> = [];
+	let seq = 0;
+	const exec = async (_cmd: string, args: string[]): Promise<ExecResult> => {
+		const ok = (value: unknown = "") => ({ code: 0, stdout: typeof value === "string" ? value : JSON.stringify({ result: value }), stderr: "" });
+		if (args[0] === "pane" && args[1] === "get") return ok({ pane: { workspace_id: "ws-1" } });
+		if (args[0] === "tab" && args[1] === "create") {
+			seq++;
+			const tab = { tab_id: `t${seq}`, pane_id: `p${seq}`, terminal_id: `term${seq}`, label: args[args.indexOf("--label") + 1] };
+			tabs.push(tab);
+			return ok({ tab: { tab_id: tab.tab_id }, root_pane: { pane_id: tab.pane_id, terminal_id: tab.terminal_id } });
+		}
+		if (args[0] === "pane" && args[1] === "run") {
+			const tab = tabs.find(item => item.pane_id === args[2])!;
+			const [task, instance] = tab.label.split(":");
+			const sDir = join(project, ".pi", "agent-sessions", task);
+			const config = readJson<WorkerConfig>(join(sDir, `${instance}.config.json`));
+			const ready = { task_id: task, token: config.token, instance_id: instance, name: instance, pid: process.pid, session_id: `session-${instance}`, endpoint: "/tmp/fake-coms", model: config.expected_model };
+			atomicJson(readyPath(sDir, instance), ready);
+			const registryDir = join(config.coms_dir, "projects", config.coms_project, "agents");
+			mkdirSync(registryDir, { recursive: true });
+			atomicJson(join(registryDir, `${instance}.json`), ready);
+			return ok();
+		}
+		return ok();
+	};
+	const svc = new BootstrapService({ exec: exec as any, env, extensionDir, stateDir, home: homeDir, pollMs: 5 });
+	const run = await svc.generate({
+		topology: "team",
+		task: "Status memo test",
+		project_cwd: project,
+		agents: [
+			{ node_id: "n1", persona: "builder", sub_task: "First", required_checks: ["c1", "c2", "missing-check"] },
+			{ node_id: "n2", persona: "builder", sub_task: "Second", required_checks: ["c1", "s1", "f1"] },
+		],
+	}, { provider: "provider", id: "model" });
+	const n1Id = { run_id: run.task_id, node_id: "n1", persona_name: "builder", attempt_id: "a1-n1.1", instance_id: "a1-n1" };
+	const n2Id = { run_id: run.task_id, node_id: "n2", persona_name: "builder", attempt_id: "a2-n2.1", instance_id: "a2-n2" };
+	for (const [idObj, chk, scp, res] of [
+		[n1Id, "c1", undefined, "pass"],
+		[n1Id, "c2", undefined, "pass"],
+		[n2Id, "c1", undefined, "pass"],
+		[n2Id, "s1", ["src/a.ts"], "pass"],
+		[n2Id, "f1", undefined, "fail"],
+	] as const) {
+		const started = beginVerificationCheck(project, chk, scp ? [...scp] : undefined);
+		finishVerificationCheck(run.session_dir, idObj, started, { result: res });
+	}
+
+	t.mock.timers.enable({ apis: ["Date"], now: Date.now() + 10_000 });
+	let status;
+	try {
+		status = svc.status(run.task_id);
+	} finally {
+		t.mock.timers.reset();
+	}
+	assert.deepEqual(status.agents[0].evidence, [
+		{ check: "c1", status: "passing" },
+		{ check: "c2", status: "passing" },
+		{ check: "missing-check", status: "missing" },
+	]);
+	assert.deepEqual(status.agents[1].evidence, [
+		{ check: "c1", status: "passing" },
+		{ check: "s1", status: "passing" },
+		{ check: "f1", status: "failed" },
+	]);
+	assert.equal(status.agents[0].verification?.length, 2);
+	assert.equal(status.agents[1].verification?.length, 3);
+	const hashCache = (svc as any).snapshotFileHashCache as Map<string, unknown>;
+	assert.ok(hashCache.has(realpathSync(fileA)), "BootstrapService.status() must pass snapshotFileHashCache through verification evaluation");
 });
