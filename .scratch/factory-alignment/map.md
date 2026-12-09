@@ -10,6 +10,7 @@ Buildable specifications for aligning the Bootstrap **Software factory** across 
 - Consult the engineering `wayfinder`, `domain-modeling`, `codebase-design`, and `prototype` guides plus the productivity `grilling` guide when working tickets on this map.
 - **Tracker convention:** Local markdown under `.scratch/factory-alignment/` (`map.md` + `issues/NN-<slug>.md`). Refer to every ticket by its full title wrapping its link, never by bare numbers or slugs.
 - **P0 spec:** [spec-p0.md](spec-p0.md) collapses the four resolved P0 decisions; tickets are in [`.scratch/factory-alignment-p0/`](../factory-alignment-p0/README.md).
+- **P1–P3 specs:** [spec-p1.md](spec-p1.md) (blueprints, protected tests, acceptance auditing), [spec-p2.md](spec-p2.md) (telemetry and outcome recording), and [spec-p3.md](spec-p3.md) (lazy factory knowledge and held-out checks) collapse the resolved P1–P3 decisions. Build order is P0, then P1 and P2, then P3; P2 and P3 share the manifest version batching described in both.
 - **Phase-sliced graduation:** Self-contained phase clusters (starting with the `P0` verification and structural substrate once its four tickets resolve) may graduate directly to `to-spec` → `to-tickets` without waiting for downstream `P1`–`P3` decisions to clear.
 - **Standing architectural guardrails:** Preserve ADRs `0001`–`0009`, batch any justified `factories.sqlite` (currently `v13`) or `manifest.json` / `WorkerCompletion` (currently `v9`) schema changes deliberately rather than bumping per feature, and keep dispatcher LLM tools within the 8-tool / `24,882`-character serialized ceiling in [`bootstrap/tools.test.ts`](../../bootstrap/tools.test.ts) unless a resolved decision explicitly justifies an ADR and budget change.
 - **Settled prior art:** Runtime **Steering notes** (`/bootsteer`, [ADR 0009](../../docs/adr/0009-file-backed-steering-notes-in-turn-messages.md), [`.scratch/node-steering-notes/`](../node-steering-notes/spec.md)) are shipped on `main` (`46eafd1`); downstream telemetry and **Constraint proposal** decisions consume their durable `steering/` records as-is.
@@ -24,10 +25,12 @@ Buildable specifications for aligning the Bootstrap **Software factory** across 
 - [Specify scalable working-tree snapshotting across Git and non-Git checkouts](issues/03-specify-scalable-working-tree-snapshotting.md#resolution): Use bounded byte-exact filesystem snapshots across checkout types and version the evidence locally.
 - [Define mechanical write-scope enforcement and shared-checkout writer attribution](issues/04-define-mechanical-write-scope-and-writer-attribution.md#resolution): Use checkout-exclusive observation for blocking enforcement and Risk lanes; fail a proven violation without routing a revision.
 - [Decide review-loop topology and protected-test structure for factory blueprints](issues/05-decide-blueprint-loop-topology-and-protected-tests.md#resolution): Keep disjoint loops (concentric deferred); three bundled blueprints with blocking Write scope, test-author outside the loop, and a sink acceptance-auditor.
+- [Define two-half factory telemetry and post-settlement outcome recording](issues/06-define-two-half-telemetry-and-outcome-recording.md#resolution): Read-only Tier A rollups with typed unavailability, a v10 usage field plus a v14 human-only outcome table in one P2 bump, surfaced on `/factory metrics` and the viewer with no dispatcher schema growth.
+
+- [Choose the lazy institutional-memory model and held-out proposal check](issues/07-choose-lazy-institutional-memory-and-held-out-checks.md#resolution): Human-curated, digest-pinned `.pi/factory-knowledge/` copied into the session and read via `bootstrap_read_input` `kind: "knowledge"`; advisory held-out checks from a human-declared allow-list with checkout-change detection; one P3 manifest bump, no SQLite.
 
 ## Not yet specified
 
-- Coordinated storage and manifest migration batching plan across `P0`–`P3`, combining any new persisted fields required by **Write scope**, attempt token ledgers, post-settlement outcome markers, and digest-pinned institutional memory into minimal version bumps.
 - Whether path-derived **Risk lanes** remain strictly approval-depth gates at **Decision nodes** or ever influence conditional node skipping while lazy node launch remains out of scope.
 
 ## Out of scope

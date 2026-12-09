@@ -170,6 +170,10 @@ _Avoid_: Done, finished, closed
 A human's recorded decision to release the capacity holds of a run whose release is uncertain, after establishing that its original work cannot resume. It retires the input from launch eligibility and is shown apart from settlement: it does not settle the run, change its outcome, undo effects or launch anything, and repeating the work needs a new submission. It is never possible while evidence shows conflicting work may still resume.
 _Avoid_: Force release, unlock, reset
 
+**Outcome record**:
+A person's recorded statement, after an input has settled or been cleared, of what its change became: merged, reverted, abandoned, or an escaped defect. It is the quality half of factory telemetry and never changes settlement or the run's outcome.
+_Avoid_: Result, verdict, status
+
 **Host**:
 The terminal multiplexer that launches a run's nodes and holds their terminals. Whether a node is alive is decided from durable records, never from what the Host reports.
 _Avoid_: Runtime, multiplexer, terminal backend
@@ -231,6 +235,14 @@ _Avoid_: Dynamic prompt patch, per-node rule
 **Constraint proposal**:
 A persisted candidate rule (`add` or `retire`) recorded in `factory_constraint_proposals` (schema version 12) after a finished factory run that required at least one revision or human intervention (a **Direction request** or consumed **Steering note**), carrying provenance (`run_id`, `attempt_id`, `evidence_ref`), optional `conflicting_ids`, deterministic normalization digest, and outcome (`pending`, `confirmed`, `rejected`, or `dropped_duplicate`). Only human confirmation (`/factory review-proposal`, `/factory retire-constraint`, or `/factory resolve-conflict`) can write, retire, or abandon entries in `.pi/constraints.json`.
 _Avoid_: Auto-applied rule, silent rule change
+
+**Factory knowledge**:
+Human-curated, git-tracked repository facts (subsystem maps, invariants, migration playbooks) a run pins once at launch and any node retrieves on demand by topic. It is shared by every node, never written by the factory, and distinct from **Learned constraints** (always-on rules) and **Persona** skills (how a persona works).
+_Avoid_: Memory dump, repo map in the prompt
+
+**Held-out check**:
+A human-declared, named verification command a reviewer may run during constraint proposal review to see mechanical evidence beside the candidate rule. Its result is advisory and never decides or blocks confirmation.
+_Avoid_: Test gate, auto-validation
 
 **Write scope**:
 The repository paths a **Node** is authorized to modify during an **Attempt**, checked mechanically against observed working-tree changes and distinct from advisory writer serialization.
