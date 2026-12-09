@@ -7,7 +7,7 @@ import { requiredChecksOf, verifyEvidence } from "./evidence.ts";
 import type { CauseRef, EvidenceStatus } from "./outcomes.ts";
 import { attemptKey, type ReviewPlan } from "./review-plan.ts";
 import { assertNoSymlinkPath, errorMessage, isRecord, pathEntryExists, publishExclusive, readRegularJsonNoSymlink } from "./session-store.ts";
-import { diffSnapshots, snapshotScope, type RepoSnapshot, type SnapshotFileCacheEntry } from "./verification.ts";
+import { diffSnapshots, snapshotScope, type RepoSnapshot, type SnapshotFileCacheEntry, type SnapshotOptions } from "./verification.ts";
 import type { PlannedDecision } from "./decisions.ts";
 import type { InterventionPolicy } from "./intervention.ts";
 
@@ -738,9 +738,13 @@ export function verifyLoopRequiredChecks(params: {
 	selfInstanceId?: string;
 	selfContract?: { required_checks?: string[]; output_contract?: { required_checks?: string[] } };
 	upstreamContracts?: Record<string, { required_checks?: string[]; output_contract?: { required_checks?: string[] } }>;
+	snapshotOptions?: SnapshotOptions;
 }): { checks: Array<{ instance_id: string; check: string; status: EvidenceStatus; reason?: string }>; blockers: string[] } {
 	const checks: Array<{ instance_id: string; check: string; status: EvidenceStatus; reason?: string }> = [];
 	const blockers: string[] = [];
+	const loopSnapshotOptions: SnapshotOptions = params.snapshotOptions?.snapshotCache
+		? params.snapshotOptions
+		: { ...params.snapshotOptions, snapshotCache: new Map() };
 	for (const memberId of params.loopMembers) {
 		const contract = memberId === params.selfInstanceId
 			? (params.selfContract ?? params.upstreamContracts?.[memberId])
@@ -749,7 +753,7 @@ export function verifyLoopRequiredChecks(params: {
 		const required = requiredChecksOf(contract);
 		if (required.length === 0) continue;
 		const recordKey = attemptKey(params.reviewPlan, memberId, params.attempt);
-		const statuses = verifyEvidence(params.sessionDir, memberId, params.projectCwd, required, params.taskId, recordKey);
+		const statuses = verifyEvidence(params.sessionDir, memberId, params.projectCwd, required, params.taskId, recordKey, loopSnapshotOptions);
 		for (const entry of statuses) {
 			checks.push({ instance_id: memberId, ...entry });
 			if (entry.status !== "passing") {
