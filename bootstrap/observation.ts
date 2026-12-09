@@ -1,0 +1,2979 @@
+/**
+ * Passive run observation: status projection, read-only reporting, direction
+ * observation/routing/exhaustions, settlement observations, and steering discovery/projection.
+ *
+ * This module is strictly read-only: it never acquires run locks, never writes run or
+ * coordination records, never repairs standalone manifests/loops, and never auto-cleans.
+ */
+import { DatabaseSync } from "node:sqlite";
+import { createHash } from "node:crypto";
+import { existsSync, lstatSync, readdirSync, realpathSync } from "node:fs";
+import { join, resolve, sep } from "node:path";
+import {
+	DEFAULT_LIVENESS_MS, diagnoseLiveness, graceRemainingMs, humanWaitStartedAt,
+	readCancelRecordSafe, readOutcomeClaimSafe, readRunCancelRecordSafe, runCancelPath,
+	type CancelIdentity, type LivenessState, type ProgressSnapshot,
+} from "./cancellation.ts";
+import { type LearnedConstraintsSummary } from "./constraints.ts";
+import {
+	deriveNodeAttemptCountsFromIndex, readValidatedUpstreamIndex,
+	type NodeAttemptCount, type RosterEntry,
+} from "./contracts.ts";
+import { verifyEvidence } from "./evidence.ts";
+import {
+	inspectFactoryReleaseState, isFactoryRequestId, isFactoryTaskId, ManagedManifestContradictionError,
+	parseNormalizedFactoryManagedInfo, readAndValidateManagedManifest, verifyFactoryNonReleaseEvidence,
+} from "./factory-evidence.ts";
+import { readFactoryRunIndex } from "./factory-index.ts";
+import {
+	directionProcess, verifyBoundReviewPlan,
+	type BoundDirectionDefinition, type DirectionReceiver, type DirectionRequestView,
+	type DirectionRoutingView, type requestDecisionEvidence, type StoredRequest,
+} from "./factory-requests.ts";
+import { observeSettlement, type SettlementObservations } from "./factory-settlement.ts";
+import {
+	currentAttempt, describeHandoff, handoffClaimPath, handoffId, handoffOfferPath,
+	inputDigest, isLegacyClaim, parseHandoffClaim, reviewDeliveryClaimed, type HandoffView,
+} from "./handoff.ts";
+import { assessRiskLane, laneAfterPath, type RiskLaneAssessment } from "./lanes.ts";
+import {
+	aggregateRun, decideAdmission, deriveEdgeState, effectiveDependencyPolicy, executionFromResult,
+	NOT_EXECUTED_STATES,
+	type CauseRef, type DependencyPolicy, type EdgeState, type EvidenceStatus,
+	type ExecutionState, type JoinPolicy, type RunOutcome,
+} from "./outcomes.ts";
+import {
+	evaluateOwnershipDependencies, ownershipPath, parseOwnershipRecord, readFailFast,
+	type OwnershipAdmissionRecord, type OwnershipStatus, type OwnershipWaitDetail,
+} from "./ownership.ts";
+import { instanceForNode } from "./planning.ts";
+import {
+	attemptKey, attemptNumber, blockedReviewForwardEdge, finalizedReviewRejection,
+	finalizePath, readFinalization, readLoopTransition, revisionCapacity,
+	revisionExhaustionReason, revisionReserved, reviewLoopFor, reviewRoutes, reviewVerdict,
+	type ReviewLoop,
+} from "./review-loop.ts";
+import {
+	assertNoSymlinkPath, assertSimpleIdentifier, assertTaskId, commandProcessGroupPath,
+	coordAnchorPath, coordMetaRecordDigest, dependencyPolicyOf, dispositionPath, errorMessage,
+	expectationFor, expectedResultVersion, factoryRunPath, inboundEdgesOf, lockHeld, nodeLabel,
+	outboundEdgesOf, parseCommandProcessGroupRecord, parseCompletion, parseCoordAnchor,
+	parseDisposition, parseWorkerReady, pathEntryExists, processAlive, processGroupAlive,
+	readJson, readRegularJsonNoSymlink, readyPath, resultPath, SessionStore,
+	type AgentLaunch, type BootstrapManifest, type BootstrapResult, type CommandEvidence,
+	type Disposition, type FactoryManagedInfo, type NodeKind, type NotExecutedEntry,
+	type ReportEntry, type ReportReviewHistory, type WorkerCompletion,
+} from "./session-store.ts";
+import {
+	LAUNCH_PANE_STATES, MissingSteeringSessionError, projectSteeringNotes, readSteeringRecords,
+	resolveNodeSteerability, scrubSteeringNoteText, STEERING_DISPLAY_MAX_CHARS,
+	summarizeSteeringProjection,
+	type ProjectedSteeringNote, type SteerableNodeMode, type SteeringNodeState,
+	type SteeringProjection, type SteeringRunContext,
+} from "./steering.ts";
+import {
+	evaluateNodeVerification, verificationPath,
+	type RepoSnapshot, type SnapshotFileCacheEntry, type SnapshotOptions, type VerificationEvaluation,
+} from "./verification.ts";
+import {
+	applyIntraRunConcurrencyAttribution, readWriteScopeBeforeSafe, readWriteScopeRecordSafe,
+	writeScopeModeOf, type WriteScopeAssessment,
+} from "./write-scope.ts";
+
+/** One agent's observable state, derived from durable files only (never from Herdr idle status). */
+export interface AgentState {
+	kind?: NodeKind;
+	command?: string;
+	args?: string[];
+	working_directory?: string;
+	command_evidence?: CommandEvidence;
+	node_id: string;
+	persona_name: string;
+	attempt_id?: string;
+	attempt_limit?: number;
+	last_verdict?: string;
+	risk_lane?: RiskLaneAssessment;
+	parked?: boolean;
+	finalized?: boolean;
+	finalized_by?: string;
+	unreviewed_attempts?: Array<{ attempt_id: string; state: ExecutionState; summary: string; result_path: string }>;
+	instance_id: string;
+	tab_id?: string;
+	state: "pending" | "waiting" | "working" | "done" | "error" | "closed";
+	/** How this node's dependency on its predecessor is gated (absent for a node without one). */
+	dependency_policy?: DependencyPolicy;
+	/** Launch/resource state: whether the node's tab exists and was released. Independent of what the node did (`execution`). */
+	resource: AgentLaunch["status"];
+	/** Where the node is in its execution, from its durable records only. */
+	execution: ExecutionState;
+	/** Why a node is blocked (the direct cause first, then the original ones) or needs attention. */
+	execution_causes: CauseRef[];
+	execution_reason?: string;
+	/** Handoff for a single inbound edge. Joins use handoffs_in instead. */
+	handoff?: HandoffView;
+	/** Handoff for a single forward edge. Fan-out and feedback use handoffs_out. */
+	handoff_out?: HandoffView;
+	/** Graph forward handoffs and decision feedback handoffs, keyed by destination instance_id. */
+	handoffs_out?: Record<string, HandoffView>;
+	/** Join handoffs into this node in a graph run, keyed by source instance_id. */
+	handoffs_in?: Record<string, HandoffView>;
+	/** Join policy when this node has multiple inbound edges. */
+	join_policy?: JoinPolicy;
+	/** Derived inbound edge states keyed by source node_id. */
+	edge_states?: Record<string, EdgeState>;
+	/** Evidence for the checks this node is required to pass, judged against the project as it is now: passing, missing, unverified, stale or failed. */
+	evidence?: Array<{ check: string; status: EvidenceStatus }>;
+	result_status?: BootstrapResult["status"];
+	summary?: string;
+	delivery?: WorkerCompletion["delivery"];
+	heartbeat_age_ms?: number;
+	/** Time since the worker's last model/tool activity; a live heartbeat with stale activity suggests a stall. */
+	activity_age_ms?: number;
+	/** Liveness diagnosis (separate from execution state and running-task duration). */
+	liveness?: LivenessState;
+	wait_reason?: "human" | "upstream_human" | "dependency";
+	/** Running duration since the node was admitted, excluding human waits. */
+	elapsed_ms?: number;
+	task_timeout_ms?: number;
+	deadline_exceeded?: boolean;
+	/** Per-node counts from the durable steering projection. */
+	pending_steering?: number;
+	consumed_steering?: number;
+	/** Durable cancellation requested while in-flight work is still settling. */
+	cancelling?: boolean;
+	/** The node reads as cancelled only because a cancel record exists and the worker looks idle or gone; no worker disposition or claim proves it stopped. */
+	cancel_inferred?: boolean;
+	/** Liveness of the worker process from its own ready record, read even when its pane is closed: alive, positively exited, or unknown (no readable ready record). */
+	process_state?: "alive" | "exited" | "unknown";
+	/** The last readable heartbeat said "working" and was not stale. A positive liveness fact, kept apart from pane state. */
+	recent_working_heartbeat?: boolean;
+	cancel_requested_at?: string;
+	grace_remaining_ms?: number;
+	force_close_allowed?: boolean;
+	verification?: VerificationEvaluation[];
+	read_paths?: string[];
+	write_paths?: string[];
+	ownership_wait_for?: string[];
+	ownership_status?: OwnershipStatus;
+	ownership_waiting_on?: OwnershipWaitDetail[];
+	write_scope?: WriteScopeAssessment;
+	error?: string;
+}
+
+/** Read-only report of a factory-managed run. `complete` is true only when every node's outcome is recorded and nothing is pending or in error. */
+export interface ReadOnlyReport {
+	read_only: true;
+	complete: boolean;
+	/** Why the report is incomplete or uncertain: pending nodes, delivery or worker errors, missing results, a run in error. Empty when complete. */
+	issues: string[];
+	run_status: BootstrapManifest["status"];
+	phase: string;
+	/** The run's own outcome (from every node), never recomputed from the entries that have results. */
+	outcome: RunOutcome;
+	agents: AgentState[];
+	results: ReportEntry[];
+	/** Nodes with neither a recorded result nor a not-executed record. */
+	unreported: Array<{ node_id: string; agent_name: string; execution: string; reason?: string }>;
+	/** Report-only per-node attempt and rollback counts derived from upstream-index.json. */
+	node_counts?: NodeAttemptCount[];
+	learned_constraints?: LearnedConstraintsSummary;
+	steering?: SteeringProjection;
+	manifest: BootstrapManifest;
+}
+
+export interface RunStatus {
+	manifest: BootstrapManifest;
+	results: BootstrapResult[];
+	pending: string[];
+	delivery_errors: string[];
+	worker_errors: string[];
+	agents: AgentState[];
+	outcome: RunOutcome;
+	steering?: SteeringProjection;
+	cleanup_wait_reason?: string;
+}
+
+export interface ObservationDeps {
+	store: SessionStore;
+	now: () => number;
+	defaultCoordinationPath: () => string;
+	snapshotFileHashCache: Map<string, SnapshotFileCacheEntry>;
+	/** Optional hook so steering queries can route through `BootstrapService.status` under passive observation mode. */
+	readPassiveStatusForSteering?: (taskId: string, cwd?: string) => RunStatus;
+}
+
+/** Optional repair hooks supplied ONLY by `repair-cleanup.ts` for standalone compatibility status reads. */
+export interface StandaloneStatusRepair {
+	finalizeDeadFeedbackLoop(params: {
+		manifest: BootstrapManifest;
+		loop: ReviewLoop;
+		attemptNum: number;
+		reason: string;
+	}): ReturnType<typeof readFinalization>;
+	settleDeadLoopMember(params: {
+		manifest: BootstrapManifest;
+		loop: ReviewLoop;
+		entry: AgentLaunch;
+		attemptNum: number;
+		author: string;
+		nowIso: string;
+	}): boolean;
+	persistBlockedDisposition(params: {
+		manifest: BootstrapManifest;
+		entry: AgentLaunch;
+		key: string;
+		attemptId: string | undefined;
+		reason: string;
+		causes: CauseRef[];
+		nowIso: string;
+	}): void;
+}
+
+/** Select agents by stable identity: instance ID or node ID first, then a persona name only when it names exactly one agent node. */
+export function selectAgents(entries: AgentLaunch[], selector: string): AgentLaunch[] {
+	const wanted = selector.trim().toLowerCase();
+	const byIdentity = entries.filter(entry => entry.instance_id === wanted || entry.node_id.toLowerCase() === wanted);
+	if (byIdentity.length > 1) throw new Error(`Ambiguous agent selector "${selector}": it matches ${byIdentity.map(entry => `${entry.node_id} (${entry.instance_id})`).join(", ")}. Use an instance ID`);
+	if (byIdentity.length === 1) return byIdentity;
+	const byPersona = entries.filter(entry => entry.kind !== "command" && entry.persona_name.toLowerCase() === wanted);
+	if (byPersona.length > 1) throw new Error(`Ambiguous agent selector "${selector}": persona ${byPersona[0].persona_name} is used by nodes ${byPersona.map(entry => `${entry.node_id} (${entry.instance_id})`).join(", ")}. Select by node ID or instance ID`);
+	return byPersona;
+}
+
+/** The node a reported result belongs to, or undefined when it names none. A persona shared by several nodes needs a node_id. */
+export function resultNode(entries: AgentLaunch[], result: { node_id?: string; agent_name?: string }): AgentLaunch | undefined {
+	if (result.node_id !== undefined) {
+		const entry = entries.find(entry => entry.node_id.toLowerCase() === result.node_id!.trim().toLowerCase());
+		if (entry && entry.kind !== "command" && result.agent_name !== undefined && result.agent_name.toLowerCase() !== entry.persona_name.toLowerCase()) throw new Error(`Result for node ${entry.node_id} names persona ${result.agent_name}, but that node runs ${entry.persona_name}`);
+		return entry;
+	}
+	if (result.agent_name === undefined) throw new Error("Each result needs a node_id (or an agent_name that names exactly one node)");
+	const matches = entries.filter(entry => entry.kind !== "command" && entry.persona_name.toLowerCase() === result.agent_name!.trim().toLowerCase());
+	if (matches.length > 1) throw new Error(`Result names persona ${result.agent_name}, which is used by nodes ${matches.map(entry => entry.node_id).join(", ")}; supply node_id`);
+	return matches[0];
+}
+
+/** A detach marker counts as suspected detached work unless the worker's own outcome was already on record when it detached. */
+export function detachedWithoutOutcome(sessionDir: string, agent: { instance_id: string }): boolean {
+	const path = join(sessionDir, `${agent.instance_id}.detached.json`);
+	if (!existsSync(path)) return false;
+	try { return readJson<{ outcome_recorded?: unknown }>(path).outcome_recorded !== true; } catch { return true; }
+}
+
+/** Instance ids whose ready record is readable and whose process is alive, found without reading the run manifest. */
+export function liveWorkersIn(sessionDir: string): string[] {
+	let names: string[];
+	try { names = readdirSync(sessionDir); } catch { return []; }
+	const live: string[] = [];
+	for (const name of names.filter(item => item.endsWith(".ready.json"))) {
+		try { if (processAlive(parseWorkerReady(readJson<unknown>(join(sessionDir, name))))) live.push(name.slice(0, -".ready.json".length)); } catch { /* unreadable ready record: liveness unknown, not risk */ }
+	}
+	return live;
+}
+
+export function readCoordManagedRun(coordPath: string, query: { taskId?: string; requestIdDigest?: string }): { found: boolean; corrupt?: string } {
+	const anchorPath = coordAnchorPath(coordPath);
+	let db: DatabaseSync | undefined;
+	try {
+		assertNoSymlinkPath(coordPath);
+		if (!existsSync(coordPath)) {
+			if (!existsSync(anchorPath)) return { found: false };
+			assertNoSymlinkPath(anchorPath);
+			const anchor = parseCoordAnchor(readJson<unknown>(anchorPath));
+			if (anchor.state === "committed") {
+				return { found: false, corrupt: "Factory coordination database missing despite continuity anchor" };
+			}
+			return { found: false };
+		}
+		db = new DatabaseSync(coordPath);
+		db.exec("PRAGMA busy_timeout = 5000; PRAGMA query_only = ON; BEGIN");
+		const version = db.prepare("PRAGMA user_version").get()?.user_version;
+		if (version === 0) {
+			if (existsSync(anchorPath)) {
+				assertNoSymlinkPath(anchorPath);
+				const anchor = parseCoordAnchor(readJson<unknown>(anchorPath));
+				if (anchor.state === "committed") {
+					return { found: false, corrupt: "Factory coordination database reset despite continuity anchor" };
+				}
+			}
+			return { found: false };
+		}
+		if (version !== 1 && version !== 2) return { found: false, corrupt: `Unsupported factory coordination version ${version}` };
+		const hasMeta = Boolean(db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'coord_meta'").get());
+		const hasManaged = Boolean(db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'managed_runs'").get());
+		if (!hasMeta || !hasManaged) return { found: false, corrupt: "Factory coordination storage missing required tables" };
+		if (!existsSync(anchorPath)) return { found: false, corrupt: "Factory coordination continuity anchor is missing" };
+		assertNoSymlinkPath(anchorPath);
+		const anchor = parseCoordAnchor(readJson<unknown>(anchorPath));
+		const meta = db.prepare("SELECT id, anchor_id, created_at, record_digest FROM coord_meta WHERE id = 1").get() as
+			| { id: number; anchor_id: string; created_at: string; record_digest: string }
+			| undefined;
+		if (!meta || coordMetaRecordDigest(meta.id, meta.anchor_id, meta.created_at) !== meta.record_digest || meta.anchor_id !== anchor.anchor_id) {
+			return { found: false, corrupt: "Factory coordination continuity anchor mismatch" };
+		}
+		if (query.taskId) {
+			const row = db.prepare("SELECT task_id FROM managed_runs WHERE task_id = ?").get(query.taskId);
+			if (row) return { found: true };
+		}
+		if (query.requestIdDigest) {
+			const row = db.prepare("SELECT task_id FROM managed_runs WHERE request_id_digest = ?").get(query.requestIdDigest);
+			if (row) return { found: true };
+		}
+		return { found: false };
+	} catch (error) {
+		return { found: false, corrupt: errorMessage(error) };
+	} finally {
+		if (db) {
+			try { db.close(); } catch { /* ignore cleanup error */ }
+		}
+	}
+}
+
+/** Raw, read-only evidence for factory non-release policy; status observations are not proof. */
+export function validateFactoryNonReleaseEvidence(taskId: string, expectedMeta: FactoryManagedInfo): void {
+	verifyFactoryNonReleaseEvidence(taskId, expectedMeta);
+}
+
+/**
+ * Verify same-session pre-release non-release evidence: `validateFactoryNonReleaseEvidence` passes,
+ * both manifests record a pre-release error/cancel, a valid matching `abort.json` is present,
+ * and every launched node that acknowledged readiness has exited without leaving any command pgid
+ * or result record (nodes that never wrote `ready.json` are not tracked by PID; release is impossible
+ * because the durable SQLite fence is closed).
+ */
+export function validateFactoryPreReleaseAbortAndExit(taskId: string, expectedMeta: FactoryManagedInfo): { ok: true } | { ok: false; reason: string } {
+	try {
+		validateFactoryNonReleaseEvidence(taskId, expectedMeta);
+		const meta = parseNormalizedFactoryManagedInfo(expectedMeta, "expected factory non-release identity");
+		const sessionDir = join(meta.canonical_checkout, ".pi", "agent-sessions", taskId);
+		const indexRoot = readFactoryRunIndex(taskId, meta);
+		const indexed = readAndValidateManagedManifest({
+			manifestPath: join(indexRoot, `${taskId}.json`),
+			taskId,
+			expectedSessionDir: sessionDir,
+			expectedMeta: meta,
+			sourceLabel: "indexed manifest",
+		});
+		const local = readAndValidateManagedManifest({
+			manifestPath: join(sessionDir, "manifest.json"),
+			taskId,
+			expectedSessionDir: sessionDir,
+			expectedMeta: meta,
+			expectedToken: indexed.token,
+			sourceLabel: "run manifest.json",
+		});
+		for (const [label, manifest] of [["indexed manifest", indexed], ["run manifest.json", local]] as const) {
+			if (manifest.status !== "error" || (manifest.phase !== "failed" && manifest.phase !== "cancelled")) {
+				return { ok: false, reason: `${label} has status "${manifest.status}" / phase "${manifest.phase}", expected pre-release error` };
+			}
+		}
+		const abortPath = join(sessionDir, "abort.json");
+		if (!pathEntryExists(abortPath)) {
+			return { ok: false, reason: "abort.json marker is missing" };
+		}
+		const abort = readRegularJsonNoSymlink<{ task_id?: unknown; token?: unknown; error?: unknown }>(abortPath, "abort.json");
+		if (abort.task_id !== taskId || abort.token !== local.token || typeof abort.error !== "string" || !abort.error.trim()) {
+			return { ok: false, reason: "abort.json marker identity or error is invalid" };
+		}
+		for (const entry of local.pane_manifest) {
+			const rPath = readyPath(sessionDir, entry.instance_id);
+			if (pathEntryExists(rPath)) {
+				const rawReady = readRegularJsonNoSymlink<unknown>(rPath, `${entry.instance_id}.ready.json`);
+				const ready = parseWorkerReady(rawReady);
+				if (ready.task_id !== taskId || ready.token !== local.token || ready.instance_id !== entry.instance_id) {
+					return { ok: false, reason: `ready record identity mismatch for ${nodeLabel(entry)}` };
+				}
+				if (processAlive(ready)) {
+					return { ok: false, reason: `launched node ${nodeLabel(entry)} (pid ${ready.pid}) is still running` };
+				}
+			}
+			const keys = new Set([entry.attempt_id, entry.instance_id].filter((k): k is string => Boolean(k)));
+			for (const key of keys) {
+				if (pathEntryExists(commandProcessGroupPath(sessionDir, key))) {
+					return { ok: false, reason: `unexpected command process-group record exists for ${nodeLabel(entry)}` };
+				}
+				if (pathEntryExists(resultPath(sessionDir, key))) {
+					return { ok: false, reason: `unexpected result record exists for ${nodeLabel(entry)}` };
+				}
+			}
+		}
+		return { ok: true };
+	} catch (error) {
+		return { ok: false, reason: errorMessage(error) };
+	}
+}
+
+export function isFactoryManagedRun(
+	deps: Pick<ObservationDeps, "store" | "defaultCoordinationPath">,
+	taskId: string,
+	cwd?: string,
+	loadedManifest?: BootstrapManifest,
+): boolean {
+	if (isFactoryTaskId(taskId)) return true;
+	let manifest = loadedManifest;
+	if (!manifest) {
+		try { manifest = deps.store.load(taskId, cwd, true); } catch { /* inspect sidecars directly */ }
+	}
+	if (manifest?.factory_managed !== undefined) return true;
+	const candidates: string[] = [
+		join(deps.store.indexRoot, `${taskId}.json`),
+		deps.store.factoryRunIndexPath(taskId),
+	];
+	const sessionDir = manifest?.session_dir ?? (cwd ? join(resolve(cwd), ".pi", "agent-sessions", taskId) : undefined);
+	if (sessionDir) {
+		candidates.push(join(sessionDir, "manifest.json"), factoryRunPath(sessionDir));
+	}
+	const coordPaths = new Set<string>([deps.defaultCoordinationPath()]);
+	for (const candidate of candidates) {
+		if (!existsSync(candidate)) continue;
+		const isFactorySidecar = candidate.endsWith("factory-run.json") || candidate.includes(`${sep}factory-runs${sep}`);
+		if (isFactorySidecar) return true;
+		try {
+			const raw = readJson<Record<string, unknown>>(candidate);
+			if (raw?.factory_managed !== undefined) return true;
+		} catch {
+			// Ignore unreadable non-sidecar manifest candidates here so remaining candidates/coord DB are still checked.
+		}
+	}
+	for (const coordPath of coordPaths) {
+		if (readCoordManagedRun(coordPath, { taskId }).found) return true;
+	}
+	return false;
+}
+
+export function assertNotFactoryRequestId(
+	deps: Pick<ObservationDeps, "store" | "defaultCoordinationPath">,
+	requestId: string,
+): void {
+	if (isFactoryRequestId(requestId)) {
+		throw new Error(`Refusing direct bootstrap_generate of factory-managed request_id "${requestId}"`);
+	}
+	const requestDigest = createHash("sha256").update(requestId).digest("hex");
+	const requestPath = join(deps.store.indexRoot, `request-${requestDigest}.json`);
+	if (existsSync(requestPath)) {
+		let existing: { task_id?: unknown; factory_managed?: unknown } | undefined;
+		try { existing = readJson<{ task_id?: unknown; factory_managed?: unknown }>(requestPath); }
+		catch { throw new Error("Unreadable request reservation record"); }
+		if (existing?.factory_managed !== undefined || (typeof existing?.task_id === "string" && isFactoryManagedRun(deps, existing.task_id))) {
+			throw new Error(`Refusing direct bootstrap_generate replay of factory-managed request_id "${requestId}"`);
+		}
+	}
+	const coordCheck = readCoordManagedRun(deps.defaultCoordinationPath(), { requestIdDigest: requestDigest });
+	if (coordCheck.found) {
+		throw new Error(`Refusing direct bootstrap_generate replay of factory-managed request_id "${requestId}" across state roots`);
+	}
+}
+
+export function assertSafeManagedFallbackManifest(
+	deps: Pick<ObservationDeps, "store" | "defaultCoordinationPath">,
+	taskId: string,
+	cwd?: string,
+): void {
+	if (!cwd || existsSync(join(deps.store.indexRoot, `${taskId}.json`))) return;
+	const sessionDir = join(cwd, ".pi", "agent-sessions", taskId);
+	const safeEntryExists = (p: string): boolean => {
+		try { return pathEntryExists(p); }
+		catch { return true; }
+	};
+	const managed = isFactoryTaskId(taskId)
+		|| safeEntryExists(factoryRunPath(sessionDir))
+		|| safeEntryExists(deps.store.factoryRunIndexPath(taskId))
+		|| readCoordManagedRun(deps.defaultCoordinationPath(), { taskId }).found;
+	if (!managed) return;
+	const localManifestPath = join(sessionDir, "manifest.json");
+	let exists = false;
+	try {
+		assertNoSymlinkPath(localManifestPath);
+		exists = pathEntryExists(localManifestPath);
+	} catch (error) {
+		throw new ManagedManifestContradictionError(`Unable to inspect run manifest.json: ${errorMessage(error)}`);
+	}
+	if (!exists) return;
+	try {
+		readRegularJsonNoSymlink<unknown>(localManifestPath, "run manifest.json");
+	} catch (error) {
+		if (error instanceof SyntaxError) {
+			throw new ManagedManifestContradictionError("Malformed JSON in run manifest.json");
+		}
+		throw new ManagedManifestContradictionError(errorMessage(error));
+	}
+}
+
+export function cancelIdentity(
+	manifest: BootstrapManifest,
+	entry: AgentLaunch,
+	attemptId = manifest.review_plan ? undefined : entry.attempt_id,
+): CancelIdentity {
+	return {
+		run_id: manifest.task_id,
+		node_id: entry.node_id,
+		persona_name: entry.persona_name,
+		...(attemptId !== undefined ? { attempt_id: attemptId } : {}),
+		instance_id: entry.instance_id,
+	};
+}
+
+/** Read-only derivation of an interrupted standalone launching manifest from durable markers. Never writes. */
+export function observeStandaloneLaunching(indexRoot: string, manifest: BootstrapManifest): BootstrapManifest {
+	if (manifest.status !== "launching") return manifest;
+	if (lockHeld(join(indexRoot, manifest.task_id))) return manifest; // a live launch is in progress
+	const available = !manifest.session_dir_removed;
+	let released = false;
+	try {
+		const release = available ? readJson<{ task_id: string; token: string }>(join(manifest.session_dir, "release.json")) : undefined;
+		released = release?.task_id === manifest.task_id && release.token === manifest.token;
+	} catch { /* no release marker */ }
+	manifest.reconciled = true;
+	if (released) {
+		for (const entry of manifest.pane_manifest) if (entry.status !== "closed") entry.status = "released";
+		manifest.status = "applied";
+		manifest.phase = "released";
+		manifest.error = "Launcher was interrupted after work was released; state reconciled from release marker";
+	} else {
+		manifest.error = `Launcher was interrupted before work was released (last phase: ${manifest.phase}); partial tabs need bootstrap_cleanup`;
+		manifest.status = "error";
+		manifest.phase = "interrupted";
+	}
+	return manifest;
+}
+
+/** The single read-only evidence check behind a factory-managed run's observed state and its verified version binding. */
+export function managedReleaseCheck(
+	store: SessionStore,
+	manifest: BootstrapManifest,
+): ReturnType<typeof inspectFactoryReleaseState> {
+	return inspectFactoryReleaseState({
+		taskId: manifest.task_id,
+		token: manifest.token,
+		sessionDir: manifest.session_dir,
+		sessionDirRemoved: manifest.session_dir_removed,
+		primaryMeta: manifest.factory_managed,
+		indexRunPath: store.factoryRunIndexPath(manifest.task_id),
+	});
+}
+
+/**
+ * The factory binding of a managed run that its own evidence verifies: run-local manifest, sidecar and index agree with the claimed identity and the
+ * durable attempt and input records record the same bound version. Read-only. The claimed manifest is never proof by itself, so `undefined` means the
+ * claimed factory, version and state database are unverified and must not be followed or presented as definitive.
+ */
+export function verifiedFactoryBinding(
+	store: SessionStore,
+	manifest: BootstrapManifest,
+): { factory_id: string; bound_version: string; state_db_path: string } | undefined {
+	if (manifest.factory_managed === undefined) return undefined;
+	return managedReleaseCheck(store, manifest).verified_binding;
+}
+
+export function observeManagedManifest(store: SessionStore, manifest: BootstrapManifest): BootstrapManifest {
+	const observed: BootstrapManifest = {
+		...manifest,
+		pane_manifest: manifest.pane_manifest.map(entry => ({ ...entry })),
+	};
+	const activeLaunch = observed.status === "launching" && lockHeld(join(store.indexRoot, observed.task_id));
+	const check = managedReleaseCheck(store, observed);
+	if (observed.status === "launching") {
+		if (activeLaunch) {
+			const validActiveState = !observed.session_dir_removed && (
+				check.kind === "held"
+				|| check.kind === "released"
+				|| (check.kind === "uncertain" && check.marker_publication_pending === true)
+			);
+			if (validActiveState) {
+				return observed;
+			}
+			observed.status = "error";
+			observed.phase = "uncertain";
+			observed.error = `Factory release state is uncertain: ${
+				observed.session_dir_removed
+					? "Contradictory session_dir_removed flag during active factory launch"
+					: (check.reason ?? "contradictory or incomplete durable evidence")
+			} (inspect via /factory inspect)`;
+			return observed;
+		}
+		observed.reconciled = true;
+		if (check.kind === "released") {
+			for (const entry of observed.pane_manifest) if (entry.status !== "closed") entry.status = "released";
+			observed.status = "applied";
+			observed.phase = "released";
+			observed.error = "Launcher was interrupted after work was released; state reconciled from factory and release evidence";
+		} else if (check.kind === "held" || check.kind === "historical_non_release") {
+			observed.status = "error";
+			observed.phase = "held";
+			observed.error = check.attempt_state === "failed_before_release"
+				? "Factory launch failed before release authorization; capacity holds remain active (inspect via /factory inspect)"
+				: "Factory launch was interrupted before release authorization; capacity holds remain active (inspect via /factory inspect)";
+		} else {
+			observed.status = "error";
+			observed.phase = "uncertain";
+			observed.error = `Factory release state is uncertain: ${check.reason ?? "contradictory or incomplete durable evidence"} (inspect via /factory inspect)`;
+		}
+		return observed;
+	}
+	if (observed.status === "applied") {
+		if (check.kind !== "released") {
+			observed.status = "error";
+			observed.phase = "uncertain";
+			observed.error = `Factory release state is uncertain: ${check.reason ?? "durable factory release proof is inconsistent"} (inspect via /factory inspect)`;
+		}
+		return observed;
+	}
+	if (observed.status === "error") {
+		if (check.kind === "held" || check.kind === "historical_non_release") {
+			if (observed.phase === "interrupted") {
+				observed.phase = "held";
+				observed.error = "Factory launch was interrupted before release authorization; capacity holds remain active (inspect via /factory inspect)";
+			}
+			return observed;
+		}
+		observed.status = "error";
+		observed.phase = "uncertain";
+		observed.error = `Factory release state is uncertain: ${check.reason ?? "persisted error manifest contradicts durable factory release evidence"} (inspect via /factory inspect)`;
+		return observed;
+	}
+	if (observed.status === "cleaned") {
+		observed.status = "error";
+		observed.phase = "uncertain";
+		observed.error = `Factory release state is uncertain: invalid cleaned status on factory-managed run${check.reason ? ` (${check.reason})` : ""} (inspect via /factory inspect)`;
+		return observed;
+	}
+	return observed;
+}
+
+/**
+ * Read-only manifest observation shared by status, recover(inspect), list, and graph uses.
+ * Standalone runs keep marker-only observation; factory-managed runs verify durable
+ * factory/coordination SQLite proof and release.json without ever mutating state.
+ */
+export function observeManifest(
+	deps: Pick<ObservationDeps, "store" | "defaultCoordinationPath">,
+	manifest: BootstrapManifest,
+): BootstrapManifest {
+	if (!isFactoryManagedRun(deps, manifest.task_id, manifest.project_cwd, manifest)) {
+		return observeStandaloneLaunching(deps.store.indexRoot, manifest);
+	}
+	return observeManagedManifest(deps.store, manifest);
+}
+
+export function decisionAttemptRiskLane(
+	manifest: BootstrapManifest,
+	entry: AgentLaunch,
+	number: number,
+	liveIfNoAfterSnapshot: boolean,
+	fileHashCache?: Map<string, SnapshotFileCacheEntry>,
+): RiskLaneAssessment | undefined {
+	if (!manifest.lanes || manifest.session_dir_removed) return undefined;
+	const loop = reviewLoopFor(manifest.review_plan, entry.instance_id);
+	if (!loop || loop.reviewer !== entry.instance_id) return undefined;
+	return assessRiskLane({
+		sessionDir: manifest.session_dir,
+		runId: manifest.task_id,
+		projectCwd: manifest.project_cwd,
+		lanes: manifest.lanes,
+		reviewerInstance: loop.reviewer,
+		reviewerNodeId: entry.node_id,
+		attempt: number,
+		liveIfNoAfterSnapshot,
+		...(fileHashCache ? { fileHashCache } : {}),
+	});
+}
+
+export function readAttemptWriteScope(
+	manifest: BootstrapManifest,
+	entry: AgentLaunch,
+	number: number,
+	agentExecution?: ExecutionState,
+): { assessment?: WriteScopeAssessment; error?: string } {
+	if (manifest.session_dir_removed) return {};
+	const key = attemptKey(manifest.review_plan, entry.instance_id, number);
+	const allowed = entry.write_scope_paths ?? entry.write_paths ?? [];
+	const mode = writeScopeModeOf(manifest);
+	const rec = readWriteScopeRecordSafe(manifest.session_dir, key);
+	if (rec.exists) {
+		if (rec.error) {
+			return {
+				assessment: {
+					version: 1,
+					mode,
+					status: "unknown",
+					allowed_paths: allowed,
+					changed_paths: [],
+					violations: [],
+					attributable: false,
+					reason: rec.error,
+					error: rec.error,
+				},
+				error: `${nodeLabel(entry)}: ${rec.error}`,
+			};
+		}
+		return { assessment: rec.record!.assessment };
+	}
+	const before = readWriteScopeBeforeSafe(manifest.session_dir, key);
+	if (!before.exists) return {};
+	if (before.error) {
+		return {
+			assessment: {
+				version: 1,
+				mode,
+				status: "unknown",
+				allowed_paths: allowed,
+				changed_paths: [],
+				violations: [],
+				attributable: false,
+				reason: before.error,
+				error: before.error,
+			},
+			error: `${nodeLabel(entry)}: ${before.error}`,
+		};
+	}
+	if (agentExecution && agentExecution !== "running" && agentExecution !== "waiting" && agentExecution !== "pending") {
+		return {
+			assessment: {
+				version: 1,
+				mode,
+				status: "unknown",
+				allowed_paths: allowed,
+				changed_paths: [],
+				violations: [],
+				attributable: false,
+				reason: "After-attempt snapshot was not recorded",
+			},
+		};
+	}
+	return {};
+}
+
+/** Reports and status read the same attempt-scoped, identity-checked records. */
+export function reviewAttempt(
+	manifest: BootstrapManifest,
+	entry: AgentLaunch,
+	number: number,
+	loop: ReviewLoop,
+): ReportReviewHistory["attempts"][number] | undefined {
+	const key = attemptKey(manifest.review_plan, entry.instance_id, number);
+	const expected = { ...expectationFor(manifest, entry), attempt_id: key };
+	const resultFile = resultPath(manifest.session_dir, key);
+	if (existsSync(resultFile)) {
+		let result: BootstrapResult;
+		try { ({ result } = parseCompletion(readJson<unknown>(resultFile), expected)); }
+		catch (error) { throw new Error(`${nodeLabel(entry)} attempt ${number}: ${errorMessage(error)}`); }
+		const route = entry.instance_id === loop.reviewer ? reviewVerdict(loop, result) : undefined;
+		const verdict = route && loop[route];
+		const risk_lane = decisionAttemptRiskLane(manifest, entry, number, false);
+		const writeScope = readAttemptWriteScope(manifest, entry, number, executionFromResult(result.status).state);
+		return { number, state: executionFromResult(result.status).state, summary: result.summary, ...(verdict ? { verdict } : {}), ...(risk_lane ? { risk_lane } : {}), ...(writeScope.assessment ? { write_scope: writeScope.assessment } : {}) };
+	}
+	const dispositionFile = dispositionPath(manifest.session_dir, key);
+	if (existsSync(dispositionFile)) {
+		try {
+			const disposition = parseDisposition(readJson<unknown>(dispositionFile), expected);
+			const risk_lane = decisionAttemptRiskLane(manifest, entry, number, false);
+			const writeScope = readAttemptWriteScope(manifest, entry, number, disposition.state);
+			return { number, state: disposition.state, summary: disposition.reason, ...(risk_lane ? { risk_lane } : {}), ...(writeScope.assessment ? { write_scope: writeScope.assessment } : {}) };
+		} catch (error) { throw new Error(`${nodeLabel(entry)} attempt ${number}: ${errorMessage(error)}`); }
+	}
+}
+
+export function readCancelledRejection(
+	manifest: BootstrapManifest,
+	entry: AgentLaunch,
+	loop: ReviewLoop,
+	attemptId: string,
+	result: BootstrapResult,
+	finalization?: ReturnType<typeof readFinalization>,
+): Disposition | undefined {
+	if (entry.instance_id !== loop.reviewer) return;
+	const file = dispositionPath(manifest.session_dir, attemptId);
+	if (!existsSync(file)) return;
+	finalization ??= readFinalization(manifest.session_dir, manifest.task_id, loop, entry.instance_id, manifest.topology, manifest.version);
+	if (finalization?.finalized_by !== "dispatcher" || finalization.attempt_id !== attemptId || reviewVerdict(loop, result) !== "reject") return;
+	const disposition = parseDisposition(readJson<unknown>(file), { ...expectationFor(manifest, entry), attempt_id: attemptId });
+	if (disposition.state === "cancelled") return disposition;
+}
+
+/** Resolve one agent's ownership status and surface any corrupt, foreign, or unsupported ownership record as an error. */
+export function resolveAgentOwnershipStatus(params: {
+	manifest: BootstrapManifest;
+	entry: AgentLaunch;
+	label: string;
+	roster: Array<Pick<RosterEntry, "instance_id" | "node_id" | "persona_name" | "kind">>;
+	completion: WorkerCompletion | undefined;
+	disposition: Disposition | undefined;
+	state: AgentState;
+	workerErrors: string[];
+	now: number;
+}): void {
+	const { manifest, entry, label, roster, completion, disposition, state, workerErrors, now } = params;
+	const ownFile = ownershipPath(manifest.session_dir, entry.instance_id);
+	if (!entry.write_paths?.length && !entry.read_paths?.length && !entry.ownership_wait_for?.length && !existsSync(ownFile)) return;
+	let ownRecord: OwnershipAdmissionRecord | undefined;
+	if (existsSync(ownFile)) {
+		try {
+			ownRecord = parseOwnershipRecord(readJson<unknown>(ownFile), expectationFor(manifest, entry));
+		} catch (error) {
+			const message = `unusable ownership record: ${errorMessage(error)}`;
+			state.error ??= message;
+			workerErrors.push(`${label}: ${message}`);
+		}
+	}
+	if ((completion && (!reviewLoopFor(manifest.review_plan, entry.instance_id) || !entry.write_paths?.length || state.finalized)) || (disposition && disposition.state !== "needs_attention")) {
+		state.ownership_status = "released";
+	} else if (entry.ownership_wait_for?.length && ownRecord?.state !== "admitted" && ownRecord?.state !== "released") {
+		const evalOwn = evaluateOwnershipDependencies({
+			sessionDir: manifest.session_dir,
+			taskId: manifest.task_id,
+			token: manifest.token,
+			waitingFor: entry.ownership_wait_for,
+			topology: manifest.topology,
+			reviewPlan: manifest.review_plan,
+			lanes: manifest.lanes,
+			instanceId: entry.instance_id,
+			roster,
+			nowMs: now,
+		});
+		if (!evalOwn.admitted) {
+			state.ownership_waiting_on = evalOwn.waiting_on;
+			state.ownership_status = evalOwn.waiting_on.some(w => w.status === "uncertain") ? "held_uncertain" : "waiting";
+		} else if (ownRecord) {
+			state.ownership_status = ownRecord.state;
+		}
+	} else if (ownRecord) {
+		state.ownership_status = ownRecord.state;
+	}
+}
+
+export function steeringProjection(
+	manifest: BootstrapManifest,
+	agents: AgentState[],
+	outcome: RunOutcome,
+): SteeringProjection | undefined {
+	if (manifest.session_dir_removed) return { available: false, unavailable_reason: "session_dir_removed" };
+	const cancelled = readRunCancelRecordSafe(manifest.session_dir, manifest.task_id);
+	// observeRunStatus already reports corrupt cancellation evidence as a worker error; projection must not hide that existing status.
+	const runContext: SteeringRunContext = {
+		status: manifest.status,
+		phase: manifest.phase,
+		session_dir_removed: false,
+		run_cancelled: Boolean(cancelled.record),
+		outcome_terminal: outcome.terminal,
+		outcome_state: outcome.state,
+	};
+	const nodesByInstance = new Map<string, SteeringNodeState>();
+	for (const agent of agents) {
+		nodesByInstance.set(agent.instance_id, {
+			node_id: agent.node_id,
+			instance_id: agent.instance_id,
+			kind: agent.kind,
+			execution: agent.execution,
+			parked: agent.parked,
+			finalized: agent.finalized,
+			wait_reason: agent.wait_reason === "human" ? "human" : undefined,
+			cancelling: agent.cancelling,
+			state: agent.state,
+			error: agent.error,
+		});
+	}
+	let records: ReturnType<typeof readSteeringRecords>;
+	try {
+		records = readSteeringRecords(manifest.session_dir, { task_id: manifest.task_id, run_token: manifest.token });
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException)?.code === "ENOENT" && !existsSync(manifest.session_dir)) {
+			return { available: false, unavailable_reason: "session_dir_removed" };
+		}
+		return {
+			available: false,
+			unavailable_reason: "run_evidence_unavailable",
+			error: scrubSteeringNoteText(errorMessage(error), {
+				maxChars: STEERING_DISPLAY_MAX_CHARS,
+				blockedPaths: [manifest.project_cwd, manifest.session_dir],
+				redactGenericPaths: true,
+			}),
+		};
+	}
+	const projected = projectSteeringNotes(records, runContext, nodesByInstance);
+	if (projected.length === 0) return undefined;
+	const summary = summarizeSteeringProjection({
+		projected,
+		blockedPaths: [manifest.project_cwd, manifest.session_dir],
+		nodeIds: manifest.pane_manifest.map(entry => entry.node_id),
+	});
+	const byNode = new Map(summary.nodes.map(node => [node.node_id, node]));
+	for (const agent of agents) {
+		const nodeCounts = byNode.get(agent.node_id);
+		agent.pending_steering = nodeCounts?.pending ?? 0;
+		agent.consumed_steering = nodeCounts?.consumed ?? 0;
+	}
+	return summary;
+}
+
+/**
+ * Unified delivery-settlement rule for a durable success result:
+ * - Unknown/unsupported delivery states always fail closed.
+ * - Unrouted (`routes.length === 0`): settled when persisted delivery is final (`not_required` or `sent`),
+ *   or when `pending` and the agent has already exited (a still-live agent may still be finishing bookkeeping).
+ * - Routed (`routes.length > 0`): a still-live agent with `pending` or `failed` delivery must not be closed mid-write;
+ *   otherwise every outgoing route must be recorded as delivered or demonstrably claimed/accepted by its successor.
+ */
+export function completionDeliverySettled(
+	sessionDir: string,
+	manifest: BootstrapManifest,
+	agent: AgentState,
+	completion: WorkerCompletion,
+	routes: Array<{ instance: string; attempt: number }>,
+	exited: boolean,
+): { settled: boolean; waitReason?: string } {
+	const delivery = completion.delivery as string;
+	if (routes.length === 0) {
+		if (delivery === "not_required" || delivery === "sent") return { settled: true };
+		if (delivery === "pending") {
+			return exited
+				? { settled: true }
+				: { settled: false, waitReason: `Automatic cleanup has not run yet: waiting for ${agent.node_id} delivery to settle while its agent is still live.` };
+		}
+	}
+	if (routes.length === 0 || (delivery !== "pending" && delivery !== "sent" && delivery !== "not_required" && delivery !== "failed")) {
+		return {
+			settled: false,
+			waitReason: `Automatic cleanup has not run yet: ${agent.node_id} delivery state is ${JSON.stringify(delivery)}.`,
+		};
+	}
+
+	if (!exited && (delivery === "pending" || delivery === "failed")) {
+		return {
+			settled: false,
+			waitReason: `Automatic cleanup has not run yet: waiting for ${agent.node_id} delivery (${delivery}) to settle while its agent is still live.`,
+		};
+	}
+
+	const perEdge = manifest.topology === "graph" || Boolean(manifest.review_plan);
+	const unsettledTargets: string[] = [];
+	for (const route of routes) {
+		const delivered = perEdge
+			? completion.edge_deliveries?.[route.instance]?.state === "sent"
+			: delivery === "sent";
+		if (delivered) continue;
+
+		if (perEdge && completion.identity) {
+			if (reviewDeliveryClaimed(sessionDir, completion, [route])) continue;
+		} else {
+			const claimFile = handoffClaimPath(sessionDir, route.instance);
+			if (existsSync(claimFile)) {
+				const destEntry = manifest.pane_manifest.find(item => item.instance_id === route.instance);
+				let claim;
+				try {
+					claim = parseHandoffClaim(readJson<unknown>(claimFile), {
+						run_id: manifest.task_id,
+						source_instance_id: completion.identity?.instance_id ?? agent.instance_id,
+						destination: {
+							instance_id: route.instance,
+							...(destEntry ? { node_id: destEntry.node_id, attempt_id: destEntry.attempt_id } : {}),
+						},
+					});
+				} catch (error) {
+					return {
+						settled: false,
+						waitReason: `Automatic cleanup is blocked: unreadable or mismatched handoff acceptance ${claimFile} (${errorMessage(error)}).`,
+					};
+				}
+				if (completion.identity) {
+					if (isLegacyClaim(claim)) {
+						return {
+							settled: false,
+							waitReason: `Automatic cleanup is blocked: handoff acceptance ${claimFile} is missing source attempt ${completion.identity.attempt_id}.`,
+						};
+					}
+					if (claim.source.attempt_id !== completion.identity.attempt_id || claim.source.instance_id !== completion.identity.instance_id) {
+						return {
+							settled: false,
+							waitReason: `Automatic cleanup is blocked: handoff acceptance ${claimFile} names source ${claim.source.attempt_id} instead of ${completion.identity.attempt_id}.`,
+						};
+					}
+					if (claim.input_digest !== inputDigest(completion.result)) {
+						return {
+							settled: false,
+							waitReason: `Automatic cleanup is blocked: handoff acceptance ${claimFile} input digest does not match saved result.`,
+						};
+					}
+				}
+				continue;
+			}
+		}
+
+		const targetNode = manifest.pane_manifest.find(item => item.instance_id === route.instance)?.node_id ?? route.instance;
+		unsettledTargets.push(targetNode);
+	}
+	if (unsettledTargets.length) {
+		return {
+			settled: false,
+			waitReason: `Automatic cleanup has not run yet: ${agent.node_id} handoff to ${unsettledTargets.join(", ")} has not settled; resolve with bootstrap_recover or bootstrap_cleanup.`,
+		};
+	}
+	return { settled: true };
+}
+
+/** Pure read-only evaluation of whether a run qualifies for automatic cleanup. Never mutates or cleans. */
+export function evaluateAutomaticCleanup(
+	deps: Pick<ObservationDeps, "store" | "now" | "defaultCoordinationPath">,
+	{ manifest, agents, outcome, worker_errors, delivery_errors }: RunStatus,
+): { ready: boolean; waitReason?: string; transientWait?: boolean; settleRemainingMs?: number } {
+	if (isFactoryManagedRun(deps, manifest.task_id, manifest.project_cwd, manifest)) {
+		return { ready: false };
+	}
+	if (manifest.cleanup_policy?.mode !== "on_success" || manifest.status !== "applied" || manifest.session_dir_removed ||
+		manifest.cleanup_errors?.length || !outcome.terminal || outcome.state !== "succeeded" || !agents.length) {
+		return { ready: false };
+	}
+	if (worker_errors.length) return { ready: false, waitReason: "Automatic cleanup has not run: agent errors have not settled; resolve with bootstrap_recover or bootstrap_cleanup." };
+	if (delivery_errors.length) return { ready: false, waitReason: "Automatic cleanup has not run: delivery errors have not settled; resolve with bootstrap_recover or bootstrap_cleanup." };
+
+	const { task_id, session_dir } = manifest;
+	if (existsSync(join(session_dir, "abort.json")) || readFailFast(session_dir, task_id, manifest.token).record) {
+		return { ready: false, waitReason: "Automatic cleanup is blocked by an abort or fail-fast record." };
+	}
+	const runCancelRequested = existsSync(runCancelPath(session_dir));
+
+	const now = deps.now();
+	const settleMs = manifest.cleanup_policy.settle_ms;
+	let latestCompletedAt = -Infinity;
+	const loopCancelRequestedAt: number[] = [];
+	let settleWindowPending = false;
+	let maxSettleRemainingMs = 0;
+
+	for (let index = 0; index < manifest.pane_manifest.length; index++) {
+		const entry = manifest.pane_manifest[index];
+		const agent = agents[index];
+		const loop = reviewLoopFor(manifest.review_plan, entry.instance_id);
+		if (agent.execution !== "succeeded" || agent.parked || agent.error || (loop && !agent.finalized)) {
+			return {
+				ready: false,
+				waitReason: agent.parked || (loop && !agent.finalized)
+					? `Automatic cleanup has not run yet: waiting for review loop on ${agent.node_id} to finalize.`
+					: `Automatic cleanup has not run yet: ${agent.node_id} is not settled.`,
+			};
+		}
+		if (!/^a[0-9]+-[a-z0-9-]+$/.test(entry.instance_id) || entry.label !== `${task_id}:${entry.instance_id}`) {
+			return { ready: false };
+		}
+		try {
+			const cancelInfo = readCancelRecordSafe(session_dir, cancelIdentity(manifest, entry));
+			if (cancelInfo.error) return { ready: false };
+			const attempt = attemptNumber(agent.attempt_id);
+			const key = attemptKey(manifest.review_plan, entry.instance_id, attempt);
+			const { claim, error } = readOutcomeClaimSafe(session_dir, cancelIdentity(manifest, entry, agent.attempt_id), key);
+			if (error || claim?.outcome === "cancelled" || ((runCancelRequested || cancelInfo.record) && claim?.outcome !== "completed")) {
+				return { ready: false, waitReason: `Automatic cleanup is blocked by cancellation state on ${agent.node_id}.` };
+			}
+			const completion = parseCompletion(readJson<unknown>(resultPath(session_dir, key)), {
+				...expectationFor(manifest, entry), attempt_id: agent.attempt_id,
+			});
+			if (completion.result.status !== "success" || existsSync(dispositionPath(session_dir, key))) return { ready: false };
+			const ready = parseWorkerReady(readJson<unknown>(readyPath(session_dir, entry.instance_id)));
+			const exited = (ready.task_id === task_id && ready.token === manifest.token && ready.instance_id === entry.instance_id && !processAlive(ready))
+				|| entry.status === "closed";
+			const completedAt = Date.parse(completion.completed_at);
+			if (Number.isFinite(completedAt)) latestCompletedAt = Math.max(latestCompletedAt, completedAt);
+			if (cancelInfo.record && loop && (!cancelInfo.record.identity.attempt_id || cancelInfo.record.identity.attempt_id === agent.attempt_id)) {
+				const requestedAt = Date.parse(cancelInfo.record.requested_at);
+				if (!Number.isFinite(requestedAt)) return { ready: false };
+				loopCancelRequestedAt.push(requestedAt);
+			}
+
+			const outbound = outboundEdgesOf(manifest.pane_manifest, entry.instance_id);
+			const routes = manifest.review_plan && completion.identity
+				? reviewRoutes(session_dir, completion.identity, manifest.review_plan, completion.result, outbound)
+				: outbound.map(instance => ({ instance, attempt: 1 }));
+			if (loop?.reviewer === entry.instance_id && reviewVerdict(loop, completion.result) !== "approve") return { ready: false };
+
+			const delivery = completionDeliverySettled(session_dir, manifest, agent, completion, routes, exited);
+			if (!delivery.settled) return { ready: false, waitReason: delivery.waitReason };
+
+			if (!exited && (!Number.isFinite(completedAt) || now - completedAt < settleMs)) {
+				settleWindowPending = true;
+				const remaining = Number.isFinite(completedAt) ? Math.max(1, settleMs - (now - completedAt)) : settleMs;
+				maxSettleRemainingMs = Math.max(maxSettleRemainingMs, remaining);
+			}
+		} catch {
+			return { ready: false };
+		}
+	}
+	if (settleWindowPending) {
+		return {
+			ready: false,
+			waitReason: "Automatic cleanup has not run yet: within the cleanup settle window (cleanup_settle_ms).",
+			transientWait: true,
+			settleRemainingMs: maxSettleRemainingMs,
+		};
+	}
+	if (!loopCancelRequestedAt.every(requestedAt => Number.isFinite(latestCompletedAt) && requestedAt >= latestCompletedAt)) {
+		return { ready: false };
+	}
+	return { ready: true };
+}
+
+/**
+ * Passive, read-only status derivation from durable run records.
+ * Never repairs, writes files, or auto-cleans unless explicit `repair` hooks are supplied
+ * by the separate repair seam (`repair-cleanup.ts`).
+ */
+export function observeRunStatus(
+	deps: ObservationDeps,
+	manifest: BootstrapManifest,
+	repair?: StandaloneStatusRepair,
+): RunStatus {
+	const factoryManaged = isFactoryManagedRun(deps, manifest.task_id, manifest.project_cwd, manifest);
+	const results: BootstrapResult[] = [];
+	const pending: string[] = [];
+	const deliveryErrors: string[] = [];
+	const workerErrors: string[] = [];
+	const recoveryErrors = deps.store.readLaunchHandlesError(manifest);
+	if (recoveryErrors.length) {
+		const existing = new Set(manifest.cleanup_errors ?? []);
+		manifest.cleanup_errors = [...(manifest.cleanup_errors ?? [])];
+		for (const err of recoveryErrors) {
+			if (!existing.has(err)) {
+				manifest.cleanup_errors.push(err);
+				existing.add(err);
+			}
+			workerErrors.push(`run: ${err}`);
+		}
+	}
+	const agents: AgentState[] = [];
+	const humanWaits = new Set<string>();
+	const unsettledReviews = new Set<string>();
+	const closedReviewEdges = new Map<string, NonNullable<ReturnType<typeof blockedReviewForwardEdge>>>();
+	let settledAttention = 0;
+	const available = !manifest.session_dir_removed;
+	const reviewAttempts = new Map<string, ReturnType<typeof currentAttempt>>();
+	const reviewErrors = new Map<string, string>();
+	const finalizationErrors = new Set<string>();
+	if (available && manifest.review_plan) for (const entry of manifest.pane_manifest) {
+		try {
+			let att = currentAttempt(manifest, entry);
+			const loop = reviewLoopFor(manifest.review_plan, entry.instance_id);
+			try {
+				const finalization = loop ? readFinalization(manifest.session_dir, manifest.task_id, loop, entry.instance_id, manifest.topology, manifest.version) : undefined;
+				if (finalization && att && attemptNumber(finalization.attempt_id) < att.number) {
+					att = { ...att, number: attemptNumber(finalization.attempt_id) };
+				}
+			} catch { finalizationErrors.add(entry.instance_id); /* validated below per-agent */ }
+			reviewAttempts.set(entry.instance_id, att);
+		} catch (error) { reviewErrors.set(entry.instance_id, errorMessage(error)); }
+	}
+
+	const keyFor = (entry: AgentLaunch) => attemptKey(manifest.review_plan, entry.instance_id, reviewAttempts.get(entry.instance_id)?.number);
+
+	// A node is settled once it has a result, or a record that it never executed: a successor's undelivered handoff no longer matters then.
+	const finished = new Set(manifest.pane_manifest.filter(entry => available && (existsSync(resultPath(manifest.session_dir, keyFor(entry))) || existsSync(dispositionPath(manifest.session_dir, keyFor(entry))))).map(entry => entry.instance_id));
+	const processStateOf = (entry: (typeof manifest.pane_manifest)[number]): "alive" | "exited" | "unknown" => {
+		const readyFile = readyPath(manifest.session_dir, entry.instance_id);
+		if (!available || !existsSync(readyFile)) return "unknown";
+		try {
+			const ready = parseWorkerReady(readJson<unknown>(readyFile));
+			if (ready.task_id === manifest.task_id && ready.token === manifest.token && ready.instance_id === entry.instance_id) return processAlive(ready) ? "alive" : "exited";
+		} catch { /* unreadable readiness is not proof of life */ }
+		return "unknown";
+	};
+	const exited = (entry: (typeof manifest.pane_manifest)[number]): boolean => entry.status !== "closed" && processStateOf(entry) === "exited";
+	const now = deps.now();
+	const nowIso = new Date(now).toISOString();
+	const livenessTimeoutMs = manifest.liveness_timeout_ms ?? DEFAULT_LIVENESS_MS;
+	const roster = manifest.pane_manifest.map(item => ({ instance_id: item.instance_id, node_id: item.node_id, persona_name: item.persona_name, ...(item.kind ? { kind: item.kind } : {}) }));
+	const entryByInstance = new Map(manifest.pane_manifest.map(item => [item.instance_id, item]));
+	const deadFeedbackTargets = new Map<string, string>();
+	const deadFeedbackMembers = new Set<string>();
+	const failFastInfo = available ? readFailFast(manifest.session_dir, manifest.task_id, manifest.token) : {};
+	if (failFastInfo.error) workerErrors.push(`run: ${failFastInfo.error}`);
+	const runCancelInfo = available ? readRunCancelRecordSafe(manifest.session_dir, manifest.task_id) : {};
+	if (runCancelInfo.error) workerErrors.push(`run: ${runCancelInfo.error}`);
+	// Handoff records, keyed by edge (`source->destination`): delivery (queued), acceptance and rejection are read from the durable records alone.
+	const handoffs = new Map<string, HandoffView>();
+	const revisionRejections = new Map<string, HandoffView>();
+	const sourceScope = (sourceId: string) => (manifest.topology === "graph" || manifest.review_plan ? sourceId : undefined);
+	if (available) for (const entry of manifest.pane_manifest) {
+		for (const sourceId of (reviewAttempts.get(entry.instance_id)?.source ? [reviewAttempts.get(entry.instance_id)!.source!] : inboundEdgesOf(entry))) {
+			try {
+				const view = describeHandoff(manifest.session_dir, sourceId, keyFor(entry), { run_id: manifest.task_id, source_instance_id: sourceId, destination: { node_id: entry.node_id, instance_id: entry.instance_id, attempt_id: manifest.review_plan ? keyFor(entry) : entry.attempt_id }, version: expectedResultVersion(manifest) }, sourceScope(sourceId), entry.instance_id);
+				if (view) handoffs.set(`${sourceId}->${entry.instance_id}`, view);
+			} catch { /* one unreadable record must not hide the run */ }
+		}
+		const revLoop = reviewLoopFor(manifest.review_plan, entry.instance_id);
+		if (revLoop) {
+			const revSource = entry.instance_id === revLoop.target ? revLoop.reviewer : inboundEdgesOf(entry)[0];
+			const nextAttempt = (reviewAttempts.get(entry.instance_id)?.number ?? 1) + 1;
+			if (revSource && nextAttempt <= revLoop.max_revisions + 1) {
+				try {
+					const nextKey = attemptKey(manifest.review_plan, entry.instance_id, nextAttempt);
+					const view = describeHandoff(manifest.session_dir, revSource, nextKey, { run_id: manifest.task_id, source_instance_id: revSource, destination: { node_id: entry.node_id, instance_id: entry.instance_id, attempt_id: `${entry.instance_id}.${nextAttempt}` }, version: expectedResultVersion(manifest) }, sourceScope(revSource), entry.instance_id);
+					if (view?.rejections.length) revisionRejections.set(entry.instance_id, view);
+				} catch { /* one unreadable record must not hide the run */ }
+			}
+		}
+	}
+	const failFastCancelReason = failFastInfo.record
+		? `Cancelled by fail-fast policy after ${failFastInfo.record.cause.node_id} (${failFastInfo.record.cause.state}): ${failFastInfo.record.cause.reason}`
+		: undefined;
+	const isFailFastCancel = (reason: string): boolean =>
+		failFastCancelReason !== undefined && reason === failFastCancelReason;
+	type RouteCancellation =
+		| { settled: true; scope: "run" | "node"; reason: string }
+		| { settled: false };
+	const routeTargetCache = new Map<string, RouteCancellation>();
+	const inspectTargetCancellation = (target: string, targetAttempt: number): RouteCancellation => {
+		const targetKey = attemptKey(manifest.review_plan, target, targetAttempt);
+		const cached = routeTargetCache.get(targetKey);
+		if (cached) return cached;
+		const set = (value: RouteCancellation): RouteCancellation => { routeTargetCache.set(targetKey, value); return value; };
+		const targetEntry = entryByInstance.get(target);
+		if (!targetEntry) return set({ settled: false });
+		if (reviewErrors.has(target)) return set({ settled: false });
+		const resFile = resultPath(manifest.session_dir, targetKey);
+		if (existsSync(resFile)) return set({ settled: false });
+		if (failFastInfo.error || runCancelInfo.error || targetEntry.error) return set({ settled: false });
+		const failure = manifest.review_plan && !existsSync(join(manifest.session_dir, `${targetKey}.error.json`)) && targetAttempt === 1
+			? join(manifest.session_dir, `${targetEntry.instance_id}.error.json`)
+			: join(manifest.session_dir, `${targetKey}.error.json`);
+		if (existsSync(failure)) return set({ settled: false });
+		const cancelInfo = readCancelRecordSafe(manifest.session_dir, cancelIdentity(manifest, targetEntry));
+		const claimInfo = readOutcomeClaimSafe(manifest.session_dir, { ...cancelIdentity(manifest, targetEntry), ...(manifest.review_plan ? { attempt_id: targetKey } : {}) }, targetKey);
+		if (cancelInfo.error || claimInfo.error) return set({ settled: false });
+		const ownFile = ownershipPath(manifest.session_dir, targetEntry.instance_id);
+		if (existsSync(ownFile)) {
+			try { parseOwnershipRecord(readJson<unknown>(ownFile), expectationFor(manifest, targetEntry)); }
+			catch { return set({ settled: false }); }
+		}
+		if (keyFor(targetEntry) === targetKey) {
+			const targetInbound = reviewAttempts.get(targetEntry.instance_id)?.source ? [reviewAttempts.get(targetEntry.instance_id)!.source!] : inboundEdgesOf(targetEntry);
+			if (targetInbound.some(src => (handoffs.get(`${src}->${targetEntry.instance_id}`)?.problems.length ?? 0) > 0)) {
+				return set({ settled: false });
+			}
+		}
+		const matching = cancelInfo.record && (!manifest.review_plan || !cancelInfo.record.identity.attempt_id || cancelInfo.record.identity.attempt_id === targetKey)
+			? cancelInfo.record : undefined;
+		const bootstrapMatching = matching && !isFailFastCancel(matching.reason) ? matching : undefined;
+		const dispFile = dispositionPath(manifest.session_dir, targetKey);
+		if (existsSync(dispFile)) {
+			const targetExpected = manifest.review_plan ? { ...expectationFor(manifest, targetEntry), attempt_id: targetKey } : expectationFor(manifest, targetEntry);
+			try {
+				const disp = parseDisposition(readJson<unknown>(dispFile), targetExpected);
+				if (disp.state !== "cancelled") return set({ settled: false });
+				if (!bootstrapMatching && !runCancelInfo.record && isFailFastCancel(disp.reason)) {
+					return set({ settled: false });
+				}
+				const scope: "run" | "node" = bootstrapMatching?.scope ?? (runCancelInfo.record ? "run" : "node");
+				return set({ settled: true, scope, reason: bootstrapMatching?.reason ?? runCancelInfo.record?.reason ?? disp.reason });
+			} catch {
+				return set({ settled: false });
+			}
+		}
+		const activeCancel = bootstrapMatching ?? (claimInfo.claim?.outcome === "completed" ? undefined : runCancelInfo.record);
+		if (!activeCancel) return set({ settled: false });
+		let workingTarget = false;
+		if (!exited(targetEntry) && targetEntry.status !== "closed") {
+			try {
+				const progress = readJson<ProgressSnapshot>(join(manifest.session_dir, `${targetEntry.instance_id}.progress.json`));
+				workingTarget = progress.token === manifest.token && progress.state === "working" && (!manifest.review_plan || progress.attempt_id === targetKey);
+			} catch { /* no progress yet */ }
+		}
+		if (workingTarget) return set({ settled: false });
+		return set({ settled: true, scope: bootstrapMatching ? bootstrapMatching.scope : "run", reason: activeCancel.reason });
+	};
+	const statusSnapshotOptions: SnapshotOptions = {
+		fileHashCache: deps.snapshotFileHashCache,
+		snapshotCache: new Map<string, RepoSnapshot>(),
+	};
+	for (const entry of manifest.pane_manifest) {
+		const label = nodeLabel(entry);
+		const key = keyFor(entry);
+		const loop = reviewLoopFor(manifest.review_plan, entry.instance_id);
+		const attemptId = manifest.review_plan ? key : entry.attempt_id;
+		const expected = { ...expectationFor(manifest, entry), attempt_id: attemptId };
+		const source = reviewAttempts.get(entry.instance_id)?.source;
+		const inbound = source ? [source] : inboundEdgesOf(entry);
+		const outboundTargets = outboundEdgesOf(manifest.pane_manifest, entry.instance_id);
+		const state: AgentState = {
+			...(entry.kind === "command" ? { kind: "command", command: entry.command, args: entry.args, working_directory: entry.working_directory } : {}),
+			node_id: entry.node_id, persona_name: entry.persona_name, attempt_id: attemptId, ...(manifest.review_plan ? { attempt_limit: (loop?.max_revisions ?? 0) + 1 } : {}), instance_id: entry.instance_id, tab_id: entry.tab_id, state: entry.status === "closed" ? "closed" : "pending",
+			dependency_policy: dependencyPolicyOf(entry, inbound.length > 0),
+			...(entry.join_policy !== undefined ? { join_policy: entry.join_policy } : inbound.length > 1 ? { join_policy: "all_success" as const } : {}),
+			resource: entry.status, execution: "pending", execution_causes: [],
+			...(entry.task_timeout_ms !== undefined ? { task_timeout_ms: entry.task_timeout_ms } : manifest.task_timeout_ms !== undefined ? { task_timeout_ms: manifest.task_timeout_ms } : {}),
+			...(entry.read_paths?.length ? { read_paths: entry.read_paths } : {}),
+			...(entry.write_paths?.length ? { write_paths: entry.write_paths } : {}),
+			...(entry.ownership_wait_for?.length ? { ownership_wait_for: entry.ownership_wait_for } : {}),
+		};
+		agents.push(state);
+		const reviewError = reviewErrors.get(entry.instance_id);
+		if (reviewError) {
+			state.error = reviewError;
+			state.state = "error";
+			state.execution = "needs_attention";
+			pending.push(entry.node_id);
+			workerErrors.push(`${label}: ${reviewError}`);
+			continue;
+		}
+		const handoff = inbound.length === 1 ? handoffs.get(`${inbound[0]}->${entry.instance_id}`) : undefined;
+		const revRejection = revisionRejections.get(entry.instance_id);
+		if (handoff) {
+			state.handoff = revRejection ? { ...handoff, rejections: [...handoff.rejections, ...revRejection.rejections] } : handoff;
+		} else if (revRejection) {
+			state.handoff = revRejection;
+		}
+		if (manifest.topology === "graph" && inbound.length > 1) {
+			state.handoffs_in = Object.fromEntries(
+				inbound.map(sourceId => [
+					sourceId,
+					handoffs.get(`${sourceId}->${entry.instance_id}`) ?? {
+						state: "none",
+						source: sourceId,
+						destination: entry.instance_id,
+						rejections: [],
+						problems: [],
+					},
+				]),
+			);
+		}
+		const outboundView = (target: string) => {
+			const attempt = reviewAttempts.get(entry.instance_id)?.number ?? 1;
+			if (!loop?.members.includes(target) || attempt === (reviewAttempts.get(target)?.number ?? 1)) {
+				return handoffs.get(`${entry.instance_id}->${target}`);
+			}
+			// The recipient may still be parked on the previous attempt while this offer is queued.
+			const targetKey = attemptKey(manifest.review_plan, target, attempt);
+			return describeHandoff(manifest.session_dir, entry.instance_id, targetKey, {
+				run_id: manifest.task_id, destination: { instance_id: target, node_id: entryByInstance.get(target)!.node_id, attempt_id: targetKey }, version: expectedResultVersion(manifest),
+			}, sourceScope(entry.instance_id), target);
+		};
+		const outbound = available && outboundTargets.length === 1 ? outboundView(outboundTargets[0]) : undefined;
+		if (outbound) state.handoff_out = outbound;
+		let feedback: HandoffView | undefined;
+		const attempt = reviewAttempts.get(entry.instance_id)?.number ?? 1;
+		if (available && loop?.reviewer === entry.instance_id && attempt <= loop.max_revisions) {
+			const targetKey = attemptKey(manifest.review_plan, loop.target, attempt + 1);
+			feedback = describeHandoff(manifest.session_dir, entry.instance_id, targetKey, {
+				run_id: manifest.task_id,
+				destination: { node_id: entryByInstance.get(loop.target)!.node_id, attempt_id: targetKey },
+				version: expectedResultVersion(manifest),
+			}, sourceScope(entry.instance_id), loop.target);
+		}
+		if (feedback || (manifest.topology === "graph" && outboundTargets.length > 0)) {
+			state.handoffs_out = Object.fromEntries(
+				outboundTargets.map(target => [
+					target,
+					(available ? (outboundTargets.length === 1 ? outbound : outboundView(target)) : undefined) ?? {
+						state: "none",
+						source: entry.instance_id,
+						destination: target,
+						rejections: [],
+						problems: [],
+					},
+				]),
+			);
+		}
+		if (feedback) state.handoffs_out![feedback.destination] = feedback;
+		const inboundProblems = inbound.flatMap(sourceId => handoffs.get(`${sourceId}->${entry.instance_id}`)?.problems ?? []);
+		if (inboundProblems.length) {
+			const problemMessage = `handoff evidence problem: ${inboundProblems.join("; ")}`;
+			workerErrors.push(`${label}: ${problemMessage}`);
+			state.error ??= problemMessage;
+		}
+		let heartbeat: "working" | "waiting" | undefined;
+		const scopedFailure = join(manifest.session_dir, `${key}.error.json`);
+		const failure = manifest.review_plan && !existsSync(scopedFailure) && reviewAttempts.get(entry.instance_id)?.number === 1
+			? join(manifest.session_dir, `${entry.instance_id}.error.json`) : scopedFailure;
+		if (available && existsSync(failure)) {
+			// A torn or foreign file must not hide every other agent's status.
+			let message: string;
+			try { message = String(readJson<{ error: string }>(failure).error); } catch (error) { message = `unreadable error record (${errorMessage(error)})`; }
+			workerErrors.push(`${label}: ${message}`);
+			state.error = message;
+		} else if (entry.error) {
+			workerErrors.push(`${label}: ${entry.error}`);
+			state.error = entry.error;
+		}
+		const isExited = exited(entry);
+		state.process_state = processStateOf(entry);
+		if (available) {
+			try {
+				const progress = readJson<ProgressSnapshot>(join(manifest.session_dir, `${entry.instance_id}.progress.json`));
+				if (progress.token === manifest.token && Number.isFinite(progress.updated_at) && (!manifest.review_plan || progress.attempt_id === key)) {
+					const diag = diagnoseLiveness({
+						nowMs: now,
+						progress,
+						alive: !isExited,
+						livenessTimeoutMs,
+						taskTimeoutMs: state.task_timeout_ms,
+					});
+					state.heartbeat_age_ms = diag.heartbeat_age_ms;
+					if (diag.activity_age_ms !== undefined) state.activity_age_ms = diag.activity_age_ms;
+					if (diag.elapsed_ms !== undefined) state.elapsed_ms = diag.elapsed_ms;
+					if (state.task_timeout_ms !== undefined) state.deadline_exceeded = diag.deadline_exceeded;
+					state.liveness = diag.liveness;
+					if (state.process_state === "alive" && diag.liveness === "healthy" && humanWaitStartedAt(progress) !== undefined) humanWaits.add(entry.instance_id);
+					heartbeat = progress.state === "working" ? "working" : "waiting";
+					state.recent_working_heartbeat = heartbeat === "working" && (diag.liveness === "healthy" || diag.liveness === "stalled");
+					if (state.state === "pending") state.state = heartbeat;
+				}
+			} catch { /* no heartbeat yet */ }
+		}
+		const cancelInfo = available ? readCancelRecordSafe(manifest.session_dir, cancelIdentity(manifest, entry)) : {};
+		if (cancelInfo.error) {
+			state.error ??= cancelInfo.error;
+			workerErrors.push(`${label}: ${cancelInfo.error}`);
+		}
+		const claimInfo = available ? readOutcomeClaimSafe(manifest.session_dir, { ...cancelIdentity(manifest, entry), attempt_id: attemptId }, key) : {};
+		if (claimInfo.error) {
+			state.error ??= claimInfo.error;
+			workerErrors.push(`${label}: ${claimInfo.error}`);
+		}
+		if (failFastInfo.error) state.error ??= failFastInfo.error;
+		if (runCancelInfo.error) {
+			state.error ??= runCancelInfo.error;
+		}
+		const nodeCancel = cancelInfo.record;
+		const matchingNodeCancel = nodeCancel && (!manifest.review_plan || !nodeCancel.identity.attempt_id || nodeCancel.identity.attempt_id === attemptId)
+			? nodeCancel : undefined;
+		const cancelRecord = matchingNodeCancel ?? (claimInfo.claim?.outcome === "completed" ? undefined : runCancelInfo.record);
+		const path = resultPath(manifest.session_dir, keyFor(entry));
+		let completion: WorkerCompletion | undefined;
+		if (available && existsSync(path)) {
+			// One unreadable or foreign result must not hide the rest of the run.
+			try {
+				completion = parseCompletion(readJson<unknown>(path), expected);
+			} catch (error) {
+				completion = undefined;
+				state.error = `unusable result file: ${errorMessage(error)}`;
+				workerErrors.push(`${label}: ${state.error}`);
+			}
+		}
+		// A node that never executed has a disposition instead of a result; the worker's result, when there is one, is authoritative.
+		let disposition: Disposition | undefined;
+		const dispositionFile = dispositionPath(manifest.session_dir, keyFor(entry));
+		if (available && !completion && existsSync(dispositionFile)) {
+			try { disposition = parseDisposition(readJson<unknown>(dispositionFile), expected); }
+			catch (error) { state.error = `unusable disposition file: ${errorMessage(error)}`; workerErrors.push(`${label}: ${state.error}`); }
+		}
+		if (available && entry.kind === "command" && !completion && !disposition) {
+			const pgFile = commandProcessGroupPath(manifest.session_dir, key);
+			if (existsSync(pgFile)) {
+				let pgActive = false;
+				try {
+					const pg = parseCommandProcessGroupRecord(readJson<unknown>(pgFile), expected);
+					pgActive = processGroupAlive(pg.pgid, pg.start_time);
+				} catch (error) {
+					state.error ??= `unusable process group record: ${errorMessage(error)}`;
+					workerErrors.push(`${label}: ${state.error}`);
+				}
+				if (pgActive && isExited) {
+					const msg = "command runner exited while command process group is still active";
+					state.error ??= msg;
+					workerErrors.push(`${label}: ${msg}`);
+				} else if (pgActive && !isExited) {
+					heartbeat ??= "working";
+				}
+			}
+		}
+		// Parse and resolve ownership state before computing execution so corrupt/unsupported records fail closed as needs_attention.
+		let finalization: ReturnType<typeof readFinalization>;
+		let loopDecision: ReturnType<typeof readFinalization>;
+		let finalizationError = false;
+		if (available && loop) {
+			try {
+				finalization = readFinalization(manifest.session_dir, manifest.task_id, loop, entry.instance_id, manifest.topology, manifest.version);
+				if (finalization && finalization.attempt_id !== attemptId) throw new Error("Finalization does not match the latest attempt");
+				if (finalization) {
+					state.finalized = true;
+					state.finalized_by = finalization.finalized_by;
+					if (loop.reviewer !== entry.instance_id) {
+						loopDecision = readFinalization(manifest.session_dir, manifest.task_id, loop, loop.reviewer, manifest.topology, manifest.version);
+					}
+				}
+			} catch (error) {
+				finalization = undefined;
+				finalizationError = true;
+				state.error = errorMessage(error);
+				workerErrors.push(`${label}: ${state.error}`);
+			}
+		}
+		if (available) resolveAgentOwnershipStatus({ manifest, entry, label, roster, completion, disposition, state, workerErrors, now });
+		if (completion) {
+			if (state.task_timeout_ms !== undefined) state.deadline_exceeded = false;
+			results.push({ ...completion.result, node_id: entry.node_id });
+			state.execution = executionFromResult(completion.result.status).state; state.execution_reason = completion.result.summary;
+			state.result_status = completion.result.status; state.summary = completion.result.summary; state.delivery = completion.delivery;
+			if (completion.result.command_evidence) state.command_evidence = completion.result.command_evidence;
+			if (state.state !== "closed") state.state = "done";
+			let routes: Array<{ instance: string; attempt: number }> = outboundTargets.map(instance => ({ instance, attempt: 1 }));
+			let reviewClaimed = false;
+			let reviewRoutesError = false;
+			if (completion.delivery === "pending" || completion.delivery === "failed") {
+				try {
+					if (manifest.review_plan && completion.identity) {
+						routes = reviewRoutes(manifest.session_dir, completion.identity, manifest.review_plan, completion.result, outboundTargets);
+						reviewClaimed = routes.length > 0 && reviewDeliveryClaimed(manifest.session_dir, completion, routes);
+					}
+				} catch (error) {
+					reviewRoutesError = true;
+					state.error = errorMessage(error);
+					workerErrors.push(`${label}: ${state.error}`);
+				}
+			}
+			let deadFeedback = false;
+			let openRevisionTransition = false;
+			if (loop && !finalization) {
+				const attemptNum = attemptNumber(attemptId);
+				if (loop.reviewer === entry.instance_id) {
+					try {
+						const rejected = reviewVerdict(loop, completion.result) === "reject";
+						if (rejected) {
+							state.execution = "waiting";
+							state.execution_reason = `The review rejected the work: ${completion.result.summary}`;
+						}
+						if (rejected && revisionReserved(manifest.session_dir, manifest.task_id, loop, attemptNum + 1)) {
+							const deadMembers = loop.members.filter(memberId => {
+								const memberEntry = entryByInstance.get(memberId);
+								if (!memberEntry || (memberEntry.status !== "closed" && !exited(memberEntry))) return false;
+								if (memberId === entry.instance_id) return true;
+								const memberAttempt = reviewAttempts.get(memberId)?.number ?? 1;
+								return existsSync(resultPath(manifest.session_dir, attemptKey(manifest.review_plan, memberId, memberAttempt)));
+							});
+							if (deadMembers.length) {
+								deadFeedback = true;
+								const targetNode = entryByInstance.get(loop.target)?.node_id ?? loop.target;
+								const deadNames = deadMembers.map(id => entryByInstance.get(id)?.node_id ?? id);
+								const revisionStarted = loop.members.some(id => (reviewAttempts.get(id)?.number ?? 1) > attemptNum);
+								state.execution = "needs_attention";
+								state.execution_reason = `Feedback edge to ${targetNode} is dead: parked agent ${deadNames.join(", ")} exited ${revisionStarted ? "during" : "before"} revision`;
+								state.error ??= state.execution_reason;
+								state.parked = false;
+								workerErrors.push(`${label}: ${state.execution_reason}`);
+								if (repair && !factoryManaged && manifest.topology === "graph") {
+									finalization = repair.finalizeDeadFeedbackLoop({
+										manifest,
+										loop,
+										attemptNum,
+										reason: state.execution_reason,
+									});
+								}
+								if (finalization) {
+									loopDecision = finalization;
+									state.finalized = true;
+									settledAttention++;
+									for (const memberId of loop.members) {
+										const memberEntry = entryByInstance.get(memberId);
+										if (repair && !factoryManaged && memberEntry) {
+											repair.settleDeadLoopMember({
+												manifest,
+												loop,
+												entry: memberEntry,
+												attemptNum,
+												author: finalization.finalized_by,
+												nowIso,
+											});
+										}
+									}
+								} else {
+									pending.push(entry.node_id);
+									deadFeedbackTargets.set(loop.target, entry.node_id);
+									for (const id of loop.members) {
+										const member = entryByInstance.get(id);
+										if (member && id !== loop.reviewer) deadFeedbackMembers.add(member.node_id);
+									}
+								}
+							}
+						}
+					} catch (error) {
+						deadFeedback = true;
+						state.execution = "needs_attention";
+						state.error ??= errorMessage(error);
+						state.parked = false;
+						workerErrors.push(`${label}: ${state.error}`);
+						pending.push(entry.node_id);
+					}
+				} else {
+					try {
+						if (readLoopTransition(manifest.session_dir, manifest.task_id, entry.instance_id, attemptNum)?.winner === "revision" &&
+							!existsSync(resultPath(manifest.session_dir, attemptKey(manifest.review_plan, entry.instance_id, attemptNum + 1)))) {
+							openRevisionTransition = true;
+							state.execution = "needs_attention";
+							state.execution_reason = `Revision attempt ${attemptNum + 1} transition was recorded without claiming the handoff`;
+							state.error ??= state.execution_reason;
+							state.parked = false;
+							workerErrors.push(`${label}: ${state.execution_reason}`);
+							pending.push(entry.node_id);
+						}
+					} catch (error) {
+						openRevisionTransition = true;
+						state.execution = "needs_attention";
+						state.error ??= errorMessage(error);
+						state.parked = false;
+						workerErrors.push(`${label}: ${state.error}`);
+						pending.push(entry.node_id);
+					}
+				}
+				if (!deadFeedback && !openRevisionTransition) {
+					unsettledReviews.add(entry.node_id);
+					state.parked = completion.delivery === "sent" || completion.delivery === "not_required" || reviewClaimed;
+					pending.push(entry.node_id);
+				}
+			}
+			// A rejection can lose to cancellation between result publication and finalization.
+			// Keep the verdict in the attempt history and use the dispatcher's disposition for execution.
+			let cancelledRejection: Disposition | undefined;
+			if (loop && finalization?.finalized_by === "dispatcher" && existsSync(dispositionFile)) {
+				try {
+					cancelledRejection = readCancelledRejection(manifest, entry, loop, key, completion.result, finalization);
+				} catch (error) {
+					state.error = errorMessage(error);
+					workerErrors.push(`${label}: ${state.error}`);
+				}
+			}
+			const rejection = !cancelledRejection && loop && finalizedReviewRejection(loop, finalization, entry.node_id, completion.result);
+			if (rejection) {
+				state.execution = rejection.state;
+				state.execution_reason = rejection.reason;
+				const dispatcherDeadFeedback = finalization?.finalized_by === "dispatcher" && rejection.state === "needs_attention" && rejection.reason.startsWith("Feedback edge to ");
+				if (dispatcherDeadFeedback && !deadFeedback) {
+					state.error ??= rejection.reason;
+					workerErrors.push(`${label}: ${rejection.reason}`);
+				}
+				if (state.execution === "needs_attention" && (!state.error || dispatcherDeadFeedback) && !deadFeedback) settledAttention++;
+			}
+			if (cancelledRejection) {
+				state.execution = "cancelled";
+				state.execution_reason = cancelledRejection.reason;
+				state.execution_causes = cancelledRejection.causes;
+			}
+			const closedEdge = loop && blockedReviewForwardEdge(loop, finalization, entry.node_id,
+				cancelledRejection ?? { ...executionFromResult(completion.result.status), reason: completion.result.summary },
+				cancelledRejection ? undefined : completion.result);
+			if (closedEdge && (!state.error || (deadFeedback && !!finalization) || (finalization?.finalized_by === "dispatcher" && finalization.exhausted?.state === "needs_attention"))) {
+				closedReviewEdges.set(entry.instance_id, closedEdge);
+			}
+			// Once the successor has its own durable result or record that it never executed, or an active bootstrap_cancel
+			// ensures it can never claim/run, an undelivered handoff no longer keeps the run incomplete.
+			// An accepted handoff proves delivery whatever the source recorded (e.g. a lost acknowledgement).
+			const dispatcherDeadFeedback = finalization?.finalized_by === "dispatcher" && finalization.exhausted?.state === "needs_attention" && finalization.exhausted.reason.startsWith("Feedback edge to ");
+			const autoCleanup = manifest.cleanup_policy?.mode === "on_success";
+			const perEdge = manifest.topology === "graph" || Boolean(manifest.review_plan);
+			const agentExited = isExited || entry.status === "closed";
+			const exitedApprovalWithoutSuccessors = !autoCleanup && loop?.reviewer === entry.instance_id && finalization &&
+				outboundTargets.length === 0 && agentExited && reviewVerdict(loop, completion.result) === "approve";
+			const oldBaseSettled = exitedApprovalWithoutSuccessors || ((closedEdge || loopDecision) && (!state.error || dispatcherDeadFeedback));
+			const loopFinalizationError = finalizationError || Boolean(loop?.members.some(member => finalizationErrors.has(member)));
+			const routeResults = routes.map(({ instance: target, attempt }) => {
+				const edgeSent = perEdge && completion.edge_deliveries?.[target]?.state === "sent";
+				const edgeClaimed = perEdge && completion.identity
+					? reviewDeliveryClaimed(manifest.session_dir, completion, [{ instance: target, attempt }])
+					: handoffs.get(`${entry.instance_id}->${target}`)?.state === "accepted";
+				const oldRouteSettled = autoCleanup
+					? edgeSent || edgeClaimed || (!loop && finished.has(target))
+					: (Boolean(manifest.review_plan && completion.identity) && edgeClaimed) ||
+						(!loop && (finished.has(target) || handoffs.get(`${entry.instance_id}->${target}`)?.state === "accepted"));
+				const cancelSettlement = !oldBaseSettled && !oldRouteSettled && !closedEdge && !loopFinalizationError
+					? inspectTargetCancellation(target, attempt)
+					: { settled: false as const };
+				const newlySettledByCancel = cancelSettlement.settled;
+				return { target, attempt, edgeSent, oldRouteSettled, newlySettledByCancel, cancelSettlement };
+			});
+			let oldHandoffSettled: boolean;
+			if (autoCleanup) {
+				const oldRoutesSettled = !reviewRoutesError && (routes.length === 0
+					? agentExited && completion.delivery !== "failed" && (!loop || Boolean(finalization))
+					: routeResults.every(r => r.oldRouteSettled));
+				oldHandoffSettled = oldBaseSettled || oldRoutesSettled;
+			} else {
+				oldHandoffSettled = oldBaseSettled || (!reviewRoutesError && routes.length > 0 && routeResults.every(r => r.oldRouteSettled));
+			}
+			const handoffSettled = oldHandoffSettled || (!reviewRoutesError && routes.length > 0 && routeResults.every(r => r.oldRouteSettled || r.newlySettledByCancel));
+			if (reviewClaimed) state.delivery = "sent";
+			if (!reviewRoutesError && (completion.delivery === "pending" || completion.delivery === "failed")) {
+				for (const r of routeResults) {
+					if (!r.newlySettledByCancel || !r.cancelSettlement.settled) continue;
+					if (r.edgeSent) continue;
+					const existingOut = state.handoffs_out?.[r.target] ?? (state.handoff_out?.destination === r.target ? state.handoff_out : undefined);
+					if (existingOut?.state === "queued" || existingOut?.state === "accepted") continue;
+					const targetNode = entryByInstance.get(r.target)?.node_id ?? r.target;
+					const why = r.cancelSettlement.scope === "run" ? `run was cancelled: ${r.cancelSettlement.reason}` : `${targetNode} was cancelled: ${r.cancelSettlement.reason}`;
+					if (state.handoffs_out?.[r.target]) {
+						state.handoffs_out[r.target] = { ...state.handoffs_out[r.target], not_delivered_reason: why };
+					}
+					if (state.handoff_out?.destination === r.target) {
+						state.handoff_out = { ...state.handoff_out, not_delivered_reason: why };
+					} else if (!state.handoff_out && outboundTargets.length === 1 && outboundTargets[0] === r.target) {
+						state.handoff_out = {
+							state: "none",
+							source: entry.instance_id,
+							destination: r.target,
+							rejections: [],
+							problems: [],
+							not_delivered_reason: why,
+						};
+					}
+				}
+			}
+			if (completion.delivery === "failed" && !handoffSettled && !deadFeedback) deliveryErrors.push(`${label}: ${completion.delivery_error}`);
+			if (completion.delivery === "pending" && !handoffSettled) {
+				if (!unsettledReviews.has(entry.node_id)) pending.push(entry.node_id);
+				if (manifest.review_plan && (!autoCleanup || routes.length > 0 || (loop && !finalization))) unsettledReviews.add(entry.node_id);
+				if (isExited) { workerErrors.push(`${label}: process exited during chain handoff`); state.error ??= "process exited during chain handoff"; }
+			}
+		} else if (disposition) {
+			if (state.task_timeout_ms !== undefined) state.deadline_exceeded = false;
+			state.execution = disposition.state; state.execution_causes = disposition.causes; state.execution_reason = disposition.reason;
+			if (disposition.command_evidence) state.command_evidence = disposition.command_evidence;
+			if (disposition.state === "needs_attention") {
+				state.error ??= disposition.reason;
+				workerErrors.push(`${label}: needs attention: ${disposition.reason}`);
+				pending.push(entry.node_id);
+			} else if (state.state !== "closed") state.state = "done";
+			const closedEdge = loop && blockedReviewForwardEdge(loop, finalization, entry.node_id, disposition);
+			if (closedEdge && !state.error) closedReviewEdges.set(entry.instance_id, closedEdge);
+			if (loop && !finalization && (disposition.state === "blocked" || disposition.state === "cancelled")) {
+				unsettledReviews.add(entry.node_id);
+				pending.push(entry.node_id);
+			}
+		} else if (cancelRecord && !state.error) {
+			const remaining = graceRemainingMs(cancelRecord, now);
+			if (heartbeat === "working" && !isExited && entry.status !== "closed") {
+				pending.push(entry.node_id);
+				state.execution = "running";
+				state.cancelling = true;
+				state.cancel_requested_at = cancelRecord.requested_at;
+				state.grace_remaining_ms = remaining;
+				state.force_close_allowed = remaining === 0 && !factoryManaged;
+				state.execution_reason = `${cancelRecord.reason} (cancelling; in-progress tool work cannot be undone by hooks)`;
+			} else {
+				state.execution = "cancelled";
+				state.cancel_inferred = true;
+				const acceptedView = handoff?.state === "accepted" ? handoff : Object.values(state.handoffs_in ?? {}).find(h => h.state === "accepted");
+				state.execution_reason = (heartbeat === "working" || acceptedView)
+					? `${cancelRecord.reason} (stopped after work started; prior side effects could not be undone)`
+					: cancelRecord.reason;
+				if (state.state !== "closed") state.state = "done";
+			}
+		} else if (manifest.status === "error" && manifest.phase === "cancelled") {
+			state.execution = "cancelled";
+			state.execution_reason = manifest.error ?? "Cancelled before release";
+			if (state.state !== "closed") state.state = "done";
+		} else {
+			pending.push(entry.node_id);
+			// An accepted handoff with no result is the case where effects are unknown: the task is never replayed on its own.
+			const acceptedView = handoff?.state === "accepted" ? handoff : Object.values(state.handoffs_in ?? {}).find(h => h.state === "accepted");
+			const accepted = acceptedView ? `accepted handoff ${acceptedView.handoff_id ?? `from ${acceptedView.source}`}` : undefined;
+			const acceptedNoResult = (prefix: string, sep = "; ", conj = "and") => `${prefix} ${accepted}${sep}no result was recorded ${conj} the task is not replayed automatically`;
+			if (isExited) {
+				const message = accepted ? acceptedNoResult("process exited after it") : "process exited before recording a result";
+				workerErrors.push(`${label}: ${message}`); state.error ??= message;
+			}
+			// Closing a node's tab or pane is a resource operation, not a cancellation: with no outcome on record, the outcome is unknown.
+			if (state.error || state.state === "closed") {
+				state.execution = "needs_attention";
+				state.execution_reason = state.error ?? (accepted ? acceptedNoResult("Resource closed after it") : "Resource closed before an outcome was recorded");
+				if (accepted && !state.execution_reason.includes("not replayed")) state.execution_reason += `; ${acceptedNoResult("it", " and ", "so")}`;
+			}
+			else if (manifest.status === "error" && (manifest.phase === "uncertain" || manifest.phase === "held") && factoryManaged) {
+				state.execution = "needs_attention";
+				state.execution_reason = manifest.error ?? `Factory-managed run is ${manifest.phase}`;
+			}
+			else state.execution = heartbeat === "working" ? "running" : heartbeat === "waiting" ? "waiting" : "pending";
+		}
+		let nodeVerification: ReturnType<typeof evaluateNodeVerification> | undefined;
+		if (available && existsSync(verificationPath(manifest.session_dir, key))) {
+			try {
+				nodeVerification = evaluateNodeVerification(manifest.session_dir, entry.instance_id, manifest.project_cwd, undefined, manifest.task_id, key, statusSnapshotOptions);
+				if (nodeVerification.evaluations.length) state.verification = nodeVerification.evaluations;
+			} catch (error) {
+				workerErrors.push(`${label}: unusable verification record: ${errorMessage(error)}`);
+			}
+		}
+		if (state.error && state.state !== "done" && state.state !== "closed") state.state = "error";
+		// Evidence for the checks this node must pass, against the project as it is now.
+		if (available && entry.required_checks?.length) {
+			if (nodeVerification) {
+				const byCheckId = new Map(nodeVerification.evaluations.map(ev => [ev.check_id, ev]));
+				state.evidence = entry.required_checks.map(check => {
+					const ev = byCheckId.get(check);
+					const status: EvidenceStatus = !ev ? "missing"
+						: ev.result !== "pass" ? "failed"
+						: ev.applicability === "current" ? "passing"
+						: ev.applicability === "stale" ? "stale"
+						: "unverified";
+					return { check, status };
+				});
+			} else {
+				state.evidence = verifyEvidence(manifest.session_dir, entry.instance_id, manifest.project_cwd, entry.required_checks, manifest.task_id, key, statusSnapshotOptions).map(({ check, status }) => ({ check, status }));
+			}
+		}
+	}
+	const stateByInstance = new Map(agents.map(agent => [agent.instance_id, agent]));
+	const settledPending = new Set<string>();
+	if (available) for (const loop of manifest.review_plan?.loops ?? []) {
+		let lastVerdict: string | undefined;
+		for (const member of loop.members) {
+			const entry = entryByInstance.get(member)!;
+			const agent = stateByInstance.get(member)!;
+			const latest = reviewAttempts.get(member)?.number ?? 1;
+			const isReviewer = member === loop.reviewer;
+			// Latest outcomes were already validated above. Read the earlier records as well,
+			// including those preceding the last verdict, so status and report agree on integrity.
+			for (let number = 1; number <= latest; number++) {
+				if (number === latest && (!isReviewer || !agent.result_status)) continue;
+				try {
+					const attempt = reviewAttempt(manifest, entry, number, loop);
+					if (attempt?.verdict) lastVerdict = attempt.verdict;
+				} catch (error) {
+					const reason = errorMessage(error);
+					workerErrors.push(reason);
+					agent.error ??= reason;
+					agent.execution = "needs_attention";
+					agent.execution_reason = reason;
+					agent.state = "error";
+					agent.parked = false;
+					unsettledReviews.delete(agent.node_id);
+					if (!pending.includes(agent.node_id)) pending.push(agent.node_id);
+				}
+			}
+			if (agent.finalized) {
+				for (let number = latest + 1; number <= loop.max_revisions + 1; number++) {
+					const key = attemptKey(manifest.review_plan, member, number);
+					const resFile = resultPath(manifest.session_dir, key);
+					if (!existsSync(resFile)) continue;
+					try {
+						const attempt = reviewAttempt(manifest, entry, number, loop);
+						if (attempt) (agent.unreviewed_attempts ??= []).push({ attempt_id: key, state: attempt.state, summary: attempt.summary, result_path: resFile });
+					} catch (error) {
+						const reason = errorMessage(error);
+						workerErrors.push(reason);
+						agent.error ??= reason;
+						agent.execution = "needs_attention";
+						agent.execution_reason = reason;
+						agent.state = "error";
+						agent.parked = false;
+						unsettledReviews.delete(agent.node_id);
+						if (!pending.includes(agent.node_id)) pending.push(agent.node_id);
+					}
+				}
+			}
+		}
+		if (lastVerdict) for (const member of loop.members) stateByInstance.get(member)!.last_verdict = lastVerdict;
+		if (manifest.lanes) {
+			const revEntry = entryByInstance.get(loop.reviewer);
+			const revState = stateByInstance.get(loop.reviewer);
+			if (revEntry && revState) {
+				const attempt = attemptNumber(revState.attempt_id);
+				const hasLaneActivity = Boolean(
+					revState.result_status ||
+					revState.execution === "running" ||
+					revState.execution === "blocked" ||
+					revState.execution === "needs_attention" ||
+					pathEntryExists(laneAfterPath(manifest.session_dir, loop.reviewer, attempt)),
+				);
+				if (hasLaneActivity) {
+					const live = !revState.result_status && revState.execution !== "blocked" && revState.execution !== "cancelled";
+					const riskLane = decisionAttemptRiskLane(manifest, revEntry, attempt, live, live ? deps.snapshotFileHashCache : undefined);
+					if (riskLane) {
+						revState.risk_lane = riskLane;
+						if (riskLane.error) workerErrors.push(`${nodeLabel(revEntry)}: ${riskLane.error}`);
+					}
+				}
+			}
+		}
+		let revDecision: ReturnType<typeof readFinalization>;
+		if (available) {
+			try { revDecision = readFinalization(manifest.session_dir, manifest.task_id, loop, loop.reviewer, manifest.topology, manifest.version); }
+			catch { /* corrupt finalization already recorded on the reviewer */ }
+		}
+		if (repair && !factoryManaged && revDecision?.finalized_by === "dispatcher" && revDecision.exhausted?.state === "needs_attention") {
+			for (const member of loop.members) {
+				const memberEntry = entryByInstance.get(member);
+				const memberState = stateByInstance.get(member);
+				if (!memberEntry || !memberState || memberState.execution === "running" || memberState.execution === "needs_attention") continue;
+				const memberAttempt = reviewAttempts.get(member)?.number ?? 1;
+				try {
+					const settled = repair.settleDeadLoopMember({
+						manifest,
+						loop,
+						entry: memberEntry,
+						attemptNum: memberAttempt,
+						author: revDecision.finalized_by,
+						nowIso,
+					});
+					if (settled) {
+						memberState.finalized = true;
+						memberState.parked = false;
+						if (memberState.ownership_status === "admitted") memberState.ownership_status = "released";
+						unsettledReviews.delete(memberState.node_id);
+						if (!memberState.error) settledPending.add(memberState.node_id);
+					}
+				} catch (error) {
+					const reason = errorMessage(error);
+					workerErrors.push(reason);
+					memberState.error ??= reason;
+					memberState.execution = "needs_attention";
+					memberState.execution_reason = reason;
+					memberState.state = "error";
+					memberState.parked = false;
+					unsettledReviews.delete(memberState.node_id);
+					if (!pending.includes(memberState.node_id)) pending.push(memberState.node_id);
+				}
+			}
+		}
+	}
+	const settledByReview = new Set<string>();
+	for (const agent of agents) {
+		if (deadFeedbackMembers.has(agent.node_id) && agent.parked) {
+			agent.parked = false;
+			unsettledReviews.delete(agent.node_id);
+		} else {
+			deadFeedbackMembers.delete(agent.node_id);
+		}
+	}
+	const orderedManifest: AgentLaunch[] = [];
+	const visitedInstance = new Set<string>();
+	const visitingInstance = new Set<string>();
+	const visitManifest = (entry: AgentLaunch) => {
+		if (visitedInstance.has(entry.instance_id) || visitingInstance.has(entry.instance_id)) return;
+		visitingInstance.add(entry.instance_id);
+		for (const sourceId of inboundEdgesOf(entry)) {
+			const srcEntry = entryByInstance.get(sourceId);
+			if (srcEntry) visitManifest(srcEntry);
+		}
+		visitingInstance.delete(entry.instance_id);
+		visitedInstance.add(entry.instance_id);
+		orderedManifest.push(entry);
+	};
+	for (const entry of manifest.pane_manifest) visitManifest(entry);
+	for (const entry of manifest.pane_manifest) {
+		if (!visitedInstance.has(entry.instance_id)) orderedManifest.push(entry);
+	}
+	for (const entry of orderedManifest) {
+		const inbound = inboundEdgesOf(entry);
+		const deadFeedbackSource = deadFeedbackTargets.get(entry.instance_id);
+		if (!inbound.length && !deadFeedbackSource) continue;
+		const destState = stateByInstance.get(entry.instance_id)!;
+		const destLoop = reviewLoopFor(manifest.review_plan, entry.instance_id);
+		const edgeStates: Record<string, EdgeState> = {};
+		for (const sourceId of inbound) {
+			const srcState = stateByInstance.get(sourceId);
+			if (!srcState) continue;
+			const view = handoffs.get(`${sourceId}->${entry.instance_id}`);
+			const edgePolicy = inbound.length > 1
+				? effectiveDependencyPolicy(entry.join_policy, dependencyPolicyOf(entry, true))
+				: (dependencyPolicyOf(entry, true) ?? "require_success");
+			const closed = view?.state !== "accepted" ? closedReviewEdges.get(sourceId) : undefined;
+			// A finalized decision in a graph run can settle an unadmitted or dependency-timed-out successor before its worker polls, or add causes to an already-blocked one.
+			const isDependencyTimeoutReason = (reason: string | undefined): boolean =>
+				!!reason && /^No (?:upstream|useful|predecessor) progress or handoff from /.test(reason);
+			const clearTimeoutWorkerError = (nodeEntry: AgentLaunch, nodeState: AgentState) => {
+				nodeState.error = undefined;
+				const prefix = `${nodeLabel(nodeEntry)}: needs attention: `;
+				for (let idx = workerErrors.length - 1; idx >= 0; idx--) {
+					if (workerErrors[idx].startsWith(prefix)) workerErrors.splice(idx, 1);
+				}
+			};
+			const alreadyBlocked = destState.execution === "blocked";
+			const timedOutWaiting = manifest.topology === "graph" && destState.execution === "needs_attention" &&
+				!destState.result_status && isDependencyTimeoutReason(destState.execution_reason);
+			if (closed && (destState.execution === "pending" || destState.execution === "waiting" || timedOutWaiting || alreadyBlocked || settledByReview.has(destState.node_id))) {
+				const existingCauses = new Set(timedOutWaiting ? [] : destState.execution_causes.map(c => `${c.node_id}/${c.state}/${c.check?.name ?? ""}`));
+				if (timedOutWaiting) destState.execution_causes = [];
+				let addedCause = false;
+				for (const cause of closed.causes) {
+					const causeKey = `${cause.node_id}/${cause.state}/${cause.check?.name ?? ""}`;
+					if (!existingCauses.has(causeKey)) { existingCauses.add(causeKey); destState.execution_causes.push(cause); addedCause = true; }
+				}
+				if (timedOutWaiting) clearTimeoutWorkerError(entry, destState);
+				if ((!alreadyBlocked && !settledByReview.has(destState.node_id)) || timedOutWaiting) {
+					destState.execution = "blocked";
+					destState.execution_reason = closed.reason;
+					destState.state = "done";
+					settledByReview.add(destState.node_id);
+					if (repair && !factoryManaged && timedOutWaiting && manifest.review_plan) {
+						repair.persistBlockedDisposition({
+							manifest,
+							entry,
+							key: keyFor(entry),
+							attemptId: destState.attempt_id,
+							reason: destState.execution_reason,
+							causes: destState.execution_causes,
+							nowIso,
+						});
+					}
+				} else if (addedCause && closed.reason && !destState.execution_reason?.includes(closed.reason)) {
+					destState.execution_reason = destState.execution_reason
+						? `${destState.execution_reason}; ${closed.reason}`
+						: closed.reason;
+				}
+			}
+			const sourceLoop = reviewLoopFor(manifest.review_plan, sourceId);
+			const edgePendingReview = unsettledReviews.has(srcState.node_id) && (!sourceLoop || sourceLoop !== destLoop);
+			const edgeState = closed ? "dead" : deriveEdgeState({
+				sourceExecution: edgePendingReview ? "waiting" : srcState.execution,
+				dependencyPolicy: edgePolicy,
+				handoffClaimed: view?.state === "accepted",
+			});
+			edgeStates[srcState.node_id] = edgeState;
+			if (destState.execution === "blocked" && !closed && edgeState === "dead") {
+				const adm = decideAdmission({
+					policy: edgePolicy,
+					predecessor: { node_id: srcState.node_id, execution: { state: srcState.execution, causes: srcState.execution_causes, reason: srcState.execution_reason } },
+					checks: [],
+				});
+				if (!adm.admit && adm.outcome === "blocked") {
+					const existingCauses = new Set(destState.execution_causes.map(c => `${c.node_id}/${c.state}/${c.check?.name ?? ""}`));
+					let addedCause = false;
+					for (const cause of adm.causes) {
+						const causeKey = `${cause.node_id}/${cause.state}/${cause.check?.name ?? ""}`;
+						if (!existingCauses.has(causeKey)) { existingCauses.add(causeKey); destState.execution_causes.push(cause); addedCause = true; }
+					}
+					if (addedCause && adm.reason && !destState.execution_reason?.includes(adm.reason)) {
+						destState.execution_reason = destState.execution_reason && adm.reason.startsWith(destState.execution_reason)
+							? adm.reason
+							: destState.execution_reason
+								? `${destState.execution_reason}; ${adm.reason}`
+								: adm.reason;
+					}
+				}
+			}
+		}
+		if (deadFeedbackSource) edgeStates[deadFeedbackSource] = "dead";
+		destState.edge_states = edgeStates;
+	}
+	if (manifest.topology === "graph" && manifest.review_plan && (settledByReview.size > 0 || agents.some(agent => agent.execution === "blocked"))) {
+		const isDependencyTimeoutReason = (reason: string | undefined): boolean =>
+			!!reason && /^No (?:upstream|useful|predecessor) progress or handoff from /.test(reason);
+		let changed = true;
+		while (changed) {
+			changed = false;
+			for (const entry of orderedManifest) {
+				const destState = stateByInstance.get(entry.instance_id)!;
+				const timedOut = destState.execution === "needs_attention" && !destState.result_status && isDependencyTimeoutReason(destState.execution_reason);
+				if (destState.execution !== "pending" && destState.execution !== "waiting" && !timedOut) continue;
+				for (const sourceId of inboundEdgesOf(entry)) {
+					const srcState = stateByInstance.get(sourceId);
+					if (!srcState || srcState.execution !== "blocked") continue;
+					if (timedOut) {
+						destState.error = undefined;
+						const prefix = `${nodeLabel(entry)}: needs attention: `;
+						for (let idx = workerErrors.length - 1; idx >= 0; idx--) {
+							if (workerErrors[idx].startsWith(prefix)) workerErrors.splice(idx, 1);
+						}
+					}
+					destState.execution = "blocked";
+					destState.state = "done";
+					destState.execution_reason = srcState.execution_reason ?? `${srcState.node_id} is blocked`;
+					destState.execution_causes = srcState.execution_causes.length
+						? [...srcState.execution_causes]
+						: [{ node_id: srcState.node_id, state: "blocked", reason: srcState.execution_reason ?? "blocked" }];
+					if (destState.edge_states) destState.edge_states[srcState.node_id] = "dead";
+					settledByReview.add(destState.node_id);
+					if (repair && !factoryManaged && timedOut && manifest.review_plan) {
+						repair.persistBlockedDisposition({
+							manifest,
+							entry,
+							key: keyFor(entry),
+							attemptId: destState.attempt_id,
+							reason: destState.execution_reason,
+							causes: destState.execution_causes,
+							nowIso,
+						});
+					}
+					changed = true;
+					break;
+				}
+			}
+		}
+	}
+	const waitingOn = (id: string) => {
+		const source = reviewAttempts.get(id)?.source;
+		return source ? [source] : inboundEdgesOf(entryByInstance.get(id)!);
+	};
+	for (const agent of agents) {
+		if (agent.execution === "running" && !agent.cancelling && humanWaits.has(agent.instance_id)) agent.wait_reason = "human";
+	}
+	for (const agent of agents) {
+		if (agent.execution !== "waiting" || agent.ownership_status === "waiting" || agent.parked) continue;
+		const upstream = new Set(waitingOn(agent.instance_id));
+		if (!upstream.size) continue;
+		agent.wait_reason = "dependency";
+		for (const id of upstream) {
+			const parent = stateByInstance.get(id);
+			if (parent?.wait_reason === "human") { agent.wait_reason = "upstream_human"; break; }
+			if (parent?.execution === "waiting" || parent?.execution === "pending") {
+				for (const predecessor of waitingOn(id)) upstream.add(predecessor);
+			}
+		}
+	}
+	const humanWaitingLoopMembers = new Map<string, string>();
+	for (const loop of manifest.review_plan?.loops ?? []) {
+		const waitingInstance = loop.members.find(instanceId => stateByInstance.get(instanceId)?.wait_reason === "human");
+		if (!waitingInstance) continue;
+		const waitingNodeId = stateByInstance.get(waitingInstance)!.node_id;
+		for (const instanceId of loop.members) humanWaitingLoopMembers.set(instanceId, waitingNodeId);
+	}
+	for (const agent of agents) {
+		if (!agent.ownership_waiting_on?.length) continue;
+		agent.ownership_waiting_on = agent.ownership_waiting_on.map(holder => {
+			const holderAgent = stateByInstance.get(holder.instance_id);
+			const humanWaitNode = holderAgent?.wait_reason === "human" ? holderAgent.node_id : humanWaitingLoopMembers.get(holder.instance_id);
+			if (holder.status !== "running" || !humanWaitNode) return holder;
+			return { ...holder, human_wait_node_id: humanWaitNode };
+		});
+	}
+	const writeScopeEntries: Array<{ key: string; agent: AgentState; write_scope?: WriteScopeAssessment }> = [];
+	for (const agent of agents) {
+		const entry = entryByInstance.get(agent.instance_id);
+		if (!entry) continue;
+		const attempt = attemptNumber(agent.attempt_id);
+		const read = readAttemptWriteScope(manifest, entry, attempt, agent.execution);
+		if (read.error) workerErrors.push(read.error);
+		if (read.assessment) {
+			agent.write_scope = read.assessment;
+			writeScopeEntries.push({
+				key: attemptKey(manifest.review_plan, agent.instance_id, attempt),
+				agent,
+				write_scope: read.assessment,
+			});
+		}
+	}
+	if (writeScopeEntries.length > 1) {
+		applyIntraRunConcurrencyAttribution(writeScopeEntries);
+		for (const item of writeScopeEntries) {
+			if (item.write_scope) item.agent.write_scope = item.write_scope;
+		}
+	}
+	const outcome = aggregateRun([...agents.map(agent => unsettledReviews.has(agent.node_id) ? "waiting" as const : agent.execution), ...(failFastInfo.error ? ["needs_attention" as const] : [])]);
+	// Exhaustion needs an operator's attention, but leaves no attempt that can still run.
+	if (settledAttention > 0 && settledAttention === outcome.counts.needs_attention &&
+		!outcome.counts.pending && !outcome.counts.waiting && !outcome.counts.running) outcome.terminal = true;
+	const status: RunStatus = {
+		manifest, results, pending: pending.filter(node => !settledByReview.has(node) && !settledPending.has(node) && !deadFeedbackMembers.has(node)),
+		delivery_errors: deliveryErrors, worker_errors: workerErrors, agents, outcome,
+	};
+	const steering = steeringProjection(manifest, agents, outcome);
+	if (steering) status.steering = steering;
+	const cleanupEval = evaluateAutomaticCleanup(deps, status);
+	if (!cleanupEval.ready && cleanupEval.waitReason) status.cleanup_wait_reason = cleanupEval.waitReason;
+	return status;
+}
+
+export function observeList(deps: ObservationDeps, limit = 10): BootstrapManifest[] {
+	return deps.store.list(limit).map(manifest => observeManifest(deps, manifest));
+}
+
+export function observeStatus(deps: ObservationDeps, taskId: string, cwd?: string): RunStatus {
+	assertSafeManagedFallbackManifest(deps, taskId, cwd);
+	return observeRunStatus(deps, observeManifest(deps, deps.store.load(taskId, cwd)));
+}
+
+/** Visibility-only read that can render an explicit unavailable result after session files are removed. */
+export function observeStatusForVisibility(deps: ObservationDeps, taskId: string, cwd?: string): RunStatus {
+	assertSafeManagedFallbackManifest(deps, taskId, cwd);
+	return observeRunStatus(deps, observeManifest(deps, deps.store.load(taskId, cwd, true)));
+}
+
+export function readNodeAttemptCounts(manifest: BootstrapManifest): { counts?: NodeAttemptCount[]; error?: string } {
+	if (manifest.version === 1 || manifest.session_dir_removed) return {};
+	try {
+		const index = readValidatedUpstreamIndex(manifest.session_dir, manifest.task_id, manifest.pane_manifest);
+		if (!index) {
+			if (manifest.status === "applied" || manifest.status === "cleaned") {
+				return { error: "Missing upstream-index.json for released run" };
+			}
+			return {};
+		}
+		return { counts: deriveNodeAttemptCountsFromIndex(index, manifest.pane_manifest) };
+	} catch (error) {
+		return { error: `Unusable upstream-index.json: ${errorMessage(error)}` };
+	}
+}
+
+/**
+ * One entry per node, from recorded results (or the explicit ones given) and the records of nodes that never executed, with review-loop
+ * history. Reads only; shared by the persisted report and the read-only managed report. `allowUnreported` leaves nodes that have neither
+ * a result nor a not-executed record out instead of failing, so a read-only report can say they are missing.
+ */
+export function assembleReportEntries(
+	status: RunStatus,
+	results: Array<Omit<BootstrapResult, "agent_name"> & { agent_name?: string }> | undefined,
+	options: { allowUnreported?: boolean } = {},
+): ReportEntry[] {
+	const entries = status.manifest.pane_manifest;
+	const agentByNode = new Map(status.agents.map(agent => [agent.node_id, agent]));
+	const executionByNode = status.manifest.review_plan ? agentByNode : undefined;
+	// Nodes that never executed are reported from their records; they have no worker result and cannot be given one.
+	const notExecuted = new Map<AgentLaunch, AgentState>();
+	status.agents.forEach((agent, index) => { if (!agent.result_status && (NOT_EXECUTED_STATES as readonly string[]).includes(agent.execution)) notExecuted.set(entries[index], agent); });
+	const seen = new Set<AgentLaunch>();
+	// Explicit results are attributed to a node: by node_id, or by persona name when exactly one node uses that persona.
+	const collected: ReportEntry[] = (results ?? status.results).map(result => {
+		const entry = resultNode(entries, result);
+		if (!entry || seen.has(entry)) throw new Error(`Unknown or duplicate result agent: ${result.node_id ?? result.agent_name}`);
+		const skipped = notExecuted.get(entry);
+		if (skipped) throw new Error(`Node ${entry.node_id} did not execute (${skipped.execution}); it cannot have a result`);
+		seen.add(entry);
+		const observed = executionByNode?.get(entry.node_id);
+		const observedAgent = agentByNode.get(entry.node_id);
+		const undeliveredEdges = observedAgent
+			? (observedAgent.handoffs_out ? Object.values(observedAgent.handoffs_out) : observedAgent.handoff_out ? [observedAgent.handoff_out] : [])
+				.filter(view => Boolean(view.not_delivered_reason))
+				.map(view => ({
+					destination: entries.find(item => item.instance_id === view.destination)?.node_id ?? view.destination,
+					reason: `not delivered (${view.not_delivered_reason})`,
+				}))
+			: [];
+		const reportedState = executionFromResult(result.status).state;
+		const savedState = observed?.result_status ? executionFromResult(observed.result_status).state : reportedState;
+		return {
+			...result, agent_name: entry.persona_name, node_id: entry.node_id,
+			...(entry.kind === "command" ? { kind: "command" as const } : {}),
+			execution_state: observed?.execution ?? reportedState,
+			...(observed?.execution_reason && observed.execution !== savedState ? { execution_reason: observed.execution_reason } : {}),
+			...(observed?.execution_causes.length ? { causes: observed.execution_causes } : {}),
+			...(undeliveredEdges.length ? { undelivered_edges: undeliveredEdges } : {}),
+			...(observedAgent?.command_evidence ? { command_evidence: observedAgent.command_evidence } : {}),
+			...(observedAgent?.risk_lane ? { risk_lane: observedAgent.risk_lane } : {}),
+			...(observedAgent?.write_scope ? { write_scope: observedAgent.write_scope } : {}),
+		};
+	});
+	if (!options.allowUnreported && seen.size + notExecuted.size !== entries.length) throw new Error(`Report must include exactly one result for each planned agent${notExecuted.size ? ` that executed (${[...notExecuted.keys()].map(entry => entry.node_id).join(", ")} did not execute and are reported from their records)` : ""}`);
+	for (const [entry, agent] of notExecuted) {
+		const state = agent.execution as NotExecutedEntry["status"];
+		collected.push({
+			...(entry.kind === "command" ? { kind: "command" as const } : {}),
+			agent_name: entry.persona_name,
+			node_id: entry.node_id,
+			status: state,
+			summary: `Not executed (${state}): ${agent.execution_reason ?? "no reason recorded"}`,
+			detail: "",
+			execution_state: state,
+			causes: agent.execution_causes,
+			...(agent.command_evidence ? { command_evidence: agent.command_evidence } : {}),
+			...(agent.risk_lane ? { risk_lane: agent.risk_lane } : {}),
+			...(agent.write_scope ? { write_scope: agent.write_scope } : {}),
+		});
+	}
+	// Plan order for the nodes the report supplied no order for; explicit results keep the order they were given.
+	if (!results) collected.sort((a, b) => entries.findIndex(entry => entry.node_id === a.node_id) - entries.findIndex(entry => entry.node_id === b.node_id));
+	for (const result of collected) {
+		const agent = executionByNode?.get(result.node_id!);
+		const loop = agent && reviewLoopFor(status.manifest.review_plan, agent.instance_id);
+		if (!agent || !loop) continue;
+		const entry = entries.find(item => item.instance_id === agent.instance_id)!;
+		const latest = attemptNumber(agent.attempt_id);
+		const attempts: ReportReviewHistory["attempts"] = [];
+		for (let number = 1; number <= latest; number++) {
+			const attempt = reviewAttempt(status.manifest, entry, number, loop);
+			if (attempt) attempts.push(attempt);
+		}
+		// Some terminal outcomes (such as a dispatcher cancellation) are derived from run records.
+		const last = attempts.at(-1);
+		if (last?.number === latest) {
+			last.state = agent.execution;
+			if (!last.risk_lane && agent.risk_lane) last.risk_lane = agent.risk_lane;
+			if (!last.write_scope && agent.write_scope) last.write_scope = agent.write_scope;
+		} else if (agent.execution_reason && agent.finalized) {
+			attempts.push({ number: latest, state: agent.execution, summary: agent.execution_reason, ...(agent.risk_lane ? { risk_lane: agent.risk_lane } : {}), ...(agent.write_scope ? { write_scope: agent.write_scope } : {}) });
+		}
+		const ended = loop.reviewer === agent.instance_id && agent.finalized
+			? agent.execution === "succeeded" && last?.verdict === loop.approve
+				? `approved — ${last.summary}`
+				: agent.execution_reason ?? agent.execution
+			: undefined;
+		if (agent.finalized) {
+			for (let number = latest + 1; number <= loop.max_revisions + 1; number++) {
+				const key = attemptKey(status.manifest.review_plan, entry.instance_id, number);
+				if (!existsSync(resultPath(status.manifest.session_dir, key))) continue;
+				const attempt = reviewAttempt(status.manifest, entry, number, loop);
+				if (attempt) attempts.push({ ...attempt, unreviewed: true });
+			}
+		}
+		result.review_history = { version: 1, attempt_limit: loop.max_revisions + 1, attempts, ...(ended ? { ended } : {}) };
+	}
+	return collected;
+}
+
+/**
+ * Read-only report for a factory-managed run, from authoritative recorded status and results alone. It never takes the run lock,
+ * reconciles or persists anything, writes report files, accepts replacement results, cleans up or delivers; the guarded persisted
+ * `report` stays refused for these runs. Missing, pending or damaged evidence is listed as such and never reported as success:
+ * the run outcome is the one status derives from every node, not a tally of the entries that happen to have results.
+ */
+export function readOnlyReport(deps: ObservationDeps, taskId: string, cwd?: string): ReadOnlyReport {
+	if (!isFactoryManagedRun(deps, taskId, cwd)) {
+		throw new Error(`Run "${taskId}" is not factory-managed; use bootstrap_report to persist a standalone report`);
+	}
+	const status = observeStatusForVisibility(deps, taskId, cwd);
+	const manifest = status.manifest;
+	const results = assembleReportEntries(status, undefined, { allowUnreported: true });
+	const reported = new Set(results.map(entry => entry.node_id));
+	const unreported = manifest.pane_manifest.filter(entry => !reported.has(entry.node_id)).map(entry => {
+		const agent = status.agents.find(item => item.node_id === entry.node_id);
+		return { node_id: entry.node_id, agent_name: entry.persona_name, execution: agent?.execution ?? "unknown", ...(agent?.execution_reason ? { reason: agent.execution_reason } : {}) };
+	});
+	const issues: string[] = [];
+	if (manifest.status === "error") issues.push(manifest.error ? `Run error: ${manifest.error}` : `Run is in error state (${manifest.phase})`);
+	else if (manifest.status !== "applied") issues.push(`Run status is ${manifest.status}/${manifest.phase}, not a released run`);
+	if (manifest.session_dir_removed) issues.push(manifest.session_files_deleted ? "Session files were explicitly deleted; recorded results are unavailable" : "Session files are unavailable (the project directory is missing); recorded results are unavailable");
+	if (status.steering && !status.steering.available) issues.push(status.steering.unavailable_reason === "session_dir_removed"
+		? "Steering notes are unavailable because session files were removed"
+		: `Steering notes are unavailable: ${status.steering.error}`);
+	if (status.pending.length) issues.push(`Pending: ${status.pending.join(", ")}`);
+	for (const error of status.delivery_errors) issues.push(`Delivery error: ${error}`);
+	for (const error of status.worker_errors) issues.push(`Worker error: ${error}`);
+	for (const agent of status.agents) {
+		if (agent.risk_lane?.unknown_scope && !agent.risk_lane.error) {
+			issues.push(`Unknown risk-lane change scope for ${agent.node_id}: ${agent.risk_lane.reason ?? "missing or incomplete snapshot"}`);
+		}
+	}
+	for (const node of unreported.filter(item => !status.pending.includes(item.node_id))) issues.push(`No recorded result for ${node.node_id} (${node.execution}${node.reason ? `: ${node.reason}` : ""})`);
+	const nodeCounts = readNodeAttemptCounts(manifest);
+	if (nodeCounts.error) issues.push(nodeCounts.error);
+	const learnedConstraints = manifest.learned_constraints
+		? { digest: manifest.learned_constraints.digest, used_ids: [...manifest.learned_constraints.used_ids] }
+		: undefined;
+	return {
+		read_only: true,
+		complete: issues.length === 0 && status.outcome.terminal,
+		issues,
+		run_status: manifest.status,
+		phase: manifest.phase,
+		outcome: status.outcome,
+		agents: status.agents,
+		results,
+		unreported,
+		...(nodeCounts.counts ? { node_counts: nodeCounts.counts } : {}),
+		...(learnedConstraints ? { learned_constraints: learnedConstraints } : {}),
+		...(status.steering ? { steering: status.steering } : {}),
+		manifest,
+	};
+}
+
+function directionAttempt(deps: ObservationDeps, request: StoredRequest, cwd: string, dbPath: string) {
+	const status = observeStatus(deps, request.task_id, cwd);
+	const { manifest } = status;
+	const managed = manifest.factory_managed;
+	if (!managed || managed.factory_id !== request.factory_id || managed.input_id !== request.input_id || managed.attempt_id !== request.attempt_id || managed.state_db_path !== dbPath) throw new Error("Run binding does not match the original direction request");
+	if (manifest.session_dir_removed) throw new Error("Run evidence is missing");
+	const entry = manifest.pane_manifest.find(agent => agent.node_id === request.node_id);
+	const node = status.agents.find(agent => agent.node_id === request.node_id);
+	if (!entry || !node) throw new Error("Original requester is missing from the run roster");
+	const dir = manifest.session_dir;
+	const key = request.node_attempt_id;
+	const scoped = Boolean(manifest.review_plan);
+	if (scoped ? !key.startsWith(`${entry.instance_id}.`) || !/^[1-9]\d*$/.test(key.slice(entry.instance_id.length + 1)) : key !== entry.instance_id) throw new Error("Request does not identify an attempt of the original node");
+	return { manifest, entry, node, dir, key, scoped };
+}
+
+/** Cheap discovery, not authority: only a candidate goes through full run and outcome verification. */
+function hasExhaustionCandidate(taskId: string, cwd: string, definition: BoundDirectionDefinition): boolean {
+	assertTaskId(taskId);
+	const dir = join(cwd, ".pi", "agent-sessions", taskId);
+	const reviewers = definition.agents.flatMap(({ node, decision }, i) => decision ? [{ instance: instanceForNode(node.node_id, i), decision }] : []);
+	if (!reviewers.length) return false;
+	assertNoSymlinkPath(dir);
+	// Missing directories are not proof that no request exists.
+	const files = new Set(readdirSync(dir));
+	for (const { instance, decision } of reviewers) {
+		if (files.has(`${instance}.finalize.json`)) {
+			const path = finalizePath(dir, instance);
+			const header = readRegularJsonNoSymlink<Record<string, unknown>>(path, `review finalization (${path})`);
+			if (header?.version !== 1 || header.exhausted !== undefined || header.settled_capacity !== undefined) return true;
+			// A marker-less decision is normal for approval, but not for a reviewer-finalized rejection.
+			if (header.run_id !== taskId || header.instance_id !== instance ||
+				!Array.from({ length: decision.max_revisions + 1 }, (_, n) => `${instance}.${n + 1}`).includes(String(header.attempt_id))) return true;
+			const key = String(header.attempt_id);
+			if (header.finalized_by === instance) {
+				if (!files.has(`${key}.result.json`)) {
+					if (!files.has(`${key}.disposition.json`)) return true;
+				} else {
+					const completion = readRegularJsonNoSymlink<WorkerCompletion>(resultPath(dir, key), "decision result during exhaustion discovery");
+					if (!completion?.result || (completion.result.status === "success" && completion.result.outputs?.[decision.field] !== decision.approve)) return true;
+				}
+			}
+		} else {
+			for (let n = 1; n <= decision.max_revisions + 1; n++) {
+				if (files.has(`${instance}.${n}.transition.json`) && readLoopTransition(dir, taskId, instance, n)?.winner === "finalized") return true;
+			}
+		}
+	}
+	return false;
+}
+
+/** The finalization is the durable trigger; inspecting or discovering it does not write or wake anything. */
+export function directionExhaustions(
+	deps: ObservationDeps,
+	ids: Pick<StoredRequest, "factory_id" | "input_id" | "attempt_id" | "task_id">,
+	cwd: string,
+	dbPath: string,
+	definition: BoundDirectionDefinition,
+	evidenceFor: (node: string, key: string) => ReturnType<typeof requestDecisionEvidence>,
+	hasSavedAnswer = false,
+): DirectionRequestView[] {
+	if (!hasSavedAnswer && !hasExhaustionCandidate(ids.task_id, cwd, definition)) return [];
+	assertSafeManagedFallbackManifest(deps, ids.task_id, cwd);
+	const manifest = observeManifest(deps, deps.store.load(ids.task_id, cwd));
+	const managed = manifest.factory_managed;
+	if (!managed || managed.factory_id !== ids.factory_id || managed.input_id !== ids.input_id || managed.attempt_id !== ids.attempt_id || managed.state_db_path !== dbPath || manifest.session_dir_removed) {
+		throw new Error("Run binding or evidence is missing for revision escalation");
+	}
+	const dir = manifest.session_dir;
+	verifyBoundReviewPlan(definition, manifest.review_plan, manifest.pane_manifest);
+	return definition.agents.flatMap(({ node, decision }) => {
+		if (!decision) return [];
+		const entry = manifest.pane_manifest.find(item => item.node_id === node.node_id);
+		if (!entry) throw new Error(`Missing decision ${node.node_id} in the run roster`);
+		const loop = reviewLoopFor(manifest.review_plan, entry.instance_id)!;
+		const finalization = readFinalization(dir, manifest.task_id, loop, loop.reviewer, manifest.topology, manifest.version);
+		if (!finalization) return [];
+		if (!pathEntryExists(finalizePath(dir, loop.reviewer))) throw new Error(`Missing finalization evidence for ${loop.reviewer}`);
+		const key = finalization.attempt_id;
+		const attempt = attemptNumber(key);
+		const capacity = revisionCapacity(dir, manifest.task_id, manifest.review_plan!, loop, attempt, true);
+		const resultFile = resultPath(dir, key);
+		const dispositionFile = dispositionPath(dir, key);
+		const expected = { ...expectationFor(manifest, entry), attempt_id: key };
+		const outcome = readOutcomeClaimSafe(dir, cancelIdentity(manifest, entry, key), key);
+		if (outcome.error) throw new Error(outcome.error);
+		const result = pathEntryExists(resultFile) ? parseCompletion(readRegularJsonNoSymlink(resultFile, "finalized review result"), expected).result : undefined;
+		const disposition = pathEntryExists(dispositionFile) ? parseDisposition(readRegularJsonNoSymlink(dispositionFile, "finalized review disposition"), expected) : undefined;
+		if (result ? outcome.claim?.outcome !== "completed" || disposition : !disposition || outcome.claim?.outcome === "completed") throw new Error(`Missing or contradictory review outcome for ${key}`);
+		const route = result && reviewVerdict(loop, result);
+		const limit = capacity.blocked_by;
+		const exhausted = finalization.exhausted;
+		const explicit = exhausted && (exhausted.reason === revisionExhaustionReason(loop, "loop_limit") || exhausted.reason === revisionExhaustionReason(loop, "run_budget"));
+		if (exhausted && !explicit && finalization.finalized_by !== "dispatcher") throw new Error(`Unknown exhaustion cause for ${key}`);
+		if (explicit && (!limit || exhausted.reason !== revisionExhaustionReason(loop, limit) || exhausted.state !== loop.on_exhausted || route !== "reject" || revisionReserved(dir, manifest.task_id, loop, attempt + 1))) {
+			throw new Error(`Contradictory exhaustion evidence for ${key}`);
+		}
+		if (finalization.settled_capacity && (route || disposition?.state === "cancelled" || finalization.settled_capacity !== limit)) {
+			throw new Error(`Contradictory settled revision capacity for ${key}`);
+		}
+		// An approval at the limit is still a success. Don't retroactively exhaust a loop because another loop later reserved budget.
+		if (!limit || (!explicit && !finalization.settled_capacity)) {
+			if (route === "reject" && finalization.finalized_by !== "dispatcher") throw new Error(`Missing exhaustion cause for ${key}`);
+			return [];
+		}
+		const destinations = [...outboundEdgesOf(manifest.pane_manifest, entry.instance_id).map(target => `${target}.1`), `${loop.target}.${attempt + 1}`];
+		if (destinations.some(destination => pathEntryExists(handoffOfferPath(dir, destination, entry.instance_id)) || pathEntryExists(handoffClaimPath(dir, destination, entry.instance_id)))) {
+			throw new Error(`Exhaustion evidence for ${key} contradicts a saved handoff`);
+		}
+		if (route) {
+			const evidence = evidenceFor(node.node_id, key);
+			if ((evidence.requireRoute && !evidence.approval) || (evidence.approval && (!evidence.approvalDelivered || evidence.approval.verdict !== loop[route]))) throw new Error(`Exhausted verdict for ${key} contradicts the bound human choice or delivery evidence`);
+		}
+		const risk_lane = decisionAttemptRiskLane(manifest, entry, attempt, !pathEntryExists(resultFile));
+		const request_id = `exhaust_${createHash("sha256").update(JSON.stringify([manifest.task_id, key])).digest("hex")}`;
+		return [{ ...ids, request_id, node_id: node.node_id, node_attempt_id: key,
+			question: "This review loop is out of revision capacity. What should happen next?",
+			reason: `${revisionExhaustionReason(loop, limit)}; plan on_exhausted: ${loop.on_exhausted}.`,
+			evidence: [`Run ${manifest.task_id}, finalized review ${key}`],
+			choices: [{ choice_id: "retry", label: "Retry with a new brief" }, { choice_id: "takeover", label: "Take over the work manually" }, { choice_id: "discard", label: "Discard the escalation" }],
+			exhaustion: { blocked_by: limit, on_exhausted: loop.on_exhausted }, state: "pending", response_recorded: false,
+			created_at: outcome.claim?.claimed_at ?? disposition!.recorded_at, consumption: "not_applicable", can_respond: true, can_redeliver: false,
+			reconciliation: "pending", verdict: route ? { state: "recorded", value: loop[route] } : { state: "not_applicable" }, admissions: null,
+			...(risk_lane ? { risk_lane } : {}),
+		}];
+	});
+}
+
+/** Observe exact-attempt result and destination claims separately. Never deliver, reconcile on disk, or clean up. */
+export function directionRouting(
+	deps: ObservationDeps,
+	request: StoredRequest,
+	cwd: string,
+	dbPath: string,
+	evidence: ReturnType<typeof requestDecisionEvidence>,
+): DirectionRoutingView {
+	const { manifest, entry, dir, key } = directionAttempt(deps, request, cwd, dbPath);
+	verifyBoundReviewPlan(evidence.definition, manifest.review_plan, manifest.pane_manifest);
+	const loop = reviewLoopFor(manifest.review_plan, entry.instance_id);
+	if (loop?.reviewer !== entry.instance_id || !evidence.decision) throw new Error("Run decision does not match the bound definition");
+	const path = resultPath(dir, key);
+	const risk_lane = decisionAttemptRiskLane(manifest, entry, attemptNumber(key), !pathEntryExists(path));
+	const outcome = readOutcomeClaimSafe(dir, cancelIdentity(manifest, entry, key), key);
+	if (outcome.error) throw new Error(outcome.error);
+	if (!pathEntryExists(path)) {
+		if (outcome.claim?.outcome === "completed") throw new Error("Decision has a completion claim without its result");
+		const choices = JSON.parse(request.choices) as Array<{ route?: string }>;
+		const revision = choices.some(choice => choice.route === "reject")
+			? revisionCapacity(dir, manifest.task_id, manifest.review_plan!, loop, attemptNumber(key), true) : undefined;
+		return { verdict: { state: "not_recorded" }, admissions: null, ...(revision ? { revision } : {}), ...(risk_lane ? { risk_lane } : {}) };
+	}
+	if (outcome.claim?.outcome !== "completed" || pathEntryExists(dispositionPath(dir, key))) throw new Error("Decision result lacks a matching completion claim or conflicts with termination evidence");
+	const completion = parseCompletion(readRegularJsonNoSymlink(path, "decision result"), { ...expectationFor(manifest, entry), attempt_id: key });
+	const route = reviewVerdict(loop, completion.result);
+	if (!route) return { verdict: { state: "not_applicable" }, admissions: null, ...(risk_lane ? { risk_lane } : {}) };
+	const value = loop[route];
+	if ((evidence.requireRoute && !evidence.approval) || (evidence.approval && (!evidence.approvalDelivered || value !== evidence.approval.verdict))) throw new Error("Recorded verdict contradicts the approval or its delivery evidence");
+	const verdict = { state: "recorded", value } as const;
+	try {
+		const revisionAttempt = attemptNumber(key) + 1;
+		if (route === "reject") revisionCapacity(dir, manifest.task_id, manifest.review_plan!, loop, revisionAttempt - 1, true);
+		const outbound = outboundEdgesOf(manifest.pane_manifest, entry.instance_id);
+		const destinations = route === "approve" ? outbound.map(instance => ({ instance, attempt: 1 })) : [{ instance: loop.target, attempt: attemptNumber(key) + 1 }];
+		const digest = inputDigest(completion.result);
+		const admissions = destinations.map(({ instance, attempt }) => {
+			const target = manifest.pane_manifest.find(item => item.instance_id === instance)!;
+			const targetKey = attemptKey(manifest.review_plan, instance, attempt);
+			const claim = describeHandoff(dir, entry.instance_id, targetKey, {
+				run_id: manifest.task_id, destination: { instance_id: instance, node_id: target.node_id, attempt_id: targetKey }, version: expectedResultVersion(manifest),
+			}, entry.instance_id, instance);
+			const expectedId = handoffId({ run_id: manifest.task_id, source_attempt_id: key, destination_node_id: target.node_id, destination_attempt_id: targetKey, input_digest: digest });
+			const edge = { node_id: target.node_id, kind: route === "approve" ? "successor" as const : "revision" as const };
+			const problem = claim?.problems[0] ?? (claim?.handoff_id && (claim.handoff_id !== expectedId || claim.input_digest !== digest) ? "Handoff does not match the recorded verdict result" : undefined);
+			if (problem) return { ...edge, state: "unknown" as const, reason: problem };
+			if (claim?.state === "accepted") return claim.offered_at && !claim.legacy
+				? { ...edge, state: "admitted" as const }
+				: { ...edge, state: "unknown" as const, reason: "Acceptance has no matching offer" };
+			const progressFile = join(dir, `${instance}.progress.json`);
+			const progress = pathEntryExists(progressFile) ? readRegularJsonNoSymlink<ProgressSnapshot>(progressFile, "destination progress") : undefined;
+			if (progress && progress.token !== manifest.token) return { ...edge, state: "unknown" as const, reason: "Destination progress belongs to another run" };
+			if (pathEntryExists(resultPath(dir, targetKey)) || (progress?.attempt_id === targetKey && progress.started_at !== undefined)) {
+				return { ...edge, state: "unknown" as const, reason: "Destination execution has no matching admission claim" };
+			}
+			return { ...edge, state: "not_admitted" as const };
+		});
+		return { verdict, admissions: admissions.length ? admissions : null, ...(risk_lane ? { risk_lane } : {}) };
+	} catch (error) { return { verdict, admissions: "unknown", routing_error: errorMessage(error), ...(risk_lane ? { risk_lane } : {}) }; }
+}
+
+/** Verify the original receiver without treating heartbeat age, Herdr display state or a live PID as authority. */
+export function directionObservation(
+	deps: ObservationDeps,
+	request: StoredRequest,
+	cwd: string,
+	dbPath: string,
+	receiver?: DirectionReceiver,
+): "receiver_verified" | "unverified" | "result" | "cancelled" | "failed" {
+	const { manifest, entry, node, dir, key, scoped } = directionAttempt(deps, request, cwd, dbPath);
+	const cancel = readRunCancelRecordSafe(dir, manifest.task_id);
+	const nodeCancel = readCancelRecordSafe(dir, cancelIdentity(manifest, entry));
+	const failed = readFailFast(dir, manifest.task_id, manifest.token);
+	const outcome = readOutcomeClaimSafe(dir, cancelIdentity(manifest, entry, scoped ? key : entry.attempt_id), key);
+	const error = cancel.error ?? nodeCancel.error ?? failed.error ?? outcome.error;
+	if (error) throw new Error(error);
+	const resultFile = resultPath(dir, key);
+	if (pathEntryExists(resultFile)) {
+		if (outcome.claim?.outcome === "cancelled" || pathEntryExists(dispositionPath(dir, key))) throw new Error("Original attempt has contradictory result and termination evidence");
+		const completion = parseCompletion(readRegularJsonNoSymlink(resultFile, "direction requester result"), { ...expectationFor(manifest, entry), attempt_id: scoped ? key : entry.attempt_id });
+		return completion.result.status === "failure" ? "failed" : "result";
+	}
+	if (cancel.record || nodeCancel.record || failed.record || outcome.claim?.outcome === "cancelled" || node.cancelling || node.execution === "cancelled") return "cancelled";
+	if (node.execution === "failed") return "failed";
+	if (outcome.claim || pathEntryExists(dispositionPath(dir, key))) throw new Error("Original attempt has terminal evidence without a result");
+	if (manifest.status !== "applied" || entry.status === "closed" || node.execution !== "running" || (scoped ? node.attempt_id !== key : node.instance_id !== key)) throw new Error(node.process_state === "exited" ? "Original requester exited" : "Original attempt is not running or its resource evidence changed");
+	if (!receiver) return "unverified";
+	const ready = parseWorkerReady(readRegularJsonNoSymlink(readyPath(dir, entry.instance_id), "direction requester readiness"));
+	if (ready.version !== 2 || receiver.instance_id !== entry.instance_id || receiver.run_token !== manifest.token || ready.token !== manifest.token || ready.task_id !== manifest.task_id || ready.instance_id !== entry.instance_id || ready.pid !== receiver.pid || ready.session_id !== receiver.session_id || ready.start_time !== receiver.start || ready.direction_incarnation !== receiver.incarnation) throw new Error("Original requester readiness identity is missing or changed");
+	const proc = directionProcess(receiver.pid);
+	if (proc.boot !== receiver.boot || proc.start !== receiver.start || ["Z", "X", "x"].includes(proc.state)) throw new Error("Original requester exited or its process identity changed");
+	return "receiver_verified";
+}
+
+/** Read-only settlement observations for a run; never resumes, repairs or cleans up. */
+export function settlementObservations(deps: ObservationDeps, taskId: string, cwd?: string): SettlementObservations {
+	let st: RunStatus;
+	try { st = observeStatus(deps, taskId, cwd); } catch (error) {
+		const live = cwd ? liveWorkersIn(join(cwd, ".pi", "agent-sessions", taskId)) : [];
+		if (live.length === 0) throw error;
+		// The run status is unreadable, but a worker is positively live: that is still resume risk, however damaged the rest of the evidence is.
+		const reason = `settlement evidence is unreadable: ${errorMessage(error)}`;
+		return { evidence_unreadable: true, cancellation: { intent: "unknown", error: reason }, resource_closure: { state: "unknown", recorded_closed: [], not_recorded_closed: [] }, execution_settlement: { state: "unknown", reason }, outcome: "incomplete", resume_risk: live.map(id => `${id} has a live worker process and no recorded outcome (the run status is unreadable)`), attention: [] };
+	}
+	const cancel = st.manifest.session_dir_removed ? { error: "run session evidence is no longer present" } : readRunCancelRecordSafe(st.manifest.session_dir, taskId);
+	return observeSettlement({
+		manifestStatus: st.manifest.status,
+		sessionDirRemoved: Boolean(st.manifest.session_dir_removed),
+		cancel: { ...(cancel.record ? { record: cancel.record } : {}), ...(cancel.error ? { error: cancel.error } : {}) },
+		agents: st.agents.map(agent => ({ ...agent, detached_without_outcome: !st.manifest.session_dir_removed && !agent.result_status && detachedWithoutOutcome(st.manifest.session_dir, agent) })), outcome: st.outcome, pending: st.pending, workerErrors: st.worker_errors, deliveryErrors: st.delivery_errors,
+	});
+}
+
+export function hasRun(store: SessionStore, taskId: string, cwd?: string): boolean {
+	try { assertTaskId(taskId); } catch { return false; }
+	if (pathEntryExists(join(store.indexRoot, `${taskId}.json`))) return true;
+	return Boolean(cwd && pathEntryExists(join(cwd, ".pi", "agent-sessions", taskId, "manifest.json")));
+}
+
+function sameProjectPath(a: string, b: string): boolean {
+	const canonical = (path: string) => { try { return realpathSync(path); } catch { return resolve(path); } };
+	return canonical(a) === canonical(b);
+}
+
+export function sessionFolderMissing(manifest: BootstrapManifest): boolean {
+	assertNoSymlinkPath(manifest.session_dir);
+	if (manifest.session_dir_removed) return true;
+	try {
+		lstatSync(manifest.session_dir);
+		return false;
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return true;
+		throw error;
+	}
+}
+
+export function steeringContext(
+	deps: ObservationDeps,
+	taskId: string,
+	cwd?: string,
+): {
+	status: RunStatus;
+	runContext: SteeringRunContext;
+	nodesByInstance: Map<string, SteeringNodeState>;
+} {
+	assertTaskId(taskId);
+	const storedManifest = deps.store.load(taskId, cwd, true);
+	if (storedManifest.session_dir_removed) {
+		try { sessionFolderMissing(storedManifest); }
+		catch (error) { throw new Error(`Cannot inspect run "${taskId}" for steering: ${errorMessage(error)}`); }
+		throw new MissingSteeringSessionError(taskId, storedManifest.status === "cleaned");
+	}
+	let status: RunStatus;
+	try {
+		status = deps.readPassiveStatusForSteering
+			? deps.readPassiveStatusForSteering(taskId, cwd)
+			: observeStatus(deps, taskId, cwd);
+	} catch (error) {
+		if (sessionFolderMissing(storedManifest) || ((error as NodeJS.ErrnoException)?.code === "ENOENT" && !existsSync(storedManifest.session_dir))) {
+			throw new MissingSteeringSessionError(taskId, storedManifest.status === "cleaned");
+		}
+		throw error;
+	}
+	const { manifest } = status;
+	let runCancelled = manifest.status === "error" && manifest.phase === "cancelled";
+	const runInactiveOrSettled = Boolean(manifest.session_dir_removed)
+		|| manifest.status === "cleaned"
+		|| manifest.status === "error"
+		|| status.outcome.terminal;
+	if (!runInactiveOrSettled && pathEntryExists(manifest.session_dir)) {
+		const runCancel = readRunCancelRecordSafe(manifest.session_dir, manifest.task_id);
+		if (runCancel.error) throw new Error(runCancel.error);
+		if (runCancel.record) runCancelled = true;
+	}
+	const runContext: SteeringRunContext = {
+		status: manifest.status,
+		phase: manifest.phase,
+		session_dir_removed: Boolean(manifest.session_dir_removed),
+		run_cancelled: runCancelled,
+		outcome_terminal: status.outcome.terminal,
+		outcome_state: status.outcome.state,
+	};
+	const nodesByInstance = new Map<string, SteeringNodeState>();
+	for (const agent of status.agents) {
+		let steeringCapable: boolean | undefined;
+		if (agent.process_state === "alive" && agent.kind !== "command" && !manifest.session_dir_removed) {
+			try {
+				const ready = parseWorkerReady(readJson<unknown>(readyPath(manifest.session_dir, agent.instance_id)));
+				if (ready.task_id === manifest.task_id && ready.token === manifest.token && ready.instance_id === agent.instance_id) {
+					steeringCapable = typeof ready.steering === "number" && ready.steering >= 1;
+				}
+			} catch {
+				steeringCapable = false;
+			}
+		}
+		nodesByInstance.set(agent.instance_id, {
+			node_id: agent.node_id,
+			instance_id: agent.instance_id,
+			kind: agent.kind,
+			execution: agent.execution,
+			parked: agent.parked,
+			finalized: agent.finalized,
+			wait_reason: agent.wait_reason,
+			cancelling: agent.cancelling,
+			state: agent.state,
+			error: agent.error,
+			process_state: agent.process_state,
+			resource_status: agent.resource,
+			...(steeringCapable !== undefined ? { steering_capable: steeringCapable } : {}),
+		});
+	}
+	return { status, runContext, nodesByInstance };
+}
+
+/**
+ * True when `taskId` is an active steerable run (in `cwd` when specified).
+ * Returns false for missing, cleaned, error, settled, or other-project runs;
+ * surfaces corruption/validation errors on otherwise-eligible runs.
+ */
+export function isSteerableRun(deps: ObservationDeps, taskId: string, cwd?: string): boolean {
+	try { assertTaskId(taskId); } catch { return false; }
+	const indexPath = join(deps.store.indexRoot, `${taskId}.json`);
+	const localPath = cwd ? join(cwd, ".pi", "agent-sessions", taskId, "manifest.json") : undefined;
+	if (!pathEntryExists(indexPath) && !(localPath && pathEntryExists(localPath))) {
+		return false;
+	}
+	let manifest: BootstrapManifest;
+	try {
+		manifest = observeManifest(deps, deps.store.load(taskId, cwd, true));
+	} catch (error) {
+		throw new Error(`Cannot inspect run "${taskId}" for steering: ${errorMessage(error)}`);
+	}
+	if (cwd && !sameProjectPath(manifest.project_cwd, cwd)) {
+		return false;
+	}
+	if (manifest.session_dir_removed) {
+		try { sessionFolderMissing(manifest); }
+		catch (error) { throw new Error(`Cannot inspect run "${taskId}" for steering: ${errorMessage(error)}`); }
+		return false;
+	}
+	if (manifest.status === "cleaned" || manifest.status === "error") {
+		return false;
+	}
+	try {
+		return listSteerableNodes(deps, taskId, cwd).length > 0;
+	} catch (error) {
+		throw new Error(`Cannot inspect run "${taskId}" for steering: ${errorMessage(error)}`);
+	}
+}
+
+/**
+ * True when `taskId` names an active, non-terminal in-project run (even if its nodes
+ * are currently ineligible for steering, e.g. older workers lacking steering capability).
+ */
+export function isActiveNonTerminalRun(deps: ObservationDeps, taskId: string, cwd?: string): boolean {
+	try { assertTaskId(taskId); } catch { return false; }
+	if (!hasRun(deps.store, taskId, cwd)) return false;
+	const manifest = observeManifest(deps, deps.store.load(taskId, cwd, true));
+	if (cwd && !sameProjectPath(manifest.project_cwd, cwd)) return false;
+	if (manifest.session_dir_removed || manifest.status === "cleaned" || manifest.status === "error") return false;
+	if (sessionFolderMissing(manifest)) return false;
+	const { status } = steeringContext(deps, taskId, cwd);
+	return !status.outcome.terminal;
+}
+
+export function discoverSteerableRuns(
+	deps: ObservationDeps,
+	cwd?: string,
+	options: { failOnUnreadableLocalEvidence?: boolean } = {},
+): {
+	runs: Array<{
+		task_id: string;
+		topology: BootstrapManifest["topology"];
+		status: BootstrapManifest["status"];
+		phase: string;
+		project_cwd: string;
+		steerable_nodes: number;
+		factory_managed: boolean;
+	}>;
+	skipped: Array<{ task_id: string; reason: string }>;
+} {
+	const byTask = new Map<string, BootstrapManifest>();
+	const skipped: Array<{ task_id: string; reason: string }> = [];
+	for (const m of deps.store.list(Number.MAX_SAFE_INTEGER)) {
+		if (cwd && !sameProjectPath(m.project_cwd, cwd)) continue;
+		byTask.set(m.task_id, m);
+	}
+	if (cwd) {
+		let sessionsRoot: string | undefined;
+		try {
+			const candidate = join(realpathSync(cwd), ".pi", "agent-sessions");
+			if (pathEntryExists(candidate)) {
+				assertNoSymlinkPath(candidate);
+				if (lstatSync(candidate).isDirectory()) sessionsRoot = candidate;
+			}
+		} catch (error) {
+			throw new Error(`Cannot inspect local bootstrap sessions for steering: ${errorMessage(error)}`);
+		}
+		if (sessionsRoot) {
+			const hasSessionEvidence = (sessionDir: string): boolean => {
+				try { return readdirSync(sessionDir).some(name => name !== "manifest.json"); }
+				catch { return true; }
+			};
+			for (const entry of readdirSync(sessionsRoot, { withFileTypes: true })) {
+				try { assertTaskId(entry.name); } catch { continue; }
+				if (entry.isSymbolicLink()) {
+					skipped.push({ task_id: entry.name, reason: `Refusing symlinked bootstrap session path` });
+					continue;
+				}
+				if (!entry.isDirectory()) continue;
+				if (byTask.has(entry.name)) continue;
+				const sessionDir = join(sessionsRoot, entry.name);
+				const localManifest = join(sessionDir, "manifest.json");
+				const indexManifest = join(deps.store.indexRoot, `${entry.name}.json`);
+				if (!pathEntryExists(localManifest) && !pathEntryExists(indexManifest)) {
+					if (options.failOnUnreadableLocalEvidence && hasSessionEvidence(sessionDir)) {
+						skipped.push({
+							task_id: entry.name,
+							reason: "session evidence remains but no readable manifest is available",
+						});
+					}
+					continue;
+				}
+				let loaded: BootstrapManifest;
+				try {
+					loaded = deps.store.load(entry.name, cwd, true);
+				} catch (error) {
+					// A directory containing only an unloadable manifest may be a harmless orphan. Other
+					// session files are evidence that implicit selection should warn about via skipped.
+					if (!pathEntryExists(indexManifest)) {
+						if (options.failOnUnreadableLocalEvidence && hasSessionEvidence(sessionDir)) {
+							skipped.push({
+								task_id: entry.name,
+								reason: `manifest.json is unreadable while session evidence remains (${errorMessage(error)})`,
+							});
+						}
+						continue;
+					}
+					const msg = errorMessage(error);
+					const fileHint = `${entry.name}.json`;
+					skipped.push({
+						task_id: entry.name,
+						reason: msg.includes(".json") ? msg : `${fileHint}: ${msg}`,
+					});
+					continue;
+				}
+				if (sameProjectPath(loaded.project_cwd, cwd)) {
+					byTask.set(loaded.task_id, loaded);
+				}
+			}
+		}
+	}
+	const runs: Array<{
+		task_id: string;
+		topology: BootstrapManifest["topology"];
+		status: BootstrapManifest["status"];
+		phase: string;
+		project_cwd: string;
+		steerable_nodes: number;
+		factory_managed: boolean;
+	}> = [];
+	for (const manifest of byTask.values()) {
+		if (manifest.status === "cleaned" || manifest.status === "error" || manifest.session_dir_removed) continue;
+		try {
+			if (sessionFolderMissing(manifest)) continue;
+			// Cheap pre-filter before full status(): a run cannot be steered unless at least one
+			// non-command node has a live worker process or is still launching, and in non-loop runs has not yet finished.
+			const liveWorkerIds = new Set(liveWorkersIn(manifest.session_dir));
+			const canPotentiallySteer = (entry: BootstrapManifest["pane_manifest"][number]) =>
+				entry.kind !== "command" && (liveWorkerIds.has(entry.instance_id) || LAUNCH_PANE_STATES.has(entry.status));
+			if (!manifest.pane_manifest.some(canPotentiallySteer)) continue;
+			if (!manifest.review_plan) {
+				const allPotentiallySteerableFinished = manifest.pane_manifest.every(
+					entry => !canPotentiallySteer(entry)
+						|| pathEntryExists(resultPath(manifest.session_dir, entry.instance_id))
+						|| pathEntryExists(dispositionPath(manifest.session_dir, entry.instance_id)),
+				);
+				if (allPotentiallySteerableFinished) continue;
+			}
+			const nodes = listSteerableNodes(deps, manifest.task_id, cwd);
+			if (nodes.length > 0) {
+				runs.push({
+					task_id: manifest.task_id,
+					topology: manifest.topology,
+					status: manifest.status,
+					phase: manifest.phase,
+					project_cwd: manifest.project_cwd,
+					steerable_nodes: nodes.length,
+					factory_managed: Boolean(manifest.factory_managed),
+				});
+			}
+		} catch (error) {
+			try {
+				if (sessionFolderMissing(manifest)) continue;
+			} catch (inspectionError) {
+				skipped.push({ task_id: manifest.task_id, reason: errorMessage(inspectionError) });
+				continue;
+			}
+			skipped.push({ task_id: manifest.task_id, reason: errorMessage(error) });
+		}
+	}
+	return { runs, skipped };
+}
+
+export function listSteerableRuns(
+	deps: ObservationDeps,
+	cwd?: string,
+	options: {
+		failOnUnreadableLocalEvidence?: boolean;
+		skipped?: Array<{ task_id: string; reason: string }>;
+	} = {},
+): Array<{
+	task_id: string;
+	topology: BootstrapManifest["topology"];
+	status: BootstrapManifest["status"];
+	phase: string;
+	project_cwd: string;
+	steerable_nodes: number;
+	factory_managed: boolean;
+}> {
+	const result = discoverSteerableRuns(deps, cwd, options);
+	if (options.skipped) options.skipped.push(...result.skipped);
+	return result.runs;
+}
+
+export function listSteerableNodes(
+	deps: ObservationDeps,
+	taskId: string,
+	cwd?: string,
+): Array<{
+	node_id: string;
+	instance_id: string;
+	persona_name: string;
+	state: SteerableNodeMode;
+	pending_steering: number;
+	consumed_steering: number;
+}> {
+	const { status, runContext, nodesByInstance } = steeringContext(deps, taskId, cwd);
+	if (runContext.session_dir_removed || runContext.status === "cleaned" || runContext.status === "error" || runContext.run_cancelled || runContext.outcome_terminal) {
+		return [];
+	}
+	const records = readSteeringRecords(status.manifest.session_dir, { task_id: status.manifest.task_id, run_token: status.manifest.token });
+	const projected = projectSteeringNotes(records, runContext, nodesByInstance);
+	const out: Array<{
+		node_id: string;
+		instance_id: string;
+		persona_name: string;
+		state: SteerableNodeMode;
+		pending_steering: number;
+		consumed_steering: number;
+	}> = [];
+	for (const entry of status.manifest.pane_manifest) {
+		const nodeState = nodesByInstance.get(entry.instance_id);
+		if (!nodeState) continue;
+		const eligibility = resolveNodeSteerability(runContext, nodeState, { requireLiveWorker: true });
+		if (!eligibility.steerable) continue;
+		const nodeNotes = projected.filter(note => note.instance_id === entry.instance_id);
+		out.push({
+			node_id: entry.node_id,
+			instance_id: entry.instance_id,
+			persona_name: entry.persona_name,
+			state: eligibility.mode,
+			pending_steering: nodeNotes.filter(note => note.state === "pending").length,
+			consumed_steering: nodeNotes.filter(note => note.state === "consumed").length,
+		});
+	}
+	return out;
+}
+
+export function listSteeringNotes(
+	deps: ObservationDeps,
+	taskId: string,
+	options: { nodeId?: string; cwd?: string } = {},
+): ProjectedSteeringNote[] {
+	const { status, runContext, nodesByInstance } = steeringContext(deps, taskId, options.cwd);
+	const { manifest } = status;
+	if (manifest.session_dir_removed) {
+		throw new MissingSteeringSessionError(taskId, manifest.status === "cleaned");
+	}
+	let instanceFilter: string | undefined;
+	if (options.nodeId !== undefined) {
+		const wantedNode = assertSimpleIdentifier(options.nodeId, "node_id").toLowerCase();
+		const entry = manifest.pane_manifest.find(item => item.node_id.toLowerCase() === wantedNode);
+		if (!entry) {
+			throw new Error(`Unknown node_id "${options.nodeId}" in run "${taskId}"`);
+		}
+		instanceFilter = entry.instance_id;
+	}
+	let records: ReturnType<typeof readSteeringRecords>;
+	try {
+		records = readSteeringRecords(manifest.session_dir, { task_id: manifest.task_id, run_token: manifest.token });
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException)?.code === "ENOENT" && !existsSync(manifest.session_dir)) {
+			throw new MissingSteeringSessionError(taskId, manifest.status === "cleaned");
+		}
+		throw error;
+	}
+	const projected = projectSteeringNotes(records, runContext, nodesByInstance);
+	return instanceFilter ? projected.filter(note => note.instance_id === instanceFilter) : projected;
+}
