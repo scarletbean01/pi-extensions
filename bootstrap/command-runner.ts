@@ -2137,7 +2137,7 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 						);
 					} catch (error) {
 						const reason = `unusable process group record on restart: ${errorMessage(error)}`;
-						endWithoutExecuting("needs_attention", reason, [{ node_id: config.node_id, state: "needs_attention", reason }], reason);
+						endWithoutExecuting("needs_attention", reason, [{ node_id: config.node_id, state: "needs_attention", reason }], reason, undefined, config, { writerMaySurvive: true });
 						return;
 					}
 					if (pgAlive(priorPgRecord.pgid, priorPgRecord.start_time)) {
@@ -2145,7 +2145,7 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 						const killed = await killPg(priorPgRecord.pgid, config.cancel_grace_ms ?? DEFAULT_CANCEL_GRACE_MS, priorPgRecord.start_time);
 						if (!killed || pgAlive(priorPgRecord.pgid, priorPgRecord.start_time)) {
 							const reason = `restarted command node found live orphaned process group ${priorPgRecord.pgid} and could not confirm termination`;
-							endWithoutExecuting("needs_attention", reason, [{ node_id: config.node_id, state: "needs_attention", reason }], reason);
+							endWithoutExecuting("needs_attention", reason, [{ node_id: config.node_id, state: "needs_attention", reason }], reason, undefined, config, { writerMaySurvive: true });
 							return;
 						}
 					}

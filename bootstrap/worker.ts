@@ -396,9 +396,9 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 
 	const failClosedCancelError = (message: string, ctx: { abort?: () => void; shutdown: () => void }, cfg = config) => {
 		holdForAttention = true;
-		recordFailure(message, cfg);
 		stopTimers();
 		ctx.abort?.();
+		recordFailure(message, cfg, cfg === config && started);
 		ctx.shutdown();
 	};
 
@@ -462,7 +462,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 	const errorFile = (cfg = config!) => join(cfg.session_dir, `${activeKey(cfg)}.error.json`);
 	/** Written when the user replaces this worker's session, so a later /reload of the replacement never revives the worker role. */
 	const detachedFile = (cfg: WorkerConfig) => join(cfg.session_dir, `${cfg.instance_id}.detached.json`);
-	const recordFailure = (message: string, cfg = config) => {
+	const recordFailure = (message: string, cfg = config, writerMaySurvive = false) => {
 		if (!cfg) return;
 		if (cfg !== config) holdForAttention = true;
 		failureRecorded = true;
@@ -473,7 +473,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 			try { rmSync(unseenSteerPath(cfg), { force: true }); } catch { /* ignore */ }
 		}
 		closeOpenRequests(cfg, "failed");
-		settleWriteScopeAbnormal(cfg, message);
+		settleWriteScopeAbnormal(cfg, message, writerMaySurvive);
 		try { atomicJson(errorFile(cfg), { error: message }); } catch { /* cleanup may have removed session files */ }
 		if (initialized && failurePolicyOf(cfg) === "fail_fast") {
 			try {
@@ -3382,7 +3382,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 		if (!config || !initialized || completed || failureRecorded || event.reason === "reload") return;
 		const cancel = readCancellation();
 		if (cancel.error) {
-			if (!existsSync(errorFile())) recordFailure(cancel.error);
+			if (!existsSync(errorFile())) recordFailure(cancel.error, config, replaced && started);
 			return;
 		}
 		if (cancel.cancelled) {
@@ -3391,8 +3391,12 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 		}
 		// Keep a more specific error written earlier (possibly by a previous instance before a reload).
 		if (existsSync(errorFile())) return;
-		recordFailure(replaced
-			? `Worker session was replaced (/${event.reason}) before recording a result`
-			: "Worker exited before recording a result");
+		recordFailure(
+			replaced
+				? `Worker session was replaced (/${event.reason}) before recording a result`
+				: "Worker exited before recording a result",
+			config,
+			replaced && started,
+		);
 	});
 }

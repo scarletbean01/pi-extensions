@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { cancelPath } from "./cancellation.ts";
 import { createCommandDriver } from "./command-runner.ts";
 import { buildMarkdownReport, formatPlan } from "./reporting.ts";
 import { parseManifest, parseWorkerConfig, resultPath } from "./session-store.ts";
@@ -822,4 +824,160 @@ test("observing marker is preserved if before-snapshot capture fails before publ
 	assert.equal(yDone.record.assessment.status, "unknown");
 	assert.equal(yDone.record.assessment.attributable, false);
 	assert.ok(yDone.record.assessment.concurrent_writers?.includes("X"));
+});
+
+test("command-runner restart with unconfirmed orphan kill marks writer_may_survive and keeps later attempts unknown", async t => {
+	const f = serviceFixture(t, ["worker"], { independentStateRoots: true });
+	writeProjectFile(f.cwd, "src/ok.ts", "v0\n");
+	writeProjectFile(f.cwd, "b.txt", "b0\n");
+	const pidFile = join(f.cwd, "..", `orphan-${process.pid}-${Date.now()}.pid`);
+	const run = await f.service.generate({
+		topology: "graph",
+		task: "restart orphan",
+		project_cwd: f.cwd,
+		cancel_grace_ms: 20,
+		agents: [{
+			kind: "command",
+			node_id: "orph",
+			write_paths: ["b.txt"],
+			command: process.execPath,
+			args: ["-e", `require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(() => {}, 1000);`],
+		}],
+	}, model);
+	assert.equal(run.status, "applied", run.error);
+	const entry = run.pane_manifest[0];
+	const cfg = cfgPath(run, entry.instance_id);
+	rmSync(join(run.session_dir, `${entry.instance_id}.ready.json`), { force: true });
+	const runnerPath = join(import.meta.dirname, "command-runner.ts");
+	const p = spawn(process.execPath, ["--experimental-strip-types", runnerPath, "--bootstrap-worker-config", cfg], { cwd: f.cwd, stdio: "ignore" });
+	for (let i = 0; i < 200 && !existsSync(pidFile); i++) await new Promise(r => setTimeout(r, 25));
+	assert.ok(existsSync(pidFile), "orphan child should have written pid file");
+	const orphan = Number(readFileSync(pidFile, "utf8").trim());
+	t.after(() => { try { process.kill(orphan, "SIGKILL"); } catch { /* ignore */ } rmSync(pidFile, { force: true }); });
+	p.kill("SIGKILL");
+	await new Promise<void>(r => p.once("exit", () => r()));
+	assert.equal(existsSync(writeScopeBeforePath(run.session_dir, entry.instance_id)), true);
+
+	const d = createCommandDriver(cfg, { skipComsServer: true, pollMs: 10, killProcessGroup: async () => false, processGroupAlive: () => true });
+	t.after(async () => { await d.shutdown("reload"); });
+	await d.start();
+	await d.waitUntilSettled();
+
+	const rec = JSON.parse(readFileSync(writeScopePath(run.session_dir, entry.instance_id), "utf8"));
+	assert.equal(rec.assessment.status, "unknown");
+	assert.equal(rec.writer_may_survive, true);
+
+	captureWriteScopeBefore({ sessionDir: run.session_dir, projectCwd: f.cwd, key: "LATER", instanceId: "LATER", attemptId: "LATER.1" });
+	writeProjectFile(f.cwd, "b.txt", "orphan writes\n");
+	const later = prepareWriteScopeCompletion({
+		sessionDir: run.session_dir,
+		projectCwd: f.cwd,
+		key: "LATER",
+		instanceId: "LATER",
+		attemptId: "LATER.1",
+		mode: "warning_only",
+		allowedPaths: ["src/**"],
+	});
+	assert.equal(later.record.assessment.status, "unknown");
+	assert.equal(later.record.assessment.attributable, false);
+	assert.deepEqual(later.record.assessment.violations, []);
+	assert.ok(later.record.assessment.concurrent_writers?.includes(entry.instance_id));
+});
+
+test("worker session_shutdown with replaced session after start marks writer_may_survive on failure and cancel.error branches", async t => {
+	const f = serviceFixture(t, ["worker"], { independentStateRoots: true });
+	writeProjectFile(f.cwd, "src/ok.ts", "v0\n");
+	writeProjectFile(f.cwd, "b.txt", "b0\n");
+
+	// 1. Replaced session (/new) after start without result -> recordFailure sets writer_may_survive: true.
+	const run1 = await f.service.generate({
+		topology: "team",
+		task: "replaced session failure",
+		project_cwd: f.cwd,
+		cleanup: "manual",
+		agents: [{ node_id: "w1", persona: "worker", sub_task: "edit", write_paths: ["src/**"] }],
+	}, model);
+	assert.equal(run1.status, "applied", run1.error);
+	const w1 = await workerFromConfig(t, cfgPath(run1, run1.pane_manifest[0].instance_id));
+	await w1.start();
+	await w1.beforeStart();
+	await w1.hooks.get("session_shutdown")?.({ reason: "new" }, w1.context);
+
+	const rec1 = JSON.parse(readFileSync(writeScopePath(run1.session_dir, run1.pane_manifest[0].instance_id), "utf8"));
+	assert.equal(rec1.assessment.status, "unknown");
+	assert.equal(rec1.writer_may_survive, true);
+
+	captureWriteScopeBefore({ sessionDir: run1.session_dir, projectCwd: f.cwd, key: "LATER1", instanceId: "LATER1", attemptId: "LATER1.1" });
+	writeProjectFile(f.cwd, "b.txt", "late tool write 1\n");
+	const later1 = prepareWriteScopeCompletion({
+		sessionDir: run1.session_dir,
+		projectCwd: f.cwd,
+		key: "LATER1",
+		instanceId: "LATER1",
+		attemptId: "LATER1.1",
+		mode: "warning_only",
+		allowedPaths: ["src/**"],
+	});
+	assert.equal(later1.record.assessment.status, "unknown");
+	assert.equal(later1.record.assessment.attributable, false);
+	assert.deepEqual(later1.record.assessment.violations, []);
+
+	// 2. Replaced session (/resume) after start with corrupt cancel record -> cancel.error branch sets writer_may_survive: true.
+	const run2 = await f.service.generate({
+		topology: "team",
+		task: "replaced session cancel error",
+		project_cwd: f.cwd,
+		cleanup: "manual",
+		agents: [{ node_id: "w2", persona: "worker", sub_task: "edit", write_paths: ["src/**"] }],
+	}, model);
+	assert.equal(run2.status, "applied", run2.error);
+	const w2 = await workerFromConfig(t, cfgPath(run2, run2.pane_manifest[0].instance_id));
+	await w2.start();
+	await w2.beforeStart();
+	writeFileSync(cancelPath(run2.session_dir, run2.pane_manifest[0].instance_id), "{corrupt");
+	await w2.hooks.get("session_shutdown")?.({ reason: "resume" }, w2.context);
+
+	const rec2 = JSON.parse(readFileSync(writeScopePath(run2.session_dir, run2.pane_manifest[0].instance_id), "utf8"));
+	assert.equal(rec2.assessment.status, "unknown");
+	assert.equal(rec2.writer_may_survive, true);
+});
+
+test("worker failClosedCancelError after start aborts before settling and marks writer_may_survive", async t => {
+	const f = serviceFixture(t, ["worker"], { independentStateRoots: true });
+	writeProjectFile(f.cwd, "src/ok.ts", "v0\n");
+	writeProjectFile(f.cwd, "b.txt", "b0\n");
+
+	const run = await f.service.generate({
+		topology: "team",
+		task: "failClosedCancelError after start",
+		project_cwd: f.cwd,
+		cleanup: "manual",
+		agents: [{ node_id: "w1", persona: "worker", sub_task: "edit", write_paths: ["src/**"] }],
+	}, model);
+	assert.equal(run.status, "applied", run.error);
+	const w = await workerFromConfig(t, cfgPath(run, run.pane_manifest[0].instance_id));
+	await w.start();
+	await w.beforeStart();
+
+	writeFileSync(cancelPath(run.session_dir, run.pane_manifest[0].instance_id), "{corrupt");
+	await w.complete({ summary: "done", detail: "ok", status: "success" });
+
+	const rec = JSON.parse(readFileSync(writeScopePath(run.session_dir, run.pane_manifest[0].instance_id), "utf8"));
+	assert.equal(rec.assessment.status, "unknown");
+	assert.equal(rec.writer_may_survive, true);
+
+	captureWriteScopeBefore({ sessionDir: run.session_dir, projectCwd: f.cwd, key: "LATER", instanceId: "LATER", attemptId: "LATER.1" });
+	writeProjectFile(f.cwd, "b.txt", "late write after failClosedCancelError\n");
+	const later = prepareWriteScopeCompletion({
+		sessionDir: run.session_dir,
+		projectCwd: f.cwd,
+		key: "LATER",
+		instanceId: "LATER",
+		attemptId: "LATER.1",
+		mode: "warning_only",
+		allowedPaths: ["src/**"],
+	});
+	assert.equal(later.record.assessment.status, "unknown");
+	assert.equal(later.record.assessment.attributable, false);
+	assert.deepEqual(later.record.assessment.violations, []);
 });
