@@ -1500,9 +1500,6 @@ export default function (pi: ExtensionAPI, options: SubagentWidgetOptions = {}) 
 			}
 			const rawThinking: unknown = args.thinking;
 			const thinking = isThinkingOverride(rawThinking) ? rawThinking : undefined;
-			if (rawThinking !== undefined && thinking === undefined) {
-				return textToolResult("Thinking must be one of: low, medium, high, xhigh", { isError: true });
-			}
 			const generation = lifecycleGeneration;
 			try { await ensureSessionsDirectory(); }
 			catch (error) {

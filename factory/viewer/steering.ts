@@ -67,7 +67,7 @@ function runContext(manifest: BootstrapManifest, states: ExecutionState[], termi
 	return {
 		status: manifest.status,
 		phase: manifest.phase,
-		session_dir_removed: manifest.session_dir_removed ?? false,
+		session_dir_removed: manifest.session_dir_removed,
 		run_cancelled: manifest.phase === "cancelled" || manifest.status === "error" && manifest.phase === "cancelled",
 		outcome_terminal: terminalOverride ?? outcome.terminal,
 		outcome_state: outcome.state,

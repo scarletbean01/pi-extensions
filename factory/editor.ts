@@ -13,9 +13,9 @@ function sanitizeLineForDisplay(line: string): string {
 	return line.replace(/[\x00-\x1f\x7f-\x9f]/g, sanitizeControlChar);
 }
 
-function privateEditorMethod(editor: PiEditor, name: string): (...args: unknown[]) => unknown {
+function privateEditorMethod(editor: PiEditor, name: string): ((...args: unknown[]) => unknown) | undefined {
 	const method: unknown = Reflect.get(editor, name);
-	if (typeof method !== "function") throw new Error(`Pi Editor method ${name} is unavailable`);
+	if (typeof method !== "function") return undefined;
 	return (...args: unknown[]) => Reflect.apply(method, editor, args);
 }
 
@@ -43,23 +43,31 @@ function installRawBriefBehavior(editor: PiEditor, onExactSubmit?: (text: string
 	};
 
 	const layoutText = privateEditorMethod(editor, "layoutText");
-	definePrivateMethod("layoutText", (...args) => withDisplayLines(editor, () => layoutText(...args)));
+	if (layoutText) definePrivateMethod("layoutText", (...args) => withDisplayLines(editor, () => layoutText(...args)));
 	const buildVisualLineMap = privateEditorMethod(editor, "buildVisualLineMap");
-	definePrivateMethod("buildVisualLineMap", (...args) => withDisplayLines(editor, () => buildVisualLineMap(...args)));
-	definePrivateMethod("normalizeText", (text) => typeof text === "string" ? text : "");
-	definePrivateMethod("expandPasteMarkers", (text) => typeof text === "string" ? text : "");
+	if (buildVisualLineMap) definePrivateMethod("buildVisualLineMap", (...args) => withDisplayLines(editor, () => buildVisualLineMap(...args)));
+	const normalizeText = privateEditorMethod(editor, "normalizeText");
+	if (normalizeText) definePrivateMethod("normalizeText", (text) => typeof text === "string" ? text : "");
+	const expandPasteMarkers = privateEditorMethod(editor, "expandPasteMarkers");
+	if (expandPasteMarkers) definePrivateMethod("expandPasteMarkers", (text) => typeof text === "string" ? text : "");
 
-	definePrivateMethod("handlePaste", (pastedText) => {
-		if (typeof pastedText !== "string" || !pastedText) return;
-		privateEditorMethod(editor, "cancelAutocomplete")();
-		privateEditorMethod(editor, "exitHistoryBrowsing")();
-		Reflect.set(editor, "lastAction", null);
-		privateEditorMethod(editor, "pushUndoSnapshot")();
-		privateEditorMethod(editor, "insertTextAtCursorInternal")(pastedText);
-	});
+	const cancelAutocomplete = privateEditorMethod(editor, "cancelAutocomplete");
+	const exitHistoryBrowsing = privateEditorMethod(editor, "exitHistoryBrowsing");
+	const pushUndoSnapshot = privateEditorMethod(editor, "pushUndoSnapshot");
+	const insertTextAtCursorInternal = privateEditorMethod(editor, "insertTextAtCursorInternal");
+	if (cancelAutocomplete && exitHistoryBrowsing && pushUndoSnapshot && insertTextAtCursorInternal) {
+		definePrivateMethod("handlePaste", (pastedText) => {
+			if (typeof pastedText !== "string" || !pastedText) return;
+			cancelAutocomplete();
+			exitHistoryBrowsing();
+			Reflect.set(editor, "lastAction", null);
+			pushUndoSnapshot();
+			insertTextAtCursorInternal(pastedText);
+		});
+	}
 
 	const submitValue = privateEditorMethod(editor, "submitValue");
-	definePrivateMethod("submitValue", () => {
+	if (submitValue) definePrivateMethod("submitValue", () => {
 		const exact = editor.getText();
 		const savedOnSubmit = editor.onSubmit;
 		editor.onSubmit = undefined;

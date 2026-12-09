@@ -368,7 +368,7 @@ function verifyRegularHandoffFiles(
 	}
 }
 
-export interface DependencyEdgeObservation {
+interface DependencyEdgeObservation {
 	from: string;
 	to: string;
 	kind: "dependency";

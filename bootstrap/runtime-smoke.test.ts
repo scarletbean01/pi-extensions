@@ -837,7 +837,7 @@ test("real Pi RPC handles /factory resume, exact untrimmed /factory submit, read
 	assert.deepEqual(iso.homeLeaks(), []);
 });
 
-test("RawBriefEditor preserves leading/trailing whitespace and newlines on Pi's real Editor while stock Editor trims", { timeout: 20_000 }, async t => {
+test("RawBriefEditor preserves exact submissions on Pi's Editor and degrades when legacy private hooks are absent", { timeout: 20_000 }, async t => {
 	if (!gate(t, piReady)) return;
 	const iso = isolatedPiEnvironment();
 	const probeExt = join(iso.root, "probe-editor.ts");
@@ -867,7 +867,15 @@ export default function (pi) {
 			raw.setText(inputText);
 			raw.handleInput("\\r");
 
-			ctx.ui.notify(JSON.stringify({ stockResult, rawResult }), "info");
+			class LegacyEditor { getText() { return ""; } }
+			let legacyConstructed = false;
+			try {
+				const LegacyRawEditor = createRawBriefEditorClass(LegacyEditor);
+				new LegacyRawEditor(tui, theme);
+				legacyConstructed = true;
+			} catch {}
+
+			ctx.ui.notify(JSON.stringify({ stockResult, rawResult, legacyConstructed }), "info");
 		},
 	});
 }
@@ -905,6 +913,7 @@ export default function (pi) {
 	const parsed = JSON.parse(notified);
 	assert.equal(parsed.stockResult, "leading\nmiddle\ntrailing");
 	assert.equal(parsed.rawResult, "  leading\nmiddle\ntrailing  \n");
+	assert.equal(parsed.legacyConstructed, true);
 	assert.deepEqual(iso.homeLeaks(), []);
 });
 

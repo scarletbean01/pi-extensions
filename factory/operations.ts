@@ -308,7 +308,7 @@ export function factoryOperations(
 		return { path, coordPath, bootstrap, atCommit };
 	}
 
-	type FactoryOperationResult =
+	type FactoryOperationDispatchResult =
 		| ReturnType<typeof runPassiveReadOperation>
 		| ReturnType<typeof listFactoryRequests>
 		| ReturnType<typeof respondOrRedeliverRequest>
@@ -331,7 +331,8 @@ export function factoryOperations(
 		| ReturnType<typeof settleRun>
 		| ReturnType<typeof clearHold>
 		| ReturnType<typeof cancelRun>;
-		type FactoryOperationValue = Awaited<FactoryOperationResult>;
+	type FactoryOperationValue = Awaited<FactoryOperationDispatchResult>;
+	type FactoryOperationResult = FactoryOperationDispatchResult | Promise<FactoryOperationValue>;
 
 	function operate(request: List): Factory[];
 	function operate(request: Identities): Identity[];
@@ -365,8 +366,7 @@ export function factoryOperations(
 	function operate(request: RetireConstraint): Promise<{ retired: boolean; target: ConstraintConfirmationTarget; proposal?: ConstraintProposalView; constraints_digest?: string }>;
 	function operate(request: ResolveConstraintConflict): Promise<{ resolved: boolean; replayed: boolean; resolution?: "reconfirm" | "abandon"; auto_resolved?: boolean; target: ConstraintConflictTarget; proposal: ConstraintProposalView; constraints_digest?: string }>;
 	function operate(request: FactoryRead): Factory[] | Identity[] | Inspection | InputReceipt | Factory;
-	function operate(request: FactoryRead | VerifyManager | Publish | Update | Restore | Resume | StopFactory | DiscardInput | DeleteFactory | Takeover | Submit | Launch | RetryLaunch | CancelRun | SettleRun | ClearHold | RespondRequest | ListRequests | RedeliverHandoff | RedeliverResponse | ProposeConstraint | ListProposals | ConfirmConstraint | RejectConstraint | RetireConstraint | ResolveConstraintConflict): Factory[] | Identity[] | Inspection | InputReceipt | Factory | (Omit<Factory, "current_version"> & { current_version?: string }) | UpdateResult | BindingView | ResumeResult | { stopped: boolean } | Promise<LaunchResult> | Promise<InputReceipt | undefined> | Promise<DeleteFactoryResult> | Promise<CancelRunResult> | Promise<SettleRunResult> | Promise<ClearHoldResult> | RespondRequestResult | RequestsListResult | DirectionRequestView | Promise<RecoveryReport> | { proposal: ConstraintProposalView; replayed: boolean } | ProposalsListResult | Promise<{ confirmed: boolean; replayed: boolean; target: ConstraintConfirmationTarget; proposal: ConstraintProposalView; constraints_digest?: string }> | Promise<{ rejected: boolean; replayed: boolean; target: ConstraintConfirmationTarget; proposal: ConstraintProposalView }> | Promise<{ retired: boolean; target: ConstraintConfirmationTarget; proposal?: ConstraintProposalView; constraints_digest?: string }> | Promise<{ resolved: boolean; replayed: boolean; resolution?: "reconfirm" | "abandon"; auto_resolved?: boolean; target: ConstraintConflictTarget; proposal: ConstraintProposalView; constraints_digest?: string }>
-		| Promise<FactoryOperationValue> {
+	function operate(request: AnyFactoryRequest): FactoryOperationResult {
 		const actionKind = FACTORY_ACTION_KINDS[request.action];
 		if (!actionKind) throw new Error("Unknown factory operation");
 		if (actionKind === "sync_mutate" && "factory_id" in request) {
@@ -382,7 +382,7 @@ export function factoryOperations(
 		return dispatchOperate(request);
 	}
 
-	function dispatchOperate(request: AnyFactoryRequest): FactoryOperationResult {
+	function dispatchOperate(request: AnyFactoryRequest): FactoryOperationDispatchResult {
 		if (request.action === "launch" && bootstrap.settlementObservations && !presettled.has(request)) {
 			// Release capacity held by a run that has reliably settled before judging whether the head may launch; failure to settle never blocks the normal path.
 			presettled.add(request);
