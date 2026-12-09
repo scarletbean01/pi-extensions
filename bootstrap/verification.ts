@@ -22,7 +22,7 @@ const execFileAsync = promisify(execFile);
 
 export const VERIFICATION_RECORD_VERSION = 3;
 export const LEGACY_VERIFICATION_RECORD_VERSION = 2;
-/** Legacy lane-v1 snapshot bounds retained for `snapshotScope` until lane snapshot v2 lands. */
+/** Legacy lane-v1 snapshot bounds retained for `snapshotScope` (legacy compatibility/tests only); lane snapshots v2 call `captureSnapshot` directly. */
 export const MAX_SNAPSHOT_FILES = 5000;
 export const MAX_SNAPSHOT_BYTES = 64 * 1024 * 1024;
 
@@ -87,8 +87,8 @@ export function verificationPath(sessionDir: string, instanceId: string): string
 }
 
 /**
- * Legacy-bounded `snapshotScope` wrapper (5,000 files / 64 MiB, legacy entry shape) kept for v1 lane snapshots.
- * Verification v3 calls `captureSnapshot` directly with scalable bounds.
+ * Legacy-bounded `snapshotScope` wrapper (5,000 files / 64 MiB, legacy entry shape) kept for legacy-record
+ * compatibility and tests. Verification v3 and lane snapshot v2 call `captureSnapshot` directly with scalable bounds.
  */
 export function snapshotScope(
 	projectCwd: string,

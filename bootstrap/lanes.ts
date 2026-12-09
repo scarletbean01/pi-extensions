@@ -7,7 +7,7 @@ import { requiredChecksOf, verifyEvidence } from "./evidence.ts";
 import type { CauseRef, EvidenceStatus } from "./outcomes.ts";
 import { attemptKey, type ReviewPlan } from "./review-plan.ts";
 import { assertNoSymlinkPath, errorMessage, isRecord, pathEntryExists, publishExclusive, readRegularJsonNoSymlink } from "./session-store.ts";
-import { diffSnapshots, snapshotScope, type RepoSnapshot, type SnapshotFileCacheEntry, type SnapshotOptions } from "./verification.ts";
+import { captureSnapshot, diffSnapshots, isExcludedEntry, type RepoSnapshot, type SnapshotFileCacheEntry, type SnapshotOptions } from "./snapshot.ts";
 import type { PlannedDecision } from "./decisions.ts";
 import type { InterventionPolicy } from "./intervention.ts";
 
@@ -29,7 +29,8 @@ export interface RiskLaneAssessment {
 }
 
 export interface LaneSnapshotRecord {
-	version: 1;
+	/** v2 records use the shared `captureSnapshot` entry shape; legacy v1 records stay readable as history only. */
+	version: 1 | 2;
 	kind: "before" | "after";
 	run_id: string;
 	reviewer: string;
@@ -237,6 +238,93 @@ function resolveExistingPrefix(targetPath: string): string {
 	return suffix.length ? join(base, ...suffix.reverse()) : base;
 }
 
+/**
+ * Resolve a symlink target's path components in filesystem order against the LIVE filesystem: each `..` pops the
+ * parent of the component's real path (resolving any intermediate symlinks) rather than lexically collapsing a
+ * symlink component. Returns `ok: false` when `..` follows a component that cannot be resolved, which callers
+ * must treat as unsafe. Only used for live/no-recorded-target resolution; historical targets resolve through
+ * `resolveRecordedLinkTarget` so post-capture checkout mutations cannot change their classification.
+ */
+function resolveLinkTargetComponents(baseDir: string, linkTarget: string): { ok: true; resolved: string } | { ok: false } {
+	let current = isAbsolute(linkTarget) ? resolve(sep) : baseDir;
+	for (const segment of linkTarget.split("/")) {
+		if (segment === "" || segment === ".") continue;
+		if (segment === "..") {
+			let real: string;
+			try {
+				real = realpathSync(current);
+			} catch {
+				return { ok: false };
+			}
+			current = dirname(real);
+			continue;
+		}
+		current = join(current, segment);
+	}
+	return { ok: true, resolved: current };
+}
+
+/**
+ * Resolve a symlink target purely from the captured snapshot topology of the endpoint it belongs to: intermediate
+ * symlinks are expanded from their RECORDED targets, `..` pops the last expanded component, and the live filesystem
+ * is never consulted, so checkout mutations after capture cannot change the historical resolution.
+ * - Absolute targets must be anchored at a captured project root (`roots`); the anchored remainder is expanded
+ *   relative to the root, while external/ambiguous absolute targets are unresolvable (unknown scope).
+ * - Absence from the captured topology is NOT proof of a regular directory: capture-excluded prefixes (root
+ *   `node_modules`, `.git`, root `.pi/agent-sessions`) never appear in the topology, so traversal through them is
+ *   unresolvable (unknown scope) rather than assumed to be a plain directory.
+ * `aboveRoot` counts `..` steps that leave the project root (an escape); `ok: false` means the recorded expansion
+ * cannot be completed safely (loop, external absolute target, or excluded-prefix traversal).
+ */
+function resolveRecordedLinkTarget(
+	baseRel: string,
+	linkTarget: string,
+	topology: Record<string, string>,
+	roots: readonly string[],
+	depth: number,
+	budget: { expansions: number },
+): { ok: true; rel: string; aboveRoot: number } | { ok: false; reason?: string } {
+	if (depth > 32) return { ok: false, reason: "symlink expansion depth limit exceeded" };
+	let target = linkTarget;
+	let stack: string[];
+	if (isAbsolute(linkTarget)) {
+		const anchored = roots.find(root => root.length > 0 && (linkTarget === root || linkTarget.startsWith(root + "/")));
+		if (anchored === undefined) {
+			return { ok: false, reason: `absolute symlink target ${linkTarget} is not anchored to the captured project root` };
+		}
+		target = linkTarget.slice(anchored.length).replace(/^\/+/, "");
+		stack = [];
+	} else {
+		stack = baseRel === "." ? [] : baseRel.split("/");
+	}
+	let aboveRoot = 0;
+	for (const segment of target.split("/")) {
+		if (segment === "" || segment === ".") continue;
+		if (segment === "..") {
+			if (stack.length > 0) stack.pop();
+			else aboveRoot += 1;
+			continue;
+		}
+		const joinedRel = [...stack, segment].join("/");
+		const recorded = topology[joinedRel];
+		if (typeof recorded === "string") {
+			budget.expansions += 1;
+			if (budget.expansions > 32) return { ok: false, reason: "symlink expansion budget exceeded" };
+			const sub = resolveRecordedLinkTarget(stack.join("/") || ".", recorded, topology, roots, depth + 1, budget);
+			if (!sub.ok) return sub;
+			stack.length = 0;
+			if (sub.rel !== ".") stack.push(...sub.rel.split("/"));
+			aboveRoot += sub.aboveRoot;
+			continue;
+		}
+		if (isExcludedEntry(joinedRel, segment)) {
+			return { ok: false, reason: `symlink target traverses capture-excluded path ${joinedRel}` };
+		}
+		stack.push(segment);
+	}
+	return { ok: true, rel: stack.join("/") || ".", aboveRoot };
+}
+
 function resolveProjectRoot(projectCwd: string): string {
 	if (existsSync(projectCwd)) {
 		try { return realpathSync(projectCwd); } catch { /* fall back */ }
@@ -247,11 +335,20 @@ function resolveProjectRoot(projectCwd: string): string {
 function normalizeCandidatePath(
 	rawPath: string,
 	realProject: string,
+	capturedPath = false,
 ): { ok: true; relPosix: string } | { ok: false; reason: string } {
 	if (typeof rawPath !== "string" || !rawPath.trim() || rawPath.includes("\0")) {
 		return { ok: false, reason: `Invalid changed path ${JSON.stringify(rawPath)}` };
 	}
-	const slash = rawPath.trim().replaceAll("\\", "/").replace(/\/+/g, "/");
+	// Captured snapshot keys are exact POSIX filesystem names; never reinterpret backslashes or whitespace.
+	if (capturedPath) {
+		if (rawPath.startsWith("/") || rawPath.split("/").some(segment => segment === ".." || segment === "")) {
+			return { ok: false, reason: `Invalid captured project-relative path ${JSON.stringify(rawPath)}` };
+		}
+		return { ok: true, relPosix: rawPath };
+	}
+	// Whitespace is a valid filesystem-path character; trim only for the empty-input check above.
+	const slash = rawPath.replaceAll("\\", "/").replace(/\/+/g, "/");
 	if (slash.startsWith("/") || /^[A-Za-z]:\//.test(slash)) {
 		const resolved = resolveExistingPrefix(slash);
 		const rel = relative(realProject, resolved);
@@ -275,6 +372,8 @@ function inspectSymlinkTarget(
 	relPosix: string,
 	realProject: string,
 	recordedTarget?: string,
+	topology?: Record<string, string>,
+	capturedProjectCwd?: string,
 ): { escapes: boolean; resolvedRel?: string; reason?: string } {
 	const full = join(realProject, ...relPosix.split("/"));
 	let linkTarget = recordedTarget;
@@ -304,15 +403,38 @@ function inspectSymlinkTarget(
 		}
 		return { escapes: false };
 	}
-	const rawResolved = isAbsolute(linkTarget)
-		? resolveExistingPrefix(linkTarget)
-		: resolveExistingPrefix(resolve(dirname(full), linkTarget));
+	if (topology !== undefined) {
+		// Historical absolute targets are anchored only to this endpoint's digest-covered captured project root.
+		const baseRel = relPosix.includes("/") ? relPosix.slice(0, relPosix.lastIndexOf("/")) : ".";
+		const capturedRoot = capturedProjectCwd === undefined ? "" : resolve(capturedProjectCwd).replace(/\/+$/, "");
+		const roots = capturedRoot ? [capturedRoot] : [];
+		const resolved = resolveRecordedLinkTarget(baseRel, linkTarget, topology, roots, 0, { expansions: 0 });
+		if (!resolved.ok) {
+			return { escapes: true, reason: resolved.reason ?? `Symlink ${relPosix} -> ${linkTarget} cannot be resolved from the captured snapshot topology` };
+		}
+		if (resolved.aboveRoot > 0) {
+			return { escapes: true, reason: `Symlink ${relPosix} -> ${linkTarget} escapes project_cwd` };
+		}
+		if (resolved.rel === ".") {
+			return { escapes: true, reason: `Symlink ${relPosix} -> ${linkTarget} resolves to project root` };
+		}
+		const recordedRel = resolved.rel;
+		return { escapes: false, ...(recordedRel !== relPosix ? { resolvedRel: recordedRel } : {}) };
+	}
+	const walked = resolveLinkTargetComponents(dirname(full), linkTarget);
+	if (!walked.ok) {
+		return { escapes: true, reason: `Symlink ${relPosix} -> ${linkTarget} cannot be resolved safely against the filesystem` };
+	}
+	const rawResolved = resolveExistingPrefix(walked.resolved);
 	const rel = relative(realProject, rawResolved);
 	if (rel.startsWith("..") || isAbsolute(rel)) {
 		return { escapes: true, reason: `Symlink ${relPosix} -> ${linkTarget} escapes project_cwd` };
 	}
 	const resolvedRel = rel.split(sep).join("/").replace(/\/+$/, "");
-	return { escapes: false, ...(resolvedRel && resolvedRel !== relPosix ? { resolvedRel } : {}) };
+	if (!resolvedRel) {
+		return { escapes: true, reason: `Symlink ${relPosix} -> ${linkTarget} resolves to project root` };
+	}
+	return { escapes: false, ...(resolvedRel !== relPosix ? { resolvedRel } : {}) };
 }
 
 export type ChangedPathEntry = string | { path: string; oldPath?: string };
@@ -326,7 +448,15 @@ export function assessChangedPaths(
 		unknownScope?: boolean;
 		unknownReason?: string;
 		error?: string;
+		/** Current (post-attempt or live) symlink targets by project-relative path; also the topology used to resolve the current endpoint. */
 		symlinks?: Record<string, string>;
+		/** Baseline symlink targets by project-relative path and the baseline topology; a retargeted link is classified against both old and new targets, each resolved with its own captured topology. */
+		previousSymlinks?: Record<string, string>;
+		/** Digest-covered project roots for each symlink topology. */
+		symlinkProjectCwd?: string;
+		previousSymlinkProjectCwd?: string;
+		/** Changed paths came from digest-covered snapshot keys; do not consult the live filesystem for absent entries. */
+		capturedEvidence?: boolean;
 	} = {},
 ): RiskLaneAssessment {
 	const realProject = resolveProjectRoot(projectCwd);
@@ -360,27 +490,60 @@ export function assessChangedPaths(
 	};
 
 	for (const raw of rawPaths) {
-		const norm = normalizeCandidatePath(raw, realProject);
+		const norm = normalizeCandidatePath(raw, realProject, options.capturedEvidence);
 		if (!norm.ok) {
 			unknownScope = true;
 			reasons.push(norm.reason);
 			continue;
 		}
 		normalizedChanged.add(norm.relPosix);
-		const symlink = inspectSymlinkTarget(norm.relPosix, realProject, options.symlinks?.[norm.relPosix]);
-		if (symlink.escapes) {
+		// Classify a (possibly retargeted) symlink against every recorded target: the baseline target and the current target,
+		// each resolved against the symlink topology captured with that endpoint.
+		const recordedTargets: Array<{ target: string; topology?: Record<string, string>; projectCwd?: string }> = [];
+		const nextTarget = options.symlinks?.[norm.relPosix];
+		const prevTarget = options.previousSymlinks?.[norm.relPosix];
+		if (typeof nextTarget === "string") recordedTargets.push({ target: nextTarget, topology: options.symlinks, projectCwd: options.symlinkProjectCwd });
+		if (typeof prevTarget === "string" && prevTarget !== nextTarget) recordedTargets.push({ target: prevTarget, topology: options.previousSymlinks, projectCwd: options.previousSymlinkProjectCwd });
+		let escaped = false;
+		let escapeReason: string | undefined;
+		const resolvedRels: string[] = [];
+		if (recordedTargets.length > 0) {
+			for (const { target, topology, projectCwd: capturedRoot } of recordedTargets) {
+				const inspected = inspectSymlinkTarget(norm.relPosix, realProject, target, topology, capturedRoot);
+				if (inspected.escapes) {
+					escaped = true;
+					if (inspected.reason) escapeReason = inspected.reason;
+				} else if (inspected.resolvedRel) {
+					resolvedRels.push(inspected.resolvedRel);
+				}
+			}
+		} else if (!options.capturedEvidence) {
+			const symlink = inspectSymlinkTarget(norm.relPosix, realProject);
+			if (symlink.escapes) {
+				escaped = true;
+				escapeReason = symlink.reason;
+			} else if (symlink.resolvedRel) {
+				resolvedRels.push(symlink.resolvedRel);
+			}
+		}
+		if (escaped) {
 			unknownScope = true;
-			if (symlink.reason) reasons.push(symlink.reason);
+			if (escapeReason) reasons.push(escapeReason);
 			// Even an escaping symlink path that literally matches a closed glob stays closed.
 			if (lanes.closed.some(glob => matchesLaneGlob(norm.relPosix, glob))) {
 				closedPaths.add(norm.relPosix);
 			}
+			// The other endpoint may still resolve in-project; keep its classification even though this one escaped.
+			for (const resolvedRel of resolvedRels) {
+				normalizedChanged.add(resolvedRel);
+				classifyOne(resolvedRel);
+			}
 			continue;
 		}
 		classifyOne(norm.relPosix);
-		if (symlink.resolvedRel) {
-			normalizedChanged.add(symlink.resolvedRel);
-			classifyOne(symlink.resolvedRel);
+		for (const resolvedRel of resolvedRels) {
+			normalizedChanged.add(resolvedRel);
+			classifyOne(resolvedRel);
 		}
 	}
 
@@ -422,14 +585,10 @@ export const laneAfterPath = (sessionDir: string, reviewerInstance: string, atte
 
 function collectSymlinkTargets(snapshot: RepoSnapshot): Record<string, string> | undefined {
 	const out: Record<string, string> = {};
-	for (const relPosix of Object.keys(snapshot.files)) {
-		const full = join(snapshot.project_cwd, ...relPosix.split("/"));
-		try {
-			const stat = lstatSync(full);
-			if (stat.isSymbolicLink()) {
-				out[relPosix] = readlinkSync(full);
-			}
-		} catch { /* ignore unreadable/disappeared file */ }
+	for (const [relPosix, entry] of Object.entries(snapshot.files)) {
+		if (entry.kind === "symlink" && typeof entry.target === "string") {
+			out[relPosix] = entry.target;
+		}
 	}
 	return Object.keys(out).length > 0 ? out : undefined;
 }
@@ -444,14 +603,16 @@ export function prepareLaneSnapshot(params: {
 	attempt: number;
 	projectCwd: string;
 	durable?: boolean;
+	/** Optional capture bounds/options forwarded to the shared `captureSnapshot` (used by tests to exercise budget exhaustion). */
+	snapshotOptions?: SnapshotOptions;
 }): { path: string; record: LaneSnapshotRecord; durable?: boolean } {
 	const path = params.kind === "before"
 		? laneBeforePath(params.sessionDir, params.reviewer, params.attempt)
 		: laneAfterPath(params.sessionDir, params.reviewer, params.attempt);
-	const snapshot = snapshotScope(params.projectCwd);
+	const snapshot = captureSnapshot(params.projectCwd, undefined, params.snapshotOptions);
 	const symlinks = collectSymlinkTargets(snapshot);
 	const record: LaneSnapshotRecord = {
-		version: 1,
+		version: 2,
 		kind: params.kind,
 		run_id: params.runId,
 		reviewer: params.reviewer,
@@ -474,6 +635,7 @@ export function laneSnapshotMatches(existing: LaneSnapshotRecord, prepared: Lane
 		&& existing.node_id === prepared.node_id
 		&& existing.attempt === prepared.attempt
 		&& existing.project_cwd === prepared.project_cwd
+		&& existing.snapshot.project_cwd === prepared.snapshot.project_cwd
 		&& existing.snapshot.complete === prepared.snapshot.complete
 		&& existing.snapshot.scope_kind === prepared.snapshot.scope_kind
 		&& existing.snapshot.reason === prepared.snapshot.reason
@@ -510,13 +672,15 @@ export function captureLaneSnapshot(params: {
 	attempt: number;
 	projectCwd: string;
 	durable?: boolean;
+	/** Optional capture bounds/options forwarded to the shared `captureSnapshot` (used by tests to exercise budget exhaustion). */
+	snapshotOptions?: SnapshotOptions;
 }): { path: string; record: LaneSnapshotRecord; published: boolean } {
 	const prepared = prepareLaneSnapshot(params);
 	const published = writePreparedLaneSnapshot(prepared);
 	return { path: prepared.path, record: prepared.record, published };
 }
 
-function validateRepoSnapshot(raw: unknown, label: string): RepoSnapshot {
+function validateRepoSnapshot(raw: unknown, label: string, version: 1 | 2): RepoSnapshot {
 	if (!isRecord(raw)) throw new Error(`${label} snapshot must be an object`);
 	if (typeof raw.captured_at !== "string" || typeof raw.project_cwd !== "string" || typeof raw.complete !== "boolean") {
 		throw new Error(`${label} snapshot is malformed`);
@@ -526,7 +690,29 @@ function validateRepoSnapshot(raw: unknown, label: string): RepoSnapshot {
 	}
 	if (!isRecord(raw.files)) throw new Error(`${label} snapshot files must be an object`);
 	for (const [key, entry] of Object.entries(raw.files)) {
-		if (!key || !isRecord(entry) || typeof entry.sha256 !== "string" || typeof entry.size !== "number") {
+		if (!key || !isRecord(entry)) {
+			throw new Error(`${label} snapshot has malformed file entry ${JSON.stringify(key)}`);
+		}
+		if (version === 2) {
+			// v2 entries come from the shared capture and must carry their kind; symlink entries must carry the exact target.
+			if (entry.kind === "other") continue;
+			if (entry.kind !== "file" && entry.kind !== "symlink") {
+				throw new Error(`${label} snapshot has malformed file entry ${JSON.stringify(key)} (v2 entries require kind)`);
+			}
+			if (entry.kind === "symlink" && typeof entry.target !== "string") {
+				throw new Error(`${label} snapshot has malformed symlink entry ${JSON.stringify(key)} (missing target)`);
+			}
+			if (typeof entry.sha256 !== "string" || typeof entry.size !== "number") {
+				throw new Error(`${label} snapshot has malformed file entry ${JSON.stringify(key)}`);
+			}
+			continue;
+		}
+		// Legacy v1 entries carry the historical `{ sha256, size }` shape without `kind`.
+		if (entry.kind !== undefined && entry.kind !== "file" && entry.kind !== "symlink" && entry.kind !== "other") {
+			throw new Error(`${label} snapshot has malformed file entry ${JSON.stringify(key)}`);
+		}
+		if (entry.kind === "other") continue;
+		if (typeof entry.sha256 !== "string" || typeof entry.size !== "number") {
 			throw new Error(`${label} snapshot has malformed file entry ${JSON.stringify(key)}`);
 		}
 	}
@@ -543,7 +729,7 @@ export function readLaneSnapshotSafe(
 		if (!pathEntryExists(path)) return { missing: true };
 		const raw = readRegularJsonNoSymlink<unknown>(path, label);
 		if (!isRecord(raw)) throw new Error(`${label} must be an object`);
-		if (raw.version !== 1) throw new Error(`Unsupported ${label} version ${JSON.stringify(raw.version)}`);
+		if (raw.version !== 1 && raw.version !== 2) throw new Error(`Unsupported ${label} version ${JSON.stringify(raw.version)}`);
 		if (raw.kind !== expected.kind) throw new Error(`${label} kind mismatch`);
 		if (raw.run_id !== expected.runId || raw.reviewer !== expected.reviewer || raw.attempt !== expected.attempt) {
 			throw new Error(`${label} identity mismatch`);
@@ -553,7 +739,10 @@ export function readLaneSnapshotSafe(
 		if (raw.project_cwd !== expectedRoot && raw.project_cwd !== expected.projectCwd) {
 			throw new Error(`${label} project_cwd mismatch`);
 		}
-		const snapshot = validateRepoSnapshot(raw.snapshot, label);
+		const snapshot = validateRepoSnapshot(raw.snapshot, label, raw.version === 2 ? 2 : 1);
+		if (raw.version === 2 && snapshot.project_cwd !== raw.project_cwd) {
+			throw new Error(`${label} snapshot project_cwd does not match the digest-covered record project_cwd`);
+		}
 		if (typeof raw.snapshot_sha256 !== "string") {
 			throw new Error(`${label} missing snapshot_sha256`);
 		}
@@ -564,6 +753,10 @@ export function readLaneSnapshotSafe(
 			if (!isRecord(raw.symlinks) || Object.values(raw.symlinks).some(v => typeof v !== "string")) {
 				throw new Error(`${label} symlinks must be a string map`);
 			}
+			// The undigested `symlinks` map is informational for v2; reject any mismatch with the digested snapshot entries.
+			if (raw.version === 2 && canonicalJson(raw.symlinks) !== canonicalJson(collectSymlinkTargets(snapshot) ?? {})) {
+				throw new Error(`${label} symlinks map does not match the snapshot symlink targets`);
+			}
 		}
 		return { record: { ...(raw as unknown as LaneSnapshotRecord), snapshot } };
 	} catch (error) {
@@ -573,8 +766,11 @@ export function readLaneSnapshotSafe(
 
 /**
  * Derive a decision attempt's risk lane from the loop-body baseline (`attempt 1 before`) and the post-attempt snapshot
- * (`attempt N after`, or live read-only `snapshotScope` when `liveIfNoAfterSnapshot` is true for an in-flight attempt).
- * Missing, incomplete, truncated, or unreadable snapshots fail closed (`closed` when `lanes.closed` is configured, else `wide`).
+ * (`attempt N after`, or live read-only `captureSnapshot` when `liveIfNoAfterSnapshot` is true for an in-flight attempt).
+ * Missing, incomplete, truncated, unreadable, or legacy v1 baseline/after snapshots fail closed (`closed` when
+ * `lanes.closed` is configured, else `wide`): legacy v1 records are history only, are never compared with v2
+ * snapshots, and a legacy baseline is never replaced once work has started. Symlink targets used for classification
+ * come from the digested snapshot entries, so a tampered or stripped `symlinks` map cannot hide a retarget.
  */
 export function assessRiskLane(params: {
 	sessionDir: string;
@@ -606,27 +802,31 @@ export function assessRiskLane(params: {
 	});
 
 	let afterSnapshot: RepoSnapshot | undefined = afterRes.record?.snapshot;
-	let afterSymlinks: Record<string, string> | undefined = afterRes.record?.symlinks;
 	let afterMissingError: string | undefined;
 	if (afterRes.missing) {
 		if (liveIfNoAfterSnapshot) {
 			try {
-				afterSnapshot = snapshotScope(projectCwd, undefined, fileHashCache ? { fileHashCache } : undefined);
-				afterSymlinks = collectSymlinkTargets(afterSnapshot);
+				afterSnapshot = captureSnapshot(projectCwd, undefined, fileHashCache ? { fileHashCache } : undefined);
 			} catch (error) {
 				afterMissingError = `Failed live risk-lane snapshot for ${reviewerNodeId}: ${errorMessage(error)}`;
 			}
 		} else {
 			afterMissingError = `Missing post-attempt lane snapshot for ${reviewerNodeId} attempt ${attempt}`;
 		}
+	} else if (afterRes.record && afterRes.record.version === 1) {
+		// A legacy v1 after-record is history only: never compared with a v2 baseline or a live v2 capture.
+		afterSnapshot = undefined;
+		afterMissingError = `Legacy v1 post-attempt lane snapshot for ${reviewerNodeId} attempt ${attempt} is history only and cannot be compared with v2 snapshots`;
 	} else if (liveIfNoAfterSnapshot && afterRes.record) {
 		try {
-			const liveAfter = snapshotScope(projectCwd, undefined, fileHashCache ? { fileHashCache } : undefined);
+			const liveAfter = captureSnapshot(projectCwd, undefined, fileHashCache ? { fileHashCache } : undefined);
 			const liveSymlinks = collectSymlinkTargets(liveAfter);
 			if (
 				afterRes.record.snapshot.complete !== liveAfter.complete
 				|| afterRes.record.snapshot.scope_kind !== liveAfter.scope_kind
 				|| afterRes.record.snapshot.reason !== liveAfter.reason
+				|| afterRes.record.snapshot.project_cwd !== liveAfter.project_cwd
+				|| afterRes.record.project_cwd !== liveAfter.project_cwd
 				|| canonicalJson(afterRes.record.snapshot.files) !== canonicalJson(liveAfter.files)
 				|| canonicalJson(afterRes.record.symlinks ?? {}) !== canonicalJson(liveSymlinks ?? {})
 			) {
@@ -639,8 +839,12 @@ export function assessRiskLane(params: {
 
 	const errors = [beforeRes.error, attemptBeforeError, afterRes.error].filter((e): e is string => Boolean(e));
 	const beforeSnap = beforeRes.record?.snapshot;
+	const beforeLegacy = beforeRes.record !== undefined && beforeRes.record.version === 1;
 	const unknownReasons: string[] = [...errors];
 	if (beforeRes.missing) unknownReasons.push(`Missing baseline lane snapshot for ${reviewerNodeId}`);
+	if (beforeLegacy) {
+		unknownReasons.push(`Legacy v1 baseline lane snapshot for ${reviewerNodeId} is history only and cannot be compared with v2 snapshots; no replacement baseline is taken after work has started`);
+	}
 	if (afterMissingError) unknownReasons.push(afterMissingError);
 	if (beforeSnap && (!beforeSnap.complete || beforeSnap.scope_kind !== "conservative")) {
 		unknownReasons.push(beforeSnap.reason ?? `Baseline lane snapshot has ${beforeSnap.scope_kind} scope`);
@@ -650,19 +854,20 @@ export function assessRiskLane(params: {
 	}
 
 	const unknownScope = unknownReasons.length > 0;
-	const changedPaths = beforeSnap && afterSnapshot
+	const changedPaths = beforeSnap && afterSnapshot && !beforeLegacy
 		? diffSnapshots(beforeSnap.files, afterSnapshot.files)
 		: [];
-	const mergedSymlinks: Record<string, string> = {
-		...(beforeRes.record?.symlinks ?? {}),
-		...(afterSymlinks ?? {}),
-	};
 
 	return assessChangedPaths(lanes, changedPaths, projectCwd, {
 		unknownScope,
 		unknownReason: unknownReasons.join("; ") || undefined,
 		error: errors.join("; ") || undefined,
-		symlinks: mergedSymlinks,
+		// Classification uses the digested snapshot entries, not the undigested record `symlinks` maps.
+		symlinks: afterSnapshot ? collectSymlinkTargets(afterSnapshot) : undefined,
+		previousSymlinks: beforeSnap ? collectSymlinkTargets(beforeSnap) : undefined,
+		symlinkProjectCwd: afterSnapshot?.project_cwd,
+		previousSymlinkProjectCwd: beforeSnap?.project_cwd,
+		capturedEvidence: Boolean(beforeSnap && afterSnapshot),
 	});
 }
 

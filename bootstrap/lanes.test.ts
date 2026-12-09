@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -308,6 +308,476 @@ test("assessRiskLane derives lane from before/after snapshots and fails closed o
 		attempt: 1,
 		liveIfNoAfterSnapshot: true,
 	}).lane, "wide");
+});
+
+test("lane snapshots are v2 on the shared capture: symlink retargets classify against old and new targets, legacy v1 records stay history-only", t => {
+	const root = mkdtempSync(join(tmpdir(), "bootstrap-lane-v2-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const lanes = validateLaneConfig("/p/.pi/bootstrap.json", { contained: ["docs/**"], closed: ["auth/**"] })!;
+	const containedOnly = validateLaneConfig("/p/.pi/bootstrap.json", { contained: ["docs/**"] })!;
+
+	// 1. Baseline + retarget to a closed target: the v2 record uses the shared capture entry shape, and the retargeted
+	// link is classified against BOTH its old (contained) and new (closed) targets.
+	const project = join(root, "project");
+	const session = join(root, "session");
+	mkdirSync(join(project, "docs"), { recursive: true });
+	mkdirSync(join(project, "auth"), { recursive: true });
+	mkdirSync(session, { recursive: true });
+	writeFileSync(join(project, "docs", "a.md"), "v1");
+	writeFileSync(join(project, "auth", "secret.ts"), "secret");
+	symlinkSync("a.md", join(project, "docs", "link.md"));
+	const before = captureLaneSnapshot({ sessionDir: session, kind: "before", runId: "run-v2", reviewer: "a2-review", nodeId: "review", attempt: 1, projectCwd: project });
+	assert.equal(before.record.version, 2);
+	assert.equal(before.record.snapshot.files["docs/link.md"]?.kind, "symlink");
+	assert.equal(before.record.snapshot.files["docs/link.md"]?.target, "a.md");
+	assert.equal(before.record.snapshot.files["docs/a.md"]?.kind, "file");
+	assert.equal(before.record.symlinks?.["docs/link.md"], "a.md");
+
+	rmSync(join(project, "docs", "link.md"));
+	symlinkSync("../auth/secret.ts", join(project, "docs", "link.md"));
+	captureLaneSnapshot({ sessionDir: session, kind: "after", runId: "run-v2", reviewer: "a2-review", nodeId: "review", attempt: 1, projectCwd: project });
+	const retargeted = assessRiskLane({ sessionDir: session, runId: "run-v2", projectCwd: project, lanes, reviewerInstance: "a2-review", reviewerNodeId: "review", attempt: 1, liveIfNoAfterSnapshot: false });
+	assert.equal(retargeted.lane, "closed");
+	assert.equal(retargeted.unknown_scope, undefined);
+	assert.ok(retargeted.deciding_paths.includes("auth/secret.ts"), `deciding paths must include the new target: ${retargeted.deciding_paths.join(", ")}`);
+	assert.ok(retargeted.changed_paths?.includes("docs/link.md"));
+	// Both endpoints are classified: the old contained target and the new closed target both appear.
+	assert.ok(retargeted.changed_paths?.includes("docs/a.md"), `changed paths must include the old resolved target: ${retargeted.changed_paths?.join(", ")}`);
+	assert.ok(retargeted.changed_paths?.includes("auth/secret.ts"));
+
+	// Tampering with the undigested `symlinks` map is rejected at read time; classification never trusts it.
+	const tamperedAfter = readJson<Record<string, unknown>>(laneAfterPath(session, "a2-review", 1));
+	tamperedAfter.symlinks = { "docs/link.md": "a.md" };
+	const tamperedFile = join(root, "tampered-after.json");
+	writeFileSync(tamperedFile, JSON.stringify(tamperedAfter));
+	assert.match(
+		readLaneSnapshotSafe(tamperedFile, { kind: "after", runId: "run-v2", reviewer: "a2-review", attempt: 1, projectCwd: project }).error ?? "",
+		/does not match the snapshot symlink targets/,
+	);
+
+	// 1b. The reverse retarget (old closed target -> new contained target) must stay closed: dropping the baseline
+	// target would wrongly yield contained, so this asserts the old target is really used.
+	const project1b = join(root, "project1b");
+	const session1b = join(root, "session1b");
+	mkdirSync(join(project1b, "docs"), { recursive: true });
+	mkdirSync(join(project1b, "auth"), { recursive: true });
+	mkdirSync(session1b, { recursive: true });
+	writeFileSync(join(project1b, "docs", "a.md"), "v1");
+	writeFileSync(join(project1b, "auth", "secret.ts"), "secret");
+	symlinkSync("../auth/secret.ts", join(project1b, "docs", "link.md"));
+	captureLaneSnapshot({ sessionDir: session1b, kind: "before", runId: "run-v2a", reviewer: "a2-review", nodeId: "review", attempt: 1, projectCwd: project1b });
+	rmSync(join(project1b, "docs", "link.md"));
+	symlinkSync("a.md", join(project1b, "docs", "link.md"));
+	captureLaneSnapshot({ sessionDir: session1b, kind: "after", runId: "run-v2a", reviewer: "a2-review", nodeId: "review", attempt: 1, projectCwd: project1b });
+	const reverseRetarget = assessRiskLane({ sessionDir: session1b, runId: "run-v2a", projectCwd: project1b, lanes, reviewerInstance: "a2-review", reviewerNodeId: "review", attempt: 1, liveIfNoAfterSnapshot: false });
+	assert.equal(reverseRetarget.lane, "closed", `old closed target must keep the lane closed: ${reverseRetarget.lane}`);
+	assert.ok(reverseRetarget.changed_paths?.includes("auth/secret.ts"), `changed paths must include the old closed target: ${reverseRetarget.changed_paths?.join(", ")}`);
+	assert.ok(reverseRetarget.changed_paths?.includes("docs/a.md"));
+	assert.ok(reverseRetarget.deciding_paths.includes("auth/secret.ts"));
+
+	// 1c. Filesystem-order target resolution: with docs/alias -> ../auth/nest, the old target "alias/../secret.ts"
+	// actually points at auth/secret.ts (not docs/secret.ts), so retargeting it to an unmatched file must stay closed.
+	const project1c = join(root, "project1c");
+	const session1c = join(root, "session1c");
+	mkdirSync(join(project1c, "docs"), { recursive: true });
+	mkdirSync(join(project1c, "auth", "nest"), { recursive: true });
+	mkdirSync(session1c, { recursive: true });
+	writeFileSync(join(project1c, "auth", "secret.ts"), "secret");
+	symlinkSync("../auth/nest", join(project1c, "docs", "alias"));
+	symlinkSync("alias/../secret.ts", join(project1c, "docs", "link.md"));
+	captureLaneSnapshot({ sessionDir: session1c, kind: "before", runId: "run-v2c", reviewer: "a2-review", nodeId: "review", attempt: 1, projectCwd: project1c });
+	rmSync(join(project1c, "docs", "link.md"));
+	symlinkSync("notes.md", join(project1c, "docs", "link.md"));
+	captureLaneSnapshot({ sessionDir: session1c, kind: "after", runId: "run-v2c", reviewer: "a2-review", nodeId: "review", attempt: 1, projectCwd: project1c });
+	const fsOrderRetarget = assessRiskLane({ sessionDir: session1c, runId: "run-v2c", projectCwd: project1c, lanes, reviewerInstance: "a2-review", reviewerNodeId: "review", attempt: 1, liveIfNoAfterSnapshot: false });
+	assert.equal(fsOrderRetarget.lane, "closed", `filesystem-order old target must classify as closed: ${fsOrderRetarget.lane}`);
+	assert.ok(fsOrderRetarget.changed_paths?.includes("auth/secret.ts"), `old target must resolve through the intermediate symlink: ${fsOrderRetarget.changed_paths?.join(", ")}`);
+	assert.equal(fsOrderRetarget.changed_paths?.includes("docs/secret.ts"), false, "lexical (non-filesystem-order) resolution must not be used");
+
+	// 1d. Each endpoint resolves against the symlink topology captured WITH it: retargeting an intermediate link
+	// must not change how the OLD link target resolves. Baseline docs/alias -> ../auth/sub with docs/link ->
+	// alias/key.ts (closed via auth/sub/key.ts); after the attempt both links are retargeted to contained paths.
+	const project1d = join(root, "project1d");
+	const session1d = join(root, "session1d");
+	mkdirSync(join(project1d, "docs"), { recursive: true });
+	mkdirSync(join(project1d, "auth", "sub"), { recursive: true });
+	mkdirSync(session1d, { recursive: true });
+	writeFileSync(join(project1d, "auth", "sub", "key.ts"), "secret");
+	symlinkSync("../auth/sub", join(project1d, "docs", "alias"));
+	symlinkSync("alias/key.ts", join(project1d, "docs", "link.md"));
+	captureLaneSnapshot({ sessionDir: session1d, kind: "before", runId: "run-v2d", reviewer: "a2-review", nodeId: "review", attempt: 1, projectCwd: project1d });
+	rmSync(join(project1d, "docs", "alias"));
+	rmSync(join(project1d, "docs", "link.md"));
+	mkdirSync(join(project1d, "docs", "internal"), { recursive: true });
+	symlinkSync("internal", join(project1d, "docs", "alias"));
+	symlinkSync("notes", join(project1d, "docs", "link.md"));
+	captureLaneSnapshot({ sessionDir: session1d, kind: "after", runId: "run-v2d", reviewer: "a2-review", nodeId: "review", attempt: 1, projectCwd: project1d });
+	const topologyRetarget = assessRiskLane({ sessionDir: session1d, runId: "run-v2d", projectCwd: project1d, lanes, reviewerInstance: "a2-review", reviewerNodeId: "review", attempt: 1, liveIfNoAfterSnapshot: false });
+	assert.equal(topologyRetarget.lane, "closed", `old target must resolve with the baseline topology: ${topologyRetarget.lane}`);
+	assert.ok(topologyRetarget.changed_paths?.includes("auth/sub/key.ts"), `closed target must not be missed when the intermediate link is retargeted: ${topologyRetarget.changed_paths?.join(", ")}`);
+
+	// 1e. When one endpoint escapes the checkout, the other endpoint's in-project classification is still kept:
+	// the unknown floor applies, but the retargeted-in closed target stays in changed_paths and deciding_paths.
+	const project1e = join(root, "project1e");
+	const session1e = join(root, "session1e");
+	mkdirSync(join(project1e, "docs"), { recursive: true });
+	mkdirSync(join(project1e, "auth"), { recursive: true });
+	mkdirSync(session1e, { recursive: true });
+	writeFileSync(join(project1e, "auth", "key.ts"), "secret");
+	symlinkSync("../../outside-key.txt", join(project1e, "docs", "link.md"));
+	captureLaneSnapshot({ sessionDir: session1e, kind: "before", runId: "run-v2e", reviewer: "a2-review", nodeId: "review", attempt: 1, projectCwd: project1e });
+	rmSync(join(project1e, "docs", "link.md"));
+	symlinkSync("../auth/key.ts", join(project1e, "docs", "link.md"));
+	captureLaneSnapshot({ sessionDir: session1e, kind: "after", runId: "run-v2e", reviewer: "a2-review", nodeId: "review", attempt: 1, projectCwd: project1e });
+	const escapeRetarget = assessRiskLane({ sessionDir: session1e, runId: "run-v2e", projectCwd: project1e, lanes, reviewerInstance: "a2-review", reviewerNodeId: "review", attempt: 1, liveIfNoAfterSnapshot: false });
+	assert.equal(escapeRetarget.lane, "closed");
+	assert.equal(escapeRetarget.unknown_scope, true);
+	assert.ok(escapeRetarget.changed_paths?.includes("auth/key.ts"), `known in-project target must survive an escaping endpoint: ${escapeRetarget.changed_paths?.join(", ")}`);
+	assert.ok(escapeRetarget.deciding_paths.includes("auth/key.ts"), `deciding paths must include the known target: ${escapeRetarget.deciding_paths.join(", ")}`);
+
+	// 1f. Historical resolution never consults the live filesystem: after both records are persisted, mutating the
+	// checkout (replacing the old target's directory with a symlink elsewhere) must not change the classification.
+	const project1f = join(root, "project1f");
+	const session1f = join(root, "session1f");
+	const placeLanes = validateLaneConfig("/p/.pi/bootstrap.json", { contained: ["docs/**"], closed: ["docs/place/**"] })!;
+	mkdirSync(join(project1f, "docs", "place"), { recursive: true });
+	mkdirSync(join(project1f, "docs", "internal"), { recursive: true });
+	mkdirSync(session1f, { recursive: true });
+	writeFileSync(join(project1f, "docs", "place", "key"), "secret");
+	symlinkSync("place/key", join(project1f, "docs", "link.md"));
+	captureLaneSnapshot({ sessionDir: session1f, kind: "before", runId: "run-v2f", reviewer: "a2-review", nodeId: "review", attempt: 1, projectCwd: project1f });
+	rmSync(join(project1f, "docs", "link.md"));
+	symlinkSync("notes", join(project1f, "docs", "link.md"));
+	captureLaneSnapshot({ sessionDir: session1f, kind: "after", runId: "run-v2f", reviewer: "a2-review", nodeId: "review", attempt: 1, projectCwd: project1f });
+	const persistFirst = assessRiskLane({ sessionDir: session1f, runId: "run-v2f", projectCwd: project1f, lanes: placeLanes, reviewerInstance: "a2-review", reviewerNodeId: "review", attempt: 1, liveIfNoAfterSnapshot: false });
+	assert.equal(persistFirst.lane, "closed");
+	assert.ok(persistFirst.changed_paths?.includes("docs/place/key"), `captured old target must be classified: ${persistFirst.changed_paths?.join(", ")}`);
+
+	// Mutate the checkout after both records exist: docs/place becomes a symlink to docs/internal.
+	rmSync(join(project1f, "docs", "place"), { recursive: true });
+	symlinkSync("internal", join(project1f, "docs", "place"));
+	const persistSecond = assessRiskLane({ sessionDir: session1f, runId: "run-v2f", projectCwd: project1f, lanes: placeLanes, reviewerInstance: "a2-review", reviewerNodeId: "review", attempt: 1, liveIfNoAfterSnapshot: false });
+	assert.equal(persistSecond.lane, "closed", `persisted classification must survive checkout mutation: ${persistSecond.lane}`);
+	assert.ok(persistSecond.changed_paths?.includes("docs/place/key"), `captured old target must survive checkout mutation: ${persistSecond.changed_paths?.join(", ")}`);
+	assert.equal(persistSecond.changed_paths?.includes("docs/internal/key"), false, "live-fs substitution must not appear");
+
+	// 1g. An absolute recorded target anchored at the captured project root is classified relative to the root.
+	const project1g = join(root, "project1g");
+	const session1g = join(root, "session1g");
+	mkdirSync(join(project1g, "docs"), { recursive: true });
+	mkdirSync(join(project1g, "auth"), { recursive: true });
+	mkdirSync(session1g, { recursive: true });
+	writeFileSync(join(project1g, "docs", "a.md"), "v1");
+	writeFileSync(join(project1g, "auth", "key.ts"), "secret");
+	symlinkSync("a.md", join(project1g, "docs", "link.md"));
+	captureLaneSnapshot({ sessionDir: session1g, kind: "before", runId: "run-v2g", reviewer: "a2-review", nodeId: "review", attempt: 1, projectCwd: project1g });
+	rmSync(join(project1g, "docs", "link.md"));
+	symlinkSync(join(project1g, "auth", "key.ts"), join(project1g, "docs", "link.md"));
+	captureLaneSnapshot({ sessionDir: session1g, kind: "after", runId: "run-v2g", reviewer: "a2-review", nodeId: "review", attempt: 1, projectCwd: project1g });
+	const absAnchored = assessRiskLane({ sessionDir: session1g, runId: "run-v2g", projectCwd: project1g, lanes, reviewerInstance: "a2-review", reviewerNodeId: "review", attempt: 1, liveIfNoAfterSnapshot: false });
+	assert.equal(absAnchored.lane, "closed", `absolute target anchored at the project root must classify relative to it: ${absAnchored.lane}`);
+	assert.equal(absAnchored.unknown_scope, undefined);
+	assert.ok(absAnchored.changed_paths?.includes("auth/key.ts"), `anchored absolute target must be classified: ${absAnchored.changed_paths?.join(", ")}`);
+
+	// 1h. An absolute recorded target outside the project is unknown scope at the conservative floor.
+	const project1h = join(root, "project1h");
+	const session1h = join(root, "session1h");
+	mkdirSync(join(project1h, "docs"), { recursive: true });
+	mkdirSync(session1h, { recursive: true });
+	writeFileSync(join(project1h, "docs", "a.md"), "v1");
+	symlinkSync("a.md", join(project1h, "docs", "link.md"));
+	captureLaneSnapshot({ sessionDir: session1h, kind: "before", runId: "run-v2h", reviewer: "a2-review", nodeId: "review", attempt: 1, projectCwd: project1h });
+	rmSync(join(project1h, "docs", "link.md"));
+	symlinkSync(join(root, "outside-key.txt"), join(project1h, "docs", "link.md"));
+	captureLaneSnapshot({ sessionDir: session1h, kind: "after", runId: "run-v2h", reviewer: "a2-review", nodeId: "review", attempt: 1, projectCwd: project1h });
+	const absExternal = assessRiskLane({ sessionDir: session1h, runId: "run-v2h", projectCwd: project1h, lanes, reviewerInstance: "a2-review", reviewerNodeId: "review", attempt: 1, liveIfNoAfterSnapshot: false });
+	assert.equal(absExternal.lane, "closed");
+	assert.equal(absExternal.unknown_scope, true, `external absolute target must be unknown scope: ${absExternal.lane}`);
+	assert.match(absExternal.reason ?? "", /not anchored to the captured project root/i);
+
+	// 1i. Traversal through a capture-excluded prefix (root node_modules) is unknown, not an assumed regular directory.
+	const project1i = join(root, "project1i");
+	const session1i = join(root, "session1i");
+	mkdirSync(join(project1i, "docs"), { recursive: true });
+	mkdirSync(join(root, "outside-nm"), { recursive: true });
+	writeFileSync(join(root, "outside-nm", "key"), "secret");
+	mkdirSync(session1i, { recursive: true });
+	symlinkSync(join(root, "outside-nm"), join(project1i, "node_modules"));
+	writeFileSync(join(project1i, "docs", "a.md"), "v1");
+	symlinkSync("a.md", join(project1i, "docs", "link.md"));
+	captureLaneSnapshot({ sessionDir: session1i, kind: "before", runId: "run-v2i", reviewer: "a2-review", nodeId: "review", attempt: 1, projectCwd: project1i });
+	const excludedRecord = readJson<{ snapshot: { files: Record<string, unknown> } }>(laneBeforePath(session1i, "a2-review", 1));
+	assert.equal("node_modules" in excludedRecord.snapshot.files, false, "excluded root must not be captured");
+	rmSync(join(project1i, "docs", "link.md"));
+	symlinkSync("../node_modules/key", join(project1i, "docs", "link.md"));
+	captureLaneSnapshot({ sessionDir: session1i, kind: "after", runId: "run-v2i", reviewer: "a2-review", nodeId: "review", attempt: 1, projectCwd: project1i });
+	const excludedTraversal = assessRiskLane({ sessionDir: session1i, runId: "run-v2i", projectCwd: project1i, lanes, reviewerInstance: "a2-review", reviewerNodeId: "review", attempt: 1, liveIfNoAfterSnapshot: false });
+	assert.equal(excludedTraversal.lane, "closed");
+	assert.equal(excludedTraversal.unknown_scope, true, `capture-excluded traversal must be unknown scope: ${excludedTraversal.lane}`);
+	assert.match(excludedTraversal.reason ?? "", /capture-excluded/i);
+
+	// 2. Retarget from a contained target to an unmatched (wide) target under contained-only lanes -> wide, proving the
+	// contained old target does not mask the wide new target.
+	const project2 = join(root, "project2");
+	const session2 = join(root, "session2");
+	mkdirSync(join(project2, "docs"), { recursive: true });
+	mkdirSync(join(project2, "src"), { recursive: true });
+	mkdirSync(session2, { recursive: true });
+	writeFileSync(join(project2, "docs", "a.md"), "v1");
+	writeFileSync(join(project2, "src", "app.ts"), "v1");
+	symlinkSync("a.md", join(project2, "docs", "link.md"));
+	captureLaneSnapshot({ sessionDir: session2, kind: "before", runId: "run-v2b", reviewer: "a2-review", nodeId: "review", attempt: 1, projectCwd: project2 });
+	rmSync(join(project2, "docs", "link.md"));
+	symlinkSync("../src/app.ts", join(project2, "docs", "link.md"));
+	captureLaneSnapshot({ sessionDir: session2, kind: "after", runId: "run-v2b", reviewer: "a2-review", nodeId: "review", attempt: 1, projectCwd: project2 });
+	const wideRetarget = assessRiskLane({ sessionDir: session2, runId: "run-v2b", projectCwd: project2, lanes: containedOnly, reviewerInstance: "a2-review", reviewerNodeId: "review", attempt: 1, liveIfNoAfterSnapshot: false });
+	assert.equal(wideRetarget.lane, "wide");
+	assert.equal(wideRetarget.unknown_scope, undefined);
+	assert.ok(wideRetarget.changed_paths?.includes("src/app.ts"));
+	assert.ok(wideRetarget.changed_paths?.includes("docs/a.md"), `changed paths must include the old resolved target: ${wideRetarget.changed_paths?.join(", ")}`);
+
+	// 3. A run crossing the upgrade with a legacy v1 baseline: readable as history only, unknown change scope at the
+	// conservative floor, and no replacement baseline once work has started.
+	const project3 = join(root, "project3");
+	const session3 = join(root, "session3");
+	mkdirSync(join(project3, "docs"), { recursive: true });
+	mkdirSync(join(project3, "auth"), { recursive: true });
+	mkdirSync(session3, { recursive: true });
+	writeFileSync(join(project3, "docs", "a.md"), "v1");
+	writeFileSync(join(project3, "auth", "secret.ts"), "v1");
+	const legacySnapshot = {
+		captured_at: new Date().toISOString(),
+		project_cwd: realpathSync(project3),
+		scope_kind: "conservative",
+		complete: true,
+		files: {
+			"docs/a.md": { sha256: sha256Text("v1"), size: 2 },
+			"auth/secret.ts": { sha256: sha256Text("v1"), size: 2 },
+		},
+	};
+	const legacyRecord = {
+		version: 1,
+		kind: "before",
+		run_id: "run-legacy",
+		reviewer: "a2-review",
+		node_id: "review",
+		attempt: 1,
+		project_cwd: legacySnapshot.project_cwd,
+		snapshot_sha256: sha256Text(canonicalJson(legacySnapshot)),
+		snapshot: legacySnapshot,
+	};
+	writeFileSync(laneBeforePath(session3, "a2-review", 1), JSON.stringify(legacyRecord, null, 2));
+
+	// The legacy baseline stays readable as history.
+	const legacyRead = readLaneSnapshotSafe(laneBeforePath(session3, "a2-review", 1), { kind: "before", runId: "run-legacy", reviewer: "a2-review", attempt: 1, projectCwd: project3 });
+	assert.equal(legacyRead.error, undefined);
+	assert.equal(legacyRead.record?.version, 1);
+
+	// Work starts and completes after the upgrade; no replacement baseline may be taken over the legacy one.
+	writeFileSync(join(project3, "docs", "a.md"), "v2");
+	writeFileSync(join(project3, "auth", "secret.ts"), "v2");
+	const reBefore = captureLaneSnapshot({ sessionDir: session3, kind: "before", runId: "run-legacy", reviewer: "a2-review", nodeId: "review", attempt: 1, projectCwd: project3 });
+	assert.equal(reBefore.published, false);
+	assert.equal(readJson<{ version: number }>(laneBeforePath(session3, "a2-review", 1)).version, 1, "legacy baseline must not be replaced");
+	captureLaneSnapshot({ sessionDir: session3, kind: "after", runId: "run-legacy", reviewer: "a2-review", nodeId: "review", attempt: 1, projectCwd: project3 });
+
+	const legacyAssess = assessRiskLane({ sessionDir: session3, runId: "run-legacy", projectCwd: project3, lanes, reviewerInstance: "a2-review", reviewerNodeId: "review", attempt: 1, liveIfNoAfterSnapshot: false });
+	assert.equal(legacyAssess.lane, "closed");
+	assert.equal(legacyAssess.unknown_scope, true);
+	assert.match(legacyAssess.reason ?? "", /Legacy v1 baseline lane snapshot .* history only/i);
+	assert.equal(
+		assessRiskLane({ sessionDir: session3, runId: "run-legacy", projectCwd: project3, lanes: containedOnly, reviewerInstance: "a2-review", reviewerNodeId: "review", attempt: 1, liveIfNoAfterSnapshot: false }).lane,
+		"wide",
+	);
+
+	// 3b. A legacy v1 AFTER-record against a v2 baseline is also history-only: it is never compared (even when its
+	// file maps are identical) and applies the unknown-scope floor.
+	const project3b = join(root, "project3b");
+	const session3b = join(root, "session3b");
+	mkdirSync(join(project3b, "docs"), { recursive: true });
+	mkdirSync(join(project3b, "auth"), { recursive: true });
+	mkdirSync(session3b, { recursive: true });
+	writeFileSync(join(project3b, "docs", "a.md"), "v1");
+	writeFileSync(join(project3b, "auth", "secret.ts"), "v1");
+	captureLaneSnapshot({ sessionDir: session3b, kind: "before", runId: "run-legacy-after", reviewer: "a2-review", nodeId: "review", attempt: 1, projectCwd: project3b });
+	const legacyAfterSnapshot = {
+		captured_at: new Date().toISOString(),
+		project_cwd: realpathSync(project3b),
+		scope_kind: "conservative" as const,
+		complete: true,
+		files: {
+			"docs/a.md": { sha256: sha256Text("v1"), size: 2 },
+			"auth/secret.ts": { sha256: sha256Text("v1"), size: 2 },
+		},
+	};
+	writeFileSync(laneAfterPath(session3b, "a2-review", 1), JSON.stringify({
+		version: 1,
+		kind: "after",
+		run_id: "run-legacy-after",
+		reviewer: "a2-review",
+		node_id: "review",
+		attempt: 1,
+		project_cwd: legacyAfterSnapshot.project_cwd,
+		snapshot_sha256: sha256Text(canonicalJson(legacyAfterSnapshot)),
+		snapshot: legacyAfterSnapshot,
+	}, null, 2));
+	writeFileSync(join(project3b, "docs", "a.md"), "v2");
+	const legacyAfterAssess = assessRiskLane({ sessionDir: session3b, runId: "run-legacy-after", projectCwd: project3b, lanes, reviewerInstance: "a2-review", reviewerNodeId: "review", attempt: 1, liveIfNoAfterSnapshot: false });
+	assert.equal(legacyAfterAssess.lane, "closed");
+	assert.equal(legacyAfterAssess.unknown_scope, true);
+	assert.match(legacyAfterAssess.reason ?? "", /Legacy v1 post-attempt lane snapshot .* history only/i);
+	assert.equal(
+		assessRiskLane({ sessionDir: session3b, runId: "run-legacy-after", projectCwd: project3b, lanes: containedOnly, reviewerInstance: "a2-review", reviewerNodeId: "review", attempt: 1, liveIfNoAfterSnapshot: false }).lane,
+		"wide",
+	);
+
+	// 4. Real shared-capture budget exhaustion reaches lane assessment on a real checkout: an incomplete v2
+	// baseline capture floors to closed (wide without closed globs) instead of yielding a lane from partial evidence.
+	const project4 = join(root, "project4");
+	const session4 = join(root, "session4");
+	mkdirSync(join(project4, "docs"), { recursive: true });
+	mkdirSync(session4, { recursive: true });
+	writeFileSync(join(project4, "docs", "a.md"), "v1");
+	writeFileSync(join(project4, "docs", "b.md"), "v1");
+	const exhaustedBefore = captureLaneSnapshot({ sessionDir: session4, kind: "before", runId: "run-budget", reviewer: "a2-review", nodeId: "review", attempt: 1, projectCwd: project4, snapshotOptions: { maxFiles: 1 } });
+	assert.equal(exhaustedBefore.record.snapshot.complete, false);
+	writeFileSync(join(project4, "docs", "a.md"), "v2");
+	captureLaneSnapshot({ sessionDir: session4, kind: "after", runId: "run-budget", reviewer: "a2-review", nodeId: "review", attempt: 1, projectCwd: project4 });
+	const budgetAssess = assessRiskLane({ sessionDir: session4, runId: "run-budget", projectCwd: project4, lanes, reviewerInstance: "a2-review", reviewerNodeId: "review", attempt: 1, liveIfNoAfterSnapshot: false });
+	assert.equal(budgetAssess.lane, "closed");
+	assert.equal(budgetAssess.unknown_scope, true);
+	assert.match(budgetAssess.reason ?? "", /exceeded 1 files/);
+	assert.equal(
+		assessRiskLane({ sessionDir: session4, runId: "run-budget", projectCwd: project4, lanes: containedOnly, reviewerInstance: "a2-review", reviewerNodeId: "review", attempt: 1, liveIfNoAfterSnapshot: false }).lane,
+		"wide",
+	);
+});
+
+test("lane symlink evidence preserves exact paths, captured roots, and bounded expansion", t => {
+	const root = mkdtempSync(join(tmpdir(), "bootstrap-lane-link-review-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const lanes = validateLaneConfig("/p/.pi/bootstrap.json", { contained: ["docs/**"], closed: ["auth/**"] })!;
+	const runCase = (name: string, prepare: (project: string) => string[], before?: (project: string) => void) => {
+		const project = join(root, name);
+		const session = join(root, `${name}-session`);
+		mkdirSync(project, { recursive: true });
+		mkdirSync(session, { recursive: true });
+		before?.(project);
+		captureLaneSnapshot({ sessionDir: session, kind: "before", runId: name, reviewer: "reviewer", nodeId: "review", attempt: 1, projectCwd: project });
+		prepare(project);
+		captureLaneSnapshot({ sessionDir: session, kind: "after", runId: name, reviewer: "reviewer", nodeId: "review", attempt: 1, projectCwd: project });
+		return assessRiskLane({ sessionDir: session, runId: name, projectCwd: project, lanes, reviewerInstance: "reviewer", reviewerNodeId: "review", attempt: 1, liveIfNoAfterSnapshot: false });
+	};
+
+	// Trailing spaces are significant pathname data: the captured target is outside contained docs scope.
+	const trailing = runCase("trailing", project => {
+		mkdirSync(join(project, "docs"), { recursive: true });
+		symlinkSync("../auth/key ", join(project, "docs", "link "));
+		return ["docs/link "];
+	}, project => {
+		mkdirSync(join(project, "auth"), { recursive: true });
+		writeFileSync(join(project, "auth", "key "), "restricted");
+	});
+	assert.equal(trailing.lane, "closed");
+	assert.ok(trailing.changed_paths?.includes("docs/link "));
+	assert.ok(trailing.changed_paths?.includes("auth/key "));
+	assert.ok(trailing.deciding_paths.includes("auth/key "));
+
+	// An absolute target through an uncaptured alias is rejected against both endpoints' captured project root,
+	// even when that alias is retargeted to the checkout between captures.
+	const physical = join(root, "absolute-physical");
+	const other = join(root, "absolute-other");
+	const alias = join(root, "absolute-alias");
+	const session = join(root, "absolute-session");
+	const aliasLanes = validateLaneConfig("/p/.pi/bootstrap.json", { contained: ["docs/**"] })!;
+	mkdirSync(join(physical, "docs"), { recursive: true });
+	mkdirSync(join(other, "docs"), { recursive: true });
+	mkdirSync(session, { recursive: true });
+	writeFileSync(join(other, "docs", "safe"), "safe");
+	writeFileSync(join(physical, "docs", "safe"), "safe");
+	symlinkSync(other, alias);
+	symlinkSync(join(alias, "docs", "safe"), join(physical, "docs", "link"));
+	captureLaneSnapshot({ sessionDir: session, kind: "before", runId: "absolute", reviewer: "reviewer", nodeId: "review", attempt: 1, projectCwd: physical });
+	rmSync(alias);
+	symlinkSync(physical, alias);
+	rmSync(join(physical, "docs", "link"));
+	symlinkSync("safe", join(physical, "docs", "link"));
+	captureLaneSnapshot({ sessionDir: session, kind: "after", runId: "absolute", reviewer: "reviewer", nodeId: "review", attempt: 1, projectCwd: physical });
+	const absolute = assessRiskLane({ sessionDir: session, runId: "absolute", projectCwd: alias, lanes: aliasLanes, reviewerInstance: "reviewer", reviewerNodeId: "review", attempt: 1, liveIfNoAfterSnapshot: false });
+	assert.equal(absolute.lane, "wide");
+	assert.equal(absolute.unknown_scope, true);
+	assert.match(absolute.reason ?? "", /not anchored to the captured project root/i);
+	assert.ok(absolute.changed_paths?.includes("docs/link"));
+	assert.ok(absolute.changed_paths?.includes("docs/safe"));
+
+	// More than 32 shallow expansions exhausts the total per-endpoint budget even though recursion depth is small.
+	const branching = runCase("branching", project => {
+		mkdirSync(join(project, "docs"), { recursive: true });
+		for (let i = 0; i < 40; i++) symlinkSync(".", join(project, "docs", `s${i}`));
+		symlinkSync(Array.from({ length: 40 }, (_, i) => `s${i}`).join("/"), join(project, "docs", "link"));
+		return ["docs/link"];
+	});
+	assert.equal(branching.unknown_scope, true);
+	assert.match(branching.reason ?? "", /expansion budget/i);
+
+	// A link resolving to the project root is unknown, never silently omitted from changed-path evidence.
+	const rootTarget = runCase("root-target", project => {
+		mkdirSync(join(project, "docs"), { recursive: true });
+		symlinkSync("..", join(project, "docs", "link"));
+		return ["docs/link"];
+	});
+	assert.equal(rootTarget.unknown_scope, true);
+	assert.match(rootTarget.reason ?? "", /project root/i);
+});
+
+test("snapshot-backed lane assessment trusts only digest-covered roots and path keys", t => {
+	const root = mkdtempSync(join(tmpdir(), "bootstrap-lane-snapshot-evidence-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const lanes = validateLaneConfig("/p/.pi/bootstrap.json", { contained: ["docs/**"], closed: ["auth/**"] })!;
+	const project = join(root, "project");
+	const session = join(root, "session");
+	mkdirSync(join(project, "docs"), { recursive: true });
+	mkdirSync(join(project, "auth"), { recursive: true });
+	mkdirSync(session, { recursive: true });
+	writeFileSync(join(project, "auth", "key"), "secret");
+	writeFileSync(join(project, "docs", "link\\part"), "old");
+	captureLaneSnapshot({ sessionDir: session, kind: "before", runId: "literal", reviewer: "reviewer", nodeId: "review", attempt: 1, projectCwd: project });
+	rmSync(join(project, "docs", "link\\part"));
+	symlinkSync("../auth/key", join(project, "docs", "link\\part"));
+	captureLaneSnapshot({ sessionDir: session, kind: "after", runId: "literal", reviewer: "reviewer", nodeId: "review", attempt: 1, projectCwd: project });
+	const literalPath = assessRiskLane({ sessionDir: session, runId: "literal", projectCwd: project, lanes, reviewerInstance: "reviewer", reviewerNodeId: "review", attempt: 1, liveIfNoAfterSnapshot: false });
+	assert.equal(literalPath.lane, "closed");
+	assert.ok(literalPath.changed_paths?.includes("docs/link\\part"));
+	assert.ok(literalPath.changed_paths?.includes("auth/key"));
+
+	// After both snapshots are persisted, a live replacement symlink cannot alter classification of a captured regular-file edit.
+	const liveProject = join(root, "live-project");
+	const liveSession = join(root, "live-session");
+	mkdirSync(join(liveProject, "docs"), { recursive: true });
+	mkdirSync(join(liveProject, "auth"), { recursive: true });
+	mkdirSync(liveSession, { recursive: true });
+	writeFileSync(join(liveProject, "docs", "link"), "old");
+	writeFileSync(join(liveProject, "auth", "key"), "secret");
+	captureLaneSnapshot({ sessionDir: liveSession, kind: "before", runId: "live", reviewer: "reviewer", nodeId: "review", attempt: 1, projectCwd: liveProject });
+	writeFileSync(join(liveProject, "docs", "link"), "new");
+	captureLaneSnapshot({ sessionDir: liveSession, kind: "after", runId: "live", reviewer: "reviewer", nodeId: "review", attempt: 1, projectCwd: liveProject });
+	const capturedEdit = assessRiskLane({ sessionDir: liveSession, runId: "live", projectCwd: liveProject, lanes, reviewerInstance: "reviewer", reviewerNodeId: "review", attempt: 1, liveIfNoAfterSnapshot: false });
+	assert.equal(capturedEdit.lane, "contained");
+	rmSync(join(liveProject, "docs", "link"));
+	symlinkSync("../auth/key", join(liveProject, "docs", "link"));
+	const afterLiveMutation = assessRiskLane({ sessionDir: liveSession, runId: "live", projectCwd: liveProject, lanes, reviewerInstance: "reviewer", reviewerNodeId: "review", attempt: 1, liveIfNoAfterSnapshot: false });
+	assert.equal(afterLiveMutation.lane, "contained");
+	assert.deepEqual(afterLiveMutation.changed_paths, capturedEdit.changed_paths);
+
+	// A self-consistent digest cannot authorize an outer/inner root mismatch.
+	const afterPath = laneAfterPath(session, "reviewer", 1);
+	const mismatched = readJson<{ snapshot: Record<string, unknown>; snapshot_sha256: string }>(afterPath);
+	mismatched.snapshot.project_cwd = join(root, "other-project");
+	mismatched.snapshot_sha256 = sha256Text(canonicalJson(mismatched.snapshot));
+	writeFileSync(afterPath, JSON.stringify(mismatched));
+	const mismatchedRoot = assessRiskLane({ sessionDir: session, runId: "literal", projectCwd: project, lanes, reviewerInstance: "reviewer", reviewerNodeId: "review", attempt: 1, liveIfNoAfterSnapshot: false });
+	assert.equal(mismatchedRoot.unknown_scope, true);
+	assert.match(mismatchedRoot.reason ?? "", /project_cwd does not match/i);
 });
 
 const SUCCESS: Omit<BootstrapResult, "agent_name"> = {
@@ -1177,7 +1647,7 @@ test("B1-B5: pre-planted after-snapshot refusal, transient/corrupt DB handoffs, 
 	assert.equal(b1Res.details.status, "blocked");
 	assert.equal(parseDisposition(readJson(dispositionPath(runB1.session_dir, `${wB1Rev.config.instance_id}.1`)), { run_id: runB1.task_id, instance_id: wB1Rev.config.instance_id }).state, "blocked");
 
-	// B3: M18b >5000 files so closed path `zzz-auth/secret.ts` falls past cutoff -> incomplete after-snapshot fails closed as closed
+	// B3: M18b >5000 files now capture completely on the shared v2 bounds, so the closed path is classified from the real diff (not unknown scope)
 	const proj5k = join(root, "proj5k");
 	const sess5k = join(root, "sess5k");
 	mkdirSync(join(proj5k, "zzz-auth"), { recursive: true });
@@ -1191,8 +1661,8 @@ test("B1-B5: pre-planted after-snapshot refusal, transient/corrupt DB handoffs, 
 	captureLaneSnapshot({ sessionDir: sess5k, kind: "after", runId: "run-5k", reviewer: "a2-rev", nodeId: "review", attempt: 1, projectCwd: proj5k });
 	const res5k = assessRiskLane({ sessionDir: sess5k, runId: "run-5k", projectCwd: proj5k, lanes: lanes5k, reviewerInstance: "a2-rev", reviewerNodeId: "review", attempt: 1, liveIfNoAfterSnapshot: false });
 	assert.equal(res5k.lane, "closed");
-	assert.equal(res5k.unknown_scope, true);
-	assert.match(res5k.reason ?? "", /5000 files/);
+	assert.equal(res5k.unknown_scope, undefined);
+	assert.deepEqual(res5k.deciding_paths, ["zzz-auth/secret.ts"]);
 
 	// B3: typeof raw.snapshot_sha256 !== "string" (missing and non-string)
 	const missingDigestRec = readJson<any>(laneBeforePath(sess, "a2-rev", 1));

@@ -131,7 +131,7 @@ function shouldDescendDir(relPosix: string, matchers: ScopeMatcher[]): boolean {
 	return false;
 }
 
-function isExcludedEntry(relPosix: string, name: string): boolean {
+export function isExcludedEntry(relPosix: string, name: string): boolean {
 	return name === ".git" || relPosix === "node_modules" || relPosix === ".pi/agent-sessions";
 }
 
