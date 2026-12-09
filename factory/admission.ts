@@ -1,0 +1,277 @@
+import { randomUUID } from "node:crypto";
+import type { DatabaseSync } from "node:sqlite";
+import {
+	buildInputRow,
+	buildStateRow,
+	inputRecordDigest,
+	QUEUED_DISPOSITIONS,
+	type StoredFactory,
+	type StoredInput,
+	type StoredState,
+} from "../bootstrap/factory-records.ts";
+import { inTransaction } from "../bootstrap/factory-requests.ts";
+import { authorityMatches, requireAuthority, type ManagerAuthority } from "./authority.ts";
+import { selectAttemptsWithTokens } from "./settlement.ts";
+import {
+	assertFactoryMutable,
+	assertFactoryNotDeleted,
+	digest,
+	ensureCurrentSchema,
+	hasAcceptedInputs,
+	isFactoryStopped,
+	loadFactoryVersionCatalog,
+	openWritableDb,
+	schemaVersion,
+	selectManager,
+	selectState,
+	unmanagedFactoryError,
+	validateToken,
+	verifyEstablishedState,
+	verifyInputRow,
+	verifyStoredFactory,
+	type AttemptSummary,
+	type CommitBoundary,
+	type Identity,
+	type InputReceipt,
+} from "./storage.ts";
+
+export const MAX_BRIEF_BYTES = 16 * 1024;
+export const MAX_QUEUED_INPUTS = 32;
+export const MAX_REFERENCE_BYTES = 256;
+
+export type Submit = {
+	action: "submit";
+	factory_id: string;
+	reference: string;
+	brief: string;
+	authority: ManagerAuthority;
+};
+
+export type DiscardInput = {
+	action: "discard";
+	factory_id: string;
+	input_id: string;
+	authority: ManagerAuthority;
+	assertAuthority?: () => void;
+	confirm: (target: Readonly<{ factory_id: string; input_id: string; reference: string; queue_position: number; queue_position_kind: "waiting" | "acceptance"; bound_version: string; consequences: string }>) => Promise<boolean>;
+};
+
+export interface AdmissionContext {
+	path: string;
+	atCommit?: CommitBoundary;
+}
+
+export function validateSubmissionReference(value: unknown): string {
+	return validateToken(value, "reference", MAX_REFERENCE_BYTES);
+}
+
+export function validateBrief(value: unknown): { brief: string; brief_bytes: number; brief_digest: string } {
+	if (typeof value !== "string") {
+		throw new Error("Brief must be plain UTF-8 text");
+	}
+	if (!value.isWellFormed()) {
+		throw new Error("Brief must be well-formed UTF-8 text");
+	}
+	if (value.trim().length === 0) {
+		throw new Error("Brief must be nonblank plain text");
+	}
+	const brief_bytes = Buffer.byteLength(value, "utf8");
+	if (brief_bytes > MAX_BRIEF_BYTES) {
+		throw new Error(`Brief exceeds the 16 KiB (${MAX_BRIEF_BYTES} UTF-8 bytes) limit (got ${brief_bytes} bytes)`);
+	}
+	return { brief: value, brief_bytes, brief_digest: digest(value) };
+}
+
+export function verifyQueueCompleteness(identity: Identity, inputs: StoredInput[], lastInputPosition: number, currentVersion?: string): InputReceipt[] {
+	const verified = inputs.map(row => verifyInputRow(row, currentVersion));
+	if (verified.length !== lastInputPosition) {
+		throw new Error(
+			`Factory storage corruption detected for "${identity.name}" (${identity.factory_id}): expected ${lastInputPosition} contiguous queued inputs, found ${verified.length}`,
+		);
+	}
+	for (let i = 0; i < verified.length; i++) {
+		if (verified[i]!.queue_position !== i + 1) {
+			throw new Error(
+				`Factory storage corruption detected for "${identity.name}" (${identity.factory_id}): missing or non-contiguous queue position ${i + 1}`,
+			);
+		}
+	}
+	return verified;
+}
+
+/** Active attempts are not waiting, except for a proven non-release that still needs explicit retry. */
+export function waitingInputs<T extends Pick<StoredInput, "input_id" | "disposition">>(inputs: readonly T[], attempts: readonly Pick<AttemptSummary, "input_id" | "state">[]): T[] {
+	const latestState = new Map(attempts.map(attempt => [attempt.input_id, attempt.state]));
+	return inputs.filter(input => QUEUED_DISPOSITIONS.has(input.disposition) || (input.disposition === "launching" && latestState.get(input.input_id) === "proven_not_released"));
+}
+
+/** The earliest waiting input keeps its place even if blocked or awaiting retry. */
+export function firstWaitingInput<T extends Pick<StoredInput, "input_id" | "disposition" | "queue_position">>(inputs: readonly T[], attempts: readonly Pick<AttemptSummary, "input_id" | "state">[]): T | undefined {
+	return waitingInputs(inputs, attempts).reduce<T | undefined>((head, input) => !head || input.queue_position < head.queue_position ? input : head, undefined);
+}
+
+export function queueOccupancy(inputs: readonly Pick<StoredInput, "input_id" | "disposition">[], attempts: readonly Pick<AttemptSummary, "input_id" | "state">[]): number {
+	const latestState = new Map<string, string>();
+	for (const attempt of attempts) latestState.set(attempt.input_id, attempt.state);
+	return inputs.filter(input => QUEUED_DISPOSITIONS.has(input.disposition) || (input.disposition === "launching" && ["reserved", "failed_before_release", "proven_not_released"].includes(latestState.get(input.input_id) ?? ""))).length;
+}
+
+export function verifyQueueSummary(
+	identity: Identity,
+	lastInputPosition: number,
+	inputCount: number,
+	minPos: number,
+	maxPos: number,
+): void {
+	if (inputCount !== lastInputPosition) {
+		throw new Error(
+			`Factory storage corruption detected for "${identity.name}" (${identity.factory_id}): expected ${lastInputPosition} queued inputs, found ${inputCount}`,
+		);
+	}
+	if (lastInputPosition > 0 && (minPos !== 1 || maxPos !== lastInputPosition)) {
+		throw new Error(
+			`Factory storage corruption detected for "${identity.name}" (${identity.factory_id}): missing or out-of-range queue positions (expected 1..${lastInputPosition}, got ${minPos}..${maxPos})`,
+		);
+	}
+}
+
+/** Admit a new immutable input under the caller's already verified manager transaction. */
+export function admitInput(db: DatabaseSync, factoryRow: StoredFactory, state: StoredState, reference: string, brief: ReturnType<typeof validateBrief>): InputReceipt {
+	const { factory_id, name } = factoryRow;
+	if (isFactoryStopped(db, factory_id)) throw new Error(`Factory "${name}" (${factory_id}) is stopped; explicitly resume it before admitting new work`);
+	verifyStoredFactory(factoryRow);
+	const currentVersion = loadFactoryVersionCatalog(db, schemaVersion(db), factoryRow, { strictHistory: false }).currentVersion;
+	const rows = db.prepare("SELECT * FROM factory_inputs WHERE factory_id = ? ORDER BY queue_position ASC").all(factory_id) as unknown as StoredInput[];
+	const verified = verifyQueueCompleteness(factoryRow, rows, state.last_input_position, currentVersion);
+	if (queueOccupancy(verified, selectAttemptsWithTokens(db, factory_id).attempts) >= MAX_QUEUED_INPUTS) {
+		throw new Error(`Factory "${name}" (${factory_id}) queue is full (${MAX_QUEUED_INPUTS}/${MAX_QUEUED_INPUTS} queued inputs); no inputs were evicted`);
+	}
+	const row: Omit<StoredInput, "record_digest"> = {
+		input_id: randomUUID(), factory_id, reference, queue_position: state.last_input_position + 1,
+		bound_version: currentVersion, disposition: "queued", ...brief, accepted_at: new Date().toISOString(),
+	};
+	db.prepare(`INSERT INTO factory_inputs (input_id, factory_id, reference, queue_position, bound_version, disposition, brief, brief_bytes, brief_digest, accepted_at, record_digest)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(row.input_id, factory_id, reference, row.queue_position, row.bound_version, row.disposition, row.brief, row.brief_bytes, row.brief_digest, row.accepted_at, inputRecordDigest(row));
+	const next = buildStateRow(factory_id, 1, row.queue_position);
+	db.prepare("UPDATE factory_state SET established = ?, last_input_position = ?, record_digest = ? WHERE factory_id = ?")
+		.run(next.established, next.last_input_position, next.record_digest, factory_id);
+	return verifyInputRow({ ...row, record_digest: inputRecordDigest(row) }, currentVersion);
+}
+
+export function submitInput(ctx: AdmissionContext, request: Submit): InputReceipt {
+	const { path, atCommit } = ctx;
+	const factoryId = validateToken(request.factory_id, "factory_id");
+	const reference = validateSubmissionReference(request.reference);
+	const { brief, brief_bytes, brief_digest } = validateBrief(request.brief);
+	const authRecord = requireAuthority(request.authority);
+	const db = openWritableDb(path, false);
+	if (!db) throw new Error(`Factory not found: ${factoryId}`);
+	let inTx = false;
+	try {
+		db.exec("BEGIN IMMEDIATE");
+		inTx = true;
+		const version = schemaVersion(db);
+		if (version === 0) throw new Error(`Factory not found: ${factoryId}`);
+		const factoryRow = db.prepare("SELECT factory_id, name, definition, digest FROM factories WHERE factory_id = ?").get(factoryId) as StoredFactory | undefined;
+		if (!factoryRow) throw new Error(`Factory not found: ${factoryId}`);
+		// Exact submit retry survives damaged legacy v1 factories.definition payload once v2+ state/pointers exist.
+		if (version === 1) {
+			verifyStoredFactory(factoryRow);
+			throw unmanagedFactoryError(factoryRow);
+		}
+		assertFactoryNotDeleted(db, factoryRow, version);
+		const { state, manager: existingManager } = verifyEstablishedState(
+			factoryRow,
+			selectState(db, factoryId),
+			selectManager(db, factoryId),
+			hasAcceptedInputs(db, factoryId),
+		);
+		if (!existingManager) {
+			throw unmanagedFactoryError(factoryRow);
+		}
+		if (!authorityMatches(existingManager, authRecord)) {
+			throw new Error(`Management authority mismatch for factory "${factoryRow.name}" (${factoryRow.factory_id}); only the active managing session can submit`);
+		}
+		const existingStored = db.prepare(
+			"SELECT input_id, factory_id, reference, queue_position, bound_version, disposition, brief, brief_bytes, brief_digest, accepted_at, record_digest FROM factory_inputs WHERE factory_id = ? AND reference = ?",
+		).get(factoryId, reference) as StoredInput | undefined;
+		if (existingStored) {
+			// An exact retry is a point lookup of the receipt already accepted: it needs only that intact row and the owner's authority, never the
+			// current version metadata that admitting new work must validate. Like the read-only receipt, it reports the current version only when it
+			// verifies, never infers it from damaged evidence, and never rebinds, writes or mutates anything.
+			let retryCurrentVersion: string | undefined;
+			try { retryCurrentVersion = loadFactoryVersionCatalog(db, version, factoryRow, { strictHistory: false }).currentVersion; } catch { retryCurrentVersion = undefined; }
+			const verified = verifyInputRow(existingStored, retryCurrentVersion);
+			if (verified.queue_position > state.last_input_position) {
+				throw new Error(
+					`Factory storage corruption detected for "${factoryRow.name}" (${factoryRow.factory_id}): input ${verified.input_id} position ${verified.queue_position} exceeds durable high-water mark ${state.last_input_position}`,
+				);
+			}
+			if (verified.brief !== brief || existingStored.brief_digest !== brief_digest) {
+				throw new Error(`Submission conflict for factory "${factoryRow.name}" (${factoryRow.factory_id}): reference "${reference}" already exists with a different brief`);
+			}
+			db.exec("COMMIT");
+			inTx = false;
+			return verified;
+		}
+		if (/^exhaust_[0-9a-f]{64}$/.test(reference)) throw new Error("That submission reference is reserved for a revision escalation response");
+		ensureCurrentSchema(db);
+		const accepted = admitInput(db, factoryRow, state, reference, { brief, brief_bytes, brief_digest });
+		atCommit?.("before_commit");
+		try {
+			db.exec("COMMIT");
+			inTx = false;
+			atCommit?.("after_commit");
+		} catch (error) {
+			throw new Error(`Submission outcome uncertain for "${factoryRow.name}" (${factoryRow.factory_id}, reference "${reference}"); inspect with /factory receipt ${factoryRow.factory_id} ${reference} or retry with the same reference: ${error}`);
+		}
+		return accepted;
+	} finally {
+		if (inTx) try { db.exec("ROLLBACK"); } catch { /* already closed or rolled back */ }
+		db.close();
+	}
+}
+
+export async function discardInput(ctx: AdmissionContext, request: DiscardInput): Promise<InputReceipt | undefined> {
+	const { path } = ctx;
+	if (typeof request.confirm !== "function") throw new Error("Discard requires direct human confirmation, not a confirmed flag");
+	const factoryId = validateToken(request.factory_id, "factory_id");
+	const inputId = validateToken(request.input_id, "input_id");
+	request.assertAuthority?.();
+	const auth = requireAuthority(request.authority);
+	const db = openWritableDb(path, false);
+	if (!db) throw new Error(`Factory not found: ${factoryId}`);
+	try {
+		const readTarget = () => {
+			const row = db.prepare("SELECT input_id, factory_id, reference, queue_position, bound_version, disposition, brief, brief_bytes, brief_digest, accepted_at, record_digest FROM factory_inputs WHERE input_id = ? AND factory_id = ?").get(inputId, factoryId) as StoredInput | undefined;
+			if (!row) throw new Error("Discard input not found");
+			const receipt = verifyInputRow(row);
+			if (receipt.disposition !== "queued") throw new Error(`Discard refused: input is ${receipt.disposition}; launch may have started`);
+			return receipt;
+		};
+		const targetReceipt = readTarget();
+		let queuePosition = targetReceipt.queue_position;
+		let positionKind: "waiting" | "acceptance" = "acceptance";
+		try {
+			const earlier = db.prepare("SELECT input_id, disposition FROM factory_inputs WHERE factory_id = ? AND queue_position < ?").all(factoryId, targetReceipt.queue_position) as Pick<StoredInput, "input_id" | "disposition">[];
+			const attempts = schemaVersion(db) >= 4 ? selectAttemptsWithTokens(db, factoryId).attempts : [];
+			queuePosition = waitingInputs(earlier, attempts).length + 1;
+			positionKind = "waiting";
+		} catch { /* Display only: unrelated attempt evidence must not prevent discard of an intact queued input. */ }
+		const target = Object.freeze({ factory_id: factoryId, input_id: inputId, reference: targetReceipt.reference, queue_position: queuePosition, queue_position_kind: positionKind, bound_version: targetReceipt.bound_version, consequences: "Retain this receipt permanently and remove this unstarted input from launch eligibility; this cannot cancel a started run." });
+		if (!(await request.confirm(target))) return undefined;
+		request.assertAuthority?.();
+		return inTransaction(db, () => {
+			assertFactoryMutable(db, factoryId);
+			const manager = selectManager(db, factoryId);
+			if (!manager || !authorityMatches(manager, auth)) throw new Error("Discard requires the current managing session authority");
+			request.assertAuthority?.();
+			const current = readTarget();
+			if (current.input_id !== target.input_id || current.queue_position !== targetReceipt.queue_position || current.bound_version !== target.bound_version || current.disposition !== targetReceipt.disposition) throw new Error("Discard target changed during confirmation; inspect again");
+			const row = db.prepare("SELECT * FROM factory_inputs WHERE input_id = ? AND factory_id = ?").get(inputId, factoryId) as StoredInput;
+			const next = buildInputRow({ ...row, disposition: "discarded" });
+			db.prepare("UPDATE factory_inputs SET disposition=?, record_digest=? WHERE input_id=? AND disposition=?").run(next.disposition, next.record_digest, inputId, row.disposition);
+			return { ...current, disposition: "discarded" as const };
+		});
+	} finally { db.close(); }
+}

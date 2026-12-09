@@ -62,7 +62,7 @@ import {
 	type SessionBinding,
 	type UpdateResult,
 } from "../factory/operations.ts";
-import { hasUnretiredSupersededManagedRun } from "../factory/storage.ts";
+import { hasUnretiredSupersededManagedRun } from "../factory/settlement.ts";
 import type { GenerateRequest } from "./lifecycle.ts";
 import { serviceFixture } from "./test-support/chain-fixture.ts";
 
@@ -71,9 +71,19 @@ const repoRoot = dirname(dirname(fileURLToPath(import.meta.url)));
 
 test("module boundary: factory/storage.ts is the sole SQLite connection/attachment owner and reuses factory-records codecs", () => {
 	const storageSrc = readFileSync(join(repoRoot, "factory", "storage.ts"), "utf8");
-	const inspectionSrc = readFileSync(join(repoRoot, "factory", "inspection.ts"), "utf8");
-	const publicationSrc = readFileSync(join(repoRoot, "factory", "publication.ts"), "utf8");
-	const operationsSrc = readFileSync(join(repoRoot, "factory", "operations.ts"), "utf8");
+	const nonStorageModules = [
+		"factory/admission.ts",
+		"factory/authority.ts",
+		"factory/inspection.ts",
+		"factory/launch.ts",
+		"factory/management.ts",
+		"factory/operations.ts",
+		"factory/proposals.ts",
+		"factory/publication.ts",
+		"factory/requests.ts",
+		"factory/settlement.ts",
+		"factory/telemetry.ts",
+	] as const;
 
 	assert.match(storageSrc, /from\s+"\.\.\/bootstrap\/factory-records\.ts"/);
 	assert.match(storageSrc, /\bnew DatabaseSync\b/);
@@ -82,11 +92,8 @@ test("module boundary: factory/storage.ts is the sole SQLite connection/attachme
 	assert.match(storageSrc, /\bopenWritableDb\b/);
 	assert.match(storageSrc, /\bopenWritableWithCoord\b/);
 
-	for (const [name, src] of [
-		["factory/inspection.ts", inspectionSrc],
-		["factory/publication.ts", publicationSrc],
-		["factory/operations.ts", operationsSrc],
-	] as const) {
+	for (const name of nonStorageModules) {
+		const src = readFileSync(join(repoRoot, name), "utf8");
 		assert.doesNotMatch(src, /\bnew DatabaseSync\b/, `${name} must open SQLite only through factory/storage.ts`);
 		assert.doesNotMatch(src, /\bATTACH DATABASE\b/, `${name} must attach coord only through factory/storage.ts`);
 		assert.doesNotMatch(src, /PRAGMA\s+(?:journal_mode|synchronous|query_only|busy_timeout)/, `${name} must configure SQLite pragmas only through factory/storage.ts`);
