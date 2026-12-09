@@ -477,7 +477,7 @@ export function verifyTerminallySupersededNonReleaseAttempt(params: {
 			`SELECT rowid, attempt_id, factory_id, input_id, bound_version, request_id, task_id, canonical_checkout, checkout_key, state,
 				release_authorized, release_authorized_at, release_token_digest, release_nonce_digest, error, created_at, updated_at, record_digest
 			FROM main.factory_attempts WHERE factory_id = ? AND input_id = ? ORDER BY created_at ASC, rowid ASC`,
-		).all(meta.factory_id, meta.input_id) as StoredAttemptWithRowId[];
+		).all(meta.factory_id, meta.input_id) as unknown as StoredAttemptWithRowId[];
 	} catch (error) {
 		return { matched: true, ok: false, reason: errorMessage(error) };
 	}
@@ -508,7 +508,7 @@ export function verifyTerminallySupersededNonReleaseAttempt(params: {
 	const matchingManagedRuns = db.prepare(
 		`SELECT task_id, request_id_digest, factory_id, factory_name, factory_db_path, input_id, attempt_id, canonical_checkout, checkout_key, created_at, record_digest
 		FROM coord.managed_runs WHERE task_id = ? OR attempt_id = ?`,
-	).all(attempt.task_id, attempt.attempt_id) as StoredManagedRun[];
+	).all(attempt.task_id, attempt.attempt_id) as unknown as StoredManagedRun[];
 	const structural = evaluateTerminallySupersededStructure({
 		attempt,
 		inputRow,

@@ -32,6 +32,7 @@ export const CONSTRAINTS_VERSION = 9;
 const READABLE_VERSIONS = [1, 2];
 
 export type NodeKind = "agent" | "command";
+export type Topology = "chain" | "team" | "graph";
 
 /** Deterministic execution evidence persisted by command nodes on completion or cancellation. */
 export interface CommandEvidence {
@@ -214,7 +215,7 @@ export interface BootstrapManifest {
 	host_backend?: HostBackendName;
 	task_id: string;
 	task: string;
-	topology: "chain" | "team" | "graph";
+	topology: Topology;
 	project_cwd: string;
 	session_dir: string;
 	workspace_id: string;
@@ -281,7 +282,7 @@ export interface WorkerConfig {
 	expected_model?: string;
 	tools: string[];
 	sub_task: string;
-	topology: "chain" | "team" | "graph";
+	topology: Topology;
 	step?: number;
 	predecessor?: string;
 	successor?: string;
@@ -702,12 +703,12 @@ export function nonEmpty(value: unknown, field: string): string {
 	return value;
 }
 
-export function checkVersion(value: unknown, what: string, absentIsV1: boolean, subject = "", readable: number[] = READABLE_VERSIONS): 1 | 2 | 3 | 4 {
+export function checkVersion(value: unknown, what: string, absentIsV1: boolean, subject = "", readable: number[] = READABLE_VERSIONS): number {
 	const version = value === undefined && absentIsV1 ? 1 : value;
 	if (typeof version !== "number" || !readable.includes(version)) {
 		throw new Error(`Unsupported ${what} version ${JSON.stringify(value)}${subject}: this release reads version${readable.length > 1 ? "s" : ""} ${readable.length === 2 ? readable.join(" and ") : readable.join(", ")}. The record was left untouched; inspect or clean it up with a release that supports it`);
 	}
-	return version as 1 | 2 | 3 | 4 | 5;
+	return version as number;
 }
 
 /**
@@ -885,7 +886,7 @@ function checkNodeKindFields(raw: Record<string, unknown>, version: number): voi
 }
 
 /** Version 1 stored the persona as `agent_name` and had no node or attempt; version 2+ stores all three explicitly. */
-function normalizeIdentity(raw: Record<string, unknown>, version: 1 | 2 | 3 | 4): { node_id: string; persona_name: string; attempt_id?: string } {
+function normalizeIdentity(raw: Record<string, unknown>, version: number): { node_id: string; persona_name: string; attempt_id?: string } {
 	if (version === 1) {
 		const persona = nonEmpty(raw.agent_name, "agent_name");
 		return { node_id: persona, persona_name: persona };
@@ -1310,7 +1311,7 @@ export interface CompletionExpectation {
 }
 
 /** Expected result record version (9 for learned-constraints runs, 8 for risk-lane decision runs, 7 for command-node runs, 6 for graph decisions, 5 for chain reviews). */
-export function expectedResultVersion(record: { version?: number; learned_constraints?: LearnedConstraintsSnapshot; lanes?: LaneConfig; kind?: NodeKind; topology?: Topology; review_plan?: ReviewPlan; pane_manifest?: ReadonlyArray<{ kind?: NodeKind }>; roster?: ReadonlyArray<{ kind?: NodeKind }> }): number | undefined {
+export function expectedResultVersion(record: { version?: number; learned_constraints?: LearnedConstraintsSnapshot; lanes?: LaneConfig; kind?: NodeKind; topology?: Topology; review_plan?: Pick<ReviewPlan, "loops">; pane_manifest?: ReadonlyArray<{ kind?: NodeKind }>; roster?: ReadonlyArray<{ kind?: NodeKind }> }): number | undefined {
 	if (record.version === CONSTRAINTS_VERSION || record.learned_constraints !== undefined) {
 		return CONSTRAINTS_VERSION;
 	}

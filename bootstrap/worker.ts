@@ -1,6 +1,6 @@
 /** Child-only extension: bind the exact persona, acknowledge readiness, and persist/route results. */
 import { attemptKey, attemptNumber, deadLoopMembers, finalizeMemberAfterDecision, finalizeReview, readFinalization, reserveRevision, revisionCapacity, revisionReserved, reviewLoopFor, reviewRoutes, reviewVerdict, settleReviewFailure } from "./review-loop.ts";
-import type { ExtensionAPI, ExtensionContext } from "@mariozechner/pi-coding-agent";
+import type { AgentToolResult, ExtensionAPI, ExtensionContext, ExtensionToolContext } from "@mariozechner/pi-coding-agent";
 import { Type } from "@sinclair/typebox";
 import { randomUUID } from "node:crypto";
 import { existsSync, lstatSync, readdirSync, rmSync } from "node:fs";
@@ -23,7 +23,7 @@ import { captureLaneSnapshot, evaluateDecisionApprovalRiskLane, laneBeforePath, 
 import { requiredChecksOf, upstreamRequiredChecks, verifyEvidence } from "./evidence.ts";
 import { inspectFactoryReleaseState, isFactoryTaskId, resolveCheckoutIdentity } from "./factory-evidence.ts";
 import {
-	assertNoSymlinkPath, atomicJson, BOOTSTRAP_LAUNCH_COMMAND, collaborationModeOf, completionRecord, delay, dependencyPolicyOf, dispositionPath, dispositionRecord, errorMessage, expectedResultVersion, factoryRunPath, failurePolicyOf, inboundEdgesOf, isBootstrapLockTimeout, nodeIdentity, parseCompletion, parseDisposition, parseWorkerConfig, parseWorkerReady, pathEntryExists, processStartTime, publishExclusive, readJson, readRegularJsonNoSymlink, readyPath, resultPath, unknownAllowedSkills,
+	assertNoSymlinkPath, atomicJson, BOOTSTRAP_LAUNCH_COMMAND, collaborationModeOf, completionRecord, delay, dependencyPolicyOf, dispositionPath, dispositionRecord, errorMessage, expectedResultVersion, factoryRunPath, failurePolicyOf, inboundEdgesOf, isBootstrapLockTimeout, isRecord, nodeIdentity, parseCompletion, parseDisposition, parseWorkerConfig, parseWorkerReady, pathEntryExists, processStartTime, publishExclusive, readJson, readRegularJsonNoSymlink, readyPath, resultPath, unknownAllowedSkills,
 	type BootstrapResult, type Disposition, type EdgeDeliveryState, type WorkerCompletion, type WorkerConfig, type WorkerReady,
 } from "./session-store.ts";
 import { createHost, defaultHostExec, type HostExecutor } from "./host.ts";
@@ -97,6 +97,11 @@ function staticExecutionContract(config: WorkerConfig): string {
 	return lines.join("\n");
 }
 
+type WorkerContext = Pick<ExtensionContext, "abort" | "shutdown" | "ui">;
+type WorkerMessageBlock = { type: "text"; text: string; textSignature?: string } | { type: "image"; data: string; mimeType: string };
+type WorkerMessageContent = string | WorkerMessageBlock[];
+type WorkerInboundMessage = { customType: string; content: WorkerMessageContent; display?: boolean; details?: Record<string, unknown> };
+
 export interface WorkerExtensionOptions {
 	tryPaneWake?: typeof tryPaneWake;
 	createHost?: typeof createHost;
@@ -116,6 +121,9 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 	pi.registerFlag("bootstrap-worker-config", { description: "Bootstrap child launch configuration", type: "string" });
 	pi.registerFlag("allowed-skills", { description: "Comma-separated skill names to advertise, or none", type: "string" });
 	let config: WorkerConfig | undefined;
+	const setWorkerConfig = (next: WorkerConfig): WorkerConfig => { config = next; return next; };
+	const clearWorkerConfig = () => { config = undefined; };
+	const currentWorkerConfig = () => config;
 	let staticTopology: { inbound: string[]; outbound: string[] } | undefined;
 	let ownComsIdentity: { session_id: string; endpoint: string } | undefined;
 	let registeredDirectionConflict = false;
@@ -164,7 +172,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 	let handoffRetryTimer: ReturnType<typeof setTimeout> | undefined;
 	let handoffRetryAttempts = 0;
 	let transientWaitSince: number | undefined;
-	let activeCtx: { shutdown: () => void; abort?: () => void; ui?: { notify?: (message: string, level?: string) => void } } | undefined;
+	let activeCtx: WorkerContext | undefined;
 	/** Toolset before bootstrap restricted it, restored if this runtime is ever reused for a replacement session. */
 	let originalTools: string[] | undefined;
 	let parkedTools: string[] | undefined;
@@ -188,6 +196,15 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 	for (const event of ["turn_start", "tool_execution_start"] as const) pi.on(event as any, async () => { markActivity(); });
 	const isHandoffInbound = (message: { customType?: unknown } | undefined): boolean =>
 		message?.customType === "coms-inbound" || message?.customType === "bootstrap-pane-wake";
+	const normalizeInboundMessage = (message: unknown): WorkerInboundMessage | undefined => {
+		if (!isRecord(message) || typeof message.customType !== "string" || (typeof message.content !== "string" && !Array.isArray(message.content))) return undefined;
+		return {
+			customType: message.customType,
+			content: message.content as WorkerMessageContent,
+			...(typeof message.display === "boolean" ? { display: message.display } : {}),
+			...(isRecord(message.details) ? { details: message.details } : {}),
+		};
+	};
 	const unseenPollSteering = new Map<string, SteeringNoteRecord>();
 	const unseenSteerPath = (cfg: WorkerConfig) => join(cfg.session_dir, `${activeKey(cfg)}.unseen-steer.json`);
 	const persistUnseenPollSteering = (cfg: WorkerConfig) => {
@@ -262,7 +279,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 		markActivity();
 		markSteeringNotesSeen(extractSteeringNoteIds(message as { role?: unknown; customType?: unknown; details?: unknown }));
 		if (!config || !released || !completed || holdForAttention || !ownLoop(config) || message.role !== "custom" || !isHandoffInbound(message)) return;
-		const id = message.details?.msg_id;
+		const id = isRecord(message.details) ? message.details.msg_id : undefined;
 		if (typeof id !== "string" || id === startingHandoffId || typeof message.content !== "string" || !message.content.includes(`bootstrap-handoff:${config.token}:`)) return;
 		// A busy Coms follow-up is injected into the old run without before_agent_start.
 		// Remember the original envelope, including sender identity; no claim or tool restoration here.
@@ -293,7 +310,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 		handoffRetryAttempts = 0;
 		transientWaitSince = undefined;
 	};
-	const scheduleHandoffRetry = (message: { customType: string; content: string; display?: boolean; details?: Record<string, unknown> } | undefined) => {
+	const scheduleHandoffRetry = (message: WorkerInboundMessage | undefined) => {
 		if (!message || completed || started || holdForAttention || handoffRetryTimer || typeof pi.sendMessage !== "function") return;
 		const delayMs = Math.min(2000, 50 * (2 ** Math.min(handoffRetryAttempts, 6)));
 		handoffRetryAttempts++;
@@ -307,7 +324,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 	};
 	const deferTransientDb = (
 		cfg: WorkerConfig,
-		inboundMessage: { customType: string; content: string; display?: boolean; details?: Record<string, unknown> } | undefined,
+		inboundMessage: WorkerInboundMessage | undefined,
 		ctx: ExtensionContext,
 		reason: string,
 		causeNodeId: string,
@@ -695,7 +712,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 	const stopSteeringPollForInvalidRecords = (
 		cfg: WorkerConfig,
 		error: unknown,
-		ctxRef: { ui?: { notify?: (message: string, level?: string) => void } } | undefined,
+		ctxRef: WorkerContext | undefined,
 	): void => {
 		clearSteeringTimer();
 		try {
@@ -706,7 +723,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 		} catch { /* best-effort operator warning */ }
 	};
 
-	const pollMidFlightSteering = (ctxRef: { abort?: () => void; shutdown: () => void; ui?: { notify?: (message: string, level?: string) => void } } | undefined = activeCtx): void => {
+	const pollMidFlightSteering = (ctxRef: WorkerContext | undefined = activeCtx): void => {
 		if (
 			!config || detached || !released || !admitted || !started
 			|| completed || completing || completionRequested || holdForAttention
@@ -789,7 +806,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 		}
 	};
 
-	const startSteeringTimer = (ctx: { abort?: () => void; shutdown: () => void; ui?: { notify?: (message: string, level?: string) => void } }) => {
+	const startSteeringTimer = (ctx: WorkerContext) => {
 		if (!config || completed || holdForAttention || detached || steeringTimer) return;
 		steeringTimer = setInterval(() => {
 			if (!config || completed || holdForAttention || detached) {
@@ -1133,8 +1150,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 		ctx.shutdown();
 	};
 
-	const finishStartup = async (ready: WorkerReady, ctx: ExtensionContext) => {
-		if (!config) return;
+	const finishStartup = async (ready: WorkerReady, ctx: ExtensionContext, config: WorkerConfig) => {
 		directionReady = config.intervention && config.factory_managed ? { ...ready, version: 2, direction_incarnation: randomUUID() } : ready;
 		atomicJson(readyPath(config.session_dir, config.instance_id), directionReady);
 		if (ready.unmatched_skills?.length) throw new Error(unknownAllowedSkills(config.persona_name, ready.unmatched_skills));
@@ -1142,7 +1158,11 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 		activeCtx = ctx;
 		const deadline = Date.now() + config.ready_timeout_ms;
 		while (!released) {
-			if (options?.holdRelease) await options.holdRelease;
+			if (currentWorkerConfig() !== config) return;
+			if (options?.holdRelease) {
+				await options.holdRelease;
+				if (currentWorkerConfig() !== config) return;
+			}
 			const preCancel = readCancellation();
 			if (preCancel.error) {
 				failClosedCancelError(preCancel.error, ctx);
@@ -1179,10 +1199,10 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 				dir: config.session_dir, runId: config.task_id, plan: config.review_plan,
 				instance: config.instance_id, node: config.node_id, predecessor: config.predecessor,
 			});
-			if (latest.number > 1) config = {
+			if (latest.number > 1) config = setWorkerConfig({
 				...config, attempt_id: attemptKey(config.review_plan, config.instance_id, latest.number),
 				predecessor: latest.source, predecessor_attempt: latest.sourceAttempt,
-			};
+			});
 		}
 		const priorPath = resultPath(config.session_dir, activeKey(config));
 		if (existsSync(priorPath)) {
@@ -1246,7 +1266,8 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 		}
 		try {
 			const rawConfig = readJson<{ instance_id?: unknown; session_dir?: unknown }>(configPath);
-			try { config = parseWorkerConfig(rawConfig); }
+			let parsedConfig: WorkerConfig;
+			try { parsedConfig = parseWorkerConfig(rawConfig); }
 			catch (error) {
 			// Nothing identifies this worker for certain, but when the file names its own instance the dispatcher should still hear why it never became ready.
 			if (typeof rawConfig?.instance_id === "string" && typeof rawConfig.session_dir === "string" && /^a\d+-[a-z0-9-]+$/.test(rawConfig.instance_id)) {
@@ -1254,25 +1275,28 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 			}
 			throw error;
 			}
-			if (!config.task_id || !config.token || !/^a\d+-[a-z0-9-]+$/.test(config.instance_id)) throw new Error("Invalid bootstrap child configuration");
+			config = parsedConfig;
+			{
+			const config = parsedConfig;
+			if (!parsedConfig.task_id || !parsedConfig.token || !/^a\d+-[a-z0-9-]+$/.test(parsedConfig.instance_id)) throw new Error("Invalid bootstrap child configuration");
 			staticTopology = {
-				inbound: inboundEdgesOf(config),
-				outbound: resolvedOutboundEdges(config),
+				inbound: inboundEdgesOf(parsedConfig),
+				outbound: resolvedOutboundEdges(parsedConfig),
 			};
 			// The flag outlives /new, /resume and /fork: a reload of the replacement session is still not this run's worker.
 			try {
-				if (readJson<{ token?: string }>(detachedFile(config)).token === config.token) { detached = true; config = undefined; return; }
+				if (readJson<{ token?: string }>(detachedFile(parsedConfig)).token === parsedConfig.token) { detached = true; clearWorkerConfig(); return; }
 			} catch { /* never replaced */ }
 			const active = pi.getActiveTools();
 			const registered = new Set(pi.getAllTools().map(tool => tool.name));
-			for (const tool of ["coms_send", ...config.tools]) {
+			for (const tool of ["coms_send", ...parsedConfig.tools]) {
 				if (!registered.has(tool)) throw new Error(`Required tool is unavailable: ${tool}`);
 			}
 			// Startup hooks run in extension order; Coms is loaded before this extension. Find the
 			// registration this process actually wrote so a collision cannot be mistaken for the
 			// pre-existing registry entry at the requested name.
 			type ComsRegistration = { pid?: number; name?: string; session_id?: string; endpoint?: string; model?: string; started_at?: string };
-			const registryDir = join(config.coms_dir, "projects", config.coms_project, "agents");
+			const registryDir = join(parsedConfig.coms_dir, "projects", parsedConfig.coms_project, "agents");
 			let ownRegistrations: ComsRegistration[] = [];
 			try {
 				ownRegistrations = readdirSync(registryDir).filter(file => file.endsWith(".json")).flatMap(file => {
@@ -1283,11 +1307,11 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 				});
 			} catch { /* Coms may not have created its registry directory */ }
 			ownRegistrations.sort((a, b) => (Date.parse(b.started_at ?? "") || 0) - (Date.parse(a.started_at ?? "") || 0));
-			const ownRegistration = ownRegistrations.find(entry => entry.name === config.instance_id) ?? ownRegistrations[0];
-			const expectedRegistryPath = join(registryDir, `${config.instance_id}.json`);
+			const ownRegistration = ownRegistrations.find(entry => entry.name === parsedConfig.instance_id) ?? ownRegistrations[0];
+			const expectedRegistryPath = join(registryDir, `${parsedConfig.instance_id}.json`);
 			if (!ownRegistration && !existsSync(expectedRegistryPath)) throw new Error("Coms did not register the expected child identity");
 			const registry = ownRegistration ?? readRegularJsonNoSymlink<ComsRegistration>(expectedRegistryPath, "Coms registry entry");
-			if (ownRegistration && typeof registry.name === "string" && registry.name !== config.instance_id) {
+			if (ownRegistration && typeof registry.name === "string" && registry.name !== parsedConfig.instance_id) {
 				throw new Error(`coms name collision: wanted ${config.instance_id}, got ${registry.name}`);
 			}
 			if (registry.pid !== process.pid || registry.name !== config.instance_id || !registry.session_id || !registry.endpoint) throw new Error("Coms registry identity mismatch");
@@ -1342,13 +1366,14 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 				pi.registerCommand(BOOTSTRAP_LAUNCH_COMMAND, {
 					description: "Acknowledge bootstrap startup after discovering resources",
 					handler: async (message, launchCtx) => {
-						if (!config || message !== config.startup_message || detached || initialized || failureRecorded) return;
+						const currentConfig = currentWorkerConfig();
+						if (!currentConfig || message !== currentConfig.startup_message || detached || initialized || failureRecorded) return;
 						try {
 							const skills = launchCtx.getSystemPromptOptions().skills ?? [];
 							ready.kept_skills = skills.filter(skill => allowed.has(skill.name)).map(skill => skill.name);
 							const kept = new Set(ready.kept_skills);
 							ready.unmatched_skills = [...allowed].filter(name => !kept.has(name));
-							await finishStartup(ready, launchCtx);
+							await finishStartup(ready, launchCtx, currentConfig);
 						} catch (error) { failStartup(error, launchCtx); }
 					},
 				});
@@ -1363,7 +1388,8 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 				ready.kept_skills = prior.kept_skills;
 				ready.unmatched_skills = prior.unmatched_skills;
 			}
-			await finishStartup(ready, ctx);
+			await finishStartup(ready, ctx, config);
+			}
 		} catch (error) { failStartup(error, ctx); }
 	});
 
@@ -1700,7 +1726,9 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 		}
 		// A notification that is refused or replayed must not take away the tools of work that was already accepted.
 		const handoffWake = event.messageType === "custom" && isHandoffInbound(event.message);
-		startingHandoffId = handoffWake ? event.message.details?.msg_id : undefined;
+		const customMessage = event.messageType === "custom" ? event.message : undefined;
+		const messageDetails = customMessage?.details;
+		startingHandoffId = handoffWake && isRecord(messageDetails) && typeof messageDetails.msg_id === "string" ? messageDetails.msg_id : undefined;
 		if (ownLoop(config) && completed && handoffWake && !delivered) {
 			// Let an in-flight completion finish writing the previous attempt before advancing.
 			if (completionSettled) await completionSettled;
@@ -1726,8 +1754,8 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 				const blockedAttempt = finalization?.attempt_id === incoming.attempt_id &&
 					existsSync(dispositionPath(incoming.session_dir, activeKey(incoming)));
 				if (finalization && !blockedAttempt) {
-					const inbound = event.messageType === "custom" ? event.message : undefined;
-					if (isHandoffInbound(inbound) && typeof inbound?.content === "string" && inbound.content.includes("bootstrap-handoff:")) {
+					const inbound = event.messageType === "custom" ? normalizeInboundMessage(event.message) : undefined;
+					if (inbound && isHandoffInbound(inbound) && typeof inbound.content === "string" && inbound.content.includes("bootstrap-handoff:")) {
 						try { recordHandoffRejection(incoming, { at: new Date().toISOString(), kind: "conflict", severity: "notification", reason: "node finalized" }); } catch { /* project storage unavailable */ }
 					}
 					admitted = wasAdmitted; ctx.abort(); return;
@@ -1736,8 +1764,8 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 				if (!revisionReserved(config.session_dir, config.task_id, loop, currentAttempt + 1)) { ctx.abort(); return; }
 				const dead = blockedAttempt ? [] : deadLoopMembers(config.session_dir, loop, config.roster ?? [], config.instance_id);
 				if (dead.length) {
-					const inbound = event.messageType === "custom" ? event.message : undefined;
-					if (isHandoffInbound(inbound) && typeof inbound?.content === "string" && inbound.content.includes("bootstrap-handoff:")) {
+					const inbound = event.messageType === "custom" ? normalizeInboundMessage(event.message) : undefined;
+					if (inbound && isHandoffInbound(inbound) && typeof inbound.content === "string" && inbound.content.includes("bootstrap-handoff:")) {
 						try { recordHandoffRejection(incoming, { at: new Date().toISOString(), kind: "conflict", severity: "notification", reason: `Feedback edge is dead: parked agent ${dead.map(d => d.node_id).join(", ")} exited` }); } catch { /* project storage unavailable */ }
 					}
 					admitted = wasAdmitted; ctx.abort(); return;
@@ -1767,14 +1795,15 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 			}
 		}
 		if (checkAndApplyFailFast(ctx, incoming)) return;
-		const inboundMsg = event.messageType === "custom" ? event.message : undefined;
-		if (inboundMsg?.customType === "bootstrap-ownership-admit") {
-			const details = inboundMsg.details as { token?: string; instance_id?: string } | undefined;
+		const customInbound = event.messageType === "custom" ? event.message : undefined;
+		const inboundMsg = normalizeInboundMessage(customInbound);
+		if (customInbound?.customType === "bootstrap-ownership-admit") {
+			const details = isRecord(customInbound.details) ? customInbound.details as { token?: string; instance_id?: string } : undefined;
 			if (details?.token !== config.token || details.instance_id !== config.instance_id) {
 				admitted = wasAdmitted; ctx.abort(); return;
 			}
 		}
-		if (isHandoffInbound(inboundMsg) && collaborationModeOf(config) === "independent" && !revising && (!config.predecessor || completed)) {
+		if (isHandoffInbound(customInbound) && collaborationModeOf(config) === "independent" && !revising && (!config.predecessor || completed)) {
 			// Independent mode rejects unsolicited peer task activation while keeping user controls and internal handoffs.
 			admitted = wasAdmitted; ctx.abort(); return;
 		}
@@ -1859,13 +1888,14 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 		let acceptedJoinHandoffs: string[] | undefined;
 		if (isJoinAttempt && !completed) {
 			try {
-				const inbound = event.messageType === "custom" ? event.message : undefined;
-				if (!isHandoffInbound(inbound) || typeof inbound?.content !== "string" || !inbound.content.includes("bootstrap-handoff:")) { admitted = wasAdmitted; ctx.abort(); return; }
+				const inbound = event.messageType === "custom" ? normalizeInboundMessage(event.message) : undefined;
+				if (!inbound || !isHandoffInbound(inbound) || typeof inbound.content !== "string" || !inbound.content.includes("bootstrap-handoff:")) { admitted = wasAdmitted; ctx.abort(); return; }
+				const content = inbound.content;
 				const paneWake = inbound.customType === "bootstrap-pane-wake";
 				const details = inbound.details as { sender_session?: string } | undefined;
 				const prefix = `bootstrap-handoff:${config.token}:`;
-				const idx = inbound.content.indexOf(prefix);
-				const sourceInstanceId = idx >= 0 ? inbound.content.slice(idx + prefix.length).split(/\s/)[0] : "";
+				const idx = content.indexOf(prefix);
+				const sourceInstanceId = idx >= 0 ? content.slice(idx + prefix.length).split(/\s/)[0] : "";
 				if (!inboundEdges.includes(sourceInstanceId)) {
 					// Use the configured predecessor's diagnostics file. The source named in the message is untrusted.
 					try {
@@ -1890,7 +1920,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 					expectedSession,
 					senderSession: details?.sender_session,
 					ignoreSender: paneWake,
-					content: inbound.content,
+					content,
 					loadPredecessor: (srcId) => {
 						const srcLoop = reviewLoopFor(config!.review_plan, srcId);
 						let srcAttempt: number | undefined;
@@ -1965,7 +1995,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 					admitted = wasAdmitted;
 					deferTransientDb(
 						config,
-						event.messageType === "custom" ? event.message : undefined,
+						event.messageType === "custom" ? normalizeInboundMessage(event.message) : undefined,
 						ctx,
 						`Join admission timed out on transient database error: ${errorMessage(error)}`,
 						config.node_id,
@@ -1983,9 +2013,10 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 			}
 		} else if (incoming.predecessor && (!completed || revising)) {
 			try {
-				const inbound = event.messageType === "custom" ? event.message : undefined;
+				const inbound = event.messageType === "custom" ? normalizeInboundMessage(event.message) : undefined;
 				// A message that is not a handoff notification at all is not this node's business; it cannot disturb accepted work.
-				if (!isHandoffInbound(inbound) || typeof inbound?.content !== "string" || !inbound.content.includes("bootstrap-handoff:")) { admitted = wasAdmitted; ctx.abort(); return; }
+				if (!inbound || !isHandoffInbound(inbound) || typeof inbound.content !== "string" || !inbound.content.includes("bootstrap-handoff:")) { admitted = wasAdmitted; ctx.abort(); return; }
+				const content = inbound.content;
 				const paneWake = inbound.customType === "bootstrap-pane-wake";
 				let expectedSession: string | undefined;
 				if (paneWake) {
@@ -2013,7 +2044,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 				// Coms only wakes this worker. The durable records decide whether the work may execute (handoff.ts): who sent it, whether it was
 				// already accepted, and that the offer matches this run, attempts and the saved input.
 				const decision = evaluateHandoff({
-					config: incoming, expectedSession: expectedSession ?? "", senderSession: details?.sender_session, ignoreSender: paneWake, content: inbound.content,
+					config: incoming, expectedSession: expectedSession ?? "", senderSession: details?.sender_session, ignoreSender: paneWake, content,
 					loadPredecessor: () => parseCompletion(readJson<unknown>(predecessorPath!), predecessorExpectation(incoming)),
 				});
 				if (decision.outcome === "duplicate") {
@@ -2107,7 +2138,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 					admitted = wasAdmitted;
 					deferTransientDb(
 						incoming,
-						event.messageType === "custom" ? event.message : undefined,
+						event.messageType === "custom" ? normalizeInboundMessage(event.message) : undefined,
 						ctx,
 						`Chain admission timed out on transient database error: ${errorMessage(error)}`,
 						predecessorNode(incoming),
@@ -2416,12 +2447,13 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 				metrics?: BootstrapResult["metrics"];
 				warnings?: BootstrapResult["warnings"];
 				next_steps?: BootstrapResult["next_steps"];
-				direction_conflict?: string;
+				direction_conflict?: unknown;
 			},
 			signal: AbortSignal | undefined,
 			_update: unknown,
-			ctx: ExtensionContext & { executeTool: Function; tools?: ReadonlyArray<string | { name?: string }> },
-		) {
+			ctx: ExtensionToolContext,
+		): Promise<AgentToolResult<unknown>> {
+			const config = currentWorkerConfig();
 			if (config?.review_plan && !admitted) throw new Error("Bootstrap worker is parked or has no admitted work");
 			if (!config || !released) { completionRequested = completed; throw new Error("Bootstrap worker is not ready"); }
 			if (delivered) return { content: [{ type: "text", text: "Result already persisted and delivered." }], details: { status: "saved" }, terminate: true };
@@ -2462,7 +2494,9 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 						return { isError: true, content: [{ type: "text", text: "Cannot complete: fail-closed cancellation error recorded." }], details: { status: "error" } };
 					}
 				}
-				const { direction_conflict, ...rawSubmitted } = params;
+				const { direction_conflict: rawDirectionConflict, ...rawSubmitted } = params;
+				if (!existing && rawDirectionConflict !== undefined && typeof rawDirectionConflict !== "string") throw new Error("direction_conflict must be text");
+				const direction_conflict = !existing && typeof rawDirectionConflict === "string" ? rawDirectionConflict : undefined;
 				const submitted = {
 					...rawSubmitted,
 					detail: rawSubmitted.detail === undefined ? "" : rawSubmitted.detail,
@@ -2914,7 +2948,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 				const successor = config.successor;
 				let handoffOffer: HandoffOffer | undefined;
 				if (successor) {
-					const chainScope = config.topology === "graph" || config.review_plan ? config.instance_id : undefined;
+					const chainScope = config.review_plan ? config.instance_id : undefined;
 					const chainResult = await deliverHandoffEdge(successor, 1, chainScope);
 					if (!chainResult.sent) throw new Error(chainResult.error);
 					handoffOffer = chainResult.offer;
@@ -3090,7 +3124,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 			offset: Type.Optional(Type.Integer({ minimum: 0, description: "UTF-8 byte offset (default 0)" })),
 			max_bytes: Type.Optional(Type.Integer({ minimum: 1, maximum: 65536, description: "Max bytes to return (default 32768, max 65536)" })),
 		}),
-		async execute(_id, params) {
+		async execute(_id, params): Promise<AgentToolResult<unknown>> {
 			if (!config || !released || !admitted) throw new Error("Bootstrap worker is not admitted");
 			try {
 				if (params.kind === "task_input" && isManagedWorker(config)) {
@@ -3129,7 +3163,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 			detail: Type.Optional(Type.String()),
 			name: Type.Optional(Type.String()),
 		}),
-		async execute(_id, params) {
+		async execute(_id, params): Promise<AgentToolResult<unknown>> {
 			if (!config || !released || !admitted) throw new Error("Bootstrap worker is not admitted");
 			try {
 				const identity = {

@@ -32,7 +32,8 @@ const reportStatus = (entry: ReportEntry) => {
 };
 const reportReason = (entry: ReportEntry) => "execution_reason" in entry ? entry.execution_reason : undefined;
 
-const isNotExecutedEntry = (entry: ReportEntry) => entry.status === "blocked" || entry.status === "skipped" || entry.status === "cancelled";
+const isNotExecutedEntry = (entry: ReportEntry): entry is Extract<ReportEntry, { status: "blocked" | "skipped" | "cancelled" }> =>
+	entry.status === "blocked" || entry.status === "skipped" || entry.status === "cancelled";
 
 function tally(entries: ReportEntry[]) {
 	const counts = aggregateRun(entries.map(entryState));
@@ -264,7 +265,7 @@ export function buildMarkdownReport(results: ReportEntry[], nodeCounts?: NodeAtt
 	const { counts, notExecuted, cancelledAfterCompleted, outcome, attention } = tally(results);
 	let warnings = 0;
 	for (const result of results) {
-		if (result.status === "blocked" || result.status === "skipped" || result.status === "cancelled") {
+		if (isNotExecutedEntry(result)) {
 			lines.push(`### ${result.status === "cancelled" ? "🛑" : result.status === "skipped" ? "⏭️" : "⛔"} ${resultLabel(result)}`, `Status: ${result.status} (not executed)`, `Summary: ${result.summary}`);
 			if (result.risk_lane) lines.push(`Risk lane: ${formatRiskLaneSummary(result.risk_lane)}`);
 			if (result.command_evidence) {

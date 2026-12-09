@@ -362,7 +362,7 @@ function evaluateForwardLaneGate(
 ): Extract<AdmissionDecision, { admit: false }> | undefined {
 	if (!config.lanes || sourceLoop === ownLoop(config) || sourceInstanceId !== sourceLoop.reviewer) return undefined;
 	const execution = executionOf(record);
-	if (execution?.state !== "succeeded" || reviewVerdict(sourceLoop, record.completion?.result) !== "approve") return undefined;
+	if (execution?.state !== "succeeded" || reviewVerdict(sourceLoop, record.completion!.result) !== "approve") return undefined;
 	const attempt = sourceAttempt
 		?? (record.completion?.identity?.attempt_id ? attemptNumber(record.completion.identity.attempt_id) : undefined)
 		?? (sourceInstanceId === config.predecessor ? config.predecessor_attempt : undefined)

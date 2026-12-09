@@ -1,5 +1,5 @@
 /** Host-backed bootstrap (Herdr or hc): preflight → durable plan → readiness barrier → release → recoverable cleanup. */
-import type { ExtensionAPI, ExtensionCommandContext } from "@mariozechner/pi-coding-agent";
+import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@mariozechner/pi-coding-agent";
 import { Type } from "@sinclair/typebox";
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
@@ -36,16 +36,29 @@ import {
 	type BindingView,
 	type ConstraintConfirmationBinding,
 	type ConstraintConfirmationTarget,
+	type ConstraintConflictDecision,
 	type ConstraintConflictTarget,
-	type ConstraintProposalView,
 	type Inspection,
 	type ManagerAuthority,
 	type SessionBinding,
 	heldReleasedAttempt,
 } from "./factory/operations.ts";
+import type { ConstraintProposalView } from "./bootstrap/constraint-proposals.ts";
 
 function response(text: string, details: Record<string, unknown>, isError = false) {
 	return { content: [{ type: "text" as const, text }], details, ...(isError ? { isError: true } : {}) };
+}
+
+type LegacyCommandToolExecutor = (name: string, args: Record<string, unknown>, options?: { signal?: AbortSignal }) => Promise<unknown>;
+type LegacyCommandToolResult = { isError?: boolean; content: Array<{ type: string; text?: string }> };
+function commandWakeViaComs(ctx: ExtensionContext): ReturnType<typeof wakeViaComs> {
+	const candidate = (ctx as ExtensionContext & { executeTool?: unknown }).executeTool;
+	const executeTool = typeof candidate === "function" ? candidate as LegacyCommandToolExecutor : undefined;
+	return wakeViaComs(async (name, args, options) => {
+		if (!executeTool) throw new TypeError("ctx.executeTool is not a function");
+		const raw = await executeTool.call(ctx, name, args, options);
+		return raw as LegacyCommandToolResult;
+	});
 }
 
 function publicManifest(manifest: BootstrapManifest): Record<string, unknown> {
@@ -312,7 +325,7 @@ export default function (pi: ExtensionAPI) {
 		action: "add" | "retire";
 		factoryId?: string;
 		factoryName?: string;
-		proposalId: string;
+		proposalId?: string;
 		text: string;
 		constraintId?: string;
 		provenance: { run_id?: string; attempt_id?: string; evidence_ref?: string; note?: string };
@@ -1101,7 +1114,7 @@ export default function (pi: ExtensionAPI) {
 					const { factoryId, capturedBinding, authority } = beginManagerCommand(ctx, rest, { usage: "/factory redeliver <factory> <successor-node> [source-node]", args: [2, 3], subject: "redelivery", needsUi: false });
 					const report = await factory({
 						action: "redeliver_handoff", factory_id: factoryId, authority, agent: rest[1], ...(rest[2] ? { source: rest[2] } : {}),
-						wake: wakeViaComs((name, args, options) => ctx.executeTool(name, args, options) as any),
+						wake: commandWakeViaComs(ctx),
 						assertAuthority: () => assertLiveAuthority(ctx, authority, capturedBinding),
 					});
 					ctx.ui.notify(JSON.stringify(report, null, 2), "info");
@@ -1198,7 +1211,7 @@ export default function (pi: ExtensionAPI) {
 									action: target.action,
 									factoryId: target.factory_id,
 									factoryName: target.factory_name,
-									proposalId: target.proposal_id,
+									proposalId: target.proposal_id ?? proposalId,
 									text: target.text,
 									constraintId: target.constraint_id ?? target.assigned_constraint_id,
 									provenance: target.provenance,
@@ -1288,7 +1301,7 @@ export default function (pi: ExtensionAPI) {
 						proposal_id: proposalId,
 						authority,
 						assertAuthority: () => assertLiveAuthority(ctx, authority, capturedBinding),
-						confirm: async (target: Readonly<ConstraintConflictTarget>) => {
+						confirm: async (target: Readonly<ConstraintConflictTarget>): Promise<ConstraintConflictDecision> => {
 							assertLiveAuthority(ctx, authority, capturedBinding);
 							const currentLines = target.current_constraints.length > 0
 								? target.current_constraints.map(c => `  - ${c.id} [${c.status}]: ${c.text}`).join("\n")
@@ -1667,7 +1680,7 @@ export default function (pi: ExtensionAPI) {
 		}),
 		async execute(_id, params, signal, _update, ctx) {
 			try {
-				const report = await service.recover(params.task_id, { action: params.action, agent: params.agent, ...(params.source !== undefined ? { source: params.source } : {}) }, { cwd: ctx.cwd, signal, wake: wakeViaComs((name, args, options) => ctx.executeTool(name, args, options) as any) });
+				const report = await service.recover(params.task_id, { action: params.action, agent: params.agent, ...(params.source !== undefined ? { source: params.source } : {}) }, { cwd: ctx.cwd, signal, wake: commandWakeViaComs(ctx) });
 				const failed = report.refused !== undefined || report.assessments.some(item => item.verdict === "needs_attention") || report.delivery?.transport === "failed" || report.delivery?.transport === "skipped";
 				const recoverStatus = report.delivery?.transport === "acknowledged" ? "re-sent"
 					: report.delivery?.transport === "pane_fallback" ? "pane_fallback"

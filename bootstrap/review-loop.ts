@@ -224,7 +224,7 @@ export function claimRevisionTransition(dir: string, run: string, loop: ReviewLo
 export function deadLoopMembers(
 	dir: string,
 	loop: ReviewLoop,
-	roster: ReadonlyArray<Pick<AgentLaunch, "instance_id" | "node_id" | "status">>,
+	roster: ReadonlyArray<Pick<AgentLaunch, "instance_id" | "node_id"> & Partial<Pick<AgentLaunch, "status">>>,
 	excludeInstance?: string,
 ): Array<{ instance_id: string; node_id: string }> {
 	const dead: Array<{ instance_id: string; node_id: string }> = [];

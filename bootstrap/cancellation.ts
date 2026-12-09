@@ -63,6 +63,7 @@ export type LivenessState = "healthy" | "stalled" | "heartbeat_stale" | "exited"
 
 export interface ProgressSnapshot {
 	attempt_id?: string;
+	instance_id?: string;
 	token: string;
 	updated_at: number;
 	state: string;

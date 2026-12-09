@@ -285,26 +285,27 @@ export function validateProposalRow(row: StoredConstraintProposal): StoredConstr
 	}
 
 	if (row.source === "agent") {
+		const note = row.note;
 		try {
 			assertSafeConstraintText(row.run_id, "run_id", 200, false);
 			assertSafeConstraintText(row.attempt_id, "attempt_id", 200, false);
 			assertSafeConstraintText(row.evidence_ref, "evidence_ref", 512, false);
-			if (row.note !== null) assertSafeConstraintText(row.note, "note", 512, false);
+			if (note !== null) assertSafeConstraintText(note, "note", 512, false);
 		} catch (error) {
 			fail(`invalid agent provenance: ${error instanceof Error ? error.message : String(error)}`);
 		}
-		if (typeof row.eligibility_json !== "string" || !row.eligibility_json.trim()) {
-			fail("agent proposal missing eligibility_json");
-		}
+		const eligibilityJson = typeof row.eligibility_json === "string" ? row.eligibility_json : fail("agent proposal missing eligibility_json");
+		if (!eligibilityJson.trim()) fail("agent proposal missing eligibility_json");
 		let elig: unknown;
-		try { elig = JSON.parse(row.eligibility_json); } catch { fail("invalid eligibility_json JSON"); }
+		try { elig = JSON.parse(eligibilityJson); } catch { fail("invalid eligibility_json JSON"); }
+		if (!elig || typeof elig !== "object" || Array.isArray(elig)) fail("invalid eligibility_json contents");
+		const eligibility = elig as ProposalEligibilityRecord;
 		if (
-			!elig || typeof elig !== "object" || Array.isArray(elig)
-			|| ((elig as ProposalEligibilityRecord).kind !== "revision" && (elig as ProposalEligibilityRecord).kind !== "intervention")
-			|| typeof (elig as ProposalEligibilityRecord).factory_attempt_id !== "string" || !(elig as ProposalEligibilityRecord).factory_attempt_id
-			|| (elig as ProposalEligibilityRecord).attempt_id !== row.attempt_id
-			|| (elig as ProposalEligibilityRecord).evidence_ref !== row.evidence_ref
-			|| typeof (elig as ProposalEligibilityRecord).verified_at !== "string" || !Number.isFinite(Date.parse((elig as ProposalEligibilityRecord).verified_at))
+			(eligibility.kind !== "revision" && eligibility.kind !== "intervention")
+			|| typeof eligibility.factory_attempt_id !== "string" || !eligibility.factory_attempt_id
+			|| eligibility.attempt_id !== row.attempt_id
+			|| eligibility.evidence_ref !== row.evidence_ref
+			|| typeof eligibility.verified_at !== "string" || !Number.isFinite(Date.parse(eligibility.verified_at))
 		) {
 			fail("invalid eligibility_json contents");
 		}
@@ -372,19 +373,21 @@ export function validateProposalRow(row: StoredConstraintProposal): StoredConstr
 			catch (error) { fail(`invalid rejection_reason: ${error instanceof Error ? error.message : String(error)}`); }
 		}
 	} else if (row.outcome === "confirmed") {
+		const decidedAt = row.decided_at;
+		const committedEntryJson = typeof row.committed_entry_json === "string" ? row.committed_entry_json : fail("confirmed proposal has missing or invalid commit fields");
 		if (
 			row.duplicate_of !== null || row.rejection_reason !== null
-			|| typeof row.decided_at !== "string" || !Number.isFinite(Date.parse(row.decided_at))
+			|| typeof decidedAt !== "string" || !Number.isFinite(Date.parse(decidedAt))
 			|| !row.file_sync_state || !FILE_SYNC_STATES.has(row.file_sync_state)
 			|| !isDigestOrMissing(row.expected_before_digest)
 			|| !SHA256_HEX.test(row.expected_after_digest ?? "")
-			|| typeof row.committed_entry_json !== "string"
+
 		) {
 			fail("confirmed proposal has missing or invalid commit fields");
 		}
 		if (row.decided_by !== null) validateActorJson(row.decided_by, fail);
 		let entry: unknown;
-		try { entry = JSON.parse(row.committed_entry_json); } catch { fail("invalid committed_entry_json"); }
+		try { entry = JSON.parse(committedEntryJson); } catch { fail("invalid committed_entry_json"); }
 		if (!entry || typeof entry !== "object" || Array.isArray(entry)) fail("invalid committed entry object");
 		const parsedEntry = entry as LearnedConstraintEntry;
 		if (
