@@ -1541,13 +1541,24 @@ test("every mutating factory operation is refused with a single-sentence 'this f
 	const beforeMain = readFileSync(f.dbPath);
 	const beforeCoord = existsSync(f.coordinationPath) ? readFileSync(f.coordinationPath) : undefined;
 
-	// Exhaustive classification of every action dispatched in factory/operations.ts.
+	// Exhaustive classification of every action dispatched in factory/operations.ts and its workflow modules.
 	// If a new mutating action is added there, this test fails until it is classified and proven guarded.
-	const opsSource = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "..", "factory", "operations.ts"), "utf8");
+	const factoryDir = join(dirname(fileURLToPath(import.meta.url)), "..", "factory");
 	const discoveredActions = new Set<string>();
-	for (const match of opsSource.matchAll(/request\.action\s*===\s*"([a-z_]+)"/g)) {
+	for (const entry of readdirSync(factoryDir)) {
+		if (!entry.endsWith(".ts")) continue;
+		const src = readFileSync(join(factoryDir, entry), "utf8");
+		for (const match of src.matchAll(/request\.action\s*===\s*"([a-z_]+)"/g)) {
+			discoveredActions.add(match[1]!);
+		}
+	}
+	const opsSource = readFileSync(join(factoryDir, "operations.ts"), "utf8");
+	const kindsMatch = /const FACTORY_ACTION_KINDS[^=]*=\s*\{([\s\S]*?)\};/.exec(opsSource);
+	assert.ok(kindsMatch, "Could not parse FACTORY_ACTION_KINDS from factory/operations.ts");
+	for (const match of kindsMatch[1]!.matchAll(/^\s*([a-z_]+)\s*:/gm)) {
 		discoveredActions.add(match[1]!);
 	}
+	assert.ok(discoveredActions.size >= 25, "Expected exhaustive factory action discovery across factory/*.ts");
 
 	let confirmCalls = 0;
 	const neverConfirm = async () => {

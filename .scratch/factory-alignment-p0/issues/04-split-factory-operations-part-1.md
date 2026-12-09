@@ -4,12 +4,12 @@
 
 **Blocked by:** None (can start immediately).
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] The existing facade and exports keep working unchanged; existing imports and sync/async contracts are preserved.
-- [ ] One internal storage module owns connection policy, attachment, migrations and row integrity, reusing the existing record codecs (no second authority).
-- [ ] Passive opens stay separate from writer recovery and launch preflight: passive inspection does not recover a hot journal or upgrade a database, and receipt lookup does not require the coordination database.
-- [ ] Version publication/restore owns its complete transaction and keeps the manager authority, deletion guards and shared release-evidence validation as single sources of truth.
-- [ ] No schema change, no hook framework, no dispatcher tool change, lock order unchanged.
-- [ ] The existing crash-window, hot-journal and passive-read regressions pass unmodified in behavior; source-layout checks are adapted to preserve their coverage rather than pin bodies to the facade.
-- [ ] Behavior described in `bootstrap/README.md`, `bootstrap/HOST.md`, `docs/factory-guide.md` and `GRAPH-SPEC.md` is updated where this ticket changes it, and stale claims are removed.
+- [x] The existing facade and exports keep working unchanged; existing imports and sync/async contracts are preserved.
+- [x] One internal storage module owns connection policy, attachment, migrations and row integrity, reusing the existing record codecs (no second authority).
+- [x] Passive opens stay separate from writer recovery and launch preflight: passive inspection does not recover a hot journal or upgrade a database, and receipt lookup does not require the coordination database.
+- [x] Version publication/restore owns its complete transaction and keeps the manager authority, deletion guards and shared release-evidence validation as single sources of truth.
+- [x] No schema change, no hook framework, no dispatcher tool change, lock order unchanged.
+- [x] The existing crash-window, hot-journal and passive-read regressions pass unmodified in behavior; source-layout checks are adapted to preserve their coverage rather than pin bodies to the facade.
+- [x] Behavior described in `bootstrap/README.md`, `bootstrap/HOST.md`, `docs/factory-guide.md` and `GRAPH-SPEC.md` is updated where this ticket changes it, and stale claims are removed.

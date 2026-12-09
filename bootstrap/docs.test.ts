@@ -419,6 +419,7 @@ function parseViewerSourceContract(rootDir = repoRoot) {
 	const viewerSafeSrc = readFileSync(join(rootDir, "factory", "viewer", "assets", "safe.js"), "utf8");
 	const viewerAppSrc = readFileSync(join(rootDir, "factory", "viewer", "assets", "app.js"), "utf8");
 	const operationsSrc = readFileSync(join(rootDir, "factory", "operations.ts"), "utf8");
+	const storageSrc = readFileSync(join(rootDir, "factory", "storage.ts"), "utf8");
 	const lifecycleSrc = readFileSync(join(rootDir, "bootstrap", "lifecycle.ts"), "utf8");
 	const viewerCommandSrc = readFileSync(join(rootDir, "factory", "viewer-command.ts"), "utf8");
 
@@ -471,8 +472,9 @@ function parseViewerSourceContract(rootDir = repoRoot) {
 	assert.ok(cliExitCodeMatch, "Could not parse error exit code from factory/viewer/cli.ts");
 	const cliErrorExitCode = Number(cliExitCodeMatch[1]);
 
-	const defaultStoreFnMatch = /export function defaultFactoryStorePath[\s\S]*?\n\}/.exec(operationsSrc);
-	assert.ok(defaultStoreFnMatch, "Could not parse defaultFactoryStorePath from factory/operations.ts");
+	const defaultStoreFnMatch = /export function defaultFactoryStorePath[\s\S]*?\n\}/.exec(storageSrc)
+		?? /export function defaultFactoryStorePath[\s\S]*?\n\}/.exec(operationsSrc);
+	assert.ok(defaultStoreFnMatch, "Could not parse defaultFactoryStorePath from factory/storage.ts or factory/operations.ts");
 	const bootstrapServiceSectionMatch = /constructor\(options: ServiceOptions\)[\s\S]*?defaultCoordinationPath\(\): string \{[\s\S]*?\n\t\}/.exec(lifecycleSrc);
 	assert.ok(bootstrapServiceSectionMatch, "Could not parse BootstrapService env reads from bootstrap/lifecycle.ts");
 
