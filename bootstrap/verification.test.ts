@@ -771,11 +771,13 @@ test("non-regular file kinds (socket, FIFO) record kind 'other' in v3 without op
 
 test("directory mtime/ctime change ignores unrelated or excluded entries and marks relevant creates incomplete", t => {
 	const { root } = makeSession(t);
+	const pastSec = Math.floor((Date.now() - 10_000) / 1000);
 
 	// 1. Scoped check ["src/**"] with unrelated top-level file created mid-capture stays complete
 	const p1 = join(root, "p-unrelated");
 	mkdirSync(join(p1, "src"), { recursive: true });
 	writeFileSync(join(p1, "src", "a.ts"), "export const a = 1;\n");
+	utimesSync(p1, pastSec, pastSec);
 	let createdUnrelated = false;
 	const sUnrelated = captureSnapshot(p1, ["src/**"], {
 		onBeforeRead(rel) {
@@ -792,6 +794,7 @@ test("directory mtime/ctime change ignores unrelated or excluded entries and mar
 	const p2 = join(root, "p-nm");
 	mkdirSync(join(p2, "src"), { recursive: true });
 	writeFileSync(join(p2, "src", "a.ts"), "export const a = 1;\n");
+	utimesSync(p2, pastSec, pastSec);
 	let createdNm = false;
 	const sNm = captureSnapshot(p2, ["src/**"], {
 		onBeforeRead(rel) {
@@ -806,6 +809,7 @@ test("directory mtime/ctime change ignores unrelated or excluded entries and mar
 	const p3 = join(root, "p-nm-full");
 	mkdirSync(join(p3, "src"), { recursive: true });
 	writeFileSync(join(p3, "src", "a.ts"), "export const a = 1;\n");
+	utimesSync(p3, pastSec, pastSec);
 	let createdNmFull = false;
 	const sNmFull = captureSnapshot(p3, undefined, {
 		onBeforeRead(rel) {
@@ -822,6 +826,7 @@ test("directory mtime/ctime change ignores unrelated or excluded entries and mar
 	mkdirSync(join(p4, "src"), { recursive: true });
 	writeFileSync(join(p4, "src", "a.ts"), "export const a = 1;\n");
 	writeFileSync(join(p4, "src", "b.ts"), "export const b = 2;\n");
+	utimesSync(join(p4, "src"), pastSec, pastSec);
 	let createdRel = false;
 	const sRel = captureSnapshot(p4, ["src/**"], {
 		onBeforeRead(rel) {
@@ -901,6 +906,8 @@ test("ancestor directory swapped mid-walk (outside or inside project) and direct
 	mkdirSync(join(proj2, "d"), { recursive: true });
 	writeFileSync(join(proj2, "d", "a.txt"), "a");
 	writeFileSync(join(proj2, "d", "b.txt"), "b");
+	const pastSec = Math.floor((Date.now() - 10_000) / 1000);
+	utimesSync(join(proj2, "d"), pastSec, pastSec);
 	let done2 = false;
 	const snapCreate = captureSnapshot(proj2, undefined, {
 		onBeforeRead(rel) {
