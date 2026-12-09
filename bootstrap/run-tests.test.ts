@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
-import { ALL_SUITES, classifyTestFile, runSuite, suiteFiles, SUITES } from "./run-tests.ts";
+import { ALL_SUITES, classifyTestFile, runSuite, runSuites, suiteFiles, SUITES } from "./run-tests.ts";
 import { TYPECHECK_PI_ROOT_ENV, TYPECHECK_TSC_ENV, productionTypecheckRoots, runTypecheck } from "./test-support/typecheck-suite.ts";
 import { gate, probeCommand } from "./test-harness.ts";
 
@@ -107,7 +107,7 @@ test("test files are split by name into deterministic, runtime and live suites",
 	assert.equal(classifyTestFile("runtime-isolation.test.ts"), "runtime");
 	assert.equal(classifyTestFile("live-herdr.test.ts"), "live");
 	assert.equal(classifyTestFile("session-store.ts"), undefined);
-	assert.deepEqual(ALL_SUITES, ["deterministic", "runtime"], "all deliberately excludes live and typecheck");
+	assert.deepEqual(ALL_SUITES, ["deterministic", "typecheck", "runtime"], "all includes typecheck but deliberately excludes live");
 	const real = new URL(".", import.meta.url).pathname;
 	const all = SUITES.flatMap(suite => suiteFiles(real, suite));
 	assert.equal(new Set(all).size, all.length, "no file belongs to two suites");
@@ -115,6 +115,37 @@ test("test files are split by name into deterministic, runtime and live suites",
 	assert.ok(suiteFiles(real, "runtime").includes("runtime-smoke.test.ts"));
 	assert.deepEqual(suiteFiles(real, "live"), ["live-hc.test.ts", "live-herdr.test.ts"]);
 	assert.deepEqual(suiteFiles(real, "typecheck"), [], "typecheck is a named gate, not a node:test file group");
+});
+
+test("all runs typecheck between deterministic and runtime and preserves missing-capability behavior", { timeout: 120_000 }, async t => {
+	if (!gate(t, spawnReady)) return;
+	const fx = typecheckFixture(t);
+	const dir = join(fx.projectRoot, "bootstrap");
+	writeFileSync(join(dir, "all-deterministic.test.ts"), passing);
+	writeFileSync(join(dir, "runtime-all-probe.test.ts"), passing);
+	const missingCompiler = { ...typecheckEnv(fx), [TYPECHECK_TSC_ENV]: join(fx.root, "missing-tsc") };
+	const missingPiRoot = join(fx.root, "missing-pi");
+	mkdirSync(missingPiRoot);
+	const missingDeclarations = { ...typecheckEnv(fx), [TYPECHECK_PI_ROOT_ENV]: missingPiRoot };
+
+	for (const [capability, env, reason] of [
+		["compiler", missingCompiler, /UNVERIFIED.*does not name an executable compiler/i],
+		["Pi declarations", missingDeclarations, /UNVERIFIED.*Pi coding-agent declarations not found/i],
+	] as const) {
+		for (const strict of [false, true]) {
+			const started: string[] = [];
+			const results = await runSuites(ALL_SUITES, { dir, env, strict, timeoutMs: 30_000, out: quiet }, suite => started.push(suite));
+			assert.deepEqual(started, ["deterministic", "typecheck", "runtime"], `${capability}, strict=${strict}`);
+			assert.equal(results[0].ran, true, "deterministic runs first");
+			assert.equal(results[1].ran, false, "missing typecheck prerequisite is reported, not attempted");
+			assert.match(results[1].summary, reason);
+			assert.equal(results[1].exitCode, strict ? 1 : 0, `typecheck ${capability}, strict=${strict}`);
+			assert.equal(results[2].ran, true, "runtime still runs after the typecheck result");
+			assert.deepEqual(results[2].files, ["runtime-all-probe.test.ts"]);
+			assert.equal(results[2].exitCode, 0, results[2].output);
+		}
+	}
+	assert.equal(existsSync(fx.log), false, "missing compiler or declarations must not invoke tsc");
 });
 
 test("a suite runs on isolated Pi state and passes through its exit status", { timeout: 60_000 }, async t => {

@@ -616,7 +616,7 @@ export default function (pi: ExtensionAPI) {
 			else if (item.can_redeliver) alerts.add(`Response recorded for ${item.request_id}, awaiting consumption. To resend only the wake-up: /factory wake ${factoryId} ${item.request_id}`);
 			else if (item.reconciliation === "uncertain") alerts.add(`Direction request ${item.request_id} needs inspection: ${item.recovery_reason}`);
 		}
-		for (const item of view.attention) {
+		for (const item of view.attention ?? []) {
 			if (item.kind === "constraint_proposal") {
 				alerts.add(`${item.proposal_id ? `Constraint proposal ${item.proposal_id}` : "Constraint proposals"}: ${item.reason}`);
 			} else if (item.kind !== "intervention") {

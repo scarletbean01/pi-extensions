@@ -15,6 +15,7 @@ import { selectAttemptsWithTokens } from "./settlement.ts";
 import {
 	assertFactoryMutable,
 	assertFactoryNotDeleted,
+	decodeStoredInputRow,
 	digest,
 	ensureCurrentSchema,
 	hasAcceptedInputs,
@@ -141,7 +142,7 @@ export function admitInput(db: DatabaseSync, factoryRow: StoredFactory, state: S
 	if (isFactoryStopped(db, factory_id)) throw new Error(`Factory "${name}" (${factory_id}) is stopped; explicitly resume it before admitting new work`);
 	verifyStoredFactory(factoryRow);
 	const currentVersion = loadFactoryVersionCatalog(db, schemaVersion(db), factoryRow, { strictHistory: false }).currentVersion;
-	const rows = db.prepare("SELECT * FROM factory_inputs WHERE factory_id = ? ORDER BY queue_position ASC").all(factory_id) as unknown as StoredInput[];
+	const rows = db.prepare("SELECT * FROM factory_inputs WHERE factory_id = ? ORDER BY queue_position ASC").all(factory_id).map(decodeStoredInputRow);
 	const verified = verifyQueueCompleteness(factoryRow, rows, state.last_input_position, currentVersion);
 	if (queueOccupancy(verified, selectAttemptsWithTokens(db, factory_id).attempts) >= MAX_QUEUED_INPUTS) {
 		throw new Error(`Factory "${name}" (${factory_id}) queue is full (${MAX_QUEUED_INPUTS}/${MAX_QUEUED_INPUTS} queued inputs); no inputs were evicted`);
@@ -192,9 +193,10 @@ export function submitInput(ctx: AdmissionContext, request: Submit): InputReceip
 		if (!authorityMatches(existingManager, authRecord)) {
 			throw new Error(`Management authority mismatch for factory "${factoryRow.name}" (${factoryRow.factory_id}); only the active managing session can submit`);
 		}
-		const existingStored = db.prepare(
+		const existingRaw = db.prepare(
 			"SELECT input_id, factory_id, reference, queue_position, bound_version, disposition, brief, brief_bytes, brief_digest, accepted_at, record_digest FROM factory_inputs WHERE factory_id = ? AND reference = ?",
-		).get(factoryId, reference) as StoredInput | undefined;
+		).get(factoryId, reference);
+		const existingStored = existingRaw === undefined ? undefined : decodeStoredInputRow(existingRaw);
 		if (existingStored) {
 			// An exact retry is a point lookup of the receipt already accepted: it needs only that intact row and the owner's authority, never the
 			// current version metadata that admitting new work must validate. Like the read-only receipt, it reports the current version only when it
@@ -243,8 +245,9 @@ export async function discardInput(ctx: AdmissionContext, request: DiscardInput)
 	if (!db) throw new Error(`Factory not found: ${factoryId}`);
 	try {
 		const readTarget = () => {
-			const row = db.prepare("SELECT input_id, factory_id, reference, queue_position, bound_version, disposition, brief, brief_bytes, brief_digest, accepted_at, record_digest FROM factory_inputs WHERE input_id = ? AND factory_id = ?").get(inputId, factoryId) as StoredInput | undefined;
-			if (!row) throw new Error("Discard input not found");
+			const raw = db.prepare("SELECT input_id, factory_id, reference, queue_position, bound_version, disposition, brief, brief_bytes, brief_digest, accepted_at, record_digest FROM factory_inputs WHERE input_id = ? AND factory_id = ?").get(inputId, factoryId);
+			if (!raw) throw new Error("Discard input not found");
+			const row = decodeStoredInputRow(raw);
 			const receipt = verifyInputRow(row);
 			if (receipt.disposition !== "queued") throw new Error(`Discard refused: input is ${receipt.disposition}; launch may have started`);
 			return receipt;
@@ -268,7 +271,7 @@ export async function discardInput(ctx: AdmissionContext, request: DiscardInput)
 			request.assertAuthority?.();
 			const current = readTarget();
 			if (current.input_id !== target.input_id || current.queue_position !== targetReceipt.queue_position || current.bound_version !== target.bound_version || current.disposition !== targetReceipt.disposition) throw new Error("Discard target changed during confirmation; inspect again");
-			const row = db.prepare("SELECT * FROM factory_inputs WHERE input_id = ? AND factory_id = ?").get(inputId, factoryId) as StoredInput;
+			const row = decodeStoredInputRow(db.prepare("SELECT * FROM factory_inputs WHERE input_id = ? AND factory_id = ?").get(inputId, factoryId));
 			const next = buildInputRow({ ...row, disposition: "discarded" });
 			db.prepare("UPDATE factory_inputs SET disposition=?, record_digest=? WHERE input_id=? AND disposition=?").run(next.disposition, next.record_digest, inputId, row.disposition);
 			return { ...current, disposition: "discarded" as const };

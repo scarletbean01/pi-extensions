@@ -313,7 +313,7 @@ Stage 2: DAG, joins, per-edge handoffs
 Stage 3: cancel, recover, report, README
 
 - Graph-aware cancellation, recovery inspection per edge and attempt, reports, README and release notes.
-- Acceptance: deterministic and runtime suites pass; the README no longer lists graphs and revisions as unavailable. The named production `typecheck` suite is a separate verification gate and is not included in `all` until the existing type baseline is clean; once clean, its strict check also gates release acceptance.
+- Acceptance: deterministic and runtime suites pass; the README no longer lists graphs and revisions as unavailable. The named production `typecheck` suite is included in `all` between deterministic and runtime once its baseline is clean; live tests remain excluded.
 
 ## 12. Decisions
 
