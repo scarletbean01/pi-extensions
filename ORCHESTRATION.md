@@ -10,6 +10,7 @@ The orchestrator implements and reviews nothing itself. It delegates, polls, mer
 | --- | --- | --- | --- |
 | Very very easy | trivial, mechanical | pi | Bootstrap graph in pi: `qwen4-worker` builder node -> `reviewer` node (review loop, `decision`). Never `senior-reviewer`. |
 | Easy | well-specified | pi `openai/gpt-6-luna --thinking xhigh` | Bootstrap graph in pi: luna xhigh builder node -> `reviewer` node (review loop). Do not implement solo. |
+| Medium (between easy and complex) | not trivial, but no deep state, recovery or concurrency subtlety | agy `gemini-4-hydrogen-medium` | Interactive agy in its own tab, no graph. |
 | Complex / subtle | state, recovery, concurrency, large refactors | agy `gemini-4-hydrogen-high` | Interactive agy in its own tab, no graph. |
 | Independent review | every ticket, any tier | Opus subagent | `Agent` with `subagent_type: reviewer`, `model: opus`, `effort: medium`. Read-only; probes only in the scratchpad; findings written to `review-*.md`. |
 
@@ -27,7 +28,7 @@ Up to two pi tasks may run in parallel (separate worktrees and tabs). Judge diff
 
 1. Write the task prompt to a scratchpad file (`prompt-NN.md`): worktree path and branch, ticket path, spec path, the builder rules below, the project's test/typecheck commands, expected finish summary.
 2. Launch:
-   - agy: `cd <wt> && agy --dangerously-skip-permissions --model gemini-4-hydrogen-high -i '<one-line pointer>'` (the user authorized `--dangerously-skip-permissions`).
+   - agy: `cd <wt> && agy --dangerously-skip-permissions --model <gemini-4-hydrogen-high|gemini-4-hydrogen-medium> -i '<one-line pointer>'` (model per tier; the user authorized `--dangerously-skip-permissions`).
    - pi: `cd <wt> && pi --model openai/gpt-6-luna --thinking xhigh`, then send the pointer. The prompt must tell pi to run the graph with `bootstrap_generate` (builder persona per tier -> `reviewer`; persona names that exist: `agy-builder`, `builder`, `claude-sonnet-implementor`, `documenter`, `planner`, `qwen4-worker`, `reviewer`, `scout`).
 3. Long prompts: never `send-text` the prompt itself. Send "Read <abs path> fully and carry out that task exactly." with `herdr pane send-text`, then `herdr pane send-keys <pane> Enter`, then verify it was submitted. If an agy overlay (for example Models & Quota) swallows it, press Escape and resend.
 4. Pre-authorised: pressing Enter on agy's trust-folder prompt under the work directories.
