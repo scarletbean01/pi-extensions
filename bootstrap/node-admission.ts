@@ -11,7 +11,7 @@ import { assessRiskLane, closedLaneBlockedDetails, verifyLoopRequiredChecks } fr
 import { decideAdmission, effectiveDependencyPolicy, executionFromResult, type AdmissionDecision, type CauseRef, type NodeExecution } from "./outcomes.ts";
 import { ownershipPath, parseOwnershipRecord, type OwnershipAdmissionRecord, type OwnershipWaitDetail } from "./ownership.ts";
 import { attemptKey, attemptNumber, blockedReviewForwardEdge, readFinalization, reviewLoopFor, reviewRoutes, reviewVerdict, type ReviewLoop } from "./review-loop.ts";
-import { formatLearnedConstraintLine } from "./constraints.ts";
+import { verifyLaunchTimeEvidenceAtAdmission } from "./launch-evidence.ts";
 import { parseTaskInput, sha256Text, taskInputPath, type TaskInputRecord } from "./contracts.ts";
 import {
 	assertNoSymlinkPath, dependencyPolicyOf, dispositionPath, errorMessage, expectedResultVersion, factoryRunPath, inboundEdgesOf,
@@ -191,36 +191,7 @@ export function verifyFactoryReleaseAuthority(
 
 /** Verify that `taskInput.brief.learned_constraints` and `brief.constraints` agree with `cfg`. */
 export function verifyTaskInputConstraints(cfg: WorkerConfig, taskInput: TaskInputRecord | undefined): void {
-	if (cfg.learned_constraints !== undefined) {
-		if (!taskInput) {
-			throw new Error("Missing immutable task input for learned constraints run");
-		}
-		const lc = taskInput.brief.learned_constraints;
-		if (!lc) {
-			throw new Error("Immutable task input is missing brief.learned_constraints");
-		}
-		if (
-			lc.digest !== cfg.learned_constraints.digest
-			|| lc.used_ids.length !== cfg.learned_constraints.used_ids.length
-			|| lc.used_ids.some((id, idx) => id !== cfg.learned_constraints!.used_ids[idx])
-		) {
-			throw new Error("Immutable task input brief.learned_constraints does not match worker config");
-		}
-		const cfgConstraints = cfg.constraints ?? [];
-		const expectedActive = cfg.learned_constraints.entries
-			.filter(entry => entry.status === "active")
-			.map(formatLearnedConstraintLine);
-		// Note: when cfgConstraints is shorter than expectedActive, negative indexing yields undefined !== line.
-		if (expectedActive.some((line, idx) => cfgConstraints[cfgConstraints.length - expectedActive.length + idx] !== line)) {
-			throw new Error("Worker config constraints do not match formatted active learned constraints");
-		}
-		const inputConstraints = taskInput.brief.constraints ?? [];
-		if (cfgConstraints.length !== inputConstraints.length || cfgConstraints.some((c, i) => c !== inputConstraints[i])) {
-			throw new Error("Immutable task input brief.constraints does not match worker config");
-		}
-	} else if (taskInput?.brief.learned_constraints !== undefined) {
-		throw new Error("Unexpected brief.learned_constraints in immutable task input");
-	}
+	verifyLaunchTimeEvidenceAtAdmission(cfg, taskInput);
 }
 
 export function requireManagedTaskInput(
