@@ -234,7 +234,7 @@ export function formatStructuredFindingsPreview(
 			usedBytes += itemCost;
 			shownCount++;
 		} else if (shownCount === 0) {
-			const remaining = Math.max(64, budget - usedBytes - 16);
+			const remaining = Math.max(0, budget - usedBytes - 4);
 			const slice = clipUtf8(item.block, remaining);
 			lines.push(`${slice.text}…`);
 			shownCount++;

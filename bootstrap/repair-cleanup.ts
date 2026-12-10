@@ -1240,7 +1240,7 @@ async function cancelEntries(
 				// Arbitrate downstream loop members before persisting cancel intent or signalling.
 				const selfIdx = loop.members.indexOf(entry.instance_id);
 				let reviewerWon = false;
-				let reviewerUnusable = false;
+				let unusableReviewer: AgentLaunch | undefined;
 				let reviewerVerdict: ReturnType<typeof reviewVerdict>;
 				for (const memberId of loop.members.slice(selfIdx + 1)) {
 					const member = manifest.pane_manifest.find(e => e.instance_id === memberId);
@@ -1256,7 +1256,7 @@ async function cancelEntries(
 								reviewerVerdict = reviewVerdict(loop, saved.result);
 							} catch (error) {
 								problems.set(member.instance_id, `${nodeLabel(member)}: ${errorMessage(error)}`);
-								reviewerUnusable = true;
+								unusableReviewer = member;
 							}
 						}
 						continue;
@@ -1264,8 +1264,8 @@ async function cancelEntries(
 					const memberArb = claimOutcome(manifest.session_dir, cancelIdentity(manifest, member, memberKey), "cancelled", nowIso, memberKey);
 					if (!memberArb.won && memberId === loop.reviewer) reviewerWon = true;
 				}
-				if (reviewerUnusable) {
-					already_completed.push(entry.node_id);
+				if (unusableReviewer) {
+					problems.set(entry.instance_id, `${nodeLabel(entry)}: cancellation skipped because downstream reviewer ${nodeLabel(unusableReviewer)} has an unusable saved result`);
 					continue;
 				}
 				if (reviewerWon) {

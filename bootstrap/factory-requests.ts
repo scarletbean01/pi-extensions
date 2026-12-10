@@ -451,6 +451,7 @@ export function verifyManagedBoundReviewPlan(
 		}
 		verifyBoundReviewPlan(definition, reviewPlan, roster);
 	} finally {
+		try { db.exec("ROLLBACK"); } catch { /* ignore if not in transaction */ }
 		db.close();
 	}
 }

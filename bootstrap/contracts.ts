@@ -9,7 +9,7 @@ import {
 } from "./session-store.ts";
 import { CONSTRAINT_ID_PATTERN, CONSTRAINTS_BRIEF_ITEM_MAX_BYTES, CONSTRAINTS_BRIEF_MAX_BYTES, type LearnedConstraintsSummary } from "./constraints.ts";
 import { requiredChecksOf } from "./evidence.ts";
-import { formatStructuredFindingsPreview, formatStructuredReviewContractInstructions, validateBoundReviewCompletion, type StructuredReviewFinding } from "./structured-review.ts";
+import { formatStructuredFindingsPreview, formatStructuredReviewContractInstructions, parseStructuredFindings, validateBoundReviewCompletion, type StructuredReviewFinding } from "./structured-review.ts";
 import { evaluateNodeVerification } from "./verification.ts";
 
 export interface OutputFieldSpec {
@@ -850,22 +850,27 @@ function formatPredecessorResultText(
 	structuredPreview?: { reviewerNodeId: string; attemptId?: string },
 ): string {
 	const lines: string[] = [`${header}: ${result.status} — ${result.summary}`];
+	let parsedFindings: StructuredReviewFinding[] | undefined;
+	if (structuredPreview && result.outputs && Array.isArray(result.outputs.findings)) {
+		try {
+			parsedFindings = parseStructuredFindings(result.outputs.findings);
+		} catch {
+			parsedFindings = undefined;
+		}
+	}
+	if (parsedFindings) {
+		lines.push(formatStructuredFindingsPreview(parsedFindings, structuredPreview!));
+	}
 	if (result.detail && result.detail.trim() && result.detail.trim() !== result.summary.trim()) {
 		lines.push(`Detail: ${result.detail}`);
 	}
-	const rawFindings = structuredPreview && result.outputs && Array.isArray(result.outputs.findings)
-		? (result.outputs.findings as StructuredReviewFinding[])
-		: undefined;
 	if (result.outputs && Object.keys(result.outputs).length > 0) {
-		if (rawFindings) {
+		if (parsedFindings) {
 			const restOutputs = Object.fromEntries(Object.entries(result.outputs).filter(([k]) => k !== "findings"));
-			lines.push(`Outputs: ${JSON.stringify(restOutputs)} (findings: ${rawFindings.length})`);
+			lines.push(`Outputs: ${JSON.stringify(restOutputs)} (findings: ${parsedFindings.length})`);
 		} else {
 			lines.push(`Outputs: ${JSON.stringify(result.outputs)}`);
 		}
-	}
-	if (rawFindings) {
-		lines.push(formatStructuredFindingsPreview(rawFindings, structuredPreview!));
 	}
 	if (result.artifacts?.length) {
 		const arts = result.artifacts.map(a =>
@@ -898,7 +903,7 @@ export function formatPeerDataSection(params: {
 	config: WorkerConfig;
 	predecessorResult?: BootstrapResult;
 	predecessorPath?: string;
-	predecessorResults?: Array<{ instanceId: string; nodeId: string; result: BootstrapResult; path: string }>;
+	predecessorResults?: Array<{ instanceId: string; nodeId: string; attemptId?: string; result: BootstrapResult; path: string }>;
 	upstreamIndex?: UpstreamIndex;
 	predecessorLabel?: string;
 }): string {
@@ -945,12 +950,15 @@ export function formatPeerDataSection(params: {
 		for (const item of predecessorResults) {
 			const srcLoop = reviewLoopFor(config.review_plan, item.instanceId);
 			const structuredPreview = srcLoop?.reviewer === item.instanceId && srcLoop.structured_review
-				? { reviewerNodeId: item.nodeId }
+				? { reviewerNodeId: item.nodeId, ...(item.attemptId ? { attemptId: item.attemptId } : {}) }
 				: undefined;
 			const formatted = formatPredecessorResultText(`Predecessor result (${item.nodeId})`, item.result, structuredPreview);
 			const slice = truncateUtf8(formatted, perBudget);
+			const readArgs = item.attemptId
+				? `{ kind: "result", node_id: ${JSON.stringify(item.nodeId)}, attempt_id: ${JSON.stringify(item.attemptId)} }`
+				: `{ kind: "result", node_id: ${JSON.stringify(item.nodeId)} }`;
 			const truncNote = slice.truncated
-				? `\n[Truncated at ${slice.keptBytes} of ${slice.totalBytes} bytes. Retrieve full input via bootstrap_read_input({ kind: "result", node_id: ${JSON.stringify(item.nodeId)} }).]`
+				? `\n[Truncated at ${slice.keptBytes} of ${slice.totalBytes} bytes. Retrieve full input via bootstrap_read_input(${readArgs}).]`
 				: "";
 			sections.push(`${slice.text}${truncNote}`);
 		}
@@ -965,8 +973,11 @@ export function formatPeerDataSection(params: {
 		const header = predecessorLabel ?? `Predecessor result (${predNode})`;
 		const formatted = formatPredecessorResultText(header, predecessorResult, structuredPreview);
 		const slice = truncateUtf8(formatted, PREDECESSOR_MAX_BYTES);
+		const readArgs = predAttemptId
+			? `{ kind: "result", node_id: ${JSON.stringify(predNode)}, attempt_id: ${JSON.stringify(predAttemptId)} }`
+			: `{ kind: "result", node_id: ${JSON.stringify(predNode)} }`;
 		const truncNote = slice.truncated
-			? `\n[Truncated at ${slice.keptBytes} of ${slice.totalBytes} bytes. Retrieve full input via bootstrap_read_input({ kind: "result", node_id: ${JSON.stringify(predNode)} }).]`
+			? `\n[Truncated at ${slice.keptBytes} of ${slice.totalBytes} bytes. Retrieve full input via bootstrap_read_input(${readArgs}).]`
 			: "";
 		sections.push(`${slice.text}${truncNote}`);
 	}

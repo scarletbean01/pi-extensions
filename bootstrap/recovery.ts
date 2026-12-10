@@ -313,6 +313,23 @@ export function assessHandoff(manifest: BootstrapManifest, source: AgentLaunch, 
 		problems.push(msg);
 		return make("source_result_unusable", "needs_attention", msg, [`Inspect ${src}'s saved result before deciding on a new run.`], id);
 	}
+	if (manifest.review_plan) {
+		const sourceConfig = read(join(dir, `${source.instance_id}.config.json`), parseWorkerConfig);
+		if (sourceConfig.state === "unreadable") {
+			const msg = `${src}'s worker configuration is unusable (${sourceConfig.error})`;
+			problems.push(msg);
+			return make("incompatible_plan", "needs_attention", msg, [`Inspect ${src}'s saved configuration before deciding on a new run.`], id);
+		}
+		if (sourceConfig.state === "ok") {
+			const mLoop = reviewLoopFor(manifest.review_plan, source.instance_id);
+			const sLoop = reviewLoopFor(sourceConfig.value.review_plan, source.instance_id);
+			if (Boolean(mLoop?.structured_review) !== Boolean(sLoop?.structured_review)) {
+				const msg = `Source worker configuration for ${src} conflicts with the bound review policy`;
+				problems.push(msg);
+				return make("incompatible_plan", "needs_attention", msg, [`Inspect ${src}'s configuration and manifest before deciding on a new run.`], id);
+			}
+		}
+	}
 	if (records.disposition.state === "unreadable") {
 		problems.push(`${dst}'s disposition is unusable: ${records.disposition.error}`);
 		return make("destination_ended", "needs_attention", `${dst}'s disposition record cannot be read (${records.disposition.error}); nothing is delivered or replayed`, [`Do not edit it. Inspect ${dst} before deciding on a new run.`], id);
@@ -732,7 +749,7 @@ export function inspectRun(manifest: BootstrapManifest, destinations: AgentLaunc
 			}
 			: assessment);
 	}
-	const closed = runClosedReason(manifest) ?? boundPlanError;
+	const closed = runClosedReason(manifest);
 	return { task_id: manifest.task_id, action: "inspect", assessments, ...(problems.size ? { record_errors: [...problems.values()] } : {}), ...(closed ? { closed } : {}), next_steps: nextStepsOf(assessments) };
 }
 

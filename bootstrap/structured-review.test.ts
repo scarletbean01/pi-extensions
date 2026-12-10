@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { factoryOperations } from "../factory/operations.ts";
+import { formatPeerDataSection } from "./contracts.ts";
 import { handoffClaimPath, handoffId, handoffOfferPath, handoffRejectionsPath, inputDigest, parseHandoffOffer } from "./handoff.ts";
 import { buildMarkdownReport, formatAgentStates, formatPlan, formatReportDigest } from "./reporting.ts";
 import { attemptKey } from "./review-loop.ts";
 import { parseCompletion, readJson, resultPath } from "./session-store.ts";
+import { formatStructuredFindingsPreview } from "./structured-review.ts";
 import { notification, runFixture, serviceFixture, workerFromConfig } from "./test-support/chain-fixture.ts";
 
 const model = { provider: "test-provider", id: "test-model", thinkingLevel: "medium" as const };
@@ -306,8 +308,8 @@ test("structured review rejects malformed findings and verdict mismatches in sam
 	const validAdvisory = { severity: "advisory", summary: "Rename tmp variable" };
 
 	const invalidCases: Array<{ name: string; outputs: Record<string, unknown>; match: RegExp }> = [
-		{ name: "missing findings", outputs: { gate: "pass" }, match: /findings/i },
-		{ name: "non-array findings", outputs: { gate: "pass", findings: "none" }, match: /array/i },
+		{ name: "missing findings", outputs: { gate: "pass" }, match: /outputs\.findings/ },
+		{ name: "non-array findings", outputs: { gate: "pass", findings: "none" }, match: /outputs\.findings.*array|array/i },
 		{ name: "approve with blocker", outputs: { gate: "pass", findings: [validBlocker] }, match: /blocker/i },
 		{ name: "reject with empty findings", outputs: { gate: "fail", findings: [] }, match: /blocker/i },
 		{ name: "reject with advisory only", outputs: { gate: "fail", findings: [validAdvisory] }, match: /blocker/i },
@@ -658,9 +660,12 @@ test("bound policy persists across reload and revisions, blocks invalid/contradi
 	let review = f.nodes.get("review")!;
 	const publish = f.nodes.get("publish")!;
 
-	// Reload workers before delivering; bound structured_review policy must survive reload and revisions
+	// Edit both the reviewer persona and workspace settings before reloading; bound structured_review policy must survive reload and revisions
 	await build.complete({ status: "success", summary: "Built v1", detail: "Initial build" });
 	const buildToReview1 = review.notificationFrom(build);
+	mkdirSync(join(f.cwd, ".pi", "agents"), { recursive: true });
+	writeFileSync(join(f.cwd, ".pi", "agents", "second.md"), "---\nname: second\ntools: read,bash\n---\nEdited reviewer persona without structured review.\n");
+	writeFileSync(join(f.cwd, ".pi", "bootstrap.json"), JSON.stringify({ structured_review: false, lanes: { contained: ["docs/**"] } }));
 	// Re-launch review without throwing comsSend when testing reload
 	reviewFailDelivery = false;
 	review = await f.reload("review");
@@ -674,6 +679,7 @@ test("bound policy persists across reload and revisions, blocks invalid/contradi
 		outputs: { verdict: "approve" },
 	});
 	assert.equal(missingAfterReload.isError, true);
+	assert.match(missingAfterReload.content.map((p: { text?: string }) => p.text ?? "").join("\n"), /outputs\.findings/);
 
 	// Fail Coms delivery once on the feedback edge so recovery owns delivery
 	reviewFailDelivery = true;
@@ -957,4 +963,176 @@ test("contained Risk lane permits advisory-only direct-run approval without bloc
 	});
 	assert.equal(approved.isError, undefined);
 	assert.equal(f.service.status(run.task_id).outcome.state, "succeeded");
+});
+
+test("findings preview precedes >40KB reviewer detail, DAG/join clip pointers name the source attempt, and partial/malformed inputs fail safely", async t => {
+	// 1. S1: >40 KB detail must not hide required blockers when truncated for revision prompt
+	const fBig = await runFixture(t, {
+		topology: "chain",
+		task: "Huge detail cannot obscure structured blockers",
+		project_cwd: "/unused",
+		agents: [
+			{ node_id: "build", persona: "first", sub_task: "Build" },
+			{
+				node_id: "review",
+				persona: "second",
+				sub_task: "Review",
+				decision: { on_reject: "build", max_revisions: 1, structured_review: true },
+			},
+		],
+	});
+	const buildBig = fBig.nodes.get("build")!;
+	const reviewBig = fBig.nodes.get("review")!;
+	await buildBig.complete({ status: "success", summary: "Built v1", detail: "Initial" });
+	await reviewBig.deliverNotification(buildBig);
+	const longDetail = "Long narrative paragraph that fills more than forty kilobytes. ".repeat(800);
+	assert.ok(Buffer.byteLength(longDetail, "utf8") > 42_000);
+
+	// 2. N2: status "partial" with output_contract and absent/invalid verdict must still validate outputs.findings shape
+	const badPartial = await reviewBig.complete({
+		status: "partial",
+		summary: "Partial with malformed findings",
+		detail: "Stopped midway",
+		outputs: { findings: "not-an-array" },
+	});
+	assert.equal(badPartial.isError, true);
+	assert.match(badPartial.content.map((p: { text?: string }) => p.text ?? "").join("\n"), /outputs\.findings/);
+
+	await reviewBig.complete({
+		status: "success",
+		summary: "Rejected with huge detail",
+		detail: longDetail,
+		outputs: {
+			verdict: "changes_requested",
+			findings: [{
+				severity: "blocker",
+				summary: "CRITICAL_BLOCKER_VISIBLE_BEFORE_DETAIL",
+				requirement: "Must handle edge case X",
+				evidence: "Observed failure Y",
+				resolution: "Fix X cleanly",
+			}],
+		},
+	});
+	const revTurn = await buildBig.deliverNotification(reviewBig);
+	const revText = String(revTurn?.message?.content ?? "");
+	const blockerPos = revText.indexOf("CRITICAL_BLOCKER_VISIBLE_BEFORE_DETAIL");
+	const detailPos = revText.indexOf("Detail:");
+	assert.ok(blockerPos >= 0, "blocker summary must survive >40 KB detail truncation in revision prompt");
+	assert.ok(detailPos > blockerPos, "structured findings preview must appear before Detail:");
+	assert.match(revText, /\[Truncated at \d+ of \d+ bytes/);
+
+	// 3. S2: DAG / multi-predecessor join path passes source attempt_id into both preview clip pointer and outer truncation note
+	const fDag = await runFixture(t, {
+		topology: "graph",
+		task: "Graph join preview carries source attempt_id",
+		project_cwd: "/unused",
+		agents: [
+			{ node_id: "build", persona: "first", sub_task: "Build" },
+			{
+				node_id: "review",
+				persona: "second",
+				sub_task: "Review",
+				depends_on: ["build"],
+				decision: { on_reject: "build", max_revisions: 1, structured_review: true },
+			},
+			{ node_id: "other", persona: "first", sub_task: "Other work" },
+			{ node_id: "join", persona: "third", sub_task: "Publish join", depends_on: ["review", "other"] },
+		],
+	});
+	const dagBuild = fDag.nodes.get("build")!;
+	const dagReview = fDag.nodes.get("review")!;
+	const dagOther = fDag.nodes.get("other")!;
+	const dagJoin = fDag.nodes.get("join")!;
+	await dagBuild.complete({ status: "success", summary: "Built", detail: "ok" });
+	await dagReview.deliverNotification(dagBuild);
+	await dagReview.complete({
+		status: "success",
+		summary: "Approved with oversized advisories and detail",
+		detail: "Join predecessor detail ".repeat(1200),
+		outputs: {
+			verdict: "approve",
+			findings: Array.from({ length: 18 }, (_, i) => ({
+				severity: "advisory" as const,
+				summary: `DAG Advisory #${i}: ${"word ".repeat(55)}`,
+			})),
+		},
+	});
+	await dagOther.complete({ status: "success", summary: "Other done", detail: "ok" });
+	const dagJoinTurn = await dagJoin.deliverNotification(dagOther);
+	const dagContent = String(dagJoinTurn?.message?.content ?? "");
+	assert.match(
+		dagContent,
+		/\[Preview clipped: showing \d+ of 18 findings\. Retrieve full saved result for attempt a2-review\.1 via bootstrap_read_input\(\{\s*kind:\s*"result",\s*node_id:\s*"review",\s*attempt_id:\s*"a2-review\.1"\s*\}\)\.\]/,
+	);
+	assert.match(
+		dagContent,
+		/\[Truncated at \d+ of \d+ bytes\. Retrieve full input via bootstrap_read_input\(\{\s*kind:\s*"result",\s*node_id:\s*"review",\s*attempt_id:\s*"a2-review\.1"\s*\}\)\.\]/,
+	);
+
+	// 4. N3: Tight preview budget cannot overshoot footer + item allocation
+	const tightMaxBytes = 500;
+	const tightPreview = formatStructuredFindingsPreview(
+		[{
+			severity: "blocker",
+			summary: "A".repeat(450),
+			requirement: "Must stay under budget",
+			evidence: "Measured bytes",
+			resolution: "Clip cleanly",
+		}],
+		{ reviewerNodeId: "review", attemptId: "a2-review.1", maxBytes: tightMaxBytes },
+	);
+	assert.ok(Buffer.byteLength(tightPreview, "utf8") <= tightMaxBytes, `expected <= ${tightMaxBytes} bytes, got ${Buffer.byteLength(tightPreview, "utf8")}`);
+
+	// 5. N1: Non-throwing preview fallback if outputs.findings contains an invalid element (e.g., null)
+	const safeFallback = formatPeerDataSection({
+		config: { ...dagBuild.config, predecessor: dagReview.config.instance_id },
+		predecessorResult: {
+			agent_name: "second",
+			status: "success",
+			summary: "Tampered",
+			detail: "Bad findings element",
+			outputs: { verdict: "approve", findings: [null] },
+		},
+	});
+	assert.match(safeFallback, /Outputs:.*"findings":\[null\]/);
+
+	// 6. S4: Cancelling a builder when reviewer saved unusable findings does NOT report builder as already_completed
+	const fCancel = await runFixture(t, {
+		topology: "chain",
+		task: "Cancel with unusable reviewer findings",
+		project_cwd: "/unused",
+		agents: [
+			{ node_id: "build", persona: "first", sub_task: "Build" },
+			{
+				node_id: "review",
+				persona: "second",
+				sub_task: "Review",
+				decision: { on_reject: "build", max_revisions: 1, structured_review: true },
+			},
+		],
+	});
+	const cancelBuild = fCancel.nodes.get("build")!;
+	const cancelReview = fCancel.nodes.get("review")!;
+	await cancelBuild.complete({ status: "success", summary: "Built v1", detail: "ok" });
+	await cancelReview.deliverNotification(cancelBuild);
+	await cancelReview.complete({
+		status: "success",
+		summary: "Approved v1",
+		detail: "ok",
+		outputs: { verdict: "approve", findings: [] },
+	});
+	// Remove finalize and transition records to simulate an unfinalized reviewer result with missing outputs.findings before cancelling build
+	rmSync(join(fCancel.run.session_dir, `${cancelBuild.config.instance_id}.finalize.json`), { force: true });
+	rmSync(join(fCancel.run.session_dir, `${cancelReview.config.instance_id}.finalize.json`), { force: true });
+	rmSync(join(fCancel.run.session_dir, `${cancelBuild.config.instance_id}.1.transition.json`), { force: true });
+	rmSync(join(fCancel.run.session_dir, `${cancelReview.config.instance_id}.1.transition.json`), { force: true });
+	const revKey = attemptKey(fCancel.run.review_plan, cancelReview.config.instance_id, 1);
+	const revFile = resultPath(fCancel.run.session_dir, revKey);
+	const savedRev = parseCompletion(readJson<unknown>(revFile), { instance_id: cancelReview.config.instance_id, attempt_id: revKey });
+	writeFileSync(revFile, JSON.stringify({ ...savedRev, result: { ...savedRev.result, outputs: { verdict: "approve" } } }, null, 2));
+
+	const cancelRes = await fCancel.service.cancel(fCancel.run.task_id, { agents: ["build"], reason: "Check unusable reviewer", grace_ms: 0 });
+	assert.equal(cancelRes.already_completed.includes("build"), false);
+	assert.ok((cancelRes.record_errors?.length ?? 0) > 0);
+	assert.match(cancelRes.record_errors!.join("\n"), /outputs\.findings|unusable/i);
 });

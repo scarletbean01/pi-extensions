@@ -351,7 +351,8 @@ test("queued inputs retain bound structured_review policy across publication upd
 		const inspectConflicting = await f.service.recover(launch1.task_id, { action: "inspect", agent: "publish" });
 		const forwardAssessment = inspectConflicting.assessments.find(a => a.destination.node_id === "publish");
 		assert.notEqual(forwardAssessment?.verdict, "retry_delivery");
-		assert.ok(inspectConflicting.closed && (inspectConflicting.record_errors?.length ?? 0) > 0);
+		assert.equal(inspectConflicting.closed, undefined);
+		assert.ok((inspectConflicting.record_errors?.length ?? 0) > 0);
 		const refusedConflicting = await open()({
 			action: "redeliver_handoff",
 			factory_id: fac.factory_id,
@@ -376,7 +377,8 @@ test("queued inputs retain bound structured_review policy across publication upd
 		const inspectMissingBound = await f.service.recover(launch1.task_id, { action: "inspect", agent: "publish" });
 		const forwardAssessment = inspectMissingBound.assessments.find(a => a.destination.node_id === "publish");
 		assert.notEqual(forwardAssessment?.verdict, "retry_delivery");
-		assert.ok(inspectMissingBound.closed && (inspectMissingBound.record_errors?.length ?? 0) > 0);
+		assert.match(inspectMissingBound.closed ?? "", /uncertain|corruption/i);
+		assert.ok((inspectMissingBound.record_errors?.length ?? 0) > 0);
 		let woke = 0;
 		const refusedMissingBound = await open()({
 			action: "redeliver_handoff",
@@ -675,6 +677,8 @@ test("human rejection cannot route bare without a blocker, routes with independe
 	await build1.deliverFollowUps();
 	const readRev2 = await build1.readInput({ kind: "result", node_id: "review", attempt_id: req2.node_attempt_id });
 	assert.match(readRev2.content[0].text, /Human revision guidance/);
+	assert.match(readRev2.content[0].text, /Reviewer detail:/);
+	assert.doesNotMatch(readRev2.content[0].text, /Review findings:/);
 	assert.match(readRev2.content[0].text, /Empty string token is untested/);
 
 	// 3. Separate run: bare rejection with no blocker from either source can report failure without a Verdict
@@ -1008,4 +1012,42 @@ test("managed recovery refuses invalid saved findings on unclaimed offers even w
 	assert.equal(reviewEntry?.review_history?.attempts[1]?.findings?.[0]?.severity, "advisory");
 	const settled3 = await fx3.open()({ action: "settle_run", factory_id: fx3.factory.factory_id, authority: fx3.authority });
 	assert.equal(settled3.settled, true, settled3.reason);
+
+	// 4. Source config/manifest structured_review mismatch surfaces symmetrically in inspectRun and retryDelivery
+	const fx4 = await launchStructuredInterventionFactory(t);
+	const build4 = fx4.startW("build");
+	const review4 = fx4.startW("review");
+	const publish4 = fx4.startW("publish");
+	await build4.start();
+	await review4.start();
+	await publish4.start();
+	await build4.beforeStart();
+	await build4.complete({ status: "success", summary: "Built v1", detail: "Initial" });
+	await review4.beforeStart(notification(build4, review4));
+	await review4.deliverFollowUps();
+	await review4.complete({
+		status: "success",
+		summary: "Approved v1",
+		detail: "Clean",
+		outputs: { decision: "ship_it", findings: [] },
+	});
+	const rev4CfgPath = join(fx4.run.manifest.session_dir, `${review4.config.instance_id}.config.json`);
+	const rev4Cfg = readJson<{ review_plan: { loops: Array<{ structured_review?: boolean }> } }>(rev4CfgPath);
+	rev4Cfg.review_plan.loops[0].structured_review = false;
+	atomicJson(rev4CfgPath, rev4Cfg);
+
+	const inspectSrcConflict = await fx4.f.service.recover(fx4.run.task_id, { action: "inspect", agent: "publish" });
+	assert.equal(inspectSrcConflict.assessments[0]?.stage, "incompatible_plan");
+	assert.equal(inspectSrcConflict.assessments[0]?.verdict, "needs_attention");
+	const redeliverSrcConflict = await fx4.open()({
+		action: "redeliver_handoff",
+		factory_id: fx4.factory.factory_id,
+		authority: fx4.authority,
+		agent: "publish",
+		source: "review",
+		senderSession: "mgr",
+		wake: async () => { woke++; },
+	});
+	assert.match(redeliverSrcConflict.refused ?? "", /conflicts with the bound review policy/i);
+	assert.equal(woke, 0);
 });

@@ -1906,7 +1906,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 		}
 		let predecessorResult: BootstrapResult | undefined;
 		let predecessorPath: string | undefined;
-		let predecessorResults: Array<{ instanceId: string; nodeId: string; result: BootstrapResult; path: string }> | undefined;
+		let predecessorResults: Array<{ instanceId: string; nodeId: string; attemptId?: string; result: BootstrapResult; path: string }> | undefined;
 		let acceptedHandoff: { handoff_id?: string; input_digest: string } | undefined;
 		let acceptedJoinHandoffs: string[] | undefined;
 		if (isJoinAttempt && !completed) {
@@ -2007,12 +2007,16 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 				const claimed = claimJoinHandoff(config, decision.edges);
 				if (claimed.outcome === "duplicate") { admitted = wasAdmitted; ctx.abort(); return; }
 				acceptedJoinHandoffs = claimed.claim.handoff_ids;
-				predecessorResults = decision.edges.map(edge => ({
-					instanceId: edge.sourceInstanceId,
-					nodeId: sourceNode(config!, edge.sourceInstanceId),
-					result: edge.predecessor.result,
-					path: resultPath(config!.session_dir, attemptKey(config!.review_plan, edge.sourceInstanceId, attemptNumber(edge.predecessor.identity?.attempt_id))),
-				}));
+				predecessorResults = decision.edges.map(edge => {
+					const srcAttemptId = attemptKey(config!.review_plan, edge.sourceInstanceId, attemptNumber(edge.predecessor.identity?.attempt_id));
+					return {
+						instanceId: edge.sourceInstanceId,
+						nodeId: sourceNode(config!, edge.sourceInstanceId),
+						attemptId: srcAttemptId,
+						result: edge.predecessor.result,
+						path: resultPath(config!.session_dir, srcAttemptId),
+					};
+				});
 			} catch (error) {
 				if (isTransientDbError(error)) {
 					admitted = wasAdmitted;
@@ -2574,7 +2578,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 							...rawResult, outputs: { ...rawResult.outputs, [binding.field]: binding.verdict },
 							// Guidance travels in the same persisted, digested result as the review findings.
 							...(rawResult.status === "success" && binding.verdict === decision?.reject && guidance
-								? { detail: `Human revision guidance (${binding.request_id}): ${guidance}\n\nReview findings:\n${rawResult.detail}` } : {}),
+								? { detail: `Human revision guidance (${binding.request_id}): ${guidance}\n\n${decision?.structured_review ? "Reviewer detail" : "Review findings"}:\n${rawResult.detail}` } : {}),
 						};
 					}
 				}
@@ -2597,9 +2601,9 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 						try {
 							const rawVerdict = result.outputs?.[decision.field];
 							const effectiveVerdict = rawVerdict === decision.approve ? "approve" : rawVerdict === decision.reject ? "reject" : undefined;
-							if (effectiveVerdict !== undefined || !config.output_contract) {
+							if (result.status !== "success" || effectiveVerdict !== undefined || !config.output_contract) {
 								validateStructuredReviewResult(decision, result, effectiveVerdict);
-							} else if (result.status === "success") {
+							} else {
 								// Validate findings shape/bounds without attributing a verdict mismatch when the verdict itself is invalid.
 								if (!isRecord(result.outputs) || !Object.hasOwn(result.outputs, "findings") || result.outputs.findings === undefined) {
 									throw new Error("Structured review requires outputs.findings (use [] when there are no current findings)");
