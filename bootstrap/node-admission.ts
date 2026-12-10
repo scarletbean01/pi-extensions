@@ -66,7 +66,7 @@ export function sourceNode(config: WorkerConfig, sourceInstanceId: string): stri
 	if (direct) return direct;
 	const loop = reviewLoopFor(config.review_plan, sourceInstanceId);
 	if (isFallbackInstance(loop, sourceInstanceId)) {
-		return config.roster?.find(member => member.instance_id === loop!.target)?.node_id ?? loop!.on_reject;
+		return config.roster?.find(member => member.instance_id === loop.target)?.node_id ?? loop.on_reject;
 	}
 	return sourceInstanceId;
 }
@@ -81,11 +81,11 @@ export function sourceExpectation(config: WorkerConfig, sourceInstanceId: string
 	if (!member) {
 		const loop = reviewLoopFor(config.review_plan, sourceInstanceId);
 		if (isFallbackInstance(loop, sourceInstanceId)) {
-			const targetMember = config.roster?.find(item => item.instance_id === loop!.target);
+			const targetMember = config.roster?.find(item => item.instance_id === loop.target);
 			member = {
 				instance_id: sourceInstanceId,
-				node_id: targetMember?.node_id ?? loop!.on_reject,
-				persona_name: loop!.fallback!.persona,
+				node_id: targetMember?.node_id ?? loop.on_reject,
+				persona_name: loop.fallback.persona,
 				sub_task: targetMember?.sub_task ?? "",
 				kind: "agent",
 			};

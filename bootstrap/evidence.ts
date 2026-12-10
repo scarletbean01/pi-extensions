@@ -21,7 +21,7 @@ export function upstreamRequiredChecks(
 	const direct = source ? config.upstream_contracts?.[source] : undefined;
 	if (direct) return requiredChecksOf(direct);
 	const loop = source ? reviewLoopFor(config.review_plan, source) : undefined;
-	const fallbackTarget = isFallbackInstance(loop, source) ? config.upstream_contracts?.[loop!.target] : undefined;
+	const fallbackTarget = isFallbackInstance(loop, source) ? config.upstream_contracts?.[loop.target] : undefined;
 	return fallbackTarget ? requiredChecksOf(fallbackTarget) : [];
 }
 

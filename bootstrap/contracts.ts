@@ -1301,7 +1301,7 @@ export function validateUpstreamAdmission(params: {
 	}
 	if (predecessor.result.status === "failure") return blockers;
 	const loop = reviewLoopFor(config.review_plan, predId);
-	const contractId = isFallbackInstance(loop, predId) ? loop!.target : predId;
+	const contractId = isFallbackInstance(loop, predId) ? loop.target : predId;
 	const upstreamEntry = config.upstream_contracts?.[predId] ?? config.upstream_contracts?.[contractId];
 	const upstreamContract = upstreamEntry?.output_contract;
 	if (upstreamContract) {

@@ -772,7 +772,7 @@ test("interrupted escalation during fencing_original or launching before ready f
 	}
 });
 
-test("closed risk lane in Direct run blocks fallback approval without waiving checks or inheriting approval; human-bound rejection seam triggers fallback and enforces fresh approval", async t => {
+test("closed risk lane in Direct run blocks fallback approval without waiving checks or inheriting approval; unit-level rejection routing and lane evaluation enforce fresh approval", async t => {
 	// 1. Direct-run closed-lane + required_checks: rejection at loop_limit starts fallback with no extra confirmation,
 	//    and fallback reviewer approval cannot bypass closed lane or missing checks.
 	const f = serviceFixture(t, ["implementer", "reviewer", "stronger", "reporter"]);

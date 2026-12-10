@@ -38,7 +38,10 @@ export const fallbackAttemptNumber = (loop: Pick<ReviewLoop, "max_revisions">): 
 
 export const fallbackInstanceForTarget = (targetInstance: string): string => `${targetInstance}-fallback`;
 
-export const isFallbackInstance = (loop: ReviewLoop | undefined, instance: string): boolean =>
+export const isFallbackInstance = (
+	loop: ReviewLoop | undefined,
+	instance: string,
+): loop is ReviewLoop & { fallback: PlannedFallback & { instance_id: string } } =>
 	loop?.fallback?.instance_id === instance;
 
 export const reviewLoopFor = (plan: ReviewPlan | undefined, instance: string) =>

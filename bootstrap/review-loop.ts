@@ -526,7 +526,9 @@ function readFinalizeRecord(dir: string, run: string, loop: ReviewLoop, instance
 		(typeof raw.finalized_by !== "string" || (!loop.members.includes(raw.finalized_by) && raw.finalized_by !== "dispatcher")) ||
 		!Array.from({ length: maxAllowed }, (_, i) => `${instance}.${i + 1}`).includes(String(raw.attempt_id)) ||
 		(raw.exhausted !== undefined && (!isRecord(raw.exhausted) ||
-			(raw.exhausted.state !== loop.on_exhausted && !(raw.finalized_by === "dispatcher" && (raw.exhausted.state === "needs_attention" || raw.exhausted.state === "failed"))) ||
+			(raw.exhausted.state !== loop.on_exhausted && !(raw.finalized_by === "dispatcher" && raw.exhausted.state === "needs_attention") &&
+				!(raw.finalized_by === "dispatcher" && raw.exhausted.state === "failed" && loop.fallback?.instance_id !== undefined &&
+					raw.attempt_id === `${loop.reviewer}.${fallbackAttemptNumber(loop)}`)) ||
 			typeof raw.exhausted.reason !== "string" || instance !== loop.reviewer))) {
 		throw new Error(`Invalid or unsupported finalization record (${basename(path)})`);
 	}

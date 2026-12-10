@@ -2394,6 +2394,16 @@ test("mutation pins: M2, M13, M15, M18, M25, M26 and stable legacy budget recove
 		assert.equal(f.status().outcome.terminal, true);
 	}
 
+	// Dispatcher-written failed exhaustion is not accepted for an ordinary needs_attention loop.
+	{
+		const f = await runFixture(t, loopPlan);
+		atomicJson(join(f.run.session_dir, "a2-n2.finalize.json"), {
+			version: 1, run_id: f.run.task_id, instance_id: "a2-n2", attempt_id: "a2-n2.1", finalized_by: "dispatcher",
+			exhausted: { state: "failed", reason: "Bogus dispatcher failure" },
+		});
+		assert.match(f.status().worker_errors.join("\n"), /n2.*Invalid or unsupported finalization record/);
+	}
+
 	// M26: reviewer completing after dispatcher-written failed exhaustion decision publishes fail-fast.
 	{
 		const f = await runFixture(t, {
