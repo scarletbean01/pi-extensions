@@ -19,7 +19,7 @@ import {
 	workingChainPredecessor,
 } from "./node-admission.ts";
 import { decideAdmission, effectiveDependencyPolicy, executionFromResult, type AdmissionDecision, type CauseRef, type DispositionState, type ExecutionState, type NodeExecution } from "./outcomes.ts";
-import { awaitDirection, createRequest, directionProcess, findOpenRequest, inTransaction, openRequestDatabase, readDecisionDirection, recordDirectionDelivery, setReceiverWaiting, terminateNodeRequests, type DirectionReceiver } from "./factory-requests.ts";
+import { awaitDirection, createRequest, directionProcess, findOpenRequest, inTransaction, openRequestDatabase, readDecisionDirection, recordDirectionDelivery, setReceiverWaiting, terminateNodeRequests, verifyManagedBoundReviewPlan, type DirectionReceiver } from "./factory-requests.ts";
 import { captureLaneSnapshot, evaluateDecisionApprovalRiskLane, laneBeforePath, prepareLaneSnapshot, writePreparedLaneSnapshot } from "./lanes.ts";
 import type { SnapshotFileCacheEntry, SnapshotOptions } from "./snapshot.ts";
 import { captureWriteScopeBefore, persistPreparedWriteScope, prepareWriteScopeCompletion, recordWriteScopeOnAttemptEnd, settleWriteScopeOnAbnormalEnd, writeScopeModeOf, type PreparedWriteScopeCompletion } from "./write-scope.ts";
@@ -1835,6 +1835,9 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 					authoritativeBrief = verifyFactoryReleaseAuthority(incoming);
 				}
 				taskInput = requireManagedTaskInput(incoming);
+				// Decision nodes verify their bound plan at completion (preserving review.complete diagnostics);
+				// non-decision workers verify it before admitting work or handoffs.
+				verifyManagedBoundReviewPlan(incoming.factory_managed!, incoming.task_id, incoming.review_plan, incoming.roster ?? [], incoming.node_id);
 			} catch (error) {
 				if (isTransientDbError(error)) {
 					admitted = wasAdmitted;
@@ -2553,6 +2556,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 					...(direction_conflict ? { detail: submitted.detail.trim() ? `${submitted.detail}\n\nHuman direction conflict: ${direction_conflict}` : `Human direction conflict: ${direction_conflict}` } : {}),
 				} as BootstrapResult;
 				let decisionApprovedByHuman = false;
+				let boundRequestId: string | undefined;
 				if (managed) {
 					const { binding, guidance, requireRoute } = readDecisionDirection(managed.state_db_path, {
 						factory_id: managed.factory_id, input_id: managed.input_id, attempt_id: managed.attempt_id,
@@ -2560,6 +2564,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 					}, config.review_plan, config.roster ?? []);
 					if (!binding && requireRoute && rawResult.status === "success") throw new Error("This decision requires a selected human route; decline or silence does not authorize your own verdict. Ask for a routing choice or report failure.");
 					if (binding) {
+						boundRequestId = binding.request_id;
 						decisionApprovedByHuman = Boolean(decision && binding.verdict === decision.approve);
 						const supplied = rawResult.outputs?.[binding.field];
 						if (rawResult.outputs && Object.hasOwn(rawResult.outputs, binding.field) && supplied !== binding.verdict) {
@@ -2602,7 +2607,10 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 								parseStructuredFindings(result.outputs.findings);
 							}
 						} catch (error) {
-							blockers.push(errorMessage(error));
+							const msg = errorMessage(error);
+							blockers.push(boundRequestId
+								? `${msg} (Human direction request ${boundRequestId} binds this attempt's route; if findings cannot be reconciled with that binding, call bootstrap_complete with status "failure" and direction_conflict without a verdict.)`
+								: msg);
 						}
 					}
 					blockers.push(...validateArtifactHashes(result.artifacts, config.project_cwd, config.session_dir, config.node_id));
@@ -3179,7 +3187,12 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 				const guidance = response.guidance ? ` Guidance: ${response.guidance}\nHuman guidance cannot change the plan, assignment, or a bound route. If it is incompatible, explain the conflict; clarify within the assignment or call bootstrap_complete with status failure and direction_conflict. Do not take either route if the conflict cannot be resolved.` : "";
 				const selected = response.kind === "choice" ? result.view.choices.find(choice => choice.choice_id === response.choice_id) : undefined;
 				const loop = ownLoop(config);
-				const routing = selected?.route && loop ? ` This binds this attempt to ${loop.field} = ${JSON.stringify(loop[selected.route])}. Omit the verdict at completion; a valid successful result is still required.` : "";
+				const structuredNote = selected?.route && loop?.structured_review
+					? selected.route === "approve"
+						? " Structured review still requires valid outputs.findings with zero blockers (human approval cannot override a blocker; if an unresolved blocker prevents approval, report failure with direction_conflict and no verdict)."
+						: " Structured review still requires valid outputs.findings with at least one blocker (from your own evidence or actionable, in-scope guidance; if neither supports a blocker, report failure with direction_conflict and no verdict)."
+					: "";
+				const routing = selected?.route && loop ? ` This binds this attempt to ${loop.field} = ${JSON.stringify(loop[selected.route])}. Omit the verdict at completion; a valid successful result is still required.${structuredNote}` : "";
 				const text = response.kind === "choice"
 					? `A human chose ${JSON.stringify(response.choice_id)} for request ${requestId}.${routing}${guidance}`
 					: `A human declined request ${requestId}; this is not approval. Proceed only with work your assignment and plan already authorize, otherwise report that you cannot proceed.${guidance}`;

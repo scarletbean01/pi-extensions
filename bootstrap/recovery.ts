@@ -716,10 +716,23 @@ export function chainEdges(manifest: BootstrapManifest, destinations: AgentLaunc
 
 const nextStepsOf = (assessments: HandoffAssessment[]) => [...new Set(assessments.flatMap(assessment => assessment.next_steps))];
 
-export function inspectRun(manifest: BootstrapManifest, destinations: AgentLaunch[], now = Date.now()): RecoveryReport {
+export function inspectRun(manifest: BootstrapManifest, destinations: AgentLaunch[], now = Date.now(), boundPlanError?: string): RecoveryReport {
 	const problems = new Map<string, string>();
-	const assessments = chainEdges(manifest, destinations, problems).map(({ source, destination }) => assessHandoff(manifest, source, destination, now));
-	const closed = runClosedReason(manifest);
+	let assessments = chainEdges(manifest, destinations, problems).map(({ source, destination }) => assessHandoff(manifest, source, destination, now));
+	if (boundPlanError) {
+		problems.set("__bound_plan__", boundPlanError);
+		assessments = assessments.map(assessment => assessment.verdict === "retry_delivery"
+			? {
+				...assessment,
+				stage: "incompatible_plan",
+				verdict: "needs_attention",
+				reason: boundPlanError,
+				problems: [...assessment.problems, boundPlanError],
+				next_steps: [`Inspect the bound factory version and run manifest before deciding on a new run.`],
+			}
+			: assessment);
+	}
+	const closed = runClosedReason(manifest) ?? boundPlanError;
 	return { task_id: manifest.task_id, action: "inspect", assessments, ...(problems.size ? { record_errors: [...problems.values()] } : {}), ...(closed ? { closed } : {}), next_steps: nextStepsOf(assessments) };
 }
 
@@ -743,7 +756,14 @@ export async function retryDelivery(manifest: BootstrapManifest, source: AgentLa
 	if (!direct && !deps.wake) return refuse("no way to attempt a Coms wake-up from this session (Coms is not available). Nothing was sent");
 	const senderSession = deps.senderSession ?? `bootstrap-dispatcher-${manifest.task_id}`;
 	let sourceConfig = parseWorkerConfig(readJson<unknown>(join(dir, `${source.instance_id}.config.json`)));
-	if (manifest.review_plan) sourceConfig = { ...sourceConfig, attempt_id: source.attempt_id };
+	if (manifest.review_plan) {
+		const mLoop = reviewLoopFor(manifest.review_plan, source.instance_id);
+		const sLoop = reviewLoopFor(sourceConfig.review_plan, source.instance_id);
+		if (Boolean(mLoop?.structured_review) !== Boolean(sLoop?.structured_review)) {
+			return refuse(`Source worker configuration for ${source.node_id} conflicts with the bound review policy. Nothing was sent`);
+		}
+		sourceConfig = { ...sourceConfig, attempt_id: source.attempt_id };
+	}
 	const resultFile = resultPath(dir, recordKey(manifest, source));
 	const completion = parseCompletion(readJson<unknown>(resultFile), expectationFor(manifest, source));
 	const sourceScope = scopeFor(manifest, source.instance_id);

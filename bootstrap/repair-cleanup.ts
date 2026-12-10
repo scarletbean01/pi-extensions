@@ -48,6 +48,7 @@ import {
 	type ProjectedSteeringNote, type SteerableNodeMode, type SteeringProjection,
 } from "./steering.ts";
 import { currentAttempt, handoffClaimPath } from "./handoff.ts";
+import { verifyManagedBoundReviewPlan } from "./factory-requests.ts";
 import { effectiveDependencyPolicy, decideAdmission, executionFromResult } from "./outcomes.ts";
 
 const CLEANUP_SETTLE_HOLD_SLACK_MS = 250;
@@ -650,6 +651,23 @@ export async function retryFactoryDelivery(
 	return recover(deps, taskId, { action: "retry_delivery", ...request }, options, gate);
 }
 
+function boundFactoryReviewPlanError(manifest: BootstrapManifest): string | undefined {
+	if (!manifest.factory_managed) return undefined;
+	try {
+		verifyManagedBoundReviewPlan(manifest.factory_managed, manifest.task_id, manifest.review_plan, manifest.pane_manifest);
+		if (!manifest.session_dir_removed) {
+			const localPath = join(manifest.session_dir, "manifest.json");
+			if (existsSync(localPath)) {
+				const local = readRegularJsonNoSymlink<BootstrapManifest>(localPath, "run manifest.json");
+				verifyManagedBoundReviewPlan(manifest.factory_managed, manifest.task_id, local.review_plan, local.pane_manifest);
+			}
+		}
+		return undefined;
+	} catch (error) {
+		return errorMessage(error);
+	}
+}
+
 /** Inspect (read-only) or repair the delivery of chain handoffs from saved evidence; see recovery.ts. Repair holds the run lock, so it is serialized with launch, report and cleanup. */
 export async function recover(
 	deps: RepairCleanupDeps,
@@ -669,7 +687,7 @@ export async function recover(
 	if (request.action === "inspect") {
 		assertSafeManagedFallbackManifest(deps, taskId, options.cwd);
 		const manifest = observeManifest(deps, deps.store.load(taskId, options.cwd, true));
-		return inspectRun(manifest, select(manifest));
+		return inspectRun(manifest, select(manifest), Date.now(), boundFactoryReviewPlanError(manifest));
 	}
 	if (request.action !== "retry_delivery") throw new Error('action must be "inspect" or "retry_delivery"');
 	if (!factoryGate) assertDirectRunMutationAllowed(deps, taskId, "bootstrap_recover retry_delivery", options.cwd);
@@ -679,6 +697,17 @@ export async function recover(
 		// Factory authority never repairs or resumes the run: it reads it as observed and redelivers only the one handoff.
 		const manifest = factoryGate ? observeManifest(deps, loaded) : reconcileRun(deps, loaded, true);
 		factoryGate?.();
+		const boundError = boundFactoryReviewPlanError(manifest);
+		if (boundError) {
+			return {
+				task_id: taskId,
+				action: "retry_delivery",
+				assessments: [],
+				record_errors: [boundError],
+				refused: `${boundError}. Nothing was sent`,
+				next_steps: [`Inspect the bound factory version and run manifest before deciding on a new run.`],
+			};
+		}
 		const recordProblems = new Map<string, string>();
 		const edges = chainEdges(manifest, select(manifest), recordProblems);
 		if (recordProblems.size) return {

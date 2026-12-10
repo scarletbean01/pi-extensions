@@ -11,7 +11,7 @@ import { notification, runFixture, serviceFixture, workerFromConfig } from "./te
 
 const model = { provider: "test-provider", id: "test-model", thinkingLevel: "medium" as const };
 
-test("direct-run dry-run and launch bind structured_review, reject invalid opt-ins and collisions, and Factory publication rejects it loudly", async t => {
+test("direct-run dry-run and launch bind structured_review, reject invalid opt-ins and collisions, and Factory publication validates it", async t => {
 	const f = serviceFixture(t, ["implementer", "reviewer"]);
 	const baseBuild = { node_id: "build", persona: "implementer", sub_task: "Build the feature" };
 
@@ -206,27 +206,29 @@ test("direct-run dry-run and launch bind structured_review, reject invalid opt-i
 	assert.equal(explicitFalsePlan.fingerprint, plainPlan.fingerprint);
 	assert.notEqual(optedInPlan.fingerprint, plainPlan.fingerprint);
 
-	// 5. Factory publication must reject structured_review loudly until Ticket 02 lands
+	// 5. Factory publication accepts valid structured_review opt-ins (and normalizes false), while rejecting invalid ones
 	const statePath = join(f.root, "factories.sqlite");
 	const coordPath = join(f.root, "factory-coordination.sqlite");
 	const ops = factoryOperations(statePath, f.service, { coordinationPath: coordPath });
-	assert.throws(
-		() => ops({ action: "publish", name: "sr-rejected", draft: customRequest, sessionModel: model }),
-		/structured_review/i,
-	);
-	assert.throws(
-		() => f.service.prepareDefinition(customRequest, model),
-		/structured_review/i,
-	);
+	const factoryPublished = ops({ action: "publish", name: "sr-accepted", draft: customRequest, sessionModel: model });
+	assert.equal(factoryPublished.current_version, "v1");
+	const preparedFalse = f.service.prepareDefinition({
+		...plainLoop,
+		agents: [
+			baseBuild,
+			{ node_id: "review", persona: "reviewer", sub_task: "Review", decision: { on_reject: "build", structured_review: false } },
+		],
+	}, model);
+	assert.equal(preparedFalse.agents[1]?.decision?.structured_review, undefined);
 	assert.throws(
 		() => f.service.prepareDefinition({
-			...plainLoop,
+			...customRequest,
 			agents: [
 				baseBuild,
-				{ node_id: "review", persona: "reviewer", sub_task: "Review", decision: { on_reject: "build", structured_review: false } },
+				{ node_id: "review", persona: "reviewer", sub_task: "Review", decision: { field: "findings", on_reject: "build", structured_review: true } },
 			],
 		}, model),
-		/structured_review/i,
+		/review.*findings/i,
 	);
 });
 

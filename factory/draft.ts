@@ -7,7 +7,7 @@ const PLAN_KEYS = "topology task goal acceptance_criteria constraints agents pro
 const AGENT_ONLY_SETTINGS = new Set(["persona", "name", "model", "thinking", "skills", "allowed_skills", "tools", "extensions", "context_files", "intervention"]);
 const COMMAND_ONLY_SETTINGS = new Set(["command", "args", "working_directory"]);
 const NODE_KEYS = "kind command args working_directory name persona node_id sub_task role ownership read_paths write_paths acceptance_criteria constraints output_contract required_checks step predecessor successor depends_on join_policy dependency_policy task_timeout_ms dependency_wait_timeout_ms decision intervention";
-const DECISION_KEYS = "field approve reject on_reject max_revisions on_exhausted reject_exit_codes";
+const DECISION_KEYS = "field approve reject on_reject max_revisions on_exhausted reject_exit_codes structured_review";
 const CONTRACT_KEYS = "required_fields properties require_artifacts required_artifact_paths required_checks";
 const PROPERTY_KEYS = "type required description min_length max_length enum";
 

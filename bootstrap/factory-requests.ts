@@ -415,9 +415,44 @@ export function verifyBoundReviewPlan(definition: BoundDirectionDefinition, plan
 		const lCodes = loop?.reject_exit_codes ?? [];
 		return !loop || !d || loop.field !== d.field || loop.approve !== d.approve || loop.reject !== d.reject ||
 			loop.target !== instance(d.on_reject) || loop.max_revisions !== d.max_revisions || loop.on_exhausted !== d.on_exhausted ||
+			Boolean(loop.structured_review) !== Boolean(d.structured_review) ||
+			(d.structured_review !== undefined && typeof d.structured_review !== "boolean") ||
+			(d.structured_review === true && (d.field === "findings" || d.reject_exit_codes !== undefined)) ||
 			dCodes.length !== lCodes.length || dCodes.some((c, index) => c !== lCodes[index]) ||
 			loop.members.length !== d.loop_body.length || d.loop_body.some((member, index) => instance(member) !== loop.members[index]);
 	})) throw new Error("Run decision does not match the bound definition");
+}
+
+/** Verify a run/worker `ReviewPlan` against its bound `factory_versions` definition (never falling back to current version). */
+export function verifyManagedBoundReviewPlan(
+	factoryManaged: { factory_id: string; input_id: string; attempt_id: string; bound_version: string; state_db_path: string },
+	taskId: string,
+	reviewPlan: ReviewPlan | undefined,
+	roster: ReadonlyArray<{ node_id: string; instance_id: string }>,
+	skipIfDecisionNode?: string,
+): void {
+	const db = openRequestDatabase(factoryManaged.state_db_path);
+	try {
+		db.exec("BEGIN");
+		const attempt = requireDirectionAttempt(db, {
+			factory_id: factoryManaged.factory_id,
+			input_id: factoryManaged.input_id,
+			attempt_id: factoryManaged.attempt_id,
+			task_id: taskId,
+			node_id: "",
+			node_attempt_id: "",
+		});
+		if (attempt.bound_version !== factoryManaged.bound_version) {
+			throw new Error(`Factory attempt bound_version ${attempt.bound_version} contradicts run bound_version ${factoryManaged.bound_version}`);
+		}
+		const definition = boundDirectionDefinition(db, attempt);
+		if (skipIfDecisionNode && definition.agents.some(agent => agent.node.node_id === skipIfDecisionNode && agent.decision)) {
+			return;
+		}
+		verifyBoundReviewPlan(definition, reviewPlan, roster);
+	} finally {
+		db.close();
+	}
 }
 
 /** Read the attempt's bound definition, never the current publication or a worker's claim. */

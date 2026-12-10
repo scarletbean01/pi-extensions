@@ -17,6 +17,7 @@ import {
 	type ArtifactMetadata, type TaskInputRecord, type UpstreamIndex,
 } from "./contracts.ts";
 import { requiredChecksOf } from "./evidence.ts";
+import { verifyManagedBoundReviewPlan } from "./factory-requests.ts";
 import { evaluateDecisionApprovalRiskLane, captureLaneSnapshot, laneBeforePath, prepareLaneSnapshot, writePreparedLaneSnapshot } from "./lanes.ts";
 import type { SnapshotOptions } from "./snapshot.ts";
 import { captureWriteScopeBefore, persistPreparedWriteScope, prepareWriteScopeCompletion, recordWriteScopeOnAttemptEnd, settleWriteScopeOnAbnormalEnd, writeScopeModeOf, type PreparedWriteScopeCompletion } from "./write-scope.ts";
@@ -1581,6 +1582,7 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 			if (isManagedWorker(incoming)) {
 				authoritativeBrief ??= verifyFactoryReleaseAuthority(incoming);
 				requireManagedTaskInput(incoming, authoritativeBrief);
+				verifyManagedBoundReviewPlan(incoming.factory_managed!, incoming.task_id, incoming.review_plan, incoming.roster ?? []);
 			} else {
 				verifyStandaloneTaskInput(incoming);
 			}

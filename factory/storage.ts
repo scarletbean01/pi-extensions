@@ -325,6 +325,8 @@ export type FactoryNodePolicySummary =
 		context_files?: { mode: "disabled" | "inherit"; note: string };
 		/** Present only for a node the definition opted in to ask a human for direction. */
 		intervention?: InterventionPolicy;
+		/** Present when an Agent decision node opted into structured review findings. */
+		structured_review?: true;
 	}
 	| {
 		kind: "command";
@@ -820,6 +822,7 @@ export function summarizeNodePolicies(definition: Definition): Record<string, Fa
 						: "No context-file policy recorded; loads repository context files at launch.",
 				},
 			...(agentEntry.node.intervention ? { intervention: agentEntry.node.intervention } : {}),
+			...(agentEntry.decision?.structured_review ? { structured_review: true as const } : {}),
 		};
 	}
 	return out;
