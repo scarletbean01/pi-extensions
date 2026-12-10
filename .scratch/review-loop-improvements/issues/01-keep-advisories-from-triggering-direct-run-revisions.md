@@ -4,7 +4,7 @@
 
 **Blocked by:** None (can start immediately).
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [x] Direct-run dry-run and launch accept eligible Agent Decision nodes with nonconflicting custom Verdict fields and values. Reject unsupported or malformed opt-ins and collisions with the reserved findings key. Legacy and non-opted-in loops, including Command decisions, behave as before. Until Factory support lands, Factory publication does not silently accept and discard the opt-in.
 - [x] Validate the spec's findings fields, required list, and size limits against the effective Verdict. Advisory-only or empty findings can approve if the existing gates pass. A valid blocker with rejection can revise; a mismatch or invalid list produces an actionable error with no saved Verdict, Handoff offer, or reservation. A corrected submission can route once in the same Attempt; explicit failure routes neither way. Do not add a retry cap.
