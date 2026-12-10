@@ -4,7 +4,7 @@
  * `passing`, `missing`, `failed`, `unverified` or `stale` (see outcomes.ts).
  */
 import type { EvidenceStatus } from "./outcomes.ts";
-import { reviewLoopFor, type ReviewPlan } from "./review-plan.ts";
+import { isFallbackInstance, reviewLoopFor, type ReviewPlan } from "./review-plan.ts";
 import type { WorkerConfig } from "./session-store.ts";
 import { evaluateApplicability, readVerificationRecords, type SnapshotOptions, type VerificationRecord } from "./verification.ts";
 
@@ -21,7 +21,7 @@ export function upstreamRequiredChecks(
 	const direct = source ? config.upstream_contracts?.[source] : undefined;
 	if (direct) return requiredChecksOf(direct);
 	const loop = source ? reviewLoopFor(config.review_plan, source) : undefined;
-	const fallbackTarget = loop?.fallback?.instance_id === source ? config.upstream_contracts?.[loop.target] : undefined;
+	const fallbackTarget = isFallbackInstance(loop, source) ? config.upstream_contracts?.[loop!.target] : undefined;
 	return fallbackTarget ? requiredChecksOf(fallbackTarget) : [];
 }
 

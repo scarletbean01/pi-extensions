@@ -10,7 +10,7 @@ import { readDecisionDirection } from "./factory-requests.ts";
 import { assessRiskLane, closedLaneBlockedDetails, verifyLoopRequiredChecks } from "./lanes.ts";
 import { decideAdmission, effectiveDependencyPolicy, executionFromResult, type AdmissionDecision, type CauseRef, type NodeExecution } from "./outcomes.ts";
 import { ownershipPath, parseOwnershipRecord, type OwnershipAdmissionRecord, type OwnershipWaitDetail } from "./ownership.ts";
-import { attemptKey, attemptNumber, blockedReviewForwardEdge, readFinalization, reviewLoopFor, reviewRoutes, reviewVerdict, type ReviewLoop } from "./review-loop.ts";
+import { attemptKey, attemptNumber, blockedReviewForwardEdge, isFallbackInstance, readFinalization, reviewLoopFor, reviewRoutes, reviewVerdict, type ReviewLoop } from "./review-loop.ts";
 import { verifyLaunchTimeEvidenceAtAdmission } from "./launch-evidence.ts";
 import { parseTaskInput, sha256Text, taskInputPath, type TaskInputRecord } from "./contracts.ts";
 import {
@@ -65,8 +65,8 @@ export function sourceNode(config: WorkerConfig, sourceInstanceId: string): stri
 	const direct = config.roster?.find(member => member.instance_id === sourceInstanceId)?.node_id;
 	if (direct) return direct;
 	const loop = reviewLoopFor(config.review_plan, sourceInstanceId);
-	if (loop?.fallback?.instance_id === sourceInstanceId) {
-		return config.roster?.find(member => member.instance_id === loop.target)?.node_id ?? loop.on_reject;
+	if (isFallbackInstance(loop, sourceInstanceId)) {
+		return config.roster?.find(member => member.instance_id === loop!.target)?.node_id ?? loop!.on_reject;
 	}
 	return sourceInstanceId;
 }
@@ -80,12 +80,12 @@ export function sourceExpectation(config: WorkerConfig, sourceInstanceId: string
 	let member = config.roster?.find(item => item.instance_id === sourceInstanceId);
 	if (!member) {
 		const loop = reviewLoopFor(config.review_plan, sourceInstanceId);
-		if (loop?.fallback?.instance_id === sourceInstanceId) {
-			const targetMember = config.roster?.find(item => item.instance_id === loop.target);
+		if (isFallbackInstance(loop, sourceInstanceId)) {
+			const targetMember = config.roster?.find(item => item.instance_id === loop!.target);
 			member = {
 				instance_id: sourceInstanceId,
-				node_id: targetMember?.node_id ?? loop.on_reject,
-				persona_name: loop.fallback.persona,
+				node_id: targetMember?.node_id ?? loop!.on_reject,
+				persona_name: loop!.fallback!.persona,
 				sub_task: targetMember?.sub_task ?? "",
 				kind: "agent",
 			};

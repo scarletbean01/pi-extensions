@@ -7,7 +7,7 @@
  * else that is uncertain (claimed but unfinished work, execution without a receipt, unreadable evidence) is `needs_attention`: it is
  * reported with its evidence and nothing is replayed or overwritten.
  */
-import { attemptKey, attemptNumber, blockedReviewForwardEdge, deadLoopMembers, readEscalation, readFinalization, revisionReserved, reviewLoopFor, reviewVerdict, type ReviewPlan } from "./review-loop.ts";
+import { attemptKey, attemptNumber, blockedReviewForwardEdge, deadLoopMembers, readEscalation, readFinalization, revisionReserved, reviewLoopFor, reviewVerdict, syntheticFallbackLaunch, type ReviewPlan } from "./review-loop.ts";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import {
@@ -662,28 +662,6 @@ export interface RecoveryReport {
 	next_steps: string[];
 }
 
-const syntheticFallbackLaunch = (
-	plan: ReviewPlan,
-	target: AgentLaunch,
-	loop: NonNullable<ReturnType<typeof reviewLoopFor>>,
-	escalation: NonNullable<ReturnType<typeof readEscalation>>,
-): AgentLaunch => ({
-	...target,
-	instance_id: escalation.fallback_instance_id,
-	persona_name: escalation.fallback_persona,
-	label: `${target.node_id} (${escalation.fallback_persona})`,
-	expected_coms_name: escalation.fallback_instance_id,
-	expected_model: escalation.fallback_model ?? target.expected_model,
-	attempt_id: attemptKey(plan, escalation.fallback_instance_id, escalation.fallback_attempt),
-	predecessor: loop.reviewer,
-	successor: loop.reviewer,
-	status: escalation.phase === "failed" ? "closed" : "launch_submitted",
-	tab_id: escalation.tab_id,
-	pane_id: escalation.pane_id,
-	terminal_id: escalation.terminal_id,
-	host_ref: escalation.host_ref,
-});
-
 function reviewEdges(manifest: BootstrapManifest, destinations: AgentLaunch[], problems: Map<string, string>): Array<{ source: AgentLaunch; destination: AgentLaunch }> {
 	const plan = manifest.review_plan!;
 	const find = (instance: string) => manifest.pane_manifest.find(entry => entry.instance_id === instance);
@@ -744,7 +722,7 @@ function reviewEdges(manifest: BootstrapManifest, destinations: AgentLaunch[], p
 			if (escalation) {
 				edges.push({
 					source: { ...reviewer, attempt_id: attemptKey(plan, reviewer.instance_id, escalation.trigger_attempt) },
-					destination: syntheticFallbackLaunch(plan, destination, destLoop, escalation),
+					destination: syntheticFallbackLaunch(manifest.task_id, plan, destination, destLoop, escalation),
 				});
 			}
 		}
@@ -753,7 +731,7 @@ function reviewEdges(manifest: BootstrapManifest, destinations: AgentLaunch[], p
 			const escalation = readRecord(destination, () => readEscalation(manifest.session_dir, manifest.task_id, destLoop));
 			if (target && escalation) {
 				edges.push({
-					source: syntheticFallbackLaunch(plan, target, destLoop, escalation),
+					source: syntheticFallbackLaunch(manifest.task_id, plan, target, destLoop, escalation),
 					destination: { ...destination, attempt_id: attemptKey(plan, destination.instance_id, escalation.fallback_attempt) },
 				});
 			}

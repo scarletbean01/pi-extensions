@@ -1,5 +1,5 @@
 /** Bounded shared briefs, immutable task inputs, upstream-results index, output contracts and admission validation. */
-import { attemptKey, reviewLoopFor } from "./review-plan.ts";
+import { attemptKey, isFallbackInstance, reviewLoopFor } from "./review-plan.ts";
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -1301,7 +1301,7 @@ export function validateUpstreamAdmission(params: {
 	}
 	if (predecessor.result.status === "failure") return blockers;
 	const loop = reviewLoopFor(config.review_plan, predId);
-	const contractId = loop?.fallback?.instance_id === predId ? loop.target : predId;
+	const contractId = isFallbackInstance(loop, predId) ? loop!.target : predId;
 	const upstreamEntry = config.upstream_contracts?.[predId] ?? config.upstream_contracts?.[contractId];
 	const upstreamContract = upstreamEntry?.output_contract;
 	if (upstreamContract) {

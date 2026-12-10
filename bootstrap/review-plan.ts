@@ -18,9 +18,23 @@ export interface ReviewPlan {
 	loops: ReviewLoop[];
 }
 
+export const ESCALATION_ACTIVE_PHASES = [
+	"committed",
+	"fencing_original",
+	"launching",
+	"admitted",
+	"completed",
+	"failed",
+	"uncertain",
+] as const;
+export type EscalationPhase = typeof ESCALATION_ACTIVE_PHASES[number];
+
 export const attemptNumber = (id?: string): number => Number(id?.split(".").at(-1) ?? 1);
 export const attemptKey = (plan: ReviewPlan | undefined, instance: string, attempt = 1): string =>
 	plan ? `${instance}.${attempt}` : instance;
+
+export const fallbackAttemptNumber = (loop: Pick<ReviewLoop, "max_revisions">): number =>
+	loop.max_revisions + 2;
 
 export const fallbackInstanceForTarget = (targetInstance: string): string => `${targetInstance}-fallback`;
 
@@ -28,7 +42,7 @@ export const isFallbackInstance = (loop: ReviewLoop | undefined, instance: strin
 	loop?.fallback?.instance_id === instance;
 
 export const reviewLoopFor = (plan: ReviewPlan | undefined, instance: string) =>
-	plan?.loops.find(loop => loop.members.includes(instance) || loop.fallback?.instance_id === instance);
+	plan?.loops.find(loop => loop.members.includes(instance) || isFallbackInstance(loop, instance));
 
 function validStringList(value: unknown): boolean {
 	return Array.isArray(value) && value.every(item => typeof item === "string" && item.length > 0);

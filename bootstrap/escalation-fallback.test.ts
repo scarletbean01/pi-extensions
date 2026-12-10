@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import test from "node:test";
 import { join } from "node:path";
+import { evaluateDecisionApprovalRiskLane } from "./lanes.ts";
 import { handoffClaimPath, handoffOfferPath } from "./handoff.ts";
 import { readBoundFallbackSpec } from "./launch.ts";
 import {
@@ -9,7 +10,8 @@ import {
 } from "./reporting.ts";
 import {
 	attemptKey, commitEscalation, escalationPath, readEscalation, readFinalization,
-	reserveRevision, reviewBudgetSummary, revisionCapacity,
+	reserveRevision, reviewBudgetSummary, reviewRoutes, reviewVerdict, revisionCapacity,
+	updateEscalation,
 } from "./review-loop.ts";
 import { atomicJson, readJson } from "./session-store.ts";
 import {
@@ -564,7 +566,30 @@ test("missing prerequisite fails explicitly without substitution; uncertain term
 	assert.equal(failedStart.escalation?.phase, "failed", `Test 5 escalation: ${JSON.stringify(failedStart.escalation)}`);
 	assert.match(failedStart.escalation?.error ?? "", /fb-ext\.ts|ENOENT|no such file/i);
 	assert.equal(existsSync(join(runMissing.session_dir, "a1-build-fallback.ready.json")), false);
-	assert.equal(failedStart.worker_errors.some(e => /fb-ext\.ts|Fallback startup rejected/i.test(e)), true);
+	assert.deepEqual(failedStart.worker_errors, []);
+	assert.deepEqual(failedStart.pending, []);
+	assert.equal(failedStart.outcome.state, "failed");
+	assert.equal(failedStart.outcome.terminal, true);
+	assert.equal(failedStart.agents.every(a => a.finalized), true);
+	const failedFinalization = readFinalization(runMissing.session_dir, runMissing.task_id, runMissing.review_plan!.loops[0]!, mByNode.get("review")!.instance_id);
+	assert.equal(failedFinalization?.finalized_by, "dispatcher");
+	assert.equal(failedFinalization?.exhausted?.state, "failed");
+	assert.match(failedFinalization?.exhausted?.reason ?? "", /fb-ext\.ts|ENOENT|no such file/i);
+	const failedOutcomeText = formatRunOutcome(failedStart.outcome, failedStart.agents, failedStart.escalation);
+	assert.equal(failedStart.escalation?.admitted, false);
+	assert.equal(failedStart.escalation?.started_attempts, 0);
+	assert.match(failedOutcomeText, /Run outcome: failed/);
+	assert.match(failedOutcomeText, /phase=failed;.*admitted=no; attempts=0 started.*error=Fallback startup rejected without substitution/i);
+
+	const failedReport = await fMissing.service.report(runMissing.task_id, undefined, true, buildMarkdownReport);
+	const failedDigest = formatReportDigest(failedReport.results, { runOutcome: failedOutcomeText, escalation: failedStart.escalation });
+	assert.match(failedDigest, /Run outcome: failed/);
+	assert.match(failedDigest, /phase=failed/);
+	assert.match(failedDigest, /fb-ext\.ts|ENOENT|no such file|Fallback startup rejected without substitution/i);
+	const failedMd = readFileSync(failedReport.report_md!, "utf8");
+	assert.match(failedMd, /phase=failed/);
+	assert.match(failedMd, /run outcome: failed/);
+	assert.match(failedMd, /fb-ext\.ts|ENOENT|no such file|Fallback startup rejected without substitution/i);
 
 	// 2. Uncertain original builder termination keeps ownership held and fails closed as needs_attention
 	const fUncertain = serviceFixture(t, ["implementer", "reviewer", "stronger", "docwriter"]);
@@ -680,4 +705,215 @@ test("missing prerequisite fails explicitly without substitution; uncertain term
 	assert.equal(crashStatus.outcome.state, "needs_attention");
 	await rDocs.beforeStart();
 	assert.equal(fRec.service.status(runRec.task_id).agents.find(a => a.node_id === "docs")?.ownership_status, "held_uncertain");
+});
+
+test("interrupted escalation during fencing_original or launching before ready file surfaces as needs_attention without starting a second writer", async t => {
+	for (const interruptedPhase of ["fencing_original", "launching"] as const) {
+		const f = serviceFixture(t, ["implementer", "reviewer", "stronger", "docwriter"]);
+		writeStrongerPersona(f.cwd);
+		const run = await f.service.generate({
+			topology: "graph",
+			task: `Interrupted escalation at ${interruptedPhase}`,
+			project_cwd: f.cwd,
+			agents: [
+				{ node_id: "build", persona: "implementer", write_paths: ["src/**"], sub_task: "Build" },
+				{
+					node_id: "review",
+					persona: "reviewer",
+					depends_on: ["build"],
+					sub_task: "Review",
+					decision: { on_reject: "build", max_revisions: 1, structured_review: true, fallback: { persona: "stronger" } },
+				},
+				{ node_id: "docs", persona: "docwriter", write_paths: ["src/**"], sub_task: "Docs" },
+			],
+		}, model);
+		const byNode = new Map(run.pane_manifest.map(e => [e.node_id, e]));
+		const build = workerFromConfig(t, join(run.session_dir, `${byNode.get("build")!.instance_id}.config.json`));
+		const review = workerFromConfig(t, join(run.session_dir, `${byNode.get("review")!.instance_id}.config.json`));
+		const docs = workerFromConfig(t, join(run.session_dir, `${byNode.get("docs")!.instance_id}.config.json`));
+		await build.start(); await review.start(); await docs.start();
+		await build.beforeStart(); await build.complete({ status: "success", summary: "b1", detail: "b1" });
+		await deliver(build, review);
+		await review.complete({ status: "success", summary: "r1", detail: "r1", outputs: { verdict: "changes_requested", findings: [blockerFinding("Fix 1")] } });
+		await deliver(review, build);
+		await build.complete({ status: "success", summary: "b2", detail: "b2" });
+		await deliver(build, review);
+		await review.complete({ status: "success", summary: "r2", detail: "r2", outputs: { verdict: "changes_requested", findings: [blockerFinding("Fix 2")] } });
+
+		const loop = run.review_plan!.loops[0]!;
+		updateEscalation(run.session_dir, run.task_id, loop, () => ({ phase: interruptedPhase }));
+		assert.equal(existsSync(join(run.session_dir, "a1-build-fallback.ready.json")), false);
+
+		// Passive status immediately surfaces uncertainty as needs_attention and holds overlapping ownership.
+		const passive = f.service.status(run.task_id);
+		assert.equal(passive.escalation?.phase, "uncertain", `${interruptedPhase} passive escalation`);
+		assert.equal(passive.outcome.state, "needs_attention", `${interruptedPhase} passive outcome`);
+		assert.equal(passive.agents.find(a => a.node_id === "docs")?.ownership_status, "held_uncertain");
+
+		// statusWithCleanup transitions durable escalation phase to uncertain and never starts a fallback writer.
+		const cleaned = await f.service.statusWithCleanup(run.task_id);
+		assert.equal(cleaned.escalation?.phase, "uncertain");
+		assert.equal(cleaned.outcome.state, "needs_attention");
+		assert.equal(cleaned.agents.find(a => a.node_id === "docs")?.ownership_status, "held_uncertain");
+		assert.equal(readEscalation(run.session_dir, run.task_id, loop)?.phase, "uncertain");
+		assert.equal(existsSync(join(run.session_dir, "a1-build-fallback.config.json")), false);
+		assert.equal(existsSync(join(run.session_dir, "a1-build-fallback.ready.json")), false);
+		assert.equal(reviewBudgetSummary(run.session_dir, run.task_id, run.review_plan!).committed_fallback_attempts, 2);
+
+		await docs.beforeStart();
+		assert.equal(docs.aborts > 0, true);
+		let wakes = 0;
+		const rec = await f.service.recover(run.task_id, { action: "retry_delivery", agent: "build" }, {
+			senderSession: "session-dispatcher",
+			wake: async () => { wakes++; },
+		});
+		assert.equal(wakes, 0);
+		assert.ok(rec.refused);
+	}
+});
+
+test("closed risk lane in Direct run blocks fallback approval without waiving checks or inheriting approval; human-bound rejection seam triggers fallback and enforces fresh approval", async t => {
+	// 1. Direct-run closed-lane + required_checks: rejection at loop_limit starts fallback with no extra confirmation,
+	//    and fallback reviewer approval cannot bypass closed lane or missing checks.
+	const f = serviceFixture(t, ["implementer", "reviewer", "stronger", "reporter"]);
+	writeStrongerPersona(f.cwd);
+	mkdirSync(join(f.cwd, "auth"), { recursive: true });
+	writeFileSync(join(f.cwd, "auth", "token.ts"), "export const secret = 1;\n");
+	mkdirSync(join(f.cwd, ".pi"), { recursive: true });
+	writeFileSync(join(f.cwd, ".pi", "bootstrap.json"), JSON.stringify({
+		lanes: { contained: ["src/**"], closed: ["auth/**"] },
+	}));
+
+	const run = await f.service.generate({
+		topology: "graph",
+		task: "Closed risk lane on fallback review attempt",
+		project_cwd: f.cwd,
+		agents: [
+			{ node_id: "build", persona: "implementer", required_checks: ["tests"], sub_task: "Update auth token" },
+			{
+				node_id: "review",
+				persona: "reviewer",
+				depends_on: ["build"],
+				required_checks: ["audit"],
+				sub_task: "Review auth token",
+				decision: { on_reject: "build", max_revisions: 1, structured_review: true, fallback: { persona: "stronger" } },
+			},
+			{ node_id: "publish", persona: "reporter", depends_on: ["review"], sub_task: "Publish" },
+		],
+	}, model);
+	const byNode = new Map(run.pane_manifest.map(e => [e.node_id, e]));
+	const build = workerFromConfig(t, join(run.session_dir, `${byNode.get("build")!.instance_id}.config.json`));
+	const review = workerFromConfig(t, join(run.session_dir, `${byNode.get("review")!.instance_id}.config.json`));
+	const pub = workerFromConfig(t, join(run.session_dir, `${byNode.get("publish")!.instance_id}.config.json`));
+	f.onTabClose.set(byNode.get("build")!.tab_id!, () => build.shutdown("quit"));
+	await build.start(); await review.start(); await pub.start();
+
+	await build.beforeStart();
+	writeFileSync(join(f.cwd, "auth", "token.ts"), "export const secret = 2;\n");
+	await build.verify({ action: "start", check_id: "tests" });
+	await build.verify({ action: "finish", check_id: "tests", result: "pass" });
+	await build.complete({ status: "success", summary: "b1 closed edit", detail: "b1" });
+	await deliver(build, review);
+	await review.verify({ action: "start", check_id: "audit" });
+	await review.verify({ action: "finish", check_id: "audit", result: "pass" });
+	await review.complete({ status: "success", summary: "r1 reject", detail: "r1", outputs: { verdict: "changes_requested", findings: [blockerFinding("Fix auth 1")] } });
+	await deliver(review, build);
+	await build.verify({ action: "start", check_id: "tests" });
+	await build.verify({ action: "finish", check_id: "tests", result: "pass" });
+	await build.complete({ status: "success", summary: "b2", detail: "b2" });
+	await deliver(build, review);
+	await review.verify({ action: "start", check_id: "audit" });
+	await review.verify({ action: "finish", check_id: "audit", result: "pass" });
+	await review.complete({ status: "success", summary: "r2 reject at loop_limit", detail: "r2", outputs: { verdict: "changes_requested", findings: [blockerFinding("Fix auth 2")] } });
+
+	const postLaunch = await f.service.statusWithCleanup(run.task_id);
+	assert.equal(postLaunch.escalation?.phase, "launching");
+	const fb = workerFromConfig(t, join(run.session_dir, "a1-build-fallback.config.json"), strongerWorkerOverrides);
+	await fb.start();
+	await fb.deliverFollowUps();
+	await fb.verify({ action: "start", check_id: "tests" });
+	await fb.verify({ action: "finish", check_id: "tests", result: "pass" });
+	await fb.complete({ status: "success", summary: "fb fixed auth", detail: "fb" });
+	await deliver(fb, review);
+	await review.verify({ action: "start", check_id: "audit" });
+	await review.verify({ action: "finish", check_id: "audit", result: "pass" });
+
+	// Closed-lane approval in Direct run (not intervention-enabled) settles blocked rather than waiving closed lane.
+	const blockedClose = await review.complete({
+		status: "success",
+		summary: "Try approving closed-lane fallback change",
+		detail: "clean",
+		outputs: { verdict: "approve", findings: [] },
+	}) as { details?: { status?: string }; content: Array<{ text: string }> };
+	assert.equal(blockedClose.details?.status, "blocked");
+	assert.match(blockedClose.content[0].text, /closed risk lane/i);
+	const finalStatus = f.service.status(run.task_id);
+	assert.equal(finalStatus.agents.find(a => a.node_id === "review")?.execution, "blocked");
+	assert.equal(finalStatus.agents.find(a => a.node_id === "publish")?.execution, "blocked");
+
+	// 2. Existing supported seams:
+	//    (a) A human-bound rejection with a Blocker finding at loop_limit triggers fallback routing & commit.
+	const loop = run.review_plan!.loops[0]!;
+	const humanBoundRejection = {
+		agent_name: "reviewer",
+		status: "success" as const,
+		summary: "Human requested revision",
+		detail: "Human revision guidance (dir_1): Harden token check\n\nReviewer detail:\nAuth guard still weak",
+		outputs: { verdict: "changes_requested", findings: [blockerFinding("Auth guard still weak")] },
+	};
+	assert.equal(reviewVerdict(loop, humanBoundRejection), "reject");
+	const capDir = join(f.root, "human-seam-cap");
+	mkdirSync(capDir, { recursive: true });
+	const escCommit = await commitEscalation(capDir, run.task_id, run.review_plan!, loop, loop.max_revisions + 1, "h-human-1", false);
+	assert.ok(escCommit.record);
+	assert.deepEqual(
+		reviewRoutes(
+			capDir,
+			{ run_id: run.task_id, node_id: "review", persona_name: "reviewer", instance_id: loop.reviewer, attempt_id: `${loop.reviewer}.${loop.max_revisions + 1}` },
+			run.review_plan!,
+			humanBoundRejection,
+			[byNode.get("publish")!.instance_id],
+		),
+		[{ instance: loop.fallback!.instance_id!, attempt: 3 }],
+	);
+
+	//    (b) On the fallback reviewer attempt (attempt 3), evaluateDecisionApprovalRiskLane requires fresh
+	//        human approval (cannot inherit attempt 1/2 approval) and never waives fallback/reviewer required checks.
+	const intervention = {
+		choices: [
+			{ choice_id: "ship", label: "Approve", route: "approve" as const },
+			{ choice_id: "revise", label: "Revise", route: "reject" as const },
+		],
+	};
+	const upstreamContracts = {
+		[loop.target]: { required_checks: ["tests"] },
+		[loop.reviewer]: { required_checks: ["audit"] },
+	};
+	const commonLaneParams = {
+		sessionDir: run.session_dir,
+		runId: run.task_id,
+		projectCwd: f.cwd,
+		lanes: run.lanes!,
+		reviewPlan: run.review_plan,
+		loopMembers: loop.members,
+		reviewerInstance: loop.reviewer,
+		nodeId: "review",
+		instanceId: loop.reviewer,
+		attempt: 3,
+		factoryManaged: true,
+		intervention,
+		requiredChecks: ["audit"],
+		upstreamContracts,
+	};
+	// Without fresh human approval on attempt 3 -> needs_human (no inherited approval).
+	const noInheritedApproval = evaluateDecisionApprovalRiskLane({ ...commonLaneParams, decisionApprovedByHuman: false });
+	assert.equal(noInheritedApproval.outcome, "needs_human");
+
+	// Fresh human approval on attempt 3 still cannot waive missing/stale required checks on fallback builder!
+	rmSync(join(run.session_dir, "a1-build-fallback.3.verification.json"), { force: true });
+	const noWaivedChecks = evaluateDecisionApprovalRiskLane({ ...commonLaneParams, decisionApprovedByHuman: true });
+	assert.equal(noWaivedChecks.outcome, "check_blockers");
+	if (noWaivedChecks.outcome === "check_blockers") {
+		assert.match(noWaivedChecks.message, /tests.*a1-build-fallback/i);
+	}
 });

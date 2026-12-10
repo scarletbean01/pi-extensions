@@ -49,9 +49,9 @@ import {
 import { instanceForNode } from "./planning.ts";
 import {
 	attemptAuthorized, attemptClaimedOrStarted, attemptKey, attemptNumber, blockedReviewForwardEdge,
-	finalizedReviewRejection, finalizePath, readEscalation, readFinalization, readLoopTransition,
-	revisionCapacity, revisionExhaustionReason, revisionReserved, reviewLoopFor, reviewRoutes,
-	reviewVerdict, type EscalationRecord, type ReviewLoop,
+	fallbackAttemptNumber, finalizedReviewRejection, finalizePath, interruptedEscalationReason,
+	readEscalation, readFinalization, readLoopTransition, revisionCapacity, revisionExhaustionReason,
+	revisionReserved, reviewLoopFor, reviewRoutes, reviewVerdict, type EscalationRecord, type ReviewLoop,
 } from "./review-loop.ts";
 import {
 	assertNoSymlinkPath, assertSimpleIdentifier, assertTaskId, commandProcessGroupPath,
@@ -173,7 +173,7 @@ export interface ReadOnlyReport {
 	phase: string;
 	/** The run's own outcome (from every node), never recomputed from the entries that have results. */
 	outcome: RunOutcome;
-	escalation?: EscalationStatus;
+	escalation?: ReportEscalationSummary;
 	agents: AgentState[];
 	results: ReportEntry[];
 	/** Nodes with neither a recorded result nor a not-executed record. */
@@ -185,8 +185,6 @@ export interface ReadOnlyReport {
 	manifest: BootstrapManifest;
 }
 
-export type EscalationStatus = ReportEscalationSummary;
-
 export interface RunStatus {
 	manifest: BootstrapManifest;
 	results: BootstrapResult[];
@@ -195,7 +193,7 @@ export interface RunStatus {
 	worker_errors: string[];
 	agents: AgentState[];
 	outcome: RunOutcome;
-	escalation?: EscalationStatus;
+	escalation?: ReportEscalationSummary;
 	steering?: SteeringProjection;
 	cleanup_wait_reason?: string;
 }
@@ -772,7 +770,7 @@ export function reviewAttempt(
 	number: number,
 	loop: ReviewLoop,
 ): ReportReviewHistory["attempts"][number] | undefined {
-	const isFallbackAttempt = Boolean(loop.fallback?.instance_id && number === loop.max_revisions + 2);
+	const isFallbackAttempt = Boolean(loop.fallback?.instance_id && number === fallbackAttemptNumber(loop));
 	const isFallbackBuilder = Boolean(isFallbackAttempt && entry.instance_id === loop.target);
 	const actorInstance = isFallbackBuilder ? loop.fallback!.instance_id! : entry.instance_id;
 	const actorPersona = isFallbackBuilder ? loop.fallback!.persona : entry.persona_name;
@@ -850,8 +848,9 @@ export function resolveAgentOwnershipStatus(params: {
 	state: AgentState;
 	workerErrors: string[];
 	now: number;
+	runLockHeld?: boolean;
 }): void {
-	const { manifest, entry, label, roster, completion, disposition, state, workerErrors, now } = params;
+	const { manifest, entry, label, roster, completion, disposition, state, workerErrors, now, runLockHeld } = params;
 	const ownFile = ownershipPath(manifest.session_dir, entry.instance_id);
 	if (!entry.write_paths?.length && !entry.read_paths?.length && !entry.ownership_wait_for?.length && !existsSync(ownFile)) return;
 	let ownRecord: OwnershipAdmissionRecord | undefined;
@@ -878,6 +877,7 @@ export function resolveAgentOwnershipStatus(params: {
 			instanceId: entry.instance_id,
 			roster,
 			nowMs: now,
+			runLockHeld,
 		});
 		if (!evalOwn.admitted) {
 			state.ownership_waiting_on = evalOwn.waiting_on;
@@ -1104,7 +1104,7 @@ export function evaluateAutomaticCleanup(
 		}
 		try {
 			const attempt = attemptNumber(agent.attempt_id);
-			const isFallbackTargetAttempt = Boolean(loop?.target === entry.instance_id && loop.fallback?.instance_id && attempt === loop.max_revisions + 2);
+			const isFallbackTargetAttempt = Boolean(loop?.target === entry.instance_id && loop.fallback?.instance_id && attempt === fallbackAttemptNumber(loop));
 			const actorInstance = isFallbackTargetAttempt ? loop!.fallback!.instance_id! : entry.instance_id;
 			const actorPersona = isFallbackTargetAttempt ? loop!.fallback!.persona : entry.persona_name;
 			const actorEntry = { ...entry, instance_id: actorInstance, persona_name: actorPersona };
@@ -1574,7 +1574,8 @@ export function observeRunStatus(
 				workerErrors.push(`${label}: ${state.error}`);
 			}
 		}
-		if (available) resolveAgentOwnershipStatus({ manifest, entry, label, roster, completion, disposition, state, workerErrors, now });
+		const runLockHeld = available ? lockHeld(join(deps.store.indexRoot, manifest.task_id)) : false;
+		if (available) resolveAgentOwnershipStatus({ manifest, entry, label, roster, completion, disposition, state, workerErrors, now, runLockHeld });
 		if (completion) {
 			if (state.task_timeout_ms !== undefined) state.deadline_exceeded = false;
 			results.push({ ...completion.result, node_id: entry.node_id });
@@ -1955,7 +1956,7 @@ export function observeRunStatus(
 			}
 		}
 	}
-	let runEscalation: EscalationStatus | undefined;
+	let runEscalation: ReportEscalationSummary | undefined;
 	const stateByInstance = new Map(agents.map(agent => [agent.instance_id, agent]));
 	const settledPending = new Set<string>();
 	if (available) for (const loop of manifest.review_plan?.loops ?? []) {
@@ -2054,6 +2055,12 @@ export function observeRunStatus(
 					const fbResFile = resultPath(manifest.session_dir, fbAttKey);
 					const fbDispFile = dispositionPath(manifest.session_dir, fbAttKey);
 					const fbErrFile = join(manifest.session_dir, `${fbAttKey}.error.json`);
+					const interruptedReason = interruptedEscalationReason(
+						manifest.session_dir,
+						esc,
+						lockHeld(join(deps.store.indexRoot, manifest.task_id)),
+						existsSync(handoffClaimPath(manifest.session_dir, fbAttKey, loop.reviewer)),
+					);
 					if (existsSync(fbResFile)) {
 						try {
 							const fbComp = parseCompletion(readJson<unknown>(fbResFile), {
@@ -2083,8 +2090,8 @@ export function observeRunStatus(
 							if (!pending.includes(targetState.node_id)) pending.push(targetState.node_id);
 						}
 					} else if (!revDecision) {
-						if (esc.phase === "uncertain") {
-							const reason = esc.error ?? "Fallback escalation state is uncertain";
+						if (esc.phase === "uncertain" || interruptedReason) {
+							const reason = interruptedReason ?? esc.error ?? "Fallback escalation state is uncertain";
 							targetState.error ??= reason;
 							targetState.execution = "needs_attention";
 							targetState.execution_reason = reason;
@@ -2143,9 +2150,9 @@ export function observeRunStatus(
 					}
 					if (revDecision?.exhausted?.state === "failed" && revState && revEntry) {
 						if (esc.phase === "failed" && !existsSync(fbResFile) && !existsSync(resultPath(manifest.session_dir, `${esc.reviewer}.${esc.fallback_attempt}`))) {
-							revState.execution = "failed";
-							revState.execution_reason = revDecision.exhausted.reason;
-							revState.parked = false;
+							targetState.execution = "failed";
+							targetState.execution_reason = revDecision.exhausted.reason;
+							targetState.parked = false;
 							settledPending.add(revState.node_id);
 							settledPending.add(targetState.node_id);
 							unsettledReviews.delete(revState.node_id);
@@ -2155,8 +2162,22 @@ export function observeRunStatus(
 				}
 				const finalized = Boolean(revDecision);
 				if (esc) {
-					const fbStarted = attemptClaimedOrStarted(manifest.session_dir, esc.fallback_instance_id, esc.fallback_attempt);
-					const revStarted = attemptClaimedOrStarted(manifest.session_dir, esc.reviewer, esc.fallback_attempt);
+					const fbAttKey = attemptKey(manifest.review_plan, esc.fallback_instance_id, esc.fallback_attempt);
+					const revAttKey = attemptKey(manifest.review_plan, esc.reviewer, esc.fallback_attempt);
+					const fbStarted = existsSync(handoffClaimPath(manifest.session_dir, fbAttKey, loop.reviewer)) ||
+						existsSync(join(manifest.session_dir, `${fbAttKey}.progress.json`)) ||
+						existsSync(resultPath(manifest.session_dir, fbAttKey));
+					const revStarted = existsSync(handoffClaimPath(manifest.session_dir, revAttKey, esc.fallback_instance_id)) ||
+						existsSync(join(manifest.session_dir, `${revAttKey}.progress.json`)) ||
+						existsSync(resultPath(manifest.session_dir, revAttKey));
+					const interruptedReason = !revDecision
+						? interruptedEscalationReason(
+							manifest.session_dir,
+							esc,
+							lockHeld(join(deps.store.indexRoot, manifest.task_id)),
+							existsSync(handoffClaimPath(manifest.session_dir, fbAttKey, loop.reviewer)),
+						)
+						: undefined;
 					runEscalation ??= {
 						reviewer_node_id: revEntry?.node_id ?? loop.reviewer,
 						reviewer_instance_id: loop.reviewer,
@@ -2165,7 +2186,7 @@ export function observeRunStatus(
 						fallback_instance_id: esc.fallback_instance_id,
 						fallback_persona: esc.fallback_persona,
 						...(esc.fallback_model !== undefined ? { fallback_model: esc.fallback_model } : {}),
-						phase: esc.phase,
+						phase: interruptedReason ? "uncertain" : esc.phase,
 						trigger: `structured review rejection at loop_limit (${esc.reviewer}.${esc.trigger_attempt})`,
 						trigger_attempt: esc.trigger_attempt,
 						fallback_attempt: esc.fallback_attempt,
@@ -2173,7 +2194,7 @@ export function observeRunStatus(
 						started_attempts: (fbStarted ? 1 : 0) + (revStarted ? 1 : 0),
 						reserved_attempts: 0,
 						committed_attempts: 2,
-						...(esc.error !== undefined ? { error: esc.error } : {}),
+						...(interruptedReason ? { error: interruptedReason } : esc.error !== undefined ? { error: esc.error } : {}),
 					};
 				} else {
 					runEscalation ??= {

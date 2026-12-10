@@ -1,5 +1,5 @@
 /** Child-only extension: bind the exact persona, acknowledge readiness, and persist/route results. */
-import { attemptAuthorized, attemptKey, attemptNumber, commitEscalation, deadLoopMembers, finalizeMemberAfterDecision, finalizeReview, readEscalation, readFinalization, reserveRevision, revisionCapacity, revisionReserved, revisionSourceForAttempt, reviewLoopFor, reviewRoutes, reviewVerdict, settleReviewFailure, updateEscalation } from "./review-loop.ts";
+import { attemptAuthorized, attemptKey, attemptNumber, commitEscalation, deadLoopMembers, finalizeMemberAfterDecision, finalizeReview, isFallbackInstance, readEscalation, readFinalization, reserveRevision, revisionCapacity, revisionReserved, revisionSourceForAttempt, reviewLoopFor, reviewRoutes, reviewVerdict, settleReviewFailure, updateEscalation } from "./review-loop.ts";
 import { parseStructuredFindings, validateStructuredReviewResult } from "./structured-review.ts";
 import type { AgentToolResult, ExtensionAPI, ExtensionContext, ExtensionToolContext } from "@mariozechner/pi-coding-agent";
 import { Type } from "@sinclair/typebox";
@@ -375,13 +375,13 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 		const rec = nodeCancel.record;
 		if (rec && (!cfg.review_plan || !rec.identity.attempt_id || rec.identity.attempt_id === expected.attempt_id)) return { cancelled: true, reason: rec.reason };
 		const loop = ownLoop(cfg);
-		if (loop?.fallback?.instance_id === cfg.instance_id) {
-			const targetRoster = cfg.roster?.find(item => item.instance_id === loop.target);
+		if (isFallbackInstance(loop, cfg.instance_id)) {
+			const targetRoster = cfg.roster?.find(item => item.instance_id === loop!.target);
 			const targetExpected: CancelIdentity = {
 				run_id: cfg.task_id,
 				node_id: targetRoster?.node_id ?? cfg.node_id,
 				...(targetRoster?.persona_name ? { persona_name: targetRoster.persona_name } : {}),
-				instance_id: loop.target,
+				instance_id: loop!.target,
 			};
 			const targetCancel = readCancelRecordSafe(cfg.session_dir, targetExpected);
 			if (targetCancel.error) return { cancelled: false, error: targetCancel.error };
@@ -490,8 +490,8 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 		settleWriteScopeAbnormal(cfg, message, writerMaySurvive);
 		try {
 			const fbLoop = ownLoop(cfg);
-			if (fbLoop?.fallback?.instance_id === cfg.instance_id && readEscalation(cfg.session_dir, cfg.task_id, fbLoop)) {
-				updateEscalation(cfg.session_dir, cfg.task_id, fbLoop, () => ({
+			if (isFallbackInstance(fbLoop, cfg.instance_id) && readEscalation(cfg.session_dir, cfg.task_id, fbLoop!)) {
+				updateEscalation(cfg.session_dir, cfg.task_id, fbLoop!, () => ({
 					phase: writerMaySurvive ? "uncertain" : "failed",
 					error: message,
 				}));
@@ -621,8 +621,8 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 		settleWriteScopeAbnormal(cfg, reason);
 		try {
 			const fbLoop = ownLoop(cfg);
-			if (fbLoop?.fallback?.instance_id === cfg.instance_id && readEscalation(cfg.session_dir, cfg.task_id, fbLoop)) {
-				updateEscalation(cfg.session_dir, cfg.task_id, fbLoop, () => ({
+			if (isFallbackInstance(fbLoop, cfg.instance_id) && readEscalation(cfg.session_dir, cfg.task_id, fbLoop!)) {
+				updateEscalation(cfg.session_dir, cfg.task_id, fbLoop!, () => ({
 					phase: state === "needs_attention" ? "uncertain" : "failed",
 					error: reason,
 				}));
@@ -2193,8 +2193,8 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 					endWithoutExecuting("blocked", predecessor.result.detail, [], "Chain aborted by upstream failure", incoming); ctx.abort(); ctx.shutdown(); return;
 				}
 				predecessorResult = predecessor.result;
-				if (loop?.fallback?.instance_id === config.instance_id && claimed.outcome === "accepted") {
-					updateEscalation(config.session_dir, config.task_id, loop, () => ({ phase: "admitted" }));
+				if (isFallbackInstance(loop, config.instance_id) && claimed.outcome === "accepted") {
+					updateEscalation(config.session_dir, config.task_id, loop!, () => ({ phase: "admitted" }));
 				}
 			} catch (error) {
 				if (isTransientDbError(error)) {
@@ -2226,15 +2226,15 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 		startedAt ??= Date.now();
 		activityAt = Date.now();
 		if (predecessorTimer) { clearInterval(predecessorTimer); predecessorTimer = undefined; }
-		if (config.lanes && (loop?.target === config.instance_id || loop?.fallback?.instance_id === config.instance_id)) {
+		if (config.lanes && (loop?.target === config.instance_id || isFallbackInstance(loop, config.instance_id))) {
 			const startAttempt = attemptNumber(config.attempt_id);
-			if (!pathEntryExists(laneBeforePath(config.session_dir, loop.reviewer, startAttempt))) {
+			if (!pathEntryExists(laneBeforePath(config.session_dir, loop!.reviewer, startAttempt))) {
 				try {
 					captureLaneSnapshot({
 						sessionDir: config.session_dir,
 						kind: "before",
 						runId: config.task_id,
-						reviewer: loop.reviewer,
+						reviewer: loop!.reviewer,
 						nodeId: config.node_id,
 						attempt: startAttempt,
 						projectCwd: config.project_cwd,
@@ -2289,10 +2289,10 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 				});
 			} catch { /* warning-only observation best-effort */ }
 		}
-		const isFallbackWorker = !!loop && config.instance_id === loop.fallback?.instance_id;
-		const isFeedbackRevision = isLoopRevision && (config.instance_id === loop.target || isFallbackWorker);
+		const isFallbackWorker = isFallbackInstance(loop, config.instance_id);
+		const isFeedbackRevision = isLoopRevision && (config.instance_id === loop!.target || isFallbackWorker);
 		const prevAttemptId = isLoopRevision
-			? attemptKey(config.review_plan, isFallbackWorker ? loop.target : config.instance_id, activeAttempt - 1)
+			? attemptKey(config.review_plan, isFallbackWorker ? loop!.target : config.instance_id, activeAttempt - 1)
 			: undefined;
 		const sourceNodeId = config.predecessor ? sourceNode(config, config.predecessor) : undefined;
 		const sourceAttemptId = config.predecessor ? predecessorKey(config) : undefined;
@@ -2855,7 +2855,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 						suppressHandoff = verdict !== "approve";
 						if (reviewer && decision.exhausted?.state === "failed") publishFailure(config, decision.exhausted.reason);
 					} else if (result.status === "failure") {
-						if (loop.fallback?.instance_id === config.instance_id && readEscalation(config.session_dir, config.task_id, loop)) {
+						if (isFallbackInstance(loop, config.instance_id) && readEscalation(config.session_dir, config.task_id, loop)) {
 							updateEscalation(config.session_dir, config.task_id, loop, () => ({ phase: "failed", error: result.summary }));
 						}
 						settleReviewFailure(config, execution);
@@ -2932,7 +2932,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 					| { sent: true; pendingEscalation?: boolean; offer?: HandoffOffer; transport?: "coms" | "pane_fallback" }
 					| { sent: false; offer?: HandoffOffer; transport?: "failed" | "skipped"; error: string }
 				> => {
-					const fallbackReadyTarget = loop?.fallback?.instance_id === dest && !existsSync(readyPath(config.session_dir, dest));
+					const fallbackReadyTarget = isFallbackInstance(loop, dest) && !existsSync(readyPath(config.session_dir, dest));
 					if (fallbackReadyTarget) {
 						const offer = config.handoff_protocol
 							? offerHandoff(config, completion, path, undefined, undefined, dest, sourceScope, destinationAttempt)
@@ -3122,8 +3122,8 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 							details: { status: "error", edge_deliveries: edgeDeliveries },
 						};
 					}
-					if (loop?.fallback?.instance_id === config.instance_id && readEscalation(config.session_dir, config.task_id, loop)) {
-						updateEscalation(config.session_dir, config.task_id, loop, () => ({ phase: "completed" }));
+					if (isFallbackInstance(loop, config.instance_id) && readEscalation(config.session_dir, config.task_id, loop!)) {
+						updateEscalation(config.session_dir, config.task_id, loop!, () => ({ phase: "completed" }));
 					}
 					completion.delivery = pendingEscalationDelivery ? "pending" : "sent";
 					delete completion.delivery_error;

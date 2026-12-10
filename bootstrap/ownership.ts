@@ -5,9 +5,9 @@
  * Shared-cwd ownership is an advisory scheduling contract unless backed by external
  * enforcement or separate workspaces; path declarations are never a filesystem sandbox.
  */
-import { latestReviewAttempt } from "./handoff.ts";
+import { handoffClaimPath, latestReviewAttempt } from "./handoff.ts";
 import type { LaneConfig } from "./lanes.ts";
-import { attemptClaimedOrStarted, attemptKey, attemptNumber, readEscalation, readFinalization, readLoopTransition, reviewLoopFor, type ReviewPlan } from "./review-loop.ts";
+import { attemptClaimedOrStarted, attemptKey, attemptNumber, interruptedEscalationReason, isFallbackInstance, readEscalation, readFinalization, readLoopTransition, reviewLoopFor, type ReviewPlan } from "./review-loop.ts";
 import { existsSync, readdirSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import {
@@ -472,8 +472,9 @@ export function evaluateOwnershipDependencies(params: {
 	roster?: Array<{ instance_id: string; node_id: string; persona_name: string; kind?: NodeKind; command?: string; args?: string[]; working_directory?: string }>;
 	nowMs?: number;
 	staleMs?: number;
+	runLockHeld?: boolean;
 }): OwnershipEvaluation {
-	const { sessionDir, taskId, token, waitingFor, roster, topology, reviewPlan, lanes, instanceId, nowMs = Date.now(), staleMs = 10 * 60_000 } = params;
+	const { sessionDir, taskId, token, waitingFor, roster, topology, reviewPlan, lanes, instanceId, nowMs = Date.now(), staleMs = 10 * 60_000, runLockHeld = true } = params;
 	const expectedVersion = expectedResultVersion({ topology, review_plan: reviewPlan, lanes, roster });
 	const waiting_on: OwnershipWaitDetail[] = [];
 	for (const predInst of waitingFor) {
@@ -490,7 +491,7 @@ export function evaluateOwnershipDependencies(params: {
 		};
 
 		const loop = reviewLoopFor(reviewPlan, predInst);
-		const withinLoop = !!instanceId && (loop?.members.includes(instanceId) || loop?.fallback?.instance_id === instanceId);
+		const withinLoop = !!instanceId && (loop?.members.includes(instanceId) || isFallbackInstance(loop, instanceId));
 		let finalization: ReturnType<typeof readFinalization>;
 		if (loop && !withinLoop) {
 			try {
@@ -517,13 +518,19 @@ export function evaluateOwnershipDependencies(params: {
 							fbExitedWithoutOutcome = true;
 						}
 					}
+					const interruptedReason = interruptedEscalationReason(
+						sessionDir,
+						escalation,
+						runLockHeld,
+						existsSync(handoffClaimPath(sessionDir, fbAttKey, loop.reviewer)),
+					);
 					if (!finalization) {
-						if (escalation.phase === "failed" || escalation.phase === "uncertain" || existsSync(fbErrorFile) || fbExitedWithoutOutcome) {
+						if (escalation.phase === "failed" || escalation.phase === "uncertain" || interruptedReason || existsSync(fbErrorFile) || fbExitedWithoutOutcome) {
 							waiting_on.push({
 								node_id: predNode,
 								instance_id: predInst,
 								status: "uncertain",
-								reason: escalation.error ?? (fbExitedWithoutOutcome
+								reason: interruptedReason ?? escalation.error ?? (fbExitedWithoutOutcome
 									? `fallback worker ${escalation.fallback_persona} exited without recording an outcome`
 									: `fallback escalation is ${escalation.phase}`),
 							});
@@ -537,12 +544,12 @@ export function evaluateOwnershipDependencies(params: {
 						}
 						continue;
 					}
-					if (escalation.phase === "uncertain" || (escalation.phase === "failed" && existsSync(fbErrorFile))) {
+					if (escalation.phase === "uncertain" || interruptedReason || (escalation.phase === "failed" && existsSync(fbErrorFile))) {
 						waiting_on.push({
 							node_id: predNode,
 							instance_id: predInst,
 							status: "uncertain",
-							reason: escalation.error ?? `fallback escalation left ${escalation.phase}`,
+							reason: interruptedReason ?? escalation.error ?? `fallback escalation left ${escalation.phase}`,
 						});
 						continue;
 					}

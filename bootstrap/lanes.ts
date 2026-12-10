@@ -5,7 +5,7 @@ import { canonicalJson, sha256Text } from "./contracts.ts";
 import { globToRegExp, pathsOverlap } from "./ownership.ts";
 import { requiredChecksOf, verifyEvidence } from "./evidence.ts";
 import type { CauseRef, EvidenceStatus } from "./outcomes.ts";
-import { attemptKey, reviewLoopFor, type ReviewPlan } from "./review-plan.ts";
+import { attemptKey, fallbackAttemptNumber, reviewLoopFor, type ReviewPlan } from "./review-plan.ts";
 import { assertNoSymlinkPath, errorMessage, isRecord, pathEntryExists, publishExclusive, readRegularJsonNoSymlink } from "./session-store.ts";
 import { captureSnapshot, diffSnapshots, isExcludedEntry, type RepoSnapshot, type SnapshotFileCacheEntry, type SnapshotOptions } from "./snapshot.ts";
 import type { PlannedDecision } from "./decisions.ts";
@@ -922,7 +922,7 @@ export function verifyLoopRequiredChecks(params: {
 		? reviewLoopFor(params.reviewPlan, params.selfInstanceId)
 		: params.reviewPlan?.loops.find(candidate => candidate.members.every(member => params.loopMembers.includes(member)));
 	for (const memberId of params.loopMembers) {
-		const isEscalatedTarget = Boolean(loop?.fallback?.instance_id && params.attempt === loop.max_revisions + 2 && memberId === loop.target);
+		const isEscalatedTarget = Boolean(loop?.fallback?.instance_id && params.attempt === fallbackAttemptNumber(loop) && memberId === loop.target);
 		const evidenceMemberId = isEscalatedTarget ? loop!.fallback!.instance_id! : memberId;
 		const contract = memberId === params.selfInstanceId
 			? (params.selfContract ?? params.upstreamContracts?.[memberId])

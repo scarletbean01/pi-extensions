@@ -2,7 +2,7 @@
 import type { InterventionPolicy } from "./intervention.ts";
 import { parseLearnedConstraintsSnapshot, type LearnedConstraintsSnapshot } from "./constraints.ts";
 import { parseLaneConfig, type LaneConfig, type RiskLaneAssessment } from "./lanes.ts";
-import { parseReviewPlan, reviewLoopFor, type ReviewPlan } from "./review-plan.ts";
+import { parseReviewPlan, reviewLoopFor, type EscalationPhase, type ReviewPlan } from "./review-plan.ts";
 import { closeSync, constants, existsSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
@@ -113,7 +113,7 @@ export interface ReportEscalationSummary {
 	fallback_instance_id: string;
 	fallback_persona: string;
 	fallback_model?: string;
-	phase: "not_needed" | "reserved" | "committed" | "fencing_original" | "launching" | "admitted" | "completed" | "failed" | "uncertain";
+	phase: "not_needed" | "reserved" | EscalationPhase;
 	trigger?: string;
 	trigger_attempt?: number;
 	fallback_attempt?: number;

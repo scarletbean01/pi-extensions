@@ -25,7 +25,7 @@ import {
 	assertManagedSessionParent, replayPlanMismatchError, requiredString, validateRequiredArtifactPaths,
 	type PreparedLaunchData, type PreparedPlan, type ResolvedNodeIsolation, type RetainedFactoryDefinition,
 } from "./planning.ts";
-import { attemptKey, fallbackInstanceForTarget, type ReviewLoop, type ReviewPlan } from "./review-loop.ts";
+import { attemptKey, fallbackAttemptNumber, fallbackInstanceForTarget, type ReviewLoop, type ReviewPlan } from "./review-loop.ts";
 import {
 	assertNoSymlinkPath, atomicJson, atomicText, checkAbort, COMMAND_VERSION, CONSTRAINTS_VERSION,
 	createDurableDirectoryPath, CURRENT_VERSION, delay, errorMessage,
@@ -374,7 +374,7 @@ export function prepareFallbackWorkerLaunch(params: {
 	});
 	const targetEntry = manifest.pane_manifest.find(item => item.instance_id === loop.target);
 	if (!targetEntry) throw new Error(`Missing manifest entry for target ${loop.target}`);
-	const fallbackAttempt = loop.max_revisions + 2;
+	const fallbackAttempt = fallbackAttemptNumber(loop);
 	const attemptId = `${spec.fallback_instance_id}.${fallbackAttempt}`;
 	const entry: AgentLaunch = {
 		...targetEntry,
