@@ -1300,7 +1300,9 @@ export function validateUpstreamAdmission(params: {
 		blockers.push(errorMessage(error));
 	}
 	if (predecessor.result.status === "failure") return blockers;
-	const upstreamEntry = config.upstream_contracts?.[predId];
+	const loop = reviewLoopFor(config.review_plan, predId);
+	const contractId = loop?.fallback?.instance_id === predId ? loop.target : predId;
+	const upstreamEntry = config.upstream_contracts?.[predId] ?? config.upstream_contracts?.[contractId];
 	const upstreamContract = upstreamEntry?.output_contract;
 	if (upstreamContract) {
 		blockers.push(...validateOutputContract(upstreamContract, predecessor.result, config.project_cwd, config.session_dir));

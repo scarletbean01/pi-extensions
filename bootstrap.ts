@@ -1510,8 +1510,11 @@ export default function (pi: ExtensionAPI) {
 					on_reject: Type.String({ minLength: 1, description: "Strict-ancestor node ID to revise on rejection" }),
 					max_revisions: Type.Optional(Type.Integer({ minimum: 1, maximum: 10, description: "Max revisions (1–10; default bootstrap.json or 3)" })),
 					on_exhausted: Type.Optional(Type.Union([Type.Literal("needs_attention"), Type.Literal("failed")], { description: "Outcome on budget exhaustion: needs_attention (default) or failed" })),
-					reject_exit_codes: Type.Optional(Type.Array(Type.Integer({ minimum: 1, maximum: 255 }), { minItems: 1, description: "Command nodes: exit codes 1–255 mapping to reject (default any 1–255)" })),
+					reject_exit_codes: Type.Optional(Type.Array(Type.Integer({ minimum: 1, maximum: 255 }), { minItems: 1, description: "Command reject exit codes 1–255" })),
 					structured_review: Type.Optional(Type.Boolean({ description: "Agent decisions: require structured outputs.findings" })),
+					fallback: Type.Optional(Type.Object({
+						persona: Type.String({ minLength: 1 }),
+					})),
 				}, { description: "Chain/graph review loop: approve forwards; reject revises loop body." })),
 				required_checks: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { description: "Verification check IDs that must have passing, current evidence before completion/dependent admission" })),
 				step: Type.Optional(Type.Integer({ minimum: 1, description: "Optional chain order. If supplied, supply unique contiguous values from 1 to the node count for all nodes. Not allowed for teams or graphs." })),
@@ -1656,10 +1659,11 @@ export default function (pi: ExtensionAPI) {
 					learnedLine +
 					formatProposalSummaryLine(proposalState) +
 					`\n${formatAgentStates(status.agents, status.manifest.topology)}${errors.length ? `\nErrors:\n${errors.map(error => `- ${error}`).join("\n")}` : ""}` +
-					`\n${formatSteeringProjection(status.steering)}\n${formatRunOutcome(status.outcome, status.agents)}\n${next}${autoReportSection}`;
+					`\n${formatSteeringProjection(status.steering)}\n${formatRunOutcome(status.outcome, status.agents, status.escalation)}\n${next}${autoReportSection}`;
 				return response(text, {
 					...publicManifest(status.manifest), results: status.results, pending: status.pending, delivery_errors: status.delivery_errors, worker_errors: status.worker_errors,
 					agents: status.agents, outcome: status.outcome, timed_out: status.timed_out,
+					...(status.escalation ? { escalation: status.escalation } : {}),
 					...(status.steering ? { steering: status.steering } : {}),
 					...(factory_binding ? { factory_binding } : {}),
 					...(proposalState.proposals?.length ? { constraint_proposals: proposalState.proposals } : {}),
@@ -1723,7 +1727,7 @@ export default function (pi: ExtensionAPI) {
 						...(factory_binding ? [formatFactoryBinding(factory_binding)] : []),
 						...(proposalLine ? [proposalLine] : []),
 						...(report.issues.length ? [`Evidence gaps:\n${report.issues.map(issue => `- ${issue}`).join("\n")}`] : []),
-						formatReportDigest(report.results, { runOutcome: formatRunOutcome(report.outcome, report.agents), nodeCounts: report.node_counts, learnedConstraints: report.learned_constraints, steering: report.steering }),
+						formatReportDigest(report.results, { runOutcome: formatRunOutcome(report.outcome, report.agents, report.escalation), escalation: report.escalation, nodeCounts: report.node_counts, learnedConstraints: report.learned_constraints, steering: report.steering }),
 					].join("\n");
 					return response(text, {
 						...publicManifest(report.manifest),
@@ -1830,7 +1834,7 @@ export default function (pi: ExtensionAPI) {
 					const status = await service.statusWithCleanup(taskId, ctx.cwd, undefined, undefined, true);
 					const cleanup = formatAutomaticCleanup(status.manifest) ?? status.cleanup_wait_reason;
 					const learnedLine = status.manifest.learned_constraints ? `\nLearned constraints: ${formatLearnedConstraintsSummary(status.manifest.learned_constraints)}` : "";
-					ctx.ui.notify(`Run ${taskId} [${status.manifest.status}/${status.manifest.phase}]${learnedLine}\n${formatAgentStates(status.agents, status.manifest.topology)}\n${formatRunOutcome(status.outcome, status.agents)}${cleanup ? `\n${cleanup}` : ""}`, status.worker_errors.length || status.delivery_errors.length || status.manifest.cleanup_errors?.length ? "warning" : "info");
+					ctx.ui.notify(`Run ${taskId} [${status.manifest.status}/${status.manifest.phase}]${learnedLine}\n${formatAgentStates(status.agents, status.manifest.topology)}\n${formatRunOutcome(status.outcome, status.agents, status.escalation)}${cleanup ? `\n${cleanup}` : ""}`, status.worker_errors.length || status.delivery_errors.length || status.manifest.cleanup_errors?.length ? "warning" : "info");
 					return;
 				}
 				const runs = service.list(8);

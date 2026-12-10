@@ -7,7 +7,7 @@
  */
 import { latestReviewAttempt } from "./handoff.ts";
 import type { LaneConfig } from "./lanes.ts";
-import { attemptClaimedOrStarted, attemptKey, attemptNumber, readFinalization, readLoopTransition, reviewLoopFor, type ReviewPlan } from "./review-loop.ts";
+import { attemptClaimedOrStarted, attemptKey, attemptNumber, readEscalation, readFinalization, readLoopTransition, reviewLoopFor, type ReviewPlan } from "./review-loop.ts";
 import { existsSync, readdirSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import {
@@ -490,7 +490,7 @@ export function evaluateOwnershipDependencies(params: {
 		};
 
 		const loop = reviewLoopFor(reviewPlan, predInst);
-		const withinLoop = !!instanceId && loop?.members.includes(instanceId);
+		const withinLoop = !!instanceId && (loop?.members.includes(instanceId) || loop?.fallback?.instance_id === instanceId);
 		let finalization: ReturnType<typeof readFinalization>;
 		if (loop && !withinLoop) {
 			try {
@@ -500,6 +500,51 @@ export function evaluateOwnershipDependencies(params: {
 					if (readLoopTransition(sessionDir, taskId, predInst, finAttempt)?.winner === "revision" ||
 						attemptClaimedOrStarted(sessionDir, predInst, finAttempt + 1)) {
 						finalization = undefined;
+					}
+				}
+				const escalation = loop.fallback?.instance_id ? readEscalation(sessionDir, taskId, loop) : undefined;
+				if (escalation) {
+					const fbAttKey = `${escalation.fallback_instance_id}.${escalation.fallback_attempt}`;
+					const fbErrorFile = join(sessionDir, `${fbAttKey}.error.json`);
+					const fbReadyFile = readyPath(sessionDir, escalation.fallback_instance_id);
+					let fbExitedWithoutOutcome = false;
+					if (!existsSync(resultPath(sessionDir, fbAttKey)) && !existsSync(dispositionPath(sessionDir, fbAttKey)) && existsSync(fbReadyFile)) {
+						try {
+							if (!processAlive(parseWorkerReady(readJson<unknown>(fbReadyFile)))) {
+								fbExitedWithoutOutcome = true;
+							}
+						} catch {
+							fbExitedWithoutOutcome = true;
+						}
+					}
+					if (!finalization) {
+						if (escalation.phase === "failed" || escalation.phase === "uncertain" || existsSync(fbErrorFile) || fbExitedWithoutOutcome) {
+							waiting_on.push({
+								node_id: predNode,
+								instance_id: predInst,
+								status: "uncertain",
+								reason: escalation.error ?? (fbExitedWithoutOutcome
+									? `fallback worker ${escalation.fallback_persona} exited without recording an outcome`
+									: `fallback escalation is ${escalation.phase}`),
+							});
+						} else {
+							waiting_on.push({
+								node_id: predNode,
+								instance_id: predInst,
+								status: "running",
+								reason: `review loop escalation fallback (${escalation.fallback_persona}) is ${escalation.phase}`,
+							});
+						}
+						continue;
+					}
+					if (escalation.phase === "uncertain" || (escalation.phase === "failed" && existsSync(fbErrorFile))) {
+						waiting_on.push({
+							node_id: predNode,
+							instance_id: predInst,
+							status: "uncertain",
+							reason: escalation.error ?? `fallback escalation left ${escalation.phase}`,
+						});
+						continue;
 					}
 				}
 			} catch (error) {

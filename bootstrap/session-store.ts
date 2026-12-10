@@ -105,12 +105,43 @@ export type ReportEntry = ((BootstrapResult & { execution_state?: ExecutionState
 	undelivered_edges?: Array<{ destination: string; reason: string }>;
 };
 
+export interface ReportEscalationSummary {
+	reviewer_node_id: string;
+	reviewer_instance_id: string;
+	target_node_id: string;
+	target_instance_id: string;
+	fallback_instance_id: string;
+	fallback_persona: string;
+	fallback_model?: string;
+	phase: "not_needed" | "reserved" | "committed" | "fencing_original" | "launching" | "admitted" | "completed" | "failed" | "uncertain";
+	trigger?: string;
+	trigger_attempt?: number;
+	fallback_attempt?: number;
+	admitted?: boolean;
+	started_attempts: number;
+	reserved_attempts: number;
+	committed_attempts: number;
+	error?: string;
+}
+
 export interface ReportReviewHistory {
 	version: 1;
 	attempt_limit: number;
-	attempts: Array<{ number: number; state: ExecutionState; summary: string; verdict?: string; findings?: StructuredReviewFinding[]; unreviewed?: boolean; risk_lane?: RiskLaneAssessment; write_scope?: WriteScopeAssessment }>;
+	attempts: Array<{
+		number: number;
+		state: ExecutionState;
+		summary: string;
+		verdict?: string;
+		findings?: StructuredReviewFinding[];
+		unreviewed?: boolean;
+		escalation?: boolean;
+		persona_name?: string;
+		risk_lane?: RiskLaneAssessment;
+		write_scope?: WriteScopeAssessment;
+	}>;
 	/** Present on the decision node once the loop settles. */
 	ended?: string;
+	escalation?: ReportEscalationSummary;
 }
 
 /**

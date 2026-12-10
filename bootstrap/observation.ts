@@ -48,10 +48,10 @@ import {
 } from "./ownership.ts";
 import { instanceForNode } from "./planning.ts";
 import {
-	attemptKey, attemptNumber, blockedReviewForwardEdge, finalizedReviewRejection,
-	finalizePath, readFinalization, readLoopTransition, revisionCapacity,
-	revisionExhaustionReason, revisionReserved, reviewLoopFor, reviewRoutes, reviewVerdict,
-	type ReviewLoop,
+	attemptAuthorized, attemptClaimedOrStarted, attemptKey, attemptNumber, blockedReviewForwardEdge,
+	finalizedReviewRejection, finalizePath, readEscalation, readFinalization, readLoopTransition,
+	revisionCapacity, revisionExhaustionReason, revisionReserved, reviewLoopFor, reviewRoutes,
+	reviewVerdict, type EscalationRecord, type ReviewLoop,
 } from "./review-loop.ts";
 import {
 	assertNoSymlinkPath, assertSimpleIdentifier, assertTaskId, commandProcessGroupPath,
@@ -62,7 +62,7 @@ import {
 	readJson, readRegularJsonNoSymlink, readyPath, resultPath, SessionStore,
 	type AgentLaunch, type BootstrapManifest, type BootstrapResult, type CommandEvidence,
 	type Disposition, type FactoryManagedInfo, type NodeKind, type NotExecutedEntry,
-	type ReportEntry, type ReportReviewHistory, type WorkerCompletion,
+	type ReportEntry, type ReportEscalationSummary, type ReportReviewHistory, type WorkerCompletion,
 } from "./session-store.ts";
 import {
 	validateStructuredReviewResult,
@@ -173,6 +173,7 @@ export interface ReadOnlyReport {
 	phase: string;
 	/** The run's own outcome (from every node), never recomputed from the entries that have results. */
 	outcome: RunOutcome;
+	escalation?: EscalationStatus;
 	agents: AgentState[];
 	results: ReportEntry[];
 	/** Nodes with neither a recorded result nor a not-executed record. */
@@ -184,6 +185,8 @@ export interface ReadOnlyReport {
 	manifest: BootstrapManifest;
 }
 
+export type EscalationStatus = ReportEscalationSummary;
+
 export interface RunStatus {
 	manifest: BootstrapManifest;
 	results: BootstrapResult[];
@@ -192,6 +195,7 @@ export interface RunStatus {
 	worker_errors: string[];
 	agents: AgentState[];
 	outcome: RunOutcome;
+	escalation?: EscalationStatus;
 	steering?: SteeringProjection;
 	cleanup_wait_reason?: string;
 }
@@ -244,10 +248,25 @@ export function selectAgents(entries: AgentLaunch[], selector: string): AgentLau
 }
 
 /** The node a reported result belongs to, or undefined when it names none. A persona shared by several nodes needs a node_id. */
-export function resultNode(entries: AgentLaunch[], result: { node_id?: string; agent_name?: string }): AgentLaunch | undefined {
+export function resultNode(
+	entries: AgentLaunch[],
+	result: { node_id?: string; agent_name?: string },
+	reviewPlan?: BootstrapManifest["review_plan"],
+): AgentLaunch | undefined {
 	if (result.node_id !== undefined) {
 		const entry = entries.find(entry => entry.node_id.toLowerCase() === result.node_id!.trim().toLowerCase());
-		if (entry && entry.kind !== "command" && result.agent_name !== undefined && result.agent_name.toLowerCase() !== entry.persona_name.toLowerCase()) throw new Error(`Result for node ${entry.node_id} names persona ${result.agent_name}, but that node runs ${entry.persona_name}`);
+		if (entry && entry.kind !== "command" && result.agent_name !== undefined &&
+			result.agent_name.toLowerCase() !== entry.persona_name.toLowerCase()) {
+			const loop = reviewLoopFor(reviewPlan, entry.instance_id);
+			const fallbackMatches = Boolean(
+				loop?.target === entry.instance_id &&
+				loop.fallback?.persona &&
+				result.agent_name.toLowerCase() === loop.fallback.persona.toLowerCase(),
+			);
+			if (!fallbackMatches) {
+				throw new Error(`Result for node ${entry.node_id} names persona ${result.agent_name}, but that node runs ${entry.persona_name}`);
+			}
+		}
 		return entry;
 	}
 	if (result.agent_name === undefined) throw new Error("Each result needs a node_id (or an agent_name that names exactly one node)");
@@ -753,8 +772,12 @@ export function reviewAttempt(
 	number: number,
 	loop: ReviewLoop,
 ): ReportReviewHistory["attempts"][number] | undefined {
-	const key = attemptKey(manifest.review_plan, entry.instance_id, number);
-	const expected = { ...expectationFor(manifest, entry), attempt_id: key };
+	const isFallbackAttempt = Boolean(loop.fallback?.instance_id && number === loop.max_revisions + 2);
+	const isFallbackBuilder = Boolean(isFallbackAttempt && entry.instance_id === loop.target);
+	const actorInstance = isFallbackBuilder ? loop.fallback!.instance_id! : entry.instance_id;
+	const actorPersona = isFallbackBuilder ? loop.fallback!.persona : entry.persona_name;
+	const key = attemptKey(manifest.review_plan, actorInstance, number);
+	const expected = { ...expectationFor(manifest, entry), instance_id: actorInstance, persona_name: actorPersona, attempt_id: key };
 	const resultFile = resultPath(manifest.session_dir, key);
 	if (existsSync(resultFile)) {
 		let result: BootstrapResult;
@@ -774,6 +797,7 @@ export function reviewAttempt(
 			number,
 			state: executionFromResult(result.status).state,
 			summary: result.summary,
+			...(isFallbackAttempt ? { escalation: true, persona_name: actorPersona } : {}),
 			...(verdict ? { verdict } : {}),
 			...(risk_lane ? { risk_lane } : {}),
 			...(writeScope.assessment ? { write_scope: writeScope.assessment } : {}),
@@ -786,7 +810,14 @@ export function reviewAttempt(
 			const disposition = parseDisposition(readJson<unknown>(dispositionFile), expected);
 			const risk_lane = decisionAttemptRiskLane(manifest, entry, number, false);
 			const writeScope = readAttemptWriteScope(manifest, entry, number, disposition.state);
-			return { number, state: disposition.state, summary: disposition.reason, ...(risk_lane ? { risk_lane } : {}), ...(writeScope.assessment ? { write_scope: writeScope.assessment } : {}) };
+			return {
+				number,
+				state: disposition.state,
+				summary: disposition.reason,
+				...(isFallbackAttempt ? { escalation: true, persona_name: actorPersona } : {}),
+				...(risk_lane ? { risk_lane } : {}),
+				...(writeScope.assessment ? { write_scope: writeScope.assessment } : {}),
+			};
 		} catch (error) { throw new Error(`${nodeLabel(entry)} attempt ${number}: ${errorMessage(error)}`); }
 	}
 }
@@ -1072,21 +1103,38 @@ export function evaluateAutomaticCleanup(
 			return { ready: false };
 		}
 		try {
-			const cancelInfo = readCancelRecordSafe(session_dir, cancelIdentity(manifest, entry));
-			if (cancelInfo.error) return { ready: false };
 			const attempt = attemptNumber(agent.attempt_id);
-			const key = attemptKey(manifest.review_plan, entry.instance_id, attempt);
-			const { claim, error } = readOutcomeClaimSafe(session_dir, cancelIdentity(manifest, entry, agent.attempt_id), key);
-			if (error || claim?.outcome === "cancelled" || ((runCancelRequested || cancelInfo.record) && claim?.outcome !== "completed")) {
+			const isFallbackTargetAttempt = Boolean(loop?.target === entry.instance_id && loop.fallback?.instance_id && attempt === loop.max_revisions + 2);
+			const actorInstance = isFallbackTargetAttempt ? loop!.fallback!.instance_id! : entry.instance_id;
+			const actorPersona = isFallbackTargetAttempt ? loop!.fallback!.persona : entry.persona_name;
+			const actorEntry = { ...entry, instance_id: actorInstance, persona_name: actorPersona };
+			if (loop?.fallback?.instance_id) {
+				const esc = readEscalation(session_dir, task_id, loop);
+				if (esc && esc.phase !== "completed") {
+					return {
+						ready: false,
+						waitReason: `Automatic cleanup is blocked while escalation fallback is ${esc.phase}.`,
+					};
+				}
+			}
+			const cancelInfo = readCancelRecordSafe(session_dir, cancelIdentity(manifest, actorEntry));
+			const targetCancelInfo = isFallbackTargetAttempt ? readCancelRecordSafe(session_dir, cancelIdentity(manifest, entry)) : { record: undefined };
+			if (cancelInfo.error || targetCancelInfo.error) return { ready: false };
+			const key = attemptKey(manifest.review_plan, actorInstance, attempt);
+			const { claim, error } = readOutcomeClaimSafe(session_dir, cancelIdentity(manifest, actorEntry, agent.attempt_id), key);
+			if (error || claim?.outcome === "cancelled" || ((runCancelRequested || cancelInfo.record || targetCancelInfo.record) && claim?.outcome !== "completed")) {
 				return { ready: false, waitReason: `Automatic cleanup is blocked by cancellation state on ${agent.node_id}.` };
 			}
 			const completion = parseCompletion(readJson<unknown>(resultPath(session_dir, key)), {
-				...expectationFor(manifest, entry), attempt_id: agent.attempt_id,
+				...expectationFor(manifest, entry),
+				instance_id: actorInstance,
+				persona_name: actorPersona,
+				attempt_id: agent.attempt_id,
 			});
 			if (completion.result.status !== "success" || existsSync(dispositionPath(session_dir, key))) return { ready: false };
-			const ready = parseWorkerReady(readJson<unknown>(readyPath(session_dir, entry.instance_id)));
-			const exited = (ready.task_id === task_id && ready.token === manifest.token && ready.instance_id === entry.instance_id && !processAlive(ready))
-				|| entry.status === "closed";
+			const ready = parseWorkerReady(readJson<unknown>(readyPath(session_dir, actorInstance)));
+			const exited = (ready.task_id === task_id && ready.token === manifest.token && ready.instance_id === actorInstance && !processAlive(ready))
+				|| (!isFallbackTargetAttempt && entry.status === "closed");
 			const completedAt = Date.parse(completion.completed_at);
 			if (Number.isFinite(completedAt)) latestCompletedAt = Math.max(latestCompletedAt, completedAt);
 			if (cancelInfo.record && loop && (!cancelInfo.record.identity.attempt_id || cancelInfo.record.identity.attempt_id === agent.attempt_id)) {
@@ -1095,7 +1143,7 @@ export function evaluateAutomaticCleanup(
 				loopCancelRequestedAt.push(requestedAt);
 			}
 
-			const outbound = outboundEdgesOf(manifest.pane_manifest, entry.instance_id);
+			const outbound = isFallbackTargetAttempt ? [loop!.reviewer] : outboundEdgesOf(manifest.pane_manifest, entry.instance_id);
 			const routes = manifest.review_plan && completion.identity
 				? reviewRoutes(session_dir, completion.identity, manifest.review_plan, completion.result, outbound)
 				: outbound.map(instance => ({ instance, attempt: 1 }));
@@ -1163,6 +1211,18 @@ export function observeRunStatus(
 	const reviewAttempts = new Map<string, ReturnType<typeof currentAttempt>>();
 	const reviewErrors = new Map<string, string>();
 	const finalizationErrors = new Set<string>();
+	const escalations = new Map<string, EscalationRecord | undefined>();
+	const escalationErrors = new Map<string, string>();
+	if (available && manifest.review_plan) {
+		for (const loop of manifest.review_plan.loops) {
+			if (!loop.fallback?.instance_id) continue;
+			try {
+				escalations.set(loop.reviewer, readEscalation(manifest.session_dir, manifest.task_id, loop));
+			} catch (error) {
+				escalationErrors.set(loop.reviewer, errorMessage(error));
+			}
+		}
+	}
 	if (available && manifest.review_plan) for (const entry of manifest.pane_manifest) {
 		try {
 			let att = currentAttempt(manifest, entry);
@@ -1496,7 +1556,10 @@ export function observeRunStatus(
 		if (available && loop) {
 			try {
 				finalization = readFinalization(manifest.session_dir, manifest.task_id, loop, entry.instance_id, manifest.topology, manifest.version);
-				if (finalization && finalization.attempt_id !== attemptId) throw new Error("Finalization does not match the latest attempt");
+				if (finalization && finalization.attempt_id !== attemptId &&
+					!(loop.target === entry.instance_id && loop.fallback?.instance_id && escalations.get(loop.reviewer))) {
+					throw new Error("Finalization does not match the latest attempt");
+				}
 				if (finalization) {
 					state.finalized = true;
 					state.finalized_by = finalization.finalized_by;
@@ -1561,55 +1624,109 @@ export function observeRunStatus(
 							state.execution = "waiting";
 							state.execution_reason = `The review rejected the work: ${completion.result.summary}`;
 						}
-						if (rejected && revisionReserved(manifest.session_dir, manifest.task_id, loop, attemptNum + 1)) {
-							const deadMembers = loop.members.filter(memberId => {
-								const memberEntry = entryByInstance.get(memberId);
-								if (!memberEntry || (memberEntry.status !== "closed" && !exited(memberEntry))) return false;
-								if (memberId === entry.instance_id) return true;
-								const memberAttempt = reviewAttempts.get(memberId)?.number ?? 1;
-								return existsSync(resultPath(manifest.session_dir, attemptKey(manifest.review_plan, memberId, memberAttempt)));
-							});
-							if (deadMembers.length) {
+						if (rejected && attemptAuthorized(manifest.session_dir, manifest.task_id, loop, entry.instance_id, attemptNum + 1)) {
+							const activeEsc = escalations.get(loop.reviewer);
+							const escError = escalationErrors.get(loop.reviewer);
+							if (escError) {
 								deadFeedback = true;
-								const targetNode = entryByInstance.get(loop.target)?.node_id ?? loop.target;
-								const deadNames = deadMembers.map(id => entryByInstance.get(id)?.node_id ?? id);
-								const revisionStarted = loop.members.some(id => (reviewAttempts.get(id)?.number ?? 1) > attemptNum);
 								state.execution = "needs_attention";
-								state.execution_reason = `Feedback edge to ${targetNode} is dead: parked agent ${deadNames.join(", ")} exited ${revisionStarted ? "during" : "before"} revision`;
-								state.error ??= state.execution_reason;
+								state.execution_reason = escError;
+								state.error ??= escError;
 								state.parked = false;
-								workerErrors.push(`${label}: ${state.execution_reason}`);
-								if (repair && !factoryManaged && manifest.topology === "graph") {
-									finalization = repair.finalizeDeadFeedbackLoop({
-										manifest,
-										loop,
-										attemptNum,
-										reason: state.execution_reason,
-									});
-								}
-								if (finalization) {
-									loopDecision = finalization;
-									state.finalized = true;
-									settledAttention++;
-									for (const memberId of loop.members) {
-										const memberEntry = entryByInstance.get(memberId);
-										if (repair && !factoryManaged && memberEntry) {
-											repair.settleDeadLoopMember({
-												manifest,
-												loop,
-												entry: memberEntry,
-												attemptNum,
-												author: finalization.finalized_by,
-												nowIso,
-											});
-										}
-									}
-								} else {
+								workerErrors.push(`${label}: ${escError}`);
+								pending.push(entry.node_id);
+							} else if (activeEsc) {
+								if (activeEsc.phase === "uncertain") {
+									deadFeedback = true;
+									state.execution = "needs_attention";
+									state.execution_reason = activeEsc.error ?? "Fallback escalation state is uncertain";
+									state.error ??= state.execution_reason;
+									state.parked = false;
+									workerErrors.push(`${label}: ${state.execution_reason}`);
 									pending.push(entry.node_id);
-									deadFeedbackTargets.set(loop.target, entry.node_id);
-									for (const id of loop.members) {
-										const member = entryByInstance.get(id);
-										if (member && id !== loop.reviewer) deadFeedbackMembers.add(member.node_id);
+								} else if (activeEsc.phase === "failed") {
+									deadFeedback = true;
+									state.execution = "failed";
+									state.execution_reason = activeEsc.error ?? "Fallback escalation failed to start";
+									state.error ??= state.execution_reason;
+									state.parked = false;
+									workerErrors.push(`${label}: ${state.execution_reason}`);
+								} else {
+									const fbReadyPath = readyPath(manifest.session_dir, activeEsc.fallback_instance_id);
+									const fbAttKey = `${activeEsc.fallback_instance_id}.${activeEsc.fallback_attempt}`;
+									let fbExitedMidWork = false;
+									if (existsSync(fbReadyPath)) {
+										try {
+											const rdy = parseWorkerReady(readJson<unknown>(fbReadyPath));
+											if (!processAlive(rdy) && !existsSync(resultPath(manifest.session_dir, fbAttKey)) &&
+												!existsSync(dispositionPath(manifest.session_dir, fbAttKey))) {
+												fbExitedMidWork = true;
+											}
+										} catch { /* ignore unreadable ready */ }
+									}
+									const fbErrPath = join(manifest.session_dir, `${fbAttKey}.error.json`);
+									if (existsSync(fbErrPath) || fbExitedMidWork) {
+										deadFeedback = true;
+										state.execution = "needs_attention";
+										state.execution_reason = existsSync(fbErrPath)
+											? `Fallback ${activeEsc.fallback_persona} recorded an error before completing`
+											: `Fallback ${activeEsc.fallback_persona} exited before completing escalation`;
+										state.error ??= state.execution_reason;
+										state.parked = false;
+										workerErrors.push(`${label}: ${state.execution_reason}`);
+										pending.push(entry.node_id);
+									}
+								}
+							} else {
+								const deadMembers = loop.members.filter(memberId => {
+									const memberEntry = entryByInstance.get(memberId);
+									if (!memberEntry || (memberEntry.status !== "closed" && !exited(memberEntry))) return false;
+									if (memberId === entry.instance_id) return true;
+									const memberAttempt = reviewAttempts.get(memberId)?.number ?? 1;
+									return existsSync(resultPath(manifest.session_dir, attemptKey(manifest.review_plan, memberId, memberAttempt)));
+								});
+								if (deadMembers.length) {
+									deadFeedback = true;
+									const targetNode = entryByInstance.get(loop.target)?.node_id ?? loop.target;
+									const deadNames = deadMembers.map(id => entryByInstance.get(id)?.node_id ?? id);
+									const revisionStarted = loop.members.some(id => (reviewAttempts.get(id)?.number ?? 1) > attemptNum);
+									state.execution = "needs_attention";
+									state.execution_reason = `Feedback edge to ${targetNode} is dead: parked agent ${deadNames.join(", ")} exited ${revisionStarted ? "during" : "before"} revision`;
+									state.error ??= state.execution_reason;
+									state.parked = false;
+									workerErrors.push(`${label}: ${state.execution_reason}`);
+									if (repair && !factoryManaged && manifest.topology === "graph") {
+										finalization = repair.finalizeDeadFeedbackLoop({
+											manifest,
+											loop,
+											attemptNum,
+											reason: state.execution_reason,
+										});
+									}
+									if (finalization) {
+										loopDecision = finalization;
+										state.finalized = true;
+										settledAttention++;
+										for (const memberId of loop.members) {
+											const memberEntry = entryByInstance.get(memberId);
+											if (repair && !factoryManaged && memberEntry) {
+												repair.settleDeadLoopMember({
+													manifest,
+													loop,
+													entry: memberEntry,
+													attemptNum,
+													author: finalization.finalized_by,
+													nowIso,
+												});
+											}
+										}
+									} else {
+										pending.push(entry.node_id);
+										deadFeedbackTargets.set(loop.target, entry.node_id);
+										for (const id of loop.members) {
+											const member = entryByInstance.get(id);
+											if (member && id !== loop.reviewer) deadFeedbackMembers.add(member.node_id);
+										}
 									}
 								}
 							}
@@ -1838,6 +1955,7 @@ export function observeRunStatus(
 			}
 		}
 	}
+	let runEscalation: EscalationStatus | undefined;
 	const stateByInstance = new Map(agents.map(agent => [agent.instance_id, agent]));
 	const settledPending = new Set<string>();
 	if (available) for (const loop of manifest.review_plan?.loops ?? []) {
@@ -1911,12 +2029,171 @@ export function observeRunStatus(
 				}
 			}
 		}
-		let revDecision: ReturnType<typeof readFinalization>;
 		if (available) {
+			let revDecision: ReturnType<typeof readFinalization>;
 			try { revDecision = readFinalization(manifest.session_dir, manifest.task_id, loop, loop.reviewer, manifest.topology, manifest.version); }
 			catch { /* corrupt finalization already recorded on the reviewer */ }
-		}
-		if (repair && !factoryManaged && revDecision?.finalized_by === "dispatcher" && revDecision.exhausted?.state === "needs_attention") {
+			if (loop.fallback?.instance_id) {
+				const targetEntry = entryByInstance.get(loop.target);
+				const targetState = stateByInstance.get(loop.target);
+				const revEntry = entryByInstance.get(loop.reviewer);
+				const revState = stateByInstance.get(loop.reviewer);
+				const esc = escalations.get(loop.reviewer);
+				const escError = escalationErrors.get(loop.reviewer);
+				if (escError && revEntry && revState && !revState.error) {
+					revState.error = escError;
+					revState.execution = "needs_attention";
+					revState.execution_reason = escError;
+					revState.parked = false;
+					unsettledReviews.delete(revState.node_id);
+					if (!pending.includes(revState.node_id)) pending.push(revState.node_id);
+					workerErrors.push(`${nodeLabel(revEntry)}: ${escError}`);
+				}
+				if (esc && targetEntry && targetState) {
+					const fbAttKey = attemptKey(manifest.review_plan, esc.fallback_instance_id, esc.fallback_attempt);
+					const fbResFile = resultPath(manifest.session_dir, fbAttKey);
+					const fbDispFile = dispositionPath(manifest.session_dir, fbAttKey);
+					const fbErrFile = join(manifest.session_dir, `${fbAttKey}.error.json`);
+					if (existsSync(fbResFile)) {
+						try {
+							const fbComp = parseCompletion(readJson<unknown>(fbResFile), {
+								...expectationFor(manifest, targetEntry),
+								instance_id: esc.fallback_instance_id,
+								persona_name: esc.fallback_persona,
+								attempt_id: fbAttKey,
+							});
+							const existingIdx = results.findIndex(r => r.node_id?.toLowerCase() === targetEntry.node_id.toLowerCase());
+							const fbResult = { ...fbComp.result, node_id: targetEntry.node_id };
+							if (existingIdx >= 0) results[existingIdx] = fbResult;
+							else results.push(fbResult);
+							targetState.attempt_id = fbAttKey;
+							targetState.result_status = fbComp.result.status;
+							targetState.summary = fbComp.result.summary;
+							targetState.delivery = fbComp.delivery;
+							targetState.execution = executionFromResult(fbComp.result.status).state;
+							targetState.execution_reason = fbComp.result.summary;
+						} catch (error) {
+							const reason = `${nodeLabel(targetEntry)} attempt ${esc.fallback_attempt}: ${errorMessage(error)}`;
+							workerErrors.push(reason);
+							targetState.error ??= reason;
+							targetState.execution = "needs_attention";
+							targetState.execution_reason = reason;
+							targetState.parked = false;
+							unsettledReviews.delete(targetState.node_id);
+							if (!pending.includes(targetState.node_id)) pending.push(targetState.node_id);
+						}
+					} else if (!revDecision) {
+						if (esc.phase === "uncertain") {
+							const reason = esc.error ?? "Fallback escalation state is uncertain";
+							targetState.error ??= reason;
+							targetState.execution = "needs_attention";
+							targetState.execution_reason = reason;
+							targetState.parked = false;
+							unsettledReviews.delete(targetState.node_id);
+							if (!pending.includes(targetState.node_id)) pending.push(targetState.node_id);
+							if (!workerErrors.some(err => err.includes(reason))) workerErrors.push(`${nodeLabel(targetEntry)}: ${reason}`);
+						} else if (esc.phase === "failed") {
+							const reason = esc.error ?? "Fallback escalation failed to start";
+							targetState.error ??= reason;
+							targetState.execution = "failed";
+							targetState.execution_reason = reason;
+							targetState.parked = false;
+							unsettledReviews.delete(targetState.node_id);
+							if (!workerErrors.some(err => err.includes(reason))) workerErrors.push(`${nodeLabel(targetEntry)}: ${reason}`);
+						} else if (existsSync(fbErrFile)) {
+							let reason = `Fallback ${esc.fallback_persona} recorded an error`;
+							try { reason = String(readJson<{ error?: unknown }>(fbErrFile).error ?? reason); } catch { /* ignore */ }
+							targetState.error ??= reason;
+							targetState.execution = "needs_attention";
+							targetState.execution_reason = reason;
+							targetState.parked = false;
+							unsettledReviews.delete(targetState.node_id);
+							if (!pending.includes(targetState.node_id)) pending.push(targetState.node_id);
+							if (!workerErrors.some(err => err.includes(reason))) workerErrors.push(`${nodeLabel(targetEntry)}: ${reason}`);
+						} else if (existsSync(fbDispFile)) {
+							try {
+								const fbDisp = parseDisposition(readJson<unknown>(fbDispFile), {
+									...expectationFor(manifest, targetEntry),
+									instance_id: esc.fallback_instance_id,
+									persona_name: esc.fallback_persona,
+									attempt_id: fbAttKey,
+								});
+								targetState.execution = fbDisp.state;
+								targetState.execution_reason = fbDisp.reason;
+								targetState.execution_causes = fbDisp.causes;
+								if (fbDisp.state === "needs_attention") {
+									targetState.error ??= fbDisp.reason;
+									unsettledReviews.delete(targetState.node_id);
+									if (!pending.includes(targetState.node_id)) pending.push(targetState.node_id);
+									if (!workerErrors.some(err => err.includes(fbDisp.reason))) workerErrors.push(`${nodeLabel(targetEntry)}: ${fbDisp.reason}`);
+								}
+							} catch (error) {
+								const reason = errorMessage(error);
+								workerErrors.push(`${nodeLabel(targetEntry)}: ${reason}`);
+								targetState.error ??= reason;
+								targetState.execution = "needs_attention";
+							}
+						} else {
+							targetState.execution = esc.phase === "admitted" ? "running" : "waiting";
+							targetState.state = esc.phase === "admitted" ? "working" : "waiting";
+							targetState.parked = false;
+							unsettledReviews.add(targetState.node_id);
+							if (!pending.includes(targetState.node_id)) pending.push(targetState.node_id);
+						}
+					}
+					if (revDecision?.exhausted?.state === "failed" && revState && revEntry) {
+						if (esc.phase === "failed" && !existsSync(fbResFile) && !existsSync(resultPath(manifest.session_dir, `${esc.reviewer}.${esc.fallback_attempt}`))) {
+							revState.execution = "failed";
+							revState.execution_reason = revDecision.exhausted.reason;
+							revState.parked = false;
+							settledPending.add(revState.node_id);
+							settledPending.add(targetState.node_id);
+							unsettledReviews.delete(revState.node_id);
+							unsettledReviews.delete(targetState.node_id);
+						}
+					}
+				}
+				const finalized = Boolean(revDecision);
+				if (esc) {
+					const fbStarted = attemptClaimedOrStarted(manifest.session_dir, esc.fallback_instance_id, esc.fallback_attempt);
+					const revStarted = attemptClaimedOrStarted(manifest.session_dir, esc.reviewer, esc.fallback_attempt);
+					runEscalation ??= {
+						reviewer_node_id: revEntry?.node_id ?? loop.reviewer,
+						reviewer_instance_id: loop.reviewer,
+						target_node_id: targetEntry?.node_id ?? loop.on_reject,
+						target_instance_id: loop.target,
+						fallback_instance_id: esc.fallback_instance_id,
+						fallback_persona: esc.fallback_persona,
+						...(esc.fallback_model !== undefined ? { fallback_model: esc.fallback_model } : {}),
+						phase: esc.phase,
+						trigger: `structured review rejection at loop_limit (${esc.reviewer}.${esc.trigger_attempt})`,
+						trigger_attempt: esc.trigger_attempt,
+						fallback_attempt: esc.fallback_attempt,
+						admitted: fbStarted || esc.phase === "admitted" || esc.phase === "completed",
+						started_attempts: (fbStarted ? 1 : 0) + (revStarted ? 1 : 0),
+						reserved_attempts: 0,
+						committed_attempts: 2,
+						...(esc.error !== undefined ? { error: esc.error } : {}),
+					};
+				} else {
+					runEscalation ??= {
+						reviewer_node_id: revEntry?.node_id ?? loop.reviewer,
+						reviewer_instance_id: loop.reviewer,
+						target_node_id: targetEntry?.node_id ?? loop.on_reject,
+						target_instance_id: loop.target,
+						fallback_instance_id: loop.fallback.instance_id,
+						fallback_persona: loop.fallback.persona,
+						...(loop.fallback.model !== undefined ? { fallback_model: loop.fallback.model } : {}),
+						phase: escError ? "uncertain" : (finalized ? "not_needed" : "reserved"),
+						admitted: false,
+						started_attempts: 0,
+						reserved_attempts: escError || finalized ? 0 : 2,
+						committed_attempts: 0,
+						...(escError !== undefined ? { error: escError } : {}),
+					};
+				}
+			}
+			if (repair && !factoryManaged && revDecision?.finalized_by === "dispatcher" && revDecision.exhausted?.state === "needs_attention") {
 			for (const member of loop.members) {
 				const memberEntry = entryByInstance.get(member);
 				const memberState = stateByInstance.get(member);
@@ -1950,6 +2227,7 @@ export function observeRunStatus(
 					if (!pending.includes(memberState.node_id)) pending.push(memberState.node_id);
 				}
 			}
+		}
 		}
 	}
 	const settledByReview = new Set<string>();
@@ -2182,6 +2460,7 @@ export function observeRunStatus(
 	const status: RunStatus = {
 		manifest, results, pending: pending.filter(node => !settledByReview.has(node) && !settledPending.has(node) && !deadFeedbackMembers.has(node)),
 		delivery_errors: deliveryErrors, worker_errors: workerErrors, agents, outcome,
+		...(runEscalation ? { escalation: runEscalation } : {}),
 	};
 	const steering = steeringProjection(manifest, agents, outcome);
 	if (steering) status.steering = steering;
@@ -2240,7 +2519,7 @@ export function assembleReportEntries(
 	const seen = new Set<AgentLaunch>();
 	// Explicit results are attributed to a node: by node_id, or by persona name when exactly one node uses that persona.
 	const collected: ReportEntry[] = (results ?? status.results).map(result => {
-		const entry = resultNode(entries, result);
+		const entry = resultNode(entries, result, status.manifest.review_plan);
 		if (!entry || seen.has(entry)) throw new Error(`Unknown or duplicate result agent: ${result.node_id ?? result.agent_name}`);
 		const skipped = notExecuted.get(entry);
 		if (skipped) throw new Error(`Node ${entry.node_id} did not execute (${skipped.execution}); it cannot have a result`);
@@ -2258,7 +2537,7 @@ export function assembleReportEntries(
 		const reportedState = executionFromResult(result.status).state;
 		const savedState = observed?.result_status ? executionFromResult(observed.result_status).state : reportedState;
 		return {
-			...result, agent_name: entry.persona_name, node_id: entry.node_id,
+			...result, agent_name: result.agent_name ?? entry.persona_name, node_id: entry.node_id,
 			...(entry.kind === "command" ? { kind: "command" as const } : {}),
 			execution_state: observed?.execution ?? reportedState,
 			...(observed?.execution_reason && observed.execution !== savedState ? { execution_reason: observed.execution_reason } : {}),
@@ -2293,7 +2572,12 @@ export function assembleReportEntries(
 		const loop = agent && reviewLoopFor(status.manifest.review_plan, agent.instance_id);
 		if (!agent || !loop) continue;
 		const entry = entries.find(item => item.instance_id === agent.instance_id)!;
-		const latest = attemptNumber(agent.attempt_id);
+		const escStatus = status.escalation;
+		const hasLoopEsc = Boolean(escStatus && (loop.target === agent.instance_id || loop.reviewer === agent.instance_id));
+		const latest = Math.max(
+			attemptNumber(agent.attempt_id),
+			hasLoopEsc && escStatus?.fallback_attempt ? escStatus.fallback_attempt : 1,
+		);
 		const attempts: ReportReviewHistory["attempts"] = [];
 		for (let number = 1; number <= latest; number++) {
 			const attempt = reviewAttempt(status.manifest, entry, number, loop);
@@ -2305,7 +2589,7 @@ export function assembleReportEntries(
 			last.state = agent.execution;
 			if (!last.risk_lane && agent.risk_lane) last.risk_lane = agent.risk_lane;
 			if (!last.write_scope && agent.write_scope) last.write_scope = agent.write_scope;
-		} else if (agent.execution_reason && agent.finalized) {
+		} else if (agent.execution_reason && agent.finalized && !hasLoopEsc) {
 			attempts.push({ number: latest, state: agent.execution, summary: agent.execution_reason, ...(agent.risk_lane ? { risk_lane: agent.risk_lane } : {}), ...(agent.write_scope ? { write_scope: agent.write_scope } : {}) });
 		}
 		const ended = loop.reviewer === agent.instance_id && agent.finalized
@@ -2321,7 +2605,13 @@ export function assembleReportEntries(
 				if (attempt) attempts.push({ ...attempt, unreviewed: true });
 			}
 		}
-		result.review_history = { version: 1, attempt_limit: loop.max_revisions + 1, attempts, ...(ended ? { ended } : {}) };
+		result.review_history = {
+			version: 1,
+			attempt_limit: loop.max_revisions + 1,
+			attempts,
+			...(ended ? { ended } : {}),
+			...(hasLoopEsc && escStatus ? { escalation: escStatus } : {}),
+		};
 	}
 	return collected;
 }
@@ -2372,6 +2662,7 @@ export function readOnlyReport(deps: ObservationDeps, taskId: string, cwd?: stri
 		run_status: manifest.status,
 		phase: manifest.phase,
 		outcome: status.outcome,
+		...(status.escalation ? { escalation: status.escalation } : {}),
 		agents: status.agents,
 		results,
 		unreported,

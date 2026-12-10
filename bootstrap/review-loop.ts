@@ -1,10 +1,77 @@
 import { existsSync, readdirSync } from "node:fs";
 import { basename, join } from "node:path";
+import type { HostNodeRef } from "./host-backend.ts";
 import { attemptKey, attemptNumber, reviewLoopFor, type ReviewLoop, type ReviewPlan } from "./review-plan.ts";
-export { attemptKey, attemptNumber, reviewLoopFor, type ReviewLoop, type ReviewPlan } from "./review-plan.ts";
+export { attemptKey, attemptNumber, fallbackInstanceForTarget, isFallbackInstance, reviewLoopFor, type PlannedFallback, type ReviewLoop, type ReviewPlan } from "./review-plan.ts";
 import { validateStructuredReviewResult } from "./structured-review.ts";
 import { decideAdmission, type AdmissionDecision, type NodeExecution } from "./outcomes.ts";
-import { COMMAND_VERSION, CONSTRAINTS_VERSION, dispositionPath, dispositionRecord, errorMessage, expectedResultVersion, isRecord, LANE_VERSION, pathEntryExists, readRegularJsonNoSymlink, parseCompletion, parseDisposition, parseWorkerReady, processAlive, publishExclusive, readJson, readyPath, resultPath, withRunLock, withSyncRunLock, type AgentLaunch, type BootstrapResult, type CompletionIdentity, type NodeKind, type Topology, type WorkerConfig } from "./session-store.ts";
+import { atomicJson, COMMAND_VERSION, CONSTRAINTS_VERSION, dispositionPath, dispositionRecord, errorMessage, expectedResultVersion, isRecord, LANE_VERSION, pathEntryExists, readRegularJsonNoSymlink, parseCompletion, parseDisposition, parseWorkerReady, processAlive, publishExclusive, readJson, readyPath, resultPath, withRunLock, withSyncRunLock, type AgentLaunch, type BootstrapResult, type CompletionIdentity, type NodeKind, type Topology, type WorkerConfig } from "./session-store.ts";
+
+export const ESCALATION_VERSION = 1;
+export type EscalationPhase =
+	| "committed"
+	| "fencing_original"
+	| "launching"
+	| "admitted"
+	| "completed"
+	| "failed"
+	| "uncertain";
+
+export interface EscalationRecord {
+	version: typeof ESCALATION_VERSION;
+	run_id: string;
+	reviewer: string;
+	target: string;
+	fallback_instance_id: string;
+	fallback_persona: string;
+	fallback_model?: string;
+	trigger_attempt: number;
+	fallback_attempt: number;
+	phase: EscalationPhase;
+	handoff_id: string;
+	committed_at: string;
+	updated_at: string;
+	host_ref?: HostNodeRef;
+	tab_id?: string;
+	pane_id?: string;
+	terminal_id?: string;
+	error?: string;
+}
+
+export const escalationPath = (dir: string, reviewer: string) => join(dir, `${reviewer}.escalation.json`);
+
+const VALID_ESCALATION_PHASES = new Set<EscalationPhase>([
+	"committed",
+	"fencing_original",
+	"launching",
+	"admitted",
+	"completed",
+	"failed",
+	"uncertain",
+]);
+
+/** Read and validate a persisted loop escalation record against the bound fallback loop. */
+export function readEscalation(dir: string, run: string, loop: ReviewLoop): EscalationRecord | undefined {
+	const path = escalationPath(dir, loop.reviewer);
+	if (!pathEntryExists(path)) return undefined;
+	const raw = readReviewRecord(path, "escalation record");
+	if (!loop.fallback?.instance_id) {
+		throw new Error(`Unexpected escalation record for loop without bound fallback (${basename(path)})`);
+	}
+	if (!isRecord(raw) || raw.version !== ESCALATION_VERSION || raw.run_id !== run ||
+		raw.reviewer !== loop.reviewer || raw.target !== loop.target ||
+		raw.fallback_instance_id !== loop.fallback.instance_id ||
+		raw.fallback_persona !== loop.fallback.persona ||
+		(loop.fallback.model !== undefined && raw.fallback_model !== loop.fallback.model) ||
+		raw.trigger_attempt !== loop.max_revisions + 1 ||
+		raw.fallback_attempt !== loop.max_revisions + 2 ||
+		typeof raw.phase !== "string" || !VALID_ESCALATION_PHASES.has(raw.phase as EscalationPhase) ||
+		typeof raw.handoff_id !== "string" || !raw.handoff_id ||
+		typeof raw.committed_at !== "string" || typeof raw.updated_at !== "string") {
+		throw new Error(`Invalid or unsupported escalation record (${basename(path)})`);
+	}
+	return raw as unknown as EscalationRecord;
+}
 
 function readReviewRecord(path: string, label: string): unknown {
 	try {
@@ -60,12 +127,18 @@ export function reviewRoutes(dir: string, identity: CompletionIdentity, plan: Re
 	if (!loop) return outbound.map(instance => ({ instance, attempt: 1 }));
 	if (result.status === "failure") return [];
 	if (loop.reviewer !== identity.instance_id) {
+		if (loop.fallback?.instance_id === identity.instance_id) {
+			return [{ instance: loop.reviewer, attempt }];
+		}
 		return outbound.flatMap(instance => loop.members.includes(instance)
 			? [{ instance, attempt }]
 			: attempt === 1 ? [{ instance, attempt: 1 }] : []);
 	}
 	const verdict = reviewVerdict(loop, result);
 	if (verdict === "approve") return outbound.map(instance => ({ instance, attempt: 1 }));
+	if (verdict === "reject" && loop.fallback?.instance_id && attempt === loop.max_revisions + 1 && readEscalation(dir, identity.run_id, loop)) {
+		return [{ instance: loop.fallback.instance_id, attempt: attempt + 1 }];
+	}
 	if (verdict === "reject" && revisionReserved(dir, identity.run_id, loop, attempt + 1) && !revisionLimit(loop, attempt + 1)) return [{ instance: loop.target, attempt: attempt + 1 }];
 	return [];
 }
@@ -97,8 +170,40 @@ export interface RevisionCapacity {
 	blocked_by?: RevisionLimit;
 }
 
-export function revisionCapacity(dir: string, run: string, plan: ReviewPlan, loop: ReviewLoop, attempt: number, strict = false): RevisionCapacity {
+/** Return whether `attempt` of `instance` is authorized by an ordinary reservation or a committed escalation. */
+export function attemptAuthorized(dir: string, run: string, loop: ReviewLoop, instance: string, attempt: number): boolean {
+	if (attempt <= loop.max_revisions + 1) {
+		return loop.members.includes(instance) && revisionReserved(dir, run, loop, attempt);
+	}
+	if (loop.fallback?.instance_id && attempt === loop.max_revisions + 2 &&
+		(instance === loop.reviewer || instance === loop.fallback.instance_id)) {
+		return Boolean(readEscalation(dir, run, loop));
+	}
+	return false;
+}
+
+/** Resolve expected predecessor identity and attempt when advancing a loop member or fallback worker. */
+export function revisionSourceForAttempt(
+	dir: string,
+	run: string,
+	loop: ReviewLoop,
+	instance: string,
+	nextAttempt: number,
+	defaultPredecessor: string | undefined,
+): { predecessor: string | undefined; predecessor_attempt: number } {
+	if (instance === loop.target || instance === loop.fallback?.instance_id) {
+		return { predecessor: loop.reviewer, predecessor_attempt: nextAttempt - 1 };
+	}
+	if (instance === loop.reviewer && loop.fallback?.instance_id && nextAttempt === loop.max_revisions + 2 && readEscalation(dir, run, loop)) {
+		return { predecessor: loop.fallback.instance_id, predecessor_attempt: nextAttempt };
+	}
+	return { predecessor: defaultPredecessor, predecessor_attempt: nextAttempt };
+}
+
+function computeBudgetState(dir: string, run: string, plan: ReviewPlan, loopForStrictCheck: ReviewLoop | undefined, attemptForStrictCheck: number, strict: boolean) {
 	let reserved = plan.node_count;
+	let protectedFallback = 0;
+	let committedFallback = 0;
 	const files = strict ? readdirSync(dir) : [];
 	for (const candidate of plan.loops) {
 		const prefix = `${candidate.reviewer}.`;
@@ -113,7 +218,7 @@ export function revisionCapacity(dir: string, run: string, plan: ReviewPlan, loo
 			if (!revisionReserved(dir, run, candidate, n)) {
 				const hasWork = strict && candidate.members.some(instance => files.some(name => name.startsWith(`${instance}.${n}.`) && /(?:handoff(?:-offer|-claim)?|result|outcome-claim|disposition)\.json$/.test(name)));
 				if (!hasWork || !revisionReserved(dir, run, candidate, n)) {
-					if (hasWork || (strict && candidate === loop && n <= attempt)) throw new Error(`Missing revision reservation for ${candidate.reviewer}.${n}`);
+					if (hasWork || (strict && candidate === loopForStrictCheck && n <= attemptForStrictCheck)) throw new Error(`Missing revision reservation for ${candidate.reviewer}.${n}`);
 					gap = true;
 					continue;
 				}
@@ -121,9 +226,45 @@ export function revisionCapacity(dir: string, run: string, plan: ReviewPlan, loo
 			if (strict && gap) throw new Error(`Noncontiguous revision reservations for ${candidate.reviewer}.${n}`);
 			reserved += candidate.members.length;
 		}
+		const escalation = readEscalation(dir, run, candidate);
+		const finalized = Boolean(readFinalizeRecord(dir, run, candidate, candidate.reviewer));
+		const escAttempt = candidate.max_revisions + 2;
+		if (strict && candidate.fallback?.instance_id) {
+			const fbInst = candidate.fallback.instance_id;
+			const hasEscWork = files.some(name =>
+				name.startsWith(`${fbInst}.`) && /(?:handoff(?:-offer|-claim)?|result|outcome-claim|disposition)\.json$/.test(name) ||
+				name.startsWith(`${candidate.reviewer}.${escAttempt}.`) && /(?:handoff(?:-offer|-claim)?|result|outcome-claim|disposition)\.json$/.test(name),
+			);
+			if (hasEscWork && !escalation) {
+				throw new Error(`Missing escalation record for ${candidate.reviewer}.${escAttempt}`);
+			}
+		}
+		if (escalation) {
+			committedFallback += 2;
+			reserved += 2;
+		} else if (candidate.fallback && !finalized) {
+			protectedFallback += 2;
+		}
 	}
 	if (strict && reserved > plan.max_total_attempts) throw new Error("Revision reservations exceed the bound run attempt budget");
-	const run_attempts_remaining = Math.max(0, plan.max_total_attempts - reserved);
+	return { reserved, protectedFallback, committedFallback };
+}
+
+/** Return budget breakdown for status and reporting (separating reservations from committed/protected fallback capacity). */
+export function reviewBudgetSummary(dir: string, run: string, plan: ReviewPlan) {
+	const { reserved, protectedFallback, committedFallback } = computeBudgetState(dir, run, plan, undefined, 1, false);
+	return {
+		max_total_attempts: plan.max_total_attempts,
+		reserved_attempts: reserved,
+		protected_fallback_attempts: protectedFallback,
+		committed_fallback_attempts: committedFallback,
+		available_attempts: Math.max(0, plan.max_total_attempts - reserved - protectedFallback),
+	};
+}
+
+export function revisionCapacity(dir: string, run: string, plan: ReviewPlan, loop: ReviewLoop, attempt: number, strict = false): RevisionCapacity {
+	const { reserved, protectedFallback } = computeBudgetState(dir, run, plan, loop, attempt, strict);
+	const run_attempts_remaining = Math.max(0, plan.max_total_attempts - reserved - protectedFallback);
 	const loop_revisions_remaining = Math.max(0, loop.max_revisions + 1 - attempt);
 	const attempts_per_iteration = loop.members.length;
 	const remaining_iterations = Math.min(loop_revisions_remaining, Math.floor(run_attempts_remaining / attempts_per_iteration));
@@ -148,6 +289,86 @@ export async function reserveRevision(dir: string, run: string, plan: ReviewPlan
 			publishExclusive(reservePath(dir, loop, attempt), JSON.stringify({ version: 1, run_id: run, reviewer: loop.reviewer, attempt }) + "\n", strict);
 		}),
 	);
+}
+
+/** Atomically commit the single planned fallback escalation pass (reserving 2 attempts once) under the budget & loop locks. */
+export async function commitEscalation(
+	dir: string,
+	run: string,
+	plan: ReviewPlan,
+	loop: ReviewLoop,
+	attempt: number,
+	handoffId: string,
+	strict = false,
+): Promise<{ record?: EscalationRecord; exhausted?: string }> {
+	if (!loop.fallback?.instance_id || attempt !== loop.max_revisions + 1) {
+		return { exhausted: revisionLimit(loop, attempt + 1) ?? "Escalation not allowed" };
+	}
+	return withRunLock(join(dir, "review-budget"), async () =>
+		withSyncRunLock(loopLock(dir, loop), () => {
+			if (readFinalization(dir, run, loop, loop.reviewer)) return {};
+			const existing = readEscalation(dir, run, loop);
+			if (existing) {
+				if (existing.trigger_attempt === attempt && existing.handoff_id === handoffId) {
+					return { record: existing };
+				}
+				throw new Error(`Conflicting escalation record for ${loop.reviewer}`);
+			}
+			const { reserved } = computeBudgetState(dir, run, plan, loop, attempt, strict);
+			if (plan.max_total_attempts - reserved < 2) {
+				return { exhausted: revisionExhaustionReason(loop, "run_budget") };
+			}
+			const now = new Date().toISOString();
+			const record: EscalationRecord = {
+				version: ESCALATION_VERSION,
+				run_id: run,
+				reviewer: loop.reviewer,
+				target: loop.target,
+				fallback_instance_id: loop.fallback!.instance_id!,
+				fallback_persona: loop.fallback!.persona,
+				...(loop.fallback!.model !== undefined ? { fallback_model: loop.fallback!.model } : {}),
+				trigger_attempt: attempt,
+				fallback_attempt: attempt + 1,
+				phase: "committed",
+				handoff_id: handoffId,
+				committed_at: now,
+				updated_at: now,
+			};
+			publishExclusive(escalationPath(dir, loop.reviewer), JSON.stringify(record, null, 2) + "\n", strict);
+			return { record };
+		}),
+	);
+}
+
+/** Update an existing committed escalation record's phase, Host handles, or error under the loop lock. */
+export function updateEscalation(
+	dir: string,
+	run: string,
+	loop: ReviewLoop,
+	updater: (current: EscalationRecord) => Partial<EscalationRecord>,
+): EscalationRecord {
+	return withSyncRunLock(loopLock(dir, loop), () => {
+		const current = readEscalation(dir, run, loop);
+		if (!current) throw new Error(`Missing escalation record for ${loop.reviewer}`);
+		const patch = updater(current);
+		const next: EscalationRecord = {
+			...current,
+			...patch,
+			version: ESCALATION_VERSION,
+			run_id: current.run_id,
+			reviewer: current.reviewer,
+			target: current.target,
+			fallback_instance_id: current.fallback_instance_id,
+			fallback_persona: current.fallback_persona,
+			trigger_attempt: current.trigger_attempt,
+			fallback_attempt: current.fallback_attempt,
+			handoff_id: current.handoff_id,
+			committed_at: current.committed_at,
+			updated_at: new Date().toISOString(),
+		};
+		atomicJson(escalationPath(dir, loop.reviewer), next);
+		return next;
+	});
 }
 
 interface Finalization {
@@ -219,6 +440,12 @@ export function claimRevisionTransition(dir: string, run: string, loop: ReviewLo
 		if (readFinalization(dir, run, loop, loop.reviewer) || readFinalization(dir, run, loop, instance)) {
 			return { outcome: "rejected", reason: "node finalized" };
 		}
+		if (loop.fallback?.instance_id === instance && nextAttempt === loop.max_revisions + 2) {
+			if (!readEscalation(dir, run, loop)) {
+				return { outcome: "rejected", reason: "missing committed escalation" };
+			}
+			return { outcome: "proceed" };
+		}
 		const record: LoopTransition = { version: 1, run_id: run, instance_id: instance, from_attempt: fromAttempt, winner: "revision", next_attempt: nextAttempt };
 		if (publishExclusive(transitionPath(dir, instance, fromAttempt), JSON.stringify(record) + "\n")) return { outcome: "proceed" };
 		const prior = readLoopTransition(dir, run, instance, fromAttempt);
@@ -234,19 +461,25 @@ export function deadLoopMembers(
 	excludeInstance?: string,
 ): Array<{ instance_id: string; node_id: string }> {
 	const dead: Array<{ instance_id: string; node_id: string }> = [];
-	for (const memberId of loop.members) {
+	const escalated = Boolean(loop.fallback?.instance_id && existsSync(escalationPath(dir, loop.reviewer)));
+	const candidates = escalated
+		? [...loop.members.filter(id => id !== loop.target), loop.fallback!.instance_id!]
+		: loop.members;
+	for (const memberId of candidates) {
 		if (memberId === excludeInstance) continue;
-		const entry = roster.find(item => item.instance_id === memberId);
-		if (!entry) continue;
-		if (entry.status === "closed") {
-			dead.push({ instance_id: entry.instance_id, node_id: entry.node_id });
+		const fallbackMember = memberId === loop.fallback?.instance_id;
+		const rosterEntry = roster.find(item => item.instance_id === (fallbackMember ? loop.target : memberId));
+		if (!rosterEntry) continue;
+		const nodeId = fallbackMember ? loop.on_reject : rosterEntry.node_id;
+		if (!fallbackMember && rosterEntry.status === "closed") {
+			dead.push({ instance_id: memberId, node_id: nodeId });
 			continue;
 		}
 		const readyFile = readyPath(dir, memberId);
 		if (existsSync(readyFile)) {
 			try {
 				if (!processAlive(parseWorkerReady(readJson<unknown>(readyFile)))) {
-					dead.push({ instance_id: entry.instance_id, node_id: entry.node_id });
+					dead.push({ instance_id: memberId, node_id: nodeId });
 				}
 			} catch { /* unreadable ready file is handled elsewhere */ }
 		}
@@ -258,10 +491,13 @@ function readFinalizeRecord(dir: string, run: string, loop: ReviewLoop, instance
 	const path = finalizePath(dir, instance);
 	if (!pathEntryExists(path)) return;
 	const raw = readReviewRecord(path, "finalization record");
+	const maxAllowed = loop.fallback?.instance_id && (instance === loop.reviewer || instance === loop.fallback.instance_id)
+		? loop.max_revisions + 2
+		: loop.max_revisions + 1;
 	if (!isRecord(raw) || (raw.version !== 1 && raw.version !== 2) || raw.run_id !== run || raw.instance_id !== instance ||
 		(raw.version === 1 ? raw.settled_capacity !== undefined : (raw.settled_capacity !== "loop_limit" && raw.settled_capacity !== "run_budget") || instance !== loop.reviewer || raw.exhausted !== undefined) ||
 		(typeof raw.finalized_by !== "string" || (!loop.members.includes(raw.finalized_by) && raw.finalized_by !== "dispatcher")) ||
-		!Array.from({ length: loop.max_revisions + 1 }, (_, i) => `${instance}.${i + 1}`).includes(String(raw.attempt_id)) ||
+		!Array.from({ length: maxAllowed }, (_, i) => `${instance}.${i + 1}`).includes(String(raw.attempt_id)) ||
 		(raw.exhausted !== undefined && (!isRecord(raw.exhausted) ||
 			(raw.exhausted.state !== loop.on_exhausted && !(raw.finalized_by === "dispatcher" && raw.exhausted.state === "needs_attention")) ||
 			typeof raw.exhausted.reason !== "string" || instance !== loop.reviewer))) {
@@ -296,7 +532,8 @@ function recoverTransitionFinalization(dir: string, run: string, loop: ReviewLoo
 
 export function readFinalization(dir: string, run: string, loop: ReviewLoop, instance: string, topology?: Topology, recordVersion?: number): Finalization | undefined {
 	let finalizedAttempt: number | undefined;
-	for (let n = 1; n <= loop.max_revisions + 1; n++) {
+	const maxAttempt = loop.fallback?.instance_id ? loop.max_revisions + 2 : loop.max_revisions + 1;
+	for (let n = 1; n <= maxAttempt; n++) {
 		if (readLoopTransition(dir, run, instance, n)?.winner === "finalized") finalizedAttempt = n;
 	}
 	const own = readFinalizeRecord(dir, run, loop, instance);
@@ -304,8 +541,11 @@ export function readFinalization(dir: string, run: string, loop: ReviewLoop, ins
 	const decision = instance !== loop.reviewer && readFinalizeRecord(dir, run, loop, loop.reviewer);
 	if (decision) {
 		const attempt = attemptNumber(decision.attempt_id);
-		if (finishedAttempt(dir, instance, attempt) && readLoopTransition(dir, run, instance, attempt)?.winner !== "revision") {
-			return { version: 1, run_id: run, instance_id: instance, attempt_id: `${instance}.${attempt}`, finalized_by: decision.finalized_by };
+		const memberAttempt = instance === loop.target && attempt > loop.max_revisions + 1
+			? loop.max_revisions + 1
+			: attempt;
+		if (finishedAttempt(dir, instance, memberAttempt) && readLoopTransition(dir, run, instance, memberAttempt)?.winner !== "revision") {
+			return { version: 1, run_id: run, instance_id: instance, attempt_id: `${instance}.${memberAttempt}`, finalized_by: decision.finalized_by };
 		}
 	}
 	if (finalizedAttempt !== undefined) return recoverTransitionFinalization(dir, run, loop, instance, finalizedAttempt, topology, recordVersion);
@@ -319,7 +559,7 @@ export function attemptStarted(dir: string, instance: string, attempt: number, e
 
 /** Whether `attempt` of `instance` has been claimed or started (excludes unclaimed inbound offers). */
 export function attemptClaimedOrStarted(dir: string, instance: string, attempt: number, entries = readdirSync(dir)): boolean {
-	return entries.some(name => name.startsWith(`${instance}.${attempt}.`) && name.endsWith(".handoff-claim.json")) ||
+	return entries.some(name => name.startsWith(`${instance}.${attempt}.`) && name.endsWith(".handoff.json")) ||
 		existsSync(join(dir, `${instance}.${attempt}.progress.json`)) ||
 		existsSync(resultPath(dir, `${instance}.${attempt}`)) ||
 		existsSync(dispositionPath(dir, `${instance}.${attempt}`));
@@ -329,6 +569,10 @@ function revisionAhead(dir: string, _run: string, loop: ReviewLoop, attempt: num
 	const entries = readdirSync(dir);
 	for (const instance of loop.members) {
 		if (attemptStarted(dir, instance, attempt + 1, entries)) return instance;
+	}
+	if (loop.fallback?.instance_id && attempt === loop.max_revisions + 1 &&
+		attemptStarted(dir, loop.fallback.instance_id, attempt + 1, entries)) {
+		return loop.fallback.instance_id;
 	}
 }
 
@@ -353,14 +597,22 @@ function finalizeReviewLocked(dir: string, run: string, loop: ReviewLoop, attemp
 		} else if (force && !decision) return;
 		else throw new Error(`Cannot finalize ${ahead}: revision attempt ${attempt + 1} is running`);
 	}
+	const isFallbackAttempt = Boolean(loop.fallback?.instance_id && attempt === loop.max_revisions + 2);
+	const activeMembers = isFallbackAttempt ? [loop.fallback!.instance_id!, loop.reviewer] : loop.members;
 	if (!decision && !force) {
-		const running = loop.members.find(instance => !finishedAttempt(dir, instance, attempt));
+		const running = activeMembers.find(instance => !finishedAttempt(dir, instance, attempt));
 		if (running) throw new Error(`Cannot finalize ${running}: attempt ${attempt} is still running`);
 	}
 	if (!decision && !finishedAttempt(dir, loop.reviewer, attempt)) return;
-	for (const instance of loop.members) {
+	for (const instance of activeMembers) {
 		const prior = readFinalization(dir, run, loop, instance);
 		if (prior && attemptNumber(prior.attempt_id) !== attempt) throw new Error(`Node ${instance} was already finalized`);
+	}
+	if (isFallbackAttempt) {
+		const priorTarget = readFinalization(dir, run, loop, loop.target);
+		if (priorTarget && attemptNumber(priorTarget.attempt_id) !== loop.max_revisions + 1) {
+			throw new Error(`Node ${loop.target} was already finalized`);
+		}
 	}
 	const settled_capacity = !decision && managed?.nonSuccess ? revisionCapacity(dir, run, managed.plan, loop, attempt, true).blocked_by : undefined;
 	decision ??= {
@@ -371,19 +623,25 @@ function finalizeReviewLocked(dir: string, run: string, loop: ReviewLoop, attemp
 	// The decision record commits the loop to one attempt. The lock excludes revision
 	// claims until then, and readers can recover member finalizations from it afterwards.
 	publishExclusive(finalizePath(dir, loop.reviewer), JSON.stringify(decision) + "\n", Boolean(managed));
-	for (const instance of loop.members) {
-		if (!finishedAttempt(dir, instance, attempt)) continue;
-		if (attempt > 1) publishTransition(dir, run, instance, attempt - 1, "revision");
-		if (readLoopTransition(dir, run, instance, attempt)?.winner !== "revision") {
-			publishTransition(dir, run, instance, attempt, "finalized");
+	const finalizeMemberInstance = (instance: string, memberAttempt: number, writeTransitionFromPrevious: boolean) => {
+		if (!finishedAttempt(dir, instance, memberAttempt)) return;
+		if (writeTransitionFromPrevious && memberAttempt > 1) publishTransition(dir, run, instance, memberAttempt - 1, "revision");
+		if (readLoopTransition(dir, run, instance, memberAttempt)?.winner !== "revision") {
+			publishTransition(dir, run, instance, memberAttempt, "finalized");
 		}
-		if (instance === loop.reviewer) continue;
-		if (readLoopTransition(dir, run, instance, attempt)?.winner === "revision") continue;
+		if (instance === loop.reviewer) return;
+		if (readLoopTransition(dir, run, instance, memberAttempt)?.winner === "revision") return;
 		const record: Finalization = {
-			version: 1, run_id: run, instance_id: instance, attempt_id: `${instance}.${attempt}`,
-			finalized_by: author === "dispatcher" ? author : decision.finalized_by,
+			version: 1, run_id: run, instance_id: instance, attempt_id: `${instance}.${memberAttempt}`,
+			finalized_by: author === "dispatcher" ? author : decision!.finalized_by,
 		};
 		publishExclusive(finalizePath(dir, instance), JSON.stringify(record) + "\n");
+	};
+	for (const instance of activeMembers) {
+		finalizeMemberInstance(instance, attempt, !(isFallbackAttempt && instance === loop.fallback?.instance_id));
+	}
+	if (isFallbackAttempt) {
+		finalizeMemberInstance(loop.target, loop.max_revisions + 1, true);
 	}
 }
 
@@ -425,28 +683,34 @@ export function finishReviewFinalizations(dir: string, run: string, plan: Review
 	const version = resolveReviewResultVersion(dir, topology, recordVersion);
 	for (const loop of plan.loops) {
 		withSyncRunLock(loopLock(dir, loop), () => {
-			if (loop.members.every(instance => readFinalizeRecord(dir, run, loop, instance))) return;
+			const hasEscalation = Boolean(loop.fallback?.instance_id && readEscalation(dir, run, loop));
+			const trackedInstances = hasEscalation ? [...loop.members, loop.fallback!.instance_id!] : loop.members;
+			if (trackedInstances.every(instance => readFinalizeRecord(dir, run, loop, instance))) return;
 			const decision = readFinalization(dir, run, loop, loop.reviewer, topology, recordVersion);
+			const maxAttempt = hasEscalation ? loop.max_revisions + 2 : loop.max_revisions + 1;
 			let targetAttempt = decision ? attemptNumber(decision.attempt_id) : undefined;
 			if (targetAttempt === undefined) {
-				for (let n = 1; n <= loop.max_revisions + 1; n++) {
+				for (let n = 1; n <= maxAttempt; n++) {
 					if (finishedAttempt(dir, loop.reviewer, n)) targetAttempt = n;
 				}
 				targetAttempt ??= 1;
 			}
 			const entries = readdirSync(dir);
-			const ordered = [loop.reviewer, ...loop.members.filter(instance => instance !== loop.reviewer)];
+			const ordered = [loop.reviewer, ...trackedInstances.filter(instance => instance !== loop.reviewer)];
 			for (const instance of ordered) {
 				if (readFinalizeRecord(dir, run, loop, instance)) continue;
-				let attempt = targetAttempt;
+				let attempt = instance === loop.target && targetAttempt > loop.max_revisions + 1
+					? loop.max_revisions + 1
+					: targetAttempt;
 				if (instance !== loop.reviewer) {
 					let cancelledOrBlockedAttempt: number | undefined;
-					for (let n = targetAttempt + 1; n <= loop.max_revisions + 1; n++) {
+					const upper = instance === loop.target ? loop.max_revisions + 1 : maxAttempt;
+					for (let n = attempt + 1; n <= upper; n++) {
 						if (existsSync(dispositionPath(dir, `${instance}.${n}`))) cancelledOrBlockedAttempt = n;
 					}
 					if (cancelledOrBlockedAttempt !== undefined) {
 						attempt = cancelledOrBlockedAttempt;
-					} else if (attemptStarted(dir, instance, targetAttempt + 1, entries) && !finishedAttempt(dir, instance, targetAttempt + 1)) {
+					} else if (attempt + 1 <= upper && attemptStarted(dir, instance, attempt + 1, entries) && !finishedAttempt(dir, instance, attempt + 1)) {
 						continue;
 					}
 				}
@@ -465,7 +729,7 @@ export function finishReviewFinalizations(dir: string, run: string, plan: Review
 					finalized_by: "dispatcher",
 				};
 				publishExclusive(finalizePath(dir, instance), JSON.stringify(record) + "\n");
-				if (attempt > 1) publishTransition(dir, run, instance, attempt - 1, "revision");
+				if (instance !== loop.fallback?.instance_id && attempt > 1) publishTransition(dir, run, instance, attempt - 1, "revision");
 				if (readLoopTransition(dir, run, instance, attempt)?.winner !== "revision") {
 					publishTransition(dir, run, instance, attempt, "finalized");
 				}
@@ -494,29 +758,32 @@ export function settleReviewFailure(
 	withSyncRunLock(loopLock(dir, loop), () => {
 		if (!readFinalization(dir, run, loop, loop.reviewer)) {
 			if (revisionAhead(dir, run, loop, attempt)) return;
-			const selfIdx = loop.members.indexOf(config.instance_id);
+			const isFallbackActor = config.instance_id === loop.fallback?.instance_id;
+			const selfIdx = isFallbackActor ? loop.members.indexOf(loop.target) : loop.members.indexOf(config.instance_id);
 			const entries = readdirSync(dir);
 			const upstreamBlock = firstBlock ?? decideAdmission({ policy: "require_success", predecessor: { node_id: config.node_id, execution } });
-			for (const instance of loop.members.slice(0, selfIdx)) {
-				if (finishedAttempt(dir, instance, attempt)) continue;
-				const key = attemptKey(config.review_plan, instance, attempt);
-				let working = false;
-				const progressFile = join(dir, `${instance}.progress.json`);
-				if (existsSync(progressFile)) {
-					try {
-						const progress = readJson<unknown>(progressFile);
-						working = isRecord(progress) && progress.state === "working" && progress.attempt_id === key;
-					} catch { /* ignore unreadable progress */ }
-				}
-				const startedAttempt = working ||
-					(attempt > 1 && readLoopTransition(dir, run, instance, attempt - 1)?.winner === "revision") ||
-					attemptStarted(dir, instance, attempt, entries);
-				if (startedAttempt) continue;
-				const member = config.roster?.find(item => item.instance_id === instance);
-				if (!member) throw new Error(`Missing review loop member ${instance} from the roster`);
-				if (!upstreamBlock.admit && upstreamBlock.outcome === "blocked") {
-					const record = dispositionRecord({ ...member, attempt_id: key, task_id: run }, "blocked", upstreamBlock.reason, upstreamBlock.causes, new Date().toISOString());
-					publishExclusive(dispositionPath(dir, key), JSON.stringify(record, null, 2) + "\n", Boolean(config.factory_managed));
+			if (!isFallbackActor) {
+				for (const instance of loop.members.slice(0, selfIdx)) {
+					if (finishedAttempt(dir, instance, attempt)) continue;
+					const key = attemptKey(config.review_plan, instance, attempt);
+					let working = false;
+					const progressFile = join(dir, `${instance}.progress.json`);
+					if (existsSync(progressFile)) {
+						try {
+							const progress = readJson<unknown>(progressFile);
+							working = isRecord(progress) && progress.state === "working" && progress.attempt_id === key;
+						} catch { /* ignore unreadable progress */ }
+					}
+					const startedAttempt = working ||
+						(attempt > 1 && readLoopTransition(dir, run, instance, attempt - 1)?.winner === "revision") ||
+						attemptStarted(dir, instance, attempt, entries);
+					if (startedAttempt) continue;
+					const member = config.roster?.find(item => item.instance_id === instance);
+					if (!member) throw new Error(`Missing review loop member ${instance} from the roster`);
+					if (!upstreamBlock.admit && upstreamBlock.outcome === "blocked") {
+						const record = dispositionRecord({ ...member, attempt_id: key, task_id: run }, "blocked", upstreamBlock.reason, upstreamBlock.causes, new Date().toISOString());
+						publishExclusive(dispositionPath(dir, key), JSON.stringify(record, null, 2) + "\n", Boolean(config.factory_managed));
+					}
 				}
 			}
 			let predecessor = { node_id: config.node_id, execution };

@@ -4,6 +4,7 @@
  * `passing`, `missing`, `failed`, `unverified` or `stale` (see outcomes.ts).
  */
 import type { EvidenceStatus } from "./outcomes.ts";
+import { reviewLoopFor, type ReviewPlan } from "./review-plan.ts";
 import type { WorkerConfig } from "./session-store.ts";
 import { evaluateApplicability, readVerificationRecords, type SnapshotOptions, type VerificationRecord } from "./verification.ts";
 
@@ -13,9 +14,15 @@ export function requiredChecksOf(node: { required_checks?: string[]; output_cont
 }
 
 /** The checks the source of this edge must have passing, as declared in the launch plan. */
-export function upstreamRequiredChecks(config: Pick<WorkerConfig, "predecessor" | "upstream_contracts">, source = config.predecessor): string[] {
-	const upstream = source ? config.upstream_contracts?.[source] : undefined;
-	return upstream ? requiredChecksOf(upstream) : [];
+export function upstreamRequiredChecks(
+	config: Pick<WorkerConfig, "predecessor" | "upstream_contracts"> & { review_plan?: ReviewPlan },
+	source = config.predecessor,
+): string[] {
+	const direct = source ? config.upstream_contracts?.[source] : undefined;
+	if (direct) return requiredChecksOf(direct);
+	const loop = source ? reviewLoopFor(config.review_plan, source) : undefined;
+	const fallbackTarget = loop?.fallback?.instance_id === source ? config.upstream_contracts?.[loop.target] : undefined;
+	return fallbackTarget ? requiredChecksOf(fallbackTarget) : [];
 }
 
 /**

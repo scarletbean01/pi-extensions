@@ -46,7 +46,12 @@ export function validateDraftShape(draft: unknown): asserts draft is GenerateReq
 		for (const field of ["predecessor", "successor"] as const) {
 			if (node[field] !== undefined && typeof node[field] !== "string") throw new Error(`${label}.${field} must be a string`);
 		}
-		if (node.decision !== undefined) settings(node.decision, DECISION_KEYS, `${label}.decision`);
+		if (node.decision !== undefined) {
+			if (isRecord(node.decision) && node.decision.fallback !== undefined) {
+				throw new Error(`${label}.decision.fallback: escalation fallback is only supported on direct runs; Factory publication rejects decision.fallback`);
+			}
+			settings(node.decision, DECISION_KEYS, `${label}.decision`);
+		}
 		if (node.output_contract === undefined) continue;
 		const contract = settings(node.output_contract, CONTRACT_KEYS, `${label}.output_contract`);
 		if (!isRecord(contract.properties)) continue; // Bootstrap validates required types and contract limits.

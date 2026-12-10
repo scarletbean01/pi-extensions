@@ -1,11 +1,34 @@
 /** Planning for decisions in node-form chains and the limits that bound their loops. */
 import type { GenerateRequest, PlannedNode } from "./lifecycle.ts";
 import { pathsOverlap } from "./ownership.ts";
-import { isRecord, nonEmpty } from "./session-store.ts";
+import { isRecord, NODE_ID_PATTERN, nonEmpty } from "./session-store.ts";
 
 export const DEFAULT_DECISION_FIELD = "verdict";
 export const DEFAULT_DECISION_APPROVE = "approve";
 export const DEFAULT_DECISION_REJECT = "changes_requested";
+
+export interface RequestedFallback {
+	persona: string;
+}
+
+export interface PlannedFallback {
+	persona: string;
+	/** Runtime identity `<target_instance>-fallback`, populated when launching / building ReviewPlan. */
+	instance_id?: string;
+	persona_file?: string;
+	persona_source?: string;
+	persona_content_sha256?: string;
+	model?: string;
+	thinking?: string;
+	tools?: string[];
+	extensions?: string[];
+	allowed_skills?: string[];
+	inherit_extensions?: boolean;
+	inherit_mcp?: boolean;
+	inherit_skills?: boolean;
+	context_files?: boolean;
+	system_prompt_sha256?: string;
+}
 
 export interface RequestedDecision {
 	field?: string;
@@ -16,6 +39,7 @@ export interface RequestedDecision {
 	on_exhausted?: "needs_attention" | "failed";
 	reject_exit_codes?: number[];
 	structured_review?: boolean;
+	fallback?: RequestedFallback;
 }
 
 type LimitKey = "maxRevisions" | "maxTotalAttempts";
@@ -38,6 +62,7 @@ export interface PlannedDecision {
 	loop_body: string[];
 	reject_exit_codes?: number[];
 	structured_review?: boolean;
+	fallback?: PlannedFallback;
 }
 
 function validateLimit(value: unknown, key: LimitKey, label: string): number {
@@ -162,6 +187,27 @@ export function planDecisions(request: GenerateRequest, nodes: PlannedNode[], pr
 			}
 		}
 		const structuredReview = decision.structured_review === true;
+		let fallbackPersona: string | undefined;
+		if (decision.fallback !== undefined) {
+			if (node.kind === "command") {
+				throw new Error(`Node ${node.node_id}: fallback is only supported on agent decision nodes`);
+			}
+			if (!isRecord(decision.fallback)) {
+				throw new Error(`${label}.fallback must be an object`);
+			}
+			for (const key of Object.keys(decision.fallback)) {
+				if (key !== "persona") {
+					throw new Error(`${label}.fallback: unknown setting ${JSON.stringify(key)}`);
+				}
+			}
+			fallbackPersona = nonEmpty(decision.fallback.persona, `${label}.fallback.persona`).trim();
+			if (!NODE_ID_PATTERN.test(fallbackPersona)) {
+				throw new Error(`Unsafe fallback persona name: ${fallbackPersona}`);
+			}
+			if (!structuredReview) {
+				throw new Error(`Node ${node.node_id}: decision.fallback requires decision.structured_review: true`);
+			}
+		}
 		const field = decision.field === undefined ? DEFAULT_DECISION_FIELD : nonEmpty(decision.field, `${label}.field`);
 		if (field === "__proto__") throw new Error(`${label}.field: reserved property name`);
 		if (structuredReview) {
@@ -245,14 +291,27 @@ export function planDecisions(request: GenerateRequest, nodes: PlannedNode[], pr
 			}
 		}
 		for (const id of loop_body) inLoop.add(id);
+		if (fallbackPersona !== undefined) {
+			if (targetNode.kind === "command") {
+				throw new Error(`Node ${node.node_id}: decision.fallback target ${targetNode.node_id} cannot be a command node`);
+			}
+			if (loop_body.length !== 2) {
+				throw new Error(`Node ${node.node_id}: decision.fallback requires a two-agent loop body (got ${loop_body.join(" → ")})`);
+			}
+		}
 		const revisions = resolveLimit("maxRevisions", `max_revisions for ${node.node_id}`, decision.max_revisions, 3);
-		derivedTotal += revisions.value * loop_body.length;
+		derivedTotal += revisions.value * loop_body.length + (fallbackPersona !== undefined ? 2 : 0);
 		decisions.set(node.node_id, {
 			field, approve, reject, on_reject: targetNode.node_id, on_exhausted, loop_body,
 			max_revisions: revisions.value, max_revisions_source: revisions.source,
 			...(rejectExitCodes !== undefined ? { reject_exit_codes: rejectExitCodes } : {}),
 			...(structuredReview ? { structured_review: true } : {}),
+			...(fallbackPersona !== undefined ? { fallback: { persona: fallbackPersona } } : {}),
 		});
+	}
+	const fallbackDecisions = [...decisions.values()].filter(decision => decision.fallback !== undefined);
+	if (fallbackDecisions.length > 0 && decisions.size > 1) {
+		throw new Error("decision.fallback is only supported in runs with a single review loop");
 	}
 	const unitOf = new Map<string, string>();
 	const unitLabel = new Map<string, string>();
@@ -341,6 +400,13 @@ export function planDecisions(request: GenerateRequest, nodes: PlannedNode[], pr
 		if (!indices.has(u)) strongConnect(u);
 	}
 	const total = resolveLimit("maxTotalAttempts", "max_total_attempts", request.max_total_attempts, derivedTotal);
+	if (fallbackDecisions.length === 1) {
+		const fd = fallbackDecisions[0]!;
+		const minRequired = nodes.length + fd.max_revisions * fd.loop_body.length + 2;
+		if (total.value < minRequired) {
+			throw new Error(`max_total_attempts (${total.value} from ${total.source}) cannot cover initial attempts, loop revisions, and the fallback pass (${minRequired} required)`);
+		}
+	}
 	return { decisions, max_total_attempts: total.value, max_total_attempts_source: total.source };
 }
 

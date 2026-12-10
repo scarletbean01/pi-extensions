@@ -5,7 +5,7 @@ import { canonicalJson, sha256Text } from "./contracts.ts";
 import { globToRegExp, pathsOverlap } from "./ownership.ts";
 import { requiredChecksOf, verifyEvidence } from "./evidence.ts";
 import type { CauseRef, EvidenceStatus } from "./outcomes.ts";
-import { attemptKey, type ReviewPlan } from "./review-plan.ts";
+import { attemptKey, reviewLoopFor, type ReviewPlan } from "./review-plan.ts";
 import { assertNoSymlinkPath, errorMessage, isRecord, pathEntryExists, publishExclusive, readRegularJsonNoSymlink } from "./session-store.ts";
 import { captureSnapshot, diffSnapshots, isExcludedEntry, type RepoSnapshot, type SnapshotFileCacheEntry, type SnapshotOptions } from "./snapshot.ts";
 import type { PlannedDecision } from "./decisions.ts";
@@ -918,19 +918,24 @@ export function verifyLoopRequiredChecks(params: {
 	const loopSnapshotOptions: SnapshotOptions = params.snapshotOptions?.snapshotCache
 		? params.snapshotOptions
 		: { ...params.snapshotOptions, snapshotCache: new Map() };
+	const loop = params.selfInstanceId
+		? reviewLoopFor(params.reviewPlan, params.selfInstanceId)
+		: params.reviewPlan?.loops.find(candidate => candidate.members.every(member => params.loopMembers.includes(member)));
 	for (const memberId of params.loopMembers) {
+		const isEscalatedTarget = Boolean(loop?.fallback?.instance_id && params.attempt === loop.max_revisions + 2 && memberId === loop.target);
+		const evidenceMemberId = isEscalatedTarget ? loop!.fallback!.instance_id! : memberId;
 		const contract = memberId === params.selfInstanceId
 			? (params.selfContract ?? params.upstreamContracts?.[memberId])
-			: params.upstreamContracts?.[memberId];
+			: (params.upstreamContracts?.[evidenceMemberId] ?? params.upstreamContracts?.[memberId]);
 		if (!contract) continue;
 		const required = requiredChecksOf(contract);
 		if (required.length === 0) continue;
-		const recordKey = attemptKey(params.reviewPlan, memberId, params.attempt);
-		const statuses = verifyEvidence(params.sessionDir, memberId, params.projectCwd, required, params.taskId, recordKey, loopSnapshotOptions);
+		const recordKey = attemptKey(params.reviewPlan, evidenceMemberId, params.attempt);
+		const statuses = verifyEvidence(params.sessionDir, evidenceMemberId, params.projectCwd, required, params.taskId, recordKey, loopSnapshotOptions);
 		for (const entry of statuses) {
-			checks.push({ instance_id: memberId, ...entry });
+			checks.push({ instance_id: evidenceMemberId, ...entry });
 			if (entry.status !== "passing") {
-				blockers.push(`check "${entry.check}" on ${memberId} has ${entry.status} evidence${entry.reason ? ` (${entry.reason})` : ""}`);
+				blockers.push(`check "${entry.check}" on ${evidenceMemberId} has ${entry.status} evidence${entry.reason ? ` (${entry.reason})` : ""}`);
 			}
 		}
 	}

@@ -1136,3 +1136,222 @@ test("findings preview precedes >40KB reviewer detail, DAG/join clip pointers na
 	assert.ok((cancelRes.record_errors?.length ?? 0) > 0);
 	assert.match(cancelRes.record_errors!.join("\n"), /outputs\.findings|unusable/i);
 });
+
+test("dry-run validates decision.fallback eligibility, cap/ceiling rules, fingerprint stability, and staged drift", async t => {
+	const f = serviceFixture(t, ["implementer", "reviewer", "stronger", "auditor", "reporter"]);
+	writeFileSync(join(f.cwd, ".pi", "agents", "stronger.md"), [
+		"---",
+		"name: stronger",
+		"description: Strong fallback builder",
+		"model: test-provider/stronger-model",
+		"thinking: high",
+		"tools: read, bash, edit, write",
+		"---",
+		"Inspect current work carefully and fix verified issues.",
+		"",
+	].join("\n"));
+
+	// 1. Accept two-agent structured-review loop with planned fallback alongside unrelated non-loop work,
+	// and verify default max_total_attempts covers initial + ordinary revisions + 2 fallback attempts (e.g. 2 + 3*2 + 2 = 10 for 2-node run).
+	const twoNodeOptIn = {
+		topology: "chain" as const,
+		task: "Two-agent opt-in fallback default cap",
+		project_cwd: f.cwd,
+		agents: [
+			{ node_id: "build", persona: "implementer", sub_task: "Build" },
+			{
+				node_id: "review",
+				persona: "reviewer",
+				sub_task: "Review",
+				decision: {
+					on_reject: "build",
+					structured_review: true,
+					fallback: { persona: "stronger" },
+				},
+			},
+		],
+	};
+	const twoNodePreview = f.service.plan(twoNodeOptIn, model);
+	assert.equal(twoNodePreview.max_total_attempts, 10);
+	assert.equal(twoNodePreview.max_total_attempts_source, "built-in");
+	const reviewPreview = twoNodePreview.agents.find(a => a.node_id === "review")!;
+	assert.equal(reviewPreview.decision?.fallback?.persona, "stronger");
+	assert.equal(reviewPreview.decision?.fallback?.model, "test-provider/stronger-model");
+	assert.equal(reviewPreview.decision?.fallback?.thinking, "high");
+	assert.deepEqual(reviewPreview.decision?.fallback?.tools, ["read", "bash", "edit", "write"]);
+
+	// Graph with unrelated non-loop work remains eligible (1 + 2 + 1 = 4 nodes + 3*2 + 2 = 12 default cap).
+	const graphWithUnrelated = f.service.plan({
+		topology: "graph",
+		task: "Two-agent fallback loop plus unrelated nodes",
+		project_cwd: f.cwd,
+		agents: [
+			{ node_id: "prep", persona: "auditor", sub_task: "Prep" },
+			{ node_id: "build", persona: "implementer", depends_on: ["prep"], sub_task: "Build" },
+			{
+				node_id: "review",
+				persona: "reviewer",
+				depends_on: ["build"],
+				sub_task: "Review",
+				decision: {
+					on_reject: "build",
+					structured_review: true,
+					fallback: { persona: "stronger" },
+				},
+			},
+			{ node_id: "publish", persona: "reporter", depends_on: ["review"], sub_task: "Publish" },
+		],
+	}, model);
+	assert.equal(graphWithUnrelated.max_total_attempts, 12);
+
+	// 2. Reject unreachable explicit cap (< 10 for 2 nodes, 3 revisions) and accept exact minimum (10).
+	assert.throws(
+		() => f.service.plan({
+			...twoNodeOptIn,
+			max_total_attempts: 9,
+		}, model),
+		/max_total_attempts.*cannot cover.*fallback/i,
+	);
+	const exactMinPreview = f.service.plan({ ...twoNodeOptIn, max_total_attempts: 10 }, model);
+	assert.equal(exactMinPreview.max_total_attempts, 10);
+
+	// Respect configured maxTotalAttempts ceiling.
+	mkdirSync(join(f.cwd, ".pi"), { recursive: true });
+	writeFileSync(join(f.cwd, ".pi", "bootstrap.json"), JSON.stringify({
+		graph: { ceilings: { maxTotalAttempts: 9 } },
+	}));
+	assert.throws(
+		() => f.service.plan(twoNodeOptIn, model),
+		/exceeds the configured ceiling \(9\)/i,
+	);
+	rmSync(join(f.cwd, ".pi", "bootstrap.json"), { force: true });
+
+	// 3. Reject unsupported opt-in topologies, missing structured_review, command/top-level placement, second loop, and unresolved persona.
+	assert.throws(
+		() => f.service.plan({
+			...twoNodeOptIn,
+			agents: [
+				{ node_id: "build", persona: "implementer", sub_task: "Build" },
+				{
+					node_id: "review",
+					persona: "reviewer",
+					sub_task: "Review",
+					decision: { on_reject: "build", fallback: { persona: "stronger" } },
+				},
+			],
+		}, model),
+		/requires decision\.structured_review: true/i,
+	);
+	assert.throws(
+		() => f.service.plan({
+			...twoNodeOptIn,
+			agents: [
+				{ node_id: "build", persona: "implementer", sub_task: "Build" },
+				{ node_id: "lint", persona: "auditor", sub_task: "Lint" },
+				{
+					node_id: "review",
+					persona: "reviewer",
+					sub_task: "Review",
+					decision: { on_reject: "build", structured_review: true, fallback: { persona: "stronger" } },
+				},
+			],
+		}, model),
+		/requires a two-agent loop body/i,
+	);
+	assert.throws(
+		() => f.service.plan({
+			...twoNodeOptIn,
+			agents: [
+				{ kind: "command", node_id: "build", command: process.execPath, args: ["-e", "process.exit(0)"] },
+				{
+					node_id: "review",
+					persona: "reviewer",
+					sub_task: "Review",
+					decision: { on_reject: "build", structured_review: true, fallback: { persona: "stronger" } },
+				},
+			],
+		}, model),
+		/cannot be a command node/i,
+	);
+	assert.throws(
+		() => f.service.plan({
+			...twoNodeOptIn,
+			agents: [
+				{ node_id: "build", persona: "implementer", sub_task: "Build", fallback: { persona: "stronger" } } as unknown as { node_id: string; persona: string; sub_task: string },
+				{ node_id: "review", persona: "reviewer", sub_task: "Review", decision: { on_reject: "build", structured_review: true } },
+			],
+		}, model),
+		/fallback must be configured inside decision/i,
+	);
+	assert.throws(
+		() => f.service.plan({
+			topology: "chain",
+			task: "Reject second review loop when fallback is present",
+			project_cwd: f.cwd,
+			agents: [
+				{ node_id: "build1", persona: "implementer", sub_task: "Build 1" },
+				{
+					node_id: "rev1",
+					persona: "reviewer",
+					sub_task: "Rev 1",
+					decision: { on_reject: "build1", structured_review: true, fallback: { persona: "stronger" } },
+				},
+				{ node_id: "build2", persona: "auditor", sub_task: "Build 2" },
+				{
+					node_id: "rev2",
+					persona: "reporter",
+					sub_task: "Rev 2",
+					decision: { on_reject: "build2" },
+				},
+			],
+		}, model),
+		/single review loop/i,
+	);
+	assert.throws(
+		() => f.service.plan({
+			...twoNodeOptIn,
+			agents: [
+				{ node_id: "build", persona: "implementer", sub_task: "Build" },
+				{
+					node_id: "review",
+					persona: "reviewer",
+					sub_task: "Review",
+					decision: { on_reject: "build", structured_review: true, fallback: { persona: "missing-persona" } },
+				},
+			],
+		}, model),
+		/missing-persona.*not found/i,
+	);
+
+	// 4. Regression: plans without decision.fallback keep the exact same fingerprint as equivalent non-opt-in plans,
+	// and staged opt-in plans detect fallback persona changes before launch.
+	const noFallbackPlan = f.service.plan({
+		topology: "chain",
+		task: "No opt-in fingerprint check",
+		project_cwd: f.cwd,
+		agents: [
+			{ node_id: "build", persona: "implementer", sub_task: "Build" },
+			{ node_id: "review", persona: "reviewer", sub_task: "Review", decision: { on_reject: "build", structured_review: true } },
+		],
+	}, model);
+	assert.equal(noFallbackPlan.agents[1].decision?.fallback, undefined);
+	assert.equal(noFallbackPlan.max_total_attempts, 8);
+	assert.notEqual(twoNodePreview.fingerprint, noFallbackPlan.fingerprint);
+
+	const stagedFallback = f.service.stagePlan(twoNodeOptIn, model);
+	writeFileSync(join(f.cwd, ".pi", "agents", "stronger.md"), [
+		"---",
+		"name: stronger",
+		"description: Strong fallback builder",
+		"model: test-provider/stronger-model-v2",
+		"thinking: high",
+		"tools: read, bash, edit, write",
+		"---",
+		"Inspect current work carefully and fix verified issues.",
+		"",
+	].join("\n"));
+	await assert.rejects(
+		() => f.service.generateFromPlanId(stagedFallback.plan_id, "req-fallback-drifted", model),
+		/drifted since dry_run/i,
+	);
+});

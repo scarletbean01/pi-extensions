@@ -1051,3 +1051,35 @@ test("managed recovery refuses invalid saved findings on unclaimed offers even w
 	assert.match(redeliverSrcConflict.refused ?? "", /conflicts with the bound review policy/i);
 	assert.equal(woke, 0);
 });
+
+test("Factory publication rejects decision.fallback without publishing a definition", t => {
+	const f = serviceFixture(t, ["implementer", "reviewer", "stronger"]);
+	const statePath = join(f.cwd, ".pi", "factories.json");
+	const coordPath = join(f.cwd, ".pi", "factory-coord.db");
+	const open = () => factoryOperations(statePath, f.service, { coordinationPath: coordPath });
+	const fallbackDraft = {
+		topology: "graph" as const,
+		task: "Reject fallback in Factory",
+		project_cwd: f.cwd,
+		agents: [
+			{ node_id: "build", persona: "implementer", sub_task: "Build" },
+			{
+				node_id: "review",
+				persona: "reviewer",
+				depends_on: ["build"],
+				sub_task: "Review",
+				decision: {
+					on_reject: "build",
+					structured_review: true,
+					fallback: { persona: "stronger" },
+				},
+			},
+		],
+	};
+
+	assert.throws(
+		() => open()({ action: "publish", name: "reject-fallback", draft: fallbackDraft as never, sessionModel: model }),
+		/direct runs.*decision\.fallback|Factory.*rejects decision\.fallback/i,
+	);
+	assert.equal(existsSync(statePath), false);
+});

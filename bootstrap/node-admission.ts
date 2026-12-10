@@ -62,7 +62,13 @@ export function ownLoop(config: WorkerConfig) {
 }
 
 export function sourceNode(config: WorkerConfig, sourceInstanceId: string): string {
-	return config.roster?.find(member => member.instance_id === sourceInstanceId)?.node_id ?? sourceInstanceId;
+	const direct = config.roster?.find(member => member.instance_id === sourceInstanceId)?.node_id;
+	if (direct) return direct;
+	const loop = reviewLoopFor(config.review_plan, sourceInstanceId);
+	if (loop?.fallback?.instance_id === sourceInstanceId) {
+		return config.roster?.find(member => member.instance_id === loop.target)?.node_id ?? loop.on_reject;
+	}
+	return sourceInstanceId;
 }
 
 export function predecessorNode(config: WorkerConfig): string {
@@ -72,6 +78,19 @@ export function predecessorNode(config: WorkerConfig): string {
 /** What a predecessor's result file must say; the roster (when present) says which node and kind it is. */
 export function sourceExpectation(config: WorkerConfig, sourceInstanceId: string, sourceAttempt?: number): CompletionExpectation {
 	let member = config.roster?.find(item => item.instance_id === sourceInstanceId);
+	if (!member) {
+		const loop = reviewLoopFor(config.review_plan, sourceInstanceId);
+		if (loop?.fallback?.instance_id === sourceInstanceId) {
+			const targetMember = config.roster?.find(item => item.instance_id === loop.target);
+			member = {
+				instance_id: sourceInstanceId,
+				node_id: targetMember?.node_id ?? loop.on_reject,
+				persona_name: loop.fallback.persona,
+				sub_task: targetMember?.sub_task ?? "",
+				kind: "agent",
+			};
+		}
+	}
 	if (!member?.kind) {
 		try {
 			const manifest = parseManifest(readJson<unknown>(join(config.session_dir, "manifest.json")), config.task_id);
@@ -739,7 +758,10 @@ export function findStalledOwnershipHolders(
 	const stalled = waitingOn.filter(holder => {
 		if (holder.status === "uncertain") return true;
 		const loop = reviewLoopFor(cfg.review_plan, holder.instance_id);
-		const latest = latestInstanceActivity(cfg, loop?.members ?? [holder.instance_id], predecessors);
+		const tracked = loop
+			? [...loop.members, ...(loop.fallback?.instance_id ? [loop.fallback.instance_id] : [])]
+			: [holder.instance_id];
+		const latest = latestInstanceActivity(cfg, tracked, predecessors);
 		const lastActivity = latest ?? (Number.isFinite(recordedWait) ? recordedWait : waitingSince);
 		return Date.now() - lastActivity > dependencyWaitMs;
 	});

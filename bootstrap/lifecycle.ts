@@ -258,6 +258,10 @@ export class BootstrapService {
 	private repairCleanupDeps(): RepairCleanupDeps {
 		return {
 			...this.observationDeps(),
+			env: this.env,
+			home: this.home,
+			extensionDir: this.options.extensionDir,
+			pollMs: this.options.pollMs,
 			statusPollMs: this.options.statusPollMs,
 			signalWorker: this.options.signalWorker,
 			killProcessGroup: this.options.killProcessGroup,

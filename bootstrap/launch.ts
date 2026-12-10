@@ -11,11 +11,12 @@ import { dirname, join } from "node:path";
 import { ensureSessionDir, generateTaskId, parseToolList, piAgentDir } from "./bootstrap-utils.ts";
 import { cancelPath, DEFAULT_CANCEL_GRACE_MS, runCancelPath } from "./cancellation.ts";
 import { mergeBriefConstraints } from "./constraints.ts";
-import { boundRosterEntries, buildTaskInputRecord, canonicalJson, taskInputPath, upstreamIndexPath, type OutputContract, type RosterEntry } from "./contracts.ts";
+import { boundRosterEntries, buildTaskInputRecord, canonicalJson, parseTaskInput, taskInputPath, upstreamIndexPath, type OutputContract, type RosterEntry } from "./contracts.ts";
 import { requiredChecksOf } from "./evidence.ts";
 import { generateFactoryTaskId, ManagedManifestContradictionError, readAndValidateManagedManifest } from "./factory-evidence.ts";
 import { HANDOFF_PROTOCOL } from "./handoff.ts";
-import type { Host, HostPreflightResult } from "./host.ts";
+import { executableOnPath, type Host, type HostPreflightResult } from "./host.ts";
+import type { HostBackendName } from "./host-backend.ts";
 import { assertLaunchTimeEvidencePinned, launchTimeEvidenceFingerprintFields, summarizeLaunchTimeEvidence } from "./launch-evidence.ts";
 import { effectiveAllowedSkills, isProjectTrustedInStore, modelMatches } from "./model-utils.ts";
 import { WORKSPACE_STRATEGY } from "./ownership.ts";
@@ -24,15 +25,95 @@ import {
 	assertManagedSessionParent, replayPlanMismatchError, requiredString, validateRequiredArtifactPaths,
 	type PreparedLaunchData, type PreparedPlan, type ResolvedNodeIsolation, type RetainedFactoryDefinition,
 } from "./planning.ts";
-import { attemptKey, type ReviewPlan } from "./review-loop.ts";
+import { attemptKey, fallbackInstanceForTarget, type ReviewLoop, type ReviewPlan } from "./review-loop.ts";
 import {
 	assertNoSymlinkPath, atomicJson, atomicText, checkAbort, COMMAND_VERSION, CONSTRAINTS_VERSION,
 	createDurableDirectoryPath, CURRENT_VERSION, delay, errorMessage,
-	factoryRunPath, GRAPH_REVIEW_VERSION, GRAPH_VERSION, JOIN_GRAPH_VERSION, LANE_VERSION,
-	nodeLabel, parseWorkerReady, processAlive, publishExclusive, readJson, readyPath,
+	factoryRunPath, GRAPH_REVIEW_VERSION, GRAPH_VERSION, isRecord, JOIN_GRAPH_VERSION, LANE_VERSION,
+	nodeLabel, parseWorkerConfig, parseWorkerReady, processAlive, publishExclusive, readJson, readRegularJsonNoSymlink, readyPath,
 	REVIEW_VERSION, SessionStore, unknownAllowedSkills, withRunLock, workerStartupMessages,
 	type AgentLaunch, type BootstrapManifest, type FactoryManagedInfo, type WorkerConfig, type WorkerReady,
 } from "./session-store.ts";
+
+export const BOUND_FALLBACK_VERSION = 1;
+
+export interface BoundFallbackSpec {
+	version: typeof BOUND_FALLBACK_VERSION;
+	run_id: string;
+	token: string;
+	reviewer_node_id: string;
+	reviewer_instance_id: string;
+	target_node_id: string;
+	target_instance_id: string;
+	fallback_instance_id: string;
+	persona_name: string;
+	persona_file: string;
+	persona_source?: string;
+	persona_content_sha256: string;
+	system_prompt: string;
+	system_prompt_sha256: string;
+	model: string;
+	thinking?: string;
+	tools: string[];
+	extensions: string[];
+	allowed_skills?: string[];
+	inherit_extensions: boolean;
+	inherit_mcp: boolean;
+	inherit_skills: boolean;
+	context_files: boolean;
+	coms_extension: string;
+}
+
+export const fallbackSpecPath = (sessionDir: string, targetInstanceId: string) =>
+	join(sessionDir, `${targetInstanceId}.fallback.json`);
+
+/** Read and verify the bound fallback spec captured at launch against the bound review loop. */
+export function readBoundFallbackSpec(
+	sessionDir: string,
+	loop: ReviewLoop,
+	runId: string,
+	token: string,
+): BoundFallbackSpec {
+	if (!loop.fallback?.instance_id) {
+		throw new Error(`Loop ${loop.reviewer} has no bound fallback policy`);
+	}
+	const file = fallbackSpecPath(sessionDir, loop.target);
+	assertNoSymlinkPath(file);
+	const raw = readRegularJsonNoSymlink<unknown>(file, "bound fallback specification");
+	if (!isRecord(raw) || raw.version !== BOUND_FALLBACK_VERSION ||
+		raw.run_id !== runId || raw.token !== token ||
+		raw.reviewer_instance_id !== loop.reviewer ||
+		raw.target_instance_id !== loop.target ||
+		raw.fallback_instance_id !== loop.fallback.instance_id ||
+		raw.persona_name !== loop.fallback.persona ||
+		(loop.fallback.persona_file !== undefined && raw.persona_file !== loop.fallback.persona_file) ||
+		(loop.fallback.persona_content_sha256 !== undefined && raw.persona_content_sha256 !== loop.fallback.persona_content_sha256) ||
+		(loop.fallback.model !== undefined && raw.model !== loop.fallback.model) ||
+		(loop.fallback.thinking !== undefined && raw.thinking !== loop.fallback.thinking) ||
+		typeof raw.system_prompt !== "string" ||
+		typeof raw.system_prompt_sha256 !== "string" ||
+		typeof raw.coms_extension !== "string" || !raw.coms_extension ||
+		!Array.isArray(raw.tools) || !Array.isArray(raw.extensions) ||
+		typeof raw.inherit_extensions !== "boolean" || typeof raw.inherit_mcp !== "boolean" ||
+		typeof raw.inherit_skills !== "boolean" || typeof raw.context_files !== "boolean") {
+		throw new Error(`Bound fallback specification for ${loop.target} is invalid or conflicts with the bound review plan`);
+	}
+	const actualPromptSha = createHash("sha256").update(raw.system_prompt).digest("hex");
+	if (actualPromptSha !== raw.system_prompt_sha256 ||
+		(loop.fallback.system_prompt_sha256 !== undefined && raw.system_prompt_sha256 !== loop.fallback.system_prompt_sha256)) {
+		throw new Error(`Bound fallback specification system prompt digest mismatch for ${loop.target}`);
+	}
+	if (loop.fallback.tools !== undefined && JSON.stringify(raw.tools) !== JSON.stringify(loop.fallback.tools)) {
+		throw new Error(`Bound fallback specification tools mismatch for ${loop.target}`);
+	}
+	if (loop.fallback.extensions !== undefined && JSON.stringify(raw.extensions) !== JSON.stringify(loop.fallback.extensions)) {
+		throw new Error(`Bound fallback specification extensions mismatch for ${loop.target}`);
+	}
+	if (loop.fallback.allowed_skills !== undefined && JSON.stringify(raw.allowed_skills ?? null) !== JSON.stringify(loop.fallback.allowed_skills)) {
+		throw new Error(`Bound fallback specification allowed_skills mismatch for ${loop.target}`);
+	}
+	return raw as unknown as BoundFallbackSpec;
+}
 
 export const HOST_LAUNCH_CONCURRENCY = 4;
 
@@ -201,6 +282,181 @@ function assertManagedLocalManifestIntact(manifest: BootstrapManifest): void {
 	});
 }
 
+function writeAgentWorkerLaunchFiles(params: {
+	cwd: string;
+	sessionDir: string;
+	taskId: string;
+	comsProject: string;
+	entry: AgentLaunch;
+	config: WorkerConfig;
+	inputRecord: ReturnType<typeof buildTaskInputRecord>;
+	inputKey: string;
+	piBinary: string;
+	coms: string;
+	worker: string;
+	extensions: string[];
+	thinking?: string;
+	allowedSkills?: string[];
+	isolation: ResolvedNodeIsolation;
+	herdrExt?: string;
+	hostBackend: HostBackendName;
+	comsMaxHops: number;
+	durable: boolean;
+}): { launcher: string; nodeEnvironment: Record<string, string> } {
+	const configPath = join(params.sessionDir, `${params.entry.instance_id}.config.json`);
+	atomicJson(taskInputPath(params.sessionDir, params.inputKey), params.inputRecord, params.durable);
+	atomicJson(configPath, params.config, params.durable);
+	const nodeEnvironment = {
+		PI_COMS_DIR: params.config.coms_dir,
+		PI_COMS_TIMEOUT_MS: "300000",
+	};
+	const envExports = params.hostBackend === "hc"
+		? "unset HERDR_ENV HERDR_PANE_ID HERDR_TAB_ID HERDR_WORKSPACE_ID HERDR_SOCKET_PATH\n"
+			+ Object.entries(nodeEnvironment).map(([key, value]) => `export ${key}=${shellQuote(value)}\n`).join("")
+		: "";
+	const launcher = join(params.sessionDir, `${params.entry.instance_id}.sh`);
+	const personaExtensions = [...new Set(params.extensions)].filter(ext => ext !== params.coms && ext !== params.worker);
+	const args = buildAgentPiArgs({
+		coms: params.coms,
+		personaExtensions,
+		worker: params.worker,
+		instanceId: params.entry.instance_id,
+		taskId: params.taskId,
+		nodeLabelText: nodeLabel(params.entry),
+		comsProject: params.comsProject,
+		expectedModel: params.entry.expected_model,
+		thinking: params.thinking,
+		declaredTools: params.config.tools,
+		herdrStateExtension: params.herdrExt,
+		configPath,
+		allowedSkills: params.allowedSkills,
+		startupMessage: params.config.startup_message,
+		isolation: params.isolation,
+	});
+	atomicText(launcher, `#!/bin/sh\ncd ${shellQuote(params.cwd)} || exit 1\n${envExports}export PI_COMS_MAX_HOPS=${shellQuote(String(params.comsMaxHops))}\nexec ${[params.piBinary, ...args].map(shellQuote).join(" ")}\n`, params.durable);
+	return { launcher, nodeEnvironment };
+}
+
+/** Validate bound fallback prerequisites without substitution and materialize worker config, input, and launcher script. */
+export function prepareFallbackWorkerLaunch(params: {
+	manifest: BootstrapManifest;
+	loop: ReviewLoop;
+	extensionDir: string;
+	env: NodeJS.ProcessEnv;
+	home: string;
+	hostBackend: HostBackendName;
+	durable?: boolean;
+}): { entry: AgentLaunch; launcher: string; nodeEnvironment: Record<string, string>; spec: BoundFallbackSpec; config: WorkerConfig } {
+	const { manifest, loop, extensionDir, env, home, hostBackend, durable = false } = params;
+	const spec = readBoundFallbackSpec(manifest.session_dir, loop, manifest.task_id, manifest.token);
+	accessSync(spec.coms_extension, constants.R_OK);
+	const worker = realpathSync(join(extensionDir, "bootstrap", "worker.ts"));
+	accessSync(worker, constants.R_OK);
+	const piBinary = executableOnPath("pi", env);
+	for (const ext of spec.extensions) {
+		accessSync(ext, constants.R_OK);
+	}
+	const targetConfigFile = join(manifest.session_dir, `${loop.target}.config.json`);
+	assertNoSymlinkPath(targetConfigFile);
+	const targetConfig = parseWorkerConfig(readRegularJsonNoSymlink<unknown>(targetConfigFile, "target worker config"));
+	if (targetConfig.task_id !== manifest.task_id || targetConfig.token !== manifest.token || targetConfig.instance_id !== loop.target) {
+		throw new Error(`Target worker config for ${loop.target} conflicts with run manifest`);
+	}
+	const targetInputKey = attemptKey(manifest.review_plan, loop.target);
+	const targetInputFile = taskInputPath(manifest.session_dir, targetInputKey);
+	assertNoSymlinkPath(targetInputFile);
+	const targetInput = parseTaskInput(readRegularJsonNoSymlink<unknown>(targetInputFile, "immutable target task input"), {
+		run_id: manifest.task_id,
+		instance_id: loop.target,
+		node_id: targetConfig.node_id,
+		persona_name: targetConfig.persona_name,
+		attempt_id: targetInputKey,
+	});
+	const targetEntry = manifest.pane_manifest.find(item => item.instance_id === loop.target);
+	if (!targetEntry) throw new Error(`Missing manifest entry for target ${loop.target}`);
+	const fallbackAttempt = loop.max_revisions + 2;
+	const attemptId = `${spec.fallback_instance_id}.${fallbackAttempt}`;
+	const entry: AgentLaunch = {
+		...targetEntry,
+		instance_id: spec.fallback_instance_id,
+		attempt_id: attemptId,
+		persona_name: spec.persona_name,
+		label: `${manifest.task_id}:${spec.fallback_instance_id}`,
+		expected_coms_name: spec.fallback_instance_id,
+		expected_model: spec.model,
+		predecessor: loop.reviewer,
+		successor: loop.reviewer,
+		status: "planned",
+		tab_id: undefined,
+		pane_id: undefined,
+		terminal_id: undefined,
+		host_ref: undefined,
+		error: undefined,
+	};
+	const upstreamContracts = targetConfig.upstream_contracts ? { ...targetConfig.upstream_contracts } : {};
+	if (upstreamContracts[loop.target] && !upstreamContracts[spec.fallback_instance_id]) {
+		upstreamContracts[spec.fallback_instance_id] = upstreamContracts[loop.target];
+	}
+	const fallbackConfig: WorkerConfig = {
+		...targetConfig,
+		instance_id: spec.fallback_instance_id,
+		attempt_id: attemptId,
+		persona_name: spec.persona_name,
+		persona: spec.system_prompt,
+		expected_model: spec.model,
+		tools: [...spec.tools],
+		predecessor: loop.reviewer,
+		predecessor_attempt: loop.max_revisions + 1,
+		successor: loop.reviewer,
+		startup_message: `bootstrap-start:${manifest.token}:${spec.fallback_instance_id}`,
+		...(Object.keys(upstreamContracts).length > 0 ? { upstream_contracts: upstreamContracts } : {}),
+	};
+	const fallbackInput = buildTaskInputRecord({
+		identity: {
+			run_id: manifest.task_id,
+			node_id: targetConfig.node_id,
+			persona_name: spec.persona_name,
+			attempt_id: attemptKey(manifest.review_plan, spec.fallback_instance_id),
+			instance_id: spec.fallback_instance_id,
+		},
+		brief: targetInput.brief,
+		assignment: targetInput.assignment,
+		roster: targetInput.roster,
+		...(Object.keys(upstreamContracts).length > 0 ? { upstream_contracts: upstreamContracts } : {}),
+	});
+	const comsMaxHops = Math.max(5, (manifest.review_plan?.max_total_attempts ?? manifest.pane_manifest.length) + 2);
+	const herdrExt = hostBackend === "herdr"
+		? herdrStateExtension(manifest.project_cwd, piAgentDir(env, home))
+		: undefined;
+	const { launcher, nodeEnvironment } = writeAgentWorkerLaunchFiles({
+		cwd: manifest.project_cwd,
+		sessionDir: manifest.session_dir,
+		taskId: manifest.task_id,
+		comsProject: manifest.coms_project,
+		entry,
+		config: fallbackConfig,
+		inputRecord: fallbackInput,
+		inputKey: attemptKey(manifest.review_plan, spec.fallback_instance_id),
+		piBinary,
+		coms: spec.coms_extension,
+		worker,
+		extensions: spec.extensions,
+		thinking: spec.thinking,
+		allowedSkills: spec.allowed_skills,
+		isolation: {
+			inheritExtensions: spec.inherit_extensions,
+			inheritMcp: spec.inherit_mcp,
+			inheritSkills: spec.inherit_skills,
+			contextFiles: spec.context_files,
+		},
+		herdrExt,
+		hostBackend,
+		comsMaxHops,
+		durable,
+	});
+	return { entry, launcher, nodeEnvironment, spec, config: fallbackConfig };
+}
+
 /**
  * Execute a prepared launch under the `requestKey -> taskId` lock hierarchy:
  * prepare durable evidence before Host start, launch nodes through a bounded parallel pool
@@ -228,9 +484,17 @@ export async function executePreparedLaunch(
 		max_total_attempts: decisionPlan.max_total_attempts,
 		max_total_attempts_source: decisionPlan.max_total_attempts_source,
 		node_count: nodes.length,
-		loops: [...decisionPlan.decisions].map(([id, decision]) => ({
-			...decision, reviewer: instanceFor(id), target: instanceFor(decision.on_reject), members: decision.loop_body.map(instanceFor),
-		})),
+		loops: [...decisionPlan.decisions].map(([id, decision]) => {
+			const reviewer = instanceFor(id);
+			const target = instanceFor(decision.on_reject);
+			return {
+				...decision,
+				...(decision.fallback ? { fallback: { ...decision.fallback, instance_id: fallbackInstanceForTarget(target) } } : {}),
+				reviewer,
+				target,
+				members: decision.loop_body.map(instanceFor),
+			};
+		}),
 	};
 	const comsMaxHops = Math.max(5, (decisionPlan?.max_total_attempts ?? nodes.length) + 2);
 	const requestKey = params.requestId ? createHash("sha256").update(requiredString(params.requestId, "request_id")).digest("hex") : randomUUID();
@@ -366,6 +630,42 @@ export async function executePreparedLaunch(
 					};
 				}
 			}
+			for (const loop of reviewPlan?.loops ?? []) {
+				if (loop.fallback?.instance_id && upstreamContracts[loop.target]) {
+					upstreamContracts[loop.fallback.instance_id] = upstreamContracts[loop.target];
+				}
+			}
+			for (const [reviewerNodeId, spec] of prepared.fallbackSpecs ?? []) {
+				const reviewerInstance = instanceFor(reviewerNodeId);
+				const targetInstance = instanceFor(spec.targetNodeId);
+				const boundSpec: BoundFallbackSpec = {
+					version: BOUND_FALLBACK_VERSION,
+					run_id: taskId,
+					token: manifest.token,
+					reviewer_node_id: reviewerNodeId,
+					reviewer_instance_id: reviewerInstance,
+					target_node_id: spec.targetNodeId,
+					target_instance_id: targetInstance,
+					fallback_instance_id: fallbackInstanceForTarget(targetInstance),
+					persona_name: spec.def.name,
+					persona_file: spec.def.file,
+					...(spec.def.source !== undefined ? { persona_source: spec.def.source } : {}),
+					persona_content_sha256: spec.personaContentSha256,
+					system_prompt: spec.def.systemPrompt,
+					system_prompt_sha256: spec.systemPromptSha256,
+					model: spec.resolvedModel.model,
+					...(spec.resolvedModel.thinking !== undefined ? { thinking: spec.resolvedModel.thinking } : {}),
+					tools: parseToolList(spec.def.tools),
+					extensions: [...spec.extensions],
+					...(effectiveAllowedSkills(spec.def.allowedSkills, spec.isolation) !== undefined ? { allowed_skills: effectiveAllowedSkills(spec.def.allowedSkills, spec.isolation) } : {}),
+					inherit_extensions: spec.isolation.inheritExtensions,
+					inherit_mcp: spec.isolation.inheritMcp,
+					inherit_skills: spec.isolation.inheritSkills,
+					context_files: spec.isolation.contextFiles,
+					coms_extension: coms,
+				};
+				atomicJson(fallbackSpecPath(sessionDir, targetInstance), boundSpec, durable);
+			}
 			atomicJson(upstreamIndexPath(sessionDir), { version: 2, run_id: taskId, updated_at: new Date().toISOString(), entries: [] }, durable);
 			// Reserved seam for later memory work to persist launch-time evidence before Host startup (currently before the launch rollback try block).
 			assertLaunchTimeEvidencePinned({ evidence: launchEvidence, manifest });
@@ -487,46 +787,48 @@ export async function executePreparedLaunch(
 						roster: fullRoster,
 						...(Object.keys(upstreamContracts).length > 0 ? { upstream_contracts: upstreamContracts } : {}),
 					});
-					atomicJson(taskInputPath(sessionDir, attemptKey(reviewPlan, entry.instance_id)), inputRecord, durable);
-					const configPath = join(sessionDir, `${entry.instance_id}.config.json`);
-					atomicJson(configPath, config, durable);
-					const nodeEnvironment = {
-						PI_COMS_DIR: config.coms_dir,
-						PI_COMS_TIMEOUT_MS: "300000",
-					};
-					const envExports = host.backend === "hc"
-						? "unset HERDR_ENV HERDR_PANE_ID HERDR_TAB_ID HERDR_WORKSPACE_ID HERDR_SOCKET_PATH\n"
-							+ Object.entries(nodeEnvironment).map(([key, value]) => `export ${key}=${shellQuote(value)}\n`).join("")
-						: "";
-					// Only the short launcher path crosses the user's shell/PTY. All arbitrary task text and command args stay in files.
-					const launcher = join(sessionDir, `${entry.instance_id}.sh`);
 					if (node.kind === "command") {
+						atomicJson(taskInputPath(sessionDir, attemptKey(reviewPlan, entry.instance_id)), inputRecord, durable);
+						const configPath = join(sessionDir, `${entry.instance_id}.config.json`);
+						atomicJson(configPath, config, durable);
+						const nodeEnvironment = {
+							PI_COMS_DIR: config.coms_dir,
+							PI_COMS_TIMEOUT_MS: "300000",
+						};
+						const envExports = host.backend === "hc"
+							? "unset HERDR_ENV HERDR_PANE_ID HERDR_TAB_ID HERDR_WORKSPACE_ID HERDR_SOCKET_PATH\n"
+								+ Object.entries(nodeEnvironment).map(([key, value]) => `export ${key}=${shellQuote(value)}\n`).join("")
+							: "";
+						// Only the short launcher path crosses the user's shell/PTY. All arbitrary task text and command args stay in files.
+						const launcher = join(sessionDir, `${entry.instance_id}.sh`);
 						const commandRunner = realpathSync(join(deps.extensionDir, "bootstrap", "command-runner.ts"));
 						accessSync(commandRunner, constants.R_OK);
 						if (!commandNodeBinary) throw new Error(`Node ${node.node_id}: missing resolved Node binary for command-runner`);
 						const runnerArgs = ["--experimental-strip-types", commandRunner, "--bootstrap-worker-config", configPath];
 						atomicText(launcher, `#!/bin/sh\ncd ${shellQuote(cwd)} || exit 1\n${envExports}exec ${[commandNodeBinary, ...runnerArgs].map(shellQuote).join(" ")}\n`, durable);
-					} else {
-						const personaExtensions = [...new Set(extensions)].filter(ext => ext !== coms && ext !== worker);
-						const args = buildAgentPiArgs({
-							coms,
-							personaExtensions,
-							worker,
-							instanceId: entry.instance_id,
-							taskId,
-							nodeLabelText: nodeLabel(entry),
-							comsProject: manifest.coms_project,
-							expectedModel: entry.expected_model,
-							thinking: resolvedModel.thinking,
-							declaredTools: config.tools,
-							herdrStateExtension: herdrExt,
-							configPath,
-							allowedSkills: effectiveAllowedSkills(def.allowedSkills, isolation),
-							startupMessage: config.startup_message,
-							isolation,
-						});
-						atomicText(launcher, `#!/bin/sh\ncd ${shellQuote(cwd)} || exit 1\n${envExports}export PI_COMS_MAX_HOPS=${shellQuote(String(comsMaxHops))}\nexec ${[piBinary, ...args].map(shellQuote).join(" ")}\n`, durable);
+						return { entry, launcher, nodeEnvironment };
 					}
+					const { launcher, nodeEnvironment } = writeAgentWorkerLaunchFiles({
+						cwd,
+						sessionDir,
+						taskId,
+						comsProject: manifest.coms_project,
+						entry,
+						config,
+						inputRecord,
+						inputKey: attemptKey(reviewPlan, entry.instance_id),
+						piBinary,
+						coms,
+						worker,
+						extensions,
+						thinking: resolvedModel.thinking,
+						allowedSkills: effectiveAllowedSkills(def.allowedSkills, isolation),
+						isolation,
+						herdrExt,
+						hostBackend: host.backend,
+						comsMaxHops,
+						durable,
+					});
 					return { entry, launcher, nodeEnvironment };
 				};
 

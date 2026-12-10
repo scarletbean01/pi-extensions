@@ -27,6 +27,7 @@ import { DEPENDENCY_POLICIES, JOIN_POLICIES, type DependencyPolicy, type JoinPol
 import { COLLABORATION_MODES, computeOwnershipSchedule, FAILURE_POLICIES, normalizeOwnershipPaths, WORKSPACE_STRATEGY, type CollaborationMode, type FailurePolicy, type OwnershipConflict, type ResolvedCollaborationMode, type WorkspaceStrategy } from "./ownership.ts";
 import { readOnlyWriteToolWarnings, sharedCheckoutPlanningWarnings } from "./planning-warnings.ts";
 import type { ReviewPlan } from "./review-loop.ts";
+import { fallbackInstanceForTarget } from "./review-plan.ts";
 import {
 	assertNoSymlinkPath, assertSimpleIdentifier, checkAbort, DEFAULT_CLEANUP_SETTLE_MS, errorMessage,
 	formatCommandDisplay, isLexicallyContainedPath, isRecord, MAX_CLEANUP_SETTLE_MS, NODE_ID_PATTERN,
@@ -266,6 +267,17 @@ export interface RetainedFactoryDefinition {
 	agents: RetainedFactoryNode[];
 }
 
+export interface PreparedFallbackSpec {
+	reviewerNodeId: string;
+	targetNodeId: string;
+	def: AgentDef;
+	extensions: string[];
+	resolvedModel: { model: string; thinking?: string };
+	isolation: ResolvedNodeIsolation;
+	systemPromptSha256: string;
+	personaContentSha256: string;
+}
+
 export interface PreparedNodeEntry {
 	node: PlannedNode;
 	def: AgentDef;
@@ -304,6 +316,7 @@ export interface PreparedPlan {
 	attempts: string[];
 	ownershipSchedule: ReturnType<typeof computeOwnershipSchedule>;
 	decisionPlan?: DecisionPlan;
+	fallbackSpecs?: Map<string, PreparedFallbackSpec>;
 	lanes?: LaneConfig;
 	launchEvidence: LaunchTimeEvidence;
 	learnedConstraints?: LearnedConstraintsSnapshot;
@@ -341,6 +354,24 @@ const COMMAND_NODE_ISOLATION: ResolvedNodeIsolation = {
 	inheritSkills: false,
 	contextFiles: true,
 };
+
+function personaContentSha256(def: AgentDef): string {
+	return def.contentSha256 ?? createHash("sha256").update(canonicalJson({
+		name: def.name,
+		description: def.description,
+		tools: def.tools,
+		systemPrompt: def.systemPrompt,
+		model: def.model ?? null,
+		thinking: def.thinking ?? null,
+		extensions: def.extensions ?? null,
+		allowedSkills: def.allowedSkills ?? null,
+		inherit_extensions: def.inherit_extensions ?? null,
+		inherit_mcp: def.inherit_mcp ?? null,
+		inherit_skills: def.inherit_skills ?? null,
+		context_files: def.context_files ?? null,
+		color: def.color ?? null,
+	})).digest("hex");
+}
 
 function hasNonDefaultIsolation(isolation: IsolationPolicy): boolean {
 	return isolation.inheritExtensions || isolation.inheritMcp || isolation.inheritSkills || !isolation.contextFiles;
@@ -414,6 +445,9 @@ export function normalizeAgents(topology: "chain" | "team" | "graph", requested:
 		}
 		if (raw.structured_review !== undefined) {
 			throw new Error(`Node ${candidateLabel}: structured_review must be configured inside decision on an agent decision node`);
+		}
+		if (raw.fallback !== undefined) {
+			throw new Error(`Node ${candidateLabel}: fallback must be configured inside decision on an agent decision node`);
 		}
 		const kind: NodeKind = rawKind === "command" ? "command" : "agent";
 		let nodeId: string;
@@ -812,6 +846,22 @@ export function preparePlan(
 	}
 	const hasAgentNode = nodes.some(node => node.kind !== "command");
 	const available = hasAgentNode ? scanAgents(cwd, agentDir) : [];
+
+	const resolvePersonaEntry = (label: string, persona: string) => {
+		const def = available.find(candidate => candidate.name.toLowerCase() === persona.toLowerCase());
+		if (!def) throw new Error(`${label}: Agent "${persona}" not found. Available: ${available.map(candidate => candidate.name).join(", ") || "none"}`);
+		try {
+			if (def.allowedSkills?.includes("none")) {
+				throw new Error(`${def.file} ("skills"): An empty \`skills:\` field means no skills. A skill named "none" cannot be allowed.`);
+			}
+			const isolation: ResolvedNodeIsolation = resolveIsolationPolicy(def, projectIsolation, globalIsolation);
+			// Project extensions win; a global persona also finds extensions beside its own agents directory.
+			const extensions = resolveExtensionPaths(cwd, def.extensions ?? [], [join(dirname(dirname(def.file)), "extensions"), deps.extensionDir])
+				.map(path => realpathSync(path));
+			return { def, extensions, resolvedModel: resolveModel(def, model, aliases), isolation };
+		} catch (error) { throw new Error(`${label}: ${errorMessage(error)}`); }
+	};
+
 	const mapped = nodes.map((node): PreparedNodeEntry => {
 		if (node.kind === "command") {
 			return {
@@ -822,19 +872,44 @@ export function preparePlan(
 				isolation: COMMAND_NODE_ISOLATION,
 			};
 		}
-		const def = available.find(def => def.name.toLowerCase() === node.persona.toLowerCase());
-		if (!def) throw new Error(`Node ${node.node_id}: Agent "${node.persona}" not found. Available: ${available.map(def => def.name).join(", ") || "none"}`);
-		try {
-			if (def.allowedSkills?.includes("none")) {
-				throw new Error(`${def.file} ("skills"): An empty \`skills:\` field means no skills. A skill named "none" cannot be allowed.`);
-			}
-			const isolation: ResolvedNodeIsolation = resolveIsolationPolicy(def, projectIsolation, globalIsolation);
-			// Project extensions win; a global persona also finds extensions beside its own agents directory.
-			const extensions = resolveExtensionPaths(cwd, def.extensions ?? [], [join(dirname(dirname(def.file)), "extensions"), deps.extensionDir])
-				.map(path => realpathSync(path));
-			return { node, def, extensions, resolvedModel: resolveModel(def, model, aliases), isolation };
-		} catch (error) { throw new Error(`Node ${node.node_id}: ${errorMessage(error)}`); }
+		return { node, ...resolvePersonaEntry(`Node ${node.node_id}`, node.persona) };
 	});
+	const fallbackSpecs = new Map<string, PreparedFallbackSpec>();
+	if (decisionPlan) {
+		for (const [reviewerNodeId, decision] of decisionPlan.decisions) {
+			if (!decision.fallback) continue;
+			const resolved = resolvePersonaEntry(`Node ${reviewerNodeId} fallback`, decision.fallback.persona);
+			const systemPromptSha256 = createHash("sha256").update(resolved.def.systemPrompt).digest("hex");
+			const contentSha256 = personaContentSha256(resolved.def);
+			const uniqueExtensions = [...new Set(resolved.extensions)];
+			const tools = parseToolList(resolved.def.tools);
+			const resolvedSkills = effectiveAllowedSkills(resolved.def.allowedSkills, resolved.isolation);
+			decision.fallback = {
+				persona: resolved.def.name,
+				persona_file: resolved.def.file,
+				...(resolved.def.source !== undefined ? { persona_source: resolved.def.source } : {}),
+				persona_content_sha256: contentSha256,
+				model: resolved.resolvedModel.model,
+				...(resolved.resolvedModel.thinking !== undefined ? { thinking: resolved.resolvedModel.thinking } : {}),
+				tools,
+				extensions: uniqueExtensions,
+				...(resolvedSkills !== undefined ? { allowed_skills: resolvedSkills } : {}),
+				inherit_extensions: resolved.isolation.inheritExtensions,
+				inherit_mcp: resolved.isolation.inheritMcp,
+				inherit_skills: resolved.isolation.inheritSkills,
+				context_files: resolved.isolation.contextFiles,
+				system_prompt_sha256: systemPromptSha256,
+			};
+			fallbackSpecs.set(reviewerNodeId, {
+				reviewerNodeId,
+				targetNodeId: decision.on_reject,
+				...resolved,
+				extensions: uniqueExtensions,
+				systemPromptSha256,
+				personaContentSha256: contentSha256,
+			});
+		}
+	}
 	const coms = hasAgentNode || artifactValidation === "publication" ? resolveComsExtension(deps.extensionDir, cwd, request.coms_extension) : "";
 	const worker = realpathSync(join(deps.extensionDir, "bootstrap", "worker.ts"));
 	accessSync(worker, constants.R_OK);
@@ -868,7 +943,7 @@ export function preparePlan(
 		topology: request.topology, task: request.task, cwd, cleanup, cleanupSettleMs, goal, acceptance_criteria, constraints,
 		form, collaborationMode, failurePolicy, writeScope, nodes, readyTimeout, taskTimeout, dependencyWaitTimeout, livenessTimeout, cancelGrace,
 		mapped, coms, worker, piBinary, commandNodeBinary, instances, inbound, outbound, attempts, ownershipSchedule,
-		decisionPlan, lanes, launchEvidence, learnedConstraints, allowedSkills, thinking, isolation,
+		decisionPlan, ...(fallbackSpecs.size > 0 ? { fallbackSpecs } : {}), lanes, launchEvidence, learnedConstraints, allowedSkills, thinking, isolation,
 	};
 }
 
@@ -1176,23 +1251,7 @@ function stagedPrereqDigest(prepared: PreparedPlan): string {
 			kind: node.kind ?? "agent",
 			persona: def.name,
 			persona_file: def.file,
-			persona_content_sha256: node.kind !== "command"
-				? (def.contentSha256 ?? createHash("sha256").update(canonicalJson({
-					name: def.name,
-					description: def.description,
-					tools: def.tools,
-					systemPrompt: def.systemPrompt,
-					model: def.model ?? null,
-					thinking: def.thinking ?? null,
-					extensions: def.extensions ?? null,
-					allowedSkills: def.allowedSkills ?? null,
-					inherit_extensions: def.inherit_extensions ?? null,
-					inherit_mcp: def.inherit_mcp ?? null,
-					inherit_skills: def.inherit_skills ?? null,
-					context_files: def.context_files ?? null,
-					color: def.color ?? null,
-				})).digest("hex"))
-				: null,
+			persona_content_sha256: node.kind !== "command" ? personaContentSha256(def) : null,
 			model: resolvedModel.model,
 			thinking: resolvedModel.thinking ?? null,
 			tools: def.tools,
@@ -1206,6 +1265,24 @@ function stagedPrereqDigest(prepared: PreparedPlan): string {
 			args: node.args ?? null,
 			working_directory: node.working_directory ?? null,
 		})),
+		...(prepared.fallbackSpecs?.size ? {
+			fallbacks: [...prepared.fallbackSpecs.entries()].map(([reviewerNodeId, spec]) => ({
+				reviewer_node_id: reviewerNodeId,
+				target_node_id: spec.targetNodeId,
+				persona: spec.def.name,
+				persona_file: spec.def.file,
+				persona_content_sha256: spec.personaContentSha256,
+				model: spec.resolvedModel.model,
+				thinking: spec.resolvedModel.thinking ?? null,
+				tools: spec.def.tools,
+				extensions: spec.extensions,
+				allowed_skills: spec.def.allowedSkills ?? null,
+				inherit_extensions: spec.isolation.inheritExtensions,
+				inherit_mcp: spec.isolation.inheritMcp,
+				inherit_skills: spec.isolation.inheritSkills,
+				context_files: spec.isolation.contextFiles,
+			})),
+		} : {}),
 	};
 	return createHash("sha256").update(canonicalJson(summary)).digest("hex");
 }
@@ -1356,6 +1433,9 @@ export function prepareFactoryDefinition(
 ): RetainedFactoryDefinition {
 	const prepared = preparePlan(deps, request, sessionModel, true, "publication");
 	const { cwd, cleanup, cleanupSettleMs, goal, acceptance_criteria, constraints, form, collaborationMode, failurePolicy, writeScope, readyTimeout, taskTimeout, dependencyWaitTimeout, livenessTimeout, cancelGrace, mapped, coms, decisionPlan, lanes } = prepared;
+	if ([...(decisionPlan?.decisions.values() ?? [])].some(decision => decision.fallback !== undefined)) {
+		throw new Error("Escalation fallback is only supported on direct runs; Factory publication rejects decision.fallback");
+	}
 	validateFirstAttempts(prepared);
 	const warnings = closedLanePlanningWarnings(prepared.nodes, decisionPlan?.decisions, lanes, { factoryManaged: true });
 	return {
@@ -1533,6 +1613,9 @@ export function prepareFromRetainedDefinition(
 	const decisions = new Map<string, PlannedDecision>();
 	for (const entry of definition.agents) {
 		if (!entry.decision) continue;
+		if (entry.decision.fallback !== undefined) {
+			throw new Error(`Node ${entry.node.node_id}: escalation fallback is only supported on direct runs; Factory rejects decision.fallback`);
+		}
 		if (entry.decision.structured_review !== undefined) {
 			if (entry.node.kind === "command") {
 				throw new Error(`Node ${entry.node.node_id}: structured_review is only supported on agent decision nodes`);
@@ -1799,12 +1882,17 @@ export function prepareDirectLaunch(
 		max_total_attempts: decisionPlan.max_total_attempts,
 		max_total_attempts_source: decisionPlan.max_total_attempts_source,
 		node_count: nodes.length,
-		loops: [...decisionPlan.decisions].map(([id, decision]) => ({
-			...decision,
-			reviewer: prepared.instances[nodes.findIndex(node => node.node_id === id)],
-			target: prepared.instances[nodes.findIndex(node => node.node_id === decision.on_reject)],
-			members: decision.loop_body.map(memberId => prepared.instances[nodes.findIndex(node => node.node_id === memberId)]),
-		})),
+		loops: [...decisionPlan.decisions].map(([id, decision]) => {
+			const reviewer = prepared.instances[nodes.findIndex(node => node.node_id === id)];
+			const target = prepared.instances[nodes.findIndex(node => node.node_id === decision.on_reject)];
+			return {
+				...decision,
+				...(decision.fallback ? { fallback: { ...decision.fallback, instance_id: fallbackInstanceForTarget(target) } } : {}),
+				reviewer,
+				target,
+				members: decision.loop_body.map(memberId => prepared.instances[nodes.findIndex(node => node.node_id === memberId)]),
+			};
+		}),
 	};
 	validateFirstAttempts(prepared);
 	const fingerprint = preparedFingerprint(request, model, prepared);

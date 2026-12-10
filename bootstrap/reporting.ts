@@ -5,7 +5,7 @@ import { formatRiskLaneSummary } from "./lanes.ts";
 import { formatWriteScopeSummary } from "./write-scope.ts";
 import { aggregateRun, executionFromResult, type CauseRef, type ExecutionState, type RunOutcome } from "./outcomes.ts";
 import { renderGraph } from "./graph-view.ts";
-import { nodeIdentity, nodeLabel, type BootstrapManifest, type CommandEvidence, type ReportEntry } from "./session-store.ts";
+import { nodeIdentity, nodeLabel, type BootstrapManifest, type CommandEvidence, type ReportEntry, type ReportEscalationSummary } from "./session-store.ts";
 import type { AgentState, CancelResult, PlanPreview, SteeringProjection } from "./lifecycle.ts";
 import type { HandoffView } from "./handoff.ts";
 import type { RecoveryReport } from "./recovery.ts";
@@ -194,12 +194,26 @@ export function formatAgentStates(agents: AgentState[], topology?: BootstrapMani
 	}).join("\n");
 }
 
+/** Render escalation state separately from Verdict and Run outcome, distinguishing reserved/committed capacity from started attempts. */
+export function formatEscalationStatus(escalation?: ReportEscalationSummary): string | undefined {
+	if (!escalation) return undefined;
+	const capacity = `${escalation.started_attempts} started (capacity: ${escalation.committed_attempts} committed, ${escalation.reserved_attempts} reserved)`;
+	const modelText = escalation.fallback_model ? `, model ${escalation.fallback_model}` : "";
+	const admittedText = escalation.admitted === undefined ? "" : `; admitted=${escalation.admitted ? "yes" : "no"}`;
+	const triggerText = escalation.trigger ? `; trigger=${escalation.trigger}` : "";
+	const errorText = escalation.error ? `; error=${clip(escalation.error, 160)}` : "";
+	return `Escalation (${escalation.target_node_id} → ${escalation.reviewer_node_id}): phase=${escalation.phase}; fallback=${escalation.fallback_instance_id} (persona ${escalation.fallback_persona}${modelText})${admittedText}; attempts=${capacity}${triggerText}${errorText}`;
+}
+
 function formatReviewHistory(result: ReportEntry): string[] {
 	const history = result.review_history;
 	if (!history) return [];
 	if (history.version !== 1) return [`Unsupported review history version ${history.version}`];
-	const counter = (number: number) => `${number}/${history.attempt_limit}`;
-	const verdicts = history.attempts.flatMap(attempt => attempt.verdict ? [`${counter(attempt.number)} ${clip(attempt.verdict)}`] : []);
+	const counter = (attempt: NonNullable<ReportEntry["review_history"]>["attempts"][number]) =>
+		attempt.escalation || attempt.number > history.attempt_limit
+			? `fallback ${attempt.number}${attempt.persona_name ? ` (${attempt.persona_name})` : ""}`
+			: `${attempt.number}/${history.attempt_limit}`;
+	const verdicts = history.attempts.flatMap(attempt => attempt.verdict ? [`${counter(attempt)} ${clip(attempt.verdict)}`] : []);
 	const lines: string[] = [];
 	for (const attempt of history.attempts) {
 		let findingsBadge = "";
@@ -208,7 +222,7 @@ function formatReviewHistory(result: ReportEntry): string[] {
 			const advisories = attempt.findings.filter(f => f.severity === "advisory").length;
 			findingsBadge = ` [findings: ${blockers} blocker${blockers === 1 ? "" : "s"}, ${advisories} ${advisories === 1 ? "advisory" : "advisories"}]`;
 		}
-		lines.push(`  - Attempt ${counter(attempt.number)}${attempt.unreviewed ? " (unreviewed)" : ""}: ${attempt.state} — ${clip(attempt.summary)}${findingsBadge}${attempt.risk_lane ? ` [lane: ${formatRiskLaneSummary(attempt.risk_lane)}]` : ""}${attempt.write_scope ? ` [write_scope: ${formatWriteScopeSummary(attempt.write_scope)}]` : ""}`);
+		lines.push(`  - Attempt ${counter(attempt)}${attempt.unreviewed ? " (unreviewed)" : ""}: ${attempt.state} — ${clip(attempt.summary)}${findingsBadge}${attempt.risk_lane ? ` [lane: ${formatRiskLaneSummary(attempt.risk_lane)}]` : ""}${attempt.write_scope ? ` [write_scope: ${formatWriteScopeSummary(attempt.write_scope)}]` : ""}`);
 		for (const finding of attempt.findings ?? []) {
 			const loc = finding.file ? ` (${finding.file}${finding.line !== undefined ? `:${finding.line}` : ""})` : "";
 			lines.push(`      - [${finding.severity}] ${clip(finding.summary, 160)}${loc}`);
@@ -246,11 +260,15 @@ export function formatNodeAttemptCounts(nodeCounts: NodeAttemptCount[]): string 
 }
 
 /** Compact report digest so the dispatcher need not re-read report.json to answer the user. */
-export function formatReportDigest(results: ReportEntry[], options: { runOutcome?: string; nodeCounts?: NodeAttemptCount[]; nodeCountsError?: string; learnedConstraints?: LearnedConstraintsSummary; steering?: SteeringProjection } = {}): string {
+export function formatReportDigest(results: ReportEntry[], options: { runOutcome?: string; escalation?: ReportEscalationSummary; nodeCounts?: NodeAttemptCount[]; nodeCountsError?: string; learnedConstraints?: LearnedConstraintsSummary; steering?: SteeringProjection } = {}): string {
 	const { counts, notExecuted, names, cancelledAfterCompleted, outcome, attention } = tally(results);
+	const escalation = options.escalation ?? results.find(result => result.review_history?.escalation)?.review_history?.escalation;
+	const escalationLine = formatEscalationStatus(escalation);
+	const includeEscalationLine = Boolean(escalationLine && (!options.runOutcome || !options.runOutcome.includes(escalationLine)));
 	return [`${counts.success} success, ${counts.partial} partial, ${counts.failure} failure${attention}.${notExecuted ? ` Not executed: ${names.join(", ")}.` : ""}${cancelledAfterCompleted ? ` Cancelled after completing: ${cancelledAfterCompleted}.` : ""}`,
 		// A caller holding the run's own outcome supplies it: the tally of these entries cannot see nodes that have no entry.
 		options.runOutcome ?? `Run outcome: ${outcome}.`,
+		...(includeEscalationLine ? [escalationLine!] : []),
 		...(options.learnedConstraints ? [`Learned constraints: ${formatLearnedConstraintsSummary(options.learnedConstraints)}`] : []),
 		...(options.steering ? [formatSteeringProjection(options.steering)] : []),
 		...results.map(result => {
@@ -273,6 +291,10 @@ export function formatReportDigest(results: ReportEntry[], options: { runOutcome
 
 export function buildMarkdownReport(results: ReportEntry[], nodeCounts?: NodeAttemptCount[], nodeCountsError?: string, learnedConstraints?: LearnedConstraintsSummary, steering?: SteeringProjection): string {
 	const lines = ["# Bootstrap Results", ""];
+	const escalationLine = formatEscalationStatus(results.find(result => result.review_history?.escalation)?.review_history?.escalation);
+	if (escalationLine) {
+		lines.push(escalationLine, "");
+	}
 	if (learnedConstraints) {
 		lines.push(`Learned constraints: ${formatLearnedConstraintsSummary(learnedConstraints)}`, "");
 	}
@@ -337,13 +359,15 @@ export function buildMarkdownReport(results: ReportEntry[], nodeCounts?: NodeAtt
 }
 
 /** The run's aggregate outcome and any nodes that never executed (they have no results), for bootstrap_status. */
-export function formatRunOutcome(outcome: RunOutcome, agents: AgentState[]): string {
+export function formatRunOutcome(outcome: RunOutcome, agents: AgentState[], escalation?: ReportEscalationSummary): string {
 	const counts = (Object.entries(outcome.counts) as Array<[ExecutionState, number]>).filter(([, count]) => count > 0).map(([state, count]) => `${count} ${state}`);
 	const notExecuted = agents.filter(agent => !agent.result_status && (agent.execution === "blocked" || agent.execution === "skipped" || agent.execution === "cancelled"));
 	const cancelledAfter = agents.filter(agent => Boolean(agent.result_status) && agent.execution === "cancelled");
+	const escLine = formatEscalationStatus(escalation);
 	return `Run outcome: ${outcome.state}${counts.length ? ` (${counts.join(", ")})` : ""}.` +
 		(notExecuted.length ? ` Did not execute: ${notExecuted.map(agent => `${agent.node_id} (${agent.execution})`).join(", ")}. They have no results; the report lists them from their records.` : "") +
-		(cancelledAfter.length ? ` Cancelled after completing: ${cancelledAfter.map(agent => agent.node_id).join(", ")}.` : "");
+		(cancelledAfter.length ? ` Cancelled after completing: ${cancelledAfter.map(agent => agent.node_id).join(", ")}.` : "") +
+		(escLine ? `\n${escLine}` : "");
 }
 
 /** Dry-run preview: everything that would be launched, so mistakes surface before tabs exist. */
@@ -450,7 +474,7 @@ export function formatPlan(plan: PlanPreview, width = 100): string {
 			`${agent.write_paths?.length ? `\n  write_paths: ${clip(agent.write_paths.join(", "), 160)}` : ""}` +
 			`${agent.ownership_wait_for.length ? `\n  ownership_wait_for: ${agent.ownership_wait_for.join(", ")}` : ""}` +
 			`${agent.output_contract ? `\n  output_contract: ${clip(JSON.stringify(agent.output_contract), 160)}` : ""}` +
-			`${agent.decision ? `\n  decision: ${agent.decision.field} approves on ${JSON.stringify(agent.decision.approve)}, rejects on ${JSON.stringify(agent.decision.reject)}${agent.decision.reject_exit_codes ? ` (reject_exit_codes: ${agent.decision.reject_exit_codes.join(", ")})` : ""}${agent.decision.structured_review ? "; structured_review: true" : ""}\n  on_reject: ${agent.decision.on_reject}; loop body: ${agent.decision.loop_body.join(", ")}\n  max_revisions: ${agent.decision.max_revisions} (${agent.decision.max_revisions_source}); on_exhausted: ${agent.decision.on_exhausted}` : ""}` +
+			`${agent.decision ? `\n  decision: ${agent.decision.field} approves on ${JSON.stringify(agent.decision.approve)}, rejects on ${JSON.stringify(agent.decision.reject)}${agent.decision.reject_exit_codes ? ` (reject_exit_codes: ${agent.decision.reject_exit_codes.join(", ")})` : ""}${agent.decision.structured_review ? "; structured_review: true" : ""}\n  on_reject: ${agent.decision.on_reject}; loop body: ${agent.decision.loop_body.join(", ")}\n  max_revisions: ${agent.decision.max_revisions} (${agent.decision.max_revisions_source}); on_exhausted: ${agent.decision.on_exhausted}${agent.decision.fallback ? `\n  fallback: persona ${agent.decision.fallback.persona}${agent.decision.fallback.model ? ` (model ${agent.decision.fallback.model}${agent.decision.fallback.thinking ? `; thinking ${agent.decision.fallback.thinking}` : ""})` : ""}` : ""}` : ""}` +
 			`${agent.required_checks?.length ? `\n  required_checks: ${agent.required_checks.join(", ")}` : ""}` +
 			`${agent.dependency_policy ? `\n  dependency: ${agent.dependency_policy}` : ""}` +
 			`${agent.join_policy ? `\n  join_policy: ${agent.join_policy}` : ""}` +

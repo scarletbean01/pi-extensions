@@ -17,7 +17,8 @@ import {
 import { type LearnedConstraintsSummary } from "./constraints.ts";
 import { type NodeAttemptCount } from "./contracts.ts";
 import { hostBackendOf, type Host, type HostBackendName } from "./host.ts";
-import { type RegistryEntry } from "./launch.ts";
+import { prepareFallbackWorkerLaunch, type RegistryEntry } from "./launch.ts";
+import { modelMatches } from "./model-utils.ts";
 import {
 	assembleReportEntries, assertSafeManagedFallbackManifest, cancelIdentity,
 	evaluateAutomaticCleanup, isFactoryManagedRun, observeManifest, observeRunStatus,
@@ -28,17 +29,17 @@ import { type CauseRef, type ExecutionState } from "./outcomes.ts";
 import { ownershipPath, ownershipRecord, parseOwnershipRecord } from "./ownership.ts";
 import { chainEdges, inspectRun, retryDelivery, type RecoveryDeps, type RecoveryReport, type RecoveryRequest } from "./recovery.ts";
 import {
-	attemptClaimedOrStarted, attemptKey, attemptNumber, blockedReviewForwardEdge,
-	finalizeMemberAfterDecision, finalizeReview, finishReviewFinalizations,
-	readFinalization, readLoopTransition, revisionReserved, reviewLoopFor,
-	reviewVerdict, settleReviewFailure, type ReviewLoop,
+	attemptAuthorized, attemptClaimedOrStarted, attemptKey, attemptNumber, blockedReviewForwardEdge,
+	escalationPath, finalizeMemberAfterDecision, finalizeReview, finishReviewFinalizations,
+	readEscalation, readFinalization, readLoopTransition, revisionReserved, reviewLoopFor,
+	reviewVerdict, settleReviewFailure, updateEscalation, type EscalationRecord, type ReviewLoop,
 } from "./review-loop.ts";
 import {
 	assertSimpleIdentifier, atomicJson, atomicText, checkAbort, commandProcessGroupPath, delay, dependencyPolicyOf,
 	dispositionPath, dispositionRecord, errorMessage, expectationFor, inboundEdgesOf,
 	killProcessGroup, lockHeld, nodeLabel, parseCommandProcessGroupRecord, parseCompletion,
 	parseDisposition, parseWorkerReady, pathEntryExists, processAlive, processGroupAlive,
-	publishExclusive, readJson, readRegularJsonNoSymlink, readyPath, resultPath, withRunLock,
+	publishExclusive, readJson, readRegularJsonNoSymlink, readyPath, resultPath, unknownAllowedSkills, withRunLock,
 	type AgentLaunch, type BootstrapManifest, type BootstrapResult, type Disposition,
 	type ReportEntry,
 } from "./session-store.ts";
@@ -47,7 +48,7 @@ import {
 	resolveNodeSteerability, steeringClaimPath,
 	type ProjectedSteeringNote, type SteerableNodeMode, type SteeringProjection,
 } from "./steering.ts";
-import { currentAttempt, handoffClaimPath } from "./handoff.ts";
+import { currentAttempt, handoffClaimPath, handoffOfferPath, markHandoffQueued, parseHandoffOffer, sendViaUnixComs } from "./handoff.ts";
 import { verifyManagedBoundReviewPlan } from "./factory-requests.ts";
 import { effectiveDependencyPolicy, decideAdmission, executionFromResult } from "./outcomes.ts";
 
@@ -82,6 +83,10 @@ export interface CancelResult {
 }
 
 export interface RepairCleanupDeps extends ObservationDeps {
+	env?: NodeJS.ProcessEnv;
+	home?: string;
+	extensionDir?: string;
+	pollMs?: number;
 	statusPollMs?: number;
 	signalWorker?: (manifest: BootstrapManifest, entry: AgentLaunch, record: CancelRecord) => Promise<void>;
 	killProcessGroup?: (pgid: number, graceMs: number, leaderStartTime?: string) => Promise<boolean>;
@@ -401,6 +406,40 @@ export async function closeOwnedEntries(
 			}
 		}
 	}
+	if (!manifest.session_dir_removed && manifest.review_plan) {
+		for (const loop of manifest.review_plan.loops) {
+			if (!loop.fallback?.instance_id) continue;
+			if (subset && !selected.some(entry => entry.instance_id === loop.target || entry.instance_id === loop.reviewer)) continue;
+			let esc: EscalationRecord | undefined;
+			try {
+				esc = readEscalation(manifest.session_dir, manifest.task_id, loop);
+			} catch (error) {
+				manifest.cleanup_errors.push(`${loop.fallback.instance_id}: ${errorMessage(error)}`);
+				continue;
+			}
+			if (!esc || (!esc.host_ref && !esc.tab_id && !esc.pane_id && !esc.terminal_id)) continue;
+			try {
+				checkAbort(signal);
+				const closeResult = await host.closeNode({
+					run_id: manifest.task_id,
+					node_id: loop.on_reject,
+					persona_name: esc.fallback_persona,
+					kind: "agent",
+					instance_id: esc.fallback_instance_id,
+					label: `${loop.on_reject} (${esc.fallback_persona})`,
+					tab_id: esc.tab_id,
+					pane_id: esc.pane_id,
+					terminal_id: esc.terminal_id,
+					host_ref: esc.host_ref,
+				}, signal, discoveryContext);
+				if (closeResult.outcome === "already_gone") {
+					manifest.cleanup_notes.push(closeResult.note);
+				}
+			} catch (error) {
+				manifest.cleanup_errors.push(`${loop.on_reject} (${esc.fallback_persona}): ${errorMessage(error)}`);
+			}
+		}
+	}
 	if (persist) {
 		const allClosed = manifest.pane_manifest.every(entry => entry.status === "closed" || entry.status === "planned");
 		if (allClosed && !manifest.cleanup_errors.length) { manifest.status = "cleaned"; manifest.phase = "cleaned"; }
@@ -411,7 +450,395 @@ export async function closeOwnedEntries(
 	return { closed };
 }
 
-/** Read and, for an eligible run, evaluate automatic cleanup under the dispatcher run lock. */
+function recordFallbackStartupFailure(
+	manifest: BootstrapManifest,
+	loop: ReviewLoop,
+	esc: EscalationRecord,
+	reason: string,
+	nowIso: string,
+): void {
+	const dir = manifest.session_dir;
+	const fbAttemptId = `${esc.fallback_instance_id}.${esc.fallback_attempt}`;
+	updateEscalation(dir, manifest.task_id, loop, () => ({ phase: "failed", error: reason }));
+	const reviewerEntry = manifest.pane_manifest.find(item => item.instance_id === loop.reviewer);
+	if (!reviewerEntry) return;
+	const reviewerAttemptId = `${loop.reviewer}.${esc.fallback_attempt}`;
+	const dispPath = dispositionPath(dir, reviewerAttemptId);
+	if (!existsSync(resultPath(dir, reviewerAttemptId)) && !existsSync(dispPath)) {
+		publishExclusive(
+			dispPath,
+			JSON.stringify(
+				dispositionRecord(
+					{ ...reviewerEntry, attempt_id: reviewerAttemptId, task_id: manifest.task_id },
+					"blocked",
+					reason,
+					[{ node_id: loop.on_reject, state: "failed", reason }],
+					nowIso,
+				),
+				null,
+				2,
+			) + "\n",
+		);
+	}
+	if (!existsSync(dispositionPath(dir, fbAttemptId)) && !existsSync(resultPath(dir, fbAttemptId))) {
+		const targetEntry = manifest.pane_manifest.find(item => item.instance_id === loop.target);
+		if (targetEntry) {
+			publishExclusive(
+				dispositionPath(dir, fbAttemptId),
+				JSON.stringify(
+					dispositionRecord(
+						{
+							...targetEntry,
+							instance_id: esc.fallback_instance_id,
+							persona_name: esc.fallback_persona,
+							attempt_id: fbAttemptId,
+							task_id: manifest.task_id,
+						},
+						"blocked",
+						reason,
+						[{ node_id: loop.on_reject, state: "failed", reason }],
+						nowIso,
+					),
+					null,
+					2,
+				) + "\n",
+			);
+		}
+	}
+	finalizeReview(dir, manifest.task_id, loop, esc.fallback_attempt, reason, "dispatcher", {
+		force: true,
+		exhaustedState: "failed",
+	});
+}
+
+async function fenceOriginalBuilder(
+	deps: RepairCleanupDeps,
+	manifest: BootstrapManifest,
+	loop: ReviewLoop,
+	signal?: AbortSignal,
+): Promise<{ ok: true } | { ok: false; reason: string }> {
+	const dir = manifest.session_dir;
+	const targetEntry = manifest.pane_manifest.find(entry => entry.instance_id === loop.target);
+	if (targetEntry && targetEntry.status !== "closed" && targetEntry.status !== "planned") {
+		const host = deps.hostForManifest(manifest);
+		const discoveryContext = host.createDiscoveryContext?.();
+		try {
+			await host.closeNode({
+				run_id: manifest.task_id,
+				node_id: targetEntry.node_id,
+				persona_name: targetEntry.persona_name,
+				kind: targetEntry.kind,
+				instance_id: targetEntry.instance_id,
+				label: targetEntry.label,
+				tab_id: targetEntry.tab_id,
+				pane_id: targetEntry.pane_id,
+				terminal_id: targetEntry.terminal_id,
+				host_ref: targetEntry.host_ref,
+			}, signal, discoveryContext);
+			targetEntry.status = "closed";
+			deps.store.save(manifest);
+		} catch (error) {
+			return { ok: false, reason: `Cannot prove original builder ${loop.target} is closed: ${errorMessage(error)}` };
+		}
+	}
+	const detachedPath = join(dir, `${loop.target}.detached.json`);
+	if (existsSync(detachedPath)) {
+		try {
+			const detached = readJson<{ outcome_recorded?: boolean; reason?: string }>(detachedPath);
+			if (detached.outcome_recorded === false) {
+				return { ok: false, reason: `Original builder ${loop.target} detached without recording an outcome` };
+			}
+		} catch (error) {
+			return { ok: false, reason: `Unreadable detached state for ${loop.target}: ${errorMessage(error)}` };
+		}
+	}
+	const readyFile = readyPath(dir, loop.target);
+	if (existsSync(readyFile)) {
+		let ready: ReturnType<typeof parseWorkerReady>;
+		try {
+			ready = parseWorkerReady(readJson<unknown>(readyFile));
+		} catch (error) {
+			return { ok: false, reason: `Unreadable readiness record for original builder ${loop.target}: ${errorMessage(error)}` };
+		}
+		const waitEnd = Date.now() + Math.min(1000, manifest.ready_timeout_ms ?? 1000);
+		while (processAlive(ready) && Date.now() < waitEnd) {
+			await delay(deps.pollMs ?? 20, signal);
+		}
+		if (processAlive(ready)) {
+			return { ok: false, reason: `Original builder ${loop.target} process (pid ${ready.pid}) is still alive after close; refusing to start fallback` };
+		}
+	}
+	const triggerKey = `${loop.target}.${loop.max_revisions + 1}`;
+	const progFile = join(dir, `${loop.target}.progress.json`);
+	if (existsSync(progFile) && !existsSync(resultPath(dir, triggerKey)) && !existsSync(dispositionPath(dir, triggerKey))) {
+		try {
+			const prog = readJson<ProgressSnapshot>(progFile);
+			if (prog.token === manifest.token && prog.state === "working" && prog.attempt_id === triggerKey) {
+				return { ok: false, reason: `Original builder ${loop.target} still shows an in-progress attempt` };
+			}
+		} catch { /* ignore unreadable progress */ }
+	}
+	return { ok: true };
+}
+
+async function advanceEscalations(
+	deps: RepairCleanupDeps,
+	manifest: BootstrapManifest,
+	signal?: AbortSignal,
+): Promise<void> {
+	if (manifest.session_dir_removed || !manifest.review_plan || manifest.status !== "applied") return;
+	if (!existsSync(join(manifest.session_dir, "release.json"))) return;
+	const dir = manifest.session_dir;
+	for (const loop of manifest.review_plan.loops) {
+		if (!loop.fallback?.instance_id) continue;
+		if (readFinalization(dir, manifest.task_id, loop, loop.reviewer, manifest.topology, manifest.version)) continue;
+		let esc: EscalationRecord | undefined;
+		try {
+			esc = readEscalation(dir, manifest.task_id, loop);
+		} catch {
+			continue;
+		}
+		if (!esc || esc.phase !== "committed") continue;
+		const fbAttemptId = `${esc.fallback_instance_id}.${esc.fallback_attempt}`;
+		const claimFile = handoffClaimPath(dir, fbAttemptId, loop.reviewer);
+		if (existsSync(claimFile)) {
+			updateEscalation(dir, manifest.task_id, loop, () => ({ phase: "admitted" }));
+			continue;
+		}
+		if (existsSync(runCancelPath(dir)) || existsSync(cancelPath(dir, loop.target)) || existsSync(cancelPath(dir, esc.fallback_instance_id))) {
+			updateEscalation(dir, manifest.task_id, loop, () => ({ phase: "failed", error: "Cancelled before fallback launch" }));
+			continue;
+		}
+		updateEscalation(dir, manifest.task_id, loop, () => ({ phase: "fencing_original" }));
+		const fenced = await fenceOriginalBuilder(deps, manifest, loop, signal);
+		if (!fenced.ok) {
+			updateEscalation(dir, manifest.task_id, loop, () => ({ phase: "uncertain", error: fenced.reason }));
+			continue;
+		}
+		let fbLaunch: ReturnType<typeof prepareFallbackWorkerLaunch>;
+		try {
+			if (!deps.extensionDir || !deps.env || !deps.home) {
+				throw new Error("Dispatcher runtime paths unavailable to launch bound fallback");
+			}
+			fbLaunch = prepareFallbackWorkerLaunch({
+				manifest,
+				loop,
+				extensionDir: deps.extensionDir,
+				env: deps.env,
+				home: deps.home,
+				hostBackend: hostBackendOf(manifest),
+			});
+		} catch (error) {
+			recordFallbackStartupFailure(manifest, loop, esc, `Fallback startup rejected without substitution: ${errorMessage(error)}`, new Date(deps.now()).toISOString());
+			continue;
+		}
+
+		updateEscalation(dir, manifest.task_id, loop, () => ({ phase: "launching" }));
+		const host = deps.hostForManifest(manifest);
+		const preflight = await host.preflight(signal);
+		let handleStarted = false;
+		let launchedHandle: Partial<EscalationRecord> = {};
+		const closeAttemptedFallback = async (): Promise<boolean> => {
+			if (!handleStarted && !launchedHandle.host_ref && !launchedHandle.tab_id && !launchedHandle.pane_id && !launchedHandle.terminal_id) {
+				return true;
+			}
+			try {
+				await host.closeNode({
+					run_id: manifest.task_id,
+					node_id: fbLaunch.entry.node_id,
+					persona_name: fbLaunch.entry.persona_name,
+					kind: "agent",
+					instance_id: fbLaunch.entry.instance_id,
+					label: fbLaunch.entry.label,
+					tab_id: launchedHandle.tab_id,
+					pane_id: launchedHandle.pane_id,
+					terminal_id: launchedHandle.terminal_id,
+					host_ref: launchedHandle.host_ref,
+				}, signal);
+				const rdy = readyPath(dir, esc!.fallback_instance_id);
+				if (existsSync(rdy)) {
+					const parsed = parseWorkerReady(readJson<unknown>(rdy));
+					if (processAlive(parsed)) return false;
+				}
+				return true;
+			} catch {
+				return false;
+			}
+		};
+
+		try {
+			const handle = await host.launchNode({
+				name: fbLaunch.entry.label,
+				runId: manifest.task_id,
+				instanceId: fbLaunch.entry.instance_id,
+				directory: manifest.project_cwd,
+				launcher: fbLaunch.launcher,
+				environment: fbLaunch.nodeEnvironment,
+				preflight,
+				onUpdate: partial => {
+					handleStarted = true;
+					launchedHandle = {
+						...launchedHandle,
+						...(partial.host_ref !== undefined ? { host_ref: partial.host_ref } : {}),
+						...(partial.tab_id !== undefined ? { tab_id: partial.tab_id } : {}),
+						...(partial.pane_id !== undefined ? { pane_id: partial.pane_id } : {}),
+						...(partial.terminal_id !== undefined ? { terminal_id: partial.terminal_id } : {}),
+					};
+					updateEscalation(dir, manifest.task_id, loop, () => launchedHandle);
+				},
+			}, signal);
+			handleStarted = true;
+			launchedHandle = {
+				host_ref: handle.host_ref,
+				...(handle.tab_id !== undefined ? { tab_id: handle.tab_id } : {}),
+				...(handle.pane_id !== undefined ? { pane_id: handle.pane_id } : {}),
+				...(handle.terminal_id !== undefined ? { terminal_id: handle.terminal_id } : {}),
+			};
+			updateEscalation(dir, manifest.task_id, loop, () => launchedHandle);
+
+			const deadline = deps.now() + manifest.ready_timeout_ms;
+			const rdyFile = readyPath(dir, esc.fallback_instance_id);
+			const scopedErr = join(dir, `${fbAttemptId}.error.json`);
+			const bareErr = join(dir, `${esc.fallback_instance_id}.error.json`);
+			let ready: ReturnType<typeof parseWorkerReady> | undefined;
+			for (;;) {
+				checkAbort(signal);
+				if (existsSync(scopedErr) || existsSync(bareErr)) {
+					const errFile = existsSync(scopedErr) ? scopedErr : bareErr;
+					const errMsg = String(readJson<{ error?: unknown }>(errFile).error ?? "Fallback worker failed on startup");
+					if (!existsSync(claimFile) && await closeAttemptedFallback()) {
+						recordFallbackStartupFailure(manifest, loop, esc, errMsg, new Date(deps.now()).toISOString());
+					} else {
+						updateEscalation(dir, manifest.task_id, loop, () => ({ phase: "uncertain", error: errMsg }));
+					}
+					ready = undefined;
+					break;
+				}
+				if (existsSync(rdyFile)) {
+					ready = parseWorkerReady(readJson<unknown>(rdyFile));
+					if (ready.task_id !== manifest.task_id || ready.token !== manifest.token || ready.instance_id !== esc.fallback_instance_id ||
+						ready.name !== esc.fallback_instance_id || !modelMatches(fbLaunch.spec.model, ready.model) ||
+						!ready.session_id || !ready.endpoint || !Number.isInteger(ready.pid)) {
+						const reason = `Fallback readiness identity or bound model mismatch (expected ${fbLaunch.spec.model}, got ${ready.model ?? "unknown"})`;
+						if (!existsSync(claimFile) && await closeAttemptedFallback()) {
+							recordFallbackStartupFailure(manifest, loop, esc, reason, new Date(deps.now()).toISOString());
+						} else {
+							updateEscalation(dir, manifest.task_id, loop, () => ({ phase: "uncertain", error: reason }));
+						}
+						ready = undefined;
+						break;
+					}
+					if (ready.unmatched_skills?.length) {
+						const reason = unknownAllowedSkills(fbLaunch.spec.persona_name, ready.unmatched_skills);
+						if (!existsSync(claimFile) && await closeAttemptedFallback()) {
+							recordFallbackStartupFailure(manifest, loop, esc, reason, new Date(deps.now()).toISOString());
+						} else {
+							updateEscalation(dir, manifest.task_id, loop, () => ({ phase: "uncertain", error: reason }));
+						}
+						ready = undefined;
+						break;
+					}
+					if (!processAlive(ready)) {
+						const reason = `Fallback worker exited after acknowledging readiness (pid ${ready.pid})`;
+						if (!existsSync(claimFile)) {
+							recordFallbackStartupFailure(manifest, loop, esc, reason, new Date(deps.now()).toISOString());
+						} else {
+							updateEscalation(dir, manifest.task_id, loop, () => ({ phase: "uncertain", error: reason }));
+						}
+						ready = undefined;
+						break;
+					}
+					const regPath = join(fbLaunch.config.coms_dir, "projects", manifest.coms_project, "agents", `${esc.fallback_instance_id}.json`);
+					if (existsSync(regPath)) {
+						const reg = readJson<RegistryEntry>(regPath);
+						if (reg.pid !== ready.pid || reg.session_id !== ready.session_id || reg.name !== esc.fallback_instance_id) {
+							const reason = `Fallback Coms identity mismatch for ${esc.fallback_instance_id}`;
+							if (!existsSync(claimFile) && await closeAttemptedFallback()) {
+								recordFallbackStartupFailure(manifest, loop, esc, reason, new Date(deps.now()).toISOString());
+							} else {
+								updateEscalation(dir, manifest.task_id, loop, () => ({ phase: "uncertain", error: reason }));
+							}
+							ready = undefined;
+							break;
+						}
+					}
+					break;
+				}
+				if (deps.now() >= deadline) {
+					await closeAttemptedFallback();
+					updateEscalation(dir, manifest.task_id, loop, () => ({
+						phase: "uncertain",
+						error: `Fallback readiness timeout waiting for ${esc!.fallback_instance_id}`,
+					}));
+					ready = undefined;
+					break;
+				}
+				await delay(deps.pollMs ?? 50, signal);
+			}
+			if (!ready) continue;
+
+			// Deliver wake-up for the already-committed unclaimed handoff (offer written by reviewer before commit).
+			const offerFile = handoffOfferPath(dir, fbAttemptId, loop.reviewer);
+			if (!existsSync(claimFile) && existsSync(offerFile)) {
+				const offer = parseHandoffOffer(readJson<unknown>(offerFile));
+				const dispatcher = deps.dispatcher();
+				let sent = false;
+				if (dispatcher?.session_id && ready.endpoint) {
+					const comsRes = await sendViaUnixComs({
+						comsDir: fbLaunch.config.coms_dir,
+						comsProject: manifest.coms_project,
+						senderSessionId: dispatcher.session_id,
+						senderEndpoint: dispatcher.endpoint ?? "",
+						senderName: dispatcher.name ?? "bootstrap",
+						senderCwd: manifest.project_cwd,
+						targetSessionOrInstance: ready.session_id,
+						targetEndpoint: ready.endpoint,
+						prompt: [
+							`bootstrap-handoff:${manifest.token}:${loop.reviewer}`,
+							`handoff-id: ${offer.handoff_id}`,
+							`input-digest: ${offer.input_digest}`,
+							`source: ${loop.reviewer} (${offer.source.attempt_id})`,
+							`destination: ${loop.on_reject} (${offer.destination.attempt_id})`,
+							`Read and claim the offered handoff for ${fbAttemptId}.`,
+						].join("\n"),
+						msgIdPrefix: "bs",
+						signal,
+						env: deps.env,
+					});
+					if (comsRes.delivered) {
+						markHandoffQueued(fbLaunch.config, offer, undefined, loop.reviewer, "coms");
+						sent = true;
+					}
+				}
+				if (!sent) {
+					const wakeRes = await host.sendWakeUp({
+						sessionDir: dir,
+						destinationAttempt: offer.destination.attempt_id,
+						handoffId: offer.handoff_id,
+						destinationInstance: esc.fallback_instance_id,
+						sourceInstance: loop.reviewer,
+						reviewPlan: manifest.review_plan,
+						topology: manifest.topology,
+						signal,
+					});
+					if (wakeRes.outcome === "sent") {
+						markHandoffQueued(fbLaunch.config, offer, undefined, loop.reviewer, "pane_fallback");
+					}
+				}
+			}
+		} catch (error) {
+			const reason = errorMessage(error);
+			if (!handleStarted && !existsSync(claimFile) && !existsSync(readyPath(dir, esc.fallback_instance_id))) {
+				recordFallbackStartupFailure(manifest, loop, esc, reason, new Date(deps.now()).toISOString());
+			} else {
+				await closeAttemptedFallback();
+				updateEscalation(dir, manifest.task_id, loop, () => ({ phase: "uncertain", error: reason }));
+			}
+		}
+	}
+}
+
+/** Read and, for an eligible run, advance committed escalations or evaluate automatic cleanup under the run lock. */
 export function statusWithCleanup(
 	deps: RepairCleanupDeps,
 	taskId: string,
@@ -424,11 +851,19 @@ export function statusWithCleanup(
 	const observed = allowMissingSessionForVisibility ? deps.readStatusForVisibility(taskId, cwd) : deps.readStatus(taskId, cwd);
 	if (allowMissingSessionForVisibility && observed.manifest.session_dir_removed) return observed;
 	if (isFactoryManagedRun(deps, taskId, cwd, observed.manifest)) return observed;
-	if (!evaluateAutomaticCleanup(deps, observed).ready) return observed;
+	const hasCommittedEscalation = !observed.manifest.session_dir_removed && Boolean(
+		observed.manifest.review_plan?.loops.some(loop => {
+			if (!loop.fallback?.instance_id) return false;
+			try { return readEscalation(observed.manifest.session_dir, observed.manifest.task_id, loop)?.phase === "committed"; }
+			catch { return false; }
+		}),
+	);
+	if (!hasCommittedEscalation && !evaluateAutomaticCleanup(deps, observed).ready) return observed;
 	return withRunLock(join(deps.store.indexRoot, taskId), async () => {
 		const loaded = deps.store.load(taskId, cwd, allowMissingSessionForVisibility);
 		if (allowMissingSessionForVisibility && loaded.session_dir_removed) return readStatusWithStandaloneRepair(deps, observeManifest(deps, loaded));
 		const manifest = reconcileRun(deps, loaded, true);
+		await advanceEscalations(deps, manifest, signal);
 		const status = readStatusWithStandaloneRepair(deps, manifest);
 		if (!evaluateAutomaticCleanup(deps, status).ready) return status;
 
@@ -1176,7 +1611,12 @@ async function cancelEntries(
 				// Parked loop member: stop future revisions and settle any already-reserved next attempt.
 				const number = current?.number ?? 1;
 				const nextAttempt = number + 1;
-				let reservedNext = revisionReserved(manifest.session_dir, manifest.task_id, loop, nextAttempt);
+				let reservedNext = attemptAuthorized(manifest.session_dir, manifest.task_id, loop, entry.instance_id, nextAttempt);
+				const escalationCommittedForLoop = Boolean(
+					loop.fallback?.instance_id &&
+					available &&
+					readEscalation(manifest.session_dir, manifest.task_id, loop),
+				);
 				if (entry.instance_id === loop.reviewer) {
 					let entryVerdict: ReturnType<typeof reviewVerdict>;
 					try {
@@ -1194,7 +1634,7 @@ async function cancelEntries(
 				const target = entry.instance_id === loop.reviewer
 					? manifest.pane_manifest.find(member => member.instance_id === loop.target) : undefined;
 				const targetAttempt = target && readAttemptForCancel(manifest, target, problems);
-				if (target && targetAttempt?.current?.number === number &&
+				if (target && targetAttempt?.current?.number === number && !escalationCommittedForLoop &&
 					(nextAttempt > loop.max_revisions + 1 || claimCancelledNextAttempt(target, nextAttempt, loop))) {
 					const record = persistCancel(entry);
 					const disposition = dispositionRecord({ ...entry, attempt_id, task_id: manifest.task_id }, "cancelled", record.reason, [], nowIso);
@@ -1208,7 +1648,7 @@ async function cancelEntries(
 						continue;
 					}
 					// An admitted revision can win while the cancellation is being published.
-					reservedNext = revisionReserved(manifest.session_dir, manifest.task_id, loop, nextAttempt);
+					reservedNext = attemptAuthorized(manifest.session_dir, manifest.task_id, loop, entry.instance_id, nextAttempt);
 					if (decision || !reservedNext) {
 						already_completed.push(entry.node_id);
 						continue;
@@ -1481,6 +1921,58 @@ async function cancelRun(
 			if (!factoryGate) writeRunCancelRecord(manifest.session_dir, { run_id: taskId, reason, requestedAt: nowIso, graceMs });
 			if (!released) {
 				try { atomicJson(join(manifest.session_dir, "abort.json"), { task_id: taskId, token: manifest.token, error: reason }); } catch { /* best effort */ }
+			}
+		}
+		if (available && manifest.review_plan) {
+			for (const loop of manifest.review_plan.loops) {
+				if (!loop.fallback?.instance_id) continue;
+				if (scope !== "run" && !selected.some(entry => entry.instance_id === loop.target || entry.instance_id === loop.reviewer)) continue;
+				try {
+					const esc = readEscalation(manifest.session_dir, manifest.task_id, loop);
+					if (esc && !readFinalization(manifest.session_dir, manifest.task_id, loop, loop.reviewer, manifest.topology, manifest.version)) {
+						const targetEntry = manifest.pane_manifest.find(entry => entry.instance_id === loop.target);
+						if (targetEntry) {
+							const fbLaunch: AgentLaunch = {
+								...targetEntry,
+								instance_id: esc.fallback_instance_id,
+								persona_name: esc.fallback_persona,
+								label: `${targetEntry.node_id} (${esc.fallback_persona})`,
+								expected_coms_name: esc.fallback_instance_id,
+								expected_model: esc.fallback_model ?? targetEntry.expected_model,
+								attempt_id: `${esc.fallback_instance_id}.${esc.fallback_attempt}`,
+								tab_id: esc.tab_id,
+								pane_id: esc.pane_id,
+								terminal_id: esc.terminal_id,
+								host_ref: esc.host_ref,
+								status: "launch_submitted",
+							};
+							const cancelRec = writeCancelRecord(manifest.session_dir, {
+								identity: cancelIdentity(manifest, fbLaunch),
+								scope,
+								reason,
+								requestedAt: nowIso,
+								graceMs,
+							});
+							if (!options.force_close) await signalNode(deps, manifest, fbLaunch, cancelRec);
+							else if (esc.host_ref || esc.tab_id || esc.pane_id || esc.terminal_id) {
+								await deps.hostForManifest(manifest).closeNode({
+									run_id: manifest.task_id,
+									node_id: fbLaunch.node_id,
+									persona_name: fbLaunch.persona_name,
+									kind: "agent",
+									instance_id: fbLaunch.instance_id,
+									label: fbLaunch.label,
+									tab_id: esc.tab_id,
+									pane_id: esc.pane_id,
+									terminal_id: esc.terminal_id,
+									host_ref: esc.host_ref,
+								}, options.signal);
+							}
+						}
+					}
+				} catch (error) {
+					problems.set(loop.fallback.instance_id, `${loop.on_reject} (${loop.fallback.persona}): ${errorMessage(error)}`);
+				}
 			}
 		}
 

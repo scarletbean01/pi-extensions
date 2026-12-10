@@ -95,9 +95,9 @@ test("dispatcher schemas stay within a reduced serialized budget", t => {
 	const characters = JSON.stringify(schemas).length;
 	t.diagnostic(`Eight dispatcher schemas: ${characters} serialized characters`);
 	const validation = JSON.stringify(schemas.map(({ name, parameters }) => ({ name, parameters })), (key, value) => key === "description" ? undefined : value);
-	// Re-pinned for review-loop-improvements ticket 01 from ticket 06's 0c716d62:
-	// added optional decision.structured_review (boolean) for Agent decision nodes.
-	assert.equal(createHash("sha256").update(validation).digest("hex"), "3947dd837e5778e857870ba3b32f58b055ad8d55208dc3d0fd6322d969f805bc");
+	// Re-pinned for review-loop-improvements ticket 04 from ticket 01's 3947dd83:
+	// added optional decision.fallback ({ persona }) for two-agent structured-review loops.
+	assert.equal(createHash("sha256").update(validation).digest("hex"), "7f1f37f6fa81d01372f900b84a57b358c836a63979efbdbdb3d18901215b60bc");
 	// Ticket 06 base (272c0d4): 24,582 characters; command-node discoverability may add at most 300.
 	assert.ok(characters <= 24582 + 300, `schema budget exceeded: ${characters}`);
 	assert.equal(schemas.length, 8);

@@ -14,7 +14,7 @@
  *
  * Whether the destination then runs or completes is the destination's execution record (result / disposition), never inferred from these.
  */
-import { attemptKey, attemptNumber, claimRevisionTransition, readFinalization, revisionReserved, reviewLoopFor, type ReviewPlan } from "./review-loop.ts";
+import { attemptAuthorized, attemptKey, attemptNumber, claimRevisionTransition, readEscalation, readFinalization, revisionReserved, reviewLoopFor, type ReviewPlan } from "./review-loop.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readdirSync } from "node:fs";
 import { createConnection } from "node:net";
@@ -308,7 +308,15 @@ export function offerHandoff(
 	sourceScope = config.topology === "graph" || config.review_plan ? config.instance_id : undefined,
 	destinationAttempt = 1,
 ): HandoffOffer {
-	const input = parseTaskInput(readJson<unknown>(taskInputPath(config.session_dir, attemptKey(config.review_plan, destinationInstance))), { run_id: config.task_id, instance_id: destinationInstance });
+	const destLoop = reviewLoopFor(config.review_plan, destinationInstance);
+	const destInputPath = taskInputPath(config.session_dir, attemptKey(config.review_plan, destinationInstance));
+	const fallbackTargetInput = !existsSync(destInputPath) && destLoop?.fallback?.instance_id === destinationInstance
+		? taskInputPath(config.session_dir, attemptKey(config.review_plan, destLoop.target))
+		: destInputPath;
+	const input = parseTaskInput(readJson<unknown>(fallbackTargetInput), {
+		run_id: config.task_id,
+		instance_id: fallbackTargetInput === destInputPath ? destinationInstance : destLoop!.target,
+	});
 	const destination: HandoffEnd = { node_id: input.identity.node_id, attempt_id: config.review_plan ? `${destinationInstance}.${destinationAttempt}` : input.identity.attempt_id, instance_id: destinationInstance };
 	const digest = inputDigest(completion.result);
 	const offer: HandoffOffer = {
@@ -837,22 +845,33 @@ export function latestReviewAttempt(input: {
 }): { number: number; source?: string; sourceAttempt?: number } {
 	const { dir, runId, plan, instance, node, predecessor } = input;
 	const loop = reviewLoopFor(plan, instance);
-	let current = { number: 1, source: predecessor, sourceAttempt: predecessor ? 1 : undefined };
+	let current: { number: number; source?: string; sourceAttempt?: number } = { number: 1, source: predecessor, sourceAttempt: predecessor ? 1 : undefined };
 	if (!loop) return current;
+	if (instance === loop.fallback?.instance_id) {
+		const fallbackAttempt = loop.max_revisions + 2;
+		return { number: fallbackAttempt, source: loop.reviewer, sourceAttempt: loop.max_revisions + 1 };
+	}
 	const feedback = instance === loop.target;
-	const source = feedback ? loop.reviewer : predecessor;
-	if (!source) return current;
-	for (let number = 2; number <= loop.max_revisions + 1; number++) {
+	if (!feedback && !predecessor) return current;
+	const hasFallbackPass = instance === loop.reviewer && Boolean(loop.fallback?.instance_id && readEscalation(dir, runId, loop));
+	const maxAttempt = hasFallbackPass ? loop.max_revisions + 2 : loop.max_revisions + 1;
+	for (let number = 2; number <= maxAttempt; number++) {
+		const isEscalationReview = instance === loop.reviewer && number === loop.max_revisions + 2;
+		const source = isEscalationReview
+			? loop.fallback!.instance_id!
+			: feedback
+			? loop.reviewer
+			: predecessor!;
 		const attemptId = `${instance}.${number}`;
 		const path = handoffClaimPath(dir, attemptId, source);
 		if (!existsSync(path)) {
-			if (revisionReserved(dir, runId, loop, number) &&
+			if (attemptAuthorized(dir, runId, loop, instance, number) &&
 				(existsSync(dispositionPath(dir, attemptId)) || existsSync(join(dir, `${attemptId}.error.json`)))) {
 				current = { number, source, sourceAttempt: feedback ? number - 1 : number };
 			}
 			break;
 		}
-		if (!revisionReserved(dir, runId, loop, number)) throw new Error(`Claim for unreserved attempt ${attemptId}`);
+		if (!attemptAuthorized(dir, runId, loop, instance, number)) throw new Error(`Claim for unreserved attempt ${attemptId}`);
 		const claim = parseHandoffClaim(readJson<unknown>(path), {
 			run_id: runId, source_instance_id: source, destination: { instance_id: instance, node_id: node, attempt_id: attemptId },
 		});
