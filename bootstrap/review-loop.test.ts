@@ -3,11 +3,11 @@ import test from "node:test";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
-import { ownershipPath, publishFailFast } from "./ownership.ts";
+import { evaluateOwnershipDependencies, ownershipPath, publishFailFast } from "./ownership.ts";
 import { claimOutcome, outcomeClaimPath, writeCancelRecord } from "./cancellation.ts";
 import { createGraphWidgets } from "./graph-widget.ts";
 import { handoffClaimPath, handoffOfferPath } from "./handoff.ts";
-import { attemptKey, claimRevisionTransition, finalizeReview, readFinalization, readLoopTransition, reserveRevision, reviewRoutes } from "./review-loop.ts";
+import { attemptClaimedOrStarted, attemptKey, claimRevisionTransition, finalizeMemberAfterDecision, finalizeReview, readFinalization, readLoopTransition, reserveRevision, reviewRoutes } from "./review-loop.ts";
 import { atomicJson, dispositionPath, dispositionRecord, readJson, resultPath, withRunLock, type ReportEntry, type WorkerCompletion } from "./session-store.ts";
 import { buildMarkdownReport, formatAgentStates, formatCancelResult, formatPlan, formatRecovery, formatReportDigest, formatRunOutcome } from "./reporting.ts";
 import { parseCompletion as readPreviousCompletion, parseWorkerConfig as readPreviousConfig, parseManifest as readPreviousManifest } from "./test-support/previous-v4-session-store.ts";
@@ -3178,4 +3178,52 @@ test("review-loop completions terminate on queued feedback, approval, exhausted 
 		const finalization = readFinalization(fEx.run.session_dir, fEx.run.task_id, fEx.run.review_plan!.loops[0], "a2-n2");
 		assert.equal(finalization?.exhausted?.state, onExhausted);
 	}
+});
+
+test("ordinary review loop detects claimed .handoff.json before progress or result records exist", async t => {
+	const f = await runFixture(t, {
+		topology: "graph",
+		task: "Ordinary loop claimed handoff detection",
+		project_cwd: "/unused",
+		agents: [
+			{ node_id: "n1", persona: "first", write_paths: ["src/**"], sub_task: "Build" },
+			{ node_id: "n2", persona: "second", depends_on: ["n1"], sub_task: "Review", decision: { field: "verdict", approve: "approve", reject: "revise", on_reject: "n1", max_revisions: 2 } },
+			{ node_id: "docs", persona: "third", write_paths: ["src/**"], sub_task: "Docs" },
+		],
+	});
+	const b = f.nodes.get("n1")!;
+	const r = f.nodes.get("n2")!;
+	const loop = f.run.review_plan!.loops[0]!;
+	await b.complete(complete("B1"));
+	await r.deliverNotification(b);
+	await r.complete(complete("R1", "revise"));
+
+	// Before builder claims attempt 2 (only .handoff-offer.json exists), attemptClaimedOrStarted is false.
+	assert.equal(fs.existsSync(handoffOfferPath(f.run.session_dir, "a1-n1.2", "a2-n2")), true);
+	assert.equal(attemptClaimedOrStarted(f.run.session_dir, "a1-n1", 2), false);
+
+	// Builder claims attempt 2 via .handoff.json (without writing progress/result yet).
+	await b.deliverNotification(r);
+	assert.equal(fs.existsSync(handoffClaimPath(f.run.session_dir, "a1-n1.2", "a2-n2")), true);
+	assert.equal(fs.existsSync(join(f.run.session_dir, "a1-n1.2.progress.json")), false);
+	assert.equal(attemptClaimedOrStarted(f.run.session_dir, "a1-n1", 2), true);
+
+	// finalizeMemberAfterDecision must refuse to finalize attempt 1 once attempt 2's handoff is claimed.
+	assert.equal(finalizeMemberAfterDecision(f.run.session_dir, f.run.task_id, loop, "a1-n1", 1, "dispatcher"), false);
+
+	// Ownership evaluation must also ignore a stale attempt-1 finalization when attempt 2's handoff is claimed.
+	atomicJson(join(f.run.session_dir, "a1-n1.finalize.json"), {
+		version: 1, run_id: f.run.task_id, instance_id: "a1-n1", attempt_id: "a1-n1.1", finalized_by: "dispatcher",
+	});
+	const docsEval = evaluateOwnershipDependencies({
+		sessionDir: f.run.session_dir,
+		taskId: f.run.task_id,
+		token: f.run.token,
+		waitingFor: ["a1-n1"],
+		topology: "graph",
+		reviewPlan: f.run.review_plan,
+		instanceId: "a3-docs",
+		roster: f.run.pane_manifest,
+	});
+	assert.equal(docsEval.admitted, false);
 });
