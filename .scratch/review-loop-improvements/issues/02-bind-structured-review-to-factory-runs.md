@@ -4,7 +4,7 @@
 
 **Blocked by:** 01 — Keep advisory findings from triggering revisions in direct runs.
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [x] Factory publication accepts a valid Agent Decision opt-in, including nonconflicting custom Verdict fields and values, and rejects malformed policies, unsupported node kinds, and collisions with the reserved findings key. Existing definitions and Command decisions do not gain a findings requirement.
 - [x] Inputs queued before a new publication retain their originally bound policy through launch, revisions, and recovery, whether the newer version opts in or out. Missing or conflicting evidence for the bound policy never falls back to the current definition or live settings.
