@@ -11,6 +11,7 @@ import {
 	type CauseRef, type DependencyPolicy, type DispositionState, type ExecutionState, type FailurePolicy, type JoinPolicy, type ResolvedCollaborationMode, type WorkspaceStrategy,
 } from "./outcomes.ts";
 import type { ArtifactMetadata, OutputContract, RosterEntry, VerificationSummary } from "./contracts.ts";
+import type { StructuredReviewFinding } from "./structured-review.ts";
 import type { HandoffTransport } from "./handoff.ts";
 import { HOST_BACKENDS, type HostBackendName, type HostNodeRef } from "./host-backend.ts";
 import { WRITE_SCOPE_MODES, type WriteScopeAssessment, type WriteScopeMode } from "./write-scope.ts";
@@ -107,7 +108,7 @@ export type ReportEntry = ((BootstrapResult & { execution_state?: ExecutionState
 export interface ReportReviewHistory {
 	version: 1;
 	attempt_limit: number;
-	attempts: Array<{ number: number; state: ExecutionState; summary: string; verdict?: string; unreviewed?: boolean; risk_lane?: RiskLaneAssessment; write_scope?: WriteScopeAssessment }>;
+	attempts: Array<{ number: number; state: ExecutionState; summary: string; verdict?: string; findings?: StructuredReviewFinding[]; unreviewed?: boolean; risk_lane?: RiskLaneAssessment; write_scope?: WriteScopeAssessment }>;
 	/** Present on the decision node once the loop settles. */
 	ended?: string;
 }

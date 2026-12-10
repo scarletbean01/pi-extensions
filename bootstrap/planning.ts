@@ -412,6 +412,9 @@ export function normalizeAgents(topology: "chain" | "team" | "graph", requested:
 		if (rawKind !== undefined && rawKind !== "agent" && rawKind !== "command") {
 			throw new Error(`Node ${candidateLabel}: unsupported kind ${JSON.stringify(rawKind)}; expected "agent" or "command"`);
 		}
+		if (raw.structured_review !== undefined) {
+			throw new Error(`Node ${candidateLabel}: structured_review must be configured inside decision on an agent decision node`);
+		}
 		const kind: NodeKind = rawKind === "command" ? "command" : "agent";
 		let nodeId: string;
 		let persona: string;
@@ -1351,6 +1354,12 @@ export function prepareFactoryDefinition(
 	request: GenerateRequest,
 	sessionModel?: { provider: string; id: string; thinkingLevel?: string },
 ): RetainedFactoryDefinition {
+	for (const agent of request.agents) {
+		if (agent.decision?.structured_review !== undefined) {
+			const nodeLabel = agent.node_id ?? agent.persona ?? agent.name ?? "decision";
+			throw new Error(`Node ${nodeLabel}: structured_review is not yet supported in Factory definitions`);
+		}
+	}
 	const prepared = preparePlan(deps, request, sessionModel, true, "publication");
 	const { cwd, cleanup, cleanupSettleMs, goal, acceptance_criteria, constraints, form, collaborationMode, failurePolicy, writeScope, readyTimeout, taskTimeout, dependencyWaitTimeout, livenessTimeout, cancelGrace, mapped, coms, decisionPlan, lanes } = prepared;
 	validateFirstAttempts(prepared);
@@ -1530,6 +1539,9 @@ export function prepareFromRetainedDefinition(
 	const decisions = new Map<string, PlannedDecision>();
 	for (const entry of definition.agents) {
 		if (!entry.decision) continue;
+		if (entry.decision.structured_review !== undefined) {
+			throw new Error(`Node ${entry.node.node_id}: structured_review is not yet supported in retained Factory definitions`);
+		}
 		if (entry.decision.reject_exit_codes !== undefined) {
 			if (entry.node.kind !== "command") {
 				throw new Error(`Node ${entry.node.node_id}: retained agent node cannot declare reject_exit_codes`);

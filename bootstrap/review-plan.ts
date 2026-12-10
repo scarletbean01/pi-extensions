@@ -42,7 +42,9 @@ export function parseReviewPlan(raw: unknown): ReviewPlan {
 				!Array.isArray(loop.reject_exit_codes) || loop.reject_exit_codes.length === 0 ||
 				!loop.reject_exit_codes.every(c => typeof c === "number" && Number.isInteger(c) && c >= 1 && c <= 255) ||
 				new Set(loop.reject_exit_codes).size !== loop.reject_exit_codes.length
-			))) {
+			)) ||
+			(loop.structured_review !== undefined && typeof loop.structured_review !== "boolean") ||
+			(loop.structured_review === true && (loop.field === "findings" || loop.reject_exit_codes !== undefined))) {
 			throw new Error("Invalid persisted review loop");
 		}
 	}

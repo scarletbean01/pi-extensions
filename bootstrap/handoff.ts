@@ -21,6 +21,7 @@ import { createConnection } from "node:net";
 import { join } from "node:path";
 import { canonicalJson, parseTaskInput, sha256Text, taskInputPath } from "./contracts.ts";
 import { atomicJson, checkVersion, dispositionPath, errorMessage, inboundEdgesOf, isRecord, nonEmpty, parseCompletion, publishExclusive, readJson, resultPath, type AgentLaunch, type BootstrapManifest, type WorkerCompletion, type WorkerConfig } from "./session-store.ts";
+import { validateBoundReviewCompletion } from "./structured-review.ts";
 
 /** The durable handoff protocol version a worker configuration may declare. Absent: the original receipt-only behavior (and version 1 workers). */
 export const HANDOFF_PROTOCOL = 1;
@@ -627,6 +628,11 @@ export function evaluateHandoff(input: { config: WorkerConfig; expectedSession: 
 	if (mismatch) return reject(mismatch.kind, "integrity", mismatch.reason, found.handoff_id);
 	if (notified.handoff_id !== undefined && notified.handoff_id !== found.handoff_id) return reject("conflict", "notification", `the notification names handoff ${notified.handoff_id}, but the offer is ${found.handoff_id}`, notified.handoff_id);
 	if (notified.input_digest !== undefined && notified.input_digest !== found.input_digest) return reject("input", "notification", `the notification carries input digest ${notified.input_digest}, but the offer is for ${found.input_digest}`, found.handoff_id);
+	try {
+		validateBoundReviewCompletion(config.review_plan, config.predecessor!, predecessor);
+	} catch (error) {
+		return reject("input", "integrity", errorMessage(error), found.handoff_id);
+	}
 	return { outcome: "proceed", offer: found, input_digest: digest, predecessor, ...(viaDispatcher ? { delivered_by: "dispatcher" as const } : {}) };
 }
 
@@ -750,6 +756,11 @@ export function evaluateJoinHandoff(input: {
 		});
 		if (mismatch) {
 			return { outcome: "reject", sourceInstanceId: src, rejection: { at: new Date().toISOString(), kind: mismatch.kind, severity: "integrity", reason: mismatch.reason, handoff_id: offer.handoff_id } };
+		}
+		try {
+			validateBoundReviewCompletion(config.review_plan, src, predecessor);
+		} catch (error) {
+			return { outcome: "reject", sourceInstanceId: src, rejection: { at: new Date().toISOString(), kind: "input", severity: "integrity", reason: errorMessage(error), handoff_id: offer.handoff_id } };
 		}
 		edges.push({
 			sourceInstanceId: src,

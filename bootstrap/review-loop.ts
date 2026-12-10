@@ -2,6 +2,7 @@ import { existsSync, readdirSync } from "node:fs";
 import { basename, join } from "node:path";
 import { attemptKey, attemptNumber, reviewLoopFor, type ReviewLoop, type ReviewPlan } from "./review-plan.ts";
 export { attemptKey, attemptNumber, reviewLoopFor, type ReviewLoop, type ReviewPlan } from "./review-plan.ts";
+import { validateStructuredReviewResult } from "./structured-review.ts";
 import { decideAdmission, type AdmissionDecision, type NodeExecution } from "./outcomes.ts";
 import { COMMAND_VERSION, CONSTRAINTS_VERSION, dispositionPath, dispositionRecord, errorMessage, expectedResultVersion, isRecord, LANE_VERSION, pathEntryExists, readRegularJsonNoSymlink, parseCompletion, parseDisposition, parseWorkerReady, processAlive, publishExclusive, readJson, readyPath, resultPath, withRunLock, withSyncRunLock, type AgentLaunch, type BootstrapResult, type CompletionIdentity, type NodeKind, type Topology, type WorkerConfig } from "./session-store.ts";
 
@@ -42,9 +43,14 @@ function resolveReviewResultVersion(dir: string, topology?: Topology, recordVers
 export function reviewVerdict(loop: ReviewLoop, result: BootstrapResult): "approve" | "reject" | undefined {
 	if (result.status !== "success") return;
 	const value = result.outputs?.[loop.field];
-	if (value === loop.approve) return "approve";
-	if (value === loop.reject) return "reject";
-	throw new Error("Successful review has no validated verdict");
+	let verdict: "approve" | "reject";
+	if (value === loop.approve) verdict = "approve";
+	else if (value === loop.reject) verdict = "reject";
+	else throw new Error("Successful review has no validated verdict");
+	if (loop.structured_review) {
+		validateStructuredReviewResult(loop, result, verdict);
+	}
+	return verdict;
 }
 
 /** Routes persisted review results can take. A rejected review needs a durable reservation to send feedback. */

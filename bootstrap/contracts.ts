@@ -9,6 +9,7 @@ import {
 } from "./session-store.ts";
 import { CONSTRAINT_ID_PATTERN, CONSTRAINTS_BRIEF_ITEM_MAX_BYTES, CONSTRAINTS_BRIEF_MAX_BYTES, type LearnedConstraintsSummary } from "./constraints.ts";
 import { requiredChecksOf } from "./evidence.ts";
+import { formatStructuredFindingsPreview, formatStructuredReviewContractInstructions, validateBoundReviewCompletion, type StructuredReviewFinding } from "./structured-review.ts";
 import { evaluateNodeVerification } from "./verification.ts";
 
 export interface OutputFieldSpec {
@@ -420,6 +421,10 @@ export function formatAuthoritativeBriefWithMeta(
 		const oc = truncateUtf8(JSON.stringify(outputContract), BRIEF_FIELD_MAX_BYTES);
 		if (oc.truncated) anyTruncated = true;
 		lines.push(`Required output contract: ${oc.text}${oc.truncated ? ` [Truncated. ${retrievalHint}]` : ""}`);
+	}
+	const ownDecision = reviewLoopFor(config.review_plan, config.instance_id);
+	if (ownDecision?.reviewer === config.instance_id && ownDecision.structured_review) {
+		lines.push(formatStructuredReviewContractInstructions(ownDecision));
 	}
 	if (requiredChecks?.length) {
 		lines.push(`Required verification checks: ${requiredChecks.join(", ")}`);
@@ -839,13 +844,28 @@ function strictNonDirectAncestors(config: WorkerConfig, directPredecessors: Set<
 	return ancestors;
 }
 
-function formatPredecessorResultText(header: string, result: BootstrapResult): string {
+function formatPredecessorResultText(
+	header: string,
+	result: BootstrapResult,
+	structuredPreview?: { reviewerNodeId: string; attemptId?: string },
+): string {
 	const lines: string[] = [`${header}: ${result.status} — ${result.summary}`];
 	if (result.detail && result.detail.trim() && result.detail.trim() !== result.summary.trim()) {
 		lines.push(`Detail: ${result.detail}`);
 	}
+	const rawFindings = structuredPreview && result.outputs && Array.isArray(result.outputs.findings)
+		? (result.outputs.findings as StructuredReviewFinding[])
+		: undefined;
 	if (result.outputs && Object.keys(result.outputs).length > 0) {
-		lines.push(`Outputs: ${JSON.stringify(result.outputs)}`);
+		if (rawFindings) {
+			const restOutputs = Object.fromEntries(Object.entries(result.outputs).filter(([k]) => k !== "findings"));
+			lines.push(`Outputs: ${JSON.stringify(restOutputs)} (findings: ${rawFindings.length})`);
+		} else {
+			lines.push(`Outputs: ${JSON.stringify(result.outputs)}`);
+		}
+	}
+	if (rawFindings) {
+		lines.push(formatStructuredFindingsPreview(rawFindings, structuredPreview!));
 	}
 	if (result.artifacts?.length) {
 		const arts = result.artifacts.map(a =>
@@ -923,7 +943,11 @@ export function formatPeerDataSection(params: {
 	if (predecessorResults?.length) {
 		const perBudget = Math.max(1024, Math.floor(PREDECESSOR_MAX_BYTES / predecessorResults.length));
 		for (const item of predecessorResults) {
-			const formatted = formatPredecessorResultText(`Predecessor result (${item.nodeId})`, item.result);
+			const srcLoop = reviewLoopFor(config.review_plan, item.instanceId);
+			const structuredPreview = srcLoop?.reviewer === item.instanceId && srcLoop.structured_review
+				? { reviewerNodeId: item.nodeId }
+				: undefined;
+			const formatted = formatPredecessorResultText(`Predecessor result (${item.nodeId})`, item.result, structuredPreview);
 			const slice = truncateUtf8(formatted, perBudget);
 			const truncNote = slice.truncated
 				? `\n[Truncated at ${slice.keptBytes} of ${slice.totalBytes} bytes. Retrieve full input via bootstrap_read_input({ kind: "result", node_id: ${JSON.stringify(item.nodeId)} }).]`
@@ -933,8 +957,13 @@ export function formatPeerDataSection(params: {
 	} else if (predecessorResult && (predecessorPath || config.predecessor)) {
 		const predMember = config.roster?.find(member => member.instance_id === config.predecessor);
 		const predNode = predMember?.node_id ?? config.predecessor ?? "predecessor";
+		const predLoop = config.predecessor ? reviewLoopFor(config.review_plan, config.predecessor) : undefined;
+		const predAttemptId = config.predecessor ? attemptKey(config.review_plan, config.predecessor, config.predecessor_attempt) : undefined;
+		const structuredPreview = predLoop?.reviewer === config.predecessor && predLoop.structured_review
+			? { reviewerNodeId: predNode, ...(predAttemptId ? { attemptId: predAttemptId } : {}) }
+			: undefined;
 		const header = predecessorLabel ?? `Predecessor result (${predNode})`;
-		const formatted = formatPredecessorResultText(header, predecessorResult);
+		const formatted = formatPredecessorResultText(header, predecessorResult, structuredPreview);
 		const slice = truncateUtf8(formatted, PREDECESSOR_MAX_BYTES);
 		const truncNote = slice.truncated
 			? `\n[Truncated at ${slice.keptBytes} of ${slice.totalBytes} bytes. Retrieve full input via bootstrap_read_input({ kind: "result", node_id: ${JSON.stringify(predNode)} }).]`
@@ -1253,6 +1282,11 @@ export function validateUpstreamAdmission(params: {
 		if (actualHash !== idxEntry.result_hash) {
 			blockers.push(`Upstream result hash mismatch for ${idxEntry.node_id}: expected ${idxEntry.result_hash}, actual ${actualHash}`);
 		}
+	}
+	try {
+		validateBoundReviewCompletion(config.review_plan, predId, predecessor);
+	} catch (error) {
+		blockers.push(errorMessage(error));
 	}
 	if (predecessor.result.status === "failure") return blockers;
 	const upstreamEntry = config.upstream_contracts?.[predId];

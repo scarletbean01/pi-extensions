@@ -1511,6 +1511,7 @@ export default function (pi: ExtensionAPI) {
 					max_revisions: Type.Optional(Type.Integer({ minimum: 1, maximum: 10, description: "Max revisions (1–10; default bootstrap.json or 3)" })),
 					on_exhausted: Type.Optional(Type.Union([Type.Literal("needs_attention"), Type.Literal("failed")], { description: "Outcome on budget exhaustion: needs_attention (default) or failed" })),
 					reject_exit_codes: Type.Optional(Type.Array(Type.Integer({ minimum: 1, maximum: 255 }), { minItems: 1, description: "Command nodes: exit codes 1–255 mapping to reject (default any 1–255)" })),
+					structured_review: Type.Optional(Type.Boolean({ description: "Agent decisions: require structured outputs.findings" })),
 				}, { description: "Chain/graph review loop: approve forwards; reject revises loop body." })),
 				required_checks: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { description: "Verification check IDs that must have passing, current evidence before completion/dependent admission" })),
 				step: Type.Optional(Type.Integer({ minimum: 1, description: "Optional chain order. If supplied, supply unique contiguous values from 1 to the node count for all nodes. Not allowed for teams or graphs." })),

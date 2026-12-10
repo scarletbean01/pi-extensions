@@ -1148,10 +1148,19 @@ async function cancelEntries(
 				const number = current?.number ?? 1;
 				const nextAttempt = number + 1;
 				let reservedNext = revisionReserved(manifest.session_dir, manifest.task_id, loop, nextAttempt);
-				if (entry.instance_id === loop.reviewer && reviewVerdict(loop, completedResult) !== "reject") {
-					finalizeReview(manifest.session_dir, manifest.task_id, loop, number, undefined, "dispatcher");
-					already_completed.push(entry.node_id);
-					continue;
+				if (entry.instance_id === loop.reviewer) {
+					let entryVerdict: ReturnType<typeof reviewVerdict>;
+					try {
+						entryVerdict = reviewVerdict(loop, completedResult);
+					} catch (error) {
+						problems.set(entry.instance_id, `${nodeLabel(entry)}: ${errorMessage(error)}`);
+						continue;
+					}
+					if (entryVerdict !== "reject") {
+						finalizeReview(manifest.session_dir, manifest.task_id, loop, number, undefined, "dispatcher");
+						already_completed.push(entry.node_id);
+						continue;
+					}
 				}
 				const target = entry.instance_id === loop.reviewer
 					? manifest.pane_manifest.find(member => member.instance_id === loop.target) : undefined;
@@ -1202,6 +1211,7 @@ async function cancelEntries(
 				// Arbitrate downstream loop members before persisting cancel intent or signalling.
 				const selfIdx = loop.members.indexOf(entry.instance_id);
 				let reviewerWon = false;
+				let reviewerUnusable = false;
 				let reviewerVerdict: ReturnType<typeof reviewVerdict>;
 				for (const memberId of loop.members.slice(selfIdx + 1)) {
 					const member = manifest.pane_manifest.find(e => e.instance_id === memberId);
@@ -1210,15 +1220,24 @@ async function cancelEntries(
 					if (existsSync(resultPath(manifest.session_dir, memberKey))) {
 						if (memberId === loop.reviewer) {
 							reviewerWon = true;
-							const saved = parseCompletion(readJson<unknown>(resultPath(manifest.session_dir, memberKey)), {
-								...expectationFor(manifest, member), attempt_id: memberKey,
-							});
-							reviewerVerdict = reviewVerdict(loop, saved.result);
+							try {
+								const saved = parseCompletion(readJson<unknown>(resultPath(manifest.session_dir, memberKey)), {
+									...expectationFor(manifest, member), attempt_id: memberKey,
+								});
+								reviewerVerdict = reviewVerdict(loop, saved.result);
+							} catch (error) {
+								problems.set(member.instance_id, `${nodeLabel(member)}: ${errorMessage(error)}`);
+								reviewerUnusable = true;
+							}
 						}
 						continue;
 					}
 					const memberArb = claimOutcome(manifest.session_dir, cancelIdentity(manifest, member, memberKey), "cancelled", nowIso, memberKey);
 					if (!memberArb.won && memberId === loop.reviewer) reviewerWon = true;
+				}
+				if (reviewerUnusable) {
+					already_completed.push(entry.node_id);
+					continue;
 				}
 				if (reviewerWon) {
 					if (reviewerVerdict !== "approve" && !savedReviewerIds.has(loop.reviewer) &&

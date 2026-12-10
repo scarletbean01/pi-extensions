@@ -23,6 +23,7 @@ import { parseTaskInput, taskInputPath } from "./contracts.ts";
 import { readCancelRecordSafe, readOutcomeClaimSafe, readRunCancelRecordSafe } from "./cancellation.ts";
 import { readFailFast } from "./ownership.ts";
 import { verificationPath } from "./verification.ts";
+import { validateBoundReviewCompletion } from "./structured-review.ts";
 import { isComsFallbackEligibleError, tryPaneWake, type PaneWakeRequest, type PaneWakeResult } from "./pane-wake.ts";
 
 /**
@@ -229,7 +230,10 @@ export function assessHandoff(manifest: BootstrapManifest, source: AgentLaunch, 
 				return make("source_not_executed", "none", `${src} ended with ${completion.result.status}, so no forward handoff exists`, [`${dst} settles on its own; see ${status}.`]);
 			}
 			let verdict: ReturnType<typeof reviewVerdict>;
-			try { verdict = reviewVerdict(sourceLoop!, completion.result); }
+			try {
+				validateBoundReviewCompletion(manifest.review_plan, source.instance_id, completion);
+				verdict = reviewVerdict(sourceLoop!, completion.result);
+			}
 			catch (error) {
 				const msg = errorMessage(error);
 				problems.push(msg);
@@ -302,6 +306,13 @@ export function assessHandoff(manifest: BootstrapManifest, source: AgentLaunch, 
 	}
 
 	// 4. No acceptance and no result.
+	try {
+		validateBoundReviewCompletion(manifest.review_plan, source.instance_id, completion);
+	} catch (error) {
+		const msg = errorMessage(error);
+		problems.push(msg);
+		return make("source_result_unusable", "needs_attention", msg, [`Inspect ${src}'s saved result before deciding on a new run.`], id);
+	}
 	if (records.disposition.state === "unreadable") {
 		problems.push(`${dst}'s disposition is unusable: ${records.disposition.error}`);
 		return make("destination_ended", "needs_attention", `${dst}'s disposition record cannot be read (${records.disposition.error}); nothing is delivered or replayed`, [`Do not edit it. Inspect ${dst} before deciding on a new run.`], id);
@@ -456,9 +467,24 @@ export function assessHandoff(manifest: BootstrapManifest, source: AgentLaunch, 
 					problems.push(problem);
 					return make("incompatible_plan", "needs_attention", problem, [`Inspect ${sibLaunch.node_id}'s saved records before retrying delivery.`], id);
 				}
+				let sibBlockedByVerdict = false;
+				if (!sibFinal.exhausted && !(sibDisp.state === "ok" && sibDisp.value.state !== "needs_attention") && sibRes.state === "ok") {
+					if (sibRes.value.result.status !== "success") {
+						sibBlockedByVerdict = true;
+					} else {
+						try {
+							validateBoundReviewCompletion(manifest.review_plan, sibId, sibRes.value);
+							sibBlockedByVerdict = reviewVerdict(sibLoop, sibRes.value.result) !== "approve";
+						} catch (error) {
+							const problem = `inbound source ${sibLaunch.node_id}'s outcome is unusable (${errorMessage(error)})`;
+							problems.push(problem);
+							return make("incompatible_plan", "needs_attention", problem, [`Inspect ${sibLaunch.node_id}'s saved records before retrying delivery.`], id);
+						}
+					}
+				}
 				const blocked = sibFinal.exhausted
 					|| (sibDisp.state === "ok" && sibDisp.value.state !== "needs_attention")
-					|| (sibRes.state === "ok" && (sibRes.value.result.status !== "success" || reviewVerdict(sibLoop, sibRes.value.result) !== "approve"));
+					|| sibBlockedByVerdict;
 				if (blocked) {
 					blockedBySibling ??= sibLaunch.node_id;
 				} else if (sibRes.state === "ok") {

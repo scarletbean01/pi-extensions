@@ -518,6 +518,71 @@ plan · graph · 7 nodes
               ↺ 1/3         ↺ 1/3
 ```
 
+### Structured review findings (`decision.structured_review`, direct runs)
+
+In direct runs (`bootstrap_generate`), an **Agent** Decision node can opt into structured findings by setting `"structured_review": true` inside its `decision` block. This prevents non-blocking advisories from triggering unnecessary loop revisions while requiring actionable evidence for every blocking rejection:
+
+- **Opt-in & binding (direct runs only):** Set `decision.structured_review: true` on the Agent Decision node (top-level `structured_review` and `kind: "command"` nodes are rejected). Planning freezes `structured_review` into the run's bound `review_plan` (`manifest.json` and worker configs) so reloads, revisions, and recovery enforce the same policy regardless of later config edits. Non-opted-in Agent and `kind: "command"` Decision nodes keep their existing verdict behavior unchanged. Factory publication explicitly rejects `structured_review` until Factory support lands.
+- **Reserved `"findings"` key:** When `decision.structured_review` is `true`, `"findings"` is reserved: `decision.field` cannot be `"findings"`, and `output_contract` cannot declare `"findings"` in `required_fields` or `properties`.
+- **Findings contract (`status: "success"`):** Opted-in reviewers must supply `outputs.findings` as an explicit JSON array (`[]` when there are no current findings; omit previously resolved blockers from earlier attempts). Each item allows only:
+  - `severity`: `"blocker"` or `"advisory"` (required)
+  - `summary`: non-empty, non-whitespace string (required)
+  - `requirement`, `evidence`, `resolution`: non-empty, non-whitespace strings — required for `"blocker"`, optional (validated non-blank if supplied) for `"advisory"`
+  - `file`: optional project-relative file path without `..`
+  - `line`: optional positive integer (allowed only when `file` is supplied)
+  - Unknown fields, blank strings, `> 32` findings, or `> 16384` UTF-8 bytes (`16 KiB`) serialized JSON are rejected loudly without truncation.
+- **Same-attempt validation & gate interaction:** On `status: "success"`, `bootstrap_complete` checks findings and Verdict consistency before saving results, reserving revisions, or evaluating Risk lanes: approving (`approve`) requires zero `"blocker"` findings (`[]` or advisory-only), and rejecting (`reject`) requires at least one `"blocker"` finding. Invalid or mismatched submissions keep the same Attempt open and retryable with no retry cap; explicit `status: "failure"` exits the loop without requiring findings. Advisory-only approvals remain subject to loop `required_checks` and Risk lane gates (`contained` permits approval; `wide` still requires passing/current loop checks; `closed` still blocks without recorded human approval).
+- **Revision assignment, recovery & history:** A valid rejection reserves one revision and one Attempt per loop-body node (if run capacity cannot cover every loop-body node, zero partial revisions start). The revision assignment separates required blockers (first) from optional advisories (second), clipping oversized previews with a `bootstrap_read_input` pointer to `<instance>.<n>.result.json`. Handoff admission and `bootstrap_recover` validate bound review completions on unclaimed offers even when digests match (refusing invalid/contradictory offers and reporting `needs_attention` without replay). `bootstrap_report` displays per-attempt findings across revisions.
+
+**Example — advisory-only approval (does not spend a revision):**
+
+```json
+{
+  "status": "success",
+  "summary": "Approved with minor naming note",
+  "detail": "Behavior and checks meet requirements; optional cleanup noted.",
+  "outputs": {
+    "verdict": "approve",
+    "findings": [
+      {
+        "severity": "advisory",
+        "summary": "Consider renaming helper fn for clarity",
+        "file": "src/auth.ts",
+        "line": 42
+      }
+    ]
+  }
+}
+```
+
+**Example — blocker-driven rejection (triggers a revision with required vs optional guidance):**
+
+```json
+{
+  "status": "success",
+  "summary": "Changes requested: missing expiry check",
+  "detail": "One blocking requirement gap found; one optional style suggestion noted.",
+  "outputs": {
+    "verdict": "changes_requested",
+    "findings": [
+      {
+        "severity": "blocker",
+        "summary": "Expired tokens are accepted when clock skew is zero",
+        "requirement": "verifyToken must reject tokens with exp <= now",
+        "evidence": "src/token.ts:18 uses `<` instead of `<=` and test case failed for exp === now",
+        "resolution": "Change comparison at src/token.ts:18 to `exp <= now` and add boundary test",
+        "file": "src/token.ts",
+        "line": 18
+      },
+      {
+        "severity": "advisory",
+        "summary": "Extract timestamp helper for readability"
+      }
+    ]
+  }
+}
+```
+
 ### Limits and `bootstrap.json`
 
 Two limits keep loops from running forever:

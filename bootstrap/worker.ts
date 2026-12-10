@@ -1,5 +1,6 @@
 /** Child-only extension: bind the exact persona, acknowledge readiness, and persist/route results. */
 import { attemptKey, attemptNumber, deadLoopMembers, finalizeMemberAfterDecision, finalizeReview, readFinalization, reserveRevision, revisionCapacity, revisionReserved, reviewLoopFor, reviewRoutes, reviewVerdict, settleReviewFailure } from "./review-loop.ts";
+import { parseStructuredFindings, validateStructuredReviewResult } from "./structured-review.ts";
 import type { AgentToolResult, ExtensionAPI, ExtensionContext, ExtensionToolContext } from "@mariozechner/pi-coding-agent";
 import { Type } from "@sinclair/typebox";
 import { randomUUID } from "node:crypto";
@@ -2297,7 +2298,9 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 						`Earlier completion messages and bootstrap_complete calls in this conversation were for ${prevAttemptId} only and do NOT complete ${config.attempt_id}.\n` +
 						peerDataBody +
 						historySection +
-						`\nAddress the review findings, run any required verification checks, and call bootstrap_complete for attempt ${config.attempt_id}.`
+						(loop.structured_review
+							? `\nAddress the required Blocker findings (any Advisory findings are optional and do not expand your assignment; resolving blockers does not waive required checks or guarantee approval), run any required verification checks, and call bootstrap_complete for attempt ${config.attempt_id}.`
+							: `\nAddress the review findings, run any required verification checks, and call bootstrap_complete for attempt ${config.attempt_id}.`)
 					: `NEW ATTEMPT ASSIGNMENT — Attempt ${config.attempt_id} (iteration ${activeAttempt} of this review loop, node ${config.node_id})\n` +
 						`${identityLine(config)}\n` +
 						handoffLine +
@@ -2584,6 +2587,23 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 					const blockers: string[] = [];
 					if (config.output_contract) {
 						blockers.push(...validateOutputContract(config.output_contract, result, config.project_cwd, config.session_dir));
+					}
+					if (decision?.reviewer === config.instance_id && decision.structured_review) {
+						try {
+							const rawVerdict = result.outputs?.[decision.field];
+							const effectiveVerdict = rawVerdict === decision.approve ? "approve" : rawVerdict === decision.reject ? "reject" : undefined;
+							if (effectiveVerdict !== undefined || !config.output_contract) {
+								validateStructuredReviewResult(decision, result, effectiveVerdict);
+							} else if (result.status === "success") {
+								// Validate findings shape/bounds without attributing a verdict mismatch when the verdict itself is invalid.
+								if (!isRecord(result.outputs) || !Object.hasOwn(result.outputs, "findings") || result.outputs.findings === undefined) {
+									throw new Error("Structured review requires outputs.findings (use [] when there are no current findings)");
+								}
+								parseStructuredFindings(result.outputs.findings);
+							}
+						} catch (error) {
+							blockers.push(errorMessage(error));
+						}
 					}
 					blockers.push(...validateArtifactHashes(result.artifacts, config.project_cwd, config.session_dir, config.node_id));
 					const requiredChecks = requiredChecksOf(config);

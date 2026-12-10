@@ -65,6 +65,9 @@ import {
 	type ReportEntry, type ReportReviewHistory, type WorkerCompletion,
 } from "./session-store.ts";
 import {
+	validateStructuredReviewResult,
+} from "./structured-review.ts";
+import {
 	LAUNCH_PANE_STATES, MissingSteeringSessionError, projectSteeringNotes, readSteeringRecords,
 	resolveNodeSteerability, scrubSteeringNoteText, STEERING_DISPLAY_MAX_CHARS,
 	summarizeSteeringProjection,
@@ -755,13 +758,27 @@ export function reviewAttempt(
 	const resultFile = resultPath(manifest.session_dir, key);
 	if (existsSync(resultFile)) {
 		let result: BootstrapResult;
-		try { ({ result } = parseCompletion(readJson<unknown>(resultFile), expected)); }
-		catch (error) { throw new Error(`${nodeLabel(entry)} attempt ${number}: ${errorMessage(error)}`); }
-		const route = entry.instance_id === loop.reviewer ? reviewVerdict(loop, result) : undefined;
+		let route: "approve" | "reject" | undefined;
+		let findings: ReturnType<typeof validateStructuredReviewResult>;
+		try {
+			({ result } = parseCompletion(readJson<unknown>(resultFile), expected));
+			route = entry.instance_id === loop.reviewer ? reviewVerdict(loop, result) : undefined;
+			findings = entry.instance_id === loop.reviewer && loop.structured_review
+				? validateStructuredReviewResult(loop, result, route)
+				: undefined;
+		} catch (error) { throw new Error(`${nodeLabel(entry)} attempt ${number}: ${errorMessage(error)}`); }
 		const verdict = route && loop[route];
 		const risk_lane = decisionAttemptRiskLane(manifest, entry, number, false);
 		const writeScope = readAttemptWriteScope(manifest, entry, number, executionFromResult(result.status).state);
-		return { number, state: executionFromResult(result.status).state, summary: result.summary, ...(verdict ? { verdict } : {}), ...(risk_lane ? { risk_lane } : {}), ...(writeScope.assessment ? { write_scope: writeScope.assessment } : {}) };
+		return {
+			number,
+			state: executionFromResult(result.status).state,
+			summary: result.summary,
+			...(verdict ? { verdict } : {}),
+			...(risk_lane ? { risk_lane } : {}),
+			...(writeScope.assessment ? { write_scope: writeScope.assessment } : {}),
+			...(findings !== undefined ? { findings } : {}),
+		};
 	}
 	const dispositionFile = dispositionPath(manifest.session_dir, key);
 	if (existsSync(dispositionFile)) {
@@ -1517,13 +1534,29 @@ export function observeRunStatus(
 					workerErrors.push(`${label}: ${state.error}`);
 				}
 			}
+			let reviewerRoute: "approve" | "reject" | undefined;
+			let reviewerVerdictError: string | undefined;
+			if (loop?.reviewer === entry.instance_id) {
+				try {
+					reviewerRoute = reviewVerdict(loop, completion.result);
+				} catch (error) {
+					reviewerVerdictError = errorMessage(error);
+				}
+			}
+			if (finalization && reviewerVerdictError) {
+				state.execution = "needs_attention";
+				state.error ??= reviewerVerdictError;
+				state.parked = false;
+				if (!reviewRoutesError) workerErrors.push(`${label}: ${state.error}`);
+			}
 			let deadFeedback = false;
 			let openRevisionTransition = false;
 			if (loop && !finalization) {
 				const attemptNum = attemptNumber(attemptId);
 				if (loop.reviewer === entry.instance_id) {
 					try {
-						const rejected = reviewVerdict(loop, completion.result) === "reject";
+						if (reviewerVerdictError) throw new Error(reviewerVerdictError);
+						const rejected = reviewerRoute === "reject";
 						if (rejected) {
 							state.execution = "waiting";
 							state.execution_reason = `The review rejected the work: ${completion.result.summary}`;
@@ -1657,7 +1690,7 @@ export function observeRunStatus(
 			const perEdge = manifest.topology === "graph" || Boolean(manifest.review_plan);
 			const agentExited = isExited || entry.status === "closed";
 			const exitedApprovalWithoutSuccessors = !autoCleanup && loop?.reviewer === entry.instance_id && finalization &&
-				outboundTargets.length === 0 && agentExited && reviewVerdict(loop, completion.result) === "approve";
+				outboundTargets.length === 0 && agentExited && reviewerRoute === "approve";
 			const oldBaseSettled = exitedApprovalWithoutSuccessors || ((closedEdge || loopDecision) && (!state.error || dispatcherDeadFeedback));
 			const loopFinalizationError = finalizationError || Boolean(loop?.members.some(member => finalizationErrors.has(member)));
 			const routeResults = routes.map(({ instance: target, attempt }) => {

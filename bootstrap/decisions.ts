@@ -15,6 +15,7 @@ export interface RequestedDecision {
 	max_revisions?: number;
 	on_exhausted?: "needs_attention" | "failed";
 	reject_exit_codes?: number[];
+	structured_review?: boolean;
 }
 
 type LimitKey = "maxRevisions" | "maxTotalAttempts";
@@ -36,6 +37,7 @@ export interface PlannedDecision {
 	max_revisions_source: LimitSource;
 	loop_body: string[];
 	reject_exit_codes?: number[];
+	structured_review?: boolean;
 }
 
 function validateLimit(value: unknown, key: LimitKey, label: string): number {
@@ -151,8 +153,28 @@ export function planDecisions(request: GenerateRequest, nodes: PlannedNode[], pr
 			}
 			rejectExitCodes = [...deduped].sort((a, b) => a - b);
 		}
+		if (decision.structured_review !== undefined) {
+			if (node.kind === "command") {
+				throw new Error(`Node ${node.node_id}: structured_review is only supported on agent decision nodes`);
+			}
+			if (typeof decision.structured_review !== "boolean") {
+				throw new Error(`${label}.structured_review must be a boolean`);
+			}
+		}
+		const structuredReview = decision.structured_review === true;
 		const field = decision.field === undefined ? DEFAULT_DECISION_FIELD : nonEmpty(decision.field, `${label}.field`);
 		if (field === "__proto__") throw new Error(`${label}.field: reserved property name`);
+		if (structuredReview) {
+			if (field === "findings") {
+				throw new Error(`Node ${node.node_id}: decision.field cannot be "findings" when structured_review is enabled`);
+			}
+			if (node.output_contract?.required_fields?.includes("findings")) {
+				throw new Error(`Node ${node.node_id}: output_contract cannot declare reserved field "findings" when structured_review is enabled`);
+			}
+			if (node.output_contract?.properties && Object.hasOwn(node.output_contract.properties, "findings")) {
+				throw new Error(`Node ${node.node_id}: output_contract.properties cannot declare reserved field "findings" when structured_review is enabled`);
+			}
+		}
 		const approve = decision.approve === undefined ? DEFAULT_DECISION_APPROVE : nonEmpty(decision.approve, `${label}.approve`);
 		const reject = decision.reject === undefined ? DEFAULT_DECISION_REJECT : nonEmpty(decision.reject, `${label}.reject`);
 		const target = nonEmpty(decision.on_reject, `${label}.on_reject`).trim().toLowerCase();
@@ -229,6 +251,7 @@ export function planDecisions(request: GenerateRequest, nodes: PlannedNode[], pr
 			field, approve, reject, on_reject: targetNode.node_id, on_exhausted, loop_body,
 			max_revisions: revisions.value, max_revisions_source: revisions.source,
 			...(rejectExitCodes !== undefined ? { reject_exit_codes: rejectExitCodes } : {}),
+			...(structuredReview ? { structured_review: true } : {}),
 		});
 	}
 	const unitOf = new Map<string, string>();

@@ -200,11 +200,23 @@ function formatReviewHistory(result: ReportEntry): string[] {
 	if (history.version !== 1) return [`Unsupported review history version ${history.version}`];
 	const counter = (number: number) => `${number}/${history.attempt_limit}`;
 	const verdicts = history.attempts.flatMap(attempt => attempt.verdict ? [`${counter(attempt.number)} ${clip(attempt.verdict)}`] : []);
-	return [
-		...history.attempts.map(attempt => `  - Attempt ${counter(attempt.number)}${attempt.unreviewed ? " (unreviewed)" : ""}: ${attempt.state} — ${clip(attempt.summary)}${attempt.risk_lane ? ` [lane: ${formatRiskLaneSummary(attempt.risk_lane)}]` : ""}${attempt.write_scope ? ` [write_scope: ${formatWriteScopeSummary(attempt.write_scope)}]` : ""}`),
-		...(verdicts.length ? [`  Verdict history: ${verdicts.join(" → ")}`] : []),
-		...(history.ended ? [`  Loop ended: ${clip(history.ended)}`] : []),
-	];
+	const lines: string[] = [];
+	for (const attempt of history.attempts) {
+		let findingsBadge = "";
+		if (attempt.findings !== undefined) {
+			const blockers = attempt.findings.filter(f => f.severity === "blocker").length;
+			const advisories = attempt.findings.filter(f => f.severity === "advisory").length;
+			findingsBadge = ` [findings: ${blockers} blocker${blockers === 1 ? "" : "s"}, ${advisories} ${advisories === 1 ? "advisory" : "advisories"}]`;
+		}
+		lines.push(`  - Attempt ${counter(attempt.number)}${attempt.unreviewed ? " (unreviewed)" : ""}: ${attempt.state} — ${clip(attempt.summary)}${findingsBadge}${attempt.risk_lane ? ` [lane: ${formatRiskLaneSummary(attempt.risk_lane)}]` : ""}${attempt.write_scope ? ` [write_scope: ${formatWriteScopeSummary(attempt.write_scope)}]` : ""}`);
+		for (const finding of attempt.findings ?? []) {
+			const loc = finding.file ? ` (${finding.file}${finding.line !== undefined ? `:${finding.line}` : ""})` : "";
+			lines.push(`      - [${finding.severity}] ${clip(finding.summary, 160)}${loc}`);
+		}
+	}
+	if (verdicts.length) lines.push(`  Verdict history: ${verdicts.join(" → ")}`);
+	if (history.ended) lines.push(`  Loop ended: ${clip(history.ended)}`);
+	return lines;
 }
 
 export function formatSteeringProjection(steering?: SteeringProjection): string {
@@ -438,7 +450,7 @@ export function formatPlan(plan: PlanPreview, width = 100): string {
 			`${agent.write_paths?.length ? `\n  write_paths: ${clip(agent.write_paths.join(", "), 160)}` : ""}` +
 			`${agent.ownership_wait_for.length ? `\n  ownership_wait_for: ${agent.ownership_wait_for.join(", ")}` : ""}` +
 			`${agent.output_contract ? `\n  output_contract: ${clip(JSON.stringify(agent.output_contract), 160)}` : ""}` +
-			`${agent.decision ? `\n  decision: ${agent.decision.field} approves on ${JSON.stringify(agent.decision.approve)}, rejects on ${JSON.stringify(agent.decision.reject)}${agent.decision.reject_exit_codes ? ` (reject_exit_codes: ${agent.decision.reject_exit_codes.join(", ")})` : ""}\n  on_reject: ${agent.decision.on_reject}; loop body: ${agent.decision.loop_body.join(", ")}\n  max_revisions: ${agent.decision.max_revisions} (${agent.decision.max_revisions_source}); on_exhausted: ${agent.decision.on_exhausted}` : ""}` +
+			`${agent.decision ? `\n  decision: ${agent.decision.field} approves on ${JSON.stringify(agent.decision.approve)}, rejects on ${JSON.stringify(agent.decision.reject)}${agent.decision.reject_exit_codes ? ` (reject_exit_codes: ${agent.decision.reject_exit_codes.join(", ")})` : ""}${agent.decision.structured_review ? "; structured_review: true" : ""}\n  on_reject: ${agent.decision.on_reject}; loop body: ${agent.decision.loop_body.join(", ")}\n  max_revisions: ${agent.decision.max_revisions} (${agent.decision.max_revisions_source}); on_exhausted: ${agent.decision.on_exhausted}` : ""}` +
 			`${agent.required_checks?.length ? `\n  required_checks: ${agent.required_checks.join(", ")}` : ""}` +
 			`${agent.dependency_policy ? `\n  dependency: ${agent.dependency_policy}` : ""}` +
 			`${agent.join_policy ? `\n  join_policy: ${agent.join_policy}` : ""}` +
