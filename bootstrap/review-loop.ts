@@ -32,13 +32,42 @@ export interface EscalationRecord {
 
 export const escalationPath = (dir: string, reviewer: string) => join(dir, `${reviewer}.escalation.json`);
 
+/**
+ * Admission evidence for the bound fallback that disagrees with the committed escalation: an acceptance or offer for a different handoff, or one that
+ * cannot be read. Such evidence never proves admission and never permits replay or release; it can only leave the escalation uncertain.
+ */
+export function contradictoryAdmissionReason(
+	dir: string,
+	esc: Pick<EscalationRecord, "fallback_instance_id" | "fallback_attempt" | "reviewer" | "handoff_id">,
+): string | undefined {
+	const edge = `${esc.fallback_instance_id}.${esc.fallback_attempt}.from-${esc.reviewer}`;
+	for (const [kind, file] of [["acceptance", `${edge}.handoff.json`], ["offer", `${edge}.handoff-offer.json`]] as const) {
+		const path = join(dir, file);
+		if (!existsSync(path)) continue;
+		try {
+			const raw: unknown = readJson<unknown>(path);
+			const id = isRecord(raw) ? raw.handoff_id : undefined;
+			if (id !== esc.handoff_id) {
+				return `Fallback ${kind} evidence is for handoff ${typeof id === "string" ? id : "(none)"} but the escalation committed ${esc.handoff_id}; admission is contradictory, nothing is replayed and ownership stays held`;
+			}
+		} catch (error) {
+			return `Fallback ${kind} record is unreadable (${errorMessage(error)}); admission is uncertain, nothing is replayed and ownership stays held`;
+		}
+	}
+	return undefined;
+}
+
 /** Detect an escalation left mid-transition by a dead dispatcher without starting a second writer. */
 export function interruptedEscalationReason(
 	dir: string,
-	esc: Pick<EscalationRecord, "fallback_instance_id" | "phase">,
+	esc: Pick<EscalationRecord, "fallback_instance_id" | "fallback_attempt" | "reviewer" | "handoff_id" | "phase">,
 	runLockHeld: boolean,
 	claimExists: boolean,
 ): string | undefined {
+	if (esc.phase !== "completed" && esc.phase !== "failed") {
+		const contradiction = contradictoryAdmissionReason(dir, esc);
+		if (contradiction) return contradiction;
+	}
 	if (runLockHeld) return undefined;
 	if (esc.phase === "fencing_original") {
 		return "Dispatcher was interrupted while fencing original builder; escalation left uncertain without starting a second writer";

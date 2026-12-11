@@ -31,7 +31,7 @@ import { chainEdges, inspectRun, retryDelivery, type RecoveryDeps, type Recovery
 import {
 	attemptAuthorized, attemptClaimedOrStarted, attemptKey, attemptNumber, blockedReviewForwardEdge,
 	escalationPath, finalizeMemberAfterDecision, finalizeReview, finishReviewFinalizations,
-	interruptedEscalationReason, readEscalation, readFinalization, readLoopTransition, revisionReserved,
+	contradictoryAdmissionReason, interruptedEscalationReason, readEscalation, readFinalization, readLoopTransition, revisionReserved,
 	reviewLoopFor, reviewVerdict, settleReviewFailure, syntheticFallbackLaunch, updateEscalation,
 	type EscalationRecord, type ReviewLoop,
 } from "./review-loop.ts";
@@ -617,6 +617,14 @@ async function advanceEscalations(
 		if (!esc) continue;
 		const fbAttemptId = `${esc.fallback_instance_id}.${esc.fallback_attempt}`;
 		const claimFile = handoffClaimPath(dir, fbAttemptId, loop.reviewer);
+		const contradiction = contradictoryAdmissionReason(dir, esc);
+		if (contradiction) {
+			// Contradictory evidence is never promoted to admission, redelivery or a launch: it only leaves the escalation uncertain.
+			if (esc.phase !== "uncertain" && esc.phase !== "failed" && esc.phase !== "completed") {
+				updateEscalation(dir, manifest.task_id, loop, () => ({ phase: "uncertain", error: contradiction }));
+			}
+			continue;
+		}
 		if (esc.phase === "fencing_original") {
 			updateEscalation(dir, manifest.task_id, loop, () => ({
 				phase: "uncertain",
