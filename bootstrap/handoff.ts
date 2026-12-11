@@ -14,7 +14,7 @@
  *
  * Whether the destination then runs or completes is the destination's execution record (result / disposition), never inferred from these.
  */
-import { attemptAuthorized, attemptKey, attemptNumber, claimRevisionTransition, fallbackAttemptNumber, isFallbackInstance, readEscalation, readFinalization, revisionReserved, reviewLoopFor, type ReviewPlan } from "./review-loop.ts";
+import { attemptAuthorized, attemptKey, attemptNumber, claimRevisionTransition, escalationSettled, fallbackAttemptNumber, interruptedEscalationReason, isFallbackInstance, readEscalation, type EscalationRecord, readFinalization, revisionReserved, reviewLoopFor, type ReviewPlan } from "./review-loop.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readdirSync } from "node:fs";
 import { createConnection } from "node:net";
@@ -201,6 +201,44 @@ export function parseHandoffClaim(raw: unknown, expected?: HandoffIdentityExpect
 	assertHandoffIdentity("handoff acceptance", parsed, expected);
 	return parsed;
 }
+/**
+ * Admission evidence for the bound fallback that disagrees with the committed escalation: an offer or acceptance that the protocol's own parsers reject,
+ * names another handoff or identity, a legacy receipt, or an acceptance whose input digest differs from the offer's. Such evidence never proves admission
+ * and never permits replay or release; it can only leave the escalation uncertain. Settled escalations (completed or failed) are not re-judged.
+ */
+export function contradictoryAdmissionReason(dir: string, plan: ReviewPlan | undefined, esc: EscalationRecord): string | undefined {
+	if (escalationSettled(esc.phase)) return undefined;
+	const attempt = attemptKey(plan, esc.fallback_instance_id, esc.fallback_attempt);
+	const expected: HandoffIdentityExpectation = {
+		run_id: esc.run_id,
+		source_instance_id: esc.reviewer,
+		destination: { instance_id: esc.fallback_instance_id, attempt_id: attempt },
+	};
+	const read = <T>(path: string, parse: (raw: unknown) => T): { value?: T; reason?: string } => {
+		if (!existsSync(path)) return {};
+		try { return { value: parse(readJson<unknown>(path)) }; } catch (error) { return { reason: errorMessage(error) }; }
+	};
+	const offer = read(handoffOfferPath(dir, attempt, esc.reviewer), raw => parseHandoffOffer(raw, expected));
+	const claim = read(handoffClaimPath(dir, attempt, esc.reviewer), raw => parseHandoffClaim(raw, expected));
+	const tail = "admission is contradictory or uncertain, nothing is replayed and ownership stays held";
+	if (offer.reason) return `Fallback offer record is invalid (${offer.reason}); ${tail}`;
+	if (claim.reason) return `Fallback acceptance record is invalid (${claim.reason}); ${tail}`;
+	if (offer.value && offer.value.handoff_id !== esc.handoff_id) return `Fallback offer is for handoff ${offer.value.handoff_id} but the escalation committed ${esc.handoff_id}; ${tail}`;
+	if (claim.value) {
+		if (isLegacyClaim(claim.value)) return `Fallback acceptance is a legacy receipt that cannot name handoff ${esc.handoff_id}; ${tail}`;
+		if (claim.value.handoff_id !== esc.handoff_id) return `Fallback acceptance is for handoff ${claim.value.handoff_id} but the escalation committed ${esc.handoff_id}; ${tail}`;
+		if (offer.value && claim.value.input_digest !== offer.value.input_digest) return `Fallback acceptance input digest differs from the offered input; ${tail}`;
+	}
+	return undefined;
+}
+
+/** Why an unsettled escalation must be treated as uncertain: contradictory admission evidence, or an interrupted transition (see interruptedEscalationReason). */
+export function uncertainEscalationReason(dir: string, plan: ReviewPlan | undefined, esc: EscalationRecord, runLockHeld: boolean): string | undefined {
+	const attempt = attemptKey(plan, esc.fallback_instance_id, esc.fallback_attempt);
+	return contradictoryAdmissionReason(dir, plan, esc)
+		?? interruptedEscalationReason(dir, esc, runLockHeld, existsSync(handoffClaimPath(dir, attempt, esc.reviewer)));
+}
+
 export const isLegacyClaim = (claim: HandoffClaim | LegacyHandoffClaim): claim is LegacyHandoffClaim => !("version" in claim);
 
 export function isJoinClaim(raw: unknown): raw is JoinHandoffClaim {

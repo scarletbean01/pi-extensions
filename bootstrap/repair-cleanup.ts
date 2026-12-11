@@ -31,7 +31,7 @@ import { chainEdges, inspectRun, retryDelivery, type RecoveryDeps, type Recovery
 import {
 	attemptAuthorized, attemptClaimedOrStarted, attemptKey, attemptNumber, blockedReviewForwardEdge,
 	escalationPath, finalizeMemberAfterDecision, finalizeReview, finishReviewFinalizations,
-	contradictoryAdmissionReason, interruptedEscalationReason, readEscalation, readFinalization, readLoopTransition, revisionReserved,
+	interruptedEscalationReason, readEscalation, readFinalization, readLoopTransition, revisionReserved,
 	reviewLoopFor, reviewVerdict, settleReviewFailure, syntheticFallbackLaunch, updateEscalation,
 	type EscalationRecord, type ReviewLoop,
 } from "./review-loop.ts";
@@ -49,7 +49,7 @@ import {
 	resolveNodeSteerability, steeringClaimPath,
 	type ProjectedSteeringNote, type SteerableNodeMode, type SteeringProjection,
 } from "./steering.ts";
-import { currentAttempt, handoffClaimPath, handoffOfferPath, markHandoffQueued, parseHandoffOffer, sendViaUnixComs } from "./handoff.ts";
+import { contradictoryAdmissionReason, currentAttempt, handoffClaimPath, handoffOfferPath, markHandoffQueued, parseHandoffOffer, sendViaUnixComs } from "./handoff.ts";
 import { verifyManagedBoundReviewPlan } from "./factory-requests.ts";
 import { effectiveDependencyPolicy, decideAdmission, executionFromResult } from "./outcomes.ts";
 
@@ -617,10 +617,10 @@ async function advanceEscalations(
 		if (!esc) continue;
 		const fbAttemptId = `${esc.fallback_instance_id}.${esc.fallback_attempt}`;
 		const claimFile = handoffClaimPath(dir, fbAttemptId, loop.reviewer);
-		const contradiction = contradictoryAdmissionReason(dir, esc);
+		const contradiction = contradictoryAdmissionReason(dir, manifest.review_plan, esc);
 		if (contradiction) {
 			// Contradictory evidence is never promoted to admission, redelivery or a launch: it only leaves the escalation uncertain.
-			if (esc.phase !== "uncertain" && esc.phase !== "failed" && esc.phase !== "completed") {
+			if (esc.phase !== "uncertain") {
 				updateEscalation(dir, manifest.task_id, loop, () => ({ phase: "uncertain", error: contradiction }));
 			}
 			continue;

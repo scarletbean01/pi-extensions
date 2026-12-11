@@ -5,9 +5,9 @@
  * Shared-cwd ownership is an advisory scheduling contract unless backed by external
  * enforcement or separate workspaces; path declarations are never a filesystem sandbox.
  */
-import { handoffClaimPath, latestReviewAttempt } from "./handoff.ts";
+import { handoffClaimPath, latestReviewAttempt, uncertainEscalationReason } from "./handoff.ts";
 import type { LaneConfig } from "./lanes.ts";
-import { attemptClaimedOrStarted, attemptKey, attemptNumber, interruptedEscalationReason, isFallbackInstance, readEscalation, readFinalization, readLoopTransition, reviewLoopFor, type ReviewPlan } from "./review-loop.ts";
+import { attemptClaimedOrStarted, attemptKey, attemptNumber, isFallbackInstance, readEscalation, readFinalization, readLoopTransition, reviewLoopFor, type ReviewPlan } from "./review-loop.ts";
 import { existsSync, readdirSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import {
@@ -518,12 +518,7 @@ export function evaluateOwnershipDependencies(params: {
 							fbExitedWithoutOutcome = true;
 						}
 					}
-					const interruptedReason = interruptedEscalationReason(
-						sessionDir,
-						escalation,
-						runLockHeld,
-						existsSync(handoffClaimPath(sessionDir, fbAttKey, loop.reviewer)),
-					);
+					const interruptedReason = uncertainEscalationReason(sessionDir, reviewPlan, escalation, runLockHeld);
 					if (!finalization) {
 						if (escalation.phase === "failed" || escalation.phase === "uncertain" || interruptedReason || existsSync(fbErrorFile) || fbExitedWithoutOutcome) {
 							waiting_on.push({

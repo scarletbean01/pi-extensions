@@ -32,7 +32,7 @@ import {
 } from "./factory-requests.ts";
 import { observeSettlement, type SettlementObservations } from "./factory-settlement.ts";
 import {
-	currentAttempt, describeHandoff, handoffClaimPath, handoffId, handoffOfferPath,
+	currentAttempt, describeHandoff, uncertainEscalationReason, handoffClaimPath, handoffId, handoffOfferPath,
 	inputDigest, isLegacyClaim, parseHandoffClaim, reviewDeliveryClaimed, type HandoffView,
 } from "./handoff.ts";
 import { assessRiskLane, laneAfterPath, type RiskLaneAssessment } from "./lanes.ts";
@@ -49,7 +49,7 @@ import {
 import { instanceForNode } from "./planning.ts";
 import {
 	attemptAuthorized, attemptClaimedOrStarted, attemptKey, attemptNumber, blockedReviewForwardEdge,
-	fallbackAttemptNumber, finalizedReviewRejection, finalizePath, interruptedEscalationReason,
+	fallbackAttemptNumber, finalizedReviewRejection, finalizePath,
 	readEscalation, readFinalization, readLoopTransition, revisionCapacity, revisionExhaustionReason,
 	revisionReserved, reviewLoopFor, reviewRoutes, reviewVerdict, type EscalationRecord, type ReviewLoop,
 } from "./review-loop.ts";
@@ -2055,11 +2055,11 @@ export function observeRunStatus(
 					const fbResFile = resultPath(manifest.session_dir, fbAttKey);
 					const fbDispFile = dispositionPath(manifest.session_dir, fbAttKey);
 					const fbErrFile = join(manifest.session_dir, `${fbAttKey}.error.json`);
-					const interruptedReason = interruptedEscalationReason(
+					const interruptedReason = uncertainEscalationReason(
 						manifest.session_dir,
+						manifest.review_plan,
 						esc,
 						lockHeld(join(deps.store.indexRoot, manifest.task_id)),
-						existsSync(handoffClaimPath(manifest.session_dir, fbAttKey, loop.reviewer)),
 					);
 					if (existsSync(fbResFile)) {
 						try {
@@ -2171,11 +2171,11 @@ export function observeRunStatus(
 						existsSync(join(manifest.session_dir, `${revAttKey}.progress.json`)) ||
 						existsSync(resultPath(manifest.session_dir, revAttKey));
 					const interruptedReason = !revDecision
-						? interruptedEscalationReason(
+						? uncertainEscalationReason(
 							manifest.session_dir,
+							manifest.review_plan,
 							esc,
 							lockHeld(join(deps.store.indexRoot, manifest.task_id)),
-							existsSync(handoffClaimPath(manifest.session_dir, fbAttKey, loop.reviewer)),
 						)
 						: undefined;
 					runEscalation ??= {

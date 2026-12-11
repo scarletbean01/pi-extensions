@@ -28,6 +28,8 @@ export const ESCALATION_ACTIVE_PHASES = [
 	"uncertain",
 ] as const;
 export type EscalationPhase = typeof ESCALATION_ACTIVE_PHASES[number];
+/** Whether the escalation has reached a terminal outcome (it completed or failed to start). `uncertain` is not settled: it fails closed and holds ownership. */
+export const escalationSettled = (phase: EscalationPhase): boolean => phase === "completed" || phase === "failed";
 
 export const attemptNumber = (id?: string): number => Number(id?.split(".").at(-1) ?? 1);
 export const attemptKey = (plan: ReviewPlan | undefined, instance: string, attempt = 1): string =>

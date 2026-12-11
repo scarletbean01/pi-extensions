@@ -2,9 +2,9 @@ import assert from "node:assert/strict";
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import test from "node:test";
 import { join } from "node:path";
-import { handoffClaimPath, handoffOfferPath } from "./handoff.ts";
+import { contradictoryAdmissionReason, handoffClaimPath, handoffOfferPath } from "./handoff.ts";
 import { formatReportDigest, formatRunOutcome } from "./reporting.ts";
-import { contradictoryAdmissionReason, readEscalation, reviewBudgetSummary, updateEscalation } from "./review-loop.ts";
+import { readEscalation, reviewBudgetSummary, updateEscalation } from "./review-loop.ts";
 import { atomicJson, readJson } from "./session-store.ts";
 import { model, notification, serviceFixture, workerFromConfig } from "./test-support/chain-fixture.ts";
 
@@ -274,15 +274,64 @@ test("cancellation during recovery fences unadmitted fallback and the overlappin
 test("an offer for another handoff or an unreadable acceptance is contradictory; a matching claim and offer are not", async t => {
 	const x = await interruptedRun(t);
 	const esc = readEscalation(x.run.session_dir, x.run.task_id, x.loop)!;
-	assert.equal(contradictoryAdmissionReason(x.run.session_dir, esc), undefined);
+	assert.equal(contradictoryAdmissionReason(x.run.session_dir, x.run.review_plan, esc), undefined);
 	const offer = readJson<Record<string, unknown>>(x.offerPath);
 	atomicJson(x.offerPath, { ...offer, handoff_id: "replaced-offer" });
-	assert.match(contradictoryAdmissionReason(x.run.session_dir, esc) ?? "", /offer evidence is for handoff replaced-offer/);
+	assert.match(contradictoryAdmissionReason(x.run.session_dir, x.run.review_plan, esc) ?? "", /offer is for handoff replaced-offer/);
 	atomicJson(x.offerPath, offer);
 	writeFileSync(x.claimPath, "{not json");
-	assert.match(contradictoryAdmissionReason(x.run.session_dir, esc) ?? "", /acceptance record is unreadable/);
+	assert.match(contradictoryAdmissionReason(x.run.session_dir, x.run.review_plan, esc) ?? "", /acceptance record is invalid/);
 	const status = await x.f.service.statusWithCleanup(x.run.task_id);
 	assert.equal(status.escalation?.phase, "uncertain");
 	assert.equal(status.outcome.state, "needs_attention");
 	assert.equal(x.docsOwnership(), "held_uncertain");
+});
+
+test("same-ID but malformed, foreign-identity, legacy or wrong-digest evidence never counts as valid admission", async t => {
+	const x = await interruptedRun(t);
+	const esc = readEscalation(x.run.session_dir, x.run.task_id, x.loop)!;
+	const offer = readJson<Record<string, unknown>>(x.offerPath);
+	const reason = () => contradictoryAdmissionReason(x.run.session_dir, x.run.review_plan, esc);
+	assert.equal(reason(), undefined);
+	// Same handoff_id, but the record is malformed by the protocol's own parser.
+	atomicJson(x.offerPath, { ...offer, input_digest: "not-a-digest" });
+	assert.match(reason() ?? "", /offer record is invalid/);
+	atomicJson(x.offerPath, { ...offer, destination: { ...(offer.destination as object), instance_id: "someone-else" } });
+	assert.match(reason() ?? "", /offer record is invalid/);
+	atomicJson(x.offerPath, offer);
+	const claimBase = {
+		version: 1, handoff_id: offer.handoff_id, run_id: offer.run_id, state: "accepted", offer: "matched",
+		source: { ...(offer.source as Record<string, unknown>), session_id: "s" }, destination: offer.destination,
+		input_digest: offer.input_digest, accepted_at: new Date().toISOString(),
+	};
+	atomicJson(x.claimPath, claimBase);
+	assert.equal(reason(), undefined, "a well-formed matching acceptance is not a contradiction");
+	atomicJson(x.claimPath, { ...claimBase, input_digest: "f".repeat(64) });
+	assert.match(reason() ?? "", /input digest differs/);
+	atomicJson(x.claimPath, { ...claimBase, state: "pending" });
+	assert.match(reason() ?? "", /acceptance record is invalid/);
+	atomicJson(x.claimPath, { task_id: x.run.task_id, token: x.run.token, predecessor: x.reviewId, sender_session: "s" });
+	assert.match(reason() ?? "", /legacy receipt/);
+
+	// End to end: the wrong-digest acceptance fails closed, with no launch and ownership held.
+	const launches = x.f.configs.length;
+	atomicJson(x.claimPath, { ...claimBase, input_digest: "f".repeat(64) });
+	const status = await x.f.service.statusWithCleanup(x.run.task_id);
+	assert.equal(status.escalation?.phase, "uncertain");
+	assert.equal(status.outcome.state, "needs_attention");
+	assert.equal(x.docsOwnership(), "held_uncertain");
+	assert.equal(x.f.configs.length, launches);
+});
+
+test("cancellation versus contradictory evidence: the cancel fence stands, no fallback is launched or admitted and no writer is admitted", async t => {
+	const x = await interruptedRun(t, { launchFallback: false });
+	const baseline = x.f.configs.length;
+	atomicJson(x.claimPath, { handoff_id: "someone-elses-handoff" });
+	await x.f.service.cancel(x.run.task_id, { reason: "Operator stop with contradictory evidence" });
+	await x.f.service.statusWithCleanup(x.run.task_id).catch(() => undefined);
+	assert.equal(x.f.configs.length, baseline, "a cancelled run never launches the fallback");
+	assert.notEqual(readEscalation(x.run.session_dir, x.run.task_id, x.loop)?.phase, "admitted");
+	assert.equal(existsSync(join(x.run.session_dir, "a1-build-fallback.ready.json")), false);
+	await x.docs.beforeStart();
+	assert.equal(x.docs.aborts > 0, true, "the cancelled run admits no overlapping writer");
 });
