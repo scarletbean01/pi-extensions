@@ -69,7 +69,13 @@ The first escalation policy triggers only when a valid rejection reaches the ord
 
 See [ADR 0014](../../docs/adr/0014-continue-review-loops-with-a-planned-fallback.md) for the same-Run decision.
 
-### 4. Role split enforcement for local models (lower priority)
+### 4. Narrow the focus of later reviews
+
+Later attempts focus on prior blockers and changed code. A newly discovered issue can still block approval if the reviewer names the violated requirement, cites concrete evidence, and explains why fixing it cannot wait. Defer newly discovered polish. Do not restrict blockers strictly to changed lines: a later review can uncover a serious problem missed on the first pass.
+
+Keep this separate from protected regression tests and requirement IDs. No fixed review-round count or findings-schema change is decided here.
+
+### 5. Role split enforcement for local models (lower priority)
 
 - Keep bounded local-model work (localized code generation, extraction) as a planner convention. Do not infer role violations from task wording or graph shape. Revisit explicit role declarations only after a concrete, reliably detectable misassignment.
 - Keep routing and status decisions deterministic. Consider model-assisted extraction separately, only after identifying a specific unstructured input that current code handles poorly. Benchmark that task against the current approach before designing an integration; model output is not routing authority.
