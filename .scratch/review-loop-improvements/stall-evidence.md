@@ -1,6 +1,6 @@
 # Stall-diagnostic evidence record (ticket 07)
 
-Status: **evidence record and PROPOSED rule. Operator agreement has not been given. The gate is open and [ticket 08](issues/08-report-suspected-stalls-without-changing-execution.md) stays blocked.**
+Status: **evidence record and AGREED rule. Gate CLOSED on 2026-12-12 by operator agreement (constructed histories and pass/fail-only progress accepted for v1); [ticket 08](issues/08-report-suspected-stalls-without-changing-execution.md) is unblocked.**
 
 This record belongs to [ticket 07](issues/07-establish-evidence-for-a-stall-diagnostic.md) and follows the [follow-on spec](spec-follow-ons.md). It adds fixtures, a test and this document only. It changes no execution behavior (Verdicts, routing, ownership, timing, attempt budget, Factory, escalation). It introduces no detector, threshold, automatic stop, stable finding ID or diff fingerprint in runtime code.
 
@@ -73,9 +73,9 @@ Gaps that matter:
 - **Blocker identity across reviews is not persisted.** The rule below uses a shared `file`, which is optional on findings.
 - **Snapshot comparability across attempts is unverified** (scope and completeness can differ between checks).
 
-## 4. PROPOSED rule (not agreed; for ticket 08 once the operator agrees)
+## 4. AGREED rule (operator agreement, 2026-12-12)
 
-> Agreement is left to the operator. This section records a proposal only. Do not treat it as agreed or implement it until the operator agrees it.
+> The operator agreed this rule on 2026-12-12 as ticket 08's v1 diagnostic, with accepted caveats: the histories are constructed (§5), step 3's progress is pass/fail-only until a structured check-count slice lands, and step 4's per-attempt state source is a decision ticket 08 must name (§5 closing condition (c)).
 
 The rule is **report-only** and produces a suspicion with reasons, never a Verdict, route, stop or charge. It compares each pair of consecutive structured rejections (review *k−1* and review *k*) and yields exactly one of `suspected_stall`, `progress`, `undetermined`. Only `suspected_stall` is shown to the operator as a suspicion.
 
@@ -112,6 +112,8 @@ Reasons the evidence is not sufficient to close the gate:
    - The reverse case: an identical tree with a check moving `fail` → `pass` (for example, a flaky check) is classified `progress` by step 3. Is that right?
 
 What would close the gate: (a) the operator agrees the rule in §4 or an amended one; (b) at least one real recorded loop of each kind (stall, progress under a recurring Blocker), or an explicit operator decision that constructed histories suffice; (c) a decision on where a structured check count and the per-attempt repository state come from, or acceptance that step 3 is pass/fail only and step 4 uses a named, persisted state source.
+
+**Decision (2026-12-12):** the operator closed the gate via (a), accepted (b) with constructed histories, and accepted (c) with pass/fail-only progress and the per-attempt state source delegated to ticket 08 as a decision it must name. Reasons 1–4 above remain the record of why this closure carries caveats rather than being clean. A structured failure count and real stall/progress histories stay scheduled follow-up slices for full count-based recognition.
 
 ## 6. Not decided here
 

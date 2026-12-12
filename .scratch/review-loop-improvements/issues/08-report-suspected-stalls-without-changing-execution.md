@@ -4,6 +4,8 @@
 
 **Blocked by:** [07 — Establish evidence for a stall diagnostic](07-establish-evidence-for-a-stall-diagnostic.md). Start only once that ticket records sufficient replayable evidence and an agreed rule.
 
+**Gate:** CLOSED 2026-12-12 — the operator agreed the rule in [stall-evidence.md](../stall-evidence.md) §4; constructed histories and pass/fail-only progress are accepted for v1, and the per-attempt repository-state source is a decision this ticket must name.
+
 **Status:** ready-for-agent
 
 - [ ] Use the evidence-backed rule agreed in ticket 07. A reported stall is a suspicion with reasons the operator can inspect, not a new Verdict or Run outcome. Insufficient evidence is not proof of a stall.
