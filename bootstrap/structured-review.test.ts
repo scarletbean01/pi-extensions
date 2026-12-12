@@ -1327,7 +1327,7 @@ test("dry-run validates decision.fallback eligibility, cap/ceiling rules, finger
 				{ node_id: "rev2", persona: "reporter", sub_task: "Rev 2", decision: { on_reject: "build2", structured_review: true, fallback: { persona: "stronger" } } },
 			],
 		}, model),
-		/at most one review loop/i,
+		/at most one escalating loop/i,
 	);
 	// Legacy multiple-loop plans without opt-in are unchanged: no fallback, default cap sums every loop's revisions.
 	const legacyTwo = f.service.plan({

@@ -311,7 +311,7 @@ export function planDecisions(request: GenerateRequest, nodes: PlannedNode[], pr
 	}
 	const fallbackDecisions = [...decisions.values()].filter(decision => decision.fallback !== undefined);
 	if (fallbackDecisions.length > 1) {
-		throw new Error("decision.fallback is supported on at most one review loop per run (multiple escalating loops are not supported)");
+		throw new Error("at most one escalating loop (decision.fallback) is supported per run; other review loops stay ordinary");
 	}
 	const unitOf = new Map<string, string>();
 	const unitLabel = new Map<string, string>();

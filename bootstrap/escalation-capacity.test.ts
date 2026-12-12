@@ -102,6 +102,7 @@ test("a competing ordinary loop cannot consume the protected pair; budget exhaus
 	assert.equal(status.escalation?.started_attempts, 0);
 	assert.equal(status.escalation?.committed_attempts, 0);
 	assert.equal(status.agents.find(a => a.node_id === "esc-review")?.finalized, true);
+	assert.match(JSON.stringify(status.agents.filter(a => a.node_id.startsWith("esc-"))), /Run attempt budget exhausted/);
 });
 
 test("a valid rejection at loop_limit gets the full fallback pass while a competing loop holds only unreserved capacity", async t => {
