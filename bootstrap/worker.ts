@@ -22,7 +22,7 @@ import { decideAdmission, effectiveDependencyPolicy, executionFromResult, type A
 import { awaitDirection, createRequest, directionProcess, findOpenRequest, inTransaction, openRequestDatabase, readDecisionDirection, recordDirectionDelivery, setReceiverWaiting, terminateNodeRequests, verifyManagedBoundReviewPlan, type DirectionReceiver } from "./factory-requests.ts";
 import { captureLaneSnapshot, evaluateDecisionApprovalRiskLane, laneBeforePath, prepareLaneSnapshot, writePreparedLaneSnapshot } from "./lanes.ts";
 import type { SnapshotFileCacheEntry, SnapshotOptions } from "./snapshot.ts";
-import { captureWriteScopeBefore, persistPreparedWriteScope, prepareWriteScopeCompletion, recordWriteScopeOnAttemptEnd, settleWriteScopeOnAbnormalEnd, writeScopeModeOf, type PreparedWriteScopeCompletion } from "./write-scope.ts";
+import { blockingWriteScopeFailure, captureWriteScopeBefore, persistPreparedWriteScope, prepareWriteScopeCompletion, recordWriteScopeOnAttemptEnd, settleWriteScopeOnAbnormalEnd, writeScopeModeOf, type PreparedWriteScopeCompletion } from "./write-scope.ts";
 import { requiredChecksOf, upstreamRequiredChecks, verifyEvidence } from "./evidence.ts";
 import { inspectFactoryReleaseState, isFactoryTaskId, resolveCheckoutIdentity } from "./factory-evidence.ts";
 import {
@@ -2685,6 +2685,35 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 					}
 				}
 				const attempt = attemptNumber(config.attempt_id);
+				let preparedWriteScope: PreparedWriteScopeCompletion | undefined;
+				if (!existing) {
+					try {
+						preparedWriteScope = prepareWriteScopeCompletion({
+							sessionDir: config.session_dir,
+							projectCwd: config.project_cwd,
+							key: activeKey(config),
+							instanceId: config.instance_id,
+							attemptId: config.attempt_id ?? config.instance_id,
+							mode: writeScopeModeOf(config),
+							allowedPaths: config.write_scope_paths ?? config.write_paths ?? [],
+							snapshotOptions: { ...options.snapshotOptions, fileHashCache: writeScopeHashCache },
+						});
+					} catch { /* blocking mode treats missing evidence as unverified */ }
+				}
+				let writeScopeFailureReason = !existing && writeScopeModeOf(config) === "blocking"
+					? blockingWriteScopeFailure(preparedWriteScope?.record.assessment)
+					: undefined;
+				const applyWriteScopeFailure = () => {
+					if (!writeScopeFailureReason) return;
+					result.status = "failure";
+					if (result.summary !== writeScopeFailureReason) {
+						result.summary = writeScopeFailureReason;
+						result.detail = `${writeScopeFailureReason}\n${result.detail}`;
+					}
+					const loop = ownLoop(config);
+					if (loop && result.outputs) delete result.outputs[loop.field];
+				};
+				applyWriteScopeFailure();
 				const initialVerdict = decision?.reviewer === config.instance_id ? reviewVerdict(decision, result) : undefined;
 				if (!existing && config.lanes && decision?.reviewer === config.instance_id && result.status !== "failure" && initialVerdict === "approve") {
 					const gate = evaluateDecisionApprovalRiskLane({
@@ -2753,21 +2782,6 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 						return { isError: true, content: [{ type: "text", text: msg }], details: { status: "error" } };
 					}
 				}
-				let preparedWriteScope: PreparedWriteScopeCompletion | undefined;
-				if (!existing) {
-					try {
-						preparedWriteScope = prepareWriteScopeCompletion({
-							sessionDir: config.session_dir,
-							projectCwd: config.project_cwd,
-							key: activeKey(config),
-							instanceId: config.instance_id,
-							attemptId: config.attempt_id ?? config.instance_id,
-							mode: writeScopeModeOf(config),
-							allowedPaths: config.write_scope_paths ?? config.write_paths ?? [],
-							snapshotOptions: { ...options.snapshotOptions, fileHashCache: writeScopeHashCache },
-						});
-					} catch { /* warning-only observation best-effort */ }
-				}
 				if (!existing) {
 					let claim: ReturnType<typeof claimOutcome>;
 					try {
@@ -2809,8 +2823,13 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 					}
 					if (preparedWriteScope) {
 						try {
-							persistPreparedWriteScope(preparedWriteScope);
-						} catch { /* warning-only observation best-effort */ }
+							persistPreparedWriteScope(preparedWriteScope, config.node_id);
+						} catch (error) {
+							if (writeScopeModeOf(config) === "blocking") {
+								writeScopeFailureReason = `Write scope unverified: evidence could not be persisted (${errorMessage(error)})`;
+								applyWriteScopeFailure();
+							}
+						}
 					}
 				}
 				const completion = completionRecord(config, result, "pending", existing?.completed_at ?? new Date().toISOString());
@@ -2844,7 +2863,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 				if (failFastTimer) { clearInterval(failFastTimer); failFastTimer = undefined; }
 				// Deliberately omit contracts.ts's roster fallback: team runs share a roster with no deliverable outbound edges.
 				const outbound = config.outbound_edges ?? (config.successor ? [config.successor] : []);
-				let suppressHandoff = false;
+				let suppressHandoff = Boolean(writeScopeFailureReason);
 				if (loop) {
 					const reviewer = loop.reviewer === config.instance_id;
 					const verdict = reviewer ? reviewVerdict(loop, result) : undefined;
