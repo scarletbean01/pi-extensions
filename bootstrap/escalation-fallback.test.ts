@@ -133,7 +133,7 @@ test("ordinary approval frees protected fallback capacity and launches no fallba
 	const report = await f.service.report(run.task_id, undefined, true, buildMarkdownReport);
 	const digest = formatReportDigest(report.results, { runOutcome: formatRunOutcome(settled.outcome, settled.agents, settled.escalation), escalation: settled.escalation });
 	assert.match(digest, /phase=not_needed/);
-	assert.match(digest, /0 started \(capacity: 0 committed, 0 reserved\)/);
+	assert.match(digest, /0 started \(capacity: 0 committed, 0 reserved, 2 released\)/);
 });
 
 test("loop_limit structured rejection runs one bound fallback, holds overlapping ownership, honors live-edited immunity & required_checks, and approves downstream", async t => {

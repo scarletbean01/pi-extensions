@@ -99,7 +99,7 @@ export function parseReviewPlan(raw: unknown): ReviewPlan {
 		}
 		if (loop.fallback !== undefined) {
 			fallbackCount += 1;
-			if (fallbackCount > 1 || raw.loops.length > 1) throw new Error("Invalid persisted review loop");
+			if (fallbackCount > 1) throw new Error("Invalid persisted review loop");
 		}
 	}
 	return raw as unknown as ReviewPlan;
