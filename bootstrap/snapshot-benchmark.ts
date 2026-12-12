@@ -2,7 +2,7 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
-import { cpus, platform, release, totalmem, tmpdir } from "node:os";
+import { cpus, loadavg, platform, release, totalmem, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { captureSnapshot, diffSnapshots, type RepoSnapshot, type SnapshotFileCacheEntry } from "./snapshot.ts";
@@ -193,7 +193,8 @@ function timedCapture(
 
 function printHardware(projectRoot: string): void {
 	const cpu = cpus()[0]?.model ?? "unknown CPU";
-	process.stdout.write(`hardware: ${platform()} ${process.arch}, kernel ${release()}, ${cpus().length} logical CPUs, ${cpu}, RAM ${Math.round(totalmem() / (1024 ** 3))} GiB\n`);
+	const loadAverage = loadavg().map(value => value.toFixed(2)).join("/");
+	process.stdout.write(`hardware: ${platform()} ${process.arch}, kernel ${release()}, ${cpus().length} logical CPUs, ${cpu}, RAM ${Math.round(totalmem() / (1024 ** 3))} GiB, load average (1/5/15 min): ${loadAverage}\n`);
 	process.stdout.write(`runtime: Node ${process.version}; fixture filesystem directory ${projectRoot}\n`);
 }
 
@@ -219,6 +220,7 @@ async function runBenchmark(keepFixture: boolean): Promise<void> {
 		const expected = createSnapshotBenchmarkExpectedSnapshot(fixture);
 		printHardware(projectRoot);
 		process.stdout.write(`fixture: ${fixture.fileCount} data files (${fixture.ignoredFileCount} ignored, ${fixture.untrackedFileCount} untracked), ${fixture.dataBytes} bytes (${(fixture.dataBytes / (1024 ** 2)).toFixed(2)} MiB), plus .gitignore\n`);
+		process.stdout.write(`measurement condition: baseline and ${SNAPSHOT_BENCHMARK_LATENCY_CEILING_MS} ms latency ceiling assume an otherwise idle host\n`);
 		process.stdout.write("cache semantics: cold is the first capture with an empty application hash cache; warm repeats scan the same fixture with the production 10,000-entry LRU and prior filesystem reads. OS page cache is not forcibly dropped; per-file instrumentation reports actual reads and application hash hits.\n");
 		await delay(2100); // The snapshot hash cache intentionally refuses metadata-only reuse for files younger than two seconds.
 
