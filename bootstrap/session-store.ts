@@ -120,6 +120,8 @@ export interface ReportEscalationSummary {
 	admitted?: boolean;
 	started_attempts: number;
 	reserved_attempts: number;
+	/** Protected fallback capacity returned to the shared budget because escalation was ruled out (never an Attempt that started). */
+	released_attempts?: number;
 	committed_attempts: number;
 	error?: string;
 }

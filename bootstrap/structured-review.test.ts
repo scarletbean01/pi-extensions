@@ -1283,30 +1283,66 @@ test("dry-run validates decision.fallback eligibility, cap/ceiling rules, finger
 		}, model),
 		/fallback must be configured inside decision/i,
 	);
+	const ordinaryAlongside = (extra: Record<string, unknown> = {}) => ({
+		topology: "chain" as const,
+		task: "One escalating loop plus an ordinary loop",
+		project_cwd: f.cwd,
+		...extra,
+		agents: [
+			{ node_id: "build1", persona: "implementer", sub_task: "Build 1" },
+			{
+				node_id: "rev1",
+				persona: "reviewer",
+				sub_task: "Rev 1",
+				decision: { on_reject: "build1", structured_review: true, fallback: { persona: "stronger" } },
+			},
+			{ node_id: "build2", persona: "auditor", sub_task: "Build 2" },
+			{
+				node_id: "rev2",
+				persona: "reporter",
+				sub_task: "Rev 2",
+				decision: { on_reject: "build2" },
+			},
+		],
+	});
+	// One escalating loop plus an ordinary loop: 4 initial + 3*2 + 3*2 revisions + 2 fallback = 18 by default.
+	const mixed = f.service.plan(ordinaryAlongside(), model);
+	assert.equal(mixed.max_total_attempts, 18);
+	assert.equal(mixed.agents.find(a => a.node_id === "rev1")?.decision?.fallback?.persona, "stronger");
+	assert.equal(mixed.agents.find(a => a.node_id === "rev2")?.decision?.fallback, undefined);
+	// An explicit cap only has to cover initial Attempts, the escalating loop's revisions and its fallback pass (4 + 6 + 2 = 12);
+	// it does not have to cover the ordinary loop's full revision allowance.
+	assert.throws(() => f.service.plan(ordinaryAlongside({ max_total_attempts: 11 }), model), /max_total_attempts.*cannot cover.*fallback/i);
+	assert.equal(f.service.plan(ordinaryAlongside({ max_total_attempts: 12 }), model).max_total_attempts, 12);
+	// A second escalating loop is rejected.
 	assert.throws(
 		() => f.service.plan({
 			topology: "chain",
-			task: "Reject second review loop when fallback is present",
+			task: "Reject second escalating loop",
 			project_cwd: f.cwd,
 			agents: [
 				{ node_id: "build1", persona: "implementer", sub_task: "Build 1" },
-				{
-					node_id: "rev1",
-					persona: "reviewer",
-					sub_task: "Rev 1",
-					decision: { on_reject: "build1", structured_review: true, fallback: { persona: "stronger" } },
-				},
+				{ node_id: "rev1", persona: "reviewer", sub_task: "Rev 1", decision: { on_reject: "build1", structured_review: true, fallback: { persona: "stronger" } } },
 				{ node_id: "build2", persona: "auditor", sub_task: "Build 2" },
-				{
-					node_id: "rev2",
-					persona: "reporter",
-					sub_task: "Rev 2",
-					decision: { on_reject: "build2" },
-				},
+				{ node_id: "rev2", persona: "reporter", sub_task: "Rev 2", decision: { on_reject: "build2", structured_review: true, fallback: { persona: "stronger" } } },
 			],
 		}, model),
-		/single review loop/i,
+		/at most one escalating loop/i,
 	);
+	// Legacy multiple-loop plans without opt-in are unchanged: no fallback, default cap sums every loop's revisions.
+	const legacyTwo = f.service.plan({
+		topology: "chain",
+		task: "Legacy two loops",
+		project_cwd: f.cwd,
+		agents: [
+			{ node_id: "build1", persona: "implementer", sub_task: "Build 1" },
+			{ node_id: "rev1", persona: "reviewer", sub_task: "Rev 1", decision: { on_reject: "build1" } },
+			{ node_id: "build2", persona: "auditor", sub_task: "Build 2" },
+			{ node_id: "rev2", persona: "reporter", sub_task: "Rev 2", decision: { on_reject: "build2" } },
+		],
+	}, model);
+	assert.equal(legacyTwo.max_total_attempts, 16);
+	assert.equal(legacyTwo.agents.some(a => a.decision?.fallback), false);
 	assert.throws(
 		() => f.service.plan({
 			...twoNodeOptIn,

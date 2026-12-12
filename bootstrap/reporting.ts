@@ -197,7 +197,7 @@ export function formatAgentStates(agents: AgentState[], topology?: BootstrapMani
 /** Render escalation state separately from Verdict and Run outcome, distinguishing reserved/committed capacity from started attempts. */
 export function formatEscalationStatus(escalation?: ReportEscalationSummary): string | undefined {
 	if (!escalation) return undefined;
-	const capacity = `${escalation.started_attempts} started (capacity: ${escalation.committed_attempts} committed, ${escalation.reserved_attempts} reserved)`;
+	const capacity = `${escalation.started_attempts} started (capacity: ${escalation.committed_attempts} committed, ${escalation.reserved_attempts} reserved${escalation.released_attempts ? `, ${escalation.released_attempts} released` : ""})`;
 	const modelText = escalation.fallback_model ? `, model ${escalation.fallback_model}` : "";
 	const admittedText = escalation.admitted === undefined ? "" : `; admitted=${escalation.admitted ? "yes" : "no"}`;
 	const triggerText = escalation.trigger ? `; trigger=${escalation.trigger}` : "";

@@ -310,8 +310,8 @@ export function planDecisions(request: GenerateRequest, nodes: PlannedNode[], pr
 		});
 	}
 	const fallbackDecisions = [...decisions.values()].filter(decision => decision.fallback !== undefined);
-	if (fallbackDecisions.length > 0 && decisions.size > 1) {
-		throw new Error("decision.fallback is only supported in runs with a single review loop");
+	if (fallbackDecisions.length > 1) {
+		throw new Error("at most one escalating loop (decision.fallback) is supported per run; other review loops stay ordinary");
 	}
 	const unitOf = new Map<string, string>();
 	const unitLabel = new Map<string, string>();

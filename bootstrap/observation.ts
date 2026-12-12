@@ -2209,6 +2209,7 @@ export function observeRunStatus(
 						admitted: false,
 						started_attempts: 0,
 						reserved_attempts: escError || finalized ? 0 : 2,
+						...(!escError && finalized ? { released_attempts: 2 } : {}),
 						committed_attempts: 0,
 						...(escError !== undefined ? { error: escError } : {}),
 					};
