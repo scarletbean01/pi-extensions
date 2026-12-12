@@ -240,6 +240,65 @@ test("retry_delivery cannot create a successor handoff after a blocking scope vi
 
 });
 
+test("a blocking Agent chain violation does not create, send, or mark a successor handoff", async t => {
+	const f = await runFixture(t, {
+		topology: "chain", task: "blocking violation in Agent chain", cleanup: "manual", write_scope_mode: "blocking",
+		agents: [
+			{ node_id: "build", persona: "worker", sub_task: "build", write_paths: ["src/**"] },
+			{ node_id: "publish", persona: "worker", sub_task: "publish" },
+		],
+	});
+	const build = f.nodes.get("build")!;
+	const publish = f.nodes.get("publish")!;
+	assert.ok("complete" in build);
+	writeProjectFile(f.cwd, "outside.txt", "changed\n");
+	const completed = await build.complete({ summary: "scope violation", detail: "outside allowed paths", status: "success" });
+	assert.equal(completed.isError, undefined);
+
+	const result = JSON.parse(readFileSync(resultPath(f.run.session_dir, build.config.instance_id), "utf8"));
+	assert.equal(result.result.status, "failure");
+	assert.equal(result.handoff_suppression, "write_scope");
+	assert.equal(result.delivery, "not_required");
+	assert.equal(build.sent.some(call => call.name === "coms_send" && call.params.target === `session-${publish.config.instance_id}`), false);
+	assert.equal(existsSync(handoffOfferPath(f.run.session_dir, publish.config.instance_id)), false);
+
+	await new Promise(resolve => setTimeout(resolve, 1200));
+	const status = f.service.status(f.run.task_id, f.cwd);
+	assert.equal(status.agents.find(agent => agent.node_id === "publish")?.execution, "blocked");
+});
+
+test("retrying a saved blocking scope failure preserves suppression after post-save index failure", async t => {
+	const f = await runFixture(t, {
+		topology: "chain", task: "retry saved blocking scope failure", cleanup: "manual", write_scope_mode: "blocking",
+		agents: [
+			{ node_id: "build", persona: "worker", sub_task: "build", write_paths: ["src/**"] },
+			{ node_id: "publish", persona: "worker", sub_task: "publish" },
+		],
+	});
+	const build = f.nodes.get("build")!;
+	const publish = f.nodes.get("publish")!;
+	assert.ok("complete" in build);
+	writeProjectFile(f.cwd, "outside.txt", "changed\n");
+	const indexPath = join(f.run.session_dir, "upstream-index.json");
+	writeFileSync(indexPath, "{ corrupt index");
+	const first = await build.complete({ summary: "scope violation", detail: "outside allowed paths", status: "success" });
+	assert.equal(first.isError, true, "the corrupt index forces an error after the completion was saved");
+	const saved = JSON.parse(readFileSync(resultPath(f.run.session_dir, build.config.instance_id), "utf8"));
+	assert.equal(saved.handoff_suppression, "write_scope");
+	assert.equal(saved.delivery, "failed");
+	assert.equal(existsSync(handoffOfferPath(f.run.session_dir, publish.config.instance_id)), false);
+
+	rmSync(indexPath);
+	const retried = await build.complete({ summary: "scope violation", detail: "outside allowed paths", status: "success" });
+	assert.equal(retried.isError, undefined);
+	const final = JSON.parse(readFileSync(resultPath(f.run.session_dir, build.config.instance_id), "utf8"));
+	assert.equal(final.result.status, "failure");
+	assert.equal(final.handoff_suppression, "write_scope");
+	assert.equal(final.delivery, "not_required");
+	assert.equal(build.sent.some(call => call.name === "coms_send" && call.params.target === `session-${publish.config.instance_id}`), false);
+	assert.equal(existsSync(handoffOfferPath(f.run.session_dir, publish.config.instance_id)), false);
+});
+
 test("a blocking scope violation is recorded before missing Agent output-contract validation can return", async t => {
 	const f = serviceFixture(t, ["worker"], { independentStateRoots: true });
 	const run = await f.service.generate({
