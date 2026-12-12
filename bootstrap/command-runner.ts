@@ -21,7 +21,7 @@ import { verifyManagedBoundReviewPlan } from "./factory-requests.ts";
 import { acquireCheckoutObservation, riskLaneCooperationGroup, type CheckoutObservationLease, type CheckoutObservationMode } from "./checkout-observation.ts";
 import { evaluateDecisionApprovalRiskLane, captureLaneSnapshot, laneBeforePath, prepareLaneSnapshot, writePreparedLaneSnapshot } from "./lanes.ts";
 import type { SnapshotOptions } from "./snapshot.ts";
-import { captureWriteScopeBefore, persistPreparedWriteScope, prepareWriteScopeCompletion, recordWriteScopeOnAttemptEnd, settleWriteScopeOnAbnormalEnd, writeScopeModeOf, type PreparedWriteScopeCompletion } from "./write-scope.ts";
+import { blockingWriteScopeFailure, captureWriteScopeBefore, persistPreparedWriteScope, prepareWriteScopeCompletion, recordWriteScopeOnAttemptEnd, settleWriteScopeOnAbnormalEnd, writeScopeModeOf, type PreparedWriteScopeCompletion } from "./write-scope.ts";
 import { createHost, type HostExecutor } from "./host.ts";
 import {
 	claimHandoff, claimJoinHandoff, evaluateHandoff, evaluateJoinHandoff, findPendingReleaseOffer, handoffClaimPath, handoffNotification,
@@ -1280,6 +1280,33 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 		const reviewer = loop?.reviewer === config.instance_id;
 		const attempt = attemptNumber(config.attempt_id);
 		const durableReview = Boolean(config.factory_managed);
+		let preparedWriteScope: PreparedWriteScopeCompletion | undefined;
+		try {
+			preparedWriteScope = prepareWriteScopeCompletion({
+				sessionDir: config.session_dir,
+				projectCwd: config.project_cwd,
+				key: activeKey(config),
+				instanceId: config.instance_id,
+				attemptId: config.attempt_id ?? config.instance_id,
+				mode: writeScopeModeOf(config),
+				allowedPaths: config.write_scope_paths ?? config.write_paths ?? [],
+				snapshotOptions: options.snapshotOptions,
+				...(!checkoutObservationLease?.valid() ? { observationError: "Checkout observation lease was lost during the Attempt" } : {}),
+			});
+		} catch { /* blocking mode treats missing evidence as unverified */ }
+		let writeScopeFailureReason = writeScopeModeOf(config) === "blocking"
+			? blockingWriteScopeFailure(preparedWriteScope?.record.assessment)
+			: undefined;
+		const applyWriteScopeFailure = () => {
+			if (!writeScopeFailureReason) return;
+			result.status = "failure";
+			if (result.summary !== writeScopeFailureReason) {
+				result.summary = writeScopeFailureReason;
+				result.detail = `${writeScopeFailureReason}\n${result.detail}`;
+			}
+			if (loop && result.outputs) delete result.outputs[loop.field];
+		};
+		applyWriteScopeFailure();
 
 		if (config.lanes && loop && reviewer && result.status === "success" && reviewVerdict(loop, result) === "approve") {
 			const gate = evaluateDecisionApprovalRiskLane({
@@ -1326,7 +1353,7 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 		}
 
 		let preparedAfter: ReturnType<typeof prepareLaneSnapshot> | undefined;
-		if (config.lanes && loop && reviewer) {
+		if (!writeScopeFailureReason && config.lanes && loop && reviewer) {
 			try {
 				preparedAfter = prepareLaneSnapshot({
 					sessionDir: config.session_dir,
@@ -1347,20 +1374,6 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 			}
 		}
 
-		let preparedWriteScope: PreparedWriteScopeCompletion | undefined;
-		try {
-			preparedWriteScope = prepareWriteScopeCompletion({
-				sessionDir: config.session_dir,
-				projectCwd: config.project_cwd,
-				key: activeKey(config),
-				instanceId: config.instance_id,
-				attemptId: config.attempt_id ?? config.instance_id,
-				mode: writeScopeModeOf(config),
-				allowedPaths: config.write_scope_paths ?? config.write_paths ?? [],
-				snapshotOptions: options.snapshotOptions,
-				...(!checkoutObservationLease?.valid() ? { observationError: "Checkout observation lease was lost during the Attempt" } : {}),
-			});
-		} catch { /* warning-only observation best-effort */ }
 
 		const key = activeKey(config);
 		const path = resultPath(config.session_dir, key);
@@ -1394,11 +1407,17 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 		}
 		if (preparedWriteScope) {
 			try {
-				persistPreparedWriteScope(preparedWriteScope);
-			} catch { /* warning-only observation best-effort */ }
+				persistPreparedWriteScope(preparedWriteScope, config.node_id, durableReview);
+			} catch (error) {
+				if (writeScopeModeOf(config) === "blocking") {
+					writeScopeFailureReason = `Write scope unverified: evidence could not be persisted (${errorMessage(error)})`;
+					applyWriteScopeFailure();
+				}
+			}
 		}
 
 		const completion = completionRecord(config, result, "pending", new Date().toISOString());
+		if (writeScopeFailureReason) completion.handoff_suppression = "write_scope";
 		atomicJson(path, completion);
 		try {
 			if (existsSync(join(config.session_dir, "upstream-index.json"))) {
@@ -1438,7 +1457,7 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 
 			// Deliberately omit contracts.ts's roster fallback: team runs share a roster with no deliverable outbound edges.
 			const outbound = config.outbound_edges ?? (config.successor ? [config.successor] : []);
-			let suppressHandoff = false;
+			let suppressHandoff = Boolean(writeScopeFailureReason);
 			if (loop) {
 				const verdict = reviewer ? reviewVerdict(loop, result) : undefined;
 				const decision = readFinalization(config.session_dir, config.task_id, loop, loop.reviewer);

@@ -7,9 +7,12 @@ import test from "node:test";
 import { cancelPath } from "./cancellation.ts";
 import { acquireCheckoutObservation } from "./checkout-observation.ts";
 import { createCommandDriver } from "./command-runner.ts";
+import { handoffOfferPath, handoffRecoveryPath } from "./handoff.ts";
+import { laneAfterPath } from "./lanes.ts";
 import { buildMarkdownReport, formatPlan } from "./reporting.ts";
 import { parseManifest, parseWorkerConfig, resultPath } from "./session-store.ts";
-import { model, runFixture, serviceFixture, workerFromConfig } from "./test-support/chain-fixture.ts";
+import { attemptKey, readFinalization, revisionReserved } from "./review-loop.ts";
+import { model, notification, runFixture, serviceFixture, workerFromConfig } from "./test-support/chain-fixture.ts";
 import {
 	captureWriteScopeBefore, DEFAULT_WRITE_SCOPE_MODE, evaluateWriteScopePaths, matchesWriteScopePattern,
 	normalizeWriteScopePaths, persistPreparedWriteScope, prepareWriteScopeCompletion, resolveWriteScopeMode,
@@ -180,6 +183,350 @@ test("Agent node: legitimate in-scope change is clean; out-of-scope change is fl
 	const report = await f.service.report(run2.task_id, undefined, true, buildMarkdownReport, f.cwd);
 	assert.equal(report.results[0].write_scope?.status, "violation");
 	assert.match(readFileSync(report.report_md!, "utf8"), /Write scope: violation \(1 out-of-scope: other\/untouched\.ts/);
+});
+
+test("blocking Write scope violation fails the attempt with durable node and scope evidence", async t => {
+	const f = serviceFixture(t, ["worker"], { independentStateRoots: true });
+	writeProjectFile(f.cwd, "outside.txt", "before\n");
+	const run = await f.service.generate({
+		topology: "team", task: "blocking write scope", project_cwd: f.cwd, cleanup: "manual",
+		write_scope_mode: "blocking",
+		agents: [{ node_id: "builder", persona: "worker", sub_task: "edit", write_paths: ["src/**"] }],
+	}, model);
+	assert.equal(run.status, "applied", run.error);
+
+	const worker = await workerFromConfig(t, cfgPath(run, run.pane_manifest[0].instance_id));
+	await worker.start();
+	await worker.beforeStart();
+	writeProjectFile(f.cwd, "outside.txt", "changed\n");
+	await worker.complete({ summary: "worked", detail: "changed outside scope", status: "success" });
+
+	const status = await f.service.status(run.task_id, { cwd: f.cwd });
+	assert.equal(status.outcome.state, "failed");
+	assert.equal(status.agents[0].execution, "failed");
+	assert.equal(status.agents[0].write_scope?.status, "violation");
+	const evidence = JSON.parse(readFileSync(writeScopePath(run.session_dir, run.pane_manifest[0].instance_id), "utf8"));
+	assert.equal(evidence.node_id, "builder");
+	assert.equal(evidence.attempt_id, `${run.pane_manifest[0].instance_id}.1`);
+	assert.deepEqual(evidence.assessment.violations, ["outside.txt"]);
+	assert.deepEqual(evidence.assessment.allowed_paths, ["src/**"]);
+});
+
+test("retry_delivery cannot create a successor handoff after a blocking scope violation before its dependent polls", async t => {
+	const f = await runFixture(t, {
+		topology: "graph", task: "recovery after blocking scope violation", cleanup: "manual", write_scope_mode: "blocking",
+		agents: [
+			{ node_id: "build", persona: "worker", sub_task: "build", write_paths: ["src/**"] },
+			{ node_id: "publish", persona: "worker", depends_on: ["build"], sub_task: "publish" },
+		],
+	});
+	const build = f.nodes.get("build")!;
+	const publish = f.nodes.get("publish")!;
+	assert.ok("complete" in build);
+	writeProjectFile(f.cwd, "outside.txt", "changed\n");
+	await build.complete({ summary: "blocked by write scope", detail: "changed outside scope", status: "success" });
+	const sourceCompletion = JSON.parse(readFileSync(resultPath(f.run.session_dir, build.config.instance_id), "utf8"));
+	assert.equal(sourceCompletion.handoff_suppression, "write_scope");
+
+	const offerPath = handoffOfferPath(f.run.session_dir, publish.config.instance_id, build.config.instance_id);
+	const recoveryPath = handoffRecoveryPath(f.run.session_dir, publish.config.instance_id, build.config.instance_id);
+	let wakes = 0;
+	const retry = await f.service.recover(f.run.task_id, { action: "retry_delivery", agent: "publish" }, {
+		senderSession: "session-dispatcher", wake: async () => { wakes++; },
+	});
+	assert.ok(retry.refused, "the failed source result is not a deliverable handoff");
+	assert.equal(wakes, 0);
+	assert.equal(existsSync(offerPath), false);
+	assert.equal(existsSync(recoveryPath), false);
+
+});
+
+test("a blocking Agent chain violation does not create, send, or mark a successor handoff", async t => {
+	const f = await runFixture(t, {
+		topology: "chain", task: "blocking violation in Agent chain", cleanup: "manual", write_scope_mode: "blocking",
+		agents: [
+			{ node_id: "build", persona: "worker", sub_task: "build", write_paths: ["src/**"] },
+			{ node_id: "publish", persona: "worker", sub_task: "publish" },
+		],
+	});
+	const build = f.nodes.get("build")!;
+	const publish = f.nodes.get("publish")!;
+	assert.ok("complete" in build);
+	writeProjectFile(f.cwd, "outside.txt", "changed\n");
+	const completed = await build.complete({ summary: "scope violation", detail: "outside allowed paths", status: "success" });
+	assert.equal(completed.isError, undefined);
+
+	const result = JSON.parse(readFileSync(resultPath(f.run.session_dir, build.config.instance_id), "utf8"));
+	assert.equal(result.result.status, "failure");
+	assert.equal(result.handoff_suppression, "write_scope");
+	assert.equal(result.delivery, "not_required");
+	assert.equal(build.sent.some(call => call.name === "coms_send" && call.params.target === `session-${publish.config.instance_id}`), false);
+	assert.equal(existsSync(handoffOfferPath(f.run.session_dir, publish.config.instance_id)), false);
+
+	await new Promise(resolve => setTimeout(resolve, 1200));
+	const status = f.service.status(f.run.task_id, f.cwd);
+	assert.equal(status.agents.find(agent => agent.node_id === "publish")?.execution, "blocked");
+});
+
+test("retrying a saved blocking scope failure preserves suppression after post-save index failure", async t => {
+	const f = await runFixture(t, {
+		topology: "chain", task: "retry saved blocking scope failure", cleanup: "manual", write_scope_mode: "blocking",
+		agents: [
+			{ node_id: "build", persona: "worker", sub_task: "build", write_paths: ["src/**"] },
+			{ node_id: "publish", persona: "worker", sub_task: "publish" },
+		],
+	});
+	const build = f.nodes.get("build")!;
+	const publish = f.nodes.get("publish")!;
+	assert.ok("complete" in build);
+	writeProjectFile(f.cwd, "outside.txt", "changed\n");
+	const indexPath = join(f.run.session_dir, "upstream-index.json");
+	writeFileSync(indexPath, "{ corrupt index");
+	const first = await build.complete({ summary: "scope violation", detail: "outside allowed paths", status: "success" });
+	assert.equal(first.isError, true, "the corrupt index forces an error after the completion was saved");
+	const saved = JSON.parse(readFileSync(resultPath(f.run.session_dir, build.config.instance_id), "utf8"));
+	assert.equal(saved.handoff_suppression, "write_scope");
+	assert.equal(saved.delivery, "failed");
+	assert.equal(existsSync(handoffOfferPath(f.run.session_dir, publish.config.instance_id)), false);
+
+	rmSync(indexPath);
+	const retried = await build.complete({ summary: "scope violation", detail: "outside allowed paths", status: "success" });
+	assert.equal(retried.isError, undefined);
+	const final = JSON.parse(readFileSync(resultPath(f.run.session_dir, build.config.instance_id), "utf8"));
+	assert.equal(final.result.status, "failure");
+	assert.equal(final.handoff_suppression, "write_scope");
+	assert.equal(final.delivery, "not_required");
+	assert.equal(build.sent.some(call => call.name === "coms_send" && call.params.target === `session-${publish.config.instance_id}`), false);
+	assert.equal(existsSync(handoffOfferPath(f.run.session_dir, publish.config.instance_id)), false);
+});
+
+test("a blocking scope violation is recorded before missing Agent output-contract validation can return", async t => {
+	const f = serviceFixture(t, ["worker"], { independentStateRoots: true });
+	const run = await f.service.generate({
+		topology: "team", task: "scope violation with invalid output contract", project_cwd: f.cwd, cleanup: "manual", write_scope_mode: "blocking",
+		agents: [{ node_id: "builder", persona: "worker", sub_task: "answer", write_paths: ["src/**"], output_contract: { required_fields: ["answer"] } }],
+	}, model);
+	assert.equal(run.status, "applied", run.error);
+	const entry = run.pane_manifest[0]!;
+	const worker = await workerFromConfig(t, cfgPath(run, entry.instance_id));
+	await worker.start();
+	await worker.beforeStart();
+	writeProjectFile(f.cwd, "outside.txt", "persisted outside scope\n");
+	const response = await worker.complete({ summary: "claimed success without required output", detail: "scope violation", status: "success" });
+	assert.equal(response.isError, undefined, "the proven blocking violation settles the attempted completion instead of returning only the contract error");
+
+	const completion = JSON.parse(readFileSync(resultPath(run.session_dir, entry.instance_id), "utf8"));
+	assert.equal(completion.result.status, "failure");
+	assert.equal(completion.handoff_suppression, "write_scope");
+	const evidence = JSON.parse(readFileSync(writeScopePath(run.session_dir, entry.instance_id), "utf8"));
+	assert.equal(evidence.node_id, "builder");
+	assert.equal(evidence.attempt_id, `${entry.instance_id}.1`);
+	assert.deepEqual(evidence.assessment.violations, ["outside.txt"]);
+	assert.deepEqual(evidence.assessment.allowed_paths, ["src/**"]);
+	assert.equal(f.service.status(run.task_id, f.cwd).outcome.state, "failed");
+});
+
+test("clean blocking and warning-only scope keep ordinary output-contract validation", async t => {
+	for (const scenario of [
+		{ mode: "blocking" as const, changedPath: undefined },
+		{ mode: "warning_only" as const, changedPath: "outside.txt" },
+	]) {
+		const f = serviceFixture(t, ["worker"], { independentStateRoots: true });
+		const run = await f.service.generate({
+			topology: "team", task: `contract validation ${scenario.mode}`, project_cwd: f.cwd, cleanup: "manual", write_scope_mode: scenario.mode,
+			agents: [{ node_id: "builder", persona: "worker", sub_task: "answer", write_paths: ["src/**"], output_contract: { required_fields: ["answer"] } }],
+		}, model);
+		assert.equal(run.status, "applied", run.error);
+		const entry = run.pane_manifest[0]!;
+		const worker = await workerFromConfig(t, cfgPath(run, entry.instance_id));
+		await worker.start();
+		await worker.beforeStart();
+		if (scenario.changedPath) writeProjectFile(f.cwd, scenario.changedPath, "outside warning-only scope\n");
+		const invalid = await worker.complete({ summary: "missing answer", detail: "must retain contract validation", status: "success" });
+		assert.equal(invalid.isError, true);
+		assert.match(invalid.content[0].text, /Missing required structured outputs object/);
+		assert.equal(existsSync(resultPath(run.session_dir, entry.instance_id)), false);
+
+		await worker.complete({ summary: "answered", detail: "valid output", status: "success", outputs: { answer: "ok" } });
+		assert.equal(f.service.status(run.task_id, f.cwd).outcome.state, "succeeded");
+		if (scenario.mode === "warning_only") {
+			assert.equal(f.service.status(run.task_id, f.cwd).agents[0].write_scope?.status, "violation");
+		}
+	}
+});
+
+test("blocking scope failure in a review loop stays distinct from an expected test rejection and blocks dependants", async t => {
+	const script = [
+		"const fs = require('node:fs');",
+		"if (process.env.BOOTSTRAP_ATTEMPT_ID.endsWith('.2')) { fs.mkdirSync('outside', { recursive: true }); fs.writeFileSync('outside/review.json', 'must remain\\n'); }",
+		"process.exit(1);",
+	].join(" ");
+	const f = await runFixture(t, {
+		topology: "graph", task: "blocking scope and test rejection", cleanup: "manual", write_scope_mode: "blocking",
+		agents: [
+			{ node_id: "build", persona: "worker", sub_task: "build", write_paths: ["src/**"] },
+			{ kind: "command", node_id: "review", depends_on: ["build"], command: process.execPath, args: ["-e", script], write_paths: ["review/**"], decision: { field: "verdict", on_reject: "build", approve: "approve", reject: "reject", max_revisions: 2, reject_exit_codes: [1] } },
+			{ node_id: "publish", persona: "worker", depends_on: ["review"], sub_task: "publish" },
+		],
+	});
+	const build = f.nodes.get("build")!;
+	const review = f.nodes.get("review")!;
+	const publish = f.nodes.get("publish")!;
+	assert.ok("complete" in build);
+	assert.ok("waitUntilSettled" in review);
+	const loop = f.run.review_plan!.loops[0]!;
+	writeProjectFile(f.cwd, "src/change.ts", "initial\n");
+
+	// An actual expected nonzero test exit with clean scope follows the Decision/revision path.
+	await build.complete({ summary: "build 1", detail: "ok", status: "success" });
+	await review.deliverNotification(build);
+
+	const rejectedAttempt = JSON.parse(readFileSync(resultPath(f.run.session_dir, attemptKey(f.run.review_plan, review.config.instance_id, 1)), "utf8"));
+	assert.equal(rejectedAttempt.result.command_evidence.exit_code, 1);
+	assert.equal(rejectedAttempt.result.status, "success");
+	assert.equal(rejectedAttempt.result.outputs.verdict, "reject");
+	assert.equal(rejectedAttempt.handoff_suppression, undefined);
+	assert.equal(revisionReserved(f.run.session_dir, f.run.task_id, loop, 2), true);
+	assert.ok(existsSync(handoffOfferPath(f.run.session_dir, attemptKey(f.run.review_plan, build.config.instance_id, 2), review.config.instance_id)));
+	assert.ok(review.sent.some(call => call.name === "coms_send" && call.params.target === `session-${build.config.instance_id}`));
+
+	// The revision succeeds, but the next expected test failure also writes out of scope.
+	await build.deliverNotification(review);
+	writeProjectFile(f.cwd, "src/change.ts", "revision\n");
+	await build.complete({ summary: "build 2", detail: "ok", status: "success" });
+	await review.deliverNotification(build);
+	await review.waitUntilSettled();
+
+	const review2Key = attemptKey(f.run.review_plan, review.config.instance_id, 2);
+	const review2 = JSON.parse(readFileSync(resultPath(f.run.session_dir, review2Key), "utf8"));
+	assert.equal(review2.result.command_evidence.exit_code, 1);
+	assert.equal(review2.result.status, "failure");
+	assert.equal(Object.hasOwn(review2.result.outputs ?? {}, "verdict"), false);
+	assert.equal(revisionReserved(f.run.session_dir, f.run.task_id, loop, 3), false);
+	assert.ok(readFinalization(f.run.session_dir, f.run.task_id, loop, loop.reviewer));
+	assert.equal(review.sent.some(call => call.name === "coms_send" && call.params.target === `session-${publish.config.instance_id}`), false);
+	const publishKey = attemptKey(f.run.review_plan, publish.config.instance_id, 1);
+	assert.equal(existsSync(handoffOfferPath(f.run.session_dir, publishKey, review.config.instance_id)), false);
+	assert.equal(readFileSync(join(f.cwd, "outside/review.json"), "utf8"), "must remain\n", "scope enforcement does not roll back files");
+
+	const evidence = JSON.parse(readFileSync(writeScopePath(f.run.session_dir, review2Key), "utf8"));
+	assert.equal(evidence.node_id, "review");
+	assert.equal(evidence.attempt_id, review2Key);
+	assert.deepEqual(evidence.assessment.violations, ["outside/review.json"]);
+	assert.deepEqual(evidence.assessment.allowed_paths, ["review/**"]);
+
+	const offerPath = handoffOfferPath(f.run.session_dir, publishKey, review.config.instance_id);
+	const recoveryPath = handoffRecoveryPath(f.run.session_dir, publishKey, review.config.instance_id);
+	let wakes = 0;
+	const retry = await f.service.recover(f.run.task_id, { action: "retry_delivery", agent: "publish" }, {
+		senderSession: "session-dispatcher", wake: async () => { wakes++; },
+	});
+	assert.ok(retry.refused, "recovery must not create a successor handoff for a blocking scope failure");
+	assert.equal(wakes, 0);
+	assert.equal(existsSync(offerPath), false);
+	assert.equal(existsSync(recoveryPath), false);
+
+	await publish.beforeStart();
+	const status = f.service.status(f.run.task_id, f.cwd);
+	assert.equal(status.outcome.state, "failed");
+	const byNode = new Map(status.agents.map(agent => [agent.node_id, agent]));
+	assert.equal(byNode.get("review")?.execution, "failed");
+	assert.equal(byNode.get("publish")?.execution, "blocked");
+	assert.equal(existsSync(resultPath(f.run.session_dir, publishKey)), false);
+});
+
+test("a measured blocking violation settles despite a malformed post-attempt risk-lane snapshot", async t => {
+	const f = serviceFixture(t, ["worker", "reviewer"], { independentStateRoots: true });
+	writeProjectFile(f.cwd, ".pi/bootstrap.json", JSON.stringify({ lanes: { contained: ["review/**"], closed: ["auth/**"] } }));
+	const run = await f.service.generate({
+		topology: "graph", task: "write scope violation with lane snapshot failure", project_cwd: f.cwd, cleanup: "manual", write_scope_mode: "blocking",
+		agents: [
+			{ node_id: "build", persona: "worker", sub_task: "build", write_paths: ["src/**"] },
+			{ node_id: "review", persona: "reviewer", depends_on: ["build"], sub_task: "review", write_paths: ["review/**"], decision: { on_reject: "build", approve: "approve", reject: "reject", max_revisions: 2 } },
+		],
+	}, model);
+	assert.equal(run.status, "applied", run.error);
+	const builderEntry = run.pane_manifest.find(entry => entry.node_id === "build")!;
+	const reviewEntry = run.pane_manifest.find(entry => entry.node_id === "review")!;
+	const build = await workerFromConfig(t, cfgPath(run, builderEntry.instance_id));
+	const review = await workerFromConfig(t, cfgPath(run, reviewEntry.instance_id));
+	assert.deepEqual(review.config.lanes?.contained, ["review/**"]);
+	const loop = run.review_plan!.loops[0]!;
+	await build.start();
+	await review.start();
+	await build.beforeStart();
+	await build.complete({ summary: "built", detail: "ok", status: "success" });
+	await review.beforeStart(notification(build, review));
+	writeProjectFile(f.cwd, "outside/review.json", "still present\n");
+	writeFileSync(laneAfterPath(run.session_dir, review.config.instance_id, 1), "{ malformed lane snapshot");
+	await review.complete({ summary: "must not accept a scope violation", detail: "otherwise actionable rejection", status: "success", outputs: { verdict: "reject" } });
+
+	const reviewKey = attemptKey(run.review_plan, review.config.instance_id, 1);
+	const completion = JSON.parse(readFileSync(resultPath(run.session_dir, reviewKey), "utf8"));
+	assert.equal(completion.result.status, "failure");
+	assert.equal(completion.handoff_suppression, "write_scope");
+	assert.equal(Object.hasOwn(completion.result.outputs ?? {}, "verdict"), false);
+	assert.equal(revisionReserved(run.session_dir, run.task_id, loop, 2), false);
+	assert.ok(readFinalization(run.session_dir, run.task_id, loop, loop.reviewer));
+	assert.equal(readFileSync(join(f.cwd, "outside/review.json"), "utf8"), "still present\n");
+
+	const evidence = JSON.parse(readFileSync(writeScopePath(run.session_dir, reviewKey), "utf8"));
+	assert.equal(evidence.node_id, "review");
+	assert.equal(evidence.attempt_id, reviewKey);
+	assert.deepEqual(evidence.assessment.violations, ["outside/review.json"]);
+	assert.deepEqual(evidence.assessment.allowed_paths, ["review/**"]);
+});
+
+test("blocking mode treats incomplete scope evidence as unverified even when the attempt reports success", async t => {
+	const f = serviceFixture(t, ["worker"], { independentStateRoots: true });
+	const run = await f.service.generate({
+		topology: "team", task: "blocking unknown scope", project_cwd: f.cwd, cleanup: "manual",
+		write_scope_mode: "blocking",
+		agents: [{ node_id: "builder", persona: "worker", sub_task: "run tests", write_paths: ["src/**"] }],
+	}, model);
+	assert.equal(run.status, "applied", run.error);
+	const worker = await workerFromConfig(t, cfgPath(run, run.pane_manifest[0].instance_id));
+	await worker.start();
+	await worker.beforeStart();
+	writeFileSync(writeScopeBeforePath(run.session_dir, worker.config.instance_id), "{ corrupt snapshot");
+	await worker.complete({ summary: "tests passed", detail: "test artifact produced", status: "success", outputs: { tests: "passed" } });
+
+	const status = await f.service.status(run.task_id, { cwd: f.cwd });
+	assert.equal(status.outcome.state, "failed");
+	assert.equal(status.agents[0].write_scope?.status, "unknown");
+	assert.match(status.agents[0].execution_reason ?? "", /Write scope unverified/);
+	const evidence = JSON.parse(readFileSync(writeScopePath(run.session_dir, worker.config.instance_id), "utf8"));
+	assert.equal(evidence.assessment.status, "unknown");
+	assert.equal(evidence.assessment.attributable, false);
+});
+
+test("blocking Command node violation fails with durable node and attempt evidence", async t => {
+	const f = serviceFixture(t, [], { independentStateRoots: true });
+	const run = await f.service.generate({
+		topology: "team", task: "blocking command scope", project_cwd: f.cwd, cleanup: "manual", write_scope_mode: "blocking",
+		agents: [{
+			kind: "command", node_id: "cmd", command: process.execPath,
+			args: ["-e", "require('node:fs').writeFileSync('outside.txt', 'persisted')"],
+			write_paths: ["allowed/**"],
+		}],
+	}, model);
+	assert.equal(run.status, "applied", run.error);
+	const entry = run.pane_manifest[0]!;
+	const driver = createCommandDriver(cfgPath(run, entry.instance_id), { pollMs: 10 });
+	t.after(async () => { await driver.shutdown("reload"); });
+	await driver.start();
+	await driver.beforeStart();
+	await driver.waitUntilSettled();
+
+	const status = await f.service.status(run.task_id, { cwd: f.cwd });
+	assert.equal(status.outcome.state, "failed");
+	assert.equal(status.agents[0].write_scope?.status, "violation");
+	assert.equal(readFileSync(join(f.cwd, "outside.txt"), "utf8"), "persisted");
+	const evidence = JSON.parse(readFileSync(writeScopePath(run.session_dir, entry.instance_id), "utf8"));
+	assert.equal(evidence.node_id, "cmd");
+	assert.equal(evidence.attempt_id, `${entry.instance_id}.1`);
+	assert.deepEqual(evidence.assessment.violations, ["outside.txt"]);
+	assert.deepEqual(evidence.assessment.allowed_paths, ["allowed/**"]);
 });
 
 test("Command node: omitted and empty write_paths permit no change; in-scope change is clean", async t => {

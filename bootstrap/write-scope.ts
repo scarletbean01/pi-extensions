@@ -46,6 +46,7 @@ export interface WriteScopeAssessment {
 
 export interface WriteScopeRecord {
 	version: 1;
+	node_id?: string;
 	instance_id: string;
 	attempt_id: string;
 	key: string;
@@ -591,8 +592,8 @@ export function prepareWriteScopeCompletion(options: {
 	};
 }
 
-export function persistPreparedWriteScope(prepared: PreparedWriteScopeCompletion): void {
-	atomicJson(prepared.path, prepared.record);
+export function persistPreparedWriteScope(prepared: PreparedWriteScopeCompletion, nodeId?: string, durable = false): void {
+	atomicJson(prepared.path, nodeId ? { ...prepared.record, node_id: nodeId } : prepared.record, durable);
 }
 
 export function recordWriteScopeOnAttemptEnd(options: {
@@ -701,6 +702,16 @@ export function applyIntraRunConcurrencyAttribution(
 				`Concurrent attempt(s) overlapped in shared workspace: ${sorted.join(", ")}`,
 		};
 	}
+}
+
+export function blockingWriteScopeFailure(assessment: WriteScopeAssessment | undefined): string | undefined {
+	if (assessment?.status === "clean" && assessment.attributable) return undefined;
+	if (assessment?.status === "violation" && assessment.attributable) {
+		const violations = assessment.violations.join(", ");
+		const allowed = assessment.allowed_paths.length ? assessment.allowed_paths.join(", ") : "(none)";
+		return `Write scope violation: ${violations}; allowed paths: ${allowed}`;
+	}
+	return `Write scope unverified: ${assessment?.reason ?? "complete attributable evidence is unavailable"}`;
 }
 
 export function formatWriteScopeSummary(assessment: WriteScopeAssessment): string {

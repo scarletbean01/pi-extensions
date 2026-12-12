@@ -5,9 +5,10 @@ import test from "node:test";
 import { createManagerAuthority, factoryOperations } from "../factory/operations.ts";
 import { openRequestDatabase } from "./factory-requests.ts";
 import { handoffClaimPath, handoffId, handoffOfferPath, handoffRejectionsPath, inputDigest, parseHandoffOffer } from "./handoff.ts";
-import { attemptKey } from "./review-loop.ts";
+import { attemptKey, readFinalization, revisionReserved } from "./review-loop.ts";
 import { atomicJson, parseCompletion, readJson, resultPath } from "./session-store.ts";
 import { notification, serviceFixture, workerFromConfig } from "./test-support/chain-fixture.ts";
+import { writeScopePath } from "./write-scope.ts";
 
 const model = { provider: "test-provider", id: "test-model", thinkingLevel: "medium" as const };
 
@@ -470,6 +471,7 @@ async function launchStructuredInterventionFactory(
 		lanes?: { contained?: string[]; closed?: string[] };
 		reviewRequiredChecks?: string[];
 		withPublish?: boolean;
+		writeScopeMode?: "blocking" | "warning_only";
 	} = {},
 ) {
 	const f = serviceFixture(t, ["implementer", "reviewer", "publisher"]);
@@ -485,6 +487,7 @@ async function launchStructuredInterventionFactory(
 		topology: "graph" as const,
 		task: "Factory structured review intervention",
 		project_cwd: f.cwd,
+		...(options.writeScopeMode ? { write_scope_mode: options.writeScopeMode } : {}),
 		...(options.maxTotalAttempts !== undefined ? { max_total_attempts: options.maxTotalAttempts } : {}),
 		agents: [
 			{ node_id: "build", persona: "implementer", sub_task: "Build" },
@@ -493,6 +496,7 @@ async function launchStructuredInterventionFactory(
 				persona: "reviewer",
 				depends_on: ["build"],
 				sub_task: "Review",
+				...(options.writeScopeMode ? { write_paths: ["review/**"] } : {}),
 				...(options.reviewRequiredChecks ? { required_checks: options.reviewRequiredChecks } : {}),
 				decision: {
 					field: "decision",
@@ -536,6 +540,46 @@ async function launchStructuredInterventionFactory(
 		open()({ action: "respond_request", factory_id: factory.factory_id, request_id, response, authority });
 	return { f, statePath, open, authority, factory, run, startW, savedRequests, pendingRequest, respond };
 }
+
+test("a managed required-route Decision still settles a proven blocking Write scope violation", async t => {
+	const fx = await launchStructuredInterventionFactory(t, { requireRoute: true, writeScopeMode: "blocking" });
+	const build = fx.startW("build");
+	const review = fx.startW("review");
+	const publish = fx.startW("publish");
+	await build.start();
+	await review.start();
+	await publish.start();
+	await build.beforeStart();
+	await build.complete({ status: "success", summary: "Built", detail: "Done" });
+	await review.beforeStart(notification(build, review));
+	await review.deliverFollowUps();
+	mkdirSync(join(fx.f.cwd, "outside"), { recursive: true });
+	writeFileSync(join(fx.f.cwd, "outside/secret.env"), "secret\n");
+
+	const completed = await review.complete({
+		status: "success", summary: "Proposed approval without route", detail: "Attempted approval",
+		outputs: { decision: "ship_it", findings: [] },
+	});
+	assert.equal(completed.isError, undefined, "scope failure must settle instead of being intercepted by the missing-route check");
+
+	const reviewKey = attemptKey(fx.run.manifest.review_plan, review.config.instance_id, 1);
+	const completion = JSON.parse(readFileSync(resultPath(fx.run.manifest.session_dir, reviewKey), "utf8"));
+	assert.equal(completion.result.status, "failure");
+	assert.equal(completion.handoff_suppression, "write_scope");
+	assert.equal(Object.hasOwn(completion.result.outputs ?? {}, "decision"), false);
+	assert.equal(revisionReserved(fx.run.manifest.session_dir, fx.run.task_id, fx.run.manifest.review_plan.loops[0], 2), false);
+	assert.equal(review.sent.some(call => call.name === "coms_send" && call.params.target === `session-${publish.config.instance_id}`), false);
+	assert.equal(existsSync(handoffOfferPath(fx.run.manifest.session_dir, attemptKey(fx.run.manifest.review_plan, publish.config.instance_id, 1), review.config.instance_id)), false);
+	assert.ok(readFinalization(fx.run.manifest.session_dir, fx.run.task_id, fx.run.manifest.review_plan.loops[0], review.config.instance_id));
+	const scope = JSON.parse(readFileSync(writeScopePath(fx.run.manifest.session_dir, reviewKey), "utf8"));
+	assert.equal(scope.node_id, "review");
+	assert.equal(scope.attempt_id, reviewKey);
+	assert.deepEqual(scope.assessment.violations, ["outside/secret.env"]);
+	assert.deepEqual(scope.assessment.allowed_paths, ["review/**"]);
+	assert.equal(readFileSync(join(fx.f.cwd, "outside/secret.env"), "utf8"), "secret\n");
+	await publish.beforeStart();
+	assert.equal(fx.f.service.status(fx.run.task_id, fx.f.cwd).agents.find(agent => agent.node_id === "publish")?.execution, "blocked");
+});
 
 test("human approval does not override a recorded blocker; reviewer can fail without a Verdict on irreconcilable conflict", async t => {
 	const fx = await launchStructuredInterventionFactory(t);
