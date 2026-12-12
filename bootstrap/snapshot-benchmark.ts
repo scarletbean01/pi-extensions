@@ -12,6 +12,8 @@ export const SNAPSHOT_BENCHMARK_FILE_BYTES = 1024;
 export const SNAPSHOT_BENCHMARK_IGNORED_FILE_COUNT = 1_000;
 export const SNAPSHOT_BENCHMARK_LATENCY_CEILING_MS = 5_000;
 
+const FIXTURE_GITIGNORE = "ignored/\n!untracked/\n!untracked/**\n";
+
 export interface SnapshotBenchmarkFixtureOptions {
 	fileCount?: number;
 	fileBytes?: number;
@@ -56,7 +58,7 @@ export function createSnapshotBenchmarkFixture(
 	}
 
 	mkdirSync(projectRoot, { recursive: true });
-	writeFileSync(join(projectRoot, ".gitignore"), "ignored/\n");
+	writeFileSync(join(projectRoot, ".gitignore"), FIXTURE_GITIGNORE);
 	execFileSync("git", ["init", "--quiet"], { cwd: projectRoot, stdio: "ignore" });
 	const payload = Buffer.alloc(fileBytes, 0x61);
 	let ignoredPath = "";
@@ -102,8 +104,8 @@ export function createSnapshotBenchmarkExpectedSnapshot(fixture: SnapshotBenchma
 	const files: RepoSnapshot["files"] = {
 		".gitignore": {
 			kind: "file",
-			sha256: createHash("sha256").update("ignored/\n").digest("hex"),
-			size: Buffer.byteLength("ignored/\n"),
+			sha256: createHash("sha256").update(FIXTURE_GITIGNORE).digest("hex"),
+			size: Buffer.byteLength(FIXTURE_GITIGNORE),
 			...(platform() !== "win32" ? { executable: false } : {}),
 		},
 	};
@@ -119,24 +121,25 @@ export function createSnapshotBenchmarkExpectedSnapshot(fixture: SnapshotBenchma
 }
 
 function assertGitClassification(fixture: SnapshotBenchmarkFixture): void {
-	execFileSync("git", ["check-ignore", "--quiet", fixture.ignoredPath], { cwd: fixture.projectRoot, stdio: "ignore" });
-	try {
-		execFileSync("git", ["ls-files", "--error-unmatch", "--", fixture.untrackedPath], {
-			cwd: fixture.projectRoot,
-			stdio: "ignore",
-		});
-	} catch (error) {
-		const status = typeof error === "object" && error !== null && "status" in error ? error.status : undefined;
-		if (status === 1) return;
-		throw error;
+	execFileSync("git", ["check-ignore", "--quiet", "--no-index", fixture.ignoredPath], {
+		cwd: fixture.projectRoot,
+		stdio: "ignore",
+	});
+	const visibleUntracked = execFileSync("git", ["ls-files", "--others", "--exclude-standard", "--", fixture.untrackedPath], {
+		cwd: fixture.projectRoot,
+		encoding: "utf8",
+	}).trim();
+	if (visibleUntracked !== fixture.untrackedPath) {
+		throw new Error(`Expected ${fixture.untrackedPath} to be non-ignored and untracked; Git listed ${JSON.stringify(visibleUntracked)}`);
 	}
-	throw new Error(`Expected ${fixture.untrackedPath} to be untracked`);
 }
 
 interface TimedSnapshot {
 	captureMs: number;
 	comparisonMs: number;
 	endToEndMs: number;
+	fileReads: number;
+	applicationHashHits: number;
 	changedPaths: string[];
 }
 
@@ -160,12 +163,21 @@ function assertCompleteSnapshot(snapshot: RepoSnapshot, fixture: SnapshotBenchma
 function timedCapture(
 	fixture: SnapshotBenchmarkFixture,
 	expected: RepoSnapshot,
-	fileHashCache?: Map<string, SnapshotFileCacheEntry>,
+	fileHashCache: Map<string, SnapshotFileCacheEntry>,
 ): TimedSnapshot {
+	let fileReads = 0;
 	const start = performance.now();
-	const snapshot = captureSnapshot(fixture.projectRoot, undefined, fileHashCache ? { fileHashCache } : undefined);
+	const snapshot = captureSnapshot(fixture.projectRoot, undefined, {
+		fileHashCache,
+		onBeforeRead: (_relPath, _fullPath, kind) => {
+			if (kind === "file") fileReads++;
+		},
+	});
 	const captured = performance.now();
 	assertCompleteSnapshot(snapshot, fixture);
+	const expectedFileReads = Object.keys(expected.files).length;
+	if (fileReads > expectedFileReads) throw new Error(`Capture read ${fileReads} files; fixture has only ${expectedFileReads}`);
+	const applicationHashHits = expectedFileReads - fileReads;
 	const changedPaths = diffSnapshots(expected.files, snapshot.files);
 	const finished = performance.now();
 	if (changedPaths.length !== 0) throw new Error(`Capture differs from fixture contents at ${changedPaths.length} paths: ${changedPaths.slice(0, 10).join(", ")}`);
@@ -173,6 +185,8 @@ function timedCapture(
 		captureMs: captured - start,
 		comparisonMs: finished - captured,
 		endToEndMs: finished - start,
+		fileReads,
+		applicationHashHits,
 		changedPaths,
 	};
 }
@@ -184,7 +198,7 @@ function printHardware(projectRoot: string): void {
 }
 
 function printTiming(label: string, timing: TimedSnapshot): void {
-	process.stdout.write(`${label}: capture=${timing.captureMs.toFixed(2)} ms, compare=${timing.comparisonMs.toFixed(2)} ms, end-to-end=${timing.endToEndMs.toFixed(2)} ms, changed_paths=${timing.changedPaths.length}\n`);
+	process.stdout.write(`${label}: capture=${timing.captureMs.toFixed(2)} ms, compare=${timing.comparisonMs.toFixed(2)} ms, end-to-end=${timing.endToEndMs.toFixed(2)} ms, file_reads=${timing.fileReads}, application_hash_hits=${timing.applicationHashHits}, changed_paths=${timing.changedPaths.length}\n`);
 	if (timing.endToEndMs > SNAPSHOT_BENCHMARK_LATENCY_CEILING_MS) {
 		throw new Error(`${label} exceeded the ${SNAPSHOT_BENCHMARK_LATENCY_CEILING_MS} ms latency ceiling`);
 	}
@@ -205,7 +219,7 @@ async function runBenchmark(keepFixture: boolean): Promise<void> {
 		const expected = createSnapshotBenchmarkExpectedSnapshot(fixture);
 		printHardware(projectRoot);
 		process.stdout.write(`fixture: ${fixture.fileCount} data files (${fixture.ignoredFileCount} ignored, ${fixture.untrackedFileCount} untracked), ${fixture.dataBytes} bytes (${(fixture.dataBytes / (1024 ** 2)).toFixed(2)} MiB), plus .gitignore\n`);
-		process.stdout.write("cache semantics: cold is the first capture with an empty application hash cache; OS page cache is not forcibly dropped. Warm runs reuse the application hash cache and OS page cache.\n");
+		process.stdout.write("cache semantics: cold is the first capture with an empty application hash cache; warm repeats scan the same fixture with the production 10,000-entry LRU and prior filesystem reads. OS page cache is not forcibly dropped; per-file instrumentation reports actual reads and application hash hits.\n");
 		await delay(2100); // The snapshot hash cache intentionally refuses metadata-only reuse for files younger than two seconds.
 
 		const warmCache = new Map<string, SnapshotFileCacheEntry>();
@@ -213,7 +227,7 @@ async function runBenchmark(keepFixture: boolean): Promise<void> {
 		printTiming("cold capture + comparison", cold);
 		for (let iteration = 1; iteration <= 3; iteration++) {
 			const warm = timedCapture(fixture, expected, warmCache);
-			printTiming(`warm ${iteration} capture + comparison`, warm);
+			printTiming(`warm filesystem repeat ${iteration} capture + comparison`, warm);
 		}
 		process.stdout.write(`repeatability: PASS (all captures complete, ${Object.keys(expected.files).length} expected entries, >64 MiB verified, zero changed paths)\n`);
 		process.stdout.write(`latency ceiling: ${SNAPSHOT_BENCHMARK_LATENCY_CEILING_MS} ms end-to-end per capture + comparison\n`);
