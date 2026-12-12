@@ -12,13 +12,12 @@ Judge difficulty per ticket and per fix round. State the chosen tier.
 | --- | --- | --- |
 | Trivial | Pi Bootstrap `qwen4-worker` builder | Decision loop: builder -> `reviewer`. Never `senior-reviewer`. |
 | Easy, well-specified | Pi `openai/gpt-6-luna --thinking xhigh` builder | Decision loop: builder -> `reviewer`. |
-| Medium and complex | Interactive Claude Code `claude --model sonnet --effort medium` | Own tab, no graph. |
-| Complex, parallel option | Pi `sol --thinking med` builder (alias of `openai/gpt-6.2-sol`) | Decision loop: builder -> `reviewer`. |
+| Medium and complex | Pi `sol --thinking med` builder (alias of `openai/gpt-6.2-sol`) | Decision loop: builder -> `reviewer`. |
 
-- Run at most two Pi tickets in parallel, each in a separate worktree and tab.
-- Complex tasks may also run on Pi `sol --thinking med`: when one task is on Claude Code, the next ticket can take this tier so the two proceed in parallel.
+- Every implementation — tickets and fix rounds — runs through the Pi Bootstrap graph (builder -> `reviewer`); Claude Code is reserved for the external independent review.
+- Run at most two tickets in parallel, each in a separate worktree and tab.
 - Use exactly one independent Claude Code reviewer per ticket: `claude --model opus --effort medium`. It covers Standards and Spec in separate sections of the same session. No fan-out.
-- The internal Pi `reviewer` gate is not the external independent review. Do both for Pi tickets.
+- The internal Pi `reviewer` gate is not the external independent review. Do both for every ticket.
 
 ## Prepare and delegate
 
@@ -29,8 +28,8 @@ Judge difficulty per ticket and per fix round. State the chosen tier.
 5. Create one Herdr tab per builder: `herdr tab create --workspace <ws> --label ... --no-focus`. Use `result.root_pane.pane_id`.
 6. Keep briefs, probes and reports in session scratch. Write the brief with exact paths, scope, acceptance criteria, pinned base, baseline and commands, and the required report.
 7. Submit only an absolute-path pointer, never the brief text:
-   - Claude Code: `claude --dangerously-skip-permissions --model sonnet --effort medium 'Read /absolute/path/to/prompt.md fully and carry out that task exactly.'`
-   - Pi: instruct it to run `bootstrap_generate` with the tier's builder and `reviewer` decision graph.
+   - Builder (every tier): the tab's Pi session runs `bootstrap_generate` with the tier's builder (persona/model/thinking per tier) and `reviewer` decision graph, pointed at the brief.
+   - External reviewer (Claude Code): `claude --dangerously-skip-permissions --model opus --effort medium 'Read /absolute/path/to/review-prompt.md fully and carry out that task exactly.'`
 8. For follow-up pointers, use `herdr pane send-text`, then `herdr pane send-keys <pane> Enter`, and verify submission. If a Claude Code dialog swallowed it, dismiss the dialog and resend once.
 9. Pre-authorized: pressing Enter on Claude Code's trust-folder prompt for the work directories.
 
