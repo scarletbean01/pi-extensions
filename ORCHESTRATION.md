@@ -13,8 +13,10 @@ Judge difficulty per ticket and per fix round. State the chosen tier.
 | Trivial | Pi Bootstrap `qwen4-worker` builder | Decision loop: builder -> `reviewer`. Never `senior-reviewer`. |
 | Easy, well-specified | Pi `openai/gpt-6-luna --thinking xhigh` builder | Decision loop: builder -> `reviewer`. |
 | Medium and complex | Interactive Claude Code `claude --model sonnet --effort medium` | Own tab, no graph. |
+| Complex, parallel option | Pi `sol --thinking med` builder (alias of `openai/gpt-6.2-sol`) | Decision loop: builder -> `reviewer`. |
 
 - Run at most two Pi tickets in parallel, each in a separate worktree and tab.
+- Complex tasks may also run on Pi `sol --thinking med`: when one task is on Claude Code, the next ticket can take this tier so the two proceed in parallel.
 - Use exactly one independent Claude Code reviewer per ticket: `claude --model opus --effort medium`. It covers Standards and Spec in separate sections of the same session. No fan-out.
 - The internal Pi `reviewer` gate is not the external independent review. Do both for Pi tickets.
 
