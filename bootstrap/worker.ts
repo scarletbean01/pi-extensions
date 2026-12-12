@@ -22,7 +22,7 @@ import { decideAdmission, effectiveDependencyPolicy, executionFromResult, type A
 import { awaitDirection, createRequest, directionProcess, findOpenRequest, inTransaction, openRequestDatabase, readDecisionDirection, recordDirectionDelivery, setReceiverWaiting, terminateNodeRequests, verifyManagedBoundReviewPlan, type DirectionReceiver } from "./factory-requests.ts";
 import { captureLaneSnapshot, evaluateDecisionApprovalRiskLane, laneBeforePath, prepareLaneSnapshot, writePreparedLaneSnapshot } from "./lanes.ts";
 import type { SnapshotFileCacheEntry, SnapshotOptions } from "./snapshot.ts";
-import { captureWriteScopeBefore, persistPreparedWriteScope, prepareWriteScopeCompletion, recordWriteScopeOnAttemptEnd, settleWriteScopeOnAbnormalEnd, writeScopeModeOf, type PreparedWriteScopeCompletion } from "./write-scope.ts";
+import { blockingWriteScopeFailure, captureWriteScopeBefore, persistPreparedWriteScope, prepareWriteScopeCompletion, recordWriteScopeOnAttemptEnd, settleWriteScopeOnAbnormalEnd, writeScopeModeOf, type PreparedWriteScopeCompletion } from "./write-scope.ts";
 import { requiredChecksOf, upstreamRequiredChecks, verifyEvidence } from "./evidence.ts";
 import { inspectFactoryReleaseState, isFactoryTaskId, resolveCheckoutIdentity } from "./factory-evidence.ts";
 import {
@@ -2614,9 +2614,29 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 				let rawResult = existing?.result ?? { ...submitted, agent_name: config.persona_name,
 					...(direction_conflict ? { detail: submitted.detail.trim() ? `${submitted.detail}\n\nHuman direction conflict: ${direction_conflict}` : `Human direction conflict: ${direction_conflict}` } : {}),
 				} as BootstrapResult;
+				const attempt = attemptNumber(config.attempt_id);
+				const writeScopeHandoffSuppressed = existing?.handoff_suppression === "write_scope";
+				let preparedWriteScope: PreparedWriteScopeCompletion | undefined;
+				if (!existing) {
+					try {
+						preparedWriteScope = prepareWriteScopeCompletion({
+							sessionDir: config.session_dir,
+							projectCwd: config.project_cwd,
+							key: activeKey(config),
+							instanceId: config.instance_id,
+							attemptId: config.attempt_id ?? config.instance_id,
+							mode: writeScopeModeOf(config),
+							allowedPaths: config.write_scope_paths ?? config.write_paths ?? [],
+							snapshotOptions: { ...options.snapshotOptions, fileHashCache: writeScopeHashCache },
+						});
+					} catch { /* blocking mode treats missing evidence as unverified */ }
+				}
+				let writeScopeFailureReason = !existing && writeScopeModeOf(config) === "blocking"
+					? blockingWriteScopeFailure(preparedWriteScope?.record.assessment)
+					: undefined;
 				let decisionApprovedByHuman = false;
 				let boundRequestId: string | undefined;
-				if (managed) {
+				if (managed && !writeScopeFailureReason && !writeScopeHandoffSuppressed) {
 					const { binding, guidance, requireRoute } = readDecisionDirection(managed.state_db_path, {
 						factory_id: managed.factory_id, input_id: managed.input_id, attempt_id: managed.attempt_id,
 						task_id: config.task_id, node_id: config.node_id, node_attempt_id: activeKey(config),
@@ -2647,6 +2667,17 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 				const result: BootstrapResult = enrichedArtifacts !== undefined
 					? { ...rawResult, artifacts: enrichedArtifacts }
 					: rawResult;
+				const applyWriteScopeFailure = () => {
+					if (!writeScopeFailureReason) return;
+					result.status = "failure";
+					if (result.summary !== writeScopeFailureReason) {
+						result.summary = writeScopeFailureReason;
+						result.detail = `${writeScopeFailureReason}\n${result.detail}`;
+					}
+					const loop = ownLoop(config);
+					if (loop && result.outputs) delete result.outputs[loop.field];
+				};
+				applyWriteScopeFailure();
 				if (!existing && result.status !== "failure") {
 					const blockers: string[] = [];
 					if (config.output_contract) {
@@ -2684,7 +2715,6 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 						return { isError: true, content: [{ type: "text", text: `Output/verification contract validation failed: ${blockers.join("; ")}` }], details: { status: "error", blockers } };
 					}
 				}
-				const attempt = attemptNumber(config.attempt_id);
 				const initialVerdict = decision?.reviewer === config.instance_id ? reviewVerdict(decision, result) : undefined;
 				if (!existing && config.lanes && decision?.reviewer === config.instance_id && result.status !== "failure" && initialVerdict === "approve") {
 					const gate = evaluateDecisionApprovalRiskLane({
@@ -2735,7 +2765,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 					}
 				}
 				let preparedAfter: ReturnType<typeof prepareLaneSnapshot> | undefined;
-				if (!existing && config.lanes && decision?.reviewer === config.instance_id) {
+				if (!existing && !writeScopeFailureReason && config.lanes && decision?.reviewer === config.instance_id) {
 					try {
 						preparedAfter = prepareLaneSnapshot({
 							sessionDir: config.session_dir,
@@ -2752,21 +2782,6 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 						const msg = `Failed to capture post-attempt risk-lane snapshot: ${errorMessage(error)}`;
 						return { isError: true, content: [{ type: "text", text: msg }], details: { status: "error" } };
 					}
-				}
-				let preparedWriteScope: PreparedWriteScopeCompletion | undefined;
-				if (!existing) {
-					try {
-						preparedWriteScope = prepareWriteScopeCompletion({
-							sessionDir: config.session_dir,
-							projectCwd: config.project_cwd,
-							key: activeKey(config),
-							instanceId: config.instance_id,
-							attemptId: config.attempt_id ?? config.instance_id,
-							mode: writeScopeModeOf(config),
-							allowedPaths: config.write_scope_paths ?? config.write_paths ?? [],
-							snapshotOptions: { ...options.snapshotOptions, fileHashCache: writeScopeHashCache },
-						});
-					} catch { /* warning-only observation best-effort */ }
 				}
 				if (!existing) {
 					let claim: ReturnType<typeof claimOutcome>;
@@ -2809,11 +2824,17 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 					}
 					if (preparedWriteScope) {
 						try {
-							persistPreparedWriteScope(preparedWriteScope);
-						} catch { /* warning-only observation best-effort */ }
+							persistPreparedWriteScope(preparedWriteScope, config.node_id, durableReview);
+						} catch (error) {
+							if (writeScopeModeOf(config) === "blocking") {
+								writeScopeFailureReason = `Write scope unverified: evidence could not be persisted (${errorMessage(error)})`;
+								applyWriteScopeFailure();
+							}
+						}
 					}
 				}
 				const completion = completionRecord(config, result, "pending", existing?.completed_at ?? new Date().toISOString());
+				if (writeScopeFailureReason || writeScopeHandoffSuppressed) completion.handoff_suppression = "write_scope";
 				if (existing?.edge_deliveries) completion.edge_deliveries = { ...existing.edge_deliveries };
 				saveCompletion(path, completion);
 				if (config.version !== 1 && existsSync(join(config.session_dir, "upstream-index.json"))) {
@@ -2844,7 +2865,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 				if (failFastTimer) { clearInterval(failFastTimer); failFastTimer = undefined; }
 				// Deliberately omit contracts.ts's roster fallback: team runs share a roster with no deliverable outbound edges.
 				const outbound = config.outbound_edges ?? (config.successor ? [config.successor] : []);
-				let suppressHandoff = false;
+				let suppressHandoff = Boolean(writeScopeFailureReason) || completion.handoff_suppression === "write_scope";
 				if (loop) {
 					const reviewer = loop.reviewer === config.instance_id;
 					const verdict = reviewer ? reviewVerdict(loop, result) : undefined;
@@ -2919,6 +2940,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 					}
 				}
 
+				if (completion.handoff_suppression === "write_scope") suppressHandoff = true;
 				const deadMembers = !suppressHandoff && loop && (loop.reviewer !== config.instance_id || (result.status === "success" && reviewVerdict(loop, result) === "reject"))
 					? deadLoopMembers(config.session_dir, loop, config.roster ?? [], config.instance_id)
 					: [];
@@ -3036,6 +3058,13 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 					if (loop) park();
 					else ctx.shutdown();
 				};
+				if (completion.handoff_suppression === "write_scope") {
+					completion.delivery = "not_required";
+					delete completion.delivery_error;
+					saveCompletion(path, completion);
+					finishDelivery();
+					return { content: [{ type: "text", text: "Result persisted; blocking Write scope failure has no successor handoff." }], details: { status: "saved" }, terminate: true };
+				}
 				if (config.review_plan || config.topology === "graph" || config.outbound_edges !== undefined) {
 					if (routes.length === 0) {
 						completion.delivery = "not_required";

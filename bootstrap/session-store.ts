@@ -424,6 +424,8 @@ export interface WorkerCompletion {
 	identity?: CompletionIdentity;
 	result: BootstrapResult;
 	delivery: "pending" | "sent" | "not_required" | "failed";
+	/** A blocking scope outcome is a terminal failure, not a deliverable handoff. */
+	handoff_suppression?: "write_scope";
 	delivery_error?: string;
 	/** Per-outbound-edge delivery state for fan-out graphs, keyed by destination instance_id. */
 	edge_deliveries?: Record<string, EdgeDeliveryState>;
@@ -1449,6 +1451,9 @@ export function parseCompletion(raw: unknown, expected: CompletionExpectation): 
 		if (result.status === "success" && !commandEvidenceSupportsSuccess(raw.review_plan, recorded.instance_id, result, evidence)) {
 			throw new Error("command_evidence contradicts claimed success status");
 		}
+	}
+	if (raw.handoff_suppression !== undefined && (raw.handoff_suppression !== "write_scope" || result.status !== "failure")) {
+		throw new Error("malformed result record (handoff_suppression)");
 	}
 	if (raw.edge_deliveries !== undefined) {
 		if (!isRecord(raw.edge_deliveries)) throw new Error("malformed result record (edge_deliveries)");
