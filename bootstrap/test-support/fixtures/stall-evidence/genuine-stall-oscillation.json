@@ -1,0 +1,140 @@
+{
+  "fixture_version": 1,
+  "id": "genuine-stall-oscillation",
+  "provenance": "constructed; no recoverable pilot data exists",
+  "loop": {
+    "field": "verdict",
+    "approve": "approve",
+    "reject": "revise",
+    "max_revisions": 3,
+    "structured_review": true
+  },
+  "description": "Builder changes the tree, the same check keeps failing at the same count, then reverts to the first state.",
+  "reviews": [
+    {
+      "attempt": 1,
+      "builder_summary": "Added BOM handling in tokenizer",
+      "result": {
+        "status": "success",
+        "summary": "BOM input still fails",
+        "detail": "BOM input still fails",
+        "outputs": {
+          "verdict": "revise",
+          "findings": [
+            {
+              "severity": "blocker",
+              "summary": "parseHeader rejects UTF-8 BOM input",
+              "requirement": "Header parsing accepts BOM-prefixed files.",
+              "evidence": "unit: 12 failures with unexpected token U+FEFF.",
+              "resolution": "Strip BOM before tokenizing.",
+              "file": "src/parser.ts",
+              "line": 42
+            }
+          ]
+        }
+      },
+      "evidence": {
+        "repo_state": {
+          "complete": true,
+          "files": {
+            "src/parser.ts": "sha-A"
+          }
+        },
+        "checks": [
+          {
+            "check_id": "unit",
+            "result": "fail",
+            "detail": "12 failed, 88 passed",
+            "failed_count": 12
+          }
+        ]
+      }
+    },
+    {
+      "attempt": 2,
+      "builder_summary": "Moved BOM handling into readFile",
+      "result": {
+        "status": "success",
+        "summary": "BOM input still fails",
+        "detail": "BOM input still fails",
+        "outputs": {
+          "verdict": "revise",
+          "findings": [
+            {
+              "severity": "blocker",
+              "summary": "BOM-prefixed headers are still rejected",
+              "requirement": "Header parsing accepts BOM-prefixed files.",
+              "evidence": "unit: the same 12 tests fail after the move.",
+              "resolution": "Strip BOM before tokenizing, in the shared code path.",
+              "file": "src/parser.ts",
+              "line": 57
+            }
+          ]
+        }
+      },
+      "evidence": {
+        "repo_state": {
+          "complete": true,
+          "files": {
+            "src/parser.ts": "sha-B"
+          }
+        },
+        "checks": [
+          {
+            "check_id": "unit",
+            "result": "fail",
+            "detail": "12 failed, 88 passed",
+            "failed_count": 12
+          }
+        ]
+      }
+    },
+    {
+      "attempt": 3,
+      "builder_summary": "Reverted to the tokenizer approach",
+      "result": {
+        "status": "success",
+        "summary": "BOM input still fails",
+        "detail": "BOM input still fails",
+        "outputs": {
+          "verdict": "revise",
+          "findings": [
+            {
+              "severity": "blocker",
+              "summary": "Header parsing rejects BOM input",
+              "requirement": "Header parsing accepts BOM-prefixed files.",
+              "evidence": "unit: the same 12 tests fail again; src/parser.ts matches the first submission.",
+              "resolution": "Strip BOM before tokenizing and fix the failing tests.",
+              "file": "src/parser.ts",
+              "line": 42
+            }
+          ]
+        }
+      },
+      "evidence": {
+        "repo_state": {
+          "complete": true,
+          "files": {
+            "src/parser.ts": "sha-A"
+          }
+        },
+        "checks": [
+          {
+            "check_id": "unit",
+            "result": "fail",
+            "detail": "12 failed, 88 passed",
+            "failed_count": 12
+          }
+        ]
+      }
+    }
+  ],
+  "expected": {
+    "pairs": [
+      "undetermined",
+      "suspected_stall"
+    ],
+    "flagged": true,
+    "why": "Reviews 1->2: state changed but the failing count stayed 12 -> no improvement evidence and no stall evidence (undetermined; the rule does not flag changed-but-flat). Reviews 2->3: recurrence by file, after-state returned to attempt 1's digest, no check improved -> suspected stall. Blocker wording differs in every review, so wording could not have found it."
+  }
+}

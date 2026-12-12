@@ -1,0 +1,100 @@
+{
+  "fixture_version": 1,
+  "id": "progress-12-to-1",
+  "provenance": "constructed; no recoverable pilot data exists",
+  "loop": {
+    "field": "verdict",
+    "approve": "approve",
+    "reject": "revise",
+    "max_revisions": 3,
+    "structured_review": true
+  },
+  "description": "One failing check drops from 12 failures to 1 across revisions while the blocker keeps pointing at the same file.",
+  "reviews": [
+    {
+      "attempt": 1,
+      "builder_summary": "Added BOM handling",
+      "result": {
+        "status": "success",
+        "summary": "BOM input still fails",
+        "detail": "BOM input still fails",
+        "outputs": {
+          "verdict": "revise",
+          "findings": [
+            {
+              "severity": "blocker",
+              "summary": "parseHeader rejects UTF-8 BOM input",
+              "requirement": "Header parsing accepts BOM-prefixed files.",
+              "evidence": "unit: 12 tests fail with unexpected token U+FEFF.",
+              "resolution": "Strip BOM before tokenizing.",
+              "file": "src/parser.ts",
+              "line": 42
+            }
+          ]
+        }
+      },
+      "evidence": {
+        "repo_state": {
+          "complete": true,
+          "files": {
+            "src/parser.ts": "sha-A"
+          }
+        },
+        "checks": [
+          {
+            "check_id": "unit",
+            "result": "fail",
+            "detail": "12 failed, 88 passed",
+            "failed_count": 12
+          }
+        ]
+      }
+    },
+    {
+      "attempt": 2,
+      "builder_summary": "Strip BOM in tokenizer; handled leading-space case",
+      "result": {
+        "status": "success",
+        "summary": "One BOM case remains",
+        "detail": "One BOM case remains",
+        "outputs": {
+          "verdict": "revise",
+          "findings": [
+            {
+              "severity": "blocker",
+              "summary": "One BOM case still fails in parseHeader",
+              "requirement": "Header parsing accepts BOM-prefixed files.",
+              "evidence": "unit: 1 test fails (BOM followed by CRLF header).",
+              "resolution": "Handle CRLF immediately after the BOM.",
+              "file": "src/parser.ts",
+              "line": 63
+            }
+          ]
+        }
+      },
+      "evidence": {
+        "repo_state": {
+          "complete": true,
+          "files": {
+            "src/parser.ts": "sha-B"
+          }
+        },
+        "checks": [
+          {
+            "check_id": "unit",
+            "result": "fail",
+            "detail": "1 failed, 99 passed",
+            "failed_count": 1
+          }
+        ]
+      }
+    }
+  ],
+  "expected": {
+    "pairs": [
+      "progress"
+    ],
+    "flagged": false,
+    "why": "Blocker recurs on src/parser.ts, but the independent evidence shows the unit check's failing count falling from 12 to 1 with no check regressing, and the tree changed. Progress."
+  }
+}

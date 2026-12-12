@@ -1,0 +1,114 @@
+{
+  "fixture_version": 1,
+  "id": "repeated-text-with-progress",
+  "provenance": "constructed; no recoverable pilot data exists",
+  "loop": {
+    "field": "verdict",
+    "approve": "approve",
+    "reject": "revise",
+    "max_revisions": 3,
+    "structured_review": true
+  },
+  "description": "The reviewer's blocker text is repeated verbatim in both reviews (character-for-character the blocker text of genuine-stall-resubmitted), yet a required check moves from failing to passing.",
+  "reviews": [
+    {
+      "attempt": 1,
+      "builder_summary": "Added BOM handling",
+      "result": {
+        "status": "success",
+        "summary": "BOM input still fails",
+        "detail": "BOM input still fails",
+        "outputs": {
+          "verdict": "revise",
+          "findings": [
+            {
+              "severity": "blocker",
+              "summary": "parseHeader still rejects UTF-8 BOM input",
+              "requirement": "Header parsing accepts BOM-prefixed files (assignment criterion 2).",
+              "evidence": "bun test parser: 12 tests fail with 'unexpected token \\uFEFF'.",
+              "resolution": "Strip a leading BOM before tokenizing in parseHeader.",
+              "file": "src/parser.ts",
+              "line": 42
+            }
+          ]
+        }
+      },
+      "evidence": {
+        "repo_state": {
+          "complete": true,
+          "files": {
+            "src/parser.ts": "sha-A",
+            "src/lint-target.ts": "sha-L1"
+          }
+        },
+        "checks": [
+          {
+            "check_id": "unit",
+            "result": "fail",
+            "detail": "12 failed, 88 passed",
+            "failed_count": 12
+          },
+          {
+            "check_id": "lint",
+            "result": "fail",
+            "detail": "3 problems",
+            "failed_count": 3
+          }
+        ]
+      }
+    },
+    {
+      "attempt": 2,
+      "builder_summary": "Fixed lint problems and BOM edge cases",
+      "result": {
+        "status": "success",
+        "summary": "BOM input still fails",
+        "detail": "BOM input still fails",
+        "outputs": {
+          "verdict": "revise",
+          "findings": [
+            {
+              "severity": "blocker",
+              "summary": "parseHeader still rejects UTF-8 BOM input",
+              "requirement": "Header parsing accepts BOM-prefixed files (assignment criterion 2).",
+              "evidence": "bun test parser: 12 tests fail with 'unexpected token \\uFEFF'.",
+              "resolution": "Strip a leading BOM before tokenizing in parseHeader.",
+              "file": "src/parser.ts",
+              "line": 42
+            }
+          ]
+        }
+      },
+      "evidence": {
+        "repo_state": {
+          "complete": true,
+          "files": {
+            "src/parser.ts": "sha-B",
+            "src/lint-target.ts": "sha-L2"
+          }
+        },
+        "checks": [
+          {
+            "check_id": "unit",
+            "result": "fail",
+            "detail": "9 failed, 91 passed",
+            "failed_count": 9
+          },
+          {
+            "check_id": "lint",
+            "result": "pass",
+            "detail": "0 problems",
+            "failed_count": 0
+          }
+        ]
+      }
+    }
+  ],
+  "expected": {
+    "pairs": [
+      "progress"
+    ],
+    "flagged": false,
+    "why": "Identical blocker wording and file, but lint moved fail -> pass and unit's failing count fell 12 -> 9 with no regression. The repeated text carries no evidence of a stall."
+  }
+}

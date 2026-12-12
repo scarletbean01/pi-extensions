@@ -1,0 +1,167 @@
+{
+  "fixture_version": 1,
+  "id": "shrinking-set-without-progress",
+  "provenance": "constructed; no recoverable pilot data exists",
+  "loop": {
+    "field": "verdict",
+    "approve": "approve",
+    "reject": "revise",
+    "max_revisions": 3,
+    "structured_review": true
+  },
+  "description": "The set of blockers shrinks 3 -> 2 -> 1 while the failing check count never moves and the tree keeps changing.",
+  "reviews": [
+    {
+      "attempt": 1,
+      "builder_summary": "Added BOM handling",
+      "result": {
+        "status": "success",
+        "summary": "Three problems",
+        "detail": "Three problems",
+        "outputs": {
+          "verdict": "revise",
+          "findings": [
+            {
+              "severity": "blocker",
+              "summary": "parseHeader still rejects UTF-8 BOM input",
+              "requirement": "Header parsing accepts BOM-prefixed files (assignment criterion 2).",
+              "evidence": "bun test parser: 12 tests fail with 'unexpected token \\uFEFF'.",
+              "resolution": "Strip a leading BOM before tokenizing in parseHeader.",
+              "file": "src/parser.ts",
+              "line": 42
+            },
+            {
+              "severity": "blocker",
+              "summary": "Tokenizer leaks state between files",
+              "requirement": "Tokenizer is reentrant.",
+              "evidence": "unit: shared state asserted in 4 tests.",
+              "resolution": "Reset state per call.",
+              "file": "src/tokenizer.ts",
+              "line": 10
+            },
+            {
+              "severity": "blocker",
+              "summary": "Error messages omit line numbers",
+              "requirement": "Errors name their line.",
+              "evidence": "unit: 2 tests assert line text.",
+              "resolution": "Add line numbers.",
+              "file": "src/errors.ts",
+              "line": 5
+            }
+          ]
+        }
+      },
+      "evidence": {
+        "repo_state": {
+          "complete": true,
+          "files": {
+            "src/parser.ts": "sha-A"
+          }
+        },
+        "checks": [
+          {
+            "check_id": "unit",
+            "result": "fail",
+            "detail": "12 failed, 88 passed",
+            "failed_count": 12
+          }
+        ]
+      }
+    },
+    {
+      "attempt": 2,
+      "builder_summary": "Reworked tokenizer reset",
+      "result": {
+        "status": "success",
+        "summary": "Two problems",
+        "detail": "Two problems",
+        "outputs": {
+          "verdict": "revise",
+          "findings": [
+            {
+              "severity": "blocker",
+              "summary": "parseHeader still rejects UTF-8 BOM input",
+              "requirement": "Header parsing accepts BOM-prefixed files (assignment criterion 2).",
+              "evidence": "bun test parser: 12 tests fail with 'unexpected token \\uFEFF'.",
+              "resolution": "Strip a leading BOM before tokenizing in parseHeader.",
+              "file": "src/parser.ts",
+              "line": 42
+            },
+            {
+              "severity": "blocker",
+              "summary": "Error messages omit line numbers",
+              "requirement": "Errors name their line.",
+              "evidence": "unit: 2 tests assert line text.",
+              "resolution": "Add line numbers.",
+              "file": "src/errors.ts",
+              "line": 5
+            }
+          ]
+        }
+      },
+      "evidence": {
+        "repo_state": {
+          "complete": true,
+          "files": {
+            "src/parser.ts": "sha-B"
+          }
+        },
+        "checks": [
+          {
+            "check_id": "unit",
+            "result": "fail",
+            "detail": "12 failed, 88 passed",
+            "failed_count": 12
+          }
+        ]
+      }
+    },
+    {
+      "attempt": 3,
+      "builder_summary": "Reworked error formatting",
+      "result": {
+        "status": "success",
+        "summary": "One problem",
+        "detail": "One problem",
+        "outputs": {
+          "verdict": "revise",
+          "findings": [
+            {
+              "severity": "blocker",
+              "summary": "parseHeader still rejects UTF-8 BOM input",
+              "requirement": "Header parsing accepts BOM-prefixed files (assignment criterion 2).",
+              "evidence": "bun test parser: 12 tests fail with 'unexpected token \\uFEFF'.",
+              "resolution": "Strip a leading BOM before tokenizing in parseHeader.",
+              "file": "src/parser.ts",
+              "line": 42
+            }
+          ]
+        }
+      },
+      "evidence": {
+        "repo_state": {
+          "complete": true,
+          "files": {
+            "src/parser.ts": "sha-C"
+          }
+        },
+        "checks": [
+          {
+            "check_id": "unit",
+            "result": "fail",
+            "detail": "12 failed, 88 passed",
+            "failed_count": 12
+          }
+        ]
+      }
+    }
+  ],
+  "expected": {
+    "pairs": [
+      "undetermined",
+      "undetermined"
+    ],
+    "flagged": false,
+    "why": "The blocker set shrinks, but the unit check's failing count stays 12 throughout, so shrinkage is not evidence of progress. The tree changed every time, so it is not evidence of a stall either: the rule makes no determination. Whether changed-but-flat should ever flag is deliberately left to real data."
+  }
+}

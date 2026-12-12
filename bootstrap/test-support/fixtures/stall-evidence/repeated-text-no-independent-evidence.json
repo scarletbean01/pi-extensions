@@ -1,0 +1,76 @@
+{
+  "fixture_version": 1,
+  "id": "repeated-text-no-independent-evidence",
+  "provenance": "constructed; no recoverable pilot data exists",
+  "loop": {
+    "field": "verdict",
+    "approve": "approve",
+    "reject": "revise",
+    "max_revisions": 3,
+    "structured_review": true
+  },
+  "description": "The blocker text repeats verbatim and no independent evidence was recorded (no check records, no complete snapshot).",
+  "reviews": [
+    {
+      "attempt": 1,
+      "builder_summary": "Added BOM handling",
+      "result": {
+        "status": "success",
+        "summary": "BOM input still fails",
+        "detail": "BOM input still fails",
+        "outputs": {
+          "verdict": "revise",
+          "findings": [
+            {
+              "severity": "blocker",
+              "summary": "parseHeader still rejects UTF-8 BOM input",
+              "requirement": "Header parsing accepts BOM-prefixed files (assignment criterion 2).",
+              "evidence": "bun test parser: 12 tests fail with 'unexpected token \\uFEFF'.",
+              "resolution": "Strip a leading BOM before tokenizing in parseHeader.",
+              "file": "src/parser.ts",
+              "line": 42
+            }
+          ]
+        }
+      },
+      "evidence": {
+        "repo_state": null,
+        "checks": []
+      }
+    },
+    {
+      "attempt": 2,
+      "builder_summary": "Adjusted BOM handling",
+      "result": {
+        "status": "success",
+        "summary": "BOM input still fails",
+        "detail": "BOM input still fails",
+        "outputs": {
+          "verdict": "revise",
+          "findings": [
+            {
+              "severity": "blocker",
+              "summary": "parseHeader still rejects UTF-8 BOM input",
+              "requirement": "Header parsing accepts BOM-prefixed files (assignment criterion 2).",
+              "evidence": "bun test parser: 12 tests fail with 'unexpected token \\uFEFF'.",
+              "resolution": "Strip a leading BOM before tokenizing in parseHeader.",
+              "file": "src/parser.ts",
+              "line": 42
+            }
+          ]
+        }
+      },
+      "evidence": {
+        "repo_state": null,
+        "checks": []
+      }
+    }
+  ],
+  "expected": {
+    "pairs": [
+      "undetermined"
+    ],
+    "flagged": false,
+    "why": "Repetition alone is not evidence of a stall; with no verification records or repository snapshot to compare, the correct output is no determination (not a flag, not a progress claim)."
+  }
+}

@@ -1,0 +1,107 @@
+{
+  "fixture_version": 1,
+  "id": "genuine-stall-resubmitted",
+  "provenance": "constructed; no recoverable pilot data exists",
+  "loop": {
+    "field": "verdict",
+    "approve": "approve",
+    "reject": "revise",
+    "max_revisions": 3,
+    "structured_review": true
+  },
+  "description": "Builder resubmits a byte-identical tree after a rejection; the same check keeps failing with the same count.",
+  "reviews": [
+    {
+      "attempt": 1,
+      "builder_summary": "Added BOM handling",
+      "result": {
+        "status": "success",
+        "summary": "BOM input still fails",
+        "detail": "BOM input still fails",
+        "outputs": {
+          "verdict": "revise",
+          "findings": [
+            {
+              "severity": "blocker",
+              "summary": "parseHeader still rejects UTF-8 BOM input",
+              "requirement": "Header parsing accepts BOM-prefixed files (assignment criterion 2).",
+              "evidence": "bun test parser: 12 tests fail with 'unexpected token \\uFEFF'.",
+              "resolution": "Strip a leading BOM before tokenizing in parseHeader.",
+              "file": "src/parser.ts",
+              "line": 42
+            },
+            {
+              "severity": "advisory",
+              "summary": "Consider renaming tmp to buffer",
+              "file": "src/parser.ts"
+            }
+          ]
+        }
+      },
+      "evidence": {
+        "repo_state": {
+          "complete": true,
+          "files": {
+            "src/parser.ts": "sha-A",
+            "test/parser.test.ts": "sha-T"
+          }
+        },
+        "checks": [
+          {
+            "check_id": "unit",
+            "result": "fail",
+            "detail": "12 failed, 88 passed",
+            "failed_count": 12
+          }
+        ]
+      }
+    },
+    {
+      "attempt": 2,
+      "builder_summary": "Re-checked the BOM handling; no further edits needed",
+      "result": {
+        "status": "success",
+        "summary": "BOM input still fails",
+        "detail": "BOM input still fails",
+        "outputs": {
+          "verdict": "revise",
+          "findings": [
+            {
+              "severity": "blocker",
+              "summary": "parseHeader still rejects UTF-8 BOM input",
+              "requirement": "Header parsing accepts BOM-prefixed files (assignment criterion 2).",
+              "evidence": "bun test parser: 12 tests fail with 'unexpected token \\uFEFF'.",
+              "resolution": "Strip a leading BOM before tokenizing in parseHeader.",
+              "file": "src/parser.ts",
+              "line": 42
+            }
+          ]
+        }
+      },
+      "evidence": {
+        "repo_state": {
+          "complete": true,
+          "files": {
+            "src/parser.ts": "sha-A",
+            "test/parser.test.ts": "sha-T"
+          }
+        },
+        "checks": [
+          {
+            "check_id": "unit",
+            "result": "fail",
+            "detail": "12 failed, 88 passed",
+            "failed_count": 12
+          }
+        ]
+      }
+    }
+  ],
+  "expected": {
+    "pairs": [
+      "suspected_stall"
+    ],
+    "flagged": true,
+    "why": "Recurrence by file (src/parser.ts) is present in both reviews; the after-state of attempt 2 is byte-identical to attempt 1 and no check improved. The wording is identical, but the independent evidence (identical repository state, unchanged failing count) is what makes it a stall."
+  }
+}
