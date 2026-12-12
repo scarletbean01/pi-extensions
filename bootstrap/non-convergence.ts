@@ -152,7 +152,8 @@ export function readPair(attempts: AttemptEvidence[], index: number): PairReadin
 		if (!matches) {
 			for (const earlier of attempts.slice(0, index - 1).reverse()) {
 				const shared = comparableChecks(earlier, next);
-				if (shared.length > 0 && sameStateOver(earlier, next, shared)) { matches = earlier; break; }
+				// The earlier attempt must have evidence for every check the k−1↔k comparison rests on; a check it lacks is not a match on a subset.
+				if (shared.length > 0 && common.every(id => shared.includes(id)) && sameStateOver(earlier, next, shared)) { matches = earlier; break; }
 			}
 		}
 		if (matches) {

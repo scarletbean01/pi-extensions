@@ -98,6 +98,13 @@ test("missing, incomplete or non-comparable evidence is undetermined, never a su
 	const a2 = evidenceOf(fixtures.find(f => f.id === "genuine-stall-oscillation")!)[1]!;
 	assert.equal(readAllPairs([withLint(a1!, null), withLint(a2, { x: "1" }), withLint(a3!, { x: "1" })])[1]!.classification, "undetermined");
 	assert.equal(readAllPairs([withLint(a1!, { x: "1" }), withLint(a2, { x: "2" }), withLint(a3!, { x: "1" })])[1]!.classification, "suspected_stall", "control: fully established return flags");
+	// Absent (not merely unestablished) check: attempt 1 has no evidence about `u`, so attempt 3 cannot "return" to it on `a` alone.
+	const mk = (attempt: number, checks: Record<string, Record<string, string>>): AttemptEvidence => ({
+		attempt, structured_rejection: true, blocker_files: ["src/parser.ts"],
+		checks: new Map(Object.entries(checks).map(([id, state]): [string, CheckEvidence] => [id, { result: "fail", scope_kind: "conservative", scope: undefined, state }])),
+	});
+	assert.equal(readAllPairs([mk(1, { a: { f: "1" } }), mk(2, { a: { f: "2" }, u: { g: "2" } }), mk(3, { a: { f: "1" }, u: { g: "3" } })])[1]!.classification, "undetermined");
+	assert.equal(readAllPairs([mk(1, { a: { f: "1" }, u: { g: "3" } }), mk(2, { a: { f: "2" }, u: { g: "2" } }), mk(3, { a: { f: "1" }, u: { g: "3" } })])[1]!.classification, "suspected_stall", "control: the earlier attempt covers every shared check");
 	const notRejection = base.map((attempt, i) => i !== 1 ? attempt : { ...attempt, structured_rejection: false });
 	assert.equal(readAllPairs(notRejection)[0]!.classification, "undetermined");
 });
