@@ -6,6 +6,8 @@
 
 **Status:** ready-for-agent
 
+**Evidence record:** [stall-evidence.md](../stall-evidence.md) holds the pilot review, replayable histories, and the proposed (not yet agreed) rule; the gate is still open.
+
 - [ ] Review the pilot's actual Verdicts, saved findings, and available evidence. Distinguish what was observed from cases the pilot did not encounter; do not use one pilot to infer revision savings.
 - [ ] Collect or construct replayable structured-review histories for a genuine stall and for a recurring blocker with meaningful progress, such as a failing check dropping from 12 failures to one. Explain what independent evidence makes each example a stall or progress. Include a repeated-text case without evidence of a stall.
 - [ ] Record the supported way to recognize a recurring blocker and distinguish meaningful progress from a stall, and get agreement before marking this gate complete. Do not treat wording or repeating or shrinking blocker sets as sufficient, or introduce stable finding IDs or a diff fingerprint without evidence.
