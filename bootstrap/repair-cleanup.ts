@@ -39,7 +39,7 @@ import {
 	assertSimpleIdentifier, atomicJson, atomicText, checkAbort, commandProcessGroupPath, delay, dependencyPolicyOf,
 	dispositionPath, dispositionRecord, errorMessage, expectationFor, inboundEdgesOf,
 	killProcessGroup, lockHeld, nodeLabel, parseCommandProcessGroupRecord, parseCompletion,
-	parseDisposition, parseWorkerReady, pathEntryExists, processAlive, processGroupAlive,
+	parseDisposition, parseWorkerConfig, parseWorkerReady, pathEntryExists, processAlive, processGroupAlive,
 	publishExclusive, readJson, readRegularJsonNoSymlink, readyPath, resultPath, unknownAllowedSkills, withRunLock,
 	type AgentLaunch, type BootstrapManifest, type BootstrapResult, type Disposition,
 	type ReportEntry,
@@ -466,6 +466,23 @@ export async function closeOwnedEntries(
 	return { closed };
 }
 
+const DEFAULT_READY_TIMEOUT_MS = 60_000;
+
+function targetReadyTimeoutMs(manifest: BootstrapManifest, loop: ReviewLoop): number {
+	try {
+		const configPath = join(manifest.session_dir, `${loop.target}.config.json`);
+		const config = parseWorkerConfig(readRegularJsonNoSymlink<unknown>(configPath, "target worker config"));
+		if (config.task_id !== manifest.task_id || config.token !== manifest.token || config.instance_id !== loop.target) {
+			return DEFAULT_READY_TIMEOUT_MS;
+		}
+		return Number.isSafeInteger(config.ready_timeout_ms) && config.ready_timeout_ms >= 100
+			? config.ready_timeout_ms
+			: DEFAULT_READY_TIMEOUT_MS;
+	} catch {
+		return DEFAULT_READY_TIMEOUT_MS;
+	}
+}
+
 function recordFallbackStartupFailure(
 	manifest: BootstrapManifest,
 	loop: ReviewLoop,
@@ -576,7 +593,7 @@ async function fenceOriginalBuilder(
 		} catch (error) {
 			return { ok: false, reason: `Unreadable readiness record for original builder ${loop.target}: ${errorMessage(error)}` };
 		}
-		const waitEnd = Date.now() + Math.min(1000, manifest.ready_timeout_ms ?? 1000);
+		const waitEnd = Date.now() + Math.min(1000, targetReadyTimeoutMs(manifest, loop));
 		while (processAlive(ready) && Date.now() < waitEnd) {
 			await delay(deps.pollMs ?? 20, signal);
 		}
@@ -783,7 +800,7 @@ async function advanceEscalations(
 			};
 			updateEscalation(dir, manifest.task_id, loop, () => launchedHandle);
 
-			const deadline = deps.now() + manifest.ready_timeout_ms;
+			const deadline = deps.now() + targetReadyTimeoutMs(manifest, loop);
 			const rdyFile = readyPath(dir, esc.fallback_instance_id);
 			const scopedErr = join(dir, `${fbAttemptId}.error.json`);
 			const bareErr = join(dir, `${esc.fallback_instance_id}.error.json`);

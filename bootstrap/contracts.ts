@@ -967,7 +967,7 @@ export function formatPeerDataSection(params: {
 		const predNode = predMember?.node_id ?? config.predecessor ?? "predecessor";
 		const predLoop = config.predecessor ? reviewLoopFor(config.review_plan, config.predecessor) : undefined;
 		const predAttemptId = config.predecessor ? attemptKey(config.review_plan, config.predecessor, config.predecessor_attempt) : undefined;
-		const structuredPreview = predLoop?.reviewer === config.predecessor && predLoop.structured_review
+		const structuredPreview = predLoop !== undefined && predLoop.reviewer === config.predecessor && predLoop.structured_review
 			? { reviewerNodeId: predNode, ...(predAttemptId ? { attemptId: predAttemptId } : {}) }
 			: undefined;
 		const header = predecessorLabel ?? `Predecessor result (${predNode})`;

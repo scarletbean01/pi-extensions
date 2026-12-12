@@ -4,6 +4,7 @@ import test from "node:test";
 import { join } from "node:path";
 import { buildMarkdownReport, formatReportDigest, formatRunOutcome } from "./reporting.ts";
 import { escalationPath, readEscalation, reviewBudgetSummary, revisionCapacity } from "./review-loop.ts";
+import { lockHeld, readJson, type WorkerConfig } from "./session-store.ts";
 import { model, notification, serviceFixture, workerFromConfig } from "./test-support/chain-fixture.ts";
 
 type Fixture = ReturnType<typeof serviceFixture>;
@@ -69,6 +70,53 @@ const reject = (w: Worker, summary: string) => w.complete({
 	status: "success", summary, detail: summary, outputs: { verdict: "changes_requested", findings: [blocker(summary)] },
 });
 const ordinaryReject = (w: Worker, summary: string) => w.complete({ status: "success", summary, detail: summary, outputs: { verdict: "changes_requested" } });
+
+test("a fallback that never acknowledges readiness times out, reports needs_attention, and releases the run lock", async t => {
+	const f = serviceFixture(t, ["implementer", "reviewer", "stronger"], { neverAcknowledgeFallback: true });
+	writeStronger(f);
+	const run = await f.service.generate({
+		topology: "chain",
+		task: "Fallback readiness timeout",
+		project_cwd: f.cwd,
+		cleanup: "manual",
+		agents: [
+			{ node_id: "build", persona: "implementer", sub_task: "Build" },
+			{
+				node_id: "review", persona: "reviewer", sub_task: "Review",
+				decision: { on_reject: "build", max_revisions: 1, structured_review: true, fallback: { persona: "stronger" } },
+			},
+		],
+	}, model);
+	const buildEntry = run.pane_manifest.find(entry => entry.node_id === "build")!;
+	const reviewEntry = run.pane_manifest.find(entry => entry.node_id === "review")!;
+	const build = workerFromConfig(t, join(run.session_dir, `${buildEntry.instance_id}.config.json`));
+	const review = workerFromConfig(t, join(run.session_dir, `${reviewEntry.instance_id}.config.json`));
+	f.onTabClose.set(buildEntry.tab_id!, () => build.shutdown("quit"));
+	f.onTabClose.set(reviewEntry.tab_id!, () => review.shutdown("quit"));
+	await build.start();
+	await review.start();
+	await build.beforeStart();
+	await build.complete({ status: "success", summary: "Build", detail: "Build" });
+	await deliver(build, review);
+	await reject(review, "Still blocked");
+	await deliver(review, build);
+	await build.complete({ status: "success", summary: "Revision", detail: "Revision" });
+	await deliver(build, review);
+	await reject(review, "Still blocked after revision");
+
+	const targetConfigPath = join(run.session_dir, `${buildEntry.instance_id}.config.json`);
+	const targetConfig = readJson<WorkerConfig>(targetConfigPath);
+	writeFileSync(targetConfigPath, JSON.stringify({ ...targetConfig, ready_timeout_ms: 100 }));
+	const startedAt = Date.now();
+	const status = await f.service.statusWithCleanup(run.task_id, f.cwd, undefined, AbortSignal.timeout(1_000));
+
+	const escalation = readEscalation(run.session_dir, run.task_id, run.review_plan!.loops[0]!);
+	assert.equal(escalation?.phase, "uncertain");
+	assert.match(escalation?.error ?? "", /Fallback readiness timeout/);
+	assert.equal(status.outcome.state, "needs_attention");
+	assert.ok(Date.now() - startedAt < 1_000, "fallback readiness deadline must fire promptly");
+	assert.equal(lockHeld(join(f.service.store.indexRoot, run.task_id)), false, "run lock is released after uncertain startup is recorded");
+});
 
 test("a competing ordinary loop cannot consume the protected pair; budget exhaustion before loop_limit reports run_budget and launches no fallback", async t => {
 	const x = await mixedRun(t, { cap: 10, ordinaryRevisions: 3, name: "Competing loop vs protected fallback capacity" });

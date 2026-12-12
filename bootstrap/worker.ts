@@ -377,10 +377,11 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 		const loop = ownLoop(cfg);
 		if (isFallbackInstance(loop, cfg.instance_id)) {
 			const targetRoster = cfg.roster?.find(item => item.instance_id === loop.target);
+			if (!targetRoster) return { cancelled: false, error: `Missing fallback target ${loop.target} from the persisted roster` };
 			const targetExpected: CancelIdentity = {
 				run_id: cfg.task_id,
-				node_id: targetRoster?.node_id ?? cfg.node_id,
-				...(targetRoster?.persona_name ? { persona_name: targetRoster.persona_name } : {}),
+				node_id: targetRoster.node_id,
+				persona_name: targetRoster.persona_name,
 				instance_id: loop.target,
 			};
 			const targetCancel = readCancelRecordSafe(cfg.session_dir, targetExpected);
@@ -2306,19 +2307,21 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 				? { predecessorLabel: `Latest review findings (${sourceNodeId ?? loop.reviewer}, ${sourceAttemptId})` }
 				: {}),
 		});
-		const historyEntries = isLoopRevision
+		const historyLoop = isLoopRevision ? loop : undefined;
+		const fallbackInstanceId = historyLoop?.fallback?.instance_id;
+		const historyEntries = historyLoop
 			? upstreamIndex?.entries.filter(entry =>
 				(entry.instance_id === config!.instance_id ||
-					entry.instance_id === loop.reviewer ||
-					(isFallbackWorker && entry.instance_id === loop.target) ||
-					(loop.fallback?.instance_id !== undefined && entry.instance_id === loop.fallback.instance_id)) &&
+					entry.instance_id === historyLoop.reviewer ||
+					(isFallbackWorker && entry.instance_id === historyLoop.target) ||
+					(fallbackInstanceId !== undefined && entry.instance_id === fallbackInstanceId)) &&
 				entry.attempt_id !== sourceAttemptId,
 			)
 			: undefined;
 		const historyLines = historyEntries?.length
 			? historyEntries.map(entry =>
 				`- ${entry.node_id} (${entry.attempt_id}): ${entry.status} — ${truncateUtf8(entry.summary, 160).text}` +
-				(entry.instance_id === loop.reviewer ? ` (${loop.field}=${truncateUtf8(JSON.stringify(entry.outputs?.[loop.field]) ?? "unavailable", 80).text})` : ""),
+				(entry.instance_id === historyLoop?.reviewer ? ` (${historyLoop?.field}=${truncateUtf8(JSON.stringify(entry.outputs?.[historyLoop.field]) ?? "unavailable", 80).text})` : ""),
 			)
 			: undefined;
 		const historySection = historyLines?.length

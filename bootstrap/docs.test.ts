@@ -26,6 +26,9 @@ const viewerDocPath = join(repoRoot, "docs", "factory-web-viewer.md");
 const viewerDoc = readFileSync(viewerDocPath, "utf8");
 const factoryLaunchDoc = readFileSync(join(repoRoot, "docs", "factory-launch.md"), "utf8");
 const glossary = readFileSync(join(repoRoot, "GLOSSARY.md"), "utf8");
+const decisionsSource = readFileSync(join(bootstrapDir, "decisions.ts"), "utf8");
+const planningSource = readFileSync(join(bootstrapDir, "planning.ts"), "utf8");
+const reportingSource = readFileSync(join(bootstrapDir, "reporting.ts"), "utf8");
 
 function registeredDispatcherSurface() {
 	const tools = new Map<string, { name: string; description: string; parameters: unknown }>();
@@ -200,6 +203,35 @@ test("README documents graph topology, decisions, limits, cleanup and /bootgraph
 	assert.match(readme, /observes the cancellation signal/i);
 
 	assertNoStaleGraphUnavailability(readme, "README.md");
+});
+
+test("README fallback capacity and suspicion claims stay aligned with runtime policy", () => {
+	const fallbackBonusMatch = /derivedTotal \+= revisions\.value \* loop_body\.length \+ \(fallbackPersona !== undefined \? (\d+) : 0\);/.exec(decisionsSource);
+	const minimumFormulaMatch = /const minRequired = nodes\.length \+ fd\.max_revisions \* fd\.loop_body\.length \+ (\d+);/.exec(decisionsSource);
+	const defaultRevisionsMatch = /decision\.max_revisions, (\d+)\);/.exec(decisionsSource);
+	assert.ok(fallbackBonusMatch, "Could not find the fallback attempt contribution in decisions.ts");
+	assert.ok(minimumFormulaMatch, "Could not find the fallback minimum formula in decisions.ts");
+	assert.ok(defaultRevisionsMatch, "Could not find the built-in revision default in decisions.ts");
+	const fallbackBonus = Number(fallbackBonusMatch[1]);
+	const defaultRevisions = Number(defaultRevisionsMatch[1]);
+	const tenAttemptExample = 2 + defaultRevisions * 2 + fallbackBonus;
+	assert.equal(Number(minimumFormulaMatch[1]), fallbackBonus, "built-in and minimum formulas must account for the same fallback pass");
+	assert.equal(tenAttemptExample, 10, "the bare two-Agent, two-node example must remain ten Attempts");
+	assert.ok(decisionsSource.includes("let derivedTotal = nodes.length;"), "built-in cap must start with every planned node");
+	assert.ok(readme.includes(`node_count + max_revisions × loop_body.length + ${fallbackBonus}`), "README fallback minimum formula drifted from decisions.ts");
+	assert.ok(readme.includes(`i.e. \`${tenAttemptExample}\` for a bare builder/reviewer pair with three revisions`), "README ten-Attempt example drifted from the code defaults");
+
+	const oneLoopError = /throw new Error\("(at most one escalating loop \(decision\.fallback\) is supported per run)[^"]*"\)/.exec(decisionsSource)?.[1];
+	assert.ok(oneLoopError, "Could not find the one-escalating-loop error in decisions.ts");
+	assert.ok(readme.toLowerCase().includes(oneLoopError.toLowerCase()), "README must preserve the one-escalating-loop rule from decisions.ts");
+	const factoryRefusal = /throw new Error\("[^"]*(Factory publication rejects decision\.fallback)"\)/.exec(planningSource)?.[1];
+	assert.ok(factoryRefusal, "Could not find the Factory refusal error in planning.ts");
+	assert.ok(readme.replaceAll("`", "").includes(factoryRefusal), "README must document the Factory refusal from planning.ts");
+
+	const reportOnlyLine = /return `(Non-convergence suspected \(report-only suspicion, not a Verdict; the Run is unchanged\))/.exec(reportingSource)?.[1];
+	assert.ok(reportOnlyLine, "Could not find the report-only suspicion label in reporting.ts");
+	assert.ok(readme.includes(reportOnlyLine), "README must state the report-only label used by the generated line");
+	assert.match(readme, /Non-convergence suspicion \(report-only\)/);
 });
 
 test("docs/factory-guide.md matches actual registered /factory commands, tool limits, and safety disclosures", () => {

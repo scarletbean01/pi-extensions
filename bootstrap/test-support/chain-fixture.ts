@@ -19,7 +19,7 @@ const { default: registerWorker } = await import("../worker.ts");
 
 interface FakeTab { tab_id: string; pane_id: string; terminal_id: string; label: string; cwd: string }
 
-export function serviceFixture(t: test.TestContext, personas: Iterable<string> = ["first", "second"], options: { signalWorker?: ConstructorParameters<typeof BootstrapService>[0]["signalWorker"]; independentStateRoots?: boolean } = {}) {
+export function serviceFixture(t: test.TestContext, personas: Iterable<string> = ["first", "second"], options: { signalWorker?: ConstructorParameters<typeof BootstrapService>[0]["signalWorker"]; independentStateRoots?: boolean; neverAcknowledgeFallback?: boolean } = {}) {
 	const root = mkdtempSync(join(tmpdir(), "bootstrap-handoff-service-test-"));
 	t.after(() => rmSync(root, { recursive: true, force: true }));
 	const cwd = join(root, "project");
@@ -61,6 +61,7 @@ export function serviceFixture(t: test.TestContext, personas: Iterable<string> =
 			const sessionDir = join(cwd, ".pi", "agent-sessions", task);
 			const config = readJson<WorkerConfig>(join(sessionDir, `${instance}.config.json`));
 			configs.push(config);
+			if (options.neverAcknowledgeFallback && instance.endsWith("-fallback")) return ok();
 			const ready = {
 				task_id: task,
 				token: config.token,

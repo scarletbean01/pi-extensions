@@ -139,7 +139,7 @@ The state of an active **Parent node** whose **Attempt** is blocked awaiting the
 _Avoid_: Parked (for an active parent awaiting children), child pause, suspended parent
 
 **Attempt**:
-One execution of a **Node**. An ordinary revision uses the same **Agent**; **Model escalation** uses a fresh one for the same Node.
+One execution of a **Node**. An ordinary revision uses the same **Agent**; **Model escalation** uses a fresh one for the same Node. A Factory **Launch attempt** is distinct and can end before any Node is admitted.
 _Avoid_: Retry, try, run (for a single execution)
 
 **Attempt output**:
@@ -175,7 +175,7 @@ A review finding worth recording that does not prevent the work from proceeding 
 _Avoid_: Blocker finding, revision request, approval verdict
 
 **Non-convergence suspicion**:
-A report-only notice that a structured review loop may not be making progress, shown with the evidence behind it: two consecutive rejections whose Blockers recur in the same file, a repository state across the checks compared that is identical to the previous attempt's or returns to an earlier attempt's, and no check improving. It is not a **Verdict**, route, stop, charge or **Run** outcome, and insufficient evidence never produces one.
+A report-only notice that a structured review loop may not be making progress, shown with the evidence behind it: two consecutive rejections whose Blockers recur in the same file, a repository state across the checks compared that is identical to the previous attempt's or returns to an earlier attempt's, and no check improving. Verification evidence must come from the builder's attempts; checks recorded only by the reviewer do not count. It is not a **Verdict**, route, stop, charge or **Run** outcome, and insufficient evidence never produces one.
 _Avoid_: Stalled (the liveness diagnosis of an **Agent** with no recent activity), stall verdict, non-convergence failure
 
 **Non-convergence diagnostic**:
@@ -195,7 +195,7 @@ The nodes from a feedback edge's target forward to its decision node, inclusive;
 _Avoid_: Cycle, loop (for the set of nodes)
 
 **Model escalation**:
-A planned continuation of a **Run** in which a fresh fallback **Agent** takes up the existing assignment with its saved review history after the ordinary review loop cannot continue.
+A planned continuation of a **Run** in which, when an opted-in structured review loop reaches its revision limit on a valid rejection, a fresh fallback **Agent** takes up the existing assignment with its saved review history.
 _Avoid_: Model swap, ordinary revision, Factory input retry
 
 **Parked**:

@@ -37,7 +37,7 @@ Judge difficulty per ticket and per fix round. State the chosen tier.
 - Work only in your own worktree and the ticket scope. Update related docs. No unrelated reformatting or persisted-format changes.
 - Add regression tests at existing seams. Wrap test runs in `timeout`.
 - Run focused tests, strict typecheck, the deterministic suite and `git diff --check`.
-- Compare diagnostics to the baseline. No allowlists, `any` or type suppressions.
+- Compare diagnostics to the baseline pinned to the ticket or effort's base SHA; fix every new diagnostic before merge. Never reset the baseline mid-effort. No allowlists, `any` or type suppressions.
 - Rerun known flakes alone. Never call an unverified item a pass.
 - Make new commits: no amend, no push, no stray files, no done mark.
 - Report the exact SHA, evidence per criterion, test results and unverified items. Stay available.
@@ -54,7 +54,7 @@ Judge difficulty per ticket and per fix round. State the chosen tier.
 ## Verify and land
 
 1. Integrate a moved target into the ticket branch. Delegate conflict resolution and re-review material changes.
-2. Rerun typecheck and the deterministic suite on the reviewed branch. Note baseline and flake results explicitly.
+2. Rerun typecheck against the baseline pinned to the ticket or effort's base SHA and fix every new diagnostic before merge; rerun the deterministic suite on the reviewed branch. Note baseline and flake results explicitly.
 3. Tick only verified criteria, mark the ticket done in the tracker, record evidence and follow-ups, and commit the status update.
 4. Fast-forward the intended target with `git merge --ff-only`. Rerun typecheck. Preserve unrelated edits. Do not push unless asked.
 5. Remove the clean worktree and temporary branch. Resolve current IDs, then close only the tabs you own. Keep scratch evidence.
