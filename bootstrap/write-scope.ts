@@ -396,6 +396,7 @@ export function prepareWriteScopeCompletion(options: {
 	snapshotOptions?: SnapshotOptions;
 	nowIso?: () => string;
 	observationError?: string;
+	checkObservation?: () => string | undefined;
 }): PreparedWriteScopeCompletion {
 	const nowIso = options.nowIso ? options.nowIso() : new Date().toISOString();
 	const outPath = writeScopePath(options.sessionDir, options.key);
@@ -514,7 +515,8 @@ export function prepareWriteScopeCompletion(options: {
 	}
 
 	const changedPaths = diffSnapshots(before.snapshot.files, after.files);
-	if (options.observationError) {
+	const observationError = options.observationError ?? options.checkObservation?.();
+	if (observationError) {
 		return {
 			path: outPath,
 			record: {
@@ -534,7 +536,8 @@ export function prepareWriteScopeCompletion(options: {
 					changed_paths: changedPaths,
 					violations: [],
 					attributable: false,
-					reason: options.observationError,
+					reason: observationError,
+					...(concurrentWriters.length > 0 ? { concurrent_writers: concurrentWriters } : {}),
 				},
 			},
 		};

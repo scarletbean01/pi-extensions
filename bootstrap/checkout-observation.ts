@@ -4,21 +4,27 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { mkdirSync, realpathSync, rmSync, statSync } from "node:fs";
 import {
-	atomicJson, delay, pathEntryExists, processAlive, processGroupAlive, processStartTime, readJson, withSyncRunLock,
+	atomicJson, delay, parseWorkerConfig, pathEntryExists, processAlive, processGroupAlive, processStartTime, readRegularJsonNoSymlink, withSyncRunLock, type WorkerConfig,
 } from "./session-store.ts";
+import { readFinalization, reviewLoopFor } from "./review-loop.ts";
+import { evaluateOwnershipDependencies } from "./ownership.ts";
 
 export type CheckoutObservationMode = "shared" | "exclusive";
 
 export interface CheckoutObservationRequest {
 	projectCwd: string;
+	sessionDir?: string;
 	runId: string;
 	nodeId: string;
 	instanceId: string;
 	attemptId: string;
 	mode: CheckoutObservationMode;
-	/** Stable across the members of a Risk-lane loop; permits those ordered members through its retained guard. */
+	/** Stable across the members of a Risk-lane loop; retains its guard until finalization. */
 	cooperationGroup?: string;
+	hasLaneBaseline?: boolean;
+	ready?: () => boolean;
 	waitMs?: number;
+	signal?: AbortSignal;
 	/** Alternate local registry root for isolated coordination-seam tests. */
 	registryDirectory?: string;
 }
@@ -33,6 +39,10 @@ interface CheckoutLeaseRecord {
 	attempt_id: string;
 	mode: CheckoutObservationMode;
 	cooperation_group?: string;
+	continuity_lost?: boolean;
+	parked?: boolean;
+	interference_detected?: boolean;
+	session_dir?: string;
 	pid?: number;
 	start_time?: string;
 	process_group_id?: number;
@@ -44,11 +54,15 @@ export interface CheckoutObservationLease {
 	readonly id: string;
 	/** Confirms this lease still exists and remains valid in the shared admission record. */
 	valid(): boolean;
+	/** Returns why a snapshot comparison cannot be attributed to this Attempt. */
+	observationError(): string | undefined;
+	/** Ends the Attempt window, retaining only the cumulative Risk-lane guard. */
+	park(): void;
 	/** Associates a command process group so a surviving writer keeps the checkout blocked. */
 	trackProcessGroup(processGroupId: number, startTime?: string): void;
-	/** Leaves a fail-closed hold which is reaped only after the writer process group exits. */
+	/** Leaves a fail-closed hold which is reaped only after explicit settlement or process exit. */
 	keepForSurvivingWriter(): void;
-	/** Releases every ordinary lease in this Risk-lane loop after its durable finalization. */
+	/** Releases every lease in this Risk-lane loop after its durable finalization. */
 	releaseGroup(): void;
 	release(): void;
 }
@@ -60,6 +74,10 @@ function validRecord(raw: unknown): raw is CheckoutLeaseRecord {
 		typeof record.run_id === "string" && typeof record.node_id === "string" && typeof record.instance_id === "string" &&
 		typeof record.attempt_id === "string" && (record.mode === "shared" || record.mode === "exclusive") &&
 		(record.cooperation_group === undefined || typeof record.cooperation_group === "string") &&
+		(record.continuity_lost === undefined || typeof record.continuity_lost === "boolean") &&
+		(record.parked === undefined || typeof record.parked === "boolean") &&
+		(record.interference_detected === undefined || typeof record.interference_detected === "boolean") &&
+		(record.session_dir === undefined || typeof record.session_dir === "string") &&
 		(record.pid === undefined || (typeof record.pid === "number" && Number.isInteger(record.pid))) &&
 		(record.start_time === undefined || typeof record.start_time === "string") &&
 		(record.process_group_id === undefined || (typeof record.process_group_id === "number" && Number.isInteger(record.process_group_id))) &&
@@ -81,54 +99,86 @@ function registryPath(checkout: string, directory?: string): string {
 
 function readLeases(path: string): CheckoutLeaseRecord[] {
 	if (!pathEntryExists(path)) return [];
-	const raw = readJson<unknown>(path);
+	const raw = readRegularJsonNoSymlink<unknown>(path, "checkout observation registry");
 	if (!Array.isArray(raw) || !raw.every(validRecord)) throw new Error(`Unusable checkout observation record: ${path}`);
 	return raw;
 }
 
+function processGroupIsAlive(record: CheckoutLeaseRecord): boolean {
+	if (record.process_group_id === undefined) return false;
+	try { return processGroupAlive(record.process_group_id, record.process_group_start_time); }
+	catch { return true; }
+}
+
+function ownerIsAlive(record: CheckoutLeaseRecord): boolean {
+	if (record.pid === undefined) return false;
+	try { return processAlive({ pid: record.pid, ...(record.start_time ? { start_time: record.start_time } : {}) }); }
+	catch { return true; }
+}
+
 function writerMayBeActive(record: CheckoutLeaseRecord): boolean {
-	let ownerAlive = false;
-	if (record.pid !== undefined) {
-		try { ownerAlive = processAlive({ pid: record.pid, ...(record.start_time ? { start_time: record.start_time } : {}) }); }
-		catch { ownerAlive = true; }
-	}
-	let groupAlive = false;
-	if (record.process_group_id !== undefined) {
-		try { groupAlive = processGroupAlive(record.process_group_id, record.process_group_start_time); }
-		catch { groupAlive = true; }
-	}
-	if (ownerAlive || groupAlive) return true;
-	// An uncertain writer without process evidence must be released by existing recovery, never guessed dead.
-	return record.writer_may_survive === true && record.process_group_id === undefined;
+	return processGroupIsAlive(record) || (!record.parked && ownerIsAlive(record)) ||
+		(record.writer_may_survive === true && record.process_group_id === undefined);
+}
+
+function loopFinalized(record: CheckoutLeaseRecord): boolean {
+	if (!record.session_dir || !record.cooperation_group) return false;
+	try {
+		const cfg = parseWorkerConfig(readRegularJsonNoSymlink<unknown>(join(record.session_dir, `${record.instance_id}.config.json`), "checkout observation worker config"));
+		if (cfg.task_id !== record.run_id || cfg.instance_id !== record.instance_id || cfg.session_dir !== record.session_dir || riskLaneCooperationGroup(cfg) !== record.cooperation_group) return false;
+		const loop = reviewLoopFor(cfg.review_plan, cfg.instance_id);
+		return Boolean(loop && readFinalization(cfg.session_dir, cfg.task_id, loop, loop.reviewer, cfg.topology));
+	} catch { return false; }
 }
 
 function compact(path: string): CheckoutLeaseRecord[] {
-	const now = readLeases(path).filter(writerMayBeActive);
+	const now = readLeases(path).filter(record => writerMayBeActive(record) || (record.cooperation_group && !loopFinalized(record)));
 	if (now.length === 0) {
-		try { requireRemove(path); } catch { /* another transaction may already have removed it */ }
+		try { rmSync(path, { force: true }); } catch { /* another transaction may already have removed it */ }
 	}
 	return now;
 }
 
-function requireRemove(path: string): void {
-	rmSync(path, { force: true });
-}
-
-function removeFile(path: string): void {
-	rmSync(path, { force: true });
-}
-
 function persist(path: string, records: CheckoutLeaseRecord[]): void {
 	if (records.length === 0) {
-		try { removeFile(path); } catch { /* best effort */ }
+		try { rmSync(path, { force: true }); } catch { /* best effort */ }
 	} else {
 		atomicJson(path, records);
 	}
 }
 
 function conflicts(candidate: CheckoutLeaseRecord, existing: CheckoutLeaseRecord): boolean {
-	if (candidate.cooperation_group && candidate.cooperation_group === existing.cooperation_group) return false;
+	if (sameGroup(candidate, existing)) return writerMayBeActive(existing);
 	return candidate.mode === "exclusive" || existing.mode === "exclusive";
+}
+
+function continuityPath(sessionDir: string, group: string): string {
+	const name = createHash("sha256").update(group).digest("hex");
+	return join(sessionDir, `${name}.checkout-continuity.json`);
+}
+
+interface ContinuityRecord {
+	version: 1;
+	run_id: string;
+	cooperation_group: string;
+	checkout: string;
+	continuity_lost: boolean;
+}
+
+function readContinuity(path: string): ContinuityRecord | "unreadable" | undefined {
+	if (!pathEntryExists(path)) return;
+	try {
+		const raw = readRegularJsonNoSymlink<unknown>(path, "checkout continuity marker");
+		if (!raw || typeof raw !== "object" || Array.isArray(raw)) return "unreadable";
+		const record = raw as Record<string, unknown>;
+		if (record.version !== 1 || typeof record.run_id !== "string" || typeof record.cooperation_group !== "string" ||
+			typeof record.checkout !== "string" || typeof record.continuity_lost !== "boolean") return "unreadable";
+		return { version: 1, run_id: record.run_id, cooperation_group: record.cooperation_group, checkout: record.checkout, continuity_lost: record.continuity_lost };
+	} catch { return "unreadable"; }
+}
+
+function sameGroup(candidate: CheckoutLeaseRecord, existing: CheckoutLeaseRecord): boolean {
+	return Boolean(candidate.cooperation_group && candidate.cooperation_group === existing.cooperation_group && candidate.session_dir === existing.session_dir);
 }
 
 export async function acquireCheckoutObservation(request: CheckoutObservationRequest): Promise<CheckoutObservationLease> {
@@ -146,43 +196,85 @@ export async function acquireCheckoutObservation(request: CheckoutObservationReq
 		attempt_id: request.attemptId,
 		mode: request.mode,
 		...(request.cooperationGroup ? { cooperation_group: request.cooperationGroup } : {}),
+		...(request.sessionDir ? { session_dir: request.sessionDir } : {}),
 		pid: process.pid,
 		...(processStartTime(process.pid) ? { start_time: processStartTime(process.pid) } : {}),
 	};
+	const markerPath = request.cooperationGroup && request.sessionDir ? continuityPath(request.sessionDir, request.cooperationGroup) : undefined;
+	const markContinuity = (continuityLost: boolean) => {
+		if (markerPath) atomicJson(markerPath, { version: 1, run_id: request.runId, cooperation_group: request.cooperationGroup, checkout, continuity_lost: continuityLost });
+	};
 	const deadline = Date.now() + (request.waitMs ?? 15 * 60_000);
 	for (;;) {
-		const admitted = withSyncRunLock(key, () => {
+		if (request.signal?.aborted) throw new Error("Bootstrap cancelled");
+		const admitted = (request.ready?.() ?? true) && withSyncRunLock(key, () => {
 			const leases = compact(path);
 			if (leases.some(lease => conflicts(candidate, lease))) {
 				persist(path, leases);
 				return false;
+			}
+			if (request.mode === "shared") {
+				for (const lease of leases) {
+					if (lease.mode !== "shared") continue;
+					lease.interference_detected = true;
+					candidate.interference_detected = true;
+				}
+			}
+			if (markerPath) {
+				const marker = readContinuity(markerPath);
+				const group = leases.filter(lease => sameGroup(candidate, lease));
+				const priorLoss = marker === "unreadable" || (marker && (marker.continuity_lost || marker.run_id !== request.runId || marker.cooperation_group !== request.cooperationGroup || marker.checkout !== checkout));
+				candidate.continuity_lost = Boolean(priorLoss || group.some(lease => lease.continuity_lost) || (!group.length && (marker || request.hasLaneBaseline)));
+				markContinuity(candidate.continuity_lost);
 			}
 			persist(path, [...leases, candidate]);
 			return true;
 		});
 		if (admitted) break;
 		if (Date.now() >= deadline) throw new Error(`Timed out waiting for checkout observation window in ${request.projectCwd}`);
-		await delay(50);
+		await delay(50, request.signal);
 	}
 
 	let retainedForWriter = false;
-	const update = (change: (record: CheckoutLeaseRecord) => CheckoutLeaseRecord) => withSyncRunLock(key, () => {
+	let lost = false;
+	const updateWriter = (change: (record: CheckoutLeaseRecord) => CheckoutLeaseRecord) => withSyncRunLock(key, () => {
 		const leases = compact(path);
 		const index = leases.findIndex(lease => lease.id === candidate.id);
-		if (index < 0) throw new Error("Checkout observation lease was lost");
-		leases[index] = change(leases[index]);
+		if (index < 0) {
+			// Losing observation does not prove that the writer stopped. Re-establish the hold,
+			// without restoring attribution for this Attempt or others admitted in the gap.
+			lost = true;
+			for (const lease of leases) lease.interference_detected = true;
+			leases.push(change({ ...candidate, continuity_lost: Boolean(candidate.cooperation_group) }));
+		} else leases[index] = change(leases[index]!);
 		persist(path, leases);
 	});
+	const current = () => readLeases(path).find(lease => lease.id === candidate.id);
 	return {
 		id: candidate.id,
-		valid: () => withSyncRunLock(key, () => readLeases(path).some(lease => lease.id === candidate.id)),
-		trackProcessGroup: (processGroupId, startTime) => update(record => ({
+		valid: () => withSyncRunLock(key, () => Boolean(current())),
+		observationError: () => {
+			try {
+				const record = current();
+				if (!record || lost) {
+					markContinuity(true);
+					return "Checkout observation lease was lost during the Attempt";
+				}
+				if (record.continuity_lost) return "Risk-lane checkout continuity was lost before this Attempt";
+				if (record.interference_detected) return "Another participating shared observation overlapped this Attempt";
+			} catch { return "Checkout observation record is unreadable"; }
+		},
+		park: () => {
+			withSyncRunLock(key, () => persist(path, readLeases(path).map(lease =>
+				lease.id === candidate.id && !lease.writer_may_survive ? { ...lease, parked: true } : lease)));
+		},
+		trackProcessGroup: (processGroupId, startTime) => updateWriter(record => ({
 			...record,
 			process_group_id: processGroupId,
 			...(startTime ? { process_group_start_time: startTime } : {}),
 		})),
 		keepForSurvivingWriter: () => {
-			update(record => {
+			updateWriter(record => {
 				retainedForWriter = true;
 				return { ...record, pid: undefined, start_time: undefined, writer_may_survive: true };
 			});
@@ -191,14 +283,80 @@ export async function acquireCheckoutObservation(request: CheckoutObservationReq
 			if (!request.cooperationGroup) return;
 			withSyncRunLock(key, () => {
 				const leases = compact(path);
-				persist(path, leases.filter(lease => lease.cooperation_group !== request.cooperationGroup || (lease.writer_may_survive === true && writerMayBeActive(lease))));
+				persist(path, leases.filter(lease => !sameGroup(candidate, lease) || writerMayBeActive(lease)));
 			});
 		},
 		release: () => {
 			if (retainedForWriter) return;
-			withSyncRunLock(key, () => persist(path, readLeases(path).filter(lease => lease.id !== candidate.id)));
+			withSyncRunLock(key, () => {
+				const leases = readLeases(path);
+				const own = leases.find(lease => lease.id === candidate.id);
+				if (own?.parked && own.cooperation_group) return; // Keep the cumulative guard after the Attempt window ends.
+				persist(path, leases.filter(lease => lease.id !== candidate.id));
+			});
 		},
 	};
+}
+
+/** Release an Attempt hold only after an exact settlement event; surviving Command groups still block. */
+export function releaseCheckoutObservationAttempt(request: {
+	projectCwd: string; sessionDir?: string; runId: string; instanceId: string; attemptId: string; registryDirectory?: string;
+}): void {
+	const checkout = checkoutIdentity(request.projectCwd);
+	const path = registryPath(checkout, request.registryDirectory);
+	if (!pathEntryExists(path)) return;
+	withSyncRunLock(path.slice(0, -5), () => {
+		const leases = compact(path);
+		persist(path, leases.flatMap(lease => {
+			const match = lease.run_id === request.runId && lease.session_dir === request.sessionDir && lease.instance_id === request.instanceId && lease.attempt_id === request.attemptId && lease.writer_may_survive;
+			if (!match || processGroupIsAlive(lease)) return [lease];
+			return lease.cooperation_group && !loopFinalized(lease) ? [{ ...lease, writer_may_survive: false, parked: true }] : [];
+		}));
+	});
+}
+
+/** Cleanup calls this only after existing recovery has verified the selected writers stopped. */
+export function releaseCheckoutObservationRun(request: {
+	projectCwd: string; sessionDir: string; runId: string; instanceIds?: ReadonlyArray<string>; releaseGroups?: boolean; registryDirectory?: string;
+}): void {
+	let checkout: string;
+	try { checkout = checkoutIdentity(request.projectCwd); }
+	catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+		throw error;
+	}
+	const path = registryPath(checkout, request.registryDirectory);
+	if (!pathEntryExists(path)) return;
+	const key = path.slice(0, -5);
+	const instances = request.instanceIds ? new Set(request.instanceIds) : undefined;
+	withSyncRunLock(key, () => {
+		const leases = compact(path);
+		persist(path, leases.filter(lease => {
+			const selected = !instances || instances.has(lease.instance_id);
+			const match = lease.run_id === request.runId && (lease.session_dir === undefined || lease.session_dir === request.sessionDir) && selected;
+			if (!match || processGroupIsAlive(lease)) return true;
+			return Boolean(lease.cooperation_group && !request.releaseGroups);
+		}));
+	});
+}
+
+/** Resolve outside ownership waits before the target encloses the whole loop in its checkout guard. */
+export function riskLaneCheckoutPrerequisites(config: WorkerConfig): (() => boolean) | undefined {
+	const loop = config.lanes && reviewLoopFor(config.review_plan, config.instance_id);
+	if (!loop || config.instance_id !== loop.target) return;
+	const waits = new Set<string>();
+	for (const instance of loop.members) {
+		const member = instance === config.instance_id ? config : parseWorkerConfig(readRegularJsonNoSymlink<unknown>(join(config.session_dir, `${instance}.config.json`), "Risk-lane loop member config"));
+		if (member.task_id !== config.task_id || member.token !== config.token || member.instance_id !== instance) throw new Error("Risk-lane loop member config identity mismatch");
+		for (const predecessor of member.ownership_wait_for ?? []) {
+			if (!loop.members.includes(predecessor)) waits.add(predecessor);
+		}
+	}
+	if (!waits.size) return;
+	return () => evaluateOwnershipDependencies({
+		sessionDir: config.session_dir, taskId: config.task_id, token: config.token,
+		waitingFor: [...waits], topology: config.topology, reviewPlan: config.review_plan, lanes: config.lanes, roster: config.roster,
+	}).admitted;
 }
 
 export function riskLaneCooperationGroup(config: { task_id: string; instance_id: string; review_plan?: { loops: Array<{ target: string; reviewer: string; members: string[]; fallback?: { instance_id?: string } }> } }): string | undefined {

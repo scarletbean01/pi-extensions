@@ -10,6 +10,7 @@ import { canonicalJson, sha256Text } from "./contracts.ts";
 import {
 	assessChangedPaths,
 	assessRiskLane,
+	evaluateDecisionApprovalRiskLane,
 	captureLaneSnapshot,
 	laneAfterPath,
 	laneBeforePath,
@@ -24,11 +25,34 @@ import { admission, evaluateJoinAdmission, isCorruptDbError, isTransientDbError,
 import { globToRegExp } from "./ownership.ts";
 import { MAX_SNAPSHOT_HASH_CACHE_ENTRIES, snapshotScope, type SnapshotFileCacheEntry } from "./verification.ts";
 import { buildMarkdownReport, formatAgentStates, formatPlan, formatReportDigest } from "./reporting.ts";
-import { atomicJson, dispositionPath, parseDisposition, parseManifest, parseWorkerConfig, readJson, resultPath, type BootstrapResult, type WorkerConfig } from "./session-store.ts";
+import { atomicJson, commandProcessGroupPath, dispositionPath, parseDisposition, parseManifest, parseWorkerConfig, readJson, resultPath, type BootstrapResult, type WorkerConfig } from "./session-store.ts";
 import { createManagerAuthority, factoryOperations } from "../factory/operations.ts";
 import { commandFromConfig, notification, serviceFixture, workerFromConfig } from "./test-support/chain-fixture.ts";
 
 const model = { provider: "test-provider", id: "test-model", thinkingLevel: "medium" };
+
+test("lost checkout observation applies the Risk-lane unknown-scope floor before approval", t => {
+	const root = mkdtempSync(join(tmpdir(), "risk-lane-lost-checkout-"));
+	mkdirSync(root, { recursive: true });
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const gate = evaluateDecisionApprovalRiskLane({
+		sessionDir: root,
+		runId: "risk-run",
+		projectCwd: root,
+		lanes: { contained: ["review/**"], closed: ["auth/**"] },
+		loopMembers: [],
+		reviewerInstance: "review",
+		nodeId: "review",
+		instanceId: "review",
+		attempt: 1,
+		decisionApprovedByHuman: false,
+		checkObservation: () => "Checkout observation lease was lost during the Attempt",
+	});
+	assert.equal(gate.outcome, "blocked");
+	assert.equal(gate.assessment.unknown_scope, true);
+	assert.equal(gate.assessment.lane, "closed");
+	assert.match(gate.blocked.reason, /checkout observation is not attributable/i);
+});
 
 test("validateLaneConfig disables lanes when omitted or empty and rejects malformed settings", () => {
 	assert.equal(validateLaneConfig("/p/.pi/bootstrap.json", undefined), undefined);
@@ -970,8 +994,9 @@ test("dry-run warns when risk-lane loop snapshots can include concurrent writers
 	assert.equal(warnings.length, 2, "emit one aggregate lane warning for each affected loop");
 	for (const warning of warnings) {
 		assert.match(warning, /review-a|review-b/);
-		assert.match(warning, /whole repository/i);
-		assert.match(warning, /count.*edits.*escalat/i);
+		assert.match(warning, /whole.repository lane snapshots/i);
+		assert.match(warning, /participating runs wait/i);
+		assert.match(warning, /manual edits.*not serialized/i);
 	}
 	assert.match(warnings.find(value => /review-a/.test(value)) ?? "", /review-b/);
 	assert.match(warnings.find(value => /review-b/.test(value)) ?? "", /review-a/);
@@ -1464,6 +1489,86 @@ test("command-node loop target captures before-snapshot and gates closed-lane ap
 	assert.equal(disp.state, "blocked");
 	assert.match(disp.reason, /auth\/cmd\.txt/);
 	await buildCmd.waitUntilSettled();
+});
+
+test("Risk-lane guard waits for outside ownership predecessors of later loop members", { timeout: 5000 }, async t => {
+	const f = serviceFixture(t, ["first", "second"]);
+	writeProjectConfig(f.cwd, { lanes: { contained: ["docs/**"] } });
+	const run = await f.service.generate({
+		topology: "graph", task: "Outside ownership predecessor", project_cwd: f.cwd,
+		agents: [
+			{ node_id: "outside", persona: "first", sub_task: "Outside writer", write_paths: ["docs/shared.md"] },
+			{ node_id: "build", persona: "first", sub_task: "Build", write_paths: ["docs/output.md"] },
+			{ node_id: "review", persona: "second", depends_on: ["build"], sub_task: "Review", write_paths: ["docs/shared.md"], decision: { on_reject: "build", approve: "approve", reject: "revise" } },
+		],
+	}, model);
+	assert.equal(run.status, "applied", run.error);
+	const [outside, build, review] = run.pane_manifest.map(entry => workerFromConfig(t, join(run.session_dir, `${entry.instance_id}.config.json`), { model }));
+	assert.ok(review.config.ownership_wait_for?.includes(outside.config.instance_id));
+	await outside.start(); await build.start(); await review.start();
+	const building = build.beforeStart();
+	assert.ok(await outside.beforeStart(), "the loop cannot enclose an unmet external ownership wait");
+	await outside.complete(SUCCESS);
+	assert.ok(await building);
+	await build.complete(SUCCESS);
+	await review.beforeStart(notification(build, review));
+	await review.deliverFollowUps();
+	const approval = await review.complete({ ...SUCCESS, outputs: { verdict: "approve" } });
+	assert.ok(!approval.isError, approval.content[0]?.text);
+});
+
+test("lost checkout guard prevents both Agent and Command Risk-lane approval", async t => {
+	for (const kind of ["agent", "command"] as const) {
+		await t.test(kind, async t => {
+			const f = serviceFixture(t, ["first", "second"]);
+			writeProjectConfig(f.cwd, { lanes: { contained: ["docs/**"], closed: ["auth/**"] } });
+			const latch = join(f.root, "finish-review-command");
+			const script = `const fs = require('node:fs'); const timer = setInterval(() => { if (fs.existsSync(${JSON.stringify(latch)})) clearInterval(timer); }, 10);`;
+			const run = await f.service.generate({
+				topology: "graph", task: `Lost checkout guard (${kind})`, project_cwd: f.cwd, write_scope_mode: "warning_only",
+				agents: [
+					{ node_id: "build", persona: "first", sub_task: "Build" },
+					{
+						node_id: "review", depends_on: ["build"], sub_task: "Review",
+						...(kind === "command" ? { kind, command: process.execPath, args: ["-e", script], task_timeout_ms: 2000 } : { persona: "second" }),
+						decision: { field: "verdict", approve: "approve", reject: "revise", on_reject: "build", max_revisions: 1 },
+					},
+				],
+			}, model);
+			assert.equal(run.status, "applied", run.error);
+			const build = workerFromConfig(t, join(run.session_dir, `${run.pane_manifest[0]!.instance_id}.config.json`), { model });
+			const reviewInstance = run.pane_manifest[1]!.instance_id;
+			const reviewConfig = join(run.session_dir, `${reviewInstance}.config.json`);
+			const review = kind === "command" ? commandFromConfig(t, reviewConfig) : workerFromConfig(t, reviewConfig, { model });
+			await build.start(); await review.start(); await build.beforeStart();
+			await build.complete(SUCCESS);
+			const wake = review.beforeStart(notification(build, review));
+			if ("waitUntilSettled" in review) {
+				const pgFile = commandProcessGroupPath(run.session_dir, `${reviewInstance}.1`);
+				for (let n = 0; n < 100 && !existsSync(pgFile); n++) await sleep(10);
+				assert.ok(existsSync(pgFile), "review must first spawn under its intact guard");
+			} else {
+				await wake;
+				await review.deliverFollowUps();
+			}
+			const registry = join(f.root, "checkout-observation");
+			const record = readdirSync(registry).find(name => name.endsWith(".json"));
+			assert.ok(record);
+			rmSync(join(registry, record));
+			if ("waitUntilSettled" in review) {
+				writeFileSync(latch, "done");
+				await wake;
+				await review.waitUntilSettled();
+			} else {
+				const res = await review.complete({ ...SUCCESS, outputs: { verdict: "approve" } });
+				assert.equal(res.details.risk_lane?.unknown_scope, true);
+			}
+			assert.equal(existsSync(resultPath(run.session_dir, `${reviewInstance}.1`)), false, "lost observation cannot authorize a result with approval");
+			const disposition = parseDisposition(readJson<unknown>(dispositionPath(run.session_dir, `${reviewInstance}.1`)), { run_id: run.task_id, instance_id: reviewInstance, attempt_id: `${reviewInstance}.1` });
+			assert.equal(disposition.state, "blocked");
+			assert.match(disposition.reason, /closed risk lane.*checkout observation/i);
+		});
+	}
 });
 
 test("lanes-off admission does not read finalization; surviving mutant guards M14/M17/M23/M24, transient/corrupt DB, and factory per-launch lane freeze", async t => {

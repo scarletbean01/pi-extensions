@@ -3,7 +3,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { spawn } from "node:child_process";
 import { dirname, join } from "node:path";
@@ -13,7 +13,7 @@ import { formatAgentStates, formatPlan, formatReportDigest } from "./reporting.t
 import { buildMarkdownReport } from "./reporting.ts";
 import { atomicJson, collaborationModeOf, dispositionPath, dispositionRecord, failurePolicyOf, parseManifest, parseWorkerConfig, readJson, readyPath, resultPath, type Disposition, type WorkerConfig } from "./session-store.ts";
 import { computeOwnershipSchedule, failFastPath, normalizeOwnershipPaths, ownershipPath, parseFailFastRecord, parseOwnershipRecord, pathsOverlap } from "./ownership.ts";
-import { acquireCheckoutObservation, type CheckoutObservationMode } from "./checkout-observation.ts";
+import { acquireCheckoutObservation, releaseCheckoutObservationAttempt, riskLaneCooperationGroup, type CheckoutObservationMode } from "./checkout-observation.ts";
 import { processStartTime } from "./session-store.ts";
 
 const typeboxUrl = `data:text/javascript,${encodeURIComponent('export const Type = new Proxy({}, {get: (_, name) => (...args) => ({kind: name, args})});')}`;
@@ -241,6 +241,8 @@ test("checkout observation is physical-path keyed, preserves nonexclusive concur
 	const sharedA = await acquire(firstCheckout, "shared-a", "shared");
 	const sharedB = await acquire(alias, "shared-b", "shared");
 	assert.equal(sharedA.valid(), true, "a path alias must identify the same physical checkout");
+	assert.match(sharedA.observationError() ?? "", /overlapped/);
+	assert.match(sharedB.observationError() ?? "", /overlapped/);
 	sharedA.release();
 	sharedB.release();
 
@@ -249,11 +251,95 @@ test("checkout observation is physical-path keyed, preserves nonexclusive concur
 	const unrelated = await acquire(secondCheckout, "unrelated", "exclusive");
 	assert.equal(unrelated.valid(), true);
 	unrelated.release();
+	await assert.rejects(acquire(firstCheckout, "loop-member", "exclusive", 120, "risk-loop"), /Timed out waiting/);
+	exclusive.park();
 	const loopMember = await acquire(firstCheckout, "loop-member", "exclusive", 120, "risk-loop");
-	// An ordered member of the same risk loop reuses its existing checkout guard.
-	assert.ok(loopMember);
 	loopMember.release();
-	exclusive.release();
+	exclusive.releaseGroup();
+});
+
+test("a Risk-lane checkout guard survives worker exit and releases on verified finalization", async t => {
+	const f = serviceFixture(t);
+	writeFileSync(join(f.cwd, ".pi", "bootstrap.json"), JSON.stringify({ lanes: { contained: ["docs/**"] } }));
+	const run = await f.service.generate({
+		topology: "graph", task: "Risk-loop worker exit", project_cwd: f.cwd,
+		agents: [
+			{ node_id: "build", persona: "writer", sub_task: "Build" },
+			{ node_id: "review", persona: "reviewer", sub_task: "Review", depends_on: ["build"], decision: { on_reject: "build" } },
+		],
+	});
+	assert.equal(run.status, "applied", run.error);
+	const [build, review] = f.configs;
+	const checkoutModule = new URL("./checkout-observation.ts", import.meta.url).href;
+	const request = {
+		projectCwd: f.cwd, sessionDir: run.session_dir, runId: run.task_id, nodeId: build.node_id,
+		instanceId: build.instance_id, attemptId: build.attempt_id, mode: "exclusive", cooperationGroup: riskLaneCooperationGroup(build),
+		registryDirectory: join(f.root, "checkout-registry"),
+	};
+	const source = `import { acquireCheckoutObservation } from ${JSON.stringify(checkoutModule)}; await acquireCheckoutObservation(${JSON.stringify(request)});`;
+	const child = spawn(process.execPath, ["--experimental-strip-types", "--input-type=module", "-e", source], { stdio: "ignore" });
+	const code = await new Promise<number | null>((resolve, reject) => {
+		child.once("error", reject);
+		child.once("close", value => resolve(value));
+	});
+	assert.equal(code, 0, "the lease-owning process must exit normally without releasing the Risk-loop guard");
+	const outside = () => acquireCheckoutObservation({
+		...request, runId: "outside", nodeId: "outside", instanceId: "outside", attemptId: "outside.1",
+		cooperationGroup: undefined, mode: "shared", waitMs: 120,
+	});
+	await assert.rejects(outside(), /Timed out waiting for checkout observation window/);
+	const finalize = (runId: string) => atomicJson(join(run.session_dir, `${review.instance_id}.finalize.json`), {
+		version: 1, run_id: runId, instance_id: review.instance_id, attempt_id: review.attempt_id, finalized_by: "dispatcher",
+	});
+	finalize("wrong-run");
+	await assert.rejects(outside(), /Timed out waiting/);
+	finalize(run.task_id);
+	(await outside()).release();
+});
+
+test("lost checkout continuity is surfaced and exact settlement releases a retained Agent hold", async t => {
+	const root = mkdtempSync(join(tmpdir(), "bootstrap-checkout-settlement-"));
+	const checkout = join(root, "checkout");
+	const registryDirectory = join(root, "registry");
+	mkdirSync(checkout, { recursive: true });
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const request = {
+		projectCwd: checkout, runId: "direct", nodeId: "writer", instanceId: "writer", attemptId: "writer.1",
+		mode: "exclusive" as const, waitMs: 120, registryDirectory,
+	};
+	const lease = await acquireCheckoutObservation(request);
+	lease.keepForSurvivingWriter();
+	lease.release();
+	await assert.rejects(acquireCheckoutObservation({ ...request, runId: "outside", nodeId: "outside", instanceId: "outside", attemptId: "outside.1" }), /Timed out waiting/);
+	releaseCheckoutObservationAttempt({ projectCwd: checkout, runId: "direct", instanceId: "writer", attemptId: "writer.1", registryDirectory });
+	const released = await acquireCheckoutObservation({ ...request, runId: "outside", nodeId: "outside", instanceId: "outside", attemptId: "outside.1" });
+	released.release();
+
+	const sessionDir = join(root, "risk-session");
+	mkdirSync(sessionDir, { recursive: true });
+	const loopRequest = {
+		projectCwd: checkout, sessionDir, runId: "risk", nodeId: "builder", instanceId: "builder", attemptId: "builder.1",
+		mode: "exclusive" as const, cooperationGroup: "risk-lane:risk:build:review", waitMs: 120, registryDirectory,
+	};
+	await acquireCheckoutObservation(loopRequest);
+	const registryFile = join(registryDirectory, readdirSync(registryDirectory)[0]!);
+	rmSync(registryFile);
+	const recovered = await acquireCheckoutObservation({ ...loopRequest, nodeId: "review", instanceId: "review", attemptId: "review.1" });
+	assert.match(recovered.observationError() ?? "", /continuity was lost/, "a missing group guard makes later observation unknown");
+});
+
+test("checkout admission waits are abortable without admitting work", async t => {
+	const root = mkdtempSync(join(tmpdir(), "bootstrap-checkout-abort-"));
+	const checkout = join(root, "checkout");
+	const registryDirectory = join(root, "registry");
+	mkdirSync(checkout, { recursive: true });
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const held = await acquireCheckoutObservation({ projectCwd: checkout, runId: "held", nodeId: "held", instanceId: "held", attemptId: "held.1", mode: "exclusive", registryDirectory });
+	const controller = new AbortController();
+	const waiting = acquireCheckoutObservation({ projectCwd: checkout, runId: "waiting", nodeId: "waiting", instanceId: "waiting", attemptId: "waiting.1", mode: "shared", registryDirectory, signal: controller.signal });
+	setTimeout(() => controller.abort(), 20);
+	await assert.rejects(waiting, /Bootstrap cancelled/);
+	held.release();
 });
 
 test("checkout observation retains an uncertain hold while a command writer process group survives", async t => {

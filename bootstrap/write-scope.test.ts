@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -10,7 +10,7 @@ import { createCommandDriver } from "./command-runner.ts";
 import { handoffOfferPath, handoffRecoveryPath } from "./handoff.ts";
 import { laneAfterPath } from "./lanes.ts";
 import { buildMarkdownReport, formatPlan } from "./reporting.ts";
-import { parseManifest, parseWorkerConfig, resultPath } from "./session-store.ts";
+import { commandProcessGroupPath, parseManifest, parseWorkerConfig, resultPath } from "./session-store.ts";
 import { attemptKey, readFinalization, revisionReserved } from "./review-loop.ts";
 import { model, notification, runFixture, serviceFixture, workerFromConfig } from "./test-support/chain-fixture.ts";
 import {
@@ -475,6 +475,66 @@ test("a measured blocking violation settles despite a malformed post-attempt ris
 	assert.equal(evidence.attempt_id, reviewKey);
 	assert.deepEqual(evidence.assessment.violations, ["outside/review.json"]);
 	assert.deepEqual(evidence.assessment.allowed_paths, ["review/**"]);
+});
+
+test("overlapping warning-only Direct runs report unknown scope rather than blaming either node", async t => {
+	const f = serviceFixture(t, ["worker"], { independentStateRoots: true });
+	const makeRun = (task: string) => f.service.generate({
+		topology: "team", task, project_cwd: f.cwd, cleanup: "manual", write_scope_mode: "warning_only",
+		agents: [{ node_id: "worker", persona: "worker", sub_task: task }],
+	}, model);
+	const firstRun = await makeRun("first warning-only run");
+	const secondRun = await makeRun("second warning-only run");
+	const first = await workerFromConfig(t, cfgPath(firstRun, firstRun.pane_manifest[0]!.instance_id));
+	const second = await workerFromConfig(t, cfgPath(secondRun, secondRun.pane_manifest[0]!.instance_id));
+	await first.start(); await second.start();
+	await first.beforeStart(); await second.beforeStart();
+	writeProjectFile(f.cwd, "outside/from-second.txt", "another participating run\n");
+	await second.complete({ summary: "writer", detail: "edited", status: "success" });
+	await first.complete({ summary: "observer", detail: "made no changes", status: "success" });
+	for (const run of [firstRun, secondRun]) {
+		const status = f.service.status(run.task_id, f.cwd);
+		assert.equal(status.agents[0]?.write_scope?.status, "unknown");
+		assert.equal(status.agents[0]?.write_scope?.attributable, false);
+		assert.deepEqual(status.agents[0]?.write_scope?.violations, []);
+	}
+});
+
+test("queued Commands never spawn after cancellation or shutdown", async t => {
+	for (const stop of ["cancel", "shutdown"] as const) await t.test(stop, { timeout: 5000 }, async t => {
+		const f = serviceFixture(t, [], { independentStateRoots: true });
+		const run = await f.service.generate({
+			topology: "team", task: `Stop queued Command: ${stop}`, project_cwd: f.cwd, cleanup: "manual", write_scope_mode: "blocking",
+			agents: [{
+				kind: "command", node_id: "cmd", command: process.execPath,
+				args: ["-e", "require('node:fs').writeFileSync('unexpected.txt', 'spawned')"],
+			}],
+		}, model);
+		const instance = run.pane_manifest[0]!.instance_id;
+		const blocker = await acquireCheckoutObservation({
+			projectCwd: f.cwd, runId: "blocker", nodeId: "blocker", instanceId: "blocker", attemptId: "blocker.1", mode: "exclusive",
+		});
+		const driver = createCommandDriver(cfgPath(run, instance), { pollMs: 10, skipComsServer: true });
+		t.after(async () => { await driver.shutdown("reload"); });
+		await driver.start();
+		const waiting = driver.beforeStart();
+		await new Promise(resolve => setTimeout(resolve, 50));
+		const pgFile = commandProcessGroupPath(run.session_dir, instance);
+		assert.equal(existsSync(pgFile), false, "the queued Command has not spawned while the checkout is held");
+		if (stop === "cancel") {
+			await f.service.cancel(run.task_id, { cwd: f.cwd, agents: ["cmd"], reason: "cancel while queued" });
+			await driver.waitUntilSettled();
+		} else await driver.shutdown("quit");
+		blocker.release();
+		await waiting;
+		const probe = await acquireCheckoutObservation({
+			projectCwd: f.cwd, runId: "probe", nodeId: "probe", instanceId: "probe", attemptId: "probe.1", mode: "exclusive", waitMs: 200,
+		});
+		probe.release();
+		await new Promise(resolve => setTimeout(resolve, 75));
+		assert.equal(existsSync(pgFile), false, "terminal settlement prevents a late spawn after the checkout opens");
+		assert.equal(existsSync(join(f.cwd, "unexpected.txt")), false);
+	});
 });
 
 test("blocking mode treats incomplete scope evidence as unverified even when the attempt reports success", async t => {
@@ -1343,6 +1403,11 @@ test("worker session_shutdown with replaced session after start marks writer_may
 	assert.equal(later1.record.assessment.status, "unknown");
 	assert.equal(later1.record.assessment.attributable, false);
 	assert.deepEqual(later1.record.assessment.violations, []);
+	const probe = { projectCwd: f.cwd, runId: "probe", nodeId: "probe", instanceId: "probe", attemptId: "probe.1", mode: "exclusive" as const, waitMs: 100 };
+	await assert.rejects(acquireCheckoutObservation(probe), /Timed out waiting/);
+	f.onTabClose.set(run1.pane_manifest[0]!.tab_id!, () => w1.shutdown("quit"));
+	assert.equal((await f.service.cleanup(run1.task_id)).status, "cleaned");
+	(await acquireCheckoutObservation(probe)).release();
 
 	// 2. Replaced session (/resume) after start with corrupt cancel record -> cancel.error branch sets writer_may_survive: true.
 	const run2 = await f.service.generate({
@@ -1387,6 +1452,14 @@ test("worker failClosedCancelError after start aborts before settling and marks 
 	const rec = JSON.parse(readFileSync(writeScopePath(run.session_dir, run.pane_manifest[0].instance_id), "utf8"));
 	assert.equal(rec.assessment.status, "unknown");
 	assert.equal(rec.writer_may_survive, true);
+	const holdRequest = {
+		projectCwd: f.cwd, runId: run.task_id, nodeId: "later", instanceId: "later", attemptId: "later.1",
+		mode: "exclusive" as const, waitMs: 100,
+	};
+	await assert.rejects(acquireCheckoutObservation(holdRequest), /Timed out waiting for checkout observation window/);
+	await w.hooks.get("agent_settled")?.({ aborted: false }, w.context);
+	const afterSettlement = await acquireCheckoutObservation({ ...holdRequest, waitMs: 200 });
+	afterSettlement.release();
 
 	captureWriteScopeBefore({ sessionDir: run.session_dir, projectCwd: f.cwd, key: "LATER", instanceId: "LATER", attemptId: "LATER.1" });
 	writeProjectFile(f.cwd, "b.txt", "late write after failClosedCancelError\n");

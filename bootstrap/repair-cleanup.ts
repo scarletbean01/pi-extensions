@@ -52,6 +52,7 @@ import {
 import { contradictoryAdmissionReason, currentAttempt, handoffClaimPath, handoffOfferPath, markHandoffQueued, parseHandoffOffer, sendViaUnixComs } from "./handoff.ts";
 import { verifyManagedBoundReviewPlan } from "./factory-requests.ts";
 import { effectiveDependencyPolicy, decideAdmission, executionFromResult } from "./outcomes.ts";
+import { releaseCheckoutObservationRun } from "./checkout-observation.ts";
 
 const CLEANUP_SETTLE_HOLD_SLACK_MS = 250;
 
@@ -456,8 +457,17 @@ export async function closeOwnedEntries(
 			}
 		}
 	}
+	const allClosed = manifest.pane_manifest.every(entry => entry.status === "closed" || entry.status === "planned");
+	if (!manifest.cleanup_errors.length) {
+		try {
+			const fullClose = !subset && allClosed;
+			releaseCheckoutObservationRun({
+				projectCwd: manifest.project_cwd, runId: manifest.task_id, sessionDir: manifest.session_dir,
+				...(fullClose ? { releaseGroups: true } : { instanceIds: selected.filter(entry => entry.status === "closed").map(entry => entry.instance_id) }),
+			});
+		} catch (error) { manifest.cleanup_errors.push(`Checkout observation cleanup failed: ${errorMessage(error)}`); }
+	}
 	if (persist) {
-		const allClosed = manifest.pane_manifest.every(entry => entry.status === "closed" || entry.status === "planned");
 		if (allClosed && !manifest.cleanup_errors.length) { manifest.status = "cleaned"; manifest.phase = "cleaned"; }
 		// A successful subset close leaves the run's status alone; the other agents keep running.
 		else if (subset && !manifest.cleanup_errors.length) manifest.phase = "partially-cleaned";

@@ -110,7 +110,7 @@ function riskLaneWarnings(
 		}
 	}
 	return loops.flatMap(loop => loop.collisions.size > 0 ? [
-		`Shared-checkout risk lane warning: loop body for ${loop.reviewerId} (${loop.members.join(", ")}) can run concurrently in the shared checkout with ${[...loop.collisions].join(", and ")}. Lane snapshots cover the whole repository, so this loop's review can count their edits and escalate.`,
+		`Shared-checkout risk lane warning: loop body for ${loop.reviewerId} (${loop.members.join(", ")}) shares a physical checkout with ${[...loop.collisions].join(", and ")}. Participating runs wait outside this loop's exclusive observation window; manual edits, background processes, and older non-participating harnesses are not serialized and can still affect whole-repository lane snapshots.`,
 	] : []);
 }
 

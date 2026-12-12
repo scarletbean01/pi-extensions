@@ -6,7 +6,7 @@ import { globToRegExp, pathsOverlap } from "./ownership.ts";
 import { requiredChecksOf, verifyEvidence } from "./evidence.ts";
 import type { CauseRef, EvidenceStatus } from "./outcomes.ts";
 import { attemptKey, fallbackAttemptNumber, reviewLoopFor, type ReviewPlan } from "./review-plan.ts";
-import { assertNoSymlinkPath, errorMessage, isRecord, pathEntryExists, publishExclusive, readRegularJsonNoSymlink } from "./session-store.ts";
+import { assertNoSymlinkPath, atomicJson, errorMessage, isRecord, pathEntryExists, publishExclusive, readRegularJsonNoSymlink } from "./session-store.ts";
 import { captureSnapshot, diffSnapshots, isExcludedEntry, type RepoSnapshot, type SnapshotFileCacheEntry, type SnapshotOptions } from "./snapshot.ts";
 import type { PlannedDecision } from "./decisions.ts";
 import type { InterventionPolicy } from "./intervention.ts";
@@ -740,6 +740,13 @@ export function readLaneSnapshotSafe(
  * snapshots, and a legacy baseline is never replaced once work has started. Symlink targets used for classification
  * come from the digested snapshot entries, so a tampered or stripped `symlinks` map cannot hide a retarget.
  */
+const laneObservationErrorPath = (dir: string, reviewer: string, attempt: number) => join(dir, `${reviewer}.${attempt}.lane-observation-error.json`);
+
+function unknownCheckoutLane(lanes: LaneConfig, reason: string): RiskLaneAssessment {
+	const lane = lanes.closed.length ? "closed" : "wide";
+	return { lane, deciding_paths: [], requirement: LANE_REQUIREMENTS[lane], unknown_scope: true, reason: `Checkout observation is not attributable: ${reason}`, error: reason };
+}
+
 export function assessRiskLane(params: {
 	sessionDir: string;
 	runId: string;
@@ -752,6 +759,14 @@ export function assessRiskLane(params: {
 	fileHashCache?: Map<string, SnapshotFileCacheEntry>;
 }): RiskLaneAssessment {
 	const { sessionDir, runId, projectCwd, lanes, reviewerInstance, reviewerNodeId, attempt, liveIfNoAfterSnapshot, fileHashCache } = params;
+	const observationPath = laneObservationErrorPath(sessionDir, reviewerInstance, attempt);
+	if (pathEntryExists(observationPath)) {
+		try {
+			const evidence = readRegularJsonNoSymlink<unknown>(observationPath, "Risk-lane checkout observation error");
+			if (isRecord(evidence) && evidence.run_id === runId && typeof evidence.reason === "string") return unknownCheckoutLane(lanes, evidence.reason);
+		} catch { /* damaged evidence still prevents attribution */ }
+		return unknownCheckoutLane(lanes, "Unreadable observation evidence");
+	}
 	const beforeRes = readLaneSnapshotSafe(laneBeforePath(sessionDir, reviewerInstance, 1), {
 		kind: "before", runId, reviewer: reviewerInstance, attempt: 1, projectCwd,
 	});
@@ -976,9 +991,10 @@ export function evaluateDecisionApprovalRiskLane(params: {
 	outputContract?: { required_checks?: string[] };
 	upstreamContracts?: Record<string, { required_checks?: string[]; output_contract?: { required_checks?: string[] } }>;
 	durable?: boolean;
+	checkObservation?: () => string | undefined;
 }): DecisionApprovalLaneGate {
 	if (!params.lanes) return { outcome: "proceed" };
-	const assessment = assessRiskLane({
+	const observedAssessment = assessRiskLane({
 		sessionDir: params.sessionDir,
 		runId: params.runId,
 		projectCwd: params.projectCwd,
@@ -988,6 +1004,11 @@ export function evaluateDecisionApprovalRiskLane(params: {
 		attempt: params.attempt,
 		liveIfNoAfterSnapshot: true,
 	});
+	const observationError = params.checkObservation?.();
+	if (observationError) {
+		atomicJson(laneObservationErrorPath(params.sessionDir, params.reviewerInstance, params.attempt), { run_id: params.runId, reason: observationError });
+	}
+	const assessment = observationError ? unknownCheckoutLane(params.lanes, observationError) : observedAssessment;
 	if (assessment.lane === "closed" && !isDecisionInterventionEnabled({ factory_managed: params.factoryManaged, intervention: params.intervention })) {
 		try {
 			captureLaneSnapshot({
