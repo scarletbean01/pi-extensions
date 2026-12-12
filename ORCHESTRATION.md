@@ -10,11 +10,10 @@ Judge difficulty per ticket and per fix round. State the chosen tier.
 
 | Tier | Agent | How |
 | --- | --- | --- |
-| Trivial | Pi Bootstrap `qwen4-worker` builder | Decision loop: builder -> `reviewer`. Never `senior-reviewer`. |
-| Easy, well-specified | Pi `openai/gpt-6-luna --thinking xhigh` builder | Decision loop: builder -> `reviewer`. |
-| Medium and complex | Pi `sol --thinking med` builder (alias of `openai/gpt-6.2-sol`) | Decision loop: builder -> `reviewer`. |
+| Trivial | `qwen4-worker` builder | Decision loop: builder -> `reviewer`. Never `senior-reviewer`. |
+| Easy, medium and complex | `builder` persona (luna xhigh) | Decision loop: builder -> `reviewer` via the bootstrap graph. |
 
-- Every implementation — tickets and fix rounds — runs through the Pi Bootstrap graph (builder -> `reviewer`); Claude Code is reserved for the external independent review.
+- Every implementation — tickets and fix rounds — runs through the Pi Bootstrap graph: the `builder` persona (luna xhigh) implements and the `reviewer` persona (sol med) is the internal gate; Claude Code is reserved for the external independent review.
 - Run at most two tickets in parallel, each in a separate worktree and tab.
 - Use exactly one independent Claude Code reviewer per ticket: `claude --model opus --effort medium`. It covers Standards and Spec in separate sections of the same session. No fan-out.
 - The internal Pi `reviewer` gate is not the external independent review. Do both for every ticket.
@@ -25,10 +24,10 @@ Judge difficulty per ticket and per fix round. State the chosen tier.
 2. Record the spec, ticket, dependencies and test commands. Launch a ticket only after its blockers merge. When tickets overlap, land the restructuring one first.
 3. Pin the target branch and base SHA: `main` for work targeting main, the feature branch for work targeting it.
 4. Create one external worktree and one branch per ticket, based on the pinned SHA.
-5. Create one Herdr tab per builder: `herdr tab create --workspace <ws> --label ... --no-focus`. Use `result.root_pane.pane_id`.
+5. Pi builders run as tabs launched by `bootstrap_generate` (step 7); create a Herdr tab by hand only for a Claude Code reviewer: `herdr tab create --workspace <ws> --label ... --no-focus`. Use `result.root_pane.pane_id`.
 6. Keep briefs, probes and reports in session scratch. Write the brief with exact paths, scope, acceptance criteria, pinned base, baseline and commands, and the required report.
 7. Submit only an absolute-path pointer, never the brief text:
-   - Builder (every tier): the tab's Pi session runs `bootstrap_generate` with the tier's builder (persona/model/thinking per tier) and `reviewer` decision graph, pointed at the brief.
+   - Builder (every tier): run `bootstrap_generate` (topology `graph`) with the tier's builder persona (`builder`, or `qwen4-worker` for trivial) and the `reviewer` decision graph (`decision.on_reject` -> builder, `structured_review: true`), `project_cwd` = the ticket worktree and `sub_task` = an absolute-path pointer to the brief. It launches the builder and reviewer tabs; supervise with `bootstrap_status`.
    - External reviewer (Claude Code): `claude --dangerously-skip-permissions --model opus --effort medium 'Read /absolute/path/to/review-prompt.md fully and carry out that task exactly.'`
 8. For follow-up pointers, use `herdr pane send-text`, then `herdr pane send-keys <pane> Enter`, and verify submission. If a Claude Code dialog swallowed it, dismiss the dialog and resend once.
 9. Pre-authorized: pressing Enter on Claude Code's trust-folder prompt for the work directories.
