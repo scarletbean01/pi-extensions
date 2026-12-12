@@ -554,6 +554,10 @@ export function assessHandoff(manifest: BootstrapManifest, source: AgentLaunch, 
 	const expectedHandoffId = sourceAttemptId && destAttemptId
 		? handoffId({ run_id: manifest.task_id, source_attempt_id: sourceAttemptId, destination_node_id: destination.node_id, destination_attempt_id: destAttemptId, input_digest: digest })
 		: undefined;
+	if (completion.handoff_suppression === "write_scope") {
+		evidence.push(`${src} failed with a blocking Write scope outcome; no successor handoff was authorized`);
+		return make("source_not_executed", "none", `${src} failed because its Write scope was violated or unverified, so no handoff exists to repair`, [`${dst} settles on its own; see ${status}.`], id);
+	}
 	// 5. Redeliveries the dispatcher already made: one that Coms accepted is given time to be acted on before another is sent.
 	if (recovery.state === "unreadable") {
 		return make("incompatible_plan", "needs_attention", `the dispatcher's record of earlier redeliveries to ${dst} is unreadable, so the handoff is not re-sent blindly`, [`Do not edit it. Inspect ${dst} and decide whether to relaunch with a new request_id.`], id);

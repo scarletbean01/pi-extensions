@@ -1277,7 +1277,7 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 		}
 
 		let preparedAfter: ReturnType<typeof prepareLaneSnapshot> | undefined;
-		if (config.lanes && loop && reviewer) {
+		if (!writeScopeFailureReason && config.lanes && loop && reviewer) {
 			try {
 				preparedAfter = prepareLaneSnapshot({
 					sessionDir: config.session_dir,
@@ -1330,7 +1330,7 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 		}
 		if (preparedWriteScope) {
 			try {
-				persistPreparedWriteScope(preparedWriteScope, config.node_id);
+				persistPreparedWriteScope(preparedWriteScope, config.node_id, durableReview);
 			} catch (error) {
 				if (writeScopeModeOf(config) === "blocking") {
 					writeScopeFailureReason = `Write scope unverified: evidence could not be persisted (${errorMessage(error)})`;
@@ -1340,6 +1340,7 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 		}
 
 		const completion = completionRecord(config, result, "pending", new Date().toISOString());
+		if (writeScopeFailureReason) completion.handoff_suppression = "write_scope";
 		atomicJson(path, completion);
 		try {
 			if (existsSync(join(config.session_dir, "upstream-index.json"))) {

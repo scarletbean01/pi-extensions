@@ -2647,6 +2647,36 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 				const result: BootstrapResult = enrichedArtifacts !== undefined
 					? { ...rawResult, artifacts: enrichedArtifacts }
 					: rawResult;
+				const attempt = attemptNumber(config.attempt_id);
+				let preparedWriteScope: PreparedWriteScopeCompletion | undefined;
+				if (!existing) {
+					try {
+						preparedWriteScope = prepareWriteScopeCompletion({
+							sessionDir: config.session_dir,
+							projectCwd: config.project_cwd,
+							key: activeKey(config),
+							instanceId: config.instance_id,
+							attemptId: config.attempt_id ?? config.instance_id,
+							mode: writeScopeModeOf(config),
+							allowedPaths: config.write_scope_paths ?? config.write_paths ?? [],
+							snapshotOptions: { ...options.snapshotOptions, fileHashCache: writeScopeHashCache },
+						});
+					} catch { /* blocking mode treats missing evidence as unverified */ }
+				}
+				let writeScopeFailureReason = !existing && writeScopeModeOf(config) === "blocking"
+					? blockingWriteScopeFailure(preparedWriteScope?.record.assessment)
+					: undefined;
+				const applyWriteScopeFailure = () => {
+					if (!writeScopeFailureReason) return;
+					result.status = "failure";
+					if (result.summary !== writeScopeFailureReason) {
+						result.summary = writeScopeFailureReason;
+						result.detail = `${writeScopeFailureReason}\n${result.detail}`;
+					}
+					const loop = ownLoop(config);
+					if (loop && result.outputs) delete result.outputs[loop.field];
+				};
+				applyWriteScopeFailure();
 				if (!existing && result.status !== "failure") {
 					const blockers: string[] = [];
 					if (config.output_contract) {
@@ -2684,36 +2714,6 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 						return { isError: true, content: [{ type: "text", text: `Output/verification contract validation failed: ${blockers.join("; ")}` }], details: { status: "error", blockers } };
 					}
 				}
-				const attempt = attemptNumber(config.attempt_id);
-				let preparedWriteScope: PreparedWriteScopeCompletion | undefined;
-				if (!existing) {
-					try {
-						preparedWriteScope = prepareWriteScopeCompletion({
-							sessionDir: config.session_dir,
-							projectCwd: config.project_cwd,
-							key: activeKey(config),
-							instanceId: config.instance_id,
-							attemptId: config.attempt_id ?? config.instance_id,
-							mode: writeScopeModeOf(config),
-							allowedPaths: config.write_scope_paths ?? config.write_paths ?? [],
-							snapshotOptions: { ...options.snapshotOptions, fileHashCache: writeScopeHashCache },
-						});
-					} catch { /* blocking mode treats missing evidence as unverified */ }
-				}
-				let writeScopeFailureReason = !existing && writeScopeModeOf(config) === "blocking"
-					? blockingWriteScopeFailure(preparedWriteScope?.record.assessment)
-					: undefined;
-				const applyWriteScopeFailure = () => {
-					if (!writeScopeFailureReason) return;
-					result.status = "failure";
-					if (result.summary !== writeScopeFailureReason) {
-						result.summary = writeScopeFailureReason;
-						result.detail = `${writeScopeFailureReason}\n${result.detail}`;
-					}
-					const loop = ownLoop(config);
-					if (loop && result.outputs) delete result.outputs[loop.field];
-				};
-				applyWriteScopeFailure();
 				const initialVerdict = decision?.reviewer === config.instance_id ? reviewVerdict(decision, result) : undefined;
 				if (!existing && config.lanes && decision?.reviewer === config.instance_id && result.status !== "failure" && initialVerdict === "approve") {
 					const gate = evaluateDecisionApprovalRiskLane({
@@ -2764,7 +2764,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 					}
 				}
 				let preparedAfter: ReturnType<typeof prepareLaneSnapshot> | undefined;
-				if (!existing && config.lanes && decision?.reviewer === config.instance_id) {
+				if (!existing && !writeScopeFailureReason && config.lanes && decision?.reviewer === config.instance_id) {
 					try {
 						preparedAfter = prepareLaneSnapshot({
 							sessionDir: config.session_dir,
@@ -2823,7 +2823,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 					}
 					if (preparedWriteScope) {
 						try {
-							persistPreparedWriteScope(preparedWriteScope, config.node_id);
+							persistPreparedWriteScope(preparedWriteScope, config.node_id, durableReview);
 						} catch (error) {
 							if (writeScopeModeOf(config) === "blocking") {
 								writeScopeFailureReason = `Write scope unverified: evidence could not be persisted (${errorMessage(error)})`;
@@ -2833,6 +2833,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 					}
 				}
 				const completion = completionRecord(config, result, "pending", existing?.completed_at ?? new Date().toISOString());
+				if (writeScopeFailureReason) completion.handoff_suppression = "write_scope";
 				if (existing?.edge_deliveries) completion.edge_deliveries = { ...existing.edge_deliveries };
 				saveCompletion(path, completion);
 				if (config.version !== 1 && existsSync(join(config.session_dir, "upstream-index.json"))) {

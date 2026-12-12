@@ -566,8 +566,8 @@ export function prepareWriteScopeCompletion(options: {
 	};
 }
 
-export function persistPreparedWriteScope(prepared: PreparedWriteScopeCompletion, nodeId?: string): void {
-	atomicJson(prepared.path, nodeId ? { ...prepared.record, node_id: nodeId } : prepared.record);
+export function persistPreparedWriteScope(prepared: PreparedWriteScopeCompletion, nodeId?: string, durable = false): void {
+	atomicJson(prepared.path, nodeId ? { ...prepared.record, node_id: nodeId } : prepared.record, durable);
 }
 
 export function recordWriteScopeOnAttemptEnd(options: {
