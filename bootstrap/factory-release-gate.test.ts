@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { createManagerAuthority, factoryOperations, revokeManagerAuthority } from "../factory/operations.ts";
 import { createFactoryQueueScheduler } from "../factory/scheduler.ts";
+import { acquireCheckoutObservation } from "./checkout-observation.ts";
 import { deriveNodeAttemptCountsFromIndex, readValidatedUpstreamIndex } from "./contracts.ts";
 import { BootstrapService } from "./lifecycle.ts";
 import { buildMarkdownReport } from "./reporting.ts";
@@ -873,6 +874,18 @@ test("Slice 5b: retained E2E — real SIGKILL takeover exposes actionable reques
 		agent.kill("SIGKILL");
 		assert.deepEqual(await agentExit, [null, "SIGKILL"]);
 
+		// Model a worker retaining its exclusive lease on a fail-closed path, then exiting without agent_settled.
+		const registryDirectory = join(state.root, "observation-registry");
+		const observation = { projectCwd: state.cwd, sessionDir: cfg.session_dir, runId: cfg.task_id, nodeId: cfg.node_id, instanceId: cfg.instance_id, attemptId: cfg.attempt_id ?? cfg.instance_id, mode: "shared" as const, registryDirectory };
+		const retained = await runSupervised(process.execPath, ["--input-type=module", "-e", `
+			import { acquireCheckoutObservation } from ${JSON.stringify(new URL("./checkout-observation.ts", import.meta.url).href)};
+			const lease = await acquireCheckoutObservation(${JSON.stringify(observation)});
+			lease.keepForSurvivingWriter();
+		`], { timeoutMs: 5000 });
+		assert.equal(retained.code, 0, retained.stderr);
+		const probe = () => acquireCheckoutObservation({ projectCwd: state.cwd, runId: "direct-probe", nodeId: "probe", instanceId: "probe", attemptId: "probe.1", mode: "exclusive", waitMs: 150, registryDirectory });
+		await assert.rejects(probe(), /Timed out waiting/);
+
 		const takeoverAuth = createManagerAuthority({ pi_session_id: "takeover-uncertain" });
 		open()({ action: "takeover", factory_id: state.factory.factory_id, authority: takeoverAuth, confirmed_manager_incarnation_id: state.manager });
 		const view = open()({ action: "inspect", factory_id: state.factory.factory_id });
@@ -891,6 +904,11 @@ test("Slice 5b: retained E2E — real SIGKILL takeover exposes actionable reques
 			confirm: async () => ({ reason: "Worker killed by SIGKILL", evidence: "SIGKILL observed; no surviving PID", acknowledged_unknown_effects: true }),
 		});
 		assert.equal(cleared.cleared, true);
+		// Even with durable clearance, admission must not discard positive liveness in the registry.
+		const live = await acquireCheckoutObservation(observation);
+		await assert.rejects(probe(), /Timed out waiting/);
+		live.release();
+		(await probe()).release();
 		rmSync(join(cfg.session_dir, "upstream-index.json"));
 		const afterClear = open()({ action: "inspect", factory_id: state.factory.factory_id });
 		assert.equal(afterClear.capacity.checkout_slot, "free");

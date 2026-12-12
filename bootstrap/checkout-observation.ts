@@ -8,6 +8,7 @@ import {
 } from "./session-store.ts";
 import { readFinalization, reviewLoopFor } from "./review-loop.ts";
 import { evaluateOwnershipDependencies } from "./ownership.ts";
+import { inspectFactoryReleaseState } from "./factory-evidence.ts";
 
 export type CheckoutObservationMode = "shared" | "exclusive";
 
@@ -121,18 +122,39 @@ function writerMayBeActive(record: CheckoutLeaseRecord): boolean {
 		(record.writer_may_survive === true && record.process_group_id === undefined);
 }
 
-function loopFinalized(record: CheckoutLeaseRecord): boolean {
-	if (!record.session_dir || !record.cooperation_group) return false;
+function leaseConfig(record: CheckoutLeaseRecord): WorkerConfig | undefined {
+	if (!record.session_dir) return;
+	const cfg = parseWorkerConfig(readRegularJsonNoSymlink<unknown>(join(record.session_dir, `${record.instance_id}.config.json`), "checkout observation worker config"));
+	if (cfg.task_id === record.run_id && cfg.instance_id === record.instance_id && cfg.node_id === record.node_id && cfg.session_dir === record.session_dir) return cfg;
+}
+
+function factoryRetired(record: CheckoutLeaseRecord): boolean {
+	// Clearance is a recovery decision, not permission to disregard a live writer.
+	if ((!record.pid && !record.process_group_id) || ownerIsAlive(record) || processGroupIsAlive(record)) return false;
 	try {
-		const cfg = parseWorkerConfig(readRegularJsonNoSymlink<unknown>(join(record.session_dir, `${record.instance_id}.config.json`), "checkout observation worker config"));
-		if (cfg.task_id !== record.run_id || cfg.instance_id !== record.instance_id || cfg.session_dir !== record.session_dir || riskLaneCooperationGroup(cfg) !== record.cooperation_group) return false;
+		const cfg = leaseConfig(record);
+		if (!cfg?.factory_managed || checkoutIdentity(cfg.factory_managed.canonical_checkout) !== record.checkout) return false;
+		const evidence = inspectFactoryReleaseState({ taskId: cfg.task_id, token: cfg.token, sessionDir: cfg.session_dir, primaryMeta: cfg.factory_managed });
+		return evidence.kind === "released" && (evidence.attempt_state === "cleared" || evidence.attempt_state === "settled");
+	} catch { return false; }
+}
+
+function loopFinalized(record: CheckoutLeaseRecord): boolean {
+	if (!record.cooperation_group) return false;
+	try {
+		const cfg = leaseConfig(record);
+		if (!cfg || riskLaneCooperationGroup(cfg) !== record.cooperation_group) return false;
 		const loop = reviewLoopFor(cfg.review_plan, cfg.instance_id);
 		return Boolean(loop && readFinalization(cfg.session_dir, cfg.task_id, loop, loop.reviewer, cfg.topology));
 	} catch { return false; }
 }
 
 function compact(path: string): CheckoutLeaseRecord[] {
-	const now = readLeases(path).filter(record => writerMayBeActive(record) || (record.cooperation_group && !loopFinalized(record)));
+	const now = readLeases(path).filter(record => {
+		if (processGroupIsAlive(record) || (!record.parked && ownerIsAlive(record))) return true;
+		const retained = writerMayBeActive(record) || (record.cooperation_group && !loopFinalized(record));
+			return retained && !factoryRetired(record);
+	});
 	if (now.length === 0) {
 		try { rmSync(path, { force: true }); } catch { /* another transaction may already have removed it */ }
 	}
@@ -276,7 +298,7 @@ export async function acquireCheckoutObservation(request: CheckoutObservationReq
 		keepForSurvivingWriter: () => {
 			updateWriter(record => {
 				retainedForWriter = true;
-				return { ...record, pid: undefined, start_time: undefined, writer_may_survive: true };
+				return { ...record, writer_may_survive: true, ...(record.process_group_id !== undefined ? { pid: undefined, start_time: undefined } : {}) };
 			});
 		},
 		releaseGroup: () => {
@@ -334,7 +356,9 @@ export function releaseCheckoutObservationRun(request: {
 		persist(path, leases.filter(lease => {
 			const selected = !instances || instances.has(lease.instance_id);
 			const match = lease.run_id === request.runId && (lease.session_dir === undefined || lease.session_dir === request.sessionDir) && selected;
-			if (!match || processGroupIsAlive(lease)) return true;
+			if (!match || processGroupIsAlive(lease) || (!lease.parked && ownerIsAlive(lease))) return true;
+			// A Host resource closure alone cannot settle a legacy uncertain lease without PID evidence.
+			if (lease.writer_may_survive && lease.pid === undefined && lease.process_group_id === undefined) return true;
 			return Boolean(lease.cooperation_group && !request.releaseGroups);
 		}));
 	});

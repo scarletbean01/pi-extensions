@@ -461,6 +461,7 @@ export async function closeOwnedEntries(
 	if (!manifest.cleanup_errors.length) {
 		try {
 			const fullClose = !subset && allClosed;
+			// Closure scopes reconciliation; the registry still checks the original writer's liveness.
 			releaseCheckoutObservationRun({
 				projectCwd: manifest.project_cwd, runId: manifest.task_id, sessionDir: manifest.session_dir,
 				...(fullClose ? { releaseGroups: true } : { instanceIds: selected.filter(entry => entry.status === "closed").map(entry => entry.instance_id) }),

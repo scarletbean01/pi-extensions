@@ -500,6 +500,44 @@ test("overlapping warning-only Direct runs report unknown scope rather than blam
 	}
 });
 
+test("Direct cleanup does not release the checkout of a surviving Agent", { timeout: 5000 }, async t => {
+	const f = serviceFixture(t, ["worker"]);
+	const run = await f.service.generate({ topology: "team", task: "Surviving Agent", project_cwd: f.cwd, write_scope_mode: "blocking",
+		agents: [{ node_id: "writer", persona: "worker", sub_task: "Write" }],
+	}, model);
+	const writer = workerFromConfig(t, cfgPath(run, run.pane_manifest[0]!.instance_id));
+	await writer.start(); await writer.beforeStart();
+	assert.equal((await f.service.cleanup(run.task_id)).status, "cleaned");
+	const probe = { projectCwd: f.cwd, runId: "probe", nodeId: "probe", instanceId: "probe", attemptId: "probe.1", mode: "exclusive" as const, waitMs: 100 };
+	await assert.rejects(acquireCheckoutObservation(probe), /Timed out waiting/);
+	await writer.hooks.get("agent_settled")?.({ aborted: true }, writer.context);
+	(await acquireCheckoutObservation(probe)).release();
+});
+
+test("cancelling a queued Agent settles before the checkout holder exits", { timeout: 5000 }, async t => {
+	const f = serviceFixture(t, ["worker"]);
+	const run = await f.service.generate({ topology: "team", task: "Queued Agent", project_cwd: f.cwd, write_scope_mode: "blocking",
+		agents: [{ node_id: "writer", persona: "worker", sub_task: "Write" }],
+	}, model);
+	const holder = await acquireCheckoutObservation({ projectCwd: f.cwd, runId: "holder", nodeId: "holder", instanceId: "holder", attemptId: "holder.1", mode: "exclusive" });
+	const writer = workerFromConfig(t, cfgPath(run, run.pane_manifest[0]!.instance_id));
+	await writer.start();
+	const waiting = writer.beforeStart();
+	try {
+		await new Promise(resolve => setTimeout(resolve, 60));
+		await f.service.cancel(run.task_id, { agents: ["writer"], reason: "Stop while waiting" });
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		try {
+			await Promise.race([waiting, new Promise((_, reject) => {
+				timer = setTimeout(() => reject(new Error("cancel did not interrupt checkout admission")), 2300);
+			})]);
+		} finally { clearTimeout(timer); }
+		assert.equal(f.service.status(run.task_id).agents[0]?.execution, "cancelled");
+		assert.equal(existsSync(writeScopeBeforePath(run.session_dir, writer.config.instance_id)), false);
+		assert.equal(holder.valid(), true);
+	} finally { holder.release(); await waiting; }
+});
+
 test("queued Commands never spawn after cancellation or shutdown", async t => {
 	for (const stop of ["cancel", "shutdown"] as const) await t.test(stop, { timeout: 5000 }, async t => {
 		const f = serviceFixture(t, [], { independentStateRoots: true });
@@ -1405,7 +1443,10 @@ test("worker session_shutdown with replaced session after start marks writer_may
 	assert.deepEqual(later1.record.assessment.violations, []);
 	const probe = { projectCwd: f.cwd, runId: "probe", nodeId: "probe", instanceId: "probe", attemptId: "probe.1", mode: "exclusive" as const, waitMs: 100 };
 	await assert.rejects(acquireCheckoutObservation(probe), /Timed out waiting/);
-	f.onTabClose.set(run1.pane_manifest[0]!.tab_id!, () => w1.shutdown("quit"));
+	f.onTabClose.set(run1.pane_manifest[0]!.tab_id!, async () => {
+		await w1.hooks.get("agent_settled")?.({ aborted: true }, w1.context);
+		await w1.shutdown("quit");
+	});
 	assert.equal((await f.service.cleanup(run1.task_id)).status, "cleaned");
 	(await acquireCheckoutObservation(probe)).release();
 

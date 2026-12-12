@@ -460,7 +460,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 
 	const recordCancelled = (reason: string, ctx: { shutdown: () => void }, settled = false, cfg = config, writerMaySurvive = false) => {
 		if (!cfg || (cfg === config && completed)) return;
-		if (cfg === config && started && !settled && reason.startsWith("Cancelled by fail-fast policy")) return;
+		if (cfg === config && started && !checkoutWaitAbort && !settled && reason.startsWith("Cancelled by fail-fast policy")) return;
 		if (existsSync(resultPath(cfg.session_dir, activeKey(cfg)))) return;
 		if (cfg.review_plan) {
 			try {
@@ -679,7 +679,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 		if (!cfg || (cfg === config && completed) || failureRecorded || failurePolicyOf(cfg) !== "fail_fast") return false;
 		if (existsSync(errorFile(cfg)) || existsSync(resultPath(cfg.session_dir, activeKey(cfg))) || existsSync(dispositionPath(cfg.session_dir, activeKey(cfg)))) return false;
 		const targetCtx = ctx ?? activeCtx;
-		const isRunning = cfg === config && started;
+		const isRunning = cfg === config && started && !checkoutWaitAbort;
 		const info = readFailFast(cfg.session_dir, cfg.task_id, cfg.token);
 		if (info.error) {
 			endWithoutExecuting("needs_attention", info.error, [], "Unusable fail-fast evidence", cfg);
@@ -1036,12 +1036,13 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 				}
 				return;
 			}
-			checkTaskDeadline(ctx);
+			if (!checkoutWaitAbort) checkTaskDeadline(ctx);
 			const cancel = readCancellation();
 			if (cancel.error) { failClosedCancelError(cancel.error, ctx); return; }
 			if (cancel.cancelled) {
 				if (!cancelAborted) { cancelAborted = true; ctx.abort(); }
-				if (!started) recordCancelled(cancel.reason ?? "Run or node cancelled", ctx);
+				if (checkoutWaitAbort) checkoutWaitAbort.abort();
+				if (!started || checkoutWaitAbort) recordCancelled(cancel.reason ?? "Run or node cancelled", ctx);
 			}
 		}, 1000);
 		cancelTimer.unref?.();
@@ -2259,10 +2260,6 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 		}
 		handoffRetryAttempts = 0;
 		transientWaitSince = undefined;
-		admitted = true;
-		started = true;
-		startedAt ??= Date.now();
-		activityAt = Date.now();
 		if (predecessorTimer) { clearInterval(predecessorTimer); predecessorTimer = undefined; }
 		const requestedObservationMode: CheckoutObservationMode = config.lanes || writeScopeModeOf(config) === "blocking" ? "exclusive" : "shared";
 		const requestedObservationGroup = config.lanes ? riskLaneCooperationGroup(config) : undefined;
@@ -2312,6 +2309,20 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 				if (checkoutWaitAbort === controller) checkoutWaitAbort = undefined;
 			}
 		}
+		if (!completed) {
+			const cancel = readCancellation(config);
+			if (cancel.error || cancel.cancelled || pathEntryExists(join(config.session_dir, "abort.json"))) {
+				releaseCheckoutObservation();
+				ctx.abort();
+				if (cancel.error) failClosedCancelError(cancel.error, ctx, config);
+				else recordCancelled(cancel.reason ?? "Run or node cancelled", ctx, true, config);
+				return;
+			}
+		}
+		admitted = true;
+		started = true;
+		startedAt ??= Date.now();
+		activityAt = Date.now();
 		if (config.lanes && (loop?.target === config.instance_id || isFallbackInstance(loop, config.instance_id))) {
 			const startAttempt = attemptNumber(config.attempt_id);
 			if (!pathEntryExists(laneBeforePath(config.session_dir, loop.reviewer, startAttempt))) {
