@@ -12,6 +12,7 @@ import {
 } from "./outcomes.ts";
 import type { ArtifactMetadata, OutputContract, RosterEntry, VerificationSummary } from "./contracts.ts";
 import type { StructuredReviewFinding } from "./structured-review.ts";
+import type { NonConvergenceSuspicion } from "./non-convergence.ts";
 import type { HandoffTransport } from "./handoff.ts";
 import { HOST_BACKENDS, type HostBackendName, type HostNodeRef } from "./host-backend.ts";
 import { WRITE_SCOPE_MODES, type WriteScopeAssessment, type WriteScopeMode } from "./write-scope.ts";
@@ -144,6 +145,8 @@ export interface ReportReviewHistory {
 	/** Present on the decision node once the loop settles. */
 	ended?: string;
 	escalation?: ReportEscalationSummary;
+	/** Report-only non-convergence suspicions (ticket 08), derived at report time from persisted verification records; never a Verdict, route or charge. */
+	non_convergence?: NonConvergenceSuspicion[];
 }
 
 /**

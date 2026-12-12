@@ -67,6 +67,7 @@ import {
 import {
 	validateStructuredReviewResult,
 } from "./structured-review.ts";
+import { suspicionsForLoop } from "./non-convergence.ts";
 import {
 	LAUNCH_PANE_STATES, MissingSteeringSessionError, projectSteeringNotes, readSteeringRecords,
 	resolveNodeSteerability, scrubSteeringNoteText, STEERING_DISPLAY_MAX_CHARS,
@@ -2627,11 +2628,16 @@ export function assembleReportEntries(
 				if (attempt) attempts.push({ ...attempt, unreviewed: true });
 			}
 		}
+		// Report-only: derived from persisted records on the decision node, never fed back into routing, admission or spend.
+		const suspicions = loop.reviewer === agent.instance_id
+			? suspicionsForLoop({ sessionDir: status.manifest.session_dir, runId: status.manifest.task_id, plan: status.manifest.review_plan!, loop, attempts })
+			: [];
 		result.review_history = {
 			version: 1,
 			attempt_limit: loop.max_revisions + 1,
 			attempts,
 			...(ended ? { ended } : {}),
+			...(suspicions.length ? { non_convergence: suspicions } : {}),
 			...(hasLoopEsc && escStatus ? { escalation: escStatus } : {}),
 		};
 	}

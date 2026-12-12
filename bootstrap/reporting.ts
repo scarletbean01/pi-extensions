@@ -5,6 +5,7 @@ import { formatRiskLaneSummary } from "./lanes.ts";
 import { formatWriteScopeSummary } from "./write-scope.ts";
 import { aggregateRun, executionFromResult, type CauseRef, type ExecutionState, type RunOutcome } from "./outcomes.ts";
 import { renderGraph } from "./graph-view.ts";
+import type { NonConvergenceSuspicion } from "./non-convergence.ts";
 import { nodeIdentity, nodeLabel, type BootstrapManifest, type CommandEvidence, type ReportEntry, type ReportEscalationSummary } from "./session-store.ts";
 import type { AgentState, CancelResult, PlanPreview, SteeringProjection } from "./lifecycle.ts";
 import type { HandoffView } from "./handoff.ts";
@@ -205,6 +206,15 @@ export function formatEscalationStatus(escalation?: ReportEscalationSummary): st
 	return `Escalation (${escalation.target_node_id} → ${escalation.reviewer_node_id}): phase=${escalation.phase}; fallback=${escalation.fallback_instance_id} (persona ${escalation.fallback_persona}${modelText})${admittedText}; attempts=${capacity}${triggerText}${errorText}`;
 }
 
+/** A report-only suspicion with the evidence behind it. It is not a Verdict, route, stop or charge, and it is not the liveness `stalled` status. */
+export function formatNonConvergenceSuspicion(suspicion: NonConvergenceSuspicion): string {
+	const state = suspicion.state_relation === "identical"
+		? `repository state identical to attempt ${suspicion.matches_attempt}`
+		: `repository state returned to attempt ${suspicion.matches_attempt}`;
+	const checks = suspicion.unchanged_checks.length ? suspicion.unchanged_checks.map(check => `${check.check_id}: ${check.result} → ${check.result}`).join(", ") : "none";
+	return `Non-convergence suspected (report-only suspicion, not a Verdict; the Run is unchanged): review attempts ${suspicion.from_attempt}→${suspicion.to_attempt}; Blocker area recurs in ${suspicion.blocker_files.join(", ")}; ${state} (digest ${suspicion.state_digest} over the after-snapshots of checks ${suspicion.compared_checks.join(", ")}); no check improved (unchanged outcomes: ${checks}).`;
+}
+
 function formatReviewHistory(result: ReportEntry): string[] {
 	const history = result.review_history;
 	if (!history) return [];
@@ -229,6 +239,7 @@ function formatReviewHistory(result: ReportEntry): string[] {
 		}
 	}
 	if (verdicts.length) lines.push(`  Verdict history: ${verdicts.join(" → ")}`);
+	for (const suspicion of history.non_convergence ?? []) lines.push(`  ${formatNonConvergenceSuspicion(suspicion)}`);
 	if (history.ended) lines.push(`  Loop ended: ${clip(history.ended)}`);
 	return lines;
 }

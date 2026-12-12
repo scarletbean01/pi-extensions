@@ -174,6 +174,14 @@ _Avoid_: Nit, advisory finding, verdict
 A review finding worth recording that does not prevent the work from proceeding under the existing assignment.
 _Avoid_: Blocker finding, revision request, approval verdict
 
+**Non-convergence suspicion**:
+A report-only notice that a structured review loop may not be making progress, shown with the evidence behind it: two consecutive rejections whose Blockers recur in the same file, an unchanged repository state across the checks compared, and no check improving. It is not a **Verdict**, route, stop, charge or **Run** outcome, and insufficient evidence never produces one.
+_Avoid_: Stalled (the liveness diagnosis of an **Agent** with no recent activity), stall verdict, non-convergence failure
+
+**Non-convergence diagnostic**:
+The report-only rule that produces a **Non-convergence suspicion** from saved review findings and persisted verification records. It reads evidence already on disk and changes no **Verdict**, admission, **Handoff**, write ownership, timing or attempt spend.
+_Avoid_: Stall detector, loop watchdog
+
 **Feedback edge**:
 The edge a rejecting decision node follows back to the earlier node it asks to revise.
 _Avoid_: Back edge, retry edge
