@@ -211,8 +211,8 @@ export function formatNonConvergenceSuspicion(suspicion: NonConvergenceSuspicion
 	const state = suspicion.state_relation === "identical"
 		? `repository state identical to attempt ${suspicion.matches_attempt}`
 		: `repository state returned to attempt ${suspicion.matches_attempt}`;
-	const checks = suspicion.unchanged_checks.length ? suspicion.unchanged_checks.map(check => `${check.check_id}: ${check.result} → ${check.result}`).join(", ") : "none";
-	return `Non-convergence suspected (report-only suspicion, not a Verdict; the Run is unchanged): review attempts ${suspicion.from_attempt}→${suspicion.to_attempt}; Blocker area recurs in ${suspicion.blocker_files.join(", ")}; ${state} (digest ${suspicion.state_digest} over the after-snapshots of checks ${suspicion.compared_checks.join(", ")}); no check improved (unchanged outcomes: ${checks}).`;
+	const checks = suspicion.check_outcomes.map(check => `${check.check_id} ${check.before} → ${check.after}`).join(", ");
+	return `Non-convergence suspected (report-only suspicion, not a Verdict; the Run is unchanged): review attempts ${suspicion.from_attempt}→${suspicion.to_attempt}; Blocker area recurs in ${suspicion.blocker_files.join(", ")}; ${state} (digest ${suspicion.state_digest} over the after-snapshots of checks ${suspicion.compared_checks.join(", ")}); no check improved (outcomes: ${checks}).`;
 }
 
 function formatReviewHistory(result: ReportEntry): string[] {

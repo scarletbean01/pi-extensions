@@ -145,7 +145,7 @@ export interface ReportReviewHistory {
 	/** Present on the decision node once the loop settles. */
 	ended?: string;
 	escalation?: ReportEscalationSummary;
-	/** Report-only non-convergence suspicions (ticket 08), derived at report time from persisted verification records; never a Verdict, route or charge. */
+	/** Report-only non-convergence suspicions (ticket 08), derived at report time from persisted verification records. Additive: it is written into `report.json` when present, and is never a Verdict, route or charge. */
 	non_convergence?: NonConvergenceSuspicion[];
 }
 

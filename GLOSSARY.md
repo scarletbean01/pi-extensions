@@ -175,7 +175,7 @@ A review finding worth recording that does not prevent the work from proceeding 
 _Avoid_: Blocker finding, revision request, approval verdict
 
 **Non-convergence suspicion**:
-A report-only notice that a structured review loop may not be making progress, shown with the evidence behind it: two consecutive rejections whose Blockers recur in the same file, an unchanged repository state across the checks compared, and no check improving. It is not a **Verdict**, route, stop, charge or **Run** outcome, and insufficient evidence never produces one.
+A report-only notice that a structured review loop may not be making progress, shown with the evidence behind it: two consecutive rejections whose Blockers recur in the same file, a repository state across the checks compared that is identical to the previous attempt's or returns to an earlier attempt's, and no check improving. It is not a **Verdict**, route, stop, charge or **Run** outcome, and insufficient evidence never produces one.
 _Avoid_: Stalled (the liveness diagnosis of an **Agent** with no recent activity), stall verdict, non-convergence failure
 
 **Non-convergence diagnostic**:

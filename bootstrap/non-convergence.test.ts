@@ -12,7 +12,7 @@ import { readdirSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { buildMarkdownReport, formatAgentStates, formatReportDigest } from "./reporting.ts";
 import { readAllPairs, type AttemptEvidence, type CheckEvidence, type StallClassification } from "./non-convergence.ts";
-import { runFixture } from "./test-support/chain-fixture.ts";
+import { model, notification, runFixture, serviceFixture, workerFromConfig } from "./test-support/chain-fixture.ts";
 
 // ---- Part 1: the agreed rule over the constructed histories -------------------------------------------------------------------
 const FIXTURE_DIR = new URL("./test-support/fixtures/stall-evidence/", import.meta.url);
@@ -56,7 +56,7 @@ test("the agreed rule reproduces every constructed reading from persisted-shape 
 	}
 });
 
-test("a stall suspicion names its attempts, repeated digest, compared checks and unchanged outcomes", () => {
+test("a stall suspicion names its attempts, repeated digest, compared checks and every check outcome", () => {
 	const fixture = fixtures.find(f => f.id === "genuine-stall-oscillation")!;
 	const [first, second] = readAllPairs(evidenceOf(fixture));
 	assert.equal(first!.classification, "undetermined");
@@ -68,7 +68,7 @@ test("a stall suspicion names its attempts, repeated digest, compared checks and
 	assert.equal(suspicion.matches_attempt, 1);
 	assert.match(suspicion.state_digest, /^[0-9a-f]{12}$/);
 	assert.deepEqual(suspicion.compared_checks, ["unit"]);
-	assert.deepEqual(suspicion.unchanged_checks, [{ check_id: "unit", result: "fail" }]);
+	assert.deepEqual(suspicion.check_outcomes, [{ check_id: "unit", before: "fail", after: "fail" }]);
 });
 
 test("missing, incomplete or non-comparable evidence is undetermined, never a suspicion", () => {
@@ -83,6 +83,21 @@ test("missing, incomplete or non-comparable evidence is undetermined, never a su
 	assert.equal(readAllPairs(noCommon)[0]!.classification, "undetermined", "a check recorded in only one attempt is ignored");
 	const noRecurrence = base.map((attempt, i) => i !== 1 ? attempt : { ...attempt, blocker_files: ["src/other.ts"] });
 	assert.equal(readAllPairs(noRecurrence)[0]!.classification, "undetermined");
+	// Mixed evidence: a second shared check with no established state in one attempt must not let the narrow remaining check flag (P5/P6).
+	const extra = (index: number, state: Record<string, string> | null, scope?: string[]): AttemptEvidence[] => base.map((attempt, i) => {
+		const checks = new Map(attempt.checks);
+		checks.set("lint", { result: "fail", scope_kind: scope && i === index ? "declared" : "conservative", scope: i === index ? scope : undefined, state: i === index ? state : { "src/parser.ts": "sha-A" } });
+		return { ...attempt, checks };
+	});
+	assert.equal(readAllPairs(extra(-1, null))[0]!.classification, "suspected_stall", "with every shared check established it still flags");
+	assert.equal(readAllPairs(extra(1, null))[0]!.classification, "undetermined", "one shared check without state is mixed evidence");
+	assert.equal(readAllPairs(extra(1, { "src/parser.ts": "sha-A" }, ["src/**"]))[0]!.classification, "undetermined", "one rescoped shared check is mixed evidence");
+	// A return to an earlier attempt must also rest on every shared check (P7): attempt 1 and 3 match on `unit` only because `lint` is unestablished in 1.
+	const [a1, , a3] = evidenceOf(fixtures.find(f => f.id === "genuine-stall-oscillation")!);
+	const withLint = (attempt: AttemptEvidence, state: Record<string, string> | null): AttemptEvidence => ({ ...attempt, checks: new Map([...attempt.checks, ["lint", { result: "fail" as const, scope_kind: "conservative" as const, scope: undefined, state }]]) });
+	const a2 = evidenceOf(fixtures.find(f => f.id === "genuine-stall-oscillation")!)[1]!;
+	assert.equal(readAllPairs([withLint(a1!, null), withLint(a2, { x: "1" }), withLint(a3!, { x: "1" })])[1]!.classification, "undetermined");
+	assert.equal(readAllPairs([withLint(a1!, { x: "1" }), withLint(a2, { x: "2" }), withLint(a3!, { x: "1" })])[1]!.classification, "suspected_stall", "control: fully established return flags");
 	const notRejection = base.map((attempt, i) => i !== 1 ? attempt : { ...attempt, structured_rejection: false });
 	assert.equal(readAllPairs(notRejection)[0]!.classification, "undetermined");
 });
@@ -160,7 +175,7 @@ test("a genuine stall shows a non-convergence suspicion with its evidence in the
 	assert.equal(review.review_history?.non_convergence?.length, 1);
 	const md = buildMarkdownReport(report.results);
 	assert.match(md, SUSPICION_LINE);
-	assert.match(md, /review attempts 1→2; Blocker area recurs in src\/parser\.ts; repository state identical to attempt 1 \(digest [0-9a-f]{12} over the after-snapshots of checks unit\); no check improved \(unchanged outcomes: unit: fail → fail\)/);
+	assert.match(md, /review attempts 1→2; Blocker area recurs in src\/parser\.ts; repository state identical to attempt 1 \(digest [0-9a-f]{12} over the after-snapshots of checks unit\); no check improved \(outcomes: unit fail → fail\)/);
 	assert.match(md, /Verdict history: 1\/4 revise → 2\/4 revise → 3\/4 approve/);
 	// Pair 2→3 (approved) is not a rejection pair, so only the one suspicion exists; the suspicion is not an outcome, route or Verdict.
 	assert.equal(md.match(/Non-convergence suspected/g)?.length, 1);
@@ -222,4 +237,60 @@ test("the diagnostic leaves the Run identical: same Verdicts, attempts, outcome 
 	assert.deepEqual(withSuspicion, await summarize(plain));
 	assert.match(buildMarkdownReport((await stall.report()).results), SUSPICION_LINE);
 	assert.doesNotMatch(buildMarkdownReport((await plain.report()).results), /Non-convergence/);
+});
+
+// ---- Fallback attempt pairing (real escalation seam) --------------------------------------------------------------------------
+const fallbackBlocker = (summary: string) => ({ severity: "blocker" as const, summary, requirement: "r", evidence: "e", resolution: "x", file: "src/parser.ts" });
+
+async function fallbackScenario(t: test.TestContext, fallbackChangesTree: boolean): Promise<string> {
+	const f = serviceFixture(t, ["implementer", "reviewer", "stronger", "reporter"]);
+	writeFileSync(join(f.cwd, ".pi", "agents", "stronger.md"), "---\nname: stronger\ndescription: s\nmodel: test-provider/stronger-model\nthinking: high\ntools: read, bash, edit, write\n---\nbody\n");
+	const run = await f.service.generate({ topology: "chain", task: "Fallback pairing probe", project_cwd: f.cwd, agents: [
+		{ node_id: "build", persona: "implementer", sub_task: "Build" },
+		{ node_id: "review", persona: "reviewer", sub_task: "Review", decision: { on_reject: "build", max_revisions: 1, on_exhausted: "failed", structured_review: true, fallback: { persona: "stronger" } } },
+		{ node_id: "publish", persona: "reporter", sub_task: "Publish" },
+	] }, model);
+	const byNode = new Map(run.pane_manifest.map(e => [e.node_id, e]));
+	const configOf = (node: string) => join(run.session_dir, `${byNode.get(node)!.instance_id}.config.json`);
+	const build = workerFromConfig(t, configOf("build"));
+	const review = workerFromConfig(t, configOf("review"));
+	const publish = workerFromConfig(t, configOf("publish"));
+	f.onTabClose.set(byNode.get("build")!.tab_id!, () => build.shutdown("quit"));
+	f.onTabClose.set(byNode.get("review")!.tab_id!, () => review.shutdown("quit"));
+	await build.start(); await review.start(); await publish.start(); await build.beforeStart();
+	mkdirSync(join(f.cwd, "src"), { recursive: true });
+	writeFileSync(join(f.cwd, "src/parser.ts"), "v1\n");
+	const unit = async (worker: typeof build) => {
+		await worker.verify({ action: "start", check_id: "unit" });
+		await worker.verify({ action: "finish", check_id: "unit", result: "fail" });
+	};
+	const handTo = (from: typeof build, to: typeof build) => to.beforeStart(notification(from, to));
+	await unit(build);
+	await build.complete({ status: "success", summary: "b1", detail: "b1" });
+	await handTo(build, review);
+	await review.complete({ status: "success", summary: "r1", detail: "r1", outputs: { verdict: "changes_requested", findings: [fallbackBlocker("Fix 1")] } });
+	await handTo(review, build);
+	writeFileSync(join(f.cwd, "src/parser.ts"), "v2\n");
+	await unit(build);
+	await build.complete({ status: "success", summary: "b2", detail: "b2" });
+	await handTo(build, review);
+	await review.complete({ status: "success", summary: "r2", detail: "r2", outputs: { verdict: "changes_requested", findings: [fallbackBlocker("Fix 2")] } });
+	await f.service.statusWithCleanup(run.task_id);
+	const fallback = workerFromConfig(t, join(run.session_dir, "a1-build-fallback.config.json"), { model: { provider: "test-provider", id: "stronger-model" }, tools: ["read", "bash", "edit", "write", "coms_send", "coms_get", "coms_await"] });
+	await fallback.start();
+	await fallback.deliverFollowUps();
+	if (fallbackChangesTree) writeFileSync(join(f.cwd, "src/parser.ts"), "v3\n");
+	await unit(fallback);
+	await fallback.complete({ status: "success", summary: "fb done", detail: "fb" });
+	await handTo(fallback, review);
+	await review.complete({ status: "success", summary: "fb rejected", detail: "x", outputs: { verdict: "changes_requested", findings: [fallbackBlocker("Still")] } });
+	const report = await f.service.report(run.task_id, undefined, true, buildMarkdownReport);
+	return buildMarkdownReport(report.results);
+}
+
+test("the fallback attempt pairs with the last ordinary attempt: an unchanged tree flags pair 2→3, a changed tree does not", async t => {
+	const flagged = await fallbackScenario(t, false);
+	assert.match(flagged, /review attempts 2→3; .*identical to attempt 2/);
+	assert.equal(flagged.match(/Non-convergence suspected/g)?.length, 1);
+	assert.doesNotMatch(await fallbackScenario(t, true), /Non-convergence/);
 });

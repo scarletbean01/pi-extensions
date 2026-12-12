@@ -50,8 +50,8 @@ export interface NonConvergenceSuspicion {
 	state_digest: string;
 	/** The checks whose scope-limited after-snapshots were compared. */
 	compared_checks: string[];
-	/** Unchanged check outcomes: `check_id` with the result in both attempts. */
-	unchanged_checks: Array<{ check_id: string; result: "pass" | "fail" | "error" }>;
+	/** Every check recorded in both attempts (previous → next result), so any `fail` ↔ `error` change is visible. */
+	check_outcomes: Array<{ check_id: string; before: "pass" | "fail" | "error"; after: "pass" | "fail" | "error" }>;
 	reason: string;
 }
 
@@ -93,13 +93,19 @@ const sameState = (a: Record<string, string>, b: Record<string, string>): boolea
 	return true;
 };
 
-/** Checks recorded in both attempts whose scope-limited state is established and comparable in both. */
+/**
+ * The checks recorded in both attempts, only when EVERY one of them has established, same-scope state in both attempts. If any shared check
+ * is incomplete, legacy, unknown-scope or rescoped the evidence is mixed, and the result is empty (read as undetermined) rather than
+ * letting a narrower remaining check carry a suspicion.
+ */
 function comparableChecks(a: AttemptEvidence, b: AttemptEvidence): string[] {
-	return [...a.checks.keys()].filter(id => {
+	const shared = [...a.checks.keys()].filter(id => b.checks.has(id)).sort();
+	const allComparable = shared.every(id => {
 		const left = a.checks.get(id)!;
-		const right = b.checks.get(id);
-		return right !== undefined && left.state !== null && right.state !== null && sameScope(left, right);
-	}).sort();
+		const right = b.checks.get(id)!;
+		return left.state !== null && right.state !== null && sameScope(left, right);
+	});
+	return allComparable ? shared : [];
 }
 
 /** True when both attempts have the same state over `ids` (the checks must be comparable). */
@@ -151,10 +157,7 @@ export function readPair(attempts: AttemptEvidence[], index: number): PairReadin
 		}
 		if (matches) {
 			const compared = matches === previous ? common : comparableChecks(matches, next);
-			const unchanged = [...previous.checks].flatMap(([id, before]) => {
-				const after = next.checks.get(id);
-				return after && after.result === before.result ? [{ check_id: id, result: after.result }] : [];
-			});
+			const outcomes = common.map(id => ({ check_id: id, before: previous.checks.get(id)!.result, after: next.checks.get(id)!.result }));
 			const relation = matches === previous ? "identical" : "returned";
 			const suspicion: NonConvergenceSuspicion = {
 				from_attempt: previous.attempt,
@@ -164,7 +167,7 @@ export function readPair(attempts: AttemptEvidence[], index: number): PairReadin
 				matches_attempt: matches.attempt,
 				state_digest: stateDigest(next, compared),
 				compared_checks: compared,
-				unchanged_checks: unchanged,
+				check_outcomes: outcomes,
 				reason: relation === "identical" ? "repository state identical to the previous attempt, no check improved" : `repository state returned to attempt ${matches.attempt}, no check improved`,
 			};
 			return { ...pair, classification: "suspected_stall", reason: suspicion.reason, suspicion };
