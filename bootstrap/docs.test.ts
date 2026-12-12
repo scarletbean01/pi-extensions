@@ -22,6 +22,7 @@ const migration = readFileSync(join(bootstrapDir, "MIGRATION.md"), "utf8");
 const factoryVersions = readFileSync(join(repoRoot, "docs", "factory-versions.md"), "utf8");
 const releaseNotes = readFileSync(join(bootstrapDir, "RELEASE-NOTES.md"), "utf8");
 const factoryGuide = readFileSync(join(repoRoot, "docs", "factory-guide.md"), "utf8");
+const graphSpec = readFileSync(join(repoRoot, "GRAPH-SPEC.md"), "utf8");
 const viewerDocPath = join(repoRoot, "docs", "factory-web-viewer.md");
 const viewerDoc = readFileSync(viewerDocPath, "utf8");
 const factoryLaunchDoc = readFileSync(join(repoRoot, "docs", "factory-launch.md"), "utf8");
@@ -253,10 +254,21 @@ test("docs/factory-guide.md matches actual registered /factory commands, tool li
 	assert.match(factoryGuide, /16 KiB UTF-8 \(16,384 bytes\)/);
 	assert.match(factoryGuide, /32 queued inputs/);
 	assert.match(factoryGuide, /upstream-index\.json/);
-	assert.match(factoryGuide, /Direct runs and manual edits are NOT coordinated/i);
+	assert.match(factoryGuide, /Direct runs \(`bootstrap_generate`\) do not take those capacity holds/i);
+	assert.match(factoryGuide, /Updated Direct runs and factory launches do cooperate in the per-Attempt checkout observation guard/i);
+	assert.match(factoryGuide, /Manual shell commands, editor saves, background processes, and older harnesses do not participate/i);
 	assert.match(factoryGuide, /Cleanup is NOT proof that external effects stopped/i);
 	assert.match(factoryGuide, /Uncertain execution is NEVER replayed/i);
 	assert.match(factoryGuide, /report-only/i);
+});
+
+test("checkout-exclusive observation docs describe cooperative physical-checkout admission without sandbox claims", () => {
+	assert.match(readme, /checkout-observation guard coordinates only participating runs.*not a filesystem sandbox/i);
+	assert.match(host, /physical-directory identity for checkout admission.*Updated Agent and Command workers.*warning-only mode/i);
+	assert.match(factoryGuide, /cooperate in the per-Attempt checkout observation guard.*Manual shell commands.*do not participate/i);
+	assert.match(graphSpec, /physical-checkout admission guard across participating Direct and factory runs/i);
+	assert.match(graphSpec, /cooperation among participating runs, not a filesystem sandbox/i);
+	assert.doesNotMatch(factoryGuide, /until checkout-exclusive observation lands/i);
 });
 
 test("RELEASE-NOTES cover graphs, review loops, v6 compatibility, known limitations and drop old disabled claims", () => {

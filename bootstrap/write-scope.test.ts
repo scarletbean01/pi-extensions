@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { cancelPath } from "./cancellation.ts";
+import { acquireCheckoutObservation } from "./checkout-observation.ts";
 import { createCommandDriver } from "./command-runner.ts";
 import { buildMarkdownReport, formatPlan } from "./reporting.ts";
 import { parseManifest, parseWorkerConfig, resultPath } from "./session-store.ts";
@@ -229,6 +230,62 @@ test("Command node: omitted and empty write_paths permit no change; in-scope cha
 	assert.deepEqual(byId.get("cmd_allowed")?.write_scope?.violations, []);
 });
 
+test("disjoint Direct Command branches cannot overlap a blocking checkout observation", async t => {
+	const f = serviceFixture(t, [], { independentStateRoots: true });
+	mkdirSync(join(f.cwd, "coordination", "exclusive"), { recursive: true });
+	mkdirSync(join(f.cwd, "coordination", "warning"), { recursive: true });
+	mkdirSync(join(f.cwd, "coordination", "no-scope"), { recursive: true });
+	const blocking = await f.service.generate({
+		topology: "team", task: "blocking observation", project_cwd: f.cwd, cleanup: "manual", write_scope_mode: "blocking",
+		agents: [{
+			kind: "command", node_id: "exclusive_writer", write_paths: ["coordination/exclusive/**"],
+			command: process.execPath,
+			args: ["-e", "const fs=require('node:fs'); fs.writeFileSync('coordination/exclusive/first-started', 'yes'); setTimeout(() => {}, 500);"],
+		}],
+	});
+	const warningOnly = await f.service.generate({
+		topology: "team", task: "warning observation", project_cwd: f.cwd, cleanup: "manual",
+		agents: [{
+			kind: "command", node_id: "warning_writer", write_paths: ["coordination/warning/**"],
+			command: process.execPath,
+			args: ["-e", "require('node:fs').writeFileSync('coordination/warning/second-started', 'yes')"],
+		}],
+	});
+	assert.equal(blocking.status, "applied", blocking.error);
+	assert.equal(warningOnly.status, "applied", warningOnly.error);
+	const noScopeCommand = await f.service.generate({
+		topology: "team", task: "unscoped warning observation", project_cwd: f.cwd, cleanup: "manual",
+		agents: [{
+			kind: "command", node_id: "unscoped_writer", command: process.execPath,
+			args: ["-e", "require('node:fs').writeFileSync('coordination/no-scope/second-started', 'yes')"],
+		}],
+	});
+	assert.equal(noScopeCommand.status, "applied", noScopeCommand.error);
+	const exclusiveDriver = createCommandDriver(cfgPath(blocking, blocking.pane_manifest[0].instance_id), { pollMs: 10 });
+	const warningDriver = createCommandDriver(cfgPath(warningOnly, warningOnly.pane_manifest[0].instance_id), { pollMs: 10 });
+	const noScopeDriver = createCommandDriver(cfgPath(noScopeCommand, noScopeCommand.pane_manifest[0].instance_id), { pollMs: 10 });
+	t.after(async () => { await exclusiveDriver.shutdown("reload"); await warningDriver.shutdown("reload"); await noScopeDriver.shutdown("reload"); });
+	await exclusiveDriver.start();
+	const exclusiveStart = exclusiveDriver.beforeStart();
+	for (let attempt = 0; attempt < 100 && !existsSync(join(f.cwd, "coordination", "exclusive", "first-started")); attempt++) {
+		await new Promise(resolve => setTimeout(resolve, 10));
+	}
+	assert.equal(existsSync(join(f.cwd, "coordination", "exclusive", "first-started")), true, "exclusive Attempt should reach its command after admission");
+	await warningDriver.start();
+	const warningStart = warningDriver.beforeStart();
+	await noScopeDriver.start();
+	const noScopeStart = noScopeDriver.beforeStart();
+	await new Promise(resolve => setTimeout(resolve, 100));
+	assert.equal(existsSync(join(f.cwd, "coordination", "warning", "second-started")), false, "disjoint path ownership must not bypass the exclusive observation");
+	assert.equal(existsSync(join(f.cwd, "coordination", "no-scope", "second-started")), false, "a Command node without write_paths must still join checkout admission");
+	await exclusiveStart;
+	await Promise.all([warningStart, noScopeStart]);
+	await Promise.all([warningDriver.waitUntilSettled(), noScopeDriver.waitUntilSettled()]);
+	const warningStatus = await f.service.status(warningOnly.task_id, { cwd: f.cwd });
+	assert.equal(warningStatus.agents[0].execution, "succeeded", JSON.stringify(warningStatus, null, 2));
+	assert.equal(existsSync(join(f.cwd, "coordination", "warning", "second-started")), true);
+});
+
 test("omitted write_paths on Agent, read_paths, and required_artifact_paths outside write_paths never grant writes", async t => {
 	const f = serviceFixture(t, ["worker"], { independentStateRoots: true });
 	writeProjectFile(f.cwd, "docs/spec.md", "spec\n");
@@ -381,6 +438,11 @@ test("incomplete evidence and concurrent overlapping attempts report unknown sco
 	assert.equal(statusIncomplete.agents[0].write_scope?.status, "unknown");
 	assert.equal(statusIncomplete.agents[0].write_scope?.attributable, false);
 	assert.match(statusIncomplete.agents[0].write_scope?.reason ?? "", /incomplete/);
+	const afterStoppedIncomplete = await acquireCheckoutObservation({
+		projectCwd: f.cwd, runId: "after-incomplete", nodeId: "next", instanceId: "next", attemptId: "next.1",
+		mode: "exclusive", waitMs: 200,
+	});
+	afterStoppedIncomplete.release();
 
 	// 2. Concurrent overlapping warning-only attempts in shared checkout report unknown without failing.
 	const runConcurrent = await f.service.generate({
@@ -418,6 +480,19 @@ test("incomplete evidence and concurrent overlapping attempts report unknown sco
 	});
 	assert.equal(preparedMissing.record.assessment.status, "unknown");
 	assert.equal(preparedMissing.record.assessment.attributable, false);
+
+	const lostObservationSession = mkdtempSync(join(tmpdir(), "write-scope-lost-observation-"));
+	t.after(() => rmSync(lostObservationSession, { recursive: true, force: true }));
+	captureWriteScopeBefore({ sessionDir: lostObservationSession, projectCwd: f.cwd, key: "lost", instanceId: "a1-lost", attemptId: "a1-lost.1" });
+	writeProjectFile(f.cwd, "outside-shared.txt", "unknown source\n");
+	const lostObservation = prepareWriteScopeCompletion({
+		sessionDir: lostObservationSession, projectCwd: f.cwd, key: "lost", instanceId: "a1-lost", attemptId: "a1-lost.1",
+		mode: "blocking", allowedPaths: ["src/**"], observationError: "Checkout observation lease was lost during the Attempt",
+	});
+	assert.equal(lostObservation.record.assessment.status, "unknown");
+	assert.equal(lostObservation.record.assessment.attributable, false);
+	assert.deepEqual(lostObservation.record.assessment.violations, []);
+	assert.match(lostObservation.record.assessment.reason ?? "", /lease was lost/);
 
 	// Corrupt .write-scope.json surfaces in worker_errors and marks status unknown without crashing status().
 	const key = runIncomplete.pane_manifest[0].instance_id;

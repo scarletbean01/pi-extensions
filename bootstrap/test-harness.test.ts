@@ -8,10 +8,10 @@ import { isolatedPiEnvironment } from "./test-harness.ts";
 
 const inside = (root: string, path: string) => !relative(root, path).startsWith("..") && !isAbsolute(relative(root, path));
 
-test("isolated Pi environment keeps config, trust, sessions, Coms and bootstrap state in a private temp root", t => {
+test("isolated Pi environment keeps config, trust, sessions, Coms, bootstrap state and checkout admission in a private temp root", t => {
 	const iso = isolatedPiEnvironment({ HOME: "/home/real", ANTHROPIC_API_KEY: "secret", HERDR_PANE_ID: "real-pane", PATH: "/usr/bin" });
 	t.after(() => iso.cleanup());
-	for (const key of ["HOME", "PI_CODING_AGENT_DIR", "PI_CODING_AGENT_SESSION_DIR", "PI_COMS_DIR", "PI_BOOTSTRAP_STATE_DIR"] as const) {
+	for (const key of ["HOME", "PI_CODING_AGENT_DIR", "PI_CODING_AGENT_SESSION_DIR", "PI_COMS_DIR", "PI_BOOTSTRAP_STATE_DIR", "PI_BOOTSTRAP_TEST_CHECKOUT_OBSERVATION_DIR"] as const) {
 		assert.ok(inside(iso.root, resolve(iso.env[key]!)), `${key}=${iso.env[key]} must be inside ${iso.root}`);
 		assert.ok(existsSync(iso.env[key]!), `${key} directory is created`);
 	}
@@ -19,6 +19,7 @@ test("isolated Pi environment keeps config, trust, sessions, Coms and bootstrap 
 	assert.ok(!inside(resolve(homedir(), ".pi"), iso.env.PI_CODING_AGENT_DIR!));
 	assert.equal(iso.env.PI_CODING_AGENT_DIR, resolve(iso.root, "agent"));
 	assert.equal(iso.agentDir, iso.env.PI_CODING_AGENT_DIR);
+	assert.equal(iso.observationDir, iso.env.PI_BOOTSTRAP_TEST_CHECKOUT_OBSERVATION_DIR);
 	assert.equal(iso.env.PI_OFFLINE, "1");
 	assert.equal(iso.env.HERDR_ENV, "0");
 	assert.equal(iso.env.PATH, "/usr/bin", "unrelated variables are kept so the runtime still starts");

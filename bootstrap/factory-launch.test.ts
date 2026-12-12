@@ -391,6 +391,42 @@ test("Slice 1b: live ceiling / missing prerequisite blocks FIFO head without tak
 	assert.equal(inspected.queue[1].disposition, "queued");
 });
 
+test("a Direct blocking Agent waits for an active warning-only factory Attempt on the same checkout", async t => {
+	const { cwd, service, open } = launchFixture(t);
+	const ops = open();
+	const factory = ops({
+		action: "publish", name: "shared-observation",
+		draft: { project_cwd: cwd, topology: "chain", task: "Factory writer", agents: [{ persona: "builder", node_id: "factory_writer", sub_task: "Edit a file" }] },
+		sessionModel,
+	});
+	const authority = createManagerAuthority();
+	ops({ action: "resume", factory_id: factory.factory_id, authority });
+	ops({ action: "submit", factory_id: factory.factory_id, reference: "factory-input", brief: "Build", authority });
+	const launched = await ops({ action: "launch", factory_id: factory.factory_id, authority });
+	const factoryConfig = join(launched.manifest.session_dir, `${launched.manifest.pane_manifest[0].instance_id}.config.json`);
+	const factoryAgent = workerFromConfig(t, factoryConfig, { model: sessionModel });
+	await factoryAgent.start();
+	await factoryAgent.beforeStart();
+
+	const direct = await service.generate({
+		topology: "team", task: "Direct blocking writer", project_cwd: cwd, cleanup: "manual", write_scope_mode: "blocking",
+		agents: [{ node_id: "direct_writer", persona: "builder", sub_task: "Edit after the factory" }],
+	}, sessionModel);
+	assert.equal(direct.status, "applied", direct.error);
+	const directAgent = workerFromConfig(t, join(direct.session_dir, `${direct.pane_manifest[0].instance_id}.config.json`), { model: sessionModel });
+	await directAgent.start();
+	let directAdmitted = false;
+	const directStart = directAgent.beforeStart().then(prompt => { directAdmitted = true; return prompt; });
+	await new Promise(resolve => setTimeout(resolve, 100));
+	assert.equal(directAdmitted, false, "factory's warning-only shared lease must block the Direct exclusive window");
+	writeFileSync(join(cwd, "factory-change.txt"), "factory changed checkout\n");
+	await factoryAgent.complete({ status: "success", summary: "Factory Attempt finished", detail: "Done" });
+	assert.ok(await directStart);
+	assert.equal(directAdmitted, true);
+	await directAgent.complete({ status: "success", summary: "Direct Attempt finished", detail: "Done" });
+	assert.equal((await ops({ action: "settle_run", factory_id: factory.factory_id, authority })).settled, true);
+});
+
 for (const action of ["inspect", "launch"] as const) test(`${action} waits to attach a coordination database locked by a concurrent writer`, async t => {
 	const { cwd, coordDatabase, open } = launchFixture(t);
 	const ops = open();

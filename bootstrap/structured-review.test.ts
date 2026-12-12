@@ -965,6 +965,49 @@ test("contained Risk lane permits advisory-only direct-run approval without bloc
 	assert.equal(f.service.status(run.task_id).outcome.state, "succeeded");
 });
 
+test("Risk lane checkout hold spans a parked loop and releases only after loop finalization", async t => {
+	const f = serviceFixture(t, ["first", "second"]);
+	mkdirSync(join(f.cwd, ".pi"), { recursive: true });
+	writeFileSync(join(f.cwd, ".pi", "bootstrap.json"), JSON.stringify({ lanes: { contained: ["docs/**"] } }));
+	mkdirSync(join(f.cwd, "docs"), { recursive: true });
+	writeFileSync(join(f.cwd, "docs", "guide.md"), "before\n");
+	const run = await f.service.generate({
+		topology: "chain", task: "Risk lane observation hold", project_cwd: f.cwd,
+		agents: [
+			{ node_id: "build", persona: "first", sub_task: "Build" },
+			{ node_id: "review", persona: "second", sub_task: "Review", decision: { on_reject: "build", max_revisions: 1, structured_review: true } },
+		],
+	}, model);
+	const build = workerFromConfig(t, join(run.session_dir, `${run.pane_manifest[0].instance_id}.config.json`), { model });
+	const review = workerFromConfig(t, join(run.session_dir, `${run.pane_manifest[1].instance_id}.config.json`), { model });
+	await build.start();
+	await review.start();
+	await build.beforeStart();
+	writeFileSync(join(f.cwd, "docs", "guide.md"), "during loop\n");
+	await build.complete({ status: "success", summary: "Built", detail: "Updated docs" });
+
+	const unrelatedRun = await f.service.generate({
+		topology: "team", task: "Unrelated warning-only attempt", project_cwd: f.cwd,
+		agents: [{ node_id: "outside", persona: "first", sub_task: "Work outside the loop" }],
+	}, model);
+	const outside = workerFromConfig(t, join(unrelatedRun.session_dir, `${unrelatedRun.pane_manifest[0].instance_id}.config.json`), { model });
+	await outside.start();
+	let outsideAdmitted = false;
+	const outsideStart = outside.beforeStart().then(prompt => { outsideAdmitted = true; return prompt; });
+	await new Promise(resolve => setTimeout(resolve, 100));
+	assert.equal(outsideAdmitted, false, "parked Risk lane loop retains exclusive checkout observation");
+
+	await review.beforeStart(notification(build, review));
+	const approval = await review.complete({
+		status: "success", summary: "Approve", detail: "Contained change",
+		outputs: { verdict: "approve", findings: [] },
+	});
+	assert.equal(approval.isError, undefined);
+	assert.ok(await outsideStart, "unrelated work resumes after lane finalization releases the checkout");
+	assert.equal(outsideAdmitted, true);
+	await outside.complete({ status: "success", summary: "Outside finished", detail: "Done" });
+});
+
 test("findings preview precedes >40KB reviewer detail, DAG/join clip pointers name the source attempt, and partial/malformed inputs fail safely", async t => {
 	// 1. S1: >40 KB detail must not hide required blockers when truncated for revision prompt
 	const fBig = await runFixture(t, {

@@ -5,6 +5,7 @@ import { registerHooks } from "node:module";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { spawn } from "node:child_process";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { BootstrapService, type ExecResult, type GenerateRequest } from "./lifecycle.ts";
@@ -12,6 +13,8 @@ import { formatAgentStates, formatPlan, formatReportDigest } from "./reporting.t
 import { buildMarkdownReport } from "./reporting.ts";
 import { atomicJson, collaborationModeOf, dispositionPath, dispositionRecord, failurePolicyOf, parseManifest, parseWorkerConfig, readJson, readyPath, resultPath, type Disposition, type WorkerConfig } from "./session-store.ts";
 import { computeOwnershipSchedule, failFastPath, normalizeOwnershipPaths, ownershipPath, parseFailFastRecord, parseOwnershipRecord, pathsOverlap } from "./ownership.ts";
+import { acquireCheckoutObservation, type CheckoutObservationMode } from "./checkout-observation.ts";
+import { processStartTime } from "./session-store.ts";
 
 const typeboxUrl = `data:text/javascript,${encodeURIComponent('export const Type = new Proxy({}, {get: (_, name) => (...args) => ({kind: name, args})});')}`;
 registerHooks({ resolve(specifier, context, next) {
@@ -212,6 +215,77 @@ test("dry-run warns when concurrent shared-checkout nodes require unscoped verif
 	});
 	assert.doesNotMatch(formatPlan(noRequiredChecks), /shared-checkout verification warning/i);
 	assert.equal(f.calls.length, 0, "dry-run warnings do not launch work");
+});
+
+test("checkout observation is physical-path keyed, preserves nonexclusive concurrency, and isolates other checkouts", async t => {
+	const root = mkdtempSync(join(tmpdir(), "bootstrap-checkout-observation-"));
+	const firstCheckout = join(root, "first");
+	const secondCheckout = join(root, "second");
+	const alias = join(root, "first-alias");
+	const registryDirectory = join(root, "registry");
+	for (const directory of [firstCheckout, secondCheckout]) mkdirSync(directory, { recursive: true });
+	symlinkSync(firstCheckout, alias, "dir");
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const acquire = (checkout: string, instanceId: string, mode: CheckoutObservationMode, waitMs = 120, cooperationGroup?: string) => acquireCheckoutObservation({
+		projectCwd: checkout,
+		runId: `run-${instanceId}`,
+		nodeId: instanceId,
+		instanceId,
+		attemptId: `${instanceId}.1`,
+		mode,
+		waitMs,
+		...(cooperationGroup ? { cooperationGroup } : {}),
+		registryDirectory,
+	});
+
+	const sharedA = await acquire(firstCheckout, "shared-a", "shared");
+	const sharedB = await acquire(alias, "shared-b", "shared");
+	assert.equal(sharedA.valid(), true, "a path alias must identify the same physical checkout");
+	sharedA.release();
+	sharedB.release();
+
+	const exclusive = await acquire(firstCheckout, "exclusive", "exclusive", 120, "risk-loop");
+	await assert.rejects(acquire(alias, "blocked", "shared"), /Timed out waiting for checkout observation window/);
+	const unrelated = await acquire(secondCheckout, "unrelated", "exclusive");
+	assert.equal(unrelated.valid(), true);
+	unrelated.release();
+	const loopMember = await acquire(firstCheckout, "loop-member", "exclusive", 120, "risk-loop");
+	// An ordered member of the same risk loop reuses its existing checkout guard.
+	assert.ok(loopMember);
+	loopMember.release();
+	exclusive.release();
+});
+
+test("checkout observation retains an uncertain hold while a command writer process group survives", async t => {
+	const root = mkdtempSync(join(tmpdir(), "bootstrap-checkout-survivor-"));
+	const checkout = join(root, "checkout");
+	const registryDirectory = join(root, "registry");
+	mkdirSync(checkout, { recursive: true });
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const lease = await acquireCheckoutObservation({
+		projectCwd: checkout, runId: "command-run", nodeId: "writer", instanceId: "writer", attemptId: "writer.1",
+		mode: "exclusive", waitMs: 200, registryDirectory,
+	});
+	const writer = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { detached: true, stdio: "ignore" });
+	assert.ok(writer.pid);
+	await new Promise<void>((resolve, reject) => {
+		writer.once("spawn", resolve);
+		writer.once("error", reject);
+	});
+	lease.trackProcessGroup(writer.pid!, processStartTime(writer.pid!));
+	lease.keepForSurvivingWriter();
+	lease.release();
+	await assert.rejects(acquireCheckoutObservation({
+		projectCwd: checkout, runId: "follower", nodeId: "reader", instanceId: "reader", attemptId: "reader.1",
+		mode: "shared", waitMs: 120, registryDirectory,
+	}), /Timed out waiting for checkout observation window/);
+	process.kill(-writer.pid!, "SIGKILL");
+	await new Promise<void>(resolve => writer.once("close", () => resolve()));
+	const afterExit = await acquireCheckoutObservation({
+		projectCwd: checkout, runId: "follower", nodeId: "reader", instanceId: "reader", attemptId: "reader.1",
+		mode: "shared", waitMs: 500, registryDirectory,
+	});
+	afterExit.release();
 });
 
 // ---- Slice 2: Collaboration modes, failure policies, fingerprints & versioned readers ----

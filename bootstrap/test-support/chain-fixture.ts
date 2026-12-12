@@ -21,7 +21,15 @@ interface FakeTab { tab_id: string; pane_id: string; terminal_id: string; label:
 
 export function serviceFixture(t: test.TestContext, personas: Iterable<string> = ["first", "second"], options: { signalWorker?: ConstructorParameters<typeof BootstrapService>[0]["signalWorker"]; independentStateRoots?: boolean; neverAcknowledgeFallback?: boolean } = {}) {
 	const root = mkdtempSync(join(tmpdir(), "bootstrap-handoff-service-test-"));
-	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const previousObservationDir = process.env.PI_BOOTSTRAP_TEST_CHECKOUT_OBSERVATION_DIR;
+	const observationDir = join(root, "checkout-observation");
+	mkdirSync(observationDir, { recursive: true, mode: 0o700 });
+	process.env.PI_BOOTSTRAP_TEST_CHECKOUT_OBSERVATION_DIR = observationDir;
+	t.after(() => {
+		if (previousObservationDir === undefined) delete process.env.PI_BOOTSTRAP_TEST_CHECKOUT_OBSERVATION_DIR;
+		else process.env.PI_BOOTSTRAP_TEST_CHECKOUT_OBSERVATION_DIR = previousObservationDir;
+		rmSync(root, { recursive: true, force: true });
+	});
 	const cwd = join(root, "project");
 	const home = join(root, "home");
 	const bin = join(root, "bin");

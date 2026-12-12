@@ -2446,11 +2446,14 @@ test("steering notes never bypass closed risk lanes, expand write_paths, or bind
 	assert.match(unroutedComplete.content[0].text, /requires a selected human route/i);
 
 	// Even when require_route is false on a closed lane, steering notes cannot satisfy closed human-approval gate.
+	const directCheckout = serviceFixture(t, ["implementer", "reviewer"]);
+	mkdirSync(join(directCheckout.cwd, "secrets"), { recursive: true });
+	writeFileSync(join(directCheckout.cwd, "secrets", "prod.env"), "SECRET=1\n");
 	const directReviewer = workerFixture(t, {
 		version: 8,
 		task_id: "closed-lane-direct",
 		token: "tok-cl-1",
-		project_cwd: sf.cwd,
+		project_cwd: directCheckout.cwd,
 		topology: "chain",
 		instance_id: "a2-review",
 		node_id: "review",

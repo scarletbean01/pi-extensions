@@ -24,6 +24,7 @@ import { captureLaneSnapshot, evaluateDecisionApprovalRiskLane, laneBeforePath, 
 import type { SnapshotFileCacheEntry, SnapshotOptions } from "./snapshot.ts";
 import { captureWriteScopeBefore, persistPreparedWriteScope, prepareWriteScopeCompletion, recordWriteScopeOnAttemptEnd, settleWriteScopeOnAbnormalEnd, writeScopeModeOf, type PreparedWriteScopeCompletion } from "./write-scope.ts";
 import { requiredChecksOf, upstreamRequiredChecks, verifyEvidence } from "./evidence.ts";
+import { acquireCheckoutObservation, riskLaneCooperationGroup, type CheckoutObservationLease, type CheckoutObservationMode } from "./checkout-observation.ts";
 import { inspectFactoryReleaseState, isFactoryTaskId, resolveCheckoutIdentity } from "./factory-evidence.ts";
 import {
 	assertNoSymlinkPath, atomicJson, BOOTSTRAP_LAUNCH_COMMAND, collaborationModeOf, completionRecord, delay, dependencyPolicyOf, dispositionPath, dispositionRecord, errorMessage, expectedResultVersion, factoryRunPath, failurePolicyOf, inboundEdgesOf, isBootstrapLockTimeout, isRecord, nodeIdentity, parseCompletion, parseDisposition, parseWorkerConfig, parseWorkerReady, pathEntryExists, processStartTime, publishExclusive, readJson, readRegularJsonNoSymlink, readyPath, resultPath, unknownAllowedSkills,
@@ -192,6 +193,10 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 	let startedAt: number | undefined;
 	const pendingChecks = new Map<string, StartedVerificationCheck>();
 	let writeScopeBeforeKey: string | undefined;
+	let checkoutObservationLease: CheckoutObservationLease | undefined;
+	let checkoutObservationMode: CheckoutObservationMode | undefined;
+	let checkoutObservationGroup: string | undefined;
+	let checkoutObservationTimer: ReturnType<typeof setInterval> | undefined;
 	const writeScopeHashCache = new Map<string, SnapshotFileCacheEntry>();
 	const markActivity = () => {
 		const now = Date.now();
@@ -314,8 +319,39 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 		if (cancelTimer) { clearInterval(cancelTimer); cancelTimer = undefined; }
 		clearSteeringTimer();
 		if (handoffRetryTimer) { clearTimeout(handoffRetryTimer); handoffRetryTimer = undefined; }
+		if (checkoutObservationTimer) { clearInterval(checkoutObservationTimer); checkoutObservationTimer = undefined; }
 		handoffRetryAttempts = 0;
 		transientWaitSince = undefined;
+	};
+	const checkoutLoopFinalized = (cfg: WorkerConfig): boolean => {
+		const loop = ownLoop(cfg);
+		return !loop || Boolean(readFinalization(cfg.session_dir, cfg.task_id, loop, cfg.instance_id, cfg.topology))
+			|| Boolean(readFinalization(cfg.session_dir, cfg.task_id, loop, loop.reviewer, cfg.topology));
+	};
+	const releaseCheckoutObservation = () => {
+		if (checkoutObservationTimer) { clearInterval(checkoutObservationTimer); checkoutObservationTimer = undefined; }
+		checkoutObservationLease?.release();
+		checkoutObservationLease = undefined;
+		checkoutObservationMode = undefined;
+		checkoutObservationGroup = undefined;
+	};
+	const settleCheckoutObservation = (cfg: WorkerConfig) => {
+		const group = cfg.lanes ? riskLaneCooperationGroup(cfg) : undefined;
+		if (!group) {
+			releaseCheckoutObservation();
+			return;
+		}
+		if (checkoutLoopFinalized(cfg)) {
+			checkoutObservationLease?.releaseGroup();
+			releaseCheckoutObservation();
+			return;
+		}
+		if (!checkoutObservationTimer) {
+			checkoutObservationTimer = setInterval(() => {
+				if (checkoutLoopFinalized(cfg)) releaseCheckoutObservation();
+			}, 500);
+			checkoutObservationTimer.unref?.();
+		}
 	};
 	const scheduleHandoffRetry = (message: WorkerInboundMessage | undefined) => {
 		if (!message || completed || started || holdForAttention || handoffRetryTimer || typeof pi.sendMessage !== "function") return;
@@ -448,6 +484,8 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 		}
 		settleReviewDisposition(cfg, dispFile);
 		settleWriteScopeAbnormal(cfg, reason, writerMaySurvive);
+		if (writerMaySurvive) checkoutObservationLease?.keepForSurvivingWriter();
+		else settleCheckoutObservation(cfg);
 		if (ownershipAdmitted) persistOwnership("released");
 		closeOpenRequests(cfg, "cancelled");
 		completed = true;
@@ -489,6 +527,8 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 		}
 		closeOpenRequests(cfg, "failed");
 		settleWriteScopeAbnormal(cfg, message, writerMaySurvive);
+		if (writerMaySurvive) checkoutObservationLease?.keepForSurvivingWriter();
+		else settleCheckoutObservation(cfg);
 		try {
 			const fbLoop = ownLoop(cfg);
 			if (isFallbackInstance(fbLoop, cfg.instance_id) && readEscalation(cfg.session_dir, cfg.task_id, fbLoop)) {
@@ -620,6 +660,8 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 		} catch { /* project storage unavailable */ }
 		settleReviewDisposition(cfg, destPath, options);
 		settleWriteScopeAbnormal(cfg, reason);
+		if (state === "needs_attention" && started) checkoutObservationLease?.keepForSurvivingWriter();
+		else settleCheckoutObservation(cfg);
 		try {
 			const fbLoop = ownLoop(cfg);
 			if (isFallbackInstance(fbLoop, cfg.instance_id) && readEscalation(cfg.session_dir, cfg.task_id, fbLoop)) {
@@ -2227,6 +2269,42 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 		startedAt ??= Date.now();
 		activityAt = Date.now();
 		if (predecessorTimer) { clearInterval(predecessorTimer); predecessorTimer = undefined; }
+		const requestedObservationMode: CheckoutObservationMode = config.lanes || writeScopeModeOf(config) === "blocking" ? "exclusive" : "shared";
+		const requestedObservationGroup = config.lanes ? riskLaneCooperationGroup(config) : undefined;
+		try {
+			if (checkoutObservationLease && (checkoutObservationMode !== requestedObservationMode || checkoutObservationGroup !== requestedObservationGroup || !checkoutObservationLease.valid())) {
+				releaseCheckoutObservation();
+			}
+			if (!checkoutObservationLease) {
+				checkoutObservationLease = await acquireCheckoutObservation({
+					projectCwd: config.project_cwd,
+					runId: config.task_id,
+					nodeId: config.node_id,
+					instanceId: config.instance_id,
+					attemptId: config.attempt_id ?? config.instance_id,
+					mode: requestedObservationMode,
+					...(requestedObservationGroup ? { cooperationGroup: requestedObservationGroup } : {}),
+				});
+				checkoutObservationMode = requestedObservationMode;
+				checkoutObservationGroup = requestedObservationGroup;
+			}
+		} catch (error) {
+			const reason = `Checkout observation unavailable: ${errorMessage(error)}`;
+			recordWriteScopeOnAttemptEnd({
+				sessionDir: config.session_dir,
+				projectCwd: config.project_cwd,
+				key: activeKey(config),
+				instanceId: config.instance_id,
+				attemptId: config.attempt_id ?? config.instance_id,
+				mode: writeScopeModeOf(config),
+				allowedPaths: config.write_scope_paths ?? config.write_paths ?? [],
+				snapshotOptions: { ...options.snapshotOptions, fileHashCache: writeScopeHashCache },
+			});
+			endWithoutExecuting("needs_attention", reason, [], "Checkout observation unavailable", config);
+			ctx.abort();
+			ctx.shutdown();
+			return;
+		}
 		if (config.lanes && (loop?.target === config.instance_id || isFallbackInstance(loop, config.instance_id))) {
 			const startAttempt = attemptNumber(config.attempt_id);
 			if (!pathEntryExists(laneBeforePath(config.session_dir, loop.reviewer, startAttempt))) {
@@ -2765,6 +2843,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 							mode: writeScopeModeOf(config),
 							allowedPaths: config.write_scope_paths ?? config.write_paths ?? [],
 							snapshotOptions: { ...options.snapshotOptions, fileHashCache: writeScopeHashCache },
+							...(!checkoutObservationLease?.valid() ? { observationError: "Checkout observation lease was lost during the Attempt" } : {}),
 						});
 					} catch { /* warning-only observation best-effort */ }
 				}
@@ -2835,6 +2914,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 					config = currentWorkerConfig()!;
 				}
 				completed = true;
+				settleCheckoutObservation(config);
 				clearSteeringTimer();
 				clearUnseenPollSteering(config);
 				const loop = ownLoop(config);
@@ -2918,6 +2998,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 						persistOwnership("released");
 					}
 				}
+				settleCheckoutObservation(config);
 
 				const deadMembers = !suppressHandoff && loop && (loop.reviewer !== config.instance_id || (result.status === "success" && reviewVerdict(loop, result) === "reject"))
 					? deadLoopMembers(config.session_dir, loop, config.roster ?? [], config.instance_id)

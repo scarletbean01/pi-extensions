@@ -2069,7 +2069,9 @@ test("B1-B5: pre-planted after-snapshot refusal, transient/corrupt DB handoffs, 
 	await capHooks.get("session_shutdown")?.({ reason: "reload" }, capCtx);
 
 	// Persist failure: directory at lane-after.json causes writePreparedLaneSnapshot to throw after claimOutcome -> saves failure, stops timers & shuts down
-	const runB4p = await fixB4.service.generate({ topology: "graph", task: "Worker after-snapshot persist failure", project_cwd: fixB4.cwd, agents: makeLoopNodes({ builderChecks: [] }) }, model);
+	const fixB4p = serviceFixture(t, ["first", "second"]);
+	writeProjectConfig(fixB4p.cwd, { lanes: { contained: ["docs/**"], closed: ["auth/**"] } });
+	const runB4p = await fixB4p.service.generate({ topology: "graph", task: "Worker after-snapshot persist failure", project_cwd: fixB4p.cwd, agents: makeLoopNodes({ builderChecks: [] }) }, model);
 	const p4Build = workerFromConfig(t, join(runB4p.session_dir, `${runB4p.pane_manifest.find(e => e.node_id === "build")!.instance_id}.config.json`), { model });
 	const p4RevCfgPath = join(runB4p.session_dir, `${runB4p.pane_manifest.find(e => e.node_id === "review")!.instance_id}.config.json`);
 	const p4RevCfg = readJson<WorkerConfig>(p4RevCfgPath);
@@ -2093,6 +2095,7 @@ test("B1-B5: pre-planted after-snapshot refusal, transient/corrupt DB handoffs, 
 		await wPersistFail.start();
 		await p4Build.beforeStart();
 		assert.ok(!(await p4Build.complete(SUCCESS)).isError);
+		const activeLoopIntervals = new Set(activePersistIntervals);
 		await wPersistFail.beforeStart(notification(p4Build, wPersistFail));
 		await wPersistFail.deliverFollowUps();
 		assert.ok(createdPersistIntervals > 0, "admitted worker must start periodic timers before completion");
@@ -2101,7 +2104,7 @@ test("B1-B5: pre-planted after-snapshot refusal, transient/corrupt DB handoffs, 
 		assert.equal(persistFailRes.isError, true);
 		assert.match(persistFailRes.content[0].text, /Failed to persist post-attempt risk-lane snapshot/);
 		assert.equal(wPersistFail.shutdowns, 1, "persist failure must call ctx.shutdown()");
-		assert.equal(activePersistIntervals.size, 0, "persist failure must stopTimers() and clear all interval handles");
+		assert.deepEqual([...activePersistIntervals].filter(handle => !activeLoopIntervals.has(handle)), [], "persist failure must stop this reviewer's timers while the Risk-lane loop guard remains held through finalization");
 		assert.equal(readJson<any>(resultPath(runB4p.session_dir, `${p4RevCfg.instance_id}.1`)).result.status, "failure");
 	} finally {
 		for (const h of activePersistIntervals) origClearInterval(h as ReturnType<typeof setInterval>);
@@ -2247,11 +2250,11 @@ test("Blocking B2 + non-blocking worker/command-runner handoff, poll, root, non-
 			const wS = workerFromConfig(t, join(sess, `${inst("side")}.config.json`), { model });
 			const wR = workerFromConfig(t, join(sess, `${inst("review")}.config.json`), { model });
 			await wB.start(); await wS.start(); await wR.start();
+			await wS.beforeStart();
+			assert.ok(!(await wS.complete(SUCCESS)).isError);
 			await wB.beforeStart();
 			writeFileSync(join(fix.cwd, "auth", "k.ts"), "2");
 			assert.ok(!(await wB.complete(SUCCESS)).isError);
-			await wS.beforeStart();
-			assert.ok(!(await wS.complete(SUCCESS)).isError);
 			await wR.beforeStart(notification(wB, wR));
 			await wR.deliverFollowUps();
 			const waitDir = wR.requestDirection({ question: "Approve?", reason: "Auth modified", choices: ["ship"] });

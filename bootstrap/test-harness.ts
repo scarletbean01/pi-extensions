@@ -19,6 +19,7 @@ export interface IsolatedPiEnvironment {
 	comsDir: string;
 	stateDir: string;
 	coordDir: string;
+	observationDir: string;
 	env: NodeJS.ProcessEnv;
 	/** Paths (relative to the fake HOME) that were created by the code under test; any entry means user-level state leaked. */
 	homeLeaks(): string[];
@@ -43,7 +44,7 @@ export function isolatedPiEnvironment(parent: NodeJS.ProcessEnv = process.env): 
 	const root = mkdtempSync(join(tmpdir(), "bootstrap-host-"));
 	const dirs = {
 		home: join(root, "home"), agentDir: join(root, "agent"), sessionDir: join(root, "sessions"),
-		comsDir: join(root, "coms"), stateDir: join(root, "bootstrap-state"), coordDir: join(root, "factory-coord"),
+		comsDir: join(root, "coms"), stateDir: join(root, "bootstrap-state"), coordDir: join(root, "factory-coord"), observationDir: join(root, "checkout-observation"),
 	};
 	for (const dir of Object.values(dirs)) mkdirSync(dir, { recursive: true, mode: 0o700 });
 	// Deterministic runtime settings: never trust project-local resources (and never prompt), and do not retry refused model calls.
@@ -53,7 +54,7 @@ export function isolatedPiEnvironment(parent: NodeJS.ProcessEnv = process.env): 
 	Object.assign(env, {
 		HOME: dirs.home, XDG_CONFIG_HOME: join(dirs.home, ".config"), XDG_DATA_HOME: join(dirs.home, ".local", "share"), XDG_STATE_HOME: join(dirs.home, ".local", "state"),
 		PI_CODING_AGENT_DIR: dirs.agentDir, PI_CODING_AGENT_SESSION_DIR: dirs.sessionDir, PI_COMS_DIR: dirs.comsDir, PI_BOOTSTRAP_STATE_DIR: dirs.stateDir,
-		PI_FACTORY_COORDINATION_DIR: dirs.coordDir,
+		PI_FACTORY_COORDINATION_DIR: dirs.coordDir, PI_BOOTSTRAP_TEST_CHECKOUT_OBSERVATION_DIR: dirs.observationDir,
 		NO_PROXY: "127.0.0.1,localhost", no_proxy: "127.0.0.1,localhost",
 		PI_OFFLINE: "1", PI_TELEMETRY: "0", HERDR_ENV: "0",
 	});

@@ -394,6 +394,7 @@ export function prepareWriteScopeCompletion(options: {
 	allowedPaths: readonly string[];
 	snapshotOptions?: SnapshotOptions;
 	nowIso?: () => string;
+	observationError?: string;
 }): PreparedWriteScopeCompletion {
 	const nowIso = options.nowIso ? options.nowIso() : new Date().toISOString();
 	const outPath = writeScopePath(options.sessionDir, options.key);
@@ -512,6 +513,31 @@ export function prepareWriteScopeCompletion(options: {
 	}
 
 	const changedPaths = diffSnapshots(before.snapshot.files, after.files);
+	if (options.observationError) {
+		return {
+			path: outPath,
+			record: {
+				version: 1,
+				instance_id: options.instanceId,
+				attempt_id: options.attemptId,
+				key: options.key,
+				captured_at: nowIso,
+				before_captured_at: before.captured_at,
+				before_complete: true,
+				after_complete: true,
+				assessment: {
+					version: 1,
+					mode: options.mode,
+					status: "unknown",
+					allowed_paths: allowed,
+					changed_paths: changedPaths,
+					violations: [],
+					attributable: false,
+					reason: options.observationError,
+				},
+			},
+		};
+	}
 	if (concurrentWriters.length > 0) {
 		const reason = `Concurrent attempt(s) overlapped in shared workspace: ${concurrentWriters.join(", ")}`;
 		return {

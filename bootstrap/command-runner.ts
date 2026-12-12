@@ -18,6 +18,7 @@ import {
 } from "./contracts.ts";
 import { requiredChecksOf } from "./evidence.ts";
 import { verifyManagedBoundReviewPlan } from "./factory-requests.ts";
+import { acquireCheckoutObservation, riskLaneCooperationGroup, type CheckoutObservationLease, type CheckoutObservationMode } from "./checkout-observation.ts";
 import { evaluateDecisionApprovalRiskLane, captureLaneSnapshot, laneBeforePath, prepareLaneSnapshot, writePreparedLaneSnapshot } from "./lanes.ts";
 import type { SnapshotOptions } from "./snapshot.ts";
 import { captureWriteScopeBefore, persistPreparedWriteScope, prepareWriteScopeCompletion, recordWriteScopeOnAttemptEnd, settleWriteScopeOnAbnormalEnd, writeScopeModeOf, type PreparedWriteScopeCompletion } from "./write-scope.ts";
@@ -478,6 +479,7 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 	let delivered = false;
 	let holdForAttention = false;
 	let ownershipAdmitted = false;
+	let checkoutAdmissionPending = false;
 	let startedAt: number | undefined;
 	let activityAt: number | undefined;
 	let activeChild: ChildProcess | undefined;
@@ -485,6 +487,10 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 	let activeChildPgStartTime: string | undefined;
 	let childCancelPromise: Promise<void> | undefined;
 	let activeShutdownPromise: Promise<void> | undefined;
+	let checkoutObservationLease: CheckoutObservationLease | undefined;
+	let checkoutObservationMode: CheckoutObservationMode | undefined;
+	let checkoutObservationGroup: string | undefined;
+	let checkoutObservationTimer: ReturnType<typeof setInterval> | undefined;
 	let stopped = false;
 
 	let heartbeatTimer: ReturnType<typeof setInterval> | undefined;
@@ -515,9 +521,40 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 			clearTimeout(handoffRetryTimer);
 			handoffRetryTimer = undefined;
 		}
+		if (checkoutObservationTimer) { clearInterval(checkoutObservationTimer); checkoutObservationTimer = undefined; }
 		heartbeatTimer = cancelTimer = ownershipTimer = predecessorTimer = undefined;
 		handoffRetryAttempts = 0;
 		transientWaitSince = undefined;
+	};
+	const checkoutLoopFinalized = (cfg: WorkerConfig): boolean => {
+		const loop = ownLoop(cfg);
+		return !loop || Boolean(readFinalization(cfg.session_dir, cfg.task_id, loop, cfg.instance_id, cfg.topology))
+			|| Boolean(readFinalization(cfg.session_dir, cfg.task_id, loop, loop.reviewer, cfg.topology));
+	};
+	const releaseCheckoutObservation = () => {
+		if (checkoutObservationTimer) { clearInterval(checkoutObservationTimer); checkoutObservationTimer = undefined; }
+		checkoutObservationLease?.release();
+		checkoutObservationLease = undefined;
+		checkoutObservationMode = undefined;
+		checkoutObservationGroup = undefined;
+	};
+	const settleCheckoutObservation = (cfg: WorkerConfig) => {
+		const group = cfg.lanes ? riskLaneCooperationGroup(cfg) : undefined;
+		if (!group) {
+			releaseCheckoutObservation();
+			return;
+		}
+		if (checkoutLoopFinalized(cfg)) {
+			checkoutObservationLease?.releaseGroup();
+			releaseCheckoutObservation();
+			return;
+		}
+		if (!checkoutObservationTimer) {
+			checkoutObservationTimer = setInterval(() => {
+				if (checkoutLoopFinalized(cfg)) releaseCheckoutObservation();
+			}, 500);
+			checkoutObservationTimer.unref?.();
+		}
 	};
 
 	const closeComsServer = () => {
@@ -868,6 +905,37 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 			BOOTSTRAP_PREDECESSOR_PATHS: JSON.stringify(predecessorsMap),
 		};
 
+		const requestedObservationMode: CheckoutObservationMode = config.lanes || writeScopeModeOf(config) === "blocking" ? "exclusive" : "shared";
+		const requestedObservationGroup = config.lanes ? riskLaneCooperationGroup(config) : undefined;
+		try {
+			if (checkoutObservationLease && (checkoutObservationMode !== requestedObservationMode || checkoutObservationGroup !== requestedObservationGroup || !checkoutObservationLease.valid())) {
+				releaseCheckoutObservation();
+			}
+			if (!checkoutObservationLease) {
+				checkoutObservationLease = await acquireCheckoutObservation({
+					projectCwd: config.project_cwd,
+					runId: config.task_id,
+					nodeId: config.node_id,
+					instanceId: config.instance_id,
+					attemptId: config.attempt_id ?? config.instance_id,
+					mode: requestedObservationMode,
+					...(requestedObservationGroup ? { cooperationGroup: requestedObservationGroup } : {}),
+				});
+				checkoutObservationMode = requestedObservationMode;
+				checkoutObservationGroup = requestedObservationGroup;
+			}
+		} catch (error) {
+			recordWriteScopeOnAttemptEnd({
+				sessionDir: config.session_dir,
+				projectCwd: config.project_cwd,
+				key: activeKey(config),
+				instanceId: config.instance_id,
+				attemptId: config.attempt_id ?? config.instance_id,
+				mode: writeScopeModeOf(config),
+				allowedPaths: config.write_scope_paths ?? config.write_paths ?? [],
+			});
+			throw new Error(`Checkout observation unavailable: ${errorMessage(error)}`);
+		}
 		if (config.lanes && loop?.target === config.instance_id && !pathEntryExists(laneBeforePath(config.session_dir, loop.reviewer, attemptNumber(config.attempt_id)))) {
 			try {
 				captureLaneSnapshot({
@@ -941,6 +1009,7 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 			if (child.pid) {
 				pgStartTime = processStartTime(child.pid);
 				activeChildPgStartTime = pgStartTime;
+				checkoutObservationLease?.trackProcessGroup(child.pid, pgStartTime);
 			}
 
 			let execWatcher: ReturnType<typeof setInterval> | undefined;
@@ -1103,6 +1172,7 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 			return { cancelledReason, evidence };
 		}
 		if (survivingGroup) {
+			checkoutObservationLease?.keepForSurvivingWriter();
 			const phase = timedOutReason
 				? `after timeout (${timedOutReason})`
 				: childResult.signal !== null
@@ -1183,8 +1253,13 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 	};
 
 	const executeAdmittedCommand = async () => {
-		if (completed || started) return;
-		const { result, cancelledReason, cancelErrorReason, terminationAttentionReason, evidence } = await runSpawnedCommand();
+		if (completed || started || checkoutAdmissionPending) return;
+		checkoutAdmissionPending = true;
+		let execution: Awaited<ReturnType<typeof runSpawnedCommand>>;
+		try { execution = await runSpawnedCommand(); }
+		catch (error) { checkoutAdmissionPending = false; throw error; }
+		checkoutAdmissionPending = false;
+		const { result, cancelledReason, cancelErrorReason, terminationAttentionReason, evidence } = execution;
 		if (cancelErrorReason) {
 			failClosedCancelError(cancelErrorReason, evidence);
 			return;
@@ -1283,6 +1358,7 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 				mode: writeScopeModeOf(config),
 				allowedPaths: config.write_scope_paths ?? config.write_paths ?? [],
 				snapshotOptions: options.snapshotOptions,
+				...(!checkoutObservationLease?.valid() ? { observationError: "Checkout observation lease was lost during the Attempt" } : {}),
 			});
 		} catch { /* warning-only observation best-effort */ }
 
@@ -1505,6 +1581,7 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 				|| (Boolean(config.review_plan && completion.identity) && routes.length > 0 && reviewDeliveryClaimed(config.session_dir, completion, routes));
 			const finalized = !loop || Boolean(readFinalization(config.session_dir, config.task_id, loop, config.instance_id))
 				|| Boolean(readFinalization(config.session_dir, config.task_id, loop, loop.reviewer));
+			settleCheckoutObservation(config);
 			if (finalized || holdForAttention || !delivered) {
 				if (ownershipAdmitted) persistOwnership("released");
 				heartbeat();
