@@ -11,7 +11,7 @@
 - [x] Command nodes record no usage, and a reader can tell "command node, none by design" from "older completion, unavailable".
 - [x] A completion written before the bump reports usage as unavailable and never as zero, through every reader that exposes usage.
 - [x] No currency cost, price table or derived money figure is stored or computed.
-- [x] The SQLite store takes exactly one version bump (v14) in this ticket, creating an append-only outcome table. Existing stores migrate forward without data loss, and nothing reads or writes the table yet.
+- [x] The SQLite store takes exactly one version bump (v14) in this ticket, creating the append-only outcome table. Existing stores migrate forward without data loss; the human-only `/factory outcome` workflow consumes the table while preserving append-only history.
 - [x] No other P2 ticket is permitted to add a `WorkerCompletion` or SQLite version bump; this is stated in the ticket's code comments or docs where the version constants live.
 - [x] No new dispatcher tool, no new `factory_inspect` action, and the serialized dispatcher tool schemas gain zero bytes against the existing ceiling.
 - [x] Tests: a completion carries usage going forward; a command node records none; a v9 completion reads as usage-unavailable and never zero; a v13 store migrates to v14 with data intact; the tools-budget test still passes.

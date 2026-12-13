@@ -235,8 +235,32 @@ A human's recorded decision to release the capacity holds of a run whose release
 _Avoid_: Force release, unlock, reset
 
 **Outcome record**:
-A person's recorded statement, after an input has settled or been cleared, of what its change became: merged, reverted, abandoned, or an escaped defect. It is the quality half of factory telemetry and never changes settlement or the run's outcome.
+A person's recorded statement, after an input has settled or been cleared, of what its change became: merged, reverted, abandoned, or an escaped defect. It is the quality half of factory telemetry and never changes settlement or the run's outcome. Settlement proves the run is no longer active; it does not say the change was good.
 _Avoid_: Result, verdict, status
+
+**Metric tier**:
+The evidence source a factory metric uses: `store_only` is computed from durable factory-store records; `run_evidence` requires retained run manifests, indexes, result files, Steering notes, or Direction requests. It is not a quality grade.
+_Avoid_: Confidence rating, metric status
+
+**Outcome coverage**:
+The count paired with each quality rate: “N settled, M with outcome,” where N counts settled or cleared input IDs and M counts those unique inputs with a current Outcome record. Missing records are uncovered outcomes, not successes. If outcome evidence cannot be read, coverage is `{ available: false, settled_count: N, with_outcome_count: null, label: "N settled, outcome evidence unavailable" }`.
+_Avoid_: Outcome rate, settlement rate
+
+**Usage unavailable**:
+A count of agent completions whose token usage cannot be reported, such as a pre-ledger completion. It is not zero-token usage. `usage_unavailable` is counted per node completion; command nodes are separately skipped as `none_by_design`.
+_Avoid_: Zero usage, estimated usage
+
+**Runs without evidence**:
+A per-run count of released factory attempts whose run index cannot be read for the usage ledger, broken down by `MetricUnavailableReason`. It is separate from per-completion `usage_unavailable` and excludes attempts that were never released or were superseded before release.
+_Avoid_: Missing completions, zero-token runs
+
+**MetricUnavailableReason**:
+The closed 17-value reason vocabulary used to account for unavailable factory metric samples: `missing_timestamp`, `invalid_timestamp`, `negative_duration`, `not_released`, `not_settled`, `discarded`, `superseded`, `evidence_unavailable`, `uncertain`, `session_dir_removed`, `missing_manifest`, `corrupt_manifest`, `missing_upstream_index`, `corrupt_upstream_index`, `missing_result_file`, `corrupt_result_file`, and `corrupt_steering_evidence`. Each unavailable sample is counted by reason rather than treated as zero or omitted; the operator guide defines each reason.
+_Avoid_: Missing data, zero
+
+**Evidence unavailable**:
+The visible state for a metric with no usable contributor or unavailable supporting evidence: `available: false`, `status: "evidence_unavailable"`, and `value: null`. It means no numeric conclusion is supported, not that the value is zero.
+_Avoid_: Zero, clean result
 
 **Host**:
 The terminal multiplexer that launches a run's nodes and holds their terminals. Whether a node is alive is decided from durable records, never from what the Host reports.

@@ -71,6 +71,35 @@ The page shell uses vendored Materialize 1.0.0 CSS markup without Materialize Ja
 
 **Queue `Open` filter vs `/factory queue --open`:** Viewer `filter=open` keeps unfinished dispositions (`queued`, `blocked`, `retryable`, `launching`, `running`) **and** any uncertain entry—including finished rows whose `bound_version` is damaged and `settled` / `cleared` rows whose attempt record is missing. By contrast, `/factory queue --open` filters only on unfinished disposition, `attempt.uncertainty`, and `run_outcome === "uncertain"`. The viewer errs toward surfacing damaged or incomplete evidence.
 
+### Metrics, outcomes, and evidence availability
+
+The Metrics tab is the privacy-projected summary card for the read-only, identifier-only `GET /api/factories/:id/metrics` endpoint described above. It shares the exact projection with `/factory metrics <factory> [--json]`; non-GET methods return `405`, and neither path repairs storage or changes admission, routing, or settlement. Store-only metrics use durable factory records; run-evidence metrics require retained run artifacts. Each report shows denominators and unavailable counts by reason. A metric with no usable sample is `available: false`, `status: "evidence_unavailable"`, `value: null`—never a numeric zero. Speed and token totals are withheld when no quality metric is available.
+
+`/factory outcome <factory> <input-id> <merged|reverted|abandoned|escaped-defect> [note]` is a human-only command. It accepts only inputs with `settled` or `cleared` disposition, rejects queued/running/discarded inputs, and appends a record; the latest record supersedes earlier records for display while preserving append-only history. It never changes settlement or the run outcome. “Settled” means execution is over, not that the change was good. Quality coverage reads “N settled, M with outcome.” If outcome evidence cannot be read, the coverage shape is `{ available: false, settled_count: N, with_outcome_count: null, label: "N settled, outcome evidence unavailable" }`, not a zero count. The card scrubs note text and omits recorder identity, digests, and full history bodies while keeping the displayed outcome kind and history count.
+
+The token ledger reports input, cache-read, cache-write, and output token totals and models where available. `usage_unavailable_count` / `_by_reason` counts agent completions with unavailable usage (a v9 pre-ledger completion is `pre_ledger_version`, never recorded as zero); `runs_without_evidence_count` / `_by_reason` separately counts released runs whose upstream index cannot be read. Command nodes have no model usage by design. There are no currency totals, price tables, or derived money figures.
+
+All 17 `MetricUnavailableReason` values used by the card:
+- `missing_timestamp` — required timestamp absent.
+- `invalid_timestamp` — present timestamp is not a finite date.
+- `negative_duration` — end precedes start.
+- `not_released` — input or attempt is not release-authorized.
+- `not_settled` — input/attempt has not reached a terminal state, or run evidence is not terminal.
+- `discarded` — input was discarded before release or settlement.
+- `superseded` — proven-not-released attempt was superseded before release and is excluded from rates.
+- `evidence_unavailable` — a required sub-projection or attempt identity is unavailable.
+- `uncertain` — attempt, request reconciliation, or blocker evidence is uncertain, never clean.
+- `session_dir_removed` — run session directory was removed or marked removed.
+- `missing_manifest` — `manifest.json` is absent from an existing session directory.
+- `corrupt_manifest` — manifest is unreadable, unsafe, malformed, or invalid.
+- `missing_upstream_index` — `upstream-index.json` is absent from an existing session directory.
+- `corrupt_upstream_index` — index is unreadable, unsafe, malformed, or disagrees with the run roster.
+- `missing_result_file` — referenced required result file is absent.
+- `corrupt_result_file` — result is unsafe, unreadable, malformed, or invalid under completion/verdict validation.
+- `corrupt_steering_evidence` — Steering records cannot be safely read or validated.
+
+Removed-session and uncertain runs remain in their unavailable buckets; they are neither omitted nor counted as clean rate contributors.
+
 ---
 
 ## 3. State model, typed absence, and version-bound navigation
@@ -280,7 +309,7 @@ Browser DOM rendering, pan/zoom/focus survival, keyboard-only navigation, drawer
   - **Scenario 3:** Pass (before the Materialize migration) — `kill -STOP <pid>` triggered `⟳ Stale` after ~17 s (`Request timed out`, 4 nodes preserved); `kill -CONT <pid>` cleared `Stale`; `gamma-uncertain` showed `? Uncertain` with 0 nodes and no `Stale`; switching from `Stale` `alpha` to `delta-unmanaged` immediately discarded `alpha`'s graph and `Stale` overlay and loaded `delta-unmanaged` as `⊘ Blocked` after `kill -CONT`.
   - **Local-only network audit:** Pass (before the Materialize migration) — 43 requests total, 0 external requests; Chrome's automatic `GET /favicon.ico` hit the local loopback viewer and returned `404`.
 - **Materialize slice 3 builder verification (2026-11-25, Google Chrome `158.0.8127.88` headless via CDP with `--disable-extensions` against `node bootstrap/test-support/factory-viewer-manual-fixture.ts`; ran prior to the post-review fix commit changing `.chip` wrapping, `#menu-toggle` `aria-label`, and Inspect/Proposals wording):**
-  - **All seven views at `1280px` and `390px`:** Pass — zero horizontal page scroll (`scrollWidth <= innerWidth` across all 14 view/viewport checks), zero clipped `.chip`, `#content .btn` / `.btn-flat`, or `ul.collection a` elements, and zero text contrast failures (note: specific ad-hoc CDP script measurements such as `5.46:1` minimum rendered text contrast across `35–154` visible text nodes per view/viewport are not reproducible from the repository because that CDP script is not committed in the repo).
+  - **All seven pre-Metrics views at `1280px` and `390px`:** Pass — zero horizontal page scroll (`scrollWidth <= innerWidth` across all 14 view/viewport checks), zero clipped `.chip`, `#content .btn` / `.btn-flat`, or `ul.collection a` elements, and zero text contrast failures (note: specific ad-hoc CDP script measurements such as `5.46:1` minimum rendered text contrast across `35–154` visible text nodes per view/viewport are not reproducible from the repository because that CDP script is not committed in the repo).
   - **Console CSP & external network audit:** Pass — 0 external requests and 0 CSP violations, with 0 console errors apart from Chrome's automatic favicon 404 (the `160` local request count came from the same ad-hoc CDP script not in the repo and is not reproducible from the repo).
   - **Scenario 1:** Pass (prior to post-review fix commit) — 4-node `v2` graph (`left`, `right`, `review`, `merge`) with `v2 (differs from current v3)`, `View configuration` on `merge`, and Inspect links stayed in `v2`.
   - **Scenario 5:** Pass (prior to post-review fix commit) — `+` zoom changed `viewBox` (ad-hoc CDP measurement `102 37 813 298`, not reproducible from repo), `right` selected via `Enter`, `Optional attempt timestamps` `<details>` expanded with focus on `<summary>`; after `kill -USR1 <pid>` and poll, `right` transitioned to `✓ Succeeded` with `Completed at` while `viewBox`, selection, `<details>.open`, and `<summary>` focus survived.
@@ -343,7 +372,7 @@ For Scenario 5, human operators should run the helper **without** `--advance-liv
 - **Fixture:** All five factories from `factory-viewer-manual-fixture.ts`.
 - **Steps:**
   1. Resize the browser to narrow width (`<= 992px`), open the **Factories** drawer via keyboard (`Enter`/`Space` on the menu button), `Tab` inside the drawer, press `Escape`, and confirm focus returns to the toggle button.
-  2. Resize back to desktop (`> 992px`) and navigate strictly by keyboard (`Tab`, `Shift+Tab`, `Enter`, `Space`, arrow keys) through all seven views, the Inspect version selector (`epsilon-versions` `v3` restored from `v1`), Inspect node links (`?node=...`), Queue `Open`/`All`, Receipt lookup (`ref-alpha-v1`), Requests, and Proposals.
+  2. Resize back to desktop (`> 992px`) and navigate strictly by keyboard (`Tab`, `Shift+Tab`, `Enter`, `Space`, arrow keys) through all eight current views (including the Metrics card, outcome coverage, and token ledger), the Inspect version selector (`epsilon-versions` `v3` restored from `v1`), Inspect node links (`?node=...`), Queue `Open`/`All`, Receipt lookup (`ref-alpha-v1`), Requests, and Proposals.
   3. Inspect headings (`h1`/`h2`/`h3`/`h4`), table headers (`<th scope="col|row">`), status pills, and visible focus outlines; optionally run a real-device and screen-reader pass.
 - **Expected result:** Every interactive control is reachable by keyboard with a clear focus outline; drawer traps focus when open and closes on `Escape`; node links scroll to and focus the target card; every status has a text/symbol cue independent of color; real-device/screen-reader behavior is verified.
 - **Status:** `[ ] Pass` `[ ] Fail` (NOT YET RUN in browser / screen reader)
@@ -370,6 +399,6 @@ For Scenario 5, human operators should run the helper **without** `--advance-liv
 - **Status:** Scripted headless Chrome 158 pass complete (all 8 scripted checks Pass after `7bd3cc8` and `085d6a4`, including the `Artifacts (2)` disclosure keyboard check); human keyboard-only session, screen-reader, and real-device checks remain **NOT YET RUN**.
 
 #### Cross-cutting manual checks
-- **No external requests:** Open Browser DevTools Network tab on initial load and across all seven views; confirm only local loopback requests (`/`, `/vendor/materialize/materialize.min.css`, `/style.css`, `/safe.js`, `/app.js`, `/api/...`, plus Chrome's automatic local `/favicon.ico` request which returns `404` from the viewer) and zero external CDN, Google Fonts, or Material Icons requests (`[x] Pass (2026-11-25, Materialize slice 3 headless Chrome CDP; prior to post-review fix commit)` `[ ] Fail`).
+- **No external requests:** Open Browser DevTools Network tab on initial load and across all eight current views; confirm only local loopback requests (`/`, `/vendor/materialize/materialize.min.css`, `/style.css`, `/safe.js`, `/app.js`, `/api/...`, plus Chrome's automatic local `/favicon.ico` request which returns `404` from the viewer) and zero external CDN, Google Fonts, or Material Icons requests (`[x] Pass (2026-11-25, Materialize slice 3 headless Chrome CDP; prior to post-review fix commit)` `[ ] Fail`).
 - **Keyboard-only use & focus preservation:** Complete navigation across views, graph pan/zoom/node selection, Inspect node links, and drawer open/Escape without using a mouse, confirming focus is visible and never jumps unexpectedly on refresh (`[ ] Pass` `[ ] Fail`).
 - **Read-only store preservation (manager closed):** Confirm no mutating action controls exist in any view and running the viewer against an isolated fixture without triggering Scenario 5 (`kill -USR1`, TTY `Enter`, or `--advance-live-ms`) leaves every file in the fixture directory byte-for-byte unchanged (`[ ] Pass` `[ ] Fail`).
