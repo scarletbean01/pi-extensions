@@ -422,7 +422,11 @@ export function riskLaneCooperationGroup(config: { task_id: string; instance_id:
 	return loop ? `risk-lane:${config.task_id}:${loop.target}:${loop.reviewer}` : undefined;
 }
 
-/** Read-only check of whether a Risk-lane cooperation group already recorded lost checkout continuity. */
+/**
+ * Read-only check of whether a Risk-lane cooperation group already recorded lost checkout continuity.
+ * Only reflects losses already marked: a lease lost during an in-flight reviewer attempt is marked when
+ * `observationError()` runs at completion, so live status can still show an attributable lane until then.
+ */
 export function readCheckoutContinuityLoss(params: {
 	sessionDir: string;
 	runId: string;

@@ -26,6 +26,7 @@ import { globToRegExp } from "./ownership.ts";
 import { MAX_SNAPSHOT_HASH_CACHE_ENTRIES, snapshotScope, type SnapshotFileCacheEntry } from "./verification.ts";
 import { buildMarkdownReport, formatAgentStates, formatPlan, formatReportDigest } from "./reporting.ts";
 import { atomicJson, commandProcessGroupPath, dispositionPath, parseDisposition, parseManifest, parseWorkerConfig, readJson, resultPath, type BootstrapResult, type WorkerConfig } from "./session-store.ts";
+import type { InterventionPolicy } from "./intervention.ts";
 import { writeScopePath } from "./write-scope.ts";
 import { createManagerAuthority, factoryOperations } from "../factory/operations.ts";
 import { commandFromConfig, notification, serviceFixture, workerFromConfig } from "./test-support/chain-fixture.ts";
@@ -855,7 +856,7 @@ function makeLoopNodes(options: {
 	reviewerChecks?: string[];
 	reviewerArtifact?: boolean;
 	maxRevisions?: number;
-	intervention?: Record<string, unknown>;
+	intervention?: InterventionPolicy;
 } = {}) {
 	return [
 		{
@@ -881,7 +882,7 @@ function makeLoopNodes(options: {
 			},
 			output_contract: {
 				required_fields: ["verdict"],
-				properties: { verdict: { type: "string", enum: ["approve", "revise"] } },
+				properties: { verdict: { type: "string" as const, enum: ["approve", "revise"] } },
 				...(options.reviewerArtifact ? { require_artifacts: true, required_artifact_paths: ["review.md"] } : {}),
 			},
 			...(options.intervention ? { intervention: options.intervention } : {}),
@@ -1314,9 +1315,10 @@ test("closed-lane intervention requires recorded human approval, preserves cumul
 		reason: "Auth changed",
 		choices: ["ship", "revise", "notes"],
 	});
-	let req1: any;
+	const findPending = () => open()({ action: "requests", factory_id: factory.factory_id }).find(r => r.state === "pending");
+	let req1: ReturnType<typeof findPending>;
 	for (let i = 0; i < 50; i++) {
-		req1 = open()({ action: "requests", factory_id: factory.factory_id }).find(r => r.state === "pending");
+		req1 = findPending();
 		if (req1) break;
 		await sleep(20);
 	}
@@ -1346,9 +1348,9 @@ test("closed-lane intervention requires recorded human approval, preserves cumul
 		reason: "Docs added",
 		choices: ["ship", "revise"],
 	});
-	let req2: any;
+	let req2: ReturnType<typeof findPending>;
 	for (let i = 0; i < 50; i++) {
-		req2 = open()({ action: "requests", factory_id: factory.factory_id }).find(r => r.state === "pending");
+		req2 = findPending();
 		if (req2) break;
 		await sleep(20);
 	}
@@ -2840,7 +2842,7 @@ test("lost checkout continuity surfaces in live requests/status and on rejecting
 							{ choice_id: "revise", label: "Revise", route: "reject" },
 						],
 					},
-				}) as any,
+				}),
 			},
 			sessionModel: model,
 		});
@@ -2876,9 +2878,10 @@ test("lost checkout continuity surfaces in live requests/status and on rejecting
 			reason: "Check direction risk_lane",
 			choices: ["ship", "revise"],
 		});
-		let pendingReq: any;
+		const findPending = () => open()({ action: "requests", factory_id: factory.factory_id }).find(r => r.state === "pending");
+		let pendingReq: ReturnType<typeof findPending>;
 		for (let i = 0; i < 50; i++) {
-			pendingReq = open()({ action: "requests", factory_id: factory.factory_id }).find(r => r.state === "pending");
+			pendingReq = findPending();
 			if (pendingReq) break;
 			await sleep(20);
 		}
@@ -2911,7 +2914,7 @@ test("lost checkout continuity surfaces in live requests/status and on rejecting
 			topology: "graph",
 			task: "Continuity loss wide floor",
 			project_cwd: fix.cwd,
-			agents: makeLoopNodes({ builderChecks: ["tests"], maxRevisions: 1 }) as any,
+			agents: makeLoopNodes({ builderChecks: ["tests"], maxRevisions: 1 }),
 		}, model);
 		assert.equal(run.status, "applied", run.error);
 		const build = workerFromConfig(t, join(run.session_dir, `${run.pane_manifest[0]!.instance_id}.config.json`), { model });
@@ -3111,8 +3114,8 @@ test("parked Risk-lane revisions exclude sibling branches through finalization w
 	assert.equal(approved.isError, undefined, JSON.stringify(approved));
 
 	// Per-attempt write-scope checks stay separate from the cumulative Risk-lane comparison.
-	const ws1 = readJson<any>(writeScopePath(run.session_dir, `${build.config.instance_id}.1`));
-	const ws2 = readJson<any>(writeScopePath(run.session_dir, `${build.config.instance_id}.2`));
+	const ws1 = readJson<{ assessment: { changed_paths: string[] } }>(writeScopePath(run.session_dir, `${build.config.instance_id}.1`));
+	const ws2 = readJson<{ assessment: { changed_paths: string[] } }>(writeScopePath(run.session_dir, `${build.config.instance_id}.2`));
 	assert.deepEqual(ws1.assessment.changed_paths, ["docs/part1.md"]);
 	assert.deepEqual(ws2.assessment.changed_paths, ["docs/part2.md"]);
 
@@ -3162,7 +3165,7 @@ test("Risk-lane loop retains checkout guard across human waits and human-directe
 						{ choice_id: "revise", label: "Revise", route: "reject" },
 					],
 				},
-			}) as any,
+			}),
 		},
 		sessionModel: model,
 	});
@@ -3194,9 +3197,10 @@ test("Risk-lane loop retains checkout guard across human waits and human-directe
 		reason: "Closed lane",
 		choices: ["ship", "revise"],
 	});
-	let req1: any;
+	const findPending = () => open()({ action: "requests", factory_id: factory.factory_id }).find(r => r.state === "pending");
+	let req1: ReturnType<typeof findPending>;
 	for (let i = 0; i < 50; i++) {
-		req1 = open()({ action: "requests", factory_id: factory.factory_id }).find(r => r.state === "pending");
+		req1 = findPending();
 		if (req1) break;
 		await sleep(20);
 	}
@@ -3236,9 +3240,9 @@ test("Risk-lane loop retains checkout guard across human waits and human-directe
 		reason: "Closed lane cumulative",
 		choices: ["ship", "revise"],
 	});
-	let req2: any;
+	let req2: ReturnType<typeof findPending>;
 	for (let i = 0; i < 50; i++) {
-		req2 = open()({ action: "requests", factory_id: factory.factory_id }).find(r => r.state === "pending");
+		req2 = findPending();
 		if (req2) break;
 		await sleep(20);
 	}

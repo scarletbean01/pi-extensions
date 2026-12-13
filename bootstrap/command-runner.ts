@@ -1474,6 +1474,11 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 			return;
 		}
 
+		if (laneObservationError) {
+			try {
+				recordLaneObservationError(config.session_dir, loop!.reviewer, attempt, config.task_id, laneObservationError, durableReview);
+			} catch { /* best effort on non-approving attempt */ }
+		}
 		if (preparedAfter) {
 			try {
 				writePreparedLaneSnapshot(preparedAfter);
@@ -1484,11 +1489,6 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 				result.detail = `${msg}\n${result.detail}`;
 				if (loop) stripDecisionVerdict(result, loop.field);
 			}
-		}
-		if (laneObservationError) {
-			try {
-				recordLaneObservationError(config.session_dir, loop!.reviewer, attempt, config.task_id, laneObservationError, durableReview);
-			} catch { /* best effort on non-approving attempt */ }
 		}
 		if (preparedWriteScope) {
 			try {

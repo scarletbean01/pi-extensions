@@ -2942,6 +2942,11 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 						recordCancelled(cancel.reason ?? "Cancelled concurrently with completion", ctx);
 						return { isError: true, content: [{ type: "text", text: "Cannot complete: cancellation won the race before the result was committed." }], details: { status: "cancelled" } };
 					}
+					if (laneObservationError) {
+						try {
+							recordLaneObservationError(config.session_dir, decision!.reviewer, attempt, config.task_id, laneObservationError, durableReview);
+						} catch { /* best effort on non-approving attempt */ }
+					}
 					if (preparedAfter) {
 						try {
 							writePreparedLaneSnapshot(preparedAfter);
@@ -2964,11 +2969,6 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 							ctx.shutdown();
 							return { isError: true, content: [{ type: "text", text: msg }], details: { status: "error" } };
 						}
-					}
-					if (laneObservationError) {
-						try {
-							recordLaneObservationError(config.session_dir, decision!.reviewer, attempt, config.task_id, laneObservationError, durableReview);
-						} catch { /* best effort on non-approving attempt */ }
 					}
 					if (preparedWriteScope) {
 						try {
