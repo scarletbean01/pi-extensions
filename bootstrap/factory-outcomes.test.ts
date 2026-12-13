@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -135,15 +135,31 @@ function makeFactoryFixture(t: test.TestContext) {
 	return { dir, projectDir, stateDir, storePath, coordPath, ops, authority, factory: published, subSettled, subCleared, subQueued, subDiscarded };
 }
 
-function snapshotSettlementTables(storePath: string) {
+function snapshotSettlementTables(storePath: string, coordPath: string) {
 	const db = new DatabaseSync(storePath, { readOnly: true });
 	try {
+		const coord = existsSync(coordPath)
+			? (() => {
+				const cdb = new DatabaseSync(coordPath, { readOnly: true });
+				try {
+					return {
+						checkout_holds: cdb.prepare("SELECT * FROM checkout_holds ORDER BY checkout_key").all(),
+						managed_runs: cdb.prepare("SELECT * FROM managed_runs ORDER BY task_id").all(),
+					};
+				} finally {
+					cdb.close();
+				}
+			})()
+			: null;
 		return {
 			inputs: db.prepare("SELECT * FROM factory_inputs ORDER BY input_id").all(),
 			attempts: db.prepare("SELECT * FROM factory_attempts ORDER BY attempt_id").all(),
 			holds: db.prepare("SELECT * FROM factory_holds ORDER BY factory_id").all(),
 			state: db.prepare("SELECT * FROM factory_state ORDER BY factory_id").all(),
 			controls: db.prepare("SELECT * FROM factory_controls ORDER BY factory_id").all(),
+			versions: db.prepare("SELECT * FROM factory_versions ORDER BY factory_id, version").all(),
+			pointers: db.prepare("SELECT * FROM factory_pointers ORDER BY factory_id").all(),
+			coord,
 		};
 	} finally {
 		db.close();
@@ -190,7 +206,7 @@ test("record_outcome rejects unsettled/discarded inputs and non-human callers, p
 	);
 
 	// 4. Snapshot settlement tables before recording outcomes.
-	const beforeSettlement = snapshotSettlementTables(fx.storePath);
+	const beforeSettlement = snapshotSettlementTables(fx.storePath, fx.coordPath);
 
 	// 5. Record initial outcome on settled input and one on cleared input.
 	const first = fx.ops({
@@ -233,7 +249,7 @@ test("record_outcome rejects unsettled/discarded inputs and non-human callers, p
 	assert.equal(second.disposition, "settled");
 
 	// 7. Settlement tables are completely unchanged.
-	const afterSettlement = snapshotSettlementTables(fx.storePath);
+	const afterSettlement = snapshotSettlementTables(fx.storePath, fx.coordPath);
 	assert.deepEqual(afterSettlement, beforeSettlement);
 
 	// 8. SQLite keeps both append-only rows for settled input.
@@ -264,6 +280,30 @@ test("record_outcome rejects unsettled/discarded inputs and non-human callers, p
 	// Settlement disposition remains untouched and distinct from outcome.
 	const settledReceipt = inspection.queue.find(q => q.input_id === fx.subSettled.input_id);
 	assert.equal(settledReceipt?.disposition, "settled");
+
+	// 10. Metrics coverage counts unique inputs (not history rows) and uses the latest superseding record (S1 / M8).
+	const metrics = projectFactoryMetrics(inspection);
+	assert.equal(metrics.outcomes.available, true);
+	assert.equal(metrics.outcomes.settled_count, 2);
+	assert.equal(metrics.outcomes.with_outcome_count, 2); // 2 unique inputs, NOT 3 rows
+	assert.equal(metrics.outcomes.unrecorded_count, 0);
+	assert.equal(metrics.outcomes.by_kind["escaped-defect"], 1);
+	assert.equal(metrics.outcomes.by_kind.merged, 0);
+	assert.equal(metrics.outcomes.by_kind.abandoned, 1);
+
+	// 11. Tampering with `note` directly in SQLite triggers outcome_evidence_error via digest validation (S1 / M4 / M12).
+	const tamperDb = openWritableDb(fx.storePath, false)!;
+	try {
+		tamperDb.prepare("UPDATE factory_input_outcomes SET note = 'tampered note' WHERE outcome_id = ?")
+			.run(second.outcome.outcome_id);
+	} finally {
+		tamperDb.close();
+	}
+	const tamperedInspection = fx.ops({ action: "inspect", factory_id: fx.factory.factory_id });
+	assert.ok(tamperedInspection.outcome_evidence_error, "expected outcome_evidence_error after tampering with note");
+	assert.match(tamperedInspection.outcome_evidence_error, /corruption|mismatch/i);
+	// Settlement and admission remain unaffected by outcome evidence error.
+	assert.equal(tamperedInspection.queue.find(q => q.input_id === fx.subSettled.input_id)?.disposition, "settled");
 });
 
 test("outcome rows survive factory deletion (tombstone) and new writes to deleted factories are rejected", async t => {
@@ -524,6 +564,7 @@ test("quality rates carry 'N settled, M with outcome', token ledger mixes v10/v9
 		"human_intervention_rate",
 	] as const) {
 		assert.deepEqual(projection.metrics[key].outcome_coverage, {
+			available: true,
 			settled_count: 2,
 			with_outcome_count: 0,
 			label: "2 settled, 0 with outcome",
@@ -649,4 +690,166 @@ test("/factory outcome command is human-only, rejects worker sessions and invali
 	const inspection = fx.ops({ action: "inspect", factory_id: fx.factory.factory_id });
 	const rec = inspection.outcomes?.find(o => o.input_id === fx.subSettled.input_id);
 	assert.equal(rec?.current.recorded_by, "human:human-cli-42");
+});
+
+test("outcome_evidence_error renders as unavailable (never known zero) on all quality lines and JSON (S2)", () => {
+	const projection = projectFactoryMetrics(
+		{
+			factory: { factory_id: "fac_unavail", name: "unavail-outcomes" },
+			queue: [
+				{ input_id: "in_1", accepted_at: "2026-12-13T10:00:00.000Z", disposition: "settled" },
+				{ input_id: "in_2", accepted_at: "2026-12-13T10:01:00.000Z", disposition: "cleared" },
+			],
+			attempts: [],
+			capacity: { queue_used: 0, queue_limit: 10, factory_slot: "free", checkout_slot: "free" },
+			head_status: { eligible: false, blocking_kind: "empty" },
+			requests: [],
+			outcome_evidence_error: "Outcome record digest mismatch",
+			outcomes: [
+				{
+					input_id: "in_1",
+					current: {
+						outcome_id: "out_1",
+						factory_id: "fac_unavail",
+						input_id: "in_1",
+						outcome: "merged",
+						note: null,
+						recorded_at: "2026-12-13T10:02:00.000Z",
+						recorded_by: "human",
+						seq: 1,
+						record_digest: "bad",
+					},
+					history_count: 1,
+					history: [],
+				},
+			],
+		},
+		{ now: "2026-12-13T10:03:00.000Z" },
+	);
+
+	assert.equal(projection.outcomes.available, false);
+	assert.equal(projection.outcomes.with_outcome_count, null);
+	assert.equal(projection.outcomes.unrecorded_count, null);
+	assert.equal(projection.outcomes.coverage_label, "2 settled, outcome evidence unavailable");
+
+	for (const key of [
+		"exhaustion_rate",
+		"operator_clearance_rate",
+		"first_pass_approval_rate",
+		"rollbacks_per_bound_version",
+		"check_and_command_failure_rate",
+		"human_intervention_rate",
+	] as const) {
+		assert.deepEqual(projection.metrics[key].outcome_coverage, {
+			available: false,
+			settled_count: 2,
+			with_outcome_count: null,
+			label: "2 settled, outcome evidence unavailable",
+		});
+	}
+
+	const report = formatFactoryMetricsReport(projection);
+	const unavailOccurrences = report.match(/2 settled, outcome evidence unavailable/g) ?? [];
+	assert.equal(unavailOccurrences.length, 6, `Expected 6 unavailable coverage suffixes:\n${report}`);
+	assert.doesNotMatch(report, /2 settled, 0 with outcome/);
+	assert.match(report, /Outcome records: evidence unavailable \(Outcome record digest mismatch\)/);
+
+	const json = formatFactoryMetricsJson(projection) as {
+		outcomes: { available: boolean; with_outcome_count: number | null };
+		metrics: Record<string, { outcome_coverage?: { available: boolean; with_outcome_count: number | null; label: string } }>;
+	};
+	assert.equal(json.outcomes.available, false);
+	assert.equal(json.outcomes.with_outcome_count, null);
+	assert.equal(json.metrics.exhaustion_rate?.outcome_coverage?.available, false);
+	assert.equal(json.metrics.exhaustion_rate?.outcome_coverage?.with_outcome_count, null);
+});
+
+test("token ledger separates per-completion usage_unavailable from per-run runs_without_evidence and excludes not_released/superseded (S3)", t => {
+	const dir = mkdtempSync(join(tmpdir(), "factory-outcomes-ledger-s3-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const checkout = join(dir, "repo");
+	const taskId = "run-missing-idx";
+	const sessionDir = join(checkout, ".pi", "agent-sessions", taskId);
+	mkdirSync(sessionDir, { recursive: true });
+	const manifest: BootstrapManifest = {
+		version: 7,
+		task_id: taskId,
+		token: `tok-${taskId}`,
+		topology: "team",
+		project_cwd: checkout,
+		session_dir: sessionDir,
+		created_at: "2026-12-13T10:00:00.000Z",
+		status: "applied",
+		phase: "released",
+		host_backend: "herdr",
+		workspace_id: "ws-1",
+		pane_manifest: [
+			{ instance_id: "node-1", node_id: "node-1", persona_name: "builder", kind: "agent", attempt_id: "node-1.1", depends_on: [] },
+			{ instance_id: "node-cmd", node_id: "node-cmd", persona_name: "command", kind: "command", command: "npm", args: ["test"], working_directory: checkout, attempt_id: "node-cmd.1", depends_on: [] },
+		],
+	} as unknown as BootstrapManifest;
+	atomicJson(join(sessionDir, "manifest.json"), manifest, true);
+	// No upstream-index.json -> missing_upstream_index run-level bucket (NOT usage_unavailable_count).
+
+	const projection = projectFactoryMetrics(
+		{
+			factory: { factory_id: "fac_s3", name: "ledger-s3-factory" },
+			queue: [
+				{ input_id: "in_1", accepted_at: "2026-12-13T10:00:00.000Z", disposition: "settled" },
+			],
+			attempts: [
+				{
+					attempt_id: "att_not_released",
+					input_id: "in_1",
+					bound_version: "v1",
+					state: "admitted",
+					release_authorized: false,
+					release_authorized_at: null,
+					created_at: "2026-12-13T10:00:01.000Z",
+					updated_at: "2026-12-13T10:00:02.000Z",
+				},
+				{
+					attempt_id: "att_superseded",
+					input_id: "in_1",
+					bound_version: "v1",
+					state: "proven_not_released",
+					release_authorized: false,
+					release_authorized_at: null,
+					created_at: "2026-12-13T10:00:03.000Z",
+					updated_at: "2026-12-13T10:00:04.000Z",
+				},
+				{
+					attempt_id: "att_missing_idx",
+					input_id: "in_1",
+					bound_version: "v1",
+					task_id: taskId,
+					canonical_checkout: checkout,
+					state: "settled",
+					release_authorized: true,
+					release_authorized_at: "2026-12-13T10:00:10.000Z",
+					created_at: "2026-12-13T10:00:05.000Z",
+					updated_at: "2026-12-13T10:01:00.000Z",
+					settlement: { settled_at: "2026-12-13T10:01:00.000Z" },
+				},
+			],
+			capacity: { queue_used: 0, queue_limit: 10, factory_slot: "free", checkout_slot: "free" },
+			head_status: { eligible: false, blocking_kind: "empty" },
+			requests: [],
+			outcomes: [],
+		},
+		{ now: "2026-12-13T10:02:00.000Z" },
+	);
+
+	assert.equal(projection.token_ledger.available, false);
+	assert.equal(projection.token_ledger.totals, null);
+	assert.equal(projection.token_ledger.recorded_attempts, 0);
+	assert.equal(projection.token_ledger.usage_unavailable_count, 0);
+	assert.deepEqual(projection.token_ledger.usage_unavailable_by_reason, {});
+	assert.equal(projection.token_ledger.runs_without_evidence_count, 1);
+	assert.deepEqual(projection.token_ledger.runs_without_evidence_by_reason, { missing_upstream_index: 1 });
+
+	const report = formatFactoryMetricsReport(projection);
+	const tokenLedgerLine = report.split("\n").find(line => line.startsWith("Token ledger:")) ?? "";
+	assert.equal(tokenLedgerLine, "Token ledger: evidence unavailable (runs_without_evidence=1 [missing_upstream_index: 1])");
+	assert.doesNotMatch(tokenLedgerLine, /not_released|superseded/);
 });

@@ -110,7 +110,10 @@ function isUniqueSeqConflict(error: unknown): boolean {
 
 /**
  * Append a post-settlement human outcome record for a settled or cleared factory input.
- * Retries on concurrent UNIQUE `(factory_id, input_id, seq)` conflicts up to a bounded count.
+ *
+ * `BEGIN IMMEDIATE` + SQLite `busy_timeout` serialize concurrent writers before `MAX(seq)` is read;
+ * the bounded retry on `UNIQUE` conflicts against `factory_input_outcomes` is kept strictly as
+ * defence in depth (not exercised under normal SQLite serialization).
  */
 export function recordInputOutcome(ctx: OutcomesContext, request: RecordOutcome): RecordOutcomeResult {
 	if (request.caller !== "human") {
@@ -155,6 +158,8 @@ export function recordInputOutcome(ctx: OutcomesContext, request: RecordOutcome)
 				}
 				verifyStoredFactory(factoryRow);
 
+				// Defence-in-depth deletion check: `guardFactoryMutation` (`sync_mutate` in `factory/operations.ts`)
+				// already rejects deleted factories before reaching this workflow; this check protects direct callers.
 				const currentVersion = schemaVersion(db);
 				const deletion = selectDeletion(db, factoryId, currentVersion);
 				if (deletion) {

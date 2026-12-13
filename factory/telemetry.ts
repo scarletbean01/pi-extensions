@@ -142,8 +142,9 @@ export interface TelemetryMetric<T> {
 }
 
 export interface OutcomeCoverage {
+	readonly available: boolean;
 	readonly settled_count: number;
-	readonly with_outcome_count: number;
+	readonly with_outcome_count: number | null;
 	readonly label: string;
 }
 
@@ -159,8 +160,8 @@ export interface OutcomeSummary {
 	readonly error?: string;
 	readonly settled_count: number;
 	readonly cleared_count: number;
-	readonly with_outcome_count: number;
-	readonly unrecorded_count: number;
+	readonly with_outcome_count: number | null;
+	readonly unrecorded_count: number | null;
 	readonly coverage_label: string;
 	readonly by_kind: Record<InputOutcomeKind, number>;
 	readonly records: readonly FactoryMetricsOutcomeEntry[];
@@ -182,8 +183,15 @@ export interface TokenLedgerSummary {
 		readonly output: number;
 	} | null;
 	readonly recorded_attempts: number;
+	/** Per node completion count from readable run indexes (e.g. `pre_ledger_version`, `usage_not_recorded`, unreadable result file). */
 	readonly usage_unavailable_count: number;
 	readonly usage_unavailable_by_reason: Partial<Record<TokenUnavailableReason, number>>;
+	/**
+	 * Per factory attempt (run) count where the run index could not be read (including mid-loop index corruption).
+	 * Excludes `not_released` and `superseded` attempts, which never ran and had no agent usage.
+	 */
+	readonly runs_without_evidence_count: number;
+	readonly runs_without_evidence_by_reason: Partial<Record<MetricUnavailableReason, number>>;
 	readonly command_nodes_skipped: number;
 	readonly models: readonly string[];
 }
@@ -1167,10 +1175,13 @@ export function projectFactoryMetrics(
 	let tokenUnavailableCount = 0;
 	let tokenCommandNodesSkipped = 0;
 	const tokenUnavailableByReason: Partial<Record<TokenUnavailableReason, number>> = {};
+	let tokenRunsWithoutEvidenceCount = 0;
+	const tokenRunsWithoutEvidenceByReason: Partial<Record<MetricUnavailableReason, number>> = {};
 	const tokenModels = new Set<string>();
-	const addTokenUnavailable = (reason: TokenUnavailableReason) => {
-		tokenUnavailableCount += 1;
-		tokenUnavailableByReason[reason] = (tokenUnavailableByReason[reason] ?? 0) + 1;
+	const addTokenRunWithoutEvidence = (reason: MetricUnavailableReason) => {
+		if (reason === "not_released" || reason === "superseded") return;
+		tokenRunsWithoutEvidenceCount += 1;
+		tokenRunsWithoutEvidenceByReason[reason] = (tokenRunsWithoutEvidenceByReason[reason] ?? 0) + 1;
 	};
 
 	for (const attempt of source.attempts) {
@@ -1178,10 +1189,24 @@ export function projectFactoryMetrics(
 		const indexEv = readAttemptRunIndexEvidence(attempt);
 		const resultCache = new Map<string, ResultRead>();
 
-		// Token & cache ledger (per completed attempt from readCompletionUsage; command nodes skipped, never zeroed)
+		// Token & cache ledger (per completed node from readCompletionUsage; command nodes skipped, never zeroed).
+		// Local accumulators are committed only if the entire run index loop completes without throwing.
 		if (!indexEv.ok) {
-			addTokenUnavailable(indexEv.reason);
+			addTokenRunWithoutEvidence(indexEv.reason);
 		} else {
+			let runInput = 0;
+			let runCacheRead = 0;
+			let runCacheWrite = 0;
+			let runOutput = 0;
+			let runRecorded = 0;
+			let runUnavailableCount = 0;
+			let runCommandSkipped = 0;
+			const runUnavailableByReason: Partial<Record<TokenUnavailableReason, number>> = {};
+			const runModels: string[] = [];
+			const addRunTokenUnavailable = (reason: TokenUnavailableReason) => {
+				runUnavailableCount += 1;
+				runUnavailableByReason[reason] = (runUnavailableByReason[reason] ?? 0) + 1;
+			};
 			try {
 				const kindByInstance = new Map(indexEv.manifest.pane_manifest.map(node => [node.instance_id, node.kind]));
 				for (const entry of indexEv.index.entries) {
@@ -1190,25 +1215,36 @@ export function projectFactoryMetrics(
 						: "agent";
 					const readRes = readResultFileSafe(indexEv.sessionDir, indexEv.manifest, entry, resultCache);
 					if (!readRes.ok) {
-						addTokenUnavailable(readRes.reason);
+						addRunTokenUnavailable(readRes.reason);
 						continue;
 					}
 					const usageState = readCompletionUsage(readRes.completion, nodeKind);
 					if (usageState.status === "recorded") {
-						tokenRecordedAttempts += 1;
-						tokenInput += usageState.usage.input;
-						tokenCacheRead += usageState.usage.cache_read;
-						tokenCacheWrite += usageState.usage.cache_write;
-						tokenOutput += usageState.usage.output;
-						tokenModels.add(usageState.usage.model);
+						runRecorded += 1;
+						runInput += usageState.usage.input;
+						runCacheRead += usageState.usage.cache_read;
+						runCacheWrite += usageState.usage.cache_write;
+						runOutput += usageState.usage.output;
+						runModels.push(usageState.usage.model);
 					} else if (usageState.status === "none_by_design") {
-						tokenCommandNodesSkipped += 1;
+						runCommandSkipped += 1;
 					} else {
-						addTokenUnavailable(usageState.reason);
+						addRunTokenUnavailable(usageState.reason);
 					}
 				}
+				tokenRecordedAttempts += runRecorded;
+				tokenInput += runInput;
+				tokenCacheRead += runCacheRead;
+				tokenCacheWrite += runCacheWrite;
+				tokenOutput += runOutput;
+				tokenUnavailableCount += runUnavailableCount;
+				tokenCommandNodesSkipped += runCommandSkipped;
+				for (const [reason, count] of Object.entries(runUnavailableByReason) as Array<[TokenUnavailableReason, number]>) {
+					tokenUnavailableByReason[reason] = (tokenUnavailableByReason[reason] ?? 0) + count;
+				}
+				for (const model of runModels) tokenModels.add(model);
 			} catch {
-				addTokenUnavailable("corrupt_upstream_index");
+				addTokenRunWithoutEvidence("corrupt_upstream_index");
 			}
 		}
 
@@ -1408,18 +1444,27 @@ export function projectFactoryMetrics(
 		}
 	}
 	const settledCount = settledInputs.length;
-	const outcomeCoverage: OutcomeCoverage = {
-		settled_count: settledCount,
-		with_outcome_count: withOutcomeCount,
-		label: `${settledCount} settled, ${withOutcomeCount} with outcome`,
-	};
+	const outcomesAvailable = !source.outcome_evidence_error;
+	const outcomeCoverage: OutcomeCoverage = outcomesAvailable
+		? {
+			available: true,
+			settled_count: settledCount,
+			with_outcome_count: withOutcomeCount,
+			label: `${settledCount} settled, ${withOutcomeCount} with outcome`,
+		}
+		: {
+			available: false,
+			settled_count: settledCount,
+			with_outcome_count: null,
+			label: `${settledCount} settled, outcome evidence unavailable`,
+		};
 	const outcomesSummary: OutcomeSummary = {
-		available: !source.outcome_evidence_error,
+		available: outcomesAvailable,
 		...(source.outcome_evidence_error ? { error: source.outcome_evidence_error } : {}),
 		settled_count: settledCount,
 		cleared_count: clearedCount,
-		with_outcome_count: withOutcomeCount,
-		unrecorded_count: Math.max(0, settledCount - withOutcomeCount),
+		with_outcome_count: outcomesAvailable ? withOutcomeCount : null,
+		unrecorded_count: outcomesAvailable ? Math.max(0, settledCount - withOutcomeCount) : null,
 		coverage_label: outcomeCoverage.label,
 		by_kind: outcomeByKind,
 		records: outcomeEntries,
@@ -1440,6 +1485,8 @@ export function projectFactoryMetrics(
 		recorded_attempts: tokenRecordedAttempts,
 		usage_unavailable_count: tokenUnavailableCount,
 		usage_unavailable_by_reason: tokenUnavailableByReason,
+		runs_without_evidence_count: tokenRunsWithoutEvidenceCount,
+		runs_without_evidence_by_reason: tokenRunsWithoutEvidenceByReason,
 		command_nodes_skipped: tokenCommandNodesSkipped,
 		models: [...tokenModels].sort(),
 	};
@@ -1504,7 +1551,7 @@ function formatDurationLine(metric: DurationMetric, indent = ""): string {
 
 function formatCoverageSuffix(coverage: OutcomeCoverage | undefined, showWhenUnavailableZero: boolean): string {
 	if (!coverage) return "";
-	if (!showWhenUnavailableZero && coverage.settled_count === 0 && coverage.with_outcome_count === 0) return "";
+	if (coverage.available && !showWhenUnavailableZero && coverage.settled_count === 0 && coverage.with_outcome_count === 0) return "";
 	return ` [${coverage.label}]`;
 }
 
@@ -1560,23 +1607,23 @@ function formatHumanInterventionLine(metric: HumanInterventionMetric, showCovera
 	return `${metric.label}: ${pct} (${metric.numerator}/${metric.denominator}, steering=${metric.steering_note_count}, direction=${metric.direction_request_count}, ${tail})${cov}`;
 }
 
-function formatTokenLedgerUnavailable(ledger: TokenLedgerSummary): string {
-	if (ledger.usage_unavailable_count === 0) return "";
-	const reasons = Object.entries(ledger.usage_unavailable_by_reason)
+function formatTokenLedgerReasons(prefix: string, total: number, byReason: Partial<Record<string, number>>): string {
+	if (total === 0) return "";
+	const reasons = Object.entries(byReason)
 		.filter(([, count]) => typeof count === "number" && count > 0)
 		.sort(([a], [b]) => a.localeCompare(b))
 		.map(([reason, count]) => `${reason}: ${count}`)
 		.join(", ");
-	return reasons
-		? `usage_unavailable=${ledger.usage_unavailable_count} [${reasons}]`
-		: `usage_unavailable=${ledger.usage_unavailable_count}`;
+	return reasons ? `${prefix}=${total} [${reasons}]` : `${prefix}=${total}`;
 }
 
 function formatTokenLedgerLine(ledger: TokenLedgerSummary): string {
-	const unavail = formatTokenLedgerUnavailable(ledger);
+	const unavail = formatTokenLedgerReasons("usage_unavailable", ledger.usage_unavailable_count, ledger.usage_unavailable_by_reason);
+	const runsUnavail = formatTokenLedgerReasons("runs_without_evidence", ledger.runs_without_evidence_count, ledger.runs_without_evidence_by_reason);
 	if (!ledger.available || ledger.totals === null) {
-		return unavail
-			? `Token ledger: evidence unavailable (${unavail})`
+		const details = [unavail, runsUnavail].filter(Boolean);
+		return details.length > 0
+			? `Token ledger: evidence unavailable (${details.join(", ")})`
 			: "Token ledger: evidence unavailable";
 	}
 	const { input, cache_read, cache_write, output } = ledger.totals;
@@ -1589,6 +1636,7 @@ function formatTokenLedgerLine(ledger: TokenLedgerSummary): string {
 	const meta = [
 		`recorded=${ledger.recorded_attempts}`,
 		unavail || "usage_unavailable=0",
+		...(runsUnavail ? [runsUnavail] : []),
 		...(ledger.command_nodes_skipped > 0 ? [`command_nodes=${ledger.command_nodes_skipped}`] : []),
 		...(ledger.models.length > 0 ? [`models=${ledger.models.join(",")}`] : []),
 	];
@@ -1667,7 +1715,10 @@ export function formatFactoryMetricsReport(projection: FactoryMetricsProjection)
 		|| metrics.cycle_time.available
 		|| metrics.blocked_head_time.available
 		|| projection.token_ledger.available;
-	const showCoverageWhenEmpty = projection.outcomes.settled_count > 0 || projection.outcomes.with_outcome_count > 0 || qualityPresent;
+	const showCoverageWhenEmpty = !projection.outcomes.available
+		|| projection.outcomes.settled_count > 0
+		|| (projection.outcomes.with_outcome_count ?? 0) > 0
+		|| qualityPresent;
 	const lines = [
 		`Factory metrics: ${projection.factory_name} (${projection.factory_id})`,
 	];
