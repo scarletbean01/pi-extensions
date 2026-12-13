@@ -489,6 +489,7 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 	let childCancelPromise: Promise<void> | undefined;
 	let activeShutdownPromise: Promise<void> | undefined;
 	let checkoutObservationLease: CheckoutObservationLease | undefined;
+	let checkoutAdmitted = false;
 	let checkoutWaitStartedAt: number | undefined;
 	let checkoutWaitDiagnostic: string | undefined;
 	const checkoutObservationError = () => checkoutObservationLease
@@ -538,6 +539,7 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 	const releaseCheckoutObservation = () => {
 		checkoutObservationLease?.release();
 		checkoutObservationLease = undefined;
+		checkoutAdmitted = false;
 	};
 	const settleCheckoutObservation = (cfg: WorkerConfig) => {
 		const group = cfg.lanes ? riskLaneCooperationGroup(cfg) : undefined;
@@ -618,7 +620,7 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 			token: cfg.token,
 			instance_id: cfg.instance_id,
 			attempt_id: cfg.attempt_id,
-			state: completed ? "completed" : started ? "working" : "waiting",
+			state: completed ? "completed" : started || checkoutAdmitted ? "working" : "waiting",
 			...(startedAt !== undefined ? { started_at: startedAt } : {}),
 			...(activityAt !== undefined ? { activity_at: activityAt } : {}),
 			...(checkoutWaitStartedAt !== undefined ? { checkout_wait_since: checkoutWaitStartedAt } : {}),
@@ -944,6 +946,13 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 							if (checkoutWaitDiagnostic === diagnostic) return;
 							checkoutWaitDiagnostic = diagnostic;
 							checkoutWaitStartedAt = diagnostic === undefined ? undefined : Date.now();
+							heartbeat();
+						},
+						onAdmitted: () => {
+							checkoutAdmitted = true;
+							checkoutWaitDiagnostic = undefined;
+							checkoutWaitStartedAt = undefined;
+							activityAt = Date.now();
 							heartbeat();
 						},
 						signal: waitController.signal,

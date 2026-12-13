@@ -194,6 +194,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 	const pendingChecks = new Map<string, StartedVerificationCheck>();
 	let writeScopeBeforeKey: string | undefined;
 	let checkoutObservationLease: CheckoutObservationLease | undefined;
+	let checkoutAdmitted = false;
 	let checkoutObservationKey: string | undefined;
 	let checkoutWaitAbort: AbortController | undefined;
 	let checkoutWaitStartedAt: number | undefined;
@@ -336,6 +337,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 		checkoutObservationLease?.release();
 		checkoutObservationLease = undefined;
 		checkoutObservationKey = undefined;
+		checkoutAdmitted = false;
 	};
 	const settleCheckoutObservation = (cfg: WorkerConfig) => {
 		const group = cfg.lanes ? riskLaneCooperationGroup(cfg) : undefined;
@@ -932,7 +934,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 				token: config.token,
 				...(config.review_plan ? { attempt_id: config.attempt_id } : {}),
 				updated_at: Date.now(),
-				state: completed ? "completed" : started ? "working" : "waiting",
+				state: completed ? "completed" : started || checkoutAdmitted ? "working" : "waiting",
 				...(activityAt !== undefined ? { activity_at: activityAt } : {}),
 				...(startedAt !== undefined ? { started_at: startedAt } : {}),
 				...(!completed && waitingForHumanSince !== undefined ? { waiting_for_human_since: waitingForHumanSince } : {}),
@@ -2314,6 +2316,13 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 						if (checkoutWaitDiagnostic === diagnostic) return;
 						checkoutWaitDiagnostic = diagnostic;
 						checkoutWaitStartedAt = diagnostic === undefined ? undefined : Date.now();
+						heartbeat();
+					},
+					onAdmitted: () => {
+						checkoutAdmitted = true;
+						checkoutWaitDiagnostic = undefined;
+						checkoutWaitStartedAt = undefined;
+						activityAt = Date.now();
 						heartbeat();
 					},
 					signal: controller.signal,

@@ -7247,6 +7247,71 @@ test("Ticket 03 Part 1 (P1-1): command-runner waiting watcher parity (loop failu
 		} finally { releaseHolder(); }
 	});
 
+	await t.test("a graph dependent does not time out while a newly admitted root captures its before snapshot", { timeout: 5000 }, async t => {
+		t.mock.timers.enable({ apis: ["Date", "setInterval"], now: 1_000_000 });
+		const f = serviceFixture(t, [], { independentStateRoots: true });
+		writeFileSync(join(f.cwd, "seed.txt"), "seed\n");
+		const run = await f.service.generate({
+			topology: "graph", task: "Checkout wait to before-snapshot transition", project_cwd: f.cwd, cleanup: "manual",
+			dependency_wait_timeout_ms: 500,
+			agents: [
+				{ kind: "command", node_id: "root", command: process.execPath, args: ["-e", "console.log(JSON.stringify({ ok: true }))"] },
+				{ kind: "command", node_id: "child", depends_on: ["root"], command: process.execPath, args: ["-e", "console.log(JSON.stringify({ child: true }))"] },
+			],
+		}, model);
+		assert.equal(run.status, "applied", run.error);
+		const rootEntry = run.pane_manifest.find(entry => entry.node_id === "root")!;
+		const childEntry = run.pane_manifest.find(entry => entry.node_id === "child")!;
+		const holder = await acquireCheckoutObservation({
+			projectCwd: f.cwd, runId: "transition-holder", nodeId: "holder", instanceId: "holder", attemptId: "holder.1", mode: "exclusive",
+		});
+		let holderIsHeld = true;
+		const releaseHolder = () => {
+			if (holderIsHeld) { holder.release(); holderIsHeld = false; }
+		};
+		let polledDuringCapture = false;
+		let childPredecessorPoll: (() => void) | undefined;
+		const root = createCommandDriver(join(run.session_dir, `${rootEntry.instance_id}.config.json`), {
+			skipComsServer: true,
+			pollMs: 10,
+			snapshotOptions: {
+				onBeforeRead() {
+					if (polledDuringCapture) return;
+					polledDuringCapture = true;
+					childPredecessorPoll?.();
+				},
+			},
+		});
+		t.after(() => root.shutdown("reload"));
+		const child = createCommandDriver(join(run.session_dir, `${childEntry.instance_id}.config.json`), {
+			skipComsServer: true,
+			pollMs: 10,
+			scheduleIdlePoll(kind, tick, intervalMs) {
+				if (kind === "predecessor") childPredecessorPoll = tick;
+				return setInterval(tick, intervalMs);
+			},
+		});
+		t.after(() => child.shutdown("reload"));
+		try {
+			await root.start();
+			await child.start();
+			const rootStart = root.beforeStart();
+			await new Promise(resolve => setTimeout(resolve, 30));
+			await child.beforeStart();
+			t.mock.timers.tick(720);
+			const waiting = f.service.status(run.task_id, f.cwd).agents.find(agent => agent.node_id === "child")!;
+			assert.equal(waiting.execution, "waiting", JSON.stringify(waiting));
+			releaseHolder();
+			await rootStart;
+			assert.equal(polledDuringCapture, true, "expected root before-snapshot capture to trigger child dependency poll");
+			const afterCapture = f.service.status(run.task_id, f.cwd).agents.find(agent => agent.node_id === "child")!;
+			assert.notEqual(afterCapture.execution, "needs_attention", `child timed out during root before-snapshot capture: ${JSON.stringify(afterCapture)}`);
+			await child.beforeStart(notification(root, child));
+			await settleWithin(child, 2000, "child after root completes");
+			assert.equal(f.service.status(run.task_id, f.cwd).outcome.state, "succeeded");
+		} finally { releaseHolder(); }
+	});
+
 	await t.test("waiting command node on stalled non-ancestor write-ownership holder settles needs_attention naming holder", async t => {
 		t.mock.timers.enable({ apis: ["Date", "setInterval"], now: 1_000_000 });
 		const f = serviceFixture(t, ["first"], { independentStateRoots: true });
