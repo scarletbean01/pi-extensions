@@ -14,6 +14,9 @@ import { BootstrapService } from "./lifecycle.ts";
 import { createManagerAuthority, defaultFactoryStorePath, factoryOperations } from "../factory/operations.ts";
 import { notification, workerFromConfig } from "./test-support/chain-fixture.ts";
 
+import { validateDraftShape } from "../factory/draft.ts";
+import { listBundledTemplates, materializeTemplateDraft } from "../factory/templates.ts";
+
 // JSON Schema constructors for the TypeBox subset used by the dispatcher.
 // Keep Optional metadata non-serializable, as TypeBox does; budgets measure provider-facing JSON, not a constructor AST.
 const typeboxUrl = `data:text/javascript,${encodeURIComponent(`
@@ -89,10 +92,32 @@ function loaded(t: test.TestContext, model = "", exec?: (command: string, args: 
 	return { get activeTools() { return [...activeTools]; }, setActiveTools: (names: string[]) => { activeTools = [...names]; }, root, cwd, home, agentDir, stateDir: join(root, "state"), exec, ctx, tools, commands, hooks, widgets, notifications, followUps, followUpEvents, execCalls, get redraws() { return redraws; }, call: (name: string, params: unknown, callId = "call-1") => tools.get(name).execute(callId, params, undefined, undefined, ctx) };
 }
 
-test("dispatcher schemas stay within a reduced serialized budget", t => {
+test("all bundled templates dry-run with blocking Write scope and zero dispatcher schema growth", t => {
 	const f = loaded(t);
+	writeFileSync(join(f.cwd, ".pi", "bootstrap.json"), JSON.stringify({
+		modelAliases: {
+			fast: { model: "provider/fast" },
+			build: { model: "provider/build" },
+			reason: { model: "provider/reason" },
+		},
+		writeScope: { mode: "warning_only" },
+	}));
+	const service = new BootstrapService({ extensionDir: dirname(dirname(fileURLToPath(import.meta.url))) });
+	const names = listBundledTemplates();
+	assert.deepEqual(names, ["review-droid", "code-droid-fast", "code-droid-verified"]);
+	for (const name of names) {
+		const draft = materializeTemplateDraft(name, { projectCwd: f.cwd });
+		validateDraftShape(draft);
+		const plan = service.plan(draft, { provider: "provider", id: "session" });
+		assert.equal(plan.topology, "graph", name);
+		assert.equal(plan.write_scope_mode, "blocking", name);
+	}
+
 	const schemas = [...f.tools.values()].map(({ name, description, parameters }) => ({ name, description, parameters }));
-	const characters = JSON.stringify(schemas).length;
+	const serialized = JSON.stringify(schemas);
+	const characters = serialized.length;
+	assert.equal(characters, 24_591, "serialized character baseline");
+	assert.equal(Buffer.byteLength(serialized), 24_597, "serialized UTF-8 byte baseline");
 	t.diagnostic(`Eight dispatcher schemas: ${characters} serialized characters`);
 	const validation = JSON.stringify(schemas.map(({ name, parameters }) => ({ name, parameters })), (key, value) => key === "description" ? undefined : value);
 	// Re-pinned for review-loop-improvements ticket 04 from ticket 01's 3947dd83:

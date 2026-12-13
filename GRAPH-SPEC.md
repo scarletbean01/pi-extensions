@@ -81,6 +81,8 @@ Validation (all at plan time, so a dry run reports them):
 7. The resolved `max_revisions` and `max_total_attempts` do not exceed the configured ceilings (see "Limits and configuration").
 8. Dry run warns when two nodes that can run in parallel have overlapping `write_paths` (ownership would serialize them). When either node is in a loop body, the warning says that the whole loop serializes with the other node, because a loop body holds its ownership until finalization (section 6).
 
+**Deferred: strictly concentric shared-target loops.** P1 ships separate code blueprints instead of an `implementer → command-decision → agent-decision` graph with both decisions targeting `implementer`. Revisit only when a real blueprint cannot be expressed within the disjoint-loop invariant. A separate ADR and spec would need to address one-loop-per-node, loop-long ownership, revision budgeting, finalization, and the loop badge.
+
 ### Limits and configuration
 
 `max_revisions` (per loop) and `max_total_attempts` (per run) are resolved per value, first one set wins:

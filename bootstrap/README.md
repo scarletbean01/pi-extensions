@@ -60,7 +60,7 @@ You review code. Point out bugs and risky changes. Do not edit files.
 
 ### Model aliases
 
-An alias is a short name for a model. You define your own. Bootstrap does not come with any. Bundled Factory templates (see [Software Factory Operating Guide](../docs/factory-guide.md)) reference the standard alias roles `fast` (scouting/indexing), `build` (implementation and test authoring), and `reason` (planning, review, auditing) and fail publication naming any missing alias without falling back to the session model.
+An alias is a short name for a model. Bootstrap ships no alias mappings; you supply them in `bootstrap.json`. Bundled Factory templates (see [Software Factory Operating Guide](../docs/factory-guide.md)) reference the standard alias roles `fast` (scouting/indexing), `build` (implementation and test authoring), and `reason` (planning, review, auditing) and fail publication naming any missing alias without falling back to the session model.
 
 Put aliases in a file called `bootstrap.json`:
 
