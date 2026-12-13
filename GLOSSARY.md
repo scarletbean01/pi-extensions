@@ -54,6 +54,14 @@ _Avoid_: Run launch, node admission
 An identifier for one intended submission to a factory, reused when checking or retrying that submission.
 _Avoid_: Input ID, run ID
 
+**Factory intake**:
+A human-confirmed command that turns an external issue, pull request, or failed CI run into a **Factory input** with a content-addressed **Submission reference**.
+_Avoid_: Import, sync, webhook ingestion
+
+**Factory export**:
+A human-confirmed command that sends a settled **Factory input**'s evidence to the code host, attached to the pull request its run recorded.
+_Avoid_: Publish, deploy, push
+
 **Launch attempt**:
 One try to start a run for a factory input. It can end before any node is allowed to execute.
 _Avoid_: Node attempt, run retry
@@ -106,9 +114,21 @@ _Avoid_: Shell step, script hook
 A **Node** (`kind: "delegate"`) backed by an external local CLI coding harness run through a **Node runner** rather than a Pi **Agent**.
 _Avoid_: Wrapper node, delegate-wrapper, external agent
 
+**Harness adapter**:
+The per-CLI module a **Delegate node**'s **Node runner** loads to build an external harness's invocation, parse its output stream, and classify its result. It declares static capabilities and never spawns or kills processes itself.
+_Avoid_: Delegate-wrapper, driver, plugin
+
 **CI/CD node**:
 A **Node** (`kind: "cicd"`) that runs an external CI/CD operation through a provider-agnostic **Node runner**.
 _Avoid_: GitHub node, action step, pipeline hook
+
+**Provider adapter**:
+The per-provider module a **CI/CD node**'s **Node runner** loads to build requests, parse responses, and classify results for one CI/CD provider. It declares static capabilities and never owns polling, signals, or **Settlement**.
+_Avoid_: CI plugin, GitHub client, driver
+
+**Pinned SHA**:
+The exact commit a **CI/CD node** evaluates or publishes, recorded in its **Execution handle** and never resolved as "latest".
+_Avoid_: Head, current commit, latest SHA
 
 **Root node**:
 A top-level **Node** declared in a **Run**'s initial plan at depth `0`, with no **Parent node**.
