@@ -45,13 +45,44 @@ Maintainers can run `node bootstrap/run-tests.ts typecheck` from the extension c
 ### Create a factory (`v1`)
 
 ```text
-/factory publish
+/factory publish [--template <name>]
 ```
 
 Opens an editor for JSON `{ "name": "<unique-name>", "draft": { ...bootstrap_generate fields... } }`, validates the executable plan (graph topology, dependencies, contracts, checks, decision loops, limits, and `intervention` policies) without launching, and asks for explicit confirmation.
 
+- Plain `/factory publish` opens an empty editor as before; passing `--template <name>` pre-fills the editor from the extension's static bundled catalog (currently `review-droid`), setting `project_cwd` to the current working directory. An unknown template name fails before opening the editor and lists the bundled names. Cancelling the editor or declining confirmation writes nothing.
+- Bundled templates carry inline **Persona** definitions inside `draft.personas`. Publication resolves those inline definitions directly from the draft and freezes them into the retained **Factory definition version** without writing anything to `.pi/agents/` or `~/.pi/agent/agents/`, so a template persona never collides with an operator persona of the same name. Templates declare no ambient skills ([ADR 0008](adr/0008-no-ambient-skills-by-default.md)).
 - Publication creates immutable version `v1` under a stable UUID `factory_id` without creating a run or resuming management.
 - Resolved Persona prompts, models, thinking levels, limits, and tool, Allowed skills, extension, MCP and context-file policies are frozen into the version. A new version records omitted `skills:` as `declared` with no names unless inheritance is enabled; `context_files.mode` is `disabled` or `inherit`. See [factory version policies](factory-versions.md) for defaults and compatibility. The draft's optional `write_scope_mode` uses Direct-run precedence (`explicit -> project -> global -> built-in`, built-in `warning_only`) and its selected mode and source are frozen into the Factory definition version. At launch, live operator policy can strengthen but never weaken that published mode; the effective mode is bound to the run and is not reread on revisions or recovery. Queued inputs keep their admission-time version binding. In `blocking` mode, a complete attributable violation fails the Attempt and incomplete or non-attributable evidence is `unverified`, so it cannot authorize success. The durable assessment records the Node, Attempt, offending paths, and allowed scope; the failed result blocks dependents and settles review loops under existing failure rules, without a Decision reject verdict, revision reservation or budget use, successor handoff, or file rollback (ADR 0007 remains unchanged). Ordinary actionable test rejections retain the existing verdict, reservation, and handoff path. Warning-only observations still do not alter outcomes. Command nodes instead record their command, `args`, `working_directory`, and any `decision.reject_exit_codes`. Inherited resources, installed extension and Skill contents, the Pi runtime, provider credentials, and checkout contents remain live runtime inputs (`runtime_assumptions.not_frozen`).
+
+#### Model alias roles for templates (`fast`, `build`, `reason`)
+
+Bundled templates reference only three standard model aliases in `bootstrap.json` (`~/.pi/agent/bootstrap.json` or `<project>/.pi/bootstrap.json`):
+
+- **`fast`**: scouting and structural indexing (for example `context-mapper`).
+- **`build`**: implementation and test authoring.
+- **`reason`**: planning, review, and auditing (for example `correctness-reviewer`, `security-boundary-reviewer`, `mutation-probe-reviewer`, and `review-synthesizer`).
+
+Publication fails with an error naming any missing alias and **never** falls back to the session model. Example `modelAliases` block:
+
+```json
+{
+  "modelAliases": {
+    "fast": { "model": "anthropic/claude-haiku-4-5", "thinking": "low" },
+    "build": { "model": "anthropic/claude-sonnet-4-5", "thinking": "medium" },
+    "reason": { "model": "anthropic/claude-opus-4-5", "thinking": "high" }
+  }
+}
+```
+
+#### Bundled blueprint: `review-droid`
+
+`review-droid` is a parallel read-only fan-out into an advisory `review-synthesizer`:
+
+- **Fan-out (`read_paths: ["."]`, `write_paths: []`):** `context-mapper` (`fast`), `correctness-reviewer` (`reason`), `security-boundary-reviewer` (`reason`), and `mutation-probe-reviewer` (`reason`) run with empty write scope (`write_paths: []`).
+- **Join & structured result:** `review-synthesizer` (`reason`, `join_policy: "all_success"`) requires every upstream reviewer to succeed (a failed reviewer blocks synthesis with a named cause so a partial review is never presented as complete) and outputs `summary`, `risk_class`, inline `findings` (`path`, `line`, `severity`, `finding`, `suggested_fix`), and `uncovered_acceptance_gaps` with **no verdict** (strictly advisory).
+- **Blocking Write scope by default:** `review-droid` publishes with `write_scope_mode: "blocking"` frozen into the version. Operator policy in `bootstrap.json` may strengthen a `warning_only` version to `blocking`, never weaken a `blocking` version. Overriding `write_scope_mode` to `warning_only` in a hand-edited draft removes mechanical blocking enforcement (and removes any protected-test guarantee).
+- **Scratchpad mutation probe boundary:** shell (`bash`) access in `review-droid` exists only on `mutation-probe-reviewer`, instructed to copy and mutate only inside a temporary scratch directory. Its safety rests on the snapshot Write scope check of the real checkout plus the Persona instruction; **no filesystem sandbox is claimed**.
 
 ### Node kinds: `agent` (default) and deterministic `command` nodes
 

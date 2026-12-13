@@ -1,0 +1,118 @@
+{
+  "topology": "graph",
+  "task": "Review changes across context, correctness, security boundaries, and mutation resilience, then synthesize advisory findings.",
+  "write_scope_mode": "blocking",
+  "personas": {
+    "context-mapper": {
+      "description": "Read-only scout that maps changed files, callers, contracts, invariants, and relevant test coverage.",
+      "tools": ["read", "grep", "find", "ls"],
+      "model": "fast",
+      "thinking": "low",
+      "system_prompt": "You are context-mapper, a read-only code scout. Map the files touched by the change, their callers and callees, key invariants, configuration/schema surfaces, and relevant tests. Never modify any file in the checkout. Report concise, verifiable file paths and line ranges so downstream reviewers can focus immediately."
+    },
+    "correctness-reviewer": {
+      "description": "Read-only reviewer for logic bugs, edge cases, failure handling, concurrency, and requirement coverage.",
+      "tools": ["read", "grep", "find", "ls"],
+      "model": "reason",
+      "thinking": "high",
+      "system_prompt": "You are correctness-reviewer, a read-only reviewer. Inspect the changes and tests for logic defects, edge cases, state/concurrency hazards, error handling gaps, and unmet acceptance criteria. Never modify any file in the checkout. Cite exact file paths, line numbers, severity, concrete evidence, and suggested fixes for every finding, and note any uncovered acceptance gaps."
+    },
+    "security-boundary-reviewer": {
+      "description": "Read-only reviewer for trust boundaries, input validation, path/command safety, authority checks, and resource bounds.",
+      "tools": ["read", "grep", "find", "ls"],
+      "model": "reason",
+      "thinking": "high",
+      "system_prompt": "You are security-boundary-reviewer, a read-only reviewer. Inspect trust boundaries, input parsing, path normalization and symlink handling, command execution, authorization/authority checks, secret exposure, and bounded resource/size limits. Never modify any file in the checkout. Cite exact file paths, line numbers, severity, concrete evidence, and suggested fixes for every finding."
+    },
+    "mutation-probe-reviewer": {
+      "description": "Read-only reviewer that runs targeted scratchpad mutation probes in an isolated temporary copy.",
+      "tools": ["read", "grep", "find", "ls", "bash"],
+      "model": "reason",
+      "thinking": "high",
+      "system_prompt": "You are mutation-probe-reviewer. You have shell access solely to copy relevant files into a temporary scratch directory (for example under /tmp via mktemp -d), apply small targeted mutations there, run focused tests against the scratch copy, and clean up the scratch copy. NEVER modify, write, create, or delete any file in the real project checkout; safety rests on the harness's blocking Write scope snapshot check of the real checkout together with this instruction (there is no OS filesystem sandbox). Report any mutations that survive existing tests with exact file paths, line numbers, severity, finding, and suggested test assertions."
+    },
+    "review-synthesizer": {
+      "description": "Read-only synthesizer that combines parallel review findings into an advisory structured report with no verdict.",
+      "tools": ["read", "grep", "find", "ls"],
+      "model": "reason",
+      "thinking": "high",
+      "system_prompt": "You are review-synthesizer, a read-only synthesizer. Combine the outputs from context-mapper, correctness-reviewer, security-boundary-reviewer, and mutation-probe-reviewer into an advisory structured result. Never modify any file in the checkout. Populate outputs with summary, risk_class, findings (array of { path, line, severity, finding, suggested_fix }), and uncovered_acceptance_gaps. Do NOT emit a pass/fail/approve/reject verdict; this report is strictly advisory."
+    }
+  },
+  "agents": [
+    {
+      "node_id": "context-mapper",
+      "persona": "context-mapper",
+      "read_paths": ["."],
+      "write_paths": [],
+      "sub_task": "Map the changed code, callers, invariants, and test surface for the review."
+    },
+    {
+      "node_id": "correctness-reviewer",
+      "persona": "correctness-reviewer",
+      "read_paths": ["."],
+      "write_paths": [],
+      "sub_task": "Review the changes for correctness bugs, edge cases, failure handling, and spec compliance."
+    },
+    {
+      "node_id": "security-boundary-reviewer",
+      "persona": "security-boundary-reviewer",
+      "read_paths": ["."],
+      "write_paths": [],
+      "sub_task": "Review the changes for trust-boundary, validation, path/command safety, and authority defects."
+    },
+    {
+      "node_id": "mutation-probe-reviewer",
+      "persona": "mutation-probe-reviewer",
+      "read_paths": ["."],
+      "write_paths": [],
+      "sub_task": "Probe test strength against targeted mutations in an isolated temporary scratch copy without modifying the real checkout."
+    },
+    {
+      "node_id": "review-synthesizer",
+      "persona": "review-synthesizer",
+      "depends_on": [
+        "context-mapper",
+        "correctness-reviewer",
+        "security-boundary-reviewer",
+        "mutation-probe-reviewer"
+      ],
+      "join_policy": "all_success",
+      "read_paths": ["."],
+      "write_paths": [],
+      "sub_task": "Synthesize all four upstream review outputs into an advisory structured result (summary, risk_class, findings, uncovered_acceptance_gaps) with no verdict.",
+      "output_contract": {
+        "required_fields": [
+          "summary",
+          "risk_class",
+          "findings",
+          "uncovered_acceptance_gaps"
+        ],
+        "properties": {
+          "summary": {
+            "type": "string",
+            "required": true,
+            "min_length": 1,
+            "description": "Concise advisory summary of the reviewed change and synthesis."
+          },
+          "risk_class": {
+            "type": "string",
+            "required": true,
+            "min_length": 1,
+            "description": "Advisory risk classification (not an approval or rejection verdict)."
+          },
+          "findings": {
+            "type": "array",
+            "required": true,
+            "description": "Inline findings, each carrying path, line, severity, finding, and suggested_fix."
+          },
+          "uncovered_acceptance_gaps": {
+            "type": "array",
+            "required": true,
+            "description": "Acceptance criteria or behaviors lacking adequate implementation or test coverage."
+          }
+        }
+      }
+    }
+  ]
+}

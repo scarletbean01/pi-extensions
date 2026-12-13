@@ -1,9 +1,10 @@
 import type { GenerateRequest } from "../bootstrap/lifecycle.ts";
+import { resolveInlinePersonas } from "../bootstrap/planning.ts";
 import { isRecord } from "../bootstrap/session-store.ts";
 
 // Unlike bootstrap_generate, a draft reaches the planner directly from JSON, not Pi's tool schema.
 // Reject unrecognized settings instead of publishing a definition that silently omits them.
-const PLAN_KEYS = "topology task goal acceptance_criteria constraints agents project_cwd workspace_strategy collaboration_mode failure_policy write_scope_mode coms_extension cleanup cleanup_settle_ms max_total_attempts ready_timeout_ms task_timeout_ms dependency_wait_timeout_ms liveness_timeout_ms cancel_grace_ms";
+const PLAN_KEYS = "topology task goal acceptance_criteria constraints personas agents project_cwd workspace_strategy collaboration_mode failure_policy write_scope_mode coms_extension cleanup cleanup_settle_ms max_total_attempts ready_timeout_ms task_timeout_ms dependency_wait_timeout_ms liveness_timeout_ms cancel_grace_ms";
 const AGENT_ONLY_SETTINGS = new Set(["persona", "name", "model", "thinking", "skills", "allowed_skills", "tools", "extensions", "context_files", "intervention"]);
 const COMMAND_ONLY_SETTINGS = new Set(["command", "args", "working_directory"]);
 const NODE_KEYS = "kind command args working_directory name persona node_id sub_task role ownership read_paths write_paths acceptance_criteria constraints output_contract required_checks step predecessor successor depends_on join_policy dependency_policy task_timeout_ms dependency_wait_timeout_ms decision intervention";
@@ -26,6 +27,7 @@ export function validateDraftShape(draft: unknown): asserts draft is GenerateReq
 	if (plan.coms_extension !== undefined && (typeof plan.coms_extension !== "string" || !plan.coms_extension.trim())) {
 		throw new Error("coms_extension must be a non-empty path");
 	}
+	resolveInlinePersonas(plan.personas);
 	if (!Array.isArray(plan.agents)) throw new Error("Factory draft agents must be an array");
 	for (const [index, entry] of plan.agents.entries()) {
 		const label = `Node ${isRecord(entry) ? (entry.node_id ?? entry.persona ?? entry.name ?? index + 1) : index + 1}`;

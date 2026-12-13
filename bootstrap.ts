@@ -20,6 +20,7 @@ import { applyExtensionDefaults } from "./themeMap.ts";
 import { openBriefEditor } from "./factory/editor.ts";
 import { buildQueueView, formatQueueTable } from "./factory/queue.ts";
 import { createFactoryQueueScheduler } from "./factory/scheduler.ts";
+import { listBundledTemplates, materializeTemplateDraft } from "./factory/templates.ts";
 import { getFactoryViewerStatus, startFactoryViewer, stopFactoryViewer } from "./factory/viewer-command.ts";
 import { VERSION_PATTERN } from "./bootstrap/factory-records.ts";
 import {
@@ -727,6 +728,18 @@ export default function (pi: ExtensionAPI) {
 				const viewerSubs = ["stop", "status"].filter(opt => opt.startsWith(argPrefix));
 				return viewerSubs.length > 0 ? viewerSubs.map(opt => ({ value: `viewer ${opt}`, label: opt })) : null;
 			}
+			if (sub === "publish") {
+				if (argPrefix.startsWith("--template ")) {
+					const tplPrefix = argPrefix.slice("--template ".length);
+					if (tplPrefix.includes(" ")) return null;
+					const matches = listBundledTemplates().filter(name => name.startsWith(tplPrefix));
+					return matches.length > 0 ? matches.map(name => ({ value: `publish --template ${name}`, label: name })) : null;
+				}
+				if (argPrefix.startsWith("-") && !argPrefix.includes(" ") && "--template".startsWith(argPrefix)) {
+					return [{ value: "publish --template", label: "--template", description: "Pre-fill from a bundled template" }];
+				}
+				return null;
+			}
 			if (!FACTORY_TARGET_SUBCOMMANDS.has(sub) || argPrefix.includes(" ")) return null;
 			const now = Date.now();
 			let entries: Array<{ factory_id: string; name: string; current_version?: string; management?: string; deleted?: boolean }>;
@@ -863,10 +876,23 @@ export default function (pi: ExtensionAPI) {
 					throw new Error("Usage: /factory viewer [stop | status]");
 				}
 				if (action === "publish") {
-					if (rest.length > 0) throw new Error("Usage: /factory publish");
+					let templateName: string | undefined;
+					if (rest.length === 1 && rest[0].startsWith("--template=")) {
+						templateName = rest[0].slice("--template=".length);
+						if (!templateName) throw new Error("Usage: /factory publish [--template <name>]");
+					} else if (rest.length === 2 && rest[0] === "--template") {
+						templateName = rest[1];
+					} else if (rest.length > 0) {
+						throw new Error("Usage: /factory publish [--template <name>]");
+					}
 					if (inAgentSession()) throw new Error("Factory publication cannot run from a Bootstrap worker session");
+					const prefill = templateName !== undefined
+						? JSON.stringify({ name: templateName, draft: materializeTemplateDraft(templateName, { projectCwd: ctx.cwd }) }, null, 2)
+						: undefined;
 					if (!ctx.hasUI) throw new Error("Factory publication needs interactive confirmation; use /factory publish in Pi with a UI");
-					const raw = await ctx.ui.editor("Publish factory definition (JSON: {name, draft})");
+					const raw = prefill !== undefined
+						? await ctx.ui.editor(`Publish factory definition from template "${templateName}" (JSON: {name, draft})`, prefill)
+						: await ctx.ui.editor("Publish factory definition (JSON: {name, draft})");
 					if (raw === undefined) return;
 					const publication = JSON.parse(raw) as { name: string; draft: unknown };
 					const confirmed = await ctx.ui.confirm("Publish software factory?", `Validate and durably publish ${publication.name}; create no run?`);

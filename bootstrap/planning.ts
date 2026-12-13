@@ -114,6 +114,21 @@ export interface PlannedNode {
 	successor?: string;
 }
 
+export interface InlinePersona {
+	description?: string;
+	tools?: string[];
+	system_prompt: string;
+	model?: string;
+	thinking?: string;
+	skills?: string[];
+	inherit_skills?: boolean;
+	extensions?: string[];
+	inherit_extensions?: boolean;
+	inherit_mcp?: boolean;
+	context_files?: boolean;
+	color?: string;
+}
+
 export interface GenerateRequest {
 	cleanup?: CleanupMode;
 	cleanup_settle_ms?: number;
@@ -127,6 +142,7 @@ export interface GenerateRequest {
 	collaboration_mode?: string;
 	failure_policy?: string;
 	write_scope_mode?: WriteScopeMode;
+	personas?: Record<string, InlinePersona>;
 	agents: RequestedAgent[];
 	project_cwd: string;
 	request_id?: string;
@@ -399,6 +415,101 @@ export function optionalStringList(value: unknown, field: string, maxItems = 64)
 	if (!Array.isArray(value)) throw new Error(`${field} must be an array of non-empty strings`);
 	if (value.length > maxItems) throw new Error(`${field} must have at most ${maxItems} entries`);
 	return value.map((item, idx) => requiredString(item, `${field}[${idx}]`));
+}
+
+const INLINE_PERSONA_KEYS = new Set([
+	"description",
+	"tools",
+	"system_prompt",
+	"model",
+	"thinking",
+	"skills",
+	"inherit_skills",
+	"extensions",
+	"inherit_extensions",
+	"inherit_mcp",
+	"context_files",
+	"color",
+]);
+
+function optionalBoolean(value: unknown, field: string): boolean | undefined {
+	if (value === undefined) return undefined;
+	if (typeof value !== "boolean") throw new Error(`${field} must be a boolean`);
+	return value;
+}
+
+/** Validate and parse optional inline persona definitions carried on a Factory draft. */
+export function resolveInlinePersonas(raw: unknown): Map<string, AgentDef> {
+	const result = new Map<string, AgentDef>();
+	if (raw === undefined) return result;
+	if (!isRecord(raw)) throw new Error("Factory draft.personas must be an object");
+	if (Object.hasOwn(raw, "__proto__")) throw new Error("Factory draft.personas: reserved persona name \"__proto__\"");
+	for (const [rawKey, value] of Object.entries(raw)) {
+		const key = rawKey.trim();
+		if (!key || !NODE_ID_PATTERN.test(key)) {
+			throw new Error(`Factory draft.personas: invalid persona name ${JSON.stringify(rawKey)}`);
+		}
+		const lower = key.toLowerCase();
+		if (result.has(lower)) {
+			throw new Error(`Factory draft.personas: duplicate persona name ${JSON.stringify(key)} (names compare case-insensitively)`);
+		}
+		const label = `Persona ${key}`;
+		if (!isRecord(value)) throw new Error(`${label} must be an object`);
+		for (const [settingKey, settingVal] of Object.entries(value)) {
+			if (!INLINE_PERSONA_KEYS.has(settingKey)) {
+				throw new Error(`${label}: unknown setting ${JSON.stringify(settingKey)}`);
+			}
+			if (settingVal === null) {
+				throw new Error(`${label}.${settingKey} cannot be null; omit it to use the default`);
+			}
+		}
+		const systemPrompt = requiredString(value.system_prompt, `${label}.system_prompt`).trim();
+		const description = value.description === undefined ? "" : (() => {
+			if (typeof value.description !== "string" || value.description.includes("\0")) {
+				throw new Error(`${label}.description must be a string without NUL characters`);
+			}
+			return value.description;
+		})();
+		const tools = optionalStringList(value.tools, `${label}.tools`);
+		if (tools?.some(tool => tool.includes(","))) {
+			throw new Error(`${label}.tools entries must be individual tool names without commas`);
+		}
+		const model = optionalString(value.model, `${label}.model`);
+		const thinking = optionalString(value.thinking, `${label}.thinking`);
+		const allowedSkills = optionalStringList(value.skills, `${label}.skills`);
+		if (allowedSkills?.includes("none")) {
+			throw new Error(`${label}.skills: an empty skills array means no skills; "none" cannot be allowed`);
+		}
+		const extensions = optionalStringList(value.extensions, `${label}.extensions`);
+		const inheritSkills = optionalBoolean(value.inherit_skills, `${label}.inherit_skills`);
+		if (allowedSkills !== undefined && inheritSkills === true) {
+			throw new Error(`${label} ("skills", "inherit_skills"): an explicit skills list cannot be combined with inherit_skills: true`);
+		}
+		const inheritExtensions = optionalBoolean(value.inherit_extensions, `${label}.inherit_extensions`);
+		const inheritMcp = optionalBoolean(value.inherit_mcp, `${label}.inherit_mcp`);
+		const contextFiles = optionalBoolean(value.context_files, `${label}.context_files`);
+		const color = optionalString(value.color, `${label}.color`);
+		const def: AgentDef = {
+			name: key,
+			description,
+			tools: tools ? tools.join(",") : "",
+			systemPrompt,
+			file: `inline:${key}`,
+			source: "inline",
+			...(model !== undefined ? { model } : {}),
+			...(thinking !== undefined ? { thinking } : {}),
+			...(extensions !== undefined ? { extensions } : {}),
+			...(allowedSkills !== undefined ? { allowedSkills } : {}),
+			...(inheritSkills !== undefined ? { inherit_skills: inheritSkills } : {}),
+			...(inheritExtensions !== undefined ? { inherit_extensions: inheritExtensions } : {}),
+			...(inheritMcp !== undefined ? { inherit_mcp: inheritMcp } : {}),
+			...(contextFiles !== undefined ? { context_files: contextFiles } : {}),
+			...(color !== undefined ? { color } : {}),
+		};
+		def.contentSha256 = personaContentSha256(def);
+		result.set(lower, def);
+	}
+	return result;
 }
 
 export function optionalTimeoutMs(value: unknown, field: string, min = 100, max = 86_400_000): number | undefined {
@@ -845,18 +956,27 @@ export function preparePlan(
 		}
 	}
 	const hasAgentNode = nodes.some(node => node.kind !== "command");
-	const available = hasAgentNode ? scanAgents(cwd, agentDir) : [];
+	const inlinePersonas = resolveInlinePersonas(request.personas);
+	let available: AgentDef[] | undefined;
+	const scannedAgents = () => (available ??= hasAgentNode ? scanAgents(cwd, agentDir) : []);
 
 	const resolvePersonaEntry = (label: string, persona: string) => {
-		const def = available.find(candidate => candidate.name.toLowerCase() === persona.toLowerCase());
-		if (!def) throw new Error(`${label}: Agent "${persona}" not found. Available: ${available.map(candidate => candidate.name).join(", ") || "none"}`);
+		const inlineDef = inlinePersonas.get(persona.toLowerCase());
+		const def = inlineDef ?? scannedAgents().find(candidate => candidate.name.toLowerCase() === persona.toLowerCase());
+		if (!def) {
+			const availableNames = [...new Set([...inlinePersonas.values(), ...scannedAgents()].map(candidate => candidate.name))];
+			throw new Error(`${label}: Agent "${persona}" not found. Available: ${availableNames.join(", ") || "none"}`);
+		}
 		try {
 			if (def.allowedSkills?.includes("none")) {
 				throw new Error(`${def.file} ("skills"): An empty \`skills:\` field means no skills. A skill named "none" cannot be allowed.`);
 			}
 			const isolation: ResolvedNodeIsolation = resolveIsolationPolicy(def, projectIsolation, globalIsolation);
 			// Project extensions win; a global persona also finds extensions beside its own agents directory.
-			const extensions = resolveExtensionPaths(cwd, def.extensions ?? [], [join(dirname(dirname(def.file)), "extensions"), deps.extensionDir])
+			const searchDirs = def.source === "inline"
+				? [deps.extensionDir]
+				: [join(dirname(dirname(def.file)), "extensions"), deps.extensionDir];
+			const extensions = resolveExtensionPaths(cwd, def.extensions ?? [], searchDirs)
 				.map(path => realpathSync(path));
 			return { def, extensions, resolvedModel: resolveModel(def, model, aliases), isolation };
 		} catch (error) { throw new Error(`${label}: ${errorMessage(error)}`); }
@@ -1058,7 +1178,10 @@ function computePlanFingerprint(
 				: null),
 		}
 		: {};
-	const resolved = { ...canonical, ...commandNodes, ...(allowedSkills ? { allowed_skills: allowedSkills } : {}), ...cleanupOptions, ...launchEvidenceCanonical, ...isolationCanonical, ...(writeScopeMode !== DEFAULT_WRITE_SCOPE_MODE ? { write_scope_mode: writeScopeMode } : {}) };
+	const inlinePersonasCanonical = request.personas !== undefined
+		? { personas_sha256: createHash("sha256").update(canonicalJson(request.personas)).digest("hex") }
+		: {};
+	const resolved = { ...canonical, ...inlinePersonasCanonical, ...commandNodes, ...(allowedSkills ? { allowed_skills: allowedSkills } : {}), ...cleanupOptions, ...launchEvidenceCanonical, ...isolationCanonical, ...(writeScopeMode !== DEFAULT_WRITE_SCOPE_MODE ? { write_scope_mode: writeScopeMode } : {}) };
 	if (request.topology === "graph") {
 		const graphCanonical = {
 			...resolved,
