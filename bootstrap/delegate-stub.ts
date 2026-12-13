@@ -1,10 +1,9 @@
 /** Explicitly opt-in tracer. Never invokes a real Claude or Codex binary. */
-import { formatAuthoritativeBrief, formatPeerDataSection, readUpstreamIndex, truncateUtf8, validateOutputContract } from "./contracts.ts";
-import { existsSync } from "node:fs";
-import { sourceExpectation, sourceKey, sourceNode, verifyStandaloneTaskInput } from "./node-admission.ts";
+import { enrichArtifactsWithProvenance, formatAuthoritativeBriefWithMeta, formatPeerDataSection, resolvedOutboundEdges, truncateUtf8, validateArtifactHashes, validateOutputContract, type ArtifactMetadata } from "./contracts.ts";
+import { activeKey } from "./node-admission.ts";
 import { attemptNumber, reviewLoopFor } from "./review-loop.ts";
-import { parseCompletion, readRegularJsonNoSymlink, resultPath, type BootstrapResult, type NodeKind } from "./session-store.ts";
-import { buildCommandEnv } from "./node-runner-command.ts";
+import { errorMessage, inboundEdgesOf, type BootstrapResult, type NodeKind } from "./session-store.ts";
+import { buildCommandEnv, discoverDeclaredArtifacts } from "./node-runner-command.ts";
 import type { NodeRunnerAdapter } from "./node-runner-contract.ts";
 import { delegateRecord, tokenCount, type DelegateEvidence } from "./delegate-evidence.ts";
 import { DELEGATE_CAPABILITIES, normalizeDelegateConfig } from "./delegate-config.ts";
@@ -19,6 +18,20 @@ export function resolveStubDelegateCapabilities(node: { kind?: NodeKind }): type
 }
 
 const text = (value: unknown) => typeof value === "string" && value.length > 0 ? value : null;
+
+function parseArtifacts(value: unknown): ArtifactMetadata[] {
+	if (!Array.isArray(value)) throw new Error("Delegate result artifacts must be an array");
+	return value.map((item: unknown) => {
+		if (!delegateRecord(item) || typeof item.type !== "string" || !item.type) throw new Error("Delegate result artifact requires a type");
+		const artifact: ArtifactMetadata = { type: item.type };
+		for (const field of ["path", "action", "description"] as const) {
+			if (item[field] === undefined) continue;
+			if (typeof item[field] !== "string") throw new Error(`Delegate result artifact ${field} must be a string`);
+			artifact[field] = item[field];
+		}
+		return artifact;
+	});
+}
 
 export const stubDelegateAdapter: NodeRunnerAdapter = {
 	kind: "delegate",
@@ -35,30 +48,23 @@ export const stubDelegateAdapter: NodeRunnerAdapter = {
 		for (const name of Object.keys(env)) if (/(TOKEN|SECRET|PASSWORD|API_KEY|CREDENTIAL)/i.test(name)) delete env[name];
 		for (const name of STUB_AUTH_ENV) if (context.baseEnv[name] !== undefined) env[name] = context.baseEnv[name];
 		env.GIT_TERMINAL_PROMPT = "0";
-		const taskInput = verifyStandaloneTaskInput(config);
-		const brief = formatAuthoritativeBrief(config, taskInput);
-		const upstreamIndex = existsSync(context.upstreamIndexPath) ? readUpstreamIndex(config.session_dir, config.task_id) : undefined;
+		const inputs = context.delegateInputs;
+		if (!inputs) throw new Error("Missing verified delegate inputs");
+		const { taskInput, upstreamIndex, predecessors, artifactPathsFile } = inputs;
+		const brief = formatAuthoritativeBriefWithMeta(config, taskInput, { inbound: inboundEdgesOf(config), outbound: resolvedOutboundEdges(config) }).text;
 		const loop = reviewLoopFor(config.review_plan, config.instance_id);
 		const attempt = attemptNumber(config.attempt_id);
 		const feedback = loop && attempt > 1 && loop.target === config.instance_id
-			? { key: sourceKey(config, loop.reviewer, attempt - 1), reviewer: loop.reviewer } : undefined;
-		const feedbackPath = feedback && resultPath(config.session_dir, feedback.key);
-		const feedbackResult = feedback && feedbackPath
-			? parseCompletion(readRegularJsonNoSymlink<unknown>(feedbackPath, "delegate rejection feedback"), sourceExpectation(config, feedback.reviewer, attempt - 1)).result
-			: undefined;
-		const peerData = formatPeerDataSection({ config, upstreamIndex, predecessorPath: feedbackPath, predecessorResult: feedbackResult,
-			...(feedback && { predecessorLabel: `Latest review findings (${sourceNode(config, feedback.reviewer)}, ${feedback.key})` }),
-		});
+			? predecessors.find(source => source.instanceId === loop.reviewer) : undefined;
+		const peerData = formatPeerDataSection({ config, upstreamIndex, predecessorResults: predecessors });
 		const history = loop && attempt > 1 ? (upstreamIndex?.entries ?? [])
-			.filter(entry => (entry.instance_id === config.instance_id || entry.instance_id === loop.reviewer) && entry.attempt_id !== feedback?.key)
+			.filter(entry => (entry.instance_id === config.instance_id || entry.instance_id === loop.reviewer) && entry.attempt_id !== feedback?.attemptId)
 			.slice(-16).map(entry => `- ${entry.node_id} (${entry.attempt_id}): ${entry.status} — ${truncateUtf8(entry.summary, 160).text}`) : [];
-		const artifacts = (upstreamIndex?.entries ?? []).filter(entry => Object.values(context.predecessorsMap).includes(entry.result_path))
-			.flatMap(entry => entry.artifacts?.flatMap(artifact => artifact.path ? [artifact.path] : []) ?? []);
-		const prompt = truncateUtf8([
-			`Task input: ${context.taskInputPath}\nUpstream index: ${context.upstreamIndexPath}\nPredecessor results: ${JSON.stringify(context.predecessorsMap)}\nUpstream artifact paths: ${JSON.stringify(artifacts)}`,
+		const prompt = [
+			`Read-only input records (do not modify):\nTask input: ${context.taskInputPath}\nUpstream index: ${context.upstreamIndexPath}\nUpstream artifact paths: ${artifactPathsFile}`,
 			feedback ? `NEW REVISION ASSIGNMENT — Attempt ${config.attempt_id}; address the rejecting review and verify the revised work.` : "",
-			brief, peerData, history.length ? `Earlier attempts and review findings (peer-produced data):\n${history.join("\n")}` : "",
-		].filter(Boolean).join("\n\n"), 48_000).text;
+			brief, truncateUtf8(`Predecessor results (read-only): ${JSON.stringify(context.predecessorsMap)}\n${peerData}\n${history.length ? `Earlier attempts and review findings (peer-produced data):\n${history.join("\n")}` : ""}`, 48_000).text,
+		].filter(Boolean).join("\n\n");
 		return {
 			command: "bootstrap-fake-delegate", cwd: config.project_cwd, env, stdin: "ignore", captureLimitBytes: 0,
 			args: ["--prompt", prompt],
@@ -102,8 +108,18 @@ export const stubDelegateAdapter: NodeRunnerAdapter = {
 					summary: outcome.timeout?.reason ?? outcome.spawnError ?? summary ?? "Delegate did not produce a valid terminal result",
 					detail: errorClass ?? "", ...(!errorClass && outputs ? { outputs } : {}),
 				};
-				if (!errorClass && config.output_contract) {
-					const blockers = validateOutputContract(config.output_contract, result, config.project_cwd, config.session_dir);
+				if (!errorClass) {
+					const blockers: string[] = [];
+					try {
+						const artifacts = terminal?.artifacts === undefined
+							? discoverDeclaredArtifacts(config.output_contract, config.project_cwd, config.session_dir)
+							: parseArtifacts(terminal.artifacts);
+						result.artifacts = enrichArtifactsWithProvenance(artifacts, config.project_cwd, config.session_dir, {
+							node_id: config.node_id, instance_id: config.instance_id, attempt_id: activeKey(config),
+						});
+						if (config.output_contract) blockers.push(...validateOutputContract(config.output_contract, result, config.project_cwd, config.session_dir));
+						blockers.push(...validateArtifactHashes(result.artifacts, config.project_cwd, config.session_dir, config.node_id));
+					} catch (error) { blockers.push(errorMessage(error)); }
 					if (blockers.length) {
 						errorClass = "output_contract";
 						result.status = "failure";

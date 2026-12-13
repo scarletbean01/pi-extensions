@@ -36,6 +36,7 @@ import {
 	liveCheckoutAdmissionWait,
 	verifyStandaloneTaskInput, workingChainPredecessor, humanWait,
 } from "./node-admission.ts";
+import { materializeDelegateInputs, type DelegateSource } from "./delegate-inputs.ts";
 import { STUB_DELEGATE_FLAG, stubDelegateAdapter } from "./delegate-stub.ts";
 import { openDelegateTranscript } from "./delegate-transcript.ts";
 import type { DelegateEvidence } from "./delegate-evidence.ts";
@@ -530,24 +531,29 @@ export function createNodeRunnerDriver(
 			? [...inbound, config.predecessor]
 			: inbound;
 		const predecessorsMap: Record<string, string> = {};
+		const delegateSources: DelegateSource[] = [];
 		for (const src of predSources) {
 			const srcNode = sourceNode(config, src);
 			const srcLoop = reviewLoopFor(config.review_plan, src);
 			const fin = srcLoop && srcLoop !== loop
 				? readFinalization(config.session_dir, config.task_id, srcLoop, src)
 				: undefined;
-			const sKey = sourceKey(config, src, fin ? attemptNumber(fin.attempt_id) : undefined);
-			predecessorsMap[srcNode] = resultPath(config.session_dir, sKey);
+			const attempt = fin ? attemptNumber(fin.attempt_id) : undefined;
+			const path = resultPath(config.session_dir, sourceKey(config, src, attempt));
+			predecessorsMap[srcNode] = path;
+			if (config.kind === "delegate") delegateSources.push({ instanceId: src, nodeId: srcNode, attempt, path });
 		}
 		const inputKey = attemptKey(config.review_plan, config.instance_id);
-		const invocation = adapter.buildInvocation(config, {
+		const buildInvocation = () => adapter.buildInvocation(config, {
 			key,
 			inputKey,
 			taskInputPath: taskInputPath(config.session_dir, inputKey),
 			upstreamIndexPath: upstreamIndexPath(config.session_dir),
 			predecessorsMap,
 			baseEnv: caps.launch_mode === "headless_process" ? env : process.env,
+			...(config.kind === "delegate" ? { delegateInputs: materializeDelegateInputs(config, key, delegateSources) } : {}),
 		});
+		const initialInvocation = config.kind === "delegate" ? undefined : buildInvocation();
 
 		if (hasLocalCheckout) {
 			const requestedObservationMode: CheckoutObservationMode = config.lanes || writeScopeModeOf(config) === "blocking" ? "exclusive" : "shared";
@@ -672,6 +678,7 @@ export function createNodeRunnerDriver(
 			throw new Error(`${label} process group record already exists for ${key}`);
 		}
 
+		const invocation = initialInvocation ?? buildInvocation();
 		const startedIso = new Date().toISOString();
 		const startMs = Date.now();
 		started = true;

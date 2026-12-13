@@ -5,6 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync }
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
+import { buildTaskInputRecord, taskInputPath, type UpstreamIndex } from "./contracts.ts";
 import { supportsDelegateTranscripts } from "./delegate-transcript.ts";
 import { installFakeDelegateHarness } from "./test-support/delegate-adapter.ts";
 import type { Host, HostPreflightResult } from "./host.ts";
@@ -19,7 +20,7 @@ function tracerTest(name: string, run: (t: test.TestContext) => void | Promise<v
 	test(name, { skip: !supportsDelegateTranscripts() && "stub delegate requires /proc/self/fd" }, run);
 }
 
-tracerTest("direct launch needs no Host and saves a readable feature-triggered manifest", async t => {
+for (const tamper of [false, true]) tracerTest(tamper ? "delegate refuses a rewritten, rehashed task input before exec" : "direct launch needs no Host and saves a readable feature-triggered manifest", async t => {
 	const cwd = mkdtempSync(join(tmpdir(), "delegate-launch-"));
 	t.after(() => rmSync(cwd, { recursive: true, force: true }));
 	const taskId = "delegate-tracer";
@@ -33,12 +34,17 @@ tracerTest("direct launch needs no Host and saves a readable feature-triggered m
 		closeOwnedEntries: noHost,
 	};
 	installFakeDelegateHarness(cwd);
-	const prepared = prepareDirectLaunch(deps, { topology: "graph", project_cwd: cwd, task: "trace", ready_timeout_ms: 5000,
-		agents: [{ kind: "delegate", node_id: "external", sub_task: "trace", delegate: { harness: "claude" } }],
+	const prepared = prepareDirectLaunch(deps, { topology: "graph", project_cwd: cwd, task: "trace", ready_timeout_ms: 5000, constraints: ["run constraint"],
+		agents: [{ kind: "delegate", node_id: "external", sub_task: "trace", constraints: ["node constraint"], delegate: { harness: "claude" } }],
 	});
 	const sessionDir = join(cwd, ".pi", "agent-sessions", taskId);
 	atomicJson(join(cwd, "script.json"), { sessionDir, lines: [success], exitCode: 0 });
-	await executePreparedLaunch(deps, { ...prepared, taskId });
+	await executePreparedLaunch(deps, { ...prepared, taskId, ...(tamper ? { update(manifest) {
+		if (manifest.pane_manifest[0].status !== "ready" || existsSync(join(sessionDir, "release.json"))) return;
+		const path = taskInputPath(sessionDir, manifest.pane_manifest[0].instance_id);
+		const original = readJson<ReturnType<typeof buildTaskInputRecord>>(path);
+		atomicJson(path, buildTaskInputRecord({ ...original, assignment: { ...original.assignment, sub_task: "changed" } }));
+	} } : {}) });
 	const manifest = store.load(taskId);
 	assert.equal(manifest.version, 12);
 	assert.deepEqual(manifest.runner_kinds, ["delegate"]);
@@ -50,8 +56,20 @@ tracerTest("direct launch needs no Host and saves a readable feature-triggered m
 	assert.equal(entry.host_ref, undefined);
 	const path = resultPath(sessionDir, entry.instance_id);
 	const deadline = Date.now() + 5000;
-	while (!existsSync(path) && Date.now() < deadline) await delay(25);
+	const errorPath = join(sessionDir, `${entry.instance_id}.error.json`);
+	while (!existsSync(path) && !existsSync(errorPath) && Date.now() < deadline) await delay(25);
+	if (tamper) {
+		assert.match(readJson<{ error: string }>(errorPath).error, /task input.*digest/i);
+		assert.equal(existsSync(join(cwd, "observed.json")), false);
+		return;
+	}
 	assert.equal(parseCompletion(readJson(path), expectationFor(manifest, entry)).result.status, "success");
+	const prompt = readFileSync(join(cwd, `${entry.attempt_id}.prompt.txt`), "utf8");
+	for (const text of ["Overall run task: trace", "Constraints:", "run constraint", "node constraint", "Your task: trace",
+		taskInputPath(sessionDir, entry.instance_id), join(sessionDir, "upstream-index.json"), join(sessionDir, `${entry.instance_id}.delegate-artifacts.json`)]) {
+		assert.ok(prompt.includes(text), `prompt is missing ${text}`);
+	}
+	assert.deepEqual(readJson(join(sessionDir, `${entry.instance_id}.delegate-artifacts.json`)), {});
 });
 
 // Detached headless runners are not owned by the test process; stop them before deleting their Ready record.
@@ -168,9 +186,66 @@ tracerTest("a command review can reject a delegate, which starts a fresh harness
 	assert.match(prompt, /Earlier attempts and review findings/);
 });
 
+for (const tamper of ["none", "artifact", "index"] as const) tracerTest(`delegate upstream file handoff: ${tamper}`, async t => {
+	const cwd = mkdtempSync(join(tmpdir(), "delegate-inputs-"));
+	const taskId = "delegate-inputs";
+	const sessionDir = join(cwd, ".pi", "agent-sessions", taskId);
+	const env = { ...process.env, PI_BOOTSTRAP_TEST_DELEGATE: "1", PI_COMS_DIR: join(cwd, "coms"), PATH: `${cwd}:${process.env.PATH}` };
+	const store = new SessionStore(join(cwd, "index"));
+	cleanDetachedDelegate(t, cwd, store, taskId);
+	const noHost = () => { throw new Error("headless run must not contact Host"); };
+	const deps = {
+		env, store, home: cwd, execPath: process.execPath, extensionDir: resolve(import.meta.dirname, ".."), now: Date.now,
+		checkHostAvailable: noHost, selectAndPreflightHost: noHost, assertNotFactoryRequestId: () => {}, dispatcher: () => undefined,
+		isFactoryManagedRun: () => false, reconcileRun: () => store.load(taskId), persistPreReleaseCancel: () => {}, closeOwnedEntries: noHost,
+	};
+	const prepared = prepareDirectLaunch(deps, { topology: "graph", project_cwd: cwd, task: "pass a product", ready_timeout_ms: 5000,
+		agents: [
+			{ kind: "delegate", node_id: "producer", sub_task: "produce", delegate: { harness: "claude" }, output_contract: { required_artifact_paths: ["product.json"] } },
+			{ kind: "delegate", node_id: "consumer", sub_task: "consume", delegate: { harness: "claude" }, depends_on: ["producer"] },
+		],
+	});
+	installFakeDelegateHarness(cwd);
+	atomicJson(join(cwd, "product.json"), { value: "original" });
+	atomicJson(join(cwd, "script.json"), { sessionDir, lines: [success], exitCode: 0 });
+	let waitingPid: number | undefined;
+	const manifest = await executePreparedLaunch(deps, { ...prepared, taskId, update(manifest) {
+		const consumer = manifest.pane_manifest[1];
+		if (tamper === "none" || waitingPid || consumer.status !== "ready") return;
+		waitingPid = parseWorkerReady(readJson(readyPath(sessionDir, consumer.instance_id))).pid;
+		process.kill(waitingPid, "SIGSTOP");
+	} });
+	const [producer, consumer] = manifest.pane_manifest;
+	const indexFile = join(sessionDir, "upstream-index.json");
+	if (waitingPid) {
+		try {
+			const deadline = Date.now() + 5000;
+			while (!readJson<UpstreamIndex>(indexFile).entries.length && Date.now() < deadline) await delay(15);
+			const index = readJson<UpstreamIndex>(indexFile);
+			assert.equal(index.entries[0]?.instance_id, producer.instance_id);
+			if (tamper === "artifact") atomicJson(join(cwd, "product.json"), { value: "changed" });
+			else atomicJson(indexFile, { ...index, entries: index.entries.map(entry => ({ ...entry, artifacts: [] })) });
+		} finally { process.kill(waitingPid, "SIGCONT"); }
+	}
+	const result = resultPath(sessionDir, consumer.instance_id);
+	const error = join(sessionDir, `${consumer.instance_id}.error.json`);
+	const prompt = join(cwd, `${consumer.attempt_id}.prompt.txt`);
+	const deadline = Date.now() + 5000;
+	while (!existsSync(result) && !existsSync(error) && Date.now() < deadline) await delay(15);
+	if (tamper !== "none") {
+		assert.match(readJson<{ error: string }>(error).error, tamper === "artifact" ? /changed content hash.*product\.json/i : /upstream index.*mismatch/i);
+		assert.equal(existsSync(prompt), false);
+		return;
+	}
+	assert.equal(parseCompletion(readJson(result), expectationFor(manifest, consumer)).result.status, "success");
+	const paths = join(sessionDir, `${consumer.instance_id}.delegate-artifacts.json`);
+	assert.ok(readFileSync(prompt, "utf8").includes(paths));
+	assert.deepEqual(readJson(paths), { producer: [join(cwd, "product.json")] });
+});
+
 const success = JSON.stringify({ type: "result", subtype: "success", summary: "finished", session_id: "stub-1", cli_version: "0.1", usage: { input_tokens: 4, output_tokens: 2 } });
 
-interface HarnessOptions { waitForStdin?: boolean; hang?: boolean; symlinkAttempts?: boolean; replaceTranscript?: boolean; taskTimeoutMs?: number; inactivityS?: number }
+interface HarnessOptions { requireProduct?: boolean; waitForStdin?: boolean; hang?: boolean; symlinkAttempts?: boolean; replaceTranscript?: boolean; taskTimeoutMs?: number; inactivityS?: number }
 
 function runFixture(t: test.TestContext, lines: string[], exitCode: number, options: HarnessOptions = {}) {
 	const cwd = mkdtempSync(join(tmpdir(), "delegate-tracer-"));
@@ -183,6 +258,7 @@ function runFixture(t: test.TestContext, lines: string[], exitCode: number, opti
 		symlinkSync(external, join(sessionDir, "attempts"));
 	}
 	installFakeDelegateHarness(cwd);
+	if (options.requireProduct) atomicJson(join(cwd, "product.json"), { count: 2 });
 	atomicJson(join(cwd, "script.json"), { sessionDir, lines, exitCode, ...options });
 	const identity = { run_id: "tracer", node_id: "external", persona_name: "external", instance_id: "external", attempt_id: "external" };
 	const configPath = join(sessionDir, "config.json");
@@ -191,6 +267,7 @@ function runFixture(t: test.TestContext, lines: string[], exitCode: number, opti
 		delegate: { harness: "claude", inactivity_s: options.inactivityS ?? 1, model: "configured-test" },
 		token: "tracer-token", topology: "chain", session_dir: sessionDir, project_cwd: cwd, coms_dir: join(cwd, "coms"),
 		coms_project: "test", ready_timeout_ms: 3000, task_timeout_ms: options.taskTimeoutMs ?? 3000, sub_task: "trace",
+		...(options.requireProduct ? { output_contract: { required_artifact_paths: ["product.json"], properties: { count: { type: "number" } }, required_fields: ["count"] } } : {}),
 	});
 	atomicJson(join(sessionDir, "release.json"), { task_id: identity.run_id, token: "tracer-token" });
 	const child = spawnSync(process.execPath, [join(import.meta.dirname, "node-runner.ts"), "--bootstrap-worker-config", configPath], {
@@ -218,6 +295,16 @@ tracerTest("delegate runs headlessly with closed stdin, a pre-published executio
 	assert.equal(env.HERDR_PANE_ID, undefined);
 	assert.equal(env.BOOTSTRAP_STUB_AUTH, "keep-me");
 	assert.equal(env.GIT_TERMINAL_PROMPT, "0");
+});
+
+tracerTest("delegate validates output contracts and stamps file artifacts for downstream verification", t => {
+	const event = (count: unknown) => JSON.stringify({ type: "result", subtype: "success", summary: "finished", outputs: { count } });
+	const passing = run(t, [event(2)], 0, { requireProduct: true });
+	assert.equal(passing.completion.result.status, "success");
+	assert.equal(passing.completion.result.artifacts?.[0]?.sha256, createHash("sha256").update(readFileSync(join(passing.cwd, "product.json"))).digest("hex"));
+	const failing = run(t, [event("two")], 0, { requireProduct: true });
+	assert.equal(failing.completion.result.status, "failure");
+	assert.match(failing.completion.result.detail, /count.*number/);
 });
 
 tracerTest("oversized multi-turn stream is preserved byte for byte and v12 evidence records its digest", t => {
