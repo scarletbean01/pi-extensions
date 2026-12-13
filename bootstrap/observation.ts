@@ -60,9 +60,9 @@ import {
 	expectationFor, expectedResultVersion, factoryRunPath, inboundEdgesOf, lockHeld, nodeLabel,
 	outboundEdgesOf, parseCommandProcessGroupRecord, parseCompletion, parseCoordAnchor,
 	parseDisposition, parseWorkerReady, pathEntryExists, processAlive, processGroupAlive,
-	readJson, readRegularJsonNoSymlink, readyPath, resultPath, SessionStore,
+	readCompletionUsage, readJson, readRegularJsonNoSymlink, readyPath, resultPath, SessionStore,
 	type AgentLaunch, type BootstrapManifest, type BootstrapResult, type CommandEvidence,
-	type Disposition, type FactoryManagedInfo, type NodeKind, type NotExecutedEntry,
+	type CompletionUsageState, type Disposition, type FactoryManagedInfo, type NodeKind, type NotExecutedEntry,
 	type ReportEntry, type ReportEscalationSummary, type ReportReviewHistory, type WorkerCompletion,
 } from "./session-store.ts";
 import {
@@ -162,6 +162,7 @@ export interface AgentState {
 	ownership_status?: OwnershipStatus;
 	ownership_waiting_on?: OwnershipWaitDetail[];
 	write_scope?: WriteScopeAssessment;
+	usage?: CompletionUsageState;
 	error?: string;
 }
 
@@ -782,10 +783,12 @@ export function reviewAttempt(
 	const resultFile = resultPath(manifest.session_dir, key);
 	if (existsSync(resultFile)) {
 		let result: BootstrapResult;
+		let completion: WorkerCompletion;
 		let route: "approve" | "reject" | undefined;
 		let findings: ReturnType<typeof validateStructuredReviewResult>;
 		try {
-			({ result } = parseCompletion(readJson<unknown>(resultFile), expected));
+			completion = parseCompletion(readJson<unknown>(resultFile), expected);
+			({ result } = completion);
 			route = entry.instance_id === loop.reviewer ? reviewVerdict(loop, result) : undefined;
 			findings = entry.instance_id === loop.reviewer && loop.structured_review
 				? validateStructuredReviewResult(loop, result, route)
@@ -802,6 +805,7 @@ export function reviewAttempt(
 			...(verdict ? { verdict } : {}),
 			...(risk_lane ? { risk_lane } : {}),
 			...(writeScope.assessment ? { write_scope: writeScope.assessment } : {}),
+			usage: readCompletionUsage(completion, entry.kind),
 			...(findings !== undefined ? { findings } : {}),
 		};
 	}
@@ -1585,6 +1589,7 @@ export function observeRunStatus(
 			state.execution = executionFromResult(completion.result.status).state; state.execution_reason = completion.result.summary;
 			state.result_status = completion.result.status; state.summary = completion.result.summary; state.delivery = completion.delivery;
 			if (completion.result.command_evidence) state.command_evidence = completion.result.command_evidence;
+			state.usage = readCompletionUsage(completion, entry.kind);
 			if (state.state !== "closed") state.state = "done";
 			let routes: Array<{ instance: string; attempt: number }> = outboundTargets.map(instance => ({ instance, attempt: 1 }));
 			let reviewClaimed = false;
@@ -2571,6 +2576,7 @@ export function assembleReportEntries(
 			...(observedAgent?.command_evidence ? { command_evidence: observedAgent.command_evidence } : {}),
 			...(observedAgent?.risk_lane ? { risk_lane: observedAgent.risk_lane } : {}),
 			...(observedAgent?.write_scope ? { write_scope: observedAgent.write_scope } : {}),
+			...(observedAgent?.usage ? { usage: observedAgent.usage } : {}),
 		};
 	});
 	if (!options.allowUnreported && seen.size + notExecuted.size !== entries.length) throw new Error(`Report must include exactly one result for each planned agent${notExecuted.size ? ` that executed (${[...notExecuted.keys()].map(entry => entry.node_id).join(", ")} did not execute and are reported from their records)` : ""}`);

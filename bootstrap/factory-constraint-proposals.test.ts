@@ -258,10 +258,10 @@ test("Slice 2: schema v12 migration, eligibility (revision/intervention vs first
 		}),
 		/first-pass|revision|intervention/i,
 	);
-	// Schema v13 table created cleanly
+	// Schema v14 table created cleanly
 	const checkDb = new DatabaseSync(fx1.dbPath, { readOnly: true });
 	try {
-		assert.equal(checkDb.prepare("PRAGMA user_version").get()?.user_version, 13);
+		assert.equal(checkDb.prepare("PRAGMA user_version").get()?.user_version, 14);
 	} finally {
 		checkDb.close();
 	}
@@ -911,20 +911,20 @@ test("Slice 4: negative guards — schema v11/v12/v13, damaged rows/evidence, mi
 	corruptV12.close();
 	assert.throws(() => fx.open()({ action: "proposals", factory_id: fac.factory_id }), /table.*missing|proposal/i);
 
-	// Reset to v11 and let resume migrate cleanly to v13
+	// Reset to v11 and let resume migrate cleanly to v14
 	const reset11 = new DatabaseSync(fx.dbPath);
 	reset11.exec("PRAGMA user_version = 11;");
 	reset11.close();
 	const auth2 = createManagerAuthority({ pi_session_id: "s-mig-2" });
 	ops({ action: "resume", factory_id: fac.factory_id, authority: auth2 });
 	const check12 = new DatabaseSync(fx.dbPath);
-	assert.equal((check12.prepare("PRAGMA user_version").get() as { user_version: number }).user_version, 13);
+	assert.equal((check12.prepare("PRAGMA user_version").get() as { user_version: number }).user_version, 14);
 	check12.close();
 
-	// Version 14 rejected fail-closed
-	const v14 = new DatabaseSync(fx.dbPath);
-	v14.exec("PRAGMA user_version = 14;");
-	v14.close();
+	// Version 15 rejected fail-closed
+	const v15 = new DatabaseSync(fx.dbPath);
+	v15.exec("PRAGMA user_version = 15;");
+	v15.close();
 	assert.throws(() => fx.open()({ action: "inspect", factory_id: fac.factory_id }), /newer version|unsupported/i);
 
 	// Damaged proposal row fails closed on proposals, inspect, and confirm
@@ -2596,7 +2596,7 @@ test("ticket 06: a durably consumed steering note admits and confirms an interve
 		const row = db.prepare("SELECT eligibility_json FROM factory_constraint_proposals WHERE proposal_id = ?").get(proposal.proposal.proposal_id) as { eligibility_json: string };
 		assert.equal(JSON.parse(row.eligibility_json).kind, "intervention");
 		assert.equal(JSON.parse(row.eligibility_json).evidence_ref, `steering:${run.steeringNoteId}`);
-		assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 13, "steering evidence must not migrate the proposal schema");
+		assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 14, "steering evidence must not migrate the proposal schema");
 	} finally {
 		db.close();
 	}

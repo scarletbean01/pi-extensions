@@ -52,6 +52,7 @@ import {
 	evaluateOwnershipDependencies, ownershipPath, ownershipRecord, parseOwnershipRecord, publishFailFast, readFailFast,
 	type OwnershipState,
 } from "./ownership.ts";
+import { createAttemptUsageAccumulator } from "./usage.ts";
 
 function looksLikeResult(input: unknown): boolean {
 	const value = input as { status?: unknown; summary?: unknown; detail?: unknown } | undefined;
@@ -191,6 +192,8 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 	let activityAt: number | undefined;
 	/** Start of the attempt's execution clock, shifted forward by completed human waits. */
 	let startedAt: number | undefined;
+	let currentModel: string | undefined;
+	const attemptUsage = createAttemptUsageAccumulator();
 	const pendingChecks = new Map<string, StartedVerificationCheck>();
 	let writeScopeBeforeKey: string | undefined;
 	let checkoutObservationLease: CheckoutObservationLease | undefined;
@@ -310,6 +313,10 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 			seenIds.push(...extractSteeringNoteIds(msg));
 		}
 		if (seenIds.length > 0) markSteeringNotesSeen(seenIds);
+	});
+	pi.on("message_end", async (event) => {
+		if (!config || !released || !admitted || completed || holdForAttention || detached) return;
+		attemptUsage.recordEvent(event);
 	});
 	const clearSteeringTimer = () => {
 		if (steeringTimer) { clearInterval(steeringTimer); steeringTimer = undefined; }
@@ -1383,7 +1390,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 				registeredDirectionConflict = false;
 			}
 			if (originalTools) { try { pi.setActiveTools(originalTools); } catch { /* best effort */ } }
-			config = undefined; staticTopology = undefined; ownComsIdentity = undefined; authoritativeBrief = undefined; originalTools = undefined; allowedSkillNames = undefined; activityAt = undefined; startedAt = undefined; cancelAborted = false;
+			config = undefined; staticTopology = undefined; ownComsIdentity = undefined; authoritativeBrief = undefined; originalTools = undefined; allowedSkillNames = undefined; activityAt = undefined; startedAt = undefined; currentModel = undefined; attemptUsage.reset(); cancelAborted = false;
 			waitingForHumanSince = undefined; directionReady = undefined; pendingDirectionId = undefined; directionResult = undefined; inBeforeAgentStart = false;
 			released = initialized = completing = completionRequested = completed = holdForAttention = delivered = started = admitted = ownershipAdmitted = startupSeen = failureRecorded = preReleaseAbortInFlight = checkoutAdmitted = false;
 			return;
@@ -1441,6 +1448,8 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 			ownComsIdentity = { session_id: registry.session_id, endpoint: registry.endpoint };
 			if (!ctx.model) throw new Error("No model was resolved for the child");
 			if (startupConfig.expected_model && !modelMatches(startupConfig.expected_model, `${ctx.model.provider}/${ctx.model.id}`)) throw new Error("Child model does not match the launch plan");
+			currentModel = `${ctx.model.provider}/${ctx.model.id}`;
+			attemptUsage.reset();
 			originalTools = [...active];
 			const includeDirectionConflict = Boolean(startupConfig.intervention && startupConfig.factory_managed);
 			if (includeDirectionConflict !== registeredDirectionConflict) {
@@ -2253,6 +2262,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 					}
 					completed = delivered = completionRequested = cancelAborted = false;
 					startedAt = undefined;
+					attemptUsage.reset();
 					startFailFastTimer(ctx);
 					pendingChecks.clear();
 					if (parkedTools) pi.setActiveTools(parkedTools);
@@ -2711,6 +2721,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 				const path = resultPath(config.session_dir, activeKey(config));
 				// Retrying a failed delivery must not replace the original result or create a second completion.
 				const existing = existsSync(path) ? parseCompletion(readJson<unknown>(path), ownExpectation(config)) : undefined;
+				const recordedUsage = existing ? existing.usage : attemptUsage.snapshot(currentModel);
 				if (existing && deliverySettled(config, existing)) {
 					completed = true; delivered = true;
 					if (ownLoop(config)) park();
@@ -2960,7 +2971,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 								detail: `${msg}\n\nOriginal result could not be gated cleanly.`,
 							};
 							try {
-								saveCompletion(path, completionRecord(config, failureResult, "not_required", new Date().toISOString()));
+								saveCompletion(path, completionRecord(config, failureResult, "not_required", new Date().toISOString(), recordedUsage));
 							} catch { /* project storage unavailable */ }
 							recordFailure(msg);
 							completed = true;
@@ -2981,7 +2992,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 						}
 					}
 				}
-				const completion = completionRecord(config, result, "pending", existing?.completed_at ?? new Date().toISOString());
+				const completion = completionRecord(config, result, "pending", existing?.completed_at ?? new Date().toISOString(), recordedUsage);
 				if (writeScopeFailureReason || writeScopeHandoffSuppressed) completion.handoff_suppression = "write_scope";
 				if (existing?.edge_deliveries) completion.edge_deliveries = { ...existing.edge_deliveries };
 				saveCompletion(path, completion);

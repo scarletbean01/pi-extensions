@@ -76,6 +76,7 @@ import { ResultBatches, WorkerPool } from "./subagent-widget/scheduling.ts";
 import { applyExtensionDefaults } from "./themeMap.ts";
 import { piAgentDir, scanAgents } from "./bootstrap/bootstrap-utils.ts";
 import { readBootstrapConfig, readModelAliases, resolveModel } from "./bootstrap/model-utils.ts";
+import { extractMessageUsage } from "./bootstrap/usage.ts";
 
 const FALLBACK_MODEL = "openrouter/google/gemini-3.5-flash";
 const READ_ONLY_TOOLS = "read,grep,find,ls";
@@ -1141,12 +1142,15 @@ export default function (pi: ExtensionAPI, options: SubagentWidgetOptions = {}) 
 						? message.errorMessage.trim()
 						: undefined;
 				}
+				const parsedUsage = extractMessageUsage(event);
+				if (parsedUsage) {
+					state.usage.input += parsedUsage.input;
+					state.usage.cacheRead += parsedUsage.cacheRead;
+					state.usage.cacheWrite += parsedUsage.cacheWrite;
+					state.usage.output += parsedUsage.output;
+				}
 				if ((message.role === "assistant" || message.role === "toolResult") && message.usage && typeof message.usage === "object") {
 					const u = message.usage;
-					if (typeof u.input === "number" && Number.isFinite(u.input)) state.usage.input += u.input;
-					if (typeof u.cacheRead === "number" && Number.isFinite(u.cacheRead)) state.usage.cacheRead += u.cacheRead;
-					if (typeof u.cacheWrite === "number" && Number.isFinite(u.cacheWrite)) state.usage.cacheWrite += u.cacheWrite;
-					if (typeof u.output === "number" && Number.isFinite(u.output)) state.usage.output += u.output;
 					const costTotal = typeof u.cost === "number" ? u.cost : u.cost?.total;
 					if (typeof costTotal === "number" && Number.isFinite(costTotal)) state.usage.cost += costTotal;
 				}

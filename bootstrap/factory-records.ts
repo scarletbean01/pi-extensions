@@ -7,6 +7,9 @@ export const VALID_HOLD_STATES = new Set<string>(["reserved", "released", "faile
 export const CHECKOUT_KEY_PATTERN = /^dev:\d+:ino:\d+$/;
 export const VERSION_PATTERN = /^v([1-9]\d*)$/;
 export const MISSING_DELETION_TABLE_ERROR = "Factory deletion table is missing; restore the original evidence";
+export const MISSING_OUTCOME_TABLE_ERROR = "Factory input outcome table is missing; restore the original evidence";
+export const INPUT_OUTCOME_KINDS = ["merged", "reverted", "abandoned", "escaped-defect"] as const;
+export type InputOutcomeKind = (typeof INPUT_OUTCOME_KINDS)[number];
 
 export function parseVersionToken(value: unknown, label = "version"): { version: string; version_num: number } {
 	if (typeof value !== "string") {

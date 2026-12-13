@@ -16,6 +16,8 @@ import type { NonConvergenceSuspicion } from "./non-convergence.ts";
 import type { HandoffTransport } from "./handoff.ts";
 import { HOST_BACKENDS, type HostBackendName, type HostNodeRef } from "./host-backend.ts";
 import { WRITE_SCOPE_MODES, type WriteScopeAssessment, type WriteScopeMode } from "./write-scope.ts";
+import { COMPLETION_USAGE_VERSION, parseCompletionUsage, readCompletionUsage, type CompletionUsage, type CompletionUsageState } from "./usage.ts";
+export { parseCompletionUsage, readCompletionUsage, type CompletionUsage, type CompletionUsageState };
 
 /**
  * Identities (see the bootstrap README): the run is the public `task_id`; a node is one planned assignment;
@@ -32,6 +34,12 @@ export const GRAPH_REVIEW_VERSION = 6;
 export const COMMAND_VERSION = 7;
 export const LANE_VERSION = 8;
 export const CONSTRAINTS_VERSION = 9;
+/**
+ * Token-ledger result record version (v10): adds optional `usage` on `WorkerCompletion`.
+ * Batching rule: P2 takes exactly one `WorkerCompletion` bump (v10) and one SQLite bump (v14 in `factory/storage.ts`),
+ * introduced together in ticket 01. No other P2 ticket may add a `WorkerCompletion` or SQLite version bump.
+ */
+export const TOKEN_LEDGER_VERSION = COMPLETION_USAGE_VERSION;
 const READABLE_VERSIONS = [1, 2];
 
 export type NodeKind = "agent" | "command";
@@ -103,6 +111,7 @@ export type ReportEntry = ((BootstrapResult & { execution_state?: ExecutionState
 	review_history?: ReportReviewHistory;
 	risk_lane?: RiskLaneAssessment;
 	write_scope?: WriteScopeAssessment;
+	usage?: CompletionUsageState;
 	undelivered_edges?: Array<{ destination: string; reason: string }>;
 };
 
@@ -141,6 +150,7 @@ export interface ReportReviewHistory {
 		persona_name?: string;
 		risk_lane?: RiskLaneAssessment;
 		write_scope?: WriteScopeAssessment;
+		usage?: CompletionUsageState;
 	}>;
 	/** Present on the decision node once the loop settles. */
 	ended?: string;
@@ -419,10 +429,12 @@ export interface EdgeDeliveryState {
 
 export interface WorkerCompletion {
 	/** Absent on version 1 records, which carry only the persona-keyed result. */
-	version?: 2 | 5 | 6 | 7 | 8 | 9;
+	version?: 2 | 5 | 6 | 7 | 8 | 9 | typeof TOKEN_LEDGER_VERSION;
 	review_plan?: ReviewPlan;
 	identity?: CompletionIdentity;
 	result: BootstrapResult;
+	/** Per-attempt token and model usage recorded by agent nodes at v10; omitted on command nodes and pre-v10 completions. */
+	usage?: CompletionUsage;
 	delivery: "pending" | "sent" | "not_required" | "failed";
 	/** A blocking scope outcome is a terminal failure, not a deliverable handoff. */
 	handoff_suppression?: "write_scope";
@@ -962,7 +974,7 @@ function checkGraphVersion(version: number, hasJoin: boolean, record: string): v
 }
 
 function checkReviewVersion(raw: Record<string, unknown>, version: number, hasTopology = false): void {
-	if (version === CONSTRAINTS_VERSION) {
+	if (version === TOKEN_LEDGER_VERSION || version === CONSTRAINTS_VERSION) {
 		if (raw.review_plan !== undefined) parseReviewPlan(raw.review_plan);
 		return;
 	}
@@ -1360,7 +1372,7 @@ export interface CompletionExpectation {
 	version?: number;
 }
 
-/** Expected result record version (9 for learned-constraints runs, 8 for risk-lane decision runs, 7 for command-node runs, 6 for graph decisions, 5 for chain reviews). */
+/** Expected result record version (10 when carrying token usage, 9 for learned-constraints runs, 8 for risk-lane decision runs, 7 for command-node runs, 6 for graph decisions, 5 for chain reviews). */
 export function expectedResultVersion(record: { version?: number; learned_constraints?: LearnedConstraintsSnapshot; lanes?: LaneConfig; kind?: NodeKind; topology?: Topology; review_plan?: Pick<ReviewPlan, "loops">; pane_manifest?: ReadonlyArray<{ kind?: NodeKind }>; roster?: ReadonlyArray<{ kind?: NodeKind }> }): number | undefined {
 	if (record.version === CONSTRAINTS_VERSION || record.learned_constraints !== undefined) {
 		return CONSTRAINTS_VERSION;
@@ -1419,7 +1431,9 @@ export function parseCompletion(raw: unknown, expected: CompletionExpectation): 
 		throw new Error("Review plan requires review record version");
 	}
 	const expectedCmdVersion = expected.version ?? (expected.kind === "command" ? COMMAND_VERSION : undefined);
-	const readable = expectedCmdVersion !== undefined ? [expectedCmdVersion]
+	const readable = expectedCmdVersion !== undefined
+		? (expected.kind === "command" ? [expectedCmdVersion] : [expectedCmdVersion, TOKEN_LEDGER_VERSION])
+		: raw.version === TOKEN_LEDGER_VERSION ? [TOKEN_LEDGER_VERSION]
 		: raw.version === CONSTRAINTS_VERSION ? [CONSTRAINTS_VERSION]
 		: raw.version === LANE_VERSION ? [LANE_VERSION]
 		: raw.version === COMMAND_VERSION ? [COMMAND_VERSION]
@@ -1428,6 +1442,9 @@ export function parseCompletion(raw: unknown, expected: CompletionExpectation): 
 		: READABLE_VERSIONS;
 	const version = checkVersion(raw.version, "result record", true, "", readable);
 	checkReviewVersion(raw, version, false);
+	if (version === TOKEN_LEDGER_VERSION && (expected.version === REVIEW_VERSION || expected.version === GRAPH_REVIEW_VERSION || expected.version === LANE_VERSION)) {
+		parseReviewPlan(raw.review_plan);
+	}
 	const result = raw.result as unknown as BootstrapResult;
 	if (typeof result.summary !== "string" || !["success", "partial", "failure"].includes(result.status)) throw new Error("malformed result record");
 	if (version === 1) {
@@ -1452,6 +1469,16 @@ export function parseCompletion(raw: unknown, expected: CompletionExpectation): 
 			throw new Error("command_evidence contradicts claimed success status");
 		}
 	}
+	if (version === TOKEN_LEDGER_VERSION) {
+		if (expected.kind === "command" || result.command_evidence !== undefined) {
+			throw new Error("Command node result cannot use token-ledger completion version 10");
+		}
+		if (raw.usage !== undefined) {
+			parseCompletionUsage(raw.usage);
+		}
+	} else if (raw.usage !== undefined) {
+		throw new Error(`Completion usage requires result record version ${TOKEN_LEDGER_VERSION} (got version ${version})`);
+	}
 	if (raw.handoff_suppression !== undefined && (raw.handoff_suppression !== "write_scope" || result.status !== "failure")) {
 		throw new Error("malformed result record (handoff_suppression)");
 	}
@@ -1469,9 +1496,24 @@ export function parseCompletion(raw: unknown, expected: CompletionExpectation): 
 	return raw as unknown as WorkerCompletion;
 }
 
-/** The version 2 record for a finished node, stamped with the identity of the config that produced it. */
-export function completionRecord(config: WorkerConfig, result: BootstrapResult, delivery: WorkerCompletion["delivery"], completedAt: string): WorkerCompletion {
+/** The result record for a finished node, stamped with the identity of the config that produced it (and v10 token usage when recorded). */
+export function completionRecord(config: WorkerConfig, result: BootstrapResult, delivery: WorkerCompletion["delivery"], completedAt: string, usage?: CompletionUsage): WorkerCompletion {
 	if (config.version === 1) return { result: { ...result, agent_name: config.persona_name }, delivery, completed_at: completedAt };
+	if (usage !== undefined) {
+		if (config.kind === "command" || result.command_evidence !== undefined) {
+			throw new Error("Command nodes cannot record completion usage");
+		}
+		const validatedUsage = parseCompletionUsage(usage);
+		return {
+			version: TOKEN_LEDGER_VERSION,
+			...(config.review_plan ? { review_plan: config.review_plan } : {}),
+			identity: { run_id: config.task_id, node_id: config.node_id, persona_name: config.persona_name, attempt_id: config.attempt_id!, instance_id: config.instance_id },
+			result: { ...result, agent_name: config.persona_name, node_id: config.node_id },
+			usage: validatedUsage,
+			delivery,
+			completed_at: completedAt,
+		};
+	}
 	return {
 		version: (config.version === CONSTRAINTS_VERSION || config.learned_constraints !== undefined)
 			? CONSTRAINTS_VERSION
