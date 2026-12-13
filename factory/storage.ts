@@ -14,6 +14,8 @@ import {
 	buildFactoryPointerRow,
 	buildFactoryVersionRow,
 	buildStateRow,
+	FACTORY_STORAGE_VERSION,
+	INPUT_OUTCOME_KINDS,
 	managerRecordDigest,
 	MISSING_DELETION_TABLE_ERROR,
 	MISSING_OUTCOME_TABLE_ERROR,
@@ -659,6 +661,8 @@ export const FACTORY_DELETION_TABLE_SQL = `
 	) STRICT;
 `;
 
+const OUTCOME_KIND_CHECK_SQL = INPUT_OUTCOME_KINDS.map(kind => `'${kind}'`).join(", ");
+
 /**
  * Append-only post-settlement human outcome table (SQLite schema v14).
  * Nothing reads or writes this table in P2 ticket 01; ticket 04 owns `/factory outcome`.
@@ -668,7 +672,7 @@ export const FACTORY_INPUT_OUTCOMES_TABLE_SQL = `
 		outcome_id TEXT PRIMARY KEY NOT NULL,
 		factory_id TEXT NOT NULL REFERENCES factories(factory_id),
 		input_id TEXT NOT NULL REFERENCES factory_inputs(input_id),
-		outcome TEXT NOT NULL CHECK (outcome IN ('merged', 'reverted', 'abandoned', 'escaped-defect')),
+		outcome TEXT NOT NULL CHECK (outcome IN (${OUTCOME_KIND_CHECK_SQL})),
 		note TEXT,
 		recorded_at TEXT NOT NULL,
 		recorded_by TEXT NOT NULL,
@@ -864,14 +868,14 @@ export function hasTable(db: DatabaseSync, name: string): boolean {
  * and one SQLite bump (v14 here), introduced together in ticket 01. No other P2 ticket may add
  * a `WorkerCompletion` or SQLite version bump.
  */
-export const FACTORY_STORAGE_VERSION = 14 as const;
+export { FACTORY_STORAGE_VERSION };
 export type SchemaVer = 0 | 1 | 2 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | typeof FACTORY_STORAGE_VERSION;
 export function schemaVersion(db: DatabaseSync): SchemaVer {
 	const version = db.prepare("PRAGMA user_version").get()?.user_version;
 	if (version === 3) {
 		throw new Error("Unsupported path-only factory launch schema version 3 without physical checkout identity; refusing unsafe rekeying or clearance");
 	}
-	if (version !== 0 && version !== 1 && version !== 2 && version !== 4 && version !== 5 && version !== 6 && version !== 7 && version !== 8 && version !== 9 && version !== 10 && version !== 11 && version !== 12 && version !== 13 && version !== 14) throw new Error(`Unsupported factory storage version ${version}`);
+	if (version !== 0 && version !== 1 && version !== 2 && version !== 4 && version !== 5 && version !== 6 && version !== 7 && version !== 8 && version !== 9 && version !== 10 && version !== 11 && version !== 12 && version !== 13 && version !== FACTORY_STORAGE_VERSION) throw new Error(`Unsupported factory storage version ${version}`);
 	if (version === 0 && db.prepare("SELECT 1 FROM sqlite_schema LIMIT 1").get()) {
 		throw new Error("Factory storage corruption detected: version-zero database has a nonempty schema");
 	}
@@ -894,7 +898,7 @@ export function schemaVersion(db: DatabaseSync): SchemaVer {
 	if (version >= 13 && !hasTable(db, "factory_deletions")) {
 		throw new Error(MISSING_DELETION_TABLE_ERROR);
 	}
-	if (version >= 14 && !hasTable(db, "factory_input_outcomes")) {
+	if (version >= FACTORY_STORAGE_VERSION && !hasTable(db, "factory_input_outcomes")) {
 		throw new Error(MISSING_OUTCOME_TABLE_ERROR);
 	}
 	return version;
@@ -1096,7 +1100,7 @@ export function ensureCurrentSchema(db: DatabaseSync): void {
 	if (schemaVersion(db) === 10) db.exec(`${REVISION_ESCALATION_TABLE_SQL}\nPRAGMA user_version = 11;`);
 	if (schemaVersion(db) === 11) db.exec(`${CONSTRAINT_PROPOSALS_TABLE_SQL}\nPRAGMA user_version = 12;`);
 	if (schemaVersion(db) === 12) db.exec(`${FACTORY_DELETION_TABLE_SQL}\nPRAGMA user_version = 13;`);
-	if (schemaVersion(db) === 13) db.exec(`${FACTORY_INPUT_OUTCOMES_TABLE_SQL}\nPRAGMA user_version = 14;`);
+	if (schemaVersion(db) === 13) db.exec(`${FACTORY_INPUT_OUTCOMES_TABLE_SQL}\nPRAGMA user_version = ${FACTORY_STORAGE_VERSION};`);
 }
 
 export function ensureV4Schema(db: DatabaseSync): SchemaVer {
@@ -1405,15 +1409,15 @@ export function resolveBoundVersion(
 }
 
 /** Run controls and release gates also accept legacy runs, without migrating their storage. */
-export function assertLaunchStorageSchema(db: DatabaseSync, gate: string): 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 {
+export function assertLaunchStorageSchema(db: DatabaseSync, gate: string): 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | typeof FACTORY_STORAGE_VERSION {
 	const version = schemaVersion(db);
-	if (version !== 4 && version !== 5 && version !== 6 && version !== 7 && version !== 8 && version !== 9 && version !== 10 && version !== 11 && version !== 12 && version !== 13 && version !== 14) throw new Error(`Factory storage version mismatch at ${gate}`);
+	if (version !== 4 && version !== 5 && version !== 6 && version !== 7 && version !== 8 && version !== 9 && version !== 10 && version !== 11 && version !== 12 && version !== 13 && version !== FACTORY_STORAGE_VERSION) throw new Error(`Factory storage version mismatch at ${gate}`);
 	return version;
 }
 
 export function verifyBoundVersionAtGate(
 	db: DatabaseSync,
-	schemaVer: 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14,
+	schemaVer: 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | typeof FACTORY_STORAGE_VERSION,
 	factoryRow: StoredFactory,
 	boundVersion: string,
 	checkout: string,

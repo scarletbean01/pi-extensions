@@ -1496,7 +1496,11 @@ export function parseCompletion(raw: unknown, expected: CompletionExpectation): 
 	return raw as unknown as WorkerCompletion;
 }
 
-/** The result record for a finished node, stamped with the identity of the config that produced it (and v10 token usage when recorded). */
+/**
+ * The result record for a finished node, stamped with the identity of the config that produced it (and v10 token usage when recorded).
+ * Note: an agent completion written without `usage` stays on its pre-v10 version and therefore reads back as
+ * `unavailable/pre_ledger_version` (still unavailable, never zero); `usage_not_recorded` only applies to a v10 record without `usage`.
+ */
 export function completionRecord(config: WorkerConfig, result: BootstrapResult, delivery: WorkerCompletion["delivery"], completedAt: string, usage?: CompletionUsage): WorkerCompletion {
 	if (config.version === 1) return { result: { ...result, agent_name: config.persona_name }, delivery, completed_at: completedAt };
 	if (usage !== undefined) {

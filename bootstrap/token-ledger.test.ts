@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { createAttemptUsageAccumulator, extractMessageUsage, parseCompletionUsage, readCompletionUsage } from "./usage.ts";
 import {
 	atomicJson, COMMAND_VERSION, completionRecord, CONSTRAINTS_VERSION, CURRENT_VERSION, expectationFor,
-	LANE_VERSION, parseCompletion, readJson, resultPath, REVIEW_VERSION, TOKEN_LEDGER_VERSION,
+	GRAPH_REVIEW_VERSION, LANE_VERSION, parseCompletion, readJson, resultPath, REVIEW_VERSION, TOKEN_LEDGER_VERSION,
 	type BootstrapManifest, type WorkerCompletion, type WorkerConfig,
 } from "./session-store.ts";
 import { serviceFixture } from "./test-support/chain-fixture.ts";
@@ -121,6 +121,37 @@ test("shared usage parser extracts assistant and toolResult token events without
 
 	acc.reset();
 	assert.equal(acc.snapshot("fallback/model"), undefined);
+
+	// N9: negative token counts are ignored (not subtracted from totals)
+	assert.equal(
+		extractMessageUsage({
+			type: "message_end",
+			message: { role: "assistant", provider: "provider", model: "model", usage: { input: -5, cacheRead: -1, cacheWrite: -2, output: -3 } },
+		}),
+		undefined,
+	);
+	assert.deepEqual(
+		extractMessageUsage({
+			type: "message_end",
+			message: { role: "assistant", provider: "provider", model: "model", usage: { input: 20, cacheRead: -4, output: 10 } },
+		}),
+		{ input: 20, cacheRead: 0, cacheWrite: 0, output: 10, model: "provider/model" },
+	);
+	acc.recordEvent({
+		type: "message_end",
+		message: { role: "assistant", provider: "provider", model: "model", usage: { input: 50, output: 10 } },
+	});
+	acc.recordEvent({
+		type: "message_end",
+		message: { role: "assistant", provider: "provider", model: "model", usage: { input: -100, output: -20 } },
+	});
+	assert.deepEqual(acc.snapshot("fallback/model"), {
+		input: 50,
+		cache_read: 0,
+		cache_write: 0,
+		output: 10,
+		model: "provider/model",
+	});
 });
 
 test("WorkerCompletion v10 carries optional usage, keeps v9/older valid, and rejects currency or command usage", () => {
@@ -177,6 +208,36 @@ test("WorkerCompletion v10 carries optional usage, keeps v9/older valid, and rej
 	assert.throws(() => parseCompletionUsage({ ...sampleUsage, model: "" }), /non-empty string/);
 	assert.throws(() => parseCompletion({ ...v10, usage: { ...sampleUsage, cost: 0.01 } }, expected), /cost/);
 	assert.throws(() => parseCompletion({ ...v10, version: 11 }, expected), /Unsupported result record version 11/);
+
+	// N4: defense-in-depth — v10 command evidence is rejected even when expected.kind is undefined
+	const cmdEvidence = {
+		version: 1 as const,
+		command: "/bin/true",
+		args: [],
+		working_directory: "/tmp",
+		exit_code: 0,
+		signal: null,
+		started_at: "2026-12-13T00:00:00.000Z",
+		finished_at: "2026-12-13T00:00:01.000Z",
+		duration_ms: 10,
+		stdout_bytes: 0,
+		stderr_bytes: 0,
+	};
+	assert.throws(
+		() => parseCompletion(
+			{ ...v10, result: { ...v10.result, command_evidence: cmdEvidence } },
+			{ run_id: v10.identity!.run_id, node_id: v10.identity!.node_id, persona_name: v10.identity!.persona_name, attempt_id: v10.identity!.attempt_id, instance_id: v10.identity!.instance_id },
+		),
+		/Command node result cannot use token-ledger completion version 10/i,
+	);
+
+	// N5: v10 completion for v5/v6/v8 review expectations must still carry a valid review_plan
+	for (const revVersion of [REVIEW_VERSION, GRAPH_REVIEW_VERSION, LANE_VERSION] as const) {
+		assert.throws(
+			() => parseCompletion(v10, { ...expected, version: revVersion }),
+			/review plan/i,
+		);
+	}
 });
 
 test("readers distinguish recorded usage, command-node none_by_design, and pre-v10 unavailable (never zero)", async t => {
@@ -340,6 +401,12 @@ test("worker records per-attempt usage from message_end events, isolates loop re
 	});
 	assert.equal("cost" in (buildAttempt1.usage as object), false);
 
+	// SF1: unadmitted reviewer events (released, !admitted) must NOT leak into attempt 1
+	await review.hooks.get("message_end")!({
+		type: "message_end",
+		message: { role: "assistant", provider: "provider", model: "reason", usage: { input: 777, cacheRead: 111, cacheWrite: 22, output: 333 } },
+	});
+
 	// Reviewer attempt 1 rejects
 	await review.deliverNotification(build);
 	await review.hooks.get("message_end")!({
@@ -347,6 +414,20 @@ test("worker records per-attempt usage from message_end events, isolates loop re
 		message: { role: "assistant", provider: "provider", model: "reason", usage: { input: 40, cacheRead: 0, cacheWrite: 0, output: 8 } },
 	});
 	await review.complete({ status: "success", summary: "Needs fix", detail: "Fix it", outputs: { verdict: "reject" } });
+	const reviewAttempt1 = readJson<WorkerCompletion>(resultPath(f.run.session_dir, `${review.config.instance_id}.1`));
+	assert.deepEqual(reviewAttempt1.usage, {
+		input: 40,
+		cache_read: 0,
+		cache_write: 0,
+		output: 8,
+		model: "provider/reason",
+	});
+
+	// SF1: post-completion / parked events between attempts must NOT leak into attempt 2
+	await build.hooks.get("message_end")!({
+		type: "message_end",
+		message: { role: "assistant", provider: "provider", model: "model", usage: { input: 888, cacheRead: 100, cacheWrite: 50, output: 444 } },
+	});
 
 	// Builder attempt 2 must start with a fresh accumulator (no double-counting attempt 1)
 	await build.deliverNotification(review);
@@ -401,7 +482,38 @@ test("worker records per-attempt usage from message_end events, isolates loop re
 	]);
 });
 
-test("failed delivery retry preserves original recorded usage without double-counting", async t => {
+test("worker excludes message_end events received before release", async t => {
+	const { serviceFixture, workerFromConfig } = await import("./test-support/chain-fixture.ts");
+	const f = serviceFixture(t, ["builder"]);
+	const run = await f.service.generate({
+		topology: "chain",
+		task: "Pre-release usage exclusion",
+		project_cwd: f.cwd,
+		request_id: "usage-pre-release",
+		agents: [{ node_id: "build", persona: "builder", sub_task: "Build" }],
+	}, { provider: "provider", id: "model" });
+	const cfgPath = join(run.session_dir, `${run.pane_manifest[0]!.instance_id}.config.json`);
+	const w = workerFromConfig(t, cfgPath);
+	await w.start();
+	// Before release.json exists, released is false — message_end must be ignored
+	await w.hooks.get("message_end")!({
+		type: "message_end",
+		message: { role: "assistant", provider: "provider", model: "model", usage: { input: 555, cacheRead: 50, cacheWrite: 10, output: 222 } },
+	});
+	// Now release and admit the worker
+	atomicJson(join(run.session_dir, "release.json"), { task_id: run.task_id, token: run.token, released_at: "2026-12-13T00:00:00.000Z" });
+	await w.beforeStart();
+	await w.hooks.get("message_end")!({
+		type: "message_end",
+		message: { role: "assistant", provider: "provider", model: "model", usage: { input: 30, cacheRead: 5, cacheWrite: 1, output: 10 } },
+	});
+	await w.complete({ status: "success", summary: "Done", detail: "" });
+	const saved = readJson<WorkerCompletion>(resultPath(run.session_dir, w.config.instance_id));
+	assert.equal(saved.version, TOKEN_LEDGER_VERSION);
+	assert.deepEqual(saved.usage, { input: 30, cache_read: 5, cache_write: 1, output: 10, model: "provider/model" });
+});
+
+test("failed delivery retry preserves original recorded usage even when accumulator diverges", async t => {
 	const { runFixture } = await import("./test-support/chain-fixture.ts");
 	let failSend = true;
 	const f = await runFixture(t, {
@@ -418,23 +530,22 @@ test("failed delivery retry preserves original recorded usage without double-cou
 	}]]));
 
 	const n1 = f.nodes.get("n1")! as any;
-	await n1.hooks.get("message_end")!({
-		type: "message_end",
-		message: { role: "assistant", provider: "provider", model: "model", usage: { input: 100, cacheRead: 10, cacheWrite: 5, output: 20 } },
-	});
-	const firstAttempt = await n1.complete({ status: "success", summary: "Done", detail: "" });
-	assert.equal(firstAttempt.isError, true);
-
-	// Even if another message_end were observed before retry, the already-persisted usage must stay intact
+	// Accumulate divergent usage in-memory while the worker is still admitted and !completed
 	await n1.hooks.get("message_end")!({
 		type: "message_end",
 		message: { role: "assistant", provider: "provider", model: "model", usage: { input: 999, cacheRead: 0, cacheWrite: 0, output: 999 } },
 	});
+	// Persist an earlier failed-delivery completion directly with the original recorded usage (100/10/5/20)
+	const originalUsage = { input: 100, cache_read: 10, cache_write: 5, output: 20, model: "provider/model" };
+	atomicJson(
+		resultPath(f.run.session_dir, n1.config.instance_id),
+		completionRecord(n1.config, { status: "success", summary: "Done", detail: "" }, "failed", "2026-12-13T00:01:00.000Z", originalUsage),
+	);
 	failSend = false;
 	const retry = await n1.complete({ status: "success", summary: "Done", detail: "" });
 	assert.equal(retry.details.status, "saved");
 	const saved = readJson<WorkerCompletion>(resultPath(f.run.session_dir, n1.config.instance_id));
-	assert.deepEqual(saved.usage, { input: 100, cache_read: 10, cache_write: 5, output: 20, model: "provider/model" });
+	assert.deepEqual(saved.usage, originalUsage);
 });
 
 test("SQLite v14 bump creates append-only factory_input_outcomes table and migrates v13 stores without data loss", async t => {
@@ -501,21 +612,38 @@ test("SQLite v14 bump creates append-only factory_input_outcomes table and migra
 		migrated.close();
 	}
 
-	// Verify outcome table schema invariants (CHECK on outcome, append-only superseding rows, STRICT)
+	// N7: Verify outcome table schema invariants (valid insert, CHECK on outcome, CHECK on seq >= 1, UNIQUE (factory_id, input_id, seq))
 	const schemaCheck = new DatabaseSync(dbPath);
 	try {
-		assert.throws(
-			() => schemaCheck.prepare("INSERT INTO factory_input_outcomes (outcome_id, factory_id, input_id, outcome, note, recorded_at, recorded_by, seq, record_digest) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)").run(
-				"o-bad", fac.factory_id, sub.input_id, "invalid-kind", null, "2026-12-13T00:00:00.000Z", "{}", 1, "a".repeat(64),
-			),
-			/CHECK constraint failed/i,
+		const insert = schemaCheck.prepare(
+			"INSERT INTO factory_input_outcomes (outcome_id, factory_id, input_id, outcome, note, recorded_at, recorded_by, seq, record_digest) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
 		);
-		schemaCheck.exec("ROLLBACK;");
-	} catch { /* no active txn */ } finally {
+		schemaCheck.exec("BEGIN;");
+		try {
+			insert.run("o-ok", fac.factory_id, sub.input_id, "merged", "looks good", "2026-12-13T00:00:00.000Z", "{}", 1, "a".repeat(64));
+			assert.throws(
+				() => insert.run("o-bad-kind", fac.factory_id, sub.input_id, "invalid-kind", null, "2026-12-13T00:00:00.000Z", "{}", 2, "b".repeat(64)),
+				/CHECK constraint failed/i,
+			);
+			assert.throws(
+				() => insert.run("o-bad-seq", fac.factory_id, sub.input_id, "reverted", null, "2026-12-13T00:00:00.000Z", "{}", 0, "c".repeat(64)),
+				/CHECK constraint failed/i,
+			);
+			assert.throws(
+				() => insert.run("o-dup-seq", fac.factory_id, sub.input_id, "abandoned", null, "2026-12-13T00:00:00.000Z", "{}", 1, "d".repeat(64)),
+				/UNIQUE constraint failed/i,
+			);
+		} finally {
+			schemaCheck.exec("ROLLBACK;");
+		}
+	} finally {
 		schemaCheck.close();
 	}
 
-	// Missing factory_input_outcomes while user_version === 14 fails closed
+	// Missing factory_input_outcomes while user_version === 14 fails closed (including N6: release evidence path)
+	const sessionDir = join(f.cwd, ".pi", "agent-sessions", run.task_id);
+	const manifest = readJson<BootstrapManifest>(join(sessionDir, "manifest.json"));
+	const releaseMarker = readJson<any>(join(sessionDir, "release.json"));
 	const corrupt = new DatabaseSync(dbPath);
 	try {
 		corrupt.exec("DROP TABLE factory_input_outcomes;");
@@ -524,6 +652,15 @@ test("SQLite v14 bump creates append-only factory_input_outcomes table and migra
 	}
 	assert.throws(() => open()({ action: "inspect", factory_id: fac.factory_id }), /outcome table is missing/i);
 	assert.throws(() => findOpenRequest(dbPath, run.attempt_id, "build", "build.1"), /outcome table is missing/i);
+	const relMissing = inspectFactoryReleaseState({
+		taskId: run.task_id,
+		token: manifest.token,
+		sessionDir,
+		primaryMeta: manifest.factory_managed!,
+		releaseMarker,
+	});
+	assert.equal(relMissing.kind, "uncertain");
+	assert.match(relMissing.reason, /outcome table is missing/i);
 
 	// Unknown future version 15 fails closed
 	const future = new DatabaseSync(dbPath);
@@ -533,9 +670,6 @@ test("SQLite v14 bump creates append-only factory_input_outcomes table and migra
 		future.close();
 	}
 	assert.throws(() => open()({ action: "inspect", factory_id: fac.factory_id }), /unsupported.*15/i);
-	const sessionDir = join(f.cwd, ".pi", "agent-sessions", run.task_id);
-	const manifest = readJson<BootstrapManifest>(join(sessionDir, "manifest.json"));
-	const releaseMarker = readJson<any>(join(sessionDir, "release.json"));
 	const relFuture = inspectFactoryReleaseState({
 		taskId: run.task_id,
 		token: manifest.token,

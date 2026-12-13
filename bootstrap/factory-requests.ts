@@ -10,7 +10,7 @@ import type { InterventionChoice, InterventionPolicy } from "./intervention.ts";
 import type { RiskLaneAssessment } from "./lanes.ts";
 import type { ReviewPlan, RevisionCapacity, RevisionLimit } from "./review-loop.ts";
 import type { PlannedDecision } from "./decisions.ts";
-import { MISSING_DELETION_TABLE_ERROR, MISSING_OUTCOME_TABLE_ERROR, sha256Hex, validateAttemptRow, validateFactoryVersionRow, type StoredAttempt, type StoredFactoryVersion } from "./factory-records.ts";
+import { FACTORY_STORAGE_VERSION, MISSING_DELETION_TABLE_ERROR, MISSING_OUTCOME_TABLE_ERROR, sha256Hex, validateAttemptRow, validateFactoryVersionRow, type StoredAttempt, type StoredFactoryVersion } from "./factory-records.ts";
 
 export type TerminationReason = "cancelled" | "failed" | "closed";
 export type RequestState = "pending" | "responded" | TerminationReason;
@@ -194,7 +194,7 @@ export function requestVersion(db: DatabaseSync): number {
 	if (version >= 13 && !db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'factory_deletions'").get()) {
 		throw new Error(MISSING_DELETION_TABLE_ERROR);
 	}
-	if (version >= 14 && !db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'factory_input_outcomes'").get()) {
+	if (version >= FACTORY_STORAGE_VERSION && !db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'factory_input_outcomes'").get()) {
 		throw new Error(MISSING_OUTCOME_TABLE_ERROR);
 	}
 	return version;
@@ -202,7 +202,7 @@ export function requestVersion(db: DatabaseSync): number {
 
 export function assertRequestSchema(db: DatabaseSync): void {
 	const version = requestVersion(db);
-	if (version !== 14) throw new Error(`Factory storage version ${version} cannot hold verified direction waits; explicitly resume management to migrate it`);
+	if (version !== FACTORY_STORAGE_VERSION) throw new Error(`Factory storage version ${version} cannot hold verified direction waits; explicitly resume management to migrate it`);
 }
 
 function insertMailbox(db: DatabaseSync, request: StoredRequest, receiver: DirectionReceiver | null): void {

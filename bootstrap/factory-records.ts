@@ -8,6 +8,13 @@ export const CHECKOUT_KEY_PATTERN = /^dev:\d+:ino:\d+$/;
 export const VERSION_PATTERN = /^v([1-9]\d*)$/;
 export const MISSING_DELETION_TABLE_ERROR = "Factory deletion table is missing; restore the original evidence";
 export const MISSING_OUTCOME_TABLE_ERROR = "Factory input outcome table is missing; restore the original evidence";
+/**
+ * Current factory SQLite storage version (v14): adds append-only `factory_input_outcomes`.
+ * Batching rule: P2 takes exactly one `WorkerCompletion` bump (v10 in `bootstrap/session-store.ts`)
+ * and one SQLite bump (v14 here), introduced together in ticket 01. No other P2 ticket may add
+ * a `WorkerCompletion` or SQLite version bump.
+ */
+export const FACTORY_STORAGE_VERSION = 14 as const;
 export const INPUT_OUTCOME_KINDS = ["merged", "reverted", "abandoned", "escaped-defect"] as const;
 export type InputOutcomeKind = (typeof INPUT_OUTCOME_KINDS)[number];
 
