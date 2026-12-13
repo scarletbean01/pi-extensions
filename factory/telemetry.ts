@@ -8,8 +8,10 @@
  * - Missing or damaged evidence is strictly report-only (`node_counts_error` / typed unavailability).
  */
 import { join } from "node:path";
-import { deriveNodeAttemptCountsFromIndex, readValidatedUpstreamIndex, upstreamIndexPath, type NodeAttemptCount } from "../bootstrap/contracts.ts";
-import { errorMessage, parseManifest, pathEntryExists, readRegularJsonNoSymlink, type BootstrapManifest } from "../bootstrap/session-store.ts";
+import { deriveNodeAttemptCountsFromIndex, readValidatedUpstreamIndex, upstreamIndexPath, type NodeAttemptCount, type UpstreamIndex, type UpstreamIndexEntry, type VerificationSummary } from "../bootstrap/contracts.ts";
+import { attemptNumber, reviewLoopFor, reviewVerdict } from "../bootstrap/review-loop.ts";
+import { errorMessage, isLexicallyContainedPath, parseCompletion, parseManifest, pathEntryExists, readRegularJsonNoSymlink, type BootstrapManifest, type CompletionExpectation, type WorkerCompletion } from "../bootstrap/session-store.ts";
+import { readSteeringRecords, type SteeringProjection } from "../bootstrap/steering.ts";
 
 export function deriveAttemptNodeCounts(params: {
 	taskId: string;
@@ -102,7 +104,7 @@ export function projectFactoryTelemetry(attempts: readonly TelemetryAttemptSourc
 
 /**
  * Typed unavailability reasons for P2 telemetry metrics.
- * Store-only metrics emit the reasons below; ticket 03 extends this union for run-evidence metrics.
+ * Covers both store-only metrics and run-evidence metrics (session dirs, manifests, upstream index, results, steering).
  */
 export type MetricUnavailableReason =
 	| "missing_timestamp"
@@ -113,7 +115,15 @@ export type MetricUnavailableReason =
 	| "discarded"
 	| "superseded"
 	| "evidence_unavailable"
-	| "uncertain";
+	| "uncertain"
+	| "session_dir_removed"
+	| "missing_manifest"
+	| "corrupt_manifest"
+	| "missing_upstream_index"
+	| "corrupt_upstream_index"
+	| "missing_result_file"
+	| "corrupt_result_file"
+	| "corrupt_steering_evidence";
 
 export type MetricTier = "store_only" | "run_evidence";
 
@@ -165,6 +175,25 @@ export interface BlockedHeadMetric extends DurationMetric {
 	readonly by_kind: Record<string, BlockedHeadBucket>;
 }
 
+export interface RollbackVersionBucket extends TelemetryMetric<number> {
+	readonly kind: "rollbacks";
+	readonly bound_version: string;
+	readonly total_rollbacks: number;
+	readonly run_count: number;
+}
+
+export interface RollbacksByVersionMetric extends TelemetryMetric<number> {
+	readonly kind: "rollbacks";
+	readonly total_rollbacks: number;
+	readonly run_count: number;
+	readonly by_version: Record<string, RollbackVersionBucket>;
+}
+
+export interface HumanInterventionMetric extends RateMetric {
+	readonly steering_note_count: number;
+	readonly direction_request_count: number;
+}
+
 /** Structural input for read-only store-only metrics (matches `Inspection` without importing storage/operations). */
 export interface FactoryMetricsInputSource {
 	readonly input_id: string;
@@ -175,12 +204,20 @@ export interface FactoryMetricsInputSource {
 export interface FactoryMetricsAttemptSource {
 	readonly attempt_id: string;
 	readonly input_id: string;
+	readonly task_id?: string;
+	readonly canonical_checkout?: string;
+	readonly bound_version?: string;
 	readonly state: string;
 	readonly release_authorized: boolean;
 	readonly release_authorized_at: string | null;
 	readonly created_at: string;
 	readonly updated_at: string;
 	readonly uncertainty?: readonly string[];
+	readonly run?: {
+		readonly status?: string;
+		readonly phase?: string;
+		readonly session_dir_removed?: boolean;
+	};
 	readonly settlement?: {
 		readonly settled_at?: string;
 		readonly released_holds?: {
@@ -195,6 +232,12 @@ export interface FactoryMetricsAttemptSource {
 			readonly checkout_held_at?: string;
 		};
 	};
+}
+
+export interface FactoryMetricsSteeringRunSource {
+	readonly task_id: string;
+	readonly attempt_id: string;
+	readonly steering: SteeringProjection;
 }
 
 export interface FactoryMetricsRequestSource {
@@ -226,6 +269,7 @@ export interface FactoryMetricsSource {
 	};
 	readonly requests?: readonly FactoryMetricsRequestSource[];
 	readonly request_evidence_error?: string;
+	readonly steering_runs?: readonly FactoryMetricsSteeringRunSource[];
 }
 
 export interface FactoryMetricsProjection {
@@ -241,6 +285,10 @@ export interface FactoryMetricsProjection {
 		readonly blocked_head_time: BlockedHeadMetric;
 		readonly exhaustion_rate: RateMetric;
 		readonly operator_clearance_rate: RateMetric;
+		readonly first_pass_approval_rate: RateMetric;
+		readonly rollbacks_per_bound_version: RollbacksByVersionMetric;
+		readonly check_and_command_failure_rate: RateMetric;
+		readonly human_intervention_rate: HumanInterventionMetric;
 	};
 }
 
@@ -436,6 +484,221 @@ function resolveNowIso(now?: Date | string | number): { iso: string; ms: number 
 	}
 	const fallback = Date.now();
 	return { iso: new Date(fallback).toISOString(), ms: fallback };
+}
+
+type AttemptRunIndexEvidence =
+	| { ok: true; sessionDir: string; manifest: BootstrapManifest; index: UpstreamIndex }
+	| { ok: false; reason: MetricUnavailableReason };
+
+function completionExpectationForEntry(manifest: BootstrapManifest, entry: UpstreamIndexEntry): CompletionExpectation {
+	const node = manifest.pane_manifest.find(item => item.instance_id === entry.instance_id);
+	const kind = entry.kind ?? node?.kind;
+	return {
+		run_id: manifest.task_id,
+		instance_id: entry.instance_id,
+		node_id: entry.node_id,
+		persona_name: entry.persona_name,
+		attempt_id: entry.attempt_id,
+		...(kind ? { kind } : {}),
+		...(node?.command !== undefined ? { command: node.command } : {}),
+		...(node?.args !== undefined ? { args: node.args } : {}),
+		...(node?.working_directory !== undefined ? { working_directory: node.working_directory } : {}),
+		...(manifest.version !== 1 ? { version: manifest.version } : {}),
+	};
+}
+
+function readResultFileSafe(
+	sessionDir: string,
+	manifest: BootstrapManifest,
+	entry: UpstreamIndexEntry,
+): { ok: true; completion: WorkerCompletion } | { ok: false; reason: "missing_result_file" | "corrupt_result_file" } {
+	try {
+		if (!isLexicallyContainedPath(sessionDir, entry.result_path)) {
+			return { ok: false, reason: "corrupt_result_file" };
+		}
+		if (!pathEntryExists(entry.result_path)) {
+			return { ok: false, reason: "missing_result_file" };
+		}
+		const raw = readRegularJsonNoSymlink<unknown>(entry.result_path, "result file");
+		return { ok: true, completion: parseCompletion(raw, completionExpectationForEntry(manifest, entry)) };
+	} catch {
+		return { ok: false, reason: "corrupt_result_file" };
+	}
+}
+
+function readAttemptRunIndexEvidence(attempt: FactoryMetricsAttemptSource): AttemptRunIndexEvidence {
+	if (attempt.state === "proven_not_released") {
+		return { ok: false, reason: "superseded" };
+	}
+	if (!attempt.release_authorized) {
+		return { ok: false, reason: "not_released" };
+	}
+	if (attempt.uncertainty?.length) {
+		return { ok: false, reason: "uncertain" };
+	}
+	if (attempt.run?.session_dir_removed) {
+		return { ok: false, reason: "session_dir_removed" };
+	}
+	if (!attempt.task_id || !attempt.canonical_checkout) {
+		return { ok: false, reason: "evidence_unavailable" };
+	}
+	const sessionDir = join(attempt.canonical_checkout, ".pi", "agent-sessions", attempt.task_id);
+	try {
+		if (!pathEntryExists(sessionDir)) {
+			return { ok: false, reason: "session_dir_removed" };
+		}
+	} catch {
+		return { ok: false, reason: "corrupt_manifest" };
+	}
+	const manifestFile = join(sessionDir, "manifest.json");
+	let manifest: BootstrapManifest;
+	try {
+		if (!pathEntryExists(manifestFile)) {
+			return { ok: false, reason: "missing_manifest" };
+		}
+		manifest = parseManifest(readRegularJsonNoSymlink<unknown>(manifestFile, "run manifest.json"), attempt.task_id);
+	} catch {
+		return { ok: false, reason: "corrupt_manifest" };
+	}
+	if (manifest.session_dir_removed) {
+		return { ok: false, reason: "session_dir_removed" };
+	}
+	if (manifest.version === 1) {
+		return { ok: false, reason: "evidence_unavailable" };
+	}
+	let index: UpstreamIndex | undefined;
+	try {
+		index = readValidatedUpstreamIndex(sessionDir, attempt.task_id, manifest.pane_manifest);
+	} catch {
+		return { ok: false, reason: "corrupt_upstream_index" };
+	}
+	if (!index) {
+		return { ok: false, reason: "missing_upstream_index" };
+	}
+	return { ok: true, sessionDir, manifest, index };
+}
+
+function evaluateFirstPassApproval(
+	ev: Extract<AttemptRunIndexEvidence, { ok: true }>,
+): { ok: true; approved: boolean } | { ok: false; reason: MetricUnavailableReason } {
+	const { sessionDir, manifest, index } = ev;
+	const loops = manifest.review_plan?.loops ?? [];
+	if (loops.length > 0) {
+		for (const loop of loops) {
+			const reviewerEntries = index.entries
+				.filter(entry => entry.instance_id === loop.reviewer)
+				.sort((a, b) => attemptNumber(a.attempt_id) - attemptNumber(b.attempt_id));
+			const attempt1 = reviewerEntries.find(entry => attemptNumber(entry.attempt_id) === 1);
+			if (!attempt1) {
+				if (reviewerEntries.length > 0) return { ok: true, approved: false };
+				return { ok: false, reason: "not_settled" };
+			}
+			const readRes = readResultFileSafe(sessionDir, manifest, attempt1);
+			if (!readRes.ok) return readRes;
+			let verdict: "approve" | "reject" | undefined;
+			try {
+				verdict = reviewVerdict(loop, readRes.completion.result);
+			} catch {
+				return { ok: false, reason: "corrupt_result_file" };
+			}
+			if (verdict !== "approve") {
+				return { ok: true, approved: false };
+			}
+			const memberOrReviewerRolledBack = index.entries.some(
+				entry => (entry.instance_id === loop.reviewer || loop.members.includes(entry.instance_id))
+					&& attemptNumber(entry.attempt_id) > 1,
+			);
+			if (memberOrReviewerRolledBack) {
+				return { ok: true, approved: false };
+			}
+		}
+		return { ok: true, approved: true };
+	}
+	if (index.entries.length === 0) {
+		return { ok: false, reason: "not_settled" };
+	}
+	const counts = deriveNodeAttemptCountsFromIndex(index, manifest.pane_manifest);
+	if (counts.some(node => node.rollbacks > 0)) {
+		return { ok: true, approved: false };
+	}
+	if (index.entries.some(entry => entry.status !== "success")) {
+		return { ok: true, approved: false };
+	}
+	return { ok: true, approved: true };
+}
+
+function readAttemptSteeringCount(
+	attempt: FactoryMetricsAttemptSource,
+	steeringByAttempt: Map<string, SteeringProjection>,
+	steeringByTask: Map<string, SteeringProjection>,
+): { ok: true; count: number } | { ok: false; reason: MetricUnavailableReason } {
+	const projected = steeringByAttempt.get(attempt.attempt_id)
+		?? (attempt.task_id ? steeringByTask.get(attempt.task_id) : undefined);
+	if (projected) {
+		if (projected.available) return { ok: true, count: projected.total_notes };
+		return {
+			ok: false,
+			reason: projected.unavailable_reason === "session_dir_removed"
+				? "session_dir_removed"
+				: "corrupt_steering_evidence",
+		};
+	}
+	if (attempt.run?.session_dir_removed) {
+		return { ok: false, reason: "session_dir_removed" };
+	}
+	if (!attempt.task_id || !attempt.canonical_checkout) {
+		return { ok: false, reason: "evidence_unavailable" };
+	}
+	const sessionDir = join(attempt.canonical_checkout, ".pi", "agent-sessions", attempt.task_id);
+	try {
+		if (!pathEntryExists(sessionDir)) {
+			return { ok: false, reason: "session_dir_removed" };
+		}
+		const records = readSteeringRecords(sessionDir, { task_id: attempt.task_id });
+		return { ok: true, count: records.notes.length };
+	} catch {
+		return { ok: false, reason: "corrupt_steering_evidence" };
+	}
+}
+
+function buildRollbackMetric(
+	id: string,
+	label: string,
+	totalRollbacks: number,
+	runCount: number,
+	unavailableByReason: Partial<Record<MetricUnavailableReason, number>>,
+): Omit<RollbackVersionBucket, "bound_version"> {
+	const unavailableCount = sumUnavailable(unavailableByReason);
+	if (runCount === 0) {
+		return {
+			id,
+			label,
+			tier: "run_evidence",
+			kind: "rollbacks",
+			available: false,
+			status: "evidence_unavailable",
+			value: null,
+			sample_size: 0,
+			total_rollbacks: 0,
+			run_count: 0,
+			unavailable_count: unavailableCount,
+			unavailable_by_reason: unavailableByReason,
+		};
+	}
+	return {
+		id,
+		label,
+		tier: "run_evidence",
+		kind: "rollbacks",
+		available: true,
+		status: "available",
+		value: totalRollbacks / runCount,
+		sample_size: runCount,
+		total_rollbacks: totalRollbacks,
+		run_count: runCount,
+		unavailable_count: unavailableCount,
+		unavailable_by_reason: unavailableByReason,
+	};
 }
 
 /**
@@ -737,6 +1000,196 @@ export function projectFactoryMetrics(
 		clearanceUnavailable,
 	);
 
+	// --- Run-evidence metrics (read-only over manifest.json, upstream-index.json, result files, steering records) ---
+	const firstPassUnavailable: Partial<Record<MetricUnavailableReason, number>> = {};
+	let firstPassNumerator = 0;
+	let firstPassDenominator = 0;
+
+	const rollbacksUnavailableAll: Partial<Record<MetricUnavailableReason, number>> = {};
+	let totalRollbacksAll = 0;
+	let rollbackRunsAll = 0;
+	const rollbackTotalsByVersion = new Map<string, { rollbacks: number; runs: number }>();
+	const rollbackUnavailableByVersion = new Map<string, Partial<Record<MetricUnavailableReason, number>>>();
+	const recordRollbackUnavailable = (versionKey: string | undefined, reason: MetricUnavailableReason) => {
+		addUnavailable(rollbacksUnavailableAll, reason);
+		if (!versionKey) return;
+		let map = rollbackUnavailableByVersion.get(versionKey);
+		if (!map) {
+			map = {};
+			rollbackUnavailableByVersion.set(versionKey, map);
+		}
+		addUnavailable(map, reason);
+	};
+
+	const checkUnavailable: Partial<Record<MetricUnavailableReason, number>> = {};
+	let checkFailures = 0;
+	let checkTotal = 0;
+
+	const steeringByAttempt = new Map<string, SteeringProjection>();
+	const steeringByTask = new Map<string, SteeringProjection>();
+	for (const s of source.steering_runs ?? []) {
+		steeringByAttempt.set(s.attempt_id, s.steering);
+		steeringByTask.set(s.task_id, s.steering);
+	}
+	const humanInterventionUnavailable: Partial<Record<MetricUnavailableReason, number>> = {};
+	let humanInterventionRuns = 0;
+	let humanInterventionDenominator = 0;
+	let totalSteeringNotes = 0;
+	let totalDirectionRequests = 0;
+
+	for (const attempt of source.attempts) {
+		const versionKey = attempt.bound_version;
+		const indexEv = readAttemptRunIndexEvidence(attempt);
+
+		// 6. First-pass approval rate
+		if (!indexEv.ok) {
+			addUnavailable(firstPassUnavailable, indexEv.reason);
+		} else {
+			const fp = evaluateFirstPassApproval(indexEv);
+			if (!fp.ok) {
+				addUnavailable(firstPassUnavailable, fp.reason);
+			} else {
+				firstPassDenominator += 1;
+				if (fp.approved) firstPassNumerator += 1;
+			}
+		}
+
+		// 7. Rollbacks per bound version
+		if (!indexEv.ok) {
+			recordRollbackUnavailable(versionKey, indexEv.reason);
+		} else {
+			const counts = deriveNodeAttemptCountsFromIndex(indexEv.index, indexEv.manifest.pane_manifest);
+			const rollbacks = counts.reduce((sum, node) => sum + node.rollbacks, 0);
+			totalRollbacksAll += rollbacks;
+			rollbackRunsAll += 1;
+			if (versionKey) {
+				const cur = rollbackTotalsByVersion.get(versionKey) ?? { rollbacks: 0, runs: 0 };
+				cur.rollbacks += rollbacks;
+				cur.runs += 1;
+				rollbackTotalsByVersion.set(versionKey, cur);
+			}
+		}
+
+		// 8. Deterministic check and command failure rate
+		if (!indexEv.ok) {
+			addUnavailable(checkUnavailable, indexEv.reason);
+		} else {
+			const kindByInstance = new Map(indexEv.manifest.pane_manifest.map(node => [node.instance_id, node.kind]));
+			for (const entry of indexEv.index.entries) {
+				const isCommand = entry.kind === "command" || kindByInstance.get(entry.instance_id) === "command";
+				let verifications: readonly VerificationSummary[] | undefined = entry.verification;
+				let completion: WorkerCompletion | undefined;
+				if (isCommand || !verifications) {
+					const readRes = readResultFileSafe(indexEv.sessionDir, indexEv.manifest, entry);
+					if (readRes.ok) {
+						completion = readRes.completion;
+						if (!verifications && completion.result.verification) {
+							verifications = completion.result.verification;
+						}
+					} else if (isCommand) {
+						addUnavailable(checkUnavailable, readRes.reason);
+					} else if (readRes.reason === "corrupt_result_file") {
+						addUnavailable(checkUnavailable, readRes.reason);
+					}
+				}
+				if (verifications) {
+					for (const v of verifications) {
+						checkTotal += 1;
+						if (v.result === "fail" || v.result === "error") checkFailures += 1;
+					}
+				}
+				if (isCommand && completion) {
+					checkTotal += 1;
+					const ce = completion.result.command_evidence;
+					const failed = completion.result.status !== "success"
+						|| (ce !== undefined && (ce.exit_code !== 0 || Boolean(ce.spawn_error) || Boolean(ce.termination_error)));
+					if (failed) checkFailures += 1;
+				}
+			}
+		}
+
+		// 9. Human-intervention rate (Steering notes + Direction requests, read-only)
+		if (attempt.state === "proven_not_released") {
+			addUnavailable(humanInterventionUnavailable, "superseded");
+		} else if (!attempt.release_authorized) {
+			addUnavailable(humanInterventionUnavailable, "not_released");
+		} else if (attempt.uncertainty?.length) {
+			addUnavailable(humanInterventionUnavailable, "uncertain");
+		} else {
+			const steering = readAttemptSteeringCount(attempt, steeringByAttempt, steeringByTask);
+			if (!steering.ok) {
+				addUnavailable(humanInterventionUnavailable, steering.reason);
+			} else if (!hasRequestsProjection) {
+				addUnavailable(humanInterventionUnavailable, "evidence_unavailable");
+			} else {
+				const reqs = requestsByAttempt.get(attempt.attempt_id) ?? [];
+				if (reqs.some(r => r.reconciliation === "uncertain")) {
+					addUnavailable(humanInterventionUnavailable, "uncertain");
+				} else {
+					humanInterventionDenominator += 1;
+					totalSteeringNotes += steering.count;
+					totalDirectionRequests += reqs.length;
+					if (steering.count > 0 || reqs.length > 0) {
+						humanInterventionRuns += 1;
+					}
+				}
+			}
+		}
+	}
+
+	const firstPassApprovalRate = buildRateMetric(
+		"first_pass_approval_rate",
+		"First-pass approval rate",
+		"run_evidence",
+		firstPassNumerator,
+		firstPassDenominator,
+		firstPassUnavailable,
+	);
+
+	const rollbacksByVersion: Record<string, RollbackVersionBucket> = {};
+	const allVersions = [...new Set<string>([...rollbackTotalsByVersion.keys(), ...rollbackUnavailableByVersion.keys()])].sort();
+	for (const version of allVersions) {
+		const totals = rollbackTotalsByVersion.get(version) ?? { rollbacks: 0, runs: 0 };
+		const unavail = rollbackUnavailableByVersion.get(version) ?? {};
+		rollbacksByVersion[version] = {
+			...buildRollbackMetric(`rollbacks_per_bound_version.${version}`, version, totals.rollbacks, totals.runs, unavail),
+			bound_version: version,
+		};
+	}
+	const rollbacksPerBoundVersion: RollbacksByVersionMetric = {
+		...buildRollbackMetric(
+			"rollbacks_per_bound_version",
+			"Rollbacks per bound version",
+			totalRollbacksAll,
+			rollbackRunsAll,
+			rollbacksUnavailableAll,
+		),
+		by_version: rollbacksByVersion,
+	};
+
+	const checkAndCommandFailureRate = buildRateMetric(
+		"check_and_command_failure_rate",
+		"Check and command failure rate",
+		"run_evidence",
+		checkFailures,
+		checkTotal,
+		checkUnavailable,
+	);
+
+	const humanInterventionBase = buildRateMetric(
+		"human_intervention_rate",
+		"Human intervention rate",
+		"run_evidence",
+		humanInterventionRuns,
+		humanInterventionDenominator,
+		humanInterventionUnavailable,
+	);
+	const humanInterventionRate: HumanInterventionMetric = {
+		...humanInterventionBase,
+		steering_note_count: totalSteeringNotes,
+		direction_request_count: totalDirectionRequests,
+	};
+
 	return {
 		report_only: true,
 		schema_version: 1,
@@ -750,6 +1203,10 @@ export function projectFactoryMetrics(
 			blocked_head_time: blockedHeadTime,
 			exhaustion_rate: exhaustionRate,
 			operator_clearance_rate: operatorClearanceRate,
+			first_pass_approval_rate: firstPassApprovalRate,
+			rollbacks_per_bound_version: rollbacksPerBoundVersion,
+			check_and_command_failure_rate: checkAndCommandFailureRate,
+			human_intervention_rate: humanInterventionRate,
 		},
 	};
 }
@@ -801,6 +1258,40 @@ function formatRateLine(metric: RateMetric): string {
 	return `${metric.label}: ${pct} (${metric.numerator}/${metric.denominator}, ${tail})`;
 }
 
+function formatRollbacksLine(metric: RollbacksByVersionMetric): string {
+	const unavail = formatUnavailable(metric);
+	if (!metric.available || metric.value === null) {
+		return unavail
+			? `${metric.label}: evidence unavailable (${unavail})`
+			: `${metric.label}: evidence unavailable`;
+	}
+	const tail = unavail || "unavailable=0";
+	return `${metric.label}: mean ${metric.value.toFixed(2)} (total ${metric.total_rollbacks}, n=${metric.run_count}, ${tail})`;
+}
+
+function formatRollbackVersionLine(bucket: RollbackVersionBucket): string {
+	const unavail = formatUnavailable(bucket);
+	if (!bucket.available || bucket.value === null) {
+		return unavail
+			? `  ${bucket.bound_version}: evidence unavailable (${unavail})`
+			: `  ${bucket.bound_version}: evidence unavailable`;
+	}
+	const tail = unavail || "unavailable=0";
+	return `  ${bucket.bound_version}: ${bucket.value.toFixed(2)} rollbacks/run (total ${bucket.total_rollbacks}, n=${bucket.run_count}, ${tail})`;
+}
+
+function formatHumanInterventionLine(metric: HumanInterventionMetric): string {
+	const unavail = formatUnavailable(metric);
+	if (!metric.available || metric.value === null) {
+		return unavail
+			? `${metric.label}: evidence unavailable (${unavail})`
+			: `${metric.label}: evidence unavailable`;
+	}
+	const pct = `${(metric.value * 100).toFixed(1)}%`;
+	const tail = unavail || "unavailable=0";
+	return `${metric.label}: ${pct} (${metric.numerator}/${metric.denominator}, steering=${metric.steering_note_count}, direction=${metric.direction_request_count}, ${tail})`;
+}
+
 /** Formats a `FactoryMetricsProjection` into a readable plain-text report. */
 export function formatFactoryMetricsReport(projection: FactoryMetricsProjection): string {
 	const { metrics } = projection;
@@ -815,5 +1306,12 @@ export function formatFactoryMetricsReport(projection: FactoryMetricsProjection)
 	}
 	lines.push(formatRateLine(metrics.exhaustion_rate));
 	lines.push(formatRateLine(metrics.operator_clearance_rate));
+	lines.push(formatRateLine(metrics.first_pass_approval_rate));
+	lines.push(formatRollbacksLine(metrics.rollbacks_per_bound_version));
+	for (const version of Object.keys(metrics.rollbacks_per_bound_version.by_version).sort()) {
+		lines.push(formatRollbackVersionLine(metrics.rollbacks_per_bound_version.by_version[version]));
+	}
+	lines.push(formatRateLine(metrics.check_and_command_failure_rate));
+	lines.push(formatHumanInterventionLine(metrics.human_intervention_rate));
 	return lines.join("\n");
 }

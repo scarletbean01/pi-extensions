@@ -6,10 +6,12 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { upstreamIndexPath, type UpstreamIndex } from "./contracts.ts";
 import { factoryOperations } from "../factory/operations.ts";
 import { BootstrapService } from "./lifecycle.ts";
 import { formatFactoryMetricsReport, projectFactoryMetrics, type FactoryMetricsProjection } from "../factory/telemetry.ts";
-import { atomicJson, completionRecord, readJson, readyPath, resultPath, type WorkerConfig } from "./session-store.ts";
+import { atomicJson, completionRecord, readJson, readyPath, resultPath, type BootstrapManifest, type WorkerConfig } from "./session-store.ts";
+import { steeringDirPath, steeringNotePath } from "./steering.ts";
 
 const typeboxUrl = `data:text/javascript,${encodeURIComponent('export const Type = new Proxy({}, {get: (_, name) => (...args) => ({kind: name, args})});')}`;
 registerHooks({ resolve(specifier, _context, next) {
@@ -902,4 +904,663 @@ test("tab completion offers metrics and deleted factories for read-only /factory
 	assert.equal(parsed.deleted, true);
 	assert.equal(parsed.factory_name, "retired-metrics");
 	assert.deepEqual(snapshotDirDigests(stateDir), beforeSnap);
+});
+
+function writePreparedRun(params: {
+	checkout: string;
+	taskId: string;
+	token?: string;
+	manifestOverrides?: Partial<BootstrapManifest>;
+	paneManifest: BootstrapManifest["pane_manifest"];
+	reviewPlan?: BootstrapManifest["review_plan"];
+	entries: UpstreamIndex["entries"];
+	results?: Array<{ file: string; payload: unknown }>;
+	steeringNotes?: Array<{ note_id: string; seq: number; node_id: string; instance_id: string; text: string }>;
+}): string {
+	const sessionDir = join(params.checkout, ".pi", "agent-sessions", params.taskId);
+	mkdirSync(sessionDir, { recursive: true });
+	const nowIso = "2026-12-13T11:00:00.000Z";
+	const token = params.token ?? `tok-${params.taskId}`;
+	const manifest: BootstrapManifest = {
+		version: params.reviewPlan ? 7 : 2,
+		task_id: params.taskId,
+		token,
+		topology: params.reviewPlan ? "graph" : "team",
+		project_cwd: params.checkout,
+		session_dir: sessionDir,
+		created_at: nowIso,
+		status: "applied",
+		phase: "released",
+		host_backend: "herdr",
+		workspace_id: "ws-1",
+		pane_manifest: params.paneManifest,
+		...(params.reviewPlan ? { review_plan: params.reviewPlan } : {}),
+		...params.manifestOverrides,
+	};
+	atomicJson(join(sessionDir, "manifest.json"), manifest, true);
+	const index: UpstreamIndex = {
+		version: 2,
+		run_id: params.taskId,
+		updated_at: nowIso,
+		entries: params.entries,
+	};
+	atomicJson(upstreamIndexPath(sessionDir), index, true);
+	for (const r of params.results ?? []) {
+		atomicJson(join(sessionDir, r.file), r.payload, true);
+	}
+	if (params.steeringNotes?.length) {
+		mkdirSync(steeringDirPath(sessionDir), { recursive: true });
+		for (const note of params.steeringNotes) {
+			atomicJson(steeringNotePath(sessionDir, note.note_id), {
+				version: 1,
+				note_id: note.note_id,
+				seq: note.seq,
+				task_id: params.taskId,
+				run_token: token,
+				node_id: note.node_id,
+				instance_id: note.instance_id,
+				created_at: nowIso,
+				author: "human",
+				text: note.text,
+			}, true);
+		}
+	}
+	return sessionDir;
+}
+
+test("run-evidence metrics match prepared upstream-index, result files, steering notes and direction requests", t => {
+	const root = mkdtempSync(join(tmpdir(), "bootstrap-factory-metrics-ev-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const checkout = join(root, "repo");
+	mkdirSync(checkout, { recursive: true });
+
+	const paneManifest: BootstrapManifest["pane_manifest"] = [
+		{ instance_id: "build", node_id: "build", persona_name: "builder", kind: "agent", attempt_id: "build.1", depends_on: [] },
+		{ instance_id: "check", node_id: "check", persona_name: "command", kind: "command", command: "npm", args: ["run", "lint"], working_directory: checkout, attempt_id: "check.1", depends_on: ["build"] },
+		{ instance_id: "review", node_id: "review", persona_name: "reviewer", kind: "agent", attempt_id: "review.1", depends_on: ["check"] },
+	] as BootstrapManifest["pane_manifest"];
+	const reviewPlan: BootstrapManifest["review_plan"] = {
+		max_total_attempts: 8,
+		max_total_attempts_source: "built-in",
+		node_count: 3,
+		loops: [{
+			reviewer: "review",
+			target: "build",
+			members: ["build", "check", "review"],
+			field: "verdict",
+			approve: "approve",
+			reject: "reject",
+			max_revisions: 2,
+			on_exhausted: "needs_attention",
+		}],
+	};
+
+	// Run 1 (v1): first-pass approved, 0 rollbacks, 1 passing verification + 1 passing command, 1 steering note.
+	const dir1 = writePreparedRun({
+		checkout,
+		taskId: "run-ev-1",
+		paneManifest,
+		reviewPlan,
+		entries: [
+			{
+				node_id: "build",
+				instance_id: "build",
+				persona_name: "builder",
+				attempt_id: "build.1",
+				status: "success",
+				summary: "built",
+				completed_at: "2026-12-13T11:01:00.000Z",
+				result_path: join(checkout, ".pi", "agent-sessions", "run-ev-1", "build.result.json"),
+				result_hash: "h1",
+				verification: [{
+					check_id: "unit-tests",
+					result: "pass",
+					attempt_id: "build.1",
+					completed_at: "2026-12-13T11:01:00.000Z",
+					scope_kind: "declared",
+					applicability: "current",
+				}],
+			},
+			{
+				kind: "command",
+				node_id: "check",
+				instance_id: "check",
+				persona_name: "command",
+				attempt_id: "check.1",
+				status: "success",
+				summary: "lint ok",
+				completed_at: "2026-12-13T11:02:00.000Z",
+				result_path: join(checkout, ".pi", "agent-sessions", "run-ev-1", "check.result.json"),
+				result_hash: "h2",
+			},
+			{
+				node_id: "review",
+				instance_id: "review",
+				persona_name: "reviewer",
+				attempt_id: "review.1",
+				status: "success",
+				summary: "approved",
+				completed_at: "2026-12-13T11:03:00.000Z",
+				result_path: join(checkout, ".pi", "agent-sessions", "run-ev-1", "review.result.json"),
+				result_hash: "h3",
+			},
+		],
+		results: [
+			{
+				file: "check.result.json",
+				payload: {
+					version: 7,
+					review_plan: reviewPlan,
+					identity: { run_id: "run-ev-1", instance_id: "check", node_id: "check", attempt_id: "check.1", persona_name: "command" },
+					result: {
+						agent_name: "command",
+						node_id: "check",
+						status: "success",
+						summary: "lint ok",
+						detail: "",
+						command_evidence: {
+							version: 1,
+							command: "npm",
+							args: ["run", "lint"],
+							working_directory: checkout,
+							exit_code: 0,
+							signal: null,
+							started_at: "2026-12-13T11:01:50.000Z",
+							finished_at: "2026-12-13T11:02:00.000Z",
+							duration_ms: 10000,
+							stdout_bytes: 0,
+							stderr_bytes: 0,
+						},
+					},
+					delivery: "sent",
+					completed_at: "2026-12-13T11:02:00.000Z",
+				},
+			},
+			{
+				file: "review.result.json",
+				payload: {
+					version: 7,
+					review_plan: reviewPlan,
+					identity: { run_id: "run-ev-1", instance_id: "review", node_id: "review", attempt_id: "review.1", persona_name: "reviewer" },
+					result: {
+						agent_name: "reviewer",
+						node_id: "review",
+						status: "success",
+						summary: "approved",
+						detail: "",
+						outputs: { verdict: "approve" },
+					},
+					delivery: "sent",
+					completed_at: "2026-12-13T11:03:00.000Z",
+				},
+			},
+		],
+		steeringNotes: [
+			{ note_id: "note-1", seq: 1, node_id: "build", instance_id: "build", text: "Keep change minimal" },
+		],
+	});
+	assert.ok(dir1);
+
+	// Run 2 (v2): rejected on attempt 1, rolled back, approved on attempt 2 (1 build rollback + 1 review rollback = 2 rollbacks).
+	// 1 failing verification + 1 failing command; 0 steering notes, 1 direction request.
+	writePreparedRun({
+		checkout,
+		taskId: "run-ev-2",
+		paneManifest: [
+			{ instance_id: "build", node_id: "build", persona_name: "builder", kind: "agent", attempt_id: "build.2", depends_on: [] },
+			{ instance_id: "check", node_id: "check", persona_name: "command", kind: "command", command: "npm", args: ["run", "lint"], working_directory: checkout, attempt_id: "check.1", depends_on: ["build"] },
+			{ instance_id: "review", node_id: "review", persona_name: "reviewer", kind: "agent", attempt_id: "review.2", depends_on: ["check"] },
+		] as BootstrapManifest["pane_manifest"],
+		reviewPlan,
+		entries: [
+			{
+				node_id: "build",
+				instance_id: "build",
+				persona_name: "builder",
+				attempt_id: "build.1",
+				status: "success",
+				summary: "built 1",
+				completed_at: "2026-12-13T11:10:00.000Z",
+				result_path: join(checkout, ".pi", "agent-sessions", "run-ev-2", "build.result.json"),
+				result_hash: "h21",
+				verification: [{
+					check_id: "typecheck",
+					result: "fail",
+					attempt_id: "build.1",
+					completed_at: "2026-12-13T11:10:00.000Z",
+					scope_kind: "declared",
+					applicability: "current",
+				}],
+			},
+			{
+				node_id: "review",
+				instance_id: "review",
+				persona_name: "reviewer",
+				attempt_id: "review.1",
+				status: "success",
+				summary: "rejected",
+				completed_at: "2026-12-13T11:11:00.000Z",
+				result_path: join(checkout, ".pi", "agent-sessions", "run-ev-2", "review.result.json"),
+				result_hash: "h22",
+			},
+			{
+				node_id: "build",
+				instance_id: "build",
+				persona_name: "builder",
+				attempt_id: "build.2",
+				status: "success",
+				summary: "built 2",
+				completed_at: "2026-12-13T11:12:00.000Z",
+				result_path: join(checkout, ".pi", "agent-sessions", "run-ev-2", "build.a2.result.json"),
+				result_hash: "h23",
+			},
+			{
+				kind: "command",
+				node_id: "check",
+				instance_id: "check",
+				persona_name: "command",
+				attempt_id: "check.1",
+				status: "failure",
+				summary: "lint failed",
+				completed_at: "2026-12-13T11:13:00.000Z",
+				result_path: join(checkout, ".pi", "agent-sessions", "run-ev-2", "check.result.json"),
+				result_hash: "h24",
+			},
+			{
+				node_id: "review",
+				instance_id: "review",
+				persona_name: "reviewer",
+				attempt_id: "review.2",
+				status: "success",
+				summary: "approved",
+				completed_at: "2026-12-13T11:14:00.000Z",
+				result_path: join(checkout, ".pi", "agent-sessions", "run-ev-2", "review.a2.result.json"),
+				result_hash: "h25",
+			},
+		],
+		results: [
+			{
+				file: "review.result.json",
+				payload: {
+					version: 7,
+					review_plan: reviewPlan,
+					identity: { run_id: "run-ev-2", instance_id: "review", node_id: "review", attempt_id: "review.1", persona_name: "reviewer" },
+					result: {
+						agent_name: "reviewer",
+						node_id: "review",
+						status: "success",
+						summary: "rejected",
+						detail: "",
+						outputs: { verdict: "reject" },
+					},
+					delivery: "sent",
+					completed_at: "2026-12-13T11:11:00.000Z",
+				},
+			},
+			{
+				file: "review.a2.result.json",
+				payload: {
+					version: 7,
+					review_plan: reviewPlan,
+					identity: { run_id: "run-ev-2", instance_id: "review", node_id: "review", attempt_id: "review.2", persona_name: "reviewer" },
+					result: {
+						agent_name: "reviewer",
+						node_id: "review",
+						status: "success",
+						summary: "approved",
+						detail: "",
+						outputs: { verdict: "approve" },
+					},
+					delivery: "sent",
+					completed_at: "2026-12-13T11:14:00.000Z",
+				},
+			},
+			{
+				file: "check.result.json",
+				payload: {
+					version: 7,
+					review_plan: reviewPlan,
+					identity: { run_id: "run-ev-2", instance_id: "check", node_id: "check", attempt_id: "check.1", persona_name: "command" },
+					result: {
+						agent_name: "command",
+						node_id: "check",
+						status: "failure",
+						summary: "lint failed",
+						detail: "",
+						command_evidence: {
+							version: 1,
+							command: "npm",
+							args: ["run", "lint"],
+							working_directory: checkout,
+							exit_code: 1,
+							signal: null,
+							started_at: "2026-12-13T11:12:50.000Z",
+							finished_at: "2026-12-13T11:13:00.000Z",
+							duration_ms: 10000,
+							stdout_bytes: 0,
+							stderr_bytes: 12,
+						},
+					},
+					delivery: "sent",
+					completed_at: "2026-12-13T11:13:00.000Z",
+				},
+			},
+		],
+	});
+
+	// Run 3 (v2): clean run with no steering and no direction request (proves human_intervention_rate < 100%).
+	writePreparedRun({
+		checkout,
+		taskId: "run-ev-3",
+		paneManifest,
+		reviewPlan,
+		entries: [
+			{
+				node_id: "review",
+				instance_id: "review",
+				persona_name: "reviewer",
+				attempt_id: "review.1",
+				status: "success",
+				summary: "approved",
+				completed_at: "2026-12-13T11:20:00.000Z",
+				result_path: join(checkout, ".pi", "agent-sessions", "run-ev-3", "review.result.json"),
+				result_hash: "h31",
+			},
+		],
+		results: [
+			{
+				file: "review.result.json",
+				payload: {
+					version: 7,
+					review_plan: reviewPlan,
+					identity: { run_id: "run-ev-3", instance_id: "review", node_id: "review", attempt_id: "review.1", persona_name: "reviewer" },
+					result: {
+						agent_name: "reviewer",
+						node_id: "review",
+						status: "success",
+						summary: "approved",
+						detail: "",
+						outputs: { verdict: "approve" },
+					},
+					delivery: "sent",
+					completed_at: "2026-12-13T11:20:00.000Z",
+				},
+			},
+		],
+	});
+
+	const projection = projectFactoryMetrics(
+		{
+			factory: { factory_id: "fac_ev", name: "evidence-factory" },
+			queue: [
+				{ input_id: "in_1", accepted_at: "2026-12-13T11:00:00.000Z", disposition: "settled" },
+				{ input_id: "in_2", accepted_at: "2026-12-13T11:09:00.000Z", disposition: "settled" },
+				{ input_id: "in_3", accepted_at: "2026-12-13T11:19:00.000Z", disposition: "settled" },
+			],
+			attempts: [
+				{
+					attempt_id: "att_1",
+					input_id: "in_1",
+					task_id: "run-ev-1",
+					canonical_checkout: checkout,
+					bound_version: "v1",
+					state: "settled",
+					release_authorized: true,
+					release_authorized_at: "2026-12-13T11:00:10.000Z",
+					created_at: "2026-12-13T11:00:05.000Z",
+					updated_at: "2026-12-13T11:03:00.000Z",
+					settlement: { settled_at: "2026-12-13T11:03:00.000Z" },
+				},
+				{
+					attempt_id: "att_2",
+					input_id: "in_2",
+					task_id: "run-ev-2",
+					canonical_checkout: checkout,
+					bound_version: "v2",
+					state: "settled",
+					release_authorized: true,
+					release_authorized_at: "2026-12-13T11:09:10.000Z",
+					created_at: "2026-12-13T11:09:05.000Z",
+					updated_at: "2026-12-13T11:14:00.000Z",
+					settlement: { settled_at: "2026-12-13T11:14:00.000Z" },
+				},
+				{
+					attempt_id: "att_3",
+					input_id: "in_3",
+					task_id: "run-ev-3",
+					canonical_checkout: checkout,
+					bound_version: "v2",
+					state: "settled",
+					release_authorized: true,
+					release_authorized_at: "2026-12-13T11:19:10.000Z",
+					created_at: "2026-12-13T11:19:05.000Z",
+					updated_at: "2026-12-13T11:20:00.000Z",
+					settlement: { settled_at: "2026-12-13T11:20:00.000Z" },
+				},
+			],
+			capacity: {},
+			head_status: { eligible: false, blocking_kind: "empty" },
+			requests: [
+				{ request_id: "dir_1", attempt_id: "att_2", reconciliation: "resolved" },
+			],
+		},
+		{ now: "2026-12-13T12:00:00.000Z" },
+	);
+
+	// Snapshot session dir digests to prove projection performs zero writes.
+	const beforeSnap = snapshotDirDigests(checkout);
+	const projection2 = projectFactoryMetrics(
+		{
+			factory: { factory_id: "fac_ev", name: "evidence-factory" },
+			queue: [],
+			attempts: [
+				{
+					attempt_id: "att_1",
+					input_id: "in_1",
+					task_id: "run-ev-1",
+					canonical_checkout: checkout,
+					bound_version: "v1",
+					state: "settled",
+					release_authorized: true,
+					release_authorized_at: "2026-12-13T11:00:10.000Z",
+					created_at: "2026-12-13T11:00:05.000Z",
+					updated_at: "2026-12-13T11:03:00.000Z",
+				},
+			],
+			capacity: {},
+			head_status: { eligible: false, blocking_kind: "empty" },
+			requests: [],
+		},
+		{ now: "2026-12-13T12:00:00.000Z" },
+	);
+	assert.deepEqual(snapshotDirDigests(checkout), beforeSnap, "evidence projection must not write to session directories");
+	assert.equal(projection2.metrics.human_intervention_rate.numerator, 1);
+
+	// All 4 run-evidence metrics carry tier: "run_evidence".
+	for (const key of ["first_pass_approval_rate", "rollbacks_per_bound_version", "check_and_command_failure_rate", "human_intervention_rate"] as const) {
+		assert.equal(projection.metrics[key].tier, "run_evidence");
+		assert.equal(projection.metrics[key].available, true);
+	}
+
+	// First-pass approval: att_1 approved on attempt 1, att_2 rejected then approved, att_3 approved on attempt 1 -> 2/3.
+	assert.equal(projection.metrics.first_pass_approval_rate.numerator, 2);
+	assert.equal(projection.metrics.first_pass_approval_rate.denominator, 3);
+	assert.equal(projection.metrics.first_pass_approval_rate.unavailable_count, 0);
+
+	// Rollbacks per bound version: v1 has 0/1 = 0, v2 has 2/2 = 1.0, overall 2/3.
+	assert.equal(projection.metrics.rollbacks_per_bound_version.total_rollbacks, 2);
+	assert.equal(projection.metrics.rollbacks_per_bound_version.sample_size, 3);
+	assert.equal(projection.metrics.rollbacks_per_bound_version.by_version.v1?.value, 0);
+	assert.equal(projection.metrics.rollbacks_per_bound_version.by_version.v1?.total_rollbacks, 0);
+	assert.equal(projection.metrics.rollbacks_per_bound_version.by_version.v1?.sample_size, 1);
+	assert.equal(projection.metrics.rollbacks_per_bound_version.by_version.v2?.value, 1);
+	assert.equal(projection.metrics.rollbacks_per_bound_version.by_version.v2?.total_rollbacks, 2);
+	assert.equal(projection.metrics.rollbacks_per_bound_version.by_version.v2?.sample_size, 2);
+
+	// Check & command failure rate: 4 total (unit-tests pass, check.1 ok, typecheck fail, check.1 fail) -> 2/4 = 0.5.
+	assert.equal(projection.metrics.check_and_command_failure_rate.numerator, 2);
+	assert.equal(projection.metrics.check_and_command_failure_rate.denominator, 4);
+	assert.equal(projection.metrics.check_and_command_failure_rate.value, 0.5);
+
+	// Human intervention rate: att_1 (1 steering note), att_2 (1 direction request), att_3 (none) -> 2/3.
+	assert.equal(projection.metrics.human_intervention_rate.numerator, 2);
+	assert.equal(projection.metrics.human_intervention_rate.denominator, 3);
+	assert.equal(projection.metrics.human_intervention_rate.steering_note_count, 1);
+	assert.equal(projection.metrics.human_intervention_rate.direction_request_count, 1);
+
+	const report = formatFactoryMetricsReport(projection);
+	assert.match(report, /First-pass approval rate: 66\.7% \(2\/3, unavailable=0\)/);
+	assert.match(report, /Rollbacks per bound version: mean 0\.67 \(total 2, n=3, unavailable=0\)/);
+	assert.match(report, /  v1: 0\.00 rollbacks\/run \(total 0, n=1, unavailable=0\)/);
+	assert.match(report, /  v2: 1\.00 rollbacks\/run \(total 2, n=2, unavailable=0\)/);
+	assert.match(report, /Check and command failure rate: 50\.0% \(2\/4, unavailable=0\)/);
+	assert.match(report, /Human intervention rate: 66\.7% \(2\/3, steering=1, direction=1, unavailable=0\)/);
+});
+
+test("run-evidence metrics bucket removed sessions, uncertain runs, and damaged files without throwing", t => {
+	const root = mkdtempSync(join(tmpdir(), "bootstrap-factory-metrics-unavail-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const checkout = join(root, "repo");
+	mkdirSync(checkout, { recursive: true });
+
+	const paneManifest: BootstrapManifest["pane_manifest"] = [
+		{ instance_id: "build", node_id: "build", persona_name: "builder", kind: "agent", attempt_id: "build.1", depends_on: [] },
+	] as BootstrapManifest["pane_manifest"];
+
+	// Corrupt upstream-index.json run.
+	const corruptIdxDir = join(checkout, ".pi", "agent-sessions", "run-corrupt-idx");
+	mkdirSync(corruptIdxDir, { recursive: true });
+	atomicJson(join(corruptIdxDir, "manifest.json"), {
+		version: 2,
+		task_id: "run-corrupt-idx",
+		token: "tok-ci",
+		topology: "team",
+		project_cwd: checkout,
+		session_dir: corruptIdxDir,
+		created_at: "2026-12-13T11:00:00.000Z",
+		status: "applied",
+		phase: "released",
+		host_backend: "herdr",
+		workspace_id: "ws-1",
+		pane_manifest: paneManifest,
+	} satisfies BootstrapManifest, true);
+	writeFileSync(upstreamIndexPath(corruptIdxDir), "{not valid json", "utf8");
+
+	// Corrupt steering directory run.
+	const corruptSteerDir = writePreparedRun({
+		checkout,
+		taskId: "run-corrupt-steer",
+		paneManifest,
+		entries: [
+			{
+				node_id: "build",
+				instance_id: "build",
+				persona_name: "builder",
+				attempt_id: "build.1",
+				status: "success",
+				summary: "ok",
+				completed_at: "2026-12-13T11:00:00.000Z",
+				result_path: join(checkout, ".pi", "agent-sessions", "run-corrupt-steer", "build.result.json"),
+				result_hash: "h-cs",
+			},
+		],
+	});
+	mkdirSync(steeringDirPath(corruptSteerDir), { recursive: true });
+	writeFileSync(steeringNotePath(corruptSteerDir, "bad-note"), "{corrupt", "utf8");
+
+	// Removed session dir run (directory does not exist on disk).
+	const projection = projectFactoryMetrics(
+		{
+			factory: { factory_id: "fac_unavail_ev", name: "unavail-ev-factory" },
+			queue: [],
+			attempts: [
+				{
+					attempt_id: "att_removed",
+					input_id: "in_removed",
+					task_id: "run-removed",
+					canonical_checkout: checkout,
+					bound_version: "v1",
+					state: "settled",
+					release_authorized: true,
+					release_authorized_at: "2026-12-13T11:00:00.000Z",
+					created_at: "2026-12-13T11:00:00.000Z",
+					updated_at: "2026-12-13T11:01:00.000Z",
+					run: { session_dir_removed: true },
+				},
+				{
+					attempt_id: "att_uncertain",
+					input_id: "in_uncertain",
+					task_id: "run-corrupt-steer", // even with a valid dir on disk, uncertainty MUST win
+					canonical_checkout: checkout,
+					bound_version: "v1",
+					state: "settled",
+					release_authorized: true,
+					release_authorized_at: "2026-12-13T11:00:00.000Z",
+					created_at: "2026-12-13T11:00:00.000Z",
+					updated_at: "2026-12-13T11:01:00.000Z",
+					uncertainty: ["settlement_unverified"],
+				},
+				{
+					attempt_id: "att_corrupt_idx",
+					input_id: "in_corrupt_idx",
+					task_id: "run-corrupt-idx",
+					canonical_checkout: checkout,
+					bound_version: "v1",
+					state: "settled",
+					release_authorized: true,
+					release_authorized_at: "2026-12-13T11:00:00.000Z",
+					created_at: "2026-12-13T11:00:00.000Z",
+					updated_at: "2026-12-13T11:01:00.000Z",
+				},
+				{
+					attempt_id: "att_corrupt_steer",
+					input_id: "in_corrupt_steer",
+					task_id: "run-corrupt-steer",
+					canonical_checkout: checkout,
+					bound_version: "v1",
+					state: "settled",
+					release_authorized: true,
+					release_authorized_at: "2026-12-13T11:00:00.000Z",
+					created_at: "2026-12-13T11:00:00.000Z",
+					updated_at: "2026-12-13T11:01:00.000Z",
+				},
+			],
+			capacity: {},
+			head_status: { eligible: false, blocking_kind: "empty" },
+			requests: [],
+		},
+		{ now: "2026-12-13T12:00:00.000Z" },
+	);
+
+	// Removed session dir and uncertain run are counted in unavailable buckets for all evidence metrics.
+	assert.deepEqual(projection.metrics.first_pass_approval_rate.unavailable_by_reason, {
+		session_dir_removed: 1,
+		uncertain: 1,
+		corrupt_upstream_index: 1,
+	});
+	assert.equal(projection.metrics.first_pass_approval_rate.numerator, 1);
+	assert.equal(projection.metrics.first_pass_approval_rate.denominator, 1);
+
+	assert.deepEqual(projection.metrics.rollbacks_per_bound_version.unavailable_by_reason, {
+		session_dir_removed: 1,
+		uncertain: 1,
+		corrupt_upstream_index: 1,
+	});
+	assert.equal(projection.metrics.rollbacks_per_bound_version.sample_size, 1);
+
+	assert.deepEqual(projection.metrics.human_intervention_rate.unavailable_by_reason, {
+		session_dir_removed: 1,
+		uncertain: 1,
+		corrupt_steering_evidence: 1,
+	});
+	assert.equal(projection.metrics.human_intervention_rate.numerator, 0);
+	assert.equal(projection.metrics.human_intervention_rate.denominator, 1);
+	assert.equal(projection.metrics.human_intervention_rate.value, 0);
+
+	// All-unavailable check metric reports evidence unavailable with null value and no number in human report.
+	assert.equal(projection.metrics.check_and_command_failure_rate.status, "evidence_unavailable");
+	assert.equal(projection.metrics.check_and_command_failure_rate.available, false);
+	assert.equal(projection.metrics.check_and_command_failure_rate.value, null);
+	const report = formatFactoryMetricsReport(projection);
+	assert.match(report, /Check and command failure rate: evidence unavailable/);
 });
