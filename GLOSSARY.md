@@ -247,7 +247,7 @@ The count paired with each quality rate: “N settled, M with outcome,” where 
 _Avoid_: Outcome rate, settlement rate
 
 **Usage unavailable**:
-A count of agent completions whose token usage cannot be reported, such as a pre-ledger completion. It is not zero-token usage. `usage_unavailable` is counted per node completion; command nodes are separately skipped as `none_by_design`.
+A count of agent completions whose token usage cannot be reported: `pre_ledger_version` for pre-ledger completions, or `usage_not_recorded` for a v10 completion without a `usage` block. It is not zero-token usage. `usage_unavailable` is counted per node completion; command nodes are separately skipped as `none_by_design`.
 _Avoid_: Zero usage, estimated usage
 
 **Runs without evidence**:

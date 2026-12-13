@@ -11,7 +11,8 @@ import { buildAttemptRow, type StoredAttempt } from "./factory-records.ts";
 import { atomicJson, completionRecord, resultPath } from "./session-store.ts";
 import { serviceFixture } from "./test-support/chain-fixture.ts";
 import { verifyReadOnlyViewer } from "./test-support/factory-viewer-fixture.ts";
-import type { FactoryMetricsProjection } from "../factory/telemetry.ts";
+import type { FactoryMetricsProjection, OutcomeSummary } from "../factory/telemetry.ts";
+import type { ViewerOutcomeEntry } from "../factory/viewer/metrics.ts";
 import type { WorkerConfig } from "./session-store.ts";
 
 const typeboxUrl = `data:text/javascript,${encodeURIComponent('export const Type = new Proxy({}, {get: (_, name) => (...args) => ({kind: name, args})});')}`;
@@ -22,9 +23,24 @@ const { default: registerBootstrap } = await import("../bootstrap.ts");
 
 const sessionModel = { provider: "test-provider", id: "acceptance-model", thinkingLevel: "medium" as const };
 
-function removeSettlementDigest(attempt: StoredAttempt): StoredAttempt {
+function dropSettlementRecord(attempt: StoredAttempt): StoredAttempt {
 	const { record_digest: _recordDigest, ...fields } = attempt;
 	return buildAttemptRow({ ...fields, error: null });
+}
+
+function readSettlement(statePath: string, inputId: string) {
+	const db = new DatabaseSync(statePath, { readOnly: true });
+	try {
+		const row = db.prepare(`
+			SELECT i.disposition, i.record_digest AS input_digest, a.state, a.record_digest
+			FROM factory_inputs AS i JOIN factory_attempts AS a USING (factory_id, input_id)
+			WHERE i.input_id = ?
+		`).get(inputId);
+		assert.ok(row, "fixture must have an input with a persisted attempt");
+		return row;
+	} finally {
+		db.close();
+	}
 }
 
 async function responseJson(url: string, method = "GET") {
@@ -121,7 +137,7 @@ test("P2 end-to-end acceptance: one fixture factory drives metrics, outcome reco
 			"SELECT attempt_id, factory_id, input_id, bound_version, request_id, task_id, canonical_checkout, checkout_key, state, release_authorized, release_authorized_at, release_token_digest, release_nonce_digest, error, created_at, updated_at, record_digest FROM factory_attempts ORDER BY created_at ASC",
 		).all() as unknown as StoredAttempt[];
 		assert.equal(settledAttempts.length, 3);
-		const uncertainAttempt = removeSettlementDigest(settledAttempts[2]!);
+		const uncertainAttempt = dropSettlementRecord(settledAttempts[2]!);
 		db.prepare("UPDATE factory_attempts SET error = ?, record_digest = ? WHERE attempt_id = ?")
 			.run(uncertainAttempt.error, uncertainAttempt.record_digest, uncertainAttempt.attempt_id);
 	} finally {
@@ -189,13 +205,19 @@ test("P2 end-to-end acceptance: one fixture factory drives metrics, outcome reco
 		},
 	};
 
-	await command.handler(`outcome ${definition.name} ${settledInputs[0]!.input_id} merged accepted by integration fixture`, context);
+	const settledInputId = settledInputs[0]!.input_id;
+	const beforeOutcome = readSettlement(statePath, settledInputId);
+	assert.equal(beforeOutcome.disposition, "settled");
+	assert.equal(beforeOutcome.state, "settled");
+	await command.handler(`outcome ${definition.name} ${settledInputId} merged accepted by integration fixture`, context);
 	assert.equal(notifications.at(-1)?.[1], "info", notifications.at(-1)?.[0]);
 	assert.match(notifications.at(-1)![0], /Outcome recorded.*merged/);
-	assert.match(notifications.at(-1)![0], /Settlement state \(unchanged\): settled/);
+	assert.deepEqual(readSettlement(statePath, settledInputId), beforeOutcome, "recording an outcome must leave persisted settlement unchanged");
 	await command.handler(`outcome ${definition.name} ${unsettledInput.input_id} merged`, context);
-	assert.equal(notifications.at(-1)?.[1], "error");
-	assert.match(notifications.at(-1)![0], /only settled or cleared inputs accept outcome records/i);
+	assert.deepEqual(notifications.at(-1), [
+		`Cannot record outcome for input ${unsettledInput.input_id} in disposition "queued": only settled or cleared inputs accept outcome records`,
+		"error",
+	]);
 
 	await command.handler(`metrics ${definition.name}`, context);
 	assert.equal(notifications.at(-1)?.[1], "info", notifications.at(-1)?.[0]);
@@ -221,6 +243,8 @@ test("P2 end-to-end acceptance: one fixture factory drives metrics, outcome reco
 	assert.equal(json.token_ledger.usage_unavailable_count, 1);
 	assert.equal(json.token_ledger.usage_unavailable_by_reason.pre_ledger_version, 1);
 	assert.equal(json.token_ledger.recorded_attempts, 0, "v9 usage must never be reported as recorded or zero-token usage");
+	assert.equal(json.token_ledger.runs_without_evidence_count, 2);
+	assert.deepEqual(json.token_ledger.runs_without_evidence_by_reason, { session_dir_removed: 1, uncertain: 1 });
 	assert.equal(json.outcomes.settled_count, 3);
 	assert.equal(json.outcomes.with_outcome_count, 1);
 	assert.equal(json.outcomes.coverage_label, "3 settled, 1 with outcome");
@@ -248,7 +272,21 @@ test("P2 end-to-end acceptance: one fixture factory drives metrics, outcome reco
 			assert.equal(body.factory_id, definition.factory_id);
 			assert.deepEqual(body.metrics, json.metrics, "viewer card must use the command's shared projection for durable evidence");
 			assert.deepEqual(body.token_ledger, json.token_ledger);
-			assert.equal((body.outcomes as { coverage_label: string }).coverage_label, json.outcomes.coverage_label);
+			const { records, ...coverage } = body.outcomes as Omit<OutcomeSummary, "records"> & { records: ViewerOutcomeEntry[] };
+			const { records: commandRecords, ...commandCoverage } = json.outcomes;
+			assert.deepEqual(coverage, commandCoverage, "viewer and command must agree on the outcome coverage and kind counts");
+			assert.equal(records.length, commandRecords.length);
+			assert.equal(records.length, 1);
+			const [viewerRecord] = records;
+			const [commandRecord] = commandRecords;
+			assert.equal(viewerRecord.input_id, commandRecord.input_id);
+			assert.equal(viewerRecord.current.outcome, commandRecord.current.outcome);
+			assert.equal(viewerRecord.history_count, commandRecord.history_count);
+			for (const key of ["recorded_by", "record_digest", "outcome_id"] as const) {
+				assert.ok(Object.hasOwn(commandRecord.current, key), `command must carry ${key} for the privacy comparison`);
+				assert.ok(!Object.hasOwn(viewerRecord, key) && !Object.hasOwn(viewerRecord.current, key), `viewer must omit ${key}`);
+			}
+			assert.ok(!Object.hasOwn(viewerRecord, "history"), "viewer must omit raw history");
 			viewerPayload = body;
 
 			const post = await responseJson(`${viewer.url}/api/factories/${definition.factory_id}/metrics`, "POST");
