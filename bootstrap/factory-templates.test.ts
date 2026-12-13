@@ -576,4 +576,3 @@ test("inline persona schema rejects malformed entries and bundled catalog only r
 	assert.throws(() => validateDraftShape(base({ r: { system_prompt: "ok", skills: ["none"] } })), /"none"/);
 	assert.throws(() => validateDraftShape(base(JSON.parse('{"__proto__":{"system_prompt":"ok"}}'))), /__proto__/);
 });
-
