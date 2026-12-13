@@ -99,3 +99,604 @@ export function projectFactoryTelemetry(attempts: readonly TelemetryAttemptSourc
 		attempts: projected,
 	};
 }
+
+/**
+ * Typed unavailability reasons for P2 telemetry metrics.
+ * Store-only metrics emit the reasons below; ticket 03 extends this union for run-evidence metrics.
+ */
+export type MetricUnavailableReason =
+	| "no_contributors"
+	| "missing_timestamp"
+	| "invalid_timestamp"
+	| "negative_duration"
+	| "not_released"
+	| "not_settled"
+	| "evidence_unavailable"
+	| "uncertain";
+
+export type MetricTier = "store_only" | "run_evidence";
+
+export interface TelemetryMetric<T> {
+	readonly id: string;
+	readonly label: string;
+	readonly tier: MetricTier;
+	readonly available: boolean;
+	readonly status: "available" | "evidence_unavailable";
+	readonly value: T | null;
+	readonly sample_size: number;
+	readonly unavailable_count: number;
+	readonly unavailable_by_reason: Partial<Record<MetricUnavailableReason, number>>;
+}
+
+export interface RateMetric extends TelemetryMetric<number> {
+	readonly kind: "rate";
+	readonly numerator: number;
+	readonly denominator: number;
+}
+
+export interface DurationSummary {
+	readonly unit: "ms";
+	readonly mean_ms: number;
+	readonly min_ms: number;
+	readonly max_ms: number;
+	readonly total_ms: number;
+}
+
+export interface DurationMetric extends TelemetryMetric<DurationSummary> {
+	readonly kind: "duration";
+}
+
+export type BlockedHeadKind =
+	| "factory_held"
+	| "checkout_held"
+	| "stopped"
+	| "unmanaged"
+	| "preflight"
+	| "compatibility"
+	| "ceiling"
+	| "uncertain";
+
+export interface BlockedHeadBucket extends DurationMetric {
+	readonly blocking_kind: BlockedHeadKind;
+}
+
+export interface BlockedHeadMetric extends DurationMetric {
+	readonly by_kind: Record<string, BlockedHeadBucket>;
+}
+
+/** Structural input for read-only store-only metrics (matches `Inspection` without importing storage/operations). */
+export interface FactoryMetricsInputSource {
+	readonly input_id: string;
+	readonly accepted_at: string;
+	readonly disposition: string;
+}
+
+export interface FactoryMetricsAttemptSource {
+	readonly attempt_id: string;
+	readonly input_id: string;
+	readonly state: string;
+	readonly release_authorized: boolean;
+	readonly release_authorized_at: string | null;
+	readonly created_at: string;
+	readonly updated_at: string;
+	readonly uncertainty?: readonly string[];
+	readonly settlement?: {
+		readonly settled?: boolean;
+		readonly settled_at?: string;
+		readonly released_holds?: {
+			readonly factory_held_at?: string;
+			readonly checkout_held_at?: string;
+		};
+	};
+	readonly clearance?: {
+		readonly cleared_at?: string;
+		readonly released_holds?: {
+			readonly factory_held_at?: string;
+			readonly checkout_held_at?: string;
+		};
+	};
+}
+
+export interface FactoryMetricsRequestSource {
+	readonly request_id: string;
+	readonly attempt_id?: string;
+	readonly exhaustion?: unknown;
+	readonly reconciliation?: string;
+}
+
+export interface FactoryMetricsSource {
+	readonly factory: {
+		readonly factory_id: string;
+		readonly name: string;
+	};
+	readonly deleted?: boolean;
+	readonly queue: readonly FactoryMetricsInputSource[];
+	readonly attempts: readonly FactoryMetricsAttemptSource[];
+	readonly capacity: {
+		readonly blocking_hold?: {
+			readonly scope: "factory" | "checkout" | "both";
+			readonly held_at: string;
+		};
+	};
+	readonly head_status: {
+		readonly eligible: boolean;
+		readonly blocking_kind?: string;
+	};
+	readonly requests?: readonly FactoryMetricsRequestSource[];
+	readonly request_evidence_error?: string;
+}
+
+export interface FactoryMetricsProjection {
+	readonly report_only: true;
+	readonly schema_version: 1;
+	readonly factory_id: string;
+	readonly factory_name: string;
+	readonly generated_at: string;
+	readonly deleted?: boolean;
+	readonly metrics: {
+		readonly queue_wait: DurationMetric;
+		readonly cycle_time: DurationMetric;
+		readonly blocked_head_time: BlockedHeadMetric;
+		readonly exhaustion_rate: RateMetric;
+		readonly operator_clearance_rate: RateMetric;
+	};
+}
+
+const KNOWN_BLOCKED_HEAD_KINDS = new Set<string>([
+	"factory_held",
+	"checkout_held",
+	"stopped",
+	"unmanaged",
+	"preflight",
+	"compatibility",
+	"ceiling",
+	"uncertain",
+]);
+
+function addUnavailable(
+	map: Partial<Record<MetricUnavailableReason, number>>,
+	reason: MetricUnavailableReason,
+	count = 1,
+): void {
+	if (count <= 0) return;
+	map[reason] = (map[reason] ?? 0) + count;
+}
+
+function sumUnavailable(map: Partial<Record<MetricUnavailableReason, number>>): number {
+	let total = 0;
+	for (const count of Object.values(map)) {
+		if (typeof count === "number") total += count;
+	}
+	return total;
+}
+
+function parseTimestampMs(raw: string | null | undefined): { ok: true; ms: number } | { ok: false; reason: "missing_timestamp" | "invalid_timestamp" } {
+	if (raw === null || raw === undefined || raw.trim() === "") {
+		return { ok: false, reason: "missing_timestamp" };
+	}
+	const ms = Date.parse(raw);
+	if (!Number.isFinite(ms)) {
+		return { ok: false, reason: "invalid_timestamp" };
+	}
+	return { ok: true, ms };
+}
+
+function computeDuration(startRaw: string | null | undefined, endRaw: string | null | undefined): { ok: true; ms: number } | { ok: false; reason: MetricUnavailableReason } {
+	const start = parseTimestampMs(startRaw);
+	if (!start.ok) return start;
+	const end = parseTimestampMs(endRaw);
+	if (!end.ok) return end;
+	if (end.ms < start.ms) return { ok: false, reason: "negative_duration" };
+	return { ok: true, ms: end.ms - start.ms };
+}
+
+function buildDurationMetric(
+	id: string,
+	label: string,
+	tier: MetricTier,
+	samples: readonly number[],
+	unavailableByReason: Partial<Record<MetricUnavailableReason, number>>,
+): DurationMetric {
+	const unavailableCount = sumUnavailable(unavailableByReason);
+	if (samples.length === 0) {
+		return {
+			id,
+			label,
+			tier,
+			kind: "duration",
+			available: false,
+			status: "evidence_unavailable",
+			value: null,
+			sample_size: 0,
+			unavailable_count: unavailableCount,
+			unavailable_by_reason: unavailableByReason,
+		};
+	}
+	let min = samples[0];
+	let max = samples[0];
+	let total = 0;
+	for (const value of samples) {
+		if (value < min) min = value;
+		if (value > max) max = value;
+		total += value;
+	}
+	return {
+		id,
+		label,
+		tier,
+		kind: "duration",
+		available: true,
+		status: "available",
+		value: {
+			unit: "ms",
+			mean_ms: total / samples.length,
+			min_ms: min,
+			max_ms: max,
+			total_ms: total,
+		},
+		sample_size: samples.length,
+		unavailable_count: unavailableCount,
+		unavailable_by_reason: unavailableByReason,
+	};
+}
+
+function buildRateMetric(
+	id: string,
+	label: string,
+	tier: MetricTier,
+	numerator: number,
+	denominator: number,
+	unavailableByReason: Partial<Record<MetricUnavailableReason, number>>,
+): RateMetric {
+	const unavailableCount = sumUnavailable(unavailableByReason);
+	if (denominator === 0) {
+		return {
+			id,
+			label,
+			tier,
+			kind: "rate",
+			available: false,
+			status: "evidence_unavailable",
+			value: null,
+			sample_size: 0,
+			numerator: 0,
+			denominator: 0,
+			unavailable_count: unavailableCount,
+			unavailable_by_reason: unavailableByReason,
+		};
+	}
+	return {
+		id,
+		label,
+		tier,
+		kind: "rate",
+		available: true,
+		status: "available",
+		value: numerator / denominator,
+		sample_size: denominator,
+		numerator,
+		denominator,
+		unavailable_count: unavailableCount,
+		unavailable_by_reason: unavailableByReason,
+	};
+}
+
+function isTerminalAttempt(attempt: FactoryMetricsAttemptSource): boolean {
+	return attempt.state === "settled"
+		|| attempt.state === "cleared"
+		|| attempt.settlement?.settled === true
+		|| attempt.clearance !== undefined;
+}
+
+function resolveTerminalTimestamp(attempt: FactoryMetricsAttemptSource): string | null | undefined {
+	return attempt.settlement?.settled_at ?? attempt.clearance?.cleared_at ?? attempt.updated_at;
+}
+
+function resolveNowIso(now?: Date | string | number): { iso: string; ms: number } {
+	if (now instanceof Date) {
+		const ms = now.getTime();
+		if (Number.isFinite(ms)) return { iso: now.toISOString(), ms };
+	} else if (typeof now === "number") {
+		if (Number.isFinite(now)) return { iso: new Date(now).toISOString(), ms: now };
+	} else if (typeof now === "string") {
+		const ms = Date.parse(now);
+		if (Number.isFinite(ms)) return { iso: new Date(ms).toISOString(), ms };
+	}
+	const fallback = Date.now();
+	return { iso: new Date(fallback).toISOString(), ms: fallback };
+}
+
+/**
+ * Pure, read-only projection of store-only factory metrics.
+ * Accepts already-verified factory inspection data without opening SQLite or calling any repair-capable status path.
+ */
+export function projectFactoryMetrics(
+	source: FactoryMetricsSource,
+	options?: { now?: Date | string | number },
+): FactoryMetricsProjection {
+	const { iso: generatedAt } = resolveNowIso(options?.now);
+
+	const attemptsByInput = new Map<string, FactoryMetricsAttemptSource[]>();
+	for (const attempt of source.attempts) {
+		const list = attemptsByInput.get(attempt.input_id);
+		if (list) list.push(attempt);
+		else attemptsByInput.set(attempt.input_id, [attempt]);
+	}
+
+	// 1. Queue wait: input.accepted_at -> earliest released attempt.release_authorized_at
+	const queueWaitSamples: number[] = [];
+	const queueWaitUnavailable: Partial<Record<MetricUnavailableReason, number>> = {};
+	for (const input of source.queue) {
+		const attempts = attemptsByInput.get(input.input_id) ?? [];
+		const released = attempts.filter(a => a.release_authorized);
+		if (released.length === 0) {
+			addUnavailable(queueWaitUnavailable, "not_released");
+			continue;
+		}
+		const ordered = [...released].sort((a, b) => {
+			const ta = Date.parse(a.release_authorized_at ?? a.created_at);
+			const tb = Date.parse(b.release_authorized_at ?? b.created_at);
+			if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return ta - tb;
+			return a.attempt_id.localeCompare(b.attempt_id);
+		});
+		const duration = computeDuration(input.accepted_at, ordered[0].release_authorized_at);
+		if (duration.ok) queueWaitSamples.push(duration.ms);
+		else addUnavailable(queueWaitUnavailable, duration.reason);
+	}
+	const queueWait = buildDurationMetric(
+		"queue_wait",
+		"Queue wait",
+		"store_only",
+		queueWaitSamples,
+		queueWaitUnavailable,
+	);
+
+	// 2. Cycle time: input.accepted_at -> terminal attempt settled_at / cleared_at / updated_at
+	const cycleTimeSamples: number[] = [];
+	const cycleTimeUnavailable: Partial<Record<MetricUnavailableReason, number>> = {};
+	for (const input of source.queue) {
+		const attempts = attemptsByInput.get(input.input_id) ?? [];
+		const terminal = attempts.filter(isTerminalAttempt);
+		if (terminal.length === 0) {
+			addUnavailable(cycleTimeUnavailable, "not_settled");
+			continue;
+		}
+		const latest = [...terminal].sort((a, b) => {
+			const ta = Date.parse(resolveTerminalTimestamp(a) ?? a.updated_at);
+			const tb = Date.parse(resolveTerminalTimestamp(b) ?? b.updated_at);
+			if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return tb - ta;
+			return b.attempt_id.localeCompare(a.attempt_id);
+		})[0];
+		const duration = computeDuration(input.accepted_at, resolveTerminalTimestamp(latest));
+		if (duration.ok) cycleTimeSamples.push(duration.ms);
+		else addUnavailable(cycleTimeUnavailable, duration.reason);
+	}
+	const cycleTime = buildDurationMetric(
+		"cycle_time",
+		"Cycle time",
+		"store_only",
+		cycleTimeSamples,
+		cycleTimeUnavailable,
+	);
+
+	// 3. Blocked-head time by blocking kind
+	const blockedSamplesAll: number[] = [];
+	const blockedUnavailableAll: Partial<Record<MetricUnavailableReason, number>> = {};
+	const bucketSamples = new Map<BlockedHeadKind, number[]>();
+	const bucketUnavailable = new Map<BlockedHeadKind, Partial<Record<MetricUnavailableReason, number>>>();
+	const recordBucketSample = (kind: BlockedHeadKind, ms: number) => {
+		blockedSamplesAll.push(ms);
+		const arr = bucketSamples.get(kind);
+		if (arr) arr.push(ms);
+		else bucketSamples.set(kind, [ms]);
+	};
+	const recordBucketUnavailable = (kind: BlockedHeadKind, reason: MetricUnavailableReason) => {
+		addUnavailable(blockedUnavailableAll, reason);
+		let map = bucketUnavailable.get(kind);
+		if (!map) {
+			map = {};
+			bucketUnavailable.set(kind, map);
+		}
+		addUnavailable(map, reason);
+	};
+
+	for (const attempt of source.attempts) {
+		const holds = attempt.clearance?.released_holds ?? attempt.settlement?.released_holds;
+		if (!holds) continue;
+		const endRaw = attempt.clearance?.cleared_at ?? attempt.settlement?.settled_at ?? attempt.updated_at;
+		if (holds.factory_held_at !== undefined) {
+			const dur = computeDuration(holds.factory_held_at, endRaw);
+			if (dur.ok) recordBucketSample("factory_held", dur.ms);
+			else recordBucketUnavailable("factory_held", dur.reason);
+		}
+		if (holds.checkout_held_at !== undefined) {
+			const dur = computeDuration(holds.checkout_held_at, endRaw);
+			if (dur.ok) recordBucketSample("checkout_held", dur.ms);
+			else recordBucketUnavailable("checkout_held", dur.reason);
+		}
+	}
+
+	const activeHold = source.capacity.blocking_hold;
+	if (activeHold) {
+		const activeKind: BlockedHeadKind = activeHold.scope === "checkout" ? "checkout_held" : "factory_held";
+		const dur = computeDuration(activeHold.held_at, generatedAt);
+		if (dur.ok) recordBucketSample(activeKind, dur.ms);
+		else recordBucketUnavailable(activeKind, dur.reason);
+	}
+
+	const headKind = source.head_status.blocking_kind;
+	if (!source.head_status.eligible && headKind && headKind !== "empty" && KNOWN_BLOCKED_HEAD_KINDS.has(headKind)) {
+		const typedKind = headKind as BlockedHeadKind;
+		if (!activeHold && !bucketSamples.has(typedKind) && !bucketUnavailable.has(typedKind)) {
+			recordBucketUnavailable(typedKind, "missing_timestamp");
+		}
+	}
+
+	const byKind: Record<string, BlockedHeadBucket> = {};
+	const allKinds = [...new Set<BlockedHeadKind>([...bucketSamples.keys(), ...bucketUnavailable.keys()])].sort();
+	for (const kind of allKinds) {
+		const base = buildDurationMetric(
+			`blocked_head_time.${kind}`,
+			`Blocked head (${kind})`,
+			"store_only",
+			bucketSamples.get(kind) ?? [],
+			bucketUnavailable.get(kind) ?? {},
+		);
+		byKind[kind] = { ...base, blocking_kind: kind };
+	}
+
+	const blockedHeadBase = buildDurationMetric(
+		"blocked_head_time",
+		"Blocked-head time",
+		"store_only",
+		blockedSamplesAll,
+		blockedUnavailableAll,
+	);
+	const blockedHeadTime: BlockedHeadMetric = { ...blockedHeadBase, by_kind: byKind };
+
+	// 4. Exhaustion rate (over released attempts; requires requests projection without errors)
+	const exhaustionUnavailable: Partial<Record<MetricUnavailableReason, number>> = {};
+	let exhaustionNumerator = 0;
+	let exhaustionDenominator = 0;
+	const hasRequestsProjection = source.requests !== undefined && !source.request_evidence_error;
+	const requestsByAttempt = new Map<string, FactoryMetricsRequestSource[]>();
+	if (hasRequestsProjection) {
+		for (const req of source.requests!) {
+			if (!req.attempt_id) continue;
+			const arr = requestsByAttempt.get(req.attempt_id);
+			if (arr) arr.push(req);
+			else requestsByAttempt.set(req.attempt_id, [req]);
+		}
+	}
+	for (const attempt of source.attempts) {
+		if (!attempt.release_authorized) {
+			addUnavailable(exhaustionUnavailable, "not_released");
+			continue;
+		}
+		if (!hasRequestsProjection) {
+			addUnavailable(exhaustionUnavailable, "evidence_unavailable");
+			continue;
+		}
+		const reqs = requestsByAttempt.get(attempt.attempt_id) ?? [];
+		if (reqs.some(r => r.reconciliation === "uncertain")) {
+			addUnavailable(exhaustionUnavailable, "uncertain");
+			continue;
+		}
+		exhaustionDenominator += 1;
+		if (reqs.some(r => r.exhaustion !== undefined || r.request_id.startsWith("exhaust_"))) {
+			exhaustionNumerator += 1;
+		}
+	}
+	const exhaustionRate = buildRateMetric(
+		"exhaustion_rate",
+		"Exhaustion rate",
+		"store_only",
+		exhaustionNumerator,
+		exhaustionDenominator,
+		exhaustionUnavailable,
+	);
+
+	// 5. Operator clearance rate (cleared / terminal attempts)
+	const clearanceUnavailable: Partial<Record<MetricUnavailableReason, number>> = {};
+	let clearanceNumerator = 0;
+	let clearanceDenominator = 0;
+	for (const attempt of source.attempts) {
+		if (!isTerminalAttempt(attempt)) {
+			if (attempt.uncertainty?.length) addUnavailable(clearanceUnavailable, "uncertain");
+			else addUnavailable(clearanceUnavailable, "not_settled");
+			continue;
+		}
+		clearanceDenominator += 1;
+		if (attempt.state === "cleared" || attempt.clearance !== undefined) {
+			clearanceNumerator += 1;
+		}
+	}
+	const operatorClearanceRate = buildRateMetric(
+		"operator_clearance_rate",
+		"Operator clearance rate",
+		"store_only",
+		clearanceNumerator,
+		clearanceDenominator,
+		clearanceUnavailable,
+	);
+
+	return {
+		report_only: true,
+		schema_version: 1,
+		factory_id: source.factory.factory_id,
+		factory_name: source.factory.name,
+		generated_at: generatedAt,
+		...(source.deleted ? { deleted: true } : {}),
+		metrics: {
+			queue_wait: queueWait,
+			cycle_time: cycleTime,
+			blocked_head_time: blockedHeadTime,
+			exhaustion_rate: exhaustionRate,
+			operator_clearance_rate: operatorClearanceRate,
+		},
+	};
+}
+
+function formatDurationMs(ms: number): string {
+	if (ms < 1000) return `${Math.round(ms)}ms`;
+	if (ms < 60_000) return `${(ms / 1000).toFixed(1)}s`;
+	if (ms < 3_600_000) return `${(ms / 60_000).toFixed(1)}m`;
+	return `${(ms / 3_600_000).toFixed(1)}h`;
+}
+
+function formatUnavailable(metric: TelemetryMetric<unknown>): string {
+	if (metric.unavailable_count === 0) return "";
+	const reasons = Object.entries(metric.unavailable_by_reason)
+		.filter(([, count]) => typeof count === "number" && count > 0)
+		.sort(([a], [b]) => a.localeCompare(b))
+		.map(([reason, count]) => `${reason}: ${count}`)
+		.join(", ");
+	return reasons ? `unavailable=${metric.unavailable_count} [${reasons}]` : `unavailable=${metric.unavailable_count}`;
+}
+
+function formatDurationLine(metric: DurationMetric, indent = ""): string {
+	const unavail = formatUnavailable(metric);
+	if (!metric.available || metric.value === null) {
+		return unavail
+			? `${indent}${metric.label}: evidence unavailable (${unavail})`
+			: `${indent}${metric.label}: evidence unavailable`;
+	}
+	const { mean_ms, min_ms, max_ms, total_ms } = metric.value;
+	const parts = [
+		`min ${formatDurationMs(min_ms)}`,
+		`max ${formatDurationMs(max_ms)}`,
+		`total ${formatDurationMs(total_ms)}`,
+		`n=${metric.sample_size}`,
+		...(unavail ? [unavail] : ["unavailable=0"]),
+	];
+	return `${indent}${metric.label}: mean ${formatDurationMs(mean_ms)} (${parts.join(", ")})`;
+}
+
+function formatRateLine(metric: RateMetric): string {
+	const unavail = formatUnavailable(metric);
+	if (!metric.available || metric.value === null) {
+		return unavail
+			? `${metric.label}: evidence unavailable (${unavail})`
+			: `${metric.label}: evidence unavailable`;
+	}
+	const pct = `${(metric.value * 100).toFixed(1)}%`;
+	const tail = unavail || "unavailable=0";
+	return `${metric.label}: ${pct} (${metric.numerator}/${metric.denominator}, ${tail})`;
+}
+
+/** Formats a `FactoryMetricsProjection` into a readable plain-text report. */
+export function formatFactoryMetricsReport(projection: FactoryMetricsProjection): string {
+	const { metrics } = projection;
+	const lines = [
+		`Factory metrics: ${projection.factory_name} (${projection.factory_id})`,
+		formatDurationLine(metrics.queue_wait),
+		formatDurationLine(metrics.cycle_time),
+		formatDurationLine(metrics.blocked_head_time),
+	];
+	for (const key of Object.keys(metrics.blocked_head_time.by_kind).sort()) {
+		lines.push(formatDurationLine(metrics.blocked_head_time.by_kind[key], "  "));
+	}
+	lines.push(formatRateLine(metrics.exhaustion_rate));
+	lines.push(formatRateLine(metrics.operator_clearance_rate));
+	return lines.join("\n");
+}

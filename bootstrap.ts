@@ -20,6 +20,7 @@ import { applyExtensionDefaults } from "./themeMap.ts";
 import { openBriefEditor } from "./factory/editor.ts";
 import { buildQueueView, formatQueueTable } from "./factory/queue.ts";
 import { createFactoryQueueScheduler } from "./factory/scheduler.ts";
+import { formatFactoryMetricsReport, projectFactoryMetrics } from "./factory/telemetry.ts";
 import { listBundledTemplates, materializeTemplateDraft } from "./factory/templates.ts";
 import { getFactoryViewerStatus, startFactoryViewer, stopFactoryViewer } from "./factory/viewer-command.ts";
 import { VERSION_PATTERN } from "./bootstrap/factory-records.ts";
@@ -291,12 +292,12 @@ export default function (pi: ExtensionAPI) {
 
 	const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 	const FACTORY_SUBCOMMANDS = [
-		"list", "inspect", "queue", "receipt", "viewer", "publish", "update", "restore", "resume", "takeover",
+		"list", "inspect", "queue", "metrics", "receipt", "viewer", "publish", "update", "restore", "resume", "takeover",
 		"stop", "discard", "delete", "submit", "launch", "retry", "cancel", "settle", "clear", "redeliver",
 		"requests", "respond", "wake", "proposals", "review-proposal", "retire-constraint", "resolve-conflict",
 	] as const;
 	const FACTORY_TARGET_SUBCOMMANDS = new Set<string>(FACTORY_SUBCOMMANDS.filter(action => action !== "list" && action !== "publish" && action !== "viewer"));
-	const FACTORY_READONLY_TARGET_SUBCOMMANDS = new Set<string>(["inspect", "queue", "receipt", "requests", "proposals"]);
+	const FACTORY_READONLY_TARGET_SUBCOMMANDS = new Set<string>(["inspect", "queue", "metrics", "receipt", "requests", "proposals"]);
 
 	/**
 	 * Resolve a user/tool-supplied factory token (UUID factory_id or exact case-sensitive factory name)
@@ -824,6 +825,17 @@ export default function (pi: ExtensionAPI) {
 					const inspection = factory({ action: "inspect", factory_id: factoryId });
 					const queueView = buildQueueView(inspection, filterFlag === "open");
 					ctx.ui.notify(asJson ? JSON.stringify(queueView, null, 2) : formatQueueTable(queueView), "info");
+					return;
+				}
+				if (action === "metrics") {
+					if (rest.length < 1 || rest.length > 2 || (rest.length === 2 && rest[1] !== "--json")) {
+						throw new Error("Usage: /factory metrics <factory> [--json]");
+					}
+					const asJson = rest[1] === "--json";
+					const { factoryId } = resolveFactoryTarget(rest[0]);
+					const inspection = factory({ action: "inspect", factory_id: factoryId });
+					const metrics = projectFactoryMetrics(inspection);
+					ctx.ui.notify(asJson ? JSON.stringify(metrics, null, 2) : formatFactoryMetricsReport(metrics), "info");
 					return;
 				}
 				if (action === "receipt") {
@@ -1467,7 +1479,7 @@ export default function (pi: ExtensionAPI) {
 					ctx.ui.notify(JSON.stringify({ ...summaryResult, manifest: publicManifest(manifest) }, null, 2), "info");
 					return;
 				}
-				throw new Error("Usage: /factory [list | inspect <factory> [version] | queue <factory> [--open | --all] [--json] | receipt <factory> <reference> | viewer [stop | status] | publish | update <factory> | restore <factory> <version> | resume <factory> | takeover <factory> | stop <factory> | discard <factory> <input-id> | delete <factory> | submit <factory> [reference] | launch <factory> | retry <factory> <input-id> <previous-attempt-id> | cancel <factory> | settle <factory> | clear <factory> | redeliver <factory> <successor-node> [source-node] | requests <factory> | respond <factory> <request-id> | wake <factory> <request-id> | proposals <factory> | review-proposal <factory> <proposal-id> | retire-constraint <factory> <constraint-id> | resolve-conflict <factory> <proposal-id>]");
+				throw new Error("Usage: /factory [list | inspect <factory> [version] | queue <factory> [--open | --all] [--json] | metrics <factory> [--json] | receipt <factory> <reference> | viewer [stop | status] | publish | update <factory> | restore <factory> <version> | resume <factory> | takeover <factory> | stop <factory> | discard <factory> <input-id> | delete <factory> | submit <factory> [reference] | launch <factory> | retry <factory> <input-id> <previous-attempt-id> | cancel <factory> | settle <factory> | clear <factory> | redeliver <factory> <successor-node> [source-node] | requests <factory> | respond <factory> <request-id> | wake <factory> <request-id> | proposals <factory> | review-proposal <factory> <proposal-id> | retire-constraint <factory> <constraint-id> | resolve-conflict <factory> <proposal-id>]");
 			} catch (error) { ctx.ui.notify(errorMessage(error), "error"); } finally {
 				invalidateCompletionCache();
 				// Observe durable evidence only; never resume management to enable a tool.

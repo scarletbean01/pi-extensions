@@ -1738,7 +1738,7 @@ test("every mutating /factory command and factory_propose_constraint refuses a d
 		"retire-constraint": target => `retire-constraint ${target} c-none`,
 		"resolve-conflict": target => `resolve-conflict ${target} cprop_none`,
 	};
-	const nonMutatingSubcommands = new Set(["list", "inspect", "queue", "receipt", "viewer", "requests", "proposals", "publish", "delete"]);
+	const nonMutatingSubcommands = new Set(["list", "inspect", "queue", "metrics", "receipt", "viewer", "requests", "proposals", "publish", "delete"]);
 
 	for (const sub of discoveredSubcommands) {
 		assert.ok(
