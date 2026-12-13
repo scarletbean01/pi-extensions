@@ -4,17 +4,17 @@
 
 **Blocked by:** 01, 02
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] The runner seam gains a `headless_process` launch mode; no Host pane is opened and liveness is still decided from durable records, never Host state.
-- [ ] A scripted fake harness binary (on the executable path in tests) emits scripted event streams and can misbehave on demand; it lives in the test support directory.
-- [ ] Standard input is closed for the harness; a fake that waits for end-of-input does not hang.
-- [ ] Environment is the base allowlist plus only the adapter's declared authentication variables; known token variables are scrubbed and interactive git prompting is disabled.
-- [ ] The delegate's Execution handle is persisted before the harness starts.
-- [ ] Each attempt writes the full event stream to a transcript file in the attempt directory with no output-capture cap (an oversized multi-turn stream is not truncated) and records its digest.
-- [ ] Outcome is derived from the terminal event, never from the exit code alone.
-- [ ] `v12` manifest/completion envelope lists active runner kinds and extension sub-versions and carries `delegate_evidence` sub-version 1: harness, CLI version, session identifier, transcript path and digest, normalized usage (uncached input, cached input, cache-write, output tokens, model; unknown fields null; model not reported recorded as the configured model and marked configured), error class, permission posture.
-- [ ] Readers fail closed on unknown extension sub-versions; runs at older versions load unchanged; the factory store takes no bump; `v12` is only written when a delegate is active.
-- [ ] Every `completion_channel` declaration is `stdout_stream` for the stub.
-- [ ] Tests assert externally observable behavior only (attempt directory, `WorkerCompletion`, Execution handle, exit behavior).
-- [ ] Behavior described in `bootstrap/README.md`, `bootstrap/HOST.md` and `docs/` is updated where this ticket changes it (completion format, launch mode), and stale claims are removed.
+- [x] `headless_process`: the all-delegate launch test rejects any Host contact and verifies readiness and completion from durable records.
+- [x] `bootstrap/test-support/fake-delegate-harness` emits scripted events and can hang, wait for stdin, or emit malformed results.
+- [x] A fake waiting for stdin EOF finishes successfully.
+- [x] The fake observes declared auth, disabled Git prompting, and no ambient token or arbitrary environment variables.
+- [x] At harness entry, the fake reads the already-published identity-bound handle for its PID.
+- [x] The oversized multi-turn fixture compares exact transcript bytes and digest; the revision fixture verifies distinct attempt paths.
+- [x] Both exit-code disagreements are covered: terminal success/nonzero exit and failed, malformed or missing terminal result/zero exit.
+- [x] The manifest and completion advertise active runner kinds and v1 delegate evidence; the tracer asserts the persisted evidence fields, null usage and configured model fallback.
+- [x] Unknown manifest/completion extension versions and payload versions are rejected; legacy completion still reads, and non-delegate tests continue to use existing formats. No Factory store bump.
+- [x] The stub declares `stdout_stream` and its terminal event controls completion.
+- [x] Tests assert observable artifacts, runner process outcome, Host contact, and persisted completion only, not adapter parsing steps.
+- [x] `bootstrap/README.md`, `bootstrap/HOST.md`, `GRAPH-SPEC.md`, and ADR 0015 describe the runtime tracer and `v12` evidence.

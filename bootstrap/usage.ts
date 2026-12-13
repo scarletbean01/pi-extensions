@@ -4,6 +4,8 @@
  * No currency cost, price tables, or money figures are stored or computed here.
  */
 
+import { DELEGATE_VERSION } from "./delegate-evidence.ts";
+
 export const COMPLETION_USAGE_VERSION = 10;
 
 export interface CompletionUsage {
@@ -160,12 +162,12 @@ export function parseCompletionUsage(raw: unknown): CompletionUsage {
  */
 export function readCompletionUsage(
 	completion: { version?: number; usage?: CompletionUsage; result: { command_evidence?: unknown } },
-	nodeKind?: "agent" | "command",
+	nodeKind?: "agent" | "command" | "delegate",
 ): CompletionUsageState {
 	if (nodeKind === "command" || completion.result.command_evidence !== undefined) {
 		return { status: "none_by_design", reason: "command_node" };
 	}
-	if (completion.version === COMPLETION_USAGE_VERSION && completion.usage !== undefined) {
+	if ((completion.version === COMPLETION_USAGE_VERSION || completion.version === DELEGATE_VERSION) && completion.usage !== undefined) {
 		return { status: "recorded", usage: completion.usage };
 	}
 	if ((completion.version ?? 1) < COMPLETION_USAGE_VERSION) {

@@ -1,0 +1,68 @@
+import type { DelegateConfig } from "./delegate-config.ts";
+import { isAbsolute } from "node:path";
+
+export const DELEGATE_VERSION = 12;
+export const DELEGATE_EXTENSIONS = Object.freeze({ delegate_evidence: 1 as const });
+export type RunnerKind = "agent" | "command" | "delegate";
+export interface DelegateEnvelope {
+	runner_kinds?: RunnerKind[];
+	runner_extensions?: typeof DELEGATE_EXTENSIONS;
+}
+
+export interface DelegateEvidence {
+	version: 1;
+	harness: DelegateConfig["harness"];
+	cli_version: string | null;
+	session_id: string | null;
+	transcript_path: string;
+	transcript_sha256: string;
+	usage: {
+		input_tokens: number | null;
+		cached_input_tokens: number | null;
+		cache_write_tokens: number | null;
+		output_tokens: number | null;
+		model: string | null;
+		model_source: "configured" | "reported" | null;
+	};
+	error_class: string | null;
+	permission_posture: DelegateConfig["permission_posture"];
+}
+
+export function delegateRecord(value: unknown): value is Record<string, unknown> {
+	return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+export function checkDelegateEnvelope(raw: Record<string, unknown>, version: number, kinds?: readonly RunnerKind[]) {
+	if (version !== DELEGATE_VERSION) {
+		if (raw.runner_extensions !== undefined || raw.runner_kinds !== undefined || raw.delegate_evidence !== undefined) throw new Error("Runner extensions require version 12");
+		return;
+	}
+	const declared: unknown[] = Array.isArray(raw.runner_kinds) ? raw.runner_kinds : [];
+	if (!declared.includes("delegate") || new Set(declared).size !== declared.length || declared.some(kind => kind !== "agent" && kind !== "command" && kind !== "delegate")) {
+		throw new Error("Version 12 requires valid runner_kinds including delegate");
+	}
+	if (kinds && (new Set(kinds).size !== declared.length || kinds.some(kind => !declared.includes(kind)))) throw new Error("runner_kinds do not match configured nodes");
+	if (!delegateRecord(raw.runner_extensions) || Object.keys(raw.runner_extensions).length !== 1 || raw.runner_extensions.delegate_evidence !== 1) {
+		throw new Error("Unsupported runner extension versions");
+	}
+}
+
+export function tokenCount(value: unknown): number | null {
+	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+export function checkDelegateEvidence(raw: unknown): void {
+	const nullableString = (value: unknown) => value === null || (typeof value === "string" && value.length > 0);
+	if (!delegateRecord(raw) || raw.version !== 1 || (raw.harness !== "claude" && raw.harness !== "codex") ||
+		!nullableString(raw.cli_version) || !nullableString(raw.session_id) || !nullableString(raw.error_class) ||
+		(raw.permission_posture !== "scoped" && raw.permission_posture !== "bypass") ||
+		typeof raw.transcript_path !== "string" || isAbsolute(raw.transcript_path) || raw.transcript_path.split(/[\\/]/).some(part => !part || part === "." || part === "..") ||
+		typeof raw.transcript_sha256 !== "string" || !/^[a-f0-9]{64}$/.test(raw.transcript_sha256) || !delegateRecord(raw.usage)) {
+		throw new Error("Unsupported or malformed delegate_evidence");
+	}
+	const usage = raw.usage;
+	if (!nullableString(usage.model) || (usage.model === null ? usage.model_source !== null : usage.model_source !== "configured" && usage.model_source !== "reported") ||
+		[usage.input_tokens, usage.cached_input_tokens, usage.cache_write_tokens, usage.output_tokens].some(value => value !== null && tokenCount(value) === null)) {
+		throw new Error("Malformed delegate_evidence usage");
+	}
+}

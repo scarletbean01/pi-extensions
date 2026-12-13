@@ -1,4 +1,5 @@
 /** Pure contract and static capability declarations for the generic Node runner host. */
+import type { DelegateEvidence } from "./delegate-evidence.ts";
 import type { HostExecutor } from "./host.ts";
 import type { createHost } from "./host.ts";
 import type { tryPaneWake } from "./pane-wake.ts";
@@ -96,6 +97,13 @@ export interface NodeRunnerProcessOutcome {
 export interface NodeRunnerClassification {
 	result: BootstrapResult;
 	commandEvidence?: CommandEvidence;
+	delegateEvidence?: DelegateEvidence;
+}
+
+export interface NodeRunnerEventStream {
+	inactivityMs: number;
+	onLine(line: string): boolean;
+	finish(outcome: NodeRunnerProcessOutcome, transcript: Pick<DelegateEvidence, "transcript_path" | "transcript_sha256">): NodeRunnerClassification;
 }
 
 /** Pure adapter loaded by the generic Node runner host. Adapters never spawn, signal, or reap processes. */
@@ -105,6 +113,7 @@ export interface NodeRunnerAdapter {
 	readonly capabilities: NodeRunnerCapabilities;
 	validateConfig(config: WorkerConfig): void;
 	buildInvocation(config: WorkerConfig, context: NodeRunnerInvocationContext): NodeRunnerInvocation;
+	openEventStream?(config: WorkerConfig): NodeRunnerEventStream;
 	buildEvidence?(config: WorkerConfig, invocation: NodeRunnerInvocation, outcome: NodeRunnerProcessOutcome): CommandEvidence | undefined;
 	classifyOutcome(
 		config: WorkerConfig,

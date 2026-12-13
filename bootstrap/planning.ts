@@ -15,6 +15,7 @@ import { DEFAULT_CANCEL_GRACE_MS, DEFAULT_DEPENDENCY_WAIT_MS, DEFAULT_LIVENESS_M
 import { mergeBriefConstraints, type LearnedConstraintsSnapshot, type LearnedConstraintsSummary } from "./constraints.ts";
 import { canonicalJson, resolvePublishableRequiredArtifactPath, resolveStandaloneRequiredArtifactPath, validateOutputContractSyntax, type OutputContract } from "./contracts.ts";
 import { planDecisions, validateGraphLimits, type DecisionPlan, type PlannedDecision, type RequestedDecision } from "./decisions.ts";
+import { STUB_DELEGATE_FLAG, stubDelegateAdapter } from "./delegate-stub.ts";
 import { normalizeDelegateConfig, type DelegateConfig, type DelegatePlanOptions } from "./delegate-config.ts";
 import { validateInterventionPolicy, type InterventionPolicy } from "./intervention.ts";
 import { closedLanePlanningWarnings, validateLaneConfig, type LaneConfig } from "./lanes.ts";
@@ -935,9 +936,13 @@ export function preparePlan(
 		?? (form === "nodes" ? "independent" : "legacy");
 	const failurePolicy: FailurePolicy = (request.failure_policy as FailurePolicy | undefined) ?? "independent";
 	const nodes = normalizeAgents(request.topology, request.agents, cwd, { source: artifactValidation === "publication" ? "plan_file" : "dispatcher" });
-	// Delegate configuration can be validated, but must not fall through to the Pi launcher or be published as an agent.
-	const delegate = nodes.find(node => node.kind === "delegate");
-	if (delegate) throw new Error(`Node ${delegate.node_id}: delegate runtime is not registered`);
+	// The opt-in tracer is never a publishable Factory adapter.
+	for (const node of nodes) {
+		if (node.kind !== "delegate") continue;
+		if (artifactValidation === "publication" || deps.env[STUB_DELEGATE_FLAG] !== "1") throw new Error(`Node ${node.node_id}: delegate runtime is not registered`);
+		const caps = stubDelegateAdapter.capabilities;
+		if (node.delegate?.revision === "resume" && caps.loop_revision_mode !== "resumable_session") throw new Error(`Node ${node.node_id}: stub delegate has no resumable_session`);
+	}
 	if (artifactValidation !== "defer") validateRequiredArtifactPaths(nodes, cwd, artifactValidation);
 	const readyTimeout = request.ready_timeout_ms ?? 60_000;
 	if (!Number.isInteger(readyTimeout) || readyTimeout < 100 || readyTimeout > 300_000) throw new Error("ready_timeout_ms must be an integer between 100 and 300000");
@@ -980,11 +985,12 @@ export function preparePlan(
 	const learnedConstraints = launchEvidence.learned_constraints;
 	const decisionPlan = planDecisions(request, nodes, projectLimits, globalLimits);
 	for (const node of nodes) {
+		if (node.kind === "delegate" && decisionPlan?.decisions.has(node.node_id)) throw new Error(`Node ${node.node_id}: stub delegate has no native_schema_output`);
 		if (node.intervention?.choices.some(choice => choice.route) && !decisionPlan?.decisions.has(node.node_id)) {
 			throw new Error(`Node ${node.node_id}: only an intervention-enabled decision node may offer routing choices`);
 		}
 	}
-	const hasAgentNode = nodes.some(node => node.kind !== "command");
+	const hasAgentNode = nodes.some(node => node.kind !== "command" && node.kind !== "delegate");
 	const inlinePersonas = resolveInlinePersonas(request.personas);
 	let available: AgentDef[] | undefined;
 	const scannedAgents = () => (available ??= hasAgentNode ? scanAgents(cwd, agentDir) : []);
@@ -1012,7 +1018,7 @@ export function preparePlan(
 	};
 
 	const mapped = nodes.map((node): PreparedNodeEntry => {
-		if (node.kind === "command") {
+		if (node.kind === "command" || node.kind === "delegate") {
 			return {
 				node,
 				def: { name: node.node_id, description: "", tools: "", systemPrompt: "", file: "", source: undefined, allowedSkills: undefined, extensions: undefined },
@@ -1063,12 +1069,15 @@ export function preparePlan(
 	const worker = realpathSync(join(deps.extensionDir, "bootstrap", "worker.ts"));
 	accessSync(worker, constants.R_OK);
 	const hasCommandNode = nodes.some(node => node.kind === "command");
-	if (hasCommandNode) {
-		accessSync(realpathSync(join(deps.extensionDir, "bootstrap", "command-runner.ts")), constants.R_OK);
+	const hasDelegateNode = nodes.some(node => node.kind === "delegate");
+	if (hasCommandNode) accessSync(realpathSync(join(deps.extensionDir, "bootstrap", "command-runner.ts")), constants.R_OK);
+	if (hasDelegateNode) {
+		accessSync(realpathSync(join(deps.extensionDir, "bootstrap", "node-runner.ts")), constants.R_OK);
+		executableOnPath("bootstrap-fake-delegate", deps.env);
 	}
-	const commandNodeBinary = hasCommandNode ? resolveNodeBinary(deps.env, deps.execPath, cwd) : "";
+	const commandNodeBinary = hasCommandNode || hasDelegateNode ? resolveNodeBinary(deps.env, deps.execPath, cwd) : "";
 	const piBinary = hasAgentNode ? executableOnPath("pi", deps.env) : "";
-	deps.checkHostAvailable(false);
+	if (hasAgentNode || hasCommandNode) deps.checkHostAvailable(false);
 	// The worker instance is derived from the node (unique), never from the persona (which may repeat).
 	const instances = mapped.map(({ node }, i) => instanceForNode(node.node_id, i));
 	const instanceByNodeId = new Map(mapped.map(({ node }, i) => [node.node_id, instances[i]]));
@@ -1207,7 +1216,8 @@ function computePlanFingerprint(
 				: null),
 		}
 		: {};
-	const resolved = { ...canonical, ...commandNodes, ...(allowedSkills ? { allowed_skills: allowedSkills } : {}), ...cleanupOptions, ...launchEvidenceCanonical, ...isolationCanonical, ...(writeScopeMode !== DEFAULT_WRITE_SCOPE_MODE ? { write_scope_mode: writeScopeMode } : {}) };
+	const delegateNodes = nodes.some(node => node.kind === "delegate") ? { delegate_nodes: nodes.map(node => node.delegate ?? null) } : {};
+	const resolved = { ...canonical, ...commandNodes, ...delegateNodes, ...(allowedSkills ? { allowed_skills: allowedSkills } : {}), ...cleanupOptions, ...launchEvidenceCanonical, ...isolationCanonical, ...(writeScopeMode !== DEFAULT_WRITE_SCOPE_MODE ? { write_scope_mode: writeScopeMode } : {}) };
 	if (request.topology === "graph") {
 		const graphCanonical = {
 			...resolved,

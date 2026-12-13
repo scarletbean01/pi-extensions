@@ -363,7 +363,7 @@ export async function closeOwnedEntries(
 		if (entry.status === "closed" || entry.status === "planned") continue;
 		try {
 			checkAbort(signal);
-			if (entry.kind === "command" && !manifest.session_dir_removed) {
+			if ((entry.kind === "command" || entry.kind === "delegate") && !manifest.session_dir_removed) {
 				const attempt = attemptRecord(manifest, entry);
 				const graceMs = manifest.cancel_grace_ms ?? DEFAULT_CANCEL_GRACE_MS;
 				const stop = await stopCommandProcessGroup(deps, manifest, entry, attempt.key, attempt.expected, graceMs);
@@ -378,7 +378,7 @@ export async function closeOwnedEntries(
 					throw new Error(reason);
 				}
 			}
-			const closeResult = await host.closeNode({
+			const closeResult = entry.kind === "delegate" ? undefined : await host.closeNode({
 				run_id: manifest.task_id,
 				node_id: entry.node_id,
 				persona_name: entry.persona_name,
@@ -390,11 +390,11 @@ export async function closeOwnedEntries(
 				terminal_id: entry.terminal_id,
 				host_ref: entry.host_ref,
 			}, signal, discoveryContext);
-			if (closeResult.outcome === "already_gone") {
+			if (closeResult?.outcome === "already_gone") {
 				manifest.cleanup_notes.push(closeResult.note);
 			}
 			entry.status = "closed";
-			if (entry.kind === "command" && !manifest.session_dir_removed) {
+			if ((entry.kind === "command" || entry.kind === "delegate") && !manifest.session_dir_removed) {
 				releaseOwnershipRecord(manifest, entry, new Date(deps.now()).toISOString(), true);
 			}
 			closed.push(entry.node_id);
@@ -571,7 +571,7 @@ async function fenceOriginalBuilder(
 				run_id: manifest.task_id,
 				node_id: targetEntry.node_id,
 				persona_name: targetEntry.persona_name,
-				kind: targetEntry.kind,
+				kind: targetEntry.kind === "delegate" ? undefined : targetEntry.kind,
 				instance_id: targetEntry.instance_id,
 				label: targetEntry.label,
 				tab_id: targetEntry.tab_id,

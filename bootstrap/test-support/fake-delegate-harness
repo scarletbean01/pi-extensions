@@ -1,0 +1,17 @@
+#!/usr/bin/env node
+const fs = require('node:fs');
+const path = require('node:path');
+const script = JSON.parse(fs.readFileSync('script.json', 'utf8'));
+async function run() {
+  if (script.waitForStdin) for await (const _ of process.stdin) {}
+  const handle = fs.readdirSync(script.sessionDir).filter(name => name.endsWith('.pgid.json'))
+    .map(name => JSON.parse(fs.readFileSync(path.join(script.sessionDir, name), 'utf8')))
+    .find(record => record.pgid === process.pid);
+  if (!handle) throw Error('missing execution handle at harness entry');
+  fs.writeFileSync('observed.json', JSON.stringify(process.env));
+  fs.writeFileSync(handle.identity.attempt_id + '.prompt.txt', process.argv[3] || '');
+  if (script.hang) await new Promise(() => setInterval(() => {}, 1000));
+  for (const line of script.lines) process.stdout.write(line + '\n');
+  process.exitCode = script.exitCode;
+}
+run().catch(error => { console.error(error); process.exitCode = 99; });

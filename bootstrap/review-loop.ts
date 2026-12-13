@@ -1,5 +1,6 @@
 import { existsSync, readdirSync } from "node:fs";
 import { basename, join } from "node:path";
+import { DELEGATE_VERSION } from "./delegate-evidence.ts";
 import type { HostNodeRef } from "./host-backend.ts";
 import { attemptKey, attemptNumber, ESCALATION_ACTIVE_PHASES, escalationSettled, fallbackAttemptNumber, isFallbackInstance, reviewLoopFor, type EscalationPhase, type ReviewLoop, type ReviewPlan } from "./review-plan.ts";
 export { attemptKey, attemptNumber, escalationSettled, fallbackAttemptNumber, fallbackInstanceForTarget, isFallbackInstance, reviewLoopFor, type EscalationPhase, type PlannedFallback, type ReviewLoop, type ReviewPlan } from "./review-plan.ts";
@@ -109,6 +110,7 @@ function readReviewRecord(path: string, label: string): unknown {
 }
 
 function resolveReviewResultVersion(dir: string, topology?: Topology, recordVersion?: number): number | undefined {
+	if (recordVersion === DELEGATE_VERSION) return DELEGATE_VERSION;
 	if (recordVersion === CONSTRAINTS_VERSION) return CONSTRAINTS_VERSION;
 	if (recordVersion === LANE_VERSION) return LANE_VERSION;
 	if (recordVersion === COMMAND_VERSION) return COMMAND_VERSION;
@@ -117,6 +119,7 @@ function resolveReviewResultVersion(dir: string, topology?: Topology, recordVers
 	if (existsSync(manifestFile)) {
 		try {
 			const raw = readJson<{ version?: number; topology?: Topology; learned_constraints?: unknown; lanes?: unknown; pane_manifest?: ReadonlyArray<{ kind?: NodeKind }> }>(manifestFile);
+			if (raw.version === DELEGATE_VERSION) return DELEGATE_VERSION;
 			if (raw.version === CONSTRAINTS_VERSION || raw.learned_constraints !== undefined) {
 				return CONSTRAINTS_VERSION;
 			}

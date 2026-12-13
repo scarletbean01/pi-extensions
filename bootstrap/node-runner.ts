@@ -36,6 +36,9 @@ import {
 	liveCheckoutAdmissionWait,
 	verifyStandaloneTaskInput, workingChainPredecessor, humanWait,
 } from "./node-admission.ts";
+import { STUB_DELEGATE_FLAG, stubDelegateAdapter } from "./delegate-stub.ts";
+import { openDelegateTranscript } from "./delegate-transcript.ts";
+import type { DelegateEvidence } from "./delegate-evidence.ts";
 import { commandNodeAdapter } from "./node-runner-command.ts";
 import type {
 	NodeRunnerAdapter, NodeRunnerAdapterRegistry, NodeRunnerDriverOptions, NodeRunnerProcessOutcome,
@@ -85,11 +88,16 @@ export function createNodeRunnerDriver(
 	adapters: NodeRunnerAdapterRegistry = DEFAULT_NODE_RUNNER_ADAPTERS,
 ) {
 	let config = parseWorkerConfig(readJson<unknown>(configPath));
-	const adapter = getNodeRunnerAdapter(config.kind ?? "agent", adapters);
+	const env = options.env ?? process.env;
+	const runtimeAdapters = env[STUB_DELEGATE_FLAG] === "1" && adapters === DEFAULT_NODE_RUNNER_ADAPTERS
+		? { ...adapters, delegate: stubDelegateAdapter } : adapters;
+	const adapter = getNodeRunnerAdapter(config.kind ?? "agent", runtimeAdapters);
 	adapter.validateConfig(config);
 	const caps = adapter.capabilities;
 	const hasLocalCheckout = caps.local_checkout_access !== "none";
-	const parksBetweenRevisions = caps.loop_revision_mode === "parked_process";
+	// A headless runner can wait on Coms without keeping the harness or conversation alive.
+	const parksBetweenRevisions = caps.loop_revision_mode === "parked_process"
+		|| (caps.launch_mode === "headless_process" && caps.loop_revision_mode === "clean_slate");
 	const supportsDecisionVerdicts = caps.decision_verdicts;
 	const label = adapter.label;
 	const labelLower = label.toLowerCase();
@@ -509,7 +517,7 @@ export function createNodeRunnerDriver(
 		});
 	};
 
-	const runSpawnedInvocation = async (): Promise<{ result?: BootstrapResult; cancelledReason?: string; cancelErrorReason?: string; terminationAttentionReason?: string; evidence?: CommandEvidence } | undefined> => {
+	const runSpawnedInvocation = async (): Promise<{ result?: BootstrapResult; cancelledReason?: string; cancelErrorReason?: string; terminationAttentionReason?: string; evidence?: CommandEvidence; delegateEvidence?: DelegateEvidence } | undefined> => {
 		const key = activeKey(config);
 		const pgFile = commandProcessGroupPath(config.session_dir, key);
 		if (pathEntryExists(pgFile)) {
@@ -538,7 +546,7 @@ export function createNodeRunnerDriver(
 			taskInputPath: taskInputPath(config.session_dir, inputKey),
 			upstreamIndexPath: upstreamIndexPath(config.session_dir),
 			predecessorsMap,
-			baseEnv: process.env,
+			baseEnv: caps.launch_mode === "headless_process" ? env : process.env,
 		});
 
 		if (hasLocalCheckout) {
@@ -686,17 +694,25 @@ export function createNodeRunnerDriver(
 		let timedOutReason: string | undefined;
 		let pgKilled = false;
 
+		const events = caps.completion_channel === "stdout_stream" ? adapter.openEventStream?.(config) : undefined;
+		const transcript = events && openDelegateTranscript(config.session_dir, key, events);
+		let lastEventAt = startMs;
+		let transcriptError: string | undefined;
+		const gated = caps.launch_mode === "headless_process";
 		let spawnedPid: number | undefined;
 		let pgStartTime: string | undefined;
 		const childResult = await new Promise<{ exitCode: number | null; signal: NodeJS.Signals | null }>(resolveExec => {
 			let settled = false;
 			let child: ChildProcess;
 			try {
-				child = spawn(invocation.command, invocation.args, {
+				// The gate owns the eventual harness PID/group. EOF without a release byte never execs.
+				child = spawn(gated ? "/bin/sh" : invocation.command, gated
+					? ["-c", 'IFS= read -r gate && [ "$gate" = ready ] && exec "$@" </dev/null', "bootstrap-exec-gate", invocation.command, ...invocation.args]
+					: invocation.args, {
 					cwd: invocation.cwd,
 					shell: false,
 					detached: true,
-					stdio: [invocation.stdin, "pipe", "pipe"],
+					stdio: [gated ? "pipe" : invocation.stdin, "pipe", "pipe"],
 					env: invocation.env,
 				});
 			} catch (error) {
@@ -727,6 +743,13 @@ export function createNodeRunnerDriver(
 			const closePromise = new Promise<void>(resolveClose => { closeResolve = resolveClose; });
 			child.stdout?.on("data", (chunk: Buffer) => {
 				stdoutBytes += chunk.length;
+				if (transcript && !transcriptError) {
+					try { if (transcript.append(chunk)) lastEventAt = Date.now(); }
+					catch (error) {
+						transcriptError = errorMessage(error);
+						void triggerKill({ cancelError: `Cannot persist delegate transcript: ${transcriptError}`, immediate: true });
+					}
+				}
 				activityAt = Date.now();
 				if (capturedStdoutLen < invocation.captureLimitBytes) {
 					const slice = chunk.subarray(0, invocation.captureLimitBytes - capturedStdoutLen);
@@ -786,7 +809,7 @@ export function createNodeRunnerDriver(
 				};
 				try {
 					checkoutObservationLease?.trackProcessGroup(child.pid, pgStartTime);
-					const published = writePg(pgFile, JSON.stringify(pgRecord, null, 2) + "\n", Boolean(config.factory_managed));
+					const published = writePg(pgFile, JSON.stringify(pgRecord, null, 2) + "\n", gated || Boolean(config.factory_managed));
 					if (!published) {
 						void triggerKill({ cancelError: `${label} process group record already exists for ${key}`, immediate: true });
 						return;
@@ -795,6 +818,12 @@ export function createNodeRunnerDriver(
 					void triggerKill({ cancelError: `Failed to persist ${labelLower} process group record: ${errorMessage(error)}`, immediate: true });
 					return;
 				}
+			}
+
+			if (gated) {
+				child.stdin?.on("error", error => { spawnError = errorMessage(error); });
+				if (child.pid) child.stdin?.end("ready\n");
+				else child.stdin?.destroy();
 			}
 
 			execWatcher = setInterval(() => {
@@ -809,6 +838,8 @@ export function createNodeRunnerDriver(
 				}
 				if (config.task_timeout_ms !== undefined && Date.now() - startMs >= config.task_timeout_ms) {
 					void triggerKill({ timeout: `${label} duration deadline exceeded (${config.task_timeout_ms}ms)` });
+				} else if (events && Date.now() - lastEventAt >= events.inactivityMs) {
+					void triggerKill({ timeout: `${label} event stream stalled (${events.inactivityMs}ms)` });
 				}
 			}, Math.min(pollIntervalMs, 50));
 			execWatcher.unref?.();
@@ -857,6 +888,7 @@ export function createNodeRunnerDriver(
 			...(cancelErrorReason ? { cancelErrorReason } : {}),
 			survivingGroup,
 		};
+		const transcriptRef = transcript?.finish();
 		const evidence = adapter.buildEvidence?.(config, invocation, processOutcome);
 
 		if (survivingGroup) {
@@ -893,8 +925,10 @@ export function createNodeRunnerDriver(
 		}
 
 		const decisionLoop = supportsDecisionVerdicts && loop && loop.reviewer === config.instance_id ? loop : undefined;
-		const classified = adapter.classifyOutcome(config, invocation, processOutcome, decisionLoop, evidence);
-		return { result: classified.result, evidence: classified.commandEvidence ?? evidence };
+		const classified = events && transcriptRef
+			? events.finish(processOutcome, transcriptRef)
+			: adapter.classifyOutcome(config, invocation, processOutcome, decisionLoop, evidence);
+		return { result: classified.result, evidence: classified.commandEvidence ?? evidence, delegateEvidence: classified.delegateEvidence };
 	};
 
 	const stripDecisionVerdict = (candidate: BootstrapResult, field: string) => {
@@ -911,7 +945,7 @@ export function createNodeRunnerDriver(
 		catch (error) { checkoutAdmissionPending = false; throw error; }
 		checkoutAdmissionPending = false;
 		if (!execution) return;
-		const { result, cancelledReason, cancelErrorReason, terminationAttentionReason, evidence } = execution;
+		const { result, cancelledReason, cancelErrorReason, terminationAttentionReason, evidence, delegateEvidence } = execution;
 		if (cancelErrorReason) {
 			failClosedCancelError(cancelErrorReason, evidence);
 			return;
@@ -1071,7 +1105,7 @@ export function createNodeRunnerDriver(
 			}
 		}
 
-		const completion = completionRecord(config, result, "pending", new Date().toISOString());
+		const completion = completionRecord(config, result, "pending", new Date().toISOString(), undefined, delegateEvidence);
 		if (writeScopeFailureReason) completion.handoff_suppression = "write_scope";
 		atomicJson(path, completion);
 		try {
@@ -1805,7 +1839,7 @@ export function createNodeRunnerDriver(
 				endpoint: socketPath,
 				model: "(none)",
 				...(processStartTime(process.pid) ? { start_time: processStartTime(process.pid) } : {}),
-				...resolveReadyHostMetadata(config, options.env ?? process.env),
+				...(caps.launch_mode === "host_terminal" ? resolveReadyHostMetadata(config, env) : {}),
 			};
 			atomicJson(readyPath(config.session_dir, config.instance_id), ready);
 			heartbeat();

@@ -1,5 +1,5 @@
 import type { NodeRunnerCapabilities } from "./node-runner-contract.ts";
-import { isRecord } from "./session-store.ts";
+import { delegateRecord as isRecord } from "./delegate-evidence.ts";
 
 export type DelegateHarness = "claude" | "codex";
 

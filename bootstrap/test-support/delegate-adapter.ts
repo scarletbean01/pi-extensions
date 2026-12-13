@@ -1,4 +1,12 @@
+import { chmodSync, copyFileSync } from "node:fs";
+import { join } from "node:path";
 import type { DelegateCapabilities } from "../delegate-config.ts";
+
+export function installFakeDelegateHarness(dir: string): void {
+	const executable = join(dir, "bootstrap-fake-delegate");
+	copyFileSync(join(import.meta.dirname, "fake-delegate-harness"), executable);
+	chmodSync(executable, 0o700);
+}
 
 /** Plan-only adapter double: verdicts alone do not imply native schema enforcement. */
 export const limitedDelegateAdapter = {

@@ -48,11 +48,11 @@ New per-node fields:
 | `depends_on: string[]` | Node IDs this node waits for. Empty or absent: a root, started at release. |
 | `join_policy` | `all_success` (default) or `allow_partial`. Combines the per-edge outcomes of a join. Per-edge `dependency_policy` rules from the README still apply. |
 | `decision` | Makes this node a decision node, see below. |
-| `kind` | `"agent"` (default), `"command"`, or `"delegate"` (planning only). Command nodes execute a local executable via `spawn(..., { shell: false })` without starting Pi or a model, recording `command_evidence`. |
+| `kind` | `"agent"` (default), `"command"`, or `"delegate"` (test tracer only at runtime). Command nodes execute a local executable via `spawn(..., { shell: false })` without starting Pi or a model, recording `command_evidence`. |
 | `command` | Required only for `kind: "command"`; non-empty executable path or name. |
 | `args` | Optional `string[]` `argv` list; top-level field for `kind: "command"` only. |
 | `working_directory` | Optional directory inside `project_cwd`; `kind: "command"` only. |
-| `delegate` | Required nested configuration for `kind: "delegate"`; see [Delegate declarations](#delegate-declarations-planning-only). |
+| `delegate` | Required nested configuration for `kind: "delegate"`; see [Delegate declarations](#delegate-declarations). |
 
 Loop-body membership alone decides parking; there is no per-node `keep_alive`.
 
@@ -84,9 +84,9 @@ Validation (all at plan time, so a dry run reports them):
 
 **Deferred: strictly concentric shared-target loops.** P1 ships separate code blueprints instead of an `implementer → command-decision → agent-decision` graph with both decisions targeting `implementer`. Revisit only when a real blueprint cannot be expressed within the disjoint-loop invariant. A separate ADR and spec would need to address one-loop-per-node, loop-long ownership, revision budgeting, finalization, and the loop badge.
 
-### Delegate declarations (planning only)
+### Delegate declarations
 
-The dispatcher authoring schema and plan normalizer accept `kind: "delegate"` with a node ID, sub-task and nested `delegate` configuration (`harness`, optional `model` and `effort`, `permission_posture`, `revision`, `inactivity_s`). Delegates are hierarchy leaves, not Parent nodes. Validation checks direction requests, native schema-enforced verdicts, Steering note eligibility and resume against static adapter capabilities. `bypass` cannot be paired with additional pass-through environment variables. Nested `args`, `extra_flags`, and `passthrough_env` are not dispatcher settings. Decision planning gates exit-code mappings on verdict support and the `exit_code` completion channel, structured findings on `structured_review`, and persona fallback on `persona_fallback` for both the reviewer and revision target. No delegate launch or manifest format is enabled by this planning change.
+The dispatcher authoring schema and plan normalizer accept `kind: "delegate"` with a node ID, sub-task and nested `delegate` configuration (`harness`, optional `model` and `effort`, `permission_posture`, `revision`, `inactivity_s`). Delegates are hierarchy leaves, not Parent nodes. Validation checks direction requests, native schema-enforced verdicts, Steering note eligibility and resume against static adapter capabilities. `bypass` cannot be paired with additional pass-through environment variables. Nested `args`, `extra_flags`, and `passthrough_env` are not dispatcher settings. Decision planning gates exit-code mappings on verdict support and the `exit_code` completion channel, structured findings on `structured_review`, and persona fallback on `persona_fallback` for both the reviewer and revision target. An opt-in test stub runs headlessly and writes the feature-triggered `v12` manifest and completion envelopes with a v1 `delegate_evidence` payload in delegate completions. Real harness execution and Factory publication are not enabled.
 
 ### Limits and configuration
 

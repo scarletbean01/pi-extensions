@@ -16,6 +16,8 @@ import type { NonConvergenceSuspicion } from "./non-convergence.ts";
 import type { HandoffTransport } from "./handoff.ts";
 import { HOST_BACKENDS, type HostBackendName, type HostNodeRef } from "./host-backend.ts";
 import { WRITE_SCOPE_MODES, type WriteScopeAssessment, type WriteScopeMode } from "./write-scope.ts";
+import { normalizeDelegateConfig, type DelegateConfig } from "./delegate-config.ts";
+import { checkDelegateEnvelope, checkDelegateEvidence, DELEGATE_VERSION, type DelegateEnvelope, type DelegateEvidence, type RunnerKind } from "./delegate-evidence.ts";
 import { COMPLETION_USAGE_VERSION, parseCompletionUsage, readCompletionUsage, type CompletionUsage, type CompletionUsageState } from "./usage.ts";
 export { parseCompletionUsage, readCompletionUsage, type CompletionUsage, type CompletionUsageState };
 
@@ -167,7 +169,8 @@ export interface ReportReviewHistory {
  * written back unchanged in the version 1 form, never rewritten into version 2.
  */
 export interface AgentLaunch {
-	kind?: PersistedNodeKind;
+	kind?: NodeKind;
+	delegate?: DelegateConfig;
 	command?: string;
 	args?: string[];
 	working_directory?: string;
@@ -243,14 +246,14 @@ export interface FactoryManagedInfo {
 	coord_db_path: string;
 }
 
-export interface BootstrapManifest {
+export interface BootstrapManifest extends DelegateEnvelope {
 	/** Factory association metadata when launched by a software factory. Absent on standalone runs. */
 	factory_managed?: FactoryManagedInfo;
 	/** Versioned independently of node, graph and review records. Absent in runs launched before this policy existed. */
 	cleanup_policy?: CleanupPolicy;
 	cleanup_trigger?: "auto";
 	cleanup_at?: string;
-	version: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9;
+	version: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | typeof DELEGATE_VERSION;
 	review_plan?: ReviewPlan;
 	/** Frozen project risk-lane globs captured at launch when lanes are configured on a decision run. */
 	lanes?: LaneConfig;
@@ -301,8 +304,9 @@ export interface BootstrapManifest {
 }
 
 /** Normalized worker configuration. Version 1 files (no `version`) carried `agent_name` and are normalized on read. */
-export interface WorkerConfig {
+export interface WorkerConfig extends DelegateEnvelope {
 	kind?: NodeKind;
+	delegate?: DelegateConfig;
 	command?: string;
 	args?: string[];
 	working_directory?: string;
@@ -310,7 +314,7 @@ export interface WorkerConfig {
 	/** Set only for a factory-managed node its definition opted in to ask a human for direction. */
 	intervention?: InterventionPolicy;
 	submitted_brief?: string;
-	version?: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9;
+	version?: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | typeof DELEGATE_VERSION;
 	review_plan?: ReviewPlan;
 	/** Frozen project risk-lane globs captured at launch when lanes are configured on a decision run. */
 	lanes?: LaneConfig;
@@ -429,9 +433,11 @@ export interface EdgeDeliveryState {
 	updated_at?: string;
 }
 
-export interface WorkerCompletion {
+export interface WorkerCompletion extends DelegateEnvelope {
+	runner_kind?: RunnerKind;
+	delegate_evidence?: DelegateEvidence;
 	/** Absent on version 1 records, which carry only the persona-keyed result. */
-	version?: 2 | 5 | 6 | 7 | 8 | 9 | typeof TOKEN_LEDGER_VERSION;
+	version?: 2 | 5 | 6 | 7 | 8 | 9 | typeof TOKEN_LEDGER_VERSION | typeof DELEGATE_VERSION;
 	review_plan?: ReviewPlan;
 	identity?: CompletionIdentity;
 	result: BootstrapResult;
@@ -932,11 +938,16 @@ export function parseCommandEvidence(
 
 function checkNodeKindFields(raw: Record<string, unknown>, version: number): void {
 	const kind = raw.kind;
+	if (kind === "delegate" && version === DELEGATE_VERSION) {
+		normalizeDelegateConfig(raw.delegate, nonEmpty(raw.node_id, "node_id"), { intervention: false, decision: false, parent: false }, {});
+		if (raw.host_ref !== undefined || raw.pane_id !== undefined || raw.terminal_id !== undefined || raw.tab_id !== undefined) throw new Error("Delegate cannot have a Host terminal");
+		return;
+	}
 	if (kind !== undefined && kind !== "agent" && kind !== "command") {
 		throw new Error(`Unsupported node kind ${JSON.stringify(kind)}`);
 	}
 	if (kind === "command") {
-		if (version !== COMMAND_VERSION && version !== LANE_VERSION && version !== CONSTRAINTS_VERSION) throw new Error(`Command nodes require record version ${COMMAND_VERSION} (got version ${version})`);
+		if (version !== COMMAND_VERSION && version !== LANE_VERSION && version !== CONSTRAINTS_VERSION && version !== DELEGATE_VERSION) throw new Error(`Command nodes require record version ${COMMAND_VERSION} (got version ${version})`);
 		validateCommandString(raw.command, "command");
 		validateCommandArgs(raw.args, "args");
 		if (raw.working_directory !== undefined) nonEmpty(raw.working_directory, "working_directory");
@@ -976,7 +987,7 @@ function checkGraphVersion(version: number, hasJoin: boolean, record: string): v
 }
 
 function checkReviewVersion(raw: Record<string, unknown>, version: number, hasTopology = false): void {
-	if (version === TOKEN_LEDGER_VERSION || version === CONSTRAINTS_VERSION) {
+	if (version === TOKEN_LEDGER_VERSION || version === CONSTRAINTS_VERSION || version === DELEGATE_VERSION) {
 		if (raw.review_plan !== undefined) parseReviewPlan(raw.review_plan);
 		return;
 	}
@@ -1163,16 +1174,16 @@ function parseManifestFields(raw: unknown, taskId: string): BootstrapManifest {
 		: raw.version === REVIEW_VERSION ? [REVIEW_VERSION]
 		: raw.topology === "graph" ? [GRAPH_VERSION, JOIN_GRAPH_VERSION]
 		: READABLE_VERSIONS;
-	const version = checkVersion(raw.version, "bootstrap manifest", false, ` for "${taskId}"`, readable);
+	const version = checkVersion(raw.version, "bootstrap manifest", false, ` for "${taskId}"`, raw.version === DELEGATE_VERSION ? [DELEGATE_VERSION] : readable);
 	checkReviewVersion(raw, version, true);
 	if (raw.learned_constraints !== undefined) {
-		if (version !== CONSTRAINTS_VERSION) throw new Error(`Learned constraints require manifest version ${CONSTRAINTS_VERSION} (got version ${version})`);
+		if (version !== CONSTRAINTS_VERSION && version !== DELEGATE_VERSION) throw new Error(`Learned constraints require manifest version ${CONSTRAINTS_VERSION} (got version ${version})`);
 		parseLearnedConstraintsSnapshot(raw.learned_constraints, "manifest.learned_constraints");
 	} else if (version === CONSTRAINTS_VERSION) {
 		throw new Error(`Bootstrap manifest version ${CONSTRAINTS_VERSION} requires learned_constraints metadata`);
 	}
 	if (raw.lanes !== undefined) {
-		if (version !== LANE_VERSION && version !== CONSTRAINTS_VERSION) throw new Error(`Risk lanes require manifest version ${LANE_VERSION} (got version ${version})`);
+		if (version !== LANE_VERSION && version !== CONSTRAINTS_VERSION && version !== DELEGATE_VERSION) throw new Error(`Risk lanes require manifest version ${LANE_VERSION} (got version ${version})`);
 		if (version === CONSTRAINTS_VERSION && raw.review_plan === undefined) {
 			throw new Error("Risk lanes require review_plan configuration");
 		}
@@ -1216,6 +1227,7 @@ function parseManifestFields(raw: unknown, taskId: string): BootstrapManifest {
 			return { ...rest, ...identity, instance_id: instance } as unknown as AgentLaunch;
 		} catch (error) { throw new Error(`Invalid bootstrap manifest for "${taskId}": agent ${index + 1}: ${errorMessage(error)}`); }
 	});
+	checkDelegateEnvelope(raw, version, pane_manifest.map(entry => entry.kind ?? "agent"));
 	if (version === COMMAND_VERSION && !pane_manifest.some(entry => entry.kind === "command")) {
 		throw new Error(`Bootstrap manifest version ${COMMAND_VERSION} requires at least one command node`);
 	}
@@ -1315,16 +1327,16 @@ export function parseWorkerConfig(raw: unknown): WorkerConfig {
 		: raw.version === REVIEW_VERSION ? [REVIEW_VERSION]
 		: raw.topology === "graph" ? [GRAPH_VERSION, JOIN_GRAPH_VERSION]
 		: READABLE_VERSIONS;
-	const version = checkVersion(raw.version, "bootstrap worker configuration", true, "", readable);
+	const version = checkVersion(raw.version, "bootstrap worker configuration", true, "", raw.version === DELEGATE_VERSION ? [DELEGATE_VERSION] : readable);
 	checkReviewVersion(raw, version, true);
 	if (raw.learned_constraints !== undefined) {
-		if (version !== CONSTRAINTS_VERSION) throw new Error(`Learned constraints require worker configuration version ${CONSTRAINTS_VERSION} (got version ${version})`);
+		if (version !== CONSTRAINTS_VERSION && version !== DELEGATE_VERSION) throw new Error(`Learned constraints require worker configuration version ${CONSTRAINTS_VERSION} (got version ${version})`);
 		parseLearnedConstraintsSnapshot(raw.learned_constraints, "worker_config.learned_constraints");
 	} else if (version === CONSTRAINTS_VERSION) {
 		throw new Error(`Worker configuration version ${CONSTRAINTS_VERSION} requires learned_constraints metadata`);
 	}
 	if (raw.lanes !== undefined) {
-		if (version !== LANE_VERSION && version !== CONSTRAINTS_VERSION) throw new Error(`Risk lanes require worker configuration version ${LANE_VERSION} (got version ${version})`);
+		if (version !== LANE_VERSION && version !== CONSTRAINTS_VERSION && version !== DELEGATE_VERSION) throw new Error(`Risk lanes require worker configuration version ${LANE_VERSION} (got version ${version})`);
 		if (version === CONSTRAINTS_VERSION && raw.review_plan === undefined) {
 			throw new Error("Risk lanes require review_plan configuration");
 		}
@@ -1352,6 +1364,8 @@ export function parseWorkerConfig(raw: unknown): WorkerConfig {
 		const persona = version === 1 ? nonEmpty(member.agent_name, "roster agent_name") : nonEmpty(member.persona_name, "roster persona_name");
 		return { ...fields, instance_id: nonEmpty(member.instance_id, "roster instance_id"), node_id: version === 1 ? persona : nonEmpty(member.node_id, "roster node_id"), persona_name: persona };
 	});
+	const kinds = [raw.kind ?? "agent", ...(roster?.map(member => (member as { kind?: RunnerKind }).kind ?? "agent") ?? [])] as RunnerKind[];
+	checkDelegateEnvelope(raw, version, kinds);
 	if (version === COMMAND_VERSION && raw.kind !== "command" && !(roster?.some(m => (m as { kind?: string }).kind === "command"))) {
 		throw new Error(`Worker configuration version ${COMMAND_VERSION} requires a command node`);
 	}
@@ -1376,6 +1390,7 @@ export interface CompletionExpectation {
 
 /** Expected result record version (10 when carrying token usage, 9 for learned-constraints runs, 8 for risk-lane decision runs, 7 for command-node runs, 6 for graph decisions, 5 for chain reviews). */
 export function expectedResultVersion(record: { version?: number; learned_constraints?: LearnedConstraintsSnapshot; lanes?: LaneConfig; kind?: NodeKind; topology?: Topology; review_plan?: Pick<ReviewPlan, "loops">; pane_manifest?: ReadonlyArray<{ kind?: NodeKind }>; roster?: ReadonlyArray<{ kind?: NodeKind }> }): number | undefined {
+	if (record.version === DELEGATE_VERSION || record.kind === "delegate") return DELEGATE_VERSION;
 	if (record.version === CONSTRAINTS_VERSION || record.learned_constraints !== undefined) {
 		return CONSTRAINTS_VERSION;
 	}
@@ -1432,7 +1447,7 @@ export function parseCompletion(raw: unknown, expected: CompletionExpectation): 
 	if (raw.review_plan !== undefined && (raw.version === 1 || raw.version === 2)) {
 		throw new Error("Review plan requires review record version");
 	}
-	const expectedCmdVersion = expected.version ?? (expected.kind === "command" ? COMMAND_VERSION : undefined);
+	const expectedCmdVersion = expected.version ?? (expected.kind === "delegate" ? DELEGATE_VERSION : expected.kind === "command" ? COMMAND_VERSION : undefined);
 	const readable = expectedCmdVersion !== undefined
 		? (expected.kind === "command" ? [expectedCmdVersion] : [expectedCmdVersion, TOKEN_LEDGER_VERSION])
 		: raw.version === TOKEN_LEDGER_VERSION ? [TOKEN_LEDGER_VERSION]
@@ -1442,7 +1457,17 @@ export function parseCompletion(raw: unknown, expected: CompletionExpectation): 
 		: raw.version === GRAPH_REVIEW_VERSION ? [GRAPH_REVIEW_VERSION]
 		: raw.version === REVIEW_VERSION ? [REVIEW_VERSION]
 		: READABLE_VERSIONS;
-	const version = checkVersion(raw.version, "result record", true, "", readable);
+	const version = checkVersion(raw.version, "result record", true, "", expectedCmdVersion === DELEGATE_VERSION ? [DELEGATE_VERSION] : expectedCmdVersion === undefined && raw.version === DELEGATE_VERSION ? [DELEGATE_VERSION] : readable);
+	checkDelegateEnvelope(raw, version);
+	if (version === DELEGATE_VERSION) {
+		const kind = raw.runner_kind;
+		if ((kind !== "agent" && kind !== "command" && kind !== "delegate") || !(raw.runner_kinds as RunnerKind[]).includes(kind) || (expected.kind && expected.kind !== kind)) {
+			throw new Error("Completion runner kind mismatch");
+		}
+		if (kind === "delegate") checkDelegateEvidence(raw.delegate_evidence);
+		else if (raw.delegate_evidence !== undefined) throw new Error("Unexpected delegate_evidence on non-delegate result");
+		expected = { ...expected, kind };
+	}
 	checkReviewVersion(raw, version, false);
 	if (version === TOKEN_LEDGER_VERSION && (expected.version === REVIEW_VERSION || expected.version === GRAPH_REVIEW_VERSION || expected.version === LANE_VERSION)) {
 		parseReviewPlan(raw.review_plan);
@@ -1471,8 +1496,8 @@ export function parseCompletion(raw: unknown, expected: CompletionExpectation): 
 			throw new Error("command_evidence contradicts claimed success status");
 		}
 	}
-	if (version === TOKEN_LEDGER_VERSION) {
-		if (expected.kind === "command" || result.command_evidence !== undefined) {
+	if (version === TOKEN_LEDGER_VERSION || version === DELEGATE_VERSION && raw.usage !== undefined) {
+		if (expected.kind === "command" || result.command_evidence !== undefined || raw.delegate_evidence !== undefined) {
 			throw new Error("Command node result cannot use token-ledger completion version 10");
 		}
 		if (raw.usage !== undefined) {
@@ -1503,7 +1528,18 @@ export function parseCompletion(raw: unknown, expected: CompletionExpectation): 
  * Note: an agent completion written without `usage` stays on its pre-v10 version and therefore reads back as
  * `unavailable/pre_ledger_version` (still unavailable, never zero); `usage_not_recorded` only applies to a v10 record without `usage`.
  */
-export function completionRecord(config: WorkerConfig, result: BootstrapResult, delivery: WorkerCompletion["delivery"], completedAt: string, usage?: CompletionUsage): WorkerCompletion {
+export function completionRecord(config: WorkerConfig, result: BootstrapResult, delivery: WorkerCompletion["delivery"], completedAt: string, usage?: CompletionUsage, delegateEvidence?: DelegateEvidence): WorkerCompletion {
+	if (config.version === DELEGATE_VERSION) {
+		if (config.kind === "delegate") checkDelegateEvidence(delegateEvidence);
+		return {
+			version: DELEGATE_VERSION, runner_kind: config.kind ?? "agent", runner_kinds: config.runner_kinds, runner_extensions: config.runner_extensions,
+			...(delegateEvidence ? { delegate_evidence: delegateEvidence } : {}),
+			...(usage ? { usage: parseCompletionUsage(usage) } : {}),
+			...(config.review_plan ? { review_plan: config.review_plan } : {}),
+			identity: { run_id: config.task_id, node_id: config.node_id, persona_name: config.persona_name, attempt_id: config.attempt_id!, instance_id: config.instance_id },
+			result: { ...result, agent_name: config.persona_name, node_id: config.node_id }, delivery, completed_at: completedAt,
+		};
+	}
 	if (config.version === 1) return { result: { ...result, agent_name: config.persona_name }, delivery, completed_at: completedAt };
 	if (usage !== undefined) {
 		if (config.kind === "command" || result.command_evidence !== undefined) {

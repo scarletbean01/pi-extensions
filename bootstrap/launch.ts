@@ -5,6 +5,9 @@
  *
  * Consumes prepared launch data (`PreparedPlan` / `PreparedLaunchData`), never `PlanPreview`.
  */
+import { spawn } from "node:child_process";
+import { DELEGATE_VERSION, DELEGATE_EXTENSIONS } from "./delegate-evidence.ts";
+import { resolveRunnerCapabilities } from "./node-runner-capabilities.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { accessSync, constants, existsSync, lstatSync, mkdirSync, realpathSync, rmSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -511,11 +514,12 @@ export async function executePreparedLaunch(
 		}
 		validateRequiredArtifactPaths(prepared.nodes, cwd, params.artifactValidation ?? "publication");
 		assertManagedSessionParent(cwd);
-		const selectedHost = params.host && params.preflight
-			? { host: params.host, preflight: params.preflight }
-			: await deps.selectAndPreflightHost(signal);
-		const { host, preflight } = selectedHost;
-		const workspaceId = params.workspaceId ?? preflight.workspace_id;
+		const modes = mapped.map(({ node }) => resolveRunnerCapabilities(node)?.launch_mode ?? "host_terminal");
+		const selectedHost = modes.includes("host_terminal")
+			? params.host && params.preflight ? { host: params.host, preflight: params.preflight } : await deps.selectAndPreflightHost(signal)
+			: undefined;
+		const { host, preflight } = selectedHost ?? {};
+		const workspaceId = params.workspaceId ?? preflight?.workspace_id ?? "headless";
 		checkAbort(signal);
 		const taskId = params.taskId ?? generateTaskId(prepared.task);
 		// Hold the run lock before the manifest exists, so nobody can mistake this launch for an interrupted one.
@@ -525,7 +529,9 @@ export async function executePreparedLaunch(
 			const hasJoin = inbound.some(edges => edges.length > 1);
 			const hasCommandNode = mapped.some(({ node }) => node.kind === "command");
 			const activeLanes = decisionPlan ? lanes : undefined;
-			const manifestVersion = learnedConstraints
+			const runner_kinds = [...new Set(mapped.map(({ node }) => node.kind ?? "agent"))];
+			const delegateEnvelope = runner_kinds.includes("delegate") ? { runner_kinds, runner_extensions: DELEGATE_EXTENSIONS } : {};
+			const manifestVersion = runner_kinds.includes("delegate") ? DELEGATE_VERSION : learnedConstraints
 				? CONSTRAINTS_VERSION
 				: activeLanes
 				? LANE_VERSION
@@ -536,7 +542,7 @@ export async function executePreparedLaunch(
 				: prepared.topology === "graph" ? (hasJoin ? JOIN_GRAPH_VERSION : GRAPH_VERSION) : CURRENT_VERSION;
 			const manifest: BootstrapManifest = {
 				...(params.factoryManaged ? { factory_managed: params.factoryManaged } : {}),
-				version: manifestVersion, ...(reviewPlan ? { review_plan: reviewPlan } : {}), ...(activeLanes ? { lanes: activeLanes } : {}), ...(learnedConstraints ? { learned_constraints: learnedConstraints } : {}), request_form: form, collaboration_mode: collaborationMode, failure_policy: failurePolicy, workspace_strategy: WORKSPACE_STRATEGY, host_backend: host.backend,
+				version: manifestVersion, ...(reviewPlan ? { review_plan: reviewPlan } : {}), ...(activeLanes ? { lanes: activeLanes } : {}), ...(learnedConstraints ? { learned_constraints: learnedConstraints } : {}), request_form: form, collaboration_mode: collaborationMode, failure_policy: failurePolicy, workspace_strategy: WORKSPACE_STRATEGY, host_backend: host?.backend, ...delegateEnvelope,
 				task_id: taskId, task: prepared.task, topology: prepared.topology,
 				...(params.hasExplicitCleanupPolicy || params.factoryManaged || prepared.topology === "graph"
 					? { cleanup_policy: { version: 1, mode: cleanup, settle_ms: cleanupSettleMs } } : {}),
@@ -554,6 +560,7 @@ export async function executePreparedLaunch(
 					const effectiveDepWait = node.inbound_edges.length > 0 ? (node.dependency_wait_timeout_ms ?? dependencyWaitTimeout) : undefined;
 					return {
 						...(node.kind === "command" ? { kind: "command" as const, command: node.command!, args: node.args ?? [], working_directory: node.working_directory ?? cwd } : {}),
+						...(node.kind === "delegate" ? { kind: "delegate" as const, delegate: node.delegate } : {}),
 						node_id: node.node_id, persona_name: def.name, attempt_id: attempts[i], instance_id: instances[i], expected_coms_name: instances[i], expected_model: resolvedModel.model, label: `${taskId}:${instances[i]}`,
 						step: node.step, predecessor: inbound[i][0],
 						successor: outbound[i][0],
@@ -611,6 +618,7 @@ export async function executePreparedLaunch(
 				node_id: node.node_id,
 				persona_name: def.name,
 				...(node.kind === "command" ? { kind: "command" as const, command: node.command!, args: node.args ?? [], working_directory: node.working_directory ?? cwd } : {}),
+				...(node.kind === "delegate" ? { kind: "delegate" as const, delegate: node.delegate } : {}),
 				...(node.step !== undefined ? { step: node.step } : {}),
 				...(node.role !== undefined ? { role: node.role } : {}),
 				...(node.ownership !== undefined ? { ownership: node.ownership } : {}),
@@ -713,7 +721,7 @@ export async function executePreparedLaunch(
 				}
 			};
 			try {
-				const herdrExt = host.backend === "herdr"
+				const herdrExt = host?.backend === "herdr"
 					? herdrStateExtension(cwd, piAgentDir(deps.env, deps.home))
 					: undefined;
 				const prepareNodeLaunch = (i: number) => {
@@ -723,6 +731,8 @@ export async function executePreparedLaunch(
 					const config: WorkerConfig = {
 						...(node.kind === "command" ? { kind: "command" as const, command: node.command!, args: node.args ?? [], working_directory: node.working_directory ?? cwd } : {}),
 						...(params.factoryManaged ? { factory_managed: params.factoryManaged } : {}),
+						...(node.kind === "delegate" ? { kind: "delegate" as const, delegate: node.delegate } : {}),
+						...delegateEnvelope,
 						...(params.factoryManaged && node.intervention ? { intervention: node.intervention } : {}),
 						...(params.submittedBrief !== undefined ? { submitted_brief: params.submittedBrief } : {}),
 						version: manifestVersion, ...(reviewPlan ? { review_plan: reviewPlan } : {}), ...(activeLanes ? { lanes: activeLanes } : {}), ...(learnedConstraints ? { learned_constraints: learnedConstraints } : {}), task_id: taskId, token: manifest.token, session_dir: sessionDir, project_cwd: cwd,
@@ -773,6 +783,7 @@ export async function executePreparedLaunch(
 						},
 						assignment: {
 							...(node.kind === "command" ? { kind: "command" as const, command: node.command!, args: node.args ?? [], working_directory: node.working_directory ?? cwd } : {}),
+							...(node.kind === "delegate" ? { kind: "delegate" as const } : {}),
 							sub_task: node.sub_task,
 							...(node.role !== undefined ? { role: node.role } : {}),
 							...(node.ownership !== undefined ? { ownership: node.ownership } : {}),
@@ -787,7 +798,7 @@ export async function executePreparedLaunch(
 						roster: fullRoster,
 						...(Object.keys(upstreamContracts).length > 0 ? { upstream_contracts: upstreamContracts } : {}),
 					});
-					if (node.kind === "command") {
+					if (modes[i] === "headless_process" || node.kind === "command") {
 						atomicJson(taskInputPath(sessionDir, attemptKey(reviewPlan, entry.instance_id)), inputRecord, durable);
 						const configPath = join(sessionDir, `${entry.instance_id}.config.json`);
 						atomicJson(configPath, config, durable);
@@ -795,19 +806,22 @@ export async function executePreparedLaunch(
 							PI_COMS_DIR: config.coms_dir,
 							PI_COMS_TIMEOUT_MS: "300000",
 						};
-						const envExports = host.backend === "hc"
+						const headless = modes[i] === "headless_process";
+						const envExports = host?.backend === "hc"
 							? "unset HERDR_ENV HERDR_PANE_ID HERDR_TAB_ID HERDR_WORKSPACE_ID HERDR_SOCKET_PATH\n"
 								+ Object.entries(nodeEnvironment).map(([key, value]) => `export ${key}=${shellQuote(value)}\n`).join("")
 							: "";
 						// Only the short launcher path crosses the user's shell/PTY. All arbitrary task text and command args stay in files.
 						const launcher = join(sessionDir, `${entry.instance_id}.sh`);
-						const commandRunner = realpathSync(join(deps.extensionDir, "bootstrap", "command-runner.ts"));
+						const commandRunner = realpathSync(join(deps.extensionDir, "bootstrap", headless ? "node-runner.ts" : "command-runner.ts"));
 						accessSync(commandRunner, constants.R_OK);
 						if (!commandNodeBinary) throw new Error(`Node ${node.node_id}: missing resolved Node binary for command-runner`);
 						const runnerArgs = ["--experimental-strip-types", commandRunner, "--bootstrap-worker-config", configPath];
+						if (headless) return { entry, launcher, nodeEnvironment, headlessArgs: runnerArgs };
 						atomicText(launcher, `#!/bin/sh\ncd ${shellQuote(cwd)} || exit 1\n${envExports}exec ${[commandNodeBinary, ...runnerArgs].map(shellQuote).join(" ")}\n`, durable);
 						return { entry, launcher, nodeEnvironment };
 					}
+					if (!host) throw new Error(`Node ${entry.node_id} needs a Host terminal`);
 					const { launcher, nodeEnvironment } = writeAgentWorkerLaunchFiles({
 						cwd,
 						sessionDir,
@@ -858,10 +872,19 @@ export async function executePreparedLaunch(
 						if (i >= mapped.length) return;
 						const entry = manifest.pane_manifest[i];
 						try {
-							const { launcher, nodeEnvironment } = prepareNodeLaunch(i);
+							const { launcher, nodeEnvironment, headlessArgs } = prepareNodeLaunch(i);
 							entry.status = "creating";
 							saveLaunchState(`creating:${entry.instance_id}`);
 							update?.(manifest);
+							if (headlessArgs) {
+								const runner = spawn(commandNodeBinary, headlessArgs, { cwd, detached: true, stdio: "ignore", env: { ...deps.env, ...nodeEnvironment } });
+								await new Promise<void>((resolve, reject) => { runner.once("spawn", resolve); runner.once("error", reject); });
+								runner.unref();
+								entry.status = "launch_submitted";
+								saveLaunchState();
+								continue;
+							}
+							if (!host || !preflight) throw new Error(`Node ${entry.node_id} needs a Host terminal`);
 							const handle = await host.launchNode({
 								name: entry.label,
 								runId: taskId,
@@ -927,11 +950,11 @@ export async function executePreparedLaunch(
 						}
 						if (entry.status === "ready" || !existsSync(readyPath(sessionDir, entry.instance_id))) continue;
 						const ready = parseWorkerReady(readJson<unknown>(readyPath(sessionDir, entry.instance_id)));
-						const modelOk = entry.kind === "command"
+						const modelOk = entry.kind === "command" || entry.kind === "delegate"
 							? (ready.model === "(none)" && !ready.kept_skills?.length && !ready.unmatched_skills?.length)
 							: (typeof ready.model === "string" && modelMatches(entry.expected_model, ready.model));
 						if (ready.task_id !== taskId || ready.token !== manifest.token || ready.instance_id !== entry.instance_id || ready.name !== entry.expected_coms_name || !modelOk || !ready.session_id || !ready.endpoint || !Number.isInteger(ready.pid)) throw new Error(`Invalid readiness acknowledgement for ${nodeLabel(entry)}`);
-						if (entry.kind !== "command") checkAllowedSkills(entry, ready);
+						if (entry.kind !== "command" && entry.kind !== "delegate") checkAllowedSkills(entry, ready);
 						if (!processAlive(ready)) throw new Error(`${nodeLabel(entry)} exited after acknowledging readiness`);
 						entry.status = "ready"; saveLaunchManifest(); update?.(manifest);
 					}
@@ -946,11 +969,11 @@ export async function executePreparedLaunch(
 				// A worker may have exited after its first acknowledgement while another was starting.
 				for (const entry of manifest.pane_manifest) {
 					const ready = parseWorkerReady(readJson<unknown>(readyPath(sessionDir, entry.instance_id)));
-					const modelOk = entry.kind === "command"
+					const modelOk = entry.kind === "command" || entry.kind === "delegate"
 						? (ready.model === "(none)" && !ready.kept_skills?.length && !ready.unmatched_skills?.length)
 						: modelMatches(entry.expected_model, ready.model);
 					if (ready.task_id !== taskId || ready.token !== manifest.token || !modelOk || ready.instance_id !== entry.instance_id) throw new Error(`Readiness changed before release for ${nodeLabel(entry)}`);
-					if (entry.kind !== "command") checkAllowedSkills(entry, ready);
+					if (entry.kind !== "command" && entry.kind !== "delegate") checkAllowedSkills(entry, ready);
 					if (!processAlive(ready)) throw new Error(`${nodeLabel(entry)} exited before work was released`);
 					const registry = readJson<RegistryEntry>(join(deps.env.PI_COMS_DIR ?? join(deps.home, ".pi", "coms"), "projects", manifest.coms_project, "agents", `${entry.instance_id}.json`));
 					if (registry.pid !== ready.pid || registry.session_id !== ready.session_id || registry.name !== entry.instance_id) throw new Error(`Coms identity changed before release for ${nodeLabel(entry)}`);
