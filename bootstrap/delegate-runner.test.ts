@@ -5,13 +5,18 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync }
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
+import { supportsDelegateTranscripts } from "./delegate-transcript.ts";
 import { installFakeDelegateHarness } from "./test-support/delegate-adapter.ts";
 import type { Host, HostPreflightResult } from "./host.ts";
 import { executePreparedLaunch } from "./launch.ts";
 import { prepareDirectLaunch } from "./planning.ts";
 import { atomicJson, delay, expectationFor, parseCompletion, parseManifest, readJson, readyPath, resultPath, SessionStore } from "./session-store.ts";
 
-test("direct launch needs no Host and saves a readable feature-triggered manifest", async t => {
+function tracerTest(name: string, run: (t: test.TestContext) => void | Promise<void>): void {
+	test(name, { skip: !supportsDelegateTranscripts() && "stub delegate requires /proc/self/fd" }, run);
+}
+
+tracerTest("direct launch needs no Host and saves a readable feature-triggered manifest", async t => {
 	const cwd = mkdtempSync(join(tmpdir(), "delegate-launch-"));
 	t.after(() => rmSync(cwd, { recursive: true, force: true }));
 	const taskId = "delegate-tracer";
@@ -46,7 +51,7 @@ test("direct launch needs no Host and saves a readable feature-triggered manifes
 	assert.equal(parseCompletion(readJson(path), expectationFor(manifest, entry)).result.status, "success");
 });
 
-test("a command review can reject a delegate, which starts a fresh harness with bounded feedback and its own transcript", async t => {
+tracerTest("a command review can reject a delegate, which starts a fresh harness with bounded feedback and its own transcript", async t => {
 	const cwd = mkdtempSync(join(tmpdir(), "delegate-revision-"));
 	t.after(() => rmSync(cwd, { recursive: true, force: true }));
 	const taskId = "delegate-revision";
@@ -105,7 +110,7 @@ test("a command review can reject a delegate, which starts a fresh harness with 
 
 const success = JSON.stringify({ type: "result", subtype: "success", summary: "finished", session_id: "stub-1", cli_version: "0.1", usage: { input_tokens: 4, output_tokens: 2 } });
 
-interface HarnessOptions { waitForStdin?: boolean; hang?: boolean; symlinkAttempts?: boolean; taskTimeoutMs?: number; inactivityS?: number }
+interface HarnessOptions { waitForStdin?: boolean; hang?: boolean; symlinkAttempts?: boolean; replaceTranscript?: boolean; taskTimeoutMs?: number; inactivityS?: number }
 
 function runFixture(t: test.TestContext, lines: string[], exitCode: number, options: HarnessOptions = {}) {
 	const cwd = mkdtempSync(join(tmpdir(), "delegate-tracer-"));
@@ -142,7 +147,7 @@ function run(t: test.TestContext, lines: string[], exitCode: number, options?: H
 	return { cwd, sessionDir, raw, expected, completion: parseCompletion(raw, expected) };
 }
 
-test("delegate runs headlessly with closed stdin, a pre-published execution handle and a filtered environment", t => {
+tracerTest("delegate runs headlessly with closed stdin, a pre-published execution handle and a filtered environment", t => {
 	const f = run(t, [success], 0, { waitForStdin: true });
 	assert.equal(f.completion.result.status, "success");
 	assert.equal(readJson<Record<string, unknown>>(readyPath(f.sessionDir, "external")).host_ref, undefined);
@@ -155,7 +160,7 @@ test("delegate runs headlessly with closed stdin, a pre-published execution hand
 	assert.equal(env.GIT_TERMINAL_PROMPT, "0");
 });
 
-test("oversized multi-turn stream is preserved byte for byte and v12 evidence records its digest", t => {
+tracerTest("oversized multi-turn stream is preserved byte for byte and v12 evidence records its digest", t => {
 	const lines = [...Array.from({ length: 128 }, () => JSON.stringify({ type: "assistant", text: "x".repeat(8192) })), success];
 	const f = run(t, lines, 23);
 	assert.equal(f.completion.result.status, "success");
@@ -176,14 +181,14 @@ test("oversized multi-turn stream is preserved byte for byte and v12 evidence re
 	assert.equal(parseCompletion({ result: { summary: "legacy", status: "success" } }, { run_id: "legacy", instance_id: "legacy" }).result.summary, "legacy");
 });
 
-test("a silent harness is stopped by the event inactivity watchdog", t => {
+tracerTest("a silent harness is stopped by the event inactivity watchdog", t => {
 	const f = run(t, [], 0, { hang: true });
 	assert.equal(f.completion.result.status, "failure");
 	assert.equal(f.completion.delegate_evidence?.error_class, "stall");
 	assert.match(f.completion.result.summary, /event stream stalled/);
 });
 
-test("delegate fails without writing through a symlinked transcript parent", t => {
+tracerTest("delegate fails without writing through a symlinked transcript parent", t => {
 	const f = runFixture(t, [success], 0, { symlinkAttempts: true });
 	assert.equal(existsSync(join(f.external, "external", "delegate.ndjson")), false);
 	assert.equal(existsSync(join(f.cwd, "observed.json")), false);
@@ -191,21 +196,28 @@ test("delegate fails without writing through a symlinked transcript parent", t =
 	assert.match(readJson<{ error: string }>(join(f.sessionDir, "external.error.json")).error, /Cannot open delegate transcript/);
 });
 
-test("an explicit terminal authentication error cannot be published as success", t => {
+tracerTest("delegate does not publish evidence for a replaced transcript", t => {
+	const f = runFixture(t, [success], 0, { replaceTranscript: true });
+	assert.equal(readFileSync(join(f.sessionDir, "attempts", "external", "delegate.ndjson"), "utf8"), "replacement\n");
+	assert.equal(existsSync(resultPath(f.sessionDir, "external")), false);
+	assert.match(readJson<{ error: string }>(join(f.sessionDir, "external.error.json")).error, /Delegate transcript path changed/);
+});
+
+tracerTest("an explicit terminal authentication error cannot be published as success", t => {
 	const event = JSON.stringify({ type: "result", subtype: "success", summary: "finished", error_class: "authentication" });
 	const f = run(t, [event], 0);
 	assert.equal(f.completion.result.status, "failure");
 	assert.equal(f.completion.delegate_evidence?.error_class, "authentication");
 });
 
-test("a wall-clock deadline is not classified as an inactivity stall", t => {
+tracerTest("a wall-clock deadline is not classified as an inactivity stall", t => {
 	const f = run(t, [], 0, { hang: true, taskTimeoutMs: 300, inactivityS: 30 });
 	assert.equal(f.completion.result.status, "failure");
 	assert.match(f.completion.result.summary, /duration deadline exceeded/);
 	assert.equal(f.completion.delegate_evidence?.error_class, "deadline");
 });
 
-test("a failed or missing terminal event is a failure even when the harness exits zero", t => {
+tracerTest("a failed or missing terminal event is a failure even when the harness exits zero", t => {
 	for (const lines of [
 		[JSON.stringify({ type: "result", subtype: "success", is_error: true, summary: "auth failed", error_class: "authentication" })],
 		["{invalid"],

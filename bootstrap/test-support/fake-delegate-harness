@@ -10,6 +10,12 @@ async function run() {
   if (!handle) throw Error('missing execution handle at harness entry');
   fs.writeFileSync('observed.json', JSON.stringify(process.env));
   fs.writeFileSync(handle.identity.attempt_id + '.prompt.txt', process.argv[3] || '');
+  if (script.replaceTranscript) {
+    const attempt = path.join(script.sessionDir, 'attempts', handle.identity.attempt_id);
+    fs.renameSync(attempt, attempt + '-moved');
+    fs.mkdirSync(attempt);
+    fs.writeFileSync(path.join(attempt, 'delegate.ndjson'), 'replacement\n');
+  }
   if (script.hang) await new Promise(() => setInterval(() => {}, 1000));
   for (const line of script.lines) process.stdout.write(line + '\n');
   process.exitCode = script.exitCode;

@@ -11,7 +11,7 @@
 - [x] A fake waiting for stdin EOF finishes successfully.
 - [x] The fake observes declared auth, disabled Git prompting, and no ambient token or arbitrary environment variables.
 - [x] At harness entry, the fake reads the already-published identity-bound handle for its PID.
-- [x] The oversized multi-turn fixture compares exact transcript bytes and digest; the revision fixture verifies distinct attempt paths, and a symlink regression confirms the runner refuses to write outside the attempt tree.
+- [x] The oversized multi-turn fixture compares exact transcript bytes and digest; the revision fixture verifies distinct attempt paths, and CLI regressions reject symlinked transcript parents and confirm a replaced transcript cannot produce a successful completion or digest.
 - [x] Both exit-code disagreements are covered: terminal success/nonzero exit and failed, malformed or missing terminal result/zero exit. An explicit terminal authentication error also fails even if the event claims success.
 - [x] The manifest and completion advertise active runner kinds and v1 delegate evidence; the tracer asserts the persisted evidence fields, null usage and configured model fallback. The CLI checks that a task `deadline` and an inactivity `stall` produce distinct evidence.
 - [x] Unknown manifest/completion extension versions and payload versions are rejected; legacy completion still reads, and non-delegate tests continue to use existing formats. No Factory store bump.

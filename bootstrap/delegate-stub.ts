@@ -8,6 +8,7 @@ import { buildCommandEnv } from "./node-runner-command.ts";
 import type { NodeRunnerAdapter } from "./node-runner-contract.ts";
 import { delegateRecord, tokenCount, type DelegateEvidence } from "./delegate-evidence.ts";
 import { DELEGATE_CAPABILITIES, normalizeDelegateConfig } from "./delegate-config.ts";
+import { requireDelegateTranscripts } from "./delegate-transcript.ts";
 
 export const STUB_DELEGATE_FLAG = "PI_BOOTSTRAP_TEST_DELEGATE";
 const STUB_AUTH_ENV = ["BOOTSTRAP_STUB_AUTH"];
@@ -19,6 +20,7 @@ export const stubDelegateAdapter: NodeRunnerAdapter = {
 	label: "Delegate",
 	capabilities,
 	validateConfig(config) {
+		requireDelegateTranscripts();
 		normalizeDelegateConfig(config.delegate, config.node_id, { intervention: !!config.intervention, decision: config.review_plan?.loops.some(loop => loop.reviewer === config.instance_id) ?? false, parent: false }, { source: "plan_file", capabilities: { claude: capabilities, codex: capabilities } });
 		if (config.delegate?.args?.length || config.delegate?.extra_flags?.length || config.delegate?.passthrough_env?.length) throw new Error("Stub delegate does not accept extra arguments or environment variables");
 	},

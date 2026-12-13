@@ -16,6 +16,7 @@ import { mergeBriefConstraints, type LearnedConstraintsSnapshot, type LearnedCon
 import { canonicalJson, resolvePublishableRequiredArtifactPath, resolveStandaloneRequiredArtifactPath, validateOutputContractSyntax, type OutputContract } from "./contracts.ts";
 import { planDecisions, validateGraphLimits, type DecisionPlan, type PlannedDecision, type RequestedDecision } from "./decisions.ts";
 import { STUB_DELEGATE_FLAG, stubDelegateAdapter } from "./delegate-stub.ts";
+import { requireDelegateTranscripts } from "./delegate-transcript.ts";
 import { normalizeDelegateConfig, type DelegateConfig, type DelegatePlanOptions } from "./delegate-config.ts";
 import { resolveRunnerCapabilities } from "./node-runner-capabilities.ts";
 import { validateInterventionPolicy, type InterventionPolicy } from "./intervention.ts";
@@ -944,6 +945,7 @@ export function preparePlan(
 	for (const node of nodes) {
 		if (node.kind !== "delegate") continue;
 		if (artifactValidation === "publication" || deps.env[STUB_DELEGATE_FLAG] !== "1") throw new Error(`Node ${node.node_id}: delegate runtime is not registered`);
+		requireDelegateTranscripts();
 		const caps = stubDelegateAdapter.capabilities;
 		if (node.delegate?.revision === "resume" && caps.loop_revision_mode !== "resumable_session") throw new Error(`Node ${node.node_id}: stub delegate has no resumable_session`);
 	}
