@@ -13,13 +13,19 @@ test("a delegate plan loads without a persona and normalizes scoped, fresh, and 
 	assert.deepEqual(node.delegate, { ...config, permission_posture: "scoped", revision: "fresh", inactivity_s: 600 });
 });
 
+test("delegate inactivity stays within the Node timer range", () => {
+	const plan = (inactivity_s: number) => [{ ...assignment, delegate: { ...config, inactivity_s } }];
+	assert.equal(normalizeAgents("graph", plan(2_147_483))[0].delegate?.inactivity_s, 2_147_483);
+	assert.throws(() => normalizeAgents("graph", plan(2_147_484)), /inactivity_s.*2147483/);
+});
+
 for (const [label, patch, reason] of [
 	["intervention", { intervention: { choices: [] } }, /direction_requests/],
 	["hierarchical parent", { delegation: {} }, /leaf-only/],
 	["bypass with pass-through credentials", { delegate: { ...config, permission_posture: "bypass", passthrough_env: ["EXAMPLE_TOKEN"] } }, /bypass_with_passthrough_env/],
 ] satisfies [string, Partial<RequestedAgent>, RegExp][]) {
 	test(`delegate plan rejects ${label} with a named reason`, () => {
-		assert.throws(() => normalizeAgents("graph", [{ ...assignment, ...patch }]), reason);
+		assert.throws(() => normalizeAgents("graph", [{ ...assignment, ...patch }], undefined, { source: "plan_file" }), reason);
 	});
 }
 
@@ -45,7 +51,9 @@ test("launch preparation fails closed rather than treating a delegate as an agen
 
 for (const [field, value] of [["args", ["untrusted"]], ["extra_flags", ["untrusted"]], ["passthrough_env", ["EXAMPLE_TOKEN"]]] as const) {
 	test(`standalone dispatcher planning rejects delegate.${field}`, () => {
-		const [node] = normalizeAgents("graph", [{ ...assignment, delegate: { ...config, [field]: value } }]);
+		const plan = [{ ...assignment, delegate: { ...config, [field]: value } }];
+		assert.throws(() => normalizeAgents("graph", plan), /delegate_dispatcher_setting/);
+		const [node] = normalizeAgents("graph", plan, undefined, { source: "plan_file" });
 		assert.deepEqual(node.delegate?.[field], value);
 		assert.throws(() => preparePlan(deps, {
 			topology: "graph", project_cwd: process.cwd(), task: "Review docs", agents: [{ ...assignment, delegate: { ...config, [field]: value } }],

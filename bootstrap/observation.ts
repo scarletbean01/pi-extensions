@@ -47,6 +47,7 @@ import {
 	evaluateOwnershipDependencies, ownershipPath, parseOwnershipRecord, readFailFast,
 	type OwnershipAdmissionRecord, type OwnershipStatus, type OwnershipWaitDetail,
 } from "./ownership.ts";
+import { resolveRunnerCapabilities } from "./node-runner-capabilities.ts";
 import { instanceForNode } from "./planning.ts";
 import {
 	attemptAuthorized, attemptClaimedOrStarted, attemptKey, attemptNumber, blockedReviewForwardEdge,
@@ -3022,7 +3023,9 @@ export function steeringContext(
 	const nodesByInstance = new Map<string, SteeringNodeState>();
 	for (const agent of status.agents) {
 		let steeringCapable: boolean | undefined;
-		if (agent.process_state === "alive" && agent.kind !== "command" && !manifest.session_dir_removed) {
+		const runner = manifest.pane_manifest.find(entry => entry.instance_id === agent.instance_id) ?? agent;
+		const caps = resolveRunnerCapabilities(runner);
+		if (agent.process_state === "alive" && caps?.steering_notes && caps.completion_channel === "host_ipc" && !manifest.session_dir_removed) {
 			try {
 				const ready = parseWorkerReady(readJson<unknown>(readyPath(manifest.session_dir, agent.instance_id)));
 				if (ready.task_id === manifest.task_id && ready.token === manifest.token && ready.instance_id === agent.instance_id) {

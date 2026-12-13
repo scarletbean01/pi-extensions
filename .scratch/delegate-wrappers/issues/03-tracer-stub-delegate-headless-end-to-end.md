@@ -18,3 +18,10 @@
 - [x] The stub declares `stdout_stream` and its terminal event controls completion.
 - [x] Tests assert observable artifacts, runner process outcome, Host contact, and persisted completion only, not adapter parsing steps.
 - [x] `bootstrap/README.md`, `bootstrap/HOST.md`, `GRAPH-SPEC.md`, and ADR 0015 describe the runtime tracer and `v12` evidence.
+
+### Addendum
+
+- [x] The plan accepts `inactivity_s` at 2,147,483 seconds and rejects 2,147,484; the README documents the Node timer bound.
+- [x] Steering readiness probes require a steering-capable runner with `host_ipc`; the headless stub uses `stdout_stream` and is not probed.
+- [x] Direction requests and delegate launch mode use runner capabilities; the command Host launcher and validation errors are unchanged.
+- [x] Missing config source defaults to dispatcher restrictions; explicitly trusted plan files and persisted worker configs retain plan-only settings.

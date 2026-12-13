@@ -17,6 +17,7 @@ import { canonicalJson, resolvePublishableRequiredArtifactPath, resolveStandalon
 import { planDecisions, validateGraphLimits, type DecisionPlan, type PlannedDecision, type RequestedDecision } from "./decisions.ts";
 import { STUB_DELEGATE_FLAG, stubDelegateAdapter } from "./delegate-stub.ts";
 import { normalizeDelegateConfig, type DelegateConfig, type DelegatePlanOptions } from "./delegate-config.ts";
+import { resolveRunnerCapabilities } from "./node-runner-capabilities.ts";
 import { validateInterventionPolicy, type InterventionPolicy } from "./intervention.ts";
 import { closedLanePlanningWarnings, validateLaneConfig, type LaneConfig } from "./lanes.ts";
 import {
@@ -530,11 +531,11 @@ export function requestForm(requested: RequestedAgent[]): "legacy" | "nodes" {
 	return requested.some(agent => agent.persona !== undefined || agent.node_id !== undefined) ? "nodes" : "legacy";
 }
 
-const AGENT_ONLY_NODE_SETTINGS = ["persona", "name", "model", "thinking", "skills", "allowed_skills", "tools", "extensions", "context_files", "intervention"] as const;
+const AGENT_ONLY_NODE_SETTINGS = ["persona", "name", "model", "thinking", "skills", "allowed_skills", "tools", "extensions", "context_files"] as const;
 const COMMAND_ONLY_NODE_SETTINGS = ["command", "args", "working_directory"] as const;
 
 /** Validate assignments and normalize the legacy `name` form into nodes. Chain order and links are derived here. */
-export function normalizeAgents(topology: "chain" | "team" | "graph", requested: RequestedAgent[], projectCwd?: string, delegateOptions: DelegatePlanOptions = {}): PlannedNode[] {
+export function normalizeAgents(topology: "chain" | "team" | "graph", requested: RequestedAgent[], projectCwd?: string, delegateOptions: DelegatePlanOptions = { source: "dispatcher" }): PlannedNode[] {
 	if (!Array.isArray(requested) || requested.length < 1 || requested.length > 32) throw new Error("Bootstrap requires between 1 and 32 agents");
 	if (topology === "graph" && requested.some(agent => agent.name !== undefined && agent.kind !== "command")) {
 		throw new Error("Graph topology requires the node form (persona with optional node_id), not the legacy name form");
@@ -587,6 +588,9 @@ export function normalizeAgents(topology: "chain" | "team" | "graph", requested:
 					throw new Error(`Node ${nodeId}: command node cannot declare agent-only setting "${setting}"`);
 				}
 			}
+			if (raw.intervention !== undefined && !resolveRunnerCapabilities({ kind })?.direction_requests) {
+				throw new Error(`Node ${nodeId}: command node cannot declare agent-only setting "intervention"`);
+			}
 			command = validateCommandString(raw.command, `command for ${nodeId}`);
 			args = validateCommandArgs(raw.args, `args for ${nodeId}`);
 			workingDirectory = projectCwd
@@ -607,7 +611,7 @@ export function normalizeAgents(topology: "chain" | "team" | "graph", requested:
 				parent: raw.delegation !== undefined,
 			}, delegateOptions);
 			for (const setting of [...AGENT_ONLY_NODE_SETTINGS, ...COMMAND_ONLY_NODE_SETTINGS, "extra_flags", "passthrough_env"]) {
-				if (setting !== "intervention" && raw[setting] !== undefined) {
+				if (raw[setting] !== undefined) {
 					throw new Error(`Node ${nodeId}: delegate cannot declare top-level setting "${setting}"`);
 				}
 			}
@@ -1726,7 +1730,7 @@ export function prepareFromRetainedDefinition(
 		requiredString(node.sub_task, `sub_task for ${node.node_id}`);
 		if (node.output_contract !== undefined) validateOutputContractSyntax(node.output_contract, node.node_id);
 		if (node.intervention !== undefined) {
-			if (node.kind === "command") throw new Error(`Node ${node.node_id}: retained command node cannot declare intervention`);
+			if (!resolveRunnerCapabilities(node)?.direction_requests) throw new Error(`Node ${node.node_id}: retained ${node.kind} node cannot declare intervention`);
 			validateInterventionPolicy(node.intervention, node.node_id);
 		}
 	}

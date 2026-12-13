@@ -798,7 +798,9 @@ export async function executePreparedLaunch(
 						roster: fullRoster,
 						...(Object.keys(upstreamContracts).length > 0 ? { upstream_contracts: upstreamContracts } : {}),
 					});
-					if (modes[i] === "headless_process" || node.kind === "command") {
+					const headless = modes[i] === "headless_process";
+					// Command identifies the legacy runner entry point, not its launch mode.
+					if (headless || node.kind === "command") {
 						atomicJson(taskInputPath(sessionDir, attemptKey(reviewPlan, entry.instance_id)), inputRecord, durable);
 						const configPath = join(sessionDir, `${entry.instance_id}.config.json`);
 						atomicJson(configPath, config, durable);
@@ -806,7 +808,6 @@ export async function executePreparedLaunch(
 							PI_COMS_DIR: config.coms_dir,
 							PI_COMS_TIMEOUT_MS: "300000",
 						};
-						const headless = modes[i] === "headless_process";
 						const envExports = host?.backend === "hc"
 							? "unset HERDR_ENV HERDR_PANE_ID HERDR_TAB_ID HERDR_WORKSPACE_ID HERDR_SOCKET_PATH\n"
 								+ Object.entries(nodeEnvironment).map(([key, value]) => `export ${key}=${shellQuote(value)}\n`).join("")

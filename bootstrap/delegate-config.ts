@@ -60,7 +60,7 @@ export function normalizeDelegateConfig(
 	for (const field of Object.keys(raw)) {
 		if (!CONFIG_SETTINGS.has(field)) throw new Error(`${label} has unknown setting "${field}"`);
 	}
-	if (options.source === "dispatcher") {
+	if (options.source !== "plan_file") {
 		for (const field of PLAN_ONLY_SETTINGS) {
 			if (Object.hasOwn(raw, field)) throw new Error(`${label} [delegate_dispatcher_setting]: ${field} is plan-file or blueprint only`);
 		}
@@ -76,6 +76,8 @@ export function normalizeDelegateConfig(
 	if (revision !== "fresh" && revision !== "resume") throw new Error(`${label}.revision must be fresh or resume`);
 	const inactivity_s = raw.inactivity_s === undefined ? 600 : raw.inactivity_s;
 	if (typeof inactivity_s !== "number" || !Number.isSafeInteger(inactivity_s) || inactivity_s < 1) throw new Error(`${label}.inactivity_s must be a positive integer`);
+	// Node timers only accept delays up to 2^31 - 1 milliseconds.
+	if (inactivity_s > 2_147_483) throw new Error(`${label}.inactivity_s must be at most 2147483 seconds`);
 	if (uses.parent) throw new Error(`${label} [leaf-only]: cannot declare delegation as a hierarchical Parent node`);
 	if (uses.intervention && !caps.direction_requests) throw new Error(`${label} [direction_requests]: adapter does not support intervention`);
 	if (uses.decision && (!caps.decision_verdicts || !caps.native_schema_output)) throw new Error(`${label} [native_schema_output]: a Decision node needs native schema-enforced verdicts`);

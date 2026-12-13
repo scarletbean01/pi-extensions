@@ -940,7 +940,7 @@ function checkNodeKindFields(raw: Record<string, unknown>, version: number): Del
 	const kind = raw.kind;
 	if (kind === "delegate" && version === DELEGATE_VERSION) {
 		if (raw.host_ref !== undefined || raw.pane_id !== undefined || raw.terminal_id !== undefined || raw.tab_id !== undefined) throw new Error("Delegate cannot have a Host terminal");
-		return normalizeDelegateConfig(raw.delegate, nonEmpty(raw.node_id, "node_id"), { intervention: false, decision: false, parent: false }, {});
+		return normalizeDelegateConfig(raw.delegate, nonEmpty(raw.node_id, "node_id"), { intervention: false, decision: false, parent: false }, { source: "plan_file" });
 	}
 	if (kind !== undefined && kind !== "agent" && kind !== "command") {
 		throw new Error(`Unsupported node kind ${JSON.stringify(kind)}`);
