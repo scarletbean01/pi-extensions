@@ -99,7 +99,6 @@ test("DEFAULT_NODE_RUNNER_ADAPTERS registers only the command adapter with stati
 		decision_verdicts: true,
 		external_effects: "bounded_local",
 		completion_channel: "exit_code",
-		direct_coms_handoff: true,
 	});
 });
 

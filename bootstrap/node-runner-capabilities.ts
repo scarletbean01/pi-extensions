@@ -24,7 +24,11 @@ interface RunnerIdentity {
 	delegate?: Pick<DelegateConfig, "harness">;
 }
 
-const staticCapabilities = { agent: PI_WORKER_CAPABILITIES, command: COMMAND_RUNNER_CAPABILITIES };
+const staticCapabilities = {
+	agent: PI_WORKER_CAPABILITIES,
+	// The dispatcher can reach the command runner's socket without an active Coms session.
+	command: Object.freeze({ ...COMMAND_RUNNER_CAPABILITIES, direct_coms_handoff: true }),
+};
 
 /** Resolve legacy records as Pi agents; never infer capabilities for an unidentified delegate. */
 export function resolveRunnerCapabilities(node: RunnerIdentity): NodeRunnerCapabilities | undefined {
