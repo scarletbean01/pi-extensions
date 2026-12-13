@@ -606,6 +606,12 @@ export function humanWait(config: WorkerConfig, id: string, p: ProgressSnapshot 
 	return Date.now() - p.updated_at <= HEARTBEAT_STALE_MS && processState(config, id) === "alive" ? "live" : "lost";
 }
 
+/** A checkout wait excuses dependency inactivity only while its explicit marker, heartbeat, and owner process are live. */
+export function liveCheckoutAdmissionWait(config: WorkerConfig, id: string, p: ProgressSnapshot | undefined): boolean {
+	return Boolean(p && p.token === config.token && p.state === "waiting" && Number.isFinite(p.checkout_wait_since) &&
+		Number.isFinite(p.updated_at) && Date.now() - p.updated_at <= HEARTBEAT_STALE_MS && processState(config, id) === "alive");
+}
+
 export interface UpstreamProgress {
 	snapshot?: ProgressSnapshot;
 	activity?: number;
@@ -691,6 +697,15 @@ export function latestUpstreamProgress(nodes: Map<string, UpstreamProgress>, ids
 /** True when any unsettled upstream node currently records a human wait marker. */
 export function hasHumanWait(nodes: Map<string, UpstreamProgress>): boolean {
 	return Array.from(nodes.values()).some(({ snapshot, settled }) => !settled && snapshot && humanWaitStartedAt(snapshot) !== undefined);
+}
+
+/** Check whether any unsettled instance on a dependency path is demonstrably waiting for checkout admission. */
+export function hasLiveCheckoutAdmissionWait(config: WorkerConfig, nodes: Map<string, UpstreamProgress>, ids: Iterable<string>): boolean {
+	for (const id of ids) {
+		const node = nodes.get(id);
+		if (node && !node.settled && liveCheckoutAdmissionWait(config, id, node.snapshot)) return true;
+	}
+	return false;
 }
 
 /** Walk unresolved dependency paths from `source` to check whether a live or lost human wait explains waiting. */

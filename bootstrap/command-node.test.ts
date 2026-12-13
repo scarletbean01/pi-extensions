@@ -10,6 +10,7 @@ import { buildQueueView, deriveRunOutcome as deriveQueueOutcome, formatQueueTabl
 import { validateDraftShape } from "../factory/draft.ts";
 import { planDecisions, validateGraphLimits } from "./decisions.ts";
 import { buildCommandEnv, createCommandDriver } from "./command-runner.ts";
+import { acquireCheckoutObservation } from "./checkout-observation.ts";
 import { writeCancelRecord } from "./cancellation.ts";
 import { buildTaskInputRecord, formatPeerDataSection, parseTaskInput, readValidatedUpstreamIndex, sha256Text, taskInputPath } from "./contracts.ts";
 import { BootstrapService, type ExecResult, type GenerateRequest } from "./lifecycle.ts";
@@ -7163,6 +7164,40 @@ test("Ticket 03 Part 1 (P1-1): command-runner waiting watcher parity (loop failu
 		await settleWithin(afterCmd, 2000, "after_cmd after holder releases ownership");
 		const done = f.service.status(run.task_id, f.cwd);
 		assert.equal(done.outcome.state, "succeeded");
+	});
+
+	await t.test("a live checkout-admission wait keeps a dependent command waiting past its dependency budget", { timeout: 5000 }, async t => {
+		t.mock.timers.enable({ apis: ["Date", "setInterval"], now: 1_000_000 });
+		const f = serviceFixture(t, [], { independentStateRoots: true });
+		const run = await f.service.generate({
+			topology: "graph", task: "Checkout admission dependency wait", project_cwd: f.cwd, cleanup: "manual",
+			dependency_wait_timeout_ms: 500,
+			agents: [
+				{ kind: "command", node_id: "root", command: process.execPath, args: ["-e", "console.log(JSON.stringify({ ok: true }))"] },
+				{ kind: "command", node_id: "child", depends_on: ["root"], command: process.execPath, args: ["-e", "console.log(JSON.stringify({ child: true }))"] },
+			],
+		}, model);
+		assert.equal(run.status, "applied", run.error);
+		const rootEntry = run.pane_manifest.find(entry => entry.node_id === "root")!;
+		const childEntry = run.pane_manifest.find(entry => entry.node_id === "child")!;
+		const holder = await acquireCheckoutObservation({
+			projectCwd: f.cwd, runId: "external-holder", nodeId: "holder", instanceId: "holder", attemptId: "holder.1", mode: "exclusive",
+		});
+		const root = commandFromConfig(t, join(run.session_dir, `${rootEntry.instance_id}.config.json`), { pollMs: 10 });
+		const child = commandFromConfig(t, join(run.session_dir, `${childEntry.instance_id}.config.json`), { pollMs: 10 });
+		await root.start();
+		await child.start();
+		const rootStart = root.beforeStart();
+		await new Promise(resolve => setTimeout(resolve, 30));
+		await child.beforeStart();
+		t.mock.timers.tick(650);
+		const waiting = f.service.status(run.task_id, f.cwd).agents.find(agent => agent.node_id === "child")!;
+		assert.equal(waiting.execution, "waiting", JSON.stringify(waiting));
+		holder.release();
+		await rootStart;
+		await child.beforeStart(notification(root, child));
+		await settleWithin(child, 2000, "child after root completes");
+		assert.equal(f.service.status(run.task_id, f.cwd).outcome.state, "succeeded");
 	});
 
 	await t.test("waiting command node on stalled non-ancestor write-ownership holder settles needs_attention naming holder", async t => {

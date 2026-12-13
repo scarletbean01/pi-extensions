@@ -70,6 +70,7 @@ export interface ProgressSnapshot {
 	activity_at?: number;
 	started_at?: number;
 	waiting_for_human_since?: number;
+	checkout_wait_since?: number;
 }
 
 export function humanWaitStartedAt(progress: ProgressSnapshot): number | undefined {
@@ -305,6 +306,23 @@ export function readRunCancelRecordSafe(dir: string, runId: string): { record?: 
 		return { record: parseRunCancelRecord(readRegularJsonNoSymlink(path), runId) };
 	} catch (error) {
 		return { error: `unusable run cancel record (cancel.json): ${errorMessage(error)}` };
+	}
+}
+
+/** Preserve the cancellation decision while making an observed checkout holder visible in its durable reason. */
+export function appendCancellationDiagnostic(dir: string, identity: CancelIdentity, diagnostic: string): void {
+	const expected = { run_id: identity.run_id, instance_id: identity.instance_id, node_id: identity.node_id, persona_name: identity.persona_name };
+	const nodeCancel = readCancelRecordSafe(dir, expected);
+	if (nodeCancel.error) throw new Error(nodeCancel.error);
+	if (nodeCancel.record) {
+		if (nodeCancel.record.reason.includes(diagnostic)) return;
+		atomicJson(cancelPath(dir, identity.instance_id), { ...nodeCancel.record, reason: `${nodeCancel.record.reason} (${diagnostic})` }, true);
+		return;
+	}
+	const runCancel = readRunCancelRecordSafe(dir, identity.run_id);
+	if (runCancel.error) throw new Error(runCancel.error);
+	if (runCancel.record && !runCancel.record.reason.includes(diagnostic)) {
+		atomicJson(runCancelPath(dir), { ...runCancel.record, reason: `${runCancel.record.reason} (${diagnostic})` }, true);
 	}
 }
 

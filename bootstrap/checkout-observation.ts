@@ -24,6 +24,8 @@ export interface CheckoutObservationRequest {
 	cooperationGroup?: string;
 	hasLaneBaseline?: boolean;
 	ready?: () => boolean;
+	/** Reports a live registry conflict for progress/diagnostics; undefined clears the wait marker. */
+	onWait?: (diagnostic: string | undefined) => void;
 	/** Optional bounded-wait override; omitted in production so admission waits indefinitely until released or cancelled. */
 	waitMs?: number;
 	signal?: AbortSignal;
@@ -241,9 +243,11 @@ export async function acquireCheckoutObservation(request: CheckoutObservationReq
 	});
 	for (;;) {
 		if (request.signal?.aborted) throw waitError("Bootstrap cancelled while waiting for checkout observation", currentHolders());
+		let waitingHolders: CheckoutLeaseRecord[] = [];
 		const admitted = (request.ready?.() ?? true) && withSyncRunLock(key, () => {
 			const leases = compact(path);
-			if (leases.some(lease => conflicts(candidate, lease))) {
+			waitingHolders = leases.filter(lease => conflicts(candidate, lease));
+			if (waitingHolders.length) {
 				persist(path, leases);
 				return false;
 			}
@@ -264,7 +268,11 @@ export async function acquireCheckoutObservation(request: CheckoutObservationReq
 			persist(path, [...leases, candidate]);
 			return true;
 		});
-		if (admitted) break;
+		if (admitted) {
+			request.onWait?.(undefined);
+			break;
+		}
+		request.onWait?.(waitingHolders.length ? waitError("Waiting for checkout observation", waitingHolders).message : undefined);
 		if (deadline !== undefined && Date.now() >= deadline) {
 			throw waitError("Timed out waiting for checkout observation window", currentHolders());
 		}

@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
-	claimOutcome, DEFAULT_CANCEL_GRACE_MS, DEFAULT_DEPENDENCY_WAIT_MS, HEARTBEAT_STALE_MS, humanWaitStartedAt,
+	appendCancellationDiagnostic, claimOutcome, DEFAULT_CANCEL_GRACE_MS, DEFAULT_DEPENDENCY_WAIT_MS, HEARTBEAT_STALE_MS, humanWaitStartedAt,
 	readCancelRecordSafe, readOutcomeClaimSafe, readRunCancelRecordSafe, writeCancelRecord,
 	type CancelIdentity, type ProgressSnapshot,
 } from "./cancellation.ts";
@@ -32,11 +32,12 @@ import {
 import { resolveComsDeliveryWithFallback, tryPaneWake } from "./pane-wake.ts";
 import {
 	activeKey, admission, admissionForEdge, deliverySettled, evaluateJoinAdmission, evaluateSinglePredecessorStatus, executionOf,
-	findStalledOwnershipHolders, graphAncestors, graphPredecessors, handoffOwnershipWait, hasHumanWait,
+	findStalledOwnershipHolders, graphAncestors, graphPredecessors, handoffOwnershipWait, hasHumanWait, hasLiveCheckoutAdmissionWait,
 	isCorruptDbError, isManagedWorker, isOfferResultFailure, isTransientDbError,
 	latestUpstreamProgress, ownExpectation, ownershipExpectation, ownLoop, predecessorExpectation, predecessorKey,
 	predecessorNode, processState, progressTimestamp, readUpstreamProgress, requireManagedTaskInput,
 	resolveReadyHostMetadata, sourceExpectation, sourceKey, sourceNode, sourceRecord, upstreamHumanWait, verifyFactoryReleaseAuthority,
+	liveCheckoutAdmissionWait,
 	verifyStandaloneTaskInput, workingChainPredecessor, humanWait,
 } from "./node-admission.ts";
 import { executionFromResult, type CauseRef, type DispositionState } from "./outcomes.ts";
@@ -488,6 +489,8 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 	let childCancelPromise: Promise<void> | undefined;
 	let activeShutdownPromise: Promise<void> | undefined;
 	let checkoutObservationLease: CheckoutObservationLease | undefined;
+	let checkoutWaitStartedAt: number | undefined;
+	let checkoutWaitDiagnostic: string | undefined;
 	const checkoutObservationError = () => checkoutObservationLease
 		? checkoutObservationLease.observationError()
 		: "Checkout observation lease was lost during the Attempt";
@@ -618,6 +621,7 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 			state: completed ? "completed" : started ? "working" : "waiting",
 			...(startedAt !== undefined ? { started_at: startedAt } : {}),
 			...(activityAt !== undefined ? { activity_at: activityAt } : {}),
+			...(checkoutWaitStartedAt !== undefined ? { checkout_wait_since: checkoutWaitStartedAt } : {}),
 			updated_at: now,
 		};
 		try { atomicJson(progressFile(), payload); } catch { /* ignore cleanup race */ }
@@ -805,6 +809,22 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 		);
 	};
 
+	const attachCheckoutWaitDiagnostic = (cfg = config): string | undefined => {
+		if (cfg !== config || !checkoutWaitAbort || !checkoutWaitDiagnostic) return;
+		const diagnostic = checkoutWaitDiagnostic;
+		try { appendCancellationDiagnostic(cfg.session_dir, cancelIdentity(cfg), diagnostic); } catch { /* disposition may still carry the diagnostic */ }
+		const dispFile = dispositionPath(cfg.session_dir, activeKey(cfg));
+		if (existsSync(dispFile)) {
+			try {
+				const existing = parseDisposition(readJson<unknown>(dispFile), ownExpectation(cfg));
+				if (existing.state === "cancelled" && !existing.reason.includes(diagnostic)) {
+					atomicJson(dispFile, { ...existing, reason: `${existing.reason} (${diagnostic})` }, Boolean(cfg.factory_managed));
+				}
+			} catch { /* leave unusable or foreign dispositions untouched */ }
+		}
+		return diagnostic;
+	};
+
 	const recordCancelled = (reason: string, commandEvidence?: CommandEvidence, settled = false, cfg = config) => {
 		if (!cfg || (cfg === config && completed)) return;
 		if (cfg === config && started && !settled && reason.startsWith("Cancelled by fail-fast policy") && !commandEvidence) return;
@@ -828,7 +848,9 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 		const ff = reason.startsWith("Cancelled by fail-fast policy")
 			? readFailFast(cfg.session_dir, cfg.task_id, cfg.token).record : undefined;
 		const causes: CauseRef[] = ff ? [{ node_id: ff.cause.node_id, state: ff.cause.state, reason: ff.cause.reason }] : [];
-		endWithoutExecuting("cancelled", reason, causes, undefined, commandEvidence, cfg);
+		const checkoutDiagnostic = attachCheckoutWaitDiagnostic(cfg);
+		const visibleReason = checkoutDiagnostic ? `${reason} (${checkoutDiagnostic})` : reason;
+		endWithoutExecuting("cancelled", visibleReason, causes, undefined, commandEvidence, cfg);
 	};
 
 	const sendNotification = async (dest: string, content: string): Promise<{ delivered: boolean; error?: string; msgId?: string }> => {
@@ -918,10 +940,19 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 						...(requestedObservationGroup ? { cooperationGroup: requestedObservationGroup } : {}),
 						hasLaneBaseline: Boolean(loop && pathEntryExists(laneBeforePath(config.session_dir, loop.reviewer, 1))),
 						ready: riskLaneCheckoutPrerequisites(config),
+						onWait: diagnostic => {
+							if (checkoutWaitDiagnostic === diagnostic) return;
+							checkoutWaitDiagnostic = diagnostic;
+							checkoutWaitStartedAt = diagnostic === undefined ? undefined : Date.now();
+							heartbeat();
+						},
 						signal: waitController.signal,
 					});
 				} finally {
 					if (checkoutWaitAbort === waitController) checkoutWaitAbort = undefined;
+					checkoutWaitStartedAt = undefined;
+					checkoutWaitDiagnostic = undefined;
+					heartbeat();
 				}
 			}
 		} catch (error) {
@@ -2011,9 +2042,16 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 					let sources = unresolved.size ? [...unresolved] : unheard.length ? unheard : inboundSources;
 					const waits = hasHumanWait(upstream) ? sources.map(src => upstreamHumanWait(config, src, upstream, predecessors)) : [];
 					if (waits.some(Boolean)) {
-						sources = sources.filter((src, i) => waits[i] !== "live" && expired(sourcePaths.get(src)!));
+						sources = sources.filter((src, i) => waits[i] !== "live" &&
+							!hasLiveCheckoutAdmissionWait(config, upstream, sourcePaths.get(src)!) && expired(sourcePaths.get(src)!));
 						if (!sources.length) return;
-					} else if (!expired(upstreamInstances)) return;
+					} else {
+						const liveCheckoutWait = sources.some(src => hasLiveCheckoutAdmissionWait(config, upstream, sourcePaths.get(src)!));
+						if (liveCheckoutWait) {
+							sources = sources.filter(src => !hasLiveCheckoutAdmissionWait(config, upstream, sourcePaths.get(src)!) && expired(sourcePaths.get(src)!));
+							if (!sources.length) return;
+						} else if (!expired(upstreamInstances)) return;
+					}
 					const names = sources.map(src => sourceNode(config, src));
 					const reason = `No upstream progress or handoff from ${names.join(", ")} for ${dependencyWaitMs}ms`;
 					const causes = sources.map((src, index): CauseRef => {
@@ -2054,6 +2092,8 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 					const chainPredecessor = predecessors || status.execution ? undefined : workingChainPredecessor(config, config.predecessor, progress);
 					if (!status.execution) {
 						if (predecessors && upstream && hasHumanWait(upstream) && upstreamHumanWait(config, config.predecessor, upstream, predecessors) === "live") return;
+						if (predecessors && upstream && hasLiveCheckoutAdmissionWait(config, upstream, sourcePaths.get(config.predecessor) ?? [config.predecessor])) return;
+						if (liveCheckoutAdmissionWait(config, config.predecessor, progress)) return;
 						if (chainPredecessor && humanWait(config, chainPredecessor.id, chainPredecessor.progress) === "live" && processState(config, config.predecessor) !== "exited") return;
 					}
 					const lastActivity = upstream ? latestUpstreamProgress(upstream, upstreamInstances, waitingSince)
@@ -2368,6 +2408,7 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 				if (started || holdForAttention) return;
 				const ownDisposition = dispositionPath(config.session_dir, activeKey(config));
 				if (existsSync(ownDisposition)) {
+					attachCheckoutWaitDiagnostic();
 					settleReviewDisposition(config, ownDisposition);
 					releaseOwnershipForDisposition(ownDisposition);
 					completed = true;

@@ -11,8 +11,8 @@ import { piHarnessDocs } from "./pi-harness-docs.mjs";
 import { resultFields } from "./schemas.ts";
 import {
 	activeKey, admission, admissionForEdge, deliverySettled, evaluateJoinAdmission, evaluateSinglePredecessorStatus, executionOf,
-	findStalledOwnershipHolders, graphAncestors, graphPredecessors, handoffOwnershipWait, hasHumanWait,
-	humanWait, isCorruptDbError, isManagedWorker, isOfferResultFailure, isTransientDbError, latestUpstreamProgress, ownExpectation,
+	findStalledOwnershipHolders, graphAncestors, graphPredecessors, handoffOwnershipWait, hasHumanWait, hasLiveCheckoutAdmissionWait,
+	humanWait, liveCheckoutAdmissionWait, isCorruptDbError, isManagedWorker, isOfferResultFailure, isTransientDbError, latestUpstreamProgress, ownExpectation,
 	ownershipExpectation, ownLoop, predecessorExpectation, predecessorKey, predecessorNode, predecessorRecord, processState,
 	progressTimestamp, readUpstreamProgress, requireManagedTaskInput as sharedRequireManagedTaskInput, resolveReadyHostMetadata, sourceExpectation,
 	sourceKey, sourceNode, sourceRecord, upstreamHumanWait, verifyFactoryReleaseAuthority, verifyTaskInputConstraints,
@@ -32,7 +32,7 @@ import {
 } from "./session-store.ts";
 import { createHost, defaultHostExec, type HostExecutor } from "./host.ts";
 import {
-	claimOutcome, DEFAULT_CANCEL_GRACE_MS, DEFAULT_DEPENDENCY_WAIT_MS, HEARTBEAT_STALE_MS, readCancelRecordSafe, readOutcomeClaimSafe, readRunCancelRecordSafe, writeCancelRecord, type CancelIdentity, type ProgressSnapshot,
+	appendCancellationDiagnostic, claimOutcome, DEFAULT_CANCEL_GRACE_MS, DEFAULT_DEPENDENCY_WAIT_MS, HEARTBEAT_STALE_MS, readCancelRecordSafe, readOutcomeClaimSafe, readRunCancelRecordSafe, writeCancelRecord, type CancelIdentity, type ProgressSnapshot,
 } from "./cancellation.ts";
 import {
 	enrichArtifactsWithProvenance, formatAuthoritativeBriefWithMeta, formatPeerDataSection, parseTaskInput, readBoundedInput, readUpstreamIndex, resolvedOutboundEdges, resultHash, sha256Text, taskInputPath, truncateUtf8, upsertUpstreamIndex,
@@ -196,6 +196,8 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 	let checkoutObservationLease: CheckoutObservationLease | undefined;
 	let checkoutObservationKey: string | undefined;
 	let checkoutWaitAbort: AbortController | undefined;
+	let checkoutWaitStartedAt: number | undefined;
+	let checkoutWaitDiagnostic: string | undefined;
 	const checkoutObservationError = () => checkoutObservationLease
 		? checkoutObservationLease.observationError()
 		: "Checkout observation lease was lost during the Attempt";
@@ -462,6 +464,11 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 		if (!cfg || (cfg === config && completed)) return;
 		if (cfg === config && started && !checkoutWaitAbort && !settled && reason.startsWith("Cancelled by fail-fast policy")) return;
 		if (existsSync(resultPath(cfg.session_dir, activeKey(cfg)))) return;
+		const checkoutDiagnostic = cfg === config && checkoutWaitAbort ? checkoutWaitDiagnostic : undefined;
+		const visibleReason = checkoutDiagnostic ? `${reason} (${checkoutDiagnostic})` : reason;
+		if (checkoutDiagnostic) {
+			try { appendCancellationDiagnostic(cfg.session_dir, cancelIdentity(cfg), checkoutDiagnostic); } catch { /* the disposition still carries the diagnostic */ }
+		}
 		if (cfg.review_plan) {
 			try {
 				const outcome = claimOutcome(cfg.session_dir, cancelIdentity(cfg), "cancelled", new Date().toISOString(), activeKey(cfg));
@@ -474,11 +481,18 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 				const ff = reason.startsWith("Cancelled by fail-fast policy")
 					? readFailFast(cfg.session_dir, cfg.task_id, cfg.token).record : undefined;
 				const causes: CauseRef[] = ff ? [{ node_id: ff.cause.node_id, state: ff.cause.state, reason: ff.cause.reason }] : [];
-				atomicJson(dispFile, dispositionRecord(cfg, "cancelled", reason, causes, new Date().toISOString()));
+				atomicJson(dispFile, dispositionRecord(cfg, "cancelled", visibleReason, causes, new Date().toISOString()), Boolean(cfg.factory_managed));
 			} catch { /* project storage unavailable */ }
+		} else if (checkoutDiagnostic) {
+			try {
+				const existing = parseDisposition(readJson<unknown>(dispFile), ownExpectation(cfg));
+				if (existing.state === "cancelled" && !existing.reason.includes(checkoutDiagnostic)) {
+					atomicJson(dispFile, { ...existing, reason: `${existing.reason} (${checkoutDiagnostic})` }, Boolean(cfg.factory_managed));
+				}
+			} catch { /* leave unusable or foreign dispositions untouched */ }
 		}
 		settleReviewDisposition(cfg, dispFile);
-		settleWriteScopeAbnormal(cfg, reason, writerMaySurvive);
+		settleWriteScopeAbnormal(cfg, visibleReason, writerMaySurvive);
 		if (writerMaySurvive) checkoutObservationLease?.keepForSurvivingWriter();
 		else settleCheckoutObservation(cfg);
 		if (ownershipAdmitted) persistOwnership("released");
@@ -922,6 +936,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 				...(activityAt !== undefined ? { activity_at: activityAt } : {}),
 				...(startedAt !== undefined ? { started_at: startedAt } : {}),
 				...(!completed && waitingForHumanSince !== undefined ? { waiting_for_human_since: waitingForHumanSince } : {}),
+				...(!completed && checkoutWaitStartedAt !== undefined ? { checkout_wait_since: checkoutWaitStartedAt } : {}),
 			});
 		}
 		catch { /* cleanup may have removed session files */ }
@@ -1147,11 +1162,18 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 						let sources = unresolved.size ? [...unresolved] : unheard.length ? unheard : inboundSources;
 						const waits = hasHumanWait(upstream) ? sources.map(src => upstreamHumanWait(cfg, src, upstream, predecessors)) : [];
 						if (waits.some(Boolean)) {
-							// A human wait excuses only its own inbound path. Ordinary useful
-							// progress elsewhere must not hide a lost or stalled sibling here.
-							sources = sources.filter((src, i) => waits[i] !== "live" && expired(sourcePaths.get(src)!));
+							// Human and checkout waits excuse only their own inbound path. Ordinary
+							// heartbeats elsewhere must not hide a lost or stalled sibling.
+							sources = sources.filter((src, i) => waits[i] !== "live" &&
+								!hasLiveCheckoutAdmissionWait(cfg, upstream, sourcePaths.get(src)!) && expired(sourcePaths.get(src)!));
 							if (!sources.length) return;
-						} else if (!expired(upstreamInstances)) return;
+						} else {
+							const liveCheckoutWait = sources.some(src => hasLiveCheckoutAdmissionWait(cfg, upstream, sourcePaths.get(src)!));
+							if (liveCheckoutWait) {
+								sources = sources.filter(src => !hasLiveCheckoutAdmissionWait(cfg, upstream, sourcePaths.get(src)!) && expired(sourcePaths.get(src)!));
+								if (!sources.length) return;
+							} else if (!expired(upstreamInstances)) return;
+						}
 						const names = sources.map(src => sourceNode(cfg, src));
 						const reason = `No upstream progress or handoff from ${names.join(", ")} for ${dependencyWaitMs}ms`;
 						const causes = sources.map((src, index): CauseRef => {
@@ -1201,6 +1223,8 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 					const chainPredecessor = predecessors || execution ? undefined : workingChainPredecessor(config, config.predecessor!, progress);
 					if (!execution) {
 						if (predecessors && upstream && hasHumanWait(upstream) && upstreamHumanWait(config, config.predecessor!, upstream, predecessors) === "live") return;
+						if (predecessors && upstream && hasLiveCheckoutAdmissionWait(config, upstream, sourcePaths.get(config.predecessor!) ?? [config.predecessor!])) return;
+						if (liveCheckoutAdmissionWait(config, config.predecessor!, progress)) return;
 						if (chainPredecessor && humanWait(config, chainPredecessor.id, chainPredecessor.progress) === "live" && processState(config, config.predecessor!) !== "exited") return;
 					}
 					const lastActivity = upstream ? latestUpstreamProgress(upstream, upstreamInstances, waitingSince)
@@ -2280,6 +2304,12 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 					...(requestedObservationGroup ? { cooperationGroup: requestedObservationGroup } : {}),
 					hasLaneBaseline: Boolean(loop && existsSync(laneBeforePath(config.session_dir, loop.reviewer, 1))),
 					ready: riskLaneCheckoutPrerequisites(config),
+					onWait: diagnostic => {
+						if (checkoutWaitDiagnostic === diagnostic) return;
+						checkoutWaitDiagnostic = diagnostic;
+						checkoutWaitStartedAt = diagnostic === undefined ? undefined : Date.now();
+						heartbeat();
+					},
 					signal: controller.signal,
 				});
 				if (controller.signal.aborted || completed) {
@@ -2307,6 +2337,9 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 				return;
 			} finally {
 				if (checkoutWaitAbort === controller) checkoutWaitAbort = undefined;
+				checkoutWaitStartedAt = undefined;
+				checkoutWaitDiagnostic = undefined;
+				heartbeat();
 			}
 		}
 		if (!completed) {

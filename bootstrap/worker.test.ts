@@ -9,7 +9,8 @@ import { join } from "node:path";
 import { atomicJson, completionRecord, delay, dispositionPath, parseWorkerReady, readJson, readyPath, resultPath, type Disposition, type WorkerCompletion, type WorkerConfig } from "./session-store.ts";
 import { buildTaskInputRecord, parseTaskInput, taskInputPath } from "./contracts.ts";
 import { formatPaneWakeLine, handoffClaimPath, handoffOfferPath, handoffRejectionsPath, inputDigest, markHandoffQueued, offerHandoff } from "./handoff.ts";
-import { writeCancelRecord, claimOutcome } from "./cancellation.ts";
+import { HEARTBEAT_STALE_MS, writeCancelRecord, claimOutcome, type ProgressSnapshot } from "./cancellation.ts";
+import { liveCheckoutAdmissionWait } from "./node-admission.ts";
 import { publishFailFast } from "./ownership.ts";
 import { beginVerificationCheck, finishVerificationCheck, verificationPath } from "./verification.ts";
 
@@ -646,6 +647,50 @@ const recordCheck = (f: { root: string; project: string }, result: "pass" | "fai
 };
 /** A follower whose predecessor's plan requires the `tests` check (carried in the worker's upstream contracts). */
 const requiringTests = { upstream_contracts: { "a1-first": { required_checks: ["tests"] } } } as Partial<WorkerConfig>;
+
+test("only an explicit, fresh checkout wait from a live owner excuses dependency inactivity", t => {
+	const f = follower(t);
+	const ready = {
+		task_id: f.config.task_id, token: f.config.token, instance_id: "a1-first", pid: process.pid,
+		session_id: "predecessor-session", name: "a1-first", endpoint: "/fake/socket", model: "model",
+	};
+	atomicJson(readyPath(f.root, "a1-first"), ready);
+	const now = Date.now();
+	const waiting: ProgressSnapshot = { token: f.config.token, updated_at: now, state: "waiting", checkout_wait_since: now };
+	assert.equal(liveCheckoutAdmissionWait(f.config, "a1-first", waiting), true);
+	assert.equal(liveCheckoutAdmissionWait(f.config, "a1-first", { ...waiting, checkout_wait_since: undefined }), false, "ordinary heartbeats do not identify checkout waits");
+	assert.equal(liveCheckoutAdmissionWait(f.config, "a1-first", { ...waiting, state: "working" }), false, "a completed admission marker is not a live wait");
+	assert.equal(liveCheckoutAdmissionWait(f.config, "a1-first", { ...waiting, updated_at: now - HEARTBEAT_STALE_MS - 1 }), false, "stale heartbeats do not prove progress");
+	atomicJson(readyPath(f.root, "a1-first"), { ...ready, pid: Number.MAX_SAFE_INTEGER });
+	assert.equal(liveCheckoutAdmissionWait(f.config, "a1-first", waiting), false, "a dead or unverifiable owner does not prove progress");
+});
+
+test("an Agent follower waits past its dependency budget while its live predecessor is queued for checkout admission", async t => {
+	t.mock.timers.enable({ apis: ["Date", "setInterval"], now: 1_000_000 });
+	const f = follower(t, { dependency_wait_timeout_ms: 500 });
+	const predecessorReady = {
+		task_id: f.config.task_id, token: f.config.token, instance_id: "a1-first", pid: process.pid,
+		session_id: "predecessor-session", name: "a1-first", endpoint: "/fake/socket", model: "model",
+	};
+	atomicJson(readyPath(f.root, "a1-first"), predecessorReady);
+	const now = Date.now();
+	atomicJson(join(f.root, "a1-first.progress.json"), {
+		token: f.config.token, updated_at: now, state: "waiting", checkout_wait_since: now,
+	});
+	await f.start();
+	t.mock.timers.tick(1100);
+	assert.equal(existsSync(dispositionPath(f.root, "a2-second")), false, "the dependent must not time out on an explicit live checkout wait");
+	const predecessor: WorkerConfig = {
+		...f.config, instance_id: "a1-first", node_id: "first", persona_name: "first", attempt_id: "a1-first.1",
+		predecessor: undefined, successor: "a2-second",
+	};
+	atomicJson(resultPath(f.root, "a1-first"), completionRecord(predecessor, {
+		agent_name: "first", node_id: "first", status: "success", summary: "done", detail: "",
+	}, "sent", new Date().toISOString()));
+	const handoff = await f.handoff();
+	assert.match(handoff.message?.content ?? "", /Predecessor result/);
+	assert.equal(existsSync(dispositionPath(f.root, "a2-second")), false);
+});
 
 test("a successor that requires success is blocked, not failed, by a partial predecessor; allow_partial continues", async t => {
 	const strict = follower(t, {}, { status: "partial" });

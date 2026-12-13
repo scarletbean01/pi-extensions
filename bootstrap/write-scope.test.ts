@@ -10,7 +10,7 @@ import { createCommandDriver } from "./command-runner.ts";
 import { handoffOfferPath, handoffRecoveryPath } from "./handoff.ts";
 import { laneAfterPath } from "./lanes.ts";
 import { buildMarkdownReport, formatPlan } from "./reporting.ts";
-import { commandProcessGroupPath, parseManifest, parseWorkerConfig, resultPath } from "./session-store.ts";
+import { commandProcessGroupPath, parseManifest, parseWorkerConfig, readJson, resultPath } from "./session-store.ts";
 import { attemptKey, readFinalization, revisionReserved } from "./review-loop.ts";
 import { model, notification, runFixture, serviceFixture, workerFromConfig } from "./test-support/chain-fixture.ts";
 import {
@@ -525,6 +525,8 @@ test("cancelling a queued Agent settles before the checkout holder exits", { tim
 	const waiting = writer.beforeStart();
 	try {
 		await new Promise(resolve => setTimeout(resolve, 60));
+		const waitProgress = readJson<{ checkout_wait_since?: number }>(join(run.session_dir, `${writer.config.instance_id}.progress.json`));
+		assert.equal(typeof waitProgress.checkout_wait_since, "number", "live checkout waits publish an explicit progress marker");
 		await f.service.cancel(run.task_id, { agents: ["writer"], reason: "Stop while waiting" });
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		try {
@@ -532,7 +534,11 @@ test("cancelling a queued Agent settles before the checkout holder exits", { tim
 				timer = setTimeout(() => reject(new Error("cancel did not interrupt checkout admission")), 2300);
 			})]);
 		} finally { clearTimeout(timer); }
-		assert.equal(f.service.status(run.task_id).agents[0]?.execution, "cancelled");
+		const cancelRecord = readJson<{ reason: string }>(cancelPath(run.session_dir, writer.config.instance_id));
+		assert.match(cancelRecord.reason, /run_id=holder/);
+		const cancelled = f.service.status(run.task_id).agents[0]!;
+		assert.equal(cancelled.execution, "cancelled");
+		assert.match(cancelled.execution_reason ?? "", /run_id=holder.*node_id=holder.*registry: .*checkout-observation.*\.json/);
 		assert.equal(existsSync(writeScopeBeforePath(run.session_dir, writer.config.instance_id)), false);
 		assert.equal(holder.valid(), true);
 	} finally { holder.release(); await waiting; }
@@ -557,11 +563,18 @@ test("queued Commands never spawn after cancellation or shutdown", async t => {
 		await driver.start();
 		const waiting = driver.beforeStart();
 		await new Promise(resolve => setTimeout(resolve, 50));
+		const waitProgress = readJson<{ checkout_wait_since?: number }>(join(run.session_dir, `${instance}.progress.json`));
+		assert.equal(typeof waitProgress.checkout_wait_since, "number", "queued command publishes an explicit checkout-wait marker");
 		const pgFile = commandProcessGroupPath(run.session_dir, instance);
 		assert.equal(existsSync(pgFile), false, "the queued Command has not spawned while the checkout is held");
 		if (stop === "cancel") {
 			await f.service.cancel(run.task_id, { cwd: f.cwd, agents: ["cmd"], reason: "cancel while queued" });
 			await driver.waitUntilSettled();
+			const cancelRecord = readJson<{ reason: string }>(cancelPath(run.session_dir, instance));
+			assert.match(cancelRecord.reason, /run_id=blocker/);
+			const cancelled = f.service.status(run.task_id, f.cwd).agents.find(agent => agent.node_id === "cmd")!;
+			assert.equal(cancelled.execution, "cancelled");
+			assert.match(cancelled.execution_reason ?? "", /run_id=blocker.*node_id=blocker.*registry: .*checkout-observation.*\.json/);
 		} else await driver.shutdown("quit");
 		blocker.release();
 		await waiting;
