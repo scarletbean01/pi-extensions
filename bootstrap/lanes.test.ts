@@ -26,6 +26,7 @@ import { globToRegExp } from "./ownership.ts";
 import { MAX_SNAPSHOT_HASH_CACHE_ENTRIES, snapshotScope, type SnapshotFileCacheEntry } from "./verification.ts";
 import { buildMarkdownReport, formatAgentStates, formatPlan, formatReportDigest } from "./reporting.ts";
 import { atomicJson, commandProcessGroupPath, dispositionPath, parseDisposition, parseManifest, parseWorkerConfig, readJson, resultPath, type BootstrapResult, type WorkerConfig } from "./session-store.ts";
+import { writeScopePath } from "./write-scope.ts";
 import { createManagerAuthority, factoryOperations } from "../factory/operations.ts";
 import { commandFromConfig, notification, serviceFixture, workerFromConfig } from "./test-support/chain-fixture.ts";
 
@@ -2813,5 +2814,456 @@ test("Command decision node risk-lane gating: contained approves, wide checks lo
 		assert.equal(st.agents.find(a => a.node_id === "ship")?.execution, "blocked");
 		assert.equal(st.outcome.state, "blocked");
 	}
+});
+
+test("lost checkout continuity surfaces in live requests/status and on rejecting/non-closed review attempts", async t => {
+	// 1. Factory-managed with lanes.closed: continuity lost while parked surfaces unknown_scope (floor: closed) in /factory requests, status, and rejecting attempt history.
+	{
+		const fix = serviceFixture(t, ["first", "second"]);
+		writeProjectConfig(fix.cwd, { lanes: { contained: ["docs/**"], closed: ["auth/**"] } });
+		mkdirSync(join(fix.cwd, "docs"), { recursive: true });
+		writeFileSync(join(fix.cwd, "docs", "a.md"), "v1\n");
+
+		const open = () => factoryOperations(join(fix.root, "factories.sqlite"), fix.service, { coordinationPath: join(fix.root, "factory-coordination.sqlite") });
+		const factory = open()({
+			action: "publish",
+			name: "continuity-floor-closed",
+			draft: {
+				topology: "graph",
+				task: "Continuity loss during parked period",
+				project_cwd: fix.cwd,
+				agents: makeLoopNodes({
+					maxRevisions: 1,
+					intervention: {
+						choices: [
+							{ choice_id: "ship", label: "Approve", route: "approve" },
+							{ choice_id: "revise", label: "Revise", route: "reject" },
+						],
+					},
+				}) as any,
+			},
+			sessionModel: model,
+		});
+		const authority = createManagerAuthority({ pi_session_id: "manager", pi_session_file: join(fix.root, "manager.jsonl") });
+		open()({ action: "resume", factory_id: factory.factory_id, authority });
+		open()({ action: "submit", factory_id: factory.factory_id, reference: "c1", brief: "Edit docs", authority });
+		const run = await open()({ action: "launch", factory_id: factory.factory_id, authority });
+
+		const startW = (node: string) => {
+			const dir = join(fix.cwd, ".pi", "agent-sessions", run.task_id);
+			const file = readdirSync(dir).find(name => name.endsWith(`-${node}.config.json`))!;
+			return workerFromConfig(t, join(dir, file), { model });
+		};
+		const build = startW("build");
+		const review = startW("review");
+		await build.start();
+		await review.start();
+		await build.beforeStart();
+		writeFileSync(join(fix.cwd, "docs", "a.md"), "v2\n");
+		assert.ok(!(await build.complete(SUCCESS)).isError);
+
+		// Simulate loss of checkout observation registry while build is parked.
+		const registryDir = join(fix.root, "checkout-observation");
+		for (const file of readdirSync(registryDir)) {
+			if (file.endsWith(".json")) rmSync(join(registryDir, file));
+		}
+
+		await review.beforeStart(notification(build, review));
+		await review.deliverFollowUps();
+
+		const reqWait = review.requestDirection({
+			question: "Approve or revise?",
+			reason: "Check direction risk_lane",
+			choices: ["ship", "revise"],
+		});
+		let pendingReq: any;
+		for (let i = 0; i < 50; i++) {
+			pendingReq = open()({ action: "requests", factory_id: factory.factory_id }).find(r => r.state === "pending");
+			if (pendingReq) break;
+			await sleep(20);
+		}
+		assert.ok(pendingReq, "expected pending direction request");
+		assert.equal(pendingReq.risk_lane?.unknown_scope, true, `expected unknown_scope in /factory requests: ${JSON.stringify(pendingReq.risk_lane)}`);
+		assert.equal(pendingReq.risk_lane?.lane, "closed");
+
+		const liveStatus = fix.service.status(run.task_id, fix.cwd);
+		const liveRev = liveStatus.agents.find(a => a.node_id === "review")!;
+		assert.equal(liveRev.risk_lane?.unknown_scope, true, `expected unknown_scope in live status: ${JSON.stringify(liveRev.risk_lane)}`);
+		assert.equal(liveRev.risk_lane?.lane, "closed");
+
+		open()({ action: "respond_request", factory_id: factory.factory_id, request_id: pendingReq.request_id, response: { kind: "choice", choice_id: "revise", guidance: "Keep checking" }, authority });
+		assert.ok(!(await reqWait).isError);
+		assert.ok(!(await review.complete({ ...SUCCESS, outputs: { verdict: "revise" } })).isError);
+
+		const report = fix.service.readOnlyReport(run.task_id, fix.cwd);
+		const revReport = report.results.find(r => r.node_id === "review")!;
+		assert.equal(revReport.review_history?.attempts[0]?.risk_lane?.unknown_scope, true, `expected unknown_scope on rejecting attempt 1: ${JSON.stringify(revReport.review_history?.attempts[0]?.risk_lane)}`);
+		assert.equal(revReport.review_history?.attempts[0]?.risk_lane?.lane, "closed");
+	}
+
+	// 2. Direct run without lanes.closed: continuity lost before rejecting review -> unknown_scope floors at wide on both reject and approve.
+	{
+		const fix = serviceFixture(t, ["first", "second"]);
+		writeProjectConfig(fix.cwd, { lanes: { contained: ["docs/**"], closed: [] } });
+		mkdirSync(join(fix.cwd, "docs"), { recursive: true });
+		writeFileSync(join(fix.cwd, "docs", "b.md"), "v1\n");
+		const run = await fix.service.generate({
+			topology: "graph",
+			task: "Continuity loss wide floor",
+			project_cwd: fix.cwd,
+			agents: makeLoopNodes({ builderChecks: ["tests"], maxRevisions: 1 }) as any,
+		}, model);
+		assert.equal(run.status, "applied", run.error);
+		const build = workerFromConfig(t, join(run.session_dir, `${run.pane_manifest[0]!.instance_id}.config.json`), { model });
+		const review = workerFromConfig(t, join(run.session_dir, `${run.pane_manifest[1]!.instance_id}.config.json`), { model });
+		const deploy = workerFromConfig(t, join(run.session_dir, `${run.pane_manifest[2]!.instance_id}.config.json`), { model });
+		await build.start();
+		await review.start();
+		await deploy.start();
+		await build.beforeStart();
+		writeFileSync(join(fix.cwd, "docs", "b.md"), "v2\n");
+		assert.ok(!(await build.verify({ action: "run", check_id: "tests", command: "true" })).isError);
+		assert.ok(!(await build.complete(SUCCESS)).isError);
+
+		const registryDir = join(fix.root, "checkout-observation");
+		for (const file of readdirSync(registryDir)) {
+			if (file.endsWith(".json")) rmSync(join(registryDir, file));
+		}
+
+		await review.beforeStart(notification(build, review));
+		await review.deliverFollowUps();
+		assert.ok(!(await review.complete({ ...SUCCESS, outputs: { verdict: "revise" } })).isError);
+
+		const midStatus = fix.service.status(run.task_id, fix.cwd);
+		const midRev = midStatus.agents.find(a => a.node_id === "review")!;
+		assert.equal(midRev.risk_lane?.unknown_scope, true, `expected unknown_scope on rejecting attempt 1 (wide floor): ${JSON.stringify(midRev.risk_lane)}`);
+		assert.equal(midRev.risk_lane?.lane, "wide");
+
+		await build.beforeStart(notification(review, build));
+		await build.deliverFollowUps();
+		assert.ok(!(await build.verify({ action: "run", check_id: "tests", command: "true" })).isError);
+		assert.ok(!(await build.complete(SUCCESS)).isError);
+		await review.beforeStart(notification(build, review));
+		await review.deliverFollowUps();
+		const approved = await review.complete({ ...SUCCESS, outputs: { verdict: "approve" } });
+		assert.equal(approved.isError, undefined, JSON.stringify(approved));
+		await deploy.beforeStart(notification(review, deploy));
+		await deploy.deliverFollowUps();
+		await deploy.complete(SUCCESS);
+
+		const finalStatus = fix.service.status(run.task_id, fix.cwd);
+		const finalRev = finalStatus.agents.find(a => a.node_id === "review")!;
+		assert.equal(finalRev.risk_lane?.unknown_scope, true);
+		assert.equal(finalRev.risk_lane?.lane, "wide");
+		const lanesCfg = { contained: ["docs/**"], closed: [] };
+		const att1 = assessRiskLane({ sessionDir: run.session_dir, runId: run.task_id, projectCwd: fix.cwd, lanes: lanesCfg, reviewerInstance: review.config.instance_id, reviewerNodeId: "review", attempt: 1, liveIfNoAfterSnapshot: false });
+		const att2 = assessRiskLane({ sessionDir: run.session_dir, runId: run.task_id, projectCwd: fix.cwd, lanes: lanesCfg, reviewerInstance: review.config.instance_id, reviewerNodeId: "review", attempt: 2, liveIfNoAfterSnapshot: false });
+		assert.equal(att1.unknown_scope, true);
+		assert.equal(att1.lane, "wide");
+		assert.equal(att2.unknown_scope, true);
+		assert.equal(att2.lane, "wide");
+	}
+
+	// 3. Command decision node rejecting after lost observation also records unknown_scope (wide floor without lanes.closed).
+	{
+		const fix = serviceFixture(t, ["first"]);
+		writeProjectConfig(fix.cwd, { lanes: { contained: ["docs/**"], closed: [] } });
+		mkdirSync(join(fix.cwd, "docs"), { recursive: true });
+		writeFileSync(join(fix.cwd, "docs", "c.md"), "v1\n");
+		const latch = join(fix.root, "cmd-reject-latch");
+		const script = `const fs = require('node:fs'); const timer = setInterval(() => { if (fs.existsSync(${JSON.stringify(latch)})) { clearInterval(timer); process.exit(1); } }, 10);`;
+		const run = await fix.service.generate({
+			topology: "graph",
+			task: "Command reject lost observation",
+			project_cwd: fix.cwd,
+			agents: [
+				{ node_id: "build", persona: "first", sub_task: "Build" },
+				{
+					node_id: "review",
+					kind: "command",
+					depends_on: ["build"],
+					command: process.execPath,
+					args: ["-e", script],
+					task_timeout_ms: 2000,
+					sub_task: "Review command",
+					decision: { field: "verdict", approve: "approve", reject: "revise", on_reject: "build", max_revisions: 1 },
+				},
+			],
+		}, model);
+		assert.equal(run.status, "applied", run.error);
+		const build = workerFromConfig(t, join(run.session_dir, `${run.pane_manifest[0]!.instance_id}.config.json`), { model });
+		const revInst = run.pane_manifest[1]!.instance_id;
+		const review = commandFromConfig(t, join(run.session_dir, `${revInst}.config.json`));
+		await build.start();
+		await review.start();
+		await build.beforeStart();
+		writeFileSync(join(fix.cwd, "docs", "c.md"), "v2\n");
+		assert.ok(!(await build.complete(SUCCESS)).isError);
+		const wake = review.beforeStart(notification(build, review));
+		const pgFile = commandProcessGroupPath(run.session_dir, `${revInst}.1`);
+		for (let n = 0; n < 100 && !existsSync(pgFile); n++) await sleep(10);
+		assert.ok(existsSync(pgFile));
+		const registryDir = join(fix.root, "checkout-observation");
+		for (const file of readdirSync(registryDir)) {
+			if (file.endsWith(".json")) rmSync(join(registryDir, file));
+		}
+		writeFileSync(latch, "reject");
+		await wake;
+		const resFile = resultPath(run.session_dir, `${revInst}.1`);
+		for (let n = 0; n < 100 && !existsSync(resFile); n++) await sleep(20);
+		assert.equal(existsSync(resFile), true, "command reviewer should persist rejecting attempt 1 result");
+		const st = fix.service.status(run.task_id, fix.cwd);
+		const revSt = st.agents.find(a => a.node_id === "review")!;
+		assert.equal(revSt.risk_lane?.unknown_scope, true);
+		assert.equal(revSt.risk_lane?.lane, "wide");
+	}
+});
+
+test("parked Risk-lane revisions exclude sibling branches through finalization without self-deadlock and keep per-attempt write scope separate", async t => {
+	const fix = serviceFixture(t, ["first", "second"]);
+	writeProjectConfig(fix.cwd, { lanes: { contained: ["docs/**"], closed: ["auth/**"] } });
+	mkdirSync(join(fix.cwd, "docs"), { recursive: true });
+	mkdirSync(join(fix.cwd, "auth"), { recursive: true });
+	writeFileSync(join(fix.cwd, "docs", "part1.md"), "v0\n");
+	writeFileSync(join(fix.cwd, "docs", "part2.md"), "v0\n");
+	writeFileSync(join(fix.cwd, "auth", "sibling.ts"), "export const s = 0;\n");
+
+	const run = await fix.service.generate({
+		topology: "graph",
+		task: "Parked revision sibling isolation",
+		project_cwd: fix.cwd,
+		agents: [
+			{ node_id: "build", persona: "first", sub_task: "Build docs", write_paths: ["docs/**"] },
+			{
+				node_id: "check",
+				kind: "command",
+				depends_on: ["build"],
+				command: process.execPath,
+				args: ["-e", "process.exit(0)"],
+				sub_task: "Verify docs",
+			},
+			{
+				node_id: "review",
+				persona: "second",
+				depends_on: ["check"],
+				sub_task: "Review docs",
+				decision: { field: "verdict", approve: "approve", reject: "revise", on_reject: "build", max_revisions: 2 },
+				output_contract: { required_fields: ["verdict"], properties: { verdict: { type: "string", enum: ["approve", "revise"] } } },
+			},
+			{ node_id: "deploy", persona: "second", depends_on: ["review"], sub_task: "Deploy" },
+			{ node_id: "sibling", persona: "first", sub_task: "Disjoint sibling", write_paths: ["auth/**"] },
+		],
+	}, model);
+	assert.equal(run.status, "applied", run.error);
+
+	const entryFor = (nodeId: string) => run.pane_manifest.find(e => e.node_id === nodeId)!;
+	const build = workerFromConfig(t, join(run.session_dir, `${entryFor("build").instance_id}.config.json`), { model });
+	const check = commandFromConfig(t, join(run.session_dir, `${entryFor("check").instance_id}.config.json`));
+	const review = workerFromConfig(t, join(run.session_dir, `${entryFor("review").instance_id}.config.json`), { model });
+	const deploy = workerFromConfig(t, join(run.session_dir, `${entryFor("deploy").instance_id}.config.json`), { model });
+	const sibling = workerFromConfig(t, join(run.session_dir, `${entryFor("sibling").instance_id}.config.json`), { model });
+
+	await build.start();
+	await check.start();
+	await review.start();
+	await deploy.start();
+	await sibling.start();
+
+	// Attempt 1: build edits docs/part1.md and parks; sibling tries to start concurrently and must wait.
+	await build.beforeStart();
+	writeFileSync(join(fix.cwd, "docs", "part1.md"), "v1\n");
+	assert.ok(!(await build.complete(SUCCESS)).isError);
+
+	let siblingAdmitted = false;
+	const siblingStart = sibling.beforeStart().then(prompt => { siblingAdmitted = true; return prompt; });
+	await sleep(80);
+	assert.equal(siblingAdmitted, false, "disjoint sibling must not run while loop target is parked");
+
+	// Intermediate command loop member runs Attempt 1 without self-deadlock, then parks.
+	await check.beforeStart(notification(build, check));
+	for (let i = 0; i < 100 && !existsSync(resultPath(run.session_dir, `${check.config.instance_id}.1`)); i++) await sleep(10);
+	assert.equal(existsSync(resultPath(run.session_dir, `${check.config.instance_id}.1`)), true);
+	await sleep(50);
+	assert.equal(siblingAdmitted, false, "disjoint sibling must not run while intermediate loop member is parked");
+
+	// Reviewer rejects Attempt 1 and parks -> sibling still cannot run during parked revision gap.
+	await review.beforeStart(notification(check, review));
+	await review.deliverFollowUps();
+	assert.ok(!(await review.complete({ ...SUCCESS, outputs: { verdict: "revise" } })).isError);
+	await sleep(80);
+	assert.equal(siblingAdmitted, false, "disjoint sibling must not run between parked revision attempts");
+
+	// Attempt 2: build, check, and review all re-enter without self-deadlock.
+	await build.beforeStart(notification(review, build));
+	await build.deliverFollowUps();
+	writeFileSync(join(fix.cwd, "docs", "part2.md"), "v2\n");
+	assert.ok(!(await build.complete(SUCCESS)).isError);
+	await sleep(50);
+	assert.equal(siblingAdmitted, false, "disjoint sibling must not run while revision build.2 is parked");
+
+	await check.beforeStart(notification(build, check));
+	for (let i = 0; i < 100 && !existsSync(resultPath(run.session_dir, `${check.config.instance_id}.2`)); i++) await sleep(10);
+	assert.equal(existsSync(resultPath(run.session_dir, `${check.config.instance_id}.2`)), true);
+
+	await review.beforeStart(notification(check, review));
+	await review.deliverFollowUps();
+	const approved = await review.complete({ ...SUCCESS, outputs: { verdict: "approve" } });
+	assert.equal(approved.isError, undefined, JSON.stringify(approved));
+
+	// Per-attempt write-scope checks stay separate from the cumulative Risk-lane comparison.
+	const ws1 = readJson<any>(writeScopePath(run.session_dir, `${build.config.instance_id}.1`));
+	const ws2 = readJson<any>(writeScopePath(run.session_dir, `${build.config.instance_id}.2`));
+	assert.deepEqual(ws1.assessment.changed_paths, ["docs/part1.md"]);
+	assert.deepEqual(ws2.assessment.changed_paths, ["docs/part2.md"]);
+
+	// Once finalized, sibling admits and writes a closed path without affecting the finalized loop lane.
+	assert.ok(await siblingStart, "disjoint sibling resumes after Risk-lane loop finalization");
+	assert.equal(siblingAdmitted, true);
+	writeFileSync(join(fix.cwd, "auth", "sibling.ts"), "export const s = 1;\n");
+	assert.ok(!(await sibling.complete(SUCCESS)).isError);
+
+	await deploy.beforeStart(notification(review, deploy));
+	await deploy.deliverFollowUps();
+	assert.ok(!(await deploy.complete(SUCCESS)).isError);
+	await check.waitUntilSettled();
+
+	const rep = await fix.service.report(run.task_id, undefined, true, buildMarkdownReport);
+	const revEntry = rep.results.find(r => r.node_id === "review")!;
+	assert.equal(revEntry.risk_lane?.lane, "contained");
+	assert.deepEqual(revEntry.risk_lane?.deciding_paths, ["docs/part1.md", "docs/part2.md"]);
+	assert.equal(revEntry.review_history?.attempts.length, 2);
+	assert.equal(revEntry.review_history?.attempts[0]?.risk_lane?.lane, "contained");
+	assert.equal(revEntry.review_history?.attempts[1]?.risk_lane?.lane, "contained");
+});
+
+test("Risk-lane loop retains checkout guard across human waits and human-directed revisions until finalization", async t => {
+	const fix = serviceFixture(t, ["first", "second"]);
+	writeProjectConfig(fix.cwd, { lanes: { contained: ["docs/**"], closed: ["auth/**"] } });
+	mkdirSync(join(fix.cwd, "auth"), { recursive: true });
+	mkdirSync(join(fix.cwd, "docs"), { recursive: true });
+	mkdirSync(join(fix.cwd, "src"), { recursive: true });
+	writeFileSync(join(fix.cwd, "auth", "token.ts"), "export const t = 1;\n");
+	writeFileSync(join(fix.cwd, "docs", "note.md"), "v1\n");
+	writeFileSync(join(fix.cwd, "src", "outside.ts"), "export const o = 0;\n");
+
+	const open = () => factoryOperations(join(fix.root, "factories.sqlite"), fix.service, { coordinationPath: join(fix.root, "factory-coordination.sqlite") });
+	const factory = open()({
+		action: "publish",
+		name: "human-wait-checkout-guard",
+		draft: {
+			topology: "graph",
+			task: "Human wait checkout guard",
+			project_cwd: fix.cwd,
+			agents: makeLoopNodes({
+				maxRevisions: 1,
+				intervention: {
+					choices: [
+						{ choice_id: "ship", label: "Approve", route: "approve" },
+						{ choice_id: "revise", label: "Revise", route: "reject" },
+					],
+				},
+			}) as any,
+		},
+		sessionModel: model,
+	});
+	const authority = createManagerAuthority({ pi_session_id: "manager", pi_session_file: join(fix.root, "manager.jsonl") });
+	open()({ action: "resume", factory_id: factory.factory_id, authority });
+	open()({ action: "submit", factory_id: factory.factory_id, reference: "hw1", brief: "Edit auth", authority });
+	const run = await open()({ action: "launch", factory_id: factory.factory_id, authority });
+
+	const startW = (node: string) => {
+		const dir = join(fix.cwd, ".pi", "agent-sessions", run.task_id);
+		const file = readdirSync(dir).find(name => name.endsWith(`-${node}.config.json`))!;
+		return workerFromConfig(t, join(dir, file), { model });
+	};
+	const build = startW("build");
+	const review = startW("review");
+	const deploy = startW("deploy");
+	await build.start();
+	await review.start();
+	await deploy.start();
+
+	await build.beforeStart();
+	writeFileSync(join(fix.cwd, "auth", "token.ts"), "export const t = 2;\n");
+	assert.ok(!(await build.complete(SUCCESS)).isError);
+
+	await review.beforeStart(notification(build, review));
+	await review.deliverFollowUps();
+	const req1Wait = review.requestDirection({
+		question: "Auth changed; approve or revise?",
+		reason: "Closed lane",
+		choices: ["ship", "revise"],
+	});
+	let req1: any;
+	for (let i = 0; i < 50; i++) {
+		req1 = open()({ action: "requests", factory_id: factory.factory_id }).find(r => r.state === "pending");
+		if (req1) break;
+		await sleep(20);
+	}
+	assert.ok(req1, "expected pending human direction request");
+
+	// An outside warning-only Direct run tries to start during the human wait and must stay blocked until loop finalization.
+	const outsideRun = await fix.service.generate({
+		topology: "team",
+		task: "Outside run during human wait",
+		project_cwd: fix.cwd,
+		agents: [{ node_id: "outside", persona: "first", sub_task: "Outside work" }],
+	}, model);
+	assert.equal(outsideRun.status, "applied", outsideRun.error);
+	const outside = workerFromConfig(t, join(outsideRun.session_dir, `${outsideRun.pane_manifest[0]!.instance_id}.config.json`), { model });
+	await outside.start();
+	let outsideAdmitted = false;
+	const outsideStart = outside.beforeStart().then(prompt => { outsideAdmitted = true; return prompt; });
+	await sleep(80);
+	assert.equal(outsideAdmitted, false, "outside run must wait during Risk-lane human direction wait");
+
+	// Human requests a revision; guard remains held across the rejection and parked revision gap.
+	open()({ action: "respond_request", factory_id: factory.factory_id, request_id: req1.request_id, response: { kind: "choice", choice_id: "revise", guidance: "Add note" }, authority });
+	assert.ok(!(await req1Wait).isError);
+	assert.ok(!(await review.complete({ ...SUCCESS, outputs: { verdict: "revise" } })).isError);
+	await sleep(80);
+	assert.equal(outsideAdmitted, false, "outside run must wait while loop is parked after human-directed rejection");
+
+	await build.beforeStart(notification(review, build));
+	await build.deliverFollowUps();
+	writeFileSync(join(fix.cwd, "docs", "note.md"), "v2\n");
+	assert.ok(!(await build.complete(SUCCESS)).isError);
+
+	await review.beforeStart(notification(build, review));
+	await review.deliverFollowUps();
+	const req2Wait = review.requestDirection({
+		question: "Approve attempt 2?",
+		reason: "Closed lane cumulative",
+		choices: ["ship", "revise"],
+	});
+	let req2: any;
+	for (let i = 0; i < 50; i++) {
+		req2 = open()({ action: "requests", factory_id: factory.factory_id }).find(r => r.state === "pending");
+		if (req2) break;
+		await sleep(20);
+	}
+	assert.ok(req2);
+	assert.equal(req2.risk_lane?.lane, "closed");
+	assert.equal(outsideAdmitted, false, "outside run must wait during second human wait");
+
+	open()({ action: "respond_request", factory_id: factory.factory_id, request_id: req2.request_id, response: { kind: "choice", choice_id: "ship" }, authority });
+	assert.ok(!(await req2Wait).isError);
+	assert.ok(!(await review.complete(SUCCESS)).isError);
+
+	// Now finalized -> outside run resumes and edits a wide path without contaminating the finalized loop baseline.
+	assert.ok(await outsideStart, "outside run resumes after Risk-lane finalization");
+	assert.equal(outsideAdmitted, true);
+	writeFileSync(join(fix.cwd, "src", "outside.ts"), "export const o = 1;\n");
+	assert.ok(!(await outside.complete(SUCCESS)).isError);
+
+	await deploy.beforeStart(notification(review, deploy));
+	await deploy.deliverFollowUps();
+	assert.ok(!(await deploy.complete(SUCCESS)).isError);
+
+	const rep = fix.service.readOnlyReport(run.task_id, fix.cwd);
+	const revRep = rep.results.find(r => r.node_id === "review")!;
+	assert.equal(revRep.risk_lane?.lane, "closed");
+	assert.deepEqual(revRep.risk_lane?.deciding_paths, ["auth/token.ts"]);
+	assert.deepEqual(revRep.risk_lane?.changed_paths, ["auth/token.ts", "docs/note.md"]);
 });
 

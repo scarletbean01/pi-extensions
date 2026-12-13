@@ -273,6 +273,9 @@ test("checkout-exclusive observation docs describe cooperative physical-checkout
 		assert.match(document, /waits have no fixed deadline/i);
 		assert.match(document, /bootstrap-checkout-observation\/<sha256\(dev:ino\)>\.json/);
 		assert.match(document, /atomically remov(?:e|ing) only (?:that|the) stale (?:record|entry)/i);
+		assert.match(document, /parked periods, revisions, and human waits/i);
+		assert.match(document, /non-overlapping[\s\S]*self-deadlock/i);
+		assert.match(document, /per-attempt Write scope/i);
 	}
 });
 

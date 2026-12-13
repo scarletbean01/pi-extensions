@@ -36,6 +36,7 @@ import {
 	inputDigest, isLegacyClaim, parseHandoffClaim, reviewDeliveryClaimed, type HandoffView,
 } from "./handoff.ts";
 import { assessRiskLane, laneAfterPath, type RiskLaneAssessment } from "./lanes.ts";
+import { riskLaneCooperationGroup } from "./checkout-observation.ts";
 import {
 	aggregateRun, decideAdmission, deriveEdgeState, effectiveDependencyPolicy, executionFromResult,
 	NOT_EXECUTED_STATES,
@@ -696,6 +697,7 @@ export function decisionAttemptRiskLane(
 		attempt: number,
 		liveIfNoAfterSnapshot,
 		...(fileHashCache ? { fileHashCache } : {}),
+		cooperationGroup: riskLaneCooperationGroup({ task_id: manifest.task_id, instance_id: entry.instance_id, review_plan: manifest.review_plan }),
 	});
 }
 

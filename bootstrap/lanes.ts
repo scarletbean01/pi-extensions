@@ -2,6 +2,7 @@
 import { existsSync, lstatSync, readlinkSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import { canonicalJson, sha256Text } from "./contracts.ts";
+import { readCheckoutContinuityLoss, riskLaneCooperationGroup } from "./checkout-observation.ts";
 import { globToRegExp, pathsOverlap } from "./ownership.ts";
 import { requiredChecksOf, verifyEvidence } from "./evidence.ts";
 import type { CauseRef, EvidenceStatus } from "./outcomes.ts";
@@ -742,6 +743,18 @@ export function readLaneSnapshotSafe(
  */
 const laneObservationErrorPath = (dir: string, reviewer: string, attempt: number) => join(dir, `${reviewer}.${attempt}.lane-observation-error.json`);
 
+/** Persist unattributable checkout observation evidence for a reviewer attempt. */
+export function recordLaneObservationError(
+	sessionDir: string,
+	reviewerInstance: string,
+	attempt: number,
+	runId: string,
+	reason: string,
+	durable = false,
+): void {
+	atomicJson(laneObservationErrorPath(sessionDir, reviewerInstance, attempt), { run_id: runId, reason }, durable);
+}
+
 function unknownCheckoutLane(lanes: LaneConfig, reason: string): RiskLaneAssessment {
 	const lane = lanes.closed.length ? "closed" : "wide";
 	return { lane, deciding_paths: [], requirement: LANE_REQUIREMENTS[lane], unknown_scope: true, reason: `Checkout observation is not attributable: ${reason}`, error: reason };
@@ -757,8 +770,9 @@ export function assessRiskLane(params: {
 	attempt: number;
 	liveIfNoAfterSnapshot: boolean;
 	fileHashCache?: Map<string, SnapshotFileCacheEntry>;
+	cooperationGroup?: string;
 }): RiskLaneAssessment {
-	const { sessionDir, runId, projectCwd, lanes, reviewerInstance, reviewerNodeId, attempt, liveIfNoAfterSnapshot, fileHashCache } = params;
+	const { sessionDir, runId, projectCwd, lanes, reviewerInstance, reviewerNodeId, attempt, liveIfNoAfterSnapshot, fileHashCache, cooperationGroup } = params;
 	const observationPath = laneObservationErrorPath(sessionDir, reviewerInstance, attempt);
 	if (pathEntryExists(observationPath)) {
 		try {
@@ -766,6 +780,10 @@ export function assessRiskLane(params: {
 			if (isRecord(evidence) && evidence.run_id === runId && typeof evidence.reason === "string") return unknownCheckoutLane(lanes, evidence.reason);
 		} catch { /* damaged evidence still prevents attribution */ }
 		return unknownCheckoutLane(lanes, "Unreadable observation evidence");
+	}
+	if (liveIfNoAfterSnapshot && cooperationGroup && !pathEntryExists(laneAfterPath(sessionDir, reviewerInstance, attempt))) {
+		const continuityError = readCheckoutContinuityLoss({ sessionDir, runId, projectCwd, cooperationGroup });
+		if (continuityError) return unknownCheckoutLane(lanes, continuityError);
 	}
 	const beforeRes = readLaneSnapshotSafe(laneBeforePath(sessionDir, reviewerInstance, 1), {
 		kind: "before", runId, reviewer: reviewerInstance, attempt: 1, projectCwd,
@@ -1003,10 +1021,11 @@ export function evaluateDecisionApprovalRiskLane(params: {
 		reviewerNodeId: params.nodeId,
 		attempt: params.attempt,
 		liveIfNoAfterSnapshot: true,
+		cooperationGroup: params.reviewPlan ? riskLaneCooperationGroup({ task_id: params.runId, instance_id: params.reviewerInstance, review_plan: params.reviewPlan }) : undefined,
 	});
 	const observationError = params.checkObservation?.();
 	if (observationError) {
-		atomicJson(laneObservationErrorPath(params.sessionDir, params.reviewerInstance, params.attempt), { run_id: params.runId, reason: observationError });
+		recordLaneObservationError(params.sessionDir, params.reviewerInstance, params.attempt, params.runId, observationError, Boolean(params.durable));
 	}
 	const assessment = observationError ? unknownCheckoutLane(params.lanes, observationError) : observedAssessment;
 	if (assessment.lane === "closed" && !isDecisionInterventionEnabled({ factory_managed: params.factoryManaged, intervention: params.intervention })) {

@@ -20,7 +20,7 @@ import {
 } from "./node-admission.ts";
 import { decideAdmission, effectiveDependencyPolicy, executionFromResult, type AdmissionDecision, type CauseRef, type DispositionState, type ExecutionState, type NodeExecution } from "./outcomes.ts";
 import { awaitDirection, createRequest, directionProcess, findOpenRequest, inTransaction, openRequestDatabase, readDecisionDirection, recordDirectionDelivery, setReceiverWaiting, terminateNodeRequests, verifyManagedBoundReviewPlan, type DirectionReceiver } from "./factory-requests.ts";
-import { captureLaneSnapshot, evaluateDecisionApprovalRiskLane, laneBeforePath, prepareLaneSnapshot, writePreparedLaneSnapshot } from "./lanes.ts";
+import { captureLaneSnapshot, evaluateDecisionApprovalRiskLane, laneBeforePath, prepareLaneSnapshot, recordLaneObservationError, writePreparedLaneSnapshot } from "./lanes.ts";
 import type { SnapshotFileCacheEntry, SnapshotOptions } from "./snapshot.ts";
 import { blockingWriteScopeFailure, captureWriteScopeBefore, persistPreparedWriteScope, prepareWriteScopeCompletion, recordWriteScopeOnAttemptEnd, settleWriteScopeOnAbnormalEnd, writeScopeModeOf, type PreparedWriteScopeCompletion } from "./write-scope.ts";
 import { requiredChecksOf, upstreamRequiredChecks, verifyEvidence } from "./evidence.ts";
@@ -2862,7 +2862,9 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 					}
 				}
 				const initialVerdict = decision?.reviewer === config.instance_id ? reviewVerdict(decision, result) : undefined;
+				let ranApprovalLaneGate = false;
 				if (!existing && config.lanes && decision?.reviewer === config.instance_id && result.status !== "failure" && initialVerdict === "approve") {
+					ranApprovalLaneGate = true;
 					const gate = evaluateDecisionApprovalRiskLane({
 						sessionDir: config.session_dir,
 						runId: config.task_id,
@@ -2903,6 +2905,9 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 					}
 				}
 				let preparedAfter: ReturnType<typeof prepareLaneSnapshot> | undefined;
+				const laneObservationError = !existing && !ranApprovalLaneGate && config.lanes && decision?.reviewer === config.instance_id
+					? checkoutObservationError()
+					: undefined;
 				if (!existing && !writeScopeFailureReason && config.lanes && decision?.reviewer === config.instance_id) {
 					try {
 						preparedAfter = prepareLaneSnapshot({
@@ -2959,6 +2964,11 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 							ctx.shutdown();
 							return { isError: true, content: [{ type: "text", text: msg }], details: { status: "error" } };
 						}
+					}
+					if (laneObservationError) {
+						try {
+							recordLaneObservationError(config.session_dir, decision!.reviewer, attempt, config.task_id, laneObservationError, durableReview);
+						} catch { /* best effort on non-approving attempt */ }
 					}
 					if (preparedWriteScope) {
 						try {

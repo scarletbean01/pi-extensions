@@ -19,7 +19,7 @@ import {
 import { requiredChecksOf } from "./evidence.ts";
 import { verifyManagedBoundReviewPlan } from "./factory-requests.ts";
 import { acquireCheckoutObservation, riskLaneCheckoutPrerequisites, riskLaneCooperationGroup, type CheckoutObservationLease, type CheckoutObservationMode } from "./checkout-observation.ts";
-import { evaluateDecisionApprovalRiskLane, captureLaneSnapshot, laneBeforePath, prepareLaneSnapshot, writePreparedLaneSnapshot } from "./lanes.ts";
+import { evaluateDecisionApprovalRiskLane, captureLaneSnapshot, laneBeforePath, prepareLaneSnapshot, recordLaneObservationError, writePreparedLaneSnapshot } from "./lanes.ts";
 import type { SnapshotOptions } from "./snapshot.ts";
 import { blockingWriteScopeFailure, captureWriteScopeBefore, persistPreparedWriteScope, prepareWriteScopeCompletion, recordWriteScopeOnAttemptEnd, settleWriteScopeOnAbnormalEnd, writeScopeModeOf, type PreparedWriteScopeCompletion } from "./write-scope.ts";
 import { createHost, type HostExecutor } from "./host.ts";
@@ -1392,7 +1392,9 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 		};
 		applyWriteScopeFailure();
 
+		let ranApprovalLaneGate = false;
 		if (config.lanes && loop && reviewer && result.status === "success" && reviewVerdict(loop, result) === "approve") {
+			ranApprovalLaneGate = true;
 			const gate = evaluateDecisionApprovalRiskLane({
 				sessionDir: config.session_dir,
 				runId: config.task_id,
@@ -1429,6 +1431,9 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 		}
 
 		let preparedAfter: ReturnType<typeof prepareLaneSnapshot> | undefined;
+		const laneObservationError = !ranApprovalLaneGate && config.lanes && loop && reviewer
+			? checkoutObservationError()
+			: undefined;
 		if (!writeScopeFailureReason && config.lanes && loop && reviewer) {
 			try {
 				preparedAfter = prepareLaneSnapshot({
@@ -1479,6 +1484,11 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 				result.detail = `${msg}\n${result.detail}`;
 				if (loop) stripDecisionVerdict(result, loop.field);
 			}
+		}
+		if (laneObservationError) {
+			try {
+				recordLaneObservationError(config.session_dir, loop!.reviewer, attempt, config.task_id, laneObservationError, durableReview);
+			} catch { /* best effort on non-approving attempt */ }
 		}
 		if (preparedWriteScope) {
 			try {

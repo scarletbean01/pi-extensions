@@ -421,3 +421,25 @@ export function riskLaneCooperationGroup(config: { task_id: string; instance_id:
 	const loop = config.review_plan?.loops.find(candidate => candidate.members.includes(config.instance_id) || candidate.fallback?.instance_id === config.instance_id);
 	return loop ? `risk-lane:${config.task_id}:${loop.target}:${loop.reviewer}` : undefined;
 }
+
+/** Read-only check of whether a Risk-lane cooperation group already recorded lost checkout continuity. */
+export function readCheckoutContinuityLoss(params: {
+	sessionDir: string;
+	runId: string;
+	projectCwd: string;
+	cooperationGroup: string;
+}): string | undefined {
+	const marker = readContinuity(continuityPath(params.sessionDir, params.cooperationGroup));
+	if (!marker) return undefined;
+	if (marker === "unreadable") return "Checkout continuity marker is unreadable";
+	let checkout: string;
+	try {
+		checkout = checkoutIdentity(params.projectCwd);
+	} catch {
+		return "Checkout identity could not be verified for Risk-lane continuity";
+	}
+	if (marker.continuity_lost || marker.run_id !== params.runId || marker.cooperation_group !== params.cooperationGroup || marker.checkout !== checkout) {
+		return "Risk-lane checkout continuity was lost before this Attempt";
+	}
+	return undefined;
+}

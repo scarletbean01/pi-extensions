@@ -258,6 +258,57 @@ test("checkout observation is physical-path keyed, preserves nonexclusive concur
 	exclusive.releaseGroup();
 });
 
+test("Risk-lane cooperation group allows ordered revision re-entry while holding off outside work across parked revisions", async t => {
+	const root = mkdtempSync(join(tmpdir(), "bootstrap-checkout-revision-"));
+	const checkout = join(root, "checkout");
+	const sessionDir = join(root, "session");
+	const registryDirectory = join(root, "registry");
+	mkdirSync(checkout, { recursive: true });
+	mkdirSync(sessionDir, { recursive: true });
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const group = "risk-lane:run-1:build:review";
+	const step = (nodeId: string, attempt: number, mode: CheckoutObservationMode = "exclusive", cooperationGroup?: string, waitMs?: number) =>
+		acquireCheckoutObservation({
+			projectCwd: checkout,
+			sessionDir,
+			runId: cooperationGroup ? "run-1" : "outside-run",
+			nodeId,
+			instanceId: nodeId,
+			attemptId: `${nodeId}.${attempt}`,
+			mode,
+			...(cooperationGroup ? { cooperationGroup } : {}),
+			...(waitMs !== undefined ? { waitMs } : {}),
+			registryDirectory,
+		});
+
+	const build1 = await step("build", 1, "exclusive", group, 200);
+	build1.park();
+	const review1 = await step("review", 1, "exclusive", group, 200);
+	review1.park();
+
+	// While both loop members are parked between Attempt 1 and Attempt 2, outside shared and exclusive observers wait.
+	let outsideAdmitted = false;
+	const outsideWait = step("outside", 1, "shared", undefined).then(lease => {
+		outsideAdmitted = true;
+		return lease;
+	});
+	await new Promise(resolve => setTimeout(resolve, 60));
+	assert.equal(outsideAdmitted, false, "outside shared observer must wait across parked revision gap");
+
+	// Loop members re-enter for Attempt 2 without self-deadlock.
+	const build2 = await step("build", 2, "exclusive", group, 200);
+	build2.park();
+	await new Promise(resolve => setTimeout(resolve, 60));
+	assert.equal(outsideAdmitted, false, "outside observer must still wait while revision build.2 is parked");
+	const review2 = await step("review", 2, "exclusive", group, 200);
+	review2.park();
+	review2.releaseGroup();
+
+	const outsideLease = await outsideWait;
+	assert.equal(outsideAdmitted, true);
+	outsideLease.release();
+});
+
 test("a Risk-lane checkout guard survives worker exit and releases on verified finalization", async t => {
 	const f = serviceFixture(t);
 	writeFileSync(join(f.cwd, ".pi", "bootstrap.json"), JSON.stringify({ lanes: { contained: ["docs/**"] } }));
