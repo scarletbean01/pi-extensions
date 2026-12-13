@@ -4,16 +4,18 @@
 
 **Blocked by:** 01 (Batched v10 completion and v14 store bump with the token ledger), 03 (Run-evidence metrics with typed unavailability).
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] `/factory outcome` accepts only a settled or cleared input, and is rejected with a clear message for an input still in flight.
-- [ ] The command is human-only: it is rejected for a non-human caller and is not registered as a dispatcher tool or `factory_inspect` action.
-- [ ] Outcomes are written append-only to the v14 table through their own workflow. A later record for the same input supersedes the earlier one for display and the history is kept.
-- [ ] Recording an outcome never changes settlement, admission or routing for any run.
-- [ ] The **Outcome record** is shown apart from the settlement state, so "settled" is never confused with "good".
-- [ ] Every quality rate in the report and JSON carries "N settled, M with outcome".
-- [ ] The report shows token and cache totals from the ledger, with a count of attempts whose usage is unavailable (older completions) and no currency figure.
-- [ ] Speed and cost numbers are never rendered without the quality numbers beside them, in both the human report and the JSON.
-- [ ] No new dispatcher tool, no new `factory_inspect` action, and zero added dispatcher schema bytes.
-- [ ] Tests, through the factory operations facade: rejected for an unsettled input; rejected for a non-human caller; a superseding record preserves history; recording an outcome leaves settlement unchanged; quality rates show "N settled, M with outcome"; speed and cost never render without quality; tools-budget test still passes.
-- [ ] Behavior described in `bootstrap/README.md`, `bootstrap/HOST.md` and `docs/factory-guide.md` is updated where this ticket changes it (the new command, outcome semantics), and stale claims are removed.
+- [x] `/factory outcome` accepts only a settled or cleared input, and is rejected with a clear message for an input still in flight.
+- [x] The command is human-only: it is rejected for a non-human caller and is not registered as a dispatcher tool or `factory_inspect` action.
+- [x] Outcomes are written append-only to the v14 table through their own workflow. A later record for the same input supersedes the earlier one for display and the history is kept.
+- [x] Recording an outcome never changes settlement, admission or routing for any run.
+- [x] The **Outcome record** is shown apart from the settlement state, so "settled" is never confused with "good".
+- [x] Every quality rate in the report and JSON carries "N settled, M with outcome".
+- [x] The report shows token and cache totals from the ledger, with a count of attempts whose usage is unavailable (older completions) and no currency figure.
+- [x] Speed and cost numbers are never rendered without the quality numbers beside them, in both the human report and the JSON.
+- [x] No new dispatcher tool, no new `factory_inspect` action, and zero added dispatcher schema bytes.
+- [x] Tests, through the factory operations facade: rejected for an unsettled input; rejected for a non-human caller; a superseding record preserves history; recording an outcome leaves settlement unchanged; quality rates show "N settled, M with outcome"; speed and cost never render without quality; tools-budget test still passes.
+- [x] Behavior described in `bootstrap/README.md`, `bootstrap/HOST.md` and `docs/factory-guide.md` is updated where this ticket changes it (the new command, outcome semantics), and stale claims are removed.
+
+**Evidence:** Implemented on branch `p2-t04` (commits `633af9b` implementation, `ece4241` fix round 1), fast-forward merged into `main`. External review (Opus, medium): round 0 CHANGES REQUESTED (no blockers; S1 superseding/tamper metrics coverage untested — M4/M8/M12 survived; S2 unreadable outcome evidence rendered as known zero; S3 `usage_unavailable_count` mixed per-attempt and per-completion units and counted attempts that never had usage; N1–N5) → delta review after fix round 1 **CLEAN** (all findings resolved; M4/M8/M12 plus new D1/D2/D3 killed; 24 mutants accounted for; eleven acceptance checkboxes met). Design decisions: `/factory outcome` on the human command surface (rejects worker sessions via `inAgentSession()`, no takeover authority required, `caller: "human"`, `recorded_by` = `human:<session-id>`); append-only `factory_input_outcomes` rows (v14 table prepared by ticket 01, no bump) with `BEGIN IMMEDIATE` + `MAX(seq)+1` + defensive bounded UNIQUE retry; `"input-outcome-v1"` record digest following the deletion-record pattern; `outcome_coverage` on all six quality metrics with `available`/nullable `with_outcome_count` so unavailable evidence never reads as zero; speed/cost withholding gated on "at least one available quality metric" (documented product call); token ledger split into per-completion `usage_unavailable` and per-run `runs_without_evidence` buckets with `not_released`/`superseded` excluded; deletion/retention resolved — tombstone-only deletion keeps FKs intact, outcome rows survive, `guardFactoryMutation` rejects new recordings on deleted factories (tested). Orchestrator verification: merge-base ancestor OK; `git diff main...HEAD --check` clean; strict typecheck zero diagnostics; deterministic suite 2111/2112 with the one failure the known `pane-wake.test.ts:1044` B2 cross-process flake (18/18 rerun alone); focused 150/150; no version bumps; dispatcher schema pin 24,591 bytes intact. Follow-ups recorded: D-N1 the coordination-DB snapshot is a no-op in the fixture (`coordPath` absent — assert `existsSync` or create the DB); D-N2 mid-loop partial-total discard verified by probe only (throwing-`entries` getter would pin it cheaply); D-N3 in-flight runs land in `runs_without_evidence` as `not_settled` (wording); ticket 05 viewer must go through `formatFactoryMetricsJson` or the same gate; `factory_inspect` now returns outcome records (notes, `recorded_by`) to the LLM — conscious decision deferred.
