@@ -442,13 +442,13 @@ export function classifyCommandOutcome(
 	const stdoutExcerpt = evidence.stdout_excerpt;
 	const stderrExcerpt = evidence.stderr_excerpt;
 	let result: BootstrapResult;
-	if (outcome.timedOutReason) {
+	if (outcome.timeout) {
 		result = {
 			agent_name: config.persona_name,
 			node_id: config.node_id,
 			status: "failure",
-			summary: outcome.timedOutReason,
-			detail: [outcome.timedOutReason, stderrExcerpt, stdoutExcerpt].filter(Boolean).join("\n"),
+			summary: outcome.timeout.reason,
+			detail: [outcome.timeout.reason, stderrExcerpt, stdoutExcerpt].filter(Boolean).join("\n"),
 			command_evidence: evidence,
 		};
 	} else if (outcome.spawnError || outcome.terminationError || outcome.signal !== null) {

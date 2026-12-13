@@ -691,7 +691,7 @@ export function createNodeRunnerDriver(
 		let spawnError: string | undefined;
 		let cancelledReason: string | undefined;
 		let cancelErrorReason: string | undefined;
-		let timedOutReason: string | undefined;
+		let timeout: NodeRunnerProcessOutcome["timeout"];
 		let pgKilled = false;
 
 		const events = caps.completion_channel === "stdout_stream" ? adapter.openEventStream?.(config) : undefined;
@@ -776,11 +776,11 @@ export function createNodeRunnerDriver(
 				finish(code, sig);
 			});
 
-			const triggerKill = async (why: { cancel?: string; cancelError?: string; timeout?: string; immediate?: boolean }) => {
+			const triggerKill = async (why: { cancel?: string; cancelError?: string; timeout?: NodeRunnerProcessOutcome["timeout"]; immediate?: boolean }) => {
 				if (childCancelPromise) return;
 				if (why.cancelError) cancelErrorReason = why.cancelError;
 				if (why.cancel) cancelledReason = why.cancel;
-				if (why.timeout) timedOutReason = why.timeout;
+				if (why.timeout) timeout = why.timeout;
 				childCancelPromise = (async () => {
 					if (child.pid) {
 						const grace = why.immediate ? 0 : (config.cancel_grace_ms ?? DEFAULT_CANCEL_GRACE_MS);
@@ -837,9 +837,9 @@ export function createNodeRunnerDriver(
 					return;
 				}
 				if (config.task_timeout_ms !== undefined && Date.now() - startMs >= config.task_timeout_ms) {
-					void triggerKill({ timeout: `${label} duration deadline exceeded (${config.task_timeout_ms}ms)` });
+					void triggerKill({ timeout: { cause: "deadline", reason: `${label} duration deadline exceeded (${config.task_timeout_ms}ms)` } });
 				} else if (events && Date.now() - lastEventAt >= events.inactivityMs) {
-					void triggerKill({ timeout: `${label} event stream stalled (${events.inactivityMs}ms)` });
+					void triggerKill({ timeout: { cause: "inactivity", reason: `${label} event stream stalled (${events.inactivityMs}ms)` } });
 				}
 			}, Math.min(pollIntervalMs, 50));
 			execWatcher.unref?.();
@@ -853,7 +853,7 @@ export function createNodeRunnerDriver(
 		if (spawnedPid && pgAlive(spawnedPid, pgStartTime)) {
 			pgKilled = await killPg(spawnedPid, config.cancel_grace_ms ?? DEFAULT_CANCEL_GRACE_MS, pgStartTime);
 			survivingGroup = !pgKilled || pgAlive(spawnedPid, pgStartTime);
-		} else if (spawnedPid && (cancelledReason || cancelErrorReason || timedOutReason)) {
+		} else if (spawnedPid && (cancelledReason || cancelErrorReason || timeout)) {
 			survivingGroup = pgAlive(spawnedPid, pgStartTime);
 		}
 
@@ -883,7 +883,7 @@ export function createNodeRunnerDriver(
 			stderrBytes,
 			stdoutText,
 			stderrText,
-			...(timedOutReason ? { timedOutReason } : {}),
+			...(timeout ? { timeout } : {}),
 			...(cancelledReason ? { cancelledReason } : {}),
 			...(cancelErrorReason ? { cancelErrorReason } : {}),
 			survivingGroup,
@@ -910,8 +910,8 @@ export function createNodeRunnerDriver(
 			return { cancelledReason, evidence };
 		}
 		if (survivingGroup) {
-			const phase = timedOutReason
-				? `after timeout (${timedOutReason})`
+			const phase = timeout
+				? `after timeout (${timeout.reason})`
 				: childResult.signal !== null
 				? `after signal ${childResult.signal}`
 				: `after exit code ${childResult.exitCode ?? "unknown"}`;

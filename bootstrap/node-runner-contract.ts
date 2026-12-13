@@ -88,7 +88,7 @@ export interface NodeRunnerProcessOutcome {
 	stderrBytes: number;
 	stdoutText: string;
 	stderrText: string;
-	timedOutReason?: string;
+	timeout?: { cause: "deadline" | "inactivity"; reason: string };
 	cancelledReason?: string;
 	cancelErrorReason?: string;
 	survivingGroup: boolean;

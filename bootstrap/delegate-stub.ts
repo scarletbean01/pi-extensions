@@ -81,12 +81,18 @@ export const stubDelegateAdapter: NodeRunnerAdapter = {
 				const model = text(usage.model);
 				const summary = text(terminal?.summary);
 				const outputs = delegateRecord(terminal?.outputs) ? terminal.outputs : undefined;
-				const invalidTerminal = terminal?.outputs !== undefined && outputs === undefined;
+				const reportedError = text(terminal?.error_class);
+				const invalidTerminal = (terminal?.outputs !== undefined && outputs === undefined)
+					|| (terminal?.error_class != null && reportedError === null);
 				const success = terminal?.subtype === "success" && (terminal.is_error === undefined || terminal.is_error === false) && summary !== null;
-				let errorClass = outcome.timedOutReason ? "stall" : outcome.spawnError ? "configuration" : outcome.signal || outcome.terminationError ? "process" : malformed || !terminal || invalidTerminal ? "protocol" : success ? null : text(terminal.error_class) ?? "terminal_failure";
+				let errorClass = outcome.timeout ? (outcome.timeout.cause === "inactivity" ? "stall" : "deadline")
+					: outcome.spawnError ? "configuration"
+					: outcome.signal || outcome.terminationError ? "process"
+					: malformed || !terminal || invalidTerminal ? "protocol"
+					: reportedError ?? (success ? null : "terminal_failure");
 				const result: BootstrapResult = {
 					agent_name: config.persona_name, status: errorClass ? "failure" : "success",
-					summary: outcome.timedOutReason ?? outcome.spawnError ?? summary ?? "Delegate did not produce a valid terminal result",
+					summary: outcome.timeout?.reason ?? outcome.spawnError ?? summary ?? "Delegate did not produce a valid terminal result",
 					detail: errorClass ?? "", ...(!errorClass && outputs ? { outputs } : {}),
 				};
 				if (!errorClass && config.output_contract) {

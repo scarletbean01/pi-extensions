@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
@@ -105,26 +105,38 @@ test("a command review can reject a delegate, which starts a fresh harness with 
 
 const success = JSON.stringify({ type: "result", subtype: "success", summary: "finished", session_id: "stub-1", cli_version: "0.1", usage: { input_tokens: 4, output_tokens: 2 } });
 
-function run(t: test.TestContext, lines: string[], exitCode: number, options: { waitForStdin?: boolean; hang?: boolean } = {}) {
+interface HarnessOptions { waitForStdin?: boolean; hang?: boolean; symlinkAttempts?: boolean; taskTimeoutMs?: number; inactivityS?: number }
+
+function runFixture(t: test.TestContext, lines: string[], exitCode: number, options: HarnessOptions = {}) {
 	const cwd = mkdtempSync(join(tmpdir(), "delegate-tracer-"));
 	t.after(() => rmSync(cwd, { recursive: true, force: true }));
 	const sessionDir = join(cwd, "session");
 	mkdirSync(sessionDir);
+	const external = join(cwd, "external");
+	if (options.symlinkAttempts) {
+		mkdirSync(external);
+		symlinkSync(external, join(sessionDir, "attempts"));
+	}
 	installFakeDelegateHarness(cwd);
 	atomicJson(join(cwd, "script.json"), { sessionDir, lines, exitCode, ...options });
 	const identity = { run_id: "tracer", node_id: "external", persona_name: "external", instance_id: "external", attempt_id: "external" };
 	const configPath = join(sessionDir, "config.json");
 	atomicJson(configPath, {
 		...identity, task_id: identity.run_id, version: 12, kind: "delegate", runner_kinds: ["delegate"], runner_extensions: { delegate_evidence: 1 },
-		delegate: { harness: "claude", inactivity_s: 1, model: "configured-test" },
+		delegate: { harness: "claude", inactivity_s: options.inactivityS ?? 1, model: "configured-test" },
 		token: "tracer-token", topology: "chain", session_dir: sessionDir, project_cwd: cwd, coms_dir: join(cwd, "coms"),
-		coms_project: "test", ready_timeout_ms: 3000, task_timeout_ms: 3000, sub_task: "trace",
+		coms_project: "test", ready_timeout_ms: 3000, task_timeout_ms: options.taskTimeoutMs ?? 3000, sub_task: "trace",
 	});
 	atomicJson(join(sessionDir, "release.json"), { task_id: identity.run_id, token: "tracer-token" });
 	const child = spawnSync(process.execPath, [join(import.meta.dirname, "node-runner.ts"), "--bootstrap-worker-config", configPath], {
 		cwd, timeout: 8000, encoding: "utf8", env: { ...process.env, PI_BOOTSTRAP_TEST_DELEGATE: "1", PATH: `${cwd}:${process.env.PATH}`, HERDR_PANE_ID: "ambient", GIT_TERMINAL_PROMPT: "1", GITHUB_TOKEN: "scrub-me", XDG_TEST_TOKEN: "scrub-me", ARBITRARY_VALUE: "scrub-me", BOOTSTRAP_STUB_AUTH: "keep-me" },
 	});
 	assert.equal(child.status, 0, child.stderr || String(child.error));
+	return { cwd, sessionDir, identity, external };
+}
+
+function run(t: test.TestContext, lines: string[], exitCode: number, options?: HarnessOptions) {
+	const { cwd, sessionDir, identity } = runFixture(t, lines, exitCode, options);
 	const expected = { ...identity, kind: "delegate" as const };
 	const raw = readJson<Record<string, unknown>>(resultPath(sessionDir, identity.instance_id));
 	return { cwd, sessionDir, raw, expected, completion: parseCompletion(raw, expected) };
@@ -169,6 +181,28 @@ test("a silent harness is stopped by the event inactivity watchdog", t => {
 	assert.equal(f.completion.result.status, "failure");
 	assert.equal(f.completion.delegate_evidence?.error_class, "stall");
 	assert.match(f.completion.result.summary, /event stream stalled/);
+});
+
+test("delegate fails without writing through a symlinked transcript parent", t => {
+	const f = runFixture(t, [success], 0, { symlinkAttempts: true });
+	assert.equal(existsSync(join(f.external, "external", "delegate.ndjson")), false);
+	assert.equal(existsSync(join(f.cwd, "observed.json")), false);
+	assert.equal(existsSync(resultPath(f.sessionDir, "external")), false);
+	assert.match(readJson<{ error: string }>(join(f.sessionDir, "external.error.json")).error, /Cannot open delegate transcript/);
+});
+
+test("an explicit terminal authentication error cannot be published as success", t => {
+	const event = JSON.stringify({ type: "result", subtype: "success", summary: "finished", error_class: "authentication" });
+	const f = run(t, [event], 0);
+	assert.equal(f.completion.result.status, "failure");
+	assert.equal(f.completion.delegate_evidence?.error_class, "authentication");
+});
+
+test("a wall-clock deadline is not classified as an inactivity stall", t => {
+	const f = run(t, [], 0, { hang: true, taskTimeoutMs: 300, inactivityS: 30 });
+	assert.equal(f.completion.result.status, "failure");
+	assert.match(f.completion.result.summary, /duration deadline exceeded/);
+	assert.equal(f.completion.delegate_evidence?.error_class, "deadline");
 });
 
 test("a failed or missing terminal event is a failure even when the harness exits zero", t => {
