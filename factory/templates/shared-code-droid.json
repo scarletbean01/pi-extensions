@@ -20,8 +20,8 @@
       "node_id": "test-author",
       "persona": "test-author",
       "read_paths": ["."],
-      "write_paths": ["test/**", "**/*.test.*"],
-      "sub_task": "Write specification and bug-fix regression tests (node:test) under test paths before implementation starts, and report test_files and regression_tests in outputs.",
+      "write_paths": ["test/**"],
+      "sub_task": "Write specification and bug-fix regression tests (node:test) strictly under test/** before implementation starts, and report test_files and regression_tests in outputs.",
       "output_contract": {
         "required_fields": ["test_files", "regression_tests"],
         "properties": {

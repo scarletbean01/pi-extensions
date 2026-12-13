@@ -1230,3 +1230,385 @@ test("code-droid-fast runtime: pre-build gate, zero-token post-build rejection l
 		assert.equal(s.auditor.config.decision, undefined, "acceptance-auditor remains non-decision");
 	}
 });
+
+test("code-droid-fast write scopes are disjoint under evaluateWriteScopePaths and protected-test gate refuses files outside test/**", async t => {
+	const { materializeTemplateDraft } = await import("../factory/templates.ts");
+	const { evaluateWriteScopePaths } = await import("./write-scope.ts");
+	const { PROTECTED_TEST_WRITE_PATHS, runProtectedTestGate } = await import("../factory/protected-test-gate.ts");
+	const { resultHash } = await import("./contracts.ts");
+	const { atomicJson } = await import("./session-store.ts");
+
+	const draft = materializeTemplateDraft("code-droid-fast", { projectCwd: "/tmp/disjoint-check" });
+	const testAuthorPaths = draft.agents.find(a => a.node_id === "test-author")?.write_paths ?? [];
+	const implementerPaths = draft.agents.find(a => a.node_id === "implementer")?.write_paths ?? [];
+	assert.deepEqual(testAuthorPaths, [...PROTECTED_TEST_WRITE_PATHS]);
+	assert.deepEqual(implementerPaths, ["src/**"]);
+
+	const samplePaths = [
+		"src/app.ts",
+		"src/foo.test.ts",
+		"src/a/b.test.mjs",
+		"test/foo.test.ts",
+		"test/a/b.test.mts",
+		"test/helpers/mock.ts",
+		"foo.test.ts",
+		"README.md",
+	];
+	for (const candidate of samplePaths) {
+		const authorAllowed = evaluateWriteScopePaths([candidate], testAuthorPaths).length === 0;
+		const implAllowed = evaluateWriteScopePaths([candidate], implementerPaths).length === 0;
+		assert.equal(authorAllowed && implAllowed, false, `write scopes overlap on ${candidate}`);
+	}
+	assert.ok(evaluateWriteScopePaths(["src/foo.test.ts"], testAuthorPaths).length > 0, "colocated src test must be outside test-author scope");
+	assert.ok(evaluateWriteScopePaths(["test/foo.test.ts"], implementerPaths).length > 0, "test/** must fail implementer write scope");
+
+	// Gate also refuses any test_files entry outside test/** (direct or via symlink)
+	const root = mkdtempSync(join(tmpdir(), "gate-b1-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const projectCwd = join(root, "project");
+	const sessionDir = join(projectCwd, ".pi", "agent-sessions", "run-b1");
+	mkdirSync(join(projectCwd, "src"), { recursive: true });
+	mkdirSync(join(projectCwd, "test"), { recursive: true });
+	mkdirSync(sessionDir, { recursive: true });
+	writeFileSync(join(projectCwd, "src", "colocated.test.ts"), 'import test from "node:test";\nimport assert from "node:assert/strict";\ntest("bug", () => { assert.equal(1, 2); });\n');
+	(await import("node:fs")).symlinkSync("../src/colocated.test.ts", join(projectCwd, "test", "link.test.ts"));
+
+	for (const declaredPath of ["src/colocated.test.ts", "test/link.test.ts"]) {
+		const resPath = join(sessionDir, "a2-test-author.1.result.json");
+		const result = {
+			agent_name: "test-author",
+			node_id: "test-author",
+			status: "success" as const,
+			summary: "Wrote test",
+			detail: "",
+			outputs: { test_files: [declaredPath], regression_tests: [{ file: declaredPath, test_name: "bug" }] },
+		};
+		atomicJson(resPath, { version: 7, identity: { run_id: "run-b1", node_id: "test-author", persona_name: "test-author", attempt_id: "a2-test-author.1", instance_id: "a2-test-author" }, result, delivery: "sent", completed_at: new Date().toISOString() });
+		const indexPath = join(sessionDir, "upstream-index.json");
+		atomicJson(indexPath, {
+			version: 2,
+			run_id: "run-b1",
+			updated_at: new Date().toISOString(),
+			entries: [{
+				node_id: "test-author",
+				persona_name: "test-author",
+				attempt_id: "a2-test-author.1",
+				instance_id: "a2-test-author",
+				status: "success",
+				summary: result.summary,
+				completed_at: new Date().toISOString(),
+				result_path: resPath,
+				result_hash: resultHash(result),
+				outputs: result.outputs,
+			}],
+		});
+		const blocked = await runProtectedTestGate({
+			mode: "pre-build",
+			projectCwd,
+			sessionDir,
+			upstreamIndexPath: indexPath,
+			predecessorPathsJson: JSON.stringify({ "test-author": resPath }),
+		});
+		assert.equal(blocked.exitCode, 1, `${declaredPath} must be blocked`);
+		assert.match(blocked.message, /outside test-only write scope/i);
+	}
+});
+
+test("protected-test gate kills remaining mutation branches, hash tampering, spoofed assertions, timeouts, and truncated reporter exits (M2/M8/M9/M10/M11/M20/M22 + S3/N3/N4/N5)", async t => {
+	const {
+		classifyPostBuildRun,
+		parseTestAuthorProtectedSpec,
+		runProtectedTestGate,
+	} = await import("../factory/protected-test-gate.ts");
+	const { resultHash } = await import("./contracts.ts");
+	const { atomicJson } = await import("./session-store.ts");
+	const { spawnSync } = await import("node:child_process");
+
+	const makeGateRun = (
+		label: string,
+		files: Record<string, string>,
+		outputs: Record<string, unknown>,
+		options?: { indexFileName?: string; omitIndex?: boolean; tamperHash?: boolean },
+	) => {
+		const root = mkdtempSync(join(tmpdir(), `gate-s1-${label}-`));
+		t.after(() => rmSync(root, { recursive: true, force: true }));
+		const projectCwd = join(root, "project");
+		const sessionDir = join(projectCwd, ".pi", "agent-sessions", "run-1");
+		mkdirSync(sessionDir, { recursive: true });
+		for (const [rel, content] of Object.entries(files)) {
+			const full = join(projectCwd, rel);
+			mkdirSync(dirname(full), { recursive: true });
+			writeFileSync(full, content);
+		}
+		const result = {
+			agent_name: "test-author",
+			node_id: "test-author",
+			status: "success" as const,
+			summary: "Wrote tests",
+			detail: "",
+			outputs,
+		};
+		const resPath = join(sessionDir, "a2-test-author.1.result.json");
+		atomicJson(resPath, {
+			version: 7,
+			identity: { run_id: "run-1", node_id: "test-author", persona_name: "test-author", attempt_id: "a2-test-author.1", instance_id: "a2-test-author" },
+			result,
+			delivery: "sent",
+			completed_at: new Date().toISOString(),
+		});
+		const indexPath = join(sessionDir, options?.indexFileName ?? "upstream-index.json");
+		if (!options?.omitIndex) {
+			atomicJson(indexPath, {
+				version: 2,
+				run_id: "run-1",
+				updated_at: new Date().toISOString(),
+				entries: [{
+					node_id: "test-author",
+					persona_name: "test-author",
+					attempt_id: "a2-test-author.1",
+					instance_id: "a2-test-author",
+					status: "success",
+					summary: result.summary,
+					completed_at: new Date().toISOString(),
+					result_path: resPath,
+					result_hash: options?.tamperHash ? "0".repeat(64) : resultHash(result),
+					outputs,
+				}],
+			});
+		}
+		return { root, projectCwd, sessionDir, resPath, indexPath };
+	};
+
+	// M2: post-build rejects (exit 1) when another test passes while the named regression test did not run/pass
+	{
+		const g = makeGateRun(
+			"m2",
+			{ "test/bug.test.ts": 'import test from "node:test";\nimport assert from "node:assert/strict";\ntest("other passing test", () => { assert.equal(1, 1); });\n' },
+			{ test_files: ["test/bug.test.ts"], regression_tests: [{ file: "test/bug.test.ts", test_name: "named regression" }] },
+		);
+		const res = await runProtectedTestGate({ mode: "post-build", projectCwd: g.projectCwd, sessionDir: g.sessionDir, upstreamIndexPath: g.indexPath });
+		assert.equal(res.exitCode, 1);
+		assert.match(res.message, /did not pass/i);
+	}
+
+	// M8: pre-build blocks (exit 1) on expected_failure substring mismatch
+	{
+		const g = makeGateRun(
+			"m8",
+			{ "test/bug.test.ts": 'import test from "node:test";\nimport assert from "node:assert/strict";\ntest("regression", () => { assert.equal(1, 2); });\n' },
+			{ test_files: ["test/bug.test.ts"], regression_tests: [{ file: "test/bug.test.ts", test_name: "regression", expected_failure: "DIFFERENT_REASON" }] },
+		);
+		const res = await runProtectedTestGate({ mode: "pre-build", projectCwd: g.projectCwd, sessionDir: g.sessionDir, upstreamIndexPath: g.indexPath });
+		assert.equal(res.exitCode, 1);
+		assert.match(res.message, /unexpected assertion|instead of expected/i);
+	}
+
+	// M9: pre-build blocks { todo: true } / { skip: true }, and post-build rejects runtime t.skip() triggered by source change
+	{
+		const gTodo = makeGateRun(
+			"m9-pre-todo",
+			{ "test/bug.test.ts": 'import test from "node:test";\nimport assert from "node:assert/strict";\ntest("regression", { todo: true }, () => { assert.equal(1, 2); });\n' },
+			{ test_files: ["test/bug.test.ts"], regression_tests: [{ file: "test/bug.test.ts", test_name: "regression" }] },
+		);
+		const preTodo = await runProtectedTestGate({ mode: "pre-build", projectCwd: gTodo.projectCwd, sessionDir: gTodo.sessionDir, upstreamIndexPath: gTodo.indexPath });
+		assert.equal(preTodo.exitCode, 1);
+		assert.match(preTodo.message, /skipped or marked todo/i);
+
+		const gRuntimeSkip = makeGateRun(
+			"m9-post-skip",
+			{
+				"src/flag.ts": "export const SHOULD_SKIP = false;\nexport function compute(): number { return 0; }\n",
+				"test/bug.test.ts": 'import test from "node:test";\nimport assert from "node:assert/strict";\nimport { SHOULD_SKIP, compute } from "../src/flag.ts";\ntest("regression", t => { if (SHOULD_SKIP) { t.skip("disabled by src"); return; } assert.equal(compute(), 42); });\n',
+			},
+			{ test_files: ["test/bug.test.ts"], regression_tests: [{ file: "test/bug.test.ts", test_name: "regression" }] },
+		);
+		const preOk = await runProtectedTestGate({ mode: "pre-build", projectCwd: gRuntimeSkip.projectCwd, sessionDir: gRuntimeSkip.sessionDir, upstreamIndexPath: gRuntimeSkip.indexPath });
+		assert.equal(preOk.exitCode, 0, preOk.message);
+		// Implementer flips src/flag.ts so regression test skips at runtime instead of failing or truly passing
+		writeFileSync(join(gRuntimeSkip.projectCwd, "src", "flag.ts"), "export const SHOULD_SKIP = true;\nexport function compute(): number { return 0; }\n");
+		const postSkipped = await runProtectedTestGate({ mode: "post-build", projectCwd: gRuntimeSkip.projectCwd, sessionDir: gRuntimeSkip.sessionDir, upstreamIndexPath: gRuntimeSkip.indexPath });
+		assert.equal(postSkipped.exitCode, 1);
+		assert.match(postSkipped.message, /skipped or marked todo/i);
+	}
+
+	// M10: post-build rejects (exit 1) when named regression passes but an unrelated test in declared files fails
+	{
+		const g = makeGateRun(
+			"m10",
+			{
+				"test/bug.test.ts": [
+					'import test from "node:test";',
+					'import assert from "node:assert/strict";',
+					'test("named regression", () => { assert.equal(1, 1); });',
+					'test("unrelated broken test", () => { assert.equal(2, 3); });',
+					"",
+				].join("\n"),
+			},
+			{ test_files: ["test/bug.test.ts"], regression_tests: [{ file: "test/bug.test.ts", test_name: "named regression" }] },
+		);
+		const res = await runProtectedTestGate({ mode: "post-build", projectCwd: g.projectCwd, sessionDir: g.sessionDir, upstreamIndexPath: g.indexPath });
+		assert.equal(res.exitCode, 1);
+		assert.match(res.message, /declared protected test file\(s\) failed/i);
+	}
+
+	// M11: post-build runner failure (missing summary, spawnError, or signal) exits 2, never reject code 1
+	{
+		const g = makeGateRun(
+			"m11",
+			{ "test/bug.test.ts": 'import test from "node:test";\ntest("r", () => {});\n' },
+			{ test_files: ["test/bug.test.ts"], regression_tests: [{ file: "test/bug.test.ts", test_name: "r" }] },
+		);
+		const spec = parseTestAuthorProtectedSpec(
+			{ test_files: ["test/bug.test.ts"], regression_tests: [{ file: "test/bug.test.ts", test_name: "r" }] },
+			g.projectCwd,
+		);
+		const missingSummary = classifyPostBuildRun(spec, {
+			exitCode: 0,
+			signal: null,
+			stdout: "",
+			stderr: "",
+			events: [{ type: "test:pass", data: { name: "r", entryFile: join(g.projectCwd, "test", "bug.test.ts") } }],
+		});
+		assert.equal(missingSummary.exitCode, 2);
+		assert.match(missingSummary.message, /no overall summary/i);
+
+		const signalCrash = classifyPostBuildRun(spec, {
+			exitCode: null,
+			signal: "SIGSEGV",
+			stdout: "",
+			stderr: "crashed",
+			events: [],
+		});
+		assert.equal(signalCrash.exitCode, 2);
+	}
+
+	// M20 + N4: tampered result_hash refuses; custom upstreamIndexPath honored; absent upstream-index.json fails closed
+	{
+		const gTampered = makeGateRun(
+			"m20-tamper",
+			{ "test/bug.test.ts": 'import test from "node:test";\nimport assert from "node:assert/strict";\ntest("r", () => { assert.equal(1, 2); });\n' },
+			{ test_files: ["test/bug.test.ts"], regression_tests: [{ file: "test/bug.test.ts", test_name: "r" }] },
+			{ tamperHash: true },
+		);
+		const preTamper = await runProtectedTestGate({ mode: "pre-build", projectCwd: gTampered.projectCwd, sessionDir: gTampered.sessionDir, upstreamIndexPath: gTampered.indexPath });
+		assert.equal(preTamper.exitCode, 1);
+		assert.match(preTamper.message, /hash mismatch/i);
+		const postTamper = await runProtectedTestGate({ mode: "post-build", projectCwd: gTampered.projectCwd, sessionDir: gTampered.sessionDir, upstreamIndexPath: gTampered.indexPath });
+		assert.equal(postTamper.exitCode, 2);
+		assert.match(postTamper.message, /hash mismatch/i);
+
+		// Absent upstream-index.json fails closed even with predecessorPathsJson supplied
+		const gAbsent = makeGateRun(
+			"m20-absent",
+			{ "test/bug.test.ts": 'import test from "node:test";\nimport assert from "node:assert/strict";\ntest("r", () => { assert.equal(1, 2); });\n' },
+			{ test_files: ["test/bug.test.ts"], regression_tests: [{ file: "test/bug.test.ts", test_name: "r" }] },
+			{ omitIndex: true },
+		);
+		const preAbsent = await runProtectedTestGate({
+			mode: "pre-build",
+			projectCwd: gAbsent.projectCwd,
+			sessionDir: gAbsent.sessionDir,
+			predecessorPathsJson: JSON.stringify({ "test-author": gAbsent.resPath }),
+		});
+		assert.equal(preAbsent.exitCode, 1);
+		assert.match(preAbsent.message, /missing upstream-index\.json/i);
+
+		// N4: custom upstreamIndexPath name inside sessionDir is honored (without default upstream-index.json existing)
+		const gCustom = makeGateRun(
+			"n4-custom",
+			{ "test/bug.test.ts": 'import test from "node:test";\nimport assert from "node:assert/strict";\ntest("r", () => { assert.equal(1, 2); });\n' },
+			{ test_files: ["test/bug.test.ts"], regression_tests: [{ file: "test/bug.test.ts", test_name: "r" }] },
+			{ indexFileName: "custom-upstream-index.json" },
+		);
+		const preCustom = await runProtectedTestGate({
+			mode: "pre-build",
+			projectCwd: gCustom.projectCwd,
+			sessionDir: gCustom.sessionDir,
+			upstreamIndexPath: gCustom.indexPath,
+		});
+		assert.equal(preCustom.exitCode, 0, preCustom.message);
+	}
+
+	// M22: pre-build blocks zero regression_tests (empty array)
+	{
+		const g = makeGateRun(
+			"m22",
+			{ "test/bug.test.ts": 'import test from "node:test";\ntest("passing", () => {});\n' },
+			{ test_files: ["test/bug.test.ts"], regression_tests: [] },
+		);
+		const res = await runProtectedTestGate({ mode: "pre-build", projectCwd: g.projectCwd, sessionDir: g.sessionDir, upstreamIndexPath: g.indexPath });
+		assert.equal(res.exitCode, 1);
+		assert.match(res.message, /no regression_tests/i);
+	}
+
+	// N3: spoofed AssertionError (without ERR_ASSERTION) and TypeError with ERR_ASSERTION are both BLOCKED
+	for (const spoofCase of ["custom_name", "fake_code"] as const) {
+		const code = spoofCase === "custom_name"
+			? 'import test from "node:test";\nclass AssertionError extends Error { constructor(m: string) { super(m); this.name = "AssertionError"; } }\ntest("spoof", () => { throw new AssertionError("fake"); });\n'
+			: 'import test from "node:test";\ntest("spoof", () => { throw Object.assign(new TypeError("fake"), { code: "ERR_ASSERTION" }); });\n';
+		const g = makeGateRun(`n3-${spoofCase}`, { "test/bug.test.ts": code }, {
+			test_files: ["test/bug.test.ts"],
+			regression_tests: [{ file: "test/bug.test.ts", test_name: "spoof" }],
+		});
+		const res = await runProtectedTestGate({ mode: "pre-build", projectCwd: g.projectCwd, sessionDir: g.sessionDir, upstreamIndexPath: g.indexPath });
+		assert.equal(res.exitCode, 1, `${spoofCase} must be blocked`);
+		assert.match(res.message, /non-assertion/i);
+	}
+
+	// S3: truncated reporter NDJSON line and unexpected CLI/main errors exit 2, never 1
+	{
+		const g = makeGateRun(
+			"s3-trunc",
+			{ "test/bug.test.ts": 'import test from "node:test";\ntest("ok", () => {});\n' },
+			{ test_files: ["test/bug.test.ts"], regression_tests: [{ file: "test/bug.test.ts", test_name: "ok" }] },
+		);
+		const truncReporter = join(g.root, "trunc-reporter.mjs");
+		writeFileSync(
+			truncReporter,
+			'export default async function* (source) { let sent = false; for await (const _ of source) { if (!sent) { sent = true; yield "{\\"type\\":\\"test:pass\\"\\n"; } } }\n',
+		);
+		const truncRes = await runProtectedTestGate({
+			mode: "post-build",
+			projectCwd: g.projectCwd,
+			sessionDir: g.sessionDir,
+			upstreamIndexPath: g.indexPath,
+			reporterPath: truncReporter,
+		});
+		assert.equal(truncRes.exitCode, 2, "truncated reporter output must exit 2, never post-build reject 1");
+		assert.match(truncRes.message, /internal error/i);
+
+		const cliRes = spawnSync(
+			process.execPath,
+			[fileURLToPath(new URL("../factory/protected-test-gate.ts", import.meta.url)), "--mode", "post-build"],
+			{ encoding: "utf8", env: { PATH: process.env.PATH ?? "" } },
+		);
+		assert.equal(cliRes.status, 2);
+	}
+
+	// N5: hanging test exceeds timeoutMs and exits 2
+	{
+		const g = makeGateRun(
+			"n5-timeout",
+			{ "test/bug.test.ts": 'import test from "node:test";\ntest("hangs", async () => { await new Promise(r => setTimeout(r, 10000)); });\n' },
+			{ test_files: ["test/bug.test.ts"], regression_tests: [{ file: "test/bug.test.ts", test_name: "hangs" }] },
+		);
+		const preTimeout = await runProtectedTestGate({
+			mode: "pre-build",
+			projectCwd: g.projectCwd,
+			sessionDir: g.sessionDir,
+			upstreamIndexPath: g.indexPath,
+			timeoutMs: 250,
+		});
+		assert.equal(preTimeout.exitCode, 2);
+		assert.match(preTimeout.message, /timed out/i);
+		const postTimeout = await runProtectedTestGate({
+			mode: "post-build",
+			projectCwd: g.projectCwd,
+			sessionDir: g.sessionDir,
+			upstreamIndexPath: g.indexPath,
+			timeoutMs: 250,
+		});
+		assert.equal(postTimeout.exitCode, 2);
+		assert.match(postTimeout.message, /timed out/i);
+	}
+});

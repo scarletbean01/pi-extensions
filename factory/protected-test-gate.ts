@@ -1,12 +1,29 @@
+/**
+ * Deterministic `node:test` gate for `code-droid-fast` (`pre-build` admission and `post-build` verification).
+ *
+ * Deployment assumptions (N1):
+ * - Template materialization resolves `__PROTECTED_TEST_GATE__` to the absolute `fileURLToPath` path of
+ *   this file inside the extension checkout and freezes that path into published Factory definition versions
+ *   (moving or reinstalling the extension invalidates versions referencing the previous checkout path).
+ * - Command nodes invoke `node` from `PATH` directly against this `.ts` entrypoint, assuming Node with
+ *   native TypeScript type stripping enabled (Node >= 22.18 / 23.6; tested on Node 26.15).
+ *
+ * Infrastructure errors (truncated reporter NDJSON, missing/corrupt post-build upstream index or summary,
+ * spawn/signal failures, child timeout, or unexpected uncaught gate exceptions) exit `2` so `verify-cmd`
+ * (`reject_exit_codes: [1]`) never routes crashes back to `implementer` as a test rejection.
+ */
 import { spawn } from "node:child_process";
 import { existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { readUpstreamIndex, resultHash } from "../bootstrap/contracts.ts";
+import { resultHash, type UpstreamIndex } from "../bootstrap/contracts.ts";
 import { errorMessage, isRecord, readRegularJsonNoSymlink, type BootstrapResult } from "../bootstrap/session-store.ts";
+import { evaluateWriteScopePaths, normalizeWriteScopePath } from "../bootstrap/write-scope.ts";
 
 export const SUPPORTED_TEST_RUNNER = "node:test";
+export const PROTECTED_TEST_WRITE_PATHS = ["test/**"] as const;
+export const DEFAULT_TEST_RUN_TIMEOUT_MS = 120_000;
 const REPORTER_PATH = fileURLToPath(new URL("./protected-test-reporter.mjs", import.meta.url));
 const TEST_AUTHOR_NODE_ID = "test-author";
 
@@ -29,7 +46,7 @@ export interface GateOutcome {
 	stderr?: string;
 }
 
-interface ReporterError {
+export interface ReporterError {
 	name?: string;
 	message?: string;
 	code?: string;
@@ -41,7 +58,7 @@ interface ReporterError {
 	};
 }
 
-interface ReporterEventData {
+export interface ReporterEventData {
 	name?: string;
 	file?: string;
 	entryFile?: string;
@@ -62,9 +79,20 @@ interface ReporterEventData {
 	};
 }
 
-interface ReporterEvent {
+export interface ReporterEvent {
 	type: "test:pass" | "test:fail" | "test:summary";
 	data: ReporterEventData;
+}
+
+export interface NodeTestRunResult {
+	exitCode: number | null;
+	signal: NodeJS.Signals | null;
+	timedOut?: boolean;
+	timeoutMs?: number;
+	spawnError?: string;
+	stdout: string;
+	stderr: string;
+	events: ReporterEvent[];
 }
 
 function isInsideDir(rootDir: string, candidatePath: string): boolean {
@@ -75,6 +103,12 @@ function isInsideDir(rootDir: string, candidatePath: string): boolean {
 function resolveProjectTestFile(realProjectCwd: string, rawPath: string): { rel: string; real: string } {
 	if (typeof rawPath !== "string" || !rawPath.trim() || rawPath.includes("\0") || isAbsolute(rawPath)) {
 		throw new Error(`test_files entry ${JSON.stringify(rawPath)} must be a non-empty project-relative path`);
+	}
+	const lexicalRel = normalizeWriteScopePath(realProjectCwd, rawPath, "test_files");
+	if (evaluateWriteScopePaths([lexicalRel], PROTECTED_TEST_WRITE_PATHS).length > 0) {
+		throw new Error(
+			`Declared test file ${JSON.stringify(rawPath)} is outside test-only write scope (${PROTECTED_TEST_WRITE_PATHS.join(", ")})`,
+		);
 	}
 	const joined = resolve(realProjectCwd, rawPath);
 	if (!isInsideDir(realProjectCwd, joined)) {
@@ -91,7 +125,13 @@ function resolveProjectTestFile(realProjectCwd: string, rawPath: string): { rel:
 	if (!isInsideDir(realProjectCwd, real)) {
 		throw new Error(`Declared test file ${JSON.stringify(rawPath)} resolves via symlink outside project_cwd`);
 	}
-	return { rel: relative(realProjectCwd, real).split(sep).join("/"), real };
+	const rel = relative(realProjectCwd, real).split(sep).join("/");
+	if (evaluateWriteScopePaths([rel], PROTECTED_TEST_WRITE_PATHS).length > 0) {
+		throw new Error(
+			`Declared test file ${JSON.stringify(rawPath)} (resolved: ${rel}) is outside test-only write scope (${PROTECTED_TEST_WRITE_PATHS.join(", ")})`,
+		);
+	}
+	return { rel, real };
 }
 
 /** Validate and normalize `test-author`'s `test_files` and `regression_tests` outputs. */
@@ -164,6 +204,25 @@ export function parseTestAuthorProtectedSpec(
 	return { testFiles, resolvedFiles, regressionTests };
 }
 
+function readVerifiedUpstreamIndex(realSessionDir: string, upstreamIndexPath?: string): UpstreamIndex {
+	const indexFile = upstreamIndexPath ? resolve(realSessionDir, upstreamIndexPath) : join(realSessionDir, "upstream-index.json");
+	if (!existsSync(indexFile)) {
+		throw new Error(`Missing upstream-index.json for test-author verification: ${indexFile}`);
+	}
+	if (!isInsideDir(realSessionDir, realpathSync(indexFile))) {
+		throw new Error(`upstream-index.json path escapes session_dir: ${indexFile}`);
+	}
+	const raw = readRegularJsonNoSymlink<unknown>(indexFile, "upstream-index.json");
+	if (!isRecord(raw) || raw.version !== 2 || !Array.isArray(raw.entries)) {
+		throw new Error(`Unsupported or malformed upstream-index.json at ${indexFile}`);
+	}
+	return raw as unknown as UpstreamIndex;
+}
+
+/**
+ * Resolve `test-author` outputs while always verifying `result_hash` against `upstream-index.json`
+ * (using `options.upstreamIndexPath` when provided; failing closed if the index or hash is absent).
+ */
 function readVerifiedTestAuthorOutputs(options: {
 	mode: "pre-build" | "post-build";
 	sessionDir: string;
@@ -172,7 +231,6 @@ function readVerifiedTestAuthorOutputs(options: {
 }): Record<string, unknown> | undefined {
 	const realSessionDir = realpathSync(options.sessionDir);
 	let resultFilePath: string | undefined;
-	let expectedHash: string | undefined;
 
 	if (options.mode === "pre-build" && options.predecessorPathsJson) {
 		const predMap = JSON.parse(options.predecessorPathsJson) as unknown;
@@ -181,19 +239,18 @@ function readVerifiedTestAuthorOutputs(options: {
 		}
 	}
 
-	const indexFile = options.upstreamIndexPath ?? join(realSessionDir, "upstream-index.json");
-	if (existsSync(indexFile)) {
-		const index = readUpstreamIndex(realSessionDir);
-		const entry = index?.entries.findLast(item => item.node_id === TEST_AUTHOR_NODE_ID);
-		if (entry) {
-			if (entry.status !== "success") {
-				throw new Error(`test-author did not succeed (status: ${entry.status})`);
-			}
-			if (!resultFilePath) resultFilePath = entry.result_path;
-			expectedHash = entry.result_hash;
-		}
+	const index = readVerifiedUpstreamIndex(realSessionDir, options.upstreamIndexPath);
+	const entry = index.entries.findLast(item => item.node_id === TEST_AUTHOR_NODE_ID);
+	if (!entry) {
+		throw new Error("Missing test-author entry in upstream-index.json");
 	}
-
+	if (entry.status !== "success") {
+		throw new Error(`test-author did not succeed (status: ${entry.status})`);
+	}
+	if (typeof entry.result_hash !== "string" || !entry.result_hash) {
+		throw new Error("test-author entry in upstream-index.json is missing result_hash");
+	}
+	if (!resultFilePath) resultFilePath = entry.result_path;
 	if (!resultFilePath) {
 		throw new Error("Missing test-author result path");
 	}
@@ -208,23 +265,36 @@ function readVerifiedTestAuthorOutputs(options: {
 	if (!completion?.result || completion.result.status !== "success") {
 		throw new Error(`test-author result is not successful (status: ${completion?.result?.status ?? "missing"})`);
 	}
-	if (expectedHash && resultHash(completion.result) !== expectedHash) {
+	if (resultHash(completion.result) !== entry.result_hash) {
 		throw new Error("test-author result hash mismatch against upstream-index.json");
 	}
 	return completion.result.outputs;
 }
 
+/** Parse structured NDJSON events emitted by `protected-test-reporter.mjs`. */
+export function parseReporterEvents(raw: string): ReporterEvent[] {
+	const events: ReporterEvent[] = [];
+	for (const line of raw.split(/\r?\n/)) {
+		const trimmed = line.trim();
+		if (!trimmed) continue;
+		const parsed = JSON.parse(trimmed) as unknown;
+		if (!isRecord(parsed) || typeof parsed.type !== "string" || !isRecord(parsed.data)) {
+			throw new Error(`Malformed reporter event record: ${trimmed.slice(0, 120)}`);
+		}
+		events.push(parsed as unknown as ReporterEvent);
+	}
+	return events;
+}
+
 async function execNodeTestRunner(
 	projectCwd: string,
 	testFiles: string[],
-): Promise<{
-	exitCode: number | null;
-	signal: NodeJS.Signals | null;
-	spawnError?: string;
-	stdout: string;
-	stderr: string;
-	events: ReporterEvent[];
-}> {
+	options?: { reporterPath?: string; timeoutMs?: number },
+): Promise<NodeTestRunResult> {
+	const reporterPath = options?.reporterPath ?? REPORTER_PATH;
+	const timeoutMs = options?.timeoutMs !== undefined && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+		? Math.floor(options.timeoutMs)
+		: DEFAULT_TEST_RUN_TIMEOUT_MS;
 	const tempDir = mkdtempSync(join(tmpdir(), "protected-test-gate-"));
 	const eventsFile = join(tempDir, "events.ndjson");
 	try {
@@ -232,17 +302,51 @@ async function execNodeTestRunner(
 		delete childEnv.NODE_TEST_CONTEXT;
 		const args = [
 			"--test",
-			`--test-reporter=${REPORTER_PATH}`,
+			`--test-reporter=${reporterPath}`,
 			`--test-reporter-destination=${eventsFile}`,
 			"--test-reporter=spec",
 			"--test-reporter-destination=stdout",
 			...testFiles,
 		];
-		const run = await new Promise<{ exitCode: number | null; signal: NodeJS.Signals | null; spawnError?: string; stdout: string; stderr: string }>(resolveRun => {
+		const run = await new Promise<{
+			exitCode: number | null;
+			signal: NodeJS.Signals | null;
+			timedOut: boolean;
+			spawnError?: string;
+			stdout: string;
+			stderr: string;
+		}>(resolveRun => {
 			let stdout = "";
 			let stderr = "";
 			let spawnError: string | undefined;
-			let child;
+			let timedOut = false;
+			let settled = false;
+			let killTimer: NodeJS.Timeout | undefined;
+			let child: ReturnType<typeof spawn> | undefined;
+			const finish = (result: {
+				exitCode: number | null;
+				signal: NodeJS.Signals | null;
+				timedOut: boolean;
+				spawnError?: string;
+				stdout: string;
+				stderr: string;
+			}) => {
+				if (settled) return;
+				settled = true;
+				clearTimeout(timeoutTimer);
+				if (killTimer) clearTimeout(killTimer);
+				resolveRun(result);
+			};
+
+			const timeoutTimer = setTimeout(() => {
+				timedOut = true;
+				try { child?.kill("SIGTERM"); } catch { /* ignore */ }
+				killTimer = setTimeout(() => {
+					try { child?.kill("SIGKILL"); } catch { /* ignore */ }
+				}, 500);
+				killTimer.unref();
+			}, timeoutMs);
+
 			try {
 				child = spawn(process.execPath, args, {
 					cwd: projectCwd,
@@ -251,30 +355,24 @@ async function execNodeTestRunner(
 					stdio: ["ignore", "pipe", "pipe"],
 				});
 			} catch (error) {
-				resolveRun({ exitCode: null, signal: null, spawnError: errorMessage(error), stdout, stderr });
+				finish({ exitCode: null, signal: null, timedOut: false, spawnError: errorMessage(error), stdout, stderr });
 				return;
 			}
 			child.stdout?.on("data", (chunk: Buffer) => { stdout += chunk.toString("utf8"); });
 			child.stderr?.on("data", (chunk: Buffer) => { stderr += chunk.toString("utf8"); });
 			child.on("error", err => {
 				spawnError = errorMessage(err);
-				resolveRun({ exitCode: null, signal: null, spawnError, stdout, stderr });
+				finish({ exitCode: null, signal: null, timedOut, spawnError, stdout, stderr });
 			});
 			child.on("close", (exitCode, signal) => {
-				resolveRun({ exitCode, signal, spawnError, stdout, stderr });
+				finish({ exitCode, signal, timedOut, spawnError, stdout, stderr });
 			});
 		});
 
-		const events: ReporterEvent[] = [];
-		if (existsSync(eventsFile)) {
-			const raw = readFileSync(eventsFile, "utf8");
-			for (const line of raw.split(/\r?\n/)) {
-				const trimmed = line.trim();
-				if (!trimmed) continue;
-				events.push(JSON.parse(trimmed) as ReporterEvent);
-			}
-		}
-		return { ...run, events };
+		const events = existsSync(eventsFile)
+			? parseReporterEvents(readFileSync(eventsFile, "utf8"))
+			: [];
+		return { ...run, timeoutMs, events };
 	} finally {
 		rmSync(tempDir, { recursive: true, force: true });
 	}
@@ -291,7 +389,7 @@ function normalizeEventEntryFile(ev: ReporterEvent): string | undefined {
 
 function isAssertionError(error: ReporterError | undefined): boolean {
 	if (!error || error.failureType !== "testCodeFailure") return false;
-	return error.cause?.code === "ERR_ASSERTION" || error.cause?.name === "AssertionError";
+	return error.cause?.code === "ERR_ASSERTION" && error.cause?.name === "AssertionError";
 }
 
 function matchesSpecEntry(
@@ -306,13 +404,18 @@ function matchesSpecEntry(
 	return expectedReal !== undefined && normalizeEventEntryFile(ev) === expectedReal;
 }
 
-function classifyPreBuildRun(
+/** Classify a `pre-build` runner execution against `test-author`'s declared regression specs. */
+export function classifyPreBuildRun(
 	spec: ProtectedTestSpec,
-	run: Awaited<ReturnType<typeof execNodeTestRunner>>,
+	run: NodeTestRunResult,
 ): GateOutcome {
+	if (run.timedOut) {
+		const msg = `Protected test runner timed out after ${run.timeoutMs ?? DEFAULT_TEST_RUN_TIMEOUT_MS}ms during pre-build check`;
+		return { exitCode: 2, message: msg, stderr: [msg, run.stderr.trim()].filter(Boolean).join("\n") };
+	}
 	if (run.spawnError || run.signal !== null) {
-		const msg = `BLOCKED: ${SUPPORTED_TEST_RUNNER} failed to run (${run.spawnError ?? `signal ${run.signal}`})`;
-		return { exitCode: 1, message: msg, stderr: [msg, run.stderr.trim()].filter(Boolean).join("\n") };
+		const msg = `Protected test runner failed (${run.spawnError ?? `signal ${run.signal}`})`;
+		return { exitCode: 2, message: msg, stderr: [msg, run.stderr.trim()].filter(Boolean).join("\n") };
 	}
 
 	const fileLevelFailure = run.events.find(ev => ev.type === "test:fail" && !ev.data.entryFile);
@@ -397,10 +500,15 @@ function classifyPreBuildRun(
 	};
 }
 
-function classifyPostBuildRun(
+/** Classify a `post-build` runner execution over `test-author`'s declared protected test files. */
+export function classifyPostBuildRun(
 	spec: ProtectedTestSpec,
-	run: Awaited<ReturnType<typeof execNodeTestRunner>>,
+	run: NodeTestRunResult,
 ): GateOutcome {
+	if (run.timedOut) {
+		const msg = `Protected test runner timed out after ${run.timeoutMs ?? DEFAULT_TEST_RUN_TIMEOUT_MS}ms`;
+		return { exitCode: 2, message: msg, stderr: [msg, run.stderr.trim()].filter(Boolean).join("\n") };
+	}
 	if (run.spawnError || run.signal !== null) {
 		const msg = `Protected test runner failed (${run.spawnError ?? `signal ${run.signal}`})`;
 		return { exitCode: 2, message: msg, stderr: [msg, run.stderr.trim()].filter(Boolean).join("\n") };
@@ -430,11 +538,11 @@ function classifyPostBuildRun(
 
 	const counts = overallSummary.data.counts;
 	if (run.exitCode !== 0 || !overallSummary.data.success || (counts.tests ?? 0) === 0 || (counts.failed ?? 0) > 0 || (counts.cancelled ?? 0) > 0) {
-		const msg = `Protected test suite failed (${counts.passed ?? 0} passed, ${counts.failed ?? 0} failed, ${counts.tests ?? 0} total)`;
+		const msg = `Declared protected test file(s) failed (${counts.passed ?? 0} passed, ${counts.failed ?? 0} failed, ${counts.tests ?? 0} total)`;
 		return { exitCode: 1, message: msg, stderr: [msg, run.stderr.trim()].filter(Boolean).join("\n"), stdout: run.stdout };
 	}
 
-	const msg = `All ${counts.tests} protected test(s) passed`;
+	const msg = `All ${counts.tests} test(s) across ${spec.testFiles.length} declared protected test file(s) passed`;
 	return {
 		exitCode: 0,
 		message: msg,
@@ -458,6 +566,8 @@ export async function runProtectedTestGate(options: {
 	sessionDir: string;
 	upstreamIndexPath?: string;
 	predecessorPathsJson?: string;
+	reporterPath?: string;
+	timeoutMs?: number;
 }): Promise<GateOutcome> {
 	let spec: ProtectedTestSpec;
 	try {
@@ -472,37 +582,56 @@ export async function runProtectedTestGate(options: {
 		return { exitCode: options.mode === "pre-build" ? 1 : 2, message: msg, stderr: msg };
 	}
 
-	const run = await execNodeTestRunner(options.projectCwd, spec.testFiles);
-	return options.mode === "pre-build"
-		? classifyPreBuildRun(spec, run)
-		: classifyPostBuildRun(spec, run);
+	try {
+		const run = await execNodeTestRunner(options.projectCwd, spec.testFiles, {
+			reporterPath: options.reporterPath,
+			timeoutMs: options.timeoutMs,
+		});
+		return options.mode === "pre-build"
+			? classifyPreBuildRun(spec, run)
+			: classifyPostBuildRun(spec, run);
+	} catch (error) {
+		const msg = `Protected test gate internal error: ${errorMessage(error)}`;
+		return { exitCode: 2, message: msg, stderr: msg };
+	}
 }
 
 async function main(argv: string[]): Promise<number> {
-	const modeIdx = argv.indexOf("--mode");
-	const mode = modeIdx >= 0 ? argv[modeIdx + 1] : undefined;
-	if (mode !== "pre-build" && mode !== "post-build") {
-		process.stderr.write("Usage: protected-test-gate.ts --mode <pre-build|post-build>\n");
+	try {
+		const modeIdx = argv.indexOf("--mode");
+		const mode = modeIdx >= 0 ? argv[modeIdx + 1] : undefined;
+		if (mode !== "pre-build" && mode !== "post-build") {
+			process.stderr.write("Usage: protected-test-gate.ts --mode <pre-build|post-build>\n");
+			return 2;
+		}
+		const projectCwd = process.env.BOOTSTRAP_PROJECT_CWD ?? process.cwd();
+		const sessionDir = process.env.BOOTSTRAP_SESSION_DIR;
+		if (!sessionDir) {
+			process.stderr.write("BOOTSTRAP_SESSION_DIR is required\n");
+			return 2;
+		}
+		const outcome = await runProtectedTestGate({
+			mode,
+			projectCwd,
+			sessionDir,
+			upstreamIndexPath: process.env.BOOTSTRAP_UPSTREAM_INDEX_PATH,
+			predecessorPathsJson: process.env.BOOTSTRAP_PREDECESSOR_PATHS,
+		});
+		if (outcome.stdout) process.stdout.write(outcome.stdout.endsWith("\n") ? outcome.stdout : `${outcome.stdout}\n`);
+		if (outcome.stderr) process.stderr.write(outcome.stderr.endsWith("\n") ? outcome.stderr : `${outcome.stderr}\n`);
+		return outcome.exitCode;
+	} catch (error) {
+		process.stderr.write(`Protected test gate internal error: ${errorMessage(error)}\n`);
 		return 2;
 	}
-	const projectCwd = process.env.BOOTSTRAP_PROJECT_CWD ?? process.cwd();
-	const sessionDir = process.env.BOOTSTRAP_SESSION_DIR;
-	if (!sessionDir) {
-		process.stderr.write("BOOTSTRAP_SESSION_DIR is required\n");
-		return 2;
-	}
-	const outcome = await runProtectedTestGate({
-		mode,
-		projectCwd,
-		sessionDir,
-		upstreamIndexPath: process.env.BOOTSTRAP_UPSTREAM_INDEX_PATH,
-		predecessorPathsJson: process.env.BOOTSTRAP_PREDECESSOR_PATHS,
-	});
-	if (outcome.stdout) process.stdout.write(outcome.stdout.endsWith("\n") ? outcome.stdout : `${outcome.stdout}\n`);
-	if (outcome.stderr) process.stderr.write(outcome.stderr.endsWith("\n") ? outcome.stderr : `${outcome.stderr}\n`);
-	return outcome.exitCode;
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url))) {
-	process.exitCode = await main(process.argv.slice(2));
+	main(process.argv.slice(2)).then(
+		code => { process.exitCode = code; },
+		error => {
+			process.stderr.write(`Protected test gate internal error: ${errorMessage(error)}\n`);
+			process.exitCode = 2;
+		},
+	);
 }
