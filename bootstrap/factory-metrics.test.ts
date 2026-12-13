@@ -557,8 +557,13 @@ function snapshotDirDigests(dir: string): Record<string, string> {
 	for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
 		const full = join(dir, entry.name);
 		if (entry.isDirectory()) {
-			for (const [k, v] of Object.entries(snapshotDirDigests(full))) {
-				out[`${entry.name}/${k}`] = v;
+			const nested = snapshotDirDigests(full);
+			if (Object.keys(nested).length === 0) {
+				out[`${entry.name}/`] = "<empty-dir>";
+			} else {
+				for (const [k, v] of Object.entries(nested)) {
+					out[`${entry.name}/${k}`] = v;
+				}
 			}
 		} else if (entry.isFile()) {
 			out[entry.name] = createHash("sha256").update(readFileSync(full)).digest("hex");
@@ -1043,6 +1048,7 @@ test("run-evidence metrics match prepared upstream-index, result files, steering
 				completed_at: "2026-12-13T11:03:00.000Z",
 				result_path: join(checkout, ".pi", "agent-sessions", "run-ev-1", "review.result.json"),
 				result_hash: "h3",
+				verification: [],
 			},
 		],
 		results: [
@@ -1142,6 +1148,7 @@ test("run-evidence metrics match prepared upstream-index, result files, steering
 				completed_at: "2026-12-13T11:11:00.000Z",
 				result_path: join(checkout, ".pi", "agent-sessions", "run-ev-2", "review.result.json"),
 				result_hash: "h22",
+				verification: [],
 			},
 			{
 				node_id: "build",
@@ -1153,6 +1160,7 @@ test("run-evidence metrics match prepared upstream-index, result files, steering
 				completed_at: "2026-12-13T11:12:00.000Z",
 				result_path: join(checkout, ".pi", "agent-sessions", "run-ev-2", "build.a2.result.json"),
 				result_hash: "h23",
+				verification: [],
 			},
 			{
 				kind: "command",
@@ -1176,6 +1184,7 @@ test("run-evidence metrics match prepared upstream-index, result files, steering
 				completed_at: "2026-12-13T11:14:00.000Z",
 				result_path: join(checkout, ".pi", "agent-sessions", "run-ev-2", "review.a2.result.json"),
 				result_hash: "h25",
+				verification: [],
 			},
 		],
 		results: [
@@ -1265,6 +1274,7 @@ test("run-evidence metrics match prepared upstream-index, result files, steering
 				completed_at: "2026-12-13T11:20:00.000Z",
 				result_path: join(checkout, ".pi", "agent-sessions", "run-ev-3", "review.result.json"),
 				result_hash: "h31",
+				verification: [],
 			},
 		],
 		results: [
@@ -1289,92 +1299,64 @@ test("run-evidence metrics match prepared upstream-index, result files, steering
 		],
 	});
 
-	const projection = projectFactoryMetrics(
-		{
-			factory: { factory_id: "fac_ev", name: "evidence-factory" },
-			queue: [
-				{ input_id: "in_1", accepted_at: "2026-12-13T11:00:00.000Z", disposition: "settled" },
-				{ input_id: "in_2", accepted_at: "2026-12-13T11:09:00.000Z", disposition: "settled" },
-				{ input_id: "in_3", accepted_at: "2026-12-13T11:19:00.000Z", disposition: "settled" },
-			],
-			attempts: [
-				{
-					attempt_id: "att_1",
-					input_id: "in_1",
-					task_id: "run-ev-1",
-					canonical_checkout: checkout,
-					bound_version: "v1",
-					state: "settled",
-					release_authorized: true,
-					release_authorized_at: "2026-12-13T11:00:10.000Z",
-					created_at: "2026-12-13T11:00:05.000Z",
-					updated_at: "2026-12-13T11:03:00.000Z",
-					settlement: { settled_at: "2026-12-13T11:03:00.000Z" },
-				},
-				{
-					attempt_id: "att_2",
-					input_id: "in_2",
-					task_id: "run-ev-2",
-					canonical_checkout: checkout,
-					bound_version: "v2",
-					state: "settled",
-					release_authorized: true,
-					release_authorized_at: "2026-12-13T11:09:10.000Z",
-					created_at: "2026-12-13T11:09:05.000Z",
-					updated_at: "2026-12-13T11:14:00.000Z",
-					settlement: { settled_at: "2026-12-13T11:14:00.000Z" },
-				},
-				{
-					attempt_id: "att_3",
-					input_id: "in_3",
-					task_id: "run-ev-3",
-					canonical_checkout: checkout,
-					bound_version: "v2",
-					state: "settled",
-					release_authorized: true,
-					release_authorized_at: "2026-12-13T11:19:10.000Z",
-					created_at: "2026-12-13T11:19:05.000Z",
-					updated_at: "2026-12-13T11:20:00.000Z",
-					settlement: { settled_at: "2026-12-13T11:20:00.000Z" },
-				},
-			],
-			capacity: {},
-			head_status: { eligible: false, blocking_kind: "empty" },
-			requests: [
-				{ request_id: "dir_1", attempt_id: "att_2", reconciliation: "resolved" },
-			],
-		},
-		{ now: "2026-12-13T12:00:00.000Z" },
-	);
-
-	// Snapshot session dir digests to prove projection performs zero writes.
+	// Snapshot session dir digests BEFORE projecting the full fixture set to prove zero writes.
 	const beforeSnap = snapshotDirDigests(checkout);
-	const projection2 = projectFactoryMetrics(
-		{
-			factory: { factory_id: "fac_ev", name: "evidence-factory" },
-			queue: [],
-			attempts: [
-				{
-					attempt_id: "att_1",
-					input_id: "in_1",
-					task_id: "run-ev-1",
-					canonical_checkout: checkout,
-					bound_version: "v1",
-					state: "settled",
-					release_authorized: true,
-					release_authorized_at: "2026-12-13T11:00:10.000Z",
-					created_at: "2026-12-13T11:00:05.000Z",
-					updated_at: "2026-12-13T11:03:00.000Z",
-				},
-			],
-			capacity: {},
-			head_status: { eligible: false, blocking_kind: "empty" },
-			requests: [],
-		},
-		{ now: "2026-12-13T12:00:00.000Z" },
-	);
-	assert.deepEqual(snapshotDirDigests(checkout), beforeSnap, "evidence projection must not write to session directories");
-	assert.equal(projection2.metrics.human_intervention_rate.numerator, 1);
+	const fullSource = {
+		factory: { factory_id: "fac_ev", name: "evidence-factory" },
+		queue: [
+			{ input_id: "in_1", accepted_at: "2026-12-13T11:00:00.000Z", disposition: "settled" },
+			{ input_id: "in_2", accepted_at: "2026-12-13T11:09:00.000Z", disposition: "settled" },
+			{ input_id: "in_3", accepted_at: "2026-12-13T11:19:00.000Z", disposition: "settled" },
+		],
+		attempts: [
+			{
+				attempt_id: "att_1",
+				input_id: "in_1",
+				task_id: "run-ev-1",
+				canonical_checkout: checkout,
+				bound_version: "v1",
+				state: "settled",
+				release_authorized: true,
+				release_authorized_at: "2026-12-13T11:00:10.000Z",
+				created_at: "2026-12-13T11:00:05.000Z",
+				updated_at: "2026-12-13T11:03:00.000Z",
+				settlement: { settled_at: "2026-12-13T11:03:00.000Z" },
+			},
+			{
+				attempt_id: "att_2",
+				input_id: "in_2",
+				task_id: "run-ev-2",
+				canonical_checkout: checkout,
+				bound_version: "v2",
+				state: "settled",
+				release_authorized: true,
+				release_authorized_at: "2026-12-13T11:09:10.000Z",
+				created_at: "2026-12-13T11:09:05.000Z",
+				updated_at: "2026-12-13T11:14:00.000Z",
+				settlement: { settled_at: "2026-12-13T11:14:00.000Z" },
+			},
+			{
+				attempt_id: "att_3",
+				input_id: "in_3",
+				task_id: "run-ev-3",
+				canonical_checkout: checkout,
+				bound_version: "v2",
+				state: "settled",
+				release_authorized: true,
+				release_authorized_at: "2026-12-13T11:19:10.000Z",
+				created_at: "2026-12-13T11:19:05.000Z",
+				updated_at: "2026-12-13T11:20:00.000Z",
+				settlement: { settled_at: "2026-12-13T11:20:00.000Z" },
+			},
+		],
+		capacity: {},
+		head_status: { eligible: false, blocking_kind: "empty" },
+		requests: [
+			{ request_id: "dir_1", attempt_id: "att_2", reconciliation: "resolved" },
+		],
+	};
+	const projection = projectFactoryMetrics(fullSource, { now: "2026-12-13T12:00:00.000Z" });
+	assert.deepEqual(snapshotDirDigests(checkout), beforeSnap, "evidence projection must not write to session directories or create empty dirs");
 
 	// All 4 run-evidence metrics carry tier: "run_evidence".
 	for (const key of ["first_pass_approval_rate", "rollbacks_per_bound_version", "check_and_command_failure_rate", "human_intervention_rate"] as const) {
@@ -1563,4 +1545,356 @@ test("run-evidence metrics bucket removed sessions, uncertain runs, and damaged 
 	assert.equal(projection.metrics.check_and_command_failure_rate.value, null);
 	const report = formatFactoryMetricsReport(projection);
 	assert.match(report, /Check and command failure rate: evidence unavailable/);
+});
+
+test("B1: malformed upstream-index verification shapes never throw or produce phantom checks", t => {
+	const root = mkdtempSync(join(tmpdir(), "bootstrap-factory-metrics-b1-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const checkout = join(root, "repo");
+	mkdirSync(checkout, { recursive: true });
+	const paneManifest: BootstrapManifest["pane_manifest"] = [
+		{ instance_id: "build", node_id: "build", persona_name: "builder", kind: "agent", attempt_id: "build.1", depends_on: [] },
+	] as BootstrapManifest["pane_manifest"];
+
+	const cases: Array<{ id: string; verification: unknown }> = [
+		{ id: "run-b1-obj", verification: { result: "fail" } },
+		{ id: "run-b1-null", verification: [null] },
+		{ id: "run-b1-str", verification: "fail" },
+	];
+	for (const c of cases) {
+		writePreparedRun({
+			checkout,
+			taskId: c.id,
+			paneManifest,
+			entries: [
+				{
+					node_id: "build",
+					instance_id: "build",
+					persona_name: "builder",
+					attempt_id: "build.1",
+					status: "success",
+					summary: "ok",
+					completed_at: "2026-12-13T11:00:00.000Z",
+					result_path: join(checkout, ".pi", "agent-sessions", c.id, "build.result.json"),
+					result_hash: "h-b1",
+					verification: c.verification as UpstreamIndex["entries"][number]["verification"],
+				},
+			],
+		});
+	}
+
+	const projection = projectFactoryMetrics({
+		factory: { factory_id: "fac_b1", name: "b1-factory" },
+		queue: [],
+		attempts: cases.map((c, idx) => ({
+			attempt_id: `att_b1_${idx}`,
+			input_id: `in_b1_${idx}`,
+			task_id: c.id,
+			canonical_checkout: checkout,
+			bound_version: "v1",
+			state: "settled",
+			release_authorized: true,
+			release_authorized_at: "2026-12-13T11:00:00.000Z",
+			created_at: "2026-12-13T11:00:00.000Z",
+			updated_at: "2026-12-13T11:01:00.000Z",
+		})),
+		capacity: {},
+		head_status: { eligible: false, blocking_kind: "empty" },
+		requests: [],
+	});
+
+	assert.equal(projection.metrics.check_and_command_failure_rate.status, "evidence_unavailable");
+	assert.equal(projection.metrics.check_and_command_failure_rate.denominator, 0);
+	assert.deepEqual(projection.metrics.check_and_command_failure_rate.unavailable_by_reason, { corrupt_upstream_index: 3 });
+	assert.deepEqual(projection.metrics.first_pass_approval_rate.unavailable_by_reason, { corrupt_upstream_index: 3 });
+	assert.deepEqual(projection.metrics.rollbacks_per_bound_version.unavailable_by_reason, { corrupt_upstream_index: 3 });
+});
+
+test("S1 & S2: in-flight attempts report not_settled and missing agent result file is never dropped", t => {
+	const root = mkdtempSync(join(tmpdir(), "bootstrap-factory-metrics-s1s2-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const checkout = join(root, "repo");
+	mkdirSync(checkout, { recursive: true });
+	const paneManifest: BootstrapManifest["pane_manifest"] = [
+		{ instance_id: "build", node_id: "build", persona_name: "builder", kind: "agent", attempt_id: "build.1", depends_on: [] },
+		{ instance_id: "lint", node_id: "lint", persona_name: "linter", kind: "agent", attempt_id: "lint.1", depends_on: ["build"] },
+	] as BootstrapManifest["pane_manifest"];
+
+	// Partial in-flight run (1 of 2 nodes done, state: "released").
+	writePreparedRun({
+		checkout,
+		taskId: "run-inflight-partial",
+		paneManifest,
+		entries: [
+			{
+				node_id: "build",
+				instance_id: "build",
+				persona_name: "builder",
+				attempt_id: "build.1",
+				status: "success",
+				summary: "done",
+				completed_at: "2026-12-13T11:00:00.000Z",
+				result_path: join(checkout, ".pi", "agent-sessions", "run-inflight-partial", "build.result.json"),
+				result_hash: "h-ip",
+				verification: [],
+			},
+		],
+	});
+
+	// Just-launched in-flight run (no upstream-index.json yet).
+	const launchDir = join(checkout, ".pi", "agent-sessions", "run-inflight-new");
+	mkdirSync(launchDir, { recursive: true });
+	atomicJson(join(launchDir, "manifest.json"), {
+		version: 2,
+		task_id: "run-inflight-new",
+		token: "tok-new",
+		topology: "team",
+		project_cwd: checkout,
+		session_dir: launchDir,
+		created_at: "2026-12-13T11:00:00.000Z",
+		status: "applied",
+		phase: "released",
+		host_backend: "herdr",
+		workspace_id: "ws-1",
+		pane_manifest: paneManifest,
+	} satisfies BootstrapManifest, true);
+
+	// Settled run with an agent entry lacking verification AND missing result file (S2).
+	writePreparedRun({
+		checkout,
+		taskId: "run-s2-missing-res",
+		paneManifest: [paneManifest[0]],
+		entries: [
+			{
+				node_id: "build",
+				instance_id: "build",
+				persona_name: "builder",
+				attempt_id: "build.1",
+				status: "success",
+				summary: "done",
+				completed_at: "2026-12-13T11:00:00.000Z",
+				result_path: join(checkout, ".pi", "agent-sessions", "run-s2-missing-res", "build.result.json"),
+				result_hash: "h-s2",
+			},
+		],
+	});
+
+	const projection = projectFactoryMetrics({
+		factory: { factory_id: "fac_s1s2", name: "s1s2-factory" },
+		queue: [],
+		attempts: [
+			{
+				attempt_id: "att_partial",
+				input_id: "in_partial",
+				task_id: "run-inflight-partial",
+				canonical_checkout: checkout,
+				bound_version: "v1",
+				state: "released",
+				release_authorized: true,
+				release_authorized_at: "2026-12-13T11:00:00.000Z",
+				created_at: "2026-12-13T11:00:00.000Z",
+				updated_at: "2026-12-13T11:01:00.000Z",
+			},
+			{
+				attempt_id: "att_new",
+				input_id: "in_new",
+				task_id: "run-inflight-new",
+				canonical_checkout: checkout,
+				bound_version: "v1",
+				state: "released",
+				release_authorized: true,
+				release_authorized_at: "2026-12-13T11:00:00.000Z",
+				created_at: "2026-12-13T11:00:00.000Z",
+				updated_at: "2026-12-13T11:01:00.000Z",
+			},
+			{
+				attempt_id: "att_s2",
+				input_id: "in_s2",
+				task_id: "run-s2-missing-res",
+				canonical_checkout: checkout,
+				bound_version: "v1",
+				state: "settled",
+				release_authorized: true,
+				release_authorized_at: "2026-12-13T11:00:00.000Z",
+				created_at: "2026-12-13T11:00:00.000Z",
+				updated_at: "2026-12-13T11:01:00.000Z",
+			},
+		],
+		capacity: {},
+		head_status: { eligible: false, blocking_kind: "empty" },
+		requests: [],
+	});
+
+	// S1: both in-flight runs report not_settled (never clean, never missing_upstream_index).
+	assert.deepEqual(projection.metrics.first_pass_approval_rate.unavailable_by_reason, { not_settled: 2 });
+	assert.equal(projection.metrics.first_pass_approval_rate.denominator, 1);
+	assert.deepEqual(projection.metrics.rollbacks_per_bound_version.unavailable_by_reason, { not_settled: 2 });
+	// S2: run-s2-missing-res is counted as 1 unavailable run under missing_result_file, not silently dropped.
+	assert.deepEqual(projection.metrics.check_and_command_failure_rate.unavailable_by_reason, {
+		not_settled: 2,
+		missing_result_file: 1,
+	});
+	assert.equal(projection.metrics.check_and_command_failure_rate.status, "evidence_unavailable");
+});
+
+test("isolated unavailability paths kill M1/M2/M3/M8/M10/M11/M15/M16 and N4", t => {
+	const root = mkdtempSync(join(tmpdir(), "bootstrap-factory-metrics-mutants-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const checkout = join(root, "repo");
+	mkdirSync(checkout, { recursive: true });
+	const paneManifest: BootstrapManifest["pane_manifest"] = [
+		{ instance_id: "build", node_id: "build", persona_name: "builder", kind: "agent", attempt_id: "build.1", depends_on: [] },
+		{ instance_id: "review", node_id: "review", persona_name: "reviewer", kind: "agent", attempt_id: "review.1", depends_on: ["build"] },
+	] as BootstrapManifest["pane_manifest"];
+	const reviewPlan: BootstrapManifest["review_plan"] = {
+		max_total_attempts: 6,
+		max_total_attempts_source: "built-in",
+		node_count: 2,
+		loops: [{
+			reviewer: "review",
+			target: "build",
+			members: ["build", "review"],
+			field: "verdict",
+			approve: "approve",
+			reject: "reject",
+			max_revisions: 2,
+			on_exhausted: "needs_attention",
+		}],
+	};
+	const makeAttempt = (id: string, taskId: string, extra?: Record<string, unknown>) => ({
+		attempt_id: id,
+		input_id: `in_${id}`,
+		task_id: taskId,
+		canonical_checkout: checkout,
+		bound_version: "v1",
+		state: "settled",
+		release_authorized: true,
+		release_authorized_at: "2026-12-13T11:00:00.000Z",
+		created_at: "2026-12-13T11:00:00.000Z",
+		updated_at: "2026-12-13T11:01:00.000Z",
+		...extra,
+	});
+	const base = (attempts: ReturnType<typeof makeAttempt>[], extra?: { requests?: Array<{ request_id: string; attempt_id?: string; reconciliation?: string }>; steering_runs?: Array<{ task_id: string; attempt_id: string; steering: { available: true; total_notes: number; displayed_notes: number; truncated: false; pending_count: 0; consumed_count: 0; cancelled_count: 0; unconsumed_count: 0; nodes: []; notes: [] } | { available: false; unavailable_reason: "session_dir_removed" } }> }) =>
+		projectFactoryMetrics({
+			factory: { factory_id: "fac_m", name: "mutant-factory" },
+			queue: [],
+			attempts,
+			capacity: {},
+			head_status: { eligible: false, blocking_kind: "empty" },
+			requests: extra?.requests ?? [],
+			...(extra?.steering_runs ? { steering_runs: extra.steering_runs } : {}),
+		});
+
+	// M1: attempt.run.session_dir_removed=true WITH valid dir on disk.
+	writePreparedRun({ checkout, taskId: "run-m1", paneManifest: [paneManifest[0]], entries: [] });
+	const m1 = base([makeAttempt("att_m1", "run-m1", { run: { session_dir_removed: true } })]);
+	assert.deepEqual(m1.metrics.first_pass_approval_rate.unavailable_by_reason, { session_dir_removed: 1 });
+	assert.deepEqual(m1.metrics.human_intervention_rate.unavailable_by_reason, { session_dir_removed: 1 });
+
+	// M2 + S5: manifest.session_dir_removed=true WITH dir on disk and attempt flag unset.
+	writePreparedRun({ checkout, taskId: "run-m2", paneManifest: [paneManifest[0]], manifestOverrides: { session_dir_removed: true }, entries: [] });
+	const m2 = base([makeAttempt("att_m2", "run-m2")]);
+	assert.deepEqual(m2.metrics.first_pass_approval_rate.unavailable_by_reason, { session_dir_removed: 1 });
+	assert.deepEqual(m2.metrics.rollbacks_per_bound_version.unavailable_by_reason, { session_dir_removed: 1 });
+	assert.deepEqual(m2.metrics.check_and_command_failure_rate.unavailable_by_reason, { session_dir_removed: 1 });
+	assert.deepEqual(m2.metrics.human_intervention_rate.unavailable_by_reason, { session_dir_removed: 1 });
+
+	// M3: missing session dir on disk with NO flags set.
+	const m3 = base([makeAttempt("att_m3", "run-m3-absent")]);
+	assert.deepEqual(m3.metrics.first_pass_approval_rate.unavailable_by_reason, { session_dir_removed: 1 });
+	assert.deepEqual(m3.metrics.human_intervention_rate.unavailable_by_reason, { session_dir_removed: 1 });
+
+	// M8: projected steering_runs is honoured even when no steering dir exists on disk.
+	writePreparedRun({ checkout, taskId: "run-m8", paneManifest: [paneManifest[0]], entries: [] });
+	const m8 = base([makeAttempt("att_m8", "run-m8")], {
+		steering_runs: [{
+			task_id: "run-m8",
+			attempt_id: "att_m8",
+			steering: { available: true, total_notes: 2, displayed_notes: 0, truncated: false, pending_count: 0, consumed_count: 0, cancelled_count: 0, unconsumed_count: 0, nodes: [], notes: [] },
+		}],
+	});
+	assert.equal(m8.metrics.human_intervention_rate.numerator, 1);
+	assert.equal(m8.metrics.human_intervention_rate.denominator, 1);
+	assert.equal(m8.metrics.human_intervention_rate.steering_note_count, 2);
+
+	// M10: uncertain direction request buckets human_intervention_rate as uncertain.
+	const m10 = base([makeAttempt("att_m10", "run-m8")], {
+		requests: [{ request_id: "req_u", attempt_id: "att_m10", reconciliation: "uncertain" }],
+	});
+	assert.deepEqual(m10.metrics.human_intervention_rate.unavailable_by_reason, { uncertain: 1 });
+
+	// M15: existing session dir with missing manifest.json reports missing_manifest (NOT session_dir_removed).
+	mkdirSync(join(checkout, ".pi", "agent-sessions", "run-m15"), { recursive: true });
+	const m15 = base([makeAttempt("att_m15", "run-m15")]);
+	assert.deepEqual(m15.metrics.first_pass_approval_rate.unavailable_by_reason, { missing_manifest: 1 });
+
+	// M11: missing reviewer attempt-1 result file reports missing_result_file.
+	writePreparedRun({
+		checkout,
+		taskId: "run-m11",
+		manifestOverrides: { version: 6 },
+		paneManifest,
+		reviewPlan,
+		entries: [{
+			node_id: "review",
+			instance_id: "review",
+			persona_name: "reviewer",
+			attempt_id: "review.1",
+			status: "success",
+			summary: "ok",
+			completed_at: "2026-12-13T11:00:00.000Z",
+			result_path: join(checkout, ".pi", "agent-sessions", "run-m11", "review.result.json"),
+			result_hash: "h-m11",
+			verification: [],
+		}],
+	});
+	const m11 = base([makeAttempt("att_m11", "run-m11")]);
+	assert.deepEqual(m11.metrics.first_pass_approval_rate.unavailable_by_reason, { missing_result_file: 1 });
+
+	// M16: corrupt reviewer attempt-1 result file reports corrupt_result_file.
+	const m16Dir = writePreparedRun({
+		checkout,
+		taskId: "run-m16",
+		manifestOverrides: { version: 6 },
+		paneManifest,
+		reviewPlan,
+		entries: [{
+			node_id: "review",
+			instance_id: "review",
+			persona_name: "reviewer",
+			attempt_id: "review.1",
+			status: "success",
+			summary: "ok",
+			completed_at: "2026-12-13T11:00:00.000Z",
+			result_path: join(checkout, ".pi", "agent-sessions", "run-m16", "review.result.json"),
+			result_hash: "h-m16",
+			verification: [],
+		}],
+	});
+	writeFileSync(join(m16Dir, "review.result.json"), "{broken", "utf8");
+	const m16 = base([makeAttempt("att_m16", "run-m16")]);
+	assert.deepEqual(m16.metrics.first_pass_approval_rate.unavailable_by_reason, { corrupt_result_file: 1 });
+
+	// N4: garbage reviewer attempt_id suffix reports corrupt_upstream_index (not silently "not first-pass approved").
+	writePreparedRun({
+		checkout,
+		taskId: "run-n4",
+		manifestOverrides: { version: 6 },
+		paneManifest,
+		reviewPlan,
+		entries: [{
+			node_id: "review",
+			instance_id: "review",
+			persona_name: "reviewer",
+			attempt_id: "review.bad",
+			status: "success",
+			summary: "ok",
+			completed_at: "2026-12-13T11:00:00.000Z",
+			result_path: join(checkout, ".pi", "agent-sessions", "run-n4", "review.result.json"),
+			result_hash: "h-n4",
+			verification: [],
+		}],
+	});
+	const n4 = base([makeAttempt("att_n4", "run-n4")]);
+	assert.deepEqual(n4.metrics.first_pass_approval_rate.unavailable_by_reason, { corrupt_upstream_index: 1 });
 });

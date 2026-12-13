@@ -9,7 +9,7 @@
  */
 import { join } from "node:path";
 import { deriveNodeAttemptCountsFromIndex, readValidatedUpstreamIndex, upstreamIndexPath, type NodeAttemptCount, type UpstreamIndex, type UpstreamIndexEntry, type VerificationSummary } from "../bootstrap/contracts.ts";
-import { attemptNumber, reviewLoopFor, reviewVerdict } from "../bootstrap/review-loop.ts";
+import { attemptNumber, reviewVerdict } from "../bootstrap/review-loop.ts";
 import { errorMessage, isLexicallyContainedPath, parseCompletion, parseManifest, pathEntryExists, readRegularJsonNoSymlink, type BootstrapManifest, type CompletionExpectation, type WorkerCompletion } from "../bootstrap/session-store.ts";
 import { readSteeringRecords, type SteeringProjection } from "../bootstrap/steering.ts";
 
@@ -507,23 +507,58 @@ function completionExpectationForEntry(manifest: BootstrapManifest, entry: Upstr
 	};
 }
 
+type ResultRead =
+	| { ok: true; completion: WorkerCompletion }
+	| { ok: false; reason: "missing_result_file" | "corrupt_result_file" };
+
+const VALID_VERIFICATION_RESULTS = new Set<string>(["pass", "fail", "error"]);
+
+function isValidVerificationSummaryArray(value: unknown): value is readonly VerificationSummary[] {
+	if (!Array.isArray(value)) return false;
+	for (const item of value) {
+		if (!item || typeof item !== "object" || Array.isArray(item)) return false;
+		const rec = item as Record<string, unknown>;
+		if (typeof rec.result !== "string" || !VALID_VERIFICATION_RESULTS.has(rec.result)) return false;
+	}
+	return true;
+}
+
+function validateUpstreamIndexEvidenceShapes(index: UpstreamIndex): boolean {
+	for (const entry of index.entries) {
+		if (entry.kind !== undefined && entry.kind !== "agent" && entry.kind !== "command") {
+			return false;
+		}
+		if (entry.verification !== undefined && !isValidVerificationSummaryArray(entry.verification)) {
+			return false;
+		}
+	}
+	return true;
+}
+
 function readResultFileSafe(
 	sessionDir: string,
 	manifest: BootstrapManifest,
 	entry: UpstreamIndexEntry,
-): { ok: true; completion: WorkerCompletion } | { ok: false; reason: "missing_result_file" | "corrupt_result_file" } {
+	cache?: Map<string, ResultRead>,
+): ResultRead {
+	const cacheKey = `${entry.instance_id}:${entry.attempt_id}:${entry.result_path}`;
+	const cached = cache?.get(cacheKey);
+	if (cached) return cached;
+	let result: ResultRead;
 	try {
 		if (!isLexicallyContainedPath(sessionDir, entry.result_path)) {
-			return { ok: false, reason: "corrupt_result_file" };
+			result = { ok: false, reason: "corrupt_result_file" };
+		} else if (!pathEntryExists(entry.result_path)) {
+			result = { ok: false, reason: "missing_result_file" };
+		} else {
+			const raw = readRegularJsonNoSymlink<unknown>(entry.result_path, "result file");
+			result = { ok: true, completion: parseCompletion(raw, completionExpectationForEntry(manifest, entry)) };
 		}
-		if (!pathEntryExists(entry.result_path)) {
-			return { ok: false, reason: "missing_result_file" };
-		}
-		const raw = readRegularJsonNoSymlink<unknown>(entry.result_path, "result file");
-		return { ok: true, completion: parseCompletion(raw, completionExpectationForEntry(manifest, entry)) };
 	} catch {
-		return { ok: false, reason: "corrupt_result_file" };
+		result = { ok: false, reason: "corrupt_result_file" };
 	}
+	cache?.set(cacheKey, result);
+	return result;
 }
 
 function readAttemptRunIndexEvidence(attempt: FactoryMetricsAttemptSource): AttemptRunIndexEvidence {
@@ -539,6 +574,9 @@ function readAttemptRunIndexEvidence(attempt: FactoryMetricsAttemptSource): Atte
 	if (attempt.run?.session_dir_removed) {
 		return { ok: false, reason: "session_dir_removed" };
 	}
+	if (!isTerminalAttempt(attempt)) {
+		return { ok: false, reason: "not_settled" };
+	}
 	if (!attempt.task_id || !attempt.canonical_checkout) {
 		return { ok: false, reason: "evidence_unavailable" };
 	}
@@ -548,7 +586,7 @@ function readAttemptRunIndexEvidence(attempt: FactoryMetricsAttemptSource): Atte
 			return { ok: false, reason: "session_dir_removed" };
 		}
 	} catch {
-		return { ok: false, reason: "corrupt_manifest" };
+		return { ok: false, reason: "evidence_unavailable" };
 	}
 	const manifestFile = join(sessionDir, "manifest.json");
 	let manifest: BootstrapManifest;
@@ -575,25 +613,38 @@ function readAttemptRunIndexEvidence(attempt: FactoryMetricsAttemptSource): Atte
 	if (!index) {
 		return { ok: false, reason: "missing_upstream_index" };
 	}
+	if (!validateUpstreamIndexEvidenceShapes(index)) {
+		return { ok: false, reason: "corrupt_upstream_index" };
+	}
 	return { ok: true, sessionDir, manifest, index };
+}
+
+function parseAttemptNumberSafe(attemptId: string): number | undefined {
+	const num = attemptNumber(attemptId);
+	return Number.isInteger(num) && num >= 1 ? num : undefined;
 }
 
 function evaluateFirstPassApproval(
 	ev: Extract<AttemptRunIndexEvidence, { ok: true }>,
+	resultCache: Map<string, ResultRead>,
 ): { ok: true; approved: boolean } | { ok: false; reason: MetricUnavailableReason } {
 	const { sessionDir, manifest, index } = ev;
 	const loops = manifest.review_plan?.loops ?? [];
 	if (loops.length > 0) {
 		for (const loop of loops) {
-			const reviewerEntries = index.entries
-				.filter(entry => entry.instance_id === loop.reviewer)
-				.sort((a, b) => attemptNumber(a.attempt_id) - attemptNumber(b.attempt_id));
+			const reviewerEntries = index.entries.filter(entry => entry.instance_id === loop.reviewer);
+			for (const entry of reviewerEntries) {
+				if (parseAttemptNumberSafe(entry.attempt_id) === undefined) {
+					return { ok: false, reason: "corrupt_upstream_index" };
+				}
+			}
+			reviewerEntries.sort((a, b) => attemptNumber(a.attempt_id) - attemptNumber(b.attempt_id));
 			const attempt1 = reviewerEntries.find(entry => attemptNumber(entry.attempt_id) === 1);
 			if (!attempt1) {
 				if (reviewerEntries.length > 0) return { ok: true, approved: false };
 				return { ok: false, reason: "not_settled" };
 			}
-			const readRes = readResultFileSafe(sessionDir, manifest, attempt1);
+			const readRes = readResultFileSafe(sessionDir, manifest, attempt1, resultCache);
 			if (!readRes.ok) return readRes;
 			let verdict: "approve" | "reject" | undefined;
 			try {
@@ -604,12 +655,13 @@ function evaluateFirstPassApproval(
 			if (verdict !== "approve") {
 				return { ok: true, approved: false };
 			}
-			const memberOrReviewerRolledBack = index.entries.some(
-				entry => (entry.instance_id === loop.reviewer || loop.members.includes(entry.instance_id))
-					&& attemptNumber(entry.attempt_id) > 1,
+			const loopEntries = index.entries.filter(
+				entry => entry.instance_id === loop.reviewer || loop.members.includes(entry.instance_id),
 			);
-			if (memberOrReviewerRolledBack) {
-				return { ok: true, approved: false };
+			for (const entry of loopEntries) {
+				const num = parseAttemptNumberSafe(entry.attempt_id);
+				if (num === undefined) return { ok: false, reason: "corrupt_upstream_index" };
+				if (num > 1) return { ok: true, approved: false };
 			}
 		}
 		return { ok: true, approved: true };
@@ -631,7 +683,14 @@ function readAttemptSteeringCount(
 	attempt: FactoryMetricsAttemptSource,
 	steeringByAttempt: Map<string, SteeringProjection>,
 	steeringByTask: Map<string, SteeringProjection>,
+	indexEv?: AttemptRunIndexEvidence,
 ): { ok: true; count: number } | { ok: false; reason: MetricUnavailableReason } {
+	if (attempt.run?.session_dir_removed) {
+		return { ok: false, reason: "session_dir_removed" };
+	}
+	if (indexEv && !indexEv.ok && indexEv.reason === "session_dir_removed") {
+		return { ok: false, reason: "session_dir_removed" };
+	}
 	const projected = steeringByAttempt.get(attempt.attempt_id)
 		?? (attempt.task_id ? steeringByTask.get(attempt.task_id) : undefined);
 	if (projected) {
@@ -643,16 +702,24 @@ function readAttemptSteeringCount(
 				: "corrupt_steering_evidence",
 		};
 	}
-	if (attempt.run?.session_dir_removed) {
-		return { ok: false, reason: "session_dir_removed" };
-	}
 	if (!attempt.task_id || !attempt.canonical_checkout) {
 		return { ok: false, reason: "evidence_unavailable" };
 	}
-	const sessionDir = join(attempt.canonical_checkout, ".pi", "agent-sessions", attempt.task_id);
+	const sessionDir = indexEv?.ok
+		? indexEv.sessionDir
+		: join(attempt.canonical_checkout, ".pi", "agent-sessions", attempt.task_id);
 	try {
 		if (!pathEntryExists(sessionDir)) {
 			return { ok: false, reason: "session_dir_removed" };
+		}
+		if (!indexEv?.ok) {
+			const manifestFile = join(sessionDir, "manifest.json");
+			if (pathEntryExists(manifestFile)) {
+				const rawManifest = readRegularJsonNoSymlink<unknown>(manifestFile, "run manifest.json");
+				if (rawManifest && typeof rawManifest === "object" && (rawManifest as Record<string, unknown>).session_dir_removed === true) {
+					return { ok: false, reason: "session_dir_removed" };
+				}
+			}
 		}
 		const records = readSteeringRecords(sessionDir, { task_id: attempt.task_id });
 		return { ok: true, count: records.notes.length };
@@ -1040,17 +1107,22 @@ export function projectFactoryMetrics(
 	for (const attempt of source.attempts) {
 		const versionKey = attempt.bound_version;
 		const indexEv = readAttemptRunIndexEvidence(attempt);
+		const resultCache = new Map<string, ResultRead>();
 
 		// 6. First-pass approval rate
 		if (!indexEv.ok) {
 			addUnavailable(firstPassUnavailable, indexEv.reason);
 		} else {
-			const fp = evaluateFirstPassApproval(indexEv);
-			if (!fp.ok) {
-				addUnavailable(firstPassUnavailable, fp.reason);
-			} else {
-				firstPassDenominator += 1;
-				if (fp.approved) firstPassNumerator += 1;
+			try {
+				const fp = evaluateFirstPassApproval(indexEv, resultCache);
+				if (!fp.ok) {
+					addUnavailable(firstPassUnavailable, fp.reason);
+				} else {
+					firstPassDenominator += 1;
+					if (fp.approved) firstPassNumerator += 1;
+				}
+			} catch {
+				addUnavailable(firstPassUnavailable, "corrupt_upstream_index");
 			}
 		}
 
@@ -1058,53 +1130,73 @@ export function projectFactoryMetrics(
 		if (!indexEv.ok) {
 			recordRollbackUnavailable(versionKey, indexEv.reason);
 		} else {
-			const counts = deriveNodeAttemptCountsFromIndex(indexEv.index, indexEv.manifest.pane_manifest);
-			const rollbacks = counts.reduce((sum, node) => sum + node.rollbacks, 0);
-			totalRollbacksAll += rollbacks;
-			rollbackRunsAll += 1;
-			if (versionKey) {
-				const cur = rollbackTotalsByVersion.get(versionKey) ?? { rollbacks: 0, runs: 0 };
-				cur.rollbacks += rollbacks;
-				cur.runs += 1;
-				rollbackTotalsByVersion.set(versionKey, cur);
+			try {
+				const counts = deriveNodeAttemptCountsFromIndex(indexEv.index, indexEv.manifest.pane_manifest);
+				const rollbacks = counts.reduce((sum, node) => sum + node.rollbacks, 0);
+				totalRollbacksAll += rollbacks;
+				rollbackRunsAll += 1;
+				if (versionKey) {
+					const cur = rollbackTotalsByVersion.get(versionKey) ?? { rollbacks: 0, runs: 0 };
+					cur.rollbacks += rollbacks;
+					cur.runs += 1;
+					rollbackTotalsByVersion.set(versionKey, cur);
+				}
+			} catch {
+				recordRollbackUnavailable(versionKey, "corrupt_upstream_index");
 			}
 		}
 
-		// 8. Deterministic check and command failure rate
+		// 8. Deterministic check and command failure rate (unavailability accounted per run)
 		if (!indexEv.ok) {
 			addUnavailable(checkUnavailable, indexEv.reason);
 		} else {
-			const kindByInstance = new Map(indexEv.manifest.pane_manifest.map(node => [node.instance_id, node.kind]));
-			for (const entry of indexEv.index.entries) {
-				const isCommand = entry.kind === "command" || kindByInstance.get(entry.instance_id) === "command";
-				let verifications: readonly VerificationSummary[] | undefined = entry.verification;
-				let completion: WorkerCompletion | undefined;
-				if (isCommand || !verifications) {
-					const readRes = readResultFileSafe(indexEv.sessionDir, indexEv.manifest, entry);
-					if (readRes.ok) {
-						completion = readRes.completion;
-						if (!verifications && completion.result.verification) {
-							verifications = completion.result.verification;
+			try {
+				const kindByInstance = new Map(indexEv.manifest.pane_manifest.map(node => [node.instance_id, node.kind]));
+				let runCheckTotal = 0;
+				let runCheckFailures = 0;
+				let runUnavailableReason: MetricUnavailableReason | undefined;
+				for (const entry of indexEv.index.entries) {
+					const isCommand = entry.kind === "command" || kindByInstance.get(entry.instance_id) === "command";
+					let verifications: readonly VerificationSummary[] | undefined = entry.verification;
+					let completion: WorkerCompletion | undefined;
+					if (isCommand || verifications === undefined) {
+						const readRes = readResultFileSafe(indexEv.sessionDir, indexEv.manifest, entry, resultCache);
+						if (readRes.ok) {
+							completion = readRes.completion;
+							if (verifications === undefined && completion.result.verification !== undefined) {
+								if (!isValidVerificationSummaryArray(completion.result.verification)) {
+									runUnavailableReason ??= "corrupt_result_file";
+									continue;
+								}
+								verifications = completion.result.verification;
+							}
+						} else {
+							runUnavailableReason ??= readRes.reason;
+							continue;
 						}
-					} else if (isCommand) {
-						addUnavailable(checkUnavailable, readRes.reason);
-					} else if (readRes.reason === "corrupt_result_file") {
-						addUnavailable(checkUnavailable, readRes.reason);
+					}
+					if (verifications) {
+						for (const v of verifications) {
+							runCheckTotal += 1;
+							if (v.result === "fail" || v.result === "error") runCheckFailures += 1;
+						}
+					}
+					if (isCommand && completion) {
+						runCheckTotal += 1;
+						const ce = completion.result.command_evidence;
+						const failed = completion.result.status !== "success"
+							|| (ce !== undefined && (ce.exit_code !== 0 || Boolean(ce.spawn_error) || Boolean(ce.termination_error)));
+						if (failed) runCheckFailures += 1;
 					}
 				}
-				if (verifications) {
-					for (const v of verifications) {
-						checkTotal += 1;
-						if (v.result === "fail" || v.result === "error") checkFailures += 1;
-					}
+				if (runUnavailableReason) {
+					addUnavailable(checkUnavailable, runUnavailableReason);
+				} else {
+					checkTotal += runCheckTotal;
+					checkFailures += runCheckFailures;
 				}
-				if (isCommand && completion) {
-					checkTotal += 1;
-					const ce = completion.result.command_evidence;
-					const failed = completion.result.status !== "success"
-						|| (ce !== undefined && (ce.exit_code !== 0 || Boolean(ce.spawn_error) || Boolean(ce.termination_error)));
-					if (failed) checkFailures += 1;
-				}
+			} catch {
+				addUnavailable(checkUnavailable, "corrupt_upstream_index");
 			}
 		}
 
@@ -1116,7 +1208,7 @@ export function projectFactoryMetrics(
 		} else if (attempt.uncertainty?.length) {
 			addUnavailable(humanInterventionUnavailable, "uncertain");
 		} else {
-			const steering = readAttemptSteeringCount(attempt, steeringByAttempt, steeringByTask);
+			const steering = readAttemptSteeringCount(attempt, steeringByAttempt, steeringByTask, indexEv);
 			if (!steering.ok) {
 				addUnavailable(humanInterventionUnavailable, steering.reason);
 			} else if (!hasRequestsProjection) {
