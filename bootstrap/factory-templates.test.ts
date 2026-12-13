@@ -754,6 +754,8 @@ test("code-droid-verified validates through dry-run and publish with gated revie
 	assert.deepEqual(byNode.get("reviewer")?.inbound_edges, ["implementer"]);
 	assert.deepEqual(byNode.get("reviewer")?.write_paths, []);
 	assert.equal(byNode.get("reviewer")?.decision?.on_reject, "implementer");
+	assert.equal(byNode.get("reviewer")?.decision?.max_revisions, 3);
+	assert.equal(byNode.get("reviewer")?.decision?.on_exhausted, "needs_attention");
 	assert.deepEqual(byNode.get("reviewer")?.decision?.loop_body, ["implementer", "reviewer"]);
 	const rawReviewer = draft.agents.find(a => a.node_id === "reviewer")!;
 	assert.ok(rawReviewer.intervention?.choices.some(c => c.route === "approve"), "reviewer must carry route: approve intervention for closed risk lanes");
@@ -1085,6 +1087,53 @@ test("code-droid-verified runtime: gated reviewer on required checks, revision l
 		assert.equal(revState.result_status, undefined, "reviewer must never wake on failed check");
 	}
 
+	// 2c. Admission-time check gating blocks reviewer when implementer has a completion whose verification record is failed or missing
+	{
+		const { atomicJson, completionRecord, readJson, resultPath } = await import("./session-store.ts");
+		const { verificationPath } = await import("./verification.ts");
+		const s = await launchVerified("cdv-admission-gate", {
+			"src/parser.ts": "export function parseValue(input: string): string { return input; }\n",
+		});
+		await completeScoutAndPlanner(s);
+		await s.testAuthor.beforeStart(notification(s.planner, s.testAuthor));
+		mkdirSync(join(s.f.cwd, "test"), { recursive: true });
+		writeFileSync(
+			join(s.f.cwd, "test", "parser.test.ts"),
+			'import test from "node:test";\nimport assert from "node:assert/strict";\nimport { parseValue } from "../src/parser.ts";\ntest("throws", () => { assert.throws(() => parseValue(""), /empty/); });\n',
+		);
+		await s.testAuthor.complete({
+			status: "success",
+			summary: "Wrote test",
+			detail: "",
+			outputs: { test_files: ["test/parser.test.ts"], regression_tests: [] },
+		});
+
+		await s.implementer.beforeStart(notification(s.testAuthor, s.implementer));
+		writeFileSync(
+			join(s.f.cwd, "src", "parser.ts"),
+			'export function parseValue(input: string): string { if (!input) throw new Error("empty"); return input; }\n',
+		);
+		await passChecks(s.implementer);
+		await s.implementer.complete({ status: "success", summary: "Passed checks", detail: "" });
+
+		// Rewrite implementer attempt 1's verification record so `tests` latest entry is `fail` while completion says `success`
+		const verFile = verificationPath(s.implementer.config.session_dir, `${s.implementer.config.instance_id}.1`);
+		const verJson = readJson<{ version: number; identity: unknown; records: Array<Record<string, unknown>> }>(verFile);
+		const failedRecords = verJson.records.map(r => (r.check_id === "tests" ? { ...r, result: "fail", detail: "Injected failed check record" } : r));
+		atomicJson(verFile, { ...verJson, records: failedRecords });
+		const implComp = readJson<ReturnType<typeof completionRecord>>(resultPath(s.implementer.config.session_dir, `${s.implementer.config.instance_id}.1`));
+		assert.equal(implComp.result.status, "success");
+
+		await s.reviewer.beforeStart(notification(s.implementer, s.reviewer));
+		const revState = s.f.service.status(s.run.task_id, s.f.cwd).agents.find(a => a.node_id === "reviewer")!;
+		assert.equal(revState.execution, "blocked", "admission check must block reviewer when check evidence is failed");
+		assert.equal(revState.result_status, undefined, "reviewer must never wake when check evidence is failed");
+		assert.ok(
+			revState.execution_causes.some(c => c.check?.name === "tests" && c.check?.evidence === "failed"),
+			`expected failed tests check cause, got ${JSON.stringify(revState.execution_causes)}`,
+		);
+	}
+
 	// 2b. Stale required check (source modified after checks passed) blocks reviewer admission without waking reviewer
 	{
 		const s = await launchVerified("cdv-stale-check", {
@@ -1161,7 +1210,68 @@ test("code-droid-verified runtime: gated reviewer on required checks, revision l
 		assert.equal(st.agents.find(a => a.node_id === "reviewer")?.execution, "blocked");
 	}
 
-	// 4. Defective test exhausts loop to needs_attention without rewriting test/**
+	// 4a. Unsatisfiable defective test fails implementer's required check on attempt 1 and settles run failed without waking reviewer or modifying test/**
+	{
+		const impossibleTestSource = [
+			'import test from "node:test";',
+			'import assert from "node:assert/strict";',
+			'import { parseValue } from "../src/parser.ts";',
+			'test("unsatisfiable spec test", () => {',
+			'  assert.equal(parseValue("abc"), "IMPOSSIBLE_VALUE");',
+			'});',
+			"",
+		].join("\n");
+		const s = await launchVerified(
+			"cdv-unsatisfiable-test",
+			{ "src/parser.ts": "export function parseValue(input: string): string { return input; }\n" },
+		);
+		await completeScoutAndPlanner(s);
+		await s.testAuthor.beforeStart(notification(s.planner, s.testAuthor));
+		mkdirSync(join(s.f.cwd, "test"), { recursive: true });
+		writeFileSync(join(s.f.cwd, "test", "parser.test.ts"), impossibleTestSource);
+		await s.testAuthor.complete({
+			status: "success",
+			summary: "Wrote unsatisfiable test",
+			detail: "",
+			outputs: { test_files: ["test/parser.test.ts"], regression_tests: [{ file: "test/parser.test.ts", test_name: "unsatisfiable spec test" }] },
+		});
+
+		await s.implementer.beforeStart(notification(s.testAuthor, s.implementer));
+		writeFileSync(join(s.f.cwd, "src", "parser.ts"), 'export function parseValue(input: string): string { return input.trim(); }\n');
+		const failTests = await s.implementer.verify({
+			action: "run",
+			check_id: "tests",
+			command: `env -u NODE_TEST_CONTEXT ${JSON.stringify(process.execPath)} --test "test/parser.test.ts"`,
+		});
+		assert.equal(failTests.details.record.result, "fail");
+		const passType = await s.implementer.verify({
+			action: "run",
+			check_id: "typecheck",
+			command: `${JSON.stringify(process.execPath)} -e "process.exit(0)"`,
+		});
+		assert.equal(passType.details.record.result, "pass");
+		const blockedSuccess = await s.implementer.complete({ status: "success", summary: "Try bypass", detail: "" });
+		assert.equal(blockedSuccess.isError, true, "implementer cannot succeed when unsatisfiable test fails");
+		await s.implementer.complete({ status: "failure", summary: "Protected test cannot be satisfied in src/**", detail: "" });
+
+		await waitUntil(
+			() => s.f.service.status(s.run.task_id, s.f.cwd).agents.find(a => a.node_id === "acceptance-auditor")?.execution === "blocked",
+			"acceptance-auditor blocked after implementer failure",
+		);
+		const st = s.f.service.status(s.run.task_id, s.f.cwd);
+		assert.equal(st.outcome.state, "failed");
+		assert.equal(st.agents.find(a => a.node_id === "implementer")?.execution, "failed");
+		assert.equal(st.agents.find(a => a.node_id === "reviewer")?.execution, "blocked");
+		assert.equal(st.agents.find(a => a.node_id === "reviewer")?.result_status, undefined);
+		assert.equal(st.agents.find(a => a.node_id === "acceptance-auditor")?.execution, "blocked");
+		assert.equal(
+			(await import("node:fs")).readFileSync(join(s.f.cwd, "test", "parser.test.ts"), "utf8"),
+			impossibleTestSource,
+			"unsatisfiable test must remain unmodified",
+		);
+	}
+
+	// 4b. Wrong-but-satisfiable defective test caught by reviewer exhausts loop to needs_attention without rewriting test/**
 	{
 		const defectiveTestSource = [
 			'import test from "node:test";',
@@ -1173,7 +1283,7 @@ test("code-droid-verified runtime: gated reviewer on required checks, revision l
 			"",
 		].join("\n");
 		const s = await launchVerified(
-			"cdv-defective-exhaust",
+			"cdv-satisfiable-defective-exhaust",
 			{ "src/parser.ts": "export function parseValue(input: string): string { return input; }\n" },
 			{
 				customizeDraft: draft => {
