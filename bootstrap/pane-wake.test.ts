@@ -11,6 +11,7 @@ import { buildTaskInputRecord, taskInputPath } from "./contracts.ts";
 import { claimHandoff, claimJoinHandoff, handoffClaimPath, handoffOfferPath, offerHandoff } from "./handoff.ts";
 import { createHost } from "./host.ts";
 import { tryPaneWake } from "./pane-wake.ts";
+import { alternateRunnerAdapter } from "./test-support/delegate-adapter.ts";
 import { atomicJson, COMMAND_VERSION, completionRecord, processStartTime, readyPath, resultPath, type WorkerConfig } from "./session-store.ts";
 import { makeFakeHcExec } from "./test-support/fake-hc.ts";
 
@@ -170,6 +171,30 @@ test("the Host pane-wake path never injects input into a command destination", a
 	const result = await tryPaneWake({ sessionDir, destinationAttempt: offer.destination.attempt_id, handoffId: offer.handoff_id, env: fake.env });
 	assert.deepEqual(result, { outcome: "skipped", reason: `command node destination ${destCfg.instance_id} does not support PTY pane wake-up` });
 	assert.deepEqual(fake.calls(), []);
+});
+
+test("Host pane wake follows adapter capabilities for the same command destination", async t => {
+	const fake = installFakeHerdr(t);
+	const { sessionDir, destCfg, offer } = setupChainFixture(fake.root, { paneId: "pane-42" });
+	atomicJson(join(sessionDir, `${destCfg.instance_id}.config.json`), {
+		...destCfg, version: COMMAND_VERSION, kind: "command", command: "/bin/true", args: [], working_directory: fake.root,
+	});
+	const request = { sessionDir, destinationAttempt: offer.destination.attempt_id, handoffId: offer.handoff_id, env: fake.env };
+	const caps = alternateRunnerAdapter.capabilities;
+	for (const unsupported of [{ ...caps, pane_wake: true }, { ...caps, launch_mode: "host_terminal" as const }]) {
+		assert.deepEqual(await tryPaneWake({ ...request, resolveCapabilities: () => unsupported }), {
+			outcome: "skipped", reason: `command node destination ${destCfg.instance_id} does not support PTY pane wake-up`,
+		});
+	}
+	assert.deepEqual(fake.calls(), []);
+	assert.equal((await tryPaneWake({
+		...request, resolveCapabilities: () => ({ ...caps, launch_mode: "host_terminal", pane_wake: true }),
+	})).outcome, "sent");
+	assert.deepEqual(fake.calls(), [
+		["pane", "get", "pane-42"],
+		["pane", "send-text", "pane-42", `[BOOTSTRAP_WAKE handoff=${offer.handoff_id}]`],
+		["pane", "send-keys", "pane-42", "Enter"],
+	]);
 });
 
 test("tryPaneWake skips without invoking herdr when readiness has no pane_id or process is dead", async t => {

@@ -30,6 +30,10 @@ const staticCapabilities = {
 	command: Object.freeze({ ...COMMAND_RUNNER_CAPABILITIES, direct_coms_handoff: true }),
 };
 
+export function supportsPaneWake(capabilities: NodeRunnerCapabilities | undefined): boolean {
+	return capabilities?.launch_mode === "host_terminal" && capabilities.pane_wake === true;
+}
+
 /** Resolve legacy records as Pi agents; never infer capabilities for an unidentified delegate. */
 export function resolveRunnerCapabilities(node: RunnerIdentity): NodeRunnerCapabilities | undefined {
 	const kind = node.kind ?? "agent";

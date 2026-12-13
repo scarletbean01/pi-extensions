@@ -39,7 +39,7 @@ Non-goals (this release)
 
 ## 3. Plan model
 
-New value `topology: "graph"`. `chain` and `team` are unchanged and keep their fingerprints. Node form only (`persona`/`node_id`); the legacy `name` form is rejected for graphs. `decision` (below) is also accepted in the node form of a `chain`, so the smallest loop is a two-node chain, builder then reviewer, with no join and no fan-out. A chain without `decision` is unchanged.
+New value `topology: "graph"`. `chain` and `team` are unchanged and keep their fingerprints. Graphs use the node form, not the legacy `name` form: agent nodes specify `persona` with optional `node_id`; command and delegate nodes require `node_id` without `persona`. `decision` (below) is also accepted in the node form of a `chain`, so the smallest loop is a two-node chain, builder then reviewer, with no join and no fan-out. A chain without `decision` is unchanged.
 
 New per-node fields:
 
@@ -48,10 +48,11 @@ New per-node fields:
 | `depends_on: string[]` | Node IDs this node waits for. Empty or absent: a root, started at release. |
 | `join_policy` | `all_success` (default) or `allow_partial`. Combines the per-edge outcomes of a join. Per-edge `dependency_policy` rules from the README still apply. |
 | `decision` | Makes this node a decision node, see below. |
-| `kind` | `"agent"` (default) or `"command"`. Command nodes execute a local executable via `spawn(..., { shell: false })` without starting Pi or a model, recording `command_evidence`. |
-| `command` | Required when `kind: "command"`; non-empty executable path or name. Forbidden on `agent` nodes. |
-| `args` | Optional `string[]` `argv` list for `kind: "command"`. Forbidden on `agent` nodes. |
-| `working_directory` | Optional directory inside `project_cwd` for `kind: "command"`. Forbidden on `agent` nodes. |
+| `kind` | `"agent"` (default), `"command"`, or `"delegate"` (planning only). Command nodes execute a local executable via `spawn(..., { shell: false })` without starting Pi or a model, recording `command_evidence`. |
+| `command` | Required only for `kind: "command"`; non-empty executable path or name. |
+| `args` | Optional `string[]` `argv` list; top-level field for `kind: "command"` only. |
+| `working_directory` | Optional directory inside `project_cwd`; `kind: "command"` only. |
+| `delegate` | Required nested configuration for `kind: "delegate"`; see [Delegate declarations](#delegate-declarations-planning-only). |
 
 Loop-body membership alone decides parking; there is no per-node `keep_alive`.
 
@@ -75,7 +76,7 @@ Validation (all at plan time, so a dry run reports them):
 1. Node IDs exist, are unique, no self-dependency, at most 32 nodes.
 2. The graph formed by `depends_on` is acyclic. The feedback edge (`on_reject`) is not part of it.
 3. `on_reject` names a strict ancestor of the decision node. A decision node may have no successors (it is then a sink): see the two-node loop below.
-4. The decision node's resolved `output_contract` declares `outputs.<field>` as an enum containing the `approve` and `reject` values (either explicit and compatible or auto-merged). `reject_exit_codes` is rejected on `agent` nodes.
+4. The decision node's resolved `output_contract` declares `outputs.<field>` as an enum containing the `approve` and `reject` values (either explicit and compatible or auto-merged). `reject_exit_codes` requires verdict support and the `exit_code` completion channel; only the command runner currently qualifies.
 5. Loop bodies are disjoint. A node that is in a body cannot be the target of another loop.
 6. `max_revisions` is between 1 and 10. `on_exhausted` is `needs_attention` (default) or `failed`.
 7. The resolved `max_revisions` and `max_total_attempts` do not exceed the configured ceilings (see "Limits and configuration").

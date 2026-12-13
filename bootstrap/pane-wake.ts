@@ -17,6 +17,7 @@ import {
 	type Host, type HostBackendName, type HostExecutor, type HostNodeRef, type HostNodeTarget,
 } from "./host.ts";
 import type { PaneWakeExec, PaneWakeExecResult } from "./host-herdr.ts";
+import { resolveRunnerCapabilities, supportsPaneWake } from "./node-runner-capabilities.ts";
 import { attemptKey, attemptNumber, type ReviewPlan } from "./review-plan.ts";
 import {
 	atomicJson, errorMessage, isRecord, parseManifest, parseWorkerConfig, parseWorkerReady, processAlive, processStartTime,
@@ -57,6 +58,8 @@ export interface PaneWakeRequest {
 	backend?: HostBackendName;
 	/** Optional abort signal. */
 	signal?: AbortSignal;
+	/** Optional adapter capability resolver (defaults to the static registry). */
+	resolveCapabilities?: typeof resolveRunnerCapabilities;
 	/** Timeout per Host invocation in ms. */
 	timeoutMs?: number;
 }
@@ -559,8 +562,9 @@ export async function executePaneWake(
 	}
 
 	const manifestEntry = manifest?.pane_manifest.find(entry => entry.instance_id === destInstance);
-	if (manifestEntry?.kind === "command" || (!manifestEntry && isCommandDestination(request.sessionDir, ready.task_id, destInstance, undefined, manifest))) {
-		return { outcome: "skipped", reason: `command node destination ${destInstance} does not support PTY pane wake-up` };
+	const destination = manifestEntry ?? resolveWakeDestination(request.sessionDir, ready.task_id, destInstance, undefined, manifest);
+	if (!supportsPaneWake((request.resolveCapabilities ?? resolveRunnerCapabilities)(destination))) {
+		return { outcome: "skipped", reason: unsupportedWakeReason(destination, destInstance) };
 	}
 
 	const readyRef = isRecord(ready.host_ref) ? ready.host_ref : undefined;
@@ -712,35 +716,37 @@ export async function tryPaneWake(request: PaneWakeRequest): Promise<PaneWakeRes
 	return host.sendWakeUp(request);
 }
 
-/** Return true when durable records identify `destInstance` as a non-PTY `kind: "command"` destination. */
-export function isCommandDestination(
+/** Resolve the runner identity from durable records, defaulting legacy destinations to Pi agents. */
+function resolveWakeDestination(
 	sessionDir: string,
 	taskId: string,
 	destInstance: string,
 	roster?: ReadonlyArray<{ instance_id: string; kind?: NodeKind }>,
 	manifest?: BootstrapManifest,
-): boolean {
+): Parameters<typeof resolveRunnerCapabilities>[0] {
 	const rosterEntry = roster?.find(item => item.instance_id === destInstance);
-	if (rosterEntry?.kind !== undefined) return rosterEntry.kind === "command";
-	const manifestEntry = manifest?.pane_manifest.find(entry => entry.instance_id === destInstance);
-	if (manifestEntry?.kind !== undefined) return manifestEntry.kind === "command";
+	if (rosterEntry?.kind !== undefined) return rosterEntry;
 	if (!manifest) {
 		const manifestFile = join(sessionDir, "manifest.json");
 		if (existsSync(manifestFile)) {
 			try {
 				const parsed = parseManifest(readJson<unknown>(manifestFile), taskId);
 				const entry = parsed.pane_manifest.find(item => item.instance_id === destInstance);
-				if (entry?.kind !== undefined) return entry.kind === "command";
+				if (entry?.kind !== undefined) return entry;
 			} catch { /* fall through to config check */ }
 		}
 	}
 	const cfgFile = join(sessionDir, `${destInstance}.config.json`);
 	if (existsSync(cfgFile)) {
 		try {
-			return parseWorkerConfig(readJson<unknown>(cfgFile)).kind === "command";
+			return parseWorkerConfig(readJson<unknown>(cfgFile));
 		} catch { /* ignore unreadable config */ }
 	}
-	return false;
+	return {};
+}
+
+function unsupportedWakeReason(destination: { kind?: NodeKind }, instanceId: string): string {
+	return `${destination.kind ?? "agent"} node destination ${instanceId} does not support PTY pane wake-up`;
 }
 
 /** Finalize a handoff edge delivery after Coms, falling back to Host PTY wake-up for eligible agent errors and recording transport outcome. */
@@ -765,8 +771,9 @@ export async function resolveComsDeliveryWithFallback(params: {
 	}
 	if (!signal?.aborted && offer && isComsFallbackEligibleError(comsError)) {
 		let fallback: PaneWakeResult;
-		if (isCommandDestination(config.session_dir, config.task_id, dest, config.roster)) {
-			fallback = { outcome: "skipped", reason: `command node destination ${dest} does not support PTY pane wake-up` };
+		const destination = resolveWakeDestination(config.session_dir, config.task_id, dest, config.roster);
+		if (!supportsPaneWake(resolveRunnerCapabilities(destination))) {
+			fallback = { outcome: "skipped", reason: unsupportedWakeReason(destination, dest) };
 		} else {
 			try {
 				const wakeReq: PaneWakeRequest = {

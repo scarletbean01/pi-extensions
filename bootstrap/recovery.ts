@@ -21,7 +21,7 @@ import {
 import { decideAdmission, effectiveDependencyPolicy, executionFromResult } from "./outcomes.ts";
 import { parseTaskInput, taskInputPath } from "./contracts.ts";
 import { readCancelRecordSafe, readOutcomeClaimSafe, readRunCancelRecordSafe } from "./cancellation.ts";
-import { resolveRunnerCapabilities } from "./node-runner-capabilities.ts";
+import { resolveRunnerCapabilities, supportsPaneWake } from "./node-runner-capabilities.ts";
 import { readFailFast } from "./ownership.ts";
 import { verificationPath } from "./verification.ts";
 import { validateBoundReviewCompletion } from "./structured-review.ts";
@@ -861,7 +861,7 @@ export async function retryDelivery(manifest: BootstrapManifest, source: AgentLa
 		comsError = errorMessage(error);
 		if (isComsFallbackEligibleError(comsError)) {
 			fallbackAttempted = true;
-			if (caps?.launch_mode !== "host_terminal" || !caps.pane_wake) {
+			if (!supportsPaneWake(caps)) {
 				paneResult = { outcome: "skipped", reason: `${destinationConfig.kind ?? "agent"} node destination ${destination.instance_id} does not support PTY pane wake-up` };
 			} else {
 				const wakePane = deps.paneWake ?? tryPaneWake;
@@ -874,6 +874,7 @@ export async function retryDelivery(manifest: BootstrapManifest, source: AgentLa
 						sourceInstance: source.instance_id,
 						topology: manifest.topology,
 						...(manifest.review_plan ? { reviewPlan: manifest.review_plan } : {}),
+						resolveCapabilities: deps.resolveCapabilities,
 						signal: deps.signal,
 					});
 				} catch (paneError) {
