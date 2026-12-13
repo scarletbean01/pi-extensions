@@ -11,7 +11,7 @@
 - [x] `bootstrap/README.md`, `bootstrap/HOST.md` and `docs/factory-guide.md` describe the new command, outcome semantics, usage ledger and each unavailable reason; `docs/factory-web-viewer.md` describes the endpoint and card. Stale claims are found and removed (search for references to the old store and completion versions).
 - [x] `GLOSSARY.md` terms (**Outcome record**, and any metric vocabulary introduced) match how the code and docs use them; ADRs 0001–0009 are respected and unchanged.
 - [x] The orchestrator skill guides in `~/.agents/skills/orchestrator` (outside the repo, not in git) are updated for the new command and outcome workflow, and the change is noted in the ticket's completion notes.
-- [x] The deterministic and focused factory suites plus strict production typecheck pass; the first deterministic run hit the documented pane-wake B2 flake and the full deterministic suite then passed pinned to CPUs 0–5.
+- [x] The full deterministic suite and strict production typecheck pass; the first deterministic run hit the documented pane-wake B2 flake and the full deterministic suite then passed pinned to CPUs 0–5. An additional `all --strict` run also passed deterministic + typecheck but remains red on the supplied pre-existing runtime Pi prompt test (see report).
 - [x] Tickets 01–05 are marked done with their verified acceptance criteria ticked.
 
 ## Completion notes
@@ -21,7 +21,7 @@
 - **Docs/glossary/ADRs:** Updated the four required docs, `GLOSSARY.md`, the roadmap/map, and corrected ticket 01's dormant-table claim. `git diff 2b11756..ddaca8f -- docs/adr` is empty. Spot-checks confirm graph execution remains agent-driven (ADR 0001), deletion retains data (0002), offers remain the handoff authority (0003), Host selection remains backend-neutral (0004), prompts remain immutable (0005), isolation defaults (0006), command decisions (0007), no ambient skills (0008), and steering remains file-backed/read-only to telemetry (0009; `factory/telemetry.ts:787`). Detailed stale-claim table is in `/home/deplague/.cache/review-loop-work/p2/t06-report.md`.
 - **Orchestrator guides outside git:** `~/.agents/skills/orchestrator/SKILL.md` gained the human-only outcome workflow and metrics endpoint; `README.md`'s factory summary now includes settlement, outcomes and metrics; `factory/GUIDE.md` gained the outcome gate/superseding/coverage/token-ledger/viewer workflow and `/factory metrics` + `/factory outcome` command-reference rows (and read-only/worker-fence entries).
 - **Tickets 01–05:** all show `**Status:** done`; the unchecked-checkbox search returned no matches.
-- **Verification:** see the report for exact commands/output. Focused factory glob: 718/718; strict typecheck: zero diagnostics; docs test: 16/16; tools test: 65/65 with the 24,591-character diagnostic; exact acceptance test: 1/1; pinned deterministic suite: 2,119/2,119, zero skips.
+- **Verification:** see the report for exact commands/output. Focused factory glob: 718/718; strict typecheck: zero diagnostics; docs test: 16/16; tools test: 65/65 with the 24,591-character diagnostic; exact acceptance test: 1/1; pinned deterministic suite: 2,119/2,119, zero skips. The additional `taskset -c 0-5 env PI_BOOTSTRAP_TYPECHECK_PI_ROOT=... node bootstrap/run-tests.ts all --strict` passed deterministic (2,119/2,119) and typecheck, then reported 63/64 runtime tests because `runtime-provider-request.test.ts:68` expects pre-1.10.0 Pi prompt text; this is the supplied known baseline environment issue and was not changed.
 
 ## Follow-ups (recorded, not fixed)
 
