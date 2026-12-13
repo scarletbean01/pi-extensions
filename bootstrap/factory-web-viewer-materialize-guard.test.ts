@@ -699,7 +699,7 @@ function bootShellApp(
 	const tabsList = new FakeElement("ul", null, fakeDocument);
 	tabsList.setAttribute("class", "tabs tabs-transparent");
 
-	const viewNames = ["factories", "live", "inspect", "queue", "receipts", "requests", "proposals"];
+	const viewNames = ["factories", "live", "inspect", "queue", "receipts", "requests", "proposals", "metrics"];
 	viewNames.forEach((v, idx) => {
 		const li = new FakeElement("li", null, fakeDocument);
 		li.setAttribute("class", "tab");
@@ -1042,6 +1042,48 @@ test("Materialize guard: every served shell and emitted class exists in material
 						artifacts: { items: [{ type: "file", action: "created", description: "Bundle", missing: true }], total_count: 1, omitted_count: 0 },
 					},
 				},
+				"/api/factories/fac_1/metrics": {
+					report_only: true,
+					schema_version: 1,
+					factory_id: "fac_1",
+					factory_name: "Alpha",
+					generated_at: "2026-12-13T12:00:00.000Z",
+					speed_and_cost_withheld: false,
+					outcomes: {
+						available: true,
+						settled_count: 1,
+						cleared_count: 0,
+						with_outcome_count: 1,
+						unrecorded_count: 0,
+						coverage_label: "1 settled, 1 with outcome",
+						by_kind: { merged: 1, reverted: 0, abandoned: 0, "escaped-defect": 0 },
+						records: [{ input_id: "in_1", current: { input_id: "in_1", seq: 1, outcome: "merged", note: "ok", recorded_at: "2026-12-13T12:00:00.000Z" }, history_count: 1 }],
+					},
+					token_ledger: {
+						tier: "run_evidence",
+						available: true,
+						status: "available",
+						totals: { input: 10, cache_read: 5, cache_write: 2, output: 3 },
+						recorded_attempts: 1,
+						usage_unavailable_count: 0,
+						usage_unavailable_by_reason: {},
+						runs_without_evidence_count: 0,
+						runs_without_evidence_by_reason: {},
+						command_nodes_skipped: 0,
+						models: ["test-model"],
+					},
+					metrics: {
+						queue_wait: { id: "queue_wait", label: "Queue wait", tier: "store_only", kind: "duration", available: true, status: "available", value: { unit: "ms", mean_ms: 1000, min_ms: 1000, max_ms: 1000, total_ms: 1000 }, sample_size: 1, unavailable_count: 0, unavailable_by_reason: {} },
+						cycle_time: { id: "cycle_time", label: "Cycle time", tier: "store_only", kind: "duration", available: false, status: "evidence_unavailable", value: null, sample_size: 0, unavailable_count: 0, unavailable_by_reason: {} },
+						blocked_head_time: { id: "blocked_head_time", label: "Blocked head time", tier: "store_only", kind: "duration", available: false, status: "evidence_unavailable", value: null, sample_size: 0, unavailable_count: 0, unavailable_by_reason: {}, by_kind: {} },
+						exhaustion_rate: { id: "exhaustion_rate", label: "Exhaustion rate", tier: "store_only", kind: "rate", available: true, status: "available", value: 0, numerator: 0, denominator: 1, sample_size: 1, unavailable_count: 0, unavailable_by_reason: {}, outcome_coverage: { available: true, settled_count: 1, with_outcome_count: 1, label: "1 settled, 1 with outcome" } },
+						operator_clearance_rate: { id: "operator_clearance_rate", label: "Operator clearance rate", tier: "store_only", kind: "rate", available: false, status: "evidence_unavailable", value: null, numerator: 0, denominator: 0, sample_size: 0, unavailable_count: 0, unavailable_by_reason: {}, outcome_coverage: { available: true, settled_count: 1, with_outcome_count: 1, label: "1 settled, 1 with outcome" } },
+						first_pass_approval_rate: { id: "first_pass_approval_rate", label: "First-pass approval rate", tier: "run_evidence", kind: "rate", available: false, status: "evidence_unavailable", value: null, numerator: 0, denominator: 0, sample_size: 0, unavailable_count: 0, unavailable_by_reason: {}, outcome_coverage: { available: true, settled_count: 1, with_outcome_count: 1, label: "1 settled, 1 with outcome" } },
+						rollbacks_per_bound_version: { id: "rollbacks_per_bound_version", label: "Rollbacks per bound version", tier: "run_evidence", kind: "rollbacks", available: false, status: "evidence_unavailable", value: null, total_rollbacks: 0, run_count: 0, sample_size: 0, unavailable_count: 0, unavailable_by_reason: {}, by_version: {}, outcome_coverage: { available: true, settled_count: 1, with_outcome_count: 1, label: "1 settled, 1 with outcome" } },
+						check_and_command_failure_rate: { id: "check_and_command_failure_rate", label: "Check and command failure rate", tier: "run_evidence", kind: "rate", available: false, status: "evidence_unavailable", value: null, numerator: 0, denominator: 0, sample_size: 0, unavailable_count: 0, unavailable_by_reason: {}, outcome_coverage: { available: true, settled_count: 1, with_outcome_count: 1, label: "1 settled, 1 with outcome" } },
+						human_intervention_rate: { id: "human_intervention_rate", label: "Human intervention rate", tier: "run_evidence", kind: "rate", available: false, status: "evidence_unavailable", value: null, numerator: 0, denominator: 0, sample_size: 0, unavailable_count: 0, unavailable_by_reason: {}, steering_note_count: 0, direction_request_count: 0, outcome_coverage: { available: true, settled_count: 1, with_outcome_count: 1, label: "1 settled, 1 with outcome" } },
+					},
+				},
 			};
 
 			// Loading state + 503 error state + narrow drawer open/close
@@ -1064,7 +1106,7 @@ test("Materialize guard: every served shell and emitted class exists in material
 			}
 			for (const c of app.collectRenderedClasses()) usedClasses.add(c);
 
-			for (const viewName of ["factories", "inspect", "queue", "requests", "proposals"]) {
+			for (const viewName of ["factories", "inspect", "queue", "requests", "proposals", "metrics"]) {
 				const tab = app.viewsNav.querySelectorAll("[data-view]").find((el) => el.getAttribute("data-view") === viewName)!;
 				for (const fn of tab.listeners.get("click") ?? []) fn({ button: 0, preventDefault() {} });
 				await flushMicrotasks();
@@ -1164,6 +1206,7 @@ test("Shell behaviour: tab hrefs, unavailable tabs, .active/aria-current/indicat
 				if (url.startsWith("/api/factories/fac_1/receipts")) return jsonResp(200, { type: "receipt", factory_id: "fac_1", reference: "ref:1", input_id: "i1", queue_position: 1, accepted_at: "t0", bound_version: "v2", current_version: "v2", disposition: "queued", disposition_explanation: "Queued", attempt: { absence: "no records" } });
 				if (url === "/api/factories/fac_1/requests") return jsonResp(200, { factory_id: "fac_1", evidence: "available", absence: "no records", records: [] });
 				if (url === "/api/factories/fac_1/proposals") return jsonResp(200, { factory_id: "fac_1", evidence: "available", absence: "no records", records: [] });
+				if (url === "/api/factories/fac_1/metrics") return jsonResp(200, { report_only: true, schema_version: 1, factory_id: "fac_1", factory_name: "Alpha", generated_at: "2026-12-13T12:00:00.000Z", speed_and_cost_withheld: true, speed_and_cost_withheld_reason: "No quality metric available alongside speed and cost", outcomes: { available: true, settled_count: 0, cleared_count: 0, with_outcome_count: 0, unrecorded_count: 0, coverage_label: "0 settled, 0 with outcome", by_kind: { merged: 0, reverted: 0, abandoned: 0, "escaped-defect": 0 }, records: [] }, metrics: {} });
 				return jsonResp(404, { error: "Not found" });
 			};
 
@@ -1181,7 +1224,7 @@ test("Shell behaviour: tab hrefs, unavailable tabs, .active/aria-current/indicat
 			assert.equal(appNoFac.tabIndicator.style.left, "0px");
 			assert.equal(appNoFac.tabIndicator.style.width, "100px");
 
-			for (const view of ["live", "inspect", "queue", "receipts", "requests", "proposals"]) {
+			for (const view of ["live", "inspect", "queue", "receipts", "requests", "proposals", "metrics"]) {
 				const tEl = getTab(appNoFac, view);
 				assert.equal(tEl.hasAttribute("href"), false, `Unavailable ${view} tab must have no href`);
 				assert.equal(tEl.getAttribute("aria-disabled"), "true", `Unavailable ${view} tab must carry aria-disabled="true"`);

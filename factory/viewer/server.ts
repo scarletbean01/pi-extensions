@@ -355,7 +355,7 @@ export async function startViewer(
           }
           if (view === "metrics") {
             const result = op({ action: "inspect", factory_id: id });
-            json(res, 200, metricsSnapshot(result)); return;
+            json(res, 200, metricsSnapshot(result, blockedPaths)); return;
           }
           if (view === "output") {
             const nodeId = url.searchParams.get("node");

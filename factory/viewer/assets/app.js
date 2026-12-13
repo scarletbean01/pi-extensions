@@ -3108,6 +3108,7 @@ function renderProposalsView(container, data) {
   ));
 }
 
+// Display-only duration formatter; mirrors formatDurationMs in factory/telemetry.ts (keep in sync if units change).
 function formatMetricsDurationMs(ms) {
   if (typeof ms !== "number" || !Number.isFinite(ms)) return "evidence unavailable";
   if (ms < 1000) return `${Math.round(ms)}ms`;

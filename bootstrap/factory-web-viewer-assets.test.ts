@@ -4545,11 +4545,31 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 					assert.match(metricsFull.content.textContent, /Queue wait/);
 					assert.match(metricsFull.content.textContent, /Token and cache ledger/);
 					assert.match(metricsFull.content.textContent, /pre_ledger_version: 1/);
-					assert.match(metricsFull.content.textContent, /First-pass approval rate/);
-					assert.match(metricsFull.content.textContent, /1\/1/);
-					assert.match(metricsFull.content.textContent, /session_dir_removed: 1/);
-					assert.match(metricsFull.content.textContent, /2 settled, 1 with outcome/);
-					assert.match(metricsFull.content.textContent, /evidence unavailable/);
+
+					// Per-row cell assertions (kills M5, M6, M10, M16).
+					const rowCellsByLabel = (root: typeof metricsFull.content, label: string): string[] => {
+						const row = collectAllElements(root).find(node => node.tagName === "tr" && node.children[0]?.textContent === label);
+						assert.ok(row, `expected table row for "${label}"`);
+						return row!.children.map(cell => cell.textContent);
+					};
+					const firstPassCells = rowCellsByLabel(metricsCard!, "First-pass approval rate");
+					assert.equal(firstPassCells[1], "100.0%", "first-pass value cell must render 100.0%");
+					assert.equal(firstPassCells[2], "1/1", "first-pass denominator cell must render 1/1");
+					assert.equal(firstPassCells[3], "unavailable=1 [session_dir_removed: 1]", "first-pass unavailable cell must show reason breakdown");
+					assert.equal(firstPassCells[4], "2 settled, 1 with outcome", "first-pass outcome coverage cell must show N settled, M with outcome");
+
+					const checkFailCells = rowCellsByLabel(metricsCard!, "Check and command failure rate");
+					assert.equal(checkFailCells[1], "evidence unavailable", "unavailable rate must render evidence unavailable, never 0.0%");
+					assert.doesNotMatch(checkFailCells[1], /%/, "unavailable rate must not contain a percent sign");
+					assert.equal(checkFailCells[3], "unavailable=1 [missing_result_file: 1]");
+					assert.equal(checkFailCells[4], "2 settled, 1 with outcome");
+
+					const rollbacksCells = rowCellsByLabel(metricsCard!, "Rollbacks per bound version");
+					assert.equal(rollbacksCells[1], "evidence unavailable", "unavailable rollbacks must render evidence unavailable, never mean 0.00");
+					assert.doesNotMatch(rollbacksCells[1], /0\.00/, "unavailable rollbacks must not render 0.00");
+					assert.equal(rollbacksCells[3], "unavailable=1 [session_dir_removed: 1]");
+					assert.equal(rollbacksCells[4], "2 settled, 1 with outcome");
+
 					assert.equal(
 						collectAllElements(metricsCard!).some(node => ["button", "form", "input", "select", "textarea"].includes(node.tagName)),
 						false,
@@ -4570,7 +4590,7 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 								speed_and_cost_withheld_reason: "No quality metric available alongside speed and cost",
 								outcomes: { available: true, settled_count: 0, cleared_count: 0, with_outcome_count: 0, unrecorded_count: 0, coverage_label: "0 settled, 0 with outcome", by_kind: { merged: 0, reverted: 0, abandoned: 0, "escaped-defect": 0 }, records: [] },
 								metrics: {
-									exhaustion_rate: { id: "exhaustion_rate", label: "Exhaustion rate", tier: "store_only", kind: "rate", available: false, status: "evidence_unavailable", value: null, numerator: 0, denominator: 0, sample_size: 0, unavailable_count: 0, unavailable_by_reason: {}, outcome_coverage: { available: true, settled_count: 0, cleared_count: 0, with_outcome_count: 0, label: "0 settled, 0 with outcome" } },
+									exhaustion_rate: { id: "exhaustion_rate", label: "Exhaustion rate", tier: "store_only", kind: "rate", available: false, status: "evidence_unavailable", value: null, numerator: 0, denominator: 0, sample_size: 0, unavailable_count: 0, unavailable_by_reason: {}, outcome_coverage: { available: true, settled_count: 0, with_outcome_count: 0, label: "0 settled, 0 with outcome" } },
 								},
 							});
 						}
@@ -4580,6 +4600,10 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 					assert.match(metricsWithheld.content.textContent, /Speed and token totals withheld/);
 					assert.doesNotMatch(metricsWithheld.content.textContent, /Token and cache ledger/);
 					assert.doesNotMatch(metricsWithheld.content.textContent, /Queue wait/);
+					// Quality table must still render when speed/cost are withheld (kills M17).
+					const withheldExhaustionCells = rowCellsByLabel(metricsWithheld.content, "Exhaustion rate");
+					assert.equal(withheldExhaustionCells[1], "evidence unavailable");
+					assert.equal(withheldExhaustionCells[4], "0 settled, 0 with outcome");
 					metricsWithheld.assertSafeDom();
 				}
 			}
