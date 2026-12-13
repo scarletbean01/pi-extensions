@@ -1599,6 +1599,7 @@ test("every mutating factory operation is refused with a single-sentence 'this f
 		reject_constraint: () => f.open()({ action: "reject_constraint", factory_id: fac.factory_id, proposal_id: "cprop_none", authority: auth, confirm: neverConfirm }),
 		retire_constraint: () => f.open()({ action: "retire_constraint", factory_id: fac.factory_id, constraint_id: "c-none", authority: auth, confirm: neverConfirmRetire }),
 		resolve_constraint_conflict: () => f.open()({ action: "resolve_constraint_conflict", factory_id: fac.factory_id, proposal_id: "cprop_none", authority: auth, confirm: neverConfirmConflict }),
+		record_outcome: () => f.open()({ action: "record_outcome", factory_id: fac.factory_id, input_id: "in-none", outcome: "merged", caller: "human" }),
 	};
 	const nonMutatingActions = new Set([
 		"list", "identities", "inspect", "publication_target", "receipt", "verify_manager",
@@ -1737,6 +1738,7 @@ test("every mutating /factory command and factory_propose_constraint refuses a d
 		"review-proposal": target => `review-proposal ${target} cprop_none`,
 		"retire-constraint": target => `retire-constraint ${target} c-none`,
 		"resolve-conflict": target => `resolve-conflict ${target} cprop_none`,
+		outcome: target => `outcome ${target} in-none merged`,
 	};
 	const nonMutatingSubcommands = new Set(["list", "inspect", "queue", "metrics", "receipt", "viewer", "requests", "proposals", "publish", "delete"]);
 

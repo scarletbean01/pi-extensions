@@ -29,9 +29,11 @@ import {
 	validateFactoryHoldRow,
 	validateFactoryPointerRow,
 	validateFactoryVersionRow,
+	validateInputOutcomeRow,
 	validateInputRow,
 	validateManagedRunRow,
 	type InputDisposition,
+	type InputOutcomeKind,
 	type StoredAttempt,
 	type StoredCheckoutHold,
 	type StoredFactory,
@@ -40,6 +42,7 @@ import {
 	type StoredFactoryPointer,
 	type StoredFactoryVersion,
 	type StoredInput,
+	type StoredInputOutcome,
 	type StoredManagedRun,
 	type StoredManager,
 	type StoredState,
@@ -461,6 +464,16 @@ export interface RuntimeAssumptions {
 	note: string;
 }
 
+export interface InputOutcomeView {
+	input_id: string;
+	/** Effective (latest `seq`) outcome record for display; supersedes earlier records. */
+	current: StoredInputOutcome;
+	/** Total number of append-only outcome rows recorded for this input (including `current`). */
+	history_count: number;
+	/** Full append-only history ordered by ascending `seq`. */
+	history: StoredInputOutcome[];
+}
+
 export type Inspection = {
 	factory: Factory;
 	inspected_version: string;
@@ -487,6 +500,10 @@ export type Inspection = {
 	/** Learned-constraint proposals (pending, confirmed, rejected, dropped_duplicate). Absent while unmanaged unless damaged/historical. */
 	proposals?: ConstraintProposalView[];
 	proposal_evidence_error?: string;
+	/** Post-settlement human **Outcome records**, kept strictly separate from settlement `disposition`. */
+	outcomes?: InputOutcomeView[];
+	/** Report-only error when `factory_input_outcomes` is missing or unreadable in a v14+ store. */
+	outcome_evidence_error?: string;
 	queue: InputReceipt[];
 	/** Durable stop fence; absent when unmanaged or the control evidence is unreadable. */
 	stopped?: boolean;
@@ -665,7 +682,7 @@ const OUTCOME_KIND_CHECK_SQL = INPUT_OUTCOME_KINDS.map(kind => `'${kind}'`).join
 
 /**
  * Append-only post-settlement human outcome table (SQLite schema v14).
- * Nothing reads or writes this table in P2 ticket 01; ticket 04 owns `/factory outcome`.
+ * Written only through the human-only `/factory outcome` workflow (`factory/outcomes.ts`).
  */
 export const FACTORY_INPUT_OUTCOMES_TABLE_SQL = `
 	CREATE TABLE IF NOT EXISTS factory_input_outcomes (

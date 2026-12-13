@@ -11,15 +11,19 @@ import {
 	type TerminallySupersededSiblingView,
 } from "../bootstrap/factory-evidence.ts";
 import {
+	FACTORY_STORAGE_VERSION,
 	MISSING_DELETION_TABLE_ERROR,
+	MISSING_OUTCOME_TABLE_ERROR,
 	parseVersionToken,
 	VALID_HOLD_STATES,
+	validateInputOutcomeRow,
 	type StoredAttempt,
 	type StoredCheckoutHold,
 	type StoredFactory,
 	type StoredFactoryDeletion,
 	type StoredFactoryHold,
 	type StoredInput,
+	type StoredInputOutcome,
 	type StoredManagedRun,
 	type StoredManager,
 	type StoredState,
@@ -127,6 +131,7 @@ import {
 	type FactoryRead,
 	type HeadStatus,
 	type Identity,
+	type InputOutcomeView,
 	type InputReceipt,
 	type Inspection,
 	type ListProposals,
@@ -1724,6 +1729,39 @@ export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: 
 			let proposalEvidenceError: string | undefined;
 			try { proposals = listProposalRows(db, factoryId).map(proposalView); }
 			catch (error) { proposalEvidenceError = errorMessage(error); }
+			let outcomes: InputOutcomeView[] | undefined;
+			let outcomeEvidenceError: string | undefined;
+			if (version >= FACTORY_STORAGE_VERSION) {
+				if (!hasTable(db, "factory_input_outcomes")) {
+					outcomeEvidenceError = MISSING_OUTCOME_TABLE_ERROR;
+				} else {
+					try {
+						const rawOutcomes = db.prepare(
+							"SELECT outcome_id, factory_id, input_id, outcome, note, recorded_at, recorded_by, seq, record_digest FROM factory_input_outcomes WHERE factory_id = ? ORDER BY input_id ASC, seq ASC",
+						).all(factoryId) as unknown as StoredInputOutcome[];
+						const byInput = new Map<string, StoredInputOutcome[]>();
+						for (const item of rawOutcomes) {
+							const validated = validateInputOutcomeRow(item);
+							const list = byInput.get(validated.input_id);
+							if (list) list.push(validated);
+							else byInput.set(validated.input_id, [validated]);
+						}
+						outcomes = [];
+						for (const [inputId, history] of byInput) {
+							outcomes.push({
+								input_id: inputId,
+								current: history[history.length - 1]!,
+								history_count: history.length,
+								history,
+							});
+						}
+					} catch (error) {
+						outcomeEvidenceError = errorMessage(error);
+					}
+				}
+			} else {
+				outcomes = [];
+			}
 			const proposalSyncBlockers = proposals?.filter(p => p.outcome === "confirmed" && (p.file_sync_state === "pending_write" || p.file_sync_state === "conflict")) ?? [];
 			const steeringByTask = new Map<string, SteeringProjection | undefined>();
 			const { interventions, ...ev } = inspectLaunchEvidence({
@@ -1806,6 +1844,7 @@ export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: 
 				} } : {}),
 				...(requestEvidenceError ? { request_evidence_error: requestEvidenceError } : { requests }),
 				...(proposalEvidenceError ? { proposal_evidence_error: proposalEvidenceError } : { proposals }),
+				...(outcomeEvidenceError ? { outcome_evidence_error: outcomeEvidenceError } : { outcomes }),
 				attention: [
 					...(requestEvidenceError ? [{ kind: "uncertain" as const, reason: requestEvidenceError }] : []),
 					...(controlError ? [{ kind: "uncertain" as const, reason: controlError }] : []),

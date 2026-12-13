@@ -1,7 +1,7 @@
 import { dirname, join, resolve } from "node:path";
 import type { ConstraintProposalView } from "../bootstrap/constraint-proposals.ts";
 import type { DirectionRequestView } from "../bootstrap/factory-requests.ts";
-import type { InputDisposition } from "../bootstrap/factory-records.ts";
+import type { InputDisposition, InputOutcomeKind } from "../bootstrap/factory-records.ts";
 import type { RecoveryReport } from "../bootstrap/recovery.ts";
 import { errorMessage } from "../bootstrap/session-store.ts";
 import type { BootstrapService } from "../bootstrap/lifecycle.ts";
@@ -53,6 +53,11 @@ import {
 	type ResolveConstraintConflict,
 	type RetireConstraint,
 } from "./proposals.ts";
+import {
+	recordInputOutcome,
+	type RecordOutcome,
+	type RecordOutcomeResult,
+} from "./outcomes.ts";
 import { publishFactory, updateOrRestoreFactory } from "./publication.ts";
 import {
 	listFactoryRequests,
@@ -114,6 +119,7 @@ import {
 	type HeadStatus,
 	type Identities,
 	type Identity,
+	type InputOutcomeView,
 	type InputReceipt,
 	type Inspect,
 	type Inspection,
@@ -183,6 +189,8 @@ export type {
 	HeadStatus,
 	Identity as FactoryIdentity,
 	InputDisposition,
+	InputOutcomeKind,
+	InputOutcomeView,
 	InputReceipt,
 	Inspection,
 	LaunchCommitBoundary,
@@ -190,6 +198,8 @@ export type {
 	ManagementState,
 	ManagerAuthority,
 	ProposalsListResult,
+	RecordOutcome,
+	RecordOutcomeResult,
 	ReleasedFactoryRun,
 	RequestsListResult,
 	RetirementDiagnostic,
@@ -225,7 +235,8 @@ type AnyFactoryRequest =
 	| ConfirmConstraint
 	| RejectConstraint
 	| RetireConstraint
-	| ResolveConstraintConflict;
+	| ResolveConstraintConflict
+	| RecordOutcome;
 
 const FACTORY_ACTION_KINDS: Record<AnyFactoryRequest["action"], FactoryActionKind> = {
 	list: "read",
@@ -248,6 +259,7 @@ const FACTORY_ACTION_KINDS: Record<AnyFactoryRequest["action"], FactoryActionKin
 	respond_request: "sync_mutate",
 	redeliver_response: "sync_mutate",
 	propose_constraint: "sync_mutate",
+	record_outcome: "sync_mutate",
 	discard: "async_mutate",
 	launch: "async_mutate",
 	retry_launch: "async_mutate",
@@ -320,6 +332,7 @@ export function factoryOperations(
 		| ReturnType<typeof stopFactory>
 		| ReturnType<typeof deleteFactory>
 		| ReturnType<typeof proposeConstraint>
+		| ReturnType<typeof recordInputOutcome>
 		| ReturnType<typeof confirmConstraint>
 		| ReturnType<typeof rejectConstraint>
 		| ReturnType<typeof retireConstraint>
@@ -365,6 +378,7 @@ export function factoryOperations(
 	function operate(request: RejectConstraint): Promise<{ rejected: boolean; replayed: boolean; target: ConstraintConfirmationTarget; proposal: ConstraintProposalView }>;
 	function operate(request: RetireConstraint): Promise<{ retired: boolean; target: ConstraintConfirmationTarget; proposal?: ConstraintProposalView; constraints_digest?: string }>;
 	function operate(request: ResolveConstraintConflict): Promise<{ resolved: boolean; replayed: boolean; resolution?: "reconfirm" | "abandon"; auto_resolved?: boolean; target: ConstraintConflictTarget; proposal: ConstraintProposalView; constraints_digest?: string }>;
+	function operate(request: RecordOutcome): RecordOutcomeResult;
 	function operate(request: FactoryRead): Factory[] | Identity[] | Inspection | InputReceipt | Factory;
 	function operate(request: AnyFactoryRequest): FactoryOperationResult {
 		const actionKind = FACTORY_ACTION_KINDS[request.action];
@@ -421,6 +435,7 @@ export function factoryOperations(
 		if (request.action === "reject_constraint") return rejectConstraint(proposalsContext(), request);
 		if (request.action === "retire_constraint") return retireConstraint(proposalsContext(), request);
 		if (request.action === "resolve_constraint_conflict") return resolveConstraintConflict(proposalsContext(), request);
+		if (request.action === "record_outcome") return recordInputOutcome({ path }, request);
 
 		if (request.action === "submit") return submitInput({ path, atCommit }, request);
 		if (request.action === "discard") return discardInput({ path, atCommit }, request);

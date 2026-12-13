@@ -20,10 +20,10 @@ import { applyExtensionDefaults } from "./themeMap.ts";
 import { openBriefEditor } from "./factory/editor.ts";
 import { buildQueueView, formatQueueTable } from "./factory/queue.ts";
 import { createFactoryQueueScheduler } from "./factory/scheduler.ts";
-import { formatFactoryMetricsReport, projectFactoryMetrics } from "./factory/telemetry.ts";
+import { formatFactoryMetricsJson, formatFactoryMetricsReport, projectFactoryMetrics } from "./factory/telemetry.ts";
 import { listBundledTemplates, materializeTemplateDraft } from "./factory/templates.ts";
 import { getFactoryViewerStatus, startFactoryViewer, stopFactoryViewer } from "./factory/viewer-command.ts";
-import { VERSION_PATTERN } from "./bootstrap/factory-records.ts";
+import { INPUT_OUTCOME_KINDS, isInputOutcomeKind, VERSION_PATTERN } from "./bootstrap/factory-records.ts";
 import {
 	assertFactoryStoreNotDeletedIgnoringHotJournal,
 	createManagerAuthority,
@@ -304,7 +304,7 @@ export default function (pi: ExtensionAPI) {
 
 	const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 	const FACTORY_SUBCOMMANDS = [
-		"list", "inspect", "queue", "metrics", "receipt", "viewer", "publish", "update", "restore", "resume", "takeover",
+		"list", "inspect", "queue", "metrics", "outcome", "receipt", "viewer", "publish", "update", "restore", "resume", "takeover",
 		"stop", "discard", "delete", "submit", "launch", "retry", "cancel", "settle", "clear", "redeliver",
 		"requests", "respond", "wake", "proposals", "review-proposal", "retire-constraint", "resolve-conflict",
 	] as const;
@@ -848,7 +848,40 @@ export default function (pi: ExtensionAPI) {
 					const inspection = metricsFactory({ action: "inspect", factory_id: factoryId });
 					try { observeFactory(inspection, metricsFactory); } catch { /* Activation must not replace the command's result. */ }
 					const metrics = projectFactoryMetrics(inspection);
-					ctx.ui.notify(asJson ? JSON.stringify(metrics, null, 2) : formatFactoryMetricsReport(metrics), "info");
+					ctx.ui.notify(asJson ? JSON.stringify(formatFactoryMetricsJson(metrics), null, 2) : formatFactoryMetricsReport(metrics), "info");
+					return;
+				}
+				if (action === "outcome") {
+					if (inAgentSession()) {
+						throw new Error("Factory outcome recording is human-only and cannot run from a Bootstrap worker session");
+					}
+					if (rest.length < 3) {
+						throw new Error(`Usage: /factory outcome <factory> <input-id> <${INPUT_OUTCOME_KINDS.join("|")}> [note]`);
+					}
+					const { factoryId } = resolveFactoryTarget(rest[0]);
+					const inputId = validateFactoryToken(rest[1], "input_id");
+					const outcomeArg = rest[2];
+					if (!isInputOutcomeKind(outcomeArg)) {
+						throw new Error(`Invalid outcome "${outcomeArg}"; expected one of: ${INPUT_OUTCOME_KINDS.join(", ")}`);
+					}
+					const note = rest.length > 3 ? rest.slice(3).join(" ") : undefined;
+					const sessionId = ctx.sessionManager?.getSessionId?.();
+					const recordedBy = typeof sessionId === "string" && sessionId.trim() ? `human:${sessionId.trim()}` : "human";
+					const result = factory({
+						action: "record_outcome",
+						factory_id: factoryId,
+						input_id: inputId,
+						outcome: outcomeArg,
+						...(note !== undefined ? { note } : {}),
+						caller: "human",
+						recorded_by: recordedBy,
+					});
+					const superseded = result.supersedes_seq !== null ? ` (superseded seq ${result.supersedes_seq}; ${result.history_count} total in history)` : ` (seq ${result.outcome.seq})`;
+					const noteLine = result.outcome.note ? `\nNote: ${result.outcome.note}` : "";
+					ctx.ui.notify(
+						`Outcome recorded for ${result.factory_name} (${result.factory_id}) input ${result.input_id}: ${result.outcome.outcome}${superseded}\nSettlement state (unchanged): ${result.disposition}${noteLine}`,
+						"info",
+					);
 					return;
 				}
 				if (action === "receipt") {
@@ -1492,7 +1525,7 @@ export default function (pi: ExtensionAPI) {
 					ctx.ui.notify(JSON.stringify({ ...summaryResult, manifest: publicManifest(manifest) }, null, 2), "info");
 					return;
 				}
-				throw new Error("Usage: /factory [list | inspect <factory> [version] | queue <factory> [--open | --all] [--json] | metrics <factory> [--json] | receipt <factory> <reference> | viewer [stop | status] | publish | update <factory> | restore <factory> <version> | resume <factory> | takeover <factory> | stop <factory> | discard <factory> <input-id> | delete <factory> | submit <factory> [reference] | launch <factory> | retry <factory> <input-id> <previous-attempt-id> | cancel <factory> | settle <factory> | clear <factory> | redeliver <factory> <successor-node> [source-node] | requests <factory> | respond <factory> <request-id> | wake <factory> <request-id> | proposals <factory> | review-proposal <factory> <proposal-id> | retire-constraint <factory> <constraint-id> | resolve-conflict <factory> <proposal-id>]");
+				throw new Error("Usage: /factory [list | inspect <factory> [version] | queue <factory> [--open | --all] [--json] | metrics <factory> [--json] | outcome <factory> <input-id> <merged|reverted|abandoned|escaped-defect> [note] | receipt <factory> <reference> | viewer [stop | status] | publish | update <factory> | restore <factory> <version> | resume <factory> | takeover <factory> | stop <factory> | discard <factory> <input-id> | delete <factory> | submit <factory> [reference] | launch <factory> | retry <factory> <input-id> <previous-attempt-id> | cancel <factory> | settle <factory> | clear <factory> | redeliver <factory> <successor-node> [source-node] | requests <factory> | respond <factory> <request-id> | wake <factory> <request-id> | proposals <factory> | review-proposal <factory> <proposal-id> | retire-constraint <factory> <constraint-id> | resolve-conflict <factory> <proposal-id>]");
 			} catch (error) { ctx.ui.notify(errorMessage(error), "error"); } finally {
 				invalidateCompletionCache();
 				// Observe durable evidence only; never resume management to enable a tool.

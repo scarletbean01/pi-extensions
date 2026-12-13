@@ -171,6 +171,24 @@ export interface StoredFactoryDeletion {
 	record_digest: string;
 }
 
+export interface StoredInputOutcome {
+	outcome_id: string;
+	factory_id: string;
+	input_id: string;
+	outcome: InputOutcomeKind;
+	note: string | null;
+	recorded_at: string;
+	recorded_by: string;
+	seq: number;
+	record_digest: string;
+}
+
+const VALID_INPUT_OUTCOME_KINDS = new Set<string>(INPUT_OUTCOME_KINDS);
+
+export function isInputOutcomeKind(value: unknown): value is InputOutcomeKind {
+	return typeof value === "string" && VALID_INPUT_OUTCOME_KINDS.has(value);
+}
+
 export function sha256Hex(value: string): string {
 	return createHash("sha256").update(value, "utf8").digest("hex");
 }
@@ -304,6 +322,24 @@ export function factoryDeletionRecordDigest(row: Omit<StoredFactoryDeletion, "re
 		row.pi_session_file,
 		row.pid,
 	]));
+}
+
+export function inputOutcomeRecordDigest(row: Omit<StoredInputOutcome, "record_digest">): string {
+	return sha256Hex(JSON.stringify([
+		"input-outcome-v1",
+		row.outcome_id,
+		row.factory_id,
+		row.input_id,
+		row.outcome,
+		row.note,
+		row.recorded_at,
+		row.recorded_by,
+		row.seq,
+	]));
+}
+
+export function buildInputOutcomeRow(row: Omit<StoredInputOutcome, "record_digest">): StoredInputOutcome {
+	return { ...row, record_digest: inputOutcomeRecordDigest(row) };
 }
 
 export function buildFactoryDeletionRow(row: Omit<StoredFactoryDeletion, "record_digest">): StoredFactoryDeletion {
@@ -465,6 +501,32 @@ export function validateFactoryDeletionRow(row: StoredFactoryDeletion): StoredFa
 		|| factoryDeletionRecordDigest(row) !== row.record_digest
 	) {
 		throw new Error(`Factory storage corruption detected for ${row.factory_id}: deletion evidence mismatch`);
+	}
+	return row;
+}
+
+/** Validate persisted `factory_input_outcomes` row invariants and digest. */
+export function validateInputOutcomeRow(row: StoredInputOutcome): StoredInputOutcome {
+	if (
+		typeof row.outcome_id !== "string"
+		|| row.outcome_id.length === 0
+		|| typeof row.factory_id !== "string"
+		|| row.factory_id.length === 0
+		|| typeof row.input_id !== "string"
+		|| row.input_id.length === 0
+		|| !isInputOutcomeKind(row.outcome)
+		|| (row.note !== null && typeof row.note !== "string")
+		|| typeof row.recorded_at !== "string"
+		|| row.recorded_at.length === 0
+		|| Number.isNaN(Date.parse(row.recorded_at))
+		|| typeof row.recorded_by !== "string"
+		|| row.recorded_by.length === 0
+		|| !Number.isInteger(row.seq)
+		|| row.seq < 1
+		|| !SHA256_HEX.test(row.record_digest)
+		|| inputOutcomeRecordDigest(row) !== row.record_digest
+	) {
+		throw new Error(`Factory storage corruption detected for ${row.factory_id} input ${row.input_id}: outcome evidence mismatch`);
 	}
 	return row;
 }
