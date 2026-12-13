@@ -21,6 +21,14 @@ export interface NodeRunnerCapabilities {
 	readonly direction_requests: boolean;
 	readonly token_telemetry: boolean;
 	readonly decision_verdicts: boolean;
+	/** Whether the runner accepts Pi's structured findings review protocol. */
+	readonly structured_review?: boolean;
+	/** Whether the runner participates in Pi persona-based loop fallback. */
+	readonly persona_fallback?: boolean;
+	/** Whether its endpoint accepts dispatcher recovery without a dispatcher Coms session. */
+	readonly direct_coms_handoff?: boolean;
+	/** Whether dispatcher recovery can wake this runner through a Host terminal. */
+	readonly pane_wake?: boolean;
 	readonly external_effects: RunnerExternalEffects;
 	readonly completion_channel: RunnerCompletionChannel;
 }

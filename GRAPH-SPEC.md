@@ -85,7 +85,7 @@ Validation (all at plan time, so a dry run reports them):
 
 ### Delegate declarations (planning only)
 
-The plan normalizer accepts `kind: "delegate"` with a node ID, sub-task and nested `delegate` configuration (`harness`, optional `model` and `effort`, `permission_posture`, `revision`, `inactivity_s`). Delegates are hierarchy leaves, not Parent nodes. Validation checks direction requests, native schema-enforced verdicts, Steering note eligibility and resume against static adapter capabilities. `bypass` cannot be paired with additional pass-through environment variables. No delegate launch or manifest format is enabled by this planning change.
+The dispatcher authoring schema and plan normalizer accept `kind: "delegate"` with a node ID, sub-task and nested `delegate` configuration (`harness`, optional `model` and `effort`, `permission_posture`, `revision`, `inactivity_s`). Delegates are hierarchy leaves, not Parent nodes. Validation checks direction requests, native schema-enforced verdicts, Steering note eligibility and resume against static adapter capabilities. `bypass` cannot be paired with additional pass-through environment variables. Nested `args`, `extra_flags`, and `passthrough_env` are not dispatcher settings. Decision planning gates exit-code mappings on verdict support and the `exit_code` completion channel, structured findings on `structured_review`, and persona fallback on `persona_fallback` for both the reviewer and revision target. No delegate launch or manifest format is enabled by this planning change.
 
 ### Limits and configuration
 

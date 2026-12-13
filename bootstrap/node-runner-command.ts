@@ -33,6 +33,7 @@ export const COMMAND_RUNNER_CAPABILITIES: NodeRunnerCapabilities = Object.freeze
 	decision_verdicts: true,
 	external_effects: "bounded_local",
 	completion_channel: "exit_code",
+	direct_coms_handoff: true,
 });
 
 const ALLOWED_COMMAND_ENV_VARS = new Set([

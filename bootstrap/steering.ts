@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { lstatSync, mkdirSync, opendirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { resolveRunnerCapabilities } from "./node-runner-capabilities.ts";
 import type { ExecutionState } from "./outcomes.ts";
 import {
 	assertNoSymlinkPath, assertSimpleIdentifier, assertTaskId, atomicJson, createDurableDirectoryPath,
@@ -686,7 +687,7 @@ export type SteerableNodeMode = "waiting" | "running" | "parked" | "waiting_for_
 export function resolveNodeSteerability(
 	run: SteeringRunContext,
 	node: SteeringNodeState,
-	options: { requireLiveWorker?: boolean } = {},
+	options: { requireLiveWorker?: boolean; resolveCapabilities?: typeof resolveRunnerCapabilities } = {},
 ): { steerable: true; mode: SteerableNodeMode } | { steerable: false; stateLabel: string; reason: string } {
 	if (run.session_dir_removed || run.status === "cleaned") {
 		return { steerable: false, stateLabel: "cleaned", reason: "Run is cleaned or its session directory is unavailable" };
@@ -701,8 +702,10 @@ export function resolveNodeSteerability(
 		const label = run.outcome_state ?? "settled";
 		return { steerable: false, stateLabel: label, reason: `Run has already settled (${label}) and cannot accept steering notes` };
 	}
-	if (node.kind === "command") {
-		return { steerable: false, stateLabel: "command", reason: `Node "${node.node_id}" is a command node; Command nodes cannot receive steering notes` };
+	if (!(options.resolveCapabilities ?? resolveRunnerCapabilities)(node)?.steering_notes) {
+		const kind = node.kind ?? "agent";
+		const label = kind[0].toUpperCase() + kind.slice(1);
+		return { steerable: false, stateLabel: kind, reason: `Node "${node.node_id}" is a ${kind} node; ${label} nodes cannot receive steering notes` };
 	}
 	if (node.finalized) {
 		return { steerable: false, stateLabel: "finalized", reason: `Node "${node.node_id}" is finalized and cannot receive steering notes` };

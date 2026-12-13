@@ -92,7 +92,7 @@ function loaded(t: test.TestContext, model = "", exec?: (command: string, args: 
 	return { get activeTools() { return [...activeTools]; }, setActiveTools: (names: string[]) => { activeTools = [...names]; }, root, cwd, home, agentDir, stateDir: join(root, "state"), exec, ctx, tools, commands, hooks, widgets, notifications, followUps, followUpEvents, execCalls, get redraws() { return redraws; }, call: (name: string, params: unknown, callId = "call-1") => tools.get(name).execute(callId, params, undefined, undefined, ctx) };
 }
 
-test("all bundled templates dry-run with blocking Write scope and zero dispatcher schema growth", t => {
+test("all bundled templates dry-run with blocking Write scope within the dispatcher schema budget", t => {
 	const f = loaded(t);
 	writeFileSync(join(f.cwd, ".pi", "bootstrap.json"), JSON.stringify({
 		modelAliases: {
@@ -116,13 +116,12 @@ test("all bundled templates dry-run with blocking Write scope and zero dispatche
 	const schemas = [...f.tools.values()].map(({ name, description, parameters }) => ({ name, description, parameters }));
 	const serialized = JSON.stringify(schemas);
 	const characters = serialized.length;
-	assert.equal(characters, 24_591, "serialized character baseline");
-	assert.equal(Buffer.byteLength(serialized), 24_597, "serialized UTF-8 byte baseline");
+	assert.equal(characters, 24_733, "serialized character baseline");
+	assert.equal(Buffer.byteLength(serialized), 24_739, "serialized UTF-8 byte baseline");
 	t.diagnostic(`Eight dispatcher schemas: ${characters} serialized characters`);
 	const validation = JSON.stringify(schemas.map(({ name, parameters }) => ({ name, parameters })), (key, value) => key === "description" ? undefined : value);
-	// Re-pinned for review-loop-improvements ticket 04 from ticket 01's 3947dd83:
-	// added optional decision.fallback ({ persona }) for two-agent structured-review loops.
-	assert.equal(createHash("sha256").update(validation).digest("hex"), "7f1f37f6fa81d01372f900b84a57b358c836a63979efbdbdb3d18901215b60bc");
+	// Re-pinned for dw-02: optional delegate kind and nested dispatcher configuration.
+	assert.equal(createHash("sha256").update(validation).digest("hex"), "2c7e4d634f18b626f4389baaf9dab3fb6899827fffae00d7136244b6ff44f410");
 	// Ticket 06 base (272c0d4): 24,582 characters; command-node discoverability may add at most 300.
 	assert.ok(characters <= 24582 + 300, `schema budget exceeded: ${characters}`);
 	assert.equal(schemas.length, 8);

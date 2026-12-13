@@ -21,6 +21,7 @@ import {
 import { decideAdmission, effectiveDependencyPolicy, executionFromResult } from "./outcomes.ts";
 import { parseTaskInput, taskInputPath } from "./contracts.ts";
 import { readCancelRecordSafe, readOutcomeClaimSafe, readRunCancelRecordSafe } from "./cancellation.ts";
+import { resolveRunnerCapabilities } from "./node-runner-capabilities.ts";
 import { readFailFast } from "./ownership.ts";
 import { verificationPath } from "./verification.ts";
 import { validateBoundReviewCompletion } from "./structured-review.ts";
@@ -599,6 +600,7 @@ export interface RecoveryRequest {
 }
 /** What the caller supplies for acting: Coms first, then the shared pane fallback when Coms cannot reach the worker. */
 export interface RecoveryDeps {
+	resolveCapabilities?: typeof resolveRunnerCapabilities;
 	/** Send `prompt` to the Coms session `target`. Resolves once Coms accepted the message (transport only); rejects when it could not be sent. */
 	wake?: (target: string, prompt: string, signal?: AbortSignal) => Promise<void>;
 	/** Injectable shared fallback; defaults to tryPaneWake. */
@@ -792,7 +794,8 @@ export async function retryDelivery(manifest: BootstrapManifest, source: AgentLa
 	if (before.verdict !== "retry_delivery") return refuse(`${before.reason}. Nothing was sent`);
 	const destinationConfig = parseWorkerConfig(readJson<unknown>(join(dir, `${destination.instance_id}.config.json`)));
 	if (!destinationConfig.handoff_protocol) return refuse(`${destination.node_id} was launched before durable handoffs: it cannot verify a redelivery from the dispatcher, so only its own predecessor can notify it. Nothing was sent`);
-	const direct = destinationConfig.kind === "command" && (!deps.senderSession || !deps.wake);
+	const caps = (deps.resolveCapabilities ?? resolveRunnerCapabilities)(destinationConfig);
+	const direct = caps?.direct_coms_handoff && (!deps.senderSession || !deps.wake);
 	if (!direct && !deps.senderSession) return refuse("the dispatcher has no Coms identity in this session, so the successor could not verify a message from it (load Coms in this session). Nothing was sent");
 	if (!direct && !deps.wake) return refuse("no way to attempt a Coms wake-up from this session (Coms is not available). Nothing was sent");
 	const senderSession = deps.senderSession ?? `bootstrap-dispatcher-${manifest.task_id}`;
@@ -858,8 +861,8 @@ export async function retryDelivery(manifest: BootstrapManifest, source: AgentLa
 		comsError = errorMessage(error);
 		if (isComsFallbackEligibleError(comsError)) {
 			fallbackAttempted = true;
-			if (destinationConfig.kind === "command") {
-				paneResult = { outcome: "skipped", reason: `command node destination ${destination.instance_id} does not support PTY pane wake-up` };
+			if (caps?.launch_mode !== "host_terminal" || !caps.pane_wake) {
+				paneResult = { outcome: "skipped", reason: `${destinationConfig.kind ?? "agent"} node destination ${destination.instance_id} does not support PTY pane wake-up` };
 			} else {
 				const wakePane = deps.paneWake ?? tryPaneWake;
 				try {

@@ -1,5 +1,7 @@
 /** Planning for decisions in node-form chains and the limits that bound their loops. */
 import type { GenerateRequest, PlannedNode } from "./lifecycle.ts";
+import { resolveRunnerCapabilities } from "./node-runner-capabilities.ts";
+import type { NodeRunnerCapabilities } from "./node-runner-contract.ts";
 import { pathsOverlap } from "./ownership.ts";
 import { isRecord, NODE_ID_PATTERN, nonEmpty } from "./session-store.ts";
 
@@ -104,7 +106,7 @@ export function validateGraphLimits(path: string, graph: unknown): GraphLimits {
 }
 
 /** The chain is already normalized into dependency order, including explicit step order. */
-export function planDecisions(request: GenerateRequest, nodes: PlannedNode[], project: GraphLimits, global: GraphLimits) {
+export function planDecisions(request: GenerateRequest, nodes: PlannedNode[], project: GraphLimits, global: GraphLimits, resolveCapabilities: (node: PlannedNode) => NodeRunnerCapabilities | undefined = resolveRunnerCapabilities) {
 	const resolveLimit = (key: LimitKey, label: string, requested: unknown, builtIn: number) => {
 		const value = requested === undefined
 			? project.defaults[key] ?? global.defaults[key] ?? builtIn
@@ -160,9 +162,10 @@ export function planDecisions(request: GenerateRequest, nodes: PlannedNode[], pr
 		if (decision === undefined) continue;
 		const label = `decision for ${node.node_id}`;
 		if (!isRecord(decision)) throw new Error(`${label} must be an object`);
+		const caps = resolveCapabilities(node);
 		let rejectExitCodes: number[] | undefined;
 		if (decision.reject_exit_codes !== undefined) {
-			if (node.kind !== "command") {
+			if (!caps?.decision_verdicts || caps.completion_channel !== "exit_code") {
 				throw new Error(`Node ${node.node_id}: reject_exit_codes is only supported on command nodes`);
 			}
 			if (!Array.isArray(decision.reject_exit_codes) || decision.reject_exit_codes.length === 0) {
@@ -179,7 +182,7 @@ export function planDecisions(request: GenerateRequest, nodes: PlannedNode[], pr
 			rejectExitCodes = [...deduped].sort((a, b) => a - b);
 		}
 		if (decision.structured_review !== undefined) {
-			if (node.kind === "command") {
+			if (!caps?.structured_review) {
 				throw new Error(`Node ${node.node_id}: structured_review is only supported on agent decision nodes`);
 			}
 			if (typeof decision.structured_review !== "boolean") {
@@ -189,7 +192,7 @@ export function planDecisions(request: GenerateRequest, nodes: PlannedNode[], pr
 		const structuredReview = decision.structured_review === true;
 		let fallbackPersona: string | undefined;
 		if (decision.fallback !== undefined) {
-			if (node.kind === "command") {
+			if (!caps?.persona_fallback) {
 				throw new Error(`Node ${node.node_id}: fallback is only supported on agent decision nodes`);
 			}
 			if (!isRecord(decision.fallback)) {
@@ -292,8 +295,8 @@ export function planDecisions(request: GenerateRequest, nodes: PlannedNode[], pr
 		}
 		for (const id of loop_body) inLoop.add(id);
 		if (fallbackPersona !== undefined) {
-			if (targetNode.kind === "command") {
-				throw new Error(`Node ${node.node_id}: decision.fallback target ${targetNode.node_id} cannot be a command node`);
+			if (!resolveCapabilities(targetNode)?.persona_fallback) {
+				throw new Error(`Node ${node.node_id}: decision.fallback target ${targetNode.node_id} cannot be a ${targetNode.kind ?? "agent"} node`);
 			}
 			if (loop_body.length !== 2) {
 				throw new Error(`Node ${node.node_id}: decision.fallback requires a two-agent loop body (got ${loop_body.join(" → ")})`);

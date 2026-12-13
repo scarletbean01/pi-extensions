@@ -4,13 +4,13 @@
 
 **Blocked by:** 01
 
-**Status:** blocked — plan validation is implemented, but dispatcher authoring and lifecycle integration are outside the assigned write paths.
+**Status:** done
 
 - [x] `NodeKind` gains `"delegate"`; `normalizeAgents` loads a valid delegate declaration and applies `scoped`, `fresh`, and 600 (`delegate-plan.test.ts`).
 - [x] Plan normalization tests verify each named rejection: `intervention` on a delegate; a Decision node backed by an adapter without native schema-enforced output; a Steering-note target or revision mode the adapter does not declare; a delegate used as a hierarchical Parent node (leaf-only in revision 1); `bypass` when any additional pass-through environment variable is configured.
-- [ ] Static declarations and the limited adapter prove capability-based plan checks for steering, resume, and decisions. Live steering and recovery wiring is not implemented.
-- [x] Dispatcher planning rejects nested args, extra flags, and pass-through variable names; only the plan-authoring normalizer accepts them (`delegate-plan.test.ts`).
-- [x] `tools.test.ts` passes with eight tools, unchanged schema bytes, pinned hash, and ceiling.
+- [x] Static declarations drive validation, live steering, recovery transport, and decision planning; same-kind adapter substitutions change the outcomes (`delegate-plan.test.ts`, `delegate-consumers.test.ts`).
+- [x] `bootstrap_generate` exposes the six nested fields; dispatcher preparation rejects nested args, extra flags, and pass-through variable names (`delegate-plan.test.ts`).
+- [x] `tools.test.ts` passes with eight tools and 24,733 serialized characters below the unchanged 24,882 ceiling; schema hash deliberately re-pinned.
 - [x] Existing deterministic compatibility tests pass without changes to persisted formats or manifest readers.
 - [x] `delegate-plan.test.ts` covers every named rejection and successful normalization.
-- [x] `bootstrap/README.md`, `bootstrap/HOST.md`, `GRAPH-SPEC.md`, and ADR 0015 describe the planning/runtime boundary.
+- [x] `bootstrap/README.md`, `bootstrap/HOST.md`, `GRAPH-SPEC.md`, `docs/factory-publication.md`, and ADR 0015 describe authoring, capability routing, and the fail-closed runtime boundary.

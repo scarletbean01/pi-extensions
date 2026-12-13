@@ -15,3 +15,16 @@ export const limitedDelegateAdapter = {
 		native_schema_output: false,
 	} satisfies DelegateCapabilities),
 };
+
+/** Synthetic adapter whose capabilities need not match the node's persisted kind. */
+export const alternateRunnerAdapter = {
+	capabilities: Object.freeze({
+		...limitedDelegateAdapter.capabilities,
+		steering_notes: true,
+		completion_channel: "exit_code" as const,
+		structured_review: true,
+		persona_fallback: true,
+		direct_coms_handoff: true,
+		pane_wake: false,
+	}),
+};

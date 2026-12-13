@@ -368,7 +368,7 @@ Once a healthy edge is accepted and `fired`, LLM-facing status text omits the 32
 
 The plan normalizer accepts leaf nodes with `node_id`, `sub_task`, and a nested `delegate` object, for example `{"harness":"claude","model":"example","effort":"high"}`. `harness` is `claude` or `codex`; `model` and `effort` are optional. `permission_posture`, `revision`, and `inactivity_s` default to `scoped`, `fresh`, and `600` seconds. Native schema-enforced verdicts, Steering note eligibility, and session resume are checked against the selected adapter's capability declaration. Delegates cannot request human intervention or act as hierarchical parents.
 
-Plan-file or blueprint validation may accept nested `args`, `extra_flags`, and `passthrough_env`; these are not dispatcher inputs. `bypass` is incompatible with a nonempty `passthrough_env`. This is validation only: the dispatcher schema is unchanged, and launch and publication reject delegate plans until a delegate runtime is registered.
+`bootstrap_generate` exposes these six nested fields for authoring. Nested `args`, `extra_flags`, and `passthrough_env` are rejected by the dispatcher and reserved for plan-file or blueprint validation. `bypass` is incompatible with a nonempty `passthrough_env`. Launch preparation (including dry runs) and Factory publication still reject delegate plans until a delegate runtime is registered.
 
 ### Deterministic command nodes (`kind: "command"`)
 
