@@ -20,9 +20,9 @@ Pi's installed binary emits fields in `state`, `app`, `kind` (for `blocked`; Pi'
 
 ## Personas
 
-A **persona** is a Markdown file that describes a kind of agent: its name, its tools, its model, and its instructions. An **agent** is a running Pi session that was started from a persona.
+A **persona** describes a kind of agent: its name, its tools, its model, and its instructions. An **agent** is a running Pi session that was started from a persona.
 
-Bootstrap looks for personas in two places only:
+Bootstrap looks for file-backed personas (Markdown files) in two places only. Factory publication can also resolve [inline personas in `draft.personas`](../docs/factory-guide.md#create-a-factory-v1) without looking for a file for those personas.
 
 | Where | Use it for |
 | --- | --- |
@@ -35,7 +35,7 @@ If both places have a persona with the same name (upper or lower case does not m
 
 Personas in other folders (`.claude/agents`, `.gemini/agents`, `.codex/agents`, or a plain `agents` folder) are **not** found. Bootstrap does not fall back to them. To move your old personas over, follow the [migration guide](MIGRATION.md).
 
-The old interactive persona switcher (`system-select`) is gone, along with its `/system` command, its `--agent` flag and its shortcuts for cycling personas. Both Bootstrap and `subagent-widget` (`/sub --persona` and `subagent_create`) discover and resolve personas from these two places; `subagent-widget` delivers the persona body through the launch environment (`PI_SUBAGENT_PERSONA_PROMPT`, removed from the child's environment after its helper loads), so it rejects persona bodies containing NUL bytes or exceeding 100 KiB (102,400 UTF-8 bytes) before launching a child.
+The old interactive persona switcher (`system-select`) is gone, along with its `/system` command, its `--agent` flag and its shortcuts for cycling personas. Both Bootstrap and `subagent-widget` (`/sub --persona` and `subagent_create`) discover and resolve file-backed personas from these two places; `subagent-widget` delivers the persona body through the launch environment (`PI_SUBAGENT_PERSONA_PROMPT`, removed from the child's environment after its helper loads), so it rejects persona bodies containing NUL bytes or exceeding 100 KiB (102,400 UTF-8 bytes) before launching a child.
 
 A persona can also back a subagent: `subagent-widget` snapshots its prompt, resolved model and thinking level, non-empty `tools:` list (absent or empty tools keep the read-only set), and resolved `skills:` paths (none when omitted or empty) at launch. Explicit `--model` and `--thinking` flags (or tool parameters) override the persona, which overrides the parent's model and thinking level, and those overrides stay sticky across continuations; `--skills` adds skills for that launch or turn only, `extensions:`, `color` and `description` are ignored, and `--write` cannot be combined with a persona, at launch or on continue. Continuations (`/subcont` and `subagent_continue`) reuse the launch snapshot—so later edits or deletions of the persona file do not affect already-started subagents—and `/subcont` rejects `--persona` while `subagent_continue` rejects a `persona` argument. Before continuing, `subagent-widget` checks that each snapshotted persona skill path still exists on disk and fails before starting a child if one is missing.
 
