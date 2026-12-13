@@ -1,0 +1,30 @@
+# Headless Harness adapters and fail-closed outcome classification for Delegate nodes
+
+[ADR 0010](0010-shared-node-runner-seam-and-two-axis-settlement.md) added `kind: "delegate"` behind the shared **Node runner** seam. We run **Delegate nodes** (starting with Claude Code and Codex CLI) headlessly in revision 1, through a **Harness adapter**: a pure per-CLI module that declares static capabilities, preflights, builds the invocation, parses the stream incrementally, and classifies the final result. Spawning, stdio capture, signals, **Execution handle** persistence, Write-scope snapshots, and **Settlement** stay in the shared `node-runner.ts`; an adapter never spawns or kills a process. Outcomes come only from the terminal event payload, never the exit code alone, and cancellation never claims clean settlement from an exit code.
+
+## Decisions
+
+- **Launch mode:** `headless_process` only. No `herdr`/`hc` pane, no Host attachment; observability is the streamed transcript. The contract carries a `completion_channel` capability so an interactive `host_terminal` mode (needing a hook- or file-based completion offer and transcript-scraped telemetry) can follow without a rewrite.
+- **Permission posture:** `scoped` by default (workspace-write sandbox or tool allowlist, credentials scrubbed from env). `bypass` (`--dangerously-skip-permissions` and equivalents) is an explicit per-node opt-in recorded in the **Factory definition version**, flagged as unbounded external effects in reports and the viewer, and refused for any node whose env carries push, PR, or deploy credentials. Harness flags are defense in depth; the mechanical post-attempt **Write scope** check stays the only authority.
+- **Inputs:** the runner renders the brief, constraints, and **Factory knowledge** inline into the prompt and writes `task-input.json`, `upstream-index.json`, and artifact paths into the session directory for the harness to read with its own file tools. No MCP shim, no new dispatcher tool. Digests are verified by the runner; the harness has read access only, never handoff authority (ADR 0003).
+- **Revisions:** `clean_slate` by default, carrying rejection feedback and attempt history in the prompt; `resumable_session` is a per-node opt-in available only when the adapter declares it (Claude Code first, with `--system-prompt-snapshot on` under `--bare`).
+- **Governance parity:** `direction_requests: false` (intervention on a delegate is a plan validation error; a `closed` **Risk lane** hit settles `blocked`); `steering_notes: true` between attempts only; mid-run submission is rejected.
+- **Hangs:** stdin is closed, the attempt deadline applies, and a per-node inactivity watchdog (default 10 minutes) settles a stall or unrecognised interactive prompt as `failure` with stall evidence, spending zero revisions.
+- **Classification:** terminal success plus a schema-valid result is `success` (or `approve`/`reject` for a decision delegate); auth, network, rate-limit, config, and stall errors are `failure` with zero revisions; a schema-valid rejecting result is `reject` and spends a revision. A decision delegate requires the adapter to declare native schema-enforced output.
+- **Cancellation:** `SIGTERM` with a 4 s grace then `SIGKILL`, under `systemd-run --user --scope` when available so the cgroup is verified empty. Without it, pgid kill plus a post-exit descendant scan; a surviving descendant sets `resume_risk: unknown` and fails closed in **Settlement**.
+- **Config surface:** `kind: "delegate"` plus one small nested object (`harness`, `model`, `effort`, `permission_posture`, `revision`, `inactivity_s`). Raw argv and extra flags are never LLM-settable; richer config comes from a **Factory blueprint** or `plan_file`. The goal is to stay inside the existing 8-tool schema headroom.
+- **Evidence:** the full NDJSON stream is written to a per-attempt transcript file (avoiding the 512 KiB `command-runner.ts` cap). The `v12` `delegate_evidence` sub-payload (`version: 1`) holds harness and CLI version, session ID, transcript path and SHA-256, normalized usage (`input_tokens` uncached-only, `cached_input_tokens`, `cache_write_tokens`, `output_tokens`, `model`), the error class, and the permission posture. Usage a harness does not emit is `null`, never guessed; a configured model is recorded as configured.
+
+## Considered options
+
+- **Run harnesses interactively in a Host terminal with permissions bypassed.** Rejected for revision 1: no structured result or exit code, so completion would need a second hook/file channel, telemetry would be scraped from transcript files, and Host status is never workflow truth (ADR 0003). Bypass also removes the harness's own guardrails while OS sandboxing (`P4`) is out of scope. Kept as a future capability.
+- **Reuse `command-runner.ts` with wrapper scripts.** Already rejected in ADR 0010.
+- **A bridge tool (MCP server or CLI shim) replacing `bootstrap_read_input`.** Rejected: a second protocol to secure and version for no gain over file pointers.
+- **Resume sessions by default.** Rejected: only Claude's resume stability was verified, and a fresh context avoids anchoring on a failed attempt.
+- **Subreaper reaping.** Dropped for revision 1: Node cannot call `PR_SET_CHILD_SUBREAPER`.
+
+## Consequences
+
+- Gemini CLI is a documented third-adapter follow-up; it lacks native schema output and cache-write counts, so it could not be a decision delegate.
+- Codex CLI `0.177.4` is installed locally. Its help surface confirms `--json`, `--output-schema`, `-o`, `--sandbox read-only|workspace-write|danger-full-access`, `exec resume <id>` (which also accepts `--output-schema`), and `--ephemeral`. Resume prompt stability, stdin-EOF behaviour, and the terminal-event usage fields were not exercised live. The adapter is built against fixtures first, with a live smoke test gated on the binary being present and authenticated (so it can run here and skip in CI).
+- Revision-1 revisions lose KV-cache reuse unless a node opts into `resume`.
