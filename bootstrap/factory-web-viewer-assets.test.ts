@@ -176,7 +176,7 @@ test("served HTML shell, stylesheets, and app.js have strict local-only hygiene,
 			assert.match(html, /<link[^>]*href="\/style\.css"/);
 			assert.match(html, /<script[^>]*src="\/safe\.js"/);
 			assert.match(html, /<script[^>]*src="\/app\.js"/);
-			for (const viewLabel of ["Factories", "Live Graph", "Inspect", "Queue", "Receipts", "Requests", "Proposals"]) {
+			for (const viewLabel of ["Factories", "Live Graph", "Inspect", "Queue", "Receipts", "Requests", "Proposals", "Metrics"]) {
 				assert.ok(html.includes(viewLabel), `HTML missing view navigation label "${viewLabel}"`);
 			}
 
@@ -4489,6 +4489,98 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 					assert.match(unavailable.content.textContent, /Steering notes are unavailable/);
 					assert.match(unavailable.content.textContent, /Evidence unavailable/);
 					unavailable.assertSafeDom();
+
+					const metricsFull = bootApp("?factory=fac_metrics&view=metrics", async url => {
+						if (url === "/api/factories") return jsonResp(200, [{ factory_id: "fac_metrics", name: "Metrics Fac", current_version: "v1", management: "managed" }]);
+						if (url === "/api/factories/fac_metrics/metrics") {
+							return jsonResp(200, {
+								report_only: true,
+								schema_version: 1,
+								factory_id: "fac_metrics",
+								factory_name: "Metrics Fac",
+								generated_at: "2026-12-13T12:00:00.000Z",
+								speed_and_cost_withheld: false,
+								outcomes: {
+									available: true,
+									settled_count: 2,
+									cleared_count: 0,
+									with_outcome_count: 1,
+									unrecorded_count: 1,
+									coverage_label: "2 settled, 1 with outcome",
+									by_kind: { merged: 1, reverted: 0, abandoned: 0, "escaped-defect": 0 },
+									records: [{ input_id: "in_1", current: { seq: 1, outcome: "merged", note: "ok" }, history_count: 1, history: [] }],
+								},
+								token_ledger: {
+									tier: "run_evidence",
+									available: true,
+									status: "available",
+									totals: { input: 100, cache_read: 50, cache_write: 20, output: 30 },
+									recorded_attempts: 1,
+									usage_unavailable_count: 1,
+									usage_unavailable_by_reason: { pre_ledger_version: 1 },
+									runs_without_evidence_count: 0,
+									runs_without_evidence_by_reason: {},
+									command_nodes_skipped: 1,
+									models: ["test-model"],
+								},
+								metrics: {
+									queue_wait: { id: "queue_wait", label: "Queue wait", tier: "store_only", kind: "duration", available: true, status: "available", value: { unit: "ms", mean_ms: 1000, min_ms: 1000, max_ms: 1000, total_ms: 1000 }, sample_size: 1, unavailable_count: 0, unavailable_by_reason: {} },
+									cycle_time: { id: "cycle_time", label: "Cycle time", tier: "store_only", kind: "duration", available: true, status: "available", value: { unit: "ms", mean_ms: 5000, min_ms: 5000, max_ms: 5000, total_ms: 5000 }, sample_size: 1, unavailable_count: 0, unavailable_by_reason: {} },
+									blocked_head_time: { id: "blocked_head_time", label: "Blocked head time", tier: "store_only", kind: "duration", available: false, status: "evidence_unavailable", value: null, sample_size: 0, unavailable_count: 0, unavailable_by_reason: {}, by_kind: {} },
+									exhaustion_rate: { id: "exhaustion_rate", label: "Exhaustion rate", tier: "store_only", kind: "rate", available: true, status: "available", value: 0, numerator: 0, denominator: 2, sample_size: 2, unavailable_count: 0, unavailable_by_reason: {}, outcome_coverage: { available: true, settled_count: 2, with_outcome_count: 1, label: "2 settled, 1 with outcome" } },
+									operator_clearance_rate: { id: "operator_clearance_rate", label: "Operator clearance rate", tier: "store_only", kind: "rate", available: true, status: "available", value: 0, numerator: 0, denominator: 2, sample_size: 2, unavailable_count: 0, unavailable_by_reason: {}, outcome_coverage: { available: true, settled_count: 2, with_outcome_count: 1, label: "2 settled, 1 with outcome" } },
+									first_pass_approval_rate: { id: "first_pass_approval_rate", label: "First-pass approval rate", tier: "run_evidence", kind: "rate", available: true, status: "available", value: 1, numerator: 1, denominator: 1, sample_size: 1, unavailable_count: 1, unavailable_by_reason: { session_dir_removed: 1 }, outcome_coverage: { available: true, settled_count: 2, with_outcome_count: 1, label: "2 settled, 1 with outcome" } },
+									rollbacks_per_bound_version: { id: "rollbacks_per_bound_version", label: "Rollbacks per bound version", tier: "run_evidence", kind: "rollbacks", available: false, status: "evidence_unavailable", value: null, total_rollbacks: 0, run_count: 0, sample_size: 0, unavailable_count: 1, unavailable_by_reason: { session_dir_removed: 1 }, by_version: {}, outcome_coverage: { available: true, settled_count: 2, with_outcome_count: 1, label: "2 settled, 1 with outcome" } },
+									check_and_command_failure_rate: { id: "check_and_command_failure_rate", label: "Check and command failure rate", tier: "run_evidence", kind: "rate", available: false, status: "evidence_unavailable", value: null, numerator: 0, denominator: 0, sample_size: 0, unavailable_count: 1, unavailable_by_reason: { missing_result_file: 1 }, outcome_coverage: { available: true, settled_count: 2, with_outcome_count: 1, label: "2 settled, 1 with outcome" } },
+									human_intervention_rate: { id: "human_intervention_rate", label: "Human intervention rate", tier: "run_evidence", kind: "rate", available: true, status: "available", value: 0.5, numerator: 1, denominator: 2, sample_size: 2, unavailable_count: 0, unavailable_by_reason: {}, steering_note_count: 1, direction_request_count: 0, outcome_coverage: { available: true, settled_count: 2, with_outcome_count: 1, label: "2 settled, 1 with outcome" } },
+								},
+							});
+						}
+						throw new Error(`Unexpected URL ${url}`);
+					});
+					await flushMicrotasks();
+					const metricsCard = collectAllElements(metricsFull.content).find(node => node.classList.contains("metrics-summary-card"));
+					assert.ok(metricsCard, "metrics view must render .metrics-summary-card");
+					assert.match(metricsFull.content.textContent, /Metrics summary: Metrics Fac/);
+					assert.match(metricsFull.content.textContent, /Queue wait/);
+					assert.match(metricsFull.content.textContent, /Token and cache ledger/);
+					assert.match(metricsFull.content.textContent, /pre_ledger_version: 1/);
+					assert.match(metricsFull.content.textContent, /First-pass approval rate/);
+					assert.match(metricsFull.content.textContent, /1\/1/);
+					assert.match(metricsFull.content.textContent, /session_dir_removed: 1/);
+					assert.match(metricsFull.content.textContent, /2 settled, 1 with outcome/);
+					assert.match(metricsFull.content.textContent, /evidence unavailable/);
+					assert.equal(
+						collectAllElements(metricsCard!).some(node => ["button", "form", "input", "select", "textarea"].includes(node.tagName)),
+						false,
+						"metrics summary card must contain no mutating controls",
+					);
+					metricsFull.assertSafeDom();
+
+					const metricsWithheld = bootApp("?factory=fac_withheld&view=metrics", async url => {
+						if (url === "/api/factories") return jsonResp(200, [{ factory_id: "fac_withheld", name: "Withheld Fac", current_version: "v1", management: "managed" }]);
+						if (url === "/api/factories/fac_withheld/metrics") {
+							return jsonResp(200, {
+								report_only: true,
+								schema_version: 1,
+								factory_id: "fac_withheld",
+								factory_name: "Withheld Fac",
+								generated_at: "2026-12-13T12:00:00.000Z",
+								speed_and_cost_withheld: true,
+								speed_and_cost_withheld_reason: "No quality metric available alongside speed and cost",
+								outcomes: { available: true, settled_count: 0, cleared_count: 0, with_outcome_count: 0, unrecorded_count: 0, coverage_label: "0 settled, 0 with outcome", by_kind: { merged: 0, reverted: 0, abandoned: 0, "escaped-defect": 0 }, records: [] },
+								metrics: {
+									exhaustion_rate: { id: "exhaustion_rate", label: "Exhaustion rate", tier: "store_only", kind: "rate", available: false, status: "evidence_unavailable", value: null, numerator: 0, denominator: 0, sample_size: 0, unavailable_count: 0, unavailable_by_reason: {}, outcome_coverage: { available: true, settled_count: 0, cleared_count: 0, with_outcome_count: 0, label: "0 settled, 0 with outcome" } },
+								},
+							});
+						}
+						throw new Error(`Unexpected URL ${url}`);
+					});
+					await flushMicrotasks();
+					assert.match(metricsWithheld.content.textContent, /Speed and token totals withheld/);
+					assert.doesNotMatch(metricsWithheld.content.textContent, /Token and cache ledger/);
+					assert.doesNotMatch(metricsWithheld.content.textContent, /Queue wait/);
+					metricsWithheld.assertSafeDom();
 				}
 			}
 		},

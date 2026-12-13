@@ -9,6 +9,7 @@ import type { BootstrapManifest } from "../../bootstrap/session-store.ts";
 import { factoryOperations, validateSubmissionReference, type Inspection, type ReleasedFactoryRun } from "../operations.ts";
 import { publicInspect } from "./inspect.ts";
 import { liveSnapshot } from "./live.ts";
+import { metricsSnapshot } from "./metrics.ts";
 import { resolveRunObservations, type ResolvedRunObservations } from "./attempt-resolution.ts";
 import { enforceOutputResponseBudget, findRetainedEndedAttempt, loadRetainedRunForOutput, nodeOutputSnapshot, readVerifiedRetainedIndexManifest, type NodeOutputSnapshotOptions } from "./output.ts";
 import { absentProposalsSnapshot, proposalsSnapshot, unavailableProposalsSnapshot } from "./proposals.ts";
@@ -232,7 +233,7 @@ export async function startViewer(
         }
         json(res, 200, { factories, deleted, damaged }); return;
       }
-      const match = /^\/api\/factories\/([^/]+)\/(live|inspect|queue|receipts|requests|proposals|output)$/.exec(url.pathname);
+      const match = /^\/api\/factories\/([^/]+)\/(live|inspect|queue|receipts|requests|proposals|output|metrics)$/.exec(url.pathname);
       if (match) {
         const [, id, view] = match;
         if (!token.test(id)) { json(res, 404, { error:"Factory not found" }); return; }
@@ -352,6 +353,10 @@ export async function startViewer(
             }
             json(res, 200, proposalsSnapshot(proposals, id, blockedPaths)); return;
           }
+          if (view === "metrics") {
+            const result = op({ action: "inspect", factory_id: id });
+            json(res, 200, metricsSnapshot(result)); return;
+          }
           if (view === "output") {
             const nodeId = url.searchParams.get("node");
             if (nodeId === null || !token.test(nodeId)) {
@@ -401,6 +406,7 @@ export async function startViewer(
           if (view === "queue") { json(res, 200, unavailableQueueSnapshot(id)); return; }
           if (view === "requests") { json(res, 200, unavailableRequestsSnapshot(id)); return; }
           if (view === "proposals") { json(res, 200, unavailableProposalsSnapshot(id)); return; }
+          if (view === "metrics") { json(res, 200, safeUnavailable(id, "Factory metrics")); return; }
           throw error;
         }
       }

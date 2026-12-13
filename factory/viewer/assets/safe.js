@@ -24,7 +24,7 @@
 
   const VALID_ID = Object.freeze(/^[A-Za-z0-9_-]{1,128}$/);
   const VALID_VERSION = Object.freeze(/^v[1-9][0-9]*$/);
-  const VALID_VIEWS = freezeSet(["factories", "live", "inspect", "queue", "receipts", "requests", "proposals"]);
+  const VALID_VIEWS = freezeSet(["factories", "live", "inspect", "queue", "receipts", "requests", "proposals", "metrics"]);
 
   const PAGE_OWNED_IDS = freezeSet([
     "menu-toggle",
@@ -52,6 +52,7 @@
     receipts: "Receipts",
     requests: "Requests",
     proposals: "Proposals",
+    metrics: "Metrics",
   });
 
   const STATUS_META = freezeNullProtoMap({

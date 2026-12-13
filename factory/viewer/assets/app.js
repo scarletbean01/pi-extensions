@@ -3108,6 +3108,248 @@ function renderProposalsView(container, data) {
   ));
 }
 
+function formatMetricsDurationMs(ms) {
+  if (typeof ms !== "number" || !Number.isFinite(ms)) return "evidence unavailable";
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  if (ms < 60000) return `${(ms / 1000).toFixed(1)}s`;
+  if (ms < 3600000) return `${(ms / 60000).toFixed(1)}m`;
+  return `${(ms / 3600000).toFixed(1)}h`;
+}
+
+function formatMetricsUnavailableReasons(total, byReason) {
+  const count = typeof total === "number" ? total : 0;
+  if (count === 0) return "unavailable=0";
+  const entries = byReason && typeof byReason === "object"
+    ? Object.entries(byReason)
+      .filter(([, value]) => typeof value === "number" && value > 0)
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([reason, value]) => `${reason}: ${value}`)
+    : [];
+  return entries.length ? `unavailable=${count} [${entries.join(", ")}]` : `unavailable=${count}`;
+}
+
+function metricsDurationRow(metric, labelOverride) {
+  const label = labelOverride || metric?.label || metric?.id || "Duration";
+  if (!metric || !metric.available || !metric.value) {
+    return [
+      { asRowHeader: true, content: label },
+      "evidence unavailable",
+      "—",
+      formatMetricsUnavailableReasons(metric?.unavailable_count, metric?.unavailable_by_reason),
+    ];
+  }
+  const v = metric.value;
+  return [
+    { asRowHeader: true, content: label },
+    `mean ${formatMetricsDurationMs(v.mean_ms)}`,
+    `min ${formatMetricsDurationMs(v.min_ms)}, max ${formatMetricsDurationMs(v.max_ms)}, total ${formatMetricsDurationMs(v.total_ms)}, n=${metric.sample_size}`,
+    formatMetricsUnavailableReasons(metric.unavailable_count, metric.unavailable_by_reason),
+  ];
+}
+
+function metricsRateRow(metric, extraDetail) {
+  const label = metric?.label || metric?.id || "Rate";
+  const coverage = metric?.outcome_coverage?.label || "—";
+  if (!metric || !metric.available || typeof metric.value !== "number") {
+    return [
+      { asRowHeader: true, content: label },
+      "evidence unavailable",
+      extraDetail || "—",
+      formatMetricsUnavailableReasons(metric?.unavailable_count, metric?.unavailable_by_reason),
+      coverage,
+    ];
+  }
+  const pct = `${(metric.value * 100).toFixed(1)}%`;
+  const denom = `${metric.numerator}/${metric.denominator}${extraDetail ? `, ${extraDetail}` : ""}`;
+  return [
+    { asRowHeader: true, content: label },
+    pct,
+    denom,
+    formatMetricsUnavailableReasons(metric.unavailable_count, metric.unavailable_by_reason),
+    coverage,
+  ];
+}
+
+function metricsRollbacksRow(metric, labelOverride, includeCoverage) {
+  const label = labelOverride || metric?.label || metric?.id || "Rollbacks per bound version";
+  const coverage = includeCoverage ? (metric?.outcome_coverage?.label || "—") : "—";
+  if (!metric || !metric.available || typeof metric.value !== "number") {
+    return [
+      { asRowHeader: true, content: label },
+      "evidence unavailable",
+      "—",
+      formatMetricsUnavailableReasons(metric?.unavailable_count, metric?.unavailable_by_reason),
+      coverage,
+    ];
+  }
+  return [
+    { asRowHeader: true, content: label },
+    `mean ${metric.value.toFixed(2)}`,
+    `total ${metric.total_rollbacks}, n=${metric.run_count}`,
+    formatMetricsUnavailableReasons(metric.unavailable_count, metric.unavailable_by_reason),
+    coverage,
+  ];
+}
+
+function formatTokenReasonsSummary(prefix, total, byReason) {
+  const count = typeof total === "number" ? total : 0;
+  if (count === 0) return "";
+  const entries = byReason && typeof byReason === "object"
+    ? Object.entries(byReason)
+      .filter(([, value]) => typeof value === "number" && value > 0)
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([reason, value]) => `${reason}: ${value}`)
+    : [];
+  return entries.length ? `${prefix}=${count} [${entries.join(", ")}]` : `${prefix}=${count}`;
+}
+
+function renderMetricsView(container, data) {
+  appendDeletedBannerIfPresent(container, data);
+  if (!data || data.evidence === "unavailable" || isAbsenceObject(data)) {
+    container.append(banner(
+      "unavailable",
+      undefined,
+      "Factory metrics",
+      data?.explanation || "Factory metrics evidence is unavailable.",
+    ));
+    return;
+  }
+
+  container.append(banner(
+    "info",
+    "Read-only summary",
+    "Shared telemetry projection",
+    "Matches /factory metrics --json. No currency cost is stored, and speed/cost numbers are withheld when no quality metric is available.",
+  ));
+
+  const m = data.metrics || {};
+  const withheld = data.speed_and_cost_withheld === true;
+
+  // Store-only metrics summary card
+  const storeCard = el("section", undefined, { class: "card metrics-summary-card", "aria-label": "Factory metrics summary" });
+  const storeContent = el("div", undefined, { class: "card-content" });
+  storeContent.append(el("h3", `Metrics summary: ${data.factory_name || data.factory_id}`, { class: "card-title" }));
+  if (data.generated_at) {
+    storeContent.append(el("p", `Generated at: ${data.generated_at}`, { class: "grey-text text-darken-3" }));
+  }
+
+  if (withheld) {
+    storeContent.append(banner(
+      "warn",
+      "Withheld",
+      "Speed and token totals withheld",
+      data.speed_and_cost_withheld_reason || "No quality metric available alongside speed and cost",
+    ));
+  } else {
+    const speedRows = [
+      metricsDurationRow(m.queue_wait),
+      metricsDurationRow(m.cycle_time),
+      metricsDurationRow(m.blocked_head_time),
+    ];
+    const byKind = m.blocked_head_time?.by_kind && typeof m.blocked_head_time.by_kind === "object"
+      ? m.blocked_head_time.by_kind
+      : {};
+    for (const kindKey of Object.keys(byKind).sort()) {
+      speedRows.push(metricsDurationRow(byKind[kindKey], `  ${byKind[kindKey]?.label || kindKey}`));
+    }
+    storeContent.append(buildTable(
+      "Store-only speed metrics",
+      ["Metric", "Value", "Breakdown", "Unavailable"],
+      speedRows,
+    ));
+
+    const ledger = data.token_ledger || {};
+    const unavailText = formatTokenReasonsSummary("usage_unavailable", ledger.usage_unavailable_count, ledger.usage_unavailable_by_reason) || "usage_unavailable=0";
+    const runsUnavailText = formatTokenReasonsSummary("runs_without_evidence", ledger.runs_without_evidence_count, ledger.runs_without_evidence_by_reason);
+    const ledgerDetails = el("div", undefined, { class: "metrics-token-ledger" });
+    ledgerDetails.append(el("h4", "Token and cache ledger"));
+    if (!ledger.available || !ledger.totals) {
+      const meta = [unavailText, runsUnavailText].filter(Boolean).join(", ");
+      ledgerDetails.append(el("p", `evidence unavailable (${meta})`));
+    } else {
+      const t = ledger.totals;
+      const models = Array.isArray(ledger.models) && ledger.models.length ? ledger.models.join(", ") : "—";
+      const rows = [
+        [{ asRowHeader: true, content: "Input tokens" }, String(t.input)],
+        [{ asRowHeader: true, content: "Cache-read tokens" }, String(t.cache_read)],
+        [{ asRowHeader: true, content: "Cache-write tokens" }, String(t.cache_write)],
+        [{ asRowHeader: true, content: "Output tokens" }, String(t.output)],
+        [{ asRowHeader: true, content: "Recorded attempts" }, String(ledger.recorded_attempts ?? 0)],
+        [{ asRowHeader: true, content: "Usage unavailable" }, unavailText],
+      ];
+      if (runsUnavailText) rows.push([{ asRowHeader: true, content: "Runs without evidence" }, runsUnavailText]);
+      if ((ledger.command_nodes_skipped ?? 0) > 0) rows.push([{ asRowHeader: true, content: "Command nodes skipped" }, String(ledger.command_nodes_skipped)]);
+      rows.push([{ asRowHeader: true, content: "Models" }, models]);
+      ledgerDetails.append(buildTable("Token and cache ledger (no currency cost stored)", ["Field", "Value"], rows));
+    }
+    storeContent.append(ledgerDetails);
+  }
+
+  // Quality metrics (store-only + run-evidence) — always shown beside speed/cost
+  const humanMetric = m.human_intervention_rate;
+  const humanExtra = humanMetric && humanMetric.available
+    ? `steering=${humanMetric.steering_note_count ?? 0}, direction=${humanMetric.direction_request_count ?? 0}`
+    : "";
+  const qualityRows = [
+    metricsRateRow(m.exhaustion_rate),
+    metricsRateRow(m.operator_clearance_rate),
+    metricsRateRow(m.first_pass_approval_rate),
+    metricsRollbacksRow(m.rollbacks_per_bound_version, undefined, true),
+  ];
+  const byVersion = m.rollbacks_per_bound_version?.by_version && typeof m.rollbacks_per_bound_version.by_version === "object"
+    ? m.rollbacks_per_bound_version.by_version
+    : {};
+  for (const version of Object.keys(byVersion).sort()) {
+    qualityRows.push(metricsRollbacksRow(byVersion[version], `  ${version}`, false));
+  }
+  qualityRows.push(metricsRateRow(m.check_and_command_failure_rate));
+  qualityRows.push(metricsRateRow(humanMetric, humanExtra));
+  storeContent.append(buildTable(
+    "Quality metrics (store-only and run-evidence)",
+    ["Metric", "Value", "Denominator / detail", "Unavailable", "Outcome coverage"],
+    qualityRows,
+  ));
+
+  // Outcome coverage & records (separate from settlement)
+  const outcomes = data.outcomes || {};
+  const outcomeSection = el("div", undefined, { class: "metrics-outcomes" });
+  outcomeSection.append(el("h4", "Outcome records (separate from settlement)"));
+  if (!outcomes.available) {
+    const errText = outcomes.error ? ` (${outcomes.error})` : "";
+    outcomeSection.append(el("p", `evidence unavailable${errText} — ${outcomes.coverage_label || `${outcomes.settled_count ?? 0} settled, outcome evidence unavailable`}`));
+  } else if ((outcomes.settled_count ?? 0) === 0 && (outcomes.with_outcome_count ?? 0) === 0) {
+    outcomeSection.append(el("p", `evidence unavailable — ${outcomes.coverage_label || "0 settled, 0 with outcome"}`));
+  } else {
+    const byKind = outcomes.by_kind && typeof outcomes.by_kind === "object" ? outcomes.by_kind : {};
+    const kindParts = ["merged", "reverted", "abandoned", "escaped-defect"]
+      .filter((kind) => (byKind[kind] ?? 0) > 0)
+      .map((kind) => `${kind}=${byKind[kind]}`);
+    kindParts.push(`unrecorded=${outcomes.unrecorded_count ?? 0}`);
+    outcomeSection.append(el("p", `${outcomes.coverage_label || `${outcomes.settled_count ?? 0} settled, ${outcomes.with_outcome_count ?? 0} with outcome`} (${kindParts.join(", ")})`));
+    const recs = Array.isArray(outcomes.records) ? outcomes.records : [];
+    if (recs.length) {
+      outcomeSection.append(buildTable(
+        "Recorded post-settlement outcomes",
+        ["Input", "Outcome", "Sequence / history", "Note"],
+        recs.map((rec) => {
+          const seq = rec?.current?.seq ?? "?";
+          const totalHist = rec?.history_count ?? 1;
+          const histText = totalHist > 1 ? `seq ${seq} (${totalHist} total)` : `seq ${seq}`;
+          return [
+            { asRowHeader: true, content: el("code", rec?.input_id || "—") },
+            rec?.current?.outcome || "—",
+            histText,
+            rec?.current?.note || "—",
+          ];
+        }),
+      ));
+    }
+  }
+  storeContent.append(outcomeSection);
+  storeCard.append(storeContent);
+  container.append(storeCard);
+}
+
 function render(view, data, errorInfo) {
   if (view !== "live" || errorInfo || !state.selectedFactoryId) {
     state.liveDom = null;
@@ -3135,6 +3377,7 @@ function render(view, data, errorInfo) {
   else if (view === "queue") renderQueueView(dom.content, data);
   else if (view === "requests") renderRequestsView(dom.content, data);
   else if (view === "proposals") renderProposalsView(dom.content, data);
+  else if (view === "metrics") renderMetricsView(dom.content, data);
 }
 
 /* ---------- Fetching & Routing ---------- */
@@ -3277,6 +3520,7 @@ function buildApiUrlForCurrentState() {
   }
   if (state.activeView === "requests") return `/api/factories/${f}/requests`;
   if (state.activeView === "proposals") return `/api/factories/${f}/proposals`;
+  if (state.activeView === "metrics") return `/api/factories/${f}/metrics`;
   return null;
 }
 

@@ -253,6 +253,9 @@ const PERMANENT_CLASS_ALLOWLIST = new Set([
 	"steering-note-heading",
 	"steering-note-meta",
 	"steering-note-text",
+	"metrics-summary-card",
+	"metrics-token-ledger",
+	"metrics-outcomes",
 ]);
 
 const TEMPORARY_LEGACY_CLASS_ALLOWLIST = new Set<string>();
