@@ -11,10 +11,10 @@ Buildable specifications for aligning the Bootstrap **Software factory** across 
 - **Tracker convention:** Local markdown under `.scratch/factory-alignment/` (`map.md` + `issues/NN-<slug>.md`). Refer to every ticket by its full title wrapping its link, never by bare numbers or slugs.
 - **P0 spec:** [spec-p0.md](spec-p0.md) collapses the four resolved P0 decisions; tickets are in [`.scratch/factory-alignment-p0/`](../factory-alignment-p0/README.md).
 - **P1–P3 specs:** [spec-p1.md](spec-p1.md) (blueprints, protected tests, acceptance auditing), [spec-p2.md](spec-p2.md) (telemetry and outcome recording), and [spec-p3.md](spec-p3.md) (lazy factory knowledge and held-out checks) collapse the resolved P1–P3 decisions. Build order is P0, then P1 and P2, then P3; P2 and P3 share the manifest version batching described in both.
-- **Phase-sliced graduation:** Self-contained phase clusters (starting with the `P0` verification and structural substrate once its four tickets resolve) may graduate directly to `to-spec` → `to-tickets` without waiting for downstream `P1`–`P3` decisions to clear.
+- **P0 is built:** `all` includes the strict production typecheck; the factory and lifecycle facades are split by workflow; verification v3 and lane snapshot v2 share bounded byte-exact capture; and per-attempt Write scope plus cooperative checkout-exclusive observation are wired. SQLite v13, manifest v9 and the dispatcher tool budget are unchanged. P1–P3 remain separate implementation phases.
 - **Standing architectural guardrails:** Preserve ADRs `0001`–`0009`, batch any justified `factories.sqlite` (currently `v13`) or `manifest.json` / `WorkerCompletion` (currently `v9`) schema changes deliberately rather than bumping per feature, and keep dispatcher LLM tools within the 8-tool / `24,882`-character serialized ceiling in [`bootstrap/tools.test.ts`](../../bootstrap/tools.test.ts) unless a resolved decision explicitly justifies an ADR and budget change.
 - **Settled prior art:** Runtime **Steering notes** (`/bootsteer`, [ADR 0009](../../docs/adr/0009-file-backed-steering-notes-in-turn-messages.md), [`.scratch/node-steering-notes/`](../node-steering-notes/spec.md)) are shipped on `main` (`46eafd1`); downstream telemetry and **Constraint proposal** decisions consume their durable `steering/` records as-is.
-- **Forward compatibility with worktrees:** Even though multi-worktree concurrency is out of scope for this map, `P0` snapshot and **Write scope** decisions must not hardcode single-checkout assumptions that would block per-run git worktrees later.
+- **Forward compatibility with worktrees:** Even though multi-worktree concurrency is out of scope for this map, the snapshot and **Write scope** implementations are rooted per physical checkout; preserve that boundary and avoid single-checkout assumptions that would block per-run git worktrees later.
 
 ## Decisions so far
 
@@ -31,7 +31,7 @@ Buildable specifications for aligning the Bootstrap **Software factory** across 
 
 ## Not yet specified
 
-- Whether path-derived **Risk lanes** remain strictly approval-depth gates at **Decision nodes** or ever influence conditional node skipping while lazy node launch remains out of scope.
+- P0 **Risk lanes** gate approval at **Decision nodes**; they do not skip nodes. Revisit conditional skipping only if lazy node launch is taken up in a later phase.
 
 ## Out of scope
 
