@@ -32,7 +32,7 @@ import {
 import { resolveComsDeliveryWithFallback, tryPaneWake } from "./pane-wake.ts";
 import {
 	activeKey, admission, admissionForEdge, deliverySettled, evaluateJoinAdmission, evaluateSinglePredecessorStatus, executionOf,
-	findStalledOwnershipHolders, graphAncestors, graphPredecessors, handoffOwnershipWait, hasHumanWait, hasLiveCheckoutAdmissionWait,
+	findStalledOwnershipHolders, graphAncestors, graphPredecessors, handoffOwnershipWait, hasHumanWait, hasLiveChainCheckoutWait, hasLiveCheckoutAdmissionWait,
 	isCorruptDbError, isManagedWorker, isOfferResultFailure, isTransientDbError,
 	latestUpstreamProgress, ownExpectation, ownershipExpectation, ownLoop, predecessorExpectation, predecessorKey,
 	predecessorNode, processState, progressTimestamp, readUpstreamProgress, requireManagedTaskInput,
@@ -2000,6 +2000,7 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 		const predecessors = config.topology === "graph" ? graphPredecessors(config) : undefined;
 		const upstreamInstances = predecessors ? graphAncestors(predecessors, inboundSources) : (awaitedLoop?.members ?? inboundSources);
 		const sourcePaths = new Map(inboundSources.map(src => [src, predecessors ? graphAncestors(predecessors, [src]) : upstreamInstances]));
+		let lastChainCheckoutWaitAt: number | undefined;
 		predecessorTimer = scheduleIdlePoll("predecessor", () => {
 			if (completed || started || holdForAttention) return;
 			const ownDisposition = dispositionPath(config.session_dir, activeKey(config));
@@ -2093,14 +2094,19 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 					if (!status.execution) {
 						if (predecessors && upstream && hasHumanWait(upstream) && upstreamHumanWait(config, config.predecessor, upstream, predecessors) === "live") return;
 						if (predecessors && upstream && hasLiveCheckoutAdmissionWait(config, upstream, sourcePaths.get(config.predecessor) ?? [config.predecessor])) return;
-						if (liveCheckoutAdmissionWait(config, config.predecessor, progress)) return;
+						if (config.topology === "chain") {
+							if (hasLiveChainCheckoutWait(config, config.predecessor)) {
+								lastChainCheckoutWaitAt = Date.now();
+								return;
+							}
+						} else if (liveCheckoutAdmissionWait(config, config.predecessor, progress)) return;
 						if (chainPredecessor && humanWait(config, chainPredecessor.id, chainPredecessor.progress) === "live" && processState(config, config.predecessor) !== "exited") return;
 					}
 					const lastActivity = upstream ? latestUpstreamProgress(upstream, upstreamInstances, waitingSince)
 						: status.record.completion ? Date.parse(status.record.completion.completed_at)
 						: status.record.disposition ? Date.parse(status.record.disposition.recorded_at)
 						: chainPredecessor ? progressTimestamp(chainPredecessor.progress) : waitingSince;
-					if (Date.now() - lastActivity <= dependencyWaitMs) return;
+					if (Date.now() - Math.max(lastActivity, lastChainCheckoutWaitAt ?? -Infinity) <= dependencyWaitMs) return;
 					if (progress?.token === config.token && progress.state === "working" && Number.isFinite(progress.activity_at)) {
 						const hbAge = Math.max(0, Date.now() - progress.updated_at);
 						const proc = processState(config, config.predecessor);

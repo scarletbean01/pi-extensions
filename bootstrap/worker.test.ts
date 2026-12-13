@@ -10,7 +10,7 @@ import { atomicJson, completionRecord, delay, dispositionPath, parseWorkerReady,
 import { buildTaskInputRecord, parseTaskInput, taskInputPath } from "./contracts.ts";
 import { formatPaneWakeLine, handoffClaimPath, handoffOfferPath, handoffRejectionsPath, inputDigest, markHandoffQueued, offerHandoff } from "./handoff.ts";
 import { HEARTBEAT_STALE_MS, writeCancelRecord, claimOutcome, type ProgressSnapshot } from "./cancellation.ts";
-import { liveCheckoutAdmissionWait } from "./node-admission.ts";
+import { hasLiveChainCheckoutWait, liveCheckoutAdmissionWait } from "./node-admission.ts";
 import { publishFailFast } from "./ownership.ts";
 import { beginVerificationCheck, finishVerificationCheck, verificationPath } from "./verification.ts";
 
@@ -690,6 +690,53 @@ test("an Agent follower waits past its dependency budget while its live predeces
 	const handoff = await f.handoff();
 	assert.match(handoff.message?.content ?? "", /Predecessor result/);
 	assert.equal(existsSync(dispositionPath(f.root, "a2-second")), false);
+});
+
+test("an Agent leaf follows a live checkout wait through an unresolved chain predecessor", async t => {
+	t.mock.timers.enable({ apis: ["Date", "setInterval"], now: 1_000_000 });
+	const roster = [
+		{ instance_id: "a1-first", node_id: "first", persona_name: "first", sub_task: "Root" },
+		{ instance_id: "a2-middle", node_id: "middle", persona_name: "middle", sub_task: "Middle" },
+		{ instance_id: "a3-third", node_id: "third", persona_name: "third", sub_task: "Leaf" },
+	];
+	const f = fixture(t, {
+		topology: "chain", instance_id: "a3-third", node_id: "third", persona_name: "third", attempt_id: "a3-third.1",
+		predecessor: "a2-middle", dependency_policy: "require_success", dependency_wait_timeout_ms: 500, roster,
+	});
+	const readyFor = (instance_id: string) => ({
+		task_id: f.config.task_id, token: f.config.token, instance_id, pid: process.pid,
+		session_id: `${instance_id}-session`, name: instance_id, endpoint: "/fake/socket", model: "model",
+	});
+	atomicJson(readyPath(f.root, "a1-first"), readyFor("a1-first"));
+	atomicJson(readyPath(f.root, "a2-middle"), readyFor("a2-middle"));
+	const now = Date.now();
+	const rootProgress = join(f.root, "a1-first.progress.json");
+	const middleProgress = join(f.root, "a2-middle.progress.json");
+	const waiting = { token: f.config.token, updated_at: now, state: "waiting" };
+	atomicJson(rootProgress, { ...waiting, checkout_wait_since: now });
+	atomicJson(middleProgress, { ...waiting, state: "working" });
+	assert.equal(hasLiveChainCheckoutWait(f.config, "a2-middle"), false, "a working middle node is no longer waiting on the root");
+	atomicJson(middleProgress, waiting);
+	atomicJson(readyPath(f.root, "a2-middle"), { ...readyFor("a2-middle"), pid: Number.MAX_SAFE_INTEGER });
+	assert.equal(hasLiveChainCheckoutWait(f.config, "a2-middle"), false, "a live root cannot excuse a dead middle node");
+	atomicJson(readyPath(f.root, "a2-middle"), readyFor("a2-middle"));
+	await f.start();
+	t.mock.timers.tick(1100);
+	assert.equal(existsSync(dispositionPath(f.root, "a3-third")), false, "the live root checkout wait must protect the transitive Agent dependent");
+	atomicJson(join(f.root, "a1-first.progress.json"), { token: f.config.token, updated_at: Date.now(), state: "completed" });
+	const middle: WorkerConfig = {
+		...f.config, instance_id: "a2-middle", node_id: "middle", persona_name: "middle", attempt_id: "a2-middle.1",
+		predecessor: "a1-first", successor: "a3-third",
+	};
+	atomicJson(resultPath(f.root, "a2-middle"), completionRecord(middle, {
+		agent_name: "middle", node_id: "middle", status: "success", summary: "done", detail: "",
+	}, "sent", new Date().toISOString()));
+	const handoff = await f.hooks.get("before_agent_start")!({
+		systemPrompt: "BASE", messageType: "custom",
+		message: { customType: "coms-inbound", details: { sender_session: "a2-middle-session" }, content: "bootstrap-handoff:token:a2-middle" },
+	});
+	assert.match(handoff.message?.content ?? "", /Predecessor result/);
+	assert.equal(existsSync(dispositionPath(f.root, "a3-third")), false);
 });
 
 test("a successor that requires success is blocked, not failed, by a partial predecessor; allow_partial continues", async t => {

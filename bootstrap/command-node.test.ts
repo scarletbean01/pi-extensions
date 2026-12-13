@@ -7200,6 +7200,53 @@ test("Ticket 03 Part 1 (P1-1): command-runner waiting watcher parity (loop failu
 		assert.equal(f.service.status(run.task_id, f.cwd).outcome.state, "succeeded");
 	});
 
+	await t.test("a live checkout wait protects transitive Command chain dependents past their dependency budget", { timeout: 5000 }, async t => {
+		t.mock.timers.enable({ apis: ["Date", "setInterval"], now: 1_000_000 });
+		const f = serviceFixture(t, [], { independentStateRoots: true });
+		const run = await f.service.generate({
+			topology: "chain", task: "Checkout admission chain dependency wait", project_cwd: f.cwd, cleanup: "manual",
+			dependency_wait_timeout_ms: 500,
+			agents: [
+				{ kind: "command", node_id: "root", command: process.execPath, args: ["-e", "console.log(JSON.stringify({ root: true }))"] },
+				{ kind: "command", node_id: "middle", command: process.execPath, args: ["-e", "console.log(JSON.stringify({ middle: true }))"] },
+				{ kind: "command", node_id: "leaf", command: process.execPath, args: ["-e", "console.log(JSON.stringify({ leaf: true }))"] },
+			],
+		}, model);
+		assert.equal(run.status, "applied", run.error);
+		const instanceOf = (nodeId: string) => run.pane_manifest.find(entry => entry.node_id === nodeId)!.instance_id;
+		const holder = await acquireCheckoutObservation({
+			projectCwd: f.cwd, runId: "chain-holder", nodeId: "holder", instanceId: "holder", attemptId: "holder.1", mode: "exclusive",
+		});
+		let holderIsHeld = true;
+		const releaseHolder = () => {
+			if (holderIsHeld) { holder.release(); holderIsHeld = false; }
+		};
+		const root = commandFromConfig(t, join(run.session_dir, `${instanceOf("root")}.config.json`), { pollMs: 10 });
+		const middle = commandFromConfig(t, join(run.session_dir, `${instanceOf("middle")}.config.json`), { pollMs: 10 });
+		const leaf = commandFromConfig(t, join(run.session_dir, `${instanceOf("leaf")}.config.json`), { pollMs: 10 });
+		try {
+			await root.start();
+			await middle.start();
+			await leaf.start();
+			const rootStart = root.beforeStart();
+			await new Promise(resolve => setTimeout(resolve, 30));
+			await middle.beforeStart();
+			await leaf.beforeStart();
+			t.mock.timers.tick(750);
+			for (const nodeId of ["root", "middle", "leaf"]) {
+				const state = f.service.status(run.task_id, f.cwd).agents.find(agent => agent.node_id === nodeId)!;
+				assert.equal(state.execution, "waiting", `${nodeId} should still wait: ${JSON.stringify(state)}`);
+			}
+			releaseHolder();
+			await rootStart;
+			await middle.beforeStart(notification(root, middle));
+			await settleWithin(middle, 2000, "middle after root completes");
+			await leaf.beforeStart(notification(middle, leaf));
+			await settleWithin(leaf, 2000, "leaf after middle completes");
+			assert.equal(f.service.status(run.task_id, f.cwd).outcome.state, "succeeded");
+		} finally { releaseHolder(); }
+	});
+
 	await t.test("waiting command node on stalled non-ancestor write-ownership holder settles needs_attention naming holder", async t => {
 		t.mock.timers.enable({ apis: ["Date", "setInterval"], now: 1_000_000 });
 		const f = serviceFixture(t, ["first"], { independentStateRoots: true });

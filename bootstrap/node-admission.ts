@@ -708,6 +708,19 @@ export function hasLiveCheckoutAdmissionWait(config: WorkerConfig, nodes: Map<st
 	return false;
 }
 
+/** Follow only the unresolved, live portion of the linear chain upstream of this worker. */
+export function hasLiveChainCheckoutWait(config: WorkerConfig, source: string): boolean {
+	const roster = config.roster ?? [];
+	for (let index = roster.findIndex(member => member.instance_id === source), id = source; ; index--) {
+		const { snapshot, settled } = readInstanceProgress(config, id);
+		if (settled || snapshot?.state !== "waiting" || !Number.isFinite(snapshot.updated_at) ||
+			Date.now() - snapshot.updated_at > HEARTBEAT_STALE_MS || processState(config, id) !== "alive") return false;
+		if (Number.isFinite(snapshot.checkout_wait_since)) return true;
+		if (index <= 0) return false;
+		id = roster[index - 1]!.instance_id;
+	}
+}
+
 /** Walk unresolved dependency paths from `source` to check whether a live or lost human wait explains waiting. */
 export function upstreamHumanWait(
 	config: WorkerConfig,

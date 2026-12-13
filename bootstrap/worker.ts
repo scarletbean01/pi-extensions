@@ -11,7 +11,7 @@ import { piHarnessDocs } from "./pi-harness-docs.mjs";
 import { resultFields } from "./schemas.ts";
 import {
 	activeKey, admission, admissionForEdge, deliverySettled, evaluateJoinAdmission, evaluateSinglePredecessorStatus, executionOf,
-	findStalledOwnershipHolders, graphAncestors, graphPredecessors, handoffOwnershipWait, hasHumanWait, hasLiveCheckoutAdmissionWait,
+	findStalledOwnershipHolders, graphAncestors, graphPredecessors, handoffOwnershipWait, hasHumanWait, hasLiveChainCheckoutWait, hasLiveCheckoutAdmissionWait,
 	humanWait, liveCheckoutAdmissionWait, isCorruptDbError, isManagedWorker, isOfferResultFailure, isTransientDbError, latestUpstreamProgress, ownExpectation,
 	ownershipExpectation, ownLoop, predecessorExpectation, predecessorKey, predecessorNode, predecessorRecord, processState,
 	progressTimestamp, readUpstreamProgress, requireManagedTaskInput as sharedRequireManagedTaskInput, resolveReadyHostMetadata, sourceExpectation,
@@ -1070,6 +1070,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 			const predecessors = config.topology === "graph" ? graphPredecessors(config) : undefined;
 			const upstreamInstances = predecessors ? graphAncestors(predecessors, inboundSources) : (awaitedLoop?.members ?? inboundSources);
 			const sourcePaths = new Map(inboundSources.map(src => [src, predecessors ? graphAncestors(predecessors, [src]) : upstreamInstances]));
+			let lastChainCheckoutWaitAt: number | undefined;
 			const offerPath = (cfg: WorkerConfig, src: string) =>
 				handoffOfferPath(cfg.session_dir, activeKey(cfg), handoffSourceScope(cfg, src));
 			const pollHandoffOwnership = (cfg: WorkerConfig, missing: string[], ownershipWaitSince: string): boolean => {
@@ -1224,14 +1225,19 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 					if (!execution) {
 						if (predecessors && upstream && hasHumanWait(upstream) && upstreamHumanWait(config, config.predecessor!, upstream, predecessors) === "live") return;
 						if (predecessors && upstream && hasLiveCheckoutAdmissionWait(config, upstream, sourcePaths.get(config.predecessor!) ?? [config.predecessor!])) return;
-						if (liveCheckoutAdmissionWait(config, config.predecessor!, progress)) return;
+						if (config.topology === "chain") {
+							if (hasLiveChainCheckoutWait(config, config.predecessor!)) {
+								lastChainCheckoutWaitAt = Date.now();
+								return;
+							}
+						} else if (liveCheckoutAdmissionWait(config, config.predecessor!, progress)) return;
 						if (chainPredecessor && humanWait(config, chainPredecessor.id, chainPredecessor.progress) === "live" && processState(config, config.predecessor!) !== "exited") return;
 					}
 					const lastActivity = upstream ? latestUpstreamProgress(upstream, upstreamInstances, waitingSince)
 						: record.completion ? Date.parse(record.completion.completed_at)
 						: record.disposition ? Date.parse(record.disposition.recorded_at)
 						: chainPredecessor ? progressTimestamp(chainPredecessor.progress) : waitingSince;
-					if (Date.now() - lastActivity <= dependencyWaitMs) return;
+					if (Date.now() - Math.max(lastActivity, lastChainCheckoutWaitAt ?? -Infinity) <= dependencyWaitMs) return;
 					if (ownershipWait) {
 						throw new Error(`${predecessorNode(config)} finished but ${missingOffer
 							? "its previously validated handoff offer is missing"
