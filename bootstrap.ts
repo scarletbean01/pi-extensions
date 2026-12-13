@@ -212,6 +212,18 @@ export default function (pi: ExtensionAPI) {
 
 	const factoryStore = defaultFactoryStorePath();
 	const factory = factoryOperations(factoryStore, service);
+	const metricsFactory = factoryOperations(factoryStore, {
+		store: service.store,
+		defaultCoordinationPath: () => service.defaultCoordinationPath(),
+		prepareDefinition: (request, cwd) => service.prepareDefinition(request, cwd),
+		validateFactoryNonReleaseEvidence: (taskId, expectedMeta) => service.validateFactoryNonReleaseEvidence(taskId, expectedMeta),
+		validateFactoryPreReleaseAbortAndExit: (taskId, expectedMeta) => service.validateFactoryPreReleaseAbortAndExit(taskId, expectedMeta),
+		status: (taskId, cwd) => service.readPassiveStatus(taskId, cwd),
+		settlementObservations: (taskId, cwd) => service.settlementObservations(taskId, cwd),
+		directionObservation: (request, cwd, dbPath, receiver) => service.directionObservation(request, cwd, dbPath, receiver),
+		directionRouting: (request, cwd, dbPath, evidence) => service.directionRouting(request, cwd, dbPath, evidence),
+		directionExhaustions: (ids, cwd, dbPath, definition, evidenceFor, hasSavedAnswer) => service.directionExhaustions(ids, cwd, dbPath, definition, evidenceFor, hasSavedAnswer),
+	});
 	const samePath = (a: string, b: string): boolean => {
 		const canonical = (path: string) => { try { return realpathSync(path); } catch { return resolve(path); } };
 		return canonical(a) === canonical(b);
@@ -833,7 +845,7 @@ export default function (pi: ExtensionAPI) {
 					}
 					const asJson = rest[1] === "--json";
 					const { factoryId } = resolveFactoryTarget(rest[0]);
-					const inspection = factory({ action: "inspect", factory_id: factoryId });
+					const inspection = metricsFactory({ action: "inspect", factory_id: factoryId });
 					const metrics = projectFactoryMetrics(inspection);
 					ctx.ui.notify(asJson ? JSON.stringify(metrics, null, 2) : formatFactoryMetricsReport(metrics), "info");
 					return;
@@ -1484,7 +1496,7 @@ export default function (pi: ExtensionAPI) {
 				invalidateCompletionCache();
 				// Observe durable evidence only; never resume management to enable a tool.
 				const [action, target] = typeof args === "string" ? args.trim().split(/\s+/) : [];
-				if (target && FACTORY_TARGET_SUBCOMMANDS.has(action)) {
+				if (target && action !== "metrics" && FACTORY_TARGET_SUBCOMMANDS.has(action)) {
 					try {
 						const { factoryId } = resolveFactoryTarget(target);
 						observeFactory(factory({ action: "inspect", factory_id: factoryId }));

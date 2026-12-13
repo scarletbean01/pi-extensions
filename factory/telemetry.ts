@@ -105,12 +105,13 @@ export function projectFactoryTelemetry(attempts: readonly TelemetryAttemptSourc
  * Store-only metrics emit the reasons below; ticket 03 extends this union for run-evidence metrics.
  */
 export type MetricUnavailableReason =
-	| "no_contributors"
 	| "missing_timestamp"
 	| "invalid_timestamp"
 	| "negative_duration"
 	| "not_released"
 	| "not_settled"
+	| "discarded"
+	| "superseded"
 	| "evidence_unavailable"
 	| "uncertain";
 
@@ -181,7 +182,6 @@ export interface FactoryMetricsAttemptSource {
 	readonly updated_at: string;
 	readonly uncertainty?: readonly string[];
 	readonly settlement?: {
-		readonly settled?: boolean;
 		readonly settled_at?: string;
 		readonly released_holds?: {
 			readonly factory_held_at?: string;
@@ -215,6 +215,8 @@ export interface FactoryMetricsSource {
 	readonly capacity: {
 		readonly blocking_hold?: {
 			readonly scope: "factory" | "checkout" | "both";
+			readonly factory_id?: string;
+			readonly input_id?: string;
 			readonly held_at: string;
 		};
 	};
@@ -384,12 +386,42 @@ function buildRateMetric(
 function isTerminalAttempt(attempt: FactoryMetricsAttemptSource): boolean {
 	return attempt.state === "settled"
 		|| attempt.state === "cleared"
-		|| attempt.settlement?.settled === true
 		|| attempt.clearance !== undefined;
 }
 
 function resolveTerminalTimestamp(attempt: FactoryMetricsAttemptSource): string | null | undefined {
-	return attempt.settlement?.settled_at ?? attempt.clearance?.cleared_at ?? attempt.updated_at;
+	return attempt.settlement?.settled_at ?? attempt.clearance?.cleared_at;
+}
+
+function computeOverlapMs(
+	holdStartMs: number,
+	holdEndMs: number,
+	waitingIntervals: readonly { readonly input_id: string; readonly startMs: number; readonly endMs: number }[],
+	holdInputId?: string,
+): number {
+	const clipped: Array<[number, number]> = [];
+	for (const w of waitingIntervals) {
+		if (holdInputId !== undefined && w.input_id === holdInputId) continue;
+		const start = Math.max(holdStartMs, w.startMs);
+		const end = Math.min(holdEndMs, w.endMs);
+		if (end > start) clipped.push([start, end]);
+	}
+	if (clipped.length === 0) return 0;
+	clipped.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+	let total = 0;
+	let [curStart, curEnd] = clipped[0];
+	for (let i = 1; i < clipped.length; i++) {
+		const [nextStart, nextEnd] = clipped[i];
+		if (nextStart <= curEnd) {
+			if (nextEnd > curEnd) curEnd = nextEnd;
+		} else {
+			total += curEnd - curStart;
+			curStart = nextStart;
+			curEnd = nextEnd;
+		}
+	}
+	total += curEnd - curStart;
+	return total;
 }
 
 function resolveNowIso(now?: Date | string | number): { iso: string; ms: number } {
@@ -414,13 +446,40 @@ export function projectFactoryMetrics(
 	source: FactoryMetricsSource,
 	options?: { now?: Date | string | number },
 ): FactoryMetricsProjection {
-	const { iso: generatedAt } = resolveNowIso(options?.now);
+	const { iso: generatedAt, ms: generatedAtMs } = resolveNowIso(options?.now);
 
 	const attemptsByInput = new Map<string, FactoryMetricsAttemptSource[]>();
 	for (const attempt of source.attempts) {
 		const list = attemptsByInput.get(attempt.input_id);
 		if (list) list.push(attempt);
 		else attemptsByInput.set(attempt.input_id, [attempt]);
+	}
+
+	const earliestReleaseMsByInput = new Map<string, number>();
+	for (const [inputId, attempts] of attemptsByInput) {
+		const released = attempts.filter(a => a.release_authorized);
+		if (released.length === 0) continue;
+		const ordered = [...released].sort((a, b) => {
+			const ta = Date.parse(a.release_authorized_at ?? a.created_at);
+			const tb = Date.parse(b.release_authorized_at ?? b.created_at);
+			if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return ta - tb;
+			return a.attempt_id.localeCompare(b.attempt_id);
+		});
+		const parsed = parseTimestampMs(ordered[0].release_authorized_at);
+		if (parsed.ok) earliestReleaseMsByInput.set(inputId, parsed.ms);
+	}
+
+	// Waiting intervals for blocked-head overlap calculation (excludes discarded inputs).
+	const waitingIntervals: Array<{ input_id: string; startMs: number; endMs: number }> = [];
+	for (const input of source.queue) {
+		if (input.disposition === "discarded") continue;
+		const start = parseTimestampMs(input.accepted_at);
+		if (!start.ok) continue;
+		const releaseMs = earliestReleaseMsByInput.get(input.input_id);
+		const endMs = releaseMs ?? generatedAtMs;
+		if (endMs > start.ms) {
+			waitingIntervals.push({ input_id: input.input_id, startMs: start.ms, endMs });
+		}
 	}
 
 	// 1. Queue wait: input.accepted_at -> earliest released attempt.release_authorized_at
@@ -430,7 +489,7 @@ export function projectFactoryMetrics(
 		const attempts = attemptsByInput.get(input.input_id) ?? [];
 		const released = attempts.filter(a => a.release_authorized);
 		if (released.length === 0) {
-			addUnavailable(queueWaitUnavailable, "not_released");
+			addUnavailable(queueWaitUnavailable, input.disposition === "discarded" ? "discarded" : "not_released");
 			continue;
 		}
 		const ordered = [...released].sort((a, b) => {
@@ -451,14 +510,14 @@ export function projectFactoryMetrics(
 		queueWaitUnavailable,
 	);
 
-	// 2. Cycle time: input.accepted_at -> terminal attempt settled_at / cleared_at / updated_at
+	// 2. Cycle time: input.accepted_at -> terminal attempt settlement.settled_at / clearance.cleared_at
 	const cycleTimeSamples: number[] = [];
 	const cycleTimeUnavailable: Partial<Record<MetricUnavailableReason, number>> = {};
 	for (const input of source.queue) {
 		const attempts = attemptsByInput.get(input.input_id) ?? [];
 		const terminal = attempts.filter(isTerminalAttempt);
 		if (terminal.length === 0) {
-			addUnavailable(cycleTimeUnavailable, "not_settled");
+			addUnavailable(cycleTimeUnavailable, input.disposition === "discarded" ? "discarded" : "not_settled");
 			continue;
 		}
 		const latest = [...terminal].sort((a, b) => {
@@ -467,6 +526,10 @@ export function projectFactoryMetrics(
 			if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return tb - ta;
 			return b.attempt_id.localeCompare(a.attempt_id);
 		})[0];
+		if (latest.uncertainty?.length) {
+			addUnavailable(cycleTimeUnavailable, "uncertain");
+			continue;
+		}
 		const duration = computeDuration(input.accepted_at, resolveTerminalTimestamp(latest));
 		if (duration.ok) cycleTimeSamples.push(duration.ms);
 		else addUnavailable(cycleTimeUnavailable, duration.reason);
@@ -479,7 +542,7 @@ export function projectFactoryMetrics(
 		cycleTimeUnavailable,
 	);
 
-	// 3. Blocked-head time by blocking kind
+	// 3. Blocked-head time by blocking kind (counts only hold intervals overlapping a waiting head)
 	const blockedSamplesAll: number[] = [];
 	const blockedUnavailableAll: Partial<Record<MetricUnavailableReason, number>> = {};
 	const bucketSamples = new Map<BlockedHeadKind, number[]>();
@@ -503,32 +566,64 @@ export function projectFactoryMetrics(
 	for (const attempt of source.attempts) {
 		const holds = attempt.clearance?.released_holds ?? attempt.settlement?.released_holds;
 		if (!holds) continue;
-		const endRaw = attempt.clearance?.cleared_at ?? attempt.settlement?.settled_at ?? attempt.updated_at;
-		if (holds.factory_held_at !== undefined) {
-			const dur = computeDuration(holds.factory_held_at, endRaw);
-			if (dur.ok) recordBucketSample("factory_held", dur.ms);
-			else recordBucketUnavailable("factory_held", dur.reason);
+		if (attempt.uncertainty?.length) {
+			recordBucketUnavailable("factory_held", "uncertain");
+			continue;
 		}
-		if (holds.checkout_held_at !== undefined) {
-			const dur = computeDuration(holds.checkout_held_at, endRaw);
-			if (dur.ok) recordBucketSample("checkout_held", dur.ms);
-			else recordBucketUnavailable("checkout_held", dur.reason);
+		const endRaw = attempt.clearance?.cleared_at ?? attempt.settlement?.settled_at;
+		const startParsed = parseTimestampMs(holds.factory_held_at);
+		if (!startParsed.ok) {
+			recordBucketUnavailable("factory_held", startParsed.reason);
+			continue;
+		}
+		const endParsed = parseTimestampMs(endRaw);
+		if (!endParsed.ok) {
+			recordBucketUnavailable("factory_held", endParsed.reason);
+			continue;
+		}
+		if (endParsed.ms < startParsed.ms) {
+			recordBucketUnavailable("factory_held", "negative_duration");
+			continue;
+		}
+		// Own hold is attributed ONCE as factory_held, and only when it overlaps a waiting head.
+		const overlapMs = computeOverlapMs(startParsed.ms, endParsed.ms, waitingIntervals, attempt.input_id);
+		if (overlapMs > 0) {
+			recordBucketSample("factory_held", overlapMs);
 		}
 	}
 
 	const activeHold = source.capacity.blocking_hold;
 	if (activeHold) {
-		const activeKind: BlockedHeadKind = activeHold.scope === "checkout" ? "checkout_held" : "factory_held";
-		const dur = computeDuration(activeHold.held_at, generatedAt);
-		if (dur.ok) recordBucketSample(activeKind, dur.ms);
-		else recordBucketUnavailable(activeKind, dur.reason);
+		const isForeignHold = activeHold.scope === "checkout"
+			|| (activeHold.factory_id !== undefined && activeHold.factory_id !== source.factory.factory_id);
+		const activeKind: BlockedHeadKind = isForeignHold ? "checkout_held" : "factory_held";
+		const startParsed = parseTimestampMs(activeHold.held_at);
+		if (!startParsed.ok) {
+			recordBucketUnavailable(activeKind, startParsed.reason);
+		} else if (generatedAtMs < startParsed.ms) {
+			recordBucketUnavailable(activeKind, "negative_duration");
+		} else {
+			const overlapMs = computeOverlapMs(
+				startParsed.ms,
+				generatedAtMs,
+				waitingIntervals,
+				isForeignHold ? undefined : activeHold.input_id,
+			);
+			if (overlapMs > 0) {
+				recordBucketSample(activeKind, overlapMs);
+			}
+		}
 	}
 
 	const headKind = source.head_status.blocking_kind;
-	if (!source.head_status.eligible && headKind && headKind !== "empty" && KNOWN_BLOCKED_HEAD_KINDS.has(headKind)) {
-		const typedKind = headKind as BlockedHeadKind;
-		if (!activeHold && !bucketSamples.has(typedKind) && !bucketUnavailable.has(typedKind)) {
-			recordBucketUnavailable(typedKind, "missing_timestamp");
+	if (!source.head_status.eligible && headKind && headKind !== "empty") {
+		if (KNOWN_BLOCKED_HEAD_KINDS.has(headKind)) {
+			const typedKind = headKind as BlockedHeadKind;
+			if (!activeHold && !bucketSamples.has(typedKind) && !bucketUnavailable.has(typedKind)) {
+				recordBucketUnavailable(typedKind, "missing_timestamp");
+			}
+		} else {
+			recordBucketUnavailable("uncertain", "uncertain");
 		}
 	}
 
@@ -569,6 +664,10 @@ export function projectFactoryMetrics(
 		}
 	}
 	for (const attempt of source.attempts) {
+		if (attempt.state === "proven_not_released") {
+			addUnavailable(exhaustionUnavailable, "superseded");
+			continue;
+		}
 		if (!attempt.release_authorized) {
 			addUnavailable(exhaustionUnavailable, "not_released");
 			continue;
@@ -601,9 +700,17 @@ export function projectFactoryMetrics(
 	let clearanceNumerator = 0;
 	let clearanceDenominator = 0;
 	for (const attempt of source.attempts) {
+		if (attempt.state === "proven_not_released") {
+			addUnavailable(clearanceUnavailable, "superseded");
+			continue;
+		}
 		if (!isTerminalAttempt(attempt)) {
 			if (attempt.uncertainty?.length) addUnavailable(clearanceUnavailable, "uncertain");
 			else addUnavailable(clearanceUnavailable, "not_settled");
+			continue;
+		}
+		if (attempt.uncertainty?.length) {
+			addUnavailable(clearanceUnavailable, "uncertain");
 			continue;
 		}
 		clearanceDenominator += 1;

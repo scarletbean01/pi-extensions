@@ -398,6 +398,11 @@ export class BootstrapService {
 		return statusWithStandaloneRepair(this.repairCleanupDeps(), taskId, cwd);
 	}
 
+	/** Strictly read-only status observation; never resumes, repairs, or cleans up. */
+	readPassiveStatus(taskId: string, cwd?: string): RunStatus {
+		return this.withPassiveObservation(() => observeStatus(this.observationDeps(), taskId, cwd));
+	}
+
 	/** Visibility-only read that can render an explicit unavailable result after session files are removed. */
 	statusForVisibility(taskId: string, cwd?: string): RunStatus {
 		if (this.passiveObservationDepth > 0) {
