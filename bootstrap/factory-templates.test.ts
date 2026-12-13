@@ -263,18 +263,42 @@ test("/factory publish --template pre-fills editor, requires confirmation, handl
 		else process.env.PI_FACTORY_STATE_DIR = saved.PI_FACTORY_STATE_DIR;
 	});
 
-	const commands = new Map<string, any>();
-	const tools = new Map<string, any>();
-	registerBootstrap({
-		registerTool: (tool: any) => tools.set(tool.name, tool),
-		registerCommand: (name: string, cmd: any) => commands.set(name, cmd),
+	interface CompletionItem { value: string; label?: string; description?: string }
+	interface FakeCommandCtx {
+		cwd: string;
+		hasUI: boolean;
+		model: { provider: string; id: string };
+		thinkingLevel: string;
+		isProjectTrusted: () => boolean;
+		sessionManager: { getSessionId: () => string; getSessionFile: () => string };
+		ui: {
+			notify: (msg: string, level: string) => void;
+			editor: (title: string, prefill?: string) => Promise<string | undefined>;
+			confirm: (title: string, msg: string) => Promise<boolean>;
+			setStatus: () => void;
+		};
+	}
+	interface FakeCommand {
+		handler: (args: string, ctx: FakeCommandCtx) => Promise<void>;
+		getArgumentCompletions: (prefix: string) => CompletionItem[] | null;
+	}
+	interface FakeTool {
+		name: string;
+		execute: (callId: string, params: Record<string, unknown>, signal: undefined, onUpdate: undefined, ctx: FakeCommandCtx) => Promise<{ isError?: boolean; content: Array<{ type: string; text: string }> }>;
+	}
+	const commands = new Map<string, FakeCommand>();
+	const tools = new Map<string, FakeTool>();
+	const fakePi = {
+		registerTool: (tool: FakeTool) => tools.set(tool.name, tool),
+		registerCommand: (name: string, cmd: FakeCommand) => commands.set(name, cmd),
 		on: () => {},
 		sendMessage: () => {},
 		exec: async () => ({ code: 0, stdout: "", stderr: "" }),
-		getActiveTools: () => [],
+		getActiveTools: () => [] as string[],
 		setActiveTools: () => {},
-	} as any);
-	const factoryCmd = commands.get("factory");
+	};
+	registerBootstrap(fakePi as unknown as Parameters<typeof registerBootstrap>[0]);
+	const factoryCmd = commands.get("factory")!;
 	assert.ok(factoryCmd);
 
 	const makeCtx = (overrides: {
@@ -282,7 +306,7 @@ test("/factory publish --template pre-fills editor, requires confirmation, handl
 		confirm?: (title: string, msg: string) => Promise<boolean>;
 	} = {}) => {
 		const notifications: Array<[string, string]> = [];
-		const ctx: any = {
+		const ctx: FakeCommandCtx = {
 			cwd: f.cwd,
 			hasUI: true,
 			model: { provider: sessionModel.provider, id: sessionModel.id },
@@ -354,11 +378,33 @@ test("/factory publish --template pre-fills editor, requires confirmation, handl
 	await factoryCmd.handler("publish", plainRun.ctx);
 	assert.equal(plainPrefill, undefined);
 
-	// 6. Completions suggest --template and review-droid
+	// 6. Completions suggest --template and review-droid (including empty prefix and --template= form)
+	const emptyCompletions = factoryCmd.getArgumentCompletions("publish ");
+	assert.ok(emptyCompletions?.some(c => c.value === "publish --template"));
 	const flagCompletions = factoryCmd.getArgumentCompletions("publish --");
-	assert.ok(flagCompletions?.some((c: any) => c.value === "publish --template"));
+	assert.ok(flagCompletions?.some(c => c.value === "publish --template"));
 	const tplCompletions = factoryCmd.getArgumentCompletions("publish --template ");
-	assert.ok(tplCompletions?.some((c: any) => c.value === "publish --template review-droid"));
+	assert.ok(tplCompletions?.some(c => c.value === "publish --template review-droid"));
+	const tplEqCompletions = factoryCmd.getArgumentCompletions("publish --template=");
+	assert.ok(tplEqCompletions?.some(c => c.value === "publish --template=review-droid"));
+
+	// 7. Direct bootstrap_generate and staged/direct service paths reject inline personas (S1)
+	const generateTool = tools.get("bootstrap_generate")!;
+	assert.ok(generateTool);
+	const baseDirect = {
+		topology: "graph",
+		task: "Direct with inline personas must fail",
+		project_cwd: f.cwd,
+		personas: { r: { system_prompt: "Inline prompt", model: "reason" } },
+		agents: [{ node_id: "r", persona: "r", sub_task: "Review" }],
+	};
+	for (const dryRun of [true, false]) {
+		const res = await generateTool.execute("call-inline", { ...baseDirect, dry_run: dryRun }, undefined, undefined, makeCtx().ctx);
+		assert.equal(res.isError, true, `expected error for dry_run=${dryRun}`);
+		assert.match(res.content[0]?.text ?? "", /Inline "personas" are only supported on Factory drafts/);
+	}
+	assert.throws(() => f.service.stagePlan(baseDirect as unknown as GenerateRequest, sessionModel), /Inline "personas" are only supported on Factory drafts/);
+	await assert.rejects(() => f.service.generate(baseDirect as unknown as GenerateRequest, sessionModel), /Inline "personas" are only supported on Factory drafts/);
 });
 
 test("review-droid runtime: read-only write fails mechanically, blocks review-synthesizer with named cause, and clean fan-out admits synthesizer", async t => {

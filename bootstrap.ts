@@ -729,13 +729,14 @@ export default function (pi: ExtensionAPI) {
 				return viewerSubs.length > 0 ? viewerSubs.map(opt => ({ value: `viewer ${opt}`, label: opt })) : null;
 			}
 			if (sub === "publish") {
-				if (argPrefix.startsWith("--template ")) {
-					const tplPrefix = argPrefix.slice("--template ".length);
+				if (argPrefix.startsWith("--template ") || argPrefix.startsWith("--template=")) {
+					const sep = argPrefix.startsWith("--template=") ? "=" : " ";
+					const tplPrefix = argPrefix.slice(`--template${sep}`.length);
 					if (tplPrefix.includes(" ")) return null;
 					const matches = listBundledTemplates().filter(name => name.startsWith(tplPrefix));
-					return matches.length > 0 ? matches.map(name => ({ value: `publish --template ${name}`, label: name })) : null;
+					return matches.length > 0 ? matches.map(name => ({ value: `publish --template${sep}${name}`, label: name })) : null;
 				}
-				if (argPrefix.startsWith("-") && !argPrefix.includes(" ") && "--template".startsWith(argPrefix)) {
+				if ((argPrefix === "" || argPrefix.startsWith("-")) && !argPrefix.includes(" ") && "--template".startsWith(argPrefix)) {
 					return [{ value: "publish --template", label: "--template", description: "Pre-fill from a bundled template" }];
 				}
 				return null;
@@ -1569,6 +1570,9 @@ export default function (pi: ExtensionAPI) {
 		}),
 		async execute(toolCallId, params, signal, onUpdate, ctx) {
 			try {
+				if (Object.hasOwn(params as Record<string, unknown>, "personas") && (params as Record<string, unknown>).personas !== undefined) {
+					throw new Error('Inline "personas" are only supported on Factory drafts; direct runs and dry-run staging must use Persona files in .pi/agents/ or ~/.pi/agent/agents/.');
+				}
 				if (params.plan_id !== undefined) {
 					if (params.dry_run) throw new Error("Cannot combine plan_id with dry_run: true");
 					const disallowed = Object.keys(params as Record<string, unknown>)

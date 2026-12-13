@@ -1178,10 +1178,7 @@ function computePlanFingerprint(
 				: null),
 		}
 		: {};
-	const inlinePersonasCanonical = request.personas !== undefined
-		? { personas_sha256: createHash("sha256").update(canonicalJson(request.personas)).digest("hex") }
-		: {};
-	const resolved = { ...canonical, ...inlinePersonasCanonical, ...commandNodes, ...(allowedSkills ? { allowed_skills: allowedSkills } : {}), ...cleanupOptions, ...launchEvidenceCanonical, ...isolationCanonical, ...(writeScopeMode !== DEFAULT_WRITE_SCOPE_MODE ? { write_scope_mode: writeScopeMode } : {}) };
+	const resolved = { ...canonical, ...commandNodes, ...(allowedSkills ? { allowed_skills: allowedSkills } : {}), ...cleanupOptions, ...launchEvidenceCanonical, ...isolationCanonical, ...(writeScopeMode !== DEFAULT_WRITE_SCOPE_MODE ? { write_scope_mode: writeScopeMode } : {}) };
 	if (request.topology === "graph") {
 		const graphCanonical = {
 			...resolved,
@@ -1517,6 +1514,9 @@ export function stagePlan(
 	request: GenerateRequest,
 	model?: { provider: string; id: string },
 ): { plan: PlanPreview; plan_id: string; expires_at: string } {
+	if (request.personas !== undefined) {
+		throw new Error('Inline "personas" are only supported on Factory drafts; direct runs and dry-run staging must use Persona files in .pi/agents/ or ~/.pi/agent/agents/.');
+	}
 	pruneExpiredStagedPlans(deps.store.indexRoot, deps.now);
 	const { dry_run: _dryRun, plan_id: _planId, request_id: _requestId, ...cleanRequest } = request as GenerateRequest & { dry_run?: unknown; plan_id?: unknown };
 	const prepared = preparePlan(deps, cleanRequest as GenerateRequest, model, false, "standalone");
@@ -1995,6 +1995,9 @@ export function prepareDirectLaunch(
 	expectedStaged?: { plan_id: string; fingerprint: string; prereq_digest: string },
 ): PreparedLaunchData {
 	checkAbort(signal);
+	if (request.personas !== undefined) {
+		throw new Error('Inline "personas" are only supported on Factory drafts; direct runs must use Persona files in .pi/agents/ or ~/.pi/agent/agents/.');
+	}
 	if (request.request_id !== undefined) {
 		requiredString(request.request_id, "request_id");
 		deps.assertNotFactoryRequestId(request.request_id);

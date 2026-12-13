@@ -422,7 +422,11 @@ test("/factory autocomplete offers subcommands including wake and queue, factory
 	assert.deepEqual(prefixCompletions.map((c: any) => c.value), ["queue autocomplete-pipe"]);
 
 	assert.equal(cmd.getArgumentCompletions("list "), null, "list takes no factory argument");
-	assert.equal(cmd.getArgumentCompletions("publish "), null, "publish takes no factory argument");
+	assert.deepEqual(
+		cmd.getArgumentCompletions("publish ")?.map((c: { value: string }) => c.value),
+		["publish --template"],
+		"publish offers --template and no factory argument",
+	);
 
 	// Autocomplete caches name list briefly across keystrokes, while resolveFactoryTarget always reads fresh from SQLite.
 	const db = new DatabaseSync(f.dbPath);
