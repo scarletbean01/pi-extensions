@@ -4,13 +4,13 @@
 
 **Blocked by:** 01
 
-**Status:** ready-for-agent
+**Status:** blocked — plan validation is implemented, but dispatcher authoring and lifecycle integration are outside the assigned write paths.
 
-- [ ] `NodeKind` gains `"delegate"`; a valid delegate plan loads and defaults apply (`scoped`, `fresh`, 600).
-- [ ] Validation rejects, each with a named reason: `intervention` on a delegate; a Decision node backed by an adapter without native schema-enforced output; a Steering-note target or revision mode the adapter does not declare; a delegate used as a hierarchical Parent node (leaf-only in revision 1); `bypass` when any additional pass-through environment variable is configured.
-- [ ] Adapter capabilities are declared statically and queried by validation, steering, recovery and decisions; none of them switch on harness names. A test adapter with different capabilities proves this.
-- [ ] The dispatcher cannot set raw arguments, extra flags, or pass-through variables; those exist only in blueprint/plan-file configuration.
-- [ ] Dispatcher tool count stays at eight; the existing schema size and pinned-hash test still passes (any increase needs an ADR-backed hash change).
-- [ ] Older plans and manifests load unchanged.
-- [ ] Tests cover each rejection above and the valid plan.
-- [ ] Behavior described in `bootstrap/README.md`, `bootstrap/HOST.md`, `GRAPH-SPEC.md` and `docs/` is updated where this ticket changes it, and stale claims are removed.
+- [x] `NodeKind` gains `"delegate"`; `normalizeAgents` loads a valid delegate declaration and applies `scoped`, `fresh`, and 600 (`delegate-plan.test.ts`).
+- [x] Plan normalization tests verify each named rejection: `intervention` on a delegate; a Decision node backed by an adapter without native schema-enforced output; a Steering-note target or revision mode the adapter does not declare; a delegate used as a hierarchical Parent node (leaf-only in revision 1); `bypass` when any additional pass-through environment variable is configured.
+- [ ] Static declarations and the limited adapter prove capability-based plan checks for steering, resume, and decisions. Live steering and recovery wiring is not implemented.
+- [x] Dispatcher planning rejects nested args, extra flags, and pass-through variable names; only the plan-authoring normalizer accepts them (`delegate-plan.test.ts`).
+- [x] `tools.test.ts` passes with eight tools, unchanged schema bytes, pinned hash, and ceiling.
+- [x] Existing deterministic compatibility tests pass without changes to persisted formats or manifest readers.
+- [x] `delegate-plan.test.ts` covers every named rejection and successful normalization.
+- [x] `bootstrap/README.md`, `bootstrap/HOST.md`, `GRAPH-SPEC.md`, and ADR 0015 describe the planning/runtime boundary.

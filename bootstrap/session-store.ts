@@ -42,7 +42,9 @@ export const CONSTRAINTS_VERSION = 9;
 export const TOKEN_LEDGER_VERSION = COMPLETION_USAGE_VERSION;
 const READABLE_VERSIONS = [1, 2];
 
-export type NodeKind = "agent" | "command";
+/** Kinds accepted by the current durable record formats. Delegate support is plan-only. */
+export type PersistedNodeKind = "agent" | "command";
+export type NodeKind = PersistedNodeKind | "delegate";
 export type Topology = "chain" | "team" | "graph";
 
 /** Deterministic execution evidence persisted by command nodes on completion or cancellation. */
@@ -165,7 +167,7 @@ export interface ReportReviewHistory {
  * written back unchanged in the version 1 form, never rewritten into version 2.
  */
 export interface AgentLaunch {
-	kind?: NodeKind;
+	kind?: PersistedNodeKind;
 	command?: string;
 	args?: string[];
 	working_directory?: string;

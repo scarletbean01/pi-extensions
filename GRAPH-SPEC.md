@@ -83,6 +83,10 @@ Validation (all at plan time, so a dry run reports them):
 
 **Deferred: strictly concentric shared-target loops.** P1 ships separate code blueprints instead of an `implementer → command-decision → agent-decision` graph with both decisions targeting `implementer`. Revisit only when a real blueprint cannot be expressed within the disjoint-loop invariant. A separate ADR and spec would need to address one-loop-per-node, loop-long ownership, revision budgeting, finalization, and the loop badge.
 
+### Delegate declarations (planning only)
+
+The plan normalizer accepts `kind: "delegate"` with a node ID, sub-task and nested `delegate` configuration (`harness`, optional `model` and `effort`, `permission_posture`, `revision`, `inactivity_s`). Delegates are hierarchy leaves, not Parent nodes. Validation checks direction requests, native schema-enforced verdicts, Steering note eligibility and resume against static adapter capabilities. `bypass` cannot be paired with additional pass-through environment variables. No delegate launch or manifest format is enabled by this planning change.
+
 ### Limits and configuration
 
 `max_revisions` (per loop) and `max_total_attempts` (per run) are resolved per value, first one set wins:

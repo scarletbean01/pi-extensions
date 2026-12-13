@@ -15,6 +15,7 @@ import { DEFAULT_CANCEL_GRACE_MS, DEFAULT_DEPENDENCY_WAIT_MS, DEFAULT_LIVENESS_M
 import { mergeBriefConstraints, type LearnedConstraintsSnapshot, type LearnedConstraintsSummary } from "./constraints.ts";
 import { canonicalJson, resolvePublishableRequiredArtifactPath, resolveStandaloneRequiredArtifactPath, validateOutputContractSyntax, type OutputContract } from "./contracts.ts";
 import { planDecisions, validateGraphLimits, type DecisionPlan, type PlannedDecision, type RequestedDecision } from "./decisions.ts";
+import { normalizeDelegateConfig, type DelegateConfig, type DelegatePlanOptions } from "./delegate-config.ts";
 import { validateInterventionPolicy, type InterventionPolicy } from "./intervention.ts";
 import { closedLanePlanningWarnings, validateLaneConfig, type LaneConfig } from "./lanes.ts";
 import {
@@ -47,6 +48,8 @@ export const STAGED_PLAN_VERSION = 1;
  */
 export interface RequestedAgent {
 	kind?: string;
+	delegate?: unknown;
+	delegation?: unknown;
 	command?: string;
 	args?: string[];
 	working_directory?: string;
@@ -87,6 +90,7 @@ export interface RequestedAgent {
  */
 export interface PlannedNode {
 	kind?: NodeKind;
+	delegate?: DelegateConfig;
 	command?: string;
 	args?: string[];
 	working_directory?: string;
@@ -529,7 +533,7 @@ const AGENT_ONLY_NODE_SETTINGS = ["persona", "name", "model", "thinking", "skill
 const COMMAND_ONLY_NODE_SETTINGS = ["command", "args", "working_directory"] as const;
 
 /** Validate assignments and normalize the legacy `name` form into nodes. Chain order and links are derived here. */
-export function normalizeAgents(topology: "chain" | "team" | "graph", requested: RequestedAgent[], projectCwd?: string): PlannedNode[] {
+export function normalizeAgents(topology: "chain" | "team" | "graph", requested: RequestedAgent[], projectCwd?: string, delegateOptions: DelegatePlanOptions = {}): PlannedNode[] {
 	if (!Array.isArray(requested) || requested.length < 1 || requested.length > 32) throw new Error("Bootstrap requires between 1 and 32 agents");
 	if (topology === "graph" && requested.some(agent => agent.name !== undefined && agent.kind !== "command")) {
 		throw new Error("Graph topology requires the node form (persona with optional node_id), not the legacy name form");
@@ -551,8 +555,11 @@ export function normalizeAgents(topology: "chain" | "team" | "graph", requested:
 			: typeof raw.persona === "string" && raw.persona.trim() ? raw.persona.trim()
 			: typeof raw.name === "string" && raw.name.trim() ? raw.name.trim()
 			: `agent ${index + 1}`;
-		if (rawKind !== undefined && rawKind !== "agent" && rawKind !== "command") {
-			throw new Error(`Node ${candidateLabel}: unsupported kind ${JSON.stringify(rawKind)}; expected "agent" or "command"`);
+		if (rawKind !== undefined && rawKind !== "agent" && rawKind !== "command" && rawKind !== "delegate") {
+			throw new Error(`Node ${candidateLabel}: unsupported kind ${JSON.stringify(rawKind)}; expected "agent", "command", or "delegate"`);
+		}
+		if (rawKind !== "delegate" && raw.delegate !== undefined) {
+			throw new Error(`Node ${candidateLabel}: delegate config requires kind "delegate"`);
 		}
 		if (raw.structured_review !== undefined) {
 			throw new Error(`Node ${candidateLabel}: structured_review must be configured inside decision on an agent decision node`);
@@ -560,7 +567,8 @@ export function normalizeAgents(topology: "chain" | "team" | "graph", requested:
 		if (raw.fallback !== undefined) {
 			throw new Error(`Node ${candidateLabel}: fallback must be configured inside decision on an agent decision node`);
 		}
-		const kind: NodeKind = rawKind === "command" ? "command" : "agent";
+		const kind: NodeKind = rawKind ?? "agent";
+		let delegate: DelegateConfig | undefined;
 		let nodeId: string;
 		let persona: string;
 		let command: string | undefined;
@@ -587,6 +595,23 @@ export function normalizeAgents(topology: "chain" | "team" | "graph", requested:
 			subTask = agent.sub_task === undefined
 				? formatCommandDisplay(command, args)
 				: requiredString(agent.sub_task, `sub_task for ${nodeId}`);
+		} else if (kind === "delegate") {
+			nodeId = requiredString(agent.node_id, `node_id for ${candidateLabel}`).trim();
+			if (!NODE_ID_PATTERN.test(nodeId)) throw new Error(`Unsafe node ID: ${nodeId}`);
+			if (seen.has(nodeId.toLowerCase())) throw new Error(`Duplicate node ID: ${nodeId}. Node IDs compare case-insensitively`);
+			seen.add(nodeId.toLowerCase());
+			delegate = normalizeDelegateConfig(raw.delegate, nodeId, {
+				intervention: raw.intervention !== undefined,
+				decision: raw.decision !== undefined,
+				parent: raw.delegation !== undefined,
+			}, delegateOptions);
+			for (const setting of [...AGENT_ONLY_NODE_SETTINGS, ...COMMAND_ONLY_NODE_SETTINGS, "extra_flags", "passthrough_env"]) {
+				if (setting !== "intervention" && raw[setting] !== undefined) {
+					throw new Error(`Node ${nodeId}: delegate cannot declare top-level setting "${setting}"`);
+				}
+			}
+			persona = nodeId;
+			subTask = requiredString(agent.sub_task, `sub_task for ${nodeId}`);
 		} else {
 			const legacy = agent.name !== undefined;
 			if (legacy && (agent.persona !== undefined || agent.node_id !== undefined)) throw new Error(`Agent ${index + 1}: specify either name (legacy: it is both the persona and the node ID) or persona with an optional node_id, not both`);
@@ -652,6 +677,7 @@ export function normalizeAgents(topology: "chain" | "team" | "graph", requested:
 		const dependency_wait_timeout_ms = optionalTimeoutMs(agent.dependency_wait_timeout_ms, `dependency_wait_timeout_ms for ${nodeId}`);
 		return {
 			...(kind === "command" ? { kind: "command" as const, command, args, ...(workingDirectory !== undefined ? { working_directory: workingDirectory } : {}) } : {}),
+			...(delegate !== undefined ? { kind: "delegate" as const, delegate } : {}),
 			node_id: nodeId, persona, sub_task: subTask,
 			...(role !== undefined ? { role } : {}),
 			...(ownership !== undefined ? { ownership } : {}),
@@ -908,7 +934,10 @@ export function preparePlan(
 	const collaborationMode: ResolvedCollaborationMode = (request.collaboration_mode as CollaborationMode | undefined)
 		?? (form === "nodes" ? "independent" : "legacy");
 	const failurePolicy: FailurePolicy = (request.failure_policy as FailurePolicy | undefined) ?? "independent";
-	const nodes = normalizeAgents(request.topology, request.agents, cwd);
+	const nodes = normalizeAgents(request.topology, request.agents, cwd, { source: artifactValidation === "publication" ? "plan_file" : "dispatcher" });
+	// Delegate configuration can be validated, but must not fall through to the Pi launcher or be published as an agent.
+	const delegate = nodes.find(node => node.kind === "delegate");
+	if (delegate) throw new Error(`Node ${delegate.node_id}: delegate runtime is not registered`);
 	if (artifactValidation !== "defer") validateRequiredArtifactPaths(nodes, cwd, artifactValidation);
 	const readyTimeout = request.ready_timeout_ms ?? 60_000;
 	if (!Number.isInteger(readyTimeout) || readyTimeout < 100 || readyTimeout > 300_000) throw new Error("ready_timeout_ms must be an integer between 100 and 300000");
