@@ -116,7 +116,7 @@ function run(t: test.TestContext, lines: string[], exitCode: number, options: { 
 	const configPath = join(sessionDir, "config.json");
 	atomicJson(configPath, {
 		...identity, task_id: identity.run_id, version: 12, kind: "delegate", runner_kinds: ["delegate"], runner_extensions: { delegate_evidence: 1 },
-		delegate: { harness: "claude", permission_posture: "scoped", revision: "fresh", inactivity_s: 1, model: "configured-test" },
+		delegate: { harness: "claude", inactivity_s: 1, model: "configured-test" },
 		token: "tracer-token", topology: "chain", session_dir: sessionDir, project_cwd: cwd, coms_dir: join(cwd, "coms"),
 		coms_project: "test", ready_timeout_ms: 3000, task_timeout_ms: 3000, sub_task: "trace",
 	});

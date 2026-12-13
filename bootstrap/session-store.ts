@@ -936,12 +936,11 @@ export function parseCommandEvidence(
 	return raw as unknown as CommandEvidence;
 }
 
-function checkNodeKindFields(raw: Record<string, unknown>, version: number): void {
+function checkNodeKindFields(raw: Record<string, unknown>, version: number): DelegateConfig | undefined {
 	const kind = raw.kind;
 	if (kind === "delegate" && version === DELEGATE_VERSION) {
-		normalizeDelegateConfig(raw.delegate, nonEmpty(raw.node_id, "node_id"), { intervention: false, decision: false, parent: false }, {});
 		if (raw.host_ref !== undefined || raw.pane_id !== undefined || raw.terminal_id !== undefined || raw.tab_id !== undefined) throw new Error("Delegate cannot have a Host terminal");
-		return;
+		return normalizeDelegateConfig(raw.delegate, nonEmpty(raw.node_id, "node_id"), { intervention: false, decision: false, parent: false }, {});
 	}
 	if (kind !== undefined && kind !== "agent" && kind !== "command") {
 		throw new Error(`Unsupported node kind ${JSON.stringify(kind)}`);
@@ -1348,7 +1347,7 @@ export function parseWorkerConfig(raw: unknown): WorkerConfig {
 	const identity = normalizeIdentity(raw, version);
 	checkPolicy(raw);
 	checkRunPolicies(raw);
-	checkNodeKindFields(raw, version);
+	const delegate = checkNodeKindFields(raw, version);
 	if (raw.topology !== "chain" && raw.topology !== "team" && raw.topology !== "graph") throw new Error(`Unsupported worker topology ${JSON.stringify(raw.topology)}`);
 	if (raw.host_backend !== undefined && !(HOST_BACKENDS as readonly unknown[]).includes(raw.host_backend)) {
 		throw new Error(`Unsupported host_backend ${JSON.stringify(raw.host_backend)}: expected ${HOST_BACKENDS.join(" or ")}`);
@@ -1372,7 +1371,7 @@ export function parseWorkerConfig(raw: unknown): WorkerConfig {
 	if (raw.topology === "graph") {
 		checkGraphVersion(version, isJoinNode(raw) || (roster?.some(isJoinNode) ?? false), "worker configuration");
 	}
-	return { ...rest, ...identity, version, ...(roster ? { roster } : {}) } as unknown as WorkerConfig;
+	return { ...rest, ...identity, version, ...(delegate ? { delegate } : {}), ...(roster ? { roster } : {}) } as unknown as WorkerConfig;
 }
 
 /** What a result file must say about itself. The run and the instance are always known; a reader that knows more (the node, persona, attempt) checks more. */
