@@ -2,23 +2,33 @@
 import { formatAuthoritativeBrief, formatPeerDataSection, readUpstreamIndex, truncateUtf8, validateOutputContract } from "./contracts.ts";
 import { existsSync } from "node:fs";
 import { sourceExpectation, sourceKey, sourceNode, verifyStandaloneTaskInput } from "./node-admission.ts";
-import { attemptNumber, reviewLoopFor } from "./review-loop.ts";
+import { attemptNumber, reviewLoopFor, reviewVerdict } from "./review-loop.ts";
 import { parseCompletion, readRegularJsonNoSymlink, resultPath, type BootstrapResult, type NodeKind } from "./session-store.ts";
 import { buildCommandEnv } from "./node-runner-command.ts";
 import type { NodeRunnerAdapter } from "./node-runner-contract.ts";
-import { delegateRecord, tokenCount, type DelegateEvidence } from "./delegate-evidence.ts";
+import { delegateRecord, isDelegateErrorClass, tokenCount, type DelegateErrorClass, type DelegateEvidence } from "./delegate-evidence.ts";
 import { DELEGATE_CAPABILITIES, normalizeDelegateConfig } from "./delegate-config.ts";
 import { requireDelegateTranscripts } from "./delegate-transcript.ts";
 
 export const STUB_DELEGATE_FLAG = "PI_BOOTSTRAP_TEST_DELEGATE";
 const STUB_AUTH_ENV = ["BOOTSTRAP_STUB_AUTH"];
-const capabilities = Object.freeze({ ...DELEGATE_CAPABILITIES.claude, loop_revision_mode: "clean_slate", steering_notes: false, decision_verdicts: false, native_schema_output: false, direct_coms_handoff: true } as const);
+const capabilities = Object.freeze({ ...DELEGATE_CAPABILITIES.claude, loop_revision_mode: "clean_slate", steering_notes: false, direct_coms_handoff: true } as const);
 // Until real adapters are registered, every launchable delegate uses this runtime.
 export function resolveStubDelegateCapabilities(node: { kind?: NodeKind }): typeof capabilities | undefined {
 	return node.kind === "delegate" ? capabilities : undefined;
 }
 
 const text = (value: unknown) => typeof value === "string" && value.length > 0 ? value : null;
+
+function classifyReportedError(value: string): DelegateErrorClass {
+	if (isDelegateErrorClass(value)) return value;
+	switch (value) {
+		case "authentication": return "auth";
+		case "rate_limit": return "rate-limit";
+		case "config": return "configuration";
+		default: return "protocol";
+	}
+}
 
 export const stubDelegateAdapter: NodeRunnerAdapter = {
 	kind: "delegate",
@@ -67,6 +77,8 @@ export const stubDelegateAdapter: NodeRunnerAdapter = {
 	openEventStream(config) {
 		const delegate = config.delegate;
 		if (!delegate) throw new Error("Missing delegate config");
+		const loop = reviewLoopFor(config.review_plan, config.instance_id);
+		const decision = loop?.reviewer === config.instance_id ? loop : undefined;
 		let terminal: Record<string, unknown> | undefined;
 		let malformed = false;
 		let session: string | null = null;
@@ -92,23 +104,29 @@ export const stubDelegateAdapter: NodeRunnerAdapter = {
 				const invalidTerminal = (terminal?.outputs !== undefined && outputs === undefined)
 					|| (terminal?.error_class != null && reportedError === null);
 				const success = terminal?.subtype === "success" && (terminal.is_error === undefined || terminal.is_error === false) && summary !== null;
-				let errorClass = outcome.timeout ? (outcome.timeout.cause === "inactivity" ? "stall" : "deadline")
+				let errorClass: DelegateErrorClass | null = outcome.timeout ? (outcome.timeout.cause === "inactivity" ? "stall" : "deadline")
 					: outcome.spawnError ? "configuration"
-					: outcome.signal || outcome.terminationError ? "process"
-					: malformed || !terminal || invalidTerminal ? "protocol"
-					: reportedError ?? (success ? null : "terminal_failure");
+					: outcome.signal || outcome.terminationError || malformed || !terminal || invalidTerminal ? "protocol"
+					: reportedError ? classifyReportedError(reportedError) : success ? null : "protocol";
 				const result: BootstrapResult = {
 					agent_name: config.persona_name, status: errorClass ? "failure" : "success",
 					summary: outcome.timeout?.reason ?? outcome.spawnError ?? summary ?? "Delegate did not produce a valid terminal result",
 					detail: errorClass ?? "", ...(!errorClass && outputs ? { outputs } : {}),
 				};
-				if (!errorClass && config.output_contract) {
-					const blockers = validateOutputContract(config.output_contract, result, config.project_cwd, config.session_dir);
+				if (!errorClass) {
+					const blockers = config.output_contract
+						? validateOutputContract(config.output_contract, result, config.project_cwd, config.session_dir) : [];
+					// The fake harness can violate its advertised schema. Validate before routing or reserving a revision.
+					if (decision && !blockers.length) {
+						try { reviewVerdict(decision, result); }
+						catch (error) { blockers.push(error instanceof Error ? error.message : "Invalid delegate verdict"); }
+					}
 					if (blockers.length) {
-						errorClass = "output_contract";
+						errorClass = "protocol";
 						result.status = "failure";
-						result.summary = "Delegate result failed its output contract";
+						result.summary = "Delegate result failed schema validation";
 						result.detail = blockers.join("; ");
+						delete result.outputs;
 					}
 				}
 				const delegateEvidence: DelegateEvidence = {

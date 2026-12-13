@@ -707,12 +707,16 @@ export function createNodeRunnerDriver(
 			try {
 				// The gate owns the eventual harness PID/group. EOF without a release byte never execs.
 				child = spawn(gated ? "/bin/sh" : invocation.command, gated
-					? ["-c", 'IFS= read -r gate && [ "$gate" = ready ] && exec "$@" </dev/null', "bootstrap-exec-gate", invocation.command, ...invocation.args]
+					? ["-c", [
+						'IFS= read -r gate && [ "$gate" = ready ] || exit 1',
+						'command -v "$1" >/dev/null || { printf missing >&3; exit 127; }',
+						'exec "$@" </dev/null 3>&-',
+					].join("\n"), "bootstrap-exec-gate", invocation.command, ...invocation.args]
 					: invocation.args, {
 					cwd: invocation.cwd,
 					shell: false,
 					detached: true,
-					stdio: [gated ? "pipe" : invocation.stdin, "pipe", "pipe"],
+					stdio: gated ? ["pipe", "pipe", "pipe", "pipe"] : [invocation.stdin, "pipe", "pipe"],
 					env: invocation.env,
 				});
 			} catch (error) {
@@ -821,6 +825,8 @@ export function createNodeRunnerDriver(
 			}
 
 			if (gated) {
+				// Only the gate can write on fd 3; the harness never inherits it. Do not infer launch failure from its exit code.
+				child.stdio[3]?.on("data", () => { spawnError = `Harness executable not found: ${invocation.command}`; });
 				child.stdin?.on("error", error => { spawnError = errorMessage(error); });
 				if (child.pid) child.stdin?.end("ready\n");
 				else child.stdin?.destroy();

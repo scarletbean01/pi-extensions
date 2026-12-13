@@ -13,6 +13,7 @@ import { prepareDirectLaunch } from "./planning.ts";
 import { observeStatus } from "./observation.ts";
 import { addSteeringNote } from "./repair-cleanup.ts";
 import { readSteeringRecords } from "./steering.ts";
+import { reviewBudgetSummary, reviewVerdict } from "./review-loop.ts";
 import { atomicJson, delay, expectationFor, parseCompletion, parseManifest, parseWorkerReady, processAlive, readJson, readyPath, resultPath, SessionStore } from "./session-store.ts";
 
 function tracerTest(name: string, run: (t: test.TestContext) => void | Promise<void>): void {
@@ -170,7 +171,9 @@ tracerTest("a command review can reject a delegate, which starts a fresh harness
 
 const success = JSON.stringify({ type: "result", subtype: "success", summary: "finished", session_id: "stub-1", cli_version: "0.1", usage: { input_tokens: 4, output_tokens: 2 } });
 
-interface HarnessOptions { waitForStdin?: boolean; hang?: boolean; symlinkAttempts?: boolean; replaceTranscript?: boolean; taskTimeoutMs?: number; inactivityS?: number }
+interface HarnessOptions { waitForStdin?: boolean; hang?: boolean; symlinkAttempts?: boolean; replaceTranscript?: boolean; taskTimeoutMs?: number; inactivityS?: number; missingHarness?: boolean; repeatEvents?: boolean; promptBlocked?: boolean }
+
+const terminal = (fields: Record<string, unknown>) => JSON.stringify({ type: "result", subtype: "success", summary: "finished", ...fields });
 
 function runFixture(t: test.TestContext, lines: string[], exitCode: number, options: HarnessOptions = {}) {
 	const cwd = mkdtempSync(join(tmpdir(), "delegate-tracer-"));
@@ -182,7 +185,7 @@ function runFixture(t: test.TestContext, lines: string[], exitCode: number, opti
 		mkdirSync(external);
 		symlinkSync(external, join(sessionDir, "attempts"));
 	}
-	installFakeDelegateHarness(cwd);
+	if (!options.missingHarness) installFakeDelegateHarness(cwd);
 	atomicJson(join(cwd, "script.json"), { sessionDir, lines, exitCode, ...options });
 	const identity = { run_id: "tracer", node_id: "external", persona_name: "external", instance_id: "external", attempt_id: "external" };
 	const configPath = join(sessionDir, "config.json");
@@ -194,7 +197,7 @@ function runFixture(t: test.TestContext, lines: string[], exitCode: number, opti
 	});
 	atomicJson(join(sessionDir, "release.json"), { task_id: identity.run_id, token: "tracer-token" });
 	const child = spawnSync(process.execPath, [join(import.meta.dirname, "node-runner.ts"), "--bootstrap-worker-config", configPath], {
-		cwd, timeout: 8000, encoding: "utf8", env: { ...process.env, PI_BOOTSTRAP_TEST_DELEGATE: "1", PATH: `${cwd}:${process.env.PATH}`, HERDR_PANE_ID: "ambient", GIT_TERMINAL_PROMPT: "1", GITHUB_TOKEN: "scrub-me", XDG_TEST_TOKEN: "scrub-me", ARBITRARY_VALUE: "scrub-me", BOOTSTRAP_STUB_AUTH: "keep-me" },
+		cwd, timeout: 8000, encoding: "utf8", env: { ...process.env, PI_BOOTSTRAP_TEST_DELEGATE: "1", PATH: options.missingHarness ? cwd : `${cwd}:${process.env.PATH}`, HERDR_PANE_ID: "ambient", GIT_TERMINAL_PROMPT: "1", GITHUB_TOKEN: "scrub-me", XDG_TEST_TOKEN: "scrub-me", ARBITRARY_VALUE: "scrub-me", BOOTSTRAP_STUB_AUTH: "keep-me" },
 	});
 	assert.equal(child.status, 0, child.stderr || String(child.error));
 	return { cwd, sessionDir, identity, external };
@@ -289,3 +292,105 @@ tracerTest("a failed or missing terminal event is a failure even when the harnes
 		if (lines.length === 0) assert.equal(f.completion.delegate_evidence?.error_class, "protocol");
 	}
 });
+
+for (const [label, fields, errorClass] of [
+	["success with error flag", { is_error: true }, "protocol"],
+	["failed turn on exit zero", { subtype: "failed" }, "protocol"],
+	["unknown harness error", { error_class: "unknown-vendor-error" }, "protocol"],
+] as const) {
+	tracerTest(label, t => {
+		const f = run(t, [terminal(fields)], 0);
+		assert.equal(f.completion.result.status, "failure");
+		assert.equal(f.completion.delegate_evidence?.error_class, errorClass);
+	});
+}
+
+tracerTest("a missing gated executable is a configuration failure, not a missing terminal event", t => {
+	const f = run(t, [success], 0, { missingHarness: true });
+	assert.equal(f.completion.result.status, "failure");
+	assert.equal(f.completion.delegate_evidence?.error_class, "configuration");
+	assert.match(f.completion.result.summary, /bootstrap-fake-delegate/);
+});
+
+tracerTest("a valid terminal result succeeds even at the gate's missing-executable exit code", t => {
+	const f = run(t, [success], 127);
+	assert.equal(f.completion.result.status, "success");
+	assert.equal(f.completion.delegate_evidence?.error_class, null);
+});
+
+tracerTest("a loop emitting progress is stopped by the absolute attempt deadline", t => {
+	const event = JSON.stringify({ type: "assistant", text: "still working" });
+	const f = run(t, [event], 0, { repeatEvents: true, taskTimeoutMs: 2200 });
+	assert.equal(f.completion.result.status, "failure");
+	assert.equal(f.completion.delegate_evidence?.error_class, "deadline");
+	const evidence = f.completion.delegate_evidence;
+	assert.ok(evidence);
+	assert.ok(readFileSync(join(f.sessionDir, evidence.transcript_path), "utf8").split(event).length > 2);
+});
+
+tracerTest("an unrecognized interactive prompt leaves stall evidence", t => {
+	const prompt = "Confirm to continue [Y/n]";
+	const f = run(t, [prompt], 0, { promptBlocked: true });
+	assert.equal(f.completion.result.status, "failure");
+	assert.equal(f.completion.delegate_evidence?.error_class, "stall");
+	const evidence = f.completion.delegate_evidence;
+	assert.ok(evidence);
+	assert.equal(readFileSync(join(f.sessionDir, evidence.transcript_path), "utf8"), `${prompt}\n`);
+});
+
+for (const [label, fields, expectedClass, revisions] of [
+	["authentication failure", { is_error: true, error_class: "authentication" }, "auth", 0],
+	["network failure", { is_error: true, error_class: "network" }, "network", 0],
+	["rate-limit failure", { is_error: true, error_class: "rate_limit" }, "rate-limit", 0],
+	["configuration failure", { is_error: true, error_class: "config" }, "configuration", 0],
+	["schema-invalid reject", { outputs: { verdict: "reject", explanation: 42 } }, "protocol", 0],
+	["invalid verdict", { outputs: { verdict: "retry", explanation: "revise the work" } }, "protocol", 0],
+	["schema-valid reject", { outputs: { verdict: "reject", explanation: "revise the work" } }, null, 1],
+] as const) {
+	tracerTest(`delegate reviewer: ${label} spends ${revisions} revision(s)`, async t => {
+		const cwd = mkdtempSync(join(tmpdir(), "delegate-review-"));
+		const taskId = "delegate-review";
+		const env = { ...process.env, PI_BOOTSTRAP_TEST_DELEGATE: "1", PATH: `${cwd}:${process.env.PATH}`, PI_COMS_DIR: join(cwd, "coms") };
+		const store = new SessionStore(join(cwd, "index"));
+		cleanDetachedDelegate(t, cwd, store, taskId);
+		const unexpected = () => { throw new Error("unexpected Host operation"); };
+		const deps = {
+			env, store, home: cwd, execPath: process.execPath, extensionDir: resolve(import.meta.dirname, ".."), now: Date.now,
+			checkHostAvailable: unexpected, selectAndPreflightHost: unexpected, assertNotFactoryRequestId: () => {}, dispatcher: () => undefined,
+			isFactoryManagedRun: () => false, reconcileRun: () => store.load(taskId), persistPreReleaseCancel: () => {}, closeOwnedEntries: unexpected,
+		};
+		installFakeDelegateHarness(cwd);
+		const prepared = prepareDirectLaunch(deps, { topology: "graph", project_cwd: cwd, task: "trace review", ready_timeout_ms: 5000,
+			agents: [
+				{ kind: "delegate", node_id: "external", sub_task: "draft", delegate: { harness: "claude" } },
+				{ kind: "delegate", node_id: "gate", sub_task: "review", depends_on: ["external"], delegate: { harness: "claude" },
+					decision: { on_reject: "external", max_revisions: 1, reject: "reject" },
+					output_contract: { properties: { explanation: { type: "string", required: true } } } },
+			],
+		});
+		const sessionDir = join(cwd, ".pi", "agent-sessions", taskId);
+		atomicJson(join(cwd, "script.json"), { sessionDir, lines: [success], exitCode: 0, byNode: { gate: { lines: [terminal(fields)] } } });
+		await executePreparedLaunch(deps, { ...prepared, taskId });
+		const manifest = store.load(taskId);
+		const gate = manifest.pane_manifest[1];
+		const plan = manifest.review_plan;
+		assert.ok(plan);
+		const path = resultPath(sessionDir, `${gate.instance_id}.1`);
+		const deadline = Date.now() + 5000;
+		let settled;
+		while (Date.now() < deadline) {
+			if (existsSync(path)) {
+				const completion = parseCompletion(readJson(path), expectationFor(manifest, gate));
+				if (completion.delivery !== "pending") { settled = completion; break; }
+			}
+			await delay(25);
+		}
+		assert.ok(settled, "review completion did not settle");
+		assert.equal(settled.result.status, revisions ? "success" : "failure", settled.result.detail);
+		assert.equal(settled.delivery, revisions ? "sent" : "not_required");
+		assert.equal(settled.delegate_evidence?.error_class, expectedClass);
+		if (!revisions) assert.equal(settled.result.outputs, undefined);
+		assert.equal(reviewVerdict(plan.loops[0], settled.result), revisions ? "reject" : undefined);
+		assert.equal(reviewBudgetSummary(sessionDir, taskId, plan).reserved_attempts, plan.node_count + revisions * plan.loops[0].members.length);
+	});
+}
