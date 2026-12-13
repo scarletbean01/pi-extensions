@@ -119,9 +119,9 @@ test("inline personas resolve from the draft, write nothing to agents dirs, and 
 	assert.deepEqual(readdirSync(globalAgents), []);
 });
 
-test("bundled catalog lists review-droid and code-droid-fast, rejects unknown template names listing catalog, and validates review-droid through dry-run and publish", async t => {
+test("bundled catalog lists review-droid, code-droid-fast, and code-droid-verified, rejects unknown template names listing catalog, and validates review-droid through dry-run and publish", async t => {
 	const { listBundledTemplates, materializeTemplateDraft } = await import("../factory/templates.ts");
-	assert.deepEqual(listBundledTemplates(), ["review-droid", "code-droid-fast"]);
+	assert.deepEqual(listBundledTemplates(), ["review-droid", "code-droid-fast", "code-droid-verified"]);
 
 	const f = createFixture(t, {
 		modelAliases: {
@@ -386,9 +386,11 @@ test("/factory publish --template pre-fills editor, requires confirmation, handl
 	const tplCompletions = factoryCmd.getArgumentCompletions("publish --template ");
 	assert.ok(tplCompletions?.some(c => c.value === "publish --template review-droid"));
 	assert.ok(tplCompletions?.some(c => c.value === "publish --template code-droid-fast"));
+	assert.ok(tplCompletions?.some(c => c.value === "publish --template code-droid-verified"));
 	const tplEqCompletions = factoryCmd.getArgumentCompletions("publish --template=");
 	assert.ok(tplEqCompletions?.some(c => c.value === "publish --template=review-droid"));
 	assert.ok(tplEqCompletions?.some(c => c.value === "publish --template=code-droid-fast"));
+	assert.ok(tplEqCompletions?.some(c => c.value === "publish --template=code-droid-verified"));
 
 	// 7. Direct bootstrap_generate and staged/direct service paths reject inline personas (S1)
 	const generateTool = tools.get("bootstrap_generate")!;
@@ -693,6 +695,616 @@ test("code-droid-fast validates through dry-run and publish with blocking write 
 	const fastAuditor = draft.agents.find(a => a.node_id === "acceptance-auditor")!;
 	const verifiedAuditor = verifiedLikeDraft.agents.find(a => a.node_id === "acceptance-auditor")!;
 	assert.deepEqual({ ...verifiedAuditor, depends_on: undefined }, { ...fastAuditor, depends_on: undefined });
+});
+
+test("code-droid-verified validates through dry-run and publish with gated reviewer, planner contract, blocking write scope, disjoint scopes, and shared definitions", async t => {
+	const { materializeTemplateDraft } = await import("../factory/templates.ts");
+	const { evaluateWriteScopePaths } = await import("./write-scope.ts");
+	const { PROTECTED_TEST_WRITE_PATHS } = await import("../factory/protected-test-gate.ts");
+
+	const f = createFixture(t, {
+		modelAliases: {
+			fast: { model: "test-provider/fast-model", thinking: "low" },
+			build: { model: "test-provider/build-model", thinking: "medium" },
+			reason: { model: "test-provider/reason-model", thinking: "high" },
+		},
+		projectWriteScope: "warning_only",
+	});
+
+	const draft = materializeTemplateDraft("code-droid-verified", { projectCwd: f.cwd });
+	validateDraftShape(draft);
+
+	const preview = f.service.plan(draft, sessionModel);
+	assert.equal(preview.topology, "graph");
+	assert.equal(preview.write_scope_mode, "blocking");
+	assert.equal(preview.lanes, undefined, "templates must ship no Risk lane globs");
+	assert.equal(preview.warnings ?? undefined, undefined, `unexpected warnings: ${JSON.stringify(preview.warnings)}`);
+
+	const byNode = new Map(preview.agents.map(a => [a.node_id, a]));
+	assert.deepEqual([...byNode.keys()], [
+		"scout",
+		"planner",
+		"test-author",
+		"implementer",
+		"reviewer",
+		"acceptance-auditor",
+	]);
+
+	assert.equal(byNode.get("scout")?.model, "test-provider/fast-model");
+	assert.deepEqual(byNode.get("scout")?.write_paths, []);
+	assert.equal(byNode.get("planner")?.model, "test-provider/reason-model");
+	assert.deepEqual(byNode.get("planner")?.inbound_edges, ["scout"]);
+	assert.deepEqual(byNode.get("planner")?.write_paths, []);
+	assert.deepEqual(byNode.get("planner")?.output_contract?.required_fields, ["subgoals", "acceptance_map"]);
+	const rawPlanner = draft.agents.find(a => a.node_id === "planner")!;
+	assert.ok(rawPlanner.intervention?.choices.length, "planner must allow optional human Direction request");
+	assert.ok(!rawPlanner.intervention?.choices.some(c => c.route), "non-decision planner must not declare routing choices");
+
+	assert.equal(byNode.get("test-author")?.model, "test-provider/build-model");
+	assert.deepEqual(byNode.get("test-author")?.inbound_edges, ["planner"]);
+	assert.deepEqual(byNode.get("test-author")?.write_paths, [...PROTECTED_TEST_WRITE_PATHS]);
+
+	assert.equal(byNode.get("implementer")?.model, "test-provider/build-model");
+	assert.deepEqual(byNode.get("implementer")?.inbound_edges, ["test-author"]);
+	assert.deepEqual(byNode.get("implementer")?.write_paths, ["src/**"]);
+	assert.ok(byNode.get("implementer")?.required_checks?.includes("typecheck"), "implementer must declare typecheck required check");
+	assert.ok((byNode.get("implementer")?.required_checks?.length ?? 0) >= 2, "implementer must run protected test and typecheck checks");
+
+	assert.equal(byNode.get("reviewer")?.model, "test-provider/reason-model");
+	assert.deepEqual(byNode.get("reviewer")?.inbound_edges, ["implementer"]);
+	assert.deepEqual(byNode.get("reviewer")?.write_paths, []);
+	assert.equal(byNode.get("reviewer")?.decision?.on_reject, "implementer");
+	assert.deepEqual(byNode.get("reviewer")?.decision?.loop_body, ["implementer", "reviewer"]);
+	const rawReviewer = draft.agents.find(a => a.node_id === "reviewer")!;
+	assert.ok(rawReviewer.intervention?.choices.some(c => c.route === "approve"), "reviewer must carry route: approve intervention for closed risk lanes");
+	assert.equal(rawReviewer.intervention?.require_route, undefined, "reviewer must not require human routing outside closed lanes");
+
+	assert.equal(byNode.get("acceptance-auditor")?.model, "test-provider/reason-model");
+	assert.deepEqual(byNode.get("acceptance-auditor")?.inbound_edges, ["reviewer"]);
+	assert.deepEqual(byNode.get("acceptance-auditor")?.write_paths, []);
+	assert.equal(byNode.get("acceptance-auditor")?.decision, undefined);
+	assert.deepEqual(byNode.get("acceptance-auditor")?.outbound_edges, []);
+
+	for (const node of preview.agents) {
+		assert.deepEqual(node.allowed_skills, [], `${node.node_id} must have no ambient skills`);
+	}
+
+	// Disjoint write scopes exactly as pinned in ticket 02
+	const testAuthorPaths = draft.agents.find(a => a.node_id === "test-author")?.write_paths ?? [];
+	const implementerPaths = draft.agents.find(a => a.node_id === "implementer")?.write_paths ?? [];
+	for (const candidate of ["src/app.ts", "src/foo.test.ts", "test/foo.test.ts", "test/helpers/mock.ts", "README.md"]) {
+		const authorAllowed = evaluateWriteScopePaths([candidate], testAuthorPaths).length === 0;
+		const implAllowed = evaluateWriteScopePaths([candidate], implementerPaths).length === 0;
+		assert.equal(authorAllowed && implAllowed, false, `write scopes overlap on ${candidate}`);
+	}
+
+	// Publish freezes blocking Write scope and fails naming any missing alias (fast, build, reason)
+	const published = f.ops()({ action: "publish", name: "code-droid-verified", draft, sessionModel });
+	const inspected = f.ops()({ action: "inspect", factory_id: published.factory_id });
+	assert.equal(inspected.definition.write_scope_mode, "blocking");
+	assert.equal(f.service.prepareFromDefinition(inspected.definition, { checkHerdrEnv: false }).writeScope.mode, "blocking");
+
+	for (const missingAlias of ["fast", "build", "reason"] as const) {
+		const partialAliases: Record<string, { model: string; thinking?: string }> = {
+			fast: { model: "test-provider/fast-model", thinking: "low" },
+			build: { model: "test-provider/build-model", thinking: "medium" },
+			reason: { model: "test-provider/reason-model", thinking: "high" },
+		};
+		delete partialAliases[missingAlias];
+		const fMissing = createFixture(t, { modelAliases: partialAliases });
+		assert.throws(
+			() => fMissing.ops()({
+				action: "publish",
+				name: `verified-missing-${missingAlias}`,
+				draft: materializeTemplateDraft("code-droid-verified", { projectCwd: fMissing.cwd }),
+				sessionModel,
+			}),
+			new RegExp(missingAlias),
+		);
+	}
+
+	// Shared fragment invariant: code-droid-verified.json references $shared rather than copying test-author / acceptance-auditor
+	const rawVerified = JSON.parse(
+		(await import("node:fs")).readFileSync(new URL("../factory/templates/code-droid-verified.json", import.meta.url), "utf8"),
+	) as { personas?: Record<string, unknown>; agents: Array<{ $shared?: string; node_id?: string }> };
+	assert.equal(rawVerified.personas?.["test-author"], undefined, "code-droid-verified.json must not copy test-author persona");
+	assert.equal(rawVerified.personas?.["acceptance-auditor"], undefined, "code-droid-verified.json must not copy acceptance-auditor persona");
+	assert.ok(rawVerified.agents.some(a => a.$shared === "test-author"));
+	assert.ok(rawVerified.agents.some(a => a.$shared === "acceptance-auditor"));
+
+	const fastDraft = materializeTemplateDraft("code-droid-fast", { projectCwd: f.cwd });
+	assert.deepEqual(draft.personas?.["test-author"], fastDraft.personas?.["test-author"]);
+	assert.deepEqual(draft.personas?.["acceptance-auditor"], fastDraft.personas?.["acceptance-auditor"]);
+	assert.deepEqual(
+		{ ...draft.agents.find(a => a.node_id === "test-author")!, depends_on: undefined },
+		{ ...fastDraft.agents.find(a => a.node_id === "test-author")!, depends_on: undefined },
+	);
+	assert.deepEqual(
+		{ ...draft.agents.find(a => a.node_id === "acceptance-auditor")!, depends_on: undefined },
+		{ ...fastDraft.agents.find(a => a.node_id === "acceptance-auditor")!, depends_on: undefined },
+	);
+});
+
+test("code-droid-verified runtime: gated reviewer on required checks, revision loop, blocking write scope, defective-test exhaustion, planner direction, and closed risk-lane approval", async t => {
+	const { materializeTemplateDraft } = await import("../factory/templates.ts");
+	const { notification } = await import("./test-support/chain-fixture.ts");
+
+	const fastModel = { provider: "test-provider", id: "fast-model" };
+	const buildModel = { provider: "test-provider", id: "build-model" };
+	const reasonModel = { provider: "test-provider", id: "reason-model" };
+	const fakeRegisteredTools = ["read", "grep", "find", "ls", "edit", "write", "bash", "coms_send"];
+
+	const waitUntil = async (fn: () => boolean, label: string, timeoutMs = 4000) => {
+		const deadline = Date.now() + timeoutMs;
+		while (Date.now() < deadline) {
+			if (fn()) return;
+			await new Promise(r => setTimeout(r, 25));
+		}
+		assert.fail(`Timed out waiting for ${label}`);
+	};
+
+	const launchVerified = async (
+		name: string,
+		initialFiles: Record<string, string>,
+		options: {
+			lanes?: { contained?: string[]; closed?: string[] };
+			projectWriteScope?: "warning_only" | "blocking";
+			customizeDraft?: (draft: GenerateRequest) => void;
+		} = {},
+	) => {
+		const f = serviceFixture(t, [], { independentStateRoots: true });
+		const bootstrapCfg: Record<string, unknown> = {
+			modelAliases: {
+				fast: { model: "test-provider/fast-model", thinking: "low" },
+				build: { model: "test-provider/build-model", thinking: "medium" },
+				reason: { model: "test-provider/reason-model", thinking: "high" },
+			},
+		};
+		if (options.lanes) bootstrapCfg.lanes = options.lanes;
+		if (options.projectWriteScope) bootstrapCfg.writeScope = { mode: options.projectWriteScope };
+		writeFileSync(join(f.cwd, ".pi", "bootstrap.json"), JSON.stringify(bootstrapCfg));
+		for (const [relPath, content] of Object.entries(initialFiles)) {
+			const full = join(f.cwd, relPath);
+			mkdirSync(dirname(full), { recursive: true });
+			writeFileSync(full, content);
+		}
+		const dbPath = join(f.root, `${name}.sqlite`);
+		const ops = () => factoryOperations(dbPath, f.service);
+		const draft = materializeTemplateDraft("code-droid-verified", { projectCwd: f.cwd });
+		options.customizeDraft?.(draft);
+		const fac = ops()({ action: "publish", name, draft, sessionModel });
+		const auth = createManagerAuthority({ pi_session_id: `mgr-${name}`, pi_session_file: join(f.root, `${name}-mgr.jsonl`) });
+		ops()({ action: "resume", factory_id: fac.factory_id, authority: auth });
+		ops()({
+			action: "submit",
+			factory_id: fac.factory_id,
+			reference: `ref-${name}`,
+			brief: "Implement parseValue('') rejection and whitespace trimming.",
+			authority: auth,
+		});
+		const run = await ops()({ action: "launch", factory_id: fac.factory_id, authority: auth });
+		assert.equal(run.manifest.write_scope_mode, "blocking");
+
+		const cfg = (nodeId: string) => {
+			const entry = run.manifest.pane_manifest.find(e => e.node_id === nodeId)!;
+			return join(run.manifest.session_dir, `${entry.instance_id}.config.json`);
+		};
+		const scout = await workerFromConfig(t, cfg("scout"), { model: fastModel, tools: fakeRegisteredTools });
+		const planner = await workerFromConfig(t, cfg("planner"), { model: reasonModel, tools: fakeRegisteredTools });
+		const testAuthor = await workerFromConfig(t, cfg("test-author"), { model: buildModel, tools: fakeRegisteredTools });
+		const implementer = await workerFromConfig(t, cfg("implementer"), { model: buildModel, tools: fakeRegisteredTools });
+		const reviewer = await workerFromConfig(t, cfg("reviewer"), { model: reasonModel, tools: fakeRegisteredTools });
+		const auditor = await workerFromConfig(t, cfg("acceptance-auditor"), { model: reasonModel, tools: fakeRegisteredTools });
+		await Promise.all([scout.start(), planner.start(), testAuthor.start(), implementer.start(), reviewer.start(), auditor.start()]);
+		return { f, ops, fac, auth, run, scout, planner, testAuthor, implementer, reviewer, auditor };
+	};
+
+	const completeScoutAndPlanner = async (
+		s: Awaited<ReturnType<typeof launchVerified>>,
+		options: { withDirection?: boolean } = {},
+	) => {
+		await s.scout.beforeStart();
+		await s.scout.complete({ status: "success", summary: "Mapped src/parser.ts", detail: "Scout complete" });
+
+		await s.planner.beforeStart(notification(s.scout, s.planner));
+		assert.ok(s.planner.active.includes("bootstrap_request_direction"), "planner must expose optional bootstrap_request_direction");
+		if (options.withDirection) {
+			const waitDir = s.planner.requestDirection({
+				question: "Should whitespace-only inputs be rejected too?",
+				reason: "Brief leaves whitespace-only handling implicit",
+				choices: ["proceed", "revise_plan"],
+			});
+			let req: { request_id: string; state: string } | undefined;
+			for (let i = 0; i < 50; i++) {
+				req = s.ops()({ action: "requests", factory_id: s.fac.factory_id }).find(r => r.state === "pending");
+				if (req) break;
+				await new Promise(r => setTimeout(r, 20));
+			}
+			assert.ok(req, "expected pending planner direction request");
+			s.ops()({
+				action: "respond_request",
+				factory_id: s.fac.factory_id,
+				request_id: req.request_id,
+				response: { kind: "choice", choice_id: "revise_plan", guidance: "Reject whitespace-only inputs as empty." },
+				authority: s.auth,
+			});
+			const dirRes = await waitDir;
+			assert.equal(dirRes.isError, undefined, JSON.stringify(dirRes));
+			assert.match(dirRes.content?.[0]?.text ?? "", /Reject whitespace-only inputs as empty/);
+		}
+		const badPlan = await s.planner.complete({ status: "success", summary: "Missing outputs", detail: "" });
+		assert.equal(badPlan.isError, true, "planner contract must require subgoals and acceptance_map");
+		const goodPlan = await s.planner.complete({
+			status: "success",
+			summary: "Planned subgoals and acceptance map",
+			detail: "Ready for test-author",
+			outputs: {
+				subgoals: ["Reject empty input in src/parser.ts", "Trim surrounding whitespace"],
+				acceptance_map: [{ criterion: "C1: empty input throws", subgoal: "SG1" }],
+			},
+		});
+		assert.equal(goodPlan.isError, undefined, JSON.stringify(goodPlan));
+	};
+
+	const passChecks = async (implementer: Awaited<ReturnType<typeof workerFromConfig>>, testFile = "test/parser.test.ts") => {
+		const testRes = await implementer.verify({
+			action: "run",
+			check_id: "tests",
+			command: `env -u NODE_TEST_CONTEXT ${JSON.stringify(process.execPath)} --test ${JSON.stringify(testFile)}`,
+		});
+		assert.equal(testRes.isError, undefined, JSON.stringify(testRes));
+		assert.equal(testRes.details.record.result, "pass");
+		const typeRes = await implementer.verify({
+			action: "run",
+			check_id: "typecheck",
+			command: `${JSON.stringify(process.execPath)} -e "process.exit(0)"`,
+		});
+		assert.equal(typeRes.isError, undefined, JSON.stringify(typeRes));
+		assert.equal(typeRes.details.record.result, "pass");
+	};
+
+	// 1. Happy path + planner optional direction skipped/used + passing checks admit reviewer + rejection loop routes under budget + auditor
+	{
+		const s = await launchVerified("cdv-happy", {
+			"src/parser.ts": "export function parseValue(input: string): string { return input; }\n",
+		});
+		await completeScoutAndPlanner(s, { withDirection: true });
+
+		await s.testAuthor.beforeStart(notification(s.planner, s.testAuthor));
+		mkdirSync(join(s.f.cwd, "test"), { recursive: true });
+		writeFileSync(
+			join(s.f.cwd, "test", "parser.test.ts"),
+			[
+				'import test from "node:test";',
+				'import assert from "node:assert/strict";',
+				'import { parseValue } from "../src/parser.ts";',
+				'test("rejects empty and trims", () => {',
+				'  assert.throws(() => parseValue(""), /empty/);',
+				'  assert.equal(parseValue("  ok  "), "ok");',
+				'});',
+				"",
+			].join("\n"),
+		);
+		await s.testAuthor.complete({
+			status: "success",
+			summary: "Wrote specification test",
+			detail: "",
+			outputs: { test_files: ["test/parser.test.ts"], regression_tests: [{ file: "test/parser.test.ts", test_name: "rejects empty and trims" }] },
+		});
+
+		// Implementer attempt 1 passes checks -> reviewer is admitted and rejects with changes_requested -> routes back to implementer
+		await s.implementer.beforeStart(notification(s.testAuthor, s.implementer));
+		assert.ok(s.implementer.active.includes("bootstrap_verify"), "implementer must have bootstrap_verify active");
+		writeFileSync(
+			join(s.f.cwd, "src", "parser.ts"),
+			'export function parseValue(input: string): string { if (!input) throw new Error("empty"); return input.trim(); }\n',
+		);
+		await passChecks(s.implementer);
+		const impl1 = await s.implementer.complete({ status: "success", summary: "Attempt 1", detail: "Implemented basic empty check" });
+		assert.equal(impl1.isError, undefined, JSON.stringify(impl1));
+
+		await s.reviewer.beforeStart(notification(s.implementer, s.reviewer));
+		assert.equal(s.f.service.status(s.run.task_id, s.f.cwd).agents.find(a => a.node_id === "reviewer")?.execution, "running");
+		const rev1 = await s.reviewer.complete({
+			status: "success",
+			summary: "Needs whitespace-only check",
+			detail: "Handle whitespace-only input per planner guidance",
+			outputs: { verdict: "changes_requested" },
+		});
+		assert.equal(rev1.isError, undefined, JSON.stringify(rev1));
+
+		// Implementer attempt 2 revises src/** and re-passes checks -> reviewer approves -> acceptance-auditor succeeds
+		await s.implementer.beforeStart(notification(s.reviewer, s.implementer));
+		writeFileSync(
+			join(s.f.cwd, "src", "parser.ts"),
+			'export function parseValue(input: string): string { const t = input.trim(); if (!t) throw new Error("empty"); return t; }\n',
+		);
+		await passChecks(s.implementer);
+		await s.implementer.complete({ status: "success", summary: "Attempt 2", detail: "Rejects whitespace-only too" });
+
+		await s.reviewer.beforeStart(notification(s.implementer, s.reviewer));
+		await s.reviewer.complete({
+			status: "success",
+			summary: "Approved verified change",
+			detail: "Checks passed and criteria met",
+			outputs: { verdict: "approve" },
+		});
+
+		await s.auditor.beforeStart(notification(s.reviewer, s.auditor));
+		await s.auditor.complete({
+			status: "success",
+			summary: "Audit complete",
+			detail: "",
+			outputs: { covered_criteria: ["C1"], uncovered_criteria: [], tautological_or_weak_tests: [] },
+		});
+		assert.equal(s.f.service.status(s.run.task_id, s.f.cwd).outcome.state, "succeeded");
+	}
+
+	// 2a. Failing required check on implementer cannot complete success and failure never wakes reviewer
+	{
+		const s = await launchVerified("cdv-fail-check", {
+			"src/parser.ts": "export function parseValue(input: string): string { return input; }\n",
+		});
+		await completeScoutAndPlanner(s);
+		await s.testAuthor.beforeStart(notification(s.planner, s.testAuthor));
+		mkdirSync(join(s.f.cwd, "test"), { recursive: true });
+		writeFileSync(
+			join(s.f.cwd, "test", "parser.test.ts"),
+			'import test from "node:test";\nimport assert from "node:assert/strict";\nimport { parseValue } from "../src/parser.ts";\ntest("throws", () => { assert.throws(() => parseValue(""), /empty/); });\n',
+		);
+		await s.testAuthor.complete({
+			status: "success",
+			summary: "Wrote test",
+			detail: "",
+			outputs: { test_files: ["test/parser.test.ts"], regression_tests: [] },
+		});
+
+		await s.implementer.beforeStart(notification(s.testAuthor, s.implementer));
+		const failTests = await s.implementer.verify({
+			action: "run",
+			check_id: "tests",
+			command: `env -u NODE_TEST_CONTEXT ${JSON.stringify(process.execPath)} --test "test/parser.test.ts"`,
+		});
+		assert.equal(failTests.details.record.result, "fail");
+		const passType = await s.implementer.verify({
+			action: "run",
+			check_id: "typecheck",
+			command: `${JSON.stringify(process.execPath)} -e "process.exit(0)"`,
+		});
+		assert.equal(passType.details.record.result, "pass");
+		const blockedComplete = await s.implementer.complete({ status: "success", summary: "Try bypass", detail: "" });
+		assert.equal(blockedComplete.isError, true, "implementer cannot succeed with failing tests check");
+		await s.implementer.complete({ status: "failure", summary: "Required check tests failed", detail: "" });
+
+		await waitUntil(
+			() => s.f.service.status(s.run.task_id, s.f.cwd).agents.find(a => a.node_id === "reviewer")?.execution === "blocked",
+			"reviewer blocked when implementer failed check",
+		);
+		const revState = s.f.service.status(s.run.task_id, s.f.cwd).agents.find(a => a.node_id === "reviewer")!;
+		assert.equal(revState.execution, "blocked");
+		assert.equal(revState.result_status, undefined, "reviewer must never wake on failed check");
+	}
+
+	// 2b. Stale required check (source modified after checks passed) blocks reviewer admission without waking reviewer
+	{
+		const s = await launchVerified("cdv-stale-check", {
+			"src/parser.ts": "export function parseValue(input: string): string { return input; }\n",
+		});
+		await completeScoutAndPlanner(s);
+		await s.testAuthor.beforeStart(notification(s.planner, s.testAuthor));
+		mkdirSync(join(s.f.cwd, "test"), { recursive: true });
+		writeFileSync(
+			join(s.f.cwd, "test", "parser.test.ts"),
+			'import test from "node:test";\nimport assert from "node:assert/strict";\nimport { parseValue } from "../src/parser.ts";\ntest("throws", () => { assert.throws(() => parseValue(""), /empty/); });\n',
+		);
+		await s.testAuthor.complete({
+			status: "success",
+			summary: "Wrote test",
+			detail: "",
+			outputs: { test_files: ["test/parser.test.ts"], regression_tests: [] },
+		});
+
+		await s.implementer.beforeStart(notification(s.testAuthor, s.implementer));
+		writeFileSync(
+			join(s.f.cwd, "src", "parser.ts"),
+			'export function parseValue(input: string): string { if (!input) throw new Error("empty"); return input; }\n',
+		);
+		await passChecks(s.implementer);
+		await s.implementer.complete({ status: "success", summary: "Passed checks", detail: "" });
+		// Mutate source after implementer verified -> checks are now stale at reviewer admission
+		writeFileSync(join(s.f.cwd, "src", "parser.ts"), "export function parseValue(input: string): string { return input; }\n");
+
+		await s.reviewer.beforeStart(notification(s.implementer, s.reviewer));
+		const revState = s.f.service.status(s.run.task_id, s.f.cwd).agents.find(a => a.node_id === "reviewer")!;
+		assert.equal(revState.execution, "blocked", "stale check must block reviewer admission");
+		assert.equal(revState.result_status, undefined, "reviewer must never run when check evidence is stale");
+		assert.ok(revState.execution_causes.some(c => c.check?.evidence === "stale"), `expected stale check cause, got ${JSON.stringify(revState.execution_causes)}`);
+	}
+
+	// 3. Blocking Write scope rejects implementer edits under test/** even when live project policy is warning_only
+	{
+		const s = await launchVerified(
+			"cdv-write-scope",
+			{ "src/parser.ts": "export function parseValue(input: string): string { return input; }\n" },
+			{ projectWriteScope: "warning_only" },
+		);
+		await completeScoutAndPlanner(s);
+		await s.testAuthor.beforeStart(notification(s.planner, s.testAuthor));
+		mkdirSync(join(s.f.cwd, "test"), { recursive: true });
+		writeFileSync(
+			join(s.f.cwd, "test", "parser.test.ts"),
+			'import test from "node:test";\nimport assert from "node:assert/strict";\ntest("ok", () => { assert.ok(true); });\n',
+		);
+		await s.testAuthor.complete({
+			status: "success",
+			summary: "Wrote test",
+			detail: "",
+			outputs: { test_files: ["test/parser.test.ts"], regression_tests: [] },
+		});
+
+		await s.implementer.beforeStart(notification(s.testAuthor, s.implementer));
+		writeFileSync(
+			join(s.f.cwd, "test", "parser.test.ts"),
+			'import test from "node:test";\nimport assert from "node:assert/strict";\ntest("weakened", () => { assert.ok(true); });\n',
+		);
+		await passChecks(s.implementer);
+		await s.implementer.complete({ status: "success", summary: "Touched test file", detail: "" });
+		await waitUntil(
+			() => s.f.service.status(s.run.task_id, s.f.cwd).agents.find(a => a.node_id === "reviewer")?.execution === "blocked",
+			"reviewer blocked on implementer write-scope violation",
+		);
+		const st = s.f.service.status(s.run.task_id, s.f.cwd);
+		const impl = st.agents.find(a => a.node_id === "implementer")!;
+		assert.equal(impl.execution, "failed");
+		assert.equal(impl.write_scope?.status, "violation");
+		assert.deepEqual(impl.write_scope?.violations, ["test/parser.test.ts"]);
+		assert.equal(st.agents.find(a => a.node_id === "reviewer")?.execution, "blocked");
+	}
+
+	// 4. Defective test exhausts loop to needs_attention without rewriting test/**
+	{
+		const defectiveTestSource = [
+			'import test from "node:test";',
+			'import assert from "node:assert/strict";',
+			'import { parseValue } from "../src/parser.ts";',
+			'test("defective spec test", () => {',
+			'  assert.equal(typeof parseValue("ok"), "string");',
+			'});',
+			"",
+		].join("\n");
+		const s = await launchVerified(
+			"cdv-defective-exhaust",
+			{ "src/parser.ts": "export function parseValue(input: string): string { return input; }\n" },
+			{
+				customizeDraft: draft => {
+					const rev = draft.agents.find(a => a.node_id === "reviewer");
+					if (rev?.decision) rev.decision.max_revisions = 1;
+				},
+			},
+		);
+		await completeScoutAndPlanner(s);
+		await s.testAuthor.beforeStart(notification(s.planner, s.testAuthor));
+		mkdirSync(join(s.f.cwd, "test"), { recursive: true });
+		writeFileSync(join(s.f.cwd, "test", "parser.test.ts"), defectiveTestSource);
+		await s.testAuthor.complete({
+			status: "success",
+			summary: "Wrote defective spec test",
+			detail: "",
+			outputs: { test_files: ["test/parser.test.ts"], regression_tests: [] },
+		});
+
+		await s.implementer.beforeStart(notification(s.testAuthor, s.implementer));
+		writeFileSync(join(s.f.cwd, "src", "parser.ts"), 'export function parseValue(input: string): string { return input.trim(); }\n');
+		await passChecks(s.implementer);
+		await s.implementer.complete({ status: "success", summary: "Attempt 1", detail: "" });
+		await s.reviewer.beforeStart(notification(s.implementer, s.reviewer));
+		await s.reviewer.complete({ status: "success", summary: "Defective test mismatch", detail: "Tests do not cover spec", outputs: { verdict: "changes_requested" } });
+
+		await s.implementer.beforeStart(notification(s.reviewer, s.implementer));
+		writeFileSync(join(s.f.cwd, "src", "parser.ts"), 'export function parseValue(input: string): string { if (!input) throw new Error("empty"); return input.trim(); }\n');
+		await passChecks(s.implementer);
+		await s.implementer.complete({ status: "success", summary: "Attempt 2", detail: "" });
+		await s.reviewer.beforeStart(notification(s.implementer, s.reviewer));
+		await s.reviewer.complete({ status: "success", summary: "Still defective test", detail: "Loop cannot repair test/**", outputs: { verdict: "changes_requested" } });
+
+		await waitUntil(
+			() => s.f.service.status(s.run.task_id, s.f.cwd).agents.find(a => a.node_id === "acceptance-auditor")?.execution === "blocked",
+			"acceptance-auditor blocked on reviewer exhaustion",
+		);
+		const st = s.f.service.status(s.run.task_id, s.f.cwd);
+		assert.equal(st.outcome.state, "needs_attention");
+		assert.equal(st.agents.find(a => a.node_id === "reviewer")?.execution, "needs_attention");
+		assert.equal(
+			(await import("node:fs")).readFileSync(join(s.f.cwd, "test", "parser.test.ts"), "utf8"),
+			defectiveTestSource,
+			"defective test must remain unmodified",
+		);
+	}
+
+	// 5. Risk lane approval depth applies at reviewer: closed lane requires recorded human approval at reviewer
+	{
+		const s = await launchVerified(
+			"cdv-closed-lane",
+			{
+				"src/auth/guard.ts": "export function allow(): boolean { return false; }\n",
+			},
+			{
+				lanes: { contained: ["docs/**"], closed: ["src/auth/**"] },
+			},
+		);
+		const inspected = s.ops()({ action: "inspect", factory_id: s.fac.factory_id });
+		assert.equal(inspected.definition.warnings, undefined, "reviewer intervention with route: approve must produce zero closed-lane warnings");
+
+		await completeScoutAndPlanner(s);
+		await s.testAuthor.beforeStart(notification(s.planner, s.testAuthor));
+		mkdirSync(join(s.f.cwd, "test"), { recursive: true });
+		writeFileSync(
+			join(s.f.cwd, "test", "guard.test.ts"),
+			'import test from "node:test";\nimport assert from "node:assert/strict";\nimport { allow } from "../src/auth/guard.ts";\ntest("allows", () => { assert.equal(allow(), true); });\n',
+		);
+		await s.testAuthor.complete({
+			status: "success",
+			summary: "Wrote auth test",
+			detail: "",
+			outputs: { test_files: ["test/guard.test.ts"], regression_tests: [] },
+		});
+
+		await s.implementer.beforeStart(notification(s.testAuthor, s.implementer));
+		writeFileSync(join(s.f.cwd, "src", "auth", "guard.ts"), "export function allow(): boolean { return true; }\n");
+		await passChecks(s.implementer, "test/guard.test.ts");
+		await s.implementer.complete({ status: "success", summary: "Updated auth guard", detail: "" });
+
+		await s.reviewer.beforeStart(notification(s.implementer, s.reviewer));
+		const noHumanApprove = await s.reviewer.complete({
+			status: "success",
+			summary: "Approve",
+			detail: "",
+			outputs: { verdict: "approve" },
+		});
+		assert.equal(noHumanApprove.isError, true, "closed risk lane must require recorded human approval at reviewer");
+		assert.match(noHumanApprove.content?.[0]?.text ?? "", /closed risk lane/i);
+
+		const waitHuman = s.reviewer.requestDirection({
+			question: "Approve closed auth lane change?",
+			reason: "Implementer modified src/auth/guard.ts in closed risk lane",
+			choices: ["approve_changes", "request_revisions"],
+		});
+		let revReq: { request_id: string; state: string; risk_lane?: { lane: string; deciding_paths: string[] } } | undefined;
+		for (let i = 0; i < 50; i++) {
+			revReq = s.ops()({ action: "requests", factory_id: s.fac.factory_id }).find(r => r.state === "pending");
+			if (revReq) break;
+			await new Promise(r => setTimeout(r, 20));
+		}
+		assert.ok(revReq, "expected pending closed-lane direction request at reviewer");
+		assert.equal(revReq.risk_lane?.lane, "closed");
+		assert.deepEqual(revReq.risk_lane?.deciding_paths, ["src/auth/guard.ts"]);
+
+		s.ops()({
+			action: "respond_request",
+			factory_id: s.fac.factory_id,
+			request_id: revReq.request_id,
+			response: { kind: "choice", choice_id: "approve_changes" },
+			authority: s.auth,
+		});
+		const dirDone = await waitHuman;
+		assert.equal(dirDone.isError, undefined, JSON.stringify(dirDone));
+
+		const approved = await s.reviewer.complete({
+			status: "success",
+			summary: "Approved with human closed-lane sign-off",
+			detail: "",
+		});
+		assert.equal(approved.isError, undefined, JSON.stringify(approved));
+
+		await s.auditor.beforeStart(notification(s.reviewer, s.auditor));
+		await s.auditor.complete({
+			status: "success",
+			summary: "Audit complete",
+			detail: "",
+			outputs: { covered_criteria: ["auth guard"], uncovered_criteria: [], tautological_or_weak_tests: [] },
+		});
+		assert.equal(s.f.service.status(s.run.task_id, s.f.cwd).outcome.state, "succeeded");
+	}
 });
 
 test("protected-test gate classifies node:test assertion failure vs already-passing, setup error, missing test, and non-assertion error", async t => {

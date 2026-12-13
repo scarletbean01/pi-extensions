@@ -1,0 +1,132 @@
+{
+  "topology": "graph",
+  "task": "Scout the codebase, plan structured subgoals and an acceptance map (with optional human direction before edits), author protected tests, implement changes in source paths behind required checks (including typecheck), gate an LLM reviewer loop on passing checks and risk-lane approval depth, and audit acceptance coverage.",
+  "write_scope_mode": "blocking",
+  "personas": {
+    "scout": {
+      "description": "Read-only scout that maps relevant source files, test layout, typecheck wiring, and acceptance surfaces.",
+      "tools": ["read", "grep", "find", "ls"],
+      "model": "fast",
+      "thinking": "low",
+      "system_prompt": "You are scout, a read-only code scout. Map the relevant source files, test files, test runner and typecheck setup, invariants, and acceptance criteria surface for the task. Never modify any file in the checkout. Report concise, verifiable file paths and line ranges."
+    },
+    "planner": {
+      "description": "Read-only planner that emits structured subgoals and an acceptance map before tests or code edits begin, with optional human direction.",
+      "tools": ["read", "grep", "find", "ls"],
+      "model": "reason",
+      "thinking": "high",
+      "system_prompt": "You are planner, a read-only planner. Read the authoritative task input (via bootstrap_read_input({ kind: \"task_input\" })) and scout's map. Never modify any file in the checkout. Before any tests or code edits begin, produce structured outputs: subgoals (ordered implementation steps) and acceptance_map (mapping each acceptance criterion to target subgoals, verification approach, and edge cases). If the brief has material ambiguity, conflicting requirements, or high-risk design choices that a human should decide before implementation, use bootstrap_request_direction (when enabled) to ask before completing."
+    },
+    "implementer": {
+      "description": "Source-only implementer scoped to src/** running with required verification checks (including typecheck) ahead of reviewer admission.",
+      "tools": ["read", "grep", "find", "ls", "edit", "write", "bash"],
+      "model": "build",
+      "thinking": "medium",
+      "system_prompt": "You are implementer. Read planner's subgoals and acceptance_map, test-author's declared test_files and regression_tests, and any reviewer rejection feedback on revisions via bootstrap_read_input. Implement changes strictly within your declared source write_paths (src/**). NEVER create, edit, weaken, or delete protected test files under test/** (or any test file outside src/**); under blocking Write scope any net edit outside src/** fails the attempt mechanically. Before completing, run and pass both required checks using bootstrap_verify (action=\"run\"): check_id=\"tests\" (running the node:test suite over test-author's declared test_files) and check_id=\"typecheck\" (running the project typecheck / node bootstrap/run-tests.ts typecheck when applicable). Failing, missing, or stale required checks prevent reviewer admission."
+    },
+    "reviewer": {
+      "description": "Read-only gated LLM reviewer that only evaluates code whose required checks passed, and serves as the risk-lane approval gate.",
+      "tools": ["read", "grep", "find", "ls"],
+      "model": "reason",
+      "thinking": "high",
+      "system_prompt": "You are reviewer, a read-only decision reviewer admitted only after implementer's required checks (tests and typecheck) pass. Never modify any file in the checkout. Inspect the task input, planner's subgoals and acceptance_map, test-author's protected tests, and implementer's diff via read/grep and bootstrap_read_input. Verify correctness, edge cases, adherence to acceptance criteria, and that tests are genuinely satisfied without loopholes. Populate outputs.verdict with \"approve\" only when the change is complete and sound, or \"changes_requested\" with concrete actionable findings when revisions in src/** are needed. When project Risk lanes classify the change into a closed lane, obtain a recorded human approval choice via bootstrap_request_direction before approving."
+    }
+  },
+  "agents": [
+    {
+      "node_id": "scout",
+      "persona": "scout",
+      "read_paths": ["."],
+      "write_paths": [],
+      "sub_task": "Map the relevant source modules, existing tests, typecheck configuration, and acceptance surface for the task."
+    },
+    {
+      "node_id": "planner",
+      "persona": "planner",
+      "depends_on": ["scout"],
+      "read_paths": ["."],
+      "write_paths": [],
+      "sub_task": "Produce structured subgoals and an acceptance_map before test authoring and code edits begin, optionally requesting human direction if ambiguities need resolution.",
+      "output_contract": {
+        "required_fields": ["subgoals", "acceptance_map"],
+        "properties": {
+          "subgoals": {
+            "type": "array",
+            "required": true,
+            "min_length": 1,
+            "description": "Ordered implementation subgoals derived from the task input and scout context."
+          },
+          "acceptance_map": {
+            "type": "array",
+            "required": true,
+            "min_length": 1,
+            "description": "Structured mapping from each acceptance criterion to target subgoals, test expectations, and edge cases."
+          }
+        }
+      },
+      "intervention": {
+        "choices": [
+          {
+            "choice_id": "proceed",
+            "label": "Proceed with the proposed subgoals and acceptance map"
+          },
+          {
+            "choice_id": "revise_plan",
+            "label": "Revise subgoals and acceptance map with human guidance before authoring tests"
+          },
+          {
+            "choice_id": "stop",
+            "label": "Stop run for manual planning"
+          }
+        ]
+      }
+    },
+    {
+      "$shared": "test-author",
+      "depends_on": ["planner"]
+    },
+    {
+      "node_id": "implementer",
+      "persona": "implementer",
+      "depends_on": ["test-author"],
+      "read_paths": ["."],
+      "write_paths": ["src/**"],
+      "required_checks": ["tests", "typecheck"],
+      "sub_task": "Implement the planned subgoals strictly within src/** without modifying protected tests, and pass required checks (tests and typecheck) via bootstrap_verify."
+    },
+    {
+      "node_id": "reviewer",
+      "persona": "reviewer",
+      "depends_on": ["implementer"],
+      "read_paths": ["."],
+      "write_paths": [],
+      "sub_task": "Review verified source changes against the task input, planner subgoals, acceptance map, and protected tests; route revisions back to implementer or approve to acceptance-auditor (carrying risk-lane approval depth).",
+      "decision": {
+        "field": "verdict",
+        "approve": "approve",
+        "reject": "changes_requested",
+        "on_reject": "implementer",
+        "max_revisions": 3,
+        "on_exhausted": "needs_attention"
+      },
+      "intervention": {
+        "choices": [
+          {
+            "choice_id": "approve_changes",
+            "label": "Approve verified changes",
+            "route": "approve"
+          },
+          {
+            "choice_id": "request_revisions",
+            "label": "Request revisions from implementer",
+            "route": "reject"
+          }
+        ]
+      }
+    },
+    {
+      "$shared": "acceptance-auditor",
+      "depends_on": ["reviewer"]
+    }
+  ]
+}

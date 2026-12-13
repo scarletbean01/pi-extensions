@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import type { GenerateRequest, InlinePersona, RequestedAgent } from "../bootstrap/planning.ts";
 
-export const BUNDLED_TEMPLATE_NAMES = ["review-droid", "code-droid-fast"] as const;
+export const BUNDLED_TEMPLATE_NAMES = ["review-droid", "code-droid-fast", "code-droid-verified"] as const;
 export type BundledTemplateName = (typeof BUNDLED_TEMPLATE_NAMES)[number];
 
 const BUNDLED_TEMPLATE_SET: ReadonlySet<string> = new Set(BUNDLED_TEMPLATE_NAMES);
