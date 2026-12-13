@@ -1385,7 +1385,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 			if (originalTools) { try { pi.setActiveTools(originalTools); } catch { /* best effort */ } }
 			config = undefined; staticTopology = undefined; ownComsIdentity = undefined; authoritativeBrief = undefined; originalTools = undefined; allowedSkillNames = undefined; activityAt = undefined; startedAt = undefined; cancelAborted = false;
 			waitingForHumanSince = undefined; directionReady = undefined; pendingDirectionId = undefined; directionResult = undefined; inBeforeAgentStart = false;
-			released = initialized = completing = completionRequested = completed = holdForAttention = delivered = started = admitted = ownershipAdmitted = startupSeen = failureRecorded = preReleaseAbortInFlight = false;
+			released = initialized = completing = completionRequested = completed = holdForAttention = delivered = started = admitted = ownershipAdmitted = startupSeen = failureRecorded = preReleaseAbortInFlight = checkoutAdmitted = false;
 			return;
 		}
 		try {
@@ -2369,6 +2369,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 		}
 		admitted = true;
 		started = true;
+		checkoutAdmitted = false;
 		startedAt ??= Date.now();
 		activityAt = Date.now();
 		if (config.lanes && (loop?.target === config.instance_id || isFallbackInstance(loop, config.instance_id))) {

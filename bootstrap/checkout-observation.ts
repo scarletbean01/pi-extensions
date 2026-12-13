@@ -26,7 +26,7 @@ export interface CheckoutObservationRequest {
 	ready?: () => boolean;
 	/** Reports a live registry conflict for progress/diagnostics; undefined clears the wait marker. */
 	onWait?: (diagnostic: string | undefined) => void;
-	/** Called synchronously when the checkout observation lease is acquired and committed. */
+	/** Called synchronously when the checkout observation lease is acquired and committed; replaces the final onWait(undefined) call, so callers must clear their own wait marker. */
 	onAdmitted?: () => void;
 	/** Optional bounded-wait override; omitted in production so admission waits indefinitely until released or cancelled. */
 	waitMs?: number;
@@ -271,8 +271,13 @@ export async function acquireCheckoutObservation(request: CheckoutObservationReq
 			return true;
 		});
 		if (admitted) {
-			if (request.onAdmitted) request.onAdmitted();
-			else request.onWait?.(undefined);
+			try {
+				if (request.onAdmitted) request.onAdmitted();
+				else request.onWait?.(undefined);
+			} catch (error) {
+				withSyncRunLock(key, () => persist(path, readLeases(path).filter(lease => lease.id !== candidate.id)));
+				throw error;
+			}
 			break;
 		}
 		request.onWait?.(waitingHolders.length ? waitError("Waiting for checkout observation", waitingHolders).message : undefined);

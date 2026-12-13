@@ -1481,6 +1481,8 @@ test("command-node loop target captures before-snapshot and gates closed-lane ap
 	await review.start();
 	await buildCmd.start();
 	await buildCmd.beforeStart();
+	const parked = readJson<{ state: string }>(join(run.session_dir, `${buildEntry.instance_id}.progress.json`));
+	assert.equal(parked.state, "completed", `parked risk-lane Command loop target must not report working: ${JSON.stringify(parked)}`);
 	await review.beforeStart(notification(buildCmd, review));
 	await review.deliverFollowUps();
 	const res = await review.complete({ ...SUCCESS, outputs: { verdict: "approve" } });

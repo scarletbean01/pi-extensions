@@ -1044,6 +1044,7 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 		const startedIso = new Date().toISOString();
 		const startMs = Date.now();
 		started = true;
+		checkoutAdmitted = false;
 		handoffRetryAttempts = 0;
 		transientWaitSince = undefined;
 		startedAt = startMs;

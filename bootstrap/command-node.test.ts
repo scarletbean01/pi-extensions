@@ -7278,6 +7278,10 @@ test("Ticket 03 Part 1 (P1-1): command-runner waiting watcher parity (loop failu
 				onBeforeRead() {
 					if (polledDuringCapture) return;
 					polledDuringCapture = true;
+					const rootProgress = readJson<Record<string, unknown>>(join(run.session_dir, `${rootEntry.instance_id}.progress.json`));
+					assert.equal(rootProgress.state, "working", `expected root progress to report working at admission: ${JSON.stringify(rootProgress)}`);
+					assert.equal(rootProgress.checkout_wait_since, undefined, `expected checkout_wait_since cleared at admission: ${JSON.stringify(rootProgress)}`);
+					assert.equal(rootProgress.activity_at, Date.now(), `expected fresh activity_at at admission: ${JSON.stringify(rootProgress)}`);
 					childPredecessorPoll?.();
 				},
 			},
