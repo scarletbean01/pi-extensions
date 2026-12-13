@@ -255,6 +255,177 @@ test("single input settling with nothing queued reports blocked_head_time as evi
 	assert.deepEqual(projection.metrics.blocked_head_time.by_kind, {});
 });
 
+test("overlapping waiters merge against one hold (kills B2d) and discarded waiters do not block (kills B2f)", () => {
+	// E1: hold [0s, 60s], waiter w1 [10s, 70s], waiter w2 [20s, 130s] -> merged overlap is [10s, 60s] = 50s (not 50s + 40s = 90s).
+	const merged = projectFactoryMetrics(
+		{
+			factory: { factory_id: "fac_merge", name: "merge-factory" },
+			queue: [
+				{ input_id: "in_hold", accepted_at: "2026-12-13T10:00:00.000Z", disposition: "settled" },
+				{ input_id: "in_w1", accepted_at: "2026-12-13T10:00:10.000Z", disposition: "settled" },
+				{ input_id: "in_w2", accepted_at: "2026-12-13T10:00:20.000Z", disposition: "settled" },
+			],
+			attempts: [
+				{
+					attempt_id: "att_hold",
+					input_id: "in_hold",
+					state: "settled",
+					release_authorized: true,
+					release_authorized_at: "2026-12-13T10:00:00.000Z",
+					created_at: "2026-12-13T10:00:00.000Z",
+					updated_at: "2026-12-13T10:01:00.000Z",
+					settlement: {
+						settled_at: "2026-12-13T10:01:00.000Z",
+						released_holds: {
+							factory_held_at: "2026-12-13T10:00:00.000Z",
+							checkout_held_at: "2026-12-13T10:00:00.000Z",
+						},
+					},
+				},
+				{
+					attempt_id: "att_w1",
+					input_id: "in_w1",
+					state: "settled",
+					release_authorized: true,
+					release_authorized_at: "2026-12-13T10:01:10.000Z",
+					created_at: "2026-12-13T10:01:05.000Z",
+					updated_at: "2026-12-13T10:01:20.000Z",
+					settlement: { settled_at: "2026-12-13T10:01:20.000Z" },
+				},
+				{
+					attempt_id: "att_w2",
+					input_id: "in_w2",
+					state: "settled",
+					release_authorized: true,
+					release_authorized_at: "2026-12-13T10:02:10.000Z",
+					created_at: "2026-12-13T10:02:05.000Z",
+					updated_at: "2026-12-13T10:02:20.000Z",
+					settlement: { settled_at: "2026-12-13T10:02:20.000Z" },
+				},
+			],
+			capacity: { queue_used: 0, queue_limit: 10, factory_slot: "free", checkout_slot: "free" },
+			head_status: { eligible: false, blocking_kind: "empty" },
+			requests: [],
+		},
+		{ now: "2026-12-13T10:05:00.000Z" },
+	);
+	assert.equal(merged.metrics.blocked_head_time.by_kind.factory_held?.value?.total_ms, 50_000);
+	assert.equal(merged.metrics.blocked_head_time.sample_size, 1);
+
+	// E3: only overlapping waiter is discarded -> no blocked-head sample.
+	const discardedOnly = projectFactoryMetrics(
+		{
+			factory: { factory_id: "fac_disc", name: "disc-factory" },
+			queue: [
+				{ input_id: "in_hold", accepted_at: "2026-12-13T10:00:00.000Z", disposition: "settled" },
+				{ input_id: "in_disc", accepted_at: "2026-12-13T10:00:10.000Z", disposition: "discarded" },
+			],
+			attempts: [
+				{
+					attempt_id: "att_hold",
+					input_id: "in_hold",
+					state: "settled",
+					release_authorized: true,
+					release_authorized_at: "2026-12-13T10:00:00.000Z",
+					created_at: "2026-12-13T10:00:00.000Z",
+					updated_at: "2026-12-13T10:01:00.000Z",
+					settlement: {
+						settled_at: "2026-12-13T10:01:00.000Z",
+						released_holds: {
+							factory_held_at: "2026-12-13T10:00:00.000Z",
+							checkout_held_at: "2026-12-13T10:00:00.000Z",
+						},
+					},
+				},
+			],
+			capacity: { queue_used: 0, queue_limit: 10, factory_slot: "free", checkout_slot: "free" },
+			head_status: { eligible: false, blocking_kind: "empty" },
+			requests: [],
+		},
+		{ now: "2026-12-13T10:05:00.000Z" },
+	);
+	assert.equal(discardedOnly.metrics.blocked_head_time.available, false);
+	assert.equal(discardedOnly.metrics.blocked_head_time.value, null);
+	assert.equal(discardedOnly.metrics.blocked_head_time.sample_size, 0);
+	assert.deepEqual(discardedOnly.metrics.blocked_head_time.by_kind, {});
+});
+
+test("contradictory own checkout hold and unparsable release timestamp degrade safely", () => {
+	// E8: own factory_id with scope: "checkout" -> uncertain, not checkout_held.
+	const contradictory = projectFactoryMetrics(
+		{
+			factory: { factory_id: "fac_self", name: "self-factory" },
+			queue: [
+				{ input_id: "in_wait", accepted_at: "2026-12-13T10:00:00.000Z", disposition: "queued" },
+			],
+			attempts: [],
+			capacity: {
+				queue_used: 1,
+				queue_limit: 10,
+				factory_slot: "free",
+				checkout_slot: "held",
+				blocking_hold: {
+					scope: "checkout",
+					factory_id: "fac_self",
+					held_at: "2026-12-13T10:00:10.000Z",
+				},
+			},
+			head_status: { eligible: false, blocking_kind: "checkout_held" },
+			requests: [],
+		},
+		{ now: "2026-12-13T10:01:00.000Z" },
+	);
+	assert.equal(contradictory.metrics.blocked_head_time.by_kind.checkout_held, undefined);
+	assert.equal(contradictory.metrics.blocked_head_time.by_kind.uncertain?.status, "evidence_unavailable");
+	assert.deepEqual(contradictory.metrics.blocked_head_time.by_kind.uncertain?.unavailable_by_reason, { uncertain: 1 });
+
+	// E9: released attempt with unparsable release_authorized_at does NOT remain waiting until now.
+	const unparsable = projectFactoryMetrics(
+		{
+			factory: { factory_id: "fac_bad_rel", name: "bad-rel-factory" },
+			queue: [
+				{ input_id: "in_bad_rel", accepted_at: "2026-12-13T10:00:00.000Z", disposition: "running" },
+				{ input_id: "in_later", accepted_at: "2026-12-13T10:10:00.000Z", disposition: "settled" },
+			],
+			attempts: [
+				{
+					attempt_id: "att_bad_rel",
+					input_id: "in_bad_rel",
+					state: "released",
+					release_authorized: true,
+					release_authorized_at: "not-a-timestamp",
+					created_at: "2026-12-13T10:00:05.000Z",
+					updated_at: "2026-12-13T10:00:05.000Z",
+				},
+				{
+					attempt_id: "att_later",
+					input_id: "in_later",
+					state: "settled",
+					release_authorized: true,
+					release_authorized_at: "2026-12-13T10:10:00.000Z",
+					created_at: "2026-12-13T10:10:00.000Z",
+					updated_at: "2026-12-13T10:11:00.000Z",
+					settlement: {
+						settled_at: "2026-12-13T10:11:00.000Z",
+						released_holds: {
+							factory_held_at: "2026-12-13T10:10:00.000Z",
+							checkout_held_at: "2026-12-13T10:10:00.000Z",
+						},
+					},
+				},
+			],
+			capacity: { queue_used: 0, queue_limit: 10, factory_slot: "free", checkout_slot: "free" },
+			head_status: { eligible: false, blocking_kind: "empty" },
+			requests: [],
+		},
+		{ now: "2026-12-13T10:20:00.000Z" },
+	);
+	assert.equal(unparsable.metrics.queue_wait.unavailable_by_reason.invalid_timestamp, 1);
+	assert.equal(unparsable.metrics.blocked_head_time.available, false);
+	assert.equal(unparsable.metrics.blocked_head_time.value, null);
+	assert.equal(unparsable.metrics.blocked_head_time.sample_size, 0);
+});
+
 test("typed unavailability rejects updated_at fallback, tracks uncertain terminals and unknown head blockers", () => {
 	const projection = projectFactoryMetrics(
 		{

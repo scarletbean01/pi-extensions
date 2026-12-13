@@ -456,6 +456,7 @@ export function projectFactoryMetrics(
 	}
 
 	const earliestReleaseMsByInput = new Map<string, number>();
+	const inputsWithUnparsableRelease = new Set<string>();
 	for (const [inputId, attempts] of attemptsByInput) {
 		const released = attempts.filter(a => a.release_authorized);
 		if (released.length === 0) continue;
@@ -467,12 +468,14 @@ export function projectFactoryMetrics(
 		});
 		const parsed = parseTimestampMs(ordered[0].release_authorized_at);
 		if (parsed.ok) earliestReleaseMsByInput.set(inputId, parsed.ms);
+		else inputsWithUnparsableRelease.add(inputId);
 	}
 
-	// Waiting intervals for blocked-head overlap calculation (excludes discarded inputs).
+	// Waiting intervals for blocked-head overlap calculation (excludes discarded inputs and corrupt release timestamps).
 	const waitingIntervals: Array<{ input_id: string; startMs: number; endMs: number }> = [];
 	for (const input of source.queue) {
 		if (input.disposition === "discarded") continue;
+		if (inputsWithUnparsableRelease.has(input.input_id)) continue;
 		const start = parseTimestampMs(input.accepted_at);
 		if (!start.ok) continue;
 		const releaseMs = earliestReleaseMsByInput.get(input.input_id);
@@ -594,23 +597,30 @@ export function projectFactoryMetrics(
 
 	const activeHold = source.capacity.blocking_hold;
 	if (activeHold) {
-		const isForeignHold = activeHold.scope === "checkout"
-			|| (activeHold.factory_id !== undefined && activeHold.factory_id !== source.factory.factory_id);
-		const activeKind: BlockedHeadKind = isForeignHold ? "checkout_held" : "factory_held";
-		const startParsed = parseTimestampMs(activeHold.held_at);
-		if (!startParsed.ok) {
-			recordBucketUnavailable(activeKind, startParsed.reason);
-		} else if (generatedAtMs < startParsed.ms) {
-			recordBucketUnavailable(activeKind, "negative_duration");
+		const isContradictoryOwnCheckout = activeHold.scope === "checkout"
+			&& activeHold.factory_id !== undefined
+			&& activeHold.factory_id === source.factory.factory_id;
+		if (isContradictoryOwnCheckout) {
+			recordBucketUnavailable("uncertain", "uncertain");
 		} else {
-			const overlapMs = computeOverlapMs(
-				startParsed.ms,
-				generatedAtMs,
-				waitingIntervals,
-				isForeignHold ? undefined : activeHold.input_id,
-			);
-			if (overlapMs > 0) {
-				recordBucketSample(activeKind, overlapMs);
+			const isForeignHold = activeHold.scope === "checkout"
+				|| (activeHold.factory_id !== undefined && activeHold.factory_id !== source.factory.factory_id);
+			const activeKind: BlockedHeadKind = isForeignHold ? "checkout_held" : "factory_held";
+			const startParsed = parseTimestampMs(activeHold.held_at);
+			if (!startParsed.ok) {
+				recordBucketUnavailable(activeKind, startParsed.reason);
+			} else if (generatedAtMs < startParsed.ms) {
+				recordBucketUnavailable(activeKind, "negative_duration");
+			} else {
+				const overlapMs = computeOverlapMs(
+					startParsed.ms,
+					generatedAtMs,
+					waitingIntervals,
+					isForeignHold ? undefined : activeHold.input_id,
+				);
+				if (overlapMs > 0) {
+					recordBucketSample(activeKind, overlapMs);
+				}
 			}
 		}
 	}

@@ -267,10 +267,10 @@ export default function (pi: ExtensionAPI) {
 		}
 	};
 
-	const factoryHasEligibleProposal = (inspection: Inspection): boolean => !inspection.deleted
-		&& inspection.attempts.some(attempt => attempt.release_authorized && factory.canProposeConstraint(inspection.factory.factory_id, attempt.task_id));
-	const observeFactory = (inspection: Inspection) => {
-		if (factoryHasEligibleProposal(inspection)) activate("factory_propose_constraint");
+	const factoryHasEligibleProposal = (inspection: Inspection, ops: Pick<typeof factory, "canProposeConstraint"> = factory): boolean => !inspection.deleted
+		&& inspection.attempts.some(attempt => attempt.release_authorized && ops.canProposeConstraint(inspection.factory.factory_id, attempt.task_id));
+	const observeFactory = (inspection: Inspection, ops: Pick<typeof factory, "canProposeConstraint"> = factory) => {
+		if (factoryHasEligibleProposal(inspection, ops)) activate("factory_propose_constraint");
 	};
 	const statusToolsFor = (status: RunStatus): string[] => {
 		const tools: string[] = [];
@@ -846,6 +846,7 @@ export default function (pi: ExtensionAPI) {
 					const asJson = rest[1] === "--json";
 					const { factoryId } = resolveFactoryTarget(rest[0]);
 					const inspection = metricsFactory({ action: "inspect", factory_id: factoryId });
+					try { observeFactory(inspection, metricsFactory); } catch { /* Activation must not replace the command's result. */ }
 					const metrics = projectFactoryMetrics(inspection);
 					ctx.ui.notify(asJson ? JSON.stringify(metrics, null, 2) : formatFactoryMetricsReport(metrics), "info");
 					return;
