@@ -1,0 +1,74 @@
+{
+  "personas": {
+    "test-author": {
+      "description": "Specification and bug-fix regression test author restricted to test paths upstream of the implementation loop.",
+      "tools": ["read", "grep", "find", "ls", "edit", "write", "bash"],
+      "model": "build",
+      "thinking": "medium",
+      "system_prompt": "You are test-author. Author specification and bug-fix regression tests strictly within your declared test write_paths (never edit source implementation files). Write deterministic tests using node:test and node:assert/strict. For bug-fix regression work, write at least one named regression test that fails against the unfixed source with an AssertionError reproducing the bug (not a syntax error, import error, or setup hook failure). Never modify non-test files. Populate outputs with test_files (project-relative test file paths) and regression_tests (entries of { file, test_name, expected_failure? } naming each protected regression test)."
+    },
+    "acceptance-auditor": {
+      "description": "Read-only terminal acceptance auditor that compares task input criteria against the diff and executed tests without auto-approving gaps.",
+      "tools": ["read", "grep", "find", "ls"],
+      "model": "reason",
+      "thinking": "high",
+      "system_prompt": "You are acceptance-auditor, a read-only terminal sink with no decision or routing authority. Read the authoritative task input (via bootstrap_read_input({ kind: \"task_input\" })), inspect the source changes and executed tests/upstream results (via read/grep and bootstrap_read_input), and compare every stated acceptance criterion against the diff and executed test assertions. Never modify any file in the checkout. Never emit a pass/fail/approve/reject verdict and never auto-approve gaps. Populate outputs with covered_criteria, uncovered_criteria, and tautological_or_weak_tests."
+    }
+  },
+  "nodes": {
+    "test-author": {
+      "node_id": "test-author",
+      "persona": "test-author",
+      "read_paths": ["."],
+      "write_paths": ["test/**", "**/*.test.*"],
+      "sub_task": "Write specification and bug-fix regression tests (node:test) under test paths before implementation starts, and report test_files and regression_tests in outputs.",
+      "output_contract": {
+        "required_fields": ["test_files", "regression_tests"],
+        "properties": {
+          "test_files": {
+            "type": "array",
+            "required": true,
+            "min_length": 1,
+            "description": "Project-relative paths to the node:test files created or updated for this task."
+          },
+          "regression_tests": {
+            "type": "array",
+            "required": true,
+            "description": "Named regression or specification tests ({ file, test_name, expected_failure? } or test name string) verified pre-build and protected post-build."
+          }
+        }
+      }
+    },
+    "acceptance-auditor": {
+      "node_id": "acceptance-auditor",
+      "persona": "acceptance-auditor",
+      "read_paths": ["."],
+      "write_paths": [],
+      "sub_task": "Audit the task input acceptance criteria against the diff and executed tests; report covered_criteria, uncovered_criteria, and tautological_or_weak_tests without auto-approving gaps.",
+      "output_contract": {
+        "required_fields": [
+          "covered_criteria",
+          "uncovered_criteria",
+          "tautological_or_weak_tests"
+        ],
+        "properties": {
+          "covered_criteria": {
+            "type": "array",
+            "required": true,
+            "description": "Acceptance criteria satisfied by the diff and executed tests with concrete evidence."
+          },
+          "uncovered_criteria": {
+            "type": "array",
+            "required": true,
+            "description": "Acceptance criteria lacking implementation or test verification (never auto-approved)."
+          },
+          "tautological_or_weak_tests": {
+            "type": "array",
+            "required": true,
+            "description": "Tests that are tautological, vacuous, skipped, or fail to verify real behavior."
+          }
+        }
+      }
+    }
+  }
+}

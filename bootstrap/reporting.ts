@@ -270,6 +270,37 @@ export function formatNodeAttemptCounts(nodeCounts: NodeAttemptCount[]): string 
 		.join("; ");
 }
 
+function extractAuditOutputs(result: ReportEntry): {
+	covered?: string[];
+	uncovered?: string[];
+	weakTests?: string[];
+} | undefined {
+	if (!("outputs" in result) || !result.outputs || typeof result.outputs !== "object") return undefined;
+	const outputs = result.outputs;
+	const toItems = (val: unknown): string[] | undefined => Array.isArray(val)
+		? val.map(item => typeof item === "string" ? item : JSON.stringify(item))
+		: undefined;
+	const covered = toItems(outputs.covered_criteria);
+	const uncovered = toItems(outputs.uncovered_criteria);
+	const weakTests = toItems(outputs.tautological_or_weak_tests);
+	if (!covered && !uncovered && !weakTests) return undefined;
+	return { covered, uncovered, weakTests };
+}
+
+function formatAuditBadge(result: ReportEntry): string {
+	const audit = extractAuditOutputs(result);
+	if (!audit) return "";
+	const parts: string[] = [];
+	if (audit.covered) parts.push(`covered=${audit.covered.length}`);
+	if (audit.uncovered) {
+		parts.push(`uncovered=${audit.uncovered.length}${audit.uncovered.length ? ` (${clip(audit.uncovered.join("; "), 160)})` : ""}`);
+	}
+	if (audit.weakTests) {
+		parts.push(`weak_tests=${audit.weakTests.length}${audit.weakTests.length ? ` (${clip(audit.weakTests.join("; "), 160)})` : ""}`);
+	}
+	return parts.length ? ` [audit: ${parts.join("; ")}]` : "";
+}
+
 /** Compact report digest so the dispatcher need not re-read report.json to answer the user. */
 export function formatReportDigest(results: ReportEntry[], options: { runOutcome?: string; escalation?: ReportEscalationSummary; nodeCounts?: NodeAttemptCount[]; nodeCountsError?: string; learnedConstraints?: LearnedConstraintsSummary; steering?: SteeringProjection } = {}): string {
 	const { counts, notExecuted, names, cancelledAfterCompleted, outcome, attention } = tally(results);
@@ -290,7 +321,8 @@ export function formatReportDigest(results: ReportEntry[], options: { runOutcome
 			const cmdBadge = result.command_evidence ? commandEvidenceBadge(result.command_evidence) : "";
 			const laneBadge = result.risk_lane ? ` [lane: ${formatRiskLaneSummary(result.risk_lane)}]` : "";
 			const writeScopeBadge = result.write_scope ? ` [write_scope: ${formatWriteScopeSummary(result.write_scope)}]` : "";
-			return `- ${resultLabel(result)}: ${reportStatus(result)} — ${clip(result.summary)}${reason ? ` — ${clip(reason)}` : ""}${causes}${cmdBadge}${undelivered}${next}${laneBadge}${writeScopeBadge}`;
+			const auditBadge = formatAuditBadge(result);
+			return `- ${resultLabel(result)}: ${reportStatus(result)} — ${clip(result.summary)}${reason ? ` — ${clip(reason)}` : ""}${causes}${cmdBadge}${undelivered}${next}${laneBadge}${writeScopeBadge}${auditBadge}`;
 		}),
 		...results.filter(result => result.review_history).flatMap(result => [
 			`Attempts for ${resultLabel(result)}:`, ...formatReviewHistory(result),
@@ -340,6 +372,13 @@ export function buildMarkdownReport(results: ReportEntry[], nodeCounts?: NodeAtt
 		if (result.metrics) lines.push(`Metrics: ${Object.entries(result.metrics).map(([key, value]) => `${key}=${value}`).join(", ")}`);
 		if (result.detail) lines.push(`Detail: ${result.detail}`);
 		if (result.outputs && Object.keys(result.outputs).length) lines.push(`Outputs: ${JSON.stringify(result.outputs)}`);
+		const audit = extractAuditOutputs(result);
+		if (audit) {
+			lines.push("Acceptance audit:");
+			if (audit.covered) lines.push(`  - Covered criteria (${audit.covered.length}): ${audit.covered.join("; ") || "none"}`);
+			if (audit.uncovered) lines.push(`  - Uncovered criteria (${audit.uncovered.length}): ${audit.uncovered.join("; ") || "none"}`);
+			if (audit.weakTests) lines.push(`  - Tautological or weak tests (${audit.weakTests.length}): ${audit.weakTests.join("; ") || "none"}`);
+		}
 		if (result.verification?.length) {
 			lines.push("Verification:");
 			for (const check of result.verification) lines.push(`  - ${check.check_id}: ${check.result} (${check.applicability}, attempt ${check.attempt_id})${check.reason ? ` — ${check.reason}` : ""}`);

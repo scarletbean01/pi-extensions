@@ -1,0 +1,75 @@
+{
+  "topology": "graph",
+  "task": "Scout the codebase, author protected specification/regression tests, implement changes in source paths behind a pre-build failure gate and zero-token post-build command loop, and audit acceptance coverage.",
+  "write_scope_mode": "blocking",
+  "personas": {
+    "scout": {
+      "description": "Read-only scout that maps relevant source files, test layout, and acceptance surfaces.",
+      "tools": ["read", "grep", "find", "ls"],
+      "model": "fast",
+      "thinking": "low",
+      "system_prompt": "You are scout, a read-only code scout. Map the relevant source files, test files, test runner setup, invariants, and acceptance criteria surface for the task. Never modify any file in the checkout. Report concise, verifiable file paths and line ranges."
+    },
+    "implementer": {
+      "description": "Source-only implementer scoped to source paths inside the verification loop.",
+      "tools": ["read", "grep", "find", "ls", "edit", "write", "bash"],
+      "model": "build",
+      "thinking": "medium",
+      "system_prompt": "You are implementer. Implement the fix or feature strictly within your declared source write_paths (src/**). NEVER create, edit, weaken, or delete test files under test/** or *.test.*; under blocking Write scope any net edit outside src/** fails the attempt mechanically. Read any upstream rejection feedback from verify-cmd on revisions and fix the source implementation until all protected tests pass."
+    }
+  },
+  "agents": [
+    {
+      "node_id": "scout",
+      "persona": "scout",
+      "read_paths": ["."],
+      "write_paths": [],
+      "sub_task": "Map the relevant source modules, existing tests, and acceptance surface for the task."
+    },
+    {
+      "$shared": "test-author",
+      "depends_on": ["scout"]
+    },
+    {
+      "kind": "command",
+      "node_id": "pre-build-check",
+      "command": "node",
+      "args": ["__PROTECTED_TEST_GATE__", "--mode", "pre-build"],
+      "depends_on": ["test-author"],
+      "read_paths": ["."],
+      "write_paths": [],
+      "sub_task": "Verify the named regression test fails against unfixed source with the expected assertion failure before admitting implementer."
+    },
+    {
+      "node_id": "implementer",
+      "persona": "implementer",
+      "depends_on": ["pre-build-check"],
+      "read_paths": ["."],
+      "write_paths": ["src/**"],
+      "sub_task": "Implement the requested fix or feature strictly within source paths without modifying protected tests."
+    },
+    {
+      "kind": "command",
+      "node_id": "verify-cmd",
+      "command": "node",
+      "args": ["__PROTECTED_TEST_GATE__", "--mode", "post-build"],
+      "depends_on": ["implementer"],
+      "read_paths": ["."],
+      "write_paths": [],
+      "sub_task": "Run the protected node:test suite deterministically and route failing checks back to implementer with zero verification LLM tokens.",
+      "decision": {
+        "field": "verdict",
+        "approve": "approve",
+        "reject": "changes_requested",
+        "on_reject": "implementer",
+        "max_revisions": 3,
+        "on_exhausted": "needs_attention",
+        "reject_exit_codes": [1]
+      }
+    },
+    {
+      "$shared": "acceptance-auditor",
+      "depends_on": ["verify-cmd"]
+    }
+  ]
+}

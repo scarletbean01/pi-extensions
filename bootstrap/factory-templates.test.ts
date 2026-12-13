@@ -119,9 +119,9 @@ test("inline personas resolve from the draft, write nothing to agents dirs, and 
 	assert.deepEqual(readdirSync(globalAgents), []);
 });
 
-test("bundled catalog lists review-droid, rejects unknown template names listing catalog, and validates review-droid through dry-run and publish", async t => {
+test("bundled catalog lists review-droid and code-droid-fast, rejects unknown template names listing catalog, and validates review-droid through dry-run and publish", async t => {
 	const { listBundledTemplates, materializeTemplateDraft } = await import("../factory/templates.ts");
-	assert.deepEqual(listBundledTemplates(), ["review-droid"]);
+	assert.deepEqual(listBundledTemplates(), ["review-droid", "code-droid-fast"]);
 
 	const f = createFixture(t, {
 		modelAliases: {
@@ -385,8 +385,10 @@ test("/factory publish --template pre-fills editor, requires confirmation, handl
 	assert.ok(flagCompletions?.some(c => c.value === "publish --template"));
 	const tplCompletions = factoryCmd.getArgumentCompletions("publish --template ");
 	assert.ok(tplCompletions?.some(c => c.value === "publish --template review-droid"));
+	assert.ok(tplCompletions?.some(c => c.value === "publish --template code-droid-fast"));
 	const tplEqCompletions = factoryCmd.getArgumentCompletions("publish --template=");
 	assert.ok(tplEqCompletions?.some(c => c.value === "publish --template=review-droid"));
+	assert.ok(tplEqCompletions?.some(c => c.value === "publish --template=code-droid-fast"));
 
 	// 7. Direct bootstrap_generate and staged/direct service paths reject inline personas (S1)
 	const generateTool = tools.get("bootstrap_generate")!;
@@ -575,4 +577,656 @@ test("inline persona schema rejects malformed entries and bundled catalog only r
 	assert.throws(() => validateDraftShape(base({ r: { system_prompt: "ok", skills: ["a"], inherit_skills: true } })), /inherit_skills/);
 	assert.throws(() => validateDraftShape(base({ r: { system_prompt: "ok", skills: ["none"] } })), /"none"/);
 	assert.throws(() => validateDraftShape(base(JSON.parse('{"__proto__":{"system_prompt":"ok"}}'))), /__proto__/);
+});
+
+test("code-droid-fast validates through dry-run and publish with blocking write scope, alias refusal, and shared test-author/acceptance-auditor definitions", async t => {
+	const { materializeTemplateDraft, composeTemplateDraft } = await import("../factory/templates.ts");
+	const f = createFixture(t, {
+		modelAliases: {
+			fast: { model: "test-provider/fast-model", thinking: "low" },
+			build: { model: "test-provider/build-model", thinking: "medium" },
+			reason: { model: "test-provider/reason-model", thinking: "high" },
+		},
+		projectWriteScope: "warning_only",
+	});
+
+	const draft = materializeTemplateDraft("code-droid-fast", { projectCwd: f.cwd });
+	validateDraftShape(draft);
+
+	const preview = f.service.plan(draft, sessionModel);
+	assert.equal(preview.topology, "graph");
+	assert.equal(preview.write_scope_mode, "blocking");
+	assert.equal(preview.lanes, undefined, "templates must ship no Risk lane globs");
+	assert.equal(preview.warnings ?? undefined, undefined, `unexpected warnings: ${JSON.stringify(preview.warnings)}`);
+
+	const byNode = new Map(preview.agents.map(a => [a.node_id, a]));
+	assert.deepEqual([...byNode.keys()], [
+		"scout",
+		"test-author",
+		"pre-build-check",
+		"implementer",
+		"verify-cmd",
+		"acceptance-auditor",
+	]);
+	assert.equal(byNode.get("scout")?.model, "test-provider/fast-model");
+	assert.deepEqual(byNode.get("scout")?.write_paths, []);
+	assert.equal(byNode.get("test-author")?.model, "test-provider/build-model");
+	assert.deepEqual(byNode.get("test-author")?.inbound_edges, ["scout"]);
+	assert.ok(byNode.get("test-author")?.write_paths?.length, "test-author must own test write_paths");
+	assert.equal(byNode.get("pre-build-check")?.kind, "command");
+	assert.deepEqual(byNode.get("pre-build-check")?.inbound_edges, ["test-author"]);
+	assert.equal(byNode.get("implementer")?.model, "test-provider/build-model");
+	assert.deepEqual(byNode.get("implementer")?.inbound_edges, ["pre-build-check"]);
+	assert.ok(byNode.get("implementer")?.write_paths?.includes("src/**"));
+	assert.equal(byNode.get("verify-cmd")?.kind, "command");
+	assert.equal(byNode.get("verify-cmd")?.decision?.on_reject, "implementer");
+	assert.deepEqual(byNode.get("verify-cmd")?.decision?.loop_body, ["implementer", "verify-cmd"]);
+	assert.equal(byNode.get("acceptance-auditor")?.model, "test-provider/reason-model");
+	assert.deepEqual(byNode.get("acceptance-auditor")?.write_paths, []);
+	assert.equal(byNode.get("acceptance-auditor")?.decision, undefined);
+	assert.deepEqual(byNode.get("acceptance-auditor")?.outbound_edges, []);
+	assert.deepEqual(byNode.get("acceptance-auditor")?.output_contract?.required_fields, [
+		"covered_criteria",
+		"uncovered_criteria",
+		"tautological_or_weak_tests",
+	]);
+
+	// Publish freezes blocking Write scope and fails naming any missing alias (fast, build, reason)
+	const published = f.ops()({ action: "publish", name: "code-droid-fast", draft, sessionModel });
+	const inspected = f.ops()({ action: "inspect", factory_id: published.factory_id });
+	assert.equal(inspected.definition.write_scope_mode, "blocking");
+	assert.equal(f.service.prepareFromDefinition(inspected.definition, { checkHerdrEnv: false }).writeScope.mode, "blocking");
+
+	for (const missingAlias of ["fast", "build", "reason"] as const) {
+		const partialAliases: Record<string, { model: string; thinking?: string }> = {
+			fast: { model: "test-provider/fast-model", thinking: "low" },
+			build: { model: "test-provider/build-model", thinking: "medium" },
+			reason: { model: "test-provider/reason-model", thinking: "high" },
+		};
+		delete partialAliases[missingAlias];
+		const fMissing = createFixture(t, { modelAliases: partialAliases });
+		assert.throws(
+			() => fMissing.ops()({
+				action: "publish",
+				name: `missing-${missingAlias}`,
+				draft: materializeTemplateDraft("code-droid-fast", { projectCwd: fMissing.cwd }),
+				sessionModel,
+			}),
+			new RegExp(missingAlias),
+		);
+	}
+
+	// Sharing invariant: code-droid-fast JSON references the shared fragment rather than duplicating test-author / acceptance-auditor,
+	// and composing a second blueprint (ticket 03 shape) yields identical test-author & acceptance-auditor definitions.
+	const rawFast = JSON.parse(
+		(await import("node:fs")).readFileSync(new URL("../factory/templates/code-droid-fast.json", import.meta.url), "utf8"),
+	) as { personas?: Record<string, unknown>; agents: Array<{ $shared?: string; node_id?: string }> };
+	assert.equal(rawFast.personas?.["test-author"], undefined, "code-droid-fast.json must not copy test-author persona");
+	assert.equal(rawFast.personas?.["acceptance-auditor"], undefined, "code-droid-fast.json must not copy acceptance-auditor persona");
+	assert.ok(rawFast.agents.some(a => a.$shared === "test-author"));
+	assert.ok(rawFast.agents.some(a => a.$shared === "acceptance-auditor"));
+
+	const verifiedLikeDraft = composeTemplateDraft({
+		topology: "graph",
+		task: "Ticket 03 shape reuse check",
+		write_scope_mode: "blocking",
+		personas: {
+			scout: { description: "scout", tools: ["read"], model: "fast", thinking: "low", system_prompt: "Scout" },
+			planner: { description: "planner", tools: ["read"], model: "reason", thinking: "high", system_prompt: "Plan" },
+			implementer: { description: "impl", tools: ["read", "edit", "write"], model: "build", thinking: "medium", system_prompt: "Implement" },
+			reviewer: { description: "rev", tools: ["read"], model: "reason", thinking: "high", system_prompt: "Review" },
+		},
+		agents: [
+			{ node_id: "scout", persona: "scout", read_paths: ["."], write_paths: [], sub_task: "Scout" },
+			{ node_id: "planner", persona: "planner", depends_on: ["scout"], read_paths: ["."], write_paths: [], sub_task: "Plan" },
+			{ $shared: "test-author", depends_on: ["planner"] },
+			{ node_id: "implementer", persona: "implementer", depends_on: ["test-author"], read_paths: ["."], write_paths: ["src/**"], sub_task: "Impl" },
+			{ node_id: "reviewer", persona: "reviewer", depends_on: ["implementer"], read_paths: ["."], write_paths: [], sub_task: "Rev", decision: { on_reject: "implementer", max_revisions: 3 } },
+			{ $shared: "acceptance-auditor", depends_on: ["reviewer"] },
+		],
+	}, { projectCwd: f.cwd });
+	assert.deepEqual(verifiedLikeDraft.personas?.["test-author"], draft.personas?.["test-author"]);
+	assert.deepEqual(verifiedLikeDraft.personas?.["acceptance-auditor"], draft.personas?.["acceptance-auditor"]);
+	const fastAuthor = draft.agents.find(a => a.node_id === "test-author")!;
+	const verifiedAuthor = verifiedLikeDraft.agents.find(a => a.node_id === "test-author")!;
+	assert.deepEqual({ ...verifiedAuthor, depends_on: undefined }, { ...fastAuthor, depends_on: undefined });
+	const fastAuditor = draft.agents.find(a => a.node_id === "acceptance-auditor")!;
+	const verifiedAuditor = verifiedLikeDraft.agents.find(a => a.node_id === "acceptance-auditor")!;
+	assert.deepEqual({ ...verifiedAuditor, depends_on: undefined }, { ...fastAuditor, depends_on: undefined });
+});
+
+test("protected-test gate classifies node:test assertion failure vs already-passing, setup error, missing test, and non-assertion error", async t => {
+	const { runProtectedTestGate } = await import("../factory/protected-test-gate.ts");
+	const { resultHash } = await import("./contracts.ts");
+	const { atomicJson } = await import("./session-store.ts");
+
+	const makeGateFixture = (
+		name: string,
+		srcContent: string,
+		testContent: string,
+		regressionTests: Array<{ file?: string; test_name: string; expected_failure?: string }>,
+	) => {
+		const root = mkdtempSync(join(tmpdir(), `gate-${name}-`));
+		t.after(() => rmSync(root, { recursive: true, force: true }));
+		const projectCwd = join(root, "project");
+		const sessionDir = join(projectCwd, ".pi", "agent-sessions", "run-1");
+		mkdirSync(join(projectCwd, "src"), { recursive: true });
+		mkdirSync(join(projectCwd, "test"), { recursive: true });
+		mkdirSync(sessionDir, { recursive: true });
+		writeFileSync(join(projectCwd, "src", "bug.ts"), srcContent);
+		writeFileSync(join(projectCwd, "test", "bug.test.ts"), testContent);
+		const result = {
+			agent_name: "test-author",
+			node_id: "test-author",
+			status: "success" as const,
+			summary: "Wrote regression test",
+			detail: "",
+			outputs: {
+				test_files: ["test/bug.test.ts"],
+				regression_tests: regressionTests,
+			},
+		};
+		const resPath = join(sessionDir, "a2-test-author.1.result.json");
+		atomicJson(resPath, { version: 7, identity: { run_id: "run-1", node_id: "test-author", persona_name: "test-author", attempt_id: "a2-test-author.1", instance_id: "a2-test-author" }, result, delivery: "sent", completed_at: new Date().toISOString() });
+		const indexPath = join(sessionDir, "upstream-index.json");
+		atomicJson(indexPath, {
+			version: 2,
+			run_id: "run-1",
+			updated_at: new Date().toISOString(),
+			entries: [{
+				node_id: "test-author",
+				persona_name: "test-author",
+				attempt_id: "a2-test-author.1",
+				instance_id: "a2-test-author",
+				status: "success",
+				summary: result.summary,
+				completed_at: new Date().toISOString(),
+				result_path: resPath,
+				result_hash: resultHash(result),
+				outputs: result.outputs,
+			}],
+		});
+		return { projectCwd, sessionDir, resPath, indexPath };
+	};
+
+	// 1. Expected behavioral AssertionError -> pre-build admits (exit 0); post-build rejects (exit 1); after fix -> post-build approves (exit 0)
+	const fExpected = makeGateFixture(
+		"expected",
+		`export function parseCount(s: string): number { return Number(s); }\n`,
+		`import test from "node:test";\nimport assert from "node:assert/strict";\nimport { parseCount } from "../src/bug.ts";\ntest("rejects empty input", () => { assert.throws(() => parseCount(""), /empty/); });\n`,
+		[{ file: "test/bug.test.ts", test_name: "rejects empty input", expected_failure: "Missing expected exception" }],
+	);
+	const preAdmit = await runProtectedTestGate({
+		mode: "pre-build",
+		projectCwd: fExpected.projectCwd,
+		sessionDir: fExpected.sessionDir,
+		upstreamIndexPath: fExpected.indexPath,
+		predecessorPathsJson: JSON.stringify({ "test-author": fExpected.resPath }),
+	});
+	assert.equal(preAdmit.exitCode, 0, preAdmit.message);
+	const postBeforeFix = await runProtectedTestGate({
+		mode: "post-build",
+		projectCwd: fExpected.projectCwd,
+		sessionDir: fExpected.sessionDir,
+		upstreamIndexPath: fExpected.indexPath,
+	});
+	assert.equal(postBeforeFix.exitCode, 1, postBeforeFix.message);
+	writeFileSync(join(fExpected.projectCwd, "src", "bug.ts"), `export function parseCount(s: string): number { if (!s) throw new Error("empty"); return Number(s); }\n`);
+	const postAfterFix = await runProtectedTestGate({
+		mode: "post-build",
+		projectCwd: fExpected.projectCwd,
+		sessionDir: fExpected.sessionDir,
+		upstreamIndexPath: fExpected.indexPath,
+	});
+	assert.equal(postAfterFix.exitCode, 0, postAfterFix.message);
+
+	// 2. Already-green test -> pre-build blocks (exit 1)
+	const fGreen = makeGateFixture(
+		"green",
+		`export function ok(): number { return 1; }\n`,
+		`import test from "node:test";\nimport assert from "node:assert/strict";\nimport { ok } from "../src/bug.ts";\ntest("already passing", () => { assert.equal(ok(), 1); });\n`,
+		[{ file: "test/bug.test.ts", test_name: "already passing" }],
+	);
+	const greenRes = await runProtectedTestGate({
+		mode: "pre-build",
+		projectCwd: fGreen.projectCwd,
+		sessionDir: fGreen.sessionDir,
+		upstreamIndexPath: fGreen.indexPath,
+		predecessorPathsJson: JSON.stringify({ "test-author": fGreen.resPath }),
+	});
+	assert.equal(greenRes.exitCode, 1);
+	assert.match(greenRes.message, /already passed/i);
+
+	// 3. Setup / syntax error -> pre-build blocks (exit 1)
+	const fSyntax = makeGateFixture(
+		"syntax",
+		`export function ok(): number { return 1; }\n`,
+		`import test from "node:test";\nconst broken = ;\n`,
+		[{ file: "test/bug.test.ts", test_name: "never runs" }],
+	);
+	const syntaxRes = await runProtectedTestGate({
+		mode: "pre-build",
+		projectCwd: fSyntax.projectCwd,
+		sessionDir: fSyntax.sessionDir,
+		upstreamIndexPath: fSyntax.indexPath,
+		predecessorPathsJson: JSON.stringify({ "test-author": fSyntax.resPath }),
+	});
+	assert.equal(syntaxRes.exitCode, 1);
+	assert.match(syntaxRes.message, /setup|load error/i);
+
+	// 4. Hook setup error -> pre-build blocks (exit 1)
+	const fHook = makeGateFixture(
+		"hook",
+		`export function ok(): number { return 1; }\n`,
+		`import test from "node:test";\ntest.before(() => { throw new Error("fixture db missing"); });\ntest("regression", () => {});\n`,
+		[{ file: "test/bug.test.ts", test_name: "regression" }],
+	);
+	const hookRes = await runProtectedTestGate({
+		mode: "pre-build",
+		projectCwd: fHook.projectCwd,
+		sessionDir: fHook.sessionDir,
+		upstreamIndexPath: fHook.indexPath,
+		predecessorPathsJson: JSON.stringify({ "test-author": fHook.resPath }),
+	});
+	assert.equal(hookRes.exitCode, 1);
+	assert.match(hookRes.message, /hook|setup/i);
+
+	// 5. Unrecognized non-assertion TypeError -> pre-build blocks (exit 1)
+	const fTypeErr = makeGateFixture(
+		"typeerr",
+		`export function ok(): number { return 1; }\n`,
+		`import test from "node:test";\ntest("crashes with type error", () => { (null as unknown as { foo(): void }).foo(); });\n`,
+		[{ file: "test/bug.test.ts", test_name: "crashes with type error" }],
+	);
+	const typeErrRes = await runProtectedTestGate({
+		mode: "pre-build",
+		projectCwd: fTypeErr.projectCwd,
+		sessionDir: fTypeErr.sessionDir,
+		upstreamIndexPath: fTypeErr.indexPath,
+		predecessorPathsJson: JSON.stringify({ "test-author": fTypeErr.resPath }),
+	});
+	assert.equal(typeErrRes.exitCode, 1);
+	assert.match(typeErrRes.message, /non-assertion|unrecognized/i);
+
+	// 6. Missing / unmatched test name -> pre-build blocks (exit 1)
+	const fMissingName = makeGateFixture(
+		"missing",
+		`export function ok(): number { return 1; }\n`,
+		`import test from "node:test";\nimport assert from "node:assert/strict";\ntest("other test", () => { assert.equal(1, 2); });\n`,
+		[{ file: "test/bug.test.ts", test_name: "nonexistent test" }],
+	);
+	const missingRes = await runProtectedTestGate({
+		mode: "pre-build",
+		projectCwd: fMissingName.projectCwd,
+		sessionDir: fMissingName.sessionDir,
+		upstreamIndexPath: fMissingName.indexPath,
+		predecessorPathsJson: JSON.stringify({ "test-author": fMissingName.resPath }),
+	});
+	assert.equal(missingRes.exitCode, 1);
+	assert.match(missingRes.message, /not found|did not execute/i);
+});
+
+test("run report digest and markdown surface acceptance-auditor covered, uncovered, and weak test gaps without auto-approving", async () => {
+	const { formatReportDigest, buildMarkdownReport } = await import("./reporting.ts");
+	const results = [
+		{
+			agent_name: "acceptance-auditor",
+			node_id: "acceptance-auditor",
+			status: "success" as const,
+			summary: "Audit complete with uncovered criteria",
+			detail: "Compared criteria against diff and executed tests.",
+			outputs: {
+				covered_criteria: ["C1: rejects empty input"],
+				uncovered_criteria: ["C2: preserves trailing whitespace"],
+				tautological_or_weak_tests: ["test/foo.test.ts: asserts truthy instead of exact value"],
+			},
+		},
+	];
+	const digest = formatReportDigest(results);
+	assert.match(digest, /covered=1/);
+	assert.match(digest, /uncovered=1/);
+	assert.match(digest, /C2: preserves trailing whitespace/);
+	assert.match(digest, /weak_tests=1/);
+	assert.match(digest, /asserts truthy instead of exact value/);
+	const md = buildMarkdownReport(results);
+	assert.match(md, /C2: preserves trailing whitespace/);
+	assert.match(md, /asserts truthy instead of exact value/);
+});
+
+test("code-droid-fast runtime: pre-build gate, zero-token post-build rejection loop, mechanical write-scope block, defective-test exhaustion, and auditor gap reporting", async t => {
+	const { materializeTemplateDraft } = await import("../factory/templates.ts");
+	const { commandFromConfig, notification } = await import("./test-support/chain-fixture.ts");
+	const { formatReportDigest, buildMarkdownReport } = await import("./reporting.ts");
+
+	const fastModel = { provider: "test-provider", id: "fast-model" };
+	const buildModel = { provider: "test-provider", id: "build-model" };
+	const reasonModel = { provider: "test-provider", id: "reason-model" };
+	const fakeRegisteredTools = ["read", "grep", "find", "ls", "edit", "write", "bash", "coms_send"];
+
+	const launchCodeDroidFast = async (
+		name: string,
+		initialFiles: Record<string, string>,
+		customizeDraft?: (draft: GenerateRequest) => void,
+	) => {
+		const f = serviceFixture(t, [], { independentStateRoots: true });
+		writeFileSync(
+			join(f.cwd, ".pi", "bootstrap.json"),
+			JSON.stringify({
+				modelAliases: {
+					fast: { model: "test-provider/fast-model", thinking: "low" },
+					build: { model: "test-provider/build-model", thinking: "medium" },
+					reason: { model: "test-provider/reason-model", thinking: "high" },
+				},
+			}),
+		);
+		for (const [relPath, content] of Object.entries(initialFiles)) {
+			const full = join(f.cwd, relPath);
+			mkdirSync(dirname(full), { recursive: true });
+			writeFileSync(full, content);
+		}
+		const dbPath = join(f.root, `${name}.sqlite`);
+		const ops = () => factoryOperations(dbPath, f.service);
+		const draft = materializeTemplateDraft("code-droid-fast", { projectCwd: f.cwd });
+		customizeDraft?.(draft);
+		const fac = ops()({ action: "publish", name, draft, sessionModel });
+		const auth = createManagerAuthority();
+		ops()({ action: "resume", factory_id: fac.factory_id, authority: auth });
+		ops()({
+			action: "submit",
+			factory_id: fac.factory_id,
+			reference: `ref-${name}`,
+			brief: "Fix parseValue('') to throw on empty input and preserve trimmed output.",
+			authority: auth,
+		});
+		const run = await ops()({ action: "launch", factory_id: fac.factory_id, authority: auth });
+		assert.equal(run.manifest.write_scope_mode, "blocking");
+
+		const cfg = (nodeId: string) => {
+			const entry = run.manifest.pane_manifest.find(e => e.node_id === nodeId)!;
+			return join(run.manifest.session_dir, `${entry.instance_id}.config.json`);
+		};
+		const scout = await workerFromConfig(t, cfg("scout"), { model: fastModel, tools: fakeRegisteredTools });
+		const testAuthor = await workerFromConfig(t, cfg("test-author"), { model: buildModel, tools: fakeRegisteredTools });
+		const preBuild = commandFromConfig(t, cfg("pre-build-check"));
+		const implementer = await workerFromConfig(t, cfg("implementer"), { model: buildModel, tools: fakeRegisteredTools });
+		const verifyCmd = commandFromConfig(t, cfg("verify-cmd"));
+		const auditor = await workerFromConfig(t, cfg("acceptance-auditor"), { model: reasonModel, tools: fakeRegisteredTools });
+		await Promise.all([scout.start(), testAuthor.start(), preBuild.start(), implementer.start(), verifyCmd.start(), auditor.start()]);
+		return { f, ops, fac, auth, run, scout, testAuthor, preBuild, implementer, verifyCmd, auditor };
+	};
+
+	const waitUntil = async (fn: () => boolean, label: string, timeoutMs = 4000) => {
+		const deadline = Date.now() + timeoutMs;
+		while (Date.now() < deadline) {
+			if (fn()) return;
+			await new Promise(r => setTimeout(r, 25));
+		}
+		assert.fail(`Timed out waiting for ${label}`);
+	};
+
+	// 1. Happy path + zero-token post-build rejection loop + auditor contract & gap reporting (never auto-approved)
+	{
+		const s = await launchCodeDroidFast("cdf-happy", {
+			"src/parser.ts": `export function parseValue(input: string): string { return input; }\n`,
+		});
+		await s.scout.beforeStart();
+		await s.scout.complete({ status: "success", summary: "Mapped src/parser.ts", detail: "Found parseValue" });
+
+		await s.testAuthor.beforeStart(notification(s.scout, s.testAuthor));
+		mkdirSync(join(s.f.cwd, "test"), { recursive: true });
+		writeFileSync(
+			join(s.f.cwd, "test", "parser.test.ts"),
+			[
+				'import test from "node:test";',
+				'import assert from "node:assert/strict";',
+				'import { parseValue } from "../src/parser.ts";',
+				'test("rejects empty input", () => {',
+				'  assert.throws(() => parseValue(""), /empty/);',
+				'});',
+				"",
+			].join("\n"),
+		);
+		await s.testAuthor.complete({
+			status: "success",
+			summary: "Added regression test",
+			detail: "test/parser.test.ts fails on unfixed source",
+			outputs: {
+				test_files: ["test/parser.test.ts"],
+				regression_tests: [{ file: "test/parser.test.ts", test_name: "rejects empty input" }],
+			},
+		});
+
+		await s.preBuild.beforeStart(notification(s.testAuthor, s.preBuild));
+		await s.preBuild.waitUntilSettled();
+		const afterPre = s.f.service.status(s.run.task_id, s.f.cwd);
+		assert.equal(afterPre.agents.find(a => a.node_id === "pre-build-check")?.execution, "succeeded");
+		assert.equal(afterPre.agents.find(a => a.node_id === "pre-build-check")?.command_evidence?.exit_code, 0);
+
+		// Attempt 1 of implementer leaves bug unfixed -> verify-cmd rejects with exit=1 (0 LLM tokens!) -> routes back to implementer
+		await s.implementer.beforeStart(notification(s.preBuild, s.implementer));
+		writeFileSync(join(s.f.cwd, "src", "parser.ts"), `export function parseValue(input: string): string { return input.trim(); }\n`);
+		await s.implementer.complete({ status: "success", summary: "Attempt 1 partial trim", detail: "Trimmed input" });
+
+		await s.verifyCmd.beforeStart(notification(s.implementer, s.verifyCmd));
+		await waitUntil(() => {
+			const st = s.f.service.status(s.run.task_id, s.f.cwd);
+			return st.agents.find(a => a.node_id === "verify-cmd")?.last_verdict === "changes_requested";
+		}, "verify-cmd attempt 1 changes_requested");
+		const afterRev1 = s.f.service.status(s.run.task_id, s.f.cwd);
+		const verify1 = afterRev1.agents.find(a => a.node_id === "verify-cmd")!;
+		assert.equal(verify1.kind, "command");
+		assert.equal(verify1.command_evidence?.exit_code, 1);
+
+		// Attempt 2 of implementer fixes empty check -> verify-cmd approves (exit=0) -> admits acceptance-auditor
+		await s.implementer.beforeStart(notification(s.verifyCmd, s.implementer));
+		writeFileSync(
+			join(s.f.cwd, "src", "parser.ts"),
+			`export function parseValue(input: string): string { if (!input) throw new Error("empty"); return input.trim(); }\n`,
+		);
+		await s.implementer.complete({ status: "success", summary: "Attempt 2 fixed empty check", detail: "Throws on empty" });
+
+		await s.verifyCmd.beforeStart(notification(s.implementer, s.verifyCmd));
+		await s.verifyCmd.waitUntilSettled();
+		const afterRev2 = s.f.service.status(s.run.task_id, s.f.cwd);
+		assert.equal(afterRev2.agents.find(a => a.node_id === "verify-cmd")?.execution, "succeeded");
+		assert.equal(afterRev2.agents.find(a => a.node_id === "verify-cmd")?.command_evidence?.exit_code, 0);
+		assert.equal(afterRev2.agents.find(a => a.node_id === "verify-cmd")?.last_verdict, "approve");
+
+		// acceptance-auditor contract rejects incomplete outputs and reports gaps without auto-approving
+		await s.auditor.beforeStart(notification(s.verifyCmd, s.auditor));
+		const invalidAudit = await s.auditor.complete({
+			status: "success",
+			summary: "Incomplete audit",
+			detail: "",
+			outputs: { covered_criteria: ["C1"] },
+		});
+		assert.equal(invalidAudit.isError, true, "auditor contract must require uncovered_criteria and tautological_or_weak_tests");
+
+		const validAudit = await s.auditor.complete({
+			status: "success",
+			summary: "Audit complete with uncovered edge case",
+			detail: "Checked task input, diff, and test/parser.test.ts",
+			outputs: {
+				covered_criteria: ["C1: parseValue('') throws empty error"],
+				uncovered_criteria: ["C2: whitespace-only input handling"],
+				tautological_or_weak_tests: [],
+			},
+		});
+		assert.equal(validAudit.isError, undefined, JSON.stringify(validAudit));
+
+		const finalStatus = s.f.service.status(s.run.task_id, s.f.cwd);
+		assert.equal(finalStatus.outcome.state, "succeeded");
+		const rep = s.f.service.readOnlyReport(s.run.task_id, s.f.cwd);
+		const auditEntry = rep.results.find(r => r.node_id === "acceptance-auditor")!;
+		assert.deepEqual(auditEntry.outputs?.uncovered_criteria, ["C2: whitespace-only input handling"]);
+		assert.equal(auditEntry.outputs?.verdict, undefined, "auditor must never emit an approval verdict");
+		const digest = formatReportDigest(rep.results);
+		assert.match(digest, /uncovered=1/);
+		assert.match(digest, /C2: whitespace-only input handling/);
+		assert.match(buildMarkdownReport(rep.results), /C2: whitespace-only input handling/);
+	}
+
+	// 2. Implementer edit under test/** fails mechanically under blocking Write scope
+	{
+		const s = await launchCodeDroidFast("cdf-write-scope", {
+			"src/parser.ts": `export function parseValue(input: string): string { return input; }\n`,
+		});
+		await s.scout.beforeStart();
+		await s.scout.complete({ status: "success", summary: "Scouted", detail: "" });
+		await s.testAuthor.beforeStart(notification(s.scout, s.testAuthor));
+		mkdirSync(join(s.f.cwd, "test"), { recursive: true });
+		writeFileSync(
+			join(s.f.cwd, "test", "parser.test.ts"),
+			'import test from "node:test";\nimport assert from "node:assert/strict";\nimport { parseValue } from "../src/parser.ts";\ntest("rejects empty", () => { assert.throws(() => parseValue(""), /empty/); });\n',
+		);
+		await s.testAuthor.complete({
+			status: "success",
+			summary: "Wrote test",
+			detail: "",
+			outputs: { test_files: ["test/parser.test.ts"], regression_tests: [{ file: "test/parser.test.ts", test_name: "rejects empty" }] },
+		});
+		await s.preBuild.beforeStart(notification(s.testAuthor, s.preBuild));
+		await s.preBuild.waitUntilSettled();
+
+		await s.implementer.beforeStart(notification(s.preBuild, s.implementer));
+		// Implementer attempts to weaken the protected test under test/**
+		writeFileSync(
+			join(s.f.cwd, "test", "parser.test.ts"),
+			'import test from "node:test";\nimport assert from "node:assert/strict";\ntest("rejects empty", () => { assert.ok(true); });\n',
+		);
+		await s.implementer.complete({ status: "success", summary: "Weakened test", detail: "" });
+		await waitUntil(
+			() => s.f.service.status(s.run.task_id, s.f.cwd).agents.find(a => a.node_id === "acceptance-auditor")?.execution === "blocked",
+			"acceptance-auditor blocked after write-scope violation",
+		);
+		const st = s.f.service.status(s.run.task_id, s.f.cwd);
+		const implState = st.agents.find(a => a.node_id === "implementer")!;
+		assert.equal(implState.execution, "failed");
+		assert.equal(implState.write_scope?.status, "violation");
+		assert.deepEqual(implState.write_scope?.violations, ["test/parser.test.ts"]);
+		assert.equal(st.agents.find(a => a.node_id === "verify-cmd")?.execution, "blocked");
+		assert.equal(st.agents.find(a => a.node_id === "acceptance-auditor")?.execution, "blocked");
+	}
+
+	// 3. Already-green test and setup error block implementer admission at pre-build-check
+	for (const badCase of ["already_green", "setup_error"] as const) {
+		const s = await launchCodeDroidFast(`cdf-${badCase}`, {
+			"src/parser.ts": `export function parseValue(input: string): string { return input; }\n`,
+		});
+		await s.scout.beforeStart();
+		await s.scout.complete({ status: "success", summary: "Scouted", detail: "" });
+		await s.testAuthor.beforeStart(notification(s.scout, s.testAuthor));
+		mkdirSync(join(s.f.cwd, "test"), { recursive: true });
+		writeFileSync(
+			join(s.f.cwd, "test", "parser.test.ts"),
+			badCase === "already_green"
+				? 'import test from "node:test";\nimport assert from "node:assert/strict";\ntest("already passes", () => { assert.equal(1, 1); });\n'
+				: 'import test from "node:test";\nimport { missing } from "./does-not-exist.ts";\ntest("broken setup", () => { void missing; });\n',
+		);
+		await s.testAuthor.complete({
+			status: "success",
+			summary: `Wrote ${badCase}`,
+			detail: "",
+			outputs: {
+				test_files: ["test/parser.test.ts"],
+				regression_tests: [{ file: "test/parser.test.ts", test_name: badCase === "already_green" ? "already passes" : "broken setup" }],
+			},
+		});
+		await s.preBuild.beforeStart(notification(s.testAuthor, s.preBuild));
+		await s.preBuild.waitUntilSettled();
+		await waitUntil(
+			() => s.f.service.status(s.run.task_id, s.f.cwd).agents.find(a => a.node_id === "implementer")?.execution === "blocked",
+			`${badCase} implementer blocked`,
+		);
+		const st = s.f.service.status(s.run.task_id, s.f.cwd);
+		const preState = st.agents.find(a => a.node_id === "pre-build-check")!;
+		assert.equal(preState.execution, "failed");
+		assert.match(preState.command_evidence?.stderr_excerpt ?? "", badCase === "already_green" ? /already passed/i : /setup|load error/i);
+		const implState = st.agents.find(a => a.node_id === "implementer")!;
+		assert.equal(implState.execution, "blocked", `${badCase} must block implementer admission`);
+		assert.equal(implState.result_status, undefined);
+	}
+
+	// 4. Defective test discovered inside loop exhausts revisions to needs_attention and is not rewritten
+	{
+		const defectiveTestSource = [
+			'import test from "node:test";',
+			'import assert from "node:assert/strict";',
+			'import { parseValue } from "../src/parser.ts";',
+			'test("defective impossible expectation", () => {',
+			'  assert.equal(parseValue("abc"), "IMPOSSIBLE_VALUE");',
+			'});',
+			"",
+		].join("\n");
+		const s = await launchCodeDroidFast(
+			"cdf-defective-loop",
+			{ "src/parser.ts": `export function parseValue(input: string): string { return input; }\n` },
+			draft => {
+				const verify = draft.agents.find(a => a.node_id === "verify-cmd");
+				if (verify?.decision) verify.decision.max_revisions = 1;
+			},
+		);
+		await s.scout.beforeStart();
+		await s.scout.complete({ status: "success", summary: "Scouted", detail: "" });
+		await s.testAuthor.beforeStart(notification(s.scout, s.testAuthor));
+		mkdirSync(join(s.f.cwd, "test"), { recursive: true });
+		writeFileSync(join(s.f.cwd, "test", "parser.test.ts"), defectiveTestSource);
+		await s.testAuthor.complete({
+			status: "success",
+			summary: "Wrote defective test",
+			detail: "",
+			outputs: {
+				test_files: ["test/parser.test.ts"],
+				regression_tests: [{ file: "test/parser.test.ts", test_name: "defective impossible expectation" }],
+			},
+		});
+		await s.preBuild.beforeStart(notification(s.testAuthor, s.preBuild));
+		await s.preBuild.waitUntilSettled();
+
+		await s.implementer.beforeStart(notification(s.preBuild, s.implementer));
+		writeFileSync(join(s.f.cwd, "src", "parser.ts"), `export function parseValue(input: string): string { return input.trim(); }\n`);
+		await s.implementer.complete({ status: "success", summary: "Attempt 1", detail: "" });
+		await s.verifyCmd.beforeStart(notification(s.implementer, s.verifyCmd));
+		await waitUntil(() => s.f.service.status(s.run.task_id, s.f.cwd).agents.find(a => a.node_id === "verify-cmd")?.last_verdict === "changes_requested", "defective attempt 1 reject");
+
+		await s.implementer.beforeStart(notification(s.verifyCmd, s.implementer));
+		writeFileSync(join(s.f.cwd, "src", "parser.ts"), `export function parseValue(input: string): string { return input.toUpperCase(); }\n`);
+		await s.implementer.complete({ status: "success", summary: "Attempt 2", detail: "" });
+		await s.verifyCmd.beforeStart(notification(s.implementer, s.verifyCmd));
+		await s.verifyCmd.waitUntilSettled();
+		await waitUntil(
+			() => s.f.service.status(s.run.task_id, s.f.cwd).agents.find(a => a.node_id === "acceptance-auditor")?.execution === "blocked",
+			"acceptance-auditor blocked after loop exhaustion",
+		);
+
+		const st = s.f.service.status(s.run.task_id, s.f.cwd);
+		assert.equal(st.outcome.state, "needs_attention");
+		assert.equal(st.agents.find(a => a.node_id === "verify-cmd")?.execution, "needs_attention");
+		assert.equal(st.agents.find(a => a.node_id === "acceptance-auditor")?.execution, "blocked");
+		assert.equal(
+			(await import("node:fs")).readFileSync(join(s.f.cwd, "test", "parser.test.ts"), "utf8"),
+			defectiveTestSource,
+			"defective test must never be rewritten by loop members",
+		);
+	}
+
+	// 5. Optional operator-added human Direction request (intervention) on acceptance-auditor validates & enables bootstrap_request_direction
+	{
+		const s = await launchCodeDroidFast(
+			"cdf-auditor-gate",
+			{ "src/parser.ts": `export function parseValue(input: string): string { return input; }\n` },
+			draft => {
+				const auditorNode = draft.agents.find(a => a.node_id === "acceptance-auditor");
+				assert.ok(auditorNode);
+				auditorNode.intervention = {
+					choices: [
+						{ choice_id: "accept_gaps", label: "Accept uncovered criteria" },
+						{ choice_id: "halt", label: "Stop run for follow-up" },
+					],
+				};
+			},
+		);
+		assert.ok(s.auditor.tools.has("bootstrap_request_direction"), "operator-added intervention must activate bootstrap_request_direction on acceptance-auditor");
+		assert.equal(s.auditor.config.decision, undefined, "acceptance-auditor remains non-decision");
+	}
 });
