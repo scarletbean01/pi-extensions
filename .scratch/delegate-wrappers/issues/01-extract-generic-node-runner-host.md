@@ -4,12 +4,12 @@
 
 **Blocked by:** None (can start immediately), once the factory-alignment P0 build and the P2 v10/v14 bumps are merged.
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] A generic runner host exists that loads an adapter by node kind; the command node is the only adapter and goes through it.
-- [ ] Runners declare static capabilities (launch mode, local-checkout access, loop revision mode, Steering-note support, Direction-request support, token telemetry, decision verdicts, external effects); the command adapter declares its current behavior and nothing else consults the kind name for these decisions.
-- [ ] No behavior change: the existing command-node, cancellation, settlement and fixture-chain tests pass unmodified, and persisted manifests/completions for command nodes are byte-compatible with before.
-- [ ] No new `WorkerCompletion` or SQLite version bump, and no new dispatcher tool; serialized dispatcher tool schemas gain zero bytes.
-- [ ] The Pi worker lifecycle loop is untouched.
-- [ ] Strict type-check passes against the zero-diagnostic baseline.
-- [ ] Behavior described in `bootstrap/README.md`, `bootstrap/HOST.md` and `docs/` is updated where this ticket changes it, and stale claims are removed.
+- [x] A generic runner host exists that loads an adapter by node kind; the command node is the only adapter and goes through it. (`bootstrap/node-runner.ts` loads from `DEFAULT_NODE_RUNNER_ADAPTERS` containing only `command: commandNodeAdapter`; `bootstrap/command-runner.ts` delegates through it; verified in `bootstrap/node-runner.test.ts`.)
+- [x] Runners declare static capabilities (launch mode, local-checkout access, loop revision mode, Steering-note support, Direction-request support, token telemetry, decision verdicts, external effects); the command adapter declares its current behavior and nothing else consults the kind name for these decisions. (`COMMAND_RUNNER_CAPABILITIES` in `bootstrap/node-runner-command.ts`, typed by `NodeRunnerCapabilities` in `bootstrap/node-runner-contract.ts`; `bootstrap/node-runner.ts` reads capabilities rather than `config.kind`.)
+- [x] No behavior change: the existing command-node, cancellation, settlement and fixture-chain tests pass unmodified, and persisted manifests/completions for command nodes are byte-compatible with before. (`command-node.test.ts`, `cancellation.test.ts`, `write-scope.test.ts`, `lanes.test.ts`, and `node-runner.test.ts` pass unmodified; `command-runner.ts` produces identical `v7` completion JSON and `command_evidence`.)
+- [x] No new `WorkerCompletion` or SQLite version bump, and no new dispatcher tool; serialized dispatcher tool schemas gain zero bytes. (`session-store.ts`, `factory-store.ts`, and tool schemas were untouched; `tools.test.ts` passes unmodified inside the deterministic suite.)
+- [x] The Pi worker lifecycle loop is untouched. (`bootstrap/worker.ts` has zero diff.)
+- [x] Strict type-check passes against the zero-diagnostic baseline. (`PI_BOOTSTRAP_TYPECHECK_PI_ROOT=... node bootstrap/run-tests.ts typecheck --strict` exited 0 with zero diagnostics.)
+- [x] Behavior described in `bootstrap/README.md`, `bootstrap/HOST.md` and `docs/` is updated where this ticket changes it, and stale claims are removed. (Updated `bootstrap/README.md`, `bootstrap/HOST.md`, and `docs/factory-guide.md` to document `command-runner.ts` delegating to `node-runner.ts` / `node-runner-command.ts` / `node-runner-contract.ts`.)
