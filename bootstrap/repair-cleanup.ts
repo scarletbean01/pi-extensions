@@ -53,6 +53,7 @@ import { contradictoryAdmissionReason, currentAttempt, handoffClaimPath, handoff
 import { verifyManagedBoundReviewPlan } from "./factory-requests.ts";
 import { effectiveDependencyPolicy, decideAdmission, executionFromResult } from "./outcomes.ts";
 import { releaseCheckoutObservationRun } from "./checkout-observation.ts";
+import { resolveRunnerCapabilities } from "./node-runner-capabilities.ts";
 
 const CLEANUP_SETTLE_HOLD_SLACK_MS = 250;
 
@@ -363,7 +364,11 @@ export async function closeOwnedEntries(
 		if (entry.status === "closed" || entry.status === "planned") continue;
 		try {
 			checkAbort(signal);
-			if ((entry.kind === "command" || entry.kind === "delegate") && !manifest.session_dir_removed) {
+			const caps = resolveRunnerCapabilities(entry);
+			// Generic runners publish process-group records for their subprocess completion channels.
+			const ownsExecution = !manifest.session_dir_removed &&
+				(caps?.completion_channel === "exit_code" || caps?.completion_channel === "stdout_stream");
+			if (ownsExecution) {
 				const attempt = attemptRecord(manifest, entry);
 				const graceMs = manifest.cancel_grace_ms ?? DEFAULT_CANCEL_GRACE_MS;
 				const stop = await stopCommandProcessGroup(deps, manifest, entry, attempt.key, attempt.expected, graceMs);
@@ -378,23 +383,24 @@ export async function closeOwnedEntries(
 					throw new Error(reason);
 				}
 			}
-			const closeResult = entry.kind === "delegate" ? undefined : await host.closeNode({
+			const closeResult = (caps?.launch_mode ?? "host_terminal") === "host_terminal" ? await host.closeNode({
 				run_id: manifest.task_id,
 				node_id: entry.node_id,
 				persona_name: entry.persona_name,
-				kind: entry.kind,
+				// Host ownership references only represent agent and command terminals.
+				kind: entry.kind === "delegate" ? undefined : entry.kind,
 				instance_id: entry.instance_id,
 				label: entry.label,
 				tab_id: entry.tab_id,
 				pane_id: entry.pane_id,
 				terminal_id: entry.terminal_id,
 				host_ref: entry.host_ref,
-			}, signal, discoveryContext);
+			}, signal, discoveryContext) : undefined;
 			if (closeResult?.outcome === "already_gone") {
 				manifest.cleanup_notes.push(closeResult.note);
 			}
 			entry.status = "closed";
-			if ((entry.kind === "command" || entry.kind === "delegate") && !manifest.session_dir_removed) {
+			if (ownsExecution) {
 				releaseOwnershipRecord(manifest, entry, new Date(deps.now()).toISOString(), true);
 			}
 			closed.push(entry.node_id);

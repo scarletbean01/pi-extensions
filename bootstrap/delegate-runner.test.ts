@@ -10,7 +10,10 @@ import { installFakeDelegateHarness } from "./test-support/delegate-adapter.ts";
 import type { Host, HostPreflightResult } from "./host.ts";
 import { executePreparedLaunch } from "./launch.ts";
 import { prepareDirectLaunch } from "./planning.ts";
-import { atomicJson, delay, expectationFor, parseCompletion, parseManifest, readJson, readyPath, resultPath, SessionStore } from "./session-store.ts";
+import { observeStatus } from "./observation.ts";
+import { addSteeringNote } from "./repair-cleanup.ts";
+import { readSteeringRecords } from "./steering.ts";
+import { atomicJson, delay, expectationFor, parseCompletion, parseManifest, parseWorkerReady, processAlive, readJson, readyPath, resultPath, SessionStore } from "./session-store.ts";
 
 function tracerTest(name: string, run: (t: test.TestContext) => void | Promise<void>): void {
 	test(name, { skip: !supportsDelegateTranscripts() && "stub delegate requires /proc/self/fd" }, run);
@@ -51,12 +54,69 @@ tracerTest("direct launch needs no Host and saves a readable feature-triggered m
 	assert.equal(parseCompletion(readJson(path), expectationFor(manifest, entry)).result.status, "success");
 });
 
+// Detached headless runners are not owned by the test process; stop them before deleting their Ready record.
+function cleanDetachedDelegate(t: test.TestContext, cwd: string, store: SessionStore, taskId: string): void {
+	t.after(async () => {
+		try {
+			const manifest = store.list(1).find(run => run.task_id === taskId);
+			if (!manifest) return;
+			for (const entry of manifest.pane_manifest) {
+				if (entry.kind !== "delegate") continue;
+				const path = readyPath(manifest.session_dir, entry.instance_id);
+				if (!existsSync(path)) continue;
+				const ready = parseWorkerReady(readJson(path));
+				if (processAlive(ready)) {
+					try { process.kill(ready.pid, "SIGKILL"); }
+					catch (error) { if (processAlive(ready)) throw error; }
+				}
+				const deadline = Date.now() + 2000;
+				while (processAlive(ready) && Date.now() < deadline) await delay(10);
+				assert.equal(processAlive(ready), false, `detached runner ${ready.pid} survived teardown`);
+			}
+		} finally {
+			rmSync(cwd, { recursive: true, force: true });
+		}
+	});
+}
+
+tracerTest("a live stub delegate rejects steering at submission without queuing a note", async t => {
+	const cwd = mkdtempSync(join(tmpdir(), "delegate-steering-"));
+	const taskId = "delegate-steering";
+	const env = { ...process.env, PI_BOOTSTRAP_TEST_DELEGATE: "1", PI_COMS_DIR: join(cwd, "coms"), PATH: `${cwd}:${process.env.PATH}` };
+	const store = new SessionStore(join(cwd, "index"));
+	cleanDetachedDelegate(t, cwd, store, taskId);
+	const noHost = () => { throw new Error("headless run must not contact Host"); };
+	const deps = {
+		env, store, home: cwd, execPath: process.execPath, extensionDir: resolve(import.meta.dirname, ".."), now: Date.now,
+		checkHostAvailable: noHost, selectAndPreflightHost: noHost, assertNotFactoryRequestId: () => {}, dispatcher: () => undefined,
+		isFactoryManagedRun: () => false, reconcileRun: () => store.load(taskId), persistPreReleaseCancel: () => {},
+		closeOwnedEntries: noHost, defaultCoordinationPath: () => join(cwd, "coordination"), snapshotFileHashCache: new Map(),
+	};
+	installFakeDelegateHarness(cwd);
+	const prepared = prepareDirectLaunch(deps, { topology: "graph", project_cwd: cwd, task: "steering trace", ready_timeout_ms: 5000,
+		agents: [{ kind: "delegate", node_id: "external", sub_task: "trace", delegate: { harness: "claude", inactivity_s: 2 } }],
+	});
+	const sessionDir = join(cwd, ".pi", "agent-sessions", taskId);
+	atomicJson(join(cwd, "script.json"), { sessionDir, lines: [], exitCode: 0, hang: true });
+	await executePreparedLaunch(deps, { ...prepared, taskId });
+	const entry = store.load(taskId).pane_manifest[0];
+	try {
+		assert.equal(observeStatus(deps, taskId).agents[0].process_state, "alive");
+		assert.throws(() => addSteeringNote(deps, taskId, "external", "do not queue"), /runtime does not support steering notes/);
+		assert.deepEqual(readSteeringRecords(sessionDir).notes, []);
+	} finally {
+		// Allow the watchdog to stop the harness before tearing down its runner.
+		const deadline = Date.now() + 5000;
+		while (!existsSync(resultPath(sessionDir, entry.instance_id)) && Date.now() < deadline) await delay(25);
+	}
+});
+
 tracerTest("a command review can reject a delegate, which starts a fresh harness with bounded feedback and its own transcript", async t => {
 	const cwd = mkdtempSync(join(tmpdir(), "delegate-revision-"));
-	t.after(() => rmSync(cwd, { recursive: true, force: true }));
 	const taskId = "delegate-revision";
 	const env = { ...process.env, PI_BOOTSTRAP_TEST_DELEGATE: "1", PI_COMS_DIR: join(cwd, "coms"), PATH: `${cwd}:${process.env.PATH}` };
 	const store = new SessionStore(join(cwd, "index"));
+	cleanDetachedDelegate(t, cwd, store, taskId);
 	const unexpected = () => { throw new Error("unexpected Host operation"); };
 	const preflight: HostPreflightResult = { backend: "herdr", workspace_id: "test" };
 	const launched: string[] = [];
@@ -221,9 +281,11 @@ tracerTest("a failed or missing terminal event is a failure even when the harnes
 	for (const lines of [
 		[JSON.stringify({ type: "result", subtype: "success", is_error: true, summary: "auth failed", error_class: "authentication" })],
 		["{invalid"],
+		[],
 		[JSON.stringify({ type: "result", subtype: "success", summary: "invalid outputs", outputs: [] })],
 	]) {
 		const f = run(t, lines, 0);
 		assert.equal(f.completion.result.status, "failure");
+		if (lines.length === 0) assert.equal(f.completion.delegate_evidence?.error_class, "protocol");
 	}
 });

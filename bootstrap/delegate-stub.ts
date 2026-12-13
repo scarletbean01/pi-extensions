@@ -3,7 +3,7 @@ import { formatAuthoritativeBrief, formatPeerDataSection, readUpstreamIndex, tru
 import { existsSync } from "node:fs";
 import { sourceExpectation, sourceKey, sourceNode, verifyStandaloneTaskInput } from "./node-admission.ts";
 import { attemptNumber, reviewLoopFor } from "./review-loop.ts";
-import { parseCompletion, readRegularJsonNoSymlink, resultPath, type BootstrapResult } from "./session-store.ts";
+import { parseCompletion, readRegularJsonNoSymlink, resultPath, type BootstrapResult, type NodeKind } from "./session-store.ts";
 import { buildCommandEnv } from "./node-runner-command.ts";
 import type { NodeRunnerAdapter } from "./node-runner-contract.ts";
 import { delegateRecord, tokenCount, type DelegateEvidence } from "./delegate-evidence.ts";
@@ -13,6 +13,11 @@ import { requireDelegateTranscripts } from "./delegate-transcript.ts";
 export const STUB_DELEGATE_FLAG = "PI_BOOTSTRAP_TEST_DELEGATE";
 const STUB_AUTH_ENV = ["BOOTSTRAP_STUB_AUTH"];
 const capabilities = Object.freeze({ ...DELEGATE_CAPABILITIES.claude, loop_revision_mode: "clean_slate", steering_notes: false, decision_verdicts: false, native_schema_output: false, direct_coms_handoff: true } as const);
+// Until real adapters are registered, every launchable delegate uses this runtime.
+export function resolveStubDelegateCapabilities(node: { kind?: NodeKind }): typeof capabilities | undefined {
+	return node.kind === "delegate" ? capabilities : undefined;
+}
+
 const text = (value: unknown) => typeof value === "string" && value.length > 0 ? value : null;
 
 export const stubDelegateAdapter: NodeRunnerAdapter = {

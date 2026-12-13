@@ -131,6 +131,7 @@ export interface SteeringNodeState {
 	process_state?: "alive" | "exited" | "unknown";
 	resource_status?: AgentLaunch["status"];
 	steering_capable?: boolean;
+	runtime_steering_notes?: boolean;
 }
 
 export interface SteeringDisplayNote {
@@ -702,7 +703,10 @@ export function resolveNodeSteerability(
 		const label = run.outcome_state ?? "settled";
 		return { steerable: false, stateLabel: label, reason: `Run has already settled (${label}) and cannot accept steering notes` };
 	}
-	if (!(options.resolveCapabilities ?? resolveRunnerCapabilities)(node)?.steering_notes) {
+	if (node.runtime_steering_notes === false) {
+		return { steerable: false, stateLabel: "unsupported", reason: `Node "${node.node_id}" runtime does not support steering notes` };
+	}
+	if (!(node.runtime_steering_notes ?? (options.resolveCapabilities ?? resolveRunnerCapabilities)(node)?.steering_notes)) {
 		const kind = node.kind ?? "agent";
 		const label = kind[0].toUpperCase() + kind.slice(1);
 		return { steerable: false, stateLabel: kind, reason: `Node "${node.node_id}" is a ${kind} node; ${label} nodes cannot receive steering notes` };

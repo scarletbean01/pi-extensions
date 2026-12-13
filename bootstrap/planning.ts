@@ -15,7 +15,7 @@ import { DEFAULT_CANCEL_GRACE_MS, DEFAULT_DEPENDENCY_WAIT_MS, DEFAULT_LIVENESS_M
 import { mergeBriefConstraints, type LearnedConstraintsSnapshot, type LearnedConstraintsSummary } from "./constraints.ts";
 import { canonicalJson, resolvePublishableRequiredArtifactPath, resolveStandaloneRequiredArtifactPath, validateOutputContractSyntax, type OutputContract } from "./contracts.ts";
 import { planDecisions, validateGraphLimits, type DecisionPlan, type PlannedDecision, type RequestedDecision } from "./decisions.ts";
-import { STUB_DELEGATE_FLAG, stubDelegateAdapter } from "./delegate-stub.ts";
+import { resolveStubDelegateCapabilities, STUB_DELEGATE_FLAG, stubDelegateAdapter } from "./delegate-stub.ts";
 import { requireDelegateTranscripts } from "./delegate-transcript.ts";
 import { normalizeDelegateConfig, type DelegateConfig, type DelegatePlanOptions } from "./delegate-config.ts";
 import { resolveRunnerCapabilities } from "./node-runner-capabilities.ts";
@@ -991,7 +991,10 @@ export function preparePlan(
 	const learnedConstraints = launchEvidence.learned_constraints;
 	const decisionPlan = planDecisions(request, nodes, projectLimits, globalLimits);
 	for (const node of nodes) {
-		if (node.kind === "delegate" && decisionPlan?.decisions.has(node.node_id)) throw new Error(`Node ${node.node_id}: stub delegate has no native_schema_output`);
+		const stubCaps = resolveStubDelegateCapabilities(node);
+		if (stubCaps && (!stubCaps.decision_verdicts || !stubCaps.native_schema_output) && decisionPlan?.decisions.has(node.node_id)) {
+			throw new Error(`Node ${node.node_id}: stub delegate has no native_schema_output`);
+		}
 		if (node.intervention?.choices.some(choice => choice.route) && !decisionPlan?.decisions.has(node.node_id)) {
 			throw new Error(`Node ${node.node_id}: only an intervention-enabled decision node may offer routing choices`);
 		}
@@ -1083,7 +1086,7 @@ export function preparePlan(
 	}
 	const commandNodeBinary = hasCommandNode || hasDelegateNode ? resolveNodeBinary(deps.env, deps.execPath, cwd) : "";
 	const piBinary = hasAgentNode ? executableOnPath("pi", deps.env) : "";
-	if (hasAgentNode || hasCommandNode) deps.checkHostAvailable(false);
+	if (nodes.some(node => (resolveRunnerCapabilities(node)?.launch_mode ?? "host_terminal") === "host_terminal")) deps.checkHostAvailable(false);
 	// The worker instance is derived from the node (unique), never from the persona (which may repeat).
 	const instances = mapped.map(({ node }, i) => instanceForNode(node.node_id, i));
 	const instanceByNodeId = new Map(mapped.map(({ node }, i) => [node.node_id, instances[i]]));

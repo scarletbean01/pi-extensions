@@ -888,7 +888,6 @@ export function createNodeRunnerDriver(
 			...(cancelErrorReason ? { cancelErrorReason } : {}),
 			survivingGroup,
 		};
-		const transcriptRef = transcript?.finish();
 		const evidence = adapter.buildEvidence?.(config, invocation, processOutcome);
 
 		if (survivingGroup) {
@@ -897,6 +896,14 @@ export function createNodeRunnerDriver(
 		} else if (cancelErrorReason) {
 			settleCheckoutObservation(config);
 		}
+		const transcriptRef = (() => {
+			try { return transcript?.finish(); }
+			catch (error) {
+				// Preserve the surviving-writer outcome even when the transcript cannot be verified.
+				if (!survivingGroup) throw error;
+				return undefined;
+			}
+		})();
 		if (cancelErrorReason) {
 			return { cancelErrorReason, evidence };
 		}
