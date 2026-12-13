@@ -1409,7 +1409,6 @@ export function createCommandDriver(configPath: string, options: CommandDriverOp
 			}
 		}
 
-
 		const key = activeKey(config);
 		const path = resultPath(config.session_dir, key);
 		try {

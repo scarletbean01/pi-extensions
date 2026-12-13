@@ -269,6 +269,11 @@ test("checkout-exclusive observation docs describe cooperative physical-checkout
 	assert.match(graphSpec, /physical-checkout admission guard across participating Direct and factory runs/i);
 	assert.match(graphSpec, /cooperation among participating runs, not a filesystem sandbox/i);
 	assert.doesNotMatch(factoryGuide, /until checkout-exclusive observation lands/i);
+	for (const document of [readme, host, graphSpec, factoryGuide]) {
+		assert.match(document, /waits have no fixed deadline/i);
+		assert.match(document, /bootstrap-checkout-observation\/<sha256\(dev:ino\)>\.json/);
+		assert.match(document, /atomically remov(?:e|ing) only (?:that|the) stale (?:record|entry)/i);
+	}
 });
 
 test("RELEASE-NOTES cover graphs, review loops, v6 compatibility, known limitations and drop old disabled claims", () => {

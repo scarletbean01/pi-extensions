@@ -24,6 +24,7 @@ export interface CheckoutObservationRequest {
 	cooperationGroup?: string;
 	hasLaneBaseline?: boolean;
 	ready?: () => boolean;
+	/** Optional bounded-wait override; omitted in production so admission waits indefinitely until released or cancelled. */
 	waitMs?: number;
 	signal?: AbortSignal;
 	/** Alternate local registry root for isolated coordination-seam tests. */
@@ -153,7 +154,7 @@ function compact(path: string): CheckoutLeaseRecord[] {
 	const now = readLeases(path).filter(record => {
 		if (processGroupIsAlive(record) || (!record.parked && ownerIsAlive(record))) return true;
 		const retained = writerMayBeActive(record) || (record.cooperation_group && !loopFinalized(record));
-			return retained && !factoryRetired(record);
+		return retained && !factoryRetired(record);
 	});
 	if (now.length === 0) {
 		try { rmSync(path, { force: true }); } catch { /* another transaction may already have removed it */ }
@@ -226,9 +227,20 @@ export async function acquireCheckoutObservation(request: CheckoutObservationReq
 	const markContinuity = (continuityLost: boolean) => {
 		if (markerPath) atomicJson(markerPath, { version: 1, run_id: request.runId, cooperation_group: request.cooperationGroup, checkout, continuity_lost: continuityLost });
 	};
-	const deadline = Date.now() + (request.waitMs ?? 15 * 60_000);
+	const deadline = request.waitMs === undefined ? undefined : Date.now() + request.waitMs;
+	const waitError = (message: string, holders: CheckoutLeaseRecord[]) => {
+		const holder = holders.length
+			? holders.map(record => `run_id=${record.run_id}, node_id=${record.node_id}, instance_id=${record.instance_id}`).join("; ")
+			: "no currently conflicting registry holder";
+		return new Error(`${message} in ${request.projectCwd}; holder: ${holder}; registry: ${path}`);
+	};
+	const currentHolders = () => withSyncRunLock(key, () => {
+		const leases = compact(path);
+		persist(path, leases);
+		return leases.filter(lease => conflicts(candidate, lease));
+	});
 	for (;;) {
-		if (request.signal?.aborted) throw new Error("Bootstrap cancelled");
+		if (request.signal?.aborted) throw waitError("Bootstrap cancelled while waiting for checkout observation", currentHolders());
 		const admitted = (request.ready?.() ?? true) && withSyncRunLock(key, () => {
 			const leases = compact(path);
 			if (leases.some(lease => conflicts(candidate, lease))) {
@@ -253,8 +265,14 @@ export async function acquireCheckoutObservation(request: CheckoutObservationReq
 			return true;
 		});
 		if (admitted) break;
-		if (Date.now() >= deadline) throw new Error(`Timed out waiting for checkout observation window in ${request.projectCwd}`);
-		await delay(50, request.signal);
+		if (deadline !== undefined && Date.now() >= deadline) {
+			throw waitError("Timed out waiting for checkout observation window", currentHolders());
+		}
+		try { await delay(50, request.signal); }
+		catch (error) {
+			if (request.signal?.aborted) throw waitError("Bootstrap cancelled while waiting for checkout observation", currentHolders());
+			throw error;
+		}
 	}
 
 	let retainedForWriter = false;

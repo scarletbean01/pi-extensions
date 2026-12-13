@@ -13,7 +13,7 @@ import { formatAgentStates, formatPlan, formatReportDigest } from "./reporting.t
 import { buildMarkdownReport } from "./reporting.ts";
 import { atomicJson, collaborationModeOf, dispositionPath, dispositionRecord, failurePolicyOf, parseManifest, parseWorkerConfig, readJson, readyPath, resultPath, type Disposition, type WorkerConfig } from "./session-store.ts";
 import { computeOwnershipSchedule, failFastPath, normalizeOwnershipPaths, ownershipPath, parseFailFastRecord, parseOwnershipRecord, pathsOverlap } from "./ownership.ts";
-import { acquireCheckoutObservation, releaseCheckoutObservationAttempt, riskLaneCooperationGroup, type CheckoutObservationMode } from "./checkout-observation.ts";
+import { acquireCheckoutObservation, releaseCheckoutObservationAttempt, releaseCheckoutObservationRun, riskLaneCooperationGroup, type CheckoutObservationMode } from "./checkout-observation.ts";
 import { processStartTime } from "./session-store.ts";
 
 const typeboxUrl = `data:text/javascript,${encodeURIComponent('export const Type = new Proxy({}, {get: (_, name) => (...args) => ({kind: name, args})});')}`;
@@ -247,7 +247,7 @@ test("checkout observation is physical-path keyed, preserves nonexclusive concur
 	sharedB.release();
 
 	const exclusive = await acquire(firstCheckout, "exclusive", "exclusive", 120, "risk-loop");
-	await assert.rejects(acquire(alias, "blocked", "shared"), /Timed out waiting for checkout observation window/);
+	await assert.rejects(acquire(alias, "blocked", "shared"), /Timed out waiting for checkout observation window.*run_id=run-exclusive.*node_id=exclusive.*instance_id=exclusive/);
 	const unrelated = await acquire(secondCheckout, "unrelated", "exclusive");
 	assert.equal(unrelated.valid(), true);
 	unrelated.release();
@@ -326,6 +326,48 @@ test("lost checkout continuity is surfaced and exact settlement releases a retai
 	rmSync(registryFile);
 	const recovered = await acquireCheckoutObservation({ ...loopRequest, nodeId: "review", instanceId: "review", attemptId: "review.1" });
 	assert.match(recovered.observationError() ?? "", /continuity was lost/, "a missing group guard makes later observation unknown");
+});
+
+test("checkout admission has no fixed deadline, reports its holder, and stale parked guards can be cleared", async t => {
+	const root = mkdtempSync(join(tmpdir(), "bootstrap-checkout-long-wait-"));
+	const checkout = join(root, "checkout");
+	const sessionDir = join(root, "missing-session");
+	const registryDirectory = join(root, "registry");
+	mkdirSync(checkout, { recursive: true });
+	mkdirSync(sessionDir, { recursive: true });
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const holder = await acquireCheckoutObservation({
+		projectCwd: checkout, sessionDir, runId: "abandoned-run", nodeId: "risk-review", instanceId: "review-instance",
+		attemptId: "review.1", mode: "exclusive", cooperationGroup: "risk-lane:abandoned-run:build:review", registryDirectory,
+	});
+	rmSync(sessionDir, { recursive: true, force: true });
+	const waiting = acquireCheckoutObservation({
+		projectCwd: checkout, runId: "waiting-run", nodeId: "warning-reader", instanceId: "reader-instance",
+		attemptId: "reader.1", mode: "shared", registryDirectory,
+	});
+	const outcome = waiting.then(lease => { lease.release(); return "admitted"; }, () => "rejected");
+	await new Promise(resolve => setTimeout(resolve, 20));
+	const originalNow = Date.now;
+	Date.now = () => originalNow() + 16 * 60_000;
+	try {
+		assert.equal(await Promise.race([outcome, new Promise<string>(resolve => setTimeout(() => resolve("still waiting"), 80))]), "still waiting");
+		holder.park();
+		holder.release();
+		await assert.rejects(acquireCheckoutObservation({
+			projectCwd: checkout, runId: "another-run", nodeId: "another-node", instanceId: "another-instance",
+			attemptId: "another.1", mode: "shared", waitMs: 0, registryDirectory,
+		}), /run_id=abandoned-run.*node_id=risk-review.*instance_id=review-instance.*registry: .*\.json/);
+		releaseCheckoutObservationRun({ projectCwd: checkout, sessionDir, runId: "abandoned-run", releaseGroups: true, registryDirectory });
+		const recovered = await acquireCheckoutObservation({
+			projectCwd: checkout, runId: "recovered-run", nodeId: "reader", instanceId: "reader",
+			attemptId: "reader.1", mode: "shared", waitMs: 120, registryDirectory,
+		});
+		recovered.release();
+	} finally {
+		Date.now = originalNow;
+		holder.release();
+	}
+	assert.equal(await outcome, "admitted");
 });
 
 test("checkout admission waits are abortable without admitting work", async t => {
