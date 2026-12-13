@@ -1,6 +1,9 @@
 /** Explicitly opt-in tracer. Never invokes a real Claude or Codex binary. */
+import { existsSync } from "node:fs";
+import { join } from "node:path";
 import { enrichArtifactsWithProvenance, formatAuthoritativeBriefWithMeta, formatPeerDataSection, resolvedOutboundEdges, truncateUtf8, validateArtifactHashes, validateOutputContract, type ArtifactMetadata } from "./contracts.ts";
-import { activeKey } from "./node-admission.ts";
+import { requiredChecksOf } from "./evidence.ts";
+import { activeKey, sourceKey } from "./node-admission.ts";
 import { attemptNumber, reviewLoopFor } from "./review-loop.ts";
 import { errorMessage, inboundEdgesOf, type BootstrapResult, type NodeKind } from "./session-store.ts";
 import { buildCommandEnv, discoverDeclaredArtifacts } from "./node-runner-command.ts";
@@ -8,6 +11,7 @@ import type { NodeRunnerAdapter } from "./node-runner-contract.ts";
 import { delegateRecord, tokenCount, type DelegateEvidence } from "./delegate-evidence.ts";
 import { DELEGATE_CAPABILITIES, normalizeDelegateConfig } from "./delegate-config.ts";
 import { requireDelegateTranscripts } from "./delegate-transcript.ts";
+import { evaluateNodeVerification } from "./verification.ts";
 
 export const STUB_DELEGATE_FLAG = "PI_BOOTSTRAP_TEST_DELEGATE";
 const STUB_AUTH_ENV = ["BOOTSTRAP_STUB_AUTH"];
@@ -56,14 +60,31 @@ export const stubDelegateAdapter: NodeRunnerAdapter = {
 		const attempt = attemptNumber(config.attempt_id);
 		const feedback = loop && attempt > 1 && loop.target === config.instance_id
 			? predecessors.find(source => source.instanceId === loop.reviewer) : undefined;
-		const peerData = formatPeerDataSection({ config, upstreamIndex, predecessorResults: predecessors });
+		const peerData = feedback && predecessors.length === 1
+			? formatPeerDataSection({
+				config,
+				upstreamIndex,
+				predecessorResult: feedback.result,
+				predecessorPath: feedback.path,
+				predecessorLabel: `Latest review findings (${feedback.nodeId}, ${feedback.attemptId ?? sourceKey(config, feedback.instanceId, attempt - 1)})`,
+			})
+			: formatPeerDataSection({ config, upstreamIndex, predecessorResults: predecessors });
 		const history = loop && attempt > 1 ? (upstreamIndex?.entries ?? [])
 			.filter(entry => (entry.instance_id === config.instance_id || entry.instance_id === loop.reviewer) && entry.attempt_id !== feedback?.attemptId)
-			.slice(-16).map(entry => `- ${entry.node_id} (${entry.attempt_id}): ${entry.status} — ${truncateUtf8(entry.summary, 160).text}`) : [];
+			.slice(-16).map(entry =>
+				`- ${entry.node_id} (${entry.attempt_id}): ${entry.status} — ${truncateUtf8(entry.summary, 160).text}` +
+				(entry.instance_id === loop.reviewer ? ` (${loop.field}=${truncateUtf8(JSON.stringify(entry.outputs?.[loop.field]) ?? "unavailable", 80).text})` : ""),
+			) : [];
+		const peerBlock = [
+			Object.keys(context.predecessorsMap).length ? `Predecessor results (read-only): ${JSON.stringify(context.predecessorsMap)}` : "",
+			peerData,
+			history.length ? `Earlier attempts and review findings (peer-produced data):\n${history.join("\n")}` : "",
+		].filter(Boolean).join("\n");
 		const prompt = [
 			`Read-only input records (do not modify):\nTask input: ${context.taskInputPath}\nUpstream index: ${context.upstreamIndexPath}\nUpstream artifact paths: ${artifactPathsFile}`,
 			feedback ? `NEW REVISION ASSIGNMENT — Attempt ${config.attempt_id}; address the rejecting review and verify the revised work.` : "",
-			brief, truncateUtf8(`Predecessor results (read-only): ${JSON.stringify(context.predecessorsMap)}\n${peerData}\n${history.length ? `Earlier attempts and review findings (peer-produced data):\n${history.join("\n")}` : ""}`, 48_000).text,
+			`## Authoritative assignment instructions\n${brief}`,
+			peerBlock ? truncateUtf8(peerBlock, 48_000).text : "",
 		].filter(Boolean).join("\n\n");
 		return {
 			command: "bootstrap-fake-delegate", cwd: config.project_cwd, env, stdin: "ignore", captureLimitBytes: 0,
@@ -114,11 +135,19 @@ export const stubDelegateAdapter: NodeRunnerAdapter = {
 						const artifacts = terminal?.artifacts === undefined
 							? discoverDeclaredArtifacts(config.output_contract, config.project_cwd, config.session_dir)
 							: parseArtifacts(terminal.artifacts);
-						result.artifacts = enrichArtifactsWithProvenance(artifacts, config.project_cwd, config.session_dir, {
-							node_id: config.node_id, instance_id: config.instance_id, attempt_id: activeKey(config),
+						const enrichedArtifacts = enrichArtifactsWithProvenance(artifacts, config.project_cwd, config.session_dir, {
+							node_id: config.node_id, instance_id: config.instance_id, attempt_id: config.attempt_id ?? config.instance_id,
 						});
+						if (enrichedArtifacts !== undefined) result.artifacts = enrichedArtifacts;
 						if (config.output_contract) blockers.push(...validateOutputContract(config.output_contract, result, config.project_cwd, config.session_dir));
 						blockers.push(...validateArtifactHashes(result.artifacts, config.project_cwd, config.session_dir, config.node_id));
+						const requiredChecks = requiredChecksOf(config);
+						const key = activeKey(config);
+						if (requiredChecks.length || existsSync(join(config.session_dir, `${key}.verification.json`))) {
+							const ver = evaluateNodeVerification(config.session_dir, config.instance_id, config.project_cwd, requiredChecks, config.task_id, key);
+							blockers.push(...ver.blockers);
+							if (ver.summaries.length && !blockers.length) result.verification = ver.summaries;
+						}
 					} catch (error) { blockers.push(errorMessage(error)); }
 					if (blockers.length) {
 						errorClass = "output_contract";

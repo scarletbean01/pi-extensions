@@ -551,7 +551,7 @@ export function createNodeRunnerDriver(
 			upstreamIndexPath: upstreamIndexPath(config.session_dir),
 			predecessorsMap,
 			baseEnv: caps.launch_mode === "headless_process" ? env : process.env,
-			...(config.kind === "delegate" ? { delegateInputs: materializeDelegateInputs(config, key, delegateSources) } : {}),
+			...(config.kind === "delegate" ? { delegateInputs: materializeDelegateInputs(config, key, delegateSources, authoritativeBrief) } : {}),
 		});
 		const initialInvocation = config.kind === "delegate" ? undefined : buildInvocation();
 
@@ -678,7 +678,13 @@ export function createNodeRunnerDriver(
 			throw new Error(`${label} process group record already exists for ${key}`);
 		}
 
-		const invocation = initialInvocation ?? buildInvocation();
+		let invocation: ReturnType<typeof buildInvocation>;
+		try {
+			invocation = initialInvocation ?? buildInvocation();
+		} catch (error) {
+			releaseCheckoutObservation();
+			throw error;
+		}
 		const startedIso = new Date().toISOString();
 		const startMs = Date.now();
 		started = true;
