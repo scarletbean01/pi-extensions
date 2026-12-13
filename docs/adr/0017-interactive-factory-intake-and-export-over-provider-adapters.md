@@ -1,0 +1,32 @@
+# Interactive, human-confirmed factory intake and export over the Provider adapter
+
+The factory perimeter needs a way to turn an external issue, pull request, or failed CI run into a **Factory input**, and a way to send a settled run's evidence back to the code host. We add two interactive `/factory` subcommands, `/factory intake` and `/factory export`, that reuse the in-process **Provider adapter** from [ADR 0016](0016-provider-adapters-and-gated-external-mutations-for-cicd-nodes.md) and go through the same human-confirmed, fenced path as `/factory submit`. We do not build external scripts, polling, webhooks, or a boundary Node kind.
+
+## Decisions
+
+- **Shape:** `/factory intake <factory-id> <provider-ref>` and `/factory export <factory-id> <reference>` are interactive managing-session commands, blocked in worker sessions like `/factory submit`. No model-facing tool exists for either and `factory_inspect` stays read-only. Neither is a **Node**; in-graph publication stays with the `draft_pr` and `review_bundle` nodes of ADR 0016, and export covers what only exists after settlement (the receipt, the final report, outcome linkage).
+- **Posture:** explicit pull only. No polling, webhook, or event ingestion in revision 1. Intake uses the read-only token and export the write token from ADR 0016, scoped per command and never exposed to agents or **Delegate nodes**. Intake confirms by the human editing and submitting the prefilled brief in the existing plain-text editor (cancel records nothing); export shows the exact PR body, comment text, and target PR and sends only on explicit confirmation.
+- **Intake brief:** a fixed provenance header (provider, repository, item kind and number, URL, content digest, fetch time), then title, body, and label names verbatim, with the body marked as untrusted external text. Acceptance criteria are preserved by copying the body unmodified, never extracted or summarized. The 16 KiB brief limit is never exceeded silently: an oversized item is shown in the editor for the human to trim.
+- **Submission reference:** content-addressed, within the 256-byte limit: issue `gh:<repo_id>:issue:<id>:<digest>` (digest over canonical title, body, labels); PR `gh:<repo_id>:pr:<number>:<head_sha>:<digest>`; failed CI run `gh:<repo_id>:run:<run_id>:<run_attempt>`. Unchanged content yields the same reference and so the original receipt; an edit yields a new reference and a new input.
+- **Superseding:** when a new reference arrives for an item with an older input still waiting, intake tells the operator and offers `/factory discard` for the older one; discard stays an explicit human confirmation, never automatic. An older input already running or settled is untouched and the new input queues behind it.
+- **Provenance:** held only in the brief header and the reference prefix; the `factory_inputs` row gains no column.
+- **Comment-trigger guard:** posting any comment (export summary comment, and the in-graph `review_bundle` node) is refused unless a preflight confirms the default branch's workflow files declare no `issue_comment` or review-comment triggers; an unreadable workflow set fails closed. PR-body updates post no comment and need no such check. This extends the hard guardrail against unattended comment-triggered deploys.
+- **Export eligibility and contents:** only after the input has settled or been cleared; an unsettled external **Settlement** axis refuses export. A failed or blocked run may export, labelled with its outcome. The size-capped bundle holds the dynamic read-only report, a diff summary, `command_evidence` summaries, the **Risk lane** summary, the `review-droid` and `acceptance-auditor` structured outputs, and the settlement receipt reference.
+- **Export target and writes:** it attaches to the pull request recorded by the run's `draft_pr` node (from its `cicd_evidence` remote references). It never pushes and never creates a branch; with no recorded PR it refuses. It updates one marker-delimited evidence section in the PR body and one marker-identified summary comment (subject to the guard above), keyed by factory id and input reference, never deleting foreign content; an unchanged bundle digest is a no-op. `--out <file>` or `--dry-run` writes the bundle as JSON and makes no network call.
+- **Telemetry linkage:** one SQLite bump, v15, adds an append-only `factory_input_exports` table (input id, monotonic sequence, provider, remote references, bundle digest, human `recorded_by`, record digest). v14 stores stay readable on read-only paths and migrate forward on the first explicit write. `/factory outcome` shows the exported PR link and may show its provider state as a read-only hint when a read token is available. Outcome records remain human-only statements; nothing auto-records `merged`, `reverted`, or an escaped defect. `/factory receipt` and `/factory inspect` show export records, and `/factory metrics` may count exports without changing any existing metric.
+- **Budget:** no new dispatcher tool, no new `factory_inspect` action, and zero added dispatcher schema bytes.
+
+## Considered options
+
+- **Thin external CLI scripts (the P4 sketch).** Rejected: admission is human-only and interactive, so an external script would need a new mutation channel, and the in-process **Provider adapter** already exists.
+- **Dedicated boundary Nodes attached to a Factory definition version.** Rejected: intake happens before a run exists and export after settlement, so neither fits inside a Run graph.
+- **Polling or webhook intake.** Rejected for revision 1: it makes unattended admission possible and conflicts with the no-unattended-autofix guardrail.
+- **Provenance in new `factory_inputs` columns.** Rejected: brief header plus reference prefix answers every lookup without a schema change.
+- **Export that pushes or creates the PR.** Rejected: the `draft_pr` node is the one accountable publisher, and export must not duplicate its authority.
+
+## Consequences
+
+- ADR 0016 is amended: `review_bundle` takes the comment-trigger preflight, and the cicd-nodes tickets and spec reflect it.
+- Intake and export reuse the Provider adapter, so a second provider needs no change here beyond its adapter.
+- v15 is the first factory SQLite bump after P2's v14 and sits behind this track's own spec.
+- Hierarchical or non-GitHub intake sources (Linear, Jira) are possible later through new adapters and are not in revision 1.

@@ -54,6 +54,14 @@ _Avoid_: Run launch, node admission
 An identifier for one intended submission to a factory, reused when checking or retrying that submission.
 _Avoid_: Input ID, run ID
 
+**Factory intake**:
+A human-confirmed command that turns an external issue, pull request, or failed CI run into a **Factory input** with a content-addressed **Submission reference**.
+_Avoid_: Import, sync, webhook ingestion
+
+**Factory export**:
+A human-confirmed command that sends a settled **Factory input**'s evidence to the code host, attached to the pull request its run recorded.
+_Avoid_: Publish, deploy, push
+
 **Launch attempt**:
 One try to start a run for a factory input. It can end before any node is allowed to execute.
 _Avoid_: Node attempt, run retry

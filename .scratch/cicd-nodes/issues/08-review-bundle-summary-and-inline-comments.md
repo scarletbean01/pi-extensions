@@ -12,6 +12,7 @@
 - [ ] The node never deletes or edits comments it did not create.
 - [ ] Reviews are submitted with the comment-only event type; the adapter has no approve or request-changes operation.
 - [ ] The comment evidence content comes from upstream artifacts of the run (report, diff summary, command evidence), size-capped, and is not interpreted by the node.
+- [ ] Before posting any comment the node runs a comment-trigger preflight: it refuses (error class `comment_trigger_risk`, zero revisions) when the default branch's workflow files declare `issue_comment` or review-comment triggers, and fails closed when the workflow set cannot be read ([ADR 0017](../../../docs/adr/0017-interactive-factory-intake-and-export-over-provider-adapters.md)); tested with the fake.
 - [ ] The node requires an upstream approving Decision node (enforced by ticket 02 validation) and the write credential scope.
 - [ ] Tests via the fake: first post, re-post with no change, re-post with one changed comment, out-of-hunk fold, foreign comment untouched.
 - [ ] Behavior described in `bootstrap/README.md`, `bootstrap/HOST.md` and `docs/` is updated where this ticket changes it, and stale claims are removed.
