@@ -260,7 +260,6 @@ export function captureSnapshot(
 	const cache = options?.fileHashCache;
 	const maxCacheEntries = Math.max(1, options?.maxFileHashCacheEntries ?? MAX_SNAPSHOT_HASH_CACHE_ENTRIES);
 	const rootPrefix = root.endsWith(sep) ? root : `${root}${sep}`;
-	let readBuffer: Buffer | undefined;
 	let totalBytes = 0;
 	let fileCount = 0;
 	let totalStatBytes = 0;
@@ -364,7 +363,7 @@ export function captureSnapshot(
 		return undefined;
 	};
 
-	const walk = (dir: string, relDir: string, expectedDirStat: Stats): string | undefined => {
+	const walk = (dir: string, relDir: string, expectedDirStat: Stats, readBuffer: Buffer): string | undefined => {
 		const budgetErr = timeExceeded();
 		if (budgetErr) return budgetErr;
 
@@ -455,7 +454,7 @@ export function captureSnapshot(
 
 			if (stat.isDirectory()) {
 				if (matchers && !shouldDescendDir(relPosix, matchers)) continue;
-				const err = walk(full, relPosix, stat);
+				const err = walk(full, relPosix, stat, readBuffer);
 				if (err) return err;
 				continue;
 			}
@@ -488,6 +487,10 @@ export function captureSnapshot(
 					return `Concurrent mutation detected on symlink ${relPosix}`;
 				}
 				const targetBytes = Buffer.byteLength(target, "utf8");
+				if (targetBytes > maxBytes || totalBytes + targetBytes > maxBytes) {
+					return `Snapshot exceeded ${maxBytes} bytes`;
+				}
+				totalBytes += targetBytes;
 				const sha256 = createHash("sha256").update(target, "utf8").digest("hex");
 				files[relPosix] = {
 					kind: "symlink",
@@ -556,7 +559,7 @@ export function captureSnapshot(
 				while (true) {
 					const chunkTimeErr = timeExceeded();
 					if (chunkTimeErr) return chunkTimeErr;
-					const n = readSync(fd, readBuffer!, 0, readBuffer!.length, null);
+					const n = readSync(fd, readBuffer, 0, readBuffer.length, null);
 					if (n === 0) break;
 					bytesRead += n;
 					if (totalBytes + bytesRead > maxBytes) {
@@ -565,7 +568,7 @@ export function captureSnapshot(
 					if (bytesRead > stat.size) {
 						return `Concurrent mutation detected on ${relPosix}: file grew during read`;
 					}
-					hash.update(readBuffer!.subarray(0, n));
+					hash.update(readBuffer.subarray(0, n));
 					options?.onReadChunk?.(relPosix, full, chunkIndex++);
 				}
 				afterFdStat = fstatSync(fd);
@@ -639,8 +642,8 @@ export function captureSnapshot(
 
 	let walkError = rootWalkErr ?? statPrecheck(root, "", rootStat!);
 	if (!walkError) {
-		readBuffer = Buffer.allocUnsafe(READ_CHUNK_BYTES);
-		walkError = walk(root, "", rootStat!);
+		const readBuffer = Buffer.allocUnsafe(READ_CHUNK_BYTES);
+		walkError = walk(root, "", rootStat!, readBuffer);
 	}
 	if (walkError) {
 		return finish({

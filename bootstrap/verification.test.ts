@@ -1168,8 +1168,10 @@ test("stat-only pre-check enforces symlink target byte length, maxFiles, and max
 	const byteSnap = (() => {
 		let beforeReads = 0;
 		let readChunks = 0;
+		// a.txt is 5 bytes; target is 17 chars / 27 UTF-8 bytes.
+		// 5 + 17 = 22 <= 25 (char count would pass), 5 + 27 = 32 > 25 (UTF-8 bytes must fail).
 		const snap = captureSnapshot(project, undefined, {
-			maxBytes: 20,
+			maxBytes: 25,
 			onBeforeRead() { beforeReads++; },
 			onReadChunk() { readChunks++; },
 		});
@@ -1177,7 +1179,7 @@ test("stat-only pre-check enforces symlink target byte length, maxFiles, and max
 	})();
 	assert.equal(byteSnap.snap.complete, false);
 	assert.equal(byteSnap.snap.scope_kind, "unknown");
-	assert.equal(byteSnap.snap.reason, "Snapshot exceeded 20 bytes");
+	assert.equal(byteSnap.snap.reason, "Snapshot exceeded 25 bytes");
 	assert.equal(byteSnap.beforeReads, 0);
 	assert.equal(byteSnap.readChunks, 0);
 
@@ -1200,8 +1202,14 @@ test("stat-only pre-check enforces symlink target byte length, maxFiles, and max
 	const timeSnap = (() => {
 		let beforeReads = 0;
 		let readChunks = 0;
+		let ticks = 0;
+		// Stay within budget on start + root dir + first entry, then exceed budget mid-precheck.
 		const snap = captureSnapshot(project, undefined, {
-			maxTimeMs: 0,
+			maxTimeMs: 100,
+			nowMs() {
+				ticks++;
+				return ticks <= 3 ? 0 : 150;
+			},
 			onBeforeRead() { beforeReads++; },
 			onReadChunk() { readChunks++; },
 		});
@@ -1209,7 +1217,57 @@ test("stat-only pre-check enforces symlink target byte length, maxFiles, and max
 	})();
 	assert.equal(timeSnap.snap.complete, false);
 	assert.equal(timeSnap.snap.scope_kind, "unknown");
-	assert.equal(timeSnap.snap.reason, "Snapshot exceeded time budget (0ms)");
+	assert.equal(timeSnap.snap.reason, "Snapshot exceeded time budget (100ms)");
 	assert.equal(timeSnap.beforeReads, 0);
 	assert.equal(timeSnap.readChunks, 0);
+});
+
+test("full pass enforces symlink target byte budget consistently with pre-check", t => {
+	const { root } = makeSession(t);
+	const project = join(root, "proj");
+	mkdirSync(project, { recursive: true });
+	writeFileSync(join(project, "a.txt"), "12345");
+	const linkPath = join(project, "b-link");
+	symlinkSync("short", linkPath);
+
+	// Pre-check sees 5 + 5 = 10 <= 20 bytes. Before b-link is read in the full pass,
+	// retarget b-link to a longer target so 5 + 25 = 30 > 20 bytes.
+	const snap = captureSnapshot(project, undefined, {
+		maxBytes: 20,
+		onBeforeRead(rel) {
+			if (rel === "a.txt") {
+				rmSync(linkPath);
+				symlinkSync("x".repeat(25), linkPath);
+			}
+		},
+	});
+	assert.equal(snap.complete, false);
+	assert.equal(snap.scope_kind, "unknown");
+	assert.equal(snap.reason, "Snapshot exceeded 20 bytes");
+});
+
+test("stat-only pre-check respects declared scope", t => {
+	const { root } = makeSession(t);
+	const project = join(root, "proj");
+	mkdirSync(join(project, "src"), { recursive: true });
+	mkdirSync(join(project, "ignored"), { recursive: true });
+	writeFileSync(join(project, "src", "a.ts"), "export {};\n");
+	writeFileSync(join(project, "ignored", "huge.bin"), Buffer.alloc(2048, 0x61));
+
+	const inScopeOk = captureSnapshot(project, ["src/**"], { maxBytes: 512 });
+	assert.equal(inScopeOk.complete, true, inScopeOk.reason);
+	assert.deepEqual(Object.keys(inScopeOk.files), ["src/a.ts"]);
+
+	let beforeReads = 0;
+	let readChunks = 0;
+	const inScopeTooBig = captureSnapshot(project, ["ignored/**"], {
+		maxBytes: 512,
+		onBeforeRead() { beforeReads++; },
+		onReadChunk() { readChunks++; },
+	});
+	assert.equal(inScopeTooBig.complete, false);
+	assert.equal(inScopeTooBig.scope_kind, "unknown");
+	assert.equal(inScopeTooBig.reason, "Snapshot exceeded 512 bytes");
+	assert.equal(beforeReads, 0);
+	assert.equal(readChunks, 0);
 });
