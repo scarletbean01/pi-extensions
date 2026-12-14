@@ -9,6 +9,7 @@ import { piAgentDir } from "./bootstrap/bootstrap-utils.ts";
 import { MissingSteeringSessionError, scrubSteeringNoteText, STEERING_DISPLAY_MAX_CHARS } from "./bootstrap/steering.ts";
 import { constraintsFileSnapshotState, formatLearnedConstraintsSummary, readProjectConstraints } from "./bootstrap/constraints.ts";
 import { formatRiskLaneSummary } from "./bootstrap/lanes.ts";
+import { formatHeldOutCheckLabel, formatHeldOutCheckResult, readHeldOutChecks, runHeldOutCheck, type HeldOutCheck } from "./bootstrap/held-out-check.ts";
 import { BootstrapService, MAX_WAIT_MS, type GenerateRequest, type RunStatus } from "./bootstrap/lifecycle.ts";
 import { closestTrustDecision } from "./bootstrap/model-utils.ts";
 import { buildMarkdownReport, formatAgentStates, formatAutomaticCleanup, formatCancelResult, formatLaunch, formatPlan, formatRecovery, formatReportDigest, formatRunList, formatRunOutcome, formatSteeringProjection } from "./bootstrap/reporting.ts";
@@ -138,9 +139,10 @@ function assertProjectTrusted(
 	ctx: { cwd?: string; isProjectTrusted?: () => boolean },
 	agentDir: string,
 	projectCwd?: string,
+	operation = "Factory launch",
 ): void {
 	if (typeof ctx.isProjectTrusted !== "function" || !ctx.isProjectTrusted()) {
-		throw new Error("Factory launch refused: project is not trusted in this Pi session");
+		throw new Error(operation + " refused: project is not trusted in this Pi session");
 	}
 	const trustPath = join(agentDir, "trust.json");
 	let trustMap: Record<string, unknown> = {};
@@ -150,20 +152,20 @@ function assertProjectTrusted(
 			if (!isRecord(raw)) throw new Error("trust.json must be a JSON object");
 			trustMap = raw;
 		} catch (error) {
-			throw new Error(`Factory launch refused: unreadable trust store (${errorMessage(error)})`);
+			throw new Error(`${operation} refused: unreadable trust store (${errorMessage(error)})`);
 		}
 	}
 	let canonicalSessionCwd: string | undefined;
 	if (typeof ctx.cwd === "string" && ctx.cwd.length > 0) {
 		try { canonicalSessionCwd = realpathSync(ctx.cwd); } catch { canonicalSessionCwd = resolve(ctx.cwd); }
 		if (closestTrustDecision(trustMap, canonicalSessionCwd) === false) {
-			throw new Error("Factory launch refused: project trust was denied or revoked in trust.json");
+			throw new Error(operation + " refused: project trust was denied or revoked in trust.json");
 		}
 	}
 	if (projectCwd) {
 		const decision = closestTrustDecision(trustMap, projectCwd);
 		if (decision === false) {
-			throw new Error(`Factory launch refused: trust for ${projectCwd} was denied or revoked in trust.json`);
+			throw new Error(`${operation} refused: trust for ${projectCwd} was denied or revoked in trust.json`);
 		}
 		if (canonicalSessionCwd !== projectCwd && decision !== true && hasProtectedProjectResources(projectCwd)) {
 			const settingsPath = join(agentDir, "settings.json");
@@ -173,11 +175,11 @@ function assertProjectTrusted(
 					const settings = JSON.parse(readFileSync(settingsPath, "utf8")) as unknown;
 					if (isRecord(settings)) defaultTrust = settings.defaultProjectTrust;
 				} catch {
-					throw new Error("Factory launch refused: unreadable Pi settings.json while verifying project trust");
+					throw new Error(operation + " refused: unreadable Pi settings.json while verifying project trust");
 				}
 			}
 			if (defaultTrust !== "always") {
-				throw new Error(`Factory launch refused: target checkout ${projectCwd} has protected project resources and is not trusted`);
+				throw new Error(`${operation} refused: target checkout ${projectCwd} has protected project resources and is not trusted`);
 			}
 		}
 	}
@@ -1256,32 +1258,57 @@ export default function (pi: ExtensionAPI) {
 					}
 					const checkout = proposal.canonical_checkout;
 					if (!checkout) throw new Error("Canonical checkout path is unavailable for reviewing this constraint proposal");
-					const beforeSnap = constraintsFileSnapshotState(checkout);
-					const activeDoc = readProjectConstraints(checkout);
-					const activeConstraints = (activeDoc?.entries ?? []).filter(entry => entry.status === "active").map(entry => ({ id: entry.id, text: entry.text }));
-					const summary = formatConstraintReview({
-						action: proposal.proposal_action,
-						factoryId,
-						factoryName,
-						proposalId: proposal.proposal_id,
-						text: proposal.text,
-						constraintId: proposal.target_constraint_id ?? proposal.assigned_constraint_id,
-						provenance: proposal.provenance,
-						conflictingIds: proposal.conflicting_ids,
-						activeConstraints,
-					});
-					const expectedBinding: ConstraintConfirmationBinding = {
-						proposal_id: proposal.proposal_id,
-						normalized_text_digest: proposal.normalized_text_digest,
-						factory_id: factoryId,
-						canonical_checkout: checkout,
-						action: proposal.proposal_action,
-						constraints_file_digest: beforeSnap.digest,
-					};
 					const confirmChoice = "Confirm and write to .pi/constraints.json";
 					const rejectChoice = "Reject proposal";
+					const runCheckChoice = "Run check";
 					const leaveChoice = "Leave pending";
-					const picked = await ctx.ui.select(summary, [confirmChoice, rejectChoice, leaveChoice]);
+					// Only the project's declared allow-list can name a command; the proposal is never consulted.
+					let checks: HeldOutCheck[] = [];
+					try { checks = readHeldOutChecks(checkout); }
+					catch (error) { ctx.ui.notify(`Held-out checks unavailable: ${errorMessage(error)}`, "warning"); }
+					let checkEvidence: string | undefined;
+					let expectedBinding: ConstraintConfirmationBinding;
+					let picked: string | undefined;
+					for (;;) {
+						const beforeSnap = constraintsFileSnapshotState(checkout);
+						const activeDoc = readProjectConstraints(checkout);
+						const activeConstraints = (activeDoc?.entries ?? []).filter(entry => entry.status === "active").map(entry => ({ id: entry.id, text: entry.text }));
+						const summary = formatConstraintReview({
+							action: proposal.proposal_action,
+							factoryId,
+							factoryName,
+							proposalId: proposal.proposal_id,
+							text: proposal.text,
+							constraintId: proposal.target_constraint_id ?? proposal.assigned_constraint_id,
+							provenance: proposal.provenance,
+							conflictingIds: proposal.conflicting_ids,
+							activeConstraints,
+						});
+						expectedBinding = {
+							proposal_id: proposal.proposal_id,
+							normalized_text_digest: proposal.normalized_text_digest,
+							factory_id: factoryId,
+							canonical_checkout: checkout,
+							action: proposal.proposal_action,
+							constraints_file_digest: beforeSnap.digest,
+						};
+						picked = await ctx.ui.select(checkEvidence ? `${summary}\n\n${checkEvidence}` : summary, [confirmChoice, rejectChoice, ...(checks.length ? [runCheckChoice] : []), leaveChoice]);
+						if (picked !== runCheckChoice || !checks.length) break;
+						const labels = checks.map(formatHeldOutCheckLabel);
+						const label = await ctx.ui.select(`Run which held-out check in ${checkout}?`, [...labels, "Back"]);
+						const check = label === undefined ? undefined : checks[labels.indexOf(label)];
+						if (!check) continue;
+						assertLiveAuthority(ctx, authority, capturedBinding);
+						try {
+							const { env: serviceEnv, home: serviceHome } = service.getEnvironment();
+							assertProjectTrusted(ctx, piAgentDir(serviceEnv, serviceHome), checkout, "Held-out check");
+							ctx.ui.notify(`Running held-out check "${check.name}" (timeout ${check.timeoutMs}ms)…`, "info");
+							checkEvidence = formatHeldOutCheckResult(await runHeldOutCheck({ checkout, check, proposalId }));
+						} catch (error) {
+							checkEvidence = errorMessage(error);
+							ctx.ui.notify(checkEvidence, "warning");
+						}
+					}
 					if (picked === undefined || picked === leaveChoice) {
 						ctx.ui.notify(`Proposal ${proposalId} left pending`, "info");
 						return;
@@ -1308,7 +1335,7 @@ export default function (pi: ExtensionAPI) {
 									conflictingIds: target.conflicting_ids,
 									activeConstraints: target.active_constraints,
 								});
-								return await ctx.ui.confirm(`Confirm constraint ${target.action} (${target.proposal_id})?`, detail);
+								return await ctx.ui.confirm(`Confirm constraint ${target.action} (${target.proposal_id})?`, checkEvidence ? `${detail}\n\n${checkEvidence}` : detail);
 							},
 						});
 						ctx.ui.notify(
