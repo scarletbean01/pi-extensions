@@ -1616,3 +1616,54 @@ test("reportResultsMatchAgents treats not-executed report entries as matching ev
 	];
 	assert.equal(reportResultsMatchAgents(customSummary, agents), false);
 });
+
+test("oversized checkout fails fast as unknown in write-scope capture without reading or hashing files", t => {
+	const f = serviceFixture(t, ["worker"], { independentStateRoots: true });
+	writeProjectFile(f.cwd, "a-small.txt", "small\n");
+	writeProjectFile(f.cwd, "target/huge.bin", "x".repeat(2048));
+	const sessionDir = mkdtempSync(join(tmpdir(), "write-scope-oversized-"));
+	t.after(() => rmSync(sessionDir, { recursive: true, force: true }));
+
+	let beforeReads = 0;
+	let readChunks = 0;
+	const maxBytes = 512;
+	const before = captureWriteScopeBefore({
+		sessionDir,
+		projectCwd: f.cwd,
+		key: "W",
+		instanceId: "W",
+		attemptId: "W.1",
+		snapshotOptions: {
+			maxBytes,
+			onBeforeRead() { beforeReads++; },
+			onReadChunk() { readChunks++; },
+		},
+	});
+	assert.equal(before.captured, true);
+	assert.equal(beforeReads, 0, "oversized before-snapshot must not open or read any file");
+	assert.equal(readChunks, 0, "oversized before-snapshot must not hash any file chunk");
+	const beforeRecord = JSON.parse(readFileSync(writeScopeBeforePath(sessionDir, "W"), "utf8"));
+	assert.equal(beforeRecord.snapshot.complete, false);
+	assert.equal(beforeRecord.snapshot.scope_kind, "unknown");
+	assert.equal(beforeRecord.snapshot.reason, `Snapshot exceeded ${maxBytes} bytes`);
+
+	const done = prepareWriteScopeCompletion({
+		sessionDir,
+		projectCwd: f.cwd,
+		key: "W",
+		instanceId: "W",
+		attemptId: "W.1",
+		mode: "warning_only",
+		allowedPaths: ["src/**"],
+		snapshotOptions: {
+			maxBytes,
+			onBeforeRead() { beforeReads++; },
+			onReadChunk() { readChunks++; },
+		},
+	});
+	assert.equal(done.record.assessment.status, "unknown");
+	assert.equal(done.record.assessment.attributable, false);
+	assert.equal(beforeReads, 0, "oversized completion snapshot must not open or read any file");
+	assert.equal(readChunks, 0, "oversized completion snapshot must not hash any file chunk");
+	assert.match(done.record.assessment.reason ?? "", new RegExp(`Snapshot exceeded ${maxBytes} bytes`));
+});
