@@ -15,7 +15,7 @@ import {
 	type CancelRecord, type ProgressSnapshot,
 } from "./cancellation.ts";
 import { type LearnedConstraintsSummary } from "./constraints.ts";
-import { type NodeAttemptCount } from "./contracts.ts";
+import { canonicalJson, type NodeAttemptCount } from "./contracts.ts";
 import { hostBackendOf, type Host, type HostBackendName } from "./host.ts";
 import { prepareFallbackWorkerLaunch, type RegistryEntry } from "./launch.ts";
 import { modelMatches } from "./model-utils.ts";
@@ -1096,6 +1096,7 @@ export async function waitForStatus(
 export interface AutoReportResult {
 	report_json: string;
 	already_existed: boolean;
+	existing_report_fresh?: boolean;
 	results: ReportEntry[];
 	report_error?: string;
 	node_counts?: NodeAttemptCount[];
@@ -1131,6 +1132,7 @@ export async function autoReport(
 			? { digest: status.manifest.learned_constraints.digest, used_ids: [...status.manifest.learned_constraints.used_ids] }
 			: undefined;
 		const jsonPath = join(status.manifest.session_dir, "report.json");
+		const mdPath = join(status.manifest.session_dir, "report.md");
 		let existedBefore = false;
 		try {
 			existedBefore = pathEntryExists(jsonPath);
@@ -1149,9 +1151,19 @@ export async function autoReport(
 					throw new Error(`Existing report.json is malformed: ${jsonPath}`);
 				}
 				const notice = existingNotice ? { node_counts_error: existingNotice } : nodeCounts.error ? { node_counts_error: nodeCounts.error } : {};
+				let existingReportFresh = false;
+				try {
+					const expectedCollected = assembleReportEntries(status, undefined);
+					const expected = nodeCounts.error ? { results: expectedCollected, node_counts_error: nodeCounts.error } : expectedCollected;
+					// Only claim freshness when report.json exactly matches the current assembled report and no unverified report.md exists.
+					existingReportFresh = canonicalJson(raw) === canonicalJson(JSON.parse(JSON.stringify(expected))) && !pathEntryExists(mdPath);
+				} catch {
+					existingReportFresh = false;
+				}
 				return {
 					report_json: jsonPath,
 					already_existed: true,
+					existing_report_fresh: existingReportFresh,
 					results: existingResults,
 					...(nodeCounts.counts ? { node_counts: nodeCounts.counts } : {}),
 					...notice,

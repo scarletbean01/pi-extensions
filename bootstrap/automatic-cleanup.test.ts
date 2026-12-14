@@ -112,6 +112,23 @@ test("the previous reader round-trips sidecar and embedded policies across autom
 	assert.match(formatReportDigest((await f.report()).results), /Run outcome: succeeded/);
 });
 
+test("formatAutomaticCleanup asserts no bootstrap_report needed only when existing report freshness is proven", () => {
+	const cleanedAuto = { status: "cleaned", cleanup_trigger: "auto" } as Parameters<typeof formatAutomaticCleanup>[0];
+	const baseReport = { report_json: "/tmp/report.json", results: [] };
+
+	const saved = formatAutomaticCleanup(cleanedAuto, { ...baseReport, already_existed: false })!;
+	assert.match(saved, /report saved automatically\. No bootstrap_report call needed\./);
+
+	const fresh = formatAutomaticCleanup(cleanedAuto, { ...baseReport, already_existed: true, existing_report_fresh: true })!;
+	assert.match(fresh, /existing report preserved\. No bootstrap_report call needed\./);
+
+	for (const staleOrUnknown of [false, undefined] as const) {
+		const msg = formatAutomaticCleanup(cleanedAuto, { ...baseReport, already_existed: true, existing_report_fresh: staleOrUnknown })!;
+		assert.doesNotMatch(msg, /No bootstrap_report call needed/);
+		assert.match(msg, /existing report preserved, but freshness could not be confirmed or it differs from current results\. Call bootstrap_report without results to refresh it\./);
+	}
+});
+
 test("index-only cleanup retains the launch policy after the previous reader saves without project files", async t => {
 	const f = await runFixture(t, { ...chain, cleanup: "on_success", cleanup_settle_ms: 47 });
 	const taskId = f.run.task_id;

@@ -1646,7 +1646,11 @@ export default function (pi: ExtensionAPI) {
 			: errors.length ? "Needs attention: for a handoff that was not delivered or accepted, run bootstrap_recover (action inspect) first; it re-sends only a handoff that was demonstrably never claimed (pass source as well as agent for a join node). Otherwise inspect the agent terminal, or bootstrap_cleanup the affected nodes (agents parameter, by node ID). Do not re-run a task whose effects are uncertain without checking what it already did."
 			: status.pending.length ? `${status.cleanup_wait_reason ? `${status.cleanup_wait_reason} ` : ""}${status.timed_out ? `Still running; call bootstrap_status with task_id "${status.manifest.task_id}" and wait_ms.` : "Still running."}`
 			: autoReport?.report_error ? `${status.cleanup_wait_reason ? `${status.cleanup_wait_reason} ` : ""}All agents finished; automatic report failed (${autoReport.report_error}). Call bootstrap_report explicitly.`
-			: autoReport ? `${status.cleanup_wait_reason ? `${status.cleanup_wait_reason} ` : ""}${autoReport.already_existed ? "All agents finished; existing report preserved. No bootstrap_report call needed." : "All agents finished; report saved automatically. No bootstrap_report call needed."}`
+			: autoReport ? `${status.cleanup_wait_reason ? `${status.cleanup_wait_reason} ` : ""}${autoReport.already_existed
+				? (autoReport.existing_report_fresh === true
+					? "All agents finished; existing report preserved. No bootstrap_report call needed."
+					: "All agents finished; existing report preserved, but freshness could not be confirmed or it differs from current results. Call bootstrap_report without results to refresh it.")
+				: "All agents finished; report saved automatically. No bootstrap_report call needed."}`
 			: `${status.cleanup_wait_reason ? `${status.cleanup_wait_reason} ` : ""}All agents finished (every node reached a final state): call bootstrap_report without results.`);
 		// Read-only: the binding view never resumes management, repairs evidence or substitutes the current version for the bound one.
 		const factory_binding = isManaged ? managedBindingFor(status.manifest) : undefined;
@@ -1660,7 +1664,7 @@ export default function (pi: ExtensionAPI) {
 					nodeCountsError: autoReport.node_counts_error,
 					learnedConstraints: status.manifest.learned_constraints ? undefined : autoReport.learned_constraints,
 					steering: status.steering ? undefined : autoReport.steering,
-					omitResults: !autoReport.already_existed || reportResultsMatchAgents(autoReport.results, status.agents),
+					omitResults: !autoReport.already_existed || (autoReport.existing_report_fresh === true && reportResultsMatchAgents(autoReport.results, status.agents)),
 				})}`)
 			: "";
 		const text = `Run ${status.manifest.task_id} [${status.manifest.status}/${status.manifest.phase}]: ${status.results.length}/${total} result(s); pending: ${status.pending.join(", ") || "none"}.` +

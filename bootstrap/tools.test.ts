@@ -3464,6 +3464,7 @@ test("bootstrap_status auto_report defaults and factory-managed refusals", async
 	assert.equal(again.isError, undefined, text(again));
 	assert.equal(again.details.auto_report, true);
 	assert.equal(again.details.report_already_existed, true);
+	assert.equal(again.details.report.existing_report_fresh, true);
 	assert.equal(readFileSync(reportJsonPath, "utf8"), reportJsonBefore, "second auto_report must not rewrite report.json");
 	assert.match(text(again), /cleaned up automatically; existing report preserved\. No bootstrap_report call needed\./i);
 	assert.equal(text(again).split(reportJsonPath).length - 1, 1, `report.json path must appear exactly once on repeat, got:\n${text(again)}`);
@@ -3525,8 +3526,32 @@ test("bootstrap_status auto_report defaults and factory-managed refusals", async
 	assert.deepEqual(readFileSync(customJsonPath), savedJsonBytes, "existing report.json must survive byte-for-byte");
 	assert.deepEqual(readFileSync(customMdPath), savedMdBytes, "existing report.md must survive byte-for-byte");
 	assert.equal(statusAfterReport.details.report_already_existed, true);
+	assert.equal(statusAfterReport.details.report.existing_report_fresh, false);
+	assert.doesNotMatch(text(statusAfterReport), /No bootstrap_report call needed/);
+	assert.match(text(statusAfterReport), /All agents finished; existing report preserved, but freshness could not be confirmed or it differs from current results\. Call bootstrap_report without results to refresh it\./);
 	assert.match(text(statusAfterReport), /User-supplied summary/);
 	assert.doesNotMatch(text(statusAfterReport), /Worker summary —/);
+
+	// Refreshing via bootstrap_report without results updates report.json and removes stale report.md, so repeat auto_report proves freshness.
+	const refreshedRep = await f.call("bootstrap_report", { task_id: customId });
+	assert.equal(refreshedRep.isError, undefined, text(refreshedRep));
+	assert.equal(existsSync(customMdPath), false);
+	const statusAfterRefresh = await f.call("bootstrap_status", { task_id: customId, auto_report: true });
+	assert.equal(statusAfterRefresh.isError, undefined, text(statusAfterRefresh));
+	assert.equal(statusAfterRefresh.details.report_already_existed, true);
+	assert.equal(statusAfterRefresh.details.report.existing_report_fresh, true);
+	assert.match(text(statusAfterRefresh), /All agents finished; existing report preserved\. No bootstrap_report call needed\./);
+
+	// Even when report.json matches current assembled entries, an existing report.md cannot be proven fresh by auto_report.
+	const mdRep = await f.call("bootstrap_report", { task_id: customId, write_markdown: true });
+	assert.equal(mdRep.isError, undefined, text(mdRep));
+	assert.equal(existsSync(customMdPath), true);
+	const statusWithMd = await f.call("bootstrap_status", { task_id: customId, auto_report: true });
+	assert.equal(statusWithMd.isError, undefined, text(statusWithMd));
+	assert.equal(statusWithMd.details.report_already_existed, true);
+	assert.equal(statusWithMd.details.report.existing_report_fresh, false);
+	assert.doesNotMatch(text(statusWithMd), /No bootstrap_report call needed/);
+	assert.match(text(statusWithMd), /Call bootstrap_report without results to refresh it\./);
 
 	// Explicit auto_report: false suppresses report writing even with wait_ms > 0.
 	const optOutRun = await f.call("bootstrap_generate", {
