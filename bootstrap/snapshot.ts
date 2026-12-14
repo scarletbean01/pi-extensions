@@ -259,10 +259,110 @@ export function captureSnapshot(
 	const files: Record<string, SnapshotFileEntry> = {};
 	const cache = options?.fileHashCache;
 	const maxCacheEntries = Math.max(1, options?.maxFileHashCacheEntries ?? MAX_SNAPSHOT_HASH_CACHE_ENTRIES);
-	const readBuffer = Buffer.allocUnsafe(READ_CHUNK_BYTES);
 	const rootPrefix = root.endsWith(sep) ? root : `${root}${sep}`;
+	let readBuffer: Buffer | undefined;
 	let totalBytes = 0;
 	let fileCount = 0;
+	let totalStatBytes = 0;
+	let statFileCount = 0;
+	const precheckVisitedDirs = new Set<string>();
+
+	const statPrecheck = (dir: string, relDir: string, expectedDirStat: Stats): string | undefined => {
+		const budgetErr = timeExceeded();
+		if (budgetErr) return budgetErr;
+
+		const dirKey = `${expectedDirStat.dev}:${expectedDirStat.ino}`;
+		if (precheckVisitedDirs.has(dirKey)) {
+			return `Snapshot directory cycle detected at ${relDir || "."}`;
+		}
+		precheckVisitedDirs.add(dirKey);
+
+		let curStat: Stats;
+		try {
+			curStat = lstatSync(dir);
+		} catch (error) {
+			if (isEnoent(error)) {
+				return `Concurrent mutation detected: directory ${relDir || "."} disappeared (pre-check)`;
+			}
+			return `Failed to stat directory ${relDir || "."} (pre-check): ${errorMessage(error)}`;
+		}
+		if (
+			!curStat.isDirectory()
+			|| curStat.dev !== expectedDirStat.dev
+			|| curStat.ino !== expectedDirStat.ino
+		) {
+			return `Concurrent mutation detected on directory ${relDir || "."} (pre-check)`;
+		}
+		let realDir: string;
+		try {
+			realDir = realpathSync(dir);
+		} catch (error) {
+			return `Concurrent mutation detected resolving directory ${relDir || "."} (pre-check): ${errorMessage(error)}`;
+		}
+		if (realDir !== dir || (realDir !== root && !realDir.startsWith(rootPrefix))) {
+			return `Concurrent mutation detected: directory ${relDir || "."} escaped project root (pre-check)`;
+		}
+
+		let entries: string[];
+		try {
+			entries = readdirSync(dir).sort();
+		} catch (error) {
+			return `Failed to read directory ${relDir || "."}: ${errorMessage(error)}`;
+		}
+
+		for (const name of entries) {
+			const timeErr = timeExceeded();
+			if (timeErr) return timeErr;
+
+			const relPosix = relDir ? posix.join(relDir, name) : name;
+			if (isExcludedEntry(relPosix, name)) continue;
+
+			const full = join(dir, name);
+			let stat: Stats;
+			try {
+				stat = lstatSync(full);
+			} catch (error) {
+				if (isEnoent(error)) {
+					return `Concurrent mutation detected: ${relPosix} disappeared during snapshot`;
+				}
+				return `Failed to stat ${relPosix}: ${errorMessage(error)}`;
+			}
+
+			if (stat.isDirectory()) {
+				if (matchers && !shouldDescendDir(relPosix, matchers)) continue;
+				const err = statPrecheck(full, relPosix, stat);
+				if (err) return err;
+				continue;
+			}
+
+			if (matchers && !matchesScope(relPosix, matchers)) continue;
+
+			statFileCount++;
+			if (statFileCount > maxFiles) {
+				return `Snapshot exceeded ${maxFiles} files`;
+			}
+
+			if (stat.isSymbolicLink()) {
+				const targetBytes = stat.size;
+				if (targetBytes > maxBytes || totalStatBytes + targetBytes > maxBytes) {
+					return `Snapshot exceeded ${maxBytes} bytes`;
+				}
+				totalStatBytes += targetBytes;
+				continue;
+			}
+
+			if (!stat.isFile()) {
+				continue;
+			}
+
+			if (stat.size > maxBytes || totalStatBytes + stat.size > maxBytes) {
+				return `Snapshot exceeded ${maxBytes} bytes`;
+			}
+			totalStatBytes += stat.size;
+		}
+
+		return undefined;
+	};
 
 	const walk = (dir: string, relDir: string, expectedDirStat: Stats): string | undefined => {
 		const budgetErr = timeExceeded();
@@ -456,7 +556,7 @@ export function captureSnapshot(
 				while (true) {
 					const chunkTimeErr = timeExceeded();
 					if (chunkTimeErr) return chunkTimeErr;
-					const n = readSync(fd, readBuffer, 0, readBuffer.length, null);
+					const n = readSync(fd, readBuffer!, 0, readBuffer!.length, null);
 					if (n === 0) break;
 					bytesRead += n;
 					if (totalBytes + bytesRead > maxBytes) {
@@ -465,7 +565,7 @@ export function captureSnapshot(
 					if (bytesRead > stat.size) {
 						return `Concurrent mutation detected on ${relPosix}: file grew during read`;
 					}
-					hash.update(readBuffer.subarray(0, n));
+					hash.update(readBuffer!.subarray(0, n));
 					options?.onReadChunk?.(relPosix, full, chunkIndex++);
 				}
 				afterFdStat = fstatSync(fd);
@@ -537,7 +637,11 @@ export function captureSnapshot(
 		rootWalkErr = `Failed to read directory .: ${errorMessage(error)}`;
 	}
 
-	const walkError = rootWalkErr ?? walk(root, "", rootStat!);
+	let walkError = rootWalkErr ?? statPrecheck(root, "", rootStat!);
+	if (!walkError) {
+		readBuffer = Buffer.allocUnsafe(READ_CHUNK_BYTES);
+		walkError = walk(root, "", rootStat!);
+	}
 	if (walkError) {
 		return finish({
 			captured_at,
