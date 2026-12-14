@@ -36,6 +36,7 @@ import {
 	liveCheckoutAdmissionWait,
 	verifyStandaloneTaskInput, workingChainPredecessor, humanWait,
 } from "./node-admission.ts";
+import { materializeDelegateInputs, type DelegateSource } from "./delegate-inputs.ts";
 import { STUB_DELEGATE_FLAG, stubDelegateAdapter } from "./delegate-stub.ts";
 import { openDelegateTranscript } from "./delegate-transcript.ts";
 import { assertDelegateCredentialPolicy } from "./delegate-config.ts";
@@ -531,19 +532,22 @@ export function createNodeRunnerDriver(
 			? [...inbound, config.predecessor]
 			: inbound;
 		const predecessorsMap: Record<string, string> = {};
+		const delegateSources: DelegateSource[] = [];
 		for (const src of predSources) {
 			const srcNode = sourceNode(config, src);
 			const srcLoop = reviewLoopFor(config.review_plan, src);
 			const fin = srcLoop && srcLoop !== loop
 				? readFinalization(config.session_dir, config.task_id, srcLoop, src)
 				: undefined;
-			const sKey = sourceKey(config, src, fin ? attemptNumber(fin.attempt_id) : undefined);
-			predecessorsMap[srcNode] = resultPath(config.session_dir, sKey);
+			const attempt = fin ? attemptNumber(fin.attempt_id) : undefined;
+			const path = resultPath(config.session_dir, sourceKey(config, src, attempt));
+			predecessorsMap[srcNode] = path;
+			if (config.kind === "delegate") delegateSources.push({ instanceId: src, nodeId: srcNode, attempt, path });
 		}
 		const inputKey = attemptKey(config.review_plan, config.instance_id);
 		const delegate = config.kind === "delegate" ? config.delegate : undefined;
 		if (delegate) assertDelegateCredentialPolicy(delegate, config.node_id);
-		const invocation = adapter.buildInvocation(config, {
+		const buildInvocation = () => adapter.buildInvocation(config, {
 			key,
 			inputKey,
 			taskInputPath: taskInputPath(config.session_dir, inputKey),
@@ -554,7 +558,9 @@ export function createNodeRunnerDriver(
 				permission_posture: delegate.permission_posture,
 				write_scope: { mode: writeScopeModeOf(config), paths: [...(config.write_scope_paths ?? config.write_paths ?? [])] },
 			} }),
+			...(config.kind === "delegate" ? { delegateInputs: materializeDelegateInputs(config, key, delegateSources, authoritativeBrief) } : {}),
 		});
+		const initialInvocation = config.kind === "delegate" ? undefined : buildInvocation();
 
 		if (hasLocalCheckout) {
 			const requestedObservationMode: CheckoutObservationMode = config.lanes || writeScopeModeOf(config) === "blocking" ? "exclusive" : "shared";
@@ -679,6 +685,13 @@ export function createNodeRunnerDriver(
 			throw new Error(`${label} process group record already exists for ${key}`);
 		}
 
+		let invocation: ReturnType<typeof buildInvocation>;
+		try {
+			invocation = initialInvocation ?? buildInvocation();
+		} catch (error) {
+			releaseCheckoutObservation();
+			throw error;
+		}
 		const startedIso = new Date().toISOString();
 		const startMs = Date.now();
 		started = true;
@@ -714,12 +727,16 @@ export function createNodeRunnerDriver(
 			try {
 				// The gate owns the eventual harness PID/group. EOF without a release byte never execs.
 				child = spawn(gated ? "/bin/sh" : invocation.command, gated
-					? ["-c", 'IFS= read -r gate && [ "$gate" = ready ] && exec "$@" </dev/null', "bootstrap-exec-gate", invocation.command, ...invocation.args]
+					? ["-c", [
+						'IFS= read -r gate && [ "$gate" = ready ] || exit 1',
+						'command -v "$1" >/dev/null || { printf missing >&3; exit 127; }',
+						'exec "$@" </dev/null 3>&-',
+					].join("\n"), "bootstrap-exec-gate", invocation.command, ...invocation.args]
 					: invocation.args, {
 					cwd: invocation.cwd,
 					shell: false,
 					detached: true,
-					stdio: [gated ? "pipe" : invocation.stdin, "pipe", "pipe"],
+					stdio: gated ? ["pipe", "pipe", "pipe", "pipe"] : [invocation.stdin, "pipe", "pipe"],
 					env: invocation.env,
 				});
 			} catch (error) {
@@ -828,6 +845,8 @@ export function createNodeRunnerDriver(
 			}
 
 			if (gated) {
+				// Only the gate can write on fd 3; the harness never inherits it. Do not infer launch failure from its exit code.
+				child.stdio[3]?.on("data", () => { spawnError = `Harness executable not found: ${invocation.command}`; });
 				child.stdin?.on("error", error => { spawnError = errorMessage(error); });
 				if (child.pid) child.stdin?.end("ready\n");
 				else child.stdin?.destroy();

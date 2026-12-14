@@ -803,7 +803,7 @@ export async function executePreparedLaunch(
 					if (headless || node.kind === "command") {
 						atomicJson(taskInputPath(sessionDir, attemptKey(reviewPlan, entry.instance_id)), inputRecord, durable);
 						const configPath = join(sessionDir, `${entry.instance_id}.config.json`);
-						atomicJson(configPath, config, durable);
+						atomicJson(configPath, node.kind === "delegate" ? { ...config, delegate_input_hash: inputRecord.input_hash } : config, durable);
 						const nodeEnvironment = {
 							PI_COMS_DIR: config.coms_dir,
 							PI_COMS_TIMEOUT_MS: "300000",

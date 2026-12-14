@@ -4,6 +4,12 @@ import { isAbsolute } from "node:path";
 export const DELEGATE_VERSION = 12;
 export const DELEGATE_EXTENSIONS = Object.freeze({ delegate_evidence: 1 as const });
 export type RunnerKind = "agent" | "command" | "delegate";
+export const DELEGATE_ERROR_CLASSES = ["authentication", "network", "rate-limit", "configuration", "stall", "deadline", "protocol"] as const;
+export type DelegateErrorClass = typeof DELEGATE_ERROR_CLASSES[number];
+
+export function isDelegateErrorClass(value: unknown): value is DelegateErrorClass {
+	return DELEGATE_ERROR_CLASSES.some(errorClass => errorClass === value);
+}
 export interface DelegateEnvelope {
 	runner_kinds?: RunnerKind[];
 	runner_extensions?: typeof DELEGATE_EXTENSIONS;
@@ -24,7 +30,7 @@ export interface DelegateEvidence {
 		model: string | null;
 		model_source: "configured" | "reported" | null;
 	};
-	error_class: string | null;
+	error_class: DelegateErrorClass | null;
 	permission_posture: DelegateConfig["permission_posture"];
 	/** Additive v1 flag; old bypass records may lack it. */
 	unbounded_external_effects?: true;
@@ -56,7 +62,7 @@ export function tokenCount(value: unknown): number | null {
 export function checkDelegateEvidence(raw: unknown): void {
 	const nullableString = (value: unknown) => value === null || (typeof value === "string" && value.length > 0);
 	if (!delegateRecord(raw) || raw.version !== 1 || (raw.harness !== "claude" && raw.harness !== "codex") ||
-		!nullableString(raw.cli_version) || !nullableString(raw.session_id) || !nullableString(raw.error_class) ||
+		!nullableString(raw.cli_version) || !nullableString(raw.session_id) || (raw.error_class !== null && !isDelegateErrorClass(raw.error_class)) ||
 		(raw.permission_posture !== "scoped" && raw.permission_posture !== "bypass") ||
 		(raw.unbounded_external_effects !== undefined && (raw.unbounded_external_effects !== true || raw.permission_posture !== "bypass")) ||
 		typeof raw.transcript_path !== "string" || isAbsolute(raw.transcript_path) || raw.transcript_path.split(/[\\/]/).some(part => !part || part === "." || part === "..") ||

@@ -164,7 +164,7 @@ function sanitizeEnvelopeMetadata(parsed: ParsedStdoutPayload): {
 	return { metrics, warnings, next_steps };
 }
 
-function discoverDeclaredArtifacts(
+export function discoverDeclaredArtifacts(
 	contract: WorkerConfig["output_contract"] | undefined,
 	projectCwd: string,
 	sessionDir: string,

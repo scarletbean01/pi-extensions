@@ -4,12 +4,12 @@
 
 **Blocked by:** 03
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Prompt contains brief, constraints and Factory knowledge in the same bounded form a Pi agent receives.
-- [ ] Task input, upstream index and upstream artifact paths are written to the session directory and referenced in the prompt.
-- [ ] A tampered input or artifact (digest mismatch) prevents launch with a clear failure; the harness is never started.
-- [ ] Handoff stays governed by the existing offer protocol; the delegate has read access only and no bridge tool, MCP bridge, custom shim or new dispatcher tool is added (schema bytes unchanged).
-- [ ] The declared Output contract and artifact hashing apply to delegates, verified like any other node's products.
-- [ ] Tests via the fake harness: prompt contents, session-directory files, digest-mismatch refusal, output-contract pass/fail.
-- [ ] Behavior described in `bootstrap/README.md`, `bootstrap/HOST.md` and `docs/` is updated where this ticket changes it, and stale claims are removed.
+- [x] Prompt contains brief, constraints and Factory knowledge in the same bounded form a Pi agent receives. — `bootstrap/delegate-stub.ts` renders via `formatAuthoritativeBriefWithMeta` + `formatPeerDataSection` (P3 Factory knowledge itself is deferred per `launch-evidence.ts`); verified by `delegate prompt matches bounded Pi brief formatting including learned constraints and truncation`.
+- [x] Task input, upstream index and upstream artifact paths are written to the session directory and referenced in the prompt. — `launch.ts` writes `<inputKey>.input.json` & `upstream-index.json`, `delegate-inputs.ts` writes `<key>.delegate-artifacts.json`, and `delegate-stub.ts` names all three in the prompt; verified in `delegate-runner.test.ts` (single node, upstream handoff, and 2-input join).
+- [x] A tampered input or artifact (digest mismatch) prevents launch with a clear failure; the harness is never started. — `materializeDelegateInputs` verifies task input, handoff claim, `upstream-index.json` (direct + transitive), and artifact SHA-256 digests before `spawn()` in `node-runner.ts`; verified by pre-exec refusal tests with no `observed.json`/`.prompt.txt`.
+- [x] Handoff stays governed by the existing offer protocol; the delegate has read access only and no bridge tool, MCP bridge, custom shim or new dispatcher tool is added (schema bytes unchanged). — `acceptedDigest` only reads existing claims and `tools.test.ts` passes with unchanged 8-tool schema (`24733` serialized chars).
+- [x] The declared Output contract and artifact hashing apply to delegates, verified like any other node's products. — `delegate-stub.ts` runs `discoverDeclaredArtifacts`, `enrichArtifactsWithProvenance`, `validateOutputContract`, `validateArtifactHashes`, and `evaluateNodeVerification`; verified by output-contract pass/fail tests.
+- [x] Tests via the fake harness: prompt contents, session-directory files, digest-mismatch refusal, output-contract pass/fail. — All covered in `bootstrap/delegate-runner.test.ts` via `node-runner.ts` + `bootstrap-fake-delegate`.
+- [x] Behavior described in `bootstrap/README.md`, `bootstrap/HOST.md` and `docs/` is updated where this ticket changes it, and stale claims are removed. — Updated `bootstrap/README.md`, `bootstrap/HOST.md`, and `docs/adr/0015-headless-harness-adapters-for-delegate-nodes.md`.

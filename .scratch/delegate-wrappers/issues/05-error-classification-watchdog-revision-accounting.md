@@ -4,14 +4,14 @@
 
 **Blocked by:** 03
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] A terminal event with a success subtype but an error flag (e.g. missing or invalid credential) settles as `failure`, never `success`.
-- [ ] A terminal event reporting a failed turn settles as `failure` even when the process exits with code zero.
-- [ ] Auth, network, rate-limit and config errors settle as `failure`, record an error class in `delegate_evidence`, and spend zero revisions.
-- [ ] A schema-valid rejecting result settles as `reject` and spends one revision; a schema-invalid result is a failure, not a reject.
-- [ ] The inactivity watchdog (default 600s, per-node `inactivity_s`) settles a silent delegate as `failure`; the attempt deadline applies and stops a looping harness.
-- [ ] A stalled or prompt-blocked delegate records stall evidence in the existing shape, readable by existing tooling.
-- [ ] The exit code is only a corroborating signal; tests cover disagreement in both directions.
-- [ ] Tests via the fake harness: success, success-with-error-flag, clean-exit-failed-turn, auth failure, rate-limit failure, hang (watchdog), schema-invalid, schema-valid reject.
-- [ ] Behavior described in `bootstrap/README.md`, `bootstrap/HOST.md` and `docs/` is updated where this ticket changes it, and stale claims are removed.
+- [x] Success subtype with an error flag fails — covered both with and without a reported error class. — `delegate-stub.ts` requires `terminal?.subtype === "success"` and `is_error` falsy; verified in `delegate-runner.test.ts` (`an explicit terminal authentication error cannot be published as success`, `success with error flag`).
+- [x] A failed terminal turn on exit zero fails with `protocol` evidence. — `delegate-stub.ts` maps non-success terminal turns without a reported error class to `"protocol"` even on exit 0; verified by `failed turn on exit zero` and `a failed or missing terminal event is a failure even when the harness exits zero`.
+- [x] Auth, network, rate-limit and configuration failures carry canonical evidence and reserve zero revisions in the real review loop. — `DELEGATE_ERROR_CLASSES` (`authentication`, `network`, `rate-limit`, `configuration`, `stall`, `deadline`, `protocol`) + `classifyReportedError` + `node-runner.ts` `settleReviewFailure`; verified in `delegate-runner.test.ts` (`delegate reviewer: ... spends 0 revision(s)`).
+- [x] Schema-valid rejection delivers feedback and reserves one revision; invalid output or verdict fails and reserves none. — `delegate-stub.ts` runs `validateOutputContract`, `validateArtifactHashes`, `evaluateNodeVerification`, and `reviewVerdict` before completion; verified in `delegate-runner.test.ts` (`schema-invalid reject`, `invalid verdict`, `schema-valid reject`).
+- [x] `inactivity_s` defaults to 600 seconds; a silent fake with a one-second override stalls, and a streaming loop stops at the attempt deadline. — `delegate-config.ts` defaults `inactivity_s` to 600 and `delegate-stub.ts` passes `inactivityMs`; verified in `delegate-plan.test.ts` and `delegate-runner.test.ts` (`a silent harness is stopped by the event inactivity watchdog`, `a loop emitting progress is stopped by the absolute attempt deadline`).
+- [x] A blocked prompt records `stall` with a readable transcript reference in `delegate_evidence` v1. — stdin closed (`</dev/null`), watchdog emits `"stall"` with verified `delegate.ndjson` transcript path and SHA-256; verified by `an unrecognized interactive prompt leaves stall evidence`.
+- [x] Exit disagreement is tested both ways, including a successful terminal result with exit 127 (not mistaken for a gate error). — verified by `a failed or missing terminal event is a failure even when the harness exits zero` and `a valid terminal result succeeds even at the gate's missing-executable exit code` (exit 127).
+- [x] The fake harness covers all eight scenarios; the gate separately reports a missing executable as `configuration`. — `bootstrap/test-support/fake-delegate-harness` + `node-runner.ts` fd-3 exec-gate `command -v` probe (`spawnError` -> `configuration`); verified in `delegate-runner.test.ts` (`a missing gated executable is a configuration failure, not a missing terminal event`).
+- [x] `bootstrap/README.md`, `bootstrap/HOST.md`, and ADR 0015 describe classification, watchdogs and revision spend. — updated all three docs to match canonical `authentication` and post-merge behavior.

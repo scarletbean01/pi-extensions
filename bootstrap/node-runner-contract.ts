@@ -1,7 +1,8 @@
 /** Pure contract and static capability declarations for the generic Node runner host. */
 import type { DelegateConfig } from "./delegate-config.ts";
-import type { WriteScopeMode } from "./write-scope.ts";
+import type { DelegateInputs } from "./delegate-inputs.ts";
 import type { DelegateEvidence } from "./delegate-evidence.ts";
+import type { WriteScopeMode } from "./write-scope.ts";
 import type { HostExecutor } from "./host.ts";
 import type { createHost } from "./host.ts";
 import type { tryPaneWake } from "./pane-wake.ts";
@@ -63,6 +64,7 @@ export interface NodeRunnerInvocationContext {
 	inputKey: string;
 	taskInputPath: string;
 	upstreamIndexPath: string;
+	delegateInputs?: DelegateInputs;
 	predecessorsMap: Record<string, string>;
 	baseEnv: NodeJS.ProcessEnv;
 	delegatePolicy?: {
