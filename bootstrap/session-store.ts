@@ -305,6 +305,8 @@ export interface BootstrapManifest extends DelegateEnvelope {
 
 /** Normalized worker configuration. Version 1 files (no `version`) carried `agent_name` and are normalized on read. */
 export interface WorkerConfig extends DelegateEnvelope {
+	/** Launch-pinned attempt-one digest; absent on pre-input tracer records. */
+	delegate_input_hash?: string;
 	kind?: NodeKind;
 	delegate?: DelegateConfig;
 	command?: string;
@@ -1348,6 +1350,9 @@ export function parseWorkerConfig(raw: unknown): WorkerConfig {
 	checkPolicy(raw);
 	checkRunPolicies(raw);
 	const delegate = checkNodeKindFields(raw, version);
+	if (raw.delegate_input_hash !== undefined && (raw.kind !== "delegate" || typeof raw.delegate_input_hash !== "string" || !/^[0-9a-f]{64}$/.test(raw.delegate_input_hash))) {
+		throw new Error("Invalid delegate task input digest in worker configuration");
+	}
 	if (raw.topology !== "chain" && raw.topology !== "team" && raw.topology !== "graph") throw new Error(`Unsupported worker topology ${JSON.stringify(raw.topology)}`);
 	if (raw.host_backend !== undefined && !(HOST_BACKENDS as readonly unknown[]).includes(raw.host_backend)) {
 		throw new Error(`Unsupported host_backend ${JSON.stringify(raw.host_backend)}: expected ${HOST_BACKENDS.join(" or ")}`);
