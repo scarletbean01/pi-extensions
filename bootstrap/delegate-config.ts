@@ -21,8 +21,8 @@ export interface DelegateCapabilities extends NodeRunnerCapabilities {
 
 type CapabilityRegistry = Readonly<Record<DelegateHarness, DelegateCapabilities>>;
 
-// Planning declarations only. Executable adapters are registered by later tickets.
-const HEADLESS_HARNESS_CAPABILITIES = Object.freeze({
+/** Explicit static production capabilities for Claude Code headless adapter. */
+export const CLAUDE_DELEGATE_CAPABILITIES: DelegateCapabilities = Object.freeze({
 	launch_mode: "headless_process",
 	local_checkout_access: "exclusive_or_shared",
 	loop_revision_mode: "resumable_session",
@@ -33,11 +33,26 @@ const HEADLESS_HARNESS_CAPABILITIES = Object.freeze({
 	external_effects: "bounded_local",
 	completion_channel: "stdout_stream",
 	native_schema_output: true,
-} satisfies DelegateCapabilities);
+	direct_coms_handoff: true,
+});
+
+// Codex planning declaration only; executable Codex adapter lands in dw-09.
+const CODEX_PLANNING_CAPABILITIES: DelegateCapabilities = Object.freeze({
+	launch_mode: "headless_process",
+	local_checkout_access: "exclusive_or_shared",
+	loop_revision_mode: "resumable_session",
+	steering_notes: true,
+	direction_requests: false,
+	token_telemetry: true,
+	decision_verdicts: true,
+	external_effects: "bounded_local",
+	completion_channel: "stdout_stream",
+	native_schema_output: true,
+});
 
 export const DELEGATE_CAPABILITIES: CapabilityRegistry = Object.freeze({
-	claude: HEADLESS_HARNESS_CAPABILITIES,
-	codex: HEADLESS_HARNESS_CAPABILITIES,
+	claude: CLAUDE_DELEGATE_CAPABILITIES,
+	codex: CODEX_PLANNING_CAPABILITIES,
 });
 
 export interface DelegatePlanOptions {

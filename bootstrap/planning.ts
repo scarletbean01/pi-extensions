@@ -5,6 +5,7 @@
  * Planning never touches Host terminals or mutates run session directories; it hands prepared
  * launch data (`PreparedPlan` / `PreparedLaunchData`) — never `PlanPreview` — to `launch.ts`.
  */
+import { execFileSync } from "node:child_process";
 import { constants as bufferConstants } from "node:buffer";
 import { createHash, randomBytes } from "node:crypto";
 import { accessSync, constants, existsSync, lstatSync, mkdirSync, realpathSync, readdirSync, rmSync, statSync } from "node:fs";
@@ -15,9 +16,10 @@ import { DEFAULT_CANCEL_GRACE_MS, DEFAULT_DEPENDENCY_WAIT_MS, DEFAULT_LIVENESS_M
 import { mergeBriefConstraints, type LearnedConstraintsSnapshot, type LearnedConstraintsSummary } from "./constraints.ts";
 import { canonicalJson, resolvePublishableRequiredArtifactPath, resolveStandaloneRequiredArtifactPath, validateOutputContractSyntax, type OutputContract } from "./contracts.ts";
 import { planDecisions, validateGraphLimits, type DecisionPlan, type PlannedDecision, type RequestedDecision } from "./decisions.ts";
+import { checkClaudePreflight, type ClaudePreflightResult } from "./delegate-claude.ts";
 import { resolveStubDelegateCapabilities, STUB_DELEGATE_FLAG, stubDelegateAdapter } from "./delegate-stub.ts";
 import { requireDelegateTranscripts } from "./delegate-transcript.ts";
-import { normalizeDelegateConfig, type DelegateConfig, type DelegatePlanOptions } from "./delegate-config.ts";
+import { CLAUDE_DELEGATE_CAPABILITIES, normalizeDelegateConfig, type DelegateConfig, type DelegatePlanOptions } from "./delegate-config.ts";
 import { resolveRunnerCapabilities } from "./node-runner-capabilities.ts";
 import { validateInterventionPolicy, type InterventionPolicy } from "./intervention.ts";
 import { closedLanePlanningWarnings, validateLaneConfig, type LaneConfig } from "./lanes.ts";
@@ -372,6 +374,36 @@ export interface PlanningDeps {
 	assertNotFactoryRequestId: (requestId: string) => void;
 	isFactoryManagedRun: (taskId: string, cwd?: string, loadedManifest?: BootstrapManifest) => boolean;
 	reconcileRun: (manifest: BootstrapManifest, persist: boolean) => BootstrapManifest;
+	/** Optional test/host hook overriding real CLI binary probing for delegate preflight. */
+	preflightDelegate?: (harness: DelegateConfig["harness"], env: NodeJS.ProcessEnv) => ClaudePreflightResult;
+}
+
+function probeClaudePreflight(env: NodeJS.ProcessEnv): ClaudePreflightResult {
+	const binaryPath = executableOnPath("claude", env);
+	let versionOutput: string | undefined;
+	if (binaryPath) {
+		try {
+			versionOutput = execFileSync(binaryPath, ["--version"], {
+				encoding: "utf8",
+				timeout: 5000,
+				stdio: ["ignore", "pipe", "pipe"],
+				env,
+			}).trim();
+		} catch {
+			versionOutput = undefined;
+		}
+	}
+	return checkClaudePreflight({ env, binaryPath, versionOutput });
+}
+
+function assertDelegateRequiredChecksUnsupported(
+	nodeId: string,
+	requiredChecks: readonly string[] | undefined,
+	outputContract: OutputContract | undefined,
+): void {
+	if (requiredChecks?.length || outputContract?.required_checks?.length) {
+		throw new Error(`Node ${nodeId}: delegate [verification_evidence]: delegate nodes cannot satisfy required_checks because they have no bootstrap_verify bridge tool`);
+	}
 }
 
 const COMMAND_NODE_ISOLATION: ResolvedNodeIsolation = {
@@ -681,6 +713,9 @@ export function normalizeAgents(topology: "chain" | "team" | "graph", requested:
 		if (required_checks?.some(check => check !== check.trim())) {
 			throw new Error(`required_checks for ${nodeId} must not contain leading or trailing whitespace`);
 		}
+		if (delegate !== undefined) {
+			assertDelegateRequiredChecksUnsupported(nodeId, required_checks, output_contract);
+		}
 		const intervention = agent.intervention !== undefined ? validateInterventionPolicy(agent.intervention, nodeId) : undefined;
 		const task_timeout_ms = optionalTimeoutMs(agent.task_timeout_ms, `task_timeout_ms for ${nodeId}`);
 		const dependency_wait_timeout_ms = optionalTimeoutMs(agent.dependency_wait_timeout_ms, `dependency_wait_timeout_ms for ${nodeId}`);
@@ -903,7 +938,7 @@ export function validateFirstAttempts({ decisionPlan, nodes }: { decisionPlan?: 
 
 /** Validate a request and resolve everything a launch needs, without touching Host or the filesystem state. */
 export function preparePlan(
-	deps: Pick<PlanningDeps, "env" | "home" | "execPath" | "extensionDir" | "checkHostAvailable">,
+	deps: Pick<PlanningDeps, "env" | "home" | "execPath" | "extensionDir" | "checkHostAvailable" | "preflightDelegate">,
 	request: GenerateRequest,
 	model?: { provider: string; id: string },
 	checkManagedSessionParent = true,
@@ -944,13 +979,27 @@ export function preparePlan(
 		?? (form === "nodes" ? "independent" : "legacy");
 	const failurePolicy: FailurePolicy = (request.failure_policy as FailurePolicy | undefined) ?? "independent";
 	const nodes = normalizeAgents(request.topology, request.agents, cwd, { source: artifactValidation === "publication" ? "plan_file" : "dispatcher" });
-	// Only the opt-in test delegate runtime is registered; fail closed unless explicitly enabled.
+	// Fail closed unless an executable delegate runtime (production adapter or opt-in test stub) is registered.
+	const stubEnabled = deps.env[STUB_DELEGATE_FLAG] === "1";
 	for (const node of nodes) {
 		if (node.kind !== "delegate") continue;
-		if (deps.env[STUB_DELEGATE_FLAG] !== "1") throw new Error(`Node ${node.node_id}: delegate runtime is not registered`);
-		requireDelegateTranscripts();
-		const caps = resolveStubDelegateCapabilities(node, deps.env) ?? stubDelegateAdapter.capabilities;
-		if (node.delegate?.revision === "resume" && caps.loop_revision_mode !== "resumable_session") throw new Error(`Node ${node.node_id}: stub delegate has no resumable_session`);
+		if (stubEnabled) {
+			requireDelegateTranscripts();
+			const caps = resolveStubDelegateCapabilities(node, deps.env) ?? stubDelegateAdapter.capabilities;
+			if (node.delegate?.revision === "resume" && caps.loop_revision_mode !== "resumable_session") throw new Error(`Node ${node.node_id}: stub delegate has no resumable_session`);
+			continue;
+		}
+		if (node.delegate?.harness === "claude") {
+			requireDelegateTranscripts();
+			const preflight = deps.preflightDelegate
+				? deps.preflightDelegate("claude", deps.env)
+				: probeClaudePreflight(deps.env);
+			if (!preflight.ok) {
+				throw new Error(`Node ${node.node_id}: delegate [${preflight.errorClass}]: ${preflight.reason}`);
+			}
+			continue;
+		}
+		throw new Error(`Node ${node.node_id}: delegate runtime is not registered`);
 	}
 	if (artifactValidation !== "defer") validateRequiredArtifactPaths(nodes, cwd, artifactValidation);
 	const readyTimeout = request.ready_timeout_ms ?? 60_000;
@@ -994,9 +1043,15 @@ export function preparePlan(
 	const learnedConstraints = launchEvidence.learned_constraints;
 	const decisionPlan = planDecisions(request, nodes, projectLimits, globalLimits);
 	for (const node of nodes) {
-		const stubCaps = resolveStubDelegateCapabilities(node, deps.env);
-		if (stubCaps && (!stubCaps.decision_verdicts || !stubCaps.native_schema_output) && decisionPlan?.decisions.has(node.node_id)) {
-			throw new Error(`Node ${node.node_id}: stub delegate has no native_schema_output`);
+		if (node.kind === "delegate" && decisionPlan?.decisions.has(node.node_id)) {
+			const caps = deps.env[STUB_DELEGATE_FLAG] === "1"
+				? resolveStubDelegateCapabilities(node, deps.env)
+				: node.delegate?.harness === "claude"
+					? CLAUDE_DELEGATE_CAPABILITIES
+					: undefined;
+			if (caps && (!caps.decision_verdicts || !caps.native_schema_output)) {
+				throw new Error(`Node ${node.node_id}: delegate [native_schema_output]: adapter cannot back a Decision node`);
+			}
 		}
 		if (node.intervention?.choices.some(choice => choice.route) && !decisionPlan?.decisions.has(node.node_id)) {
 			throw new Error(`Node ${node.node_id}: only an intervention-enabled decision node may offer routing choices`);
@@ -1382,7 +1437,7 @@ export function buildPlanPreview(
 
 /** Dry run: the complete resolved plan (personas, models, tools, extensions, links) without creating anything. */
 export function planPreview(
-	deps: Pick<PlanningDeps, "env" | "home" | "execPath" | "extensionDir" | "checkHostAvailable">,
+	deps: Pick<PlanningDeps, "env" | "home" | "execPath" | "extensionDir" | "checkHostAvailable" | "preflightDelegate">,
 	request: GenerateRequest,
 	model?: { provider: string; id: string },
 ): PlanPreview {
@@ -1601,7 +1656,7 @@ export function stagePlan(
 
 /** Resolve a version for publication, without generating run identities, writing state or contacting Host. */
 export function prepareFactoryDefinition(
-	deps: Pick<PlanningDeps, "env" | "home" | "execPath" | "extensionDir" | "checkHostAvailable">,
+	deps: Pick<PlanningDeps, "env" | "home" | "execPath" | "extensionDir" | "checkHostAvailable" | "preflightDelegate">,
 	request: GenerateRequest,
 	sessionModel?: { provider: string; id: string; thinkingLevel?: string },
 ): RetainedFactoryDefinition {
@@ -1668,7 +1723,7 @@ export function prepareFactoryDefinition(
 
 /** Validate a retained factory definition against live prerequisites and ceilings without re-resolving aliases, personas, or defaults. */
 export function prepareFromRetainedDefinition(
-	deps: Pick<PlanningDeps, "env" | "home" | "execPath" | "extensionDir" | "checkHostAvailable">,
+	deps: Pick<PlanningDeps, "env" | "home" | "execPath" | "extensionDir" | "checkHostAvailable" | "preflightDelegate">,
 	definition: RetainedFactoryDefinition,
 	options: { checkHerdrEnv?: boolean } = {},
 ): PreparedPlan {
@@ -1737,16 +1792,33 @@ export function prepareFromRetainedDefinition(
 			validateCommandArgs(node.args, `retained args for ${node.node_id}`);
 			node.working_directory = resolveCommandWorkingDirectory(cwd, node.working_directory ?? cwd, `retained working_directory for ${node.node_id}`);
 		} else if (node.kind === "delegate") {
-			if (deps.env[STUB_DELEGATE_FLAG] !== "1") throw new Error(`Node ${node.node_id}: delegate runtime is not registered`);
-			requireDelegateTranscripts();
+			assertDelegateRequiredChecksUnsupported(node.node_id, node.required_checks, node.output_contract);
 			const hasDecision = definition.agents.some(entry => entry.node.node_id === node.node_id && entry.decision !== undefined);
-			const stubCaps = resolveStubDelegateCapabilities(node, deps.env);
-			if (!stubCaps) throw new Error(`Node ${node.node_id}: delegate runtime is not registered`);
-			node.delegate = normalizeDelegateConfig(node.delegate, node.node_id, {
-				intervention: node.intervention !== undefined,
-				decision: hasDecision,
-				parent: (node as { delegation?: unknown }).delegation !== undefined,
-			}, { source: "plan_file", capabilities: { claude: stubCaps, codex: stubCaps } });
+			if (deps.env[STUB_DELEGATE_FLAG] === "1") {
+				requireDelegateTranscripts();
+				const stubCaps = resolveStubDelegateCapabilities(node, deps.env);
+				if (!stubCaps) throw new Error(`Node ${node.node_id}: delegate runtime is not registered`);
+				node.delegate = normalizeDelegateConfig(node.delegate, node.node_id, {
+					intervention: node.intervention !== undefined,
+					decision: hasDecision,
+					parent: (node as { delegation?: unknown }).delegation !== undefined,
+				}, { source: "plan_file", capabilities: { claude: stubCaps, codex: stubCaps } });
+			} else if (node.delegate?.harness === "claude") {
+				requireDelegateTranscripts();
+				const preflight = deps.preflightDelegate
+					? deps.preflightDelegate("claude", deps.env)
+					: probeClaudePreflight(deps.env);
+				if (!preflight.ok) {
+					throw new Error(`Node ${node.node_id}: delegate [${preflight.errorClass}]: ${preflight.reason}`);
+				}
+				node.delegate = normalizeDelegateConfig(node.delegate, node.node_id, {
+					intervention: node.intervention !== undefined,
+					decision: hasDecision,
+					parent: (node as { delegation?: unknown }).delegation !== undefined,
+				}, { source: "plan_file", capabilities: { claude: CLAUDE_DELEGATE_CAPABILITIES, codex: CLAUDE_DELEGATE_CAPABILITIES } });
+			} else {
+				throw new Error(`Node ${node.node_id}: delegate runtime is not registered`);
+			}
 		} else if (node.kind !== undefined && node.kind !== "agent") {
 			throw new Error(`Invalid retained node kind for ${node.node_id}: ${JSON.stringify(node.kind)}`);
 		}

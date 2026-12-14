@@ -9,7 +9,7 @@ import { errorMessage, inboundEdgesOf, type BootstrapResult, type NodeKind } fro
 import { buildCommandEnv, discoverDeclaredArtifacts } from "./node-runner-command.ts";
 import type { NodeRunnerAdapter } from "./node-runner-contract.ts";
 import { delegateRecord, isDelegateErrorClass, tokenCount, type DelegateErrorClass, type DelegateEvidence } from "./delegate-evidence.ts";
-import { DELEGATE_CAPABILITIES, normalizeDelegateConfig } from "./delegate-config.ts";
+import { normalizeDelegateConfig, type DelegateCapabilities } from "./delegate-config.ts";
 import { requireDelegateTranscripts } from "./delegate-transcript.ts";
 import { formatSteeringNotesBlock } from "./steering.ts";
 import { evaluateNodeVerification } from "./verification.ts";
@@ -18,7 +18,20 @@ export const STUB_DELEGATE_FLAG = "PI_BOOTSTRAP_TEST_DELEGATE";
 export const STUB_DELEGATE_RESUME_FLAG = "PI_BOOTSTRAP_TEST_DELEGATE_RESUME";
 export const STUB_DELEGATE_STEERING_FLAG = "PI_BOOTSTRAP_TEST_DELEGATE_STEERING";
 const STUB_AUTH_ENV = ["BOOTSTRAP_STUB_AUTH"];
-const BASE_STUB_CAPABILITIES = Object.freeze({ ...DELEGATE_CAPABILITIES.claude, loop_revision_mode: "clean_slate", steering_notes: false, direct_coms_handoff: true } as const);
+// Keep stub capabilities explicit and independent from production harness declarations (dw-05 m1).
+const BASE_STUB_CAPABILITIES: DelegateCapabilities = Object.freeze({
+	launch_mode: "headless_process",
+	local_checkout_access: "exclusive_or_shared",
+	loop_revision_mode: "clean_slate",
+	steering_notes: false,
+	direction_requests: false,
+	token_telemetry: true,
+	decision_verdicts: true,
+	external_effects: "bounded_local",
+	completion_channel: "stdout_stream",
+	native_schema_output: true,
+	direct_coms_handoff: true,
+});
 const DELEGATE_STEERING_AUTHORITY_GUIDANCE =
 	"If a steering note conflicts irreconcilably with your assignment, write scope, or risk-lane rules, report the conflict in your final result and fail if you cannot proceed safely.";
 

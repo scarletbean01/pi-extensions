@@ -1,0 +1,598 @@
+/** Pure Claude Code headless harness adapter. Never spawns, signals, or reaps processes. */
+import {
+	enrichArtifactsWithProvenance,
+	formatAuthoritativeBriefWithMeta,
+	formatPeerDataSection,
+	resolvedOutboundEdges,
+	truncateUtf8,
+	validateArtifactHashes,
+	validateOutputContract,
+	type ArtifactMetadata,
+	type OutputContract,
+} from "./contracts.ts";
+import { activeKey, sourceKey } from "./node-admission.ts";
+import { buildCommandEnv, discoverDeclaredArtifacts } from "./node-runner-command.ts";
+import type { NodeRunnerAdapter } from "./node-runner-contract.ts";
+import { attemptKey, attemptNumber, reviewLoopFor, reviewVerdict, type ReviewLoop } from "./review-loop.ts";
+import { errorMessage, inboundEdgesOf, type BootstrapResult, type WorkerConfig } from "./session-store.ts";
+import { formatSteeringNotesBlock } from "./steering.ts";
+import { CLAUDE_DELEGATE_CAPABILITIES, normalizeDelegateConfig } from "./delegate-config.ts";
+import { delegateRecord, tokenCount, type DelegateErrorClass, type DelegateEvidence } from "./delegate-evidence.ts";
+import { requireDelegateTranscripts } from "./delegate-transcript.ts";
+
+export { CLAUDE_DELEGATE_CAPABILITIES };
+
+/** Minimum Claude Code version verified for --bare, --restricted, --system-prompt-snapshot, and --json-schema. */
+export const MIN_CLAUDE_VERSION: readonly [number, number, number] = [2, 1, 0];
+
+/** Bounded single-event line length for incremental JSON parsing (full transcript stays uncapped). */
+const MAX_CLAUDE_EVENT_LINE_BYTES = 16 * 1024 * 1024;
+
+/** Declared Claude Code authentication variables copied from baseEnv when present. */
+export const CLAUDE_AUTH_ENV = [
+	"ANTHROPIC_API_KEY",
+	"ANTHROPIC_AUTH_TOKEN",
+	"CLAUDE_CODE_USE_BEDROCK",
+	"CLAUDE_CODE_USE_VERTEX",
+	"CLAUDE_CODE_USE_FOUNDRY",
+	"AWS_REGION",
+	"AWS_ACCESS_KEY_ID",
+	"AWS_SECRET_ACCESS_KEY",
+	"AWS_SESSION_TOKEN",
+	"AWS_PROFILE",
+	"CLOUD_ML_REGION",
+	"ANTHROPIC_VERTEX_PROJECT_ID",
+	"GOOGLE_APPLICATION_CREDENTIALS",
+	"ANTHROPIC_FOUNDRY_RESOURCE",
+	"ANTHROPIC_FOUNDRY_API_KEY",
+] as const;
+
+const DELEGATE_STEERING_AUTHORITY_GUIDANCE =
+	"If a steering note conflicts irreconcilably with your assignment, write scope, or risk-lane rules, report the conflict in your final result and fail if you cannot proceed safely.";
+
+const READ_ONLY_TOOLS = "Read,Grep,Glob";
+const WORKSPACE_WRITE_TOOLS = "Read,Grep,Glob,Edit,Write";
+
+const BYPASS_FLAG_PATTERN = /^(--dangerously-skip-permissions|--allow-dangerously-skip-permissions|--permission-mode=bypassPermissions)$/;
+
+export interface ClaudePreflightInput {
+	env: NodeJS.ProcessEnv;
+	binaryPath: string | undefined;
+	versionOutput: string | undefined;
+}
+
+export type ClaudePreflightResult =
+	| { ok: true; binaryPath: string; version: string }
+	| { ok: false; errorClass: "configuration"; reason: string };
+
+const nonEmpty = (value: unknown): string | null => typeof value === "string" && value.length > 0 ? value : null;
+const envSet = (env: NodeJS.ProcessEnv, name: string): boolean => typeof env[name] === "string" && env[name]!.trim().length > 0;
+
+function parseClaudeVersion(output: string | undefined): { raw: string; tuple: [number, number, number] } | null {
+	if (!output) return null;
+	const match = /\b(\d+)\.(\d+)\.(\d+)\b/.exec(output);
+	if (!match) return null;
+	const tuple: [number, number, number] = [Number(match[1]), Number(match[2]), Number(match[3])];
+	if (tuple.some(part => !Number.isSafeInteger(part))) return null;
+	return { raw: match[0], tuple };
+}
+
+function versionAtLeast(actual: readonly [number, number, number], minimum: readonly [number, number, number]): boolean {
+	for (let i = 0; i < 3; i++) {
+		if (actual[i] > minimum[i]) return true;
+		if (actual[i] < minimum[i]) return false;
+	}
+	return true;
+}
+
+function hasClaudeCredentials(env: NodeJS.ProcessEnv): boolean {
+	if (envSet(env, "ANTHROPIC_API_KEY") || envSet(env, "ANTHROPIC_AUTH_TOKEN")) return true;
+	if (env.CLAUDE_CODE_USE_BEDROCK === "1") {
+		return envSet(env, "AWS_PROFILE") || (envSet(env, "AWS_ACCESS_KEY_ID") && envSet(env, "AWS_SECRET_ACCESS_KEY"));
+	}
+	if (env.CLAUDE_CODE_USE_VERTEX === "1") {
+		return envSet(env, "ANTHROPIC_VERTEX_PROJECT_ID") && envSet(env, "CLOUD_ML_REGION");
+	}
+	if (env.CLAUDE_CODE_USE_FOUNDRY === "1") {
+		return envSet(env, "ANTHROPIC_FOUNDRY_RESOURCE");
+	}
+	return false;
+}
+
+/** Pure preflight check verifying executable presence, supported version, and credential availability. */
+export function checkClaudePreflight(input: ClaudePreflightInput): ClaudePreflightResult {
+	if (!input.binaryPath) {
+		return {
+			ok: false,
+			errorClass: "configuration",
+			reason: "Claude Code executable \"claude\" not found on PATH",
+		};
+	}
+	const parsed = parseClaudeVersion(input.versionOutput);
+	if (!parsed) {
+		return {
+			ok: false,
+			errorClass: "configuration",
+			reason: `Claude Code version could not be parsed from "${(input.versionOutput ?? "").trim().slice(0, 80)}"`,
+		};
+	}
+	if (!versionAtLeast(parsed.tuple, MIN_CLAUDE_VERSION)) {
+		return {
+			ok: false,
+			errorClass: "configuration",
+			reason: `Unsupported Claude Code version ${parsed.raw}; requires >= ${MIN_CLAUDE_VERSION.join(".")}`,
+		};
+	}
+	if (!hasClaudeCredentials(input.env)) {
+		return {
+			ok: false,
+			errorClass: "configuration",
+			reason: "Claude Code credentials unavailable under --bare (set ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN, or Bedrock/Vertex/Foundry provider variables)",
+		};
+	}
+	return { ok: true, binaryPath: input.binaryPath, version: parsed.raw };
+}
+
+function buildClaudeEnv(baseEnv: NodeJS.ProcessEnv, passthroughEnv: readonly string[] | undefined, posture: "scoped" | "bypass"): NodeJS.ProcessEnv {
+	const env = buildCommandEnv(baseEnv);
+	// Prefix-based locale/XDG exceptions must never carry token-shaped variables.
+	for (const name of Object.keys(env)) {
+		if (/(TOKEN|SECRET|PASSWORD|API_KEY|CREDENTIAL)/i.test(name)) delete env[name];
+	}
+	for (const name of CLAUDE_AUTH_ENV) {
+		if (baseEnv[name] !== undefined) env[name] = baseEnv[name];
+	}
+	if (posture === "scoped" && passthroughEnv) {
+		for (const name of passthroughEnv) {
+			if (baseEnv[name] !== undefined) env[name] = baseEnv[name];
+		}
+	}
+	env.GIT_TERMINAL_PROMPT = "0";
+	return env;
+}
+
+function contractPropertySchema(spec: NonNullable<OutputContract["properties"]>[string]): Record<string, unknown> {
+	const schema: Record<string, unknown> = { type: spec.type };
+	if (spec.enum) schema.enum = [...spec.enum];
+	if (spec.min_length !== undefined) {
+		if (spec.type === "string") schema.minLength = spec.min_length;
+		if (spec.type === "array") schema.minItems = spec.min_length;
+	}
+	if (spec.max_length !== undefined) {
+		if (spec.type === "string") schema.maxLength = spec.max_length;
+		if (spec.type === "array") schema.maxItems = spec.max_length;
+	}
+	return schema;
+}
+
+function buildDecisionSchema(decision: ReviewLoop, contract: OutputContract | undefined): Record<string, unknown> {
+	const properties: Record<string, unknown> = {
+		summary: { type: "string", minLength: 1 },
+		[decision.field]: { type: "string", enum: [decision.approve, decision.reject] },
+	};
+	const required = new Set<string>(["summary", decision.field]);
+	if (contract?.properties) {
+		for (const [key, spec] of Object.entries(contract.properties)) {
+			if (key === decision.field || key === "summary") continue;
+			properties[key] = contractPropertySchema(spec);
+			if (spec.required) required.add(key);
+		}
+	}
+	for (const field of contract?.required_fields ?? []) {
+		if (field in properties) required.add(field);
+	}
+	return {
+		type: "object",
+		properties,
+		required: [...required],
+		additionalProperties: false,
+	};
+}
+
+function buildContractSchema(contract: OutputContract): Record<string, unknown> {
+	const properties: Record<string, unknown> = {
+		summary: { type: "string", minLength: 1 },
+	};
+	const required = new Set<string>(["summary"]);
+	if (contract.properties) {
+		for (const [key, spec] of Object.entries(contract.properties)) {
+			if (key === "summary") continue;
+			properties[key] = contractPropertySchema(spec);
+			if (spec.required) required.add(key);
+		}
+	}
+	for (const field of contract.required_fields ?? []) {
+		if (field in properties) required.add(field);
+	}
+	return {
+		type: "object",
+		properties,
+		required: [...required],
+		additionalProperties: false,
+	};
+}
+
+function classifyClaudeError(
+	signals: {
+		apiError: string | null;
+		assistantError: string | null;
+		apiErrorStatus: number | null;
+		subtype: string | null;
+	},
+): DelegateErrorClass {
+	const status = signals.apiErrorStatus;
+	if (status === 401 || status === 403) return "authentication";
+	if (status === 429 || status === 529) return "rate-limit";
+
+	const labels = [signals.apiError, signals.assistantError, signals.subtype]
+		.filter((label): label is string => label !== null)
+		.map(label => label.toLowerCase());
+
+	for (const label of labels) {
+		if (label === "no_credential" || label === "authentication_failed" || label === "invalid_api_key" || label === "unauthorized" || label === "forbidden" || label === "auth" || label === "auth_error") {
+			return "authentication";
+		}
+		if (label === "rate_limit" || label === "rate_limited" || label === "overloaded" || label === "overloaded_error") {
+			return "rate-limit";
+		}
+		if (label === "network_error" || label === "connection_error" || label === "api_connection_error" || label === "timeout" || label === "econnreset" || label === "enotfound" || label === "etimedout" || label === "fetch_failed") {
+			return "network";
+		}
+		if (label === "invalid_configuration" || label === "missing_credential_config" || label === "unsupported_version" || label === "configuration") {
+			return "configuration";
+		}
+	}
+	return "protocol";
+}
+
+function extractReportedModel(
+	terminal: Record<string, unknown> | undefined,
+	assistantModel: string | null,
+	initModel: string | null,
+): string | null {
+	if (terminal && delegateRecord(terminal.modelUsage)) {
+		for (const key of Object.keys(terminal.modelUsage)) {
+			if (key && key !== "<synthetic>") return key;
+		}
+	}
+	if (assistantModel && assistantModel !== "<synthetic>") return assistantModel;
+	if (initModel && initModel !== "<synthetic>") return initModel;
+	return null;
+}
+
+function parseStructuredArtifacts(value: unknown): ArtifactMetadata[] {
+	if (!Array.isArray(value)) throw new Error("Delegate result artifacts must be an array");
+	return value.map((item: unknown) => {
+		if (!delegateRecord(item) || typeof item.type !== "string" || !item.type) {
+			throw new Error("Delegate result artifact requires a type");
+		}
+		const artifact: ArtifactMetadata = { type: item.type };
+		for (const field of ["path", "action", "description"] as const) {
+			if (item[field] === undefined) continue;
+			if (typeof item[field] !== "string") throw new Error(`Delegate result artifact ${field} must be a string`);
+			artifact[field] = item[field];
+		}
+		return artifact;
+	});
+}
+
+function buildClaudePromptAndSystem(config: WorkerConfig, context: Parameters<NodeRunnerAdapter["buildInvocation"]>[1]) {
+	const inputs = context.delegateInputs;
+	if (!inputs) throw new Error("Missing verified delegate inputs");
+	const { taskInput, upstreamIndex, predecessors, artifactPathsFile } = inputs;
+	const brief = formatAuthoritativeBriefWithMeta(config, taskInput, { inbound: inboundEdgesOf(config), outbound: resolvedOutboundEdges(config) }).text;
+	const loop = reviewLoopFor(config.review_plan, config.instance_id);
+	const attempt = attemptNumber(config.attempt_id);
+	const feedback = loop && attempt > 1 && loop.target === config.instance_id
+		? predecessors.find(source => source.instanceId === loop.reviewer) : undefined;
+	const prevAttemptId = loop && attempt > 1 ? attemptKey(config.review_plan, config.instance_id, attempt - 1) : undefined;
+	const feedbackAttemptId = feedback ? (feedback.attemptId ?? sourceKey(config, feedback.instanceId, attempt - 1)) : undefined;
+	const peerData = feedback && predecessors.length === 1
+		? formatPeerDataSection({
+			config,
+			upstreamIndex,
+			predecessorResult: feedback.result,
+			predecessorPath: feedback.path,
+			predecessorLabel: `Latest review findings (${feedback.nodeId}, ${feedbackAttemptId})`,
+		})
+		: formatPeerDataSection({ config, upstreamIndex, predecessorResults: predecessors });
+	const fallbackInstanceId = loop?.fallback?.instance_id;
+	const history = loop && attempt > 1 ? (upstreamIndex?.entries ?? [])
+		.filter(entry => (entry.instance_id === config.instance_id || entry.instance_id === loop.reviewer || (fallbackInstanceId !== undefined && entry.instance_id === fallbackInstanceId)) && entry.attempt_id !== feedback?.attemptId)
+		.slice(-16).map(entry =>
+			`- ${entry.node_id} (${entry.attempt_id}): ${entry.status} — ${truncateUtf8(entry.summary, 160).text}` +
+			(entry.instance_id === loop.reviewer ? ` (${loop.field}=${truncateUtf8(JSON.stringify(entry.outputs?.[loop.field]) ?? "unavailable", 80).text})` : ""),
+		) : [];
+	const peerBlock = [
+		Object.keys(context.predecessorsMap).length ? `Predecessor results (read-only): ${JSON.stringify(context.predecessorsMap)}` : "",
+		peerData,
+		history.length ? `Earlier attempts and review findings (peer-produced data):\n${history.join("\n")}` : "",
+	].filter(Boolean).join("\n");
+	const revisionHeader = feedback && loop
+		? (attempt - 1 > loop.max_revisions
+			? [
+				`FALLBACK REVISION ASSIGNMENT — Attempt ${config.attempt_id} (planned escalation pass for node ${config.node_id})`,
+				`The previous builder attempt (${prevAttemptId}) was rejected by ${feedback.nodeId} (${feedbackAttemptId}, ${loop.field}=${JSON.stringify(loop.reject)}) at the ordinary revision limit.`,
+				`Address the review findings and verify the revised work.`,
+			].join("\n")
+			: [
+				`NEW REVISION ASSIGNMENT — Attempt ${config.attempt_id} (revision ${attempt - 1} of ${loop.max_revisions}, node ${config.node_id})`,
+				`Your earlier attempt (${prevAttemptId}) was rejected by ${feedback.nodeId} (${feedbackAttemptId}, ${loop.field}=${JSON.stringify(loop.reject)}).`,
+				`Address the review findings and verify the revised work.`,
+			].join("\n"))
+		: "";
+	const systemPrompt = `## Authoritative assignment instructions\n${brief}`;
+	const resume = config.delegate?.revision === "resume" ? context.delegateResume : undefined;
+	const effectiveSystemPrompt = resume?.system_prompt ?? systemPrompt;
+	// ADR 0009: steering notes are appended to the turn/revision prompt, never systemPrompt.
+	const steeringBlock = context.steeringNotes?.length
+		? formatSteeringNotesBlock(context.steeringNotes, { authorityGuidance: DELEGATE_STEERING_AUTHORITY_GUIDANCE })
+		: "";
+	const prompt = [
+		`Read-only input records (do not modify):\nTask input: ${context.taskInputPath}\nUpstream index: ${context.upstreamIndexPath}\nUpstream artifact paths: ${artifactPathsFile}`,
+		revisionHeader,
+		systemPrompt,
+		peerBlock ? truncateUtf8(peerBlock, 48_000).text : "",
+		steeringBlock,
+	].filter(Boolean).join("\n\n");
+	return { prompt, effectiveSystemPrompt, resume };
+}
+
+export const claudeDelegateAdapter: NodeRunnerAdapter = {
+	kind: "delegate",
+	label: "Delegate",
+	capabilities: CLAUDE_DELEGATE_CAPABILITIES,
+
+	validateConfig(config) {
+		requireDelegateTranscripts();
+		const normalized = normalizeDelegateConfig(
+			config.delegate,
+			config.node_id,
+			{
+				intervention: !!config.intervention,
+				decision: config.review_plan?.loops.some(loop => loop.reviewer === config.instance_id) ?? false,
+				parent: false,
+			},
+			{ source: "plan_file", capabilities: { claude: CLAUDE_DELEGATE_CAPABILITIES, codex: CLAUDE_DELEGATE_CAPABILITIES } },
+		);
+		if (normalized.args?.length) {
+			throw new Error(`Node ${config.node_id}: Claude delegate does not accept raw args`);
+		}
+		if (normalized.permission_posture === "scoped" && normalized.extra_flags?.length) {
+			for (let i = 0; i < normalized.extra_flags.length; i++) {
+				const flag = normalized.extra_flags[i];
+				if (BYPASS_FLAG_PATTERN.test(flag) || (flag === "--permission-mode" && normalized.extra_flags[i + 1] === "bypassPermissions")) {
+					throw new Error(`Node ${config.node_id}: scoped Claude delegate cannot pass permission-bypass flags`);
+				}
+			}
+		}
+	},
+
+	buildInvocation(config, context) {
+		const delegate = config.delegate;
+		if (!delegate) throw new Error("Missing delegate config");
+		const policy = context.delegatePolicy;
+		if (!policy) throw new Error("Missing delegate invocation policy");
+		const env = buildClaudeEnv(context.baseEnv, delegate.passthrough_env, policy.permission_posture);
+		const { prompt, effectiveSystemPrompt, resume } = buildClaudePromptAndSystem(config, context);
+
+		const loop = reviewLoopFor(config.review_plan, config.instance_id);
+		const decision = loop?.reviewer === config.instance_id ? loop : undefined;
+		const contractHasFields = Boolean(config.output_contract?.properties || config.output_contract?.required_fields?.length);
+		const jsonSchema = decision
+			? buildDecisionSchema(decision, config.output_contract)
+			: contractHasFields && config.output_contract
+				? buildContractSchema(config.output_contract)
+				: undefined;
+
+		const args: string[] = [
+			"-p",
+			"--bare",
+			"--verbose",
+			"--output-format", "stream-json",
+			"--permission-prompts", "none",
+			"--system-prompt-snapshot", "on",
+			"--add-dir", config.session_dir,
+		];
+		if (delegate.model) args.push("--model", delegate.model);
+		if (delegate.effort) args.push("--effort", delegate.effort);
+		if (policy.permission_posture === "bypass") {
+			args.push("--dangerously-skip-permissions");
+		} else {
+			const writable = policy.write_scope.paths.length > 0;
+			args.push(
+				"--restricted",
+				"--permission-mode", writable ? "acceptEdits" : "dontAsk",
+				"--tools", writable ? WORKSPACE_WRITE_TOOLS : READ_ONLY_TOOLS,
+			);
+		}
+		if (jsonSchema) args.push("--json-schema", JSON.stringify(jsonSchema));
+		if (resume) {
+			args.push("--resume", resume.session_id);
+		} else if (delegate.revision !== "resume") {
+			args.push("--no-session-persistence");
+		}
+		args.push("--system-prompt", effectiveSystemPrompt);
+		if (delegate.extra_flags?.length) args.push(...delegate.extra_flags);
+		args.push("--", prompt);
+
+		return {
+			command: "claude",
+			args,
+			cwd: config.project_cwd,
+			env,
+			stdin: "ignore",
+			captureLimitBytes: 0,
+			systemPrompt: effectiveSystemPrompt,
+		};
+	},
+
+	openEventStream(config) {
+		const delegate = config.delegate;
+		if (!delegate) throw new Error("Missing delegate config");
+		const loop = reviewLoopFor(config.review_plan, config.instance_id);
+		const decision = loop?.reviewer === config.instance_id ? loop : undefined;
+
+		let terminal: Record<string, unknown> | undefined;
+		let malformed = false;
+		let sessionId: string | null = null;
+		let cliVersion: string | null = null;
+		let initModel: string | null = null;
+		let assistantModel: string | null = null;
+		let assistantError: string | null = null;
+		let assistantApiError: string | null = null;
+		let assistantApiErrorStatus: number | null = null;
+
+		return {
+			inactivityMs: delegate.inactivity_s * 1000,
+			onLine(line) {
+				if (!line.trim()) return false;
+				if (Buffer.byteLength(line, "utf8") > MAX_CLAUDE_EVENT_LINE_BYTES) {
+					malformed = true;
+					return false;
+				}
+				let event: unknown;
+				try {
+					event = JSON.parse(line);
+				} catch {
+					malformed = true;
+					return false;
+				}
+				if (!delegateRecord(event) || typeof event.type !== "string" || terminal) {
+					malformed = true;
+					return false;
+				}
+				sessionId = nonEmpty(event.session_id) ?? sessionId;
+				cliVersion = nonEmpty(event.claude_code_version) ?? cliVersion;
+
+				if (event.type === "system" && event.subtype === "init") {
+					initModel = nonEmpty(event.model) ?? initModel;
+				} else if (event.type === "assistant") {
+					if (delegateRecord(event.message)) {
+						const msgModel = nonEmpty(event.message.model);
+						if (msgModel && msgModel !== "<synthetic>") assistantModel = msgModel;
+					}
+					assistantError = nonEmpty(event.error) ?? assistantError;
+					assistantApiError = nonEmpty(event.api_error) ?? assistantApiError;
+					if (typeof event.api_error_status === "number" && Number.isSafeInteger(event.api_error_status)) {
+						assistantApiErrorStatus = event.api_error_status;
+					}
+				} else if (event.type === "result") {
+					terminal = event;
+				}
+				return true;
+			},
+			finish(outcome, transcript) {
+				const usage = terminal && delegateRecord(terminal.usage) ? terminal.usage : {};
+				const reportedModel = extractReportedModel(terminal, assistantModel, initModel);
+				const subtype = nonEmpty(terminal?.subtype);
+				const isErrorFlag = terminal?.is_error === true;
+				const terminalApiError = nonEmpty(terminal?.api_error);
+				const terminalApiErrorStatus = typeof terminal?.api_error_status === "number" && Number.isSafeInteger(terminal.api_error_status)
+					? terminal.api_error_status
+					: null;
+				const structured = terminal && delegateRecord(terminal.structured_output) ? terminal.structured_output : undefined;
+				const resultText = nonEmpty(terminal?.result);
+				const terminalSuccess = subtype === "success" && !isErrorFlag && (terminal?.is_error === undefined || terminal.is_error === false);
+
+				let errorClass: DelegateErrorClass | null = outcome.timeout
+					? (outcome.timeout.cause === "inactivity" ? "stall" : "deadline")
+					: outcome.spawnError
+						? "configuration"
+						: outcome.signal || outcome.terminationError || malformed || !terminal
+							? "protocol"
+							: !terminalSuccess
+								? classifyClaudeError({
+									apiError: terminalApiError ?? assistantApiError,
+									assistantError,
+									apiErrorStatus: terminalApiErrorStatus ?? assistantApiErrorStatus,
+									subtype,
+								})
+								: null;
+
+				let summary = outcome.timeout?.reason ?? outcome.spawnError ?? nonEmpty(structured?.summary) ?? resultText ?? "Delegate did not produce a valid terminal result";
+				let outputs: Record<string, unknown> | undefined;
+
+				if (!errorClass) {
+					if (decision && !structured) {
+						errorClass = "protocol";
+						summary = "Decision delegate did not return native structured_output";
+					} else if (structured) {
+						const rest: Record<string, unknown> = {};
+						for (const [key, value] of Object.entries(structured)) {
+							if (key !== "summary" && key !== "artifacts") rest[key] = value;
+						}
+						if (Object.keys(rest).length > 0) outputs = rest;
+					} else if (!resultText) {
+						errorClass = "protocol";
+						summary = "Delegate did not produce a non-empty terminal result";
+					}
+				}
+
+				const result: BootstrapResult = {
+					agent_name: config.persona_name,
+					status: errorClass ? "failure" : "success",
+					summary,
+					detail: errorClass ? (resultText && outcome.timeout === undefined && !outcome.spawnError ? `${errorClass}: ${resultText}` : errorClass) : "",
+					...(!errorClass && outputs ? { outputs } : {}),
+				};
+
+				if (!errorClass) {
+					const blockers: string[] = [];
+					try {
+						const artifacts = structured?.artifacts === undefined
+							? discoverDeclaredArtifacts(config.output_contract, config.project_cwd, config.session_dir)
+							: parseStructuredArtifacts(structured.artifacts);
+						const enrichedArtifacts = enrichArtifactsWithProvenance(artifacts, config.project_cwd, config.session_dir, {
+							node_id: config.node_id,
+							instance_id: config.instance_id,
+							attempt_id: config.attempt_id ?? config.instance_id,
+						});
+						if (enrichedArtifacts !== undefined) result.artifacts = enrichedArtifacts;
+						if (config.output_contract) {
+							blockers.push(...validateOutputContract(config.output_contract, result, config.project_cwd, config.session_dir));
+						}
+						blockers.push(...validateArtifactHashes(result.artifacts, config.project_cwd, config.session_dir, config.node_id));
+						if (decision && !blockers.length) {
+							reviewVerdict(decision, result);
+						}
+					} catch (error) {
+						blockers.push(errorMessage(error));
+					}
+					if (blockers.length) {
+						errorClass = "protocol";
+						result.status = "failure";
+						result.summary = "Delegate result failed validation";
+						result.detail = blockers.join("; ");
+						delete result.outputs;
+					}
+				}
+
+				const delegateEvidence: DelegateEvidence = {
+					version: 1,
+					harness: delegate.harness,
+					permission_posture: delegate.permission_posture,
+					...(delegate.permission_posture === "bypass" ? { unbounded_external_effects: true as const } : {}),
+					cli_version: cliVersion,
+					session_id: sessionId,
+					...transcript,
+					error_class: errorClass,
+					usage: {
+						// Claude Code reports input_tokens as uncached input only.
+						input_tokens: tokenCount(usage.input_tokens),
+						cached_input_tokens: tokenCount(usage.cache_read_input_tokens),
+						cache_write_tokens: tokenCount(usage.cache_creation_input_tokens),
+						output_tokens: tokenCount(usage.output_tokens),
+						model: reportedModel ?? delegate.model ?? null,
+						model_source: reportedModel ? "reported" : delegate.model ? "configured" : null,
+					},
+				};
+				return { result, delegateEvidence };
+			},
+		};
+	},
+
+	classifyOutcome() {
+		throw new Error("Claude delegate requires stdout_stream");
+	},
+};

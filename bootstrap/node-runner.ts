@@ -38,6 +38,7 @@ import {
 	verifyStandaloneTaskInput, workingChainPredecessor, humanWait,
 } from "./node-admission.ts";
 import { materializeDelegateInputs, type DelegateSource } from "./delegate-inputs.ts";
+import { claudeDelegateAdapter } from "./delegate-claude.ts";
 import { createStubDelegateAdapter, STUB_DELEGATE_FLAG, STUB_DELEGATE_RESUME_FLAG, STUB_DELEGATE_STEERING_FLAG } from "./delegate-stub.ts";
 import { openDelegateTranscript } from "./delegate-transcript.ts";
 import { assertDelegateCredentialPolicy } from "./delegate-config.ts";
@@ -93,11 +94,16 @@ export function createNodeRunnerDriver(
 ) {
 	let config = parseWorkerConfig(readJson<unknown>(configPath));
 	const env = options.env ?? process.env;
-	const runtimeAdapters = env[STUB_DELEGATE_FLAG] === "1" && adapters === DEFAULT_NODE_RUNNER_ADAPTERS
-		? { ...adapters, delegate: createStubDelegateAdapter({
-			resumable: env[STUB_DELEGATE_RESUME_FLAG] === "1",
-			steeringNotes: env[STUB_DELEGATE_STEERING_FLAG] === "1",
-		}) } : adapters;
+	const runtimeAdapters = adapters !== DEFAULT_NODE_RUNNER_ADAPTERS
+		? adapters
+		: env[STUB_DELEGATE_FLAG] === "1"
+			? { ...adapters, delegate: createStubDelegateAdapter({
+				resumable: env[STUB_DELEGATE_RESUME_FLAG] === "1",
+				steeringNotes: env[STUB_DELEGATE_STEERING_FLAG] === "1",
+			}) }
+			: config.kind === "delegate" && config.delegate?.harness === "claude"
+				? { ...adapters, delegate: claudeDelegateAdapter }
+				: adapters;
 	if (config.kind === "delegate" && config.delegate) {
 		assertDelegateCredentialPolicy(config.delegate, config.node_id);
 	}

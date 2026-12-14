@@ -43,10 +43,38 @@ for (const [label, patch, steeringTargets, reason] of [
 	});
 }
 
-test("launch preparation fails closed rather than treating a delegate as an agent", () => {
+test("launch preparation fails closed for unregistered codex delegate", () => {
+	const codexAssignment = { ...assignment, delegate: { harness: "codex" as const, model: "example", effort: "high" } };
 	assert.throws(() => preparePlan(deps, {
-		topology: "graph", project_cwd: process.cwd(), task: "Review docs", agents: [assignment],
+		topology: "graph", project_cwd: process.cwd(), task: "Review docs", agents: [codexAssignment],
 	}, undefined, false), /delegate runtime is not registered/);
+});
+
+test("launch preparation runs Claude preflight and rejects missing executable or credentials before spending an attempt", () => {
+	assert.throws(() => preparePlan({
+		...deps,
+		preflightDelegate: () => ({ ok: false, errorClass: "configuration", reason: "Claude Code executable \"claude\" not found on PATH" }),
+	}, {
+		topology: "graph", project_cwd: process.cwd(), task: "Review docs", agents: [assignment],
+	}, undefined, false), /\[configuration\].*not found/i);
+
+	assert.throws(() => preparePlan({
+		...deps,
+		preflightDelegate: () => ({ ok: false, errorClass: "configuration", reason: "Claude Code credentials unavailable under --bare" }),
+	}, {
+		topology: "graph", project_cwd: process.cwd(), task: "Review docs", agents: [assignment],
+	}, undefined, false), /\[configuration\].*credentials/i);
+});
+
+test("delegate plan rejects required_checks on node or output_contract with a named capability reason", () => {
+	assert.throws(
+		() => normalizeAgents("graph", [{ ...assignment, required_checks: ["tests"] }]),
+		/verification_evidence.*required_checks/i,
+	);
+	assert.throws(
+		() => normalizeAgents("graph", [{ ...assignment, output_contract: { required_checks: ["lint"] } }]),
+		/verification_evidence.*required_checks/i,
+	);
 });
 
 for (const [field, value] of [["args", ["untrusted"]], ["extra_flags", ["untrusted"]], ["passthrough_env", ["EXAMPLE_TOKEN"]]] as const) {
