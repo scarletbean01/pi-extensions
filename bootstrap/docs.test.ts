@@ -970,3 +970,37 @@ test("model-facing descriptions enforce the Steering note glossary's avoided syn
 		assert.doesNotMatch(description, forbidden, `Model-facing description uses avoided Steering note vocabulary: ${description}`);
 	}
 });
+
+test("README and HOST docs accurately document token-efficiency P2 behavior", () => {
+	// Schema budget baseline and safety bound match bootstrap/tools.test.ts.
+	assert.match(readme, /25,012 characters \/ 25,018 UTF-8 bytes across eight tools/);
+	assert.match(readme, /25,032.*loose safety bound/i);
+
+	// Cache-safe activation on first bootstrap_generate call (including dry_run: true).
+	assert.match(readme, /Calling `bootstrap_generate` \(including `dry_run: true`/);
+	assert.match(readme, /the first `bootstrap_generate` call \(including `dry_run: true` and failed launches/);
+	assert.doesNotMatch(readme, /A dry run does not activate run-management tools/i);
+	assert.doesNotMatch(host, /Dry-run planning alone does not/i);
+
+	// Local-only startup discovery excludes cleaned manifests.
+	for (const [label, text] of [["README.md", readme], ["HOST.md", host]] as const) {
+		assert.match(text, /local-only manifests with `status === "cleaned"` are also excluded from startup open-run discovery/, label);
+	}
+
+	// Optional wait_ms / auto_report applies to both inline and plan_id launches.
+	assert.match(readme, /inline plan fields \([^)]*`wait_ms\?`, `auto_report\?`[^)]*\) or with `\{ plan_id, request_id\?, wait_ms\?, auto_report\? \}`/);
+	assert.match(readme, /combining `dry_run: true` with `wait_ms` is rejected/);
+
+	// Auto-cleanup + auto_report wording matches reporting.ts and bootstrap.ts.
+	assert.match(readme, /report saved automatically\./);
+	assert.match(readme, /existing report preserved\./);
+	assert.match(readme, /`Report saved: <path>`/);
+	assert.doesNotMatch(readme, /cleaned up automatically, and where the report was saved/);
+
+	// write_scope dedup applies only to status "unknown", keyed on mode and reason.
+	assert.match(readme, /multiple nodes report `write_scope` status `unknown` with the same mode and reason/);
+	assert.doesNotMatch(readme, /share the exact same `write_scope` status and reason/);
+
+	// Pi 1.10.0+ <model> banner stripping is documented.
+	assert.match(readme, /`<model>` banner stripped/);
+});
