@@ -24,7 +24,7 @@ import type { Host } from "./host.ts";
 import { executePreparedLaunch } from "./launch.ts";
 import { prepareDirectLaunch } from "./planning.ts";
 import { parseCompletion, resultPath, SessionStore } from "./session-store.ts";
-import { createSteeringNoteRecord } from "./steering.ts";
+import { createSteeringNoteRecord, readSteeringRecords } from "./steering.ts";
 import { supportsDelegateTranscripts } from "./delegate-transcript.ts";
 import type { DelegateHarness } from "./delegate-config.ts";
 import type { WorkerConfig } from "./session-store.ts";
@@ -423,13 +423,13 @@ console.log(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 10, 
 		}
 	});
 
-	e2eTest(`[${harness}] 9. steering note between attempts is claimed and injected into the prompt`, () => {
+	e2eTest(`[${harness}] 9. steering note queued before attempt is claimed and injected into the prompt`, () => {
 		withDirs(`dw12-${harness}-steer-`, ({ root, binDir, sessionDir, cwd }) => {
 			const argvLog = join(root, "argv.jsonl");
 			const noteText = `STEER_MARKER_${harness}_42`;
 			installFakeHarness(binDir, harness, emitSuccessBody(harness, { argvLog }));
 			const instanceId = `a1-steer-${harness}`;
-			createSteeringNoteRecord({
+			const note = createSteeringNoteRecord({
 				sessionDir,
 				taskId: `e2e-${harness}`,
 				runToken: "e2e-token",
@@ -444,6 +444,8 @@ console.log(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 10, 
 			const args = JSON.parse(readFileSync(argvLog, "utf8").trim()) as string[];
 			const promptArg = args[args.length - 1];
 			assert.ok(promptArg.includes(noteText), `expected steering note in prompt for ${harness}`);
+			const steeringRecords = readSteeringRecords(sessionDir);
+			assert.ok(steeringRecords.claims.has(note.note_id), `expected steering note ${note.note_id} to be claimed`);
 		});
 	});
 
@@ -466,10 +468,15 @@ console.log(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 10, 
 			assert.ok(existsSync(rogueFile));
 			const complete = readCompletion(sessionDir, run.identity);
 			assert.equal(complete.result.status, "failure");
+			assert.match(
+				`${complete.result.summary}\n${complete.result.detail ?? ""}`,
+				/write.?scope|unauthorized\.txt/i,
+				`expected failure to be attributed to Write scope for ${harness}`,
+			);
 		});
 	});
 
-	e2eTest(`[${harness}] 11. surviving detached descendant fails settlement closed (needs_attention)`, () => {
+	e2eTest(`[${harness}] 11. surviving detached descendant fails fallback settlement closed (needs_attention)`, () => {
 		withDirs(`dw12-${harness}-desc-`, ({ root, binDir, sessionDir, cwd }) => {
 			const pidFile = join(cwd, "survivor.pid");
 			const survivorScript = `
@@ -478,6 +485,8 @@ const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 15000)"], { d
 child.unref();
 require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(child.pid), "utf8");
 `;
+			// Force the process-group/procfs fallback path deterministically even on hosts with user-systemd scope.
+			writeFileSync(join(binDir, "busctl"), "#!/bin/sh\nexit 1\n", { mode: 0o700 });
 			installFakeHarness(binDir, harness, `${survivorScript}\n${emitSuccessBody(harness)}`);
 			let survivorPid: number | undefined;
 			try {
@@ -488,7 +497,6 @@ require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(child.pid), 
 					cwd,
 					root,
 					envOverrides: {
-						// Force the procfs execution-marker fallback path so settlement is tested independently of systemd-run.
 						PATH: `${binDir}:/usr/bin:/bin`,
 					},
 				});
@@ -496,15 +504,58 @@ require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(child.pid), 
 					survivorPid = Number(readFileSync(pidFile, "utf8").trim());
 				}
 				assert.ok(survivorPid && Number.isInteger(survivorPid), "expected detached descendant pid");
+				const handlePath = join(sessionDir, `${run.instanceId}.pgid.json`);
+				const handle = JSON.parse(readFileSync(handlePath, "utf8")) as Record<string, unknown>;
+				assert.equal(handle.scope, undefined, "busctl shim must force non-scope fallback handle");
+				assert.equal(existsSync(resultPath(sessionDir, run.instanceId)), false, "fallback must not publish a success result while descendant survives");
 				const dispositionPath = join(sessionDir, `${run.instanceId}.disposition.json`);
-				const resultExists = existsSync(resultPath(sessionDir, run.instanceId));
-				if (existsSync(dispositionPath)) {
-					assert.match(readFileSync(dispositionPath, "utf8"), /needs_attention/);
-					assert.equal(resultExists, false);
-				} else {
-					const complete = readCompletion(sessionDir, run.identity);
-					assert.notEqual(complete.result.status, "success");
+				assert.ok(existsSync(dispositionPath), "expected needs_attention disposition record");
+				assert.match(readFileSync(dispositionPath, "utf8"), /needs_attention/);
+			} finally {
+				if (survivorPid && Number.isInteger(survivorPid)) {
+					try {
+						process.kill(survivorPid, "SIGKILL");
+					} catch {
+						// already gone
+					}
 				}
+			}
+		});
+	});
+
+	e2eTest(`[${harness}] 11b. user-systemd scope stops detached descendant and records clean success`, t => {
+		if (spawnSync("systemd-run", ["--user", "--scope", "--quiet", "/bin/true"], { timeout: 2000 }).status !== 0) {
+			t.skip("requires a user scope");
+			return;
+		}
+		withDirs(`dw12-${harness}-scope-`, ({ root, binDir, sessionDir, cwd }) => {
+			const pidFile = join(cwd, "survivor.pid");
+			const survivorScript = `
+const { spawn } = require("node:child_process");
+const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 15000)"], { detached: true, stdio: "ignore" });
+child.unref();
+require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(child.pid), "utf8");
+`;
+			installFakeHarness(binDir, harness, `${survivorScript}\n${emitSuccessBody(harness)}`);
+			let survivorPid: number | undefined;
+			try {
+				const run = runRunner({ harness, binDir, sessionDir, cwd, root });
+				assert.equal(run.status, 0, run.stderr);
+				if (existsSync(pidFile)) {
+					survivorPid = Number(readFileSync(pidFile, "utf8").trim());
+				}
+				assert.ok(survivorPid && Number.isInteger(survivorPid), "expected detached descendant pid");
+				const handle = JSON.parse(readFileSync(join(sessionDir, `${run.instanceId}.pgid.json`), "utf8")) as Record<string, unknown>;
+				assert.match(String(handle.scope), /\/bootstrap-[a-f\d-]+\.scope$/);
+				const complete = readCompletion(sessionDir, run.identity);
+				assert.equal(complete.result.status, "success");
+				let alive = true;
+				try {
+					process.kill(survivorPid, 0);
+				} catch {
+					alive = false;
+				}
+				assert.equal(alive, false, "user-systemd scope must terminate detached descendant");
 			} finally {
 				if (survivorPid && Number.isInteger(survivorPid)) {
 					try {
