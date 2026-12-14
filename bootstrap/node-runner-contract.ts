@@ -9,6 +9,7 @@ import type { tryPaneWake } from "./pane-wake.ts";
 import type { ReviewLoop } from "./review-loop.ts";
 import type { BootstrapResult, CommandEvidence, NodeKind, WorkerConfig } from "./session-store.ts";
 import type { SnapshotOptions } from "./snapshot.ts";
+import type { SteeringNoteRecord } from "./steering.ts";
 
 export type RunnerLaunchMode = "host_terminal" | "headless_process";
 export type RunnerLocalCheckoutAccess = "exclusive_or_shared" | "none";
@@ -59,12 +60,19 @@ export interface NodeRunnerDriverOptions {
 	snapshotOptions?: SnapshotOptions;
 }
 
+export interface DelegateResumeContext {
+	session_id: string;
+	system_prompt?: string;
+}
+
 export interface NodeRunnerInvocationContext {
 	key: string;
 	inputKey: string;
 	taskInputPath: string;
 	upstreamIndexPath: string;
 	delegateInputs?: DelegateInputs;
+	delegateResume?: DelegateResumeContext;
+	steeringNotes?: readonly SteeringNoteRecord[];
 	predecessorsMap: Record<string, string>;
 	baseEnv: NodeJS.ProcessEnv;
 	delegatePolicy?: {
@@ -80,6 +88,7 @@ export interface NodeRunnerInvocation {
 	env: NodeJS.ProcessEnv;
 	stdin: "ignore" | "pipe";
 	captureLimitBytes: number;
+	systemPrompt?: string;
 }
 
 export interface NodeRunnerProcessOutcome {

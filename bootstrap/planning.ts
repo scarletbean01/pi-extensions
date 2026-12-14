@@ -949,7 +949,7 @@ export function preparePlan(
 		if (node.kind !== "delegate") continue;
 		if (deps.env[STUB_DELEGATE_FLAG] !== "1") throw new Error(`Node ${node.node_id}: delegate runtime is not registered`);
 		requireDelegateTranscripts();
-		const caps = stubDelegateAdapter.capabilities;
+		const caps = resolveStubDelegateCapabilities(node, deps.env) ?? stubDelegateAdapter.capabilities;
 		if (node.delegate?.revision === "resume" && caps.loop_revision_mode !== "resumable_session") throw new Error(`Node ${node.node_id}: stub delegate has no resumable_session`);
 	}
 	if (artifactValidation !== "defer") validateRequiredArtifactPaths(nodes, cwd, artifactValidation);
@@ -994,7 +994,7 @@ export function preparePlan(
 	const learnedConstraints = launchEvidence.learned_constraints;
 	const decisionPlan = planDecisions(request, nodes, projectLimits, globalLimits);
 	for (const node of nodes) {
-		const stubCaps = resolveStubDelegateCapabilities(node);
+		const stubCaps = resolveStubDelegateCapabilities(node, deps.env);
 		if (stubCaps && (!stubCaps.decision_verdicts || !stubCaps.native_schema_output) && decisionPlan?.decisions.has(node.node_id)) {
 			throw new Error(`Node ${node.node_id}: stub delegate has no native_schema_output`);
 		}
@@ -1740,7 +1740,7 @@ export function prepareFromRetainedDefinition(
 			if (deps.env[STUB_DELEGATE_FLAG] !== "1") throw new Error(`Node ${node.node_id}: delegate runtime is not registered`);
 			requireDelegateTranscripts();
 			const hasDecision = definition.agents.some(entry => entry.node.node_id === node.node_id && entry.decision !== undefined);
-			const stubCaps = resolveStubDelegateCapabilities(node);
+			const stubCaps = resolveStubDelegateCapabilities(node, deps.env);
 			if (!stubCaps) throw new Error(`Node ${node.node_id}: delegate runtime is not registered`);
 			node.delegate = normalizeDelegateConfig(node.delegate, node.node_id, {
 				intervention: node.intervention !== undefined,

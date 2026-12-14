@@ -209,6 +209,7 @@ export interface ObservationDeps {
 	now: () => number;
 	defaultCoordinationPath: () => string;
 	snapshotFileHashCache: Map<string, SnapshotFileCacheEntry>;
+	env?: NodeJS.ProcessEnv;
 	/** Optional hook so steering queries can route through `BootstrapService.status` under passive observation mode. */
 	readPassiveStatusForSteering?: (taskId: string, cwd?: string) => RunStatus;
 }
@@ -3123,7 +3124,7 @@ export function steeringContext(
 	for (const agent of status.agents) {
 		let steeringCapable: boolean | undefined;
 		const runner = manifest.pane_manifest.find(entry => entry.instance_id === agent.instance_id) ?? agent;
-		const runtimeCaps = resolveStubDelegateCapabilities(runner);
+		const runtimeCaps = resolveStubDelegateCapabilities(runner, deps.env);
 		const caps = runtimeCaps ?? resolveRunnerCapabilities(runner);
 		if (agent.process_state === "alive" && caps?.steering_notes && caps.completion_channel === "host_ipc" && !manifest.session_dir_removed) {
 			try {
@@ -3150,6 +3151,7 @@ export function steeringContext(
 			resource_status: agent.resource,
 			...(steeringCapable !== undefined ? { steering_capable: steeringCapable } : {}),
 			...(runtimeCaps && { runtime_steering_notes: runtimeCaps.steering_notes }),
+			...(caps ? { mid_flight_steering: caps.completion_channel === "host_ipc" } : {}),
 		});
 	}
 	return { status, runContext, nodesByInstance };

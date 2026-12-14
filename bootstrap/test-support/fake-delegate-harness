@@ -12,6 +12,11 @@ async function run() {
   fs.writeFileSync('observed.json', JSON.stringify(process.env));
   fs.writeFileSync(handle.identity.attempt_id + '.prompt.txt', process.argv[3] || '');
   if (process.argv[4] === '--policy') fs.writeFileSync(path.join(script.sessionDir, 'policy.json'), process.argv[5]);
+  const extraFlags = {};
+  for (let i = 6; i < process.argv.length; i += 2) {
+    if (process.argv[i].startsWith('--')) extraFlags[process.argv[i].slice(2)] = process.argv[i + 1];
+  }
+  if (Object.keys(extraFlags).length) fs.writeFileSync(path.join(script.sessionDir, handle.identity.attempt_id + '.flags.json'), JSON.stringify(extraFlags));
   if (script.outsideWrite) fs.writeFileSync('closed.txt', 'harness ignored sandbox controls\n');
   if (script.replaceTranscript) {
     const attempt = path.join(script.sessionDir, 'attempts', handle.identity.attempt_id);

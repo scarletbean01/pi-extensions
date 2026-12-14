@@ -38,14 +38,15 @@ import {
 	verifyStandaloneTaskInput, workingChainPredecessor, humanWait,
 } from "./node-admission.ts";
 import { materializeDelegateInputs, type DelegateSource } from "./delegate-inputs.ts";
-import { STUB_DELEGATE_FLAG, stubDelegateAdapter } from "./delegate-stub.ts";
+import { createStubDelegateAdapter, STUB_DELEGATE_FLAG, STUB_DELEGATE_RESUME_FLAG, STUB_DELEGATE_STEERING_FLAG } from "./delegate-stub.ts";
 import { openDelegateTranscript } from "./delegate-transcript.ts";
 import { assertDelegateCredentialPolicy } from "./delegate-config.ts";
 import type { DelegateEvidence } from "./delegate-evidence.ts";
 import { commandNodeAdapter } from "./node-runner-command.ts";
 import type {
-	NodeRunnerAdapter, NodeRunnerAdapterRegistry, NodeRunnerDriverOptions, NodeRunnerProcessOutcome,
+	DelegateResumeContext, NodeRunnerAdapter, NodeRunnerAdapterRegistry, NodeRunnerDriverOptions, NodeRunnerProcessOutcome,
 } from "./node-runner-contract.ts";
+import { claimPendingSteeringNotes, type SteeringNoteRecord } from "./steering.ts";
 import { executionFromResult, type CauseRef, type DispositionState } from "./outcomes.ts";
 import {
 	evaluateOwnershipDependencies, ownershipPath, ownershipRecord, parseOwnershipRecord, publishFailFast, readFailFast,
@@ -93,7 +94,10 @@ export function createNodeRunnerDriver(
 	let config = parseWorkerConfig(readJson<unknown>(configPath));
 	const env = options.env ?? process.env;
 	const runtimeAdapters = env[STUB_DELEGATE_FLAG] === "1" && adapters === DEFAULT_NODE_RUNNER_ADAPTERS
-		? { ...adapters, delegate: stubDelegateAdapter } : adapters;
+		? { ...adapters, delegate: createStubDelegateAdapter({
+			resumable: env[STUB_DELEGATE_RESUME_FLAG] === "1",
+			steeringNotes: env[STUB_DELEGATE_STEERING_FLAG] === "1",
+		}) } : adapters;
 	if (config.kind === "delegate" && config.delegate) {
 		assertDelegateCredentialPolicy(config.delegate, config.node_id);
 	}
@@ -103,7 +107,7 @@ export function createNodeRunnerDriver(
 	const hasLocalCheckout = caps.local_checkout_access !== "none";
 	// A headless runner can wait on Coms without keeping the harness or conversation alive.
 	const parksBetweenRevisions = caps.loop_revision_mode === "parked_process"
-		|| (caps.launch_mode === "headless_process" && caps.loop_revision_mode === "clean_slate");
+		|| (caps.launch_mode === "headless_process" && (caps.loop_revision_mode === "clean_slate" || caps.loop_revision_mode === "resumable_session"));
 	const supportsDecisionVerdicts = caps.decision_verdicts;
 	const label = adapter.label;
 	const labelLower = label.toLowerCase();
@@ -552,7 +556,28 @@ export function createNodeRunnerDriver(
 		const inputKey = attemptKey(config.review_plan, config.instance_id);
 		const delegate = config.kind === "delegate" ? config.delegate : undefined;
 		if (delegate) assertDelegateCredentialPolicy(delegate, config.node_id);
-		const buildInvocation = () => adapter.buildInvocation(config, {
+		const delegateResume: DelegateResumeContext | undefined = (() => {
+			if (!delegate || delegate.revision !== "resume" || caps.loop_revision_mode !== "resumable_session" || !revising) return undefined;
+			const prevAttempt = attemptNumber(config.attempt_id) - 1;
+			if (prevAttempt < 1) return undefined;
+			const prevKey = attemptKey(config.review_plan, config.instance_id, prevAttempt);
+			const prevResultFile = resultPath(config.session_dir, prevKey);
+			if (!pathEntryExists(prevResultFile)) return undefined;
+			const prevCompletion = parseCompletion(
+				readRegularJsonNoSymlink<unknown>(prevResultFile, "previous delegate result"),
+				{ ...sourceExpectation(config, config.instance_id, prevAttempt) },
+			);
+			const priorSessionId = prevCompletion.delegate_evidence?.session_id;
+			if (!priorSessionId) return undefined;
+			const prevSessionFile = join(config.session_dir, `${prevKey}.delegate-session.json`);
+			let priorSystemPrompt: string | undefined;
+			if (pathEntryExists(prevSessionFile)) {
+				const rec = readRegularJsonNoSymlink<{ system_prompt?: unknown }>(prevSessionFile, "previous delegate session");
+				if (typeof rec.system_prompt === "string") priorSystemPrompt = rec.system_prompt;
+			}
+			return { session_id: priorSessionId, ...(priorSystemPrompt !== undefined ? { system_prompt: priorSystemPrompt } : {}) };
+		})();
+		const buildInvocation = (steeringNotes?: readonly SteeringNoteRecord[]) => adapter.buildInvocation(config, {
 			key,
 			inputKey,
 			taskInputPath: taskInputPath(config.session_dir, inputKey),
@@ -563,6 +588,8 @@ export function createNodeRunnerDriver(
 				permission_posture: delegate.permission_posture,
 				write_scope: { mode: writeScopeModeOf(config), paths: [...(config.write_scope_paths ?? config.write_paths ?? [])] },
 			} }),
+			...(delegateResume ? { delegateResume } : {}),
+			...(steeringNotes?.length ? { steeringNotes } : {}),
 			...(config.kind === "delegate" ? { delegateInputs: materializeDelegateInputs(config, key, delegateSources, authoritativeBrief) } : {}),
 		});
 		const initialInvocation = config.kind === "delegate" ? undefined : buildInvocation();
@@ -690,12 +717,41 @@ export function createNodeRunnerDriver(
 			throw new Error(`${label} process group record already exists for ${key}`);
 		}
 
+		let claimedSteering: SteeringNoteRecord[] = [];
+		if (caps.steering_notes && caps.completion_channel !== "host_ipc") {
+			try {
+				claimedSteering = claimPendingSteeringNotes({
+					sessionDir: config.session_dir,
+					taskId: config.task_id,
+					runToken: config.token,
+					nodeId: config.node_id,
+					instanceId: config.instance_id,
+					attemptId: config.attempt_id ?? config.instance_id,
+					recordKey: key,
+					deliveryMode: revising ? "revision" : "startup",
+					durable: Boolean(config.factory_managed),
+					isCancelled: () => {
+						const latestCancel = readCancellation();
+						return Boolean(latestCancel.cancelled || latestCancel.error);
+					},
+				});
+			} catch (error) {
+				releaseCheckoutObservation();
+				throw error;
+			}
+		}
 		let invocation: ReturnType<typeof buildInvocation>;
 		try {
-			invocation = initialInvocation ?? buildInvocation();
+			invocation = initialInvocation ?? buildInvocation(claimedSteering);
 		} catch (error) {
 			releaseCheckoutObservation();
 			throw error;
+		}
+		if (config.kind === "delegate" && invocation.systemPrompt !== undefined) {
+			atomicJson(join(config.session_dir, `${key}.delegate-session.json`), {
+				system_prompt: invocation.systemPrompt,
+				...(delegateResume ? { resumed_from_session_id: delegateResume.session_id } : {}),
+			});
 		}
 		const startedIso = new Date().toISOString();
 		const startMs = Date.now();

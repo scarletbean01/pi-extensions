@@ -132,6 +132,7 @@ export interface SteeringNodeState {
 	resource_status?: AgentLaunch["status"];
 	steering_capable?: boolean;
 	runtime_steering_notes?: boolean;
+	mid_flight_steering?: boolean;
 }
 
 export interface SteeringDisplayNote {
@@ -703,10 +704,11 @@ export function resolveNodeSteerability(
 		const label = run.outcome_state ?? "settled";
 		return { steerable: false, stateLabel: label, reason: `Run has already settled (${label}) and cannot accept steering notes` };
 	}
+	const caps = (options.resolveCapabilities ?? resolveRunnerCapabilities)(node);
 	if (node.runtime_steering_notes === false) {
 		return { steerable: false, stateLabel: "unsupported", reason: `Node "${node.node_id}" runtime does not support steering notes` };
 	}
-	if (!(node.runtime_steering_notes ?? (options.resolveCapabilities ?? resolveRunnerCapabilities)(node)?.steering_notes)) {
+	if (!(node.runtime_steering_notes ?? caps?.steering_notes)) {
 		const kind = node.kind ?? "agent";
 		const label = kind[0].toUpperCase() + kind.slice(1);
 		return { steerable: false, stateLabel: kind, reason: `Node "${node.node_id}" is a ${kind} node; ${label} nodes cannot receive steering notes` };
@@ -733,6 +735,14 @@ export function resolveNodeSteerability(
 			steerable: false,
 			stateLabel: node.execution,
 			reason: `Node "${node.node_id}" is in ${node.execution} state and cannot receive steering notes`,
+		};
+	}
+	const supportsMidFlight = node.mid_flight_steering ?? (caps ? caps.completion_channel === "host_ipc" : undefined);
+	if ((potentialMode === "running" || potentialMode === "waiting_for_human") && supportsMidFlight === false) {
+		return {
+			steerable: false,
+			stateLabel: "running_headless",
+			reason: `Node "${node.node_id}" is running a headless attempt and cannot accept steering notes mid-attempt; submit steering between attempts`,
 		};
 	}
 	if (options.requireLiveWorker) {

@@ -7,6 +7,7 @@ import { join, resolve } from "node:path";
 import test from "node:test";
 import { BRIEF_FIELD_MAX_BYTES, buildTaskInputRecord, formatAuthoritativeBriefWithMeta, resolvedOutboundEdges, taskInputPath, type UpstreamIndex } from "./contracts.ts";
 import { writeScopePath } from "./write-scope.ts";
+import { createStubDelegateAdapter } from "./delegate-stub.ts";
 import { supportsDelegateTranscripts } from "./delegate-transcript.ts";
 import { installFakeDelegateHarness } from "./test-support/delegate-adapter.ts";
 import type { Host, HostPreflightResult } from "./host.ts";
@@ -1077,4 +1078,290 @@ tracerTest("non-decision mixed run scopes worker lanes to delegates so non-deleg
 	const deadline = Date.now() + 5000;
 	while (!existsSync(extResFile) && Date.now() < deadline) await delay(25);
 	assert.equal(parseCompletion(readJson(extResFile), expectationFor(manifest, ext!)).result.status, "success");
+});
+
+tracerTest("fresh revision prompt matches Pi-worker revision header, feedback, and history without --resume", async t => {
+	const cwd = mkdtempSync(join(tmpdir(), "delegate-fresh-rev-"));
+	const taskId = "delegate-fresh-rev";
+	const env = { ...process.env, PI_BOOTSTRAP_TEST_DELEGATE: "1", PI_COMS_DIR: join(cwd, "coms"), PATH: `${cwd}:${process.env.PATH}` };
+	const store = new SessionStore(join(cwd, "index"));
+	cleanDetachedDelegate(t, cwd, store, taskId);
+	const noHost = () => { throw new Error("headless run must not contact Host"); };
+	const host: Host = {
+		backend: "herdr", preflight: async () => ({ backend: "herdr", workspace_id: "test" }), checkAvailable: () => {},
+		nodeExists: noHost, closeNode: noHost, sendWakeUp: noHost, discoverOwnedNodes: noHost,
+		async launchNode(request) {
+			const child = spawn("/bin/sh", [request.launcher], { cwd, env, stdio: "ignore" });
+			t.after(() => { child.kill(); });
+			return { host_ref: {} };
+		},
+	};
+	const deps = {
+		env, store, home: cwd, execPath: process.execPath, extensionDir: resolve(import.meta.dirname, ".."), now: Date.now,
+		checkHostAvailable: () => {}, selectAndPreflightHost: async () => ({ host, preflight: { backend: "herdr", workspace_id: "test" } }),
+		assertNotFactoryRequestId: () => {}, dispatcher: () => undefined, isFactoryManagedRun: () => false,
+		reconcileRun: () => store.load(taskId), persistPreReleaseCancel: () => {}, closeOwnedEntries: noHost,
+		defaultCoordinationPath: () => join(cwd, "coordination"), snapshotFileHashCache: new Map(),
+	};
+	installFakeDelegateHarness(cwd);
+	const prepared = prepareDirectLaunch(deps, {
+		topology: "graph", project_cwd: cwd, task: "fresh revision shape", ready_timeout_ms: 5000,
+		agents: [
+			{ kind: "delegate", node_id: "external", sub_task: "implement", delegate: { harness: "claude", revision: "fresh" } },
+			{ kind: "command", node_id: "gate", depends_on: ["external"], command: process.execPath,
+				args: ["-e", "if (process.env.BOOTSTRAP_ATTEMPT_ID.endsWith('.1')) { console.error('fix the edge case'); process.exit(1); }"],
+				decision: { on_reject: "external", max_revisions: 1, reject_exit_codes: [1] } },
+		],
+	});
+	const sessionDir = join(cwd, ".pi", "agent-sessions", taskId);
+	atomicJson(join(cwd, "script.json"), {
+		sessionDir,
+		lines: [JSON.stringify({ type: "result", subtype: "success", session_id: "fresh-sess-1", summary: "done", outputs: { ok: true } })],
+		exitCode: 0,
+	});
+	await executePreparedLaunch(deps, { ...prepared, taskId });
+	const manifest = store.load(taskId);
+	const [entry, gate] = manifest.pane_manifest;
+	const gate2 = resultPath(sessionDir, `${gate!.instance_id}.2`);
+	const deadline = Date.now() + 5000;
+	while (!existsSync(gate2) && Date.now() < deadline) await delay(25);
+	assert.equal(parseCompletion(readJson(gate2), { ...expectationFor(manifest, gate!), attempt_id: `${gate!.instance_id}.2` }).result.status, "success");
+
+	const prompt2 = readFileSync(join(cwd, `${entry!.instance_id}.2.prompt.txt`), "utf8");
+	assert.match(prompt2, new RegExp(`NEW REVISION ASSIGNMENT — Attempt ${entry!.instance_id}\\.2 \\(revision 1 of 1, node external\\)`));
+	assert.match(prompt2, new RegExp(`Your earlier attempt \\(${entry!.instance_id}\\.1\\) was rejected by gate \\(${gate!.instance_id}\\.1, verdict="changes_requested"\\)`));
+	assert.match(prompt2, /Latest review findings \(gate, /);
+	assert.match(prompt2, /fix the edge case/);
+	assert.match(prompt2, /Earlier attempts and review findings/);
+	const flags2Path = join(sessionDir, `${entry!.instance_id}.2.flags.json`);
+	if (existsSync(flags2Path)) {
+		const flags2 = readJson<Record<string, string>>(flags2Path);
+		assert.equal(flags2.resume, undefined);
+	}
+});
+
+tracerTest("resume revision requires resumable_session, reuses session_id, pins system prompt, and has no local resume_risk when exited", async t => {
+	const cwd = mkdtempSync(join(tmpdir(), "delegate-resume-rev-"));
+	const taskId = "delegate-resume-rev";
+	const store = new SessionStore(join(cwd, "index"));
+	cleanDetachedDelegate(t, cwd, store, taskId);
+	const noHost = () => { throw new Error("headless run must not contact Host"); };
+	const baseEnv = { ...process.env, PI_BOOTSTRAP_TEST_DELEGATE: "1", PI_COMS_DIR: join(cwd, "coms"), PATH: `${cwd}:${process.env.PATH}` };
+	const env = { ...baseEnv, PI_BOOTSTRAP_TEST_DELEGATE_RESUME: "1", PI_BOOTSTRAP_TEST_DELEGATE_STEERING: "1" };
+	const host: Host = {
+		backend: "herdr", preflight: async () => ({ backend: "herdr", workspace_id: "test" }), checkAvailable: () => {},
+		nodeExists: noHost, closeNode: noHost, sendWakeUp: noHost, discoverOwnedNodes: noHost,
+		async launchNode(request) {
+			const child = spawn("/bin/sh", [request.launcher], { cwd, env, stdio: "ignore" });
+			t.after(() => { child.kill(); });
+			return { host_ref: {} };
+		},
+	};
+	const makeDeps = (e: NodeJS.ProcessEnv) => ({
+		env: e, store, home: cwd, execPath: process.execPath, extensionDir: resolve(import.meta.dirname, ".."), now: Date.now,
+		checkHostAvailable: () => {}, selectAndPreflightHost: async () => ({ host, preflight: { backend: "herdr", workspace_id: "test" } }),
+		assertNotFactoryRequestId: () => {}, dispatcher: () => undefined, isFactoryManagedRun: () => false,
+		reconcileRun: () => store.load(taskId), persistPreReleaseCancel: () => {}, closeOwnedEntries: noHost,
+		defaultCoordinationPath: () => join(cwd, "coordination"), snapshotFileHashCache: new Map(),
+	});
+	installFakeDelegateHarness(cwd);
+	const agents = [
+		{ kind: "delegate" as const, node_id: "external", sub_task: "implement", delegate: { harness: "claude" as const, revision: "resume" as const } },
+		{
+			kind: "command" as const, node_id: "gate", depends_on: ["external"], command: process.execPath,
+			args: ["-e", [
+				"const fs = require('node:fs');",
+				"if (process.env.BOOTSTRAP_ATTEMPT_ID.endsWith('.1')) {",
+				"  fs.writeFileSync('gate-waiting', '1');",
+				"  const end = Date.now() + 5000;",
+				"  while (!fs.existsSync('gate-release') && Date.now() < end) {}",
+				"  console.error('needs revision');",
+				"  process.exit(1);",
+				"}",
+			].join(" ")],
+			decision: { on_reject: "external", max_revisions: 1, reject_exit_codes: [1] },
+		},
+	];
+	// Without resumable_session capability, plan time rejects revision: "resume".
+	assert.throws(() => prepareDirectLaunch(makeDeps(baseEnv), {
+		topology: "graph", project_cwd: cwd, task: "resume denied", ready_timeout_ms: 5000, agents,
+	}), /resumable_session/);
+
+	const deps = makeDeps(env);
+	const prepared = prepareDirectLaunch(deps, {
+		topology: "graph", project_cwd: cwd, task: "resume allowed", ready_timeout_ms: 5000, agents,
+	});
+	const sessionDir = join(cwd, ".pi", "agent-sessions", taskId);
+	atomicJson(join(cwd, "script.json"), {
+		sessionDir,
+		lines: [JSON.stringify({ type: "result", subtype: "success", session_id: "sess-pin-42", summary: "attempt done", outputs: { ok: true } })],
+		exitCode: 0,
+	});
+	await executePreparedLaunch(deps, { ...prepared, taskId });
+	const manifest = store.load(taskId);
+	const [entry, gate] = manifest.pane_manifest;
+	// Wait until attempt 1 has exited and gate is waiting before releasing rejection.
+	const waitDeadline = Date.now() + 5000;
+	while (!existsSync(join(cwd, "gate-waiting")) && Date.now() < waitDeadline) await delay(25);
+	assert.ok(existsSync(resultPath(sessionDir, `${entry!.instance_id}.1`)));
+
+	// Between attempts: exited resumable delegate harness carries no local resume_risk.
+	const between = settlementObservations(deps, taskId);
+	assert.equal(between.resume_risk.some(r => r.includes(entry!.instance_id) && /local execution/i.test(r)), false);
+
+	// Submit a steering note while the delegate is parked between attempts.
+	const added = addSteeringNote(deps, taskId, "external", "Please preserve the public export name");
+	assert.ok(added.note_id);
+	writeFileSync(join(cwd, "gate-release"), "go");
+
+	const gate2 = resultPath(sessionDir, `${gate!.instance_id}.2`);
+	const deadline = Date.now() + 5000;
+	while (!existsSync(gate2) && Date.now() < deadline) await delay(25);
+	assert.equal(parseCompletion(readJson(gate2), { ...expectationFor(manifest, gate!), attempt_id: `${gate!.instance_id}.2` }).result.status, "success");
+
+	const flags1 = readJson<Record<string, string>>(join(sessionDir, `${entry!.instance_id}.1.flags.json`));
+	const flags2 = readJson<Record<string, string>>(join(sessionDir, `${entry!.instance_id}.2.flags.json`));
+	assert.equal(flags1.resume, undefined);
+	assert.equal(flags2.resume, "sess-pin-42");
+	assert.equal(flags2["system-prompt"], flags1["system-prompt"]);
+	assert.doesNotMatch(flags2["system-prompt"] ?? "", /preserve the public export name/);
+
+	const prompt2 = readFileSync(join(cwd, `${entry!.instance_id}.2.prompt.txt`), "utf8");
+	assert.match(prompt2, /preserve the public export name/);
+	const records = readSteeringRecords(sessionDir);
+	assert.equal(records.notes.length, 1);
+	assert.ok(records.claims.has(added.note_id));
+});
+
+tracerTest("a steering-capable delegate rejects steering submitted mid-attempt without queuing", async t => {
+	const cwd = mkdtempSync(join(tmpdir(), "delegate-mid-steer-"));
+	const taskId = "delegate-mid-steer";
+	const env = {
+		...process.env,
+		PI_BOOTSTRAP_TEST_DELEGATE: "1",
+		PI_BOOTSTRAP_TEST_DELEGATE_STEERING: "1",
+		PI_COMS_DIR: join(cwd, "coms"),
+		PATH: `${cwd}:${process.env.PATH}`,
+	};
+	const store = new SessionStore(join(cwd, "index"));
+	cleanDetachedDelegate(t, cwd, store, taskId);
+	const noHost = () => { throw new Error("headless run must not contact Host"); };
+	const deps = {
+		env, store, home: cwd, execPath: process.execPath, extensionDir: resolve(import.meta.dirname, ".."), now: Date.now,
+		checkHostAvailable: noHost, selectAndPreflightHost: noHost, assertNotFactoryRequestId: () => {}, dispatcher: () => undefined,
+		isFactoryManagedRun: () => false, reconcileRun: () => store.load(taskId), persistPreReleaseCancel: () => {},
+		closeOwnedEntries: noHost, defaultCoordinationPath: () => join(cwd, "coordination"), snapshotFileHashCache: new Map(),
+	};
+	installFakeDelegateHarness(cwd);
+	const prepared = prepareDirectLaunch(deps, {
+		topology: "graph", project_cwd: cwd, task: "mid steering reject", ready_timeout_ms: 5000,
+		agents: [{ kind: "delegate", node_id: "external", sub_task: "trace", delegate: { harness: "claude", inactivity_s: 2 } }],
+	});
+	const sessionDir = join(cwd, ".pi", "agent-sessions", taskId);
+	atomicJson(join(cwd, "script.json"), { sessionDir, lines: [], exitCode: 0, hang: true });
+	await executePreparedLaunch(deps, { ...prepared, taskId });
+	const entry = store.load(taskId).pane_manifest[0]!;
+	try {
+		const deadline = Date.now() + 5000;
+		while (!existsSync(join(cwd, "observed.json")) && Date.now() < deadline) await delay(25);
+		assert.equal(observeStatus(deps, taskId).agents[0]!.execution, "running");
+		assert.throws(() => addSteeringNote(deps, taskId, "external", "mid-attempt note"), /mid-attempt|between attempts/i);
+		assert.deepEqual(readSteeringRecords(sessionDir).notes, []);
+	} finally {
+		const deadline = Date.now() + 5000;
+		while (!existsSync(resultPath(sessionDir, entry.instance_id)) && Date.now() < deadline) await delay(25);
+	}
+});
+
+for (const [label, outputContract, expectStatus, expectError] of [
+	["settles with best attempt when output contract is satisfied", undefined, "success", null],
+	["fails per output contract when required artifact is missing", { required_artifact_paths: ["missing.txt"] }, "failure", "protocol"],
+] as const) tracerTest(`clarifying-question delegate ${label}`, async t => {
+	const cwd = mkdtempSync(join(tmpdir(), "delegate-question-"));
+	const taskId = "delegate-question";
+	const env = { ...process.env, PI_BOOTSTRAP_TEST_DELEGATE: "1", PI_COMS_DIR: join(cwd, "coms"), PATH: `${cwd}:${process.env.PATH}` };
+	const store = new SessionStore(join(cwd, "index"));
+	cleanDetachedDelegate(t, cwd, store, taskId);
+	const noHost = () => { throw new Error("headless run must not contact Host"); };
+	const deps = {
+		env, store, home: cwd, execPath: process.execPath, extensionDir: resolve(import.meta.dirname, ".."), now: Date.now,
+		checkHostAvailable: noHost, selectAndPreflightHost: noHost, assertNotFactoryRequestId: () => {}, dispatcher: () => undefined,
+		isFactoryManagedRun: () => false, reconcileRun: () => store.load(taskId), persistPreReleaseCancel: () => {},
+		closeOwnedEntries: noHost, defaultCoordinationPath: () => join(cwd, "coordination"), snapshotFileHashCache: new Map(),
+	};
+	installFakeDelegateHarness(cwd);
+	const prepared = prepareDirectLaunch(deps, {
+		topology: "graph", project_cwd: cwd, task: "ask question", ready_timeout_ms: 5000,
+		agents: [{
+			kind: "delegate", node_id: "external", sub_task: "attempt task",
+			delegate: { harness: "claude", inactivity_s: 2 },
+			...(outputContract ? { output_contract: outputContract } : {}),
+		}],
+	});
+	const sessionDir = join(cwd, ".pi", "agent-sessions", taskId);
+	atomicJson(join(cwd, "script.json"), {
+		sessionDir,
+		lines: [JSON.stringify({ type: "result", subtype: "success", session_id: "q-1", summary: "Should I update foo.ts or bar.ts? Best guess applied to foo.ts." })],
+		exitCode: 0,
+	});
+	await executePreparedLaunch(deps, { ...prepared, taskId });
+	const manifest = store.load(taskId);
+	const entry = manifest.pane_manifest[0]!;
+	const resPath = resultPath(sessionDir, entry.instance_id);
+	const deadline = Date.now() + 5000;
+	while (!existsSync(resPath) && Date.now() < deadline) await delay(25);
+	const completion = parseCompletion(readJson(resPath), expectationFor(manifest, entry));
+	assert.equal(completion.result.status, expectStatus);
+	assert.equal(completion.delegate_evidence?.error_class ?? null, expectError);
+	assert.deepEqual(readdirSync(sessionDir).filter(name => /human-wait|direction/i.test(name)), []);
+});
+
+test("stub adapter pinSystemPrompt hook preserves recorded system prompt across resumes", () => {
+	const calls: Array<{ recorded: string | undefined; current: string }> = [];
+	const adapter = createStubDelegateAdapter({
+		resumable: true,
+		steeringNotes: true,
+		pinSystemPrompt: (recorded, current) => {
+			calls.push({ recorded, current });
+			return recorded ?? current;
+		},
+	});
+	const cwd = mkdtempSync(join(tmpdir(), "delegate-pin-"));
+	try {
+		const taskInput = buildTaskInputRecord({
+			run_id: "t1", token: "tok", node_id: "ext", instance_id: "a1-ext", attempt_id: "a1-ext.2",
+			brief: { task: "changed task" },
+			assignment: { sub_task: "changed sub_task" },
+		});
+		const inv = adapter.buildInvocation(
+			{
+				task_id: "t1", token: "tok", node_id: "ext", instance_id: "a1-ext", attempt_id: "a1-ext.2",
+				persona_name: "ext", kind: "delegate", delegate: { harness: "claude", permission_posture: "scoped", revision: "resume", inactivity_s: 60 },
+				project_cwd: cwd, session_dir: cwd, sub_task: "changed sub_task",
+			},
+			{
+				key: "a1-ext.2", inputKey: "a1-ext.1",
+				taskInputPath: join(cwd, "a1-ext.1.input.json"),
+				upstreamIndexPath: join(cwd, "upstream-index.json"),
+				predecessorsMap: {},
+				baseEnv: {},
+				delegatePolicy: { permission_posture: "scoped", write_scope: { mode: "blocking", paths: [] } },
+				delegateInputs: { taskInput, artifactPathsFile: join(cwd, "a1-ext.2.delegate-artifacts.json"), predecessors: [] },
+				delegateResume: { session_id: "sess-9", system_prompt: "PINNED SYSTEM PROMPT" },
+				steeringNotes: [{
+					version: 1, note_id: "n1", seq: 1, task_id: "t1", node_id: "ext", instance_id: "a1-ext",
+					created_at: new Date().toISOString(), text: "steer note text",
+				}],
+			},
+		);
+		assert.equal(calls.length, 1);
+		assert.equal(calls[0]!.recorded, "PINNED SYSTEM PROMPT");
+		assert.match(calls[0]!.current, /changed sub_task/);
+		assert.equal(inv.systemPrompt, "PINNED SYSTEM PROMPT");
+		assert.ok(inv.args.includes("--resume") && inv.args[inv.args.indexOf("--resume") + 1] === "sess-9");
+		assert.equal(inv.args[inv.args.indexOf("--system-prompt") + 1], "PINNED SYSTEM PROMPT");
+		assert.match(inv.args[1] ?? "", /steer note text/);
+	} finally {
+		rmSync(cwd, { recursive: true, force: true });
+	}
 });
