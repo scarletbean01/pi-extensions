@@ -6,11 +6,13 @@ import { join } from "node:path";
 import {
 	DEFAULT_BEFORE_REF,
 	DEFAULT_SUB_REPO_SHA,
+	VALID_WORKLOADS,
 	assertSafeOutputDir,
 	clonePinnedSubRepo,
 	isInsidePath,
 	resolveBeforeDir,
 	resolveOutputDir,
+	resolveSchedule,
 	runRedaction,
 } from "./run-p2-benchmark.mjs";
 
@@ -133,4 +135,47 @@ test("run-p2-benchmark.mjs never deletes outputDir or committed evidence root un
 	assert.doesNotMatch(src, /rmSync\s*\(\s*COMMITTED_EVIDENCE_ROOT/);
 	assert.doesNotMatch(src, /rmSync\s*\(\s*outputDir/);
 	assert.doesNotMatch(src, /rmSync\s*\(\s*destDir/);
+});
+
+test("resolveSchedule defaults to all 5 workloads with AB/BA/AB trials 1-3", () => {
+	const s = resolveSchedule({});
+	assert.deepEqual(s.workloads, VALID_WORKLOADS);
+	assert.deepEqual(s.trials, [
+		[1, ["before", "after"]],
+		[2, ["after", "before"]],
+		[3, ["before", "after"]],
+	]);
+	assert.equal(s.label, "interleaved t1:AB/t2:BA/t3:AB");
+});
+
+test("resolveSchedule supports scoped reads-plus-join trial 4 continuing BA alternation", () => {
+	const s = resolveSchedule({
+		P2_WORKLOADS: "reads-plus-join",
+		P2_TRIAL_START: "4",
+		P2_TRIAL_COUNT: "1",
+	});
+	assert.deepEqual(s.workloads, ["reads-plus-join"]);
+	assert.deepEqual(s.trials, [[4, ["after", "before"]]]);
+	assert.equal(s.label, "interleaved t4:BA");
+});
+
+test("resolveSchedule honors P2_FIRST_VARIANT and alternates subsequent trials", () => {
+	const s = resolveSchedule({
+		P2_WORKLOADS: "reads-plus-join",
+		P2_TRIAL_START: "4",
+		P2_TRIAL_COUNT: "2",
+		P2_FIRST_VARIANT: "before",
+	});
+	assert.deepEqual(s.trials, [
+		[4, ["before", "after"]],
+		[5, ["after", "before"]],
+	]);
+});
+
+test("resolveSchedule rejects invalid workloads, trial numbers, and variant overrides", () => {
+	assert.throws(() => resolveSchedule({ P2_WORKLOADS: "bogus" }), /Unknown workload/i);
+	assert.throws(() => resolveSchedule({ P2_WORKLOADS: " , " }), /at least one workload/i);
+	assert.throws(() => resolveSchedule({ P2_TRIAL_START: "0" }), /Invalid P2_TRIAL_START/i);
+	assert.throws(() => resolveSchedule({ P2_TRIAL_COUNT: "-1" }), /Invalid P2_TRIAL_COUNT/i);
+	assert.throws(() => resolveSchedule({ P2_FIRST_VARIANT: "sideways" }), /Invalid P2_FIRST_VARIANT/i);
 });

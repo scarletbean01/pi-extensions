@@ -7,6 +7,52 @@ import readline from "node:readline";
 
 export const DEFAULT_BEFORE_REF = "d1c82db";
 export const DEFAULT_SUB_REPO_SHA = "87c42bd86b5a4f9e42a5097f318e0a56efc2c379";
+export const VALID_WORKLOADS = ["noop", "parallel-reads", "reads-plus-join", "model-dispatched", "review-loop"];
+
+export function resolveSchedule(env = process.env) {
+	const rawWorkloads = env.P2_WORKLOADS?.trim();
+	const workloads = rawWorkloads
+		? rawWorkloads.split(",").map((w) => w.trim()).filter(Boolean)
+		: [...VALID_WORKLOADS];
+	if (workloads.length === 0) {
+		throw new Error("P2_WORKLOADS must specify at least one workload.");
+	}
+	for (const w of workloads) {
+		if (!VALID_WORKLOADS.includes(w)) {
+			throw new Error(`Unknown workload in P2_WORKLOADS: "${w}". Valid: ${VALID_WORKLOADS.join(", ")}`);
+		}
+	}
+
+	const rawStart = env.P2_TRIAL_START?.trim();
+	const trialStart = rawStart ? Number(rawStart) : 1;
+	if (!Number.isInteger(trialStart) || trialStart < 1) {
+		throw new Error(`Invalid P2_TRIAL_START: "${rawStart}". Must be a positive integer.`);
+	}
+
+	const rawCount = env.P2_TRIAL_COUNT?.trim();
+	const trialCount = rawCount ? Number(rawCount) : 3;
+	if (!Number.isInteger(trialCount) || trialCount < 1) {
+		throw new Error(`Invalid P2_TRIAL_COUNT: "${rawCount}". Must be a positive integer.`);
+	}
+
+	const rawFirst = env.P2_FIRST_VARIANT?.trim();
+	if (rawFirst && rawFirst !== "before" && rawFirst !== "after") {
+		throw new Error(`Invalid P2_FIRST_VARIANT: "${rawFirst}". Must be "before" or "after".`);
+	}
+
+	const trials = [];
+	for (let i = 0; i < trialCount; i++) {
+		const trialNum = trialStart + i;
+		const startWithBefore = rawFirst
+			? (i % 2 === 0 ? rawFirst === "before" : rawFirst === "after")
+			: (trialNum % 2 === 1);
+		const variants = startWithBefore ? ["before", "after"] : ["after", "before"];
+		trials.push([trialNum, variants]);
+	}
+
+	const label = `interleaved ${trials.map(([n, vs]) => `t${n}:${vs.map((v) => (v === "before" ? "A" : "B")).join("")}`).join("/")}`;
+	return { workloads, trials, label };
+}
 
 export function isInsidePath(candidate, parent) {
 	const rel = relative(resolve(parent), resolve(candidate));
@@ -274,6 +320,7 @@ async function main() {
 	const COMMITTED_EVIDENCE_ROOT = join(AFTER_DIR, "docs", "token-benchmark", "evidence", "token-efficiency-p2");
 	const REDACT_SCRIPT = join(AFTER_DIR, "docs", "token-benchmark", "redact-evidence.py");
 
+	const { workloads, trials: schedule, label: scheduleLabel } = resolveSchedule(process.env);
 	const outputDir = resolveOutputDir({ env: process.env, committedEvidenceRoot: COMMITTED_EVIDENCE_ROOT });
 	mkdirSync(outputDir, { recursive: true });
 
@@ -293,6 +340,7 @@ async function main() {
 	const hcVersion = execFileSync("hc", ["--version"], { encoding: "utf8" }).trim();
 
 	console.log(`Output directory (non-destructive): ${outputDir}`);
+	console.log(`Schedule: ${scheduleLabel} | workloads: ${workloads.join(", ")}`);
 	console.log(`BEFORE dir: ${BEFORE_DIR} (${extractedBefore ? `extracted ${BEFORE_REF}` : "P2_BEFORE_DIR"})`);
 	console.log(`Substitute repo pinned at: ${subRepoSha}`);
 	if (SKIP_REDACT) {
@@ -472,12 +520,6 @@ console.log(JSON.stringify({
 
 	const runs = [];
 	try {
-		const workloads = ["noop", "parallel-reads", "reads-plus-join", "model-dispatched", "review-loop"];
-		const schedule = [
-			[1, ["before", "after"]],
-			[2, ["after", "before"]],
-			[3, ["before", "after"]],
-		];
 		for (const workload of workloads) {
 			for (const [trialNum, variants] of schedule) {
 				for (const variant of variants) {
@@ -502,7 +544,8 @@ console.log(JSON.stringify({
 			node_version: process.version,
 			model: "openai/gpt-6.1-terra",
 			thinking: "low",
-			schedule: "interleaved AB/BA/AB per workload (3 trials each)",
+			workloads,
+			schedule: scheduleLabel,
 			redacted: !SKIP_REDACT,
 			runs,
 		}, null, 2));

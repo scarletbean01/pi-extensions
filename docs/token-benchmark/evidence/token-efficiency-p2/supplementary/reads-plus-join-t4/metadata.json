@@ -1,0 +1,108 @@
+{
+  "generated_at": "2026-12-14T21:28:07.958Z",
+  "substitute_repo": "/home/deplague/.pi/agent/extensions",
+  "substitute_repo_sha": "87c42bd86b5a4f9e42a5097f318e0a56efc2c379",
+  "before_ref": "d1c82db",
+  "before_sha": "d1c82dba1ca2c73f6145b9edf2916339ffe1ca86",
+  "after_sha": "9aad519b3d2f8e02ae9c22b55d4cc68704a02533",
+  "pi_version": "1.10.0",
+  "hc_version": "hc 0.1.21",
+  "node_version": "v26.15.0",
+  "model": "openai/gpt-6.1-terra",
+  "thinking": "low",
+  "workloads": [
+    "reads-plus-join"
+  ],
+  "schedule": "interleaved t4:BA",
+  "redacted": true,
+  "runs": [
+    {
+      "variant": "after",
+      "workload": "reads-plus-join",
+      "trialNum": 4,
+      "task_id": "read-only-token-benchmark-493483fc-c00b-4d6e-82b0-9b92aa0ad7dd",
+      "start": "2026-12-14T21:27:52.026Z",
+      "end": "2026-12-14T21:27:59.526Z",
+      "outcome": {
+        "state": "succeeded",
+        "terminal": true,
+        "counts": {
+          "pending": 0,
+          "waiting": 0,
+          "running": 0,
+          "succeeded": 3,
+          "partial": 0,
+          "failed": 0,
+          "blocked": 0,
+          "skipped": 0,
+          "cancelled": 0,
+          "needs_attention": 0
+        }
+      },
+      "results": [
+        {
+          "node_id": "glossary",
+          "status": "success",
+          "summary": "Pi extensions|Persona"
+        },
+        {
+          "node_id": "orch",
+          "status": "success",
+          "summary": "Orchestration instructions|You"
+        },
+        {
+          "node_id": "join",
+          "status": "success",
+          "summary": "Pi extensions|Persona|Orchestration instructions|You"
+        }
+      ],
+      "worker_errors": [],
+      "delivery_errors": [],
+      "elapsed_ms": 7737
+    },
+    {
+      "variant": "before",
+      "workload": "reads-plus-join",
+      "trialNum": 4,
+      "task_id": "read-only-token-benchmark-1e5c55cb-f106-4c88-9000-fbdfdca3d6b3",
+      "start": "2026-12-14T21:27:59.824Z",
+      "end": "2026-12-14T21:28:07.946Z",
+      "outcome": {
+        "state": "succeeded",
+        "terminal": true,
+        "counts": {
+          "pending": 0,
+          "waiting": 0,
+          "running": 0,
+          "succeeded": 3,
+          "partial": 0,
+          "failed": 0,
+          "blocked": 0,
+          "skipped": 0,
+          "cancelled": 0,
+          "needs_attention": 0
+        }
+      },
+      "results": [
+        {
+          "node_id": "glossary",
+          "status": "success",
+          "summary": "Pi extensions|Persona"
+        },
+        {
+          "node_id": "orch",
+          "status": "success",
+          "summary": "Orchestration instructions|You"
+        },
+        {
+          "node_id": "join",
+          "status": "success",
+          "summary": "Pi extensions|Persona|Orchestration instructions|You"
+        }
+      ],
+      "worker_errors": [],
+      "delivery_errors": [],
+      "elapsed_ms": 8364
+    }
+  ]
+}
