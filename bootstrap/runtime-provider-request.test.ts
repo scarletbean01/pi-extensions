@@ -58,6 +58,7 @@ async function setupCapture(t: test.TestContext, extraSkills: [string, string][]
 function assertWorkerPrompt(systemPrompt: string) {
 	assert.ok(systemPrompt.startsWith("You are a coding assistant running inside pi"), "The provider prompt should start with Pi's default instructions");
 	assert.doesNotMatch(systemPrompt, /^<docs>$|^- Main documentation:/m);
+	assert.doesNotMatch(systemPrompt, /^<model>$|^You are powered by the model /m);
 	const contractIdx = systemPrompt.indexOf("\n\n## Bootstrap execution contract\n");
 	const personaIdx = systemPrompt.indexOf(`\n\n${persona}\n\n`);
 	const authIdx = systemPrompt.indexOf("\n\n## Authoritative assignment instructions\n");
@@ -383,6 +384,27 @@ test("real Pi 2-node review loop sends byte-identical wire systemPrompt on attem
 	const r2RevMsg = msgText(r2.messages.at(-1)?.content);
 	assert.match(r2RevMsg, /NEW ATTEMPT ASSIGNMENT — Attempt a2-review\.2/);
 	assert.match(r2RevMsg, /handoff notification only wakes you/i);
+
+	// 5. Claimed handoff transport envelopes are filtered without collapsing mid-conversation system messages or breaking message prefix.
+	assert.deepEqual(
+		b2.messages.slice(0, b1.messages.length),
+		b1.messages,
+		"Builder attempt 2 must preserve attempt 1 message prefix (including system messages in place)",
+	);
+	assert.deepEqual(
+		r2.messages.slice(0, r1.messages.length),
+		r1.messages,
+		"Reviewer attempt 2 must preserve attempt 1 message prefix (including system messages in place)",
+	);
+	for (const [label, wire] of [["build#2", b2], ["review#2", r2]] as const) {
+		for (const message of wire.messages) {
+			assert.doesNotMatch(
+				msgText(message.content),
+				/bootstrap-handoff:wire-2node-token:/,
+				`${label}: claimed bootstrap-handoff transport envelope must be filtered from wire messages`,
+			);
+		}
+	}
 
 	buildWorker.group.child.stdin.end();
 	reviewWorker.group.child.stdin.end();

@@ -7,7 +7,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync, lstatSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { modelMatches } from "./model-utils.ts";
-import { piHarnessDocs } from "./pi-harness-docs.mjs";
+import { piHarnessDocs, piHarnessModel } from "./pi-harness-docs.mjs";
 import { resultFields } from "./schemas.ts";
 import {
 	activeKey, admission, admissionForEdge, deliverySettled, evaluateJoinAdmission, evaluateSinglePredecessorStatus, executionOf,
@@ -39,7 +39,7 @@ import {
 	validateArtifactHashes, validateOutputContract, validateUpstreamAdmission,
 	type TaskInputRecord, type UpstreamIndex,
 } from "./contracts.ts";
-import { claimHandoff, claimJoinHandoff, evaluateHandoff, evaluateJoinHandoff, findPendingReleaseOffer, handoffClaimPath, handoffId, handoffNotification, handoffOfferPath, handoffSourceScope, inputDigest, isLegacyClaim, latestReviewAttempt, offerMismatch, parseHandoffClaim, parseHandoffOffer, parseJoinHandoffClaim, parsePaneWakeLine, offerHandoff, recordHandoffRejection, recordHandoffTransportOutcome, sendViaUnixComs, validateOfferIdentity, type HandoffOffer, type RejectionKind } from "./handoff.ts";
+import { claimHandoff, claimJoinHandoff, evaluateHandoff, evaluateJoinHandoff, findPendingReleaseOffer, handoffClaimPath, handoffId, handoffNotification, handoffOfferPath, handoffSourceScope, inputDigest, isJoinClaim, isLegacyClaim, latestReviewAttempt, offerMismatch, parseHandoffClaim, parseHandoffOffer, parseJoinHandoffClaim, parseNotification, parsePaneWakeLine, offerHandoff, recordHandoffRejection, recordHandoffTransportOutcome, sendViaUnixComs, validateOfferIdentity, type HandoffOffer, type RejectionKind } from "./handoff.ts";
 import { resolveComsDeliveryWithFallback, tryPaneWake } from "./pane-wake.ts";
 import {
 	beginVerificationCheck, evaluateNodeVerification, finishVerificationCheck, runVerificationCommand,
@@ -186,6 +186,8 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 	let startingHandoffId: string | undefined;
 	let preReleaseAbortInFlight = false;
 	const deferredHandoffs = new Map<string, Parameters<ExtensionAPI["sendMessage"]>[0]>();
+	const claimedHandoffIds = new Set<string>();
+	const claimedHandoffMsgIds = new Set<string>();
 	/** Attempt key for which we already issued our single bounded completion reminder before settling. */
 	let completionReminderAttempt: string | undefined;
 	/** Last observed model/tool activity: a heartbeat proves only a live event loop, this proves progress. */
@@ -306,6 +308,77 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 		const { customType, content, display, details } = message;
 		deferredHandoffs.set(id, { customType, content, display, details });
 	});
+	const messageText = (content: unknown): string => {
+		if (typeof content === "string") return content;
+		if (!Array.isArray(content)) return "";
+		return content.map(part => {
+			if (typeof part === "string") return part;
+			return isRecord(part) && part.type === "text" && typeof part.text === "string" ? part.text : "";
+		}).join("");
+	};
+	const isClaimedHandoffEnvelope = (msg: unknown, cfg: WorkerConfig): boolean => {
+		if (!isRecord(msg) || (msg.role !== undefined && msg.role !== "custom") || msg.customType !== "coms-inbound") return false;
+		const details = isRecord(msg.details) ? msg.details : undefined;
+		const msgId = typeof details?.msg_id === "string" ? details.msg_id : undefined;
+		if (msgId && deferredHandoffs.has(msgId)) return false;
+		const text = messageText(msg.content);
+		if (!text.includes(`bootstrap-handoff:${cfg.token}:`)) return false;
+		const notifiedId = parseNotification(text).handoff_id;
+		if (notifiedId && claimedHandoffIds.has(notifiedId)) return true;
+		return Boolean(msgId && claimedHandoffMsgIds.has(msgId));
+	};
+	// Also safely drops any post-admission duplicate or cancel abort placeholders with zero content and zero usage.
+	const isEmptyAbortedAssistant = (msg: unknown): boolean => {
+		if (!isRecord(msg) || msg.role !== "assistant" || msg.stopReason !== "aborted") return false;
+		const content = msg.content;
+		const hasContent = typeof content === "string"
+			? content.length > 0
+			: Array.isArray(content) && content.some(part => {
+				if (typeof part === "string") return part.length > 0;
+				if (!isRecord(part)) return true;
+				if (part.type === "text" && typeof part.text === "string") return part.text.length > 0;
+				if (part.type === "thinking" && typeof part.thinking === "string") return part.thinking.length > 0;
+				return true;
+			});
+		if (hasContent) return false;
+		const usage = msg.usage;
+		if (isRecord(usage)) {
+			const total = typeof usage.totalTokens === "number" ? usage.totalTokens : 0;
+			const input = typeof usage.input === "number" ? usage.input : 0;
+			const output = typeof usage.output === "number" ? usage.output : 0;
+			const cacheRead = typeof usage.cacheRead === "number" ? usage.cacheRead : 0;
+			const cacheWrite = typeof usage.cacheWrite === "number" ? usage.cacheWrite : 0;
+			if (total > 0 || input > 0 || output > 0 || cacheRead > 0 || cacheWrite > 0) return false;
+		}
+		return true;
+	};
+	/**
+	 * Claim ids live in memory, so a /reload would bring this instance's claimed envelopes back
+	 * into context (a one-off prefix change). Re-seed them from the durable claim records.
+	 * Legacy receipts carry no handoff id and stay unfiltered.
+	 */
+	const rehydrateClaims = (cfg: WorkerConfig) => {
+		let names: string[];
+		try { names = readdirSync(cfg.session_dir); } catch { return; }
+		const expected = { run_id: cfg.task_id, destination: { instance_id: cfg.instance_id } };
+		for (const name of names) {
+			if (!name.endsWith(".handoff.json") || !(name === `${cfg.instance_id}.handoff.json` || name.startsWith(`${cfg.instance_id}.`))) continue;
+			try {
+				const raw = readJson<unknown>(join(cfg.session_dir, name));
+				if (isJoinClaim(raw)) for (const id of parseJoinHandoffClaim(raw, expected).handoff_ids) claimedHandoffIds.add(id);
+				else {
+					const claim = parseHandoffClaim(raw, expected);
+					if (!isLegacyClaim(claim)) claimedHandoffIds.add(claim.handoff_id);
+				}
+			} catch { /* foreign or malformed record: leave its envelopes in context */ }
+		}
+	};
+	const rememberClaim = (ids: readonly string[], inbound: WorkerInboundMessage) => {
+		for (const id of ids) claimedHandoffIds.add(id);
+		if (isRecord(inbound.details) && typeof inbound.details.msg_id === "string") {
+			claimedHandoffMsgIds.add(inbound.details.msg_id);
+		}
+	};
 	pi.on("context", async (event) => {
 		if (!config || unseenPollSteering.size === 0 || !Array.isArray(event?.messages)) return;
 		const seenIds: string[] = [];
@@ -313,6 +386,14 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 			seenIds.push(...extractSteeringNoteIds(msg));
 		}
 		if (seenIds.length > 0) markSteeringNotesSeen(seenIds);
+	});
+	// Filter in context_with_system rather than context so Pi 1.10+ does not collapse
+	// mid-conversation system/tool messages into index 0 via restoreSystemMessages().
+	// On Pi older than 1.10 this event is never emitted, so filtering is safely skipped.
+	pi.on("context_with_system" as any, async (event: { messages?: unknown[] }) => {
+		if (!config || !released || !admitted || detached || !Array.isArray(event?.messages)) return;
+		const filtered = event.messages.filter(msg => !isClaimedHandoffEnvelope(msg, config!) && !isEmptyAbortedAssistant(msg));
+		if (filtered.length !== event.messages.length) return { messages: filtered };
 	});
 	pi.on("message_end", async (event) => {
 		if (!config || !released || !admitted || completed || holdForAttention || detached) return;
@@ -1334,6 +1415,8 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 				predecessor: latest.source, predecessor_attempt: latest.sourceAttempt,
 			});
 		}
+		// Rehydrate durable claim ids before branching so parked loop members keep prior envelopes filtered on later revisions.
+		rehydrateClaims(config);
 		const priorPath = resultPath(config.session_dir, activeKey(config));
 		if (existsSync(priorPath)) {
 			const prior = parseCompletion(readJson<unknown>(priorPath), ownExpectation(config));
@@ -2006,7 +2089,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 		if (started && wasAdmitted && !completed && !holdForAttention && !revising && inboundMsg?.customType === "bootstrap-steering-note") {
 			markSteeringNotesSeen(extractSteeringNoteIds({ role: "custom", customType: inboundMsg.customType, details: inboundMsg.details }), incoming);
 			admitted = wasAdmitted;
-			const basePrompt = event.systemPrompt.replace(piHarnessDocs, "");
+			const basePrompt = event.systemPrompt.replace(piHarnessDocs, "").replace(piHarnessModel, "");
 			return { systemPrompt: buildAttemptSystemPrompt(basePrompt, incoming, taskInput) };
 		}
 		let upstreamIndex: UpstreamIndex | undefined;
@@ -2120,6 +2203,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 				const claimed = claimJoinHandoff(config, decision.edges);
 				if (claimed.outcome === "duplicate") { admitted = wasAdmitted; ctx.abort(); return; }
 				acceptedJoinHandoffs = claimed.claim.handoff_ids;
+				rememberClaim(claimed.claim.handoff_ids, inbound);
 				predecessorResults = decision.edges.map(edge => {
 					const srcAttemptId = attemptKey(config!.review_plan, edge.sourceInstanceId, attemptNumber(edge.predecessor.identity?.attempt_id));
 					return {
@@ -2270,6 +2354,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 				}
 				if (claimed.outcome === "duplicate") { admitted = wasAdmitted; ctx.abort(); return; }
 				acceptedHandoff = { ...(isLegacyClaim(claimed.claim) ? {} : { handoff_id: claimed.claim.handoff_id }), input_digest: decision.input_digest };
+				rememberClaim(isLegacyClaim(claimed.claim) ? [] : [claimed.claim.handoff_id], inbound);
 				if (config.version === 1 && predecessor.result.status === "failure") {
 					endWithoutExecuting("blocked", predecessor.result.detail, [], "Chain aborted by upstream failure", incoming); ctx.abort(); ctx.shutdown(); return;
 				}
@@ -2402,7 +2487,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 			}
 		}
 		writeProgress();
-		const basePrompt = event.systemPrompt.replace(piHarnessDocs, "");
+		const basePrompt = event.systemPrompt.replace(piHarnessDocs, "").replace(piHarnessModel, "");
 		if (completed) {
 			// The result is already durable (e.g. after a /reload with a failed handoff): only delivery can still be retried.
 			return {

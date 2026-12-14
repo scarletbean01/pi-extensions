@@ -88,7 +88,7 @@ Reduce parent LLM turns, uncached input tokens, worker context bloat, and snapsh
 
 ### 4. Agent Context Filtering and `<model>` Stripping
 - In the worker extension's `before_agent_start` hook, strip Pi's `<model>...</model>` section alongside the existing Pi harness `<docs>` section removal so `systemPrompt` remains unaffected by Pi's model announcement banner while keeping `systemPrompt` byte-immutable across loop **Attempt**s.
-- In the worker extension's `context` hook, once the **Attempt** is released/admitted, filter out:
+- In the worker extension's `context_with_system` hook (so Pi 1.10+ does not collapse mid-conversation system/tool messages via `restoreSystemMessages()`; safely skipped on Pi older than 1.10), once the **Attempt** is released/admitted, filter out:
   - `coms-inbound` custom messages whose text is a `bootstrap-handoff:` transport envelope (`bootstrap-handoff:<token>:`) for an already-admitted handoff (preserving non-handoff `coms-inbound` messages, steering notes, and any deferred/unclaimed loop handoffs);
   - empty assistant messages with `stopReason === "aborted"` and zero usage/content left over from pre-admission dependency waiting.
 - Keep `bootstrap_read_input` active whenever `inbound.length > 0` and keep `bootstrap_complete`'s parameter schema uniform across **Agent** nodes.
@@ -109,7 +109,7 @@ Good tests in this codebase assert external behavior through the highest realist
 2. **Snapshot / write-scope seam** (prior art: existing snapshot benchmark and write-scope test suites):
    - Test `captureSnapshot` (and write-scope wrapper) on an oversized fixture exceeding `maxBytes` using the existing `onBeforeRead` / `onReadChunk` instrumentation callbacks, asserting it returns `Snapshot exceeded ... bytes` / `unknown` with zero file opens/reads/hashes.
 3. **Agent worker & wire provider-request seam** (prior art: existing worker lifecycle and runtime provider-request test suites):
-   - Test the worker `context` hook with simulated join transcripts containing `bootstrap-handoff:` `coms-inbound` messages, empty `aborted` assistant entries, `bootstrap-attempt-context`, steering notes, and non-handoff `coms-inbound` messages—verifying only claimed transport envelopes and empty pre-admission `aborted` entries are filtered.
+   - Test the worker `context_with_system` hook with simulated join transcripts containing `bootstrap-handoff:` `coms-inbound` messages, empty `aborted` assistant entries, `bootstrap-attempt-context`, steering notes, and non-handoff `coms-inbound` messages—verifying only claimed transport envelopes and empty pre-admission `aborted` entries are filtered.
    - Test `before_agent_start` / real Pi `before_provider_request` capture verifies `<model>...</model>` is stripped alongside `<docs>` and loop `systemPrompt` remains byte-identical across attempts.
 4. **Live token benchmark verification** (prior art: `docs/token-benchmark` rerun methodology):
    - Re-run interleaved `BEFORE`/`HEAD` trials on `/home/deplague/Projects/log-rotator` and verify improvements primarily via **uncached input + output**, parent turn count, active schema characters, and per-turn `cacheRead`.
