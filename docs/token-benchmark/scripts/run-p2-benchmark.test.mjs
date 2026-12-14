@@ -22,8 +22,88 @@ import {
 	runRedaction,
 	runWithPrivateHc,
 	startPrivateHc,
+	superviseChild,
 	withScratchDir,
 } from "./run-p2-benchmark.mjs";
+
+function isPidAlive(pid) {
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (err) {
+		return err?.code !== "ESRCH";
+	}
+}
+
+function makeTinyGitRepo(dir) {
+	mkdirSync(dir, { recursive: true });
+	execFileSync("git", ["-C", dir, "init", "-q"]);
+	execFileSync("git", ["-C", dir, "config", "user.email", "bench@example.com"]);
+	execFileSync("git", ["-C", dir, "config", "user.name", "Bench"]);
+	writeFileSync(join(dir, "README.md"), "fake\n");
+	execFileSync("git", ["-C", dir, "add", "README.md"]);
+	execFileSync("git", ["-C", dir, "commit", "-q", "-m", "init"]);
+	return execFileSync("git", ["-C", dir, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+}
+
+function writeFakeHcAndPi(binDir, { piBody = "exec sleep 30", hcStartExtra = "" } = {}) {
+	mkdirSync(binDir, { recursive: true });
+	const fakeHc = join(binDir, "hc");
+	writeFileSync(fakeHc, `#!/usr/bin/env bash
+set -euo pipefail
+echo "$*" >> "$FAKE_HC_LOG"
+case "\${1:-} \${2:-}" in
+  "--version ") echo "hc fake 0.0.0" ;;
+  "server start") ${hcStartExtra} touch "$FAKE_HC_READY"; echo '{"ok":true}' ;;
+  "server status") echo '{"running":true}' ;;
+  "server stop") echo '{"stopped":true}' ;;
+  *) echo '{}' ;;
+esac
+`);
+	chmodSync(fakeHc, 0o755);
+
+	const fakePi = join(binDir, "pi");
+	writeFileSync(fakePi, `#!/usr/bin/env bash
+if [[ "\${1:-}" == "--version" ]]; then
+  echo "pi fake 0.0.0"
+  exit 0
+fi
+echo $$ > "$FAKE_PI_PID"
+${piBody}
+`);
+	chmodSync(fakePi, 0o755);
+}
+
+async function runAndInterrupt(scriptPath, repoRoot, env, readyFile, signal, { delayMs = 100 } = {}) {
+	const child = spawn(process.execPath, [scriptPath], {
+		cwd: repoRoot,
+		env,
+		stdio: ["ignore", "pipe", "pipe"],
+	});
+	return await new Promise((resolveExit, rejectExit) => {
+		let stderr = "";
+		child.stderr.on("data", (d) => (stderr += d.toString()));
+		const deadline = Date.now() + 15000;
+		const poll = setInterval(() => {
+			if (existsSync(readyFile)) {
+				clearInterval(poll);
+				setTimeout(() => child.kill(signal), delayMs);
+			} else if (Date.now() > deadline) {
+				clearInterval(poll);
+				child.kill("SIGKILL");
+				rejectExit(new Error(`Timed out waiting for ${readyFile}. stderr=${stderr}`));
+			}
+		}, 25);
+		child.on("exit", (code) => {
+			clearInterval(poll);
+			resolveExit({ code, stderr });
+		});
+		child.on("error", (err) => {
+			clearInterval(poll);
+			rejectExit(err);
+		});
+	});
+}
 
 test("isInsidePath detects equal, child, and sibling paths", () => {
 	assert.equal(isInsidePath("/a/b/c", "/a/b/c"), true);
@@ -521,103 +601,341 @@ test("main handles SIGTERM gracefully by stopping private hc, cleaning scratch d
 	const fakeRepo = join(sandbox, "fake-repo");
 	const hcLog = join(sandbox, "hc.log");
 	const hcReady = join(sandbox, "hc.ready");
-	mkdirSync(binDir, { recursive: true });
+	const piPidFile = join(sandbox, "pi.pid");
 	mkdirSync(isolatedTmp, { recursive: true });
 	mkdirSync(outDir, { recursive: true });
-	mkdirSync(fakeRepo, { recursive: true });
 
 	const scriptPath = fileURLToPath(new URL("./run-p2-benchmark.mjs", import.meta.url));
 	const repoRoot = resolve(dirname(scriptPath), "..", "..", "..");
 
 	try {
-		// Initialize tiny local git repo for P2_BENCH_REPO
-		execFileSync("git", ["-C", fakeRepo, "init", "-q"]);
-		execFileSync("git", ["-C", fakeRepo, "config", "user.email", "bench@example.com"]);
-		execFileSync("git", ["-C", fakeRepo, "config", "user.name", "Bench"]);
-		writeFileSync(join(fakeRepo, "README.md"), "fake\n");
-		execFileSync("git", ["-C", fakeRepo, "add", "README.md"]);
-		execFileSync("git", ["-C", fakeRepo, "commit", "-q", "-m", "init"]);
-		const fakeSha = execFileSync("git", ["-C", fakeRepo, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+		const fakeSha = makeTinyGitRepo(fakeRepo);
+		writeFakeHcAndPi(binDir);
 
-		const fakeHc = join(binDir, "hc");
-		writeFileSync(fakeHc, `#!/usr/bin/env bash
-set -euo pipefail
-echo "$*" >> "$FAKE_HC_LOG"
-case "\${1:-} \${2:-}" in
-  "--version ") echo "hc fake 0.0.0" ;;
-  "server start") touch "$FAKE_HC_READY"; echo '{"ok":true}' ;;
-  "server status") echo '{"running":true}' ;;
-  "server stop") echo '{"stopped":true}' ;;
-  *) echo '{}' ;;
-esac
-`);
-		chmodSync(fakeHc, 0o755);
-
-		const fakePi = join(binDir, "pi");
-		writeFileSync(fakePi, `#!/usr/bin/env bash
-if [[ "\${1:-}" == "--version" ]]; then
-  echo "pi fake 0.0.0"
-  exit 0
-fi
-exec sleep 30
-`);
-		chmodSync(fakePi, 0o755);
-
-		const child = spawn(process.execPath, [scriptPath], {
-			cwd: repoRoot,
-			env: {
+		const { code } = await runAndInterrupt(
+			scriptPath,
+			repoRoot,
+			{
 				...process.env,
 				PATH: `${binDir}:${process.env.PATH ?? ""}`,
 				TMPDIR: isolatedTmp,
 				FAKE_HC_LOG: hcLog,
 				FAKE_HC_READY: hcReady,
+				FAKE_PI_PID: piPidFile,
 				P2_OUTPUT_DIR: outDir,
 				P2_BENCH_REPO: fakeRepo,
 				P2_BENCH_REPO_SHA: fakeSha,
 				P2_WORKLOADS: "model-dispatched",
 				P2_TRIAL_COUNT: "1",
+				P2_KILL_GRACE_MS: "200",
 			},
-			stdio: ["ignore", "pipe", "pipe"],
-		});
+			hcReady,
+			"SIGTERM",
+		);
 
-		const exitCode = await new Promise((resolveExit, rejectExit) => {
-			let stderr = "";
-			child.stderr.on("data", (d) => (stderr += d.toString()));
-			const deadline = Date.now() + 10000;
-			const poll = setInterval(() => {
-				if (existsSync(hcReady)) {
-					clearInterval(poll);
-					setTimeout(() => child.kill("SIGTERM"), 100);
-				} else if (Date.now() > deadline) {
-					clearInterval(poll);
-					child.kill("SIGKILL");
-					rejectExit(new Error(`Timed out waiting for fake hc start. stderr=${stderr}`));
-				}
-			}, 25);
-			child.on("exit", (code) => {
-				clearInterval(poll);
-				resolveExit(code);
-			});
-			child.on("error", (err) => {
-				clearInterval(poll);
-				rejectExit(err);
-			});
-		});
-
-		assert.equal(exitCode, 143);
+		assert.equal(code, 143);
 		const hcCalls = readFileSync(hcLog, "utf8").trim().split("\n");
 		assert.ok(hcCalls.includes("server start --json"), `expected server start in ${hcCalls}`);
 		assert.ok(hcCalls.includes("server status --json"), `expected server status in ${hcCalls}`);
 		assert.ok(hcCalls.includes("server stop --json"), `expected server stop in ${hcCalls}`);
 
-		const leftovers = readdirSync(isolatedTmp).filter((name) => name.startsWith("p2b-"));
-		assert.deepEqual(leftovers, []);
+		assert.equal(readdirSync(isolatedTmp).filter((name) => name.startsWith("p2b-")).length, 0);
+		if (existsSync(piPidFile)) {
+			const pid = Number(readFileSync(piPidFile, "utf8").trim());
+			assert.equal(isPidAlive(pid), false, `expected child pid ${pid} to be gone after exit`);
+		}
 
 		const meta = JSON.parse(readFileSync(join(outDir, "metadata.json"), "utf8"));
 		assert.equal(meta.interrupted_by, "SIGTERM");
 		assert.equal(meta.redacted, false);
 		assert.equal(meta.redaction_skipped_reason, "no JSONL evidence files found");
 		assert.equal("redaction_error" in meta, false);
+	} finally {
+		rmSync(sandbox, { recursive: true, force: true });
+	}
+});
+
+test("superviseChild escalates SIGTERM to SIGKILL for a resistant child and waits for exit", async () => {
+	const child = spawn(process.execPath, [
+		"-e",
+		`process.on("SIGTERM", () => {}); console.log("READY"); setTimeout(() => {}, 30000);`,
+	], { stdio: ["ignore", "pipe", "pipe"] });
+	await new Promise((resolveReady) => {
+		child.stdout.once("data", () => resolveReady());
+	});
+	const ac = new AbortController();
+	setTimeout(() => ac.abort(new Error("Interrupted by SIGTERM")), 30);
+	const t0 = Date.now();
+	await assert.rejects(
+		() => superviseChild(child, { signal: ac.signal, killGraceMs: 120 }),
+		/Interrupted by SIGTERM/,
+	);
+	const elapsed = Date.now() - t0;
+	assert.ok(elapsed >= 100, `expected grace wait before SIGKILL, got ${elapsed}ms`);
+	assert.notEqual(child.exitCode !== null || child.signalCode !== null, false, "child must have exited before superviseChild resolves");
+	assert.equal(isPidAlive(child.pid), false);
+});
+
+test("main escalates to SIGKILL for a child ignoring SIGTERM before stopping hc and removing scratch", async () => {
+	const sandbox = mkdtempSync(join(tmpdir(), "p2-main-resistant-"));
+	const binDir = join(sandbox, "bin");
+	const isolatedTmp = join(sandbox, "tmp");
+	const outDir = join(sandbox, "out");
+	const fakeRepo = join(sandbox, "fake-repo");
+	const hcLog = join(sandbox, "hc.log");
+	const hcReady = join(sandbox, "hc.ready");
+	const piPidFile = join(sandbox, "pi.pid");
+	mkdirSync(isolatedTmp, { recursive: true });
+	mkdirSync(outDir, { recursive: true });
+
+	const scriptPath = fileURLToPath(new URL("./run-p2-benchmark.mjs", import.meta.url));
+	const repoRoot = resolve(dirname(scriptPath), "..", "..", "..");
+
+	try {
+		const fakeSha = makeTinyGitRepo(fakeRepo);
+		writeFakeHcAndPi(binDir, {
+			piBody: `trap '' TERM; touch "$FAKE_PI_PID.ready"; while true; do sleep 1; done`,
+		});
+
+		const { code } = await runAndInterrupt(
+			scriptPath,
+			repoRoot,
+			{
+				...process.env,
+				PATH: `${binDir}:${process.env.PATH ?? ""}`,
+				TMPDIR: isolatedTmp,
+				FAKE_HC_LOG: hcLog,
+				FAKE_HC_READY: hcReady,
+				FAKE_PI_PID: piPidFile,
+				P2_OUTPUT_DIR: outDir,
+				P2_BENCH_REPO: fakeRepo,
+				P2_BENCH_REPO_SHA: fakeSha,
+				P2_WORKLOADS: "model-dispatched",
+				P2_TRIAL_COUNT: "1",
+				P2_KILL_GRACE_MS: "150",
+			},
+			`${piPidFile}.ready`,
+			"SIGTERM",
+			{ delayMs: 25 },
+		);
+
+		assert.equal(code, 143);
+		const pid = Number(readFileSync(piPidFile, "utf8").trim());
+		assert.equal(isPidAlive(pid), false, `resistant child pid ${pid} must be killed by SIGKILL escalation`);
+		const hcCalls = readFileSync(hcLog, "utf8").trim().split("\n");
+		assert.ok(hcCalls.includes("server stop --json"), `expected server stop in ${hcCalls}`);
+		assert.equal(readdirSync(isolatedTmp).filter((name) => name.startsWith("p2b-")).length, 0);
+		const meta = JSON.parse(readFileSync(join(outDir, "metadata.json"), "utf8"));
+		assert.equal(meta.interrupted_by, "SIGTERM");
+	} finally {
+		rmSync(sandbox, { recursive: true, force: true });
+	}
+});
+
+test("main handles SIGINT during trial with exit 130, hc stop, scratch cleanup, and no surviving child", async () => {
+	const sandbox = mkdtempSync(join(tmpdir(), "p2-main-sigint-"));
+	const binDir = join(sandbox, "bin");
+	const isolatedTmp = join(sandbox, "tmp");
+	const outDir = join(sandbox, "out");
+	const fakeRepo = join(sandbox, "fake-repo");
+	const hcLog = join(sandbox, "hc.log");
+	const hcReady = join(sandbox, "hc.ready");
+	const piPidFile = join(sandbox, "pi.pid");
+	mkdirSync(isolatedTmp, { recursive: true });
+	mkdirSync(outDir, { recursive: true });
+
+	const scriptPath = fileURLToPath(new URL("./run-p2-benchmark.mjs", import.meta.url));
+	const repoRoot = resolve(dirname(scriptPath), "..", "..", "..");
+
+	try {
+		const fakeSha = makeTinyGitRepo(fakeRepo);
+		writeFakeHcAndPi(binDir, {
+			piBody: `touch "$FAKE_PI_PID.ready"; exec sleep 30`,
+		});
+
+		const { code } = await runAndInterrupt(
+			scriptPath,
+			repoRoot,
+			{
+				...process.env,
+				PATH: `${binDir}:${process.env.PATH ?? ""}`,
+				TMPDIR: isolatedTmp,
+				FAKE_HC_LOG: hcLog,
+				FAKE_HC_READY: hcReady,
+				FAKE_PI_PID: piPidFile,
+				P2_OUTPUT_DIR: outDir,
+				P2_BENCH_REPO: fakeRepo,
+				P2_BENCH_REPO_SHA: fakeSha,
+				P2_WORKLOADS: "model-dispatched",
+				P2_TRIAL_COUNT: "1",
+				P2_KILL_GRACE_MS: "150",
+			},
+			`${piPidFile}.ready`,
+			"SIGINT",
+			{ delayMs: 25 },
+		);
+
+		assert.equal(code, 130);
+		const pid = Number(readFileSync(piPidFile, "utf8").trim());
+		assert.equal(isPidAlive(pid), false, `child pid ${pid} must be gone after SIGINT`);
+		const hcCalls = readFileSync(hcLog, "utf8").trim().split("\n");
+		assert.ok(hcCalls.includes("server stop --json"));
+		assert.equal(readdirSync(isolatedTmp).filter((name) => name.startsWith("p2b-")).length, 0);
+		const meta = JSON.parse(readFileSync(join(outDir, "metadata.json"), "utf8"));
+		assert.equal(meta.interrupted_by, "SIGINT");
+	} finally {
+		rmSync(sandbox, { recursive: true, force: true });
+	}
+});
+
+test("main handles SIGTERM in scripted trial path and kills resistant scripted child", async () => {
+	const sandbox = mkdtempSync(join(tmpdir(), "p2-main-scripted-"));
+	const binDir = join(sandbox, "bin");
+	const isolatedTmp = join(sandbox, "tmp");
+	const outDir = join(sandbox, "out");
+	const fakeRepo = join(sandbox, "fake-repo");
+	const fakeBefore = join(sandbox, "fake-before");
+	const hcLog = join(sandbox, "hc.log");
+	const hcReady = join(sandbox, "hc.ready");
+	const childPidFile = join(sandbox, "scripted.pid");
+	const childReady = join(sandbox, "scripted.ready");
+	mkdirSync(isolatedTmp, { recursive: true });
+	mkdirSync(outDir, { recursive: true });
+	mkdirSync(join(fakeBefore, "bootstrap"), { recursive: true });
+
+	const scriptPath = fileURLToPath(new URL("./run-p2-benchmark.mjs", import.meta.url));
+	const repoRoot = resolve(dirname(scriptPath), "..", "..", "..");
+
+	try {
+		const fakeSha = makeTinyGitRepo(fakeRepo);
+		writeFakeHcAndPi(binDir);
+		writeFileSync(join(fakeBefore, "bootstrap", "lifecycle.ts"), `
+import { writeFileSync } from "node:fs";
+export class BootstrapService {
+	async generate() {
+		process.on("SIGTERM", () => {});
+		writeFileSync(${JSON.stringify(childPidFile)}, String(process.pid));
+		writeFileSync(${JSON.stringify(childReady)}, "ready");
+		await new Promise((r) => setTimeout(r, 30000));
+		return { status: "ok", task_id: "t-1" };
+	}
+}
+`);
+
+		const { code } = await runAndInterrupt(
+			scriptPath,
+			repoRoot,
+			{
+				...process.env,
+				PATH: `${binDir}:${process.env.PATH ?? ""}`,
+				TMPDIR: isolatedTmp,
+				FAKE_HC_LOG: hcLog,
+				FAKE_HC_READY: hcReady,
+				FAKE_PI_PID: join(sandbox, "unused.pid"),
+				P2_OUTPUT_DIR: outDir,
+				P2_BENCH_REPO: fakeRepo,
+				P2_BENCH_REPO_SHA: fakeSha,
+				P2_BEFORE_DIR: fakeBefore,
+				P2_WORKLOADS: "noop",
+				P2_TRIAL_COUNT: "1",
+				P2_KILL_GRACE_MS: "150",
+			},
+			childReady,
+			"SIGTERM",
+			{ delayMs: 25 },
+		);
+
+		assert.equal(code, 143);
+		const pid = Number(readFileSync(childPidFile, "utf8").trim());
+		assert.equal(isPidAlive(pid), false, `resistant scripted child pid ${pid} must be gone`);
+		const hcCalls = readFileSync(hcLog, "utf8").trim().split("\n");
+		assert.ok(hcCalls.includes("server stop --json"));
+		assert.equal(readdirSync(isolatedTmp).filter((name) => name.startsWith("p2b-")).length, 0);
+		const meta = JSON.parse(readFileSync(join(outDir, "metadata.json"), "utf8"));
+		assert.equal(meta.interrupted_by, "SIGTERM");
+	} finally {
+		rmSync(sandbox, { recursive: true, force: true });
+	}
+});
+
+test("main redacts already-copied JSONL from completed trial when a subsequent trial is interrupted", async () => {
+	const sandbox = mkdtempSync(join(tmpdir(), "p2-main-redact-interrupt-"));
+	const binDir = join(sandbox, "bin");
+	const isolatedTmp = join(sandbox, "tmp");
+	const outDir = join(sandbox, "out");
+	const fakeRepo = join(sandbox, "fake-repo");
+	const fakeBefore = join(sandbox, "fake-before");
+	const hcLog = join(sandbox, "hc.log");
+	const hcReady = join(sandbox, "hc.ready");
+	const secondStart = join(sandbox, "second.start");
+	mkdirSync(isolatedTmp, { recursive: true });
+	mkdirSync(outDir, { recursive: true });
+	mkdirSync(join(fakeBefore, "bootstrap"), { recursive: true });
+
+	const scriptPath = fileURLToPath(new URL("./run-p2-benchmark.mjs", import.meta.url));
+	const repoRoot = resolve(dirname(scriptPath), "..", "..", "..");
+
+	try {
+		const fakeSha = makeTinyGitRepo(fakeRepo);
+		writeFakeHcAndPi(binDir, {
+			hcStartExtra: `if [[ -f "$FAKE_HC_READY" ]]; then touch "${secondStart}"; fi;`,
+		});
+		writeFileSync(join(fakeBefore, "bootstrap", "lifecycle.ts"), `
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+export class BootstrapService {
+	async generate() {
+		const sessDir = join(process.env.PI_CODING_AGENT_DIR, "sessions");
+		mkdirSync(sessDir, { recursive: true });
+		const lines = [
+			JSON.stringify({ type: "session", id: "s1", timestamp: "2026-12-14T00:00:00.000Z" }),
+			JSON.stringify({ type: "message", message: { role: "system", content: "saw /home/deplague/secret-test-path", sections: { rules: "PRIVATE_BENCH_RULES_SECRET" } } }),
+		];
+		writeFileSync(join(sessDir, "completed.jsonl"), lines.join("\\n") + "\\n");
+		return { status: "ok", task_id: "t-done" };
+	}
+	async waitForStatus() {
+		return { outcome: { state: "succeeded", terminal: true }, results: [{ node_id: "noop", status: "success", summary: "OK" }], worker_errors: [], delivery_errors: [] };
+	}
+	async cleanup() {}
+}
+`);
+
+		const { code } = await runAndInterrupt(
+			scriptPath,
+			repoRoot,
+			{
+				...process.env,
+				PATH: `${binDir}:${process.env.PATH ?? ""}`,
+				TMPDIR: isolatedTmp,
+				FAKE_HC_LOG: hcLog,
+				FAKE_HC_READY: hcReady,
+				FAKE_PI_PID: join(sandbox, "unused.pid"),
+				P2_OUTPUT_DIR: outDir,
+				P2_BENCH_REPO: fakeRepo,
+				P2_BENCH_REPO_SHA: fakeSha,
+				P2_BEFORE_DIR: fakeBefore,
+				P2_WORKLOADS: "noop",
+				P2_TRIAL_COUNT: "1",
+				P2_KILL_GRACE_MS: "150",
+			},
+			secondStart,
+			"SIGTERM",
+			{ delayMs: 25 },
+		);
+
+		assert.equal(code, 143);
+		const meta = JSON.parse(readFileSync(join(outDir, "metadata.json"), "utf8"));
+		assert.equal(meta.interrupted_by, "SIGTERM");
+		assert.equal(meta.redacted, true);
+		assert.equal("redaction_error" in meta, false);
+		assert.equal(meta.runs.length, 1);
+
+		const copied = readFileSync(join(outDir, "before", "noop", "trial-1", "completed.jsonl"), "utf8");
+		assert.equal(copied.includes("/home/deplague/secret-test-path"), false, "expected home path in copied JSONL to be redacted");
+		assert.equal(copied.includes("PRIVATE_BENCH_RULES_SECRET"), false, "expected rules section in copied JSONL to be redacted");
+		assert.match(copied, /\[REDACTED global rules:/);
+		assert.equal(readdirSync(isolatedTmp).filter((name) => name.startsWith("p2b-")).length, 0);
 	} finally {
 		rmSync(sandbox, { recursive: true, force: true });
 	}

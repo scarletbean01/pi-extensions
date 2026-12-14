@@ -242,6 +242,132 @@ export async function withScratchDir({
 	}
 }
 
+export function terminateChild(proc, { initialSignal = "SIGTERM", graceMs = 1500 } = {}) {
+	const isAlive = () => proc && proc.exitCode === null && proc.signalCode === null;
+	if (!isAlive()) return Promise.resolve();
+	return new Promise((resolveDone) => {
+		let done = false;
+		let graceTimer = null;
+		const finish = () => {
+			if (done) return;
+			done = true;
+			if (graceTimer) clearTimeout(graceTimer);
+			proc.off("exit", finish);
+			resolveDone();
+		};
+		proc.once("exit", finish);
+		try {
+			proc.kill(initialSignal);
+		} catch {
+			finish();
+			return;
+		}
+		graceTimer = setTimeout(() => {
+			if (isAlive()) {
+				try {
+					proc.kill("SIGKILL");
+				} catch {
+					finish();
+				}
+			}
+		}, graceMs);
+	});
+}
+
+export function superviseChild(proc, {
+	timeoutMs = 0,
+	signal = null,
+	killGraceMs = 1500,
+	timeoutMessage = () => "Child process timed out",
+	formatExitError = (code, exitSignal) => `Child exited ${code}${exitSignal ? ` (signal ${exitSignal})` : ""}`,
+	getResult = () => undefined,
+	onStart = null,
+} = {}) {
+	return new Promise((resolvePromise, rejectPromise) => {
+		let settled = false;
+		let terminating = false;
+		let terminationReason = null;
+		let timeoutTimer = null;
+
+		const isAlive = () => proc.exitCode === null && proc.signalCode === null;
+
+		const cleanup = () => {
+			if (timeoutTimer) clearTimeout(timeoutTimer);
+			timeoutTimer = null;
+			signal?.removeEventListener("abort", onAbort);
+			proc.off("exit", onExit);
+			proc.off("error", onError);
+		};
+
+		const settle = (fn, value) => {
+			if (settled) return;
+			settled = true;
+			cleanup();
+			fn(value);
+		};
+
+		const beginTermination = (reason, initialSignal = "SIGTERM") => {
+			if (terminating) return;
+			terminating = true;
+			terminationReason = reason;
+			if (timeoutTimer) clearTimeout(timeoutTimer);
+			timeoutTimer = null;
+			if (!isAlive()) {
+				settle(rejectPromise, reason);
+				return;
+			}
+			terminateChild(proc, { initialSignal, graceMs: killGraceMs }).then(() => {
+				settle(rejectPromise, terminationReason);
+			});
+		};
+
+		const onAbort = () => {
+			beginTermination(signal?.reason ?? new Error("Aborted"), "SIGTERM");
+		};
+
+		const onExit = (code, exitSignal) => {
+			if (terminating) {
+				settle(rejectPromise, terminationReason);
+				return;
+			}
+			if (code !== 0 && code !== null) {
+				settle(rejectPromise, new Error(formatExitError(code, exitSignal)));
+				return;
+			}
+			settle(resolvePromise, getResult());
+		};
+
+		const onError = (err) => {
+			settle(rejectPromise, err);
+		};
+
+		proc.once("exit", onExit);
+		proc.once("error", onError);
+
+		if (signal?.aborted) {
+			beginTermination(signal.reason ?? new Error("Aborted"), "SIGTERM");
+			return;
+		}
+		if (signal) {
+			signal.addEventListener("abort", onAbort, { once: true });
+		}
+		if (timeoutMs > 0) {
+			timeoutTimer = setTimeout(() => {
+				beginTermination(new Error(timeoutMessage()), "SIGKILL");
+			}, timeoutMs);
+		}
+
+		try {
+			onStart?.({
+				resolve: () => settle(resolvePromise, getResult()),
+				reject: (err) => beginTermination(err, "SIGTERM"),
+			});
+		} catch (err) {
+			beginTermination(err, "SIGTERM");
+		}
+	});
+}
+
 export function startPrivateHc(env, { exec = execFileSync, stopHc = stopPrivateHc } = {}) {
 	exec("hc", ["server", "start", "--json"], { env, stdio: "pipe" });
 	try {
@@ -438,6 +564,8 @@ async function main() {
 	const BEFORE_REF = process.env.P2_BEFORE_REF ?? DEFAULT_BEFORE_REF;
 	const CAPTURE_EXT_SRC = process.env.P2_CAPTURE_EXT ?? null;
 	const SKIP_REDACT = process.env.P2_SKIP_REDACT === "1";
+	const rawGrace = Number(process.env.P2_KILL_GRACE_MS);
+	const KILL_GRACE_MS = Number.isFinite(rawGrace) && rawGrace > 0 ? rawGrace : 1500;
 	const COMMITTED_EVIDENCE_ROOT = join(AFTER_DIR, "docs", "token-benchmark", "evidence", "token-efficiency-p2");
 	const REDACT_SCRIPT = join(AFTER_DIR, "docs", "token-benchmark", "redact-evidence.py");
 
@@ -548,32 +676,17 @@ console.log(JSON.stringify({
 			if (shutdownController.signal.aborted) {
 				throw shutdownController.signal.reason;
 			}
-			return await new Promise((resolvePromise, reject) => {
-				const p = spawn(process.execPath, ["--input-type=module", "-e", runnerCode, extDir, JSON.stringify(req)], { env, cwd: REPO_DIR, stdio: ["ignore", "pipe", "pipe"] });
-				let out = "", err = "";
-				let settled = false;
-				const finish = (fn, val) => {
-					if (settled) return;
-					settled = true;
-					clearTimeout(timer);
-					shutdownController.signal.removeEventListener("abort", onAbort);
-					fn(val);
-				};
-				const onAbort = () => {
-					if (p.exitCode === null && !p.killed) p.kill("SIGTERM");
-					finish(reject, shutdownController.signal.reason);
-				};
-				p.stdout.on("data", (d) => (out += d.toString()));
-				p.stderr.on("data", (d) => (err += d.toString()));
-				const timer = setTimeout(() => { p.kill("SIGKILL"); finish(reject, new Error(`Timeout in ${variant}/${workload}/t${trialNum}: ${err}`)); }, 150000);
-				shutdownController.signal.addEventListener("abort", onAbort, { once: true });
-				p.on("exit", (code) => {
-					if (code !== 0) finish(reject, new Error(`Exit ${code} in ${variant}/${workload}/t${trialNum}: ${err}\n${out}`));
-					else finish(resolvePromise, out.trim().split("\n").pop());
-				});
-				p.on("error", (errObj) => {
-					finish(reject, errObj);
-				});
+			const p = spawn(process.execPath, ["--input-type=module", "-e", runnerCode, extDir, JSON.stringify(req)], { env, cwd: REPO_DIR, stdio: ["ignore", "pipe", "pipe"] });
+			let out = "", err = "";
+			p.stdout.on("data", (d) => (out += d.toString()));
+			p.stderr.on("data", (d) => (err += d.toString()));
+			return await superviseChild(p, {
+				timeoutMs: 150000,
+				signal: shutdownController.signal,
+				killGraceMs: KILL_GRACE_MS,
+				timeoutMessage: () => `Timeout in ${variant}/${workload}/t${trialNum}: ${err}`,
+				formatExitError: (code) => `Exit ${code} in ${variant}/${workload}/t${trialNum}: ${err}\n${out}`,
+				getResult: () => out.trim().split("\n").pop(),
 			});
 		});
 		const summary = JSON.parse(stdout);
@@ -631,50 +744,34 @@ console.log(JSON.stringify({
 			proc.stderr.on("data", (d) => (stderr += d.toString()));
 			const rl = readline.createInterface({ input: proc.stdout });
 			try {
-				await new Promise((resolvePromise, reject) => {
-					let settled = false;
-					const finish = (fn, val) => {
-						if (settled) return;
-						settled = true;
-						clearTimeout(timer);
-						shutdownController.signal.removeEventListener("abort", onAbort);
-						fn(val);
-					};
-					const onAbort = () => {
-						if (proc.exitCode === null && !proc.killed) proc.kill("SIGTERM");
-						finish(reject, shutdownController.signal.reason);
-					};
-					const timer = setTimeout(() => { proc.kill("SIGKILL"); finish(reject, new Error(`Parent timeout ${variant}/md/t${trialNum}: ${stderr}`)); }, 180000);
-					shutdownController.signal.addEventListener("abort", onAbort, { once: true });
-					rl.on("line", (line) => {
-						try {
-							const msg = JSON.parse(line);
-							if (msg.type === "message_end" && msg.message?.role === "assistant") {
-								const txt = (msg.message.content ?? []).filter((c) => c.type === "text").map((c) => c.text).join("");
-								if (txt) lastText = txt;
-							}
-							if (msg.type === "agent_end") {
-								finish(resolvePromise);
-							}
-						} catch {}
-					});
-					proc.on("exit", (code) => {
-						if (code !== 0 && code !== null) finish(reject, new Error(`Parent exited ${code}: ${stderr}`));
-						else finish(resolvePromise);
-					});
-					proc.on("error", (err) => {
-						finish(reject, err);
-					});
-					proc.stdin.write(JSON.stringify({ id: "md-1", type: "prompt", message: prompt }) + "\n");
+				await superviseChild(proc, {
+					timeoutMs: 180000,
+					signal: shutdownController.signal,
+					killGraceMs: KILL_GRACE_MS,
+					timeoutMessage: () => `Parent timeout ${variant}/md/t${trialNum}: ${stderr}`,
+					formatExitError: (code) => `Parent exited ${code}: ${stderr}`,
+					onStart: ({ resolve: done }) => {
+						rl.on("line", (line) => {
+							try {
+								const msg = JSON.parse(line);
+								if (msg.type === "message_end" && msg.message?.role === "assistant") {
+									const txt = (msg.message.content ?? []).filter((c) => c.type === "text").map((c) => c.text).join("");
+									if (txt) lastText = txt;
+								}
+								if (msg.type === "agent_end") {
+									done();
+								}
+							} catch {}
+						});
+						proc.stdin.write(JSON.stringify({ id: "md-1", type: "prompt", message: prompt }) + "\n");
+					},
 				});
 				if (!shutdownController.signal.aborted) {
 					await new Promise((r) => setTimeout(r, 1500));
 				}
 			} finally {
 				rl.close();
-				if (proc.exitCode === null && !proc.killed) {
-					proc.kill("SIGTERM");
-				}
+				await terminateChild(proc, { initialSignal: "SIGTERM", graceMs: KILL_GRACE_MS });
 			}
 		});
 		const end = new Date().toISOString();
