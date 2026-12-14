@@ -3446,7 +3446,7 @@ test("bootstrap_status auto_report defaults and factory-managed refusals", async
 	assert.equal(blocking.details.auto_report, true);
 	assert.equal(existsSync(join(cleanCfg.session_dir, "report.json")), true);
 	const reportJsonPath = join(cleanCfg.session_dir, "report.json");
-	assert.match(text(blocking), /cleaned up automatically; report saved automatically\./i);
+	assert.match(text(blocking), /cleaned up automatically; report saved automatically\. No bootstrap_report call needed\./i);
 	assert.doesNotMatch(text(blocking), /Use bootstrap_report/);
 	assert.match(text(blocking), /Report saved:/);
 	assert.equal(text(blocking).split(reportJsonPath).length - 1, 1, `report.json path must appear exactly once, got:\n${text(blocking)}`);
@@ -3465,7 +3465,7 @@ test("bootstrap_status auto_report defaults and factory-managed refusals", async
 	assert.equal(again.details.auto_report, true);
 	assert.equal(again.details.report_already_existed, true);
 	assert.equal(readFileSync(reportJsonPath, "utf8"), reportJsonBefore, "second auto_report must not rewrite report.json");
-	assert.match(text(again), /cleaned up automatically; existing report preserved\./i);
+	assert.match(text(again), /cleaned up automatically; existing report preserved\. No bootstrap_report call needed\./i);
 	assert.equal(text(again).split(reportJsonPath).length - 1, 1, `report.json path must appear exactly once on repeat, got:\n${text(again)}`);
 	assert.doesNotMatch(text(again), /Use bootstrap_report/);
 	assert.doesNotMatch(text(again), /^- only \(persona reviewer\): success — Clean review/m, "matching existing report must not duplicate per-node result lines");
@@ -4010,7 +4010,8 @@ test("bootstrap_generate supports wait_ms and auto_report, rejects dry_run with 
 		assert.equal(imm.isError, undefined, text(imm));
 		assert.equal(imm.details.status, "applied");
 		assert.equal(imm.details.auto_report, undefined);
-		assert.match(text(imm), /Next: bootstrap_status with wait_ms/);
+		assert.match(text(imm), /Next: bootstrap_status with wait_ms to block until agents finish or need attention \(auto-saves report\.json on clean completion\)\./);
+		assert.doesNotMatch(text(imm), /then bootstrap_report without results/);
 	}
 
 	// 4. wait_ms > 0 on a fast run blocks via shared wait-and-report helper, saves report.json, omits Next: bootstrap_status.
@@ -4026,7 +4027,24 @@ test("bootstrap_generate supports wait_ms and auto_report, rejects dry_run with 
 	assert.equal(existsSync(waited.details.report_json), true);
 	assert.doesNotMatch(text(waited), /Next: bootstrap_status with wait_ms/);
 	assert.doesNotMatch(text(waited), /Use bootstrap_report/);
+	assert.match(text(waited), /cleaned up automatically; report saved automatically\. No bootstrap_report call needed\./);
 	assert.match(text(waited), /Report saved:/);
+
+	// 4b. Manual-cleanup blocking run auto-reports and states no bootstrap_report call is needed (both initial and repeat).
+	const manualWaited = await f.call("bootstrap_generate", {
+		topology: "graph", task: "Manual blocking run", project_cwd: f.cwd,
+		cleanup: "manual", wait_ms: 5000,
+		agents: [{ node_id: "only", persona: "helper", sub_task: "Run" }],
+	}, "waited-manual-1");
+	assert.equal(manualWaited.isError, undefined, text(manualWaited));
+	assert.equal(manualWaited.details.auto_report, true);
+	assert.equal(existsSync(manualWaited.details.report_json), true);
+	assert.match(text(manualWaited), /All agents finished; report saved automatically\. No bootstrap_report call needed\./);
+	assert.doesNotMatch(text(manualWaited), /call bootstrap_report without results/);
+	const manualAgain = await f.call("bootstrap_status", { task_id: manualWaited.details.task_id, auto_report: true });
+	assert.equal(manualAgain.isError, undefined, text(manualAgain));
+	assert.equal(manualAgain.details.report_already_existed, true);
+	assert.match(text(manualAgain), /All agents finished; existing report preserved\. No bootstrap_report call needed\./);
 
 	// 5. Staged plan_id flow: dry_run activates run tools once; launching with plan_id + wait_ms + auto_report: false keeps tools invariant and skips report.json.
 	const dry = await f.call("bootstrap_generate", {

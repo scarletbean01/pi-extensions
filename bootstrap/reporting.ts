@@ -704,8 +704,8 @@ export function formatAutomaticCleanup(
 	if (manifest.status === "cleaned") {
 		if (autoReport && !autoReport.report_error && autoReport.report_json) {
 			return autoReport.already_existed
-				? "Run succeeded and was cleaned up automatically; existing report preserved."
-				: "Run succeeded and was cleaned up automatically; report saved automatically.";
+				? "Run succeeded and was cleaned up automatically; existing report preserved. No bootstrap_report call needed."
+				: "Run succeeded and was cleaned up automatically; report saved automatically. No bootstrap_report call needed.";
 		}
 		return "Run succeeded and was cleaned up automatically. Use bootstrap_report to read the retained results.";
 	}

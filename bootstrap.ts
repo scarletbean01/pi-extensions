@@ -1646,7 +1646,7 @@ export default function (pi: ExtensionAPI) {
 			: errors.length ? "Needs attention: for a handoff that was not delivered or accepted, run bootstrap_recover (action inspect) first; it re-sends only a handoff that was demonstrably never claimed (pass source as well as agent for a join node). Otherwise inspect the agent terminal, or bootstrap_cleanup the affected nodes (agents parameter, by node ID). Do not re-run a task whose effects are uncertain without checking what it already did."
 			: status.pending.length ? `${status.cleanup_wait_reason ? `${status.cleanup_wait_reason} ` : ""}${status.timed_out ? `Still running; call bootstrap_status with task_id "${status.manifest.task_id}" and wait_ms.` : "Still running."}`
 			: autoReport?.report_error ? `${status.cleanup_wait_reason ? `${status.cleanup_wait_reason} ` : ""}All agents finished; automatic report failed (${autoReport.report_error}). Call bootstrap_report explicitly.`
-			: autoReport ? `${status.cleanup_wait_reason ? `${status.cleanup_wait_reason} ` : ""}${autoReport.already_existed ? "All agents finished; existing report preserved." : "All agents finished; report saved automatically."}`
+			: autoReport ? `${status.cleanup_wait_reason ? `${status.cleanup_wait_reason} ` : ""}${autoReport.already_existed ? "All agents finished; existing report preserved. No bootstrap_report call needed." : "All agents finished; report saved automatically. No bootstrap_report call needed."}`
 			: `${status.cleanup_wait_reason ? `${status.cleanup_wait_reason} ` : ""}All agents finished (every node reached a final state): call bootstrap_report without results.`);
 		// Read-only: the binding view never resumes management, repairs evidence or substitutes the current version for the bound one.
 		const factory_binding = isManaged ? managedBindingFor(status.manifest) : undefined;
@@ -1836,7 +1836,7 @@ export default function (pi: ExtensionAPI) {
 				return response(
 					failed ? `Bootstrap failed: ${manifest.error}. task_id: "${manifest.task_id}". Partial resources are recorded; use bootstrap_cleanup to close them.\n${agents}` :
 						`Bootstrap ${manifest.status}. task_id: "${manifest.task_id}". ${manifest.pane_manifest.length} agent(s); workspace ${manifest.workspace_id} (${manifest.workspace_strategy ?? "shared_cwd"}; mode ${manifest.collaboration_mode ?? "legacy"}; failure_policy ${manifest.failure_policy ?? "independent"}).${manifest.error ? ` Warning: ${manifest.error}.` : ""}${learnedLine}${legacyNote}\n${agents}\n` +
-						`Next: bootstrap_status with wait_ms to block until agents finish or need attention, then bootstrap_report without results.`,
+						`Next: bootstrap_status with wait_ms to block until agents finish or need attention (auto-saves report.json on clean completion).`,
 					publicManifest(manifest), failed,
 				);
 			} catch (error) { return response(errorMessage(error), { status: "error", phase: "preflight", error: errorMessage(error) }, true); }
