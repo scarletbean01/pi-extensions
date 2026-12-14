@@ -704,9 +704,13 @@ export function formatAutomaticCleanup(
 	if (manifest.status === "cleaned") {
 		if (autoReport && !autoReport.report_error && autoReport.report_json) {
 			if (autoReport.already_existed) {
-				return autoReport.existing_report_fresh === true
-					? "Run succeeded and was cleaned up automatically; existing report preserved. No bootstrap_report call needed."
-					: "Run succeeded and was cleaned up automatically; existing report preserved, but freshness could not be confirmed or it differs from current results. Call bootstrap_report without results to refresh it.";
+				if (autoReport.existing_report_fresh === true) {
+					return "Run succeeded and was cleaned up automatically; existing report preserved. No bootstrap_report call needed.";
+				}
+				const refreshCall = autoReport.existing_report_md === true
+					? "Call bootstrap_report without results and with write_markdown: true to refresh it."
+					: "Call bootstrap_report without results to refresh it.";
+				return `Run succeeded and was cleaned up automatically; existing report preserved, but freshness could not be confirmed or it differs from current results. ${refreshCall}`;
 			}
 			return "Run succeeded and was cleaned up automatically; report saved automatically. No bootstrap_report call needed.";
 		}

@@ -122,10 +122,17 @@ test("formatAutomaticCleanup asserts no bootstrap_report needed only when existi
 	const fresh = formatAutomaticCleanup(cleanedAuto, { ...baseReport, already_existed: true, existing_report_fresh: true })!;
 	assert.match(fresh, /existing report preserved\. No bootstrap_report call needed\./);
 
+	const freshWithMd = formatAutomaticCleanup(cleanedAuto, { ...baseReport, already_existed: true, existing_report_fresh: true, existing_report_md: true })!;
+	assert.match(freshWithMd, /existing report preserved\. No bootstrap_report call needed\./);
+
 	for (const staleOrUnknown of [false, undefined] as const) {
 		const msg = formatAutomaticCleanup(cleanedAuto, { ...baseReport, already_existed: true, existing_report_fresh: staleOrUnknown })!;
 		assert.doesNotMatch(msg, /No bootstrap_report call needed/);
 		assert.match(msg, /existing report preserved, but freshness could not be confirmed or it differs from current results\. Call bootstrap_report without results to refresh it\./);
+
+		const msgWithMd = formatAutomaticCleanup(cleanedAuto, { ...baseReport, already_existed: true, existing_report_fresh: staleOrUnknown, existing_report_md: true })!;
+		assert.doesNotMatch(msgWithMd, /No bootstrap_report call needed/);
+		assert.match(msgWithMd, /existing report preserved, but freshness could not be confirmed or it differs from current results\. Call bootstrap_report without results and with write_markdown: true to refresh it\./);
 	}
 });
 

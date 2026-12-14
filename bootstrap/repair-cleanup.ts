@@ -1097,6 +1097,7 @@ export interface AutoReportResult {
 	report_json: string;
 	already_existed: boolean;
 	existing_report_fresh?: boolean;
+	existing_report_md?: boolean;
 	results: ReportEntry[];
 	report_error?: string;
 	node_counts?: NodeAttemptCount[];
@@ -1152,11 +1153,12 @@ export async function autoReport(
 				}
 				const notice = existingNotice ? { node_counts_error: existingNotice } : nodeCounts.error ? { node_counts_error: nodeCounts.error } : {};
 				let existingReportFresh = false;
+				const existingReportMd = pathEntryExists(mdPath);
 				try {
 					const expectedCollected = assembleReportEntries(status, undefined);
 					const expected = nodeCounts.error ? { results: expectedCollected, node_counts_error: nodeCounts.error } : expectedCollected;
-					// Only claim freshness when report.json exactly matches the current assembled report and no unverified report.md exists.
-					existingReportFresh = canonicalJson(raw) === canonicalJson(JSON.parse(JSON.stringify(expected))) && !pathEntryExists(mdPath);
+					// Only claim freshness when report.json exactly matches the current assembled report.
+					existingReportFresh = canonicalJson(raw) === canonicalJson(JSON.parse(JSON.stringify(expected)));
 				} catch {
 					existingReportFresh = false;
 				}
@@ -1164,6 +1166,7 @@ export async function autoReport(
 					report_json: jsonPath,
 					already_existed: true,
 					existing_report_fresh: existingReportFresh,
+					...(existingReportMd ? { existing_report_md: true } : {}),
 					results: existingResults,
 					...(nodeCounts.counts ? { node_counts: nodeCounts.counts } : {}),
 					...notice,

@@ -1649,7 +1649,7 @@ export default function (pi: ExtensionAPI) {
 			: autoReport ? `${status.cleanup_wait_reason ? `${status.cleanup_wait_reason} ` : ""}${autoReport.already_existed
 				? (autoReport.existing_report_fresh === true
 					? "All agents finished; existing report preserved. No bootstrap_report call needed."
-					: "All agents finished; existing report preserved, but freshness could not be confirmed or it differs from current results. Call bootstrap_report without results to refresh it.")
+					: `All agents finished; existing report preserved, but freshness could not be confirmed or it differs from current results. ${autoReport.existing_report_md === true ? "Call bootstrap_report without results and with write_markdown: true to refresh it." : "Call bootstrap_report without results to refresh it."}`)
 				: "All agents finished; report saved automatically. No bootstrap_report call needed."}`
 			: `${status.cleanup_wait_reason ? `${status.cleanup_wait_reason} ` : ""}All agents finished (every node reached a final state): call bootstrap_report without results.`);
 		// Read-only: the binding view never resumes management, repairs evidence or substitutes the current version for the bound one.
