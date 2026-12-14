@@ -2231,3 +2231,124 @@ test("context_with_system leaves pre-admission and deferred loop handoffs intact
 	const afterReload = await reloaded.hooks.get("context_with_system")!({ messages: [claimedWake, emptyAborted] });
 	assert.deepEqual(afterReload?.messages, [], "claimed envelope must stay filtered after reload");
 });
+
+test("reloaded parked loop member rehydrates attempt-1 claims before attempt-2 admission", async t => {
+	const root = mkdtempSync(join(tmpdir(), "bootstrap-worker-parked-rehydrate-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const taskId = "parked-rehydrate-task";
+	const roster = [
+		{ instance_id: "a1-pred", node_id: "pred", persona_name: "scout", sub_task: "pred" },
+		{ instance_id: "a2-next", node_id: "next", persona_name: "builder", sub_task: "next" },
+	];
+	const predCfg: WorkerConfig = {
+		version: 5, task_id: taskId, token: "token", session_dir: root, project_cwd: root,
+		coms_dir: join(root, "coms"), coms_project: `boot-${taskId}`,
+		instance_id: "a1-pred", node_id: "pred", persona_name: "scout", attempt_id: "a1-pred.1",
+		persona: "PRED", tools: ["read"], sub_task: "pred", topology: "chain",
+		outbound_edges: ["a2-next"], handoff_protocol: 1, roster,
+		review_plan: {
+			max_total_attempts: 6, max_total_attempts_source: "built-in" as const, node_count: 2,
+			loops: [{ reviewer: "a2-next", target: "a1-pred", members: ["a1-pred", "a2-next"], field: "verdict", approve: "approve", reject: "revise", max_revisions: 2, on_exhausted: "needs_attention" as const }],
+		},
+		startup_message: "bootstrap-start:token:a1-pred", ready_timeout_ms: 1000,
+	};
+	const nextCfg: WorkerConfig = {
+		...predCfg,
+		instance_id: "a2-next", node_id: "next", persona_name: "builder", attempt_id: "a2-next.1",
+		persona: "NEXT", sub_task: "next", predecessor: "a1-pred", predecessor_attempt: 1,
+		topology: "chain", outbound_edges: ["a1-pred"],
+		output_contract: { required_fields: ["verdict"], properties: { verdict: { type: "string", enum: ["approve", "revise"] } } },
+		dependency_policy: "require_success", collaboration_mode: "independent",
+		startup_message: "bootstrap-start:token:a2-next",
+	};
+	const nextCfgPath = join(root, "next-config.json");
+	atomicJson(nextCfgPath, nextCfg);
+	const registryDir = join(nextCfg.coms_dir, "projects", nextCfg.coms_project, "agents");
+	mkdirSync(registryDir, { recursive: true });
+	atomicJson(join(registryDir, "a2-next.json"), { pid: process.pid, name: "a2-next", session_id: "next-session", endpoint: "/fake/next", model: "model" });
+	atomicJson(readyPath(root, "a1-pred"), { version: 1, task_id: taskId, token: "token", instance_id: "a1-pred", pid: process.pid, name: "a1-pred", session_id: "pred-session", endpoint: "/fake/pred", model: "(none)" });
+	atomicJson(taskInputPath(root, "a1-pred.1"), buildTaskInputRecord({
+		identity: { run_id: taskId, node_id: "pred", persona_name: "scout", attempt_id: "a1-pred.1", instance_id: "a1-pred" },
+		brief: { task: "Parked rehydrate" }, assignment: { sub_task: "pred" }, roster,
+	}));
+	atomicJson(taskInputPath(root, "a2-next.1"), buildTaskInputRecord({
+		identity: { run_id: taskId, node_id: "next", persona_name: "builder", attempt_id: "a2-next.1", instance_id: "a2-next" },
+		brief: { task: "Parked rehydrate" }, assignment: { sub_task: "next" }, roster,
+	}));
+	atomicJson(join(root, "release.json"), { task_id: taskId, token: "token" });
+
+	const predComp1 = completionRecord({ ...predCfg, attempt_id: "a1-pred.1" }, { status: "success", summary: "P1 ok", detail: "P1" }, "sent", new Date().toISOString());
+	atomicJson(resultPath(root, "a1-pred.1"), predComp1);
+	const offer1 = offerHandoff({ ...predCfg, attempt_id: "a1-pred.1" }, predComp1, resultPath(root, "a1-pred.1"), undefined, undefined, "a2-next", "a1-pred");
+
+	let active = ["read", "coms_send", "bootstrap_generate"];
+	const ctx = {
+		model: { provider: "provider", id: "model" },
+		ui: { notify: () => {} },
+		shutdown: () => {},
+		abort: () => {},
+		executeTool: async () => ({ content: [], details: { msg_id: "m" } }),
+	};
+	const boot = async () => {
+		const hooks = new Map<string, Function>();
+		const tools = new Map<string, any>();
+		registerWorker({
+			registerFlag: () => {},
+			getFlag: (name: string) => name === "bootstrap-worker-config" ? nextCfgPath : undefined,
+			registerCommand: () => {},
+			on: (name: string, fn: Function) => hooks.set(name, (ev: unknown, c = ctx) => fn(ev, c)),
+			registerTool: (tool: any) => tools.set(tool.name, tool),
+			sendMessage: () => {},
+			getActiveTools: () => active,
+			getAllTools: () => ["read", "coms_send", "bootstrap_generate", "bootstrap_complete", "bootstrap_read_input", "bootstrap_verify"].map(name => ({ name })),
+			setActiveTools: (names: string[]) => { active = names; },
+		} as any);
+		t.after(async () => { await hooks.get("session_shutdown")?.({ reason: "reload" }, ctx); });
+		await hooks.get("session_start")!({}, ctx);
+		return { hooks, tools };
+	};
+	const { hooks, tools } = await boot();
+
+	const wake1 = {
+		role: "custom",
+		customType: "coms-inbound",
+		content: `bootstrap-handoff:token:a1-pred\nhandoff-id: ${offer1.handoff_id}\ninput-digest: ${offer1.input_digest}\nRun: ${taskId}.`,
+		details: { msg_id: "msg-pred-1", sender_session: "pred-session" },
+	};
+	const started1 = await hooks.get("before_agent_start")!({
+		systemPrompt: "BASE",
+		messageType: "custom",
+		message: wake1,
+	});
+	assert.ok(started1?.systemPrompt, "attempt 1 should be admitted");
+
+	// Complete attempt 1 so delivery succeeds and the loop member parks.
+	const done = await tools.get("bootstrap_complete").execute("call-1", { status: "success", summary: "Needs fix", outputs: { verdict: "revise" } }, undefined, undefined, ctx);
+	assert.equal(done?.isError, undefined, "revise handoff back to a1-pred should deliver and park");
+	await hooks.get("session_shutdown")!({ reason: "reload" }, ctx);
+
+	// Reload while parked (delivered === true), then offer and admit attempt 2.
+	const reloaded = await boot();
+	const predComp2 = completionRecord({ ...predCfg, attempt_id: "a1-pred.2" }, { status: "success", summary: "P2 ok", detail: "P2" }, "sent", new Date().toISOString());
+	atomicJson(resultPath(root, "a1-pred.2"), predComp2);
+	atomicJson(taskInputPath(root, "a2-next.2"), buildTaskInputRecord({
+		identity: { run_id: taskId, node_id: "next", persona_name: "builder", attempt_id: "a2-next.2", instance_id: "a2-next" },
+		brief: { task: "Parked rehydrate" }, assignment: { sub_task: "next" }, roster,
+	}));
+	const offer2 = offerHandoff({ ...predCfg, attempt_id: "a1-pred.2" }, predComp2, resultPath(root, "a1-pred.2"), undefined, undefined, "a2-next", "a1-pred", 2);
+	const wake2 = {
+		role: "custom",
+		customType: "coms-inbound",
+		content: `bootstrap-handoff:token:a1-pred\nhandoff-id: ${offer2.handoff_id}\ninput-digest: ${offer2.input_digest}\nRun: ${taskId}.`,
+		details: { msg_id: "msg-pred-2", sender_session: "pred-session" },
+	};
+	const started2 = await reloaded.hooks.get("before_agent_start")!({
+		systemPrompt: "BASE",
+		messageType: "custom",
+		message: wake2,
+	});
+	assert.ok(started2?.systemPrompt, "attempt 2 should be admitted after reload while parked");
+
+	const ctx2 = await reloaded.hooks.get("context_with_system")!({ messages: [wake1, wake2] });
+	assert.deepEqual(ctx2?.messages, [], "attempt-1 and attempt-2 claimed envelopes must both be filtered after reload while parked");
+});

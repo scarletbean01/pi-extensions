@@ -389,6 +389,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 	});
 	// Filter in context_with_system rather than context so Pi 1.10+ does not collapse
 	// mid-conversation system/tool messages into index 0 via restoreSystemMessages().
+	// On Pi older than 1.10 this event is never emitted, so filtering is safely skipped.
 	pi.on("context_with_system" as any, async (event: { messages?: unknown[] }) => {
 		if (!config || !released || !admitted || detached || !Array.isArray(event?.messages)) return;
 		const filtered = event.messages.filter(msg => !isClaimedHandoffEnvelope(msg, config!) && !isEmptyAbortedAssistant(msg));
@@ -1414,6 +1415,8 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 				predecessor: latest.source, predecessor_attempt: latest.sourceAttempt,
 			});
 		}
+		// Rehydrate durable claim ids before branching so parked loop members keep prior envelopes filtered on later revisions.
+		rehydrateClaims(config);
 		const priorPath = resultPath(config.session_dir, activeKey(config));
 		if (existsSync(priorPath)) {
 			const prior = parseCompletion(readJson<unknown>(priorPath), ownExpectation(config));
@@ -1424,7 +1427,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 					tryAdmitOwnership(false);
 				}
 				if (delivered) park();
-				else { admitted = true; rehydrateClaims(config); }
+				else admitted = true;
 			}
 		} else if (existsSync(dispositionPath(config.session_dir, activeKey(config))) || (config.review_plan && existsSync(errorFile()))) {
 			settleReviewDisposition(config, dispositionPath(config.session_dir, activeKey(config)));
