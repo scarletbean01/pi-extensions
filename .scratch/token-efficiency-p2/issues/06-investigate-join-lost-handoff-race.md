@@ -6,9 +6,26 @@ Spec: `../spec.md` (User Story 21; Testing Decisions: Seam 4).
 
 **Blocked by:** none
 
-**Status:** unconfirmed (open follow-up — not reproduced)
+**Status:** fixed on `ticket/p2-06-join-handoff-race` (reproduced deterministically; root cause confirmed).
 
-**Origin / attribution:** **Unconfirmed.** `HEAD` failed 1/4 (`after/reads-plus-join/trial-2`, plus supplementary `trial-4` succeeded); `BEFORE` failed 0/4. While `coms.ts` is unchanged between `d1c82db` and `fff60de`, `bootstrap/worker.ts` changed in the join path (including `rememberClaim`, `rehydrateClaims`, and `context_with_system` filtering), so a regression introduced by `HEAD` is **not** ruled out until reproduced on `BEFORE` or isolated in a targeted test.
+**Origin / attribution:** **Pre-existing; not introduced by `HEAD`.** The handoff is lost between Pi 1.10's agent session and `coms.ts`. `coms.ts` is byte-identical at `d1c82db`, `fff60de` and the fix base `ec8de0c`. The regression test reproduces the loss with no Bootstrap worker loaded: a minimal extension that aborts the first handoff's turn in `before_agent_start` is enough. All 3 `BEFORE` join transcripts show the same `inbound_prompt` → `aborted` → `outbound_response` sequence, with the window open for 26, 28 and 28 ms. `BEFORE`'s second handoff simply arrived after the window closed (37 ms to 1,036 ms later).
+
+## Root cause
+
+1. The join worker aborts the first handoff's turn (`ctx.abort()` in `before_agent_start`) while it waits for its other predecessor. Pi records this as `_agentRunAbortRequested` and an aborted assistant message.
+2. Coms' `agent_end` handler sends the aborted turn's response and awaits the sender's acknowledgement. Pi awaits extension `agent_end` handlers inside the run, so the session still reports `isStreaming`.
+3. If the second handoff arrives inside that await, `handlePrompt` calls `pi.sendMessage(..., { deliverAs: "followUp", triggerTurn: true })`. Because the session is streaming, Pi puts the message on the agent's follow-up queue (`agent.followUp`) and starts no turn.
+4. After `agent_end`, Pi's `_startRun` loop (`while (!this._agentRunAbortRequested)`) and `_handlePostAgentRun` skip draining follow-ups when the run was aborted. The run settles with the message still queued, so `custom_message:coms-inbound` is never written. The Coms acknowledgement was already sent, and the join idles until its timeout.
+
+This matches trial-2: `inbound_prompt` for `bs-81dc10dc` is logged before `outbound_response` for `bs-360f32e7` (both at `.567Z`), and no `coms-inbound` message follows.
+
+## Fix
+
+`coms.ts` `handlePrompt` holds an inbound prompt instead of queueing it when the current run's abort signal is set (`ctx.signal.aborted`). An `agent_settled` handler then delivers held prompts with `triggerTurn`. Pi defers that until the session is idle and then starts a fresh run.
+
+Regression test: `bootstrap/runtime-coms-reliability.test.ts`, "a second Coms handoff arriving while an aborted turn's reply is still being sent starts its own turn". It runs a real Pi RPC process. The first raw sender withholds its acknowledgement until the second handoff has been accepted, which forces the race deterministically.
+
+Remaining known gap: a handoff that arrives after another extension calls `ctx.abort()` in `before_agent_start` but before Pi's `agent_start` event finds no abort signal yet (no active agent run). It can still be queued and lost. The trial-2 race is in the `agent_end` window, not this one. Closing the gap needs either a Pi signal for "this run will not drain follow-ups" or a way for extensions to remove queued messages.
 
 ## Evidence (existing, read-only)
 
@@ -33,6 +50,6 @@ Spec: `../spec.md` (User Story 21; Testing Decisions: Seam 4).
 
 ## Acceptance criteria
 
-- [ ] Root cause identified with a deterministic reproduction (or explicit evidence proving whether `BEFORE` shares the race).
-- [ ] Fix implemented with a regression test covering concurrent second-handoff arrival during first-handoff `outbound_response`.
-- [ ] Original `after/reads-plus-join/trial-2` evidence remains untouched (do not overwrite historical benchmark artifacts).
+- [x] Root cause identified with a deterministic reproduction (or explicit evidence proving whether `BEFORE` shares the race).
+- [x] Fix implemented with a regression test covering concurrent second-handoff arrival during first-handoff `outbound_response`.
+- [x] Original `after/reads-plus-join/trial-2` evidence remains untouched (do not overwrite historical benchmark artifacts).

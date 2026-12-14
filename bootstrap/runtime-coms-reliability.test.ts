@@ -82,11 +82,12 @@ async function startComsAgent(
 	ackTimeoutMs: number,
 	t: test.TestContext,
 	name = "sender",
+	extraExtensions: string[] = [],
 ): Promise<{ group: SpawnedGroup; stdout: () => string; stderr: () => string; prompt: (id: string, message?: string) => Promise<void>; endpoint: string }> {
 	iso.env.PI_COMS_ACK_TIMEOUT_MS = String(ackTimeoutMs);
 	const providerPath = join(iso.root, "fake-provider.ts");
 	writeFileSync(providerPath, fakeProviderExtensionSource(providerUrl));
-	const group = spawnGroup("pi", [...isolated, "-e", providerPath, "--model", "bootstrap-fake/model", "-e", coms, "--cname", name, "--project", project], { cwd: iso.root, env: iso.env });
+	const group = spawnGroup("pi", [...isolated, "-e", providerPath, "--model", "bootstrap-fake/model", ...extraExtensions.flatMap(path => ["-e", path]), "-e", coms, "--cname", name, "--project", project], { cwd: iso.root, env: iso.env });
 	let stdout = "";
 	let stderr = "";
 	group.child.stdout.on("data", data => { stdout += data.toString(); });
@@ -471,6 +472,72 @@ function listenAckPeer(
 		}));
 	});
 }
+
+test("a second Coms handoff arriving while an aborted turn's reply is still being sent starts its own turn", { timeout: 25_000 }, async t => {
+	// Mirrors after/reads-plus-join/trial-2: a join worker aborts the first handoff's turn while it waits for its
+	// other predecessor, and the second handoff lands while Coms is still sending the aborted turn's response.
+	const iso = isolatedPiEnvironment();
+	mkdirSync(join(iso.comsDir, "sockets"), { recursive: true });
+	const firstSenderEndpoint = join(iso.comsDir, "sockets", "first-sender.sock");
+	const secondSenderEndpoint = join(iso.comsDir, "sockets", "second-sender.sock");
+	const secondReplies: any[] = [];
+	const secondPeer = await listenAckPeer(secondSenderEndpoint, env => secondReplies.push(env));
+	const provider = await startScriptedProvider(() => ({ text: "Second handoff handled." }));
+	const gatePath = join(iso.root, "abort-first-handoff.ts");
+	writeFileSync(gatePath, `export default function (pi) {
+	pi.on("before_agent_start", async (event, ctx) => {
+		if (event.messageType === "custom" && event.message?.details?.msg_id === "first-handoff") ctx.abort();
+	});
+}
+`);
+	const receiver = await startComsAgent(iso, provider.url, 2_000, t, "join", [gatePath]);
+	const handoff = (msgId: string, senderEndpoint: string) => JSON.stringify({
+		type: "prompt", msg_id: msgId, sender_session: `${msgId}-session`, sender_endpoint: senderEndpoint,
+		sender_name: msgId, sender_cwd: iso.root, hops: 0, timestamp: new Date().toISOString(), prompt: `Handoff ${msgId}`,
+	}) + "\n";
+
+	// The first sender holds its acknowledgement until the second handoff has been accepted, so the second
+	// handoff deterministically arrives while the aborted turn's agent_end reply is still in flight.
+	const firstReplies: any[] = [];
+	let secondAck: any;
+	const firstSockets = new Set<import("node:net").Socket>();
+	const firstSender = createNetServer(socket => {
+		firstSockets.add(socket);
+		socket.once("close", () => firstSockets.delete(socket));
+		socket.on("error", () => {});
+		let bytes = Buffer.alloc(0);
+		socket.on("data", async chunk => {
+			bytes = Buffer.concat([bytes, chunk]);
+			const nl = bytes.indexOf(0x0a);
+			if (nl < 0) return;
+			const env = JSON.parse(bytes.subarray(0, nl).toString("utf8"));
+			if (env.type === "ping") { socket.end(JSON.stringify({ type: "pong", msg_id: env.msg_id, agent_card: {} }) + "\n"); return; }
+			firstReplies.push(env);
+			secondAck = JSON.parse(await rawExchange(receiver.endpoint, handoff("second-handoff", secondSenderEndpoint)));
+			socket.end(JSON.stringify({ type: "ack", msg_id: env.msg_id }) + "\n");
+		});
+	});
+	await new Promise<void>((resolve, reject) => { firstSender.once("error", reject); firstSender.listen(firstSenderEndpoint, resolve); });
+	t.after(async () => {
+		for (const socket of firstSockets) socket.destroy();
+		await new Promise<void>(done => firstSender.close(() => done()));
+		await secondPeer.close();
+		await provider.close();
+		iso.cleanup();
+	});
+
+	assert.equal(JSON.parse(await rawExchange(receiver.endpoint, handoff("first-handoff", firstSenderEndpoint))).type, "ack");
+	await waitFor(() => firstReplies.length === 1 && secondAck !== undefined, "first handoff's aborted turn did not reply");
+	assert.equal(firstReplies[0].msg_id, "first-handoff");
+	assert.equal(secondAck.type, "ack");
+	await waitFor(() => secondReplies.length >= 1, `second handoff was acknowledged but never started a turn (provider requests: ${provider.bodies().length})`);
+	assert.equal(secondReplies[0].type, "response");
+	assert.equal(secondReplies[0].msg_id, "second-handoff");
+	assert.equal(secondReplies[0].response, "Second handoff handled.");
+	assert.equal(provider.bodies().length, 1);
+	assert.match(provider.bodies()[0], /Handoff second-handoff/);
+	assert.equal(receiver.stderr(), "");
+});
 
 test("two real Coms agents pass more than five hops with a larger bound and stop at that bound", { timeout: 30_000 }, async t => {
 	const iso = isolatedPiEnvironment();

@@ -708,6 +708,17 @@ export default function (pi: ExtensionAPI) {
 	let displayProject: string | null = null;
 	let currentCtx: ExtensionContext | null = null;
 	let currentInbound: InboundContext | null = null;
+	type InboundMessage = { customType: "coms-inbound"; content: string; display: true; details: Record<string, unknown> };
+	/** Inbound prompts that arrived while an aborted run was finishing; delivered on agent_settled. */
+	const heldInbound: InboundMessage[] = [];
+
+	function currentRunAborted(): boolean {
+		try {
+			return currentCtx?.signal?.aborted === true;
+		} catch {
+			return false; // stale context after a session replacement: no run of ours is active
+		}
+	}
 
 	// Phase A stub handlers — each just acks valid envelopes. Phase B replaces these.
 	function ackOk(socket: net.Socket, msg_id: string): void {
@@ -748,20 +759,22 @@ export default function (pi: ExtensionAPI) {
 		inboundQueue.set(env.msg_id, inbound);
 
 		// 3. Inject as a follow-up message into the receiver's next turn.
+		const message: InboundMessage = {
+			customType: "coms-inbound",
+			content: `[from ${env.sender_name} @ ${env.sender_cwd}]\n\n${env.prompt}`,
+			display: true,
+			details: {
+				msg_id: env.msg_id,
+				sender_session: env.sender_session,
+				response_schema: env.response_schema ?? null,
+			},
+		};
 		try {
-			pi.sendMessage(
-				{
-					customType: "coms-inbound",
-					content: `[from ${env.sender_name} @ ${env.sender_cwd}]\n\n${env.prompt}`,
-					display: true,
-					details: {
-						msg_id: env.msg_id,
-						sender_session: env.sender_session,
-						response_schema: env.response_schema ?? null,
-					},
-				},
-				{ deliverAs: "followUp", triggerTurn: true },
-			);
+			// Pi queues a busy follow-up on the running agent, but an aborted run never drains that
+			// queue, even when the follow-up arrives during agent_end (for example while this extension
+			// is still sending the aborted turn's reply). Hold it and deliver it once the run settles.
+			if (currentRunAborted()) heldInbound.push(message);
+			else pi.sendMessage(message, { deliverAs: "followUp", triggerTurn: true });
 		} catch (err) {
 			// If sendMessage fails, drop the inbound and nack.
 			inboundQueue.delete(env.msg_id);
@@ -1730,6 +1743,23 @@ export default function (pi: ExtensionAPI) {
 			const inbound = inboundQueue.get(msgId);
 			if (!inbound || inbound.fulfilled) continue;
 			await dispatchInboundResponse(inbound, assistantText);
+		}
+	});
+
+	pi.on("agent_settled", async () => {
+		// Pi defers a triggerTurn message sent during agent_settled until the session is idle, then starts a run.
+		for (const message of heldInbound.splice(0)) {
+			const msgId = message.details.msg_id as string;
+			try {
+				pi.sendMessage(message, { deliverAs: "followUp", triggerTurn: true });
+			} catch (e: any) {
+				inboundQueue.delete(msgId);
+				try {
+					pi.appendEntry("coms-log", { event: "inbound_delivery_failed", msg_id: msgId, reason: e?.message ?? String(e) });
+				} catch {
+					// best-effort
+				}
+			}
 		}
 	});
 
