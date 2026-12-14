@@ -2958,7 +2958,11 @@ function hasTerminalOutcomeForKey(manifest: BootstrapManifest, entry: AgentLaunc
 	return false;
 }
 
-function observeLocalExecution(manifest: BootstrapManifest, status?: RunStatus): LocalExecutionObservation[] {
+export function observeLocalExecution(
+	manifest: BootstrapManifest,
+	status?: RunStatus,
+	hooks?: { onBeforeEmptyRecheck?: (handlePath: string) => void },
+): LocalExecutionObservation[] {
 	const entries = manifest.pane_manifest.filter(entry => entry.kind === "delegate" || entry.kind === "command");
 	if (!entries.length) return [];
 	let files: string[];
@@ -3000,7 +3004,18 @@ function observeLocalExecution(manifest: BootstrapManifest, status?: RunStatus):
 			if (!current || !keys.includes(current)) {
 				const runnerState = agent?.process_state ?? processStateOfEntry(manifest, entry);
 				const terminalRecorded = Boolean(agent?.result_status) || Boolean(current && hasTerminalOutcomeForKey(manifest, entry, current));
-				const safeEmpty = Boolean(current) && (runnerState === "exited" || terminalRecorded);
+				let safeEmpty = Boolean(current) && (runnerState === "exited" || terminalRecorded);
+				if (safeEmpty && current) {
+					// Re-check handle absence after reading outcome/liveness to close the listing-to-outcome TOCTOU window (N1).
+					const handlePath = commandProcessGroupPath(manifest.session_dir, current);
+					hooks?.onBeforeEmptyRecheck?.(handlePath);
+					try {
+						assertNoSymlinkPath(handlePath);
+						safeEmpty = !pathEntryExists(handlePath);
+					} catch {
+						safeEmpty = false;
+					}
+				}
 				observations.push({ label: current ?? entry.node_id, state: safeEmpty ? "empty" : "unknown" });
 			}
 		} else if (!agent && (!current || !keys.includes(current))) {

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -10,8 +10,9 @@ import { supportsDelegateTranscripts } from "./delegate-transcript.ts";
 import { buildInputRow } from "./factory-records.ts";
 import { BootstrapService, type ExecResult, type GenerateRequest } from "./lifecycle.ts";
 import { executionState, stopExecution } from "./node-runner-scope.ts";
+import { observeLocalExecution } from "./observation.ts";
 import { prepareDirectLaunch } from "./planning.ts";
-import { atomicJson, commandProcessGroupPath, delay, dispositionPath, expectationFor, parseCommandProcessGroupRecord, parseDisposition, parseWorkerReady, processAlive, readJson, readyPath, resultPath } from "./session-store.ts";
+import { atomicJson, commandProcessGroupPath, delay, dispositionPath, dispositionRecord, expectationFor, parseCommandProcessGroupRecord, parseDisposition, parseWorkerReady, processAlive, readJson, readyPath, resultPath, type BootstrapManifest } from "./session-store.ts";
 import { commandFromConfig, serviceFixture, workerFromConfig } from "./test-support/chain-fixture.ts";
 import { installFakeDelegateHarness } from "./test-support/delegate-adapter.ts";
 import { previousCommandExecutionHandle } from "./test-support/previous-command-execution-handle.ts";
@@ -867,4 +868,67 @@ delegateTest("unreadable status allows delegate clearance when handles are verif
 	} finally {
 		if (existsSync(policy)) rmSync(policy);
 	}
+});
+
+test("observeLocalExecution re-checks delegate handle absence before returning empty (N1)", t => {
+	const root = mkdtempSync(join(tmpdir(), "dw10-n1-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const sessionDir = join(root, "session");
+	mkdirSync(sessionDir, { recursive: true });
+	const entry = {
+		kind: "delegate" as const,
+		node_id: "external",
+		persona_name: "delegate",
+		instance_id: "external-1",
+		attempt_id: "external-1",
+		status: "released" as const,
+		tab_id: "",
+		pane_id: "",
+		sub_task: "run",
+	};
+	const manifest = {
+		task_id: "task-dw10-n1",
+		token: "token-dw10-n1",
+		session_dir: sessionDir,
+		project_cwd: root,
+		status: "applied",
+		phase: "released",
+		pane_manifest: [entry],
+	} as unknown as BootstrapManifest;
+	// Record a valid terminal disposition with no initial .pgid.json handle.
+	atomicJson(
+		dispositionPath(sessionDir, entry.instance_id),
+		dispositionRecord(
+			{ task_id: manifest.task_id, node_id: entry.node_id, persona_name: entry.persona_name, attempt_id: entry.attempt_id, instance_id: entry.instance_id },
+			"cancelled",
+			"cancelled before spawn",
+			[],
+			new Date().toISOString(),
+		),
+	);
+
+	// Baseline: no handle exists before or after outcome read.
+	assert.deepEqual(observeLocalExecution(manifest), [{ label: entry.instance_id, state: "empty" }]);
+
+	// Simulated race: a handle file appears between the initial directory listing and the re-check.
+	let createdHandle = "";
+	const afterFileRace = observeLocalExecution(manifest, undefined, {
+		onBeforeEmptyRecheck: handlePath => {
+			createdHandle = handlePath;
+			writeFileSync(handlePath, "{}");
+		},
+	});
+	assert.equal(createdHandle, commandProcessGroupPath(sessionDir, entry.instance_id));
+	assert.deepEqual(afterFileRace, [{ label: entry.instance_id, state: "unknown" }]);
+	rmSync(createdHandle);
+
+	// Simulated symlink race: a symlink appears at the handle path before the re-check.
+	const target = join(root, "target.json");
+	writeFileSync(target, "{}");
+	const afterSymlinkRace = observeLocalExecution(manifest, undefined, {
+		onBeforeEmptyRecheck: handlePath => {
+			symlinkSync(target, handlePath);
+		},
+	});
+	assert.deepEqual(afterSymlinkRace, [{ label: entry.instance_id, state: "unknown" }]);
 });
