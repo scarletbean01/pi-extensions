@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -875,6 +875,7 @@ test("main redacts already-copied JSONL from completed trial when a subsequent t
 
 	const scriptPath = fileURLToPath(new URL("./run-p2-benchmark.mjs", import.meta.url));
 	const repoRoot = resolve(dirname(scriptPath), "..", "..", "..");
+	const secretHomePath = join(homedir(), "secret-test-path");
 
 	try {
 		const fakeSha = makeTinyGitRepo(fakeRepo);
@@ -890,7 +891,7 @@ export class BootstrapService {
 		mkdirSync(sessDir, { recursive: true });
 		const lines = [
 			JSON.stringify({ type: "session", id: "s1", timestamp: "2026-12-14T00:00:00.000Z" }),
-			JSON.stringify({ type: "message", message: { role: "system", content: "saw /home/deplague/secret-test-path", sections: { rules: "PRIVATE_BENCH_RULES_SECRET" } } }),
+			JSON.stringify({ type: "message", message: { role: "system", content: ${JSON.stringify(`saw ${secretHomePath}`)}, sections: { rules: "PRIVATE_BENCH_RULES_SECRET" } } }),
 		];
 		writeFileSync(join(sessDir, "completed.jsonl"), lines.join("\\n") + "\\n");
 		return { status: "ok", task_id: "t-done" };
@@ -933,7 +934,8 @@ export class BootstrapService {
 		assert.equal(meta.runs.length, 1);
 
 		const copied = readFileSync(join(outDir, "before", "noop", "trial-1", "completed.jsonl"), "utf8");
-		assert.equal(copied.includes("/home/deplague/secret-test-path"), false, "expected home path in copied JSONL to be redacted");
+		assert.equal(copied.includes(secretHomePath), false, "expected home path in copied JSONL to be redacted");
+		assert.equal(copied.includes("saw ~/secret-test-path"), true, "expected home path to be replaced with ~/...");
 		assert.equal(copied.includes("PRIVATE_BENCH_RULES_SECRET"), false, "expected rules section in copied JSONL to be redacted");
 		assert.match(copied, /\[REDACTED global rules:/);
 		assert.equal(readdirSync(isolatedTmp).filter((name) => name.startsWith("p2b-")).length, 0);
