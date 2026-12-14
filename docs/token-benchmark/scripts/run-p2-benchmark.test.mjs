@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -8,12 +8,16 @@ import {
 	DEFAULT_SUB_REPO_SHA,
 	VALID_WORKLOADS,
 	assertSafeOutputDir,
+	canonicalizePath,
 	clonePinnedSubRepo,
+	detectGitDirty,
+	finalizeBenchmarkOutput,
 	isInsidePath,
 	resolveBeforeDir,
 	resolveOutputDir,
 	resolveSchedule,
 	runRedaction,
+	runWithPrivateHc,
 } from "./run-p2-benchmark.mjs";
 
 test("isInsidePath detects equal, child, and sibling paths", () => {
@@ -178,4 +182,194 @@ test("resolveSchedule rejects invalid workloads, trial numbers, and variant over
 	assert.throws(() => resolveSchedule({ P2_TRIAL_START: "0" }), /Invalid P2_TRIAL_START/i);
 	assert.throws(() => resolveSchedule({ P2_TRIAL_COUNT: "-1" }), /Invalid P2_TRIAL_COUNT/i);
 	assert.throws(() => resolveSchedule({ P2_FIRST_VARIANT: "sideways" }), /Invalid P2_FIRST_VARIANT/i);
+});
+
+test("assertSafeOutputDir refuses any path inside repoRoot and symlinks into protected roots", () => {
+	const sandbox = mkdtempSync(join(tmpdir(), "p2-safety-sym-"));
+	try {
+		const repoRoot = join(sandbox, "repo");
+		const committed = join(repoRoot, "docs", "token-benchmark", "evidence", "token-efficiency-p2");
+		const otherEvidence = join(repoRoot, "docs", "token-benchmark", "evidence", "rerun");
+		mkdirSync(committed, { recursive: true });
+		mkdirSync(otherEvidence, { recursive: true });
+
+		// Directly inside repoRoot (outside token-efficiency-p2)
+		assert.throws(
+			() => assertSafeOutputDir(join(otherEvidence, "new-run"), committed, repoRoot),
+			/inside repository/i,
+		);
+
+		// Symlink pointing to committed evidence dir (and non-existent descendant under it)
+		const linkToCommitted = join(sandbox, "link-committed");
+		symlinkSync(committed, linkToCommitted);
+		assert.throws(
+			() => assertSafeOutputDir(linkToCommitted, committed, repoRoot),
+			/committed evidence directory/i,
+		);
+		assert.throws(
+			() => assertSafeOutputDir(join(linkToCommitted, "fresh", "sub"), committed, repoRoot),
+			/committed evidence directory/i,
+		);
+
+		// Dangling symlink pointing to a non-existent dir inside repoRoot
+		const danglingToRepo = join(sandbox, "dangling-repo");
+		symlinkSync(join(repoRoot, "does-not-exist-yet"), danglingToRepo);
+		assert.throws(
+			() => assertSafeOutputDir(danglingToRepo, committed, repoRoot),
+			/inside repository/i,
+		);
+
+		// Symlink loop
+		const loopA = join(sandbox, "loop-a");
+		const loopB = join(sandbox, "loop-b");
+		symlinkSync(loopB, loopA);
+		symlinkSync(loopA, loopB);
+		assert.throws(() => canonicalizePath(loopA), /symlink loop/i);
+
+		// Safe empty directory outside repoRoot succeeds
+		const safeOut = join(sandbox, "safe-out");
+		mkdirSync(safeOut);
+		assert.equal(assertSafeOutputDir(safeOut, committed, repoRoot), safeOut);
+	} finally {
+		rmSync(sandbox, { recursive: true, force: true });
+	}
+});
+
+test("finalizeBenchmarkOutput runs redaction before writing metadata, keeps outputDir, and records truthful redacted status", () => {
+	const sandbox = mkdtempSync(join(tmpdir(), "p2-finalize-"));
+	try {
+		// Case 1: redaction succeeds
+		const outOk = join(sandbox, "out-ok");
+		const scratchOk = join(sandbox, "scratch-ok");
+		mkdirSync(outOk, { recursive: true });
+		mkdirSync(scratchOk, { recursive: true });
+		const transcriptOk = join(outOk, "trial.jsonl");
+		writeFileSync(transcriptOk, '{"ok":true}\n');
+		const events = [];
+		const okRes = finalizeBenchmarkOutput({
+			outputDir: outOk,
+			metadata: { after_sha: "abc", after_dirty: false, runs: [] },
+			redactScriptPath: "/redact.py",
+			skipRedact: false,
+			scratchRoot: scratchOk,
+			runRedact: () => {
+				events.push("redact");
+				return { ran: true, skipped: false };
+			},
+			writeFile: (path, data) => {
+				events.push("write-metadata");
+				writeFileSync(path, data);
+			},
+		});
+		assert.deepEqual(events, ["redact", "write-metadata"]);
+		assert.equal(okRes.redactionError, null);
+		assert.equal(okRes.finalMetadata.redacted, true);
+		assert.equal(existsSync(scratchOk), false);
+		assert.equal(existsSync(transcriptOk), true);
+		assert.equal(JSON.parse(readFileSync(join(outOk, "metadata.json"), "utf8")).redacted, true);
+
+		// Case 2: redaction throws -> metadata records redacted: false and redaction_error, scratch cleaned, outputDir preserved
+		const outFail = join(sandbox, "out-fail");
+		const scratchFail = join(sandbox, "scratch-fail");
+		mkdirSync(outFail, { recursive: true });
+		mkdirSync(scratchFail, { recursive: true });
+		const transcriptFail = join(outFail, "trial.jsonl");
+		writeFileSync(transcriptFail, '{"raw":true}\n');
+		const failRes = finalizeBenchmarkOutput({
+			outputDir: outFail,
+			metadata: { after_sha: "abc", after_dirty: true, runs: [] },
+			redactScriptPath: "/redact.py",
+			skipRedact: false,
+			scratchRoot: scratchFail,
+			runRedact: () => {
+				throw new Error("python3 exit 1");
+			},
+		});
+		assert.equal(failRes.redactionError, "python3 exit 1");
+		const metaFail = JSON.parse(readFileSync(join(outFail, "metadata.json"), "utf8"));
+		assert.equal(metaFail.redacted, false);
+		assert.equal(metaFail.redaction_error, "python3 exit 1");
+		assert.equal(metaFail.after_dirty, true);
+		assert.equal(existsSync(scratchFail), false);
+		assert.equal(existsSync(transcriptFail), true);
+
+		// Case 3: explicit skip -> runRedact never called, metadata records redacted: false
+		const outSkip = join(sandbox, "out-skip");
+		mkdirSync(outSkip, { recursive: true });
+		let called = false;
+		const skipRes = finalizeBenchmarkOutput({
+			outputDir: outSkip,
+			metadata: { runs: [] },
+			redactScriptPath: "/redact.py",
+			skipRedact: true,
+			runRedact: () => {
+				called = true;
+				return { ran: true, skipped: false };
+			},
+		});
+		assert.equal(called, false);
+		assert.equal(skipRes.finalMetadata.redacted, false);
+		assert.equal(JSON.parse(readFileSync(join(outSkip, "metadata.json"), "utf8")).redacted, false);
+	} finally {
+		rmSync(sandbox, { recursive: true, force: true });
+	}
+});
+
+test("runWithPrivateHc stops private hc on both success and failure, but not if start fails", async () => {
+	const events = [];
+	const ok = await runWithPrivateHc(
+		{
+			env: { HC_SESSION: "s1" },
+			startHc: (e) => events.push(`start:${e.HC_SESSION}`),
+			stopHc: (e) => events.push(`stop:${e.HC_SESSION}`),
+		},
+		async () => {
+			events.push("run");
+			return 42;
+		},
+	);
+	assert.equal(ok, 42);
+	assert.deepEqual(events, ["start:s1", "run", "stop:s1"]);
+
+	events.length = 0;
+	await assert.rejects(
+		() => runWithPrivateHc(
+			{
+				env: { HC_SESSION: "s2" },
+				startHc: (e) => events.push(`start:${e.HC_SESSION}`),
+				stopHc: (e) => events.push(`stop:${e.HC_SESSION}`),
+			},
+			async () => {
+				events.push("boom");
+				throw new Error("parent timeout");
+			},
+		),
+		/parent timeout/,
+	);
+	assert.deepEqual(events, ["start:s2", "boom", "stop:s2"]);
+
+	events.length = 0;
+	await assert.rejects(
+		() => runWithPrivateHc(
+			{
+				env: { HC_SESSION: "s3" },
+				startHc: () => {
+					events.push("start-fail");
+					throw new Error("hc start failed");
+				},
+				stopHc: () => events.push("should-not-stop"),
+			},
+			async () => {
+				events.push("should-not-run");
+			},
+		),
+		/hc start failed/,
+	);
+	assert.deepEqual(events, ["start-fail"]);
+});
+
+test("detectGitDirty reports clean vs modified git status output", () => {
+	assert.equal(detectGitDirty("/repo", () => ""), false);
+	assert.equal(detectGitDirty("/repo", () => "  \n"), false);
+	assert.equal(detectGitDirty("/repo", () => " M docs/token-benchmark/scripts/run-p2-benchmark.mjs\n"), true);
 });

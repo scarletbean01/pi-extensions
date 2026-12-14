@@ -1,7 +1,7 @@
 import { spawn, execFileSync } from "node:child_process";
-import { cpSync, existsSync, globSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, globSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join, resolve, relative, isAbsolute } from "node:path";
+import { basename, dirname, join, resolve, relative, isAbsolute } from "node:path";
 import { pathToFileURL } from "node:url";
 import readline from "node:readline";
 
@@ -59,13 +59,55 @@ export function isInsidePath(candidate, parent) {
 	return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
 }
 
-export function assertSafeOutputDir(outputDir, committedEvidenceRoot) {
+export function canonicalizePath(targetPath) {
+	let current = resolve(targetPath);
+	const trailing = [];
+	const seenSymlinks = new Set();
+
+	while (true) {
+		try {
+			const stat = lstatSync(current);
+			if (stat.isSymbolicLink()) {
+				if (seenSymlinks.has(current)) {
+					throw new Error(`Symlink loop detected while resolving output directory: ${targetPath}`);
+				}
+				seenSymlinks.add(current);
+				const linkTarget = readlinkSync(current);
+				current = resolve(dirname(current), linkTarget);
+				continue;
+			}
+			const realCurrent = realpathSync(current);
+			return trailing.length > 0 ? resolve(realCurrent, ...trailing) : realCurrent;
+		} catch (err) {
+			if (err && err.code === "ENOENT") {
+				const parent = dirname(current);
+				if (parent === current) {
+					return trailing.length > 0 ? resolve(current, ...trailing) : current;
+				}
+				trailing.unshift(basename(current));
+				current = parent;
+				continue;
+			}
+			throw err;
+		}
+	}
+}
+
+export function assertSafeOutputDir(outputDir, committedEvidenceRoot, repoRoot = null) {
 	const resolvedOut = resolve(outputDir);
-	const resolvedCommitted = resolve(committedEvidenceRoot);
-	if (isInsidePath(resolvedOut, resolvedCommitted)) {
-		throw new Error(
-			`Refusing to write benchmark output inside committed evidence directory: ${resolvedOut} (committed: ${resolvedCommitted}). Set P2_OUTPUT_DIR to a fresh directory outside ${resolvedCommitted}.`,
-		);
+	const canonicalOut = canonicalizePath(resolvedOut);
+	const checks = [{ root: committedEvidenceRoot, label: "committed evidence directory" }];
+	if (repoRoot) {
+		checks.push({ root: repoRoot, label: "repository" });
+	}
+	for (const { root, label } of checks) {
+		if (!root) continue;
+		const canonicalRoot = canonicalizePath(root);
+		if (isInsidePath(canonicalOut, canonicalRoot)) {
+			throw new Error(
+				`Refusing to write benchmark output inside ${label}: ${resolvedOut} (resolved: ${canonicalOut}, protected: ${canonicalRoot}). Set P2_OUTPUT_DIR to a fresh directory outside ${canonicalRoot}.`,
+			);
+		}
 	}
 	if (existsSync(resolvedOut)) {
 		const entries = readdirSync(resolvedOut);
@@ -78,10 +120,61 @@ export function assertSafeOutputDir(outputDir, committedEvidenceRoot) {
 	return resolvedOut;
 }
 
-export function resolveOutputDir({ env = process.env, committedEvidenceRoot, createTempDir = () => mkdtempSync(join(tmpdir(), "p2-bench-out-")) }) {
+export function resolveOutputDir({
+	env = process.env,
+	committedEvidenceRoot,
+	repoRoot = null,
+	createTempDir = () => mkdtempSync(join(tmpdir(), "p2-bench-out-")),
+}) {
 	const configured = env.P2_OUTPUT_DIR?.trim();
 	const outputDir = configured ? resolve(configured) : createTempDir();
-	return assertSafeOutputDir(outputDir, committedEvidenceRoot);
+	return assertSafeOutputDir(outputDir, committedEvidenceRoot, repoRoot);
+}
+
+export function detectGitDirty(repoDir, exec = execFileSync) {
+	return String(exec("git", ["-C", repoDir, "status", "--porcelain"], { encoding: "utf8" })).trim().length > 0;
+}
+
+export async function runWithPrivateHc({ env, startHc = startPrivateHc, stopHc = stopPrivateHc }, fn) {
+	startHc(env);
+	try {
+		return await fn();
+	} finally {
+		stopHc(env);
+	}
+}
+
+export function finalizeBenchmarkOutput({
+	outputDir,
+	metadata,
+	redactScriptPath,
+	skipRedact = false,
+	scratchRoot = null,
+	runRedact = runRedaction,
+	writeFile = writeFileSync,
+	rm = rmSync,
+}) {
+	let redacted = false;
+	let redactionError = null;
+	if (!skipRedact) {
+		try {
+			const res = runRedact({ scriptPath: redactScriptPath, outputDir, skip: false });
+			redacted = Boolean(res?.ran);
+		} catch (err) {
+			redactionError = err instanceof Error ? err.message : String(err);
+			console.error(`Redaction failed for ${outputDir}: ${redactionError}`);
+		}
+	}
+	const finalMetadata = {
+		...metadata,
+		redacted,
+		...(redactionError ? { redaction_error: redactionError } : {}),
+	};
+	writeFile(join(outputDir, "metadata.json"), JSON.stringify(finalMetadata, null, 2));
+	if (scratchRoot) {
+		rm(scratchRoot, { recursive: true, force: true });
+	}
+	return { finalMetadata, redactionError };
 }
 
 export function resolveBeforeDir({ env = process.env, afterDir, scratchRoot, beforeRef = DEFAULT_BEFORE_REF, exec = execFileSync }) {
@@ -321,7 +414,7 @@ async function main() {
 	const REDACT_SCRIPT = join(AFTER_DIR, "docs", "token-benchmark", "redact-evidence.py");
 
 	const { workloads, trials: schedule, label: scheduleLabel } = resolveSchedule(process.env);
-	const outputDir = resolveOutputDir({ env: process.env, committedEvidenceRoot: COMMITTED_EVIDENCE_ROOT });
+	const outputDir = resolveOutputDir({ env: process.env, committedEvidenceRoot: COMMITTED_EVIDENCE_ROOT, repoRoot: AFTER_DIR });
 	mkdirSync(outputDir, { recursive: true });
 
 	const ROOT = mkdtempSync(join(tmpdir(), "p2b-"));
@@ -336,6 +429,7 @@ async function main() {
 	const subRepoSha = clonePinnedSubRepo({ srcRepo: SUB_REPO_SRC, destDir: REPO_DIR, expectedSha: SUB_REPO_SHA });
 	const beforeSha = execFileSync("git", ["-C", AFTER_DIR, "rev-parse", BEFORE_REF], { encoding: "utf8" }).trim();
 	const afterSha = execFileSync("git", ["-C", AFTER_DIR, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+	const afterDirty = detectGitDirty(AFTER_DIR);
 	const piVersion = execFileSync("pi", ["--version"], { encoding: "utf8" }).trim();
 	const hcVersion = execFileSync("hc", ["--version"], { encoding: "utf8" }).trim();
 
@@ -367,8 +461,6 @@ async function main() {
 			PI_FACTORY_STATE_DIR: iso.factoryDir,
 			P2_CAPTURE_DIR: iso.captureDir,
 		}, hcSock, hcSess);
-		startPrivateHc(env);
-
 		const runnerCode = `
 import { pathToFileURL } from "node:url";
 import { execFile } from "node:child_process";
@@ -412,9 +504,8 @@ console.log(JSON.stringify({
 `;
 		const req = buildRequest(workload, trialNum, variant, REPO_DIR);
 		const t0 = Date.now();
-		let stdout;
-		try {
-			stdout = await new Promise((resolvePromise, reject) => {
+		const stdout = await runWithPrivateHc({ env }, async () => {
+			return await new Promise((resolvePromise, reject) => {
 				const p = spawn(process.execPath, ["--input-type=module", "-e", runnerCode, extDir, JSON.stringify(req)], { env, cwd: REPO_DIR, stdio: ["ignore", "pipe", "pipe"] });
 				let out = "", err = "";
 				p.stdout.on("data", (d) => (out += d.toString()));
@@ -425,10 +516,12 @@ console.log(JSON.stringify({
 					if (code !== 0) reject(new Error(`Exit ${code} in ${variant}/${workload}/t${trialNum}: ${err}\n${out}`));
 					else resolvePromise(out.trim().split("\n").pop());
 				});
+				p.on("error", (errObj) => {
+					clearTimeout(timer);
+					reject(errObj);
+				});
 			});
-		} finally {
-			stopPrivateHc(env);
-		}
+		});
 		const summary = JSON.parse(stdout);
 		summary.elapsed_ms = Date.now() - t0;
 
@@ -461,51 +554,60 @@ console.log(JSON.stringify({
 			PI_COMS_DIR: iso.comsDir,
 			PI_FACTORY_STATE_DIR: iso.factoryDir,
 		}, hcSock, hcSess);
-		startPrivateHc(env);
 		const parentSessionDir = join(trialRoot, "parent-sessions");
 		mkdirSync(parentSessionDir, { recursive: true });
 		const prompt = modelDispatchedPrompt(trialNum, variant, REPO_DIR);
 		const start = new Date().toISOString();
 		const t0 = Date.now();
-
-		const proc = spawn("pi", [
-			"--no-extensions", "--no-skills", "--no-prompt-templates", "--no-mcp",
-			"--no-context-files", "--offline", "--model", "openai/gpt-6.1-terra", "--thinking", "low",
-			"--session-dir", parentSessionDir,
-			"--mode", "rpc",
-			"-e", join(extDir, "bootstrap.ts"),
-		], { cwd: REPO_DIR, env, stdio: ["pipe", "pipe", "pipe"] });
-
-		let stderr = "";
-		proc.stderr.on("data", (d) => (stderr += d.toString()));
-		const rl = readline.createInterface({ input: proc.stdout });
 		let lastText = "";
-		await new Promise((resolvePromise, reject) => {
-			const timer = setTimeout(() => { proc.kill("SIGKILL"); reject(new Error(`Parent timeout ${variant}/md/t${trialNum}: ${stderr}`)); }, 180000);
-			rl.on("line", (line) => {
-				try {
-					const msg = JSON.parse(line);
-					if (msg.type === "message_end" && msg.message?.role === "assistant") {
-						const txt = (msg.message.content ?? []).filter((c) => c.type === "text").map((c) => c.text).join("");
-						if (txt) lastText = txt;
-					}
-					if (msg.type === "agent_end") {
+
+		await runWithPrivateHc({ env }, async () => {
+			const proc = spawn("pi", [
+				"--no-extensions", "--no-skills", "--no-prompt-templates", "--no-mcp",
+				"--no-context-files", "--offline", "--model", "openai/gpt-6.1-terra", "--thinking", "low",
+				"--session-dir", parentSessionDir,
+				"--mode", "rpc",
+				"-e", join(extDir, "bootstrap.ts"),
+			], { cwd: REPO_DIR, env, stdio: ["pipe", "pipe", "pipe"] });
+
+			let stderr = "";
+			proc.stderr.on("data", (d) => (stderr += d.toString()));
+			const rl = readline.createInterface({ input: proc.stdout });
+			try {
+				await new Promise((resolvePromise, reject) => {
+					const timer = setTimeout(() => { proc.kill("SIGKILL"); reject(new Error(`Parent timeout ${variant}/md/t${trialNum}: ${stderr}`)); }, 180000);
+					rl.on("line", (line) => {
+						try {
+							const msg = JSON.parse(line);
+							if (msg.type === "message_end" && msg.message?.role === "assistant") {
+								const txt = (msg.message.content ?? []).filter((c) => c.type === "text").map((c) => c.text).join("");
+								if (txt) lastText = txt;
+							}
+							if (msg.type === "agent_end") {
+								clearTimeout(timer);
+								resolvePromise();
+							}
+						} catch {}
+					});
+					proc.on("exit", (code) => {
 						clearTimeout(timer);
-						resolvePromise();
-					}
-				} catch {}
-			});
-			proc.on("exit", (code) => {
-				clearTimeout(timer);
-				if (code !== 0 && code !== null) reject(new Error(`Parent exited ${code}: ${stderr}`));
-				else resolvePromise();
-			});
-			proc.stdin.write(JSON.stringify({ id: "md-1", type: "prompt", message: prompt }) + "\n");
+						if (code !== 0 && code !== null) reject(new Error(`Parent exited ${code}: ${stderr}`));
+						else resolvePromise();
+					});
+					proc.on("error", (err) => {
+						clearTimeout(timer);
+						reject(err);
+					});
+					proc.stdin.write(JSON.stringify({ id: "md-1", type: "prompt", message: prompt }) + "\n");
+				});
+				await new Promise((r) => setTimeout(r, 1500));
+			} finally {
+				rl.close();
+				if (proc.exitCode === null && !proc.killed) {
+					proc.kill("SIGTERM");
+				}
+			}
 		});
-		await new Promise((r) => setTimeout(r, 1500));
-		proc.kill("SIGTERM");
-		rl.close();
-		stopPrivateHc(env);
 		const end = new Date().toISOString();
 
 		const workerCount = copyWorkerTranscripts(iso.agentDir, destDir);
@@ -518,6 +620,8 @@ console.log(JSON.stringify({
 		return { variant, workload: "model-dispatched", trialNum, start, end, elapsed_ms, reply: lastText };
 	}
 
+	let primaryError = null;
+	let finalized = null;
 	const runs = [];
 	try {
 		for (const workload of workloads) {
@@ -531,29 +635,39 @@ console.log(JSON.stringify({
 				}
 			}
 		}
+	} catch (err) {
+		primaryError = err;
+		throw err;
 	} finally {
-		writeFileSync(join(outputDir, "metadata.json"), JSON.stringify({
-			generated_at: new Date().toISOString(),
-			substitute_repo: SUB_REPO_SRC,
-			substitute_repo_sha: subRepoSha,
-			before_ref: BEFORE_REF,
-			before_sha: beforeSha,
-			after_sha: afterSha,
-			pi_version: piVersion,
-			hc_version: hcVersion,
-			node_version: process.version,
-			model: "openai/gpt-6.1-terra",
-			thinking: "low",
-			workloads,
-			schedule: scheduleLabel,
-			redacted: !SKIP_REDACT,
-			runs,
-		}, null, 2));
-		rmSync(ROOT, { recursive: true, force: true });
+		finalized = finalizeBenchmarkOutput({
+			outputDir,
+			metadata: {
+				generated_at: new Date().toISOString(),
+				substitute_repo: SUB_REPO_SRC,
+				substitute_repo_sha: subRepoSha,
+				before_ref: BEFORE_REF,
+				before_sha: beforeSha,
+				after_sha: afterSha,
+				after_dirty: afterDirty,
+				pi_version: piVersion,
+				hc_version: hcVersion,
+				node_version: process.version,
+				model: "openai/gpt-6.1-terra",
+				thinking: "low",
+				workloads,
+				schedule: scheduleLabel,
+				runs,
+			},
+			redactScriptPath: REDACT_SCRIPT,
+			skipRedact: SKIP_REDACT,
+			scratchRoot: ROOT,
+		});
+		if (!primaryError && finalized.redactionError) {
+			throw new Error(`Redaction failed: ${finalized.redactionError}`);
+		}
 	}
 
-	runRedaction({ scriptPath: REDACT_SCRIPT, outputDir, skip: SKIP_REDACT });
-	console.log(`Done. Redacted=${!SKIP_REDACT}. Evidence saved to: ${outputDir}`);
+	console.log(`Done. Redacted=${finalized.finalMetadata.redacted}. Evidence saved to: ${outputDir}`);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
