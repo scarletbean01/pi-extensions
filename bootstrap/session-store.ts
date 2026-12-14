@@ -1890,7 +1890,14 @@ export class SessionStore {
 		return manifest;
 	}
 
-	private readManifest(taskId: string, path: string, allowMissingSession: boolean, read: <T>(path: string) => T, expectedSessionDir?: string): BootstrapManifest {
+	/** Read the launch roster even if a separate cleanup policy prevents status projection. */
+	loadExecutionRoster(taskId: string, cwd?: string): BootstrapManifest {
+		const index = this.indexPath(taskId);
+		const path = pathEntryExists(index) || !cwd ? index : join(cwd, ".pi", "agent-sessions", taskId, "manifest.json");
+		return this.readManifest(taskId, path, true, file => readRegularJsonNoSymlink(file, "launch roster"), undefined, false);
+	}
+
+	private readManifest(taskId: string, path: string, allowMissingSession: boolean, read: <T>(path: string) => T, expectedSessionDir?: string, includeCleanupPolicy = true): BootstrapManifest {
 		// Fail closed on an unsupported or malformed record; it is never rewritten, so its ownership evidence stays intact.
 		const manifest = parseManifestFields(read<unknown>(path), taskId);
 		if (!isAbsolute(manifest.project_cwd) || manifest.session_dir !== join(manifest.project_cwd, ".pi", "agent-sessions", taskId)) {
@@ -1905,6 +1912,7 @@ export class SessionStore {
 				manifest.session_dir_removed = true;
 			}
 		}
+		if (!includeCleanupPolicy) return manifest;
 		if (!manifest.cleanup_policy) {
 			const local = cleanupPolicyPath(manifest.session_dir);
 			const policyPath = !manifest.session_dir_removed && pathEntryExists(local) ? local : this.indexCleanupPolicyPath(taskId);

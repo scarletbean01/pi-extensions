@@ -4,7 +4,19 @@
  */
 import type { RunState } from "./outcomes.ts";
 
+export interface LocalExecutionObservation {
+	label: string;
+	state: "empty" | "live" | "unknown";
+}
+
+export function localExecutionRisks(observations: readonly LocalExecutionObservation[]): string[] {
+	return observations.flatMap(({ label, state }) => state === "empty" ? [] : [state === "live"
+		? `${label} has surviving local execution processes`
+		: `${label} local execution descendants cannot be verified stopped`]);
+}
+
 export interface SettlementInput {
+	localExecution?: readonly LocalExecutionObservation[];
 	manifestStatus: string;
 	sessionDirRemoved: boolean;
 	cancel: { record?: { reason: string; requested_at: string }; error?: string };
@@ -24,7 +36,7 @@ export interface SettlementObservations {
 	execution_settlement: { state: "settled" | "unsettled" | "unknown"; reason: string };
 	/** Capacity release is observed from the holds by the factory; here it is always the evidence-side verdict only. */
 	outcome: RunState;
-	/** Affirmative evidence that conflicting work may still act or resume (live, cancelling, parked, owning writes, suspected detached). Missing or contradictory evidence is never listed here; operator clearance can never overcome these. */
+	/** Conflicting work may still act or resume, including a local execution scope whose descendants cannot be verified stopped. Operator clearance cannot override these risks. */
 	resume_risk: string[];
 	/** Outstanding attention a failed or unresolved run leaves behind. */
 	attention: string[];
@@ -43,8 +55,9 @@ export function observeSettlement(input: SettlementInput): SettlementObservation
 	};
 	const blockers: string[] = [];
 	const unknown: string[] = [];
-	// Resume risk is built only from positive facts that work may still act, never from missing evidence or from a recorded exit.
-	const risk: string[] = [];
+	// A known local execution boundary must be verified empty; an exited runner is not proof.
+	const risk = localExecutionRisks(input.localExecution ?? []);
+	unknown.push(...risk);
 	if (cancellation.intent === "unknown") unknown.push(`cancellation record is unreadable (${cancellation.error})`);
 	if (input.sessionDirRemoved) unknown.push("run session evidence is no longer present");
 	if (input.manifestStatus !== "applied") unknown.push(`run is "${input.manifestStatus}", not an applied run`);

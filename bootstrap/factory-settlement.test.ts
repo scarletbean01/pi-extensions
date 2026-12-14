@@ -8,6 +8,15 @@ const base: SettlementInput = {
 	outcome: { state: "succeeded", terminal: true }, pending: [], workerErrors: [], deliveryErrors: [],
 };
 
+test("terminal outcomes cannot clear a live or unverifiable local execution", () => {
+	for (const state of ["live", "unknown", "empty"] as const) {
+		const input = { ...base, localExecution: [{ label: "a", state }] };
+		const view = observeSettlement(input);
+		assert.equal(view.execution_settlement.state, state === "empty" ? "settled" : "unknown");
+		assert.equal(view.resume_risk.length, state === "empty" ? 0 : 1);
+	}
+});
+
 test("a partial or failed outcome settles but leaves outstanding attention", () => {
 	assert.deepEqual(observeSettlement({ ...base, outcome: { state: "partial", terminal: true } }).attention, ["run outcome is partial"]);
 	assert.equal(observeSettlement({ ...base, outcome: { state: "partial", terminal: true } }).execution_settlement.state, "settled");

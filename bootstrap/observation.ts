@@ -30,7 +30,8 @@ import {
 	type BoundDirectionDefinition, type DirectionReceiver, type DirectionRequestView,
 	type DirectionRoutingView, type requestDecisionEvidence, type StoredRequest,
 } from "./factory-requests.ts";
-import { observeSettlement, type SettlementObservations } from "./factory-settlement.ts";
+import { localExecutionRisks, observeSettlement, type LocalExecutionObservation, type SettlementObservations } from "./factory-settlement.ts";
+import { executionState } from "./node-runner-scope.ts";
 import {
 	currentAttempt, describeHandoff, uncertainEscalationReason, handoffClaimPath, handoffId, handoffOfferPath,
 	inputDigest, isLegacyClaim, parseHandoffClaim, reviewDeliveryClaimed, type HandoffView,
@@ -2933,18 +2934,59 @@ export function directionObservation(
 	return "receiver_verified";
 }
 
+function observeLocalExecution(manifest: BootstrapManifest, status?: RunStatus): LocalExecutionObservation[] {
+	const entries = manifest.pane_manifest.filter(entry => entry.kind === "delegate" || entry.kind === "command");
+	if (!entries.length) return [];
+	let files: string[];
+	try {
+		if (manifest.session_dir_removed) throw new Error("session evidence was removed");
+		assertNoSymlinkPath(manifest.session_dir);
+		files = readdirSync(manifest.session_dir).filter(file => file.endsWith(".pgid.json"));
+	} catch {
+		return entries.map(entry => ({ label: entry.node_id, state: "unknown" }));
+	}
+	return entries.flatMap(entry => {
+		const agent = status?.agents.find(agent => agent.instance_id === entry.instance_id);
+		const keys = files.map(file => file.slice(0, -".pgid.json".length)).filter(key => {
+			if (key === entry.instance_id) return true;
+			const prefix = `${entry.instance_id}.`;
+			return Boolean(manifest.review_plan && key.startsWith(prefix) && /^\d+$/.test(key.slice(prefix.length)));
+		});
+		const current = manifest.review_plan ? agent?.attempt_id : entry.instance_id;
+		const observations = keys.map((key): LocalExecutionObservation => {
+			try {
+				const expected = { ...expectationFor(manifest, entry), attempt_id: manifest.review_plan ? key : entry.attempt_id ?? key };
+				const handle = parseCommandProcessGroupRecord(readRegularJsonNoSymlink(commandProcessGroupPath(manifest.session_dir, key), "execution handle"), expected);
+				return { label: key, state: entry.kind === "delegate" && handle.launch_mode !== "headless_process" ? "unknown" : executionState(handle) };
+			} catch { return { label: key, state: "unknown" }; }
+		});
+		// A missing handle after admission or an inferred cancellation cannot prove no harness ran.
+		const delegateNeedsHandle = entry.kind === "delegate" && (agent?.elapsed_ms !== undefined || agent?.result_status || agent?.cancel_inferred || agent?.execution === "running" || agent?.execution === "needs_attention");
+		if ((!agent && (entry.kind === "delegate" || keys.length === 0)) || (delegateNeedsHandle && (!current || !keys.includes(current)))) {
+			observations.push({ label: current ?? entry.node_id, state: "unknown" });
+		}
+		return observations;
+	});
+}
+
 /** Read-only settlement observations for a run; never resumes, repairs or cleans up. */
 export function settlementObservations(deps: ObservationDeps, taskId: string, cwd?: string): SettlementObservations {
 	let st: RunStatus;
 	try { st = observeStatus(deps, taskId, cwd); } catch (error) {
-		const live = cwd ? liveWorkersIn(join(cwd, ".pi", "agent-sessions", taskId)) : [];
-		if (live.length === 0) throw error;
-		// The run status is unreadable, but a worker is positively live: that is still resume risk, however damaged the rest of the evidence is.
+		assertTaskId(taskId);
+		let manifest: BootstrapManifest | undefined;
+		try { manifest = deps.store.loadExecutionRoster(taskId, cwd); } catch { /* no trustworthy launch roster */ }
+		const dir = manifest?.session_dir ?? (cwd && join(cwd, ".pi", "agent-sessions", taskId));
+		const live = dir ? liveWorkersIn(dir) : [];
+		const risk = manifest ? localExecutionRisks(observeLocalExecution(manifest)) : ["run launch roster is unreadable; local execution cannot be ruled out"];
+		risk.push(...live.map(id => `${id} has a live worker process and no recorded outcome (the run status is unreadable)`));
+		if (risk.length === 0) throw error;
 		const reason = `settlement evidence is unreadable: ${errorMessage(error)}`;
-		return { evidence_unreadable: true, cancellation: { intent: "unknown", error: reason }, resource_closure: { state: "unknown", recorded_closed: [], not_recorded_closed: [] }, execution_settlement: { state: "unknown", reason }, outcome: "incomplete", resume_risk: live.map(id => `${id} has a live worker process and no recorded outcome (the run status is unreadable)`), attention: [] };
+		return { evidence_unreadable: true, cancellation: { intent: "unknown", error: reason }, resource_closure: { state: "unknown", recorded_closed: [], not_recorded_closed: [] }, execution_settlement: { state: "unknown", reason }, outcome: "incomplete", resume_risk: risk, attention: [] };
 	}
 	const cancel = st.manifest.session_dir_removed ? { error: "run session evidence is no longer present" } : readRunCancelRecordSafe(st.manifest.session_dir, taskId);
 	return observeSettlement({
+		localExecution: observeLocalExecution(st.manifest, st),
 		manifestStatus: st.manifest.status,
 		sessionDirRemoved: Boolean(st.manifest.session_dir_removed),
 		cancel: { ...(cancel.record ? { record: cancel.record } : {}), ...(cancel.error ? { error: cancel.error } : {}) },

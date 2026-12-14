@@ -6,7 +6,9 @@ import test from "node:test";
 import { createManagerAuthority, factoryOperations, revokeManagerAuthority, type ClearanceDecision } from "../factory/operations.ts";
 import { createFactoryQueueScheduler } from "../factory/scheduler.ts";
 import { buildInputRow } from "./factory-records.ts";
-import { serviceFixture, workerFromConfig } from "./test-support/chain-fixture.ts";
+import { atomicJson, commandProcessGroupPath } from "./session-store.ts";
+import { commandFromConfig, serviceFixture, workerFromConfig } from "./test-support/chain-fixture.ts";
+import { previousCommandExecutionHandle } from "./test-support/previous-command-execution-handle.ts";
 
 async function fixture(t: test.TestContext) {
 	const f = serviceFixture(t, ["builder"]);
@@ -46,6 +48,43 @@ async function uncertainHold(t: test.TestContext) {
 	db.close();
 	return f;
 }
+
+test("Factory settles a legacy command handle but refuses clearance for unverifiable local execution", async t => {
+	const f = serviceFixture(t, []);
+	const open = () => factoryOperations(join(f.root, "factories.sqlite"), f.service, { coordinationPath: join(f.root, "coord.sqlite") });
+	const { factory_id } = open()({ action: "publish", name: "legacy-command-handle", draft: {
+		topology: "graph", task: "Legacy handle settlement", project_cwd: f.cwd,
+		agents: [{ node_id: "build", kind: "command", command: process.execPath, args: ["-e", "process.exit(0)"], sub_task: "Fixture only" }],
+	}, sessionModel: { provider: "test-provider", id: "test-model", thinkingLevel: "medium" } });
+	const authority = createManagerAuthority({ pi_session_id: "manager", pi_session_file: join(f.root, "manager.jsonl") });
+	open()({ action: "resume", factory_id, authority });
+	open()({ action: "submit", factory_id, reference: "first", brief: "Fixture brief", authority });
+	const run = await open()({ action: "launch", factory_id, authority });
+	const { manifest } = f.service.status(run.task_id, f.cwd);
+	const entry = manifest.pane_manifest[0];
+	const command = commandFromConfig(t, join(manifest.session_dir, `${entry.instance_id}.config.json`));
+	await command.start();
+	await command.beforeStart();
+	const path = commandProcessGroupPath(manifest.session_dir, entry.instance_id);
+	const legacy = previousCommandExecutionHandle(run.task_id, entry);
+	atomicJson(path, { ...legacy, launch_mode: "headless_process" });
+	const attempt = open()({ action: "inspect", factory_id }).attempts[0];
+	assert.equal(attempt.settlement?.execution_settlement.state, "unknown");
+	assert.equal(attempt.clearance_eligibility?.eligible, false);
+	assert.match(attempt.clearance_eligibility!.resume_risk.join(";"), /descendants cannot be verified stopped/);
+	const request = { action: "clear_hold" as const, factory_id, input_id: run.input_id, attempt_id: run.attempt_id, task_id: run.task_id, authority, confirm: async () => good };
+	await assert.rejects(() => open()(request), /may still resume/);
+	const policy = join(manifest.session_dir, "cleanup-policy.json");
+	writeFileSync(policy, "{garbage");
+	try {
+		const unreadable = open()({ action: "inspect", factory_id }).attempts[0];
+		assert.equal(unreadable.settlement?.evidence_unreadable, true);
+		assert.match(unreadable.clearance_eligibility!.resume_risk.join(";"), /descendants cannot be verified stopped/);
+		await assert.rejects(() => open()(request), /may still resume/);
+	} finally { rmSync(policy); }
+	atomicJson(path, legacy);
+	assert.equal((await open()({ action: "settle_run", factory_id, authority })).settled, true);
+});
 
 test("inspection names both holds, what is contradictory, and the exact action and consequences", async t => {
 	const f = await uncertainHold(t);

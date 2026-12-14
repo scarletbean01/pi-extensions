@@ -4,13 +4,13 @@
 
 **Blocked by:** 03
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] The generic Execution handle records enough (process group, scope identity where used, launch mode) for recovery after a crash of Bootstrap itself; command nodes keep working through the same record, and older command-node handles remain readable.
-- [ ] Cancellation: terminate, four-second grace, force-kill; the harness gets the chance to flush session state.
-- [ ] Where a user-level system scope is available, a verified-empty control group is required for clean settlement; otherwise the process group is killed and descendants are scanned after exit. The subreaper approach is not used.
-- [ ] A surviving or unverifiable descendant sets `resume_risk` to unknown and fails Settlement closed; Operator clearance cannot override it; a verified-empty scope allows settlement.
-- [ ] Clean settlement is never inferred from an exit code alone; a cancelled run cannot masquerade as safe.
-- [ ] Recovery after a simulated Bootstrap crash finds the persisted handle and settles correctly.
-- [ ] Tests: nested children that survive terminate (both scope and descendant-scan paths), cancel during grace period, crash recovery, local-execution settlement axis (live or unknown descendant versus verified-empty scope). Prior art: existing cancellation and settlement tests.
-- [ ] Behavior described in `bootstrap/README.md`, `bootstrap/HOST.md` and `docs/factory-settlement.md` is updated where this ticket changes it, and stale claims are removed.
+- [x] Execution handles persist the process group, launch mode and scope when used; a previous-format command handle still permits Factory settlement.
+- [x] The runner sends TERM, allows the four-second default grace, and force-kills remaining processes; the nested-scope fixture observes the harness flush.
+- [x] Real user-scope and forced procfs fallback tests cover a TERM-resistant detached child; no subreaper is used.
+- [x] Observation projects live or unverifiable local execution as unknown Settlement plus non-clearable `resume_risk`; the verified-empty scope passes the local check.
+- [x] A successful event and zero exit cannot hide a surviving fallback descendant; cancellation during watchdog grace cannot publish success.
+- [x] The crash test kills the runner, restarts it with the original config and checks the persisted scope is emptied before recording cancellation.
+- [x] Delegate and Factory tests cover both nested paths, cancel during grace, crash recovery, live/unknown versus empty execution, and Operator clearance refusal (including unreadable status).
+- [x] `bootstrap/README.md`, `bootstrap/HOST.md` and `docs/factory-settlement.md` document grace, handle recovery, scope/fallback behavior and clearance limits.

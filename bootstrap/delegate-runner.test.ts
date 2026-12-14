@@ -11,11 +11,13 @@ import { installFakeDelegateHarness } from "./test-support/delegate-adapter.ts";
 import type { Host, HostPreflightResult } from "./host.ts";
 import { executePreparedLaunch } from "./launch.ts";
 import { prepareDirectLaunch } from "./planning.ts";
-import { observeStatus } from "./observation.ts";
+import { DEFAULT_CANCEL_GRACE_MS, writeRunCancelRecord } from "./cancellation.ts";
+import { executionState, stopExecution } from "./node-runner-scope.ts";
+import { observeStatus, settlementObservations } from "./observation.ts";
 import { addSteeringNote } from "./repair-cleanup.ts";
 import { readSteeringRecords } from "./steering.ts";
 import { reviewBudgetSummary, reviewVerdict } from "./review-loop.ts";
-import { atomicJson, delay, expectationFor, parseCompletion, parseManifest, parseWorkerReady, processAlive, readJson, readyPath, resultPath, SessionStore } from "./session-store.ts";
+import { atomicJson, commandProcessGroupPath, delay, dispositionPath, expectationFor, parseCommandProcessGroupRecord, parseCompletion, parseDisposition, parseManifest, parseWorkerReady, processAlive, readJson, readyPath, resultPath, SessionStore } from "./session-store.ts";
 
 function tracerTest(name: string, run: (t: test.TestContext) => void | Promise<void>): void {
 	test(name, { skip: !supportsDelegateTranscripts() && "stub delegate requires /proc/self/fd" }, run);
@@ -333,6 +335,71 @@ tracerTest("fallback refuses an exit while a nested process has escaped the proc
 	assert.ok(existsSync(join(f.cwd, "nested.pid")));
 	assert.equal(existsSync(resultPath(f.sessionDir, "external")), false);
 	assert.match(readFileSync(join(f.sessionDir, "external.disposition.json"), "utf8"), /needs_attention/);
+});
+
+for (const crash of [false, true]) tracerTest(crash ? "restart recovers a persisted delegate scope after runner SIGKILL" : "cancel during watchdog grace waits for scope termination and wins over a result", async t => {
+	if (spawnSync("systemd-run", ["--user", "--scope", "--quiet", "/bin/true"], { timeout: 2000 }).status !== 0) {
+		t.skip("requires a user scope");
+		return;
+	}
+	const cwd = mkdtempSync(join(tmpdir(), "delegate-settlement-"));
+	const taskId = "delegate-settlement";
+	const sessionDir = join(cwd, ".pi", "agent-sessions", taskId);
+	const env = { ...process.env, PI_BOOTSTRAP_TEST_DELEGATE: "1", PATH: `${cwd}:${process.env.PATH}`, PI_COMS_DIR: join(cwd, "coms") };
+	const store = new SessionStore(join(cwd, "index"));
+	cleanDetachedDelegate(t, cwd, store, taskId);
+	const noHost = () => { throw new Error("unexpected Host operation"); };
+	const deps = {
+		env, store, home: cwd, execPath: process.execPath, extensionDir: resolve(import.meta.dirname, ".."), now: Date.now,
+		checkHostAvailable: noHost, selectAndPreflightHost: noHost, assertNotFactoryRequestId: () => {}, dispatcher: () => undefined,
+		isFactoryManagedRun: () => false, reconcileRun: () => store.load(taskId), persistPreReleaseCancel: () => {}, closeOwnedEntries: noHost,
+		defaultCoordinationPath: () => join(cwd, "coordination"), snapshotFileHashCache: new Map(),
+	};
+	installFakeDelegateHarness(cwd);
+	atomicJson(join(cwd, "script.json"), { sessionDir, nested: true, hang: true, lines: [success], exitCode: 0 });
+	const prepared = prepareDirectLaunch(deps, { topology: "graph", project_cwd: cwd, task: "settlement trace", ready_timeout_ms: 5000,
+		agents: [{ kind: "delegate", node_id: "external", sub_task: "trace", delegate: { harness: "claude", inactivity_s: crash ? 30 : 1 } }],
+	});
+	const manifest = await executePreparedLaunch(deps, { ...prepared, taskId });
+	const entry = manifest.pane_manifest[0];
+	const expected = expectationFor(manifest, entry);
+	const path = commandProcessGroupPath(sessionDir, entry.instance_id);
+	const waitFor = async (predicate: () => boolean, description: string) => {
+		const deadline = Date.now() + 10_000;
+		while (!predicate() && Date.now() < deadline) await delay(20);
+		assert.ok(predicate(), description);
+	};
+	await waitFor(() => existsSync(path), "execution handle was not persisted");
+	const handle = parseCommandProcessGroupRecord(readJson(path), expected);
+	t.after(async () => { await stopExecution(handle, 0); });
+	assert.ok(handle.scope);
+	await waitFor(() => existsSync(join(cwd, crash ? "nested.pid" : "flushed")), "fixture did not reach the expected process phase");
+	if (crash) {
+		const ready = parseWorkerReady(readJson(readyPath(sessionDir, entry.instance_id)));
+		process.kill(ready.pid, "SIGKILL");
+		await waitFor(() => !processAlive(ready), "original runner survived SIGKILL");
+	}
+	const live = settlementObservations(deps, taskId, cwd);
+	assert.equal(live.execution_settlement.state, "unknown");
+	assert.match(live.resume_risk.join(";"), /surviving local execution/);
+	writeRunCancelRecord(sessionDir, { run_id: taskId, reason: "operator cancelled", requestedAt: new Date().toISOString(), graceMs: DEFAULT_CANCEL_GRACE_MS });
+	if (crash) {
+		const restarted = spawn(process.execPath, [join(import.meta.dirname, "node-runner.ts"), "--bootstrap-worker-config", join(sessionDir, `${entry.instance_id}.config.json`)], { cwd, env, stdio: "ignore" });
+		t.after(() => { if (restarted.exitCode === null) restarted.kill("SIGKILL"); });
+	}
+	const disposition = dispositionPath(sessionDir, entry.instance_id);
+	assert.equal(existsSync(disposition), false, "cancellation was recorded before the process scope emptied");
+	await waitFor(() => existsSync(disposition), "cancelled disposition was not published");
+	assert.equal(parseDisposition(readJson(disposition), expected).state, "cancelled");
+	assert.equal(existsSync(resultPath(sessionDir, entry.instance_id)), false);
+	assert.equal(executionState(handle), "empty");
+	const empty = settlementObservations(deps, taskId, cwd);
+	assert.equal(empty.execution_settlement.state, "settled", empty.execution_settlement.reason);
+	assert.deepEqual(empty.resume_risk, []);
+	atomicJson(path, { ...handle, scope: undefined, descendant_marker: undefined });
+	const unknown = settlementObservations(deps, taskId, cwd);
+	assert.equal(unknown.execution_settlement.state, "unknown");
+	assert.match(unknown.resume_risk.join(";"), /descendants cannot be verified stopped/);
 });
 
 tracerTest("delegate validates output contracts and stamps file artifacts for downstream verification", t => {
