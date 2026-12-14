@@ -715,6 +715,7 @@ export function createNodeRunnerDriver(
 		let transcriptError: string | undefined;
 		const gated = caps.launch_mode === "headless_process";
 		const descendantMarker = gated ? randomUUID() : undefined;
+		let executableMissing = false;
 		let execution: CommandProcessGroupRecord | undefined;
 		let spawnedPid: number | undefined;
 		let pgStartTime: string | undefined;
@@ -860,7 +861,10 @@ export function createNodeRunnerDriver(
 
 			if (gated) {
 				// Only the gate can write on fd 3; the harness never inherits it. Do not infer launch failure from its exit code.
-				child.stdio[3]?.on("data", () => { spawnError = `Harness executable not found: ${invocation.command}`; });
+				child.stdio[3]?.on("data", () => {
+					executableMissing = true;
+					spawnError = `Harness executable not found: ${invocation.command}`;
+				});
 				child.stdin?.on("error", error => { spawnError = errorMessage(error); });
 				const cancel = readCancellation();
 				if (cancel.error) {
@@ -901,7 +905,8 @@ export function createNodeRunnerDriver(
 			childCancelPromise = undefined;
 		}
 		let survivingGroup = false;
-		if (gated && execution) {
+		// The private gate channel proves the harness never executed (and could not fork).
+		if (gated && execution && !executableMissing) {
 			if (executionState(execution) !== "empty" && !cancelledReason && !cancelErrorReason && !timeout) {
 				pgKilled = await stopExecution(execution, config.cancel_grace_ms ?? DEFAULT_CANCEL_GRACE_MS, killPg);
 			}
