@@ -23,6 +23,7 @@ import {
 	runWithPrivateHc,
 	startPrivateHc,
 	superviseChild,
+	terminateChild,
 	withScratchDir,
 } from "./run-p2-benchmark.mjs";
 
@@ -939,4 +940,52 @@ export class BootstrapService {
 	} finally {
 		rmSync(sandbox, { recursive: true, force: true });
 	}
+});
+
+test("superviseChild rejects when child is killed by external SIGKILL while not stopping", async () => {
+	const child = spawn(process.execPath, [
+		"-e",
+		`console.log("PARTIAL"); setTimeout(() => {}, 30000);`,
+	], { stdio: ["ignore", "pipe", "pipe"] });
+	let out = "";
+	await new Promise((resolveReady) => {
+		child.stdout.once("data", (d) => {
+			out += d.toString();
+			resolveReady();
+		});
+	});
+	setTimeout(() => child.kill("SIGKILL"), 20);
+	await assert.rejects(
+		() => superviseChild(child, { getResult: () => out.trim() }),
+		/SIGKILL/,
+	);
+	assert.equal(child.signalCode, "SIGKILL");
+	assert.equal(isPidAlive(child.pid), false);
+});
+
+test("superviseChild preserves legitimate agent_end completion even when child is later killed by signal", async () => {
+	const child = spawn(process.execPath, [
+		"-e",
+		`console.log(JSON.stringify({ type: "agent_end" })); setTimeout(() => {}, 30000);`,
+	], { stdio: ["ignore", "pipe", "pipe"] });
+	try {
+		let gotResult = null;
+		const result = await superviseChild(child, {
+			getResult: () => "completed-after-agent-end",
+			onStart: ({ resolve: done }) => {
+				child.stdout.once("data", (d) => {
+					const msg = JSON.parse(d.toString().trim());
+					if (msg.type === "agent_end") {
+						gotResult = msg.type;
+						done();
+					}
+				});
+			},
+		});
+		assert.equal(gotResult, "agent_end");
+		assert.equal(result, "completed-after-agent-end");
+	} finally {
+		await terminateChild(child, { initialSignal: "SIGKILL", graceMs: 100 });
+	}
+	assert.equal(isPidAlive(child.pid), false);
 });

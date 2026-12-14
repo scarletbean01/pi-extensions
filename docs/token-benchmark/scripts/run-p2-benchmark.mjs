@@ -330,7 +330,7 @@ export function superviseChild(proc, {
 				settle(rejectPromise, terminationReason);
 				return;
 			}
-			if (code !== 0 && code !== null) {
+			if (exitSignal || code !== 0) {
 				settle(rejectPromise, new Error(formatExitError(code, exitSignal)));
 				return;
 			}
