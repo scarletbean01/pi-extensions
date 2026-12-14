@@ -4610,3 +4610,108 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 		},
 	);
 });
+
+test("app.js delegate output section renders text-only metadata, bypass badge (incl. legacy), unavailable usage, and no controls", () => {
+	const appJs = readFileSync(new URL("../factory/viewer/assets/app.js", import.meta.url), "utf8");
+	interface FakeNode {
+		tagName: string;
+		text: string;
+		attrs: Record<string, string>;
+		children: FakeNode[];
+		append: (...items: Array<FakeNode | string>) => void;
+	}
+	const makeNode = (tagName: string, text = "", attrs: Record<string, string> = {}): FakeNode => {
+		const node: FakeNode = {
+			tagName,
+			text,
+			attrs: { ...attrs },
+			children: [],
+			append(...items) {
+				for (const item of items) {
+					if (item === null || item === undefined) continue;
+					node.children.push(typeof item === "string" ? makeNode("#text", item) : item);
+				}
+			},
+		};
+		return node;
+	};
+	const textOf = (node: FakeNode): string => node.text + node.children.map(textOf).join("");
+	const allNodes = (node: FakeNode): FakeNode[] => [node, ...node.children.flatMap(allNodes)];
+
+	const start = appJs.indexOf("function formatDelegateUsageText(");
+	const end = appJs.indexOf("\nfunction renderCommandOutputSection(");
+	assert.ok(start > 0 && end > start, "must locate delegate rendering functions in app.js");
+	const snippet = appJs.slice(start, end);
+
+	const context = vm.createContext({
+		el: (tag: string, text?: string, attrs?: Record<string, string>) => makeNode(tag, typeof text === "string" ? text : "", attrs),
+		statusPill: (kind: string, label: string) => makeNode("span", label, { class: `status-pill ${kind}` }),
+		factItem: (label: string, value: string | FakeNode) => {
+			const wrap = makeNode("div");
+			wrap.append(makeNode("dt", label));
+			const dd = makeNode("dd");
+			dd.append(typeof value === "string" ? value : value);
+			wrap.append(dd);
+			return wrap;
+		},
+		document: { createTextNode: (value: string) => makeNode("#text", value) },
+	});
+	vm.runInContext(snippet, context);
+	const render = context.renderDelegateOutputSection as (del: Record<string, unknown>) => FakeNode;
+
+	const sha = "a".repeat(64);
+	const legacyBypass = render({
+		harness: "claude",
+		cli_version: "<img src=x onerror=alert(1)>",
+		permission_posture: "bypass",
+		error_class: "authentication",
+		session_id: "sess-1",
+		transcript_path: "worker.1.delegate.ndjson",
+		transcript_sha256: sha,
+		usage: {
+			input_tokens: null,
+			cached_input_tokens: null,
+			cache_write_tokens: null,
+			output_tokens: 42,
+			model: "claude-sonnet-4",
+			model_source: "configured",
+		},
+	});
+	const legacyText = textOf(legacyBypass);
+	assert.match(legacyText, /Unbounded external effects/);
+	assert.match(legacyText, /bypass — unbounded external effects/);
+	assert.match(legacyText, /<img src=x onerror=alert\(1\)>/);
+	assert.match(legacyText, /authentication/);
+	assert.match(legacyText, /worker\.1\.delegate\.ndjson/);
+	assert.ok(legacyText.includes(`sha256=${sha}`));
+	assert.match(legacyText, /input=unavailable, cached_input=unavailable, cache_write=unavailable, output=42, model=claude-sonnet-4 \(configured\)/);
+	assert.doesNotMatch(legacyText, /input=0\b/);
+	assert.doesNotMatch(legacyText, /cache_hit=/);
+	assert.equal(
+		allNodes(legacyBypass).some(n => ["img", "script", "button", "form", "input", "select", "textarea", "a"].includes(n.tagName)),
+		false,
+		"delegate output section must be strictly text-only with no mutating controls",
+	);
+
+	const scoped = render({
+		harness: "codex",
+		cli_version: null,
+		permission_posture: "scoped",
+		error_class: null,
+		session_id: null,
+		transcript_path: "scoped.1.delegate.ndjson",
+		transcript_sha256: "b".repeat(64),
+		usage: {
+			input_tokens: 100,
+			cached_input_tokens: 300,
+			cache_write_tokens: 0,
+			output_tokens: 50,
+			model: "codex-mini",
+			model_source: "reported",
+		},
+	});
+	const scopedText = textOf(scoped);
+	assert.doesNotMatch(scopedText, /unbounded external effects/i);
+	assert.match(scopedText, /scoped/);
+	assert.match(scopedText, /cache_hit=75%/);
+});

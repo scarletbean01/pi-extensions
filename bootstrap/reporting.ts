@@ -117,11 +117,13 @@ function formatDelegateCacheHit(usage: DelegateEvidence["usage"]): string | unde
 	return `${Math.round((usage.cached_input_tokens / total) * 100)}%`;
 }
 
+const clipSingleLine = (text: string, max = 120) => clip(text.replace(/[\u0000-\u001f\u007f]+/g, " "), max);
+
 function formatDelegateUsage(usage: DelegateEvidence["usage"]): string {
 	const count = (value: number | null) => value === null ? "unavailable" : String(value);
 	const model = usage.model === null
 		? "unavailable"
-		: `${usage.model}${usage.model_source ? ` (${usage.model_source})` : ""}`;
+		: `${clipSingleLine(usage.model, 120)}${usage.model_source ? ` (${usage.model_source})` : ""}`;
 	const cacheHit = formatDelegateCacheHit(usage);
 	return [
 		`input=${count(usage.input_tokens)}`,
@@ -134,13 +136,14 @@ function formatDelegateUsage(usage: DelegateEvidence["usage"]): string {
 }
 
 function delegateEvidenceBadge(ev: DelegateEvidence): string {
+	const cliVersion = ev.cli_version === null ? "unavailable" : clipSingleLine(ev.cli_version, 80);
 	const extras = [
 		`delegate=${ev.harness}`,
-		`cli_version=${ev.cli_version ?? "unavailable"}`,
+		`cli_version=${cliVersion}`,
 		`posture=${ev.permission_posture}${isBypassDelegate(ev) ? " (unbounded external effects)" : ""}`,
 		`error_class=${ev.error_class ?? "none"}`,
-		...(ev.session_id ? [`session_id=${clip(ev.session_id, 80)}`] : []),
-		`transcript=${clip(ev.transcript_path, 120)} (sha256=${ev.transcript_sha256})`,
+		...(ev.session_id ? [`session_id=${clipSingleLine(ev.session_id, 80)}`] : []),
+		`transcript=${clipSingleLine(ev.transcript_path, 120)} (sha256=${ev.transcript_sha256})`,
 		`usage: ${formatDelegateUsage(ev.usage)}`,
 	];
 	return ` [${extras.join("; ")}]`;
@@ -148,9 +151,11 @@ function delegateEvidenceBadge(ev: DelegateEvidence): string {
 
 function formatDelegateEvidenceLines(ev: DelegateEvidence): string[] {
 	const bypassNote = isBypassDelegate(ev) ? " — unbounded external effects" : "";
+	const cliVersion = ev.cli_version === null ? "unavailable" : clipSingleLine(ev.cli_version, 80);
+	const sessionId = ev.session_id ? `; session_id=${clipSingleLine(ev.session_id, 80)}` : "";
 	return [
-		`Delegate: harness=${ev.harness}; cli_version=${ev.cli_version ?? "unavailable"}; posture=${ev.permission_posture}${bypassNote}${ev.session_id ? `; session_id=${ev.session_id}` : ""}; error_class=${ev.error_class ?? "none"}`,
-		`Transcript: ${ev.transcript_path} (sha256=${ev.transcript_sha256})`,
+		`Delegate: harness=${ev.harness}; cli_version=${cliVersion}; posture=${ev.permission_posture}${bypassNote}${sessionId}; error_class=${ev.error_class ?? "none"}`,
+		`Transcript: ${clipSingleLine(ev.transcript_path, 120)} (sha256=${ev.transcript_sha256})`,
 		`Usage: ${formatDelegateUsage(ev.usage)}`,
 	];
 }

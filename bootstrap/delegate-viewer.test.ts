@@ -1,13 +1,78 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { createManagerAuthority, factoryOperations } from "../factory/operations.ts";
+import { nodeOutputSnapshot } from "../factory/viewer/output.ts";
+import { createViewerReader } from "../factory/viewer/server.ts";
+import type { DelegateEvidence } from "./delegate-evidence.ts";
 import { BootstrapService } from "./lifecycle.ts";
-import { atomicJson, expectationFor, parseCompletion, parseWorkerReady, processAlive, readJson, readyPath, resultPath } from "./session-store.ts";
+import { atomicJson, completionRecord, dispositionPath, dispositionRecord, expectationFor, parseCompletion, parseWorkerReady, processAlive, readJson, readyPath, resultPath, type WorkerConfig } from "./session-store.ts";
 import { serviceFixture } from "./test-support/chain-fixture.ts";
 import { verifyReadOnlyViewer } from "./test-support/factory-viewer-fixture.ts";
+
+interface ViewerDelegateUsage {
+	input_tokens: number | null;
+	cached_input_tokens: number | null;
+	cache_write_tokens: number | null;
+	output_tokens: number | null;
+	model: string | null;
+	model_source: string | null;
+}
+
+interface ViewerDelegateProjection {
+	harness: string;
+	cli_version: string | null;
+	session_id: string | null;
+	permission_posture: string;
+	unbounded_external_effects?: boolean;
+	error_class: string | null;
+	transcript_path: string;
+	transcript_sha256: string;
+	usage: ViewerDelegateUsage;
+}
+
+interface ViewerInspectNode {
+	id: string;
+	kind?: string;
+	kind_explanation?: string;
+	delegate?: {
+		harness?: string;
+		permission_posture?: string;
+		unbounded_external_effects?: boolean;
+	};
+}
+
+interface ViewerInspectResponse {
+	definition: {
+		nodes: ViewerInspectNode[];
+	};
+}
+
+interface ViewerOutputAttempt {
+	evidence?: string;
+	disposition_state?: string;
+	delegate?: ViewerDelegateProjection;
+}
+
+interface ViewerOutputResponse {
+	attempts?: ViewerOutputAttempt[];
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null;
+}
+
+function isInspectResponse(value: unknown): value is ViewerInspectResponse {
+	if (!isRecord(value) || !isRecord(value.definition)) return false;
+	return Array.isArray(value.definition.nodes);
+}
+
+function isOutputResponse(value: unknown): value is ViewerOutputResponse {
+	if (!isRecord(value)) return false;
+	return value.attempts === undefined || Array.isArray(value.attempts);
+}
 
 const sessionModel = { provider: "test-provider", id: "test-model", thinkingLevel: "medium" as const };
 const supportsDelegateTranscripts = () => existsSync("/proc/self/fd");
@@ -152,32 +217,37 @@ test("viewer inspect and output expose delegate posture, unbounded external effe
 			// Inspect v1 (scoped)
 			const inspectV1Res = await fetch(`${viewer.url}/api/factories/${encodeURIComponent(published.factory_id)}/inspect?version=v1`);
 			assert.equal(inspectV1Res.status, 200);
-			const inspectV1 = await inspectV1Res.json() as any;
-			const nodeV1 = inspectV1.definition.nodes.find((n: any) => n.id === "worker");
+			const inspectV1Raw: unknown = await inspectV1Res.json();
+			assert.ok(isInspectResponse(inspectV1Raw), "inspect v1 response must include definition.nodes");
+			const nodeV1 = inspectV1Raw.definition.nodes.find(n => n.id === "worker");
+			assert.ok(nodeV1, "inspect v1 must include worker node");
 			assert.equal(nodeV1.kind, "delegate");
-			assert.equal(nodeV1.delegate.harness, "claude");
-			assert.equal(nodeV1.delegate.permission_posture, "scoped");
-			assert.equal(nodeV1.delegate.unbounded_external_effects, undefined);
+			assert.equal(nodeV1.delegate?.harness, "claude");
+			assert.equal(nodeV1.delegate?.permission_posture, "scoped");
+			assert.equal(nodeV1.delegate?.unbounded_external_effects, undefined);
 
 			// Inspect v2 (bypass)
 			const inspectV2Res = await fetch(`${viewer.url}/api/factories/${encodeURIComponent(published.factory_id)}/inspect?version=v2`);
 			assert.equal(inspectV2Res.status, 200);
-			const inspectV2 = await inspectV2Res.json() as any;
-			const nodeV2 = inspectV2.definition.nodes.find((n: any) => n.id === "worker");
+			const inspectV2Raw: unknown = await inspectV2Res.json();
+			assert.ok(isInspectResponse(inspectV2Raw), "inspect v2 response must include definition.nodes");
+			const nodeV2 = inspectV2Raw.definition.nodes.find(n => n.id === "worker");
+			assert.ok(nodeV2, "inspect v2 must include worker node");
 			assert.equal(nodeV2.kind, "delegate");
-			assert.equal(nodeV2.delegate.harness, "claude");
-			assert.equal(nodeV2.delegate.permission_posture, "bypass");
-			assert.equal(nodeV2.delegate.unbounded_external_effects, true);
-			assert.match(nodeV2.kind_explanation, /unbounded external effects/i);
+			assert.equal(nodeV2.delegate?.harness, "claude");
+			assert.equal(nodeV2.delegate?.permission_posture, "bypass");
+			assert.equal(nodeV2.delegate?.unbounded_external_effects, true);
+			assert.match(nodeV2.kind_explanation ?? "", /unbounded external effects/i);
 
 			// Attempt output (bypass, completed)
 			const outRes = await fetch(`${viewer.url}/api/factories/${encodeURIComponent(published.factory_id)}/output?node=worker`);
 			assert.equal(outRes.status, 200);
 			const rawOutText = await outRes.text();
 			assert.equal(rawOutText.includes(transcriptSentinel), false, "viewer output must not inline transcript contents");
-			const out = JSON.parse(rawOutText) as any;
-			assert.ok(Array.isArray(out.attempts) && out.attempts.length >= 1, `expected attempts array, got: ${JSON.stringify(out)}`);
-			const att = out.attempts[0];
+			const outRaw: unknown = JSON.parse(rawOutText);
+			assert.ok(isOutputResponse(outRaw), "output response must be an object");
+			assert.ok(Array.isArray(outRaw.attempts) && outRaw.attempts.length >= 1, `expected attempts array, got: ${JSON.stringify(outRaw)}`);
+			const att = outRaw.attempts[0]!;
 			assert.ok(att.delegate, "output attempt must include projected delegate evidence");
 			assert.equal(att.delegate.harness, "claude");
 			assert.equal(att.delegate.cli_version, "1.9.0");
@@ -192,4 +262,232 @@ test("viewer inspect and output expose delegate posture, unbounded external effe
 			assert.equal(att.delegate.usage.cache_write_tokens, null);
 		},
 	);
+});
+
+test("nodeOutputSnapshot projects disposition delegate evidence, legacy bypass flag, scoped result, and null usage", async t => {
+	const f = serviceFixture(t, ["builder"]);
+	const bin = join(f.root, "delegate-bin");
+	mkdirSync(bin, { recursive: true });
+	installFakeDelegateHarness(bin);
+	const statePath = join(f.root, "factories.sqlite");
+	const coordinationPath = join(f.root, "factory-coordination.sqlite");
+	const delegateEnv = {
+		...process.env,
+		PATH: `${bin}:${dirname(process.execPath)}:${process.env.PATH ?? ""}`,
+		PI_BOOTSTRAP_TEST_DELEGATE: "1",
+		PI_COMS_DIR: join(f.root, "coms"),
+		BOOTSTRAP_SCRIPT: join(f.cwd, "script.json"),
+	};
+	const service = new BootstrapService({
+		exec: async () => { throw new Error("headless delegate factory must not contact Host"); },
+		extensionDir: dirname(dirname(fileURLToPath(import.meta.url))),
+		stateDir: f.stateDir,
+		home: f.home,
+		pollMs: 5,
+		env: delegateEnv,
+	});
+	const ops = () => factoryOperations(statePath, service, { coordinationPath });
+
+	const published = ops()({
+		action: "publish",
+		name: "delegate-proj-fac",
+		draft: {
+			project_cwd: f.cwd,
+			topology: "graph" as const,
+			task: "Project delegate evidence cases",
+			agents: [
+				{
+					node_id: "failed_bypass",
+					kind: "delegate" as const,
+					sub_task: "Run legacy bypass delegate",
+					delegate: {
+						harness: "claude" as const,
+						model: "claude-sonnet-4",
+						permission_posture: "bypass" as const,
+						revision: "fresh" as const,
+						inactivity_s: 60,
+					},
+				},
+				{
+					node_id: "scoped_ok",
+					kind: "delegate" as const,
+					sub_task: "Run scoped delegate",
+					delegate: {
+						harness: "codex" as const,
+						model: "codex-mini",
+						permission_posture: "scoped" as const,
+						revision: "fresh" as const,
+						inactivity_s: 60,
+					},
+				},
+			],
+		},
+		sessionModel,
+	});
+
+	const authority = createManagerAuthority({ pi_session_id: "del-proj-mgr" });
+	ops()({ action: "resume", factory_id: published.factory_id, authority });
+	ops()({ action: "submit", factory_id: published.factory_id, reference: "del-proj-1", brief: "Check projections", authority });
+
+	const realLaunch = service.launchFromDefinition.bind(service);
+	service.launchFromDefinition = options => realLaunch({
+		...options,
+		beforeRelease: (manifest, mark) => {
+			atomicJson(join(f.cwd, "script.json"), { sessionDir: manifest.session_dir, lines: [], exitCode: 1 });
+			return options.beforeRelease(manifest, mark);
+		},
+	});
+
+	const launch = await ops()({ action: "launch", factory_id: published.factory_id, authority });
+	const sessionDir = launch.manifest.session_dir;
+	t.after(() => {
+		for (const entry of launch.manifest.pane_manifest) {
+			const rPath = readyPath(sessionDir, entry.instance_id);
+			if (!existsSync(rPath)) continue;
+			const ready = parseWorkerReady(readJson(rPath));
+			if (processAlive(ready)) {
+				try { process.kill(ready.pid, "SIGKILL"); } catch { /* ignore */ }
+			}
+		}
+	});
+
+	const deadline = Date.now() + 5000;
+	for (const entry of launch.manifest.pane_manifest) {
+		const rPath = readyPath(sessionDir, entry.instance_id);
+		while (existsSync(rPath) && processAlive(parseWorkerReady(readJson(rPath))) && Date.now() < deadline) {
+			await new Promise(resolve => setTimeout(resolve, 25));
+		}
+	}
+
+	const shaBypass = "1".repeat(64);
+	const shaScoped = "2".repeat(64);
+	const failedEntry = launch.manifest.pane_manifest.find(e => e.node_id === "failed_bypass")!;
+	const scopedEntry = launch.manifest.pane_manifest.find(e => e.node_id === "scoped_ok")!;
+
+	// Legacy bypass disposition: permission_posture is "bypass" with unbounded_external_effects omitted.
+	// Remove any completion written by the stub harness so the viewer takes the disposition branch.
+	rmSync(resultPath(sessionDir, failedEntry.instance_id), { force: true });
+	const legacyBypassEvidence: DelegateEvidence = {
+		version: 1,
+		harness: "claude",
+		cli_version: "1.8.0",
+		session_id: "sess-auth-fail",
+		transcript_path: "failed_bypass.1.delegate.ndjson",
+		transcript_sha256: shaBypass,
+		usage: {
+			input_tokens: null,
+			cached_input_tokens: null,
+			cache_write_tokens: null,
+			output_tokens: null,
+			model: null,
+			model_source: null,
+		},
+		error_class: "authentication",
+		permission_posture: "bypass",
+	};
+	atomicJson(
+		dispositionPath(sessionDir, failedEntry.instance_id),
+		dispositionRecord(
+			{
+				task_id: launch.manifest.task_id,
+				node_id: failedEntry.node_id,
+				persona_name: failedEntry.persona_name,
+				attempt_id: failedEntry.attempt_id,
+				instance_id: failedEntry.instance_id,
+			},
+			"needs_attention",
+			"Authentication failed before completion.",
+			[],
+			"2026-12-14T10:00:00.000Z",
+			undefined,
+			legacyBypassEvidence,
+		),
+	);
+
+	// Scoped completion with unbounded_external_effects absent and all usage fields null.
+	const scopedEvidence: DelegateEvidence = {
+		version: 1,
+		harness: "codex",
+		cli_version: null,
+		session_id: null,
+		transcript_path: "scoped_ok.1.delegate.ndjson",
+		transcript_sha256: shaScoped,
+		usage: {
+			input_tokens: null,
+			cached_input_tokens: null,
+			cache_write_tokens: null,
+			output_tokens: null,
+			model: null,
+			model_source: null,
+		},
+		error_class: null,
+		permission_posture: "scoped",
+	};
+	const scopedConfig = readJson<WorkerConfig>(join(sessionDir, `${scopedEntry.instance_id}.config.json`));
+	atomicJson(
+		resultPath(sessionDir, scopedEntry.instance_id),
+		completionRecord(
+			scopedConfig,
+			{ agent_name: scopedEntry.persona_name, node_id: scopedEntry.node_id, status: "success", summary: "scoped finished", detail: "Done." },
+			"sent",
+			"2026-12-14T10:01:00.000Z",
+			undefined,
+			scopedEvidence,
+		),
+	);
+
+	const reader = createViewerReader({
+		statePath,
+		coordinationPath,
+		env: { ...delegateEnv, PI_BOOTSTRAP_STATE_DIR: f.stateDir, PI_FACTORY_COORDINATION_DIR: f.root },
+		home: f.home,
+	});
+	const { inspection, releases } = reader.inspectLive(published.factory_id);
+
+	// Failed/blocked disposition path with authentication error + legacy bypass derivation
+	const failedOutcome = nodeOutputSnapshot(published.factory_id, "failed_bypass", inspection, releases);
+	assert.equal(failedOutcome.kind, "ok");
+	assert.ok(isOutputResponse(failedOutcome.body));
+	assert.ok(Array.isArray(failedOutcome.body.attempts) && failedOutcome.body.attempts.length >= 1);
+	const failedAtt = failedOutcome.body.attempts[0]!;
+	assert.equal(failedAtt.disposition_state, "needs_attention");
+	assert.ok(failedAtt.delegate, "disposition attempt must include projected delegate evidence");
+	assert.equal(failedAtt.delegate.harness, "claude");
+	assert.equal(failedAtt.delegate.error_class, "authentication");
+	assert.equal(failedAtt.delegate.permission_posture, "bypass");
+	assert.equal(failedAtt.delegate.unbounded_external_effects, true, "legacy bypass without flag must still derive true");
+	assert.equal(failedAtt.delegate.transcript_path, "failed_bypass.1.delegate.ndjson");
+	assert.equal(failedAtt.delegate.transcript_sha256, shaBypass);
+	assert.deepEqual(failedAtt.delegate.usage, {
+		input_tokens: null,
+		cached_input_tokens: null,
+		cache_write_tokens: null,
+		output_tokens: null,
+		model: null,
+		model_source: null,
+	});
+
+	// Scoped completion path with unbounded_external_effects absent and null usage preserved
+	const scopedOutcome = nodeOutputSnapshot(published.factory_id, "scoped_ok", inspection, releases);
+	assert.equal(scopedOutcome.kind, "ok");
+	assert.ok(isOutputResponse(scopedOutcome.body));
+	assert.ok(Array.isArray(scopedOutcome.body.attempts) && scopedOutcome.body.attempts.length >= 1);
+	const scopedAtt = scopedOutcome.body.attempts[0]!;
+	assert.ok(scopedAtt.delegate, "scoped attempt must include projected delegate evidence");
+	assert.equal(scopedAtt.delegate.harness, "codex");
+	assert.equal(scopedAtt.delegate.cli_version, null);
+	assert.equal(scopedAtt.delegate.session_id, null);
+	assert.equal(scopedAtt.delegate.permission_posture, "scoped");
+	assert.equal(scopedAtt.delegate.unbounded_external_effects, undefined);
+	assert.equal(scopedAtt.delegate.error_class, null);
+	assert.equal(scopedAtt.delegate.transcript_path, "scoped_ok.1.delegate.ndjson");
+	assert.equal(scopedAtt.delegate.transcript_sha256, shaScoped);
+	assert.deepEqual(scopedAtt.delegate.usage, {
+		input_tokens: null,
+		cached_input_tokens: null,
+		cache_write_tokens: null,
+		output_tokens: null,
+		model: null,
+		model_source: null,
+	});
 });
