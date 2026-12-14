@@ -4,7 +4,7 @@ import { isAbsolute } from "node:path";
 export const DELEGATE_VERSION = 12;
 export const DELEGATE_EXTENSIONS = Object.freeze({ delegate_evidence: 1 as const });
 export type RunnerKind = "agent" | "command" | "delegate";
-export const DELEGATE_ERROR_CLASSES = ["auth", "network", "rate-limit", "configuration", "stall", "deadline", "protocol"] as const;
+export const DELEGATE_ERROR_CLASSES = ["authentication", "network", "rate-limit", "configuration", "stall", "deadline", "protocol"] as const;
 export type DelegateErrorClass = typeof DELEGATE_ERROR_CLASSES[number];
 
 export function isDelegateErrorClass(value: unknown): value is DelegateErrorClass {

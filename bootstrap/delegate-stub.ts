@@ -26,7 +26,8 @@ const text = (value: unknown) => typeof value === "string" && value.length > 0 ?
 function classifyReportedError(value: string): DelegateErrorClass {
 	if (isDelegateErrorClass(value)) return value;
 	switch (value) {
-		case "authentication": return "auth";
+		case "auth":
+		case "auth_error": return "authentication";
 		case "rate_limit": return "rate-limit";
 		case "config": return "configuration";
 		default: return "protocol";

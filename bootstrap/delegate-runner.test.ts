@@ -601,6 +601,8 @@ tracerTest("a failed or missing terminal event is a failure even when the harnes
 for (const [label, fields, errorClass] of [
 	["success with error flag", { is_error: true }, "protocol"],
 	["failed turn on exit zero", { subtype: "failed" }, "protocol"],
+	["short auth error alias", { is_error: true, error_class: "auth" }, "authentication"],
+	["auth_error alias", { is_error: true, error_class: "auth_error" }, "authentication"],
 	["unknown harness error", { error_class: "unknown-vendor-error" }, "protocol"],
 ] as const) {
 	tracerTest(label, t => {
@@ -644,7 +646,7 @@ tracerTest("an unrecognized interactive prompt leaves stall evidence", t => {
 });
 
 for (const [label, fields, expectedClass, revisions] of [
-	["authentication failure", { is_error: true, error_class: "authentication" }, "auth", 0],
+	["authentication failure", { is_error: true, error_class: "authentication" }, "authentication", 0],
 	["network failure", { is_error: true, error_class: "network" }, "network", 0],
 	["rate-limit failure", { is_error: true, error_class: "rate_limit" }, "rate-limit", 0],
 	["configuration failure", { is_error: true, error_class: "config" }, "configuration", 0],
