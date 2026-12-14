@@ -1819,7 +1819,7 @@ export default function (pi: ExtensionAPI) {
 					} catch (waitError) {
 						const message = errorMessage(waitError);
 						return response(
-							`Bootstrap ${manifest.status}. task_id: "${manifest.task_id}". Launch succeeded, but waiting for status failed: ${message}\n` +
+							`Bootstrap ${manifest.status}. task_id: "${manifest.task_id}". Launch succeeded, but post-launch status/report failed: ${message}\n` +
 							`The run is still recorded; do NOT call bootstrap_generate again. Check progress with bootstrap_status using task_id "${manifest.task_id}".`,
 							{ ...publicManifest(manifest), wait_error: message },
 							true,

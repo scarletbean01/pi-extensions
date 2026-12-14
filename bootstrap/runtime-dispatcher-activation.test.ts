@@ -165,7 +165,7 @@ export default function (pi: any) {
 	assert.doesNotMatch(stdout, /agent_start|tool_execution_start/, "FIFO regression probe must not call a model or launch a Host node");
 });
 
-test("real Pi RPC dry_run activates run tools once and keeps active tool list invariant for plan_id follow-up", { timeout: 30_000 }, async t => {
+test("real Pi RPC dry_run activates run tools once and keeps active tool list invariant through plan_id launch and wait", { timeout: 30_000 }, async t => {
 	const iso = isolatedPiEnvironment();
 	t.after(() => iso.cleanup());
 	if (!gate(t, await probeCommand("pi", ["--version"], iso.env))) return;
@@ -178,17 +178,54 @@ test("real Pi RPC dry_run activates run tools once and keeps active tool list in
 	const logPath = join(iso.root, "dryrun-events.jsonl");
 	const resultPath = join(iso.root, "dryrun-result.json");
 	const bootstrapPath = fileURLToPath(new URL("../bootstrap.ts", import.meta.url));
+	const storePath = fileURLToPath(new URL("../bootstrap/session-store.ts", import.meta.url));
 	const wrapperPath = join(iso.root, "dryrun-wrapper.ts");
 	writeFileSync(wrapperPath, `
-import { appendFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import registerBootstrap from ${JSON.stringify(bootstrapPath)};
+import { atomicJson, completionRecord, readyPath, resultPath as buildResultPath } from ${JSON.stringify(storePath)};
 
 export default function (pi: any) {
   const captured = new Map<string, any>();
+  const tabs: Array<{ tab_id: string; pane_id: string; terminal_id: string; label: string; cwd: string }> = [];
   const wrapped = Object.create(pi);
   wrapped.registerTool = (tool: any) => {
     captured.set(tool.name, tool);
     return pi.registerTool(tool);
+  };
+  wrapped.exec = async (_command: string, args: string[]) => {
+    const ok = (result: unknown) => ({ code: 0, stdout: JSON.stringify({ result }), stderr: "" });
+    if (args[0] === "pane" && args[1] === "get") return ok({ pane: { workspace_id: "w" } });
+    if (args[0] === "tab" && args[1] === "create") {
+      const id = String(tabs.length + 1);
+      const tab = { tab_id: id, pane_id: id, terminal_id: id, label: args[args.indexOf("--label") + 1], cwd: ${JSON.stringify(projectCwd)} };
+      tabs.push(tab);
+      return ok({ tab, root_pane: { pane_id: id, terminal_id: id } });
+    }
+    if (args[0] === "api" && args[1] === "snapshot") return ok({ workspaces: [{ workspace_id: "w" }], tabs, panes: tabs });
+    if (args[0] === "tab" && args[1] === "close") {
+      const index = tabs.findIndex(tab => tab.tab_id === args[2]);
+      if (index !== -1) tabs.splice(index, 1);
+      return ok({});
+    }
+    if (args[0] === "pane" && args[1] === "run") {
+      const [task, instance] = tabs.find(tab => tab.pane_id === args[2])!.label.split(":");
+      const dir = join(${JSON.stringify(projectCwd)}, ".pi", "agent-sessions", task);
+      const config = JSON.parse(readFileSync(join(dir, instance + ".config.json"), "utf8"));
+      const ready = { task_id: task, token: config.token, instance_id: instance, name: instance, pid: process.pid, session_id: instance, endpoint: "/unused", model: "provider/model" };
+      const registryDir = join(config.coms_dir, "projects", config.coms_project, "agents");
+      mkdirSync(registryDir, { recursive: true });
+      atomicJson(join(registryDir, instance + ".json"), ready);
+      atomicJson(readyPath(dir, instance), ready);
+      setTimeout(() => {
+        atomicJson(buildResultPath(dir, instance), completionRecord(config, {
+          node_id: config.node_id, agent_name: config.persona_name, status: "success", summary: "Runtime ok", detail: "",
+        }, "not_required", new Date().toISOString()));
+      }, 20);
+      return ok({});
+    }
+    return ok({});
   };
   registerBootstrap(wrapped);
   pi.on("session_start", (event: any) => {
@@ -197,28 +234,35 @@ export default function (pi: any) {
   pi.registerCommand("probe-dryrun", { handler: async (_args: any, ctx: any) => {
     const before = pi.getActiveTools();
     const gen = captured.get("bootstrap_generate");
+    const launchCtx = { ...ctx, model: { provider: "provider", id: "model" } };
     const dry = await gen.execute("dry-1", {
       topology: "graph",
       task: "Runtime activation probe",
       project_cwd: ${JSON.stringify(projectCwd)},
+      cleanup: "on_success",
+      cleanup_settle_ms: 0,
       dry_run: true,
       agents: [{ node_id: "only", persona: "helper", sub_task: "Inspect" }],
-    }, undefined, undefined, ctx);
+    }, undefined, undefined, launchCtx);
     const afterDry = pi.getActiveTools();
-    const conflict = await gen.execute("conflict-1", {
+    const launch = await gen.execute("launch-1", {
       plan_id: dry.details.plan_id,
-      dry_run: true,
-      wait_ms: 100,
-    }, undefined, undefined, ctx);
-    const afterConflict = pi.getActiveTools();
+      wait_ms: 5000,
+    }, undefined, undefined, launchCtx);
+    const afterLaunchWait = pi.getActiveTools();
+    const launchText = launch.content?.map((p: any) => p.text).join("\\n") ?? "";
     writeFileSync(${JSON.stringify(resultPath)}, JSON.stringify({
       before,
       afterDry,
-      afterConflict,
+      afterLaunchWait,
       dryStatus: dry.details?.status,
       planId: dry.details?.plan_id,
-      conflictIsError: conflict.isError === true,
-      conflictText: conflict.content?.map((p: any) => p.text).join("\\n") ?? "",
+      launchIsError: launch.isError === true,
+      launchStatus: launch.details?.status,
+      launchOutcome: launch.details?.outcome?.state,
+      autoReport: launch.details?.auto_report,
+      reportExists: Boolean(launch.details?.report_json && existsSync(launch.details.report_json)),
+      launchText,
     }));
     return "ok";
   } });
@@ -227,7 +271,7 @@ export default function (pi: any) {
 	const group = spawnGroup("pi", [
 		"--no-extensions", "--no-skills", "--no-prompt-templates", "--no-mcp", "--no-context-files", "--offline", "--no-session", "--mode", "rpc",
 		"-e", wrapperPath,
-	], { cwd: projectCwd, env: { ...iso.env, PI_BOOTSTRAP_HOST: "herdr" } });
+	], { cwd: projectCwd, env: { ...iso.env, HERDR_ENV: "1", HERDR_PANE_ID: "parent", PI_BOOTSTRAP_HOST: "herdr" } });
 	let stdout = "";
 	let stderr = "";
 	group.child.stdout.on("data", data => { stdout += data.toString(); });
@@ -255,8 +299,14 @@ export default function (pi: any) {
 	}
 	assert.ok(!result.afterDry.includes("bootstrap_recover"));
 	assert.ok(!result.afterDry.includes("factory_inspect"));
-	assert.deepEqual(result.afterConflict, result.afterDry, "active tool list must stay invariant after dry_run");
-	assert.equal(result.conflictIsError, true);
-	assert.match(result.conflictText, /dry_run.*wait_ms|wait_ms.*dry_run/i);
+	assert.deepEqual(result.afterLaunchWait, result.afterDry, "active tool list must stay invariant across dry_run -> plan_id launch -> wait");
+	assert.equal(result.launchIsError, false, result.launchText);
+	assert.equal(result.launchStatus, "cleaned", result.launchText);
+	assert.equal(result.launchOutcome, "succeeded", result.launchText);
+	assert.equal(result.autoReport, true, result.launchText);
+	assert.equal(result.reportExists, true, result.launchText);
+	assert.match(result.launchText, /Report saved:/);
+	assert.doesNotMatch(result.launchText, /Next: bootstrap_status with wait_ms/);
+	assert.doesNotMatch(result.launchText, /Use bootstrap_report/);
 	assert.doesNotMatch(stdout, /agent_start|tool_execution_start/, "runtime activation probe must not call a model or launch a Host node");
 });
