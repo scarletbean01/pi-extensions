@@ -1,9 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { execFileSync, spawn } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
 	DEFAULT_BEFORE_REF,
@@ -14,6 +14,7 @@ import {
 	clonePinnedSubRepo,
 	detectGitDirty,
 	finalizeBenchmarkOutput,
+	hasJsonlFiles,
 	isInsidePath,
 	resolveBeforeDir,
 	resolveOutputDir,
@@ -314,6 +315,28 @@ test("finalizeBenchmarkOutput runs redaction before writing metadata, keeps outp
 		assert.equal(called, false);
 		assert.equal(skipRes.finalMetadata.redacted, false);
 		assert.equal(JSON.parse(readFileSync(join(outSkip, "metadata.json"), "utf8")).redacted, false);
+
+		// Case 4: empty output dir (no JSONL files) -> redaction skipped cleanly without error
+		const outEmpty = join(sandbox, "out-empty");
+		mkdirSync(outEmpty, { recursive: true });
+		let emptyCalled = false;
+		const emptyRes = finalizeBenchmarkOutput({
+			outputDir: outEmpty,
+			metadata: { runs: [] },
+			redactScriptPath: "/redact.py",
+			skipRedact: false,
+			runRedact: () => {
+				emptyCalled = true;
+				return { ran: true, skipped: false };
+			},
+		});
+		assert.equal(emptyCalled, false);
+		assert.equal(hasJsonlFiles(outEmpty), false);
+		assert.equal(emptyRes.redactionError, null);
+		const metaEmpty = JSON.parse(readFileSync(join(outEmpty, "metadata.json"), "utf8"));
+		assert.equal(metaEmpty.redacted, false);
+		assert.equal(metaEmpty.redaction_skipped_reason, "no JSONL evidence files found");
+		assert.equal("redaction_error" in metaEmpty, false);
 	} finally {
 		rmSync(sandbox, { recursive: true, force: true });
 	}
@@ -461,9 +484,12 @@ test("main cleans up scratch directory when setup fails (missing P2_BENCH_REPO)"
 	mkdirSync(isolatedTmp, { recursive: true });
 	mkdirSync(outDir, { recursive: true });
 	const scriptPath = fileURLToPath(new URL("./run-p2-benchmark.mjs", import.meta.url));
+	const repoRoot = resolve(dirname(scriptPath), "..", "..", "..");
 	try {
-		assert.throws(
-			() => execFileSync(process.execPath, [scriptPath], {
+		let caught = null;
+		try {
+			execFileSync(process.execPath, [scriptPath], {
+				cwd: repoRoot,
 				env: {
 					...process.env,
 					TMPDIR: isolatedTmp,
@@ -471,11 +497,127 @@ test("main cleans up scratch directory when setup fails (missing P2_BENCH_REPO)"
 					P2_BENCH_REPO: join(sandbox, "missing-repo"),
 					P2_WORKLOADS: "noop",
 				},
+				encoding: "utf8",
 				stdio: "pipe",
-			}),
-		);
+			});
+		} catch (err) {
+			caught = err;
+		}
+		assert.ok(caught, "expected main() to fail with missing P2_BENCH_REPO");
+		assert.notEqual(caught.status, 0);
+		assert.match(String(caught.stderr ?? ""), /git clone|missing-repo|does not exist/i);
 		const leftovers = readdirSync(isolatedTmp).filter((name) => name.startsWith("p2b-"));
 		assert.deepEqual(leftovers, []);
+	} finally {
+		rmSync(sandbox, { recursive: true, force: true });
+	}
+});
+
+test("main handles SIGTERM gracefully by stopping private hc, cleaning scratch dir, and writing truthful metadata", async () => {
+	const sandbox = mkdtempSync(join(tmpdir(), "p2-main-sigterm-"));
+	const binDir = join(sandbox, "bin");
+	const isolatedTmp = join(sandbox, "tmp");
+	const outDir = join(sandbox, "out");
+	const fakeRepo = join(sandbox, "fake-repo");
+	const hcLog = join(sandbox, "hc.log");
+	const hcReady = join(sandbox, "hc.ready");
+	mkdirSync(binDir, { recursive: true });
+	mkdirSync(isolatedTmp, { recursive: true });
+	mkdirSync(outDir, { recursive: true });
+	mkdirSync(fakeRepo, { recursive: true });
+
+	const scriptPath = fileURLToPath(new URL("./run-p2-benchmark.mjs", import.meta.url));
+	const repoRoot = resolve(dirname(scriptPath), "..", "..", "..");
+
+	try {
+		// Initialize tiny local git repo for P2_BENCH_REPO
+		execFileSync("git", ["-C", fakeRepo, "init", "-q"]);
+		execFileSync("git", ["-C", fakeRepo, "config", "user.email", "bench@example.com"]);
+		execFileSync("git", ["-C", fakeRepo, "config", "user.name", "Bench"]);
+		writeFileSync(join(fakeRepo, "README.md"), "fake\n");
+		execFileSync("git", ["-C", fakeRepo, "add", "README.md"]);
+		execFileSync("git", ["-C", fakeRepo, "commit", "-q", "-m", "init"]);
+		const fakeSha = execFileSync("git", ["-C", fakeRepo, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+
+		const fakeHc = join(binDir, "hc");
+		writeFileSync(fakeHc, `#!/usr/bin/env bash
+set -euo pipefail
+echo "$*" >> "$FAKE_HC_LOG"
+case "\${1:-} \${2:-}" in
+  "--version ") echo "hc fake 0.0.0" ;;
+  "server start") touch "$FAKE_HC_READY"; echo '{"ok":true}' ;;
+  "server status") echo '{"running":true}' ;;
+  "server stop") echo '{"stopped":true}' ;;
+  *) echo '{}' ;;
+esac
+`);
+		chmodSync(fakeHc, 0o755);
+
+		const fakePi = join(binDir, "pi");
+		writeFileSync(fakePi, `#!/usr/bin/env bash
+if [[ "\${1:-}" == "--version" ]]; then
+  echo "pi fake 0.0.0"
+  exit 0
+fi
+exec sleep 30
+`);
+		chmodSync(fakePi, 0o755);
+
+		const child = spawn(process.execPath, [scriptPath], {
+			cwd: repoRoot,
+			env: {
+				...process.env,
+				PATH: `${binDir}:${process.env.PATH ?? ""}`,
+				TMPDIR: isolatedTmp,
+				FAKE_HC_LOG: hcLog,
+				FAKE_HC_READY: hcReady,
+				P2_OUTPUT_DIR: outDir,
+				P2_BENCH_REPO: fakeRepo,
+				P2_BENCH_REPO_SHA: fakeSha,
+				P2_WORKLOADS: "model-dispatched",
+				P2_TRIAL_COUNT: "1",
+			},
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+
+		const exitCode = await new Promise((resolveExit, rejectExit) => {
+			let stderr = "";
+			child.stderr.on("data", (d) => (stderr += d.toString()));
+			const deadline = Date.now() + 10000;
+			const poll = setInterval(() => {
+				if (existsSync(hcReady)) {
+					clearInterval(poll);
+					setTimeout(() => child.kill("SIGTERM"), 100);
+				} else if (Date.now() > deadline) {
+					clearInterval(poll);
+					child.kill("SIGKILL");
+					rejectExit(new Error(`Timed out waiting for fake hc start. stderr=${stderr}`));
+				}
+			}, 25);
+			child.on("exit", (code) => {
+				clearInterval(poll);
+				resolveExit(code);
+			});
+			child.on("error", (err) => {
+				clearInterval(poll);
+				rejectExit(err);
+			});
+		});
+
+		assert.equal(exitCode, 143);
+		const hcCalls = readFileSync(hcLog, "utf8").trim().split("\n");
+		assert.ok(hcCalls.includes("server start --json"), `expected server start in ${hcCalls}`);
+		assert.ok(hcCalls.includes("server status --json"), `expected server status in ${hcCalls}`);
+		assert.ok(hcCalls.includes("server stop --json"), `expected server stop in ${hcCalls}`);
+
+		const leftovers = readdirSync(isolatedTmp).filter((name) => name.startsWith("p2b-"));
+		assert.deepEqual(leftovers, []);
+
+		const meta = JSON.parse(readFileSync(join(outDir, "metadata.json"), "utf8"));
+		assert.equal(meta.interrupted_by, "SIGTERM");
+		assert.equal(meta.redacted, false);
+		assert.equal(meta.redaction_skipped_reason, "no JSONL evidence files found");
+		assert.equal("redaction_error" in meta, false);
 	} finally {
 		rmSync(sandbox, { recursive: true, force: true });
 	}

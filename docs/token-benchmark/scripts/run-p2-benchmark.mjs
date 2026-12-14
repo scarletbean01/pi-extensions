@@ -144,30 +144,41 @@ export async function runWithPrivateHc({ env, startHc = startPrivateHc, stopHc =
 	}
 }
 
+export function hasJsonlFiles(dir) {
+	return existsSync(dir) && globSync("**/*.jsonl", { cwd: dir }).length > 0;
+}
+
 export function finalizeBenchmarkOutput({
 	outputDir,
 	metadata,
 	redactScriptPath,
 	skipRedact = false,
 	scratchRoot = null,
+	hasJsonl = hasJsonlFiles,
 	runRedact = runRedaction,
 	writeFile = writeFileSync,
 	rm = rmSync,
 }) {
 	let redacted = false;
 	let redactionError = null;
+	let redactionSkippedReason = null;
 	if (!skipRedact) {
-		try {
-			const res = runRedact({ scriptPath: redactScriptPath, outputDir, skip: false });
-			redacted = Boolean(res?.ran);
-		} catch (err) {
-			redactionError = err instanceof Error ? err.message : String(err);
-			console.error(`Redaction failed for ${outputDir}: ${redactionError}`);
+		if (!hasJsonl(outputDir)) {
+			redactionSkippedReason = "no JSONL evidence files found";
+		} else {
+			try {
+				const res = runRedact({ scriptPath: redactScriptPath, outputDir, skip: false });
+				redacted = Boolean(res?.ran);
+			} catch (err) {
+				redactionError = err instanceof Error ? err.message : String(err);
+				console.error(`Redaction failed for ${outputDir}: ${redactionError}`);
+			}
 		}
 	}
 	const finalMetadata = {
 		...metadata,
 		redacted,
+		...(redactionSkippedReason ? { redaction_skipped_reason: redactionSkippedReason } : {}),
 		...(redactionError ? { redaction_error: redactionError } : {}),
 	};
 	writeFile(join(outputDir, "metadata.json"), JSON.stringify(finalMetadata, null, 2));
@@ -434,6 +445,18 @@ async function main() {
 	const outputDir = resolveOutputDir({ env: process.env, committedEvidenceRoot: COMMITTED_EVIDENCE_ROOT, repoRoot: AFTER_DIR });
 	mkdirSync(outputDir, { recursive: true });
 
+	const shutdownController = new AbortController();
+	let interruptedSignal = null;
+	const onSignal = (sig) => {
+		if (interruptedSignal) return;
+		interruptedSignal = sig;
+		console.error(`Received ${sig}; stopping active child/hc servers, redacting copied evidence, and cleaning scratch directory...`);
+		shutdownController.abort(new Error(`Interrupted by ${sig}`));
+	};
+	process.on("SIGINT", onSignal);
+	process.on("SIGTERM", onSignal);
+
+	try {
 	await withScratchDir({}, async (ROOT) => {
 	const REPO_DIR = join(ROOT, "repo");
 	const { dir: BEFORE_DIR, extracted: extractedBefore } = resolveBeforeDir({
@@ -522,20 +545,34 @@ console.log(JSON.stringify({
 		const req = buildRequest(workload, trialNum, variant, REPO_DIR);
 		const t0 = Date.now();
 		const stdout = await runWithPrivateHc({ env }, async () => {
+			if (shutdownController.signal.aborted) {
+				throw shutdownController.signal.reason;
+			}
 			return await new Promise((resolvePromise, reject) => {
 				const p = spawn(process.execPath, ["--input-type=module", "-e", runnerCode, extDir, JSON.stringify(req)], { env, cwd: REPO_DIR, stdio: ["ignore", "pipe", "pipe"] });
 				let out = "", err = "";
+				let settled = false;
+				const finish = (fn, val) => {
+					if (settled) return;
+					settled = true;
+					clearTimeout(timer);
+					shutdownController.signal.removeEventListener("abort", onAbort);
+					fn(val);
+				};
+				const onAbort = () => {
+					if (p.exitCode === null && !p.killed) p.kill("SIGTERM");
+					finish(reject, shutdownController.signal.reason);
+				};
 				p.stdout.on("data", (d) => (out += d.toString()));
 				p.stderr.on("data", (d) => (err += d.toString()));
-				const timer = setTimeout(() => { p.kill("SIGKILL"); reject(new Error(`Timeout in ${variant}/${workload}/t${trialNum}: ${err}`)); }, 150000);
+				const timer = setTimeout(() => { p.kill("SIGKILL"); finish(reject, new Error(`Timeout in ${variant}/${workload}/t${trialNum}: ${err}`)); }, 150000);
+				shutdownController.signal.addEventListener("abort", onAbort, { once: true });
 				p.on("exit", (code) => {
-					clearTimeout(timer);
-					if (code !== 0) reject(new Error(`Exit ${code} in ${variant}/${workload}/t${trialNum}: ${err}\n${out}`));
-					else resolvePromise(out.trim().split("\n").pop());
+					if (code !== 0) finish(reject, new Error(`Exit ${code} in ${variant}/${workload}/t${trialNum}: ${err}\n${out}`));
+					else finish(resolvePromise, out.trim().split("\n").pop());
 				});
 				p.on("error", (errObj) => {
-					clearTimeout(timer);
-					reject(errObj);
+					finish(reject, errObj);
 				});
 			});
 		});
@@ -579,6 +616,9 @@ console.log(JSON.stringify({
 		let lastText = "";
 
 		await runWithPrivateHc({ env }, async () => {
+			if (shutdownController.signal.aborted) {
+				throw shutdownController.signal.reason;
+			}
 			const proc = spawn("pi", [
 				"--no-extensions", "--no-skills", "--no-prompt-templates", "--no-mcp",
 				"--no-context-files", "--offline", "--model", "openai/gpt-6.1-terra", "--thinking", "low",
@@ -592,7 +632,20 @@ console.log(JSON.stringify({
 			const rl = readline.createInterface({ input: proc.stdout });
 			try {
 				await new Promise((resolvePromise, reject) => {
-					const timer = setTimeout(() => { proc.kill("SIGKILL"); reject(new Error(`Parent timeout ${variant}/md/t${trialNum}: ${stderr}`)); }, 180000);
+					let settled = false;
+					const finish = (fn, val) => {
+						if (settled) return;
+						settled = true;
+						clearTimeout(timer);
+						shutdownController.signal.removeEventListener("abort", onAbort);
+						fn(val);
+					};
+					const onAbort = () => {
+						if (proc.exitCode === null && !proc.killed) proc.kill("SIGTERM");
+						finish(reject, shutdownController.signal.reason);
+					};
+					const timer = setTimeout(() => { proc.kill("SIGKILL"); finish(reject, new Error(`Parent timeout ${variant}/md/t${trialNum}: ${stderr}`)); }, 180000);
+					shutdownController.signal.addEventListener("abort", onAbort, { once: true });
 					rl.on("line", (line) => {
 						try {
 							const msg = JSON.parse(line);
@@ -601,23 +654,22 @@ console.log(JSON.stringify({
 								if (txt) lastText = txt;
 							}
 							if (msg.type === "agent_end") {
-								clearTimeout(timer);
-								resolvePromise();
+								finish(resolvePromise);
 							}
 						} catch {}
 					});
 					proc.on("exit", (code) => {
-						clearTimeout(timer);
-						if (code !== 0 && code !== null) reject(new Error(`Parent exited ${code}: ${stderr}`));
-						else resolvePromise();
+						if (code !== 0 && code !== null) finish(reject, new Error(`Parent exited ${code}: ${stderr}`));
+						else finish(resolvePromise);
 					});
 					proc.on("error", (err) => {
-						clearTimeout(timer);
-						reject(err);
+						finish(reject, err);
 					});
 					proc.stdin.write(JSON.stringify({ id: "md-1", type: "prompt", message: prompt }) + "\n");
 				});
-				await new Promise((r) => setTimeout(r, 1500));
+				if (!shutdownController.signal.aborted) {
+					await new Promise((r) => setTimeout(r, 1500));
+				}
 			} finally {
 				rl.close();
 				if (proc.exitCode === null && !proc.killed) {
@@ -644,6 +696,9 @@ console.log(JSON.stringify({
 		for (const workload of workloads) {
 			for (const [trialNum, variants] of schedule) {
 				for (const variant of variants) {
+					if (shutdownController.signal.aborted) {
+						throw shutdownController.signal.reason;
+					}
 					if (workload === "model-dispatched") {
 						runs.push(await runModelDispatchedTrial(variant, trialNum));
 					} else {
@@ -654,7 +709,9 @@ console.log(JSON.stringify({
 		}
 	} catch (err) {
 		primaryError = err;
-		throw err;
+		if (!interruptedSignal) {
+			throw err;
+		}
 	} finally {
 		finalized = finalizeBenchmarkOutput({
 			outputDir,
@@ -673,6 +730,7 @@ console.log(JSON.stringify({
 				thinking: "low",
 				workloads,
 				schedule: scheduleLabel,
+				...(interruptedSignal ? { interrupted_by: interruptedSignal } : {}),
 				runs,
 			},
 			redactScriptPath: REDACT_SCRIPT,
@@ -684,8 +742,16 @@ console.log(JSON.stringify({
 		}
 	}
 
+	if (interruptedSignal) {
+		process.exitCode = interruptedSignal === "SIGINT" ? 130 : 143;
+		return;
+	}
 	console.log(`Done. Redacted=${finalized.finalMetadata.redacted}. Evidence saved to: ${outputDir}`);
 	});
+	} finally {
+		process.off("SIGINT", onSignal);
+		process.off("SIGTERM", onSignal);
+	}
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
