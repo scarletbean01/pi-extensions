@@ -229,6 +229,18 @@ test("reload keeps lifecycle tools for a valid local-only run, but not cleaned o
 	assert.deepEqual(reloaded.active, ["read", "other_active", "bootstrap_generate"]);
 });
 
+test("startup ignores cleaned-only local manifests without activating run tools", async t => {
+	const f = dispatcherFixture(t);
+	const cleaned = await f.service.generate({ topology: "team", task: "Cleaned local-only run", project_cwd: f.cwd,
+		agents: [{ persona: "builder", sub_task: "Inspect" }] }, { provider: "provider", id: "model" });
+	await f.service.cleanup(cleaned.task_id);
+	unlinkSync(join(f.stateDir, `${cleaned.task_id}.json`));
+	const restored = ["read", "other_active", "bootstrap_status", "bootstrap_report", "bootstrap_cancel", "bootstrap_cleanup"];
+	const idle = f.load(f.cwd, restored);
+	await idle.start();
+	assert.deepEqual(idle.active, ["read", "other_active", "bootstrap_generate"]);
+});
+
 test("factory discovery ignores deleted factories, while commands explicitly activate tools", async t => {
 	const f = dispatcherFixture(t);
 	const ops = factoryOperations(defaultFactoryStorePath(), f.service);
