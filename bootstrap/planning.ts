@@ -5,7 +5,6 @@
  * Planning never touches Host terminals or mutates run session directories; it hands prepared
  * launch data (`PreparedPlan` / `PreparedLaunchData`) — never `PlanPreview` — to `launch.ts`.
  */
-import { execFileSync } from "node:child_process";
 import { constants as bufferConstants } from "node:buffer";
 import { createHash, randomBytes } from "node:crypto";
 import { accessSync, constants, existsSync, lstatSync, mkdirSync, realpathSync, readdirSync, rmSync, statSync } from "node:fs";
@@ -16,10 +15,16 @@ import { DEFAULT_CANCEL_GRACE_MS, DEFAULT_DEPENDENCY_WAIT_MS, DEFAULT_LIVENESS_M
 import { mergeBriefConstraints, type LearnedConstraintsSnapshot, type LearnedConstraintsSummary } from "./constraints.ts";
 import { canonicalJson, resolvePublishableRequiredArtifactPath, resolveStandaloneRequiredArtifactPath, validateOutputContractSyntax, type OutputContract } from "./contracts.ts";
 import { planDecisions, validateGraphLimits, type DecisionPlan, type PlannedDecision, type RequestedDecision } from "./decisions.ts";
-import { checkClaudePreflight, type ClaudePreflightResult } from "./delegate-claude.ts";
+import {
+	DELEGATE_HARNESS_CAPABILITIES,
+	getDelegateHarnessEntry,
+	probeDelegatePreflight,
+	type DelegateHarnessEntry,
+	type DelegatePreflightResult,
+} from "./delegate-adapters.ts";
 import { resolveStubDelegateCapabilities, STUB_DELEGATE_FLAG, stubDelegateAdapter } from "./delegate-stub.ts";
 import { requireDelegateTranscripts } from "./delegate-transcript.ts";
-import { CLAUDE_DELEGATE_CAPABILITIES, normalizeDelegateConfig, type DelegateConfig, type DelegatePlanOptions } from "./delegate-config.ts";
+import { normalizeDelegateConfig, type DelegateConfig, type DelegatePlanOptions } from "./delegate-config.ts";
 import { resolveRunnerCapabilities } from "./node-runner-capabilities.ts";
 import { validateInterventionPolicy, type InterventionPolicy } from "./intervention.ts";
 import { closedLanePlanningWarnings, validateLaneConfig, type LaneConfig } from "./lanes.ts";
@@ -375,25 +380,58 @@ export interface PlanningDeps {
 	isFactoryManagedRun: (taskId: string, cwd?: string, loadedManifest?: BootstrapManifest) => boolean;
 	reconcileRun: (manifest: BootstrapManifest, persist: boolean) => BootstrapManifest;
 	/** Optional test/host hook overriding real CLI binary probing for delegate preflight. */
-	preflightDelegate?: (harness: DelegateConfig["harness"], env: NodeJS.ProcessEnv) => ClaudePreflightResult;
+	preflightDelegate?: (harness: DelegateConfig["harness"], env: NodeJS.ProcessEnv) => DelegatePreflightResult;
 }
 
-function probeClaudePreflight(env: NodeJS.ProcessEnv): ClaudePreflightResult {
-	const binaryPath = executableOnPath("claude", env);
-	let versionOutput: string | undefined;
-	if (binaryPath) {
-		try {
-			versionOutput = execFileSync(binaryPath, ["--version"], {
-				encoding: "utf8",
-				timeout: 5000,
-				stdio: ["ignore", "pipe", "pipe"],
-				env,
-			}).trim();
-		} catch {
-			versionOutput = undefined;
-		}
-	}
-	return checkClaudePreflight({ env, binaryPath, versionOutput });
+function validateDelegateAdapterPlanConfig(
+	entry: DelegateHarnessEntry,
+	node: { node_id: string; persona: string; sub_task: string; delegate?: DelegateConfig; intervention?: InterventionPolicy },
+	cwd: string,
+	hasDecision: boolean,
+): void {
+	// Validate plan-only adapter flags/args at planning and retained-definition publication time (before any launch/attempt spend).
+	entry.adapter.validateConfig({
+		kind: "delegate",
+		delegate: node.delegate,
+		intervention: node.intervention,
+		task_id: "",
+		token: "",
+		session_dir: "",
+		project_cwd: cwd,
+		coms_dir: "",
+		coms_project: "",
+		instance_id: node.node_id,
+		node_id: node.node_id,
+		persona_name: node.persona,
+		persona: "",
+		tools: [],
+		sub_task: node.sub_task,
+		startup_message: "",
+		ready_timeout_ms: 0,
+		topology: "graph",
+		...(hasDecision
+			? {
+				review_plan: {
+					max_total_attempts: 1,
+					max_total_attempts_source: "built-in" as const,
+					node_count: 1,
+					loops: [{
+						target: node.node_id,
+						reviewer: node.node_id,
+						field: "verdict",
+						approve: "approve",
+						reject: "reject",
+						on_reject: node.node_id,
+						max_revisions: 0,
+						max_revisions_source: "built-in" as const,
+						on_exhausted: "failed" as const,
+						loop_body: [node.node_id],
+						members: [node.node_id],
+					}],
+				},
+			}
+			: {}),
+	});
 }
 
 function assertDelegateRequiredChecksUnsupported(
@@ -989,11 +1027,13 @@ export function preparePlan(
 			if (node.delegate?.revision === "resume" && caps.loop_revision_mode !== "resumable_session") throw new Error(`Node ${node.node_id}: stub delegate has no resumable_session`);
 			continue;
 		}
-		if (node.delegate?.harness === "claude") {
+		const entry = getDelegateHarnessEntry(node.delegate?.harness);
+		if (entry && node.delegate) {
 			requireDelegateTranscripts();
+			validateDelegateAdapterPlanConfig(entry, node, cwd, false);
 			const preflight = deps.preflightDelegate
-				? deps.preflightDelegate("claude", deps.env)
-				: probeClaudePreflight(deps.env);
+				? deps.preflightDelegate(node.delegate.harness, deps.env)
+				: probeDelegatePreflight(node.delegate.harness, deps.env);
 			if (!preflight.ok) {
 				throw new Error(`Node ${node.node_id}: delegate [${preflight.errorClass}]: ${preflight.reason}`);
 			}
@@ -1046,9 +1086,7 @@ export function preparePlan(
 		if (node.kind === "delegate" && decisionPlan?.decisions.has(node.node_id)) {
 			const caps = deps.env[STUB_DELEGATE_FLAG] === "1"
 				? resolveStubDelegateCapabilities(node, deps.env)
-				: node.delegate?.harness === "claude"
-					? CLAUDE_DELEGATE_CAPABILITIES
-					: undefined;
+				: getDelegateHarnessEntry(node.delegate?.harness)?.capabilities;
 			if (caps && (!caps.decision_verdicts || !caps.native_schema_output)) {
 				throw new Error(`Node ${node.node_id}: delegate [native_schema_output]: adapter cannot back a Decision node`);
 			}
@@ -1803,21 +1841,24 @@ export function prepareFromRetainedDefinition(
 					decision: hasDecision,
 					parent: (node as { delegation?: unknown }).delegation !== undefined,
 				}, { source: "plan_file", capabilities: { claude: stubCaps, codex: stubCaps } });
-			} else if (node.delegate?.harness === "claude") {
-				requireDelegateTranscripts();
-				const preflight = deps.preflightDelegate
-					? deps.preflightDelegate("claude", deps.env)
-					: probeClaudePreflight(deps.env);
-				if (!preflight.ok) {
-					throw new Error(`Node ${node.node_id}: delegate [${preflight.errorClass}]: ${preflight.reason}`);
+			} else {
+				const entry = getDelegateHarnessEntry(node.delegate?.harness);
+				if (!entry || !node.delegate) {
+					throw new Error(`Node ${node.node_id}: delegate runtime is not registered`);
 				}
+				requireDelegateTranscripts();
 				node.delegate = normalizeDelegateConfig(node.delegate, node.node_id, {
 					intervention: node.intervention !== undefined,
 					decision: hasDecision,
 					parent: (node as { delegation?: unknown }).delegation !== undefined,
-				}, { source: "plan_file", capabilities: { claude: CLAUDE_DELEGATE_CAPABILITIES, codex: CLAUDE_DELEGATE_CAPABILITIES } });
-			} else {
-				throw new Error(`Node ${node.node_id}: delegate runtime is not registered`);
+				}, { source: "plan_file", capabilities: DELEGATE_HARNESS_CAPABILITIES });
+				validateDelegateAdapterPlanConfig(entry, node, cwd, hasDecision);
+				const preflight = deps.preflightDelegate
+					? deps.preflightDelegate(node.delegate.harness, deps.env)
+					: probeDelegatePreflight(node.delegate.harness, deps.env);
+				if (!preflight.ok) {
+					throw new Error(`Node ${node.node_id}: delegate [${preflight.errorClass}]: ${preflight.reason}`);
+				}
 			}
 		} else if (node.kind !== undefined && node.kind !== "agent") {
 			throw new Error(`Invalid retained node kind for ${node.node_id}: ${JSON.stringify(node.kind)}`);

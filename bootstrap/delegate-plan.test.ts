@@ -45,11 +45,24 @@ for (const [label, patch, steeringTargets, reason] of [
 	});
 }
 
-test("launch preparation fails closed for unregistered codex delegate", () => {
+test("launch preparation runs Codex preflight and rejects missing executable or credentials before spending an attempt", () => {
 	const codexAssignment = { ...assignment, delegate: { harness: "codex" as const, model: "example", effort: "high" } };
-	assert.throws(() => preparePlan(deps, {
+	assert.throws(() => preparePlan({
+		...deps,
+		preflightDelegate: harness => {
+			assert.equal(harness, "codex");
+			return { ok: false, errorClass: "configuration", reason: "Codex CLI executable \"codex\" not found on PATH" };
+		},
+	}, {
 		topology: "graph", project_cwd: process.cwd(), task: "Review docs", agents: [codexAssignment],
-	}, undefined, false), /delegate runtime is not registered/);
+	}, undefined, false), /\[configuration\].*not found/i);
+
+	assert.throws(() => preparePlan({
+		...deps,
+		preflightDelegate: () => ({ ok: false, errorClass: "configuration", reason: "Codex CLI credentials unavailable (set CODEX_API_KEY or OPENAI_API_KEY)" }),
+	}, {
+		topology: "graph", project_cwd: process.cwd(), task: "Review docs", agents: [codexAssignment],
+	}, undefined, false), /\[configuration\].*credentials/i);
 });
 
 test("launch preparation runs Claude preflight and rejects missing executable or credentials before spending an attempt", () => {
@@ -160,4 +173,73 @@ test("retained Factory definition runs Claude preflight and rejects failure with
 		}, makeRetainedDelegateDefinition()),
 		/\[configuration\].*not found/i,
 	);
+});
+
+test("retained Factory definition runs Codex preflight and rejects required_checks with [verification_evidence]", () => {
+	const codexDelegate = {
+		harness: "codex" as const,
+		model: "example",
+		effort: "high",
+		permission_posture: "scoped" as const,
+		revision: "fresh" as const,
+		inactivity_s: 600,
+	};
+	assert.throws(
+		() => prepareFromRetainedDefinition(deps, makeRetainedDelegateDefinition({ delegate: codexDelegate, required_checks: ["tests"] })),
+		/verification_evidence.*required_checks/i,
+	);
+	assert.throws(
+		() => prepareFromRetainedDefinition(deps, makeRetainedDelegateDefinition({ delegate: codexDelegate, output_contract: { required_checks: ["lint"] } })),
+		/verification_evidence.*required_checks/i,
+	);
+	assert.throws(
+		() => prepareFromRetainedDefinition({
+			...deps,
+			preflightDelegate: harness => {
+				assert.equal(harness, "codex");
+				return { ok: false, errorClass: "configuration", reason: "Codex CLI credentials unavailable (set CODEX_API_KEY or OPENAI_API_KEY)" };
+			},
+		}, makeRetainedDelegateDefinition({ delegate: codexDelegate })),
+		/\[configuration\].*credentials/i,
+	);
+});
+
+test("retained Factory publication and plan_file preparation reject disallowed extra_flags and raw args for Claude and Codex (L-a)", () => {
+	for (const harness of ["claude", "codex"] as const) {
+		const badExtraFlag = harness === "claude" ? ["--tools", "Bash"] : ["--sandbox", "danger-full-access"];
+		const baseDelegate = {
+			harness,
+			model: "example",
+			effort: "high",
+			permission_posture: "scoped" as const,
+			revision: "fresh" as const,
+			inactivity_s: 600,
+		};
+		assert.throws(
+			() => prepareFromRetainedDefinition({
+				...deps,
+				preflightDelegate: () => ({ ok: true, binaryPath: `/usr/bin/${harness}`, version: "99.0.0" }),
+			}, makeRetainedDelegateDefinition({ delegate: { ...baseDelegate, extra_flags: badExtraFlag } })),
+			/disallowed extra_flag/i,
+		);
+		assert.throws(
+			() => prepareFromRetainedDefinition({
+				...deps,
+				preflightDelegate: () => ({ ok: true, binaryPath: `/usr/bin/${harness}`, version: "99.0.0" }),
+			}, makeRetainedDelegateDefinition({ delegate: { ...baseDelegate, args: ["--evil"] } })),
+			/does not accept raw args/i,
+		);
+		assert.throws(
+			() => preparePlan({
+				...deps,
+				preflightDelegate: () => ({ ok: true, binaryPath: `/usr/bin/${harness}`, version: "99.0.0" }),
+			}, {
+				topology: "graph",
+				project_cwd: process.cwd(),
+				task: "Review docs",
+				agents: [{ ...assignment, delegate: { ...baseDelegate, extra_flags: badExtraFlag } }],
+			}, undefined, false, "publication"),
+			/disallowed extra_flag/i,
+		);
+	}
 });

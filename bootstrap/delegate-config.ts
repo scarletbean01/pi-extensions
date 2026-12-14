@@ -36,8 +36,8 @@ export const CLAUDE_DELEGATE_CAPABILITIES: DelegateCapabilities = Object.freeze(
 	direct_coms_handoff: true,
 });
 
-// Codex planning declaration only; executable Codex adapter lands in dw-09.
-const CODEX_PLANNING_CAPABILITIES: DelegateCapabilities = Object.freeze({
+/** Explicit static production capabilities for Codex CLI headless adapter. */
+export const CODEX_DELEGATE_CAPABILITIES: DelegateCapabilities = Object.freeze({
 	launch_mode: "headless_process",
 	local_checkout_access: "exclusive_or_shared",
 	loop_revision_mode: "resumable_session",
@@ -48,11 +48,12 @@ const CODEX_PLANNING_CAPABILITIES: DelegateCapabilities = Object.freeze({
 	external_effects: "bounded_local",
 	completion_channel: "stdout_stream",
 	native_schema_output: true,
+	direct_coms_handoff: true,
 });
 
 export const DELEGATE_CAPABILITIES: CapabilityRegistry = Object.freeze({
 	claude: CLAUDE_DELEGATE_CAPABILITIES,
-	codex: CODEX_PLANNING_CAPABILITIES,
+	codex: CODEX_DELEGATE_CAPABILITIES,
 });
 
 export interface DelegatePlanOptions {
