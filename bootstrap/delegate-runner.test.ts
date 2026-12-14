@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
@@ -863,4 +863,119 @@ tracerTest("a delegate Decision node in a review loop settles blocked on a close
 	const disposition = parseDisposition(readJson(dispFile), expectationFor(manifest, worker));
 	assert.equal(disposition.state, "blocked");
 	assert.match(disposition.reason, /closed.*closed\.txt/i);
+});
+
+tracerTest("delegate reviewer gate settles blocked on closed Risk lane via evaluateDecisionApprovalRiskLane without requesting direction", async t => {
+	const cwd = mkdtempSync(join(tmpdir(), "delegate-reviewer-closed-"));
+	const taskId = "delegate-reviewer-closed";
+	const store = new SessionStore(join(cwd, "index"));
+	cleanDetachedDelegate(t, cwd, store, taskId);
+	assert.equal(spawnSync("git", ["init", "-q"], { cwd }).status, 0);
+	mkdirSync(join(cwd, ".pi"));
+	writeFileSync(join(cwd, ".pi", "bootstrap.json"), JSON.stringify({ lanes: { closed: ["closed.txt"] } }));
+	installFakeDelegateHarness(cwd);
+	const env = { ...process.env, PI_BOOTSTRAP_TEST_DELEGATE: "1", PI_COMS_DIR: join(cwd, "coms"), PATH: `${cwd}:${process.env.PATH}` };
+	const unexpected = () => { throw new Error("unexpected Host operation"); };
+	const preflight: HostPreflightResult = { backend: "herdr", workspace_id: "test" };
+	const host: Host = {
+		backend: "herdr", preflight: async () => preflight, checkAvailable: () => {}, nodeExists: unexpected,
+		closeNode: unexpected, sendWakeUp: unexpected, discoverOwnedNodes: unexpected,
+		async launchNode(request) {
+			const child = spawn("/bin/sh", [request.launcher], { cwd, env, stdio: "ignore" });
+			t.after(() => { child.kill(); });
+			return { host_ref: {} };
+		},
+	};
+	const deps = {
+		env, store, home: cwd, execPath: process.execPath, extensionDir: resolve(import.meta.dirname, ".."), now: Date.now,
+		checkHostAvailable: () => {}, selectAndPreflightHost: async () => ({ host, preflight }), assertNotFactoryRequestId: () => {}, dispatcher: () => undefined,
+		isFactoryManagedRun: () => false, reconcileRun: () => store.load(taskId), persistPreReleaseCancel: () => {}, closeOwnedEntries: unexpected,
+		defaultCoordinationPath: () => join(cwd, "coordination"), snapshotFileHashCache: new Map(),
+	};
+	const prepared = prepareDirectLaunch(deps, {
+		topology: "graph", project_cwd: cwd, task: "closed reviewer gate trace", ready_timeout_ms: 5000,
+		agents: [
+			{ kind: "command", node_id: "worker", command: process.execPath, args: ["-e", "require('node:fs').writeFileSync('closed.txt', 'closed\\n')"] },
+			{ kind: "delegate", node_id: "gate", sub_task: "approve", depends_on: ["worker"], delegate: { harness: "claude" }, decision: { on_reject: "worker", max_revisions: 1 } },
+		],
+	});
+	const sessionDir = join(cwd, ".pi", "agent-sessions", taskId);
+	const approveEvent = terminal({ outputs: { verdict: "approve" }, session_id: "gate-1", cli_version: "0.1" });
+	atomicJson(join(cwd, "script.json"), {
+		sessionDir,
+		lines: [approveEvent],
+		exitCode: 0,
+	});
+	await executePreparedLaunch(deps, { ...prepared, taskId });
+	const manifest = store.load(taskId);
+	const worker = manifest.pane_manifest[0]!;
+	const gate = manifest.pane_manifest[1]!;
+	const workerResFile = resultPath(sessionDir, `${worker.instance_id}.1`);
+	const gateDispFile = dispositionPath(sessionDir, `${gate.instance_id}.1`);
+	const gateResFile = resultPath(sessionDir, `${gate.instance_id}.1`);
+	const deadline = Date.now() + 5000;
+	while (!existsSync(gateDispFile) && !existsSync(gateResFile) && Date.now() < deadline) await delay(25);
+	assert.equal(existsSync(workerResFile), true, "command producer should complete before delegate gate evaluates risk lanes");
+	assert.equal(existsSync(gateResFile), false, "closed-lane reviewer gate must not publish a routable approval result");
+	assert.equal(existsSync(gateDispFile), true, "closed-lane reviewer gate must persist a blocked disposition");
+	const disposition = parseDisposition(readJson(gateDispFile), expectationFor(manifest, gate));
+	assert.equal(disposition.state, "blocked");
+	assert.match(disposition.reason, /approval in closed risk lane.*closed\.txt.*not intervention-enabled/i);
+	assert.equal(disposition.delegate_evidence?.permission_posture, "scoped");
+	assert.equal(disposition.delegate_evidence?.error_class, null);
+	assert.equal(disposition.delegate_evidence?.session_id, "gate-1");
+	const status = observeStatus(deps, taskId);
+	assert.equal(status.outcome.state, "blocked");
+	const gateStatus = status.agents.find(a => a.node_id === "gate");
+	assert.equal(gateStatus?.execution, "blocked");
+	assert.equal(gateStatus?.risk_lane?.lane, "closed");
+	assert.deepEqual(gateStatus?.risk_lane?.deciding_paths, ["closed.txt"]);
+	assert.equal(gateStatus?.waiting_for_human, undefined);
+	assert.deepEqual(readdirSync(sessionDir).filter(name => /human-wait|direction/i.test(name)), []);
+});
+
+tracerTest("non-decision mixed run scopes worker lanes to delegates so non-delegate siblings stay shared", async t => {
+	const cwd = mkdtempSync(join(tmpdir(), "delegate-lane-scope-"));
+	const taskId = "delegate-lane-scope";
+	const store = new SessionStore(join(cwd, "index"));
+	cleanDetachedDelegate(t, cwd, store, taskId);
+	mkdirSync(join(cwd, ".pi"));
+	writeFileSync(join(cwd, ".pi", "bootstrap.json"), JSON.stringify({ lanes: { closed: ["closed.txt"] } }));
+	installFakeDelegateHarness(cwd);
+	const env = { ...process.env, PI_BOOTSTRAP_TEST_DELEGATE: "1", PI_COMS_DIR: join(cwd, "coms"), PATH: `${cwd}:${process.env.PATH}` };
+	const unexpected = () => { throw new Error("unexpected Host operation"); };
+	const preflight: HostPreflightResult = { backend: "herdr", workspace_id: "test" };
+	const host: Host = {
+		backend: "herdr", preflight: async () => preflight, checkAvailable: () => {}, nodeExists: unexpected,
+		closeNode: unexpected, sendWakeUp: unexpected, discoverOwnedNodes: unexpected,
+		async launchNode(request) {
+			const child = spawn("/bin/sh", [request.launcher], { cwd, env, stdio: "ignore" });
+			t.after(() => { child.kill(); });
+			return { host_ref: {} };
+		},
+	};
+	const deps = {
+		env, store, home: cwd, execPath: process.execPath, extensionDir: resolve(import.meta.dirname, ".."), now: Date.now,
+		checkHostAvailable: () => {}, selectAndPreflightHost: async () => ({ host, preflight }), assertNotFactoryRequestId: () => {}, dispatcher: () => undefined,
+		isFactoryManagedRun: () => false, reconcileRun: () => store.load(taskId), persistPreReleaseCancel: () => {}, closeOwnedEntries: unexpected,
+	};
+	const prepared = prepareDirectLaunch(deps, {
+		topology: "team", project_cwd: cwd, task: "mixed team lane scoping", ready_timeout_ms: 5000,
+		agents: [
+			{ kind: "command", node_id: "cmd", command: process.execPath, args: ["-e", "process.exit(0)"] },
+			{ kind: "delegate", node_id: "ext", sub_task: "trace", delegate: { harness: "claude" } },
+		],
+	});
+	const sessionDir = join(cwd, ".pi", "agent-sessions", taskId);
+	atomicJson(join(cwd, "script.json"), { sessionDir, lines: [success], exitCode: 0 });
+	await executePreparedLaunch(deps, { ...prepared, taskId });
+	const manifest = store.load(taskId);
+	assert.deepEqual(manifest.lanes, { contained: [], closed: ["closed.txt"] });
+	const [cmd, ext] = manifest.pane_manifest;
+	assert.equal(readJson<{ lanes?: unknown }>(join(sessionDir, `${cmd!.instance_id}.config.json`)).lanes, undefined);
+	assert.deepEqual(readJson<{ lanes?: unknown }>(join(sessionDir, `${ext!.instance_id}.config.json`)).lanes, { contained: [], closed: ["closed.txt"] });
+	const extResFile = resultPath(sessionDir, ext!.instance_id);
+	const deadline = Date.now() + 5000;
+	while (!existsSync(extResFile) && Date.now() < deadline) await delay(25);
+	assert.equal(parseCompletion(readJson(extResFile), expectationFor(manifest, ext!)).result.status, "success");
 });

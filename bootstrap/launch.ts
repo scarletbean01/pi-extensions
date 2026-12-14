@@ -741,7 +741,8 @@ export async function executePreparedLaunch(
 						...delegateEnvelope,
 						...(params.factoryManaged && node.intervention ? { intervention: node.intervention } : {}),
 						...(params.submittedBrief !== undefined ? { submitted_brief: params.submittedBrief } : {}),
-						version: manifestVersion, ...(reviewPlan ? { review_plan: reviewPlan } : {}), ...(activeLanes ? { lanes: activeLanes } : {}), ...(learnedConstraints ? { learned_constraints: learnedConstraints } : {}), task_id: taskId, token: manifest.token, session_dir: sessionDir, project_cwd: cwd,
+						// Without a decision plan, scope worker lanes to delegates so their attempts stay exclusive/attributable without serializing parallel non-delegate siblings.
+						version: manifestVersion, ...(reviewPlan ? { review_plan: reviewPlan } : {}), ...((decisionPlan || node.kind === "delegate") && activeLanes ? { lanes: activeLanes } : {}), ...(learnedConstraints ? { learned_constraints: learnedConstraints } : {}), task_id: taskId, token: manifest.token, session_dir: sessionDir, project_cwd: cwd,
 						coms_dir: deps.env.PI_COMS_DIR ?? join(deps.home, ".pi", "coms"), coms_project: manifest.coms_project,
 						instance_id: entry.instance_id, node_id: node.node_id, persona_name: def.name, attempt_id: entry.attempt_id,
 						persona: def.systemPrompt, expected_model: entry.expected_model,
