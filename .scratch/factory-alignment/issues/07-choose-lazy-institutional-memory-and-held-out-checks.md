@@ -34,7 +34,7 @@ No agent-proposed knowledge in P3 (named follow-up). The **Constraint proposal**
 
 ### Held-out checks
 
-- Commands come only from a **human-declared named allow-list** in project config (argv, no shell). A proposal may reference a check by name but never carries a command.
+- Commands come only from a **human-declared named allow-list** in project config (argv, no shell). The reviewer picks a declared check in the review dialog; a proposal never names or carries one. (Changed 2026-12-14, operator confirmed: the original let a proposal reference a check by name, which had nowhere to go without the tool schema or SQLite change this ticket rules out.)
 - A check runs only inside interactive `/factory review-proposal`, after an explicit "Run check" choice. Never from `proposals`, `inspect`, or the viewer.
 - Timeout, output cap, scrubbed environment; runs in the proposal's canonical checkout.
 - Result is **advisory, non-blocking, display-only, not persisted**: check name, exit status, duration, bounded output tail. A new run happens on each review. A pass shows what a check printed; it does not prove the rule correct.
@@ -48,4 +48,4 @@ No SQLite change. P3 takes exactly one manifest and task-input bump for `knowled
 
 ### What the P3 spec must test
 
-Launch pins a valid index and fails closed on over-cap, symlinked, or malformed input. A mid-run edit of a shard is invisible to the run. `kind: "knowledge"` serves only session-copy bytes and rejects unknown topics. Root nodes get `bootstrap_read_input` only when the set is non-empty, and the `systemPrompt` and tool list are byte-identical across parked revisions (`runtime-provider-request`). Dispatcher schemas gain zero bytes. Held-out checks never run from read-only paths, a proposal carrying a command is rejected, a check that modifies the checkout is flagged invalid, and the result is not persisted.
+Launch pins a valid index and fails closed on over-cap, symlinked, or malformed input. A mid-run edit of a shard is invisible to the run. `kind: "knowledge"` serves only session-copy bytes and rejects unknown topics. Root nodes get `bootstrap_read_input` only when the set is non-empty, and the `systemPrompt` and tool list are byte-identical across parked revisions (`runtime-provider-request`). Dispatcher schemas gain zero bytes. Held-out checks never run from read-only paths, command-like proposal text never runs, a check that modifies the checkout is flagged invalid, and the result is not persisted.
