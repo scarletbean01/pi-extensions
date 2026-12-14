@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -29,6 +29,7 @@ test("opt-in live Codex CLI smoke test: stdin-EOF, minimal success, resume stabi
 	const dir = mkdtempSync(join(tmpdir(), "codex-live-smoke-"));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	const sessionDir = join(dir, "session");
+	mkdirSync(sessionDir, { recursive: true });
 	const reviewPlan = {
 		version: 1 as const,
 		loops: [{
