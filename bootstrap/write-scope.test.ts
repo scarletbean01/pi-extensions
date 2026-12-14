@@ -9,7 +9,7 @@ import { acquireCheckoutObservation } from "./checkout-observation.ts";
 import { createCommandDriver } from "./command-runner.ts";
 import { handoffOfferPath, handoffRecoveryPath } from "./handoff.ts";
 import { laneAfterPath } from "./lanes.ts";
-import { buildMarkdownReport, formatAgentStates, formatPlan } from "./reporting.ts";
+import { buildMarkdownReport, formatAgentStates, formatPlan, reportResultsMatchAgents } from "./reporting.ts";
 import { commandProcessGroupPath, parseManifest, parseWorkerConfig, readJson, resultPath } from "./session-store.ts";
 import { attemptKey, readFinalization, revisionReserved } from "./review-loop.ts";
 import { model, notification, runFixture, serviceFixture, workerFromConfig } from "./test-support/chain-fixture.ts";
@@ -1591,4 +1591,28 @@ test("formatAgentStates deduplicates identical unknown write_scope reasons into 
 	assert.match(rendered, /Write scope \(2 nodes: three, four\): unknown \(after snapshot incomplete \(Snapshot exceeded 536870912 bytes\); mode=warning_only\)/);
 	assert.match(rendered, /- a5-five \(five, persona scout\):.*\[write_scope: unknown \(after snapshot incomplete \(timeout\); mode=warning_only\)\]/);
 	assert.match(rendered, /- a6-six \(six, persona scout\):.*\[write_scope: violation \(1 out-of-scope: bad\.ts; mode=blocking\)\]/);
+});
+
+test("reportResultsMatchAgents treats not-executed report entries as matching even when agent summary is empty", () => {
+	const agents = [
+		{
+			instance_id: "a1-first", node_id: "first", persona_name: "scout", attempt_id: "a1-first.1",
+			state: "closed" as const, execution: "failed" as const, execution_causes: [],
+			result_status: "failure" as const, summary: "Build failed",
+		},
+		{
+			instance_id: "a2-second", node_id: "second", persona_name: "scout", attempt_id: "a2-second.1",
+			state: "closed" as const, execution: "blocked" as const, execution_causes: [],
+		},
+	];
+	const matching = [
+		{ node_id: "first", agent_name: "scout", status: "failure" as const, execution_state: "failed" as const, summary: "Build failed", detail: "" },
+		{ node_id: "second", agent_name: "scout", status: "blocked" as const, summary: "Not executed (blocked): upstream failed", causes: [] },
+	];
+	assert.equal(reportResultsMatchAgents(matching, agents), true);
+	const customSummary = [
+		{ ...matching[0], summary: "User-supplied summary" },
+		matching[1],
+	];
+	assert.equal(reportResultsMatchAgents(customSummary, agents), false);
 });

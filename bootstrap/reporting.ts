@@ -376,6 +376,20 @@ function formatAuditBadge(result: ReportEntry): string {
 	return parts.length ? ` [audit: ${parts.join("; ")}]` : "";
 }
 
+/** True when every report entry matches the corresponding agent state (skipping generated summary text for not-executed entries). */
+export function reportResultsMatchAgents(results: ReportEntry[], agents: AgentState[]): boolean {
+	if (results.length !== agents.length) return false;
+	const byNode = new Map(agents.map(agent => [agent.node_id, agent]));
+	const norm = (value?: string) => (value ?? "").replace(/\s+/g, " ").trim();
+	return results.every(result => {
+		const agent = result.node_id ? byNode.get(result.node_id) : undefined;
+		if (!agent) return false;
+		if (agent.execution !== entryState(result)) return false;
+		if (isNotExecutedEntry(result)) return true;
+		return norm(agent.summary) === norm(result.summary);
+	});
+}
+
 /** Compact report digest so the dispatcher need not re-read report.json to answer the user. */
 export function formatReportDigest(results: ReportEntry[], options: { runOutcome?: string; escalation?: ReportEscalationSummary; nodeCounts?: NodeAttemptCount[]; nodeCountsError?: string; learnedConstraints?: LearnedConstraintsSummary; steering?: SteeringProjection; omitResults?: boolean } = {}): string {
 	const { counts, notExecuted, names, cancelledAfterCompleted, outcome, attention } = tally(results);

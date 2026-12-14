@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import type { ExecResult } from "./lifecycle.ts";
 import { handoffClaimPath, handoffId, handoffOfferPath, inputDigest } from "./handoff.ts";
 import { atomicJson, completionRecord, dispositionPath, dispositionRecord, readJson, readyPath, resultPath, SessionStore, type BootstrapManifest, type WorkerConfig } from "./session-store.ts";
+import { steeringNotePath } from "./steering.ts";
 import { BootstrapService } from "./lifecycle.ts";
 import { createManagerAuthority, defaultFactoryStorePath, factoryOperations } from "../factory/operations.ts";
 import { notification, workerFromConfig } from "./test-support/chain-fixture.ts";
@@ -3419,6 +3420,12 @@ test("bootstrap_status auto_report defaults and factory-managed refusals", async
 		next_steps: ["Check deployment logs"],
 		outputs: { uncovered_criteria: ["AC-2"] },
 	}, "not_required", new Date().toISOString()));
+	mkdirSync(join(cleanCfg.session_dir, "steering"), { recursive: true });
+	atomicJson(steeringNotePath(cleanCfg.session_dir, "sn-0001-steer"), {
+		version: 1, note_id: "sn-0001-steer", seq: 1, task_id: cleanId, run_token: cleanCfg.token,
+		node_id: "only", instance_id: cleanCfg.instance_id, created_at: new Date().toISOString(), author: "human",
+		text: "Keep focus on AC-2",
+	});
 
 	// Immediate poll (wait_ms omitted) defaults auto_report to false -> no report.json written.
 	const pollNoReport = await f.call("bootstrap_status", { task_id: cleanId });
@@ -3438,7 +3445,8 @@ test("bootstrap_status auto_report defaults and factory-managed refusals", async
 	assert.doesNotMatch(text(blocking), /^- only \(persona reviewer\): success — Clean review/m, "auto_report digest must not duplicate per-node result lines already in agent states");
 	assert.match(text(blocking), /next: Check deployment logs/, "omitResults must preserve report-only next_steps");
 	assert.match(text(blocking), /\[audit: uncovered=1 \(AC-2\)\]/, "omitResults must preserve report-only audit outputs");
-	assert.equal(text(blocking).split("Steering notes").length - 1 <= 1, true, "Steering notes must not appear twice in status output");
+	assert.equal(text(blocking).split("Steering notes:").length - 1, 1, `Steering notes must appear exactly once, got:\n${text(blocking)}`);
+	assert.equal(text(blocking).split("Keep focus on AC-2").length - 1, 1, `Steering note text must appear exactly once, got:\n${text(blocking)}`);
 	assert.match(text(blocking), /Node counts \(upstream-index\.json, report-only\): only/);
 
 	// Second blocking call is a no-op on disk and preserves report.json + any existing report.md.
