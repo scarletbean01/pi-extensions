@@ -52,7 +52,7 @@ export function buildCommandEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJ
 	return filtered;
 }
 
-function sanitizeExcerptControlChars(text: string): string {
+export function sanitizeExcerptControlChars(text: string): string {
 	const normalized = text.replace(/\r\n?/g, "\n");
 	let out = "";
 	for (const ch of normalized) {

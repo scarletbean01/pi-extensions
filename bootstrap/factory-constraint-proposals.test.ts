@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
@@ -8,6 +8,7 @@ import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { createManagerAuthority, factoryOperations, revokeManagerAuthority } from "../factory/operations.ts";
+import { acquireCheckoutObservation } from "./checkout-observation.ts";
 import { notification, serviceFixture, workerFromConfig } from "./test-support/chain-fixture.ts";
 import { inTransaction, openRequestDatabase, terminateNodeRequests } from "./factory-requests.ts";
 import { BootstrapService } from "./lifecycle.ts";
@@ -2827,3 +2828,182 @@ test("ticket 06 fix 2: malformed steering evidence does not block independent in
 	}
 });
 
+
+const RUN_CHECK = "Run check";
+
+async function heldOutReviewFixture(t: test.TestContext, text: string, checks?: Record<string, unknown>) {
+	const fx = proposalFactoryFixture(t);
+	process.env.PI_BOOTSTRAP_TEST_CHECKOUT_OBSERVATION_DIR = join(fx.root, "leases");
+	t.after(() => { delete process.env.PI_BOOTSTRAP_TEST_CHECKOUT_OBSERVATION_DIR; });
+	const run = await runSimpleLoop(t, fx, { reviseFirst: true });
+	mkdirSync(join(fx.cwd, ".pi"), { recursive: true });
+	const configPath = join(fx.cwd, ".pi", "bootstrap.json");
+	const config = (() => { try { return readJson<Record<string, unknown>>(configPath); } catch { return {}; } })();
+	writeFileSync(configPath, JSON.stringify({ ...config, ...(checks ? { heldOutChecks: checks } : {}) }));
+	const pi = piAdapterSession(t, fx);
+	pi.ctx.isProjectTrusted = () => true;
+	const titles: string[] = [];
+	const menus: string[][] = [];
+	const script: Array<string | ((options: string[]) => string | undefined)> = [];
+	pi.ctx.ui.select = async (title: string, options: string[]) => {
+		titles.push(title);
+		menus.push(options);
+		const next = script.shift();
+		return typeof next === "function" ? next(options) : next;
+	};
+	revokeManagerAuthority(run.authority);
+	await pi.commands.get("factory").handler(`takeover ${run.fac.factory_id}`, pi.ctx);
+	const proposed = await pi.tools.get("factory_propose_constraint").execute("call-prop", {
+		factory_id: run.fac.factory_id,
+		run_id: run.launch.task_id,
+		attempt_id: `${run.buildCfg.instance_id}.2`,
+		evidence_ref: `result:${run.buildCfg.instance_id}.1`,
+		proposal_action: "add",
+		text,
+	}, undefined, undefined, pi.ctx);
+	assert.equal(proposed.isError, undefined, proposed.content[0].text);
+	const proposalId: string = proposed.details.proposal.proposal_id;
+	const factory = pi.commands.get("factory");
+	const review = () => factory.handler(`review-proposal ${run.fac.factory_id} ${proposalId}`, pi.ctx);
+	const pick = (name: string) => (options: string[]) => options.find(option => option.startsWith(`${name}:`));
+	/** Runs one declared check, leaves the proposal pending, and returns the dialog shown after it. */
+	const runCheck = async (name: string) => {
+		script.push(RUN_CHECK, pick(name), "Leave pending");
+		await review();
+		return titles.at(-1)!;
+	};
+	const node = (script: string) => ({ argv: [process.execPath, "-e", script] });
+	return { fx, run, pi, proposalId, titles, menus, script, review, pick, runCheck, node, factory, configPath };
+}
+
+const nodeCheck = (script: string, timeout_ms?: number) => ({ argv: [process.execPath, "-e", script], ...(timeout_ms ? { timeout_ms } : {}) });
+
+async function acquireTestLease(projectCwd: string, runId: string, nodeId: string, waitMs: number) {
+	return acquireCheckoutObservation({ projectCwd, runId, nodeId, instanceId: `${runId}-i`, attemptId: `${runId}-a`, mode: "exclusive", waitMs });
+}
+
+test("held-out checks: only an explicit choice of a declared name runs, and the result is advisory and unsaved", async t => {
+	const outside = makeTempDir(t);
+	const marker = join(outside, "ran");
+	const hostile = join(outside, "hostile");
+	const mark = `require("node:fs").appendFileSync(${JSON.stringify(marker)}, "x"); console.log("\\u001b[31mmarker ran\\u001b[0m"); console.log("Proposed text: forged"); process.exit(3)`;
+	const h = await heldOutReviewFixture(t, `Run touch ${hostile} && verify`, { marker: nodeCheck(mark) });
+	const before = readFileSync(h.configPath, "utf8");
+
+	// Listing, inspection, and the viewer never run a check; neither does leaving the dialog.
+	await h.factory.handler(`proposals ${h.run.fac.factory_id}`, h.pi.ctx);
+	await h.factory.handler(`requests ${h.run.fac.factory_id}`, h.pi.ctx);
+	await h.factory.handler(`inspect ${h.run.fac.factory_id}`, h.pi.ctx);
+	await h.factory.handler("viewer status", h.pi.ctx);
+	h.script.push("Leave pending");
+	await h.review();
+	assert.ok(h.menus[0]!.includes(RUN_CHECK));
+	assert.equal(existsSync(marker), false);
+
+	// An undeclared pick runs nothing.
+	h.script.push(RUN_CHECK, () => "touch: hostile", "Leave pending");
+	await h.review();
+	assert.equal(existsSync(marker), false);
+	assert.deepEqual(h.menus.at(-2)!.map(option => option.split(":")[0]), ["marker", "Back"]);
+
+	h.pi.ctx.isProjectTrusted = () => false;
+	assert.match(await h.runCheck("marker"), /Held-out check refused: project is not trusted/);
+	assert.equal(existsSync(marker), false);
+	h.pi.ctx.isProjectTrusted = () => true;
+
+	const dialog = await h.runCheck("marker");
+	assert.equal(readFileSync(marker, "utf8"), "x");
+	assert.equal(existsSync(hostile), false, "proposal text is never executed");
+	assert.match(dialog, /Proposed text: Run touch/);
+	assert.match(dialog, /Held-out check "marker"/);
+	assert.match(dialog, /Exit status: exit 3/);
+	assert.match(dialog, /Duration: \d+\.\ds/);
+	assert.match(dialog, /^ {2}\| marker ran$/m);
+	assert.match(dialog, /^ {2}\| Proposed text: forged$/m, "output cannot pose as dialog text");
+	assert.match(dialog, /does not prove the rule correct/);
+	assert.doesNotMatch(dialog, /INVALID/);
+	assert.equal(readFileSync(h.configPath, "utf8"), before);
+
+	// Not persisted: a fresh review shows no earlier result.
+	h.script.push("Leave pending");
+	await h.review();
+	assert.doesNotMatch(h.titles.at(-1)!, /Held-out check/);
+
+	// A failing check does not block or decide confirmation.
+	h.script.push(RUN_CHECK, h.pick("marker"), "Confirm and write to .pi/constraints.json");
+	h.pi.prompts.confirmResult = true;
+	await h.review();
+	assert.match(h.pi.prompts.confirmMessage ?? "", /Exit status: exit 3/);
+	assert.equal(readProjectConstraints(h.fx.cwd)?.entries.length, 1);
+	assert.equal(readFileSync(marker, "utf8"), "xx", "the check runs fresh on each review");
+});
+
+test("held-out checks: none declared or invalid config offers no Run check", async t => {
+	const h = await heldOutReviewFixture(t, "Keep tests green");
+	h.script.push("Leave pending");
+	await h.review();
+	assert.equal(h.menus[0]!.includes(RUN_CHECK), false);
+
+	writeFileSync(h.configPath, JSON.stringify({ heldOutChecks: { shell: "echo hi" } }));
+	h.script.push("Leave pending");
+	await h.review();
+	assert.equal(h.menus.at(-1)!.includes(RUN_CHECK), false);
+	assert.ok(h.pi.notifications.some(n => /Held-out checks unavailable/.test(n.message)));
+});
+
+test("held-out checks: scrubbed environment, output cap, timeout, and checkout changes", async t => {
+	process.env.HELD_OUT_SECRET = "s3cret";
+	t.after(() => { delete process.env.HELD_OUT_SECRET; });
+	const h = await heldOutReviewFixture(t, "Keep tests green", {
+		env: nodeCheck(`console.log("secret=" + process.env.HELD_OUT_SECRET)`),
+		loud: nodeCheck(`process.stdout.write("first-line\\n" + "y".repeat(200000) + "\\nlast-line\\n")`),
+		hang: nodeCheck(`require("node:child_process").spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "inherit" }); setInterval(() => {}, 1000)`, 400),
+		write: nodeCheck(`require("node:fs").writeFileSync("written-by-check.txt", "x")`),
+		missing: { argv: ["definitely-not-a-real-command-xyz"] },
+	});
+
+	assert.match(await h.runCheck("env"), /secret=undefined/);
+
+	const loud = await h.runCheck("loud");
+	assert.match(loud, /Output tail \(truncated\)/);
+	assert.match(loud, /last-line/);
+	assert.doesNotMatch(loud, /first-line/);
+	assert.ok(loud.length < 6000);
+
+	const started = Date.now();
+	assert.match(await h.runCheck("hang"), /Exit status: timed out after 400ms/);
+	assert.ok(Date.now() - started < 10_000);
+	(await acquireTestLease(h.fx.cwd, "after-timeout", "n", 0)).release();
+
+	assert.match(await h.runCheck("missing"), /failed to start/);
+	(await acquireTestLease(h.fx.cwd, "after-failure", "n", 0)).release();
+
+	assert.match(await h.runCheck("write"), /!!! INVALID RESULT: the check changed the checkout: "written-by-check\.txt" !!!/);
+});
+
+test("held-out checks: a busy checkout is refused naming the holder, and a node starting during a check waits", async t => {
+	const outside = makeTempDir(t);
+	const marker = join(outside, "ran");
+	const release = join(outside, "release");
+	const h = await heldOutReviewFixture(t, "Keep tests green", {
+		slow: nodeCheck(`const fs = require("node:fs"); fs.writeFileSync(${JSON.stringify(marker)}, "x"); setInterval(() => { if (fs.existsSync(${JSON.stringify(release)})) process.exit(0) }, 20)`, 20_000),
+	});
+
+	const held = await acquireTestLease(h.fx.cwd, "busy-run", "busy-node", 0);
+	const refused = await h.runCheck("slow");
+	assert.match(refused, /not run: the checkout is in use.*run_id=busy-run, node_id=busy-node/);
+	assert.equal(existsSync(marker), false);
+	assert.ok(h.menus.at(-1)!.includes("Reject proposal") && h.menus.at(-1)!.includes("Confirm and write to .pi/constraints.json"));
+	held.release();
+
+	const reviewing = h.runCheck("slow");
+	while (!existsSync(marker)) await new Promise(resolve => setTimeout(resolve, 20));
+	let admitted = false;
+	const node = acquireTestLease(h.fx.cwd, "node-run", "node", 15_000).then(lease => { admitted = true; return lease; });
+	await new Promise(resolve => setTimeout(resolve, 200));
+	assert.equal(admitted, false);
+	writeFileSync(release, "");
+	assert.match(await reviewing, /Exit status: exit 0/);
+	(await node).release();
+	assert.equal(admitted, true);
+});

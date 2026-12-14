@@ -1,12 +1,12 @@
 /** Thin compatibility wrapper for `kind: "command"` nodes running on the generic Node runner host. */
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { buildCommandEnv, commandNodeAdapter } from "./node-runner-command.ts";
+import { buildCommandEnv, commandNodeAdapter, sanitizeExcerptControlChars } from "./node-runner-command.ts";
 import type { NodeRunnerDriverOptions } from "./node-runner-contract.ts";
 import * as defaultHost from "./node-runner.ts";
 import { parseWorkerConfig, readJson } from "./session-store.ts";
 
-export { buildCommandEnv };
+export { buildCommandEnv, sanitizeExcerptControlChars };
 export type CommandDriverOptions = NodeRunnerDriverOptions;
 
 const moduleQuery = new URL(import.meta.url).search;

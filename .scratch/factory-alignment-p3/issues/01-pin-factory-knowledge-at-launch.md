@@ -12,7 +12,8 @@
 - [ ] Worker admission verifies the recorded digest against the pinned session copy and refuses a mismatch.
 - [ ] Editing a shard in the checkout mid-run is invisible to the run, and a later run of the same factory after an edit records a different digest.
 - [ ] The factory never writes anything under `.pi/factory-knowledge/`.
-- [ ] Exactly one manifest and task-input version bump carries the digest and topic IDs, set to the version after whatever P2 ticket 01 shipped (see the README's batching rule). There is no SQLite change and no further bump in any other P3 ticket.
+- [ ] Exactly one manifest and task-input version bump carries the digest and topic IDs, set to 11 (see the README's batching rule). There is no SQLite change and no further bump in any other P3 ticket.
+- [ ] Knowledge composes with learned constraints, Risk lanes, command nodes and graph review in one run. Today's version gates test exact equality (manifest and worker-config parsing and `expectedResultVersion` in `session-store.ts`, the record version in `review-loop.ts`, the choice in `launch.ts`), so each must accept 11, with tests for the combinations.
 - [ ] No new dispatcher tool, and the serialized dispatcher tool schemas gain zero bytes against the existing ceiling.
 - [ ] Tests, following the learned-constraints precedent: a valid index is pinned with a digest and topic IDs; each over-cap, symlinked and malformed case fails launch closed; an absent directory leaves launch unchanged; a mid-run shard edit is invisible; admission verifies the digest and refuses a mismatch; older manifests still read; the tools-budget test passes.
 - [ ] Behavior described in `bootstrap/README.md`, `bootstrap/HOST.md` and `docs/factory-guide.md` is updated where this ticket changes it (layout, caps, manifest version), and stale claims are removed.

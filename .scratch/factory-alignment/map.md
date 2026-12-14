@@ -10,7 +10,7 @@ Buildable specifications for aligning the Bootstrap **Software factory** across 
 - Consult the engineering `wayfinder`, `domain-modeling`, `codebase-design`, and `prototype` guides plus the productivity `grilling` guide when working tickets on this map.
 - **Tracker convention:** Local markdown under `.scratch/factory-alignment/` (`map.md` + `issues/NN-<slug>.md`). Refer to every ticket by its full title wrapping its link, never by bare numbers or slugs.
 - **P0 spec:** [spec-p0.md](spec-p0.md) collapses the four resolved P0 decisions; tickets are in [`.scratch/factory-alignment-p0/`](../factory-alignment-p0/README.md).
-- **P1–P3 specs:** [spec-p1.md](spec-p1.md) (blueprints, protected tests, acceptance auditing), [spec-p2.md](spec-p2.md) (telemetry and outcome recording), and [spec-p3.md](spec-p3.md) (lazy factory knowledge and held-out checks) collapse the resolved P1–P3 decisions. P0 and P1 precede the shipped P2; P3 follows P2 and takes its own manifest/task-input bump.
+- **P1–P3 specs:** [spec-p1.md](spec-p1.md) (blueprints, protected tests, acceptance auditing), [spec-p2.md](spec-p2.md) (telemetry and outcome recording), and [spec-p3.md](spec-p3.md) (lazy factory knowledge and held-out checks) collapse the resolved P1–P3 decisions. P0 and P1 precede the shipped P2; P3 follows P2 and takes its own manifest/task-input bump (v11). P3 tickets are in [`.scratch/factory-alignment-p3/`](../factory-alignment-p3/README.md).
 - **P0 and P1 are built; P2 is shipped:** `all` includes strict production typechecking; factory/lifecycle facades are split by workflow; verification v3 and lane snapshot v2 share bounded byte-exact capture; per-attempt Write scope and cooperative checkout-exclusive observation are wired; and P1 factory blueprints include protected tests and acceptance auditing. P2 adds read-only metrics, the `WorkerCompletion` v10 usage ledger, and SQLite v14 outcomes. Manifest v9 remains current; P3 is the next separate implementation phase.
 - **Standing architectural guardrails:** Preserve ADRs `0001`–`0009`; current stores are `factories.sqlite` v14 and `WorkerCompletion` v10, while manifests remain v9. Batch future schema changes deliberately rather than bumping per feature. The dispatcher tool schemas remain eight tools, exactly pinned at 24,591 serialized characters / 24,597 UTF-8 bytes in [`bootstrap/tools.test.ts`](../../bootstrap/tools.test.ts); any future change needs an explicit resolved decision and budget review.
 - **Settled prior art:** Runtime **Steering notes** (`/bootsteer`, [ADR 0009](../../docs/adr/0009-file-backed-steering-notes-in-turn-messages.md), [`.scratch/node-steering-notes/`](../node-steering-notes/spec.md)) are shipped on `main` (`46eafd1`); downstream telemetry and **Constraint proposal** decisions consume their durable `steering/` records as-is.
@@ -31,10 +31,11 @@ Buildable specifications for aligning the Bootstrap **Software factory** across 
 
 ## Not yet specified
 
-- P0 **Risk lanes** gate approval at **Decision nodes**; they do not skip nodes. Revisit conditional skipping only if lazy node launch is taken up in a later phase.
+Nothing open.
 
 ## Out of scope
 
+- Conditional node skipping by **Risk lanes**. Lanes gate approval at **Decision nodes** only. Skipping would need lazy node launch, which is a separate effort.
 - Re-designing or modifying `/bootsteer` runtime **Steering notes** ([ADR 0009](../../docs/adr/0009-file-backed-steering-notes-in-turn-messages.md)), which are already implemented and merged on `main`.
 - `P4` boundary expansions from [`docs/factory-alignment-roadmap.md`](../../docs/factory-alignment-roadmap.md): per-run git worktree concurrency (`workspace_strategy: "worktree"`), Linux OS worker sandboxing (`bwrap`/Landlock/cgroups), and external Jira/Linear/GitHub intake or draft-PR CLI adapters.
 - Autonomous post-merge deployment, autonomous incident remediation, or unattended comment-triggered PR auto-fix loops (`/autofix-pr`-style workflows).
