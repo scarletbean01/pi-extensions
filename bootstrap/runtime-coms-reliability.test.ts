@@ -83,11 +83,12 @@ async function startComsAgent(
 	t: test.TestContext,
 	name = "sender",
 	extraExtensions: string[] = [],
+	laterExtensions: string[] = [],
 ): Promise<{ group: SpawnedGroup; stdout: () => string; stderr: () => string; prompt: (id: string, message?: string) => Promise<void>; endpoint: string }> {
 	iso.env.PI_COMS_ACK_TIMEOUT_MS = String(ackTimeoutMs);
 	const providerPath = join(iso.root, "fake-provider.ts");
 	writeFileSync(providerPath, fakeProviderExtensionSource(providerUrl));
-	const group = spawnGroup("pi", [...isolated, "-e", providerPath, "--model", "bootstrap-fake/model", ...extraExtensions.flatMap(path => ["-e", path]), "-e", coms, "--cname", name, "--project", project], { cwd: iso.root, env: iso.env });
+	const group = spawnGroup("pi", [...isolated, "-e", providerPath, "--model", "bootstrap-fake/model", ...extraExtensions.flatMap(path => ["-e", path]), "-e", coms, ...laterExtensions.flatMap(path => ["-e", path]), "--cname", name, "--project", project], { cwd: iso.root, env: iso.env });
 	let stdout = "";
 	let stderr = "";
 	group.child.stdout.on("data", data => { stdout += data.toString(); });
@@ -536,6 +537,70 @@ test("a second Coms handoff arriving while an aborted turn's reply is still bein
 	assert.equal(secondReplies[0].response, "Second handoff handled.");
 	assert.equal(provider.bodies().length, 1);
 	assert.match(provider.bodies()[0], /Handoff second-handoff/);
+	assert.equal(receiver.stderr(), "");
+});
+
+test("a Coms handoff queued before a mid-run abort is logged as stranded and only runs when a later turn starts", { timeout: 25_000 }, async t => {
+	// Known gap (issue 06): Pi 1.10 does not drain the follow-up queue after an aborted run and gives extensions no
+	// way to read or drain it, so Coms cannot recover a handoff queued before the abort. It must at least log it.
+	const iso = isolatedPiEnvironment();
+	mkdirSync(join(iso.comsDir, "sockets"), { recursive: true });
+	const firstEndpoint = join(iso.comsDir, "sockets", "first-sender.sock");
+	const secondEndpoint = join(iso.comsDir, "sockets", "second-sender.sock");
+	const firstReplies: any[] = [];
+	const secondReplies: any[] = [];
+	const firstPeer = await listenAckPeer(firstEndpoint, env => firstReplies.push(env));
+	const secondPeer = await listenAckPeer(secondEndpoint, env => secondReplies.push(env));
+	let releaseFirst!: () => void;
+	const firstGate = new Promise<void>(resolve => { releaseFirst = resolve; });
+	const provider = await startScriptedProvider(async requestNumber => {
+		if (requestNumber === 0) await firstGate;
+		return { text: `Reply ${requestNumber}` };
+	});
+	const logPath = join(iso.root, "coms-log.json");
+	const observerPath = join(iso.root, "coms-log-observer.ts");
+	writeFileSync(observerPath, `import { writeFileSync } from "node:fs";
+export default function (pi) {
+	pi.on("agent_settled", async (_event, ctx) => {
+		const log = ctx.sessionManager.getEntries().filter(e => e.type === "custom" && e.customType === "coms-log").map(e => e.data);
+		writeFileSync(${JSON.stringify(logPath)}, JSON.stringify(log));
+	});
+}
+`);
+	const receiver = await startComsAgent(iso, provider.url, 2_000, t, "receiver", [], [observerPath]);
+	t.after(async () => {
+		releaseFirst();
+		await firstPeer.close();
+		await secondPeer.close();
+		await provider.close();
+		iso.cleanup();
+	});
+	const handoff = (msgId: string, senderEndpoint: string) => JSON.stringify({
+		type: "prompt", msg_id: msgId, sender_session: `${msgId}-session`, sender_endpoint: senderEndpoint,
+		sender_name: msgId, sender_cwd: iso.root, hops: 0, timestamp: new Date().toISOString(), prompt: `Handoff ${msgId}`,
+	}) + "\n";
+	const comsLog = (): any[] => existsSync(logPath) ? JSON.parse(readFileSync(logPath, "utf8")) : [];
+
+	assert.equal(JSON.parse(await rawExchange(receiver.endpoint, handoff("first-handoff", firstEndpoint))).type, "ack");
+	await waitFor(() => provider.bodies().length === 1, "first handoff's turn did not reach the provider");
+	// The run is streaming normally, so the second handoff goes onto Pi's follow-up queue before any abort.
+	assert.equal(JSON.parse(await rawExchange(receiver.endpoint, handoff("second-handoff", secondEndpoint))).type, "ack");
+	receiver.group.child.stdin.write(JSON.stringify({ id: "abort-1", type: "abort" }) + "\n");
+
+	await waitFor(() => comsLog().some(e => e.event === "inbound_stranded"), `stranded handoff was not logged\n${receiver.stderr()}`);
+	const stranded = comsLog().filter(e => e.event === "inbound_stranded").map(e => e.msg_id);
+	assert.deepEqual(stranded, ["second-handoff"]);
+	assert.equal(firstReplies.length, 1, "the aborted first handoff still gets its reply");
+	assert.equal(firstReplies[0].msg_id, "first-handoff");
+	assert.equal(secondReplies.length, 0);
+	assert.equal(provider.bodies().length, 1, "no turn started for the stranded handoff");
+
+	// Any later run drains the stranded follow-up after its own turn, and Coms still routes the reply.
+	await receiver.prompt("later-1", "Unrelated later prompt.");
+	await waitFor(() => secondReplies.length === 1, `stranded handoff was not delivered by a later run (provider requests: ${provider.bodies().length})`);
+	assert.equal(secondReplies[0].msg_id, "second-handoff");
+	assert.equal(provider.bodies().length, 3);
+	assert.match(provider.bodies()[2], /Handoff second-handoff/);
 	assert.equal(receiver.stderr(), "");
 });
 

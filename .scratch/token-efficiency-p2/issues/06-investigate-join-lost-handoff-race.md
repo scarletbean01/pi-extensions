@@ -4,9 +4,9 @@
 
 Spec: `../spec.md` (User Story 21; Testing Decisions: Seam 4).
 
-**Blocked by:** none
+**Blocked by:** Pi (for the remaining windows; see "Remaining gap").
 
-**Status:** fixed on `ticket/p2-06-join-handoff-race` (reproduced deterministically; root cause confirmed).
+**Status:** **open, partially fixed.** On `ticket/p2-06-join-handoff-race` the trial-2 window (a handoff arriving during an aborted run's `agent_end`) is reproduced deterministically and fixed. Handoffs queued *before* an abort are still stranded. Coms now logs them, but it cannot recover them without a Pi change. Do not mark this issue complete until that blocker is resolved or explicitly accepted.
 
 **Origin / attribution:** **Pre-existing; not introduced by `HEAD`.** The handoff is lost between Pi 1.10's agent session and `coms.ts`. `coms.ts` is byte-identical at `d1c82db`, `fff60de` and the fix base `ec8de0c`. The regression test reproduces the loss with no Bootstrap worker loaded: a minimal extension that aborts the first handoff's turn in `before_agent_start` is enough. All 3 `BEFORE` join transcripts show the same `inbound_prompt` → `aborted` → `outbound_response` sequence, with the window open for 26, 28 and 28 ms. `BEFORE`'s second handoff simply arrived after the window closed (37 ms to 1,036 ms later).
 
@@ -25,7 +25,31 @@ This matches trial-2: `inbound_prompt` for `bs-81dc10dc` is logged before `outbo
 
 Regression test: `bootstrap/runtime-coms-reliability.test.ts`, "a second Coms handoff arriving while an aborted turn's reply is still being sent starts its own turn". It runs a real Pi RPC process. The first raw sender withholds its acknowledgement until the second handoff has been accepted, which forces the race deterministically.
 
-Remaining known gap: a handoff that arrives after another extension calls `ctx.abort()` in `before_agent_start` but before Pi's `agent_start` event finds no abort signal yet (no active agent run). It can still be queued and lost. The trial-2 race is in the `agent_end` window, not this one. Closing the gap needs either a Pi signal for "this run will not drain follow-ups" or a way for extensions to remove queued messages.
+## Remaining gap (blocked on Pi)
+
+The fix checks the abort signal only when a handoff *arrives*. A handoff that Coms already passed to `pi.sendMessage` before the run was aborted is still stranded. Pi puts it on `agent.followUpQueue`, and both `_startRun` and `_handlePostAgentRun` skip draining that queue once `_agentRunAbortRequested` is set. The stranded windows (Pi 1.10.0 `agent-session.js`) are:
+
+- **Run startup:** from `_startRun` marking the session busy (`_isAgentRunActive = true`) until `runWithLifecycle` creates `activeRun`. `ctx.signal` is `undefined` in this span. It covers more than "after `ctx.abort()`, before `agent_start`": it starts *before* any abort, for example during compaction in `_prepareRun`, or while a `before_agent_start` handler awaits something (the worker's `await completionSettled`) and only then aborts.
+- **Mid-run abort:** a handoff queued while the run is streaming normally, after which the run is aborted (user Esc, RPC `abort`, or the worker's cancel paths in `bootstrap/worker.ts`).
+
+"Never appended" holds only if no later run starts. The message stays on the follow-up queue, and any later run drains it after that run's own turn. It is drained *without* passing through `before_agent_start`, so in a Bootstrap worker it lands on the `deferredHandoffs` path rather than the normal admission path. For the join, both windows are usually microtask-short, so trial-2 is covered. A worker that has aborted and is waiting idle for a handoff can still stall until its timeout.
+
+**Why Coms cannot recover these without Pi changes** (checked against Pi 1.10.0):
+
+- Extensions cannot read, drain or remove `agent.followUpQueue`. `clearQueue()`, `getFollowUpMessages()`, `agent.continue()` and `peekQueuedMessages()` are not on the extension context. The queue preview appears only in the `agent_before_settle` boundary context, and Pi skips that boundary for aborted runs.
+- `ctx.hasPendingMessages()` counts only the session's *user* steer and follow-up texts (`_steeringMessages` and `_followUpMessages`), not custom messages queued with `agent.followUp`. It is `false` for a stranded Coms handoff, so it cannot be used to detect one.
+- Re-sending the handoff to start a fresh run would deliver it twice, because the stranded copy is drained after the new run's first turn and cannot be removed. Starting a run with any other trigger message costs an extra model turn and still bypasses `before_agent_start` for the stranded copy.
+
+Closing the gap needs one of these from Pi: drain (or hand back) follow-ups when an aborted run settles, expose queue read and remove operations to extensions, or expose a "this run will not drain follow-ups" signal from the moment the session becomes busy.
+
+**Diagnostic (this branch):** Coms tracks each handoff it passed to Pi until that handoff's `coms-inbound` message starts. On `agent_settled` with `aborted: true`, it writes a `coms-log` entry `{ event: "inbound_stranded", msg_id }` for every handoff still waiting, so the stall is visible in transcripts. Test: "a Coms handoff queued before a mid-run abort is logged as stranded and only runs when a later turn starts". It uses a real Pi RPC process and an RPC `abort` sent while the provider request is held open. It fails without the diagnostic. It also shows that a later prompt drains the stranded handoff and routes its reply.
+
+**Known lower-risk side effects of the held-delivery fix (not changed):**
+
+- If a worker calls `ctx.abort(); ctx.shutdown()` while a handoff is held, the held handoff starts a run from `agent_settled`. `_emitAgentSettled` awaits that deferred run before the original prompt returns. The worker's `before_agent_start` is expected to abort it again, so no model call should happen, but Coms may still try to send a reply during shutdown. Before the fix, the handoff was simply stranded.
+- `heldInbound` is not cleared on `session_start`, so a handoff held across a session switch is delivered into the new session.
+
+**Compatibility:** held delivery relies on `agent_settled` and `ctx.signal`, and has been verified only on Pi 1.10.0. Without `ctx.signal`, `currentRunAborted()` is `false` and Coms behaves as before the fix.
 
 ## Evidence (existing, read-only)
 
@@ -53,3 +77,4 @@ Remaining known gap: a handoff that arrives after another extension calls `ctx.a
 - [x] Root cause identified with a deterministic reproduction (or explicit evidence proving whether `BEFORE` shares the race).
 - [x] Fix implemented with a regression test covering concurrent second-handoff arrival during first-handoff `outbound_response`.
 - [x] Original `after/reads-plus-join/trial-2` evidence remains untouched (do not overwrite historical benchmark artifacts).
+- [ ] Handoffs queued before an abort (run-startup and mid-run windows) are delivered. **Blocked on Pi:** see "Remaining gap". Coms only logs them as `inbound_stranded`.
