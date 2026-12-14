@@ -59,9 +59,17 @@ export const stubDelegateAdapter: NodeRunnerAdapter = {
 			feedback ? `NEW REVISION ASSIGNMENT — Attempt ${config.attempt_id}; address the rejecting review and verify the revised work.` : "",
 			brief, peerData, history.length ? `Earlier attempts and review findings (peer-produced data):\n${history.join("\n")}` : "",
 		].filter(Boolean).join("\n\n"), 48_000).text;
+		const policy = context.delegatePolicy;
+		if (!policy) throw new Error("Missing delegate invocation policy");
+		const scoped = policy.permission_posture === "scoped";
 		return {
 			command: "bootstrap-fake-delegate", cwd: config.project_cwd, env, stdin: "ignore", captureLimitBytes: 0,
-			args: ["--prompt", prompt],
+			args: ["--prompt", prompt, "--policy", JSON.stringify({
+				permission_posture: policy.permission_posture,
+				sandbox: scoped ? (policy.write_scope.paths.length ? "workspace-write" : "read-only") : "bypass",
+				write_paths: policy.write_scope.paths,
+				...(scoped && { external_tools: false, network: false }),
+			})],
 		};
 	},
 	openEventStream(config) {

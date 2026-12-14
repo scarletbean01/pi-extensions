@@ -26,6 +26,8 @@ export interface DelegateEvidence {
 	};
 	error_class: string | null;
 	permission_posture: DelegateConfig["permission_posture"];
+	/** Additive v1 flag; old bypass records may lack it. */
+	unbounded_external_effects?: true;
 }
 
 export function delegateRecord(value: unknown): value is Record<string, unknown> {
@@ -56,6 +58,7 @@ export function checkDelegateEvidence(raw: unknown): void {
 	if (!delegateRecord(raw) || raw.version !== 1 || (raw.harness !== "claude" && raw.harness !== "codex") ||
 		!nullableString(raw.cli_version) || !nullableString(raw.session_id) || !nullableString(raw.error_class) ||
 		(raw.permission_posture !== "scoped" && raw.permission_posture !== "bypass") ||
+		(raw.unbounded_external_effects !== undefined && (raw.unbounded_external_effects !== true || raw.permission_posture !== "bypass")) ||
 		typeof raw.transcript_path !== "string" || isAbsolute(raw.transcript_path) || raw.transcript_path.split(/[\\/]/).some(part => !part || part === "." || part === "..") ||
 		typeof raw.transcript_sha256 !== "string" || !/^[a-f0-9]{64}$/.test(raw.transcript_sha256) || !delegateRecord(raw.usage)) {
 		throw new Error("Unsupported or malformed delegate_evidence");

@@ -17,7 +17,7 @@ import {
 } from "./contracts.ts";
 import { verifyManagedBoundReviewPlan } from "./factory-requests.ts";
 import { acquireCheckoutObservation, riskLaneCheckoutPrerequisites, riskLaneCooperationGroup, type CheckoutObservationLease, type CheckoutObservationMode } from "./checkout-observation.ts";
-import { evaluateDecisionApprovalRiskLane, captureLaneSnapshot, laneBeforePath, prepareLaneSnapshot, recordLaneObservationError, writePreparedLaneSnapshot } from "./lanes.ts";
+import { assessAttemptRiskLane, evaluateDecisionApprovalRiskLane, captureLaneSnapshot, laneBeforePath, prepareLaneSnapshot, recordLaneObservationError, writePreparedLaneSnapshot } from "./lanes.ts";
 import { blockingWriteScopeFailure, captureWriteScopeBefore, persistPreparedWriteScope, prepareWriteScopeCompletion, recordWriteScopeOnAttemptEnd, settleWriteScopeOnAbnormalEnd, writeScopeModeOf, type PreparedWriteScopeCompletion } from "./write-scope.ts";
 import {
 	claimHandoff, claimJoinHandoff, evaluateHandoff, evaluateJoinHandoff, findPendingReleaseOffer, handoffClaimPath, handoffNotification,
@@ -38,6 +38,7 @@ import {
 } from "./node-admission.ts";
 import { STUB_DELEGATE_FLAG, stubDelegateAdapter } from "./delegate-stub.ts";
 import { openDelegateTranscript } from "./delegate-transcript.ts";
+import { assertDelegateCredentialPolicy } from "./delegate-config.ts";
 import type { DelegateEvidence } from "./delegate-evidence.ts";
 import { commandNodeAdapter } from "./node-runner-command.ts";
 import type {
@@ -377,7 +378,7 @@ export function createNodeRunnerDriver(
 		errMsg?: string,
 		commandEvidence?: CommandEvidence,
 		cfg = config,
-		settleOptions?: { suppressCapacityEscalation?: boolean; writerMaySurvive?: boolean },
+		settleOptions?: { suppressCapacityEscalation?: boolean; writerMaySurvive?: boolean; delegateEvidence?: DelegateEvidence },
 	) => {
 		const dispFile = dispositionPath(cfg.session_dir, activeKey(cfg));
 		if (state !== "needs_attention" && (ownershipAdmitted || existsSync(ownershipPath(cfg.session_dir, cfg.instance_id)))) {
@@ -402,7 +403,7 @@ export function createNodeRunnerDriver(
 		}
 		if (!existsSync(resultPath(cfg.session_dir, activeKey(cfg))) && !existsSync(dispFile)) {
 			try {
-				const record = dispositionRecord(cfg, state, reason, causes, new Date().toISOString(), commandEvidence);
+				const record = dispositionRecord(cfg, state, reason, causes, new Date().toISOString(), commandEvidence, settleOptions?.delegateEvidence);
 				if (cfg.review_plan) publishExclusive(dispFile, JSON.stringify(record, null, 2) + "\n", Boolean(cfg.factory_managed));
 				else atomicJson(dispFile, record);
 			} catch { /* ignore */ }
@@ -540,6 +541,8 @@ export function createNodeRunnerDriver(
 			predecessorsMap[srcNode] = resultPath(config.session_dir, sKey);
 		}
 		const inputKey = attemptKey(config.review_plan, config.instance_id);
+		const delegate = config.kind === "delegate" ? config.delegate : undefined;
+		if (delegate) assertDelegateCredentialPolicy(delegate, config.node_id);
 		const invocation = adapter.buildInvocation(config, {
 			key,
 			inputKey,
@@ -547,6 +550,10 @@ export function createNodeRunnerDriver(
 			upstreamIndexPath: upstreamIndexPath(config.session_dir),
 			predecessorsMap,
 			baseEnv: caps.launch_mode === "headless_process" ? env : process.env,
+			...(delegate && { delegatePolicy: {
+				permission_posture: delegate.permission_posture,
+				write_scope: { mode: writeScopeModeOf(config), paths: [...(config.write_scope_paths ?? config.write_paths ?? [])] },
+			} }),
 		});
 
 		if (hasLocalCheckout) {
@@ -935,7 +942,12 @@ export function createNodeRunnerDriver(
 		const classified = events && transcriptRef
 			? events.finish(processOutcome, transcriptRef)
 			: adapter.classifyOutcome(config, invocation, processOutcome, decisionLoop, evidence);
-		return { result: classified.result, evidence: classified.commandEvidence ?? evidence, delegateEvidence: classified.delegateEvidence };
+		const delegateEvidence = classified.delegateEvidence && delegate ? {
+			...classified.delegateEvidence,
+			permission_posture: delegate.permission_posture,
+			...(delegate.permission_posture === "bypass" && { unbounded_external_effects: true as const }),
+		} : classified.delegateEvidence;
+		return { result: classified.result, evidence: classified.commandEvidence ?? evidence, delegateEvidence };
 	};
 
 	const stripDecisionVerdict = (candidate: BootstrapResult, field: string) => {
@@ -1002,6 +1014,21 @@ export function createNodeRunnerDriver(
 			if (loop && result.outputs) delete result.outputs[loop.field];
 		};
 		applyWriteScopeFailure();
+
+		if (hasLocalCheckout && config.kind === "delegate" && !caps.direction_requests && config.lanes?.closed.length) {
+			const lane = assessAttemptRiskLane(config.lanes, config.project_cwd, preparedWriteScope);
+			if (lane.lane === "closed") {
+				const paths = lane.deciding_paths.join(", ") || lane.reason || "unknown scope";
+				let reason = `${config.node_id} hit a closed risk lane (${paths}); delegate cannot request direction`;
+				if (writeScopeFailureReason) reason += `; ${writeScopeFailureReason}`;
+				try {
+					if (preparedWriteScope) persistPreparedWriteScope(preparedWriteScope, config.node_id, durableReview);
+				} catch (error) { reason += `; could not persist Write scope evidence (${errorMessage(error)})`; }
+				endWithoutExecuting("blocked", reason, [{ node_id: config.node_id, state: "blocked", reason }], undefined, evidence, config,
+					{ suppressCapacityEscalation: true, delegateEvidence });
+				return;
+			}
+		}
 
 		let ranApprovalLaneGate = false;
 		if (hasLocalCheckout && config.lanes && loop && reviewer && result.status === "success" && reviewVerdict(loop, result) === "approve") {

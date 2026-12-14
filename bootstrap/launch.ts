@@ -528,8 +528,8 @@ export async function executePreparedLaunch(
 			const dispatcher = deps.dispatcher();
 			const hasJoin = inbound.some(edges => edges.length > 1);
 			const hasCommandNode = mapped.some(({ node }) => node.kind === "command");
-			const activeLanes = decisionPlan ? lanes : undefined;
 			const runner_kinds = [...new Set(mapped.map(({ node }) => node.kind ?? "agent"))];
+			const activeLanes = decisionPlan || runner_kinds.includes("delegate") ? lanes : undefined;
 			const delegateEnvelope = runner_kinds.includes("delegate") ? { runner_kinds, runner_extensions: DELEGATE_EXTENSIONS } : {};
 			const manifestVersion = runner_kinds.includes("delegate") ? DELEGATE_VERSION : learnedConstraints
 				? CONSTRAINTS_VERSION

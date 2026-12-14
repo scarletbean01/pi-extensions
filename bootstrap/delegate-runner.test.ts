@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
+import { writeScopePath } from "./write-scope.ts";
+import { dispositionPath } from "./session-store.ts";
 import { supportsDelegateTranscripts } from "./delegate-transcript.ts";
 import { installFakeDelegateHarness } from "./test-support/delegate-adapter.ts";
 import type { Host, HostPreflightResult } from "./host.ts";
@@ -170,25 +172,27 @@ tracerTest("a command review can reject a delegate, which starts a fresh harness
 
 const success = JSON.stringify({ type: "result", subtype: "success", summary: "finished", session_id: "stub-1", cli_version: "0.1", usage: { input_tokens: 4, output_tokens: 2 } });
 
-interface HarnessOptions { waitForStdin?: boolean; hang?: boolean; symlinkAttempts?: boolean; replaceTranscript?: boolean; taskTimeoutMs?: number; inactivityS?: number }
+interface HarnessOptions { waitForStdin?: boolean; hang?: boolean; symlinkAttempts?: boolean; replaceTranscript?: boolean; taskTimeoutMs?: number; inactivityS?: number; bypass?: boolean; outsideWrite?: boolean; writeScope?: boolean }
 
 function runFixture(t: test.TestContext, lines: string[], exitCode: number, options: HarnessOptions = {}) {
 	const cwd = mkdtempSync(join(tmpdir(), "delegate-tracer-"));
 	t.after(() => rmSync(cwd, { recursive: true, force: true }));
-	const sessionDir = join(cwd, "session");
-	mkdirSync(sessionDir);
+	const sessionDir = join(cwd, ".pi", "agent-sessions", "tracer");
+	mkdirSync(sessionDir, { recursive: true });
 	const external = join(cwd, "external");
 	if (options.symlinkAttempts) {
 		mkdirSync(external);
 		symlinkSync(external, join(sessionDir, "attempts"));
 	}
 	installFakeDelegateHarness(cwd);
+	if (options.writeScope) assert.equal(spawnSync("git", ["init", "-q"], { cwd }).status, 0);
 	atomicJson(join(cwd, "script.json"), { sessionDir, lines, exitCode, ...options });
 	const identity = { run_id: "tracer", node_id: "external", persona_name: "external", instance_id: "external", attempt_id: "external" };
 	const configPath = join(sessionDir, "config.json");
 	atomicJson(configPath, {
 		...identity, task_id: identity.run_id, version: 12, kind: "delegate", runner_kinds: ["delegate"], runner_extensions: { delegate_evidence: 1 },
-		delegate: { harness: "claude", inactivity_s: options.inactivityS ?? 1, model: "configured-test" },
+		delegate: { harness: "claude", inactivity_s: options.inactivityS ?? 1, model: "configured-test", ...(options.bypass ? { permission_posture: "bypass" } : {}) },
+		...(options.writeScope ? { write_scope_mode: "blocking", write_paths: ["observed.json", "external.prompt.txt"] } : {}),
 		token: "tracer-token", topology: "chain", session_dir: sessionDir, project_cwd: cwd, coms_dir: join(cwd, "coms"),
 		coms_project: "test", ready_timeout_ms: 3000, task_timeout_ms: options.taskTimeoutMs ?? 3000, sub_task: "trace",
 	});
@@ -218,6 +222,64 @@ tracerTest("delegate runs headlessly with closed stdin, a pre-published executio
 	assert.equal(env.HERDR_PANE_ID, undefined);
 	assert.equal(env.BOOTSTRAP_STUB_AUTH, "keep-me");
 	assert.equal(env.GIT_TERMINAL_PROMPT, "0");
+});
+
+tracerTest("scoped defaults to read-only with external tools and network off", t => {
+	const f = run(t, [success], 0);
+	assert.deepEqual(readJson(join(f.sessionDir, "policy.json")), { permission_posture: "scoped", sandbox: "read-only", write_paths: [], external_tools: false, network: false });
+});
+
+tracerTest("mechanical Write scope blocks a successful harness that ignores workspace-write controls", t => {
+	const f = run(t, [success], 0, { writeScope: true, outsideWrite: true });
+	assert.equal(f.completion.result.status, "failure");
+	assert.equal(f.completion.handoff_suppression, "write_scope");
+	const observation = readJson<{ before_complete: boolean; after_complete: boolean; assessment: { status: string; violations: string[] } }>(writeScopePath(f.sessionDir, "external"));
+	assert.equal(observation.before_complete, true);
+	assert.equal(observation.after_complete, true);
+	assert.equal(observation.assessment.status, "violation");
+	assert.deepEqual(observation.assessment.violations, ["closed.txt"]);
+	assert.deepEqual(readJson(join(f.sessionDir, "policy.json")), { permission_posture: "scoped", sandbox: "workspace-write", write_paths: ["observed.json", "external.prompt.txt"], external_tools: false, network: false });
+});
+
+tracerTest("bypass invocation records unbounded external effects in completion evidence", t => {
+	const f = run(t, [success], 0, { bypass: true });
+	assert.equal(f.completion.result.status, "success");
+	assert.equal(f.completion.delegate_evidence?.permission_posture, "bypass");
+	assert.equal(f.completion.delegate_evidence?.unbounded_external_effects, true);
+	assert.equal(readJson<{ sandbox: string }>(join(f.sessionDir, "policy.json")).sandbox, "bypass");
+});
+
+tracerTest("a standalone delegate touching a closed Risk lane settles blocked without routing", async t => {
+	const cwd = mkdtempSync(join(tmpdir(), "delegate-closed-"));
+	const taskId = "delegate-closed";
+	const store = new SessionStore(join(cwd, "index"));
+	cleanDetachedDelegate(t, cwd, store, taskId);
+	assert.equal(spawnSync("git", ["init", "-q"], { cwd }).status, 0);
+	mkdirSync(join(cwd, ".pi"));
+	writeFileSync(join(cwd, ".pi", "bootstrap.json"), JSON.stringify({ lanes: { closed: ["closed.txt"] } }));
+	installFakeDelegateHarness(cwd);
+	const env = { ...process.env, PI_BOOTSTRAP_TEST_DELEGATE: "1", PI_COMS_DIR: join(cwd, "coms"), PATH: `${cwd}:${process.env.PATH}` };
+	const noHost = () => { throw new Error("headless run must not contact Host"); };
+	const deps = {
+		env, store, home: cwd, execPath: process.execPath, extensionDir: resolve(import.meta.dirname, ".."), now: Date.now,
+		checkHostAvailable: noHost, selectAndPreflightHost: noHost, assertNotFactoryRequestId: () => {}, dispatcher: () => undefined,
+		isFactoryManagedRun: () => false, reconcileRun: () => store.load(taskId), persistPreReleaseCancel: () => {}, closeOwnedEntries: noHost,
+	};
+	const prepared = prepareDirectLaunch(deps, { topology: "graph", project_cwd: cwd, task: "closed trace", ready_timeout_ms: 5000,
+		agents: [{ kind: "delegate", node_id: "external", sub_task: "trace", delegate: { harness: "claude" } }],
+	});
+	const sessionDir = join(cwd, ".pi", "agent-sessions", taskId);
+	atomicJson(join(cwd, "script.json"), { sessionDir, lines: [success], exitCode: 0, outsideWrite: true });
+	await executePreparedLaunch(deps, { ...prepared, taskId });
+	const [entry] = store.load(taskId).pane_manifest;
+	const path = dispositionPath(sessionDir, entry.instance_id);
+	const result = resultPath(sessionDir, entry.instance_id);
+	const deadline = Date.now() + 5000;
+	while (!existsSync(path) && !existsSync(result) && Date.now() < deadline) await delay(25);
+	assert.equal(existsSync(result), false, "the attempt must not publish a routable completion");
+	const disposition = readJson<{ state: string; reason: string }>(path);
+	assert.equal(disposition.state, "blocked");
+	assert.match(disposition.reason, /closed.*closed\.txt/i);
 });
 
 tracerTest("oversized multi-turn stream is preserved byte for byte and v12 evidence records its digest", t => {

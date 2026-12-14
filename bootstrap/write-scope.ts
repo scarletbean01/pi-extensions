@@ -63,6 +63,8 @@ export interface WriteScopeRecord {
 export interface PreparedWriteScopeCompletion {
 	path: string;
 	record: WriteScopeRecord;
+	/** Unpersisted endpoints, available only when the delta is attributable. */
+	snapshots?: { before: RepoSnapshot; after: RepoSnapshot };
 }
 
 const BEFORE_SUFFIX = ".write-scope-before.json";
@@ -573,6 +575,7 @@ export function prepareWriteScopeCompletion(options: {
 	const violations = evaluateWriteScopePaths(changedPaths, allowed);
 	return {
 		path: outPath,
+		snapshots: { before: before.snapshot, after },
 		record: {
 			version: 1,
 			instance_id: options.instanceId,

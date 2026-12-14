@@ -101,8 +101,13 @@ export function normalizeDelegateConfig(
 		config[field] = [...value];
 	}
 	if (config.passthrough_env?.some(name => !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name))) throw new Error(`${label}.passthrough_env must contain environment variable names`);
-	if (permission_posture === "bypass" && config.passthrough_env?.length) {
-		throw new Error(`${label} [bypass_with_passthrough_env]: bypass cannot be combined with additional pass-through environment variables`);
-	}
+	assertDelegateCredentialPolicy(config, nodeId);
 	return config;
+}
+
+/** Check the effective settings again at invocation, independently of the adapter. */
+export function assertDelegateCredentialPolicy(config: DelegateConfig, nodeId: string): void {
+	if (config.permission_posture === "bypass" && config.passthrough_env?.length) {
+		throw new Error(`Node ${nodeId}: delegate [bypass_with_passthrough_env]: bypass cannot be combined with additional pass-through environment variables`);
+	}
 }
