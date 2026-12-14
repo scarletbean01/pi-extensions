@@ -1772,6 +1772,9 @@ export default function (pi: ExtensionAPI) {
 				if (params.dry_run && params.wait_ms !== undefined) {
 					throw new Error("Cannot combine dry_run: true with wait_ms");
 				}
+				if (params.dry_run && params.auto_report !== undefined) {
+					throw new Error("Cannot combine dry_run: true with auto_report");
+				}
 				if (Object.hasOwn(params as Record<string, unknown>, "personas") && (params as Record<string, unknown>).personas !== undefined) {
 					throw new Error('Inline "personas" are only supported on Factory drafts; direct runs and dry-run staging must use Persona files in .pi/agents/ or ~/.pi/agent/agents/.');
 				}

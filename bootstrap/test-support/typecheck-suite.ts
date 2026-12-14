@@ -9,7 +9,7 @@ export const TYPECHECK_PI_ROOT_ENV = "PI_BOOTSTRAP_TYPECHECK_PI_ROOT";
 const SUPPORTED_NODE_TYPES_MAJOR = 22;
 const VERSION_PROBE_TIMEOUT_MS = 10_000;
 const KILL_GRACE_MS = 1_000;
-const SUPPORTED_PI_VERSION_RANGE = "1.5.x–1.8.0";
+const SUPPORTED_PI_VERSION_RANGE = "1.5.x–1.8.0, 1.10.0";
 const PI_PACKAGE_NAMES = ["@earendil-works/pi-coding-agent", "@mariozechner/pi-coding-agent"] as const;
 const AGENT_CORE_PACKAGE_NAMES = ["@earendil-works/pi-agent-core", "@mariozechner/pi-agent-core"] as const;
 const AI_PACKAGE_NAMES = ["@earendil-works/pi-ai", "@mariozechner/pi-ai"] as const;
@@ -228,7 +228,7 @@ function isSupportedPiVersion(version: string): boolean {
 	if (!match) return false;
 	const [, majorText, minorText, patchText] = match;
 	const major = Number(majorText), minor = Number(minorText), patch = Number(patchText);
-	return major === 1 && minor >= 5 && (minor < 8 || (minor === 8 && patch === 0));
+	return major === 1 && ((minor >= 5 && (minor < 8 || (minor === 8 && patch === 0))) || (minor === 10 && patch === 0));
 }
 function declarationSet(root: string): { declarations?: DeclarationSet; issues: string[] } {
 	const rootMetadata = readPackage(root);

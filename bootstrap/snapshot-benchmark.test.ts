@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { captureSnapshot, diffSnapshots } from "./snapshot.ts";
-import { createSnapshotBenchmarkExpectedSnapshot, createSnapshotBenchmarkFixture } from "./snapshot-benchmark.ts";
+import { createSnapshotBenchmarkExpectedSnapshot, createSnapshotBenchmarkFixture, timedOversizedPrecheck } from "./snapshot-benchmark.ts";
 
 test("benchmark fixture includes ignored and untracked files over 64 MiB and captures repeatably", t => {
 	const parent = mkdtempSync(join(tmpdir(), "snapshot-benchmark-test-"));
@@ -42,6 +42,11 @@ test("benchmark fixture includes ignored and untracked files over 64 MiB and cap
 		assert.ok(first.files[fixture.untrackedPath]);
 		assert.deepEqual(diffSnapshots(expected.files, first.files), []);
 		assert.deepEqual(diffSnapshots(first.files, second.files), []);
+
+		const oversized = timedOversizedPrecheck(fixture);
+		assert.equal(oversized.fileReads, 0);
+		assert.ok(oversized.captureMs >= 0);
+		assert.equal(oversized.reason, `Snapshot exceeded ${fixture.dataBytes - 1} bytes`);
 	} finally {
 		if (previousGitConfigGlobal === undefined) delete process.env.GIT_CONFIG_GLOBAL;
 		else process.env.GIT_CONFIG_GLOBAL = previousGitConfigGlobal;

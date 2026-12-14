@@ -390,7 +390,9 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 	// Filter in context_with_system rather than context so Pi 1.10+ does not collapse
 	// mid-conversation system/tool messages into index 0 via restoreSystemMessages().
 	// On Pi older than 1.10 this event is never emitted, so filtering is safely skipped.
-	pi.on("context_with_system" as any, async (event: { messages?: unknown[] }) => {
+	// Register via a local overload signature so strict tsc accepts both Pi 1.10+ and 1.5.x–1.8.0 declarations.
+	type ContextWithSystemHandler = (event: { type?: string; messages?: unknown[] }) => Promise<{ messages: unknown[] } | undefined>;
+	(pi.on as unknown as (event: "context_with_system", handler: ContextWithSystemHandler) => unknown)("context_with_system", async (event) => {
 		if (!config || !released || !admitted || detached || !Array.isArray(event?.messages)) return;
 		const filtered = event.messages.filter(msg => !isClaimedHandoffEnvelope(msg, config!) && !isEmptyAbortedAssistant(msg));
 		if (filtered.length !== event.messages.length) return { messages: filtered };

@@ -3967,7 +3967,7 @@ test("bootstrap_generate supports wait_ms and auto_report, rejects dry_run with 
 	assert.ok(genTool.parameters.properties.auto_report, "bootstrap_generate schema exposes auto_report");
 	assert.match(genTool.description, /wait_ms/);
 
-	// 2. dry_run: true + wait_ms (both > 0 and 0) is rejected cleanly.
+	// 2. dry_run: true + wait_ms (both > 0 and 0) or auto_report is rejected cleanly.
 	for (const waitMs of [1000, 0]) {
 		const conflict = await f.call("bootstrap_generate", {
 			topology: "graph", task: "Conflict", project_cwd: f.cwd, dry_run: true, wait_ms: waitMs,
@@ -3976,9 +3976,17 @@ test("bootstrap_generate supports wait_ms and auto_report, rejects dry_run with 
 		assert.equal(conflict.isError, true, `expected conflict error for wait_ms=${waitMs}`);
 		assert.match(text(conflict), /dry_run.*wait_ms|wait_ms.*dry_run/i);
 	}
+	for (const autoReport of [true, false]) {
+		const conflict = await f.call("bootstrap_generate", {
+			topology: "graph", task: "Conflict auto_report", project_cwd: f.cwd, dry_run: true, auto_report: autoReport,
+			agents: [{ node_id: "only", persona: "helper", sub_task: "Run" }],
+		});
+		assert.equal(conflict.isError, true, `expected conflict error for auto_report=${autoReport}`);
+		assert.match(text(conflict), /dry_run.*auto_report|auto_report.*dry_run/i);
+	}
 
-	// 3. Omitted wait_ms / wait_ms: 0 return immediately with Next: bootstrap_status guidance.
-	for (const [idx, extra] of [{}, { wait_ms: 0 }].entries()) {
+	// 3. Omitted wait_ms / wait_ms: 0 return immediately with Next: bootstrap_status guidance (auto_report without wait_ms is ignored).
+	for (const [idx, extra] of [{}, { wait_ms: 0 }, { auto_report: false }].entries()) {
 		const imm = await f.call("bootstrap_generate", {
 			topology: "graph", task: `Immediate ${JSON.stringify(extra)}`, project_cwd: f.cwd,
 			cleanup: "manual",
@@ -4176,4 +4184,31 @@ test("waited bootstrap_generate strictly suppresses duplicate cleanup triggerTur
 	const raceEvent = f.followUpEvents.find(ev => ev.content.includes(racingCfg!.task_id));
 	assert.ok(raceEvent, "widget cleanup during waited bootstrap_generate must emit display follow-up");
 	assert.equal(raceEvent.triggerTurn, false, "waited bootstrap_generate must suppress triggerTurn on racing widget cleanup");
+});
+
+test("resumed session with only cleaned local runs drops restored run tools during resources_discover", async t => {
+	const f = loaded(t);
+	const taskId = "local-cleaned-only";
+	const dir = join(f.cwd, ".pi", "agent-sessions", taskId);
+	mkdirSync(dir, { recursive: true });
+	atomicJson(join(dir, "manifest.json"), {
+		task_id: taskId,
+		token: "tok-cleaned",
+		topology: "team",
+		phase: "cleaned",
+		status: "cleaned",
+		project_cwd: f.cwd,
+		session_dir: dir,
+		workspace_id: "w",
+		created_at: new Date().toISOString(),
+		updated_at: new Date().toISOString(),
+		pane_manifest: [
+			{ instance_id: "a1-only", name: "only", pane_id: "p1", tab_id: "t1", model: "provider/model", sub_task: "Run", role: "worker" },
+		],
+	});
+	// Simulate a resumed session whose transcript restored all four run-management tools.
+	f.setActiveTools(["read", "other_active", "bootstrap_generate", "bootstrap_status", "bootstrap_report", "bootstrap_cancel", "bootstrap_cleanup"]);
+	await f.hooks.get("session_start")!({}, f.ctx);
+	await f.hooks.get("resources_discover")!({ cwd: f.cwd, reason: "startup" }, f.ctx);
+	assert.deepEqual(f.activeTools, ["read", "other_active", "bootstrap_generate"], "cleaned local-only run must not keep restored run tools active on resume");
 });

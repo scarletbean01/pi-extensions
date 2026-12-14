@@ -191,6 +191,31 @@ function timedCapture(
 	};
 }
 
+interface TimedOversizedPrecheck {
+	captureMs: number;
+	fileReads: number;
+	reason: string;
+}
+
+export function timedOversizedPrecheck(fixture: SnapshotBenchmarkFixture): TimedOversizedPrecheck {
+	let fileReads = 0;
+	const maxBytes = fixture.dataBytes - 1;
+	const start = performance.now();
+	const snapshot = captureSnapshot(fixture.projectRoot, undefined, {
+		maxBytes,
+		onBeforeRead: (_relPath, _fullPath, kind) => {
+			if (kind === "file") fileReads++;
+		},
+	});
+	const captureMs = performance.now() - start;
+	if (snapshot.complete) throw new Error(`Expected oversized pre-check to fail with maxBytes=${maxBytes}`);
+	if (snapshot.reason !== `Snapshot exceeded ${maxBytes} bytes`) {
+		throw new Error(`Unexpected pre-check failure reason: ${JSON.stringify(snapshot.reason)}`);
+	}
+	if (fileReads !== 0) throw new Error(`Expected 0 file reads on oversized pre-check; observed ${fileReads}`);
+	return { captureMs, fileReads, reason: snapshot.reason };
+}
+
 function printHardware(projectRoot: string): void {
 	const cpu = cpus()[0]?.model ?? "unknown CPU";
 	const loadAverage = loadavg().map(value => value.toFixed(2)).join("/");
@@ -226,11 +251,13 @@ async function runBenchmark(keepFixture: boolean): Promise<void> {
 
 		const warmCache = new Map<string, SnapshotFileCacheEntry>();
 		const cold = timedCapture(fixture, expected, warmCache);
-		printTiming("cold capture + comparison", cold);
+		printTiming("within-limit cold capture + comparison", cold);
 		for (let iteration = 1; iteration <= 3; iteration++) {
 			const warm = timedCapture(fixture, expected, warmCache);
-			printTiming(`warm filesystem repeat ${iteration} capture + comparison`, warm);
+			printTiming(`within-limit warm filesystem repeat ${iteration} capture + comparison`, warm);
 		}
+		const oversized = timedOversizedPrecheck(fixture);
+		process.stdout.write(`oversized stat-only pre-check (maxBytes=${fixture.dataBytes - 1}): capture=${oversized.captureMs.toFixed(2)} ms, file_reads=${oversized.fileReads}, reason=${JSON.stringify(oversized.reason)}\n`);
 		process.stdout.write(`repeatability: PASS (all captures complete, ${Object.keys(expected.files).length} expected entries, >64 MiB verified, zero changed paths)\n`);
 		process.stdout.write(`latency ceiling: ${SNAPSHOT_BENCHMARK_LATENCY_CEILING_MS} ms end-to-end per capture + comparison\n`);
 	} finally {
