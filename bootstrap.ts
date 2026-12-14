@@ -1758,7 +1758,7 @@ export default function (pi: ExtensionAPI) {
 					? await service.autoReport(params.task_id, ctx.cwd, signal)
 					: undefined;
 				const errors = [...status.worker_errors.map(error => `agent: ${error}`), ...status.delivery_errors.map(error => `delivery: ${error}`)];
-				const next = formatAutomaticCleanup(status.manifest) ?? (status.manifest.status === "cleaned" ? "Run is cleaned up."
+				const next = formatAutomaticCleanup(status.manifest, autoReport) ?? (status.manifest.status === "cleaned" ? "Run is cleaned up."
 					: isManaged && status.manifest.status === "error"
 					? (status.manifest.phase === "uncertain"
 						? "Release state is uncertain; inspect via /factory inspect (direct bootstrap_cleanup is forbidden)."
@@ -1779,7 +1779,7 @@ export default function (pi: ExtensionAPI) {
 				const autoReportSection = autoReport
 					? (autoReport.report_error
 						? `\nAuto-report error (${autoReport.report_json}): ${autoReport.report_error}`
-						: `\n${autoReport.already_existed ? "Report already exists" : "Report saved"}: ${autoReport.report_json}\n${formatReportDigest(autoReport.results, { nodeCounts: autoReport.node_counts, nodeCountsError: autoReport.node_counts_error, learnedConstraints: autoReport.learned_constraints, steering: autoReport.steering })}`)
+						: `\n${autoReport.already_existed ? "Report already exists" : "Report saved"}: ${autoReport.report_json}\n${formatReportDigest(autoReport.results, { nodeCounts: autoReport.node_counts, nodeCountsError: autoReport.node_counts_error, learnedConstraints: autoReport.learned_constraints, steering: autoReport.steering, omitResults: !autoReport.already_existed })}`)
 					: "";
 				const text = `Run ${status.manifest.task_id} [${status.manifest.status}/${status.manifest.phase}]: ${status.results.length}/${total} result(s); pending: ${status.pending.join(", ") || "none"}.` +
 					(status.manifest.status === "error" && status.manifest.error ? `\nRun error: ${status.manifest.error}` : "") +

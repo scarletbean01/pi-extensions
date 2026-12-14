@@ -415,8 +415,8 @@ test("a dry run shows two assignments of one persona with their node IDs", async
 		agents: [{ node_id: "review-api", persona: "reviewer", sub_task: "Review the API" }, { node_id: "review-ui", persona: "reviewer", sub_task: "Review the UI" }],
 	});
 	assert.equal(result.isError, undefined, text(result));
-	assert.match(text(result), /a1-review-api: node review-api, persona reviewer from /);
-	assert.match(text(result), /a2-review-ui: node review-ui, persona reviewer from /);
+	assert.match(text(result), /a1-review-api: node review-api, persona reviewer \[/);
+	assert.match(text(result), /a2-review-ui: node review-ui, persona reviewer \[/);
 	assert.deepEqual(result.details.plan.agents.map((agent: any) => [agent.node_id, agent.persona_name, agent.attempt_id]), [["review-api", "reviewer", "a1-review-api.1"], ["review-ui", "reviewer", "a2-review-ui.1"]]);
 });
 
@@ -463,7 +463,7 @@ test("a dry run discovers personas only in Pi's project and global folders", asy
 test("a legacy dry run still reads naturally, and duplicate node IDs are reported to the model as an error", async t => {
 	const f = loaded(t);
 	const legacy = await f.call("bootstrap_generate", { topology: "team", task: "Review", project_cwd: f.cwd, dry_run: true, agents: [{ name: "reviewer", sub_task: "Review it" }] });
-	assert.match(text(legacy), /a1-reviewer: persona reviewer from /);
+	assert.match(text(legacy), /a1-reviewer: persona reviewer \[/);
 	const duplicate = await f.call("bootstrap_generate", { topology: "team", task: "Review", project_cwd: f.cwd, dry_run: true, agents: [{ name: "reviewer", sub_task: "a" }, { persona: "reviewer", sub_task: "b" }] });
 	assert.equal(duplicate.isError, true);
 	assert.match(text(duplicate), /Duplicate node ID: reviewer\. Give assignments that share a persona distinct node_id values/);
@@ -502,7 +502,7 @@ test("a dry run shows each dependency's policy", async t => {
 	const modern = await f.call("bootstrap_generate", { topology: "chain", task: "Release", project_cwd: f.cwd, dry_run: true, agents });
 	assert.match(text(modern), /plan · chain · 2 nodes\n◌ build ──▶ ◌ ship\n/);
 	assert.doesNotMatch(text(modern), /\x1b\[/);
-	assert.match(text(modern), /a2-ship \(step 2\): node ship, persona reviewer from .*\n  model .*\n  dependency: require_success\n  task: Ship/);
+	assert.match(text(modern), /a2-ship \(step 2\): node ship, persona reviewer \[.*\]\n  model .*\n  dependency: require_success\n  task: Ship/);
 	const teamDry = await f.call("bootstrap_generate", { topology: "team", task: "Review", project_cwd: f.cwd, dry_run: true, agents: [{ node_id: "a", persona: "reviewer", sub_task: "A" }, { node_id: "b", persona: "reviewer", sub_task: "B" }] });
 	assert.match(text(teamDry), /plan · team · 2 nodes\n◌ a\n◌ b\n/);
 	assert.doesNotMatch(text(teamDry), /\x1b\[/);
@@ -949,8 +949,9 @@ test("model-facing tool text and schemas describe independent mode, read/write o
 	assert.equal(dry.isError, undefined, text(dry));
 	assert.match(text(dry), /workspace: shared_cwd/);
 	assert.match(text(dry), /collaboration: independent; failure_policy: fail_fast/);
+	assert.match(text(dry), /ownership_conflicts: w2 waits for w1 \(src\/a\.ts\)/);
 	assert.match(text(dry), /ownership_wait_for: a1-w1/);
-	assert.match(text(dry), /advisory scheduling contract/i);
+	assert.doesNotMatch(text(dry), /advisory scheduling contract/i);
 
 	const legacyDry = await f.call("bootstrap_generate", {
 		topology: "team",
@@ -3193,6 +3194,11 @@ test("bootstrap_generate dry_run stages plan_id and launches via { plan_id, requ
 	const planId = dry.details.plan_id as string;
 	assert.match(planId, /^plan-[0-9a-f]{32}$/);
 	assert.match(text(dry), new RegExp(`Dry run OK — no run or Host terminals created; staged plan saved as ${planId}\\.`));
+	assert.doesNotMatch(text(dry), /ownership_contract:/);
+	assert.doesNotMatch(text(dry), /; Coms /);
+	assert.doesNotMatch(text(dry), /persona reviewer from /);
+	assert.doesNotMatch(text(dry), /risk_lanes: contained=\[none\], closed=\[none\]/);
+	assert.match(text(dry), /persona reviewer \[\.pi\]/);
 	assert.deepEqual(f.activeTools, ["read", "other_active", "bootstrap_generate"], "dry_run does not activate run tools");
 
 	// Reject combining plan_id with inline plan fields or dry_run: true.
@@ -3423,8 +3429,12 @@ test("bootstrap_status auto_report defaults and factory-managed refusals", async
 	assert.equal(blocking.details.status, "cleaned");
 	assert.equal(blocking.details.auto_report, true);
 	assert.equal(existsSync(join(cleanCfg.session_dir, "report.json")), true);
+	assert.match(text(blocking), /cleaned up automatically.*report saved at .*report\.json/i);
+	assert.doesNotMatch(text(blocking), /Use bootstrap_report/);
 	assert.match(text(blocking), /Report saved:/);
 	assert.match(text(blocking), /Clean review/);
+	assert.doesNotMatch(text(blocking), /^- only \(persona reviewer\): success — Clean review/m, "auto_report digest must not duplicate per-node result lines already in agent states");
+	assert.match(text(blocking), /Node counts \(upstream-index\.json, report-only\): only/);
 
 	// Second blocking call is a no-op on disk and preserves report.json + any existing report.md.
 	const reportJsonPath = join(cleanCfg.session_dir, "report.json");
@@ -3434,6 +3444,8 @@ test("bootstrap_status auto_report defaults and factory-managed refusals", async
 	assert.equal(again.details.auto_report, true);
 	assert.equal(again.details.report_already_existed, true);
 	assert.equal(readFileSync(reportJsonPath, "utf8"), reportJsonBefore, "second auto_report must not rewrite report.json");
+	assert.match(text(again), /cleaned up automatically.*existing report preserved at .*report\.json/i);
+	assert.doesNotMatch(text(again), /Use bootstrap_report/);
 	assert.match(text(again), /Clean review/);
 
 	// Pre-existing user-supplied report.json AND report.md survive blocking bootstrap_status byte-for-byte.
@@ -3479,6 +3491,7 @@ test("bootstrap_status auto_report defaults and factory-managed refusals", async
 	assert.equal(optOutRes.isError, undefined, text(optOutRes));
 	assert.equal(optOutRes.details.auto_report, undefined);
 	assert.equal(existsSync(join(optOutCfg.session_dir, "report.json")), false);
+	assert.match(text(optOutRes), /Use bootstrap_report|call bootstrap_report/);
 
 	// Corrupt or symlinked report.json must not fail blocking bootstrap_status; returns status plus report_error.
 	const badReportRun = await f.call("bootstrap_generate", {
@@ -3496,6 +3509,7 @@ test("bootstrap_status auto_report defaults and factory-managed refusals", async
 	assert.equal(corruptStatus.details.outcome.state, "succeeded");
 	assert.equal(corruptStatus.details.auto_report, false);
 	assert.ok(typeof corruptStatus.details.report_error === "string" && corruptStatus.details.report_error.length > 0);
+	assert.match(text(corruptStatus), /Use bootstrap_report|call bootstrap_report/i);
 	assert.match(text(corruptStatus), /auto-report error/i);
 
 	// auto_report schema description mentions preserving an existing report.
