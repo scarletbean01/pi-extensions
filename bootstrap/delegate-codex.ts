@@ -40,10 +40,9 @@ const MAX_CODEX_EVENT_LINE_BYTES = 16 * 1024 * 1024;
 /** Maximum bytes read from the Codex -o last-message file (matches bounded single-event line limit). */
 const MAX_CODEX_LAST_MESSAGE_BYTES = MAX_CODEX_EVENT_LINE_BYTES;
 
-/** Provider-specific authentication variables for Codex CLI (`codex exec` honors CODEX_API_KEY and OPENAI_API_KEY). */
+/** Provider-specific authentication variables for Codex CLI (`codex exec` 0.177.4 accepts CODEX_API_KEY; OPENAI_API_KEY alone fails "Not logged in"). */
 export const CODEX_AUTH_ENV = [
 	"CODEX_API_KEY",
-	"OPENAI_API_KEY",
 ] as const;
 
 const DELEGATE_STEERING_AUTHORITY_GUIDANCE =
@@ -51,16 +50,17 @@ const DELEGATE_STEERING_AUTHORITY_GUIDANCE =
 
 /**
  * Conservative allowlist of benign extra_flags with exact arity (0 = boolean flag, 1 = takes one separate value).
- * Every flag here is accepted by both `codex exec` and `codex exec resume` (0.177.4) and cannot move execution
- * remote, change session identity, widen permissions/tools/sandbox/directories, or enable uncontrolled MCP.
+ * Every flag here is accepted by both `codex exec` and `codex exec resume` (0.177.4), is not already emitted by
+ * the adapter, and cannot move execution remote, change session identity, widen permissions/tools/sandbox/directories,
+ * or enable uncontrolled MCP.
  */
 const ALLOWED_EXTRA_FLAGS = new Map<string, 0 | 1>([
 	["--strict-config", 0],
-	["--skip-git-repo-check", 0],
 ]);
 
-/** Validate Codex plan-only `extra_flags` strictly against the allowlist with exact arity. */
+/** Validate Codex plan-only `extra_flags` strictly against the allowlist with exact arity and no duplicates. */
 export function validateCodexExtraFlags(extraFlags: readonly string[], nodeId: string): void {
+	const seen = new Set<string>();
 	for (let i = 0; i < extraFlags.length; i++) {
 		const flag = extraFlags[i];
 		if (flag === "--") {
@@ -73,6 +73,10 @@ export function validateCodexExtraFlags(extraFlags: readonly string[], nodeId: s
 		if (arity === undefined) {
 			throw new Error(`Node ${nodeId}: Codex delegate cannot pass disallowed extra_flag "${flag}"`);
 		}
+		if (seen.has(flag)) {
+			throw new Error(`Node ${nodeId}: Codex delegate cannot pass duplicate extra_flag "${flag}"`);
+		}
+		seen.add(flag);
 		if (arity === 1) {
 			if (i + 1 >= extraFlags.length) {
 				throw new Error(`Node ${nodeId}: Codex delegate extra_flag "${flag}" requires a value`);
@@ -117,7 +121,7 @@ function versionAtLeast(actual: readonly [number, number, number], minimum: read
 }
 
 function hasCodexCredentials(env: NodeJS.ProcessEnv): boolean {
-	return envSet(env, "CODEX_API_KEY") || envSet(env, "OPENAI_API_KEY");
+	return envSet(env, "CODEX_API_KEY");
 }
 
 /** Pure preflight check verifying executable presence, verified version floor, and credential availability. */
@@ -148,7 +152,7 @@ export function checkCodexPreflight(input: CodexPreflightInput): CodexPreflightR
 		return {
 			ok: false,
 			errorClass: "configuration",
-			reason: "Codex CLI credentials unavailable (set CODEX_API_KEY or OPENAI_API_KEY)",
+			reason: "Codex CLI credentials unavailable (set CODEX_API_KEY)",
 		};
 	}
 	return { ok: true, binaryPath: input.binaryPath, version: parsed.raw };
@@ -179,35 +183,57 @@ function buildCodexEnv(
 }
 
 function contractPropertySchema(spec: NonNullable<OutputContract["properties"]>[string]): Record<string, unknown> {
-	const schema: Record<string, unknown> = { type: spec.type };
-	if (spec.enum) schema.enum = [...spec.enum];
-	if (spec.min_length !== undefined) {
-		if (spec.type === "string") schema.minLength = spec.min_length;
-		if (spec.type === "array") schema.minItems = spec.min_length;
+	// OpenAI strict JSON schema requires every object property in `required`, so optional fields are represented as nullable.
+	// Length/item-count keywords (minLength, maxLength, minItems, maxItems) are omitted because OpenAI strict structured
+	// outputs do not support them; validateOutputContract enforces them authoritatively after completion.
+	const schema: Record<string, unknown> = {
+		type: spec.required ? spec.type : [spec.type, "null"],
+	};
+	if (spec.enum) {
+		schema.enum = spec.required ? [...spec.enum] : [...spec.enum, null];
 	}
-	if (spec.max_length !== undefined) {
-		if (spec.type === "string") schema.maxLength = spec.max_length;
-		if (spec.type === "array") schema.maxItems = spec.max_length;
+	if (spec.type === "object") {
+		schema.properties = {};
+		schema.required = [];
+		schema.additionalProperties = false;
+	}
+	if (spec.description) {
+		schema.description = spec.description;
 	}
 	return schema;
 }
 
-function buildArtifactsSchema(minItems: number): Record<string, unknown> {
+function buildArtifactsSchema(): Record<string, unknown> {
 	return {
 		type: "array",
-		...(minItems > 0 ? { minItems } : {}),
 		items: {
 			type: "object",
 			properties: {
-				type: { type: "string", minLength: 1 },
-				path: { type: "string" },
-				action: { type: "string" },
-				description: { type: "string" },
+				type: { type: "string" },
+				path: { type: ["string", "null"] },
+				action: { type: ["string", "null"] },
+				description: { type: ["string", "null"] },
 			},
-			required: ["type"],
+			required: ["type", "path", "action", "description"],
 			additionalProperties: false,
 		},
 	};
+}
+
+function validateCodexOutputContract(
+	contract: OutputContract | undefined,
+	nodeId: string,
+	reservedKeys: ReadonlySet<string>,
+): void {
+	if (!contract?.required_fields?.length) return;
+	for (const field of contract.required_fields) {
+		if (reservedKeys.has(field)) continue;
+		if (!contract.properties || !Object.hasOwn(contract.properties, field)) {
+			throw new Error(
+				`Node ${nodeId}: Codex delegate [verification_evidence]: output_contract.required_fields entry "${field}" must have a typed entry in output_contract.properties for strict JSON schema output`,
+			);
+		}
+	}
 }
 
 function applyContractSchema(
@@ -215,33 +241,32 @@ function applyContractSchema(
 	required: Set<string>,
 	contract: OutputContract | undefined,
 	reservedKeys: ReadonlySet<string>,
+	nodeId: string,
 ): void {
 	if (!contract) return;
+	validateCodexOutputContract(contract, nodeId, reservedKeys);
 	if (contract.properties) {
 		for (const [key, spec] of Object.entries(contract.properties)) {
 			if (reservedKeys.has(key)) continue;
 			properties[key] = contractPropertySchema(spec);
-			if (spec.required) required.add(key);
+			// OpenAI strict mode requires every property to appear in `required`.
+			required.add(key);
 		}
-	}
-	for (const field of contract.required_fields ?? []) {
-		if (!(field in properties)) properties[field] = {};
-		required.add(field);
 	}
 	const hasRequiredPaths = Boolean(contract.required_artifact_paths?.length);
 	if (contract.require_artifacts && !hasRequiredPaths) {
-		properties.artifacts = buildArtifactsSchema(1);
+		properties.artifacts = buildArtifactsSchema();
 		required.add("artifacts");
 	}
 }
 
-function buildDecisionSchema(decision: ReviewLoop, contract: OutputContract | undefined): Record<string, unknown> {
+function buildDecisionSchema(decision: ReviewLoop, contract: OutputContract | undefined, nodeId: string): Record<string, unknown> {
 	const properties: Record<string, unknown> = {
-		summary: { type: "string", minLength: 1 },
+		summary: { type: "string" },
 		[decision.field]: { type: "string", enum: [decision.approve, decision.reject] },
 	};
 	const required = new Set<string>(["summary", decision.field]);
-	applyContractSchema(properties, required, contract, new Set(["summary", decision.field]));
+	applyContractSchema(properties, required, contract, new Set(["summary", decision.field]), nodeId);
 	return {
 		type: "object",
 		properties,
@@ -250,12 +275,12 @@ function buildDecisionSchema(decision: ReviewLoop, contract: OutputContract | un
 	};
 }
 
-function buildContractSchema(contract: OutputContract): Record<string, unknown> {
+function buildContractSchema(contract: OutputContract, nodeId: string): Record<string, unknown> {
 	const properties: Record<string, unknown> = {
-		summary: { type: "string", minLength: 1 },
+		summary: { type: "string" },
 	};
 	const required = new Set<string>(["summary"]);
-	applyContractSchema(properties, required, contract, new Set(["summary"]));
+	applyContractSchema(properties, required, contract, new Set(["summary"]), nodeId);
 	return {
 		type: "object",
 		properties,
@@ -363,7 +388,7 @@ function parseStructuredArtifacts(value: unknown): ArtifactMetadata[] {
 		}
 		const artifact: ArtifactMetadata = { type: item.type };
 		for (const field of ["path", "action", "description"] as const) {
-			if (item[field] === undefined) continue;
+			if (item[field] === undefined || item[field] === null) continue;
 			if (typeof item[field] !== "string") throw new Error(`Delegate result artifact ${field} must be a string`);
 			artifact[field] = item[field];
 		}
@@ -464,12 +489,13 @@ export const codexDelegateAdapter: NodeRunnerAdapter = {
 
 	validateConfig(config) {
 		requireDelegateTranscripts();
+		const decisionLoop = config.review_plan?.loops.find(loop => loop.reviewer === config.instance_id);
 		const normalized = normalizeDelegateConfig(
 			config.delegate,
 			config.node_id,
 			{
 				intervention: !!config.intervention,
-				decision: config.review_plan?.loops.some(loop => loop.reviewer === config.instance_id) ?? false,
+				decision: decisionLoop !== undefined,
 				parent: false,
 			},
 			{ source: "plan_file", capabilities: { claude: CODEX_DELEGATE_CAPABILITIES, codex: CODEX_DELEGATE_CAPABILITIES } },
@@ -480,6 +506,9 @@ export const codexDelegateAdapter: NodeRunnerAdapter = {
 		if (normalized.extra_flags?.length) {
 			validateCodexExtraFlags(normalized.extra_flags, config.node_id);
 		}
+		const reservedKeys = new Set<string>(["summary"]);
+		if (decisionLoop) reservedKeys.add(decisionLoop.field);
+		validateCodexOutputContract(config.output_contract, config.node_id, reservedKeys);
 	},
 
 	buildInvocation(config, context) {
@@ -493,9 +522,9 @@ export const codexDelegateAdapter: NodeRunnerAdapter = {
 		const loop = reviewLoopFor(config.review_plan, config.instance_id);
 		const decision = loop?.reviewer === config.instance_id ? loop : undefined;
 		const jsonSchema = decision
-			? buildDecisionSchema(decision, config.output_contract)
+			? buildDecisionSchema(decision, config.output_contract, config.node_id)
 			: contractHasStructuredSchema(config.output_contract) && config.output_contract
-				? buildContractSchema(config.output_contract)
+				? buildContractSchema(config.output_contract, config.node_id)
 				: undefined;
 
 		let schemaPath: string | undefined;
@@ -556,7 +585,7 @@ export const codexDelegateAdapter: NodeRunnerAdapter = {
 
 		let sawTurnCompleted = false;
 		let sawTurnFailed = false;
-		let sawStreamError = false;
+		let sawErrorDiagnostic = false;
 		let malformed = false;
 		let sessionId: string | null = null;
 		let cliVersion: string | null = null;
@@ -655,7 +684,9 @@ export const codexDelegateAdapter: NodeRunnerAdapter = {
 						errorMessageText = nonEmpty(event.message) ?? errorMessageText;
 					}
 				} else if (event.type === "error") {
-					sawStreamError = true;
+					// Top-level error events include transient internal retries (e.g. "Reconnecting... n/5");
+					// retain the last diagnostic for classification only if the turn ends without turn.completed.
+					sawErrorDiagnostic = true;
 					errorMessageText = nonEmpty(event.message) ?? errorMessageText;
 					errorCode = nonEmpty(event.code) ?? errorCode;
 					if (typeof event.status === "number" && Number.isSafeInteger(event.status)) {
@@ -667,8 +698,9 @@ export const codexDelegateAdapter: NodeRunnerAdapter = {
 
 			finish(outcome, transcript) {
 				const nonZeroExit = outcome.exitCode !== null && outcome.exitCode !== 0;
-				const terminalSuccess = sawTurnCompleted && !sawTurnFailed && !sawStreamError;
-				const hasFailureSignal = sawTurnFailed || sawStreamError;
+				const terminalSuccess = sawTurnCompleted && !sawTurnFailed;
+				const terminalFailure = sawTurnFailed || !sawTurnCompleted;
+				const hasErrorDiagnostic = sawTurnFailed || sawErrorDiagnostic || errorMessageText !== null || errorCode !== null || errorStatus !== null;
 
 				let errorClass: DelegateErrorClass | null = outcome.timeout
 					? (outcome.timeout.cause === "inactivity" ? "stall" : "deadline")
@@ -676,10 +708,12 @@ export const codexDelegateAdapter: NodeRunnerAdapter = {
 						? "configuration"
 						: outcome.signal || outcome.terminationError || malformed
 							? "protocol"
-							: hasFailureSignal
+							: sawTurnFailed
 								? classifyCodexError({ code: errorCode, message: errorMessageText, status: errorStatus })
 								: !sawTurnCompleted
-									? "protocol"
+									? (hasErrorDiagnostic
+										? classifyCodexError({ code: errorCode, message: errorMessageText, status: errorStatus })
+										: "protocol")
 									: nonZeroExit
 										? "protocol"
 										: null;
@@ -692,7 +726,7 @@ export const codexDelegateAdapter: NodeRunnerAdapter = {
 					?? (nonZeroExit && terminalSuccess
 						? `Codex exited with non-zero status ${outcome.exitCode} despite turn.completed event`
 						: undefined)
-					?? (hasFailureSignal ? (errorMessageText ?? "Codex turn failed") : undefined)
+					?? (terminalFailure && hasErrorDiagnostic ? (errorMessageText ?? "Codex turn failed") : undefined)
 					?? finalMessageText
 					?? "Delegate did not produce a valid terminal result";
 				let outputs: Record<string, unknown> | undefined;
@@ -722,7 +756,10 @@ export const codexDelegateAdapter: NodeRunnerAdapter = {
 								summary = nonEmpty(parsed.summary) ?? summary;
 								const rest: Record<string, unknown> = {};
 								for (const [key, value] of Object.entries(parsed)) {
-									if (key !== "summary" && key !== "artifacts") rest[key] = value;
+									if (key === "summary" || key === "artifacts") continue;
+									const propSpec = config.output_contract?.properties?.[key];
+									if (value === null && propSpec && !propSpec.required) continue;
+									rest[key] = value;
 								}
 								if (Object.keys(rest).length > 0) outputs = rest;
 							}

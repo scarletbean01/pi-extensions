@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -13,7 +14,7 @@ import {
 import { activeKey } from "./node-admission.ts";
 import type { DelegateInputs } from "./delegate-inputs.ts";
 import type { NodeRunnerInvocationContext, NodeRunnerProcessOutcome } from "./node-runner-contract.ts";
-import type { WorkerConfig } from "./session-store.ts";
+import { atomicJson, parseCompletion, resultPath, type WorkerConfig } from "./session-store.ts";
 
 function withTempDirs(fn: (dirs: { root: string; sessionDir: string; cwd: string }) => void): void {
 	const root = mkdtempSync(join(tmpdir(), "codex-adapter-test-"));
@@ -165,9 +166,33 @@ test("codex adapter declares explicit static capabilities including direct_coms_
 	assert.deepEqual(MIN_CODEX_VERSION, [0, 177, 4]);
 });
 
-test("codex preflight checks binary, version floor, and credentials without leaking secrets", () => {
+function assertOpenAiStrictSchema(schema: unknown, path = "$"): void {
+	assert.ok(typeof schema === "object" && schema !== null && !Array.isArray(schema), `${path}: schema must be an object`);
+	const obj = schema as Record<string, unknown>;
+	assert.ok(Object.keys(obj).length > 0, `${path}: empty untyped {} subschema is forbidden in strict mode`);
+	assert.ok("type" in obj, `${path}: subschema must declare "type"`);
+	for (const unsupported of ["minLength", "maxLength", "minItems", "maxItems"]) {
+		assert.equal(unsupported in obj, false, `${path}: unsupported strict-mode keyword "${unsupported}"`);
+	}
+	const types = Array.isArray(obj.type) ? obj.type : [obj.type];
+	if (types.includes("object")) {
+		assert.equal(obj.additionalProperties, false, `${path}: object must set additionalProperties: false`);
+		assert.ok(typeof obj.properties === "object" && obj.properties !== null && !Array.isArray(obj.properties), `${path}: object must declare properties`);
+		const propKeys = Object.keys(obj.properties as Record<string, unknown>).sort();
+		assert.ok(Array.isArray(obj.required), `${path}: object must declare required array`);
+		assert.deepEqual([...(obj.required as string[])].sort(), propKeys, `${path}: required must contain every property key exactly`);
+		for (const [key, child] of Object.entries(obj.properties as Record<string, unknown>)) {
+			assertOpenAiStrictSchema(child, `${path}.properties.${key}`);
+		}
+	}
+	if (types.includes("array") && obj.items !== undefined) {
+		assertOpenAiStrictSchema(obj.items, `${path}.items`);
+	}
+}
+
+test("codex preflight checks binary, version floor, and CODEX_API_KEY only without leaking secrets", () => {
 	const missingBin = checkCodexPreflight({
-		env: { OPENAI_API_KEY: "sk-super-secret-value" },
+		env: { CODEX_API_KEY: "cx-super-secret-value" },
 		binaryPath: undefined,
 		versionOutput: "codex-cli 0.177.4",
 	});
@@ -175,11 +200,11 @@ test("codex preflight checks binary, version floor, and credentials without leak
 	if (!missingBin.ok) {
 		assert.equal(missingBin.errorClass, "configuration");
 		assert.match(missingBin.reason, /not found on PATH/);
-		assert.doesNotMatch(missingBin.reason, /sk-super-secret-value/);
+		assert.doesNotMatch(missingBin.reason, /cx-super-secret-value/);
 	}
 
 	const badVersion = checkCodexPreflight({
-		env: { OPENAI_API_KEY: "sk-super-secret-value" },
+		env: { CODEX_API_KEY: "cx-super-secret-value" },
 		binaryPath: "/usr/bin/codex",
 		versionOutput: "codex-cli unknown",
 	});
@@ -187,7 +212,7 @@ test("codex preflight checks binary, version floor, and credentials without leak
 	if (!badVersion.ok) assert.equal(badVersion.errorClass, "configuration");
 
 	const oldVersion = checkCodexPreflight({
-		env: { OPENAI_API_KEY: "sk-super-secret-value" },
+		env: { CODEX_API_KEY: "cx-super-secret-value" },
 		binaryPath: "/usr/bin/codex",
 		versionOutput: "codex-cli 0.177.3",
 	});
@@ -206,7 +231,22 @@ test("codex preflight checks binary, version floor, and credentials without leak
 	assert.equal(missingCreds.ok, false);
 	if (!missingCreds.ok) {
 		assert.equal(missingCreds.errorClass, "configuration");
+		assert.match(missingCreds.reason, /CODEX_API_KEY/);
+		assert.doesNotMatch(missingCreds.reason, /OPENAI_API_KEY/);
 		assert.doesNotMatch(missingCreds.reason, /sk-ant-not-codex/);
+	}
+
+	// Codex CLI 0.177.4 `codex exec` rejects OPENAI_API_KEY alone with "Not logged in".
+	const openAiOnly = checkCodexPreflight({
+		env: { OPENAI_API_KEY: "sk-openai-only-secret" },
+		binaryPath: "/usr/bin/codex",
+		versionOutput: "codex-cli 0.177.4",
+	});
+	assert.equal(openAiOnly.ok, false);
+	if (!openAiOnly.ok) {
+		assert.equal(openAiOnly.errorClass, "configuration");
+		assert.match(openAiOnly.reason, /CODEX_API_KEY/);
+		assert.doesNotMatch(openAiOnly.reason, /sk-openai-only-secret/);
 	}
 
 	const okCodexKey = checkCodexPreflight({
@@ -215,13 +255,6 @@ test("codex preflight checks binary, version floor, and credentials without leak
 		versionOutput: "codex-cli 0.177.4",
 	});
 	assert.deepEqual(okCodexKey, { ok: true, binaryPath: "/usr/bin/codex", version: "0.177.4" });
-
-	const okOpenAiKey = checkCodexPreflight({
-		env: { OPENAI_API_KEY: "sk-secret" },
-		binaryPath: "/usr/bin/codex",
-		versionOutput: "codex-cli 0.180.0",
-	});
-	assert.deepEqual(okOpenAiKey, { ok: true, binaryPath: "/usr/bin/codex", version: "0.180.0" });
 });
 
 test("codex invocation maps scoped read-only, workspace-write, bypass, resume, and env scrubbing", () => {
@@ -256,12 +289,13 @@ test("codex invocation maps scoped read-only, workspace-write, bypass, resume, a
 		assert.ok(!readOnlyInv.args.includes("--dangerously-bypass-approvals-and-sandbox"));
 		assert.equal(readOnlyInv.args[readOnlyInv.args.length - 2], "--");
 		assert.equal(readOnlyInv.env.CODEX_API_KEY, "cx-key");
-		assert.equal(readOnlyInv.env.OPENAI_API_KEY, "sk-key");
+		assert.equal(readOnlyInv.env.OPENAI_API_KEY, undefined);
 		assert.equal(readOnlyInv.env.ANTHROPIC_API_KEY, undefined);
 		assert.equal(readOnlyInv.env.GEMINI_API_KEY, undefined);
 		assert.equal(readOnlyInv.env.AWS_SECRET_ACCESS_KEY, undefined);
 		assert.equal(readOnlyInv.env.LC_TOKEN_LEAK, undefined);
 		assert.equal(readOnlyInv.env.GIT_TERMINAL_PROMPT, "0");
+		assert.equal(readOnlyInv.args.filter(arg => arg === "--skip-git-repo-check").length, 1);
 
 		const writeInv = codexDelegateAdapter.buildInvocation(readOnlyCfg, makeContext({
 			delegatePolicy: {
@@ -377,6 +411,7 @@ test("codex rejects raw args and enforces strict extra_flags allowlist in both p
 		["--model", "other-model"],
 		["--cyber-access-program", "standard"],
 		["--strict-config=true"],
+		["--skip-git-repo-check"],
 		["--skip-git-repo-check=true"],
 		["-w"],
 		["-r"],
@@ -397,17 +432,43 @@ test("codex rejects raw args and enforces strict extra_flags allowlist in both p
 				},
 			})), new RegExp(`disallowed|separate arguments|option terminator`), `${posture}: ${JSON.stringify(flags)}`);
 		}
+		assert.throws(() => codexDelegateAdapter.validateConfig(makeConfig({
+			delegate: {
+				harness: "codex",
+				permission_posture: posture,
+				revision: "fresh",
+				inactivity_s: 600,
+				extra_flags: ["--strict-config", "--strict-config"],
+			},
+		})), /duplicate extra_flag "--strict-config"/, `${posture}: duplicate --strict-config`);
 		assert.doesNotThrow(() => codexDelegateAdapter.validateConfig(makeConfig({
 			delegate: {
 				harness: "codex",
 				permission_posture: posture,
 				revision: "fresh",
 				inactivity_s: 600,
-				extra_flags: ["--strict-config", "--skip-git-repo-check"],
+				extra_flags: ["--strict-config"],
 			},
 		})));
 	}
 	assert.doesNotThrow(() => validateCodexExtraFlags(["--strict-config"], "n1"));
+	assert.throws(() => validateCodexExtraFlags(["--strict-config", "--strict-config"], "n1"), /duplicate/);
+	withTempDirs(({ sessionDir, cwd }) => {
+		const cfg = makeConfig({
+			sessionDir,
+			cwd,
+			delegate: {
+				harness: "codex",
+				permission_posture: "scoped",
+				revision: "fresh",
+				inactivity_s: 600,
+				extra_flags: ["--strict-config"],
+			},
+		});
+		const inv = codexDelegateAdapter.buildInvocation(cfg, makeContext({}, sessionDir));
+		assert.equal(inv.args.filter(arg => arg === "--strict-config").length, 1);
+		assert.equal(inv.args.filter(arg => arg === "--skip-git-repo-check").length, 1);
+	});
 });
 
 test("codex normalizes usage (total input minus cached), handles nulls and multi-turn accumulation", () => {
@@ -510,6 +571,19 @@ test("codex classifies failed turns, auth, rate-limit, network, exit disagreemen
 	assert.equal(networkFail.result.status, "failure");
 	assert.equal(networkFail.delegateEvidence?.error_class, "network");
 
+	// Transient internal retry diagnostic followed by turn.completed and exit 0 must succeed.
+	const retryThenSuccess = runStream(cfg, [
+		JSON.stringify({ type: "thread.started", thread_id: "t-retry" }),
+		JSON.stringify({ type: "turn.started" }),
+		JSON.stringify({ type: "error", message: "Reconnecting... 2/5 (stream disconnected before completion: connection reset)" }),
+		JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "Recovered and finished." } }),
+		JSON.stringify({ type: "turn.completed", usage: { input_tokens: 100, cached_input_tokens: 40, output_tokens: 10 } }),
+	], makeOutcome({ exitCode: 0 }));
+	assert.equal(retryThenSuccess.result.status, "success");
+	assert.equal(retryThenSuccess.result.summary, "Recovered and finished.");
+	assert.equal(retryThenSuccess.delegateEvidence?.error_class, null);
+	assert.equal(retryThenSuccess.delegateEvidence?.session_id, "t-retry");
+
 	const malformedJson = runStream(cfg, [
 		JSON.stringify({ type: "thread.started", thread_id: "t6" }),
 		"not json",
@@ -543,10 +617,17 @@ test("codex classifies failed turns, auth, rate-limit, network, exit disagreemen
 	assert.equal(spawnErr.delegateEvidence?.error_class, "configuration");
 });
 
-test("codex builds schema with unconstrained required_fields, omits artifacts schema when required_artifact_paths set, and deduplicates normalized paths", () => {
+test("codex emits OpenAI strict JSON schemas, rejects untyped required_fields, normalizes nulls, and deduplicates normalized paths", () => {
 	withTempDirs(({ sessionDir, cwd }) => {
 		writeFileSync(join(cwd, "out.txt"), "artifact-one", "utf8");
 		writeFileSync(join(cwd, "notes.md"), "artifact-two", "utf8");
+
+		// required_fields lacking typed properties must be rejected with [verification_evidence].
+		assert.throws(() => codexDelegateAdapter.validateConfig(makeConfig({
+			sessionDir,
+			cwd,
+			output_contract: { required_fields: ["untyped_extra"] },
+		})), /\[verification_evidence\].*untyped_extra/);
 
 		const decisionCfg = makeConfig({
 			sessionDir,
@@ -571,24 +652,33 @@ test("codex builds schema with unconstrained required_fields, omits artifacts sc
 			},
 			output_contract: {
 				required_fields: ["findings"],
+				properties: {
+					findings: { type: "string", required: true, min_length: 2, max_length: 500 },
+					notes: { type: "string", required: false },
+					meta: { type: "object", required: false },
+					severity: { type: "string", required: false, enum: ["low", "high"] },
+				},
 				require_artifacts: true,
 				required_artifact_paths: ["out.txt"],
 			},
 		});
 
+		assert.doesNotThrow(() => codexDelegateAdapter.validateConfig(decisionCfg));
 		const inv = codexDelegateAdapter.buildInvocation(decisionCfg, makeContext({ key: activeKey(decisionCfg) }, sessionDir));
 		const schemaFlagIndex = inv.args.indexOf("--output-schema");
 		assert.ok(schemaFlagIndex !== -1);
 		const schemaPath = inv.args[schemaFlagIndex + 1];
 		assert.ok(existsSync(schemaPath));
 		const schema = JSON.parse(readFileSync(schemaPath, "utf8")) as {
-			properties: Record<string, unknown>;
+			properties: Record<string, Record<string, unknown>>;
 			required: string[];
 			additionalProperties: boolean;
 		};
-		assert.equal(schema.additionalProperties, false);
-		assert.deepEqual(schema.properties.findings, {});
-		assert.ok(schema.required.includes("findings"));
+		assertOpenAiStrictSchema(schema);
+		assert.deepEqual(schema.properties.findings, { type: "string" });
+		assert.deepEqual(schema.properties.notes, { type: ["string", "null"] });
+		assert.deepEqual(schema.properties.meta, { type: ["object", "null"], properties: {}, required: [], additionalProperties: false });
+		assert.deepEqual(schema.properties.severity, { type: ["string", "null"], enum: ["low", "high", null] });
 		assert.ok(!("artifacts" in schema.properties));
 
 		writeFileSync(
@@ -596,10 +686,13 @@ test("codex builds schema with unconstrained required_fields, omits artifacts sc
 			JSON.stringify({
 				summary: "Looks good",
 				verdict: "approve",
-				findings: [],
+				findings: "ok",
+				notes: null,
+				meta: null,
+				severity: null,
 				artifacts: [
-					{ type: "file", path: "./out.txt", description: "duplicate alias" },
-					{ type: "file", path: "notes.md", description: "extra note" },
+					{ type: "file", path: "./out.txt", action: null, description: "duplicate alias" },
+					{ type: "file", path: "notes.md", action: null, description: "extra note" },
 				],
 			}),
 			"utf8",
@@ -610,6 +703,10 @@ test("codex builds schema with unconstrained required_fields, omits artifacts sc
 		]);
 		assert.equal(ok.result.status, "success");
 		assert.equal(ok.result.outputs?.verdict, "approve");
+		assert.equal(ok.result.outputs?.findings, "ok");
+		assert.equal("notes" in (ok.result.outputs ?? {}), false);
+		assert.equal("meta" in (ok.result.outputs ?? {}), false);
+		assert.equal("severity" in (ok.result.outputs ?? {}), false);
 		const paths = (ok.result.artifacts ?? []).map(item => item.path);
 		assert.deepEqual(paths, ["out.txt", "notes.md"]);
 
@@ -623,19 +720,125 @@ test("codex builds schema with unconstrained required_fields, omits artifacts sc
 		assert.equal(proseFail.result.status, "failure");
 		assert.equal(proseFail.delegateEvidence?.error_class, "protocol");
 
-		// require_artifacts without required_artifact_paths adds artifacts schema with minItems: 1.
+		// require_artifacts without required_artifact_paths adds strict artifacts schema with nullable path/action/description.
 		const noPathCfg = makeConfig({
 			sessionDir,
 			cwd,
 			attempt_id: "a3",
-			output_contract: { require_artifacts: true },
+			output_contract: {
+				properties: {
+					report: { type: "string", required: true },
+					optional_note: { type: "string" },
+				},
+				require_artifacts: true,
+			},
 		});
 		const noPathInv = codexDelegateAdapter.buildInvocation(noPathCfg, makeContext({ key: activeKey(noPathCfg) }, sessionDir));
 		const noPathSchema = JSON.parse(readFileSync(noPathInv.args[noPathInv.args.indexOf("--output-schema") + 1], "utf8")) as {
-			properties: Record<string, { minItems?: number }>;
+			properties: Record<string, { items?: { properties: Record<string, unknown>; required: string[]; additionalProperties: boolean } }>;
 			required: string[];
 		};
-		assert.equal(noPathSchema.properties.artifacts?.minItems, 1);
+		assertOpenAiStrictSchema(noPathSchema);
 		assert.ok(noPathSchema.required.includes("artifacts"));
+		assert.deepEqual(noPathSchema.properties.artifacts?.items?.required, ["type", "path", "action", "description"]);
+		assert.deepEqual(noPathSchema.properties.artifacts?.items?.properties.path, { type: ["string", "null"] });
+		assert.deepEqual(noPathSchema.properties.artifacts?.items?.properties.action, { type: ["string", "null"] });
+		assert.deepEqual(noPathSchema.properties.artifacts?.items?.properties.description, { type: ["string", "null"] });
+		assert.equal(noPathSchema.properties.artifacts?.items?.additionalProperties, false);
+	});
+});
+
+test("node-runner runs scripted fake codex end-to-end across -o output, transient retry, argv, and transcript", () => {
+	withTempDirs(({ root, sessionDir, cwd }) => {
+		const binDir = join(root, "bin");
+		const argvLog = join(root, "codex-argv.jsonl");
+		mkdirSync(binDir, { recursive: true });
+		const fakeCodexPath = join(binDir, "codex");
+		writeFileSync(fakeCodexPath, `#!/usr/bin/env node
+const { appendFileSync, writeFileSync } = require("node:fs");
+const args = process.argv.slice(2);
+appendFileSync(${JSON.stringify(argvLog)}, JSON.stringify(args) + "\\n");
+const oIdx = args.indexOf("-o");
+const outPath = oIdx !== -1 ? args[oIdx + 1] : null;
+if (outPath) writeFileSync(outPath, "Initial OK", "utf8");
+console.log(JSON.stringify({ type: "thread.started", thread_id: "thread-runner-1" }));
+console.log(JSON.stringify({ type: "turn.started" }));
+console.log(JSON.stringify({ type: "error", message: "Reconnecting... 1/5 (stream disconnected before completion)" }));
+console.log(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "stream initial" } }));
+console.log(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 100, cached_input_tokens: 40, output_tokens: 20 } }));
+`, "utf8");
+		chmodSync(fakeCodexPath, 0o755);
+
+		const identity = { run_id: "runner-codex", node_id: "codex-node", persona_name: "delegate", instance_id: "a1-codex", attempt_id: "a1-codex" };
+		const configPath = join(sessionDir, "config.json");
+		atomicJson(configPath, {
+			...identity,
+			task_id: identity.run_id,
+			version: 12,
+			kind: "delegate",
+			runner_kinds: ["delegate"],
+			runner_extensions: { delegate_evidence: 1 },
+			delegate: {
+				harness: "codex",
+				permission_posture: "scoped",
+				revision: "fresh",
+				inactivity_s: 10,
+			},
+			token: "runner-token",
+			topology: "chain",
+			session_dir: sessionDir,
+			project_cwd: cwd,
+			coms_dir: join(root, "coms"),
+			coms_project: "proj",
+			ready_timeout_ms: 3000,
+			task_timeout_ms: 8000,
+			sub_task: "Do first pass.",
+		});
+		atomicJson(join(sessionDir, "release.json"), { task_id: identity.run_id, token: "runner-token" });
+
+		const env = {
+			...process.env,
+			PATH: `${binDir}:${process.env.PATH ?? ""}`,
+			CODEX_API_KEY: "cx-fake-test-key",
+		};
+		const child = spawnSync(process.execPath, [join(import.meta.dirname, "node-runner.ts"), "--bootstrap-worker-config", configPath], {
+			cwd,
+			env,
+			timeout: 10_000,
+			encoding: "utf8",
+		});
+		assert.equal(child.status, 0, child.stderr || String(child.error));
+
+		const complete = parseCompletion(JSON.parse(readFileSync(resultPath(sessionDir, "a1-codex"), "utf8")), {
+			task_id: identity.run_id,
+			token: "runner-token",
+			identity,
+			kind: "delegate",
+			version: 12,
+			runner_kinds: ["delegate"],
+			runner_extensions: { delegate_evidence: 1 },
+		});
+		assert.equal(complete.result.status, "success");
+		assert.equal(complete.result.summary, "Initial OK");
+		assert.equal(complete.delegate_evidence?.session_id, "thread-runner-1");
+		assert.equal(complete.delegate_evidence?.cli_version, null);
+		assert.equal(complete.delegate_evidence?.error_class, null);
+		assert.equal(complete.delegate_evidence?.usage.input_tokens, 60);
+		assert.equal(complete.delegate_evidence?.usage.cached_input_tokens, 40);
+		assert.equal(complete.delegate_evidence?.usage.output_tokens, 20);
+		assert.ok(complete.delegate_evidence?.transcript_path);
+		assert.ok(existsSync(join(sessionDir, complete.delegate_evidence!.transcript_path)));
+
+		const argvLines = readFileSync(argvLog, "utf8").trim().split("\n").map(line => JSON.parse(line) as string[]);
+		assert.equal(argvLines.length, 1);
+		const args = argvLines[0];
+		assert.equal(args[0], "exec");
+		assert.ok(args.includes("--json"));
+		assert.ok(args.includes("--skip-git-repo-check"));
+		assert.equal(args.filter(a => a === "--skip-git-repo-check").length, 1);
+		assert.ok(args.includes("--ephemeral"));
+		assert.equal(args[args.indexOf("-s") + 1], "read-only");
+		assert.ok(args.includes("-o"));
+		assert.equal(args[args.length - 2], "--");
 	});
 });

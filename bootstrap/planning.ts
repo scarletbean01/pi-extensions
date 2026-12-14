@@ -385,15 +385,16 @@ export interface PlanningDeps {
 
 function validateDelegateAdapterPlanConfig(
 	entry: DelegateHarnessEntry,
-	node: { node_id: string; persona: string; sub_task: string; delegate?: DelegateConfig; intervention?: InterventionPolicy },
+	node: { node_id: string; persona: string; sub_task: string; delegate?: DelegateConfig; intervention?: InterventionPolicy; output_contract?: OutputContract },
 	cwd: string,
 	hasDecision: boolean,
 ): void {
-	// Validate plan-only adapter flags/args at planning and retained-definition publication time (before any launch/attempt spend).
+	// Validate plan-only adapter flags/args and output contract compatibility at planning and retained-definition publication time (before any launch/attempt spend).
 	entry.adapter.validateConfig({
 		kind: "delegate",
 		delegate: node.delegate,
 		intervention: node.intervention,
+		output_contract: node.output_contract,
 		task_id: "",
 		token: "",
 		session_dir: "",

@@ -197,7 +197,7 @@ test("retained Factory definition runs Codex preflight and rejects required_chec
 			...deps,
 			preflightDelegate: harness => {
 				assert.equal(harness, "codex");
-				return { ok: false, errorClass: "configuration", reason: "Codex CLI credentials unavailable (set CODEX_API_KEY or OPENAI_API_KEY)" };
+				return { ok: false, errorClass: "configuration", reason: "Codex CLI credentials unavailable (set CODEX_API_KEY)" };
 			},
 		}, makeRetainedDelegateDefinition({ delegate: codexDelegate })),
 		/\[configuration\].*credentials/i,
@@ -242,4 +242,34 @@ test("retained Factory publication and plan_file preparation reject disallowed e
 			/disallowed extra_flag/i,
 		);
 	}
+});
+
+test("Codex plan and retained Factory publication reject output_contract.required_fields missing from properties", () => {
+	const codexDelegate = {
+		harness: "codex" as const,
+		model: "example",
+		effort: "high",
+		permission_posture: "scoped" as const,
+		revision: "fresh" as const,
+		inactivity_s: 600,
+	};
+	assert.throws(
+		() => prepareFromRetainedDefinition({
+			...deps,
+			preflightDelegate: () => ({ ok: true, binaryPath: "/usr/bin/codex", version: "0.177.4" }),
+		}, makeRetainedDelegateDefinition({ delegate: codexDelegate, output_contract: { required_fields: ["findings"] } })),
+		/\[verification_evidence\].*findings/,
+	);
+	assert.throws(
+		() => preparePlan({
+			...deps,
+			preflightDelegate: () => ({ ok: true, binaryPath: "/usr/bin/codex", version: "0.177.4" }),
+		}, {
+			topology: "graph",
+			project_cwd: process.cwd(),
+			task: "Review docs",
+			agents: [{ ...assignment, delegate: codexDelegate, output_contract: { required_fields: ["findings"] } }],
+		}, undefined, false, "publication"),
+		/\[verification_evidence\].*findings/,
+	);
 });

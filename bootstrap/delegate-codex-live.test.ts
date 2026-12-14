@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { checkCodexPreflight, codexDelegateAdapter } from "./delegate-codex.ts";
-import { atomicJson, parseCompletion, parseWorkerConfig } from "./session-store.ts";
+import { atomicJson, parseCompletion, parseWorkerConfig, resultPath } from "./session-store.ts";
 
 const LIVE_FLAG = "PI_BOOTSTRAP_LIVE_CODEX_TEST";
 
@@ -90,7 +90,15 @@ test("opt-in live Codex CLI smoke test: stdin-EOF, minimal success, resume stabi
 		encoding: "utf8",
 	});
 	assert.equal(first.status, 0, first.stderr);
-	const firstCompletion = parseCompletion(join(sessionDir, `${firstAttemptId}.complete.json`));
+	const firstCompletion = parseCompletion(JSON.parse(readFileSync(resultPath(sessionDir, firstAttemptId), "utf8")), {
+		task_id: "live-smoke",
+		token: "live-token",
+		identity: { run_id: "live-smoke", node_id: "smoke", instance_id: "a1-smoke", attempt_id: firstAttemptId, persona_name: "delegate" },
+		kind: "delegate",
+		version: 12,
+		runner_kinds: ["delegate"],
+		runner_extensions: { delegate_evidence: 1 },
+	});
 	assert.equal(firstCompletion.result.status, "success");
 	const firstSessionId = firstCompletion.delegate_evidence?.session_id;
 	assert.ok(firstSessionId, "live run should record thread_id as session_id");
@@ -112,7 +120,15 @@ test("opt-in live Codex CLI smoke test: stdin-EOF, minimal success, resume stabi
 		encoding: "utf8",
 	});
 	assert.equal(second.status, 0, second.stderr);
-	const secondCompletion = parseCompletion(join(sessionDir, `${secondAttemptId}.complete.json`));
+	const secondCompletion = parseCompletion(JSON.parse(readFileSync(resultPath(sessionDir, secondAttemptId), "utf8")), {
+		task_id: "live-smoke",
+		token: "live-token",
+		identity: { run_id: "live-smoke", node_id: "smoke", instance_id: "a1-smoke", attempt_id: secondAttemptId, persona_name: "delegate" },
+		kind: "delegate",
+		version: 12,
+		runner_kinds: ["delegate"],
+		runner_extensions: { delegate_evidence: 1 },
+	});
 	assert.equal(secondCompletion.result.status, "success");
 	const secondSessionMeta = JSON.parse(readFileSync(join(sessionDir, `${secondAttemptId}.delegate-session.json`), "utf8")) as {
 		system_prompt?: string;
@@ -125,5 +141,8 @@ test("opt-in live Codex CLI smoke test: stdin-EOF, minimal success, resume stabi
 	assert.ok(secondUsage.input_tokens === null || secondUsage.input_tokens >= 0);
 	assert.ok(secondUsage.output_tokens === null || secondUsage.output_tokens >= 0);
 	assert.ok(secondUsage.cached_input_tokens === null || secondUsage.cached_input_tokens >= 0);
+	// Record both attempts' usage so a live run can confirm whether Codex reports per-turn or cumulative usage on resume.
+	t.diagnostic(`firstUsage=${JSON.stringify(firstUsage)}`);
+	t.diagnostic(`secondUsage=${JSON.stringify(secondUsage)}`);
 	assert.equal(codexDelegateAdapter.capabilities.loop_revision_mode, "resumable_session");
 });
