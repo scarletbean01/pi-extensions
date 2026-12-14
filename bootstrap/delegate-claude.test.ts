@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -8,6 +9,7 @@ import {
 	CLAUDE_DELEGATE_CAPABILITIES,
 	claudeDelegateAdapter,
 } from "./delegate-claude.ts";
+import { openDelegateTranscript, supportsDelegateTranscripts } from "./delegate-transcript.ts";
 import type { DelegateInputs } from "./delegate-inputs.ts";
 import type { NodeRunnerInvocationContext, NodeRunnerProcessOutcome } from "./node-runner-contract.ts";
 import type { WorkerConfig } from "./session-store.ts";
@@ -160,14 +162,21 @@ test("claude preflight rejects missing executable, unsupported version, and miss
 	const oldVersion = checkClaudePreflight({
 		env: { ANTHROPIC_API_KEY: "sk-ant-do-not-print" },
 		binaryPath: "/usr/bin/claude",
-		versionOutput: "2.0.99 (Claude Code)",
+		versionOutput: "2.1.339 (Claude Code)",
 	});
 	assert.equal(oldVersion.ok, false);
 	if (!oldVersion.ok) {
 		assert.equal(oldVersion.errorClass, "configuration");
-		assert.match(oldVersion.reason, /version/i);
+		assert.match(oldVersion.reason, /2\.1\.340/);
 		assert.doesNotMatch(oldVersion.reason, /sk-ant-do-not-print/);
 	}
+
+	const minVersion = checkClaudePreflight({
+		env: { ANTHROPIC_API_KEY: "sk-ant-valid" },
+		binaryPath: "/usr/bin/claude",
+		versionOutput: "2.1.340 (Claude Code)",
+	});
+	assert.deepEqual(minVersion, { ok: true, binaryPath: "/usr/bin/claude", version: "2.1.340" });
 
 	const badVersion = checkClaudePreflight({
 		env: { ANTHROPIC_API_KEY: "sk-ant-do-not-print" },
@@ -201,6 +210,28 @@ test("claude preflight rejects missing executable, unsupported version, and miss
 		versionOutput: "2.1.346 (Claude Code)",
 	});
 	assert.deepEqual(okBedrock, { ok: true, binaryPath: "/usr/bin/claude", version: "2.1.346" });
+
+	const okBedrockBearer = checkClaudePreflight({
+		env: { CLAUDE_CODE_USE_BEDROCK: "true", AWS_BEARER_TOKEN_BEDROCK: "bedrock-token" },
+		binaryPath: "/usr/bin/claude",
+		versionOutput: "2.1.346 (Claude Code)",
+	});
+	assert.deepEqual(okBedrockBearer, { ok: true, binaryPath: "/usr/bin/claude", version: "2.1.346" });
+
+	const okBedrockDefaultChain = checkClaudePreflight({
+		env: { CLAUDE_CODE_USE_BEDROCK: "1", AWS_REGION: "us-west-2" },
+		binaryPath: "/usr/bin/claude",
+		versionOutput: "2.1.346 (Claude Code)",
+	});
+	assert.deepEqual(okBedrockDefaultChain, { ok: true, binaryPath: "/usr/bin/claude", version: "2.1.346" });
+
+	const badBedrock = checkClaudePreflight({
+		env: { CLAUDE_CODE_USE_BEDROCK: "1" },
+		binaryPath: "/usr/bin/claude",
+		versionOutput: "2.1.346 (Claude Code)",
+	});
+	assert.equal(badBedrock.ok, false);
+	if (!badBedrock.ok) assert.equal(badBedrock.errorClass, "configuration");
 });
 
 test("claude invocation maps scoped read-only, scoped workspace-write, bypass, resume, and scrubbed env", t => {
@@ -215,6 +246,7 @@ test("claude invocation maps scoped read-only, scoped workspace-write, bypass, r
 	assert.ok(roInv.args.includes("--bare"));
 	assert.ok(roInv.args.includes("--verbose"));
 	assert.ok(roInv.args.includes("--restricted"));
+	assert.ok(roInv.args.includes("--strict-mcp-config"));
 	assert.ok(roInv.args.includes("--no-session-persistence"));
 	assert.equal(roInv.args[roInv.args.indexOf("--output-format") + 1], "stream-json");
 	assert.equal(roInv.args[roInv.args.indexOf("--permission-mode") + 1], "dontAsk");
@@ -225,7 +257,12 @@ test("claude invocation maps scoped read-only, scoped workspace-write, bypass, r
 	assert.equal(roInv.args[roInv.args.indexOf("--model") + 1], "claude-sonnet-5-5");
 	assert.equal(roInv.args[roInv.args.indexOf("--effort") + 1], "medium");
 	assert.equal(roInv.args[roInv.args.length - 2], "--");
-	assert.ok(roInv.args[roInv.args.length - 1].includes(join(dir, "a1-impl.input.json")));
+	const userPrompt = roInv.args[roInv.args.length - 1];
+	const sysPrompt = roInv.args[roInv.args.indexOf("--system-prompt") + 1];
+	assert.ok(userPrompt.includes(join(dir, "a1-impl.input.json")));
+	// N2: brief lives once in --system-prompt and is not duplicated in user prompt.
+	assert.ok(sysPrompt.includes("## Authoritative assignment instructions"));
+	assert.ok(!userPrompt.includes("## Authoritative assignment instructions"));
 	// Env scrubbing
 	assert.equal(roInv.env.ANTHROPIC_API_KEY, "sk-ant-test-secret");
 	assert.equal(roInv.env.GIT_TERMINAL_PROMPT, "0");
@@ -246,11 +283,42 @@ test("claude invocation maps scoped read-only, scoped workspace-write, bypass, r
 	const bypassConfig = makeConfig(dir, {
 		delegate: { harness: "claude", permission_posture: "bypass", revision: "fresh", inactivity_s: 600 },
 	});
+	const cloudBaseEnv = {
+		PATH: "/usr/bin:/bin",
+		HOME: "/tmp/home",
+		ANTHROPIC_API_KEY: "sk-ant-test-secret",
+		AWS_ACCESS_KEY_ID: "aws-key",
+		AWS_SECRET_ACCESS_KEY: "aws-secret",
+		GOOGLE_APPLICATION_CREDENTIALS: "/tmp/gcp.json",
+		ANTHROPIC_FOUNDRY_API_KEY: "foundry-secret",
+	};
 	const bypassInv = claudeDelegateAdapter.buildInvocation(bypassConfig, makeContext(dir, {
+		baseEnv: cloudBaseEnv,
 		delegatePolicy: { permission_posture: "bypass", write_scope: { mode: "blocking", paths: ["src/index.ts"] } },
 	}));
 	assert.ok(bypassInv.args.includes("--dangerously-skip-permissions"));
 	assert.ok(!bypassInv.args.includes("--restricted"));
+	assert.equal(bypassInv.env.ANTHROPIC_API_KEY, "sk-ant-test-secret");
+	assert.equal(bypassInv.env.AWS_ACCESS_KEY_ID, undefined);
+	assert.equal(bypassInv.env.AWS_SECRET_ACCESS_KEY, undefined);
+	assert.equal(bypassInv.env.GOOGLE_APPLICATION_CREDENTIALS, undefined);
+	assert.equal(bypassInv.env.ANTHROPIC_FOUNDRY_API_KEY, undefined);
+
+	// Bedrock-scoped env copies only Bedrock vars (including AWS_BEARER_TOKEN_BEDROCK)
+	const bedrockInv = claudeDelegateAdapter.buildInvocation(makeConfig(dir), makeContext(dir, {
+		baseEnv: {
+			...cloudBaseEnv,
+			CLAUDE_CODE_USE_BEDROCK: "1",
+			AWS_REGION: "us-east-1",
+			AWS_BEARER_TOKEN_BEDROCK: "bedrock-tok",
+		},
+	}));
+	assert.equal(bedrockInv.env.CLAUDE_CODE_USE_BEDROCK, "1");
+	assert.equal(bedrockInv.env.AWS_REGION, "us-east-1");
+	assert.equal(bedrockInv.env.AWS_BEARER_TOKEN_BEDROCK, "bedrock-tok");
+	assert.equal(bedrockInv.env.ANTHROPIC_API_KEY, undefined);
+	assert.equal(bedrockInv.env.GOOGLE_APPLICATION_CREDENTIALS, undefined);
+	assert.equal(bedrockInv.env.ANTHROPIC_FOUNDRY_API_KEY, undefined);
 
 	// Resume pins recorded system prompt and omits --no-session-persistence
 	const resumeConfig = makeConfig(dir, {
@@ -266,29 +334,52 @@ test("claude invocation maps scoped read-only, scoped workspace-write, bypass, r
 	assert.ok(!resumeInv.args.includes("--no-session-persistence"));
 });
 
-test("claude adapter rejects raw args and scoped extra_flags trying to bypass permissions", t => {
+test("claude adapter rejects raw args and scoped extra_flags trying to widen posture", t => {
 	const dir = makeTempDir(t);
 	assert.throws(() => claudeDelegateAdapter.validateConfig(makeConfig(dir, {
 		delegate: { harness: "claude", permission_posture: "scoped", revision: "fresh", inactivity_s: 600, args: ["--bad"] },
 	})), /args/i);
-	assert.throws(() => claudeDelegateAdapter.validateConfig(makeConfig(dir, {
-		delegate: { harness: "claude", permission_posture: "scoped", revision: "fresh", inactivity_s: 600, extra_flags: ["--dangerously-skip-permissions"] },
-	})), /permission/i);
+	for (const flags of [
+		["--dangerously-skip-permissions"],
+		["--allow-dangerously-skip-permissions"],
+		["--tools", "Bash,Read"],
+		["--tools=Bash,Read"],
+		["--allowedTools", "Bash"],
+		["--allowed-tools=Bash"],
+		["--permission-mode", "auto"],
+		["--permission-mode=bypassPermissions"],
+		["--permission-prompts", "host"],
+		["--settings", "{}"],
+		["--settings=/tmp/s.json"],
+		["--setting-sources", "user"],
+		["--mcp-config", "/tmp/mcp.json"],
+		["--plugin-dir", "/tmp/p"],
+		["--plugin-url", "https://example.invalid/p.zip"],
+		["--chrome"],
+	]) {
+		assert.throws(() => claudeDelegateAdapter.validateConfig(makeConfig(dir, {
+			delegate: { harness: "claude", permission_posture: "scoped", revision: "fresh", inactivity_s: 600, extra_flags: flags },
+		})), /posture-widening/i, `expected rejection for ${flags.join(" ")}`);
+	}
 });
 
-test("claude stream parser fixture: success normalizes uncached input, cached, cache-write, output, and model", t => {
+test("claude stream parser fixture: success normalizes uncached input, cached, cache-write, output, and prefers primary model", t => {
 	const dir = makeTempDir(t);
 	const stream = claudeDelegateAdapter.openEventStream!(makeConfig(dir));
 	const events = [
-		{ type: "system", subtype: "init", session_id: "sess-ok", claude_code_version: "2.1.346", model: "claude-sonnet-5-5" },
-		{ type: "assistant", session_id: "sess-ok", message: { model: "claude-sonnet-5-5", content: [{ type: "text", text: "Done." }] } },
+		{ type: "system", subtype: "init", session_id: "sess-ok", claude_code_version: "2.1.346", model: "claude-opus-5-5" },
+		{ type: "assistant", session_id: "sess-ok", message: { model: "claude-opus-5-5", content: [{ type: "text", text: "Done." }] } },
 		{
 			type: "result",
 			subtype: "success",
 			is_error: false,
 			session_id: "sess-ok",
 			result: "Implemented feature cleanly.",
-			modelUsage: { "claude-sonnet-5-5-actual": { inputTokens: 120 } },
+			// Auxiliary Haiku model listed first must not override primary Opus assistant model.
+			modelUsage: {
+				"claude-haiku-5-5": { inputTokens: 10, outputTokens: 5 },
+				"claude-opus-5-5": { inputTokens: 120, outputTokens: 55 },
+			},
 			usage: {
 				input_tokens: 120,
 				cache_read_input_tokens: 400,
@@ -309,9 +400,23 @@ test("claude stream parser fixture: success normalizes uncached input, cached, c
 		cached_input_tokens: 400,
 		cache_write_tokens: 80,
 		output_tokens: 55,
-		model: "claude-sonnet-5-5-actual",
+		model: "claude-opus-5-5",
 		model_source: "reported",
 	});
+
+	// When only modelUsage exists, pick highest total token model deterministically.
+	const usageOnly = claudeDelegateAdapter.openEventStream!(makeConfig(dir));
+	usageOnly.onLine(JSON.stringify({
+		type: "result",
+		subtype: "success",
+		is_error: false,
+		result: "ok",
+		modelUsage: {
+			"claude-haiku-5-5": { inputTokens: 5, outputTokens: 5 },
+			"claude-opus-5-5": { inputTokens: 500, outputTokens: 100 },
+		},
+	}));
+	assert.equal(usageOnly.finish(makeOutcome(), transcriptMeta).delegateEvidence?.usage.model, "claude-opus-5-5");
 });
 
 test("claude stream parser fixture: unknown usage fields are null and missing model falls back to configured", t => {
@@ -465,4 +570,141 @@ test("claude stream parser rejects malformed JSON, trailing events after result,
 
 	const spawnErr = claudeDelegateAdapter.openEventStream!(makeConfig(dir));
 	assert.equal(spawnErr.finish(makeOutcome({ spawnError: "Harness executable not found: claude" }), transcriptMeta).delegateEvidence?.error_class, "configuration");
+});
+
+test("claude stream parser fails closed on non-zero exit with clean success terminal (M2) and structured-output retry exhaustion", t => {
+	const dir = makeTempDir(t);
+
+	const nonZeroSuccess = claudeDelegateAdapter.openEventStream!(makeConfig(dir));
+	nonZeroSuccess.onLine(JSON.stringify({ type: "result", subtype: "success", is_error: false, result: "done" }));
+	const nzOut = nonZeroSuccess.finish(makeOutcome({ exitCode: 1 }), transcriptMeta);
+	assert.equal(nzOut.result.status, "failure");
+	assert.equal(nzOut.delegateEvidence?.error_class, "protocol");
+	assert.match(nzOut.result.summary, /non-zero status 1/i);
+
+	const retryExhausted = claudeDelegateAdapter.openEventStream!(makeConfig(dir));
+	retryExhausted.onLine(JSON.stringify({ type: "result", subtype: "error_max_structured_output_retries", is_error: true, result: "Failed to match schema" }));
+	const reOut = retryExhausted.finish(makeOutcome({ exitCode: 1 }), transcriptMeta);
+	assert.equal(reOut.result.status, "failure");
+	assert.equal(reOut.delegateEvidence?.error_class, "protocol");
+});
+
+test("claude native schema includes unconstrained required_fields (M1) and require_artifacts (L1)", t => {
+	const dir = makeTempDir(t);
+	const outFile = join(dir, "report.txt");
+	writeFileSync(outFile, "hello\n");
+
+	// Output contract with unconstrained required_fields: ["findings"]
+	const contractConfig = makeConfig(dir, {
+		output_contract: { required_fields: ["findings"] },
+	});
+	const contractInv = claudeDelegateAdapter.buildInvocation(contractConfig, makeContext(dir));
+	const contractSchemaIdx = contractInv.args.indexOf("--json-schema");
+	assert.ok(contractSchemaIdx > -1);
+	const contractSchema = JSON.parse(contractInv.args[contractSchemaIdx + 1]) as {
+		properties: Record<string, unknown>;
+		required: string[];
+		additionalProperties: boolean;
+	};
+	assert.deepEqual(contractSchema.properties.findings, {});
+	assert.ok(contractSchema.required.includes("findings"));
+	assert.equal(contractSchema.additionalProperties, false);
+
+	const contractStream = claudeDelegateAdapter.openEventStream!(contractConfig);
+	contractStream.onLine(JSON.stringify({
+		type: "result",
+		subtype: "success",
+		is_error: false,
+		structured_output: { summary: "Reviewed", findings: [{ id: 1, msg: "ok" }] },
+	}));
+	const contractOut = contractStream.finish(makeOutcome(), transcriptMeta);
+	assert.equal(contractOut.result.status, "success");
+	assert.deepEqual(contractOut.result.outputs, { findings: [{ id: 1, msg: "ok" }] });
+
+	// Decision schema with unconstrained required_fields: ["findings"]
+	const decisionConfig = makeConfig(dir, {
+		instance_id: "a1-review",
+		node_id: "review",
+		output_contract: { required_fields: ["findings"] },
+		review_plan: {
+			version: 1,
+			loops: [{
+				id: "loop-1",
+				target: "a1-build",
+				reviewer: "a1-review",
+				field: "verdict",
+				approve: "approve",
+				reject: "reject",
+				on_reject: "a1-build",
+				max_revisions: 2,
+				members: ["a1-build", "a1-review"],
+				resume_mode: "clean_slate",
+			}],
+		},
+	});
+	const decisionInv = claudeDelegateAdapter.buildInvocation(decisionConfig, makeContext(dir));
+	const decisionSchema = JSON.parse(decisionInv.args[decisionInv.args.indexOf("--json-schema") + 1]) as {
+		properties: Record<string, unknown>;
+		required: string[];
+	};
+	assert.deepEqual(decisionSchema.properties.findings, {});
+	assert.ok(decisionSchema.required.includes("findings"));
+	assert.ok(decisionSchema.required.includes("verdict"));
+
+	// Output contract with require_artifacts: true
+	const artifactConfig = makeConfig(dir, {
+		output_contract: { require_artifacts: true },
+	});
+	const artifactInv = claudeDelegateAdapter.buildInvocation(artifactConfig, makeContext(dir));
+	const artifactSchema = JSON.parse(artifactInv.args[artifactInv.args.indexOf("--json-schema") + 1]) as {
+		properties: Record<string, { type?: string; minItems?: number }>;
+		required: string[];
+	};
+	assert.equal(artifactSchema.properties.artifacts.type, "array");
+	assert.equal(artifactSchema.properties.artifacts.minItems, 1);
+	assert.ok(artifactSchema.required.includes("artifacts"));
+
+	const artifactStream = claudeDelegateAdapter.openEventStream!(artifactConfig);
+	artifactStream.onLine(JSON.stringify({
+		type: "result",
+		subtype: "success",
+		is_error: false,
+		structured_output: {
+			summary: "Wrote report",
+			artifacts: [{ type: "file", path: "report.txt", action: "created", description: "output" }],
+		},
+	}));
+	const artifactOut = artifactStream.finish(makeOutcome(), transcriptMeta);
+	assert.equal(artifactOut.result.status, "success");
+	assert.equal(artifactOut.result.artifacts?.length, 1);
+	assert.equal(artifactOut.result.artifacts?.[0].path, "report.txt");
+});
+
+test("bounded transcript framing keeps full NDJSON on disk while failing closed on oversized or truncated lines", t => {
+	if (!supportsDelegateTranscripts()) {
+		t.skip("Linux /proc/self/fd unavailable");
+		return;
+	}
+	const dir = makeTempDir(t);
+
+	// Oversized line exceeds parser bound but full raw transcript is persisted and hashed.
+	const stream = claudeDelegateAdapter.openEventStream!(makeConfig(dir));
+	const tx = openDelegateTranscript(dir, "a1-impl-1", stream, { maxLineBytes: 64 });
+	const bigLine = JSON.stringify({ type: "result", subtype: "success", result: "x".repeat(200) }) + "\n";
+	tx.append(Buffer.from(bigLine));
+	const meta = tx.finish();
+	assert.equal(readFileSync(join(dir, meta.transcript_path), "utf8"), bigLine);
+	assert.equal(meta.transcript_sha256, createHash("sha256").update(bigLine).digest("hex"));
+	const bigOut = stream.finish(makeOutcome(), meta);
+	assert.equal(bigOut.result.status, "failure");
+	assert.equal(bigOut.delegateEvidence?.error_class, "protocol");
+
+	// Truncated final line without trailing newline fails closed.
+	const truncStream = claudeDelegateAdapter.openEventStream!(makeConfig(dir));
+	const truncTx = openDelegateTranscript(dir, "a1-impl-2", truncStream);
+	truncTx.append(Buffer.from("{\"type\":\"result\",\"subtype\":\"success\""));
+	const truncMeta = truncTx.finish();
+	const truncOut = truncStream.finish(makeOutcome(), truncMeta);
+	assert.equal(truncOut.result.status, "failure");
+	assert.equal(truncOut.delegateEvidence?.error_class, "protocol");
 });

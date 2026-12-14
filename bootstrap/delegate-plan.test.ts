@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
+import { realpathSync } from "node:fs";
 import test from "node:test";
-import { normalizeAgents, preparePlan, type RequestedAgent } from "./planning.ts";
+import { FAILURE_POLICIES, WORKSPACE_STRATEGY } from "./ownership.ts";
+import { normalizeAgents, prepareFromRetainedDefinition, preparePlan, type RequestedAgent, type RetainedFactoryDefinition } from "./planning.ts";
 import { limitedDelegateAdapter } from "./test-support/delegate-adapter.ts";
 
 const config = { harness: "claude", model: "example", effort: "high" };
@@ -88,3 +90,64 @@ for (const [field, value] of [["args", ["untrusted"]], ["extra_flags", ["untrust
 		}, undefined, false), /delegate_dispatcher_setting/);
 	});
 }
+
+function makeRetainedDelegateDefinition(nodeOverrides: Record<string, unknown> = {}): RetainedFactoryDefinition {
+	const cwd = realpathSync(process.cwd());
+	return {
+		topology: "graph",
+		workspace_strategy: WORKSPACE_STRATEGY,
+		cleanup: "on_success",
+		ready_timeout_ms: 5000,
+		task_timeout_ms: null,
+		task: "Review docs",
+		request_form: "nodes",
+		collaboration_mode: "independent",
+		failure_policy: FAILURE_POLICIES[0],
+		project_cwd: cwd,
+		agents: [{
+			node: {
+				node_id: "external",
+				persona: "delegate",
+				kind: "delegate",
+				sub_task: "Review documentation",
+				inbound_edges: [],
+				delegate: {
+					harness: "claude",
+					model: "example",
+					effort: "high",
+					permission_posture: "scoped",
+					revision: "fresh",
+					inactivity_s: 600,
+				},
+				...nodeOverrides,
+			},
+			resolved_model: "",
+			resolved_thinking: "",
+			resolved_skills: [],
+			resolved_extensions: [],
+			resolved_context_files: true,
+			persona_source: "builtin",
+		}],
+	} as unknown as RetainedFactoryDefinition;
+}
+
+test("retained Factory definition rejects delegate required_checks with [verification_evidence]", () => {
+	assert.throws(
+		() => prepareFromRetainedDefinition(deps, makeRetainedDelegateDefinition({ required_checks: ["tests"] })),
+		/verification_evidence.*required_checks/i,
+	);
+	assert.throws(
+		() => prepareFromRetainedDefinition(deps, makeRetainedDelegateDefinition({ output_contract: { required_checks: ["lint"] } })),
+		/verification_evidence.*required_checks/i,
+	);
+});
+
+test("retained Factory definition runs Claude preflight and rejects failure with [configuration]", () => {
+	assert.throws(
+		() => prepareFromRetainedDefinition({
+			...deps,
+			preflightDelegate: () => ({ ok: false, errorClass: "configuration", reason: "Claude Code executable \"claude\" not found on PATH" }),
+		}, makeRetainedDelegateDefinition()),
+		/\[configuration\].*not found/i,
+	);
+});

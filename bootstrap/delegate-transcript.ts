@@ -57,8 +57,18 @@ function createTranscript(sessionDir: string, key: string, transcriptPath: strin
 	} finally { closeSync(session); }
 }
 
-export function openDelegateTranscript(sessionDir: string, key: string, events: NodeRunnerEventStream) {
+/** Default upper bound for a single NDJSON line buffered in memory during parsing (the transcript file itself stays uncapped). */
+export const MAX_DELEGATE_EVENT_LINE_BYTES = 16 * 1024 * 1024;
+
+const OVERSIZED_LINE_SENTINEL = "__bootstrap_oversized_event_line__";
+
+export interface DelegateTranscriptOptions {
+	maxLineBytes?: number;
+}
+
+export function openDelegateTranscript(sessionDir: string, key: string, events: NodeRunnerEventStream, options: DelegateTranscriptOptions = {}) {
 	const transcript_path = join("attempts", key, "delegate.ndjson");
+	const maxLineBytes = options.maxLineBytes ?? MAX_DELEGATE_EVENT_LINE_BYTES;
 	requireDelegateTranscripts();
 	const recordedPath = resolve(sessionDir, transcript_path);
 	let fd: number;
@@ -67,21 +77,63 @@ export function openDelegateTranscript(sessionDir: string, key: string, events: 
 	const digest = createHash("sha256");
 	const decoder = new StringDecoder("utf8");
 	let pending = "";
+	let pendingBytes = 0;
+	let discardingOversizedLine = false;
+
+	const emitSegment = (segment: string, endsLine: boolean): boolean => {
+		let activity = false;
+		if (discardingOversizedLine) {
+			if (endsLine) discardingOversizedLine = false;
+			return false;
+		}
+		if (!segment && !endsLine) return false;
+		const segmentBytes = Buffer.byteLength(segment, "utf8");
+		if (pendingBytes + segmentBytes > maxLineBytes) {
+			pending = "";
+			pendingBytes = 0;
+			discardingOversizedLine = !endsLine;
+			events.onLine(OVERSIZED_LINE_SENTINEL);
+			return false;
+		}
+		if (endsLine) {
+			const line = pending + segment;
+			pending = "";
+			pendingBytes = 0;
+			if (events.onLine(line)) activity = true;
+			return activity;
+		}
+		pending += segment;
+		pendingBytes += segmentBytes;
+		return false;
+	};
+
 	return {
 		append(chunk: Buffer) {
 			for (let offset = 0; offset < chunk.length;) offset += writeSync(fd, chunk, offset, chunk.length - offset);
 			digest.update(chunk);
-			const lines = (pending + decoder.write(chunk)).split("\n");
-			pending = lines.pop() ?? "";
+			const text = decoder.write(chunk);
 			let activity = false;
-			for (const line of lines) if (events.onLine(line)) activity = true;
+			let start = 0;
+			for (;;) {
+				const nl = text.indexOf("\n", start);
+				if (nl === -1) {
+					if (emitSegment(text.slice(start), false)) activity = true;
+					break;
+				}
+				if (emitSegment(text.slice(start, nl), true)) activity = true;
+				start = nl + 1;
+			}
 			return activity;
 		},
 		finish() {
 			try {
 				fsyncSync(fd);
-				const final = pending + decoder.end();
-				if (final) events.onLine(final);
+				const tail = decoder.end();
+				if (discardingOversizedLine) {
+					discardingOversizedLine = false;
+				} else if (tail || pending) {
+					emitSegment(tail, true);
+				}
 				try { verifyTranscriptPath(fd, recordedPath); }
 				catch (error) { throw new Error(`Delegate transcript path changed: ${errorMessage(error)}`, { cause: error }); }
 				return { transcript_path, transcript_sha256: digest.digest("hex") };

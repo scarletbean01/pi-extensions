@@ -22,29 +22,51 @@ import { requireDelegateTranscripts } from "./delegate-transcript.ts";
 
 export { CLAUDE_DELEGATE_CAPABILITIES };
 
-/** Minimum Claude Code version verified for --bare, --restricted, --system-prompt-snapshot, and --json-schema. */
-export const MIN_CLAUDE_VERSION: readonly [number, number, number] = [2, 1, 0];
+/** Minimum Claude Code version verified for --bare, --restricted, --system-prompt-snapshot, and --json-schema (research 2.1.340, local probe 2.1.346). */
+export const MIN_CLAUDE_VERSION: readonly [number, number, number] = [2, 1, 340];
 
 /** Bounded single-event line length for incremental JSON parsing (full transcript stays uncapped). */
 const MAX_CLAUDE_EVENT_LINE_BYTES = 16 * 1024 * 1024;
 
-/** Declared Claude Code authentication variables copied from baseEnv when present. */
-export const CLAUDE_AUTH_ENV = [
+/** First-party Anthropic authentication variables copied when no third-party provider is selected. */
+const CLAUDE_ANTHROPIC_ENV = [
 	"ANTHROPIC_API_KEY",
 	"ANTHROPIC_AUTH_TOKEN",
+] as const;
+
+/** AWS Bedrock variables copied only when CLAUDE_CODE_USE_BEDROCK is enabled. */
+const CLAUDE_BEDROCK_ENV = [
 	"CLAUDE_CODE_USE_BEDROCK",
-	"CLAUDE_CODE_USE_VERTEX",
-	"CLAUDE_CODE_USE_FOUNDRY",
 	"AWS_REGION",
+	"AWS_DEFAULT_REGION",
 	"AWS_ACCESS_KEY_ID",
 	"AWS_SECRET_ACCESS_KEY",
 	"AWS_SESSION_TOKEN",
 	"AWS_PROFILE",
+	"AWS_BEARER_TOKEN_BEDROCK",
+] as const;
+
+/** Google Vertex variables copied only when CLAUDE_CODE_USE_VERTEX is enabled. */
+const CLAUDE_VERTEX_ENV = [
+	"CLAUDE_CODE_USE_VERTEX",
 	"CLOUD_ML_REGION",
 	"ANTHROPIC_VERTEX_PROJECT_ID",
 	"GOOGLE_APPLICATION_CREDENTIALS",
+] as const;
+
+/** Azure Foundry variables copied only when CLAUDE_CODE_USE_FOUNDRY is enabled. */
+const CLAUDE_FOUNDRY_ENV = [
+	"CLAUDE_CODE_USE_FOUNDRY",
 	"ANTHROPIC_FOUNDRY_RESOURCE",
 	"ANTHROPIC_FOUNDRY_API_KEY",
+] as const;
+
+/** Union of all declared provider authentication variables (copied selectively per active provider). */
+export const CLAUDE_AUTH_ENV = [
+	...CLAUDE_ANTHROPIC_ENV,
+	...CLAUDE_BEDROCK_ENV,
+	...CLAUDE_VERTEX_ENV,
+	...CLAUDE_FOUNDRY_ENV,
 ] as const;
 
 const DELEGATE_STEERING_AUTHORITY_GUIDANCE =
@@ -53,7 +75,25 @@ const DELEGATE_STEERING_AUTHORITY_GUIDANCE =
 const READ_ONLY_TOOLS = "Read,Grep,Glob";
 const WORKSPACE_WRITE_TOOLS = "Read,Grep,Glob,Edit,Write";
 
-const BYPASS_FLAG_PATTERN = /^(--dangerously-skip-permissions|--allow-dangerously-skip-permissions|--permission-mode=bypassPermissions)$/;
+/** Flags that would widen tools, permissions, settings, or MCP access in scoped mode. */
+const SCOPED_DISALLOWED_FLAGS = new Set<string>([
+	"--dangerously-skip-permissions",
+	"--allow-dangerously-skip-permissions",
+	"--permission-mode",
+	"--permission-prompts",
+	"--tools",
+	"--allowedTools",
+	"--allowed-tools",
+	"--settings",
+	"--setting-sources",
+	"--mcp-config",
+	"--plugin-dir",
+	"--plugin-url",
+	"--restricted",
+	"--bare",
+	"--add-dir",
+	"--chrome",
+]);
 
 export interface ClaudePreflightInput {
 	env: NodeJS.ProcessEnv;
@@ -85,18 +125,29 @@ function versionAtLeast(actual: readonly [number, number, number], minimum: read
 	return true;
 }
 
+function isProviderEnabled(value: string | undefined): boolean {
+	if (!value) return false;
+	const normalized = value.trim().toLowerCase();
+	return normalized === "1" || normalized === "true";
+}
+
 function hasClaudeCredentials(env: NodeJS.ProcessEnv): boolean {
-	if (envSet(env, "ANTHROPIC_API_KEY") || envSet(env, "ANTHROPIC_AUTH_TOKEN")) return true;
-	if (env.CLAUDE_CODE_USE_BEDROCK === "1") {
-		return envSet(env, "AWS_PROFILE") || (envSet(env, "AWS_ACCESS_KEY_ID") && envSet(env, "AWS_SECRET_ACCESS_KEY"));
+	if (isProviderEnabled(env.CLAUDE_CODE_USE_BEDROCK)) {
+		// Accept bearer token, named profile, static keys, or AWS default chain (SSO/instance role/default profile) when a region is configured.
+		return envSet(env, "AWS_BEARER_TOKEN_BEDROCK")
+			|| envSet(env, "AWS_PROFILE")
+			|| (envSet(env, "AWS_ACCESS_KEY_ID") && envSet(env, "AWS_SECRET_ACCESS_KEY"))
+			|| envSet(env, "AWS_REGION")
+			|| envSet(env, "AWS_DEFAULT_REGION");
 	}
-	if (env.CLAUDE_CODE_USE_VERTEX === "1") {
+	if (isProviderEnabled(env.CLAUDE_CODE_USE_VERTEX)) {
 		return envSet(env, "ANTHROPIC_VERTEX_PROJECT_ID") && envSet(env, "CLOUD_ML_REGION");
 	}
-	if (env.CLAUDE_CODE_USE_FOUNDRY === "1") {
+	if (isProviderEnabled(env.CLAUDE_CODE_USE_FOUNDRY)) {
 		return envSet(env, "ANTHROPIC_FOUNDRY_RESOURCE");
 	}
-	return false;
+	// apiKeyHelper via --settings is intentionally not accepted in scoped mode because --settings can widen posture.
+	return envSet(env, "ANTHROPIC_API_KEY") || envSet(env, "ANTHROPIC_AUTH_TOKEN");
 }
 
 /** Pure preflight check verifying executable presence, supported version, and credential availability. */
@@ -133,19 +184,27 @@ export function checkClaudePreflight(input: ClaudePreflightInput): ClaudePreflig
 	return { ok: true, binaryPath: input.binaryPath, version: parsed.raw };
 }
 
+function copyEnvVars(target: NodeJS.ProcessEnv, source: NodeJS.ProcessEnv, names: readonly string[]): void {
+	for (const name of names) {
+		if (source[name] !== undefined) target[name] = source[name];
+	}
+}
+
 function buildClaudeEnv(baseEnv: NodeJS.ProcessEnv, passthroughEnv: readonly string[] | undefined, posture: "scoped" | "bypass"): NodeJS.ProcessEnv {
 	const env = buildCommandEnv(baseEnv);
 	// Prefix-based locale/XDG exceptions must never carry token-shaped variables.
 	for (const name of Object.keys(env)) {
 		if (/(TOKEN|SECRET|PASSWORD|API_KEY|CREDENTIAL)/i.test(name)) delete env[name];
 	}
-	for (const name of CLAUDE_AUTH_ENV) {
-		if (baseEnv[name] !== undefined) env[name] = baseEnv[name];
-	}
+	const useBedrock = isProviderEnabled(baseEnv.CLAUDE_CODE_USE_BEDROCK);
+	const useVertex = isProviderEnabled(baseEnv.CLAUDE_CODE_USE_VERTEX);
+	const useFoundry = isProviderEnabled(baseEnv.CLAUDE_CODE_USE_FOUNDRY);
+	if (useBedrock) copyEnvVars(env, baseEnv, CLAUDE_BEDROCK_ENV);
+	if (useVertex) copyEnvVars(env, baseEnv, CLAUDE_VERTEX_ENV);
+	if (useFoundry) copyEnvVars(env, baseEnv, CLAUDE_FOUNDRY_ENV);
+	if (!useBedrock && !useVertex && !useFoundry) copyEnvVars(env, baseEnv, CLAUDE_ANTHROPIC_ENV);
 	if (posture === "scoped" && passthroughEnv) {
-		for (const name of passthroughEnv) {
-			if (baseEnv[name] !== undefined) env[name] = baseEnv[name];
-		}
+		copyEnvVars(env, baseEnv, passthroughEnv);
 	}
 	env.GIT_TERMINAL_PROMPT = "0";
 	return env;
@@ -165,22 +224,52 @@ function contractPropertySchema(spec: NonNullable<OutputContract["properties"]>[
 	return schema;
 }
 
+function buildArtifactsSchema(minItems: number): Record<string, unknown> {
+	return {
+		type: "array",
+		...(minItems > 0 ? { minItems } : {}),
+		items: {
+			type: "object",
+			properties: {
+				type: { type: "string", minLength: 1 },
+				path: { type: "string" },
+				action: { type: "string" },
+				description: { type: "string" },
+			},
+			required: ["type"],
+			additionalProperties: false,
+		},
+	};
+}
+
+function applyContractSchema(properties: Record<string, unknown>, required: Set<string>, contract: OutputContract | undefined, reservedKeys: ReadonlySet<string>): void {
+	if (!contract) return;
+	if (contract.properties) {
+		for (const [key, spec] of Object.entries(contract.properties)) {
+			if (reservedKeys.has(key)) continue;
+			properties[key] = contractPropertySchema(spec);
+			if (spec.required) required.add(key);
+		}
+	}
+	for (const field of contract.required_fields ?? []) {
+		if (!(field in properties)) properties[field] = {};
+		required.add(field);
+	}
+	const hasRequiredPaths = Boolean(contract.required_artifact_paths?.length);
+	if (contract.require_artifacts || hasRequiredPaths) {
+		const requireStructured = Boolean(contract.require_artifacts && !hasRequiredPaths);
+		properties.artifacts = buildArtifactsSchema(requireStructured ? 1 : 0);
+		if (requireStructured) required.add("artifacts");
+	}
+}
+
 function buildDecisionSchema(decision: ReviewLoop, contract: OutputContract | undefined): Record<string, unknown> {
 	const properties: Record<string, unknown> = {
 		summary: { type: "string", minLength: 1 },
 		[decision.field]: { type: "string", enum: [decision.approve, decision.reject] },
 	};
 	const required = new Set<string>(["summary", decision.field]);
-	if (contract?.properties) {
-		for (const [key, spec] of Object.entries(contract.properties)) {
-			if (key === decision.field || key === "summary") continue;
-			properties[key] = contractPropertySchema(spec);
-			if (spec.required) required.add(key);
-		}
-	}
-	for (const field of contract?.required_fields ?? []) {
-		if (field in properties) required.add(field);
-	}
+	applyContractSchema(properties, required, contract, new Set(["summary", decision.field]));
 	return {
 		type: "object",
 		properties,
@@ -194,16 +283,7 @@ function buildContractSchema(contract: OutputContract): Record<string, unknown> 
 		summary: { type: "string", minLength: 1 },
 	};
 	const required = new Set<string>(["summary"]);
-	if (contract.properties) {
-		for (const [key, spec] of Object.entries(contract.properties)) {
-			if (key === "summary") continue;
-			properties[key] = contractPropertySchema(spec);
-			if (spec.required) required.add(key);
-		}
-	}
-	for (const field of contract.required_fields ?? []) {
-		if (field in properties) required.add(field);
-	}
+	applyContractSchema(properties, required, contract, new Set(["summary"]));
 	return {
 		type: "object",
 		properties,
@@ -245,17 +325,35 @@ function classifyClaudeError(
 	return "protocol";
 }
 
+function modelUsageTotal(entry: unknown): number {
+	if (!delegateRecord(entry)) return 0;
+	let total = 0;
+	for (const field of ["inputTokens", "outputTokens", "cacheReadInputTokens", "cacheCreationInputTokens", "input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"]) {
+		const count = tokenCount(entry[field]);
+		if (count !== null) total += count;
+	}
+	return total;
+}
+
 function extractReportedModel(
 	terminal: Record<string, unknown> | undefined,
 	assistantModel: string | null,
 	initModel: string | null,
 ): string | null {
-	if (terminal && delegateRecord(terminal.modelUsage)) {
-		for (const key of Object.keys(terminal.modelUsage)) {
-			if (key && key !== "<synthetic>") return key;
-		}
-	}
 	if (assistantModel && assistantModel !== "<synthetic>") return assistantModel;
+	if (terminal && delegateRecord(terminal.modelUsage)) {
+		let bestModel: string | null = null;
+		let bestTotal = -1;
+		for (const key of Object.keys(terminal.modelUsage).sort()) {
+			if (!key || key === "<synthetic>") continue;
+			const total = modelUsageTotal(terminal.modelUsage[key]);
+			if (total > bestTotal) {
+				bestTotal = total;
+				bestModel = key;
+			}
+		}
+		if (bestModel) return bestModel;
+	}
 	if (initModel && initModel !== "<synthetic>") return initModel;
 	return null;
 }
@@ -331,7 +429,6 @@ function buildClaudePromptAndSystem(config: WorkerConfig, context: Parameters<No
 	const prompt = [
 		`Read-only input records (do not modify):\nTask input: ${context.taskInputPath}\nUpstream index: ${context.upstreamIndexPath}\nUpstream artifact paths: ${artifactPathsFile}`,
 		revisionHeader,
-		systemPrompt,
 		peerBlock ? truncateUtf8(peerBlock, 48_000).text : "",
 		steeringBlock,
 	].filter(Boolean).join("\n\n");
@@ -359,10 +456,11 @@ export const claudeDelegateAdapter: NodeRunnerAdapter = {
 			throw new Error(`Node ${config.node_id}: Claude delegate does not accept raw args`);
 		}
 		if (normalized.permission_posture === "scoped" && normalized.extra_flags?.length) {
-			for (let i = 0; i < normalized.extra_flags.length; i++) {
-				const flag = normalized.extra_flags[i];
-				if (BYPASS_FLAG_PATTERN.test(flag) || (flag === "--permission-mode" && normalized.extra_flags[i + 1] === "bypassPermissions")) {
-					throw new Error(`Node ${config.node_id}: scoped Claude delegate cannot pass permission-bypass flags`);
+			for (const rawFlag of normalized.extra_flags) {
+				const eqIdx = rawFlag.indexOf("=");
+				const flagName = eqIdx === -1 ? rawFlag : rawFlag.slice(0, eqIdx);
+				if (SCOPED_DISALLOWED_FLAGS.has(flagName)) {
+					throw new Error(`Node ${config.node_id}: scoped Claude delegate cannot pass posture-widening flag "${flagName}"`);
 				}
 			}
 		}
@@ -378,10 +476,15 @@ export const claudeDelegateAdapter: NodeRunnerAdapter = {
 
 		const loop = reviewLoopFor(config.review_plan, config.instance_id);
 		const decision = loop?.reviewer === config.instance_id ? loop : undefined;
-		const contractHasFields = Boolean(config.output_contract?.properties || config.output_contract?.required_fields?.length);
+		const contractHasSchema = Boolean(
+			config.output_contract?.properties
+			|| config.output_contract?.required_fields?.length
+			|| config.output_contract?.require_artifacts
+			|| config.output_contract?.required_artifact_paths?.length,
+		);
 		const jsonSchema = decision
 			? buildDecisionSchema(decision, config.output_contract)
-			: contractHasFields && config.output_contract
+			: contractHasSchema && config.output_contract
 				? buildContractSchema(config.output_contract)
 				: undefined;
 
@@ -402,6 +505,7 @@ export const claudeDelegateAdapter: NodeRunnerAdapter = {
 			const writable = policy.write_scope.paths.length > 0;
 			args.push(
 				"--restricted",
+				"--strict-mcp-config",
 				"--permission-mode", writable ? "acceptEdits" : "dontAsk",
 				"--tools", writable ? WORKSPACE_WRITE_TOOLS : READ_ONLY_TOOLS,
 			);
@@ -494,6 +598,7 @@ export const claudeDelegateAdapter: NodeRunnerAdapter = {
 				const structured = terminal && delegateRecord(terminal.structured_output) ? terminal.structured_output : undefined;
 				const resultText = nonEmpty(terminal?.result);
 				const terminalSuccess = subtype === "success" && !isErrorFlag && (terminal?.is_error === undefined || terminal.is_error === false);
+				const nonZeroExit = outcome.exitCode !== null && outcome.exitCode !== 0;
 
 				let errorClass: DelegateErrorClass | null = outcome.timeout
 					? (outcome.timeout.cause === "inactivity" ? "stall" : "deadline")
@@ -508,9 +613,16 @@ export const claudeDelegateAdapter: NodeRunnerAdapter = {
 									apiErrorStatus: terminalApiErrorStatus ?? assistantApiErrorStatus,
 									subtype,
 								})
-								: null;
+								: nonZeroExit
+									? "protocol"
+									: null;
 
-				let summary = outcome.timeout?.reason ?? outcome.spawnError ?? nonEmpty(structured?.summary) ?? resultText ?? "Delegate did not produce a valid terminal result";
+				let summary = outcome.timeout?.reason
+					?? outcome.spawnError
+					?? (nonZeroExit && terminalSuccess ? `Claude exited with non-zero status ${outcome.exitCode} despite terminal success event` : undefined)
+					?? nonEmpty(structured?.summary)
+					?? resultText
+					?? "Delegate did not produce a valid terminal result";
 				let outputs: Record<string, unknown> | undefined;
 
 				if (!errorClass) {
