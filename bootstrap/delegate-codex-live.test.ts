@@ -48,6 +48,36 @@ interface SmokeFlowResult {
  * a real `command` decision gate that rejects `.1` and approves `.2` (no standalone spawns,
  * dotted `${instance}.${n}` attempt keys only).
  */
+function isGroupAlive(pgid: number): boolean {
+	try {
+		process.kill(-pgid, 0);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+async function stopProcessGroup(pgid: number): Promise<void> {
+	if (!isGroupAlive(pgid)) return;
+	try {
+		process.kill(-pgid, "SIGTERM");
+	} catch {
+		return;
+	}
+	const termDeadline = Date.now() + 2000;
+	while (isGroupAlive(pgid) && Date.now() < termDeadline) await delay(25);
+	if (isGroupAlive(pgid)) {
+		try {
+			process.kill(-pgid, "SIGKILL");
+		} catch {
+			return;
+		}
+		const killDeadline = Date.now() + 1000;
+		while (isGroupAlive(pgid) && Date.now() < killDeadline) await delay(25);
+	}
+	assert.equal(isGroupAlive(pgid), false, `spawned runner process group ${pgid} must exit during teardown`);
+}
+
 async function runCodexResumeSmokeFlow(
 	t: test.TestContext,
 	params: {
@@ -58,21 +88,17 @@ async function runCodexResumeSmokeFlow(
 	},
 ): Promise<SmokeFlowResult> {
 	const dir = mkdtempSync(join(tmpdir(), params.prefix));
-	t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+	const pgids: number[] = [];
+	t.after(async () => {
+		for (const pgid of pgids) await stopProcessGroup(pgid);
+		rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+	});
 	const cwd = join(dir, "project");
 	mkdirSync(cwd, { recursive: true });
 
-	// Workaround for pre-merge bootstrap/planning.ts:1194 unconditionally checking `bootstrap-fake-delegate` on PATH
-	// (fixed on ticket/dw-12 at b08e7bb). The sentinel exits 99 so it can never be executed in place of Codex.
-	const sentinelDir = join(dir, "sentinel");
-	mkdirSync(sentinelDir, { recursive: true });
-	const sentinelPath = join(sentinelDir, "bootstrap-fake-delegate");
-	writeFileSync(sentinelPath, "#!/bin/sh\nexit 99\n", "utf8");
-	chmodSync(sentinelPath, 0o755);
-
 	const env: NodeJS.ProcessEnv = {
 		...params.env,
-		PATH: `${params.env.PATH ?? "/usr/bin:/bin"}:${sentinelDir}`,
+		PATH: params.env.PATH ?? "/usr/bin:/bin",
 		PI_COMS_DIR: join(dir, "coms"),
 		PI_BOOTSTRAP_TEST_DELEGATE: undefined,
 	};
@@ -87,8 +113,8 @@ async function runCodexResumeSmokeFlow(
 		sendWakeUp: noHost,
 		discoverOwnedNodes: noHost,
 		async launchNode(request) {
-			const child = spawn("/bin/sh", [request.launcher], { cwd, env, stdio: "ignore" });
-			t.after(() => { child.kill(); });
+			const child = spawn("/bin/sh", [request.launcher], { cwd, env, stdio: "ignore", detached: true });
+			if (child.pid) pgids.push(child.pid);
 			return { host_ref: {} };
 		},
 	};

@@ -333,7 +333,39 @@ console.log(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 10, 
 		const argvLog = join(root, "argv.jsonl");
 		mkdirSync(binDir, { recursive: true });
 		mkdirSync(cwd, { recursive: true });
-		t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+		const pgids: number[] = [];
+		const isGroupAlive = (pgid: number): boolean => {
+			try {
+				process.kill(-pgid, 0);
+				return true;
+			} catch {
+				return false;
+			}
+		};
+		const stopProcessGroup = async (pgid: number): Promise<void> => {
+			if (!isGroupAlive(pgid)) return;
+			try {
+				process.kill(-pgid, "SIGTERM");
+			} catch {
+				return;
+			}
+			const termDeadline = Date.now() + 2000;
+			while (isGroupAlive(pgid) && Date.now() < termDeadline) await delay(25);
+			if (isGroupAlive(pgid)) {
+				try {
+					process.kill(-pgid, "SIGKILL");
+				} catch {
+					return;
+				}
+				const killDeadline = Date.now() + 1000;
+				while (isGroupAlive(pgid) && Date.now() < killDeadline) await delay(25);
+			}
+			assert.equal(isGroupAlive(pgid), false, `spawned runner process group ${pgid} must exit during teardown`);
+		};
+		t.after(async () => {
+			for (const pgid of pgids) await stopProcessGroup(pgid);
+			rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+		});
 
 		const versionLine = harness === "claude" ? "2.1.346 (Claude Code)" : "codex-cli 0.177.4";
 		installFakeHarness(binDir, harness, `if (process.argv.includes("--version")) { console.log(${JSON.stringify(versionLine)}); process.exit(0); }\n${emitSuccessBody(harness, { sessionId: `sess-${harness}-r1`, argvLog })}`);
@@ -354,8 +386,8 @@ console.log(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 10, 
 				backend: "herdr", preflight: async () => ({ backend: "herdr", workspace_id: "test" }), checkAvailable: () => {},
 				nodeExists: noHost, closeNode: noHost, sendWakeUp: noHost, discoverOwnedNodes: noHost,
 				async launchNode(request) {
-					const child = spawn("/bin/sh", [request.launcher], { cwd, env, stdio: "ignore" });
-					t.after(() => { child.kill(); });
+					const child = spawn("/bin/sh", [request.launcher], { cwd, env, stdio: "ignore", detached: true });
+					if (child.pid) pgids.push(child.pid);
 					return { host_ref: {} };
 				},
 			};

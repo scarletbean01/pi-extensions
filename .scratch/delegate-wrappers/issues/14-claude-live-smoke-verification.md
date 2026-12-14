@@ -7,7 +7,7 @@
 - CLI argument-parsing probe covered only `--append-system-prompt` with leading-dash values on local `2.1.346`.
 - Bedrock default-chain runtime behavior has not been checked against a real AWS account.
 
-Codex CLI live verification is **not** duplicated here; it remains tracked in [dw-09](09-codex-cli-adapter.md) (`Status: ready-for-agent`).
+Codex CLI live verification is **not** duplicated here; it is recorded in [dw-09](09-codex-cli-adapter.md) (`Status: done`, with resumed `sandbox_mode`, per-turn vs cumulative usage, live strict-schema server acceptance, retry sequencing, and `cli_version` explicitly unverified).
 
 **Blocked by:** User authorization for a controlled live authenticated Claude Code run (potential API/account cost).
 
