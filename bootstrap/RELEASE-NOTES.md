@@ -1,3 +1,18 @@
+# Headless Delegate nodes (`v12` extension)
+
+## What is new
+
+- **Headless Delegate nodes (`kind: "delegate"`):** Run graphs, chains, and Factory definitions can declare external local coding harnesses (`claude` via `bootstrap/delegate-claude.ts` and `codex` via `bootstrap/delegate-codex.ts`, loaded through the generic registry in `bootstrap/delegate-adapters.ts`) on the shared `bootstrap/node-runner.ts` host with closed stdin, pre-published Execution handles, mechanical post-attempt Write scope, Risk-lane gating, bounded revisions (`fresh` by default; `resume` when supported), between-attempt Steering notes (when supported), and full NDJSON transcripts with SHA-256 digests.
+- **Feature-triggered `v12` envelope and fail-closed sub-versioning:** Runs containing any `kind: "delegate"` node write version `12` (`DELEGATE_VERSION = 12`) manifests and completions carrying `runner_kinds` and `runner_extensions: { "delegate_evidence": 1 }`, with a version `1` `delegate_evidence` payload on delegate completions (normalized uncached input, cached input, cache-write, and output tokens, `null` for unknowns, model provenance, `permission_posture`, `unbounded_external_effects` when bypassed, `error_class`, `session_id`, `cli_version`, and transcript path + digest). Readers fail closed on unknown `runner_extensions` sub-versions or unknown `delegate_evidence` versions. Non-delegate runs keep their existing versions and rendering unchanged. The Factory SQLite store remains at `FACTORY_STORAGE_VERSION = 14` (delegate posture is frozen inside `factory_versions.definition` JSON).
+- **Governance, validation, and reporting:** `bootstrap_generate` stays at 8 tools within the pinned dispatcher schema hash; plan-only `args`, `extra_flags`, and `passthrough_env` are rejected on the dispatcher tool and validated on plan-file and retained Factory publication paths. Delegate nodes reject `required_checks` (`[verification_evidence]`) and `bypass` with `passthrough_env` (`bypass_with_passthrough_env`). Reports, `bootstrap_status`, and the read-only Factory viewer surface delegate metadata, transcript references (never inline transcript contents), unavailable usage (never synthesized as `0`), and `unbounded external effects` for `bypass` without adding mutating controls.
+
+## Known limits and live verification status
+
+- Without an OS sandbox, ambient credentials in the operator's home directory (credential helpers, agent sockets) cannot be fully excluded. `bypass` is an explicit, human-approved opt-in flagged as having unbounded external effects.
+- Under `scoped` `workspace-write`: Claude passes `--add-dir <session_dir>` (leaving `<session_dir>` writable outside the checkout snapshot); Codex leaves `/tmp` and `$TMPDIR` writable outside the checkout snapshot. Mechanical checkout Write scope remains authoritative.
+- Codex strict output schemas reject user-declared `type: "array"` / `type: "object"` properties and untyped `required_fields`; `minLength`/`maxLength`/`minItems`/`maxItems` are omitted from the OpenAI strict schema and enforced post-harness by `validateOutputContract`.
+- Opt-in live authenticated smoke tests (`PI_BOOTSTRAP_LIVE_CLAUDE_TEST=1`, `PI_BOOTSTRAP_LIVE_CODEX_TEST=1`) are off by default and have not been run in this release. The `dw-09` Codex adapter ticket remains `ready-for-agent` pending authorized live verification of resume stability, `sandbox_mode` on resume, usage accounting, strict-schema server acceptance, retry/stdin-EOF behavior, and `cli_version` reporting.
+
 # Runtime Steering notes
 
 ## What is new

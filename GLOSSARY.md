@@ -329,7 +329,7 @@ Two separate observations. Recorded: the manager's single saved answer. Consumed
 _Avoid_: Delivered, acknowledged
 
 **Steering note**:
-A human-authored runtime instruction attached to one **Agent** **Node** in an active **Run** that guides execution within that node's existing assignment, write scope, and **Risk lane** rules without modifying any **Factory definition version**. It is recorded pending, may be cancelled before claim, is consumed once by an active or next **Attempt**, and never revives a finished attempt.
+A human-authored runtime instruction attached to one **Agent** **Node** (or a **Delegate node** between attempts when its **Harness adapter** declares `steering_notes`) in an active **Run** that guides execution within that node's existing assignment, write scope, and **Risk lane** rules without modifying any **Factory definition version**. It is recorded pending, may be cancelled before claim, is consumed once by an active or next **Attempt**, and never revives a finished attempt.
 _Avoid_: Comment, directive, prompt patch
 
 **Risk lane**:
