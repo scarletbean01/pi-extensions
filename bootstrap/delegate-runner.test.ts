@@ -253,7 +253,13 @@ const terminal = (fields: Record<string, unknown>) => JSON.stringify({ type: "re
 
 function runFixture(t: test.TestContext, lines: string[], exitCode: number, options: HarnessOptions = {}) {
 	const cwd = mkdtempSync(join(tmpdir(), "delegate-tracer-"));
-	t.after(() => rmSync(cwd, { recursive: true, force: true }));
+	t.after(() => {
+		const pidFile = join(cwd, "nested.pid");
+		if (existsSync(pidFile)) {
+			try { process.kill(-Number(readFileSync(pidFile, "utf8")), "SIGKILL"); } catch { /* exited */ }
+		}
+		rmSync(cwd, { recursive: true, force: true, maxRetries: 3 });
+	});
 	const sessionDir = join(cwd, "session");
 	mkdirSync(sessionDir);
 	const external = join(cwd, "external");
@@ -265,11 +271,7 @@ function runFixture(t: test.TestContext, lines: string[], exitCode: number, opti
 	if (options.requireProduct) atomicJson(join(cwd, "product.json"), { count: 2 });
 	atomicJson(join(cwd, "script.json"), { sessionDir, lines, exitCode, ...options });
 	if (options.fallback) writeFileSync(join(cwd, "busctl"), "#!/bin/sh\nexit 1\n", { mode: 0o700 });
-	t.after(() => {
-		const pidFile = join(cwd, "nested.pid");
-		if (!existsSync(pidFile)) return;
-		try { process.kill(-Number(readFileSync(pidFile, "utf8")), "SIGKILL"); } catch { /* exited */ }
-	});
+
 	const identity = { run_id: "tracer", node_id: "external", persona_name: "external", instance_id: "external", attempt_id: "external" };
 	const configPath = join(sessionDir, "config.json");
 	atomicJson(configPath, {
@@ -326,6 +328,9 @@ tracerTest("a user scope stops nested processes that outlive terminate and lets 
 
 tracerTest("fallback refuses an exit while a nested process has escaped the process group", t => {
 	const f = runFixture(t, [success], 0, { nested: true, fallback: true });
+	const handle = readJson<Record<string, unknown>>(join(f.sessionDir, "external.pgid.json"));
+	assert.equal(handle.scope, undefined);
+	assert.ok(existsSync(join(f.cwd, "nested.pid")));
 	assert.equal(existsSync(resultPath(f.sessionDir, "external")), false);
 	assert.match(readFileSync(join(f.sessionDir, "external.disposition.json"), "utf8"), /needs_attention/);
 });

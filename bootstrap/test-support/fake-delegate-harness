@@ -17,6 +17,19 @@ async function run() {
     fs.mkdirSync(attempt);
     fs.writeFileSync(path.join(attempt, 'delegate.ndjson'), 'replacement\n');
   }
+  if (script.nested) {
+    const child = require('node:child_process').spawn(process.execPath, ['-e', `
+      process.on('SIGTERM', () => {});
+      require('node:fs').writeFileSync('nested.pid', String(process.pid));
+      setInterval(() => {}, 1000);
+    `], { detached: true, stdio: 'inherit' });
+    child.unref();
+    while (!fs.existsSync('nested.pid')) await new Promise(resolve => setTimeout(resolve, 10));
+    process.on('SIGTERM', () => {
+      fs.writeFileSync('flushed', 'session flushed');
+      process.exit(0);
+    });
+  }
   if (script.hang) await new Promise(() => setInterval(() => {}, 1000));
   const emit = () => { for (const line of script.lines) process.stdout.write(line + '\n'); };
   emit();
