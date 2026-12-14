@@ -1,33 +1,76 @@
 import { spawn, execFileSync } from "node:child_process";
-import { cpSync, existsSync, globSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, globSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { join, resolve, relative, isAbsolute } from "node:path";
+import { pathToFileURL } from "node:url";
 import readline from "node:readline";
 
-const REAL_HOME = homedir();
-const REAL_AGENT_DIR = join(REAL_HOME, ".pi", "agent");
-const BEFORE_DIR = "/tmp/p2-bench-before";
-const AFTER_DIR = process.cwd();
-const SUB_REPO_SRC = process.env.P2_BENCH_REPO ?? "/home/deplague/.pi/agent/extensions";
-const CAPTURE_EXT_SRC = process.env.P2_CAPTURE_EXT ?? null;
-const EVIDENCE_ROOT = join(AFTER_DIR, "docs", "token-benchmark", "evidence", "token-efficiency-p2");
+export const DEFAULT_BEFORE_REF = "d1c82db";
+export const DEFAULT_SUB_REPO_SHA = "87c42bd86b5a4f9e42a5097f318e0a56efc2c379";
 
-const ROOT = mkdtempSync(join(tmpdir(), "p2b-"));
-const HC_DIR = join(ROOT, "hc");
-const HC_SOCKET = join(HC_DIR, "hc.sock");
-const HC_SESSION = `p2b-${Date.now()}`;
-const REPO_DIR = join(ROOT, "repo");
-mkdirSync(HC_DIR, { recursive: true });
+export function isInsidePath(candidate, parent) {
+	const rel = relative(resolve(parent), resolve(candidate));
+	return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+}
 
-// Clone substitute repo locally (clean tracked checkout).
-execFileSync("git", ["clone", "--local", "--no-hardlinks", SUB_REPO_SRC, REPO_DIR], { stdio: "pipe" });
-const subRepoSha = execFileSync("git", ["-C", REPO_DIR, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
-const beforeSha = execFileSync("git", ["-C", AFTER_DIR, "rev-parse", "d1c82db"], { encoding: "utf8" }).trim();
-const afterSha = execFileSync("git", ["-C", AFTER_DIR, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
-const piVersion = execFileSync("pi", ["--version"], { encoding: "utf8" }).trim();
-const hcVersion = execFileSync("hc", ["--version"], { encoding: "utf8" }).trim();
+export function assertSafeOutputDir(outputDir, committedEvidenceRoot) {
+	const resolvedOut = resolve(outputDir);
+	const resolvedCommitted = resolve(committedEvidenceRoot);
+	if (isInsidePath(resolvedOut, resolvedCommitted)) {
+		throw new Error(
+			`Refusing to write benchmark output inside committed evidence directory: ${resolvedOut} (committed: ${resolvedCommitted}). Set P2_OUTPUT_DIR to a fresh directory outside ${resolvedCommitted}.`,
+		);
+	}
+	if (existsSync(resolvedOut)) {
+		const entries = readdirSync(resolvedOut);
+		if (entries.length > 0) {
+			throw new Error(
+				`Refusing to overwrite non-empty output directory: ${resolvedOut}. Choose a new P2_OUTPUT_DIR or leave it unset to create a fresh temp directory.`,
+			);
+		}
+	}
+	return resolvedOut;
+}
 
-function makeCleanEnv(extra = {}, hcSocket = HC_SOCKET, hcSession = HC_SESSION) {
+export function resolveOutputDir({ env = process.env, committedEvidenceRoot, createTempDir = () => mkdtempSync(join(tmpdir(), "p2-bench-out-")) }) {
+	const configured = env.P2_OUTPUT_DIR?.trim();
+	const outputDir = configured ? resolve(configured) : createTempDir();
+	return assertSafeOutputDir(outputDir, committedEvidenceRoot);
+}
+
+export function resolveBeforeDir({ env = process.env, afterDir, scratchRoot, beforeRef = DEFAULT_BEFORE_REF, exec = execFileSync }) {
+	const configured = env.P2_BEFORE_DIR?.trim();
+	if (configured) {
+		const resolved = resolve(configured);
+		if (!existsSync(resolved)) {
+			throw new Error(`P2_BEFORE_DIR does not exist: ${resolved}`);
+		}
+		return { dir: resolved, extracted: false };
+	}
+	const archiveDir = join(scratchRoot, "before-ext");
+	mkdirSync(archiveDir, { recursive: true });
+	const tarBuf = exec("git", ["-C", afterDir, "archive", "--format=tar", beforeRef], { maxBuffer: 64 * 1024 * 1024 });
+	exec("tar", ["-xf", "-", "-C", archiveDir], { input: tarBuf, stdio: ["pipe", "pipe", "pipe"] });
+	return { dir: archiveDir, extracted: true };
+}
+
+export function clonePinnedSubRepo({ srcRepo, destDir, expectedSha = DEFAULT_SUB_REPO_SHA, exec = execFileSync }) {
+	exec("git", ["clone", "--local", "--no-hardlinks", srcRepo, destDir], { stdio: "pipe" });
+	exec("git", ["-C", destDir, "checkout", "--detach", expectedSha], { stdio: "pipe" });
+	const actualSha = String(exec("git", ["-C", destDir, "rev-parse", "HEAD"], { encoding: "utf8" })).trim();
+	if (actualSha !== expectedSha) {
+		throw new Error(`Substitute repo checkout mismatch: expected ${expectedSha}, got ${actualSha}`);
+	}
+	return actualSha;
+}
+
+export function runRedaction({ scriptPath, outputDir, skip = false, exec = execFileSync }) {
+	if (skip) return { ran: false, skipped: true };
+	exec("python3", [scriptPath, outputDir], { stdio: "inherit" });
+	return { ran: true, skipped: false };
+}
+
+function makeCleanEnv(extra = {}, hcSocket, hcSession) {
 	const env = { ...process.env, ...extra };
 	for (const k of ["HC_TERMINAL_ID", "HC_TERMINAL_SOCKET", "HC_SCOPE", "HERDR_ENV", "HERDR_PANE_ID", "HERDR_TAB_ID", "HERDR_WORKSPACE_ID", "HERDR_SOCKET_PATH", "PI_BOOTSTRAP_HOST"]) {
 		delete env[k];
@@ -37,11 +80,11 @@ function makeCleanEnv(extra = {}, hcSocket = HC_SOCKET, hcSession = HC_SESSION) 
 	return env;
 }
 
-function startPrivateHc(env, label) {
+function startPrivateHc(env) {
 	execFileSync("hc", ["server", "start", "--json"], { env, stdio: "pipe" });
-	const status = JSON.parse(execFileSync("hc", ["server", "status", "--json"], { env, encoding: "utf8" }));
-	return status;
+	return JSON.parse(execFileSync("hc", ["server", "status", "--json"], { env, encoding: "utf8" }));
 }
+
 function stopPrivateHc(env) {
 	try {
 		execFileSync("hc", ["server", "stop", "--json"], { env, stdio: "pipe", timeout: 15000 });
@@ -50,7 +93,7 @@ function stopPrivateHc(env) {
 	}
 }
 
-function setupIsolatedAgent(baseDir, withCaptureExt = false) {
+function setupIsolatedAgent(baseDir, realAgentDir, captureExtSrc, withCaptureExt = false) {
 	const homeDir = join(baseDir, "home");
 	const agentDir = join(baseDir, "agent");
 	const agentsDir = join(agentDir, "agents");
@@ -61,7 +104,7 @@ function setupIsolatedAgent(baseDir, withCaptureExt = false) {
 	const captureDir = join(baseDir, "captures");
 	for (const d of [homeDir, agentDir, agentsDir, extDir, stateDir, comsDir, factoryDir, captureDir]) mkdirSync(d, { recursive: true });
 	for (const f of ["auth.json", "models-store.json"]) {
-		const src = join(REAL_AGENT_DIR, f);
+		const src = join(realAgentDir, f);
 		if (existsSync(src)) symlinkSync(src, join(agentDir, f));
 	}
 	writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ defaultProjectTrust: "never" }));
@@ -80,15 +123,16 @@ skills:
 ---
 You are Scout. Follow the assigned task strictly and concisely.
 `);
-	if (CAPTURE_EXT_SRC && existsSync(CAPTURE_EXT_SRC)) {
-		cpSync(CAPTURE_EXT_SRC, join(extDir, "capture-sysprompt.ts"));
+	const useCapture = Boolean(withCaptureExt && captureExtSrc && existsSync(captureExtSrc));
+	if (useCapture) {
+		cpSync(captureExtSrc, join(extDir, "capture-sysprompt.ts"));
 	}
 	writeFileSync(join(agentsDir, "loop-scout.md"), `---
 name: loop-scout
 description: Read-only review-loop benchmark scout
 model: openai/gpt-6.1-terra
 thinking: low
-tools: read, grep, find, ls, bash${CAPTURE_EXT_SRC && existsSync(CAPTURE_EXT_SRC) ? "\nextensions: capture-sysprompt.ts" : ""}
+tools: read, grep, find, ls, bash${useCapture ? "\nextensions: capture-sysprompt.ts" : ""}
 skills: 
 ---
 You are Scout. Follow the assigned task strictly and concisely.
@@ -96,18 +140,14 @@ You are Scout. Follow the assigned task strictly and concisely.
 	return { homeDir, agentDir, stateDir, comsDir, factoryDir, captureDir };
 }
 
-function cleanRepoSessions() {
-	rmSync(join(REPO_DIR, ".pi"), { recursive: true, force: true });
-}
-
-function buildRequest(workload, trialNum, variant) {
+function buildRequest(workload, trialNum, variant, repoDir) {
 	const trialId = `p2b-${variant}-${trialNum}-${workload}`;
 	const base = {
 		topology: "graph",
 		task: "Read-only token benchmark",
 		goal: "Return short exact answers for a matched token trial.",
 		constraints: ["Do not edit project files."],
-		project_cwd: REPO_DIR,
+		project_cwd: repoDir,
 		cleanup: "manual",
 		task_timeout_ms: 60000,
 		request_id: trialId,
@@ -199,10 +239,10 @@ function buildRequest(workload, trialNum, variant) {
 	throw new Error(`Unknown scripted workload: ${workload}`);
 }
 
-function modelDispatchedPrompt(trialNum, variant) {
+function modelDispatchedPrompt(trialNum, variant, repoDir) {
 	const trialId = `p2b-${variant}-${trialNum}-md-graph`;
 	return [
-		`Run a read-only parallel-read graph in ${REPO_DIR} using bootstrap_generate:`,
+		`Run a read-only parallel-read graph in ${repoDir} using bootstrap_generate:`,
 		`- topology: "graph", task: "Read-only token benchmark", goal: "Return short exact answers for a matched token trial.", constraints: ["Do not edit project files."], task_timeout_ms: 60000, cleanup: "on_success".`,
 		`- Two nodes, both with persona: "scout":`,
 		`  1. node_id: "glossary", read_paths: ["GLOSSARY.md"], sub_task: "Use the read tool once on GLOSSARY.md (offset 1, limit 10). Return the heading and first defined term as heading|term. This is a read-only benchmark. Do not write any files or run unrelated tools. Call bootstrap_complete with status success, the exact answer as summary, and a short detail. Trial ID: ${trialId}."`,
@@ -222,29 +262,66 @@ function copyWorkerTranscripts(agentDir, destDir, labelMap = {}) {
 	return files.length;
 }
 
-async function runScriptedTrial(variant, workload, trialNum) {
-	const extDir = variant === "before" ? BEFORE_DIR : AFTER_DIR;
-	const trialRoot = join(ROOT, "trials", `${variant}-${workload}-${trialNum}`);
-	cleanRepoSessions();
-	const iso = setupIsolatedAgent(trialRoot, workload === "review-loop");
-	const destDir = join(EVIDENCE_ROOT, variant, workload, `trial-${trialNum}`);
-	rmSync(destDir, { recursive: true, force: true });
-	mkdirSync(destDir, { recursive: true });
+async function main() {
+	const REAL_HOME = homedir();
+	const REAL_AGENT_DIR = join(REAL_HOME, ".pi", "agent");
+	const AFTER_DIR = process.cwd();
+	const SUB_REPO_SRC = process.env.P2_BENCH_REPO ?? "/home/deplague/.pi/agent/extensions";
+	const SUB_REPO_SHA = process.env.P2_BENCH_REPO_SHA ?? DEFAULT_SUB_REPO_SHA;
+	const BEFORE_REF = process.env.P2_BEFORE_REF ?? DEFAULT_BEFORE_REF;
+	const CAPTURE_EXT_SRC = process.env.P2_CAPTURE_EXT ?? null;
+	const SKIP_REDACT = process.env.P2_SKIP_REDACT === "1";
+	const COMMITTED_EVIDENCE_ROOT = join(AFTER_DIR, "docs", "token-benchmark", "evidence", "token-efficiency-p2");
+	const REDACT_SCRIPT = join(AFTER_DIR, "docs", "token-benchmark", "redact-evidence.py");
 
-	const hcSock = join(trialRoot, "hc.sock");
-	const hcSess = `p2b-${variant}-${workload}-${trialNum}`;
-	const env = makeCleanEnv({
-		HOME: iso.homeDir,
-		PI_CODING_AGENT_DIR: iso.agentDir,
-		PI_BOOTSTRAP_STATE_DIR: iso.stateDir,
-		PI_COMS_DIR: iso.comsDir,
-		PI_FACTORY_STATE_DIR: iso.factoryDir,
-		P2_CAPTURE_DIR: iso.captureDir,
-	}, hcSock, hcSess);
-	startPrivateHc(env, `${variant}/${workload}/t${trialNum}`);
+	const outputDir = resolveOutputDir({ env: process.env, committedEvidenceRoot: COMMITTED_EVIDENCE_ROOT });
+	mkdirSync(outputDir, { recursive: true });
 
-	// Run inside a child node process so module caches for BEFORE vs AFTER never collide!
-	const runnerCode = `
+	const ROOT = mkdtempSync(join(tmpdir(), "p2b-"));
+	const REPO_DIR = join(ROOT, "repo");
+	const { dir: BEFORE_DIR, extracted: extractedBefore } = resolveBeforeDir({
+		env: process.env,
+		afterDir: AFTER_DIR,
+		scratchRoot: ROOT,
+		beforeRef: BEFORE_REF,
+	});
+
+	const subRepoSha = clonePinnedSubRepo({ srcRepo: SUB_REPO_SRC, destDir: REPO_DIR, expectedSha: SUB_REPO_SHA });
+	const beforeSha = execFileSync("git", ["-C", AFTER_DIR, "rev-parse", BEFORE_REF], { encoding: "utf8" }).trim();
+	const afterSha = execFileSync("git", ["-C", AFTER_DIR, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+	const piVersion = execFileSync("pi", ["--version"], { encoding: "utf8" }).trim();
+	const hcVersion = execFileSync("hc", ["--version"], { encoding: "utf8" }).trim();
+
+	console.log(`Output directory (non-destructive): ${outputDir}`);
+	console.log(`BEFORE dir: ${BEFORE_DIR} (${extractedBefore ? `extracted ${BEFORE_REF}` : "P2_BEFORE_DIR"})`);
+	console.log(`Substitute repo pinned at: ${subRepoSha}`);
+	if (SKIP_REDACT) {
+		console.warn("WARNING: P2_SKIP_REDACT=1 set; output transcripts will NOT be redacted.");
+	}
+
+	const cleanRepoSessions = () => rmSync(join(REPO_DIR, ".pi"), { recursive: true, force: true });
+
+	async function runScriptedTrial(variant, workload, trialNum) {
+		const extDir = variant === "before" ? BEFORE_DIR : AFTER_DIR;
+		const trialRoot = join(ROOT, "trials", `${variant}-${workload}-${trialNum}`);
+		cleanRepoSessions();
+		const iso = setupIsolatedAgent(trialRoot, REAL_AGENT_DIR, CAPTURE_EXT_SRC, workload === "review-loop");
+		const destDir = join(outputDir, variant, workload, `trial-${trialNum}`);
+		mkdirSync(destDir, { recursive: true });
+
+		const hcSock = join(trialRoot, "hc.sock");
+		const hcSess = `p2b-${variant}-${workload}-${trialNum}`;
+		const env = makeCleanEnv({
+			HOME: iso.homeDir,
+			PI_CODING_AGENT_DIR: iso.agentDir,
+			PI_BOOTSTRAP_STATE_DIR: iso.stateDir,
+			PI_COMS_DIR: iso.comsDir,
+			PI_FACTORY_STATE_DIR: iso.factoryDir,
+			P2_CAPTURE_DIR: iso.captureDir,
+		}, hcSock, hcSess);
+		startPrivateHc(env);
+
+		const runnerCode = `
 import { pathToFileURL } from "node:url";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -285,153 +362,157 @@ console.log(JSON.stringify({
   delivery_errors: status.delivery_errors,
 }));
 `;
-	const req = buildRequest(workload, trialNum, variant);
-	const t0 = Date.now();
-	let stdout;
-	try {
-		stdout = await new Promise((resolve, reject) => {
-			const p = spawn(process.execPath, ["--input-type=module", "-e", runnerCode, extDir, JSON.stringify(req)], { env, cwd: REPO_DIR, stdio: ["ignore", "pipe", "pipe"] });
-			let out = "", err = "";
-			p.stdout.on("data", (d) => (out += d.toString()));
-			p.stderr.on("data", (d) => (err += d.toString()));
-			const timer = setTimeout(() => { p.kill("SIGKILL"); reject(new Error(`Timeout in ${variant}/${workload}/t${trialNum}: ${err}`)); }, 150000);
-			p.on("exit", (code) => {
-				clearTimeout(timer);
-				if (code !== 0) reject(new Error(`Exit ${code} in ${variant}/${workload}/t${trialNum}: ${err}\n${out}`));
-				else resolve(out.trim().split("\n").pop());
-			});
-		});
-	} finally {
-		stopPrivateHc(env);
-	}
-	const summary = JSON.parse(stdout);
-	summary.elapsed_ms = Date.now() - t0;
-
-	// Copy worker transcripts (and capture-sysprompt logs for review-loop).
-	const jsonlCount = copyWorkerTranscripts(iso.agentDir, destDir);
-	let capCount = 0;
-	if (existsSync(iso.captureDir)) {
-		for (const f of globSync("*.provider-requests.jsonl", { cwd: iso.captureDir })) {
-			cpSync(join(iso.captureDir, f), join(destDir, f));
-			capCount++;
-		}
-	}
-	console.log(`[${variant}/${workload}/t${trialNum}] ok ${summary.elapsed_ms}ms outcome=${summary.outcome?.state} jsonls=${jsonlCount} caps=${capCount}`);
-	return { variant, workload, trialNum, ...summary };
-}
-
-async function runModelDispatchedTrial(variant, trialNum) {
-	const extDir = variant === "before" ? BEFORE_DIR : AFTER_DIR;
-	const trialRoot = join(ROOT, "trials", `${variant}-model-dispatched-${trialNum}`);
-	cleanRepoSessions();
-	const iso = setupIsolatedAgent(trialRoot, false);
-	const destDir = join(EVIDENCE_ROOT, variant, "model-dispatched", `trial-${trialNum}`);
-	rmSync(destDir, { recursive: true, force: true });
-	mkdirSync(destDir, { recursive: true });
-
-	const hcSock = join(trialRoot, "hc.sock");
-	const hcSess = `p2b-${variant}-md-${trialNum}`;
-	const env = makeCleanEnv({
-		HOME: iso.homeDir,
-		PI_CODING_AGENT_DIR: iso.agentDir,
-		PI_BOOTSTRAP_STATE_DIR: iso.stateDir,
-		PI_COMS_DIR: iso.comsDir,
-		PI_FACTORY_STATE_DIR: iso.factoryDir,
-	}, hcSock, hcSess);
-	startPrivateHc(env, `${variant}/md/t${trialNum}`);
-	const parentSessionDir = join(trialRoot, "parent-sessions");
-	mkdirSync(parentSessionDir, { recursive: true });
-	const prompt = modelDispatchedPrompt(trialNum, variant);
-	const start = new Date().toISOString();
-	const t0 = Date.now();
-
-	const proc = spawn("pi", [
-		"--no-extensions", "--no-skills", "--no-prompt-templates", "--no-mcp",
-		"--no-context-files", "--offline", "--model", "openai/gpt-6.1-terra", "--thinking", "low",
-		"--session-dir", parentSessionDir,
-		"--mode", "rpc",
-		"-e", join(extDir, "bootstrap.ts"),
-	], { cwd: REPO_DIR, env, stdio: ["pipe", "pipe", "pipe"] });
-
-	let stderr = "";
-	proc.stderr.on("data", (d) => (stderr += d.toString()));
-	const rl = readline.createInterface({ input: proc.stdout });
-	let lastText = "";
-	await new Promise((resolve, reject) => {
-		const timer = setTimeout(() => { proc.kill("SIGKILL"); reject(new Error(`Parent timeout ${variant}/md/t${trialNum}: ${stderr}`)); }, 180000);
-		rl.on("line", (line) => {
-			try {
-				const msg = JSON.parse(line);
-				if (msg.type === "message_end" && msg.message?.role === "assistant") {
-					const txt = (msg.message.content ?? []).filter((c) => c.type === "text").map((c) => c.text).join("");
-					if (txt) lastText = txt;
-				}
-				if (msg.type === "agent_end") {
+		const req = buildRequest(workload, trialNum, variant, REPO_DIR);
+		const t0 = Date.now();
+		let stdout;
+		try {
+			stdout = await new Promise((resolvePromise, reject) => {
+				const p = spawn(process.execPath, ["--input-type=module", "-e", runnerCode, extDir, JSON.stringify(req)], { env, cwd: REPO_DIR, stdio: ["ignore", "pipe", "pipe"] });
+				let out = "", err = "";
+				p.stdout.on("data", (d) => (out += d.toString()));
+				p.stderr.on("data", (d) => (err += d.toString()));
+				const timer = setTimeout(() => { p.kill("SIGKILL"); reject(new Error(`Timeout in ${variant}/${workload}/t${trialNum}: ${err}`)); }, 150000);
+				p.on("exit", (code) => {
 					clearTimeout(timer);
-					resolve();
-				}
-			} catch {}
-		});
-		proc.on("exit", (code) => {
-			clearTimeout(timer);
-			if (code !== 0 && code !== null) reject(new Error(`Parent exited ${code}: ${stderr}`));
-			else resolve();
-		});
-		proc.stdin.write(JSON.stringify({ id: "md-1", type: "prompt", message: prompt }) + "\n");
-	});
-	// Give automatic cleanup a brief moment to settle, then close parent and stop private hc core.
-	await new Promise((r) => setTimeout(r, 1500));
-	proc.kill("SIGTERM");
-	rl.close();
-	stopPrivateHc(env);
-	const end = new Date().toISOString();
+					if (code !== 0) reject(new Error(`Exit ${code} in ${variant}/${workload}/t${trialNum}: ${err}\n${out}`));
+					else resolvePromise(out.trim().split("\n").pop());
+				});
+			});
+		} finally {
+			stopPrivateHc(env);
+		}
+		const summary = JSON.parse(stdout);
+		summary.elapsed_ms = Date.now() - t0;
 
-	const workerCount = copyWorkerTranscripts(iso.agentDir, destDir);
-	const parentFiles = globSync("*.jsonl", { cwd: parentSessionDir });
-	for (const f of parentFiles) {
-		cpSync(join(parentSessionDir, f), join(destDir, `parent-${f}`));
+		const jsonlCount = copyWorkerTranscripts(iso.agentDir, destDir);
+		let capCount = 0;
+		if (existsSync(iso.captureDir)) {
+			for (const f of globSync("*.provider-requests.jsonl", { cwd: iso.captureDir })) {
+				cpSync(join(iso.captureDir, f), join(destDir, f));
+				capCount++;
+			}
+		}
+		console.log(`[${variant}/${workload}/t${trialNum}] ok ${summary.elapsed_ms}ms outcome=${summary.outcome?.state} jsonls=${jsonlCount} caps=${capCount}`);
+		return { variant, workload, trialNum, ...summary };
 	}
-	const elapsed_ms = Date.now() - t0;
-	console.log(`[${variant}/model-dispatched/t${trialNum}] ok ${elapsed_ms}ms workers=${workerCount} parents=${parentFiles.length} reply=${JSON.stringify(lastText.slice(0, 80))}`);
-	return { variant, workload: "model-dispatched", trialNum, start, end, elapsed_ms, reply: lastText };
-}
 
-rmSync(EVIDENCE_ROOT, { recursive: true, force: true });
-mkdirSync(EVIDENCE_ROOT, { recursive: true });
-const runs = [];
-try {
-	const workloads = ["noop", "parallel-reads", "reads-plus-join", "model-dispatched", "review-loop"];
-	// Interleaved AB / BA / AB schedule per workload.
-	const schedule = [
-		[1, ["before", "after"]],
-		[2, ["after", "before"]],
-		[3, ["before", "after"]],
-	];
-	for (const workload of workloads) {
-		for (const [trialNum, variants] of schedule) {
-			for (const variant of variants) {
-				if (workload === "model-dispatched") {
-					runs.push(await runModelDispatchedTrial(variant, trialNum));
-				} else {
-					runs.push(await runScriptedTrial(variant, workload, trialNum));
+	async function runModelDispatchedTrial(variant, trialNum) {
+		const extDir = variant === "before" ? BEFORE_DIR : AFTER_DIR;
+		const trialRoot = join(ROOT, "trials", `${variant}-model-dispatched-${trialNum}`);
+		cleanRepoSessions();
+		const iso = setupIsolatedAgent(trialRoot, REAL_AGENT_DIR, CAPTURE_EXT_SRC, false);
+		const destDir = join(outputDir, variant, "model-dispatched", `trial-${trialNum}`);
+		mkdirSync(destDir, { recursive: true });
+
+		const hcSock = join(trialRoot, "hc.sock");
+		const hcSess = `p2b-${variant}-md-${trialNum}`;
+		const env = makeCleanEnv({
+			HOME: iso.homeDir,
+			PI_CODING_AGENT_DIR: iso.agentDir,
+			PI_BOOTSTRAP_STATE_DIR: iso.stateDir,
+			PI_COMS_DIR: iso.comsDir,
+			PI_FACTORY_STATE_DIR: iso.factoryDir,
+		}, hcSock, hcSess);
+		startPrivateHc(env);
+		const parentSessionDir = join(trialRoot, "parent-sessions");
+		mkdirSync(parentSessionDir, { recursive: true });
+		const prompt = modelDispatchedPrompt(trialNum, variant, REPO_DIR);
+		const start = new Date().toISOString();
+		const t0 = Date.now();
+
+		const proc = spawn("pi", [
+			"--no-extensions", "--no-skills", "--no-prompt-templates", "--no-mcp",
+			"--no-context-files", "--offline", "--model", "openai/gpt-6.1-terra", "--thinking", "low",
+			"--session-dir", parentSessionDir,
+			"--mode", "rpc",
+			"-e", join(extDir, "bootstrap.ts"),
+		], { cwd: REPO_DIR, env, stdio: ["pipe", "pipe", "pipe"] });
+
+		let stderr = "";
+		proc.stderr.on("data", (d) => (stderr += d.toString()));
+		const rl = readline.createInterface({ input: proc.stdout });
+		let lastText = "";
+		await new Promise((resolvePromise, reject) => {
+			const timer = setTimeout(() => { proc.kill("SIGKILL"); reject(new Error(`Parent timeout ${variant}/md/t${trialNum}: ${stderr}`)); }, 180000);
+			rl.on("line", (line) => {
+				try {
+					const msg = JSON.parse(line);
+					if (msg.type === "message_end" && msg.message?.role === "assistant") {
+						const txt = (msg.message.content ?? []).filter((c) => c.type === "text").map((c) => c.text).join("");
+						if (txt) lastText = txt;
+					}
+					if (msg.type === "agent_end") {
+						clearTimeout(timer);
+						resolvePromise();
+					}
+				} catch {}
+			});
+			proc.on("exit", (code) => {
+				clearTimeout(timer);
+				if (code !== 0 && code !== null) reject(new Error(`Parent exited ${code}: ${stderr}`));
+				else resolvePromise();
+			});
+			proc.stdin.write(JSON.stringify({ id: "md-1", type: "prompt", message: prompt }) + "\n");
+		});
+		await new Promise((r) => setTimeout(r, 1500));
+		proc.kill("SIGTERM");
+		rl.close();
+		stopPrivateHc(env);
+		const end = new Date().toISOString();
+
+		const workerCount = copyWorkerTranscripts(iso.agentDir, destDir);
+		const parentFiles = globSync("*.jsonl", { cwd: parentSessionDir });
+		for (const f of parentFiles) {
+			cpSync(join(parentSessionDir, f), join(destDir, `parent-${f}`));
+		}
+		const elapsed_ms = Date.now() - t0;
+		console.log(`[${variant}/model-dispatched/t${trialNum}] ok ${elapsed_ms}ms workers=${workerCount} parents=${parentFiles.length} reply=${JSON.stringify(lastText.slice(0, 80))}`);
+		return { variant, workload: "model-dispatched", trialNum, start, end, elapsed_ms, reply: lastText };
+	}
+
+	const runs = [];
+	try {
+		const workloads = ["noop", "parallel-reads", "reads-plus-join", "model-dispatched", "review-loop"];
+		const schedule = [
+			[1, ["before", "after"]],
+			[2, ["after", "before"]],
+			[3, ["before", "after"]],
+		];
+		for (const workload of workloads) {
+			for (const [trialNum, variants] of schedule) {
+				for (const variant of variants) {
+					if (workload === "model-dispatched") {
+						runs.push(await runModelDispatchedTrial(variant, trialNum));
+					} else {
+						runs.push(await runScriptedTrial(variant, workload, trialNum));
+					}
 				}
 			}
 		}
+	} finally {
+		writeFileSync(join(outputDir, "metadata.json"), JSON.stringify({
+			generated_at: new Date().toISOString(),
+			substitute_repo: SUB_REPO_SRC,
+			substitute_repo_sha: subRepoSha,
+			before_ref: BEFORE_REF,
+			before_sha: beforeSha,
+			after_sha: afterSha,
+			pi_version: piVersion,
+			hc_version: hcVersion,
+			node_version: process.version,
+			model: "openai/gpt-6.1-terra",
+			thinking: "low",
+			schedule: "interleaved AB/BA/AB per workload (3 trials each)",
+			redacted: !SKIP_REDACT,
+			runs,
+		}, null, 2));
+		rmSync(ROOT, { recursive: true, force: true });
 	}
-} finally {
-	writeFileSync(join(EVIDENCE_ROOT, "metadata.json"), JSON.stringify({
-		generated_at: new Date().toISOString(),
-		substitute_repo: SUB_REPO_SRC,
-		substitute_repo_sha: subRepoSha,
-		before_sha: beforeSha,
-		after_sha: afterSha,
-		pi_version: piVersion,
-		hc_version: hcVersion,
-		node_version: process.version,
-		model: "openai/gpt-6.1-terra",
-		thinking: "low",
-		schedule: "interleaved AB/BA/AB per workload (3 trials each)",
-		runs,
-	}, null, 2));
-	rmSync(ROOT, { recursive: true, force: true });
+
+	runRedaction({ scriptPath: REDACT_SCRIPT, outputDir, skip: SKIP_REDACT });
+	console.log(`Done. Redacted=${!SKIP_REDACT}. Evidence saved to: ${outputDir}`);
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+	await main();
 }

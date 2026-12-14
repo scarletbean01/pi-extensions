@@ -1,8 +1,8 @@
 import http from "node:http";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import readline from "node:readline";
 
 const beforeDir = process.argv[2];
@@ -162,17 +162,27 @@ export default function (pi) {
 	rl.close();
 }
 
+function describeDir(dir, fallback) {
+	try {
+		return execFileSync("git", ["-C", dir, "rev-parse", "--short", "HEAD"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+	} catch {
+		return basename(dir) || fallback;
+	}
+}
+
+const beforeLabel = describeDir(beforeDir, "before");
+const afterLabel = describeDir(afterDir, "after");
+
 const { server, port } = await startFakeProvider();
 try {
 	const results = [];
 	const fs = await import("node:fs");
-	for (const [label, dir, active] of [
-		["BEFORE (d1c82db) idle", beforeDir, false],
-		["BEFORE (d1c82db) active (all 8)", beforeDir, true],
-		["HEAD (fff60de) idle", afterDir, false],
-		["HEAD (fff60de) active (all 8)", afterDir, true],
+	for (const [key, label, dir, active] of [
+		["before", `BEFORE (${beforeLabel}) idle`, beforeDir, false],
+		["before", `BEFORE (${beforeLabel}) active (forced setActiveTools, all 8)`, beforeDir, true],
+		["after", `AFTER (${afterLabel}) idle`, afterDir, false],
+		["after", `AFTER (${afterLabel}) active (forced setActiveTools, all 8)`, afterDir, true],
 	]) {
-		const key = label.includes("BEFORE") ? "before" : "after";
 		await measureVariant(key, dir, port, active);
 		const payloadPath = join(root, `payload-${key}-${active ? "active" : "idle"}.json`);
 		const payload = JSON.parse(fs.readFileSync(payloadPath, "utf8"));
