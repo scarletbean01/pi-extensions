@@ -84,12 +84,12 @@ test("opt-in live Codex CLI smoke test: stdin-EOF, minimal success, resume stabi
 	assert.equal(first.status, 0, first.stderr);
 	const firstCompletion = parseCompletion(JSON.parse(readFileSync(resultPath(sessionDir, firstAttemptId), "utf8")), {
 		run_id: "live-smoke",
-		token: "live-token",
-		identity: { run_id: "live-smoke", node_id: "smoke", instance_id: "a1-smoke", attempt_id: firstAttemptId, persona_name: "delegate" },
+		node_id: "smoke",
+		instance_id: "a1-smoke",
+		attempt_id: firstAttemptId,
+		persona_name: "delegate",
 		kind: "delegate",
 		version: 12,
-		runner_kinds: ["delegate"],
-		runner_extensions: { delegate_evidence: 1 },
 	});
 	assert.equal(firstCompletion.result.status, "success");
 	const firstSessionId = firstCompletion.delegate_evidence?.session_id;
@@ -114,12 +114,12 @@ test("opt-in live Codex CLI smoke test: stdin-EOF, minimal success, resume stabi
 	assert.equal(second.status, 0, second.stderr);
 	const secondCompletion = parseCompletion(JSON.parse(readFileSync(resultPath(sessionDir, secondAttemptId), "utf8")), {
 		run_id: "live-smoke",
-		token: "live-token",
-		identity: { run_id: "live-smoke", node_id: "smoke", instance_id: "a1-smoke", attempt_id: secondAttemptId, persona_name: "delegate" },
+		node_id: "smoke",
+		instance_id: "a1-smoke",
+		attempt_id: secondAttemptId,
+		persona_name: "delegate",
 		kind: "delegate",
 		version: 12,
-		runner_kinds: ["delegate"],
-		runner_extensions: { delegate_evidence: 1 },
 	});
 	assert.equal(secondCompletion.result.status, "success");
 	const secondSessionMeta = JSON.parse(readFileSync(join(sessionDir, `${secondAttemptId}.delegate-session.json`), "utf8")) as {
