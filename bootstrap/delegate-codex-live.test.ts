@@ -83,7 +83,7 @@ test("opt-in live Codex CLI smoke test: stdin-EOF, minimal success, resume stabi
 	});
 	assert.equal(first.status, 0, first.stderr);
 	const firstCompletion = parseCompletion(JSON.parse(readFileSync(resultPath(sessionDir, firstAttemptId), "utf8")), {
-		task_id: "live-smoke",
+		run_id: "live-smoke",
 		token: "live-token",
 		identity: { run_id: "live-smoke", node_id: "smoke", instance_id: "a1-smoke", attempt_id: firstAttemptId, persona_name: "delegate" },
 		kind: "delegate",
@@ -113,7 +113,7 @@ test("opt-in live Codex CLI smoke test: stdin-EOF, minimal success, resume stabi
 	});
 	assert.equal(second.status, 0, second.stderr);
 	const secondCompletion = parseCompletion(JSON.parse(readFileSync(resultPath(sessionDir, secondAttemptId), "utf8")), {
-		task_id: "live-smoke",
+		run_id: "live-smoke",
 		token: "live-token",
 		identity: { run_id: "live-smoke", node_id: "smoke", instance_id: "a1-smoke", attempt_id: secondAttemptId, persona_name: "delegate" },
 		kind: "delegate",
