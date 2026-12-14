@@ -309,7 +309,7 @@ function relationship(knownIds: ReadonlySet<string>, factoryId: string, version:
 	return { label, targets: values.map(target => nodeLink(knownIds, factoryId, version, target)) };
 }
 
-function projectAgentPolicies(agentEntry: Exclude<RetainedAgent, { kind: "command" }>) {
+function projectAgentPolicies(agentEntry: Exclude<RetainedAgent, { kind: "command" | "delegate" }>) {
 	const tools = agentEntry.tools.mode === "declared"
 		? { mode: "declared" as const, names: [...agentEntry.tools.names], explanation: `Declared tools: ${agentEntry.tools.names.join(", ")}.` }
 		: {
@@ -370,7 +370,8 @@ function projectNode(knownIds: ReadonlySet<string>, factoryId: string, version: 
 	const { node: n } = entry;
 	const id = n.node_id;
 	const isCommand = n.kind === "command" || ("kind" in entry && entry.kind === "command");
-	const agentEntry = isCommand ? undefined : (entry as Exclude<RetainedAgent, { kind: "command" }>);
+	const isDelegate = n.kind === "delegate" || ("kind" in entry && entry.kind === "delegate");
+	const agentEntry = (isCommand || isDelegate) ? undefined : (entry as Exclude<RetainedAgent, { kind: "command" | "delegate" }>);
 	const decision = entry.decision;
 	const inbound = inboundEdgesOf(n);
 	const dependencyPolicy = inbound.length > 0
@@ -404,14 +405,15 @@ function projectNode(knownIds: ReadonlySet<string>, factoryId: string, version: 
 			explanation: `Human direction enabled with ${n.intervention.choices.length} choice(s).`,
 		}
 		: { absence: "not applicable" as const, explanation: "Human direction intervention is not configured on this node." };
+	const nonAgentKind = isDelegate ? "Delegate" : "Command";
 	const runtimePolicies = agentEntry
 		? projectAgentPolicies(agentEntry)
 		: {
-			tools: { absence: "not applicable" as const, explanation: "Command nodes do not configure Pi tools." },
-			skills: { absence: "not applicable" as const, explanation: "Command nodes do not advertise Pi skills." },
-			extensions: { absence: "not applicable" as const, explanation: "Command nodes do not load Pi extensions." },
-			mcp: { absence: "not applicable" as const, explanation: "Command nodes do not connect to MCP servers." },
-			context_files: { absence: "not applicable" as const, explanation: "Command nodes do not load repository context files." },
+			tools: { absence: "not applicable" as const, explanation: `${nonAgentKind} nodes do not configure Pi tools.` },
+			skills: { absence: "not applicable" as const, explanation: `${nonAgentKind} nodes do not advertise Pi skills.` },
+			extensions: { absence: "not applicable" as const, explanation: `${nonAgentKind} nodes do not load Pi extensions.` },
+			mcp: { absence: "not applicable" as const, explanation: `${nonAgentKind} nodes do not connect to MCP servers.` },
+			context_files: { absence: "not applicable" as const, explanation: `${nonAgentKind} nodes do not load repository context files.` },
 		};
 	const checks = requiredChecksOf(n);
 	const relationships = [
@@ -424,19 +426,34 @@ function projectNode(knownIds: ReadonlySet<string>, factoryId: string, version: 
 	return {
 		id,
 		anchor: `node-${id}`,
-		kind: isCommand ? "command" : "agent",
+		kind: isCommand ? "command" : isDelegate ? "delegate" : "agent",
 		kind_explanation: isCommand
 			? "Deterministic command node (runs without a Pi session or language model)."
-			: "Agent node (runs a Pi session from its resolved persona).",
+			: isDelegate
+				? (n.delegate?.permission_posture === "bypass"
+					? `Headless delegate node (${n.delegate.harness}, permission posture: bypass — unbounded external effects).`
+					: `Headless delegate node (${n.delegate?.harness ?? "delegate"}, permission posture: ${n.delegate?.permission_posture ?? "scoped"}).`)
+				: "Agent node (runs a Pi session from its resolved persona).",
 		persona: agentEntry
 			? { name: agentEntry.persona_name, explanation: `Resolved from persona "${agentEntry.persona_name}".` }
-			: { absence: "not applicable" as const, explanation: "Command nodes execute a command directly without a persona." },
+			: { absence: "not applicable" as const, explanation: `${nonAgentKind} nodes execute without a Pi persona.` },
 		model: agentEntry
 			? { id: agentEntry.model, thinking: agentEntry.thinking, explanation: `Model ${agentEntry.model} with thinking level "${agentEntry.thinking}".` }
-			: { absence: "not applicable" as const, explanation: "Command nodes do not use a language model." },
+			: { absence: "not applicable" as const, explanation: `${nonAgentKind} nodes do not use a Pi language model.` },
 		command: isCommand
 			? { executable: n.command, args: [...(n.args ?? [])], explanation: "Deterministic spawn argv command." }
-			: { absence: "not applicable" as const, explanation: "Agent nodes run a Pi session rather than a direct command." },
+			: { absence: "not applicable" as const, explanation: `${isDelegate ? "Delegate" : "Agent"} nodes do not run a deterministic command argv.` },
+		...(isDelegate && n.delegate ? {
+			delegate: {
+				harness: n.delegate.harness,
+				permission_posture: n.delegate.permission_posture,
+				revision: n.delegate.revision,
+				inactivity_s: n.delegate.inactivity_s,
+				...(n.delegate.model !== undefined ? { model: n.delegate.model } : {}),
+				...(n.delegate.effort !== undefined ? { effort: n.delegate.effort } : {}),
+				...(n.delegate.permission_posture === "bypass" ? { unbounded_external_effects: true as const } : {}),
+			},
+		} : {}),
 		policies: {
 			...runtimePolicies,
 			dependency: dependencyPolicy,

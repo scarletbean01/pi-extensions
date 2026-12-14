@@ -98,6 +98,11 @@ function formatFactoryBinding(binding: ManagedBinding): string {
 				lines.push(`  ${nodeId}: deterministic command node (${policy.command} in ${policy.working_directory}; no persona, model, thinking level, tools, or skills)`);
 				continue;
 			}
+			if (policy.kind === "delegate") {
+				const posture = policy.unbounded_external_effects ? `${policy.permission_posture}, unbounded external effects` : policy.permission_posture;
+				lines.push(`  ${nodeId}: headless delegate node (${policy.harness}, posture: ${posture}, revision: ${policy.revision})`);
+				continue;
+			}
 			const extText = policy.extensions.mode === "isolated"
 				? `extensions isolated (--no-extensions${policy.extensions.declared.length ? `; declared: ${policy.extensions.declared.join(", ")}` : ""})`
 				: "extensions inherit live Pi extensions plus declared additions";

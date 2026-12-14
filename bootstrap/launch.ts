@@ -6,6 +6,7 @@
  * Consumes prepared launch data (`PreparedPlan` / `PreparedLaunchData`), never `PlanPreview`.
  */
 import { spawn } from "node:child_process";
+import { assertDelegateCredentialPolicy } from "./delegate-config.ts";
 import { DELEGATE_VERSION, DELEGATE_EXTENSIONS } from "./delegate-evidence.ts";
 import { resolveRunnerCapabilities } from "./node-runner-capabilities.ts";
 import { createHash, randomUUID } from "node:crypto";
@@ -514,6 +515,11 @@ export async function executePreparedLaunch(
 		}
 		validateRequiredArtifactPaths(prepared.nodes, cwd, params.artifactValidation ?? "publication");
 		assertManagedSessionParent(cwd);
+		for (const { node } of mapped) {
+			if (node.kind === "delegate" && node.delegate) {
+				assertDelegateCredentialPolicy(node.delegate, node.node_id);
+			}
+		}
 		const modes = mapped.map(({ node }) => resolveRunnerCapabilities(node)?.launch_mode ?? "host_terminal");
 		const selectedHost = modes.includes("host_terminal")
 			? params.host && params.preflight ? { host: params.host, preflight: params.preflight } : await deps.selectAndPreflightHost(signal)
@@ -528,8 +534,8 @@ export async function executePreparedLaunch(
 			const dispatcher = deps.dispatcher();
 			const hasJoin = inbound.some(edges => edges.length > 1);
 			const hasCommandNode = mapped.some(({ node }) => node.kind === "command");
-			const activeLanes = decisionPlan ? lanes : undefined;
 			const runner_kinds = [...new Set(mapped.map(({ node }) => node.kind ?? "agent"))];
+			const activeLanes = decisionPlan || runner_kinds.includes("delegate") ? lanes : undefined;
 			const delegateEnvelope = runner_kinds.includes("delegate") ? { runner_kinds, runner_extensions: DELEGATE_EXTENSIONS } : {};
 			const manifestVersion = runner_kinds.includes("delegate") ? DELEGATE_VERSION : learnedConstraints
 				? CONSTRAINTS_VERSION
@@ -735,7 +741,8 @@ export async function executePreparedLaunch(
 						...delegateEnvelope,
 						...(params.factoryManaged && node.intervention ? { intervention: node.intervention } : {}),
 						...(params.submittedBrief !== undefined ? { submitted_brief: params.submittedBrief } : {}),
-						version: manifestVersion, ...(reviewPlan ? { review_plan: reviewPlan } : {}), ...(activeLanes ? { lanes: activeLanes } : {}), ...(learnedConstraints ? { learned_constraints: learnedConstraints } : {}), task_id: taskId, token: manifest.token, session_dir: sessionDir, project_cwd: cwd,
+						// Without a decision plan, scope worker lanes to delegates so their attempts stay exclusive/attributable without serializing parallel non-delegate siblings.
+						version: manifestVersion, ...(reviewPlan ? { review_plan: reviewPlan } : {}), ...((decisionPlan || node.kind === "delegate") && activeLanes ? { lanes: activeLanes } : {}), ...(learnedConstraints ? { learned_constraints: learnedConstraints } : {}), task_id: taskId, token: manifest.token, session_dir: sessionDir, project_cwd: cwd,
 						coms_dir: deps.env.PI_COMS_DIR ?? join(deps.home, ".pi", "coms"), coms_project: manifest.coms_project,
 						instance_id: entry.instance_id, node_id: node.node_id, persona_name: def.name, attempt_id: entry.attempt_id,
 						persona: def.systemPrompt, expected_model: entry.expected_model,
@@ -1087,8 +1094,12 @@ export async function launchFromPreparedDefinition(
 	},
 ): Promise<BootstrapManifest> {
 	const { prepared } = options;
-	const { host, preflight } = await deps.selectAndPreflightHost(options.signal);
-	const workspaceId = preflight.workspace_id;
+	const modes = prepared.mapped.map(({ node }) => resolveRunnerCapabilities(node)?.launch_mode ?? "host_terminal");
+	const selectedHost = modes.includes("host_terminal")
+		? await deps.selectAndPreflightHost(options.signal)
+		: undefined;
+	const { host, preflight } = selectedHost ?? {};
+	const workspaceId = preflight?.workspace_id ?? "headless";
 	checkAbort(options.signal);
 	const candidateTaskId = generateFactoryTaskId(prepared.task);
 	const reserved = options.reserveAttempt(workspaceId, candidateTaskId);

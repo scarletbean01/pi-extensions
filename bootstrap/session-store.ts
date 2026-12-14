@@ -1626,10 +1626,11 @@ export interface Disposition {
 	causes: CauseRef[];
 	recorded_at: string;
 	command_evidence?: CommandEvidence;
+	delegate_evidence?: DelegateEvidence;
 }
 const READABLE_DISPOSITION_VERSIONS = [1];
 
-export function dispositionRecord(config: { task_id: string; node_id: string; persona_name: string; attempt_id?: string; instance_id: string }, state: DispositionState, reason: string, causes: CauseRef[], recordedAt: string, commandEvidence?: CommandEvidence): Disposition {
+export function dispositionRecord(config: { task_id: string; node_id: string; persona_name: string; attempt_id?: string; instance_id: string }, state: DispositionState, reason: string, causes: CauseRef[], recordedAt: string, commandEvidence?: CommandEvidence, delegateEvidence?: DelegateEvidence): Disposition {
 	return {
 		version: 1,
 		identity: {
@@ -1639,6 +1640,7 @@ export function dispositionRecord(config: { task_id: string; node_id: string; pe
 		},
 		state, reason, causes, recorded_at: recordedAt,
 		...(commandEvidence !== undefined ? { command_evidence: commandEvidence } : {}),
+		...(delegateEvidence !== undefined ? { delegate_evidence: delegateEvidence } : {}),
 	};
 }
 
@@ -1651,6 +1653,10 @@ export function parseDisposition(raw: unknown, expected: CompletionExpectation):
 	if (raw.command_evidence !== undefined) {
 		if (expected.kind === "agent") throw new Error("unexpected command_evidence on agent disposition");
 		parseCommandEvidence(raw.command_evidence, expected);
+	}
+	if (raw.delegate_evidence !== undefined) {
+		if (expected.kind !== "delegate") throw new Error("unexpected delegate_evidence on non-delegate disposition");
+		checkDelegateEvidence(raw.delegate_evidence);
 	}
 	return raw as unknown as Disposition;
 }

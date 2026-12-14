@@ -562,6 +562,24 @@ function collectSymlinkTargets(snapshot: RepoSnapshot): Record<string, string> |
 	return Object.keys(out).length > 0 ? out : undefined;
 }
 
+/** Classify an attributable per-attempt delta rather than a review loop's cumulative delta. */
+export function assessAttemptRiskLane(lanes: LaneConfig, projectCwd: string, observation?: {
+	record: { assessment: { changed_paths: string[]; reason?: string } };
+	snapshots?: { before: RepoSnapshot; after: RepoSnapshot };
+}): RiskLaneAssessment {
+	const snapshots = observation?.snapshots;
+	if (!snapshots) return assessChangedPaths(lanes, [], projectCwd, {
+		unknownScope: true, unknownReason: observation?.record.assessment.reason ?? "Per-attempt checkout observation is unavailable",
+	});
+	return assessChangedPaths(lanes, observation.record.assessment.changed_paths, projectCwd, {
+		capturedEvidence: true,
+		symlinks: collectSymlinkTargets(snapshots.after),
+		previousSymlinks: collectSymlinkTargets(snapshots.before),
+		symlinkProjectCwd: snapshots.after.project_cwd,
+		previousSymlinkProjectCwd: snapshots.before.project_cwd,
+	});
+}
+
 /** Collect snapshot + symlinks in memory so callers can prepare an `after` snapshot before committing an outcome claim. */
 export function prepareLaneSnapshot(params: {
 	sessionDir: string;

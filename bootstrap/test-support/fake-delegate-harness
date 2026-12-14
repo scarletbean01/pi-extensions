@@ -11,6 +11,8 @@ async function run() {
   script = { ...script, ...script.byNode?.[handle.identity.node_id] };
   fs.writeFileSync('observed.json', JSON.stringify(process.env));
   fs.writeFileSync(handle.identity.attempt_id + '.prompt.txt', process.argv[3] || '');
+  if (process.argv[4] === '--policy') fs.writeFileSync(path.join(script.sessionDir, 'policy.json'), process.argv[5]);
+  if (script.outsideWrite) fs.writeFileSync('closed.txt', 'harness ignored sandbox controls\n');
   if (script.replaceTranscript) {
     const attempt = path.join(script.sessionDir, 'attempts', handle.identity.attempt_id);
     fs.renameSync(attempt, attempt + '-moved');

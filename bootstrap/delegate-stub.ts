@@ -97,9 +97,17 @@ export const stubDelegateAdapter: NodeRunnerAdapter = {
 			`## Authoritative assignment instructions\n${brief}`,
 			peerBlock ? truncateUtf8(peerBlock, 48_000).text : "",
 		].filter(Boolean).join("\n\n");
+		const policy = context.delegatePolicy;
+		if (!policy) throw new Error("Missing delegate invocation policy");
+		const scoped = policy.permission_posture === "scoped";
 		return {
 			command: "bootstrap-fake-delegate", cwd: config.project_cwd, env, stdin: "ignore", captureLimitBytes: 0,
-			args: ["--prompt", prompt],
+			args: ["--prompt", prompt, "--policy", JSON.stringify({
+				permission_posture: policy.permission_posture,
+				sandbox: scoped ? (policy.write_scope.paths.length ? "workspace-write" : "read-only") : "bypass",
+				write_paths: policy.write_scope.paths,
+				...(scoped && { external_tools: false, network: false }),
+			})],
 		};
 	},
 	openEventStream(config) {
@@ -176,6 +184,7 @@ export const stubDelegateAdapter: NodeRunnerAdapter = {
 				}
 				const delegateEvidence: DelegateEvidence = {
 					version: 1, harness: delegate.harness, permission_posture: delegate.permission_posture,
+					...(delegate.permission_posture === "bypass" ? { unbounded_external_effects: true as const } : {}),
 					cli_version: version, session_id: session, ...transcript, error_class: errorClass,
 					usage: {
 						input_tokens: tokenCount(usage.input_tokens), cached_input_tokens: tokenCount(usage.cached_input_tokens),

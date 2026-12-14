@@ -2,13 +2,16 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { createManagerAuthority, factoryOperations, MAX_BRIEF_BYTES, MAX_QUEUED_INPUTS, revokeManagerAuthority } from "../factory/operations.ts";
 import { buildFactoryPointerRow, buildFactoryVersionRow, sha256Hex } from "./factory-records.ts";
 import { writeScopeModeOf } from "./write-scope.ts";
-import type { GenerateRequest } from "./lifecycle.ts";
+import { BootstrapService, type GenerateRequest } from "./lifecycle.ts";
+import { atomicJson, parseCompletion, expectationFor, parseWorkerReady, processAlive, readJson, readyPath, resultPath } from "./session-store.ts";
+import { installFakeDelegateHarness } from "./test-support/delegate-adapter.ts";
+import { supportsDelegateTranscripts } from "./delegate-transcript.ts";
 import { isolatedPiEnvironment, runSupervised, spawnGroup } from "./test-harness.ts";
 import { notification, serviceFixture, workerFromConfig } from "./test-support/chain-fixture.ts";
 
@@ -2671,4 +2674,212 @@ test("newly published factory versions record context_files disabled/inherit and
 	const reviewSh = readFileSync(join(launch.manifest.session_dir, "a2-review.sh"), "utf8");
 	assert.doesNotMatch(buildSh, /--no-context-files/);
 	assert.match(reviewSh, /'--no-context-files'/);
+});
+
+test("Factory publication freezes delegate permission_posture into the definition version and changes digest when posture changes", { skip: !supportsDelegateTranscripts() && "stub delegate requires /proc/self/fd" }, async t => {
+	const { root, cwd, home, stateDir, database } = fixture(t);
+	const bin = join(root, "delegate-bin");
+	mkdirSync(bin, { recursive: true });
+	installFakeDelegateHarness(bin);
+	const delegateEnv = {
+		...process.env,
+		PI_BOOTSTRAP_TEST_DELEGATE: "1",
+		PI_COMS_DIR: join(root, "coms"),
+		PATH: `${bin}:${dirname(process.execPath)}:${process.env.PATH}`,
+	};
+	const delegateService = new BootstrapService({
+		exec: async () => { throw new Error("headless delegate factory must not contact Host"); },
+		extensionDir: dirname(dirname(fileURLToPath(import.meta.url))),
+		stateDir,
+		home,
+		pollMs: 5,
+		env: delegateEnv,
+	});
+	const openDelegate = () => factoryOperations(database, delegateService, undefined, { coordinationPath: join(root, "coord.sqlite") });
+	const makeDraft = (permission_posture?: "scoped" | "bypass"): GenerateRequest => ({
+		project_cwd: cwd,
+		topology: "graph",
+		task: "Delegate posture version test",
+		agents: [{
+			kind: "delegate",
+			node_id: "external",
+			sub_task: "Run delegate",
+			delegate: {
+				harness: "claude",
+				model: "configured-test",
+				...(permission_posture ? { permission_posture } : {}),
+			},
+		}],
+	});
+
+	const published = openDelegate()({ action: "publish", name: "delegate-posture", draft: makeDraft(), sessionModel });
+	const v1 = openDelegate()({ action: "inspect", factory_id: published.factory_id });
+	assert.equal(v1.factory.current_version, "v1");
+	const v1Digest = v1.versions[0]?.digest;
+	assert.ok(v1Digest);
+	assert.equal((v1.definition.agents[0] as { kind: string }).kind, "delegate");
+	assert.equal(v1.definition.agents[0].node.delegate?.permission_posture, "scoped");
+	assert.deepEqual(v1.node_policies?.external, {
+		kind: "delegate",
+		node_id: "external",
+		harness: "claude",
+		model: "configured-test",
+		permission_posture: "scoped",
+		revision: "fresh",
+		inactivity_s: 600,
+	});
+
+	const updated = openDelegate()({
+		action: "update",
+		factory_id: published.factory_id,
+		expected_current_version: "v1",
+		draft: makeDraft("bypass"),
+		sessionModel,
+	});
+	assert.equal(updated.version, "v2");
+	assert.notEqual(updated.digest, v1Digest);
+
+	const v2 = openDelegate()({ action: "inspect", factory_id: published.factory_id });
+	assert.equal(v2.definition.agents[0].node.delegate?.permission_posture, "bypass");
+	assert.deepEqual(v2.node_policies?.external, {
+		kind: "delegate",
+		node_id: "external",
+		harness: "claude",
+		model: "configured-test",
+		permission_posture: "bypass",
+		revision: "fresh",
+		inactivity_s: 600,
+		unbounded_external_effects: true,
+	});
+	const v1Retained = openDelegate()({ action: "inspect", factory_id: published.factory_id, version: "v1" });
+	assert.equal(v1Retained.versions[0]?.digest, v1Digest);
+	assert.equal(v1Retained.definition.agents[0].node.delegate?.permission_posture, "scoped");
+
+	const authority = createManagerAuthority({ pi_session_id: "del-mgr" });
+	openDelegate()({ action: "resume", factory_id: published.factory_id, authority });
+	openDelegate()({ action: "submit", factory_id: published.factory_id, reference: "del-bypass-1", brief: "Launch bypass v2", authority });
+	const successLine = JSON.stringify({ type: "result", subtype: "success", summary: "finished", session_id: "fac-1", cli_version: "0.1", usage: { input_tokens: 3, output_tokens: 1 } });
+	const realLaunch = delegateService.launchFromDefinition.bind(delegateService);
+	delegateService.launchFromDefinition = options => realLaunch({
+		...options,
+		beforeRelease: (manifest, mark) => {
+			atomicJson(join(cwd, "script.json"), { sessionDir: manifest.session_dir, lines: [successLine], exitCode: 0 });
+			return options.beforeRelease(manifest, mark);
+		},
+	});
+	const launch = await openDelegate()({
+		action: "launch",
+		factory_id: published.factory_id,
+		authority,
+	});
+	assert.equal(launch.bound_version, "v2");
+	const launchedSessionDir = launch.manifest.session_dir;
+	t.after(() => {
+		for (const entry of launch.manifest.pane_manifest) {
+			const rPath = readyPath(launchedSessionDir, entry.instance_id);
+			if (!existsSync(rPath)) continue;
+			const ready = parseWorkerReady(readJson(rPath));
+			if (processAlive(ready)) {
+				try { process.kill(ready.pid, "SIGKILL"); } catch { /* ignore */ }
+			}
+		}
+	});
+	const entry = launch.manifest.pane_manifest[0]!;
+	const resPath = resultPath(launchedSessionDir, entry.instance_id);
+	const deadline = Date.now() + 5000;
+	while (!existsSync(resPath) && Date.now() < deadline) {
+		await new Promise(resolve => setTimeout(resolve, 25));
+	}
+	assert.ok(existsSync(resPath), "retained bypass factory launch must produce completion");
+	const completion = parseCompletion(readJson(resPath), expectationFor(launch.manifest, entry));
+	assert.equal(completion.result.status, "success");
+	assert.equal(completion.delegate_evidence?.permission_posture, "bypass");
+	assert.equal(completion.delegate_evidence?.unbounded_external_effects, true);
+});
+
+test("Factory publication and retained-definition launch refuse bypass with pass-through credentials", { skip: !supportsDelegateTranscripts() && "stub delegate requires /proc/self/fd" }, async t => {
+	const { root, cwd, home, stateDir, database } = fixture(t);
+	const bin = join(root, "delegate-bin");
+	mkdirSync(bin, { recursive: true });
+	installFakeDelegateHarness(bin);
+	const delegateService = new BootstrapService({
+		exec: async () => { throw new Error("headless delegate factory must not contact Host"); },
+		extensionDir: dirname(dirname(fileURLToPath(import.meta.url))),
+		stateDir,
+		home,
+		pollMs: 5,
+		env: {
+			...process.env,
+			PI_BOOTSTRAP_TEST_DELEGATE: "1",
+			PI_COMS_DIR: join(root, "coms"),
+			PATH: `${bin}:${dirname(process.execPath)}:${process.env.PATH}`,
+		},
+	});
+	const openDelegate = () => factoryOperations(database, delegateService, undefined, { coordinationPath: join(root, "coord.sqlite") });
+
+	assert.throws(() => openDelegate()({
+		action: "publish",
+		name: "delegate-bad-bypass",
+		draft: {
+			project_cwd: cwd,
+			topology: "graph",
+			task: "Reject bypass with passthrough_env",
+			agents: [{
+				kind: "delegate",
+				node_id: "external",
+				sub_task: "Run delegate",
+				delegate: { harness: "claude", permission_posture: "bypass", passthrough_env: ["DEPLOY_TOKEN"] },
+			}],
+		},
+		sessionModel,
+	}), /bypass_with_passthrough_env/);
+
+	const published = openDelegate()({
+		action: "publish",
+		name: "delegate-bypass-clean",
+		draft: {
+			project_cwd: cwd,
+			topology: "graph",
+			task: "Publish clean bypass then test post-publication tampering",
+			agents: [{
+				kind: "delegate",
+				node_id: "external",
+				sub_task: "Run delegate",
+				delegate: { harness: "claude", permission_posture: "bypass" },
+			}],
+		},
+		sessionModel,
+	});
+
+	// Simulate post-publication passthrough_env addition on the retained definition before launch.
+	const db = new DatabaseSync(database);
+	try {
+		const rawVersion = db.prepare("SELECT factory_id, version, version_num, definition, digest, restored_from_version, created_at FROM factory_versions WHERE factory_id = ? AND version = 'v1'").get(published.factory_id) as {
+			factory_id: string; version: string; version_num: number; definition: string; digest: string; restored_from_version: string | null; created_at: string;
+		};
+		const mutated = JSON.parse(rawVersion.definition) as { agents: Array<{ node: { delegate: { passthrough_env?: string[] } } }> };
+		mutated.agents[0]!.node.delegate.passthrough_env = ["DEPLOY_TOKEN"];
+		const encoded = JSON.stringify(mutated);
+		const digest = sha256Hex(encoded);
+		const versionRow = buildFactoryVersionRow({ ...rawVersion, definition: encoded, digest });
+		db.prepare("UPDATE factory_versions SET definition = ?, digest = ?, record_digest = ? WHERE factory_id = ? AND version = 'v1'")
+			.run(versionRow.definition, versionRow.digest, versionRow.record_digest, published.factory_id);
+		db.prepare("UPDATE factories SET definition = ?, digest = ? WHERE factory_id = ?").run(encoded, digest, published.factory_id);
+		const rawPtr = db.prepare("SELECT factory_id, current_version, current_version_num, definition_digest, updated_at FROM factory_pointers WHERE factory_id = ?").get(published.factory_id) as {
+			factory_id: string; current_version: string; current_version_num: number; definition_digest: string; updated_at: string;
+		};
+		const ptr = buildFactoryPointerRow({ ...rawPtr, definition_digest: digest });
+		db.prepare("UPDATE factory_pointers SET definition_digest = ?, record_digest = ? WHERE factory_id = ?")
+			.run(ptr.definition_digest, ptr.record_digest, published.factory_id);
+	} finally {
+		db.close();
+	}
+
+	const authority = createManagerAuthority({ pi_session_id: "del-mgr-2" });
+	openDelegate()({ action: "resume", factory_id: published.factory_id, authority });
+	openDelegate()({ action: "submit", factory_id: published.factory_id, reference: "ref-bad", brief: "Launch tampered bypass", authority });
+	await assert.rejects(
+		() => openDelegate()({ action: "launch", factory_id: published.factory_id, authority }),
+		/bypass_with_passthrough_env/,
+	);
 });

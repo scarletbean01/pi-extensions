@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import { BRIEF_FIELD_MAX_BYTES, buildTaskInputRecord, formatAuthoritativeBriefWithMeta, resolvedOutboundEdges, taskInputPath, type UpstreamIndex } from "./contracts.ts";
+import { writeScopePath } from "./write-scope.ts";
 import { supportsDelegateTranscripts } from "./delegate-transcript.ts";
 import { installFakeDelegateHarness } from "./test-support/delegate-adapter.ts";
 import type { Host, HostPreflightResult } from "./host.ts";
@@ -249,7 +250,7 @@ for (const tamper of ["none", "artifact", "index"] as const) tracerTest(`delegat
 
 const success = JSON.stringify({ type: "result", subtype: "success", summary: "finished", session_id: "stub-1", cli_version: "0.1", usage: { input_tokens: 4, output_tokens: 2 } });
 
-interface HarnessOptions { requireProduct?: boolean; requiredArtifactPaths?: string[]; requiredChecks?: string[]; waitForStdin?: boolean; hang?: boolean; symlinkAttempts?: boolean; replaceTranscript?: boolean; taskTimeoutMs?: number; inactivityS?: number; missingHarness?: boolean; repeatEvents?: boolean; promptBlocked?: boolean; nested?: boolean; fallback?: boolean }
+interface HarnessOptions { requireProduct?: boolean; requiredArtifactPaths?: string[]; requiredChecks?: string[]; waitForStdin?: boolean; hang?: boolean; symlinkAttempts?: boolean; replaceTranscript?: boolean; taskTimeoutMs?: number; inactivityS?: number; missingHarness?: boolean; repeatEvents?: boolean; promptBlocked?: boolean; nested?: boolean; fallback?: boolean; bypass?: boolean; outsideWrite?: boolean; writeScope?: boolean }
 
 const terminal = (fields: Record<string, unknown>) => JSON.stringify({ type: "result", subtype: "success", summary: "finished", ...fields });
 
@@ -262,14 +263,15 @@ function runFixture(t: test.TestContext, lines: string[], exitCode: number, opti
 		}
 		rmSync(cwd, { recursive: true, force: true, maxRetries: 3 });
 	});
-	const sessionDir = join(cwd, "session");
-	mkdirSync(sessionDir);
+	const sessionDir = join(cwd, ".pi", "agent-sessions", "tracer");
+	mkdirSync(sessionDir, { recursive: true });
 	const external = join(cwd, "external");
 	if (options.symlinkAttempts) {
 		mkdirSync(external);
 		symlinkSync(external, join(sessionDir, "attempts"));
 	}
 	if (!options.missingHarness) installFakeDelegateHarness(cwd);
+	if (options.writeScope) assert.equal(spawnSync("git", ["init", "-q"], { cwd }).status, 0);
 	if (options.requireProduct) atomicJson(join(cwd, "product.json"), { count: 2 });
 	atomicJson(join(cwd, "script.json"), { sessionDir, lines, exitCode, ...options });
 	if (options.fallback) writeFileSync(join(cwd, "busctl"), "#!/bin/sh\nexit 1\n", { mode: 0o700 });
@@ -278,7 +280,8 @@ function runFixture(t: test.TestContext, lines: string[], exitCode: number, opti
 	const configPath = join(sessionDir, "config.json");
 	atomicJson(configPath, {
 		...identity, task_id: identity.run_id, version: 12, kind: "delegate", runner_kinds: ["delegate"], runner_extensions: { delegate_evidence: 1 },
-		delegate: { harness: "claude", inactivity_s: options.inactivityS ?? 1, model: "configured-test" },
+		delegate: { harness: "claude", inactivity_s: options.inactivityS ?? 1, model: "configured-test", ...(options.bypass ? { permission_posture: "bypass" } : {}) },
+		...(options.writeScope ? { write_scope_mode: "blocking", write_paths: ["observed.json", "external.prompt.txt"] } : {}),
 		token: "tracer-token", topology: "chain", session_dir: sessionDir, project_cwd: cwd, coms_dir: join(cwd, "coms"),
 		coms_project: "test", ready_timeout_ms: 3000, task_timeout_ms: options.taskTimeoutMs ?? 3000, sub_task: "trace",
 		...(options.requireProduct ? { output_contract: { required_artifact_paths: ["product.json"], properties: { count: { type: "number" } }, required_fields: ["count"] } } : {}),
@@ -400,6 +403,64 @@ for (const crash of [false, true]) tracerTest(crash ? "restart recovers a persis
 	const unknown = settlementObservations(deps, taskId, cwd);
 	assert.equal(unknown.execution_settlement.state, "unknown");
 	assert.match(unknown.resume_risk.join(";"), /descendants cannot be verified stopped/);
+});
+
+tracerTest("scoped defaults to read-only with external tools and network off", t => {
+	const f = run(t, [success], 0);
+	assert.deepEqual(readJson(join(f.sessionDir, "policy.json")), { permission_posture: "scoped", sandbox: "read-only", write_paths: [], external_tools: false, network: false });
+});
+
+tracerTest("mechanical Write scope blocks a successful harness that ignores workspace-write controls", t => {
+	const f = run(t, [success], 0, { writeScope: true, outsideWrite: true });
+	assert.equal(f.completion.result.status, "failure");
+	assert.equal(f.completion.handoff_suppression, "write_scope");
+	const observation = readJson<{ before_complete: boolean; after_complete: boolean; assessment: { status: string; violations: string[] } }>(writeScopePath(f.sessionDir, "external"));
+	assert.equal(observation.before_complete, true);
+	assert.equal(observation.after_complete, true);
+	assert.equal(observation.assessment.status, "violation");
+	assert.deepEqual(observation.assessment.violations, ["closed.txt"]);
+	assert.deepEqual(readJson(join(f.sessionDir, "policy.json")), { permission_posture: "scoped", sandbox: "workspace-write", write_paths: ["observed.json", "external.prompt.txt"], external_tools: false, network: false });
+});
+
+tracerTest("bypass invocation records unbounded external effects in completion evidence", t => {
+	const f = run(t, [success], 0, { bypass: true });
+	assert.equal(f.completion.result.status, "success");
+	assert.equal(f.completion.delegate_evidence?.permission_posture, "bypass");
+	assert.equal(f.completion.delegate_evidence?.unbounded_external_effects, true);
+	assert.equal(readJson<{ sandbox: string }>(join(f.sessionDir, "policy.json")).sandbox, "bypass");
+});
+
+tracerTest("a standalone delegate touching a closed Risk lane settles blocked without routing", async t => {
+	const cwd = mkdtempSync(join(tmpdir(), "delegate-closed-"));
+	const taskId = "delegate-closed";
+	const store = new SessionStore(join(cwd, "index"));
+	cleanDetachedDelegate(t, cwd, store, taskId);
+	assert.equal(spawnSync("git", ["init", "-q"], { cwd }).status, 0);
+	mkdirSync(join(cwd, ".pi"));
+	writeFileSync(join(cwd, ".pi", "bootstrap.json"), JSON.stringify({ lanes: { closed: ["closed.txt"] } }));
+	installFakeDelegateHarness(cwd);
+	const env = { ...process.env, PI_BOOTSTRAP_TEST_DELEGATE: "1", PI_COMS_DIR: join(cwd, "coms"), PATH: `${cwd}:${process.env.PATH}` };
+	const noHost = () => { throw new Error("headless run must not contact Host"); };
+	const deps = {
+		env, store, home: cwd, execPath: process.execPath, extensionDir: resolve(import.meta.dirname, ".."), now: Date.now,
+		checkHostAvailable: noHost, selectAndPreflightHost: noHost, assertNotFactoryRequestId: () => {}, dispatcher: () => undefined,
+		isFactoryManagedRun: () => false, reconcileRun: () => store.load(taskId), persistPreReleaseCancel: () => {}, closeOwnedEntries: noHost,
+	};
+	const prepared = prepareDirectLaunch(deps, { topology: "graph", project_cwd: cwd, task: "closed trace", ready_timeout_ms: 5000,
+		agents: [{ kind: "delegate", node_id: "external", sub_task: "trace", delegate: { harness: "claude" } }],
+	});
+	const sessionDir = join(cwd, ".pi", "agent-sessions", taskId);
+	atomicJson(join(cwd, "script.json"), { sessionDir, lines: [success], exitCode: 0, outsideWrite: true });
+	await executePreparedLaunch(deps, { ...prepared, taskId });
+	const [entry] = store.load(taskId).pane_manifest;
+	const path = dispositionPath(sessionDir, entry.instance_id);
+	const result = resultPath(sessionDir, entry.instance_id);
+	const deadline = Date.now() + 5000;
+	while (!existsSync(path) && !existsSync(result) && Date.now() < deadline) await delay(25);
+	assert.equal(existsSync(result), false, "the attempt must not publish a routable completion");
+	const disposition = readJson<{ state: string; reason: string }>(path);
+	assert.equal(disposition.state, "blocked");
+	assert.match(disposition.reason, /closed.*closed\.txt/i);
 });
 
 tracerTest("delegate validates output contracts and stamps file artifacts for downstream verification", t => {
@@ -800,3 +861,220 @@ for (const [label, fields, expectedClass, revisions] of [
 		assert.equal(reviewBudgetSummary(sessionDir, taskId, plan).reserved_attempts, plan.node_count + revisions * plan.loops[0].members.length);
 	});
 }
+
+tracerTest("bypass does not weaken mechanical Write scope enforcement", t => {
+	const f = run(t, [success], 0, { bypass: true, writeScope: true, outsideWrite: true });
+	assert.equal(f.completion.result.status, "failure");
+	assert.equal(f.completion.handoff_suppression, "write_scope");
+	assert.equal(f.completion.delegate_evidence?.permission_posture, "bypass");
+	assert.equal(f.completion.delegate_evidence?.unbounded_external_effects, true);
+	const observation = readJson<{ assessment: { status: string; violations: string[] } }>(writeScopePath(f.sessionDir, "external"));
+	assert.equal(observation.assessment.status, "violation");
+	assert.deepEqual(observation.assessment.violations, ["closed.txt"]);
+	assert.equal(readJson<{ sandbox: string }>(join(f.sessionDir, "policy.json")).sandbox, "bypass");
+});
+
+tracerTest("launch and node-runner refuse bypass with pass-through credentials if introduced after planning", async t => {
+	const cwd = mkdtempSync(join(tmpdir(), "delegate-bypass-cred-"));
+	t.after(() => rmSync(cwd, { recursive: true, force: true }));
+	const taskId = "delegate-bypass-cred";
+	const store = new SessionStore(join(cwd, "index"));
+	const env = { ...process.env, PI_BOOTSTRAP_TEST_DELEGATE: "1", PI_COMS_DIR: join(cwd, "coms"), PATH: `${cwd}:${process.env.PATH}` };
+	const noHost = () => { throw new Error("headless run must not contact Host"); };
+	const deps = {
+		env, store, home: cwd, execPath: process.execPath, extensionDir: resolve(import.meta.dirname, ".."), now: Date.now,
+		checkHostAvailable: noHost, selectAndPreflightHost: noHost, assertNotFactoryRequestId: () => {}, dispatcher: () => undefined,
+		isFactoryManagedRun: () => false, reconcileRun: () => store.load(taskId), persistPreReleaseCancel: () => {}, closeOwnedEntries: noHost,
+	};
+	installFakeDelegateHarness(cwd);
+	const prepared = prepareDirectLaunch(deps, {
+		topology: "graph", project_cwd: cwd, task: "bypass credential gate", ready_timeout_ms: 5000,
+		agents: [{ kind: "delegate", node_id: "external", sub_task: "trace", delegate: { harness: "claude", permission_posture: "bypass" } }],
+	});
+	prepared.prepared.nodes[0]!.delegate!.passthrough_env = ["DEPLOY_TOKEN"];
+	await assert.rejects(
+		() => executePreparedLaunch(deps, { ...prepared, taskId }),
+		/bypass_with_passthrough_env/,
+	);
+
+	// Also prove node-runner refuses independently of the adapter if config.json carries bypass + passthrough_env.
+	const sessionDir = join(cwd, ".pi", "agent-sessions", "runner-gate");
+	mkdirSync(sessionDir, { recursive: true });
+	const configPath = join(sessionDir, "config.json");
+	const identity = { run_id: "runner-gate", node_id: "external", persona_name: "external", instance_id: "external", attempt_id: "external" };
+	atomicJson(configPath, {
+		...identity, task_id: identity.run_id, version: 12, kind: "delegate", runner_kinds: ["delegate"], runner_extensions: { delegate_evidence: 1 },
+		delegate: { harness: "claude", permission_posture: "bypass", passthrough_env: ["DEPLOY_TOKEN"], inactivity_s: 1 },
+		token: "runner-token", topology: "chain", session_dir: sessionDir, project_cwd: cwd, coms_dir: join(cwd, "coms"),
+		coms_project: "test", ready_timeout_ms: 3000, task_timeout_ms: 3000, sub_task: "trace",
+	});
+	atomicJson(join(sessionDir, "release.json"), { task_id: identity.run_id, token: "runner-token" });
+	const child = spawnSync(process.execPath, [join(import.meta.dirname, "node-runner.ts"), "--bootstrap-worker-config", configPath], {
+		cwd, timeout: 8000, encoding: "utf8", env,
+	});
+	assert.notEqual(child.status, 0);
+	assert.match(child.stderr, /bypass_with_passthrough_env/);
+	assert.equal(existsSync(join(cwd, "observed.json")), false);
+});
+
+tracerTest("a delegate Decision node in a review loop settles blocked on a closed Risk lane without requesting direction", async t => {
+	const cwd = mkdtempSync(join(tmpdir(), "delegate-closed-loop-"));
+	const taskId = "delegate-closed-loop";
+	const store = new SessionStore(join(cwd, "index"));
+	cleanDetachedDelegate(t, cwd, store, taskId);
+	assert.equal(spawnSync("git", ["init", "-q"], { cwd }).status, 0);
+	mkdirSync(join(cwd, ".pi"));
+	writeFileSync(join(cwd, ".pi", "bootstrap.json"), JSON.stringify({ lanes: { closed: ["closed.txt"] } }));
+	installFakeDelegateHarness(cwd);
+	const env = { ...process.env, PI_BOOTSTRAP_TEST_DELEGATE: "1", PI_COMS_DIR: join(cwd, "coms"), PATH: `${cwd}:${process.env.PATH}` };
+	const noHost = () => { throw new Error("headless run must not contact Host"); };
+	const deps = {
+		env, store, home: cwd, execPath: process.execPath, extensionDir: resolve(import.meta.dirname, ".."), now: Date.now,
+		checkHostAvailable: noHost, selectAndPreflightHost: noHost, assertNotFactoryRequestId: () => {}, dispatcher: () => undefined,
+		isFactoryManagedRun: () => false, reconcileRun: () => store.load(taskId), persistPreReleaseCancel: () => {}, closeOwnedEntries: noHost,
+	};
+	const prepared = prepareDirectLaunch(deps, {
+		topology: "graph", project_cwd: cwd, task: "closed decision trace", ready_timeout_ms: 5000,
+		agents: [
+			{ kind: "delegate", node_id: "worker", sub_task: "edit", delegate: { harness: "claude" } },
+			{ kind: "delegate", node_id: "gate", sub_task: "approve", depends_on: ["worker"], delegate: { harness: "claude" }, decision: { on_reject: "worker", max_revisions: 1 } },
+		],
+	});
+	const sessionDir = join(cwd, ".pi", "agent-sessions", taskId);
+	const approveEvent = terminal({ outputs: { verdict: "approve" }, session_id: "gate-1", cli_version: "0.1" });
+	atomicJson(join(cwd, "script.json"), {
+		sessionDir,
+		lines: [success],
+		exitCode: 0,
+		byNode: {
+			worker: { outsideWrite: true },
+			gate: { lines: [approveEvent] },
+		},
+	});
+	await executePreparedLaunch(deps, { ...prepared, taskId });
+	const manifest = store.load(taskId);
+	const worker = manifest.pane_manifest[0]!;
+	const dispFile = dispositionPath(sessionDir, `${worker.instance_id}.1`);
+	const resFile = resultPath(sessionDir, `${worker.instance_id}.1`);
+	const deadline = Date.now() + 5000;
+	while (!existsSync(dispFile) && !existsSync(resFile) && Date.now() < deadline) await delay(25);
+	assert.equal(existsSync(resFile), false, "closed-lane attempt must not publish a routable result");
+	const disposition = parseDisposition(readJson(dispFile), expectationFor(manifest, worker));
+	assert.equal(disposition.state, "blocked");
+	assert.match(disposition.reason, /closed.*closed\.txt/i);
+});
+
+tracerTest("delegate reviewer gate settles blocked on closed Risk lane via evaluateDecisionApprovalRiskLane without requesting direction", async t => {
+	const cwd = mkdtempSync(join(tmpdir(), "delegate-reviewer-closed-"));
+	const taskId = "delegate-reviewer-closed";
+	const store = new SessionStore(join(cwd, "index"));
+	cleanDetachedDelegate(t, cwd, store, taskId);
+	assert.equal(spawnSync("git", ["init", "-q"], { cwd }).status, 0);
+	mkdirSync(join(cwd, ".pi"));
+	writeFileSync(join(cwd, ".pi", "bootstrap.json"), JSON.stringify({ lanes: { closed: ["closed.txt"] } }));
+	installFakeDelegateHarness(cwd);
+	const env = { ...process.env, PI_BOOTSTRAP_TEST_DELEGATE: "1", PI_COMS_DIR: join(cwd, "coms"), PATH: `${cwd}:${process.env.PATH}` };
+	const unexpected = () => { throw new Error("unexpected Host operation"); };
+	const preflight: HostPreflightResult = { backend: "herdr", workspace_id: "test" };
+	const host: Host = {
+		backend: "herdr", preflight: async () => preflight, checkAvailable: () => {}, nodeExists: unexpected,
+		closeNode: unexpected, sendWakeUp: unexpected, discoverOwnedNodes: unexpected,
+		async launchNode(request) {
+			const child = spawn("/bin/sh", [request.launcher], { cwd, env, stdio: "ignore" });
+			t.after(() => { child.kill(); });
+			return { host_ref: {} };
+		},
+	};
+	const deps = {
+		env, store, home: cwd, execPath: process.execPath, extensionDir: resolve(import.meta.dirname, ".."), now: Date.now,
+		checkHostAvailable: () => {}, selectAndPreflightHost: async () => ({ host, preflight }), assertNotFactoryRequestId: () => {}, dispatcher: () => undefined,
+		isFactoryManagedRun: () => false, reconcileRun: () => store.load(taskId), persistPreReleaseCancel: () => {}, closeOwnedEntries: unexpected,
+		defaultCoordinationPath: () => join(cwd, "coordination"), snapshotFileHashCache: new Map(),
+	};
+	const prepared = prepareDirectLaunch(deps, {
+		topology: "graph", project_cwd: cwd, task: "closed reviewer gate trace", ready_timeout_ms: 5000,
+		agents: [
+			{ kind: "command", node_id: "worker", command: process.execPath, args: ["-e", "require('node:fs').writeFileSync('closed.txt', 'closed\\n')"] },
+			{ kind: "delegate", node_id: "gate", sub_task: "approve", depends_on: ["worker"], delegate: { harness: "claude" }, decision: { on_reject: "worker", max_revisions: 1 } },
+		],
+	});
+	const sessionDir = join(cwd, ".pi", "agent-sessions", taskId);
+	const approveEvent = terminal({ outputs: { verdict: "approve" }, session_id: "gate-1", cli_version: "0.1" });
+	atomicJson(join(cwd, "script.json"), {
+		sessionDir,
+		lines: [approveEvent],
+		exitCode: 0,
+	});
+	await executePreparedLaunch(deps, { ...prepared, taskId });
+	const manifest = store.load(taskId);
+	const worker = manifest.pane_manifest[0]!;
+	const gate = manifest.pane_manifest[1]!;
+	const workerResFile = resultPath(sessionDir, `${worker.instance_id}.1`);
+	const gateDispFile = dispositionPath(sessionDir, `${gate.instance_id}.1`);
+	const gateResFile = resultPath(sessionDir, `${gate.instance_id}.1`);
+	const deadline = Date.now() + 5000;
+	while (!existsSync(gateDispFile) && !existsSync(gateResFile) && Date.now() < deadline) await delay(25);
+	assert.equal(existsSync(workerResFile), true, "command producer should complete before delegate gate evaluates risk lanes");
+	assert.equal(existsSync(gateResFile), false, "closed-lane reviewer gate must not publish a routable approval result");
+	assert.equal(existsSync(gateDispFile), true, "closed-lane reviewer gate must persist a blocked disposition");
+	const disposition = parseDisposition(readJson(gateDispFile), expectationFor(manifest, gate));
+	assert.equal(disposition.state, "blocked");
+	assert.match(disposition.reason, /approval in closed risk lane.*closed\.txt.*not intervention-enabled/i);
+	assert.equal(disposition.delegate_evidence?.permission_posture, "scoped");
+	assert.equal(disposition.delegate_evidence?.error_class, null);
+	assert.equal(disposition.delegate_evidence?.session_id, "gate-1");
+	const status = observeStatus(deps, taskId);
+	assert.equal(status.outcome.state, "blocked");
+	const gateStatus = status.agents.find(a => a.node_id === "gate");
+	assert.equal(gateStatus?.execution, "blocked");
+	assert.equal(gateStatus?.risk_lane?.lane, "closed");
+	assert.deepEqual(gateStatus?.risk_lane?.deciding_paths, ["closed.txt"]);
+	assert.equal(gateStatus?.waiting_for_human, undefined);
+	assert.deepEqual(readdirSync(sessionDir).filter(name => /human-wait|direction/i.test(name)), []);
+});
+
+tracerTest("non-decision mixed run scopes worker lanes to delegates so non-delegate siblings stay shared", async t => {
+	const cwd = mkdtempSync(join(tmpdir(), "delegate-lane-scope-"));
+	const taskId = "delegate-lane-scope";
+	const store = new SessionStore(join(cwd, "index"));
+	cleanDetachedDelegate(t, cwd, store, taskId);
+	mkdirSync(join(cwd, ".pi"));
+	writeFileSync(join(cwd, ".pi", "bootstrap.json"), JSON.stringify({ lanes: { closed: ["closed.txt"] } }));
+	installFakeDelegateHarness(cwd);
+	const env = { ...process.env, PI_BOOTSTRAP_TEST_DELEGATE: "1", PI_COMS_DIR: join(cwd, "coms"), PATH: `${cwd}:${process.env.PATH}` };
+	const unexpected = () => { throw new Error("unexpected Host operation"); };
+	const preflight: HostPreflightResult = { backend: "herdr", workspace_id: "test" };
+	const host: Host = {
+		backend: "herdr", preflight: async () => preflight, checkAvailable: () => {}, nodeExists: unexpected,
+		closeNode: unexpected, sendWakeUp: unexpected, discoverOwnedNodes: unexpected,
+		async launchNode(request) {
+			const child = spawn("/bin/sh", [request.launcher], { cwd, env, stdio: "ignore" });
+			t.after(() => { child.kill(); });
+			return { host_ref: {} };
+		},
+	};
+	const deps = {
+		env, store, home: cwd, execPath: process.execPath, extensionDir: resolve(import.meta.dirname, ".."), now: Date.now,
+		checkHostAvailable: () => {}, selectAndPreflightHost: async () => ({ host, preflight }), assertNotFactoryRequestId: () => {}, dispatcher: () => undefined,
+		isFactoryManagedRun: () => false, reconcileRun: () => store.load(taskId), persistPreReleaseCancel: () => {}, closeOwnedEntries: unexpected,
+	};
+	const prepared = prepareDirectLaunch(deps, {
+		topology: "team", project_cwd: cwd, task: "mixed team lane scoping", ready_timeout_ms: 5000,
+		agents: [
+			{ kind: "command", node_id: "cmd", command: process.execPath, args: ["-e", "process.exit(0)"] },
+			{ kind: "delegate", node_id: "ext", sub_task: "trace", delegate: { harness: "claude" } },
+		],
+	});
+	const sessionDir = join(cwd, ".pi", "agent-sessions", taskId);
+	atomicJson(join(cwd, "script.json"), { sessionDir, lines: [success], exitCode: 0 });
+	await executePreparedLaunch(deps, { ...prepared, taskId });
+	const manifest = store.load(taskId);
+	assert.deepEqual(manifest.lanes, { contained: [], closed: ["closed.txt"] });
+	const [cmd, ext] = manifest.pane_manifest;
+	assert.equal(readJson<{ lanes?: unknown }>(join(sessionDir, `${cmd!.instance_id}.config.json`)).lanes, undefined);
+	assert.deepEqual(readJson<{ lanes?: unknown }>(join(sessionDir, `${ext!.instance_id}.config.json`)).lanes, { contained: [], closed: ["closed.txt"] });
+	const extResFile = resultPath(sessionDir, ext!.instance_id);
+	const deadline = Date.now() + 5000;
+	while (!existsSync(extResFile) && Date.now() < deadline) await delay(25);
+	assert.equal(parseCompletion(readJson(extResFile), expectationFor(manifest, ext!)).result.status, "success");
+});
