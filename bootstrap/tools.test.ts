@@ -15,6 +15,7 @@ import { writeScopePath } from "./write-scope.ts";
 import { BootstrapService } from "./lifecycle.ts";
 import { createManagerAuthority, defaultFactoryStorePath, factoryOperations } from "../factory/operations.ts";
 import { notification, workerFromConfig } from "./test-support/chain-fixture.ts";
+import { DISPATCHER_SCHEMA_BASE_CHARS, DISPATCHER_SCHEMA_BUDGET, DISPATCHER_SCHEMA_BUDGET_SLACK, DISPATCHER_SCHEMA_BYTES, DISPATCHER_SCHEMA_CHARS, DISPATCHER_SCHEMA_VALIDATION_SHA256 } from "./test-support/schema-baseline.ts";
 
 import { validateDraftShape } from "../factory/draft.ts";
 import { listBundledTemplates, materializeTemplateDraft } from "../factory/templates.ts";
@@ -119,14 +120,14 @@ test("all bundled templates dry-run with blocking Write scope within the dispatc
 	const serialized = JSON.stringify(schemas);
 	const characters = serialized.length;
 	// Re-pinned for p2-02 + integration fix: optional wait_ms and auto_report ("not with dry_run") on bootstrap_generate.
-	assert.equal(characters, 25_030, "serialized character baseline");
-	assert.equal(Buffer.byteLength(serialized), 25_036, "serialized UTF-8 byte baseline");
+	assert.equal(characters, DISPATCHER_SCHEMA_CHARS, "serialized character baseline");
+	assert.equal(Buffer.byteLength(serialized), DISPATCHER_SCHEMA_BYTES, "serialized UTF-8 byte baseline");
 	t.diagnostic(`Eight dispatcher schemas: ${characters} serialized characters`);
 	const validation = JSON.stringify(schemas.map(({ name, parameters }) => ({ name, parameters })), (key, value) => key === "description" ? undefined : value);
 	// Re-pinned for p2-02: optional wait_ms and auto_report on bootstrap_generate.
-	assert.equal(createHash("sha256").update(validation).digest("hex"), "1b3c3a2b36e6d068fcc41e0840856b3f5cdaed283e1d219a2488fe8b57fc63e6");
-	// Ticket 06 base (272c0d4): 24,582; p2-02 adds wait_ms/auto_report (+279 vs dw-02 24,733).
-	assert.ok(characters <= 24582 + 450, `schema budget exceeded: ${characters}`);
+	assert.equal(createHash("sha256").update(validation).digest("hex"), DISPATCHER_SCHEMA_VALIDATION_SHA256);
+	// Ticket 06 base (272c0d4): 24,582; p2-02 + "not with dry_run" adds wait_ms/auto_report (+297 vs dw-02 24,733).
+	assert.ok(characters <= DISPATCHER_SCHEMA_BUDGET, `schema budget exceeded: ${characters} > ${DISPATCHER_SCHEMA_BASE_CHARS} + ${DISPATCHER_SCHEMA_BUDGET_SLACK}`);
 	assert.equal(schemas.length, 8);
 });
 
@@ -3987,6 +3988,15 @@ test("bootstrap_generate supports wait_ms and auto_report, rejects dry_run with 
 		assert.equal(conflict.isError, true, `expected conflict error for auto_report=${autoReport}`);
 		assert.match(text(conflict), /dry_run.*auto_report|auto_report.*dry_run/i);
 		assert.deepEqual(f.activeTools, toolsBeforeReject, "rejected dry_run + auto_report must not activate run tools");
+	}
+	for (const invalidParams of [
+		{ plan_id: "plan-00000000000000000000000000000000", dry_run: true },
+		{ topology: "graph", task: "Inline", project_cwd: f.cwd, personas: { helper: "x" }, agents: [{ node_id: "only", persona: "helper", sub_task: "Run" }] },
+		{ topology: "graph" },
+	]) {
+		const rejected = await f.call("bootstrap_generate", invalidParams);
+		assert.equal(rejected.isError, true);
+		assert.deepEqual(f.activeTools, toolsBeforeReject, `rejected invalid bootstrap_generate (${JSON.stringify(invalidParams)}) must not activate run tools`);
 	}
 
 	// 3. Omitted wait_ms / wait_ms: 0 return immediately with Next: bootstrap_status guidance (auto_report without wait_ms is ignored).

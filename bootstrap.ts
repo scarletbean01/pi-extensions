@@ -1774,7 +1774,6 @@ export default function (pi: ExtensionAPI) {
 				if (params.dry_run && params.auto_report !== undefined) {
 					throw new Error("Cannot combine dry_run: true with auto_report");
 				}
-				activate(...runTools);
 				if (Object.hasOwn(params as Record<string, unknown>, "personas") && (params as Record<string, unknown>).personas !== undefined) {
 					throw new Error('Inline "personas" are only supported on Factory drafts; direct runs and dry-run staging must use Persona files in .pi/agents/ or ~/.pi/agent/agents/.');
 				}
@@ -1794,10 +1793,12 @@ export default function (pi: ExtensionAPI) {
 					if (params.dry_run) {
 						const { dry_run: _dryRun, plan_id: _planId, ...request } = params;
 						const staged = service.stagePlan(request as GenerateRequest, ctx.model);
+						activate(...runTools);
 						const next = `Launch with { plan_id: "${staged.plan_id}" } (expires in 1h).`;
 						return response(`Dry run OK — no run or Host terminals created; staged plan saved as ${staged.plan_id}.\nplan_id: "${staged.plan_id}"\n${formatPlan(staged.plan)}\n${next}`, { status: "planned", plan_id: staged.plan_id, expires_at: staged.expires_at, plan: staged.plan });
 					}
 				}
+				activate(...runTools);
 				const onManifestUpdate = (manifest: BootstrapManifest) => {
 					onUpdate?.(response(`Bootstrap ${manifest.task_id}: ${manifest.phase}`, publicManifest(manifest)));
 				};
