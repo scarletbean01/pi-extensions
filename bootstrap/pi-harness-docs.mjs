@@ -10,3 +10,6 @@ export const piHarnessDocs = new RegExp([
 	String.raw`- Before implementing harness changes, [^\n]+`,
 	String.raw`</docs>(?=\n\n|$)`,
 ].join("\n"));
+
+// Match Pi 1.10.0+'s own <model> banner, including its boundaries, so other <model> text stays intact.
+export const piHarnessModel = /\n\n<model>\nYou are powered by the model [^\n]+\.\n<\/model>(?=\n\n|$)/;

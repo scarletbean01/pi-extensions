@@ -1936,3 +1936,172 @@ test("registered Bootstrap tool definitions shrink without changing parameter sc
 		assert.ok(length < baselineLength, `${name} serialized length ${length} should be below ${baselineLength}`);
 	}
 });
+
+test("join context hook filters claimed coms-inbound bootstrap-handoff envelopes while keeping unclaimed and non-handoff messages", async t => {
+	const root = mkdtempSync(join(tmpdir(), "bootstrap-worker-join-ctx-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const taskId = "join-ctx-task";
+	const roster = [
+		{ instance_id: "a1-left", node_id: "left", persona_name: "scout", sub_task: "left" },
+		{ instance_id: "a2-right", node_id: "right", persona_name: "scout", sub_task: "right" },
+		{ instance_id: "a3-join", node_id: "join", persona_name: "joiner", sub_task: "join" },
+	];
+	const leftCfg: WorkerConfig = {
+		version: 4, task_id: taskId, token: "token", session_dir: root, project_cwd: root,
+		coms_dir: join(root, "coms"), coms_project: `boot-${taskId}`,
+		instance_id: "a1-left", node_id: "left", persona_name: "scout", attempt_id: "a1-left.1",
+		persona: "LEFT", tools: ["read"], sub_task: "left", topology: "graph",
+		outbound_edges: ["a3-join"], handoff_protocol: 1, roster,
+		startup_message: "bootstrap-start:token:a1-left", ready_timeout_ms: 1000,
+	};
+	const rightCfg: WorkerConfig = { ...leftCfg, instance_id: "a2-right", node_id: "right", attempt_id: "a2-right.1", sub_task: "right", startup_message: "bootstrap-start:token:a2-right" };
+	const joinCfg: WorkerConfig = {
+		...leftCfg,
+		instance_id: "a3-join", node_id: "join", persona_name: "joiner", attempt_id: "a3-join.1",
+		persona: "JOIN", sub_task: "join", predecessor: "a1-left", inbound_edges: ["a1-left", "a2-right"], outbound_edges: undefined,
+		dependency_policy: "require_success", collaboration_mode: "independent",
+		startup_message: "bootstrap-start:token:a3-join",
+	};
+	const joinCfgPath = join(root, "join-config.json");
+	atomicJson(joinCfgPath, joinCfg);
+	const registryDir = join(joinCfg.coms_dir, "projects", joinCfg.coms_project, "agents");
+	mkdirSync(registryDir, { recursive: true });
+	atomicJson(join(registryDir, "a3-join.json"), { pid: process.pid, name: "a3-join", session_id: "join-session", endpoint: "/fake/join", model: "model" });
+	atomicJson(readyPath(root, "a1-left"), { version: 1, task_id: taskId, token: "token", instance_id: "a1-left", pid: process.pid, name: "a1-left", session_id: "left-session", endpoint: "/fake/left", model: "(none)" });
+	atomicJson(readyPath(root, "a2-right"), { version: 1, task_id: taskId, token: "token", instance_id: "a2-right", pid: process.pid, name: "a2-right", session_id: "right-session", endpoint: "/fake/right", model: "(none)" });
+	atomicJson(taskInputPath(root, "a3-join"), buildTaskInputRecord({
+		identity: { run_id: taskId, node_id: "join", persona_name: "joiner", attempt_id: "a3-join.1", instance_id: "a3-join" },
+		brief: { task: "Join ctx" }, assignment: { sub_task: "Join" },
+		roster,
+	}));
+	atomicJson(join(root, "release.json"), { task_id: taskId, token: "token" });
+
+	const leftComp = completionRecord(leftCfg, { status: "success", summary: "L ok", detail: "L" }, "sent", new Date().toISOString());
+	const rightComp = completionRecord(rightCfg, { status: "success", summary: "R ok", detail: "R" }, "sent", new Date().toISOString());
+	atomicJson(resultPath(root, "a1-left"), leftComp);
+	atomicJson(resultPath(root, "a2-right"), rightComp);
+	const leftOffer = offerHandoff(leftCfg, leftComp, resultPath(root, "a1-left"), undefined, undefined, "a3-join", "a1-left");
+	const rightOffer = offerHandoff(rightCfg, rightComp, resultPath(root, "a2-right"), undefined, undefined, "a3-join", "a2-right");
+
+	const hooks = new Map<string, Function>();
+	let active = ["read", "coms_send", "bootstrap_generate"];
+	const ctx = {
+		model: { provider: "provider", id: "model" },
+		ui: { notify: () => {} },
+		shutdown: () => {},
+		abort: () => {},
+		executeTool: async () => ({ content: [], details: { msg_id: "m" } }),
+	};
+	registerWorker({
+		registerFlag: () => {},
+		getFlag: (name: string) => name === "bootstrap-worker-config" ? joinCfgPath : undefined,
+		registerCommand: () => {},
+		on: (name: string, fn: Function) => hooks.set(name, (ev: unknown, c = ctx) => fn(ev, c)),
+		registerTool: () => {},
+		sendMessage: () => {},
+		getActiveTools: () => active,
+		getAllTools: () => [...active, "bootstrap_complete", "bootstrap_read_input", "bootstrap_verify"].map(name => ({ name })),
+		setActiveTools: (names: string[]) => { active = names; },
+	} as any, { env: { ...process.env, HOME: root } });
+	t.after(async () => { await hooks.get("session_shutdown")?.({ reason: "reload" }, ctx); });
+
+	await hooks.get("session_start")!({}, ctx);
+	const leftWake = {
+		role: "custom",
+		customType: "coms-inbound",
+		content: `bootstrap-handoff:token:a1-left\nhandoff-id: ${leftOffer.handoff_id}\ninput-digest: ${leftOffer.input_digest}\nRun: ${taskId}.`,
+		details: { msg_id: "msg-left", sender_session: "left-session" },
+	};
+	const rightWake = {
+		role: "custom",
+		customType: "coms-inbound",
+		content: `bootstrap-handoff:token:a2-right\nhandoff-id: ${rightOffer.handoff_id}\ninput-digest: ${rightOffer.input_digest}\nRun: ${taskId}.`,
+		details: { msg_id: "msg-right", sender_session: "right-session" },
+	};
+	const unclaimedWake = {
+		role: "custom",
+		customType: "coms-inbound",
+		content: `bootstrap-handoff:token:a4-loop\nhandoff-id: unclaimed-handoff-id\ninput-digest: deadbeef\nRun: ${taskId}.`,
+		details: { msg_id: "msg-unclaimed", sender_session: "loop-session" },
+	};
+	const nonHandoffComs = {
+		role: "custom",
+		customType: "coms-inbound",
+		content: "Regular peer note without handoff marker",
+		details: { msg_id: "msg-note", sender_session: "peer-session" },
+	};
+	const steeringMsg = {
+		role: "custom",
+		customType: "bootstrap-steering-note",
+		content: "Operator steering directive",
+		details: { note_ids: ["note-1"] },
+	};
+	const attemptContextMsg = {
+		role: "custom",
+		customType: "bootstrap-attempt-context",
+		content: "Accepted join handoffs...",
+	};
+
+	const started = await hooks.get("before_agent_start")!({
+		systemPrompt: "BASE",
+		messageType: "custom",
+		message: rightWake,
+	});
+	assert.ok(started?.systemPrompt, "join should be admitted");
+	assert.ok(active.includes("bootstrap_read_input"), "bootstrap_read_input must stay active when inbound.length > 0");
+
+	const result = await hooks.get("context")!({
+		messages: [leftWake, rightWake, unclaimedWake, nonHandoffComs, steeringMsg, attemptContextMsg],
+	});
+	assert.ok(Array.isArray(result?.messages), "context hook should return filtered messages");
+	assert.deepEqual(result.messages, [unclaimedWake, nonHandoffComs, steeringMsg, attemptContextMsg]);
+});
+
+test("context hook filters empty zero-usage aborted assistant placeholders while preserving normal turns", async t => {
+	const f = fixture(t);
+	await f.start();
+	const started = await f.hooks.get("before_agent_start")!({ systemPrompt: "BASE" });
+	assert.ok(started?.systemPrompt, "worker should be admitted");
+
+	const emptyAborted = {
+		role: "assistant",
+		content: [],
+		stopReason: "aborted",
+		usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 },
+	};
+	const emptyTextAborted = {
+		role: "assistant",
+		content: [{ type: "text", text: "" }],
+		stopReason: "aborted",
+	};
+	const nonEmptyAborted = {
+		role: "assistant",
+		content: [{ type: "text", text: "partial response" }],
+		stopReason: "aborted",
+		usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 },
+	};
+	const billedAborted = {
+		role: "assistant",
+		content: [],
+		stopReason: "aborted",
+		usage: { input: 10, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 10 },
+	};
+	const normalAssistant = {
+		role: "assistant",
+		content: [{ type: "toolCall", id: "c1", name: "read", arguments: { path: "README.md" } }],
+		stopReason: "toolUse",
+		usage: { input: 100, output: 20, cacheRead: 0, cacheWrite: 0, totalTokens: 120 },
+	};
+	const emptyStopped = {
+		role: "assistant",
+		content: [],
+		stopReason: "stop",
+		usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 },
+	};
+
+	const result = await f.hooks.get("context")!({
+		messages: [emptyAborted, emptyTextAborted, nonEmptyAborted, billedAborted, normalAssistant, emptyStopped],
+	});
+	assert.ok(Array.isArray(result?.messages), "context hook should return filtered messages");
+	assert.deepEqual(result.messages, [nonEmptyAborted, billedAborted, normalAssistant, emptyStopped]);
+});

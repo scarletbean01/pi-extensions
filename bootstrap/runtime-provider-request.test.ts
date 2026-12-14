@@ -58,6 +58,7 @@ async function setupCapture(t: test.TestContext, extraSkills: [string, string][]
 function assertWorkerPrompt(systemPrompt: string) {
 	assert.ok(systemPrompt.startsWith("You are a coding assistant running inside pi"), "The provider prompt should start with Pi's default instructions");
 	assert.doesNotMatch(systemPrompt, /^<docs>$|^- Main documentation:/m);
+	assert.doesNotMatch(systemPrompt, /^<model>$|^You are powered by the model /m);
 	const contractIdx = systemPrompt.indexOf("\n\n## Bootstrap execution contract\n");
 	const personaIdx = systemPrompt.indexOf(`\n\n${persona}\n\n`);
 	const authIdx = systemPrompt.indexOf("\n\n## Authoritative assignment instructions\n");
