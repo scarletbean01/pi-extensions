@@ -1779,7 +1779,24 @@ export default function (pi: ExtensionAPI) {
 				const autoReportSection = autoReport
 					? (autoReport.report_error
 						? `\nAuto-report error (${autoReport.report_json}): ${autoReport.report_error}`
-						: `\n${autoReport.already_existed ? "Report already exists" : "Report saved"}: ${autoReport.report_json}\n${formatReportDigest(autoReport.results, { nodeCounts: autoReport.node_counts, nodeCountsError: autoReport.node_counts_error, learnedConstraints: autoReport.learned_constraints, steering: autoReport.steering, omitResults: !autoReport.already_existed })}`)
+						: (() => {
+							const norm = (value?: string) => (value ?? "").replace(/\s+/g, " ").trim();
+							const reportMatchesAgents = autoReport.results.length === status.agents.length && autoReport.results.every(result => {
+								const agent = result.node_id ? status.agents.find(item => item.node_id === result.node_id) : undefined;
+								if (!agent) return false;
+								const reportState = result.status === "blocked" || result.status === "skipped" || result.status === "cancelled"
+									? result.status
+									: result.execution_state ?? (result.status === "success" ? "succeeded" : result.status === "failure" ? "failed" : result.status);
+								return agent.execution === reportState && norm(agent.summary) === norm(result.summary);
+							});
+							return `\n${autoReport.already_existed ? "Report already exists" : "Report saved"}: ${autoReport.report_json}\n${formatReportDigest(autoReport.results, {
+								nodeCounts: autoReport.node_counts,
+								nodeCountsError: autoReport.node_counts_error,
+								learnedConstraints: status.manifest.learned_constraints ? undefined : autoReport.learned_constraints,
+								steering: status.steering ? undefined : autoReport.steering,
+								omitResults: !autoReport.already_existed || reportMatchesAgents,
+							})}`;
+						})())
 					: "";
 				const text = `Run ${status.manifest.task_id} [${status.manifest.status}/${status.manifest.phase}]: ${status.results.length}/${total} result(s); pending: ${status.pending.join(", ") || "none"}.` +
 					(status.manifest.status === "error" && status.manifest.error ? `\nRun error: ${status.manifest.error}` : "") +

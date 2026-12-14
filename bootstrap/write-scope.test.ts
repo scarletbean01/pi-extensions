@@ -1532,7 +1532,8 @@ test("worker failClosedCancelError after start aborts before settling and marks 
 });
 
 test("formatAgentStates deduplicates identical unknown write_scope reasons into a run-level note while keeping distinct reasons and violations inline", () => {
-	const sharedReason = "before snapshot incomplete (Snapshot exceeded 536870912 bytes)";
+	const sharedReasonA = "before snapshot incomplete (Snapshot exceeded 536870912 bytes)";
+	const sharedReasonB = "after snapshot incomplete (Snapshot exceeded 536870912 bytes)";
 	const uniqueReason = "after snapshot incomplete (timeout)";
 	const base = {
 		state: "closed" as const,
@@ -1548,32 +1549,46 @@ test("formatAgentStates deduplicates identical unknown write_scope reasons into 
 			...base,
 			instance_id: "a1-one",
 			node_id: "one",
-			write_scope: { status: "unknown", mode: "warning_only", reason: sharedReason, attributable: false, changed_paths: [], violations: [] },
+			write_scope: { status: "unknown", mode: "warning_only", reason: sharedReasonA, attributable: false, changed_paths: [], violations: [] },
 		},
 		{
 			...base,
 			instance_id: "a2-two",
 			node_id: "two",
-			write_scope: { status: "unknown", mode: "warning_only", reason: sharedReason, attributable: false, changed_paths: [], violations: [] },
+			write_scope: { status: "unknown", mode: "warning_only", reason: sharedReasonA, attributable: false, changed_paths: [], violations: [] },
 		},
 		{
 			...base,
 			instance_id: "a3-three",
 			node_id: "three",
-			write_scope: { status: "unknown", mode: "warning_only", reason: uniqueReason, attributable: false, changed_paths: [], violations: [] },
+			write_scope: { status: "unknown", mode: "warning_only", reason: sharedReasonB, attributable: false, changed_paths: [], violations: [] },
 		},
 		{
 			...base,
 			instance_id: "a4-four",
 			node_id: "four",
+			write_scope: { status: "unknown", mode: "warning_only", reason: sharedReasonB, attributable: false, changed_paths: [], violations: [] },
+		},
+		{
+			...base,
+			instance_id: "a5-five",
+			node_id: "five",
+			write_scope: { status: "unknown", mode: "warning_only", reason: uniqueReason, attributable: false, changed_paths: [], violations: [] },
+		},
+		{
+			...base,
+			instance_id: "a6-six",
+			node_id: "six",
 			write_scope: { status: "violation", mode: "blocking", attributable: true, changed_paths: ["bad.ts"], violations: ["bad.ts"] },
 		},
 	], "graph");
 
-	assert.equal(rendered.split(sharedReason).length - 1, 1, `expected shared reason once, got:\n${rendered}`);
+	assert.equal(rendered.split(sharedReasonA).length - 1, 1, `expected shared reason A once, got:\n${rendered}`);
+	assert.equal(rendered.split(sharedReasonB).length - 1, 1, `expected shared reason B once, got:\n${rendered}`);
 	assert.match(rendered, /- a1-one \(one, persona scout\):.*\[write_scope: unknown; mode=warning_only\]/);
 	assert.match(rendered, /- a2-two \(two, persona scout\):.*\[write_scope: unknown; mode=warning_only\]/);
-	assert.match(rendered, /Write scope \(2 nodes\): unknown \(before snapshot incomplete \(Snapshot exceeded 536870912 bytes\); mode=warning_only\)/);
-	assert.match(rendered, /- a3-three \(three, persona scout\):.*\[write_scope: unknown \(after snapshot incomplete \(timeout\); mode=warning_only\)\]/);
-	assert.match(rendered, /- a4-four \(four, persona scout\):.*\[write_scope: violation \(1 out-of-scope: bad\.ts; mode=blocking\)\]/);
+	assert.match(rendered, /Write scope \(2 nodes: one, two\): unknown \(before snapshot incomplete \(Snapshot exceeded 536870912 bytes\); mode=warning_only\)/);
+	assert.match(rendered, /Write scope \(2 nodes: three, four\): unknown \(after snapshot incomplete \(Snapshot exceeded 536870912 bytes\); mode=warning_only\)/);
+	assert.match(rendered, /- a5-five \(five, persona scout\):.*\[write_scope: unknown \(after snapshot incomplete \(timeout\); mode=warning_only\)\]/);
+	assert.match(rendered, /- a6-six \(six, persona scout\):.*\[write_scope: violation \(1 out-of-scope: bad\.ts; mode=blocking\)\]/);
 });

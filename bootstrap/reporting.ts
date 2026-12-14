@@ -1,3 +1,4 @@
+import { basename } from "node:path";
 import { attemptNumber } from "./review-plan.ts";
 import type { NodeAttemptCount } from "./contracts.ts";
 import { formatLearnedConstraintsSummary, type LearnedConstraintsSummary } from "./constraints.ts";
@@ -175,13 +176,13 @@ export function formatAgentStates(agents: AgentState[], topology?: BootstrapMani
 	const isGraph = topology === "graph";
 	const byInstance = new Map(agents.map(agent => [agent.instance_id, agent]));
 	const unknownWriteScopeKey = (ws: NonNullable<AgentState["write_scope"]>) => `${ws.mode}\0${ws.reason ?? "incomplete evidence"}`;
-	const unknownWriteScopeCounts = new Map<string, { count: number; summary: string }>();
+	const unknownWriteScopeGroups = new Map<string, { nodeIds: string[]; summary: string }>();
 	for (const agent of agents) {
 		if (agent.write_scope?.status === "unknown") {
 			const key = unknownWriteScopeKey(agent.write_scope);
-			const existing = unknownWriteScopeCounts.get(key);
-			if (existing) existing.count++;
-			else unknownWriteScopeCounts.set(key, { count: 1, summary: formatWriteScopeSummary(agent.write_scope) });
+			const existing = unknownWriteScopeGroups.get(key);
+			if (existing) existing.nodeIds.push(agent.node_id);
+			else unknownWriteScopeGroups.set(key, { nodeIds: [agent.node_id], summary: formatWriteScopeSummary(agent.write_scope) });
 		}
 	}
 	const lines = agents.map(agent => {
@@ -254,7 +255,7 @@ export function formatAgentStates(agents: AgentState[], topology?: BootstrapMani
 		const delegateBadge = agent.delegate_evidence ? delegateEvidenceBadge(agent.delegate_evidence) : "";
 		const laneBadge = agent.risk_lane ? ` [lane: ${formatRiskLaneSummary(agent.risk_lane)}]` : "";
 		const writeScopeBadge = agent.write_scope
-			? (agent.write_scope.status === "unknown" && (unknownWriteScopeCounts.get(unknownWriteScopeKey(agent.write_scope))?.count ?? 0) > 1
+			? (agent.write_scope.status === "unknown" && (unknownWriteScopeGroups.get(unknownWriteScopeKey(agent.write_scope))?.nodeIds.length ?? 0) > 1
 				? ` [write_scope: unknown; mode=${agent.write_scope.mode}]`
 				: ` [write_scope: ${formatWriteScopeSummary(agent.write_scope)}]`)
 			: "";
@@ -263,9 +264,9 @@ export function formatAgentStates(agents: AgentState[], topology?: BootstrapMani
 			: "";
 		return `- ${agent.instance_id} (${nodeIdentity(agent)}): ${agent.state}${heartbeat}${liveness}${wait}${duration}${cancelling}${outcome}${delivery}${handoffs}${edgeStates}${joinSummary}${checks}${agent.error ? ` — ${clip(agent.error)}` : ""}${reason} [execution ${agent.execution}${why}]${cmdBadge}${delegateBadge}${evidence}${ownership}${attempt}${unreviewed}${agent.last_verdict ? ` [last verdict: ${clip(agent.last_verdict)}]` : ""}${laneBadge}${writeScopeBadge}${steeringBadge}`;
 	});
-	const sharedWriteScopeNotes = [...unknownWriteScopeCounts.values()]
-		.filter(entry => entry.count > 1)
-		.map(entry => `Write scope (${entry.count} nodes): ${entry.summary}`);
+	const sharedWriteScopeNotes = [...unknownWriteScopeGroups.values()]
+		.filter(entry => entry.nodeIds.length > 1)
+		.map(entry => `Write scope (${entry.nodeIds.length} nodes: ${entry.nodeIds.join(", ")}): ${entry.summary}`);
 	return [...lines, ...sharedWriteScopeNotes].join("\n");
 }
 
@@ -381,25 +382,28 @@ export function formatReportDigest(results: ReportEntry[], options: { runOutcome
 	const escalation = options.escalation ?? results.find(result => result.review_history?.escalation)?.review_history?.escalation;
 	const escalationLine = formatEscalationStatus(escalation);
 	const includeEscalationLine = Boolean(escalationLine && (!options.runOutcome || !options.runOutcome.includes(escalationLine)));
-	const includeSteering = options.steering && (!options.omitResults || !options.steering.available || options.steering.total_notes > 0);
 	return [`${counts.success} success, ${counts.partial} partial, ${counts.failure} failure${attention}.${notExecuted ? ` Not executed: ${names.join(", ")}.` : ""}${cancelledAfterCompleted ? ` Cancelled after completing: ${cancelledAfterCompleted}.` : ""}`,
 		// A caller holding the run's own outcome supplies it: the tally of these entries cannot see nodes that have no entry.
 		...(options.omitResults ? [] : [options.runOutcome ?? `Run outcome: ${outcome}.`]),
 		...(includeEscalationLine && !options.omitResults ? [escalationLine!] : []),
 		...(options.learnedConstraints ? [`Learned constraints: ${formatLearnedConstraintsSummary(options.learnedConstraints)}`] : []),
-		...(includeSteering ? [formatSteeringProjection(options.steering)] : []),
-		...(options.omitResults ? [] : results.map(result => {
-			const reason = reportReason(result);
-			const causes = result.causes?.length ? ` (caused by ${result.causes.map(cause => `${cause.node_id} ${cause.state}`).join(", ")})` : "";
+		...(options.steering ? [formatSteeringProjection(options.steering)] : []),
+		...results.flatMap(result => {
 			const undelivered = result.undelivered_edges?.length ? ` [undelivered: ${result.undelivered_edges.map(edge => `${edge.destination} — ${clip(edge.reason, 120)}`).join("; ")}]` : "";
 			const next = "next_steps" in result && result.next_steps?.length ? ` (next: ${clip(result.next_steps.join("; "), 160)})` : "";
+			const auditBadge = formatAuditBadge(result);
+			if (options.omitResults) {
+				const extras = `${undelivered}${next}${auditBadge}`;
+				return extras ? [`- ${resultLabel(result)}:${extras}`] : [];
+			}
+			const reason = reportReason(result);
+			const causes = result.causes?.length ? ` (caused by ${result.causes.map(cause => `${cause.node_id} ${cause.state}`).join(", ")})` : "";
 			const cmdBadge = result.command_evidence ? commandEvidenceBadge(result.command_evidence) : "";
 			const delegateBadge = result.delegate_evidence ? delegateEvidenceBadge(result.delegate_evidence) : "";
 			const laneBadge = result.risk_lane ? ` [lane: ${formatRiskLaneSummary(result.risk_lane)}]` : "";
 			const writeScopeBadge = result.write_scope ? ` [write_scope: ${formatWriteScopeSummary(result.write_scope)}]` : "";
-			const auditBadge = formatAuditBadge(result);
-			return `- ${resultLabel(result)}: ${reportStatus(result)} — ${clip(result.summary)}${reason ? ` — ${clip(reason)}` : ""}${causes}${cmdBadge}${delegateBadge}${undelivered}${next}${laneBadge}${writeScopeBadge}${auditBadge}`;
-		})),
+			return [`- ${resultLabel(result)}: ${reportStatus(result)} — ${clip(result.summary)}${reason ? ` — ${clip(reason)}` : ""}${causes}${cmdBadge}${delegateBadge}${undelivered}${next}${laneBadge}${writeScopeBadge}${auditBadge}`];
+		}),
 		...results.filter(result => result.review_history).flatMap(result => [
 			`Attempts for ${resultLabel(result)}:`, ...formatReviewHistory(result),
 		]),
@@ -591,7 +595,7 @@ export function formatPlan(plan: PlanPreview, width = 100): string {
 			? `- ${agent.instance_id}${agent.step ? ` (step ${agent.step})` : ""}: node ${agent.node_id}, command ${JSON.stringify(agent.command)}${agent.args?.length ? ` args ${JSON.stringify(agent.args)}` : ""}` +
 				`\n  working_directory ${agent.working_directory}`
 			: `- ${agent.instance_id}${agent.step ? ` (step ${agent.step})` : ""}: ${agent.node_id.toLowerCase() === (agent.persona_name ?? agent.node_id).toLowerCase() ? "" : `node ${agent.node_id}, `}persona ${agent.persona_name}${agent.persona_source ? ` [${agent.persona_source}]` : ""}` +
-				`\n  model ${agent.model}; thinking ${agent.thinking ?? "(default)"}; tools ${(agent.tools ?? []).join(", ") || "(unrestricted)"}${agent.extensions?.length ? `; extensions ${agent.extensions.join(", ")}` : ""}` +
+				`\n  model ${agent.model}; thinking ${agent.thinking ?? "(default)"}; tools ${(agent.tools ?? []).join(", ") || "(unrestricted)"}${agent.extensions?.length ? `; extensions ${agent.extensions.map(ext => basename(ext)).join(", ")}` : ""}` +
 				`; allowed skills: ${agent.allowed_skills === undefined ? "all" : agent.allowed_skills.join(", ") || "none"}` +
 				`${agent.inherit_extensions || agent.inherit_mcp || agent.inherit_skills ? `; inherit: ${[agent.inherit_extensions ? "extensions" : "", agent.inherit_mcp ? "mcp" : "", agent.inherit_skills ? "skills" : ""].filter(Boolean).join(", ")}` : ""}` +
 				`${agent.context_files === false ? "; context_files: disabled" : ""}`) +

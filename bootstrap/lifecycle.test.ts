@@ -1352,7 +1352,7 @@ test("planned nodes carry inbound edges for chains and none for teams without ch
 		],
 	};
 	assert.equal(
-		formatPlan(service.plan(chainReq)).replaceAll(realCwd, "<CWD>").replaceAll(realpathSync(compatRoot), "<EXT_DIR>"),
+		formatPlan(service.plan(chainReq)).replaceAll(realCwd, "<CWD>"),
 		"chain in <CWD> (workspace: shared_cwd; readiness timeout 100ms)\n" +
 		"  collaboration: independent; failure_policy: independent\n" +
 		"plan · chain · 3 nodes\n" +
@@ -1433,7 +1433,7 @@ test("planned nodes carry inbound edges for chains and none for teams without ch
 		],
 	};
 	assert.equal(
-		formatPlan(service.plan(teamReq)).replaceAll(realCwd, "<CWD>").replaceAll(realpathSync(compatRoot), "<EXT_DIR>"),
+		formatPlan(service.plan(teamReq)).replaceAll(realCwd, "<CWD>"),
 		"team in <CWD> (workspace: shared_cwd; readiness timeout 100ms)\n" +
 		"  collaboration: independent; failure_policy: independent\n" +
 		"plan · team · 2 nodes\n" +

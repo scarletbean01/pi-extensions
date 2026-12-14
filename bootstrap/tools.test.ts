@@ -3416,6 +3416,8 @@ test("bootstrap_status auto_report defaults and factory-managed refusals", async
 	const cleanCfg = configs.get(cleanId)!;
 	atomicJson(resultPath(cleanCfg.session_dir, cleanCfg.instance_id), completionRecord(cleanCfg, {
 		node_id: "only", agent_name: "reviewer", status: "success", summary: "Clean review", detail: "",
+		next_steps: ["Check deployment logs"],
+		outputs: { uncovered_criteria: ["AC-2"] },
 	}, "not_required", new Date().toISOString()));
 
 	// Immediate poll (wait_ms omitted) defaults auto_report to false -> no report.json written.
@@ -3434,6 +3436,9 @@ test("bootstrap_status auto_report defaults and factory-managed refusals", async
 	assert.match(text(blocking), /Report saved:/);
 	assert.match(text(blocking), /Clean review/);
 	assert.doesNotMatch(text(blocking), /^- only \(persona reviewer\): success — Clean review/m, "auto_report digest must not duplicate per-node result lines already in agent states");
+	assert.match(text(blocking), /next: Check deployment logs/, "omitResults must preserve report-only next_steps");
+	assert.match(text(blocking), /\[audit: uncovered=1 \(AC-2\)\]/, "omitResults must preserve report-only audit outputs");
+	assert.equal(text(blocking).split("Steering notes").length - 1 <= 1, true, "Steering notes must not appear twice in status output");
 	assert.match(text(blocking), /Node counts \(upstream-index\.json, report-only\): only/);
 
 	// Second blocking call is a no-op on disk and preserves report.json + any existing report.md.
@@ -3446,6 +3451,9 @@ test("bootstrap_status auto_report defaults and factory-managed refusals", async
 	assert.equal(readFileSync(reportJsonPath, "utf8"), reportJsonBefore, "second auto_report must not rewrite report.json");
 	assert.match(text(again), /cleaned up automatically.*existing report preserved at .*report\.json/i);
 	assert.doesNotMatch(text(again), /Use bootstrap_report/);
+	assert.doesNotMatch(text(again), /^- only \(persona reviewer\): success — Clean review/m, "matching existing report must not duplicate per-node result lines");
+	assert.match(text(again), /next: Check deployment logs/);
+	assert.match(text(again), /\[audit: uncovered=1 \(AC-2\)\]/);
 	assert.match(text(again), /Clean review/);
 
 	// Pre-existing user-supplied report.json AND report.md survive blocking bootstrap_status byte-for-byte.
@@ -3729,4 +3737,24 @@ test("bootstrap_generate supports shorthand decision defaults and command decisi
 	const launched = await f.call("bootstrap_generate", { plan_id: dry.details.plan_id, request_id: "cmd-dec-staged" });
 	assert.equal(launched.isError, undefined, text(launched));
 	assert.equal((launched.details.review_plan as any)?.loops[0]?.reject_exit_codes?.join(","), "1,2");
+});
+
+test("dry_run shortens per-agent extension paths to filenames", async t => {
+	const f = loaded(t, "provider/model");
+	const extPath = join(f.cwd, "extensions", "my-custom-ext.ts");
+	writeFileSync(extPath, "export default function () {}\n");
+	writeFileSync(
+		join(f.cwd, ".pi", "agents", "ext-worker.md"),
+		"---\nname: ext-worker\ntools: read\nextensions: ./extensions/my-custom-ext.ts\n---\nRun.\n",
+	);
+	const dry = await f.call("bootstrap_generate", {
+		topology: "team",
+		task: "Extension path condensation",
+		project_cwd: f.cwd,
+		dry_run: true,
+		agents: [{ node_id: "w1", persona: "ext-worker", sub_task: "Check" }],
+	});
+	assert.equal(dry.isError, undefined, text(dry));
+	assert.match(text(dry), /extensions my-custom-ext\.ts/);
+	assert.doesNotMatch(text(dry), new RegExp(extPath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
 });
