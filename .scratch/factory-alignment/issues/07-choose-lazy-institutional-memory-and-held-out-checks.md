@@ -40,6 +40,8 @@ No agent-proposed knowledge in P3 (named follow-up). The **Constraint proposal**
 - Result is **advisory, non-blocking, display-only, not persisted**: check name, exit status, duration, bounded output tail. A new run happens on each review. A pass shows what a check printed; it does not prove the rule correct.
 - The P0 bounded filesystem snapshot is taken before and after the run. Any change marks the result invalid and is flagged prominently. Docs describe this as **detection, not isolation**; no sandbox is claimed (P4 is out of scope). The primitive makes no single-checkout assumption.
 
+- **Refuse when busy** (added 2026-12-14, operator confirmed): a check takes an exclusive checkout lease without waiting. If a node holds the checkout, "Run check" is refused and names the holding run; the proposal stays pending and can still be confirmed or rejected. This keeps a check's writes out of a node's **Write scope** observation, and a node's writes out of the check's result.
+
 ### Schema batching
 
 No SQLite change. P3 takes exactly one manifest and task-input bump for `knowledge: { digest, topic_ids }`: v11 after P2's v10, or v10 if P3 ships first (the P2 spec must say so). Zero dispatcher tool or schema bytes.

@@ -13,4 +13,4 @@ Source spec: [`../factory-alignment/spec-p3.md`](../factory-alignment/spec-p3.md
 
 Frontier at start (after P0): 01, 03. Each ticket updates the docs it touches; ticket 04 is the final sweep.
 
-**Schema batching rule:** P3 takes no SQLite change and exactly one manifest and task-input bump, introduced in ticket 01 and used by no other P3 ticket. That bump goes to the version after whatever [P2 ticket 01](../factory-alignment-p2/issues/01-batched-completion-and-store-bump-with-token-ledger.md) shipped. If P2 ticket 01 has not merged when ticket 01 starts, take the next free manifest version, and record in both specs and tickets that P2's completion field rides the following bump. Settle which applies before ticket 01 starts.
+**Schema batching rule:** P3 takes no SQLite change and exactly one manifest and task-input bump, introduced in ticket 01 and used by no other P3 ticket. P2 has shipped (`TOKEN_LEDGER_VERSION` = 10, completion records only; manifests are still 9), so the P3 manifest version is **11**.

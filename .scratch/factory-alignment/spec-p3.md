@@ -23,6 +23,7 @@ From the operator's perspective, after P3:
 - Every node sees a short topic directory in its shared brief and pulls a shard on demand through the existing retrieval tool, which gains a knowledge kind served only from the pinned copy. Root nodes get the tool whenever knowledge is pinned. No knowledge text enters the system prompt, and each node's tool list and system prompt stay byte-stable for the run.
 - Skills stay persona-procedural and unchanged. The line is: Skills say how a persona works; knowledge says what is true of the repository.
 - During `/factory review-proposal`, a reviewer may explicitly run a **Held-out check**: a named, human-declared verification command. The result is shown beside the candidate rule as advisory evidence, never decides or blocks confirmation, and is not stored.
+- A check never shares the checkout with a working node: if the checkout is in use, "Run check" is refused and names the run holding it.
 - A check is detected, not sandboxed: the checkout is snapshotted before and after, and a check that modified anything is flagged invalid.
 - There is no SQLite change and exactly one manifest bump, no new dispatcher tool, and no added dispatcher schema bytes.
 
@@ -96,6 +97,7 @@ From the operator's perspective, after P3:
 - Commands come only from a human-declared named allow-list in project config (argument vectors, no shell). A proposal may reference a check by name but never carries a command; a proposal carrying a command or naming an undeclared check is rejected.
 - A check runs only inside the interactive `/factory review-proposal`, after an explicit "Run check" choice, never from the proposal listing, inspection or the viewer. It has a timeout, an output cap and a scrubbed environment, and runs in the proposal's canonical checkout.
 - The result is advisory, non-blocking, display-only and not persisted: check name, exit status, duration and a bounded output tail, run fresh on each review. A pass shows what a check printed; it does not prove the rule correct.
+- Before the first snapshot, the check takes an exclusive cooperative checkout lease (`checkout-observation.ts`) without waiting. If any node holds a lease on that checkout, "Run check" is refused, naming the holding run and node; nothing runs, the proposal stays pending, and Confirm and Reject remain available. The lease is held until the after snapshot is taken, and is kept while a check process may still be running. A node that starts meanwhile waits for it. The lease covers factory and Bootstrap nodes only, not other processes on the machine.
 - P0's bounded filesystem snapshot is taken before and after the run. Any change marks the result invalid and is flagged prominently. The documentation describes this as detection, not isolation; no sandbox is claimed (P4 is out of scope). The primitive makes no single-checkout assumption.
 
 ### Schema batching
@@ -110,7 +112,7 @@ A good test asserts visible behavior (what launch accepts or refuses, which byte
 
 1. **Launch evidence and worker admission seam** (following the learned-constraints precedent): a valid index is pinned with a digest and topic IDs; an over-cap, symlinked or malformed index fails launch closed; an absent directory leaves launch unchanged; a mid-run edit of a shard is invisible to the run; admission verifies the recorded digest.
 2. **Retrieval and prompt-stability seam** (retrieval tool tests plus the runtime-provider-request test): the knowledge kind serves only session-copy bytes, bounded by offset and limit, and rejects unknown topics; root nodes have the tool only when the set is non-empty; the system prompt and tool list are byte-identical across parked revisions; the directory line stays within its cap and the brief budget.
-3. **Review-proposal seam** (existing proposal review tests): a check never runs from the listing, inspection or the viewer; it runs only after an explicit choice; a proposal carrying a command, or naming an undeclared check, is rejected; a check that modifies the checkout is flagged invalid; the result is not persisted; a failing check does not block confirmation.
+3. **Review-proposal seam** (existing proposal review tests): a check never runs from the listing, inspection or the viewer; it runs only after an explicit choice; a proposal carrying a command, or naming an undeclared check, is rejected; a check that modifies the checkout is flagged invalid; a check on a busy checkout is refused without running anything and names the holder; the lease is released after a pass, failure or timeout; the result is not persisted; a failing check does not block confirmation.
 4. **Schema budget**: dispatcher tool schemas gain zero bytes (existing tools test), and no SQLite version change.
 
 Prior art: the existing learned-constraints, task-input admission, retrieval-tool, runtime-provider-request and constraint-proposal review tests.
