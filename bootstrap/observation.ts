@@ -1251,15 +1251,8 @@ export function observeRunStatus(
 
 	// A node is settled once it has a result, or a record that it never executed: a successor's undelivered handoff no longer matters then.
 	const finished = new Set(manifest.pane_manifest.filter(entry => available && (existsSync(resultPath(manifest.session_dir, keyFor(entry))) || existsSync(dispositionPath(manifest.session_dir, keyFor(entry))))).map(entry => entry.instance_id));
-	const processStateOf = (entry: (typeof manifest.pane_manifest)[number]): "alive" | "exited" | "unknown" => {
-		const readyFile = readyPath(manifest.session_dir, entry.instance_id);
-		if (!available || !existsSync(readyFile)) return "unknown";
-		try {
-			const ready = parseWorkerReady(readJson<unknown>(readyFile));
-			if (ready.task_id === manifest.task_id && ready.token === manifest.token && ready.instance_id === entry.instance_id) return processAlive(ready) ? "alive" : "exited";
-		} catch { /* unreadable readiness is not proof of life */ }
-		return "unknown";
-	};
+	const processStateOf = (entry: (typeof manifest.pane_manifest)[number]): "alive" | "exited" | "unknown" =>
+		available ? processStateOfEntry(manifest, entry) : "unknown";
 	const exited = (entry: (typeof manifest.pane_manifest)[number]): boolean => entry.status !== "closed" && processStateOf(entry) === "exited";
 	const now = deps.now();
 	const nowIso = new Date(now).toISOString();
@@ -2934,6 +2927,37 @@ export function directionObservation(
 	return "receiver_verified";
 }
 
+function processStateOfEntry(manifest: BootstrapManifest, entry: AgentLaunch): "alive" | "exited" | "unknown" {
+	const readyFile = readyPath(manifest.session_dir, entry.instance_id);
+	if (manifest.session_dir_removed || !pathEntryExists(readyFile)) return "unknown";
+	try {
+		const ready = parseWorkerReady(readRegularJsonNoSymlink<unknown>(readyFile, "worker readiness"));
+		if (ready.task_id === manifest.task_id && ready.token === manifest.token && ready.instance_id === entry.instance_id) {
+			return processAlive(ready) ? "alive" : "exited";
+		}
+	} catch { /* unreadable readiness is not proof of life */ }
+	return "unknown";
+}
+
+function hasTerminalOutcomeForKey(manifest: BootstrapManifest, entry: AgentLaunch, key: string): boolean {
+	const expected = { ...expectationFor(manifest, entry), attempt_id: manifest.review_plan ? key : entry.attempt_id ?? key };
+	const resFile = resultPath(manifest.session_dir, key);
+	if (pathEntryExists(resFile)) {
+		try {
+			parseCompletion(readRegularJsonNoSymlink<unknown>(resFile, "delegate result"), expected);
+			return true;
+		} catch { return false; }
+	}
+	const dispFile = dispositionPath(manifest.session_dir, key);
+	if (pathEntryExists(dispFile)) {
+		try {
+			parseDisposition(readRegularJsonNoSymlink<unknown>(dispFile, "delegate disposition"), expected);
+			return true;
+		} catch { return false; }
+	}
+	return false;
+}
+
 function observeLocalExecution(manifest: BootstrapManifest, status?: RunStatus): LocalExecutionObservation[] {
 	const entries = manifest.pane_manifest.filter(entry => entry.kind === "delegate" || entry.kind === "command");
 	if (!entries.length) return [];
@@ -2952,7 +2976,14 @@ function observeLocalExecution(manifest: BootstrapManifest, status?: RunStatus):
 			const prefix = `${entry.instance_id}.`;
 			return Boolean(manifest.review_plan && key.startsWith(prefix) && /^\d+$/.test(key.slice(prefix.length)));
 		});
-		const current = manifest.review_plan ? agent?.attempt_id : entry.instance_id;
+		let current = manifest.review_plan ? agent?.attempt_id : entry.instance_id;
+		let currentError = false;
+		if (!current && manifest.review_plan) {
+			try {
+				const att = currentAttempt(manifest, entry);
+				current = attemptKey(manifest.review_plan, entry.instance_id, att?.number);
+			} catch { currentError = true; }
+		}
 		const observations = keys.map((key): LocalExecutionObservation => {
 			try {
 				const expected = { ...expectationFor(manifest, entry), attempt_id: manifest.review_plan ? key : entry.attempt_id ?? key };
@@ -2960,9 +2991,19 @@ function observeLocalExecution(manifest: BootstrapManifest, status?: RunStatus):
 				return { label: key, state: entry.kind === "delegate" && handle.launch_mode !== "headless_process" ? "unknown" : executionState(handle) };
 			} catch { return { label: key, state: "unknown" }; }
 		});
-		// A missing handle after admission or an inferred cancellation cannot prove no harness ran.
-		const delegateNeedsHandle = entry.kind === "delegate" && (agent?.elapsed_ms !== undefined || agent?.result_status || agent?.cancel_inferred || agent?.execution === "running" || agent?.execution === "needs_attention");
-		if ((!agent && (entry.kind === "delegate" || keys.length === 0)) || (delegateNeedsHandle && (!current || !keys.includes(current)))) {
+		if (currentError) {
+			observations.push({ label: entry.node_id, state: "unknown" });
+			return observations;
+		}
+		if (entry.kind === "delegate") {
+			// The exec gate never releases until the handle is on disk; absence proves no harness ran only once the runner exited or recorded a valid terminal outcome.
+			if (!current || !keys.includes(current)) {
+				const runnerState = agent?.process_state ?? processStateOfEntry(manifest, entry);
+				const terminalRecorded = Boolean(agent?.result_status) || Boolean(current && hasTerminalOutcomeForKey(manifest, entry, current));
+				const safeEmpty = Boolean(current) && (runnerState === "exited" || terminalRecorded);
+				observations.push({ label: current ?? entry.node_id, state: safeEmpty ? "empty" : "unknown" });
+			}
+		} else if (!agent && (!current || !keys.includes(current))) {
 			observations.push({ label: current ?? entry.node_id, state: "unknown" });
 		}
 		return observations;

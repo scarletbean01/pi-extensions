@@ -1,13 +1,19 @@
 import assert from "node:assert/strict";
-import { readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
-import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import test from "node:test";
 import { createManagerAuthority, factoryOperations, revokeManagerAuthority, type ClearanceDecision } from "../factory/operations.ts";
 import { createFactoryQueueScheduler } from "../factory/scheduler.ts";
+import { supportsDelegateTranscripts } from "./delegate-transcript.ts";
 import { buildInputRow } from "./factory-records.ts";
-import { atomicJson, commandProcessGroupPath } from "./session-store.ts";
+import { BootstrapService, type ExecResult, type GenerateRequest } from "./lifecycle.ts";
+import { executionState, stopExecution } from "./node-runner-scope.ts";
+import { prepareDirectLaunch } from "./planning.ts";
+import { atomicJson, commandProcessGroupPath, delay, dispositionPath, expectationFor, parseCommandProcessGroupRecord, parseDisposition, parseWorkerReady, processAlive, readJson, readyPath, resultPath } from "./session-store.ts";
 import { commandFromConfig, serviceFixture, workerFromConfig } from "./test-support/chain-fixture.ts";
+import { installFakeDelegateHarness } from "./test-support/delegate-adapter.ts";
 import { previousCommandExecutionHandle } from "./test-support/previous-command-execution-handle.ts";
 
 async function fixture(t: test.TestContext) {
@@ -512,4 +518,353 @@ test("the commit transaction fails closed when the run cannot be observed", asyn
 test("the commit transaction refuses work that appears to resume at commit", async t => {
 	const { f, ops } = await scripted(t, real => ({ ...real, resume_risk: ["build is live again"] }));
 	await assert.rejects(() => ops(clearRequest(f)), /may still resume/);
+});
+
+function delegateTest(name: string, run: (t: test.TestContext) => void | Promise<void>): void {
+	test(name, { skip: !supportsDelegateTranscripts() && "stub delegate requires /proc/self/fd" }, run);
+}
+
+async function waitForCondition(predicate: () => boolean, description: string, timeoutMs = 15_000): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
+	while (!predicate() && Date.now() < deadline) await delay(20);
+	assert.ok(predicate(), description);
+}
+
+async function delegateFactoryFixture(
+	t: test.TestContext,
+	agents: GenerateRequest["agents"],
+	buildScript: (sessionDir: string) => Record<string, unknown>,
+	requestOverrides: Partial<GenerateRequest> = {},
+) {
+	const root = mkdtempSync(join(tmpdir(), "factory-delegate-clearance-"));
+	const cwd = join(root, "project");
+	const home = join(root, "home");
+	const bin = join(root, "bin");
+	const stateDir = join(root, "state");
+	const observationDir = join(root, "checkout-observation");
+	const comsDir = join(root, "coms");
+	const extensionDir = resolve(import.meta.dirname, "..");
+	for (const dir of [cwd, home, bin, stateDir, observationDir, comsDir]) mkdirSync(dir, { recursive: true });
+	writeFileSync(join(bin, "pi"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+	writeFileSync(join(bin, "herdr"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+	installFakeDelegateHarness(cwd);
+	const env: NodeJS.ProcessEnv = {
+		...process.env,
+		PI_BOOTSTRAP_TEST_DELEGATE: "1",
+		PATH: `${cwd}:${bin}:${dirname(process.execPath)}:${process.env.PATH ?? ""}`,
+		HERDR_ENV: "1",
+		HERDR_PANE_ID: "caller",
+		PI_COMS_DIR: comsDir,
+		PI_BOOTSTRAP_TEST_CHECKOUT_OBSERVATION_DIR: observationDir,
+	};
+	const exec = async (_command: string, args: string[]): Promise<ExecResult> => {
+		const ok = (value: unknown) => ({ code: 0, stdout: JSON.stringify({ result: value }), stderr: "" });
+		if (args[0] === "pane" && args[1] === "get") return ok({ pane: { workspace_id: "origin-workspace" } });
+		if (args[0] === "workspace" && args[1] === "list") return ok({ workspaces: [{ workspace_id: "origin-workspace" }] });
+		if (args[0] === "tab" && args[1] === "list") return ok({ tabs: [] });
+		if (args[0] === "pane" && args[1] === "list") return ok({ panes: [] });
+		if (args[0] === "api" && args[1] === "snapshot") return ok({ workspaces: [{ workspace_id: "origin-workspace" }], tabs: [], panes: [] });
+		throw new Error(`Unexpected herdr command: ${args.join(" ")}`);
+	};
+	const service = new BootstrapService({ exec, extensionDir, stateDir, home, env, pollMs: 5 });
+	t.after(async () => {
+		try {
+			for (const manifest of service.store.list(10)) {
+				if (existsSync(manifest.session_dir)) {
+					for (const file of readdirSync(manifest.session_dir)) {
+						if (!file.endsWith(".pgid.json")) continue;
+						const key = file.slice(0, -".pgid.json".length);
+						const entry = manifest.pane_manifest.find(item => key === item.instance_id || key.startsWith(`${item.instance_id}.`));
+						if (!entry) continue;
+						try {
+							const handle = parseCommandProcessGroupRecord(readJson(join(manifest.session_dir, file)), { ...expectationFor(manifest, entry), attempt_id: key });
+							await stopExecution(handle, 0);
+						} catch { /* best effort teardown */ }
+					}
+				}
+				for (const entry of manifest.pane_manifest) {
+					const rPath = readyPath(manifest.session_dir, entry.instance_id);
+					if (!existsSync(rPath)) continue;
+					try {
+						const ready = parseWorkerReady(readJson(rPath));
+						if (processAlive(ready)) {
+							try { process.kill(ready.pid, "SIGKILL"); } catch { /* exited */ }
+							const deadline = Date.now() + 2000;
+							while (processAlive(ready) && Date.now() < deadline) await delay(10);
+						}
+					} catch { /* best effort teardown */ }
+				}
+			}
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+	const delegateRequest: GenerateRequest = {
+		topology: "graph",
+		project_cwd: cwd,
+		task: "Delegate factory clearance fixture",
+		ready_timeout_ms: 5000,
+		...requestOverrides,
+		agents,
+	};
+	const wrappedService = Object.create(service) as BootstrapService;
+	wrappedService.prepareFromDefinition = () => prepareDirectLaunch(
+		{ env, home, execPath: process.execPath, extensionDir, store: service.store, checkHostAvailable: () => {}, assertNotFactoryRequestId: () => {} },
+		delegateRequest,
+	).prepared;
+	wrappedService.launchFromDefinition = options => service.launchFromDefinition.call(wrappedService, {
+		...options,
+		reserveAttempt: (workspaceId, candidateTaskId) => {
+			const reserved = options.reserveAttempt(workspaceId, candidateTaskId);
+			atomicJson(join(cwd, "script.json"), buildScript(join(cwd, ".pi", "agent-sessions", reserved.task_id)));
+			return reserved;
+		},
+	});
+	const coordinationPath = join(root, "coord.sqlite");
+	const open = () => factoryOperations(join(root, "factories.sqlite"), wrappedService, { coordinationPath });
+	const factory = open()({
+		action: "publish",
+		name: "delegate-clearance",
+		draft: {
+			topology: "graph",
+			task: "Delegate factory clearance fixture",
+			project_cwd: cwd,
+			agents: [{ node_id: "placeholder", kind: "command", command: process.execPath, args: ["-e", "process.exit(0)"], sub_task: "Fixture only" }],
+		},
+		sessionModel: { provider: "test-provider", id: "test-model", thinkingLevel: "medium" },
+	});
+	const authority = createManagerAuthority({ pi_session_id: "manager", pi_session_file: join(root, "manager.jsonl") });
+	open()({ action: "resume", factory_id: factory.factory_id, authority });
+	open()({ action: "submit", factory_id: factory.factory_id, reference: "first", brief: "Delegate fixture brief", authority });
+	const run = await open()({ action: "launch", factory_id: factory.factory_id, authority });
+	const manifest = service.store.load(run.task_id, cwd);
+	const sessionDir = manifest.session_dir;
+	return { root, cwd, service, open, factory, authority, run, manifest, sessionDir };
+}
+
+delegateTest("pre-spawn needs_attention delegate with no handle clears cleanly once its runner exits", async t => {
+	const f = await delegateFactoryFixture(
+		t,
+		[
+			{ kind: "delegate", node_id: "producer", sub_task: "hang", delegate: { harness: "claude", inactivity_s: 30 } },
+			{ kind: "delegate", node_id: "consumer", sub_task: "wait", depends_on: ["producer"], dependency_wait_timeout_ms: 250, delegate: { harness: "claude" } },
+		],
+		sessionDir => ({ sessionDir, hang: true, lines: [JSON.stringify({ type: "result", subtype: "success", summary: "done" })], exitCode: 0 }),
+	);
+	const [producer, consumer] = f.manifest.pane_manifest;
+	const consumerDisp = dispositionPath(f.sessionDir, consumer.instance_id);
+	await waitForCondition(() => existsSync(consumerDisp), "consumer did not time out with disposition");
+	assert.equal(parseDisposition(readJson(consumerDisp), expectationFor(f.manifest, consumer)).state, "needs_attention");
+	const consumerReady = parseWorkerReady(readJson(readyPath(f.sessionDir, consumer.instance_id)));
+	await waitForCondition(() => !processAlive(consumerReady), "consumer runner did not exit after timeout");
+	assert.equal(existsSync(commandProcessGroupPath(f.sessionDir, consumer.instance_id)), false);
+
+	// While producer is still running, consumer itself must not be reported as local execution risk.
+	const mid = f.open()({ action: "inspect", factory_id: f.factory.factory_id }).attempts[0];
+	assert.equal(mid.clearance_eligibility?.resume_risk.some(item => item.includes(consumer.instance_id) || item.includes("consumer local execution")), false);
+
+	await f.open()({
+		action: "cancel_run",
+		factory_id: f.factory.factory_id,
+		input_id: f.run.input_id,
+		attempt_id: f.run.attempt_id,
+		task_id: f.run.task_id,
+		authority: f.authority,
+		confirm: async () => true,
+	});
+	const producerReady = parseWorkerReady(readJson(readyPath(f.sessionDir, producer.instance_id)));
+	await waitForCondition(() => existsSync(dispositionPath(f.sessionDir, producer.instance_id)) && !processAlive(producerReady), "producer did not finish cancelling");
+
+	const attempt = f.open()({ action: "inspect", factory_id: f.factory.factory_id }).attempts[0];
+	assert.equal(attempt.settlement?.execution_settlement.state, "unknown");
+	assert.deepEqual(attempt.settlement?.resume_risk, []);
+	assert.equal(attempt.clearance_eligibility?.eligible, true, attempt.clearance_eligibility?.reason);
+	assert.equal((await f.open()({ action: "settle_run", factory_id: f.factory.factory_id, authority: f.authority })).settled, false);
+	const cleared = await f.open()({
+		action: "clear_hold",
+		factory_id: f.factory.factory_id,
+		input_id: f.run.input_id,
+		attempt_id: f.run.attempt_id,
+		task_id: f.run.task_id,
+		authority: f.authority,
+		confirm: async () => good,
+	});
+	assert.equal(cleared.cleared, true);
+	const after = f.open()({ action: "inspect", factory_id: f.factory.factory_id });
+	assert.equal(after.capacity.factory_slot, "free");
+	assert.equal(after.capacity.checkout_slot, "free");
+});
+
+delegateTest("crash-before-spawn delegate followed by cancellation clears cleanly once runner exit is verified", async t => {
+	const f = await delegateFactoryFixture(
+		t,
+		[
+			{ kind: "delegate", node_id: "producer", sub_task: "hang", delegate: { harness: "claude", inactivity_s: 30 } },
+			{ kind: "delegate", node_id: "consumer", sub_task: "wait", depends_on: ["producer"], delegate: { harness: "claude" } },
+		],
+		sessionDir => ({ sessionDir, hang: true, lines: [JSON.stringify({ type: "result", subtype: "success", summary: "done" })], exitCode: 0 }),
+	);
+	const [producer, consumer] = f.manifest.pane_manifest;
+	await waitForCondition(() => existsSync(readyPath(f.sessionDir, consumer.instance_id)) && existsSync(commandProcessGroupPath(f.sessionDir, producer.instance_id)), "runners did not reach ready state");
+	const consumerReady = parseWorkerReady(readJson(readyPath(f.sessionDir, consumer.instance_id)));
+	assert.equal(existsSync(commandProcessGroupPath(f.sessionDir, consumer.instance_id)), false);
+	process.kill(consumerReady.pid, "SIGKILL");
+	await waitForCondition(() => !processAlive(consumerReady), "crashed consumer runner did not exit");
+
+	await f.open()({
+		action: "cancel_run",
+		factory_id: f.factory.factory_id,
+		input_id: f.run.input_id,
+		attempt_id: f.run.attempt_id,
+		task_id: f.run.task_id,
+		authority: f.authority,
+		confirm: async () => true,
+	});
+	const producerReady = parseWorkerReady(readJson(readyPath(f.sessionDir, producer.instance_id)));
+	await waitForCondition(() => existsSync(dispositionPath(f.sessionDir, producer.instance_id)) && !processAlive(producerReady), "producer did not finish cancelling");
+	assert.equal(existsSync(dispositionPath(f.sessionDir, consumer.instance_id)), false);
+	assert.equal(existsSync(commandProcessGroupPath(f.sessionDir, consumer.instance_id)), false);
+
+	const attempt = f.open()({ action: "inspect", factory_id: f.factory.factory_id }).attempts[0];
+	assert.equal(attempt.settlement?.execution_settlement.state, "unknown");
+	assert.deepEqual(attempt.settlement?.resume_risk, []);
+	assert.equal(attempt.clearance_eligibility?.eligible, true, attempt.clearance_eligibility?.reason);
+	assert.equal((await f.open()({ action: "settle_run", factory_id: f.factory.factory_id, authority: f.authority })).settled, false);
+	const cleared = await f.open()({
+		action: "clear_hold",
+		factory_id: f.factory.factory_id,
+		input_id: f.run.input_id,
+		attempt_id: f.run.attempt_id,
+		task_id: f.run.task_id,
+		authority: f.authority,
+		confirm: async () => good,
+	});
+	assert.equal(cleared.cleared, true);
+	assert.equal(f.open()({ action: "inspect", factory_id: f.factory.factory_id }).capacity.checkout_slot, "free");
+});
+
+delegateTest("live delegate with no handle stays unknown risk, while failed dependency yielding blocked settles", async t => {
+	const live = await delegateFactoryFixture(
+		t,
+		[
+			{ kind: "delegate", node_id: "producer", sub_task: "hang", delegate: { harness: "claude", inactivity_s: 30 } },
+			{ kind: "delegate", node_id: "consumer", sub_task: "wait", depends_on: ["producer"], delegate: { harness: "claude" } },
+		],
+		sessionDir => ({ sessionDir, hang: true, lines: [JSON.stringify({ type: "result", subtype: "success", summary: "done" })], exitCode: 0 }),
+	);
+	const [liveProducer, liveConsumer] = live.manifest.pane_manifest;
+	await waitForCondition(() => existsSync(readyPath(live.sessionDir, liveConsumer.instance_id)) && existsSync(commandProcessGroupPath(live.sessionDir, liveProducer.instance_id)), "live fixture did not start");
+	assert.equal(existsSync(commandProcessGroupPath(live.sessionDir, liveConsumer.instance_id)), false);
+	const liveAttempt = live.open()({ action: "inspect", factory_id: live.factory.factory_id }).attempts[0];
+	assert.equal(liveAttempt.settlement?.execution_settlement.state, "unknown");
+	assert.equal(liveAttempt.clearance_eligibility?.eligible, false);
+	assert.match(liveAttempt.clearance_eligibility!.resume_risk.join(";"), new RegExp(`${liveConsumer.instance_id} local execution descendants cannot be verified stopped`));
+	await assert.rejects(() => live.open()({
+		action: "clear_hold",
+		factory_id: live.factory.factory_id,
+		input_id: live.run.input_id,
+		attempt_id: live.run.attempt_id,
+		task_id: live.run.task_id,
+		authority: live.authority,
+		confirm: async () => good,
+	}), /may still resume/);
+
+	// Missing readiness (unknown runner liveness) with no handle also stays fail-closed.
+	const consumerReadyPath = readyPath(live.sessionDir, liveConsumer.instance_id);
+	const consumerReady = parseWorkerReady(readJson(consumerReadyPath));
+	process.kill(consumerReady.pid, "SIGKILL");
+	await waitForCondition(() => !processAlive(consumerReady), "consumer did not exit");
+	rmSync(consumerReadyPath);
+	const unknownAttempt = live.open()({ action: "inspect", factory_id: live.factory.factory_id }).attempts[0];
+	assert.match(unknownAttempt.clearance_eligibility!.resume_risk.join(";"), new RegExp(`${liveConsumer.instance_id} local execution descendants cannot be verified stopped`));
+
+	const blocked = await delegateFactoryFixture(
+		t,
+		[
+			{ kind: "delegate", node_id: "producer", sub_task: "fail", delegate: { harness: "claude" } },
+			{ kind: "delegate", node_id: "consumer", sub_task: "blocked", depends_on: ["producer"], delegate: { harness: "claude" } },
+		],
+		sessionDir => ({ sessionDir, lines: [], exitCode: 0 }),
+	);
+	const [prod, cons] = blocked.manifest.pane_manifest;
+	await waitForCondition(
+		() => existsSync(resultPath(blocked.sessionDir, prod.instance_id)) && existsSync(dispositionPath(blocked.sessionDir, cons.instance_id)),
+		"blocked dependency run did not finish",
+	);
+	const prodReady = parseWorkerReady(readJson(readyPath(blocked.sessionDir, prod.instance_id)));
+	const consReady = parseWorkerReady(readJson(readyPath(blocked.sessionDir, cons.instance_id)));
+	await waitForCondition(() => !processAlive(prodReady) && !processAlive(consReady), "runners did not exit");
+	assert.equal(parseDisposition(readJson(dispositionPath(blocked.sessionDir, cons.instance_id)), expectationFor(blocked.manifest, cons)).state, "blocked");
+	assert.equal(existsSync(commandProcessGroupPath(blocked.sessionDir, cons.instance_id)), false);
+	const blockedAttempt = blocked.open()({ action: "inspect", factory_id: blocked.factory.factory_id }).attempts[0];
+	assert.equal(blockedAttempt.settlement?.execution_settlement.state, "settled", blockedAttempt.settlement?.execution_settlement.reason);
+	assert.deepEqual(blockedAttempt.settlement?.resume_risk, []);
+	assert.equal((await blocked.open()({ action: "settle_run", factory_id: blocked.factory.factory_id, authority: blocked.authority })).settled, true);
+});
+
+delegateTest("unreadable status allows delegate clearance when handles are verified empty, while failing closed on corrupt/unverifiable handles or removed session dir", async t => {
+	const f = await delegateFactoryFixture(
+		t,
+		[{ kind: "delegate", node_id: "external", sub_task: "run", delegate: { harness: "claude" } }],
+		sessionDir => ({ sessionDir, lines: [JSON.stringify({ type: "result", subtype: "success", summary: "ok" })], exitCode: 0 }),
+	);
+	const entry = f.manifest.pane_manifest[0];
+	await waitForCondition(() => existsSync(resultPath(f.sessionDir, entry.instance_id)), "delegate result missing");
+	const ready = parseWorkerReady(readJson(readyPath(f.sessionDir, entry.instance_id)));
+	await waitForCondition(() => !processAlive(ready), "delegate runner did not exit");
+	const pgPath = commandProcessGroupPath(f.sessionDir, entry.instance_id);
+	const handle = parseCommandProcessGroupRecord(readJson(pgPath), expectationFor(f.manifest, entry));
+	assert.equal(executionState(handle), "empty");
+
+	const policy = join(f.sessionDir, "cleanup-policy.json");
+	const clearReq = {
+		action: "clear_hold" as const,
+		factory_id: f.factory.factory_id,
+		input_id: f.run.input_id,
+		attempt_id: f.run.attempt_id,
+		task_id: f.run.task_id,
+		authority: f.authority,
+		confirm: async () => good,
+	};
+	writeFileSync(policy, "{garbage");
+	try {
+		// Unverifiable handle under unreadable status stays fail-closed.
+		atomicJson(pgPath, { ...handle, scope: undefined, descendant_marker: undefined });
+		const unverifiable = f.open()({ action: "inspect", factory_id: f.factory.factory_id }).attempts[0];
+		assert.equal(unverifiable.settlement?.evidence_unreadable, true);
+		assert.equal(unverifiable.clearance_eligibility?.eligible, false);
+		assert.match(unverifiable.clearance_eligibility!.resume_risk.join(";"), /descendants cannot be verified stopped/);
+		await assert.rejects(() => f.open()(clearReq), /may still resume/);
+
+		// Malformed handle under unreadable status stays fail-closed.
+		writeFileSync(pgPath, "{malformed");
+		const malformed = f.open()({ action: "inspect", factory_id: f.factory.factory_id }).attempts[0];
+		assert.equal(malformed.clearance_eligibility?.eligible, false);
+		assert.match(malformed.clearance_eligibility!.resume_risk.join(";"), /descendants cannot be verified stopped/);
+		await assert.rejects(() => f.open()(clearReq), /may still resume/);
+
+		// Restoring the verified-empty handle makes the unreadable-status hold clearable.
+		atomicJson(pgPath, handle);
+		const verifiedEmpty = f.open()({ action: "inspect", factory_id: f.factory.factory_id }).attempts[0];
+		assert.equal(verifiedEmpty.settlement?.evidence_unreadable, true);
+		assert.deepEqual(verifiedEmpty.clearance_eligibility?.resume_risk, []);
+		assert.equal(verifiedEmpty.clearance_eligibility?.eligible, true, verifiedEmpty.clearance_eligibility?.reason);
+
+		// Removed session directory for a delegate run stays non-clearable.
+		const movedDir = `${f.sessionDir}.gone`;
+		renameSync(f.sessionDir, movedDir);
+		try {
+			const missingDir = f.open()({ action: "inspect", factory_id: f.factory.factory_id }).attempts[0];
+			assert.equal(missingDir.clearance_eligibility?.eligible, false);
+			assert.match(missingDir.clearance_eligibility!.resume_risk.join(";"), /descendants cannot be verified stopped/);
+			await assert.rejects(() => f.open()(clearReq), /may still resume/);
+		} finally {
+			renameSync(movedDir, f.sessionDir);
+		}
+
+		assert.equal((await f.open()(clearReq)).cleared, true);
+		assert.equal(f.open()({ action: "inspect", factory_id: f.factory.factory_id }).capacity.checkout_slot, "free");
+	} finally {
+		if (existsSync(policy)) rmSync(policy);
+	}
 });
