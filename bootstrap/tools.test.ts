@@ -11,6 +11,7 @@ import type { ExecResult } from "./lifecycle.ts";
 import { handoffClaimPath, handoffId, handoffOfferPath, inputDigest } from "./handoff.ts";
 import { atomicJson, completionRecord, dispositionPath, dispositionRecord, readJson, readyPath, resultPath, SessionStore, type BootstrapManifest, type WorkerConfig } from "./session-store.ts";
 import { steeringNotePath } from "./steering.ts";
+import { writeScopePath } from "./write-scope.ts";
 import { BootstrapService } from "./lifecycle.ts";
 import { createManagerAuthority, defaultFactoryStorePath, factoryOperations } from "../factory/operations.ts";
 import { notification, workerFromConfig } from "./test-support/chain-fixture.ts";
@@ -3438,9 +3439,11 @@ test("bootstrap_status auto_report defaults and factory-managed refusals", async
 	assert.equal(blocking.details.status, "cleaned");
 	assert.equal(blocking.details.auto_report, true);
 	assert.equal(existsSync(join(cleanCfg.session_dir, "report.json")), true);
-	assert.match(text(blocking), /cleaned up automatically.*report saved at .*report\.json/i);
+	const reportJsonPath = join(cleanCfg.session_dir, "report.json");
+	assert.match(text(blocking), /cleaned up automatically; report saved automatically\./i);
 	assert.doesNotMatch(text(blocking), /Use bootstrap_report/);
 	assert.match(text(blocking), /Report saved:/);
+	assert.equal(text(blocking).split(reportJsonPath).length - 1, 1, `report.json path must appear exactly once, got:\n${text(blocking)}`);
 	assert.match(text(blocking), /Clean review/);
 	assert.doesNotMatch(text(blocking), /^- only \(persona reviewer\): success — Clean review/m, "auto_report digest must not duplicate per-node result lines already in agent states");
 	assert.match(text(blocking), /next: Check deployment logs/, "omitResults must preserve report-only next_steps");
@@ -3450,14 +3453,14 @@ test("bootstrap_status auto_report defaults and factory-managed refusals", async
 	assert.match(text(blocking), /Node counts \(upstream-index\.json, report-only\): only/);
 
 	// Second blocking call is a no-op on disk and preserves report.json + any existing report.md.
-	const reportJsonPath = join(cleanCfg.session_dir, "report.json");
 	const reportJsonBefore = readFileSync(reportJsonPath, "utf8");
 	const again = await f.call("bootstrap_status", { task_id: cleanId, auto_report: true });
 	assert.equal(again.isError, undefined, text(again));
 	assert.equal(again.details.auto_report, true);
 	assert.equal(again.details.report_already_existed, true);
 	assert.equal(readFileSync(reportJsonPath, "utf8"), reportJsonBefore, "second auto_report must not rewrite report.json");
-	assert.match(text(again), /cleaned up automatically.*existing report preserved at .*report\.json/i);
+	assert.match(text(again), /cleaned up automatically; existing report preserved\./i);
+	assert.equal(text(again).split(reportJsonPath).length - 1, 1, `report.json path must appear exactly once on repeat, got:\n${text(again)}`);
 	assert.doesNotMatch(text(again), /Use bootstrap_report/);
 	assert.doesNotMatch(text(again), /^- only \(persona reviewer\): success — Clean review/m, "matching existing report must not duplicate per-node result lines");
 	assert.match(text(again), /next: Check deployment logs/);
@@ -3791,4 +3794,113 @@ test("dry_run shortens per-agent extension paths to filenames", async t => {
 	assert.equal(dry.isError, undefined, text(dry));
 	assert.match(text(dry), /extensions my-custom-ext\.ts/);
 	assert.doesNotMatch(text(dry), new RegExp(extPath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+});
+
+test("dry_run disambiguates colliding extension basenames using relative paths", async t => {
+	const f = loaded(t, "provider/model");
+	const extA = join(f.cwd, "extensions", "a", "index.ts");
+	const extB = join(f.cwd, "extensions", "b", "index.ts");
+	const extC = join(f.cwd, "extensions", "unique.ts");
+	mkdirSync(dirname(extA), { recursive: true });
+	mkdirSync(dirname(extB), { recursive: true });
+	writeFileSync(extA, "export default function () {}\n");
+	writeFileSync(extB, "export default function () {}\n");
+	writeFileSync(extC, "export default function () {}\n");
+	writeFileSync(
+		join(f.cwd, ".pi", "agents", "collide-worker.md"),
+		"---\nname: collide-worker\ntools: read\nextensions: ./extensions/a/index.ts, ./extensions/b/index.ts, ./extensions/unique.ts\n---\nRun.\n",
+	);
+	const dry = await f.call("bootstrap_generate", {
+		topology: "team",
+		task: "Extension basename collision",
+		project_cwd: f.cwd,
+		dry_run: true,
+		agents: [{ node_id: "w1", persona: "collide-worker", sub_task: "Check" }],
+	});
+	assert.equal(dry.isError, undefined, text(dry));
+	assert.match(text(dry), /extensions extensions\/a\/index\.ts, extensions\/b\/index\.ts, unique\.ts/);
+});
+
+test("bootstrap_status deduplicates identical unknown write_scope reasons across multiple nodes", async t => {
+	const previousHerdr = { HERDR_ENV: process.env.HERDR_ENV, HERDR_PANE_ID: process.env.HERDR_PANE_ID };
+	t.after(() => {
+		for (const [key, value] of Object.entries(previousHerdr)) {
+			if (value === undefined) delete process.env[key]; else process.env[key] = value;
+		}
+	});
+	process.env.HERDR_ENV = "1";
+	process.env.HERDR_PANE_ID = "dispatcher";
+	let tabSeq = 0;
+	const tabs: Array<{ tab_id: string; pane_id: string; terminal_id: string; label: string }> = [];
+	const f = loaded(t, "provider/model", (_command, args) => {
+		const ok = (result: unknown) => ({ code: 0, stdout: JSON.stringify({ result }), stderr: "" });
+		if (args[0] === "pane" && args[1] === "get") return ok({ pane: { workspace_id: "w" } });
+		if (args[0] === "tab" && args[1] === "create") {
+			const id = String(++tabSeq);
+			const tab = { tab_id: id, pane_id: id, terminal_id: id, label: args[args.indexOf("--label") + 1] };
+			tabs.push(tab);
+			return ok({ tab, root_pane: tab });
+		}
+		if (args[0] === "pane" && args[1] === "run") {
+			const tab = tabs.find(item => item.pane_id === args[2])!;
+			const [task_id, instance_id] = tab.label.split(":");
+			const dir = join(f.cwd, ".pi", "agent-sessions", task_id);
+			const cfg = readJson<WorkerConfig>(join(dir, `${instance_id}.config.json`));
+			const ready = { task_id, token: cfg.token, instance_id, name: instance_id, pid: process.pid, session_id: instance_id, endpoint: "/unused", model: "provider/model" };
+			const registry = join(cfg.coms_dir, "projects", cfg.coms_project, "agents");
+			mkdirSync(registry, { recursive: true });
+			atomicJson(join(registry, `${instance_id}.json`), ready);
+			atomicJson(readyPath(dir, instance_id), ready);
+			return ok({});
+		}
+		if (args[0] === "api" && args[1] === "snapshot") return ok({ workspaces: [{ workspace_id: "w" }], tabs, panes: tabs });
+		if (args[0] === "tab" && args[1] === "close") return ok({});
+		return { code: 1, stdout: "", stderr: `unexpected ${args.join(" ")}` };
+	});
+	const launch = await f.call("bootstrap_generate", {
+		topology: "team",
+		task: "Write scope dedup through bootstrap_status",
+		project_cwd: f.cwd,
+		request_id: "ws-dedup-status",
+		agents: [
+			{ node_id: "one", persona: "reviewer", write_paths: ["src/one/**"], sub_task: "Check one" },
+			{ node_id: "two", persona: "reviewer", write_paths: ["src/two/**"], sub_task: "Check two" },
+		],
+	});
+	assert.equal(launch.isError, undefined, text(launch));
+	const taskId = launch.details.task_id as string;
+	const sharedReason = "before snapshot incomplete (Snapshot exceeded 536870912 bytes)";
+	const sessionDir = join(f.cwd, ".pi", "agent-sessions", taskId);
+	const manifest = readJson<BootstrapManifest>(join(sessionDir, "manifest.json"));
+	for (const entry of manifest.pane_manifest) {
+		const cfg = readJson<WorkerConfig>(join(sessionDir, `${entry.instance_id}.config.json`));
+		atomicJson(resultPath(cfg.session_dir, cfg.instance_id), completionRecord(cfg, {
+			node_id: entry.node_id, agent_name: "reviewer", status: "success", summary: "ok", detail: "",
+		}, "not_required", new Date().toISOString()));
+		atomicJson(writeScopePath(cfg.session_dir, cfg.instance_id), {
+			version: 1,
+			key: cfg.instance_id,
+			instance_id: entry.instance_id,
+			attempt_id: `${entry.instance_id}.1`,
+			before_complete: false,
+			after_complete: true,
+			assessment: {
+				version: 1,
+				status: "unknown",
+				mode: "warning_only",
+				reason: sharedReason,
+				allowed_paths: entry.node_id === "one" ? ["src/one/**"] : ["src/two/**"],
+				attributable: false,
+				changed_paths: [],
+				violations: [],
+			},
+		});
+	}
+	const res = await f.call("bootstrap_status", { task_id: taskId });
+	assert.equal(res.isError, undefined, text(res));
+	const rendered = text(res);
+	assert.equal(rendered.split(sharedReason).length - 1, 1, `shared write_scope reason must appear exactly once, got:\n${rendered}`);
+	assert.match(rendered, /Write scope \(2 nodes: one, two\): unknown \(before snapshot incomplete \(Snapshot exceeded 536870912 bytes\); mode=warning_only\)/);
+	assert.match(rendered, /- a1-one \(one, persona reviewer\):.*\[write_scope: unknown; mode=warning_only\]/);
+	assert.match(rendered, /- a2-two \(two, persona reviewer\):.*\[write_scope: unknown; mode=warning_only\]/);
 });

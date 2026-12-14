@@ -1615,6 +1615,11 @@ test("reportResultsMatchAgents treats not-executed report entries as matching ev
 		matching[1],
 	];
 	assert.equal(reportResultsMatchAgents(customSummary, agents), false);
+	const duplicateNode = [
+		matching[0],
+		{ ...matching[0] },
+	];
+	assert.equal(reportResultsMatchAgents(duplicateNode, agents), false);
 });
 
 test("oversized checkout fails fast as unknown in write-scope capture without reading or hashing files", t => {

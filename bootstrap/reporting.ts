@@ -1,4 +1,4 @@
-import { basename } from "node:path";
+import { basename, relative } from "node:path";
 import { attemptNumber } from "./review-plan.ts";
 import type { NodeAttemptCount } from "./contracts.ts";
 import { formatLearnedConstraintsSummary, type LearnedConstraintsSummary } from "./constraints.ts";
@@ -11,6 +11,7 @@ import { nodeIdentity, nodeLabel, type BootstrapManifest, type CommandEvidence, 
 import type { AgentState, CancelResult, PlanPreview, SteeringProjection } from "./lifecycle.ts";
 import type { HandoffView } from "./handoff.ts";
 import type { RecoveryReport } from "./recovery.ts";
+import type { AutoReportResult } from "./repair-cleanup.ts";
 import type { DelegateEvidence } from "./delegate-evidence.ts";
 
 /** Working agents with no model/tool activity for this long are flagged; nothing is killed automatically. */
@@ -376,13 +377,16 @@ function formatAuditBadge(result: ReportEntry): string {
 	return parts.length ? ` [audit: ${parts.join("; ")}]` : "";
 }
 
-/** True when every report entry matches the corresponding agent state (skipping generated summary text for not-executed entries). */
+/** True when every report entry matches a distinct corresponding agent state (skipping generated summary text for not-executed entries). */
 export function reportResultsMatchAgents(results: ReportEntry[], agents: AgentState[]): boolean {
 	if (results.length !== agents.length) return false;
 	const byNode = new Map(agents.map(agent => [agent.node_id, agent]));
+	const seen = new Set<string>();
 	const norm = (value?: string) => (value ?? "").replace(/\s+/g, " ").trim();
 	return results.every(result => {
-		const agent = result.node_id ? byNode.get(result.node_id) : undefined;
+		if (!result.node_id || seen.has(result.node_id)) return false;
+		seen.add(result.node_id);
+		const agent = byNode.get(result.node_id);
 		if (!agent) return false;
 		if (agent.execution !== entryState(result)) return false;
 		if (isNotExecutedEntry(result)) return true;
@@ -516,6 +520,19 @@ export function formatRunOutcome(outcome: RunOutcome, agents: AgentState[], esca
 		(escLine ? `\n${escLine}` : "");
 }
 
+function formatExtensionNames(extensions: string[], projectCwd: string): string {
+	const counts = new Map<string, number>();
+	for (const ext of extensions) {
+		const name = basename(ext);
+		counts.set(name, (counts.get(name) ?? 0) + 1);
+	}
+	return extensions.map(ext => {
+		const name = basename(ext);
+		if ((counts.get(name) ?? 0) <= 1) return name;
+		return relative(projectCwd, ext) || ext;
+	}).join(", ");
+}
+
 /** Dry-run preview: everything that would be launched, so mistakes surface before tabs exist. */
 export function formatPlan(plan: PlanPreview, width = 100): string {
 	const collabNote = plan.collaboration_mode === "legacy"
@@ -609,7 +626,7 @@ export function formatPlan(plan: PlanPreview, width = 100): string {
 			? `- ${agent.instance_id}${agent.step ? ` (step ${agent.step})` : ""}: node ${agent.node_id}, command ${JSON.stringify(agent.command)}${agent.args?.length ? ` args ${JSON.stringify(agent.args)}` : ""}` +
 				`\n  working_directory ${agent.working_directory}`
 			: `- ${agent.instance_id}${agent.step ? ` (step ${agent.step})` : ""}: ${agent.node_id.toLowerCase() === (agent.persona_name ?? agent.node_id).toLowerCase() ? "" : `node ${agent.node_id}, `}persona ${agent.persona_name}${agent.persona_source ? ` [${agent.persona_source}]` : ""}` +
-				`\n  model ${agent.model}; thinking ${agent.thinking ?? "(default)"}; tools ${(agent.tools ?? []).join(", ") || "(unrestricted)"}${agent.extensions?.length ? `; extensions ${agent.extensions.map(ext => basename(ext)).join(", ")}` : ""}` +
+				`\n  model ${agent.model}; thinking ${agent.thinking ?? "(default)"}; tools ${(agent.tools ?? []).join(", ") || "(unrestricted)"}${agent.extensions?.length ? `; extensions ${formatExtensionNames(agent.extensions, plan.project_cwd)}` : ""}` +
 				`; allowed skills: ${agent.allowed_skills === undefined ? "all" : agent.allowed_skills.join(", ") || "none"}` +
 				`${agent.inherit_extensions || agent.inherit_mcp || agent.inherit_skills ? `; inherit: ${[agent.inherit_extensions ? "extensions" : "", agent.inherit_mcp ? "mcp" : "", agent.inherit_skills ? "skills" : ""].filter(Boolean).join(", ")}` : ""}` +
 				`${agent.context_files === false ? "; context_files: disabled" : ""}`) +
@@ -678,7 +695,7 @@ export function formatRecovery(report: RecoveryReport): string {
 
 export function formatAutomaticCleanup(
 	manifest: BootstrapManifest,
-	autoReport?: { already_existed?: boolean; report_json?: string; report_error?: string },
+	autoReport?: AutoReportResult,
 ): string | undefined {
 	if (manifest.cleanup_trigger !== "auto") return;
 	if (manifest.cleanup_errors?.length) {
@@ -687,8 +704,8 @@ export function formatAutomaticCleanup(
 	if (manifest.status === "cleaned") {
 		if (autoReport && !autoReport.report_error && autoReport.report_json) {
 			return autoReport.already_existed
-				? `Run succeeded and was cleaned up automatically; existing report preserved at ${autoReport.report_json}.`
-				: `Run succeeded and was cleaned up automatically; report saved at ${autoReport.report_json}.`;
+				? "Run succeeded and was cleaned up automatically; existing report preserved."
+				: "Run succeeded and was cleaned up automatically; report saved automatically.";
 		}
 		return "Run succeeded and was cleaned up automatically. Use bootstrap_report to read the retained results.";
 	}

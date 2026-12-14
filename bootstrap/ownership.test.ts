@@ -125,7 +125,7 @@ test("computeOwnershipSchedule keeps readers and disjoint writers concurrent and
 	]);
 });
 
-test("dry-run plan reports shared_cwd strategy, read/write ownership, serialization waits, and advisory contract without creating worktrees", async t => {
+test("dry-run plan reports shared_cwd strategy, read/write ownership, and serialization waits without creating worktrees", async t => {
 	const f = serviceFixture(t);
 	const request: GenerateRequest = {
 		topology: "team",
@@ -148,7 +148,7 @@ test("dry-run plan reports shared_cwd strategy, read/write ownership, serializat
 
 	const preview = formatPlan(plan);
 	assert.match(preview, /shared_cwd/);
-	assert.match(preview, /advisory/i);
+	assert.doesNotMatch(preview, /advisory/i);
 	assert.doesNotMatch(preview, /sandbox/i);
 	assert.match(preview, /read_paths: src\/types\.ts/);
 	assert.match(preview, /write_paths: src\/api\.ts/);
