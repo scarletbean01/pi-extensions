@@ -116,6 +116,7 @@ export interface NotExecutedEntry {
 /** One node's line in a report: its worker's result (with the execution state it amounts to), or the record that it did not execute. */
 export type ReportEntry = ((BootstrapResult & { execution_state?: ExecutionState; execution_reason?: string; causes?: CauseRef[] }) | NotExecutedEntry) & {
 	kind?: NodeKind;
+	delegate_evidence?: DelegateEvidence;
 	review_history?: ReportReviewHistory;
 	risk_lane?: RiskLaneAssessment;
 	write_scope?: WriteScopeAssessment;

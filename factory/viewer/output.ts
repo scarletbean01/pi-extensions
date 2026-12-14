@@ -1,6 +1,7 @@
 import { join } from "node:path";
 import type { Inspection, ReleasedFactoryRun } from "../operations.ts";
 import type { ExecutionState } from "../../bootstrap/outcomes.ts";
+import type { DelegateEvidence } from "../../bootstrap/delegate-evidence.ts";
 import {
 	assertTaskId,
 	parseManifest,
@@ -297,6 +298,37 @@ function buildBoundedList<T, U>(raw: readonly T[] | undefined, maxItems: number,
 		total_count: raw.length,
 		omitted_count: omitted,
 		...(omitted > 0 ? { omitted_marker: itemsOmittedMarker(omitted) } : {}),
+	};
+}
+
+function projectAttemptDelegate(
+	ev: DelegateEvidence | undefined,
+	blockedPaths: readonly string[],
+	artifactMatcher?: ArtifactRedactionMatcher,
+) {
+	if (!ev) return undefined;
+	const sanitizeNullable = (value: string | null) => value === null
+		? null
+		: sanitizeOutputText(value, 128, blockedPaths, artifactMatcher);
+	const bypass = ev.permission_posture === "bypass" || ev.unbounded_external_effects === true;
+	const transcriptPath = sanitizeOutputText(ev.transcript_path, 256, blockedPaths, artifactMatcher);
+	return {
+		harness: ev.harness,
+		cli_version: sanitizeNullable(ev.cli_version),
+		session_id: sanitizeNullable(ev.session_id),
+		permission_posture: ev.permission_posture,
+		...(bypass ? { unbounded_external_effects: true as const } : {}),
+		error_class: ev.error_class,
+		transcript_path: transcriptPath,
+		transcript_sha256: ev.transcript_sha256,
+		usage: {
+			input_tokens: ev.usage.input_tokens,
+			cached_input_tokens: ev.usage.cached_input_tokens,
+			cache_write_tokens: ev.usage.cache_write_tokens,
+			output_tokens: ev.usage.output_tokens,
+			model: sanitizeNullable(ev.usage.model),
+			model_source: ev.usage.model_source,
+		},
 	};
 }
 
@@ -765,6 +797,7 @@ function projectAttemptFromObservation(
 		);
 		const causes = projectScrubbedCauses(obs.raw_causes ?? obs.causes, blockedPaths, sharedArtifactMatcher);
 		const command = projectAttemptCommand(disp.command_evidence, blockedPaths, sharedArtifactMatcher);
+		const delegate = projectAttemptDelegate(disp.delegate_evidence, blockedPaths, sharedArtifactMatcher);
 		const recordedAt = validateIsoTimestamp(disp.recorded_at);
 		const extras = {
 			disposition_state: disp.state,
@@ -772,6 +805,7 @@ function projectAttemptFromObservation(
 			...(causes ? { causes } : {}),
 			...(recordedAt ? { recorded_at: recordedAt } : {}),
 			...(command ? { command } : {}),
+			...(delegate ? { delegate } : {}),
 		};
 		if (obs.handoff_error || disp.state === "needs_attention") {
 			return unavailable(
@@ -810,6 +844,7 @@ function projectAttemptFromObservation(
 			sanitizeOutputText(typeof s === "string" ? s : "", OUTPUT_LIST_ITEM_MAX_CHARS, blockedPaths, artifactMatcher),
 		);
 		const command = projectAttemptCommand(res.command_evidence, blockedPaths, artifactMatcher);
+		const delegate = projectAttemptDelegate(record.delegate_evidence, blockedPaths, artifactMatcher);
 		let outputsText: string | undefined;
 		if (res.outputs !== undefined) {
 			try {
@@ -845,6 +880,7 @@ function projectAttemptFromObservation(
 			...(warnings ? { warnings } : {}),
 			...(nextSteps ? { next_steps: nextSteps } : {}),
 			...(command ? { command } : {}),
+			...(delegate ? { delegate } : {}),
 			...(outputsText !== undefined ? { outputs_text: outputsText } : {}),
 			...(artifacts ? { artifacts } : {}),
 			...(completedAt ? { completed_at: completedAt } : {}),

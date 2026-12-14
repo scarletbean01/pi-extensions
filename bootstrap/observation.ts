@@ -87,6 +87,7 @@ import {
 	applyIntraRunConcurrencyAttribution, readWriteScopeBeforeSafe, readWriteScopeRecordSafe,
 	writeScopeModeOf, type WriteScopeAssessment,
 } from "./write-scope.ts";
+import type { DelegateEvidence } from "./delegate-evidence.ts";
 
 /** One agent's observable state, derived from durable files only (never from Herdr idle status). */
 export interface AgentState {
@@ -95,6 +96,7 @@ export interface AgentState {
 	args?: string[];
 	working_directory?: string;
 	command_evidence?: CommandEvidence;
+	delegate_evidence?: DelegateEvidence;
 	node_id: string;
 	persona_name: string;
 	attempt_id?: string;
@@ -1586,6 +1588,7 @@ export function observeRunStatus(
 			state.execution = executionFromResult(completion.result.status).state; state.execution_reason = completion.result.summary;
 			state.result_status = completion.result.status; state.summary = completion.result.summary; state.delivery = completion.delivery;
 			if (completion.result.command_evidence) state.command_evidence = completion.result.command_evidence;
+			if (completion.delegate_evidence) state.delegate_evidence = completion.delegate_evidence;
 			state.usage = readCompletionUsage(completion, entry.kind);
 			if (state.state !== "closed") state.state = "done";
 			let routes: Array<{ instance: string; attempt: number }> = outboundTargets.map(instance => ({ instance, attempt: 1 }));
@@ -1877,6 +1880,7 @@ export function observeRunStatus(
 			if (state.task_timeout_ms !== undefined) state.deadline_exceeded = false;
 			state.execution = disposition.state; state.execution_causes = disposition.causes; state.execution_reason = disposition.reason;
 			if (disposition.command_evidence) state.command_evidence = disposition.command_evidence;
+			if (disposition.delegate_evidence) state.delegate_evidence = disposition.delegate_evidence;
 			if (disposition.state === "needs_attention") {
 				state.error ??= disposition.reason;
 				workerErrors.push(`${label}: needs attention: ${disposition.reason}`);
@@ -2565,12 +2569,13 @@ export function assembleReportEntries(
 		const savedState = observed?.result_status ? executionFromResult(observed.result_status).state : reportedState;
 		return {
 			...result, agent_name: result.agent_name ?? entry.persona_name, node_id: entry.node_id,
-			...(entry.kind === "command" ? { kind: "command" as const } : {}),
+			...(entry.kind === "command" ? { kind: "command" as const } : entry.kind === "delegate" ? { kind: "delegate" as const } : {}),
 			execution_state: observed?.execution ?? reportedState,
 			...(observed?.execution_reason && observed.execution !== savedState ? { execution_reason: observed.execution_reason } : {}),
 			...(observed?.execution_causes.length ? { causes: observed.execution_causes } : {}),
 			...(undeliveredEdges.length ? { undelivered_edges: undeliveredEdges } : {}),
 			...(observedAgent?.command_evidence ? { command_evidence: observedAgent.command_evidence } : {}),
+			...(observedAgent?.delegate_evidence ? { delegate_evidence: observedAgent.delegate_evidence } : {}),
 			...(observedAgent?.risk_lane ? { risk_lane: observedAgent.risk_lane } : {}),
 			...(observedAgent?.write_scope ? { write_scope: observedAgent.write_scope } : {}),
 			...(observedAgent?.usage ? { usage: observedAgent.usage } : {}),
@@ -2580,7 +2585,7 @@ export function assembleReportEntries(
 	for (const [entry, agent] of notExecuted) {
 		const state = agent.execution as NotExecutedEntry["status"];
 		collected.push({
-			...(entry.kind === "command" ? { kind: "command" as const } : {}),
+			...(entry.kind === "command" ? { kind: "command" as const } : entry.kind === "delegate" ? { kind: "delegate" as const } : {}),
 			agent_name: entry.persona_name,
 			node_id: entry.node_id,
 			status: state,
@@ -2589,6 +2594,7 @@ export function assembleReportEntries(
 			execution_state: state,
 			causes: agent.execution_causes,
 			...(agent.command_evidence ? { command_evidence: agent.command_evidence } : {}),
+			...(agent.delegate_evidence ? { delegate_evidence: agent.delegate_evidence } : {}),
 			...(agent.risk_lane ? { risk_lane: agent.risk_lane } : {}),
 			...(agent.write_scope ? { write_scope: agent.write_scope } : {}),
 		});

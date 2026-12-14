@@ -10,6 +10,7 @@ import { nodeIdentity, nodeLabel, type BootstrapManifest, type CommandEvidence, 
 import type { AgentState, CancelResult, PlanPreview, SteeringProjection } from "./lifecycle.ts";
 import type { HandoffView } from "./handoff.ts";
 import type { RecoveryReport } from "./recovery.ts";
+import type { DelegateEvidence } from "./delegate-evidence.ts";
 
 /** Working agents with no model/tool activity for this long are flagged; nothing is killed automatically. */
 export const STALL_MS = 10 * 60_000;
@@ -105,6 +106,55 @@ function commandEvidenceBadge(ev?: CommandEvidence, cmd?: string, wd?: string): 
 	return ` [${extras.join("; ")}]`;
 }
 
+function isBypassDelegate(ev: DelegateEvidence): boolean {
+	return ev.permission_posture === "bypass" || ev.unbounded_external_effects === true;
+}
+
+function formatDelegateCacheHit(usage: DelegateEvidence["usage"]): string | undefined {
+	if (usage.input_tokens === null || usage.cached_input_tokens === null) return undefined;
+	const total = usage.input_tokens + usage.cached_input_tokens;
+	if (total <= 0) return undefined;
+	return `${Math.round((usage.cached_input_tokens / total) * 100)}%`;
+}
+
+function formatDelegateUsage(usage: DelegateEvidence["usage"]): string {
+	const count = (value: number | null) => value === null ? "unavailable" : String(value);
+	const model = usage.model === null
+		? "unavailable"
+		: `${usage.model}${usage.model_source ? ` (${usage.model_source})` : ""}`;
+	const cacheHit = formatDelegateCacheHit(usage);
+	return [
+		`input=${count(usage.input_tokens)}`,
+		`cached_input=${count(usage.cached_input_tokens)}`,
+		`cache_write=${count(usage.cache_write_tokens)}`,
+		`output=${count(usage.output_tokens)}`,
+		`model=${model}`,
+		...(cacheHit ? [`cache_hit=${cacheHit}`] : []),
+	].join(", ");
+}
+
+function delegateEvidenceBadge(ev: DelegateEvidence): string {
+	const extras = [
+		`delegate=${ev.harness}`,
+		`cli_version=${ev.cli_version ?? "unavailable"}`,
+		`posture=${ev.permission_posture}${isBypassDelegate(ev) ? " (unbounded external effects)" : ""}`,
+		`error_class=${ev.error_class ?? "none"}`,
+		...(ev.session_id ? [`session_id=${clip(ev.session_id, 80)}`] : []),
+		`transcript=${clip(ev.transcript_path, 120)} (sha256=${ev.transcript_sha256})`,
+		`usage: ${formatDelegateUsage(ev.usage)}`,
+	];
+	return ` [${extras.join("; ")}]`;
+}
+
+function formatDelegateEvidenceLines(ev: DelegateEvidence): string[] {
+	const bypassNote = isBypassDelegate(ev) ? " — unbounded external effects" : "";
+	return [
+		`Delegate: harness=${ev.harness}; cli_version=${ev.cli_version ?? "unavailable"}; posture=${ev.permission_posture}${bypassNote}${ev.session_id ? `; session_id=${ev.session_id}` : ""}; error_class=${ev.error_class ?? "none"}`,
+		`Transcript: ${ev.transcript_path} (sha256=${ev.transcript_sha256})`,
+		`Usage: ${formatDelegateUsage(ev.usage)}`,
+	];
+}
+
 function ownershipHolderText(holder: NonNullable<AgentState["ownership_waiting_on"]>[number], uncertain: boolean): string {
 	if (holder.human_wait_node_id) {
 		const reason = holder.human_wait_node_id === holder.node_id
@@ -186,12 +236,13 @@ export function formatAgentStates(agents: AgentState[], topology?: BootstrapMani
 		const cmdBadge = agent.kind === "command" || agent.command_evidence
 			? commandEvidenceBadge(agent.command_evidence, agent.command, agent.working_directory)
 			: "";
+		const delegateBadge = agent.delegate_evidence ? delegateEvidenceBadge(agent.delegate_evidence) : "";
 		const laneBadge = agent.risk_lane ? ` [lane: ${formatRiskLaneSummary(agent.risk_lane)}]` : "";
 		const writeScopeBadge = agent.write_scope ? ` [write_scope: ${formatWriteScopeSummary(agent.write_scope)}]` : "";
 		const steeringBadge = agent.pending_steering || agent.consumed_steering
 			? ` [steering: ${agent.pending_steering ?? 0} pending, ${agent.consumed_steering ?? 0} consumed]`
 			: "";
-		return `- ${agent.instance_id} (${nodeIdentity(agent)}): ${agent.state}${heartbeat}${liveness}${wait}${duration}${cancelling}${outcome}${delivery}${handoffs}${edgeStates}${joinSummary}${checks}${agent.error ? ` — ${clip(agent.error)}` : ""}${reason} [execution ${agent.execution}${why}]${cmdBadge}${evidence}${ownership}${attempt}${unreviewed}${agent.last_verdict ? ` [last verdict: ${clip(agent.last_verdict)}]` : ""}${laneBadge}${writeScopeBadge}${steeringBadge}`;
+		return `- ${agent.instance_id} (${nodeIdentity(agent)}): ${agent.state}${heartbeat}${liveness}${wait}${duration}${cancelling}${outcome}${delivery}${handoffs}${edgeStates}${joinSummary}${checks}${agent.error ? ` — ${clip(agent.error)}` : ""}${reason} [execution ${agent.execution}${why}]${cmdBadge}${delegateBadge}${evidence}${ownership}${attempt}${unreviewed}${agent.last_verdict ? ` [last verdict: ${clip(agent.last_verdict)}]` : ""}${laneBadge}${writeScopeBadge}${steeringBadge}`;
 	}).join("\n");
 }
 
@@ -319,10 +370,11 @@ export function formatReportDigest(results: ReportEntry[], options: { runOutcome
 			const undelivered = result.undelivered_edges?.length ? ` [undelivered: ${result.undelivered_edges.map(edge => `${edge.destination} — ${clip(edge.reason, 120)}`).join("; ")}]` : "";
 			const next = "next_steps" in result && result.next_steps?.length ? ` (next: ${clip(result.next_steps.join("; "), 160)})` : "";
 			const cmdBadge = result.command_evidence ? commandEvidenceBadge(result.command_evidence) : "";
+			const delegateBadge = result.delegate_evidence ? delegateEvidenceBadge(result.delegate_evidence) : "";
 			const laneBadge = result.risk_lane ? ` [lane: ${formatRiskLaneSummary(result.risk_lane)}]` : "";
 			const writeScopeBadge = result.write_scope ? ` [write_scope: ${formatWriteScopeSummary(result.write_scope)}]` : "";
 			const auditBadge = formatAuditBadge(result);
-			return `- ${resultLabel(result)}: ${reportStatus(result)} — ${clip(result.summary)}${reason ? ` — ${clip(reason)}` : ""}${causes}${cmdBadge}${undelivered}${next}${laneBadge}${writeScopeBadge}${auditBadge}`;
+			return `- ${resultLabel(result)}: ${reportStatus(result)} — ${clip(result.summary)}${reason ? ` — ${clip(reason)}` : ""}${causes}${cmdBadge}${delegateBadge}${undelivered}${next}${laneBadge}${writeScopeBadge}${auditBadge}`;
 		}),
 		...results.filter(result => result.review_history).flatMap(result => [
 			`Attempts for ${resultLabel(result)}:`, ...formatReviewHistory(result),
@@ -353,6 +405,7 @@ export function buildMarkdownReport(results: ReportEntry[], nodeCounts?: NodeAtt
 				const ev = result.command_evidence;
 				lines.push(`Command: ${ev.command}${ev.args.length ? ` ${JSON.stringify(ev.args)}` : ""}`, `Working directory: ${ev.working_directory}`, `Exit result: ${exitSummary(ev)} (duration=${ev.duration_ms}ms, stdout=${ev.stdout_bytes}B, stderr=${ev.stderr_bytes}B${ev.process_group_killed ? `, pgid=${ev.process_group_id} killed` : ""}${ev.termination_error ? `, termination_error=${ev.termination_error}` : ""})`);
 			}
+			if (result.delegate_evidence) lines.push(...formatDelegateEvidenceLines(result.delegate_evidence));
 			if (result.causes.length) lines.push("Caused by:", ...result.causes.map(cause => `  - ${causeText(cause)}: ${cause.reason}`));
 			lines.push(...formatReviewHistory(result), "");
 			continue;
@@ -366,6 +419,7 @@ export function buildMarkdownReport(results: ReportEntry[], nodeCounts?: NodeAtt
 			const ev = result.command_evidence;
 			lines.push(`Command: ${ev.command}${ev.args.length ? ` ${JSON.stringify(ev.args)}` : ""}`, `Working directory: ${ev.working_directory}`, `Exit result: ${exitSummary(ev)} (duration=${ev.duration_ms}ms, stdout=${ev.stdout_bytes}B, stderr=${ev.stderr_bytes}B${ev.process_group_killed ? `, pgid=${ev.process_group_id} killed` : ""}${ev.termination_error ? `, termination_error=${ev.termination_error}` : ""})`);
 		}
+		if (result.delegate_evidence) lines.push(...formatDelegateEvidenceLines(result.delegate_evidence));
 		const reason = reportReason(result);
 		if (reason) lines.push(`Execution reason: ${reason}`);
 		if (result.causes?.length) lines.push("Caused by:", ...result.causes.map(cause => `  - ${causeText(cause)}: ${cause.reason}`));

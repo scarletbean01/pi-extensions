@@ -831,6 +831,58 @@ function abortOutputRequest() {
   }
 }
 
+function formatDelegateUsageText(usage) {
+  if (!usage || typeof usage !== "object") return "unavailable";
+  const count = (v) => (typeof v === "number" && Number.isFinite(v) ? String(v) : "unavailable");
+  const model = typeof usage.model === "string" && usage.model
+    ? `${usage.model}${usage.model_source ? ` (${usage.model_source})` : ""}`
+    : "unavailable";
+  const parts = [
+    `input=${count(usage.input_tokens)}`,
+    `cached_input=${count(usage.cached_input_tokens)}`,
+    `cache_write=${count(usage.cache_write_tokens)}`,
+    `output=${count(usage.output_tokens)}`,
+    `model=${model}`,
+  ];
+  if (typeof usage.input_tokens === "number" && typeof usage.cached_input_tokens === "number") {
+    const total = usage.input_tokens + usage.cached_input_tokens;
+    if (total > 0) parts.push(`cache_hit=${Math.round((usage.cached_input_tokens / total) * 100)}%`);
+  }
+  return parts.join(", ");
+}
+
+function renderDelegateOutputSection(del) {
+  const sec = el("div", undefined, { class: "section" });
+  const heading = el("h6", "Delegate ");
+  const isBypass = del.permission_posture === "bypass" || del.unbounded_external_effects === true;
+  if (isBypass) heading.append(statusPill("needs_attention", "Unbounded external effects"));
+  sec.append(heading);
+  const metaDl = el("dl", undefined, { class: "row" });
+  const postureText = isBypass
+    ? `${del.permission_posture} — unbounded external effects`
+    : String(del.permission_posture || "unavailable");
+  const transcriptNode = el("span");
+  if (typeof del.transcript_path === "string" && del.transcript_path) {
+    transcriptNode.append(el("code", del.transcript_path));
+  } else {
+    transcriptNode.append(document.createTextNode("unavailable"));
+  }
+  if (typeof del.transcript_sha256 === "string" && del.transcript_sha256) {
+    transcriptNode.append(document.createTextNode(` (sha256=${del.transcript_sha256})`));
+  }
+  metaDl.append(
+    factItem("Harness", del.harness || "unavailable"),
+    factItem("CLI version", del.cli_version || "unavailable"),
+    factItem("Permission posture", postureText),
+    factItem("Error class", del.error_class || "none"),
+    ...(del.session_id ? [factItem("Session ID", del.session_id)] : []),
+    factItem("Transcript", transcriptNode),
+    factItem("Usage", formatDelegateUsageText(del.usage)),
+  );
+  sec.append(metaDl);
+  return sec;
+}
+
 function renderCommandOutputSection(cmd) {
   const cmdSec = el("div", undefined, { class: "section" });
   cmdSec.append(el("h6", "Command output"));
@@ -994,6 +1046,9 @@ function buildAttemptBodyNodes(att, attKey, ds, existingEntry, nextTrackedDisclo
     if (att.command && typeof att.command === "object") {
       nodes.push(renderCommandOutputSection(att.command));
     }
+    if (att.delegate && typeof att.delegate === "object") {
+      nodes.push(renderDelegateOutputSection(att.delegate));
+    }
 
     if (att.verification && Array.isArray(att.verification.items) && att.verification.items.length > 0) {
       const verSec = el("div", undefined, { class: "section" });
@@ -1127,6 +1182,9 @@ function buildAttemptBodyNodes(att, attKey, ds, existingEntry, nextTrackedDisclo
     }
     if (att.command && typeof att.command === "object") {
       nodes.push(renderCommandOutputSection(att.command));
+    }
+    if (att.delegate && typeof att.delegate === "object") {
+      nodes.push(renderDelegateOutputSection(att.delegate));
     }
     if (typeof att.omitted_characters === "number" && att.omitted_characters > 0) {
       nodes.push(el("p", `… [truncated, ${att.omitted_characters} character${att.omitted_characters === 1 ? "" : "s"} omitted]`, { class: "grey-text text-darken-3" }));
@@ -2446,7 +2504,9 @@ function renderInspectNodeCard(node, isTarget) {
   const title = el("h4", undefined, { class: "card-title" });
   const kindPill = node.kind === "command"
     ? statusPill("active", "command")
-    : (node.kind === "agent" ? statusPill("running", "agent") : statusPill(node.kind));
+    : node.kind === "delegate"
+      ? statusPill("active", "delegate")
+      : (node.kind === "agent" ? statusPill("running", "agent") : statusPill(node.kind));
   title.append(el("span", node.id, { class: "mono" }), document.createTextNode(" "), kindPill);
   cardBody.append(title);
   if (node.kind_explanation) cardBody.append(el("p", node.kind_explanation, { class: "grey-text text-darken-3" }));
@@ -2464,6 +2524,25 @@ function renderInspectNodeCard(node, isTarget) {
       : (node.command && typeof node.command === "object" && node.command.executable
         ? el("code", `${node.command.executable} ${(Array.isArray(node.command.args) ? node.command.args : []).join(" ")}`.trim())
         : statusPill(undefined))),
+    ...(node.delegate && typeof node.delegate === "object"
+      ? [factItem("Delegate", (() => {
+        const d = node.delegate;
+        const wrap = el("span");
+        const parts = [
+          `harness=${d.harness || "unavailable"}`,
+          `posture=${d.permission_posture || "unavailable"}`,
+          `revision=${d.revision || "unavailable"}`,
+          `inactivity_s=${d.inactivity_s ?? "unavailable"}`,
+        ];
+        if (d.model) parts.push(`model=${d.model}`);
+        if (d.effort) parts.push(`effort=${d.effort}`);
+        wrap.append(document.createTextNode(parts.join(", ")));
+        if (d.permission_posture === "bypass" || d.unbounded_external_effects === true) {
+          wrap.append(document.createTextNode(" "), statusPill("needs_attention", "Unbounded external effects"));
+        }
+        return wrap;
+      })())]
+      : []),
   );
 
   const depsNode = isAbsenceObject(node.dependencies)

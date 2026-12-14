@@ -4,12 +4,12 @@
 
 **Blocked by:** 03, 06
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] The report entry for a delegate shows harness, CLI version, posture, error class, transcript reference with digest, and normalized usage; unknown usage fields render as unavailable, never zero.
-- [ ] A bypassed delegate is flagged as having unbounded external effects in reports and in the viewer.
-- [ ] The widget and status tool show a delegate as a normal node without a special-purpose screen; transcript is reachable through existing read-only surfaces.
-- [ ] The viewer adds no mutating controls; the existing read-only guard and web-viewer tests still pass.
-- [ ] Runs without delegates render exactly as before; older manifests load unchanged.
-- [ ] Tests: report output for a successful, failed and bypassed delegate; viewer inspect output for a delegate.
-- [ ] Behavior described in `bootstrap/README.md`, `bootstrap/HOST.md` and `docs/factory-web-viewer.md` is updated where this ticket changes it, and stale claims are removed.
+- [x] The report entry for a delegate shows harness, CLI version, posture, error class, transcript reference with digest, and normalized usage; unknown usage fields render as unavailable, never zero.
+- [x] A bypassed delegate is flagged as having unbounded external effects in reports and in the viewer.
+- [x] The widget and status tool show a delegate as a normal node without a special-purpose screen; transcript is reachable through existing read-only surfaces.
+- [x] The viewer adds no mutating controls; the existing read-only guard and web-viewer tests still pass.
+- [x] Runs without delegates render exactly as before; older manifests load unchanged.
+- [x] Tests: report output for a successful, failed and bypassed delegate; viewer inspect output for a delegate.
+- [x] Behavior described in `bootstrap/README.md`, `bootstrap/HOST.md` and `docs/factory-web-viewer.md` is updated where this ticket changes it, and stale claims are removed.
