@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { detectCodexStoredAuth, probeDelegatePreflight } from "./delegate-adapters.ts";
 import {
 	checkCodexPreflight,
 	CODEX_DELEGATE_CAPABILITIES,
@@ -256,6 +257,98 @@ test("codex preflight checks binary, version floor, and CODEX_API_KEY only witho
 		versionOutput: "codex-cli 0.177.4",
 	});
 	assert.deepEqual(okCodexKey, { ok: true, binaryPath: "/usr/bin/codex", version: "0.177.4" });
+
+	const okStoredAuth = checkCodexPreflight({
+		env: {},
+		binaryPath: "/usr/bin/codex",
+		versionOutput: "codex-cli 0.177.4",
+		storedAuthAvailable: true,
+	});
+	assert.deepEqual(okStoredAuth, { ok: true, binaryPath: "/usr/bin/codex", version: "0.177.4" });
+
+	const openAiWithNoStoredAuth = checkCodexPreflight({
+		env: { OPENAI_API_KEY: "sk-openai-only-secret" },
+		binaryPath: "/usr/bin/codex",
+		versionOutput: "codex-cli 0.177.4",
+		storedAuthAvailable: false,
+	});
+	assert.equal(openAiWithNoStoredAuth.ok, false);
+	if (!openAiWithNoStoredAuth.ok) {
+		assert.match(openAiWithNoStoredAuth.reason, /codex login/);
+		assert.doesNotMatch(openAiWithNoStoredAuth.reason, /OPENAI_API_KEY|sk-openai-only-secret/);
+	}
+});
+
+test("detectCodexStoredAuth and probeDelegatePreflight detect nonempty regular auth.json without symlinks or reading contents", () => {
+	withTempDirs(({ root }) => {
+		const binDir = join(root, "bin");
+		const homeDir = join(root, "home");
+		const codexHome = join(root, "codex-home");
+		mkdirSync(binDir, { recursive: true });
+		mkdirSync(join(homeDir, ".codex"), { recursive: true });
+		mkdirSync(codexHome, { recursive: true });
+
+		const fakeCodex = join(binDir, "codex");
+		writeFileSync(fakeCodex, "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'codex-cli 0.177.4'; exit 0; fi\nexit 0\n", "utf8");
+		chmodSync(fakeCodex, 0o755);
+		const baseEnv = { PATH: `${binDir}:/usr/bin:/bin`, HOME: homeDir };
+
+		// Missing file -> false
+		assert.equal(detectCodexStoredAuth(baseEnv), false);
+		const missing = probeDelegatePreflight("codex", baseEnv);
+		assert.equal(missing.ok, false);
+		if (!missing.ok) assert.match(missing.reason, /codex login/);
+
+		// Empty file -> false
+		const homeAuth = join(homeDir, ".codex", "auth.json");
+		writeFileSync(homeAuth, "", "utf8");
+		assert.equal(detectCodexStoredAuth(baseEnv), false);
+
+		// Nonempty regular file under HOME/.codex -> true (never read/parsed, so arbitrary bytes pass metadata check)
+		writeFileSync(homeAuth, "non-empty-placeholder-do-not-parse", "utf8");
+		assert.equal(detectCodexStoredAuth(baseEnv), true);
+		assert.equal(probeDelegatePreflight("codex", baseEnv).ok, true);
+
+		// Explicit CODEX_HOME overrides HOME/.codex; directory named auth.json -> false
+		const overrideDir = join(codexHome, "auth.json");
+		mkdirSync(overrideDir, { recursive: true });
+		assert.equal(detectCodexStoredAuth({ ...baseEnv, CODEX_HOME: codexHome }), false);
+		rmSync(overrideDir, { recursive: true, force: true });
+
+		// Symlinked auth.json -> false
+		const target = join(root, "secret-target.json");
+		writeFileSync(target, "secret-never-read", "utf8");
+		symlinkSync(target, overrideDir);
+		assert.equal(detectCodexStoredAuth({ ...baseEnv, CODEX_HOME: codexHome }), false);
+		const symlinkRes = probeDelegatePreflight("codex", { ...baseEnv, CODEX_HOME: codexHome });
+		assert.equal(symlinkRes.ok, false);
+		if (!symlinkRes.ok) {
+			assert.doesNotMatch(symlinkRes.reason, /secret-never-read|secret-target/);
+		}
+		rmSync(overrideDir, { force: true });
+
+		// Regular nonempty file under CODEX_HOME -> true
+		writeFileSync(overrideDir, "stored-login-metadata-only", "utf8");
+		assert.equal(detectCodexStoredAuth({ ...baseEnv, CODEX_HOME: codexHome }), true);
+		assert.equal(probeDelegatePreflight("codex", { ...baseEnv, CODEX_HOME: codexHome }).ok, true);
+	});
+});
+
+test("codex invocation propagates non-secret CODEX_HOME when set and omits it when unset", () => {
+	withTempDirs(({ sessionDir, cwd }) => {
+		const cfg = makeConfig({ sessionDir, cwd });
+		const withHome = codexDelegateAdapter.buildInvocation(cfg, makeContext({
+			baseEnv: { PATH: "/usr/bin:/bin", HOME: "/home/tester", CODEX_HOME: "/custom/codex-home", OPENAI_API_KEY: "sk-leak" },
+		}));
+		assert.equal(withHome.env.CODEX_HOME, "/custom/codex-home");
+		assert.equal(withHome.env.HOME, "/home/tester");
+		assert.equal(withHome.env.OPENAI_API_KEY, undefined);
+
+		const withoutHome = codexDelegateAdapter.buildInvocation(cfg, makeContext({
+			baseEnv: { PATH: "/usr/bin:/bin", HOME: "/home/tester" },
+		}));
+		assert.equal(withoutHome.env.CODEX_HOME, undefined);
+	});
 });
 
 test("codex invocation maps scoped read-only, workspace-write, bypass, resume, and env scrubbing", () => {

@@ -1,5 +1,7 @@
 /** Single generic registry mapping delegate harness names to pure adapters and preflight checks. */
 import { execFileSync } from "node:child_process";
+import { lstatSync } from "node:fs";
+import { join } from "node:path";
 import type { DelegateCapabilities, DelegateConfig } from "./delegate-config.ts";
 import { checkClaudePreflight, claudeDelegateAdapter, CLAUDE_DELEGATE_CAPABILITIES, type ClaudePreflightResult } from "./delegate-claude.ts";
 import { checkCodexPreflight, codexDelegateAdapter, CODEX_DELEGATE_CAPABILITIES, type CodexPreflightResult } from "./delegate-codex.ts";
@@ -8,11 +10,34 @@ import { executableOnPath } from "./host.ts";
 
 export type DelegatePreflightResult = ClaudePreflightResult | CodexPreflightResult;
 
+export interface DelegatePreflightProbeInput {
+	env: NodeJS.ProcessEnv;
+	binaryPath: string | undefined;
+	versionOutput: string | undefined;
+	storedAuthAvailable?: boolean;
+}
+
 export interface DelegateHarnessEntry {
 	readonly binary: string;
 	readonly adapter: NodeRunnerAdapter;
 	readonly capabilities: DelegateCapabilities;
-	checkPreflight(input: { env: NodeJS.ProcessEnv; binaryPath: string | undefined; versionOutput: string | undefined }): DelegatePreflightResult;
+	detectStoredAuth?(env: NodeJS.ProcessEnv): boolean;
+	checkPreflight(input: DelegatePreflightProbeInput): DelegatePreflightResult;
+}
+
+/**
+ * Detect whether a nonempty, non-symlink regular file exists at `CODEX_HOME/auth.json`
+ * (or `${HOME}/.codex/auth.json`). Never opens, reads, parses, hashes, or copies file contents.
+ */
+export function detectCodexStoredAuth(env: NodeJS.ProcessEnv): boolean {
+	const codexHome = env.CODEX_HOME?.trim() || (env.HOME?.trim() ? join(env.HOME.trim(), ".codex") : "");
+	if (!codexHome) return false;
+	try {
+		const stat = lstatSync(join(codexHome, "auth.json"));
+		return !stat.isSymbolicLink() && stat.isFile() && stat.size > 0;
+	} catch {
+		return false;
+	}
 }
 
 export const DELEGATE_HARNESS_REGISTRY: Readonly<Record<DelegateConfig["harness"], DelegateHarnessEntry>> = Object.freeze({
@@ -26,6 +51,7 @@ export const DELEGATE_HARNESS_REGISTRY: Readonly<Record<DelegateConfig["harness"
 		binary: "codex",
 		adapter: codexDelegateAdapter,
 		capabilities: CODEX_DELEGATE_CAPABILITIES,
+		detectStoredAuth: detectCodexStoredAuth,
 		checkPreflight: checkCodexPreflight,
 	},
 });
@@ -63,5 +89,6 @@ export function probeDelegatePreflight(harness: DelegateConfig["harness"], env: 
 			versionOutput = undefined;
 		}
 	}
-	return entry.checkPreflight({ env, binaryPath, versionOutput });
+	const storedAuthAvailable = entry.detectStoredAuth ? entry.detectStoredAuth(env) : false;
+	return entry.checkPreflight({ env, binaryPath, versionOutput, storedAuthAvailable });
 }

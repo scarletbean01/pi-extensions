@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { checkCodexPreflight, codexDelegateAdapter } from "./delegate-codex.ts";
+import { probeDelegatePreflight } from "./delegate-adapters.ts";
+import { codexDelegateAdapter } from "./delegate-codex.ts";
 import { atomicJson, parseCompletion, parseWorkerConfig, resultPath } from "./session-store.ts";
 
 const LIVE_FLAG = "PI_BOOTSTRAP_LIVE_CODEX_TEST";
@@ -13,16 +13,7 @@ function detectLiveCodex(): { ok: true } | { ok: false; reason: string } {
 	if (process.env[LIVE_FLAG] !== "1") {
 		return { ok: false, reason: `Opt-in live smoke test skipped; set ${LIVE_FLAG}=1 to run` };
 	}
-	const which = spawnSync("/bin/sh", ["-c", "command -v codex"], { encoding: "utf8" });
-	const binaryPath = which.status === 0 ? which.stdout.trim() || undefined : undefined;
-	if (!binaryPath) return { ok: false, reason: "codex executable not found on PATH" };
-	let versionOutput: string | undefined;
-	try {
-		versionOutput = execFileSync(binaryPath, ["--version"], { encoding: "utf8", timeout: 5000 }).trim();
-	} catch {
-		versionOutput = undefined;
-	}
-	const preflight = checkCodexPreflight({ env: process.env, binaryPath, versionOutput });
+	const preflight = probeDelegatePreflight("codex", process.env);
 	if (!preflight.ok) return { ok: false, reason: preflight.reason };
 	return { ok: true };
 }

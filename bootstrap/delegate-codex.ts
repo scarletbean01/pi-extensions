@@ -94,6 +94,7 @@ export interface CodexPreflightInput {
 	env: NodeJS.ProcessEnv;
 	binaryPath: string | undefined;
 	versionOutput: string | undefined;
+	storedAuthAvailable?: boolean;
 }
 
 export type CodexPreflightResult =
@@ -120,8 +121,8 @@ function versionAtLeast(actual: readonly [number, number, number], minimum: read
 	return true;
 }
 
-function hasCodexCredentials(env: NodeJS.ProcessEnv): boolean {
-	return envSet(env, "CODEX_API_KEY");
+function hasCodexCredentials(input: CodexPreflightInput): boolean {
+	return envSet(input.env, "CODEX_API_KEY") || input.storedAuthAvailable === true;
 }
 
 /** Pure preflight check verifying executable presence, verified version floor, and credential availability. */
@@ -148,11 +149,11 @@ export function checkCodexPreflight(input: CodexPreflightInput): CodexPreflightR
 			reason: `Unsupported Codex CLI version ${parsed.raw}; requires >= ${MIN_CODEX_VERSION.join(".")}`,
 		};
 	}
-	if (!hasCodexCredentials(input.env)) {
+	if (!hasCodexCredentials(input)) {
 		return {
 			ok: false,
 			errorClass: "configuration",
-			reason: "Codex CLI credentials unavailable (set CODEX_API_KEY)",
+			reason: "Codex CLI credentials unavailable (set CODEX_API_KEY or sign in with codex login)",
 		};
 	}
 	return { ok: true, binaryPath: input.binaryPath, version: parsed.raw };
@@ -175,6 +176,7 @@ function buildCodexEnv(
 		if (/(TOKEN|SECRET|PASSWORD|API_KEY|CREDENTIAL)/i.test(name)) delete env[name];
 	}
 	copyEnvVars(env, baseEnv, CODEX_AUTH_ENV);
+	if (envSet(baseEnv, "CODEX_HOME")) env.CODEX_HOME = baseEnv.CODEX_HOME;
 	if (posture === "scoped" && passthroughEnv) {
 		copyEnvVars(env, baseEnv, passthroughEnv);
 	}
