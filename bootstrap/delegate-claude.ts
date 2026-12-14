@@ -75,25 +75,42 @@ const DELEGATE_STEERING_AUTHORITY_GUIDANCE =
 const READ_ONLY_TOOLS = "Read,Grep,Glob";
 const WORKSPACE_WRITE_TOOLS = "Read,Grep,Glob,Edit,Write";
 
-/** Flags that would widen tools, permissions, settings, or MCP access in scoped mode. */
-const SCOPED_DISALLOWED_FLAGS = new Set<string>([
-	"--dangerously-skip-permissions",
-	"--allow-dangerously-skip-permissions",
-	"--permission-mode",
-	"--permission-prompts",
-	"--tools",
-	"--allowedTools",
-	"--allowed-tools",
-	"--settings",
-	"--setting-sources",
-	"--mcp-config",
-	"--plugin-dir",
-	"--plugin-url",
-	"--restricted",
-	"--bare",
-	"--add-dir",
-	"--chrome",
+/** Conservative allowlist of benign extra_flags with exact arity (0 = boolean flag, 1 = takes one separate value). */
+const ALLOWED_EXTRA_FLAGS = new Map<string, 0 | 1>([
+	["--append-system-prompt", 1],
+	["--max-turns", 1],
+	["--max-budget-usd", 1],
+	["--fallback-model", 1],
+	["--disallowedTools", 1],
+	["--exclude-dynamic-system-prompt-sections", 0],
 ]);
+
+function validateExtraFlags(extraFlags: readonly string[], nodeId: string): void {
+	for (let i = 0; i < extraFlags.length; i++) {
+		const flag = extraFlags[i];
+		if (flag === "--") {
+			throw new Error(`Node ${nodeId}: Claude delegate cannot pass option terminator "--" in extra_flags`);
+		}
+		if (flag.includes("=")) {
+			throw new Error(`Node ${nodeId}: Claude delegate extra_flags must use separate arguments instead of "${flag}"`);
+		}
+		const arity = ALLOWED_EXTRA_FLAGS.get(flag);
+		if (arity === undefined) {
+			throw new Error(`Node ${nodeId}: Claude delegate cannot pass disallowed extra_flag "${flag}"`);
+		}
+		if (arity === 1) {
+			if (i + 1 >= extraFlags.length) {
+				throw new Error(`Node ${nodeId}: Claude delegate extra_flag "${flag}" requires a value`);
+			}
+			const value = extraFlags[i + 1];
+			const allowLeadingDash = flag === "--append-system-prompt";
+			if (!value || value === "--" || (!allowLeadingDash && value.startsWith("-"))) {
+				throw new Error(`Node ${nodeId}: Claude delegate extra_flag "${flag}" requires a valid value`);
+			}
+			i += 1;
+		}
+	}
+}
 
 export interface ClaudePreflightInput {
 	env: NodeJS.ProcessEnv;
@@ -133,7 +150,7 @@ function isProviderEnabled(value: string | undefined): boolean {
 
 function hasClaudeCredentials(env: NodeJS.ProcessEnv): boolean {
 	if (isProviderEnabled(env.CLAUDE_CODE_USE_BEDROCK)) {
-		// Accept bearer token, named profile, static keys, or AWS default chain (SSO/instance role/default profile) when a region is configured.
+		// Accept bearer token, named profile, static keys, or AWS default-chain markers (best-effort; credential reachability cannot be verified purely).
 		return envSet(env, "AWS_BEARER_TOKEN_BEDROCK")
 			|| envSet(env, "AWS_PROFILE")
 			|| (envSet(env, "AWS_ACCESS_KEY_ID") && envSet(env, "AWS_SECRET_ACCESS_KEY"))
@@ -256,10 +273,9 @@ function applyContractSchema(properties: Record<string, unknown>, required: Set<
 		required.add(field);
 	}
 	const hasRequiredPaths = Boolean(contract.required_artifact_paths?.length);
-	if (contract.require_artifacts || hasRequiredPaths) {
-		const requireStructured = Boolean(contract.require_artifacts && !hasRequiredPaths);
-		properties.artifacts = buildArtifactsSchema(requireStructured ? 1 : 0);
-		if (requireStructured) required.add("artifacts");
+	if (contract.require_artifacts && !hasRequiredPaths) {
+		properties.artifacts = buildArtifactsSchema(1);
+		required.add("artifacts");
 	}
 }
 
@@ -374,6 +390,26 @@ function parseStructuredArtifacts(value: unknown): ArtifactMetadata[] {
 	});
 }
 
+function mergeArtifacts(
+	discovered: ArtifactMetadata[] | undefined,
+	declared: ArtifactMetadata[] | undefined,
+): ArtifactMetadata[] | undefined {
+	if (!discovered?.length) return declared;
+	if (!declared?.length) return discovered;
+	const merged: ArtifactMetadata[] = [];
+	const seenPaths = new Set<string>();
+	for (const item of discovered) {
+		merged.push(item);
+		if (item.path !== undefined) seenPaths.add(item.path);
+	}
+	for (const item of declared) {
+		if (item.path !== undefined && seenPaths.has(item.path)) continue;
+		merged.push(item);
+		if (item.path !== undefined) seenPaths.add(item.path);
+	}
+	return merged;
+}
+
 function buildClaudePromptAndSystem(config: WorkerConfig, context: Parameters<NodeRunnerAdapter["buildInvocation"]>[1]) {
 	const inputs = context.delegateInputs;
 	if (!inputs) throw new Error("Missing verified delegate inputs");
@@ -455,14 +491,8 @@ export const claudeDelegateAdapter: NodeRunnerAdapter = {
 		if (normalized.args?.length) {
 			throw new Error(`Node ${config.node_id}: Claude delegate does not accept raw args`);
 		}
-		if (normalized.permission_posture === "scoped" && normalized.extra_flags?.length) {
-			for (const rawFlag of normalized.extra_flags) {
-				const eqIdx = rawFlag.indexOf("=");
-				const flagName = eqIdx === -1 ? rawFlag : rawFlag.slice(0, eqIdx);
-				if (SCOPED_DISALLOWED_FLAGS.has(flagName)) {
-					throw new Error(`Node ${config.node_id}: scoped Claude delegate cannot pass posture-widening flag "${flagName}"`);
-				}
-			}
+		if (normalized.extra_flags?.length) {
+			validateExtraFlags(normalized.extra_flags, config.node_id);
 		}
 	},
 
@@ -652,9 +682,11 @@ export const claudeDelegateAdapter: NodeRunnerAdapter = {
 				if (!errorClass) {
 					const blockers: string[] = [];
 					try {
-						const artifacts = structured?.artifacts === undefined
-							? discoverDeclaredArtifacts(config.output_contract, config.project_cwd, config.session_dir)
+						const discoveredArtifacts = discoverDeclaredArtifacts(config.output_contract, config.project_cwd, config.session_dir);
+						const declaredArtifacts = structured?.artifacts === undefined
+							? undefined
 							: parseStructuredArtifacts(structured.artifacts);
+						const artifacts = mergeArtifacts(discoveredArtifacts, declaredArtifacts);
 						const enrichedArtifacts = enrichArtifactsWithProvenance(artifacts, config.project_cwd, config.session_dir, {
 							node_id: config.node_id,
 							instance_id: config.instance_id,

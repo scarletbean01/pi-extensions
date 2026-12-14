@@ -334,12 +334,13 @@ test("claude invocation maps scoped read-only, scoped workspace-write, bypass, r
 	assert.ok(!resumeInv.args.includes("--no-session-persistence"));
 });
 
-test("claude adapter rejects raw args and scoped extra_flags trying to widen posture", t => {
+test("claude adapter rejects raw args and enforces strict extra_flags allowlist", t => {
 	const dir = makeTempDir(t);
 	assert.throws(() => claudeDelegateAdapter.validateConfig(makeConfig(dir, {
 		delegate: { harness: "claude", permission_posture: "scoped", revision: "fresh", inactivity_s: 600, args: ["--bad"] },
 	})), /args/i);
-	for (const flags of [
+	const disallowed = [
+		// Previous posture-widening flags
 		["--dangerously-skip-permissions"],
 		["--allow-dangerously-skip-permissions"],
 		["--tools", "Bash,Read"],
@@ -355,12 +356,71 @@ test("claude adapter rejects raw args and scoped extra_flags trying to widen pos
 		["--mcp-config", "/tmp/mcp.json"],
 		["--plugin-dir", "/tmp/p"],
 		["--plugin-url", "https://example.invalid/p.zip"],
+		["--restricted"],
+		["--bare"],
+		["--add-dir", "/tmp"],
 		["--chrome"],
-	]) {
-		assert.throws(() => claudeDelegateAdapter.validateConfig(makeConfig(dir, {
-			delegate: { harness: "claude", permission_posture: "scoped", revision: "fresh", inactivity_s: 600, extra_flags: flags },
-		})), /posture-widening/i, `expected rejection for ${flags.join(" ")}`);
+		// R2 execution/locality/session escape flags
+		["--environment", "cloud-env-1"],
+		["--environment=cloud-env-1"],
+		["-w"],
+		["--worktree"],
+		["--worktree=wt-1"],
+		["--agent", "admin"],
+		["--agent=admin"],
+		["--agents", "{}"],
+		["--remote-control"],
+		["-r", "other-session"],
+		["--resume", "other-session"],
+		["--resume=other-session"],
+		["-c"],
+		["--continue"],
+		["--session-id", "sess-override"],
+		["--session-id=sess-override"],
+		["--fork-session"],
+		["--teleport"],
+		["--from-pr", "123"],
+		["--file", "https://example.invalid/f.txt"],
+		// Equals forms, missing values, positional args, option terminator, unknowns
+		["--max-turns=5"],
+		["--max-turns"],
+		["--max-turns", "-1"],
+		["--max-budget-usd=1.0"],
+		["--fallback-model=claude-haiku-5-5"],
+		["--disallowedTools=Bash"],
+		["--append-system-prompt=note"],
+		["--append-system-prompt"],
+		["--append-system-prompt", "--"],
+		["--exclude-dynamic-system-prompt-sections", "extra-positional"],
+		["positional-value"],
+		["--"],
+		["--unknown-flag"],
+	];
+	for (const posture of ["scoped", "bypass"] as const) {
+		for (const flags of disallowed) {
+			assert.throws(() => claudeDelegateAdapter.validateConfig(makeConfig(dir, {
+				delegate: { harness: "claude", permission_posture: posture, revision: "fresh", inactivity_s: 600, extra_flags: flags },
+			})), /extra_flag|option terminator/i, `expected ${posture} rejection for ${flags.join(" ")}`);
+		}
 	}
+
+	// Safe allowlisted flags pass and are forwarded between --system-prompt and -- <prompt>.
+	const safeFlags = [
+		"--append-system-prompt", "- Keep output concise",
+		"--max-turns", "8",
+		"--max-budget-usd", "2.5",
+		"--fallback-model", "claude-haiku-5-5",
+		"--disallowedTools", "WebSearch",
+		"--exclude-dynamic-system-prompt-sections",
+	];
+	const safeConfig = makeConfig(dir, {
+		delegate: { harness: "claude", permission_posture: "scoped", revision: "fresh", inactivity_s: 600, extra_flags: safeFlags },
+	});
+	assert.doesNotThrow(() => claudeDelegateAdapter.validateConfig(safeConfig));
+	const inv = claudeDelegateAdapter.buildInvocation(safeConfig, makeContext(dir));
+	const sysIdx = inv.args.indexOf("--system-prompt");
+	const sepIdx = inv.args.lastIndexOf("--");
+	assert.deepEqual(inv.args.slice(sysIdx + 2, sepIdx), safeFlags);
 });
 
 test("claude stream parser fixture: success normalizes uncached input, cached, cache-write, output, and prefers primary model", t => {
@@ -678,6 +738,62 @@ test("claude native schema includes unconstrained required_fields (M1) and requi
 	assert.equal(artifactOut.result.status, "success");
 	assert.equal(artifactOut.result.artifacts?.length, 1);
 	assert.equal(artifactOut.result.artifacts?.[0].path, "report.txt");
+});
+
+test("claude required_artifact_paths omits artifacts schema and preserves discovered files over partial model list (R1)", t => {
+	const dir = makeTempDir(t);
+	writeFileSync(join(dir, "out.txt"), "required output\n");
+	writeFileSync(join(dir, "notes.md"), "extra notes\n");
+
+	const reqPathConfig = makeConfig(dir, {
+		output_contract: { required_artifact_paths: ["out.txt"] },
+	});
+	const inv = claudeDelegateAdapter.buildInvocation(reqPathConfig, makeContext(dir));
+	const schema = JSON.parse(inv.args[inv.args.indexOf("--json-schema") + 1]) as {
+		properties: Record<string, unknown>;
+		required: string[];
+	};
+	assert.equal("artifacts" in schema.properties, false, "artifacts schema must not be added when required_artifact_paths is set");
+	assert.equal(schema.required.includes("artifacts"), false);
+
+	// Even when structured_output declares only notes.md, discovered out.txt is preserved and required check succeeds.
+	const partialStream = claudeDelegateAdapter.openEventStream!(reqPathConfig);
+	partialStream.onLine(JSON.stringify({
+		type: "result",
+		subtype: "success",
+		is_error: false,
+		structured_output: {
+			summary: "Wrote outputs",
+			artifacts: [{ type: "file", path: "notes.md", action: "created" }],
+		},
+	}));
+	const partialOut = partialStream.finish(makeOutcome(), transcriptMeta);
+	assert.equal(partialOut.result.status, "success");
+	assert.deepEqual(
+		partialOut.result.artifacts?.map(a => a.path).sort(),
+		["notes.md", "out.txt"],
+	);
+
+	// Duplicate path keeps filesystem-discovered entry without duplicating.
+	const conflictStream = claudeDelegateAdapter.openEventStream!(reqPathConfig);
+	conflictStream.onLine(JSON.stringify({
+		type: "result",
+		subtype: "success",
+		is_error: false,
+		structured_output: {
+			summary: "Wrote outputs",
+			artifacts: [
+				{ type: "note", path: "out.txt", description: "model override" },
+				{ type: "file", path: "notes.md", action: "created" },
+			],
+		},
+	}));
+	const conflictOut = conflictStream.finish(makeOutcome(), transcriptMeta);
+	assert.equal(conflictOut.result.status, "success");
+	const outEntries = (conflictOut.result.artifacts ?? []).filter(a => a.path === "out.txt");
+	assert.equal(outEntries.length, 1);
+	assert.equal(outEntries[0].type, "file");
+	assert.equal(outEntries[0].action, "created");
 });
 
 test("bounded transcript framing keeps full NDJSON on disk while failing closed on oversized or truncated lines", t => {

@@ -91,19 +91,29 @@ for (const [field, value] of [["args", ["untrusted"]], ["extra_flags", ["untrust
 	});
 }
 
-function makeRetainedDelegateDefinition(nodeOverrides: Record<string, unknown> = {}): RetainedFactoryDefinition {
+function makeRetainedDelegateDefinition(nodeOverrides: Partial<RetainedFactoryDefinition["agents"][number]["node"]> = {}): RetainedFactoryDefinition {
 	const cwd = realpathSync(process.cwd());
 	return {
 		topology: "graph",
-		workspace_strategy: WORKSPACE_STRATEGY,
-		cleanup: "on_success",
-		ready_timeout_ms: 5000,
-		task_timeout_ms: null,
-		task: "Review docs",
 		request_form: "nodes",
+		workspace_strategy: WORKSPACE_STRATEGY,
+		project_cwd: cwd,
+		task: "Review docs",
+		goal: "Verify documentation quality",
+		acceptance_criteria: undefined,
+		constraints: undefined,
 		collaboration_mode: "independent",
 		failure_policy: FAILURE_POLICIES[0],
-		project_cwd: cwd,
+		coms_extension: "none",
+		cleanup: "on_success",
+		cleanup_settle_ms: 0,
+		ready_timeout_ms: 5000,
+		task_timeout_ms: null,
+		dependency_wait_timeout_ms: 5000,
+		liveness_timeout_ms: 5000,
+		cancel_grace_ms: 1000,
+		max_total_attempts: 4,
+		max_total_attempts_source: "default",
 		agents: [{
 			node: {
 				node_id: "external",
@@ -128,7 +138,7 @@ function makeRetainedDelegateDefinition(nodeOverrides: Record<string, unknown> =
 			resolved_context_files: true,
 			persona_source: "builtin",
 		}],
-	} as unknown as RetainedFactoryDefinition;
+	};
 }
 
 test("retained Factory definition rejects delegate required_checks with [verification_evidence]", () => {
