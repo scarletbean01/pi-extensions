@@ -515,3 +515,70 @@ for v in ("before", "after"):
         same_tools.append(reqs[0]["tools_sha256"] == reqs[1]["tools_sha256"])
     print(f"review-loop build#2 {v:6s}: in={b2_in} cr={b2_cr} cost={b2_cost} redacted_lens={lens} redacted_identical={same} diff_idx={diffs} same_key={same_key} same_tools={same_tools}")
 ```
+
+## Token efficiency P2 interleaved benchmark (substitute repository)
+
+> **Non-comparability notice:** The original benchmark repository (`/home/deplague/Projects/log-rotator`) is unavailable and has no restorable local clone or recorded Git remote. With explicit user approval, this section ran against a clean local clone of **`/home/deplague/.pi/agent/extensions`** (`87c42bd86b5a4f9e42a5097f318e0a56efc2c379`). **Absolute numbers below are not directly comparable to the earlier `log-rotator` sections** (different checkout size, read targets `GLOSSARY.md` and `ORCHESTRATION.md`, no 671 MiB untracked `target/` directory, Pi `1.10.0`, `hc 0.1.21`). Earlier sections remain unchanged historical records.
+
+### Variants, isolation, and schedule
+
+- **BEFORE**: `d1c82dba1ca2c73f6145b9edf2916339ffe1ca86` (extracted via `git archive` to a temporary directory, removed after the run).
+- **HEAD (`AFTER`)**: `fff60dea7e353343a29fbb3885de3a0c70ebdd8f` (`ticket/p2-05` after fast-forward merging `feature/token-efficiency-p2`).
+- **Runtime**: Pi `1.10.0`, `hc 0.1.21`, Node `v26.15.0`, model `openai/gpt-6.1-terra`, `thinking: low`, isolated persona `scout` (`tools: read, grep, find, ls, bash`, empty `skills:`).
+- **Interleaved schedule**: 3 trials per workload per variant (30 trials total), alternating `AB / BA / AB` (`trial 1: before -> after`, `trial 2: after -> before`, `trial 3: before -> after`).
+- **Per-trial isolation**: Each trial ran inside its own private `hc` core server on a temp Unix socket (`HC_SOCKET` / `HC_SESSION`) with fresh isolated `HOME`, `PI_CODING_AGENT_DIR`, `PI_BOOTSTRAP_STATE_DIR`, `PI_COMS_DIR`, `PI_FACTORY_STATE_DIR`, and cleaned `<repo>/.pi/` so no prior `cleanup: "manual"` run could contaminate lazy tool activation.
+
+### Dispatcher tool schema sizes (real Pi `1.10.0`, `@sinclair/typebox`)
+
+Measured with a fake-provider RPC harness capturing `before_provider_request` `payload.tools` (zero LLM tokens):
+
+| Variant & state | Active tools | Definition chars | Est. tokens (`ceil/4`) | Wire `payload.tools` chars | Wire est. tokens |
+|---|---:|---:|---:|---:|---:|
+| `BEFORE` (`d1c82db`) idle | 1 (`bootstrap_generate`) | 12,864 | 3,216 | 12,882 | 3,221 |
+| `BEFORE` (`d1c82db`) active | 8 (all Bootstrap/factory) | 23,588 | 5,897 | 23,732 | 5,933 |
+| `HEAD` (`fff60de`) idle | 1 (`bootstrap_generate`) | 13,303 | 3,326 | 13,321 | 3,331 |
+| `HEAD` (`fff60de`) active | 8 (all Bootstrap/factory) | 24,027 | 6,007 | 24,171 | 6,043 |
+| **Delta (`HEAD - BEFORE`)** | — | **+439** | **+110** | **+439** | **+110** |
+
+The `+439`-char schema increase reflects the optional `wait_ms` and `auto_report` parameters on `bootstrap_generate` and updated description wording. The deterministic TypeBox-stub baseline in `bootstrap/tools.test.ts` is `25,012` chars / `25,018` UTF-8 bytes.
+
+### Matched worker measurements across all five workloads (3 interleaved trials each)
+
+Values are `median (min–max)` computed from retained redacted transcripts under [`evidence/token-efficiency-p2/`](evidence/token-efficiency-p2/). Each column median is taken independently, so components may not sum to the median total. `cacheWrite` was `0` in every trial.
+
+| Workload | Variant | Worker uncached input | Worker `cacheRead` | Worker output | Uncached `in + out` | Worker total tokens | Cache share | Pi-estimated cost |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| No-op | BEFORE | 1,518 (1,516–1,519) | 0 (0–0) | 26 (26–26) | 1,544 (1,542–1,545) | 1,544 (1,542–1,545) | 0.0% | $0.0016480 |
+| No-op | HEAD | 1,483 (1,483–1,484) | 0 (0–0) | 26 (26–26) | 1,509 (1,509–1,510) | 1,509 (1,509–1,510) | 0.0% | $0.0016130 |
+| Parallel reads | BEFORE | 3,415 (3,413–3,417) | 3,133 (3,131–3,135) | 139 (137–141) | 3,552 (3,552–3,558) | 6,685 (6,683–6,693) | 47.8% | $0.0042645 |
+| Parallel reads | HEAD | 3,343 (3,341–3,343) | 3,061 (3,059–3,061) | 141 (138–144) | 3,482 (3,481–3,487) | 6,542 (6,541–6,548) | 47.8% | $0.0041989 |
+| Reads + join (all 3)* | BEFORE | 5,847 (5,837–5,857) | 3,147 (3,145–3,149) | 178 (177–178) | 6,024 (6,015–6,035) | 9,171 (9,160–9,184) | 35.0% | $0.0068893 |
+| Reads + join (all 3)* | HEAD | 5,269 (3,355–5,278) | 3,071 (3,071–3,073) | 179 (134–184) | 5,448 (3,489–5,462) | 8,519 (6,562–8,533) | 36.8% | $0.0063175 |
+| Reads + join (t1 & t3 only)* | HEAD | 5,274 (5,269–5,278) | 3,071 (3,071–3,071) | 182 (179–184) | 5,455 (5,448–5,462) | 8,526 (8,519–8,533) | 36.8% | $0.0063345 |
+| Model-dispatched (workers) | BEFORE | 3,415 (3,415–3,417) | 3,133 (3,133–3,135) | 141 (139–145) | 3,556 (3,554–3,562) | 6,689 (6,687–6,697) | 47.8% | $0.0042766 |
+| Model-dispatched (workers) | HEAD | 3,339 (3,339–3,341) | 3,057 (3,057–3,059) | 139 (134–140) | 3,478 (3,475–3,479) | 6,535 (6,534–6,536) | 47.8% | $0.0041868 |
+| Review loop | BEFORE | 5,540 (5,536–5,550) | 4,056 (4,055–4,062) | 151 (151–151) | 5,691 (5,687–5,701) | 9,747 (9,742–9,763) | 42.3% | $0.0064978 |
+| Review loop | HEAD | 4,738 (4,702–4,739) | 3,771 (3,752–3,771) | 151 (151–151) | 4,889 (4,853–4,890) | 8,660 (8,605–8,661) | 44.3% | $0.0056816 |
+
+*\*`after/reads-plus-join/trial-2` timed out at `90,825 ms` with `outcome=incomplete` because the `join` node had 1 empty `aborted` assistant entry and 0 LLM turns. All other 29/30 trials completed with `outcome=succeeded` (and 6/6 `model-dispatched` parents returned the exact reply `"Pi extensions|Persona|Orchestration instructions|You"`).*
+
+### Model-dispatched parallel reads: parent turns and `dry_run` cache reuse
+
+| Variant / trial | Turns | Tool sequence | Turn 1 `in` / `cr` | Turn 2 `in` / `cr` | Total `in + out` | Total tokens | Pi-estimated cost |
+|---|---:|---|---:|---:|---:|---:|---:|
+| `BEFORE` t1 | 4 | `generate(dry_run)` → `generate(plan_id)` → `status(wait_ms)` → reply | 3,968 / 0 | 824 / 3,965 | 8,264 | 21,984 | $0.0105620 |
+| `BEFORE` t2 | 4 | `generate(dry_run)` → `generate(plan_id)` → `status(wait_ms)` → reply | 3,968 / 0 | 824 / 3,965 | 8,211 | 21,931 | $0.0105090 |
+| `BEFORE` t3 | 4 | `generate(dry_run)` → `generate(plan_id)` → `status(wait_ms)` → reply | 3,968 / 0 | 815 / 3,965 | 8,201 | 21,901 | $0.0104899 |
+| `HEAD` t1 | 4 | `generate(dry_run)` → `generate(plan_id, wait_ms)` → `report` → reply | 4,026 / 0 | 1,943 / 4,023 | 8,172 | 23,266 | $0.0105167 |
+| `HEAD` t2 | 4 | `generate(dry_run)` → `generate(plan_id, wait_ms)` → `report` → reply | 4,026 / 0 | 1,946 / 4,023 | 8,181 | 23,285 | $0.0105361 |
+| `HEAD` t3 | **3** | `generate(dry_run)` → `generate(plan_id, wait_ms)` → reply | 4,026 / 0 | 1,943 / 4,023 | **7,852** | **16,622** | **$0.0097025** |
+
+- **Cache stability confirmed:** In 3/3 `HEAD` trials, Turn 2 achieved `cacheRead = 4,023` against Turn 1's `4,026` input tokens (99.9% prefix hit), confirming that activating the four run-management tools on `dry_run: true` preserves KV-cache reuse across `dry_run` → `plan_id` launch.
+- **Blocking `bootstrap_generate(wait_ms)` adopted 3/3:** Every `HEAD` trial passed `wait_ms` directly to `bootstrap_generate({ plan_id, wait_ms })` on Turn 2 instead of spending Turn 3 calling `bootstrap_status`. On `trial 3`, the parent finished in **3 turns** (`16,622` total tokens, `-24.2%` vs `BEFORE` median `21,931`; `$0.0097025`, `-7.7%`). On `trials 1–2`, the model still made a redundant Turn 3 call to `bootstrap_report`.
+
+### Limitations and evidence
+
+1. **Substitute repository (non-comparable to `log-rotator`):** Run on a clean local clone of `/home/deplague/.pi/agent/extensions` (`87c42bd`), so absolute token counts and absence of the 671 MiB `target/` directory cannot be compared directly to the historical `log-rotator` sections above.
+2. **Incomplete trial (`after/reads-plus-join/trial-2`):** The `join` node recorded 1 empty `aborted` assistant turn and 0 LLM turns, timing out at `90,825 ms`. Raw 3-trial and completed-only (`t1`/`t3`) figures are both reported above.
+3. **Empty `review-loop` wire captures:** The `capture-sysprompt.ts` observer read `event.payload.instructions` and `event.payload.tools`, which recorded `0` bytes / `0` tools across all 12 `*.provider-requests.jsonl` files under Pi `1.10.0`. Those files are retained as-is without fabrication; wire `<model>` stripping and `systemPrompt` byte-identity are verified by `bootstrap/runtime-provider-request.test.ts` rather than by those captures.
+4. **Redaction:** All 78 session JSONL files under `docs/token-benchmark/evidence/token-efficiency-p2/` were redacted with `docs/token-benchmark/redact-evidence.py` (`rules=66`, `skills=0`, `project_context=0`, `home-path replacements=0`, usage snapshots unchanged). `metadata.json` records exact timestamps, commit SHAs, and runtime versions.

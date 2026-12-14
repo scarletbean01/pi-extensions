@@ -1,0 +1,1018 @@
+{
+  "generated_at": "2026-12-14T21:11:49.048Z",
+  "substitute_repo": "/home/deplague/.pi/agent/extensions",
+  "substitute_repo_sha": "87c42bd86b5a4f9e42a5097f318e0a56efc2c379",
+  "before_sha": "d1c82dba1ca2c73f6145b9edf2916339ffe1ca86",
+  "after_sha": "fff60dea7e353343a29fbb3885de3a0c70ebdd8f",
+  "pi_version": "1.10.0",
+  "hc_version": "hc 0.1.21",
+  "node_version": "v26.15.0",
+  "model": "openai/gpt-6.1-terra",
+  "thinking": "low",
+  "schedule": "interleaved AB/BA/AB per workload (3 trials each)",
+  "runs": [
+    {
+      "variant": "before",
+      "workload": "noop",
+      "trialNum": 1,
+      "task_id": "read-only-token-benchmark-2dd9f780-2e04-4a8b-8431-acb70f8bd35b",
+      "start": "2026-12-14T21:05:57.658Z",
+      "end": "2026-12-14T21:06:00.024Z",
+      "outcome": {
+        "state": "succeeded",
+        "terminal": true,
+        "counts": {
+          "pending": 0,
+          "waiting": 0,
+          "running": 0,
+          "succeeded": 1,
+          "partial": 0,
+          "failed": 0,
+          "blocked": 0,
+          "skipped": 0,
+          "cancelled": 0,
+          "needs_attention": 0
+        }
+      },
+      "results": [
+        {
+          "node_id": "noop",
+          "status": "success",
+          "summary": "OK"
+        }
+      ],
+      "worker_errors": [],
+      "delivery_errors": [],
+      "elapsed_ms": 2548
+    },
+    {
+      "variant": "after",
+      "workload": "noop",
+      "trialNum": 1,
+      "task_id": "read-only-token-benchmark-7e200be6-e7f2-4901-8f47-5ae1bf73f6ee",
+      "start": "2026-12-14T21:06:00.359Z",
+      "end": "2026-12-14T21:06:02.732Z",
+      "outcome": {
+        "state": "succeeded",
+        "terminal": true,
+        "counts": {
+          "pending": 0,
+          "waiting": 0,
+          "running": 0,
+          "succeeded": 1,
+          "partial": 0,
+          "failed": 0,
+          "blocked": 0,
+          "skipped": 0,
+          "cancelled": 0,
+          "needs_attention": 0
+        }
+      },
+      "results": [
+        {
+          "node_id": "noop",
+          "status": "success",
+          "summary": "OK"
+        }
+      ],
+      "worker_errors": [],
+      "delivery_errors": [],
+      "elapsed_ms": 2634
+    },
+    {
+      "variant": "after",
+      "workload": "noop",
+      "trialNum": 2,
+      "task_id": "read-only-token-benchmark-6282b8d4-ec42-479a-b5c6-ea9d00c27f0a",
+      "start": "2026-12-14T21:06:03.067Z",
+      "end": "2026-12-14T21:06:05.438Z",
+      "outcome": {
+        "state": "succeeded",
+        "terminal": true,
+        "counts": {
+          "pending": 0,
+          "waiting": 0,
+          "running": 0,
+          "succeeded": 1,
+          "partial": 0,
+          "failed": 0,
+          "blocked": 0,
+          "skipped": 0,
+          "cancelled": 0,
+          "needs_attention": 0
+        }
+      },
+      "results": [
+        {
+          "node_id": "noop",
+          "status": "success",
+          "summary": "OK"
+        }
+      ],
+      "worker_errors": [],
+      "delivery_errors": [],
+      "elapsed_ms": 2638
+    },
+    {
+      "variant": "before",
+      "workload": "noop",
+      "trialNum": 2,
+      "task_id": "read-only-token-benchmark-d2705e11-10f6-4d0f-8c15-f0e0e9521c11",
+      "start": "2026-12-14T21:06:05.744Z",
+      "end": "2026-12-14T21:06:08.127Z",
+      "outcome": {
+        "state": "succeeded",
+        "terminal": true,
+        "counts": {
+          "pending": 0,
+          "waiting": 0,
+          "running": 0,
+          "succeeded": 1,
+          "partial": 0,
+          "failed": 0,
+          "blocked": 0,
+          "skipped": 0,
+          "cancelled": 0,
+          "needs_attention": 0
+        }
+      },
+      "results": [
+        {
+          "node_id": "noop",
+          "status": "success",
+          "summary": "OK"
+        }
+      ],
+      "worker_errors": [],
+      "delivery_errors": [],
+      "elapsed_ms": 2632
+    },
+    {
+      "variant": "before",
+      "workload": "noop",
+      "trialNum": 3,
+      "task_id": "read-only-token-benchmark-effc8fed-9a16-45ba-b307-26f7de1f3a5d",
+      "start": "2026-12-14T21:06:08.372Z",
+      "end": "2026-12-14T21:06:15.764Z",
+      "outcome": {
+        "state": "succeeded",
+        "terminal": true,
+        "counts": {
+          "pending": 0,
+          "waiting": 0,
+          "running": 0,
+          "succeeded": 1,
+          "partial": 0,
+          "failed": 0,
+          "blocked": 0,
+          "skipped": 0,
+          "cancelled": 0,
+          "needs_attention": 0
+        }
+      },
+      "results": [
+        {
+          "node_id": "noop",
+          "status": "success",
+          "summary": "OK"
+        }
+      ],
+      "worker_errors": [],
+      "delivery_errors": [],
+      "elapsed_ms": 7588
+    },
+    {
+      "variant": "after",
+      "workload": "noop",
+      "trialNum": 3,
+      "task_id": "read-only-token-benchmark-9710d8f8-4d18-4e75-853a-2ec5c24912bb",
+      "start": "2026-12-14T21:06:16.088Z",
+      "end": "2026-12-14T21:06:18.572Z",
+      "outcome": {
+        "state": "succeeded",
+        "terminal": true,
+        "counts": {
+          "pending": 0,
+          "waiting": 0,
+          "running": 0,
+          "succeeded": 1,
+          "partial": 0,
+          "failed": 0,
+          "blocked": 0,
+          "skipped": 0,
+          "cancelled": 0,
+          "needs_attention": 0
+        }
+      },
+      "results": [
+        {
+          "node_id": "noop",
+          "status": "success",
+          "summary": "OK"
+        }
+      ],
+      "worker_errors": [],
+      "delivery_errors": [],
+      "elapsed_ms": 2756
+    },
+    {
+      "variant": "before",
+      "workload": "parallel-reads",
+      "trialNum": 1,
+      "task_id": "read-only-token-benchmark-10c21c70-287e-4e81-92a2-7a574e700046",
+      "start": "2026-12-14T21:06:18.871Z",
+      "end": "2026-12-14T21:06:24.263Z",
+      "outcome": {
+        "state": "succeeded",
+        "terminal": true,
+        "counts": {
+          "pending": 0,
+          "waiting": 0,
+          "running": 0,
+          "succeeded": 2,
+          "partial": 0,
+          "failed": 0,
+          "blocked": 0,
+          "skipped": 0,
+          "cancelled": 0,
+          "needs_attention": 0
+        }
+      },
+      "results": [
+        {
+          "node_id": "glossary",
+          "status": "success",
+          "summary": "Pi extensions|Persona"
+        },
+        {
+          "node_id": "orch",
+          "status": "success",
+          "summary": "Orchestration instructions|You"
+        }
+      ],
+      "worker_errors": [],
+      "delivery_errors": [],
+      "elapsed_ms": 5629
+    },
+    {
+      "variant": "after",
+      "workload": "parallel-reads",
+      "trialNum": 1,
+      "task_id": "read-only-token-benchmark-cec813a2-cb91-47a1-9a02-e77e50ff5413",
+      "start": "2026-12-14T21:06:24.591Z",
+      "end": "2026-12-14T21:06:30.093Z",
+      "outcome": {
+        "state": "succeeded",
+        "terminal": true,
+        "counts": {
+          "pending": 0,
+          "waiting": 0,
+          "running": 0,
+          "succeeded": 2,
+          "partial": 0,
+          "failed": 0,
+          "blocked": 0,
+          "skipped": 0,
+          "cancelled": 0,
+          "needs_attention": 0
+        }
+      },
+      "results": [
+        {
+          "node_id": "glossary",
+          "status": "success",
+          "summary": "Pi extensions|Persona"
+        },
+        {
+          "node_id": "orch",
+          "status": "success",
+          "summary": "Orchestration instructions|Herdr orchestrator"
+        }
+      ],
+      "worker_errors": [],
+      "delivery_errors": [],
+      "elapsed_ms": 5767
+    },
+    {
+      "variant": "after",
+      "workload": "parallel-reads",
+      "trialNum": 2,
+      "task_id": "read-only-token-benchmark-5165f612-f5f2-44b4-963f-e11744dc7111",
+      "start": "2026-12-14T21:06:30.416Z",
+      "end": "2026-12-14T21:06:34.911Z",
+      "outcome": {
+        "state": "succeeded",
+        "terminal": true,
+        "counts": {
+          "pending": 0,
+          "waiting": 0,
+          "running": 0,
+          "succeeded": 2,
+          "partial": 0,
+          "failed": 0,
+          "blocked": 0,
+          "skipped": 0,
+          "cancelled": 0,
+          "needs_attention": 0
+        }
+      },
+      "results": [
+        {
+          "node_id": "glossary",
+          "status": "success",
+          "summary": "Language|Persona"
+        },
+        {
+          "node_id": "orch",
+          "status": "success",
+          "summary": "Orchestration instructions|You"
+        }
+      ],
+      "worker_errors": [],
+      "delivery_errors": [],
+      "elapsed_ms": 4764
+    },
+    {
+      "variant": "before",
+      "workload": "parallel-reads",
+      "trialNum": 2,
+      "task_id": "read-only-token-benchmark-b45c7642-788f-4778-8820-ad0c9381d6a5",
+      "start": "2026-12-14T21:06:35.213Z",
+      "end": "2026-12-14T21:06:39.707Z",
+      "outcome": {
+        "state": "succeeded",
+        "terminal": true,
+        "counts": {
+          "pending": 0,
+          "waiting": 0,
+          "running": 0,
+          "succeeded": 2,
+          "partial": 0,
+          "failed": 0,
+          "blocked": 0,
+          "skipped": 0,
+          "cancelled": 0,
+          "needs_attention": 0
+        }
+      },
+      "results": [
+        {
+          "node_id": "glossary",
+          "status": "success",
+          "summary": "Pi extensions|Persona"
+        },
+        {
+          "node_id": "orch",
+          "status": "success",
+          "summary": "Orchestration instructions|You"
+        }
+      ],
+      "worker_errors": [],
+      "delivery_errors": [],
+      "elapsed_ms": 4739
+    },
+    {
+      "variant": "before",
+      "workload": "parallel-reads",
+      "trialNum": 3,
+      "task_id": "read-only-token-benchmark-35c7dd13-677e-4750-9c3e-a73d25b25b91",
+      "start": "2026-12-14T21:06:40.004Z",
+      "end": "2026-12-14T21:06:44.493Z",
+      "outcome": {
+        "state": "succeeded",
+        "terminal": true,
+        "counts": {
+          "pending": 0,
+          "waiting": 0,
+          "running": 0,
+          "succeeded": 2,
+          "partial": 0,
+          "failed": 0,
+          "blocked": 0,
+          "skipped": 0,
+          "cancelled": 0,
+          "needs_attention": 0
+        }
+      },
+      "results": [
+        {
+          "node_id": "glossary",
+          "status": "success",
+          "summary": "Pi extensions|Persona"
+        },
+        {
+          "node_id": "orch",
+          "status": "success",
+          "summary": "Orchestration instructions|You"
+        }
+      ],
+      "worker_errors": [],
+      "delivery_errors": [],
+      "elapsed_ms": 4726
+    },
+    {
+      "variant": "after",
+      "workload": "parallel-reads",
+      "trialNum": 3,
+      "task_id": "read-only-token-benchmark-9609d011-b87c-442a-a670-4e7ff13eaa5c",
+      "start": "2026-12-14T21:06:44.821Z",
+      "end": "2026-12-14T21:06:50.324Z",
+      "outcome": {
+        "state": "succeeded",
+        "terminal": true,
+        "counts": {
+          "pending": 0,
+          "waiting": 0,
+          "running": 0,
+          "succeeded": 2,
+          "partial": 0,
+          "failed": 0,
+          "blocked": 0,
+          "skipped": 0,
+          "cancelled": 0,
+          "needs_attention": 0
+        }
+      },
+      "results": [
+        {
+          "node_id": "glossary",
+          "status": "success",
+          "summary": "Pi extensions|Persona"
+        },
+        {
+          "node_id": "orch",
+          "status": "success",
+          "summary": "Orchestration instructions|You"
+        }
+      ],
+      "worker_errors": [],
+      "delivery_errors": [],
+      "elapsed_ms": 5770
+    },
+    {
+      "variant": "before",
+      "workload": "reads-plus-join",
+      "trialNum": 1,
+      "task_id": "read-only-token-benchmark-5da0a9ba-e7be-43a8-9550-4476bc97a216",
+      "start": "2026-12-14T21:06:50.623Z",
+      "end": "2026-12-14T21:06:58.139Z",
+      "outcome": {
+        "state": "succeeded",
+        "terminal": true,
+        "counts": {
+          "pending": 0,
+          "waiting": 0,
+          "running": 0,
+          "succeeded": 3,
+          "partial": 0,
+          "failed": 0,
+          "blocked": 0,
+          "skipped": 0,
+          "cancelled": 0,
+          "needs_attention": 0
+        }
+      },
+      "results": [
+        {
+          "node_id": "glossary",
+          "status": "success",
+          "summary": "Language|Persona"
+        },
+        {
+          "node_id": "orch",
+          "status": "success",
+          "summary": "Orchestration instructions|You"
+        },
+        {
+          "node_id": "join",
+          "status": "success",
+          "summary": "Language|Persona|Orchestration instructions|You"
+        }
+      ],
+      "worker_errors": [],
+      "delivery_errors": [],
+      "elapsed_ms": 7753
+    },
+    {
+      "variant": "after",
+      "workload": "reads-plus-join",
+      "trialNum": 1,
+      "task_id": "read-only-token-benchmark-b5090c25-f234-4ba8-a6dd-a09f00e5bac9",
+      "start": "2026-12-14T21:06:58.470Z",
+      "end": "2026-12-14T21:07:05.983Z",
+      "outcome": {
+        "state": "succeeded",
+        "terminal": true,
+        "counts": {
+          "pending": 0,
+          "waiting": 0,
+          "running": 0,
+          "succeeded": 3,
+          "partial": 0,
+          "failed": 0,
+          "blocked": 0,
+          "skipped": 0,
+          "cancelled": 0,
+          "needs_attention": 0
+        }
+      },
+      "results": [
+        {
+          "node_id": "glossary",
+          "status": "success",
+          "summary": "Pi extensions|Persona"
+        },
+        {
+          "node_id": "orch",
+          "status": "success",
+          "summary": "Orchestration instructions|You"
+        },
+        {
+          "node_id": "join",
+          "status": "success",
+          "summary": "Pi extensions|Persona|Orchestration instructions|You"
+        }
+      ],
+      "worker_errors": [],
+      "delivery_errors": [],
+      "elapsed_ms": 7827
+    },
+    {
+      "variant": "after",
+      "workload": "reads-plus-join",
+      "trialNum": 2,
+      "task_id": "read-only-token-benchmark-983332c9-863b-4194-8d09-7249d917dd7a",
+      "start": "2026-12-14T21:07:06.360Z",
+      "end": "2026-12-14T21:08:36.842Z",
+      "outcome": {
+        "state": "incomplete",
+        "terminal": false,
+        "counts": {
+          "pending": 0,
+          "waiting": 1,
+          "running": 0,
+          "succeeded": 2,
+          "partial": 0,
+          "failed": 0,
+          "blocked": 0,
+          "skipped": 0,
+          "cancelled": 0,
+          "needs_attention": 0
+        }
+      },
+      "results": [
+        {
+          "node_id": "glossary",
+          "status": "success",
+          "summary": "Pi extensions|Persona"
+        },
+        {
+          "node_id": "orch",
+          "status": "success",
+          "summary": "Orchestration instructions|You"
+        }
+      ],
+      "worker_errors": [],
+      "delivery_errors": [],
+      "elapsed_ms": 90825
+    },
+    {
+      "variant": "before",
+      "workload": "reads-plus-join",
+      "trialNum": 2,
+      "task_id": "read-only-token-benchmark-2a9f62f2-c460-420d-a1c8-bf95cc0ff05a",
+      "start": "2026-12-14T21:08:37.204Z",
+      "end": "2026-12-14T21:08:44.718Z",
+      "outcome": {
+        "state": "succeeded",
+        "terminal": true,
+        "counts": {
+          "pending": 0,
+          "waiting": 0,
+          "running": 0,
+          "succeeded": 3,
+          "partial": 0,
+          "failed": 0,
+          "blocked": 0,
+          "skipped": 0,
+          "cancelled": 0,
+          "needs_attention": 0
+        }
+      },
+      "results": [
+        {
+          "node_id": "glossary",
+          "status": "success",
+          "summary": "Pi extensions|Persona"
+        },
+        {
+          "node_id": "orch",
+          "status": "success",
+          "summary": "Orchestration instructions|You"
+        },
+        {
+          "node_id": "join",
+          "status": "success",
+          "summary": "Pi extensions|Persona|Orchestration instructions|You"
+        }
+      ],
+      "worker_errors": [],
+      "delivery_errors": [],
+      "elapsed_ms": 7758
+    },
+    {
+      "variant": "before",
+      "workload": "reads-plus-join",
+      "trialNum": 3,
+      "task_id": "read-only-token-benchmark-5b4af607-5535-4eb8-9c66-f43fd9f2ea4f",
+      "start": "2026-12-14T21:08:45.032Z",
+      "end": "2026-12-14T21:08:51.544Z",
+      "outcome": {
+        "state": "succeeded",
+        "terminal": true,
+        "counts": {
+          "pending": 0,
+          "waiting": 0,
+          "running": 0,
+          "succeeded": 3,
+          "partial": 0,
+          "failed": 0,
+          "blocked": 0,
+          "skipped": 0,
+          "cancelled": 0,
+          "needs_attention": 0
+        }
+      },
+      "results": [
+        {
+          "node_id": "glossary",
+          "status": "success",
+          "summary": "Language|Persona"
+        },
+        {
+          "node_id": "orch",
+          "status": "success",
+          "summary": "Orchestration instructions|You"
+        },
+        {
+          "node_id": "join",
+          "status": "success",
+          "summary": "Language|Persona|Orchestration instructions|You"
+        }
+      ],
+      "worker_errors": [],
+      "delivery_errors": [],
+      "elapsed_ms": 6762
+    },
+    {
+      "variant": "after",
+      "workload": "reads-plus-join",
+      "trialNum": 3,
+      "task_id": "read-only-token-benchmark-872ad05b-8e40-4905-876e-79c86418083a",
+      "start": "2026-12-14T21:08:51.871Z",
+      "end": "2026-12-14T21:08:58.380Z",
+      "outcome": {
+        "state": "succeeded",
+        "terminal": true,
+        "counts": {
+          "pending": 0,
+          "waiting": 0,
+          "running": 0,
+          "succeeded": 3,
+          "partial": 0,
+          "failed": 0,
+          "blocked": 0,
+          "skipped": 0,
+          "cancelled": 0,
+          "needs_attention": 0
+        }
+      },
+      "results": [
+        {
+          "node_id": "glossary",
+          "status": "success",
+          "summary": "Pi extensions|Persona"
+        },
+        {
+          "node_id": "orch",
+          "status": "success",
+          "summary": "Orchestration instructions|You"
+        },
+        {
+          "node_id": "join",
+          "status": "success",
+          "summary": "Pi extensions|Persona|Orchestration instructions|You"
+        }
+      ],
+      "worker_errors": [],
+      "delivery_errors": [],
+      "elapsed_ms": 6777
+    },
+    {
+      "variant": "before",
+      "workload": "model-dispatched",
+      "trialNum": 1,
+      "start": "2026-12-14T21:08:58.451Z",
+      "end": "2026-12-14T21:09:15.044Z",
+      "elapsed_ms": 16594,
+      "reply": "Pi extensions|Persona|Orchestration instructions|You"
+    },
+    {
+      "variant": "after",
+      "workload": "model-dispatched",
+      "trialNum": 1,
+      "start": "2026-12-14T21:09:15.101Z",
+      "end": "2026-12-14T21:09:41.562Z",
+      "elapsed_ms": 26462,
+      "reply": "Pi extensions|Persona|Orchestration instructions|You"
+    },
+    {
+      "variant": "after",
+      "workload": "model-dispatched",
+      "trialNum": 2,
+      "start": "2026-12-14T21:09:41.631Z",
+      "end": "2026-12-14T21:09:59.918Z",
+      "elapsed_ms": 18288,
+      "reply": "Pi extensions|Persona|Orchestration instructions|You"
+    },
+    {
+      "variant": "before",
+      "workload": "model-dispatched",
+      "trialNum": 2,
+      "start": "2026-12-14T21:09:59.969Z",
+      "end": "2026-12-14T21:10:22.428Z",
+      "elapsed_ms": 22461,
+      "reply": "Pi extensions|Persona|Orchestration instructions|You"
+    },
+    {
+      "variant": "before",
+      "workload": "model-dispatched",
+      "trialNum": 3,
+      "start": "2026-12-14T21:10:22.483Z",
+      "end": "2026-12-14T21:10:39.098Z",
+      "elapsed_ms": 16616,
+      "reply": "Pi extensions|Persona|Orchestration instructions|You"
+    },
+    {
+      "variant": "after",
+      "workload": "model-dispatched",
+      "trialNum": 3,
+      "start": "2026-12-14T21:10:39.152Z",
+      "end": "2026-12-14T21:10:56.128Z",
+      "elapsed_ms": 16977,
+      "reply": "Pi extensions|Persona|Orchestration instructions|You"
+    },
+    {
+      "variant": "before",
+      "workload": "review-loop",
+      "trialNum": 1,
+      "task_id": "read-only-token-benchmark-d3c81bc0-335c-4ea9-8678-a6d22bba3446",
+      "start": "2026-12-14T21:10:56.409Z",
+      "end": "2026-12-14T21:11:05.030Z",
+      "outcome": {
+        "state": "succeeded",
+        "terminal": true,
+        "counts": {
+          "pending": 0,
+          "waiting": 0,
+          "running": 0,
+          "succeeded": 2,
+          "partial": 0,
+          "failed": 0,
+          "blocked": 0,
+          "skipped": 0,
+          "cancelled": 0,
+          "needs_attention": 0
+        }
+      },
+      "results": [
+        {
+          "node_id": "build",
+          "status": "success",
+          "summary": "DRAFT_V2: CHECK_TOKEN_OK"
+        },
+        {
+          "node_id": "review",
+          "status": "success",
+          "summary": "Approved CHECK_TOKEN_OK",
+          "outputs": {
+            "verdict": "approve"
+          }
+        }
+      ],
+      "worker_errors": [],
+      "delivery_errors": [],
+      "elapsed_ms": 8914
+    },
+    {
+      "variant": "after",
+      "workload": "review-loop",
+      "trialNum": 1,
+      "task_id": "read-only-token-benchmark-6692fd4f-dd6a-4257-abea-fbc2f6562883",
+      "start": "2026-12-14T21:11:05.440Z",
+      "end": "2026-12-14T21:11:14.055Z",
+      "outcome": {
+        "state": "succeeded",
+        "terminal": true,
+        "counts": {
+          "pending": 0,
+          "waiting": 0,
+          "running": 0,
+          "succeeded": 2,
+          "partial": 0,
+          "failed": 0,
+          "blocked": 0,
+          "skipped": 0,
+          "cancelled": 0,
+          "needs_attention": 0
+        }
+      },
+      "results": [
+        {
+          "node_id": "build",
+          "status": "success",
+          "summary": "DRAFT_V2: CHECK_TOKEN_OK"
+        },
+        {
+          "node_id": "review",
+          "status": "success",
+          "summary": "Approved CHECK_TOKEN_OK",
+          "outputs": {
+            "verdict": "approve"
+          }
+        }
+      ],
+      "worker_errors": [],
+      "delivery_errors": [],
+      "elapsed_ms": 8962
+    },
+    {
+      "variant": "after",
+      "workload": "review-loop",
+      "trialNum": 2,
+      "task_id": "read-only-token-benchmark-4da312a2-a29b-45c4-9d25-9e4c548c41fb",
+      "start": "2026-12-14T21:11:14.396Z",
+      "end": "2026-12-14T21:11:23.004Z",
+      "outcome": {
+        "state": "succeeded",
+        "terminal": true,
+        "counts": {
+          "pending": 0,
+          "waiting": 0,
+          "running": 0,
+          "succeeded": 2,
+          "partial": 0,
+          "failed": 0,
+          "blocked": 0,
+          "skipped": 0,
+          "cancelled": 0,
+          "needs_attention": 0
+        }
+      },
+      "results": [
+        {
+          "node_id": "build",
+          "status": "success",
+          "summary": "DRAFT_V2: CHECK_TOKEN_OK"
+        },
+        {
+          "node_id": "review",
+          "status": "success",
+          "summary": "Approved CHECK_TOKEN_OK",
+          "outputs": {
+            "verdict": "approve"
+          }
+        }
+      ],
+      "worker_errors": [],
+      "delivery_errors": [],
+      "elapsed_ms": 8893
+    },
+    {
+      "variant": "before",
+      "workload": "review-loop",
+      "trialNum": 2,
+      "task_id": "read-only-token-benchmark-7ac68743-2cb0-4067-8527-cf8c66426bbd",
+      "start": "2026-12-14T21:11:23.385Z",
+      "end": "2026-12-14T21:11:33.014Z",
+      "outcome": {
+        "state": "succeeded",
+        "terminal": true,
+        "counts": {
+          "pending": 0,
+          "waiting": 0,
+          "running": 0,
+          "succeeded": 2,
+          "partial": 0,
+          "failed": 0,
+          "blocked": 0,
+          "skipped": 0,
+          "cancelled": 0,
+          "needs_attention": 0
+        }
+      },
+      "results": [
+        {
+          "node_id": "build",
+          "status": "success",
+          "summary": "DRAFT_V2: CHECK_TOKEN_OK"
+        },
+        {
+          "node_id": "review",
+          "status": "success",
+          "summary": "Approved CHECK_TOKEN_OK",
+          "outputs": {
+            "verdict": "approve"
+          }
+        }
+      ],
+      "worker_errors": [],
+      "delivery_errors": [],
+      "elapsed_ms": 9953
+    },
+    {
+      "variant": "before",
+      "workload": "review-loop",
+      "trialNum": 3,
+      "task_id": "read-only-token-benchmark-13cc8c18-8626-4b7d-b925-8470b9680eb1",
+      "start": "2026-12-14T21:11:33.382Z",
+      "end": "2026-12-14T21:11:40.896Z",
+      "outcome": {
+        "state": "succeeded",
+        "terminal": true,
+        "counts": {
+          "pending": 0,
+          "waiting": 0,
+          "running": 0,
+          "succeeded": 2,
+          "partial": 0,
+          "failed": 0,
+          "blocked": 0,
+          "skipped": 0,
+          "cancelled": 0,
+          "needs_attention": 0
+        }
+      },
+      "results": [
+        {
+          "node_id": "build",
+          "status": "success",
+          "summary": "DRAFT_V2: CHECK_TOKEN_OK"
+        },
+        {
+          "node_id": "review",
+          "status": "success",
+          "summary": "Approved CHECK_TOKEN_OK",
+          "outputs": {
+            "verdict": "approve"
+          }
+        }
+      ],
+      "worker_errors": [],
+      "delivery_errors": [],
+      "elapsed_ms": 7828
+    },
+    {
+      "variant": "after",
+      "workload": "review-loop",
+      "trialNum": 3,
+      "task_id": "read-only-token-benchmark-2ef5480b-ea3f-4e66-848b-40e5b685aa1e",
+      "start": "2026-12-14T21:11:41.289Z",
+      "end": "2026-12-14T21:11:48.908Z",
+      "outcome": {
+        "state": "succeeded",
+        "terminal": true,
+        "counts": {
+          "pending": 0,
+          "waiting": 0,
+          "running": 0,
+          "succeeded": 2,
+          "partial": 0,
+          "failed": 0,
+          "blocked": 0,
+          "skipped": 0,
+          "cancelled": 0,
+          "needs_attention": 0
+        }
+      },
+      "results": [
+        {
+          "node_id": "build",
+          "status": "success",
+          "summary": "DRAFT_V2: CHECK_TOKEN_OK"
+        },
+        {
+          "node_id": "review",
+          "status": "success",
+          "summary": "Approved CHECK_TOKEN_OK",
+          "outputs": {
+            "verdict": "approve"
+          }
+        }
+      ],
+      "worker_errors": [],
+      "delivery_errors": [],
+      "elapsed_ms": 8013
+    }
+  ]
+}
