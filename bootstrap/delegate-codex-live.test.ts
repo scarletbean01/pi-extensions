@@ -19,32 +19,26 @@ function detectLiveCodex(): { ok: true } | { ok: false; reason: string } {
 	return { ok: true };
 }
 
-test("opt-in live Codex CLI smoke test: stdin-EOF, minimal success, resume stability, and observed usage", t => {
-	const check = detectLiveCodex();
-	if (!check.ok) {
-		t.skip(check.reason);
-		return;
-	}
+const LIVE_REVIEW_PLAN = {
+	max_total_attempts: 4,
+	max_total_attempts_source: "built-in" as const,
+	node_count: 2,
+	loops: [{
+		target: "a1-smoke",
+		reviewer: "a2-review",
+		field: "verdict",
+		approve: "approve",
+		reject: "reject",
+		on_reject: "a1-smoke",
+		max_revisions: 1,
+		max_revisions_source: "built-in" as const,
+		on_exhausted: "needs_attention" as const,
+		members: ["a1-smoke", "a2-review"],
+	}],
+};
 
-	const dir = mkdtempSync(join(tmpdir(), "codex-live-smoke-"));
-	t.after(() => rmSync(dir, { recursive: true, force: true }));
-	const sessionDir = join(dir, "session");
-	mkdirSync(sessionDir, { recursive: true });
-	const reviewPlan = {
-		version: 1 as const,
-		loops: [{
-			target: "a1-smoke",
-			reviewer: "a2-review",
-			field: "verdict",
-			approve: "approve",
-			reject: "reject",
-			on_reject: "a1-smoke",
-			max_revisions: 1,
-			members: ["a1-smoke", "a2-review"],
-			resume_mode: "resumable_session" as const,
-		}],
-	};
-	const makeAttemptConfig = (attemptId: string, subTask: string) => parseWorkerConfig({
+function makeLiveAttemptConfig(dir: string, sessionDir: string, attemptId: string, subTask: string) {
+	return parseWorkerConfig({
 		version: 12,
 		runner_kinds: ["delegate"],
 		runner_extensions: { delegate_evidence: 1 },
@@ -54,7 +48,7 @@ test("opt-in live Codex CLI smoke test: stdin-EOF, minimal success, resume stabi
 		attempt_id: attemptId,
 		persona_name: "delegate",
 		kind: "delegate",
-		review_plan: reviewPlan,
+		review_plan: LIVE_REVIEW_PLAN,
 		delegate: {
 			harness: "codex",
 			permission_posture: "scoped",
@@ -71,6 +65,36 @@ test("opt-in live Codex CLI smoke test: stdin-EOF, minimal success, resume stabi
 		task_timeout_ms: 60_000,
 		sub_task: subTask,
 	});
+}
+
+test("live Codex smoke fixture config satisfies parseWorkerConfig and parseReviewPlan", () => {
+	const dir = mkdtempSync(join(tmpdir(), "codex-live-cfg-"));
+	try {
+		const sessionDir = join(dir, "session");
+		mkdirSync(sessionDir, { recursive: true });
+		const cfg = makeLiveAttemptConfig(dir, sessionDir, "a1-smoke-1", "Reply with exactly OK.");
+		assert.equal(cfg.kind, "delegate");
+		assert.equal(cfg.review_plan?.node_count, 2);
+		assert.equal(cfg.review_plan?.max_total_attempts, 4);
+		assert.equal(cfg.review_plan?.loops[0]?.on_exhausted, "needs_attention");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("opt-in live Codex CLI smoke test: stdin-EOF, minimal success, resume stability, and observed usage", t => {
+	const check = detectLiveCodex();
+	if (!check.ok) {
+		t.skip(check.reason);
+		return;
+	}
+
+	const dir = mkdtempSync(join(tmpdir(), "codex-live-smoke-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const sessionDir = join(dir, "session");
+	mkdirSync(sessionDir, { recursive: true });
+	const makeAttemptConfig = (attemptId: string, subTask: string) =>
+		makeLiveAttemptConfig(dir, sessionDir, attemptId, subTask);
 
 	atomicJson(join(sessionDir, "release.json"), { task_id: "live-smoke", token: "live-token" });
 
