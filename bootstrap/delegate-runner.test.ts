@@ -12,12 +12,13 @@ import { supportsDelegateTranscripts } from "./delegate-transcript.ts";
 import { installFakeDelegateHarness } from "./test-support/delegate-adapter.ts";
 import type { Host, HostPreflightResult } from "./host.ts";
 import { executePreparedLaunch } from "./launch.ts";
+import { BootstrapService } from "./lifecycle.ts";
 import { prepareDirectLaunch } from "./planning.ts";
 import { DEFAULT_CANCEL_GRACE_MS, writeRunCancelRecord } from "./cancellation.ts";
 import { executionState, stopExecution } from "./node-runner-scope.ts";
 import { observeStatus, settlementObservations } from "./observation.ts";
 import { addSteeringNote } from "./repair-cleanup.ts";
-import { readSteeringRecords } from "./steering.ts";
+import { createSteeringNoteRecord, readSteeringRecords } from "./steering.ts";
 import { reviewBudgetSummary, reviewVerdict } from "./review-loop.ts";
 import { atomicJson, commandProcessGroupPath, delay, dispositionPath, expectationFor, parseCommandProcessGroupRecord, parseCompletion, parseDisposition, parseManifest, parseWorkerReady, processAlive, readJson, readyPath, resultPath, SessionStore } from "./session-store.ts";
 
@@ -1133,11 +1134,15 @@ tracerTest("fresh revision prompt matches Pi-worker revision header, feedback, a
 	assert.match(prompt2, /Latest review findings \(gate, /);
 	assert.match(prompt2, /fix the edge case/);
 	assert.match(prompt2, /Earlier attempts and review findings/);
+	const flags1Path = join(sessionDir, `${entry!.instance_id}.1.flags.json`);
 	const flags2Path = join(sessionDir, `${entry!.instance_id}.2.flags.json`);
-	if (existsSync(flags2Path)) {
-		const flags2 = readJson<Record<string, string>>(flags2Path);
-		assert.equal(flags2.resume, undefined);
-	}
+	assert.equal(existsSync(flags1Path), true, "expected flags file for attempt 1");
+	assert.equal(existsSync(flags2Path), true, "expected flags file for attempt 2");
+	const flags1 = readJson<Record<string, string>>(flags1Path);
+	const flags2 = readJson<Record<string, string>>(flags2Path);
+	assert.equal(flags1.resume, undefined);
+	assert.equal(flags2.resume, undefined);
+	assert.notEqual(flags2.resume, "fresh-sess-1");
 });
 
 tracerTest("resume revision requires resumable_session, reuses session_id, pins system prompt, and has no local resume_risk when exited", async t => {
@@ -1209,8 +1214,15 @@ tracerTest("resume revision requires resumable_session, reuses session_id, pins 
 	const between = settlementObservations(deps, taskId);
 	assert.equal(between.resume_risk.some(r => r.includes(entry!.instance_id) && /local execution/i.test(r)), false);
 
-	// Submit a steering note while the delegate is parked between attempts.
-	const added = addSteeringNote(deps, taskId, "external", "Please preserve the public export name");
+	// Submit a steering note through production BootstrapService while the delegate is parked between attempts.
+	const service = new BootstrapService({
+		env,
+		home: cwd,
+		stateDir: join(cwd, "index"),
+		execPath: process.execPath,
+		extensionDir: resolve(import.meta.dirname, ".."),
+	});
+	const added = service.addSteeringNote(taskId, "external", "Please preserve the public export name", cwd);
 	assert.ok(added.note_id);
 	writeFileSync(join(cwd, "gate-release"), "go");
 
@@ -1228,6 +1240,11 @@ tracerTest("resume revision requires resumable_session, reuses session_id, pins 
 
 	const prompt2 = readFileSync(join(cwd, `${entry!.instance_id}.2.prompt.txt`), "utf8");
 	assert.match(prompt2, /preserve the public export name/);
+	const steeringIdx = prompt2.indexOf("## Human steering notes");
+	assert.ok(steeringIdx >= 0, "expected steering notes block in prompt2");
+	const steeringSection = prompt2.slice(steeringIdx);
+	assert.doesNotMatch(steeringSection, /bootstrap_request_direction|bootstrap_complete|\bbootstrap_[a-z_]+/);
+	assert.match(steeringSection, /report the conflict in your final result/i);
 	const records = readSteeringRecords(sessionDir);
 	assert.equal(records.notes.length, 1);
 	assert.ok(records.claims.has(added.note_id));
@@ -1273,9 +1290,10 @@ tracerTest("a steering-capable delegate rejects steering submitted mid-attempt w
 	}
 });
 
-for (const [label, outputContract, expectStatus, expectError] of [
-	["settles with best attempt when output contract is satisfied", undefined, "success", null],
-	["fails per output contract when required artifact is missing", { required_artifact_paths: ["missing.txt"] }, "failure", "protocol"],
+for (const [label, subtype, outputContract, expectStatus, expectError] of [
+	["settles with best attempt when output contract is satisfied", "success", undefined, "success", null],
+	["fails per output contract when required artifact is missing", "success", { required_artifact_paths: ["missing.txt"] }, "failure", "protocol"],
+	["fails with protocol error on question terminal subtype without human wait", "question", undefined, "failure", "protocol"],
 ] as const) tracerTest(`clarifying-question delegate ${label}`, async t => {
 	const cwd = mkdtempSync(join(tmpdir(), "delegate-question-"));
 	const taskId = "delegate-question";
@@ -1301,7 +1319,7 @@ for (const [label, outputContract, expectStatus, expectError] of [
 	const sessionDir = join(cwd, ".pi", "agent-sessions", taskId);
 	atomicJson(join(cwd, "script.json"), {
 		sessionDir,
-		lines: [JSON.stringify({ type: "result", subtype: "success", session_id: "q-1", summary: "Should I update foo.ts or bar.ts? Best guess applied to foo.ts." })],
+		lines: [JSON.stringify({ type: "result", subtype, session_id: "q-1", summary: "Should I update foo.ts or bar.ts? Best guess applied to foo.ts." })],
 		exitCode: 0,
 	});
 	await executePreparedLaunch(deps, { ...prepared, taskId });
@@ -1313,7 +1331,10 @@ for (const [label, outputContract, expectStatus, expectError] of [
 	const completion = parseCompletion(readJson(resPath), expectationFor(manifest, entry));
 	assert.equal(completion.result.status, expectStatus);
 	assert.equal(completion.delegate_evidence?.error_class ?? null, expectError);
-	assert.deepEqual(readdirSync(sessionDir).filter(name => /human-wait|direction/i.test(name)), []);
+	const observed = observeStatus(deps, taskId).agents[0]!;
+	assert.notEqual(observed.wait_reason, "human");
+	assert.notEqual(observed.execution, "waiting");
+	assert.notEqual(observed.state, "waiting");
 });
 
 test("stub adapter pinSystemPrompt hook preserves recorded system prompt across resumes", () => {
@@ -1361,7 +1382,190 @@ test("stub adapter pinSystemPrompt hook preserves recorded system prompt across 
 		assert.ok(inv.args.includes("--resume") && inv.args[inv.args.indexOf("--resume") + 1] === "sess-9");
 		assert.equal(inv.args[inv.args.indexOf("--system-prompt") + 1], "PINNED SYSTEM PROMPT");
 		assert.match(inv.args[1] ?? "", /steer note text/);
+		assert.doesNotMatch(inv.args[1] ?? "", /bootstrap_request_direction|bootstrap_complete|\bbootstrap_[a-z_]+/);
+		assert.match(inv.args[1] ?? "", /report the conflict in your final result/i);
+		assert.doesNotMatch(inv.systemPrompt ?? "", /steer note text/);
 	} finally {
 		rmSync(cwd, { recursive: true, force: true });
 	}
+});
+
+tracerTest("delegate invocation preparation error does not consume a pending steering note", async t => {
+	const cwd = mkdtempSync(join(tmpdir(), "delegate-prep-err-"));
+	const taskId = "delegate-prep-err";
+	const env = {
+		...process.env,
+		PI_BOOTSTRAP_TEST_DELEGATE: "1",
+		PI_BOOTSTRAP_TEST_DELEGATE_STEERING: "1",
+		PI_COMS_DIR: join(cwd, "coms"),
+		PATH: `${cwd}:${process.env.PATH}`,
+	};
+	const store = new SessionStore(join(cwd, "index"));
+	cleanDetachedDelegate(t, cwd, store, taskId);
+	const noHost = () => { throw new Error("headless run must not contact Host"); };
+	const deps = {
+		env, store, home: cwd, execPath: process.execPath, extensionDir: resolve(import.meta.dirname, ".."), now: Date.now,
+		checkHostAvailable: noHost, selectAndPreflightHost: noHost, assertNotFactoryRequestId: () => {}, dispatcher: () => undefined,
+		isFactoryManagedRun: () => false, reconcileRun: () => store.load(taskId), persistPreReleaseCancel: () => {},
+		closeOwnedEntries: noHost, defaultCoordinationPath: () => join(cwd, "coordination"), snapshotFileHashCache: new Map(),
+	};
+	installFakeDelegateHarness(cwd);
+	const prepared = prepareDirectLaunch(deps, {
+		topology: "graph", project_cwd: cwd, task: "prep error preserves steering", ready_timeout_ms: 5000,
+		agents: [{ kind: "delegate", node_id: "external", sub_task: "trace", delegate: { harness: "claude", inactivity_s: 2 } }],
+	});
+	const sessionDir = join(cwd, ".pi", "agent-sessions", taskId);
+	let noteId = "";
+	await executePreparedLaunch(deps, { ...prepared, taskId, update(manifest) {
+		const entry = manifest.pane_manifest[0]!;
+		if (entry.status !== "ready" || existsSync(join(sessionDir, "release.json")) || noteId) return;
+		// Persist a pending steering note before launch, then tamper task input so buildInvocation throws.
+		noteId = createSteeringNoteRecord({
+			sessionDir,
+			taskId,
+			runToken: manifest.token,
+			nodeId: entry.node_id,
+			instanceId: entry.instance_id,
+			text: "do not lose this note on input error",
+		}).note_id;
+		const inputFile = taskInputPath(sessionDir, entry.instance_id);
+		const original = readJson<ReturnType<typeof buildTaskInputRecord>>(inputFile);
+		atomicJson(inputFile, buildTaskInputRecord({ ...original, assignment: { ...original.assignment, sub_task: "changed" } }));
+	} });
+	const manifest = store.load(taskId);
+	const entry = manifest.pane_manifest[0]!;
+	const resPath = resultPath(sessionDir, entry.instance_id);
+	const errorPath = join(sessionDir, `${entry.instance_id}.error.json`);
+	const deadline = Date.now() + 5000;
+	while (!existsSync(resPath) && !existsSync(errorPath) && Date.now() < deadline) await delay(25);
+	assert.ok(existsSync(errorPath) || parseCompletion(readJson(resPath), expectationFor(manifest, entry)).result.status === "failure");
+	assert.ok(noteId);
+	const records = readSteeringRecords(sessionDir);
+	assert.equal(records.notes.length, 1);
+	assert.equal(records.claims.has(noteId), false, "steering note must not be consumed when invocation preparation throws");
+});
+
+tracerTest("steering lock timeout does not fail delegate attempt or consume pending note", async t => {
+	const cwd = mkdtempSync(join(tmpdir(), "delegate-steer-lock-"));
+	const taskId = "delegate-steer-lock";
+	const env = {
+		...process.env,
+		PI_BOOTSTRAP_TEST_DELEGATE: "1",
+		PI_BOOTSTRAP_TEST_DELEGATE_STEERING: "1",
+		PI_COMS_DIR: join(cwd, "coms"),
+		PATH: `${cwd}:${process.env.PATH}`,
+	};
+	const store = new SessionStore(join(cwd, "index"));
+	cleanDetachedDelegate(t, cwd, store, taskId);
+	const noHost = () => { throw new Error("headless run must not contact Host"); };
+	const deps = {
+		env, store, home: cwd, execPath: process.execPath, extensionDir: resolve(import.meta.dirname, ".."), now: Date.now,
+		checkHostAvailable: noHost, selectAndPreflightHost: noHost, assertNotFactoryRequestId: () => {}, dispatcher: () => undefined,
+		isFactoryManagedRun: () => false, reconcileRun: () => store.load(taskId), persistPreReleaseCancel: () => {},
+		closeOwnedEntries: noHost, defaultCoordinationPath: () => join(cwd, "coordination"), snapshotFileHashCache: new Map(),
+	};
+	installFakeDelegateHarness(cwd);
+	const prepared = prepareDirectLaunch(deps, {
+		topology: "graph", project_cwd: cwd, task: "lock timeout non-fatal", ready_timeout_ms: 10000,
+		agents: [{ kind: "delegate", node_id: "external", sub_task: "trace", delegate: { harness: "claude", inactivity_s: 2 } }],
+	});
+	const sessionDir = join(cwd, ".pi", "agent-sessions", taskId);
+	const lockPath = join(sessionDir, "steering.lock");
+	t.after(() => rmSync(lockPath, { force: true }));
+	let noteId = "";
+	atomicJson(join(cwd, "script.json"), {
+		sessionDir,
+		lines: [JSON.stringify({ type: "result", subtype: "success", session_id: "lock-ok-1", summary: "completed despite lock timeout" })],
+		exitCode: 0,
+	});
+	await executePreparedLaunch(deps, { ...prepared, taskId, update(manifest) {
+		const entry = manifest.pane_manifest[0]!;
+		if (entry.status !== "ready" || existsSync(join(sessionDir, "release.json")) || noteId) return;
+		noteId = createSteeringNoteRecord({
+			sessionDir,
+			taskId,
+			runToken: manifest.token,
+			nodeId: entry.node_id,
+			instanceId: entry.instance_id,
+			text: "preserve across lock timeout",
+		}).note_id;
+		// Hold the steering lock with this live PID so claimPendingSteeringNotes hits a lock timeout.
+		writeFileSync(lockPath, JSON.stringify({ pid: process.pid, instance: "external-lock-holder", started_at: new Date().toISOString() }));
+	} });
+	const manifest = store.load(taskId);
+	const entry = manifest.pane_manifest[0]!;
+	const resPath = resultPath(sessionDir, entry.instance_id);
+	const deadline = Date.now() + 15000;
+	while (!existsSync(resPath) && Date.now() < deadline) await delay(25);
+	const completion = parseCompletion(readJson(resPath), expectationFor(manifest, entry));
+	assert.equal(completion.result.status, "success");
+	assert.ok(noteId);
+	const records = readSteeringRecords(sessionDir);
+	assert.equal(records.notes.length, 1);
+	assert.equal(records.claims.has(noteId), false, "steering note must remain unconsumed after lock timeout");
+});
+
+tracerTest("steering submission after working progress snapshot (pre-spawn window) is rejected without queuing", async t => {
+	const cwd = mkdtempSync(join(tmpdir(), "delegate-postclaim-win-"));
+	const taskId = "delegate-postclaim-win";
+	const env = {
+		...process.env,
+		PI_BOOTSTRAP_TEST_DELEGATE: "1",
+		PI_BOOTSTRAP_TEST_DELEGATE_STEERING: "1",
+		PI_COMS_DIR: join(cwd, "coms"),
+		PATH: `${cwd}:${process.env.PATH}`,
+	};
+	const service = new BootstrapService({
+		env,
+		home: cwd,
+		stateDir: join(cwd, "index"),
+		execPath: process.execPath,
+		extensionDir: resolve(import.meta.dirname, ".."),
+	});
+	cleanDetachedDelegate(t, cwd, service.store, taskId);
+	const noHost = () => { throw new Error("headless run must not contact Host"); };
+	const deps = {
+		env, store: service.store, home: cwd, execPath: process.execPath, extensionDir: resolve(import.meta.dirname, ".."), now: Date.now,
+		checkHostAvailable: noHost, selectAndPreflightHost: noHost, assertNotFactoryRequestId: () => {}, dispatcher: () => undefined,
+		isFactoryManagedRun: () => false, reconcileRun: () => service.store.load(taskId), persistPreReleaseCancel: () => {},
+		closeOwnedEntries: noHost, defaultCoordinationPath: () => join(cwd, "coordination"), snapshotFileHashCache: new Map(),
+	};
+	installFakeDelegateHarness(cwd);
+	const prepared = prepareDirectLaunch(deps, {
+		topology: "graph", project_cwd: cwd, task: "post-claim window reject", ready_timeout_ms: 5000,
+		agents: [{ kind: "delegate", node_id: "external", sub_task: "trace", delegate: { harness: "claude", inactivity_s: 2 } }],
+	});
+	const sessionDir = join(cwd, ".pi", "agent-sessions", taskId);
+	atomicJson(join(cwd, "script.json"), {
+		sessionDir,
+		lines: [JSON.stringify({ type: "result", subtype: "success", session_id: "win-1", summary: "done" })],
+		exitCode: 0,
+	});
+	let checked = false;
+	await executePreparedLaunch(deps, { ...prepared, taskId, update(manifest) {
+		const entry = manifest.pane_manifest[0]!;
+		if (entry.status !== "ready" || existsSync(join(sessionDir, "release.json")) || checked) return;
+		checked = true;
+		// Simulate the exact state published by node-runner immediately before claimPendingSteeringNotes (no child process yet).
+		atomicJson(join(sessionDir, `${entry.instance_id}.progress.json`), {
+			token: manifest.token,
+			instance_id: entry.instance_id,
+			attempt_id: entry.instance_id,
+			state: "working",
+			started_at: Date.now(),
+			activity_at: Date.now(),
+			updated_at: Date.now(),
+		});
+		assert.equal(observeStatus(deps, taskId).agents[0]!.execution, "running");
+		assert.throws(
+			() => service.addSteeringNote(taskId, "external", "late note in pre-spawn window", cwd),
+			/mid-attempt|between attempts/i,
+		);
+		assert.deepEqual(readSteeringRecords(sessionDir).notes, []);
+	} });
+	assert.equal(checked, true);
+	const entry = service.store.load(taskId).pane_manifest[0]!;
+	const resPath = resultPath(sessionDir, entry.instance_id);
+	const deadline = Date.now() + 5000;
+	while (!existsSync(resPath) && Date.now() < deadline) await delay(25);
 });

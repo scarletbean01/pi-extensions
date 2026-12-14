@@ -58,7 +58,7 @@ import {
 } from "./review-loop.ts";
 import {
 	atomicJson, commandProcessGroupPath, completionRecord, delay, dispositionPath, dispositionRecord, errorMessage,
-	failurePolicyOf, inboundEdgesOf, killProcessGroup, parseCommandProcessGroupRecord, parseCompletion, parseDisposition, parseWorkerConfig,
+	failurePolicyOf, inboundEdgesOf, isBootstrapLockTimeout, killProcessGroup, parseCommandProcessGroupRecord, parseCompletion, parseDisposition, parseWorkerConfig,
 	parseWorkerReady, pathEntryExists, processGroupAlive, processStartTime, publishExclusive, readJson, readRegularJsonNoSymlink,
 	readyPath, resultPath,
 	type BootstrapResult, type CommandEvidence, type CommandProcessGroupRecord,
@@ -577,6 +577,12 @@ export function createNodeRunnerDriver(
 			}
 			return { session_id: priorSessionId, ...(priorSystemPrompt !== undefined ? { system_prompt: priorSystemPrompt } : {}) };
 		})();
+		let cachedDelegateInputs: ReturnType<typeof materializeDelegateInputs> | undefined;
+		const getDelegateInputs = () => {
+			if (config.kind !== "delegate") return undefined;
+			if (!cachedDelegateInputs) cachedDelegateInputs = materializeDelegateInputs(config, key, delegateSources, authoritativeBrief);
+			return cachedDelegateInputs;
+		};
 		const buildInvocation = (steeringNotes?: readonly SteeringNoteRecord[]) => adapter.buildInvocation(config, {
 			key,
 			inputKey,
@@ -590,7 +596,7 @@ export function createNodeRunnerDriver(
 			} }),
 			...(delegateResume ? { delegateResume } : {}),
 			...(steeringNotes?.length ? { steeringNotes } : {}),
-			...(config.kind === "delegate" ? { delegateInputs: materializeDelegateInputs(config, key, delegateSources, authoritativeBrief) } : {}),
+			...(config.kind === "delegate" ? { delegateInputs: getDelegateInputs() } : {}),
 		});
 		const initialInvocation = config.kind === "delegate" ? undefined : buildInvocation();
 
@@ -717,6 +723,26 @@ export function createNodeRunnerDriver(
 			throw new Error(`${label} process group record already exists for ${key}`);
 		}
 
+		// Build and validate the invocation before claiming any steering notes so throwing input/adapter
+		// preparation can never consume a pending note without delivering it.
+		let invocation: ReturnType<typeof buildInvocation>;
+		try {
+			invocation = initialInvocation ?? buildInvocation();
+		} catch (error) {
+			releaseCheckoutObservation();
+			throw error;
+		}
+		const startedIso = new Date().toISOString();
+		const startMs = Date.now();
+		started = true;
+		checkoutAdmitted = false;
+		handoffRetryAttempts = 0;
+		transientWaitSince = undefined;
+		startedAt = startMs;
+		activityAt = startMs;
+		// Publish running/working progress before claiming steering so submissions after this point
+		// observe the running headless attempt and reject immediately instead of leaving notes pending.
+		heartbeat();
 		let claimedSteering: SteeringNoteRecord[] = [];
 		if (caps.steering_notes && caps.completion_channel !== "host_ipc") {
 			try {
@@ -736,16 +762,18 @@ export function createNodeRunnerDriver(
 					},
 				});
 			} catch (error) {
-				releaseCheckoutObservation();
-				throw error;
+				if (!isBootstrapLockTimeout(error)) {
+					started = false;
+					startedAt = undefined;
+					activityAt = undefined;
+					heartbeat();
+					releaseCheckoutObservation();
+					throw error;
+				}
 			}
-		}
-		let invocation: ReturnType<typeof buildInvocation>;
-		try {
-			invocation = initialInvocation ?? buildInvocation(claimedSteering);
-		} catch (error) {
-			releaseCheckoutObservation();
-			throw error;
+			if (claimedSteering.length > 0) {
+				invocation = buildInvocation(claimedSteering);
+			}
 		}
 		if (config.kind === "delegate" && invocation.systemPrompt !== undefined) {
 			atomicJson(join(config.session_dir, `${key}.delegate-session.json`), {
@@ -753,15 +781,6 @@ export function createNodeRunnerDriver(
 				...(delegateResume ? { resumed_from_session_id: delegateResume.session_id } : {}),
 			});
 		}
-		const startedIso = new Date().toISOString();
-		const startMs = Date.now();
-		started = true;
-		checkoutAdmitted = false;
-		handoffRetryAttempts = 0;
-		transientWaitSince = undefined;
-		startedAt = startMs;
-		activityAt = startMs;
-		heartbeat();
 
 		let stdoutBytes = 0;
 		let stderrBytes = 0;

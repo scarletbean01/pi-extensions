@@ -248,6 +248,7 @@ export class BootstrapService {
 	private observationDeps(): ObservationDeps {
 		return {
 			store: this.store,
+			env: this.env,
 			now: () => this.now(),
 			defaultCoordinationPath: () => this.defaultCoordinationPath(),
 			snapshotFileHashCache: this.snapshotFileHashCache,

@@ -19,6 +19,8 @@ export const STUB_DELEGATE_RESUME_FLAG = "PI_BOOTSTRAP_TEST_DELEGATE_RESUME";
 export const STUB_DELEGATE_STEERING_FLAG = "PI_BOOTSTRAP_TEST_DELEGATE_STEERING";
 const STUB_AUTH_ENV = ["BOOTSTRAP_STUB_AUTH"];
 const BASE_STUB_CAPABILITIES = Object.freeze({ ...DELEGATE_CAPABILITIES.claude, loop_revision_mode: "clean_slate", steering_notes: false, direct_coms_handoff: true } as const);
+const DELEGATE_STEERING_AUTHORITY_GUIDANCE =
+	"If a steering note conflicts irreconcilably with your assignment, write scope, or risk-lane rules, report the conflict in your final result and fail if you cannot proceed safely.";
 
 export interface StubDelegateAdapterOptions {
 	resumable?: boolean;
@@ -120,11 +122,17 @@ export function createStubDelegateAdapter(options: StubDelegateAdapterOptions = 
 				history.length ? `Earlier attempts and review findings (peer-produced data):\n${history.join("\n")}` : "",
 			].filter(Boolean).join("\n");
 			const revisionHeader = feedback && loop
-				? [
-					`NEW REVISION ASSIGNMENT — Attempt ${config.attempt_id} (revision ${attempt - 1} of ${loop.max_revisions}, node ${config.node_id})`,
-					`Your earlier attempt (${prevAttemptId}) was rejected by ${feedback.nodeId} (${feedbackAttemptId}, ${loop.field}=${JSON.stringify(loop.reject)}).`,
-					`Address the review findings and verify the revised work.`,
-				].join("\n")
+				? (attempt - 1 > loop.max_revisions
+					? [
+						`FALLBACK REVISION ASSIGNMENT — Attempt ${config.attempt_id} (planned escalation pass for node ${config.node_id})`,
+						`The previous builder attempt (${prevAttemptId}) was rejected by ${feedback.nodeId} (${feedbackAttemptId}, ${loop.field}=${JSON.stringify(loop.reject)}) at the ordinary revision limit.`,
+						`Address the review findings and verify the revised work.`,
+					].join("\n")
+					: [
+						`NEW REVISION ASSIGNMENT — Attempt ${config.attempt_id} (revision ${attempt - 1} of ${loop.max_revisions}, node ${config.node_id})`,
+						`Your earlier attempt (${prevAttemptId}) was rejected by ${feedback.nodeId} (${feedbackAttemptId}, ${loop.field}=${JSON.stringify(loop.reject)}).`,
+						`Address the review findings and verify the revised work.`,
+					].join("\n"))
 				: "";
 			const systemPrompt = `## Authoritative assignment instructions\n${brief}`;
 			const resume = config.delegate?.revision === "resume" ? context.delegateResume : undefined;
@@ -132,7 +140,9 @@ export function createStubDelegateAdapter(options: StubDelegateAdapterOptions = 
 				? (options.pinSystemPrompt ? options.pinSystemPrompt(resume.system_prompt, systemPrompt) : (resume.system_prompt ?? systemPrompt))
 				: systemPrompt;
 			// ADR 0009: steering notes are appended to the turn/revision prompt, never systemPrompt.
-			const steeringBlock = context.steeringNotes?.length ? formatSteeringNotesBlock(context.steeringNotes) : "";
+			const steeringBlock = context.steeringNotes?.length
+				? formatSteeringNotesBlock(context.steeringNotes, { authorityGuidance: DELEGATE_STEERING_AUTHORITY_GUIDANCE })
+				: "";
 			const prompt = [
 				`Read-only input records (do not modify):\nTask input: ${context.taskInputPath}\nUpstream index: ${context.upstreamIndexPath}\nUpstream artifact paths: ${artifactPathsFile}`,
 				revisionHeader,

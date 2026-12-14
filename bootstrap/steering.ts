@@ -1101,12 +1101,23 @@ export function claimPendingSteeringNotes(params: {
 	}, params.lockWaitMs);
 }
 
+export interface FormatSteeringNotesOptions {
+	authorityGuidance?: string;
+}
+
+const DEFAULT_STEERING_AUTHORITY_GUIDANCE =
+	"If a steering note conflicts irreconcilably with your assignment, write scope, or risk-lane rules, ask via `bootstrap_request_direction` (if enabled) or report the conflict via `bootstrap_complete` (`failure` if unable to proceed safely).";
+
 /** Format claimed FIFO steering notes with explicit authority-boundary framing for turn messages (never systemPrompt). */
-export function formatSteeringNotesBlock(notes: readonly SteeringNoteRecord[]): string {
+export function formatSteeringNotesBlock(
+	notes: readonly SteeringNoteRecord[],
+	options: FormatSteeringNotesOptions = {},
+): string {
 	if (notes.length === 0) return "";
+	const guidance = options.authorityGuidance ?? DEFAULT_STEERING_AUTHORITY_GUIDANCE;
 	const header = [
 		"## Human steering notes (runtime guidance)",
-		"Authority boundary: These human-authored steering notes guide execution strictly within your existing assignment, declared write scope (`write_paths`), risk lane, and decision verdict rules. They do not alter graph topology, expand `write_paths`, bypass `closed` risk-lane approvals, or directly bind a decision verdict. If a steering note conflicts irreconcilably with your assignment, write scope, or risk-lane rules, ask via `bootstrap_request_direction` (if enabled) or report the conflict via `bootstrap_complete` (`failure` if unable to proceed safely).",
+		`Authority boundary: These human-authored steering notes guide execution strictly within your existing assignment, declared write scope (\`write_paths\`), risk lane, and decision verdict rules. They do not alter graph topology, expand \`write_paths\`, bypass \`closed\` risk-lane approvals, or directly bind a decision verdict. ${guidance}`,
 	];
 	const items = notes.map((note, idx) => `${idx + 1}. [note_id=${note.note_id}, created_at=${note.created_at}]\n${note.text}`);
 	return `${header.join("\n")}\n\n${items.join("\n\n")}`;
