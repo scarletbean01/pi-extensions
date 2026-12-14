@@ -1764,13 +1764,15 @@ export default function (pi: ExtensionAPI) {
 			max_total_attempts: Type.Optional(Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER, description: "Decision-run budget; default initial attempts + loop revisions. bootstrap.json ceilings apply; launch must cover every node." })),
 			dry_run: Type.Optional(Type.Boolean({ description: "Validate, return resolved plan, and save a 1h plan_id without creating a run or Host terminals; recommended before first launch." })),
 			wait_ms: Type.Optional(Type.Integer({ minimum: 0, maximum: MAX_WAIT_MS, description: `Block after launch (max ${MAX_WAIT_MS}ms) until settled; not with dry_run.` })),
-			auto_report: Type.Optional(Type.Boolean({ description: "Save report.json on clean waited completion (default true)." })),
+			auto_report: Type.Optional(Type.Boolean({ description: "Save report.json on clean waited completion (default true); not with dry_run." })),
 		}),
 		async execute(toolCallId, params, signal, onUpdate, ctx) {
 			try {
-				activate(...runTools);
 				if (params.dry_run && params.wait_ms !== undefined) {
 					throw new Error("Cannot combine dry_run: true with wait_ms");
+				}
+				if (params.dry_run && params.auto_report !== undefined) {
+					throw new Error("Cannot combine dry_run: true with auto_report");
 				}
 				if (Object.hasOwn(params as Record<string, unknown>, "personas") && (params as Record<string, unknown>).personas !== undefined) {
 					throw new Error('Inline "personas" are only supported on Factory drafts; direct runs and dry-run staging must use Persona files in .pi/agents/ or ~/.pi/agent/agents/.');
@@ -1791,10 +1793,12 @@ export default function (pi: ExtensionAPI) {
 					if (params.dry_run) {
 						const { dry_run: _dryRun, plan_id: _planId, ...request } = params;
 						const staged = service.stagePlan(request as GenerateRequest, ctx.model);
+						activate(...runTools);
 						const next = `Launch with { plan_id: "${staged.plan_id}" } (expires in 1h).`;
 						return response(`Dry run OK — no run or Host terminals created; staged plan saved as ${staged.plan_id}.\nplan_id: "${staged.plan_id}"\n${formatPlan(staged.plan)}\n${next}`, { status: "planned", plan_id: staged.plan_id, expires_at: staged.expires_at, plan: staged.plan });
 					}
 				}
+				activate(...runTools);
 				const onManifestUpdate = (manifest: BootstrapManifest) => {
 					onUpdate?.(response(`Bootstrap ${manifest.task_id}: ${manifest.phase}`, publicManifest(manifest)));
 				};

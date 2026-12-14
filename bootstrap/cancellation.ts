@@ -69,6 +69,7 @@ export interface ProgressSnapshot {
 	state: string;
 	activity_at?: number;
 	started_at?: number;
+	first_admitted_at?: number;
 	waiting_for_human_since?: number;
 	checkout_wait_since?: number;
 }

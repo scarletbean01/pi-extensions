@@ -15,6 +15,7 @@ import { writeScopePath } from "./write-scope.ts";
 import { BootstrapService } from "./lifecycle.ts";
 import { createManagerAuthority, defaultFactoryStorePath, factoryOperations } from "../factory/operations.ts";
 import { notification, workerFromConfig } from "./test-support/chain-fixture.ts";
+import { DISPATCHER_SCHEMA_BASE_CHARS, DISPATCHER_SCHEMA_BUDGET, DISPATCHER_SCHEMA_BUDGET_SLACK, DISPATCHER_SCHEMA_BYTES, DISPATCHER_SCHEMA_CHARS, DISPATCHER_SCHEMA_VALIDATION_SHA256 } from "./test-support/schema-baseline.ts";
 
 import { validateDraftShape } from "../factory/draft.ts";
 import { listBundledTemplates, materializeTemplateDraft } from "../factory/templates.ts";
@@ -118,15 +119,15 @@ test("all bundled templates dry-run with blocking Write scope within the dispatc
 	const schemas = [...f.tools.values()].map(({ name, description, parameters }) => ({ name, description, parameters }));
 	const serialized = JSON.stringify(schemas);
 	const characters = serialized.length;
-	// Re-pinned for p2-02: optional wait_ms and auto_report on bootstrap_generate.
-	assert.equal(characters, 25_012, "serialized character baseline");
-	assert.equal(Buffer.byteLength(serialized), 25_018, "serialized UTF-8 byte baseline");
+	// Re-pinned for p2-02 + integration fix: optional wait_ms and auto_report ("not with dry_run") on bootstrap_generate.
+	assert.equal(characters, DISPATCHER_SCHEMA_CHARS, "serialized character baseline");
+	assert.equal(Buffer.byteLength(serialized), DISPATCHER_SCHEMA_BYTES, "serialized UTF-8 byte baseline");
 	t.diagnostic(`Eight dispatcher schemas: ${characters} serialized characters`);
 	const validation = JSON.stringify(schemas.map(({ name, parameters }) => ({ name, parameters })), (key, value) => key === "description" ? undefined : value);
 	// Re-pinned for p2-02: optional wait_ms and auto_report on bootstrap_generate.
-	assert.equal(createHash("sha256").update(validation).digest("hex"), "1b3c3a2b36e6d068fcc41e0840856b3f5cdaed283e1d219a2488fe8b57fc63e6");
-	// Ticket 06 base (272c0d4): 24,582; p2-02 adds wait_ms/auto_report (+279 vs dw-02 24,733).
-	assert.ok(characters <= 24582 + 450, `schema budget exceeded: ${characters}`);
+	assert.equal(createHash("sha256").update(validation).digest("hex"), DISPATCHER_SCHEMA_VALIDATION_SHA256);
+	// Ticket 06 base (272c0d4): 24,582; p2-02 + "not with dry_run" adds wait_ms/auto_report (+297 vs dw-02 24,733).
+	assert.ok(characters <= DISPATCHER_SCHEMA_BUDGET, `schema budget exceeded: ${characters} > ${DISPATCHER_SCHEMA_BASE_CHARS} + ${DISPATCHER_SCHEMA_BUDGET_SLACK}`);
 	assert.equal(schemas.length, 8);
 });
 
@@ -3961,13 +3962,15 @@ test("bootstrap_generate supports wait_ms and auto_report, rejects dry_run with 
 	writeFileSync(join(f.cwd, ".pi", "agents", "helper.md"), "---\nmodel: provider/model\n---\nHelp.");
 	await f.hooks.get("session_start")!({}, f.ctx);
 
-	// 1. Schema exposes wait_ms and auto_report and description mentions blocking wait.
+	// 1. Schema exposes wait_ms and auto_report and descriptions note blocking wait / dry_run rejection.
 	const genTool = f.tools.get("bootstrap_generate");
 	assert.ok(genTool.parameters.properties.wait_ms, "bootstrap_generate schema exposes wait_ms");
 	assert.ok(genTool.parameters.properties.auto_report, "bootstrap_generate schema exposes auto_report");
 	assert.match(genTool.description, /wait_ms/);
+	assert.match(genTool.parameters.properties.auto_report.description, /dry_run/);
 
-	// 2. dry_run: true + wait_ms (both > 0 and 0) is rejected cleanly.
+	// 2. dry_run: true + wait_ms (both > 0 and 0) or auto_report is rejected cleanly without activating run tools.
+	const toolsBeforeReject = [...f.activeTools];
 	for (const waitMs of [1000, 0]) {
 		const conflict = await f.call("bootstrap_generate", {
 			topology: "graph", task: "Conflict", project_cwd: f.cwd, dry_run: true, wait_ms: waitMs,
@@ -3975,10 +3978,29 @@ test("bootstrap_generate supports wait_ms and auto_report, rejects dry_run with 
 		});
 		assert.equal(conflict.isError, true, `expected conflict error for wait_ms=${waitMs}`);
 		assert.match(text(conflict), /dry_run.*wait_ms|wait_ms.*dry_run/i);
+		assert.deepEqual(f.activeTools, toolsBeforeReject, "rejected dry_run + wait_ms must not activate run tools");
+	}
+	for (const autoReport of [true, false]) {
+		const conflict = await f.call("bootstrap_generate", {
+			topology: "graph", task: "Conflict auto_report", project_cwd: f.cwd, dry_run: true, auto_report: autoReport,
+			agents: [{ node_id: "only", persona: "helper", sub_task: "Run" }],
+		});
+		assert.equal(conflict.isError, true, `expected conflict error for auto_report=${autoReport}`);
+		assert.match(text(conflict), /dry_run.*auto_report|auto_report.*dry_run/i);
+		assert.deepEqual(f.activeTools, toolsBeforeReject, "rejected dry_run + auto_report must not activate run tools");
+	}
+	for (const invalidParams of [
+		{ plan_id: "plan-00000000000000000000000000000000", dry_run: true },
+		{ topology: "graph", task: "Inline", project_cwd: f.cwd, personas: { helper: "x" }, agents: [{ node_id: "only", persona: "helper", sub_task: "Run" }] },
+		{ topology: "graph" },
+	]) {
+		const rejected = await f.call("bootstrap_generate", invalidParams);
+		assert.equal(rejected.isError, true);
+		assert.deepEqual(f.activeTools, toolsBeforeReject, `rejected invalid bootstrap_generate (${JSON.stringify(invalidParams)}) must not activate run tools`);
 	}
 
-	// 3. Omitted wait_ms / wait_ms: 0 return immediately with Next: bootstrap_status guidance.
-	for (const [idx, extra] of [{}, { wait_ms: 0 }].entries()) {
+	// 3. Omitted wait_ms / wait_ms: 0 return immediately with Next: bootstrap_status guidance (auto_report without wait_ms is ignored).
+	for (const [idx, extra] of [{}, { wait_ms: 0 }, { auto_report: false }].entries()) {
 		const imm = await f.call("bootstrap_generate", {
 			topology: "graph", task: `Immediate ${JSON.stringify(extra)}`, project_cwd: f.cwd,
 			cleanup: "manual",
@@ -4176,4 +4198,31 @@ test("waited bootstrap_generate strictly suppresses duplicate cleanup triggerTur
 	const raceEvent = f.followUpEvents.find(ev => ev.content.includes(racingCfg!.task_id));
 	assert.ok(raceEvent, "widget cleanup during waited bootstrap_generate must emit display follow-up");
 	assert.equal(raceEvent.triggerTurn, false, "waited bootstrap_generate must suppress triggerTurn on racing widget cleanup");
+});
+
+test("resumed session with only cleaned local runs drops restored run tools during resources_discover", async t => {
+	const f = loaded(t);
+	const taskId = "local-cleaned-only";
+	const dir = join(f.cwd, ".pi", "agent-sessions", taskId);
+	mkdirSync(dir, { recursive: true });
+	atomicJson(join(dir, "manifest.json"), {
+		task_id: taskId,
+		token: "tok-cleaned",
+		topology: "team",
+		phase: "cleaned",
+		status: "cleaned",
+		project_cwd: f.cwd,
+		session_dir: dir,
+		workspace_id: "w",
+		created_at: new Date().toISOString(),
+		updated_at: new Date().toISOString(),
+		pane_manifest: [
+			{ instance_id: "a1-only", name: "only", pane_id: "p1", tab_id: "t1", model: "provider/model", sub_task: "Run", role: "worker" },
+		],
+	});
+	// Simulate a resumed session whose transcript restored all four run-management tools.
+	f.setActiveTools(["read", "other_active", "bootstrap_generate", "bootstrap_status", "bootstrap_report", "bootstrap_cancel", "bootstrap_cleanup"]);
+	await f.hooks.get("session_start")!({}, f.ctx);
+	await f.hooks.get("resources_discover")!({ cwd: f.cwd, reason: "startup" }, f.ctx);
+	assert.deepEqual(f.activeTools, ["read", "other_active", "bootstrap_generate"], "cleaned local-only run must not keep restored run tools active on resume");
 });

@@ -351,7 +351,7 @@ test("typecheck rejects missing main declarations and unsupported Pi versions cl
 	}
 	const unsupportedVersion = await runTypecheck({ projectRoot: unsupported.projectRoot, env: typecheckEnv(unsupported), out: quiet });
 	assert.equal(unsupportedVersion.exitCode, 0);
-	assert.match(unsupportedVersion.summary, /UNVERIFIED.*Pi version 0\.80\.2 is outside the supported range 1\.5\.x–1\.8\.0/);
+	assert.match(unsupportedVersion.summary, /UNVERIFIED.*Pi version 0\.80\.2 is outside the supported range 1\.5\.x–1\.8\.0, 1\.10\.0/);
 	assert.equal(existsSync(unsupported.log), false);
 
 	const mismatched = typecheckFixture(t);

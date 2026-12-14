@@ -2062,6 +2062,139 @@ test("join context hook filters claimed coms-inbound bootstrap-handoff envelopes
 	assert.equal(await hooks.get("context")!({ messages: [leftWake, rightWake] }), undefined, "context hook must leave messages untouched so Pi does not collapse system messages");
 });
 
+test("reloaded loop join rehydrates all claimed handoff ids from durable join claim", async t => {
+	const root = mkdtempSync(join(tmpdir(), "bootstrap-worker-join-reload-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const taskId = "join-reload-task";
+	const roster = [
+		{ instance_id: "a1-left", node_id: "left", persona_name: "scout", sub_task: "left" },
+		{ instance_id: "a2-right", node_id: "right", persona_name: "scout", sub_task: "right" },
+		{ instance_id: "a3-join", node_id: "join", persona_name: "joiner", sub_task: "join" },
+	];
+	const reviewPlan = {
+		max_total_attempts: 6,
+		max_total_attempts_source: "built-in" as const,
+		node_count: 3,
+		loops: [{
+			reviewer: "a3-join",
+			target: "a1-left",
+			members: ["a1-left", "a3-join"],
+			field: "verdict",
+			approve: "approve",
+			reject: "revise",
+			max_revisions: 2,
+			on_exhausted: "needs_attention" as const,
+		}],
+	};
+	const leftCfg: WorkerConfig = {
+		version: 6, task_id: taskId, token: "token", session_dir: root, project_cwd: root,
+		coms_dir: join(root, "coms"), coms_project: `boot-${taskId}`,
+		instance_id: "a1-left", node_id: "left", persona_name: "scout", attempt_id: "a1-left.1",
+		persona: "LEFT", tools: ["read"], sub_task: "left", topology: "graph",
+		outbound_edges: ["a3-join"], handoff_protocol: 1, roster, review_plan: reviewPlan,
+		startup_message: "bootstrap-start:token:a1-left", ready_timeout_ms: 1000,
+	};
+	const rightCfg: WorkerConfig = {
+		...leftCfg,
+		instance_id: "a2-right", node_id: "right", attempt_id: "a2-right.1", sub_task: "right",
+		startup_message: "bootstrap-start:token:a2-right",
+	};
+	const joinCfg: WorkerConfig = {
+		...leftCfg,
+		instance_id: "a3-join", node_id: "join", persona_name: "joiner", attempt_id: "a3-join.1",
+		persona: "JOIN", sub_task: "join", predecessor: "a1-left", predecessor_attempt: 1,
+		inbound_edges: ["a1-left", "a2-right"], outbound_edges: ["a1-left"],
+		dependency_policy: "require_success", collaboration_mode: "independent",
+		output_contract: { required_fields: ["verdict"], properties: { verdict: { type: "string", enum: ["approve", "revise"] } } },
+		startup_message: "bootstrap-start:token:a3-join",
+	};
+	const joinCfgPath = join(root, "join-config.json");
+	atomicJson(joinCfgPath, joinCfg);
+	const registryDir = join(joinCfg.coms_dir, "projects", joinCfg.coms_project, "agents");
+	mkdirSync(registryDir, { recursive: true });
+	atomicJson(join(registryDir, "a3-join.json"), { pid: process.pid, name: "a3-join", session_id: "join-session", endpoint: "/fake/join", model: "model" });
+	atomicJson(readyPath(root, "a1-left"), { version: 1, task_id: taskId, token: "token", instance_id: "a1-left", pid: process.pid, name: "a1-left", session_id: "left-session", endpoint: "/fake/left", model: "(none)" });
+	atomicJson(readyPath(root, "a2-right"), { version: 1, task_id: taskId, token: "token", instance_id: "a2-right", pid: process.pid, name: "a2-right", session_id: "right-session", endpoint: "/fake/right", model: "(none)" });
+	atomicJson(taskInputPath(root, "a3-join.1"), buildTaskInputRecord({
+		identity: { run_id: taskId, node_id: "join", persona_name: "joiner", attempt_id: "a3-join.1", instance_id: "a3-join" },
+		brief: { task: "Join reload" }, assignment: { sub_task: "Join" },
+		roster,
+	}));
+	atomicJson(join(root, "release.json"), { task_id: taskId, token: "token" });
+
+	const leftComp = completionRecord(leftCfg, { status: "success", summary: "L ok", detail: "L" }, "sent", new Date().toISOString());
+	const rightComp = completionRecord(rightCfg, { status: "success", summary: "R ok", detail: "R" }, "sent", new Date().toISOString());
+	atomicJson(resultPath(root, "a1-left.1"), leftComp);
+	atomicJson(resultPath(root, "a2-right.1"), rightComp);
+	const leftOffer = offerHandoff(leftCfg, leftComp, resultPath(root, "a1-left.1"), undefined, undefined, "a3-join", "a1-left");
+	const rightOffer = offerHandoff(rightCfg, rightComp, resultPath(root, "a2-right.1"), undefined, undefined, "a3-join", "a2-right");
+
+	const ctx = {
+		model: { provider: "provider", id: "model" },
+		ui: { notify: () => {} },
+		shutdown: () => {},
+		abort: () => {},
+		executeTool: async () => ({ content: [], details: { msg_id: "m" } }),
+	};
+	const boot = async () => {
+		const hooks = new Map<string, Function>();
+		const tools = new Map<string, any>();
+		let active = ["read", "coms_send", "bootstrap_generate"];
+		registerWorker({
+			registerFlag: () => {},
+			getFlag: (name: string) => name === "bootstrap-worker-config" ? joinCfgPath : undefined,
+			registerCommand: () => {},
+			on: (name: string, fn: Function) => hooks.set(name, (ev: unknown, c = ctx) => fn(ev, c)),
+			registerTool: (tool: any) => tools.set(tool.name, tool),
+			sendMessage: () => {},
+			getActiveTools: () => active,
+			getAllTools: () => [...active, "bootstrap_complete", "bootstrap_read_input", "bootstrap_verify"].map(name => ({ name })),
+			setActiveTools: (names: string[]) => { active = names; },
+		} as any, { env: { ...process.env, HOME: root } });
+		t.after(async () => { await hooks.get("session_shutdown")?.({ reason: "reload" }, ctx); });
+		await hooks.get("session_start")!({}, ctx);
+		return { hooks, tools };
+	};
+
+	const { hooks, tools } = await boot();
+	const leftWake = {
+		role: "custom",
+		customType: "coms-inbound",
+		content: `bootstrap-handoff:token:a1-left\nhandoff-id: ${leftOffer.handoff_id}\ninput-digest: ${leftOffer.input_digest}\nRun: ${taskId}.`,
+		details: { msg_id: "msg-left", sender_session: "left-session" },
+	};
+	const rightWake = {
+		role: "custom",
+		customType: "coms-inbound",
+		content: `bootstrap-handoff:token:a2-right\nhandoff-id: ${rightOffer.handoff_id}\ninput-digest: ${rightOffer.input_digest}\nRun: ${taskId}.`,
+		details: { msg_id: "msg-right", sender_session: "right-session" },
+	};
+	const unclaimedWake = {
+		role: "custom",
+		customType: "coms-inbound",
+		content: `bootstrap-handoff:token:a4-other\nhandoff-id: unclaimed-handoff-id\ninput-digest: deadbeef\nRun: ${taskId}.`,
+		details: { msg_id: "msg-unclaimed", sender_session: "other-session" },
+	};
+
+	const started = await hooks.get("before_agent_start")!({ systemPrompt: "BASE", messageType: "custom", message: rightWake });
+	const errPath = join(root, "a3-join.1.error.json");
+	const rejPath = handoffRejectionsPath(root, "a3-join.1");
+	const diag = [
+		existsSync(errPath) ? `err=${readFileSync(errPath, "utf8")}` : "",
+		existsSync(rejPath) ? `rej=${readFileSync(rejPath, "utf8")}` : "",
+		existsSync(join(root, "a3-join.error.json")) ? `ierr=${readFileSync(join(root, "a3-join.error.json"), "utf8")}` : "",
+	].filter(Boolean).join(" | ");
+	assert.ok(started?.systemPrompt, `loop join should be admitted; ${diag}`);
+	// Complete attempt 1 with an undelivered revise so reload re-admits the loop join from durable state.
+	const done = await tools.get("bootstrap_complete").execute("call-1", { status: "success", summary: "Needs fix", outputs: { verdict: "revise" } }, undefined, undefined, ctx);
+	assert.equal(done?.isError, true, "revise fan-out should fail without predecessor task input");
+	await hooks.get("session_shutdown")!({ reason: "reload" }, ctx);
+
+	const reloaded = await boot();
+	const reloadedResult = await reloaded.hooks.get("context_with_system")!({ messages: [leftWake, rightWake, unclaimedWake] });
+	assert.deepEqual(reloadedResult?.messages, [unclaimedWake], "reloaded loop join must rehydrate and filter both claimed join handoff ids while preserving unclaimed messages");
+});
+
 test("context hook filters empty zero-usage aborted assistant placeholders while preserving normal turns", async t => {
 	const f = fixture(t);
 	await f.start();
@@ -2104,11 +2237,142 @@ test("context hook filters empty zero-usage aborted assistant placeholders while
 		usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 },
 	};
 
+	const preAdmissionAborted = {
+		role: "assistant",
+		content: [],
+		stopReason: "aborted",
+		timestamp: Date.now() - 10_000,
+		usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 },
+	};
+	const postAdmissionAborted = {
+		role: "assistant",
+		content: [],
+		stopReason: "aborted",
+		timestamp: Date.now() + 10_000,
+		usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 },
+	};
+
 	const result = await f.hooks.get("context_with_system")!({
-		messages: [emptyAborted, emptyTextAborted, nonEmptyAborted, billedAborted, normalAssistant, emptyStopped],
+		messages: [emptyAborted, emptyTextAborted, preAdmissionAborted, postAdmissionAborted, nonEmptyAborted, billedAborted, normalAssistant, emptyStopped],
 	});
 	assert.ok(Array.isArray(result?.messages), "context_with_system hook should return filtered messages");
-	assert.deepEqual(result.messages, [nonEmptyAborted, billedAborted, normalAssistant, emptyStopped]);
+	assert.deepEqual(result.messages, [postAdmissionAborted, nonEmptyAborted, billedAborted, normalAssistant, emptyStopped]);
+});
+
+test("firstAdmittedAt stays immutable across human waits, revisions, and reloads so post-admission aborts stay preserved", async t => {
+	const root = mkdtempSync(join(tmpdir(), "bootstrap-worker-first-admit-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const taskId = "first-admit-task";
+	const roster = [
+		{ instance_id: "a1-pred", node_id: "pred", persona_name: "scout", sub_task: "pred" },
+		{ instance_id: "a2-next", node_id: "next", persona_name: "builder", sub_task: "next" },
+	];
+	const reviewPlan = {
+		max_total_attempts: 6,
+		max_total_attempts_source: "built-in" as const,
+		node_count: 2,
+		loops: [{
+			reviewer: "a2-next", target: "a1-pred", members: ["a1-pred", "a2-next"],
+			field: "verdict", approve: "approve", reject: "revise", max_revisions: 2, on_exhausted: "needs_attention" as const,
+		}],
+	};
+	const predCfg: WorkerConfig = {
+		version: 5, task_id: taskId, token: "token", session_dir: root, project_cwd: root,
+		coms_dir: join(root, "coms"), coms_project: `boot-${taskId}`,
+		instance_id: "a1-pred", node_id: "pred", persona_name: "scout", attempt_id: "a1-pred.1",
+		persona: "PRED", tools: ["read"], sub_task: "pred", topology: "chain",
+		outbound_edges: ["a2-next"], handoff_protocol: 1, roster, review_plan: reviewPlan,
+		startup_message: "bootstrap-start:token:a1-pred", ready_timeout_ms: 1000,
+	};
+	const nextCfg: WorkerConfig = {
+		...predCfg,
+		instance_id: "a2-next", node_id: "next", persona_name: "builder", attempt_id: "a2-next.1",
+		persona: "NEXT", sub_task: "next", predecessor: "a1-pred", predecessor_attempt: 1,
+		outbound_edges: ["a1-pred"],
+		output_contract: { required_fields: ["verdict"], properties: { verdict: { type: "string", enum: ["approve", "revise"] } } },
+		dependency_policy: "require_success", collaboration_mode: "independent",
+		startup_message: "bootstrap-start:token:a2-next",
+	};
+	const nextCfgPath = join(root, "next-config.json");
+	atomicJson(nextCfgPath, nextCfg);
+	const registryDir = join(nextCfg.coms_dir, "projects", nextCfg.coms_project, "agents");
+	mkdirSync(registryDir, { recursive: true });
+	atomicJson(join(registryDir, "a2-next.json"), { pid: process.pid, name: "a2-next", session_id: "next-session", endpoint: "/fake/next", model: "model" });
+	atomicJson(readyPath(root, "a1-pred"), { version: 1, task_id: taskId, token: "token", instance_id: "a1-pred", pid: process.pid, name: "a1-pred", session_id: "pred-session", endpoint: "/fake/pred", model: "(none)" });
+	atomicJson(taskInputPath(root, "a2-next.1"), buildTaskInputRecord({
+		identity: { run_id: taskId, node_id: "next", persona_name: "builder", attempt_id: "a2-next.1", instance_id: "a2-next" },
+		brief: { task: "First admit" }, assignment: { sub_task: "next" }, roster,
+	}));
+	atomicJson(join(root, "release.json"), { task_id: taskId, token: "token" });
+
+	const predComp1 = completionRecord({ ...predCfg, attempt_id: "a1-pred.1" }, { status: "success", summary: "P1 ok", detail: "P1" }, "sent", new Date().toISOString());
+	atomicJson(resultPath(root, "a1-pred.1"), predComp1);
+	const offer1 = offerHandoff({ ...predCfg, attempt_id: "a1-pred.1" }, predComp1, resultPath(root, "a1-pred.1"), undefined, undefined, "a2-next", "a1-pred");
+
+	const ctx = {
+		model: { provider: "provider", id: "model" },
+		ui: { notify: () => {} },
+		shutdown: () => {},
+		abort: () => {},
+		executeTool: async () => ({ content: [], details: { msg_id: "m" } }),
+	};
+	const boot = async () => {
+		const hooks = new Map<string, Function>();
+		const tools = new Map<string, any>();
+		let active = ["read", "coms_send", "bootstrap_generate"];
+		registerWorker({
+			registerFlag: () => {},
+			getFlag: (name: string) => name === "bootstrap-worker-config" ? nextCfgPath : undefined,
+			registerCommand: () => {},
+			on: (name: string, fn: Function) => hooks.set(name, (ev: unknown, c = ctx) => fn(ev, c)),
+			registerTool: (tool: any) => tools.set(tool.name, tool),
+			sendMessage: () => {},
+			getActiveTools: () => active,
+			getAllTools: () => [...active, "bootstrap_complete", "bootstrap_read_input", "bootstrap_verify"].map(name => ({ name })),
+			setActiveTools: (names: string[]) => { active = names; },
+		} as any, { env: { ...process.env, HOME: root } });
+		t.after(async () => { await hooks.get("session_shutdown")?.({ reason: "reload" }, ctx); });
+		await hooks.get("session_start")!({}, ctx);
+		return { hooks, tools };
+	};
+
+	const first = await boot();
+	const wake1 = {
+		role: "custom",
+		customType: "coms-inbound",
+		content: `bootstrap-handoff:token:a1-pred\nhandoff-id: ${offer1.handoff_id}\ninput-digest: ${offer1.input_digest}\nRun: ${taskId}.`,
+		details: { msg_id: "msg-fa-1", sender_session: "pred-session" },
+	};
+	const beforeAdmit = Date.now() - 5_000;
+	const started1 = await first.hooks.get("before_agent_start")!({ systemPrompt: "BASE", messageType: "custom", message: wake1 });
+	assert.ok(started1?.systemPrompt, "attempt 1 should be admitted");
+	const progress1 = readJson<{ first_admitted_at?: number; started_at?: number }>(join(root, "a2-next.progress.json"));
+	assert.equal(typeof progress1.first_admitted_at, "number", "progress must persist first_admitted_at on admission");
+	const postAdmitTs = progress1.first_admitted_at! + 1;
+
+	const preAbort = { role: "assistant", content: [], stopReason: "aborted", timestamp: beforeAdmit, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 } };
+	const postAbort = { role: "assistant", content: [], stopReason: "aborted", timestamp: postAdmitTs, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 } };
+
+	// Complete attempt 1 with undelivered revise so reload re-admits immediately without overwriting first_admitted_at.
+	await first.tools.get("bootstrap_complete").execute("call-fa-1", { status: "success", summary: "Needs fix", outputs: { verdict: "revise" } }, undefined, undefined, ctx);
+	await first.hooks.get("session_shutdown")!({ reason: "reload" }, ctx);
+
+	// Reload: even though startedAt is unset/recomputed after reload, first_admitted_at must be restored from disk.
+	const reloaded = await boot();
+	const progressAfterReload = readJson<{ first_admitted_at?: number }>(join(root, "a2-next.progress.json"));
+	assert.equal(progressAfterReload.first_admitted_at, progress1.first_admitted_at, "reload must preserve original first_admitted_at");
+	const afterReloadCtx = await reloaded.hooks.get("context_with_system")!({ messages: [preAbort, postAbort] });
+	assert.deepEqual(afterReloadCtx?.messages, [postAbort], "reloaded worker must filter pre-admission abort and keep post-admission abort");
+
+	// Simulate a human-request wait shifting started_at far past postAbort.timestamp: first_admitted_at must remain pinned.
+	const shiftedProgress = readJson<Record<string, unknown>>(join(root, "a2-next.progress.json"));
+	atomicJson(join(root, "a2-next.progress.json"), { ...shiftedProgress, started_at: postAdmitTs + 60_000 });
+	await reloaded.hooks.get("session_shutdown")!({ reason: "reload" }, ctx);
+	const afterWaitReload = await boot();
+	const afterWaitProgress = readJson<{ first_admitted_at?: number }>(join(root, "a2-next.progress.json"));
+	assert.equal(afterWaitProgress.first_admitted_at, progress1.first_admitted_at, "human wait shifting started_at must not alter first_admitted_at");
+	const afterWaitCtx = await afterWaitReload.hooks.get("context_with_system")!({ messages: [preAbort, postAbort] });
+	assert.deepEqual(afterWaitCtx?.messages, [postAbort], "post-admission abort must remain preserved after human wait shifts started_at");
 });
 
 test("context_with_system leaves pre-admission and deferred loop handoffs intact and filters single-predecessor claimed envelopes", async t => {

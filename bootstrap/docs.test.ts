@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { DISPATCHER_SCHEMA_BASE_CHARS, DISPATCHER_SCHEMA_BUDGET, DISPATCHER_SCHEMA_BUDGET_SLACK, DISPATCHER_SCHEMA_BYTES, DISPATCHER_SCHEMA_CHARS, DISPATCHER_SCHEMA_HEADROOM } from "./test-support/schema-baseline.ts";
 
 // Pi supplies TypeBox at runtime; the tool registration check only needs its schema constructors.
 const typeboxUrl = `data:text/javascript,${encodeURIComponent('export const Type = new Proxy({}, {get: (_, name) => (...args) => ({kind: name, args})});')}`;
@@ -972,9 +973,10 @@ test("model-facing descriptions enforce the Steering note glossary's avoided syn
 });
 
 test("README and HOST docs accurately document token-efficiency P2 behavior", () => {
-	// Schema budget baseline and safety bound match bootstrap/tools.test.ts.
-	assert.match(readme, /25,012 characters \/ 25,018 UTF-8 bytes across eight tools/);
-	assert.match(readme, /25,032.*loose safety bound/i);
+	// Schema budget baseline and safety bound derived from shared constants matching bootstrap/tools.test.ts.
+	const fmt = (n: number) => n.toLocaleString("en-US");
+	assert.match(readme, new RegExp(`${fmt(DISPATCHER_SCHEMA_CHARS)} characters \\/ ${fmt(DISPATCHER_SCHEMA_BYTES)} UTF-8 bytes across eight tools`));
+	assert.match(readme, new RegExp(`${fmt(DISPATCHER_SCHEMA_BUDGET)}\` assertion \\(\`${DISPATCHER_SCHEMA_BASE_CHARS} \\+ ${DISPATCHER_SCHEMA_BUDGET_SLACK}\`\\) is a loose safety bound, leaving ${DISPATCHER_SCHEMA_HEADROOM} characters of headroom`));
 
 	// Cache-safe activation on first bootstrap_generate call (including dry_run: true).
 	assert.match(readme, /Calling `bootstrap_generate` \(including `dry_run: true`/);
@@ -989,7 +991,7 @@ test("README and HOST docs accurately document token-efficiency P2 behavior", ()
 
 	// Optional wait_ms / auto_report applies to both inline and plan_id launches.
 	assert.match(readme, /inline plan fields \([^)]*`wait_ms\?`, `auto_report\?`[^)]*\) or with `\{ plan_id, request_id\?, wait_ms\?, auto_report\? \}`/);
-	assert.match(readme, /combining `dry_run: true` with `wait_ms` is rejected/);
+	assert.match(readme, /combining `dry_run: true` with `wait_ms` or `auto_report` is rejected/);
 
 	// Auto-cleanup + auto_report wording matches reporting.ts and bootstrap.ts.
 	assert.match(readme, /report saved automatically\./);

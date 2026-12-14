@@ -194,6 +194,8 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 	let activityAt: number | undefined;
 	/** Start of the attempt's execution clock, shifted forward by completed human waits. */
 	let startedAt: number | undefined;
+	/** Immutable timestamp of the worker's first admission across waits, revisions, and reloads. */
+	let firstAdmittedAt: number | undefined;
 	let currentModel: string | undefined;
 	const attemptUsage = createAttemptUsageAccumulator();
 	const pendingChecks = new Map<string, StartedVerificationCheck>();
@@ -327,9 +329,11 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 		if (notifiedId && claimedHandoffIds.has(notifiedId)) return true;
 		return Boolean(msgId && claimedHandoffMsgIds.has(msgId));
 	};
-	// Also safely drops any post-admission duplicate or cancel abort placeholders with zero content and zero usage.
+	// Filter empty, zero-usage aborted assistant placeholders from pre-admission dependency waiting;
+	// preserve any post-admission aborted messages (timestamp > firstAdmittedAt) across waits, revisions, and reloads.
 	const isEmptyAbortedAssistant = (msg: unknown): boolean => {
 		if (!isRecord(msg) || msg.role !== "assistant" || msg.stopReason !== "aborted") return false;
+		if (firstAdmittedAt !== undefined && typeof msg.timestamp === "number" && msg.timestamp > firstAdmittedAt) return false;
 		const content = msg.content;
 		const hasContent = typeof content === "string"
 			? content.length > 0
@@ -390,7 +394,9 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 	// Filter in context_with_system rather than context so Pi 1.10+ does not collapse
 	// mid-conversation system/tool messages into index 0 via restoreSystemMessages().
 	// On Pi older than 1.10 this event is never emitted, so filtering is safely skipped.
-	pi.on("context_with_system" as any, async (event: { messages?: unknown[] }) => {
+	// Register via a local overload signature so strict tsc accepts both Pi 1.10+ and 1.5.x–1.8.0 declarations.
+	type ContextWithSystemHandler = (event: { type?: string; messages?: unknown[] }) => Promise<{ messages: unknown[] } | undefined>;
+	(pi.on as unknown as (event: "context_with_system", handler: ContextWithSystemHandler) => unknown)("context_with_system", async (event) => {
 		if (!config || !released || !admitted || detached || !Array.isArray(event?.messages)) return;
 		const filtered = event.messages.filter(msg => !isClaimedHandoffEnvelope(msg, config!) && !isEmptyAbortedAssistant(msg));
 		if (filtered.length !== event.messages.length) return { messages: filtered };
@@ -1025,6 +1031,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 				state: completed ? "completed" : started || checkoutAdmitted ? "working" : "waiting",
 				...(activityAt !== undefined ? { activity_at: activityAt } : {}),
 				...(startedAt !== undefined ? { started_at: startedAt } : {}),
+				...(firstAdmittedAt !== undefined ? { first_admitted_at: firstAdmittedAt } : {}),
 				...(!completed && waitingForHumanSince !== undefined ? { waiting_for_human_since: waitingForHumanSince } : {}),
 				...(!completed && checkoutWaitStartedAt !== undefined ? { checkout_wait_since: checkoutWaitStartedAt } : {}),
 			});
@@ -1415,8 +1422,14 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 				predecessor: latest.source, predecessor_attempt: latest.sourceAttempt,
 			});
 		}
-		// Rehydrate durable claim ids before branching so parked loop members keep prior envelopes filtered on later revisions.
+		// Rehydrate durable claim ids and first_admitted_at before branching so parked loop members keep prior envelopes and post-admission aborts accurate.
 		rehydrateClaims(config);
+		try {
+			const priorProgress = readJson<{ first_admitted_at?: unknown }>(join(config.session_dir, `${config.instance_id}.progress.json`));
+			if (typeof priorProgress?.first_admitted_at === "number" && Number.isFinite(priorProgress.first_admitted_at)) {
+				firstAdmittedAt = firstAdmittedAt === undefined ? priorProgress.first_admitted_at : Math.min(firstAdmittedAt, priorProgress.first_admitted_at);
+			}
+		} catch { /* missing or unreadable progress file: firstAdmittedAt will be set on admission */ }
 		const priorPath = resultPath(config.session_dir, activeKey(config));
 		if (existsSync(priorPath)) {
 			const prior = parseCompletion(readJson<unknown>(priorPath), ownExpectation(config));
@@ -1473,7 +1486,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 				registeredDirectionConflict = false;
 			}
 			if (originalTools) { try { pi.setActiveTools(originalTools); } catch { /* best effort */ } }
-			config = undefined; staticTopology = undefined; ownComsIdentity = undefined; authoritativeBrief = undefined; originalTools = undefined; allowedSkillNames = undefined; activityAt = undefined; startedAt = undefined; currentModel = undefined; attemptUsage.reset(); cancelAborted = false;
+			config = undefined; staticTopology = undefined; ownComsIdentity = undefined; authoritativeBrief = undefined; originalTools = undefined; allowedSkillNames = undefined; activityAt = undefined; startedAt = undefined; firstAdmittedAt = undefined; currentModel = undefined; attemptUsage.reset(); cancelAborted = false;
 			waitingForHumanSince = undefined; directionReady = undefined; pendingDirectionId = undefined; directionResult = undefined; inBeforeAgentStart = false;
 			released = initialized = completing = completionRequested = completed = holdForAttention = delivered = started = admitted = ownershipAdmitted = startupSeen = failureRecorded = preReleaseAbortInFlight = checkoutAdmitted = false;
 			return;
@@ -2465,8 +2478,10 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 		admitted = true;
 		started = true;
 		checkoutAdmitted = false;
+		firstAdmittedAt ??= Date.now();
 		startedAt ??= Date.now();
 		activityAt = Date.now();
+		writeProgress();
 		if (config.lanes && (loop?.target === config.instance_id || isFallbackInstance(loop, config.instance_id))) {
 			const startAttempt = attemptNumber(config.attempt_id);
 			if (!pathEntryExists(laneBeforePath(config.session_dir, loop.reviewer, startAttempt))) {
