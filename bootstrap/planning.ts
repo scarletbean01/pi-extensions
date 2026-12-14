@@ -14,7 +14,7 @@ import { executableOnPath } from "./host.ts";
 import { DEFAULT_CANCEL_GRACE_MS, DEFAULT_DEPENDENCY_WAIT_MS, DEFAULT_LIVENESS_MS } from "./cancellation.ts";
 import { mergeBriefConstraints, type LearnedConstraintsSnapshot, type LearnedConstraintsSummary } from "./constraints.ts";
 import { canonicalJson, resolvePublishableRequiredArtifactPath, resolveStandaloneRequiredArtifactPath, validateOutputContractSyntax, type OutputContract } from "./contracts.ts";
-import { planDecisions, validateGraphLimits, type DecisionPlan, type PlannedDecision, type RequestedDecision } from "./decisions.ts";
+import { DEFAULT_DECISION_APPROVE, DEFAULT_DECISION_FIELD, DEFAULT_DECISION_REJECT, planDecisions, validateGraphLimits, type DecisionPlan, type PlannedDecision, type RequestedDecision } from "./decisions.ts";
 import {
 	DELEGATE_HARNESS_CAPABILITIES,
 	getDelegateHarnessEntry,
@@ -387,9 +387,18 @@ function validateDelegateAdapterPlanConfig(
 	entry: DelegateHarnessEntry,
 	node: { node_id: string; persona: string; sub_task: string; delegate?: DelegateConfig; intervention?: InterventionPolicy; output_contract?: OutputContract },
 	cwd: string,
-	hasDecision: boolean,
+	decision: Pick<RequestedDecision, "field" | "approve" | "reject"> | undefined,
 ): void {
 	// Validate plan-only adapter flags/args and output contract compatibility at planning and retained-definition publication time (before any launch/attempt spend).
+	const decisionField = decision
+		? (typeof decision.field === "string" && decision.field.trim().length > 0 ? decision.field : DEFAULT_DECISION_FIELD)
+		: undefined;
+	const decisionApprove = decision && typeof decision.approve === "string" && decision.approve.trim().length > 0
+		? decision.approve
+		: DEFAULT_DECISION_APPROVE;
+	const decisionReject = decision && typeof decision.reject === "string" && decision.reject.trim().length > 0
+		? decision.reject
+		: DEFAULT_DECISION_REJECT;
 	entry.adapter.validateConfig({
 		kind: "delegate",
 		delegate: node.delegate,
@@ -410,7 +419,7 @@ function validateDelegateAdapterPlanConfig(
 		startup_message: "",
 		ready_timeout_ms: 0,
 		topology: "graph",
-		...(hasDecision
+		...(decisionField !== undefined
 			? {
 				review_plan: {
 					max_total_attempts: 1,
@@ -419,9 +428,9 @@ function validateDelegateAdapterPlanConfig(
 					loops: [{
 						target: node.node_id,
 						reviewer: node.node_id,
-						field: "verdict",
-						approve: "approve",
-						reject: "reject",
+						field: decisionField,
+						approve: decisionApprove,
+						reject: decisionReject,
 						on_reject: node.node_id,
 						max_revisions: 0,
 						max_revisions_source: "built-in" as const,
@@ -1031,7 +1040,10 @@ export function preparePlan(
 		const entry = getDelegateHarnessEntry(node.delegate?.harness);
 		if (entry && node.delegate) {
 			requireDelegateTranscripts();
-			validateDelegateAdapterPlanConfig(entry, node, cwd, false);
+			const requestedDecision = request.agents.find(
+				agent => agent.decision !== undefined && (agent.node_id ?? agent.persona)?.trim() === node.node_id,
+			)?.decision;
+			validateDelegateAdapterPlanConfig(entry, node, cwd, requestedDecision);
 			const preflight = deps.preflightDelegate
 				? deps.preflightDelegate(node.delegate.harness, deps.env)
 				: probeDelegatePreflight(node.delegate.harness, deps.env);
@@ -1832,7 +1844,8 @@ export function prepareFromRetainedDefinition(
 			node.working_directory = resolveCommandWorkingDirectory(cwd, node.working_directory ?? cwd, `retained working_directory for ${node.node_id}`);
 		} else if (node.kind === "delegate") {
 			assertDelegateRequiredChecksUnsupported(node.node_id, node.required_checks, node.output_contract);
-			const hasDecision = definition.agents.some(entry => entry.node.node_id === node.node_id && entry.decision !== undefined);
+			const retainedDecision = definition.agents.find(entry => entry.node.node_id === node.node_id)?.decision;
+			const hasDecision = retainedDecision !== undefined;
 			if (deps.env[STUB_DELEGATE_FLAG] === "1") {
 				requireDelegateTranscripts();
 				const stubCaps = resolveStubDelegateCapabilities(node, deps.env);
@@ -1853,7 +1866,7 @@ export function prepareFromRetainedDefinition(
 					decision: hasDecision,
 					parent: (node as { delegation?: unknown }).delegation !== undefined,
 				}, { source: "plan_file", capabilities: DELEGATE_HARNESS_CAPABILITIES });
-				validateDelegateAdapterPlanConfig(entry, node, cwd, hasDecision);
+				validateDelegateAdapterPlanConfig(entry, node, cwd, retainedDecision);
 				const preflight = deps.preflightDelegate
 					? deps.preflightDelegate(node.delegate.harness, deps.env)
 					: probeDelegatePreflight(node.delegate.harness, deps.env);

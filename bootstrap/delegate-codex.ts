@@ -182,20 +182,26 @@ function buildCodexEnv(
 	return env;
 }
 
-function contractPropertySchema(spec: NonNullable<OutputContract["properties"]>[string]): Record<string, unknown> {
+function isContractPropertyRequired(
+	contract: OutputContract | undefined,
+	key: string,
+	spec: NonNullable<OutputContract["properties"]>[string],
+): boolean {
+	return Boolean(spec.required || contract?.required_fields?.includes(key));
+}
+
+function contractPropertySchema(
+	spec: NonNullable<OutputContract["properties"]>[string],
+	isRequired: boolean,
+): Record<string, unknown> {
 	// OpenAI strict JSON schema requires every object property in `required`, so optional fields are represented as nullable.
 	// Length/item-count keywords (minLength, maxLength, minItems, maxItems) are omitted because OpenAI strict structured
 	// outputs do not support them; validateOutputContract enforces them authoritatively after completion.
 	const schema: Record<string, unknown> = {
-		type: spec.required ? spec.type : [spec.type, "null"],
+		type: isRequired ? spec.type : [spec.type, "null"],
 	};
 	if (spec.enum) {
-		schema.enum = spec.required ? [...spec.enum] : [...spec.enum, null];
-	}
-	if (spec.type === "object") {
-		schema.properties = {};
-		schema.required = [];
-		schema.additionalProperties = false;
+		schema.enum = isRequired ? [...spec.enum] : [...spec.enum, null];
 	}
 	if (spec.description) {
 		schema.description = spec.description;
@@ -225,7 +231,23 @@ function validateCodexOutputContract(
 	nodeId: string,
 	reservedKeys: ReadonlySet<string>,
 ): void {
-	if (!contract?.required_fields?.length) return;
+	if (!contract) return;
+	if (contract.properties) {
+		for (const [key, spec] of Object.entries(contract.properties)) {
+			if (reservedKeys.has(key)) continue;
+			if (spec.type === "array") {
+				throw new Error(
+					`Node ${nodeId}: Codex delegate [verification_evidence]: output_contract.properties.${key} with type "array" is not supported for strict JSON schema output (OutputFieldSpec has no item schema)`,
+				);
+			}
+			if (spec.type === "object") {
+				throw new Error(
+					`Node ${nodeId}: Codex delegate [verification_evidence]: output_contract.properties.${key} with type "object" is not supported for strict JSON schema output (OutputFieldSpec has no nested object schema)`,
+				);
+			}
+		}
+	}
+	if (!contract.required_fields?.length) return;
 	for (const field of contract.required_fields) {
 		if (reservedKeys.has(field)) continue;
 		if (!contract.properties || !Object.hasOwn(contract.properties, field)) {
@@ -248,7 +270,7 @@ function applyContractSchema(
 	if (contract.properties) {
 		for (const [key, spec] of Object.entries(contract.properties)) {
 			if (reservedKeys.has(key)) continue;
-			properties[key] = contractPropertySchema(spec);
+			properties[key] = contractPropertySchema(spec, isContractPropertyRequired(contract, key, spec));
 			// OpenAI strict mode requires every property to appear in `required`.
 			required.add(key);
 		}
@@ -758,7 +780,7 @@ export const codexDelegateAdapter: NodeRunnerAdapter = {
 								for (const [key, value] of Object.entries(parsed)) {
 									if (key === "summary" || key === "artifacts") continue;
 									const propSpec = config.output_contract?.properties?.[key];
-									if (value === null && propSpec && !propSpec.required) continue;
+									if (value === null && propSpec && !isContractPropertyRequired(config.output_contract, key, propSpec)) continue;
 									rest[key] = value;
 								}
 								if (Object.keys(rest).length > 0) outputs = rest;

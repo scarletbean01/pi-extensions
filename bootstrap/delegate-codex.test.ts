@@ -185,7 +185,8 @@ function assertOpenAiStrictSchema(schema: unknown, path = "$"): void {
 			assertOpenAiStrictSchema(child, `${path}.properties.${key}`);
 		}
 	}
-	if (types.includes("array") && obj.items !== undefined) {
+	if (types.includes("array")) {
+		assert.ok(obj.items !== undefined, `${path}: array schema must declare "items" in strict mode`);
 		assertOpenAiStrictSchema(obj.items, `${path}.items`);
 	}
 }
@@ -622,12 +623,31 @@ test("codex emits OpenAI strict JSON schemas, rejects untyped required_fields, n
 		writeFileSync(join(cwd, "out.txt"), "artifact-one", "utf8");
 		writeFileSync(join(cwd, "notes.md"), "artifact-two", "utf8");
 
+		// The strict-schema test helper itself must reject arrays missing `items`.
+		assert.throws(() => assertOpenAiStrictSchema({ type: "array" }), /must declare "items"/);
+
 		// required_fields lacking typed properties must be rejected with [verification_evidence].
 		assert.throws(() => codexDelegateAdapter.validateConfig(makeConfig({
 			sessionDir,
 			cwd,
 			output_contract: { required_fields: ["untyped_extra"] },
 		})), /\[verification_evidence\].*untyped_extra/);
+
+		// User-declared array and object properties lack item/nested schemas and must be rejected for Codex strict output.
+		assert.throws(() => codexDelegateAdapter.validateConfig(makeConfig({
+			sessionDir,
+			cwd,
+			output_contract: {
+				properties: { tags: { type: "array", required: true, min_length: 1 } },
+			},
+		})), /\[verification_evidence\].*tags.*"array"/);
+		assert.throws(() => codexDelegateAdapter.validateConfig(makeConfig({
+			sessionDir,
+			cwd,
+			output_contract: {
+				properties: { meta: { type: "object", required: false } },
+			},
+		})), /\[verification_evidence\].*meta.*"object"/);
 
 		const decisionCfg = makeConfig({
 			sessionDir,
@@ -655,7 +675,6 @@ test("codex emits OpenAI strict JSON schemas, rejects untyped required_fields, n
 				properties: {
 					findings: { type: "string", required: true, min_length: 2, max_length: 500 },
 					notes: { type: "string", required: false },
-					meta: { type: "object", required: false },
 					severity: { type: "string", required: false, enum: ["low", "high"] },
 				},
 				require_artifacts: true,
@@ -677,7 +696,6 @@ test("codex emits OpenAI strict JSON schemas, rejects untyped required_fields, n
 		assertOpenAiStrictSchema(schema);
 		assert.deepEqual(schema.properties.findings, { type: "string" });
 		assert.deepEqual(schema.properties.notes, { type: ["string", "null"] });
-		assert.deepEqual(schema.properties.meta, { type: ["object", "null"], properties: {}, required: [], additionalProperties: false });
 		assert.deepEqual(schema.properties.severity, { type: ["string", "null"], enum: ["low", "high", null] });
 		assert.ok(!("artifacts" in schema.properties));
 
@@ -688,7 +706,6 @@ test("codex emits OpenAI strict JSON schemas, rejects untyped required_fields, n
 				verdict: "approve",
 				findings: "ok",
 				notes: null,
-				meta: null,
 				severity: null,
 				artifacts: [
 					{ type: "file", path: "./out.txt", action: null, description: "duplicate alias" },
@@ -705,10 +722,60 @@ test("codex emits OpenAI strict JSON schemas, rejects untyped required_fields, n
 		assert.equal(ok.result.outputs?.verdict, "approve");
 		assert.equal(ok.result.outputs?.findings, "ok");
 		assert.equal("notes" in (ok.result.outputs ?? {}), false);
-		assert.equal("meta" in (ok.result.outputs ?? {}), false);
 		assert.equal("severity" in (ok.result.outputs ?? {}), false);
 		const paths = (ok.result.artifacts ?? []).map(item => item.path);
 		assert.deepEqual(paths, ["out.txt", "notes.md"]);
+
+		// F3: required_fields wins over properties[k].required === false (non-null schema, no null stripping).
+		const reqWinsCfg = makeConfig({
+			sessionDir,
+			cwd,
+			attempt_id: "a-req-wins",
+			output_contract: {
+				required_fields: ["notes"],
+				properties: {
+					notes: { type: "string", required: false },
+					optional_note: { type: "string", required: false },
+				},
+			},
+		});
+		assert.doesNotThrow(() => codexDelegateAdapter.validateConfig(reqWinsCfg));
+		const reqWinsInv = codexDelegateAdapter.buildInvocation(reqWinsCfg, makeContext({ key: activeKey(reqWinsCfg) }, sessionDir));
+		const reqWinsSchema = JSON.parse(readFileSync(reqWinsInv.args[reqWinsInv.args.indexOf("--output-schema") + 1], "utf8")) as {
+			properties: Record<string, Record<string, unknown>>;
+		};
+		assertOpenAiStrictSchema(reqWinsSchema);
+		assert.deepEqual(reqWinsSchema.properties.notes, { type: "string" });
+		assert.deepEqual(reqWinsSchema.properties.optional_note, { type: ["string", "null"] });
+
+		writeFileSync(
+			join(sessionDir, `${activeKey(reqWinsCfg)}.codex-last-message.txt`),
+			JSON.stringify({ summary: "ok", notes: "present", optional_note: null }),
+			"utf8",
+		);
+		const reqWinsOk = runStream(reqWinsCfg, [
+			JSON.stringify({ type: "thread.started", thread_id: "thread-rw-ok" }),
+			JSON.stringify({ type: "turn.completed" }),
+		]);
+		assert.equal(reqWinsOk.result.status, "success");
+		assert.equal(reqWinsOk.result.outputs?.notes, "present");
+		assert.equal("optional_note" in (reqWinsOk.result.outputs ?? {}), false);
+
+		const reqWinsNullCfg = makeConfig({ ...reqWinsCfg, attempt_id: "a-req-wins-null" });
+		writeFileSync(
+			join(sessionDir, `${activeKey(reqWinsNullCfg)}.codex-last-message.txt`),
+			JSON.stringify({ summary: "bad", notes: null, optional_note: null }),
+			"utf8",
+		);
+		const reqWinsNull = runStream(reqWinsNullCfg, [
+			JSON.stringify({ type: "thread.started", thread_id: "thread-rw-null" }),
+			JSON.stringify({ type: "turn.completed" }),
+		]);
+		assert.equal(reqWinsNull.result.status, "failure");
+		assert.equal(reqWinsNull.delegateEvidence?.error_class, "protocol");
+		assert.match(reqWinsNull.result.detail, /notes/);
+		assert.match(reqWinsNull.result.detail, /string/i);
+		assert.doesNotMatch(reqWinsNull.result.detail, /missing required/i);
 
 		// Prose-only verdict must fail closed.
 		const proseCfg = makeConfig({ ...decisionCfg, attempt_id: "a2" });

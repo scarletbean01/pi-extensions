@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
-import { realpathSync } from "node:fs";
+import { chmodSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, dirname } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { FAILURE_POLICIES, WORKSPACE_STRATEGY } from "./ownership.ts";
 import { normalizeAgents, prepareFromRetainedDefinition, preparePlan, type RequestedAgent, type RetainedFactoryDefinition } from "./planning.ts";
 import { limitedDelegateAdapter } from "./test-support/delegate-adapter.ts";
@@ -272,4 +275,209 @@ test("Codex plan and retained Factory publication reject output_contract.require
 		}, undefined, false, "publication"),
 		/\[verification_evidence\].*findings/,
 	);
+});
+
+function withFakeDelegateBin(run: (env: NodeJS.ProcessEnv) => void): void {
+	const dir = mkdtempSync(join(tmpdir(), "dw09-plan-bin-"));
+	try {
+		const bin = join(dir, "bootstrap-fake-delegate");
+		writeFileSync(bin, "#!/bin/sh\nexit 0\n", "utf8");
+		chmodSync(bin, 0o755);
+		run({ PATH: dir });
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+}
+
+test("Codex plan and retained Factory publication reject user-declared array/object output properties while allowing adapter-generated artifacts", () => {
+	const codexDelegate = {
+		harness: "codex" as const,
+		model: "example",
+		effort: "high",
+		permission_posture: "scoped" as const,
+		revision: "fresh" as const,
+		inactivity_s: 600,
+	};
+	const okPreflight = () => ({ ok: true as const, binaryPath: "/usr/bin/codex", version: "0.177.4" });
+	for (const [label, propSpec] of [
+		["array", { tags: { type: "array" as const, required: true } }],
+		["object", { meta: { type: "object" as const, required: false } }],
+	] as const) {
+		assert.throws(
+			() => prepareFromRetainedDefinition(
+				{ ...deps, preflightDelegate: okPreflight },
+				makeRetainedDelegateDefinition({ delegate: codexDelegate, output_contract: { properties: propSpec } }),
+			),
+			new RegExp(`\\[verification_evidence\\].*"${label}"`),
+		);
+		assert.throws(
+			() => preparePlan(
+				{ ...deps, preflightDelegate: okPreflight },
+				{
+					topology: "graph",
+					project_cwd: process.cwd(),
+					task: "Review docs",
+					agents: [{ ...assignment, delegate: codexDelegate, output_contract: { properties: propSpec } }],
+				},
+				undefined,
+				false,
+				"publication",
+			),
+			new RegExp(`\\[verification_evidence\\].*"${label}"`),
+		);
+	}
+	const validComsExtension = realpathSync(fileURLToPath(import.meta.url));
+	const repoRoot = dirname(dirname(validComsExtension));
+	withFakeDelegateBin(env => {
+		const okDeps = { ...deps, env, extensionDir: repoRoot, preflightDelegate: okPreflight };
+		assert.doesNotThrow(() => prepareFromRetainedDefinition(
+			okDeps,
+			{
+				...makeRetainedDelegateDefinition({
+					delegate: codexDelegate,
+					output_contract: {
+						properties: { report: { type: "string", required: true } },
+						require_artifacts: true,
+					},
+				}),
+				coms_extension: validComsExtension,
+			},
+		));
+		assert.doesNotThrow(() => preparePlan(
+			okDeps,
+			{
+				topology: "graph",
+				project_cwd: repoRoot,
+				coms_extension: validComsExtension,
+				task: "Review docs",
+				agents: [{
+					...assignment,
+					delegate: codexDelegate,
+					output_contract: {
+						properties: { report: { type: "string", required: true } },
+						require_artifacts: true,
+					},
+				}],
+			},
+			undefined,
+			false,
+			"publication",
+		));
+	});
+});
+
+test("Codex direct and retained Decision planning reserve default and custom decision fields while rejecting unrelated untyped required_fields", () => {
+	const codexDelegate = {
+		harness: "codex" as const,
+		model: "example",
+		effort: "high",
+		permission_posture: "scoped" as const,
+		revision: "fresh" as const,
+		inactivity_s: 600,
+	};
+	const okPreflight = () => ({ ok: true as const, binaryPath: "/usr/bin/codex", version: "0.177.4" });
+	const cwd = realpathSync(process.cwd());
+
+	const validComsExtension = realpathSync(fileURLToPath(import.meta.url));
+	const repoRoot = dirname(dirname(validComsExtension));
+	const makeDirectDecisionPlan = (field: string | undefined, requiredFields: string[]) => ({
+		topology: "graph" as const,
+		project_cwd: repoRoot,
+		coms_extension: validComsExtension,
+		task: "Review docs",
+		agents: [
+			{
+				node_id: "draft",
+				kind: "delegate" as const,
+				sub_task: "Draft docs",
+				delegate: codexDelegate,
+			},
+			{
+				node_id: "review",
+				kind: "delegate" as const,
+				sub_task: "Review docs",
+				depends_on: ["draft"],
+				delegate: codexDelegate,
+				decision: {
+					...(field !== undefined ? { field } : {}),
+					on_reject: "draft",
+					max_revisions: 1,
+				},
+				output_contract: { required_fields: requiredFields },
+			},
+		],
+	});
+
+	const makeRetainedDecisionDef = (field: string, requiredFields: string[]): RetainedFactoryDefinition => {
+		const base = makeRetainedDelegateDefinition();
+		return {
+			...base,
+			coms_extension: validComsExtension,
+			agents: [
+				{
+					node: {
+						node_id: "draft",
+						persona: "delegate",
+						kind: "delegate",
+						sub_task: "Draft docs",
+						inbound_edges: [],
+						delegate: codexDelegate,
+					},
+					resolved_model: "",
+					resolved_thinking: "",
+					resolved_skills: [],
+					resolved_extensions: [],
+					resolved_context_files: true,
+					persona_source: "builtin",
+				},
+				{
+					node: {
+						node_id: "review",
+						persona: "delegate",
+						kind: "delegate",
+						sub_task: "Review docs",
+						inbound_edges: ["draft"],
+						delegate: codexDelegate,
+						output_contract: { required_fields: requiredFields },
+					},
+					decision: {
+						field,
+						approve: "approve",
+						reject: "changes_requested",
+						on_reject: "draft",
+						max_revisions: 1,
+						max_revisions_source: "request",
+						on_exhausted: "needs_attention",
+					},
+					resolved_model: "",
+					resolved_thinking: "",
+					resolved_skills: [],
+					resolved_extensions: [],
+					resolved_context_files: true,
+					persona_source: "builtin",
+				},
+			],
+		};
+	};
+
+	withFakeDelegateBin(env => {
+		const okDeps = { ...deps, env, extensionDir: repoRoot, preflightDelegate: okPreflight };
+		// Default verdict field accepted on direct and retained paths.
+		assert.doesNotThrow(() => preparePlan(okDeps, makeDirectDecisionPlan(undefined, ["verdict"]), undefined, false, "publication"));
+		assert.doesNotThrow(() => prepareFromRetainedDefinition(okDeps, makeRetainedDecisionDef("verdict", ["verdict"])));
+
+		// Custom decision field accepted on direct and retained paths.
+		assert.doesNotThrow(() => preparePlan(okDeps, makeDirectDecisionPlan("gate_result", ["gate_result"]), undefined, false, "publication"));
+		assert.doesNotThrow(() => prepareFromRetainedDefinition(okDeps, makeRetainedDecisionDef("gate_result", ["gate_result"])));
+
+		// Unrelated untyped required_fields still rejected on both paths.
+		assert.throws(
+			() => preparePlan(okDeps, makeDirectDecisionPlan("gate_result", ["gate_result", "untyped_extra"]), undefined, false, "publication"),
+			/\[verification_evidence\].*untyped_extra/,
+		);
+		assert.throws(
+			() => prepareFromRetainedDefinition(okDeps, makeRetainedDecisionDef("gate_result", ["gate_result", "untyped_extra"])),
+			/\[verification_evidence\].*untyped_extra/,
+		);
+	});
 });
