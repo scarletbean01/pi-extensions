@@ -1589,28 +1589,34 @@ export default function (pi: ExtensionAPI) {
 	}, (taskId, cwd) => service.status(taskId, cwd));
 	// The worker extension owns this flag in Pi. The launcher argument is visible to both extensions.
 
-	const waitAndFormatStatus = async (
-		taskId: string,
-		waitMs: number | undefined,
-		autoReportOpt: boolean | undefined,
-		signal: AbortSignal | undefined,
-		ctx: { cwd: string },
-	) => {
-		if (autoReportOpt === true && service.isFactoryManagedRun(taskId, ctx.cwd)) {
+	const waitAndFormatStatus = async ({
+		taskId,
+		waitMs,
+		autoReport: autoReportOpt,
+		signal,
+		cwd,
+	}: {
+		taskId: string;
+		waitMs: number | undefined;
+		autoReport: boolean | undefined;
+		signal: AbortSignal | undefined;
+		cwd: string;
+	}) => {
+		if (autoReportOpt === true && service.isFactoryManagedRun(taskId, cwd)) {
 			throw new Error(`auto_report is forbidden for factory-managed run "${taskId}"`);
 		}
 		const blocking = (waitMs ?? 0) > 0;
 		if (blocking) beginInFlightObservation(taskId);
 		let status: RunStatus & { timed_out: boolean };
 		try {
-			status = waitMs ? await service.waitForStatus(taskId, waitMs, ctx.cwd, signal, true) : { ...await service.statusWithCleanup(taskId, ctx.cwd, undefined, signal, true), timed_out: false };
+			status = waitMs ? await service.waitForStatus(taskId, waitMs, cwd, signal, true) : { ...await service.statusWithCleanup(taskId, cwd, undefined, signal, true), timed_out: false };
 			observeStatus(status);
 			if (status.outcome.terminal) observedTerminalRuns.add(status.manifest.task_id);
 		} finally {
 			if (blocking) endInFlightObservation(taskId);
 		}
 		const total = status.manifest.pane_manifest.length;
-		const isManaged = service.isFactoryManagedRun(taskId, ctx.cwd, status.manifest);
+		const isManaged = service.isFactoryManagedRun(taskId, cwd, status.manifest);
 		if (autoReportOpt === true && isManaged) {
 			throw new Error(`auto_report is forbidden for factory-managed run "${taskId}"`);
 		}
@@ -1625,7 +1631,7 @@ export default function (pi: ExtensionAPI) {
 			&& !status.manifest.cleanup_errors?.length
 			&& !status.manifest.session_dir_removed;
 		const autoReport = canAutoReport
-			? await service.autoReport(taskId, ctx.cwd, signal)
+			? await service.autoReport(taskId, cwd, signal)
 			: undefined;
 		const errors = [...status.worker_errors.map(error => `agent: ${error}`), ...status.delivery_errors.map(error => `delivery: ${error}`)];
 		const next = formatAutomaticCleanup(status.manifest, autoReport) ?? (status.manifest.status === "cleaned" ? "Run is cleaned up."
@@ -1638,7 +1644,7 @@ export default function (pi: ExtensionAPI) {
 			: isManaged && errors.length
 			? "Needs attention: inspect the agent output or /factory inspect (direct bootstrap_cleanup and bootstrap_recover retry_delivery are forbidden for factory-managed runs)."
 			: errors.length ? "Needs attention: for a handoff that was not delivered or accepted, run bootstrap_recover (action inspect) first; it re-sends only a handoff that was demonstrably never claimed (pass source as well as agent for a join node). Otherwise inspect the agent terminal, or bootstrap_cleanup the affected nodes (agents parameter, by node ID). Do not re-run a task whose effects are uncertain without checking what it already did."
-			: status.pending.length ? `${status.cleanup_wait_reason ? `${status.cleanup_wait_reason} ` : ""}${status.timed_out ? "Still running; call again with wait_ms." : "Still running."}`
+			: status.pending.length ? `${status.cleanup_wait_reason ? `${status.cleanup_wait_reason} ` : ""}${status.timed_out ? `Still running; call bootstrap_status with task_id "${status.manifest.task_id}" and wait_ms.` : "Still running."}`
 			: autoReport?.report_error ? `${status.cleanup_wait_reason ? `${status.cleanup_wait_reason} ` : ""}All agents finished; automatic report failed (${autoReport.report_error}). Call bootstrap_report explicitly.`
 			: autoReport ? `${status.cleanup_wait_reason ? `${status.cleanup_wait_reason} ` : ""}${autoReport.already_existed ? "All agents finished; existing report preserved." : "All agents finished; report saved automatically."}`
 			: `${status.cleanup_wait_reason ? `${status.cleanup_wait_reason} ` : ""}All agents finished (every node reached a final state): call bootstrap_report without results.`);
@@ -1802,7 +1808,23 @@ export default function (pi: ExtensionAPI) {
 					try { await graphs.attach(manifest.task_id, ctx, service.status(manifest.task_id, ctx.cwd), { pruneFinished: true }); } catch { /* The launch already succeeded. */ }
 				}
 				if (manifest.status === "applied" && (waitMs ?? 0) > 0) {
-					return await waitAndFormatStatus(manifest.task_id, waitMs, autoReportOpt ?? true, signal, ctx);
+					try {
+						return await waitAndFormatStatus({
+							taskId: manifest.task_id,
+							waitMs,
+							autoReport: autoReportOpt ?? true,
+							signal,
+							cwd: ctx.cwd,
+						});
+					} catch (waitError) {
+						const message = errorMessage(waitError);
+						return response(
+							`Bootstrap ${manifest.status}. task_id: "${manifest.task_id}". Launch succeeded, but waiting for status failed: ${message}\n` +
+							`The run is still recorded; do NOT call bootstrap_generate again. Check progress with bootstrap_status using task_id "${manifest.task_id}".`,
+							{ ...publicManifest(manifest), wait_error: message },
+							true,
+						);
+					}
 				}
 				const agents = formatLaunch(manifest);
 				const learnedLine = manifest.learned_constraints ? `\nLearned constraints: ${formatLearnedConstraintsSummary(manifest.learned_constraints)}` : "";
@@ -1827,7 +1849,13 @@ export default function (pi: ExtensionAPI) {
 		}),
 		async execute(_id, params, signal, _update, ctx) {
 			try {
-				return await waitAndFormatStatus(params.task_id, params.wait_ms, params.auto_report, signal, ctx);
+				return await waitAndFormatStatus({
+					taskId: params.task_id,
+					waitMs: params.wait_ms,
+					autoReport: params.auto_report,
+					signal,
+					cwd: ctx.cwd,
+				});
 			} catch (error) { return response(errorMessage(error), { status: "error", error: errorMessage(error) }, true); }
 		},
 	});

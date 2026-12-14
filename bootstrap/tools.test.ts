@@ -4034,3 +4034,146 @@ test("bootstrap_generate supports wait_ms and auto_report, rejects dry_run with 
 	assert.equal(failed.details.auto_report, undefined);
 	assert.match(text(failed), /Bootstrap failed:/);
 });
+
+test("bootstrap_generate preserves task_id on post-launch wait error and gives unambiguous timeout guidance", async t => {
+	const prev = { HERDR_ENV: process.env.HERDR_ENV, HERDR_PANE_ID: process.env.HERDR_PANE_ID, PI_BOOTSTRAP_HOST: process.env.PI_BOOTSTRAP_HOST };
+	t.after(() => {
+		for (const [k, v] of Object.entries(prev)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+	});
+	process.env.HERDR_ENV = "1";
+	process.env.HERDR_PANE_ID = "parent";
+	process.env.PI_BOOTSTRAP_HOST = "herdr";
+	const tabs: Array<{ tab_id: string; pane_id: string; terminal_id: string; label: string; cwd: string }> = [];
+	let onLaunch: ((cfg: WorkerConfig) => void) | undefined;
+	const f = loaded(t, "provider/model", (_command, args) => {
+		const ok = (result: unknown) => ({ code: 0, stdout: JSON.stringify({ result }), stderr: "" });
+		if (args[0] === "pane" && args[1] === "get") return ok({ pane: { workspace_id: "w" } });
+		if (args[0] === "tab" && args[1] === "create") {
+			const id = String(tabs.length + 1);
+			const tab = { tab_id: id, pane_id: id, terminal_id: id, label: args[args.indexOf("--label") + 1], cwd: f.cwd };
+			tabs.push(tab);
+			return ok({ tab, root_pane: { pane_id: id, terminal_id: id } });
+		}
+		if (args[0] === "api" && args[1] === "snapshot") return ok({ workspaces: [{ workspace_id: "w" }], tabs, panes: tabs });
+		if (args[0] === "tab" && args[1] === "close") {
+			const index = tabs.findIndex(tab => tab.tab_id === args[2]);
+			if (index !== -1) tabs.splice(index, 1);
+			return ok({});
+		}
+		if (args[0] === "pane" && args[1] === "run") {
+			const [task, instance] = tabs.find(tab => tab.pane_id === args[2])!.label.split(":");
+			const dir = join(f.cwd, ".pi", "agent-sessions", task);
+			const config = readJson<WorkerConfig>(join(dir, `${instance}.config.json`));
+			const ready = { task_id: task, token: config.token, instance_id: instance, name: instance, pid: process.pid, session_id: instance, endpoint: "/unused", model: "provider/model" };
+			atomicJson(readyPath(dir, instance), ready);
+			const registryDir = join(config.coms_dir, "projects", config.coms_project, "agents");
+			mkdirSync(registryDir, { recursive: true });
+			atomicJson(join(registryDir, `${instance}.json`), ready);
+			onLaunch?.(config);
+			return ok({});
+		}
+		return ok({});
+	});
+	writeFileSync(join(f.cwd, ".pi", "agents", "helper.md"), "---\nmodel: provider/model\n---\nHelp.");
+	await f.hooks.get("session_start")!({}, f.ctx);
+
+	// 1. Timeout during bootstrap_generate wait names bootstrap_status and task_id explicitly.
+	const timedOut = await f.call("bootstrap_generate", {
+		topology: "graph", task: "Slow run", project_cwd: f.cwd, cleanup: "manual", wait_ms: 150,
+		agents: [{ node_id: "only", persona: "helper", sub_task: "Run slowly" }],
+	}, "slow-timeout-1");
+	assert.equal(timedOut.isError, undefined, text(timedOut));
+	assert.equal(timedOut.details.timed_out, true);
+	const slowId = timedOut.details.task_id as string;
+	assert.match(text(timedOut), new RegExp(`Still running; call bootstrap_status with task_id "${slowId}" and wait_ms\\.`));
+	assert.doesNotMatch(text(timedOut), /call again with wait_ms/i);
+
+	// 2. Abort after launch succeeds (during wait) preserves task_id, avoids phase: "preflight", and warns not to relaunch.
+	const controller = new AbortController();
+	let abortedTaskId: string | undefined;
+	onLaunch = cfg => {
+		abortedTaskId = cfg.task_id;
+		const timer = setTimeout(() => controller.abort(), 50);
+		t.after(() => clearTimeout(timer));
+	};
+	const aborted = await f.tools.get("bootstrap_generate").execute("abort-wait-1", {
+		topology: "graph", task: "Abort during wait", project_cwd: f.cwd, cleanup: "manual", wait_ms: 5000,
+		agents: [{ node_id: "only", persona: "helper", sub_task: "Wait then abort" }],
+	}, controller.signal, undefined, f.ctx);
+	onLaunch = undefined;
+	assert.equal(aborted.isError, true);
+	assert.ok(abortedTaskId, "launch should have completed before abort");
+	assert.equal(aborted.details.task_id, abortedTaskId, "post-launch wait error must preserve task_id");
+	assert.equal(aborted.details.status, "applied", "post-launch wait error must not overwrite manifest status with error");
+	assert.notEqual(aborted.details.phase, "preflight", "post-launch wait error must not report preflight phase");
+	assert.ok(aborted.details.wait_error, "post-launch wait error should record wait_error");
+	assert.match(text(aborted), new RegExp(abortedTaskId!));
+	assert.match(text(aborted), /do NOT call bootstrap_generate again/i);
+	assert.match(text(aborted), /bootstrap_status/);
+});
+
+test("waited bootstrap_generate strictly suppresses duplicate cleanup triggerTurn on racing widget cleanup", async t => {
+	t.mock.timers.enable({ apis: ["Date", "setInterval"], now: 1_000_000 });
+	const prev = { HERDR_ENV: process.env.HERDR_ENV, HERDR_PANE_ID: process.env.HERDR_PANE_ID, PI_BOOTSTRAP_HOST: process.env.PI_BOOTSTRAP_HOST };
+	t.after(() => {
+		for (const [k, v] of Object.entries(prev)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+	});
+	process.env.HERDR_ENV = "1";
+	process.env.HERDR_PANE_ID = "dispatcher";
+	let tabSeq = 0;
+	const tabs: Array<{ tab_id: string; pane_id: string; terminal_id: string; label: string }> = [];
+	let racingCfg: WorkerConfig | undefined;
+	const f = loaded(t, "provider/model", (_command, args) => {
+		const ok = (result: unknown) => ({ code: 0, stdout: JSON.stringify({ result }), stderr: "" });
+		if (args[0] === "pane" && args[1] === "get") return ok({ pane: { workspace_id: "w" } });
+		if (args[0] === "tab" && args[1] === "create") {
+			const id = String(++tabSeq);
+			const tab = { tab_id: id, pane_id: id, terminal_id: id, label: args[args.indexOf("--label") + 1] };
+			tabs.push(tab);
+			return ok({ tab, root_pane: tab });
+		}
+		if (args[0] === "pane" && args[1] === "run") {
+			const tab = tabs.find(item => item.pane_id === args[2])!;
+			const [task_id, instance_id] = tab.label.split(":");
+			const dir = join(f.cwd, ".pi", "agent-sessions", task_id);
+			const cfg = readJson<WorkerConfig>(join(dir, `${instance_id}.config.json`));
+			racingCfg = cfg;
+			const ready = { task_id, token: cfg.token, instance_id, name: instance_id, pid: process.pid, session_id: instance_id, endpoint: "/unused", model: "provider/model" };
+			const registry = join(cfg.coms_dir, "projects", cfg.coms_project, "agents");
+			mkdirSync(registry, { recursive: true });
+			atomicJson(join(registry, `${instance_id}.json`), ready);
+			atomicJson(readyPath(dir, instance_id), ready);
+			return ok({});
+		}
+		if (args[0] === "api" && args[1] === "snapshot") return ok({ workspaces: [{ workspace_id: "w" }], tabs, panes: tabs });
+		if (args[0] === "tab" && args[1] === "close") {
+			const idx = tabs.findIndex(item => item.tab_id === args[2]);
+			if (idx >= 0) tabs.splice(idx, 1);
+			return ok({});
+		}
+		return ok({});
+	});
+	t.after(() => f.hooks.get("session_shutdown")!());
+	const tick = async (ms: number) => {
+		t.mock.timers.tick(ms);
+		await new Promise<void>(resolve => setImmediate(resolve));
+	};
+	writeFileSync(join(f.cwd, ".pi", "agents", "helper.md"), "---\nmodel: provider/model\n---\nHelp.");
+	const waitLaunch = f.call("bootstrap_generate", {
+		topology: "graph", task: "Racing gen cleanup", project_cwd: f.cwd, request_id: "racing-gen", cleanup: "on_success", cleanup_settle_ms: 3000, wait_ms: 10_000,
+		agents: [{ node_id: "only", persona: "helper", sub_task: "Review" }],
+	});
+	await new Promise<void>(resolve => setImmediate(resolve));
+	assert.ok(racingCfg, "expected launched config before completing");
+	atomicJson(resultPath(racingCfg!.session_dir, racingCfg!.instance_id), completionRecord(racingCfg!, {
+		node_id: "only", agent_name: "helper", status: "success", summary: "Gen race done", detail: "",
+	}, "not_required", new Date().toISOString()));
+	await tick(4000);
+	const res = await waitLaunch;
+	assert.equal(res.isError, undefined, text(res));
+	assert.equal(res.details.status, "cleaned");
+	assert.equal(res.details.auto_report, true);
+	const raceEvent = f.followUpEvents.find(ev => ev.content.includes(racingCfg!.task_id));
+	assert.ok(raceEvent, "widget cleanup during waited bootstrap_generate must emit display follow-up");
+	assert.equal(raceEvent.triggerTurn, false, "waited bootstrap_generate must suppress triggerTurn on racing widget cleanup");
+});

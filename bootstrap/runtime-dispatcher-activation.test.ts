@@ -164,3 +164,99 @@ export default function (pi: any) {
 	assert.ok(!active.includes("bootstrap_recover"));
 	assert.doesNotMatch(stdout, /agent_start|tool_execution_start/, "FIFO regression probe must not call a model or launch a Host node");
 });
+
+test("real Pi RPC dry_run activates run tools once and keeps active tool list invariant for plan_id follow-up", { timeout: 30_000 }, async t => {
+	const iso = isolatedPiEnvironment();
+	t.after(() => iso.cleanup());
+	if (!gate(t, await probeCommand("pi", ["--version"], iso.env))) return;
+
+	const projectCwd = realpathSync(iso.root);
+	const agentsDir = join(projectCwd, ".pi", "agents");
+	mkdirSync(agentsDir, { recursive: true });
+	writeFileSync(join(agentsDir, "helper.md"), "---\nmodel: provider/model\n---\nHelp.\n");
+
+	const logPath = join(iso.root, "dryrun-events.jsonl");
+	const resultPath = join(iso.root, "dryrun-result.json");
+	const bootstrapPath = fileURLToPath(new URL("../bootstrap.ts", import.meta.url));
+	const wrapperPath = join(iso.root, "dryrun-wrapper.ts");
+	writeFileSync(wrapperPath, `
+import { appendFileSync, writeFileSync } from "node:fs";
+import registerBootstrap from ${JSON.stringify(bootstrapPath)};
+
+export default function (pi: any) {
+  const captured = new Map<string, any>();
+  const wrapped = Object.create(pi);
+  wrapped.registerTool = (tool: any) => {
+    captured.set(tool.name, tool);
+    return pi.registerTool(tool);
+  };
+  registerBootstrap(wrapped);
+  pi.on("session_start", (event: any) => {
+    appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ reason: event.reason }) + "\\n");
+  });
+  pi.registerCommand("probe-dryrun", { handler: async (_args: any, ctx: any) => {
+    const before = pi.getActiveTools();
+    const gen = captured.get("bootstrap_generate");
+    const dry = await gen.execute("dry-1", {
+      topology: "graph",
+      task: "Runtime activation probe",
+      project_cwd: ${JSON.stringify(projectCwd)},
+      dry_run: true,
+      agents: [{ node_id: "only", persona: "helper", sub_task: "Inspect" }],
+    }, undefined, undefined, ctx);
+    const afterDry = pi.getActiveTools();
+    const conflict = await gen.execute("conflict-1", {
+      plan_id: dry.details.plan_id,
+      dry_run: true,
+      wait_ms: 100,
+    }, undefined, undefined, ctx);
+    const afterConflict = pi.getActiveTools();
+    writeFileSync(${JSON.stringify(resultPath)}, JSON.stringify({
+      before,
+      afterDry,
+      afterConflict,
+      dryStatus: dry.details?.status,
+      planId: dry.details?.plan_id,
+      conflictIsError: conflict.isError === true,
+      conflictText: conflict.content?.map((p: any) => p.text).join("\\n") ?? "",
+    }));
+    return "ok";
+  } });
+}
+`);
+	const group = spawnGroup("pi", [
+		"--no-extensions", "--no-skills", "--no-prompt-templates", "--no-mcp", "--no-context-files", "--offline", "--no-session", "--mode", "rpc",
+		"-e", wrapperPath,
+	], { cwd: projectCwd, env: { ...iso.env, PI_BOOTSTRAP_HOST: "herdr" } });
+	let stdout = "";
+	let stderr = "";
+	group.child.stdout.on("data", data => { stdout += data.toString(); });
+	group.child.stderr.on("data", data => { stderr += data.toString(); });
+	t.after(async () => { await group.stop(); });
+	const waitFor = async (predicate: () => boolean, message: string) => {
+		const deadline = Date.now() + 8_000;
+		while (!predicate()) {
+			assert.ok(Date.now() < deadline, `${message}\n${stderr}\n${stdout}`);
+			await new Promise(resolve => setTimeout(resolve, 20));
+		}
+	};
+	await waitFor(() => existsSync(logPath) || group.child.exitCode !== null, "Pi did not start for dry_run activation probe");
+	assert.equal(group.child.exitCode, null, `Pi exited during startup\n${stderr}\n${stdout}`);
+	group.child.stdin.write(JSON.stringify({ id: "probe", type: "prompt", message: "/probe-dryrun" }) + "\n");
+	await waitFor(() => existsSync(resultPath) || group.child.exitCode !== null, "Pi did not return dry_run probe result");
+	assert.equal(group.child.exitCode, null, `Pi exited during probe\n${stderr}\n${stdout}`);
+	const result = JSON.parse(readFileSync(resultPath, "utf8"));
+	assert.equal(result.dryStatus, "planned");
+	assert.match(result.planId, /^plan-[0-9a-f]{32}$/);
+	assert.ok(result.before.includes("bootstrap_generate"));
+	for (const name of ["bootstrap_status", "bootstrap_report", "bootstrap_cancel", "bootstrap_cleanup"]) {
+		assert.ok(!result.before.includes(name), `${name} should start inactive before first bootstrap_generate`);
+		assert.ok(result.afterDry.includes(name), `${name} should activate on dry_run`);
+	}
+	assert.ok(!result.afterDry.includes("bootstrap_recover"));
+	assert.ok(!result.afterDry.includes("factory_inspect"));
+	assert.deepEqual(result.afterConflict, result.afterDry, "active tool list must stay invariant after dry_run");
+	assert.equal(result.conflictIsError, true);
+	assert.match(result.conflictText, /dry_run.*wait_ms|wait_ms.*dry_run/i);
+	assert.doesNotMatch(stdout, /agent_start|tool_execution_start/, "runtime activation probe must not call a model or launch a Host node");
+});
