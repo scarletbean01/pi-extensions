@@ -1352,20 +1352,19 @@ test("planned nodes carry inbound edges for chains and none for teams without ch
 		],
 	};
 	assert.equal(
-		formatPlan(service.plan(chainReq)).replaceAll(realCwd, "<CWD>").replaceAll(realpathSync(compatRoot), "<EXT_DIR>"),
-		"chain in <CWD> (workspace: shared_cwd; readiness timeout 100ms; Coms <EXT_DIR>/coms.ts)\n" +
+		formatPlan(service.plan(chainReq)).replaceAll(realCwd, "<CWD>"),
+		"chain in <CWD> (workspace: shared_cwd; readiness timeout 100ms)\n" +
 		"  collaboration: independent; failure_policy: independent\n" +
-		"  ownership_contract: shared-cwd path declarations are an advisory scheduling contract unless backed by external enforcement or separate workspaces\n" +
 		"plan · chain · 3 nodes\n" +
 		"◌ plan ──▶ ◌ build ──▶ ◌ check\n" +
-		"- a1-plan (step 1): node plan, persona first from <CWD>/.pi/agents/first.md [.pi]\n" +
+		"- a1-plan (step 1): node plan, persona first [.pi]\n" +
 		"  model provider/model; thinking (default); tools read, bash; allowed skills: none\n" +
 		"  task: Plan it\n" +
-		"- a2-build (step 2): node build, persona second from <CWD>/.pi/agents/second.md [.pi]\n" +
+		"- a2-build (step 2): node build, persona second [.pi]\n" +
 		"  model provider/model; thinking (default); tools read, write; allowed skills: none\n" +
 		"  dependency: require_success\n" +
 		"  task: Build it\n" +
-		"- a3-check (step 3): node check, persona first from <CWD>/.pi/agents/first.md [.pi]\n" +
+		"- a3-check (step 3): node check, persona first [.pi]\n" +
 		"  model provider/model; thinking (default); tools read, bash; allowed skills: none\n" +
 		"  dependency: require_success\n" +
 		"  task: Check it",
@@ -1434,17 +1433,16 @@ test("planned nodes carry inbound edges for chains and none for teams without ch
 		],
 	};
 	assert.equal(
-		formatPlan(service.plan(teamReq)).replaceAll(realCwd, "<CWD>").replaceAll(realpathSync(compatRoot), "<EXT_DIR>"),
-		"team in <CWD> (workspace: shared_cwd; readiness timeout 100ms; Coms <EXT_DIR>/coms.ts)\n" +
+		formatPlan(service.plan(teamReq)).replaceAll(realCwd, "<CWD>"),
+		"team in <CWD> (workspace: shared_cwd; readiness timeout 100ms)\n" +
 		"  collaboration: independent; failure_policy: independent\n" +
-		"  ownership_contract: shared-cwd path declarations are an advisory scheduling contract unless backed by external enforcement or separate workspaces\n" +
 		"plan · team · 2 nodes\n" +
 		"◌ a\n" +
 		"◌ b\n" +
-		"- a1-a: node a, persona first from <CWD>/.pi/agents/first.md [.pi]\n" +
+		"- a1-a: node a, persona first [.pi]\n" +
 		"  model provider/model; thinking (default); tools read, bash; allowed skills: none\n" +
 		"  task: Task A\n" +
-		"- a2-b: node b, persona second from <CWD>/.pi/agents/second.md [.pi]\n" +
+		"- a2-b: node b, persona second [.pi]\n" +
 		"  model provider/model; thinking (default); tools read, write; allowed skills: none\n" +
 		"  task: Task B",
 	);

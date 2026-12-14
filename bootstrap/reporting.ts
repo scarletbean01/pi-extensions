@@ -1,3 +1,4 @@
+import { basename, relative } from "node:path";
 import { attemptNumber } from "./review-plan.ts";
 import type { NodeAttemptCount } from "./contracts.ts";
 import { formatLearnedConstraintsSummary, type LearnedConstraintsSummary } from "./constraints.ts";
@@ -10,6 +11,7 @@ import { nodeIdentity, nodeLabel, type BootstrapManifest, type CommandEvidence, 
 import type { AgentState, CancelResult, PlanPreview, SteeringProjection } from "./lifecycle.ts";
 import type { HandoffView } from "./handoff.ts";
 import type { RecoveryReport } from "./recovery.ts";
+import type { AutoReportResult } from "./repair-cleanup.ts";
 import type { DelegateEvidence } from "./delegate-evidence.ts";
 
 /** Working agents with no model/tool activity for this long are flagged; nothing is killed automatically. */
@@ -174,7 +176,17 @@ function ownershipHolderText(holder: NonNullable<AgentState["ownership_waiting_o
 export function formatAgentStates(agents: AgentState[], topology?: BootstrapManifest["topology"]): string {
 	const isGraph = topology === "graph";
 	const byInstance = new Map(agents.map(agent => [agent.instance_id, agent]));
-	return agents.map(agent => {
+	const unknownWriteScopeKey = (ws: NonNullable<AgentState["write_scope"]>) => `${ws.mode}\0${ws.reason ?? "incomplete evidence"}`;
+	const unknownWriteScopeGroups = new Map<string, { nodeIds: string[]; summary: string }>();
+	for (const agent of agents) {
+		if (agent.write_scope?.status === "unknown") {
+			const key = unknownWriteScopeKey(agent.write_scope);
+			const existing = unknownWriteScopeGroups.get(key);
+			if (existing) existing.nodeIds.push(agent.node_id);
+			else unknownWriteScopeGroups.set(key, { nodeIds: [agent.node_id], summary: formatWriteScopeSummary(agent.write_scope) });
+		}
+	}
+	const lines = agents.map(agent => {
 		const live = agent.state !== "done" && agent.state !== "closed";
 		const seconds = (ms: number) => `${Math.round(ms / 1000)}s`;
 		const signs = [
@@ -243,12 +255,20 @@ export function formatAgentStates(agents: AgentState[], topology?: BootstrapMani
 			: "";
 		const delegateBadge = agent.delegate_evidence ? delegateEvidenceBadge(agent.delegate_evidence) : "";
 		const laneBadge = agent.risk_lane ? ` [lane: ${formatRiskLaneSummary(agent.risk_lane)}]` : "";
-		const writeScopeBadge = agent.write_scope ? ` [write_scope: ${formatWriteScopeSummary(agent.write_scope)}]` : "";
+		const writeScopeBadge = agent.write_scope
+			? (agent.write_scope.status === "unknown" && (unknownWriteScopeGroups.get(unknownWriteScopeKey(agent.write_scope))?.nodeIds.length ?? 0) > 1
+				? ` [write_scope: unknown; mode=${agent.write_scope.mode}]`
+				: ` [write_scope: ${formatWriteScopeSummary(agent.write_scope)}]`)
+			: "";
 		const steeringBadge = agent.pending_steering || agent.consumed_steering
 			? ` [steering: ${agent.pending_steering ?? 0} pending, ${agent.consumed_steering ?? 0} consumed]`
 			: "";
 		return `- ${agent.instance_id} (${nodeIdentity(agent)}): ${agent.state}${heartbeat}${liveness}${wait}${duration}${cancelling}${outcome}${delivery}${handoffs}${edgeStates}${joinSummary}${checks}${agent.error ? ` — ${clip(agent.error)}` : ""}${reason} [execution ${agent.execution}${why}]${cmdBadge}${delegateBadge}${evidence}${ownership}${attempt}${unreviewed}${agent.last_verdict ? ` [last verdict: ${clip(agent.last_verdict)}]` : ""}${laneBadge}${writeScopeBadge}${steeringBadge}`;
-	}).join("\n");
+	});
+	const sharedWriteScopeNotes = [...unknownWriteScopeGroups.values()]
+		.filter(entry => entry.nodeIds.length > 1)
+		.map(entry => `Write scope (${entry.nodeIds.length} nodes: ${entry.nodeIds.join(", ")}): ${entry.summary}`);
+	return [...lines, ...sharedWriteScopeNotes].join("\n");
 }
 
 /** Render escalation state separately from Verdict and Run outcome, distinguishing reserved/committed capacity from started attempts. */
@@ -357,29 +377,50 @@ function formatAuditBadge(result: ReportEntry): string {
 	return parts.length ? ` [audit: ${parts.join("; ")}]` : "";
 }
 
+/** True when every report entry matches a distinct corresponding agent state (skipping generated summary text for not-executed entries). */
+export function reportResultsMatchAgents(results: ReportEntry[], agents: AgentState[]): boolean {
+	if (results.length !== agents.length) return false;
+	const byNode = new Map(agents.map(agent => [agent.node_id, agent]));
+	const seen = new Set<string>();
+	const norm = (value?: string) => (value ?? "").replace(/\s+/g, " ").trim();
+	return results.every(result => {
+		if (!result.node_id || seen.has(result.node_id)) return false;
+		seen.add(result.node_id);
+		const agent = byNode.get(result.node_id);
+		if (!agent) return false;
+		if (agent.execution !== entryState(result)) return false;
+		if (isNotExecutedEntry(result)) return true;
+		return norm(agent.summary) === norm(result.summary);
+	});
+}
+
 /** Compact report digest so the dispatcher need not re-read report.json to answer the user. */
-export function formatReportDigest(results: ReportEntry[], options: { runOutcome?: string; escalation?: ReportEscalationSummary; nodeCounts?: NodeAttemptCount[]; nodeCountsError?: string; learnedConstraints?: LearnedConstraintsSummary; steering?: SteeringProjection } = {}): string {
+export function formatReportDigest(results: ReportEntry[], options: { runOutcome?: string; escalation?: ReportEscalationSummary; nodeCounts?: NodeAttemptCount[]; nodeCountsError?: string; learnedConstraints?: LearnedConstraintsSummary; steering?: SteeringProjection; omitResults?: boolean } = {}): string {
 	const { counts, notExecuted, names, cancelledAfterCompleted, outcome, attention } = tally(results);
 	const escalation = options.escalation ?? results.find(result => result.review_history?.escalation)?.review_history?.escalation;
 	const escalationLine = formatEscalationStatus(escalation);
 	const includeEscalationLine = Boolean(escalationLine && (!options.runOutcome || !options.runOutcome.includes(escalationLine)));
 	return [`${counts.success} success, ${counts.partial} partial, ${counts.failure} failure${attention}.${notExecuted ? ` Not executed: ${names.join(", ")}.` : ""}${cancelledAfterCompleted ? ` Cancelled after completing: ${cancelledAfterCompleted}.` : ""}`,
 		// A caller holding the run's own outcome supplies it: the tally of these entries cannot see nodes that have no entry.
-		options.runOutcome ?? `Run outcome: ${outcome}.`,
-		...(includeEscalationLine ? [escalationLine!] : []),
+		...(options.omitResults ? [] : [options.runOutcome ?? `Run outcome: ${outcome}.`]),
+		...(includeEscalationLine && !options.omitResults ? [escalationLine!] : []),
 		...(options.learnedConstraints ? [`Learned constraints: ${formatLearnedConstraintsSummary(options.learnedConstraints)}`] : []),
 		...(options.steering ? [formatSteeringProjection(options.steering)] : []),
-		...results.map(result => {
-			const reason = reportReason(result);
-			const causes = result.causes?.length ? ` (caused by ${result.causes.map(cause => `${cause.node_id} ${cause.state}`).join(", ")})` : "";
+		...results.flatMap(result => {
 			const undelivered = result.undelivered_edges?.length ? ` [undelivered: ${result.undelivered_edges.map(edge => `${edge.destination} — ${clip(edge.reason, 120)}`).join("; ")}]` : "";
 			const next = "next_steps" in result && result.next_steps?.length ? ` (next: ${clip(result.next_steps.join("; "), 160)})` : "";
+			const auditBadge = formatAuditBadge(result);
+			if (options.omitResults) {
+				const extras = `${undelivered}${next}${auditBadge}`;
+				return extras ? [`- ${resultLabel(result)}:${extras}`] : [];
+			}
+			const reason = reportReason(result);
+			const causes = result.causes?.length ? ` (caused by ${result.causes.map(cause => `${cause.node_id} ${cause.state}`).join(", ")})` : "";
 			const cmdBadge = result.command_evidence ? commandEvidenceBadge(result.command_evidence) : "";
 			const delegateBadge = result.delegate_evidence ? delegateEvidenceBadge(result.delegate_evidence) : "";
 			const laneBadge = result.risk_lane ? ` [lane: ${formatRiskLaneSummary(result.risk_lane)}]` : "";
 			const writeScopeBadge = result.write_scope ? ` [write_scope: ${formatWriteScopeSummary(result.write_scope)}]` : "";
-			const auditBadge = formatAuditBadge(result);
-			return `- ${resultLabel(result)}: ${reportStatus(result)} — ${clip(result.summary)}${reason ? ` — ${clip(reason)}` : ""}${causes}${cmdBadge}${delegateBadge}${undelivered}${next}${laneBadge}${writeScopeBadge}${auditBadge}`;
+			return [`- ${resultLabel(result)}: ${reportStatus(result)} — ${clip(result.summary)}${reason ? ` — ${clip(reason)}` : ""}${causes}${cmdBadge}${delegateBadge}${undelivered}${next}${laneBadge}${writeScopeBadge}${auditBadge}`];
 		}),
 		...results.filter(result => result.review_history).flatMap(result => [
 			`Attempts for ${resultLabel(result)}:`, ...formatReviewHistory(result),
@@ -479,6 +520,19 @@ export function formatRunOutcome(outcome: RunOutcome, agents: AgentState[], esca
 		(escLine ? `\n${escLine}` : "");
 }
 
+function formatExtensionNames(extensions: string[], projectCwd: string): string {
+	const counts = new Map<string, number>();
+	for (const ext of extensions) {
+		const name = basename(ext);
+		counts.set(name, (counts.get(name) ?? 0) + 1);
+	}
+	return extensions.map(ext => {
+		const name = basename(ext);
+		if ((counts.get(name) ?? 0) <= 1) return name;
+		return relative(projectCwd, ext) || ext;
+	}).join(", ");
+}
+
 /** Dry-run preview: everything that would be launched, so mistakes surface before tabs exist. */
 export function formatPlan(plan: PlanPreview, width = 100): string {
 	const collabNote = plan.collaboration_mode === "legacy"
@@ -553,9 +607,8 @@ export function formatPlan(plan: PlanPreview, width = 100): string {
 		return base;
 	};
 	const header = [
-		`${plan.topology} in ${plan.project_cwd} (workspace: ${plan.workspace_strategy}; readiness timeout ${plan.ready_timeout_ms}ms${deadlines.length ? `; ${deadlines.join("; ")}` : ""}${plan.coms_extension ? `; Coms ${plan.coms_extension}` : ""})`,
+		`${plan.topology} in ${plan.project_cwd} (workspace: ${plan.workspace_strategy}; readiness timeout ${plan.ready_timeout_ms}ms${deadlines.length ? `; ${deadlines.join("; ")}` : ""})`,
 		`  collaboration: ${collabNote}; failure_policy: ${plan.failure_policy}`,
-		`  ownership_contract: shared-cwd path declarations are an advisory scheduling contract unless backed by external enforcement or separate workspaces`,
 		...(plan.goal ? [`  goal: ${clip(plan.goal, 200)}`] : []),
 		...(plan.acceptance_criteria?.length ? [`  acceptance_criteria: ${clip(plan.acceptance_criteria.join("; "), 200)}`] : []),
 		...(plan.constraints?.length ? [`  constraints: ${clip(plan.constraints.join("; "), 200)}`] : []),
@@ -563,7 +616,7 @@ export function formatPlan(plan: PlanPreview, width = 100): string {
 		...(plan.ownership_conflicts.length ? [`  ownership_conflicts: ${plan.ownership_conflicts.map(formatConflict).join("; ")}`] : []),
 		...(plan.cleanup ? [`  cleanup: ${plan.cleanup}${plan.cleanup === "on_success" ? ` (settle window ${plan.cleanup_settle_ms}ms)` : ""}`] : []),
 		...(plan.max_total_attempts !== undefined ? [`  max_total_attempts: ${plan.max_total_attempts} (${plan.max_total_attempts_source})`] : []),
-		...(plan.lanes ? [`  risk_lanes: contained=[${plan.lanes.contained.join(", ") || "none"}], closed=[${plan.lanes.closed.join(", ") || "none"}], unmatched=wide`] : []),
+		...(plan.lanes && (plan.lanes.contained.length || plan.lanes.closed.length) ? [`  risk_lanes: contained=[${plan.lanes.contained.join(", ") || "none"}], closed=[${plan.lanes.closed.join(", ") || "none"}], unmatched=wide`] : []),
 		...(plan.write_scope_mode ? [`  write_scope: ${plan.write_scope_mode} (${plan.write_scope_mode_source})`] : []),
 		...(plan.warnings?.length ? plan.warnings.map(warning => `  warning: ${warning}`) : []),
 		...graph.split("\n"),
@@ -572,8 +625,8 @@ export function formatPlan(plan: PlanPreview, width = 100): string {
 		...plan.agents.map(agent => (agent.kind === "command"
 			? `- ${agent.instance_id}${agent.step ? ` (step ${agent.step})` : ""}: node ${agent.node_id}, command ${JSON.stringify(agent.command)}${agent.args?.length ? ` args ${JSON.stringify(agent.args)}` : ""}` +
 				`\n  working_directory ${agent.working_directory}`
-			: `- ${agent.instance_id}${agent.step ? ` (step ${agent.step})` : ""}: ${agent.node_id.toLowerCase() === (agent.persona_name ?? agent.node_id).toLowerCase() ? "" : `node ${agent.node_id}, `}persona ${agent.persona_name} from ${agent.persona_file}${agent.persona_source ? ` [${agent.persona_source}]` : ""}` +
-				`\n  model ${agent.model}; thinking ${agent.thinking ?? "(default)"}; tools ${(agent.tools ?? []).join(", ") || "(unrestricted)"}${agent.extensions?.length ? `; extensions ${agent.extensions.join(", ")}` : ""}` +
+			: `- ${agent.instance_id}${agent.step ? ` (step ${agent.step})` : ""}: ${agent.node_id.toLowerCase() === (agent.persona_name ?? agent.node_id).toLowerCase() ? "" : `node ${agent.node_id}, `}persona ${agent.persona_name}${agent.persona_source ? ` [${agent.persona_source}]` : ""}` +
+				`\n  model ${agent.model}; thinking ${agent.thinking ?? "(default)"}; tools ${(agent.tools ?? []).join(", ") || "(unrestricted)"}${agent.extensions?.length ? `; extensions ${formatExtensionNames(agent.extensions, plan.project_cwd)}` : ""}` +
 				`; allowed skills: ${agent.allowed_skills === undefined ? "all" : agent.allowed_skills.join(", ") || "none"}` +
 				`${agent.inherit_extensions || agent.inherit_mcp || agent.inherit_skills ? `; inherit: ${[agent.inherit_extensions ? "extensions" : "", agent.inherit_mcp ? "mcp" : "", agent.inherit_skills ? "skills" : ""].filter(Boolean).join(", ")}` : ""}` +
 				`${agent.context_files === false ? "; context_files: disabled" : ""}`) +
@@ -640,12 +693,20 @@ export function formatRecovery(report: RecoveryReport): string {
 	return lines.join("\n");
 }
 
-export function formatAutomaticCleanup(manifest: BootstrapManifest): string | undefined {
+export function formatAutomaticCleanup(
+	manifest: BootstrapManifest,
+	autoReport?: AutoReportResult,
+): string | undefined {
 	if (manifest.cleanup_trigger !== "auto") return;
 	if (manifest.cleanup_errors?.length) {
 		return `Cleanup incomplete. Retry with bootstrap_cleanup:\n${manifest.cleanup_errors.map(error => `- ${error}`).join("\n")}`;
 	}
 	if (manifest.status === "cleaned") {
+		if (autoReport && !autoReport.report_error && autoReport.report_json) {
+			return autoReport.already_existed
+				? "Run succeeded and was cleaned up automatically; existing report preserved."
+				: "Run succeeded and was cleaned up automatically; report saved automatically.";
+		}
 		return "Run succeeded and was cleaned up automatically. Use bootstrap_report to read the retained results.";
 	}
 }

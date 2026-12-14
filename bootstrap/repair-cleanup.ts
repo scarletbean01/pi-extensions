@@ -1093,12 +1093,23 @@ export async function waitForStatus(
 	}
 }
 
+export interface AutoReportResult {
+	report_json: string;
+	already_existed: boolean;
+	results: ReportEntry[];
+	report_error?: string;
+	node_counts?: NodeAttemptCount[];
+	node_counts_error?: string;
+	learned_constraints?: LearnedConstraintsSummary;
+	steering?: SteeringProjection;
+}
+
 export async function autoReport(
 	deps: RepairCleanupDeps,
 	taskId: string,
 	cwd?: string,
 	signal?: AbortSignal,
-): Promise<{ report_json: string; already_existed: boolean; results: ReportEntry[]; report_error?: string; node_counts?: NodeAttemptCount[]; node_counts_error?: string; learned_constraints?: LearnedConstraintsSummary; steering?: SteeringProjection } | undefined> {
+): Promise<AutoReportResult | undefined> {
 	assertDirectRunMutationAllowed(deps, taskId, "bootstrap_report", cwd);
 	return withRunLock(join(deps.store.indexRoot, taskId), async () => {
 		reconcileRun(deps, deps.store.load(taskId, cwd, true), true);

@@ -10,6 +10,8 @@ import { fileURLToPath } from "node:url";
 import type { ExecResult } from "./lifecycle.ts";
 import { handoffClaimPath, handoffId, handoffOfferPath, inputDigest } from "./handoff.ts";
 import { atomicJson, completionRecord, dispositionPath, dispositionRecord, readJson, readyPath, resultPath, SessionStore, type BootstrapManifest, type WorkerConfig } from "./session-store.ts";
+import { steeringNotePath } from "./steering.ts";
+import { writeScopePath } from "./write-scope.ts";
 import { BootstrapService } from "./lifecycle.ts";
 import { createManagerAuthority, defaultFactoryStorePath, factoryOperations } from "../factory/operations.ts";
 import { notification, workerFromConfig } from "./test-support/chain-fixture.ts";
@@ -415,8 +417,8 @@ test("a dry run shows two assignments of one persona with their node IDs", async
 		agents: [{ node_id: "review-api", persona: "reviewer", sub_task: "Review the API" }, { node_id: "review-ui", persona: "reviewer", sub_task: "Review the UI" }],
 	});
 	assert.equal(result.isError, undefined, text(result));
-	assert.match(text(result), /a1-review-api: node review-api, persona reviewer from /);
-	assert.match(text(result), /a2-review-ui: node review-ui, persona reviewer from /);
+	assert.match(text(result), /a1-review-api: node review-api, persona reviewer \[/);
+	assert.match(text(result), /a2-review-ui: node review-ui, persona reviewer \[/);
 	assert.deepEqual(result.details.plan.agents.map((agent: any) => [agent.node_id, agent.persona_name, agent.attempt_id]), [["review-api", "reviewer", "a1-review-api.1"], ["review-ui", "reviewer", "a2-review-ui.1"]]);
 });
 
@@ -463,7 +465,7 @@ test("a dry run discovers personas only in Pi's project and global folders", asy
 test("a legacy dry run still reads naturally, and duplicate node IDs are reported to the model as an error", async t => {
 	const f = loaded(t);
 	const legacy = await f.call("bootstrap_generate", { topology: "team", task: "Review", project_cwd: f.cwd, dry_run: true, agents: [{ name: "reviewer", sub_task: "Review it" }] });
-	assert.match(text(legacy), /a1-reviewer: persona reviewer from /);
+	assert.match(text(legacy), /a1-reviewer: persona reviewer \[/);
 	const duplicate = await f.call("bootstrap_generate", { topology: "team", task: "Review", project_cwd: f.cwd, dry_run: true, agents: [{ name: "reviewer", sub_task: "a" }, { persona: "reviewer", sub_task: "b" }] });
 	assert.equal(duplicate.isError, true);
 	assert.match(text(duplicate), /Duplicate node ID: reviewer\. Give assignments that share a persona distinct node_id values/);
@@ -502,7 +504,7 @@ test("a dry run shows each dependency's policy", async t => {
 	const modern = await f.call("bootstrap_generate", { topology: "chain", task: "Release", project_cwd: f.cwd, dry_run: true, agents });
 	assert.match(text(modern), /plan · chain · 2 nodes\n◌ build ──▶ ◌ ship\n/);
 	assert.doesNotMatch(text(modern), /\x1b\[/);
-	assert.match(text(modern), /a2-ship \(step 2\): node ship, persona reviewer from .*\n  model .*\n  dependency: require_success\n  task: Ship/);
+	assert.match(text(modern), /a2-ship \(step 2\): node ship, persona reviewer \[.*\]\n  model .*\n  dependency: require_success\n  task: Ship/);
 	const teamDry = await f.call("bootstrap_generate", { topology: "team", task: "Review", project_cwd: f.cwd, dry_run: true, agents: [{ node_id: "a", persona: "reviewer", sub_task: "A" }, { node_id: "b", persona: "reviewer", sub_task: "B" }] });
 	assert.match(text(teamDry), /plan · team · 2 nodes\n◌ a\n◌ b\n/);
 	assert.doesNotMatch(text(teamDry), /\x1b\[/);
@@ -949,8 +951,9 @@ test("model-facing tool text and schemas describe independent mode, read/write o
 	assert.equal(dry.isError, undefined, text(dry));
 	assert.match(text(dry), /workspace: shared_cwd/);
 	assert.match(text(dry), /collaboration: independent; failure_policy: fail_fast/);
+	assert.match(text(dry), /ownership_conflicts: w2 waits for w1 \(src\/a\.ts\)/);
 	assert.match(text(dry), /ownership_wait_for: a1-w1/);
-	assert.match(text(dry), /advisory scheduling contract/i);
+	assert.doesNotMatch(text(dry), /advisory scheduling contract/i);
 
 	const legacyDry = await f.call("bootstrap_generate", {
 		topology: "team",
@@ -3193,6 +3196,11 @@ test("bootstrap_generate dry_run stages plan_id and launches via { plan_id, requ
 	const planId = dry.details.plan_id as string;
 	assert.match(planId, /^plan-[0-9a-f]{32}$/);
 	assert.match(text(dry), new RegExp(`Dry run OK — no run or Host terminals created; staged plan saved as ${planId}\\.`));
+	assert.doesNotMatch(text(dry), /ownership_contract:/);
+	assert.doesNotMatch(text(dry), /; Coms /);
+	assert.doesNotMatch(text(dry), /persona reviewer from /);
+	assert.doesNotMatch(text(dry), /risk_lanes: contained=\[none\], closed=\[none\]/);
+	assert.match(text(dry), /persona reviewer \[\.pi\]/);
 	assert.deepEqual(f.activeTools, ["read", "other_active", "bootstrap_generate"], "dry_run does not activate run tools");
 
 	// Reject combining plan_id with inline plan fields or dry_run: true.
@@ -3410,7 +3418,15 @@ test("bootstrap_status auto_report defaults and factory-managed refusals", async
 	const cleanCfg = configs.get(cleanId)!;
 	atomicJson(resultPath(cleanCfg.session_dir, cleanCfg.instance_id), completionRecord(cleanCfg, {
 		node_id: "only", agent_name: "reviewer", status: "success", summary: "Clean review", detail: "",
+		next_steps: ["Check deployment logs"],
+		outputs: { uncovered_criteria: ["AC-2"] },
 	}, "not_required", new Date().toISOString()));
+	mkdirSync(join(cleanCfg.session_dir, "steering"), { recursive: true });
+	atomicJson(steeringNotePath(cleanCfg.session_dir, "sn-0001-steer"), {
+		version: 1, note_id: "sn-0001-steer", seq: 1, task_id: cleanId, run_token: cleanCfg.token,
+		node_id: "only", instance_id: cleanCfg.instance_id, created_at: new Date().toISOString(), author: "human",
+		text: "Keep focus on AC-2",
+	});
 
 	// Immediate poll (wait_ms omitted) defaults auto_report to false -> no report.json written.
 	const pollNoReport = await f.call("bootstrap_status", { task_id: cleanId });
@@ -3423,18 +3439,59 @@ test("bootstrap_status auto_report defaults and factory-managed refusals", async
 	assert.equal(blocking.details.status, "cleaned");
 	assert.equal(blocking.details.auto_report, true);
 	assert.equal(existsSync(join(cleanCfg.session_dir, "report.json")), true);
+	const reportJsonPath = join(cleanCfg.session_dir, "report.json");
+	assert.match(text(blocking), /cleaned up automatically; report saved automatically\./i);
+	assert.doesNotMatch(text(blocking), /Use bootstrap_report/);
 	assert.match(text(blocking), /Report saved:/);
+	assert.equal(text(blocking).split(reportJsonPath).length - 1, 1, `report.json path must appear exactly once, got:\n${text(blocking)}`);
 	assert.match(text(blocking), /Clean review/);
+	assert.doesNotMatch(text(blocking), /^- only \(persona reviewer\): success — Clean review/m, "auto_report digest must not duplicate per-node result lines already in agent states");
+	assert.match(text(blocking), /next: Check deployment logs/, "omitResults must preserve report-only next_steps");
+	assert.match(text(blocking), /\[audit: uncovered=1 \(AC-2\)\]/, "omitResults must preserve report-only audit outputs");
+	assert.equal(text(blocking).split("Steering notes:").length - 1, 1, `Steering notes must appear exactly once, got:\n${text(blocking)}`);
+	assert.equal(text(blocking).split("Keep focus on AC-2").length - 1, 1, `Steering note text must appear exactly once, got:\n${text(blocking)}`);
+	assert.match(text(blocking), /Node counts \(upstream-index\.json, report-only\): only/);
 
 	// Second blocking call is a no-op on disk and preserves report.json + any existing report.md.
-	const reportJsonPath = join(cleanCfg.session_dir, "report.json");
 	const reportJsonBefore = readFileSync(reportJsonPath, "utf8");
 	const again = await f.call("bootstrap_status", { task_id: cleanId, auto_report: true });
 	assert.equal(again.isError, undefined, text(again));
 	assert.equal(again.details.auto_report, true);
 	assert.equal(again.details.report_already_existed, true);
 	assert.equal(readFileSync(reportJsonPath, "utf8"), reportJsonBefore, "second auto_report must not rewrite report.json");
+	assert.match(text(again), /cleaned up automatically; existing report preserved\./i);
+	assert.equal(text(again).split(reportJsonPath).length - 1, 1, `report.json path must appear exactly once on repeat, got:\n${text(again)}`);
+	assert.doesNotMatch(text(again), /Use bootstrap_report/);
+	assert.doesNotMatch(text(again), /^- only \(persona reviewer\): success — Clean review/m, "matching existing report must not duplicate per-node result lines");
+	assert.match(text(again), /next: Check deployment logs/);
+	assert.match(text(again), /\[audit: uncovered=1 \(AC-2\)\]/);
 	assert.match(text(again), /Clean review/);
+
+	// Repeat status on a finished run with a not-executed (blocked) node must not re-print node results either.
+	const blockedRun = await f.call("bootstrap_generate", {
+		topology: "graph", task: "Auto report blocked", project_cwd: f.cwd, request_id: "auto-rep-blocked",
+		agents: [
+			{ node_id: "first", persona: "reviewer", sub_task: "Build" },
+			{ node_id: "second", persona: "reviewer", sub_task: "Review", depends_on: ["first"] },
+		],
+	});
+	assert.equal(blockedRun.isError, undefined, text(blockedRun));
+	const blockedId = blockedRun.details.task_id as string;
+	const blockedCfg = readJson<WorkerConfig>(join(configs.get(blockedId)!.session_dir, "a1-first.config.json"));
+	atomicJson(resultPath(blockedCfg.session_dir, blockedCfg.instance_id), completionRecord(blockedCfg, {
+		node_id: "first", agent_name: "reviewer", status: "failure", summary: "Build broke", detail: "",
+	}, "not_required", new Date().toISOString()));
+	const blockedSecond = readJson<WorkerConfig>(join(blockedCfg.session_dir, "a2-second.config.json"));
+	atomicJson(dispositionPath(blockedSecond.session_dir, blockedSecond.instance_id), dispositionRecord(blockedSecond, "blocked", "upstream failed", [{ node_id: "first", state: "failed", reason: "Build broke" }], new Date().toISOString()));
+	const blockedFirst = await f.call("bootstrap_status", { task_id: blockedId, wait_ms: 1000 });
+	assert.equal(blockedFirst.isError, undefined, text(blockedFirst));
+	assert.equal(blockedFirst.details.auto_report, true, text(blockedFirst));
+	assert.match(text(blockedFirst), /Not executed: 1 blocked/);
+	const blockedAgain = await f.call("bootstrap_status", { task_id: blockedId, auto_report: true });
+	assert.equal(blockedAgain.isError, undefined, text(blockedAgain));
+	assert.equal(blockedAgain.details.report_already_existed, true, text(blockedAgain));
+	assert.doesNotMatch(text(blockedAgain), /^- second\b.*: blocked — Not executed/m, `existing report with a blocked node must not duplicate per-node result lines, got:\n${text(blockedAgain)}`);
+	assert.doesNotMatch(text(blockedAgain), /^- first\b.*: failure — Build broke/m, `existing report must not duplicate failed node line, got:\n${text(blockedAgain)}`);
 
 	// Pre-existing user-supplied report.json AND report.md survive blocking bootstrap_status byte-for-byte.
 	const customRun = await f.call("bootstrap_generate", {
@@ -3479,6 +3536,7 @@ test("bootstrap_status auto_report defaults and factory-managed refusals", async
 	assert.equal(optOutRes.isError, undefined, text(optOutRes));
 	assert.equal(optOutRes.details.auto_report, undefined);
 	assert.equal(existsSync(join(optOutCfg.session_dir, "report.json")), false);
+	assert.match(text(optOutRes), /Use bootstrap_report|call bootstrap_report/);
 
 	// Corrupt or symlinked report.json must not fail blocking bootstrap_status; returns status plus report_error.
 	const badReportRun = await f.call("bootstrap_generate", {
@@ -3496,6 +3554,7 @@ test("bootstrap_status auto_report defaults and factory-managed refusals", async
 	assert.equal(corruptStatus.details.outcome.state, "succeeded");
 	assert.equal(corruptStatus.details.auto_report, false);
 	assert.ok(typeof corruptStatus.details.report_error === "string" && corruptStatus.details.report_error.length > 0);
+	assert.match(text(corruptStatus), /Use bootstrap_report|call bootstrap_report/i);
 	assert.match(text(corruptStatus), /auto-report error/i);
 
 	// auto_report schema description mentions preserving an existing report.
@@ -3715,4 +3774,133 @@ test("bootstrap_generate supports shorthand decision defaults and command decisi
 	const launched = await f.call("bootstrap_generate", { plan_id: dry.details.plan_id, request_id: "cmd-dec-staged" });
 	assert.equal(launched.isError, undefined, text(launched));
 	assert.equal((launched.details.review_plan as any)?.loops[0]?.reject_exit_codes?.join(","), "1,2");
+});
+
+test("dry_run shortens per-agent extension paths to filenames", async t => {
+	const f = loaded(t, "provider/model");
+	const extPath = join(f.cwd, "extensions", "my-custom-ext.ts");
+	writeFileSync(extPath, "export default function () {}\n");
+	writeFileSync(
+		join(f.cwd, ".pi", "agents", "ext-worker.md"),
+		"---\nname: ext-worker\ntools: read\nextensions: ./extensions/my-custom-ext.ts\n---\nRun.\n",
+	);
+	const dry = await f.call("bootstrap_generate", {
+		topology: "team",
+		task: "Extension path condensation",
+		project_cwd: f.cwd,
+		dry_run: true,
+		agents: [{ node_id: "w1", persona: "ext-worker", sub_task: "Check" }],
+	});
+	assert.equal(dry.isError, undefined, text(dry));
+	assert.match(text(dry), /extensions my-custom-ext\.ts/);
+	assert.doesNotMatch(text(dry), new RegExp(extPath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+});
+
+test("dry_run disambiguates colliding extension basenames using relative paths", async t => {
+	const f = loaded(t, "provider/model");
+	const extA = join(f.cwd, "extensions", "a", "index.ts");
+	const extB = join(f.cwd, "extensions", "b", "index.ts");
+	const extC = join(f.cwd, "extensions", "unique.ts");
+	mkdirSync(dirname(extA), { recursive: true });
+	mkdirSync(dirname(extB), { recursive: true });
+	writeFileSync(extA, "export default function () {}\n");
+	writeFileSync(extB, "export default function () {}\n");
+	writeFileSync(extC, "export default function () {}\n");
+	writeFileSync(
+		join(f.cwd, ".pi", "agents", "collide-worker.md"),
+		"---\nname: collide-worker\ntools: read\nextensions: ./extensions/a/index.ts, ./extensions/b/index.ts, ./extensions/unique.ts\n---\nRun.\n",
+	);
+	const dry = await f.call("bootstrap_generate", {
+		topology: "team",
+		task: "Extension basename collision",
+		project_cwd: f.cwd,
+		dry_run: true,
+		agents: [{ node_id: "w1", persona: "collide-worker", sub_task: "Check" }],
+	});
+	assert.equal(dry.isError, undefined, text(dry));
+	assert.match(text(dry), /extensions extensions\/a\/index\.ts, extensions\/b\/index\.ts, unique\.ts/);
+});
+
+test("bootstrap_status deduplicates identical unknown write_scope reasons across multiple nodes", async t => {
+	const previousHerdr = { HERDR_ENV: process.env.HERDR_ENV, HERDR_PANE_ID: process.env.HERDR_PANE_ID };
+	t.after(() => {
+		for (const [key, value] of Object.entries(previousHerdr)) {
+			if (value === undefined) delete process.env[key]; else process.env[key] = value;
+		}
+	});
+	process.env.HERDR_ENV = "1";
+	process.env.HERDR_PANE_ID = "dispatcher";
+	let tabSeq = 0;
+	const tabs: Array<{ tab_id: string; pane_id: string; terminal_id: string; label: string }> = [];
+	const f = loaded(t, "provider/model", (_command, args) => {
+		const ok = (result: unknown) => ({ code: 0, stdout: JSON.stringify({ result }), stderr: "" });
+		if (args[0] === "pane" && args[1] === "get") return ok({ pane: { workspace_id: "w" } });
+		if (args[0] === "tab" && args[1] === "create") {
+			const id = String(++tabSeq);
+			const tab = { tab_id: id, pane_id: id, terminal_id: id, label: args[args.indexOf("--label") + 1] };
+			tabs.push(tab);
+			return ok({ tab, root_pane: tab });
+		}
+		if (args[0] === "pane" && args[1] === "run") {
+			const tab = tabs.find(item => item.pane_id === args[2])!;
+			const [task_id, instance_id] = tab.label.split(":");
+			const dir = join(f.cwd, ".pi", "agent-sessions", task_id);
+			const cfg = readJson<WorkerConfig>(join(dir, `${instance_id}.config.json`));
+			const ready = { task_id, token: cfg.token, instance_id, name: instance_id, pid: process.pid, session_id: instance_id, endpoint: "/unused", model: "provider/model" };
+			const registry = join(cfg.coms_dir, "projects", cfg.coms_project, "agents");
+			mkdirSync(registry, { recursive: true });
+			atomicJson(join(registry, `${instance_id}.json`), ready);
+			atomicJson(readyPath(dir, instance_id), ready);
+			return ok({});
+		}
+		if (args[0] === "api" && args[1] === "snapshot") return ok({ workspaces: [{ workspace_id: "w" }], tabs, panes: tabs });
+		if (args[0] === "tab" && args[1] === "close") return ok({});
+		return { code: 1, stdout: "", stderr: `unexpected ${args.join(" ")}` };
+	});
+	const launch = await f.call("bootstrap_generate", {
+		topology: "team",
+		task: "Write scope dedup through bootstrap_status",
+		project_cwd: f.cwd,
+		request_id: "ws-dedup-status",
+		agents: [
+			{ node_id: "one", persona: "reviewer", write_paths: ["src/one/**"], sub_task: "Check one" },
+			{ node_id: "two", persona: "reviewer", write_paths: ["src/two/**"], sub_task: "Check two" },
+		],
+	});
+	assert.equal(launch.isError, undefined, text(launch));
+	const taskId = launch.details.task_id as string;
+	const sharedReason = "before snapshot incomplete (Snapshot exceeded 536870912 bytes)";
+	const sessionDir = join(f.cwd, ".pi", "agent-sessions", taskId);
+	const manifest = readJson<BootstrapManifest>(join(sessionDir, "manifest.json"));
+	for (const entry of manifest.pane_manifest) {
+		const cfg = readJson<WorkerConfig>(join(sessionDir, `${entry.instance_id}.config.json`));
+		atomicJson(resultPath(cfg.session_dir, cfg.instance_id), completionRecord(cfg, {
+			node_id: entry.node_id, agent_name: "reviewer", status: "success", summary: "ok", detail: "",
+		}, "not_required", new Date().toISOString()));
+		atomicJson(writeScopePath(cfg.session_dir, cfg.instance_id), {
+			version: 1,
+			key: cfg.instance_id,
+			instance_id: entry.instance_id,
+			attempt_id: `${entry.instance_id}.1`,
+			before_complete: false,
+			after_complete: true,
+			assessment: {
+				version: 1,
+				status: "unknown",
+				mode: "warning_only",
+				reason: sharedReason,
+				allowed_paths: entry.node_id === "one" ? ["src/one/**"] : ["src/two/**"],
+				attributable: false,
+				changed_paths: [],
+				violations: [],
+			},
+		});
+	}
+	const res = await f.call("bootstrap_status", { task_id: taskId });
+	assert.equal(res.isError, undefined, text(res));
+	const rendered = text(res);
+	assert.equal(rendered.split(sharedReason).length - 1, 1, `shared write_scope reason must appear exactly once, got:\n${rendered}`);
+	assert.match(rendered, /Write scope \(2 nodes: one, two\): unknown \(before snapshot incomplete \(Snapshot exceeded 536870912 bytes\); mode=warning_only\)/);
+	assert.match(rendered, /- a1-one \(one, persona reviewer\):.*\[write_scope: unknown; mode=warning_only\]/);
+	assert.match(rendered, /- a2-two \(two, persona reviewer\):.*\[write_scope: unknown; mode=warning_only\]/);
 });

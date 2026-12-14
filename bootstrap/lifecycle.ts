@@ -46,7 +46,7 @@ import {
 } from "./planning.ts";
 import { type RecoveryDeps, type RecoveryReport, type RecoveryRequest } from "./recovery.ts";
 import {
-	addSteeringNote as addRunSteeringNote, autoReport as persistAutoReport, cancel as cancelDirectRun,
+	addSteeringNote as addRunSteeringNote, autoReport as persistAutoReport, cancel as cancelDirectRun, type AutoReportResult,
 	cancelFactoryRun as cancelManagedRun, cancelSteeringNote as cancelRunSteeringNote,
 	cleanup as cleanupRun, closeOwnedEntries, persistPreReleaseCancel,
 	reconcileRun, recover as recoverRun, report as persistReport,
@@ -460,7 +460,7 @@ export class BootstrapService {
 		return waitForRunStatus(this.repairCleanupDeps(), MAX_WAIT_MS, taskId, waitMs, cwd, signal, allowMissingSessionForVisibility);
 	}
 
-	async autoReport(taskId: string, cwd?: string, signal?: AbortSignal): Promise<{ report_json: string; already_existed: boolean; results: ReportEntry[]; report_error?: string; node_counts?: NodeAttemptCount[]; node_counts_error?: string; learned_constraints?: LearnedConstraintsSummary; steering?: SteeringProjection } | undefined> {
+	async autoReport(taskId: string, cwd?: string, signal?: AbortSignal): Promise<AutoReportResult | undefined> {
 		return persistAutoReport(this.repairCleanupDeps(), taskId, cwd, signal);
 	}
 
