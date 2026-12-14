@@ -3464,6 +3464,32 @@ test("bootstrap_status auto_report defaults and factory-managed refusals", async
 	assert.match(text(again), /\[audit: uncovered=1 \(AC-2\)\]/);
 	assert.match(text(again), /Clean review/);
 
+	// Repeat status on a finished run with a not-executed (blocked) node must not re-print node results either.
+	const blockedRun = await f.call("bootstrap_generate", {
+		topology: "graph", task: "Auto report blocked", project_cwd: f.cwd, request_id: "auto-rep-blocked",
+		agents: [
+			{ node_id: "first", persona: "reviewer", sub_task: "Build" },
+			{ node_id: "second", persona: "reviewer", sub_task: "Review", depends_on: ["first"] },
+		],
+	});
+	assert.equal(blockedRun.isError, undefined, text(blockedRun));
+	const blockedId = blockedRun.details.task_id as string;
+	const blockedCfg = readJson<WorkerConfig>(join(configs.get(blockedId)!.session_dir, "a1-first.config.json"));
+	atomicJson(resultPath(blockedCfg.session_dir, blockedCfg.instance_id), completionRecord(blockedCfg, {
+		node_id: "first", agent_name: "reviewer", status: "failure", summary: "Build broke", detail: "",
+	}, "not_required", new Date().toISOString()));
+	const blockedSecond = readJson<WorkerConfig>(join(blockedCfg.session_dir, "a2-second.config.json"));
+	atomicJson(dispositionPath(blockedSecond.session_dir, blockedSecond.instance_id), dispositionRecord(blockedSecond, "blocked", "upstream failed", [{ node_id: "first", state: "failed", reason: "Build broke" }], new Date().toISOString()));
+	const blockedFirst = await f.call("bootstrap_status", { task_id: blockedId, wait_ms: 1000 });
+	assert.equal(blockedFirst.isError, undefined, text(blockedFirst));
+	assert.equal(blockedFirst.details.auto_report, true, text(blockedFirst));
+	assert.match(text(blockedFirst), /Not executed: 1 blocked/);
+	const blockedAgain = await f.call("bootstrap_status", { task_id: blockedId, auto_report: true });
+	assert.equal(blockedAgain.isError, undefined, text(blockedAgain));
+	assert.equal(blockedAgain.details.report_already_existed, true, text(blockedAgain));
+	assert.doesNotMatch(text(blockedAgain), /^- second\b.*: blocked — Not executed/m, `existing report with a blocked node must not duplicate per-node result lines, got:\n${text(blockedAgain)}`);
+	assert.doesNotMatch(text(blockedAgain), /^- first\b.*: failure — Build broke/m, `existing report must not duplicate failed node line, got:\n${text(blockedAgain)}`);
+
 	// Pre-existing user-supplied report.json AND report.md survive blocking bootstrap_status byte-for-byte.
 	const customRun = await f.call("bootstrap_generate", {
 		topology: "team", task: "Preserve user report", project_cwd: f.cwd, request_id: "auto-rep-preserve",
