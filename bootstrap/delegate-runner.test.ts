@@ -7,7 +7,6 @@ import { join, resolve } from "node:path";
 import test from "node:test";
 import { BRIEF_FIELD_MAX_BYTES, buildTaskInputRecord, formatAuthoritativeBriefWithMeta, resolvedOutboundEdges, taskInputPath, type UpstreamIndex } from "./contracts.ts";
 import { writeScopePath } from "./write-scope.ts";
-import { dispositionPath } from "./session-store.ts";
 import { supportsDelegateTranscripts } from "./delegate-transcript.ts";
 import { installFakeDelegateHarness } from "./test-support/delegate-adapter.ts";
 import type { Host, HostPreflightResult } from "./host.ts";
@@ -17,7 +16,7 @@ import { observeStatus } from "./observation.ts";
 import { addSteeringNote } from "./repair-cleanup.ts";
 import { readSteeringRecords } from "./steering.ts";
 import { reviewBudgetSummary, reviewVerdict } from "./review-loop.ts";
-import { atomicJson, delay, expectationFor, parseCompletion, parseManifest, parseWorkerReady, processAlive, readJson, readyPath, resultPath, SessionStore } from "./session-store.ts";
+import { atomicJson, delay, dispositionPath, expectationFor, parseCompletion, parseDisposition, parseManifest, parseWorkerReady, processAlive, readJson, readyPath, resultPath, SessionStore } from "./session-store.ts";
 
 function tracerTest(name: string, run: (t: test.TestContext) => void | Promise<void>): void {
 	test(name, { skip: !supportsDelegateTranscripts() && "stub delegate requires /proc/self/fd" }, run);
@@ -763,3 +762,105 @@ for (const [label, fields, expectedClass, revisions] of [
 		assert.equal(reviewBudgetSummary(sessionDir, taskId, plan).reserved_attempts, plan.node_count + revisions * plan.loops[0].members.length);
 	});
 }
+
+tracerTest("bypass does not weaken mechanical Write scope enforcement", t => {
+	const f = run(t, [success], 0, { bypass: true, writeScope: true, outsideWrite: true });
+	assert.equal(f.completion.result.status, "failure");
+	assert.equal(f.completion.handoff_suppression, "write_scope");
+	assert.equal(f.completion.delegate_evidence?.permission_posture, "bypass");
+	assert.equal(f.completion.delegate_evidence?.unbounded_external_effects, true);
+	const observation = readJson<{ assessment: { status: string; violations: string[] } }>(writeScopePath(f.sessionDir, "external"));
+	assert.equal(observation.assessment.status, "violation");
+	assert.deepEqual(observation.assessment.violations, ["closed.txt"]);
+	assert.equal(readJson<{ sandbox: string }>(join(f.sessionDir, "policy.json")).sandbox, "bypass");
+});
+
+tracerTest("launch and node-runner refuse bypass with pass-through credentials if introduced after planning", async t => {
+	const cwd = mkdtempSync(join(tmpdir(), "delegate-bypass-cred-"));
+	t.after(() => rmSync(cwd, { recursive: true, force: true }));
+	const taskId = "delegate-bypass-cred";
+	const store = new SessionStore(join(cwd, "index"));
+	const env = { ...process.env, PI_BOOTSTRAP_TEST_DELEGATE: "1", PI_COMS_DIR: join(cwd, "coms"), PATH: `${cwd}:${process.env.PATH}` };
+	const noHost = () => { throw new Error("headless run must not contact Host"); };
+	const deps = {
+		env, store, home: cwd, execPath: process.execPath, extensionDir: resolve(import.meta.dirname, ".."), now: Date.now,
+		checkHostAvailable: noHost, selectAndPreflightHost: noHost, assertNotFactoryRequestId: () => {}, dispatcher: () => undefined,
+		isFactoryManagedRun: () => false, reconcileRun: () => store.load(taskId), persistPreReleaseCancel: () => {}, closeOwnedEntries: noHost,
+	};
+	installFakeDelegateHarness(cwd);
+	const prepared = prepareDirectLaunch(deps, {
+		topology: "graph", project_cwd: cwd, task: "bypass credential gate", ready_timeout_ms: 5000,
+		agents: [{ kind: "delegate", node_id: "external", sub_task: "trace", delegate: { harness: "claude", permission_posture: "bypass" } }],
+	});
+	prepared.prepared.nodes[0]!.delegate!.passthrough_env = ["DEPLOY_TOKEN"];
+	await assert.rejects(
+		() => executePreparedLaunch(deps, { ...prepared, taskId }),
+		/bypass_with_passthrough_env/,
+	);
+
+	// Also prove node-runner refuses independently of the adapter if config.json carries bypass + passthrough_env.
+	const sessionDir = join(cwd, ".pi", "agent-sessions", "runner-gate");
+	mkdirSync(sessionDir, { recursive: true });
+	const configPath = join(sessionDir, "config.json");
+	const identity = { run_id: "runner-gate", node_id: "external", persona_name: "external", instance_id: "external", attempt_id: "external" };
+	atomicJson(configPath, {
+		...identity, task_id: identity.run_id, version: 12, kind: "delegate", runner_kinds: ["delegate"], runner_extensions: { delegate_evidence: 1 },
+		delegate: { harness: "claude", permission_posture: "bypass", passthrough_env: ["DEPLOY_TOKEN"], inactivity_s: 1 },
+		token: "runner-token", topology: "chain", session_dir: sessionDir, project_cwd: cwd, coms_dir: join(cwd, "coms"),
+		coms_project: "test", ready_timeout_ms: 3000, task_timeout_ms: 3000, sub_task: "trace",
+	});
+	atomicJson(join(sessionDir, "release.json"), { task_id: identity.run_id, token: "runner-token" });
+	const child = spawnSync(process.execPath, [join(import.meta.dirname, "node-runner.ts"), "--bootstrap-worker-config", configPath], {
+		cwd, timeout: 8000, encoding: "utf8", env,
+	});
+	assert.notEqual(child.status, 0);
+	assert.match(child.stderr, /bypass_with_passthrough_env/);
+	assert.equal(existsSync(join(cwd, "observed.json")), false);
+});
+
+tracerTest("a delegate Decision node in a review loop settles blocked on a closed Risk lane without requesting direction", async t => {
+	const cwd = mkdtempSync(join(tmpdir(), "delegate-closed-loop-"));
+	const taskId = "delegate-closed-loop";
+	const store = new SessionStore(join(cwd, "index"));
+	cleanDetachedDelegate(t, cwd, store, taskId);
+	assert.equal(spawnSync("git", ["init", "-q"], { cwd }).status, 0);
+	mkdirSync(join(cwd, ".pi"));
+	writeFileSync(join(cwd, ".pi", "bootstrap.json"), JSON.stringify({ lanes: { closed: ["closed.txt"] } }));
+	installFakeDelegateHarness(cwd);
+	const env = { ...process.env, PI_BOOTSTRAP_TEST_DELEGATE: "1", PI_COMS_DIR: join(cwd, "coms"), PATH: `${cwd}:${process.env.PATH}` };
+	const noHost = () => { throw new Error("headless run must not contact Host"); };
+	const deps = {
+		env, store, home: cwd, execPath: process.execPath, extensionDir: resolve(import.meta.dirname, ".."), now: Date.now,
+		checkHostAvailable: noHost, selectAndPreflightHost: noHost, assertNotFactoryRequestId: () => {}, dispatcher: () => undefined,
+		isFactoryManagedRun: () => false, reconcileRun: () => store.load(taskId), persistPreReleaseCancel: () => {}, closeOwnedEntries: noHost,
+	};
+	const prepared = prepareDirectLaunch(deps, {
+		topology: "graph", project_cwd: cwd, task: "closed decision trace", ready_timeout_ms: 5000,
+		agents: [
+			{ kind: "delegate", node_id: "worker", sub_task: "edit", delegate: { harness: "claude" } },
+			{ kind: "delegate", node_id: "gate", sub_task: "approve", depends_on: ["worker"], delegate: { harness: "claude" }, decision: { on_reject: "worker", max_revisions: 1 } },
+		],
+	});
+	const sessionDir = join(cwd, ".pi", "agent-sessions", taskId);
+	const approveEvent = terminal({ outputs: { verdict: "approve" }, session_id: "gate-1", cli_version: "0.1" });
+	atomicJson(join(cwd, "script.json"), {
+		sessionDir,
+		lines: [success],
+		exitCode: 0,
+		byNode: {
+			worker: { outsideWrite: true },
+			gate: { lines: [approveEvent] },
+		},
+	});
+	await executePreparedLaunch(deps, { ...prepared, taskId });
+	const manifest = store.load(taskId);
+	const worker = manifest.pane_manifest[0]!;
+	const dispFile = dispositionPath(sessionDir, `${worker.instance_id}.1`);
+	const resFile = resultPath(sessionDir, `${worker.instance_id}.1`);
+	const deadline = Date.now() + 5000;
+	while (!existsSync(dispFile) && !existsSync(resFile) && Date.now() < deadline) await delay(25);
+	assert.equal(existsSync(resFile), false, "closed-lane attempt must not publish a routable result");
+	const disposition = parseDisposition(readJson(dispFile), expectationFor(manifest, worker));
+	assert.equal(disposition.state, "blocked");
+	assert.match(disposition.reason, /closed.*closed\.txt/i);
+});

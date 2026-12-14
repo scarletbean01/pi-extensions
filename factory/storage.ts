@@ -340,6 +340,17 @@ export type FactoryNodePolicySummary =
 		command: string;
 		args: string[];
 		working_directory: string;
+	}
+	| {
+		kind: "delegate";
+		node_id: string;
+		harness: "claude" | "codex";
+		permission_posture: "scoped" | "bypass";
+		revision: "fresh" | "resume";
+		inactivity_s: number;
+		model?: string;
+		effort?: string;
+		unbounded_external_effects?: true;
 	};
 
 export interface FactoryVersionSummary {
@@ -827,7 +838,22 @@ export function summarizeNodePolicies(definition: Definition): Record<string, Fa
 			};
 			continue;
 		}
-		const agentEntry = agent as Exclude<(typeof definition.agents)[number], { kind: "command" }>;
+		if (agent.node.kind === "delegate" || ("kind" in agent && agent.kind === "delegate")) {
+			const cfg = agent.node.delegate!;
+			out[agent.node.node_id] = {
+				kind: "delegate",
+				node_id: agent.node.node_id,
+				harness: cfg.harness,
+				permission_posture: cfg.permission_posture,
+				revision: cfg.revision,
+				inactivity_s: cfg.inactivity_s,
+				...(cfg.model !== undefined ? { model: cfg.model } : {}),
+				...(cfg.effort !== undefined ? { effort: cfg.effort } : {}),
+				...(cfg.permission_posture === "bypass" ? { unbounded_external_effects: true as const } : {}),
+			};
+			continue;
+		}
+		const agentEntry = agent as Exclude<(typeof definition.agents)[number], { kind: "command" | "delegate" }>;
 		const extMode = agentEntry.extensions?.mode ?? "inherit_with_additions";
 		const extNote = extMode === "isolated"
 			? "Isolated (--no-extensions); loads only Coms, worker, and declared additions; extension contents are not snapshotted"

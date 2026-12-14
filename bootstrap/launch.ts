@@ -6,6 +6,7 @@
  * Consumes prepared launch data (`PreparedPlan` / `PreparedLaunchData`), never `PlanPreview`.
  */
 import { spawn } from "node:child_process";
+import { assertDelegateCredentialPolicy } from "./delegate-config.ts";
 import { DELEGATE_VERSION, DELEGATE_EXTENSIONS } from "./delegate-evidence.ts";
 import { resolveRunnerCapabilities } from "./node-runner-capabilities.ts";
 import { createHash, randomUUID } from "node:crypto";
@@ -514,6 +515,11 @@ export async function executePreparedLaunch(
 		}
 		validateRequiredArtifactPaths(prepared.nodes, cwd, params.artifactValidation ?? "publication");
 		assertManagedSessionParent(cwd);
+		for (const { node } of mapped) {
+			if (node.kind === "delegate" && node.delegate) {
+				assertDelegateCredentialPolicy(node.delegate, node.node_id);
+			}
+		}
 		const modes = mapped.map(({ node }) => resolveRunnerCapabilities(node)?.launch_mode ?? "host_terminal");
 		const selectedHost = modes.includes("host_terminal")
 			? params.host && params.preflight ? { host: params.host, preflight: params.preflight } : await deps.selectAndPreflightHost(signal)
@@ -1087,8 +1093,12 @@ export async function launchFromPreparedDefinition(
 	},
 ): Promise<BootstrapManifest> {
 	const { prepared } = options;
-	const { host, preflight } = await deps.selectAndPreflightHost(options.signal);
-	const workspaceId = preflight.workspace_id;
+	const modes = prepared.mapped.map(({ node }) => resolveRunnerCapabilities(node)?.launch_mode ?? "host_terminal");
+	const selectedHost = modes.includes("host_terminal")
+		? await deps.selectAndPreflightHost(options.signal)
+		: undefined;
+	const { host, preflight } = selectedHost ?? {};
+	const workspaceId = preflight?.workspace_id ?? "headless";
 	checkAbort(options.signal);
 	const candidateTaskId = generateFactoryTaskId(prepared.task);
 	const reserved = options.reserveAttempt(workspaceId, candidateTaskId);

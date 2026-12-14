@@ -184,6 +184,7 @@ export const stubDelegateAdapter: NodeRunnerAdapter = {
 				}
 				const delegateEvidence: DelegateEvidence = {
 					version: 1, harness: delegate.harness, permission_posture: delegate.permission_posture,
+					...(delegate.permission_posture === "bypass" ? { unbounded_external_effects: true as const } : {}),
 					cli_version: version, session_id: session, ...transcript, error_class: errorClass,
 					usage: {
 						input_tokens: tokenCount(usage.input_tokens), cached_input_tokens: tokenCount(usage.cached_input_tokens),

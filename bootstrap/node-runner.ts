@@ -93,6 +93,9 @@ export function createNodeRunnerDriver(
 	const env = options.env ?? process.env;
 	const runtimeAdapters = env[STUB_DELEGATE_FLAG] === "1" && adapters === DEFAULT_NODE_RUNNER_ADAPTERS
 		? { ...adapters, delegate: stubDelegateAdapter } : adapters;
+	if (config.kind === "delegate" && config.delegate) {
+		assertDelegateCredentialPolicy(config.delegate, config.node_id);
+	}
 	const adapter = getNodeRunnerAdapter(config.kind ?? "agent", runtimeAdapters);
 	adapter.validateConfig(config);
 	const caps = adapter.capabilities;
@@ -1074,9 +1077,12 @@ export function createNodeRunnerDriver(
 			});
 			if (gate.outcome === "blocked") {
 				try {
-					if (preparedWriteScope) persistPreparedWriteScope(preparedWriteScope);
+					if (preparedWriteScope) persistPreparedWriteScope(preparedWriteScope, config.node_id, durableReview);
 				} catch { /* warning-only observation best-effort */ }
-				endWithoutExecuting("blocked", gate.blocked.reason, gate.blocked.causes, gate.blocked.reason, evidence, config, { suppressCapacityEscalation: true });
+				endWithoutExecuting("blocked", gate.blocked.reason, gate.blocked.causes, gate.blocked.reason, evidence, config, {
+					suppressCapacityEscalation: true,
+					...(delegateEvidence ? { delegateEvidence } : {}),
+				});
 				return;
 			}
 			if (gate.outcome === "check_blockers" || gate.outcome === "needs_human") {

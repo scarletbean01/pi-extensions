@@ -261,7 +261,10 @@ interface RetainedFactoryAgent {
 	context_files?: { mode: "disabled" | "inherit" };
 }
 
-type RetainedFactoryNode = RetainedFactoryAgent | { kind: "command"; node: PlannedNode; decision?: PlannedDecision };
+type RetainedFactoryNode =
+	| RetainedFactoryAgent
+	| { kind: "command"; node: PlannedNode; decision?: PlannedDecision }
+	| { kind: "delegate"; node: PlannedNode; decision?: PlannedDecision };
 
 export interface RetainedFactoryDefinition {
 	topology: "chain" | "team" | "graph";
@@ -941,10 +944,10 @@ export function preparePlan(
 		?? (form === "nodes" ? "independent" : "legacy");
 	const failurePolicy: FailurePolicy = (request.failure_policy as FailurePolicy | undefined) ?? "independent";
 	const nodes = normalizeAgents(request.topology, request.agents, cwd, { source: artifactValidation === "publication" ? "plan_file" : "dispatcher" });
-	// The opt-in tracer is never a publishable Factory adapter.
+	// Only the opt-in test delegate runtime is registered; fail closed unless explicitly enabled.
 	for (const node of nodes) {
 		if (node.kind !== "delegate") continue;
-		if (artifactValidation === "publication" || deps.env[STUB_DELEGATE_FLAG] !== "1") throw new Error(`Node ${node.node_id}: delegate runtime is not registered`);
+		if (deps.env[STUB_DELEGATE_FLAG] !== "1") throw new Error(`Node ${node.node_id}: delegate runtime is not registered`);
 		requireDelegateTranscripts();
 		const caps = stubDelegateAdapter.capabilities;
 		if (node.delegate?.revision === "resume" && caps.loop_revision_mode !== "resumable_session") throw new Error(`Node ${node.node_id}: stub delegate has no resumable_session`);
@@ -1626,6 +1629,10 @@ export function prepareFactoryDefinition(
 				const decision = decisionPlan?.decisions.get(node.node_id);
 				return { kind: "command", node, ...(decision ? { decision } : {}) };
 			}
+			if (node.kind === "delegate") {
+				const decision = decisionPlan?.decisions.get(node.node_id);
+				return { kind: "delegate", node, ...(decision ? { decision } : {}) };
+			}
 			const tools = parseToolList(def.tools);
 			if (!/^[^\s/:\0]+\/[^\s/\0]+(?:\/[^\s/\0]+)*$/.test(resolvedModel.model)) {
 				throw new Error(`Node ${node.node_id}: model must resolve to a full provider/model ID (got ${JSON.stringify(resolvedModel.model)})`);
@@ -1729,6 +1736,17 @@ export function prepareFromRetainedDefinition(
 			validateCommandString(node.command, `retained command for ${node.node_id}`);
 			validateCommandArgs(node.args, `retained args for ${node.node_id}`);
 			node.working_directory = resolveCommandWorkingDirectory(cwd, node.working_directory ?? cwd, `retained working_directory for ${node.node_id}`);
+		} else if (node.kind === "delegate") {
+			if (deps.env[STUB_DELEGATE_FLAG] !== "1") throw new Error(`Node ${node.node_id}: delegate runtime is not registered`);
+			requireDelegateTranscripts();
+			const hasDecision = definition.agents.some(entry => entry.node.node_id === node.node_id && entry.decision !== undefined);
+			const stubCaps = resolveStubDelegateCapabilities(node);
+			if (!stubCaps) throw new Error(`Node ${node.node_id}: delegate runtime is not registered`);
+			node.delegate = normalizeDelegateConfig(node.delegate, node.node_id, {
+				intervention: node.intervention !== undefined,
+				decision: hasDecision,
+				parent: (node as { delegation?: unknown }).delegation !== undefined,
+			}, { source: "plan_file", capabilities: { claude: stubCaps, codex: stubCaps } });
 		} else if (node.kind !== undefined && node.kind !== "agent") {
 			throw new Error(`Invalid retained node kind for ${node.node_id}: ${JSON.stringify(node.kind)}`);
 		}
@@ -1788,7 +1806,7 @@ export function prepareFromRetainedDefinition(
 			throw new Error(`Node ${entry.node.node_id}: escalation fallback is only supported on direct runs; Factory rejects decision.fallback`);
 		}
 		if (entry.decision.structured_review !== undefined) {
-			if (entry.node.kind === "command") {
+			if (entry.node.kind === "command" || entry.node.kind === "delegate") {
 				throw new Error(`Node ${entry.node.node_id}: structured_review is only supported on agent decision nodes`);
 			}
 			if (typeof entry.decision.structured_review !== "boolean") {
@@ -1854,13 +1872,20 @@ export function prepareFromRetainedDefinition(
 	const worker = realpathSync(join(deps.extensionDir, "bootstrap", "worker.ts"));
 	accessSync(worker, constants.R_OK);
 	const hasCommandNode = nodes.some(node => node.kind === "command");
+	const hasDelegateNode = nodes.some(node => node.kind === "delegate");
 	if (hasCommandNode) {
 		accessSync(realpathSync(join(deps.extensionDir, "bootstrap", "command-runner.ts")), constants.R_OK);
 	}
-	const commandNodeBinary = hasCommandNode ? resolveNodeBinary(deps.env, deps.execPath, cwd) : "";
-	const hasAgentNode = nodes.some(node => node.kind !== "command");
+	if (hasDelegateNode) {
+		accessSync(realpathSync(join(deps.extensionDir, "bootstrap", "node-runner.ts")), constants.R_OK);
+		executableOnPath("bootstrap-fake-delegate", deps.env);
+	}
+	const commandNodeBinary = hasCommandNode || hasDelegateNode ? resolveNodeBinary(deps.env, deps.execPath, cwd) : "";
+	const hasAgentNode = nodes.some(node => node.kind !== "command" && node.kind !== "delegate");
 	const piBinary = hasAgentNode ? executableOnPath("pi", deps.env) : "";
-	deps.checkHostAvailable(!!options.checkHerdrEnv);
+	if (nodes.some(node => (resolveRunnerCapabilities(node)?.launch_mode ?? "host_terminal") === "host_terminal")) {
+		deps.checkHostAvailable(!!options.checkHerdrEnv);
+	}
 
 	const instances = nodes.map((node, i) => instanceForNode(node.node_id, i));
 	const instanceByNodeId = new Map(nodes.map((node, i) => [node.node_id, instances[i]]));
@@ -1875,11 +1900,14 @@ export function prepareFromRetainedDefinition(
 	})));
 
 	const mapped = definition.agents.map((entry): PreparedNodeEntry => {
-		if (entry.node.kind === "command" || (entry as { kind?: string }).kind === "command") {
+		const isCommand = entry.node.kind === "command" || (entry as { kind?: string }).kind === "command";
+		const isDelegate = entry.node.kind === "delegate" || (entry as { kind?: string }).kind === "delegate";
+		if (isCommand || isDelegate) {
 			const agentRec = entry as unknown as Record<string, unknown>;
+			const nonAgentLabel = isDelegate ? "delegate" : "command";
 			for (const forbidden of ["model", "thinking", "tools", "skills", "extensions", "mcp", "context_files", "system_prompt"] as const) {
 				if (agentRec[forbidden] !== undefined) {
-					throw new Error(`Node ${entry.node.node_id}: retained command node cannot carry ${forbidden}`);
+					throw new Error(`Node ${entry.node.node_id}: retained ${nonAgentLabel} node cannot carry ${forbidden}`);
 				}
 			}
 			return {
