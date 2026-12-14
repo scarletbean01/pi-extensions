@@ -1589,11 +1589,103 @@ export default function (pi: ExtensionAPI) {
 	}, (taskId, cwd) => service.status(taskId, cwd));
 	// The worker extension owns this flag in Pi. The launcher argument is visible to both extensions.
 
-	const ALLOWED_PLAN_ID_KEYS = new Set(["plan_id", "request_id", "dry_run"]);
+	const waitAndFormatStatus = async (
+		taskId: string,
+		waitMs: number | undefined,
+		autoReportOpt: boolean | undefined,
+		signal: AbortSignal | undefined,
+		ctx: { cwd: string },
+	) => {
+		if (autoReportOpt === true && service.isFactoryManagedRun(taskId, ctx.cwd)) {
+			throw new Error(`auto_report is forbidden for factory-managed run "${taskId}"`);
+		}
+		const blocking = (waitMs ?? 0) > 0;
+		if (blocking) beginInFlightObservation(taskId);
+		let status: RunStatus & { timed_out: boolean };
+		try {
+			status = waitMs ? await service.waitForStatus(taskId, waitMs, ctx.cwd, signal, true) : { ...await service.statusWithCleanup(taskId, ctx.cwd, undefined, signal, true), timed_out: false };
+			observeStatus(status);
+			if (status.outcome.terminal) observedTerminalRuns.add(status.manifest.task_id);
+		} finally {
+			if (blocking) endInFlightObservation(taskId);
+		}
+		const total = status.manifest.pane_manifest.length;
+		const isManaged = service.isFactoryManagedRun(taskId, ctx.cwd, status.manifest);
+		if (autoReportOpt === true && isManaged) {
+			throw new Error(`auto_report is forbidden for factory-managed run "${taskId}"`);
+		}
+		const wantAutoReport = !isManaged && (autoReportOpt ?? ((waitMs ?? 0) > 0));
+		const canAutoReport = wantAutoReport
+			&& status.outcome.terminal
+			&& status.outcome.state !== "needs_attention"
+			&& !status.pending.length
+			&& !status.worker_errors.length
+			&& !status.delivery_errors.length
+			&& status.manifest.status !== "error"
+			&& !status.manifest.cleanup_errors?.length
+			&& !status.manifest.session_dir_removed;
+		const autoReport = canAutoReport
+			? await service.autoReport(taskId, ctx.cwd, signal)
+			: undefined;
+		const errors = [...status.worker_errors.map(error => `agent: ${error}`), ...status.delivery_errors.map(error => `delivery: ${error}`)];
+		const next = formatAutomaticCleanup(status.manifest, autoReport) ?? (status.manifest.status === "cleaned" ? "Run is cleaned up."
+			: isManaged && status.manifest.status === "error"
+			? (status.manifest.phase === "uncertain"
+				? "Release state is uncertain; inspect via /factory inspect (direct bootstrap_cleanup is forbidden)."
+				: status.manifest.phase === "held"
+				? "Run did not release; capacity holds remain active. Inspect via /factory inspect (direct bootstrap_cleanup is forbidden)."
+				: "Factory-managed run is in error; inspect via /factory inspect (direct bootstrap_cleanup is forbidden).")
+			: isManaged && errors.length
+			? "Needs attention: inspect the agent output or /factory inspect (direct bootstrap_cleanup and bootstrap_recover retry_delivery are forbidden for factory-managed runs)."
+			: errors.length ? "Needs attention: for a handoff that was not delivered or accepted, run bootstrap_recover (action inspect) first; it re-sends only a handoff that was demonstrably never claimed (pass source as well as agent for a join node). Otherwise inspect the agent terminal, or bootstrap_cleanup the affected nodes (agents parameter, by node ID). Do not re-run a task whose effects are uncertain without checking what it already did."
+			: status.pending.length ? `${status.cleanup_wait_reason ? `${status.cleanup_wait_reason} ` : ""}${status.timed_out ? "Still running; call again with wait_ms." : "Still running."}`
+			: autoReport?.report_error ? `${status.cleanup_wait_reason ? `${status.cleanup_wait_reason} ` : ""}All agents finished; automatic report failed (${autoReport.report_error}). Call bootstrap_report explicitly.`
+			: autoReport ? `${status.cleanup_wait_reason ? `${status.cleanup_wait_reason} ` : ""}${autoReport.already_existed ? "All agents finished; existing report preserved." : "All agents finished; report saved automatically."}`
+			: `${status.cleanup_wait_reason ? `${status.cleanup_wait_reason} ` : ""}All agents finished (every node reached a final state): call bootstrap_report without results.`);
+		// Read-only: the binding view never resumes management, repairs evidence or substitutes the current version for the bound one.
+		const factory_binding = isManaged ? managedBindingFor(status.manifest) : undefined;
+		const learnedLine = status.manifest.learned_constraints ? `\nLearned constraints: ${formatLearnedConstraintsSummary(status.manifest.learned_constraints)}` : "";
+		const proposalState = proposalsForRun(factory_binding, status.manifest.task_id);
+		const autoReportSection = autoReport
+			? (autoReport.report_error
+				? `\nAuto-report error (${autoReport.report_json}): ${autoReport.report_error}`
+				: `\n${autoReport.already_existed ? "Report already exists" : "Report saved"}: ${autoReport.report_json}\n${formatReportDigest(autoReport.results, {
+					nodeCounts: autoReport.node_counts,
+					nodeCountsError: autoReport.node_counts_error,
+					learnedConstraints: status.manifest.learned_constraints ? undefined : autoReport.learned_constraints,
+					steering: status.steering ? undefined : autoReport.steering,
+					omitResults: !autoReport.already_existed || reportResultsMatchAgents(autoReport.results, status.agents),
+				})}`)
+			: "";
+		const text = `Run ${status.manifest.task_id} [${status.manifest.status}/${status.manifest.phase}]: ${status.results.length}/${total} result(s); pending: ${status.pending.join(", ") || "none"}.` +
+			(status.manifest.status === "error" && status.manifest.error ? `\nRun error: ${status.manifest.error}` : "") +
+			(factory_binding ? `\n${formatFactoryBinding(factory_binding)}` : "") +
+			learnedLine +
+			formatProposalSummaryLine(proposalState) +
+			`\n${formatAgentStates(status.agents, status.manifest.topology)}${errors.length ? `\nErrors:\n${errors.map(error => `- ${error}`).join("\n")}` : ""}` +
+			`\n${formatSteeringProjection(status.steering)}\n${formatRunOutcome(status.outcome, status.agents, status.escalation)}\n${next}${autoReportSection}`;
+		return response(text, {
+			...publicManifest(status.manifest), results: status.results, pending: status.pending, delivery_errors: status.delivery_errors, worker_errors: status.worker_errors,
+			agents: status.agents, outcome: status.outcome, timed_out: status.timed_out,
+			...(status.escalation ? { escalation: status.escalation } : {}),
+			...(status.steering ? { steering: status.steering } : {}),
+			...(factory_binding ? { factory_binding } : {}),
+			...(proposalState.proposals?.length ? { constraint_proposals: proposalState.proposals } : {}),
+			...(proposalState.error ? { proposal_evidence_error: proposalState.error } : {}),
+			...(status.cleanup_wait_reason ? { cleanup_wait_reason: status.cleanup_wait_reason } : {}),
+			...(autoReport
+				? (autoReport.report_error
+					? { auto_report: false, report_json: autoReport.report_json, report_error: autoReport.report_error }
+					: { auto_report: true, report_json: autoReport.report_json, ...(autoReport.already_existed ? { report_already_existed: true } : {}), report: { status: autoReport.already_existed ? "existing" : "saved", ...autoReport } })
+				: {}),
+		});
+	};
+
+	const ALLOWED_PLAN_ID_KEYS = new Set(["plan_id", "request_id", "dry_run", "wait_ms", "auto_report"]);
 
 	pi.registerTool({
 		name: "bootstrap_generate", label: "Bootstrap Generate",
-		description: "Launch chain/team/graph nodes in Host terminals using existing project_cwd; never creates worktrees. Give each node a unique node_id. Use kind: \"command\" with command, optional args/working_directory, and no persona; agent nodes use a persona, and several assignments can use the same persona. Legacy name + sub_task still works in chain/team only. collaboration_mode defaults to independent for node-form plans; collaborative opts into peer tasks. failure_policy defaults to independent; fail_fast cancels unfinished nodes. Stores immutable briefs and validates output_contract, artifact hashes and verification before admission. read_paths/write_paths are an advisory scheduling contract, not a filesystem sandbox; overlapping writers serialize (loop bodies hold ownership until finalization). Dependencies default to require_success; legacy name form keeps allow_partial. Failed predecessors always block; blocked is not failed execution. required_checks are also what its dependent needs: missing, failed, unverified and stale evidence each block it. A handoff queued/delivered is not accepted until the successor claims the saved input; inspect bootstrap_status and use bootstrap_recover for interrupted delivery, never replay uncertain work. decision routes via output_contract (defaults field=verdict, approve=approve, reject=changes_requested, auto-merged unless conflicting) and strict-ancestor on_reject; command nodes map exit 0 to approve and expected non-zero exits (or reject_exit_codes) to reject. Deadlines are separate: task_timeout_ms from admission, dependency_wait_timeout_ms without useful upstream progress, liveness_timeout_ms diagnostic only. Waits for every node's readiness before release. Returns task_id and pane_manifest; failed launches retain partial resources for bootstrap_cleanup. cleanup defaults to on_success for graph, manual for chain/team; retains files. Reuse request_id only for an equivalent plan (returns the original, even interrupted/failed, never launches twice); use a new key for deliberate fresh work; cancellation stops the wait on another launcher. Prefer dry_run before launch (returns a 1h staged plan_id for lean relaunch); /bootgraph shows the live graph. See bootstrap/README.md for reference.",
+		description: "Launch chain/team/graph nodes in Host terminals using existing project_cwd; never creates worktrees. Give each node a unique node_id. Use kind: \"command\" with command, optional args/working_directory, and no persona; agent nodes use a persona, and several assignments can use the same persona. Legacy name + sub_task still works in chain/team only. collaboration_mode defaults to independent for node-form plans; collaborative opts into peer tasks. failure_policy defaults to independent; fail_fast cancels unfinished nodes. Stores immutable briefs and validates output_contract, artifact hashes and verification before admission. read_paths/write_paths are an advisory scheduling contract, not a filesystem sandbox; overlapping writers serialize (loop bodies hold ownership until finalization). Dependencies default to require_success; legacy name form keeps allow_partial. Failed predecessors always block; blocked is not failed execution. required_checks are also what its dependent needs: missing, failed, unverified and stale evidence each block it. A handoff queued/delivered is not accepted until the successor claims the saved input; inspect bootstrap_status and use bootstrap_recover for interrupted delivery, never replay uncertain work. decision routes via output_contract (defaults field=verdict, approve=approve, reject=changes_requested, auto-merged unless conflicting) and strict-ancestor on_reject; command nodes map exit 0 to approve and expected non-zero exits (or reject_exit_codes) to reject. Deadlines are separate: task_timeout_ms from admission, dependency_wait_timeout_ms without useful upstream progress, liveness_timeout_ms diagnostic only. Waits for every node's readiness before release. Returns task_id and pane_manifest (or status if wait_ms > 0); failed launches retain partial resources for bootstrap_cleanup. cleanup defaults to on_success for graph, manual for chain/team; retains files. Reuse request_id only for an equivalent plan (returns the original, even interrupted/failed, never launches twice); use a new key for deliberate fresh work; cancellation stops the wait on another launcher. Prefer dry_run before launch (returns a 1h staged plan_id for lean relaunch); /bootgraph shows the live graph. See bootstrap/README.md for reference.",
 		parameters: Type.Object({
 			plan_id: Type.Optional(Type.String({ minLength: 1, description: "Staged plan ID from dry_run (1h TTL). Omit inline plan fields when launching by plan_id." })),
 			topology: Type.Optional(Type.Union([Type.Literal("chain"), Type.Literal("team"), Type.Literal("graph")], { description: "Run topology: chain, team, or graph (DAG with fan-out, joins, and optional decision nodes)." })),
@@ -1665,9 +1757,15 @@ export default function (pi: ExtensionAPI) {
 			cleanup_settle_ms: Type.Optional(Type.Integer({ minimum: 0, maximum: MAX_CLEANUP_SETTLE_MS, description: "Minimum time since the last result of a still-live agent before automatic cleanup (default 3000ms)." })),
 			max_total_attempts: Type.Optional(Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER, description: "Decision-run budget; default initial attempts + loop revisions. bootstrap.json ceilings apply; launch must cover every node." })),
 			dry_run: Type.Optional(Type.Boolean({ description: "Validate, return resolved plan, and save a 1h plan_id without creating a run or Host terminals; recommended before first launch." })),
+			wait_ms: Type.Optional(Type.Integer({ minimum: 0, maximum: MAX_WAIT_MS, description: `Block after launch (max ${MAX_WAIT_MS}ms) until settled; not with dry_run.` })),
+			auto_report: Type.Optional(Type.Boolean({ description: "Save report.json on clean waited completion (default true)." })),
 		}),
 		async execute(toolCallId, params, signal, onUpdate, ctx) {
 			try {
+				activate(...runTools);
+				if (params.dry_run && params.wait_ms !== undefined) {
+					throw new Error("Cannot combine dry_run: true with wait_ms");
+				}
 				if (Object.hasOwn(params as Record<string, unknown>, "personas") && (params as Record<string, unknown>).personas !== undefined) {
 					throw new Error('Inline "personas" are only supported on Factory drafts; direct runs and dry-run staging must use Persona files in .pi/agents/ or ~/.pi/agent/agents/.');
 				}
@@ -1691,17 +1789,20 @@ export default function (pi: ExtensionAPI) {
 						return response(`Dry run OK — no run or Host terminals created; staged plan saved as ${staged.plan_id}.\nplan_id: "${staged.plan_id}"\n${formatPlan(staged.plan)}\n${next}`, { status: "planned", plan_id: staged.plan_id, expires_at: staged.expires_at, plan: staged.plan });
 					}
 				}
-				activate(...runTools);
 				const onManifestUpdate = (manifest: BootstrapManifest) => {
 					onUpdate?.(response(`Bootstrap ${manifest.task_id}: ${manifest.phase}`, publicManifest(manifest)));
 				};
+				const { wait_ms: waitMs, auto_report: autoReportOpt, ...launchParams } = params;
 				const requestId = params.request_id ?? (params.plan_id !== undefined ? `staged:${params.plan_id}` : toolCallId);
 				const manifest = params.plan_id !== undefined
 					? await service.generateFromPlanId(params.plan_id, requestId, ctx.model, signal, onManifestUpdate)
-					: await service.generate({ ...params, request_id: requestId } as GenerateRequest, ctx.model, signal, onManifestUpdate);
+					: await service.generate({ ...launchParams, request_id: requestId } as GenerateRequest, ctx.model, signal, onManifestUpdate);
 				const failed = manifest.status === "error";
 				if (manifest.status === "applied" && (ctx.hasUI || manifest.cleanup_policy?.mode === "on_success") && !inAgentSession()) {
 					try { await graphs.attach(manifest.task_id, ctx, service.status(manifest.task_id, ctx.cwd), { pruneFinished: true }); } catch { /* The launch already succeeded. */ }
+				}
+				if (manifest.status === "applied" && (waitMs ?? 0) > 0) {
+					return await waitAndFormatStatus(manifest.task_id, waitMs, autoReportOpt ?? true, signal, ctx);
 				}
 				const agents = formatLaunch(manifest);
 				const learnedLine = manifest.learned_constraints ? `\nLearned constraints: ${formatLearnedConstraintsSummary(manifest.learned_constraints)}` : "";
@@ -1726,89 +1827,7 @@ export default function (pi: ExtensionAPI) {
 		}),
 		async execute(_id, params, signal, _update, ctx) {
 			try {
-				if (params.auto_report === true && service.isFactoryManagedRun(params.task_id, ctx.cwd)) {
-					throw new Error(`auto_report is forbidden for factory-managed run "${params.task_id}"`);
-				}
-				const blocking = (params.wait_ms ?? 0) > 0;
-				if (blocking) beginInFlightObservation(params.task_id);
-				let status: RunStatus & { timed_out: boolean };
-				try {
-					status = params.wait_ms ? await service.waitForStatus(params.task_id, params.wait_ms, ctx.cwd, signal, true) : { ...await service.statusWithCleanup(params.task_id, ctx.cwd, undefined, signal, true), timed_out: false };
-					observeStatus(status);
-					if (status.outcome.terminal) observedTerminalRuns.add(status.manifest.task_id);
-				} finally {
-					if (blocking) endInFlightObservation(params.task_id);
-				}
-				const total = status.manifest.pane_manifest.length;
-				const isManaged = service.isFactoryManagedRun(params.task_id, ctx.cwd, status.manifest);
-				if (params.auto_report === true && isManaged) {
-					throw new Error(`auto_report is forbidden for factory-managed run "${params.task_id}"`);
-				}
-				const wantAutoReport = !isManaged && (params.auto_report ?? ((params.wait_ms ?? 0) > 0));
-				const canAutoReport = wantAutoReport
-					&& status.outcome.terminal
-					&& status.outcome.state !== "needs_attention"
-					&& !status.pending.length
-					&& !status.worker_errors.length
-					&& !status.delivery_errors.length
-					&& status.manifest.status !== "error"
-					&& !status.manifest.cleanup_errors?.length
-					&& !status.manifest.session_dir_removed;
-				const autoReport = canAutoReport
-					? await service.autoReport(params.task_id, ctx.cwd, signal)
-					: undefined;
-				const errors = [...status.worker_errors.map(error => `agent: ${error}`), ...status.delivery_errors.map(error => `delivery: ${error}`)];
-				const next = formatAutomaticCleanup(status.manifest, autoReport) ?? (status.manifest.status === "cleaned" ? "Run is cleaned up."
-					: isManaged && status.manifest.status === "error"
-					? (status.manifest.phase === "uncertain"
-						? "Release state is uncertain; inspect via /factory inspect (direct bootstrap_cleanup is forbidden)."
-						: status.manifest.phase === "held"
-						? "Run did not release; capacity holds remain active. Inspect via /factory inspect (direct bootstrap_cleanup is forbidden)."
-						: "Factory-managed run is in error; inspect via /factory inspect (direct bootstrap_cleanup is forbidden).")
-					: isManaged && errors.length
-					? "Needs attention: inspect the agent output or /factory inspect (direct bootstrap_cleanup and bootstrap_recover retry_delivery are forbidden for factory-managed runs)."
-					: errors.length ? "Needs attention: for a handoff that was not delivered or accepted, run bootstrap_recover (action inspect) first; it re-sends only a handoff that was demonstrably never claimed (pass source as well as agent for a join node). Otherwise inspect the agent terminal, or bootstrap_cleanup the affected nodes (agents parameter, by node ID). Do not re-run a task whose effects are uncertain without checking what it already did."
-					: status.pending.length ? `${status.cleanup_wait_reason ? `${status.cleanup_wait_reason} ` : ""}${status.timed_out ? "Still running; call again with wait_ms." : "Still running."}`
-					: autoReport?.report_error ? `${status.cleanup_wait_reason ? `${status.cleanup_wait_reason} ` : ""}All agents finished; automatic report failed (${autoReport.report_error}). Call bootstrap_report explicitly.`
-					: autoReport ? `${status.cleanup_wait_reason ? `${status.cleanup_wait_reason} ` : ""}${autoReport.already_existed ? "All agents finished; existing report preserved." : "All agents finished; report saved automatically."}`
-					: `${status.cleanup_wait_reason ? `${status.cleanup_wait_reason} ` : ""}All agents finished (every node reached a final state): call bootstrap_report without results.`);
-				// Read-only: the binding view never resumes management, repairs evidence or substitutes the current version for the bound one.
-				const factory_binding = isManaged ? managedBindingFor(status.manifest) : undefined;
-				const learnedLine = status.manifest.learned_constraints ? `\nLearned constraints: ${formatLearnedConstraintsSummary(status.manifest.learned_constraints)}` : "";
-				const proposalState = proposalsForRun(factory_binding, status.manifest.task_id);
-				const autoReportSection = autoReport
-					? (autoReport.report_error
-						? `\nAuto-report error (${autoReport.report_json}): ${autoReport.report_error}`
-						: `\n${autoReport.already_existed ? "Report already exists" : "Report saved"}: ${autoReport.report_json}\n${formatReportDigest(autoReport.results, {
-							nodeCounts: autoReport.node_counts,
-							nodeCountsError: autoReport.node_counts_error,
-							learnedConstraints: status.manifest.learned_constraints ? undefined : autoReport.learned_constraints,
-							steering: status.steering ? undefined : autoReport.steering,
-							omitResults: !autoReport.already_existed || reportResultsMatchAgents(autoReport.results, status.agents),
-						})}`)
-					: "";
-				const text = `Run ${status.manifest.task_id} [${status.manifest.status}/${status.manifest.phase}]: ${status.results.length}/${total} result(s); pending: ${status.pending.join(", ") || "none"}.` +
-					(status.manifest.status === "error" && status.manifest.error ? `\nRun error: ${status.manifest.error}` : "") +
-					(factory_binding ? `\n${formatFactoryBinding(factory_binding)}` : "") +
-					learnedLine +
-					formatProposalSummaryLine(proposalState) +
-					`\n${formatAgentStates(status.agents, status.manifest.topology)}${errors.length ? `\nErrors:\n${errors.map(error => `- ${error}`).join("\n")}` : ""}` +
-					`\n${formatSteeringProjection(status.steering)}\n${formatRunOutcome(status.outcome, status.agents, status.escalation)}\n${next}${autoReportSection}`;
-				return response(text, {
-					...publicManifest(status.manifest), results: status.results, pending: status.pending, delivery_errors: status.delivery_errors, worker_errors: status.worker_errors,
-					agents: status.agents, outcome: status.outcome, timed_out: status.timed_out,
-					...(status.escalation ? { escalation: status.escalation } : {}),
-					...(status.steering ? { steering: status.steering } : {}),
-					...(factory_binding ? { factory_binding } : {}),
-					...(proposalState.proposals?.length ? { constraint_proposals: proposalState.proposals } : {}),
-					...(proposalState.error ? { proposal_evidence_error: proposalState.error } : {}),
-					...(status.cleanup_wait_reason ? { cleanup_wait_reason: status.cleanup_wait_reason } : {}),
-					...(autoReport
-						? (autoReport.report_error
-							? { auto_report: false, report_json: autoReport.report_json, report_error: autoReport.report_error }
-							: { auto_report: true, report_json: autoReport.report_json, ...(autoReport.already_existed ? { report_already_existed: true } : {}), report: { status: autoReport.already_existed ? "existing" : "saved", ...autoReport } })
-						: {}),
-				});
+				return await waitAndFormatStatus(params.task_id, params.wait_ms, params.auto_report, signal, ctx);
 			} catch (error) { return response(errorMessage(error), { status: "error", error: errorMessage(error) }, true); }
 		},
 	});
@@ -2488,7 +2507,7 @@ export default function (pi: ExtensionAPI) {
 				}
 			} catch { /* Reconcile from factory and local run evidence already read. */ }
 			if (!hasOpenRun) {
-				try { hasOpenRun = service.store.listLocalOnly(ctx.cwd).length > 0; }
+				try { hasOpenRun = service.store.listLocalOnly(ctx.cwd).some(run => run.status !== "cleaned"); }
 				catch { /* Reconcile from factory and run evidence already read. */ }
 			}
 			if (hasOpenRun) for (const name of runTools) desired.add(name);

@@ -118,14 +118,15 @@ test("all bundled templates dry-run with blocking Write scope within the dispatc
 	const schemas = [...f.tools.values()].map(({ name, description, parameters }) => ({ name, description, parameters }));
 	const serialized = JSON.stringify(schemas);
 	const characters = serialized.length;
-	assert.equal(characters, 24_733, "serialized character baseline");
-	assert.equal(Buffer.byteLength(serialized), 24_739, "serialized UTF-8 byte baseline");
+	// Re-pinned for p2-02: optional wait_ms and auto_report on bootstrap_generate.
+	assert.equal(characters, 25_012, "serialized character baseline");
+	assert.equal(Buffer.byteLength(serialized), 25_018, "serialized UTF-8 byte baseline");
 	t.diagnostic(`Eight dispatcher schemas: ${characters} serialized characters`);
 	const validation = JSON.stringify(schemas.map(({ name, parameters }) => ({ name, parameters })), (key, value) => key === "description" ? undefined : value);
-	// Re-pinned for dw-02: optional delegate kind and nested dispatcher configuration.
-	assert.equal(createHash("sha256").update(validation).digest("hex"), "2c7e4d634f18b626f4389baaf9dab3fb6899827fffae00d7136244b6ff44f410");
-	// Ticket 06 base (272c0d4): 24,582 characters; command-node discoverability may add at most 300.
-	assert.ok(characters <= 24582 + 300, `schema budget exceeded: ${characters}`);
+	// Re-pinned for p2-02: optional wait_ms and auto_report on bootstrap_generate.
+	assert.equal(createHash("sha256").update(validation).digest("hex"), "1b3c3a2b36e6d068fcc41e0840856b3f5cdaed283e1d219a2488fe8b57fc63e6");
+	// Ticket 06 base (272c0d4): 24,582; p2-02 adds wait_ms/auto_report (+279 vs dw-02 24,733).
+	assert.ok(characters <= 24582 + 450, `schema budget exceeded: ${characters}`);
 	assert.equal(schemas.length, 8);
 });
 
@@ -137,14 +138,17 @@ test("bootstrap_generate and /boot help introduce command-node assignments up fr
 	}
 });
 
-test("dispatcher starts lean and commands activate management tools once without touching unrelated tools", async t => {
+test("dispatcher starts lean and dry_run activates run tools once without touching unrelated tools", async t => {
 	const f = loaded(t);
 	await f.hooks.get("session_start")!({}, f.ctx);
 	assert.deepEqual(f.activeTools, ["read", "other_active", "bootstrap_generate"]);
 	await reviewPlan(f);
-	assert.deepEqual(f.activeTools, ["read", "other_active", "bootstrap_generate"], "dry run stays lean");
+	for (const name of ["bootstrap_status", "bootstrap_report", "bootstrap_cancel", "bootstrap_cleanup"]) assert.ok(f.activeTools.includes(name), `${name} activates on dry_run for cache-stable payload.tools`);
+	assert.ok(!f.activeTools.includes("bootstrap_recover"));
+	assert.ok(!f.activeTools.includes("factory_inspect"));
+	const afterDryRun = f.activeTools;
 	await f.commands.get("boot").handler("", f.ctx);
-	for (const name of ["bootstrap_status", "bootstrap_report", "bootstrap_cancel", "bootstrap_cleanup"]) assert.ok(f.activeTools.includes(name), name);
+	assert.deepEqual(f.activeTools, afterDryRun, "subsequent /boot does not mutate active tool list");
 	assert.ok(!f.activeTools.includes("bootstrap_recover"));
 	assert.ok(!f.activeTools.includes("factory_inspect"));
 	await f.commands.get("factory").handler("list", f.ctx);
@@ -3201,7 +3205,8 @@ test("bootstrap_generate dry_run stages plan_id and launches via { plan_id, requ
 	assert.doesNotMatch(text(dry), /persona reviewer from /);
 	assert.doesNotMatch(text(dry), /risk_lanes: contained=\[none\], closed=\[none\]/);
 	assert.match(text(dry), /persona reviewer \[\.pi\]/);
-	assert.deepEqual(f.activeTools, ["read", "other_active", "bootstrap_generate"], "dry_run does not activate run tools");
+	const toolsAfterDryRun = ["read", "other_active", "bootstrap_generate", "bootstrap_status", "bootstrap_report", "bootstrap_cancel", "bootstrap_cleanup"];
+	assert.deepEqual(f.activeTools, toolsAfterDryRun, "dry_run activates run tools once for cache-stable payload.tools");
 
 	// Reject combining plan_id with inline plan fields or dry_run: true.
 	const mixed = await f.call("bootstrap_generate", { plan_id: planId, topology: "team" });
@@ -3903,4 +3908,129 @@ test("bootstrap_status deduplicates identical unknown write_scope reasons across
 	assert.match(rendered, /Write scope \(2 nodes: one, two\): unknown \(before snapshot incomplete \(Snapshot exceeded 536870912 bytes\); mode=warning_only\)/);
 	assert.match(rendered, /- a1-one \(one, persona reviewer\):.*\[write_scope: unknown; mode=warning_only\]/);
 	assert.match(rendered, /- a2-two \(two, persona reviewer\):.*\[write_scope: unknown; mode=warning_only\]/);
+});
+
+test("bootstrap_generate supports wait_ms and auto_report, rejects dry_run with wait_ms, and skips waiting on launch failure", async t => {
+	const prev = { HERDR_ENV: process.env.HERDR_ENV, HERDR_PANE_ID: process.env.HERDR_PANE_ID, PI_BOOTSTRAP_HOST: process.env.PI_BOOTSTRAP_HOST };
+	t.after(() => {
+		for (const [k, v] of Object.entries(prev)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+	});
+	process.env.HERDR_ENV = "1";
+	process.env.HERDR_PANE_ID = "parent";
+	process.env.PI_BOOTSTRAP_HOST = "herdr";
+	const tabs: Array<{ tab_id: string; pane_id: string; terminal_id: string; label: string; cwd: string }> = [];
+	let autoComplete = false;
+	const f = loaded(t, "provider/model", (_command, args) => {
+		const ok = (result: unknown) => ({ code: 0, stdout: JSON.stringify({ result }), stderr: "" });
+		if (args[0] === "pane" && args[1] === "get") return ok({ pane: { workspace_id: "w" } });
+		if (args[0] === "tab" && args[1] === "create") {
+			const id = String(tabs.length + 1);
+			const tab = { tab_id: id, pane_id: id, terminal_id: id, label: args[args.indexOf("--label") + 1], cwd: f.cwd };
+			tabs.push(tab);
+			return ok({ tab, root_pane: { pane_id: id, terminal_id: id } });
+		}
+		if (args[0] === "api" && args[1] === "snapshot") return ok({ workspaces: [{ workspace_id: "w" }], tabs, panes: tabs });
+		if (args[0] === "tab" && args[1] === "close") {
+			const index = tabs.findIndex(tab => tab.tab_id === args[2]);
+			if (index !== -1) tabs.splice(index, 1);
+			return ok({});
+		}
+		if (args[0] === "pane" && args[1] === "run") {
+			const [task, instance] = tabs.find(tab => tab.pane_id === args[2])!.label.split(":");
+			const dir = join(f.cwd, ".pi", "agent-sessions", task);
+			const config = readJson<WorkerConfig>(join(dir, `${instance}.config.json`));
+			const ready = { task_id: task, token: config.token, instance_id: instance, name: instance, pid: process.pid, session_id: instance, endpoint: "/unused", model: "provider/model" };
+			atomicJson(readyPath(dir, instance), config.persona_name === "broken"
+				? { ...ready, kept_skills: [], unmatched_skills: ["missing-skill"] }
+				: ready);
+			const registryDir = join(config.coms_dir, "projects", config.coms_project, "agents");
+			mkdirSync(registryDir, { recursive: true });
+			atomicJson(join(registryDir, `${instance}.json`), ready);
+			if (autoComplete && config.persona_name !== "broken") {
+				const timer = setTimeout(() => {
+					atomicJson(resultPath(dir, instance), completionRecord(config, {
+						node_id: config.node_id, agent_name: config.persona_name, status: "success", summary: "Completed ok", detail: "",
+					}, "not_required", new Date().toISOString()));
+				}, 20);
+				t.after(() => clearTimeout(timer));
+			}
+			return ok({});
+		}
+		return ok({});
+	});
+	writeFileSync(join(f.cwd, ".pi", "agents", "helper.md"), "---\nmodel: provider/model\n---\nHelp.");
+	await f.hooks.get("session_start")!({}, f.ctx);
+
+	// 1. Schema exposes wait_ms and auto_report and description mentions blocking wait.
+	const genTool = f.tools.get("bootstrap_generate");
+	assert.ok(genTool.parameters.properties.wait_ms, "bootstrap_generate schema exposes wait_ms");
+	assert.ok(genTool.parameters.properties.auto_report, "bootstrap_generate schema exposes auto_report");
+	assert.match(genTool.description, /wait_ms/);
+
+	// 2. dry_run: true + wait_ms (both > 0 and 0) is rejected cleanly.
+	for (const waitMs of [1000, 0]) {
+		const conflict = await f.call("bootstrap_generate", {
+			topology: "graph", task: "Conflict", project_cwd: f.cwd, dry_run: true, wait_ms: waitMs,
+			agents: [{ node_id: "only", persona: "helper", sub_task: "Run" }],
+		});
+		assert.equal(conflict.isError, true, `expected conflict error for wait_ms=${waitMs}`);
+		assert.match(text(conflict), /dry_run.*wait_ms|wait_ms.*dry_run/i);
+	}
+
+	// 3. Omitted wait_ms / wait_ms: 0 return immediately with Next: bootstrap_status guidance.
+	for (const [idx, extra] of [{}, { wait_ms: 0 }].entries()) {
+		const imm = await f.call("bootstrap_generate", {
+			topology: "graph", task: `Immediate ${JSON.stringify(extra)}`, project_cwd: f.cwd,
+			cleanup: "manual",
+			agents: [{ node_id: "only", persona: "helper", sub_task: "Run" }],
+			...extra,
+		}, `imm-${idx}`);
+		assert.equal(imm.isError, undefined, text(imm));
+		assert.equal(imm.details.status, "applied");
+		assert.equal(imm.details.auto_report, undefined);
+		assert.match(text(imm), /Next: bootstrap_status with wait_ms/);
+	}
+
+	// 4. wait_ms > 0 on a fast run blocks via shared wait-and-report helper, saves report.json, omits Next: bootstrap_status.
+	autoComplete = true;
+	const waited = await f.call("bootstrap_generate", {
+		topology: "graph", task: "Blocking run", project_cwd: f.cwd,
+		cleanup: "on_success", cleanup_settle_ms: 0, wait_ms: 5000,
+		agents: [{ node_id: "only", persona: "helper", sub_task: "Run" }],
+	}, "waited-1");
+	assert.equal(waited.isError, undefined, text(waited));
+	assert.equal(waited.details.status, "cleaned");
+	assert.equal(waited.details.auto_report, true);
+	assert.equal(existsSync(waited.details.report_json), true);
+	assert.doesNotMatch(text(waited), /Next: bootstrap_status with wait_ms/);
+	assert.doesNotMatch(text(waited), /Use bootstrap_report/);
+	assert.match(text(waited), /Report saved:/);
+
+	// 5. Staged plan_id flow: dry_run activates run tools once; launching with plan_id + wait_ms + auto_report: false keeps tools invariant and skips report.json.
+	const dry = await f.call("bootstrap_generate", {
+		topology: "graph", task: "Staged blocking", project_cwd: f.cwd, dry_run: true,
+		cleanup: "manual",
+		agents: [{ node_id: "only", persona: "helper", sub_task: "Run" }],
+	});
+	assert.equal(dry.isError, undefined, text(dry));
+	const toolsAfterDry = [...f.activeTools];
+	const staged = await f.call("bootstrap_generate", { plan_id: dry.details.plan_id, wait_ms: 5000, auto_report: false });
+	assert.equal(staged.isError, undefined, text(staged));
+	assert.deepEqual(f.activeTools, toolsAfterDry, "active tools remain invariant across dry_run -> plan_id launch + wait");
+	assert.equal(staged.details.auto_report, undefined);
+	assert.equal(staged.details.outcome.state, "succeeded");
+	assert.equal(existsSync(join(staged.details.session_dir, "report.json")), false);
+	assert.doesNotMatch(text(staged), /Next: bootstrap_status with wait_ms/);
+
+	// 6. Launch failure (status: "error") returns immediately without waiting or auto-reporting.
+	autoComplete = false;
+	writeFileSync(join(f.cwd, ".pi", "agents", "broken.md"), "---\nmodel: provider/model\nskills: missing-skill\n---\nPrompt.\n");
+	const failed = await f.call("bootstrap_generate", {
+		topology: "team", task: "Failed launch", project_cwd: f.cwd, wait_ms: 5000,
+		agents: [{ persona: "broken", sub_task: "Fail readiness" }],
+	}, "failed-1");
+	assert.equal(failed.isError, true);
+	assert.equal(failed.details.status, "error");
+	assert.equal(failed.details.auto_report, undefined);
+	assert.match(text(failed), /Bootstrap failed:/);
 });
