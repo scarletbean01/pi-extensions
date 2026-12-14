@@ -11,7 +11,7 @@ import { atomicJson, errorMessage, outboundEdgesOf, pathEntryExists, publishExcl
 
 export const CANCEL_VERSION = 1;
 const READABLE_CANCEL_VERSIONS = [1];
-export const DEFAULT_CANCEL_GRACE_MS = 5_000;
+export const DEFAULT_CANCEL_GRACE_MS = 4_000;
 export const DEFAULT_DEPENDENCY_WAIT_MS = 300_000;
 export const DEFAULT_LIVENESS_MS = 600_000;
 export const HEARTBEAT_STALE_MS = 30_000;

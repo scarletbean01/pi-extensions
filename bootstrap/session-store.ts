@@ -74,6 +74,10 @@ export interface CommandProcessGroupRecord {
 	version: 1;
 	identity: CompletionIdentity;
 	pgid: number;
+	/** Absent in handles written by older command runners. */
+	launch_mode?: "host_terminal" | "headless_process";
+	scope?: string;
+	descendant_marker?: string;
 	start_time?: string;
 	started_at: string;
 }
@@ -756,6 +760,15 @@ export function parseCommandProcessGroupRecord(raw: unknown, expected: Completio
 	if (raw.start_time !== undefined && typeof raw.start_time !== "string") {
 		throw new Error("command process group start_time must be a string");
 	}
+	if (raw.launch_mode !== undefined && raw.launch_mode !== "host_terminal" && raw.launch_mode !== "headless_process") {
+		throw new Error("execution handle has an invalid launch mode");
+	}
+	if (raw.scope !== undefined && (raw.launch_mode !== "headless_process" || typeof raw.scope !== "string" ||
+		!/^\/(?:[\w@.\\-]+\/)*bootstrap-[a-f\d-]{36}\.scope$/.test(raw.scope) || raw.scope.split("/").some(part => part === "." || part === ".."))) {
+		throw new Error("execution handle has an invalid scope identity");
+	}
+	if (raw.descendant_marker !== undefined && (raw.launch_mode !== "headless_process" || typeof raw.descendant_marker !== "string" ||
+		!/^[a-f\d-]{36}$/.test(raw.descendant_marker))) throw new Error("execution handle has an invalid descendant marker");
 	return raw as unknown as CommandProcessGroupRecord;
 }
 

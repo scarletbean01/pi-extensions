@@ -1,6 +1,7 @@
 /** Generic Node runner CLI host for non-Pi node kinds. Loads a pure adapter by node kind. */
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { attachExecutionScope, delegateExecutionMarker, executionState, stopExecution } from "./node-runner-scope.ts";
 import { existsSync, mkdirSync, rmSync } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
@@ -119,6 +120,7 @@ export function createNodeRunnerDriver(
 	let activityAt: number | undefined;
 	let activeChild: ChildProcess | undefined;
 	let activeChildPgid: number | undefined;
+	let activeExecution: CommandProcessGroupRecord | undefined;
 	let activeChildPgStartTime: string | undefined;
 	let childCancelPromise: Promise<void> | undefined;
 	let activeShutdownPromise: Promise<void> | undefined;
@@ -699,6 +701,8 @@ export function createNodeRunnerDriver(
 		let lastEventAt = startMs;
 		let transcriptError: string | undefined;
 		const gated = caps.launch_mode === "headless_process";
+		const descendantMarker = gated ? randomUUID() : undefined;
+		let execution: CommandProcessGroupRecord | undefined;
 		let spawnedPid: number | undefined;
 		let pgStartTime: string | undefined;
 		const childResult = await new Promise<{ exitCode: number | null; signal: NodeJS.Signals | null }>(resolveExec => {
@@ -713,7 +717,7 @@ export function createNodeRunnerDriver(
 					shell: false,
 					detached: true,
 					stdio: [gated ? "pipe" : invocation.stdin, "pipe", "pipe"],
-					env: invocation.env,
+					env: descendantMarker ? { ...invocation.env, [delegateExecutionMarker]: descendantMarker } : invocation.env,
 				});
 			} catch (error) {
 				spawnError = errorMessage(error);
@@ -735,6 +739,7 @@ export function createNodeRunnerDriver(
 				if (execWatcher) clearInterval(execWatcher);
 				activeChild = undefined;
 				activeChildPgid = undefined;
+				activeExecution = undefined;
 				activeChildPgStartTime = undefined;
 				resolveExec({ exitCode, signal });
 			};
@@ -771,6 +776,15 @@ export function createNodeRunnerDriver(
 				closeResolve();
 				finish(null, null);
 			});
+			if (gated) child.once("exit", (code, sig) => {
+				// A descendant may keep inherited output pipes open after the harness exits.
+				const drain = setTimeout(() => {
+					child.stdout?.destroy();
+					child.stderr?.destroy();
+					finish(code, sig);
+				}, 250);
+				drain.unref();
+			});
 			child.on("close", (code, sig) => {
 				closeResolve();
 				finish(code, sig);
@@ -784,7 +798,7 @@ export function createNodeRunnerDriver(
 				childCancelPromise = (async () => {
 					if (child.pid) {
 						const grace = why.immediate ? 0 : (config.cancel_grace_ms ?? DEFAULT_CANCEL_GRACE_MS);
-						pgKilled = await killPg(child.pid, grace, pgStartTime);
+						pgKilled = execution && gated ? await stopExecution(execution, grace, killPg) : await killPg(child.pid, grace, pgStartTime);
 						if (child.exitCode === null && child.signalCode === null) {
 							await Promise.race([closePromise, delay(1500)]);
 						}
@@ -793,7 +807,10 @@ export function createNodeRunnerDriver(
 				})();
 			};
 
+			const publishAndRelease = async () => {
 			if (child.pid) {
+				const scope = gated ? await attachExecutionScope(child.pid) : undefined;
+				if (settled) return;
 				const pgRecord: CommandProcessGroupRecord = {
 					version: 1,
 					identity: {
@@ -804,9 +821,13 @@ export function createNodeRunnerDriver(
 						instance_id: config.instance_id,
 					},
 					pgid: child.pid,
+					launch_mode: caps.launch_mode,
+					...(scope ? { scope } : {}),
+					...(descendantMarker ? { descendant_marker: descendantMarker } : {}),
 					...(pgStartTime !== undefined ? { start_time: pgStartTime } : {}),
 					started_at: startedIso,
 				};
+				execution = activeExecution = pgRecord;
 				try {
 					checkoutObservationLease?.trackProcessGroup(child.pid, pgStartTime);
 					const published = writePg(pgFile, JSON.stringify(pgRecord, null, 2) + "\n", gated || Boolean(config.factory_managed));
@@ -822,6 +843,15 @@ export function createNodeRunnerDriver(
 
 			if (gated) {
 				child.stdin?.on("error", error => { spawnError = errorMessage(error); });
+				const cancel = readCancellation();
+				if (cancel.error) {
+					void triggerKill({ cancelError: `Cancellation check failed closed: ${cancel.error}`, immediate: true });
+					return;
+				}
+				if (cancel.cancelled) {
+					void triggerKill({ cancel: cancel.reason ?? "Run or node cancelled", immediate: true });
+					return;
+				}
 				if (child.pid) child.stdin?.end("ready\n");
 				else child.stdin?.destroy();
 			}
@@ -843,6 +873,8 @@ export function createNodeRunnerDriver(
 				}
 			}, Math.min(pollIntervalMs, 50));
 			execWatcher.unref?.();
+			};
+			void publishAndRelease();
 		});
 
 		if (childCancelPromise) {
@@ -850,13 +882,23 @@ export function createNodeRunnerDriver(
 			childCancelPromise = undefined;
 		}
 		let survivingGroup = false;
-		if (spawnedPid && pgAlive(spawnedPid, pgStartTime)) {
+		if (gated && execution) {
+			if (executionState(execution) !== "empty" && !cancelledReason && !cancelErrorReason && !timeout) {
+				pgKilled = await stopExecution(execution, config.cancel_grace_ms ?? DEFAULT_CANCEL_GRACE_MS, killPg);
+			}
+			survivingGroup = executionState(execution) !== "empty";
+		} else if (spawnedPid && pgAlive(spawnedPid, pgStartTime)) {
 			pgKilled = await killPg(spawnedPid, config.cancel_grace_ms ?? DEFAULT_CANCEL_GRACE_MS, pgStartTime);
 			survivingGroup = !pgKilled || pgAlive(spawnedPid, pgStartTime);
 		} else if (spawnedPid && (cancelledReason || cancelErrorReason || timeout)) {
 			survivingGroup = pgAlive(spawnedPid, pgStartTime);
 		}
 
+		if (gated && !cancelledReason && !cancelErrorReason) {
+			const cancel = readCancellation();
+			if (cancel.error) cancelErrorReason = `Cancellation check failed closed: ${cancel.error}`;
+			else if (cancel.cancelled) cancelledReason = cancel.reason ?? "Run or node cancelled";
+		}
 		const finishedIso = new Date().toISOString();
 		const durationMs = Math.max(0, Date.now() - startMs);
 		const stdoutText = Buffer.concat(stdoutChunks).toString("utf8");
@@ -922,7 +964,9 @@ export function createNodeRunnerDriver(
 				: childResult.signal !== null
 				? `after signal ${childResult.signal}`
 				: `after exit code ${childResult.exitCode ?? "unknown"}`;
-			const resolution = isManagedWorker(config)
+			const resolution = gated
+				? "stop any surviving descendants and verify local execution has stopped"
+				: isManagedWorker(config)
 				? `kill process group ${spawnedPid} by hand, verify it has exited, then clear the hold with /factory clear`
 				: `inspect process group ${spawnedPid} and run bootstrap_cleanup to stop and verify it before releasing ownership`;
 			return {
@@ -1949,7 +1993,15 @@ export function createNodeRunnerDriver(
 						endWithoutExecuting("needs_attention", reason, [{ node_id: config.node_id, state: "needs_attention", reason }], reason, undefined, config, { writerMaySurvive: true });
 						return;
 					}
-					if (pgAlive(priorPgRecord.pgid, priorPgRecord.start_time)) {
+					if (caps.launch_mode === "headless_process") {
+						const prior = { ...priorPgRecord, launch_mode: caps.launch_mode };
+						hadLiveOrphanOnRestart = executionState(prior) === "live";
+						if (!await stopExecution(prior, config.cancel_grace_ms ?? DEFAULT_CANCEL_GRACE_MS, killPg)) {
+							const reason = `${labelLower} descendants could not be verified stopped after restart`;
+							endWithoutExecuting("needs_attention", reason, [{ node_id: config.node_id, state: "needs_attention", reason }], reason, undefined, config, { writerMaySurvive: true });
+							return;
+						}
+					} else if (pgAlive(priorPgRecord.pgid, priorPgRecord.start_time)) {
 						hadLiveOrphanOnRestart = true;
 						const killed = await killPg(priorPgRecord.pgid, config.cancel_grace_ms ?? DEFAULT_CANCEL_GRACE_MS, priorPgRecord.start_time);
 						if (!killed || pgAlive(priorPgRecord.pgid, priorPgRecord.start_time)) {
@@ -2179,7 +2231,10 @@ export function createNodeRunnerDriver(
 			checkoutWaitAbort?.abort();
 			stopTimers();
 			if (activeChildPgid) {
-				const killed = await killPg(activeChildPgid, config.cancel_grace_ms ?? DEFAULT_CANCEL_GRACE_MS, activeChildPgStartTime);
+				const graceMs = config.cancel_grace_ms ?? DEFAULT_CANCEL_GRACE_MS;
+				const killed = activeExecution?.launch_mode === "headless_process"
+					? await stopExecution(activeExecution, graceMs, killPg)
+					: await killPg(activeChildPgid, graceMs, activeChildPgStartTime);
 				if (!killed && !completed) {
 					failClosedCancelError(`Shutdown could not confirm termination of process group ${activeChildPgid}`);
 				}

@@ -55,6 +55,8 @@ import { effectiveDependencyPolicy, decideAdmission, executionFromResult } from 
 import { releaseCheckoutObservationRun } from "./checkout-observation.ts";
 import { resolveRunnerCapabilities } from "./node-runner-capabilities.ts";
 
+import { executionState, stopExecution } from "./node-runner-scope.ts";
+
 const CLEANUP_SETTLE_HOLD_SLACK_MS = 250;
 
 export interface CancelOptions {
@@ -299,7 +301,13 @@ async function signalNode(
 	} catch { /* socket unavailable; durable cancel file is authoritative */ }
 }
 
-async function stopCommandProcessGroup(
+function ownsLocalExecution(manifest: BootstrapManifest, entry: AgentLaunch, key: string): boolean {
+	const caps = resolveRunnerCapabilities(entry);
+	return !manifest.session_dir_removed && (caps?.completion_channel === "exit_code" ||
+		caps?.completion_channel === "stdout_stream" || pathEntryExists(commandProcessGroupPath(manifest.session_dir, key)));
+}
+
+async function stopLocalExecution(
 	deps: Pick<RepairCleanupDeps, "killProcessGroup">,
 	manifest: BootstrapManifest,
 	entry: AgentLaunch,
@@ -333,6 +341,14 @@ async function stopCommandProcessGroup(
 			return { verifiedDead: false, hadLiveProcess: true, reason: `unusable process group record: ${errorMessage(error)}` };
 		}
 		const killPg = deps.killProcessGroup ?? killProcessGroup;
+		if (pg.launch_mode === "headless_process" || resolveRunnerCapabilities(entry)?.launch_mode === "headless_process") {
+			const handle = { ...pg, launch_mode: "headless_process" as const };
+			hadLiveProcess = executionState(handle) === "live";
+			if (!await stopExecution(handle, graceMs, killPg)) {
+				return { verifiedDead: false, hadLiveProcess, reason: `delegate process group ${pg.pgid} or its descendants could not be verified stopped` };
+			}
+			return { verifiedDead: true, hadLiveProcess };
+		}
 		if (processGroupAlive(pg.pgid, pg.start_time)) {
 			hadLiveProcess = true;
 			const killed = await killPg(pg.pgid, graceMs, pg.start_time);
@@ -365,13 +381,11 @@ export async function closeOwnedEntries(
 		try {
 			checkAbort(signal);
 			const caps = resolveRunnerCapabilities(entry);
-			// Generic runners publish process-group records for their subprocess completion channels.
-			const ownsExecution = !manifest.session_dir_removed &&
-				(caps?.completion_channel === "exit_code" || caps?.completion_channel === "stdout_stream");
+			const attempt = !manifest.session_dir_removed ? attemptRecord(manifest, entry) : undefined;
+			const ownsExecution = attempt && ownsLocalExecution(manifest, entry, attempt.key);
 			if (ownsExecution) {
-				const attempt = attemptRecord(manifest, entry);
 				const graceMs = manifest.cancel_grace_ms ?? DEFAULT_CANCEL_GRACE_MS;
-				const stop = await stopCommandProcessGroup(deps, manifest, entry, attempt.key, attempt.expected, graceMs);
+				const stop = await stopLocalExecution(deps, manifest, entry, attempt.key, attempt.expected, graceMs);
 				if (!stop.verifiedDead) {
 					const reason = stop.reason!;
 					if (!existsSync(resultPath(manifest.session_dir, attempt.key)) && !existsSync(dispositionPath(manifest.session_dir, attempt.key))) {
@@ -1894,10 +1908,11 @@ async function cancelEntries(
 		if (!forceClose) await signalNode(deps, manifest, entry, cancelRecord);
 
 		const working = isActivelyWorking(entry, key);
+		const ownsExecution = ownsLocalExecution(manifest, entry, key);
 		if (forceClose) {
 			if (!existingDisposition && !existsSync(resultPath(manifest.session_dir, key))) {
-				if (entry.kind === "command") {
-					const stop = await stopCommandProcessGroup(deps, manifest, entry, key, expected, Math.min(graceMs, 50));
+				if (ownsExecution) {
+					const stop = await stopLocalExecution(deps, manifest, entry, key, expected, Math.min(graceMs, 50));
 					if (!stop.verifiedDead) {
 						atomicJson(dispFile, dispositionRecord({ ...entry, attempt_id, task_id: manifest.task_id }, "needs_attention", stop.reason!, [], nowIso));
 						problems.set(entry.instance_id, `${nodeLabel(entry)}: ${stop.reason!}`);
@@ -1909,11 +1924,11 @@ async function cancelEntries(
 					? `${cancelRecord.reason} (force-closed after grace period; any in-flight tool side effects could not be undone)`
 					: `${cancelRecord.reason} (force-closed after grace period)`;
 				atomicJson(dispFile, dispositionRecord({ ...entry, attempt_id, task_id: manifest.task_id }, "cancelled", forceReason, [], nowIso));
-				releaseOwnershipRecord(manifest, entry, nowIso, entry.kind === "command");
+				releaseOwnershipRecord(manifest, entry, nowIso, ownsExecution);
 				cancelled.push(entry.node_id);
 			} else {
-				if (entry.kind === "command") {
-					const stop = await stopCommandProcessGroup(deps, manifest, entry, key, expected, Math.min(graceMs, 50));
+				if (ownsExecution) {
+					const stop = await stopLocalExecution(deps, manifest, entry, key, expected, Math.min(graceMs, 50));
 					if (!stop.verifiedDead) {
 						problems.set(entry.instance_id, `${nodeLabel(entry)}: ${stop.reason!}`);
 						continue;
@@ -1927,8 +1942,8 @@ async function cancelEntries(
 
 		const runnerAlive = isRunnerAlive(entry);
 		if (working || (params.workerAcknowledgesOnly && !existingDisposition)) {
-			if (!working && params.workerAcknowledgesOnly && entry.kind === "command" && !existsSync(resultPath(manifest.session_dir, key)) && !runnerAlive) {
-				const stop = await stopCommandProcessGroup(deps, manifest, entry, key, expected, graceMs);
+			if (!working && params.workerAcknowledgesOnly && ownsExecution && !existsSync(resultPath(manifest.session_dir, key)) && !runnerAlive) {
+				const stop = await stopLocalExecution(deps, manifest, entry, key, expected, graceMs);
 				if (!stop.verifiedDead) {
 					problems.set(entry.instance_id, `${nodeLabel(entry)}: ${stop.reason!}`);
 					continue;
@@ -1946,15 +1961,15 @@ async function cancelEntries(
 			});
 		} else {
 			if (!existingDisposition) {
-				if (entry.kind === "command" && !existsSync(resultPath(manifest.session_dir, key)) && !runnerAlive) {
-					const stop = await stopCommandProcessGroup(deps, manifest, entry, key, expected, graceMs);
+				if (ownsExecution && !existsSync(resultPath(manifest.session_dir, key)) && !runnerAlive) {
+					const stop = await stopLocalExecution(deps, manifest, entry, key, expected, graceMs);
 					if (!stop.verifiedDead) {
 						atomicJson(dispFile, dispositionRecord({ ...entry, attempt_id, task_id: manifest.task_id }, "needs_attention", stop.reason!, [], nowIso));
 						problems.set(entry.instance_id, `${nodeLabel(entry)}: ${stop.reason!}`);
 						continue;
 					}
 					const stoppedReason = stop.hadLiveProcess
-						? `${cancelRecord.reason} (stopped orphaned command process group; prior side effects could not be undone)`
+						? `${cancelRecord.reason} (stopped orphaned ${entry.kind ?? "local"} process group; prior side effects could not be undone)`
 						: cancelRecord.reason;
 					atomicJson(dispFile, dispositionRecord({ ...entry, attempt_id, task_id: manifest.task_id }, "cancelled", stoppedReason, [], nowIso));
 					releaseOwnershipRecord(manifest, entry, nowIso, true);

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
@@ -170,7 +170,7 @@ tracerTest("a command review can reject a delegate, which starts a fresh harness
 
 const success = JSON.stringify({ type: "result", subtype: "success", summary: "finished", session_id: "stub-1", cli_version: "0.1", usage: { input_tokens: 4, output_tokens: 2 } });
 
-interface HarnessOptions { waitForStdin?: boolean; hang?: boolean; symlinkAttempts?: boolean; replaceTranscript?: boolean; taskTimeoutMs?: number; inactivityS?: number }
+interface HarnessOptions { waitForStdin?: boolean; hang?: boolean; symlinkAttempts?: boolean; replaceTranscript?: boolean; taskTimeoutMs?: number; inactivityS?: number; nested?: boolean; fallback?: boolean }
 
 function runFixture(t: test.TestContext, lines: string[], exitCode: number, options: HarnessOptions = {}) {
 	const cwd = mkdtempSync(join(tmpdir(), "delegate-tracer-"));
@@ -184,6 +184,12 @@ function runFixture(t: test.TestContext, lines: string[], exitCode: number, opti
 	}
 	installFakeDelegateHarness(cwd);
 	atomicJson(join(cwd, "script.json"), { sessionDir, lines, exitCode, ...options });
+	if (options.fallback) writeFileSync(join(cwd, "busctl"), "#!/bin/sh\nexit 1\n", { mode: 0o700 });
+	t.after(() => {
+		const pidFile = join(cwd, "nested.pid");
+		if (!existsSync(pidFile)) return;
+		try { process.kill(-Number(readFileSync(pidFile, "utf8")), "SIGKILL"); } catch { /* exited */ }
+	});
 	const identity = { run_id: "tracer", node_id: "external", persona_name: "external", instance_id: "external", attempt_id: "external" };
 	const configPath = join(sessionDir, "config.json");
 	atomicJson(configPath, {
@@ -218,6 +224,27 @@ tracerTest("delegate runs headlessly with closed stdin, a pre-published executio
 	assert.equal(env.HERDR_PANE_ID, undefined);
 	assert.equal(env.BOOTSTRAP_STUB_AUTH, "keep-me");
 	assert.equal(env.GIT_TERMINAL_PROMPT, "0");
+	const handle = readJson<Record<string, unknown>>(join(f.sessionDir, "external.pgid.json"));
+	assert.equal(handle.launch_mode, "headless_process");
+	if (spawnSync("systemd-run", ["--user", "--scope", "--quiet", "/bin/true"], { timeout: 2000 }).status === 0) {
+		assert.match(String(handle.scope), /\/bootstrap-[a-f\d-]+\.scope$/);
+	}
+});
+
+tracerTest("a user scope stops nested processes that outlive terminate and lets the harness flush", t => {
+	if (spawnSync("systemd-run", ["--user", "--scope", "--quiet", "/bin/true"], { timeout: 2000 }).status !== 0) {
+		t.skip("requires a user scope");
+		return;
+	}
+	const f = run(t, [], 0, { nested: true, hang: true });
+	assert.ok(existsSync(join(f.cwd, "flushed")));
+	assert.equal(f.completion.result.status, "failure", "watchdog outcome requires verified scope termination");
+});
+
+tracerTest("fallback refuses an exit while a nested process has escaped the process group", t => {
+	const f = runFixture(t, [success], 0, { nested: true, fallback: true });
+	assert.equal(existsSync(resultPath(f.sessionDir, "external")), false);
+	assert.match(readFileSync(join(f.sessionDir, "external.disposition.json"), "utf8"), /needs_attention/);
 });
 
 tracerTest("oversized multi-turn stream is preserved byte for byte and v12 evidence records its digest", t => {
