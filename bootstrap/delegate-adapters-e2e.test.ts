@@ -23,7 +23,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import type { Host } from "./host.ts";
 import { executePreparedLaunch } from "./launch.ts";
 import { prepareDirectLaunch } from "./planning.ts";
-import { parseCompletion, resultPath, SessionStore } from "./session-store.ts";
+import { parseCompletion, parseWorkerReady, readyPath, resultPath, SessionStore } from "./session-store.ts";
 import { createSteeringNoteRecord, readSteeringRecords } from "./steering.ts";
 import { supportsDelegateTranscripts } from "./delegate-transcript.ts";
 import type { DelegateHarness } from "./delegate-config.ts";
@@ -333,7 +333,24 @@ console.log(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 10, 
 		const argvLog = join(root, "argv.jsonl");
 		mkdirSync(binDir, { recursive: true });
 		mkdirSync(cwd, { recursive: true });
-		const pgids: number[] = [];
+		const pgids = new Set<number>();
+		const trackedRuns: Array<{ storePath: string; taskId: string; sessionDir: string }> = [];
+		const collectReadyPgids = () => {
+			for (const run of trackedRuns) {
+				if (!existsSync(run.sessionDir) || !existsSync(run.storePath)) continue;
+				try {
+					const manifest = new SessionStore(run.storePath).load(run.taskId);
+					for (const entry of manifest.pane_manifest) {
+						const rp = readyPath(run.sessionDir, entry.instance_id);
+						if (!existsSync(rp)) continue;
+						const ready = parseWorkerReady(JSON.parse(readFileSync(rp, "utf8")) as unknown);
+						if (ready.pid && Number.isSafeInteger(ready.pid) && ready.pid > 0) pgids.add(ready.pid);
+					}
+				} catch {
+					// Best-effort cleanup if launch aborted before manifest persistence.
+				}
+			}
+		};
 		const isGroupAlive = (pgid: number): boolean => {
 			try {
 				process.kill(-pgid, 0);
@@ -347,6 +364,7 @@ console.log(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 10, 
 			try {
 				process.kill(-pgid, "SIGTERM");
 			} catch {
+				assert.equal(isGroupAlive(pgid), false, `spawned runner process group ${pgid} must accept termination`);
 				return;
 			}
 			const termDeadline = Date.now() + 2000;
@@ -355,6 +373,7 @@ console.log(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 10, 
 				try {
 					process.kill(-pgid, "SIGKILL");
 				} catch {
+					assert.equal(isGroupAlive(pgid), false, `spawned runner process group ${pgid} must accept forced termination`);
 					return;
 				}
 				const killDeadline = Date.now() + 1000;
@@ -363,6 +382,7 @@ console.log(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 10, 
 			assert.equal(isGroupAlive(pgid), false, `spawned runner process group ${pgid} must exit during teardown`);
 		};
 		t.after(async () => {
+			collectReadyPgids();
 			for (const pgid of pgids) await stopProcessGroup(pgid);
 			rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 		});
@@ -371,7 +391,9 @@ console.log(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 10, 
 		installFakeHarness(binDir, harness, `if (process.argv.includes("--version")) { console.log(${JSON.stringify(versionLine)}); process.exit(0); }\n${emitSuccessBody(harness, { sessionId: `sess-${harness}-r1`, argvLog })}`);
 
 		const runPair = async (revision: "fresh" | "resume", taskId: string) => {
-			const store = new SessionStore(join(root, `index-${revision}`));
+			const storePath = join(root, `index-${revision}`);
+			const store = new SessionStore(storePath);
+			trackedRuns.push({ storePath, taskId, sessionDir: join(cwd, ".pi", "agent-sessions", taskId) });
 			const env: NodeJS.ProcessEnv = {
 				...process.env,
 				PATH: `${binDir}:${process.env.PATH ?? ""}`,
@@ -387,7 +409,7 @@ console.log(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 10, 
 				nodeExists: noHost, closeNode: noHost, sendWakeUp: noHost, discoverOwnedNodes: noHost,
 				async launchNode(request) {
 					const child = spawn("/bin/sh", [request.launcher], { cwd, env, stdio: "ignore", detached: true });
-					if (child.pid) pgids.push(child.pid);
+					if (child.pid) pgids.add(child.pid);
 					return { host_ref: {} };
 				},
 			};
@@ -413,6 +435,7 @@ console.log(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 10, 
 				],
 			});
 			await executePreparedLaunch(deps, { ...prepared, taskId });
+			collectReadyPgids();
 			const manifest = store.load(taskId);
 			const gate = manifest.pane_manifest[1];
 			const gate2 = resultPath(join(cwd, ".pi", "agent-sessions", taskId), `${gate.instance_id}.2`);

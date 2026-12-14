@@ -11,7 +11,7 @@ import type { Host } from "./host.ts";
 import { executePreparedLaunch } from "./launch.ts";
 import { prepareDirectLaunch } from "./planning.ts";
 import { attemptKey } from "./review-plan.ts";
-import { parseCompletion, resultPath, SessionStore } from "./session-store.ts";
+import { parseCompletion, parseWorkerReady, readyPath, resultPath, SessionStore } from "./session-store.ts";
 
 const LIVE_FLAG = "PI_BOOTSTRAP_LIVE_CODEX_TEST";
 const TEST_TASK_ID = "codex-resume-smoke";
@@ -62,6 +62,7 @@ async function stopProcessGroup(pgid: number): Promise<void> {
 	try {
 		process.kill(-pgid, "SIGTERM");
 	} catch {
+		assert.equal(isGroupAlive(pgid), false, `spawned runner process group ${pgid} must accept termination`);
 		return;
 	}
 	const termDeadline = Date.now() + 2000;
@@ -70,6 +71,7 @@ async function stopProcessGroup(pgid: number): Promise<void> {
 		try {
 			process.kill(-pgid, "SIGKILL");
 		} catch {
+			assert.equal(isGroupAlive(pgid), false, `spawned runner process group ${pgid} must accept forced termination`);
 			return;
 		}
 		const killDeadline = Date.now() + 1000;
@@ -88,12 +90,30 @@ async function runCodexResumeSmokeFlow(
 	},
 ): Promise<SmokeFlowResult> {
 	const dir = mkdtempSync(join(tmpdir(), params.prefix));
-	const pgids: number[] = [];
+	const pgids = new Set<number>();
+	const cwd = join(dir, "project");
+	const sessionDir = join(cwd, ".pi", "agent-sessions", params.taskId);
+	const collectReadyPgids = () => {
+		if (!existsSync(sessionDir)) return;
+		const storePath = join(dir, "index");
+		if (!existsSync(storePath)) return;
+		try {
+			const manifest = new SessionStore(storePath).load(params.taskId);
+			for (const entry of manifest.pane_manifest) {
+				const rp = readyPath(sessionDir, entry.instance_id);
+				if (!existsSync(rp)) continue;
+				const ready = parseWorkerReady(readJson(rp));
+				if (ready.pid && Number.isSafeInteger(ready.pid) && ready.pid > 0) pgids.add(ready.pid);
+			}
+		} catch {
+			// Best-effort cleanup if launch aborted before manifest persistence.
+		}
+	};
 	t.after(async () => {
+		collectReadyPgids();
 		for (const pgid of pgids) await stopProcessGroup(pgid);
 		rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 	});
-	const cwd = join(dir, "project");
 	mkdirSync(cwd, { recursive: true });
 
 	const env: NodeJS.ProcessEnv = {
@@ -114,7 +134,7 @@ async function runCodexResumeSmokeFlow(
 		discoverOwnedNodes: noHost,
 		async launchNode(request) {
 			const child = spawn("/bin/sh", [request.launcher], { cwd, env, stdio: "ignore", detached: true });
-			if (child.pid) pgids.push(child.pid);
+			if (child.pid) pgids.add(child.pid);
 			return { host_ref: {} };
 		},
 	};
@@ -170,7 +190,7 @@ async function runCodexResumeSmokeFlow(
 	const manifest = store.load(params.taskId);
 	assert.ok(manifest.review_plan, "graph loop must produce a review_plan");
 	const [smokeEntry, gateEntry] = manifest.pane_manifest;
-	const sessionDir = join(cwd, ".pi", "agent-sessions", params.taskId);
+	collectReadyPgids();
 	const firstKey = attemptKey(manifest.review_plan, smokeEntry.instance_id, 1);
 	const secondKey = attemptKey(manifest.review_plan, smokeEntry.instance_id, 2);
 	const gate2Key = attemptKey(manifest.review_plan, gateEntry.instance_id, 2);
