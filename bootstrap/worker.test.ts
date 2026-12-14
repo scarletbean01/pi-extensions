@@ -1985,11 +1985,13 @@ test("join context hook filters claimed coms-inbound bootstrap-handoff envelopes
 
 	const hooks = new Map<string, Function>();
 	let active = ["read", "coms_send", "bootstrap_generate"];
+	let aborts = 0;
+	let shutdowns = 0;
 	const ctx = {
 		model: { provider: "provider", id: "model" },
 		ui: { notify: () => {} },
-		shutdown: () => {},
-		abort: () => {},
+		shutdown: () => { shutdowns++; },
+		abort: () => { aborts++; },
 		executeTool: async () => ({ content: [], details: { msg_id: "m" } }),
 	};
 	registerWorker({
@@ -2050,11 +2052,14 @@ test("join context hook filters claimed coms-inbound bootstrap-handoff envelopes
 	assert.ok(started?.systemPrompt, "join should be admitted");
 	assert.ok(active.includes("bootstrap_read_input"), "bootstrap_read_input must stay active when inbound.length > 0");
 
-	const result = await hooks.get("context")!({
-		messages: [leftWake, rightWake, unclaimedWake, nonHandoffComs, steeringMsg, attemptContextMsg],
+	const systemHead = { role: "system", content: "LEAD SYSTEM" };
+	const systemMid = { role: "system", content: "MID SYSTEM PATCH" };
+	const result = await hooks.get("context_with_system")!({
+		messages: [systemHead, leftWake, systemMid, rightWake, unclaimedWake, nonHandoffComs, steeringMsg, attemptContextMsg],
 	});
-	assert.ok(Array.isArray(result?.messages), "context hook should return filtered messages");
-	assert.deepEqual(result.messages, [unclaimedWake, nonHandoffComs, steeringMsg, attemptContextMsg]);
+	assert.ok(Array.isArray(result?.messages), "context_with_system hook should return filtered messages");
+	assert.deepEqual(result.messages, [systemHead, systemMid, unclaimedWake, nonHandoffComs, steeringMsg, attemptContextMsg]);
+	assert.equal(await hooks.get("context")!({ messages: [leftWake, rightWake] }), undefined, "context hook must leave messages untouched so Pi does not collapse system messages");
 });
 
 test("context hook filters empty zero-usage aborted assistant placeholders while preserving normal turns", async t => {
@@ -2099,9 +2104,130 @@ test("context hook filters empty zero-usage aborted assistant placeholders while
 		usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 },
 	};
 
-	const result = await f.hooks.get("context")!({
+	const result = await f.hooks.get("context_with_system")!({
 		messages: [emptyAborted, emptyTextAborted, nonEmptyAborted, billedAborted, normalAssistant, emptyStopped],
 	});
-	assert.ok(Array.isArray(result?.messages), "context hook should return filtered messages");
+	assert.ok(Array.isArray(result?.messages), "context_with_system hook should return filtered messages");
 	assert.deepEqual(result.messages, [nonEmptyAborted, billedAborted, normalAssistant, emptyStopped]);
+});
+
+test("context_with_system leaves pre-admission and deferred loop handoffs intact and filters single-predecessor claimed envelopes", async t => {
+	const root = mkdtempSync(join(tmpdir(), "bootstrap-worker-chain-ctx-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const taskId = "chain-ctx-task";
+	const roster = [
+		{ instance_id: "a1-pred", node_id: "pred", persona_name: "scout", sub_task: "pred" },
+		{ instance_id: "a2-next", node_id: "next", persona_name: "builder", sub_task: "next" },
+	];
+	const predCfg: WorkerConfig = {
+		version: 5, task_id: taskId, token: "token", session_dir: root, project_cwd: root,
+		coms_dir: join(root, "coms"), coms_project: `boot-${taskId}`,
+		instance_id: "a1-pred", node_id: "pred", persona_name: "scout", attempt_id: "a1-pred.1",
+		persona: "PRED", tools: ["read"], sub_task: "pred", topology: "chain",
+		outbound_edges: ["a2-next"], handoff_protocol: 1, roster,
+		review_plan: {
+			max_total_attempts: 6, max_total_attempts_source: "built-in" as const, node_count: 2,
+			loops: [{ reviewer: "a2-next", target: "a1-pred", members: ["a1-pred", "a2-next"], field: "verdict", approve: "approve", reject: "revise", max_revisions: 2, on_exhausted: "needs_attention" as const }],
+		},
+		startup_message: "bootstrap-start:token:a1-pred", ready_timeout_ms: 1000,
+	};
+	const nextCfg: WorkerConfig = {
+		...predCfg,
+		instance_id: "a2-next", node_id: "next", persona_name: "builder", attempt_id: "a2-next.1",
+		persona: "NEXT", sub_task: "next", predecessor: "a1-pred", predecessor_attempt: 1,
+		topology: "chain", outbound_edges: ["a1-pred"],
+		output_contract: { required_fields: ["verdict"], properties: { verdict: { type: "string", enum: ["approve", "revise"] } } },
+		dependency_policy: "require_success", collaboration_mode: "independent",
+		startup_message: "bootstrap-start:token:a2-next",
+	};
+	const nextCfgPath = join(root, "next-config.json");
+	atomicJson(nextCfgPath, nextCfg);
+	const registryDir = join(nextCfg.coms_dir, "projects", nextCfg.coms_project, "agents");
+	mkdirSync(registryDir, { recursive: true });
+	atomicJson(join(registryDir, "a2-next.json"), { pid: process.pid, name: "a2-next", session_id: "next-session", endpoint: "/fake/next", model: "model" });
+	atomicJson(readyPath(root, "a1-pred"), { version: 1, task_id: taskId, token: "token", instance_id: "a1-pred", pid: process.pid, name: "a1-pred", session_id: "pred-session", endpoint: "/fake/pred", model: "(none)" });
+	atomicJson(taskInputPath(root, "a2-next.1"), buildTaskInputRecord({
+		identity: { run_id: taskId, node_id: "next", persona_name: "builder", attempt_id: "a2-next.1", instance_id: "a2-next" },
+		brief: { task: "Chain ctx" }, assignment: { sub_task: "next" }, roster,
+	}));
+	atomicJson(join(root, "release.json"), { task_id: taskId, token: "token" });
+
+	const predComp = completionRecord({ ...predCfg, attempt_id: "a1-pred.1" }, { status: "success", summary: "P ok", detail: "P" }, "sent", new Date().toISOString());
+	atomicJson(resultPath(root, "a1-pred.1"), predComp);
+	const offer = offerHandoff({ ...predCfg, attempt_id: "a1-pred.1" }, predComp, resultPath(root, "a1-pred.1"), undefined, undefined, "a2-next", "a1-pred");
+
+	let active = ["read", "coms_send", "bootstrap_generate"];
+	const ctx = {
+		model: { provider: "provider", id: "model" },
+		ui: { notify: () => {} },
+		shutdown: () => {},
+		abort: () => {},
+		executeTool: async () => ({ content: [], details: { msg_id: "m" } }),
+	};
+	const boot = async () => {
+		const hooks = new Map<string, Function>();
+		const tools = new Map<string, any>();
+		registerWorker({
+			registerFlag: () => {},
+			getFlag: (name: string) => name === "bootstrap-worker-config" ? nextCfgPath : undefined,
+			registerCommand: () => {},
+			on: (name: string, fn: Function) => hooks.set(name, (ev: unknown, c = ctx) => fn(ev, c)),
+			registerTool: (tool: any) => tools.set(tool.name, tool),
+			sendMessage: () => {},
+			getActiveTools: () => active,
+			getAllTools: () => ["read", "coms_send", "bootstrap_generate", "bootstrap_complete", "bootstrap_read_input", "bootstrap_verify"].map(name => ({ name })),
+			setActiveTools: (names: string[]) => { active = names; },
+		} as any);
+		t.after(async () => { await hooks.get("session_shutdown")?.({ reason: "reload" }, ctx); });
+		await hooks.get("session_start")!({}, ctx);
+		return { hooks, tools };
+	};
+	const { hooks, tools } = await boot();
+
+	const claimedWake = {
+		role: "custom",
+		customType: "coms-inbound",
+		content: `bootstrap-handoff:token:a1-pred\nhandoff-id: ${offer.handoff_id}\ninput-digest: ${offer.input_digest}\nRun: ${taskId}.`,
+		details: { msg_id: "msg-pred-1", sender_session: "pred-session" },
+	};
+	const emptyAborted = { role: "assistant", content: [], stopReason: "aborted", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 } };
+	// Pre-admission: must leave transcript untouched.
+	assert.equal(await hooks.get("context_with_system")!({ messages: [claimedWake, emptyAborted] }), undefined, "pre-admission context must stay unchanged");
+
+	const started = await hooks.get("before_agent_start")!({
+		systemPrompt: "BASE",
+		messageType: "custom",
+		message: claimedWake,
+	});
+	assert.ok(started?.systemPrompt, "single-predecessor worker should be admitted");
+
+	// Single-predecessor claimed envelope is filtered once admitted.
+	const afterAdmit = await hooks.get("context_with_system")!({ messages: [claimedWake, emptyAborted] });
+	assert.deepEqual(afterAdmit?.messages, []);
+
+	// Complete attempt 1. The revise handoff back to a1-pred cannot be delivered (no task input),
+	// so the attempt is completed but not parked: still admitted, and busy follow-ups are deferred.
+	const done = await tools.get("bootstrap_complete").execute("call-1", { status: "success", summary: "Needs fix", outputs: { verdict: "revise" } }, undefined, undefined, ctx);
+	assert.equal(done?.isError, true, "revise fan-out should fail without a predecessor task input");
+	assert.match(done.content[0].text, /Result retained/);
+
+	const deferredWake = {
+		role: "custom",
+		customType: "coms-inbound",
+		content: `bootstrap-handoff:token:a1-pred\nhandoff-id: ${offer.handoff_id}\ninput-digest: ${offer.input_digest}\nRun: ${taskId}.`,
+		display: false,
+		details: { msg_id: "msg-deferred-2", sender_session: "pred-session" },
+	};
+	// Not yet deferred: a redelivery of the claimed handoff_id is filtered like the original envelope.
+	assert.deepEqual((await hooks.get("context_with_system")!({ messages: [claimedWake, deferredWake] }))?.messages, []);
+	await hooks.get("message_start")!({ message: deferredWake });
+	const withDeferred = await hooks.get("context_with_system")!({ messages: [claimedWake, deferredWake] });
+	assert.deepEqual(withDeferred?.messages, [deferredWake], "deferred loop handoff must stay intact while deferred even when sharing a handoff_id");
+
+	// After /reload the completed-but-undelivered loop worker is re-admitted from durable state;
+	// claims must be rehydrated from the durable claim record so the envelope stays filtered.
+	await hooks.get("session_shutdown")!({ reason: "reload" }, ctx);
+	const reloaded = await boot();
+	const afterReload = await reloaded.hooks.get("context_with_system")!({ messages: [claimedWake, emptyAborted] });
+	assert.deepEqual(afterReload?.messages, [], "claimed envelope must stay filtered after reload");
 });
