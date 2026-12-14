@@ -327,9 +327,11 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 		if (notifiedId && claimedHandoffIds.has(notifiedId)) return true;
 		return Boolean(msgId && claimedHandoffMsgIds.has(msgId));
 	};
-	// Also safely drops any post-admission duplicate or cancel abort placeholders with zero content and zero usage.
+	// Filter empty, zero-usage aborted assistant placeholders from pre-admission dependency waiting;
+	// preserve any post-admission aborted messages (timestamp > startedAt) so user cancels remain intact.
 	const isEmptyAbortedAssistant = (msg: unknown): boolean => {
 		if (!isRecord(msg) || msg.role !== "assistant" || msg.stopReason !== "aborted") return false;
+		if (startedAt !== undefined && typeof msg.timestamp === "number" && msg.timestamp > startedAt) return false;
 		const content = msg.content;
 		const hasContent = typeof content === "string"
 			? content.length > 0

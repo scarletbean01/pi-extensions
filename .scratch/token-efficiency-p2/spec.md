@@ -24,7 +24,7 @@ Reduce parent LLM turns, uncached input tokens, worker context bloat, and snapsh
 1. **Optional blocking wait on `bootstrap_generate`**: Support optional `wait_ms` and `auto_report` on `bootstrap_generate` for **Direct run**s by extracting the shared wait-and-report flow from `bootstrap_status`, eliminating Turn 3 on short synchronous runs.
 2. **Clean, deduplicated dispatcher responses**: Fix the `bootstrap_status` auto-cleanup vs. `auto_report` contradiction, eliminate duplicate per-node result digests when agent states already include them, collapse identical per-node `write_scope` reasons into a single run-level note, and condense `dry_run` plan summaries.
 3. **Stat-only snapshot size pre-check**: Sum regular-file and symlink byte sizes via metadata traversal before opening or hashing any file content so oversized repos fail fast as `unknown` with identical recorded semantics.
-4. **Leaner **Agent** conversation context and `<model>` stripping**: Filter claimed `bootstrap-handoff:` transport envelopes and empty pre-admission `aborted` assistant entries in the **Agent** `context` hook, and strip `<model>` alongside Pi harness `<docs>`.
+4. **Leaner **Agent** conversation context and `<model>` stripping**: Filter claimed `bootstrap-handoff:` transport envelopes and empty pre-admission `aborted` assistant entries in the **Agent** `context_with_system` hook, and strip `<model>` alongside Pi harness `<docs>`.
 5. **Cache-safe lazy activation fix**: Exclude `cleaned` local runs from startup run-tool discovery, and activate run-management tools on the first `bootstrap_generate` call (including `dry_run: true`) so `payload.tools` does not mutate between `dry_run` and launch/wait turns.
 
 ## User Stories

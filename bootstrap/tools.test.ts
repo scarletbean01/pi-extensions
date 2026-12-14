@@ -118,9 +118,9 @@ test("all bundled templates dry-run with blocking Write scope within the dispatc
 	const schemas = [...f.tools.values()].map(({ name, description, parameters }) => ({ name, description, parameters }));
 	const serialized = JSON.stringify(schemas);
 	const characters = serialized.length;
-	// Re-pinned for p2-02: optional wait_ms and auto_report on bootstrap_generate.
-	assert.equal(characters, 25_012, "serialized character baseline");
-	assert.equal(Buffer.byteLength(serialized), 25_018, "serialized UTF-8 byte baseline");
+	// Re-pinned for p2-02 + integration fix: optional wait_ms and auto_report ("not with dry_run") on bootstrap_generate.
+	assert.equal(characters, 25_030, "serialized character baseline");
+	assert.equal(Buffer.byteLength(serialized), 25_036, "serialized UTF-8 byte baseline");
 	t.diagnostic(`Eight dispatcher schemas: ${characters} serialized characters`);
 	const validation = JSON.stringify(schemas.map(({ name, parameters }) => ({ name, parameters })), (key, value) => key === "description" ? undefined : value);
 	// Re-pinned for p2-02: optional wait_ms and auto_report on bootstrap_generate.
@@ -3961,13 +3961,15 @@ test("bootstrap_generate supports wait_ms and auto_report, rejects dry_run with 
 	writeFileSync(join(f.cwd, ".pi", "agents", "helper.md"), "---\nmodel: provider/model\n---\nHelp.");
 	await f.hooks.get("session_start")!({}, f.ctx);
 
-	// 1. Schema exposes wait_ms and auto_report and description mentions blocking wait.
+	// 1. Schema exposes wait_ms and auto_report and descriptions note blocking wait / dry_run rejection.
 	const genTool = f.tools.get("bootstrap_generate");
 	assert.ok(genTool.parameters.properties.wait_ms, "bootstrap_generate schema exposes wait_ms");
 	assert.ok(genTool.parameters.properties.auto_report, "bootstrap_generate schema exposes auto_report");
 	assert.match(genTool.description, /wait_ms/);
+	assert.match(genTool.parameters.properties.auto_report.description, /dry_run/);
 
-	// 2. dry_run: true + wait_ms (both > 0 and 0) or auto_report is rejected cleanly.
+	// 2. dry_run: true + wait_ms (both > 0 and 0) or auto_report is rejected cleanly without activating run tools.
+	const toolsBeforeReject = [...f.activeTools];
 	for (const waitMs of [1000, 0]) {
 		const conflict = await f.call("bootstrap_generate", {
 			topology: "graph", task: "Conflict", project_cwd: f.cwd, dry_run: true, wait_ms: waitMs,
@@ -3975,6 +3977,7 @@ test("bootstrap_generate supports wait_ms and auto_report, rejects dry_run with 
 		});
 		assert.equal(conflict.isError, true, `expected conflict error for wait_ms=${waitMs}`);
 		assert.match(text(conflict), /dry_run.*wait_ms|wait_ms.*dry_run/i);
+		assert.deepEqual(f.activeTools, toolsBeforeReject, "rejected dry_run + wait_ms must not activate run tools");
 	}
 	for (const autoReport of [true, false]) {
 		const conflict = await f.call("bootstrap_generate", {
@@ -3983,6 +3986,7 @@ test("bootstrap_generate supports wait_ms and auto_report, rejects dry_run with 
 		});
 		assert.equal(conflict.isError, true, `expected conflict error for auto_report=${autoReport}`);
 		assert.match(text(conflict), /dry_run.*auto_report|auto_report.*dry_run/i);
+		assert.deepEqual(f.activeTools, toolsBeforeReject, "rejected dry_run + auto_report must not activate run tools");
 	}
 
 	// 3. Omitted wait_ms / wait_ms: 0 return immediately with Next: bootstrap_status guidance (auto_report without wait_ms is ignored).

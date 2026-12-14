@@ -2237,11 +2237,26 @@ test("context hook filters empty zero-usage aborted assistant placeholders while
 		usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 },
 	};
 
+	const preAdmissionAborted = {
+		role: "assistant",
+		content: [],
+		stopReason: "aborted",
+		timestamp: Date.now() - 10_000,
+		usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 },
+	};
+	const postAdmissionAborted = {
+		role: "assistant",
+		content: [],
+		stopReason: "aborted",
+		timestamp: Date.now() + 10_000,
+		usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 },
+	};
+
 	const result = await f.hooks.get("context_with_system")!({
-		messages: [emptyAborted, emptyTextAborted, nonEmptyAborted, billedAborted, normalAssistant, emptyStopped],
+		messages: [emptyAborted, emptyTextAborted, preAdmissionAborted, postAdmissionAborted, nonEmptyAborted, billedAborted, normalAssistant, emptyStopped],
 	});
 	assert.ok(Array.isArray(result?.messages), "context_with_system hook should return filtered messages");
-	assert.deepEqual(result.messages, [nonEmptyAborted, billedAborted, normalAssistant, emptyStopped]);
+	assert.deepEqual(result.messages, [postAdmissionAborted, nonEmptyAborted, billedAborted, normalAssistant, emptyStopped]);
 });
 
 test("context_with_system leaves pre-admission and deferred loop handoffs intact and filters single-predecessor claimed envelopes", async t => {
