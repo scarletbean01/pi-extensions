@@ -1191,7 +1191,7 @@ export function preparePlan(
 	if (hasCommandNode) accessSync(realpathSync(join(deps.extensionDir, "bootstrap", "command-runner.ts")), constants.R_OK);
 	if (hasDelegateNode) {
 		accessSync(realpathSync(join(deps.extensionDir, "bootstrap", "node-runner.ts")), constants.R_OK);
-		executableOnPath("bootstrap-fake-delegate", deps.env);
+		if (stubEnabled) executableOnPath("bootstrap-fake-delegate", deps.env);
 	}
 	const commandNodeBinary = hasCommandNode || hasDelegateNode ? resolveNodeBinary(deps.env, deps.execPath, cwd) : "";
 	const piBinary = hasAgentNode ? executableOnPath("pi", deps.env) : "";
@@ -2005,7 +2005,7 @@ export function prepareFromRetainedDefinition(
 	}
 	if (hasDelegateNode) {
 		accessSync(realpathSync(join(deps.extensionDir, "bootstrap", "node-runner.ts")), constants.R_OK);
-		executableOnPath("bootstrap-fake-delegate", deps.env);
+		if (deps.env[STUB_DELEGATE_FLAG] === "1") executableOnPath("bootstrap-fake-delegate", deps.env);
 	}
 	const commandNodeBinary = hasCommandNode || hasDelegateNode ? resolveNodeBinary(deps.env, deps.execPath, cwd) : "";
 	const hasAgentNode = nodes.some(node => node.kind !== "command" && node.kind !== "delegate");

@@ -8,12 +8,14 @@
 
 **Blocked by:** 08, 09 (offline implementation complete; merged at `d83d0d8`)
 
-**Status:** ready-for-agent
+**Status:** done
 
 ## Acceptance criteria
 
-- [ ] A scripted fake `claude` binary on `PATH` drives `bootstrap/node-runner.ts` across the 11 primary-seam scenarios where Claude-specific flags, stream parsing, `--json-schema`, `--resume`, or `--add-dir` behavior matter (no live network, credentials, or real `claude` binary).
-- [ ] A scripted fake `codex` binary on `PATH` drives `bootstrap/node-runner.ts` across the remaining primary-seam scenarios (auth failure, rate limit, watchdog hang, closed stdin, strict-schema reject, bypass flagged, resume vs clean-slate, steering between attempts, Write-scope violation, surviving-descendant settlement) with no live network, credentials, or real `codex` binary.
-- [ ] Any shared runner-host invariant already proven once in `delegate-runner.test.ts` is explicitly cross-referenced rather than duplicated gratuitously, while every adapter-specific flag, output, and error-classification path is exercised through the real `node-runner.ts` host.
-- [ ] Default deterministic suite and strict typecheck pass with zero live flags set.
-- [ ] Closes the blocker on [dw-12](12-delegate-acceptance-and-docs-sweep.md) criterion 2 (note: live authenticated verification remains tracked separately in [dw-09](09-codex-cli-adapter.md) and [dw-14](14-claude-live-smoke-verification.md)).
+- [x] A scripted fake `claude` binary on `PATH` drives `bootstrap/node-runner.ts` across the 11 primary-seam scenarios where Claude-specific flags, stream parsing, `--json-schema`, `--resume`, or `--add-dir` behavior matter (no live network, credentials, or real `claude` binary). Covered by `bootstrap/delegate-adapters-e2e.test.ts` (11/11 pass).
+- [x] A scripted fake `codex` binary on `PATH` drives `bootstrap/node-runner.ts` across the remaining primary-seam scenarios (auth failure, rate limit, watchdog hang, closed stdin, strict-schema reject, bypass flagged, resume vs clean-slate, steering between attempts, Write-scope violation, surviving-descendant settlement) with no live network, credentials, or real `codex` binary. Covered by `bootstrap/delegate-adapters-e2e.test.ts` (11/11 pass) plus existing `bootstrap/delegate-codex.test.ts`.
+- [x] Any shared runner-host invariant already proven once in `delegate-runner.test.ts` is explicitly cross-referenced rather than duplicated gratuitously, while every adapter-specific flag, output, and error-classification path is exercised through the real `node-runner.ts` host.
+- [x] Default deterministic suite and strict typecheck pass with zero live flags set.
+- [x] Closes the blocker on [dw-12](12-delegate-acceptance-and-docs-sweep.md) criterion 2 (note: live authenticated verification remains tracked separately in [dw-09](09-codex-cli-adapter.md) and [dw-14](14-claude-live-smoke-verification.md)).
+
+**Fixed pre-existing defect (authorized):** `bootstrap/planning.ts` (`preparePlan` and `prepareFromRetainedDefinition`) now gates `executableOnPath("bootstrap-fake-delegate", deps.env)` on `PI_BOOTSTRAP_TEST_DELEGATE === "1"` so real `claude`/`codex` plans do not require the test stub on `PATH`. Scenario 8 runs with no `bootstrap-fake-delegate` on `PATH`, and a dedicated regression test verifies both real-harness planning without the stub and stub-mode rejection when `bootstrap-fake-delegate` is absent.
