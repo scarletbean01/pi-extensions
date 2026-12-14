@@ -1,5 +1,11 @@
 # 06: Investigate suspected lost second handoff race in `reads-plus-join`
 
+**What to build:** Reproduce and determine the origin of the single `after/reads-plus-join/trial-2` timeout where the second inbound handoff arrived in the same millisecond as `outbound_response` for the first pre-admission aborted turn, then fix the root cause with a regression test without altering historical benchmark evidence.
+
+Spec: `../spec.md` (User Story 21; Testing Decisions: Seam 4).
+
+**Blocked by:** none
+
 **Status:** unconfirmed (open follow-up — not reproduced)
 
 **Origin / attribution:** **Unconfirmed.** `HEAD` failed 1/4 (`after/reads-plus-join/trial-2`, plus supplementary `trial-4` succeeded); `BEFORE` failed 0/4. While `coms.ts` is unchanged between `d1c82db` and `fff60de`, `bootstrap/worker.ts` changed in the join path (including `rememberClaim`, `rehydrateClaims`, and `context_with_system` filtering), so a regression introduced by `HEAD` is **not** ruled out until reproduced on `BEFORE` or isolated in a targeted test.

@@ -1,8 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
 	DEFAULT_BEFORE_REF,
 	DEFAULT_SUB_REPO_SHA,
@@ -18,6 +20,8 @@ import {
 	resolveSchedule,
 	runRedaction,
 	runWithPrivateHc,
+	startPrivateHc,
+	withScratchDir,
 } from "./run-p2-benchmark.mjs";
 
 test("isInsidePath detects equal, child, and sibling paths", () => {
@@ -372,4 +376,107 @@ test("detectGitDirty reports clean vs modified git status output", () => {
 	assert.equal(detectGitDirty("/repo", () => ""), false);
 	assert.equal(detectGitDirty("/repo", () => "  \n"), false);
 	assert.equal(detectGitDirty("/repo", () => " M docs/token-benchmark/scripts/run-p2-benchmark.mjs\n"), true);
+});
+
+test("startPrivateHc stops half-started hc server when status fails after start succeeds", () => {
+	const env = { HC_SESSION: "half-start" };
+
+	// Start succeeds, status succeeds -> stopHc is not called
+	const okCalls = [];
+	const okStatus = startPrivateHc(env, {
+		exec: (_cmd, args) => {
+			okCalls.push(args.join(" "));
+			return args.includes("status") ? '{"running":true}' : "";
+		},
+		stopHc: () => okCalls.push("stop"),
+	});
+	assert.deepEqual(okStatus, { running: true });
+	assert.deepEqual(okCalls, ["server start --json", "server status --json"]);
+
+	// Start succeeds, status fails -> stopHc IS called and error rethrown
+	const statusFailCalls = [];
+	assert.throws(
+		() => startPrivateHc(env, {
+			exec: (_cmd, args) => {
+				statusFailCalls.push(args.join(" "));
+				if (args.includes("status")) throw new Error("status timeout");
+				return "";
+			},
+			stopHc: (e) => statusFailCalls.push(`stop:${e.HC_SESSION}`),
+		}),
+		/status timeout/,
+	);
+	assert.deepEqual(statusFailCalls, ["server start --json", "server status --json", "stop:half-start"]);
+
+	// Start fails -> status and stopHc are NOT called
+	const startFailCalls = [];
+	assert.throws(
+		() => startPrivateHc(env, {
+			exec: (_cmd, args) => {
+				startFailCalls.push(args.join(" "));
+				throw new Error("start failed");
+			},
+			stopHc: () => startFailCalls.push("stop"),
+		}),
+		/start failed/,
+	);
+	assert.deepEqual(startFailCalls, ["server start --json"]);
+});
+
+test("withScratchDir removes scratch directory on success and setup failure", async () => {
+	const sandbox = mkdtempSync(join(tmpdir(), "p2-scratch-helper-"));
+	try {
+		const okDir = join(sandbox, "ok");
+		const result = await withScratchDir(
+			{ create: () => { mkdirSync(okDir); return okDir; } },
+			async (root) => {
+				assert.equal(existsSync(root), true);
+				return "done";
+			},
+		);
+		assert.equal(result, "done");
+		assert.equal(existsSync(okDir), false);
+
+		const failDir = join(sandbox, "fail");
+		await assert.rejects(
+			() => withScratchDir(
+				{ create: () => { mkdirSync(failDir); return failDir; } },
+				async (root) => {
+					writeFileSync(join(root, "partial.txt"), "data");
+					throw new Error("clone failed");
+				},
+			),
+			/clone failed/,
+		);
+		assert.equal(existsSync(failDir), false);
+	} finally {
+		rmSync(sandbox, { recursive: true, force: true });
+	}
+});
+
+test("main cleans up scratch directory when setup fails (missing P2_BENCH_REPO)", () => {
+	const sandbox = mkdtempSync(join(tmpdir(), "p2-main-setup-fail-"));
+	const isolatedTmp = join(sandbox, "tmp");
+	const outDir = join(sandbox, "out");
+	mkdirSync(isolatedTmp, { recursive: true });
+	mkdirSync(outDir, { recursive: true });
+	const scriptPath = fileURLToPath(new URL("./run-p2-benchmark.mjs", import.meta.url));
+	try {
+		assert.throws(
+			() => execFileSync(process.execPath, [scriptPath], {
+				env: {
+					...process.env,
+					TMPDIR: isolatedTmp,
+					P2_OUTPUT_DIR: outDir,
+					P2_BENCH_REPO: join(sandbox, "missing-repo"),
+					P2_WORKLOADS: "noop",
+				},
+				stdio: "pipe",
+			}),
+		);
+		const leftovers = readdirSync(isolatedTmp).filter((name) => name.startsWith("p2b-"));
+		assert.deepEqual(leftovers, []);
+	} finally {
+		rmSync(sandbox, { recursive: true, force: true });
+	}
 });

@@ -219,9 +219,26 @@ function makeCleanEnv(extra = {}, hcSocket, hcSession) {
 	return env;
 }
 
-function startPrivateHc(env) {
-	execFileSync("hc", ["server", "start", "--json"], { env, stdio: "pipe" });
-	return JSON.parse(execFileSync("hc", ["server", "status", "--json"], { env, encoding: "utf8" }));
+export async function withScratchDir({
+	create = () => mkdtempSync(join(tmpdir(), "p2b-")),
+	remove = (dir) => rmSync(dir, { recursive: true, force: true }),
+} = {}, fn) {
+	const root = create();
+	try {
+		return await fn(root);
+	} finally {
+		remove(root);
+	}
+}
+
+export function startPrivateHc(env, { exec = execFileSync, stopHc = stopPrivateHc } = {}) {
+	exec("hc", ["server", "start", "--json"], { env, stdio: "pipe" });
+	try {
+		return JSON.parse(exec("hc", ["server", "status", "--json"], { env, encoding: "utf8" }));
+	} catch (err) {
+		stopHc(env);
+		throw err;
+	}
 }
 
 function stopPrivateHc(env) {
@@ -417,7 +434,7 @@ async function main() {
 	const outputDir = resolveOutputDir({ env: process.env, committedEvidenceRoot: COMMITTED_EVIDENCE_ROOT, repoRoot: AFTER_DIR });
 	mkdirSync(outputDir, { recursive: true });
 
-	const ROOT = mkdtempSync(join(tmpdir(), "p2b-"));
+	await withScratchDir({}, async (ROOT) => {
 	const REPO_DIR = join(ROOT, "repo");
 	const { dir: BEFORE_DIR, extracted: extractedBefore } = resolveBeforeDir({
 		env: process.env,
@@ -660,7 +677,7 @@ console.log(JSON.stringify({
 			},
 			redactScriptPath: REDACT_SCRIPT,
 			skipRedact: SKIP_REDACT,
-			scratchRoot: ROOT,
+			scratchRoot: null,
 		});
 		if (!primaryError && finalized.redactionError) {
 			throw new Error(`Redaction failed: ${finalized.redactionError}`);
@@ -668,6 +685,7 @@ console.log(JSON.stringify({
 	}
 
 	console.log(`Done. Redacted=${finalized.finalMetadata.redacted}. Evidence saved to: ${outputDir}`);
+	});
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
