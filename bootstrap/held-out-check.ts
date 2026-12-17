@@ -189,13 +189,30 @@ export async function runHeldOutCheck(request: {
 	}
 }
 
+const GIT_STATUS_TIMEOUT_MS = 5000;
+
 export function heldOutCheckConfigWarning(checkout: string): string | undefined {
 	try {
-		const status = execFileSync("git", ["status", "--porcelain", "--", ".pi/bootstrap.json"], {
-			cwd: checkout,
-			encoding: "utf8",
-			stdio: ["ignore", "pipe", "ignore"],
-		}).trim();
+		const status = execFileSync(
+			"git",
+			[
+				"-c", "core.fsmonitor=false",
+				"-c", "core.untrackedCache=false",
+				"status",
+				"--porcelain",
+				"--untracked-files=all",
+				"--ignored",
+				"--",
+				"./.pi/bootstrap.json",
+			],
+			{
+				cwd: checkout,
+				encoding: "utf8",
+				timeout: GIT_STATUS_TIMEOUT_MS,
+				env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" },
+				stdio: ["ignore", "pipe", "ignore"],
+			},
+		).trim();
 		if (status.length > 0) {
 			return "WARNING: .pi/bootstrap.json has uncommitted or untracked changes in git; verify the full command before running.";
 		}

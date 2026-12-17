@@ -3035,3 +3035,44 @@ test("held-out checks: confirm step shows full sanitized argv past 120 chars, wa
 	await h.runCheck("longcmd");
 	assert.equal(existsSync(marker), true, "accepting confirm executes check");
 });
+
+test("held-out checks: confirm warning disables core.fsmonitor before user confirmation (N1)", async t => {
+	const outside = makeTempDir(t);
+	const fsmonitorMarker = join(outside, "fsmonitor-ran");
+	const fsmonitorScript = join(outside, "fsmonitor.sh");
+	writeFileSync(fsmonitorScript, `#!/bin/sh\necho ran > ${JSON.stringify(fsmonitorMarker)}\nexit 1\n`, { mode: 0o755 });
+	const checkMarker = join(outside, "check-ran");
+	const h = await heldOutReviewFixture(t, "Keep tests green", {
+		marker: nodeCheck(`require("node:fs").writeFileSync(${JSON.stringify(checkMarker)}, "ran")`),
+	});
+
+	const { execFileSync } = await import("node:child_process");
+	execFileSync("git", ["init"], { cwd: h.fx.cwd, stdio: "ignore" });
+	execFileSync("git", ["config", "core.fsmonitor", fsmonitorScript], { cwd: h.fx.cwd, stdio: "ignore" });
+	execFileSync("git", ["config", "core.untrackedCache", "true"], { cwd: h.fx.cwd, stdio: "ignore" });
+
+	h.pi.prompts.confirmResult = false;
+	h.script.push(RUN_CHECK, h.pick("marker"), "Leave pending");
+	await h.review();
+	assert.equal(existsSync(fsmonitorMarker), false, "core.fsmonitor must not execute before user confirmation");
+	assert.equal(existsSync(checkMarker), false, "declining confirm must not execute check");
+	assert.match(h.pi.prompts.confirmMessage ?? "", /WARNING: \.pi\/bootstrap\.json has uncommitted or untracked changes in git/);
+});
+
+test("held-out checks: confirm warning fires when .pi/bootstrap.json is git-ignored via .git/info/exclude (N2)", async t => {
+	const outside = makeTempDir(t);
+	const checkMarker = join(outside, "check-ran");
+	const h = await heldOutReviewFixture(t, "Keep tests green", {
+		marker: nodeCheck(`require("node:fs").writeFileSync(${JSON.stringify(checkMarker)}, "ran")`),
+	});
+
+	const { execFileSync } = await import("node:child_process");
+	execFileSync("git", ["init"], { cwd: h.fx.cwd, stdio: "ignore" });
+	writeFileSync(join(h.fx.cwd, ".git", "info", "exclude"), ".pi/bootstrap.json\n");
+
+	h.pi.prompts.confirmResult = false;
+	h.script.push(RUN_CHECK, h.pick("marker"), "Leave pending");
+	await h.review();
+	assert.equal(existsSync(checkMarker), false);
+	assert.match(h.pi.prompts.confirmMessage ?? "", /WARNING: \.pi\/bootstrap\.json has uncommitted or untracked changes in git/);
+});
