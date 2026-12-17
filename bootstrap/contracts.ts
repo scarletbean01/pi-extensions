@@ -8,7 +8,7 @@ import {
 	type BootstrapResult, type CompletionExpectation, type CompletionIdentity, type NodeKind, type WorkerCompletion, type WorkerConfig,
 } from "./session-store.ts";
 import { CONSTRAINT_ID_PATTERN, CONSTRAINTS_BRIEF_ITEM_MAX_BYTES, CONSTRAINTS_BRIEF_MAX_BYTES, type LearnedConstraintsSummary } from "./constraints.ts";
-import { KNOWLEDGE_TOPIC_ID_PATTERN, type FactoryKnowledgeSummary } from "./knowledge.ts";
+import { formatKnowledgeDirectoryLine, KNOWLEDGE_DIR_NAME, KNOWLEDGE_TOPIC_ID_PATTERN, readPinnedKnowledgeShard, type FactoryKnowledgeSummary } from "./knowledge.ts";
 import { requiredChecksOf } from "./evidence.ts";
 import { formatStructuredFindingsPreview, formatStructuredReviewContractInstructions, parseStructuredFindings, validateBoundReviewCompletion, type StructuredReviewFinding } from "./structured-review.ts";
 import { evaluateNodeVerification } from "./verification.ts";
@@ -351,9 +351,13 @@ export function formatAuthoritativeBriefWithMeta(
 	config: WorkerConfig,
 	taskInput?: TaskInputRecord,
 	staticTopology?: { inbound: string[]; outbound: string[] },
+	options?: { retrievalChannel?: "tool" | "file" },
 ): { text: string; anyTruncated: boolean; readInputActive: boolean } {
+	const fileChannel = options?.retrievalChannel === "file";
 	const inputPath = taskInputPath(config.session_dir, attemptKey(config.review_plan, config.instance_id));
-	const retrievalHint = `Retrieve full input via bootstrap_read_input({ kind: "task_input" }).`;
+	const retrievalHint = fileChannel
+		? "Retrieve full input from the read-only task input file."
+		: `Retrieve full input via bootstrap_read_input({ kind: "task_input" }).`;
 	const taskText = taskInput?.brief.task ?? config.task;
 	const goalText = taskInput?.brief.goal ?? config.goal;
 	const submittedBrief = taskInput?.brief.submitted_brief ?? config.submitted_brief;
@@ -394,6 +398,15 @@ export function formatAuthoritativeBriefWithMeta(
 	const runConstraintsList = formatBoundedList("Constraints", runConstraints, BRIEF_LIST_MAX_BYTES, retrievalHint);
 	if (runConstraintsList.anyTruncated) anyTruncated = true;
 	lines.push(...runConstraintsList.lines);
+	// formatAuthoritativeBriefWithMeta enforces per-field caps rather than an aggregate brief budget;
+	// formatKnowledgeDirectoryLine bounds the directory line to KNOWLEDGE_DIRECTORY_MAX_BYTES (512 B).
+	const knowledgeTopicIds = taskInput?.brief.factory_knowledge?.topic_ids ?? config.factory_knowledge?.topic_ids ?? [];
+	const pinnedKnowledgeIndexPath = fileChannel ? join(config.session_dir, KNOWLEDGE_DIR_NAME, "index.json") : undefined;
+	const knowledgeDirLine = formatKnowledgeDirectoryLine(
+		knowledgeTopicIds,
+		pinnedKnowledgeIndexPath ? { pinnedIndexPath: pinnedKnowledgeIndexPath } : undefined,
+	);
+	if (knowledgeDirLine) lines.push(knowledgeDirLine);
 
 	// Node-static assignment (invariant across all attempts of this node).
 	if (config.version !== 1) {
@@ -447,14 +460,40 @@ export function formatAuthoritativeBriefWithMeta(
 		lines.push(`Required verification checks: ${requiredChecks.join(", ")}`);
 	}
 	const inbound = staticTopology?.inbound ?? inboundEdgesOf(config);
+	const hasKnowledge = knowledgeTopicIds.length > 0;
 	const readInputActive = inbound.length > 0
 		|| Boolean(reviewLoopFor(config.review_plan, config.instance_id))
 		|| collaborationModeOf(config) !== "independent"
-		|| anyTruncated;
+		|| anyTruncated
+		|| hasKnowledge;
 	if (readInputActive && existsSync(inputPath)) {
-		lines.push(`Full immutable task input: ${inputPath} (retrieve via bootstrap_read_input({ kind: "task_input" }))`);
+		lines.push(
+			fileChannel
+				? `Full immutable task input: ${inputPath}`
+				: `Full immutable task input: ${inputPath} (retrieve via bootstrap_read_input({ kind: "task_input" }))`,
+		);
 	}
 	return { text: lines.join("\n") + "\n", anyTruncated, readInputActive };
+}
+
+/** Format the read-only session input paths block for delegate turn prompts, including pinned factory knowledge when present. */
+export function formatDelegateReadOnlyRecordsBlock(params: {
+	taskInputPath: string;
+	upstreamIndexPath: string;
+	artifactPathsFile: string;
+	sessionDir: string;
+	hasKnowledge: boolean;
+}): string {
+	const lines = [
+		"Read-only input records (do not modify):",
+		`Task input: ${params.taskInputPath}`,
+		`Upstream index: ${params.upstreamIndexPath}`,
+		`Upstream artifact paths: ${params.artifactPathsFile}`,
+	];
+	if (params.hasKnowledge) {
+		lines.push(`Factory knowledge index: ${join(params.sessionDir, KNOWLEDGE_DIR_NAME, "index.json")}`);
+	}
+	return lines.join("\n");
 }
 
 /** Test-only convenience wrapper returning only `formatAuthoritativeBriefWithMeta(...).text`. */
@@ -1024,14 +1063,15 @@ function sliceUtf8Range(buf: Buffer, offset = 0, maxBytes = 32_768): { text: str
 
 export function readBoundedInput(params: {
 	config: WorkerConfig;
-	kind: "task_input" | "upstream_index" | "result" | "artifact";
+	kind: "task_input" | "upstream_index" | "result" | "artifact" | "knowledge";
 	node_id?: string;
 	attempt_id?: string;
 	path?: string;
+	topic?: string;
 	offset?: number;
 	max_bytes?: number;
 }) {
-	const { config, kind, node_id, path: relOrAbsPath, offset = 0, max_bytes = 32_768 } = params;
+	const { config, kind, node_id, path: relOrAbsPath, topic, offset = 0, max_bytes = 32_768 } = params;
 	const index = readUpstreamIndex(config.session_dir, config.task_id);
 	if (kind === "task_input") {
 		const target = taskInputPath(config.session_dir, attemptKey(config.review_plan, config.instance_id));
@@ -1105,6 +1145,14 @@ export function readBoundedInput(params: {
 		}
 		const slice = sliceUtf8Range(raw, offset, max_bytes);
 		return { source: resolved, sha256: actualHash, ...slice };
+	}
+	if (kind === "knowledge") {
+		if (!topic || typeof topic !== "string" || !topic.trim()) {
+			throw new Error("topic is required when kind is \"knowledge\"");
+		}
+		const shard = readPinnedKnowledgeShard(config.session_dir, config.factory_knowledge, topic);
+		const slice = sliceUtf8Range(shard.buffer, offset, max_bytes);
+		return { source: shard.path, topic: shard.entry.id, sha256: shard.entry.sha256, ...slice };
 	}
 	throw new Error(`Unsupported kind: ${String(kind)}`);
 }

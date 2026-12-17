@@ -574,7 +574,7 @@ tracerTest("delegate prompt matches bounded Pi brief formatting including learne
 	assert.equal(parseCompletion(readJson(resFile), expectationFor(manifest, entry)).result.status, "success");
 	const config = readJson<Parameters<typeof formatAuthoritativeBriefWithMeta>[0]>(join(sessionDir, `${entry.instance_id}.config.json`));
 	const taskInput = readJson<Parameters<typeof formatAuthoritativeBriefWithMeta>[1]>(taskInputPath(sessionDir, entry.instance_id));
-	const expectedBrief = formatAuthoritativeBriefWithMeta(config, taskInput, { inbound: [], outbound: resolvedOutboundEdges(config) }).text;
+	const expectedBrief = formatAuthoritativeBriefWithMeta(config, taskInput, { inbound: [], outbound: resolvedOutboundEdges(config) }, { retrievalChannel: "file" }).text;
 	const prompt = readFileSync(join(cwd, `${entry.attempt_id}.prompt.txt`), "utf8");
 	assert.ok(prompt.includes(`## Authoritative assignment instructions\n${expectedBrief}`));
 	assert.match(prompt, /\[Truncated\. Retrieve full input/);
@@ -1568,4 +1568,114 @@ tracerTest("steering submission after working progress snapshot (pre-spawn windo
 	const resPath = resultPath(sessionDir, entry.instance_id);
 	const deadline = Date.now() + 5000;
 	while (!existsSync(resPath) && Date.now() < deadline) await delay(25);
+});
+
+tracerTest("stub delegate receives pinned knowledge index path, omits bootstrap_read_input, reads pinned shard, and keeps systemPrompt identical across revisions", async t => {
+	const cwd = mkdtempSync(join(tmpdir(), "delegate-knowledge-"));
+	const taskId = "delegate-knowledge";
+	const store = new SessionStore(join(cwd, "index"));
+	cleanDetachedDelegate(t, cwd, store, taskId);
+	const knowledgeDir = join(cwd, ".pi", "factory-knowledge");
+	mkdirSync(knowledgeDir, { recursive: true });
+	writeFileSync(join(knowledgeDir, "arch.md"), "PINNED_ARCH_INVARIANT\n", "utf8");
+	writeFileSync(join(knowledgeDir, "conventions.md"), "PINNED_CONVENTIONS_TEXT\n", "utf8");
+	writeFileSync(join(knowledgeDir, "index.json"), JSON.stringify({
+		version: 1,
+		topics: [
+			{ id: "arch", path: "arch.md" },
+			{ id: "conventions", path: "conventions.md" },
+		],
+	}));
+
+	const noHost = () => { throw new Error("headless run must not contact Host"); };
+	const env = {
+		...process.env,
+		PI_BOOTSTRAP_TEST_DELEGATE: "1",
+		PI_BOOTSTRAP_TEST_DELEGATE_RESUME: "1",
+		PI_COMS_DIR: join(cwd, "coms"),
+		PATH: `${cwd}:${process.env.PATH}`,
+	};
+	const host: Host = {
+		backend: "herdr", preflight: async () => ({ backend: "herdr", workspace_id: "test" }), checkAvailable: () => {},
+		nodeExists: noHost, closeNode: noHost, sendWakeUp: noHost, discoverOwnedNodes: noHost,
+		async launchNode(request) {
+			const child = spawn("/bin/sh", [request.launcher], { cwd, env, stdio: "ignore" });
+			t.after(() => { child.kill(); });
+			return { host_ref: {} };
+		},
+	};
+	const deps = {
+		env, store, home: cwd, execPath: process.execPath, extensionDir: resolve(import.meta.dirname, ".."), now: Date.now,
+		checkHostAvailable: () => {}, selectAndPreflightHost: async () => ({ host, preflight: { backend: "herdr", workspace_id: "test" } }),
+		assertNotFactoryRequestId: () => {}, dispatcher: () => undefined, isFactoryManagedRun: () => false,
+		reconcileRun: () => store.load(taskId), persistPreReleaseCancel: () => {}, closeOwnedEntries: noHost,
+		defaultCoordinationPath: () => join(cwd, "coordination"), snapshotFileHashCache: new Map(),
+	};
+	installFakeDelegateHarness(cwd);
+	const prepared = prepareDirectLaunch(deps, {
+		topology: "graph",
+		project_cwd: cwd,
+		task: "Use pinned factory knowledge via delegate file path",
+		ready_timeout_ms: 5000,
+		agents: [
+			{ kind: "delegate", node_id: "external", sub_task: "implement with knowledge", delegate: { harness: "claude", revision: "resume" } },
+			{
+				kind: "command", node_id: "gate", depends_on: ["external"], command: process.execPath,
+				args: ["-e", [
+					"const fs = require('node:fs');",
+					"if (process.env.BOOTSTRAP_ATTEMPT_ID.endsWith('.1')) {",
+					"  fs.writeFileSync('gate-waiting', '1');",
+					"  const end = Date.now() + 5000;",
+					"  while (!fs.existsSync('gate-release') && Date.now() < end) {}",
+					"  console.error('needs revision');",
+					"  process.exit(1);",
+					"}",
+				].join(" ")],
+				decision: { on_reject: "external", max_revisions: 1, reject_exit_codes: [1] },
+			},
+		],
+	});
+	const sessionDir = join(cwd, ".pi", "agent-sessions", taskId);
+	atomicJson(join(cwd, "script.json"), {
+		sessionDir,
+		lines: [JSON.stringify({ type: "result", subtype: "success", session_id: "sess-know-1", summary: "attempt done", outputs: { ok: true } })],
+		exitCode: 0,
+	});
+	await executePreparedLaunch(deps, { ...prepared, taskId });
+	const manifest = store.load(taskId);
+	const [entry, gate] = manifest.pane_manifest;
+	const waitDeadline = Date.now() + 5000;
+	while (!existsSync(join(cwd, "gate-waiting")) && Date.now() < waitDeadline) await delay(25);
+
+	// Mutate live .pi/factory-knowledge mid-run before attempt 2; delegate must still read pinned bytes only.
+	writeFileSync(join(knowledgeDir, "arch.md"), "MUTATED_LIVE_SHARD\n", "utf8");
+	writeFileSync(join(cwd, "gate-release"), "go");
+
+	const gate2 = resultPath(sessionDir, `${gate!.instance_id}.2`);
+	const deadline = Date.now() + 5000;
+	while (!existsSync(gate2) && Date.now() < deadline) await delay(25);
+	assert.equal(parseCompletion(readJson(gate2), { ...expectationFor(manifest, gate!), attempt_id: `${gate!.instance_id}.2` }).result.status, "success");
+
+	const expectedPinnedIndex = join(sessionDir, "factory-knowledge", "index.json");
+	const flags1 = readJson<Record<string, string>>(join(sessionDir, `${entry!.instance_id}.1.flags.json`));
+	const flags2 = readJson<Record<string, string>>(join(sessionDir, `${entry!.instance_id}.2.flags.json`));
+	assert.equal(flags2["system-prompt"], flags1["system-prompt"], "delegate systemPrompt must stay byte-identical across revisions");
+
+	for (const text of [flags1["system-prompt"] ?? "", flags2["system-prompt"] ?? "", readFileSync(join(cwd, `${entry!.instance_id}.1.prompt.txt`), "utf8"), readFileSync(join(cwd, `${entry!.instance_id}.2.prompt.txt`), "utf8")]) {
+		assert.doesNotMatch(text, /bootstrap_read_input/);
+		assert.doesNotMatch(text, /\.pi\/factory-knowledge/);
+		assert.doesNotMatch(text, /PINNED_ARCH_INVARIANT|PINNED_CONVENTIONS_TEXT|MUTATED_LIVE_SHARD/);
+		assert.ok(text.includes(expectedPinnedIndex), `expected pinned index path ${expectedPinnedIndex}`);
+	}
+
+	// Follow the exact Factory knowledge index path advertised in the delegate turn prompt to retrieve a shard.
+	const prompt1 = readFileSync(join(cwd, `${entry!.instance_id}.1.prompt.txt`), "utf8");
+	const indexMatch = prompt1.match(/^Factory knowledge index: (.+)$/m);
+	assert.ok(indexMatch, "delegate turn prompt must list Factory knowledge index path");
+	assert.equal(indexMatch[1], expectedPinnedIndex);
+	const pinnedIndex = readJson<{ version: number; topics: Array<{ id: string; path: string }> }>(indexMatch[1]!);
+	const archTopic = pinnedIndex.topics.find(topic => topic.id === "arch");
+	assert.ok(archTopic);
+	const shardBytes = readFileSync(join(sessionDir, "factory-knowledge", archTopic.path), "utf8");
+	assert.equal(shardBytes, "PINNED_ARCH_INVARIANT\n");
 });

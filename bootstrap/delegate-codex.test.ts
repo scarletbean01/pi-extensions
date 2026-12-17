@@ -1002,3 +1002,31 @@ console.log(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 100,
 		assert.equal(args[args.length - 2], "--");
 	});
 });
+
+test("codex invocation delivers pinned factory knowledge index path without bootstrap_read_input", () => {
+	withTempDirs(({ sessionDir, cwd }) => {
+		const cfg = makeConfig({
+			session_dir: sessionDir,
+			project_cwd: cwd,
+			factory_knowledge: {
+				version: 1,
+				digest: "a".repeat(64),
+				topic_ids: ["arch", "api"],
+				topics: [
+					{ id: "arch", path: "arch.md", sha256: "b".repeat(64), bytes: 12 },
+					{ id: "api", path: "api.md", sha256: "c".repeat(64), bytes: 10 },
+				],
+			},
+		});
+		const inv = codexDelegateAdapter.buildInvocation(cfg, makeContext({}, sessionDir));
+		const expectedIndex = join(sessionDir, "factory-knowledge", "index.json");
+		const devInstrArg = inv.args.find(a => a.startsWith("developer_instructions="))!;
+		const userPrompt = inv.args[inv.args.length - 1]!;
+		assert.doesNotMatch(devInstrArg, /bootstrap_read_input/);
+		assert.doesNotMatch(userPrompt, /bootstrap_read_input/);
+		assert.doesNotMatch(devInstrArg, /\.pi\/factory-knowledge/);
+		assert.doesNotMatch(userPrompt, /\.pi\/factory-knowledge/);
+		assert.ok(devInstrArg.includes(expectedIndex));
+		assert.ok(userPrompt.includes(`Factory knowledge index: ${expectedIndex}`));
+	});
+});

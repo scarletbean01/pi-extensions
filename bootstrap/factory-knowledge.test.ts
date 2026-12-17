@@ -12,6 +12,7 @@ import {
 	readProjectKnowledge,
 	verifyPinnedFactoryKnowledge,
 } from "./knowledge.ts";
+import { formatAuthoritativeBriefWithMeta, readBoundedInput } from "./contracts.ts";
 
 function makeTempProject(t: test.TestContext): string {
 	const root = mkdtempSync(join(tmpdir(), "bootstrap-knowledge-test-"));
@@ -539,4 +540,143 @@ test("knowledge composes with learned constraints, Risk lanes, command nodes, an
 	assert.doesNotThrow(() => verifyStandaloneTaskInput(implCfg));
 	assert.doesNotThrow(() => verifyStandaloneTaskInput(cmdCfg));
 	assert.doesNotThrow(() => finishReviewFinalizations(run.session_dir, run.task_id, run.review_plan!, "graph", KNOWLEDGE_VERSION));
+});
+
+test("readBoundedInput kind=knowledge serves only pinned session-copy slices, rejects unknown topics and live checkout edits", async t => {
+	const f = serviceFixture(t, ["worker"]);
+	const knowledgeDir = join(f.cwd, ".pi", "factory-knowledge");
+	mkdirSync(knowledgeDir, { recursive: true });
+	const shardText = "Line 1: architecture invariants.\nLine 2: subsystem boundaries.\n";
+	writeFileSync(join(knowledgeDir, "arch.md"), shardText, "utf8");
+	writeFileSync(join(knowledgeDir, "empty.md"), "", "utf8");
+	writeFileSync(join(knowledgeDir, "index.json"), JSON.stringify({
+		version: 1,
+		topics: [
+			{ id: "arch", path: "arch.md", summary: "Architecture" },
+			{ id: "empty", path: "empty.md" },
+		],
+	}));
+
+	const run = await f.service.generate({
+		topology: "team",
+		task: "Read pinned knowledge",
+		project_cwd: f.cwd,
+		request_id: "read-knowledge-1",
+		agents: [{ node_id: "build", persona: "worker", sub_task: "Build" }],
+	}, testModel);
+	const cfg = readJson<any>(join(run.session_dir, "a1-build.config.json"));
+
+	// Edit and delete live checkout shards after launch: must never affect pinned reads.
+	writeFileSync(join(knowledgeDir, "arch.md"), "LIVE CHECKOUT EDIT SHOULD NEVER BE READ\n", "utf8");
+	rmSync(join(knowledgeDir, "empty.md"));
+
+	const firstSlice = readBoundedInput({ config: cfg, kind: "knowledge", topic: "arch", offset: 0, max_bytes: 16 });
+	assert.equal(firstSlice.text, shardText.slice(0, 16));
+	assert.equal(firstSlice.truncated, true);
+	assert.equal(firstSlice.totalBytes, Buffer.byteLength(shardText, "utf8"));
+
+	const secondSlice = readBoundedInput({ config: cfg, kind: "knowledge", topic: "arch", offset: firstSlice.next_offset, max_bytes: 1024 });
+	assert.equal(firstSlice.text + secondSlice.text, shardText);
+	assert.equal(secondSlice.truncated, false);
+
+	// Empty shard succeeds with 0 bytes, distinct from unknown topic error.
+	const emptySlice = readBoundedInput({ config: cfg, kind: "knowledge", topic: "empty" });
+	assert.equal(emptySlice.text, "");
+	assert.equal(emptySlice.totalBytes, 0);
+
+	// Unknown topic or missing topic fails clearly.
+	assert.throws(() => readBoundedInput({ config: cfg, kind: "knowledge", topic: "nonexistent" }), /Unknown knowledge topic/i);
+	assert.throws(() => readBoundedInput({ config: cfg, kind: "knowledge" }), /topic is required/i);
+
+	// Absent knowledge fails clearly.
+	const noKnowledgeCfg = { ...cfg, factory_knowledge: undefined };
+	assert.throws(() => readBoundedInput({ config: noKnowledgeCfg, kind: "knowledge", topic: "arch" }), /No factory knowledge/i);
+});
+
+test("formatAuthoritativeBriefWithMeta includes a <=512B topic-ID directory line and activates bootstrap_read_input only when pinned knowledge is non-empty", async t => {
+	const f = serviceFixture(t, ["worker"]);
+	const knowledgeDir = join(f.cwd, ".pi", "factory-knowledge");
+	mkdirSync(knowledgeDir, { recursive: true });
+	const topics = Array.from({ length: 32 }, (_, idx) => ({
+		id: `subsystem-${String(idx + 1).padStart(2, "0")}-${"x".repeat(60)}`,
+		path: `topic-${idx + 1}.md`,
+	}));
+	for (const topic of topics) {
+		writeFileSync(join(knowledgeDir, topic.path), `SECRET_SHARD_CONTENT_${topic.id}\n`, "utf8");
+	}
+	writeFileSync(join(knowledgeDir, "index.json"), JSON.stringify({ version: 1, topics }));
+
+	const run = await f.service.generate({
+		topology: "team",
+		task: "Short task",
+		project_cwd: f.cwd,
+		request_id: "brief-dir-1",
+		collaboration_mode: "independent",
+		agents: [{ node_id: "scout", persona: "worker", sub_task: "Scout repo" }],
+	}, testModel);
+	const cfg = readJson<any>(join(run.session_dir, "a1-scout.config.json"));
+
+	const withKnowledge = formatAuthoritativeBriefWithMeta(cfg);
+	assert.equal(withKnowledge.readInputActive, true, "root node must activate bootstrap_read_input when pinned knowledge is non-empty");
+	assert.doesNotMatch(withKnowledge.text, /SECRET_SHARD_CONTENT/, "brief must never include shard content");
+	const dirLines = withKnowledge.text.split("\n").filter(line => line.startsWith("Factory knowledge topics"));
+	assert.equal(dirLines.length, 1, "shared brief must carry exactly one topic-ID directory line");
+	assert.ok(Buffer.byteLength(dirLines[0]!, "utf8") <= 512, `directory line (${Buffer.byteLength(dirLines[0]!, "utf8")}B) must stay <= 512B`);
+	assert.match(dirLines[0]!, /bootstrap_read_input\(\{\s*kind:\s*"knowledge",\s*topic:/);
+	assert.match(dirLines[0]!, /\(\+\d+ more\)/);
+
+	const emptyKnowledgeCfg = {
+		...cfg,
+		factory_knowledge: {
+			version: 1 as const,
+			digest: "0".repeat(64),
+			topic_ids: [],
+			topics: [],
+		},
+	};
+	const withEmpty = formatAuthoritativeBriefWithMeta(emptyKnowledgeCfg);
+	assert.equal(withEmpty.readInputActive, false, "empty pinned knowledge must not activate bootstrap_read_input on isolated root");
+	assert.doesNotMatch(withEmpty.text, /Factory knowledge topics/);
+
+	const withoutKnowledge = formatAuthoritativeBriefWithMeta({ ...cfg, factory_knowledge: undefined });
+	assert.equal(withoutKnowledge.readInputActive, false, "absent knowledge must not activate bootstrap_read_input on isolated root");
+	assert.doesNotMatch(withoutKnowledge.text, /Factory knowledge topics/);
+});
+
+test("formatAuthoritativeBriefWithMeta retrievalChannel=file points delegates at pinned session index without bootstrap_read_input", async t => {
+	const f = serviceFixture(t, ["worker"]);
+	const knowledgeDir = join(f.cwd, ".pi", "factory-knowledge");
+	mkdirSync(knowledgeDir, { recursive: true });
+	writeFileSync(join(knowledgeDir, "arch.md"), "SECRET_DELEGATE_SHARD_TEXT\n", "utf8");
+	writeFileSync(join(knowledgeDir, "index.json"), JSON.stringify({ version: 1, topics: [{ id: "arch", path: "arch.md" }] }));
+
+	const run = await f.service.generate({
+		topology: "team",
+		task: "A".repeat(4000),
+		project_cwd: f.cwd,
+		request_id: "brief-delegate-1",
+		collaboration_mode: "independent",
+		agents: [{ node_id: "scout", persona: "worker", sub_task: "Scout repo" }],
+	}, testModel);
+	const cfg = readJson<any>(join(run.session_dir, "a1-scout.config.json"));
+
+	const delegateBrief = formatAuthoritativeBriefWithMeta(cfg, undefined, undefined, { retrievalChannel: "file" });
+	assert.doesNotMatch(delegateBrief.text, /bootstrap_read_input/, "delegate brief must not advertise unavailable bootstrap_read_input");
+	assert.doesNotMatch(delegateBrief.text, /SECRET_DELEGATE_SHARD_TEXT/, "delegate brief must never include shard content");
+	assert.doesNotMatch(delegateBrief.text, /\.pi\/factory-knowledge/, "delegate brief must never point at live .pi/factory-knowledge");
+	const expectedPinnedIndex = join(run.session_dir, "factory-knowledge", "index.json");
+	const dirLines = delegateBrief.text.split("\n").filter(line => line.startsWith("Factory knowledge topics"));
+	assert.equal(dirLines.length, 1);
+	assert.ok(Buffer.byteLength(dirLines[0]!, "utf8") <= 512);
+	assert.ok(dirLines[0]!.includes(expectedPinnedIndex), `expected pinned index path ${expectedPinnedIndex} in ${dirLines[0]}`);
+	assert.ok(dirLines[0]!.includes("arch"));
+	assert.match(delegateBrief.text, /\[Truncated\. Retrieve full input from the read-only task input file\.\]/);
+
+	// Even with an unusually long session_dir path, the directory line stays <= 512 UTF-8 bytes.
+	const longSessionCfg = { ...cfg, session_dir: `/tmp/${"deep-dir/".repeat(55)}session` };
+	const longBrief = formatAuthoritativeBriefWithMeta(longSessionCfg, undefined, undefined, { retrievalChannel: "file" });
+	const longDirLines = longBrief.text.split("\n").filter(line => line.startsWith("Factory knowledge topics"));
+	assert.equal(longDirLines.length, 1);
+	assert.ok(Buffer.byteLength(longDirLines[0]!, "utf8") <= 512, `long-path directory line (${Buffer.byteLength(longDirLines[0]!, "utf8")}B) must stay <= 512B`);
+	assert.doesNotMatch(longBrief.text, /bootstrap_read_input/);
 });

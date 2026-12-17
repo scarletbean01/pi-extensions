@@ -10,6 +10,7 @@ export const KNOWLEDGE_MAX_TOPICS = 32;
 export const KNOWLEDGE_MAX_SHARD_BYTES = 64 * 1024;
 export const KNOWLEDGE_MAX_TOTAL_BYTES = 1024 * 1024;
 export const KNOWLEDGE_MAX_SUMMARY_BYTES = 256;
+export const KNOWLEDGE_DIRECTORY_MAX_BYTES = 512;
 export const KNOWLEDGE_TOPIC_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,79}$/;
 
 const SHA256_HEX = /^[0-9a-f]{64}$/;
@@ -534,4 +535,82 @@ export function verifyPinnedFactoryKnowledge(
 	if (actualDigest !== snapshot.digest) {
 		throw new Error(`Pinned factory-knowledge digest mismatch (expected ${snapshot.digest}, got ${actualDigest})`);
 	}
+}
+
+/**
+ * Read one verified shard buffer from `<sessionDir>/factory-knowledge/` by topic ID.
+ * Never reads from `project_cwd`; rejects missing knowledge, unknown topics, symlinks, and digest mismatches.
+ */
+export function readPinnedKnowledgeShard(
+	sessionDir: string,
+	snapshot: FactoryKnowledgeSnapshot | undefined,
+	topic: string,
+): { entry: FactoryKnowledgeTopicSnapshot; path: string; buffer: Buffer } {
+	if (!snapshot || snapshot.topics.length === 0) {
+		throw new Error("No factory knowledge is pinned for this run");
+	}
+	if (!topic || typeof topic !== "string" || !topic.trim()) {
+		throw new Error("topic is required when kind is \"knowledge\"");
+	}
+	const entry = snapshot.topics.find(t => t.id === topic);
+	if (!entry) {
+		throw new Error(`Unknown knowledge topic: ${JSON.stringify(topic)} (available: ${snapshot.topic_ids.join(", ")})`);
+	}
+	const targetDir = join(sessionDir, KNOWLEDGE_DIR_NAME);
+	let dirStat;
+	try {
+		dirStat = lstatSync(targetDir);
+	} catch (error) {
+		throw new Error(`Missing pinned factory-knowledge directory in session: ${targetDir} (${errMsg(error)})`);
+	}
+	if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+		throw new Error(`Invalid pinned factory-knowledge directory in session: ${targetDir}`);
+	}
+	const label = `pinned knowledge topic ${JSON.stringify(entry.id)}`;
+	assertNoSymlinkSegments(targetDir, entry.path, label);
+	const shardPath = join(targetDir, entry.path);
+	const buffer = readRegularUtf8File(shardPath, KNOWLEDGE_MAX_SHARD_BYTES, label);
+	const actualSha = sha256Buffer(buffer);
+	if (actualSha !== entry.sha256 || buffer.byteLength !== entry.bytes) {
+		throw new Error(`Pinned factory-knowledge shard ${JSON.stringify(entry.id)} digest mismatch (expected ${entry.sha256}, got ${actualSha})`);
+	}
+	return { entry, path: shardPath, buffer };
+}
+
+/**
+ * Format a single bounded topic-ID directory line (<= 512 UTF-8 bytes) for the shared run brief.
+ * Returns `undefined` when `topicIds` is empty.
+ * When `options.pinnedIndexPath` is set (delegate nodes without `bootstrap_read_input`), renders a
+ * file-based retrieval instruction pointing at the pinned session copy instead of `bootstrap_read_input`.
+ */
+export function formatKnowledgeDirectoryLine(
+	topicIds: ReadonlyArray<string>,
+	options?: { pinnedIndexPath?: string },
+): string | undefined {
+	if (topicIds.length === 0) return undefined;
+	let prefix = 'Factory knowledge topics (retrieve via bootstrap_read_input({ kind: "knowledge", topic: "<id>" })): ';
+	if (options?.pinnedIndexPath) {
+		const candidatePrefix = `Factory knowledge topics (read ${options.pinnedIndexPath} for shard paths): `;
+		prefix = Buffer.byteLength(`${candidatePrefix}(${topicIds.length} topic(s))`, "utf8") <= KNOWLEDGE_DIRECTORY_MAX_BYTES
+			? candidatePrefix
+			: "Factory knowledge topics (read pinned factory-knowledge/index.json in session dir for shard paths): ";
+	}
+	const included: string[] = [];
+	for (let i = 0; i < topicIds.length; i++) {
+		const nextIncluded = [...included, topicIds[i]!];
+		const remaining = topicIds.length - i - 1;
+		const suffix = remaining > 0 ? ` (+${remaining} more)` : "";
+		const candidate = `${prefix}${nextIncluded.join(", ")}${suffix}`;
+		if (Buffer.byteLength(candidate, "utf8") <= KNOWLEDGE_DIRECTORY_MAX_BYTES) {
+			included.push(topicIds[i]!);
+		} else {
+			break;
+		}
+	}
+	if (included.length === 0) {
+		return `${prefix}(${topicIds.length} topic(s))`;
+	}
+	return included.length === topicIds.length
+		? `${prefix}${included.join(", ")}`
+		: `${prefix}${included.join(", ")} (+${topicIds.length - included.length} more)`;
 }
