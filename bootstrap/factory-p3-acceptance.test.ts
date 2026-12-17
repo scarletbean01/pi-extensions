@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { join } from "node:path";
 import test from "node:test";
@@ -11,11 +11,8 @@ import { notification, serviceFixture, workerFromConfig } from "./test-support/c
 
 const typeboxUrl = `data:text/javascript,${encodeURIComponent('export const Type = new Proxy({}, {get: (_, name) => (...args) => ({kind: name, args})});')}`;
 registerHooks({ resolve(specifier, _context, next) {
-	return specifier === "@sinclair/typebox" ? { url: typeboxUrl, shortCircuit: true } : next(specifier, contextOrNext(_context));
+	return specifier === "@sinclair/typebox" ? { url: typeboxUrl, shortCircuit: true } : next(specifier, _context);
 } });
-function contextOrNext(context: unknown) {
-	return context as any;
-}
 const { default: registerBootstrap } = await import("../bootstrap.ts");
 
 const factoryModel = { provider: "test-provider", id: "factory-model", thinkingLevel: "medium" as const };
@@ -191,9 +188,16 @@ test("P3 end-to-end acceptance: knowledge pinning, root retrieval, mid-run immut
 	}
 	writeFileSync(join(knowledgeDir, "index.json"), JSON.stringify({ version: 1, topics: overCapTopics }));
 	ops({ action: "submit", factory_id: fac.factory_id, reference: "p3-sub-overcap", brief: "Should fail closed", authority });
+	const sessionsBeforeOvercap = readdirSync(join(fx.cwd, ".pi", "agent-sessions"));
 	await assert.rejects(
 		() => ops({ action: "launch", factory_id: fac.factory_id, authority }),
 		/exceeds maximum 32/,
+	);
+	assert.deepEqual(readdirSync(join(fx.cwd, ".pi", "agent-sessions")), sessionsBeforeOvercap, "over-cap launch must not create a session directory or manifest");
+	const overcapInspect = ops({ action: "inspect", factory_id: fac.factory_id, authority });
+	assert.ok(
+		overcapInspect.queue?.some((item: any) => item.reference === "p3-sub-overcap" && item.disposition === "queued"),
+		"over-cap launch must leave the submitted input queued",
 	);
 
 	// 6. Propose a constraint and verify held-out checks run only from interactive /factory review-proposal.
