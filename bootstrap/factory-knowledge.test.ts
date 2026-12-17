@@ -642,3 +642,41 @@ test("formatAuthoritativeBriefWithMeta includes a <=512B topic-ID directory line
 	assert.equal(withoutKnowledge.readInputActive, false, "absent knowledge must not activate bootstrap_read_input on isolated root");
 	assert.doesNotMatch(withoutKnowledge.text, /Factory knowledge topics/);
 });
+
+test("formatAuthoritativeBriefWithMeta retrievalChannel=file points delegates at pinned session index without bootstrap_read_input", async t => {
+	const f = serviceFixture(t, ["worker"]);
+	const knowledgeDir = join(f.cwd, ".pi", "factory-knowledge");
+	mkdirSync(knowledgeDir, { recursive: true });
+	writeFileSync(join(knowledgeDir, "arch.md"), "SECRET_DELEGATE_SHARD_TEXT\n", "utf8");
+	writeFileSync(join(knowledgeDir, "index.json"), JSON.stringify({ version: 1, topics: [{ id: "arch", path: "arch.md" }] }));
+
+	const run = await f.service.generate({
+		topology: "team",
+		task: "A".repeat(4000),
+		project_cwd: f.cwd,
+		request_id: "brief-delegate-1",
+		collaboration_mode: "independent",
+		agents: [{ node_id: "scout", persona: "worker", sub_task: "Scout repo" }],
+	}, testModel);
+	const cfg = readJson<any>(join(run.session_dir, "a1-scout.config.json"));
+
+	const delegateBrief = formatAuthoritativeBriefWithMeta(cfg, undefined, undefined, { retrievalChannel: "file" });
+	assert.doesNotMatch(delegateBrief.text, /bootstrap_read_input/, "delegate brief must not advertise unavailable bootstrap_read_input");
+	assert.doesNotMatch(delegateBrief.text, /SECRET_DELEGATE_SHARD_TEXT/, "delegate brief must never include shard content");
+	assert.doesNotMatch(delegateBrief.text, /\.pi\/factory-knowledge/, "delegate brief must never point at live .pi/factory-knowledge");
+	const expectedPinnedIndex = join(run.session_dir, "factory-knowledge", "index.json");
+	const dirLines = delegateBrief.text.split("\n").filter(line => line.startsWith("Factory knowledge topics"));
+	assert.equal(dirLines.length, 1);
+	assert.ok(Buffer.byteLength(dirLines[0]!, "utf8") <= 512);
+	assert.ok(dirLines[0]!.includes(expectedPinnedIndex), `expected pinned index path ${expectedPinnedIndex} in ${dirLines[0]}`);
+	assert.ok(dirLines[0]!.includes("arch"));
+	assert.match(delegateBrief.text, /\[Truncated\. Retrieve full input from the read-only task input file\.\]/);
+
+	// Even with an unusually long session_dir path, the directory line stays <= 512 UTF-8 bytes.
+	const longSessionCfg = { ...cfg, session_dir: `/tmp/${"deep-dir/".repeat(55)}session` };
+	const longBrief = formatAuthoritativeBriefWithMeta(longSessionCfg, undefined, undefined, { retrievalChannel: "file" });
+	const longDirLines = longBrief.text.split("\n").filter(line => line.startsWith("Factory knowledge topics"));
+	assert.equal(longDirLines.length, 1);
+	assert.ok(Buffer.byteLength(longDirLines[0]!, "utf8") <= 512, `long-path directory line (${Buffer.byteLength(longDirLines[0]!, "utf8")}B) must stay <= 512B`);
+	assert.doesNotMatch(longBrief.text, /bootstrap_read_input/);
+});

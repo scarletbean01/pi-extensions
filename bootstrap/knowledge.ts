@@ -580,10 +580,21 @@ export function readPinnedKnowledgeShard(
 /**
  * Format a single bounded topic-ID directory line (<= 512 UTF-8 bytes) for the shared run brief.
  * Returns `undefined` when `topicIds` is empty.
+ * When `options.pinnedIndexPath` is set (delegate nodes without `bootstrap_read_input`), renders a
+ * file-based retrieval instruction pointing at the pinned session copy instead of `bootstrap_read_input`.
  */
-export function formatKnowledgeDirectoryLine(topicIds: ReadonlyArray<string>): string | undefined {
+export function formatKnowledgeDirectoryLine(
+	topicIds: ReadonlyArray<string>,
+	options?: { pinnedIndexPath?: string },
+): string | undefined {
 	if (topicIds.length === 0) return undefined;
-	const prefix = 'Factory knowledge topics (retrieve via bootstrap_read_input({ kind: "knowledge", topic: "<id>" })): ';
+	let prefix = 'Factory knowledge topics (retrieve via bootstrap_read_input({ kind: "knowledge", topic: "<id>" })): ';
+	if (options?.pinnedIndexPath) {
+		const candidatePrefix = `Factory knowledge topics (read ${options.pinnedIndexPath} for shard paths): `;
+		prefix = Buffer.byteLength(`${candidatePrefix}(${topicIds.length} topic(s))`, "utf8") <= KNOWLEDGE_DIRECTORY_MAX_BYTES
+			? candidatePrefix
+			: "Factory knowledge topics (read pinned factory-knowledge/index.json in session dir for shard paths): ";
+	}
 	const included: string[] = [];
 	for (let i = 0; i < topicIds.length; i++) {
 		const nextIncluded = [...included, topicIds[i]!];
