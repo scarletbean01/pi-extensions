@@ -2,7 +2,7 @@
  * Held-out checks for `/factory review-proposal`: human-declared commands run on explicit request.
  * Changes to the checkout are detected by snapshots, not prevented. This is not a sandbox.
  */
-import { execFileSync, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { stripVTControlCharacters } from "node:util";
@@ -189,44 +189,18 @@ export async function runHeldOutCheck(request: {
 	}
 }
 
-const GIT_STATUS_TIMEOUT_MS = 5000;
+export const HELD_OUT_CHECK_CONFIG_ADVISORY =
+	"WARNING: .pi/bootstrap.json is checkout-controlled and may have been modified; verify the full command before running.";
 
-export function heldOutCheckConfigWarning(checkout: string): string | undefined {
-	try {
-		const status = execFileSync(
-			"git",
-			[
-				"-c", "core.fsmonitor=false",
-				"-c", "core.untrackedCache=false",
-				"status",
-				"--porcelain",
-				"--untracked-files=all",
-				"--ignored",
-				"--",
-				"./.pi/bootstrap.json",
-			],
-			{
-				cwd: checkout,
-				encoding: "utf8",
-				timeout: GIT_STATUS_TIMEOUT_MS,
-				env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" },
-				stdio: ["ignore", "pipe", "ignore"],
-			},
-		).trim();
-		if (status.length > 0) {
-			return "WARNING: .pi/bootstrap.json has uncommitted or untracked changes in git; verify the full command before running.";
-		}
-	} catch {
-		// Not a git repository or git unavailable; skip git-diff warning.
-	}
-	return undefined;
+export function heldOutCheckConfigWarning(_checkout?: string): string {
+	return HELD_OUT_CHECK_CONFIG_ADVISORY;
 }
 
 export function formatHeldOutCheckConfirmDetail(check: HeldOutCheck, checkout: string): string {
 	const fullArgv = sanitizeExcerptControlChars(JSON.stringify(check.argv));
 	const warning = heldOutCheckConfigWarning(checkout);
 	return [
-		...(warning ? [warning] : []),
+		warning,
 		`Check: ${check.name}`,
 		`Checkout: ${checkout}`,
 		`Timeout: ${check.timeoutMs}ms`,

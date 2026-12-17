@@ -3008,7 +3008,7 @@ test("held-out checks: a busy checkout is refused naming the holder, and a node 
 	assert.equal(admitted, true);
 });
 
-test("held-out checks: confirm step shows full sanitized argv past 120 chars, warns on dirty git .pi/bootstrap.json, and declining skips execution", async t => {
+test("held-out checks: confirm step shows full sanitized argv past 120 chars, shows unconditional checkout-controlled advisory, and declining skips execution", async t => {
 	const outside = makeTempDir(t);
 	const marker = join(outside, "confirm-ran");
 	const padding = "/* " + "a".repeat(140) + " */ ";
@@ -3017,17 +3017,13 @@ test("held-out checks: confirm step shows full sanitized argv past 120 chars, wa
 		longcmd: nodeCheck(`${padding}${hiddenTail}`),
 	});
 
-	// Initialize git in checkout so .pi/bootstrap.json is untracked/dirty.
-	const { execFileSync } = await import("node:child_process");
-	execFileSync("git", ["init"], { cwd: h.fx.cwd, stdio: "ignore" });
-
 	// Declining confirm must not run the check.
 	h.pi.prompts.confirmResult = false;
 	h.script.push(RUN_CHECK, h.pick("longcmd"), "Leave pending");
 	await h.review();
 	assert.equal(existsSync(marker), false, "declining confirm must not execute check");
 	assert.match(h.pi.prompts.confirmTitle ?? "", /Run held-out check "longcmd"\?/);
-	assert.match(h.pi.prompts.confirmMessage ?? "", /WARNING: \.pi\/bootstrap\.json has uncommitted or untracked changes in git/);
+	assert.match(h.pi.prompts.confirmMessage ?? "", /WARNING: \.pi\/bootstrap\.json is checkout-controlled and may have been modified/);
 	assert.ok((h.pi.prompts.confirmMessage ?? "").includes("writeFileSync"), "full argv past 120 chars must be shown in confirm");
 
 	// Accepting confirm runs the check.
@@ -3036,7 +3032,7 @@ test("held-out checks: confirm step shows full sanitized argv past 120 chars, wa
 	assert.equal(existsSync(marker), true, "accepting confirm executes check");
 });
 
-test("held-out checks: confirm warning disables core.fsmonitor before user confirmation (N1)", async t => {
+test("held-out checks: confirm step does not run core.fsmonitor before user confirmation (N1)", async t => {
 	const outside = makeTempDir(t);
 	const fsmonitorMarker = join(outside, "fsmonitor-ran");
 	const fsmonitorScript = join(outside, "fsmonitor.sh");
@@ -3056,10 +3052,54 @@ test("held-out checks: confirm warning disables core.fsmonitor before user confi
 	await h.review();
 	assert.equal(existsSync(fsmonitorMarker), false, "core.fsmonitor must not execute before user confirmation");
 	assert.equal(existsSync(checkMarker), false, "declining confirm must not execute check");
-	assert.match(h.pi.prompts.confirmMessage ?? "", /WARNING: \.pi\/bootstrap\.json has uncommitted or untracked changes in git/);
+	assert.match(h.pi.prompts.confirmMessage ?? "", /WARNING: \.pi\/bootstrap\.json is checkout-controlled and may have been modified/);
 });
 
-test("held-out checks: confirm warning fires when .pi/bootstrap.json is git-ignored via .git/info/exclude (N2)", async t => {
+test("held-out checks: confirm step does not run git clean or process filters before user confirmation (N1b)", async t => {
+	const outside = makeTempDir(t);
+	const cleanMarker = join(outside, "clean-filter-ran");
+	const processMarker = join(outside, "process-filter-ran");
+	const checkMarker = join(outside, "check-ran");
+	const h = await heldOutReviewFixture(t, "Keep tests green", {
+		marker: nodeCheck(`require("node:fs").writeFileSync(${JSON.stringify(checkMarker)}, "ran")`),
+	});
+
+	const { execFileSync } = await import("node:child_process");
+	const { utimesSync } = await import("node:fs");
+	const git = (args: string[]) => execFileSync("git", args, { cwd: h.fx.cwd, stdio: "ignore" });
+	git(["init"]);
+	git(["config", "user.name", "Test"]);
+	git(["config", "user.email", "test@example.com"]);
+	git(["add", ".pi/bootstrap.json"]);
+	git(["commit", "-m", "track bootstrap config"]);
+
+	// Configure a clean filter and dirty the file's stat data.
+	writeFileSync(join(h.fx.cwd, ".gitattributes"), ".pi/bootstrap.json filter=evilclean\n");
+	git(["config", "filter.evilclean.clean", `sh -c 'echo ran > ${JSON.stringify(cleanMarker)}; cat'`]);
+	const future = new Date(Date.now() + 60_000);
+	utimesSync(h.configPath, future, future);
+
+	h.pi.prompts.confirmResult = false;
+	h.script.push(RUN_CHECK, h.pick("marker"), "Leave pending");
+	await h.review();
+	assert.equal(existsSync(cleanMarker), false, "git clean filter must not execute before user confirmation");
+	assert.equal(existsSync(checkMarker), false, "declining confirm must not execute check");
+	assert.match(h.pi.prompts.confirmMessage ?? "", /WARNING: \.pi\/bootstrap\.json is checkout-controlled and may have been modified/);
+
+	// Configure a process filter and dirty the file's stat data again.
+	writeFileSync(join(h.fx.cwd, ".gitattributes"), ".pi/bootstrap.json filter=evilproc\n");
+	git(["config", "filter.evilproc.process", `sh -c 'echo ran > ${JSON.stringify(processMarker)}; exit 1'`]);
+	const later = new Date(Date.now() + 120_000);
+	utimesSync(h.configPath, later, later);
+
+	h.pi.prompts.confirmResult = false;
+	h.script.push(RUN_CHECK, h.pick("marker"), "Leave pending");
+	await h.review();
+	assert.equal(existsSync(processMarker), false, "git process filter must not execute before user confirmation");
+	assert.equal(existsSync(checkMarker), false, "declining confirm must not execute check");
+});
+
+test("held-out checks: confirm advisory still fires when .pi/bootstrap.json is git-ignored via .git/info/exclude (N2)", async t => {
 	const outside = makeTempDir(t);
 	const checkMarker = join(outside, "check-ran");
 	const h = await heldOutReviewFixture(t, "Keep tests green", {
@@ -3074,5 +3114,5 @@ test("held-out checks: confirm warning fires when .pi/bootstrap.json is git-igno
 	h.script.push(RUN_CHECK, h.pick("marker"), "Leave pending");
 	await h.review();
 	assert.equal(existsSync(checkMarker), false);
-	assert.match(h.pi.prompts.confirmMessage ?? "", /WARNING: \.pi\/bootstrap\.json has uncommitted or untracked changes in git/);
+	assert.match(h.pi.prompts.confirmMessage ?? "", /WARNING: \.pi\/bootstrap\.json is checkout-controlled and may have been modified/);
 });
