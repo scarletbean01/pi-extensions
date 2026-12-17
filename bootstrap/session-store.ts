@@ -1,6 +1,7 @@
 /** Durable bootstrap state. Project files are indexed independently of the dispatcher's cwd. */
 import type { InterventionPolicy } from "./intervention.ts";
 import { parseLearnedConstraintsSnapshot, type LearnedConstraintsSnapshot } from "./constraints.ts";
+import { parseFactoryKnowledgeSnapshot, type FactoryKnowledgeSnapshot } from "./knowledge.ts";
 import { parseLaneConfig, type LaneConfig, type RiskLaneAssessment } from "./lanes.ts";
 import { parseReviewPlan, reviewLoopFor, type EscalationPhase, type ReviewPlan } from "./review-plan.ts";
 import { closeSync, constants, existsSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -42,6 +43,11 @@ export const CONSTRAINTS_VERSION = 9;
  * introduced together in ticket 01. No other P2 ticket may add a `WorkerCompletion` or SQLite version bump.
  */
 export const TOKEN_LEDGER_VERSION = COMPLETION_USAGE_VERSION;
+/**
+ * Factory-knowledge record version (v11): adds `factory_knowledge` snapshot pinned at launch.
+ * Batching rule: P3 takes no SQLite change and exactly one manifest/task-input bump (v11).
+ */
+export const KNOWLEDGE_VERSION = 11;
 const READABLE_VERSIONS = [1, 2];
 
 /** Kinds accepted by the current durable record formats. Delegate support is plan-only. */
@@ -258,12 +264,14 @@ export interface BootstrapManifest extends DelegateEnvelope {
 	cleanup_policy?: CleanupPolicy;
 	cleanup_trigger?: "auto";
 	cleanup_at?: string;
-	version: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | typeof DELEGATE_VERSION;
+	version: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | typeof KNOWLEDGE_VERSION | typeof DELEGATE_VERSION;
 	review_plan?: ReviewPlan;
 	/** Frozen project risk-lane globs captured at launch when lanes are configured on a decision run. */
 	lanes?: LaneConfig;
 	/** Frozen project learned-constraints snapshot captured at launch when `.pi/constraints.json` is active. */
 	learned_constraints?: LearnedConstraintsSnapshot;
+	/** Frozen project factory-knowledge snapshot captured at launch when `.pi/factory-knowledge/` is active. */
+	factory_knowledge?: FactoryKnowledgeSnapshot;
 	/** Whether the launch request used the legacy name/sub_task form or explicit nodes. Version 2+ only. */
 	request_form?: "legacy" | "nodes";
 	/** Collaboration mode governing peer Coms activation. Absent on pre-09 records (read as "legacy"). */
@@ -321,12 +329,14 @@ export interface WorkerConfig extends DelegateEnvelope {
 	/** Set only for a factory-managed node its definition opted in to ask a human for direction. */
 	intervention?: InterventionPolicy;
 	submitted_brief?: string;
-	version?: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | typeof DELEGATE_VERSION;
+	version?: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | typeof KNOWLEDGE_VERSION | typeof DELEGATE_VERSION;
 	review_plan?: ReviewPlan;
 	/** Frozen project risk-lane globs captured at launch when lanes are configured on a decision run. */
 	lanes?: LaneConfig;
 	/** Frozen project learned-constraints snapshot captured at launch when `.pi/constraints.json` is active. */
 	learned_constraints?: LearnedConstraintsSnapshot;
+	/** Frozen project factory-knowledge snapshot captured at launch when `.pi/factory-knowledge/` is active. */
+	factory_knowledge?: FactoryKnowledgeSnapshot;
 	/** Source attempt for the active inbound handoff. Derived locally from the review plan. */
 	predecessor_attempt?: number;
 	/** Optional Host backend override for worker fixtures without a manifest. */
@@ -444,7 +454,7 @@ export interface WorkerCompletion extends DelegateEnvelope {
 	runner_kind?: RunnerKind;
 	delegate_evidence?: DelegateEvidence;
 	/** Absent on version 1 records, which carry only the persona-keyed result. */
-	version?: 2 | 5 | 6 | 7 | 8 | 9 | typeof TOKEN_LEDGER_VERSION | typeof DELEGATE_VERSION;
+	version?: 2 | 5 | 6 | 7 | 8 | 9 | typeof TOKEN_LEDGER_VERSION | typeof KNOWLEDGE_VERSION | typeof DELEGATE_VERSION;
 	review_plan?: ReviewPlan;
 	identity?: CompletionIdentity;
 	result: BootstrapResult;
@@ -962,7 +972,7 @@ function checkNodeKindFields(raw: Record<string, unknown>, version: number): Del
 		throw new Error(`Unsupported node kind ${JSON.stringify(kind)}`);
 	}
 	if (kind === "command") {
-		if (version !== COMMAND_VERSION && version !== LANE_VERSION && version !== CONSTRAINTS_VERSION && version !== DELEGATE_VERSION) throw new Error(`Command nodes require record version ${COMMAND_VERSION} (got version ${version})`);
+		if (version !== COMMAND_VERSION && version !== LANE_VERSION && version !== CONSTRAINTS_VERSION && version !== KNOWLEDGE_VERSION && version !== DELEGATE_VERSION) throw new Error(`Command nodes require record version ${COMMAND_VERSION} (got version ${version})`);
 		validateCommandString(raw.command, "command");
 		validateCommandArgs(raw.args, "args");
 		if (raw.working_directory !== undefined) nonEmpty(raw.working_directory, "working_directory");
@@ -1002,7 +1012,7 @@ function checkGraphVersion(version: number, hasJoin: boolean, record: string): v
 }
 
 function checkReviewVersion(raw: Record<string, unknown>, version: number, hasTopology = false): void {
-	if (version === TOKEN_LEDGER_VERSION || version === CONSTRAINTS_VERSION || version === DELEGATE_VERSION) {
+	if (version === TOKEN_LEDGER_VERSION || version === CONSTRAINTS_VERSION || version === KNOWLEDGE_VERSION || version === DELEGATE_VERSION) {
 		if (raw.review_plan !== undefined) parseReviewPlan(raw.review_plan);
 		return;
 	}
@@ -1182,7 +1192,8 @@ function parseManifestFields(raw: unknown, taskId: string): BootstrapManifest {
 	if (!isRecord(raw)) throw new Error(`Invalid bootstrap manifest for "${taskId}"`);
 	if (raw.factory_managed !== undefined) parseFactoryManagedInfo(raw.factory_managed);
 	if (raw.topology === "graph" && (raw.version === 1 || raw.version === 2)) throw new Error(`Unsupported topology ${JSON.stringify(raw.topology)} for "${taskId}"`);
-	const readable = raw.version === CONSTRAINTS_VERSION ? [CONSTRAINTS_VERSION]
+	const readable = raw.version === KNOWLEDGE_VERSION ? [KNOWLEDGE_VERSION]
+		: raw.version === CONSTRAINTS_VERSION ? [CONSTRAINTS_VERSION]
 		: raw.version === LANE_VERSION ? [LANE_VERSION]
 		: raw.version === COMMAND_VERSION ? [COMMAND_VERSION]
 		: raw.version === GRAPH_REVIEW_VERSION ? [GRAPH_REVIEW_VERSION]
@@ -1191,15 +1202,21 @@ function parseManifestFields(raw: unknown, taskId: string): BootstrapManifest {
 		: READABLE_VERSIONS;
 	const version = checkVersion(raw.version, "bootstrap manifest", false, ` for "${taskId}"`, raw.version === DELEGATE_VERSION ? [DELEGATE_VERSION] : readable);
 	checkReviewVersion(raw, version, true);
+	if (raw.factory_knowledge !== undefined) {
+		if (version !== KNOWLEDGE_VERSION && version !== DELEGATE_VERSION) throw new Error(`Factory knowledge requires manifest version ${KNOWLEDGE_VERSION} (got version ${version})`);
+		parseFactoryKnowledgeSnapshot(raw.factory_knowledge, "manifest.factory_knowledge");
+	} else if (version === KNOWLEDGE_VERSION) {
+		throw new Error(`Bootstrap manifest version ${KNOWLEDGE_VERSION} requires factory_knowledge metadata`);
+	}
 	if (raw.learned_constraints !== undefined) {
-		if (version !== CONSTRAINTS_VERSION && version !== DELEGATE_VERSION) throw new Error(`Learned constraints require manifest version ${CONSTRAINTS_VERSION} (got version ${version})`);
+		if (version !== CONSTRAINTS_VERSION && version !== KNOWLEDGE_VERSION && version !== DELEGATE_VERSION) throw new Error(`Learned constraints require manifest version ${CONSTRAINTS_VERSION} (got version ${version})`);
 		parseLearnedConstraintsSnapshot(raw.learned_constraints, "manifest.learned_constraints");
 	} else if (version === CONSTRAINTS_VERSION) {
 		throw new Error(`Bootstrap manifest version ${CONSTRAINTS_VERSION} requires learned_constraints metadata`);
 	}
 	if (raw.lanes !== undefined) {
-		if (version !== LANE_VERSION && version !== CONSTRAINTS_VERSION && version !== DELEGATE_VERSION) throw new Error(`Risk lanes require manifest version ${LANE_VERSION} (got version ${version})`);
-		if (version === CONSTRAINTS_VERSION && raw.review_plan === undefined) {
+		if (version !== LANE_VERSION && version !== CONSTRAINTS_VERSION && version !== KNOWLEDGE_VERSION && version !== DELEGATE_VERSION) throw new Error(`Risk lanes require manifest version ${LANE_VERSION} (got version ${version})`);
+		if ((version === CONSTRAINTS_VERSION || version === KNOWLEDGE_VERSION) && raw.review_plan === undefined) {
 			throw new Error("Risk lanes require review_plan configuration");
 		}
 		parseLaneConfig(raw.lanes);
@@ -1335,7 +1352,8 @@ export function parseWorkerConfig(raw: unknown): WorkerConfig {
 		throw new Error("Invalid bootstrap child submitted_brief");
 	}
 	if (raw.topology === "graph" && (raw.version === undefined || raw.version === 1 || raw.version === 2)) throw new Error(`Unsupported worker topology ${JSON.stringify(raw.topology)}`);
-	const readable = raw.version === CONSTRAINTS_VERSION ? [CONSTRAINTS_VERSION]
+	const readable = raw.version === KNOWLEDGE_VERSION ? [KNOWLEDGE_VERSION]
+		: raw.version === CONSTRAINTS_VERSION ? [CONSTRAINTS_VERSION]
 		: raw.version === LANE_VERSION ? [LANE_VERSION]
 		: raw.version === COMMAND_VERSION ? [COMMAND_VERSION]
 		: raw.version === GRAPH_REVIEW_VERSION ? [GRAPH_REVIEW_VERSION]
@@ -1344,15 +1362,21 @@ export function parseWorkerConfig(raw: unknown): WorkerConfig {
 		: READABLE_VERSIONS;
 	const version = checkVersion(raw.version, "bootstrap worker configuration", true, "", raw.version === DELEGATE_VERSION ? [DELEGATE_VERSION] : readable);
 	checkReviewVersion(raw, version, true);
+	if (raw.factory_knowledge !== undefined) {
+		if (version !== KNOWLEDGE_VERSION && version !== DELEGATE_VERSION) throw new Error(`Factory knowledge requires worker configuration version ${KNOWLEDGE_VERSION} (got version ${version})`);
+		parseFactoryKnowledgeSnapshot(raw.factory_knowledge, "worker_config.factory_knowledge");
+	} else if (version === KNOWLEDGE_VERSION) {
+		throw new Error(`Worker configuration version ${KNOWLEDGE_VERSION} requires factory_knowledge metadata`);
+	}
 	if (raw.learned_constraints !== undefined) {
-		if (version !== CONSTRAINTS_VERSION && version !== DELEGATE_VERSION) throw new Error(`Learned constraints require worker configuration version ${CONSTRAINTS_VERSION} (got version ${version})`);
+		if (version !== CONSTRAINTS_VERSION && version !== KNOWLEDGE_VERSION && version !== DELEGATE_VERSION) throw new Error(`Learned constraints require worker configuration version ${CONSTRAINTS_VERSION} (got version ${version})`);
 		parseLearnedConstraintsSnapshot(raw.learned_constraints, "worker_config.learned_constraints");
 	} else if (version === CONSTRAINTS_VERSION) {
 		throw new Error(`Worker configuration version ${CONSTRAINTS_VERSION} requires learned_constraints metadata`);
 	}
 	if (raw.lanes !== undefined) {
-		if (version !== LANE_VERSION && version !== CONSTRAINTS_VERSION && version !== DELEGATE_VERSION) throw new Error(`Risk lanes require worker configuration version ${LANE_VERSION} (got version ${version})`);
-		if (version === CONSTRAINTS_VERSION && raw.review_plan === undefined) {
+		if (version !== LANE_VERSION && version !== CONSTRAINTS_VERSION && version !== KNOWLEDGE_VERSION && version !== DELEGATE_VERSION) throw new Error(`Risk lanes require worker configuration version ${LANE_VERSION} (got version ${version})`);
+		if ((version === CONSTRAINTS_VERSION || version === KNOWLEDGE_VERSION) && raw.review_plan === undefined) {
 			throw new Error("Risk lanes require review_plan configuration");
 		}
 		parseLaneConfig(raw.lanes);
@@ -1406,9 +1430,12 @@ export interface CompletionExpectation {
 	version?: number;
 }
 
-/** Expected result record version (10 when carrying token usage, 9 for learned-constraints runs, 8 for risk-lane decision runs, 7 for command-node runs, 6 for graph decisions, 5 for chain reviews). */
-export function expectedResultVersion(record: { version?: number; learned_constraints?: LearnedConstraintsSnapshot; lanes?: LaneConfig; kind?: NodeKind; topology?: Topology; review_plan?: Pick<ReviewPlan, "loops">; pane_manifest?: ReadonlyArray<{ kind?: NodeKind }>; roster?: ReadonlyArray<{ kind?: NodeKind }> }): number | undefined {
+/** Expected result record version (11 for factory-knowledge runs, 10 when carrying token usage, 9 for learned-constraints runs, 8 for risk-lane decision runs, 7 for command-node runs, 6 for graph decisions, 5 for chain reviews). */
+export function expectedResultVersion(record: { version?: number; factory_knowledge?: FactoryKnowledgeSnapshot; learned_constraints?: LearnedConstraintsSnapshot; lanes?: LaneConfig; kind?: NodeKind; topology?: Topology; review_plan?: Pick<ReviewPlan, "loops">; pane_manifest?: ReadonlyArray<{ kind?: NodeKind }>; roster?: ReadonlyArray<{ kind?: NodeKind }> }): number | undefined {
 	if (record.version === DELEGATE_VERSION || record.kind === "delegate") return DELEGATE_VERSION;
+	if (record.version === KNOWLEDGE_VERSION || record.factory_knowledge !== undefined) {
+		return KNOWLEDGE_VERSION;
+	}
 	if (record.version === CONSTRAINTS_VERSION || record.learned_constraints !== undefined) {
 		return CONSTRAINTS_VERSION;
 	}
@@ -1469,6 +1496,7 @@ export function parseCompletion(raw: unknown, expected: CompletionExpectation): 
 	const readable = expectedCmdVersion !== undefined
 		? (expected.kind === "command" ? [expectedCmdVersion] : [expectedCmdVersion, TOKEN_LEDGER_VERSION])
 		: raw.version === TOKEN_LEDGER_VERSION ? [TOKEN_LEDGER_VERSION]
+		: raw.version === KNOWLEDGE_VERSION ? [KNOWLEDGE_VERSION]
 		: raw.version === CONSTRAINTS_VERSION ? [CONSTRAINTS_VERSION]
 		: raw.version === LANE_VERSION ? [LANE_VERSION]
 		: raw.version === COMMAND_VERSION ? [COMMAND_VERSION]
@@ -1575,7 +1603,9 @@ export function completionRecord(config: WorkerConfig, result: BootstrapResult, 
 		};
 	}
 	return {
-		version: (config.version === CONSTRAINTS_VERSION || config.learned_constraints !== undefined)
+		version: (config.version === KNOWLEDGE_VERSION || config.factory_knowledge !== undefined)
+			? KNOWLEDGE_VERSION
+			: (config.version === CONSTRAINTS_VERSION || config.learned_constraints !== undefined)
 			? CONSTRAINTS_VERSION
 			: (config.version === LANE_VERSION || (config.lanes !== undefined && config.review_plan !== undefined))
 			? LANE_VERSION

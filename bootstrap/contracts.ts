@@ -8,6 +8,7 @@ import {
 	type BootstrapResult, type CompletionExpectation, type CompletionIdentity, type NodeKind, type WorkerCompletion, type WorkerConfig,
 } from "./session-store.ts";
 import { CONSTRAINT_ID_PATTERN, CONSTRAINTS_BRIEF_ITEM_MAX_BYTES, CONSTRAINTS_BRIEF_MAX_BYTES, type LearnedConstraintsSummary } from "./constraints.ts";
+import { KNOWLEDGE_TOPIC_ID_PATTERN, type FactoryKnowledgeSummary } from "./knowledge.ts";
 import { requiredChecksOf } from "./evidence.ts";
 import { formatStructuredFindingsPreview, formatStructuredReviewContractInstructions, parseStructuredFindings, validateBoundReviewCompletion, type StructuredReviewFinding } from "./structured-review.ts";
 import { evaluateNodeVerification } from "./verification.ts";
@@ -80,6 +81,7 @@ export interface TaskInputRecord {
 		acceptance_criteria?: string[];
 		constraints?: string[];
 		learned_constraints?: LearnedConstraintsSummary;
+		factory_knowledge?: FactoryKnowledgeSummary;
 		submitted_brief?: string;
 	};
 	assignment: {
@@ -221,6 +223,21 @@ export function parseTaskInput(raw: unknown, expected: CompletionExpectation): T
 		}
 		if (!Array.isArray(lc.used_ids) || lc.used_ids.some(id => typeof id !== "string" || !CONSTRAINT_ID_PATTERN.test(id))) {
 			throw new Error("task input brief.learned_constraints.used_ids must be an array of constraint IDs");
+		}
+	}
+	if (isRecord(rec.brief) && rec.brief.factory_knowledge !== undefined) {
+		const fk = rec.brief.factory_knowledge;
+		if (!isRecord(fk)) throw new Error("task input brief.factory_knowledge must be an object");
+		for (const key of Object.keys(fk)) {
+			if (key !== "digest" && key !== "topic_ids") {
+				throw new Error(`task input brief.factory_knowledge has unknown key ${JSON.stringify(key)}`);
+			}
+		}
+		if (typeof fk.digest !== "string" || !/^[0-9a-f]{64}$/.test(fk.digest)) {
+			throw new Error("task input brief.factory_knowledge.digest must be a 64-character hex SHA-256");
+		}
+		if (!Array.isArray(fk.topic_ids) || fk.topic_ids.some(id => typeof id !== "string" || !KNOWLEDGE_TOPIC_ID_PATTERN.test(id))) {
+			throw new Error("task input brief.factory_knowledge.topic_ids must be an array of topic IDs");
 		}
 	}
 	const typed = rec as unknown as TaskInputRecord;
