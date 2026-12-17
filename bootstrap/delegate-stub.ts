@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { enrichArtifactsWithProvenance, formatAuthoritativeBriefWithMeta, formatDelegateReadOnlyRecordsBlock, formatPeerDataSection, resolvedOutboundEdges, truncateUtf8, validateArtifactHashes, validateOutputContract, type ArtifactMetadata } from "./contracts.ts";
 import { requiredChecksOf } from "./evidence.ts";
 import { activeKey, sourceKey } from "./node-admission.ts";
+import { hasPinnedKnowledge } from "./knowledge.ts";
 import { attemptKey, attemptNumber, reviewLoopFor, reviewVerdict } from "./review-loop.ts";
 import { errorMessage, inboundEdgesOf, type BootstrapResult, type NodeKind } from "./session-store.ts";
 import { buildCommandEnv, discoverDeclaredArtifacts } from "./node-runner-command.ts";
@@ -112,7 +113,7 @@ export function createStubDelegateAdapter(options: StubDelegateAdapterOptions = 
 				{ inbound: inboundEdgesOf(config), outbound: resolvedOutboundEdges(config) },
 				{ retrievalChannel: "file" },
 			).text;
-			const hasKnowledge = (taskInput?.brief.factory_knowledge?.topic_ids.length ?? config.factory_knowledge?.topic_ids.length ?? 0) > 0;
+			const hasKnowledge = hasPinnedKnowledge(config, taskInput);
 			const loop = reviewLoopFor(config.review_plan, config.instance_id);
 			const attempt = attemptNumber(config.attempt_id);
 			const feedback = loop && attempt > 1 && loop.target === config.instance_id

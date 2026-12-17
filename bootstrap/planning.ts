@@ -154,6 +154,7 @@ export interface GenerateRequest {
 	acceptance_criteria?: string[];
 	constraints?: string[];
 	use_learned_constraints?: boolean;
+	use_factory_knowledge?: boolean;
 	collaboration_mode?: string;
 	failure_policy?: string;
 	write_scope_mode?: WriteScopeMode;
@@ -1012,6 +1013,9 @@ export function preparePlan(
 	if (request.use_learned_constraints !== undefined && typeof request.use_learned_constraints !== "boolean") {
 		throw new Error("use_learned_constraints must be a boolean");
 	}
+	if (request.use_factory_knowledge !== undefined && typeof request.use_factory_knowledge !== "boolean") {
+		throw new Error("use_factory_knowledge must be a boolean");
+	}
 	if (!isAbsolute(requiredString(request.project_cwd, "project_cwd"))) throw new Error("project_cwd must be absolute");
 	let cwd: string;
 	try { cwd = realpathSync(request.project_cwd); }
@@ -1094,6 +1098,7 @@ export function preparePlan(
 		cwd,
 		constraints,
 		includeLearnedConstraints: request.use_learned_constraints === true,
+		includeFactoryKnowledge: request.use_factory_knowledge === true,
 	});
 	const learnedConstraints = launchEvidence.learned_constraints;
 	const decisionPlan = planDecisions(request, nodes, projectLimits, globalLimits);
@@ -1928,6 +1933,7 @@ export function prepareFromRetainedDefinition(
 		cwd,
 		constraints,
 		includeLearnedConstraints: true,
+		includeFactoryKnowledge: true,
 	});
 	const learnedConstraints = launchEvidence.learned_constraints;
 	const maxRevisionsCeiling = Math.min(projectLimits.ceilings.maxRevisions ?? Infinity, globalLimits.ceilings.maxRevisions ?? Infinity);

@@ -3007,3 +3007,31 @@ test("held-out checks: a busy checkout is refused naming the holder, and a node 
 	(await node).release();
 	assert.equal(admitted, true);
 });
+
+test("held-out checks: confirm step shows full sanitized argv past 120 chars, warns on dirty git .pi/bootstrap.json, and declining skips execution", async t => {
+	const outside = makeTempDir(t);
+	const marker = join(outside, "confirm-ran");
+	const padding = "/* " + "a".repeat(140) + " */ ";
+	const hiddenTail = `require("node:fs").writeFileSync(${JSON.stringify(marker)}, "ran")`;
+	const h = await heldOutReviewFixture(t, "Keep tests green", {
+		longcmd: nodeCheck(`${padding}${hiddenTail}`),
+	});
+
+	// Initialize git in checkout so .pi/bootstrap.json is untracked/dirty.
+	const { execFileSync } = await import("node:child_process");
+	execFileSync("git", ["init"], { cwd: h.fx.cwd, stdio: "ignore" });
+
+	// Declining confirm must not run the check.
+	h.pi.prompts.confirmResult = false;
+	h.script.push(RUN_CHECK, h.pick("longcmd"), "Leave pending");
+	await h.review();
+	assert.equal(existsSync(marker), false, "declining confirm must not execute check");
+	assert.match(h.pi.prompts.confirmTitle ?? "", /Run held-out check "longcmd"\?/);
+	assert.match(h.pi.prompts.confirmMessage ?? "", /WARNING: \.pi\/bootstrap\.json has uncommitted or untracked changes in git/);
+	assert.ok((h.pi.prompts.confirmMessage ?? "").includes("writeFileSync"), "full argv past 120 chars must be shown in confirm");
+
+	// Accepting confirm runs the check.
+	h.pi.prompts.confirmResult = true;
+	await h.runCheck("longcmd");
+	assert.equal(existsSync(marker), true, "accepting confirm executes check");
+});

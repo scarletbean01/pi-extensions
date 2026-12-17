@@ -577,6 +577,20 @@ export function readPinnedKnowledgeShard(
 	return { entry, path: shardPath, buffer };
 }
 
+/** True when either the task input or worker config pins at least one factory knowledge topic. */
+export function hasPinnedKnowledge(
+	config: { factory_knowledge?: { topic_ids: ReadonlyArray<string> } },
+	taskInput?: { brief: { factory_knowledge?: { topic_ids: ReadonlyArray<string> } } },
+): boolean {
+	return (taskInput?.brief.factory_knowledge?.topic_ids.length ?? config.factory_knowledge?.topic_ids.length ?? 0) > 0;
+}
+
+/** Single-line summary of factory knowledge for status, dry-run, and report views. */
+export function formatFactoryKnowledgeSummary(summary: Pick<FactoryKnowledgeSnapshot, "digest" | "topic_ids">): string {
+	const topics = summary.topic_ids.length > 0 ? summary.topic_ids.join(", ") : "none";
+	return `digest ${summary.digest}; topics (${summary.topic_ids.length}): ${topics}`;
+}
+
 /**
  * Format a single bounded topic-ID directory line (<= 512 UTF-8 bytes) for the shared run brief.
  * Returns `undefined` when `topicIds` is empty.

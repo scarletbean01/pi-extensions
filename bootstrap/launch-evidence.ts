@@ -46,10 +46,11 @@ export function resolveLaunchTimeEvidence(params: {
 	cwd: string;
 	constraints?: ReadonlyArray<string>;
 	includeLearnedConstraints: boolean;
+	includeFactoryKnowledge?: boolean;
 }): LaunchTimeEvidence {
 	const learnedConstraints = params.includeLearnedConstraints ? readProjectConstraints(params.cwd) : undefined;
 	checkConstraintsFit(params.constraints, learnedConstraints);
-	const factoryKnowledgeLoaded = readProjectKnowledge(params.cwd);
+	const factoryKnowledgeLoaded = params.includeFactoryKnowledge === true ? readProjectKnowledge(params.cwd) : undefined;
 	const factoryKnowledge = factoryKnowledgeLoaded?.snapshot;
 	const descriptors: PinnedLaunchEvidenceDescriptor[] = [];
 	if (learnedConstraints) {

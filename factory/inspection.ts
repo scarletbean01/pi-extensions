@@ -790,6 +790,12 @@ export function inspectLaunchEvidenceDetail(params: InspectLaunchEvidenceParams)
 							used_ids: [...st.manifest.learned_constraints.used_ids],
 						},
 					} : {}),
+					...(st.manifest.factory_knowledge ? {
+						factory_knowledge: {
+							digest: st.manifest.factory_knowledge.digest,
+							topic_ids: [...st.manifest.factory_knowledge.topic_ids],
+						},
+					} : {}),
 				};
 				const beforeIdentityChecks = attemptUncertainty.length;
 				if (st.manifest.factory_managed) {
