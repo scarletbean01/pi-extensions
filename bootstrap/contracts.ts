@@ -394,6 +394,8 @@ export function formatAuthoritativeBriefWithMeta(
 	const runConstraintsList = formatBoundedList("Constraints", runConstraints, BRIEF_LIST_MAX_BYTES, retrievalHint);
 	if (runConstraintsList.anyTruncated) anyTruncated = true;
 	lines.push(...runConstraintsList.lines);
+	// formatAuthoritativeBriefWithMeta enforces per-field caps rather than an aggregate brief budget;
+	// formatKnowledgeDirectoryLine bounds the directory line to KNOWLEDGE_DIRECTORY_MAX_BYTES (512 B).
 	const knowledgeTopicIds = taskInput?.brief.factory_knowledge?.topic_ids ?? config.factory_knowledge?.topic_ids ?? [];
 	const knowledgeDirLine = formatKnowledgeDirectoryLine(knowledgeTopicIds);
 	if (knowledgeDirLine) lines.push(knowledgeDirLine);
