@@ -8,7 +8,7 @@ import {
 	type BootstrapResult, type CompletionExpectation, type CompletionIdentity, type NodeKind, type WorkerCompletion, type WorkerConfig,
 } from "./session-store.ts";
 import { CONSTRAINT_ID_PATTERN, CONSTRAINTS_BRIEF_ITEM_MAX_BYTES, CONSTRAINTS_BRIEF_MAX_BYTES, type LearnedConstraintsSummary } from "./constraints.ts";
-import { KNOWLEDGE_TOPIC_ID_PATTERN, type FactoryKnowledgeSummary } from "./knowledge.ts";
+import { formatKnowledgeDirectoryLine, KNOWLEDGE_TOPIC_ID_PATTERN, readPinnedKnowledgeShard, type FactoryKnowledgeSummary } from "./knowledge.ts";
 import { requiredChecksOf } from "./evidence.ts";
 import { formatStructuredFindingsPreview, formatStructuredReviewContractInstructions, parseStructuredFindings, validateBoundReviewCompletion, type StructuredReviewFinding } from "./structured-review.ts";
 import { evaluateNodeVerification } from "./verification.ts";
@@ -394,6 +394,9 @@ export function formatAuthoritativeBriefWithMeta(
 	const runConstraintsList = formatBoundedList("Constraints", runConstraints, BRIEF_LIST_MAX_BYTES, retrievalHint);
 	if (runConstraintsList.anyTruncated) anyTruncated = true;
 	lines.push(...runConstraintsList.lines);
+	const knowledgeTopicIds = taskInput?.brief.factory_knowledge?.topic_ids ?? config.factory_knowledge?.topic_ids ?? [];
+	const knowledgeDirLine = formatKnowledgeDirectoryLine(knowledgeTopicIds);
+	if (knowledgeDirLine) lines.push(knowledgeDirLine);
 
 	// Node-static assignment (invariant across all attempts of this node).
 	if (config.version !== 1) {
@@ -447,10 +450,12 @@ export function formatAuthoritativeBriefWithMeta(
 		lines.push(`Required verification checks: ${requiredChecks.join(", ")}`);
 	}
 	const inbound = staticTopology?.inbound ?? inboundEdgesOf(config);
+	const hasKnowledge = knowledgeTopicIds.length > 0;
 	const readInputActive = inbound.length > 0
 		|| Boolean(reviewLoopFor(config.review_plan, config.instance_id))
 		|| collaborationModeOf(config) !== "independent"
-		|| anyTruncated;
+		|| anyTruncated
+		|| hasKnowledge;
 	if (readInputActive && existsSync(inputPath)) {
 		lines.push(`Full immutable task input: ${inputPath} (retrieve via bootstrap_read_input({ kind: "task_input" }))`);
 	}
@@ -1024,14 +1029,15 @@ function sliceUtf8Range(buf: Buffer, offset = 0, maxBytes = 32_768): { text: str
 
 export function readBoundedInput(params: {
 	config: WorkerConfig;
-	kind: "task_input" | "upstream_index" | "result" | "artifact";
+	kind: "task_input" | "upstream_index" | "result" | "artifact" | "knowledge";
 	node_id?: string;
 	attempt_id?: string;
 	path?: string;
+	topic?: string;
 	offset?: number;
 	max_bytes?: number;
 }) {
-	const { config, kind, node_id, path: relOrAbsPath, offset = 0, max_bytes = 32_768 } = params;
+	const { config, kind, node_id, path: relOrAbsPath, topic, offset = 0, max_bytes = 32_768 } = params;
 	const index = readUpstreamIndex(config.session_dir, config.task_id);
 	if (kind === "task_input") {
 		const target = taskInputPath(config.session_dir, attemptKey(config.review_plan, config.instance_id));
@@ -1105,6 +1111,14 @@ export function readBoundedInput(params: {
 		}
 		const slice = sliceUtf8Range(raw, offset, max_bytes);
 		return { source: resolved, sha256: actualHash, ...slice };
+	}
+	if (kind === "knowledge") {
+		if (!topic || typeof topic !== "string" || !topic.trim()) {
+			throw new Error("topic is required when kind is \"knowledge\"");
+		}
+		const shard = readPinnedKnowledgeShard(config.session_dir, config.factory_knowledge, topic);
+		const slice = sliceUtf8Range(shard.buffer, offset, max_bytes);
+		return { source: shard.path, topic: shard.entry.id, sha256: shard.entry.sha256, ...slice };
 	}
 	throw new Error(`Unsupported kind: ${String(kind)}`);
 }

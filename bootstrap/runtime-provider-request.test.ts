@@ -6,8 +6,9 @@ import { createServer } from "node:net";
 import { delimiter, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildTaskInputRecord, taskInputPath } from "./contracts.ts";
+import { pinFactoryKnowledgeToSession, readProjectKnowledge } from "./knowledge.ts";
 import { BootstrapService, executableOnPath, shellQuote, type GenerateRequest } from "./lifecycle.ts";
-import { atomicJson, delay, readyPath, resultPath, type WorkerConfig } from "./session-store.ts";
+import { atomicJson, delay, KNOWLEDGE_VERSION, readyPath, resultPath, type WorkerConfig } from "./session-store.ts";
 import { createSteeringNoteRecord, readSteeringRecords, steeringClaimPath } from "./steering.ts";
 import { classifyFailure, fakeProviderExtensionSource, gate, isolatedPiEnvironment, probeCommand, runSupervised, spawnGroup, startFakeProvider, type Capability } from "./test-harness.ts";
 import { captureProviderRequest, providerRequestCapture, readProviderRequest } from "./test-support/capture-provider-request.ts";
@@ -430,6 +431,51 @@ test("isolated independent root node exposes only persona tools plus bootstrap_c
 		.filter((name): name is string => typeof name === "string");
 	assert.deepEqual(wireToolNames, ["read", "bootstrap_complete"]);
 	assert.doesNotMatch(systemPrompt, /bootstrap_read_input/);
+	assert.deepEqual(iso.homeLeaks(), []);
+});
+
+test("isolated independent root node with pinned factory knowledge exposes bootstrap_read_input on real Pi wire payload without shard text in systemPrompt", { timeout: 45_000 }, async t => {
+	const fixture = await setupCapture(t);
+	if (!fixture) return;
+	const { iso, config } = fixture;
+	mkdirSync(join(iso.root, ".pi", "factory-knowledge"), { recursive: true });
+	writeFileSync(join(iso.root, ".pi", "factory-knowledge", "arch.md"), "SECRET_WIRE_SHARD_CONTENT\n", "utf8");
+	writeFileSync(join(iso.root, ".pi", "factory-knowledge", "index.json"), JSON.stringify({
+		version: 1,
+		topics: [{ id: "arch", path: "arch.md", summary: "Architecture" }],
+	}));
+	const loaded = readProjectKnowledge(iso.root)!;
+	pinFactoryKnowledgeToSession(iso.sessionDir, loaded, false);
+
+	const rootWithKnowledge: WorkerConfig = {
+		...config,
+		version: KNOWLEDGE_VERSION,
+		collaboration_mode: "independent",
+		task: "Short task",
+		sub_task: "Review the patch.",
+		factory_knowledge: loaded.snapshot,
+	};
+	atomicJson(taskInputPath(iso.sessionDir, rootWithKnowledge.instance_id), buildTaskInputRecord({
+		identity: {
+			run_id: rootWithKnowledge.task_id,
+			node_id: rootWithKnowledge.node_id,
+			persona_name: rootWithKnowledge.persona_name,
+			attempt_id: rootWithKnowledge.attempt_id ?? rootWithKnowledge.instance_id,
+			instance_id: rootWithKnowledge.instance_id,
+		},
+		brief: {
+			task: "Short task",
+			factory_knowledge: { digest: loaded.snapshot.digest, topic_ids: loaded.snapshot.topic_ids },
+		},
+		assignment: { sub_task: "Review the patch." },
+	}));
+	const { payload, systemPrompt } = await captureProviderRequest(iso, rootWithKnowledge, coms);
+	const wireToolNames = ((payload as { tools?: Array<{ function?: { name?: string } }> }).tools ?? [])
+		.map(tool => tool.function?.name)
+		.filter((name): name is string => typeof name === "string");
+	assert.deepEqual(wireToolNames, ["read", "bootstrap_complete", "bootstrap_read_input"]);
+	assert.match(systemPrompt, /Factory knowledge topics/);
+	assert.doesNotMatch(systemPrompt, /SECRET_WIRE_SHARD_CONTENT/);
 	assert.deepEqual(iso.homeLeaks(), []);
 });
 

@@ -6,13 +6,14 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { atomicJson, completionRecord, delay, dispositionPath, parseWorkerReady, readJson, readyPath, resultPath, type Disposition, type WorkerCompletion, type WorkerConfig } from "./session-store.ts";
+import { atomicJson, completionRecord, delay, dispositionPath, KNOWLEDGE_VERSION, parseWorkerReady, readJson, readyPath, resultPath, type Disposition, type WorkerCompletion, type WorkerConfig } from "./session-store.ts";
 import { buildTaskInputRecord, parseTaskInput, taskInputPath } from "./contracts.ts";
 import { formatPaneWakeLine, handoffClaimPath, handoffOfferPath, handoffRejectionsPath, inputDigest, markHandoffQueued, offerHandoff } from "./handoff.ts";
 import { HEARTBEAT_STALE_MS, writeCancelRecord, claimOutcome, type ProgressSnapshot } from "./cancellation.ts";
 import { hasLiveChainCheckoutWait, liveCheckoutAdmissionWait } from "./node-admission.ts";
 import { publishFailFast } from "./ownership.ts";
 import { beginVerificationCheck, finishVerificationCheck, verificationPath } from "./verification.ts";
+import { pinFactoryKnowledgeToSession, readProjectKnowledge } from "./knowledge.ts";
 
 // Pi supplies TypeBox at runtime. The test host only needs its schema constructors;
 // a separate real-Pi smoke test validates extension loading with the real package.
@@ -1922,7 +1923,7 @@ test("registered Bootstrap tool definitions shrink without changing parameter sc
 	const baselines = [
 		[direct, "bootstrap_complete", "d89920dafbacb709ff71696ecff1a698faacb781505d69d0e09142286f284758", 1954],
 		[managed, "bootstrap_complete", "cbb2f2ff42e5be9b2d2e2e448d2ee9acdeb7ad9db844feef714f6f7bece118d7", 2196], // With direction_conflict.
-		[direct, "bootstrap_read_input", "da498b1e0373cf00e52b4f24da5a328b533783b058652fc672e295ea5ff36f03", 1237],
+		[direct, "bootstrap_read_input", "cd9e277e675d7ca37e308a7c6761f079e4f93d6f45dba87dd52067fff82707e8", 1370],
 		[direct, "bootstrap_verify", "68e13813bee1671acf693d1f8098510c578e13fde767bcd8bab2fe5ea6d6ba0d", 1391],
 		[managed, "bootstrap_request_direction", "0c0a72339e4f322cf1dff183447f55456e5b2f34059bff731a57f83713f621b1", 1179],
 	] as const;
@@ -2615,4 +2616,54 @@ test("reloaded parked loop member rehydrates attempt-1 claims before attempt-2 a
 
 	const ctx2 = await reloaded.hooks.get("context_with_system")!({ messages: [wake1, wake2] });
 	assert.deepEqual(ctx2?.messages, [], "attempt-1 and attempt-2 claimed envelopes must both be filtered after reload while parked");
+});
+
+test("isolated independent root activates bootstrap_read_input for non-empty pinned knowledge and serves only pinned session bytes", async t => {
+	const projectDir = mkdtempSync(join(tmpdir(), "bootstrap-worker-knowledge-proj-"));
+	t.after(() => rmSync(projectDir, { recursive: true, force: true }));
+	mkdirSync(join(projectDir, ".pi", "factory-knowledge"), { recursive: true });
+	const shardBody = "Pinned shard line 1\nPinned shard line 2\n";
+	writeFileSync(join(projectDir, ".pi", "factory-knowledge", "arch.md"), shardBody, "utf8");
+	writeFileSync(join(projectDir, ".pi", "factory-knowledge", "index.json"), JSON.stringify({
+		version: 1,
+		topics: [{ id: "arch", path: "arch.md", summary: "Architecture" }],
+	}));
+	const loaded = readProjectKnowledge(projectDir)!;
+
+	const f = fixture(t, {
+		version: KNOWLEDGE_VERSION,
+		collaboration_mode: "independent",
+		tools: ["read"],
+		task: "Short task",
+		sub_task: "Scout repo",
+		project_cwd: projectDir,
+		factory_knowledge: loaded.snapshot,
+	});
+	pinFactoryKnowledgeToSession(f.root, loaded, false);
+	atomicJson(taskInputPath(f.root, f.config.instance_id), buildTaskInputRecord({
+		identity: { run_id: f.config.task_id, node_id: f.config.node_id, persona_name: f.config.persona_name, attempt_id: f.config.attempt_id!, instance_id: f.config.instance_id },
+		brief: {
+			task: "Short task",
+			factory_knowledge: { digest: loaded.snapshot.digest, topic_ids: loaded.snapshot.topic_ids },
+		},
+		assignment: { sub_task: "Scout repo" },
+		roster: [{ instance_id: f.config.instance_id, node_id: f.config.node_id, persona_name: f.config.persona_name, sub_task: "Scout repo" }],
+	}));
+	await f.start();
+	assert.ok(f.active.includes("bootstrap_read_input"), "isolated root with non-empty pinned knowledge must activate bootstrap_read_input");
+	const started = await f.hooks.get("before_agent_start")!({ systemPrompt: "BASE" });
+	assert.match(started.systemPrompt, /Factory knowledge topics/);
+	assert.doesNotMatch(started.systemPrompt, /Pinned shard line 1/, "knowledge shard text must never enter systemPrompt");
+
+	// Edit live checkout after launch; tool must still serve pinned session copy.
+	writeFileSync(join(projectDir, ".pi", "factory-knowledge", "arch.md"), "LIVE CHECKOUT MUTATION\n", "utf8");
+	const readTool = f.tools.get("bootstrap_read_input");
+	const slice = await readTool.execute("call-k1", { kind: "knowledge", topic: "arch", offset: 0, max_bytes: 19 }, undefined, undefined, f.context);
+	assert.equal(slice.isError, undefined, JSON.stringify(slice));
+	assert.match(slice.content[0].text, /Pinned shard line 1/);
+	assert.doesNotMatch(slice.content[0].text, /LIVE CHECKOUT MUTATION/);
+
+	const unknown = await readTool.execute("call-k2", { kind: "knowledge", topic: "missing-topic" }, undefined, undefined, f.context);
+	assert.equal(unknown.isError, true);
+	assert.match(unknown.content[0].text, /Unknown knowledge topic/i);
 });
