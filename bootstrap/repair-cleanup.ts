@@ -15,6 +15,7 @@ import {
 	type CancelRecord, type ProgressSnapshot,
 } from "./cancellation.ts";
 import { type LearnedConstraintsSummary } from "./constraints.ts";
+import { type FactoryKnowledgeSummary } from "./knowledge.ts";
 import { canonicalJson, type NodeAttemptCount } from "./contracts.ts";
 import { hostBackendOf, type Host, type HostBackendName } from "./host.ts";
 import { prepareFallbackWorkerLaunch, type RegistryEntry } from "./launch.ts";
@@ -1103,6 +1104,7 @@ export interface AutoReportResult {
 	node_counts?: NodeAttemptCount[];
 	node_counts_error?: string;
 	learned_constraints?: LearnedConstraintsSummary;
+	factory_knowledge?: FactoryKnowledgeSummary;
 	steering?: SteeringProjection;
 }
 
@@ -1131,6 +1133,9 @@ export async function autoReport(
 		const nodeCounts = readNodeAttemptCounts(status.manifest);
 		const learnedConstraints = status.manifest.learned_constraints
 			? { digest: status.manifest.learned_constraints.digest, used_ids: [...status.manifest.learned_constraints.used_ids] }
+			: undefined;
+		const factoryKnowledge = status.manifest.factory_knowledge
+			? { digest: status.manifest.factory_knowledge.digest, topic_ids: [...status.manifest.factory_knowledge.topic_ids] }
 			: undefined;
 		const jsonPath = join(status.manifest.session_dir, "report.json");
 		const mdPath = join(status.manifest.session_dir, "report.md");
@@ -1171,6 +1176,7 @@ export async function autoReport(
 					...(nodeCounts.counts ? { node_counts: nodeCounts.counts } : {}),
 					...notice,
 					...(learnedConstraints ? { learned_constraints: learnedConstraints } : {}),
+					...(factoryKnowledge ? { factory_knowledge: factoryKnowledge } : {}),
 					...(status.steering ? { steering: status.steering } : {}),
 				};
 			}
@@ -1184,6 +1190,7 @@ export async function autoReport(
 				...(nodeCounts.counts ? { node_counts: nodeCounts.counts } : {}),
 				...notice,
 				...(learnedConstraints ? { learned_constraints: learnedConstraints } : {}),
+				...(factoryKnowledge ? { factory_knowledge: factoryKnowledge } : {}),
 				...(status.steering ? { steering: status.steering } : {}),
 			};
 		} catch (error) {
@@ -1196,6 +1203,7 @@ export async function autoReport(
 				...(nodeCounts.counts ? { node_counts: nodeCounts.counts } : {}),
 				...notice,
 				...(learnedConstraints ? { learned_constraints: learnedConstraints } : {}),
+				...(factoryKnowledge ? { factory_knowledge: factoryKnowledge } : {}),
 			};
 		}
 	}, undefined, signal);
@@ -1206,10 +1214,10 @@ export async function report(
 	taskId: string,
 	results: Array<Omit<BootstrapResult, "agent_name"> & { agent_name?: string }> | undefined,
 	markdown: boolean,
-	render: (results: ReportEntry[], nodeCounts?: NodeAttemptCount[], nodeCountsError?: string, learnedConstraints?: LearnedConstraintsSummary, steering?: SteeringProjection) => string,
+	render: (results: ReportEntry[], nodeCounts?: NodeAttemptCount[], nodeCountsError?: string, learnedConstraints?: LearnedConstraintsSummary, steering?: SteeringProjection, factoryKnowledge?: FactoryKnowledgeSummary) => string,
 	cwd?: string,
 	signal?: AbortSignal,
-): Promise<{ report_json: string; report_md?: string; results: ReportEntry[]; node_counts?: NodeAttemptCount[]; node_counts_error?: string; learned_constraints?: LearnedConstraintsSummary; steering?: SteeringProjection }> {
+): Promise<{ report_json: string; report_md?: string; results: ReportEntry[]; node_counts?: NodeAttemptCount[]; node_counts_error?: string; learned_constraints?: LearnedConstraintsSummary; factory_knowledge?: FactoryKnowledgeSummary; steering?: SteeringProjection }> {
 	assertDirectRunMutationAllowed(deps, taskId, "bootstrap_report", cwd);
 	return withRunLock(join(deps.store.indexRoot, taskId), async () => {
 		reconcileRun(deps, deps.store.load(taskId, cwd, true), true);
@@ -1220,6 +1228,9 @@ export async function report(
 		const learnedConstraints = status.manifest.learned_constraints
 			? { digest: status.manifest.learned_constraints.digest, used_ids: [...status.manifest.learned_constraints.used_ids] }
 			: undefined;
+		const factoryKnowledge = status.manifest.factory_knowledge
+			? { digest: status.manifest.factory_knowledge.digest, topic_ids: [...status.manifest.factory_knowledge.topic_ids] }
+			: undefined;
 		const collected = assembleReportEntries(status, results);
 		const json = join(status.manifest.session_dir, "report.json");
 		const notice = nodeCounts.error ? { node_counts_error: nodeCounts.error } : {};
@@ -1227,8 +1238,8 @@ export async function report(
 		atomicJson(json, nodeCounts.error ? { results: collected, ...notice } : collected);
 		const mdPath = join(status.manifest.session_dir, "report.md");
 		// Never leave a Markdown report that disagrees with the new report.json.
-		if (markdown) atomicText(mdPath, render(collected, nodeCounts.counts, nodeCounts.error, learnedConstraints, status.steering)); else rmSync(mdPath, { force: true });
-		return { report_json: json, report_md: markdown ? mdPath : undefined, results: collected, ...(nodeCounts.counts ? { node_counts: nodeCounts.counts } : {}), ...notice, ...(learnedConstraints ? { learned_constraints: learnedConstraints } : {}), ...(status.steering ? { steering: status.steering } : {}) };
+		if (markdown) atomicText(mdPath, render(collected, nodeCounts.counts, nodeCounts.error, learnedConstraints, status.steering, factoryKnowledge)); else rmSync(mdPath, { force: true });
+		return { report_json: json, report_md: markdown ? mdPath : undefined, results: collected, ...(nodeCounts.counts ? { node_counts: nodeCounts.counts } : {}), ...notice, ...(learnedConstraints ? { learned_constraints: learnedConstraints } : {}), ...(factoryKnowledge ? { factory_knowledge: factoryKnowledge } : {}), ...(status.steering ? { steering: status.steering } : {}) };
 	}, undefined, signal);
 }
 

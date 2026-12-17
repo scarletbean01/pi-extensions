@@ -1616,6 +1616,7 @@ tracerTest("stub delegate receives pinned knowledge index path, omits bootstrap_
 		topology: "graph",
 		project_cwd: cwd,
 		task: "Use pinned factory knowledge via delegate file path",
+		use_factory_knowledge: true,
 		ready_timeout_ms: 5000,
 		agents: [
 			{ kind: "delegate", node_id: "external", sub_task: "implement with knowledge", delegate: { harness: "claude", revision: "resume" } },

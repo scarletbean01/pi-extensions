@@ -8,8 +8,9 @@ import { fileURLToPath } from "node:url";
 import { piAgentDir } from "./bootstrap/bootstrap-utils.ts";
 import { MissingSteeringSessionError, scrubSteeringNoteText, STEERING_DISPLAY_MAX_CHARS } from "./bootstrap/steering.ts";
 import { constraintsFileSnapshotState, formatLearnedConstraintsSummary, readProjectConstraints } from "./bootstrap/constraints.ts";
+import { formatFactoryKnowledgeSummary } from "./bootstrap/knowledge.ts";
 import { formatRiskLaneSummary } from "./bootstrap/lanes.ts";
-import { formatHeldOutCheckLabel, formatHeldOutCheckResult, readHeldOutChecks, runHeldOutCheck, type HeldOutCheck } from "./bootstrap/held-out-check.ts";
+import { formatHeldOutCheckConfirmDetail, formatHeldOutCheckLabel, formatHeldOutCheckResult, readHeldOutChecks, runHeldOutCheck, type HeldOutCheck } from "./bootstrap/held-out-check.ts";
 import { BootstrapService, MAX_WAIT_MS, type GenerateRequest, type RunStatus } from "./bootstrap/lifecycle.ts";
 import { closestTrustDecision } from "./bootstrap/model-utils.ts";
 import { buildMarkdownReport, formatAgentStates, formatAutomaticCleanup, formatCancelResult, formatLaunch, formatPlan, formatRecovery, formatReportDigest, formatRunList, formatRunOutcome, formatSteeringProjection, reportResultsMatchAgents } from "./bootstrap/reporting.ts";
@@ -1307,6 +1308,12 @@ export default function (pi: ExtensionAPI) {
 						try {
 							const { env: serviceEnv, home: serviceHome } = service.getEnvironment();
 							assertProjectTrusted(ctx, piAgentDir(serviceEnv, serviceHome), checkout, "Held-out check");
+							const confirmed = await ctx.ui.confirm(
+								`Run held-out check "${check.name}"?`,
+								formatHeldOutCheckConfirmDetail(check, checkout),
+							);
+							if (!confirmed) continue;
+							assertLiveAuthority(ctx, authority, capturedBinding);
 							ctx.ui.notify(`Running held-out check "${check.name}" (timeout ${check.timeoutMs}ms)…`, "info");
 							checkEvidence = formatHeldOutCheckResult(await runHeldOutCheck({ checkout, check, proposalId }));
 						} catch (error) {
@@ -1655,6 +1662,7 @@ export default function (pi: ExtensionAPI) {
 		// Read-only: the binding view never resumes management, repairs evidence or substitutes the current version for the bound one.
 		const factory_binding = isManaged ? managedBindingFor(status.manifest) : undefined;
 		const learnedLine = status.manifest.learned_constraints ? `\nLearned constraints: ${formatLearnedConstraintsSummary(status.manifest.learned_constraints)}` : "";
+		const knowledgeLine = status.manifest.factory_knowledge ? `\nFactory knowledge: ${formatFactoryKnowledgeSummary(status.manifest.factory_knowledge)}` : "";
 		const proposalState = proposalsForRun(factory_binding, status.manifest.task_id);
 		const autoReportSection = autoReport
 			? (autoReport.report_error
@@ -1663,6 +1671,7 @@ export default function (pi: ExtensionAPI) {
 					nodeCounts: autoReport.node_counts,
 					nodeCountsError: autoReport.node_counts_error,
 					learnedConstraints: status.manifest.learned_constraints ? undefined : autoReport.learned_constraints,
+					factoryKnowledge: status.manifest.factory_knowledge ? undefined : autoReport.factory_knowledge,
 					steering: status.steering ? undefined : autoReport.steering,
 					omitResults: !autoReport.already_existed || (autoReport.existing_report_fresh === true && reportResultsMatchAgents(autoReport.results, status.agents)),
 				})}`)
@@ -1671,6 +1680,7 @@ export default function (pi: ExtensionAPI) {
 			(status.manifest.status === "error" && status.manifest.error ? `\nRun error: ${status.manifest.error}` : "") +
 			(factory_binding ? `\n${formatFactoryBinding(factory_binding)}` : "") +
 			learnedLine +
+			knowledgeLine +
 			formatProposalSummaryLine(proposalState) +
 			`\n${formatAgentStates(status.agents, status.manifest.topology)}${errors.length ? `\nErrors:\n${errors.map(error => `- ${error}`).join("\n")}` : ""}` +
 			`\n${formatSteeringProjection(status.steering)}\n${formatRunOutcome(status.outcome, status.agents, status.escalation)}\n${next}${autoReportSection}`;
@@ -1916,7 +1926,7 @@ export default function (pi: ExtensionAPI) {
 						...(factory_binding ? [formatFactoryBinding(factory_binding)] : []),
 						...(proposalLine ? [proposalLine] : []),
 						...(report.issues.length ? [`Evidence gaps:\n${report.issues.map(issue => `- ${issue}`).join("\n")}`] : []),
-						formatReportDigest(report.results, { runOutcome: formatRunOutcome(report.outcome, report.agents, report.escalation), escalation: report.escalation, nodeCounts: report.node_counts, learnedConstraints: report.learned_constraints, steering: report.steering }),
+						formatReportDigest(report.results, { runOutcome: formatRunOutcome(report.outcome, report.agents, report.escalation), escalation: report.escalation, nodeCounts: report.node_counts, learnedConstraints: report.learned_constraints, factoryKnowledge: report.factory_knowledge, steering: report.steering }),
 					].join("\n");
 					return response(text, {
 						...publicManifest(report.manifest),
@@ -1953,7 +1963,7 @@ export default function (pi: ExtensionAPI) {
 						}
 					} catch { /* Report was already saved; status check must not fail the response. */ }
 				}
-				return response(`Report saved: ${paths.report_json}${paths.report_md ? ` (+ ${paths.report_md})` : ""}\n${formatReportDigest(paths.results, { nodeCounts: paths.node_counts, nodeCountsError: paths.node_counts_error, learnedConstraints: paths.learned_constraints, steering: paths.steering })}`, { status: "saved", ...paths });
+				return response(`Report saved: ${paths.report_json}${paths.report_md ? ` (+ ${paths.report_md})` : ""}\n${formatReportDigest(paths.results, { nodeCounts: paths.node_counts, nodeCountsError: paths.node_counts_error, learnedConstraints: paths.learned_constraints, factoryKnowledge: paths.factory_knowledge, steering: paths.steering })}`, { status: "saved", ...paths });
 			} catch (error) { return response(errorMessage(error), { status: "error", error: errorMessage(error) }, true); }
 		},
 	});

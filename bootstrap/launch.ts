@@ -36,7 +36,7 @@ import {
 	createDurableDirectoryPath, CURRENT_VERSION, delay, errorMessage,
 	factoryRunPath, GRAPH_REVIEW_VERSION, GRAPH_VERSION, isRecord, JOIN_GRAPH_VERSION, KNOWLEDGE_VERSION, LANE_VERSION,
 	nodeLabel, parseWorkerConfig, parseWorkerReady, processAlive, publishExclusive, readJson, readRegularJsonNoSymlink, readyPath,
-	REVIEW_VERSION, SessionStore, unknownAllowedSkills, withRunLock, workerStartupMessages,
+	resolveRecordVersion, REVIEW_VERSION, SessionStore, unknownAllowedSkills, withRunLock, workerStartupMessages,
 	type AgentLaunch, type BootstrapManifest, type FactoryManagedInfo, type WorkerConfig, type WorkerReady,
 } from "./session-store.ts";
 
@@ -540,19 +540,15 @@ export async function executePreparedLaunch(
 			const runner_kinds = [...new Set(mapped.map(({ node }) => node.kind ?? "agent"))];
 			const activeLanes = decisionPlan || runner_kinds.includes("delegate") ? lanes : undefined;
 			const delegateEnvelope = runner_kinds.includes("delegate") ? { runner_kinds, runner_extensions: DELEGATE_EXTENSIONS } : {};
-			const manifestVersion = runner_kinds.includes("delegate")
-				? DELEGATE_VERSION
-				: factoryKnowledge
-				? KNOWLEDGE_VERSION
-				: learnedConstraints
-				? CONSTRAINTS_VERSION
-				: activeLanes
-				? LANE_VERSION
-				: hasCommandNode
-				? COMMAND_VERSION
-				: reviewPlan
+			const manifestVersion = resolveRecordVersion({
+				hasDelegate: runner_kinds.includes("delegate"),
+				hasKnowledge: Boolean(factoryKnowledge),
+				hasConstraints: Boolean(learnedConstraints),
+				hasLanes: Boolean(activeLanes),
+				hasCommand: hasCommandNode,
+			}) ?? (reviewPlan
 				? (prepared.topology === "graph" ? GRAPH_REVIEW_VERSION : REVIEW_VERSION)
-				: prepared.topology === "graph" ? (hasJoin ? JOIN_GRAPH_VERSION : GRAPH_VERSION) : CURRENT_VERSION;
+				: prepared.topology === "graph" ? (hasJoin ? JOIN_GRAPH_VERSION : GRAPH_VERSION) : CURRENT_VERSION);
 			const manifest: BootstrapManifest = {
 				...(params.factoryManaged ? { factory_managed: params.factoryManaged } : {}),
 				version: manifestVersion, ...(reviewPlan ? { review_plan: reviewPlan } : {}), ...(activeLanes ? { lanes: activeLanes } : {}), ...(learnedConstraints ? { learned_constraints: learnedConstraints } : {}), ...(factoryKnowledge ? { factory_knowledge: factoryKnowledge } : {}), request_form: form, collaboration_mode: collaborationMode, failure_policy: failurePolicy, workspace_strategy: WORKSPACE_STRATEGY, host_backend: host?.backend, ...delegateEnvelope,
@@ -689,11 +685,6 @@ export async function executePreparedLaunch(
 				atomicJson(fallbackSpecPath(sessionDir, targetInstance), boundSpec, durable);
 			}
 			atomicJson(upstreamIndexPath(sessionDir), { version: 2, run_id: taskId, updated_at: new Date().toISOString(), entries: [] }, durable);
-			if (launchEvidence.factory_knowledge_loaded) {
-				pinFactoryKnowledgeToSession(sessionDir, launchEvidence.factory_knowledge_loaded, durable);
-			}
-			// Reserved seam for later memory work to persist launch-time evidence before Host startup (currently before the launch rollback try block).
-			assertLaunchTimeEvidencePinned({ evidence: launchEvidence, manifest, sessionDir });
 			const saveLaunchManifest = (): void => {
 				if (params.factoryManaged) assertManagedLocalManifestIntact(manifest);
 				deps.store.save(manifest, durable);
@@ -738,6 +729,10 @@ export async function executePreparedLaunch(
 				}
 			};
 			try {
+				if (launchEvidence.factory_knowledge_loaded) {
+					pinFactoryKnowledgeToSession(sessionDir, launchEvidence.factory_knowledge_loaded, durable);
+				}
+				assertLaunchTimeEvidencePinned({ evidence: launchEvidence, manifest, sessionDir });
 				const herdrExt = host?.backend === "herdr"
 					? herdrStateExtension(cwd, piAgentDir(deps.env, deps.home))
 					: undefined;

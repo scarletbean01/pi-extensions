@@ -265,7 +265,7 @@ test("v11 manifest, worker config, completion, task input, and launch-evidence s
 		topics: [{ id: "arch", path: "arch.md" }],
 	}));
 
-	const evidence = resolveLaunchTimeEvidence({ cwd, includeLearnedConstraints: false });
+	const evidence = resolveLaunchTimeEvidence({ cwd, includeLearnedConstraints: false, includeFactoryKnowledge: true });
 	assert.ok(evidence.factory_knowledge);
 	assert.ok(evidence.factory_knowledge_loaded);
 	const summary = summarizeLaunchTimeEvidence(evidence);
@@ -432,6 +432,7 @@ test("launch pins factory knowledge into session_dir, keeps mid-run edits invisi
 		task: "With knowledge",
 		project_cwd: f.cwd,
 		request_id: "with-knowledge-1",
+		use_factory_knowledge: true,
 		agents: [
 			{ node_id: "build", persona: "first", sub_task: "Build" },
 			{ node_id: "review", persona: "second", sub_task: "Review" },
@@ -452,6 +453,7 @@ test("launch pins factory knowledge into session_dir, keeps mid-run edits invisi
 		task: "With knowledge after edit",
 		project_cwd: f.cwd,
 		request_id: "with-knowledge-2",
+		use_factory_knowledge: true,
 		agents: [
 			{ node_id: "build", persona: "first", sub_task: "Build" },
 			{ node_id: "review", persona: "second", sub_task: "Review" },
@@ -482,6 +484,7 @@ test("malformed or over-cap knowledge fails launch closed before any Host starts
 			task: "Should fail launch closed",
 			project_cwd: f.cwd,
 			request_id: "fail-closed-knowledge",
+			use_factory_knowledge: true,
 			agents: [{ node_id: "build", persona: "first", sub_task: "Build" }],
 		}, testModel),
 		/exceeds maximum 65536 bytes/,
@@ -513,6 +516,7 @@ test("knowledge composes with learned constraints, Risk lanes, command nodes, an
 		project_cwd: f.cwd,
 		request_id: "composed-v11",
 		use_learned_constraints: true,
+		use_factory_knowledge: true,
 		agents: [
 			{ node_id: "impl", persona: "worker", sub_task: "Implement", write_paths: ["src/a.ts"] },
 			{ node_id: "check", kind: "command", command: "echo", args: ["ok"], depends_on: ["impl"], sub_task: "Check" },
@@ -562,6 +566,7 @@ test("readBoundedInput kind=knowledge serves only pinned session-copy slices, re
 		task: "Read pinned knowledge",
 		project_cwd: f.cwd,
 		request_id: "read-knowledge-1",
+		use_factory_knowledge: true,
 		agents: [{ node_id: "build", persona: "worker", sub_task: "Build" }],
 	}, testModel);
 	const cfg = readJson<any>(join(run.session_dir, "a1-build.config.json"));
@@ -612,6 +617,7 @@ test("formatAuthoritativeBriefWithMeta includes a <=512B topic-ID directory line
 		project_cwd: f.cwd,
 		request_id: "brief-dir-1",
 		collaboration_mode: "independent",
+		use_factory_knowledge: true,
 		agents: [{ node_id: "scout", persona: "worker", sub_task: "Scout repo" }],
 	}, testModel);
 	const cfg = readJson<any>(join(run.session_dir, "a1-scout.config.json"));
@@ -656,6 +662,7 @@ test("formatAuthoritativeBriefWithMeta retrievalChannel=file points delegates at
 		project_cwd: f.cwd,
 		request_id: "brief-delegate-1",
 		collaboration_mode: "independent",
+		use_factory_knowledge: true,
 		agents: [{ node_id: "scout", persona: "worker", sub_task: "Scout repo" }],
 	}, testModel);
 	const cfg = readJson<any>(join(run.session_dir, "a1-scout.config.json"));
@@ -679,4 +686,112 @@ test("formatAuthoritativeBriefWithMeta retrievalChannel=file points delegates at
 	assert.equal(longDirLines.length, 1);
 	assert.ok(Buffer.byteLength(longDirLines[0]!, "utf8") <= 512, `long-path directory line (${Buffer.byteLength(longDirLines[0]!, "utf8")}B) must stay <= 512B`);
 	assert.doesNotMatch(longBrief.text, /bootstrap_read_input/);
+});
+
+test("direct runs without use_factory_knowledge ignore .pi/factory-knowledge (even if invalid) and preserve baseline version/fingerprint", async t => {
+	const f = serviceFixture(t, ["first"]);
+	const knowledgeDir = join(f.cwd, ".pi", "factory-knowledge");
+	mkdirSync(knowledgeDir, { recursive: true });
+	writeFileSync(join(knowledgeDir, "huge.md"), Buffer.alloc(KNOWLEDGE_MAX_SHARD_BYTES + 1, "z"));
+	writeFileSync(join(knowledgeDir, "index.json"), JSON.stringify({
+		version: 1,
+		topics: [{ id: "huge", path: "huge.md" }],
+	}));
+
+	const plan = f.service.plan({
+		topology: "team",
+		task: "Direct run without opt-in",
+		project_cwd: f.cwd,
+		agents: [{ node_id: "build", persona: "first", sub_task: "Build" }],
+	}, testModel);
+	assert.equal(plan.factory_knowledge, undefined);
+
+	const run = await f.service.generate({
+		topology: "team",
+		task: "Direct run without opt-in",
+		project_cwd: f.cwd,
+		request_id: "direct-no-knowledge",
+		agents: [{ node_id: "build", persona: "first", sub_task: "Build" }],
+	}, testModel);
+	assert.equal(run.version, 2);
+	assert.equal(run.factory_knowledge, undefined);
+});
+
+test("reporting surfaces factory_knowledge summary in plan preview, report digest, and markdown report", async t => {
+	const { buildMarkdownReport, formatPlan, formatReportDigest } = await import("./reporting.ts");
+	const f = serviceFixture(t, ["worker"]);
+	const knowledgeDir = join(f.cwd, ".pi", "factory-knowledge");
+	mkdirSync(knowledgeDir, { recursive: true });
+	writeFileSync(join(knowledgeDir, "arch.md"), "Architecture\n", "utf8");
+	writeFileSync(join(knowledgeDir, "index.json"), JSON.stringify({
+		version: 1,
+		topics: [{ id: "arch", path: "arch.md" }],
+	}));
+
+	const plan = f.service.plan({
+		topology: "team",
+		task: "Plan with knowledge",
+		project_cwd: f.cwd,
+		use_factory_knowledge: true,
+		agents: [{ node_id: "build", persona: "worker", sub_task: "Build" }],
+	}, testModel);
+	assert.ok(plan.factory_knowledge);
+	const renderedPlan = formatPlan(plan);
+	assert.match(renderedPlan, new RegExp(`factory_knowledge: digest ${plan.factory_knowledge.digest}; topics \\(1\\): arch`));
+
+	const digestText = formatReportDigest([], { factoryKnowledge: plan.factory_knowledge });
+	assert.match(digestText, new RegExp(`Factory knowledge: digest ${plan.factory_knowledge.digest}; topics \\(1\\): arch`));
+
+	const md = buildMarkdownReport([], undefined, undefined, undefined, undefined, plan.factory_knowledge);
+	assert.match(md, new RegExp(`Factory knowledge: digest ${plan.factory_knowledge.digest}; topics \\(1\\): arch`));
+});
+
+test("pinFactoryKnowledgeToSession failure inside launch rollback records failed manifest and abort marker", async t => {
+	const f = serviceFixture(t, ["worker"]);
+	const knowledgeDir = join(f.cwd, ".pi", "factory-knowledge");
+	mkdirSync(knowledgeDir, { recursive: true });
+	writeFileSync(join(knowledgeDir, "arch.md"), "Architecture\n", "utf8");
+	writeFileSync(join(knowledgeDir, "index.json"), JSON.stringify({
+		version: 1,
+		topics: [{ id: "arch", path: "arch.md" }],
+	}));
+	writeFileSync(join(f.cwd, ".pi", "agents", "worker.md"), "---\nname: worker\ntools: read\nthinking: low\n---\nWork.\n");
+	const definition = f.service.prepareDefinition({
+		topology: "chain",
+		task: "Trigger pinning failure inside rollback",
+		project_cwd: f.cwd,
+		agents: [{ node_id: "build", persona: "worker", sub_task: "Build" }],
+	}, testModel);
+	const taskId = "rollback-pin-fail-task";
+	const blockedSessionDir = join(f.cwd, ".pi", "agent-sessions", taskId);
+	const manifest = await f.service.launchFromDefinition({
+		definition,
+		submittedBrief: "Trigger pinning failure inside rollback",
+		reserveAttempt: () => {
+			mkdirSync(blockedSessionDir, { recursive: true });
+			// Pre-create a regular file at factory-knowledge so pinning fails inside the rollback try block.
+			writeFileSync(join(blockedSessionDir, "factory-knowledge"), "not a directory", "utf8");
+			return {
+				request_id: "fac-req-pin-fail",
+				task_id: taskId,
+				factory_managed: {
+					version: 1 as const,
+					factory_id: "fac-pin-fail",
+					factory_name: "pin-fail",
+					input_id: "in-1",
+					attempt_id: "att-1",
+					request_id: "fac-req-pin-fail",
+					bound_version: "v1" as const,
+					canonical_checkout: f.cwd,
+					checkout_key: "dev:1:ino:1",
+					state_db_path: join(f.cwd, ".pi", "factory.db"),
+					coord_db_path: join(f.cwd, ".pi", "coord.db"),
+				},
+			};
+		},
+		beforeRelease: () => ({ release_nonce: "nonce-1" }),
+	});
+	assert.equal(manifest.status, "error");
+	assert.equal(manifest.phase, "failed");
+	assert.ok(readJson<any>(join(blockedSessionDir, "abort.json")));
 });

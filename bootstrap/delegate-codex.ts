@@ -14,6 +14,7 @@ import {
 	type OutputContract,
 } from "./contracts.ts";
 import { activeKey, sourceKey } from "./node-admission.ts";
+import { hasPinnedKnowledge } from "./knowledge.ts";
 import { buildCommandEnv, discoverDeclaredArtifacts } from "./node-runner-command.ts";
 import type { NodeRunnerAdapter } from "./node-runner-contract.ts";
 import { attemptKey, attemptNumber, reviewLoopFor, reviewVerdict, type ReviewLoop } from "./review-loop.ts";
@@ -453,7 +454,7 @@ function buildCodexPromptAndSystem(config: WorkerConfig, context: Parameters<Nod
 		{ inbound: inboundEdgesOf(config), outbound: resolvedOutboundEdges(config) },
 		{ retrievalChannel: "file" },
 	).text;
-	const hasKnowledge = (taskInput?.brief.factory_knowledge?.topic_ids.length ?? config.factory_knowledge?.topic_ids.length ?? 0) > 0;
+	const hasKnowledge = hasPinnedKnowledge(config, taskInput);
 	const loop = reviewLoopFor(config.review_plan, config.instance_id);
 	const attempt = attemptNumber(config.attempt_id);
 	const feedback = loop && attempt > 1 && loop.target === config.instance_id

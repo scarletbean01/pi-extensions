@@ -962,6 +962,104 @@ export function parseCommandEvidence(
 	return raw as unknown as CommandEvidence;
 }
 
+const FEATURE_VERSIONS = {
+	factory_knowledge: [KNOWLEDGE_VERSION, DELEGATE_VERSION],
+	learned_constraints: [CONSTRAINTS_VERSION, KNOWLEDGE_VERSION, DELEGATE_VERSION],
+	lanes: [LANE_VERSION, CONSTRAINTS_VERSION, KNOWLEDGE_VERSION, DELEGATE_VERSION],
+	command: [COMMAND_VERSION, LANE_VERSION, CONSTRAINTS_VERSION, KNOWLEDGE_VERSION, DELEGATE_VERSION],
+	optional_review_plan: [TOKEN_LEDGER_VERSION, CONSTRAINTS_VERSION, KNOWLEDGE_VERSION, DELEGATE_VERSION],
+} as const;
+type VersionedFeature = keyof typeof FEATURE_VERSIONS;
+
+function versionAllows(feature: VersionedFeature, version: number): boolean {
+	return (FEATURE_VERSIONS[feature] as readonly number[]).includes(version);
+}
+
+const SINGLE_RECORD_VERSIONS = [
+	TOKEN_LEDGER_VERSION,
+	KNOWLEDGE_VERSION,
+	CONSTRAINTS_VERSION,
+	LANE_VERSION,
+	COMMAND_VERSION,
+	GRAPH_REVIEW_VERSION,
+	REVIEW_VERSION,
+] as const;
+
+function readableRecordVersions(raw: Record<string, unknown>, options: { graphPair?: boolean; allowTokenLedger?: boolean } = {}): number[] {
+	if (typeof raw.version === "number" && (SINGLE_RECORD_VERSIONS as readonly number[]).includes(raw.version)) {
+		if (raw.version === TOKEN_LEDGER_VERSION && !options.allowTokenLedger) {
+			return options.graphPair && raw.topology === "graph" ? [GRAPH_VERSION, JOIN_GRAPH_VERSION] : [...READABLE_VERSIONS];
+		}
+		return [raw.version];
+	}
+	return options.graphPair && raw.topology === "graph" ? [GRAPH_VERSION, JOIN_GRAPH_VERSION] : [...READABLE_VERSIONS];
+}
+
+export interface RecordVersionContext {
+	version?: number;
+	hasDelegate?: boolean;
+	hasKnowledge?: boolean;
+	hasConstraints?: boolean;
+	hasLanes?: boolean;
+	hasCommand?: boolean;
+}
+
+export type FeatureRecordVersion =
+	| typeof DELEGATE_VERSION
+	| typeof KNOWLEDGE_VERSION
+	| typeof CONSTRAINTS_VERSION
+	| typeof LANE_VERSION
+	| typeof COMMAND_VERSION;
+
+const RECORD_VERSION_LADDER: ReadonlyArray<{ version: FeatureRecordVersion; matches: (ctx: RecordVersionContext) => boolean }> = [
+	{ version: DELEGATE_VERSION, matches: ctx => ctx.version === DELEGATE_VERSION || ctx.hasDelegate === true },
+	{ version: KNOWLEDGE_VERSION, matches: ctx => ctx.version === KNOWLEDGE_VERSION || ctx.hasKnowledge === true },
+	{ version: CONSTRAINTS_VERSION, matches: ctx => ctx.version === CONSTRAINTS_VERSION || ctx.hasConstraints === true },
+	{ version: LANE_VERSION, matches: ctx => ctx.version === LANE_VERSION || ctx.hasLanes === true },
+	{ version: COMMAND_VERSION, matches: ctx => ctx.version === COMMAND_VERSION || ctx.hasCommand === true },
+];
+
+/** Resolve the highest-precedence feature record version, or `undefined` if none of the feature gates apply. */
+export function resolveRecordVersion(ctx: RecordVersionContext): FeatureRecordVersion | undefined {
+	return RECORD_VERSION_LADDER.find(entry => entry.matches(ctx))?.version;
+}
+
+function validateLaunchEvidenceFields(
+	raw: Record<string, unknown>,
+	version: number,
+	subject: "Bootstrap manifest" | "Worker configuration",
+	lowerLabel: "manifest" | "worker configuration",
+	fieldPrefix: "manifest" | "worker_config",
+): void {
+	if (raw.factory_knowledge !== undefined) {
+		if (!versionAllows("factory_knowledge", version)) {
+			throw new Error(`Factory knowledge requires ${lowerLabel} version ${KNOWLEDGE_VERSION} (got version ${version})`);
+		}
+		parseFactoryKnowledgeSnapshot(raw.factory_knowledge, `${fieldPrefix}.factory_knowledge`);
+	} else if (version === KNOWLEDGE_VERSION) {
+		throw new Error(`${subject} version ${KNOWLEDGE_VERSION} requires factory_knowledge metadata`);
+	}
+	if (raw.learned_constraints !== undefined) {
+		if (!versionAllows("learned_constraints", version)) {
+			throw new Error(`Learned constraints require ${lowerLabel} version ${CONSTRAINTS_VERSION} (got version ${version})`);
+		}
+		parseLearnedConstraintsSnapshot(raw.learned_constraints, `${fieldPrefix}.learned_constraints`);
+	} else if (version === CONSTRAINTS_VERSION) {
+		throw new Error(`${subject} version ${CONSTRAINTS_VERSION} requires learned_constraints metadata`);
+	}
+	if (raw.lanes !== undefined) {
+		if (!versionAllows("lanes", version)) {
+			throw new Error(`Risk lanes require ${lowerLabel} version ${LANE_VERSION} (got version ${version})`);
+		}
+		if ((version === CONSTRAINTS_VERSION || version === KNOWLEDGE_VERSION) && raw.review_plan === undefined) {
+			throw new Error("Risk lanes require review_plan configuration");
+		}
+		parseLaneConfig(raw.lanes);
+	} else if (version === LANE_VERSION) {
+		throw new Error(`${subject} version ${LANE_VERSION} requires risk lanes configuration`);
+	}
+}
+
 function checkNodeKindFields(raw: Record<string, unknown>, version: number): DelegateConfig | undefined {
 	const kind = raw.kind;
 	if (kind === "delegate" && version === DELEGATE_VERSION) {
@@ -972,7 +1070,7 @@ function checkNodeKindFields(raw: Record<string, unknown>, version: number): Del
 		throw new Error(`Unsupported node kind ${JSON.stringify(kind)}`);
 	}
 	if (kind === "command") {
-		if (version !== COMMAND_VERSION && version !== LANE_VERSION && version !== CONSTRAINTS_VERSION && version !== KNOWLEDGE_VERSION && version !== DELEGATE_VERSION) throw new Error(`Command nodes require record version ${COMMAND_VERSION} (got version ${version})`);
+		if (!versionAllows("command", version)) throw new Error(`Command nodes require record version ${COMMAND_VERSION} (got version ${version})`);
 		validateCommandString(raw.command, "command");
 		validateCommandArgs(raw.args, "args");
 		if (raw.working_directory !== undefined) nonEmpty(raw.working_directory, "working_directory");
@@ -1012,7 +1110,7 @@ function checkGraphVersion(version: number, hasJoin: boolean, record: string): v
 }
 
 function checkReviewVersion(raw: Record<string, unknown>, version: number, hasTopology = false): void {
-	if (version === TOKEN_LEDGER_VERSION || version === CONSTRAINTS_VERSION || version === KNOWLEDGE_VERSION || version === DELEGATE_VERSION) {
+	if (versionAllows("optional_review_plan", version)) {
 		if (raw.review_plan !== undefined) parseReviewPlan(raw.review_plan);
 		return;
 	}
@@ -1192,37 +1290,10 @@ function parseManifestFields(raw: unknown, taskId: string): BootstrapManifest {
 	if (!isRecord(raw)) throw new Error(`Invalid bootstrap manifest for "${taskId}"`);
 	if (raw.factory_managed !== undefined) parseFactoryManagedInfo(raw.factory_managed);
 	if (raw.topology === "graph" && (raw.version === 1 || raw.version === 2)) throw new Error(`Unsupported topology ${JSON.stringify(raw.topology)} for "${taskId}"`);
-	const readable = raw.version === KNOWLEDGE_VERSION ? [KNOWLEDGE_VERSION]
-		: raw.version === CONSTRAINTS_VERSION ? [CONSTRAINTS_VERSION]
-		: raw.version === LANE_VERSION ? [LANE_VERSION]
-		: raw.version === COMMAND_VERSION ? [COMMAND_VERSION]
-		: raw.version === GRAPH_REVIEW_VERSION ? [GRAPH_REVIEW_VERSION]
-		: raw.version === REVIEW_VERSION ? [REVIEW_VERSION]
-		: raw.topology === "graph" ? [GRAPH_VERSION, JOIN_GRAPH_VERSION]
-		: READABLE_VERSIONS;
+	const readable = readableRecordVersions(raw, { graphPair: true });
 	const version = checkVersion(raw.version, "bootstrap manifest", false, ` for "${taskId}"`, raw.version === DELEGATE_VERSION ? [DELEGATE_VERSION] : readable);
 	checkReviewVersion(raw, version, true);
-	if (raw.factory_knowledge !== undefined) {
-		if (version !== KNOWLEDGE_VERSION && version !== DELEGATE_VERSION) throw new Error(`Factory knowledge requires manifest version ${KNOWLEDGE_VERSION} (got version ${version})`);
-		parseFactoryKnowledgeSnapshot(raw.factory_knowledge, "manifest.factory_knowledge");
-	} else if (version === KNOWLEDGE_VERSION) {
-		throw new Error(`Bootstrap manifest version ${KNOWLEDGE_VERSION} requires factory_knowledge metadata`);
-	}
-	if (raw.learned_constraints !== undefined) {
-		if (version !== CONSTRAINTS_VERSION && version !== KNOWLEDGE_VERSION && version !== DELEGATE_VERSION) throw new Error(`Learned constraints require manifest version ${CONSTRAINTS_VERSION} (got version ${version})`);
-		parseLearnedConstraintsSnapshot(raw.learned_constraints, "manifest.learned_constraints");
-	} else if (version === CONSTRAINTS_VERSION) {
-		throw new Error(`Bootstrap manifest version ${CONSTRAINTS_VERSION} requires learned_constraints metadata`);
-	}
-	if (raw.lanes !== undefined) {
-		if (version !== LANE_VERSION && version !== CONSTRAINTS_VERSION && version !== KNOWLEDGE_VERSION && version !== DELEGATE_VERSION) throw new Error(`Risk lanes require manifest version ${LANE_VERSION} (got version ${version})`);
-		if ((version === CONSTRAINTS_VERSION || version === KNOWLEDGE_VERSION) && raw.review_plan === undefined) {
-			throw new Error("Risk lanes require review_plan configuration");
-		}
-		parseLaneConfig(raw.lanes);
-	} else if (version === LANE_VERSION) {
-		throw new Error(`Bootstrap manifest version ${LANE_VERSION} requires risk lanes configuration`);
-	}
+	validateLaunchEvidenceFields(raw, version, "Bootstrap manifest", "manifest", "manifest");
 	if (raw.task_id !== taskId || !Array.isArray(raw.pane_manifest)) throw new Error(`Invalid bootstrap manifest for "${taskId}"`);
 	if (raw.topology !== "chain" && raw.topology !== "team" && raw.topology !== "graph") throw new Error(`Unsupported topology ${JSON.stringify(raw.topology)} for "${taskId}"`);
 	if (raw.host_backend !== undefined && !(HOST_BACKENDS as readonly unknown[]).includes(raw.host_backend)) {
@@ -1352,37 +1423,10 @@ export function parseWorkerConfig(raw: unknown): WorkerConfig {
 		throw new Error("Invalid bootstrap child submitted_brief");
 	}
 	if (raw.topology === "graph" && (raw.version === undefined || raw.version === 1 || raw.version === 2)) throw new Error(`Unsupported worker topology ${JSON.stringify(raw.topology)}`);
-	const readable = raw.version === KNOWLEDGE_VERSION ? [KNOWLEDGE_VERSION]
-		: raw.version === CONSTRAINTS_VERSION ? [CONSTRAINTS_VERSION]
-		: raw.version === LANE_VERSION ? [LANE_VERSION]
-		: raw.version === COMMAND_VERSION ? [COMMAND_VERSION]
-		: raw.version === GRAPH_REVIEW_VERSION ? [GRAPH_REVIEW_VERSION]
-		: raw.version === REVIEW_VERSION ? [REVIEW_VERSION]
-		: raw.topology === "graph" ? [GRAPH_VERSION, JOIN_GRAPH_VERSION]
-		: READABLE_VERSIONS;
+	const readable = readableRecordVersions(raw, { graphPair: true });
 	const version = checkVersion(raw.version, "bootstrap worker configuration", true, "", raw.version === DELEGATE_VERSION ? [DELEGATE_VERSION] : readable);
 	checkReviewVersion(raw, version, true);
-	if (raw.factory_knowledge !== undefined) {
-		if (version !== KNOWLEDGE_VERSION && version !== DELEGATE_VERSION) throw new Error(`Factory knowledge requires worker configuration version ${KNOWLEDGE_VERSION} (got version ${version})`);
-		parseFactoryKnowledgeSnapshot(raw.factory_knowledge, "worker_config.factory_knowledge");
-	} else if (version === KNOWLEDGE_VERSION) {
-		throw new Error(`Worker configuration version ${KNOWLEDGE_VERSION} requires factory_knowledge metadata`);
-	}
-	if (raw.learned_constraints !== undefined) {
-		if (version !== CONSTRAINTS_VERSION && version !== KNOWLEDGE_VERSION && version !== DELEGATE_VERSION) throw new Error(`Learned constraints require worker configuration version ${CONSTRAINTS_VERSION} (got version ${version})`);
-		parseLearnedConstraintsSnapshot(raw.learned_constraints, "worker_config.learned_constraints");
-	} else if (version === CONSTRAINTS_VERSION) {
-		throw new Error(`Worker configuration version ${CONSTRAINTS_VERSION} requires learned_constraints metadata`);
-	}
-	if (raw.lanes !== undefined) {
-		if (version !== LANE_VERSION && version !== CONSTRAINTS_VERSION && version !== KNOWLEDGE_VERSION && version !== DELEGATE_VERSION) throw new Error(`Risk lanes require worker configuration version ${LANE_VERSION} (got version ${version})`);
-		if ((version === CONSTRAINTS_VERSION || version === KNOWLEDGE_VERSION) && raw.review_plan === undefined) {
-			throw new Error("Risk lanes require review_plan configuration");
-		}
-		parseLaneConfig(raw.lanes);
-	} else if (version === LANE_VERSION) {
-		throw new Error(`Worker configuration version ${LANE_VERSION} requires risk lanes configuration`);
-	}
+	validateLaunchEvidenceFields(raw, version, "Worker configuration", "worker configuration", "worker_config");
 	const { agent_name: _legacyPersona, ...rest } = raw;
 	const identity = normalizeIdentity(raw, version);
 	checkPolicy(raw);
@@ -1432,20 +1476,14 @@ export interface CompletionExpectation {
 
 /** Expected result record version (11 for factory-knowledge runs, 10 when carrying token usage, 9 for learned-constraints runs, 8 for risk-lane decision runs, 7 for command-node runs, 6 for graph decisions, 5 for chain reviews). */
 export function expectedResultVersion(record: { version?: number; factory_knowledge?: FactoryKnowledgeSnapshot; learned_constraints?: LearnedConstraintsSnapshot; lanes?: LaneConfig; kind?: NodeKind; topology?: Topology; review_plan?: Pick<ReviewPlan, "loops">; pane_manifest?: ReadonlyArray<{ kind?: NodeKind }>; roster?: ReadonlyArray<{ kind?: NodeKind }> }): number | undefined {
-	if (record.version === DELEGATE_VERSION || record.kind === "delegate") return DELEGATE_VERSION;
-	if (record.version === KNOWLEDGE_VERSION || record.factory_knowledge !== undefined) {
-		return KNOWLEDGE_VERSION;
-	}
-	if (record.version === CONSTRAINTS_VERSION || record.learned_constraints !== undefined) {
-		return CONSTRAINTS_VERSION;
-	}
-	if (record.version === LANE_VERSION || (record.lanes !== undefined && record.review_plan !== undefined)) {
-		return LANE_VERSION;
-	}
-	if (record.version === COMMAND_VERSION || record.kind === "command" || record.pane_manifest?.some(e => e.kind === "command") || record.roster?.some(m => m.kind === "command")) {
-		return COMMAND_VERSION;
-	}
-	return record.review_plan ? (record.topology === "graph" ? GRAPH_REVIEW_VERSION : REVIEW_VERSION) : undefined;
+	return resolveRecordVersion({
+		version: record.version,
+		hasDelegate: record.kind === "delegate",
+		hasKnowledge: record.factory_knowledge !== undefined,
+		hasConstraints: record.learned_constraints !== undefined,
+		hasLanes: record.lanes !== undefined && record.review_plan !== undefined,
+		hasCommand: record.kind === "command" || record.pane_manifest?.some(e => e.kind === "command") || record.roster?.some(m => m.kind === "command"),
+	}) ?? (record.review_plan ? (record.topology === "graph" ? GRAPH_REVIEW_VERSION : REVIEW_VERSION) : undefined);
 }
 
 /** Validate a persisted `CompletionIdentity` block against `expected`; throws a contextual mismatch error. */
@@ -1495,14 +1533,7 @@ export function parseCompletion(raw: unknown, expected: CompletionExpectation): 
 	const expectedCmdVersion = expected.version ?? (expected.kind === "delegate" ? DELEGATE_VERSION : expected.kind === "command" ? COMMAND_VERSION : undefined);
 	const readable = expectedCmdVersion !== undefined
 		? (expected.kind === "command" ? [expectedCmdVersion] : [expectedCmdVersion, TOKEN_LEDGER_VERSION])
-		: raw.version === TOKEN_LEDGER_VERSION ? [TOKEN_LEDGER_VERSION]
-		: raw.version === KNOWLEDGE_VERSION ? [KNOWLEDGE_VERSION]
-		: raw.version === CONSTRAINTS_VERSION ? [CONSTRAINTS_VERSION]
-		: raw.version === LANE_VERSION ? [LANE_VERSION]
-		: raw.version === COMMAND_VERSION ? [COMMAND_VERSION]
-		: raw.version === GRAPH_REVIEW_VERSION ? [GRAPH_REVIEW_VERSION]
-		: raw.version === REVIEW_VERSION ? [REVIEW_VERSION]
-		: READABLE_VERSIONS;
+		: readableRecordVersions(raw, { allowTokenLedger: true });
 	const version = checkVersion(raw.version, "result record", true, "", expectedCmdVersion === DELEGATE_VERSION ? [DELEGATE_VERSION] : expectedCmdVersion === undefined && raw.version === DELEGATE_VERSION ? [DELEGATE_VERSION] : readable);
 	checkDelegateEnvelope(raw, version);
 	if (version === DELEGATE_VERSION) {
@@ -1603,15 +1634,13 @@ export function completionRecord(config: WorkerConfig, result: BootstrapResult, 
 		};
 	}
 	return {
-		version: (config.version === KNOWLEDGE_VERSION || config.factory_knowledge !== undefined)
-			? KNOWLEDGE_VERSION
-			: (config.version === CONSTRAINTS_VERSION || config.learned_constraints !== undefined)
-			? CONSTRAINTS_VERSION
-			: (config.version === LANE_VERSION || (config.lanes !== undefined && config.review_plan !== undefined))
-			? LANE_VERSION
-			: (config.version === COMMAND_VERSION || config.kind === "command" || config.roster?.some(m => m.kind === "command"))
-			? COMMAND_VERSION
-			: config.review_plan ? (config.topology === "graph" ? GRAPH_REVIEW_VERSION : REVIEW_VERSION) : CURRENT_VERSION,
+		version: resolveRecordVersion({
+			version: config.version,
+			hasKnowledge: config.factory_knowledge !== undefined,
+			hasConstraints: config.learned_constraints !== undefined,
+			hasLanes: config.lanes !== undefined && config.review_plan !== undefined,
+			hasCommand: config.kind === "command" || config.roster?.some(m => m.kind === "command"),
+		}) ?? (config.review_plan ? (config.topology === "graph" ? GRAPH_REVIEW_VERSION : REVIEW_VERSION) : CURRENT_VERSION),
 		...(config.review_plan ? { review_plan: config.review_plan } : {}),
 		identity: { run_id: config.task_id, node_id: config.node_id, persona_name: config.persona_name, attempt_id: config.attempt_id!, instance_id: config.instance_id },
 		result: { ...result, agent_name: config.persona_name, node_id: config.node_id }, delivery, completed_at: completedAt,
