@@ -101,7 +101,7 @@ From the operator's perspective, after P3:
 - P0's bounded filesystem snapshot is taken before and after the run. Any change marks the result invalid and is flagged prominently. The documentation describes this as detection, not isolation; no sandbox is claimed (P4 is out of scope). The primitive makes no single-checkout assumption.
 
 ### Schema batching
-- No SQLite change. P3 takes exactly one manifest and task-input bump for the knowledge digest and topic IDs: the version after P2's completion/manifest bump, or the first of them if P3 ships before P2. In that case the P2 spec's completion field rides the next bump and the ordering is recorded in both specs. Zero dispatcher tool or schema bytes.
+- No SQLite change. P3 takes exactly one manifest and task-input bump for the knowledge digest and topic IDs: the version after P2's completion/manifest bump, or the first of them if P3 ships before P2. In that case the P2 spec's completion field rides the next bump and the ordering is recorded in both specs. **Resolved ordering:** P2 shipped first (`TOKEN_LEDGER_VERSION = 10` on `WorkerCompletion` and `FACTORY_STORAGE_VERSION = 14` on SQLite); P3 shipped second (`KNOWLEDGE_VERSION = 11` on manifest/config/task-input with no SQLite change). Zero dispatcher tool or schema bytes.
 
 ### Cross-cutting
 - Update `bootstrap/README.md`, `bootstrap/HOST.md`, `docs/factory-guide.md` (knowledge layout and caps, the retrieval kind, the memory boundary, declared checks and the detection-not-isolation statement), `GRAPH-SPEC.md` where it describes tool gating, and the orchestrator skill guides outside the repository.
