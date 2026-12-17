@@ -20,12 +20,25 @@ function makeTempProject(t: test.TestContext): string {
 	return root;
 }
 
-test("readProjectKnowledge returns undefined when .pi or .pi/factory-knowledge is absent", t => {
+test("readProjectKnowledge returns undefined when .pi or .pi/factory-knowledge is absent (including symlinked .pi without knowledge)", t => {
 	const root = mkdtempSync(join(tmpdir(), "bootstrap-knowledge-missing-"));
 	t.after(() => rmSync(root, { recursive: true, force: true }));
 	assert.equal(readProjectKnowledge(root), undefined);
 	mkdirSync(join(root, ".pi"), { recursive: true });
 	assert.equal(readProjectKnowledge(root), undefined);
+
+	// Symlinked .pi without factory-knowledge leaves launch/readProjectKnowledge unchanged.
+	const realPiDir = join(root, "real-pi-dir");
+	mkdirSync(realPiDir, { recursive: true });
+	const symProj = join(root, "sym-proj");
+	mkdirSync(symProj, { recursive: true });
+	symlinkSync(realPiDir, join(symProj, ".pi"));
+	assert.equal(readProjectKnowledge(symProj), undefined);
+
+	// Symlinked .pi WITH factory-knowledge still fails closed.
+	mkdirSync(join(realPiDir, "factory-knowledge"), { recursive: true });
+	writeFileSync(join(realPiDir, "factory-knowledge", "index.json"), JSON.stringify({ version: 1, topics: [] }));
+	assert.throws(() => readProjectKnowledge(symProj), /Refusing symlinked \.pi directory for factory knowledge/i);
 });
 
 test("readProjectKnowledge validates index and shards and computes deterministic canonical digest", t => {

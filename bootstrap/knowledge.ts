@@ -243,31 +243,39 @@ export function readProjectKnowledge(projectCwd: string): LoadedFactoryKnowledge
 	}
 
 	const piDir = join(realCwd, ".pi");
+	let piStat;
 	try {
-		const piStat = lstatSync(piDir);
-		if (piStat.isSymbolicLink()) {
-			throw new Error(`Refusing symlinked .pi directory for factory knowledge: ${piDir}`);
-		}
-		if (!piStat.isDirectory()) {
-			throw new Error(`.pi is not a directory: ${piDir}`);
-		}
+		piStat = lstatSync(piDir);
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
 		throw error;
 	}
 
 	const knowledgeDir = join(piDir, KNOWLEDGE_DIR_NAME);
+	let kStat;
 	try {
-		const kStat = lstatSync(knowledgeDir);
-		if (kStat.isSymbolicLink()) {
-			throw new Error(`Refusing symlinked factory-knowledge directory: ${knowledgeDir}`);
-		}
-		if (!kStat.isDirectory()) {
-			throw new Error(`${KNOWLEDGE_DIR_NAME} is not a directory: ${knowledgeDir}`);
-		}
+		kStat = lstatSync(knowledgeDir);
 	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+		if ((error as NodeJS.ErrnoException).code === "ENOENT" || (error as NodeJS.ErrnoException).code === "ENOTDIR") {
+			if (!piStat.isSymbolicLink() && !piStat.isDirectory()) {
+				throw new Error(`.pi is not a directory: ${piDir}`);
+			}
+			return undefined;
+		}
 		throw error;
+	}
+
+	if (piStat.isSymbolicLink()) {
+		throw new Error(`Refusing symlinked .pi directory for factory knowledge: ${piDir}`);
+	}
+	if (!piStat.isDirectory()) {
+		throw new Error(`.pi is not a directory: ${piDir}`);
+	}
+	if (kStat.isSymbolicLink()) {
+		throw new Error(`Refusing symlinked factory-knowledge directory: ${knowledgeDir}`);
+	}
+	if (!kStat.isDirectory()) {
+		throw new Error(`${KNOWLEDGE_DIR_NAME} is not a directory: ${knowledgeDir}`);
 	}
 
 	const indexPath = join(knowledgeDir, "index.json");
@@ -526,10 +534,4 @@ export function verifyPinnedFactoryKnowledge(
 	if (actualDigest !== snapshot.digest) {
 		throw new Error(`Pinned factory-knowledge digest mismatch (expected ${snapshot.digest}, got ${actualDigest})`);
 	}
-}
-
-/** Single-line summary of factory knowledge for status, dry-run, and report views. */
-export function formatFactoryKnowledgeSummary(summary: Pick<FactoryKnowledgeSnapshot, "digest" | "topic_ids">): string {
-	const topics = summary.topic_ids.length > 0 ? summary.topic_ids.join(", ") : "none";
-	return `digest ${summary.digest}; topics (${summary.topic_ids.length}): ${topics}`;
 }

@@ -669,7 +669,7 @@ Projects can keep human-curated, git-tracked **Factory knowledge** in `<project>
 
 - **Absent directory = no behavior change:** When `.pi` or `.pi/factory-knowledge/` does not exist, launch behaves identically to prior releases with no digest recorded.
 - **Validation & caps (fail closed):** At launch, `.pi/factory-knowledge/` is validated once before any Host starts, rejecting symlinks, non-regular files, missing `index.json`, malformed UTF-8 or JSON, path traversal, duplicate IDs/paths, more than `32` topics, any shard over `64 KiB` (`65536` bytes), and total shard bytes over `1 MiB` (`1048576` bytes).
-- **Session pinning & admission:** Validated shards and `index.json` are copied atomically into `<session_dir>/factory-knowledge/` before Host startup, and one canonical SHA-256 `digest` plus `topic_ids` are recorded in the version `11` (`KNOWLEDGE_VERSION = 11`) manifest, worker configs, and `<instance>.input.json` (`brief.factory_knowledge`). Mid-run edits to `.pi/factory-knowledge/` are invisible to the running run, and worker/command admission verifies the pinned session copy against the recorded digest.
+- **Session pinning & admission:** Validated shards and `index.json` are copied (each file written via atomic rename) into `<session_dir>/factory-knowledge/` before Host startup, and one canonical SHA-256 `digest` plus `topic_ids` are recorded in the version `11` (`KNOWLEDGE_VERSION = 11`) manifest, worker configs, and `<instance>.input.json` (`brief.factory_knowledge`). Mid-run edits to `.pi/factory-knowledge/` are invisible to the running run, and worker/command admission verifies the pinned session copy against the recorded digest.
 
 ### Automatic cleanup (`cleanup` and `cleanup_settle_ms`)
 

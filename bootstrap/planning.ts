@@ -1096,7 +1096,6 @@ export function preparePlan(
 		includeLearnedConstraints: request.use_learned_constraints === true,
 	});
 	const learnedConstraints = launchEvidence.learned_constraints;
-	const factoryKnowledge = launchEvidence.factory_knowledge;
 	const decisionPlan = planDecisions(request, nodes, projectLimits, globalLimits);
 	for (const node of nodes) {
 		if (node.kind === "delegate" && decisionPlan?.decisions.has(node.node_id)) {
@@ -1931,7 +1930,6 @@ export function prepareFromRetainedDefinition(
 		includeLearnedConstraints: true,
 	});
 	const learnedConstraints = launchEvidence.learned_constraints;
-	const factoryKnowledge = launchEvidence.factory_knowledge;
 	const maxRevisionsCeiling = Math.min(projectLimits.ceilings.maxRevisions ?? Infinity, globalLimits.ceilings.maxRevisions ?? Infinity);
 	const maxTotalAttemptsCeiling = Math.min(projectLimits.ceilings.maxTotalAttempts ?? Infinity, globalLimits.ceilings.maxTotalAttempts ?? Infinity);
 
