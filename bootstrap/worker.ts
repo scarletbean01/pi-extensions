@@ -2093,7 +2093,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 					recordFailure(`Task input validation failed: ${errorMessage(error)}`, incoming);
 					ctx.shutdown(); return;
 				}
-			} else if (config.learned_constraints !== undefined) {
+			} else if (config.learned_constraints !== undefined || config.factory_knowledge !== undefined) {
 				ctx.abort();
 				recordFailure(`Task input validation failed: Missing immutable task input: ${inputFile}`, incoming);
 				ctx.shutdown(); return;

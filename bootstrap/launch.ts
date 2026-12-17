@@ -22,6 +22,7 @@ import { HANDOFF_PROTOCOL } from "./handoff.ts";
 import { executableOnPath, type Host, type HostPreflightResult } from "./host.ts";
 import type { HostBackendName } from "./host-backend.ts";
 import { assertLaunchTimeEvidencePinned, launchTimeEvidenceFingerprintFields, summarizeLaunchTimeEvidence } from "./launch-evidence.ts";
+import { pinFactoryKnowledgeToSession } from "./knowledge.ts";
 import { effectiveAllowedSkills, isProjectTrustedInStore, modelMatches } from "./model-utils.ts";
 import { WORKSPACE_STRATEGY } from "./ownership.ts";
 import { DEFAULT_WRITE_SCOPE_MODE } from "./write-scope.ts";
@@ -33,7 +34,7 @@ import { attemptKey, fallbackAttemptNumber, fallbackInstanceForTarget, type Revi
 import {
 	assertNoSymlinkPath, atomicJson, atomicText, checkAbort, COMMAND_VERSION, CONSTRAINTS_VERSION,
 	createDurableDirectoryPath, CURRENT_VERSION, delay, errorMessage,
-	factoryRunPath, GRAPH_REVIEW_VERSION, GRAPH_VERSION, isRecord, JOIN_GRAPH_VERSION, LANE_VERSION,
+	factoryRunPath, GRAPH_REVIEW_VERSION, GRAPH_VERSION, isRecord, JOIN_GRAPH_VERSION, KNOWLEDGE_VERSION, LANE_VERSION,
 	nodeLabel, parseWorkerConfig, parseWorkerReady, processAlive, publishExclusive, readJson, readRegularJsonNoSymlink, readyPath,
 	REVIEW_VERSION, SessionStore, unknownAllowedSkills, withRunLock, workerStartupMessages,
 	type AgentLaunch, type BootstrapManifest, type FactoryManagedInfo, type WorkerConfig, type WorkerReady,
@@ -483,6 +484,8 @@ export async function executePreparedLaunch(
 	const effectiveConstraints = mergeBriefConstraints(constraints, learnedConstraints);
 	const evidenceSummary = summarizeLaunchTimeEvidence(launchEvidence);
 	const learnedSummary = evidenceSummary.learned_constraints;
+	const factoryKnowledge = launchEvidence.factory_knowledge;
+	const knowledgeSummary = evidenceSummary.factory_knowledge;
 	const instanceFor = (id: string) => instances[nodes.findIndex(node => node.node_id === id)];
 	const reviewPlan: ReviewPlan | undefined = decisionPlan && {
 		max_total_attempts: decisionPlan.max_total_attempts,
@@ -505,11 +508,11 @@ export async function executePreparedLaunch(
 	return withRunLock(join(deps.store.indexRoot, requestKey), async () => {
 		const requestPath = join(deps.store.indexRoot, `request-${requestKey}.json`);
 		if (existsSync(requestPath)) {
-			const existing = readJson<{ fingerprint: string; task_id: string; learned_constraints_digest?: string; factory_managed?: unknown }>(requestPath);
+			const existing = readJson<{ fingerprint: string; task_id: string; learned_constraints_digest?: string; factory_knowledge_digest?: string; factory_managed?: unknown }>(requestPath);
 			if (existing.factory_managed !== undefined || params.factoryManaged !== undefined || deps.isFactoryManagedRun(existing.task_id, cwd)) {
 				throw new Error(`Refusing direct replay of factory-managed request_id (run ${existing.task_id})`);
 			}
-			if (!samePlan(existing)) throw replayPlanMismatchError(deps.store, existing, learnedSummary?.digest);
+			if (!samePlan(existing)) throw replayPlanMismatchError(deps.store, existing, learnedSummary?.digest, knowledgeSummary?.digest);
 			// The original launcher may have died mid-launch: return a reconciled view, never a stale "launching".
 			return withRunLock(join(deps.store.indexRoot, existing.task_id), async () => deps.reconcileRun(deps.store.load(existing.task_id), true), undefined, signal);
 		}
@@ -537,7 +540,11 @@ export async function executePreparedLaunch(
 			const runner_kinds = [...new Set(mapped.map(({ node }) => node.kind ?? "agent"))];
 			const activeLanes = decisionPlan || runner_kinds.includes("delegate") ? lanes : undefined;
 			const delegateEnvelope = runner_kinds.includes("delegate") ? { runner_kinds, runner_extensions: DELEGATE_EXTENSIONS } : {};
-			const manifestVersion = runner_kinds.includes("delegate") ? DELEGATE_VERSION : learnedConstraints
+			const manifestVersion = runner_kinds.includes("delegate")
+				? DELEGATE_VERSION
+				: factoryKnowledge
+				? KNOWLEDGE_VERSION
+				: learnedConstraints
 				? CONSTRAINTS_VERSION
 				: activeLanes
 				? LANE_VERSION
@@ -548,7 +555,7 @@ export async function executePreparedLaunch(
 				: prepared.topology === "graph" ? (hasJoin ? JOIN_GRAPH_VERSION : GRAPH_VERSION) : CURRENT_VERSION;
 			const manifest: BootstrapManifest = {
 				...(params.factoryManaged ? { factory_managed: params.factoryManaged } : {}),
-				version: manifestVersion, ...(reviewPlan ? { review_plan: reviewPlan } : {}), ...(activeLanes ? { lanes: activeLanes } : {}), ...(learnedConstraints ? { learned_constraints: learnedConstraints } : {}), request_form: form, collaboration_mode: collaborationMode, failure_policy: failurePolicy, workspace_strategy: WORKSPACE_STRATEGY, host_backend: host?.backend, ...delegateEnvelope,
+				version: manifestVersion, ...(reviewPlan ? { review_plan: reviewPlan } : {}), ...(activeLanes ? { lanes: activeLanes } : {}), ...(learnedConstraints ? { learned_constraints: learnedConstraints } : {}), ...(factoryKnowledge ? { factory_knowledge: factoryKnowledge } : {}), request_form: form, collaboration_mode: collaborationMode, failure_policy: failurePolicy, workspace_strategy: WORKSPACE_STRATEGY, host_backend: host?.backend, ...delegateEnvelope,
 				task_id: taskId, task: prepared.task, topology: prepared.topology,
 				...(params.hasExplicitCleanupPolicy || params.factoryManaged || prepared.topology === "graph"
 					? { cleanup_policy: { version: 1, mode: cleanup, settle_ms: cleanupSettleMs } } : {}),
@@ -603,6 +610,7 @@ export async function executePreparedLaunch(
 				project_cwd: cwd,
 				...(params.planId ? { plan_id: params.planId } : {}),
 				...(learnedSummary ? { learned_constraints_digest: learnedSummary.digest } : {}),
+				...(knowledgeSummary ? { factory_knowledge_digest: knowledgeSummary.digest } : {}),
 				...(params.factoryManaged ? { factory_managed: params.factoryManaged } : {}),
 			};
 			if (!publishExclusive(requestPath, JSON.stringify(requestRecord), durable)) {
@@ -612,11 +620,11 @@ export async function executePreparedLaunch(
 				// Nothing was launched for this losing plan: remove its files instead of leaving an orphan run behind.
 				try { deps.store.assertDirectory(manifest); rmSync(sessionDir, { recursive: true }); deps.store.removeUnlaunchedIndex(taskId); }
 				catch { manifest.status = "error"; manifest.error = "Concurrent request reservation won by another invocation"; try { deps.store.save(manifest); } catch { /* best effort */ } }
-				const existing = readJson<{ fingerprint: string; task_id: string; learned_constraints_digest?: string; factory_managed?: unknown }>(requestPath);
+				const existing = readJson<{ fingerprint: string; task_id: string; learned_constraints_digest?: string; factory_knowledge_digest?: string; factory_managed?: unknown }>(requestPath);
 				if (existing.factory_managed !== undefined || deps.isFactoryManagedRun(existing.task_id, cwd)) {
 					throw new Error(`Refusing direct replay of factory-managed request_id (run ${existing.task_id})`);
 				}
-				if (!samePlan(existing)) throw replayPlanMismatchError(deps.store, existing, learnedSummary?.digest);
+				if (!samePlan(existing)) throw replayPlanMismatchError(deps.store, existing, learnedSummary?.digest, knowledgeSummary?.digest);
 				return deps.store.load(existing.task_id);
 			}
 			const fullRoster: RosterEntry[] = mapped.map(({ node, def }, i) => ({
@@ -681,8 +689,11 @@ export async function executePreparedLaunch(
 				atomicJson(fallbackSpecPath(sessionDir, targetInstance), boundSpec, durable);
 			}
 			atomicJson(upstreamIndexPath(sessionDir), { version: 2, run_id: taskId, updated_at: new Date().toISOString(), entries: [] }, durable);
+			if (launchEvidence.factory_knowledge_loaded) {
+				pinFactoryKnowledgeToSession(sessionDir, launchEvidence.factory_knowledge_loaded, durable);
+			}
 			// Reserved seam for later memory work to persist launch-time evidence before Host startup (currently before the launch rollback try block).
-			assertLaunchTimeEvidencePinned({ evidence: launchEvidence, manifest });
+			assertLaunchTimeEvidencePinned({ evidence: launchEvidence, manifest, sessionDir });
 			const saveLaunchManifest = (): void => {
 				if (params.factoryManaged) assertManagedLocalManifestIntact(manifest);
 				deps.store.save(manifest, durable);
@@ -742,7 +753,7 @@ export async function executePreparedLaunch(
 						...(params.factoryManaged && node.intervention ? { intervention: node.intervention } : {}),
 						...(params.submittedBrief !== undefined ? { submitted_brief: params.submittedBrief } : {}),
 						// Without a decision plan, scope worker lanes to delegates so their attempts stay exclusive/attributable without serializing parallel non-delegate siblings.
-						version: manifestVersion, ...(reviewPlan ? { review_plan: reviewPlan } : {}), ...((decisionPlan || node.kind === "delegate") && activeLanes ? { lanes: activeLanes } : {}), ...(learnedConstraints ? { learned_constraints: learnedConstraints } : {}), task_id: taskId, token: manifest.token, session_dir: sessionDir, project_cwd: cwd,
+						version: manifestVersion, ...(reviewPlan ? { review_plan: reviewPlan } : {}), ...((decisionPlan || node.kind === "delegate") && activeLanes ? { lanes: activeLanes } : {}), ...(learnedConstraints ? { learned_constraints: learnedConstraints } : {}), ...(factoryKnowledge ? { factory_knowledge: factoryKnowledge } : {}), task_id: taskId, token: manifest.token, session_dir: sessionDir, project_cwd: cwd,
 						coms_dir: deps.env.PI_COMS_DIR ?? join(deps.home, ".pi", "coms"), coms_project: manifest.coms_project,
 						instance_id: entry.instance_id, node_id: node.node_id, persona_name: def.name, attempt_id: entry.attempt_id,
 						persona: def.systemPrompt, expected_model: entry.expected_model,
@@ -786,6 +797,7 @@ export async function executePreparedLaunch(
 							...(acceptance_criteria !== undefined ? { acceptance_criteria } : {}),
 							...(effectiveConstraints !== undefined ? { constraints: effectiveConstraints } : {}),
 							...(learnedSummary !== undefined ? { learned_constraints: learnedSummary } : {}),
+							...(knowledgeSummary !== undefined ? { factory_knowledge: knowledgeSummary } : {}),
 							...(params.submittedBrief !== undefined ? { submitted_brief: params.submittedBrief } : {}),
 						},
 						assignment: {

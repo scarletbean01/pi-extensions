@@ -33,6 +33,7 @@ import {
 	type ResolvedWriteScopeMode, type WriteScopeMode, type WriteScopeModeSource,
 } from "./write-scope.ts";
 import { launchTimeEvidenceFingerprintFields, resolveLaunchTimeEvidence, summarizeLaunchTimeEvidence, type LaunchTimeEvidence } from "./launch-evidence.ts";
+import type { FactoryKnowledgeSummary } from "./knowledge.ts";
 import { effectiveAllowedSkills, isThinkingLevel, readBootstrapConfig, readModelAliases, resolveIsolationPolicy, resolveModel, validateIsolationConfig, type IsolationPolicy } from "./model-utils.ts";
 import { DEPENDENCY_POLICIES, JOIN_POLICIES, type DependencyPolicy, type JoinPolicy } from "./outcomes.ts";
 import { COLLABORATION_MODES, computeOwnershipSchedule, FAILURE_POLICIES, normalizeOwnershipPaths, WORKSPACE_STRATEGY, type CollaborationMode, type FailurePolicy, type OwnershipConflict, type ResolvedCollaborationMode, type WorkspaceStrategy } from "./ownership.ts";
@@ -186,6 +187,7 @@ export interface PlanPreview {
 	max_total_attempts_source?: DecisionPlan["max_total_attempts_source"];
 	lanes?: LaneConfig;
 	learned_constraints?: LearnedConstraintsSummary;
+	factory_knowledge?: FactoryKnowledgeSummary;
 	warnings?: string[];
 	topology: "chain" | "team" | "graph";
 	workspace_strategy: WorkspaceStrategy;
@@ -1255,9 +1257,11 @@ function computePlanFingerprint(
 ): string {
 	if (!legacyCommandModel && nodes.every(node => node.kind === "command")) model = undefined;
 	const learnedConstraints = launchEvidence?.learned_constraints;
+	const factoryKnowledge = launchEvidence?.factory_knowledge;
 	const hasOwnershipPaths = nodes.some(node => node.read_paths !== undefined || node.write_paths !== undefined);
 	const hasBriefOrContract = request.goal !== undefined || request.acceptance_criteria !== undefined || request.constraints !== undefined
 		|| learnedConstraints !== undefined
+		|| factoryKnowledge !== undefined
 		|| hasOwnershipPaths
 		|| nodes.some(node => node.role !== undefined || node.ownership !== undefined || node.acceptance_criteria !== undefined
 			|| node.constraints !== undefined || node.output_contract !== undefined || node.required_checks !== undefined);
@@ -1413,15 +1417,17 @@ export function buildPlanPreview(
 	];
 	const effectiveConstraints = mergeBriefConstraints(constraints, learnedConstraints);
 	const evidenceSummary = summarizeLaunchTimeEvidence(launchEvidence);
+	const factoryKnowledge = launchEvidence.factory_knowledge;
 	return {
 		...(showCleanup ? { cleanup, cleanup_settle_ms: cleanupSettleMs } : {}),
-		...(showCleanup || decisionPlan || learnedConstraints || nodes.some(node => node.kind === "command") ? { fingerprint: preparedFingerprint(request, model, prepared) } : {}),
+		...(showCleanup || decisionPlan || learnedConstraints || factoryKnowledge || nodes.some(node => node.kind === "command") ? { fingerprint: preparedFingerprint(request, model, prepared) } : {}),
 		...(decisionPlan ? {
 			max_total_attempts: decisionPlan.max_total_attempts,
 			max_total_attempts_source: decisionPlan.max_total_attempts_source,
 		} : {}),
 		...(lanes ? { lanes } : {}),
 		...(evidenceSummary.learned_constraints ? { learned_constraints: evidenceSummary.learned_constraints } : {}),
+		...(evidenceSummary.factory_knowledge ? { factory_knowledge: evidenceSummary.factory_knowledge } : {}),
 		...(warnings.length ? { warnings } : {}),
 		topology: request.topology, workspace_strategy: WORKSPACE_STRATEGY, collaboration_mode: collaborationMode, failure_policy: failurePolicy,
 		...(prepared.writeScope.mode !== DEFAULT_WRITE_SCOPE_MODE || prepared.writeScope.source !== "built-in" ? { write_scope_mode: prepared.writeScope.mode, write_scope_mode_source: prepared.writeScope.source } : {}),
@@ -1523,6 +1529,7 @@ function stagedPrereqDigest(prepared: PreparedPlan): string {
 		lanes: prepared.lanes ?? null,
 		...(prepared.writeScope.mode !== DEFAULT_WRITE_SCOPE_MODE ? { write_scope_mode: prepared.writeScope.mode } : {}),
 		learned_constraints: evidenceSummary.learned_constraints ?? null,
+		factory_knowledge: evidenceSummary.factory_knowledge ?? null,
 		nodes: prepared.mapped.map(({ node, def, extensions, resolvedModel, isolation }) => ({
 			node_id: node.node_id,
 			kind: node.kind ?? "agent",
@@ -2174,8 +2181,9 @@ export function prepareFromRetainedDefinition(
 
 export function replayPlanMismatchError(
 	store: SessionStore,
-	existing: { task_id: string; learned_constraints_digest?: string },
+	existing: { task_id: string; learned_constraints_digest?: string; factory_knowledge_digest?: string },
 	currentDigest?: string,
+	currentKnowledgeDigest?: string,
 ): Error {
 	let previousDigest = existing.learned_constraints_digest;
 	if (previousDigest === undefined) {
@@ -2184,6 +2192,15 @@ export function replayPlanMismatchError(
 	if ((previousDigest ?? null) !== (currentDigest ?? null)) {
 		return new Error(
 			`request_id was already used for a different bootstrap plan (learned constraints digest changed from ${previousDigest ?? "none"} to ${currentDigest ?? "none"})`,
+		);
+	}
+	let previousKnowledgeDigest = existing.factory_knowledge_digest;
+	if (previousKnowledgeDigest === undefined) {
+		try { previousKnowledgeDigest = store.load(existing.task_id).factory_knowledge?.digest; } catch { /* ignore */ }
+	}
+	if ((previousKnowledgeDigest ?? null) !== (currentKnowledgeDigest ?? null)) {
+		return new Error(
+			`request_id was already used for a different bootstrap plan (factory knowledge digest changed from ${previousKnowledgeDigest ?? "none"} to ${currentKnowledgeDigest ?? "none"})`,
 		);
 	}
 	return new Error("request_id was already used for a different bootstrap plan");

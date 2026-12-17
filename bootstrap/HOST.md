@@ -133,6 +133,9 @@ signal to switch backends.
 Store the choice in the run manifest as `host_backend`. Recovery, cleanup and
 redelivery use that recorded value, regardless of the recovery caller's
 environment. If an older manifest has no `host_backend`, read it as `herdr`.
+Launch-time evidence (including `.pi/factory-knowledge/` pinned into
+`<session_dir>/factory-knowledge/` on manifest version `11`) is validated and
+persisted before any Host terminal starts, and never inside the release hook.
 
 ## Handles, fields and ownership
 

@@ -4,8 +4,6 @@
  * No currency cost, price tables, or money figures are stored or computed here.
  */
 
-import { DELEGATE_VERSION } from "./delegate-evidence.ts";
-
 export const COMPLETION_USAGE_VERSION = 10;
 
 export interface CompletionUsage {
@@ -156,9 +154,9 @@ export function parseCompletionUsage(raw: unknown): CompletionUsage {
 /**
  * Project completion usage without ever synthesizing zero for missing/legacy data:
  * - Command nodes (`nodeKind === "command"` or `command_evidence` present): `none_by_design`
- * - v10 completion with `usage`: `recorded`
+ * - v10+ completion with `usage`: `recorded`
  * - v9 or older non-command completion: `unavailable` (`pre_ledger_version`)
- * - v10 non-command completion without `usage`: `unavailable` (`usage_not_recorded`)
+ * - v10+ non-command completion without `usage`: `unavailable` (`usage_not_recorded`)
  */
 export function readCompletionUsage(
 	completion: { version?: number; usage?: CompletionUsage; result: { command_evidence?: unknown } },
@@ -167,11 +165,11 @@ export function readCompletionUsage(
 	if (nodeKind === "command" || completion.result.command_evidence !== undefined) {
 		return { status: "none_by_design", reason: "command_node" };
 	}
-	if ((completion.version === COMPLETION_USAGE_VERSION || completion.version === DELEGATE_VERSION) && completion.usage !== undefined) {
-		return { status: "recorded", usage: completion.usage };
-	}
 	if ((completion.version ?? 1) < COMPLETION_USAGE_VERSION) {
 		return { status: "unavailable", reason: "pre_ledger_version" };
+	}
+	if (completion.usage !== undefined) {
+		return { status: "recorded", usage: completion.usage };
 	}
 	return { status: "unavailable", reason: "usage_not_recorded" };
 }
