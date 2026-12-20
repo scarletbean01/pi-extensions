@@ -110,11 +110,13 @@ test("launch preparation runs Claude preflight and rejects missing executable or
 });
 
 test("launch preparation accepts an explicit api_key Claude delegate but refuses subscription as not yet runnable", () => {
+	const root = dirname(dirname(fileURLToPath(import.meta.url)));
 	const prepare = (auth: "api_key" | "subscription") => preparePlan({
 		...deps,
+		extensionDir: root,
 		preflightDelegate: () => ({ ok: true, binaryPath: "/usr/bin/claude", version: "2.1.353" }),
 	}, {
-		topology: "graph", project_cwd: process.cwd(), task: "Review docs", agents: [{ ...assignment, delegate: { ...config, auth } }],
+		topology: "graph", project_cwd: root, task: "Review docs", agents: [{ ...assignment, delegate: { ...config, auth } }],
 	}, undefined, false);
 	assert.doesNotThrow(() => prepare("api_key"));
 	assert.throws(() => prepare("subscription"), /\[configuration\].*subscription.*not runnable yet/);
