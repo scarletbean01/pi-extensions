@@ -361,5 +361,5 @@ The repository paths a **Node** is authorized to modify during an **Attempt**, c
 _Avoid_: File lock, sandbox, ownership (for mechanical path enforcement)
 
 **Factory blueprint**:
-A reusable starter plan and **Persona** set used to pre-populate a draft before publishing an immutable **Factory definition version** for a **Software factory**.
-_Avoid_: Droid, preset, workflow template
+A reusable starter plan and **Persona** set used to pre-populate a draft before publishing an immutable **Factory definition version** for a **Software factory**. It is either bundled with the extension or supplied by the user in a project or global `factory/templates` folder, and is chosen by name; a more local source shadows a less local one of the same name.
+_Avoid_: Droid, preset, workflow template, user template (a user-supplied blueprint is still a blueprint)

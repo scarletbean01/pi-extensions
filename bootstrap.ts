@@ -23,7 +23,7 @@ import { openBriefEditor } from "./factory/editor.ts";
 import { buildQueueView, formatQueueTable } from "./factory/queue.ts";
 import { createFactoryQueueScheduler } from "./factory/scheduler.ts";
 import { formatFactoryMetricsJson, formatFactoryMetricsReport, projectFactoryMetrics } from "./factory/telemetry.ts";
-import { listBundledTemplates, materializeTemplateDraft } from "./factory/templates.ts";
+import { listTemplates, materializeTemplate } from "./factory/templates.ts";
 import { getFactoryViewerStatus, startFactoryViewer, stopFactoryViewer } from "./factory/viewer-command.ts";
 import { INPUT_OUTCOME_KINDS, isInputOutcomeKind, VERSION_PATTERN } from "./bootstrap/factory-records.ts";
 import {
@@ -754,11 +754,12 @@ export default function (pi: ExtensionAPI) {
 					const sep = argPrefix.startsWith("--template=") ? "=" : " ";
 					const tplPrefix = argPrefix.slice(`--template${sep}`.length);
 					if (tplPrefix.includes(" ")) return null;
-					const matches = listBundledTemplates().filter(name => name.startsWith(tplPrefix));
-					return matches.length > 0 ? matches.map(name => ({ value: `publish --template${sep}${name}`, label: name })) : null;
+					const { env: serviceEnv, home: serviceHome } = service.getEnvironment();
+					const matches = listTemplates({ projectCwd: activeProjectCwd ?? process.cwd(), agentDir: piAgentDir(serviceEnv, serviceHome) }).filter(entry => entry.name.startsWith(tplPrefix));
+					return matches.length > 0 ? matches.map(entry => ({ value: `publish --template${sep}${entry.name}`, label: entry.name, description: entry.source })) : null;
 				}
 				if ((argPrefix === "" || argPrefix.startsWith("-")) && !argPrefix.includes(" ") && "--template".startsWith(argPrefix)) {
-					return [{ value: "publish --template", label: "--template", description: "Pre-fill from a bundled template" }];
+					return [{ value: "publish --template", label: "--template", description: "Pre-fill from a project, global or bundled template" }];
 				}
 				return null;
 			}
@@ -953,16 +954,20 @@ export default function (pi: ExtensionAPI) {
 						throw new Error("Usage: /factory publish [--template <name>]");
 					}
 					if (inAgentSession()) throw new Error("Factory publication cannot run from a Bootstrap worker session");
-					const prefill = templateName !== undefined
-						? JSON.stringify({ name: templateName, draft: materializeTemplateDraft(templateName, { projectCwd: ctx.cwd }) }, null, 2)
-						: undefined;
 					if (!ctx.hasUI) throw new Error("Factory publication needs interactive confirmation; use /factory publish in Pi with a UI");
+					const { env: serviceEnv, home: serviceHome } = service.getEnvironment();
+					const template = templateName !== undefined
+						? materializeTemplate(templateName, { projectCwd: ctx.cwd, agentDir: piAgentDir(serviceEnv, serviceHome) })
+						: undefined;
+					const prefill = template
+						? JSON.stringify({ name: template.name, draft: template.draft }, null, 2)
+						: undefined;
 					const raw = prefill !== undefined
-						? await ctx.ui.editor(`Publish factory definition from template "${templateName}" (JSON: {name, draft})`, prefill)
+						? await ctx.ui.editor(`Publish factory definition from ${template!.source} template "${templateName}"${template!.path ? ` (${template!.path})` : ""} (JSON: {name, draft})`, prefill)
 						: await ctx.ui.editor("Publish factory definition (JSON: {name, draft})");
 					if (raw === undefined) return;
 					const publication = JSON.parse(raw) as { name: string; draft: unknown };
-					const confirmed = await ctx.ui.confirm("Publish software factory?", `Validate and durably publish ${publication.name}; create no run?`);
+					const confirmed = await ctx.ui.confirm("Publish software factory?", `Validate and durably publish ${publication.name}${template ? ` from the ${template.source} template "${template.name}"${template.path ? ` (${template.path})` : ""}` : ""}; create no run?`);
 					if (!confirmed) return;
 					ctx.ui.notify(JSON.stringify(factory({ action: "publish", name: publication.name, draft: publication.draft, sessionModel: ctx.model ? { provider: ctx.model.provider, id: ctx.model.id, thinkingLevel: ctx.thinkingLevel } : undefined }), null, 2), "info");
 					return;
