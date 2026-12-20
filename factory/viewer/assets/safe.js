@@ -194,9 +194,10 @@
       if (parsed.pathname === "/" || parsed.pathname === "/index.html") {
         return `${parsed.pathname}${parsed.search}${parsed.hash}`;
       }
-      const apiMatch = /^\/api\/factories\/([^/]+)\/(live|inspect|queue|receipts|requests|proposals)$/.exec(parsed.pathname);
+      const apiMatch = /^\/api\/factories\/([^/]+)\/(live|inspect|queue|receipts|requests|proposals|metrics)$/.exec(parsed.pathname);
       if (!apiMatch) return null;
       const factory = decodeURIComponent(apiMatch[1]);
+      if (!VALID_ID.test(factory)) return null;
       const view = apiMatch[2];
       return pageUrl({
         factory,
@@ -792,7 +793,7 @@
     }
 
     if (type === "fetch-finished" || type === "sync") {
-      if (!eligible) {
+      if (!eligible || event?.errorStatus === 404 || pollState?.errorStatus === 404) {
         return Object.freeze({ action: "cancel-timer" });
       }
       if (!hasPendingTimer) {

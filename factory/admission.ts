@@ -22,6 +22,7 @@ import {
 	isFactoryStopped,
 	loadFactoryVersionCatalog,
 	openWritableDb,
+	requireVerifiedManager,
 	schemaVersion,
 	selectManager,
 	selectState,
@@ -241,37 +242,62 @@ export async function discardInput(ctx: AdmissionContext, request: DiscardInput)
 	const inputId = validateToken(request.input_id, "input_id");
 	request.assertAuthority?.();
 	const auth = requireAuthority(request.authority);
+	const readTargetRow = (db: DatabaseSync): { row: StoredInput; receipt: InputReceipt } => {
+		const raw = db.prepare("SELECT input_id, factory_id, reference, queue_position, bound_version, disposition, brief, brief_bytes, brief_digest, accepted_at, record_digest FROM factory_inputs WHERE input_id = ? AND factory_id = ?").get(inputId, factoryId);
+		if (!raw) throw new Error("Discard input not found");
+		const row = decodeStoredInputRow(raw);
+		const receipt = verifyInputRow(row);
+		if (receipt.disposition !== "queued") throw new Error(`Discard refused: input is ${receipt.disposition}; launch may have started`);
+		return { row, receipt };
+	};
+	let targetReceipt: InputReceipt;
+	let target: {
+		readonly factory_id: string;
+		readonly input_id: string;
+		readonly reference: string;
+		readonly queue_position: number;
+		readonly queue_position_kind: "waiting" | "acceptance";
+		readonly bound_version: string;
+		readonly consequences: string;
+	};
+	{
+		const db = openWritableDb(path, false);
+		if (!db) throw new Error(`Factory not found: ${factoryId}`);
+		let inReadTx = false;
+		try {
+			db.exec("BEGIN");
+			inReadTx = true;
+			requireVerifiedManager(db, factoryId, auth, {
+				assertAuthority: request.assertAuthority,
+				errorMessage: "Discard requires the current managing session authority",
+			});
+			targetReceipt = readTargetRow(db).receipt;
+			let queuePosition = targetReceipt.queue_position;
+			let positionKind: "waiting" | "acceptance" = "acceptance";
+			try {
+				const earlier = db.prepare("SELECT input_id, disposition FROM factory_inputs WHERE factory_id = ? AND queue_position < ?").all(factoryId, targetReceipt.queue_position) as Pick<StoredInput, "input_id" | "disposition">[];
+				const attempts = schemaVersion(db) >= 4 ? selectAttemptsWithTokens(db, factoryId).attempts : [];
+				queuePosition = waitingInputs(earlier, attempts).length + 1;
+				positionKind = "waiting";
+			} catch { /* Display only: unrelated attempt evidence must not prevent discard of an intact queued input. */ }
+			target = Object.freeze({ factory_id: factoryId, input_id: inputId, reference: targetReceipt.reference, queue_position: queuePosition, queue_position_kind: positionKind, bound_version: targetReceipt.bound_version, consequences: "Retain this receipt permanently and remove this unstarted input from launch eligibility; this cannot cancel a started run." });
+		} finally {
+			if (inReadTx) try { db.exec("ROLLBACK"); } catch { /* ignore */ }
+			db.close();
+		}
+	}
+	if (!(await request.confirm(target))) return undefined;
+	request.assertAuthority?.();
 	const db = openWritableDb(path, false);
 	if (!db) throw new Error(`Factory not found: ${factoryId}`);
 	try {
-		const readTarget = () => {
-			const raw = db.prepare("SELECT input_id, factory_id, reference, queue_position, bound_version, disposition, brief, brief_bytes, brief_digest, accepted_at, record_digest FROM factory_inputs WHERE input_id = ? AND factory_id = ?").get(inputId, factoryId);
-			if (!raw) throw new Error("Discard input not found");
-			const row = decodeStoredInputRow(raw);
-			const receipt = verifyInputRow(row);
-			if (receipt.disposition !== "queued") throw new Error(`Discard refused: input is ${receipt.disposition}; launch may have started`);
-			return receipt;
-		};
-		const targetReceipt = readTarget();
-		let queuePosition = targetReceipt.queue_position;
-		let positionKind: "waiting" | "acceptance" = "acceptance";
-		try {
-			const earlier = db.prepare("SELECT input_id, disposition FROM factory_inputs WHERE factory_id = ? AND queue_position < ?").all(factoryId, targetReceipt.queue_position) as Pick<StoredInput, "input_id" | "disposition">[];
-			const attempts = schemaVersion(db) >= 4 ? selectAttemptsWithTokens(db, factoryId).attempts : [];
-			queuePosition = waitingInputs(earlier, attempts).length + 1;
-			positionKind = "waiting";
-		} catch { /* Display only: unrelated attempt evidence must not prevent discard of an intact queued input. */ }
-		const target = Object.freeze({ factory_id: factoryId, input_id: inputId, reference: targetReceipt.reference, queue_position: queuePosition, queue_position_kind: positionKind, bound_version: targetReceipt.bound_version, consequences: "Retain this receipt permanently and remove this unstarted input from launch eligibility; this cannot cancel a started run." });
-		if (!(await request.confirm(target))) return undefined;
-		request.assertAuthority?.();
 		return inTransaction(db, () => {
-			assertFactoryMutable(db, factoryId);
-			const manager = selectManager(db, factoryId);
-			if (!manager || !authorityMatches(manager, auth)) throw new Error("Discard requires the current managing session authority");
-			request.assertAuthority?.();
-			const current = readTarget();
+			requireVerifiedManager(db, factoryId, auth, {
+				assertAuthority: request.assertAuthority,
+				errorMessage: "Discard requires the current managing session authority",
+			});
+			const { row, receipt: current } = readTargetRow(db);
 			if (current.input_id !== target.input_id || current.queue_position !== targetReceipt.queue_position || current.bound_version !== target.bound_version || current.disposition !== targetReceipt.disposition) throw new Error("Discard target changed during confirmation; inspect again");
-			const row = decodeStoredInputRow(db.prepare("SELECT * FROM factory_inputs WHERE input_id = ? AND factory_id = ?").get(inputId, factoryId));
 			const next = buildInputRow({ ...row, disposition: "discarded" });
 			db.prepare("UPDATE factory_inputs SET disposition=?, record_digest=? WHERE input_id=? AND disposition=?").run(next.disposition, next.record_digest, inputId, row.disposition);
 			return { ...current, disposition: "discarded" as const };

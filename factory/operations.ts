@@ -276,13 +276,12 @@ const FACTORY_ACTION_KINDS: Record<AnyFactoryRequest["action"], FactoryActionKin
 /** Shared operation boundary for factory publication, explicit resume, brief submission, launch, and read-only inspection/receipts. */
 export function factoryOperations(
 	path: string,
-	bootstrap: NonReleaseEvidenceReader & Pick<BootstrapService, "prepareDefinition"> & Partial<Pick<BootstrapService, "prepareFromDefinition" | "launchFromDefinition" | "status" | "defaultCoordinationPath" | "store" | "cancelFactoryRun" | "settlementObservations" | "retryFactoryDelivery" | "directionObservation" | "directionRouting" | "directionExhaustions">>,
+	bootstrap: FactoryBootstrapService,
 	commitOrOptions?: CommitBoundary | FactoryOperationsOptions,
 ) {
 	const options: FactoryOperationsOptions = typeof commitOrOptions === "function" ? { atCommit: commitOrOptions } : (commitOrOptions ?? {});
 	const atCommit = options.atCommit;
 	const atLaunchCommit = options.atLaunchCommit;
-	const presettled = new WeakSet<object>();
 	const coordPath = options.coordinationPath ?? bootstrap.defaultCoordinationPath?.() ?? join(dirname(resolve(path)), "factory-coordination.sqlite");
 
 	function guardFactoryMutation(rawFactoryId: unknown): void {
@@ -379,9 +378,11 @@ export function factoryOperations(
 	function operate(request: RetireConstraint): Promise<{ retired: boolean; target: ConstraintConfirmationTarget; proposal?: ConstraintProposalView; constraints_digest?: string }>;
 	function operate(request: ResolveConstraintConflict): Promise<{ resolved: boolean; replayed: boolean; resolution?: "reconfirm" | "abandon"; auto_resolved?: boolean; target: ConstraintConflictTarget; proposal: ConstraintProposalView; constraints_digest?: string }>;
 	function operate(request: RecordOutcome): RecordOutcomeResult;
-	function operate(request: FactoryRead): Factory[] | Identity[] | Inspection | InputReceipt | Factory;
+	function operate(request: FactoryRead): Factory[] | Identity[] | Inspection | InputReceipt | BindingView | Factory;
 	function operate(request: AnyFactoryRequest): FactoryOperationResult {
-		const actionKind = FACTORY_ACTION_KINDS[request.action];
+		const actionKind = Object.hasOwn(FACTORY_ACTION_KINDS, request.action)
+			? FACTORY_ACTION_KINDS[request.action]
+			: undefined;
 		if (!actionKind) throw new Error("Unknown factory operation");
 		if (actionKind === "sync_mutate" && "factory_id" in request) {
 			guardFactoryMutation(request.factory_id);
@@ -397,16 +398,17 @@ export function factoryOperations(
 	}
 
 	function dispatchOperate(request: AnyFactoryRequest): FactoryOperationDispatchResult {
-		if (request.action === "launch" && bootstrap.settlementObservations && !presettled.has(request)) {
+		if (request.action === "launch" && bootstrap.settlementObservations) {
 			// Release capacity held by a run that has reliably settled before judging whether the head may launch; failure to settle never blocks the normal path.
-			presettled.add(request);
 			return (async () => {
 				let settleNote: string | undefined;
 				try {
 					const settled = await operate({ action: "settle_run", factory_id: request.factory_id, authority: request.authority, ...(request.assertAuthorityAndTrust ? { assertAuthority: () => request.assertAuthorityAndTrust!() } : {}) });
 					if (!settled.settled && settled.settlement) settleNote = `the held run was not released: ${settled.reason}`;
 				} catch (error) { settleNote = `pre-launch settlement failed: ${errorMessage(error)}`; }
-				try { return await operate(request); } catch (error) {
+				try {
+					return await launchOrRetryFactory({ path, coordPath, bootstrap, atLaunchCommit }, request);
+				} catch (error) {
 					// Launch reports the real blocker; why the pre-launch settlement did not free capacity is kept as diagnostic context, never dropped.
 					if (settleNote && error instanceof Error) error.message += ` (${settleNote})`;
 					throw error;

@@ -31,7 +31,8 @@ function normalizeAttemptForOutcome(att: AttemptSummary): AttemptSummary {
 function attemptUncertaintyState(att: AttemptSummary) {
 	const normalized = normalizeAttemptForOutcome(att);
 	const knownState = Object.hasOwn(ATTEMPT_STATE_EXPLANATIONS, att.state);
-	const authContradiction = (att.state === "settled" || att.state === "cleared") && !att.release_authorized;
+	const authContradiction = (att.state === "settled" || att.state === "cleared") && !att.release_authorized
+		|| (att.state === "proven_not_released" && att.release_authorized);
 	const missingTerminalRecord = (att.state === "settled" && !att.settlement)
 		|| (att.state === "cleared" && !att.clearance && !att.settlement);
 	const outcomeUncertain = deriveRunOutcome(normalized) === "uncertain";

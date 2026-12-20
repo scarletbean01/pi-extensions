@@ -13,6 +13,7 @@
  * (`reject_exit_codes: [1]`) never routes crashes back to `implementer` as a test rejection.
  */
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -24,8 +25,11 @@ import { evaluateWriteScopePaths, normalizeWriteScopePath } from "../bootstrap/w
 export const SUPPORTED_TEST_RUNNER = "node:test";
 export const PROTECTED_TEST_WRITE_PATHS = ["test/**"] as const;
 export const DEFAULT_TEST_RUN_TIMEOUT_MS = 120_000;
+const MAX_CAPTURED_OUTPUT_BYTES = 512 * 1024;
+const MAX_EVENTS_FILE_BYTES = 8 * 1024 * 1024;
 const REPORTER_PATH = fileURLToPath(new URL("./protected-test-reporter.mjs", import.meta.url));
 const TEST_AUTHOR_NODE_ID = "test-author";
+const PRE_BUILD_NODE_ID = "pre-build-check";
 
 export interface RegressionTestSpec {
 	file?: string;
@@ -254,14 +258,15 @@ function readVerifiedTestAuthorOutputs(options: {
 	if (!resultFilePath) {
 		throw new Error("Missing test-author result path");
 	}
-	const st = lstatSync(resultFilePath);
+	const resolvedResultPath = resolve(realSessionDir, resultFilePath);
+	const st = lstatSync(resolvedResultPath);
 	if (st.isSymbolicLink() || !st.isFile()) {
 		throw new Error(`test-author result path must be a regular non-symlink file: ${resultFilePath}`);
 	}
-	if (!isInsideDir(realSessionDir, realpathSync(resultFilePath))) {
+	if (!isInsideDir(realSessionDir, realpathSync(resolvedResultPath))) {
 		throw new Error(`test-author result path escapes session_dir: ${resultFilePath}`);
 	}
-	const completion = readRegularJsonNoSymlink<{ result?: BootstrapResult }>(resultFilePath, "test-author result");
+	const completion = readRegularJsonNoSymlink<{ result?: BootstrapResult }>(resolvedResultPath, "test-author result");
 	if (!completion?.result || completion.result.status !== "success") {
 		throw new Error(`test-author result is not successful (status: ${completion?.result?.status ?? "missing"})`);
 	}
@@ -271,6 +276,45 @@ function readVerifiedTestAuthorOutputs(options: {
 	return completion.result.outputs;
 }
 
+function hashProtectedTestFiles(spec: ProtectedTestSpec): Record<string, string> {
+	const hashes: Record<string, string> = {};
+	for (const rel of spec.testFiles) {
+		const abs = spec.resolvedFiles.get(rel);
+		if (!abs) throw new Error(`Unresolved protected test file: ${rel}`);
+		hashes[rel] = createHash("sha256").update(readFileSync(abs)).digest("hex");
+	}
+	return hashes;
+}
+
+function readVerifiedPreBuildTestFileHashes(options: {
+	sessionDir: string;
+	upstreamIndexPath?: string;
+}): Record<string, string> | undefined {
+	const realSessionDir = realpathSync(options.sessionDir);
+	const index = readVerifiedUpstreamIndex(realSessionDir, options.upstreamIndexPath);
+	const entry = index.entries.findLast(item => item.node_id === PRE_BUILD_NODE_ID);
+	if (!entry || entry.status !== "success" || !entry.result_path || !entry.result_hash) return undefined;
+	const resolvedResultPath = resolve(realSessionDir, entry.result_path);
+	const st = lstatSync(resolvedResultPath);
+	if (st.isSymbolicLink() || !st.isFile()) {
+		throw new Error(`pre-build result path must be a regular non-symlink file: ${entry.result_path}`);
+	}
+	if (!isInsideDir(realSessionDir, realpathSync(resolvedResultPath))) {
+		throw new Error(`pre-build result path escapes session_dir: ${entry.result_path}`);
+	}
+	const completion = readRegularJsonNoSymlink<{ result?: BootstrapResult }>(resolvedResultPath, "pre-build result");
+	if (!completion?.result || resultHash(completion.result) !== entry.result_hash) {
+		throw new Error("pre-build result hash mismatch against upstream-index.json");
+	}
+	const rawHashes = completion.result.outputs?.test_file_hashes;
+	if (!isRecord(rawHashes)) return undefined;
+	const out: Record<string, string> = Object.create(null);
+	for (const [k, v] of Object.entries(rawHashes)) {
+		if (typeof v === "string" && /^[a-f0-9]{64}$/.test(v)) out[k] = v;
+	}
+	return Object.keys(out).length > 0 ? out : undefined;
+}
+
 /** Parse structured NDJSON events emitted by `protected-test-reporter.mjs`. */
 export function parseReporterEvents(raw: string): ReporterEvent[] {
 	const events: ReporterEvent[] = [];
@@ -278,12 +322,62 @@ export function parseReporterEvents(raw: string): ReporterEvent[] {
 		const trimmed = line.trim();
 		if (!trimmed) continue;
 		const parsed = JSON.parse(trimmed) as unknown;
-		if (!isRecord(parsed) || typeof parsed.type !== "string" || !isRecord(parsed.data)) {
+		if (
+			!isRecord(parsed)
+			|| (parsed.type !== "test:pass" && parsed.type !== "test:fail" && parsed.type !== "test:summary")
+			|| !isRecord(parsed.data)
+		) {
 			throw new Error(`Malformed reporter event record: ${trimmed.slice(0, 120)}`);
 		}
 		events.push(parsed as unknown as ReporterEvent);
 	}
 	return events;
+}
+
+function buildSanitizedChildEnv(): NodeJS.ProcessEnv {
+	const childEnv: NodeJS.ProcessEnv = {};
+	for (const [key, value] of Object.entries(process.env)) {
+		if (value === undefined) continue;
+		if (
+			key === "NODE_OPTIONS"
+			|| key.startsWith("BOOTSTRAP_")
+			|| key.startsWith("NODE_TEST_")
+			|| key.startsWith("NODE_REPL_")
+		) {
+			continue;
+		}
+		childEnv[key] = value;
+	}
+	return childEnv;
+}
+
+function decodeUtf8Prefix(buf: Buffer): string {
+	// Trim any incomplete trailing multi-byte UTF-8 sequence to avoid emitting U+FFFD at the truncation cap.
+	let end = buf.length;
+	let cont = 0;
+	while (end > 0 && (buf[end - 1]! & 0xc0) === 0x80 && cont < 3) {
+		end--;
+		cont++;
+	}
+	if (end > 0) {
+		const lead = buf[end - 1]!;
+		const expectedLen = lead >= 0xf0 ? 4 : lead >= 0xe0 ? 3 : lead >= 0xc0 ? 2 : 1;
+		if (expectedLen > 1 && buf.length - (end - 1) < expectedLen) {
+			return buf.subarray(0, end - 1).toString("utf8");
+		}
+	}
+	return buf.toString("utf8");
+}
+
+function killChildTree(child: ReturnType<typeof spawn> | undefined, detached: boolean, signal: NodeJS.Signals): void {
+	if (!child) return;
+	if (detached && child.pid) {
+		try {
+			process.kill(-child.pid, signal);
+			return;
+		} catch { /* fall through to direct kill */ }
+	}
+	try { child.kill(signal); } catch { /* ignore */ }
 }
 
 async function execNodeTestRunner(
@@ -297,9 +391,9 @@ async function execNodeTestRunner(
 		: DEFAULT_TEST_RUN_TIMEOUT_MS;
 	const tempDir = mkdtempSync(join(tmpdir(), "protected-test-gate-"));
 	const eventsFile = join(tempDir, "events.ndjson");
+	const detached = process.platform !== "win32";
 	try {
-		const childEnv: NodeJS.ProcessEnv = { ...process.env };
-		delete childEnv.NODE_TEST_CONTEXT;
+		const childEnv = buildSanitizedChildEnv();
 		const args = [
 			"--test",
 			`--test-reporter=${reporterPath}`,
@@ -318,10 +412,15 @@ async function execNodeTestRunner(
 		}>(resolveRun => {
 			let stdout = "";
 			let stderr = "";
+			let stdoutBytes = 0;
+			let stderrBytes = 0;
+			let stdoutTruncated = false;
+			let stderrTruncated = false;
 			let spawnError: string | undefined;
 			let timedOut = false;
 			let settled = false;
 			let killTimer: NodeJS.Timeout | undefined;
+			let drainTimer: NodeJS.Timeout | undefined;
 			let child: ReturnType<typeof spawn> | undefined;
 			const finish = (result: {
 				exitCode: number | null;
@@ -335,14 +434,21 @@ async function execNodeTestRunner(
 				settled = true;
 				clearTimeout(timeoutTimer);
 				if (killTimer) clearTimeout(killTimer);
+				if (drainTimer) clearTimeout(drainTimer);
 				resolveRun(result);
 			};
 
 			const timeoutTimer = setTimeout(() => {
 				timedOut = true;
-				try { child?.kill("SIGTERM"); } catch { /* ignore */ }
+				killChildTree(child, detached, "SIGTERM");
 				killTimer = setTimeout(() => {
-					try { child?.kill("SIGKILL"); } catch { /* ignore */ }
+					killChildTree(child, detached, "SIGKILL");
+					child?.stdout?.destroy();
+					child?.stderr?.destroy();
+					drainTimer = setTimeout(() => {
+						finish({ exitCode: null, signal: "SIGKILL", timedOut: true, spawnError, stdout, stderr });
+					}, 250);
+					drainTimer.unref();
 				}, 500);
 				killTimer.unref();
 			}, timeoutMs);
@@ -351,6 +457,7 @@ async function execNodeTestRunner(
 				child = spawn(process.execPath, args, {
 					cwd: projectCwd,
 					shell: false,
+					detached,
 					env: childEnv,
 					stdio: ["ignore", "pipe", "pipe"],
 				});
@@ -358,8 +465,32 @@ async function execNodeTestRunner(
 				finish({ exitCode: null, signal: null, timedOut: false, spawnError: errorMessage(error), stdout, stderr });
 				return;
 			}
-			child.stdout?.on("data", (chunk: Buffer) => { stdout += chunk.toString("utf8"); });
-			child.stderr?.on("data", (chunk: Buffer) => { stderr += chunk.toString("utf8"); });
+			child.stdout?.on("data", (chunk: Buffer) => {
+				if (stdoutTruncated) return;
+				if (stdoutBytes + chunk.length > MAX_CAPTURED_OUTPUT_BYTES) {
+					const remaining = Math.max(0, MAX_CAPTURED_OUTPUT_BYTES - stdoutBytes);
+					if (remaining > 0) stdout += decodeUtf8Prefix(chunk.subarray(0, remaining));
+					stdout += "\n...[stdout truncated]...\n";
+					stdoutBytes = MAX_CAPTURED_OUTPUT_BYTES;
+					stdoutTruncated = true;
+					return;
+				}
+				stdoutBytes += chunk.length;
+				stdout += chunk.toString("utf8");
+			});
+			child.stderr?.on("data", (chunk: Buffer) => {
+				if (stderrTruncated) return;
+				if (stderrBytes + chunk.length > MAX_CAPTURED_OUTPUT_BYTES) {
+					const remaining = Math.max(0, MAX_CAPTURED_OUTPUT_BYTES - stderrBytes);
+					if (remaining > 0) stderr += decodeUtf8Prefix(chunk.subarray(0, remaining));
+					stderr += "\n...[stderr truncated]...\n";
+					stderrBytes = MAX_CAPTURED_OUTPUT_BYTES;
+					stderrTruncated = true;
+					return;
+				}
+				stderrBytes += chunk.length;
+				stderr += chunk.toString("utf8");
+			});
 			child.on("error", err => {
 				spawnError = errorMessage(err);
 				finish({ exitCode: null, signal: null, timedOut, spawnError, stdout, stderr });
@@ -369,9 +500,14 @@ async function execNodeTestRunner(
 			});
 		});
 
-		const events = existsSync(eventsFile)
-			? parseReporterEvents(readFileSync(eventsFile, "utf8"))
-			: [];
+		let events: ReporterEvent[] = [];
+		if (!run.timedOut && existsSync(eventsFile)) {
+			const st = statSync(eventsFile);
+			if (st.size > MAX_EVENTS_FILE_BYTES) {
+				throw new Error(`Protected test reporter output exceeded ${MAX_EVENTS_FILE_BYTES} bytes (${st.size} bytes)`);
+			}
+			events = parseReporterEvents(readFileSync(eventsFile, "utf8"));
+		}
 		return { ...run, timeoutMs, events };
 	} finally {
 		rmSync(tempDir, { recursive: true, force: true });
@@ -417,6 +553,11 @@ export function classifyPreBuildRun(
 		const msg = `Protected test runner failed (${run.spawnError ?? `signal ${run.signal}`})`;
 		return { exitCode: 2, message: msg, stderr: [msg, run.stderr.trim()].filter(Boolean).join("\n") };
 	}
+	const overallSummary = [...run.events].reverse().find(ev => ev.type === "test:summary" && ev.data.file === undefined);
+	if (!overallSummary?.data.counts) {
+		const msg = "Protected test runner produced no overall summary during pre-build check";
+		return { exitCode: 2, message: msg, stderr: [msg, run.stderr.trim(), run.stdout.trim()].filter(Boolean).join("\n") };
+	}
 
 	const fileLevelFailure = run.events.find(ev => ev.type === "test:fail" && !ev.data.entryFile);
 	if (fileLevelFailure) {
@@ -446,7 +587,7 @@ export function classifyPreBuildRun(
 			return { exitCode: 1, message: msg, stderr: [msg, run.stdout.trim()].filter(Boolean).join("\n") };
 		}
 		for (const ev of matches) matchedLeafSet.add(ev);
-		if (matches.some(ev => ev.data.skip !== undefined || ev.data.todo !== undefined)) {
+		if (matches.some(ev => Boolean(ev.data.skip) || Boolean(ev.data.todo))) {
 			const msg = `BLOCKED: Regression test ${JSON.stringify(entry.test_name)} was skipped or marked todo instead of reproducing the expected failure`;
 			return { exitCode: 1, message: msg, stderr: msg };
 		}
@@ -483,6 +624,11 @@ export function classifyPreBuildRun(
 		return { exitCode: 1, message: msg, stderr: [msg, run.stdout.trim()].filter(Boolean).join("\n") };
 	}
 
+	if (run.exitCode === 0) {
+		const msg = "Protected test runner exited 0 during pre-build check despite expecting regression test failure";
+		return { exitCode: 2, message: msg, stderr: [msg, run.stderr.trim(), run.stdout.trim()].filter(Boolean).join("\n") };
+	}
+
 	const msg = `Pre-build check admitted implementer: ${spec.regressionTests.length} regression test(s) reproduced expected assertion failure`;
 	return {
 		exitCode: 0,
@@ -495,6 +641,7 @@ export function classifyPreBuildRun(
 				pre_build_verified: true,
 				test_files: spec.testFiles,
 				verified_regression_tests: spec.regressionTests.map(r => r.test_name),
+				test_file_hashes: hashProtectedTestFiles(spec),
 			},
 		}),
 	};
@@ -530,15 +677,30 @@ export function classifyPostBuildRun(
 			const msg = `Protected regression test ${JSON.stringify(entry.test_name)} did not pass`;
 			return { exitCode: 1, message: msg, stderr: msg, stdout: run.stdout };
 		}
-		if (passed.some(ev => ev.data.skip !== undefined || ev.data.todo !== undefined)) {
+		if (passed.some(ev => Boolean(ev.data.skip) || Boolean(ev.data.todo))) {
 			const msg = `Protected regression test ${JSON.stringify(entry.test_name)} was skipped or marked todo`;
 			return { exitCode: 1, message: msg, stderr: msg, stdout: run.stdout };
 		}
 	}
 
 	const counts = overallSummary.data.counts;
-	if (run.exitCode !== 0 || !overallSummary.data.success || (counts.tests ?? 0) === 0 || (counts.failed ?? 0) > 0 || (counts.cancelled ?? 0) > 0) {
-		const msg = `Declared protected test file(s) failed (${counts.passed ?? 0} passed, ${counts.failed ?? 0} failed, ${counts.tests ?? 0} total)`;
+	const skippedOrTodo = (counts.skipped ?? 0) > 0 || (counts.todo ?? 0) > 0;
+	const passedCount = counts.passed ?? 0;
+	const totalCount = counts.tests ?? 0;
+	if (
+		run.exitCode !== 0
+		|| !overallSummary.data.success
+		|| totalCount === 0
+		|| (counts.failed ?? 0) > 0
+		|| (counts.cancelled ?? 0) > 0
+		|| skippedOrTodo
+		|| passedCount === 0
+		|| passedCount !== totalCount
+	) {
+		const detail = skippedOrTodo
+			? `${passedCount} passed, ${counts.failed ?? 0} failed, ${counts.skipped ?? 0} skipped, ${counts.todo ?? 0} todo, ${totalCount} total`
+			: `${passedCount} passed, ${counts.failed ?? 0} failed, ${totalCount} total`;
+		const msg = `Declared protected test file(s) failed (${detail})`;
 		return { exitCode: 1, message: msg, stderr: [msg, run.stderr.trim()].filter(Boolean).join("\n"), stdout: run.stdout };
 	}
 
@@ -583,6 +745,18 @@ export async function runProtectedTestGate(options: {
 	}
 
 	try {
+		if (options.mode === "post-build") {
+			const expectedHashes = readVerifiedPreBuildTestFileHashes(options);
+			if (expectedHashes) {
+				const currentHashes = hashProtectedTestFiles(spec);
+				for (const rel of spec.testFiles) {
+					if (Object.hasOwn(expectedHashes, rel) && expectedHashes[rel] && currentHashes[rel] !== expectedHashes[rel]) {
+						const msg = `Protected test file ${JSON.stringify(rel)} was modified after pre-build verification`;
+						return { exitCode: 2, message: msg, stderr: msg };
+					}
+				}
+			}
+		}
 		const run = await execNodeTestRunner(options.projectCwd, spec.testFiles, {
 			reporterPath: options.reporterPath,
 			timeoutMs: options.timeoutMs,

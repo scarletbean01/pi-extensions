@@ -3,6 +3,7 @@ import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import {
 	PROVEN_NON_RELEASE_ERROR,
+	resolveCheckoutIdentity,
 	verifyFactoryNonReleaseEvidence,
 	verifyTerminallySupersededNonReleaseAttempt,
 	type StoredAttemptWithRowId,
@@ -39,8 +40,11 @@ import {
 	attachPassiveCoordInTransaction,
 	databaseExists,
 	digest,
+	inspectCoordContinuityReadOnly,
 	openPassiveDatabase,
 	openWritableWithCoord,
+	readAnchorFile,
+	requireVerifiedManager,
 	selectAttemptRowsWithTokens,
 	selectCheckoutHold,
 	selectFactoryHold,
@@ -139,24 +143,37 @@ export function heldReleasedAttempt(view: Pick<Inspection, "attempts">): Attempt
 export function assertOwnsBothHolds(
 	db: DatabaseSync,
 	factoryId: string,
-	attempt: Pick<StoredAttempt, "attempt_id" | "task_id" | "canonical_checkout">,
+	attempt: Pick<StoredAttempt, "attempt_id" | "task_id" | "canonical_checkout" | "input_id" | "request_id" | "checkout_key">,
 	factoryDbPath: string,
 	subject: string,
+	options: { strictReleased?: boolean } = {},
 ): { fHold: StoredFactoryHold; cHold: StoredCheckoutHold } {
 	const fHold = selectFactoryHold(db, factoryId);
 	const cHold = selectCheckoutHold(db, attempt.canonical_checkout);
-	if (
+	const baseMismatch =
 		!fHold
 		|| !cHold
 		|| fHold.attempt_id !== attempt.attempt_id
 		|| cHold.attempt_id !== attempt.attempt_id
 		|| fHold.task_id !== attempt.task_id
 		|| cHold.task_id !== attempt.task_id
-		|| cHold.factory_db_path !== realpathSync(factoryDbPath)
-	) {
+		|| cHold.factory_db_path !== realpathSync(factoryDbPath);
+	const strictMismatch = options.strictReleased && fHold && cHold
+		? (
+			fHold.state !== "released"
+			|| cHold.state !== "released"
+			|| cHold.factory_id !== factoryId
+			|| fHold.input_id !== attempt.input_id
+			|| cHold.input_id !== attempt.input_id
+			|| fHold.request_id !== attempt.request_id
+			|| cHold.request_id !== attempt.request_id
+			|| cHold.checkout_key !== attempt.checkout_key
+		)
+		: false;
+	if (baseMismatch || strictMismatch) {
 		throw new Error(`${subject} does not own both capacity holds`);
 	}
-	return { fHold, cHold };
+	return { fHold: fHold!, cHold: cHold! };
 }
 
 const SETTLEMENT_PREFIX = "settlement:";
@@ -502,15 +519,16 @@ export function reconcileProvenNonRelease(
 	coordPath: string,
 	factoryName: string,
 	bootstrap: NonReleaseEvidenceReader,
+	coordPreAttached?: boolean,
 ): RetirementDiagnostic[] {
 	// Takeover is called only after the exact prior manager process is fenced. An intact reserved
 	// attempt can therefore be fenced too, but only with its exact run manifest/sidecar, both holds,
 	// managed-run association and no release marker. Marker absence alone is never proof.
 	const attempts = db.prepare(`SELECT attempt_id, factory_id, input_id, bound_version, request_id, task_id, canonical_checkout, checkout_key, state,
 		release_authorized, release_authorized_at, release_token_digest, release_nonce_digest, error, created_at, updated_at, record_digest
-		FROM factory_attempts WHERE factory_id = ? AND state IN ('failed_before_release', 'reserved', 'proven_not_released') ORDER BY created_at, rowid`).all(factoryId).map(decodeStoredAttemptRow);
+		FROM factory_attempts WHERE factory_id = ? AND state IN ('failed_before_release', 'reserved', 'proven_not_released') ORDER BY created_at ASC, rowid ASC`).all(factoryId).map(decodeStoredAttemptRow);
 	if (attempts.length === 0) return [];
-	return withAttachedCoordOnOpenDb(db, coordPath, canonicalCoord => {
+	const runWithCoord = (canonicalCoord: string): RetirementDiagnostic[] => {
 		for (const raw of attempts) {
 			if (raw.state === "proven_not_released") continue;
 			const attempt = validateAttemptRow(raw);
@@ -557,7 +575,21 @@ export function reconcileProvenNonRelease(
 			coordDbPath: canonicalCoord,
 			bootstrap,
 		}).kept;
-	});
+	};
+	if (coordPreAttached !== undefined) {
+		if (!coordPreAttached) {
+			const anchor = readAnchorFile(coordPath);
+			throw new Error(anchor?.state === "committed"
+				? "Factory coordination database is missing despite its committed continuity anchor; takeover refused without recreating it"
+				: "Factory coordination database is missing for retained attempts; takeover refused without recreating it");
+		}
+		db.prepare("SELECT task_id FROM coord.managed_runs LIMIT 0").all();
+		db.prepare("SELECT task_id FROM coord.checkout_holds LIMIT 0").all();
+		const continuity = inspectCoordContinuityReadOnly(coordPath, db);
+		if (continuity.error) throw new Error(`Cannot prove non-release with invalid coordination continuity: ${continuity.error}`);
+		return runWithCoord(realpathSync(coordPath));
+	}
+	return withAttachedCoordOnOpenDb(db, coordPath, runWithCoord);
 }
 
 // A reservation can be inspected before Bootstrap writes any files. Once launch has
@@ -654,16 +686,45 @@ export async function redeliverHandoff(ctx: SettlementContext, request: Redelive
 	const view = inspectFactory(factoryId);
 	const held = heldReleasedAttempt(view);
 	if (!held) throw new Error("No released run holds this factory's capacity");
+	if (view.uncertainty.length > 0) {
+		const reason = `Cannot redeliver handoff while factory evidence is uncertain: ${view.uncertainty.join("; ")}`;
+		return { task_id: held.task_id, action: "retry_delivery", assessments: [], closed: reason, refused: reason };
+	}
+	if (held.uncertainty && held.uncertainty.length > 0) {
+		const reason = `Cannot redeliver handoff while active attempt evidence is uncertain: ${held.uncertainty.join("; ")}`;
+		return { task_id: held.task_id, action: "retry_delivery", assessments: [], closed: reason, refused: reason };
+	}
 	const check = () => {
 		request.assertAuthority?.();
+		const authority = requireAuthority(request.authority);
 		const db = openWritableWithCoord(path, coordPath);
+		let inTx = false;
 		try {
-			assertFactoryMutable(db, factoryId);
-			const manager = selectManager(db, factoryId);
-			if (!manager || !authorityMatches(manager, requireAuthority(request.authority))) throw new Error("Factory redelivery requires the current managing session authority");
-			const fh = selectFactoryHold(db, factoryId);
-			if (!fh || fh.attempt_id !== held.attempt_id) throw new Error("Redelivery target no longer owns the factory hold");
-		} finally { db.close(); }
+			db.exec("BEGIN IMMEDIATE");
+			inTx = true;
+			assertLaunchStorageSchema(db, "factory redelivery");
+			verifyCoordSchemaForRelease(db, coordPath);
+			requireVerifiedManager(db, factoryId, authority, {
+				assertAuthority: request.assertAuthority,
+				errorMessage: "Factory redelivery requires the current managing session authority",
+			});
+			const raw = db.prepare("SELECT * FROM factory_attempts WHERE attempt_id = ?").get(held.attempt_id) as StoredAttempt | undefined;
+			if (!raw) throw new Error("Redelivery target attempt is missing");
+			const attempt = validateAttemptRow(raw);
+			if (attempt.factory_id !== factoryId || attempt.task_id !== held.task_id || attempt.state !== "released" || attempt.release_authorized !== 1) {
+				throw new Error("Redelivery target is no longer a released attempt");
+			}
+			assertOwnsBothHolds(db, factoryId, attempt, path, "Redelivery target", { strictReleased: true });
+			const checkoutIdentity = resolveCheckoutIdentity(attempt.canonical_checkout);
+			if (checkoutIdentity.checkout_key !== attempt.checkout_key) {
+				throw new Error("Redelivery target physical checkout identity changed");
+			}
+			db.exec("ROLLBACK");
+			inTx = false;
+		} finally {
+			if (inTx) try { db.exec("ROLLBACK"); } catch { /* ignore */ }
+			db.close();
+		}
 	};
 	check();
 	return bootstrap.retryFactoryDelivery(
@@ -695,9 +756,10 @@ export async function settleRun(ctx: SettlementContext, request: SettleRun): Pro
 					inTx = true;
 					assertLaunchStorageSchema(db, "factory settlement");
 					verifyCoordSchemaForRelease(db, coordPath);
-					const { factoryRow } = assertFactoryMutable(db, factoryId);
-					const manager = selectManager(db, factoryId);
-					if (!manager || !authorityMatches(manager, requireAuthority(request.authority))) throw new Error("Factory settlement requires the current managing session authority");
+					const { factoryRow, manager } = requireVerifiedManager(db, factoryId, requireAuthority(request.authority), {
+						assertAuthority: request.assertAuthority,
+						errorMessage: "Factory settlement requires the current managing session authority",
+					});
 					keptDiagnostics = retireSupersededNonReleaseManagedRuns(db, {
 						factoryId,
 						factoryName: factoryRow.name,
@@ -730,9 +792,10 @@ export async function settleRun(ctx: SettlementContext, request: SettleRun): Pro
 			inTx = true;
 			assertLaunchStorageSchema(db, "factory settlement");
 			verifyCoordSchemaForRelease(db, coordPath);
-			const { factoryRow } = assertFactoryMutable(db, factoryId);
-			const manager = selectManager(db, factoryId);
-			if (!manager || !authorityMatches(manager, requireAuthority(request.authority))) throw new Error("Factory settlement requires the current managing session authority");
+			const { factoryRow, manager } = requireVerifiedManager(db, factoryId, requireAuthority(request.authority), {
+				assertAuthority: request.assertAuthority,
+				errorMessage: "Factory settlement requires the current managing session authority",
+			});
 			const raw = db.prepare("SELECT * FROM factory_attempts WHERE attempt_id = ?").get(heldFailed.attempt_id) as StoredAttempt | undefined;
 			if (!raw) throw new Error("Failed pre-release attempt is missing");
 			const attempt = validateAttemptRow(raw);
@@ -767,7 +830,7 @@ export async function settleRun(ctx: SettlementContext, request: SettleRun): Pro
 				return { settled: false, reason: `Launch failed before release and non-release is not yet proven: ${proof.reason}` };
 			}
 			const nowIso = new Date().toISOString();
-			const next = buildAttemptRow({ ...attempt, state: "proven_not_released", error: "release permission was never committed", updated_at: nowIso });
+			const next = buildAttemptRow({ ...attempt, state: "proven_not_released", error: PROVEN_NON_RELEASE_ERROR, updated_at: nowIso });
 			db.prepare("UPDATE factory_attempts SET state = ?, error = ?, updated_at = ?, record_digest = ? WHERE attempt_id = ? AND state = 'failed_before_release' AND release_authorized = 0")
 				.run(next.state, next.error, next.updated_at, next.record_digest, next.attempt_id);
 			request.assertAuthority?.();
@@ -786,15 +849,17 @@ export async function settleRun(ctx: SettlementContext, request: SettleRun): Pro
 		db.exec("BEGIN IMMEDIATE");
 		inTx = true;
 		assertLaunchStorageSchema(db, "factory settlement");
-		const { factoryRow } = assertFactoryMutable(db, factoryId);
-		const manager = selectManager(db, factoryId);
-		if (!manager || !authorityMatches(manager, requireAuthority(request.authority))) throw new Error("Factory settlement requires the current managing session authority");
+		verifyCoordSchemaForRelease(db, coordPath);
+		const { factoryRow, manager } = requireVerifiedManager(db, factoryId, requireAuthority(request.authority), {
+			assertAuthority: request.assertAuthority,
+			errorMessage: "Factory settlement requires the current managing session authority",
+		});
 		const raw = db.prepare("SELECT * FROM factory_attempts WHERE attempt_id = ?").get(held.attempt_id) as StoredAttempt | undefined;
 		if (!raw) throw new Error("Settlement target attempt is missing");
 		const attempt = validateAttemptRow(raw);
 		if (attempt.factory_id !== factoryId || attempt.state !== "released" || attempt.release_authorized !== 1) throw new Error("Settlement target changed before commit");
-		const { fHold, cHold } = assertOwnsBothHolds(db, factoryId, attempt, path, "Settlement target");
-		const inputRaw = db.prepare("SELECT input_id, factory_id, reference, queue_position, bound_version, disposition, brief, brief_bytes, brief_digest, accepted_at, record_digest FROM factory_inputs WHERE input_id = ?").get(attempt.input_id) as StoredInput | undefined;
+		const { fHold, cHold } = assertOwnsBothHolds(db, factoryId, attempt, path, "Settlement target", { strictReleased: true });
+		const inputRaw = db.prepare("SELECT input_id, factory_id, reference, queue_position, bound_version, disposition, brief, brief_bytes, brief_digest, accepted_at, record_digest FROM factory_inputs WHERE input_id = ? AND factory_id = ?").get(attempt.input_id, factoryId) as StoredInput | undefined;
 		if (!inputRaw) throw new Error("Settlement input is missing");
 		verifyInputRow(inputRaw);
 		if (inputRaw.disposition !== "running") throw new Error(`Settlement input is "${inputRaw.disposition}", not running`);
@@ -890,16 +955,18 @@ export async function clearHold(ctx: SettlementContext, request: ClearHold): Pro
 		db.exec("BEGIN IMMEDIATE");
 		inTx = true;
 		assertLaunchStorageSchema(db, "factory clearance");
-		const { factoryRow } = assertFactoryMutable(db, factoryId);
-		const manager = selectManager(db, factoryId);
-		if (!manager || !authorityMatches(manager, requireAuthority(request.authority))) throw new Error("Factory clearance requires the current managing session authority");
+		verifyCoordSchemaForRelease(db, coordPath);
+		const { factoryRow, manager } = requireVerifiedManager(db, factoryId, requireAuthority(request.authority), {
+			assertAuthority: request.assertAuthority,
+			errorMessage: "Factory clearance requires the current managing session authority",
+		});
 		const raw = db.prepare("SELECT * FROM factory_attempts WHERE attempt_id = ?").get(attemptId) as StoredAttempt | undefined;
 		if (!raw) throw new Error("Clearance target attempt is missing");
 		const attempt = validateAttemptRow(raw);
 		if (attempt.factory_id !== factoryId || attempt.input_id !== inputId || attempt.task_id !== taskId || attempt.bound_version !== target.bound_version || attempt.state !== "released" || attempt.release_authorized !== 1) throw new Error("Clearance target identity or eligibility changed before commit");
 		const { fHold, cHold } = assertOwnsBothHolds(db, factoryId, attempt, path, "Clearance target");
 		if (fHold.held_at !== target.holds.factory_held_at || cHold.held_at !== target.holds.checkout_held_at) throw new Error("Clearance holds changed after confirmation");
-		const inputRaw = db.prepare("SELECT input_id, factory_id, reference, queue_position, bound_version, disposition, brief, brief_bytes, brief_digest, accepted_at, record_digest FROM factory_inputs WHERE input_id = ?").get(inputId) as StoredInput | undefined;
+		const inputRaw = db.prepare("SELECT input_id, factory_id, reference, queue_position, bound_version, disposition, brief, brief_bytes, brief_digest, accepted_at, record_digest FROM factory_inputs WHERE input_id = ? AND factory_id = ?").get(inputId, factoryId) as StoredInput | undefined;
 		if (!inputRaw) throw new Error("Clearance input is missing");
 		verifyInputRow(inputRaw);
 		if (inputRaw.disposition === "settled" || inputRaw.disposition === "cleared") throw new Error(`Clearance input is already "${inputRaw.disposition}"`);
@@ -970,14 +1037,18 @@ export async function cancelRun(ctx: SettlementContext, request: CancelRun): Pro
 		try {
 			db.exec("BEGIN IMMEDIATE");
 			assertLaunchStorageSchema(db, "factory cancellation");
-			assertFactoryMutable(db, factoryId);
-			const manager = selectManager(db, factoryId);
-			if (!manager || !authorityMatches(manager, authority)) throw new Error("Factory cancellation requires the current managing session authority");
+			verifyCoordSchemaForRelease(db, coordPath);
+			const { manager } = requireVerifiedManager(db, factoryId, authority, {
+				assertAuthority: request.assertAuthority,
+				errorMessage: "Factory cancellation requires the current managing session authority",
+			});
 			const raw = db.prepare("SELECT * FROM factory_attempts WHERE attempt_id = ?").get(attemptId) as StoredAttempt | undefined;
 			if (!raw) throw new Error("Cancellation target attempt is missing");
 			const attempt = validateAttemptRow(raw);
 			if (attempt.factory_id !== factoryId || attempt.input_id !== inputId || attempt.task_id !== taskId || attempt.state !== "released" || attempt.release_authorized !== 1) throw new Error("Cancellation target identity or release eligibility changed");
-			assertOwnsBothHolds(db, factoryId, attempt, path, "Cancellation target");
+			assertOwnsBothHolds(db, factoryId, attempt, path, "Cancellation target", { strictReleased: true });
+			const checkoutIdentity = resolveCheckoutIdentity(attempt.canonical_checkout);
+			if (checkoutIdentity.checkout_key !== attempt.checkout_key) throw new Error("Cancellation target physical checkout identity changed");
 			request.assertAuthority?.();
 			if (!authorityMatches(manager, requireAuthority(request.authority))) throw new Error("Cancellation authority changed before intent commit");
 			write?.(attempt, db);
@@ -992,7 +1063,21 @@ export async function cancelRun(ctx: SettlementContext, request: CancelRun): Pro
 	authorized();
 	await bootstrap.cancelFactoryRun(taskId, (manifest, writeIntent) => authorized((current, db) => {
 		const meta = manifest.factory_managed;
-		if (!meta || meta.factory_id !== factoryId || meta.input_id !== inputId || meta.attempt_id !== attemptId || meta.bound_version !== target!.bound_version || manifest.task_id !== taskId || meta.request_id !== current.request_id || meta.state_db_path !== realpathSync(path) || meta.coord_db_path !== realpathSync(coordPath)) throw new Error("Cancellation run/session binding changed before intent commit");
+		if (
+			!meta
+			|| meta.factory_id !== factoryId
+			|| meta.input_id !== inputId
+			|| meta.attempt_id !== attemptId
+			|| meta.bound_version !== target!.bound_version
+			|| manifest.task_id !== taskId
+			|| meta.request_id !== current.request_id
+			|| meta.state_db_path !== realpathSync(path)
+			|| meta.coord_db_path !== realpathSync(coordPath)
+			|| !current.release_token_digest
+			|| digest(manifest.token) !== current.release_token_digest
+			|| (meta.canonical_checkout !== undefined && meta.canonical_checkout !== current.canonical_checkout)
+			|| (meta.checkout_key !== undefined && meta.checkout_key !== current.checkout_key)
+		) throw new Error("Cancellation run/session binding changed before intent commit");
 		// Cancellation and a racing response are ordered by this one transaction: the fence closes pending requests and voids unconsumed responses.
 		if (hasRequestTables(db)) fenceAttempt(db, attemptId, "cancelled");
 		writeIntent();

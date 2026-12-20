@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import type { BootstrapManifest } from "../../bootstrap/session-store.ts";
 import { readRunCancelRecordSafe } from "../../bootstrap/cancellation.ts";
+import { resolveRunnerCapabilities } from "../../bootstrap/node-runner-capabilities.ts";
 import { aggregateRun, type ExecutionState } from "../../bootstrap/outcomes.ts";
 import {
 	projectSteeringNotes,
@@ -191,12 +192,19 @@ export function viewerSteeringForRelease(
 	}
 	const states: ExecutionState[] = [];
 	const nodes = new Map<string, SteeringNodeState>();
-	for (const [nodeId, observation] of resolved.observations) {
+	for (const [obsNodeId, observation] of resolved.observations) {
+		const rosterEntry = resolved.roster.get(obsNodeId);
+		const caps = rosterEntry ? resolveRunnerCapabilities(rosterEntry) : undefined;
 		states.push(observation.status);
 		nodes.set(observation.instance_id, {
-			node_id: nodeId,
+			node_id: obsNodeId,
 			instance_id: observation.instance_id,
-			kind: resolved.roster.get(nodeId)?.kind,
+			kind: rosterEntry?.kind,
+			...(caps ? {
+				runtime_steering_notes: caps.steering_notes,
+				mid_flight_steering: caps.completion_channel === "host_ipc",
+			} : {}),
+			...(observation.status === "running" && observation.status_text === "Running (cancelling)" ? { cancelling: true } : {}),
 			execution: observation.status,
 			parked: observation.parked,
 			finalized: observation.finalized,

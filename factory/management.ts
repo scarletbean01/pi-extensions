@@ -39,6 +39,7 @@ import {
 	missingManagerCorruptionError,
 	openWritableDb,
 	openWritableWithOptionalCoord,
+	requireVerifiedManager,
 	resolveBoundVersion,
 	schemaVersion,
 	selectDeletion,
@@ -252,10 +253,18 @@ export function takeoverFactory(ctx: ManagementContext, request: Takeover): Resu
 	const factoryId = validateToken(request.factory_id, "factory_id");
 	const authRecord = requireAuthority(request.authority);
 	if (request.confirmed_manager_incarnation_id !== request.confirmed_manager_incarnation_id.trim() || request.confirmed_manager_incarnation_id.length === 0) throw new Error("Takeover confirmation must name the exact current manager incarnation");
-	const db = openWritableDb(path, false);
-	if (!db) throw new Error(`Factory not found: ${factoryId}`);
+	let opened = openWritableWithOptionalCoord(path, coordPath, factoryId);
+	let db: DatabaseSync | undefined = opened.db;
+	let hasCoord = opened.hasCoord;
 	let inTx = false;
 	try {
+		if (!hasCoord && databaseExists(coordPath)) {
+			db.close();
+			db = undefined;
+			opened = openWritableWithOptionalCoord(path, coordPath, factoryId);
+			db = opened.db;
+			hasCoord = opened.hasCoord;
+		}
 		db.exec("BEGIN IMMEDIATE"); inTx = true;
 		const { factoryRow, version: schema } = assertFactoryMutable(db, factoryId);
 		if (schema < 2) throw new Error(`Factory "${factoryRow.name}" is unmanaged; resume management first`);
@@ -270,12 +279,15 @@ export function takeoverFactory(ctx: ManagementContext, request: Takeover): Resu
 		if (priorManagerCanStillRun(manager)) throw new Error(`Cannot take over factory "${factoryRow.name}": recorded manager process ${manager.pid} with the confirmed boot/process incarnation is still alive`);
 		// Validate strict retained history before replacing authority; a failure must leave the old manager intact.
 		const takeoverCurrentVersion = schema >= 5 ? loadFactoryVersionCatalog(db, schema, factoryRow, { strictHistory: true }).currentVersion : "v1";
-		const keptDiagnostics = schema >= 4 ? reconcileProvenNonRelease(db, factoryId, realpathSync(path), coordPath, factoryRow.name, bootstrap) : [];
+		const keptDiagnostics = schema >= 4 ? reconcileProvenNonRelease(db, factoryId, realpathSync(path), coordPath, factoryRow.name, bootstrap, hasCoord) : [];
 		ensureCurrentSchema(db);
 		const replacement: Omit<StoredManager, "record_digest"> = { factory_id: factoryId, incarnation_id: authRecord.incarnation_id, authority_digest: authRecord.secret_digest, pi_session_id: authRecord.pi_session_id, pi_session_file: authRecord.pi_session_file, pid: authRecord.pid, resumed_at: new Date().toISOString() };
-		db.prepare("UPDATE factory_managers SET incarnation_id=?, authority_digest=?, pi_session_id=?, pi_session_file=?, pid=?, resumed_at=?, record_digest=? WHERE factory_id=? AND incarnation_id=?").run(replacement.incarnation_id, replacement.authority_digest, replacement.pi_session_id, replacement.pi_session_file, replacement.pid, replacement.resumed_at, managerRecordDigest(replacement), factoryId, manager.incarnation_id);
-		if (Number(db.prepare("SELECT changes() AS n").get() && (db.prepare("SELECT changes() AS n").get() as { n: number }).n) !== 1) throw new Error("Takeover lost an exclusive manager race; inspect and retry explicitly");
+		const updateResult = db.prepare("UPDATE factory_managers SET incarnation_id=?, authority_digest=?, pi_session_id=?, pi_session_file=?, pid=?, resumed_at=?, record_digest=? WHERE factory_id=? AND incarnation_id=?").run(replacement.incarnation_id, replacement.authority_digest, replacement.pi_session_id, replacement.pi_session_file, replacement.pid, replacement.resumed_at, managerRecordDigest(replacement), factoryId, manager.incarnation_id);
+		if (Number(updateResult.changes) !== 1) throw new Error("Takeover lost an exclusive manager race; inspect and retry explicitly");
 		db.exec("COMMIT"); inTx = false;
+		if (hasCoord) {
+			try { db.exec("DETACH DATABASE coord"); } catch { /* best-effort detach after commit */ }
+		}
 		const constraintSyncErrors = reconcilePendingConstraintWrites(path, db, factoryId);
 		return {
 			factory: summary(factoryRow, "managed", takeoverCurrentVersion),
@@ -284,7 +296,7 @@ export function takeoverFactory(ctx: ManagementContext, request: Takeover): Resu
 			...(keptDiagnostics.length > 0 ? { retirement_diagnostics: keptDiagnostics } : {}),
 			...(constraintSyncErrors.length > 0 ? { constraint_sync_errors: constraintSyncErrors } : {}),
 		};
-	} finally { if (inTx) try { db.exec("ROLLBACK"); } catch {} db.close(); }
+	} finally { if (inTx && db) try { db.exec("ROLLBACK"); } catch {} db?.close(); }
 }
 
 export function resumeFactory(ctx: ManagementContext, request: Resume): ResumeResult {
@@ -344,8 +356,8 @@ export function resumeFactory(ctx: ManagementContext, request: Resume): ResumeRe
 			...(constraintSyncErrors.length > 0 ? { constraint_sync_errors: constraintSyncErrors } : {}),
 		};
 	} finally {
-		if (inTx) try { db.exec("ROLLBACK"); } catch { /* already closed or rolled back */ }
-		db.close();
+		if (inTx && db) try { db.exec("ROLLBACK"); } catch { /* already closed or rolled back */ }
+		db?.close();
 	}
 }
 
@@ -357,9 +369,9 @@ export function stopFactory(ctx: Pick<ManagementContext, "path">, request: StopF
 	if (!db) throw new Error(`Factory not found: ${factoryId}`);
 	try {
 		return inTransaction(db, () => {
-			assertFactoryMutable(db, factoryId);
-			const manager = schemaVersion(db) >= 2 ? selectManager(db, factoryId) : undefined;
-			if (!manager || !authorityMatches(manager, auth)) throw new Error("Factory control requires the current managing session authority");
+			requireVerifiedManager(db, factoryId, auth, {
+				errorMessage: "Factory control requires the current managing session authority",
+			});
 			ensureCurrentSchema(db);
 			setFactoryStopped(db, factoryId, true);
 			return { stopped: true };
@@ -379,7 +391,10 @@ export async function deleteFactory(ctx: ManagementContext, request: DeleteFacto
 	let target: DeleteFactoryTarget;
 	{
 		const { db, hasCoord } = openWritableWithOptionalCoord(path, coordPath, factoryId);
+		let inReadTx = false;
 		try {
+			db.exec("BEGIN");
+			inReadTx = true;
 			const version = schemaVersion(db);
 			if (version === 0) throw new Error(`Factory not found: ${factoryId}`);
 			const factoryRow = db.prepare("SELECT factory_id, name, definition, digest FROM factories WHERE factory_id = ?").get(factoryId) as StoredFactory | undefined;
@@ -410,6 +425,7 @@ export async function deleteFactory(ctx: ManagementContext, request: DeleteFacto
 				consequences: `Deleting "${factoryRow.name}" (${factoryRow.factory_id}) is permanent and cannot be undone. Definition versions, receipts, inputs, attempts and run evidence are kept, and the name stays reserved.`,
 			});
 		} finally {
+			if (inReadTx) try { db.exec("ROLLBACK"); } catch { /* ignore */ }
 			db.close();
 		}
 	}
@@ -424,12 +440,17 @@ export async function deleteFactory(ctx: ManagementContext, request: DeleteFacto
 		};
 	}
 	request.assertAuthority?.();
-	let { db, hasCoord } = openWritableWithOptionalCoord(path, coordPath, factoryId);
+	let opened = openWritableWithOptionalCoord(path, coordPath, factoryId);
+	let db: DatabaseSync | undefined = opened.db;
+	let hasCoord = opened.hasCoord;
 	let inTx = false;
 	try {
 		if (!hasCoord && databaseExists(coordPath)) {
 			db.close();
-			({ db, hasCoord } = openWritableWithOptionalCoord(path, coordPath, factoryId));
+			db = undefined;
+			opened = openWritableWithOptionalCoord(path, coordPath, factoryId);
+			db = opened.db;
+			hasCoord = opened.hasCoord;
 		}
 		db.exec("BEGIN IMMEDIATE");
 		inTx = true;
@@ -495,7 +516,7 @@ export async function deleteFactory(ctx: ManagementContext, request: DeleteFacto
 			message: `Deleted factory "${currentRow.name}" (${currentRow.factory_id})`,
 		};
 	} finally {
-		if (inTx) try { db.exec("ROLLBACK"); } catch { /* already closed or rolled back */ }
-		db.close();
+		if (inTx && db) try { db.exec("ROLLBACK"); } catch { /* already closed or rolled back */ }
+		db?.close();
 	}
 }

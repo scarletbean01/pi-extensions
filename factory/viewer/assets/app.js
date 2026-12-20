@@ -3432,6 +3432,7 @@ function renderMetricsView(container, data) {
 
 function render(view, data, errorInfo) {
   if (view !== "live" || errorInfo || !state.selectedFactoryId) {
+    abortOutputRequest();
     state.liveDom = null;
     dom.content.setAttribute("aria-live", "polite");
     dom.content.replaceChildren();
@@ -3618,6 +3619,7 @@ function getPollStateSnapshot() {
     hidden: Boolean(document.hidden),
     inFlight: state.liveInFlight,
     hasPendingTimer: state.livePollTimer !== null,
+    errorStatus: state.liveSession?.error?.status ?? null,
   };
 }
 
@@ -3698,6 +3700,9 @@ async function fetchLiveView({ isPoll }) {
       receivedAt: new Date().toISOString(),
     });
     state.liveSession = outcome.session;
+    if (outcome.transition?.clearSelection) {
+      state.selectedGraphNodeId = "";
+    }
     if (state.liveSession.lastGood) {
       mountOrPatchLiveView(state.liveSession.lastGood, outcome.transition, state.liveSession.stale);
     } else if (state.liveSession.error) {
@@ -3709,7 +3714,7 @@ async function fetchLiveView({ isPoll }) {
       if (state.controller === controller) state.controller = null;
       state.liveInFlight = false;
       if (reqFactory === state.selectedFactoryId && reqView === state.activeView) {
-        applyLivePollAction(computeNextPollAction(getPollStateSnapshot(), { type: "fetch-finished" }));
+        applyLivePollAction(computeNextPollAction(getPollStateSnapshot(), { type: "fetch-finished", errorStatus: state.liveSession?.error?.status ?? null }));
       }
     }
   }

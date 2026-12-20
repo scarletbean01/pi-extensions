@@ -8,9 +8,28 @@ const PATH_DELIM_LOOKAHEAD = String.raw`(?!$|[\s"'<>()\[\]{}\`*,;|\/~]|[A-Za-z]:
 const PATH_BODY_CHAR = `(?:[^\\s"'<>()\\[\\]{}\`*,;|]|[,;|]${PATH_DELIM_LOOKAHEAD})`;
 const PATH_BODY_NO_SLASH_CHAR = `(?:[^\\s"'<>()\\[\\]{}\`*,;|/]|[,;|]${PATH_DELIM_LOOKAHEAD})`;
 const GENERIC_PATH_RE = new RegExp(
-	`(^|[^A-Za-z0-9._~/-])((?:file:\\/\\/${PATH_BODY_CHAR}+|\\/(?:${PATH_BODY_NO_SLASH_CHAR}+\\/)+${PATH_BODY_CHAR}*|~[A-Za-z0-9._-]*[\\\\/]${PATH_BODY_CHAR}+|[A-Za-z]:[\\\\/]${PATH_BODY_CHAR}+))`,
+	`(^|[^A-Za-z0-9._~/-])((?:[fF][iI][lL][eE]:\\/\\/${PATH_BODY_CHAR}+|(?<!:)\\/+(?:${PATH_BODY_NO_SLASH_CHAR}+\\/)+${PATH_BODY_CHAR}*|~[A-Za-z0-9._-]*[\\\\/]${PATH_BODY_CHAR}+|[A-Za-z]:[\\\\/]${PATH_BODY_CHAR}+|\\\\\\\\[^\\s"'<>()\\[\\]{}\`*,;|/\\\\]+\\\\${PATH_BODY_CHAR}+))`,
 	"g",
 );
+const PEM_PRIVATE_KEY_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g;
+const AUTH_HEADER_RE = /(["']?\bAuthorization\b["']?\s*:\s*["']?)(?:Bearer|Basic|Token)\s+[^\s"'`,;}\])]+/gi;
+const CREDENTIALED_URL_RE = /\b([a-z][a-z0-9+.-]*:\/\/)([^/\s:@?#]+:[^\s@?#]+)@/gi;
+const KNOWN_SECRET_TOKEN_RE = /\b(?:sk-(?:proj-|ant-)?[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{16,}|AIza[0-9A-Za-z_-]{30,})\b/g;
+const SENSITIVE_KV_RE = /((["']?)\b(?:[A-Z0-9_]*?(?:API_?KEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_?KEY)|(?:api[_-]?key|secret|token|password|passwd|private[_-]?key))\b\2\s*[:=]\s*)("[^"\r\n]*"|'[^'\r\n]*'|[^\s"'`,;}\])]+)/gi;
+
+function scrubSecrets(text: string): string {
+	if (!text) return text;
+	return text
+		.replace(PEM_PRIVATE_KEY_RE, "[redacted-secret]")
+		.replace(AUTH_HEADER_RE, "$1[redacted-secret]")
+		.replace(CREDENTIALED_URL_RE, "$1[redacted-secret]@")
+		.replace(KNOWN_SECRET_TOKEN_RE, "[redacted-secret]")
+		.replace(SENSITIVE_KV_RE, (full, prefix: string, _quote: string, rawVal: string) => {
+			if (rawVal === "[redacted-secret]" || rawVal === "[redacted-path]") return full;
+			const trailingDot = !rawVal.startsWith("\"") && !rawVal.startsWith("'") && rawVal.endsWith(".") ? "." : "";
+			return `${prefix}[redacted-secret]${trailingDot}`;
+		});
+}
 const SPOOFED_TRUNCATION_MARKER_RE = /(?:…\s*)?\[truncated,\s*[0-9\uFF10-\uFF19]+(?:,[0-9\uFF10-\uFF19]+)*\s+characters?\s+omitted\]/gi;
 const TRAILING_SENTENCE_PUNCTUATION = new Set([".", ",", ";", ":", "!", "?"]);
 const PRE_BOUND_MULTIPLIER = 4;
@@ -343,8 +362,16 @@ function matchesCandidatePrefix(
 	return false;
 }
 
+function matcherHasLower(matcher: ArtifactRedactionMatcher): boolean {
+	return matcher.lower.size > 0 || (matcher.fallback ? matcherHasLower(matcher.fallback) : false);
+}
+
+function matcherIsEmpty(matcher: ArtifactRedactionMatcher): boolean {
+	return matcher.exact.size === 0 && matcher.lower.size === 0 && (matcher.fallback ? matcherIsEmpty(matcher.fallback) : true);
+}
+
 function findMatchedPrefixEnd(cand: string, matcher: ArtifactRedactionMatcher): number {
-	const hasLower = matcher.lower.size > 0 && (cand.includes("\\") || DRIVE_PREFIX_RE.test(cand));
+	const hasLower = matcherHasLower(matcher) && (cand.includes("\\") || DRIVE_PREFIX_RE.test(cand));
 	const lowerCand = hasLower ? cand.toLowerCase() : undefined;
 
 	if (matchesCandidatePrefix(cand, cand.length, matcher, lowerCand)) {
@@ -420,7 +447,7 @@ function findMatchedPrefixEnd(cand: string, matcher: ArtifactRedactionMatcher): 
 }
 
 function scrubExtraRedactedTokens(text: string, matcher: ArtifactRedactionMatcher): string {
-	if (!text || (matcher.exact.size === 0 && matcher.lower.size === 0)) return text;
+	if (!text || matcherIsEmpty(matcher)) return text;
 	const len = text.length;
 	const out: string[] = [];
 	let lastEmit = 0;
@@ -626,7 +653,7 @@ export function sanitizeOperatorText(
 		.replace(CONTROL_AND_FORMAT_RE, " [ctrl] ")
 		.replace(/\s+/g, " ")
 		.trim();
-	const pathScrubbed = scrubBlockedAndGenericPaths(normalized, blockedPaths)
+	const pathScrubbed = scrubSecrets(scrubBlockedAndGenericPaths(normalized, blockedPaths))
 		.replace(SPOOFED_TRUNCATION_MARKER_RE, "[truncated-marker]");
 	const cleaned = scrubExtraRedactedTokens(pathScrubbed, compileArtifactRedactionMatcher(extraRedactedTokens));
 	const codePoints = Array.from(cleaned);
@@ -659,7 +686,7 @@ export function sanitizeOutputText(
 			const padRight = after !== "" && !/\s/.test(after) ? " " : "";
 			return `${padLeft}[ctrl]${padRight}`;
 		});
-	const pathScrubbed = scrubBlockedAndGenericPaths(normalized, blockedPaths)
+	const pathScrubbed = scrubSecrets(scrubBlockedAndGenericPaths(normalized, blockedPaths))
 		.replace(SPOOFED_TRUNCATION_MARKER_RE, "[truncated-marker]");
 	const cleaned = scrubExtraRedactedTokens(pathScrubbed, compileArtifactRedactionMatcher(extraRedactedTokens));
 	const extra = Number.isFinite(extraDroppedCodePoints) && extraDroppedCodePoints > 0 ? Math.floor(extraDroppedCodePoints) : 0;
@@ -684,10 +711,13 @@ export function projectViewerDeletion(
 	const cleanSessionId = typeof rawSessionId === "string" && rawSessionId.trim()
 		? sanitizeOperatorText(rawSessionId, 128, blockedPaths)
 		: undefined;
+	const rawIncarnationId = deletion.deleted_by?.incarnation_id;
 	return {
 		deleted_at: deletion.deleted_at,
 		deleted_by: {
-			incarnation_id: sanitizeOperatorText(deletion.deleted_by.incarnation_id, 128, blockedPaths),
+			incarnation_id: typeof rawIncarnationId === "string" && rawIncarnationId.trim()
+				? sanitizeOperatorText(rawIncarnationId, 128, blockedPaths)
+				: "unknown",
 			...(cleanSessionId ? { pi_session_id: cleanSessionId } : {}),
 		},
 	};

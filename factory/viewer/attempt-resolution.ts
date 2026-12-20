@@ -34,8 +34,11 @@ import { failFastPath, readFailFast } from "../../bootstrap/ownership.ts";
 import {
 	attemptNumber,
 	blockedReviewForwardEdge,
+	escalationPath,
+	fallbackAttemptNumber,
 	finalizePath,
 	finalizedReviewRejection,
+	isFallbackInstance,
 	readFinalization,
 	reviewLoopFor,
 	type ReviewLoop,
@@ -333,6 +336,7 @@ function verifyRegularHandoffFiles(
 	sourceInstance: string,
 	sourceKey: string,
 	sourceId?: string,
+	resultMaxBytes: number = MAX_EVIDENCE_FILE_BYTES,
 ) {
 	assertRegularFileIfExists(handoffOfferPath(dir, destKey, sourceId), "handoff offer");
 	const edgeClaimPath = handoffClaimPath(dir, destKey, sourceId);
@@ -341,9 +345,9 @@ function verifyRegularHandoffFiles(
 	const hasJoinClaim = joinClaimPath ? assertRegularFileIfExists(joinClaimPath, "join handoff claim") : false;
 	assertRegularFileIfExists(handoffRejectionsPath(dir, destKey, sourceId), "handoff rejections");
 	assertRegularFileIfExists(handoffRecoveryPath(dir, destKey, sourceId), "handoff recovery");
-	assertRegularFileIfExists(resultPath(dir, sourceInstance), "source result");
+	assertRegularFileIfExists(resultPath(dir, sourceInstance), "source result", resultMaxBytes);
 	if (sourceKey !== sourceInstance) {
-		assertRegularFileIfExists(resultPath(dir, sourceKey), "source result");
+		assertRegularFileIfExists(resultPath(dir, sourceKey), "source result", resultMaxBytes);
 	}
 	if (destKey !== destInstance) {
 		if (hasEdgeClaim) {
@@ -351,7 +355,7 @@ function verifyRegularHandoffFiles(
 			const attempt = claim?.source?.attempt_id;
 			if (typeof attempt === "string" && attempt.length > 0) {
 				assertSafeAttemptKey(attempt, "source result");
-				assertRegularFileIfExists(resultPath(dir, attempt), "source result");
+				assertRegularFileIfExists(resultPath(dir, attempt), "source result", resultMaxBytes);
 			}
 		}
 		if (hasJoinClaim && joinClaimPath) {
@@ -362,7 +366,7 @@ function verifyRegularHandoffFiles(
 			const attempt = joinSrc?.attempt_id;
 			if (typeof attempt === "string" && attempt.length > 0) {
 				assertSafeAttemptKey(attempt, "source result");
-				assertRegularFileIfExists(resultPath(dir, attempt), "source result");
+				assertRegularFileIfExists(resultPath(dir, attempt), "source result", resultMaxBytes);
 			}
 		}
 	}
@@ -1030,7 +1034,12 @@ function resolveSharedNodeContext(
 	);
 	const recordMaxBytes = enforceNodeRecordSizeLimit ? MAX_EVIDENCE_FILE_BYTES : Number.POSITIVE_INFINITY;
 	const loop = reviewLoopFor(review_plan, entry.instance_id);
-	const maxAttempts = loop ? loop.max_revisions + 1 : 1;
+	const hasFallback = Boolean(loop?.fallback?.instance_id);
+	const maxAttempts = loop
+		? (hasFallback && (entry.instance_id === loop.reviewer || isFallbackInstance(loop, entry.instance_id))
+			? fallbackAttemptNumber(loop)
+			: loop.max_revisions + 1)
+		: 1;
 	const skipLoopResultPrecheck = options.skipLoopResultPrecheckNodeId === entry.node_id;
 
 	assertRegularDirNoSymlink(dir, "session directory");
@@ -1039,22 +1048,31 @@ function resolveSharedNodeContext(
 		assertRegularFileIfExists(finalizePath(dir, entry.instance_id), "finalization record", MAX_EVIDENCE_FILE_BYTES);
 		assertPathInsideDir(dir, finalizePath(dir, loop.reviewer), "reviewer finalization record");
 		assertRegularFileIfExists(finalizePath(dir, loop.reviewer), "reviewer finalization record", MAX_EVIDENCE_FILE_BYTES);
+		if (hasFallback && loop.fallback) {
+			const escP = escalationPath(dir, loop.reviewer);
+			assertPathInsideDir(dir, escP, "escalation record");
+			assertRegularFileIfExists(escP, "escalation record", MAX_EVIDENCE_FILE_BYTES);
+			const fbNum = fallbackAttemptNumber(loop);
+			const fbClaimP = handoffClaimPath(dir, `${loop.reviewer}.${fbNum}`, loop.fallback.instance_id);
+			assertPathInsideDir(dir, fbClaimP, "fallback handoff claim");
+			assertRegularFileIfExists(fbClaimP, "fallback handoff claim", MAX_EVIDENCE_FILE_BYTES);
+		}
 		for (let n = 1; n <= maxAttempts; n++) {
 			const keyN = `${entry.instance_id}.${n}`;
-			const coordChecks: Array<readonly [string, string]> = [
-				[join(dir, `${keyN}.transition.json`), "loop transition"],
-				[join(dir, `${loop.reviewer}.${n}.revision.json`), "revision reservation"],
+			const coordChecks: Array<readonly [string, string, number]> = [
+				[join(dir, `${keyN}.transition.json`), "loop transition", MAX_EVIDENCE_FILE_BYTES],
+				[join(dir, `${loop.reviewer}.${n}.revision.json`), "revision reservation", MAX_EVIDENCE_FILE_BYTES],
 			];
 			if (!skipLoopResultPrecheck) {
 				coordChecks.push(
-					[resultPath(dir, keyN), "loop result"],
-					[dispositionPath(dir, keyN), "loop disposition"],
-					[join(dir, `${keyN}.error.json`), "loop error"],
+					[resultPath(dir, keyN), "loop result", recordMaxBytes],
+					[dispositionPath(dir, keyN), "loop disposition", recordMaxBytes],
+					[join(dir, `${keyN}.error.json`), "loop error", recordMaxBytes],
 				);
 			}
-			for (const [p, lbl] of coordChecks) {
+			for (const [p, lbl, maxB] of coordChecks) {
 				assertPathInsideDir(dir, p, lbl);
-				assertRegularFileIfExists(p, lbl, MAX_EVIDENCE_FILE_BYTES);
+				assertRegularFileIfExists(p, lbl, maxB);
 			}
 			for (const src of inboundEdgesOf(entry)) {
 				const claimP = handoffClaimPath(dir, keyN, src);

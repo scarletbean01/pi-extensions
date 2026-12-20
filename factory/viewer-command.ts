@@ -537,8 +537,8 @@ async function spawnDetachedViewer(
 
 		child.stdout?.on("data", chunk => {
 			if (settled) return;
-			stdout += String(chunk);
-			const match = /^Factory Viewer:\s+(http:\/\/\S+)\r?$/m.exec(stdout);
+			if (stdout.length < 16_384) stdout += String(chunk).slice(0, 16_384 - stdout.length);
+			const match = /^Factory Viewer:\s+(http:\/\/\S+)\r?\n/m.exec(stdout);
 			if (match) {
 				url = match[1];
 				settle();
@@ -646,8 +646,9 @@ export async function startFactoryViewer(options: ViewerCommandOptions, deps?: V
 		mkdirSync(dirname(recordPath), { recursive: true, mode: 0o700 });
 		const childEnv = buildViewerChildEnv(options.env, options.home, target.store_path);
 		const startedAt = new Date().toISOString();
+		let spawned: Awaited<ReturnType<typeof spawnDetachedViewer>> | undefined;
 		try {
-			const spawned = await spawnDetachedViewer(nodeBinary, cliPath, childEnv, startupTimeoutMs, identity => {
+			spawned = await spawnDetachedViewer(nodeBinary, cliPath, childEnv, startupTimeoutMs, identity => {
 				const startingRecord: ViewerStartingRecord = {
 					version: 1,
 					state: "starting",
@@ -673,6 +674,9 @@ export async function startFactoryViewer(options: ViewerCommandOptions, deps?: V
 			atomicJson(recordPath, runningRecord);
 			return { action: "started", record: runningRecord, ...(staleReason ? { staleReason } : {}) };
 		} catch (error) {
+			if (spawned) {
+				try { process.kill(spawned.pid, "SIGTERM"); } catch { /* ignore */ }
+			}
 			removeRecordFile(recordPath);
 			throw error;
 		}

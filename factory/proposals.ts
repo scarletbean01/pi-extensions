@@ -47,6 +47,7 @@ import {
 	hasAcceptedInputs,
 	loadFactoryVersionCatalog,
 	openWritableDb,
+	requireVerifiedManager,
 	schemaVersion,
 	selectManager,
 	selectState,
@@ -231,7 +232,15 @@ function resolveEvidenceRefInRun(
 		let attExists = false;
 		try { lstatSync(attFile); attExists = true; } catch { attExists = false; }
 		if (attExists) {
-			readRegularJsonNoSymlink<unknown>(attFile, "proposal attempt evidence");
+			const parsed = readRegularJsonNoSymlink<unknown>(attFile, "proposal attempt evidence");
+			const expectedAttemptId = target.startsWith(`${matchingPane.instance_id}.`) ? target : matchingPane.attempt_id;
+			parseCompletion(parsed, {
+				run_id: runId,
+				instance_id: matchingPane.instance_id,
+				node_id: matchingPane.node_id,
+				persona_name: matchingPane.persona_name,
+				attempt_id: expectedAttemptId,
+			});
 			return true;
 		}
 		return status.agents.some(a => a.instance_id === matchingPane.instance_id && (a.attempt_id === target || a.unreviewed_attempts?.some(u => u.attempt_id === target)));
@@ -247,17 +256,35 @@ function resolveEvidenceRefInRun(
 	if (prefix === "artifact") {
 		const recordedArtifacts = new Set<string>();
 		for (const entry of status.manifest.pane_manifest) {
-			const candidates = [resultPath(sessionDir, entry.instance_id)];
+			const candidates: Array<{ file: string; attemptId: string }> = [
+				{ file: resultPath(sessionDir, entry.instance_id), attemptId: entry.attempt_id },
+			];
 			if (status.manifest.review_plan) {
 				const maxAttempt = status.agents.find(a => a.instance_id === entry.instance_id)?.attempt_id;
 				const maxN = maxAttempt ? attemptNumber(maxAttempt) : 1;
-				for (let n = 1; n <= maxN; n++) candidates.push(resultPath(sessionDir, `${entry.instance_id}.${n}`));
+				for (let n = 1; n <= maxN; n++) {
+					const attId = `${entry.instance_id}.${n}`;
+					candidates.push({ file: resultPath(sessionDir, attId), attemptId: attId });
+				}
 			}
-			for (const path of candidates) {
-				if (!existsSync(path)) continue;
+			for (const candidate of candidates) {
+				if (!existsSync(candidate.file)) continue;
 				try {
-					const raw = readRegularJsonNoSymlink<{ result?: { artifacts?: string[] } }>(path, "proposal artifact evidence");
-					for (const art of raw.result?.artifacts ?? []) recordedArtifacts.add(art);
+					const raw = readRegularJsonNoSymlink<unknown>(candidate.file, "proposal artifact evidence");
+					const comp = parseCompletion(raw, {
+						run_id: runId,
+						instance_id: entry.instance_id,
+						node_id: entry.node_id,
+						persona_name: entry.persona_name,
+						attempt_id: candidate.attemptId,
+					});
+					for (const art of comp.result.artifacts ?? []) {
+						if (typeof art === "string") {
+							recordedArtifacts.add(art);
+						} else if (art && typeof art === "object" && typeof art.path === "string" && art.path.length > 0) {
+							recordedArtifacts.add(art.path);
+						}
+					}
 				} catch { /* ignore */ }
 			}
 		}
@@ -275,7 +302,7 @@ export function verifyConstraintProposalEligibility(
 	evidenceRef: string,
 	storedEligibilityJson?: string | null,
 ): { canonicalCheckout: string; factoryAttempt: StoredAttempt; eligibility: ProposalEligibilityRecord } {
-	if (!bootstrap.status) {
+	if (!bootstrap.readPassiveStatus && !bootstrap.status) {
 		throw new Error("Bootstrap status service is unavailable to verify constraint proposal eligibility");
 	}
 	const attemptRows = db.prepare("SELECT * FROM factory_attempts WHERE factory_id = ? AND task_id = ? AND release_authorized = 1").all(factoryId, runId) as unknown as StoredAttempt[];
@@ -285,7 +312,9 @@ export function verifyConstraintProposalEligibility(
 	const factoryAttempt = validateAttemptRow(attemptRows[0]!);
 	let status: ReturnType<NonNullable<FactoryBootstrapService["status"]>> | undefined;
 	try {
-		status = bootstrap.status(runId, factoryAttempt.canonical_checkout);
+		status = bootstrap.readPassiveStatus
+			? bootstrap.readPassiveStatus(runId, factoryAttempt.canonical_checkout)
+			: bootstrap.status!(runId, factoryAttempt.canonical_checkout);
 	} catch (error) {
 		const sessionDirGuess = join(factoryAttempt.canonical_checkout, ".pi", "agent-sessions", runId);
 		const isMissingSessionDir = (error as NodeJS.ErrnoException)?.code === "ENOENT" || !existsSync(sessionDirGuess);
@@ -379,17 +408,19 @@ export function verifyConstraintProposalEligibility(
 			if (existsSync(r1Path)) {
 				const r1Entry = status.manifest.pane_manifest.find(e => e.instance_id === loop.reviewer);
 				if (r1Entry) {
-					const comp = parseCompletion(readRegularJsonNoSymlink<unknown>(r1Path, "reviewer attempt 1 result"), {
-						run_id: runId,
-						instance_id: loop.reviewer,
-						node_id: r1Entry.node_id,
-						persona_name: r1Entry.persona_name,
-						attempt_id: `${loop.reviewer}.1`,
-					});
-					if (reviewVerdict(loop, comp.result) === "reject") {
-						hadRevision = true;
-						break;
-					}
+					try {
+						const comp = parseCompletion(readRegularJsonNoSymlink<unknown>(r1Path, "reviewer attempt 1 result"), {
+							run_id: runId,
+							instance_id: loop.reviewer,
+							node_id: r1Entry.node_id,
+							persona_name: r1Entry.persona_name,
+							attempt_id: `${loop.reviewer}.1`,
+						});
+						if (reviewVerdict(loop, comp.result) === "reject") {
+							hadRevision = true;
+							break;
+						}
+					} catch { /* ignore unreadable/verdictless loop file so other loops or interventions can still qualify */ }
 				}
 			}
 		}
@@ -515,11 +546,21 @@ function syncProposalToConstraintsFile(
 	const nextEntries = row.proposal_action === "add"
 		? [...existingEntries, committedEntry]
 		: existingEntries.map(entry => entry.id === committedEntry.id ? committedEntry : entry);
-	const written = writeProjectConstraintsDurable(
-		row.canonical_checkout,
-		{ version: 1, constraints: nextEntries },
-		{ expectedBeforeDigest: row.expected_before_digest ?? undefined },
-	);
+	let written: ReturnType<typeof writeProjectConstraintsDurable>;
+	try {
+		written = writeProjectConstraintsDurable(
+			row.canonical_checkout,
+			{ version: 1, constraints: nextEntries },
+			{ expectedBeforeDigest: row.expected_before_digest ?? undefined },
+		);
+	} catch (error) {
+		const msg = errorMessage(error);
+		if (/changed|digest|conflict|concurrent/i.test(msg)) {
+			const conflicted = buildProposalRow({ ...row, file_sync_state: "conflict", sync_error: msg });
+			inTransaction(db, () => { updateProposalRow(db, conflicted); });
+		}
+		throw error;
+	}
 	if (written.digest !== row.expected_after_digest) {
 		throw new Error(`Constraints file post-write digest mismatch for proposal ${row.proposal_id}`);
 	}
@@ -765,15 +806,27 @@ export async function confirmConstraint(
 			}
 		}
 		if (initialRow.outcome === "confirmed") {
-			const synced = withSyncRunLock(constraintLockPath(path, initialRow.canonical_checkout), () => {
-				const fresh = readProposalRow(db, proposalId)!;
-				return syncProposalToConstraintsFile(atCommit, db, fresh, false);
+			const { synced, liveDigest } = withSyncRunLock(constraintLockPath(path, initialRow.canonical_checkout), () => {
+				const fresh = inTransaction(db, () => {
+					requireVerifiedManager(db, factoryId, requireAuthority(request.authority), {
+						assertAuthority: request.assertAuthority,
+						errorMessage: "Confirming a constraint requires the current managing session authority",
+					});
+					const r = readProposalRow(db, proposalId);
+					if (!r || r.factory_id !== factoryId) throw new Error(`Constraint proposal not found: ${proposalId}`);
+					return r;
+				});
+				const syncedRow = syncProposalToConstraintsFile(atCommit, db, fresh, false);
+				return {
+					synced: syncedRow,
+					liveDigest: constraintsFileSnapshotState(syncedRow.canonical_checkout).digest,
+				};
 			});
 			if (synced.file_sync_state === "abandoned") {
 				throw new Error(`Constraint proposal ${proposalId} confirmation was abandoned; it cannot be confirmed`);
 			}
 			const { target } = buildConfirmationTarget(synced, factoryRow);
-			return { confirmed: true, replayed: true, target, proposal: proposalView(synced), constraints_digest: synced.expected_after_digest ?? undefined };
+			return { confirmed: true, replayed: true, target, proposal: proposalView(synced), constraints_digest: liveDigest ?? synced.expected_after_digest ?? undefined };
 		}
 		if (initialRow.outcome !== "pending") {
 			throw new Error(`Constraint proposal ${proposalId} has outcome "${initialRow.outcome}" and cannot be confirmed`);
@@ -801,13 +854,10 @@ export async function confirmConstraint(
 			try {
 				db.exec("BEGIN IMMEDIATE");
 				inTx = true;
-				assertFactoryMutable(db, factoryId);
-				const liveAuth = requireAuthority(request.authority);
-				const manager = selectManager(db, factoryId);
-				if (!manager || !authorityMatches(manager, liveAuth)) {
-					throw new Error("Confirming a constraint requires the current managing session authority");
-				}
-				request.assertAuthority?.();
+				const { manager } = requireVerifiedManager(db, factoryId, requireAuthority(request.authority), {
+					assertAuthority: request.assertAuthority,
+					errorMessage: "Confirming a constraint requires the current managing session authority",
+				});
 				const row = readProposalRow(db, proposalId);
 				if (!row || row.factory_id !== factoryId) throw new Error(`Constraint proposal not found: ${proposalId}`);
 				if (row.outcome === "confirmed") {
@@ -820,10 +870,15 @@ export async function confirmConstraint(
 					if (synced.file_sync_state === "abandoned") {
 						throw new Error(`Constraint proposal ${proposalId} confirmation was abandoned; it cannot be confirmed`);
 					}
-					return { confirmed: true, replayed: true, target: firstTarget, proposal: proposalView(synced), constraints_digest: synced.expected_after_digest ?? undefined };
+					const liveDigest = constraintsFileSnapshotState(synced.canonical_checkout).digest;
+					return { confirmed: true, replayed: true, target: firstTarget, proposal: proposalView(synced), constraints_digest: liveDigest ?? synced.expected_after_digest ?? undefined };
 				}
 				if (row.outcome !== "pending") {
 					throw new Error(`Constraint proposal ${proposalId} became "${row.outcome}" during confirmation`);
+				}
+				const unreconciledInTx = listProposalRows(db, factoryId).find(p => p.outcome === "confirmed" && (p.file_sync_state === "pending_write" || p.file_sync_state === "conflict"));
+				if (unreconciledInTx) {
+					throw new Error(`Another confirmed constraint (${unreconciledInTx.proposal_id}) has file_sync_state "${unreconciledInTx.file_sync_state}"; reconcile before confirming another`);
 				}
 				if (
 					row.proposal_id !== firstTarget.proposal_id
@@ -1301,7 +1356,10 @@ export async function resolveConstraintConflict(
 				try {
 					db.exec("BEGIN IMMEDIATE");
 					autoInTx = true;
-					assertFactoryMutable(db, factoryId);
+					const { manager: liveManager } = requireVerifiedManager(db, factoryId, requireAuthority(request.authority), {
+						assertAuthority: request.assertAuthority,
+						errorMessage: "Resolving a constraint conflict requires the current managing session authority",
+					});
 					const fresh = readProposalRow(db, proposalId);
 					if (!fresh || fresh.factory_id !== factoryId) throw new Error(`Constraint proposal not found: ${proposalId}`);
 					if (fresh.outcome === "confirmed" && (fresh.file_sync_state === "synced" || fresh.file_sync_state === "abandoned")) {
@@ -1321,7 +1379,7 @@ export async function resolveConstraintConflict(
 					}
 					const liveSnap = constraintsFileSnapshotState(fresh.canonical_checkout);
 					if (liveSnap.digest === fresh.expected_after_digest || hasExactCommittedEntry(liveSnap.snapshot, fresh)) {
-						const actor = { incarnation_id: existingManager.incarnation_id, pi_session_id: existingManager.pi_session_id };
+						const actor = { incarnation_id: liveManager.incarnation_id, pi_session_id: liveManager.pi_session_id };
 						const synced = buildProposalRow({
 							...fresh,
 							file_sync_state: "synced",

@@ -69,7 +69,7 @@ import {
 	readJson,
 	type BootstrapManifest,
 } from "../bootstrap/session-store.ts";
-import type { ManagerAuthority } from "./authority.ts";
+import type { AuthorityRecord, ManagerAuthority } from "./authority.ts";
 
 export type Definition = ReturnType<BootstrapService["prepareDefinition"]>;
 export type SessionModel = Parameters<BootstrapService["prepareDefinition"]>[1];
@@ -561,7 +561,13 @@ export type LaunchResult = {
 	release_authorized: boolean;
 	manifest: BootstrapManifest;
 };
-export type ResumeResult = { factory: Factory; resumed: true; already_managed: boolean };
+export type ResumeResult = {
+	factory: Factory;
+	resumed: true;
+	already_managed: boolean;
+	retirement_diagnostics?: Array<{ attempt_id: string; task_id: string; reason: string }>;
+	constraint_sync_errors?: string[];
+};
 export type CommitBoundary = (phase: "before_commit" | "after_commit" | "constraints_after_file_write") => void;
 export type LaunchCommitBoundary = (phase: "reserve_before_commit" | "reserve_after_commit" | "release_before_commit" | "release_after_commit" | "settle_before_commit" | "settle_after_commit" | "pre_release_settle_before_tx" | "clear_before_commit" | "clear_after_commit") => void;
 export interface FactoryOperationsOptions {
@@ -574,7 +580,7 @@ export interface FactoryOperationsOptions {
 
 export type ReleasedFactoryRun = { manifest: BootstrapManifest; definition: Definition; attempt_id: string; bound_version: string };
 export type NonReleaseEvidenceReader = Partial<Pick<BootstrapService, "validateFactoryNonReleaseEvidence" | "validateFactoryPreReleaseAbortAndExit">>;
-export type FactoryBootstrapService = NonReleaseEvidenceReader & Pick<BootstrapService, "prepareDefinition"> & Partial<Pick<BootstrapService, "prepareFromDefinition" | "launchFromDefinition" | "status" | "defaultCoordinationPath" | "store" | "cancelFactoryRun" | "settlementObservations" | "retryFactoryDelivery" | "directionObservation" | "directionRouting" | "directionExhaustions">>;
+export type FactoryBootstrapService = NonReleaseEvidenceReader & Pick<BootstrapService, "prepareDefinition"> & Partial<Pick<BootstrapService, "prepareFromDefinition" | "launchFromDefinition" | "status" | "readPassiveStatus" | "defaultCoordinationPath" | "store" | "cancelFactoryRun" | "settlementObservations" | "retryFactoryDelivery" | "directionObservation" | "directionRouting" | "directionExhaustions">>;
 
 export const MANAGER_TABLE_SQL = `
 	CREATE TABLE factory_managers (
@@ -797,20 +803,22 @@ export function assertNoSymlinkComponents(path: string): void {
 }
 
 export function createDurableDirectory(path: string): void {
-	assertNoSymlinkComponents(path);
-	let current = path;
-	while (!existsSync(current)) {
-		const parent = dirname(current);
-		if (parent === current) throw new Error(`Cannot find an existing parent for factory state directory ${path}`);
-		current = parent;
+	const resolved = resolve(path);
+	assertNoSymlinkComponents(resolved);
+	let existingAncestor = resolved;
+	while (!existsSync(existingAncestor)) {
+		const parent = dirname(existingAncestor);
+		if (parent === existingAncestor) throw new Error(`Cannot find an existing parent for factory state directory ${path}`);
+		existingAncestor = parent;
 	}
-	mkdirSync(path, { recursive: true, mode: 0o700 });
-	// Sync the entire extant ancestry, not only directories this process created: a concurrent
-	// creator may have made an entry but not yet persisted its parent before this publisher arrives.
-	for (current = path; ; current = dirname(current)) {
+	mkdirSync(resolved, { recursive: true, mode: 0o700 });
+	// Sync every newly created directory plus its immediate pre-existing ancestor once,
+	// without walking up to `/` (which fails on 0711/read-only parent mounts).
+	for (let current = resolved; ; current = dirname(current)) {
 		syncDirectory(current);
-		if (dirname(current) === current) break;
-		syncDirectory(dirname(current));
+		if (current === existingAncestor) break;
+		const parent = dirname(current);
+		if (parent === current) break;
 	}
 }
 
@@ -1698,6 +1706,43 @@ export function assertFactoryMutable(db: DatabaseSync, factoryId: string): { fac
 	return { factoryRow, version };
 }
 
+/** Verify factory mutability, established state + manager row digest, and caller authority inside a transaction. */
+export function requireVerifiedManager(
+	db: DatabaseSync,
+	factoryId: string,
+	authority: AuthorityRecord,
+	options: {
+		assertAuthority?: () => void;
+		errorMessage?: string;
+		unmanagedError?: (factoryRow: StoredFactory) => Error;
+	} = {},
+): { factoryRow: StoredFactory; version: SchemaVer; state: StoredState; manager: StoredManager } {
+	const { factoryRow, version } = assertFactoryMutable(db, factoryId);
+	if (version < 2) {
+		throw options.unmanagedError ? options.unmanagedError(factoryRow) : new Error(options.errorMessage ?? unmanagedFactoryError(factoryRow).message);
+	}
+	const { state, manager } = verifyEstablishedState(
+		factoryRow,
+		selectState(db, factoryId),
+		selectManager(db, factoryId),
+		hasAcceptedInputs(db, factoryId),
+	);
+	const matches = Boolean(
+		manager
+		&& !authority.revoked
+		&& manager.incarnation_id === authority.incarnation_id
+		&& manager.authority_digest === authority.secret_digest
+		&& manager.pi_session_id === authority.pi_session_id
+		&& manager.pi_session_file === authority.pi_session_file
+		&& manager.pid === authority.pid,
+	);
+	if (!matches || !manager) {
+		throw new Error(options.errorMessage ?? `Operation requires the current managing session authority for "${factoryRow.name}" (${factoryRow.factory_id})`);
+	}
+	options.assertAuthority?.();
+	return { factoryRow, version, state, manager };
+}
+
 export function alreadyDeletedResult(factoryRow: Pick<StoredFactory, "factory_id" | "name">, deletionRow: StoredFactoryDeletion): DeleteFactoryResult {
 	return {
 		deleted: true,
@@ -1752,6 +1797,9 @@ export function openPassiveReadTransaction(
 	options: { coordPath?: string; busyTimeoutMs?: number } = {},
 ): DatabaseSync {
 	const busyTimeoutMs = options.busyTimeoutMs ?? 5000;
+	if (!Number.isInteger(busyTimeoutMs) || busyTimeoutMs < 0) {
+		throw new Error("Invalid busy_timeout_ms");
+	}
 	let db: DatabaseSync | undefined;
 	try {
 		if (options.coordPath !== undefined) {
@@ -1778,13 +1826,29 @@ export function openPassiveReadTransaction(
  * and probe an optional coordination database before reserving holds.
  */
 export function openPreflightConnection(mainPath: string, coordPath: string): { db: DatabaseSync; hasCoord: boolean } {
+	assertNoSymlinkComponents(mainPath);
+	assertNoSymlinkComponents(coordPath);
+	if (!databaseExists(mainPath)) throw new Error("Factory database is missing");
 	const db = new DatabaseSync(mainPath);
 	const hasCoord = databaseExists(coordPath);
 	try {
 		// ATTACH itself reads the coordination database and can encounter a concurrent commit.
 		db.exec("PRAGMA busy_timeout = 5000");
-		if (hasCoord) db.prepare("ATTACH DATABASE ? AS coord").run(coordPath);
-		db.exec("PRAGMA query_only = ON; BEGIN");
+		if (db.prepare("PRAGMA main.journal_mode").get()?.journal_mode !== "delete") {
+			throw new Error("Factory storage requires SQLite DELETE journal mode");
+		}
+		db.exec("PRAGMA query_only = ON");
+		if (hasCoord) {
+			if (!databaseExists(coordPath)) {
+				db.exec("BEGIN");
+				return { db, hasCoord: false };
+			}
+			db.prepare("ATTACH DATABASE ? AS coord").run(coordPath);
+			if (db.prepare("PRAGMA coord.journal_mode").get()?.journal_mode !== "delete") {
+				throw new Error("Factory coordination storage requires SQLite DELETE journal mode");
+			}
+		}
+		db.exec("BEGIN");
 		return { db, hasCoord };
 	} catch (error) {
 		try { db.close(); } catch { /* best-effort close */ }
@@ -1882,6 +1946,9 @@ export function openWritableDb(path: string, createIfMissing: boolean): Database
 export function openWritableWithCoord(mainPath: string, coordPath: string, allowMissingCoordInit = false): DatabaseSync {
 	assertNoSymlinkComponents(mainPath);
 	assertNoSymlinkComponents(coordPath);
+	if (!databaseExists(mainPath)) {
+		throw new Error("Factory database is missing");
+	}
 	if (!databaseExists(coordPath)) {
 		const existingAnchor = readAnchorFile(coordPath);
 		if (existingAnchor?.state === "committed") {
@@ -1890,12 +1957,10 @@ export function openWritableWithCoord(mainPath: string, coordPath: string, allow
 		if (!allowMissingCoordInit) {
 			throw new Error("Factory coordination database is missing");
 		}
-	}
-	for (const dbPath of [mainPath, coordPath]) {
-		createDurableDirectory(dirname(dbPath));
-		try { closeSync(openSync(dbPath, "wx", 0o600)); }
-		catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST" || !databaseExists(dbPath)) throw error; }
-		syncDirectory(dirname(dbPath));
+		createDurableDirectory(dirname(coordPath));
+		try { closeSync(openSync(coordPath, "wx", 0o600)); }
+		catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST" || !databaseExists(coordPath)) throw error; }
+		syncDirectory(dirname(coordPath));
 	}
 	const db = new DatabaseSync(mainPath);
 	try {
@@ -1914,8 +1979,8 @@ export function openWritableWithCoord(mainPath: string, coordPath: string, allow
 }
 
 export function openWritableWithOptionalCoord(mainPath: string, coordPath: string, missingFactoryId: string): { db: DatabaseSync; hasCoord: boolean } {
+	assertNoSymlinkComponents(coordPath);
 	const hasCoord = databaseExists(coordPath);
-	if (hasCoord) assertNoSymlinkComponents(coordPath);
 	const db = openWritableDb(mainPath, false);
 	if (!db) throw new Error(`Factory not found: ${missingFactoryId}`);
 	if (hasCoord) {
@@ -1924,6 +1989,9 @@ export function openWritableWithOptionalCoord(mainPath: string, coordPath: strin
 			db.exec("PRAGMA coord.synchronous = EXTRA");
 			if (db.prepare("PRAGMA coord.journal_mode").get()?.journal_mode !== "delete") {
 				throw new Error("Factory coordination storage requires SQLite DELETE journal mode");
+			}
+			if (db.prepare("PRAGMA coord.synchronous").get()?.synchronous !== 3) {
+				throw new Error("Factory coordination storage requires SQLite synchronous=EXTRA");
 			}
 		} catch (error) {
 			db.close();

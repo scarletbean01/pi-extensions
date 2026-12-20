@@ -263,10 +263,10 @@ export function formatQueueTable(q: QueueView): string {
 		? q.inputs.find(item => item.input_id === q.head_status.input_id)
 		: undefined;
 	const headLine = q.head_status.input_id
-		? `Head: ${headRow ? `#${headRow.queue_position} ` : ""}${q.head_status.reference ?? q.head_status.input_id} (${q.head_status.input_id}) — ${q.head_status.eligible ? "eligible" : `blocked (${q.head_status.blocking_kind ?? "blocked"}: ${truncateText(stripControlToSingleLine(q.head_status.reason ?? ""), 110)})`}`
+		? `Head: ${headRow ? `#${headRow.queue_position} ` : ""}${stripControlToSingleLine(q.head_status.reference ?? q.head_status.input_id)} (${stripControlToSingleLine(q.head_status.input_id)}) — ${q.head_status.eligible ? "eligible" : `blocked (${q.head_status.blocking_kind ?? "blocked"}: ${truncateText(stripControlToSingleLine(q.head_status.reason ?? ""), 110)})`}`
 		: `Head: none — ${q.head_status.blocking_kind ?? "empty"}${q.head_status.reason ? `: ${truncateText(stripControlToSingleLine(q.head_status.reason), 110)}` : ""}`;
 	const holdNote = q.capacity.blocking_hold
-		? ` · held by ${shortTaskId(q.capacity.blocking_hold.task_id) ?? q.capacity.blocking_hold.task_id} (${q.capacity.blocking_hold.scope})`
+		? ` · held by ${stripControlToSingleLine(shortTaskId(q.capacity.blocking_hold.task_id) ?? q.capacity.blocking_hold.task_id)} (${q.capacity.blocking_hold.scope})`
 		: "";
 	const capacityLine = `Capacity: ${q.capacity.queue_used}/${q.capacity.queue_limit} queued · factory_slot=${q.capacity.factory_slot} · checkout_slot=${q.capacity.checkout_slot}${holdNote}`;
 	lines.push(headLine, capacityLine);

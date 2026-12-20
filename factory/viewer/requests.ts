@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { lstatSync, readdirSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { openPassiveDatabase } from "../storage.ts";
 import { readCancelRecordSafe, readOutcomeClaimSafe, readRunCancelRecordSafe, type ProgressSnapshot } from "../../bootstrap/cancellation.ts";
 import { inspectFactoryReleaseState } from "../../bootstrap/factory-evidence.ts";
 import {
@@ -350,6 +350,9 @@ export function createViewerDirectionReader(indexRoot: string) {
 			|| activeCancel
 		) {
 			return "cancelled";
+		}
+		if (disp?.state === "failed") {
+			return "failed";
 		}
 		if (outcome.claim || disp) {
 			throw new Error("Original attempt has terminal evidence without a result");
@@ -794,7 +797,7 @@ export function collectRequestBlockedPaths(
 	const attemptCheckouts = new Map<string, { task_id: string; canonical_checkout: string }>();
 	try {
 		if (assertRegularFileIfExists(statePath, "factory state database", Number.MAX_SAFE_INTEGER)) {
-			const db = new DatabaseSync(statePath, { readOnly: true });
+			const db = openPassiveDatabase(statePath);
 			try {
 				db.exec("PRAGMA busy_timeout = 5000; PRAGMA query_only = ON");
 				const rows = db.prepare("SELECT attempt_id, task_id, canonical_checkout FROM factory_attempts WHERE factory_id = ?").all(factoryId) as Array<{
@@ -824,9 +827,14 @@ export function collectRequestBlockedPaths(
 		if (att?.canonical_checkout) {
 			paths.add(att.canonical_checkout);
 			if (taskId) {
-				const sessionDir = join(att.canonical_checkout, ".pi", "agent-sessions", taskId);
-				paths.add(sessionDir);
-				collectManifestBlockedPaths(join(sessionDir, "manifest.json"), paths);
+				try {
+					assertTaskId(taskId);
+					const sessionDir = join(att.canonical_checkout, ".pi", "agent-sessions", taskId);
+					paths.add(sessionDir);
+					collectManifestBlockedPaths(join(sessionDir, "manifest.json"), paths);
+				} catch {
+					// Ignore invalid task IDs in damaged records.
+				}
 			}
 		}
 		if (taskId) {

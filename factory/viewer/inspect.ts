@@ -2,7 +2,7 @@ import { basename } from "node:path";
 import type { AttentionItem, CapacityView, HeadStatus, InputDisposition, Inspection } from "../operations.ts";
 import { requiredChecksOf } from "../../bootstrap/evidence.ts";
 import { inboundEdgesOf } from "../../bootstrap/session-store.ts";
-import { deletionMarkerFields } from "./sanitize.ts";
+import { deletionMarkerFields, sanitizeOperatorText } from "./sanitize.ts";
 
 export type TypedAbsence = "no records" | "not applicable" | "evidence unavailable";
 
@@ -181,7 +181,7 @@ function summarizeStopState(value: Inspection) {
 		: { stopped: false, state: "active" as const, explanation: "The factory stop fence is clear; admissions and launches are not paused by a stop control." };
 }
 
-function summarizeCapacity(value: Inspection) {
+function summarizeCapacity(value: Inspection, blockedPaths: readonly string[] = []) {
 	const cap = value.capacity;
 	if (!cap) {
 		return { absence: "evidence unavailable" as const, explanation: "Factory capacity evidence is unavailable." };
@@ -202,12 +202,13 @@ function summarizeCapacity(value: Inspection) {
 	};
 
 	const hold = cap.blocking_hold;
+	const safeHoldFactoryName = hold?.factory_name ? sanitizeOperatorText(hold.factory_name, 128, blockedPaths) : undefined;
 	const blockingHold = hold
 		? {
 			scope: hold.scope,
 			scope_explanation: HOLD_SCOPE_EXPLANATIONS[hold.scope],
 			factory_id: hold.factory_id,
-			...(hold.factory_name ? { factory_name: hold.factory_name } : {}),
+			...(safeHoldFactoryName ? { factory_name: safeHoldFactoryName } : {}),
 			input_id: hold.input_id,
 			attempt_id: hold.attempt_id,
 			...(hold.request_id ? { request_id: hold.request_id } : {}),
@@ -218,7 +219,7 @@ function summarizeCapacity(value: Inspection) {
 			held_at: hold.held_at,
 			explanation: hold.factory_id === value.factory.factory_id
 				? `${HOLD_SCOPE_EXPLANATIONS[hold.scope]} Held by attempt ${hold.attempt_id} (run ${hold.task_id}).`
-				: `Target checkout is held by factory "${hold.factory_name ?? hold.factory_id}" (${hold.factory_id}, attempt ${hold.attempt_id}, run ${hold.task_id}).`,
+				: `Target checkout is held by factory "${safeHoldFactoryName ?? hold.factory_id}" (${hold.factory_id}, attempt ${hold.attempt_id}, run ${hold.task_id}).`,
 		}
 		: (cap.factory_slot === "uncertain" || cap.checkout_slot === "uncertain")
 			? { absence: "evidence unavailable" as const, explanation: "Blocking hold details could not be verified because capacity evidence is uncertain." }
@@ -231,7 +232,7 @@ function summarizeCapacity(value: Inspection) {
 			? "Target checkout slot is free."
 			: cap.checkout_slot === "held"
 				? (hold && hold.factory_id !== value.factory.factory_id
-					? `Target checkout slot is held by factory "${hold.factory_name ?? hold.factory_id}" (${hold.factory_id}).`
+					? `Target checkout slot is held by factory "${safeHoldFactoryName ?? hold.factory_id}" (${hold.factory_id}).`
 					: "Target checkout slot is held by an active or un-settled launch attempt.")
 				: "Target checkout slot state is uncertain because coordination, hold, or checkout evidence could not be verified.",
 	};
@@ -253,7 +254,7 @@ function summarizeAttention(value: Inspection, factoryId: string) {
 	}
 	if (rawItems.length > 0) {
 		const items = rawItems.map(item => {
-			const meta = ATTENTION_META[item.kind];
+			const meta = ATTENTION_META[item.kind] ?? { label: "Attention", explanation: "Requires operator attention.", detailView: "inspect" as const };
 			return {
 				kind: item.kind,
 				label: meta.label,
@@ -798,7 +799,14 @@ function summarizeOperationEvidence(
 				? { count: 0, absence: "no records" as const, explanation: "No direction or exhaustion requests have been recorded.", detail_view: "requests" as const, detail_url: requestsUrl }
 				: (() => {
 					const pendingCount = value.requests.filter(r => r.state === "pending").length;
-					const uncertainCount = value.requests.filter(r => r.reconciliation === "uncertain").length;
+					const uncertainCount = value.requests.filter(r =>
+						r.reconciliation === "uncertain"
+						|| Boolean(r.routing_error)
+						|| r.verdict?.state === "unknown"
+						|| r.admissions === "unknown"
+						|| (Array.isArray(r.admissions) && r.admissions.some(a => a.state === "unknown"))
+						|| r.state === "unknown",
+					).length;
 					return {
 						count: value.requests.length,
 						pending_count: pendingCount,
@@ -929,7 +937,7 @@ export function publicInspect(
 	const targetNode = resolveTargetNode(factoryId, value.inspected_version, projectedNodes, targetQuery);
 	const management = summarizeManagement(value.factory.management);
 	const stopState = summarizeStopState(value);
-	const capacity = summarizeCapacity(value);
+	const capacity = summarizeCapacity(value, blockedPaths);
 	const queueHead = headSummary(value.head_status, value);
 	const attention = summarizeAttention(value, factoryId);
 	const runtimeAssumptions = summarizeRuntimeAssumptions(value.runtime_assumptions);
@@ -945,16 +953,17 @@ export function publicInspect(
 			: `Current published definition version is ${value.factory.current_version}.`,
 	};
 	const operationEvidence = summarizeOperationEvidence(value, factoryId, versionRecords, capacity, queueHead, attention);
+	const safeName = sanitizeOperatorText(value.factory.name, 128, blockedPaths);
 	return {
 		factory_id: factoryId,
-		name: value.factory.name,
+		name: safeName,
 		...deletionMarkerFields(value, blockedPaths),
 		management,
 		stopped: stopState,
 		current_version: value.factory.current_version,
 		inspected_version: value.inspected_version,
 		attention_summary: {
-			name: value.factory.name,
+			name: safeName,
 			management,
 			stop_state: stopState,
 			current_version: currentVersionSummary,

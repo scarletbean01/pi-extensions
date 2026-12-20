@@ -11,6 +11,7 @@ import { createManagerAuthority, factoryOperations, revokeManagerAuthority } fro
 import { acquireCheckoutObservation } from "./checkout-observation.ts";
 import { notification, serviceFixture, workerFromConfig } from "./test-support/chain-fixture.ts";
 import { inTransaction, openRequestDatabase, terminateNodeRequests } from "./factory-requests.ts";
+import { managerRecordDigest } from "./factory-records.ts";
 import { BootstrapService } from "./lifecycle.ts";
 import { cancelSteeringNoteRecord, claimPendingSteeringNotes, createSteeringNoteRecord, steeringClaimPath } from "./steering.ts";
 import { atomicJson, readJson, readyPath, type WorkerConfig } from "./session-store.ts";
@@ -1421,7 +1422,18 @@ test("Slice 5b: all negative guards, surviving probes, evidence verification, un
 		confirm: async () => {
 			// Replace manager row with another session incarnation while original authority remains unrevoked
 			const dbSwap = new DatabaseSync(fxAuth.dbPath);
-			dbSwap.prepare("UPDATE factory_managers SET incarnation_id = ? WHERE factory_id = ?").run(authSwitchRev.incarnation_id, rAuth.fac.factory_id);
+			const existingMgr = dbSwap.prepare("SELECT factory_id, incarnation_id, authority_digest, pi_session_id, pi_session_file, pid, resumed_at FROM factory_managers WHERE factory_id = ?").get(rAuth.fac.factory_id) as {
+				factory_id: string;
+				incarnation_id: string;
+				authority_digest: string;
+				pi_session_id: string | null;
+				pi_session_file: string | null;
+				pid: number;
+				resumed_at: string;
+			};
+			const swapped = { ...existingMgr, incarnation_id: authSwitchRev.incarnation_id };
+			const swappedDigest = managerRecordDigest(swapped);
+			dbSwap.prepare("UPDATE factory_managers SET incarnation_id = ?, record_digest = ? WHERE factory_id = ?").run(swapped.incarnation_id, swappedDigest, rAuth.fac.factory_id);
 			dbSwap.close();
 			return true;
 		},

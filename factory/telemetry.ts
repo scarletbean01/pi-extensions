@@ -317,6 +317,7 @@ export interface FactoryMetricsSource {
 	readonly capacity: {
 		readonly blocking_hold?: {
 			readonly scope: "factory" | "checkout" | "both";
+			readonly state?: string;
 			readonly factory_id?: string;
 			readonly input_id?: string;
 			readonly held_at: string;
@@ -694,6 +695,7 @@ function evaluateFirstPassApproval(
 	const { sessionDir, manifest, index } = ev;
 	const loops = manifest.review_plan?.loops ?? [];
 	if (loops.length > 0) {
+		let allApprovedFirstPass = true;
 		for (const loop of loops) {
 			const reviewerEntries = index.entries.filter(entry => entry.instance_id === loop.reviewer);
 			for (const entry of reviewerEntries) {
@@ -701,10 +703,22 @@ function evaluateFirstPassApproval(
 					return { ok: false, reason: "corrupt_upstream_index" };
 				}
 			}
+			const loopEntries = index.entries.filter(
+				entry => entry.instance_id === loop.reviewer || loop.members.includes(entry.instance_id),
+			);
+			let loopHadRetry = false;
+			for (const entry of loopEntries) {
+				const num = parseAttemptNumberSafe(entry.attempt_id);
+				if (num === undefined) return { ok: false, reason: "corrupt_upstream_index" };
+				if (num > 1) loopHadRetry = true;
+			}
 			reviewerEntries.sort((a, b) => attemptNumber(a.attempt_id) - attemptNumber(b.attempt_id));
 			const attempt1 = reviewerEntries.find(entry => attemptNumber(entry.attempt_id) === 1);
 			if (!attempt1) {
-				if (reviewerEntries.length > 0) return { ok: true, approved: false };
+				if (reviewerEntries.length > 0) {
+					allApprovedFirstPass = false;
+					continue;
+				}
 				return { ok: false, reason: "not_settled" };
 			}
 			const readRes = readResultFileSafe(sessionDir, manifest, attempt1, resultCache);
@@ -715,19 +729,11 @@ function evaluateFirstPassApproval(
 			} catch {
 				return { ok: false, reason: "corrupt_result_file" };
 			}
-			if (verdict !== "approve") {
-				return { ok: true, approved: false };
-			}
-			const loopEntries = index.entries.filter(
-				entry => entry.instance_id === loop.reviewer || loop.members.includes(entry.instance_id),
-			);
-			for (const entry of loopEntries) {
-				const num = parseAttemptNumberSafe(entry.attempt_id);
-				if (num === undefined) return { ok: false, reason: "corrupt_upstream_index" };
-				if (num > 1) return { ok: true, approved: false };
+			if (verdict !== "approve" || loopHadRetry) {
+				allApprovedFirstPass = false;
 			}
 		}
-		return { ok: true, approved: true };
+		return { ok: true, approved: allApprovedFirstPass };
 	}
 	if (index.entries.length === 0) {
 		return { ok: false, reason: "not_settled" };
@@ -775,16 +781,26 @@ function readAttemptSteeringCount(
 		if (!pathEntryExists(sessionDir)) {
 			return { ok: false, reason: "session_dir_removed" };
 		}
+		let runToken: string | undefined = indexEv?.ok ? indexEv.manifest.token : undefined;
 		if (!indexEv?.ok) {
 			const manifestFile = join(sessionDir, "manifest.json");
 			if (pathEntryExists(manifestFile)) {
 				const rawManifest = readRegularJsonNoSymlink<unknown>(manifestFile, "run manifest.json");
-				if (rawManifest && typeof rawManifest === "object" && (rawManifest as Record<string, unknown>).session_dir_removed === true) {
-					return { ok: false, reason: "session_dir_removed" };
+				if (rawManifest && typeof rawManifest === "object") {
+					const obj = rawManifest as Record<string, unknown>;
+					if (obj.session_dir_removed === true) {
+						return { ok: false, reason: "session_dir_removed" };
+					}
+					if (typeof obj.token === "string" && obj.token.length > 0) {
+						runToken = obj.token;
+					}
 				}
 			}
 		}
-		const records = readSteeringRecords(sessionDir, { task_id: attempt.task_id });
+		const records = readSteeringRecords(sessionDir, {
+			task_id: attempt.task_id,
+			...(runToken !== undefined ? { run_token: runToken } : {}),
+		});
 		return { ok: true, count: records.notes.length };
 	} catch {
 		return { ok: false, reason: "corrupt_steering_evidence" };
@@ -848,17 +864,32 @@ export function projectFactoryMetrics(
 		else attemptsByInput.set(attempt.input_id, [attempt]);
 	}
 
+	const compareTimestampAsc = (ta: number, tb: number, idA: string, idB: string): number => {
+		const fa = Number.isFinite(ta);
+		const fb = Number.isFinite(tb);
+		if (fa && fb && ta !== tb) return ta - tb;
+		if (fa !== fb) return fa ? -1 : 1;
+		return idA.localeCompare(idB);
+	};
+	const compareTimestampDesc = (ta: number, tb: number, idA: string, idB: string): number => {
+		const fa = Number.isFinite(ta);
+		const fb = Number.isFinite(tb);
+		if (fa && fb && ta !== tb) return tb - ta;
+		if (fa !== fb) return fa ? -1 : 1;
+		return idB.localeCompare(idA);
+	};
+
 	const earliestReleaseMsByInput = new Map<string, number>();
 	const inputsWithUnparsableRelease = new Set<string>();
 	for (const [inputId, attempts] of attemptsByInput) {
 		const released = attempts.filter(a => a.release_authorized);
 		if (released.length === 0) continue;
-		const ordered = [...released].sort((a, b) => {
-			const ta = Date.parse(a.release_authorized_at ?? a.created_at);
-			const tb = Date.parse(b.release_authorized_at ?? b.created_at);
-			if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return ta - tb;
-			return a.attempt_id.localeCompare(b.attempt_id);
-		});
+		const ordered = [...released].sort((a, b) => compareTimestampAsc(
+			Date.parse(a.release_authorized_at ?? a.created_at),
+			Date.parse(b.release_authorized_at ?? b.created_at),
+			a.attempt_id,
+			b.attempt_id,
+		));
 		const parsed = parseTimestampMs(ordered[0].release_authorized_at);
 		if (parsed.ok) earliestReleaseMsByInput.set(inputId, parsed.ms);
 		else inputsWithUnparsableRelease.add(inputId);
@@ -888,12 +919,12 @@ export function projectFactoryMetrics(
 			addUnavailable(queueWaitUnavailable, input.disposition === "discarded" ? "discarded" : "not_released");
 			continue;
 		}
-		const ordered = [...released].sort((a, b) => {
-			const ta = Date.parse(a.release_authorized_at ?? a.created_at);
-			const tb = Date.parse(b.release_authorized_at ?? b.created_at);
-			if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return ta - tb;
-			return a.attempt_id.localeCompare(b.attempt_id);
-		});
+		const ordered = [...released].sort((a, b) => compareTimestampAsc(
+			Date.parse(a.release_authorized_at ?? a.created_at),
+			Date.parse(b.release_authorized_at ?? b.created_at),
+			a.attempt_id,
+			b.attempt_id,
+		));
 		const duration = computeDuration(input.accepted_at, ordered[0].release_authorized_at);
 		if (duration.ok) queueWaitSamples.push(duration.ms);
 		else addUnavailable(queueWaitUnavailable, duration.reason);
@@ -916,12 +947,12 @@ export function projectFactoryMetrics(
 			addUnavailable(cycleTimeUnavailable, input.disposition === "discarded" ? "discarded" : "not_settled");
 			continue;
 		}
-		const latest = [...terminal].sort((a, b) => {
-			const ta = Date.parse(resolveTerminalTimestamp(a) ?? a.updated_at);
-			const tb = Date.parse(resolveTerminalTimestamp(b) ?? b.updated_at);
-			if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return tb - ta;
-			return b.attempt_id.localeCompare(a.attempt_id);
-		})[0];
+		const latest = [...terminal].sort((a, b) => compareTimestampDesc(
+			Date.parse(resolveTerminalTimestamp(a) ?? a.updated_at),
+			Date.parse(resolveTerminalTimestamp(b) ?? b.updated_at),
+			a.attempt_id,
+			b.attempt_id,
+		))[0];
 		if (latest.uncertainty?.length) {
 			addUnavailable(cycleTimeUnavailable, "uncertain");
 			continue;
@@ -990,10 +1021,11 @@ export function projectFactoryMetrics(
 
 	const activeHold = source.capacity.blocking_hold;
 	if (activeHold) {
+		const isUncertainHold = activeHold.state === "uncertain";
 		const isContradictoryOwnCheckout = activeHold.scope === "checkout"
 			&& activeHold.factory_id !== undefined
 			&& activeHold.factory_id === source.factory.factory_id;
-		if (isContradictoryOwnCheckout) {
+		if (isUncertainHold || isContradictoryOwnCheckout) {
 			recordBucketUnavailable("uncertain", "uncertain");
 		} else {
 			const isForeignHold = activeHold.scope === "checkout"
@@ -1077,6 +1109,10 @@ export function projectFactoryMetrics(
 		}
 		if (!hasRequestsProjection) {
 			addUnavailable(exhaustionUnavailable, "evidence_unavailable");
+			continue;
+		}
+		if (attempt.uncertainty?.length) {
+			addUnavailable(exhaustionUnavailable, "uncertain");
 			continue;
 		}
 		const reqs = requestsByAttempt.get(attempt.attempt_id) ?? [];
@@ -1378,7 +1414,12 @@ export function projectFactoryMetrics(
 	);
 
 	const rollbacksByVersion: Record<string, RollbackVersionBucket> = {};
-	const allVersions = [...new Set<string>([...rollbackTotalsByVersion.keys(), ...rollbackUnavailableByVersion.keys()])].sort();
+	const allVersions = [...new Set<string>([...rollbackTotalsByVersion.keys(), ...rollbackUnavailableByVersion.keys()])].sort((a, b) => {
+		const ma = /^v(\d+)$/.exec(a);
+		const mb = /^v(\d+)$/.exec(b);
+		if (ma && mb) return Number(ma[1]) - Number(mb[1]);
+		return a.localeCompare(b);
+	});
 	for (const version of allVersions) {
 		const totals = rollbackTotalsByVersion.get(version) ?? { rollbacks: 0, runs: 0 };
 		const unavail = rollbackUnavailableByVersion.get(version) ?? {};
@@ -1434,10 +1475,12 @@ export function projectFactoryMetrics(
 	};
 	let withOutcomeCount = 0;
 	const seenOutcomeInputs = new Set<string>();
+	const filteredOutcomeEntries: InputOutcomeView[] = [];
 	for (const entry of outcomeEntries) {
 		if (!settledInputIds.has(entry.input_id)) continue;
 		if (seenOutcomeInputs.has(entry.input_id)) continue;
 		seenOutcomeInputs.add(entry.input_id);
+		filteredOutcomeEntries.push(entry);
 		withOutcomeCount += 1;
 		if (entry.current.outcome in outcomeByKind) {
 			outcomeByKind[entry.current.outcome] += 1;
@@ -1467,7 +1510,7 @@ export function projectFactoryMetrics(
 		unrecorded_count: outcomesAvailable ? Math.max(0, settledCount - withOutcomeCount) : null,
 		coverage_label: outcomeCoverage.label,
 		by_kind: outcomeByKind,
-		records: outcomeEntries,
+		records: filteredOutcomeEntries,
 	};
 
 	const tokenLedger: TokenLedgerSummary = {

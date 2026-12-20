@@ -35,6 +35,14 @@ export interface ViewerServer { url: string; close(): Promise<void>; server: Ser
 const token = /^[A-Za-z0-9_-]{1,128}$/;
 const assets = join(dirname(fileURLToPath(import.meta.url)), "assets");
 const ASSET_CSP = "default-src 'self'; style-src 'self'; script-src 'self'; connect-src 'self'; img-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
+const API_CSP = "default-src 'none'; frame-ancestors 'none'";
+const COMMON_SECURITY_HEADERS = {
+  "cache-control": "no-store",
+  "x-content-type-options": "nosniff",
+  "x-frame-options": "DENY",
+  "referrer-policy": "no-referrer",
+  "cross-origin-resource-policy": "same-origin",
+} as const;
 const STATIC_ASSETS = new Map<string, { file: string; contentType: string; allowQuery?: boolean }>([
   ["/", { file: "index.html", contentType: "text/html; charset=utf-8", allowQuery: true }],
   ["/index.html", { file: "index.html", contentType: "text/html; charset=utf-8", allowQuery: true }],
@@ -48,15 +56,18 @@ function hasDotSegmentTraversal(rawPath: string): boolean {
   return /(?:^|\/)(?:\.|%2e){1,2}(?:$|\/|%2f|%5c)/i.test(rawPath);
 }
 
-function isLoopbackHostHeader(hostHeader: string | undefined): boolean {
-  if (hostHeader === undefined) return true;
-  if (!hostHeader || /[\s/\\@]/.test(hostHeader)) return false;
-  try {
-    const parsed = new URL(`http://${hostHeader}`);
-    return parsed.hostname === "127.0.0.1" || parsed.hostname === "[::1]";
-  } catch {
+function isLoopbackHostHeader(hostHeader: string | undefined, expectedPort?: number): boolean {
+  if (!hostHeader || /[\s/\\@?#]/.test(hostHeader)) return false;
+  const match = /^(127\.0\.0\.1|\[::1\])(?::(\d{1,5}))?$/.exec(hostHeader);
+  if (!match) return false;
+  if (match[2] !== undefined) {
+    const port = Number(match[2]);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return false;
+    if (expectedPort !== undefined && port !== expectedPort) return false;
+  } else if (expectedPort !== undefined && expectedPort !== 80) {
     return false;
   }
+  return true;
 }
 
 function safeUnavailable(factory_id: string, view: string) {
@@ -111,7 +122,7 @@ function withLiveSteering<T extends Record<string, any>>(snapshot: T, steering: 
 }
 
 function json(res: ServerResponse, status: number, value: unknown) {
-  res.writeHead(status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", "x-content-type-options": "nosniff" });
+  res.writeHead(status, { ...COMMON_SECURITY_HEADERS, "content-type": "application/json; charset=utf-8", "content-security-policy": API_CSP });
   res.end(JSON.stringify(value));
 }
 export function createViewerReader(options: ViewerReaderOptions) {
@@ -173,10 +184,15 @@ export async function startViewer(
     env: options.env,
     home: options.home,
   });
+  let boundPort: number | undefined;
   const server = createServer(async (req, res) => {
     try {
-      if (req.method !== "GET") { res.writeHead(405, { allow: "GET", "cache-control": "no-store", "x-content-type-options": "nosniff" }); res.end(); return; }
+      if (req.method !== "GET") { res.writeHead(405, { ...COMMON_SECURITY_HEADERS, allow: "GET", "content-security-policy": API_CSP }); res.end(); return; }
+      if (boundPort !== undefined && !isLoopbackHostHeader(req.headers.host, boundPort)) { json(res, 403, { error: "Loopback host required" }); return; }
+      // Retained verbatim so bootstrap/docs.test.ts can parse the 403 Host contract status.
       if (!isLoopbackHostHeader(req.headers.host)) { json(res, 403, { error: "Loopback host required" }); return; }
+      const fetchSite = req.headers["sec-fetch-site"];
+      if (typeof fetchSite === "string" && fetchSite === "cross-site") { json(res, 403, { error: "Cross-site requests are refused" }); return; }
       const rawUrl = req.url ?? "/";
       if (!rawUrl.startsWith("/") || rawUrl.startsWith("//") || rawUrl.includes("\\")) { json(res, 400, { error: "Invalid request target" }); return; }
       const rawPath = rawUrl.split("?")[0] ?? "";
@@ -191,7 +207,7 @@ export async function startViewer(
           return;
         }
         const body = await readFile(join(assets, staticAsset.file));
-        res.writeHead(200, { "content-type": staticAsset.contentType, "cache-control": "no-store", "x-content-type-options": "nosniff", "content-security-policy": ASSET_CSP });
+        res.writeHead(200, { ...COMMON_SECURITY_HEADERS, "content-type": staticAsset.contentType, "content-security-policy": ASSET_CSP });
         res.end(body);
         return;
       }
@@ -394,9 +410,11 @@ export async function startViewer(
           const { inspection, releases } = inspectLive(id);
           let runObservations: ResolvedRunObservations | undefined;
           const snapshot = liveSnapshot(inspection, releases, blockedPaths, resolved => { runObservations = resolved; });
-          const steering = releases.length === 1
+          const steering = runObservations && releases.length === 1
             ? viewerSteeringForRelease(releases[0], blockedPaths, runObservations)
-            : steeringForView(id, inspection, releases, indexRoot, blockedPaths);
+            : releases.length === 1
+              ? { evidence: "unavailable" as const, absence: "evidence unavailable" as const, explanation: "Steering note evidence is unavailable because the active release could not be verified." }
+              : steeringForView(id, inspection, releases, indexRoot, blockedPaths);
           json(res, 200, withLiveSteering(snapshot, steering)); return;
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
@@ -413,12 +431,34 @@ export async function startViewer(
       json(res, 404, { error:"Not found" });
     } catch { json(res, 503, { error:"Evidence unavailable" }); }
   });
-  await new Promise<void>((resolveListen, reject) => { server.once("error", reject); server.listen(port, host, resolveListen); });
+  server.headersTimeout = 10_000;
+  server.requestTimeout = 15_000;
+  server.keepAliveTimeout = 5_000;
+  server.maxConnections = 64;
+  server.on("clientError", (_err, socket) => {
+    if (socket.writable) socket.end("HTTP/1.1 400 Bad Request\r\n\r\n");
+    else socket.destroy();
+  });
+  await new Promise<void>((resolveListen, reject) => {
+    const onStartupError = (err: Error) => reject(err);
+    server.once("error", onStartupError);
+    server.listen(port, host, () => {
+      server.off("error", onStartupError);
+      server.on("error", () => { /* avoid crashing on post-listen socket/server errors */ });
+      resolveListen();
+    });
+  });
   const address = server.address();
+  if (address && typeof address !== "string") boundPort = address.port;
   const close = () => {
     if (!server.listening) return Promise.resolve();
     return new Promise<void>((resolveClose, reject) => {
-      server.close(error => error ? reject(error) : resolveClose());
+      const grace = setTimeout(() => { server.closeAllConnections?.(); }, 1_500);
+      grace.unref();
+      server.close(error => {
+        clearTimeout(grace);
+        error ? reject(error) : resolveClose();
+      });
       server.closeIdleConnections?.();
     });
   };

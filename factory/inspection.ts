@@ -32,7 +32,7 @@ import type { DirectionRequestView } from "../bootstrap/factory-requests.ts";
 import type { SettlementObservations } from "../bootstrap/factory-settlement.ts";
 import { currentAttempt } from "../bootstrap/handoff.ts";
 import type { SteeringProjection } from "../bootstrap/lifecycle.ts";
-import { attemptKey, finalizePath, reviewLoopFor, reviewVerdict } from "../bootstrap/review-loop.ts";
+import { attemptKey, finalizePath, reviewLoopFor } from "../bootstrap/review-loop.ts";
 import {
 	coordAnchorPath,
 	coordMetaRecordDigest,
@@ -744,7 +744,13 @@ export function inspectLaunchEvidenceDetail(params: InspectLaunchEvidenceParams)
 		let releaseMarkerPresent = false;
 		try { releaseMarkerPresent = pathEntryExists(releasePath); }
 		catch { releaseMarkerPresent = true; }
-		const abortMarkerPresent = existsSync(join(sessionDir, "abort.json"));
+		const abortPath = join(sessionDir, "abort.json");
+		let abortMarkerPresent = false;
+		try { abortMarkerPresent = pathEntryExists(abortPath); }
+		catch (error) {
+			abortMarkerPresent = true;
+			attemptUncertainty.push(`Unable to inspect abort marker for run ${attempt.task_id}: ${errorMessage(error)}`);
+		}
 		const expectedTokenDigest = attemptTokenDigests?.get(attempt.attempt_id) ?? null;
 
 		const manifestPath = join(sessionDir, "manifest.json");
@@ -752,7 +758,8 @@ export function inspectLaunchEvidenceDetail(params: InspectLaunchEvidenceParams)
 		let statusObservedRelease = false;
 		let manifestForFallback: BootstrapManifest | undefined;
 		let observedRunManifest: BootstrapManifest | undefined;
-		if (bootstrap.status) {
+		const hasStatusReader = Boolean(bootstrap.readPassiveStatus || bootstrap.status);
+		if (hasStatusReader) {
 			// Guard against SessionStore.load falling back to blocking readJson when index is absent and local manifest is a FIFO/symlink.
 			let unsafeLocalManifestError: string | undefined;
 			try {
@@ -768,9 +775,11 @@ export function inspectLaunchEvidenceDetail(params: InspectLaunchEvidenceParams)
 				statusObservedRelease = true;
 			}
 		}
-		if (bootstrap.status && !statusObservedRelease) {
+		if (hasStatusReader && !statusObservedRelease) {
 			try {
-				const st = bootstrap.status(attempt.task_id, attemptCheckout);
+				const st = bootstrap.readPassiveStatus
+					? bootstrap.readPassiveStatus(attempt.task_id, attemptCheckout)
+					: bootstrap.status!(attempt.task_id, attemptCheckout);
 				observedRunManifest = st.manifest;
 				params.steeringByTask?.set(attempt.task_id, st.steering);
 				run = {
@@ -797,7 +806,6 @@ export function inspectLaunchEvidenceDetail(params: InspectLaunchEvidenceParams)
 						},
 					} : {}),
 				};
-				const beforeIdentityChecks = attemptUncertainty.length;
 				if (st.manifest.factory_managed) {
 					const fm = st.manifest.factory_managed;
 					if (
@@ -819,8 +827,6 @@ export function inspectLaunchEvidenceDetail(params: InspectLaunchEvidenceParams)
 				}
 				if (attempt.release_authorized && (!expectedTokenDigest || digest(st.manifest.token) !== expectedTokenDigest)) {
 					attemptUncertainty.push(`Manifest token digest contradicts SQLite release authorization for attempt ${attempt.attempt_id}`);
-				}
-				if (attempt.release_authorized && beforeIdentityChecks === attemptUncertainty.length && requestingAttempts.has(attempt.attempt_id)) {
 				}
 				if (st.manifest.status === "error" && st.manifest.phase === "uncertain") {
 					attemptUncertainty.push(st.manifest.error ?? `Factory release state is uncertain for attempt ${attempt.attempt_id}`);
@@ -887,7 +893,7 @@ export function inspectLaunchEvidenceDetail(params: InspectLaunchEvidenceParams)
 			if (!statusObservedRelease) {
 				if (fallbackManifest) {
 					observedRunManifest ??= fallbackManifest;
-					if (attempt.release_authorized && (!expectedTokenDigest || digest(fallbackManifest.token) !== expectedTokenDigest)) {
+					if (!manifestForFallback && attempt.release_authorized && (!expectedTokenDigest || digest(fallbackManifest.token) !== expectedTokenDigest)) {
 						attemptUncertainty.push(`Manifest token digest contradicts SQLite release authorization for attempt ${attempt.attempt_id}`);
 					}
 					const check = inspectPassiveRelease({
@@ -1130,9 +1136,16 @@ export function inspectLaunchEvidenceDetail(params: InspectLaunchEvidenceParams)
 			}
 		}
 	} else if (unexpectedOrphanRuns.length > 0) {
-		const orphanMsg = `Orphaned coordination managed_run record(s) for checkout ${canonicalCheckout} without an active checkout hold (task_id: ${unexpectedOrphanRuns.map(r => r.task_id).join(", ")})`;
-		recordCheckoutUncertainty(orphanMsg);
-		if (unexpectedOrphanRuns.some(run => run.factory_id !== factory.factory_id)) foreignProblems.add(orphanMsg);
+		const ownOrphans = unexpectedOrphanRuns.filter(run => run.factory_id === factory.factory_id && run.factory_db_path === factoryDbPath);
+		const foreignOrphans = unexpectedOrphanRuns.filter(run => run.factory_id !== factory.factory_id || run.factory_db_path !== factoryDbPath);
+		if (ownOrphans.length > 0) {
+			recordCheckoutUncertainty(`Orphaned coordination managed_run record(s) for checkout ${canonicalCheckout} without an active checkout hold (task_id: ${ownOrphans.map(r => r.task_id).join(", ")})`);
+		}
+		if (foreignOrphans.length > 0) {
+			const foreignOrphanMsg = `Orphaned coordination managed_run record(s) for checkout ${canonicalCheckout} without an active checkout hold (task_id: ${foreignOrphans.map(r => r.task_id).join(", ")})`;
+			recordCheckoutUncertainty(foreignOrphanMsg);
+			foreignProblems.add(foreignOrphanMsg);
+		}
 	}
 
 	if (factoryHold) {
@@ -1737,7 +1750,7 @@ export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: 
 			catch (error) { proposalEvidenceError = errorMessage(error); }
 			let outcomes: InputOutcomeView[] | undefined;
 			let outcomeEvidenceError: string | undefined;
-			if (version >= FACTORY_STORAGE_VERSION) {
+			if (version >= 14) {
 				if (!hasTable(db, "factory_input_outcomes")) {
 					outcomeEvidenceError = MISSING_OUTCOME_TABLE_ERROR;
 				} else {
@@ -1789,8 +1802,15 @@ export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: 
 				?? (proposalSyncBlockers.length > 0
 					? (proposalSyncBlockers[0]!.sync_error ?? `Confirmed constraint ${proposalSyncBlockers[0]!.proposal_id} has pending durable write (${proposalSyncBlockers[0]!.file_sync_state}); reconcile via /factory resume ${factoryId} before launching`)
 					: undefined);
-			const effectiveHeadStatus: HeadStatus = proposalHeadError && !stopped && !controlError
-				? { ...ev.head_status, eligible: false, blocking_kind: "uncertain", reason: proposalHeadError }
+			const effectiveHeadStatus: HeadStatus = proposalHeadError
+				? {
+					...ev.head_status,
+					eligible: false,
+					blocking_kind: "uncertain",
+					reason: ev.head_status.blocking_kind === "uncertain" && ev.head_status.reason
+						? `${ev.head_status.reason}; ${proposalHeadError}`
+						: proposalHeadError,
+				}
 				: ev.head_status;
 			const proposalAttention: AttentionItem[] = [
 				...(proposalEvidenceError ? [{ kind: "uncertain" as const, reason: proposalEvidenceError }] : []),

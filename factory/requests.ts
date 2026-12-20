@@ -27,9 +27,11 @@ import { decodeSettlement } from "./settlement.ts";
 import {
 	assertFactoryMutable,
 	databaseExists,
+	ensureCurrentSchema,
 	openPassiveReadTransaction,
 	openWritableDb,
 	readFailure,
+	requireVerifiedManager,
 	schemaVersion,
 	selectDeletion,
 	selectManager,
@@ -101,9 +103,9 @@ function reconcileRequest(
 			view.admissions = null;
 		}
 		const fence = requestFence(db, row.attempt_id);
+		if (view.routing_error) return uncertain(view.routing_error);
 		if (row.terminated_reason) return ended(row.terminated_reason);
 		if (fence === "cancelled" || fence === "failed" || (fence === "closed" && attempt.state === "settled" && row.consumed_at)) return ended(fence);
-		if (view.routing_error) return uncertain(view.routing_error);
 		if (!bootstrap.directionObservation) return uncertain("Original requester verification is unavailable");
 		let receiver: ReturnType<typeof originalReceiver> | undefined;
 		let receiverError: string | undefined;
@@ -286,10 +288,10 @@ export function respondOrRedeliverRequest(
 		if (isEscalationRequest(requestId)) {
 			if (request.action !== "respond_request") throw new Error("An exhaustion request has no worker to wake");
 			const result = inTransaction(db, () => {
-				const { factoryRow } = assertFactoryMutable(db, factoryId);
-				const manager = selectManager(db, factoryId);
-				if (!manager || !authorityMatches(manager, authority)) throw new Error("Escalation response requires the current managing session authority");
-				request.assertAuthority?.();
+				const { factoryRow, state, manager } = requireVerifiedManager(db, factoryId, authority, {
+					assertAuthority: request.assertAuthority,
+					errorMessage: "Escalation response requires the current managing session authority",
+				});
 				const view = exhaustionRequests(db, path, bootstrap, factoryId).find(item => item.request_id === requestId);
 				if (!view) throw new Error(`Exhaustion request not found: ${requestId}`);
 				if (view.reconciliation === "uncertain") throw new Error(`Cannot verify exhaustion request ${requestId}: ${view.recovery_reason}`);
@@ -309,7 +311,7 @@ export function respondOrRedeliverRequest(
 				}
 				request.assertAuthority?.();
 				if (!authorityMatches(manager, requireAuthority(request.authority))) throw new Error("Escalation response requires the current managing session authority");
-				const state = verifyStateRow(selectState(db, factoryId), factoryRow);
+				ensureCurrentSchema(db);
 				const retry_receipt = brief && admitInput(db, factoryRow, state, requestId, brief);
 				const row = saveEscalationResponse(db, view, { kind: "choice", choice_id: choice }, { incarnation_id: manager.incarnation_id, pi_session_id: manager.pi_session_id });
 				const answer = JSON.stringify(retry_receipt?.input_id ?? null);
@@ -321,10 +323,10 @@ export function respondOrRedeliverRequest(
 			return result;
 		}
 		const target = () => {
-			assertFactoryMutable(db, factoryId);
-			const manager = selectManager(db, factoryId);
-			if (!manager || !authorityMatches(manager, authority)) throw new Error("Direction recovery requires the current managing session authority");
-			request.assertAuthority?.();
+			const { manager } = requireVerifiedManager(db, factoryId, authority, {
+				assertAuthority: request.assertAuthority,
+				errorMessage: "Direction recovery requires the current managing session authority",
+			});
 			const row = readRequest(db, requestId);
 			if (!row || row.factory_id !== factoryId) throw new Error(`Request not found: ${requestId}`);
 			return { manager, row };

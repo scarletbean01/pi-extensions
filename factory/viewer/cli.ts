@@ -29,15 +29,22 @@ try {
     port,
     ...(host !== undefined ? { host } : {}),
   });
+  // Guard detached daemon against EPIPE after parent closes stdout/stderr pipes.
+  process.stdout.on("error", () => { /* ignore broken pipe */ });
+  process.stderr.on("error", () => { /* ignore broken pipe */ });
   console.log(`Factory Viewer: ${viewer.url}`);
   let closing = false;
   const stop = () => {
-    if (closing) return;
+    if (closing) {
+      process.exit(0);
+    }
     closing = true;
-    void viewer.close().finally(() => process.exit(0));
+    const forceTimer = setTimeout(() => process.exit(0), 2_000);
+    forceTimer.unref();
+    void viewer.close().catch(() => { /* ignore close error */ }).finally(() => process.exit(0));
   };
-  process.once("SIGINT", stop);
-  process.once("SIGTERM", stop);
+  process.on("SIGINT", stop);
+  process.on("SIGTERM", stop);
 } catch (error) {
   console.error(error instanceof Error ? error.message : String(error));
   process.exitCode = 2;

@@ -3,7 +3,6 @@ import { aggregateRun } from "../../bootstrap/outcomes.ts";
 import { inboundEdgesOf } from "../../bootstrap/session-store.ts";
 import {
   assertRegularFileIfExists,
-  assertRunEvidenceConsistent,
   resolveRunObservations,
   type ResolvedRunObservations,
 } from "./attempt-resolution.ts";
@@ -218,6 +217,10 @@ export function liveSnapshot(
       active.length !== 1 ||
       releases.length !== 1 ||
       Boolean(active[0].uncertainty?.length) ||
+      badHistoricalReleased ||
+      contradictoryHistoricalReleased ||
+      Boolean(inspection.control_error) ||
+      Boolean(inspection.uncertainty.length) ||
       active[0].attempt_id !== releases[0].attempt_id ||
       active[0].bound_version !== releases[0].bound_version ||
       active[0].task_id !== releases[0].manifest.task_id ||

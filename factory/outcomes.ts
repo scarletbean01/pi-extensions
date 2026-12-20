@@ -16,6 +16,7 @@ import {
 	INPUT_OUTCOME_KINDS,
 	isInputOutcomeKind,
 	MISSING_OUTCOME_TABLE_ERROR,
+	validateInputOutcomeRow,
 	validateInputRow,
 	type InputDisposition,
 	type InputOutcomeKind,
@@ -181,10 +182,16 @@ export function recordInputOutcome(ctx: OutcomesContext, request: RecordOutcome)
 					);
 				}
 
-				const maxRow = db.prepare(
-					"SELECT COALESCE(MAX(seq), 0) AS max_seq FROM factory_input_outcomes WHERE factory_id = ? AND input_id = ?",
-				).get(factoryId, inputId) as { max_seq: number };
-				const prevSeq = Number(maxRow.max_seq);
+				const existingRows = db.prepare(
+					"SELECT outcome_id, factory_id, input_id, outcome, note, recorded_at, recorded_by, seq, record_digest FROM factory_input_outcomes WHERE factory_id = ? AND input_id = ? ORDER BY seq ASC",
+				).all(factoryId, inputId) as unknown as StoredInputOutcome[];
+				for (let idx = 0; idx < existingRows.length; idx++) {
+					const verified = validateInputOutcomeRow(existingRows[idx]!);
+					if (verified.seq !== idx + 1) {
+						throw new Error(`Factory outcome history corruption detected for input ${inputId}: expected seq ${idx + 1}, found ${verified.seq}`);
+					}
+				}
+				const prevSeq = existingRows.length;
 				const seq = prevSeq + 1;
 
 				const row = buildInputOutcomeRow({

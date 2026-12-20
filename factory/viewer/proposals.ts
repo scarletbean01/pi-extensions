@@ -86,12 +86,19 @@ function projectProposal(item: ConstraintProposalView, blockedPaths: readonly st
 			evidence_ref: item.provenance.evidence_ref ? sanitizeOperatorText(item.provenance.evidence_ref, 512, blocked) : (isHuman ? notApplicableHuman("a run evidence reference") : unavailableAgent("evidence reference")),
 			...(item.provenance.note ? { note: sanitizeOperatorText(item.provenance.note, 256, blocked) } : {}),
 			proposed_at: item.proposed_at,
-			decided_at: item.decided_at ?? {
-				absence: "not applicable" as const,
-				explanation: outcome === "dropped_duplicate"
-					? "Duplicate proposal was dropped before human decision."
-					: "Proposal has not been decided yet.",
-			},
+			decided_at: item.decided_at ?? (
+				outcome === "confirmed" || outcome === "rejected" || outcome === "unknown"
+					? {
+						absence: "evidence unavailable" as const,
+						explanation: "Decision timestamp is missing or unreadable for this proposal record.",
+					}
+					: {
+						absence: "not applicable" as const,
+						explanation: outcome === "dropped_duplicate"
+							? "Duplicate proposal was dropped before human decision."
+							: "Proposal has not been decided yet.",
+					}
+			),
 			...(item.resolved_at ? { resolved_at: item.resolved_at } : {}),
 		},
 		conflicting_ids: [...item.conflicting_ids],

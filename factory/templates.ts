@@ -58,7 +58,7 @@ export function composeTemplateDraft(
 	const agents: RequestedAgent[] = cloned.agents.map(entry => {
 		if ("$shared" in entry && typeof entry.$shared === "string") {
 			const { $shared: refName, ...overrides } = entry;
-			const baseNode = shared.nodes[refName];
+			const baseNode = Object.hasOwn(shared.nodes, refName) ? shared.nodes[refName] : undefined;
 			if (!baseNode) {
 				throw new Error(`Unknown shared template fragment ${JSON.stringify(refName)}`);
 			}
@@ -67,8 +67,8 @@ export function composeTemplateDraft(
 				...overrides,
 			});
 			const personaKey = merged.persona;
-			if (personaKey && shared.personas[personaKey] && !Object.hasOwn(personas, personaKey)) {
-				personas[personaKey] = structuredClone(shared.personas[personaKey]);
+			if (personaKey && Object.hasOwn(shared.personas, personaKey) && !Object.hasOwn(personas, personaKey)) {
+				personas[personaKey] = structuredClone(shared.personas[personaKey]!);
 			}
 			return merged;
 		}

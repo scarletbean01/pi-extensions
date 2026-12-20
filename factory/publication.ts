@@ -38,6 +38,7 @@ export interface PublicationContext {
 
 export function publishFactory(ctx: PublicationContext, request: Publish): Factory {
 	const { path, bootstrap, atCommit } = ctx;
+	if (typeof request.name !== "string") throw new Error("Factory name must be a string");
 	const name = request.name.trim();
 	if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(name)) throw new Error("Factory name must be 1–64 letters, digits, dots, dashes or underscores, starting with a letter or digit");
 	validateDraftShape(request.draft);

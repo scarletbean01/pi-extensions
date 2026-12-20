@@ -67,18 +67,24 @@ function installRawBriefBehavior(editor: PiEditor, onExactSubmit?: (text: string
 	}
 
 	const submitValue = privateEditorMethod(editor, "submitValue");
-	if (submitValue) definePrivateMethod("submitValue", () => {
-		const exact = editor.getText();
-		const savedOnSubmit = editor.onSubmit;
-		editor.onSubmit = undefined;
-		try {
-			submitValue();
-		} finally {
-			editor.onSubmit = savedOnSubmit;
-		}
-		if (onExactSubmit) onExactSubmit(exact);
-		else savedOnSubmit?.(exact);
-	});
+	if (submitValue) {
+		definePrivateMethod("submitValue", () => {
+			const exact = editor.getText();
+			const savedOnSubmit = editor.onSubmit;
+			let didSubmit = false;
+			editor.onSubmit = () => { didSubmit = true; };
+			try {
+				submitValue();
+			} finally {
+				editor.onSubmit = savedOnSubmit;
+			}
+			if (!didSubmit) return;
+			if (onExactSubmit) onExactSubmit(exact);
+			else savedOnSubmit?.(exact);
+		});
+	} else if (onExactSubmit) {
+		editor.onSubmit = (value: string) => onExactSubmit(value);
+	}
 }
 
 function editorIsInPaste(editor: PiEditor): boolean {
