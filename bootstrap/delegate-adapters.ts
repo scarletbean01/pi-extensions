@@ -7,7 +7,7 @@ import { checkAntigravityPreflight, antigravityDelegateAdapter, ANTIGRAVITY_DELE
 import { checkClaudePreflight, claudeDelegateAdapter, CLAUDE_DELEGATE_CAPABILITIES, type ClaudePreflightResult } from "./delegate-claude.ts";
 import { checkCodexPreflight, codexDelegateAdapter, CODEX_DELEGATE_CAPABILITIES, type CodexPreflightResult } from "./delegate-codex.ts";
 import type { NodeRunnerAdapter } from "./node-runner-contract.ts";
-import { executableOnPath } from "./host.ts";
+import { findExecutableOnPath } from "./host.ts";
 
 export type DelegatePreflightResult = ClaudePreflightResult | CodexPreflightResult | AntigravityPreflightResult;
 
@@ -17,7 +17,15 @@ export interface DelegatePreflightProbeInput {
 	versionOutput: string | undefined;
 	storedAuthAvailable?: boolean;
 	authStatusOk?: boolean;
+	/** The node's Auth mode and passthrough names, for harnesses whose preflight depends on them (Claude). */
+	auth?: DelegateConfig["auth"];
+	passthroughEnv?: readonly string[];
+	/** Raw stdout of the harness's own auth-status command (Claude `auth status`), as plain data. */
+	authStatusOutput?: string;
 }
+
+/** The per-node settings the probe seam may need beyond harness and environment. */
+export type DelegatePreflightSettings = Pick<DelegateConfig, "auth" | "passthrough_env">;
 
 export interface DelegateHarnessEntry {
 	readonly binary: string;
@@ -26,6 +34,8 @@ export interface DelegateHarnessEntry {
 	readonly scrubProbeEnv?: boolean;
 	detectStoredAuth?(env: NodeJS.ProcessEnv): boolean;
 	probeAuthStatus?(binaryPath: string, env: NodeJS.ProcessEnv): boolean;
+	/** Returns the harness's raw auth-status output for the node's settings, or undefined when no such probe applies. */
+	probeAuthStatusOutput?(binaryPath: string, env: NodeJS.ProcessEnv, settings: DelegatePreflightSettings): string | undefined;
 	checkPreflight(input: DelegatePreflightProbeInput): DelegatePreflightResult;
 }
 
@@ -59,11 +69,42 @@ function probeAntigravityAuthStatus(binaryPath: string, env: NodeJS.ProcessEnv):
 	}
 }
 
+/** Environment for `claude auth status`: the caller's environment with no ANTHROPIC_* , provider switch or ambient OAuth token. */
+function claudeAuthStatusProbeEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+	const probeEnv: NodeJS.ProcessEnv = {};
+	for (const [name, value] of Object.entries(env)) {
+		if (name.startsWith("ANTHROPIC_") || name.startsWith("CLAUDE_CODE_USE_") || name === "CLAUDE_CODE_OAUTH_TOKEN") continue;
+		probeEnv[name] = value;
+	}
+	return probeEnv;
+}
+
+/**
+ * Runs `claude auth status` for a subscription node and returns its stdout. The signed-out CLI exits non-zero but still prints
+ * its JSON, so stdout is kept on failure. Only the CLI's own output is read; no credential file is opened, copied or hashed.
+ */
+function probeClaudeAuthStatusOutput(binaryPath: string, env: NodeJS.ProcessEnv, settings: DelegatePreflightSettings): string | undefined {
+	if (settings.auth !== "subscription") return undefined;
+	if (settings.passthrough_env?.includes("CLAUDE_CODE_OAUTH_TOKEN") && env.CLAUDE_CODE_OAUTH_TOKEN?.trim()) return undefined;
+	try {
+		return execFileSync(binaryPath, ["auth", "status"], {
+			encoding: "utf8",
+			timeout: 10_000,
+			stdio: ["ignore", "pipe", "pipe"],
+			env: claudeAuthStatusProbeEnv(env),
+		});
+	} catch (error) {
+		const stdout = (error as { stdout?: unknown }).stdout;
+		return typeof stdout === "string" && stdout.length > 0 ? stdout : undefined;
+	}
+}
+
 export const DELEGATE_HARNESS_REGISTRY: Readonly<Record<DelegateConfig["harness"], DelegateHarnessEntry>> = Object.freeze({
 	claude: {
 		binary: "claude",
 		adapter: claudeDelegateAdapter,
 		capabilities: CLAUDE_DELEGATE_CAPABILITIES,
+		probeAuthStatusOutput: probeClaudeAuthStatusOutput,
 		checkPreflight: checkClaudePreflight,
 	},
 	codex: {
@@ -94,7 +135,7 @@ export function getDelegateHarnessEntry(harness: string | undefined): DelegateHa
 	return DELEGATE_HARNESS_REGISTRY[harness as DelegateConfig["harness"]];
 }
 
-export function probeDelegatePreflight(harness: DelegateConfig["harness"], env: NodeJS.ProcessEnv): DelegatePreflightResult {
+export function probeDelegatePreflight(harness: DelegateConfig["harness"], env: NodeJS.ProcessEnv, settings: DelegatePreflightSettings = {}): DelegatePreflightResult {
 	const entry = getDelegateHarnessEntry(harness);
 	if (!entry) {
 		return {
@@ -103,7 +144,7 @@ export function probeDelegatePreflight(harness: DelegateConfig["harness"], env: 
 			reason: `Delegate harness "${harness}" is not registered`,
 		};
 	}
-	const binaryPath = executableOnPath(entry.binary, env);
+	const binaryPath = findExecutableOnPath(entry.binary, env);
 	const probeEnv: NodeJS.ProcessEnv = entry.scrubProbeEnv
 		? { PATH: env.PATH ?? "", ...(env.HOME !== undefined ? { HOME: env.HOME } : {}) }
 		: env;
@@ -122,5 +163,6 @@ export function probeDelegatePreflight(harness: DelegateConfig["harness"], env: 
 	}
 	const storedAuthAvailable = entry.detectStoredAuth ? entry.detectStoredAuth(env) : false;
 	const authStatusOk = binaryPath && entry.probeAuthStatus ? entry.probeAuthStatus(binaryPath, env) : undefined;
-	return entry.checkPreflight({ env, binaryPath, versionOutput, storedAuthAvailable, authStatusOk });
+	const authStatusOutput = binaryPath && entry.probeAuthStatusOutput ? entry.probeAuthStatusOutput(binaryPath, env, settings) : undefined;
+	return entry.checkPreflight({ env, binaryPath, versionOutput, storedAuthAvailable, authStatusOk, auth: settings.auth, passthroughEnv: settings.passthrough_env, authStatusOutput });
 }

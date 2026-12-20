@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -10,9 +10,15 @@ import {
 	claudeDelegateAdapter,
 } from "./delegate-claude.ts";
 import { openDelegateTranscript, supportsDelegateTranscripts } from "./delegate-transcript.ts";
+import { probeDelegatePreflight } from "./delegate-adapters.ts";
 import type { DelegateInputs } from "./delegate-inputs.ts";
 import type { NodeRunnerInvocationContext, NodeRunnerProcessOutcome } from "./node-runner-contract.ts";
 import type { WorkerConfig } from "./session-store.ts";
+import {
+	CLAUDE_AUTH_STATUS_API_KEY,
+	CLAUDE_AUTH_STATUS_SIGNED_OUT,
+	CLAUDE_AUTH_STATUS_SUBSCRIPTION,
+} from "./test-support/claude-auth-status-fixtures.ts";
 
 function makeTempDir(t: test.TestContext): string {
 	const dir = mkdtempSync(join(tmpdir(), "claude-adapter-test-"));
@@ -234,6 +240,164 @@ test("claude preflight rejects missing executable, unsupported version, and miss
 	if (!badBedrock.ok) assert.equal(badBedrock.errorClass, "configuration");
 });
 
+const subscriptionProbe = { binaryPath: "/usr/bin/claude", versionOutput: "2.1.353 (Claude Code)", auth: "subscription" as const };
+
+test("claude subscription preflight accepts a stored subscription login and ignores an exported API key", () => {
+	const result = checkClaudePreflight({
+		...subscriptionProbe,
+		env: { ANTHROPIC_API_KEY: "sk-ant-do-not-print" },
+		authStatusOutput: CLAUDE_AUTH_STATUS_SUBSCRIPTION,
+	});
+	assert.deepEqual(result, { ok: true, binaryPath: "/usr/bin/claude", version: "2.1.353" });
+});
+
+test("claude subscription preflight fails closed as [configuration] telling the operator how to sign in and check", () => {
+	const cases: Array<[string, string | undefined, RegExp]> = [
+		["signed out", CLAUDE_AUTH_STATUS_SIGNED_OUT, /signed out|not signed in/i],
+		["API-key login instead of a subscription", CLAUDE_AUTH_STATUS_API_KEY, /api_key/],
+		["auth status unavailable", undefined, /could not determine|unavailable/i],
+		["auth status not JSON", "Error: something broke", /could not determine|unavailable/i],
+	];
+	for (const [label, authStatusOutput, reason] of cases) {
+		const result = checkClaudePreflight({ ...subscriptionProbe, env: { ANTHROPIC_API_KEY: "sk-ant-do-not-print" }, authStatusOutput });
+		assert.equal(result.ok, false, label);
+		if (result.ok) continue;
+		assert.equal(result.errorClass, "configuration", label);
+		assert.match(result.reason, reason, label);
+		assert.match(result.reason, /claude auth login/, label);
+		assert.match(result.reason, /claude auth status/, label);
+		assert.match(result.reason, /api_key/, `${label}: names the explicit opt-out`);
+		assert.doesNotMatch(result.reason, /sk-ant-do-not-print/, label);
+	}
+});
+
+test("claude subscription preflight checks the executable, then the version, before auth", () => {
+	const missing = checkClaudePreflight({ ...subscriptionProbe, binaryPath: undefined, versionOutput: undefined, env: {}, authStatusOutput: CLAUDE_AUTH_STATUS_SIGNED_OUT });
+	assert.ok(!missing.ok && /not found/i.test(missing.reason));
+	const old = checkClaudePreflight({ ...subscriptionProbe, versionOutput: "2.1.339 (Claude Code)", env: {}, authStatusOutput: CLAUDE_AUTH_STATUS_SIGNED_OUT });
+	assert.ok(!old.ok && /2\.1\.340/.test(old.reason));
+});
+
+test("claude subscription preflight accepts a supplied CLAUDE_CODE_OAUTH_TOKEN without a stored login", () => {
+	const result = checkClaudePreflight({
+		...subscriptionProbe,
+		env: { CLAUDE_CODE_OAUTH_TOKEN: "oauth-do-not-print" },
+		passthroughEnv: ["CLAUDE_CODE_OAUTH_TOKEN"],
+		authStatusOutput: CLAUDE_AUTH_STATUS_SIGNED_OUT,
+	});
+	assert.deepEqual(result, { ok: true, binaryPath: "/usr/bin/claude", version: "2.1.353" });
+	// An ambient token that the node would not receive is not a login.
+	const ambient = checkClaudePreflight({
+		...subscriptionProbe,
+		env: { CLAUDE_CODE_OAUTH_TOKEN: "oauth-do-not-print" },
+		authStatusOutput: CLAUDE_AUTH_STATUS_SIGNED_OUT,
+	});
+	assert.equal(ambient.ok, false);
+	// Passing the name through without a value is not a token either.
+	const empty = checkClaudePreflight({ ...subscriptionProbe, env: {}, passthroughEnv: ["CLAUDE_CODE_OAUTH_TOKEN"], authStatusOutput: CLAUDE_AUTH_STATUS_SIGNED_OUT });
+	assert.equal(empty.ok, false);
+});
+
+test("claude subscription preflight never falls back to API-key credentials or providers", () => {
+	const result = checkClaudePreflight({
+		...subscriptionProbe,
+		env: { ANTHROPIC_API_KEY: "sk-ant-valid", ANTHROPIC_AUTH_TOKEN: "tok", CLAUDE_CODE_USE_BEDROCK: "1", AWS_REGION: "us-east-1" },
+		authStatusOutput: CLAUDE_AUTH_STATUS_SIGNED_OUT,
+	});
+	assert.equal(result.ok, false);
+});
+
+/** A fake `claude` on PATH: `--version`, and `auth status` whose answer depends on the probe's environment, logging what it saw. */
+function installFakeClaude(t: test.TestContext, version = "2.1.353 (Claude Code)"): { pathEnv: string; home: string; dir: string; probeLog: () => Array<{ args: string[]; anthropicOrProviderEnv: string[]; hasHome: boolean }> } {
+	const dir = mkdtempSync(join(tmpdir(), "claude-probe-test-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const home = join(dir, "home");
+	mkdirSync(home);
+	const logFile = join(dir, "calls.ndjson");
+	writeFileSync(join(dir, "claude"), `#!/usr/bin/env node
+const fs = require("node:fs");
+const path = require("node:path");
+const args = process.argv.slice(2);
+const seen = Object.keys(process.env).filter(name => /^ANTHROPIC_|^CLAUDE_CODE_USE_|^CLAUDE_CODE_OAUTH_TOKEN$/.test(name));
+fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({ args, anthropicOrProviderEnv: seen, hasHome: Boolean(process.env.HOME) }) + "\\n");
+if (args[0] === "--version") { console.log(${JSON.stringify(version)}); process.exit(0); }
+if (args[0] === "auth" && args[1] === "status") {
+	if (seen.some(name => name.startsWith("ANTHROPIC_"))) { console.log(${JSON.stringify(CLAUDE_AUTH_STATUS_API_KEY)}); process.exit(0); }
+	if (process.env.HOME && fs.existsSync(path.join(process.env.HOME, "signed-in"))) { console.log(${JSON.stringify(CLAUDE_AUTH_STATUS_SUBSCRIPTION)}); process.exit(0); }
+	console.log(${JSON.stringify(CLAUDE_AUTH_STATUS_SIGNED_OUT)}); process.exit(1);
+}
+process.exit(2);
+`, "utf8");
+	chmodSync(join(dir, "claude"), 0o755);
+	const probeLog = () => {
+		try {
+			return readFileSync(logFile, "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line));
+		} catch {
+			return [];
+		}
+	};
+	return { pathEnv: `${dir}:${process.env.PATH ?? "/usr/bin:/bin"}`, home, dir, probeLog };
+}
+
+test("shared probe seam hands a subscription login to the preflight, probing with no ANTHROPIC_* or provider variables", t => {
+	const fake = installFakeClaude(t);
+	writeFileSync(join(fake.home, "signed-in"), "x");
+	const env = {
+		PATH: fake.pathEnv,
+		HOME: fake.home,
+		ANTHROPIC_API_KEY: "sk-ant-do-not-print",
+		ANTHROPIC_AUTH_TOKEN: "tok-do-not-print",
+		CLAUDE_CODE_USE_BEDROCK: "1",
+		CLAUDE_CODE_OAUTH_TOKEN: "oauth-do-not-print",
+	};
+	const result = probeDelegatePreflight("claude", env, { auth: "subscription" });
+	assert.equal(result.ok, true);
+	const statusCalls = fake.probeLog().filter(call => call.args[0] === "auth");
+	assert.equal(statusCalls.length, 1);
+	assert.deepEqual(statusCalls[0].args, ["auth", "status"]);
+	assert.deepEqual(statusCalls[0].anthropicOrProviderEnv, []);
+	assert.equal(statusCalls[0].hasHome, true);
+});
+
+test("shared probe seam reports a signed-out subscription as [configuration] with sign-in guidance, never falling back to the API key", t => {
+	const fake = installFakeClaude(t);
+	const result = probeDelegatePreflight("claude", { PATH: fake.pathEnv, HOME: fake.home, ANTHROPIC_API_KEY: "sk-ant-do-not-print" }, { auth: "subscription" });
+	assert.equal(result.ok, false);
+	if (result.ok) return;
+	assert.equal(result.errorClass, "configuration");
+	assert.match(result.reason, /claude auth login/);
+	assert.match(result.reason, /claude auth status/);
+	assert.doesNotMatch(result.reason, /sk-ant-do-not-print/);
+});
+
+test("shared probe seam reports a missing claude executable as [configuration] for subscription", t => {
+	const dir = mkdtempSync(join(tmpdir(), "claude-probe-empty-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const result = probeDelegatePreflight("claude", { PATH: dir, HOME: dir }, { auth: "subscription" });
+	assert.equal(result.ok, false);
+	if (!result.ok) {
+		assert.equal(result.errorClass, "configuration");
+		assert.match(result.reason, /not found/i);
+	}
+});
+
+test("shared probe seam accepts a supplied CLAUDE_CODE_OAUTH_TOKEN through passthrough_env without a stored login", t => {
+	const fake = installFakeClaude(t);
+	const env = { PATH: fake.pathEnv, HOME: fake.home, CLAUDE_CODE_OAUTH_TOKEN: "oauth-do-not-print" };
+	assert.equal(probeDelegatePreflight("claude", env, { auth: "subscription", passthrough_env: ["CLAUDE_CODE_OAUTH_TOKEN"] }).ok, true);
+	assert.equal(probeDelegatePreflight("claude", env, { auth: "subscription" }).ok, false);
+});
+
+test("shared probe seam leaves api_key and unset-auth Claude preflight exactly as before, without an auth-status probe", t => {
+	const fake = installFakeClaude(t);
+	const env = { PATH: fake.pathEnv, HOME: fake.home, ANTHROPIC_API_KEY: "sk-ant-valid" };
+	assert.equal(probeDelegatePreflight("claude", env).ok, true);
+	assert.equal(probeDelegatePreflight("claude", env, { auth: "api_key" }).ok, true);
+	const noKey = probeDelegatePreflight("claude", { PATH: fake.pathEnv, HOME: fake.home }, { auth: "api_key" });
+	assert.equal(noKey.ok, false);
+	assert.deepEqual(fake.probeLog().filter(call => call.args[0] === "auth"), []);
+});
+
 const providerEnvs = {
 	"first-party API key": { env: {}, expect: { ANTHROPIC_API_KEY: "sk-ant-test-secret" } },
 	Bedrock: { env: { CLAUDE_CODE_USE_BEDROCK: "1", AWS_REGION: "us-east-1", AWS_PROFILE: "example" }, expect: { CLAUDE_CODE_USE_BEDROCK: "1", AWS_REGION: "us-east-1" } },
@@ -258,12 +422,189 @@ for (const [label, { env, expect }] of Object.entries(providerEnvs)) {
 	});
 }
 
-test("claude adapter refuses an explicit subscription delegate until it is runnable", t => {
-	const dir = makeTempDir(t);
+function subscriptionConfig(dir: string, delegate: Partial<NonNullable<WorkerConfig["delegate"]>> = {}): WorkerConfig {
 	const base = makeConfig(dir);
-	const config = makeConfig(dir, { delegate: { ...base.delegate!, auth: "subscription" } });
-	assert.throws(() => claudeDelegateAdapter.validateConfig(config), /\[configuration\].*subscription.*not runnable yet/);
-	assert.throws(() => claudeDelegateAdapter.buildInvocation(config, makeContext(dir)), /\[configuration\].*subscription.*not runnable yet/);
+	return makeConfig(dir, { delegate: { ...base.delegate!, auth: "subscription", ...delegate } });
+}
+
+const bypassPolicy = { permission_posture: "bypass" as const, write_scope: { mode: "blocking" as const, paths: [] as string[] } };
+
+function flagValue(args: readonly string[], flag: string): string | undefined {
+	const index = args.indexOf(flag);
+	return index < 0 ? undefined : args[index + 1];
+}
+
+test("claude subscription delegate validates and drops --bare while keeping the invocation shape", t => {
+	const dir = makeTempDir(t);
+	const config = subscriptionConfig(dir);
+	assert.doesNotThrow(() => claudeDelegateAdapter.validateConfig(config));
+	const { args, command } = claudeDelegateAdapter.buildInvocation(config, makeContext(dir));
+	assert.equal(command, "claude");
+	assert.ok(!args.includes("--bare"));
+	assert.equal(flagValue(args, "--output-format"), "stream-json");
+	assert.equal(flagValue(args, "--permission-prompts"), "none");
+	assert.equal(flagValue(args, "--system-prompt-snapshot"), "on");
+	assert.equal(flagValue(args, "--add-dir"), dir);
+	assert.equal(flagValue(args, "--model"), "claude-sonnet-5-5");
+	assert.equal(args[args.length - 2], "--");
+});
+
+test("claude subscription delegate applies the same isolation flags in scoped and bypass, and scoped keeps its restrictions", t => {
+	const dir = makeTempDir(t);
+	const scoped = claudeDelegateAdapter.buildInvocation(subscriptionConfig(dir), makeContext(dir)).args;
+	const bypass = claudeDelegateAdapter.buildInvocation(
+		subscriptionConfig(dir, { permission_posture: "bypass" }),
+		makeContext(dir, { delegatePolicy: bypassPolicy }),
+	).args;
+	for (const args of [scoped, bypass]) {
+		assert.equal(flagValue(args, "--setting-sources"), "", "ignore user, project and local setting sources");
+		assert.ok(args.includes("--disable-slash-commands"), "disable slash commands and skills");
+		assert.ok(args.includes("--no-chrome"), "disable Claude in Chrome");
+	}
+	assert.ok(scoped.includes("--restricted"));
+	assert.ok(scoped.includes("--strict-mcp-config"));
+	assert.equal(flagValue(scoped, "--permission-mode"), "dontAsk");
+	assert.equal(flagValue(scoped, "--tools"), "Read,Grep,Glob");
+	assert.ok(!scoped.includes("--dangerously-skip-permissions"));
+	assert.ok(bypass.includes("--dangerously-skip-permissions"));
+	assert.ok(!bypass.includes("--restricted"));
+	assert.ok(!bypass.includes("--strict-mcp-config"));
+	const writable = claudeDelegateAdapter.buildInvocation(subscriptionConfig(dir), makeContext(dir, {
+		delegatePolicy: { permission_posture: "scoped", write_scope: { mode: "blocking", paths: ["src/index.ts"] } },
+	})).args;
+	assert.equal(flagValue(writable, "--permission-mode"), "acceptEdits");
+	assert.equal(flagValue(writable, "--tools"), "Read,Grep,Glob,Edit,Write");
+});
+
+const hostileBaseEnv = {
+	PATH: "/usr/bin:/bin",
+	HOME: "/tmp/home",
+	ANTHROPIC_API_KEY: "sk-ant-test-secret",
+	ANTHROPIC_AUTH_TOKEN: "auth-token-secret",
+	ANTHROPIC_BASE_URL: "https://proxy.invalid",
+	ANTHROPIC_FOUNDRY_API_KEY: "foundry-secret",
+	ANTHROPIC_FOUNDRY_RESOURCE: "res",
+	ANTHROPIC_VERTEX_PROJECT_ID: "proj",
+	CLAUDE_CODE_USE_BEDROCK: "1",
+	CLAUDE_CODE_USE_VERTEX: "1",
+	CLAUDE_CODE_USE_FOUNDRY: "1",
+	AWS_REGION: "us-east-1",
+	AWS_PROFILE: "example",
+	AWS_ACCESS_KEY_ID: "aws-key",
+	AWS_SECRET_ACCESS_KEY: "aws-secret",
+	AWS_BEARER_TOKEN_BEDROCK: "bedrock-tok",
+	CLOUD_ML_REGION: "us-east5",
+	GOOGLE_APPLICATION_CREDENTIALS: "/tmp/gcp.json",
+	CLAUDE_CODE_OAUTH_TOKEN: "oauth-ambient-secret",
+	GITHUB_TOKEN: "gh-secret",
+	XDG_TEST_TOKEN: "xdg-secret",
+	ARBITRARY_VALUE: "drop-me",
+};
+
+test("claude subscription environment carries no Anthropic, provider or token-shaped variable", t => {
+	const dir = makeTempDir(t);
+	for (const posture of ["scoped", "bypass"] as const) {
+		const { env } = claudeDelegateAdapter.buildInvocation(
+			subscriptionConfig(dir, { permission_posture: posture }),
+			makeContext(dir, { baseEnv: hostileBaseEnv, delegatePolicy: { permission_posture: posture, write_scope: { mode: "blocking", paths: [] } } }),
+		);
+		const names = Object.keys(env);
+		assert.deepEqual(names.filter(name => /^ANTHROPIC_|^CLAUDE_CODE_USE_|^AWS_|^CLOUD_ML_|^GOOGLE_/.test(name)), [], posture);
+		assert.deepEqual(names.filter(name => /(TOKEN|SECRET|PASSWORD|API_KEY|CREDENTIAL)/i.test(name)), [], posture);
+		assert.equal(env.ARBITRARY_VALUE, undefined, posture);
+		assert.equal(env.HOME, "/tmp/home", posture);
+		assert.equal(env.GIT_TERMINAL_PROMPT, "0", posture);
+		assert.equal(env.CLAUDE_CODE_DISABLE_AUTO_MEMORY, "1", posture);
+		assert.equal(env.CLAUDE_CODE_DISABLE_CLAUDE_MDS, "1", posture);
+	}
+});
+
+test("claude subscription scoped delegate receives passthrough_env (the setup-token route) but never an Anthropic credential", t => {
+	const dir = makeTempDir(t);
+	const { env } = claudeDelegateAdapter.buildInvocation(
+		subscriptionConfig(dir, { passthrough_env: ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "CLAUDE_CODE_USE_BEDROCK"] }),
+		makeContext(dir, { baseEnv: hostileBaseEnv }),
+	);
+	assert.equal(env.CLAUDE_CODE_OAUTH_TOKEN, "oauth-ambient-secret");
+	assert.equal(env.ANTHROPIC_API_KEY, undefined);
+	assert.equal(env.CLAUDE_CODE_USE_BEDROCK, undefined);
+	assert.equal(env.GITHUB_TOKEN, undefined);
+});
+
+test("claude subscription bypass delegate rejects extra passthrough_env", t => {
+	const dir = makeTempDir(t);
+	const config = subscriptionConfig(dir, { permission_posture: "bypass", passthrough_env: ["CLAUDE_CODE_OAUTH_TOKEN"] });
+	assert.throws(() => claudeDelegateAdapter.validateConfig(config), /passthrough_env/);
+	const { env } = claudeDelegateAdapter.buildInvocation(
+		subscriptionConfig(dir, { permission_posture: "bypass" }),
+		makeContext(dir, { baseEnv: hostileBaseEnv, delegatePolicy: bypassPolicy }),
+	);
+	assert.equal(env.CLAUDE_CODE_OAUTH_TOKEN, undefined);
+});
+
+test("claude api_key delegate carries none of the subscription isolation flags", t => {
+	const dir = makeTempDir(t);
+	const { args } = claudeDelegateAdapter.buildInvocation(makeConfig(dir), makeContext(dir));
+	for (const flag of ["--setting-sources", "--disable-slash-commands", "--no-chrome"]) assert.ok(!args.includes(flag), flag);
+});
+
+test("claude subscription delegate reports session id and token telemetry from the stream", t => {
+	const dir = makeTempDir(t);
+	const stream = claudeDelegateAdapter.openEventStream!(subscriptionConfig(dir));
+	const events = [
+		{ type: "system", subtype: "init", session_id: "sess-sub", claude_code_version: "2.1.353", model: "claude-sonnet-5-5" },
+		{ type: "result", subtype: "success", is_error: false, session_id: "sess-sub", result: "Done.", usage: { input_tokens: 7, cache_read_input_tokens: 3, cache_creation_input_tokens: 2, output_tokens: 11 } },
+	];
+	for (const event of events) assert.equal(stream.onLine(JSON.stringify(event)), true);
+	const out = stream.finish(makeOutcome(), transcriptMeta);
+	assert.equal(out.result.status, "success");
+	assert.equal(out.delegateEvidence?.session_id, "sess-sub");
+	assert.equal(out.delegateEvidence?.cli_version, "2.1.353");
+	assert.deepEqual(out.delegateEvidence?.usage, {
+		input_tokens: 7,
+		cached_input_tokens: 3,
+		cache_write_tokens: 2,
+		output_tokens: 11,
+		model: "claude-sonnet-5-5",
+		model_source: "reported",
+	});
+});
+
+test("claude subscription delegate keeps resume, structured output and review decisions working", t => {
+	const dir = makeTempDir(t);
+	const resume = claudeDelegateAdapter.buildInvocation(
+		subscriptionConfig(dir, { revision: "resume" }),
+		makeContext(dir, { delegateResume: { session_id: "sess-123", system_prompt: "PINNED SYSTEM PROMPT" } }),
+	);
+	assert.equal(flagValue(resume.args, "--resume"), "sess-123");
+	assert.equal(flagValue(resume.args, "--system-prompt"), "PINNED SYSTEM PROMPT");
+	assert.equal(flagValue(resume.args, "--system-prompt-snapshot"), "on");
+	assert.ok(!resume.args.includes("--no-session-persistence"));
+	assert.ok(!resume.args.includes("--bare"));
+
+	const structured = claudeDelegateAdapter.buildInvocation(
+		subscriptionConfig(dir),
+		makeContext(dir),
+	);
+	assert.ok(structured.args.includes("--no-session-persistence"));
+
+	const withContract = claudeDelegateAdapter.buildInvocation(
+		{ ...subscriptionConfig(dir), output_contract: { required_fields: ["summary"], properties: { summary: { type: "string" } } } },
+		makeContext(dir),
+	);
+	const schema = JSON.parse(flagValue(withContract.args, "--json-schema")!);
+	assert.deepEqual(schema.required, ["summary"]);
+
+	const reviewPlan = {
+		version: 1 as const,
+		loops: [{ id: "loop-1", target: "impl", reviewer: "a1-impl", field: "verdict", approve: "approve", reject: "reject", on_reject: "impl", max_revisions: 1, members: ["impl", "a1-impl"], resume_mode: "resumable_session" as const }],
+	};
+	const decision = claudeDelegateAdapter.buildInvocation(
+		{ ...subscriptionConfig(dir), review_plan: reviewPlan },
+		makeContext(dir),
+	);
+	const decisionSchema = JSON.parse(flagValue(decision.args, "--json-schema")!);
+	assert.deepEqual(decisionSchema.properties.verdict.enum, ["approve", "reject"]);
 });
 
 test("claude invocation maps scoped read-only, scoped workspace-write, bypass, resume, and scrubbed env", t => {

@@ -21,6 +21,7 @@ import {
 	probeDelegatePreflight,
 	type DelegateHarnessEntry,
 	type DelegatePreflightResult,
+	type DelegatePreflightSettings,
 } from "./delegate-adapters.ts";
 import { resolveStubDelegateCapabilities, STUB_DELEGATE_FLAG, stubDelegateAdapter } from "./delegate-stub.ts";
 import { requireDelegateTranscripts } from "./delegate-transcript.ts";
@@ -383,7 +384,7 @@ export interface PlanningDeps {
 	isFactoryManagedRun: (taskId: string, cwd?: string, loadedManifest?: BootstrapManifest) => boolean;
 	reconcileRun: (manifest: BootstrapManifest, persist: boolean) => BootstrapManifest;
 	/** Optional test/host hook overriding real CLI binary probing for delegate preflight. */
-	preflightDelegate?: (harness: DelegateConfig["harness"], env: NodeJS.ProcessEnv) => DelegatePreflightResult;
+	preflightDelegate?: (harness: DelegateConfig["harness"], env: NodeJS.ProcessEnv, settings?: DelegatePreflightSettings) => DelegatePreflightResult;
 }
 
 function validateDelegateAdapterPlanConfig(
@@ -1050,9 +1051,10 @@ export function preparePlan(
 				agent => agent.decision !== undefined && (agent.node_id ?? agent.persona)?.trim() === node.node_id,
 			)?.decision;
 			validateDelegateAdapterPlanConfig(entry, node, cwd, requestedDecision);
+			const preflightSettings = { auth: node.delegate.auth, passthrough_env: node.delegate.passthrough_env };
 			const preflight = deps.preflightDelegate
-				? deps.preflightDelegate(node.delegate.harness, deps.env)
-				: probeDelegatePreflight(node.delegate.harness, deps.env);
+				? deps.preflightDelegate(node.delegate.harness, deps.env, preflightSettings)
+				: probeDelegatePreflight(node.delegate.harness, deps.env, preflightSettings);
 			if (!preflight.ok) {
 				throw new Error(`Node ${node.node_id}: delegate [${preflight.errorClass}]: ${preflight.reason}`);
 			}
@@ -1879,9 +1881,10 @@ export function prepareFromRetainedDefinition(
 					parent: (node as { delegation?: unknown }).delegation !== undefined,
 				}, { source: "plan_file", capabilities: DELEGATE_HARNESS_CAPABILITIES });
 				validateDelegateAdapterPlanConfig(entry, node, cwd, retainedDecision);
+				const preflightSettings = { auth: node.delegate.auth, passthrough_env: node.delegate.passthrough_env };
 				const preflight = deps.preflightDelegate
-					? deps.preflightDelegate(node.delegate.harness, deps.env)
-					: probeDelegatePreflight(node.delegate.harness, deps.env);
+					? deps.preflightDelegate(node.delegate.harness, deps.env, preflightSettings)
+					: probeDelegatePreflight(node.delegate.harness, deps.env, preflightSettings);
 				if (!preflight.ok) {
 					throw new Error(`Node ${node.node_id}: delegate [${preflight.errorClass}]: ${preflight.reason}`);
 				}

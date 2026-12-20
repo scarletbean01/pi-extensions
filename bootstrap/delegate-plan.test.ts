@@ -109,17 +109,29 @@ test("launch preparation runs Claude preflight and rejects missing executable or
 	}, undefined, false), /\[configuration\].*credentials/i);
 });
 
-test("launch preparation accepts an explicit api_key Claude delegate but refuses subscription as not yet runnable", () => {
+test("launch preparation preflights a subscription Claude delegate with its Auth mode and fails closed as [configuration]", () => {
 	const root = dirname(dirname(fileURLToPath(import.meta.url)));
-	const prepare = (auth: "api_key" | "subscription") => preparePlan({
+	const seen: unknown[] = [];
+	const prepare = (auth: "api_key" | "subscription", ok: boolean) => preparePlan({
 		...deps,
 		extensionDir: root,
-		preflightDelegate: () => ({ ok: true, binaryPath: "/usr/bin/claude", version: "2.1.353" }),
+		preflightDelegate: (_harness, _env, settings) => {
+			seen.push(settings);
+			return ok
+				? { ok: true, binaryPath: "/usr/bin/claude", version: "2.1.353" }
+				: { ok: false, errorClass: "configuration", reason: "Claude subscription auth unavailable: signed out; sign in with `claude auth login`" };
+		},
 	}, {
 		topology: "graph", project_cwd: root, task: "Review docs", agents: [{ ...assignment, delegate: { ...config, auth } }],
 	}, undefined, false);
-	assert.doesNotThrow(() => prepare("api_key"));
-	assert.throws(() => prepare("subscription"), /\[configuration\].*subscription.*not runnable yet/);
+	assert.doesNotThrow(() => prepare("api_key", true));
+	assert.doesNotThrow(() => prepare("subscription", true));
+	assert.throws(() => prepare("subscription", false), /\[configuration\].*claude auth login/);
+	assert.deepEqual(seen, [
+		{ auth: "api_key", passthrough_env: undefined },
+		{ auth: "subscription", passthrough_env: undefined },
+		{ auth: "subscription", passthrough_env: undefined },
+	]);
 });
 
 test("delegate plan rejects required_checks on node or output_contract with a named capability reason", () => {
@@ -214,6 +226,19 @@ test("retained Factory definition runs Claude preflight and rejects failure with
 		}, makeRetainedDelegateDefinition()),
 		/\[configuration\].*not found/i,
 	);
+});
+
+test("retained Factory definition hands a subscription node's Auth mode and passthrough_env to the Claude preflight", () => {
+	const seen: unknown[] = [];
+	const delegate = { harness: "claude" as const, model: "example", effort: "high", permission_posture: "scoped" as const, revision: "fresh" as const, inactivity_s: 600, auth: "subscription" as const, passthrough_env: ["CLAUDE_CODE_OAUTH_TOKEN"] };
+	assert.throws(() => prepareFromRetainedDefinition({
+		...deps,
+		preflightDelegate: (_harness, _env, settings) => {
+			seen.push(settings);
+			return { ok: false, errorClass: "configuration", reason: "Claude subscription auth unavailable: signed out; sign in with `claude auth login`" };
+		},
+	}, makeRetainedDelegateDefinition({ delegate })), /\[configuration\].*claude auth login/);
+	assert.deepEqual(seen, [{ auth: "subscription", passthrough_env: ["CLAUDE_CODE_OAUTH_TOKEN"] }]);
 });
 
 test("retained Factory definition runs Codex preflight and rejects required_checks with [verification_evidence]", () => {
