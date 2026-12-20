@@ -310,7 +310,7 @@ test("claude subscription preflight never falls back to API-key credentials or p
 });
 
 /** A fake `claude` on PATH: `--version`, and `auth status` whose answer depends on the probe's environment, logging what it saw. */
-function installFakeClaude(t: test.TestContext, version = "2.1.353 (Claude Code)"): { pathEnv: string; home: string; dir: string; probeLog: () => Array<{ args: string[]; anthropicOrProviderEnv: string[]; hasHome: boolean }> } {
+function installFakeClaude(t: test.TestContext, version = "2.1.353 (Claude Code)"): { pathEnv: string; home: string; dir: string; probeLog: () => Array<{ args: string[]; anthropicOrProviderEnv: string[]; hasHome: boolean; envNames: string[] }> } {
 	const dir = mkdtempSync(join(tmpdir(), "claude-probe-test-"));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	const home = join(dir, "home");
@@ -321,7 +321,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const args = process.argv.slice(2);
 const seen = Object.keys(process.env).filter(name => /^ANTHROPIC_|^CLAUDE_CODE_USE_|^CLAUDE_CODE_OAUTH_TOKEN$/.test(name));
-fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({ args, anthropicOrProviderEnv: seen, hasHome: Boolean(process.env.HOME) }) + "\\n");
+fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({ args, anthropicOrProviderEnv: seen, hasHome: Boolean(process.env.HOME), envNames: Object.keys(process.env) }) + "\\n");
 if (args[0] === "--version") { console.log(${JSON.stringify(version)}); process.exit(0); }
 if (args[0] === "auth" && args[1] === "status") {
 	if (seen.some(name => name.startsWith("ANTHROPIC_"))) { console.log(${JSON.stringify(CLAUDE_AUTH_STATUS_API_KEY)}); process.exit(0); }
@@ -359,6 +359,35 @@ test("shared probe seam hands a subscription login to the preflight, probing wit
 	assert.deepEqual(statusCalls[0].args, ["auth", "status"]);
 	assert.deepEqual(statusCalls[0].anthropicOrProviderEnv, []);
 	assert.equal(statusCalls[0].hasHome, true);
+});
+
+test("shared probe seam probes with exactly the environment the node run gets, so CLAUDE_CONFIG_DIR is treated alike", t => {
+	const fake = installFakeClaude(t);
+	writeFileSync(join(fake.home, "signed-in"), "x");
+	const dir = makeTempDir(t);
+	const base = {
+		PATH: fake.pathEnv,
+		HOME: fake.home,
+		XDG_CONFIG_HOME: "/xdg/config",
+		CLAUDE_CONFIG_DIR: "/other/account",
+		SOME_AMBIENT: "1",
+		CLAUDE_CODE_OAUTH_TOKEN: "oauth-do-not-print",
+	};
+	for (const passthrough of [undefined, ["CLAUDE_CONFIG_DIR"]]) {
+		const settings = { auth: "subscription" as const, ...(passthrough ? { passthrough_env: passthrough } : {}) };
+		const nodeEnv = claudeDelegateAdapter.buildInvocation(subscriptionConfig(dir, settings), makeContext(dir, { baseEnv: base })).env;
+		const before = fake.probeLog().length;
+		probeDelegatePreflight("claude", base, settings);
+		const probe = fake.probeLog().slice(before).find(call => call.args[0] === "auth");
+		assert.ok(probe, "auth status was probed");
+		const label = `passthrough ${JSON.stringify(passthrough ?? null)}`;
+		// CLAUDE_CONFIG_DIR reaches the probe exactly when it reaches the node, and nothing else outside the node's environment does.
+		assert.equal(probe.envNames.includes("CLAUDE_CONFIG_DIR"), "CLAUDE_CONFIG_DIR" in nodeEnv, label);
+		assert.equal(probe.envNames.includes("SOME_AMBIENT"), false, label);
+		assert.equal(probe.envNames.includes("CLAUDE_CODE_OAUTH_TOKEN"), false, label);
+		assert.equal(probe.envNames.includes("XDG_CONFIG_HOME"), true, label);
+		for (const name of probe.envNames) assert.ok(name in nodeEnv, `${label}: probe saw ${name} which the node env lacks`);
+	}
 });
 
 test("shared probe seam reports a signed-out subscription as [configuration] with sign-in guidance, never falling back to the API key", t => {
@@ -1283,9 +1312,51 @@ test("claude delegate evidence names the active cloud provider from the invocati
 		assert.equal(evidence?.provider, provider);
 	}
 	assert.equal(finishedEvidence(makeConfig(dir), { PATH: "/usr/bin", ANTHROPIC_API_KEY: "sk-test" })?.provider, undefined);
-	// A subscription invocation scrubs provider switches, so none is reported.
-	const subEnv = claudeDelegateAdapter.buildInvocation(subscriptionConfig(dir), makeContext(dir, { baseEnv: { PATH: "/usr/bin", CLAUDE_CODE_USE_BEDROCK: "1" } })).env;
-	assert.equal(finishedEvidence(subscriptionConfig(dir), subEnv)?.provider, undefined);
+});
+
+test("claude subscription invocation scrubs provider switches, so no provider is ever reported for it", t => {
+	const dir = makeTempDir(t);
+	const ambient = { PATH: "/usr/bin", CLAUDE_CODE_USE_BEDROCK: "1", CLAUDE_CODE_USE_VERTEX: "true", CLAUDE_CODE_USE_FOUNDRY: "1" };
+	const switches = Object.keys(ambient).filter(name => name.startsWith("CLAUDE_CODE_USE_"));
+	for (const posture of ["scoped", "bypass"] as const) {
+		for (const passthrough of [undefined, switches]) {
+			// bypass nodes take no passthrough_env, so only scoped ones are offered the switches by name.
+			if (posture === "bypass" && passthrough) continue;
+			const config = subscriptionConfig(dir, { permission_posture: posture, ...(passthrough ? { passthrough_env: passthrough } : {}) });
+			const { env } = claudeDelegateAdapter.buildInvocation(config, makeContext(dir, { baseEnv: ambient, delegatePolicy: { permission_posture: posture, write_scope: { mode: "blocking", paths: [] } } }));
+			const label = `${posture} passthrough=${JSON.stringify(passthrough ?? null)}`;
+			for (const name of switches) assert.equal(env[name], undefined, `${label}: ${name} must not reach a subscription node`);
+			// Even if a switch did reach the stream (a regression in the scrub), a subscription record must carry no provider.
+			assert.equal(finishedEvidence(config, { ...env, ...ambient })?.provider, undefined, label);
+		}
+	}
+});
+
+function finishWithInit(config: WorkerConfig, init: Record<string, unknown>) {
+	const stream = claudeDelegateAdapter.openEventStream!(config);
+	stream.onLine(JSON.stringify({ type: "system", subtype: "init", session_id: "sess-src", claude_code_version: "2.1.353", model: "claude-sonnet-5-5", ...init }));
+	stream.onLine(JSON.stringify({ type: "result", subtype: "success", is_error: false, session_id: "sess-src", result: "Done.", usage: {} }));
+	return stream.finish(makeOutcome(), transcriptMeta);
+}
+
+test("claude subscription attempt fails as [configuration] when init reports an API-key credential source", t => {
+	const dir = makeTempDir(t);
+	for (const source of ["ANTHROPIC_API_KEY", "apiKeyHelper", "/odd value"]) {
+		const { result, delegateEvidence } = finishWithInit(subscriptionConfig(dir), { apiKeySource: source });
+		assert.equal(result.status, "failure", source);
+		assert.equal(delegateEvidence?.error_class, "configuration", source);
+		assert.match(result.summary, /subscription/i, source);
+		assert.match(result.summary, /credential source/i, source);
+		assert.doesNotMatch(result.summary, /odd value/, "an unrecognised source name is not echoed");
+	}
+	const ok = finishWithInit(subscriptionConfig(dir), { apiKeySource: "none" });
+	assert.equal(ok.result.status, "success");
+	assert.equal(finishWithInit(subscriptionConfig(dir), {}).result.status, "success", "an init event without the field (older CLI) is not a violation");
+});
+
+test("claude api_key attempt ignores the init credential source", t => {
+	const { result } = finishWithInit(makeConfig(makeTempDir(t)), { apiKeySource: "ANTHROPIC_API_KEY" });
+	assert.equal(result.status, "success");
 });
 
 test("claude delegate evidence keeps the rest of its payload unchanged", t => {
@@ -1303,4 +1374,6 @@ test("delegate evidence validation accepts older records without auth and reject
 	assert.throws(() => checkDelegateEvidence({ ...recorded, auth: "oauth" }), /malformed delegate_evidence/);
 	assert.throws(() => checkDelegateEvidence({ ...recorded, provider: "azure" }), /malformed delegate_evidence/);
 	assert.throws(() => checkDelegateEvidence({ ...recorded, auth: "subscription", provider: "bedrock" }), /malformed delegate_evidence/);
+	assert.throws(() => checkDelegateEvidence({ ...recorded, auth: undefined, provider: "bedrock" }), /malformed delegate_evidence/, "a provider only accompanies api_key");
+	assert.throws(() => checkDelegateEvidence({ ...recorded, harness: "codex", provider: undefined }), /malformed delegate_evidence/, "only Claude records carry an Auth mode");
 });

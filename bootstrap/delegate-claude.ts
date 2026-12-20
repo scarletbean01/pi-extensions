@@ -285,6 +285,17 @@ function isForbiddenSubscriptionEnvName(name: string): boolean {
 		|| (CLAUDE_AUTH_ENV as readonly string[]).includes(name);
 }
 
+/**
+ * The environment `claude auth status` runs in for a subscription node: the very environment the node's run is built from
+ * (allowlist, token scrub, provider-switch scrub, passthrough), so the login the preflight proves is the login the node uses.
+ * `CLAUDE_CONFIG_DIR`, for one, reaches the probe exactly when it reaches the node. Passthrough only exists on `scoped` nodes.
+ * `--setting-sources ""` is a launch flag and does not apply to `auth status`, so a user-level `apiKeyHelper` can make this
+ * probe refuse a login the isolated node would have used; that is the conservative direction and stays fail-closed.
+ */
+export function buildClaudeSubscriptionProbeEnv(baseEnv: NodeJS.ProcessEnv, passthroughEnv: readonly string[] | undefined): NodeJS.ProcessEnv {
+	return buildClaudeSubscriptionEnv(baseEnv, passthroughEnv, "scoped");
+}
+
 function buildClaudeSubscriptionEnv(baseEnv: NodeJS.ProcessEnv, passthroughEnv: readonly string[] | undefined, posture: "scoped" | "bypass"): NodeJS.ProcessEnv {
 	const env = buildCommandEnv(baseEnv);
 	// Token-shaped variables (including ANTHROPIC_API_KEY and ANTHROPIC_AUTH_TOKEN) never come from the ambient environment.
@@ -691,6 +702,7 @@ export const claudeDelegateAdapter: NodeRunnerAdapter = {
 		let sessionId: string | null = null;
 		let cliVersion: string | null = null;
 		let initModel: string | null = null;
+		let initApiKeySource: string | null = null;
 		let assistantModel: string | null = null;
 		let assistantError: string | null = null;
 		let assistantApiError: string | null = null;
@@ -720,6 +732,7 @@ export const claudeDelegateAdapter: NodeRunnerAdapter = {
 
 				if (event.type === "system" && event.subtype === "init") {
 					initModel = nonEmpty(event.model) ?? initModel;
+					initApiKeySource = nonEmpty(event.apiKeySource) ?? initApiKeySource;
 				} else if (event.type === "assistant") {
 					if (delegateRecord(event.message)) {
 						const msgModel = nonEmpty(event.message.model);
@@ -773,6 +786,14 @@ export const claudeDelegateAdapter: NodeRunnerAdapter = {
 					?? resultText
 					?? "Delegate did not produce a valid terminal result";
 				let outputs: Record<string, unknown> | undefined;
+
+				// Run-time guard for the subscription promise: init reports where the credential came from, and anything but "none"
+				// means an API key (or helper) was in play. Only a short enumerated name is echoed.
+				if (auth === "subscription" && initApiKeySource !== null && initApiKeySource !== "none") {
+					const source = /^[A-Za-z][A-Za-z0-9_.-]{0,39}$/.test(initApiKeySource) ? `"${initApiKeySource}"` : "an unrecognised value";
+					errorClass = "configuration";
+					summary = `Claude subscription node reported credential source ${source} instead of the subscription login; ${SUBSCRIPTION_SIGN_IN_HINT}`;
+				}
 
 				if (!errorClass) {
 					if (decision && !structured) {

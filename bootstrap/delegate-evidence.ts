@@ -81,7 +81,8 @@ export function checkDelegateEvidence(raw: unknown): void {
 		(raw.permission_posture !== "scoped" && raw.permission_posture !== "bypass") ||
 		(raw.auth !== undefined && !DELEGATE_AUTH_MODES.some(mode => mode === raw.auth)) ||
 		(raw.provider !== undefined && !DELEGATE_CLOUD_PROVIDERS.some(provider => provider === raw.provider)) ||
-		(raw.provider !== undefined && raw.auth === "subscription") ||
+		(raw.auth !== undefined && raw.harness !== "claude") ||
+		(raw.provider !== undefined && raw.auth !== "api_key") ||
 		(raw.unbounded_external_effects !== undefined && (raw.unbounded_external_effects !== true || raw.permission_posture !== "bypass")) ||
 		typeof raw.transcript_path !== "string" || isAbsolute(raw.transcript_path) || raw.transcript_path.split(/[\\/]/).some(part => !part || part === "." || part === "..") ||
 		typeof raw.transcript_sha256 !== "string" || !/^[a-f0-9]{64}$/.test(raw.transcript_sha256) || !delegateRecord(raw.usage)) {

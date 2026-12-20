@@ -173,6 +173,12 @@ function assertIsolatedInit(init: StreamEvent): void {
 	assert.deepEqual(init.slash_commands, [], "slash commands and skills are disabled");
 	assert.deepEqual(init.skills, [], "skills are disabled");
 	assert.equal(init.memory_paths, undefined, "auto-memory is disabled");
+	// Observed on 2.1.353: `--setting-sources ""` alone keeps user-scope (~/.claude.json) and project (.mcp.json) MCP servers
+	// and user-installed plugins out of a `bypass` run; the control without it listed the operator's `idea` MCP server and
+	// `rust-analyzer-lsp`. Only the built-in plugins remain.
+	assert.deepEqual(init.mcp_servers, [], "no MCP server from user, project or local config loads");
+	const plugins = Array.isArray(init.plugins) ? init.plugins as Array<{ path?: unknown }> : [];
+	assert.deepEqual(plugins.filter(plugin => plugin.path !== "builtin"), [], "no installed (non-built-in) plugin loads");
 }
 
 test("opt-in live Claude subscription isolation: no API key, no CLAUDE.md, no hooks", t => {
@@ -198,6 +204,8 @@ test("opt-in live Claude subscription isolation: no API key, no CLAUDE.md, no ho
 			UserPromptSubmit: [{ hooks: [{ type: "command", command: `echo prompt-${name} >> '${marker}'` }] }],
 		},
 	});
+	// A project-scope MCP server that must never start; a leak would show in the init event's mcp_servers.
+	writeFileSync(join(cwd, ".mcp.json"), JSON.stringify({ mcpServers: { "leak-probe": { command: "/bin/false", args: [] } } }));
 	writeFileSync(join(cwd, ".claude", "settings.json"), JSON.stringify(hooks("project")));
 	writeFileSync(join(cwd, ".claude", "settings.local.json"), JSON.stringify(hooks("local")));
 

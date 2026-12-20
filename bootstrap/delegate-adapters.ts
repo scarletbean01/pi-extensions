@@ -5,7 +5,7 @@ import { join } from "node:path";
 import type { DelegateAuthMode } from "./delegate-auth.ts";
 import type { DelegateCapabilities, DelegateConfig } from "./delegate-config.ts";
 import { checkAntigravityPreflight, antigravityDelegateAdapter, ANTIGRAVITY_DELEGATE_CAPABILITIES, type AntigravityPreflightResult } from "./delegate-antigravity.ts";
-import { checkClaudePreflight, claudeDelegateAdapter, CLAUDE_DELEGATE_CAPABILITIES, CLAUDE_OAUTH_TOKEN_ENV, hasPassthroughOAuthToken, isClaudeProviderEnvName, type ClaudePreflightResult } from "./delegate-claude.ts";
+import { checkClaudePreflight, claudeDelegateAdapter, CLAUDE_DELEGATE_CAPABILITIES, buildClaudeSubscriptionProbeEnv, hasPassthroughOAuthToken, type ClaudePreflightResult } from "./delegate-claude.ts";
 import { checkCodexPreflight, codexDelegateAdapter, CODEX_DELEGATE_CAPABILITIES, type CodexPreflightResult } from "./delegate-codex.ts";
 import type { NodeRunnerAdapter } from "./node-runner-contract.ts";
 import { findExecutableOnPath } from "./host.ts";
@@ -70,16 +70,6 @@ function probeAntigravityAuthStatus(binaryPath: string, env: NodeJS.ProcessEnv):
 	}
 }
 
-/** Environment for `claude auth status`: the caller's environment with no ANTHROPIC_* , provider switch or ambient OAuth token. */
-function claudeAuthStatusProbeEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-	const probeEnv: NodeJS.ProcessEnv = {};
-	for (const [name, value] of Object.entries(env)) {
-		if (isClaudeProviderEnvName(name) || name === CLAUDE_OAUTH_TOKEN_ENV) continue;
-		probeEnv[name] = value;
-	}
-	return probeEnv;
-}
-
 /**
  * Runs `claude auth status` for a subscription node and returns its stdout. The signed-out CLI exits non-zero but still prints
  * its JSON, so stdout is kept on failure. Only the CLI's own output is read; no credential file is opened, copied or hashed.
@@ -92,7 +82,7 @@ function probeClaudeAuthStatusOutput(binaryPath: string, env: NodeJS.ProcessEnv,
 			encoding: "utf8",
 			timeout: 10_000,
 			stdio: ["ignore", "pipe", "pipe"],
-			env: claudeAuthStatusProbeEnv(env),
+			env: buildClaudeSubscriptionProbeEnv(env, settings.passthrough_env),
 		});
 	} catch (error) {
 		const stdout = (error as { stdout?: unknown }).stdout;
