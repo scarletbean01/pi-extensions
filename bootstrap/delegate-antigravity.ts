@@ -3,6 +3,7 @@ import { resolve } from "node:path";
 import {
 	enrichArtifactsWithProvenance,
 	formatAuthoritativeBriefWithMeta,
+	formatDelegateReadOnlyRecordsBlock,
 	formatPeerDataSection,
 	resolvedOutboundEdges,
 	truncateUtf8,
@@ -12,6 +13,7 @@ import {
 	type OutputContract,
 } from "./contracts.ts";
 import { sourceKey } from "./node-admission.ts";
+import { hasPinnedKnowledge } from "./knowledge.ts";
 import { discoverDeclaredArtifacts } from "./node-runner-command.ts";
 import type { NodeRunnerAdapter } from "./node-runner-contract.ts";
 import { attemptKey, attemptNumber, reviewLoopFor, reviewVerdict, type ReviewLoop } from "./review-loop.ts";
@@ -342,10 +344,13 @@ function buildAntigravityPrompt(config: WorkerConfig, context: Parameters<NodeRu
 	const inputs = context.delegateInputs;
 	if (!inputs) throw new Error("Missing verified delegate inputs");
 	const { taskInput, upstreamIndex, predecessors, artifactPathsFile } = inputs;
-	const brief = formatAuthoritativeBriefWithMeta(config, taskInput, {
-		inbound: inboundEdgesOf(config),
-		outbound: resolvedOutboundEdges(config),
-	}).text;
+	const brief = formatAuthoritativeBriefWithMeta(
+		config,
+		taskInput,
+		{ inbound: inboundEdgesOf(config), outbound: resolvedOutboundEdges(config) },
+		{ retrievalChannel: "file" },
+	).text;
+	const hasKnowledge = hasPinnedKnowledge(config, taskInput);
 	const loop = reviewLoopFor(config.review_plan, config.instance_id);
 	const attempt = attemptNumber(config.attempt_id);
 	const feedback = loop && attempt > 1 && loop.target === config.instance_id
@@ -394,8 +399,13 @@ function buildAntigravityPrompt(config: WorkerConfig, context: Parameters<NodeRu
 		? formatSteeringNotesBlock(context.steeringNotes, { authorityGuidance: DELEGATE_STEERING_AUTHORITY_GUIDANCE })
 		: "";
 	const prompt = [
-		effectiveSystemPrompt,
-		`Read-only input records (do not modify):\nTask input: ${context.taskInputPath}\nUpstream index: ${context.upstreamIndexPath}\nUpstream artifact paths: ${artifactPathsFile}`,
+		formatDelegateReadOnlyRecordsBlock({
+			taskInputPath: context.taskInputPath,
+			upstreamIndexPath: context.upstreamIndexPath,
+			artifactPathsFile,
+			sessionDir: config.session_dir,
+			hasKnowledge,
+		}),
 		revisionHeader,
 		peerBlock ? truncateUtf8(peerBlock, 48_000).text : "",
 		steeringBlock,

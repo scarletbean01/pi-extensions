@@ -381,8 +381,30 @@ test("antigravity buildInvocation emits --no-server, stream-json, scoped posture
 	assert.equal(inv.args.includes("--dangerously-skip-permissions"), false);
 	const promptArg = inv.args.find(a => a.startsWith("-p="));
 	assert.ok(promptArg, "prompt must be attached via -p=...");
-	assert.match(promptArg, /Build X/);
+	assert.doesNotMatch(promptArg, /bootstrap_read_input/);
 	assert.match(promptArg, /task-input\.json/);
+	assert.match(inv.systemPrompt ?? "", /Build X/);
+	assert.doesNotMatch(inv.systemPrompt ?? "", /bootstrap_read_input/);
+});
+
+test("antigravity invocation uses file-based input retrieval and includes pinned knowledge index", () => {
+	const config = makeConfig({
+		factory_knowledge: {
+			version: 1,
+			digest: "a".repeat(64),
+			topic_ids: ["arch", "api"],
+			topics: [
+				{ id: "arch", path: "arch.md", sha256: "b".repeat(64), bytes: 12 },
+				{ id: "api", path: "api.md", sha256: "c".repeat(64), bytes: 10 },
+			],
+		},
+	});
+	const inv = antigravityDelegateAdapter.buildInvocation(config, makeInvocationContext() as never);
+	const prompt = inv.args.find(arg => arg.startsWith("-p="))!;
+	const expectedIndex = "/tmp/session/factory-knowledge/index.json";
+	assert.doesNotMatch(prompt, /bootstrap_read_input/);
+	assert.ok(prompt.includes("task-input.json"));
+	assert.ok(prompt.includes(`Factory knowledge index: ${expectedIndex}`));
 });
 
 test("antigravity buildInvocation handles bypass posture and rejects undefined HOME", () => {
