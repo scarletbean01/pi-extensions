@@ -1,13 +1,21 @@
 import type { NodeRunnerCapabilities } from "./node-runner-contract.ts";
+import { DELEGATE_AUTH_MODES, resolveDelegateAuth, type DelegateAuthMode } from "./delegate-auth.ts";
 import { delegateRecord as isRecord } from "./delegate-evidence.ts";
 
 export type DelegateHarness = "claude" | "codex" | "antigravity";
+
+export { DELEGATE_AUTH_MODES, resolveDelegateAuth, type DelegateAuthMode };
 
 export interface DelegateConfig {
 	harness: DelegateHarness;
 	model?: string;
 	effort?: string;
 	permission_posture: "scoped" | "bypass";
+	/**
+	 * Auth mode (Claude only). Authoring always writes the resolved value; a frozen config that predates the setting
+	 * stays as written with the field absent, and `resolveDelegateAuth` reads that as `api_key`.
+	 */
+	auth?: DelegateAuthMode;
 	revision: "fresh" | "resume";
 	inactivity_s: number;
 	args?: string[];
@@ -77,11 +85,18 @@ export const DELEGATE_CAPABILITIES: CapabilityRegistry = Object.freeze({
 export interface DelegatePlanOptions {
 	capabilities?: CapabilityRegistry;
 	steeringTargets?: readonly string[];
+	/** Authoring surface: which plan-only settings are allowed. */
 	source?: "plan_file" | "dispatcher";
+	/**
+	 * Provenance of the config. `authored` (new declarations and direct-run plans) resolves a missing Claude `auth` to
+	 * `subscription`. `frozen` (the default: retained definitions, persisted worker configs, adapter re-validation)
+	 * leaves a missing `auth` as written so its digest and fingerprint do not change; it reads as `api_key`.
+	 */
+	provenance?: "authored" | "frozen";
 }
 
 const PLAN_ONLY_SETTINGS = ["args", "extra_flags", "passthrough_env"] as const;
-const CONFIG_SETTINGS = new Set(["harness", "model", "effort", "permission_posture", "revision", "inactivity_s", ...PLAN_ONLY_SETTINGS]);
+const CONFIG_SETTINGS = new Set(["harness", "model", "effort", "permission_posture", "auth", "revision", "inactivity_s", ...PLAN_ONLY_SETTINGS]);
 
 export function normalizeDelegateConfig(
 	raw: unknown,
@@ -108,6 +123,11 @@ export function normalizeDelegateConfig(
 	const caps = registry[selected];
 	const permission_posture = raw.permission_posture === undefined ? "scoped" : raw.permission_posture;
 	if (permission_posture !== "scoped" && permission_posture !== "bypass") throw new Error(`${label}.permission_posture must be scoped or bypass`);
+	const auth = raw.auth;
+	if (auth !== undefined) {
+		if (!DELEGATE_AUTH_MODES.includes(auth as DelegateAuthMode)) throw new Error(`${label}.auth must be one of ${DELEGATE_AUTH_MODES.join(", ")}`);
+		if (selected !== "claude") throw new Error(`${label}.auth is only supported for the claude harness`);
+	}
 	const revision = raw.revision === undefined ? "fresh" : raw.revision;
 	if (revision !== "fresh" && revision !== "resume") throw new Error(`${label}.revision must be fresh or resume`);
 	const inactivity_s = raw.inactivity_s === undefined ? 600 : raw.inactivity_s;
@@ -122,6 +142,8 @@ export function normalizeDelegateConfig(
 		throw new Error(`${label} [steering_notes]: adapter does not support Steering notes`);
 	}
 	const config: DelegateConfig = { harness: selected, permission_posture, revision, inactivity_s };
+	if (auth !== undefined) config.auth = auth as DelegateAuthMode;
+	else if (selected === "claude" && options.provenance === "authored") config.auth = "subscription";
 	for (const field of ["model", "effort"] as const) {
 		const value = raw[field];
 		if (value === undefined) continue;

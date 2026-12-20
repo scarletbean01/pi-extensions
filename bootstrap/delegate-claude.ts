@@ -18,8 +18,9 @@ import type { NodeRunnerAdapter } from "./node-runner-contract.ts";
 import { attemptKey, attemptNumber, reviewLoopFor, reviewVerdict, type ReviewLoop } from "./review-loop.ts";
 import { errorMessage, inboundEdgesOf, type BootstrapResult, type WorkerConfig } from "./session-store.ts";
 import { formatSteeringNotesBlock } from "./steering.ts";
-import { CLAUDE_DELEGATE_CAPABILITIES, normalizeDelegateConfig } from "./delegate-config.ts";
-import { delegateRecord, tokenCount, type DelegateErrorClass, type DelegateEvidence } from "./delegate-evidence.ts";
+import type { DelegateAuthMode } from "./delegate-auth.ts";
+import { CLAUDE_DELEGATE_CAPABILITIES, normalizeDelegateConfig, resolveDelegateAuth } from "./delegate-config.ts";
+import { delegateRecord, tokenCount, type DelegateCloudProvider, type DelegateErrorClass, type DelegateEvidence } from "./delegate-evidence.ts";
 import { requireDelegateTranscripts } from "./delegate-transcript.ts";
 
 export { CLAUDE_DELEGATE_CAPABILITIES };
@@ -71,6 +72,27 @@ export const CLAUDE_AUTH_ENV = [
 	...CLAUDE_FOUNDRY_ENV,
 ] as const;
 
+/**
+ * Isolation rebuilt for `subscription` auth, where `--bare` is dropped (it never reads OAuth or the keychain).
+ * Applied in BOTH permission postures. This is the single place the set lives. Proven live on Claude Code 2.1.353
+ * (`delegate-claude-live.test.ts`, ADR 0018); each member below says what the probe showed.
+ * - `--setting-sources ""` (empty list is accepted, coexists with `--restricted`): without it a user-level and a project-level
+ *   hook both ran under `bypass`. Alone it also stops CLAUDE.md from loading.
+ * - `--disable-slash-commands`: without it 52 slash commands and 18 skills reached the session even with no setting sources.
+ * - `--no-chrome`: not shown necessary on 2.1.353 (no Chrome tools appear without it); kept as an explicit pin.
+ * - env `CLAUDE_CODE_DISABLE_AUTO_MEMORY`: real; without it the init event reports `memory_paths` (auto-memory on).
+ * - env `CLAUDE_CODE_DISABLE_CLAUDE_MDS`: real; alone it also stops CLAUDE.md loading, so it is redundant with the
+ *   empty setting sources on 2.1.353 and kept as defence in depth.
+ * `--safe-mode` is deliberately not used: the explicit set above is enough and keeps auth, model and tools untouched.
+ */
+export const CLAUDE_SUBSCRIPTION_ISOLATION = {
+	flags: ["--setting-sources", "", "--disable-slash-commands", "--no-chrome"],
+	env: {
+		CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1",
+		CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1",
+	},
+} as const;
+
 const DELEGATE_STEERING_AUTHORITY_GUIDANCE =
 	"If a steering note conflicts irreconcilably with your assignment, write scope, or risk-lane rules, report the conflict in your final result and fail if you cannot proceed safely.";
 
@@ -118,6 +140,24 @@ export interface ClaudePreflightInput {
 	env: NodeJS.ProcessEnv;
 	binaryPath: string | undefined;
 	versionOutput: string | undefined;
+	/** The node's Auth mode; absent means `api_key` (today's preflight). */
+	auth?: DelegateAuthMode;
+	/** The node's `passthrough_env` names; a supplied CLAUDE_CODE_OAUTH_TOKEN must arrive through here. */
+	passthroughEnv?: readonly string[];
+	/** Raw stdout of `claude auth status`, probed by the shared probe seam with no ANTHROPIC_* variables. Plain data; never read from disk here. */
+	authStatusOutput?: string;
+}
+
+export const CLAUDE_OAUTH_TOKEN_ENV = "CLAUDE_CODE_OAUTH_TOKEN";
+
+/** First-party Anthropic variables and provider switches: never part of a subscription environment or its `claude auth status` probe. */
+export function isClaudeProviderEnvName(name: string): boolean {
+	return name.startsWith("ANTHROPIC_") || name.startsWith("CLAUDE_CODE_USE_");
+}
+
+/** True when a `setup-token` token is present in `env` and the node opted in by naming it in `passthrough_env`. */
+export function hasPassthroughOAuthToken(env: NodeJS.ProcessEnv, passthroughEnv: readonly string[] | undefined): boolean {
+	return envSet(env, CLAUDE_OAUTH_TOKEN_ENV) && passthroughEnv?.includes(CLAUDE_OAUTH_TOKEN_ENV) === true;
 }
 
 export type ClaudePreflightResult =
@@ -169,6 +209,31 @@ function hasClaudeCredentials(env: NodeJS.ProcessEnv): boolean {
 	return envSet(env, "ANTHROPIC_API_KEY") || envSet(env, "ANTHROPIC_AUTH_TOKEN");
 }
 
+const SUBSCRIPTION_SIGN_IN_HINT = "sign in with `claude auth login` (or supply a `claude setup-token` token as CLAUDE_CODE_OAUTH_TOKEN through passthrough_env), check with `claude auth status`, or set auth to \"api_key\" on this node to use an API key instead";
+
+function subscriptionAuthFailure(detail: string): ClaudePreflightResult {
+	return { ok: false, errorClass: "configuration", reason: `Claude subscription auth unavailable: ${detail}; ${SUBSCRIPTION_SIGN_IN_HINT}` };
+}
+
+/** Checks `claude auth status` JSON for a subscription login. Never echoes anything but a short enumerated auth method. */
+function checkSubscriptionAuth(input: ClaudePreflightInput): ClaudePreflightResult | undefined {
+	if (hasPassthroughOAuthToken(input.env, input.passthroughEnv)) return undefined;
+	let status: unknown;
+	try {
+		status = input.authStatusOutput === undefined ? undefined : JSON.parse(input.authStatusOutput);
+	} catch {
+		status = undefined;
+	}
+	if (typeof status !== "object" || status === null) {
+		return subscriptionAuthFailure("could not determine the login from `claude auth status`");
+	}
+	const { loggedIn, authMethod } = status as { loggedIn?: unknown; authMethod?: unknown };
+	if (loggedIn !== true) return subscriptionAuthFailure("Claude Code is signed out");
+	if (authMethod === "claude.ai") return undefined;
+	const method = typeof authMethod === "string" && /^[a-z0-9._-]{1,32}$/i.test(authMethod) ? authMethod : "unknown";
+	return subscriptionAuthFailure(`Claude Code reports auth method "${method}", not a subscription login ("claude.ai")`);
+}
+
 /** Pure preflight check verifying executable presence, supported version, and credential availability. */
 export function checkClaudePreflight(input: ClaudePreflightInput): ClaudePreflightResult {
 	if (!input.binaryPath) {
@@ -193,6 +258,11 @@ export function checkClaudePreflight(input: ClaudePreflightInput): ClaudePreflig
 			reason: `Unsupported Claude Code version ${parsed.raw}; requires >= ${MIN_CLAUDE_VERSION.join(".")}`,
 		};
 	}
+	if (input.auth === "subscription") {
+		const failure = checkSubscriptionAuth(input);
+		if (failure) return failure;
+		return { ok: true, binaryPath: input.binaryPath, version: parsed.raw };
+	}
 	if (!hasClaudeCredentials(input.env)) {
 		return {
 			ok: false,
@@ -207,6 +277,47 @@ function copyEnvVars(target: NodeJS.ProcessEnv, source: NodeJS.ProcessEnv, names
 	for (const name of names) {
 		if (source[name] !== undefined) target[name] = source[name];
 	}
+}
+
+/** Names never allowed in a subscription environment, even if listed in passthrough_env. */
+function isForbiddenSubscriptionEnvName(name: string): boolean {
+	return isClaudeProviderEnvName(name)
+		|| (CLAUDE_AUTH_ENV as readonly string[]).includes(name);
+}
+
+/**
+ * The environment `claude auth status` runs in for a subscription node: the very environment the node's run is built from
+ * (allowlist, token scrub, provider-switch scrub, passthrough), so the login the preflight proves is the login the node uses.
+ * `CLAUDE_CONFIG_DIR`, for one, reaches the probe exactly when it reaches the node. Passthrough only exists on `scoped` nodes.
+ * `--setting-sources ""` is a launch flag and does not apply to `auth status`, so a user-level `apiKeyHelper` can make this
+ * probe refuse a login the isolated node would have used; that is the conservative direction and stays fail-closed.
+ */
+export function buildClaudeSubscriptionProbeEnv(baseEnv: NodeJS.ProcessEnv, passthroughEnv: readonly string[] | undefined): NodeJS.ProcessEnv {
+	return buildClaudeSubscriptionEnv(baseEnv, passthroughEnv, "scoped");
+}
+
+function buildClaudeSubscriptionEnv(baseEnv: NodeJS.ProcessEnv, passthroughEnv: readonly string[] | undefined, posture: "scoped" | "bypass"): NodeJS.ProcessEnv {
+	const env = buildCommandEnv(baseEnv);
+	// Token-shaped variables (including ANTHROPIC_API_KEY and ANTHROPIC_AUTH_TOKEN) never come from the ambient environment.
+	for (const name of Object.keys(env)) {
+		if (/(TOKEN|SECRET|PASSWORD|API_KEY|CREDENTIAL)/i.test(name)) delete env[name];
+	}
+	// Explicit passthrough (e.g. CLAUDE_CODE_OAUTH_TOKEN from `claude setup-token`) reaches scoped nodes only.
+	if (posture === "scoped" && passthroughEnv) copyEnvVars(env, baseEnv, passthroughEnv);
+	for (const name of Object.keys(env)) {
+		if (isForbiddenSubscriptionEnvName(name)) delete env[name];
+	}
+	Object.assign(env, CLAUDE_SUBSCRIPTION_ISOLATION.env);
+	env.GIT_TERMINAL_PROMPT = "0";
+	return env;
+}
+
+function activeClaudeProvider(env: NodeJS.ProcessEnv | undefined): DelegateCloudProvider | undefined {
+	if (!env) return undefined;
+	if (isProviderEnabled(env.CLAUDE_CODE_USE_BEDROCK)) return "bedrock";
+	if (isProviderEnabled(env.CLAUDE_CODE_USE_VERTEX)) return "vertex";
+	if (isProviderEnabled(env.CLAUDE_CODE_USE_FOUNDRY)) return "foundry";
+	return undefined;
 }
 
 function buildClaudeEnv(baseEnv: NodeJS.ProcessEnv, passthroughEnv: readonly string[] | undefined, posture: "scoped" | "bypass"): NodeJS.ProcessEnv {
@@ -515,7 +626,10 @@ export const claudeDelegateAdapter: NodeRunnerAdapter = {
 		if (!delegate) throw new Error("Missing delegate config");
 		const policy = context.delegatePolicy;
 		if (!policy) throw new Error("Missing delegate invocation policy");
-		const env = buildClaudeEnv(context.baseEnv, delegate.passthrough_env, policy.permission_posture);
+		const subscription = delegate.auth === "subscription";
+		const env = subscription
+			? buildClaudeSubscriptionEnv(context.baseEnv, delegate.passthrough_env, policy.permission_posture)
+			: buildClaudeEnv(context.baseEnv, delegate.passthrough_env, policy.permission_posture);
 		const { prompt, effectiveSystemPrompt, resume } = buildClaudePromptAndSystem(config, context);
 
 		const loop = reviewLoopFor(config.review_plan, config.instance_id);
@@ -534,7 +648,7 @@ export const claudeDelegateAdapter: NodeRunnerAdapter = {
 
 		const args: string[] = [
 			"-p",
-			"--bare",
+			...(subscription ? CLAUDE_SUBSCRIPTION_ISOLATION.flags : ["--bare"]),
 			"--verbose",
 			"--output-format", "stream-json",
 			"--permission-prompts", "none",
@@ -575,9 +689,11 @@ export const claudeDelegateAdapter: NodeRunnerAdapter = {
 		};
 	},
 
-	openEventStream(config) {
+	openEventStream(config, invocation) {
 		const delegate = config.delegate;
 		if (!delegate) throw new Error("Missing delegate config");
+		const auth: DelegateAuthMode = resolveDelegateAuth(delegate)!;
+		const provider = auth === "api_key" ? activeClaudeProvider(invocation?.env) : undefined;
 		const loop = reviewLoopFor(config.review_plan, config.instance_id);
 		const decision = loop?.reviewer === config.instance_id ? loop : undefined;
 
@@ -586,6 +702,7 @@ export const claudeDelegateAdapter: NodeRunnerAdapter = {
 		let sessionId: string | null = null;
 		let cliVersion: string | null = null;
 		let initModel: string | null = null;
+		let initApiKeySource: string | null = null;
 		let assistantModel: string | null = null;
 		let assistantError: string | null = null;
 		let assistantApiError: string | null = null;
@@ -615,6 +732,7 @@ export const claudeDelegateAdapter: NodeRunnerAdapter = {
 
 				if (event.type === "system" && event.subtype === "init") {
 					initModel = nonEmpty(event.model) ?? initModel;
+					initApiKeySource = nonEmpty(event.apiKeySource) ?? initApiKeySource;
 				} else if (event.type === "assistant") {
 					if (delegateRecord(event.message)) {
 						const msgModel = nonEmpty(event.message.model);
@@ -668,6 +786,14 @@ export const claudeDelegateAdapter: NodeRunnerAdapter = {
 					?? resultText
 					?? "Delegate did not produce a valid terminal result";
 				let outputs: Record<string, unknown> | undefined;
+
+				// Run-time guard for the subscription promise: init reports where the credential came from, and anything but "none"
+				// means an API key (or helper) was in play. Only a short enumerated name is echoed.
+				if (auth === "subscription" && initApiKeySource !== null && initApiKeySource !== "none") {
+					const source = /^[A-Za-z][A-Za-z0-9_.-]{0,39}$/.test(initApiKeySource) ? `"${initApiKeySource}"` : "an unrecognised value";
+					errorClass = "configuration";
+					summary = `Claude subscription node reported credential source ${source} instead of the subscription login; ${SUBSCRIPTION_SIGN_IN_HINT}`;
+				}
 
 				if (!errorClass) {
 					if (decision && !structured) {
@@ -730,6 +856,8 @@ export const claudeDelegateAdapter: NodeRunnerAdapter = {
 					version: 1,
 					harness: delegate.harness,
 					permission_posture: delegate.permission_posture,
+					auth,
+					...(provider ? { provider } : {}),
 					...(delegate.permission_posture === "bypass" ? { unbounded_external_effects: true as const } : {}),
 					cli_version: cliVersion,
 					session_id: sessionId,

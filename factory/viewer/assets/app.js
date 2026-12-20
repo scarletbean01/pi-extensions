@@ -851,6 +851,11 @@ function formatDelegateUsageText(usage) {
   return parts.join(", ");
 }
 
+function delegateAuthText(d) {
+  if (typeof d.auth !== "string" || !d.auth) return undefined;
+  return d.auth === "api_key" && typeof d.provider === "string" && d.provider ? `api_key via ${d.provider}` : d.auth;
+}
+
 function renderDelegateOutputSection(del) {
   const sec = el("div", undefined, { class: "section" });
   const heading = el("h6", "Delegate ");
@@ -874,6 +879,7 @@ function renderDelegateOutputSection(del) {
     factItem("Harness", del.harness || "unavailable"),
     factItem("CLI version", del.cli_version || "unavailable"),
     factItem("Permission posture", postureText),
+    ...(delegateAuthText(del) ? [factItem("Auth mode", delegateAuthText(del))] : []),
     factItem("Error class", del.error_class || "none"),
     ...(del.session_id ? [factItem("Session ID", del.session_id)] : []),
     factItem("Transcript", transcriptNode),
@@ -2531,6 +2537,7 @@ function renderInspectNodeCard(node, isTarget) {
         const parts = [
           `harness=${d.harness || "unavailable"}`,
           `posture=${d.permission_posture || "unavailable"}`,
+          ...(delegateAuthText(d) ? [`auth=${delegateAuthText(d)}`] : []),
           `revision=${d.revision || "unavailable"}`,
           `inactivity_s=${d.inactivity_s ?? "unavailable"}`,
         ];

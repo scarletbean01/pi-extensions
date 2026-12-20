@@ -4714,4 +4714,28 @@ test("app.js delegate output section renders text-only metadata, bypass badge (i
 	assert.doesNotMatch(scopedText, /unbounded external effects/i);
 	assert.match(scopedText, /scoped/);
 	assert.match(scopedText, /cache_hit=75%/);
+	assert.doesNotMatch(scopedText, /Auth mode/);
+
+	const delegateEvidence = (extra: Record<string, unknown>) => render({
+		harness: "claude", cli_version: "2.1.353", permission_posture: "scoped", error_class: null, session_id: null,
+		transcript_path: "w.1.delegate.ndjson", transcript_sha256: sha,
+		usage: { input_tokens: 1, cached_input_tokens: 0, cache_write_tokens: 0, output_tokens: 1, model: "m", model_source: "reported" },
+		...extra,
+	});
+	assert.match(textOf(delegateEvidence({ auth: "subscription" })), /Auth mode\s*subscription/);
+	assert.match(textOf(delegateEvidence({ auth: "api_key" })), /Auth mode\s*api_key(?! via)/);
+	assert.match(textOf(delegateEvidence({ auth: "api_key", provider: "vertex" })), /Auth mode\s*api_key via vertex/);
+});
+
+test("factory viewer node delegate fact shows the Auth mode next to the posture", () => {
+	const appJs = readFileSync(new URL("../factory/viewer/assets/app.js", import.meta.url), "utf8");
+	const start = appJs.indexOf("function delegateAuthText(");
+	assert.ok(start > 0, "app.js must expose delegateAuthText");
+	const end = appJs.indexOf("\n}\n", start) + 3;
+	const context = vm.createContext({});
+	vm.runInContext(appJs.slice(start, end), context);
+	const text = context.delegateAuthText as (d: Record<string, unknown>) => string | undefined;
+	assert.equal(text({ harness: "claude", auth: "subscription" }), "subscription");
+	assert.equal(text({ harness: "claude", auth: "api_key", provider: "foundry" }), "api_key via foundry");
+	assert.equal(text({ harness: "codex" }), undefined);
 });

@@ -102,7 +102,7 @@ function formatFactoryBinding(binding: ManagedBinding): string {
 			}
 			if (policy.kind === "delegate") {
 				const posture = policy.unbounded_external_effects ? `${policy.permission_posture}, unbounded external effects` : policy.permission_posture;
-				lines.push(`  ${nodeId}: headless delegate node (${policy.harness}, posture: ${posture}, revision: ${policy.revision})`);
+				lines.push(`  ${nodeId}: headless delegate node (${policy.harness}, posture: ${posture}${policy.auth ? `, auth: ${policy.auth}` : ""}, revision: ${policy.revision})`);
 				continue;
 			}
 			const extText = policy.extensions.mode === "isolated"
@@ -1723,6 +1723,7 @@ export default function (pi: ExtensionAPI) {
 					model: Type.Optional(Type.String({ minLength: 1 })),
 					effort: Type.Optional(Type.String({ minLength: 1 })),
 					permission_posture: Type.Optional(Type.Union([Type.Literal("scoped"), Type.Literal("bypass")])),
+					auth: Type.Optional(Type.Union([Type.Literal("subscription"), Type.Literal("api_key")])),
 					revision: Type.Optional(Type.Union([Type.Literal("fresh"), Type.Literal("resume")])),
 					inactivity_s: Type.Optional(Type.Integer({ minimum: 1 })),
 				}, { additionalProperties: false })),

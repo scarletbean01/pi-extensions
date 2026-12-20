@@ -118,6 +118,10 @@ _Avoid_: Wrapper node, delegate-wrapper, external agent
 The per-CLI module a **Delegate node**'s **Node runner** loads to build an external harness's invocation, parse its output stream, and classify its result. It declares static capabilities and never spawns or kills processes itself.
 _Avoid_: Delegate-wrapper, driver, plugin
 
+**Auth mode**:
+Which account a **Delegate node**'s harness bills and signs in with: the operator's subscription login, or an API key or cloud provider. New Claude delegates use the subscription unless told otherwise; versions published earlier keep the API key they ran on.
+_Avoid_: Billing mode, credential type, login method
+
 **CI/CD node**:
 A **Node** (`kind: "cicd"`) that runs an external CI/CD operation through a provider-agnostic **Node runner**.
 _Avoid_: GitHub node, action step, pipeline hook

@@ -36,6 +36,11 @@ function writeAtomicJson(path: string, value: unknown): void {
 const HARNESSES: readonly DelegateHarness[] = ["claude", "codex", "antigravity"];
 const RUNNER_PATH = join(import.meta.dirname, "node-runner.ts");
 
+/** These fakes sign in with an API key, so a Claude node declares `api_key`; a new plan without `auth` would run on the subscription login. */
+function apiKeyAuth(harness: string): { auth?: "api_key" } {
+	return harness === "claude" ? { auth: "api_key" } : {};
+}
+
 function fakeAuthEnv(harness: DelegateHarness): Record<string, string> {
 	if (harness === "claude") return { ANTHROPIC_API_KEY: "fake-claude-key" };
 	if (harness === "codex") return { CODEX_API_KEY: "fake-codex-key" };
@@ -212,6 +217,17 @@ for (const harness of HARNESSES) {
 			assert.ok(complete.delegate_evidence?.transcript_path);
 			const bytes = readFileSync(join(sessionDir, complete.delegate_evidence!.transcript_path));
 			assert.equal(complete.delegate_evidence?.transcript_sha256, createHash("sha256").update(bytes).digest("hex"));
+		});
+	});
+
+	e2eTest(`[${harness}] 1b. success via node-runner records the resolved Auth mode (Claude only)`, () => {
+		withDirs(`dw12-${harness}-auth-`, ({ root, binDir, sessionDir, cwd }) => {
+			installFakeHarness(binDir, harness, emitSuccessBody(harness));
+			const run = runRunner({ harness, binDir, sessionDir, cwd, root });
+			assert.equal(run.status, 0, run.stderr);
+			const evidence = readCompletion(sessionDir, run.identity).delegate_evidence;
+			assert.equal(evidence?.auth, harness === "claude" ? "api_key" : undefined);
+			assert.equal(evidence?.provider, undefined);
 		});
 	});
 
@@ -448,7 +464,7 @@ console.log(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 10, 
 				task: `${harness} ${revision} loop`,
 				ready_timeout_ms: 5000,
 				agents: [
-					{ kind: "delegate", node_id: "external", sub_task: "implement", delegate: { harness, revision } },
+					{ kind: "delegate", node_id: "external", sub_task: "implement", delegate: { harness, revision, ...apiKeyAuth(harness) } },
 					{
 						kind: "command", node_id: "gate", depends_on: ["external"], command: process.execPath,
 						args: ["-e", "if (process.env.BOOTSTRAP_ATTEMPT_ID.endsWith('.1')) { console.error('revise'); process.exit(1); }"],
@@ -691,7 +707,7 @@ test("production delegate planning succeeds with only the real harness binary an
 				project_cwd: cwd,
 				task: `plan ${harness}`,
 				ready_timeout_ms: 5000,
-				agents: [{ kind: "delegate" as const, node_id: "external", sub_task: "work", delegate: { harness } }],
+				agents: [{ kind: "delegate" as const, node_id: "external", sub_task: "work", delegate: { harness, ...apiKeyAuth(harness) } }],
 			};
 			// Real production adapter planning must succeed with no bootstrap-fake-delegate on PATH.
 			assert.doesNotThrow(() => prepareDirectLaunch(makeDeps(baseEnv), request));
@@ -702,4 +718,18 @@ test("production delegate planning succeeds with only the real harness binary an
 			);
 		});
 	}
+});
+
+e2eTest("[claude] node-runner records the active cloud provider in delegate evidence", () => {
+	withDirs("dw12-claude-provider-", ({ root, binDir, sessionDir, cwd }) => {
+		installFakeHarness(binDir, "claude", emitSuccessBody("claude"));
+		const run = runRunner({
+			harness: "claude", binDir, sessionDir, cwd, root,
+			envOverrides: { ANTHROPIC_API_KEY: undefined, CLAUDE_CODE_USE_BEDROCK: "1", AWS_REGION: "us-east-1" },
+		});
+		assert.equal(run.status, 0, run.stderr);
+		const evidence = readCompletion(sessionDir, run.identity).delegate_evidence;
+		assert.equal(evidence?.auth, "api_key");
+		assert.equal(evidence?.provider, "bedrock");
+	});
 });

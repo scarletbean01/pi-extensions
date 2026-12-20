@@ -800,7 +800,7 @@ export function createNodeRunnerDriver(
 		let timeout: NodeRunnerProcessOutcome["timeout"];
 		let pgKilled = false;
 
-		const events = caps.completion_channel === "stdout_stream" ? adapter.openEventStream?.(config) : undefined;
+		const events = caps.completion_channel === "stdout_stream" ? adapter.openEventStream?.(config, invocation) : undefined;
 		const transcript = events && openDelegateTranscript(config.session_dir, key, events);
 		let lastEventAt = startMs;
 		let transcriptError: string | undefined;

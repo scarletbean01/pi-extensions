@@ -1,6 +1,7 @@
 import { join } from "node:path";
 import type { Inspection, ReleasedFactoryRun } from "../operations.ts";
 import type { ExecutionState } from "../../bootstrap/outcomes.ts";
+import { resolveDelegateAuth } from "../../bootstrap/delegate-auth.ts";
 import type { DelegateEvidence } from "../../bootstrap/delegate-evidence.ts";
 import {
 	assertTaskId,
@@ -312,11 +313,14 @@ function projectAttemptDelegate(
 		: sanitizeOutputText(value, 128, blockedPaths, artifactMatcher);
 	const bypass = ev.permission_posture === "bypass" || ev.unbounded_external_effects === true;
 	const transcriptPath = sanitizeOutputText(ev.transcript_path, 256, blockedPaths, artifactMatcher);
+	const auth = resolveDelegateAuth(ev);
 	return {
 		harness: ev.harness,
 		cli_version: sanitizeNullable(ev.cli_version),
 		session_id: sanitizeNullable(ev.session_id),
 		permission_posture: ev.permission_posture,
+		...(auth !== undefined ? { auth } : {}),
+		...(ev.provider !== undefined ? { provider: ev.provider } : {}),
 		...(bypass ? { unbounded_external_effects: true as const } : {}),
 		error_class: ev.error_class,
 		transcript_path: transcriptPath,
