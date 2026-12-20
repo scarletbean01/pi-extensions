@@ -119,7 +119,7 @@ The per-CLI module a **Delegate node**'s **Node runner** loads to build an exter
 _Avoid_: Delegate-wrapper, driver, plugin
 
 **Auth mode**:
-Which account a **Delegate node**'s harness bills and signs in with: the operator's subscription login, or an API key or cloud provider.
+Which account a **Delegate node**'s harness bills and signs in with: the operator's subscription login, or an API key or cloud provider. New Claude delegates use the subscription unless told otherwise; versions published earlier keep the API key they ran on.
 _Avoid_: Billing mode, credential type, login method
 
 **CI/CD node**:
