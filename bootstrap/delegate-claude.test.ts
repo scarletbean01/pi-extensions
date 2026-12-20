@@ -7,6 +7,7 @@ import test from "node:test";
 import {
 	checkClaudePreflight,
 	CLAUDE_DELEGATE_CAPABILITIES,
+	CLAUDE_SUBSCRIPTION_ISOLATION,
 	claudeDelegateAdapter,
 } from "./delegate-claude.ts";
 import { openDelegateTranscript, supportsDelegateTranscripts } from "./delegate-transcript.ts";
@@ -475,6 +476,29 @@ test("claude subscription delegate applies the same isolation flags in scoped an
 	})).args;
 	assert.equal(flagValue(writable, "--permission-mode"), "acceptEdits");
 	assert.equal(flagValue(writable, "--tools"), "Read,Grep,Glob,Edit,Write");
+});
+
+test("claude subscription isolation set is pinned to what the live probe showed necessary and sufficient", () => {
+	// Pinned from delegate-claude-live.test.ts on Claude Code 2.1.353. Change it only with a new live run.
+	assert.deepEqual(CLAUDE_SUBSCRIPTION_ISOLATION, {
+		flags: ["--setting-sources", "", "--disable-slash-commands", "--no-chrome"],
+		env: { CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1", CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1" },
+	});
+	const dir = mkdtempSync(join(tmpdir(), "claude-adapter-test-"));
+	try {
+		for (const posture of ["scoped", "bypass"] as const) {
+			const { args } = claudeDelegateAdapter.buildInvocation(
+				subscriptionConfig(dir, { permission_posture: posture }),
+				makeContext(dir, { delegatePolicy: { permission_posture: posture, write_scope: { mode: "blocking", paths: [] } } }),
+			);
+			const start = args.indexOf("--setting-sources");
+			assert.deepEqual(args.slice(start, start + 4), CLAUDE_SUBSCRIPTION_ISOLATION.flags, posture);
+			assert.ok(!args.includes("--safe-mode"), `${posture}: --safe-mode is not part of the set`);
+			assert.ok(!args.includes("--bare"), posture);
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
 });
 
 const hostileBaseEnv = {

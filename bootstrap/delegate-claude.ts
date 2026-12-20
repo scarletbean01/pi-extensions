@@ -73,9 +73,16 @@ export const CLAUDE_AUTH_ENV = [
 
 /**
  * Isolation rebuilt for `subscription` auth, where `--bare` is dropped (it never reads OAuth or the keychain).
- * Applied in BOTH permission postures. This is the single place the set lives; ticket 03 refines it with a live probe.
- * - flags: ignore user/project/local setting sources (empty list), disable slash commands and skills, disable Claude in Chrome.
- * - env: disable auto-memory and CLAUDE.md auto-discovery (names are unverified against the CLI until the live probe).
+ * Applied in BOTH permission postures. This is the single place the set lives. Proven live on Claude Code 2.1.353
+ * (`delegate-claude-live.test.ts`, ticket 03 notes); each member below says what the probe showed.
+ * - `--setting-sources ""` (empty list is accepted, coexists with `--restricted`): without it a user-level and a project-level
+ *   hook both ran under `bypass`. Alone it also stops CLAUDE.md from loading.
+ * - `--disable-slash-commands`: without it 52 slash commands and 18 skills reached the session even with no setting sources.
+ * - `--no-chrome`: not shown necessary on 2.1.353 (no Chrome tools appear without it); kept as an explicit pin.
+ * - env `CLAUDE_CODE_DISABLE_AUTO_MEMORY`: real; without it the init event reports `memory_paths` (auto-memory on).
+ * - env `CLAUDE_CODE_DISABLE_CLAUDE_MDS`: real; alone it also stops CLAUDE.md loading, so it is redundant with the
+ *   empty setting sources on 2.1.353 and kept as defence in depth.
+ * `--safe-mode` is deliberately not used: the explicit set above is enough and keeps auth, model and tools untouched.
  */
 export const CLAUDE_SUBSCRIPTION_ISOLATION = {
 	flags: ["--setting-sources", "", "--disable-slash-commands", "--no-chrome"],
