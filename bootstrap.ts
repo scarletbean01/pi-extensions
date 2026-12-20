@@ -1723,6 +1723,7 @@ export default function (pi: ExtensionAPI) {
 					model: Type.Optional(Type.String({ minLength: 1 })),
 					effort: Type.Optional(Type.String({ minLength: 1 })),
 					permission_posture: Type.Optional(Type.Union([Type.Literal("scoped"), Type.Literal("bypass")])),
+					auth: Type.Optional(Type.Union([Type.Literal("subscription"), Type.Literal("api_key")])),
 					revision: Type.Optional(Type.Union([Type.Literal("fresh"), Type.Literal("resume")])),
 					inactivity_s: Type.Optional(Type.Integer({ minimum: 1 })),
 				}, { additionalProperties: false })),

@@ -485,6 +485,10 @@ function buildClaudePromptAndSystem(config: WorkerConfig, context: Parameters<No
 	return { prompt, effectiveSystemPrompt, resume };
 }
 
+function subscriptionNotRunnable(nodeId: string): string {
+	return `Node ${nodeId}: delegate [configuration]: auth "subscription" is not runnable yet; set auth to "api_key" for now`;
+}
+
 export const claudeDelegateAdapter: NodeRunnerAdapter = {
 	kind: "delegate",
 	label: "Delegate",
@@ -502,6 +506,7 @@ export const claudeDelegateAdapter: NodeRunnerAdapter = {
 			},
 			{ source: "plan_file", capabilities: { claude: CLAUDE_DELEGATE_CAPABILITIES, codex: CLAUDE_DELEGATE_CAPABILITIES, antigravity: CLAUDE_DELEGATE_CAPABILITIES } },
 		);
+		if (normalized.auth === "subscription") throw new Error(subscriptionNotRunnable(config.node_id));
 		if (normalized.args?.length) {
 			throw new Error(`Node ${config.node_id}: Claude delegate does not accept raw args`);
 		}
@@ -513,6 +518,7 @@ export const claudeDelegateAdapter: NodeRunnerAdapter = {
 	buildInvocation(config, context) {
 		const delegate = config.delegate;
 		if (!delegate) throw new Error("Missing delegate config");
+		if (delegate.auth === "subscription") throw new Error(subscriptionNotRunnable(config.node_id));
 		const policy = context.delegatePolicy;
 		if (!policy) throw new Error("Missing delegate invocation policy");
 		const env = buildClaudeEnv(context.baseEnv, delegate.passthrough_env, policy.permission_posture);

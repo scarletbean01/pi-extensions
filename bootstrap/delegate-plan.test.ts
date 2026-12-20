@@ -18,6 +18,31 @@ test("a delegate plan loads without a persona and normalizes scoped, fresh, and 
 	assert.deepEqual(node.delegate, { ...config, permission_posture: "scoped", revision: "fresh", inactivity_s: 600 });
 });
 
+test("a Claude delegate keeps an explicit Auth mode and leaves it absent when not set", () => {
+	for (const auth of ["api_key", "subscription"] as const) {
+		const [node] = normalizeAgents("graph", [{ ...assignment, delegate: { ...config, auth } }]);
+		assert.equal(node.delegate?.auth, auth);
+	}
+	const [unset] = normalizeAgents("graph", [assignment]);
+	assert.equal(Object.hasOwn(unset.delegate ?? {}, "auth"), false);
+});
+
+test("an unknown Auth mode is rejected listing the allowed values", () => {
+	assert.throws(
+		() => normalizeAgents("graph", [{ ...assignment, delegate: { ...config, auth: "oauth" } }]),
+		/delegate\.auth must be one of subscription, api_key/,
+	);
+});
+
+for (const harness of ["codex", "antigravity"] as const) {
+	test(`Auth mode on a ${harness} delegate is a validation error`, () => {
+		assert.throws(
+			() => normalizeAgents("graph", [{ ...assignment, delegate: { harness, auth: "api_key" } }]),
+			/delegate\.auth.*claude/,
+		);
+	});
+}
+
 test("delegate inactivity stays within the Node timer range", () => {
 	const plan = (inactivity_s: number) => [{ ...assignment, delegate: { ...config, inactivity_s } }];
 	assert.equal(normalizeAgents("graph", plan(2_147_483))[0].delegate?.inactivity_s, 2_147_483);
@@ -82,6 +107,17 @@ test("launch preparation runs Claude preflight and rejects missing executable or
 	}, {
 		topology: "graph", project_cwd: process.cwd(), task: "Review docs", agents: [assignment],
 	}, undefined, false), /\[configuration\].*credentials/i);
+});
+
+test("launch preparation accepts an explicit api_key Claude delegate but refuses subscription as not yet runnable", () => {
+	const prepare = (auth: "api_key" | "subscription") => preparePlan({
+		...deps,
+		preflightDelegate: () => ({ ok: true, binaryPath: "/usr/bin/claude", version: "2.1.353" }),
+	}, {
+		topology: "graph", project_cwd: process.cwd(), task: "Review docs", agents: [{ ...assignment, delegate: { ...config, auth } }],
+	}, undefined, false);
+	assert.doesNotThrow(() => prepare("api_key"));
+	assert.throws(() => prepare("subscription"), /\[configuration\].*subscription.*not runnable yet/);
 });
 
 test("delegate plan rejects required_checks on node or output_contract with a named capability reason", () => {

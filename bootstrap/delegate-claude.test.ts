@@ -234,6 +234,38 @@ test("claude preflight rejects missing executable, unsupported version, and miss
 	if (!badBedrock.ok) assert.equal(badBedrock.errorClass, "configuration");
 });
 
+const providerEnvs = {
+	"first-party API key": { env: {}, expect: { ANTHROPIC_API_KEY: "sk-ant-test-secret" } },
+	Bedrock: { env: { CLAUDE_CODE_USE_BEDROCK: "1", AWS_REGION: "us-east-1", AWS_PROFILE: "example" }, expect: { CLAUDE_CODE_USE_BEDROCK: "1", AWS_REGION: "us-east-1" } },
+	Vertex: { env: { CLAUDE_CODE_USE_VERTEX: "1", ANTHROPIC_VERTEX_PROJECT_ID: "proj", CLOUD_ML_REGION: "us-east5" }, expect: { CLAUDE_CODE_USE_VERTEX: "1", CLOUD_ML_REGION: "us-east5" } },
+	Foundry: { env: { CLAUDE_CODE_USE_FOUNDRY: "1", ANTHROPIC_FOUNDRY_RESOURCE: "res" }, expect: { CLAUDE_CODE_USE_FOUNDRY: "1", ANTHROPIC_FOUNDRY_RESOURCE: "res" } },
+} as const;
+
+for (const [label, { env, expect }] of Object.entries(providerEnvs)) {
+	test(`an explicit api_key Claude delegate launches exactly like one with no auth setting (${label})`, t => {
+		const dir = makeTempDir(t);
+		const baseEnv = { ...makeContext(dir).baseEnv, ...env };
+		const withoutAuth = claudeDelegateAdapter.buildInvocation(makeConfig(dir), makeContext(dir, { baseEnv }));
+		const base = makeConfig(dir);
+		const withApiKey = claudeDelegateAdapter.buildInvocation(
+			makeConfig(dir, { delegate: { ...base.delegate!, auth: "api_key" } }),
+			makeContext(dir, { baseEnv }),
+		);
+		assert.deepEqual(withApiKey, withoutAuth);
+		assert.ok(withApiKey.args.includes("--bare"));
+		for (const [name, value] of Object.entries(expect)) assert.equal(withApiKey.env[name], value);
+		assert.equal(checkClaudePreflight({ env: baseEnv, binaryPath: "/usr/bin/claude", versionOutput: "2.1.353 (Claude Code)" }).ok, true);
+	});
+}
+
+test("claude adapter refuses an explicit subscription delegate until it is runnable", t => {
+	const dir = makeTempDir(t);
+	const base = makeConfig(dir);
+	const config = makeConfig(dir, { delegate: { ...base.delegate!, auth: "subscription" } });
+	assert.throws(() => claudeDelegateAdapter.validateConfig(config), /\[configuration\].*subscription.*not runnable yet/);
+	assert.throws(() => claudeDelegateAdapter.buildInvocation(config, makeContext(dir)), /\[configuration\].*subscription.*not runnable yet/);
+});
+
 test("claude invocation maps scoped read-only, scoped workspace-write, bypass, resume, and scrubbed env", t => {
 	const dir = makeTempDir(t);
 
