@@ -1475,7 +1475,7 @@ export function projectFactoryMetrics(
 	};
 	let withOutcomeCount = 0;
 	const seenOutcomeInputs = new Set<string>();
-	const filteredOutcomeEntries: InputOutcomeView[] = [];
+	const filteredOutcomeEntries: FactoryMetricsOutcomeEntry[] = [];
 	for (const entry of outcomeEntries) {
 		if (!settledInputIds.has(entry.input_id)) continue;
 		if (seenOutcomeInputs.has(entry.input_id)) continue;

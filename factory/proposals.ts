@@ -256,7 +256,7 @@ function resolveEvidenceRefInRun(
 	if (prefix === "artifact") {
 		const recordedArtifacts = new Set<string>();
 		for (const entry of status.manifest.pane_manifest) {
-			const candidates: Array<{ file: string; attemptId: string }> = [
+			const candidates: Array<{ file: string; attemptId: string | undefined }> = [
 				{ file: resultPath(sessionDir, entry.instance_id), attemptId: entry.attempt_id },
 			];
 			if (status.manifest.review_plan) {

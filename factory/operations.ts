@@ -142,6 +142,7 @@ import {
 	type Update,
 	type UpdateResult,
 	type VerifyManager,
+	type FactoryBootstrapService,
 } from "./storage.ts";
 
 export {

@@ -688,11 +688,11 @@ export async function redeliverHandoff(ctx: SettlementContext, request: Redelive
 	if (!held) throw new Error("No released run holds this factory's capacity");
 	if (view.uncertainty.length > 0) {
 		const reason = `Cannot redeliver handoff while factory evidence is uncertain: ${view.uncertainty.join("; ")}`;
-		return { task_id: held.task_id, action: "retry_delivery", assessments: [], closed: reason, refused: reason };
+		return { task_id: held.task_id, action: "retry_delivery", assessments: [], closed: reason, refused: reason, next_steps: [] };
 	}
 	if (held.uncertainty && held.uncertainty.length > 0) {
 		const reason = `Cannot redeliver handoff while active attempt evidence is uncertain: ${held.uncertainty.join("; ")}`;
-		return { task_id: held.task_id, action: "retry_delivery", assessments: [], closed: reason, refused: reason };
+		return { task_id: held.task_id, action: "retry_delivery", assessments: [], closed: reason, refused: reason, next_steps: [] };
 	}
 	const check = () => {
 		request.assertAuthority?.();
