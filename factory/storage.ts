@@ -346,6 +346,8 @@ export type FactoryNodePolicySummary =
 		node_id: string;
 		harness: "claude" | "codex" | "antigravity";
 		permission_posture: "scoped" | "bypass";
+		/** Claude only; absent in a frozen definition means `api_key`. */
+		auth?: "subscription" | "api_key";
 		revision: "fresh" | "resume";
 		inactivity_s: number;
 		model?: string;
@@ -846,6 +848,7 @@ export function summarizeNodePolicies(definition: Definition): Record<string, Fa
 				node_id: agent.node.node_id,
 				harness: cfg.harness,
 				permission_posture: cfg.permission_posture,
+				...(cfg.harness === "claude" ? { auth: cfg.auth ?? "api_key" } : {}),
 				revision: cfg.revision,
 				inactivity_s: cfg.inactivity_s,
 				...(cfg.model !== undefined ? { model: cfg.model } : {}),

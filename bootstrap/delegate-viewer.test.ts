@@ -26,6 +26,8 @@ interface ViewerDelegateProjection {
 	cli_version: string | null;
 	session_id: string | null;
 	permission_posture: string;
+	auth?: string;
+	provider?: string;
 	unbounded_external_effects?: boolean;
 	error_class: string | null;
 	transcript_path: string;
@@ -40,6 +42,7 @@ interface ViewerInspectNode {
 	delegate?: {
 		harness?: string;
 		permission_posture?: string;
+		auth?: string;
 		unbounded_external_effects?: boolean;
 	};
 }
@@ -225,6 +228,8 @@ test("viewer inspect and output expose delegate posture, unbounded external effe
 			assert.equal(nodeV1.delegate?.harness, "claude");
 			assert.equal(nodeV1.delegate?.permission_posture, "scoped");
 			assert.equal(nodeV1.delegate?.unbounded_external_effects, undefined);
+			assert.equal(nodeV1.delegate?.auth, "api_key", "a definition without an Auth mode shows api_key");
+			assert.match(JSON.stringify(nodeV1.delegate), /"permission_posture":"scoped","auth":"api_key"/);
 
 			// Inspect v2 (bypass)
 			const inspectV2Res = await fetch(`${viewer.url}/api/factories/${encodeURIComponent(published.factory_id)}/inspect?version=v2`);
@@ -320,6 +325,18 @@ test("nodeOutputSnapshot projects disposition delegate evidence, legacy bypass f
 						inactivity_s: 60,
 					},
 				},
+				...["sub_ok", "cloud_ok"].map(node_id => ({
+					node_id,
+					kind: "delegate" as const,
+					sub_task: "Run claude delegate",
+					delegate: {
+						harness: "claude" as const,
+						model: "claude-sonnet-4",
+						permission_posture: "scoped" as const,
+						revision: "fresh" as const,
+						inactivity_s: 60,
+					},
+				})),
 			],
 		},
 		sessionModel,
@@ -436,6 +453,34 @@ test("nodeOutputSnapshot projects disposition delegate evidence, legacy bypass f
 		),
 	);
 
+	// Claude completions that record the Auth mode, and the cloud provider when one was active.
+	const claudeEvidence = (node: string, sha: string, extra: Partial<DelegateEvidence>): DelegateEvidence => ({
+		...scopedEvidence,
+		harness: "claude",
+		cli_version: "2.1.353",
+		transcript_path: `${node}.1.delegate.ndjson`,
+		transcript_sha256: sha,
+		...extra,
+	});
+	for (const [node, sha, extra] of [
+		["sub_ok", "3".repeat(64), { auth: "subscription" }],
+		["cloud_ok", "4".repeat(64), { auth: "api_key", provider: "bedrock" }],
+	] as const) {
+		const entry = launch.manifest.pane_manifest.find(e => e.node_id === node)!;
+		const config = readJson<WorkerConfig>(join(sessionDir, `${entry.instance_id}.config.json`));
+		atomicJson(
+			resultPath(sessionDir, entry.instance_id),
+			completionRecord(
+				config,
+				{ agent_name: entry.persona_name, node_id: node, status: "success", summary: "claude finished", detail: "Done." },
+				"sent",
+				"2026-12-14T10:02:00.000Z",
+				undefined,
+				claudeEvidence(node, sha, extra),
+			),
+		);
+	}
+
 	const reader = createViewerReader({
 		statePath,
 		coordinationPath,
@@ -443,6 +488,19 @@ test("nodeOutputSnapshot projects disposition delegate evidence, legacy bypass f
 		home: f.home,
 	});
 	const { inspection, releases } = reader.inspectLive(published.factory_id);
+
+	// Auth mode projection: recorded values pass through, older evidence reads as api_key, other harnesses carry none.
+	const projectedDelegate = (node: string) => {
+		const outcome = nodeOutputSnapshot(published.factory_id, node, inspection, releases);
+		assert.ok(isOutputResponse(outcome.body));
+		return outcome.body.attempts![0]!.delegate!;
+	};
+	assert.equal(projectedDelegate("sub_ok").auth, "subscription");
+	assert.equal(projectedDelegate("sub_ok").provider, undefined);
+	assert.equal(projectedDelegate("cloud_ok").auth, "api_key");
+	assert.equal(projectedDelegate("cloud_ok").provider, "bedrock");
+	assert.equal(projectedDelegate("failed_bypass").auth, "api_key", "older Claude evidence without the field reads as api_key");
+	assert.equal(projectedDelegate("scoped_ok").auth, undefined, "Auth mode is Claude-only");
 
 	// Failed/blocked disposition path with authentication error + legacy bypass derivation
 	const failedOutcome = nodeOutputSnapshot(published.factory_id, "failed_bypass", inspection, releases);

@@ -447,6 +447,7 @@ function projectNode(knownIds: ReadonlySet<string>, factoryId: string, version: 
 			delegate: {
 				harness: n.delegate.harness,
 				permission_posture: n.delegate.permission_posture,
+				...(n.delegate.harness === "claude" ? { auth: n.delegate.auth ?? "api_key" } : {}),
 				revision: n.delegate.revision,
 				inactivity_s: n.delegate.inactivity_s,
 				...(n.delegate.model !== undefined ? { model: n.delegate.model } : {}),

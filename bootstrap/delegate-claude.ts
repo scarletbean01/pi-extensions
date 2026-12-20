@@ -18,8 +18,8 @@ import type { NodeRunnerAdapter } from "./node-runner-contract.ts";
 import { attemptKey, attemptNumber, reviewLoopFor, reviewVerdict, type ReviewLoop } from "./review-loop.ts";
 import { errorMessage, inboundEdgesOf, type BootstrapResult, type WorkerConfig } from "./session-store.ts";
 import { formatSteeringNotesBlock } from "./steering.ts";
-import { CLAUDE_DELEGATE_CAPABILITIES, normalizeDelegateConfig } from "./delegate-config.ts";
-import { delegateRecord, tokenCount, type DelegateErrorClass, type DelegateEvidence } from "./delegate-evidence.ts";
+import { CLAUDE_DELEGATE_CAPABILITIES, normalizeDelegateConfig, type DelegateAuthMode } from "./delegate-config.ts";
+import { delegateRecord, tokenCount, type DelegateCloudProvider, type DelegateErrorClass, type DelegateEvidence } from "./delegate-evidence.ts";
 import { requireDelegateTranscripts } from "./delegate-transcript.ts";
 
 export { CLAUDE_DELEGATE_CAPABILITIES };
@@ -282,6 +282,14 @@ function buildClaudeSubscriptionEnv(baseEnv: NodeJS.ProcessEnv, passthroughEnv: 
 	Object.assign(env, CLAUDE_SUBSCRIPTION_ISOLATION.env);
 	env.GIT_TERMINAL_PROMPT = "0";
 	return env;
+}
+
+function activeClaudeProvider(env: NodeJS.ProcessEnv | undefined): DelegateCloudProvider | undefined {
+	if (!env) return undefined;
+	if (isProviderEnabled(env.CLAUDE_CODE_USE_BEDROCK)) return "bedrock";
+	if (isProviderEnabled(env.CLAUDE_CODE_USE_VERTEX)) return "vertex";
+	if (isProviderEnabled(env.CLAUDE_CODE_USE_FOUNDRY)) return "foundry";
+	return undefined;
 }
 
 function buildClaudeEnv(baseEnv: NodeJS.ProcessEnv, passthroughEnv: readonly string[] | undefined, posture: "scoped" | "bypass"): NodeJS.ProcessEnv {
@@ -653,9 +661,11 @@ export const claudeDelegateAdapter: NodeRunnerAdapter = {
 		};
 	},
 
-	openEventStream(config) {
+	openEventStream(config, invocation) {
 		const delegate = config.delegate;
 		if (!delegate) throw new Error("Missing delegate config");
+		const auth: DelegateAuthMode = delegate.auth ?? "api_key";
+		const provider = auth === "api_key" ? activeClaudeProvider(invocation?.env) : undefined;
 		const loop = reviewLoopFor(config.review_plan, config.instance_id);
 		const decision = loop?.reviewer === config.instance_id ? loop : undefined;
 
@@ -808,6 +818,8 @@ export const claudeDelegateAdapter: NodeRunnerAdapter = {
 					version: 1,
 					harness: delegate.harness,
 					permission_posture: delegate.permission_posture,
+					auth,
+					...(provider ? { provider } : {}),
 					...(delegate.permission_posture === "bypass" ? { unbounded_external_effects: true as const } : {}),
 					cli_version: cliVersion,
 					session_id: sessionId,

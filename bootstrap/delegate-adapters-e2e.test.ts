@@ -215,6 +215,17 @@ for (const harness of HARNESSES) {
 		});
 	});
 
+	e2eTest(`[${harness}] 1b. success via node-runner records the resolved Auth mode (Claude only)`, () => {
+		withDirs(`dw12-${harness}-auth-`, ({ root, binDir, sessionDir, cwd }) => {
+			installFakeHarness(binDir, harness, emitSuccessBody(harness));
+			const run = runRunner({ harness, binDir, sessionDir, cwd, root });
+			assert.equal(run.status, 0, run.stderr);
+			const evidence = readCompletion(sessionDir, run.identity).delegate_evidence;
+			assert.equal(evidence?.auth, harness === "claude" ? "api_key" : undefined);
+			assert.equal(evidence?.provider, undefined);
+		});
+	});
+
 	e2eTest(`[${harness}] 2. auth failure on exit 0 settles failure with error_class authentication`, () => {
 		withDirs(`dw12-${harness}-auth-`, ({ root, binDir, sessionDir, cwd }) => {
 			const body = harness === "claude"
@@ -702,4 +713,18 @@ test("production delegate planning succeeds with only the real harness binary an
 			);
 		});
 	}
+});
+
+e2eTest("[claude] node-runner records the active cloud provider in delegate evidence", () => {
+	withDirs("dw12-claude-provider-", ({ root, binDir, sessionDir, cwd }) => {
+		installFakeHarness(binDir, "claude", emitSuccessBody("claude"));
+		const run = runRunner({
+			harness: "claude", binDir, sessionDir, cwd, root,
+			envOverrides: { ANTHROPIC_API_KEY: undefined, CLAUDE_CODE_USE_BEDROCK: "1", AWS_REGION: "us-east-1" },
+		});
+		assert.equal(run.status, 0, run.stderr);
+		const evidence = readCompletion(sessionDir, run.identity).delegate_evidence;
+		assert.equal(evidence?.auth, "api_key");
+		assert.equal(evidence?.provider, "bedrock");
+	});
 });

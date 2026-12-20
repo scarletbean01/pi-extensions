@@ -1,4 +1,4 @@
-import type { DelegateConfig } from "./delegate-config.ts";
+import type { DelegateAuthMode, DelegateConfig } from "./delegate-config.ts";
 import { isAbsolute } from "node:path";
 
 export const DELEGATE_VERSION = 12;
@@ -10,6 +10,21 @@ export type DelegateErrorClass = typeof DELEGATE_ERROR_CLASSES[number];
 export function isDelegateErrorClass(value: unknown): value is DelegateErrorClass {
 	return DELEGATE_ERROR_CLASSES.some(errorClass => errorClass === value);
 }
+export const DELEGATE_CLOUD_PROVIDERS = ["bedrock", "vertex", "foundry"] as const;
+export type DelegateCloudProvider = typeof DELEGATE_CLOUD_PROVIDERS[number];
+
+/** Auth mode of a record. Claude evidence written before the field existed ran on an API key; other harnesses have none. */
+export function delegateEvidenceAuth(evidence: Pick<DelegateEvidence, "harness" | "auth">): DelegateAuthMode | undefined {
+	return evidence.auth ?? (evidence.harness === "claude" ? "api_key" : undefined);
+}
+
+/** Auth mode text for a record: `subscription`, `api_key`, or `api_key via <provider>`; undefined when the harness has no Auth mode. */
+export function delegateAuthLabel(evidence: Pick<DelegateEvidence, "harness" | "auth" | "provider">): string | undefined {
+	const auth = delegateEvidenceAuth(evidence);
+	if (auth === undefined) return undefined;
+	return auth === "api_key" && evidence.provider ? `api_key via ${evidence.provider}` : auth;
+}
+
 export interface DelegateEnvelope {
 	runner_kinds?: RunnerKind[];
 	runner_extensions?: typeof DELEGATE_EXTENSIONS;
@@ -32,6 +47,10 @@ export interface DelegateEvidence {
 	};
 	error_class: DelegateErrorClass | null;
 	permission_posture: DelegateConfig["permission_posture"];
+	/** Resolved Claude Auth mode the attempt ran under. Additive v1 field; older records lack it and read as `api_key`. */
+	auth?: DelegateAuthMode;
+	/** Cloud provider active for an `api_key` Claude attempt. Additive v1 field. */
+	provider?: DelegateCloudProvider;
 	/** Additive v1 flag; old bypass records may lack it. */
 	unbounded_external_effects?: true;
 }
@@ -64,6 +83,9 @@ export function checkDelegateEvidence(raw: unknown): void {
 	if (!delegateRecord(raw) || raw.version !== 1 || (raw.harness !== "claude" && raw.harness !== "codex" && raw.harness !== "antigravity") ||
 		!nullableString(raw.cli_version) || !nullableString(raw.session_id) || (raw.error_class !== null && !isDelegateErrorClass(raw.error_class)) ||
 		(raw.permission_posture !== "scoped" && raw.permission_posture !== "bypass") ||
+		(raw.auth !== undefined && raw.auth !== "subscription" && raw.auth !== "api_key") ||
+		(raw.provider !== undefined && !DELEGATE_CLOUD_PROVIDERS.some(provider => provider === raw.provider)) ||
+		(raw.provider !== undefined && raw.auth === "subscription") ||
 		(raw.unbounded_external_effects !== undefined && (raw.unbounded_external_effects !== true || raw.permission_posture !== "bypass")) ||
 		typeof raw.transcript_path !== "string" || isAbsolute(raw.transcript_path) || raw.transcript_path.split(/[\\/]/).some(part => !part || part === "." || part === "..") ||
 		typeof raw.transcript_sha256 !== "string" || !/^[a-f0-9]{64}$/.test(raw.transcript_sha256) || !delegateRecord(raw.usage)) {

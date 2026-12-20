@@ -2725,6 +2725,7 @@ test("Factory publication freezes delegate permission_posture into the definitio
 		harness: "claude",
 		model: "configured-test",
 		permission_posture: "scoped",
+		auth: "api_key",
 		revision: "fresh",
 		inactivity_s: 600,
 	});
@@ -2747,6 +2748,7 @@ test("Factory publication freezes delegate permission_posture into the definitio
 		harness: "claude",
 		model: "configured-test",
 		permission_posture: "bypass",
+		auth: "api_key",
 		revision: "fresh",
 		inactivity_s: 600,
 		unbounded_external_effects: true,

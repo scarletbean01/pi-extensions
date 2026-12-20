@@ -322,3 +322,34 @@ test("antigravity delegate report renders posture, transcript digest, cache_writ
 		assert.match(output, new RegExp(SHA_C));
 	}
 });
+
+test("run report shows the Auth mode next to the permission posture", () => {
+	for (const auth of ["subscription", "api_key"] as const) {
+		const ev = makeDelegateEvidence({ auth });
+		const entry = makeDelegateReportEntry({ delegate_evidence: ev });
+		const agent = makeDelegateAgentState({ delegate_evidence: ev });
+		for (const output of [formatReportDigest([entry]), buildMarkdownReport([entry]), formatAgentStates([agent])]) {
+			assert.match(output, new RegExp(`posture=scoped; auth=${auth}(?![\\w ])`));
+		}
+	}
+});
+
+test("run report shows the cloud provider instead of a bare api_key", () => {
+	const ev = makeDelegateEvidence({ auth: "api_key", provider: "bedrock" });
+	const entry = makeDelegateReportEntry({ delegate_evidence: ev });
+	const agent = makeDelegateAgentState({ delegate_evidence: ev });
+	for (const output of [formatReportDigest([entry]), buildMarkdownReport([entry]), formatAgentStates([agent])]) {
+		assert.match(output, /auth=api_key via bedrock/);
+	}
+});
+
+test("run report displays older Claude evidence without the field as api_key, and shows no auth for other harnesses", () => {
+	const old = makeDelegateEvidence();
+	assert.equal("auth" in old, false);
+	const entry = makeDelegateReportEntry({ delegate_evidence: old });
+	assert.match(buildMarkdownReport([entry]), /posture=scoped; auth=api_key/);
+	assert.match(formatReportDigest([entry]), /posture=scoped; auth=api_key/);
+
+	const codex = makeDelegateReportEntry({ delegate_evidence: makeDelegateEvidence({ harness: "codex" }) });
+	for (const output of [formatReportDigest([codex]), buildMarkdownReport([codex])]) assert.doesNotMatch(output, /auth=/);
+});

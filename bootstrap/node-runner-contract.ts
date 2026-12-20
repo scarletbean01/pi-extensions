@@ -130,7 +130,7 @@ export interface NodeRunnerAdapter {
 	readonly capabilities: NodeRunnerCapabilities;
 	validateConfig(config: WorkerConfig): void;
 	buildInvocation(config: WorkerConfig, context: NodeRunnerInvocationContext): NodeRunnerInvocation;
-	openEventStream?(config: WorkerConfig): NodeRunnerEventStream;
+	openEventStream?(config: WorkerConfig, invocation?: NodeRunnerInvocation): NodeRunnerEventStream;
 	buildEvidence?(config: WorkerConfig, invocation: NodeRunnerInvocation, outcome: NodeRunnerProcessOutcome): CommandEvidence | undefined;
 	classifyOutcome(
 		config: WorkerConfig,

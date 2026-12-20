@@ -102,7 +102,7 @@ function formatFactoryBinding(binding: ManagedBinding): string {
 			}
 			if (policy.kind === "delegate") {
 				const posture = policy.unbounded_external_effects ? `${policy.permission_posture}, unbounded external effects` : policy.permission_posture;
-				lines.push(`  ${nodeId}: headless delegate node (${policy.harness}, posture: ${posture}, revision: ${policy.revision})`);
+				lines.push(`  ${nodeId}: headless delegate node (${policy.harness}, posture: ${posture}${policy.auth ? `, auth: ${policy.auth}` : ""}, revision: ${policy.revision})`);
 				continue;
 			}
 			const extText = policy.extensions.mode === "isolated"

@@ -10,6 +10,7 @@ import {
 	claudeDelegateAdapter,
 } from "./delegate-claude.ts";
 import { openDelegateTranscript, supportsDelegateTranscripts } from "./delegate-transcript.ts";
+import { checkDelegateEvidence } from "./delegate-evidence.ts";
 import { probeDelegatePreflight } from "./delegate-adapters.ts";
 import type { DelegateInputs } from "./delegate-inputs.ts";
 import type { NodeRunnerInvocationContext, NodeRunnerProcessOutcome } from "./node-runner-contract.ts";
@@ -1221,4 +1222,60 @@ test("claude invocation delivers pinned factory knowledge index path without boo
 	assert.doesNotMatch(userPrompt, /\.pi\/factory-knowledge/);
 	assert.ok(sysPrompt.includes(expectedIndex));
 	assert.ok(userPrompt.includes(`Factory knowledge index: ${expectedIndex}`));
+});
+
+function finishedEvidence(config: WorkerConfig, invocationEnv?: NodeJS.ProcessEnv) {
+	const stream = invocationEnv === undefined
+		? claudeDelegateAdapter.openEventStream!(config)
+		: claudeDelegateAdapter.openEventStream!(config, { command: "claude", args: [], cwd: config.project_cwd, env: invocationEnv, stdin: "ignore", captureLimitBytes: 0 });
+	const events = [
+		{ type: "system", subtype: "init", session_id: "sess-auth", claude_code_version: "2.1.353", model: "claude-sonnet-5-5" },
+		{ type: "result", subtype: "success", is_error: false, session_id: "sess-auth", result: "Done.", usage: { input_tokens: 7, cache_read_input_tokens: 3, cache_creation_input_tokens: 2, output_tokens: 11 } },
+	];
+	for (const event of events) stream.onLine(JSON.stringify(event));
+	return stream.finish(makeOutcome(), transcriptMeta).delegateEvidence;
+}
+
+test("claude delegate evidence records the subscription Auth mode and no provider", t => {
+	const evidence = finishedEvidence(subscriptionConfig(makeTempDir(t)));
+	assert.equal(evidence?.auth, "subscription");
+	assert.equal(evidence?.provider, undefined);
+});
+
+test("claude delegate evidence records the resolved api_key Auth mode, explicit or unset", t => {
+	const dir = makeTempDir(t);
+	assert.equal(finishedEvidence(makeConfig(dir))?.auth, "api_key");
+	const explicit = makeConfig(dir, { delegate: { ...makeConfig(dir).delegate!, auth: "api_key" } });
+	assert.equal(finishedEvidence(explicit)?.auth, "api_key");
+});
+
+test("claude delegate evidence names the active cloud provider from the invocation environment", t => {
+	const dir = makeTempDir(t);
+	const providers: Array<[string, string]> = [["CLAUDE_CODE_USE_BEDROCK", "bedrock"], ["CLAUDE_CODE_USE_VERTEX", "vertex"], ["CLAUDE_CODE_USE_FOUNDRY", "foundry"]];
+	for (const [variable, provider] of providers) {
+		const evidence = finishedEvidence(makeConfig(dir), { PATH: "/usr/bin", [variable]: "1" });
+		assert.equal(evidence?.auth, "api_key");
+		assert.equal(evidence?.provider, provider);
+	}
+	assert.equal(finishedEvidence(makeConfig(dir), { PATH: "/usr/bin", ANTHROPIC_API_KEY: "sk-test" })?.provider, undefined);
+	// A subscription invocation scrubs provider switches, so none is reported.
+	const subEnv = claudeDelegateAdapter.buildInvocation(subscriptionConfig(dir), makeContext(dir, { baseEnv: { PATH: "/usr/bin", CLAUDE_CODE_USE_BEDROCK: "1" } })).env;
+	assert.equal(finishedEvidence(subscriptionConfig(dir), subEnv)?.provider, undefined);
+});
+
+test("claude delegate evidence keeps the rest of its payload unchanged", t => {
+	const evidence = finishedEvidence(subscriptionConfig(makeTempDir(t)));
+	assert.deepEqual(Object.keys(evidence!).sort(), [
+		"auth", "cli_version", "error_class", "harness", "permission_posture", "session_id", "transcript_path", "transcript_sha256", "usage", "version",
+	]);
+});
+
+test("delegate evidence validation accepts older records without auth and rejects unknown Auth mode or provider values", t => {
+	const recorded = finishedEvidence(makeConfig(makeTempDir(t)), { PATH: "/usr/bin", CLAUDE_CODE_USE_VERTEX: "1" });
+	assert.doesNotThrow(() => checkDelegateEvidence(recorded));
+	const { auth: _auth, provider: _provider, ...older } = recorded!;
+	assert.doesNotThrow(() => checkDelegateEvidence(older));
+	assert.throws(() => checkDelegateEvidence({ ...recorded, auth: "oauth" }), /malformed delegate_evidence/);
+	assert.throws(() => checkDelegateEvidence({ ...recorded, provider: "azure" }), /malformed delegate_evidence/);
+	assert.throws(() => checkDelegateEvidence({ ...recorded, auth: "subscription", provider: "bedrock" }), /malformed delegate_evidence/);
 });
