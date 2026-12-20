@@ -44,18 +44,18 @@ export interface PublicationContext {
  * predate the setting and run on `api_key`. Re-publishing it unchanged would silently move its billing, so the author must state the mode.
  */
 function assertNoSilentAuthFlip(draft: GenerateRequest, current: Definition, factoryName: string): void {
-	const legacy = new Map<string, string>();
+	const frozenApiKeyNodes = new Map<string, string>();
 	for (const entry of current.agents) {
 		const delegate = entry.node.kind === "delegate" ? entry.node.delegate : undefined;
-		if (delegate?.harness === "claude" && resolveDelegateAuth(delegate) === "api_key" && delegate.auth === undefined) legacy.set(entry.node.node_id.toLowerCase(), entry.node.node_id);
+		if (delegate?.harness === "claude" && resolveDelegateAuth(delegate) === "api_key" && delegate.auth === undefined) frozenApiKeyNodes.set(entry.node.node_id.toLowerCase(), entry.node.node_id);
 	}
 	for (const agent of draft.agents) {
-		const id = (agent.node_id ?? agent.persona ?? agent.name)?.trim();
-		const declared = id === undefined ? undefined : legacy.get(id.toLowerCase());
+		const draftNodeId = (agent.node_id ?? agent.persona ?? agent.name)?.trim();
+		const currentNodeId = draftNodeId === undefined ? undefined : frozenApiKeyNodes.get(draftNodeId.toLowerCase());
 		const delegate: unknown = agent.delegate;
-		if (declared === undefined || agent.kind !== "delegate" || !isRecord(delegate) || delegate.harness !== "claude" || delegate.auth !== undefined) continue;
+		if (currentNodeId === undefined || agent.kind !== "delegate" || !isRecord(delegate) || delegate.harness !== "claude" || delegate.auth !== undefined) continue;
 		throw new Error(
-			`Factory "${factoryName}": node "${declared}" currently runs on api_key (it was published before Auth mode existed) and omitting auth would resolve to subscription; `
+			`Factory "${factoryName}": node "${currentNodeId}" currently runs on api_key (it was published before Auth mode existed) and omitting auth would resolve to subscription; `
 			+ `state auth explicitly in the draft: "api_key" keeps the current billing path, "subscription" changes it`,
 		);
 	}

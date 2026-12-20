@@ -2,9 +2,10 @@
 import { execFileSync } from "node:child_process";
 import { lstatSync } from "node:fs";
 import { join } from "node:path";
+import type { DelegateAuthMode } from "./delegate-auth.ts";
 import type { DelegateCapabilities, DelegateConfig } from "./delegate-config.ts";
 import { checkAntigravityPreflight, antigravityDelegateAdapter, ANTIGRAVITY_DELEGATE_CAPABILITIES, type AntigravityPreflightResult } from "./delegate-antigravity.ts";
-import { checkClaudePreflight, claudeDelegateAdapter, CLAUDE_DELEGATE_CAPABILITIES, type ClaudePreflightResult } from "./delegate-claude.ts";
+import { checkClaudePreflight, claudeDelegateAdapter, CLAUDE_DELEGATE_CAPABILITIES, CLAUDE_OAUTH_TOKEN_ENV, hasPassthroughOAuthToken, isClaudeProviderEnvName, type ClaudePreflightResult } from "./delegate-claude.ts";
 import { checkCodexPreflight, codexDelegateAdapter, CODEX_DELEGATE_CAPABILITIES, type CodexPreflightResult } from "./delegate-codex.ts";
 import type { NodeRunnerAdapter } from "./node-runner-contract.ts";
 import { findExecutableOnPath } from "./host.ts";
@@ -18,7 +19,7 @@ export interface DelegatePreflightProbeInput {
 	storedAuthAvailable?: boolean;
 	authStatusOk?: boolean;
 	/** The node's Auth mode and passthrough names, for harnesses whose preflight depends on them (Claude). */
-	auth?: DelegateConfig["auth"];
+	auth?: DelegateAuthMode;
 	passthroughEnv?: readonly string[];
 	/** Raw stdout of the harness's own auth-status command (Claude `auth status`), as plain data. */
 	authStatusOutput?: string;
@@ -73,7 +74,7 @@ function probeAntigravityAuthStatus(binaryPath: string, env: NodeJS.ProcessEnv):
 function claudeAuthStatusProbeEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 	const probeEnv: NodeJS.ProcessEnv = {};
 	for (const [name, value] of Object.entries(env)) {
-		if (name.startsWith("ANTHROPIC_") || name.startsWith("CLAUDE_CODE_USE_") || name === "CLAUDE_CODE_OAUTH_TOKEN") continue;
+		if (isClaudeProviderEnvName(name) || name === CLAUDE_OAUTH_TOKEN_ENV) continue;
 		probeEnv[name] = value;
 	}
 	return probeEnv;
@@ -85,7 +86,7 @@ function claudeAuthStatusProbeEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
  */
 function probeClaudeAuthStatusOutput(binaryPath: string, env: NodeJS.ProcessEnv, settings: DelegatePreflightSettings): string | undefined {
 	if (settings.auth !== "subscription") return undefined;
-	if (settings.passthrough_env?.includes("CLAUDE_CODE_OAUTH_TOKEN") && env.CLAUDE_CODE_OAUTH_TOKEN?.trim()) return undefined;
+	if (hasPassthroughOAuthToken(env, settings.passthrough_env)) return undefined;
 	try {
 		return execFileSync(binaryPath, ["auth", "status"], {
 			encoding: "utf8",

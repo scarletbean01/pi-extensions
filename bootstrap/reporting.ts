@@ -138,7 +138,7 @@ function formatDelegateUsage(usage: DelegateEvidence["usage"]): string {
 	].join(", ");
 }
 
-function authExtras(ev: DelegateEvidence): string[] {
+function authBadgeParts(ev: DelegateEvidence): string[] {
 	const label = delegateAuthLabel(ev);
 	return label === undefined ? [] : [`auth=${label}`];
 }
@@ -149,7 +149,7 @@ function delegateEvidenceBadge(ev: DelegateEvidence): string {
 		`delegate=${ev.harness}`,
 		`cli_version=${cliVersion}`,
 		`posture=${ev.permission_posture}${isBypassDelegate(ev) ? " (unbounded external effects)" : ""}`,
-		...authExtras(ev),
+		...authBadgeParts(ev),
 		`error_class=${ev.error_class ?? "none"}`,
 		...(ev.session_id ? [`session_id=${clipSingleLine(ev.session_id, 80)}`] : []),
 		`transcript=${clipSingleLine(ev.transcript_path, 120)} (sha256=${ev.transcript_sha256})`,
@@ -163,7 +163,7 @@ function formatDelegateEvidenceLines(ev: DelegateEvidence): string[] {
 	const cliVersion = ev.cli_version === null ? "unavailable" : clipSingleLine(ev.cli_version, 80);
 	const sessionId = ev.session_id ? `; session_id=${clipSingleLine(ev.session_id, 80)}` : "";
 	return [
-		`Delegate: harness=${ev.harness}; cli_version=${cliVersion}; posture=${ev.permission_posture}${bypassNote}${authExtras(ev).map(part => `; ${part}`).join("")}${sessionId}; error_class=${ev.error_class ?? "none"}`,
+		`Delegate: harness=${ev.harness}; cli_version=${cliVersion}; posture=${ev.permission_posture}${bypassNote}${authBadgeParts(ev).map(part => `; ${part}`).join("")}${sessionId}; error_class=${ev.error_class ?? "none"}`,
 		`Transcript: ${clipSingleLine(ev.transcript_path, 120)} (sha256=${ev.transcript_sha256})`,
 		`Usage: ${formatDelegateUsage(ev.usage)}`,
 	];

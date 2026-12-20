@@ -3,6 +3,7 @@ import { closeSync, constants, existsSync, fstatSync, fsyncSync, lstatSync, mkdi
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { resolveDelegateAuth, type DelegateAuthMode } from "../bootstrap/delegate-auth.ts";
 import type { ConstraintProvenance, LearnedConstraintEntry } from "../bootstrap/constraints.ts";
 import { CONSTRAINT_PROPOSALS_TABLE_SQL, hasProposalTable, type ConstraintProposalView } from "../bootstrap/constraint-proposals.ts";
 import type { NodeAttemptCount } from "../bootstrap/contracts.ts";
@@ -347,7 +348,7 @@ export type FactoryNodePolicySummary =
 		harness: "claude" | "codex" | "antigravity";
 		permission_posture: "scoped" | "bypass";
 		/** Claude only; absent in a frozen definition means `api_key`. */
-		auth?: "subscription" | "api_key";
+		auth?: DelegateAuthMode;
 		revision: "fresh" | "resume";
 		inactivity_s: number;
 		model?: string;
@@ -843,12 +844,13 @@ export function summarizeNodePolicies(definition: Definition): Record<string, Fa
 		}
 		if (agent.node.kind === "delegate" || ("kind" in agent && agent.kind === "delegate")) {
 			const cfg = agent.node.delegate!;
+			const auth = resolveDelegateAuth(cfg);
 			out[agent.node.node_id] = {
 				kind: "delegate",
 				node_id: agent.node.node_id,
 				harness: cfg.harness,
 				permission_posture: cfg.permission_posture,
-				...(cfg.harness === "claude" ? { auth: cfg.auth ?? "api_key" } : {}),
+				...(auth ? { auth } : {}),
 				revision: cfg.revision,
 				inactivity_s: cfg.inactivity_s,
 				...(cfg.model !== undefined ? { model: cfg.model } : {}),

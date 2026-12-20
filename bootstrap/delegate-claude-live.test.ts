@@ -130,7 +130,7 @@ test("opt-in live Claude Code smoke test: minimal success, resume, and observed 
 });
 
 // ---------------------------------------------------------------------------------------------------------------
-// Opt-in live check for the `subscription` Auth mode (ADR 0018, spec "Live check"). Spends a few tiny prompts on the
+// Opt-in live check for the `subscription` Auth mode (ADR 0018). Spends a few tiny prompts on the
 // operator's own Claude login. Reads no credential file: the login is only proven through `claude auth status`.
 // ---------------------------------------------------------------------------------------------------------------
 

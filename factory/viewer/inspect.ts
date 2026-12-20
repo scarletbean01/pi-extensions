@@ -1,5 +1,6 @@
 import { basename } from "node:path";
 import type { AttentionItem, CapacityView, HeadStatus, InputDisposition, Inspection } from "../operations.ts";
+import { resolveDelegateAuth } from "../../bootstrap/delegate-auth.ts";
 import { requiredChecksOf } from "../../bootstrap/evidence.ts";
 import { inboundEdgesOf } from "../../bootstrap/session-store.ts";
 import { deletionMarkerFields } from "./sanitize.ts";
@@ -423,6 +424,7 @@ function projectNode(knownIds: ReadonlySet<string>, factoryId: string, version: 
 	];
 	const feedbackLink = decision ? nodeLink(knownIds, factoryId, version, decision.on_reject) : undefined;
 	const verifiedFeedback = feedbackLink !== undefined && "node_id" in feedbackLink;
+	const delegateAuth = isDelegate && n.delegate ? resolveDelegateAuth(n.delegate) : undefined;
 	return {
 		id,
 		anchor: `node-${id}`,
@@ -447,7 +449,7 @@ function projectNode(knownIds: ReadonlySet<string>, factoryId: string, version: 
 			delegate: {
 				harness: n.delegate.harness,
 				permission_posture: n.delegate.permission_posture,
-				...(n.delegate.harness === "claude" ? { auth: n.delegate.auth ?? "api_key" } : {}),
+				...(delegateAuth ? { auth: delegateAuth } : {}),
 				revision: n.delegate.revision,
 				inactivity_s: n.delegate.inactivity_s,
 				...(n.delegate.model !== undefined ? { model: n.delegate.model } : {}),

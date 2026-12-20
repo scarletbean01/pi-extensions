@@ -1,10 +1,10 @@
 import type { NodeRunnerCapabilities } from "./node-runner-contract.ts";
+import { DELEGATE_AUTH_MODES, resolveDelegateAuth, type DelegateAuthMode } from "./delegate-auth.ts";
 import { delegateRecord as isRecord } from "./delegate-evidence.ts";
 
 export type DelegateHarness = "claude" | "codex" | "antigravity";
 
-export const DELEGATE_AUTH_MODES = ["subscription", "api_key"] as const;
-export type DelegateAuthMode = (typeof DELEGATE_AUTH_MODES)[number];
+export { DELEGATE_AUTH_MODES, resolveDelegateAuth, type DelegateAuthMode };
 
 export interface DelegateConfig {
 	harness: DelegateHarness;
@@ -93,11 +93,6 @@ export interface DelegatePlanOptions {
 	 * leaves a missing `auth` as written so its digest and fingerprint do not change; it reads as `api_key`.
 	 */
 	provenance?: "authored" | "frozen";
-}
-
-/** The Auth mode a delegate runs under: its stored value, or `api_key` for a Claude config that predates the setting. */
-export function resolveDelegateAuth(config: Pick<DelegateConfig, "harness" | "auth">): DelegateAuthMode | undefined {
-	return config.auth ?? (config.harness === "claude" ? "api_key" : undefined);
 }
 
 const PLAN_ONLY_SETTINGS = ["args", "extra_flags", "passthrough_env"] as const;
