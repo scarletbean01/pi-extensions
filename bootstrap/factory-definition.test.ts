@@ -2725,7 +2725,7 @@ test("Factory publication freezes delegate permission_posture into the definitio
 		harness: "claude",
 		model: "configured-test",
 		permission_posture: "scoped",
-		auth: "api_key",
+		auth: "subscription",
 		revision: "fresh",
 		inactivity_s: 600,
 	});
@@ -2748,7 +2748,7 @@ test("Factory publication freezes delegate permission_posture into the definitio
 		harness: "claude",
 		model: "configured-test",
 		permission_posture: "bypass",
-		auth: "api_key",
+		auth: "subscription",
 		revision: "fresh",
 		inactivity_s: 600,
 		unbounded_external_effects: true,
@@ -2797,6 +2797,107 @@ test("Factory publication freezes delegate permission_posture into the definitio
 	assert.equal(completion.result.status, "success");
 	assert.equal(completion.delegate_evidence?.permission_posture, "bypass");
 	assert.equal(completion.delegate_evidence?.unbounded_external_effects, true);
+});
+
+function delegateFactoryFixture(t: Parameters<typeof fixture>[0]) {
+	const base = fixture(t);
+	const { root, stateDir, home, database } = base;
+	const bin = join(root, "delegate-bin");
+	mkdirSync(bin, { recursive: true });
+	installFakeDelegateHarness(bin);
+	const delegateService = new BootstrapService({
+		exec: async () => { throw new Error("headless delegate factory must not contact Host"); },
+		extensionDir: dirname(dirname(fileURLToPath(import.meta.url))),
+		stateDir,
+		home,
+		pollMs: 5,
+		env: { ...process.env, PI_BOOTSTRAP_TEST_DELEGATE: "1", PI_COMS_DIR: join(root, "coms"), PATH: `${bin}:${dirname(process.execPath)}:${process.env.PATH}` },
+	});
+	const open = () => factoryOperations(database, delegateService, undefined, { coordinationPath: join(root, "coord.sqlite") });
+	const makeDraft = (auth?: "subscription" | "api_key"): GenerateRequest => ({
+		project_cwd: base.cwd,
+		topology: "graph",
+		task: "Delegate auth version test",
+		agents: [{ kind: "delegate", node_id: "external", sub_task: "Run delegate", delegate: { harness: "claude", model: "configured-test", ...(auth ? { auth } : {}) } }],
+	});
+	/** Rewrites a retained version's definition in place, as an older release would have stored it. */
+	const rewriteVersion = (factoryId: string, version: string, mutate: (definition: { agents: Array<{ node: { delegate: Record<string, unknown> } }> }) => void) => {
+		const db = new DatabaseSync(database);
+		try {
+			const raw = db.prepare("SELECT factory_id, version, version_num, definition, digest, restored_from_version, created_at FROM factory_versions WHERE factory_id = ? AND version = ?").get(factoryId, version) as {
+				factory_id: string; version: string; version_num: number; definition: string; digest: string; restored_from_version: string | null; created_at: string;
+			};
+			const mutated = JSON.parse(raw.definition);
+			mutate(mutated);
+			const encoded = JSON.stringify(mutated);
+			const digest = sha256Hex(encoded);
+			const row = buildFactoryVersionRow({ ...raw, definition: encoded, digest });
+			db.prepare("UPDATE factory_versions SET definition = ?, digest = ?, record_digest = ? WHERE factory_id = ? AND version = ?").run(row.definition, row.digest, row.record_digest, factoryId, version);
+			db.prepare("UPDATE factories SET definition = ?, digest = ? WHERE factory_id = ?").run(encoded, digest, factoryId);
+			const rawPtr = db.prepare("SELECT factory_id, current_version, current_version_num, definition_digest, updated_at FROM factory_pointers WHERE factory_id = ?").get(factoryId) as {
+				factory_id: string; current_version: string; current_version_num: number; definition_digest: string; updated_at: string;
+			};
+			const ptr = buildFactoryPointerRow({ ...rawPtr, definition_digest: digest });
+			db.prepare("UPDATE factory_pointers SET definition_digest = ?, record_digest = ? WHERE factory_id = ?").run(ptr.definition_digest, ptr.record_digest, factoryId);
+			return digest;
+		} finally {
+			db.close();
+		}
+	};
+	return { open, makeDraft, rewriteVersion };
+}
+
+test("Factory publication always stores the resolved Auth mode explicitly and a changed Auth mode changes the digest", { skip: !supportsDelegateTranscripts() && "stub delegate requires /proc/self/fd" }, t => {
+	const { open, makeDraft } = delegateFactoryFixture(t);
+	const published = open()({ action: "publish", name: "delegate-auth", draft: makeDraft(), sessionModel });
+	const v1 = open()({ action: "inspect", factory_id: published.factory_id });
+	assert.equal(v1.definition.agents[0].node.delegate?.auth, "subscription", "an omitted Auth mode is stored as the resolved default");
+	assert.equal(v1.node_policies?.external?.auth, "subscription");
+	const v1Digest = v1.versions[0]?.digest;
+
+	const apiKey = open()({ action: "update", factory_id: published.factory_id, expected_current_version: "v1", draft: makeDraft("api_key"), sessionModel });
+	assert.notEqual(apiKey.digest, v1Digest);
+	assert.equal(open()({ action: "inspect", factory_id: published.factory_id }).definition.agents[0].node.delegate?.auth, "api_key");
+
+	const explicitSubscription = open()({ action: "update", factory_id: published.factory_id, expected_current_version: "v2", draft: makeDraft("subscription"), sessionModel });
+	assert.equal(explicitSubscription.digest, v1Digest, "stating the default explicitly is the same definition as omitting it");
+});
+
+test("a Factory version published before the Auth mode existed keeps its digest and reads as api_key", { skip: !supportsDelegateTranscripts() && "stub delegate requires /proc/self/fd" }, t => {
+	const { open, makeDraft, rewriteVersion } = delegateFactoryFixture(t);
+	const published = open()({ action: "publish", name: "delegate-legacy-auth", draft: makeDraft("api_key"), sessionModel });
+	const legacyDigest = rewriteVersion(published.factory_id, "v1", definition => { delete definition.agents[0]!.node.delegate.auth; });
+	const inspected = open()({ action: "inspect", factory_id: published.factory_id });
+	assert.equal(inspected.versions[0]?.digest, legacyDigest);
+	assert.equal(Object.hasOwn(inspected.definition.agents[0].node.delegate ?? {}, "auth"), false, "the stored definition is not rewritten");
+	assert.equal(inspected.node_policies?.external?.auth, "api_key");
+
+	// Restoring a preserved version reuses its payload verbatim, so the legacy digest and Auth mode carry over.
+	const explicit = open()({ action: "update", factory_id: published.factory_id, expected_current_version: "v1", draft: makeDraft("subscription"), sessionModel });
+	assert.equal(explicit.version, "v2", "an explicit choice is accepted");
+	const restored = open()({ action: "restore", factory_id: published.factory_id, expected_current_version: "v2", from_version: "v1" });
+	assert.equal(restored.digest, legacyDigest);
+});
+
+test("re-publishing an unchanged old blueprint is refused until the author chooses the Auth mode", { skip: !supportsDelegateTranscripts() && "stub delegate requires /proc/self/fd" }, t => {
+	const { open, makeDraft, rewriteVersion } = delegateFactoryFixture(t);
+	const published = open()({ action: "publish", name: "delegate-republish", draft: makeDraft("api_key"), sessionModel });
+	const legacyDigest = rewriteVersion(published.factory_id, "v1", definition => { delete definition.agents[0]!.node.delegate.auth; });
+	assert.throws(
+		() => open()({ action: "update", factory_id: published.factory_id, expected_current_version: "v1", draft: makeDraft(), sessionModel }),
+		/node "external".*currently runs on api_key.*would resolve to subscription.*state auth/s,
+	);
+	const unchanged = open()({ action: "inspect", factory_id: published.factory_id });
+	assert.equal(unchanged.factory.current_version, "v1", "nothing was published");
+	assert.equal(unchanged.versions[0]?.digest, legacyDigest);
+
+	const chosen = open()({ action: "update", factory_id: published.factory_id, expected_current_version: "v1", draft: makeDraft("api_key"), sessionModel });
+	assert.equal(chosen.version, "v2");
+	assert.equal(open()({ action: "inspect", factory_id: published.factory_id }).definition.agents[0].node.delegate?.auth, "api_key");
+	// A node that is new to the Factory has no old billing path to flip, so it takes the default.
+	const renamed = makeDraft();
+	(renamed.agents[0] as { node_id: string }).node_id = "other";
+	assert.equal(open()({ action: "update", factory_id: published.factory_id, expected_current_version: "v2", draft: renamed, sessionModel }).version, "v3");
 });
 
 test("Factory publication and retained-definition launch refuse bypass with pass-through credentials", { skip: !supportsDelegateTranscripts() && "stub delegate requires /proc/self/fd" }, async t => {

@@ -11,7 +11,10 @@ export interface DelegateConfig {
 	model?: string;
 	effort?: string;
 	permission_posture: "scoped" | "bypass";
-	/** Auth mode (Claude only). Absent means the pre-existing API-key behaviour until the default flips. */
+	/**
+	 * Auth mode (Claude only). Authoring always writes the resolved value; a frozen config that predates the setting
+	 * stays as written with the field absent, and `resolveDelegateAuth` reads that as `api_key`.
+	 */
 	auth?: DelegateAuthMode;
 	revision: "fresh" | "resume";
 	inactivity_s: number;
@@ -82,7 +85,19 @@ export const DELEGATE_CAPABILITIES: CapabilityRegistry = Object.freeze({
 export interface DelegatePlanOptions {
 	capabilities?: CapabilityRegistry;
 	steeringTargets?: readonly string[];
+	/** Authoring surface: which plan-only settings are allowed. */
 	source?: "plan_file" | "dispatcher";
+	/**
+	 * Provenance of the config. `authored` (new declarations and direct-run plans) resolves a missing Claude `auth` to
+	 * `subscription`. `frozen` (the default: retained definitions, persisted worker configs, adapter re-validation)
+	 * leaves a missing `auth` as written so its digest and fingerprint do not change; it reads as `api_key`.
+	 */
+	provenance?: "authored" | "frozen";
+}
+
+/** The Auth mode a delegate runs under: its stored value, or `api_key` for a Claude config that predates the setting. */
+export function resolveDelegateAuth(config: Pick<DelegateConfig, "harness" | "auth">): DelegateAuthMode | undefined {
+	return config.auth ?? (config.harness === "claude" ? "api_key" : undefined);
 }
 
 const PLAN_ONLY_SETTINGS = ["args", "extra_flags", "passthrough_env"] as const;
@@ -133,6 +148,7 @@ export function normalizeDelegateConfig(
 	}
 	const config: DelegateConfig = { harness: selected, permission_posture, revision, inactivity_s };
 	if (auth !== undefined) config.auth = auth as DelegateAuthMode;
+	else if (selected === "claude" && options.provenance === "authored") config.auth = "subscription";
 	for (const field of ["model", "effort"] as const) {
 		const value = raw[field];
 		if (value === undefined) continue;

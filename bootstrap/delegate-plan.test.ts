@@ -5,6 +5,7 @@ import { join, dirname } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { FAILURE_POLICIES, WORKSPACE_STRATEGY } from "./ownership.ts";
+import { normalizeDelegateConfig, resolveDelegateAuth } from "./delegate-config.ts";
 import { normalizeAgents, prepareFromRetainedDefinition, preparePlan, type RequestedAgent, type RetainedFactoryDefinition } from "./planning.ts";
 import { limitedDelegateAdapter } from "./test-support/delegate-adapter.ts";
 
@@ -15,16 +16,36 @@ const assignment = { node_id: "external", kind: "delegate", sub_task: "Review do
 test("a delegate plan loads without a persona and normalizes scoped, fresh, and 600 defaults", () => {
 	const [node] = normalizeAgents("graph", [assignment]);
 	assert.equal(node.kind, "delegate");
-	assert.deepEqual(node.delegate, { ...config, permission_posture: "scoped", revision: "fresh", inactivity_s: 600 });
+	assert.deepEqual(node.delegate, { ...config, permission_posture: "scoped", auth: "subscription", revision: "fresh", inactivity_s: 600 });
 });
 
-test("a Claude delegate keeps an explicit Auth mode and leaves it absent when not set", () => {
+test("a new Claude delegate declaration resolves an absent Auth mode to subscription and keeps an explicit one", () => {
 	for (const auth of ["api_key", "subscription"] as const) {
 		const [node] = normalizeAgents("graph", [{ ...assignment, delegate: { ...config, auth } }]);
 		assert.equal(node.delegate?.auth, auth);
 	}
-	const [unset] = normalizeAgents("graph", [assignment]);
-	assert.equal(Object.hasOwn(unset.delegate ?? {}, "auth"), false);
+	for (const source of ["plan_file", "dispatcher"] as const) {
+		const [unset] = normalizeAgents("graph", [assignment], undefined, { source });
+		assert.equal(unset.delegate?.auth, "subscription", `${source} authoring`);
+	}
+});
+
+test("other harnesses never resolve an Auth mode", () => {
+	for (const harness of ["codex", "antigravity"] as const) {
+		const [node] = normalizeAgents("graph", [{ ...assignment, delegate: { harness } }]);
+		assert.equal(Object.hasOwn(node.delegate ?? {}, "auth"), false);
+		assert.equal(resolveDelegateAuth(node.delegate!), undefined);
+	}
+});
+
+test("a frozen delegate config without an Auth mode is left as written and resolves to api_key", () => {
+	const frozen = { harness: "claude", model: "example", effort: "high", permission_posture: "scoped", revision: "fresh", inactivity_s: 600 };
+	const uses = { intervention: false, decision: false, parent: false };
+	const read = normalizeDelegateConfig(frozen, "external", uses, { source: "plan_file" });
+	assert.deepEqual(read, frozen);
+	assert.equal(resolveDelegateAuth(read), "api_key");
+	assert.deepEqual(normalizeDelegateConfig({ ...frozen, auth: "subscription" }, "external", uses, { source: "plan_file" }).auth, "subscription");
+	assert.equal(normalizeDelegateConfig(frozen, "external", uses, { source: "plan_file", provenance: "authored" }).auth, "subscription");
 });
 
 test("an unknown Auth mode is rejected listing the allowed values", () => {
@@ -226,6 +247,33 @@ test("retained Factory definition runs Claude preflight and rejects failure with
 		}, makeRetainedDelegateDefinition()),
 		/\[configuration\].*not found/i,
 	);
+});
+
+test("a direct-run plan without Auth mode is preflighted as subscription, a retained definition without it as api_key", () => {
+	const root = dirname(dirname(fileURLToPath(import.meta.url)));
+	const seen: unknown[] = [];
+	const preflightDelegate = (_harness: string, _env: unknown, settings?: unknown) => {
+		seen.push(settings);
+		return { ok: true as const, binaryPath: "/usr/bin/claude", version: "2.1.353" };
+	};
+	preparePlan({ ...deps, extensionDir: root, preflightDelegate }, {
+		topology: "graph", project_cwd: root, task: "Review docs", agents: [assignment],
+	}, undefined, false);
+	const retained = prepareFromRetainedDefinition({ ...deps, extensionDir: root, preflightDelegate }, { ...makeRetainedDelegateDefinition(), coms_extension: join(root, "coms.ts") });
+	assert.deepEqual(seen, [
+		{ auth: "subscription", passthrough_env: undefined },
+		{ auth: "api_key", passthrough_env: undefined },
+	]);
+	assert.equal(Object.hasOwn(retained.nodes[0].delegate ?? {}, "auth"), false, "a frozen node is not rewritten");
+});
+
+test("a retained plan keeps its delegate config byte for byte, so its fingerprint does not change", () => {
+	const root = dirname(dirname(fileURLToPath(import.meta.url)));
+	const plan = prepareFromRetainedDefinition(
+		{ ...deps, extensionDir: root, preflightDelegate: () => ({ ok: true, binaryPath: "/usr/bin/claude", version: "2.1.353" }) },
+		{ ...makeRetainedDelegateDefinition(), coms_extension: join(root, "coms.ts") },
+	);
+	assert.deepEqual(plan.nodes[0].delegate, { harness: "claude", model: "example", effort: "high", permission_posture: "scoped", revision: "fresh", inactivity_s: 600 });
 });
 
 test("retained Factory definition hands a subscription node's Auth mode and passthrough_env to the Claude preflight", () => {

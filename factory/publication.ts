@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { buildFactoryPointerRow, buildFactoryVersionRow, buildStateRow, parseVersionToken, type StoredFactory } from "../bootstrap/factory-records.ts";
-import { errorMessage } from "../bootstrap/session-store.ts";
+import { errorMessage, isRecord } from "../bootstrap/session-store.ts";
+import type { GenerateRequest } from "../bootstrap/lifecycle.ts";
+import { resolveDelegateAuth } from "../bootstrap/delegate-config.ts";
 import { validateDraftShape } from "./draft.ts";
 import { authorityMatches, requireAuthority } from "./authority.ts";
 import {
@@ -22,6 +24,7 @@ import {
 	validateToken,
 	verifyEstablishedState,
 	type CommitBoundary,
+	type Definition,
 	type Factory,
 	type FactoryBootstrapService,
 	type Publish,
@@ -34,6 +37,28 @@ export interface PublicationContext {
 	path: string;
 	bootstrap: Pick<FactoryBootstrapService, "prepareDefinition" | "prepareFromDefinition">;
 	atCommit?: CommitBoundary;
+}
+
+/**
+ * A draft that omits `auth` for a Claude delegate resolves to `subscription`, but the same node in the current version may
+ * predate the setting and run on `api_key`. Re-publishing it unchanged would silently move its billing, so the author must state the mode.
+ */
+function assertNoSilentAuthFlip(draft: GenerateRequest, current: Definition, factoryName: string): void {
+	const legacy = new Map<string, string>();
+	for (const entry of current.agents) {
+		const delegate = entry.node.kind === "delegate" ? entry.node.delegate : undefined;
+		if (delegate?.harness === "claude" && resolveDelegateAuth(delegate) === "api_key" && delegate.auth === undefined) legacy.set(entry.node.node_id.toLowerCase(), entry.node.node_id);
+	}
+	for (const agent of draft.agents) {
+		const id = (agent.node_id ?? agent.persona ?? agent.name)?.trim();
+		const declared = id === undefined ? undefined : legacy.get(id.toLowerCase());
+		const delegate: unknown = agent.delegate;
+		if (declared === undefined || agent.kind !== "delegate" || !isRecord(delegate) || delegate.harness !== "claude" || delegate.auth !== undefined) continue;
+		throw new Error(
+			`Factory "${factoryName}": node "${declared}" currently runs on api_key (it was published before Auth mode existed) and omitting auth would resolve to subscription; `
+			+ `state auth explicitly in the draft: "api_key" keeps the current billing path, "subscription" changes it`,
+		);
+	}
 }
 
 export function publishFactory(ctx: PublicationContext, request: Publish): Factory {
@@ -120,8 +145,10 @@ export function updateOrRestoreFactory(ctx: PublicationContext, request: Update 
 	const restoreFrom = request.action === "restore" ? parseVersionToken(request.from_version, "from_version").version : undefined;
 	// An update resolves a new draft exactly as publication does; a restore reuses a retained payload verbatim and never re-resolves anything.
 	let publication: { definition: string; digest: string } | undefined;
+	let updateDraft: GenerateRequest | undefined;
 	if (request.action === "update") {
 		validateDraftShape(request.draft);
+		updateDraft = request.draft;
 		const definition = JSON.stringify(bootstrap.prepareDefinition(request.draft, request.sessionModel));
 		publication = { definition, digest: digest(definition) };
 	}
@@ -155,6 +182,10 @@ export function updateOrRestoreFactory(ctx: PublicationContext, request: Update 
 			throw new Error(
 				`Factory "${factoryRow.name}" (${factoryRow.factory_id}) current version changed from ${expectedCurrent} to ${catalog.currentVersion}; inspect before retrying`,
 			);
+		}
+		if (updateDraft) {
+			const current = resolveBoundVersion(catalog, factoryRow, catalog.currentVersion);
+			if (current.definition) assertNoSilentAuthFlip(updateDraft, current.definition, factoryRow.name);
 		}
 		if (restoreFrom !== undefined) {
 			if (restoreFrom === catalog.currentVersion) {

@@ -228,8 +228,8 @@ test("viewer inspect and output expose delegate posture, unbounded external effe
 			assert.equal(nodeV1.delegate?.harness, "claude");
 			assert.equal(nodeV1.delegate?.permission_posture, "scoped");
 			assert.equal(nodeV1.delegate?.unbounded_external_effects, undefined);
-			assert.equal(nodeV1.delegate?.auth, "api_key", "a definition without an Auth mode shows api_key");
-			assert.match(JSON.stringify(nodeV1.delegate), /"permission_posture":"scoped","auth":"api_key"/);
+			assert.equal(nodeV1.delegate?.auth, "subscription", "a definition published without an Auth mode stores and shows the resolved default");
+			assert.match(JSON.stringify(nodeV1.delegate), /"permission_posture":"scoped","auth":"subscription"/);
 
 			// Inspect v2 (bypass)
 			const inspectV2Res = await fetch(`${viewer.url}/api/factories/${encodeURIComponent(published.factory_id)}/inspect?version=v2`);

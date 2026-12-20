@@ -25,7 +25,7 @@ import {
 } from "./delegate-adapters.ts";
 import { resolveStubDelegateCapabilities, STUB_DELEGATE_FLAG, stubDelegateAdapter } from "./delegate-stub.ts";
 import { requireDelegateTranscripts } from "./delegate-transcript.ts";
-import { normalizeDelegateConfig, type DelegateConfig, type DelegatePlanOptions } from "./delegate-config.ts";
+import { normalizeDelegateConfig, resolveDelegateAuth, type DelegateConfig, type DelegatePlanOptions } from "./delegate-config.ts";
 import { resolveRunnerCapabilities } from "./node-runner-capabilities.ts";
 import { validateInterventionPolicy, type InterventionPolicy } from "./intervention.ts";
 import { closedLanePlanningWarnings, validateLaneConfig, type LaneConfig } from "./lanes.ts";
@@ -697,7 +697,7 @@ export function normalizeAgents(topology: "chain" | "team" | "graph", requested:
 				intervention: raw.intervention !== undefined,
 				decision: raw.decision !== undefined,
 				parent: raw.delegation !== undefined,
-			}, delegateOptions);
+			}, { provenance: "authored", ...delegateOptions });
 			for (const setting of [...AGENT_ONLY_NODE_SETTINGS, ...COMMAND_ONLY_NODE_SETTINGS, "extra_flags", "passthrough_env"]) {
 				if (raw[setting] !== undefined) {
 					throw new Error(`Node ${nodeId}: delegate cannot declare top-level setting "${setting}"`);
@@ -1051,7 +1051,7 @@ export function preparePlan(
 				agent => agent.decision !== undefined && (agent.node_id ?? agent.persona)?.trim() === node.node_id,
 			)?.decision;
 			validateDelegateAdapterPlanConfig(entry, node, cwd, requestedDecision);
-			const preflightSettings = { auth: node.delegate.auth, passthrough_env: node.delegate.passthrough_env };
+			const preflightSettings = { auth: resolveDelegateAuth(node.delegate), passthrough_env: node.delegate.passthrough_env };
 			const preflight = deps.preflightDelegate
 				? deps.preflightDelegate(node.delegate.harness, deps.env, preflightSettings)
 				: probeDelegatePreflight(node.delegate.harness, deps.env, preflightSettings);
@@ -1881,7 +1881,7 @@ export function prepareFromRetainedDefinition(
 					parent: (node as { delegation?: unknown }).delegation !== undefined,
 				}, { source: "plan_file", capabilities: DELEGATE_HARNESS_CAPABILITIES });
 				validateDelegateAdapterPlanConfig(entry, node, cwd, retainedDecision);
-				const preflightSettings = { auth: node.delegate.auth, passthrough_env: node.delegate.passthrough_env };
+				const preflightSettings = { auth: resolveDelegateAuth(node.delegate), passthrough_env: node.delegate.passthrough_env };
 				const preflight = deps.preflightDelegate
 					? deps.preflightDelegate(node.delegate.harness, deps.env, preflightSettings)
 					: probeDelegatePreflight(node.delegate.harness, deps.env, preflightSettings);

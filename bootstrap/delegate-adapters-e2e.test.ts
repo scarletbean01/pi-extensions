@@ -36,6 +36,11 @@ function writeAtomicJson(path: string, value: unknown): void {
 const HARNESSES: readonly DelegateHarness[] = ["claude", "codex", "antigravity"];
 const RUNNER_PATH = join(import.meta.dirname, "node-runner.ts");
 
+/** These fakes sign in with an API key, so a Claude node declares `api_key`; a new plan without `auth` would run on the subscription login. */
+function apiKeyAuth(harness: string): { auth?: "api_key" } {
+	return harness === "claude" ? { auth: "api_key" } : {};
+}
+
 function fakeAuthEnv(harness: DelegateHarness): Record<string, string> {
 	if (harness === "claude") return { ANTHROPIC_API_KEY: "fake-claude-key" };
 	if (harness === "codex") return { CODEX_API_KEY: "fake-codex-key" };
@@ -459,7 +464,7 @@ console.log(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 10, 
 				task: `${harness} ${revision} loop`,
 				ready_timeout_ms: 5000,
 				agents: [
-					{ kind: "delegate", node_id: "external", sub_task: "implement", delegate: { harness, revision } },
+					{ kind: "delegate", node_id: "external", sub_task: "implement", delegate: { harness, revision, ...apiKeyAuth(harness) } },
 					{
 						kind: "command", node_id: "gate", depends_on: ["external"], command: process.execPath,
 						args: ["-e", "if (process.env.BOOTSTRAP_ATTEMPT_ID.endsWith('.1')) { console.error('revise'); process.exit(1); }"],
@@ -702,7 +707,7 @@ test("production delegate planning succeeds with only the real harness binary an
 				project_cwd: cwd,
 				task: `plan ${harness}`,
 				ready_timeout_ms: 5000,
-				agents: [{ kind: "delegate" as const, node_id: "external", sub_task: "work", delegate: { harness } }],
+				agents: [{ kind: "delegate" as const, node_id: "external", sub_task: "work", delegate: { harness, ...apiKeyAuth(harness) } }],
 			};
 			// Real production adapter planning must succeed with no bootstrap-fake-delegate on PATH.
 			assert.doesNotThrow(() => prepareDirectLaunch(makeDeps(baseEnv), request));
