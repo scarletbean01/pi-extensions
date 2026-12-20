@@ -94,7 +94,7 @@ export function createStubDelegateAdapter(options: StubDelegateAdapterOptions = 
 		capabilities: adapterCapabilities,
 		validateConfig(config) {
 			requireDelegateTranscripts();
-			normalizeDelegateConfig(config.delegate, config.node_id, { intervention: !!config.intervention, decision: config.review_plan?.loops.some(loop => loop.reviewer === config.instance_id) ?? false, parent: false }, { source: "plan_file", capabilities: { claude: adapterCapabilities, codex: adapterCapabilities } });
+			normalizeDelegateConfig(config.delegate, config.node_id, { intervention: !!config.intervention, decision: config.review_plan?.loops.some(loop => loop.reviewer === config.instance_id) ?? false, parent: false }, { source: "plan_file", capabilities: { claude: adapterCapabilities, codex: adapterCapabilities, antigravity: adapterCapabilities } });
 			if (config.delegate?.args?.length || config.delegate?.extra_flags?.length || config.delegate?.passthrough_env?.length) throw new Error("Stub delegate does not accept extra arguments or environment variables");
 		},
 		buildInvocation(config, context) {

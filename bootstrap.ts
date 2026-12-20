@@ -1709,13 +1709,13 @@ export default function (pi: ExtensionAPI) {
 			agents: Type.Optional(Type.Array(Type.Object({
 				kind: Type.Optional(Type.Union([Type.Literal("agent"), Type.Literal("command"), Type.Literal("delegate")], { description: "Defaults to agent." })),
 				delegate: Type.Optional(Type.Object({
-					harness: Type.Union([Type.Literal("claude"), Type.Literal("codex")]),
+					harness: Type.Union([Type.Literal("claude"), Type.Literal("codex"), Type.Literal("antigravity")]),
 					model: Type.Optional(Type.String({ minLength: 1 })),
 					effort: Type.Optional(Type.String({ minLength: 1 })),
 					permission_posture: Type.Optional(Type.Union([Type.Literal("scoped"), Type.Literal("bypass")])),
 					revision: Type.Optional(Type.Union([Type.Literal("fresh"), Type.Literal("resume")])),
 					inactivity_s: Type.Optional(Type.Integer({ minimum: 1 })),
-				}, { additionalProperties: false, description: "Delegate plan only; launch unavailable." })),
+				}, { additionalProperties: false })),
 				node_id: Type.Optional(Type.String({ minLength: 1, description: "Case-insensitive node ID [A-Za-z0-9_.-]; required except for agents (defaults to persona)." })),
 				persona: Type.Optional(Type.String({ minLength: 1, description: "Agent persona; case-insensitive and reusable across node IDs." })),
 				name: Type.Optional(Type.String({ minLength: 1, description: "Legacy chain/team agent persona and node ID; unique, no persona/node_id." })),

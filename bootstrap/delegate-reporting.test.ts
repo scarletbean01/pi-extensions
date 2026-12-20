@@ -289,3 +289,36 @@ test("hostile harness strings are normalized to single line, bounded, and cannot
 	assert.doesNotMatch(md, /\n### ✅ spoofed-node/);
 	assert.equal((md.match(/^Status: success$/gm) ?? []).length, 1);
 });
+
+test("antigravity delegate report renders posture, transcript digest, cache_write unavailable, and bypass flag", () => {
+	const evidence = makeDelegateEvidence({
+		harness: "antigravity",
+		cli_version: null,
+		session_id: "conv-agy-1",
+		permission_posture: "bypass",
+		unbounded_external_effects: true,
+		transcript_path: "worker.1.delegate.ndjson",
+		transcript_sha256: SHA_C,
+		usage: {
+			input_tokens: 21556,
+			cached_input_tokens: 0,
+			cache_write_tokens: null,
+			output_tokens: 4,
+			model: "Gemini Neon (Medium)",
+			model_source: "configured",
+		},
+	});
+	const entry = makeDelegateReportEntry({ delegate_evidence: evidence });
+	const agent = makeDelegateAgentState({ delegate_evidence: evidence });
+
+	for (const output of [formatReportDigest([entry]), buildMarkdownReport([entry]), formatAgentStates([agent])]) {
+		assert.match(output, /antigravity/);
+		assert.match(output, /bypass/);
+		assert.match(output, /unbounded external effects/i);
+		assert.match(output, /cache_write=unavailable/);
+		assert.match(output, /input=21556/);
+		assert.match(output, /output=4/);
+		assert.match(output, /Gemini Neon \(Medium\) \(configured\)/);
+		assert.match(output, new RegExp(SHA_C));
+	}
+});

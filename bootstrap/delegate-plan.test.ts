@@ -481,3 +481,37 @@ test("Codex direct and retained Decision planning reserve default and custom dec
 		);
 	});
 });
+
+test("antigravity planning rejects required_checks, invalid effort, raw args, disallowed extra_flags, bypass+passthrough, intervention, and parent", () => {
+	const agyDelegate = { harness: "antigravity" as const, permission_posture: "scoped" as const, revision: "fresh" as const, inactivity_s: 600 };
+	const makeReq = (nodeOverrides: Record<string, unknown> = {}, delegateOverrides: Record<string, unknown> = {}) => ({
+		topology: "graph" as const,
+		project_cwd: process.cwd(),
+		task: "antigravity plan checks",
+		agents: [{
+			kind: "delegate" as const,
+			node_id: "agy_node",
+			sub_task: "work",
+			delegate: { ...agyDelegate, ...delegateOverrides },
+			...nodeOverrides,
+		}],
+	});
+	const okDeps = {
+		...deps,
+		preflightDelegate: () => ({ ok: true as const, binaryPath: "/usr/bin/agy", version: "1.6.1" }),
+	};
+	assert.doesNotThrow(() => preparePlan(okDeps, makeReq(), undefined, false, "publication"));
+	assert.throws(() => preparePlan(okDeps, makeReq({ required_checks: ["test"] }), undefined, false, "publication"), /\[verification_evidence\]/);
+	assert.throws(() => preparePlan(okDeps, makeReq({}, { effort: "invalid" }), undefined, false, "publication"), /effort/);
+	assert.throws(() => preparePlan(okDeps, makeReq({}, { args: ["--server"] }), undefined, false, "publication"), /raw args/i);
+	assert.throws(() => preparePlan(okDeps, makeReq({}, { extra_flags: ["--server"] }), undefined, false, "publication"), /disallowed/);
+	assert.throws(() => preparePlan(okDeps, makeReq({}, { permission_posture: "bypass", passthrough_env: ["FOO"] }), undefined, false, "publication"), /bypass_with_passthrough_env/);
+	assert.throws(() => preparePlan(okDeps, makeReq({ intervention: { on_ambiguity: "ask" } }), undefined, false, "publication"), /\[direction_requests\]/);
+	assert.throws(() => preparePlan(okDeps, makeReq({ delegation: { children: [] } }), undefined, false, "publication"), /leaf-only/);
+
+	const failedPreflightDeps = {
+		...okDeps,
+		preflightDelegate: () => ({ ok: false as const, errorClass: "configuration" as const, reason: "agy is not signed in" }),
+	};
+	assert.throws(() => preparePlan(failedPreflightDeps, makeReq(), undefined, false, "publication"), /\[configuration\].*not signed in/);
+});

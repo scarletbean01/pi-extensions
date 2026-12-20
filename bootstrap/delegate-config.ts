@@ -1,7 +1,7 @@
 import type { NodeRunnerCapabilities } from "./node-runner-contract.ts";
 import { delegateRecord as isRecord } from "./delegate-evidence.ts";
 
-export type DelegateHarness = "claude" | "codex";
+export type DelegateHarness = "claude" | "codex" | "antigravity";
 
 export interface DelegateConfig {
 	harness: DelegateHarness;
@@ -51,9 +51,27 @@ export const CODEX_DELEGATE_CAPABILITIES: DelegateCapabilities = Object.freeze({
 	direct_coms_handoff: true,
 });
 
+/** Explicit static production capabilities for Antigravity CLI headless adapter.
+ * Verified live against `agy` 1.6.1 (`--json-schema` structured_output and `--conversation` resume smoke).
+ */
+export const ANTIGRAVITY_DELEGATE_CAPABILITIES: DelegateCapabilities = Object.freeze({
+	launch_mode: "headless_process",
+	local_checkout_access: "exclusive_or_shared",
+	loop_revision_mode: "resumable_session",
+	steering_notes: true,
+	direction_requests: false,
+	token_telemetry: true,
+	decision_verdicts: true,
+	external_effects: "bounded_local",
+	completion_channel: "stdout_stream",
+	native_schema_output: true,
+	direct_coms_handoff: true,
+});
+
 export const DELEGATE_CAPABILITIES: CapabilityRegistry = Object.freeze({
 	claude: CLAUDE_DELEGATE_CAPABILITIES,
 	codex: CODEX_DELEGATE_CAPABILITIES,
+	antigravity: ANTIGRAVITY_DELEGATE_CAPABILITIES,
 });
 
 export interface DelegatePlanOptions {
@@ -83,7 +101,9 @@ export function normalizeDelegateConfig(
 	}
 	const registry = options.capabilities ?? DELEGATE_CAPABILITIES;
 	const harness = raw.harness;
-	if (typeof harness !== "string" || !Object.hasOwn(registry, harness)) throw new Error(`${label}.harness must be claude or codex`);
+	if (typeof harness !== "string" || !Object.hasOwn(registry, harness)) {
+		throw new Error(`${label}.harness must be one of ${Object.keys(registry).join(", ")}`);
+	}
 	const selected = harness as DelegateHarness;
 	const caps = registry[selected];
 	const permission_posture = raw.permission_posture === undefined ? "scoped" : raw.permission_posture;

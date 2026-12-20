@@ -522,7 +522,7 @@ export const codexDelegateAdapter: NodeRunnerAdapter = {
 				decision: decisionLoop !== undefined,
 				parent: false,
 			},
-			{ source: "plan_file", capabilities: { claude: CODEX_DELEGATE_CAPABILITIES, codex: CODEX_DELEGATE_CAPABILITIES } },
+			{ source: "plan_file", capabilities: { claude: CODEX_DELEGATE_CAPABILITIES, codex: CODEX_DELEGATE_CAPABILITIES, antigravity: CODEX_DELEGATE_CAPABILITIES } },
 		);
 		if (normalized.args?.length) {
 			throw new Error(`Node ${config.node_id}: Codex delegate does not accept raw args`);

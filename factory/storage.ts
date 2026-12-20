@@ -344,7 +344,7 @@ export type FactoryNodePolicySummary =
 	| {
 		kind: "delegate";
 		node_id: string;
-		harness: "claude" | "codex";
+		harness: "claude" | "codex" | "antigravity";
 		permission_posture: "scoped" | "bypass";
 		revision: "fresh" | "resume";
 		inactivity_s: number;

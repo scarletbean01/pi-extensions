@@ -491,3 +491,138 @@ test("nodeOutputSnapshot projects disposition delegate evidence, legacy bypass f
 		model_source: null,
 	});
 });
+
+test("viewer inspect and nodeOutputSnapshot project antigravity delegate evidence (usage, error_class, transcript, bypass)", async t => {
+	const f = serviceFixture(t, ["builder"]);
+	const bin = join(f.root, "agy-viewer-bin");
+	mkdirSync(bin, { recursive: true });
+	installFakeDelegateHarness(bin);
+	const statePath = join(f.root, "factories.sqlite");
+	const coordinationPath = join(f.root, "factory-coordination.sqlite");
+	const delegateEnv = {
+		...process.env,
+		PATH: `${bin}:${dirname(process.execPath)}:${process.env.PATH ?? ""}`,
+		PI_BOOTSTRAP_TEST_DELEGATE: "1",
+		PI_COMS_DIR: join(f.root, "coms"),
+		BOOTSTRAP_SCRIPT: join(f.cwd, "script.json"),
+	};
+	const service = new BootstrapService({
+		exec: async () => { throw new Error("headless delegate factory must not contact Host"); },
+		extensionDir: dirname(dirname(fileURLToPath(import.meta.url))),
+		stateDir: f.stateDir,
+		home: f.home,
+		pollMs: 5,
+		env: delegateEnv,
+	});
+	const ops = () => factoryOperations(statePath, service, { coordinationPath });
+	const published = ops()({
+		action: "publish",
+		name: "agy-viewer-test",
+		draft: {
+			project_cwd: f.cwd,
+			topology: "graph" as const,
+			task: "Inspect antigravity viewer",
+			agents: [
+				{
+					node_id: "agy_ok",
+					kind: "delegate" as const,
+					sub_task: "Run agy",
+					delegate: {
+						harness: "antigravity" as const,
+						model: "Gemini Neon (Medium)",
+						permission_posture: "bypass" as const,
+						revision: "fresh" as const,
+						inactivity_s: 600,
+					},
+				},
+			],
+		},
+		sessionModel,
+	});
+	const authority = createManagerAuthority({ pi_session_id: "agy-viewer-mgr" });
+	ops()({ action: "resume", factory_id: published.factory_id, authority });
+	ops()({ action: "submit", factory_id: published.factory_id, reference: "agy-proj-1", brief: "Check agy projection", authority });
+	const realLaunch = service.launchFromDefinition.bind(service);
+	service.launchFromDefinition = options => realLaunch({
+		...options,
+		beforeRelease: (manifest, mark) => {
+			atomicJson(join(f.cwd, "script.json"), { sessionDir: manifest.session_dir, lines: [], exitCode: 1 });
+			return options.beforeRelease(manifest, mark);
+		},
+	});
+	const launch = await ops()({ action: "launch", factory_id: published.factory_id, authority });
+	const sessionDir = launch.manifest.session_dir;
+	const agyEntry = launch.manifest.pane_manifest.find(e => e.node_id === "agy_ok")!;
+	const deadline = Date.now() + 5000;
+	const rPath = readyPath(sessionDir, agyEntry.instance_id);
+	while (existsSync(rPath) && processAlive(parseWorkerReady(readJson(rPath))) && Date.now() < deadline) {
+		await new Promise(resolve => setTimeout(resolve, 25));
+	}
+	const shaAgy = "e".repeat(64);
+	const agyConfig = readJson<WorkerConfig>(join(sessionDir, `${agyEntry.instance_id}.config.json`));
+	const agyEvidence: DelegateEvidence = {
+		version: 1,
+		harness: "antigravity",
+		cli_version: null,
+		session_id: "conv-agy-viewer-1",
+		transcript_path: "agy_ok.1.delegate.ndjson",
+		transcript_sha256: shaAgy,
+		usage: {
+			input_tokens: 21556,
+			cached_input_tokens: 0,
+			cache_write_tokens: null,
+			output_tokens: 4,
+			model: "Gemini Neon (Medium)",
+			model_source: "configured",
+		},
+		error_class: "rate-limit",
+		permission_posture: "bypass",
+		unbounded_external_effects: true,
+	};
+	atomicJson(
+		resultPath(sessionDir, agyEntry.instance_id),
+		completionRecord(
+			agyConfig,
+			{ agent_name: agyEntry.persona_name, node_id: agyEntry.node_id, status: "failure", summary: "rate limited", detail: "rate-limit" },
+			"sent",
+			"2026-12-20T10:01:00.000Z",
+			undefined,
+			agyEvidence,
+		),
+	);
+
+	const reader = createViewerReader({
+		statePath,
+		coordinationPath,
+		env: { ...delegateEnv, PI_BOOTSTRAP_STATE_DIR: f.stateDir, PI_FACTORY_COORDINATION_DIR: f.root },
+		home: f.home,
+	});
+	const { inspection, releases } = reader.inspectLive(published.factory_id);
+	const node = inspection.definition.agents.find(entry => entry.node.node_id === "agy_ok");
+	assert.ok(node);
+	assert.equal(node.node.kind, "delegate");
+	assert.equal(node.node.delegate?.harness, "antigravity");
+	assert.equal(node.node.delegate?.permission_posture, "bypass");
+
+	const outcome = nodeOutputSnapshot(published.factory_id, "agy_ok", inspection, releases);
+	assert.equal(outcome.kind, "ok");
+	assert.ok(isOutputResponse(outcome.body));
+	const att = outcome.body.attempts?.[0];
+	assert.ok(att?.delegate, "antigravity attempt must include projected delegate evidence");
+	assert.equal(att.delegate.harness, "antigravity");
+	assert.equal(att.delegate.cli_version, null);
+	assert.equal(att.delegate.session_id, "conv-agy-viewer-1");
+	assert.equal(att.delegate.permission_posture, "bypass");
+	assert.equal(att.delegate.unbounded_external_effects, true);
+	assert.equal(att.delegate.error_class, "rate-limit");
+	assert.equal(att.delegate.transcript_path, "agy_ok.1.delegate.ndjson");
+	assert.equal(att.delegate.transcript_sha256, shaAgy);
+	assert.deepEqual(att.delegate.usage, {
+		input_tokens: 21556,
+		cached_input_tokens: 0,
+		cache_write_tokens: null,
+		output_tokens: 4,
+		model: "Gemini Neon (Medium)",
+		model_source: "configured",
+	});
+});

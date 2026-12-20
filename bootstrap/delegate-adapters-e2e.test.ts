@@ -33,13 +33,17 @@ function writeAtomicJson(path: string, value: unknown): void {
 	writeFileSync(path, `${JSON.stringify(value, null, 2)}\n`, "utf8");
 }
 
-const HARNESSES: readonly DelegateHarness[] = ["claude", "codex"];
+const HARNESSES: readonly DelegateHarness[] = ["claude", "codex", "antigravity"];
 const RUNNER_PATH = join(import.meta.dirname, "node-runner.ts");
 
 function fakeAuthEnv(harness: DelegateHarness): Record<string, string> {
-	return harness === "claude"
-		? { ANTHROPIC_API_KEY: "fake-claude-key" }
-		: { CODEX_API_KEY: "fake-codex-key" };
+	if (harness === "claude") return { ANTHROPIC_API_KEY: "fake-claude-key" };
+	if (harness === "codex") return { CODEX_API_KEY: "fake-codex-key" };
+	return {};
+}
+
+function harnessBinary(harness: DelegateHarness): string {
+	return harness === "antigravity" ? "agy" : harness;
 }
 
 function withDirs<T>(prefix: string, fn: (dirs: { root: string; binDir: string; sessionDir: string; cwd: string }) => T): T {
@@ -58,7 +62,7 @@ function withDirs<T>(prefix: string, fn: (dirs: { root: string; binDir: string; 
 }
 
 function installFakeHarness(binDir: string, harness: DelegateHarness, body: string): string {
-	const path = join(binDir, harness);
+	const path = join(binDir, harnessBinary(harness));
 	writeFileSync(path, `#!/usr/bin/env node\n${body}\n`, "utf8");
 	chmodSync(path, 0o755);
 	return path;
@@ -127,6 +131,7 @@ function runRunner(params: {
 		PI_BOOTSTRAP_TEST_DELEGATE: undefined,
 		PI_BOOTSTRAP_LIVE_CLAUDE_TEST: undefined,
 		PI_BOOTSTRAP_LIVE_CODEX_TEST: undefined,
+		PI_BOOTSTRAP_LIVE_ANTIGRAVITY_TEST: undefined,
 		...fakeAuthEnv(params.harness),
 		...params.envOverrides,
 	};
@@ -170,6 +175,13 @@ function emitSuccessBody(harness: DelegateHarness, opts?: { summary?: string; se
 console.log(JSON.stringify({ type: "system", subtype: "init", session_id: ${JSON.stringify(sessionId)}, claude_code_version: "2.1.346", model: "claude-test" }));
 console.log(JSON.stringify({ type: "result", subtype: "success", is_error: false, session_id: ${JSON.stringify(sessionId)}, result: \`${resultText}\`, usage: { input_tokens: 60, cache_read_input_tokens: 40, cache_creation_input_tokens: 5, output_tokens: 20 } }));`;
 	}
+	if (harness === "antigravity") {
+		return `${prelude}
+if (args[0] === "--version") { console.log("1.6.1"); process.exit(0); }
+if (args[0] === "login" && args[1] === "--status") { console.log("Signed in"); process.exit(0); }
+console.log(JSON.stringify({ event: "init", conversation_id: ${JSON.stringify(sessionId)}, init: { cwd: process.cwd(), permission_mode: "request-review" } }));
+console.log(JSON.stringify({ event: "result", result: { conversation_id: ${JSON.stringify(sessionId)}, status: "SUCCESS", response: \`${resultText}\\n\`, num_turns: 1, usage: { input_tokens: 60, output_tokens: 20, thinking_tokens: 0, cache_read_tokens: 40, total_tokens: 80 } } }));`;
+	}
 	return `${prelude}
 const oIdx = args.indexOf("-o");
 if (oIdx !== -1) fs.writeFileSync(args[oIdx + 1], \`${resultText}\`, "utf8");
@@ -208,7 +220,9 @@ for (const harness of HARNESSES) {
 			const body = harness === "claude"
 				? `console.log(JSON.stringify({ type: "system", subtype: "init", session_id: "s-auth", claude_code_version: "2.1.346" }));
 console.log(JSON.stringify({ type: "result", subtype: "success", is_error: true, api_error_status: 401, result: "Not logged in" }));`
-				: `console.log(JSON.stringify({ type: "thread.started", thread_id: "t-auth" }));
+				: harness === "antigravity"
+					? `console.log(JSON.stringify({ event: "result", result: { conversation_id: "a-auth", status: "ERROR", error: "401 Unauthorized: not signed in" } }));`
+					: `console.log(JSON.stringify({ type: "thread.started", thread_id: "t-auth" }));
 console.log(JSON.stringify({ type: "turn.failed", error: { message: "401 Unauthorized: invalid api key" } }));`;
 			installFakeHarness(binDir, harness, body);
 			const run = runRunner({ harness, binDir, sessionDir, cwd, root });
@@ -224,7 +238,9 @@ console.log(JSON.stringify({ type: "turn.failed", error: { message: "401 Unautho
 			const body = harness === "claude"
 				? `console.log(JSON.stringify({ type: "system", subtype: "init", session_id: "s-rate", claude_code_version: "2.1.346" }));
 console.log(JSON.stringify({ type: "result", subtype: "error_max_turns", is_error: true, api_error_status: 429, result: "Rate limited" }));`
-				: `console.log(JSON.stringify({ type: "thread.started", thread_id: "t-rate" }));
+				: harness === "antigravity"
+					? `console.log(JSON.stringify({ event: "result", result: { conversation_id: "a-rate", status: "ERROR", error: "429 Too Many Requests: rate limit exceeded" } }));`
+					: `console.log(JSON.stringify({ type: "thread.started", thread_id: "t-rate" }));
 console.log(JSON.stringify({ type: "turn.failed", error: { message: "429 Too Many Requests: rate limit exceeded" } }));`;
 			installFakeHarness(binDir, harness, body);
 			const run = runRunner({ harness, binDir, sessionDir, cwd, root });
@@ -240,7 +256,10 @@ console.log(JSON.stringify({ type: "turn.failed", error: { message: "429 Too Man
 			const body = harness === "claude"
 				? `console.log(JSON.stringify({ type: "system", subtype: "init", session_id: "s-hang", claude_code_version: "2.1.346" }));
 setTimeout(() => {}, 30000);`
-				: `console.log(JSON.stringify({ type: "thread.started", thread_id: "t-hang" }));
+				: harness === "antigravity"
+					? `console.log(JSON.stringify({ event: "init", conversation_id: "a-hang", init: {} }));
+setTimeout(() => {}, 30000);`
+					: `console.log(JSON.stringify({ type: "thread.started", thread_id: "t-hang" }));
 setTimeout(() => {}, 30000);`;
 			installFakeHarness(binDir, harness, body);
 			const run = runRunner({
@@ -276,7 +295,10 @@ setTimeout(() => {}, 30000);`;
 			const body = harness === "claude"
 				? `console.log(JSON.stringify({ type: "system", subtype: "init", session_id: "s-bad-schema", claude_code_version: "2.1.346" }));
 console.log(JSON.stringify({ type: "result", subtype: "success", is_error: false, session_id: "s-bad-schema", structured_output: { verdict: "maybe", summary: "bad verdict" }, usage: { input_tokens: 10, output_tokens: 5 } }));`
-				: `const fs = require("node:fs");
+				: harness === "antigravity"
+					? `console.log(JSON.stringify({ event: "init", conversation_id: "a-bad-schema", init: {} }));
+console.log(JSON.stringify({ event: "result", result: { conversation_id: "a-bad-schema", status: "SUCCESS", structured_output: { verdict: "maybe", summary: "bad verdict" }, usage: { input_tokens: 10, output_tokens: 5, cache_read_tokens: 0 } } }));`
+					: `const fs = require("node:fs");
 const args = process.argv.slice(2);
 const oIdx = args.indexOf("-o");
 if (oIdx !== -1) fs.writeFileSync(args[oIdx + 1], JSON.stringify({ verdict: "maybe", summary: "bad verdict" }), "utf8");
@@ -321,7 +343,7 @@ console.log(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 10, 
 			assert.equal(complete.delegate_evidence?.permission_posture, "bypass");
 			assert.equal(complete.delegate_evidence?.unbounded_external_effects, true);
 			const args = JSON.parse(readFileSync(argvLog, "utf8").trim()) as string[];
-			const expectedFlag = harness === "claude" ? "--dangerously-skip-permissions" : "--dangerously-bypass-approvals-and-sandbox";
+			const expectedFlag = harness === "codex" ? "--dangerously-bypass-approvals-and-sandbox" : "--dangerously-skip-permissions";
 			assert.ok(args.includes(expectedFlag), `expected ${expectedFlag} in ${JSON.stringify(args)}`);
 		});
 	});
@@ -387,8 +409,8 @@ console.log(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 10, 
 			rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 		});
 
-		const versionLine = harness === "claude" ? "2.1.346 (Claude Code)" : "codex-cli 0.177.4";
-		installFakeHarness(binDir, harness, `if (process.argv.includes("--version")) { console.log(${JSON.stringify(versionLine)}); process.exit(0); }\n${emitSuccessBody(harness, { sessionId: `sess-${harness}-r1`, argvLog })}`);
+		const versionLine = harness === "claude" ? "2.1.346 (Claude Code)" : harness === "antigravity" ? "1.6.1" : "codex-cli 0.177.4";
+		installFakeHarness(binDir, harness, `if (process.argv.includes("--version")) { console.log(${JSON.stringify(versionLine)}); process.exit(0); }\nif (process.argv[2] === "login" && process.argv[3] === "--status") { console.log("Signed in"); process.exit(0); }\n${emitSuccessBody(harness, { sessionId: `sess-${harness}-r1`, argvLog })}`);
 
 		const runPair = async (revision: "fresh" | "resume", taskId: string) => {
 			const storePath = join(root, `index-${revision}`);
@@ -451,6 +473,9 @@ console.log(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 10, 
 			if (harness === "claude") {
 				assert.equal(args.includes("--resume"), false);
 				assert.equal(args.includes("--no-session-persistence"), true);
+			} else if (harness === "antigravity") {
+				assert.equal(args.includes("--conversation"), false);
+				assert.equal(args.includes("--no-server"), true);
 			} else {
 				assert.equal(args[0], "exec");
 				assert.notEqual(args[1], "resume");
@@ -468,6 +493,11 @@ console.log(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 10, 
 			assert.equal(attempt2Args[attempt2Args.indexOf("--resume") + 1], `sess-${harness}-r1`);
 			assert.equal(attempt2Args[attempt2Args.indexOf("--system-prompt") + 1], attempt1Args[attempt1Args.indexOf("--system-prompt") + 1]);
 			assert.equal(attempt2Args.includes("--no-session-persistence"), false);
+		} else if (harness === "antigravity") {
+			assert.equal(attempt1Args.includes("--conversation"), false);
+			assert.equal(attempt2Args[attempt2Args.indexOf("--conversation") + 1], `sess-${harness}-r1`);
+			assert.equal(attempt1Args.includes("--no-server"), true);
+			assert.equal(attempt2Args.includes("--no-server"), true);
 		} else {
 			assert.equal(attempt1Args[0], "exec");
 			assert.notEqual(attempt1Args[1], "resume");
@@ -627,8 +657,8 @@ require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(child.pid), 
 test("production delegate planning succeeds with only the real harness binary and stub mode still requires bootstrap-fake-delegate", () => {
 	for (const harness of HARNESSES) {
 		withDirs(`dw12-plan-${harness}-`, ({ root, binDir, cwd }) => {
-			const versionLine = harness === "claude" ? "2.1.346 (Claude Code)" : "codex-cli 0.177.4";
-			installFakeHarness(binDir, harness, `if (process.argv.includes("--version")) { console.log(${JSON.stringify(versionLine)}); process.exit(0); }\nprocess.exit(0);`);
+			const versionLine = harness === "claude" ? "2.1.346 (Claude Code)" : harness === "antigravity" ? "1.6.1" : "codex-cli 0.177.4";
+			installFakeHarness(binDir, harness, `if (process.argv.includes("--version")) { console.log(${JSON.stringify(versionLine)}); process.exit(0); }\nif (process.argv[2] === "login" && process.argv[3] === "--status") { console.log("Signed in"); process.exit(0); }\nprocess.exit(0);`);
 			const noHost = () => { throw new Error("unexpected Host op"); };
 			const baseEnv: NodeJS.ProcessEnv = {
 				...process.env,

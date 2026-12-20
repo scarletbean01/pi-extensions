@@ -61,7 +61,7 @@ export function tokenCount(value: unknown): number | null {
 
 export function checkDelegateEvidence(raw: unknown): void {
 	const nullableString = (value: unknown) => value === null || (typeof value === "string" && value.length > 0);
-	if (!delegateRecord(raw) || raw.version !== 1 || (raw.harness !== "claude" && raw.harness !== "codex") ||
+	if (!delegateRecord(raw) || raw.version !== 1 || (raw.harness !== "claude" && raw.harness !== "codex" && raw.harness !== "antigravity") ||
 		!nullableString(raw.cli_version) || !nullableString(raw.session_id) || (raw.error_class !== null && !isDelegateErrorClass(raw.error_class)) ||
 		(raw.permission_posture !== "scoped" && raw.permission_posture !== "bypass") ||
 		(raw.unbounded_external_effects !== undefined && (raw.unbounded_external_effects !== true || raw.permission_posture !== "bypass")) ||

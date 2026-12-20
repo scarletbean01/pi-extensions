@@ -3,25 +3,29 @@ import { execFileSync } from "node:child_process";
 import { lstatSync } from "node:fs";
 import { join } from "node:path";
 import type { DelegateCapabilities, DelegateConfig } from "./delegate-config.ts";
+import { checkAntigravityPreflight, antigravityDelegateAdapter, ANTIGRAVITY_DELEGATE_CAPABILITIES, type AntigravityPreflightResult } from "./delegate-antigravity.ts";
 import { checkClaudePreflight, claudeDelegateAdapter, CLAUDE_DELEGATE_CAPABILITIES, type ClaudePreflightResult } from "./delegate-claude.ts";
 import { checkCodexPreflight, codexDelegateAdapter, CODEX_DELEGATE_CAPABILITIES, type CodexPreflightResult } from "./delegate-codex.ts";
 import type { NodeRunnerAdapter } from "./node-runner-contract.ts";
 import { executableOnPath } from "./host.ts";
 
-export type DelegatePreflightResult = ClaudePreflightResult | CodexPreflightResult;
+export type DelegatePreflightResult = ClaudePreflightResult | CodexPreflightResult | AntigravityPreflightResult;
 
 export interface DelegatePreflightProbeInput {
 	env: NodeJS.ProcessEnv;
 	binaryPath: string | undefined;
 	versionOutput: string | undefined;
 	storedAuthAvailable?: boolean;
+	authStatusOk?: boolean;
 }
 
 export interface DelegateHarnessEntry {
 	readonly binary: string;
 	readonly adapter: NodeRunnerAdapter;
 	readonly capabilities: DelegateCapabilities;
+	readonly scrubProbeEnv?: boolean;
 	detectStoredAuth?(env: NodeJS.ProcessEnv): boolean;
+	probeAuthStatus?(binaryPath: string, env: NodeJS.ProcessEnv): boolean;
 	checkPreflight(input: DelegatePreflightProbeInput): DelegatePreflightResult;
 }
 
@@ -35,6 +39,21 @@ export function detectCodexStoredAuth(env: NodeJS.ProcessEnv): boolean {
 	try {
 		const stat = lstatSync(join(codexHome, "auth.json"));
 		return !stat.isSymbolicLink() && stat.isFile() && stat.size > 0;
+	} catch {
+		return false;
+	}
+}
+
+function probeAntigravityAuthStatus(binaryPath: string, env: NodeJS.ProcessEnv): boolean {
+	if (typeof env.HOME !== "string" || !env.HOME.trim()) return false;
+	try {
+		execFileSync(binaryPath, ["login", "--status"], {
+			encoding: "utf8",
+			timeout: 5000,
+			stdio: ["ignore", "pipe", "pipe"],
+			env: { PATH: env.PATH ?? "", HOME: env.HOME },
+		});
+		return true;
 	} catch {
 		return false;
 	}
@@ -54,11 +73,20 @@ export const DELEGATE_HARNESS_REGISTRY: Readonly<Record<DelegateConfig["harness"
 		detectStoredAuth: detectCodexStoredAuth,
 		checkPreflight: checkCodexPreflight,
 	},
+	antigravity: {
+		binary: "agy",
+		adapter: antigravityDelegateAdapter,
+		capabilities: ANTIGRAVITY_DELEGATE_CAPABILITIES,
+		scrubProbeEnv: true,
+		probeAuthStatus: probeAntigravityAuthStatus,
+		checkPreflight: checkAntigravityPreflight,
+	},
 });
 
 export const DELEGATE_HARNESS_CAPABILITIES: Readonly<Record<DelegateConfig["harness"], DelegateCapabilities>> = Object.freeze({
 	claude: DELEGATE_HARNESS_REGISTRY.claude.capabilities,
 	codex: DELEGATE_HARNESS_REGISTRY.codex.capabilities,
+	antigravity: DELEGATE_HARNESS_REGISTRY.antigravity.capabilities,
 });
 
 export function getDelegateHarnessEntry(harness: string | undefined): DelegateHarnessEntry | undefined {
@@ -76,6 +104,9 @@ export function probeDelegatePreflight(harness: DelegateConfig["harness"], env: 
 		};
 	}
 	const binaryPath = executableOnPath(entry.binary, env);
+	const probeEnv: NodeJS.ProcessEnv = entry.scrubProbeEnv
+		? { PATH: env.PATH ?? "", ...(env.HOME !== undefined ? { HOME: env.HOME } : {}) }
+		: env;
 	let versionOutput: string | undefined;
 	if (binaryPath) {
 		try {
@@ -83,12 +114,13 @@ export function probeDelegatePreflight(harness: DelegateConfig["harness"], env: 
 				encoding: "utf8",
 				timeout: 5000,
 				stdio: ["ignore", "pipe", "pipe"],
-				env,
+				env: probeEnv,
 			}).trim();
 		} catch {
 			versionOutput = undefined;
 		}
 	}
 	const storedAuthAvailable = entry.detectStoredAuth ? entry.detectStoredAuth(env) : false;
-	return entry.checkPreflight({ env, binaryPath, versionOutput, storedAuthAvailable });
+	const authStatusOk = binaryPath && entry.probeAuthStatus ? entry.probeAuthStatus(binaryPath, env) : undefined;
+	return entry.checkPreflight({ env, binaryPath, versionOutput, storedAuthAvailable, authStatusOk });
 }

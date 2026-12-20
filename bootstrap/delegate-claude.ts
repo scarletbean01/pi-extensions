@@ -486,7 +486,7 @@ export const claudeDelegateAdapter: NodeRunnerAdapter = {
 				decision: config.review_plan?.loops.some(loop => loop.reviewer === config.instance_id) ?? false,
 				parent: false,
 			},
-			{ source: "plan_file", capabilities: { claude: CLAUDE_DELEGATE_CAPABILITIES, codex: CLAUDE_DELEGATE_CAPABILITIES } },
+			{ source: "plan_file", capabilities: { claude: CLAUDE_DELEGATE_CAPABILITIES, codex: CLAUDE_DELEGATE_CAPABILITIES, antigravity: CLAUDE_DELEGATE_CAPABILITIES } },
 		);
 		if (normalized.args?.length) {
 			throw new Error(`Node ${config.node_id}: Claude delegate does not accept raw args`);

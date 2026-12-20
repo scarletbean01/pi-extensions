@@ -1854,7 +1854,7 @@ export function prepareFromRetainedDefinition(
 					intervention: node.intervention !== undefined,
 					decision: hasDecision,
 					parent: (node as { delegation?: unknown }).delegation !== undefined,
-				}, { source: "plan_file", capabilities: { claude: stubCaps, codex: stubCaps } });
+				}, { source: "plan_file", capabilities: { claude: stubCaps, codex: stubCaps, antigravity: stubCaps } });
 			} else {
 				const entry = getDelegateHarnessEntry(node.delegate?.harness);
 				if (!entry || !node.delegate) {
