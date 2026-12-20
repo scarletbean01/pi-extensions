@@ -1,9 +1,10 @@
 /** Explicitly opt-in tracer. Never invokes a real Claude or Codex binary. */
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { enrichArtifactsWithProvenance, formatAuthoritativeBriefWithMeta, formatPeerDataSection, resolvedOutboundEdges, truncateUtf8, validateArtifactHashes, validateOutputContract, type ArtifactMetadata } from "./contracts.ts";
+import { enrichArtifactsWithProvenance, formatAuthoritativeBriefWithMeta, formatDelegateReadOnlyRecordsBlock, formatPeerDataSection, resolvedOutboundEdges, truncateUtf8, validateArtifactHashes, validateOutputContract, type ArtifactMetadata } from "./contracts.ts";
 import { requiredChecksOf } from "./evidence.ts";
 import { activeKey, sourceKey } from "./node-admission.ts";
+import { hasPinnedKnowledge } from "./knowledge.ts";
 import { attemptKey, attemptNumber, reviewLoopFor, reviewVerdict } from "./review-loop.ts";
 import { errorMessage, inboundEdgesOf, type BootstrapResult, type NodeKind } from "./session-store.ts";
 import { buildCommandEnv, discoverDeclaredArtifacts } from "./node-runner-command.ts";
@@ -106,7 +107,13 @@ export function createStubDelegateAdapter(options: StubDelegateAdapterOptions = 
 			const inputs = context.delegateInputs;
 			if (!inputs) throw new Error("Missing verified delegate inputs");
 			const { taskInput, upstreamIndex, predecessors, artifactPathsFile } = inputs;
-			const brief = formatAuthoritativeBriefWithMeta(config, taskInput, { inbound: inboundEdgesOf(config), outbound: resolvedOutboundEdges(config) }).text;
+			const brief = formatAuthoritativeBriefWithMeta(
+				config,
+				taskInput,
+				{ inbound: inboundEdgesOf(config), outbound: resolvedOutboundEdges(config) },
+				{ retrievalChannel: "file" },
+			).text;
+			const hasKnowledge = hasPinnedKnowledge(config, taskInput);
 			const loop = reviewLoopFor(config.review_plan, config.instance_id);
 			const attempt = attemptNumber(config.attempt_id);
 			const feedback = loop && attempt > 1 && loop.target === config.instance_id
@@ -157,7 +164,13 @@ export function createStubDelegateAdapter(options: StubDelegateAdapterOptions = 
 				? formatSteeringNotesBlock(context.steeringNotes, { authorityGuidance: DELEGATE_STEERING_AUTHORITY_GUIDANCE })
 				: "";
 			const prompt = [
-				`Read-only input records (do not modify):\nTask input: ${context.taskInputPath}\nUpstream index: ${context.upstreamIndexPath}\nUpstream artifact paths: ${artifactPathsFile}`,
+				formatDelegateReadOnlyRecordsBlock({
+					taskInputPath: context.taskInputPath,
+					upstreamIndexPath: context.upstreamIndexPath,
+					artifactPathsFile,
+					sessionDir: config.session_dir,
+					hasKnowledge,
+				}),
 				revisionHeader,
 				systemPrompt,
 				peerBlock ? truncateUtf8(peerBlock, 48_000).text : "",

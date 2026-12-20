@@ -10,6 +10,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { type CancelRecord } from "./cancellation.ts";
 import { type LearnedConstraintsSummary } from "./constraints.ts";
+import { type FactoryKnowledgeSummary } from "./knowledge.ts";
 import { type NodeAttemptCount } from "./contracts.ts";
 import { type BoundDirectionDefinition, type DirectionReceiver, type DirectionRequestView, type DirectionRoutingView, type requestDecisionEvidence, type StoredRequest } from "./factory-requests.ts";
 import { type SettlementObservations } from "./factory-settlement.ts";
@@ -464,7 +465,7 @@ export class BootstrapService {
 		return persistAutoReport(this.repairCleanupDeps(), taskId, cwd, signal);
 	}
 
-	async report(taskId: string, results: Array<Omit<BootstrapResult, "agent_name"> & { agent_name?: string }> | undefined, markdown: boolean, render: (results: ReportEntry[], nodeCounts?: NodeAttemptCount[], nodeCountsError?: string, learnedConstraints?: LearnedConstraintsSummary, steering?: SteeringProjection) => string, cwd?: string, signal?: AbortSignal): Promise<{ report_json: string; report_md?: string; results: ReportEntry[]; node_counts?: NodeAttemptCount[]; node_counts_error?: string; learned_constraints?: LearnedConstraintsSummary; steering?: SteeringProjection }> {
+	async report(taskId: string, results: Array<Omit<BootstrapResult, "agent_name"> & { agent_name?: string }> | undefined, markdown: boolean, render: (results: ReportEntry[], nodeCounts?: NodeAttemptCount[], nodeCountsError?: string, learnedConstraints?: LearnedConstraintsSummary, steering?: SteeringProjection, factoryKnowledge?: FactoryKnowledgeSummary) => string, cwd?: string, signal?: AbortSignal): Promise<{ report_json: string; report_md?: string; results: ReportEntry[]; node_counts?: NodeAttemptCount[]; node_counts_error?: string; learned_constraints?: LearnedConstraintsSummary; factory_knowledge?: FactoryKnowledgeSummary; steering?: SteeringProjection }> {
 		return persistReport(this.repairCleanupDeps(), taskId, results, markdown, render, cwd, signal);
 	}
 

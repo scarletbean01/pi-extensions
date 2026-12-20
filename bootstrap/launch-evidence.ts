@@ -14,6 +14,13 @@ import {
 	type LearnedConstraintsSnapshot,
 	type LearnedConstraintsSummary,
 } from "./constraints.ts";
+import {
+	readProjectKnowledge,
+	verifyPinnedFactoryKnowledge,
+	type FactoryKnowledgeSnapshot,
+	type FactoryKnowledgeSummary,
+	type LoadedFactoryKnowledge,
+} from "./knowledge.ts";
 import type { TaskInputRecord } from "./contracts.ts";
 import type { BootstrapManifest, WorkerConfig } from "./session-store.ts";
 
@@ -24,11 +31,14 @@ export interface PinnedLaunchEvidenceDescriptor {
 
 export interface LaunchTimeEvidence {
 	readonly learned_constraints?: LearnedConstraintsSnapshot;
+	readonly factory_knowledge?: FactoryKnowledgeSnapshot;
+	readonly factory_knowledge_loaded?: LoadedFactoryKnowledge;
 	readonly descriptors: readonly PinnedLaunchEvidenceDescriptor[];
 }
 
 export interface LaunchTimeEvidenceSummary {
 	readonly learned_constraints?: LearnedConstraintsSummary;
+	readonly factory_knowledge?: FactoryKnowledgeSummary;
 }
 
 /** Resolve and validate launch-time evidence during planning without mutating session or Host state. */
@@ -36,41 +46,54 @@ export function resolveLaunchTimeEvidence(params: {
 	cwd: string;
 	constraints?: ReadonlyArray<string>;
 	includeLearnedConstraints: boolean;
+	includeFactoryKnowledge?: boolean;
 }): LaunchTimeEvidence {
 	const learnedConstraints = params.includeLearnedConstraints ? readProjectConstraints(params.cwd) : undefined;
 	checkConstraintsFit(params.constraints, learnedConstraints);
+	const factoryKnowledgeLoaded = params.includeFactoryKnowledge === true ? readProjectKnowledge(params.cwd) : undefined;
+	const factoryKnowledge = factoryKnowledgeLoaded?.snapshot;
 	const descriptors: PinnedLaunchEvidenceDescriptor[] = [];
 	if (learnedConstraints) {
 		descriptors.push({ kind: "learned_constraints", digest: learnedConstraints.digest });
 	}
+	if (factoryKnowledge) {
+		descriptors.push({ kind: "factory_knowledge", digest: factoryKnowledge.digest });
+	}
 	return {
 		...(learnedConstraints ? { learned_constraints: learnedConstraints } : {}),
+		...(factoryKnowledge ? { factory_knowledge: factoryKnowledge, factory_knowledge_loaded: factoryKnowledgeLoaded } : {}),
 		descriptors,
 	};
 }
 
 /** Compact summary persisted in PlanPreview, request reservations, and immutable task inputs. */
 export function summarizeLaunchTimeEvidence(evidence: LaunchTimeEvidence): LaunchTimeEvidenceSummary {
-	if (!evidence.learned_constraints) return {};
+	if (!evidence.learned_constraints && !evidence.factory_knowledge) return {};
 	return {
-		learned_constraints: {
-			digest: evidence.learned_constraints.digest,
-			used_ids: [...evidence.learned_constraints.used_ids],
-		},
+		...(evidence.learned_constraints ? {
+			learned_constraints: {
+				digest: evidence.learned_constraints.digest,
+				used_ids: [...evidence.learned_constraints.used_ids],
+			},
+		} : {}),
+		...(evidence.factory_knowledge ? {
+			factory_knowledge: {
+				digest: evidence.factory_knowledge.digest,
+				topic_ids: [...evidence.factory_knowledge.topic_ids],
+			},
+		} : {}),
 	};
 }
 
 /** Canonical fingerprint contribution for resolved launch-time evidence. */
-export function launchTimeEvidenceFingerprintFields(evidence: LaunchTimeEvidence): {
-	learned_constraints?: LearnedConstraintsSummary;
-} {
+export function launchTimeEvidenceFingerprintFields(evidence: LaunchTimeEvidence): LaunchTimeEvidenceSummary {
 	return summarizeLaunchTimeEvidence(evidence);
 }
 
 /** Verify that the manifest about to be persisted agrees with the resolved launch-time evidence digests. */
 export function validateLaunchTimeEvidenceForLaunch(
 	evidence: LaunchTimeEvidence,
-	manifest: Pick<BootstrapManifest, "learned_constraints">,
+	manifest: Pick<BootstrapManifest, "learned_constraints" | "factory_knowledge">,
 ): void {
 	const expectedDigest = evidence.learned_constraints?.digest;
 	const actualDigest = manifest.learned_constraints?.digest;
@@ -85,26 +108,42 @@ export function validateLaunchTimeEvidenceForLaunch(
 			throw new Error("Launch-time evidence descriptor mismatch for learned_constraints");
 		}
 	}
+	const expectedKnowledgeDigest = evidence.factory_knowledge?.digest;
+	const actualKnowledgeDigest = manifest.factory_knowledge?.digest;
+	if ((expectedKnowledgeDigest ?? null) !== (actualKnowledgeDigest ?? null)) {
+		throw new Error(
+			`Launch-time evidence digest mismatch for factory_knowledge (expected ${expectedKnowledgeDigest ?? "none"}, got ${actualKnowledgeDigest ?? "none"})`,
+		);
+	}
+	if (expectedKnowledgeDigest !== undefined) {
+		const pinned = evidence.descriptors.find(item => item.kind === "factory_knowledge");
+		if (!pinned || pinned.digest !== expectedKnowledgeDigest) {
+			throw new Error("Launch-time evidence descriptor mismatch for factory_knowledge");
+		}
+	}
 }
 
 /**
  * Assert that the manifest carries digest-pinned launch-time evidence matching planning before any
  * Host starts (and never inside `beforeRelease`).
- *
- * This is the reserved seam where later memory work (e.g. P3 pinned session-dir shards) will
- * persist its launch-time evidence before Host startup. Note that in `launch.ts` this seam
- * currently sits before the launch rollback `try` block.
  */
 export function assertLaunchTimeEvidencePinned(params: {
 	evidence: LaunchTimeEvidence;
-	manifest: Pick<BootstrapManifest, "learned_constraints">;
+	manifest: Pick<BootstrapManifest, "learned_constraints" | "factory_knowledge">;
+	sessionDir?: string;
 }): void {
 	validateLaunchTimeEvidenceForLaunch(params.evidence, params.manifest);
+	if (params.manifest.factory_knowledge !== undefined) {
+		if (!params.sessionDir) {
+			throw new Error("Missing sessionDir for pinned factory_knowledge verification");
+		}
+		verifyPinnedFactoryKnowledge(params.sessionDir, params.manifest.factory_knowledge);
+	}
 }
 
 /**
- * Verify digest-pinned launch-time evidence at worker/command admission against immutable task input
- * and worker config. Currently verifies `learned_constraints` and brief constraints.
+ * Verify digest-pinned launch-time evidence at worker/command admission against immutable task input,
+ * pinned session copy, and worker config.
  */
 export function verifyLaunchTimeEvidenceAtAdmission(cfg: WorkerConfig, taskInput: TaskInputRecord | undefined): void {
 	if (cfg.learned_constraints !== undefined) {
@@ -136,5 +175,25 @@ export function verifyLaunchTimeEvidenceAtAdmission(cfg: WorkerConfig, taskInput
 		}
 	} else if (taskInput?.brief.learned_constraints !== undefined) {
 		throw new Error("Unexpected brief.learned_constraints in immutable task input");
+	}
+
+	if (cfg.factory_knowledge !== undefined) {
+		if (!taskInput) {
+			throw new Error("Missing immutable task input for factory knowledge run");
+		}
+		const fk = taskInput.brief.factory_knowledge;
+		if (!fk) {
+			throw new Error("Immutable task input is missing brief.factory_knowledge");
+		}
+		if (
+			fk.digest !== cfg.factory_knowledge.digest
+			|| fk.topic_ids.length !== cfg.factory_knowledge.topic_ids.length
+			|| fk.topic_ids.some((id, idx) => id !== cfg.factory_knowledge!.topic_ids[idx])
+		) {
+			throw new Error("Immutable task input brief.factory_knowledge does not match worker config");
+		}
+		verifyPinnedFactoryKnowledge(cfg.session_dir, cfg.factory_knowledge);
+	} else if (taskInput?.brief.factory_knowledge !== undefined) {
+		throw new Error("Unexpected brief.factory_knowledge in immutable task input");
 	}
 }

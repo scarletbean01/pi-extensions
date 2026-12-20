@@ -15,6 +15,7 @@ import {
 	type CancelIdentity, type LivenessState, type ProgressSnapshot,
 } from "./cancellation.ts";
 import { type LearnedConstraintsSummary } from "./constraints.ts";
+import { type FactoryKnowledgeSummary } from "./knowledge.ts";
 import {
 	deriveNodeAttemptCountsFromIndex, readValidatedUpstreamIndex,
 	type NodeAttemptCount, type RosterEntry,
@@ -189,6 +190,7 @@ export interface ReadOnlyReport {
 	/** Report-only per-node attempt and rollback counts derived from upstream-index.json. */
 	node_counts?: NodeAttemptCount[];
 	learned_constraints?: LearnedConstraintsSummary;
+	factory_knowledge?: FactoryKnowledgeSummary;
 	steering?: SteeringProjection;
 	manifest: BootstrapManifest;
 }
@@ -2694,6 +2696,9 @@ export function readOnlyReport(deps: ObservationDeps, taskId: string, cwd?: stri
 	const learnedConstraints = manifest.learned_constraints
 		? { digest: manifest.learned_constraints.digest, used_ids: [...manifest.learned_constraints.used_ids] }
 		: undefined;
+	const factoryKnowledge = manifest.factory_knowledge
+		? { digest: manifest.factory_knowledge.digest, topic_ids: [...manifest.factory_knowledge.topic_ids] }
+		: undefined;
 	return {
 		read_only: true,
 		complete: issues.length === 0 && status.outcome.terminal,
@@ -2707,6 +2712,7 @@ export function readOnlyReport(deps: ObservationDeps, taskId: string, cwd?: stri
 		unreported,
 		...(nodeCounts.counts ? { node_counts: nodeCounts.counts } : {}),
 		...(learnedConstraints ? { learned_constraints: learnedConstraints } : {}),
+		...(factoryKnowledge ? { factory_knowledge: factoryKnowledge } : {}),
 		...(status.steering ? { steering: status.steering } : {}),
 		manifest,
 	};

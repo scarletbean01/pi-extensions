@@ -6,8 +6,9 @@ import { createServer } from "node:net";
 import { delimiter, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildTaskInputRecord, taskInputPath } from "./contracts.ts";
+import { pinFactoryKnowledgeToSession, readProjectKnowledge } from "./knowledge.ts";
 import { BootstrapService, executableOnPath, shellQuote, type GenerateRequest } from "./lifecycle.ts";
-import { atomicJson, delay, readyPath, resultPath, type WorkerConfig } from "./session-store.ts";
+import { atomicJson, delay, KNOWLEDGE_VERSION, readyPath, resultPath, type WorkerConfig } from "./session-store.ts";
 import { createSteeringNoteRecord, readSteeringRecords, steeringClaimPath } from "./steering.ts";
 import { classifyFailure, fakeProviderExtensionSource, gate, isolatedPiEnvironment, probeCommand, runSupervised, spawnGroup, startFakeProvider, type Capability } from "./test-harness.ts";
 import { captureProviderRequest, providerRequestCapture, readProviderRequest } from "./test-support/capture-provider-request.ts";
@@ -194,13 +195,25 @@ exec ${shellQuote(pi)} --no-extensions --no-prompt-templates --no-mcp --no-conte
 	assert.deepEqual(iso.homeLeaks(), homeBeforeLaunch);
 });
 
-test("real Pi 2-node review loop sends byte-identical wire systemPrompt on attempt 1 and attempt 2, shares static prefix across personas, and delivers revision findings once", { timeout: 45_000 }, async t => {
+async function runTwoNodeReviewLoopWire(t: test.TestContext, withKnowledge: boolean): Promise<void> {
 	const iso = isolatedPiEnvironment();
 	const root = iso.root;
 	const extensionDir = dirname(dirname(fileURLToPath(import.meta.url)));
 	if (!gate(t, await probeCommand("pi", ["--no-extensions", "--version"], iso.env))) { iso.cleanup(); return; }
 	if (!gate(t, { ok: existsSync(coms), reason: `Coms extension not found at ${coms}` })) { iso.cleanup(); return; }
 	if (!comsOverride && !gate(t, await probeComsSocket(iso.comsDir))) { iso.cleanup(); return; }
+
+	let pinnedKnowledge: NonNullable<ReturnType<typeof readProjectKnowledge>> | undefined;
+	if (withKnowledge) {
+		mkdirSync(join(root, ".pi", "factory-knowledge"), { recursive: true });
+		writeFileSync(join(root, ".pi", "factory-knowledge", "arch.md"), "SECRET_LOOP_WIRE_SHARD\n", "utf8");
+		writeFileSync(join(root, ".pi", "factory-knowledge", "index.json"), JSON.stringify({
+			version: 1,
+			topics: [{ id: "arch", path: "arch.md", summary: "Architecture" }],
+		}));
+		pinnedKnowledge = readProjectKnowledge(root)!;
+		pinFactoryKnowledgeToSession(root, pinnedKnowledge, false);
+	}
 
 	const buildProvider = await startFakeProvider({
 		replies: [
@@ -219,7 +232,8 @@ test("real Pi 2-node review loop sends byte-identical wire systemPrompt on attem
 	writeFileSync(buildProviderPath, fakeProviderExtensionSource(buildProvider.baseUrl));
 	writeFileSync(reviewProviderPath, fakeProviderExtensionSource(reviewProvider.baseUrl));
 
-	const project = "bootstrap-wire-2node-loop";
+	const project = withKnowledge ? "bootstrap-wire-2node-loop-knowledge" : "bootstrap-wire-2node-loop";
+	const taskId = withKnowledge ? "wire-2node-loop-knowledge" : "wire-2node-loop";
 	const reviewPlan = {
 		max_total_attempts: 6, max_total_attempts_source: "built-in" as const, node_count: 2,
 		loops: [{ reviewer: "a2-review", target: "a1-build", members: ["a1-build", "a2-review"], field: "verdict", approve: "approve", reject: "revise", max_revisions: 2, on_exhausted: "needs_attention" as const }],
@@ -228,36 +242,43 @@ test("real Pi 2-node review loop sends byte-identical wire systemPrompt on attem
 		{ instance_id: "a1-build", node_id: "build", persona_name: "builder", step: 1, sub_task: "Build the module" },
 		{ instance_id: "a2-review", node_id: "review", persona_name: "reviewer", step: 2, sub_task: "Review the module" },
 	];
+	const knowledgeBrief = pinnedKnowledge
+		? { digest: pinnedKnowledge.snapshot.digest, topic_ids: pinnedKnowledge.snapshot.topic_ids }
+		: undefined;
 	const buildConfig: WorkerConfig = {
-		version: 5, task_id: "wire-2node-loop", token: "wire-2node-token", session_dir: root, project_cwd: root,
+		version: pinnedKnowledge ? KNOWLEDGE_VERSION : 5, task_id: taskId, token: "wire-2node-token", session_dir: root, project_cwd: root,
 		coms_dir: iso.comsDir, coms_project: project, instance_id: "a1-build", node_id: "build", persona_name: "builder", attempt_id: "a1-build.1",
 		persona: "You are the builder persona.", tools: [], task: "Ship module", goal: "Ship module", sub_task: "Build the module",
 		topology: "chain", collaboration_mode: "independent", successor: "a2-review", outbound_edges: ["a2-review"], handoff_protocol: 1,
 		startup_message: "bootstrap-start:wire-2node-token:a1-build", ready_timeout_ms: 15_000,
 		roster, review_plan: reviewPlan,
+		...(pinnedKnowledge ? { factory_knowledge: pinnedKnowledge.snapshot } : {}),
 	};
 	const reviewConfig: WorkerConfig = {
-		version: 5, task_id: "wire-2node-loop", token: "wire-2node-token", session_dir: root, project_cwd: root,
+		version: pinnedKnowledge ? KNOWLEDGE_VERSION : 5, task_id: taskId, token: "wire-2node-token", session_dir: root, project_cwd: root,
 		coms_dir: iso.comsDir, coms_project: project, instance_id: "a2-review", node_id: "review", persona_name: "reviewer", attempt_id: "a2-review.1",
 		persona: "You are the reviewer persona.", tools: [], task: "Ship module", goal: "Ship module", sub_task: "Review the module",
 		topology: "chain", collaboration_mode: "independent", predecessor: "a1-build", handoff_protocol: 1,
 		output_contract: { required_fields: ["verdict"], properties: { verdict: { type: "string", enum: ["approve", "revise"] } } },
 		startup_message: "bootstrap-start:wire-2node-token:a2-review", ready_timeout_ms: 15_000,
 		roster, review_plan: reviewPlan,
+		...(pinnedKnowledge ? { factory_knowledge: pinnedKnowledge.snapshot } : {}),
 	};
 	const buildConfigPath = join(root, "a1-build.config.json");
 	const reviewConfigPath = join(root, "a2-review.config.json");
 	atomicJson(buildConfigPath, buildConfig);
 	atomicJson(reviewConfigPath, reviewConfig);
 	atomicJson(taskInputPath(root, "a1-build.1"), buildTaskInputRecord({
-		identity: { run_id: "wire-2node-loop", node_id: "build", persona_name: "builder", attempt_id: "a1-build.1", instance_id: "a1-build" },
-		brief: { task: "Ship module", goal: "Ship module" }, assignment: { sub_task: "Build the module" }, roster,
+		identity: { run_id: taskId, node_id: "build", persona_name: "builder", attempt_id: "a1-build.1", instance_id: "a1-build" },
+		brief: { task: "Ship module", goal: "Ship module", ...(knowledgeBrief ? { factory_knowledge: knowledgeBrief } : {}) },
+		assignment: { sub_task: "Build the module" }, roster,
 	}));
 	atomicJson(taskInputPath(root, "a2-review.1"), buildTaskInputRecord({
-		identity: { run_id: "wire-2node-loop", node_id: "review", persona_name: "reviewer", attempt_id: "a2-review.1", instance_id: "a2-review" },
-		brief: { task: "Ship module", goal: "Ship module" }, assignment: { sub_task: "Review the module" }, roster,
+		identity: { run_id: taskId, node_id: "review", persona_name: "reviewer", attempt_id: "a2-review.1", instance_id: "a2-review" },
+		brief: { task: "Ship module", goal: "Ship module", ...(knowledgeBrief ? { factory_knowledge: knowledgeBrief } : {}) },
+		assignment: { sub_task: "Review the module" }, roster,
 	}));
-	atomicJson(join(root, "upstream-index.json"), { version: 2, run_id: "wire-2node-loop", updated_at: new Date().toISOString(), entries: [] });
+	atomicJson(join(root, "upstream-index.json"), { version: 2, run_id: taskId, updated_at: new Date().toISOString(), entries: [] });
 
 	const isolatedArgs = ["--no-extensions", "--no-skills", "--no-prompt-templates", "--no-mcp", "--no-context-files", "--offline", "--no-session", "--mode", "rpc"];
 	const spawnWorker = (cfg: WorkerConfig, cfgPath: string, providerPath: string) => {
@@ -406,12 +427,27 @@ test("real Pi 2-node review loop sends byte-identical wire systemPrompt on attem
 		}
 	}
 
+	if (withKnowledge) {
+		for (const [label, wire] of [["build#1", b1], ["build#2", b2], ["review#1", r1], ["review#2", r2]] as const) {
+			assert.match(wire.systemPrompt, /Factory knowledge topics/, `${label}: systemPrompt must include Factory knowledge topics directory line`);
+			assert.doesNotMatch(wire.systemPrompt, /SECRET_LOOP_WIRE_SHARD/, `${label}: systemPrompt must never include knowledge shard text`);
+		}
+	}
+
 	buildWorker.group.child.stdin.end();
 	reviewWorker.group.child.stdin.end();
 	await Promise.all([buildWorker.group.closed, reviewWorker.group.closed]);
 	assert.equal(buildWorker.group.child.exitCode, 0, buildWorker.out.stderr);
 	assert.equal(reviewWorker.group.child.exitCode, 0, reviewWorker.out.stderr);
 	assert.deepEqual(iso.homeLeaks(), []);
+}
+
+test("real Pi 2-node review loop sends byte-identical wire systemPrompt on attempt 1 and attempt 2, shares static prefix across personas, and delivers revision findings once", { timeout: 45_000 }, async t => {
+	await runTwoNodeReviewLoopWire(t, false);
+});
+
+test("real Pi 2-node review loop with pinned factory knowledge keeps wire systemPrompt and tools byte-identical across parked revisions without shard text", { timeout: 45_000 }, async t => {
+	await runTwoNodeReviewLoopWire(t, true);
 });
 
 test("isolated independent root node exposes only persona tools plus bootstrap_complete on real Pi wire payload", { timeout: 45_000 }, async t => {
@@ -430,6 +466,51 @@ test("isolated independent root node exposes only persona tools plus bootstrap_c
 		.filter((name): name is string => typeof name === "string");
 	assert.deepEqual(wireToolNames, ["read", "bootstrap_complete"]);
 	assert.doesNotMatch(systemPrompt, /bootstrap_read_input/);
+	assert.deepEqual(iso.homeLeaks(), []);
+});
+
+test("isolated independent root node with pinned factory knowledge exposes bootstrap_read_input on real Pi wire payload without shard text in systemPrompt", { timeout: 45_000 }, async t => {
+	const fixture = await setupCapture(t);
+	if (!fixture) return;
+	const { iso, config } = fixture;
+	mkdirSync(join(iso.root, ".pi", "factory-knowledge"), { recursive: true });
+	writeFileSync(join(iso.root, ".pi", "factory-knowledge", "arch.md"), "SECRET_WIRE_SHARD_CONTENT\n", "utf8");
+	writeFileSync(join(iso.root, ".pi", "factory-knowledge", "index.json"), JSON.stringify({
+		version: 1,
+		topics: [{ id: "arch", path: "arch.md", summary: "Architecture" }],
+	}));
+	const loaded = readProjectKnowledge(iso.root)!;
+	pinFactoryKnowledgeToSession(iso.sessionDir, loaded, false);
+
+	const rootWithKnowledge: WorkerConfig = {
+		...config,
+		version: KNOWLEDGE_VERSION,
+		collaboration_mode: "independent",
+		task: "Short task",
+		sub_task: "Review the patch.",
+		factory_knowledge: loaded.snapshot,
+	};
+	atomicJson(taskInputPath(iso.sessionDir, rootWithKnowledge.instance_id), buildTaskInputRecord({
+		identity: {
+			run_id: rootWithKnowledge.task_id,
+			node_id: rootWithKnowledge.node_id,
+			persona_name: rootWithKnowledge.persona_name,
+			attempt_id: rootWithKnowledge.attempt_id ?? rootWithKnowledge.instance_id,
+			instance_id: rootWithKnowledge.instance_id,
+		},
+		brief: {
+			task: "Short task",
+			factory_knowledge: { digest: loaded.snapshot.digest, topic_ids: loaded.snapshot.topic_ids },
+		},
+		assignment: { sub_task: "Review the patch." },
+	}));
+	const { payload, systemPrompt } = await captureProviderRequest(iso, rootWithKnowledge, coms);
+	const wireToolNames = ((payload as { tools?: Array<{ function?: { name?: string } }> }).tools ?? [])
+		.map(tool => tool.function?.name)
+		.filter((name): name is string => typeof name === "string");
+	assert.deepEqual(wireToolNames, ["read", "bootstrap_complete", "bootstrap_read_input"]);
+	assert.match(systemPrompt, /Factory knowledge topics/);
+	assert.doesNotMatch(systemPrompt, /SECRET_WIRE_SHARD_CONTENT/);
 	assert.deepEqual(iso.homeLeaks(), []);
 });
 

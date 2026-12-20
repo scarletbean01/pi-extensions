@@ -2,6 +2,7 @@ import { basename, relative } from "node:path";
 import { attemptNumber } from "./review-plan.ts";
 import type { NodeAttemptCount } from "./contracts.ts";
 import { formatLearnedConstraintsSummary, type LearnedConstraintsSummary } from "./constraints.ts";
+import { formatFactoryKnowledgeSummary, type FactoryKnowledgeSummary } from "./knowledge.ts";
 import { formatRiskLaneSummary } from "./lanes.ts";
 import { formatWriteScopeSummary } from "./write-scope.ts";
 import { aggregateRun, executionFromResult, type CauseRef, type ExecutionState, type RunOutcome } from "./outcomes.ts";
@@ -395,7 +396,7 @@ export function reportResultsMatchAgents(results: ReportEntry[], agents: AgentSt
 }
 
 /** Compact report digest so the dispatcher need not re-read report.json to answer the user. */
-export function formatReportDigest(results: ReportEntry[], options: { runOutcome?: string; escalation?: ReportEscalationSummary; nodeCounts?: NodeAttemptCount[]; nodeCountsError?: string; learnedConstraints?: LearnedConstraintsSummary; steering?: SteeringProjection; omitResults?: boolean } = {}): string {
+export function formatReportDigest(results: ReportEntry[], options: { runOutcome?: string; escalation?: ReportEscalationSummary; nodeCounts?: NodeAttemptCount[]; nodeCountsError?: string; learnedConstraints?: LearnedConstraintsSummary; factoryKnowledge?: FactoryKnowledgeSummary; steering?: SteeringProjection; omitResults?: boolean } = {}): string {
 	const { counts, notExecuted, names, cancelledAfterCompleted, outcome, attention } = tally(results);
 	const escalation = options.escalation ?? results.find(result => result.review_history?.escalation)?.review_history?.escalation;
 	const escalationLine = formatEscalationStatus(escalation);
@@ -405,6 +406,7 @@ export function formatReportDigest(results: ReportEntry[], options: { runOutcome
 		...(options.omitResults ? [] : [options.runOutcome ?? `Run outcome: ${outcome}.`]),
 		...(includeEscalationLine && !options.omitResults ? [escalationLine!] : []),
 		...(options.learnedConstraints ? [`Learned constraints: ${formatLearnedConstraintsSummary(options.learnedConstraints)}`] : []),
+		...(options.factoryKnowledge ? [`Factory knowledge: ${formatFactoryKnowledgeSummary(options.factoryKnowledge)}`] : []),
 		...(options.steering ? [formatSteeringProjection(options.steering)] : []),
 		...results.flatMap(result => {
 			const undelivered = result.undelivered_edges?.length ? ` [undelivered: ${result.undelivered_edges.map(edge => `${edge.destination} — ${clip(edge.reason, 120)}`).join("; ")}]` : "";
@@ -430,7 +432,7 @@ export function formatReportDigest(results: ReportEntry[], options: { runOutcome
 	].join("\n");
 }
 
-export function buildMarkdownReport(results: ReportEntry[], nodeCounts?: NodeAttemptCount[], nodeCountsError?: string, learnedConstraints?: LearnedConstraintsSummary, steering?: SteeringProjection): string {
+export function buildMarkdownReport(results: ReportEntry[], nodeCounts?: NodeAttemptCount[], nodeCountsError?: string, learnedConstraints?: LearnedConstraintsSummary, steering?: SteeringProjection, factoryKnowledge?: FactoryKnowledgeSummary): string {
 	const lines = ["# Bootstrap Results", ""];
 	const escalationLine = formatEscalationStatus(results.find(result => result.review_history?.escalation)?.review_history?.escalation);
 	if (escalationLine) {
@@ -438,6 +440,9 @@ export function buildMarkdownReport(results: ReportEntry[], nodeCounts?: NodeAtt
 	}
 	if (learnedConstraints) {
 		lines.push(`Learned constraints: ${formatLearnedConstraintsSummary(learnedConstraints)}`, "");
+	}
+	if (factoryKnowledge) {
+		lines.push(`Factory knowledge: ${formatFactoryKnowledgeSummary(factoryKnowledge)}`, "");
 	}
 	if (steering) lines.push("## Steering notes", "", formatSteeringProjection(steering), "");
 	const { counts, notExecuted, cancelledAfterCompleted, outcome, attention } = tally(results);
@@ -613,6 +618,7 @@ export function formatPlan(plan: PlanPreview, width = 100): string {
 		...(plan.acceptance_criteria?.length ? [`  acceptance_criteria: ${clip(plan.acceptance_criteria.join("; "), 200)}`] : []),
 		...(plan.constraints?.length ? [`  constraints: ${clip(plan.constraints.join("; "), 200)}`] : []),
 		...(plan.learned_constraints ? [`  learned_constraints: ${formatLearnedConstraintsSummary(plan.learned_constraints)}`] : []),
+		...(plan.factory_knowledge ? [`  factory_knowledge: ${formatFactoryKnowledgeSummary(plan.factory_knowledge)}`] : []),
 		...(plan.ownership_conflicts.length ? [`  ownership_conflicts: ${plan.ownership_conflicts.map(formatConflict).join("; ")}`] : []),
 		...(plan.cleanup ? [`  cleanup: ${plan.cleanup}${plan.cleanup === "on_success" ? ` (settle window ${plan.cleanup_settle_ms}ms)` : ""}`] : []),
 		...(plan.max_total_attempts !== undefined ? [`  max_total_attempts: ${plan.max_total_attempts} (${plan.max_total_attempts_source})`] : []),

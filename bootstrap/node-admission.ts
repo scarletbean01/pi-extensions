@@ -257,7 +257,7 @@ export function verifyStandaloneTaskInput(cfg: WorkerConfig): TaskInputRecord | 
 	const inputFile = taskInputPath(cfg.session_dir, inputKey);
 	assertNoSymlinkPath(inputFile);
 	if (!pathEntryExists(inputFile)) {
-		if (cfg.learned_constraints !== undefined) {
+		if (cfg.learned_constraints !== undefined || cfg.factory_knowledge !== undefined) {
 			throw new Error(`Missing immutable task input: ${inputFile}`);
 		}
 		return undefined;

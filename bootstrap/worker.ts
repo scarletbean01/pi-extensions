@@ -2093,7 +2093,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 					recordFailure(`Task input validation failed: ${errorMessage(error)}`, incoming);
 					ctx.shutdown(); return;
 				}
-			} else if (config.learned_constraints !== undefined) {
+			} else if (config.learned_constraints !== undefined || config.factory_knowledge !== undefined) {
 				ctx.abort();
 				recordFailure(`Task input validation failed: Missing immutable task input: ${inputFile}`, incoming);
 				ctx.shutdown(); return;
@@ -3613,12 +3613,13 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 	pi.registerTool({
 		name: "bootstrap_read_input",
 		label: "Bootstrap Read Input",
-		description: "Read bounded slices of immutable task input, the upstream-results index, an earlier node or attempt's full result, or a verified upstream file artifact.",
+		description: "Read bounded slices of immutable task input, the upstream-results index, an earlier node or attempt's full result, a verified upstream file artifact, or a pinned factory-knowledge topic.",
 		parameters: Type.Object({
-			kind: Type.Union([Type.Literal("task_input"), Type.Literal("upstream_index"), Type.Literal("result"), Type.Literal("artifact")]),
+			kind: Type.Union([Type.Literal("task_input"), Type.Literal("upstream_index"), Type.Literal("result"), Type.Literal("artifact"), Type.Literal("knowledge")]),
 			attempt_id: Type.Optional(Type.String({ description: "Select a specific earlier attempt for kind=result" })),
 			node_id: Type.Optional(Type.String({ description: "node_id or instance_id (required for result; optional for artifact hash check)" })),
 			path: Type.Optional(Type.String({ description: "Path relative to project_cwd (required for artifact)" })),
+			topic: Type.Optional(Type.String({ description: "Knowledge topic ID (required for kind=knowledge)" })),
 			offset: Type.Optional(Type.Integer({ minimum: 0, description: "UTF-8 byte offset (default 0)" })),
 			max_bytes: Type.Optional(Type.Integer({ minimum: 1, maximum: 65536, description: "Max bytes to return (default 32768, max 65536)" })),
 		}),
@@ -3634,6 +3635,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 					node_id: params.node_id,
 					attempt_id: params.attempt_id,
 					path: params.path,
+					topic: params.topic,
 					offset: params.offset,
 					max_bytes: params.max_bytes,
 				});

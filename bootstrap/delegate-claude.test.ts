@@ -824,3 +824,28 @@ test("bounded transcript framing keeps full NDJSON on disk while failing closed 
 	assert.equal(truncOut.result.status, "failure");
 	assert.equal(truncOut.delegateEvidence?.error_class, "protocol");
 });
+
+test("claude invocation delivers pinned factory knowledge index path without bootstrap_read_input", t => {
+	const dir = makeTempDir(t);
+	const cfg = makeConfig(dir, {
+		factory_knowledge: {
+			version: 1,
+			digest: "a".repeat(64),
+			topic_ids: ["arch", "api"],
+			topics: [
+				{ id: "arch", path: "arch.md", sha256: "b".repeat(64), bytes: 12 },
+				{ id: "api", path: "api.md", sha256: "c".repeat(64), bytes: 10 },
+			],
+		},
+	});
+	const inv = claudeDelegateAdapter.buildInvocation(cfg, makeContext(dir));
+	const expectedIndex = join(dir, "factory-knowledge", "index.json");
+	const sysPrompt = inv.args[inv.args.indexOf("--system-prompt") + 1]!;
+	const userPrompt = inv.args[inv.args.length - 1]!;
+	assert.doesNotMatch(sysPrompt, /bootstrap_read_input/);
+	assert.doesNotMatch(userPrompt, /bootstrap_read_input/);
+	assert.doesNotMatch(sysPrompt, /\.pi\/factory-knowledge/);
+	assert.doesNotMatch(userPrompt, /\.pi\/factory-knowledge/);
+	assert.ok(sysPrompt.includes(expectedIndex));
+	assert.ok(userPrompt.includes(`Factory knowledge index: ${expectedIndex}`));
+});

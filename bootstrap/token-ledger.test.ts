@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { createAttemptUsageAccumulator, extractMessageUsage, parseCompletionUsage, readCompletionUsage } from "./usage.ts";
 import {
 	atomicJson, COMMAND_VERSION, completionRecord, CONSTRAINTS_VERSION, CURRENT_VERSION, expectationFor,
-	GRAPH_REVIEW_VERSION, LANE_VERSION, parseCompletion, readJson, resultPath, REVIEW_VERSION, TOKEN_LEDGER_VERSION,
+	GRAPH_REVIEW_VERSION, KNOWLEDGE_VERSION, LANE_VERSION, parseCompletion, readJson, resultPath, REVIEW_VERSION, TOKEN_LEDGER_VERSION,
 	type BootstrapManifest, type WorkerCompletion, type WorkerConfig,
 } from "./session-store.ts";
 import { serviceFixture } from "./test-support/chain-fixture.ts";
@@ -279,12 +279,23 @@ test("readers distinguish recorded usage, command-node none_by_design, and pre-v
 		...v9Completion,
 		version: TOKEN_LEDGER_VERSION,
 	};
+	const v11Completion: WorkerCompletion = {
+		...v9Completion,
+		version: KNOWLEDGE_VERSION,
+		usage: sampleUsage,
+	};
+	const v11WithoutUsage: WorkerCompletion = {
+		...v9Completion,
+		version: KNOWLEDGE_VERSION,
+	};
 
 	assert.deepEqual(readCompletionUsage(v10Completion, "agent"), { status: "recorded", usage: sampleUsage });
+	assert.deepEqual(readCompletionUsage(v11Completion, "agent"), { status: "recorded", usage: sampleUsage });
 	assert.deepEqual(readCompletionUsage(cmdCompletion, "command"), { status: "none_by_design", reason: "command_node" });
 	assert.deepEqual(readCompletionUsage(cmdCompletion), { status: "none_by_design", reason: "command_node" });
 	assert.deepEqual(readCompletionUsage(v9Completion, "agent"), { status: "unavailable", reason: "pre_ledger_version" });
 	assert.deepEqual(readCompletionUsage(v10WithoutUsage, "agent"), { status: "unavailable", reason: "usage_not_recorded" });
+	assert.deepEqual(readCompletionUsage(v11WithoutUsage, "agent"), { status: "unavailable", reason: "usage_not_recorded" });
 
 	// End-to-end through status, report, and readOnlyReport
 	const f = serviceFixture(t, ["builder"]);

@@ -6,7 +6,7 @@ import { attemptKey, attemptNumber, ESCALATION_ACTIVE_PHASES, escalationSettled,
 export { attemptKey, attemptNumber, escalationSettled, fallbackAttemptNumber, fallbackInstanceForTarget, isFallbackInstance, reviewLoopFor, type EscalationPhase, type PlannedFallback, type ReviewLoop, type ReviewPlan } from "./review-plan.ts";
 import { validateStructuredReviewResult } from "./structured-review.ts";
 import { decideAdmission, type AdmissionDecision, type NodeExecution } from "./outcomes.ts";
-import { atomicJson, COMMAND_VERSION, CONSTRAINTS_VERSION, dispositionPath, dispositionRecord, errorMessage, expectedResultVersion, isRecord, LANE_VERSION, pathEntryExists, readRegularJsonNoSymlink, parseCompletion, parseDisposition, parseWorkerReady, processAlive, publishExclusive, readJson, readyPath, resultPath, withRunLock, withSyncRunLock, type AgentLaunch, type BootstrapResult, type CompletionIdentity, type NodeKind, type Topology, type WorkerConfig } from "./session-store.ts";
+import { atomicJson, COMMAND_VERSION, CONSTRAINTS_VERSION, dispositionPath, dispositionRecord, errorMessage, expectedResultVersion, isRecord, KNOWLEDGE_VERSION, LANE_VERSION, pathEntryExists, readRegularJsonNoSymlink, parseCompletion, parseDisposition, parseWorkerReady, processAlive, publishExclusive, readJson, readyPath, resolveRecordVersion, resultPath, withRunLock, withSyncRunLock, type AgentLaunch, type BootstrapResult, type CompletionIdentity, type NodeKind, type Topology, type WorkerConfig } from "./session-store.ts";
 
 export const ESCALATION_VERSION = 1;
 
@@ -110,25 +110,21 @@ function readReviewRecord(path: string, label: string): unknown {
 }
 
 function resolveReviewResultVersion(dir: string, topology?: Topology, recordVersion?: number): number | undefined {
-	if (recordVersion === DELEGATE_VERSION) return DELEGATE_VERSION;
-	if (recordVersion === CONSTRAINTS_VERSION) return CONSTRAINTS_VERSION;
-	if (recordVersion === LANE_VERSION) return LANE_VERSION;
-	if (recordVersion === COMMAND_VERSION) return COMMAND_VERSION;
+	const fromRecord = resolveRecordVersion({ version: recordVersion });
+	if (fromRecord !== undefined) return fromRecord;
 	let resolved = topology;
 	const manifestFile = join(dir, "manifest.json");
 	if (existsSync(manifestFile)) {
 		try {
-			const raw = readJson<{ version?: number; topology?: Topology; learned_constraints?: unknown; lanes?: unknown; pane_manifest?: ReadonlyArray<{ kind?: NodeKind }> }>(manifestFile);
-			if (raw.version === DELEGATE_VERSION) return DELEGATE_VERSION;
-			if (raw.version === CONSTRAINTS_VERSION || raw.learned_constraints !== undefined) {
-				return CONSTRAINTS_VERSION;
-			}
-			if (raw.version === LANE_VERSION || raw.lanes !== undefined) {
-				return LANE_VERSION;
-			}
-			if (raw.version === COMMAND_VERSION || raw.pane_manifest?.some(e => e.kind === "command")) {
-				return COMMAND_VERSION;
-			}
+			const raw = readJson<{ version?: number; topology?: Topology; factory_knowledge?: unknown; learned_constraints?: unknown; lanes?: unknown; pane_manifest?: ReadonlyArray<{ kind?: NodeKind }> }>(manifestFile);
+			const fromManifest = resolveRecordVersion({
+				version: raw.version,
+				hasKnowledge: raw.factory_knowledge !== undefined,
+				hasConstraints: raw.learned_constraints !== undefined,
+				hasLanes: raw.lanes !== undefined,
+				hasCommand: raw.pane_manifest?.some(e => e.kind === "command"),
+			});
+			if (fromManifest !== undefined) return fromManifest;
 			if (resolved === undefined && (raw.topology === "chain" || raw.topology === "graph")) {
 				resolved = raw.topology;
 			}

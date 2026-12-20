@@ -189,6 +189,25 @@ export async function runHeldOutCheck(request: {
 	}
 }
 
+export const HELD_OUT_CHECK_CONFIG_ADVISORY =
+	"WARNING: .pi/bootstrap.json is checkout-controlled and may have been modified; verify the full command before running.";
+
+export function heldOutCheckConfigWarning(_checkout?: string): string {
+	return HELD_OUT_CHECK_CONFIG_ADVISORY;
+}
+
+export function formatHeldOutCheckConfirmDetail(check: HeldOutCheck, checkout: string): string {
+	const fullArgv = sanitizeExcerptControlChars(JSON.stringify(check.argv));
+	const warning = heldOutCheckConfigWarning(checkout);
+	return [
+		warning,
+		`Check: ${check.name}`,
+		`Checkout: ${checkout}`,
+		`Timeout: ${check.timeoutMs}ms`,
+		`Full argv: ${fullArgv}`,
+	].join("\n");
+}
+
 export function formatHeldOutCheckLabel(check: HeldOutCheck): string {
 	const argv = sanitizeExcerptControlChars(JSON.stringify(check.argv));
 	return `${check.name}: ${argv.length > 120 ? `${argv.slice(0, 119)}…` : argv}`;

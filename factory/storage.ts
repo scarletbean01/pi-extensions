@@ -402,6 +402,7 @@ export interface AttemptSummary {
 		worker_errors?: string[];
 		delivery_errors?: string[];
 		learned_constraints?: { digest: string; used_ids: string[] };
+		factory_knowledge?: { digest: string; topic_ids: string[] };
 	};
 }
 
