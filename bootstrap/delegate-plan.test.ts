@@ -10,7 +10,7 @@ import { normalizeAgents, prepareFromRetainedDefinition, preparePlan, type Reque
 import { limitedDelegateAdapter } from "./test-support/delegate-adapter.ts";
 
 const config = { harness: "claude", model: "example", effort: "high" };
-const deps = { env: {}, home: "/", execPath: process.execPath, extensionDir: process.cwd(), checkHostAvailable: () => {} };
+const deps = { env: {}, home: "/", execPath: process.execPath, extensionDir: join(dirname(fileURLToPath(import.meta.url)), ".."), checkHostAvailable: () => {} };
 const assignment = { node_id: "external", kind: "delegate", sub_task: "Review documentation", delegate: config };
 
 test("a delegate plan loads without a persona and normalizes scoped, fresh, and 600 defaults", () => {
