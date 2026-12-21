@@ -2008,8 +2008,8 @@ test("Behavioural: every word a view shows comes from the label table (values sw
 			const run = async (name: string, search: string, fixtures: Record<string, unknown>, marked: boolean, drive?: (app: ReturnType<typeof bootShellApp>) => Promise<void>) => {
 				fnArgs = [];
 				const app = bootShellApp(viewer.url, safeCode, appCode, search, async (url, init) => {
-					if (url === "/api/factories") return jsonResp(200, listPayload);
 					const fixture = fixtures[url];
+					if (url === "/api/factories" && fixture === undefined) return jsonResp(200, listPayload);
 					if (typeof fixture === "function") return (fixture as (init?: { signal?: AbortSignal }) => any)(init);
 					return jsonResp(200, fixture ?? {});
 				}, marked ? { afterSafe: markTable } : {});
@@ -2075,8 +2075,39 @@ test("Behavioural: every word a view shows comes from the label table (values sw
 				assert.ok(texts.some((x) => x.startsWith("«") && x.includes("·")), "node durations come from the table");
 				assert.ok(app.content.textContent.includes("«Node status key»"), "the status key is shown");
 			};
+			// Ticket 08: the Factories page cards and the sidebar status dots in every state they word themselves.
+			const card = (id: string, name: string, summary: unknown) => ({ factory_id: id, name, current_version: "v2", management: "managed", summary });
+			const available = (state: string, extra: Record<string, unknown> = {}) => ({ evidence: "available", state, queue_depth: 0, attention_count: 0, ...extra });
+			const cardsPayload = {
+				factories: [
+					card("fac_ok", "Healthy", available("idle")),
+					card("fac_run", "Running", available("running", { queue_depth: 2, attention_count: 1, progress: { total: 3, finished: 1, active: [{ number: 2, id: "review", state_key: "running" }] } })),
+					card("fac_run2", "RunningPair", available("running", { progress: { total: 3, finished: 0, active: [{ number: 1, id: "a", state_key: "running" }, { number: 2, id: "b", state_key: "waitingForYou" }] } })),
+					card("fac_run3", "RunningBetween", available("running", { progress: { total: 3, finished: 1, active: [] } })),
+					card("fac_blk", "Blocked", available("blocked", { queue_depth: 1, attention_count: 3, reason: "Held by another run." })),
+					card("fac_wait", "Waiting", available("waiting", { queue_depth: 1 })),
+					card("fac_end", "Ended", available("ended", { outcome: "failed", settlement: "settled" })),
+					card("fac_unc", "Unsure", available("uncertain", { attention_count: 1 })),
+					card("fac_na", "Unreadable", { evidence: "unavailable", absence: "evidence unavailable", explanation: "This factory's summary could not be read." }),
+					{ factory_id: "fac_old", name: "OldShape", current_version: "v1", management: "managed" },
+				],
+				deleted: [deletedFactory],
+				damaged: [damagedFactory],
+			};
 			const cases: Array<[string, string, Record<string, unknown>, ((app: ReturnType<typeof bootShellApp>) => Promise<void>)?]> = [
 				["factories", "?view=factories", {}],
+				["factory cards in every state", "?view=factories", { "/api/factories": cardsPayload }],
+				["factory cards, selected row", "?factory=fac_run", { "/api/factories": cardsPayload, "/api/factories/fac_run/live": live(), "/api/factories/fac_run/queue?filter=all": overviewQueue }],
+				["factories none", "?view=factories", { "/api/factories": { factories: [], deleted: [], damaged: [] } }],
+				["factories no records", "?view=factories", { "/api/factories": [] }],
+				["factories list failed", "?view=factories", { "/api/factories": () => jsonResp(503, { error: "Backend said no" }) }],
+				["factories list stale", "?view=factories", { "fixture data only": cardsPayload, "/api/factories": (() => { let calls = 0; return () => (++calls === 1 ? jsonResp(200, cardsPayload) : jsonResp(503, { error: "Backend said no" })); })() }, async (app) => {
+					app.fireTimers();
+					await flushMicrotasks();
+					assert.ok(app.content.textContent.includes("«Stale»"), "a failed refresh keeps the last list under the Stale banner");
+					assert.ok(app.content.textContent.includes("Healthy"), "the last good list stays");
+					assert.ok(app.factoriesList.textContent.includes("Healthy"), "and so does the sidebar");
+				}],
 				["live running + selected node", "?factory=fac_1&view=graph", { "/api/factories/fac_1/live": live(), "/api/factories/fac_1/output?node=left": output }, selectLeft],
 				["live stale", "?factory=fac_1&view=graph", { "/api/factories/fac_1/live": live() }, async (app) => {
 					app.context.mountOrPatchLiveView(live(), null, { lastCheckedAt: "t5", reason: "Refresh failed", detail: "Offline" });
@@ -2176,6 +2207,14 @@ test("Behavioural: every word a view shows comes from the label table (values sw
 			const { T: tableForKeys } = (await run("keys", "?factory=fac_1&view=graph", { "/api/factories/fac_1/live": live() }, false)).app.context.FactoryViewerSafe;
 			const ticket07Labels = ["node_meta_duration", "duration_under_a_second", "duration_so_far", "not_recorded", "node_model_or_harness", "node_model_not_applicable", "node_model_value", "node_evidence", "attempt_evidence", "node_status_key", "node_status_key_note", "node_aria_label", "node_model_not_loaded", "node_model_unreadable"];
 			for (const key of ticket07Labels) {
+				assert.ok(key in tableForKeys, `${key} is in the label table`);
+				if (typeof tableForKeys[key] === "string") assert.ok(everythingRendered.includes(`«${tableForKeys[key]}»`), `${key} has a rendering state`);
+				else assert.ok(calledKeys.has(key), `${key} has a rendering state`);
+			}
+
+			// Ticket 08: every label the cards and sidebar dots added has a state that renders it.
+			const ticket08Labels = ["factory_cards_heading", "factory_card_queue_empty", "factory_card_attention", "factory_card_attention_none", "factory_card_no_summary", "factory_card_damaged_summary", "factory_summary", "sidebar_status_alt", "sidebar_attention"];
+			for (const key of ticket08Labels) {
 				assert.ok(key in tableForKeys, `${key} is in the label table`);
 				if (typeof tableForKeys[key] === "string") assert.ok(everythingRendered.includes(`«${tableForKeys[key]}»`), `${key} has a rendering state`);
 				else assert.ok(calledKeys.has(key), `${key} has a rendering state`);

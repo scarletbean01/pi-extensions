@@ -2019,7 +2019,7 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 					});
 				});
 				await flushMicrotasks();
-				assert.equal(appCleanup.activeTimers(), 0, "Fake timer map must be empty after non-live request succeeds");
+				assert.equal(appCleanup.activeTimers(), 1, "Only the factories-list refresh timer may be pending after a non-live request succeeds");
 				assert.equal(appCleanup.activeSignalListeners(), 0, "AbortSignal listeners must be removed after request succeeds");
 
 				// B11/B12: cancellation forwarding + stale-response guard when switching views/factories mid-flight
@@ -2064,7 +2064,7 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 				await flushMicrotasks();
 				assert.equal(appRace.content.textContent.includes("STALE_INSPECT_LEAK"), false, "Stale late response must be discarded (B11)");
 				assert.match(appRace.content.textContent, /Queue loaded/);
-				assert.equal(appRace.activeTimers(), 0);
+				assert.equal(appRace.activeTimers(), 1, "only the factories-list refresh timer");
 				assert.equal(appRace.activeSignalListeners(), 0);
 
 				// B11/B12 on Live view: late fac_1 live response ignoring abort must be discarded after switching to fac_2
@@ -2235,7 +2235,7 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 				for (const fn of inspectTab.listeners.get("click") ?? []) fn({ button: 0, preventDefault() {} });
 				await flushMicrotasks();
 				assert.equal(inspectPolls, 1);
-				assert.equal(appIdle.activeTimers(), 0);
+				assert.equal(appIdle.activeTimers(), 1, "only the factories-list refresh timer");
 				await appIdle.advanceTimers(10_000);
 				assert.equal(inspectPolls, 1, "Non-live views must not poll");
 				assert.equal(idlePolls, 5, "Live polling must stop when leaving Live view");

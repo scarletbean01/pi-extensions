@@ -78,9 +78,10 @@ test("viewer /api/factories separates active, deleted, and damaged factories wit
 		{ stateDirs: f.root, viewerOptions: { statePath, coordinationPath, env: viewerEnv, home: f.home } },
 		async viewer => {
 			const body = await getChecked(viewer.url, "/api/factories", sentinels);
-			assert.deepEqual(body.factories, [
+			assert.deepEqual(body.factories.map(({ summary, ...rest }: any) => rest), [
 				{ factory_id: active.factory_id, name: "active-viewer-fac", current_version: "v1", management: "unmanaged" },
 			]);
+			assert.equal(body.factories[0].summary.state, "idle");
 			assert.equal(body.deleted.length, 1);
 			assert.equal(body.deleted[0].factory_id, retired.factory_id);
 			assert.equal(body.deleted[0].name, "retired-viewer-fac");
@@ -128,7 +129,7 @@ test("viewer /api/factories separates active, deleted, and damaged factories wit
 		{ stateDirs: v12Fix.root, viewerOptions: { statePath: v12State, coordinationPath: v12Coord, env: { PATH: join(v12Fix.root, "bin") }, home: v12Fix.home } },
 		async viewer => {
 			const body = await getChecked(viewer.url, "/api/factories", [v12Fix.root, v12Fix.cwd, v12Fix.home]);
-			assert.deepEqual(body, {
+			assert.deepEqual({ ...body, factories: body.factories.map(({ summary, ...rest }: any) => rest) }, {
 				factories: [{ factory_id: v12Fac.factory_id, name: "v12-fac", current_version: "v1", management: "unmanaged" }],
 				deleted: [],
 				damaged: [],

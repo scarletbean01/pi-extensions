@@ -452,6 +452,11 @@ export function bootShellApp(
 		dispatchWindowPopstate,
 		dispose,
 		fireTimers: () => { for (const fn of [...timers.values()]) fn(); },
+		activeTimers: () => timers.size,
+		setHidden: (hidden: boolean) => {
+			fakeDocument.hidden = hidden;
+			for (const fn of docListeners.get("visibilitychange") ?? []) fn({});
+		},
 		collectRenderedClasses: () => {
 			const used = new Set<string>();
 			for (const el of collectAllElements(body)) {
