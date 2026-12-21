@@ -332,7 +332,7 @@ test("Copy control: a native keyboard-operable button copies the exact command a
 		});
 		const [card] = cards(app);
 		const button = card.querySelector("button")!;
-		assert.equal(button.tagName, "button", "a native button, so Enter and Space work without script");
+		assert.equal(button.tagName, "BUTTON", "a native button, so Enter and Space work without script");
 		assert.equal(button.getAttribute("type"), "button");
 		assert.equal(button.getAttribute("aria-label"), "Copy command: /factory resume fac_1");
 		assert.equal(button.textContent, "Copy command");

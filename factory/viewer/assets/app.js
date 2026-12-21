@@ -590,7 +590,7 @@ function updateChrome() {
     tab.classList.toggle("blue-grey-text", !available);
     tab.classList.toggle("text-lighten-2", !available);
     if (parentLi) parentLi.classList.toggle("disabled", !available);
-    if (parentLi && parentLi.tagName === "li" && !parentLi.classList.contains("tab")) parentLi.classList.toggle("active", isCurrent);
+    if (parentLi && String(parentLi.tagName).toLowerCase() === "li" && !parentLi.classList.contains("tab")) parentLi.classList.toggle("active", isCurrent);
     if (isCurrent) {
       tab.setAttribute("aria-current", "page");
     } else {
@@ -3642,7 +3642,6 @@ function createReceiptRow(summaryNodes, reference, open) {
     requested = true;
     void loadReceiptInto(slot, reference).then((ok) => { if (!ok) requested = false; });
   };
-  summary.addEventListener("click", loadOnce);
   disclosure.addEventListener("toggle", () => { if (disclosure.open || disclosure.hasAttribute("open")) loadOnce(); });
   if (open) {
     setDetailsOpen(disclosure, true);

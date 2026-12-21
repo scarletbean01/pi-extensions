@@ -949,7 +949,7 @@ test("Shell behaviour: tab hrefs, unavailable tabs, .active/aria-current/indicat
 			assert.equal(errEl.classList.contains("text-darken-4"), true);
 			assert.equal(errEl.getAttribute("role"), "alert");
 			const errChip = errEl.querySelector(".chip");
-			assert.ok(errChip && errChip.tagName === "span", "Sidebar error must render span.chip");
+			assert.ok(errChip && errChip.tagName === "SPAN", "Sidebar error must render span.chip");
 			assert.equal(errChip.classList.contains("red"), true);
 			assert.equal(errChip.classList.contains("lighten-5"), true);
 			assert.equal(errChip.classList.contains("red-text"), true);
@@ -967,7 +967,7 @@ test("Shell behaviour: tab hrefs, unavailable tabs, .active/aria-current/indicat
 			const fallbackErrEl = appSidebarErr.factoriesList.querySelector(".red");
 			assert.ok(fallbackErrEl);
 			const fallbackChip = fallbackErrEl.querySelector(".chip");
-			assert.ok(fallbackChip && fallbackChip.tagName === "span");
+			assert.ok(fallbackChip && fallbackChip.tagName === "SPAN");
 			assert.match(fallbackChip.textContent, /! HTTP 500/);
 			const strongEl = fallbackErrEl.querySelector("strong");
 			assert.ok(strongEl);
@@ -1582,10 +1582,10 @@ test("Plain labels lead every view, with identifiers and evidence under a closed
 			const viewDetails = (root: FakeElement) => root.querySelectorAll("details").filter((d) => d.querySelector("summary")?.textContent === "Details");
 			const isOpen = (d: FakeElement) => d.open || d.hasAttribute("open");
 			const assertNativeDetails = (d: FakeElement, label: string) => {
-				assert.equal(d.tagName, "details", `${label}: Details must be a native <details>`);
+				assert.equal(d.tagName, "DETAILS", `${label}: Details must be a native <details>`);
 				assert.equal(d.querySelector("summary")?.textContent, "Details", `${label}: summary reads Details`);
-				assert.ok(collectAllElements(d).some((c) => c.tagName === "h4"), `${label}: Details carries a real heading`);
-				assert.equal(d.querySelectorAll("button, input, select, a[href]").some((c) => c.tagName !== "a"), false, `${label}: Details adds no controls`);
+				assert.ok(collectAllElements(d).some((c) => c.tagName === "H4"), `${label}: Details carries a real heading`);
+				assert.equal(d.querySelectorAll("button, input, select, a[href]").some((c) => c.tagName !== "A"), false, `${label}: Details adds no controls`);
 			};
 
 			// Live Graph
@@ -2075,12 +2075,18 @@ test("Behavioural: every word a view shows comes from the label table (values sw
 				["work queue mismatch", "?factory=fac_1&view=work", {}],
 				["work rows expand to their receipt", "?factory=fac_1&view=work", { "/api/factories/fac_1/queue?filter=open": queue([entry]), "/api/factories/fac_1/receipts?reference=ref-1": receipt }, async (app) => {
 					const summary = app.content.querySelectorAll("summary").find((el) => el.textContent.includes("ref-1"))!;
-					for (const fn of summary.listeners.get("click") ?? []) fn({});
+					const details = summary.parentNode as FakeElement;
+					details.open = true;
+					details.setAttribute("open", "");
+					for (const fn of details.listeners.get("toggle") ?? []) fn({});
 					await flushMicrotasks();
 				}],
 				["work receipt unreadable", "?factory=fac_1&view=work", { "/api/factories/fac_1/queue?filter=open": queue([entry]), "/api/factories/fac_1/receipts?reference=ref-1": () => jsonResp(404, { error: "Backend said no" }) }, async (app) => {
 					const summary = app.content.querySelectorAll("summary").find((el) => el.textContent.includes("ref-1"))!;
-					for (const fn of summary.listeners.get("click") ?? []) fn({});
+					const details = summary.parentNode as FakeElement;
+					details.open = true;
+					details.setAttribute("open", "");
+					for (const fn of details.listeners.get("toggle") ?? []) fn({});
 					await flushMicrotasks();
 				}],
 				["work deep link outside the list", "?factory=fac_1&view=receipts&reference=ref-9", { "/api/factories/fac_1/queue?filter=open": queue([entry]), "/api/factories/fac_1/receipts?reference=ref-9": receipt }],

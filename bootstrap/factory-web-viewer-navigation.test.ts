@@ -81,6 +81,14 @@ const click = async (el: FakeElement, event: Record<string, unknown> = { button:
 	for (const fn of el.listeners.get("click") ?? []) fn({ preventDefault() {}, ...event });
 	await flushMicrotasks();
 };
+/* A native <details> fires `toggle` after the browser flips `open`; the fake DOM does neither, so the test does both. */
+const setRow = async (summary: FakeElement, open: boolean) => {
+	const details = summary.parentNode as FakeElement;
+	details.open = open;
+	if (open) details.setAttribute("open", ""); else details.removeAttribute("open");
+	for (const fn of details.listeners.get("toggle") ?? []) fn({});
+	await flushMicrotasks();
+};
 const rowSummaries = (app: ReturnType<typeof bootShellApp>) => app.content.querySelectorAll("summary").filter((s) => !/^Details$/.test(s.textContent));
 
 test("Five tabs and a secondary Definition link replace the eight tabs, and Factories stays reachable from the sidebar heading", async (t) => {
@@ -183,6 +191,13 @@ test("Back never returns to an old URL: in-page navigation and popstate both lan
 		assert.equal(app.locationObj.search, "?factory=fac_1&view=work&filter=all");
 		assert.equal(app.pushHistory.length, 1, "Back adds nothing");
 
+		// A fragment on the old URL survives the redirect.
+		(app.locationObj as { hash?: string }).hash = "#proposals";
+		app.dispatchWindowPopstate("?factory=fac_1&view=proposals");
+		await flushMicrotasks();
+		assert.equal(app.replaceHistory.at(-1), "/?factory=fac_1&view=needs-you#proposals");
+		(app.locationObj as { hash?: string }).hash = "";
+
 		// A history entry written by an older viewer is rewritten in place, not pushed.
 		app.dispatchWindowPopstate("?factory=fac_1&view=metrics");
 		await flushMicrotasks();
@@ -206,15 +221,15 @@ test("Work rows expand to their receipt, read only when a row first opens, and a
 		assert.equal(rows.length, 2, "one expandable row per queue entry");
 		assert.match(text(rows[0]), /ref-1/);
 		assert.equal(app.requested.some((u) => u.includes("/receipts")), false, "no receipt is read before a row opens");
-		assert.equal(rows[0].parentNode instanceof Object && (rows[0].parentNode as FakeElement).tagName, "details", "rows are native disclosures");
+		assert.equal(rows[0].parentNode instanceof Object && (rows[0].parentNode as FakeElement).tagName, "DETAILS", "rows are native disclosures");
 
-		await click(rows[0]);
+		await setRow(rows[0], true);
 		assert.equal(app.requested.filter((u) => u.includes("/receipts")).length, 1);
 		const first = rows[0].parentNode as FakeElement;
 		assert.match(first.textContent, /Receipt evidence is not a run report\./, "the receipt facts sit inside the row");
 		assert.match(first.textContent, /Recorded launch attempt/);
 		assert.equal((rows[1].parentNode as FakeElement).textContent.includes("not a run report"), false, "other rows stay unread");
-		await click(rows[0]);
+		await setRow(rows[0], true);
 		assert.equal(app.requested.filter((u) => u.includes("/receipts")).length, 1, "opening a row again does not read it again");
 		assert.equal(app.content.querySelectorAll("form").length, 1, "the lookup form is the only form (a read-only lookup, no control that acts)");
 		app.dispose();
@@ -241,7 +256,7 @@ test("Work rows expand to their receipt, read only when a row first opens, and a
 
 		// An unreadable receipt is an error inside its row, and the rest of Work stays usable.
 		const broken = await boot("?factory=fac_1&view=work", { ...fixtures, "/api/factories/fac_1/receipts?reference=ref-1": () => jsonResp(404, { error: "No such receipt" }) });
-		await click(rowSummaries(broken)[0]);
+		await setRow(rowSummaries(broken)[0], true);
 		assert.match((rowSummaries(broken)[0].parentNode as FakeElement).textContent, /No such receipt/);
 		assert.equal(rowSummaries(broken).length, 2);
 		broken.dispose();
@@ -276,12 +291,15 @@ test("A failed queue read still shows a deep-linked receipt and the lookup form,
 			"/api/factories/fac_1/queue?filter=open": queueOf([queueRow(1, "ref-1")]),
 			"/api/factories/fac_1/receipts?reference=ref-1": () => (++calls === 1 ? jsonResp(503, { error: "Flaky" }) : jsonResp(200, receiptOf("ref-1"))),
 		});
-		await click(rowSummaries(retry)[0]);
+		await setRow(rowSummaries(retry)[0], true);
 		assert.match(text(retry.content), /Flaky/);
-		await click(rowSummaries(retry)[0]);
+		await setRow(rowSummaries(retry)[0], false);
+		assert.equal(calls, 1, "closing a failed row does not read it again");
+		await setRow(rowSummaries(retry)[0], true);
 		assert.equal(calls, 2, "reopening a failed row reads it again");
 		assert.match(text(retry.content), /not a run report/);
-		await click(rowSummaries(retry)[0]);
+		await setRow(rowSummaries(retry)[0], false);
+		await setRow(rowSummaries(retry)[0], true);
 		assert.equal(calls, 2, "a read that worked is not repeated");
 		retry.dispose();
 	});
@@ -346,6 +364,7 @@ test("Definition shows the Inspect content, keeps version and node, and reads as
 		assert.equal(link(app, "definition").getAttribute("aria-current"), "page");
 		assert.equal(link(app, "definition").classList.contains("active"), true);
 		assert.equal(app.tabIndicator.style.width, "0px", "Definition is not a tab, so the indicator is hidden");
+		assert.equal((link(app, "definition").parentNode as FakeElement).classList.contains("active"), true, "the Definition list item carries the current-page cue (tag names are upper-case, as in a real DOM)");
 		assert.equal(app.tabsList.querySelectorAll("[data-view]").some((a) => a.hasAttribute("aria-current")), false);
 		app.dispose();
 	});

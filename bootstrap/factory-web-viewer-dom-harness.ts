@@ -51,7 +51,7 @@ export class FakeElement extends FakeNode {
 
 	constructor(tagName: string, namespaceURI: string | null = null, ownerDoc: { activeElement: FakeNode } | null = null) {
 		super();
-		this.tagName = tagName.toLowerCase();
+		this.tagName = namespaceURI ? tagName : tagName.toUpperCase();
 		this.namespaceURI = namespaceURI;
 		this.#ownerDoc = ownerDoc;
 		const attrs = this.attributes;
@@ -193,9 +193,9 @@ export function matchesSelector(el: FakeElement, sel: string): boolean {
 		if (s.startsWith("#") && el.id === s.slice(1)) return true;
 		if (s.startsWith(".") && el.classList.contains(s.slice(1))) return true;
 		if (s === "[data-view]" && el.hasAttribute("data-view")) return true;
-		if (s === "a[href]" && el.tagName === "a" && el.hasAttribute("href")) return true;
-		if (s === "button:not([disabled])" && el.tagName === "button" && !el.disabled && !el.hasAttribute("disabled")) return true;
-		if (/^[a-z][a-z0-9]*$/i.test(s) && el.tagName === s.toLowerCase()) return true;
+		if (s === "a[href]" && el.tagName.toLowerCase() === "a" && el.hasAttribute("href")) return true;
+		if (s === "button:not([disabled])" && el.tagName.toLowerCase() === "button" && !el.disabled && !el.hasAttribute("disabled")) return true;
+		if (/^[a-z][a-z0-9]*$/i.test(s) && el.tagName.toLowerCase() === s.toLowerCase()) return true;
 	}
 	return false;
 }
