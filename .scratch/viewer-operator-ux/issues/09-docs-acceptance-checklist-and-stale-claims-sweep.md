@@ -8,7 +8,7 @@ Spec: `../spec.md` (user story 59; Implementation Decisions: Documentation; Test
 
 **Status:** ready-for-agent
 
-**Delegation tier:** easy (documentation sweep, no production code) → pi Bootstrap graph qwen4-worker → reviewer, or codex `gpt-6-luna` at xhigh; Opus review at medium effort.
+**Delegation tier:** `builder` subagent in its own worktree, then an independent read-only Opus `reviewer` at medium effort (route chosen by the owner 2026-12-21; see `../ORCHESTRATION.md`).
 
 - [ ] No part of the viewer guide, `bootstrap/README.md`, `bootstrap/HOST.md` or the factory docs still describes eight tabs, the Live Graph as the default landing, or the old Metrics layout as current.
 - [ ] The viewer guide's views table, API contract (including the additive `summary` and any additive metrics fields), redirects table and privacy contract match what ships; the docs test is updated with it and passes.

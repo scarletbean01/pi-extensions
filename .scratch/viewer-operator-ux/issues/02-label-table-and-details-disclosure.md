@@ -8,7 +8,7 @@ Spec: `../spec.md` (user stories 28–32, 50–52, 54, 55, 57–59; Implementati
 
 **Status:** ready-for-agent
 
-**Delegation tier:** complex (touches every view and many tests; must not break in-place patching or the CSS guard) → agy `gemini-4-hydrogen` at high; Opus review at medium effort.
+**Delegation tier:** `builder` subagent in its own worktree, then an independent read-only Opus `reviewer` at medium effort (route chosen by the owner 2026-12-21; see `../ORCHESTRATION.md`).
 
 - [ ] One label table is the only source of display wording in the page script; a rendered-DOM test shows each view uses plain labels and exposes the glossary term as a hint or in Details.
 - [ ] In every existing view, identifier and evidence fields sit under a native "Details" disclosure that is closed by default and opens by itself for damaged, uncertain or unavailable evidence and for a bound version that differs from the current one.

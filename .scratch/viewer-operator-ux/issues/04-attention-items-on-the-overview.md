@@ -8,7 +8,7 @@ Spec: `../spec.md` (user stories 11–22, 50–52, 54, 55; Implementation Decisi
 
 **Status:** ready-for-agent
 
-**Delegation tier:** complex (aggregates several read-only sources, ordering rules, copy control with CSP and accessibility constraints) → agy `gemini-4-hydrogen` at high; Opus review at medium effort.
+**Delegation tier:** `builder` subagent in its own worktree, then an independent read-only Opus `reviewer` at medium effort (route chosen by the owner 2026-12-21; see `../ORCHESTRATION.md`).
 
 - [ ] Each of the five sources produces an Attention item with headline, reason, who must act and a link to its detail, in a seeded fixture for each; a fixture with none shows the empty message.
 - [ ] Ordering is "needs a person" first, then failures, then notices, and is stable across polls; a test covers a mixed list.

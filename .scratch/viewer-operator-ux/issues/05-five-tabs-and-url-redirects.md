@@ -8,7 +8,7 @@ Spec: `../spec.md` (user stories 23–27, 50–53; Implementation Decisions: Tab
 
 **Status:** ready-for-agent
 
-**Delegation tier:** complex (navigation rewrite with history, drawer and focus handling, and many existing tests) → agy `gemini-4-hydrogen` at high; Opus review at medium effort.
+**Delegation tier:** `builder` subagent in its own worktree, then an independent read-only Opus `reviewer` at medium effort (route chosen by the owner 2026-12-21; see `../ORCHESTRATION.md`).
 
 - [ ] Exactly five tabs plus the "Definition" link are shown; the active tab carries the existing active and current-page markers, and tabs needing a factory stay disabled until one is selected.
 - [ ] Each Work row expands to show its receipt facts; opening the receipt by `?view=receipts&reference=…` still works and lands in Work with that row open.

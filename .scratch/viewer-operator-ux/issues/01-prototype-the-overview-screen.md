@@ -8,7 +8,7 @@ Spec: `../spec.md` (user stories 1–11, 17–19, 22, 53; Implementation Decisio
 
 **Status:** done — prototype built and committed on `prototype/viewer-overview` (`65a5e44`); the owner chose variant C (pipeline strip) on 2026-12-21; the verdict is written into ticket 03. The 1280px, 390px and light/dark check was NOT run (no browser installed); the owner reviewed the page themself.
 
-**Delegation tier:** in-between (static page, design judgement, no production seams) → agy `gemini-4-hydrogen` at medium; the owner reviews the screens, not an Opus code review.
+**Delegation tier:** done by the orchestrator session as a UI prototype; the owner reviewed the screens, not an Opus code review.
 
 - [x] A static page renders the three factory states from inline fixture data, using the vendored Materialize styles and no external requests.
 - [x] Each state shows a plain status line, a progress bar with elapsed time, queue depth and head, recent results, and the attention list (or its empty message).

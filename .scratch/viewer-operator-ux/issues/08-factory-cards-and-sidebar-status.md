@@ -8,7 +8,7 @@ Spec: `../spec.md` (user stories 45–48, 50–55; Implementation Decisions: Fac
 
 **Status:** ready-for-agent
 
-**Delegation tier:** in-between (additive field plus a card view and a poll; reuses the Overview's sources) → agy `gemini-4-hydrogen` at medium; Opus review at medium effort.
+**Delegation tier:** `builder` subagent in its own worktree, then an independent read-only Opus `reviewer` at medium effort (route chosen by the owner 2026-12-21; see `../ORCHESTRATION.md`).
 
 - [ ] `GET /api/factories` returns `summary` for each active factory without changing any existing field; a damaged entry returns "evidence unavailable" and no invented summary; existing consumers and tests of the response still pass.
 - [ ] The summary's state, queue depth and attention count agree with the same factory's Overview and Work tab for the same fixture.

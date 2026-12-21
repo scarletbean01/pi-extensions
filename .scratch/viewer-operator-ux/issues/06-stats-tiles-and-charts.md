@@ -8,7 +8,7 @@ Spec: `../spec.md` (user stories 33–40, 50–55; Implementation Decisions: Sta
 
 **Status:** ready-for-agent
 
-**Delegation tier:** complex (charts in plain SVG under CSP, accessibility, additive projection with shared-source constraint) → agy `gemini-4-hydrogen` at high; Opus review at medium effort.
+**Delegation tier:** `builder` subagent in its own worktree, then an independent read-only Opus `reviewer` at medium effort (route chosen by the owner 2026-12-21; see `../ORCHESTRATION.md`).
 
 - [ ] Four tiles render from seeded metrics; each shows a value with its denominator, or "No data yet" with no zero shown for an unavailable metric.
 - [ ] Each chart renders as inline SVG from the page's own script, has a text alternative and a visible title, uses a palette that passes light and dark contrast, and is distinguishable without colour.

@@ -16,7 +16,7 @@ Spec: `../spec.md` (user stories 1–10, 22, 48–50, 53; Implementation Decisio
 
 **Status:** ready-for-agent
 
-**Delegation tier:** complex (new tab, progress model over loops and expansions, in-place patching) → agy `gemini-4-hydrogen` at high; Opus review at medium effort.
+**Delegation tier:** `builder` subagent in its own worktree, then an independent read-only Opus `reviewer` at medium effort (route chosen by the owner 2026-12-21; see `../ORCHESTRATION.md`).
 
 - [ ] Selecting a factory opens Overview by default; the existing views remain reachable through the current tabs until ticket 05.
 - [ ] The status line and progress bar are driven by the existing live snapshot; any additive field is read-only, inside the privacy projection, and covered by leak scans.

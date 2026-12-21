@@ -8,7 +8,7 @@ Spec: `../spec.md` (user stories 41–44, 50–52; Implementation Decisions: Gra
 
 **Status:** ready-for-agent
 
-**Delegation tier:** in-between (panel reorder and SVG labels on an existing controller; the patching constraints are known) → agy `gemini-4-hydrogen` at medium; Opus review at medium effort.
+**Delegation tier:** `builder` subagent in its own worktree, then an independent read-only Opus `reviewer` at medium effort (route chosen by the owner 2026-12-21; see `../ORCHESTRATION.md`).
 
 - [ ] The panel order is status, one-line summary, duration, model or harness, full Attempt output, then Details; a test asserts the order in the rendered panel for an agent node, a command node and a node with no result.
 - [ ] Causes, exit code, signal, policies and lineage ids appear only under Details; the Details disclosure keeps its open state across a poll.
