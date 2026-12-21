@@ -1,10 +1,12 @@
-/* Read-only Factory Web Viewer client (ticket 08).
+/* Read-only Factory Web Viewer client.
    Renders exclusively via safe DOM nodes, textContent, and allowlisted attributes. */
 "use strict";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 const Safe = window.FactoryViewerSafe;
 const {
+  LABELS,
+  T,
   VALID_ID,
   VALID_VERSION,
   VALID_VIEWS,
@@ -12,6 +14,7 @@ const {
   safeHref,
   pageUrl,
   pageUrlFromApiOrHref,
+  redirectLegacySearch,
   isAbsenceObject,
   getViewLabel,
   resolveStatusMeta,
@@ -43,6 +46,18 @@ const {
   planKeyedDiff,
   shouldRefetchNodeOutput,
   resolveFinishedOutputAnnouncement,
+  summarizeRunProgress,
+  formatRunDuration,
+  formatNodeDuration,
+  summarizeNodeDuration,
+  oneLineSummary,
+  formatAge,
+  splitQueueEntries,
+  summarizeAttentionItems,
+  countWaitingInputs,
+  attentionCommand,
+  ATTENTION_ITEM_CAP,
+  STEP_META,
 } = Safe;
 
 const FETCH_TIMEOUT_MS = 15000;
@@ -123,6 +138,11 @@ const SAFE_SVG_ATTRS = new Set([
   "fill",
   "stroke",
   "stroke-width",
+  "stroke-linecap",
+  "stroke-linejoin",
+  "font-size",
+  "font-weight",
+  "text-anchor",
   "role",
   "tabindex",
   "aria-label",
@@ -142,6 +162,11 @@ const state = {
   factoriesStatus: "loading",
   factoriesAbsence: null,
   factoriesError: null,
+  factoriesDom: null,
+  factoriesStale: null,
+  factoriesCheckedAt: "",
+  listPollTimer: null,
+  listInFlight: false,
   selectedFactoryId: "",
   activeView: "factories",
   inspectVersion: "",
@@ -155,6 +180,10 @@ const state = {
   outputController: null,
   liveSession: createLiveSessionState(""),
   liveDom: null,
+  workDom: null,
+  overviewDom: null,
+  overviewQueue: null,
+  overviewProgress: null,
   liveInFlight: false,
   livePollTimer: null,
 };
@@ -232,11 +261,11 @@ function absenceNode(value) {
 function renderSteeringNotesSection(steering, nodeId) {
   const section = el("section", undefined, { class: "section steering-notes" });
   const runIdentity = [];
-  if (typeof steering?.task_id === "string" && steering.task_id) runIdentity.push(`Run ${steering.task_id}`);
-  if (typeof steering?.attempt_id === "string" && steering.attempt_id) runIdentity.push(`Attempt ${steering.attempt_id}`);
-  section.append(el("h4", `Steering notes${runIdentity.length ? ` — ${runIdentity.join(" · ")}` : ""}`));
+  if (typeof steering?.task_id === "string" && steering.task_id) runIdentity.push(T.run_3(steering.task_id));
+  if (typeof steering?.attempt_id === "string" && steering.attempt_id) runIdentity.push(T.attempt_3(steering.attempt_id));
+  section.append(el("h4", T.steering_notes(runIdentity.length ? ` — ${runIdentity.join(" · ")}` : "")));
   if (!steering || typeof steering !== "object") {
-    section.append(absenceNode({ absence: "evidence unavailable", explanation: "Steering note evidence was not provided." }));
+    section.append(absenceNode({ absence: "evidence unavailable", explanation: T.steering_note_evidence_was_not_provide }));
     return section;
   }
   if (steering.evidence === "unavailable" || steering.evidence === "not applicable" || isAbsenceObject(steering)) {
@@ -245,7 +274,7 @@ function renderSteeringNotesSection(steering, nodeId) {
   }
   const notes = Array.isArray(steering.notes) ? steering.notes.filter(note => note && typeof note === "object") : [];
   if (!notes.length) {
-    section.append(el("p", nodeId ? "No steering notes recorded for this node." : "No steering notes recorded.", { class: "grey-text text-darken-3" }));
+    section.append(el("p", nodeId ? T.no_steering_notes_recorded_for_this_no : T.no_steering_notes_recorded, { class: "grey-text text-darken-3" }));
   } else {
     const list = el("ul", undefined, { class: "collection steering-note-list" });
     for (const note of notes) {
@@ -253,13 +282,13 @@ function renderSteeringNotesSection(steering, nodeId) {
       const item = el("li", undefined, { class: "collection-item steering-note" });
       const heading = el("div", undefined, { class: "steering-note-heading" });
       heading.append(statusPill(state), document.createTextNode(" "), el("code", String(note.note_id || "unknown")));
-      if (note.node_id) heading.append(document.createTextNode(" · Node "), el("code", String(note.node_id)));
+      if (note.node_id) heading.append(document.createTextNode(T.node_2), el("code", String(note.node_id)));
       item.append(heading);
       const facts = [];
-      if (note.created_at) facts.push(`Created ${note.created_at}`);
-      if (note.attempt_id) facts.push(`Consuming attempt ${note.attempt_id}`);
-      if (note.claimed_at) facts.push(`Claimed ${note.claimed_at}`);
-      if (note.cancelled_at) facts.push(`Cancelled ${note.cancelled_at}`);
+      if (note.created_at) facts.push(T.created(note.created_at));
+      if (note.attempt_id) facts.push(T.consuming_attempt(note.attempt_id));
+      if (note.claimed_at) facts.push(T.claimed(note.claimed_at));
+      if (note.cancelled_at) facts.push(T.cancelled(note.cancelled_at));
       if (facts.length) item.append(el("p", facts.join(" · "), { class: "grey-text text-darken-3 steering-note-meta" }));
       item.append(el("div", typeof note.text === "string" ? note.text : "", { class: "output-text steering-note-text" }));
       list.append(item);
@@ -267,7 +296,7 @@ function renderSteeringNotesSection(steering, nodeId) {
     section.append(list);
   }
   if (typeof steering.omitted_count === "number" && steering.omitted_count > 0) {
-    section.append(el("p", steering.explanation || `${steering.omitted_count} steering notes omitted.`, { class: "grey-text text-darken-3" }));
+    section.append(el("p", steering.explanation || T.steering_notes_omitted(steering.omitted_count), { class: "grey-text text-darken-3" }));
   }
   return section;
 }
@@ -275,20 +304,21 @@ function renderSteeringNotesSection(steering, nodeId) {
 function renderValue(value, fallbackLabel) {
   if (isAbsenceObject(value)) return absenceNode(value);
   if (value === null || value === undefined) {
-    return el("span", fallbackLabel || "Unknown (not provided)", { class: "grey-text text-darken-3" });
+    return el("span", fallbackLabel || T.unknown_not_provided, { class: "grey-text text-darken-3" });
   }
-  if (typeof value === "boolean") return document.createTextNode(value ? "Yes" : "No");
+  if (typeof value === "boolean") return document.createTextNode(value ? T.yes : T.no);
   if (typeof value === "string" || typeof value === "number") return document.createTextNode(String(value));
   return document.createTextNode(String(value));
 }
 
-function factItem(label, valueNodeOrText) {
+function factItem(label, valueNodeOrText, hintKey) {
   const box = el("div", undefined, { class: "col s12 m6 l4" });
   box.append(el("dt", label, { class: "grey-text text-darken-3" }));
   const dd = el("dd");
   if (valueNodeOrText instanceof Node) dd.append(valueNodeOrText);
   else dd.append(renderValue(valueNodeOrText));
   box.append(dd);
+  if (hintKey) box.append(hintLine(hintKey));
   return box;
 }
 
@@ -323,7 +353,7 @@ function buildLink(label, rawHref, cls) {
   const href = pageUrlFromApiOrHref(rawHref);
   if (!href) {
     const unavailableCls = cls && cls.includes("mono") ? "grey-text text-darken-3 mono" : "grey-text text-darken-3";
-    return el("span", `${label} (link unavailable)`, { class: unavailableCls });
+    return el("span", T.link_unavailable(label), { class: unavailableCls });
   }
   const a = el("a", label, { href, class: cls || "blue-text text-darken-3" });
   a.addEventListener("click", (e) => {
@@ -349,11 +379,82 @@ function banner(pillKey, pillLabel, titleText, reasonText, extraNode) {
 function errorBanner(status, message, detail) {
   const box = el("div", undefined, { class: `card-panel ${toneClasses("error")}`, role: "alert" });
   const head = el("div");
-  head.append(el("span", status ? `! HTTP ${status}` : "! Error", { class: `chip ${toneClasses("error")}` }));
-  head.append(el("strong", message || "Request failed"));
+  head.append(el("span", status ? T.http(status) : T.error, { class: `chip ${toneClasses("error")}` }));
+  head.append(el("strong", message || T.request_failed));
   box.append(head);
   if (detail) box.append(el("p", detail));
   return box;
+}
+
+/* ---------- Label table (the single source of display wording) ---------- */
+
+/* Each internal term maps to { label, hint, glossaryTerm }. `label` is the plain wording a view leads with;
+   `legacy` is the evidence wording kept verbatim inside Details so the auditor's strings stay available. */
+
+function labelOf(key) {
+  return LABELS[key].label;
+}
+
+function legacyLabelOf(key) {
+  return LABELS[key].legacy || LABELS[key].label;
+}
+
+function hintText(key) {
+  const entry = LABELS[key];
+  return T.glossary(entry.hint, entry.glossaryTerm);
+}
+
+function hintLine(key) {
+  return el("dd", hintText(key), { class: "grey-text text-darken-3" });
+}
+
+function unconfirmedNode() {
+  return symbolChipWithText(resolveStatusMeta("uncertain"), labelOf("unconfirmed"));
+}
+
+function plainRunResult(data) {
+  const outcome = typeof data?.outcome === "string" ? data.outcome : "";
+  const settlement = typeof data?.settlement === "string" ? data.settlement : "";
+  const words = LABELS.values;
+  if (!outcome && !settlement) return null;
+  const finishedOutcomes = ["succeeded", "partial", "failed", "cancelled", "blocked"];
+  if (settlement === "unsettled") return finishedOutcomes.includes(outcome) ? words.resultPending : words.resultInProgress;
+  if (settlement !== "settled" && settlement !== "cleared") return null;
+  if (outcome === "succeeded") return words.resultClean;
+  if (outcome === "partial") return words.resultPartial;
+  if (outcome === "failed") return words.resultFailed;
+  if (outcome === "cancelled") return words.resultCancelled;
+  if (outcome === "blocked") return words.resultBlocked;
+  return null;
+}
+
+function plainResultNode(data) {
+  const text = plainRunResult(data);
+  return text ? document.createTextNode(text) : unconfirmedNode();
+}
+
+/* A native, keyboard-operable "Details" disclosure holding a view's identifier and evidence fields. */
+function detailsDisclosure(headingText, bodyNodes, shouldOpen, context, headingTag = "h4", summaryLabel = labelOf("details")) {
+  const disclosure = el("details", undefined, { class: "collapsible" });
+  const visibleSummary = summaryLabel || labelOf("details");
+  /* The visible word stays "Details" (or a section label such as "Evidence" on Stats); the accessible name combines heading and context when needed. */
+  const ariaLabel = visibleSummary === labelOf("details") || visibleSummary !== headingText
+    ? (context ? T.details_named_for(headingText, context) : T.details_named(headingText))
+    : visibleSummary;
+  disclosure.append(el("summary", visibleSummary, {
+    class: "collapsible-header",
+    "aria-label": ariaLabel,
+  }));
+  const body = el("div", undefined, { class: "collapsible-body" });
+  body.append(el(headingTag, headingText), el("p", hintText("details"), { class: "grey-text text-darken-3" }), ...bodyNodes);
+  disclosure.append(body);
+  setDetailsOpen(disclosure, Boolean(shouldOpen));
+  return disclosure;
+}
+
+/* True when evidence is damaged, uncertain or unavailable (so Details should open by itself). */
+function isEvidenceTrouble(value) {
+  return value === "unavailable" || value === "uncertain" || value === "damaged" || value === "evidence unavailable";
 }
 
 function isNarrowViewport() {
@@ -434,6 +535,11 @@ function syncDrawerForViewport() {
   }
 }
 
+/* Views that read the live snapshot and poll on its cadence. */
+function isLiveFamilyView(view) {
+  return view === "graph" || view === "overview";
+}
+
 function selectedFactoryRecord() {
   return (
     state.factories.find((f) => f && f.factory_id === state.selectedFactoryId)
@@ -449,8 +555,7 @@ function tabHrefForView(view) {
   return pageUrl({
     factory: state.selectedFactoryId,
     view,
-    filter: view === "queue" ? state.queueFilter : "",
-    reference: view === "receipts" ? state.receiptReference : "",
+    filter: view === "work" ? state.queueFilter : "",
   });
 }
 
@@ -458,7 +563,7 @@ function updateTabIndicator() {
   const indicator = dom.tabIndicator;
   if (!indicator || !indicator.style) return;
   const activeTab = dom.viewTabs.find((tab) => tab.dataset.view === state.activeView);
-  const tabLi = activeTab?.parentNode && activeTab.parentNode.nodeType === 1 ? activeTab.parentNode : null;
+  const tabLi = activeTab?.parentNode && activeTab.parentNode.nodeType === 1 && activeTab.parentNode.classList.contains("tab") ? activeTab.parentNode : null;
   if (!activeTab || !tabLi) {
     indicator.style.left = "0px";
     indicator.style.width = "0px";
@@ -472,25 +577,25 @@ function updateTabIndicator() {
 
 function updateChrome() {
   const fac = selectedFactoryRecord();
-  const facLabel = fac ? `${fac.name || fac.factory_id} (${fac.current_version || "Unknown (not provided)"})` : (state.selectedFactoryId || "");
-  if (dom.viewHeading) dom.viewHeading.textContent = getViewLabel(state.activeView, "Factory Viewer");
+  const facLabel = fac ? `${fac.name || fac.factory_id} (${fac.current_version || T.unknown_not_provided})` : (state.selectedFactoryId || "");
+  if (dom.viewHeading) dom.viewHeading.textContent = getViewLabel(state.activeView, T.factory_viewer);
   if (dom.factorySubtitle) {
     if (fac && fac.damaged) {
-      dom.factorySubtitle.textContent = `Factory: ${fac.name || fac.factory_id} · ID: ${fac.factory_id} · Status: Damaged / uncertain`;
+      dom.factorySubtitle.textContent = T.factory_id_status_damaged_uncertain(fac.name || fac.factory_id, fac.factory_id);
     } else if (fac && fac.deleted) {
-      const deletedAt = fac.deletion?.deleted_at || "Unknown (not provided)";
-      dom.factorySubtitle.textContent = `Factory: ${fac.name || fac.factory_id} · ID: ${fac.factory_id} · Current version: ${fac.current_version || "Unknown (not provided)"} · Deleted at ${deletedAt}`;
+      const deletedAt = fac.deletion?.deleted_at || T.unknown_not_provided;
+      dom.factorySubtitle.textContent = T.factory_id_current_version_deleted_at(fac.name || fac.factory_id, fac.factory_id, fac.current_version || T.unknown_not_provided, deletedAt);
     } else {
       dom.factorySubtitle.textContent = fac
-        ? `Factory: ${fac.name || fac.factory_id} · ID: ${fac.factory_id} · Current version: ${fac.current_version || "Unknown (not provided)"} · Management: ${fac.management || "Unknown (not provided)"}`
+        ? T.factory_id_current_version_management(fac.name || fac.factory_id, fac.factory_id, fac.current_version || T.unknown_not_provided, fac.management || T.unknown_not_provided)
         : (state.selectedFactoryId
-          ? `Factory ID: ${state.selectedFactoryId}`
-          : "Select a factory from the sidebar or list to inspect its live graph and records.");
+          ? T.factory_id_2(state.selectedFactoryId)
+          : T.select_a_factory_from_the_sidebar_or_l);
     }
   }
   if (dom.headerScope) {
-    const scopeSuffix = fac?.damaged ? " · Damaged · Read-only" : (fac?.deleted ? " · Deleted · Read-only" : " · Read-only");
-    dom.headerScope.textContent = facLabel ? `${facLabel}${scopeSuffix}` : "Read-only local dashboard";
+    const scopeSuffix = fac?.damaged ? T.damaged_read_only : (fac?.deleted ? T.deleted_read_only : T.read_only);
+    dom.headerScope.textContent = facLabel ? `${facLabel}${scopeSuffix}` : T.read_only_local_dashboard;
   }
   for (const tab of dom.viewTabs) {
     const view = tab.dataset.view;
@@ -499,10 +604,12 @@ function updateChrome() {
     const href = rawHref ? safeHref(rawHref) : null;
     const available = Boolean(href);
     const parentLi = tab.parentNode && tab.parentNode.nodeType === 1 ? tab.parentNode : null;
+    setTextIfChanged(tab, getViewLabel(view, view));
     tab.classList.toggle("active", isCurrent);
     tab.classList.toggle("blue-grey-text", !available);
     tab.classList.toggle("text-lighten-2", !available);
     if (parentLi) parentLi.classList.toggle("disabled", !available);
+    if (parentLi && String(parentLi.tagName).toLowerCase() === "li" && !parentLi.classList.contains("tab")) parentLi.classList.toggle("active", isCurrent);
     if (isCurrent) {
       tab.setAttribute("aria-current", "page");
     } else {
@@ -520,101 +627,105 @@ function updateChrome() {
 }
 
 let sidebarSecondaryBox = null;
+let sidebarStaleSlot = null;
+let sidebarSecondaryBody = null;
+let sidebarSecondarySig = null;
+let sidebarStaleSig = "";
+let sidebarMode = "";
+const sidebarItems = new Map();
 
 function ensureSidebarSecondaryContainer() {
   const parent = dom.factoriesList?.parentNode;
   if (!parent) return null;
   if (!sidebarSecondaryBox || sidebarSecondaryBox.parentNode !== parent) {
     sidebarSecondaryBox = el("div", undefined, { class: "section" });
+    sidebarStaleSlot = el("div");
+    sidebarSecondaryBody = el("div");
+    sidebarSecondaryBox.append(sidebarStaleSlot, sidebarSecondaryBody);
     parent.append(sidebarSecondaryBox);
+    sidebarSecondarySig = null;
+    sidebarStaleSig = "";
   }
   return sidebarSecondaryBox;
 }
 
-function createSidebarFactoryItem(f, metaText, targetView) {
-  const canLink = typeof f.factory_id === "string" && VALID_ID.test(f.factory_id);
-  if (!canLink) {
-    const box = el("div", undefined, { class: "collection-item grey-text text-darken-4" });
-    const nameEl = el("div");
-    nameEl.append(el("strong", f.name || f.factory_id || "Unknown factory"));
-    box.append(nameEl);
-    box.append(el("div", metaText, { class: "grey-text text-darken-3" }));
-    return box;
+/* What a status dot says: a symbol and a word (never colour alone) plus its text alternative. Damaged entries and
+   factories without a readable summary say "evidence unavailable"; nothing is guessed. */
+function factoryDotModel(f, kind) {
+  let meta;
+  let attention = 0;
+  if (kind === "deleted") {
+    meta = resolveStatusMeta("deleted");
+  } else if (kind === "damaged" || !f.summary || f.summary.evidence !== "available") {
+    meta = resolveAbsenceMeta("evidence unavailable");
+  } else {
+    meta = resolveStatusMeta(f.summary.state);
+    attention = Number.isInteger(f.summary.attention_count) && f.summary.attention_count > 0 ? f.summary.attention_count : 0;
   }
-  const href = pageUrl({ factory: f.factory_id, view: targetView || "live" });
-  const isSelected = f.factory_id === state.selectedFactoryId;
-  const a = el("a", undefined, {
-    href,
-    class: isSelected
-      ? "collection-item active teal darken-3 white-text"
-      : "collection-item grey-text text-darken-4",
-    ...(isSelected ? { "aria-current": "page" } : {}),
-  });
-  const nameEl = el("div");
-  nameEl.append(el("strong", f.name || f.factory_id));
-  a.append(nameEl);
-  a.append(el("div", metaText, { class: isSelected ? "white-text" : "grey-text text-darken-3" }));
-  a.addEventListener("click", (e) => {
-    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
-    e.preventDefault();
-    if (isNarrowViewport()) setDrawerOpen(false, "main");
-    navigateToUrl(href, true);
-  });
-  return a;
+  return { symbol: meta.symbol, label: meta.label, tone: meta.tone, attention };
 }
 
-function renderSidebarFactories() {
-  if (!dom.factoriesList) return;
-  dom.factoriesList.replaceChildren();
-  const secondary = ensureSidebarSecondaryContainer();
-  if (secondary) secondary.replaceChildren();
-  if (state.factoriesStatus === "loading") {
-    dom.factoriesList.setAttribute("aria-busy", "true");
-    dom.factoriesList.append(el("div", "Loading factories...", { class: `collection-item ${toneClasses("muted")}` }));
-    return;
-  }
-  dom.factoriesList.setAttribute("aria-busy", "false");
-  if (state.factoriesStatus === "error" || state.factoriesError) {
-    const err = state.factoriesError || { status: null, message: "Failed to load factories list.", detail: "" };
-    const errBox = el("div", undefined, { class: `collection-item ${toneClasses("error")}`, role: "alert" });
-    const head = el("div");
-    head.append(el("span", err.status ? `! HTTP ${err.status}` : "! Error", { class: `chip ${toneClasses("error")}` }));
-    head.append(el("strong", err.message || "Request failed"));
-    errBox.append(head);
-    if (err.detail) errBox.append(el("p", err.detail));
-    dom.factoriesList.append(errBox);
-    return;
-  }
-  const hasAny = state.factories.length > 0 || state.deletedFactories.length > 0 || state.damagedFactories.length > 0;
-  if (!hasAny) {
-    const item = el("div", undefined, { class: "collection-item" });
-    item.append(absenceNode(state.factoriesAbsence || { absence: "no records", explanation: "No published factories." }));
-    dom.factoriesList.append(item);
-  } else if (!state.factories.length) {
-    const item = el("div", undefined, { class: "collection-item" });
-    item.append(absenceNode({ absence: "no records", explanation: "No active factories." }));
-    dom.factoriesList.append(item);
+function createSidebarItem(f, targetView) {
+  const canLink = typeof f.factory_id === "string" && VALID_ID.test(f.factory_id);
+  const nameStrong = el("strong");
+  const meta = el("div");
+  const status = el("div");
+  const entry = { canLink, nameStrong, meta, status, dotSig: null, selected: null, root: null };
+  if (!canLink) {
+    entry.root = el("div", undefined, { class: "collection-item grey-text text-darken-4" });
   } else {
-    for (const f of state.factories) {
-      if (!f || typeof f.factory_id !== "string") continue;
-      const mgmt = resolveSidebarManagementLabel(f.management);
-      dom.factoriesList.append(createSidebarFactoryItem(f, `${f.current_version || "v?"} · ${mgmt} · ${f.factory_id}`, "live"));
-    }
+    const href = pageUrl({ factory: f.factory_id, view: targetView || "overview" });
+    entry.root = el("a", undefined, { href, class: "collection-item grey-text text-darken-4" });
+    entry.root.addEventListener("click", (e) => {
+      if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+      e.preventDefault();
+      if (isNarrowViewport()) setDrawerOpen(false, "main");
+      navigateToUrl(href, true);
+    });
   }
+  const nameBox = el("div");
+  nameBox.append(nameStrong);
+  entry.root.append(nameBox, meta, status);
+  return entry;
+}
 
-  if (!secondary) return;
+/* Updates one row in place, so a poll never replaces a link that has focus. */
+function patchSidebarItem(entry, f, metaText, kind) {
+  const selected = entry.canLink && f.factory_id === state.selectedFactoryId;
+  if (entry.selected !== selected) {
+    entry.selected = selected;
+    setAttrIfChanged(entry.root, "class", selected ? "collection-item active teal darken-3 white-text" : "collection-item grey-text text-darken-4");
+    if (selected) entry.root.setAttribute("aria-current", "page");
+    else entry.root.removeAttribute("aria-current");
+    setAttrIfChanged(entry.meta, "class", selected ? "white-text" : "grey-text text-darken-3");
+  }
+  setTextIfChanged(entry.nameStrong, f.name || f.factory_id || T.unknown_factory);
+  setTextIfChanged(entry.meta, metaText);
+  const dot = factoryDotModel(f, kind);
+  const sig = JSON.stringify(dot);
+  if (sig === entry.dotSig) return;
+  entry.dotSig = sig;
+  const chip = el("span", `${dot.symbol} ${dot.label}`, { class: `chip ${toneClasses(dot.tone)}`, role: "img", "aria-label": T.sidebar_status_alt(dot.label) });
+  const nodes = [chip];
+  if (dot.attention > 0) nodes.push(document.createTextNode(" "), el("span", T.sidebar_attention(dot.attention), { class: `chip ${toneClasses("warn")}` }));
+  entry.status.replaceChildren(...nodes);
+}
+
+function buildSidebarSecondary() {
+  const frag = [];
   if (state.damagedFactories.length > 0) {
     const dmgSec = el("section", undefined, { class: "section" });
-    dmgSec.append(el("h3", `Damaged / uncertain (${state.damagedFactories.length})`, { class: "red-text text-darken-4" }));
+    dmgSec.append(el("h3", T.damaged_uncertain(state.damagedFactories.length), { class: "red-text text-darken-4" }));
     const dmgList = el("div", undefined, { class: "collection" });
     for (const f of state.damagedFactories) {
       if (!f || typeof f.factory_id !== "string") continue;
-      dmgList.append(createSidebarFactoryItem(f, `! Damaged · ? Uncertain · ${f.factory_id}`, "inspect"));
+      const item = createSidebarItem(f, "definition");
+      patchSidebarItem(item, f, T.damaged_uncertain_3(f.factory_id), "damaged");
+      dmgList.append(item.root);
     }
     dmgSec.append(dmgList);
-    secondary.append(dmgSec);
+    frag.push(dmgSec);
   }
-
   const deletedDetails = el("details", undefined, {
     class: "collapsible",
     ...(state.deletedSectionOpen ? { open: true } : {}),
@@ -622,34 +733,113 @@ function renderSidebarFactories() {
   deletedDetails.addEventListener("toggle", () => {
     state.deletedSectionOpen = Boolean(deletedDetails.open);
   });
-  deletedDetails.append(el("summary", `Deleted (${state.deletedFactories.length})`, { class: "collapsible-header grey-text text-darken-3" }));
+  deletedDetails.append(el("summary", T.deleted(state.deletedFactories.length), { class: "collapsible-header grey-text text-darken-3" }));
   const delBody = el("div", undefined, { class: "collapsible-body" });
   if (!state.deletedFactories.length) {
-    delBody.append(el("p", "No deleted factories.", { class: "grey-text text-darken-3" }));
+    delBody.append(el("p", T.no_deleted_factories, { class: "grey-text text-darken-3" }));
   } else {
     const delList = el("div", undefined, { class: "collection" });
     for (const f of state.deletedFactories) {
       if (!f || typeof f.factory_id !== "string") continue;
-      const deletedAt = f.deletion?.deleted_at || "Unknown time";
-      delList.append(createSidebarFactoryItem(f, `${f.current_version || "v?"} · ⊗ Deleted (${deletedAt}) · ${f.factory_id}`, "live"));
+      const deletedAt = f.deletion?.deleted_at || T.unknown_time;
+      const item = createSidebarItem(f, "overview");
+      patchSidebarItem(item, f, T.deleted_3(f.current_version || T.unknown_version, deletedAt, f.factory_id), "deleted");
+      delList.append(item.root);
     }
     delBody.append(delList);
   }
   deletedDetails.append(delBody);
-  secondary.append(deletedDetails);
+  frag.push(deletedDetails);
+  return frag;
+}
+
+function renderSidebarFactories() {
+  if (!dom.factoriesList) return;
+  const secondary = ensureSidebarSecondaryContainer();
+  const setMode = (mode) => {
+    if (sidebarMode === mode) return false;
+    sidebarMode = mode;
+    sidebarItems.clear();
+    dom.factoriesList.replaceChildren();
+    return true;
+  };
+  if (state.factoriesStatus === "loading") {
+    setMode("loading");
+    dom.factoriesList.replaceChildren();
+    dom.factoriesList.setAttribute("aria-busy", "true");
+    dom.factoriesList.append(el("div", T.loading_factories, { class: `collection-item ${toneClasses("muted")}` }));
+    if (sidebarSecondaryBody) sidebarSecondaryBody.replaceChildren();
+    sidebarSecondarySig = null;
+    return;
+  }
+  dom.factoriesList.setAttribute("aria-busy", "false");
+  if (state.factoriesStatus === "error" || state.factoriesError) {
+    setMode("error");
+    dom.factoriesList.replaceChildren();
+    const err = state.factoriesError || { status: null, message: T.failed_to_load_factories_list, detail: "" };
+    const errBox = el("div", undefined, { class: `collection-item ${toneClasses("error")}`, role: "alert" });
+    const head = el("div");
+    head.append(el("span", err.status ? T.http(err.status) : T.error, { class: `chip ${toneClasses("error")}` }));
+    head.append(el("strong", err.message || T.request_failed));
+    errBox.append(head);
+    if (err.detail) errBox.append(el("p", err.detail));
+    dom.factoriesList.append(errBox);
+    if (sidebarSecondaryBody) sidebarSecondaryBody.replaceChildren();
+    sidebarSecondarySig = null;
+    return;
+  }
+  const hasAny = state.factories.length > 0 || state.deletedFactories.length > 0 || state.damagedFactories.length > 0;
+  const active = state.factories.filter((f) => f && typeof f.factory_id === "string");
+  if (!hasAny || !active.length) {
+    const mode = !hasAny ? "none" : "no-active";
+    setMode(mode);
+    dom.factoriesList.replaceChildren();
+    const item = el("div", undefined, { class: "collection-item" });
+    item.append(!hasAny
+      ? absenceNode(state.factoriesAbsence || { absence: "no records", explanation: T.no_published_factories_2 })
+      : absenceNode({ absence: "no records", explanation: T.no_active_factories_2 }));
+    dom.factoriesList.append(item);
+  } else {
+    setMode("list");
+    const wanted = new Set(active.map((f) => f.factory_id));
+    for (const [id, entry] of sidebarItems) {
+      if (!wanted.has(id)) {
+        entry.root.remove();
+        sidebarItems.delete(id);
+      }
+    }
+    active.forEach((f, index) => {
+      let entry = sidebarItems.get(f.factory_id);
+      if (!entry) {
+        entry = createSidebarItem(f, "overview");
+        sidebarItems.set(f.factory_id, entry);
+      }
+      patchSidebarItem(entry, f, `${f.current_version || T.unknown_version} · ${resolveSidebarManagementLabel(f.management)} · ${f.factory_id}`, "active");
+      /* Only move a row that is out of place: moving an attached node would drop its focus. */
+      if (dom.factoriesList.children[index] !== entry.root) dom.factoriesList.insertBefore(entry.root, dom.factoriesList.children[index] || null);
+    });
+  }
+
+  if (!secondary) return;
+  sidebarStaleSig = syncStaleSlot(sidebarStaleSlot, state.factoriesStale, sidebarStaleSig);
+  const sig = JSON.stringify([state.damagedFactories, state.deletedFactories, state.selectedFactoryId]);
+  if (sig !== sidebarSecondarySig) {
+    sidebarSecondarySig = sig;
+    sidebarSecondaryBody.replaceChildren(...buildSidebarSecondary());
+  }
 }
 
 function formatDeletionBannerText(source) {
   const del = source?.deletion;
-  const deletedAt = del?.deleted_at || source?.deleted_at || "Unknown (not provided)";
+  const deletedAt = del?.deleted_at || source?.deleted_at || T.unknown_not_provided;
   const actor = del?.deleted_by?.pi_session_id
-    ? ` by ${del.deleted_by.pi_session_id} (${del.deleted_by.incarnation_id})`
-    : (del?.deleted_by?.incarnation_id ? ` by ${del.deleted_by.incarnation_id}` : "");
-  return `Deleted at ${deletedAt}${actor}. History and retained versions remain readable; no mutations or new launches are permitted.`;
+    ? T.by(del.deleted_by.pi_session_id, del.deleted_by.incarnation_id)
+    : (del?.deleted_by?.incarnation_id ? T.by_2(del.deleted_by.incarnation_id) : "");
+  return T.deleted_at_history_and_retained_versio(deletedAt, actor);
 }
 
 function renderDeletedBanner(source) {
-  return banner("deleted", "Deleted", "This factory is permanently deleted", formatDeletionBannerText(source));
+  return banner("deleted", T.deleted_2, T.this_factory_is_permanently_deleted, formatDeletionBannerText(source));
 }
 
 function appendDeletedBannerIfPresent(container, data, fallback) {
@@ -659,100 +849,234 @@ function appendDeletedBannerIfPresent(container, data, fallback) {
 
 /* ---------- Pure DOM View Renderers ---------- */
 
+/* The one-line status on a card: the Overview's own wording for the same state, fed by the summary. */
+function factoryCardStatusText(summary) {
+  const progress = summary.progress && typeof summary.progress === "object"
+    ? {
+      total: summary.progress.total,
+      finished: summary.progress.finished,
+      active: (Array.isArray(summary.progress.active) ? summary.progress.active : []).map((st) => ({ number: st.number, id: st.id, stateKey: st.state_key })),
+    }
+    : null;
+  return overviewStatusText(summary, summary.state, progress);
+}
+
+function createFactoryCard(f) {
+  const article = el("article", undefined, { class: "card" });
+  const body = el("div", undefined, { class: "card-content" });
+  const title = el("h4", undefined, { class: "card-title" });
+  const pillSlot = el("div");
+  const statusEl = el("p");
+  const facts = el("div");
+  body.append(title, pillSlot, statusEl, facts);
+  const action = el("div", undefined, { class: "card-action" });
+  article.append(body, action);
+  const col = el("div", undefined, { class: "col s12 m6 l4" });
+  col.append(article);
+  const href = pageUrl({ factory: f.factory_id, view: "overview" });
+  const link = buildLink(T.open_overview_for(f.name || f.factory_id), href, "btn teal darken-3 white-text");
+  action.append(link);
+  return { col, title, pillSlot, statusEl, facts, link, sig: null };
+}
+
+function patchFactoryCard(card, f) {
+  setTextIfChanged(card.title, f.name || f.factory_id);
+  setTextIfChanged(card.link, T.open_overview_for(f.name || f.factory_id));
+  const sig = JSON.stringify([f.name, f.summary]);
+  if (sig === card.sig) return;
+  card.sig = sig;
+  const summary = f.summary;
+  if (!summary || summary.evidence !== "available") {
+    card.pillSlot.replaceChildren(absenceNode({
+      absence: "evidence unavailable",
+      explanation: summary && typeof summary.explanation === "string" && summary.explanation ? summary.explanation : T.factory_card_no_summary,
+    }));
+    card.statusEl.replaceChildren();
+    card.facts.replaceChildren();
+    return;
+  }
+  const meta = resolveStatusMeta(summary.state);
+  card.pillSlot.replaceChildren(el("span", `${meta.symbol} ${meta.label}`, { class: `chip ${toneClasses(meta.tone)}` }));
+  setTextIfChanged(card.statusEl, factoryCardStatusText(summary));
+  const depth = Number.isInteger(summary.queue_depth) ? summary.queue_depth : 0;
+  const attention = Number.isInteger(summary.attention_count) ? summary.attention_count : 0;
+  const attentionTone = attention > 0 ? "warn" : "muted";
+  card.facts.replaceChildren(
+    el("span", depth > 0 ? T.overview_queue_depth(depth) : T.factory_card_queue_empty, { class: `chip ${toneClasses("info")}` }),
+    document.createTextNode(" "),
+    el("span", attention > 0 ? T.factory_card_attention(attention) : T.factory_card_attention_none, { class: `chip ${toneClasses(attentionTone)}` }),
+  );
+}
+
+function createFactoriesDom() {
+  const root = el("div");
+  const staleSlot = el("div");
+  const activeSlot = el("div");
+  const heading = el("h3", T.factory_cards_heading);
+  const row = el("div", undefined, { class: "row" });
+  const detailsHost = el("div");
+  const noneSlot = el("div");
+  const damagedSlot = el("div");
+  const deletedSlot = el("div");
+  activeSlot.append(noneSlot, heading, row, detailsHost);
+  root.append(staleSlot, activeSlot, damagedSlot, deletedSlot);
+  return { root, staleSlot, staleSig: "", heading, row, detailsHost, details: null, detailsNeeded: false, idsSig: null, noneSlot, cards: new Map(), damagedSlot, damagedSig: null, deletedSlot, deletedSig: null };
+}
+
+function patchFactoriesDom(fd) {
+  fd.staleSig = syncStaleSlot(fd.staleSlot, state.factoriesStale, fd.staleSig);
+  const active = state.factories.filter((f) => f && typeof f.factory_id === "string");
+  fd.heading.hidden = fd.row.hidden = active.length === 0;
+  if (!active.length) {
+    if (!fd.noneSlot.firstChild) fd.noneSlot.append(banner(T.no_records_3, T.no_active_factories, T.no_active_factories, T.no_active_factories_remain_see_damaged));
+    fd.row.replaceChildren();
+    fd.cards.clear();
+    fd.detailsHost.replaceChildren();
+    fd.details = null;
+    fd.idsSig = null;
+  } else {
+    fd.noneSlot.replaceChildren();
+    const wanted = new Set(active.map((f) => f.factory_id));
+    for (const [id, card] of fd.cards) {
+      if (!wanted.has(id)) {
+        card.col.remove();
+        fd.cards.delete(id);
+      }
+    }
+    active.forEach((f, index) => {
+      let card = fd.cards.get(f.factory_id);
+      if (!card) {
+        card = createFactoryCard(f);
+        fd.cards.set(f.factory_id, card);
+      }
+      patchFactoryCard(card, f);
+      if (fd.row.children[index] !== card.col) fd.row.insertBefore(card.col, fd.row.children[index] || null);
+    });
+    /* The identifiers keep their own Details, in the shape the table always had. */
+    const idsSig = JSON.stringify(active.map((f) => [f.factory_id, f.name, f.current_version, f.management]));
+    if (idsSig !== fd.idsSig) {
+      fd.idsSig = idsSig;
+      const evidenceRows = active.map((f) => [
+        { asRowHeader: true, content: el("strong", f.name || f.factory_id) },
+        el("code", f.factory_id),
+        f.current_version || T.unknown_not_provided,
+        statusPill(f.management),
+      ]);
+      const table = buildTable(T.identifiers_of_the_published_active_fa, [T.factory, T.factory_id, legacyLabelOf("currentVersion"), legacyLabelOf("management")], evidenceRows);
+      const needOpen = active.some((f) => !f.current_version || !f.management);
+      if (!fd.details) {
+        fd.detailsBody = el("div");
+        fd.details = detailsDisclosure(T.factory_identifiers, [fd.detailsBody], needOpen, undefined, "h3");
+        fd.detailsHost.append(fd.details);
+      } else if (needOpen && !fd.detailsNeeded) {
+        setDetailsOpen(fd.details, true);
+      }
+      fd.detailsNeeded = needOpen;
+      fd.detailsBody.replaceChildren(table);
+    }
+  }
+
+  const damagedSig = JSON.stringify(state.damagedFactories);
+  if (damagedSig !== fd.damagedSig) {
+    fd.damagedSig = damagedSig;
+    fd.damagedSlot.replaceChildren(...(state.damagedFactories.length ? [buildDamagedSection()] : []));
+  }
+  const deletedSig = JSON.stringify(state.deletedFactories);
+  if (deletedSig !== fd.deletedSig) {
+    fd.deletedSig = deletedSig;
+    fd.deletedSlot.replaceChildren(...(state.deletedFactories.length ? [buildDeletedSection()] : []));
+  }
+}
+
+function buildDamagedSection() {
+  const dmgSec = el("section", undefined, { class: "card" });
+  const dmgBody = el("div", undefined, { class: "card-content" });
+  dmgBody.append(el("h3", T.damaged_uncertain_factories, { class: "card-title" }));
+  dmgBody.append(banner("unavailable", T.damaged_2, T.deletion_evidence_could_not_be_verifie, T.affected_factories_fail_closed_and_are));
+  const dmgRows = state.damagedFactories.map((f) => {
+    const canOpen = typeof f.factory_id === "string" && VALID_ID.test(f.factory_id);
+    return [
+      { asRowHeader: true, content: el("strong", f.name || f.factory_id) },
+      el("code", f.factory_id),
+      statusPill("uncertain", T.damaged_uncertain_2),
+      absenceNode({ absence: "evidence unavailable", explanation: T.factory_card_damaged_summary }),
+      f.explanation || T.deletion_evidence_is_damaged,
+      canOpen
+        ? buildLink(T.inspect(f.name || f.factory_id), pageUrl({ factory: f.factory_id, view: "definition" }), "btn-flat teal-text text-darken-3")
+        : "—",
+    ];
+  });
+  dmgBody.append(buildTable(T.factories_with_damaged_deletion_eviden, [T.factory, T.factory_id, T.status, T.factory_summary, T.explanation, T.inspect_2], dmgRows));
+  dmgSec.append(dmgBody);
+  return dmgSec;
+}
+
+function buildDeletedSection() {
+  const delSec = el("section", undefined, { class: "card" });
+  const delBody = el("div", undefined, { class: "card-content" });
+  delBody.append(el("h3", T.deleted_factories, { class: "card-title" }));
+  const delRows = state.deletedFactories.map((f) => {
+    const href = pageUrl({ factory: f.factory_id, view: "overview" });
+    return [
+      { asRowHeader: true, content: el("strong", f.name || f.factory_id) },
+      el("code", f.factory_id),
+      f.current_version || T.unknown_not_provided,
+      statusPill("deleted"),
+      f.deletion?.deleted_at || T.unknown_not_provided,
+      buildLink(T.open_deleted_factory(f.name || f.factory_id), href, "btn-flat teal-text text-darken-3"),
+    ];
+  });
+  delBody.append(buildTable(T.permanently_retired_deleted_factories, [T.factory, T.factory_id, T.current_version, T.status, T.deleted_at, T.open_2], delRows));
+  delSec.append(delBody);
+  return delSec;
+}
+
+/* The Factories page: a card per active factory, patched in place so a list poll keeps focus on a card's link. */
 function renderFactoriesView(container) {
   if (state.factoriesStatus === "loading") {
-    container.append(el("p", "Loading factories..."));
+    state.factoriesDom = null;
+    container.replaceChildren(el("p", T.loading_factories));
     return;
   }
   if (state.factoriesStatus === "error" || state.factoriesError) {
-    const err = state.factoriesError || { status: null, message: "Unable to load factories list", detail: "" };
-    container.append(errorBanner(err.status, err.message || "Unable to load factories list", err.detail));
+    state.factoriesDom = null;
+    const err = state.factoriesError || { status: null, message: T.unable_to_load_factories_list, detail: "" };
+    container.replaceChildren(errorBanner(err.status, err.message || T.unable_to_load_factories_list, err.detail));
     return;
   }
   const hasAny = state.factories.length > 0 || state.deletedFactories.length > 0 || state.damagedFactories.length > 0;
   if (!hasAny) {
-    if (state.factoriesAbsence) {
-      container.append(banner(state.factoriesAbsence.absence, undefined, "No published factories", state.factoriesAbsence.explanation || "No factories are published in this configured state directory."));
-    } else {
-      container.append(banner("no records", "No records", "No published factories", "No factories are published in this configured state directory."));
-    }
+    state.factoriesDom = null;
+    container.replaceChildren(state.factoriesAbsence
+      ? banner(state.factoriesAbsence.absence, undefined, T.no_published_factories, state.factoriesAbsence.explanation || T.no_factories_are_published_in_this_con)
+      : banner(T.no_records_3, T.no_records_2, T.no_published_factories, T.no_factories_are_published_in_this_con));
     return;
   }
-  if (state.factories.length > 0) {
-    const rows = state.factories.map((f) => {
-      const href = pageUrl({ factory: f.factory_id, view: "live" });
-      return [
-        { asRowHeader: true, content: el("strong", f.name || f.factory_id) },
-        el("code", f.factory_id),
-        f.current_version || "Unknown (not provided)",
-        statusPill(f.management),
-        buildLink(`Open Live Graph for ${f.name || f.factory_id}`, href, "btn teal darken-3 white-text"),
-      ];
-    });
-    container.append(buildTable("Published active factories in the configured state directory", ["Factory", "Factory ID", "Current version", "Management", "Live Graph"], rows));
-  } else {
-    container.append(banner("no records", "No active factories", "No active factories", "No active factories remain; see Damaged or Deleted sections below."));
+  let fd = state.factoriesDom;
+  if (!fd || fd.root.parentNode !== container) {
+    fd = createFactoriesDom();
+    state.factoriesDom = fd;
+    container.replaceChildren(fd.root);
   }
-
-  if (state.damagedFactories.length > 0) {
-    const dmgSec = el("section", undefined, { class: "card" });
-    const dmgBody = el("div", undefined, { class: "card-content" });
-    dmgBody.append(el("h3", "Damaged / uncertain factories", { class: "card-title" }));
-    dmgBody.append(banner("unavailable", "Damaged", "Deletion evidence could not be verified for one or more factories", "Affected factories fail closed and are never shown as active."));
-    const dmgRows = state.damagedFactories.map((f) => {
-      const canOpen = typeof f.factory_id === "string" && VALID_ID.test(f.factory_id);
-      return [
-        { asRowHeader: true, content: el("strong", f.name || f.factory_id) },
-        el("code", f.factory_id),
-        statusPill("uncertain", "Damaged / uncertain"),
-        f.explanation || "Deletion evidence is damaged.",
-        canOpen
-          ? buildLink(`Inspect ${f.name || f.factory_id}`, pageUrl({ factory: f.factory_id, view: "inspect" }), "btn-flat teal-text text-darken-3")
-          : "—",
-      ];
-    });
-    dmgBody.append(buildTable("Factories with damaged deletion evidence", ["Factory", "Factory ID", "Status", "Explanation", "Inspect"], dmgRows));
-    dmgSec.append(dmgBody);
-    container.append(dmgSec);
-  }
-
-  if (state.deletedFactories.length > 0) {
-    const delSec = el("section", undefined, { class: "card" });
-    const delBody = el("div", undefined, { class: "card-content" });
-    delBody.append(el("h3", "Deleted factories", { class: "card-title" }));
-    const delRows = state.deletedFactories.map((f) => {
-      const href = pageUrl({ factory: f.factory_id, view: "live" });
-      return [
-        { asRowHeader: true, content: el("strong", f.name || f.factory_id) },
-        el("code", f.factory_id),
-        f.current_version || "Unknown (not provided)",
-        statusPill("deleted"),
-        f.deletion?.deleted_at || "Unknown (not provided)",
-        buildLink(`Open deleted factory ${f.name || f.factory_id}`, href, "btn-flat teal-text text-darken-3"),
-      ];
-    });
-    delBody.append(buildTable("Permanently retired (deleted) factories", ["Factory", "Factory ID", "Current version", "Status", "Deleted at", "Open"], delRows));
-    delSec.append(delBody);
-    container.append(delSec);
-  }
+  patchFactoriesDom(fd);
 }
 
 function renderHeadStatusBlock(head) {
   if (!head || typeof head !== "object") return null;
   const wrap = el("section", undefined, { class: "card" });
   const body = el("div", undefined, { class: "card-content" });
-  body.append(el("h3", "Queue head eligibility", { class: "card-title" }));
+  body.append(el("h3", T.queue_head_eligibility, { class: "card-title" }));
   const elig = resolveHeadEligibility(head);
   const facts = el("dl", undefined, { class: "row" });
   facts.append(
-    factItem("Eligible to launch", statusPill(elig.eligibleStatus, elig.eligibleLabel)),
-    factItem("Blocking kind", elig.blockingKind === "text" ? elig.blockingText : statusPill(elig.blockingStatus, elig.blockingLabel)),
-    factItem("Head input", isAbsenceObject(head.input) ? absenceNode(head.input) : (head.input ? `${head.input.reference || head.input.input_id || "Unknown (not provided)"} (${head.input.bound_version || "Unknown (not provided)"})` : statusPill(undefined))),
+    factItem(T.eligible_to_launch, statusPill(elig.eligibleStatus, elig.eligibleLabel)),
+    factItem(T.blocking_kind, elig.blockingKind === "text" ? elig.blockingText : statusPill(elig.blockingStatus, elig.blockingLabel)),
+    factItem(T.head_input, isAbsenceObject(head.input) ? absenceNode(head.input) : (head.input ? `${head.input.reference || head.input.input_id || T.unknown_not_provided} (${head.input.bound_version || T.unknown_not_provided})` : statusPill(undefined))),
   );
   body.append(facts);
   if (head.explanation) body.append(el("p", head.explanation));
   if (head.without_control_fence && typeof head.without_control_fence === "object") {
-    body.append(el("p", `Without stop fence: ${head.without_control_fence.explanation || head.without_control_fence.blocking_kind || "Unknown (not provided)"}`, { class: "grey-text text-darken-3" }));
+    body.append(el("p", T.without_stop_fence(head.without_control_fence.explanation || head.without_control_fence.blocking_kind || T.unknown_not_provided), { class: "grey-text text-darken-3" }));
   }
   wrap.append(body);
   return wrap;
@@ -762,7 +1086,7 @@ function renderNodeLinkOrAbsence(linkObj, labelPrefix) {
   if (!linkObj || typeof linkObj !== "object") return renderValue(linkObj);
   if (isAbsenceObject(linkObj)) return absenceNode(linkObj);
   if (typeof linkObj.href === "string" && typeof linkObj.node_id === "string") {
-    const label = labelPrefix ? `${labelPrefix} (${linkObj.node_id} in ${linkObj.version || "bound"})` : linkObj.node_id;
+    const label = labelPrefix ? T.in(labelPrefix, linkObj.node_id, linkObj.version || T.bound) : linkObj.node_id;
     return buildLink(label, linkObj.href, "blue-text text-darken-3 mono");
   }
   return renderValue(linkObj);
@@ -794,6 +1118,15 @@ function createDetailState() {
     reasonEl: null,
     factsDl: null,
     causesWrap: null,
+    summaryEl: null,
+    durationDd: null,
+    modelDd: null,
+    nodeDetails: null,
+    detailsBody: null,
+    detailsNeeded: false,
+    leadState: null,
+    troubleInputs: null,
+    outputAtt: null,
     outputSec: null,
     outputBody: null,
     outputLoadedKey: "",
@@ -801,6 +1134,7 @@ function createDetailState() {
     outputNodeSnapshot: null,
     outputHasRendered: false,
     outputLastError: false,
+    outputEvidenceUnavailable: false,
     outputDisclosureOpen: new Map(),
     outputAttemptEntries: new Map(),
     outputTrackedDisclosures: new Map(),
@@ -812,11 +1146,13 @@ function createDetailState() {
 }
 
 function resetDetailOutputState(ds) {
+  ds.outputAtt = null;
   ds.outputLoadedKey = "";
   ds.outputFactoryId = "";
   ds.outputNodeSnapshot = null;
   ds.outputHasRendered = false;
   ds.outputLastError = false;
+  ds.outputEvidenceUnavailable = false;
   ds.outputDisclosureOpen = new Map();
   ds.outputAttemptEntries = new Map();
   ds.outputTrackedDisclosures = new Map();
@@ -832,95 +1168,102 @@ function abortOutputRequest() {
 }
 
 function formatDelegateUsageText(usage) {
-  if (!usage || typeof usage !== "object") return "unavailable";
+  if (!usage || typeof usage !== "object") return T.unavailable;
   const count = (v) => (typeof v === "number" && Number.isFinite(v) ? String(v) : "unavailable");
   const model = typeof usage.model === "string" && usage.model
     ? `${usage.model}${usage.model_source ? ` (${usage.model_source})` : ""}`
     : "unavailable";
   const parts = [
-    `input=${count(usage.input_tokens)}`,
-    `cached_input=${count(usage.cached_input_tokens)}`,
-    `cache_write=${count(usage.cache_write_tokens)}`,
-    `output=${count(usage.output_tokens)}`,
-    `model=${model}`,
+    T.input_2(count(usage.input_tokens)),
+    T.cached_input(count(usage.cached_input_tokens)),
+    T.cache_write(count(usage.cache_write_tokens)),
+    T.output(count(usage.output_tokens)),
+    T.model_2(model),
   ];
   if (typeof usage.input_tokens === "number" && typeof usage.cached_input_tokens === "number") {
     const total = usage.input_tokens + usage.cached_input_tokens;
-    if (total > 0) parts.push(`cache_hit=${Math.round((usage.cached_input_tokens / total) * 100)}%`);
+    if (total > 0) parts.push(T.cache_hit(Math.round((usage.cached_input_tokens / total) * 100)));
   }
   return parts.join(", ");
 }
 
 function delegateAuthText(d) {
   if (typeof d.auth !== "string" || !d.auth) return undefined;
-  return d.auth === "api_key" && typeof d.provider === "string" && d.provider ? `api_key via ${d.provider}` : d.auth;
+  return d.auth === "api_key" && typeof d.provider === "string" && d.provider ? T.api_key_via(d.provider) : d.auth;
 }
 
-function renderDelegateOutputSection(del) {
+function renderDelegateOutputSection(del, evidenceSink) {
   const sec = el("div", undefined, { class: "section" });
-  const heading = el("h6", "Delegate ");
+  const heading = el("h6", T.delegate);
   const isBypass = del.permission_posture === "bypass" || del.unbounded_external_effects === true;
-  if (isBypass) heading.append(statusPill("needs_attention", "Unbounded external effects"));
+  if (isBypass) heading.append(statusPill("needs_attention", T.unbounded_external_effects));
   sec.append(heading);
   const metaDl = el("dl", undefined, { class: "row" });
   const postureText = isBypass
-    ? `${del.permission_posture} — unbounded external effects`
+    ? T.unbounded_external_effects_2(del.permission_posture)
     : String(del.permission_posture || "unavailable");
   const transcriptNode = el("span");
   if (typeof del.transcript_path === "string" && del.transcript_path) {
     transcriptNode.append(el("code", del.transcript_path));
   } else {
-    transcriptNode.append(document.createTextNode("unavailable"));
+    transcriptNode.append(document.createTextNode(T.unavailable));
   }
   if (typeof del.transcript_sha256 === "string" && del.transcript_sha256) {
-    transcriptNode.append(document.createTextNode(` (sha256=${del.transcript_sha256})`));
+    transcriptNode.append(document.createTextNode(T.sha256(del.transcript_sha256)));
   }
   metaDl.append(
-    factItem("Harness", del.harness || "unavailable"),
-    factItem("CLI version", del.cli_version || "unavailable"),
-    factItem("Permission posture", postureText),
-    ...(delegateAuthText(del) ? [factItem("Auth mode", delegateAuthText(del))] : []),
-    factItem("Error class", del.error_class || "none"),
-    ...(del.session_id ? [factItem("Session ID", del.session_id)] : []),
-    factItem("Transcript", transcriptNode),
-    factItem("Usage", formatDelegateUsageText(del.usage)),
+    factItem(T.harness, del.harness || T.unavailable),
+    factItem(T.cli_version, del.cli_version || T.unavailable),
+    factItem(T.permission_posture, postureText),
+    ...(delegateAuthText(del) ? [factItem(T.auth_mode, delegateAuthText(del))] : []),
+    factItem(T.error_class, del.error_class || T.none_2),
+    ...(del.session_id ? [factItem(T.session_id, del.session_id)] : []),
+    factItem(T.transcript, transcriptNode),
+    factItem(T.usage, formatDelegateUsageText(del.usage)),
   );
-  sec.append(metaDl);
+  /* Posture, versions, session and transcript are evidence: they go under the attempt's Details, the warning pill stays beside the heading. */
+  if (evidenceSink) {
+    evidenceSink.push(metaDl);
+    if (!isBypass) return null;
+  } else {
+    sec.append(metaDl);
+  }
   return sec;
 }
 
-function renderCommandOutputSection(cmd) {
+function renderCommandOutputSection(cmd, evidenceSink) {
   const cmdSec = el("div", undefined, { class: "section" });
-  cmdSec.append(el("h6", "Command output"));
+  cmdSec.append(el("h6", T.command_output));
   const metaDl = el("dl", undefined, { class: "row" });
   metaDl.append(
-    factItem("Exit code", cmd.exit_code === null || cmd.exit_code === undefined ? "null" : String(cmd.exit_code)),
-    factItem("Signal", cmd.signal || "none"),
-    factItem("Duration", cmd.duration_ms !== undefined ? `${cmd.duration_ms} ms` : "Unknown (not provided)"),
-    factItem("Output bytes", `stdout ${cmd.stdout_bytes ?? 0} B, stderr ${cmd.stderr_bytes ?? 0} B`),
+    factItem(T.exit_code, cmd.exit_code === null || cmd.exit_code === undefined ? T.null : String(cmd.exit_code)),
+    factItem(T.signal, cmd.signal || T.none_2),
+    factItem(T.duration, cmd.duration_ms !== undefined ? T.ms(cmd.duration_ms) : T.unknown_not_provided),
+    factItem(T.output_bytes, T.stdout_b_stderr_b(cmd.stdout_bytes ?? 0, cmd.stderr_bytes ?? 0)),
   );
-  cmdSec.append(metaDl);
+  /* Exit code and signal are evidence: they go under the attempt's Details. */
+  if (evidenceSink) evidenceSink.push(metaDl); else cmdSec.append(metaDl);
   if (cmd.spawn_error) {
     const errDiv = el("div", undefined, { class: "section" });
-    errDiv.append(el("strong", "Spawn error"), el("div", cmd.spawn_error, { class: "output-text" }));
+    errDiv.append(el("strong", T.spawn_error), el("div", cmd.spawn_error, { class: "output-text" }));
     cmdSec.append(errDiv);
   }
   if (cmd.termination_error) {
     const errDiv = el("div", undefined, { class: "section" });
-    errDiv.append(el("strong", "Termination error"), el("div", cmd.termination_error, { class: "output-text" }));
+    errDiv.append(el("strong", T.termination_error), el("div", cmd.termination_error, { class: "output-text" }));
     cmdSec.append(errDiv);
   }
   const streamsRow = el("div", undefined, { class: "row" });
   const outCol = el("div", undefined, { class: "col s12 m6" });
-  outCol.append(el("strong", "Standard output"));
+  outCol.append(el("strong", T.standard_output));
   outCol.append(typeof cmd.stdout_excerpt === "string" && cmd.stdout_excerpt.length > 0
     ? el("div", cmd.stdout_excerpt, { class: "output-text mono" })
-    : el("p", "No standard output excerpt recorded.", { class: "grey-text text-darken-3" }));
+    : el("p", T.no_standard_output_excerpt_recorded, { class: "grey-text text-darken-3" }));
   const errCol = el("div", undefined, { class: "col s12 m6" });
-  errCol.append(el("strong", "Standard error"));
+  errCol.append(el("strong", T.standard_error));
   errCol.append(typeof cmd.stderr_excerpt === "string" && cmd.stderr_excerpt.length > 0
     ? el("div", cmd.stderr_excerpt, { class: "output-text mono" })
-    : el("p", "No standard error excerpt recorded.", { class: "grey-text text-darken-3" }));
+    : el("p", T.no_standard_error_excerpt_recorded, { class: "grey-text text-darken-3" }));
   streamsRow.append(outCol, errCol);
   cmdSec.append(streamsRow);
   return cmdSec;
@@ -936,7 +1279,7 @@ function renderBoundedTextListSection(title, listObj) {
   }
   sec.append(ul);
   if (listObj.omitted_count > 0) {
-    sec.append(el("p", listObj.omitted_marker || `… [truncated, ${listObj.omitted_count} items omitted]`, { class: "grey-text text-darken-3" }));
+    sec.append(el("p", listObj.omitted_marker || T.truncated_items_omitted(listObj.omitted_count), { class: "grey-text text-darken-3" }));
   }
   return sec;
 }
@@ -1021,53 +1364,55 @@ function upsertSubDisclosure(existingSub, subKey, focusKey, headingText, isOpen,
 
 function buildAttemptBodyNodes(att, attKey, ds, existingEntry, nextTrackedDisclosures, nextFocusTargets) {
   const nodes = [];
+  const evidence = [];
   let outputsEntry = null;
   let artifactsEntry = null;
 
   if (att.evidence === "available") {
     const facts = el("dl", undefined, { class: "row" });
     facts.append(
-      factItem("Attempt ID", isAbsenceObject(att.attempt_id) ? absenceNode(att.attempt_id) : el("code", att.attempt_id)),
+      factItem(T.attempt_id, isAbsenceObject(att.attempt_id) ? absenceNode(att.attempt_id) : el("code", att.attempt_id)),
     );
     if (isAbsenceObject(att.attempt_number)) {
-      facts.append(factItem("Attempt number", absenceNode(att.attempt_number)));
+      facts.append(factItem(T.attempt_number, absenceNode(att.attempt_number)));
     }
-    if (att.completed_at) facts.append(factItem("Completed at", att.completed_at));
-    nodes.push(facts);
+    if (att.completed_at) facts.append(factItem(T.completed_at, att.completed_at));
+    evidence.push(facts);
 
     const sumSec = el("div", undefined, { class: "section" });
-    sumSec.append(el("h6", "Summary"));
+    sumSec.append(el("h6", T.summary));
     sumSec.append(att.summary
       ? el("div", att.summary, { class: "output-text" })
-      : el("p", "No summary recorded.", { class: "grey-text text-darken-3" }));
+      : el("p", T.no_summary_recorded, { class: "grey-text text-darken-3" }));
     nodes.push(sumSec);
 
     const detSec = el("div", undefined, { class: "section" });
-    detSec.append(el("h6", "Detail"));
+    detSec.append(el("h6", T.detail));
     detSec.append(att.detail
       ? el("div", att.detail, { class: "output-text" })
-      : el("p", "No detail recorded.", { class: "grey-text text-darken-3" }));
+      : el("p", T.no_detail_recorded, { class: "grey-text text-darken-3" }));
     nodes.push(detSec);
 
     if (att.command && typeof att.command === "object") {
-      nodes.push(renderCommandOutputSection(att.command));
+      nodes.push(renderCommandOutputSection(att.command, evidence));
     }
     if (att.delegate && typeof att.delegate === "object") {
-      nodes.push(renderDelegateOutputSection(att.delegate));
+      const delegateSec = renderDelegateOutputSection(att.delegate, evidence);
+      if (delegateSec) nodes.push(delegateSec);
     }
 
     if (att.verification && Array.isArray(att.verification.items) && att.verification.items.length > 0) {
       const verSec = el("div", undefined, { class: "section" });
-      verSec.append(el("h6", "Verification"));
+      verSec.append(el("h6", T.verification));
       const verList = el("ul", undefined, { class: "collection" });
       for (const item of att.verification.items) {
         const li = el("li", undefined, { class: "collection-item" });
         const head = el("div");
         head.append(
-          statusPill(item.result, item.result),
+          statusPill(item.result),
           document.createTextNode(" "),
-          el("code", item.check_id || "unknown"),
-          document.createTextNode(` · ${item.applicability || "unknown"} · ${item.scope_kind || "unknown"}`),
+          el("code", item.check_id || T.unknown_3),
+          document.createTextNode(` · ${item.applicability || T.unknown_3} · ${item.scope_kind || T.unknown_3}`),
         );
         if (item.completed_at) head.append(document.createTextNode(` · ${item.completed_at}`));
         li.append(head);
@@ -1076,15 +1421,15 @@ function buildAttemptBodyNodes(att, attKey, ds, existingEntry, nextTrackedDisclo
       }
       verSec.append(verList);
       if (att.verification.omitted_count > 0) {
-        verSec.append(el("p", att.verification.omitted_marker || `… [truncated, ${att.verification.omitted_count} items omitted]`, { class: "grey-text text-darken-3" }));
+        verSec.append(el("p", att.verification.omitted_marker || T.truncated_items_omitted(att.verification.omitted_count), { class: "grey-text text-darken-3" }));
       }
       nodes.push(verSec);
     }
 
-    const warnSec = renderBoundedTextListSection("Warnings", att.warnings);
+    const warnSec = renderBoundedTextListSection(T.warnings, att.warnings);
     if (warnSec) nodes.push(warnSec);
 
-    const nextSec = renderBoundedTextListSection("Next steps", att.next_steps);
+    const nextSec = renderBoundedTextListSection(T.next_steps, att.next_steps);
     if (nextSec) nodes.push(nextSec);
 
     if (typeof att.outputs_text === "string") {
@@ -1095,7 +1440,7 @@ function buildAttemptBodyNodes(att, attKey, ds, existingEntry, nextTrackedDisclo
         existingEntry?.outputsEntry || null,
         outKey,
         outFocusKey,
-        "Structured outputs",
+        T.structured_outputs,
         outOpen,
         att.outputs_text,
         () => [el("div", att.outputs_text, { class: "output-text mono" })],
@@ -1115,7 +1460,7 @@ function buildAttemptBodyNodes(att, attKey, ds, existingEntry, nextTrackedDisclo
         existingEntry?.artifactsEntry || null,
         artKey,
         artFocusKey,
-        `Artifacts (${artCount})`,
+        T.artifacts(artCount),
         artOpen,
         artSig,
         () => {
@@ -1123,20 +1468,20 @@ function buildAttemptBodyNodes(att, attKey, ds, existingEntry, nextTrackedDisclo
           for (const art of att.artifacts.items) {
             const li = el("li", undefined, { class: "collection-item" });
             const head = el("div");
-            const label = art.action ? `${art.type || "artifact"} (${art.action})` : (art.type || "artifact");
+            const label = art.action ? `${art.type || T.artifact} (${art.action})` : (art.type || T.artifact);
             head.append(el("strong", label));
             if (art.missing) {
-              head.append(document.createTextNode(" "), statusPill("unavailable", "Missing"));
+              head.append(document.createTextNode(" "), statusPill("unavailable", T.missing));
             }
             li.append(head);
             li.append(art.description
               ? el("div", art.description, { class: "output-text" })
-              : el("p", "No description recorded.", { class: "grey-text text-darken-3" }));
+              : el("p", T.no_description_recorded, { class: "grey-text text-darken-3" }));
             artList.append(li);
           }
           const bodyNodes = [artList];
           if (att.artifacts.omitted_count > 0) {
-            bodyNodes.push(el("p", att.artifacts.omitted_marker || `… [truncated, ${att.artifacts.omitted_count} items omitted]`, { class: "grey-text text-darken-3" }));
+            bodyNodes.push(el("p", att.artifacts.omitted_marker || T.truncated_items_omitted(att.artifacts.omitted_count), { class: "grey-text text-darken-3" }));
           }
           return bodyNodes;
         },
@@ -1147,33 +1492,33 @@ function buildAttemptBodyNodes(att, attKey, ds, existingEntry, nextTrackedDisclo
     }
 
     if (typeof att.omitted_characters === "number" && att.omitted_characters > 0) {
-      nodes.push(el("p", `… [truncated, ${att.omitted_characters} character${att.omitted_characters === 1 ? "" : "s"} omitted]`, { class: "grey-text text-darken-3" }));
+      nodes.push(el("p", T.truncated_character_omitted(att.omitted_characters), { class: "grey-text text-darken-3" }));
     }
   } else {
     nodes.push(absenceNode(att));
     if (isAbsenceObject(att.attempt_number)) {
       const facts = el("dl", undefined, { class: "row" });
-      facts.append(factItem("Attempt number", absenceNode(att.attempt_number)));
-      nodes.push(facts);
+      facts.append(factItem(T.attempt_number, absenceNode(att.attempt_number)));
+      evidence.push(facts);
     }
     if (att.disposition_reason) {
       const dispSec = el("div", undefined, { class: "section" });
-      dispSec.append(el("h6", "Disposition reason"));
+      dispSec.append(el("h6", T.disposition_reason));
       dispSec.append(el("div", att.disposition_reason, { class: "output-text" }));
       nodes.push(dispSec);
     }
     if (att.error_message) {
       const errSec = el("div", undefined, { class: "section" });
-      errSec.append(el("h6", "Recorded error"));
+      errSec.append(el("h6", T.recorded_error));
       errSec.append(el("div", att.error_message, { class: "output-text" }));
       nodes.push(errSec);
     }
     if (att.causes && Array.isArray(att.causes.items) && att.causes.items.length > 0) {
       const causesSec = el("div", undefined, { class: "section" });
-      causesSec.append(el("h6", "Causes"));
+      causesSec.append(el("h6", T.causes));
       causesSec.append(buildTable(
-        "Attempt causes",
-        ["Source node", "State", "Reason", "Check"],
+        T.attempt_causes,
+        [T.source_node, T.state, T.reason, T.check],
         att.causes.items.map((c) => [
           el("code", c.node_id),
           statusPill(c.state),
@@ -1182,28 +1527,48 @@ function buildAttemptBodyNodes(att, attKey, ds, existingEntry, nextTrackedDisclo
         ]),
       ));
       if (att.causes.omitted_count > 0) {
-        causesSec.append(el("p", att.causes.omitted_marker || `… [truncated, ${att.causes.omitted_count} items omitted]`, { class: "grey-text text-darken-3" }));
+        causesSec.append(el("p", att.causes.omitted_marker || T.truncated_items_omitted(att.causes.omitted_count), { class: "grey-text text-darken-3" }));
       }
-      nodes.push(causesSec);
+      evidence.push(causesSec);
     }
     if (att.command && typeof att.command === "object") {
-      nodes.push(renderCommandOutputSection(att.command));
+      nodes.push(renderCommandOutputSection(att.command, evidence));
     }
     if (att.delegate && typeof att.delegate === "object") {
-      nodes.push(renderDelegateOutputSection(att.delegate));
+      const delegateSec = renderDelegateOutputSection(att.delegate, evidence);
+      if (delegateSec) nodes.push(delegateSec);
     }
     if (typeof att.omitted_characters === "number" && att.omitted_characters > 0) {
-      nodes.push(el("p", `… [truncated, ${att.omitted_characters} character${att.omitted_characters === 1 ? "" : "s"} omitted]`, { class: "grey-text text-darken-3" }));
+      nodes.push(el("p", T.truncated_character_omitted(att.omitted_characters), { class: "grey-text text-darken-3" }));
     }
   }
-  return { nodes, outputsEntry, artifactsEntry };
+  /* Lineage ids, exit code, signal, posture and causes of this attempt sit under one Details that opens itself only for trouble. */
+  let evidenceEntry = null;
+  if (evidence.length > 0) {
+    const evKey = `${attKey}:evidence`;
+    const evFocusKey = `output:${evKey}`;
+    const trouble = isEvidenceTrouble(att.evidence) || isAbsenceObject(att.attempt_id) || isAbsenceObject(att.attempt_number);
+    const evOpen = ds?.outputDisclosureOpen?.has(evKey) ? Boolean(ds.outputDisclosureOpen.get(evKey)) : trouble;
+    const details = detailsDisclosure(T.attempt_evidence, evidence, evOpen, attemptHeadingOf(att), "h6");
+    const summaryEl = details.children[0];
+    summaryEl.setAttribute("data-focus-key", evFocusKey);
+    evidenceEntry = { details, summaryEl, defaultOpen: trouble };
+    nodes.push(details);
+    nextTrackedDisclosures.set(evKey, { detailsEl: details, defaultOpen: trouble });
+    nextFocusTargets.set(evFocusKey, summaryEl);
+  }
+  return { nodes, outputsEntry, artifactsEntry, evidenceEntry };
+}
+
+function attemptHeadingOf(att) {
+  return typeof att.attempt_number === "number"
+    ? T.attempt_of(att.attempt_number, att.max_attempts ?? T.unknown_mark)
+    : T.attempt_number_unverified_of(att.max_attempts ?? T.unknown_mark);
 }
 
 function upsertAttemptDisclosure(att, attKey, isOpen, defaultOpen, ds, existingEntry, nextTrackedDisclosures, nextFocusTargets) {
-  const attemptHeading = typeof att.attempt_number === "number"
-    ? `Attempt ${att.attempt_number} of ${att.max_attempts ?? "?"}`
-    : `Attempt (number unverified) of ${att.max_attempts ?? "?"}`;
-  const statusLabel = att.status_text || att.status;
+  const attemptHeading = attemptHeadingOf(att);
+  const statusLabel = att.status_text || undefined;
   const summarySig = JSON.stringify([attemptHeading, att.status, statusLabel]);
   const bodySig = JSON.stringify(att);
   const focusKey = `output:${attKey}`;
@@ -1231,6 +1596,7 @@ function upsertAttemptDisclosure(att, attKey, isOpen, defaultOpen, ds, existingE
       bodySig,
       outputsEntry: built.outputsEntry,
       artifactsEntry: built.artifactsEntry,
+      evidenceEntry: built.evidenceEntry,
     };
   } else {
     if (entry.summarySig !== summarySig) {
@@ -1243,7 +1609,16 @@ function upsertAttemptDisclosure(att, attKey, isOpen, defaultOpen, ds, existingE
       entry.bodySig = bodySig;
       entry.outputsEntry = built.outputsEntry;
       entry.artifactsEntry = built.artifactsEntry;
+      entry.evidenceEntry = built.evidenceEntry;
     } else {
+      if (entry.evidenceEntry) {
+        const evKey = `${attKey}:evidence`;
+        const evFocusKey = `output:${evKey}`;
+        const evOpen = ds?.outputDisclosureOpen?.has(evKey) ? Boolean(ds.outputDisclosureOpen.get(evKey)) : entry.evidenceEntry.defaultOpen;
+        setDetailsOpen(entry.evidenceEntry.details, evOpen);
+        nextTrackedDisclosures.set(evKey, { detailsEl: entry.evidenceEntry.details, defaultOpen: entry.evidenceEntry.defaultOpen });
+        nextFocusTargets.set(evFocusKey, entry.evidenceEntry.summaryEl);
+      }
       if (entry.outputsEntry) {
         const outKey = `${attKey}:outputs`;
         const outFocusKey = `output:${outKey}`;
@@ -1284,7 +1659,26 @@ function reconcileSlotChildren(slot, targetNodes) {
   }
 }
 
+function outputAttemptsOf(data) {
+  if (!data || typeof data !== "object") return [];
+  return Array.isArray(data.attempts)
+    ? data.attempts.filter((a) => a && typeof a === "object")
+    : (data.latest_attempt && typeof data.latest_attempt === "object" ? [data.latest_attempt] : []);
+}
+
 function renderAttemptOutputBody(slot, data, errorInfo, ds) {
+  renderAttemptOutputSlot(slot, data, errorInfo, ds);
+  if (ds) {
+    ds.outputAtt = errorInfo ? null : (outputAttemptsOf(data)[0] || null);
+    ds.outputEvidenceUnavailable = Boolean(!errorInfo && data && typeof data === "object" && (
+      isEvidenceTrouble(data.evidence)
+      || (isAbsenceObject(data) && data.absence === "evidence unavailable")
+    ));
+    refreshPanelLead(ds);
+  }
+}
+
+function renderAttemptOutputSlot(slot, data, errorInfo, ds) {
   syncOpenDisclosuresFromDom(ds);
   const focusedKey = getFocusedOutputKey(slot, ds);
   slot.setAttribute("aria-busy", "false");
@@ -1307,19 +1701,17 @@ function renderAttemptOutputBody(slot, data, errorInfo, ds) {
   }
   if (!data || typeof data !== "object") {
     clearRenderedEntries();
-    slot.replaceChildren(absenceNode({ absence: "evidence unavailable", explanation: "Attempt output response was empty or invalid." }));
+    slot.replaceChildren(absenceNode({ absence: "evidence unavailable", explanation: T.attempt_output_response_was_empty_or_i }));
     return;
   }
-  const attempts = Array.isArray(data.attempts)
-    ? data.attempts.filter((a) => a && typeof a === "object")
-    : (data.latest_attempt && typeof data.latest_attempt === "object" ? [data.latest_attempt] : []);
+  const attempts = outputAttemptsOf(data);
   if (attempts.length === 0) {
     clearRenderedEntries();
     const nodes = [];
     if (data.steering) nodes.push(renderSteeringNotesSection(data.steering, data.node_id));
     nodes.push(absenceNode(isAbsenceObject(data)
       ? data
-      : { absence: "evidence unavailable", explanation: data.explanation || "Attempt output evidence is unavailable." }));
+      : { absence: "evidence unavailable", explanation: data.explanation || T.attempt_output_evidence_is_unavailable }));
     slot.replaceChildren(...nodes);
     return;
   }
@@ -1349,7 +1741,7 @@ function renderAttemptOutputBody(slot, data, errorInfo, ds) {
     nodes.push(totalWrap);
   }
   if (typeof data.omitted_attempts === "number" && data.omitted_attempts > 0) {
-    nodes.push(el("p", data.omitted_marker || `… [truncated, ${data.omitted_attempts} attempt${data.omitted_attempts === 1 ? "" : "s"} omitted]`, { class: "grey-text text-darken-3" }));
+    nodes.push(el("p", data.omitted_marker || T.truncated_attempt_omitted(data.omitted_attempts), { class: "grey-text text-darken-3" }));
   }
 
   if (ds) {
@@ -1374,14 +1766,15 @@ async function requestNodeOutput(factoryId, nodeId, ds, nodeSnapshot, options) {
   const outputKey = `${factoryId}\u0000${nodeId}`;
   ds.outputLoadedKey = "";
   ds.outputLastError = false;
+  ds.outputEvidenceUnavailable = false;
   ds.outputFactoryId = factoryId;
   ds.outputNodeSnapshot = nodeSnapshot || null;
   const url = outputApiUrl(factoryId, nodeId);
   if (!url) {
     renderAttemptOutputBody(slot, null, {
       status: null,
-      message: "Invalid factory or node identifier",
-      detail: "Unable to request attempt output without valid identifiers.",
+      message: T.invalid_factory_or_node_identifier,
+      detail: T.unable_to_request_attempt_output_witho,
     }, ds);
     ds.outputLoadedKey = outputKey;
     return;
@@ -1391,18 +1784,18 @@ async function requestNodeOutput(factoryId, nodeId, ds, nodeSnapshot, options) {
   state.outputController = controller;
   slot.setAttribute("aria-busy", "true");
   if (!ds.outputHasRendered) {
-    slot.replaceChildren(el("p", "Loading attempt output…"));
+    slot.replaceChildren(el("p", T.loading_attempt_output));
   }
   try {
     const data = await fetchJsonStrict(url, controller.signal);
-    if (seq !== state.outputRequestSeq || factoryId !== state.selectedFactoryId || nodeId !== state.selectedGraphNodeId || state.activeView !== "live") return;
+    if (seq !== state.outputRequestSeq || factoryId !== state.selectedFactoryId || nodeId !== state.selectedGraphNodeId || state.activeView !== "graph") return;
     if (!matchesSelectedOutputTarget(data, factoryId, nodeId)) {
-      const gotFactory = data && typeof data === "object" && typeof data.factory_id === "string" ? data.factory_id : "missing";
-      const gotNode = data && typeof data === "object" && typeof data.node_id === "string" ? data.node_id : "missing";
+      const gotFactory = data && typeof data === "object" && typeof data.factory_id === "string" ? data.factory_id : T.missing_2;
+      const gotNode = data && typeof data === "object" && typeof data.node_id === "string" ? data.node_id : T.missing_2;
       renderAttemptOutputBody(slot, null, {
         status: null,
-        message: "Output response did not match the selected node",
-        detail: `Expected factory "${factoryId}" node "${nodeId}" but received "${gotFactory}" / "${gotNode}".`,
+        message: T.output_response_did_not_match_the_sele,
+        detail: T.expected_factory_node_but_received(factoryId, nodeId, gotFactory, gotNode),
       }, ds);
       ds.outputLoadedKey = outputKey;
       return;
@@ -1415,11 +1808,11 @@ async function requestNodeOutput(factoryId, nodeId, ds, nodeSnapshot, options) {
     }
   } catch (err) {
     if (err && err.name === "AbortError") return;
-    if (seq !== state.outputRequestSeq || factoryId !== state.selectedFactoryId || nodeId !== state.selectedGraphNodeId || state.activeView !== "live") return;
+    if (seq !== state.outputRequestSeq || factoryId !== state.selectedFactoryId || nodeId !== state.selectedGraphNodeId || state.activeView !== "graph") return;
     renderAttemptOutputBody(slot, null, {
       status: err?.status || null,
-      message: err?.message || "Failed to load attempt output",
-      detail: err?.detail || "Unable to fetch attempt output from the local viewer.",
+      message: err?.message || T.failed_to_load_attempt_output,
+      detail: err?.detail || T.unable_to_fetch_attempt_output_from_th,
     }, ds);
     ds.outputLoadedKey = outputKey;
   } finally {
@@ -1432,10 +1825,10 @@ async function requestNodeOutput(factoryId, nodeId, ds, nodeSnapshot, options) {
 function buildDetailHeaderNodes(node) {
   const nodes = [
     el("strong", node.id, { class: "mono" }),
-    statusPill(node.status, node.status_text || node.status),
+    statusPill(node.status, node.status_text || undefined),
   ];
   if (node.kind) nodes.push(el("span", node.kind, { class: `chip ${toneClasses("muted")}` }));
-  if (node.parked) nodes.push(el("span", "◷ Parked", { class: `chip ${toneClasses("warn")}` }));
+  if (node.parked) nodes.push(el("span", T.parked, { class: `chip ${toneClasses("warn")}` }));
   return nodes;
 }
 
@@ -1443,50 +1836,96 @@ function buildDetailFactNodes(node, att) {
   const items = [];
   if (att) {
     items.push(
-      factItem("Attempt ID", isAbsenceObject(att.attempt_id) ? absenceNode(att.attempt_id) : el("code", att.attempt_id)),
-      factItem("Attempt count", `${att.attempt_number ?? "?"} of ${att.max_attempts ?? "?"}`),
-      factItem("Instance ID", el("code", att.instance_id)),
-      factItem("Process state", att.process_state),
-      factItem("Resource state", att.resource_state),
+      factItem(T.attempt_id, isAbsenceObject(att.attempt_id) ? absenceNode(att.attempt_id) : el("code", att.attempt_id)),
+      factItem(T.attempt_count, T.of(att.attempt_number ?? T.unknown_mark, att.max_attempts ?? T.unknown_mark)),
+      factItem(T.instance_id, el("code", att.instance_id)),
+      factItem(T.process_state, att.process_state),
+      factItem(T.resource_state, att.resource_state),
     );
-    if (att.result_status) items.push(factItem("Result status", att.result_status));
-    if (att.summary) items.push(factItem("Summary", att.summary));
+    if (att.result_status) items.push(factItem(T.result_status, att.result_status));
+    if (att.summary) items.push(factItem(T.summary, att.summary));
     if (att.command) {
-      items.push(factItem("Command outcome", `exit=${att.command.exit_code ?? "null"}, signal=${att.command.signal ?? "none"}, duration=${att.command.duration_ms}ms`));
+      items.push(factItem(T.command_outcome, T.exit_signal_duration_ms(att.command.exit_code ?? T.null, att.command.signal ?? T.none_2, att.command.duration_ms)));
     }
     if (Array.isArray(att.waiting_on) && att.waiting_on.length) {
-      items.push(factItem("Waiting on", att.waiting_on.join(", ")));
+      items.push(factItem(T.waiting_on, att.waiting_on.join(", ")));
     }
     if (att.loop) {
-      items.push(factItem("Review loop", `attempt ${att.loop.attempt}/${att.loop.max_attempts} · ${att.loop.finalized ? "finalized" : "not finalized"}${att.loop.last_verdict ? ` · last verdict: ${att.loop.last_verdict}` : ""}`));
+      items.push(factItem(T.review_loop, T.attempt(att.loop.attempt, att.loop.max_attempts, att.loop.finalized ? T.finalized : T.not_finalized, att.loop.last_verdict ? T.last_verdict(att.loop.last_verdict) : "")));
     }
   }
   if (node.join) {
-    items.push(factItem("Join policy", `${node.join.policy} (${(node.join.sources || []).join(", ")})`));
+    items.push(factItem(T.join_policy, `${node.join.policy} (${(node.join.sources || []).join(", ")})`));
   }
   return items;
 }
 
 function buildTimestampFactNodes(att) {
   const items = [];
-  if (att.started_at) items.push(factItem("Started at", att.started_at));
-  if (att.updated_at) items.push(factItem("Updated at", att.updated_at));
-  if (att.completed_at) items.push(factItem("Completed at", att.completed_at));
-  if (att.waiting_for_human_since) items.push(factItem("Waiting for human since", att.waiting_for_human_since));
+  if (att.started_at) items.push(factItem(T.started_at, att.started_at));
+  if (att.updated_at) items.push(factItem(T.updated_at, att.updated_at));
+  if (att.completed_at) items.push(factItem(T.completed_at, att.completed_at));
+  if (att.waiting_for_human_since) items.push(factItem(T.waiting_for_human_since, att.waiting_for_human_since));
   return items;
+}
+
+function leadItem(label) {
+  const box = el("div", undefined, { class: "col s12 m6" });
+  const dd = el("dd");
+  box.append(el("dt", label, { class: "grey-text text-darken-3" }), dd);
+  return { box, dd };
+}
+
+/* Model or harness, preferring delegate evidence from Attempt output and falling back to the bound Pi agent model from /live; a command node runs no model. */
+function panelModelText(node, att, outAtt, ds) {
+  if (node.kind === "command" || (att && att.command) || (outAtt && outAtt.command && !outAtt.delegate)) return T.node_model_not_applicable;
+  const nodeModel = typeof node.model === "string" && node.model.trim() ? node.model.trim() : "";
+  if (!outAtt && !ds.outputHasRendered) return nodeModel || T.node_model_not_loaded;
+  if (!outAtt && (ds.outputLastError || ds.outputEvidenceUnavailable)) return nodeModel || T.node_model_unreadable;
+  const delegate = outAtt && outAtt.delegate && typeof outAtt.delegate === "object" ? outAtt.delegate : null;
+  const harness = delegate && typeof delegate.harness === "string" && delegate.harness ? delegate.harness : "";
+  const model = delegate && delegate.usage && typeof delegate.usage.model === "string" && delegate.usage.model ? delegate.usage.model : "";
+  if (model && harness) return T.node_model_value(model, harness);
+  return model || harness || nodeModel || T.not_recorded;
+}
+
+/* Details opens by itself only for damaged, uncertain or unavailable evidence or a bound version that differs from the current one. */
+function nodeDetailsTrouble(ds) {
+  const c = ds.troubleInputs;
+  if (!c) return false;
+  /* An Uncertain node (needs_attention) is unresolved evidence, so its Details opens by itself. */
+  if (c.node.status === "needs_attention" || isEvidenceTrouble(c.node.status)) return true;
+  if (c.att && isAbsenceObject(c.att.attempt_id)) return true;
+  if (c.cfgLink && isAbsenceObject(c.cfgLink)) return true;
+  if (ds.outputEvidenceUnavailable) return true;
+  if (ds.outputAtt && isEvidenceTrouble(ds.outputAtt.evidence)) return true;
+  return Boolean(c.boundVersion && c.currentVersion && c.boundVersion !== c.currentVersion);
+}
+
+/* Re-reads the answer-first lines (summary, duration, model or harness) in place; runs on every poll and when the Attempt output arrives. */
+function refreshPanelLead(ds) {
+  const lead = ds.leadState;
+  if (ds.mode !== "node" || !lead || !ds.summaryEl) return;
+  setTextIfChanged(ds.summaryEl, oneLineSummary(lead.att && lead.att.summary) || oneLineSummary(ds.outputAtt && ds.outputAtt.summary) || T.no_summary_recorded);
+  const durationText = lead.duration ? formatNodeDuration(lead.duration.ms) : null;
+  setTextIfChanged(ds.durationDd, durationText ? (lead.duration.running ? T.duration_so_far(durationText) : durationText) : T.not_recorded);
+  setTextIfChanged(ds.modelDd, panelModelText(lead.node, lead.att, ds.outputAtt, ds));
+  const needed = nodeDetailsTrouble(ds);
+  if (needed && !ds.detailsNeeded && ds.nodeDetails) setDetailsOpen(ds.nodeDetails, true);
+  ds.detailsNeeded = needed;
 }
 
 function patchLiveNodeDetail(detailEl, node, boundVersion, detailState, options) {
   const ds = detailState || createDetailState();
   if (!ds.headingEl) {
-    ds.headingEl = el("h3", "Selected node", { class: "card-title" });
+    ds.headingEl = el("h3", T.selected_node, { class: "card-title" });
     detailEl.replaceChildren(ds.headingEl);
   }
   if (!node) {
     if (ds.mode !== "empty") {
       abortOutputRequest();
       detailEl.replaceChildren(ds.headingEl);
-      ds.bodyPlaceholder = el("p", "Select a node in the graph (click or press Enter/Space on a focused node) to inspect its current attempt and version-bound configuration.");
+      ds.bodyPlaceholder = el("p", T.select_a_node_in_the_graph_click_or_pr);
       detailEl.append(ds.bodyPlaceholder);
       ds.mode = "empty";
       ds.nodeId = null;
@@ -1495,6 +1934,14 @@ function patchLiveNodeDetail(detailEl, node, boundVersion, detailState, options)
       ds.reasonEl = null;
       ds.factsDl = null;
       ds.causesWrap = null;
+      ds.summaryEl = null;
+      ds.durationDd = null;
+      ds.modelDd = null;
+      ds.nodeDetails = null;
+      ds.detailsBody = null;
+      ds.detailsNeeded = false;
+      ds.leadState = null;
+      ds.troubleInputs = null;
       ds.outputSec = null;
       ds.outputBody = null;
       resetDetailOutputState(ds);
@@ -1531,6 +1978,32 @@ function patchLiveNodeDetail(detailEl, node, boundVersion, detailState, options)
     actions: JSON.stringify(cfgLink ? { cfgLink, bv: boundVersion } : null),
     timestamps: hasTimestamps ? JSON.stringify([att.started_at, att.updated_at, att.completed_at, att.waiting_for_human_since]) : "",
   };
+  const buildCauses = () => buildTable(T.node_blocker_failure_causes, [T.source_node, T.state, T.reason, T.check], att.causes.map((c) => [
+    el("code", c.node_id),
+    statusPill(c.state),
+    c.reason,
+    c.check ? `${c.check.name} (${c.check.evidence})` : "—",
+  ]));
+  const buildTimestamps = () => {
+    const wrap = el("details", undefined, { class: "collapsible" });
+    wrap.append(el("summary", T.optional_attempt_timestamps, { class: "collapsible-header" }));
+    const tsBody = el("div", undefined, { class: "collapsible-body" });
+    const dl = el("dl", undefined, { class: "row" });
+    dl.append(...buildTimestampFactNodes(att));
+    tsBody.append(dl);
+    wrap.append(tsBody);
+    return { wrap, dl };
+  };
+  const buildActions = (holder) => {
+    holder.replaceChildren();
+    if (cfgLink && isAbsenceObject(cfgLink)) {
+      holder.append(absenceNode(cfgLink));
+    } else if (cfgLink && typeof cfgLink.href === "string") {
+      holder.append(buildLink(T.view_configuration_for_in(node.id, cfgLink.version || boundVersion || T.bound_version), cfgLink.href, "btn teal darken-3 white-text"));
+    }
+  };
+  ds.leadState = { node, att, duration: options?.duration || null };
+  ds.troubleInputs = { node, att, cfgLink, boundVersion, currentVersion: options?.currentVersion || "" };
 
   if (ds.mode !== "node" || ds.nodeId !== node.id) {
     ds.mode = "node";
@@ -1539,50 +2012,43 @@ function patchLiveNodeDetail(detailEl, node, boundVersion, detailState, options)
     ds.bodyPlaceholder = null;
     ds.headerEl = el("div");
     ds.headerEl.append(...buildDetailHeaderNodes(node));
+    ds.summaryEl = el("p");
+    const durationItem = leadItem(T.duration);
+    const modelItem = leadItem(T.node_model_or_harness);
+    ds.durationDd = durationItem.dd;
+    ds.modelDd = modelItem.dd;
+    /* The panel is a polite live region; the elapsed time changes every poll, so this row stays out of announcements. */
+    const leadDl = el("dl", undefined, { class: "row", "aria-live": "off" });
+    leadDl.append(durationItem.box, modelItem.box);
     ds.reasonEl = nextSigs.reason ? el("p", nextSigs.reason) : null;
     ds.factsDl = el("dl", undefined, { class: "row" });
     ds.factsDl.append(...buildDetailFactNodes(node, att));
-    ds.causesWrap = nextSigs.causes
-      ? buildTable("Node blocker/failure causes", ["Source node", "State", "Reason", "Check"], att.causes.map((c) => [
-        el("code", c.node_id),
-        statusPill(c.state),
-        c.reason,
-        c.check ? `${c.check.name} (${c.check.evidence})` : "—",
-      ]))
-      : null;
+    ds.causesWrap = nextSigs.causes ? buildCauses() : null;
     ds.outputSec = el("section", undefined, { class: "card", "aria-live": "off" });
     const outputCardBody = el("div", undefined, { class: "card-content" });
-    outputCardBody.append(el("h4", "Attempt output", { class: "card-title" }));
+    outputCardBody.append(el("h4", T.attempt_output, { class: "card-title" }));
     ds.outputBody = el("div", undefined, { "aria-busy": "false" });
     outputCardBody.append(ds.outputBody);
     ds.outputSec.append(outputCardBody);
     resetDetailOutputState(ds);
     ds.actionsEl = el("div", undefined, { class: "section" });
-    if (cfgLink && isAbsenceObject(cfgLink)) {
-      ds.actionsEl.append(absenceNode(cfgLink));
-    } else if (cfgLink && typeof cfgLink.href === "string") {
-      ds.actionsEl.append(buildLink(`View configuration for ${node.id} in ${cfgLink.version || boundVersion || "bound version"}`, cfgLink.href, "btn teal darken-3 white-text"));
-    }
+    buildActions(ds.actionsEl);
     if (hasTimestamps) {
-      ds.detailsEl = el("details", undefined, { class: "collapsible" });
-      ds.detailsEl.append(el("summary", "Optional attempt timestamps", { class: "collapsible-header" }));
-      const tsBody = el("div", undefined, { class: "collapsible-body" });
-      ds.detailsDl = el("dl", undefined, { class: "row" });
-      ds.detailsDl.append(...buildTimestampFactNodes(att));
-      tsBody.append(ds.detailsDl);
-      ds.detailsEl.append(tsBody);
+      const ts = buildTimestamps();
+      ds.detailsEl = ts.wrap;
+      ds.detailsDl = ts.dl;
     } else {
       ds.detailsEl = null;
       ds.detailsDl = null;
     }
-    const children = [ds.headingEl, ds.headerEl];
-    if (ds.reasonEl) children.push(ds.reasonEl);
-    children.push(ds.factsDl);
-    if (ds.causesWrap) children.push(ds.causesWrap);
-    children.push(ds.outputSec);
-    children.push(ds.actionsEl);
-    if (ds.detailsEl) children.push(ds.detailsEl);
-    detailEl.replaceChildren(...children);
+    /* Causes, exit code, signal, policies and lineage ids all live under this one disclosure, never beside the answer. */
+    ds.detailsBody = el("div");
+    ds.detailsBody.append(...[ds.reasonEl, ds.factsDl, ds.causesWrap, ds.actionsEl, ds.detailsEl].filter(Boolean));
+    ds.detailsNeeded = nodeDetailsTrouble(ds);
+    ds.nodeDetails = detailsDisclosure(T.node_evidence, [ds.detailsBody], ds.detailsNeeded, node.id, "h4");
+    ds.nodeDetails.setAttribute("aria-live", "off");
+    detailEl.replaceChildren(ds.headingEl, ds.headerEl, ds.summaryEl, leadDl, ds.outputSec, ds.nodeDetails);
+    refreshPanelLead(ds);
     void requestNodeOutput(state.selectedFactoryId, node.id, ds, node);
     return ds;
   }
@@ -1596,7 +2062,7 @@ function patchLiveNodeDetail(detailEl, node, boundVersion, detailState, options)
         setTextIfChanged(ds.reasonEl, nextSigs.reason);
       } else {
         ds.reasonEl = el("p", nextSigs.reason);
-        detailEl.insertBefore(ds.reasonEl, ds.factsDl);
+        ds.detailsBody.insertBefore(ds.reasonEl, ds.factsDl);
       }
     } else if (ds.reasonEl) {
       ds.reasonEl.remove();
@@ -1612,22 +2078,12 @@ function patchLiveNodeDetail(detailEl, node, boundVersion, detailState, options)
       ds.causesWrap = null;
     }
     if (nextSigs.causes) {
-      ds.causesWrap = buildTable("Node blocker/failure causes", ["Source node", "State", "Reason", "Check"], att.causes.map((c) => [
-        el("code", c.node_id),
-        statusPill(c.state),
-        c.reason,
-        c.check ? `${c.check.name} (${c.check.evidence})` : "—",
-      ]));
-      detailEl.insertBefore(ds.causesWrap, ds.outputSec || ds.actionsEl);
+      ds.causesWrap = buildCauses();
+      ds.detailsBody.insertBefore(ds.causesWrap, ds.actionsEl);
     }
   }
   if (nextSigs.actions !== ds.sigs.actions) {
-    ds.actionsEl.replaceChildren();
-    if (cfgLink && isAbsenceObject(cfgLink)) {
-      ds.actionsEl.append(absenceNode(cfgLink));
-    } else if (cfgLink && typeof cfgLink.href === "string") {
-      ds.actionsEl.append(buildLink(`View configuration for ${node.id} in ${cfgLink.version || boundVersion || "bound version"}`, cfgLink.href, "btn teal darken-3 white-text"));
-    }
+    buildActions(ds.actionsEl);
   }
   if (nextSigs.timestamps !== ds.sigs.timestamps) {
     if (hasTimestamps) {
@@ -1635,14 +2091,10 @@ function patchLiveNodeDetail(detailEl, node, boundVersion, detailState, options)
         ds.detailsDl.replaceChildren(...buildTimestampFactNodes(att));
       } else {
         if (ds.detailsEl) ds.detailsEl.remove();
-        ds.detailsEl = el("details", undefined, { class: "collapsible" });
-        ds.detailsEl.append(el("summary", "Optional attempt timestamps", { class: "collapsible-header" }));
-        const tsBody = el("div", undefined, { class: "collapsible-body" });
-        ds.detailsDl = el("dl", undefined, { class: "row" });
-        ds.detailsDl.append(...buildTimestampFactNodes(att));
-        tsBody.append(ds.detailsDl);
-        ds.detailsEl.append(tsBody);
-        detailEl.append(ds.detailsEl);
+        const ts = buildTimestamps();
+        ds.detailsEl = ts.wrap;
+        ds.detailsDl = ts.dl;
+        ds.detailsBody.append(ds.detailsEl);
       }
     } else if (ds.detailsEl) {
       ds.detailsEl.remove();
@@ -1651,6 +2103,7 @@ function patchLiveNodeDetail(detailEl, node, boundVersion, detailState, options)
     }
   }
   ds.sigs = nextSigs;
+  refreshPanelLead(ds);
   const outputKey = `${state.selectedFactoryId}\u0000${node.id}`;
   const prevFactoryId = ds.outputFactoryId;
   const isSameFactory = prevFactoryId === state.selectedFactoryId;
@@ -1749,7 +2202,7 @@ function computeEdgeRenderData(edge, idx, positions) {
     const arcY = Math.max(startY, endY) + 46 + (idx % 2) * 18;
     const mx = (startX + endX) / 2;
     const my = arcY - 6;
-    const lblText = `feedback (${edge.reject || "reject"} -> ${edge.to}, max ${edge.max_revisions ?? "?"})`;
+    const lblText = T.feedback_max(edge.reject || T.reject, edge.to, edge.max_revisions ?? T.unknown_mark);
     const lblW = Math.min(260, lblText.length * 6.5 + 14);
     return {
       pathClass: "edge-feedback",
@@ -1774,7 +2227,8 @@ function computeEdgeRenderData(edge, idx, positions) {
     ? "require"
     : (edge.dependency_policy === "allow_partial" ? "partial" : "unknown");
   const st = edge.state || "unknown";
-  const lblText = `${st} (${pol})`;
+  const polWord = pol === "require" ? T.edge_policy_require : (pol === "partial" ? T.edge_policy_partial : T.edge_policy_unknown);
+  const lblText = `${st} (${polWord})`;
   const lblW = lblText.length * 6.2 + 12;
   const mx = (x1 + x2) / 2;
   const my = (y1 + y2) / 2 - 8;
@@ -1792,8 +2246,32 @@ function computeEdgeRenderData(edge, idx, positions) {
   };
 }
 
-function createGraphController(initialGraph, detailEl, initialBoundVersion) {
+/* Node status key: the same node classes the graph draws with, so the swatch can never drift from the node outline. */
+const NODE_STATUS_KEY = Object.freeze(["pending", "waiting", "running", "needs_attention", "succeeded", "partial", "failed", "blocked", "skipped", "cancelled"]);
+
+function buildNodeStatusKey() {
+  const wrap = el("div", undefined, { class: "section" });
+  wrap.append(el("h4", T.node_status_key), el("p", T.node_status_key_note, { class: "grey-text text-darken-3" }));
+  const list = el("ul", undefined, { class: "row" });
+  for (const key of NODE_STATUS_KEY) {
+    const meta = resolveStatusMeta(key);
+    const item = el("li", undefined, { class: "col s6 m4 l3" });
+    const swatch = svgEl("svg", { width: "30", height: "20", viewBox: "0 0 30 20", "aria-hidden": "true", focusable: "false" });
+    const g = svgEl("g", { class: `graph-node status-${key}` });
+    g.append(svgEl("rect", { class: "node-box", x: 2, y: 2, width: 26, height: 16, rx: 3 }));
+    swatch.append(g);
+    item.append(swatch, document.createTextNode(` ${meta.symbol} ${meta.label}`));
+    list.append(item);
+  }
+  wrap.append(list);
+  return wrap;
+}
+
+function createGraphController(initialGraph, detailEl, initialBoundVersion, initialContext) {
   let currentBoundVersion = initialGraph.bound_version || initialBoundVersion;
+  let currentContext = initialContext || {};
+  const durationMemo = new Map();
+  let durations = new Map();
   let initialLayout = layoutGraphNodes(
     Array.isArray(initialGraph.nodes) ? initialGraph.nodes : [],
     Array.isArray(initialGraph.edges) ? initialGraph.edges : [],
@@ -1804,15 +2282,15 @@ function createGraphController(initialGraph, detailEl, initialBoundVersion) {
 
   const wrapper = el("section", undefined, { class: "card" });
   const cardBody = el("div", undefined, { class: "card-content" });
-  const heading = el("h3", `Run graph topology (${initialGraph.topology || "unknown"}, bound ${currentBoundVersion || "unknown"})`, { class: "card-title" });
+  const heading = el("h3", T.run_graph_topology_bound(initialGraph.topology || T.unknown_3, currentBoundVersion || T.unknown_3), { class: "card-title" });
   cardBody.append(heading);
 
   const legend = el("div", undefined, { class: "row grey-text text-darken-3" });
   legend.append(
-    el("div", "Dependency (require_success): solid line + filled arrow", { class: "col s12 m6" }),
-    el("div", "Dependency (allow_partial): dashed line + hollow arrow", { class: "col s12 m6" }),
-    el("div", "Feedback edge: dotted-dashed loop arc + diamond arrow", { class: "col s12 m6" }),
-    el("div", "Join node: [JOIN] badge + multiple inbound edges", { class: "col s12 m6" }),
+    el("div", T.dependency_require_success_solid_line_, { class: "col s12 m6" }),
+    el("div", T.dependency_allow_partial_dashed_line_h, { class: "col s12 m6" }),
+    el("div", T.feedback_edge_dotted_dashed_loop_arc_d, { class: "col s12 m6" }),
+    el("div", T.join_node_join_badge_multiple_inbound_, { class: "col s12 m6" }),
   );
   cardBody.append(legend);
 
@@ -1821,7 +2299,7 @@ function createGraphController(initialGraph, detailEl, initialBoundVersion) {
     class: "graph-svg",
     viewBox: `${viewBox.x} ${viewBox.y} ${viewBox.width} ${viewBox.height}`,
     role: "group",
-    "aria-label": "Run graph diagram. Use +, -, 0, and arrow keys to zoom and pan. Tab to nodes and press Enter or Space to select.",
+    "aria-label": T.run_graph_diagram_use_0_and_arrow_keys,
     tabindex: "0",
   });
 
@@ -1847,14 +2325,14 @@ function createGraphController(initialGraph, detailEl, initialBoundVersion) {
     applyBox();
   }
 
-  const toolbar = el("div", undefined, { class: "section", role: "toolbar", "aria-label": "Graph zoom and pan controls" });
-  const btnIn = el("button", "Zoom in (+)", { type: "button", class: "btn-flat teal-text text-darken-3" });
-  const btnOut = el("button", "Zoom out (-)", { type: "button", class: "btn-flat teal-text text-darken-3" });
-  const btnReset = el("button", "Reset (0)", { type: "button", class: "btn-flat teal-text text-darken-3" });
-  const btnLeft = el("button", "Pan left", { type: "button", class: "btn-flat teal-text text-darken-3" });
-  const btnRight = el("button", "Pan right", { type: "button", class: "btn-flat teal-text text-darken-3" });
-  const btnUp = el("button", "Pan up", { type: "button", class: "btn-flat teal-text text-darken-3" });
-  const btnDown = el("button", "Pan down", { type: "button", class: "btn-flat teal-text text-darken-3" });
+  const toolbar = el("div", undefined, { class: "section", role: "toolbar", "aria-label": T.graph_zoom_and_pan_controls });
+  const btnIn = el("button", T.zoom_in, { type: "button", class: "btn-flat teal-text text-darken-3" });
+  const btnOut = el("button", T.zoom_out, { type: "button", class: "btn-flat teal-text text-darken-3" });
+  const btnReset = el("button", T.reset_0, { type: "button", class: "btn-flat teal-text text-darken-3" });
+  const btnLeft = el("button", T.pan_left, { type: "button", class: "btn-flat teal-text text-darken-3" });
+  const btnRight = el("button", T.pan_right, { type: "button", class: "btn-flat teal-text text-darken-3" });
+  const btnUp = el("button", T.pan_up, { type: "button", class: "btn-flat teal-text text-darken-3" });
+  const btnDown = el("button", T.pan_down, { type: "button", class: "btn-flat teal-text text-darken-3" });
   btnIn.addEventListener("click", () => zoomBy(0.8));
   btnOut.addEventListener("click", () => zoomBy(1.25));
   btnReset.addEventListener("click", resetBox);
@@ -1908,6 +2386,8 @@ function createGraphController(initialGraph, detailEl, initialBoundVersion) {
     const target = nodeEntries.get(nodeId)?.nodeData || null;
     patchLiveNodeDetail(detailEl, target, currentBoundVersion, detailState, {
       retryOutputOnError: reselectedSame,
+      duration: durations.get(nodeId) || null,
+      currentVersion: currentContext.currentVersion,
     });
   }
 
@@ -1952,10 +2432,17 @@ function createGraphController(initialGraph, detailEl, initialBoundVersion) {
     const meta = resolveStatusMeta(n.status, n.status_text || undefined);
     const statusLabel = meta.label;
     const isSelected = state.selectedGraphNodeId === n.id;
+    const duration = durations.get(n.id) || null;
+    const durationText = duration ? formatNodeDuration(duration.ms) : null;
+    /* A running node's elapsed time changes every poll, so it is not part of the node's accessible name (a focused node would be re-read). */
+    const nameDuration = duration && !duration.running ? durationText : null;
+    const baseMeta = n.current_attempt?.loop
+      ? T.attempt_4(n.kind || T.unknown_3, n.current_attempt.loop.attempt, n.current_attempt.loop.max_attempts)
+      : `${n.kind || "unknown"}`;
     return {
       gClass: `graph-node status-${n.status || "unknown"}${isSelected ? " selected" : ""}`,
       ariaPressed: isSelected ? "true" : "false",
-      ariaLabel: `${n.id}${n.join ? " (join)" : ""}: ${statusLabel}${n.reason ? `. ${n.reason}` : ""}`,
+      ariaLabel: T.node_aria_label(n.id, Boolean(n.join), statusLabel, n.reason, nameDuration),
       rectX: pos.x,
       rectY: pos.y,
       rectW: pos.w,
@@ -1964,15 +2451,13 @@ function createGraphController(initialGraph, detailEl, initialBoundVersion) {
       joinPoints: `${pos.x - 7},${pos.y + pos.h / 2} ${pos.x},${pos.y + pos.h / 2 - 7} ${pos.x + 7},${pos.y + pos.h / 2} ${pos.x},${pos.y + pos.h / 2 + 7}`,
       titleX: pos.x + 12,
       titleY: pos.y + 22,
-      titleText: n.join ? `${n.id} [JOIN]` : n.id,
+      titleText: n.join ? T.join_2(n.id) : n.id,
       statusX: pos.x + 12,
       statusY: pos.y + 43,
       statusText: `${meta.symbol} ${statusLabel}`,
       metaX: pos.x + 12,
       metaY: pos.y + 61,
-      metaText: n.current_attempt?.loop
-        ? `${n.kind || "unknown"} · attempt ${n.current_attempt.loop.attempt}/${n.current_attempt.loop.max_attempts}`
-        : `${n.kind || "unknown"}`,
+      metaText: durationText ? T.node_meta_duration(baseMeta, durationText) : baseMeta,
     };
   }
 
@@ -2052,13 +2537,23 @@ function createGraphController(initialGraph, detailEl, initialBoundVersion) {
     }
   }
 
-  function applyGraph(graph, boundVersion) {
+  function applyGraph(graph, boundVersion, context) {
     currentBoundVersion = graph.bound_version || boundVersion;
-    setTextIfChanged(heading, `Run graph topology (${graph.topology || "unknown"}, bound ${currentBoundVersion || "unknown"})`);
+    if (context) currentContext = context;
+    setTextIfChanged(heading, T.run_graph_topology_bound(graph.topology || T.unknown_3, currentBoundVersion || T.unknown_3));
     const nodes = Array.isArray(graph.nodes) ? graph.nodes : [];
     const edges = Array.isArray(graph.edges) ? graph.edges : [];
     const layout = layoutGraphNodes(nodes, edges);
     initialBox = { x: 0, y: 0, width: layout.width, height: layout.height };
+
+    /* Durations are read once per snapshot: elapsed time of a running node comes from the snapshot's own check time and never runs backwards. */
+    durations = new Map();
+    for (const n of nodes) {
+      const duration = summarizeNodeDuration(n, currentContext.checkedAt, durationMemo);
+      if (duration) durations.set(n.id, duration);
+    }
+    const liveKeys = new Set(Array.from(durations.values(), (d) => d.key).filter(Boolean));
+    for (const key of Array.from(durationMemo.keys())) if (!liveKeys.has(key)) durationMemo.delete(key);
 
     const keyedEdges = buildKeyedEdges(edges)
       .map((item, idx) => ({ ...item, renderData: computeEdgeRenderData(item.edge, idx, layout.positions) }))
@@ -2119,7 +2614,10 @@ function createGraphController(initialGraph, detailEl, initialBoundVersion) {
 
     const selected = visibleNodes.find((n) => n.id === state.selectedGraphNodeId) || null;
     if (state.selectedGraphNodeId && !selected) state.selectedGraphNodeId = "";
-    patchLiveNodeDetail(detailEl, selected, currentBoundVersion, detailState);
+    patchLiveNodeDetail(detailEl, selected, currentBoundVersion, detailState, {
+      duration: selected ? durations.get(selected.id) || null : null,
+      currentVersion: currentContext.currentVersion,
+    });
   }
 
   let drag = null;
@@ -2154,9 +2652,9 @@ function createGraphController(initialGraph, detailEl, initialBoundVersion) {
   });
 
   stage.append(svg);
-  cardBody.append(stage);
+  cardBody.append(stage, buildNodeStatusKey());
   wrapper.append(cardBody);
-  applyGraph(initialGraph, initialBoundVersion);
+  applyGraph(initialGraph, initialBoundVersion, currentContext);
   return {
     wrapper,
     patch: applyGraph,
@@ -2173,37 +2671,37 @@ function buildLiveFactsList(data) {
   const list = [
     {
       key: "live-state",
-      label: "Live state",
+      label: legacyLabelOf("liveState"),
       sig: stateVal,
       build: () => statusPill(stateVal),
     },
     {
       key: "bound-version",
-      label: "Bound version",
+      label: legacyLabelOf("boundVersion"),
       sig: JSON.stringify(boundVersion ? [boundVersion, data?.current_version] : resolveLiveBoundVersionAbsence(data)),
       build: () => (boundVersion
         ? (boundVersion !== data?.current_version
-          ? `${boundVersion} (differs from current ${data?.current_version || "unknown"})`
-          : `${boundVersion} (matches current)`)
+          ? T.differs_from_current(boundVersion, data?.current_version || T.unknown_3)
+          : T.matches_current(boundVersion))
         : absenceNode(resolveLiveBoundVersionAbsence(data))),
     },
     {
       key: "current-version",
-      label: "Current version",
+      label: legacyLabelOf("currentVersion"),
       sig: String(data?.current_version ?? ""),
       build: () => data?.current_version,
     },
     {
       key: "run-identity",
-      label: "Run identity",
+      label: legacyLabelOf("runIdentity"),
       sig: JSON.stringify(hasRun ? [run.run_id, run.attempt_id] : resolveLiveRunIdentityAbsence(data)),
       build: () => (hasRun
-        ? `${run.run_id} (attempt ${run.attempt_id ?? "unknown"})`
+        ? T.attempt_5(run.run_id, run.attempt_id ?? T.unknown_3)
         : absenceNode(resolveLiveRunIdentityAbsence(data))),
     },
     {
       key: "checked-at",
-      label: "Checked at",
+      label: legacyLabelOf("checkedAt"),
       sig: String(data?.checked_at ?? ""),
       build: () => data?.checked_at,
     },
@@ -2211,26 +2709,71 @@ function buildLiveFactsList(data) {
   if (data?.deleted) {
     list.push({
       key: "deleted-at",
-      label: "Deleted at",
+      label: T.deleted_at,
       sig: String(data?.deletion?.deleted_at ?? ""),
-      build: () => data?.deletion?.deleted_at || "Unknown (not provided)",
+      build: () => data?.deletion?.deleted_at || T.unknown_not_provided,
     });
   }
   if (hasRun) {
     list.push(
-      { key: "run-outcome", label: "Run outcome", sig: String(data.outcome ?? ""), build: () => statusPill(data.outcome) },
-      { key: "execution-settlement", label: "Execution settlement", sig: String(data.settlement ?? ""), build: () => statusPill(data.settlement) },
-      { key: "capacity-release", label: "Capacity release", sig: String(data.capacity_release ?? ""), build: () => statusPill(data.capacity_release) },
+      { key: "run-outcome", label: legacyLabelOf("runResult"), sig: String(data.outcome ?? ""), build: () => statusPill(data.outcome) },
+      { key: "execution-settlement", label: legacyLabelOf("wrapUp"), sig: String(data.settlement ?? ""), build: () => statusPill(data.settlement) },
+      { key: "capacity-release", label: legacyLabelOf("capacity"), sig: String(data.capacity_release ?? ""), build: () => statusPill(data.capacity_release) },
     );
   }
   return list;
 }
 
+function liveBoundVersion(data) {
+  const run = data?.run || null;
+  const hasRun = hasVerifiedRunIdentity(data);
+  return (hasRun && typeof run.bound_version === "string" && run.bound_version)
+    ? run.bound_version
+    : (typeof data?.graph?.bound_version === "string" && data.graph.bound_version ? data.graph.bound_version : null);
+}
+
+function buildLiveLeadList(data) {
+  const boundVersion = liveBoundVersion(data);
+  const words = LABELS.values;
+  const list = [
+    {
+      key: "lead-version",
+      label: labelOf("boundVersion"),
+      hint: "boundVersion",
+      sig: JSON.stringify(boundVersion ? [boundVersion, data?.current_version] : resolveLiveBoundVersionAbsence(data)),
+      build: () => (boundVersion
+        ? (boundVersion !== data?.current_version
+          ? words.runningVersionDiffers(boundVersion, data?.current_version)
+          : words.runningVersion(boundVersion))
+        : absenceNode(resolveLiveBoundVersionAbsence(data))),
+    },
+  ];
+  if (hasVerifiedRunIdentity(data)) {
+    list.push({
+      key: "lead-result",
+      label: labelOf("runResult"),
+      hint: "runResult",
+      sig: JSON.stringify([data.outcome ?? "", data.settlement ?? ""]),
+      build: () => plainResultNode(data),
+    });
+  }
+  return list;
+}
+
+/* Details opens by itself for damaged, uncertain or unavailable evidence, or a bound version that differs from the current one. */
+function liveDetailsNeedOpen(data) {
+  const stateVal = typeof data?.state === "string" && data.state.trim() ? data.state : "uncertain";
+  if (stateVal === "uncertain" || isEvidenceTrouble(data?.evidence) || isEvidenceTrouble(data?.graph?.evidence)) return true;
+  if (data?.run && isAbsenceObject(data.run) && data.run.absence === "evidence unavailable") return true;
+  const bound = liveBoundVersion(data);
+  return Boolean(bound && data?.current_version && bound !== data.current_version);
+}
+
 function liveBannerTitle(stateVal, hasRun) {
-  if (stateVal === "deleted") return "Deleted factory (permanently retired)";
-  if (stateVal === "ended") return hasRun ? "Ended run (not active)" : "Factory live state: ended";
-  if (stateVal === "running" && hasRun) return "Verified released run";
-  return `Factory live state: ${stateVal}`;
+  if (stateVal === "deleted") return T.deleted_factory_permanently_retired;
+  if (stateVal === "ended") return hasRun ? T.ended_run_not_active : T.factory_live_state_ended;
+  if (stateVal === "running" && hasRun) return T.verified_released_run;
+  return T.factory_live_state(stateVal);
 }
 
 function updateLiveStateBannerEl(bannerEl, stateVal, hasRun, reasonText) {
@@ -2272,8 +2815,8 @@ function syncStaleSlot(staleSlot, stale, prevStaleSig) {
     staleSlot.replaceChildren();
     return "";
   }
-  const reasonLine = `Last successful check: ${stale.lastCheckedAt || "Unknown (not provided)"} · Failure: ${stale.reason || "Refresh failed"}${stale.detail ? ` — ${stale.detail}` : ""}`;
-  const staleBanner = banner("stale", "Stale", "Showing last good snapshot (refresh failed)", reasonLine);
+  const reasonLine = T.last_successful_check_failure(stale.lastCheckedAt || T.unknown_not_provided, stale.reason || T.refresh_failed, stale.detail ? ` — ${stale.detail}` : "");
+  const staleBanner = banner("stale", T.stale, T.showing_last_good_snapshot_refresh_fai, reasonLine);
   staleSlot.replaceChildren(staleBanner);
   return nextSig;
 }
@@ -2286,7 +2829,7 @@ function syncBlockerSlot(blockerSlot, launchBlocker, prevSig) {
     return "";
   }
   blockerSlot.replaceChildren(
-    banner("blocked", "Launch blocker", `Queue head blocked (${launchBlocker.kind || "unknown"})`, launchBlocker.explanation),
+    banner("blocked", T.launch_blocker, T.queue_head_blocked(launchBlocker.kind || T.unknown_3), launchBlocker.explanation),
   );
   return nextSig;
 }
@@ -2307,8 +2850,8 @@ function syncSteeringSlot(steeringSlot, steering, prevSig) {
   return nextSig;
 }
 
-function syncFactsGrid(factsEl, factNodesMap, factOrderRef, data) {
-  const nextFacts = buildLiveFactsList(data);
+function syncFactsGrid(factsEl, factNodesMap, factOrderRef, data, buildList = buildLiveFactsList) {
+  const nextFacts = buildList(data);
   const diff = planKeyedDiff(factOrderRef.order, nextFacts, (f) => f.key);
   for (const k of diff.removedKeys) {
     const entry = factNodesMap.get(k);
@@ -2327,7 +2870,7 @@ function syncFactsGrid(factsEl, factNodesMap, factOrderRef, data) {
   }
   const newBoxes = [];
   for (const added of diff.added) {
-    const box = factItem(added.item.label, added.item.build());
+    const box = factItem(added.item.label, added.item.build(), added.item.hint);
     const dd = box.querySelector("dd") || box.children[1];
     factNodesMap.set(added.key, { box, dd, sig: added.item.sig });
     newBoxes.push(box);
@@ -2342,6 +2885,10 @@ function syncFactsGrid(factsEl, factNodesMap, factOrderRef, data) {
     factsEl.append(...newBoxes);
   }
   factOrderRef.order = nextFacts.map((f) => f.key);
+}
+
+function graphContextOf(data) {
+  return { checkedAt: data?.checked_at, currentVersion: data?.current_version };
 }
 
 function mountOrPatchLiveView(data, transition, stale) {
@@ -2363,9 +2910,15 @@ function mountOrPatchLiveView(data, transition, stale) {
     abortOutputRequest();
     if (transition?.clearSelection) state.selectedGraphNodeId = "";
     const staleSlot = el("div");
-    const announcer = el("div", undefined, { class: "sr-only", "aria-live": "polite" });
+    const priorAnnouncer = state.liveDom?.announcer && state.liveDom.announcer.parentNode === dom.content
+      ? state.liveDom.announcer
+      : null;
+    const announcer = priorAnnouncer || el("div", undefined, { class: "sr-only", "aria-live": "polite" });
     const stateBanner = banner(stateVal, undefined, liveBannerTitle(stateVal, hasRun), data?.reason);
     const blockerSlot = el("div");
+    const leadEl = el("dl", undefined, { class: "row" });
+    const leadNodesMap = new Map();
+    const leadOrderRef = { order: [] };
     const factsEl = el("dl", undefined, { class: "row" });
     const factNodesMap = new Map();
     const factOrderRef = { order: [] };
@@ -2375,7 +2928,10 @@ function mountOrPatchLiveView(data, transition, stale) {
 
     const staleSig = syncStaleSlot(staleSlot, stale, null);
     const blockerSig = syncBlockerSlot(blockerSlot, data?.launch_blocker, null);
+    syncFactsGrid(leadEl, leadNodesMap, leadOrderRef, data, buildLiveLeadList);
     syncFactsGrid(factsEl, factNodesMap, factOrderRef, data);
+    const detailsNeeded = liveDetailsNeedOpen(data);
+    const detailsEl = detailsDisclosure(T.run_evidence, [factsEl], detailsNeeded, undefined, "h3");
     const headSig = syncHeadSlot(headSlot, data?.head_status, null);
     const steeringSig = syncSteeringSlot(steeringSlot, data?.steering, null);
 
@@ -2385,17 +2941,22 @@ function mountOrPatchLiveView(data, transition, stale) {
       const detailPanel = el("section", undefined, { class: "card", "aria-live": "polite" });
       const detailBody = el("div", undefined, { class: "card-content" });
       detailPanel.append(detailBody);
-      graphCtrl = createGraphController(data.graph, detailBody, boundVersion);
+      graphCtrl = createGraphController(data.graph, detailBody, boundVersion, graphContextOf(data));
       graphSlot.append(graphCtrl.wrapper, detailPanel);
     } else {
       const graphFallback = resolveLiveGraphBanner(data, stateVal);
       fallbackGraphSig = JSON.stringify(graphFallback);
-      graphSlot.append(banner(graphFallback.pillKey, undefined, "Run graph", graphFallback.reason));
+      graphSlot.append(banner(graphFallback.pillKey, undefined, T.run_graph, graphFallback.reason));
     }
 
-    dom.content.replaceChildren(staleSlot, announcer, stateBanner, blockerSlot, factsEl, headSlot, steeringSlot, graphSlot);
+    const liveChildren = [staleSlot, announcer, stateBanner, blockerSlot, leadEl, detailsEl, headSlot, steeringSlot, graphSlot];
+    if (priorAnnouncer) {
+      reconcileSlotChildren(dom.content, liveChildren);
+    } else {
+      dom.content.replaceChildren(...liveChildren);
+    }
     if (transition?.mode === "next-run") {
-      setTextIfChanged(announcer, `Switched to run ${data.run?.run_id || "unknown"} (${stateVal}).`);
+      setTextIfChanged(announcer, T.switched_to_run(data.run?.run_id || T.unknown_3, stateVal));
     }
     state.liveDom = {
       factoryId: state.selectedFactoryId,
@@ -2408,9 +2969,14 @@ function mountOrPatchLiveView(data, transition, stale) {
       stateBanner,
       blockerSlot,
       blockerSig,
+      leadEl,
+      leadNodesMap,
+      leadOrderRef,
       factsEl,
       factNodesMap,
       factOrderRef,
+      detailsEl,
+      detailsNeeded,
       headSlot,
       headSig,
       steeringSlot,
@@ -2427,19 +2993,24 @@ function mountOrPatchLiveView(data, transition, stale) {
   ld.staleSig = syncStaleSlot(ld.staleSlot, stale, ld.staleSig);
   updateLiveStateBannerEl(ld.stateBanner, stateVal, hasRun, data?.reason);
   ld.blockerSig = syncBlockerSlot(ld.blockerSlot, data?.launch_blocker, ld.blockerSig);
+  syncFactsGrid(ld.leadEl, ld.leadNodesMap, ld.leadOrderRef, data, buildLiveLeadList);
   syncFactsGrid(ld.factsEl, ld.factNodesMap, ld.factOrderRef, data);
+  /* Open Details when trouble first appears; afterwards the operator's own open/closed choice survives the poll. */
+  const detailsNeeded = liveDetailsNeedOpen(data);
+  if (detailsNeeded && !ld.detailsNeeded) setDetailsOpen(ld.detailsEl, true);
+  ld.detailsNeeded = detailsNeeded;
   ld.headSig = syncHeadSlot(ld.headSlot, data?.head_status, ld.headSig);
   ld.steeringSig = syncSteeringSlot(ld.steeringSlot, data?.steering, ld.steeringSig);
 
   if (hasRenderableGraph(data)) {
     ld.fallbackGraphSig = "";
     if (ld.graphCtrl) {
-      ld.graphCtrl.patch(data.graph, boundVersion);
+      ld.graphCtrl.patch(data.graph, boundVersion, graphContextOf(data));
     } else {
       const detailPanel = el("section", undefined, { class: "card", "aria-live": "polite" });
       const detailBody = el("div", undefined, { class: "card-content" });
       detailPanel.append(detailBody);
-      ld.graphCtrl = createGraphController(data.graph, detailBody, boundVersion);
+      ld.graphCtrl = createGraphController(data.graph, detailBody, boundVersion, graphContextOf(data));
       ld.graphSlot.replaceChildren(ld.graphCtrl.wrapper, detailPanel);
     }
   } else {
@@ -2451,17 +3022,17 @@ function mountOrPatchLiveView(data, transition, stale) {
     const nextFallbackSig = JSON.stringify(graphFallback);
     if (nextFallbackSig !== ld.fallbackGraphSig) {
       ld.fallbackGraphSig = nextFallbackSig;
-      ld.graphSlot.replaceChildren(banner(graphFallback.pillKey, undefined, "Run graph", graphFallback.reason));
+      ld.graphSlot.replaceChildren(banner(graphFallback.pillKey, undefined, T.run_graph, graphFallback.reason));
     }
   }
 
   const hasStaleNow = Boolean(stale);
   if (hasStaleNow && !ld.hadStale) {
-    setTextIfChanged(ld.announcer, `Live graph is stale: ${stale.reason}. Last check: ${stale.lastCheckedAt || "unknown"}.`);
+    setTextIfChanged(ld.announcer, T.live_graph_is_stale_last_check(stale.reason, stale.lastCheckedAt || T.unknown_3));
   } else if (!hasStaleNow && ld.hadStale) {
-    setTextIfChanged(ld.announcer, `Live connection recovered. State: ${stateVal}.`);
+    setTextIfChanged(ld.announcer, T.live_connection_recovered_state(stateVal));
   } else if (stateVal !== ld.lastAnnouncedState) {
-    setTextIfChanged(ld.announcer, `Factory live state changed to ${stateVal}.`);
+    setTextIfChanged(ld.announcer, T.factory_live_state_changed_to(stateVal));
   }
   ld.hadStale = hasStaleNow;
   ld.lastAnnouncedState = stateVal;
@@ -2479,13 +3050,17 @@ function renderLiveView(container, data) {
   const stateVal = typeof data?.state === "string" && data.state.trim() ? data.state : "uncertain";
   container.append(banner(stateVal, undefined, liveBannerTitle(stateVal, hasRun), data?.reason));
   if (data?.launch_blocker && typeof data.launch_blocker === "object") {
-    container.append(banner("blocked", "Launch blocker", `Queue head blocked (${data.launch_blocker.kind || "unknown"})`, data.launch_blocker.explanation));
+    container.append(banner("blocked", T.launch_blocker, T.queue_head_blocked(data.launch_blocker.kind || T.unknown_3), data.launch_blocker.explanation));
+  }
+  const lead = el("dl", undefined, { class: "row" });
+  for (const f of buildLiveLeadList(data)) {
+    lead.append(factItem(f.label, f.build(), f.hint));
   }
   const facts = el("dl", undefined, { class: "row" });
   for (const f of buildLiveFactsList(data)) {
     facts.append(factItem(f.label, f.build()));
   }
-  container.append(facts);
+  container.append(lead, detailsDisclosure(T.run_evidence, [facts], liveDetailsNeedOpen(data), undefined, "h3"));
   const headBlock = renderHeadStatusBlock(data?.head_status);
   if (headBlock) container.append(headBlock);
   container.append(renderSteeringNotesSection(data?.steering));
@@ -2493,11 +3068,538 @@ function renderLiveView(container, data) {
     const detailPanel = el("section", undefined, { class: "card", "aria-live": "polite" });
     const detailBody = el("div", undefined, { class: "card-content" });
     detailPanel.append(detailBody);
-    container.append(createGraphController(data.graph, detailBody, boundVersion).wrapper, detailPanel);
+    container.append(createGraphController(data.graph, detailBody, boundVersion, graphContextOf(data)).wrapper, detailPanel);
   } else {
     const graphFallback = resolveLiveGraphBanner(data, stateVal);
-    container.append(banner(graphFallback.pillKey, undefined, "Run graph", graphFallback.reason));
+    container.append(banner(graphFallback.pillKey, undefined, T.run_graph, graphFallback.reason));
   }
+}
+
+/* ---------- Overview (status line, step chips, progress, timeline) ---------- */
+
+const OVERVIEW_TIMELINE_LIMIT = 3;
+
+function overviewStatusWord(progress) {
+  return progress?.active.some((st) => st.stateKey === "waitingForYou") ? LABELS.step.waitingForYou : LABELS.status.running;
+}
+
+/* The plain one-line status and, where useful, a second line under it. */
+function overviewStatusText(data, stateVal, progress) {
+  if (stateVal === "deleted") return T.overview_retired;
+  if (stateVal === "uncertain") return T.overview_uncertain;
+  if (stateVal === "idle") return T.overview_idle;
+  if (stateVal === "waiting") return T.overview_waiting;
+  if (stateVal === "blocked") {
+    return typeof data?.reason === "string" && data.reason ? T.overview_blocked(data.reason) : T.overview_blocked_plain;
+  }
+  if (stateVal === "ended") {
+    const result = plainRunResult(data);
+    return result ? T.overview_ended(result) : T.overview_ended_unconfirmed;
+  }
+  if (stateVal === "running") {
+    const word = overviewStatusWord(progress);
+    if (!progress) return word;
+    if (progress.active.length === 1) {
+      const [only] = progress.active;
+      return T.overview_status_step(word, only.number, progress.total, only.id);
+    }
+    if (progress.active.length > 1) {
+      return T.overview_status_parallel(word, progress.active.length, progress.total, progress.active.map((st) => st.id).join(", "));
+    }
+    return T.overview_status_between(word, progress.finished, progress.total);
+  }
+  return T.factory_live_state(stateVal);
+}
+
+function overviewStepCellNodes(step) {
+  const meta = STEP_META[step.stateKey] || STEP_META.unknown;
+  const nodes = [el("span", `${meta.symbol} ${meta.label}`, { class: `chip ${toneClasses(meta.tone)}` })];
+  if (step.revision > 1) nodes.push(document.createTextNode(" "), el("span", T.overview_revision(step.revision), { class: `chip ${toneClasses("muted")}` }));
+  const duration = formatNodeDuration(step.durationMs);
+  if (duration) nodes.push(el("div", duration, { class: "grey-text text-darken-3" }));
+  if (step.subtree) nodes.push(el("div", T.overview_subtree(step.subtree.finished, step.subtree.total), { class: "grey-text text-darken-3" }));
+  return nodes;
+}
+
+function createOverviewSteps(progress) {
+  const scroller = el("div", undefined, { class: "table-wrap" });
+  const table = el("table");
+  const headRow = el("tr");
+  const bodyRow = el("tr");
+  const cells = new Map();
+  for (const step of progress.steps) {
+    headRow.append(el("th", step.id, { scope: "col" }));
+    const cell = el("td");
+    bodyRow.append(cell);
+    cells.set(step.id, { cell, sig: null });
+  }
+  const thead = el("thead");
+  thead.append(headRow);
+  const tbody = el("tbody");
+  tbody.append(bodyRow);
+  table.append(el("caption", T.overview_steps), thead, tbody);
+  scroller.append(table);
+  const bar = el("progress", undefined, { "aria-label": T.overview_progress_name });
+  if (bar.style) bar.style.width = "100%";
+  const meta = el("p");
+  return { ids: progress.steps.map((st) => st.id).join("\u0000"), scroller, bar, meta, cells };
+}
+
+function patchOverviewSteps(ov, progress, stateVal) {
+  const slot = ov.stepsSlot;
+  if (!progress) {
+    ov.steps = null;
+    const note = stateVal === "ended" ? T.overview_steps_not_kept : "";
+    if (ov.stepsNote !== note) {
+      ov.stepsNote = note;
+      slot.replaceChildren(...(note ? [el("p", note, { class: "grey-text text-darken-3" })] : []));
+    }
+    return;
+  }
+  ov.stepsNote = null;
+  const ids = progress.steps.map((st) => st.id).join("\u0000");
+  if (!ov.steps || ov.steps.ids !== ids) {
+    ov.steps = createOverviewSteps(progress);
+    slot.replaceChildren(ov.steps.scroller, ov.steps.bar, ov.steps.meta);
+  }
+  for (const step of progress.steps) {
+    const entry = ov.steps.cells.get(step.id);
+    const sig = JSON.stringify([step.stateKey, step.revision, step.durationMs, step.subtree]);
+    if (entry.sig !== sig) {
+      entry.sig = sig;
+      entry.cell.replaceChildren(...overviewStepCellNodes(step));
+    }
+  }
+  ov.steps.bar.max = Math.max(1, progress.total);
+  ov.steps.bar.value = progress.finished;
+  const duration = formatRunDuration(progress.elapsedMs);
+  setTextIfChanged(ov.steps.meta, T.overview_join(
+    T.overview_steps_finished(progress.finished, progress.total),
+    duration ? T.overview_elapsed(duration) : T.overview_elapsed_unknown,
+  ));
+}
+
+/* Plain wording for where a queued input stands; the head carries the server's own explanation when it is held. */
+function overviewQueueState(entry, head) {
+  const words = LABELS.values;
+  if (entry.disposition === "running") return words.queueRunning;
+  if (entry.disposition === "launching") return words.queueLaunching;
+  if (entry.disposition === "retryable") return words.queueRetry;
+  const headBlocked = head && head.eligible === false && head.blocking_kind && head.blocking_kind !== "empty";
+  if (entry.is_head && (entry.disposition === "blocked" || headBlocked)) {
+    return typeof head?.explanation === "string" && head.explanation ? T.overview_blocked(head.explanation) : words.queueHeld;
+  }
+  if (entry.disposition === "blocked") return words.queueHeld;
+  if (entry.is_head && head?.eligible === true) return words.queueNext;
+  return words.queueWaiting;
+}
+
+function overviewFinishedResultNode(entry) {
+  const words = LABELS.values;
+  const extra = { skipped: words.resultSkipped, incomplete: words.resultIncomplete, error: words.resultError, needs_attention: words.resultNeedsLook };
+  let key = null;
+  let wording = null;
+  if (entry.disposition === "discarded") {
+    key = "discarded";
+    wording = words.resultDiscarded;
+  } else if (typeof entry.run_outcome === "string") {
+    key = entry.run_outcome;
+    wording = plainRunResult({ outcome: entry.run_outcome, settlement: "settled" });
+  }
+  /* A cleared input keeps saying so unless its recorded outcome is one of the plain results. */
+  if (!wording && entry.disposition === "cleared") {
+    key = "cleared";
+    wording = words.resultCleared;
+  }
+  if (!wording && Object.hasOwn(extra, key)) wording = extra[key];
+  if (!wording) return unconfirmedNode();
+  const meta = resolveStatusMeta(key);
+  return el("span", `${meta.symbol} ${wording}`, { class: `chip ${toneClasses(meta.tone)}` });
+}
+
+function overviewTimelineModel(queueState, data) {
+  const queue = queueState?.data;
+  if (!queue || queue.evidence === "unavailable" || !Array.isArray(queue.entries)) return null;
+  const { open, done } = splitQueueEntries(queue.entries);
+  return {
+    head: queue.head_status && typeof queue.head_status === "object" ? queue.head_status : null,
+    open,
+    done: done.slice(0, OVERVIEW_TIMELINE_LIMIT),
+    checkedAt: data?.checked_at,
+    lastFinishedAt: done[0]?.finished_at,
+  };
+}
+
+function patchOverviewTimeline(ov, model) {
+  const sig = JSON.stringify(model);
+  if (sig === ov.timelineSig) return;
+  ov.timelineSig = sig;
+  if (!model) {
+    ov.upNextList.replaceChildren(el("li", T.overview_queue_unavailable, { class: "collection-item" }));
+    ov.finishedList.replaceChildren();
+    ov.depthSlot.replaceChildren();
+    return;
+  }
+  /* A chip keeps its own display, so an empty one is removed rather than hidden. */
+  /* Depth counts the inputs still waiting, not the one already running. */
+  const waiting = countWaitingInputs(model.open);
+  ov.depthSlot.replaceChildren(...(waiting ? [el("span", T.overview_queue_depth(waiting), { class: `chip ${toneClasses("info")}` })] : []));
+  const upNext = model.open.slice(0, OVERVIEW_TIMELINE_LIMIT + 2).map((entry) => {
+    const item = el("li", undefined, { class: "collection-item" });
+    item.append(el("code", entry.reference || entry.input_id), document.createTextNode(" · "), document.createTextNode(overviewQueueState(entry, model.head)));
+    return item;
+  });
+  ov.upNextList.replaceChildren(...(upNext.length ? upNext : [el("li", T.overview_nothing_queued, { class: "collection-item" })]));
+  const finished = model.done.map((entry) => {
+    const item = el("li", undefined, { class: "collection-item" });
+    item.append(el("code", entry.reference || entry.input_id), document.createTextNode(" "), overviewFinishedResultNode(entry));
+    const age = formatAge(entry.finished_at, model.checkedAt);
+    if (age) item.append(document.createTextNode(" · "), el("span", age, { class: "grey-text text-darken-3" }));
+    return item;
+  });
+  ov.finishedList.replaceChildren(...(finished.length ? finished : [el("li", T.overview_nothing_finished, { class: "collection-item" })]));
+}
+
+/* ---------- Attention list (Overview) ---------- */
+
+const ATTENTION_TIERS = Object.freeze(Object.assign(Object.create(null), {
+  person: { symbol: "⚑", tone: "warn", word: () => T.attention_tier_person },
+  failure: { symbol: "✕", tone: "error", word: () => T.attention_tier_failure },
+  notice: { symbol: "◦", tone: "muted", word: () => T.attention_tier_notice },
+}));
+const ATTENTION_COPIED_MS = 3000;
+
+function attentionHeadline(item) {
+  if (item.source === "blocked") return item.reference ? T.attention_blocked(item.reference) : T.attention_blocked_plain;
+  if (item.source === "request") {
+    if (item.requestState === "awaiting_consumption") return T.attention_request_recorded;
+    return item.requestState === "uncertain" ? T.attention_request_uncertain : T.attention_request;
+  }
+  if (item.source === "proposal") return T.attention_proposal;
+  if (item.source === "failed_run") return T.attention_failed_run;
+  if (item.source === "result") return (item.outcome === "partial" ? T.attention_result_partial : T.attention_result_failed)(item.reference || item.inputId || T.unknown_3);
+  return T.attention_notice;
+}
+
+function attentionReason(item) {
+  if (item.source === "blocked") {
+    const base = item.reason || T.overview_blocked_plain;
+    if (item.blockingKind === "stopped") return T.attention_reason_join(base, T.attention_stopped_reason);
+    if (item.blockingKind === "unmanaged") return T.attention_reason_join(base, T.attention_unmanaged_reason);
+    return base;
+  }
+  if (item.source === "request") {
+    if (item.requestState === "awaiting_consumption") return T.attention_request_recorded_reason;
+    return item.requestState === "uncertain" ? T.attention_request_uncertain_reason : T.attention_request_reason;
+  }
+  if (item.source === "proposal") return T.attention_proposal_reason;
+  if (item.source === "failed_run") return T.attention_failed_run_reason;
+  if (item.source === "result") return T.attention_result_reason;
+  return T.attention_notice_reason;
+}
+
+function attentionWho(item) {
+  if (item.source === "blocked" && item.blockingKind === "unmanaged") return T.attention_who(T.attention_who_unmanaged);
+  return T.attention_who(item.tier === "person" ? T.attention_who_person : (item.tier === "failure" ? T.attention_who_failure : T.attention_who_notice));
+}
+
+/* Selecting the command makes the text easy to copy by hand when the clipboard is not available. */
+function selectNodeText(node) {
+  try {
+    const selection = window.getSelection && window.getSelection();
+    if (!selection || !document.createRange) return;
+    const range = document.createRange();
+    range.selectNodeContents(node);
+    selection.removeAllRanges();
+    selection.addRange(range);
+  } catch (_err) {
+    /* The text stays selectable by hand. */
+  }
+}
+
+const attentionCopyTimers = new WeakMap();
+
+function copyAttentionCommand(command, codeEl, statusEl) {
+  const finish = (message) => {
+    const prevTimer = attentionCopyTimers.get(statusEl);
+    if (prevTimer !== undefined) {
+      clearTimeout(prevTimer);
+      attentionCopyTimers.delete(statusEl);
+    }
+    statusEl.textContent = message;
+    const timer = setTimeout(() => {
+      if (attentionCopyTimers.get(statusEl) === timer) attentionCopyTimers.delete(statusEl);
+      if (statusEl.textContent === message) statusEl.textContent = "";
+    }, ATTENTION_COPIED_MS);
+    attentionCopyTimers.set(statusEl, timer);
+  };
+  const clipboard = typeof navigator !== "undefined" && navigator && navigator.clipboard;
+  if (!clipboard || typeof clipboard.writeText !== "function") {
+    selectNodeText(codeEl);
+    finish(T.attention_copy_failed);
+    return;
+  }
+  let result;
+  try {
+    result = clipboard.writeText(command);
+  } catch (_err) {
+    selectNodeText(codeEl);
+    finish(T.attention_copy_failed);
+    return;
+  }
+  Promise.resolve(result).then(
+    () => finish(T.attention_copied),
+    () => { selectNodeText(codeEl); finish(T.attention_copy_failed); },
+  );
+}
+
+function createAttentionCard(item, factoryId, open) {
+  const tier = ATTENTION_TIERS[item.tier] || ATTENTION_TIERS.notice;
+  const waiting = item.source === "request" && item.requestState === "awaiting_answer";
+  const card = el("li", undefined, { class: "collection-item" });
+  const word = waiting ? LABELS.step.waitingForYou : tier.word();
+  const headline = attentionHeadline(item);
+  card.append(
+    el("span", `${tier.symbol} ${word}`, { class: `chip ${toneClasses(tier.tone)}` }),
+    el("h4", headline),
+    el("p", attentionReason(item)),
+    el("p", attentionWho(item)),
+  );
+  const viewLabel = getViewLabel(item.view, item.view);
+  /* Finished inputs are not in the Open list, so a card that knows its input opens that receipt row directly. */
+  const href = pageUrl({ factory: factoryId, view: item.view, reference: item.linkReference || "" });
+  if (href) {
+    const linkRow = el("p");
+    linkRow.append(buildLink(T.attention_open_in(viewLabel), href));
+    card.append(linkRow);
+  }
+  const { command, noSingleCommand } = attentionCommand(item, factoryId);
+  if (noSingleCommand) card.append(el("p", T.attention_no_single_command, { class: "grey-text text-darken-3" }));
+  if (command) {
+    const codeEl = el("code", command, { class: "mono" });
+    const status = el("span", "", { "aria-live": "polite" });
+    const button = el("button", T.attention_copy, { type: "button", class: "btn-flat teal-text text-darken-3", "aria-label": T.attention_copy_named(command) });
+    button.addEventListener("click", () => copyAttentionCommand(command, codeEl, status));
+    const row = el("p");
+    row.append(codeEl, document.createTextNode(" "), button, document.createTextNode(" "), status);
+    card.append(el("p", T.attention_command_label, { class: "grey-text text-darken-3" }), row);
+  }
+  const facts = el("dl", undefined, { class: "row" });
+  for (const [label, value] of [[T.attention_fact_input, item.inputId], [T.attention_fact_attempt, item.attemptId], [T.attention_fact_request, item.requestId], [T.attention_fact_proposal, item.proposalId]]) {
+    if (value) facts.append(factItem(label, el("code", value, { class: "mono" })));
+  }
+  const details = detailsDisclosure(T.attention_heading, [facts, el("p", hintText("attention"), { class: "grey-text text-darken-3" })], open, headline, "h5");
+  card.append(details);
+  return { node: card, details };
+}
+
+/* Patches the list in place: a card whose content did not change is the same element across polls, so focus and open Details survive. */
+function patchAttention(ov, model, factoryId) {
+  const mode = model.deleted ? "deleted" : (model.items.length ? "list" : (model.readable ? "empty" : "unreadable"));
+  const sig = JSON.stringify([factoryId, mode, model.readable, model.total > ATTENTION_ITEM_CAP, model.items]);
+  if (sig === ov.attentionSig) return;
+  ov.attentionSig = sig;
+  /* A chip keeps its own display, so an empty one is removed rather than hidden. */
+  const countText = model.items.length ? (model.total > ATTENTION_ITEM_CAP ? T.attention_count_capped(ATTENTION_ITEM_CAP) : T.attention_count(model.items.length)) : "";
+  ov.attentionCountSlot.replaceChildren(...(countText ? [el("span", countText, { class: `chip ${toneClasses("warn")}` })] : []));
+  const kept = new Map();
+  for (const item of model.items) {
+    const itemSig = JSON.stringify(item);
+    const prior = ov.attentionCards.get(item.key);
+    if (prior && prior.sig === itemSig) {
+      kept.set(item.key, prior);
+      continue;
+    }
+    /* Changed content rebuilds that card only, carrying over whether the operator opened its Details. */
+    const open = item.source === "uncertain" || Boolean(prior && prior.details && (prior.details.open || prior.details.hasAttribute("open")));
+    kept.set(item.key, { sig: itemSig, ...createAttentionCard(item, factoryId, open) });
+  }
+  ov.attentionCards = kept;
+  if (mode !== "list") {
+    const message = mode === "deleted" ? T.attention_deleted : (mode === "empty" ? T.attention_empty : T.attention_unreadable);
+    ov.attentionBody.replaceChildren(el("p", message));
+    return;
+  }
+  const nodes = model.items.map((item) => kept.get(item.key).node);
+  const same = ov.attentionList.parentNode === ov.attentionBody
+    && ov.attentionList.children.length === nodes.length
+    && nodes.every((node, i) => ov.attentionList.children[i] === node);
+  if (!same) reconcileSlotChildren(ov.attentionList, nodes);
+  if (!model.readable) {
+    if (ov.attentionList.parentNode !== ov.attentionBody || ov.attentionBody.children.length !== 2 || ov.attentionBody.children[1].textContent !== T.attention_unreadable) {
+      ov.attentionBody.replaceChildren(ov.attentionList, el("p", T.attention_unreadable));
+    }
+    return;
+  }
+  if (ov.attentionList.parentNode !== ov.attentionBody || ov.attentionBody.children.length !== 1) {
+    ov.attentionBody.replaceChildren(ov.attentionList);
+  }
+}
+
+function createOverviewDom() {
+  const staleSlot = el("div");
+  const announcer = el("div", undefined, { class: "sr-only", "aria-live": "polite" });
+  const bannerSlot = el("div");
+  const statusCard = el("section", undefined, { class: "card" });
+  const statusBody = el("div", undefined, { class: "card-content" });
+  const pillRow = el("div");
+  const pill = el("span", "", { class: "chip" });
+  const nameEl = el("span", "", { class: "grey-text text-darken-3" });
+  pillRow.append(pill, document.createTextNode(" "), nameEl);
+  const heading = el("h3", "", { class: "card-title" });
+  const subline = el("p", "", { class: "grey-text text-darken-3" });
+  const stepsSlot = el("div");
+  const factsEl = el("dl", undefined, { class: "row" });
+  const headSlot = el("div");
+  statusBody.append(pillRow, heading, subline, stepsSlot);
+  statusCard.append(statusBody);
+
+  const timelineCard = el("section", undefined, { class: "card" });
+  const timelineBody = el("div", undefined, { class: "card-content" });
+  const upNextHeading = el("h3", T.overview_up_next, { class: "card-title" });
+  const depthSlot = el("div");
+  const upNextList = el("ul", undefined, { class: "collection" });
+  upNextList.setAttribute("aria-label", T.overview_up_next);
+  const finishedHeading = el("h3", T.overview_just_finished, { class: "card-title" });
+  const finishedList = el("ul", undefined, { class: "collection" });
+  finishedList.setAttribute("aria-label", T.overview_just_finished);
+  timelineBody.append(upNextHeading, depthSlot, upNextList, finishedHeading, finishedList);
+  timelineCard.append(timelineBody);
+
+  const timelineCol = el("div", undefined, { class: "col s12 l7" });
+  timelineCol.append(timelineCard);
+  const attentionSlot = el("div", undefined, { class: "col s12 l5" });
+  const attentionCard = el("section", undefined, { class: "card" });
+  const attentionContent = el("div", undefined, { class: "card-content" });
+  const attentionHeading = el("h3", T.attention_heading, { class: "card-title" });
+  const attentionCountSlot = el("div");
+  const attentionBody = el("div");
+  const attentionList = el("ul", undefined, { class: "collection" });
+  attentionList.setAttribute("aria-label", T.attention_heading);
+  attentionContent.append(attentionHeading, attentionCountSlot, attentionBody);
+  attentionCard.append(attentionContent);
+  attentionSlot.append(attentionCard);
+  const row = el("div", undefined, { class: "row" });
+  row.append(timelineCol, attentionSlot);
+
+  return {
+    root: [staleSlot, announcer, bannerSlot, statusCard, row],
+    staleSlot, staleSig: null, hadStale: false,
+    announcer, lastAnnouncedState: null,
+    bannerSlot, bannerSig: "",
+    pill, nameEl, heading, subline,
+    stepsSlot, steps: null, stepsNote: null,
+    factsEl, factNodesMap: new Map(), factOrderRef: { order: [] },
+    headSlot, headSig: null,
+    detailsEl: null, detailsNeeded: false,
+    timelineCol, timelineCard, timelineShown: true, depthSlot, upNextList, finishedList, timelineSig: null,
+    attentionSlot, attentionCountSlot, attentionBody, attentionList, attentionCards: new Map(), attentionSig: null,
+  };
+}
+
+function mountOrPatchOverview(data, transition, stale) {
+  dom.content.setAttribute("aria-live", "off");
+  const stateVal = typeof data?.state === "string" && data.state.trim() ? data.state : "uncertain";
+  const runKey = getLiveRunKey(data);
+  let ov = state.overviewDom;
+  const fresh = !ov || ov.factoryId !== state.selectedFactoryId;
+  if (fresh) {
+    abortOutputRequest();
+    ov = createOverviewDom();
+    ov.factoryId = state.selectedFactoryId;
+    state.overviewDom = ov;
+  }
+  /* The "seen finished" and earliest-start memory belongs to one run of one factory: it survives an Uncertain blip (no run key)
+     and a tab switch, and resets only when a different verified run appears. */
+  const mem = state.overviewProgress;
+  if (!mem || mem.factoryId !== state.selectedFactoryId || (runKey !== null && mem.runKey !== null && mem.runKey !== runKey)) {
+    state.overviewProgress = { factoryId: state.selectedFactoryId, runKey, ids: new Set(), startMs: null, elapsedMs: null };
+  } else if (mem.runKey === null && runKey !== null) {
+    mem.runKey = runKey;
+  }
+  const progress = stateVal === "deleted" || stateVal === "uncertain" ? null : summarizeRunProgress(data, state.overviewProgress.ids, state.overviewProgress.startMs, state.overviewProgress.elapsedMs);
+  if (progress) {
+    state.overviewProgress.ids = progress.finishedIds;
+    state.overviewProgress.startMs = progress.startMs;
+    state.overviewProgress.elapsedMs = progress.elapsedMs;
+  }
+
+  ov.staleSig = syncStaleSlot(ov.staleSlot, stale, ov.staleSig);
+
+  /* Uncertain and Deleted keep the banners the other views show; every other state reads from the status card alone. */
+  const bannerSig = stateVal === "uncertain" ? JSON.stringify([stateVal, data?.reason]) : (stateVal === "deleted" ? JSON.stringify(["deleted", data?.deletion]) : "");
+  if (bannerSig !== ov.bannerSig) {
+    ov.bannerSig = bannerSig;
+    if (stateVal === "uncertain") ov.bannerSlot.replaceChildren(banner(stateVal, undefined, liveBannerTitle(stateVal, false), data?.reason));
+    else if (stateVal === "deleted") ov.bannerSlot.replaceChildren(renderDeletedBanner(data));
+    else ov.bannerSlot.replaceChildren();
+  }
+
+  const meta = resolveStatusMeta(stateVal);
+  setAttrIfChanged(ov.pill, "class", `chip ${toneClasses(meta.tone)}`);
+  setTextIfChanged(ov.pill, `${meta.symbol} ${meta.label}`);
+  const rec = selectedFactoryRecord();
+  setTextIfChanged(ov.nameEl, rec?.name || state.selectedFactoryId);
+  setTextIfChanged(ov.heading, overviewStatusText(data, stateVal, progress));
+
+  const queueState = state.overviewQueue && state.overviewQueue.factoryId === state.selectedFactoryId ? state.overviewQueue : null;
+  const model = stateVal === "deleted" ? null : overviewTimelineModel(queueState, data);
+  const boundVersion = liveBoundVersion(data);
+  const driftText = stateVal !== "deleted" && stateVal !== "uncertain" && boundVersion && data?.current_version && boundVersion !== data.current_version
+    ? LABELS.values.runningVersionDiffers(boundVersion, data.current_version)
+    : "";
+  const sublineText = stateVal === "idle" && model?.lastFinishedAt && formatAge(model.lastFinishedAt, data?.checked_at)
+    ? T.overview_last_result(formatAge(model.lastFinishedAt, data?.checked_at))
+    : (stateVal === "deleted" ? T.overview_retired_note : driftText);
+  setTextIfChanged(ov.subline, sublineText);
+  ov.subline.hidden = !sublineText;
+
+  patchOverviewSteps(ov, progress, stateVal);
+
+  syncFactsGrid(ov.factsEl, ov.factNodesMap, ov.factOrderRef, data);
+  ov.headSig = syncHeadSlot(ov.headSlot, stateVal === "deleted" ? null : data?.head_status, ov.headSig);
+  const detailsNeeded = liveDetailsNeedOpen(data);
+  if (!ov.detailsEl) {
+    ov.detailsEl = detailsDisclosure(T.run_evidence, [ov.factsEl, ov.headSlot], detailsNeeded);
+    ov.heading.parentNode.append(ov.detailsEl);
+  } else if (detailsNeeded && !ov.detailsNeeded) {
+    setDetailsOpen(ov.detailsEl, true);
+  }
+  ov.detailsNeeded = detailsNeeded;
+
+  /* A retired factory has no queue head and nothing to run, so its timeline leaves the page altogether. */
+  const showTimeline = stateVal !== "deleted";
+  if (showTimeline !== ov.timelineShown) {
+    ov.timelineShown = showTimeline;
+    ov.timelineCol.replaceChildren(...(showTimeline ? [ov.timelineCard] : []));
+  }
+  if (showTimeline) patchOverviewTimeline(ov, model);
+  patchAttention(ov, summarizeAttentionItems(data, stateVal === "deleted" ? null : (queueState ? queueState.data : null)), state.selectedFactoryId);
+
+  if (fresh) {
+    dom.content.replaceChildren(...ov.root);
+    ov.lastAnnouncedState = stateVal;
+    ov.hadStale = Boolean(stale);
+    if (transition?.mode === "next-run") {
+      const msg = T.switched_to_run(data.run?.run_id || T.unknown_3, stateVal);
+      Promise.resolve().then(() => {
+        if (state.overviewDom === ov) setTextIfChanged(ov.announcer, msg);
+      });
+    }
+    return;
+  }
+  const hasStaleNow = Boolean(stale);
+  if (hasStaleNow && !ov.hadStale) {
+    setTextIfChanged(ov.announcer, T.live_graph_is_stale_last_check(stale.reason, stale.lastCheckedAt || T.unknown_3));
+  } else if (!hasStaleNow && ov.hadStale) {
+    setTextIfChanged(ov.announcer, T.live_connection_recovered_state(stateVal));
+  } else if (stateVal !== ov.lastAnnouncedState) {
+    setTextIfChanged(ov.announcer, T.factory_live_state_changed_to(stateVal));
+  } else if (transition?.mode === "next-run") {
+    setTextIfChanged(ov.announcer, T.switched_to_run(data.run?.run_id || T.unknown_3, stateVal));
+  }
+  ov.hadStale = hasStaleNow;
+  ov.lastAnnouncedState = stateVal;
 }
 
 function renderInspectNodeCard(node, isTarget) {
@@ -2509,43 +3611,43 @@ function renderInspectNodeCard(node, isTarget) {
   const cardBody = el("div", undefined, { class: "card-content" });
   const title = el("h4", undefined, { class: "card-title" });
   const kindPill = node.kind === "command"
-    ? statusPill("active", "command")
+    ? statusPill("active", T.command_2)
     : node.kind === "delegate"
-      ? statusPill("active", "delegate")
-      : (node.kind === "agent" ? statusPill("running", "agent") : statusPill(node.kind));
+      ? statusPill("active", T.delegate_3)
+      : (node.kind === "agent" ? statusPill("running", T.agent) : statusPill(node.kind));
   title.append(el("span", node.id, { class: "mono" }), document.createTextNode(" "), kindPill);
   cardBody.append(title);
   if (node.kind_explanation) cardBody.append(el("p", node.kind_explanation, { class: "grey-text text-darken-3" }));
 
   const facts = el("dl", undefined, { class: "row" });
   facts.append(
-    factItem("Persona", isAbsenceObject(node.persona)
+    factItem(T.persona, isAbsenceObject(node.persona)
       ? absenceNode(node.persona)
       : (node.persona && typeof node.persona === "object" && node.persona.name ? String(node.persona.name) : statusPill(undefined))),
-    factItem("Model", isAbsenceObject(node.model)
+    factItem(T.model, isAbsenceObject(node.model)
       ? absenceNode(node.model)
-      : (node.model && typeof node.model === "object" && node.model.id ? `${node.model.id} (thinking: ${node.model.thinking || "Unknown (not provided)"})` : statusPill(undefined))),
-    factItem("Command", isAbsenceObject(node.command)
+      : (node.model && typeof node.model === "object" && node.model.id ? T.thinking(node.model.id, node.model.thinking || T.unknown_not_provided) : statusPill(undefined))),
+    factItem(T.command, isAbsenceObject(node.command)
       ? absenceNode(node.command)
       : (node.command && typeof node.command === "object" && node.command.executable
         ? el("code", `${node.command.executable} ${(Array.isArray(node.command.args) ? node.command.args : []).join(" ")}`.trim())
         : statusPill(undefined))),
     ...(node.delegate && typeof node.delegate === "object"
-      ? [factItem("Delegate", (() => {
+      ? [factItem(T.delegate_2, (() => {
         const d = node.delegate;
         const wrap = el("span");
         const parts = [
-          `harness=${d.harness || "unavailable"}`,
-          `posture=${d.permission_posture || "unavailable"}`,
-          ...(delegateAuthText(d) ? [`auth=${delegateAuthText(d)}`] : []),
-          `revision=${d.revision || "unavailable"}`,
-          `inactivity_s=${d.inactivity_s ?? "unavailable"}`,
+          T.harness_2(d.harness || T.unavailable),
+          T.posture(d.permission_posture || T.unavailable),
+          ...(delegateAuthText(d) ? [T.auth(delegateAuthText(d))] : []),
+          T.revision(d.revision || T.unavailable),
+          T.inactivity_s(d.inactivity_s ?? T.unavailable),
         ];
-        if (d.model) parts.push(`model=${d.model}`);
-        if (d.effort) parts.push(`effort=${d.effort}`);
+        if (d.model) parts.push(T.model_2(d.model));
+        if (d.effort) parts.push(T.effort(d.effort));
         wrap.append(document.createTextNode(parts.join(", ")));
         if (d.permission_posture === "bypass" || d.unbounded_external_effects === true) {
-          wrap.append(document.createTextNode(" "), statusPill("needs_attention", "Unbounded external effects"));
+          wrap.append(document.createTextNode(" "), statusPill("needs_attention", T.unbounded_external_effects));
         }
         return wrap;
       })())]
@@ -2566,15 +3668,15 @@ function renderInspectNodeCard(node, isTarget) {
         }
         return ul;
       })()
-      : absenceNode({ absence: "evidence unavailable", explanation: "Dependency list was not provided." }));
-  facts.append(factItem("Dependencies", depsNode));
+      : absenceNode({ absence: "evidence unavailable", explanation: T.dependency_list_was_not_provided }));
+  facts.append(factItem(T.dependencies, depsNode));
 
   const joinNode = isAbsenceObject(node.join)
     ? absenceNode(node.join)
     : (node.join && typeof node.join === "object"
       ? (() => {
         const wrap = el("div");
-        wrap.append(el("span", `policy: ${node.join.policy || "Unknown (not provided)"} — `));
+        wrap.append(el("span", T.policy(node.join.policy || T.unknown_not_provided)));
         const sources = Array.isArray(node.join.sources) ? node.join.sources : [];
         if (sources.length) {
           const ul = el("ul", undefined, { class: "collection" });
@@ -2587,68 +3689,68 @@ function renderInspectNodeCard(node, isTarget) {
         }
         return wrap;
       })()
-      : absenceNode({ absence: "evidence unavailable", explanation: "Join policy was not provided." }));
-  facts.append(factItem("Join", joinNode));
+      : absenceNode({ absence: "evidence unavailable", explanation: T.join_policy_was_not_provided }));
+  facts.append(factItem(T.join, joinNode));
 
   const decNode = isAbsenceObject(node.decision)
     ? absenceNode(node.decision)
     : (node.decision && typeof node.decision === "object"
       ? (() => {
         const wrap = el("div");
-        wrap.append(el("p", node.decision.explanation || `${node.decision.field || "Unknown"}: approve=${node.decision.approve ?? "?"}, reject=${node.decision.reject ?? "?"}`));
+        wrap.append(el("p", node.decision.explanation || T.approve_reject(node.decision.field || T.unknown_4, node.decision.approve ?? T.unknown_mark, node.decision.reject ?? T.unknown_mark)));
         const meta = el("div");
-        meta.append(document.createTextNode("Feedback target: "), renderNodeLinkOrAbsence(node.decision.feedback_target_link || node.decision.feedback_target));
+        meta.append(document.createTextNode(T.feedback_target_2), renderNodeLinkOrAbsence(node.decision.feedback_target_link || node.decision.feedback_target));
         wrap.append(meta);
         if (Array.isArray(node.decision.loop_body_links) && node.decision.loop_body_links.length) {
           const lb = el("div");
-          lb.append(document.createTextNode("Loop body: "));
+          lb.append(document.createTextNode(T.loop_body));
           node.decision.loop_body_links.forEach((lnk, idx) => {
             if (idx > 0) lb.append(document.createTextNode(", "));
             lb.append(renderNodeLinkOrAbsence(lnk));
           });
           wrap.append(lb);
         }
-        wrap.append(el("div", `Max revisions: ${node.decision.max_revisions ?? "Unknown (not provided)"} (${node.decision.max_revisions_source || "Unknown (not provided)"}) · On exhausted: ${node.decision.on_exhausted || "Unknown (not provided)"}`));
+        wrap.append(el("div", T.max_revisions_on_exhausted(node.decision.max_revisions ?? T.unknown_not_provided, node.decision.max_revisions_source || T.unknown_not_provided, node.decision.on_exhausted || T.unknown_not_provided)));
         return wrap;
       })()
-      : absenceNode({ absence: "evidence unavailable", explanation: "Decision configuration was not provided." }));
-  facts.append(factItem("Decision", decNode));
+      : absenceNode({ absence: "evidence unavailable", explanation: T.decision_configuration_was_not_provide }));
+  facts.append(factItem(T.decision, decNode));
 
-  facts.append(factItem("Feedback target", renderNodeLinkOrAbsence(node.feedback_target)));
-  facts.append(factItem("Required checks", isAbsenceObject(node.required_checks)
+  facts.append(factItem(T.feedback_target, renderNodeLinkOrAbsence(node.feedback_target)));
+  facts.append(factItem(T.required_checks, isAbsenceObject(node.required_checks)
     ? absenceNode(node.required_checks)
     : (node.required_checks && Array.isArray(node.required_checks.items) ? node.required_checks.items.join(", ") : statusPill(undefined))));
   cardBody.append(facts);
 
   const opt = el("details", undefined, { class: "collapsible", ...(isTarget ? { open: true } : {}) });
-  opt.append(el("summary", "Optional node policies & limits", { class: "collapsible-header" }));
+  opt.append(el("summary", T.optional_node_policies_limits, { class: "collapsible-header" }));
   const optBody = el("div", undefined, { class: "collapsible-body" });
   const pf = el("dl", undefined, { class: "row" });
   const pol = node.policies && typeof node.policies === "object" ? node.policies : {};
   pf.append(
-    factItem("Tools policy", pol.tools?.explanation || renderValue(pol.tools)),
-    factItem("Skills policy", pol.skills?.explanation || renderValue(pol.skills)),
-    factItem("Extensions policy", pol.extensions?.explanation || renderValue(pol.extensions)),
-    factItem("Dependency policy", isAbsenceObject(pol.dependency)
+    factItem(T.tools_policy, pol.tools?.explanation || renderValue(pol.tools)),
+    factItem(T.skills_policy, pol.skills?.explanation || renderValue(pol.skills)),
+    factItem(T.extensions_policy, pol.extensions?.explanation || renderValue(pol.extensions)),
+    factItem(T.dependency_policy, isAbsenceObject(pol.dependency)
       ? absenceNode(pol.dependency)
       : (pol.dependency && typeof pol.dependency === "object"
-        ? `${pol.dependency.policy || "Unknown (not provided)"} — ${pol.dependency.explanation || ""}`
-        : absenceNode({ absence: "evidence unavailable", explanation: "Dependency policy was not provided." }))),
-    factItem("Intervention policy", isAbsenceObject(pol.intervention)
+        ? `${pol.dependency.policy || T.unknown_not_provided} — ${pol.dependency.explanation || ""}`
+        : absenceNode({ absence: "evidence unavailable", explanation: T.dependency_policy_was_not_provided }))),
+    factItem(T.intervention_policy, isAbsenceObject(pol.intervention)
       ? absenceNode(pol.intervention)
       : (pol.intervention && typeof pol.intervention === "object"
-        ? `${pol.intervention.explanation || ""} Choices: ${(Array.isArray(pol.intervention.choices) ? pol.intervention.choices : []).map((c) => `${c.choice_id} (${c.label})`).join(", ")}`
-        : absenceNode({ absence: "evidence unavailable", explanation: "Intervention policy was not provided." }))),
-    factItem("Task timeout", isAbsenceObject(node.limits?.task_timeout_ms)
+        ? T.choices_2(pol.intervention.explanation || "", (Array.isArray(pol.intervention.choices) ? pol.intervention.choices : []).map((c) => `${c.choice_id} (${c.label})`).join(", "))
+        : absenceNode({ absence: "evidence unavailable", explanation: T.intervention_policy_was_not_provided }))),
+    factItem(T.task_timeout, isAbsenceObject(node.limits?.task_timeout_ms)
       ? absenceNode(node.limits.task_timeout_ms)
       : (node.limits?.task_timeout_ms && typeof node.limits.task_timeout_ms === "object"
-        ? `${node.limits.task_timeout_ms.value ?? "Unknown"} ms (${node.limits.task_timeout_ms.inherited ? "inherited" : "node"})`
-        : absenceNode({ absence: "evidence unavailable", explanation: "Task timeout was not provided." }))),
-    factItem("Dependency wait timeout", isAbsenceObject(node.limits?.dependency_wait_timeout_ms)
+        ? T.ms_3(node.limits.task_timeout_ms.value ?? T.unknown_4, node.limits.task_timeout_ms.inherited ? T.inherited : T.node_3)
+        : absenceNode({ absence: "evidence unavailable", explanation: T.task_timeout_was_not_provided }))),
+    factItem(T.dependency_wait_timeout, isAbsenceObject(node.limits?.dependency_wait_timeout_ms)
       ? absenceNode(node.limits.dependency_wait_timeout_ms)
       : (node.limits?.dependency_wait_timeout_ms && typeof node.limits.dependency_wait_timeout_ms === "object"
-        ? `${node.limits.dependency_wait_timeout_ms.value ?? "Unknown"} ms (${node.limits.dependency_wait_timeout_ms.inherited ? "inherited" : "node"})`
-        : absenceNode({ absence: "evidence unavailable", explanation: "Dependency wait timeout was not provided." }))),
+        ? T.ms_3(node.limits.dependency_wait_timeout_ms.value ?? T.unknown_4, node.limits.dependency_wait_timeout_ms.inherited ? T.inherited : T.node_3)
+        : absenceNode({ absence: "evidence unavailable", explanation: T.dependency_wait_timeout_was_not_provid }))),
   );
   optBody.append(pf);
   opt.append(optBody);
@@ -2657,9 +3759,19 @@ function renderInspectNodeCard(node, isTarget) {
   return card;
 }
 
+/* Details opens by itself for damaged, uncertain or unavailable inspection evidence. */
+function inspectDetailsNeedOpen(data, curVer, cap) {
+  if (isEvidenceTrouble(resolveInspectOverallEvidence(data)) || curVer?.evidence === "unavailable") return true;
+  if (data.damaged_records && data.damaged_records.count > 0) return true;
+  if (isAbsenceObject(cap) && cap.absence === "evidence unavailable") return true;
+  if (Array.isArray(data.versions) && data.versions.some((v) => v?.evidence === "unavailable")) return true;
+  const def = data.definition;
+  return !def || def.evidence === "unavailable" || (isAbsenceObject(def) && def.absence === "evidence unavailable");
+}
+
 function renderInspectView(container, data) {
   if (data?.evidence === "unavailable" && !data?.attention_summary) {
-    container.append(banner("unavailable", "Evidence unavailable", "Factory inspection unavailable", data.explanation));
+    container.append(banner("unavailable", T.evidence_unavailable_5, T.factory_inspection_unavailable, data.explanation));
     return;
   }
   appendDeletedBannerIfPresent(container, data);
@@ -2675,43 +3787,51 @@ function renderInspectView(container, data) {
   /* 1. What needs my attention? (never in an accordion) */
   const attnSec = el("section", undefined, { class: "card" });
   const attnBody = el("div", undefined, { class: "card-content" });
-  attnBody.append(el("h3", "What needs my attention?", { class: "card-title" }));
+  attnBody.append(el("h3", T.what_needs_my_attention, { class: "card-title" }));
   const stopVal = resolveStopStateValue(stop);
   const topFacts = el("dl", undefined, { class: "row" });
   topFacts.append(
-    factItem("Factory name", summary.name || data.name),
-    factItem("Management state", statusPill(mgmt?.state)),
-    factItem("Stop state", stopVal.kind === "absence" ? absenceNode(stopVal.value) : statusPill(stopVal.value)),
-    factItem("Current version", curVer?.evidence === "unavailable" ? absenceNode(curVer) : (curVer?.version || data.current_version)),
-    factItem("Inspected version", data.inspected_version),
-    factItem("Overall evidence", statusPill(resolveInspectOverallEvidence(data))),
+    factItem(labelOf("factoryName"), summary.name || data.name, "factoryName"),
+    factItem(labelOf("management"), statusPill(mgmt?.state), "management"),
+    factItem(labelOf("stopState"), stopVal.kind === "absence" ? absenceNode(stopVal.value) : statusPill(stopVal.value), "stopState"),
+    factItem(labelOf("evidence"), statusPill(resolveInspectOverallEvidence(data)), "evidence"),
   );
+  const identityFacts = el("dl", undefined, { class: "row" });
+  identityFacts.append(
+    factItem(legacyLabelOf("currentVersion"), curVer?.evidence === "unavailable" ? absenceNode(curVer) : (curVer?.version || data.current_version), "currentVersion"),
+    factItem(T.inspected_version, data.inspected_version),
+  );
+  const inspectDetailNodes = [identityFacts];
   attnBody.append(topFacts);
   if (mgmt?.explanation) attnBody.append(el("p", mgmt.explanation));
   if (stop?.explanation && !isAbsenceObject(stop)) attnBody.append(el("p", stop.explanation));
 
   if (cap && !isAbsenceObject(cap)) {
     const holdDisplay = resolveBlockingHoldDisplay(cap.blocking_hold);
+    const capLead = el("dl", undefined, { class: "row" });
+    capLead.append(
+      factItem(labelOf("queueRoom"), isAbsenceObject(cap.queue) ? absenceNode(cap.queue) : T.of(cap.queue_used ?? T.unknown_4, cap.queue_limit ?? T.unknown_4), "queueRoom"),
+    );
+    attnBody.append(capLead);
     const capFacts = el("dl", undefined, { class: "row" });
     capFacts.append(
-      factItem("Queue capacity", isAbsenceObject(cap.queue) ? absenceNode(cap.queue) : `${cap.queue_used ?? "Unknown"} of ${cap.queue_limit ?? "Unknown"}`),
-      factItem("Factory run slot", statusPill(cap.factory_slot?.state)),
-      factItem("Checkout slot", statusPill(cap.checkout_slot?.state)),
-      factItem("Blocking hold", holdDisplay.kind === "absence" ? absenceNode(holdDisplay.value) : holdDisplay.text),
+      factItem(T.factory_run_slot, statusPill(cap.factory_slot?.state)),
+      factItem(T.checkout_slot, statusPill(cap.checkout_slot?.state)),
+      factItem(T.blocking_hold, holdDisplay.kind === "absence" ? absenceNode(holdDisplay.value) : holdDisplay.text),
     );
-    attnBody.append(capFacts);
+    inspectDetailNodes.push(capFacts);
   } else if (cap) {
     attnBody.append(absenceNode(cap));
   }
 
   if (head) {
-    attnBody.append(el("h4", "Queue head"));
-    attnBody.append(el("p", head.explanation || "Unknown (not provided)"));
+    attnBody.append(el("h4", T.queue_head));
+    attnBody.append(el("p", head.explanation || T.unknown_not_provided));
   }
 
-  attnBody.append(el("h4", "Outstanding attention"));
+  attnBody.append(el("h4", T.outstanding_attention));
   if (attn && Array.isArray(attn.items) && attn.items.length) {
-    attnBody.append(buildTable("Outstanding attention items requiring operator review in Pi", ["Item", "Explanation", "View"], attn.items.map((item) => {
+    attnBody.append(buildTable(T.outstanding_attention_items_requiring_, [T.item, T.explanation, T.view], attn.items.map((item) => {
       let itemNode;
       if (!item.kind) {
         itemNode = statusPill(undefined);
@@ -2724,43 +3844,45 @@ function renderInspectView(container, data) {
       return [
         { asRowHeader: true, content: itemNode },
         item.explanation,
-        buildLink(`Open ${getViewLabel(item.detail_view)}`, item.detail_url),
+        buildLink(T.open(getViewLabel(item.detail_view)), item.detail_url),
       ];
     })));
   } else if (attn && isAbsenceObject(attn)) {
     attnBody.append(absenceNode(attn));
   } else {
-    attnBody.append(el("p", attn?.explanation || "Unknown (not provided)"));
+    attnBody.append(el("p", attn?.explanation || T.unknown_not_provided));
   }
   attnSec.append(attnBody);
   container.append(attnSec);
+  const inspectDetailsSlot = el("div");
+  container.append(inspectDetailsSlot);
   container.append(renderSteeringNotesSection(data.steering));
 
   /* Target node banner if query targeted a specific node/factory */
   let focusAnchor = "";
   if (data.target_node) {
     if (data.target_node.verified === false) {
-      container.append(banner("unavailable", "Unverifiable link target", `Target could not be verified in ${data.target_node.version || data.inspected_version}`, data.target_node.explanation));
+      container.append(banner("unavailable", T.unverifiable_link_target, T.target_could_not_be_verified_in(data.target_node.version || data.inspected_version), data.target_node.explanation));
     } else if (data.target_node.verified && data.target_node.node) {
       focusAnchor = safeNodeDomId(data.target_node.node.anchor, data.target_node.node.id);
-      container.append(banner("available", "Target resolved", `Showing ${data.target_node.node.id} in ${data.target_node.version}`, data.target_node.explanation));
+      container.append(banner("available", T.target_resolved, T.showing_in(data.target_node.node.id, data.target_node.version), data.target_node.explanation));
     }
   }
 
   /* 2. Damaged records (always visible when present) */
   if (data.damaged_records && data.damaged_records.count > 0) {
     const dmg = el("section", undefined, { class: `card-panel ${toneClasses("error")}` });
-    dmg.append(el("h3", "Damaged or unavailable records"));
+    dmg.append(el("h3", T.damaged_or_unavailable_records));
     dmg.append(el("p", data.damaged_records.explanation));
     if (Array.isArray(data.damaged_records.items)) {
-      dmg.append(buildTable("Damaged or unavailable record areas", ["Scope", "Target", "Absence", "Explanation"], data.damaged_records.items.map((item) => [
-        { asRowHeader: true, content: el("code", item?.scope ?? "unknown") },
+      dmg.append(buildTable(T.damaged_or_unavailable_record_areas, [T.scope_2, T.target_2, T.absence, T.explanation], data.damaged_records.items.map((item) => [
+        { asRowHeader: true, content: el("code", item?.scope ?? T.unknown_3) },
         item?.version || item?.attempt_id || "—",
         absenceNode(item),
         item?.explanation,
       ])));
     } else {
-      dmg.append(absenceNode({ absence: "evidence unavailable", explanation: "Damaged record item details were not provided." }));
+      dmg.append(absenceNode({ absence: "evidence unavailable", explanation: T.damaged_record_item_details_were_not_p }));
     }
     container.append(dmg);
   }
@@ -2768,36 +3890,36 @@ function renderInspectView(container, data) {
   /* 3. Version selector and retained version history */
   const verSec = el("section", undefined, { class: "card" });
   const verBody = el("div", undefined, { class: "card-content" });
-  verBody.append(el("h3", "Definition versions & selector", { class: "card-title" }));
-  verBody.append(el("p", "Selecting a retained version inspects that definition only; current version, queue, and capacity remain live.", { class: "grey-text text-darken-3" }));
+  verBody.append(el("h3", T.definition_versions_selector, { class: "card-title" }));
+  verBody.append(el("p", T.selecting_a_retained_version_inspects_, { class: "grey-text text-darken-3" }));
   if (Array.isArray(data.versions) && data.versions.length) {
     const form = el("form", undefined, { class: "row" });
     const field = el("div", undefined, { class: "input-field col s12 m8" });
     const select = el("select", undefined, { id: "inspect-version-select", name: "version", class: "browser-default" });
     for (const v of data.versions) {
-      const opt = el("option", `${v.version}${v.current ? " (current)" : ""}${v.evidence === "unavailable" ? " [damaged]" : ""}`, { value: v.version });
+      const opt = el("option", `${v.version}${v.current ? T.current : ""}${v.evidence === "unavailable" ? T.damaged : ""}`, { value: v.version });
       if (v.version === data.inspected_version) opt.selected = true;
       select.append(opt);
     }
-    const label = el("label", "Inspected definition version", { for: "inspect-version-select", class: "active grey-text text-darken-3" });
+    const label = el("label", T.inspected_definition_version, { for: "inspect-version-select", class: "active grey-text text-darken-3" });
     field.append(select, label);
     const btnCol = el("div", undefined, { class: "input-field col s12 m4" });
-    const submit = el("button", "Inspect version", { type: "submit", class: "btn teal darken-3 white-text" });
+    const submit = el("button", T.inspect_version, { type: "submit", class: "btn teal darken-3 white-text" });
     btnCol.append(submit);
     form.append(field, btnCol);
     form.addEventListener("submit", (e) => {
       e.preventDefault();
-      navigateToUrl(pageUrl({ factory: state.selectedFactoryId, view: "inspect", version: select.value }), true);
+      navigateToUrl(pageUrl({ factory: state.selectedFactoryId, view: "definition", version: select.value }), true);
     });
     verBody.append(form);
 
-    verBody.append(buildTable("Retained definition versions", ["Version", "Flags", "Restore provenance", "Digest", "Created at", "Evidence"], data.versions.map((v) => {
+    inspectDetailNodes.push(buildTable(T.retained_definition_versions, [T.version, T.flags, T.restore_provenance, T.digest, T.created_at, T.evidence_2], data.versions.map((v) => {
       const flags = [];
-      if (v.current) flags.push("current");
-      if (v.inspected) flags.push("inspected");
+      if (v.current) flags.push(T.current_2);
+      if (v.inspected) flags.push(T.inspected);
       const restored = resolveRestoredFromDisplay(v.restored_from);
       return [
-        { asRowHeader: true, content: buildLink(v.version, pageUrl({ factory: state.selectedFactoryId, view: "inspect", version: v.version })) },
+        { asRowHeader: true, content: buildLink(v.version, pageUrl({ factory: state.selectedFactoryId, view: "definition", version: v.version })) },
         flags.length ? flags.join(", ") : "retained",
         restored.kind === "absence" ? absenceNode(restored.value) : restored.text,
         isAbsenceObject(v.digest) ? absenceNode(v.digest) : (v.digest ? el("code", String(v.digest).slice(0, 16) + "…") : statusPill(undefined)),
@@ -2812,19 +3934,19 @@ function renderInspectView(container, data) {
   /* 4. Inspected definition nodes */
   const defSec = el("section", undefined, { class: "card" });
   const defBody = el("div", undefined, { class: "card-content" });
-  defBody.append(el("h3", `Inspected definition (${data.inspected_version || "unknown"})`, { class: "card-title" }));
+  defBody.append(el("h3", T.inspected_definition(data.inspected_version || T.unknown_3), { class: "card-title" }));
   const def = data.definition;
   if (!def || def.evidence === "unavailable" || isAbsenceObject(def)) {
-    defBody.append(banner("unavailable", "Definition unavailable", `Definition ${data.inspected_version || "unknown"} is unavailable`, def?.explanation || "The selected retained definition could not be verified."));
+    defBody.append(banner("unavailable", T.definition_unavailable, T.definition_is_unavailable(data.inspected_version || T.unknown_3), def?.explanation || T.the_selected_retained_definition_could));
   } else {
     const defRestored = resolveRestoredFromDisplay(def.restored_from);
     const defFacts = el("dl", undefined, { class: "row" });
     defFacts.append(
-      factItem("Version", def.version),
-      factItem("Topology", def.topology),
-      factItem("Restore provenance", defRestored.kind === "absence" ? absenceNode(defRestored.value) : defRestored.text),
+      factItem(T.version, def.version),
+      factItem(T.topology, def.topology),
+      factItem(T.restore_provenance, defRestored.kind === "absence" ? absenceNode(defRestored.value) : defRestored.text),
     );
-    defBody.append(defFacts);
+    inspectDetailNodes.push(defFacts);
     if (Array.isArray(def.nodes)) {
       const targetId = data.target_node?.verified && data.target_node?.node ? data.target_node.node.id : "";
       for (const n of def.nodes) {
@@ -2832,24 +3954,24 @@ function renderInspectView(container, data) {
       }
     }
     const limOpt = el("details", undefined, { class: "collapsible" });
-    limOpt.append(el("summary", "Definition limits & runtime assumptions (what is not frozen)", { class: "collapsible-header" }));
+    limOpt.append(el("summary", T.definition_limits_runtime_assumptions_, { class: "collapsible-header" }));
     const limBody = el("div", undefined, { class: "collapsible-body" });
     if (def.limits && typeof def.limits === "object") {
       const lf = el("dl", undefined, { class: "row" });
       lf.append(
-        factItem("Max total attempts", `${def.limits.max_total_attempts ?? "Unknown (not provided)"} (${def.limits.max_total_attempts_source || "Unknown (not provided)"})`),
-        factItem("Ready timeout", def.limits.ready_timeout_ms !== undefined ? `${def.limits.ready_timeout_ms} ms` : statusPill(undefined)),
-        factItem("Default task timeout", isAbsenceObject(def.limits.task_timeout_ms) ? absenceNode(def.limits.task_timeout_ms) : (def.limits.task_timeout_ms !== undefined ? `${def.limits.task_timeout_ms} ms` : statusPill(undefined))),
-        factItem("Dependency wait timeout", def.limits.dependency_wait_timeout_ms !== undefined ? `${def.limits.dependency_wait_timeout_ms} ms` : statusPill(undefined)),
-        factItem("Liveness timeout", def.limits.liveness_timeout_ms !== undefined ? `${def.limits.liveness_timeout_ms} ms` : statusPill(undefined)),
-        factItem("Cancel grace", def.limits.cancel_grace_ms !== undefined ? `${def.limits.cancel_grace_ms} ms` : statusPill(undefined)),
+        factItem(T.max_total_attempts, `${def.limits.max_total_attempts ?? T.unknown_not_provided} (${def.limits.max_total_attempts_source || T.unknown_not_provided})`),
+        factItem(T.ready_timeout, def.limits.ready_timeout_ms !== undefined ? T.ms(def.limits.ready_timeout_ms) : statusPill(undefined)),
+        factItem(T.default_task_timeout, isAbsenceObject(def.limits.task_timeout_ms) ? absenceNode(def.limits.task_timeout_ms) : (def.limits.task_timeout_ms !== undefined ? T.ms(def.limits.task_timeout_ms) : statusPill(undefined))),
+        factItem(T.dependency_wait_timeout, def.limits.dependency_wait_timeout_ms !== undefined ? T.ms(def.limits.dependency_wait_timeout_ms) : statusPill(undefined)),
+        factItem(T.liveness_timeout, def.limits.liveness_timeout_ms !== undefined ? T.ms(def.limits.liveness_timeout_ms) : statusPill(undefined)),
+        factItem(T.cancel_grace, def.limits.cancel_grace_ms !== undefined ? T.ms(def.limits.cancel_grace_ms) : statusPill(undefined)),
       );
       limBody.append(lf);
     }
     const nf = def.not_frozen || data.runtime_assumptions;
     if (nf && Array.isArray(nf.not_frozen)) {
       if (nf.note) limBody.append(el("p", nf.note));
-      limBody.append(buildTable("Inputs not frozen by the definition", ["Input", "Explanation"], nf.not_frozen.map((r) => [
+      limBody.append(buildTable(T.inputs_not_frozen_by_the_definition, [T.input, T.explanation], nf.not_frozen.map((r) => [
         { asRowHeader: true, content: r.label },
         r.explanation,
       ])));
@@ -2863,26 +3985,23 @@ function renderInspectView(container, data) {
   /* 5. Operation & evidence summary */
   if (data.operation_evidence) {
     const oe = data.operation_evidence;
-    const oeSec = el("section", undefined, { class: "card" });
-    const oeBody = el("div", undefined, { class: "card-content" });
-    oeBody.append(el("h3", "Operation & evidence summary", { class: "card-title" }));
     const rows = [
-      ["Launch attempts", oe.attempts],
-      ["Input admission", oe.admission],
-      ["Bound versions", oe.bound_versions],
-      ["Capacity", oe.capacity],
-      ["Requests", oe.requests],
-      ["Proposals", oe.proposals],
-      ["Attention", oe.attention],
+      [T.launch_attempts, oe.attempts],
+      [T.input_admission, oe.admission],
+      [T.bound_versions, oe.bound_versions],
+      [T.capacity, oe.capacity],
+      [T.requests, oe.requests],
+      [T.proposals, oe.proposals],
+      [T.attention, oe.attention],
     ].map(([label, area]) => [
       { asRowHeader: true, content: label },
       isAbsenceObject(area) ? absenceNode(area) : (area?.explanation || statusPill(undefined)),
-      area?.detail_url ? buildLink(`Open ${getViewLabel(area.detail_view)}`, area.detail_url) : "—",
+      area?.detail_url ? buildLink(T.open(getViewLabel(area.detail_view)), area.detail_url) : "—",
     ]);
-    oeBody.append(buildTable("Operation and evidence summary links", ["Evidence area", "Summary", "Detail view"], rows));
-    oeSec.append(oeBody);
-    container.append(oeSec);
+    inspectDetailNodes.push(el("h4", T.operation_evidence_summary), buildTable(T.operation_and_evidence_summary_links, [T.evidence_area, T.summary, T.detail_view], rows));
   }
+
+  inspectDetailsSlot.append(detailsDisclosure(T.inspection_evidence, inspectDetailNodes, inspectDetailsNeedOpen(data, curVer, cap), undefined, "h3"));
 
   if (focusAnchor) {
     const targetEl = document.getElementById(focusAnchor);
@@ -2893,147 +4012,313 @@ function renderInspectView(container, data) {
   }
 }
 
-function renderQueueView(container, data) {
-  appendDeletedBannerIfPresent(container, data);
+function renderWorkView(container, data) {
+  appendDeletedBannerIfPresent(container, data, selectedFactoryRecord());
   const activeFilter = data?.filter === "all" ? "all" : state.queueFilter;
-  const filterBar = el("div", undefined, { class: "section", role: "group", "aria-label": "Queue filter" });
-  const btnOpen = el("button", "Open (unfinished & uncertain)", { type: "button", class: activeFilter === "open" ? "btn teal darken-3 white-text" : "btn-flat teal-text text-darken-3", "aria-pressed": activeFilter === "open" ? "true" : "false" });
-  const btnAll = el("button", "All (include finished)", { type: "button", class: activeFilter === "all" ? "btn teal darken-3 white-text" : "btn-flat teal-text text-darken-3", "aria-pressed": activeFilter === "all" ? "true" : "false" });
-  btnOpen.addEventListener("click", () => navigateToUrl(pageUrl({ factory: state.selectedFactoryId, view: "queue", filter: "open" }), true));
-  btnAll.addEventListener("click", () => navigateToUrl(pageUrl({ factory: state.selectedFactoryId, view: "queue", filter: "all" }), true));
+  const filterBar = el("div", undefined, { class: "section", role: "group", "aria-label": T.queue_filter_2 });
+  const btnOpen = el("button", T.open_unfinished_uncertain, { type: "button", class: activeFilter === "open" ? "btn teal darken-3 white-text" : "btn-flat teal-text text-darken-3", "aria-pressed": activeFilter === "open" ? "true" : "false" });
+  const btnAll = el("button", T.all_include_finished, { type: "button", class: activeFilter === "all" ? "btn teal darken-3 white-text" : "btn-flat teal-text text-darken-3", "aria-pressed": activeFilter === "all" ? "true" : "false" });
+  btnOpen.addEventListener("click", () => navigateToUrl(pageUrl({ factory: state.selectedFactoryId, view: "work", filter: "open" }), true));
+  btnAll.addEventListener("click", () => navigateToUrl(pageUrl({ factory: state.selectedFactoryId, view: "work", filter: "all" }), true));
   filterBar.append(btnOpen, document.createTextNode(" "), btnAll);
   container.append(filterBar);
 
   const ev = resolveSnapshotEvidence(data);
-  container.append(banner(ev, undefined, `Queue (${activeFilter} filter)`, data?.explanation));
+  container.append(banner(ev, undefined, T.queue_filter(activeFilter), data?.explanation));
 
   const headBlock = renderHeadStatusBlock(data?.head_status);
   if (headBlock) container.append(headBlock);
 
   const rows = Array.isArray(data?.entries) ? data.entries : [];
+  const wanted = state.receiptReference;
+  /* A receipt reference that is not in this list (for example a finished input under the open filter) opens on its own above the rows. */
+  if (wanted && !rows.some((r) => r.reference === wanted)) container.append(requestedReceiptRow(wanted));
+
   if (!rows.length) {
-    const emptyInfo = resolveEmptyCollectionBanner(data, ev, "No queue entries.");
-    container.append(banner(emptyInfo.pillKey, undefined, "Queue entries", emptyInfo.reason));
+    const emptyInfo = resolveEmptyCollectionBanner(data, ev, T.no_queue_entries);
+    container.append(banner(emptyInfo.pillKey, undefined, T.queue_entries, emptyInfo.reason));
+    const emptyFacts = el("dl", undefined, { class: "row" });
+    emptyFacts.append(factItem(T.queue_total_admitted, data?.total_count ?? 0));
+    container.append(detailsDisclosure(T.queue_evidence, [emptyFacts], isEvidenceTrouble(ev), undefined, "h3"));
+    container.append(renderReceiptLookupForm());
     return;
   }
 
-  container.append(buildTable(
-    `FIFO queue entries (${activeFilter} filter, total admitted: ${data.total_count ?? rows.length})`,
-    ["Position", "Submission reference", "Bound version", "Disposition", "Uncertainty", "Accepted at", "Head", "Receipt"],
-    rows.map((r) => {
-      const verNode = el("span");
-      verNode.append(el("code", r.bound_version || "?"));
-      if (r.bound_version_evidence === "unavailable") {
-        verNode.append(document.createTextNode(" "), statusPill("unavailable", "Version damaged"));
-      }
-      const dispNode = el("div");
-      dispNode.append(statusPill(r.disposition), el("div", r.disposition_explanation, { class: "grey-text text-darken-3" }));
-      const verif = resolveBooleanVerification(r.uncertain);
-      return [
-        { asRowHeader: true, content: String(r.queue_position ?? "?") },
-        el("code", r.reference || r.input_id),
-        verNode,
-        dispNode,
-        statusPill(verif.status, verif.label),
-        r.accepted_at,
-        r.is_head ? statusPill("queued", "Queue head") : "—",
-        buildLink(`Receipt for ${r.reference}`, r.receipt_url),
-      ];
-    }),
-  ));
+  const currentVersion = typeof selectedFactoryRecord()?.current_version === "string" ? selectedFactoryRecord().current_version : "";
+  const lead = el("ul", undefined, { class: "collection" });
+  lead.setAttribute("aria-label", T.queue_inputs_in_run_order);
+  for (const r of rows) {
+    const item = el("li", undefined, { class: "collection-item" });
+    const summaryNodes = [
+      el("strong", T.queue_position_mark(r.queue_position ?? T.unknown_mark)),
+      el("code", r.reference || r.input_id),
+      document.createTextNode(" "),
+      r.bound_version
+        ? document.createTextNode(`${currentVersion && r.bound_version !== currentVersion ? LABELS.values.needsVersionDiffers(r.bound_version, currentVersion) : LABELS.values.needsVersion(r.bound_version)} `)
+        : unconfirmedNode(),
+      document.createTextNode(" "),
+      statusPill(r.disposition),
+    ];
+    if (r.is_head) summaryNodes.push(document.createTextNode(" "), statusPill("queued", T.queue_head));
+    if (r.uncertain === true) summaryNodes.push(document.createTextNode(" "), statusPill("uncertain", T.uncertain));
+    item.append(createReceiptRow(summaryNodes, r.reference, Boolean(wanted) && r.reference === wanted));
+    lead.append(item);
+  }
+  container.append(el("p", T.queue_inputs_intro(hintText("queueEntry")), { class: "grey-text text-darken-3" }), lead);
+  const queueBaseNeedsOpen = isEvidenceTrouble(ev)
+    || rows.some((r) => r.uncertain === true || r.bound_version_evidence === "unavailable");
+  const queueNeedsOpen = queueBaseNeedsOpen
+    || rows.some((r) => Boolean(currentVersion && r.bound_version && r.bound_version !== currentVersion));
+  const queueDetails = detailsDisclosure(T.queue_evidence, [queueEvidenceTable(rows, activeFilter, data)], queueNeedsOpen, undefined, "h3");
+  const workState = {
+    factoryId: state.selectedFactoryId,
+    detailsEl: queueDetails,
+    rows,
+    baseNeedsOpen: queueBaseNeedsOpen,
+    detailsNeeded: queueNeedsOpen,
+    lastSetOpen: queueNeedsOpen,
+    operatorToggled: false,
+  };
+  queueDetails.addEventListener("toggle", () => {
+    const isOpen = Boolean(queueDetails.open || queueDetails.hasAttribute("open"));
+    if (isOpen !== workState.lastSetOpen) workState.operatorToggled = true;
+  });
+  state.workDom = workState;
+  container.append(queueDetails);
+  container.append(renderReceiptLookupForm());
 }
 
-function renderReceiptsView(container, data, errorInfo) {
-  appendDeletedBannerIfPresent(container, data, selectedFactoryRecord());
-  container.append(banner("info", "Read-only receipt", "Receipt evidence is not a run report.", "Receipts document input admission, bound version, disposition, and launch attempt state only."));
+function requestedReceiptRow(reference) {
+  const standalone = el("ul", undefined, { class: "collection" });
+  standalone.setAttribute("aria-label", T.work_requested_receipt);
+  const item = el("li", undefined, { class: "collection-item" });
+  item.append(createReceiptRow([el("code", reference)], reference, true));
+  standalone.append(item);
+  return standalone;
+}
 
+/* One Work row: a native disclosure whose body is the input's receipt, read the first time the row opens. */
+function createReceiptRow(summaryNodes, reference, open) {
+  const disclosure = el("details", undefined, { class: "collapsible" });
+  const summary = el("summary", undefined, { class: "collapsible-header" });
+  summary.append(...summaryNodes);
+  const body = el("div", undefined, { class: "collapsible-body" });
+  const slot = el("div");
+  body.append(slot);
+  disclosure.append(summary, body);
+  let requested = false;
+  /* Read once per row; a failed read is tried again the next time the row is opened. */
+  const loadOnce = () => {
+    if (requested) return;
+    if (!reference) {
+      slot.replaceChildren(el("p", T.work_receipt_reference_missing, { class: "grey-text text-darken-3" }));
+      return;
+    }
+    requested = true;
+    void loadReceiptInto(slot, reference).then((ok) => { if (!ok) requested = false; });
+  };
+  disclosure.addEventListener("toggle", () => { if (disclosure.open || disclosure.hasAttribute("open")) loadOnce(); });
+  if (open) {
+    setDetailsOpen(disclosure, true);
+    loadOnce();
+  }
+  return disclosure;
+}
+
+const receiptControllers = new Set();
+
+/* Receipt reads belong to the page that started them: leaving it (or reloading it) cancels them. */
+function abortReceiptRequests() {
+  for (const controller of receiptControllers) controller.abort();
+  receiptControllers.clear();
+}
+
+/* Returns true when the receipt was read and shown, false when the read failed (so the row may try again) or was cancelled. */
+async function loadReceiptInto(slot, reference) {
+  const factoryId = state.selectedFactoryId;
+  const controller = new AbortController();
+  receiptControllers.add(controller);
+  slot.setAttribute("aria-busy", "true");
+  slot.replaceChildren(el("p", T.work_receipt_loading));
+  let data = null;
+  let errorInfo = null;
+  try {
+    data = await fetchJsonStrict(`/api/factories/${encodeURIComponent(factoryId)}/receipts?${new URLSearchParams({ reference })}`, controller.signal);
+    if (!matchesSelectedFactory(data, factoryId)) {
+      errorInfo = {
+        status: null,
+        title: T.response_did_not_match_the_selected_fa,
+        detail: T.expected_factory_but_received(factoryId, typeof data?.factory_id === "string" ? data.factory_id : T.missing_2),
+      };
+      data = null;
+    }
+  } catch (err) {
+    if (err && err.name === "AbortError") return false;
+    errorInfo = {
+      status: err?.status || null,
+      title: err?.message || T.snapshot_request_failed,
+      detail: err?.detail || T.unable_to_fetch_snapshot_evidence_from,
+    };
+  } finally {
+    receiptControllers.delete(controller);
+  }
+  slot.replaceChildren();
+  renderReceiptBody(slot, data, errorInfo);
+  slot.setAttribute("aria-busy", "false");
+  return errorInfo === null;
+}
+
+function renderReceiptLookupForm() {
+  const wrap = el("div", undefined, { class: "section" });
+  wrap.append(el("h3", T.work_lookup_heading));
   const form = el("form", undefined, { class: "row" });
   const field = el("div", undefined, { class: "input-field col s12 m8" });
   const input = el("input", undefined, { id: "receipt-ref-input", name: "reference", type: "text", required: true, value: state.receiptReference || "" });
-  const label = el("label", "Submission reference", { for: "receipt-ref-input", class: "active grey-text text-darken-3" });
+  const label = el("label", T.submission_reference, { for: "receipt-ref-input", class: "active grey-text text-darken-3" });
   field.append(input, label);
   const btnCol = el("div", undefined, { class: "input-field col s12 m4" });
-  const submit = el("button", "Look up receipt", { type: "submit", class: "btn teal darken-3 white-text" });
-  btnCol.append(submit);
+  btnCol.append(el("button", T.look_up_receipt, { type: "submit", class: "btn teal darken-3 white-text" }));
   form.append(field, btnCol);
   form.addEventListener("submit", (e) => {
     e.preventDefault();
     const ref = input.value.trim();
     if (!ref) return;
-    navigateToUrl(pageUrl({ factory: state.selectedFactoryId, view: "receipts", reference: ref }), true);
+    navigateToUrl(pageUrl({ factory: state.selectedFactoryId, view: "work", filter: state.queueFilter, reference: ref }), true);
   });
-  container.append(form);
+  wrap.append(form);
+  return wrap;
+}
 
+function queueEvidenceTable(rows, activeFilter, data) {
+  return (buildTable(
+    T.fifo_queue_entries_filter_total_admitt(activeFilter, data.total_count ?? rows.length),
+    [T.position, T.submission_reference, T.bound_version_2, T.disposition, T.uncertainty, T.accepted_at, T.head, T.receipt],
+    rows.map((r) => {
+      const verNode = el("span");
+      verNode.append(el("code", r.bound_version || T.unknown_mark));
+      if (r.bound_version_evidence === "unavailable") {
+        verNode.append(document.createTextNode(" "), statusPill("unavailable", T.version_damaged));
+      }
+      const dispNode = el("div");
+      dispNode.append(statusPill(r.disposition), el("div", r.disposition_explanation, { class: "grey-text text-darken-3" }));
+      const verif = resolveBooleanVerification(r.uncertain);
+      return [
+        { asRowHeader: true, content: String(r.queue_position ?? T.unknown_mark) },
+        el("code", r.reference || r.input_id),
+        verNode,
+        dispNode,
+        statusPill(verif.status, verif.label),
+        r.accepted_at,
+        r.is_head ? statusPill("queued", T.queue_head) : "—",
+        buildLink(T.receipt_for(r.reference), r.receipt_url),
+      ];
+    }),
+  ));
+}
+
+function renderReceiptBody(container, data, errorInfo) {
+  const receiptNote = banner("info", T.read_only_receipt, T.receipt_evidence_is_not_a_run_report, T.receipts_document_input_admission_boun);
   if (errorInfo) {
     container.append(errorBanner(errorInfo.status, errorInfo.title, errorInfo.detail));
     return;
   }
-  if (!state.receiptReference) {
-    container.append(el("p", "Enter a submission reference above or follow a receipt link from the Queue view."));
-    return;
-  }
   if (!data || data.type !== "receipt") {
     const unexpected = resolveUnexpectedReceiptBanner(data);
-    container.append(banner(unexpected.pillKey, undefined, "Receipt unavailable", unexpected.reason));
+    container.append(banner(unexpected.pillKey, undefined, T.receipt_unavailable, unexpected.reason));
     return;
   }
 
+  const currentOfRecord = isAbsenceObject(data.current_version) ? "" : data.current_version;
+  const lead = el("dl", undefined, { class: "row" });
+  lead.append(
+    factItem(labelOf("receipt"), el("code", data.reference), "receipt"),
+    factItem(labelOf("queueStatus"), statusPill(data.disposition), "queueStatus"),
+    factItem(
+      labelOf("boundVersion"),
+      data.bound_version
+        ? (currentOfRecord && data.bound_version !== currentOfRecord
+          ? LABELS.values.needsVersionDiffers(data.bound_version, currentOfRecord)
+          : LABELS.values.needsVersion(data.bound_version))
+        : unconfirmedNode(),
+      "boundVersion",
+    ),
+  );
+  container.append(lead);
   const facts = el("dl", undefined, { class: "row" });
   facts.append(
-    factItem("Submission reference", el("code", data.reference)),
-    factItem("Input ID", el("code", data.input_id)),
-    factItem("Queue position", data.queue_position),
-    factItem("Accepted at", data.accepted_at),
-    factItem("Bound version", el("code", data.bound_version)),
-    factItem("Current version", isAbsenceObject(data.current_version) ? absenceNode(data.current_version) : el("code", data.current_version)),
-    factItem("Disposition", statusPill(data.disposition)),
-    factItem("Disposition details", data.disposition_explanation),
+    factItem(T.submission_reference, el("code", data.reference)),
+    factItem(T.input_id, el("code", data.input_id)),
+    factItem(T.queue_position, data.queue_position),
+    factItem(T.accepted_at, data.accepted_at),
+    factItem(legacyLabelOf("boundVersion"), el("code", data.bound_version)),
+    factItem(legacyLabelOf("currentVersion"), isAbsenceObject(data.current_version) ? absenceNode(data.current_version) : el("code", data.current_version)),
+    factItem(T.disposition, statusPill(data.disposition)),
+    factItem(T.disposition_details, data.disposition_explanation),
   );
-  container.append(facts);
+  const receiptDetailNodes = [receiptNote, facts];
 
-  const attSec = el("section", undefined, { class: "card" });
-  const attBody = el("div", undefined, { class: "card-content" });
-  attBody.append(el("h3", "Recorded launch attempt", { class: "card-title" }));
   const att = data.attempt;
+  const attBody = el("div");
+  attBody.append(el("h4", legacyLabelOf("receiptAttempt")));
   if (!att || isAbsenceObject(att)) {
-    attBody.append(absenceNode(att || { absence: "evidence unavailable", explanation: "Attempt evidence unavailable." }));
+    attBody.append(absenceNode(att || { absence: "evidence unavailable", explanation: T.attempt_evidence_unavailable }));
   } else {
     if (att.uncertain) {
-      attBody.append(banner("uncertain", "Uncertain", "Attempt evidence is uncertain", att.state_explanation));
+      container.append(banner("uncertain", T.uncertain, T.attempt_evidence_is_uncertain, att.state_explanation));
     }
     const af = el("dl", undefined, { class: "row" });
     af.append(
-      factItem("Attempt ID", el("code", att.attempt_id)),
-      factItem("Attempt state", statusPill(att.state)),
-      factItem("State explanation", att.state_explanation),
-      factItem("Bound version", el("code", att.bound_version)),
-      factItem("Task ID", el("code", att.task_id)),
-      factItem("Request ID", el("code", att.request_id)),
-      factItem("Release authorized", typeof att.release_authorized === "boolean" ? (att.release_authorized ? "Yes" : "No") : statusPill(undefined)),
-      factItem("Release authorized at", isAbsenceObject(att.release_authorized_at) ? absenceNode(att.release_authorized_at) : att.release_authorized_at),
-      factItem("Created at", att.created_at),
-      factItem("Updated at", att.updated_at),
+      factItem(T.attempt_id, el("code", att.attempt_id)),
+      factItem(T.attempt_state, statusPill(att.state)),
+      factItem(T.state_explanation, att.state_explanation),
+      factItem(legacyLabelOf("boundVersion"), el("code", att.bound_version)),
+      factItem(T.task_id, el("code", att.task_id)),
+      factItem(T.request_id, el("code", att.request_id)),
+      factItem(T.release_authorized, typeof att.release_authorized === "boolean" ? (att.release_authorized ? T.yes : T.no) : statusPill(undefined)),
+      factItem(T.release_authorized_at, isAbsenceObject(att.release_authorized_at) ? absenceNode(att.release_authorized_at) : att.release_authorized_at),
+      factItem(T.created_at, att.created_at),
+      factItem(T.updated_at, att.updated_at),
     );
     attBody.append(af);
   }
-  attSec.append(attBody);
-  container.append(attSec);
+  receiptDetailNodes.push(attBody);
+  const receiptNeedsOpen = Boolean(att && !isAbsenceObject(att) && att.uncertain)
+    || !att || att.absence === "evidence unavailable"
+    || (isAbsenceObject(data.current_version) && data.current_version.absence === "evidence unavailable")
+    || Boolean(data.bound_version && currentOfRecord && data.bound_version !== currentOfRecord);
+  container.append(detailsDisclosure(T.receipt_evidence, receiptDetailNodes, receiptNeedsOpen, undefined, "h3"));
+}
+
+/* Needs you: Requests and Proposals as two sections of one read-only tab. `sections` holds each section's data or error. */
+function renderNeedsYouView(container, sections) {
+  const bannerSource = [sections.requests?.data, sections.proposals?.data].find((d) => d?.deleted);
+  appendDeletedBannerIfPresent(container, bannerSource, selectedFactoryRecord());
+  const parts = [
+    [T.needs_you_requests, sections.requests, renderRequestsView],
+    [T.needs_you_proposals, sections.proposals, renderProposalsView],
+  ];
+  for (const [heading, section, renderSection] of parts) {
+    const box = el("section");
+    box.append(el("h3", heading));
+    if (section?.error) box.append(errorBanner(section.error.status, section.error.title, section.error.detail));
+    else renderSection(box, section?.data);
+    container.append(box);
+  }
 }
 
 function renderRequestsView(container, data) {
-  appendDeletedBannerIfPresent(container, data);
   const reqEv = resolveSnapshotEvidence(data);
   container.append(banner(
     reqEv,
     undefined,
-    "Direction & exhaustion requests (read-only observation)",
-    `${data?.explanation || ""} Answering or waking requests stays in Pi.`,
+    T.direction_exhaustion_requests_read_onl,
+    T.answering_or_waking_requests_stays_in_(data?.explanation || ""),
   ));
 
   const recs = Array.isArray(data?.records) ? data.records : [];
   if (!recs.length) {
-    const emptyInfo = resolveEmptyCollectionBanner(data, reqEv, "No requests recorded.");
-    container.append(banner(emptyInfo.pillKey, undefined, "Request records", emptyInfo.reason));
+    const emptyInfo = resolveEmptyCollectionBanner(data, reqEv, T.no_requests_recorded);
+    container.append(banner(emptyInfo.pillKey, undefined, T.request_records, emptyInfo.reason));
     return;
   }
 
@@ -3041,130 +4326,149 @@ function renderRequestsView(container, data) {
     const card = el("article", undefined, { class: "card" });
     const cardBody = el("div", undefined, { class: "card-content" });
     const head = el("div", undefined, { class: "card-title" });
-    head.append(el("strong", r.request_id, { class: "mono" }), document.createTextNode(" "), statusPill(r.state), el("span", r.kind || "unknown", { class: `chip ${toneClasses("muted")}` }));
-    if (r.uncertain) head.append(statusPill("uncertain", "Uncertain"));
+    head.append(el("strong", r.request_id, { class: "mono" }), document.createTextNode(" "), statusPill(r.state), el("span", r.kind || T.unknown_3, { class: `chip ${toneClasses("muted")}` }));
+    if (r.uncertain) head.append(statusPill("uncertain", T.uncertain));
     cardBody.append(head);
 
     if (r.uncertain && r.uncertainty) {
-      cardBody.append(banner("uncertain", "Uncertain", "Request evidence uncertainty", r.uncertainty));
+      cardBody.append(banner("uncertain", T.uncertain, T.request_evidence_uncertainty, r.uncertainty));
     }
 
     const qWrap = el("p");
-    qWrap.append(el("strong", "Question: "), isAbsenceObject(r.question) ? absenceNode(r.question) : renderValue(r.question));
+    qWrap.append(el("strong", T.question), isAbsenceObject(r.question) ? absenceNode(r.question) : renderValue(r.question));
     cardBody.append(qWrap);
+
+    const answerWords = LABELS.values;
+    const answerText = r.response_recorded === true
+      ? (r.response_consumed === true ? answerWords.answerUsed : answerWords.answerRecorded)
+      : (r.response_recorded === false ? answerWords.answerWaiting : null);
+    const leadFacts = el("dl", undefined, { class: "row" });
+    leadFacts.append(factItem(labelOf("requestStatus"), answerText ? document.createTextNode(answerText) : unconfirmedNode(), "requestStatus"));
+    cardBody.append(leadFacts);
 
     const facts = el("dl", undefined, { class: "row" });
     facts.append(
-      factItem("Node", isAbsenceObject(r.node_id) ? absenceNode(r.node_id) : (r.node_id ? el("code", r.node_id) : statusPill(undefined))),
-      factItem("Node attempt", isAbsenceObject(r.node_attempt_id) ? absenceNode(r.node_attempt_id) : (r.node_attempt_id ? el("code", r.node_attempt_id) : statusPill(undefined))),
-      factItem("Response recorded", isAbsenceObject(r.response_recorded)
+      factItem(T.node, isAbsenceObject(r.node_id) ? absenceNode(r.node_id) : (r.node_id ? el("code", r.node_id) : statusPill(undefined))),
+      factItem(T.node_attempt, isAbsenceObject(r.node_attempt_id) ? absenceNode(r.node_attempt_id) : (r.node_attempt_id ? el("code", r.node_attempt_id) : statusPill(undefined))),
+      factItem(T.response_recorded, isAbsenceObject(r.response_recorded)
         ? absenceNode(r.response_recorded)
         : (typeof r.response_recorded === "boolean"
           ? (r.response_recorded
-            ? `Yes (${r.recorded_response?.kind || "recorded"}${r.recorded_response?.choice_id ? `: ${r.recorded_response.choice_id}` : ""}${r.responded_at ? ` at ${r.responded_at}` : ""})`
-            : "No")
+            ? T.yes_2(r.recorded_response?.kind || T.recorded, r.recorded_response?.choice_id ? `: ${r.recorded_response.choice_id}` : "", r.responded_at ? T.at_2(r.responded_at) : "")
+            : T.no)
           : statusPill(undefined))),
-      factItem("Response consumed", isAbsenceObject(r.response_consumed)
+      factItem(T.response_consumed, isAbsenceObject(r.response_consumed)
         ? absenceNode(r.response_consumed)
         : (typeof r.response_consumed === "boolean"
-          ? `${r.response_consumed ? "Yes" : "No"} — ${r.consumption_explanation || r.consumption || ""}${r.consumed_at ? ` (${r.consumed_at})` : ""}`
+          ? `${r.response_consumed ? T.yes : T.no} — ${r.consumption_explanation || r.consumption || ""}${r.consumed_at ? ` (${r.consumed_at})` : ""}`
           : statusPill(undefined))),
-      factItem("Reconciliation", r.reconciliation
+      factItem(T.reconciliation, r.reconciliation
         ? `${r.reconciliation}${r.reconciliation_explanation ? ` — ${r.reconciliation_explanation}` : ""}`
         : statusPill(undefined)),
     );
-    cardBody.append(facts);
-
     const choicesDiv = el("div", undefined, { class: "section" });
-    choicesDiv.append(el("strong", "Choices: "));
+    choicesDiv.append(el("strong", T.choices));
     if (isAbsenceObject(r.choices)) {
       choicesDiv.append(absenceNode(r.choices));
     } else if (Array.isArray(r.choices)) {
       if (r.choices.length) {
         const ul = el("ul", undefined, { class: "collection" });
         for (const c of r.choices) {
-          ul.append(el("li", `${c.label} [${c.choice_id}]${c.route ? ` -> route: ${c.route}` : ""}`, { class: "collection-item" }));
+          ul.append(el("li", `${c.label} [${c.choice_id}]${c.route ? T.route(c.route) : ""}`, { class: "collection-item" }));
         }
         choicesDiv.append(ul);
       }
     } else {
-      choicesDiv.append(absenceNode({ absence: "evidence unavailable", explanation: "Choices were not provided." }));
+      choicesDiv.append(absenceNode({ absence: "evidence unavailable", explanation: T.choices_were_not_provided }));
     }
     cardBody.append(choicesDiv);
 
-    const opt = el("details", undefined, { class: "collapsible" });
-    opt.append(el("summary", "Optional request provenance, verdict, admissions & risk lane", { class: "collapsible-header" }));
-    const optBody = el("div", undefined, { class: "collapsible-body" });
     const of = el("dl", undefined, { class: "row" });
     of.append(
-      factItem("State explanation", r.state_explanation),
-      factItem("Input ID", renderValue(r.input_id)),
-      factItem("Attempt ID", renderValue(r.attempt_id)),
-      factItem("Run task ID", renderValue(r.task_id)),
-      factItem("Created at", renderValue(r.created_at)),
+      factItem(T.state_explanation, r.state_explanation),
+      factItem(T.input_id, renderValue(r.input_id)),
+      factItem(T.attempt_id, renderValue(r.attempt_id)),
+      factItem(T.run_task_id, renderValue(r.task_id)),
+      factItem(T.created_at, renderValue(r.created_at)),
     );
-    if (r.exhaustion) of.append(factItem("Exhaustion", `blocked by: ${r.exhaustion.blocked_by}; on_exhausted: ${r.exhaustion.on_exhausted}`));
-    if (r.terminated) of.append(factItem("Terminated", `${r.terminated.reason} at ${r.terminated.at}`));
-    if (r.verdict) of.append(factItem("Decision verdict", `${r.verdict.state}${r.verdict.value ? `: ${r.verdict.value}` : ""}`));
+    if (r.exhaustion) of.append(factItem(T.exhaustion, T.blocked_by_on_exhausted(r.exhaustion.blocked_by, r.exhaustion.on_exhausted)));
+    if (r.terminated) of.append(factItem(T.terminated, T.at(r.terminated.reason, r.terminated.at)));
+    if (r.verdict) of.append(factItem(T.decision_verdict, `${r.verdict.state}${r.verdict.value ? `: ${r.verdict.value}` : ""}`));
     if (r.admissions !== undefined) {
-      of.append(factItem("Downstream admissions", isAbsenceObject(r.admissions)
+      of.append(factItem(T.downstream_admissions, isAbsenceObject(r.admissions)
         ? absenceNode(r.admissions)
         : (Array.isArray(r.admissions) ? r.admissions.map((a) => `${a.node_id} (${a.kind}): ${a.state}`).join("; ") : renderValue(r.admissions))));
     }
     if (r.risk_lane) {
-      of.append(factItem("Risk lane", isAbsenceObject(r.risk_lane.scope)
+      of.append(factItem(T.risk_lane, isAbsenceObject(r.risk_lane.scope)
         ? (() => {
           const s = el("span", `${r.risk_lane.lane} (${r.risk_lane.requirement}) — `);
           s.append(absenceNode(r.risk_lane.scope));
           return s;
         })()
-        : `${r.risk_lane.lane} (${r.risk_lane.requirement}, scope: ${r.risk_lane.scope})`));
+        : T.scope(r.risk_lane.lane, r.risk_lane.requirement, r.risk_lane.scope)));
     }
-    optBody.append(of);
-    opt.append(optBody);
-    cardBody.append(opt);
+    const requestNeedsOpen = r.uncertain === true
+      || [r.question, r.node_id, r.node_attempt_id, r.response_recorded, r.response_consumed, r.choices, r.admissions].some((v) => isAbsenceObject(v) && v.absence === "evidence unavailable");
+    cardBody.append(detailsDisclosure(T.request_evidence_and_provenance, [facts, of], requestNeedsOpen, r.request_id));
     card.append(cardBody);
     container.append(card);
   }
 }
 
 function renderProposalsView(container, data) {
-  appendDeletedBannerIfPresent(container, data);
   const propEv = resolveSnapshotEvidence(data);
-  container.append(banner("info", "Not active constraints", data?.note || "Proposals are not the active constraints file.", "Reviewing, confirming, retiring, or resolving proposal conflicts stays in Pi."));
+  const notActiveNote = banner("info", T.not_active_constraints, data?.note || T.proposals_are_not_the_active_constrain, T.reviewing_confirming_retiring_or_resol);
+  container.append(el("h4", T.proposed_rules_not_active_yet));
   container.append(banner(
     propEv,
     undefined,
-    "Constraint proposals",
+    T.constraint_proposals,
     data?.explanation,
   ));
 
   const recs = Array.isArray(data?.records) ? data.records : [];
   if (!recs.length) {
-    const emptyInfo = resolveEmptyCollectionBanner(data, propEv, "No proposals recorded.");
-    container.append(banner(emptyInfo.pillKey, undefined, "Proposal records", emptyInfo.reason));
+    const emptyInfo = resolveEmptyCollectionBanner(data, propEv, T.no_proposals_recorded);
+    container.append(banner(emptyInfo.pillKey, undefined, T.proposal_records, emptyInfo.reason));
+    container.append(detailsDisclosure(T.proposal_evidence, [notActiveNote], isEvidenceTrouble(propEv)));
     return;
   }
 
-  container.append(buildTable(
-    "Learned constraint proposals (not the active constraints file)",
-    ["Proposal", "Action & IDs", "Text", "Provenance", "Outcome", "File sync state", "Uncertainty"],
+  const lead = el("ul", undefined, { class: "collection" });
+  for (const p of recs) {
+    const item = el("li", undefined, { class: "collection-item" });
+    const verif = resolveBooleanVerification(p.uncertain);
+    item.append(el("span", p.text), document.createTextNode(" "), statusPill(p.outcome));
+    if (p.uncertain === true) item.append(document.createTextNode(" "), statusPill(verif.status, verif.label));
+    lead.append(item);
+  }
+  container.append(el("p", hintText("proposal"), { class: "grey-text text-darken-3" }), lead);
+  const proposalsNeedOpen = isEvidenceTrouble(propEv)
+    || recs.some((p) => p.uncertain === true || (isAbsenceObject(p.file_sync_state) && p.file_sync_state.absence === "evidence unavailable"));
+  container.append(detailsDisclosure(T.proposal_evidence, [notActiveNote, proposalsEvidenceTable(recs)], proposalsNeedOpen));
+}
+
+function proposalsEvidenceTable(recs) {
+  return (buildTable(
+    T.learned_constraint_proposals_not_the_a,
+    [T.proposal_2, T.action_ids, T.text, T.provenance, T.outcome, T.file_sync_state, T.uncertainty],
     recs.map((p) => {
       const prov = p.provenance || {};
       const provCell = el("div");
       provCell.append(
-        el("div", `Source: ${prov.source || p.source || "Unknown (not provided)"}`),
+        el("div", T.source(prov.source || p.source || T.unknown_not_provided)),
         el("div", undefined, { class: "grey-text text-darken-3" }),
       );
-      provCell.lastChild.append(document.createTextNode("Run: "), renderValue(prov.run_id), document.createTextNode(" · Attempt: "), renderValue(prov.attempt_id));
+      provCell.lastChild.append(document.createTextNode(T.run_2), renderValue(prov.run_id), document.createTextNode(T.attempt_2), renderValue(prov.attempt_id));
       const evDiv = el("div", undefined, { class: "grey-text text-darken-3" });
-      evDiv.append(document.createTextNode("Evidence: "), renderValue(prov.evidence_ref));
+      evDiv.append(document.createTextNode(T.evidence), renderValue(prov.evidence_ref));
       provCell.append(evDiv);
 
       const outCell = el("div");
       outCell.append(statusPill(p.outcome), el("div", p.outcome_explanation, { class: "grey-text text-darken-3" }));
-      if (p.rejection_reason) outCell.append(el("div", `Rejection reason: ${p.rejection_reason}`, { class: "grey-text text-darken-3" }));
-      if (Array.isArray(p.conflicting_ids) && p.conflicting_ids.length) outCell.append(el("div", `Conflicts: ${p.conflicting_ids.join(", ")}`));
+      if (p.rejection_reason) outCell.append(el("div", T.rejection_reason(p.rejection_reason), { class: "grey-text text-darken-3" }));
+      if (Array.isArray(p.conflicting_ids) && p.conflicting_ids.length) outCell.append(el("div", T.conflicts(p.conflicting_ids.join(", "))));
 
       const syncCell = el("div");
       syncCell.append(isAbsenceObject(p.file_sync_state) ? absenceNode(p.file_sync_state) : statusPill(p.file_sync_state));
@@ -3173,9 +4477,9 @@ function renderProposalsView(container, data) {
       }
 
       const idInfo = el("div");
-      idInfo.append(el("div", p.action), el("div", `Ref: ${p.reference || "—"}`, { class: "grey-text text-darken-3" }));
-      if (p.target_constraint_id) idInfo.append(el("div", `Target: ${p.target_constraint_id}`, { class: "grey-text text-darken-3" }));
-      if (p.assigned_constraint_id) idInfo.append(el("div", `Assigned: ${p.assigned_constraint_id}`, { class: "grey-text text-darken-3" }));
+      idInfo.append(el("div", p.action), el("div", T.ref(p.reference || "—"), { class: "grey-text text-darken-3" }));
+      if (p.target_constraint_id) idInfo.append(el("div", T.target(p.target_constraint_id), { class: "grey-text text-darken-3" }));
+      if (p.assigned_constraint_id) idInfo.append(el("div", T.assigned(p.assigned_constraint_id), { class: "grey-text text-darken-3" }));
 
       const verif = resolveBooleanVerification(p.uncertain);
       const uncCell = p.uncertain === true && p.uncertainty
@@ -3196,31 +4500,31 @@ function renderProposalsView(container, data) {
 
 // Display-only duration formatter; mirrors formatDurationMs in factory/telemetry.ts (keep in sync if units change).
 function formatMetricsDurationMs(ms) {
-  if (typeof ms !== "number" || !Number.isFinite(ms)) return "evidence unavailable";
-  if (ms < 1000) return `${Math.round(ms)}ms`;
-  if (ms < 60000) return `${(ms / 1000).toFixed(1)}s`;
-  if (ms < 3600000) return `${(ms / 60000).toFixed(1)}m`;
-  return `${(ms / 3600000).toFixed(1)}h`;
+  if (typeof ms !== "number" || !Number.isFinite(ms)) return T.evidence_unavailable_6;
+  if (ms < 1000) return T.ms_2(Math.round(ms));
+  if (ms < 60000) return T.duration_seconds((ms / 1000).toFixed(1));
+  if (ms < 3600000) return T.duration_minutes((ms / 60000).toFixed(1));
+  return T.duration_hours((ms / 3600000).toFixed(1));
 }
 
 function formatMetricsUnavailableReasons(total, byReason) {
   const count = typeof total === "number" ? total : 0;
-  if (count === 0) return "unavailable=0";
+  if (count === 0) return T.unavailable_0;
   const entries = byReason && typeof byReason === "object"
     ? Object.entries(byReason)
       .filter(([, value]) => typeof value === "number" && value > 0)
       .sort(([a], [b]) => a.localeCompare(b))
       .map(([reason, value]) => `${reason}: ${value}`)
     : [];
-  return entries.length ? `unavailable=${count} [${entries.join(", ")}]` : `unavailable=${count}`;
+  return entries.length ? T.unavailable_3(count, entries.join(", ")) : T.unavailable_4(count);
 }
 
 function metricsDurationRow(metric, labelOverride) {
-  const label = labelOverride || metric?.label || metric?.id || "Duration";
+  const label = labelOverride || metric?.label || metric?.id || T.duration;
   if (!metric || !metric.available || !metric.value) {
     return [
       { asRowHeader: true, content: label },
-      "evidence unavailable",
+      T.evidence_unavailable_6,
       "—",
       formatMetricsUnavailableReasons(metric?.unavailable_count, metric?.unavailable_by_reason),
     ];
@@ -3228,19 +4532,19 @@ function metricsDurationRow(metric, labelOverride) {
   const v = metric.value;
   return [
     { asRowHeader: true, content: label },
-    `mean ${formatMetricsDurationMs(v.mean_ms)}`,
-    `min ${formatMetricsDurationMs(v.min_ms)}, max ${formatMetricsDurationMs(v.max_ms)}, total ${formatMetricsDurationMs(v.total_ms)}, n=${metric.sample_size}`,
+    T.mean(formatMetricsDurationMs(v.mean_ms)),
+    T.min_max_total_n(formatMetricsDurationMs(v.min_ms), formatMetricsDurationMs(v.max_ms), formatMetricsDurationMs(v.total_ms), metric.sample_size),
     formatMetricsUnavailableReasons(metric.unavailable_count, metric.unavailable_by_reason),
   ];
 }
 
 function metricsRateRow(metric, extraDetail) {
-  const label = metric?.label || metric?.id || "Rate";
+  const label = metric?.label || metric?.id || T.rate;
   const coverage = metric?.outcome_coverage?.label || "—";
   if (!metric || !metric.available || typeof metric.value !== "number") {
     return [
       { asRowHeader: true, content: label },
-      "evidence unavailable",
+      T.evidence_unavailable_6,
       extraDetail || "—",
       formatMetricsUnavailableReasons(metric?.unavailable_count, metric?.unavailable_by_reason),
       coverage,
@@ -3258,12 +4562,12 @@ function metricsRateRow(metric, extraDetail) {
 }
 
 function metricsRollbacksRow(metric, labelOverride, includeCoverage) {
-  const label = labelOverride || metric?.label || metric?.id || "Rollbacks per bound version";
+  const label = labelOverride || metric?.label || metric?.id || T.rollbacks_per_bound_version;
   const coverage = includeCoverage ? (metric?.outcome_coverage?.label || "—") : "—";
   if (!metric || !metric.available || typeof metric.value !== "number") {
     return [
       { asRowHeader: true, content: label },
-      "evidence unavailable",
+      T.evidence_unavailable_6,
       "—",
       formatMetricsUnavailableReasons(metric?.unavailable_count, metric?.unavailable_by_reason),
       coverage,
@@ -3271,8 +4575,8 @@ function metricsRollbacksRow(metric, labelOverride, includeCoverage) {
   }
   return [
     { asRowHeader: true, content: label },
-    `mean ${metric.value.toFixed(2)}`,
-    `total ${metric.total_rollbacks}, n=${metric.run_count}`,
+    T.mean(metric.value.toFixed(2)),
+    T.total_n(metric.total_rollbacks, metric.run_count),
     formatMetricsUnavailableReasons(metric.unavailable_count, metric.unavailable_by_reason),
     coverage,
   ];
@@ -3290,42 +4594,331 @@ function formatTokenReasonsSummary(prefix, total, byReason) {
   return entries.length ? `${prefix}=${count} [${entries.join(", ")}]` : `${prefix}=${count}`;
 }
 
+/* A metric with no usable sample yet is not damage: only counted unavailable evidence reads as "can't confirm". */
+function metricMissingNode(metric) {
+  return (metric?.unavailable_count ?? 0) > 0 || metric === undefined || metric === null
+    ? unconfirmedNode()
+    : document.createTextNode(LABELS.values.noDataYet);
+}
+
+/* ---------- Stats: tiles, charts and chart data ---------- */
+
+/* Series colours are SVG presentation attributes (no style attribute, no new CSS): the dataviz categorical slot 1 and a neutral grey,
+   validated for the white card surface; the labels and the Evidence data tables carry the identity of each mark as well. */
+const STATS_COLOURS = Object.freeze({ one: "#257de0", neutral: "#757575", ring: "#ffffff", grid: "#e0e0e0", axis: "#757575" });
+const STATS_TEXT_CLASS = "grey-text text-darken-3";
+const STATS_VIEW_WIDTH = 320;
+/* The page draws and lists only the latest points of the cycle-time series; the payload itself is unbounded. */
+const STATS_CYCLE_POINT_LIMIT = 100;
+
+function statsTile(label, valueNode, detailNode) {
+  const col = el("div", undefined, { class: "col s12 m6 l3" });
+  const card = el("section", undefined, { class: "card" });
+  const content = el("div", undefined, { class: "card-content" });
+  content.append(el("h3", label, { class: "card-title" }));
+  const value = el("p");
+  value.append(valueNode instanceof Node ? valueNode : document.createTextNode(String(valueNode)));
+  content.append(value);
+  if (detailNode) content.append(el("p", detailNode, { class: "grey-text text-darken-3" }));
+  card.append(content);
+  col.append(card);
+  return col;
+}
+
+function statsHasCount(value) {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+function statsTiles(data, m, withheld) {
+  const row = el("div", undefined, { class: "row" });
+  const outcomes = data.outcomes || {};
+  const noData = () => document.createTextNode(LABELS.values.noDataYet);
+
+  // Runs settled
+  if (statsHasCount(outcomes.settled_count) && outcomes.settled_count > 0) {
+    row.append(statsTile(T.stats_tile_runs_settled, String(outcomes.settled_count), T.stats_cleared_of(outcomes.cleared_count ?? 0, outcomes.settled_count)));
+  } else {
+    row.append(statsTile(T.stats_tile_runs_settled, noData()));
+  }
+
+  // First-pass approval
+  const firstPass = m.first_pass_approval_rate;
+  row.append(firstPass?.available && typeof firstPass.value === "number"
+    ? statsTile(labelOf("metricFirstPass"), `${(firstPass.value * 100).toFixed(1)}%`, T.stats_of_runs(firstPass.numerator, firstPass.denominator))
+    : statsTile(labelOf("metricFirstPass"), metricMissingNode(firstPass)));
+
+  // Typical cycle time
+  const cycle = m.cycle_time;
+  if (withheld) row.append(statsTile(labelOf("metricCycle"), T.stats_withheld_value));
+  else if (cycle?.available && cycle.value) row.append(statsTile(labelOf("metricCycle"), formatMetricsDurationMs(cycle.value.mean_ms), T.run_count(cycle.sample_size)));
+  else row.append(statsTile(labelOf("metricCycle"), metricMissingNode(cycle)));
+
+  // Outcomes recorded
+  if (outcomes.available && statsHasCount(outcomes.settled_count) && outcomes.settled_count > 0) {
+    row.append(statsTile(labelOf("metricOutcomes"), T.stats_with_outcome_of(outcomes.with_outcome_count ?? 0, outcomes.settled_count), outcomes.coverage_label || T.settled_with_outcome(outcomes.settled_count, outcomes.with_outcome_count ?? 0)));
+  } else {
+    row.append(statsTile(labelOf("metricOutcomes"), outcomes.available === false ? unconfirmedNode() : noData()));
+  }
+  return row;
+}
+
+function statsChartCard(title, body) {
+  const col = el("div", undefined, { class: "col s12 m6 l4" });
+  const card = el("section", undefined, { class: "card" });
+  const content = el("div", undefined, { class: "card-content" });
+  content.append(el("h3", title, { class: "card-title" }), ...body);
+  card.append(content);
+  col.append(card);
+  return col;
+}
+
+function statsChartSvg(title, summary, height) {
+  const svg = svgEl("svg", {
+    viewBox: `0 0 ${STATS_VIEW_WIDTH} ${height}`,
+    width: "100%",
+    role: "img",
+    focusable: "false",
+    "aria-label": T.stats_chart_text_alternative(title, summary),
+  });
+  svg.append(svgEl("title", undefined, title), svgEl("desc", undefined, summary));
+  return svg;
+}
+
+function statsText(x, y, text, anchor) {
+  return svgEl("text", { x, y, "font-size": "12", "text-anchor": anchor || "start", fill: "currentColor" }, text);
+}
+
+function statsEmptyBody(withheld, unconfirmed) {
+  if (withheld) return [el("p", T.speed_and_cost_figures_are_withheld_un)];
+  if (unconfirmed) return [el("p", T.stats_chart_unconfirmed)];
+  return [el("p", LABELS.values.noDataYet)];
+}
+
+function statsCycleSeries(data) {
+  const series = Array.isArray(data.cycle_time_series) ? data.cycle_time_series : [];
+  /* Oldest settlement first, ties by input id, so the latest-100 cut and the axis never depend on the payload's order. */
+  const parsed = [];
+  for (const point of series) {
+    if (!point || typeof point.input_id !== "string" || typeof point.settled_at !== "string"
+      || !statsHasCount(point.duration_ms) || point.duration_ms < 0) continue;
+    const ms = Date.parse(point.settled_at);
+    if (!Number.isFinite(ms)) continue;
+    parsed.push({ point, ms });
+  }
+  parsed.sort((a, b) => a.ms - b.ms || (a.point.input_id < b.point.input_id ? -1 : a.point.input_id > b.point.input_id ? 1 : 0));
+  return parsed.map((item) => item.point);
+}
+
+/* Compact on-chart numbers (12.3M); the exact figure stays in the text list and the Evidence table. */
+function statsCompact(n) {
+  if (n < 10000) return String(Math.round(n));
+  const units = [T.stats_compact_k, T.stats_compact_m, T.stats_compact_b];
+  let value = n;
+  let unit = 0;
+  do { value /= 1000; unit += 1; } while (unit < units.length && Number(value.toFixed(1)) >= 1000);
+  return units[unit - 1](value.toFixed(1));
+}
+
+/* Same rule as metricMissingNode: counted or unknown unavailable evidence is unconfirmed; a clean absence is "No data yet". */
+function statsMetricUnconfirmed(metric) {
+  return (metric?.unavailable_count ?? 0) > 0 || metric === undefined || metric === null;
+}
+
+function statsLedgerUnconfirmed(ledger) {
+  return !ledger || (ledger.usage_unavailable_count ?? 0) > 0 || (ledger.runs_without_evidence_count ?? 0) > 0;
+}
+
+function statsCycleDrawn(series) {
+  return series.length > STATS_CYCLE_POINT_LIMIT ? series.slice(-STATS_CYCLE_POINT_LIMIT) : series;
+}
+
+function statsDay(iso) {
+  return String(iso).slice(0, 10);
+}
+
+function statsCycleChart(data, withheld) {
+  const title = T.stats_chart_cycle_title;
+  const all = withheld ? [] : statsCycleSeries(data);
+  if (!all.length) return statsChartCard(title, statsEmptyBody(withheld, statsMetricUnconfirmed(data.metrics?.cycle_time)));
+  const series = statsCycleDrawn(all);
+  const durations = series.map((p) => p.duration_ms);
+  const latest = series[series.length - 1];
+  const from = statsDay(series[0].settled_at);
+  const to = statsDay(latest.settled_at);
+  const summary = T.stats_cycle_summary(series.length, formatMetricsDurationMs(latest.duration_ms), formatMetricsDurationMs(durations.reduce((a, b) => Math.min(a, b))), formatMetricsDurationMs(durations.reduce((a, b) => Math.max(a, b))), from, to)
+    + (all.length > series.length ? ` ${T.stats_cycle_truncated(series.length, all.length)}` : "");
+  const height = 190;
+  const left = 56;
+  const right = STATS_VIEW_WIDTH - 14;
+  const top = 18;
+  const bottom = 150;
+  const maxMs = durations.reduce((a, b) => Math.max(a, b), 1);
+  const t0 = Date.parse(series[0].settled_at);
+  const t1 = Date.parse(latest.settled_at);
+  const xOf = (iso) => (t1 > t0 ? left + ((Date.parse(iso) - t0) / (t1 - t0)) * (right - left) : (left + right) / 2);
+  const yOf = (ms) => bottom - (ms / maxMs) * (bottom - top);
+  const svg = statsChartSvg(title, summary, height);
+  const plot = svgEl("g", { class: STATS_TEXT_CLASS });
+  for (const ms of [0, maxMs]) {
+    plot.append(svgEl("line", { x1: left, y1: yOf(ms), x2: right, y2: yOf(ms), stroke: ms === 0 ? STATS_COLOURS.axis : STATS_COLOURS.grid, "stroke-width": "1" }));
+    plot.append(statsText(left - 6, yOf(ms) + 4, formatMetricsDurationMs(ms), "end"));
+  }
+  if (series.length > 1) {
+    plot.append(statsText(left, height - 8, from, "start"), statsText(right, height - 8, to, "end"));
+  } else {
+    plot.append(statsText(xOf(latest.settled_at), height - 8, from, "middle"));
+  }
+  svg.append(plot);
+  if (series.length > 1) {
+    svg.append(svgEl("path", { d: series.map((p, i) => `${i ? "L" : "M"}${xOf(p.settled_at).toFixed(1)} ${yOf(p.duration_ms).toFixed(1)}`).join(" "), fill: "none", stroke: STATS_COLOURS.one, "stroke-width": "2", "stroke-linejoin": "round", "stroke-linecap": "round" }));
+  }
+  for (const p of series) {
+    svg.append(svgEl("circle", { cx: xOf(p.settled_at).toFixed(1), cy: yOf(p.duration_ms).toFixed(1), r: "5", fill: STATS_COLOURS.one, stroke: STATS_COLOURS.ring, "stroke-width": "2" }));
+  }
+  const labelled = svgEl("g", { class: STATS_TEXT_CLASS });
+  labelled.append(statsText(xOf(latest.settled_at), Math.max(12, yOf(latest.duration_ms) - 10), formatMetricsDurationMs(latest.duration_ms), series.length > 1 ? "end" : "middle"));
+  svg.append(labelled);
+  return statsChartCard(title, [svg, el("p", summary, { class: "grey-text text-darken-3" })]);
+}
+
+function statsBarChart(title, summary, rows) {
+  const rowHeight = 30;
+  const labelWidth = 104;
+  const barMax = STATS_VIEW_WIDTH - labelWidth - 68;
+  const largest = Math.max(...rows.map((r) => r.value), 1);
+  const svg = statsChartSvg(title, summary, rows.length * rowHeight + 8);
+  const labels = svgEl("g", { class: STATS_TEXT_CLASS });
+  rows.forEach((row, i) => {
+    const y = 4 + i * rowHeight;
+    const width = row.value > 0 ? Math.max(2, (row.value / largest) * barMax) : 0;
+    labels.append(statsText(0, y + 18, row.name));
+    if (width > 0) svg.append(svgEl("rect", { x: labelWidth, y: y + 4, width: width.toFixed(1), height: "18", rx: "2", fill: row.colour }));
+    labels.append(statsText(labelWidth + width + 6, y + 18, statsCompact(row.value)));
+  });
+  svg.append(labels);
+  const list = el("ul", undefined, { class: "grey-text text-darken-3" });
+  for (const row of rows) list.append(el("li", T.stats_bar_value(row.name, row.value)));
+  return [svg, el("p", summary, { class: "grey-text text-darken-3" }), list];
+}
+
+function statsOutcomeRows(outcomes) {
+  const byKind = outcomes.by_kind && typeof outcomes.by_kind === "object" ? outcomes.by_kind : {};
+  const count = (kind) => (statsHasCount(byKind[kind]) && byKind[kind] >= 0 ? byKind[kind] : 0);
+  return [
+    { name: T.stats_outcome_merged, value: count("merged"), colour: STATS_COLOURS.one },
+    { name: T.stats_outcome_reverted, value: count("reverted"), colour: STATS_COLOURS.one },
+    { name: T.stats_outcome_abandoned, value: count("abandoned"), colour: STATS_COLOURS.one },
+    { name: T.stats_outcome_escaped_defect, value: count("escaped-defect"), colour: STATS_COLOURS.one },
+    { name: T.stats_outcome_unrecorded, value: statsHasCount(outcomes.unrecorded_count) && outcomes.unrecorded_count >= 0 ? outcomes.unrecorded_count : 0, colour: STATS_COLOURS.neutral },
+  ];
+}
+
+function statsTokenRows(ledger) {
+  const t = ledger.totals;
+  return [
+    { name: T.stats_token_input, value: t.input, colour: STATS_COLOURS.one },
+    { name: T.stats_token_cache, value: t.cache_read + t.cache_write, colour: STATS_COLOURS.one },
+    { name: T.stats_token_output, value: t.output, colour: STATS_COLOURS.one },
+  ];
+}
+
+function statsOutcomesAvailable(data) {
+  const outcomes = data.outcomes || {};
+  return outcomes.available === true && statsHasCount(outcomes.settled_count) && outcomes.settled_count > 0;
+}
+
+function statsTokensAvailable(data) {
+  const ledger = data.token_ledger || {};
+  const t = ledger.totals;
+  return Boolean(ledger.available && t && [t.input, t.cache_read, t.cache_write, t.output].every((v) => statsHasCount(v) && v >= 0) && (ledger.recorded_attempts ?? 0) > 0);
+}
+
+function statsCharts(data, withheld) {
+  const row = el("div", undefined, { class: "row" });
+  row.append(statsCycleChart(data, withheld));
+  const outcomes = data.outcomes || {};
+  row.append(statsOutcomesAvailable(data)
+    ? statsChartCard(T.stats_chart_outcomes_title, statsBarChart(T.stats_chart_outcomes_title, T.stats_outcomes_summary(outcomes.settled_count), statsOutcomeRows(outcomes)))
+    : statsChartCard(T.stats_chart_outcomes_title, statsEmptyBody(false, outcomes.available === false)));
+  const ledger = data.token_ledger || {};
+  row.append(!withheld && statsTokensAvailable(data)
+    ? statsChartCard(T.stats_chart_tokens_title, statsBarChart(T.stats_chart_tokens_title, T.stats_tokens_summary(ledger.recorded_attempts), statsTokenRows(ledger)))
+    : statsChartCard(T.stats_chart_tokens_title, statsEmptyBody(withheld, statsLedgerUnconfirmed(data.token_ledger))));
+  return row;
+}
+
+/* One data table per chart, for the Evidence section; a chart without data has no table. */
+function statsChartDataTables(data, withheld) {
+  const tables = [];
+  const all = withheld ? [] : statsCycleSeries(data);
+  const series = statsCycleDrawn(all);
+  if (series.length) {
+    if (all.length > series.length) tables.push(el("p", T.stats_cycle_truncated(series.length, all.length)));
+    tables.push(buildTable(
+      T.stats_data_cycle,
+      [T.input, T.stats_col_settled_at, T.stats_col_cycle_time],
+      series.map((p) => [{ asRowHeader: true, content: el("code", p.input_id) }, p.settled_at, formatMetricsDurationMs(p.duration_ms)]),
+    ));
+  }
+  if (statsOutcomesAvailable(data)) {
+    tables.push(buildTable(
+      T.stats_data_outcomes,
+      [T.outcome, T.stats_col_count],
+      statsOutcomeRows(data.outcomes).map((r) => [{ asRowHeader: true, content: r.name }, String(r.value)]),
+    ));
+  }
+  if (!withheld && statsTokensAvailable(data)) {
+    tables.push(buildTable(
+      T.stats_data_tokens,
+      [T.field, T.stats_col_tokens],
+      statsTokenRows(data.token_ledger).map((r) => [{ asRowHeader: true, content: r.name }, String(r.value)]),
+    ));
+  }
+  return tables;
+}
+
 function renderMetricsView(container, data) {
   appendDeletedBannerIfPresent(container, data);
   if (!data || data.evidence === "unavailable" || isAbsenceObject(data)) {
     container.append(banner(
       "unavailable",
       undefined,
-      "Factory metrics",
-      data?.explanation || "Factory metrics evidence is unavailable.",
+      T.factory_metrics,
+      data?.explanation || T.factory_metrics_evidence_is_unavailabl,
     ));
     return;
   }
 
-  container.append(banner(
+  const metricsNote = banner(
     "info",
-    "Read-only summary",
-    "Shared telemetry projection",
-    "Matches /factory metrics --json. No currency cost is stored, and speed/cost numbers are withheld when no quality metric is available.",
-  ));
+    T.read_only_summary,
+    T.shared_telemetry_projection,
+    T.matches_factory_metrics_json_no_curren,
+  );
 
   const m = data.metrics || {};
   const withheld = data.speed_and_cost_withheld === true;
 
+  container.append(statsTiles(data, m, withheld));
+  if (withheld) {
+    container.append(el("p", T.speed_and_cost_figures_are_withheld_un));
+  }
+  container.append(statsCharts(data, withheld));
+
   // Store-only metrics summary card
-  const storeCard = el("section", undefined, { class: "card metrics-summary-card", "aria-label": "Factory metrics summary" });
+  const storeCard = el("section", undefined, { class: "card metrics-summary-card", "aria-label": T.factory_metrics_summary });
   const storeContent = el("div", undefined, { class: "card-content" });
-  storeContent.append(el("h3", `Metrics summary: ${data.factory_name || data.factory_id}`, { class: "card-title" }));
+  storeContent.append(el("h4", T.metrics_summary(data.factory_name || data.factory_id), { class: "card-title" }));
   if (data.generated_at) {
-    storeContent.append(el("p", `Generated at: ${data.generated_at}`, { class: "grey-text text-darken-3" }));
+    storeContent.append(el("p", T.generated_at(data.generated_at), { class: "grey-text text-darken-3" }));
   }
 
   if (withheld) {
     storeContent.append(banner(
       "warn",
-      "Withheld",
-      "Speed and token totals withheld",
-      data.speed_and_cost_withheld_reason || "No quality metric available alongside speed and cost",
+      T.withheld,
+      T.speed_and_token_totals_withheld,
+      data.speed_and_cost_withheld_reason || T.no_quality_metric_available_alongside_,
     ));
   } else {
     const speedRows = [
@@ -3340,34 +4933,34 @@ function renderMetricsView(container, data) {
       speedRows.push(metricsDurationRow(byKind[kindKey], `  ${byKind[kindKey]?.label || kindKey}`));
     }
     storeContent.append(buildTable(
-      "Store-only speed metrics",
-      ["Metric", "Value", "Breakdown", "Unavailable"],
+      T.store_only_speed_metrics,
+      [T.metric, T.value, T.breakdown, T.unavailable_2],
       speedRows,
     ));
 
     const ledger = data.token_ledger || {};
-    const unavailText = formatTokenReasonsSummary("usage_unavailable", ledger.usage_unavailable_count, ledger.usage_unavailable_by_reason) || "usage_unavailable=0";
-    const runsUnavailText = formatTokenReasonsSummary("runs_without_evidence", ledger.runs_without_evidence_count, ledger.runs_without_evidence_by_reason);
+    const unavailText = formatTokenReasonsSummary(T.ledger_key_usage_unavailable, ledger.usage_unavailable_count, ledger.usage_unavailable_by_reason) || T.usage_unavailable_0;
+    const runsUnavailText = formatTokenReasonsSummary(T.ledger_key_runs_without_evidence, ledger.runs_without_evidence_count, ledger.runs_without_evidence_by_reason);
     const ledgerDetails = el("div", undefined, { class: "metrics-token-ledger" });
-    ledgerDetails.append(el("h4", "Token and cache ledger"));
+    ledgerDetails.append(el("h5", T.token_and_cache_ledger));
     if (!ledger.available || !ledger.totals) {
       const meta = [unavailText, runsUnavailText].filter(Boolean).join(", ");
-      ledgerDetails.append(el("p", `evidence unavailable (${meta})`));
+      ledgerDetails.append(el("p", T.evidence_unavailable(meta)));
     } else {
       const t = ledger.totals;
       const models = Array.isArray(ledger.models) && ledger.models.length ? ledger.models.join(", ") : "—";
       const rows = [
-        [{ asRowHeader: true, content: "Input tokens" }, String(t.input)],
-        [{ asRowHeader: true, content: "Cache-read tokens" }, String(t.cache_read)],
-        [{ asRowHeader: true, content: "Cache-write tokens" }, String(t.cache_write)],
-        [{ asRowHeader: true, content: "Output tokens" }, String(t.output)],
-        [{ asRowHeader: true, content: "Recorded attempts" }, String(ledger.recorded_attempts ?? 0)],
-        [{ asRowHeader: true, content: "Usage unavailable" }, unavailText],
+        [{ asRowHeader: true, content: T.input_tokens }, String(t.input)],
+        [{ asRowHeader: true, content: T.cache_read_tokens }, String(t.cache_read)],
+        [{ asRowHeader: true, content: T.cache_write_tokens }, String(t.cache_write)],
+        [{ asRowHeader: true, content: T.output_tokens }, String(t.output)],
+        [{ asRowHeader: true, content: T.recorded_attempts }, String(ledger.recorded_attempts ?? 0)],
+        [{ asRowHeader: true, content: T.usage_unavailable }, unavailText],
       ];
-      if (runsUnavailText) rows.push([{ asRowHeader: true, content: "Runs without evidence" }, runsUnavailText]);
-      if ((ledger.command_nodes_skipped ?? 0) > 0) rows.push([{ asRowHeader: true, content: "Command nodes skipped" }, String(ledger.command_nodes_skipped)]);
-      rows.push([{ asRowHeader: true, content: "Models" }, models]);
-      ledgerDetails.append(buildTable("Token and cache ledger (no currency cost stored)", ["Field", "Value"], rows));
+      if (runsUnavailText) rows.push([{ asRowHeader: true, content: T.runs_without_evidence }, runsUnavailText]);
+      if ((ledger.command_nodes_skipped ?? 0) > 0) rows.push([{ asRowHeader: true, content: T.command_nodes_skipped }, String(ledger.command_nodes_skipped)]);
+      rows.push([{ asRowHeader: true, content: T.models }, models]);
+      ledgerDetails.append(buildTable(T.token_and_cache_ledger_no_currency_cos, [T.field, T.value], rows));
     }
     storeContent.append(ledgerDetails);
   }
@@ -3375,7 +4968,7 @@ function renderMetricsView(container, data) {
   // Quality metrics (store-only + run-evidence) — always shown beside speed/cost
   const humanMetric = m.human_intervention_rate;
   const humanExtra = humanMetric && humanMetric.available
-    ? `steering=${humanMetric.steering_note_count ?? 0}, direction=${humanMetric.direction_request_count ?? 0}`
+    ? T.steering_direction(humanMetric.steering_note_count ?? 0, humanMetric.direction_request_count ?? 0)
     : "";
   const qualityRows = [
     metricsRateRow(m.exhaustion_rate),
@@ -3392,36 +4985,36 @@ function renderMetricsView(container, data) {
   qualityRows.push(metricsRateRow(m.check_and_command_failure_rate));
   qualityRows.push(metricsRateRow(humanMetric, humanExtra));
   storeContent.append(buildTable(
-    "Quality metrics (store-only and run-evidence)",
-    ["Metric", "Value", "Denominator / detail", "Unavailable", "Outcome coverage"],
+    T.quality_metrics_store_only_and_run_evi,
+    [T.metric, T.value, T.denominator_detail, T.unavailable_2, T.outcome_coverage],
     qualityRows,
   ));
 
   // Outcome coverage & records (separate from settlement)
   const outcomes = data.outcomes || {};
   const outcomeSection = el("div", undefined, { class: "metrics-outcomes" });
-  outcomeSection.append(el("h4", "Outcome records (separate from settlement)"));
+  outcomeSection.append(el("h5", T.outcome_records_separate_from_settleme));
   if (!outcomes.available) {
     const errText = outcomes.error ? ` (${outcomes.error})` : "";
-    outcomeSection.append(el("p", `evidence unavailable${errText} — ${outcomes.coverage_label || `${outcomes.settled_count ?? 0} settled, outcome evidence unavailable`}`));
+    outcomeSection.append(el("p", T.evidence_unavailable_3(errText, outcomes.coverage_label || T.settled_outcome_evidence_unavailable(outcomes.settled_count ?? 0))));
   } else if ((outcomes.settled_count ?? 0) === 0 && (outcomes.with_outcome_count ?? 0) === 0) {
-    outcomeSection.append(el("p", `evidence unavailable — ${outcomes.coverage_label || "0 settled, 0 with outcome"}`));
+    outcomeSection.append(el("p", T.evidence_unavailable_4(outcomes.coverage_label || T.t_0_settled_0_with_outcome)));
   } else {
     const byKind = outcomes.by_kind && typeof outcomes.by_kind === "object" ? outcomes.by_kind : {};
     const kindParts = ["merged", "reverted", "abandoned", "escaped-defect"]
       .filter((kind) => (byKind[kind] ?? 0) > 0)
       .map((kind) => `${kind}=${byKind[kind]}`);
-    kindParts.push(`unrecorded=${outcomes.unrecorded_count ?? 0}`);
-    outcomeSection.append(el("p", `${outcomes.coverage_label || `${outcomes.settled_count ?? 0} settled, ${outcomes.with_outcome_count ?? 0} with outcome`} (${kindParts.join(", ")})`));
+    kindParts.push(T.unrecorded(outcomes.unrecorded_count ?? 0));
+    outcomeSection.append(el("p", `${outcomes.coverage_label || T.settled_with_outcome(outcomes.settled_count ?? 0, outcomes.with_outcome_count ?? 0)} (${kindParts.join(", ")})`));
     const recs = Array.isArray(outcomes.records) ? outcomes.records : [];
     if (recs.length) {
       outcomeSection.append(buildTable(
-        "Recorded post-settlement outcomes",
-        ["Input", "Outcome", "Sequence / history", "Note"],
+        T.recorded_post_settlement_outcomes,
+        [T.input, T.outcome, T.sequence_history, T.note],
         recs.map((rec) => {
-          const seq = rec?.current?.seq ?? "?";
+          const seq = rec?.current?.seq ?? T.unknown_mark;
           const totalHist = rec?.history_count ?? 1;
-          const histText = totalHist > 1 ? `seq ${seq} (${totalHist} total)` : `seq ${seq}`;
+          const histText = totalHist > 1 ? T.seq_total(seq, totalHist) : T.seq(seq);
           return [
             { asRowHeader: true, content: el("code", rec?.input_id || "—") },
             rec?.current?.outcome || "—",
@@ -3434,38 +5027,48 @@ function renderMetricsView(container, data) {
   }
   storeContent.append(outcomeSection);
   storeCard.append(storeContent);
-  container.append(storeCard);
+  const metricList = Object.values(m).filter((metric) => metric && typeof metric === "object");
+  const metricsNeedOpen = data.outcomes?.available === false
+    || (!withheld && statsLedgerUnconfirmed(data.token_ledger))
+    || metricList.some((metric) => metric.available === false && (metric.unavailable_count ?? 0) > 0);
+  container.append(detailsDisclosure(T.metrics_evidence, [metricsNote, storeCard, ...statsChartDataTables(data, withheld)], metricsNeedOpen, undefined, "h3", T.metrics_evidence));
 }
 
 function render(view, data, errorInfo) {
-  if (view !== "live" || errorInfo || !state.selectedFactoryId) {
+  if (view !== "work" || errorInfo || !state.selectedFactoryId) {
+    state.workDom = null;
+  }
+  if (!isLiveFamilyView(view) || errorInfo || !state.selectedFactoryId) {
     abortOutputRequest();
     state.liveDom = null;
-    dom.content.setAttribute("aria-live", "polite");
-    dom.content.replaceChildren();
+    state.overviewDom = null;
+    dom.content.setAttribute("aria-live", view === "factories" ? "off" : "polite");
+    /* The Factories page patches itself in place; every other view starts clean. */
+    if (view !== "factories" || errorInfo) dom.content.replaceChildren();
   }
   if (view === "factories") {
     renderFactoriesView(dom.content);
     return;
   }
   if (!state.selectedFactoryId) {
-    dom.content.append(el("p", "Select a factory from the Factories sidebar or Factories view first."));
-    return;
-  }
-  if (view === "receipts") {
-    renderReceiptsView(dom.content, data, errorInfo);
+    dom.content.append(el("p", T.select_a_factory_from_the_factories_si));
     return;
   }
   if (errorInfo) {
     dom.content.append(errorBanner(errorInfo.status, errorInfo.title, errorInfo.detail));
+    /* A failed queue read must not hide a deep-linked receipt or the lookup: both read the receipts route, not the queue. */
+    if (view === "work") {
+      if (state.receiptReference) dom.content.append(requestedReceiptRow(state.receiptReference));
+      dom.content.append(renderReceiptLookupForm());
+    }
     return;
   }
-  if (view === "live") renderLiveView(dom.content, data);
-  else if (view === "inspect") renderInspectView(dom.content, data);
-  else if (view === "queue") renderQueueView(dom.content, data);
-  else if (view === "requests") renderRequestsView(dom.content, data);
-  else if (view === "proposals") renderProposalsView(dom.content, data);
-  else if (view === "metrics") renderMetricsView(dom.content, data);
+  if (view === "graph") renderLiveView(dom.content, data);
+  else if (view === "overview") mountOrPatchOverview(data, null, null);
+  else if (view === "definition") renderInspectView(dom.content, data);
+  else if (view === "work") renderWorkView(dom.content, data);
+  else if (view === "needs-you") renderNeedsYouView(dom.content, data);
+  else if (view === "stats") renderMetricsView(dom.content, data);
 }
 
 /* ---------- Fetching & Routing ---------- */
@@ -3477,7 +5080,7 @@ async function fetchJsonStrict(url, externalSignal, timeoutMs = FETCH_TIMEOUT_MS
   const handleExternalAbort = () => controller.abort();
   if (externalSignal) {
     if (externalSignal.aborted) {
-      const abortErr = new Error("Request aborted");
+      const abortErr = new Error(T.request_aborted);
       abortErr.name = "AbortError";
       throw abortErr;
     }
@@ -3502,15 +5105,15 @@ async function fetchJsonStrict(url, externalSignal, timeoutMs = FETCH_TIMEOUT_MS
       throw {
         status: null,
         timedOut: true,
-        message: "Request timed out",
-        detail: `Request to ${url} timed out after ${Math.round(effectiveTimeout / 1000)}s.`,
+        message: T.request_timed_out,
+        detail: T.request_to_timed_out_after_s(url, Math.round(effectiveTimeout / 1000)),
       };
     }
     if (err && err.name === "AbortError") throw err;
     throw {
       status: null,
-      message: err?.message || "Network error",
-      detail: `Unable to fetch ${url} from the local viewer.`,
+      message: err?.message || T.network_error,
+      detail: T.unable_to_fetch_from_the_local_viewer(url),
     };
   } finally {
     clearTimeout(timer);
@@ -3521,94 +5124,157 @@ async function fetchJsonStrict(url, externalSignal, timeoutMs = FETCH_TIMEOUT_MS
   try {
     parsed = JSON.parse(rawText);
   } catch {
-    if (!res.ok) throw { status: res.status, message: `HTTP ${res.status}`, detail: rawText.slice(0, 200) };
-    throw { status: res.status, message: "Invalid JSON response", detail: "The viewer received a non-JSON response from the snapshot API." };
+    if (!res.ok) throw { status: res.status, message: T.http_2(res.status), detail: rawText.slice(0, 200) };
+    throw { status: res.status, message: T.invalid_json_response, detail: T.the_viewer_received_a_non_json_respons };
   }
   if (!res.ok) {
-    const errMsg = parsed && typeof parsed.error === "string" ? parsed.error : `HTTP ${res.status}`;
-    throw { status: res.status, message: errMsg, detail: `Request to ${url} failed with HTTP ${res.status}.` };
+    const errMsg = parsed && typeof parsed.error === "string" ? parsed.error : T.http_2(res.status);
+    throw { status: res.status, message: errMsg, detail: T.request_to_failed_with_http(url, res.status) };
   }
   return parsed;
 }
 
-async function loadFactoriesList() {
-  state.factoriesStatus = "loading";
-  state.factoriesAbsence = null;
-  state.factoriesError = null;
-  renderSidebarFactories();
-  try {
-    const payload = await fetchJsonStrict("/api/factories");
-    if (Array.isArray(payload)) {
-      state.factories = payload;
-      state.deletedFactories = [];
-      state.damagedFactories = [];
-      state.factoriesAbsence = null;
-    } else if (payload && typeof payload === "object" && isAbsenceObject(payload)) {
-      state.factories = Array.isArray(payload.factories)
-        ? payload.factories
-        : (Array.isArray(payload.records) ? payload.records : []);
-      state.deletedFactories = Array.isArray(payload.deleted) ? payload.deleted : [];
-      state.damagedFactories = Array.isArray(payload.damaged) ? payload.damaged : [];
-      state.factoriesAbsence = payload;
-    } else if (
-      payload
-      && typeof payload === "object"
-      && Array.isArray(payload.factories)
-      && (payload.deleted === undefined || Array.isArray(payload.deleted))
-      && (payload.damaged === undefined || Array.isArray(payload.damaged))
-    ) {
-      state.factories = payload.factories;
-      state.deletedFactories = Array.isArray(payload.deleted) ? payload.deleted : [];
-      state.damagedFactories = Array.isArray(payload.damaged) ? payload.damaged : [];
-      state.factoriesAbsence = null;
-    } else {
-      throw { status: null, message: "Invalid factories list", detail: "Expected factories list object or JSON array from /api/factories." };
-    }
-    state.factoriesStatus = "loaded";
-    state.factoriesError = null;
-  } catch (err) {
-    state.factories = [];
+function applyFactoriesPayload(payload) {
+  if (Array.isArray(payload)) {
+    state.factories = payload;
     state.deletedFactories = [];
     state.damagedFactories = [];
     state.factoriesAbsence = null;
-    state.factoriesStatus = "error";
-    state.factoriesError = {
-      status: err?.status ?? null,
-      timedOut: Boolean(err?.timedOut),
-      message: err?.message || "Failed to load factories list.",
-      detail: err?.detail || "",
-    };
+  } else if (payload && typeof payload === "object" && isAbsenceObject(payload)) {
+    state.factories = Array.isArray(payload.factories)
+      ? payload.factories
+      : (Array.isArray(payload.records) ? payload.records : []);
+    state.deletedFactories = Array.isArray(payload.deleted) ? payload.deleted : [];
+    state.damagedFactories = Array.isArray(payload.damaged) ? payload.damaged : [];
+    state.factoriesAbsence = payload;
+  } else if (
+    payload
+    && typeof payload === "object"
+    && Array.isArray(payload.factories)
+    && (payload.deleted === undefined || Array.isArray(payload.deleted))
+    && (payload.damaged === undefined || Array.isArray(payload.damaged))
+  ) {
+    state.factories = payload.factories;
+    state.deletedFactories = Array.isArray(payload.deleted) ? payload.deleted : [];
+    state.damagedFactories = Array.isArray(payload.damaged) ? payload.damaged : [];
+    state.factoriesAbsence = null;
+  } else {
+    throw { status: null, message: T.invalid_factories_list, detail: T.expected_factories_list_object_or_json };
+  }
+}
+
+/* One read of the factories list. The first read shows "loading"; a poll patches in place, and when it fails after a good read the
+   last list stays on screen under the existing Stale banner. Reads never overlap: a poll is skipped while one is in flight. */
+async function loadFactoriesList({ poll = false } = {}) {
+  if (state.listInFlight) return;
+  state.listInFlight = true;
+  const hadGoodList = state.factoriesStatus === "loaded";
+  if (!poll) {
+    state.factoriesStatus = "loading";
+    state.factoriesAbsence = null;
+    state.factoriesError = null;
+    state.factoriesStale = null;
+    renderSidebarFactories();
+  }
+  try {
+    const payload = await fetchJsonStrict("/api/factories");
+    applyFactoriesPayload(payload);
+    state.factoriesStatus = "loaded";
+    state.factoriesError = null;
+    state.factoriesStale = null;
+    state.factoriesCheckedAt = new Date().toISOString();
+  } catch (err) {
+    if (poll && hadGoodList) {
+      state.factoriesStatus = "loaded";
+      state.factoriesStale = {
+        lastCheckedAt: state.factoriesCheckedAt,
+        reason: err?.message || T.refresh_failed,
+        detail: err?.detail || "",
+      };
+    } else {
+      state.factories = [];
+      state.deletedFactories = [];
+      state.damagedFactories = [];
+      state.factoriesAbsence = null;
+      state.factoriesStatus = "error";
+      state.factoriesStale = null;
+      state.factoriesError = {
+        status: err?.status ?? null,
+        timedOut: Boolean(err?.timedOut),
+        message: err?.message || T.failed_to_load_factories_list,
+        detail: err?.detail || "",
+      };
+    }
+  } finally {
+    state.listInFlight = false;
   }
   renderSidebarFactories();
   updateChrome();
+  if (state.factoriesStatus === "loaded") {
+    if (state.activeView === "overview" && state.overviewDom && state.overviewDom.factoryId === state.selectedFactoryId) {
+      const rec = selectedFactoryRecord();
+      setTextIfChanged(state.overviewDom.nameEl, rec?.name || state.selectedFactoryId);
+    }
+    if (state.activeView === "work" && state.workDom && state.workDom.factoryId === state.selectedFactoryId) {
+      const ws = state.workDom;
+      const currentVersion = typeof selectedFactoryRecord()?.current_version === "string" ? selectedFactoryRecord().current_version : "";
+      const needed = ws.baseNeedsOpen || Boolean(currentVersion && ws.rows.some((r) => r.bound_version && r.bound_version !== currentVersion));
+      if (needed && !ws.detailsNeeded && !ws.operatorToggled) {
+        ws.lastSetOpen = true;
+        setDetailsOpen(ws.detailsEl, true);
+      }
+      ws.detailsNeeded = needed;
+    }
+  }
   if (state.activeView === "factories") {
     dom.content.setAttribute("aria-busy", "false");
     render("factories", null, null);
-  } else if (state.activeView === "receipts" && !state.receiptReference && state.selectedFactoryId) {
-    render("receipts", null, null);
   }
+  scheduleListPoll();
+}
+
+function listPollSnapshot() {
+  return { scope: "list", hidden: Boolean(document.hidden), inFlight: state.listInFlight, hasPendingTimer: state.listPollTimer !== null };
+}
+
+function clearListPollTimer() {
+  if (state.listPollTimer !== null) {
+    clearTimeout(state.listPollTimer);
+    state.listPollTimer = null;
+  }
+}
+
+/* The same planner the live poll uses, in its "list" scope: eligible whenever the page is visible, on every view. */
+function applyListPollAction(action) {
+  if (!action) return;
+  if (action.cancelTimer || action.action === "cancel-timer") clearListPollTimer();
+  if (action.action === "schedule-timer") {
+    clearListPollTimer();
+    state.listPollTimer = setTimeout(() => {
+      state.listPollTimer = null;
+      applyListPollAction(computeNextPollAction(listPollSnapshot(), { type: "timer-fired" }));
+    }, action.delayMs);
+  } else if (action.action === "fetch-now") {
+    void loadFactoriesList({ poll: true });
+  }
+}
+
+function scheduleListPoll() {
+  applyListPollAction(computeNextPollAction(listPollSnapshot(), { type: "fetch-finished" }));
 }
 
 function buildApiUrlForCurrentState() {
   const f = encodeURIComponent(state.selectedFactoryId);
-  if (state.activeView === "live") return `/api/factories/${f}/live`;
-  if (state.activeView === "inspect") {
+  if (isLiveFamilyView(state.activeView)) return `/api/factories/${f}/live`;
+  if (state.activeView === "definition") {
     const sp = new URLSearchParams();
     if (state.inspectVersion) sp.set("version", state.inspectVersion);
     if (state.inspectNode) sp.set("node", state.inspectNode);
     const qs = sp.toString();
     return `/api/factories/${f}/inspect${qs ? `?${qs}` : ""}`;
   }
-  if (state.activeView === "queue") {
-    return `/api/factories/${f}/queue?filter=${encodeURIComponent(state.queueFilter)}`;
-  }
-  if (state.activeView === "receipts") {
-    if (!state.receiptReference) return null;
-    return `/api/factories/${f}/receipts?${new URLSearchParams({ reference: state.receiptReference })}`;
-  }
-  if (state.activeView === "requests") return `/api/factories/${f}/requests`;
-  if (state.activeView === "proposals") return `/api/factories/${f}/proposals`;
-  if (state.activeView === "metrics") return `/api/factories/${f}/metrics`;
+  if (state.activeView === "work") return `/api/factories/${f}/queue?filter=${encodeURIComponent(state.queueFilter)}`;
+  if (state.activeView === "stats") return `/api/factories/${f}/metrics`;
   return null;
 }
 
@@ -3651,9 +5317,28 @@ function applyLivePollAction(action) {
   }
 }
 
+/* The Overview's timeline reads the queue after each live snapshot; a failed queue read never makes the snapshot stale. */
+async function fetchOverviewQueue(factoryId, data, signal) {
+  if (data?.state === "deleted") {
+    return { factoryId, data: null };
+  }
+  try {
+    const queue = await fetchJsonStrict(`/api/factories/${encodeURIComponent(factoryId)}/queue?filter=all`, signal);
+    return { factoryId, data: matchesSelectedFactory(queue, factoryId) ? queue : null };
+  } catch (err) {
+    if (err && err.name === "AbortError") throw err;
+    return { factoryId, data: null };
+  }
+}
+
+function mountLiveFamilyView(view, data, transition, stale) {
+  if (view === "overview") mountOrPatchOverview(data, transition, stale);
+  else mountOrPatchLiveView(data, transition, stale);
+}
+
 async function fetchLiveView({ isPoll }) {
   if (isPoll && state.liveInFlight) return;
-  if (state.activeView !== "live" || !state.selectedFactoryId) return;
+  if (!isLiveFamilyView(state.activeView) || !state.selectedFactoryId) return;
   const url = buildApiUrlForCurrentState();
   if (!url) return;
 
@@ -3668,11 +5353,14 @@ async function fetchLiveView({ isPoll }) {
   if (state.liveSession.factoryId !== reqFactory) {
     state.liveSession = createLiveSessionState(reqFactory);
     state.liveDom = null;
+    state.overviewDom = null;
+    state.overviewQueue = null;
   }
   if (!isPoll && !state.liveSession.lastGood) {
     state.liveDom = null;
+    state.overviewDom = null;
     dom.content.setAttribute("aria-live", "polite");
-    dom.content.replaceChildren(el("p", "Loading Live Graph…"));
+    dom.content.replaceChildren(el("p", reqView === "overview" ? T.loading(getViewLabel(reqView, reqView)) : T.loading_live_graph));
     dom.content.setAttribute("aria-busy", "true");
   }
 
@@ -3690,10 +5378,15 @@ async function fetchLiveView({ isPoll }) {
       receivedAt: new Date().toISOString(),
     });
     state.liveSession = outcome.session;
+    if (reqView === "overview" && state.liveSession.lastGood && !state.liveSession.stale) {
+      const nextQueue = await fetchOverviewQueue(reqFactory, state.liveSession.lastGood, controller.signal);
+      if (seq !== state.requestSeq || reqFactory !== state.selectedFactoryId || reqView !== state.activeView) return;
+      state.overviewQueue = nextQueue;
+    }
     if (state.liveSession.lastGood) {
-      mountOrPatchLiveView(state.liveSession.lastGood, outcome.transition, state.liveSession.stale);
+      mountLiveFamilyView(reqView, state.liveSession.lastGood, outcome.transition, state.liveSession.stale);
     } else if (state.liveSession.error) {
-      render("live", null, state.liveSession.error);
+      render(reqView, null, state.liveSession.error);
     }
   } catch (err) {
     if (err && err.name === "AbortError") return;
@@ -3711,9 +5404,9 @@ async function fetchLiveView({ isPoll }) {
       state.selectedGraphNodeId = "";
     }
     if (state.liveSession.lastGood) {
-      mountOrPatchLiveView(state.liveSession.lastGood, outcome.transition, state.liveSession.stale);
+      mountLiveFamilyView(reqView, state.liveSession.lastGood, outcome.transition, state.liveSession.stale);
     } else if (state.liveSession.error) {
-      render("live", null, state.liveSession.error);
+      render(reqView, null, state.liveSession.error);
     }
   } finally {
     if (seq === state.requestSeq) {
@@ -3727,11 +5420,40 @@ async function fetchLiveView({ isPoll }) {
   }
 }
 
+/* Requests and Proposals are read together; one failing section shows its own error and never hides the other. */
+async function fetchNeedsYouSections(factoryId, signal) {
+  const read = async (path) => {
+    try {
+      const data = await fetchJsonStrict(`/api/factories/${encodeURIComponent(factoryId)}/${path}`, signal);
+      if (matchesSelectedFactory(data, factoryId)) return { data };
+      return {
+        error: {
+          status: null,
+          title: T.response_did_not_match_the_selected_fa,
+          detail: T.expected_factory_but_received(factoryId, typeof data?.factory_id === "string" ? data.factory_id : T.missing_2),
+        },
+      };
+    } catch (err) {
+      if (err && err.name === "AbortError") throw err;
+      return {
+        error: {
+          status: err?.status || null,
+          title: err?.message || T.snapshot_request_failed,
+          detail: err?.detail || T.unable_to_fetch_snapshot_evidence_from,
+        },
+      };
+    }
+  };
+  const [requests, proposals] = await Promise.all([read("requests"), read("proposals")]);
+  return { requests, proposals };
+}
+
 async function loadCurrentView() {
   clearPollTimer();
+  abortReceiptRequests();
   const reqFactory = state.selectedFactoryId;
   const reqView = state.activeView;
-  if (reqView !== "live" || !state.liveDom || state.liveDom.factoryId !== reqFactory) {
+  if (reqView !== "graph" || !state.liveDom || state.liveDom.factoryId !== reqFactory) {
     abortOutputRequest();
   }
   if (state.controller) {
@@ -3743,13 +5465,15 @@ async function loadCurrentView() {
   updateChrome();
   renderSidebarFactories();
 
-  if (reqView === "live" && reqFactory) {
+  if (isLiveFamilyView(reqView) && reqFactory) {
     await fetchLiveView({ isPoll: false });
     return;
   }
 
   state.liveSession = createLiveSessionState("");
   state.liveDom = null;
+  state.workDom = null;
+  state.overviewDom = null;
   const seq = ++state.requestSeq;
 
   if (reqView === "factories") {
@@ -3763,8 +5487,8 @@ async function loadCurrentView() {
     return;
   }
 
-  const url = buildApiUrlForCurrentState();
-  if (!url) {
+  const url = reqView === "needs-you" ? "" : buildApiUrlForCurrentState();
+  if (!url && reqView !== "needs-you") {
     dom.content.setAttribute("aria-busy", "false");
     render(reqView, null, null);
     return;
@@ -3772,19 +5496,25 @@ async function loadCurrentView() {
 
   /* Clear previous factory/view DOM immediately before fetching */
   dom.content.setAttribute("aria-live", "polite");
-  dom.content.replaceChildren(el("p", `Loading ${getViewLabel(reqView, reqView)}…`));
+  dom.content.replaceChildren(el("p", T.loading(getViewLabel(reqView, reqView))));
   dom.content.setAttribute("aria-busy", "true");
 
   const controller = new AbortController();
   state.controller = controller;
   try {
+    if (reqView === "needs-you") {
+      const sections = await fetchNeedsYouSections(reqFactory, controller.signal);
+      if (seq !== state.requestSeq || reqFactory !== state.selectedFactoryId || reqView !== state.activeView) return;
+      render(reqView, sections, null);
+      return;
+    }
     const data = await fetchJsonStrict(url, controller.signal);
     if (seq !== state.requestSeq || reqFactory !== state.selectedFactoryId || reqView !== state.activeView) return;
     if (!matchesSelectedFactory(data, reqFactory)) {
       render(reqView, null, {
         status: null,
-        title: "Response did not match the selected factory",
-        detail: `Expected factory "${reqFactory}" but received "${typeof data?.factory_id === "string" ? data.factory_id : "missing"}".`,
+        title: T.response_did_not_match_the_selected_fa,
+        detail: T.expected_factory_but_received(reqFactory, typeof data?.factory_id === "string" ? data.factory_id : T.missing_2),
       });
       return;
     }
@@ -3794,8 +5524,8 @@ async function loadCurrentView() {
     if (seq !== state.requestSeq || reqFactory !== state.selectedFactoryId || reqView !== state.activeView) return;
     render(reqView, null, {
       status: err?.status || null,
-      title: err?.message || "Snapshot request failed",
-      detail: err?.detail || "Unable to fetch snapshot evidence from the local viewer.",
+      title: err?.message || T.snapshot_request_failed,
+      detail: err?.detail || T.unable_to_fetch_snapshot_evidence_from,
     });
   } finally {
     if (seq === state.requestSeq) {
@@ -3806,6 +5536,14 @@ async function loadCurrentView() {
 }
 
 function applyUrlParams(search) {
+  /* A retired ?view= value is replaced in place (not pushed), so Back never returns to it. */
+  const redirected = redirectLegacySearch(search);
+  if (redirected !== null) {
+    search = redirected;
+    if (window.history && typeof window.history.replaceState === "function") {
+      window.history.replaceState(null, "", `${window.location.pathname}${redirected}${window.location.hash || ""}`);
+    }
+  }
   const sp = new URLSearchParams(search);
   const facParam = sp.get("factory") || "";
   const prevFactory = state.selectedFactoryId;
@@ -3816,15 +5554,17 @@ function applyUrlParams(search) {
   if (VALID_VIEWS.has(viewParam)) {
     state.activeView = viewParam;
   } else {
-    state.activeView = state.selectedFactoryId ? "live" : "factories";
+    state.activeView = state.selectedFactoryId ? "overview" : "factories";
   }
 
-  if (state.selectedFactoryId !== prevFactory || state.activeView !== "live" || prevView !== state.activeView) {
+  if (state.selectedFactoryId !== prevFactory || !isLiveFamilyView(state.activeView) || prevView !== state.activeView) {
     clearPollTimer();
     state.selectedGraphNodeId = state.selectedFactoryId !== prevFactory ? "" : state.selectedGraphNodeId;
-    if (state.selectedFactoryId !== prevFactory || state.activeView !== "live") {
-      state.liveSession = createLiveSessionState(state.activeView === "live" ? state.selectedFactoryId : "");
+    if (state.selectedFactoryId !== prevFactory || !isLiveFamilyView(state.activeView) || prevView !== state.activeView) {
+      state.liveSession = createLiveSessionState(isLiveFamilyView(state.activeView) ? state.selectedFactoryId : "");
       state.liveDom = null;
+      state.overviewDom = null;
+      state.overviewQueue = null;
     }
   }
 
@@ -3861,6 +5601,7 @@ function initEventHandlers() {
         return;
       }
       e.preventDefault();
+      if (dom.sidebar?.contains(tab) && isNarrowViewport()) setDrawerOpen(false, "main");
       navigateToUrl(href, true);
     });
   }
@@ -3925,6 +5666,7 @@ function initEventHandlers() {
       hidden: Boolean(document.hidden),
     });
     applyLivePollAction(action);
+    applyListPollAction(computeNextPollAction(listPollSnapshot(), { type: "visibility-change", hidden: Boolean(document.hidden) }));
   });
 }
 

@@ -7,7 +7,7 @@ import {
   type ResolvedRunObservations,
 } from "./attempt-resolution.ts";
 import { headSummary, nodeLink, type TypedAbsence } from "./inspect.ts";
-import { deletionMarkerFields } from "./sanitize.ts";
+import { deletionMarkerFields, sanitizeOperatorText } from "./sanitize.ts";
 
 export { assertRegularFileIfExists };
 
@@ -76,10 +76,17 @@ function projectGraph(
       finalized: Boolean(obs.finalized),
       ...(obs.last_verdict ? { last_verdict: obs.last_verdict } : {}),
     } : undefined;
+    const isCommand = node.kind === "command" || ("kind" in entry && entry.kind === "command");
+    const isDelegate = node.kind === "delegate" || ("kind" in entry && entry.kind === "delegate");
+    const agentEntry = (isCommand || isDelegate) ? undefined : (entry as Exclude<typeof entry, { kind: "command" | "delegate" }>);
+    const nodeModel = agentEntry && typeof agentEntry.model === "string" && agentEntry.model.trim()
+      ? sanitizeOperatorText(agentEntry.model.trim(), 256, blockedPaths)
+      : undefined;
     const attemptIdForLive = obs.corrupt_or_unverified ? undefined : obs.attempt_id;
     return {
       id: node.node_id,
       kind: node.kind ?? "agent",
+      ...(nodeModel ? { model: nodeModel } : {}),
       ...(attemptIdForLive !== undefined ? { attempt_id: attemptIdForLive } : {}),
       status: obs.status,
       status_text: obs.status_text,
@@ -238,7 +245,7 @@ export function liveSnapshot(
       const baseFields = {
         ...base,
         state: outcome.terminal ? "ended" : "running",
-        run: { run_id: attempt.task_id, attempt_id: attempt.attempt_id, bound_version: attempt.bound_version },
+        run: { run_id: attempt.task_id, attempt_id: attempt.attempt_id, bound_version: attempt.bound_version, ...(attempt.release_authorized_at ? { started_at: attempt.release_authorized_at } : {}) },
         graph,
         outcome: outcome.state,
         settlement: attempt.settlement?.execution_settlement.state ?? "unsettled",
@@ -294,7 +301,7 @@ export function liveSnapshot(
       ...base,
       state: "ended",
       ...endedHeadExtras(head_status, head, baseReason),
-      run: { run_id: ended.task_id, attempt_id: ended.attempt_id, bound_version: ended.bound_version },
+      run: { run_id: ended.task_id, attempt_id: ended.attempt_id, bound_version: ended.bound_version, ...(ended.release_authorized_at ? { started_at: ended.release_authorized_at } : {}) },
       graph: {
         evidence: "not applicable" as const,
         absence: "not applicable" as const,

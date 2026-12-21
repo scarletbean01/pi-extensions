@@ -29,6 +29,8 @@ export interface ManualAcceptanceFixture {
 		gammaUncertain: string;
 		deltaUnmanaged: string;
 		epsilonVersions: string;
+		zetaIdle: string;
+		etaDeleted: string;
 	};
 	references: {
 		alphaSettled: string;
@@ -36,6 +38,7 @@ export interface ManualAcceptanceFixture {
 		betaReserved: string;
 		gammaContradictory: string;
 		epsilonDamagedBound: string;
+		zetaPastResult: string;
 	};
 	run: {
 		taskId: string;
@@ -681,6 +684,45 @@ export async function createManualAcceptanceFixture(
 		dmgDb.close();
 	}
 
+	// 7. zeta-idle: clean managed factory with a past finished (discarded) result and nothing queued or running.
+	const idleCwd = join(root, "project-zeta-idle");
+	mkdirSync(join(idleCwd, ".pi", "agents"), { recursive: true });
+	mkdirSync(join(idleCwd, "extensions"), { recursive: true });
+	writeFileSync(join(idleCwd, ".pi", "agents", "builder.md"), "---\nname: builder\ntools: read,bash\n---\nFixture persona builder\n");
+	writeFileSync(join(idleCwd, "extensions", "coms.ts"), "export default function () {}\n");
+	const zetaDraft: GenerateRequest = {
+		project_cwd: idleCwd,
+		topology: "graph",
+		task: "SENTINEL_MANUAL_ZETA_PROMPT",
+		agents: [{ node_id: "idle_step", persona: "builder", sub_task: "SENTINEL_MANUAL_ZETA_SUB" }],
+	};
+	const zeta = ops({ action: "publish", name: "zeta-idle", draft: zetaDraft, sessionModel });
+	const authZeta = createManagerAuthority({ pi_session_id: "manual-zeta" });
+	ops({ action: "resume", factory_id: zeta.factory_id, authority: authZeta });
+	const zetaPast = ops({ action: "submit", factory_id: zeta.factory_id, authority: authZeta, reference: "ref-zeta-discarded", brief: "SENTINEL_MANUAL_ZETA_BRIEF" });
+	await ops({ action: "discard", factory_id: zeta.factory_id, input_id: zetaPast.input_id, authority: authZeta, confirm: async () => true });
+	checkAborted();
+	revokeManagerAuthority(authZeta);
+
+	// 8. eta-deleted: retired through the real factory deletion path.
+	const deletedCwd = join(root, "project-eta-deleted");
+	mkdirSync(join(deletedCwd, ".pi", "agents"), { recursive: true });
+	mkdirSync(join(deletedCwd, "extensions"), { recursive: true });
+	writeFileSync(join(deletedCwd, ".pi", "agents", "builder.md"), "---\nname: builder\ntools: read,bash\n---\nFixture persona builder\n");
+	writeFileSync(join(deletedCwd, "extensions", "coms.ts"), "export default function () {}\n");
+	const etaDraft: GenerateRequest = {
+		project_cwd: deletedCwd,
+		topology: "graph",
+		task: "SENTINEL_MANUAL_ETA_PROMPT",
+		agents: [{ node_id: "eta_step", persona: "builder", sub_task: "SENTINEL_MANUAL_ETA_SUB" }],
+	};
+	const eta = ops({ action: "publish", name: "eta-deleted", draft: etaDraft, sessionModel });
+	const authEta = createManagerAuthority({ pi_session_id: "manual-eta", pi_session_file: join(root, "SENTINEL_MANUAL_ETA_SESSION_FILE.jsonl") });
+	ops({ action: "resume", factory_id: eta.factory_id, authority: authEta });
+	await ops({ action: "delete", factory_id: eta.factory_id, authority: authEta, confirm: async () => true });
+	checkAborted();
+	revokeManagerAuthority(authEta);
+
 	const sentinels = [
 		"SENTINEL_MANUAL_PROMPT_V1",
 		"SENTINEL_MANUAL_PROMPT_V2",
@@ -718,12 +760,20 @@ export async function createManualAcceptanceFixture(
 		"SENTINEL_MANUAL_EPS_SUB2",
 		"SENTINEL_MANUAL_EPS_SUB4",
 		"SENTINEL_MANUAL_EPS_BRIEF_V2",
+		"SENTINEL_MANUAL_ZETA_PROMPT",
+		"SENTINEL_MANUAL_ZETA_SUB",
+		"SENTINEL_MANUAL_ZETA_BRIEF",
+		"SENTINEL_MANUAL_ETA_PROMPT",
+		"SENTINEL_MANUAL_ETA_SUB",
+		"SENTINEL_MANUAL_ETA_SESSION_FILE.jsonl",
 		root,
 		cwd,
 		outputCwd,
 		betaCwd,
 		gammaCwd,
 		epsCwd,
+		idleCwd,
+		deletedCwd,
 		home,
 	];
 
@@ -741,6 +791,8 @@ export async function createManualAcceptanceFixture(
 			gammaUncertain: gamma.factory_id,
 			deltaUnmanaged: delta.factory_id,
 			epsilonVersions: epsilon.factory_id,
+			zetaIdle: zeta.factory_id,
+			etaDeleted: eta.factory_id,
 		},
 		references: {
 			alphaSettled: "ref-alpha-v1",
@@ -748,6 +800,7 @@ export async function createManualAcceptanceFixture(
 			betaReserved: "ref-beta-reserved",
 			gammaContradictory: "ref-gamma-contradictory",
 			epsilonDamagedBound: "ref-eps-v2",
+			zetaPastResult: "ref-zeta-discarded",
 		},
 		run: {
 			taskId: runV2.task_id,
@@ -964,13 +1017,19 @@ async function runCli() {
 		console.log(`Factory Viewer (isolated temp fixture): ${viewer.url}`);
 		console.log(`PID: ${process.pid}`);
 		console.log(`Temp root (deleted on exit): ${fixture.root}`);
-		console.log(`  Scenario 1/4/5 (alpha, v2 running / v3 current): ${viewer.url}/?factory=${fixture.factories.alphaLiveV2}&view=live`);
-		console.log(`  Attempt output (review history and commands):    ${viewer.url}/?factory=${fixture.factories.attemptOutput}&view=live`);
-		console.log(`  Scenario 2a    (beta, reserved/blocked):         ${viewer.url}/?factory=${fixture.factories.betaUnreleased}&view=live`);
-		console.log(`  Scenario 2b/3  (gamma, contradictory/uncertain): ${viewer.url}/?factory=${fixture.factories.gammaUncertain}&view=live`);
-		console.log(`  Scenario 3/4   (delta, unmanaged/blocked):       ${viewer.url}/?factory=${fixture.factories.deltaUnmanaged}&view=live`);
-		console.log(`  Inspect/Queue  (epsilon, v2 damaged, v3<-v1):    ${viewer.url}/?factory=${fixture.factories.epsilonVersions}&view=inspect&version=v3`);
-		console.log(`  Receipt lookup (alpha settled v1):               ${viewer.url}/?factory=${fixture.factories.alphaLiveV2}&view=receipts&reference=${fixture.references.alphaSettled}`);
+		console.log(`  Overview       (alpha, running v2/v3):           ${viewer.url}/?factory=${fixture.factories.alphaLiveV2}&view=overview`);
+		console.log(`  Overview       (zeta, idle w/ past result):      ${viewer.url}/?factory=${fixture.factories.zetaIdle}&view=overview`);
+		console.log(`  Overview       (eta, permanently deleted):       ${viewer.url}/?factory=${fixture.factories.etaDeleted}&view=overview`);
+		console.log(`  Needs you      (alpha, requests/proposals):      ${viewer.url}/?factory=${fixture.factories.alphaLiveV2}&view=needs-you`);
+		console.log(`  Stats          (alpha, tiles/charts/Evidence):   ${viewer.url}/?factory=${fixture.factories.alphaLiveV2}&view=stats`);
+		console.log(`  Scenario 1/4/5 (alpha, v2 running / v3 current): ${viewer.url}/?factory=${fixture.factories.alphaLiveV2}&view=graph`);
+		console.log(`  Attempt output (review history and commands):    ${viewer.url}/?factory=${fixture.factories.attemptOutput}&view=graph`);
+		console.log(`  Scenario 2a    (beta, reserved/blocked):         ${viewer.url}/?factory=${fixture.factories.betaUnreleased}&view=graph`);
+		console.log(`  Scenario 2b/3  (gamma, contradictory/uncertain): ${viewer.url}/?factory=${fixture.factories.gammaUncertain}&view=graph`);
+		console.log(`  Scenario 3/4   (delta, unmanaged/blocked):       ${viewer.url}/?factory=${fixture.factories.deltaUnmanaged}&view=graph`);
+		console.log(`  Definition/Work (epsilon, v2 damaged, v3<-v1):   ${viewer.url}/?factory=${fixture.factories.epsilonVersions}&view=definition&version=v3`);
+		console.log(`  Receipt lookup (alpha settled v1, Work tab):     ${viewer.url}/?factory=${fixture.factories.alphaLiveV2}&view=work&reference=${fixture.references.alphaSettled}`);
+		console.log(`  Legacy redirect (old ?view=receipts -> work):    ${viewer.url}/?factory=${fixture.factories.alphaLiveV2}&view=receipts&reference=${fixture.references.alphaSettled}`);
 		console.log(`  Scenario 5 trigger (when ready):                 kill -USR1 ${process.pid}${process.stdin.isTTY ? " (or press Enter here)" : ""}`);
 
 		if (advanceLiveAfterMs !== null) {

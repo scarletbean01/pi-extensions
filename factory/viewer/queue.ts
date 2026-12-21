@@ -1,11 +1,27 @@
 import { deriveRunOutcome } from "../queue.ts";
 import type { AttemptSummary, InputReceipt, Inspection } from "../operations.ts";
-import { DISPOSITION_EXPLANATIONS, headSummary, type TypedAbsence } from "./inspect.ts";
+import { DISPOSITION_EXPLANATIONS, headSummary, summarizeAttention, type TypedAbsence } from "./inspect.ts";
 import { deletionMarkerFields } from "./sanitize.ts";
 
 export type QueueFilter = "open" | "all";
 
 const FINISHED_DISPOSITIONS = new Set<string>(["settled", "discarded", "cleared"]);
+
+/** Run results the Overview can word plainly; anything else is reported as uncertain rather than echoed. */
+const KNOWN_RUN_OUTCOMES = new Set<string>(["succeeded", "partial", "failed", "cancelled", "blocked", "skipped", "incomplete", "running", "uncertain", "needs_attention", "error"]);
+
+function boundedRunOutcome(attempt: AttemptSummary | undefined): string | undefined {
+	const outcome = deriveRunOutcome(attempt ? normalizeAttemptForOutcome(attempt) : attempt);
+	if (!outcome) return undefined;
+	return KNOWN_RUN_OUTCOMES.has(outcome) ? outcome : "uncertain";
+}
+
+/** When a finished input ended: its settlement or clearance time, else its attempt's last update. */
+function finishedAt(attempt: AttemptSummary | undefined): string | undefined {
+	if (!attempt) return undefined;
+	const at = attempt.settlement?.settled_at ?? attempt.clearance?.cleared_at ?? attempt.updated_at;
+	return typeof at === "string" && at ? at : undefined;
+}
 
 const ATTEMPT_STATE_EXPLANATIONS: Record<string, string> = {
 	reserved: "Launch reserved capacity and is preparing to release.",
@@ -80,6 +96,8 @@ export function queueSnapshot(
 		const uncertain = attemptUncertain
 			|| boundDamaged
 			|| missingAttemptForFinished;
+		const runOutcome = boundedRunOutcome(entry.attempt);
+		const endedAt = FINISHED_DISPOSITIONS.has(entry.disposition) ? finishedAt(entry.attempt) : undefined;
 		return {
 			input_id: entry.input_id,
 			reference: entry.reference,
@@ -90,6 +108,8 @@ export function queueSnapshot(
 			disposition_explanation: DISPOSITION_EXPLANATIONS[entry.disposition],
 			uncertain,
 			accepted_at: entry.accepted_at,
+			...(runOutcome ? { run_outcome: runOutcome } : {}),
+			...(endedAt ? { finished_at: endedAt } : {}),
 			is_head: inspection.head_status.input_id === entry.input_id,
 			...receiptLinks(factoryId, entry.reference),
 		};
@@ -133,6 +153,8 @@ export function queueSnapshot(
 		...(absence ? { absence } : {}),
 		explanation,
 		head_status: headSummary(inspection.head_status, inspection),
+		/* The Overview's Attention list reads the same items Inspect reports, so it needs no further request. */
+		attention: summarizeAttention(inspection, factoryId),
 	};
 }
 

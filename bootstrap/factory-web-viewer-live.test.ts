@@ -65,7 +65,8 @@ test("closed-manager HTTP views follow the verified v2 run, not v3, without chan
       const live = await snapshot(`${factoryURL}/live`);
       assert.equal(live.state, "running");
       assert.ok(Number.isFinite(Date.parse(live.checked_at)));
-      assert.deepEqual(live.run, { run_id: run.task_id, attempt_id: run.attempt_id, bound_version: "v2" });
+      assert.deepEqual(live.run, { run_id: run.task_id, attempt_id: run.attempt_id, bound_version: "v2", started_at: live.run.started_at });
+      assert.ok(!Number.isNaN(Date.parse(live.run.started_at)), "the run reports when its launch was released");
       assert.equal(live.current_version, "v3");
       assert.deepEqual(live.graph.nodes.map((node: { id: string }) => node.id), ["left", "right", "merge"]);
       assert.deepEqual(live.graph.edges.map(({ from, to }: { from: string; to: string }) => [from, to]), [["left", "merge"], ["right", "merge"]]);
@@ -269,7 +270,8 @@ test("Live Graph projects bound-version topology, joins, feedback edges, current
       assert.equal(live.factory_id, fac.factory_id);
       assert.equal(live.state, "running");
       assert.equal(live.current_version, "v4");
-      assert.deepEqual(live.run, { run_id: launched.task_id, attempt_id: launched.attempt_id, bound_version: "v2" });
+      assert.deepEqual(live.run, { run_id: launched.task_id, attempt_id: launched.attempt_id, bound_version: "v2", started_at: live.run.started_at });
+      assert.ok(!Number.isNaN(Date.parse(live.run.started_at)), "the run reports when its launch was released");
       assert.equal(live.graph.evidence, "available");
       assert.equal(live.graph.bound_version, "v2");
       assert.equal(live.graph.topology, "graph");
@@ -364,7 +366,8 @@ test("Live Graph projects bound-version topology, joins, feedback edges, current
       const otherLive = JSON.parse(otherText);
       assert.equal(otherLive.factory_id, otherFac.factory_id);
       assert.equal(otherLive.state, "running");
-      assert.deepEqual(otherLive.run, { run_id: otherLaunched.task_id, attempt_id: otherLaunched.attempt_id, bound_version: "v1" });
+      assert.deepEqual(otherLive.run, { run_id: otherLaunched.task_id, attempt_id: otherLaunched.attempt_id, bound_version: "v1", started_at: otherLive.run.started_at });
+      assert.ok(!Number.isNaN(Date.parse(otherLive.run.started_at)), "the run reports when its launch was released");
       assert.deepEqual(otherLive.graph.nodes.map((n: any) => n.id), ["other_alpha", "other_beta"]);
       assert.deepEqual(otherLive.graph.edges.map((e: any) => [e.from, e.to]), [["other_alpha", "other_beta"]]);
     },
@@ -938,7 +941,8 @@ test("Live Graph reports graph.absence as not applicable for a settled historica
       assert.equal(res.status, 200);
       const live = await res.json() as any;
       assert.equal(live.state, "ended");
-      assert.deepEqual(live.run, { run_id: launched.task_id, attempt_id: launched.attempt_id, bound_version: "v1" });
+      assert.deepEqual(live.run, { run_id: launched.task_id, attempt_id: launched.attempt_id, bound_version: "v1", started_at: live.run.started_at });
+      assert.ok(!Number.isNaN(Date.parse(live.run.started_at)), "the run reports when its launch was released");
       assert.equal(live.outcome, "succeeded");
       assert.equal(live.settlement, "settled");
       assert.equal(live.capacity_release, "released");
@@ -1789,7 +1793,8 @@ test("Live Graph liveSnapshot guards cover unreleased uncertainty, multiple acti
       async viewer => {
         const live = await (await fetch(`${viewer.url}/api/factories/${fac.factory_id}/live`)).json() as any;
         assert.equal(live.state, "running");
-        assert.deepEqual(live.run, { run_id: run2.task_id, attempt_id: run2.attempt_id, bound_version: "v2" });
+        assert.deepEqual(live.run, { run_id: run2.task_id, attempt_id: run2.attempt_id, bound_version: "v2", started_at: live.run.started_at });
+      assert.ok(!Number.isNaN(Date.parse(live.run.started_at)), "the run reports when its launch was released");
         assert.equal(live.graph.bound_version, "v2");
         assert.deepEqual(live.graph.nodes.map((n: any) => n.id), ["new_step"]);
       },
@@ -2707,7 +2712,8 @@ test("Ticket 05: Live state covers closed set (idle, waiting, blocked, running, 
       async viewer => {
         const live = assertLiveShape(await (await fetch(`${viewer.url}/api/factories/${fac.factory_id}/live`)).text(), "running");
         assert.equal(live.state, "running");
-        assert.deepEqual(live.run, { run_id: run1.task_id, attempt_id: run1.attempt_id, bound_version: "v1" });
+        assert.deepEqual(live.run, { run_id: run1.task_id, attempt_id: run1.attempt_id, bound_version: "v1", started_at: live.run.started_at });
+      assert.ok(!Number.isNaN(Date.parse(live.run.started_at)), "the run reports when its launch was released");
         assert.equal(live.outcome, "incomplete");
         assert.equal(live.settlement, "unsettled");
         assert.equal(live.capacity_release, "held");
@@ -2742,7 +2748,8 @@ test("Ticket 05: Live state covers closed set (idle, waiting, blocked, running, 
         const live = assertLiveShape(await (await fetch(`${viewer.url}/api/factories/${fac.factory_id}/live`)).text(), "ended held");
         assert.equal(live.state, "ended");
         assert.notEqual(live.state, "running");
-        assert.deepEqual(live.run, { run_id: run1.task_id, attempt_id: run1.attempt_id, bound_version: "v1" });
+        assert.deepEqual(live.run, { run_id: run1.task_id, attempt_id: run1.attempt_id, bound_version: "v1", started_at: live.run.started_at });
+      assert.ok(!Number.isNaN(Date.parse(live.run.started_at)), "the run reports when its launch was released");
         assert.equal(live.outcome, "failed");
         assert.equal(live.settlement, "unsettled");
         assert.equal(live.capacity_release, "held");
@@ -2783,7 +2790,8 @@ test("Ticket 05: Live state covers closed set (idle, waiting, blocked, running, 
       async viewer => {
         const live = assertLiveShape(await (await fetch(`${viewer.url}/api/factories/${fac.factory_id}/live`)).text(), "ended settled");
         assert.equal(live.state, "ended");
-        assert.deepEqual(live.run, { run_id: run1.task_id, attempt_id: run1.attempt_id, bound_version: "v1" });
+        assert.deepEqual(live.run, { run_id: run1.task_id, attempt_id: run1.attempt_id, bound_version: "v1", started_at: live.run.started_at });
+      assert.ok(!Number.isNaN(Date.parse(live.run.started_at)), "the run reports when its launch was released");
         assert.equal(live.outcome, "failed");
         assert.equal(live.settlement, "settled");
         assert.equal(live.capacity_release, "released");
@@ -2803,7 +2811,8 @@ test("Ticket 05: Live state covers closed set (idle, waiting, blocked, running, 
       async viewer => {
         const live = assertLiveShape(await (await fetch(`${viewer.url}/api/factories/${fac.factory_id}/live`)).text(), "ended with queued next");
         assert.equal(live.state, "ended");
-        assert.deepEqual(live.run, { run_id: run1.task_id, attempt_id: run1.attempt_id, bound_version: "v1" });
+        assert.deepEqual(live.run, { run_id: run1.task_id, attempt_id: run1.attempt_id, bound_version: "v1", started_at: live.run.started_at });
+      assert.ok(!Number.isNaN(Date.parse(live.run.started_at)), "the run reports when its launch was released");
         assert.equal(live.outcome, "failed");
         assert.equal(live.settlement, "settled");
         assert.equal(live.capacity_release, "released");
@@ -2924,7 +2933,8 @@ test("Ticket 05: Live state covers closed set (idle, waiting, blocked, running, 
       async viewer => {
         const live = assertLiveShape(await (await fetch(`${viewer.url}/api/factories/${fac.factory_id}/live`)).text(), "run2 released");
         assert.equal(live.state, "running");
-        assert.deepEqual(live.run, { run_id: run2.task_id, attempt_id: run2.attempt_id, bound_version: "v1" });
+        assert.deepEqual(live.run, { run_id: run2.task_id, attempt_id: run2.attempt_id, bound_version: "v1", started_at: live.run.started_at });
+      assert.ok(!Number.isNaN(Date.parse(live.run.started_at)), "the run reports when its launch was released");
         assert.notEqual(live.run.run_id, run1.task_id);
         assert.equal(live.settlement, "unsettled");
         assert.equal(live.capacity_release, "held");
@@ -3035,7 +3045,8 @@ test("Ticket 05: Live state covers closed set (idle, waiting, blocked, running, 
         assert.equal(text.includes("PRIVATE_"), false);
         const live = JSON.parse(text);
         assert.equal(live.state, "ended");
-        assert.deepEqual(live.run, { run_id: cRun.task_id, attempt_id: cRun.attempt_id, bound_version: "v1" });
+        assert.deepEqual(live.run, { run_id: cRun.task_id, attempt_id: cRun.attempt_id, bound_version: "v1", started_at: live.run.started_at });
+      assert.ok(!Number.isNaN(Date.parse(live.run.started_at)), "the run reports when its launch was released");
         assert.equal(live.outcome, "failed");
         assert.equal(live.settlement, "unknown");
         assert.equal(live.capacity_release, "released");
@@ -3818,6 +3829,60 @@ test("Fix round 1 (non-blocking): /live graph feedback_edges includes reject_exi
       assert.deepEqual(live.graph.feedback_edges[0].reject_exit_codes, [1, 2]);
       const gateNode = live.graph.nodes.find((n: any) => n.id === "gate")!;
       assert.equal(gateNode.kind, "command");
+    },
+  );
+});
+
+test("SF-1: /live projects sanitized model on standard Pi agent nodes only and leaks no other definition fields", async t => {
+  const f = serviceFixture(t, ["builder"]);
+  const statePath = join(f.root, "factories.sqlite");
+  const coordinationPath = join(f.root, "factory-coordination.sqlite");
+  const viewerEnv = { PATH: join(f.root, "bin"), PI_BOOTSTRAP_STATE_DIR: f.stateDir };
+  const ops = factoryOperations(statePath, f.service, { coordinationPath });
+  const sentinelTask = "SENTINEL_LIVE_TASK_PROMPT_DO_NOT_LEAK";
+  const sentinelSub = "SENTINEL_LIVE_SUBTASK_DO_NOT_LEAK";
+  const draft: GenerateRequest = {
+    project_cwd: f.cwd,
+    topology: "graph",
+    task: sentinelTask,
+    agents: [
+      { node_id: "build", persona: "builder", sub_task: sentinelSub },
+      {
+        kind: "command",
+        node_id: "gate",
+        depends_on: ["build"],
+        command: process.execPath,
+        args: ["-e", "process.exit(0)"],
+      },
+    ],
+  };
+  const sessionModel = { provider: "test-provider", id: "claude-sonnet-4", thinkingLevel: "medium" as const };
+  const fac = ops({ action: "publish", name: "agent-model-live", draft, sessionModel });
+  const auth = createManagerAuthority({ pi_session_id: "s-agent-model" });
+  ops({ action: "resume", factory_id: fac.factory_id, authority: auth });
+  ops({ action: "submit", factory_id: fac.factory_id, authority: auth, reference: "r-model", brief: "SENTINEL_LIVE_BRIEF_DO_NOT_LEAK" });
+  await ops({ action: "launch", factory_id: fac.factory_id, authority: auth });
+  revokeManagerAuthority(auth);
+
+  await verifyReadOnlyViewer(
+    { stateDirs: f.root, viewerOptions: { statePath, coordinationPath, env: viewerEnv, home: f.home } },
+    async viewer => {
+      const res = await fetch(`${viewer.url}/api/factories/${fac.factory_id}/live`);
+      const raw = await res.text();
+      assert.equal(res.status, 200);
+      for (const s of [sentinelTask, sentinelSub, "SENTINEL_LIVE_BRIEF_DO_NOT_LEAK", "builder.md", f.cwd, f.home]) {
+        assert.equal(raw.includes(s), false, `/live leaked sentinel ${s}`);
+      }
+      const live = JSON.parse(raw) as any;
+      const buildNode = live.graph.nodes.find((n: any) => n.id === "build")!;
+      const gateNode = live.graph.nodes.find((n: any) => n.id === "gate")!;
+      assert.equal(buildNode.kind, "agent");
+      assert.equal(buildNode.model, "test-provider/claude-sonnet-4");
+      assert.equal(Object.hasOwn(gateNode, "model"), false, "command nodes must not emit model");
+      const allowedKeys = new Set(["id", "kind", "model", "attempt_id", "status", "status_text", "reason", "parked", "join", "current_attempt", "configuration_url", "configuration_link", "steering"]);
+      for (const k of Object.keys(buildNode)) {
+        assert.equal(allowedKeys.has(k), true, `unexpected graph node key: ${k}`);
+      }
     },
   );
 });

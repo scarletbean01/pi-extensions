@@ -495,6 +495,10 @@ function parseViewerSourceContract(rootDir = repoRoot) {
 	assert.ok(pollMatch, "Could not parse LIVE_POLL_INTERVAL_MS from factory/viewer/assets/safe.js");
 	const pollIntervalMs = Number(pollMatch[1]);
 
+	const listPollMatch = /const LIST_POLL_INTERVAL_MS = (\d+);/.exec(viewerSafeSrc);
+	assert.ok(listPollMatch, "Could not parse LIST_POLL_INTERVAL_MS from factory/viewer/assets/safe.js");
+	const listPollIntervalMs = Number(listPollMatch[1]);
+
 	const timeoutMatch = /const FETCH_TIMEOUT_MS = (\d+);/.exec(viewerAppSrc);
 	assert.ok(timeoutMatch, "Could not parse FETCH_TIMEOUT_MS from factory/viewer/assets/app.js");
 	const fetchTimeoutMs = Number(timeoutMatch[1]);
@@ -540,6 +544,7 @@ function parseViewerSourceContract(rootDir = repoRoot) {
 
 	return {
 		pollIntervalMs,
+		listPollIntervalMs,
 		fetchTimeoutMs,
 		defaultHost,
 		hostRejectStatus,
@@ -560,6 +565,7 @@ function parseViewerSourceContract(rootDir = repoRoot) {
 export function assertViewerDocMatchesSource(docText: string, docPath = viewerDocPath, rootDir = repoRoot) {
 	const spec = parseViewerSourceContract(rootDir);
 	const pollSeconds = spec.pollIntervalMs / 1000;
+	const listPollSeconds = spec.listPollIntervalMs / 1000;
 	const timeoutSeconds = spec.fetchTimeoutMs / 1000;
 
 	// 1. Every relative link in docs/factory-web-viewer.md must resolve to a real file.
@@ -624,12 +630,15 @@ export function assertViewerDocMatchesSource(docText: string, docPath = viewerDo
 
 	// 4. Timing, host, port, exit code, env table, and status numbers must match source files.
 	assert.ok(docText.includes(`LIVE_POLL_INTERVAL_MS = ${spec.pollIntervalMs}`), `Missing LIVE_POLL_INTERVAL_MS = ${spec.pollIntervalMs}`);
+	assert.ok(docText.includes(`LIST_POLL_INTERVAL_MS = ${spec.listPollIntervalMs}`), `Missing LIST_POLL_INTERVAL_MS = ${spec.listPollIntervalMs}`);
 	assert.ok(docText.includes(`FETCH_TIMEOUT_MS = ${spec.fetchTimeoutMs}`), `Missing FETCH_TIMEOUT_MS = ${spec.fetchTimeoutMs}`);
-	const pollSectionMatch = /### Polling and in-place Live Graph updates([\s\S]*?)### Distinguishing/.exec(docText);
+	const pollSectionMatch = /### Polling and in-place Overview, Graph and list updates([\s\S]*?)### Distinguishing/.exec(docText);
 	assert.ok(pollSectionMatch, "Missing polling subsection");
 	assert.ok(pollSectionMatch[1]!.includes(`${pollSeconds} seconds`), `Polling subsection must state ${pollSeconds} seconds`);
+	assert.ok(pollSectionMatch[1]!.includes(`${listPollSeconds} seconds`), `Polling subsection must state ${listPollSeconds} seconds`);
 	for (const secMatch of pollSectionMatch[1]!.matchAll(/\b(\d+)\s*(?:-\s*)?seconds?\b/gi)) {
-		assert.equal(Number(secMatch[1]), pollSeconds, `Unexpected poll interval ${secMatch[0]} (expected ${pollSeconds} seconds)`);
+		const n = Number(secMatch[1]);
+		assert.ok(n === pollSeconds || n === listPollSeconds, `Unexpected poll interval ${secMatch[0]} (expected ${pollSeconds} or ${listPollSeconds} seconds)`);
 	}
 	const timeoutSectionMatch = /### Loading states and ([^\n]+)([\s\S]*?)### Polling/.exec(docText);
 	assert.ok(timeoutSectionMatch, "Missing loading/timeout subsection");

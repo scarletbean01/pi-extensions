@@ -82,6 +82,14 @@ async function assertStartViewerRejects(options: ViewerOptions, pattern: RegExp)
 	}
 }
 
+/* Ticket 08 added an additive `summary` to every active factory; these tests pin the pre-existing fields, so they compare the list without it. */
+function stripSummary(body: any) {
+	return { ...body, factories: body.factories.map(({ summary, ...rest }: any) => {
+		assert.ok(summary && (summary.evidence === "available" || summary.evidence === "unavailable"), "every active factory carries a summary");
+		return rest;
+	}) };
+}
+
 test("viewer binds only to 127.0.0.1 or ::1 loopback, formats IPv6 URLs, and rejects non-loopback or invalid ports", async t => {
 	const dbPath = join(root, "factories.sqlite");
 	const coordPath = join(root, "factory-coordination.sqlite");
@@ -98,7 +106,7 @@ test("viewer binds only to 127.0.0.1 or ::1 loopback, formats IPv6 URLs, and rej
 			assert.equal(parsed.hostname, "[::1]");
 			const res = await fetch(`${ipv6.url}/api/factories`);
 			assert.equal(res.status, 200);
-			assert.deepEqual(await res.json(), { factories: [{ factory_id: "fac_1", name: "Example", current_version: "v1", management: "unmanaged" }], deleted: [], damaged: [] });
+			assert.deepEqual(stripSummary(await res.json()), { factories: [{ factory_id: "fac_1", name: "Example", current_version: "v1", management: "unmanaged" }], deleted: [], damaged: [] });
 		} finally {
 			await ipv6.close();
 		}
@@ -112,7 +120,7 @@ test("viewer is loopback-only, serves local pages and a projected factory list w
 	const beforeBytes = readFileSync(dbPath);
 	const response = await fetch(`${base}/api/factories`);
 	assert.equal(response.status, 200);
-	assert.deepEqual(await response.json(), { factories: [{ factory_id: "fac_1", name: "Example", current_version: "v1", management: "unmanaged" }], deleted: [], damaged: [] });
+	assert.deepEqual(stripSummary(await response.json()), { factories: [{ factory_id: "fac_1", name: "Example", current_version: "v1", management: "unmanaged" }], deleted: [], damaged: [] });
 	const page = await fetch(base);
 	assert.equal(page.status, 200);
 	assert.match(await page.text(), /Factory Viewer/);
@@ -480,7 +488,7 @@ test("static assets are local and expose accessible view navigation with strict 
 	}
 	const html = await (await fetch(base)).text();
 	assert.match(html, /aria-label="Views"/);
-	assert.match(html, /Live Graph/);
+	assert.match(html, />Needs you</);
 });
 
 async function runCliViewer(env: Record<string, string>, t: test.TestContext, cwd: string = repoRoot): Promise<{
@@ -558,7 +566,7 @@ test("CLI starts loopback viewer without Pi or Herdr, prints URL, stops cleanly 
 		assert.equal(new URL(cli.url).hostname, "127.0.0.1");
 		const list = await fetch(`${cli.url}/api/factories`);
 		assert.equal(list.status, 200);
-		assert.deepEqual(await list.json(), { factories: [{ factory_id: "fac_cli", name: "CLI Factory", current_version: "v1", management: "unmanaged" }], deleted: [], damaged: [] });
+		assert.deepEqual(stripSummary(await list.json()), { factories: [{ factory_id: "fac_cli", name: "CLI Factory", current_version: "v1", management: "unmanaged" }], deleted: [], damaged: [] });
 		const exit = await cli.stop();
 		assert.equal(exit.code, 0);
 		await assert.rejects(() => fetch(`${cli.url}/api/factories`));
@@ -574,7 +582,7 @@ test("CLI starts loopback viewer without Pi or Herdr, prints URL, stops cleanly 
 		}, t);
 		const list = await fetch(`${cli.url}/api/factories`);
 		assert.equal(list.status, 200);
-		assert.deepEqual(await list.json(), { factories: [{ factory_id: "fac_cli", name: "CLI Factory", current_version: "v1", management: "unmanaged" }], deleted: [], damaged: [] });
+		assert.deepEqual(stripSummary(await list.json()), { factories: [{ factory_id: "fac_cli", name: "CLI Factory", current_version: "v1", management: "unmanaged" }], deleted: [], damaged: [] });
 		const exit = await cli.stop();
 		assert.equal(exit.code, 0);
 	}
@@ -613,7 +621,7 @@ test("CLI starts loopback viewer without Pi or Herdr, prints URL, stops cleanly 
 			}, t);
 			const list = await fetch(`${cli.url}/api/factories`);
 			assert.equal(list.status, 200);
-			assert.deepEqual(await list.json(), { factories: [{ factory_id: "fac_boot", name: "Bootstrap Only", current_version: "v1", management: "unmanaged" }], deleted: [], damaged: [] });
+			assert.deepEqual(stripSummary(await list.json()), { factories: [{ factory_id: "fac_boot", name: "Bootstrap Only", current_version: "v1", management: "unmanaged" }], deleted: [], damaged: [] });
 			assert.equal((await cli.stop()).code, 0);
 		}
 
@@ -626,7 +634,7 @@ test("CLI starts loopback viewer without Pi or Herdr, prints URL, stops cleanly 
 			}, t);
 			const list = await fetch(`${cli.url}/api/factories`);
 			assert.equal(list.status, 200);
-			assert.deepEqual(await list.json(), { factories: [{ factory_id: "fac_home", name: "Home Default", current_version: "v1", management: "unmanaged" }], deleted: [], damaged: [] });
+			assert.deepEqual(stripSummary(await list.json()), { factories: [{ factory_id: "fac_home", name: "Home Default", current_version: "v1", management: "unmanaged" }], deleted: [], damaged: [] });
 			assert.equal((await cli.stop()).code, 0);
 		}
 
@@ -641,7 +649,7 @@ test("CLI starts loopback viewer without Pi or Herdr, prints URL, stops cleanly 
 			}, t);
 			const list = await fetch(`${cli.url}/api/factories`);
 			assert.equal(list.status, 200);
-			assert.deepEqual(await list.json(), { factories: [{ factory_id: "fac_pref", name: "Factory Precedence", current_version: "v1", management: "unmanaged" }], deleted: [], damaged: [] });
+			assert.deepEqual(stripSummary(await list.json()), { factories: [{ factory_id: "fac_pref", name: "Factory Precedence", current_version: "v1", management: "unmanaged" }], deleted: [], damaged: [] });
 			assert.equal((await cli.stop()).code, 0);
 		}
 
@@ -656,7 +664,7 @@ test("CLI starts loopback viewer without Pi or Herdr, prints URL, stops cleanly 
 			}, t, emptyStringCwd);
 			const list = await fetch(`${cli.url}/api/factories`);
 			assert.equal(list.status, 200);
-			assert.deepEqual(await list.json(), { factories: [{ factory_id: "fac_cwd", name: "Empty String CWD", current_version: "v1", management: "unmanaged" }], deleted: [], damaged: [] });
+			assert.deepEqual(stripSummary(await list.json()), { factories: [{ factory_id: "fac_cwd", name: "Empty String CWD", current_version: "v1", management: "unmanaged" }], deleted: [], damaged: [] });
 			assert.equal((await cli.stop()).code, 0);
 		}
 	}
@@ -692,7 +700,7 @@ test("missing factory database returns empty list without creating files on disk
 			assert.equal(res.status, 200);
 			const body = await res.json();
 			assert.deepEqual(body, { factories: [], deleted: [], damaged: [] });
-			assert.deepEqual(body.factories, ops({ action: "list" }));
+			assert.deepEqual(stripSummary(body).factories, ops({ action: "list" }));
 		},
 	);
 	await assert.rejects(() => fetch(`${viewerUrl}/api/factories`));
@@ -747,7 +755,7 @@ test("factory list matches /factory list, excludes other dirs, and preserves clo
 				const res = await fetch(`${viewer.url}/api/factories`);
 				assert.equal(res.status, 200);
 				const list = await res.json();
-				assert.deepEqual(list, { factories: expectedList, deleted: [], damaged: [] });
+				assert.deepEqual(stripSummary(list), { factories: expectedList, deleted: [], damaged: [] });
 				assert.ok(!JSON.stringify(list).includes(gamma.factory_id));
 				assert.equal((await fetch(`${viewer.url}/`)).status, 200);
 				assert.equal((await fetch(`${viewer.url}/style.css`)).status, 200);
@@ -891,9 +899,20 @@ test("manual acceptance fixture helper covers scenarios 1-5 read-only without se
 			}
 
 			const list = await getChecked("/api/factories");
-			assert.equal(list.factories.length, 6);
-			assert.deepEqual(list.deleted, []);
+			assert.equal(list.factories.length, 7);
+			assert.equal(list.deleted.length, 1);
+			assert.equal(list.deleted[0].factory_id, fixture.factories.etaDeleted);
 			assert.deepEqual(list.damaged, []);
+
+			const zetaLive = await getChecked(`/api/factories/${fixture.factories.zetaIdle}/live`);
+			assert.equal(zetaLive.state, "idle");
+			assert.equal(zetaLive.run, null);
+			const zetaQueueAll = await getChecked(`/api/factories/${fixture.factories.zetaIdle}/queue?filter=all`);
+			assert.equal(zetaQueueAll.entries.some((e: any) => e.reference === fixture.references.zetaPastResult && e.disposition === "discarded"), true);
+
+			const etaLive = await getChecked(`/api/factories/${fixture.factories.etaDeleted}/live`);
+			assert.equal(etaLive.state, "deleted");
+			assert.equal(etaLive.deleted, true);
 
 			const attemptOutputLive = await getChecked(`/api/factories/${fixture.factories.attemptOutput}/live`);
 			const attemptOutputNodes = new Map(attemptOutputLive.graph.nodes.map((node: any) => [node.id, node]));
@@ -1070,7 +1089,7 @@ test("manual acceptance fixture CLI rejects invalid arguments, handles SIGHUP, a
 		child.once("exit", code => { clearTimeout(timer); reject(new Error(`exited early ${code}: ${stdout}`)); });
 	});
 	const urlMatch = /Factory Viewer \(isolated temp fixture\): (http:\/\/[^\s]+)/.exec(stdout);
-	const alphaMatch = /Scenario 1\/4\/5[^\n]*\?factory=([A-Za-z0-9_-]+)&view=live/.exec(stdout);
+	const alphaMatch = /Scenario 1\/4\/5[^\n]*\?factory=([A-Za-z0-9_-]+)&view=graph/.exec(stdout);
 	assert.ok(urlMatch && alphaMatch, `Missing startup URL or alpha factory id in stdout: ${stdout}`);
 	assert.match(stdout, new RegExp(`kill -USR1 ${child.pid}`));
 

@@ -15,6 +15,7 @@ import { enforceOutputResponseBudget, findRetainedEndedAttempt, loadRetainedRunF
 import { absentProposalsSnapshot, proposalsSnapshot, unavailableProposalsSnapshot } from "./proposals.ts";
 import { viewerSteeringForHistoricalManifest, viewerSteeringForRelease, type ViewerSteeringSnapshot } from "./steering.ts";
 import { queueSnapshot, receiptSnapshot, unavailableQueueSnapshot } from "./queue.ts";
+import { summarizeFactories, type FactorySummary, type SummaryBounds } from "./summary.ts";
 import { absentRequestsSnapshot, collectRequestBlockedPaths, createViewerDirectionReader, projectViewerDeletion, requestsSnapshot, sanitizeOperatorText, unavailableRequestsSnapshot } from "./requests.ts";
 
 export interface ViewerReaderOptions {
@@ -30,6 +31,8 @@ export interface ViewerOptions extends ViewerReaderOptions {
 }
 export interface StartViewerDeps {
   createReader?: typeof createViewerReader;
+  /** Test seam: bounds on how many factories the list summarises and for how long. */
+  summaryBounds?: SummaryBounds;
 }
 export interface ViewerServer { url: string; close(): Promise<void>; server: Server }
 const token = /^[A-Za-z0-9_-]{1,128}$/;
@@ -171,7 +174,7 @@ export function createViewerReader(options: ViewerReaderOptions) {
 
 export async function startViewer(
   options: ViewerOptions,
-  { createReader = createViewerReader }: StartViewerDeps = {},
+  { createReader = createViewerReader, summaryBounds }: StartViewerDeps = {},
 ): Promise<ViewerServer> {
   const host = options.host ?? "127.0.0.1";
   if (host !== "127.0.0.1" && host !== "::1") throw new Error("Viewer must bind to loopback (127.0.0.1 or ::1)");
@@ -185,38 +188,27 @@ export async function startViewer(
     home: options.home,
   });
   let boundPort: number | undefined;
-  const server = createServer(async (req, res) => {
-    try {
-      if (req.method !== "GET") { res.writeHead(405, { ...COMMON_SECURITY_HEADERS, allow: "GET", "content-security-policy": API_CSP }); res.end(); return; }
-      if (boundPort !== undefined && !isLoopbackHostHeader(req.headers.host, boundPort)) { json(res, 403, { error: "Loopback host required" }); return; }
-      // Retained verbatim so bootstrap/docs.test.ts can parse the 403 Host contract status.
-      if (!isLoopbackHostHeader(req.headers.host)) { json(res, 403, { error: "Loopback host required" }); return; }
-      const fetchSite = req.headers["sec-fetch-site"];
-      if (typeof fetchSite === "string" && fetchSite === "cross-site") { json(res, 403, { error: "Cross-site requests are refused" }); return; }
-      const rawUrl = req.url ?? "/";
-      if (!rawUrl.startsWith("/") || rawUrl.startsWith("//") || rawUrl.includes("\\")) { json(res, 400, { error: "Invalid request target" }); return; }
-      const rawPath = rawUrl.split("?")[0] ?? "";
-      if (hasDotSegmentTraversal(rawPath)) { json(res, 404, { error: "Not found" }); return; }
-      let url: URL;
-      try { url = new URL(rawUrl, "http://127.0.0.1"); }
-      catch { json(res, 400, { error: "Invalid request URL" }); return; }
-      const staticAsset = STATIC_ASSETS.get(url.pathname);
-      if (staticAsset) {
-        if (!staticAsset.allowQuery && rawUrl.includes("?")) {
-          json(res, 404, { error: "Not found" });
-          return;
-        }
-        const body = await readFile(join(assets, staticAsset.file));
-        res.writeHead(200, { ...COMMON_SECURITY_HEADERS, "content-type": staticAsset.contentType, "content-security-policy": ASSET_CSP });
-        res.end(body);
-        return;
-      }
-      if (url.pathname === "/api/factories") {
-        if ([...url.searchParams.keys()].length) { json(res, 400, { error: "Unsupported query parameter" }); return; }
+  type FactoriesPayload = {
+    factories: Array<{ factory_id: string; name: string; current_version: string; management: string; summary?: FactorySummary }>;
+    deleted: Array<{ factory_id: string; name: string; current_version: string; management: string; deleted: true; deletion?: ReturnType<typeof projectViewerDeletion> }>;
+    damaged: Array<{ factory_id: string; name: string; current_version: string; evidence: "unavailable"; status: "uncertain"; damaged: true; explanation: string }>;
+  };
+  interface FactoriesFlight {
+    controller: AbortController;
+    subscribers: number;
+    promise: Promise<FactoriesPayload>;
+  }
+  let activeFactoriesFlight: FactoriesFlight | undefined;
+  const startFactoriesFlight = (): FactoriesFlight => {
+    const controller = new AbortController();
+    const flight: FactoriesFlight = {
+      controller,
+      subscribers: 0,
+      promise: (async () => {
         const all = op({ action: "list", all: true, include_damaged: true });
-        const factories: Array<{ factory_id: string; name: string; current_version: string; management: string }> = [];
-        const deleted: Array<{ factory_id: string; name: string; current_version: string; management: string; deleted: true; deletion?: ReturnType<typeof projectViewerDeletion> }> = [];
-        const damaged: Array<{ factory_id: string; name: string; current_version: string; evidence: "unavailable"; status: "uncertain"; damaged: true; explanation: string }> = [];
+        const factories: FactoriesPayload["factories"] = [];
+        const deleted: FactoriesPayload["deleted"] = [];
+        const damaged: FactoriesPayload["damaged"] = [];
         for (const entry of all) {
           if (entry.deletion_error) {
             damaged.push({
@@ -247,7 +239,75 @@ export async function startViewer(
             });
           }
         }
-        json(res, 200, { factories, deleted, damaged }); return;
+        // Additive: each active factory carries a read-only `summary` computed from the same sources as its Overview.
+        const summaries = await summarizeFactories(factories.map(f => f.factory_id), inspectLive, blockedPaths, summaryBounds, controller.signal);
+        for (const f of factories) f.summary = summaries.get(f.factory_id);
+        return { factories, deleted, damaged };
+      })().finally(() => {
+        if (activeFactoriesFlight === flight) activeFactoriesFlight = undefined;
+      }),
+    };
+    activeFactoriesFlight = flight;
+    return flight;
+  };
+  const server = createServer(async (req, res) => {
+    try {
+      if (req.method !== "GET") { res.writeHead(405, { ...COMMON_SECURITY_HEADERS, allow: "GET", "content-security-policy": API_CSP }); res.end(); return; }
+      if (boundPort !== undefined && !isLoopbackHostHeader(req.headers.host, boundPort)) { json(res, 403, { error: "Loopback host required" }); return; }
+      // Retained verbatim so bootstrap/docs.test.ts can parse the 403 Host contract status.
+      if (!isLoopbackHostHeader(req.headers.host)) { json(res, 403, { error: "Loopback host required" }); return; }
+      const fetchSite = req.headers["sec-fetch-site"];
+      if (typeof fetchSite === "string" && fetchSite === "cross-site") { json(res, 403, { error: "Cross-site requests are refused" }); return; }
+      const rawUrl = req.url ?? "/";
+      if (!rawUrl.startsWith("/") || rawUrl.startsWith("//") || rawUrl.includes("\\")) { json(res, 400, { error: "Invalid request target" }); return; }
+      const rawPath = rawUrl.split("?")[0] ?? "";
+      if (hasDotSegmentTraversal(rawPath)) { json(res, 404, { error: "Not found" }); return; }
+      let url: URL;
+      try { url = new URL(rawUrl, "http://127.0.0.1"); }
+      catch { json(res, 400, { error: "Invalid request URL" }); return; }
+      const staticAsset = STATIC_ASSETS.get(url.pathname);
+      if (staticAsset) {
+        if (!staticAsset.allowQuery && rawUrl.includes("?")) {
+          json(res, 404, { error: "Not found" });
+          return;
+        }
+        const body = await readFile(join(assets, staticAsset.file));
+        res.writeHead(200, { ...COMMON_SECURITY_HEADERS, "content-type": staticAsset.contentType, "content-security-policy": ASSET_CSP });
+        res.end(body);
+        return;
+      }
+      if (url.pathname === "/api/factories") {
+        if ([...url.searchParams.keys()].length) { json(res, 400, { error: "Unsupported query parameter" }); return; }
+        const flight = activeFactoriesFlight && !activeFactoriesFlight.controller.signal.aborted
+          ? activeFactoriesFlight
+          : startFactoriesFlight();
+        flight.subscribers += 1;
+        let detached = false;
+        const detach = () => {
+          if (detached) return;
+          detached = true;
+          flight.subscribers -= 1;
+          if (flight.subscribers <= 0) {
+            if (activeFactoriesFlight === flight) activeFactoriesFlight = undefined;
+            flight.controller.abort();
+          }
+        };
+        const onClose = () => {
+          if (!res.writableEnded) detach();
+        };
+        res.once("close", onClose);
+        let payload: FactoriesPayload;
+        try {
+          payload = await flight.promise;
+        } catch (error) {
+          if (res.destroyed || res.writableEnded) return;
+          throw error;
+        } finally {
+          res.off("close", onClose);
+          detach();
+        }
+        if (res.destroyed || res.writableEnded) return;
+        json(res, 200, payload); return;
       }
       const match = /^\/api\/factories\/([^/]+)\/(live|inspect|queue|receipts|requests|proposals|output|metrics)$/.exec(url.pathname);
       if (match) {
@@ -429,7 +489,7 @@ export async function startViewer(
         }
       }
       json(res, 404, { error:"Not found" });
-    } catch { json(res, 503, { error:"Evidence unavailable" }); }
+    } catch { if (!res.destroyed && !res.writableEnded) json(res, 503, { error:"Evidence unavailable" }); }
   });
   server.headersTimeout = 10_000;
   server.requestTimeout = 15_000;

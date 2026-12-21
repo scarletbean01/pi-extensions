@@ -54,8 +54,9 @@ node factory/viewer/cli.ts
 ```
 
 - [ ] **Sidebar `Deleted` section:** Verify `alpha` is absent from the main **Factories** list and appears inside a collapsed `Deleted (1)` `<details>` section. Expand `Deleted (1)` and click `alpha`.
-- [ ] **Deleted banner and read-only views:** Visit **Inspect**, **Queue**, **Receipts**, **Requests**, and **Proposals** for `alpha`. Verify each view loads its retained history with a visible **Deleted** banner showing the deletion timestamp (and managing session).
-- [ ] **Live Graph:** Open **Live Graph** for `alpha`. Verify it shows a `Deleted` state and **never** implies `idle`, `waiting`, or `running`.
+- [ ] **Deleted banner and read-only views:** Visit **Definition**, **Work** (open a row to read its receipt) and **Needs you** (both its Requests and Proposals sections) for `alpha`. Verify each view loads its retained history with a visible **Deleted** banner showing the deletion timestamp (and managing session).
+- [ ] **Overview:** Selecting `alpha` opens its **Overview**. Verify it says `Permanently retired`, shows the Deleted banner, and shows no step row, progress bar, queue head or Up next timeline.
+- [ ] **Graph:** Open **Graph** for `alpha`. Verify it shows a `Deleted` state and **never** implies `idle`, `waiting`, or `running`.
 - [ ] **Read-only guarantee:** Confirm no mutating controls appear anywhere in the UI and no writes or migrations occur.
 
 ## 5. Damaged deletion record check
@@ -69,7 +70,7 @@ sqlite3 "$TMP_DMG/factories.sqlite" "UPDATE factory_deletions SET record_digest 
 ```
 
 - [ ] **CLI / operations fail closed:** Start Pi with `PI_FACTORY_STATE_DIR="$TMP_DMG" PI_BOOTSTRAP_STATE_DIR="$TMP_DMG" PI_FACTORY_COORDINATION_DIR="$TMP_DMG" pi`. Verify mutating commands on `alpha` are refused, reads report `"deletion evidence mismatch"`, and `/factory list` and `/factory list --all` fail closed for the list.
-- [ ] **Web viewer per-row isolation:** Start the viewer against the corrupted copy (`FACTORY_STATE_PATH="$TMP_DMG/factories.sqlite" PI_FACTORY_COORDINATION_DIR="$TMP_DMG" PI_BOOTSTRAP_STATE_DIR="$TMP_DMG" node factory/viewer/cli.ts`). Verify healthy `beta` remains visible in the main sidebar list, `alpha` appears under **Damaged / uncertain**, `alpha`'s Live Graph returns HTTP `503`, and `alpha`'s Inspect/Queue/Requests/Proposals show `evidence unavailable`.
+- [ ] **Web viewer per-row isolation:** Start the viewer against the corrupted copy (`FACTORY_STATE_PATH="$TMP_DMG/factories.sqlite" PI_FACTORY_COORDINATION_DIR="$TMP_DMG" PI_BOOTSTRAP_STATE_DIR="$TMP_DMG" node factory/viewer/cli.ts`). Verify healthy `beta` remains visible in the main sidebar list, `alpha` appears under **Damaged / uncertain**, `alpha`'s Graph returns HTTP `503`, and `alpha`'s Definition, Work and Needs you show `evidence unavailable`.
 
 ## 6. Older-build and v12 read-only checks
 

@@ -141,6 +141,16 @@ test("Queue snapshot lists FIFO inputs in acceptance order, filters Open vs All,
 				],
 			);
 
+			// Ticket 03: finished rows report the derived run result and when they ended; open and discarded rows report no end time.
+			const byRef = Object.fromEntries(allRes.body.entries.map((e: any) => [e.reference, e]));
+			assert.equal(byRef["ref-settled-v1"].run_outcome, "succeeded");
+			assert.ok(!Number.isNaN(Date.parse(byRef["ref-settled-v1"].finished_at)));
+			assert.equal(byRef["ref-discarded-v1"].finished_at, undefined);
+			assert.equal(byRef["ref-queued-v3"].finished_at, undefined);
+			for (const row of allRes.body.entries) {
+				if (row.run_outcome !== undefined) assert.match(row.run_outcome, /^[a-z_]{3,20}$/, "run_outcome is a bounded word, never free text");
+			}
+
 			// Every row has accepted_at, disposition_explanation, uncertain: false, and identifier-only receipt links that resolve.
 			for (const entry of allRes.body.entries) {
 				assert.equal(typeof entry.accepted_at, "string");
@@ -1520,7 +1530,26 @@ test("Queue, Receipt, and Inspect pin exact field-set allowlists and share consi
 			const seenDispositions = new Set<string>();
 			for (const row of qAll.body.entries) {
 				seenDispositions.add(row.disposition);
-				const expectedRowKeys = row.reference === "al-damaged-v2" ? QUEUE_ROW_DAMAGED_KEYS : QUEUE_ROW_BASE_KEYS;
+				// Ticket 03 adds two optional, bounded fields: the derived run result and, for finished inputs only, when they ended.
+				const finished = row.disposition === "settled" || row.disposition === "cleared" || row.disposition === "discarded";
+				// Not derived from the row itself: a settled input must report both; inputs with no attempt must report neither.
+				const noAttempt = ["discarded", "queued", "blocked", "retryable"].includes(row.disposition);
+				if (row.disposition === "settled") assert.equal(typeof row.run_outcome, "string", `settled ${row.reference} reports its result`);
+				if (noAttempt) assert.equal(row.run_outcome, undefined, `${row.reference} has no attempt, so no result`);
+				const optionalKeys = [
+					...(typeof row.run_outcome === "string" ? ["run_outcome"] : []),
+					...(finished && row.disposition !== "discarded" ? ["finished_at"] : []),
+				];
+				const expectedRowKeys = [...(row.reference === "al-damaged-v2" ? QUEUE_ROW_DAMAGED_KEYS : QUEUE_ROW_BASE_KEYS), ...optionalKeys].sort();
+				if (row.reference === "al-settled") {
+					assert.equal(row.run_outcome, "succeeded");
+					assert.ok(!Number.isNaN(Date.parse(row.finished_at)), "a settled input reports when it ended");
+				}
+				if (row.disposition === "discarded") {
+					assert.equal(row.run_outcome, undefined);
+					assert.equal(row.finished_at, undefined);
+				}
+				if (!finished) assert.equal(row.finished_at, undefined, `open input ${row.reference} reports no end time`);
 				assert.deepEqual(Object.keys(row).sort(), expectedRowKeys, `queue row keys mismatch for ${row.reference}`);
 
 				const rec = await getJson(`${viewer.url}${row.receipt_snapshot_url}`);
