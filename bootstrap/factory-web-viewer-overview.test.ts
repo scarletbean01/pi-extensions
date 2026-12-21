@@ -127,4 +127,121 @@ test("An explicit ?view=live still opens the Live Graph and the old tabs keep wo
 	});
 });
 
-void collectAllElements;
+const stepRow = (app: Booted) => {
+	const names = app.content.querySelectorAll("th").map(text);
+	const cells = app.content.querySelectorAll("td").map(text);
+	return Object.fromEntries(names.map((n, i) => [n, cells[i]]));
+};
+const progressOf = (app: Booted) => {
+	const bar = app.content.querySelector("progress") as any;
+	return bar ? { value: bar.value, max: bar.max } : null;
+};
+const endedLive = (nodes: NodeSpec[], extra: Record<string, unknown> = {}) => runningLive(nodes, { state: "ended", outcome: "failed", settlement: "settled", capacity_release: "released", reason: "All nodes have recorded terminal outcomes.", ...extra });
+
+test("Step chips show state symbol and word, duration and a revision chip, with progress and elapsed time beneath", async (t) => {
+	await withViewer(t, async (boot) => {
+		const app = await boot("?factory=fac_1", { [LIVE]: runningLive(sevenSteps), [QUEUE]: emptyQueue });
+		const row = stepRow(app);
+		assert.deepEqual(Object.keys(row), ["planner", "writer", "reviewer", "link-check", "style-lint", "publisher", "notifier"]);
+		assert.equal(row.planner, "✓ Done2m 10s");
+		assert.equal(row.reviewer, "● Running revision 22m 47s", "a re-run step shows a revision chip and its running time");
+		assert.equal(row.notifier, "◦ Not started");
+		assert.deepEqual(progressOf(app), { value: 3, max: 7 }, "the revision-2 reviewer already finished once, so it counts");
+		assert.match(text(app.content), /3 of 7 steps finished · Elapsed 14m 22s/);
+		const scroller = app.content.querySelectorAll("div").find((d) => d.classList.contains("table-wrap"));
+		assert.ok(scroller && scroller.querySelector("table"), "the step row scrolls inside its own box");
+		app.dispose();
+	});
+});
+
+test("Skipped and failed steps count as finished, the bar reaches full, and an ended run is never shown as active", async (t) => {
+	await withViewer(t, async (boot) => {
+		const nodes: NodeSpec[] = [
+			{ id: "plan", status: "succeeded", start: t0(0), end: t0(1) },
+			{ id: "build", status: "failed", start: t0(1), end: t0(5) },
+			{ id: "ship", status: "skipped" },
+		];
+		const app = await boot("?factory=fac_1", { [LIVE]: endedLive(nodes), [QUEUE]: emptyQueue });
+		const row = stepRow(app);
+		assert.equal(row.build, "✕ Failed4m 0s", "a failed step says Failed");
+		assert.equal(row.ship, "↷ Skipped");
+		assert.deepEqual(progressOf(app), { value: 3, max: 3 }, "failed and skipped are terminal, so the bar can reach full");
+		assert.equal(headings(app.content)[0], "Ended: Finished with failures");
+		assert.match(text(app.content), /Elapsed 5m 0s/, "elapsed stops at the last step's end, not at the later check time");
+		assert.doesNotMatch(text(app.content), /● Running/, "an ended run shows nothing running");
+		app.dispose();
+	});
+});
+
+test("Progress never moves backwards when a review loop sends the run back", async (t) => {
+	await withViewer(t, async (boot) => {
+		let snapshot: any = runningLive([
+			{ id: "writer", status: "succeeded", start: t0(0), end: t0(4) },
+			{ id: "reviewer", status: "succeeded", start: t0(4), end: t0(6) },
+			{ id: "publisher", status: "running", start: t0(6) },
+			{ id: "notifier", status: "pending" },
+		]);
+		const app = await boot("?factory=fac_1", { [LIVE]: async () => jsonResp(200, snapshot), [QUEUE]: emptyQueue });
+		assert.deepEqual(progressOf(app), { value: 2, max: 4 });
+		const bar = app.content.querySelector("progress");
+		// The reviewer rejects: the writer runs again as revision 2 and everything after it is reset.
+		snapshot = runningLive([
+			{ id: "writer", status: "running", start: t0(7), attempt: 2, loop: 2 },
+			{ id: "reviewer", status: "pending" },
+			{ id: "publisher", status: "pending" },
+			{ id: "notifier", status: "pending" },
+		], { checked_at: "2026-12-21T12:08:00Z" });
+		app.fireTimers();
+		await flushMicrotasks();
+		const after = progressOf(app)!;
+		assert.ok(after.value >= 2, `the bar stays at ${after.value}, never below 2`);
+		assert.equal(after.max, 4);
+		assert.equal(app.content.querySelector("progress"), bar, "the bar is patched in place");
+		assert.match(stepRow(app).writer, /revision 2/);
+		assert.equal(headings(app.content)[0], "Running, step 1 of 4: writer");
+		app.dispose();
+	});
+});
+
+test("A re-run never fills the bar while work is still running", async (t) => {
+	await withViewer(t, async (boot) => {
+		const nodes: NodeSpec[] = [
+			{ id: "a", status: "running", start: t0(0), attempt: 2, loop: 2 },
+			{ id: "b", status: "pending", attempt: 2, loop: 2 },
+		];
+		const app = await boot("?factory=fac_1", { [LIVE]: runningLive(nodes), [QUEUE]: emptyQueue });
+		assert.deepEqual(progressOf(app), { value: 1, max: 2 });
+		app.dispose();
+	});
+});
+
+test("Child expansions roll up into their parent's subtree instead of adding steps", async (t) => {
+	await withViewer(t, async (boot) => {
+		const nodes: NodeSpec[] = [
+			{ id: "plan", status: "succeeded", start: t0(0), end: t0(1) },
+			{ id: "build", status: "succeeded", start: t0(1), end: t0(3) },
+			{ id: "build.a", status: "succeeded", start: t0(3), end: t0(4), parent: "build" },
+			{ id: "build.b", status: "running", start: t0(3), parent: "build" },
+			{ id: "ship", status: "pending" },
+		];
+		const app = await boot("?factory=fac_1", { [LIVE]: runningLive(nodes), [QUEUE]: emptyQueue });
+		const row = stepRow(app);
+		assert.deepEqual(Object.keys(row), ["plan", "build", "ship"], "children are not steps of the bound graph");
+		assert.match(row.build, /● Running/, "a parent with unfinished children is not shown as done");
+		assert.match(row.build, /2 of 3 steps in this subtree finished/);
+		assert.deepEqual(progressOf(app), { value: 1, max: 3 });
+		assert.equal(headings(app.content)[0], "Running, step 2 of 3: build");
+		app.dispose();
+	});
+});
+
+test("Elapsed time runs to the check time while running and falls back when nothing was recorded", async (t) => {
+	await withViewer(t, async (boot) => {
+		const running = await boot("?factory=fac_1", { [LIVE]: runningLive(sevenSteps), [QUEUE]: emptyQueue });
+		assert.match(text(running.content), /Elapsed 14m 22s/);
+		running.dispose();
+		const unstarted = await boot("?factory=fac_1", { [LIVE]: runningLive([{ id: "a", status: "pending" }, { id: "b", status: "pending" }]), [QUEUE]: emptyQueue });
+		assert.match(text(unstarted.content), /Elapsed time was not recorded/);
+		unstarted.dispose();
+	});
+});
