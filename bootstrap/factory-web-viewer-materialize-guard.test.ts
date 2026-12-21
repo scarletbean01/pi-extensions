@@ -2196,3 +2196,77 @@ test("Plain labels lead every view, with identifiers and evidence under a closed
 		},
 	);
 });
+
+test("Page wording comes from the label table: no view passes literal display text to a rendering helper, and each view renders its table wording", async (t) => {
+	const { root, statePath, coordinationPath } = emptyViewerDb(t);
+	await verifyReadOnlyViewer(
+		{ stateDirs: root, viewerOptions: { statePath, coordinationPath, host: "127.0.0.1", port: 0 } },
+		async (viewer) => {
+			const [safeCode, appCode] = await Promise.all([
+				fetch(`${viewer.url}/safe.js`).then((r) => r.text()),
+				fetch(`${viewer.url}/app.js`).then((r) => r.text()),
+			]);
+
+			// The tables are the only place literal display wording may live: cut them out, then scan what is left.
+			const tableStart = appCode.indexOf("const T = Object.freeze({");
+			const tableEnd = appCode.indexOf("\n});\n", tableStart) + 5;
+			const labelsStart = appCode.indexOf("const LABELS = Object.freeze({");
+			const labelsEnd = appCode.indexOf("\n});\n", labelsStart) + 5;
+			assert.ok(tableStart > 0 && tableEnd > tableStart && labelsStart >= tableEnd && labelsEnd > labelsStart, "label tables must be present");
+			const outside = appCode.slice(0, tableStart) + appCode.slice(tableEnd, labelsStart) + appCode.slice(labelsEnd);
+			const literal = "(?:\"[^\"]*[A-Za-z]{2}|`[^`$]*[A-Za-z]{2})";
+			const bypasses: Array<[string, RegExp]> = [
+				["el(tag, literal text)", new RegExp(`\\bel\\(\\s*"[a-z0-9]+"\\s*,\\s*${literal}`)],
+				["factItem(literal label)", new RegExp(`\\bfactItem\\(\\s*${literal}`)],
+				["buildTable(literal caption)", new RegExp(`\\bbuildTable\\(\\s*${literal}`)],
+				["banner(key, literal ...)", new RegExp(`\\b(?:banner|errorBanner)\\([^()]*?,\\s*${literal}`)],
+				["statusPill(value, literal label)", new RegExp(`\\bstatusPill\\([^()]*?,\\s*${literal}`)],
+				["createTextNode(literal)", new RegExp(`createTextNode\\(\\s*${literal}`)],
+				["textContent = literal", new RegExp(`\\.textContent\\s*=\\s*${literal}`)],
+				["buildLink(literal label)", new RegExp(`\\bbuildLink\\(\\s*${literal}`)],
+			];
+			for (const [name, pattern] of bypasses) {
+				const hit = outside.match(pattern);
+				assert.equal(hit, null, `display wording bypasses the label table via ${name}: ${hit?.[0]}`);
+			}
+			// Negative control: the scan would catch a bypass.
+			assert.ok(bypasses[0][1].test(`el("p", "Hello there")`), "scan must flag literal el() text");
+
+			const factory = { factory_id: "fac_1", name: "Alpha", current_version: "v2", management: "managed" };
+			const boot = async (search: string, fixtures: Record<string, unknown>) => {
+				const app = bootShellApp(viewer.url, safeCode, appCode, search, async (url) => {
+					if (url === "/api/factories") return jsonResp(200, [factory]);
+					return jsonResp(200, fixtures[url] ?? {});
+				});
+				await flushMicrotasks();
+				return app;
+			};
+			const text = (app: { content: FakeElement }) => app.content.textContent;
+			const headings = (app: { content: FakeElement }) => collectAllElements(app.content).filter((e) => /^h[3-5]$/.test(e.tagName)).map((e) => e.textContent);
+
+			// Every view renders its headings and banners from the table wording (unchanged strings).
+			const live = await boot("?factory=fac_1&view=live", { "/api/factories/fac_1/live": { factory_id: "fac_1", current_version: "v2", checked_at: "t", state: "idle", reason: "No queued inputs.", run: null, graph: { evidence: "not applicable", absence: "no records", explanation: "Idle" } } });
+			assert.match(text(live), /Factory live state: idle/);
+			assert.match(text(live), /Run graph/);
+			assert.ok(headings(live).includes("Steering notes"));
+			const inspect = await boot("?factory=fac_1&view=inspect", { "/api/factories/fac_1/inspect": { factory_id: "fac_1", current_version: "v2", inspected_version: "v2", evidence: "available", attention_summary: { name: "Alpha", management: { state: "managed" }, stop_state: { state: "active" } }, versions: [], definition: { version: "v2", topology: "graph", nodes: [] } } });
+			for (const h of ["What needs my attention?", "Definition versions & selector", "Inspected definition (v2)"]) assert.ok(headings(inspect).includes(h), `inspect heading ${h}`);
+			assert.match(text(inspect), /Outstanding attention/);
+			const queue = await boot("?factory=fac_1&view=queue", { "/api/factories/fac_1/queue?filter=open": { factory_id: "fac_1", filter: "open", evidence: "available", explanation: "Open queue", entries: [] } });
+			assert.match(text(queue), /Queue \(open filter\)/);
+			assert.match(text(queue), /Queue entries/);
+			const receipts = await boot("?factory=fac_1&view=receipts", {});
+			assert.match(text(receipts), /Enter a submission reference above/);
+			const requests = await boot("?factory=fac_1&view=requests", { "/api/factories/fac_1/requests": { factory_id: "fac_1", evidence: "available", explanation: "Requests", records: [] } });
+			assert.match(text(requests), /Direction & exhaustion requests \(read-only observation\)/);
+			assert.match(text(requests), /Request records/);
+			const proposals = await boot("?factory=fac_1&view=proposals", { "/api/factories/fac_1/proposals": { factory_id: "fac_1", evidence: "available", explanation: "Proposals", records: [] } });
+			assert.match(text(proposals), /Constraint proposals/);
+			assert.match(text(proposals), /Not active constraints/);
+			const metrics = await boot("?factory=fac_1&view=metrics", { "/api/factories/fac_1/metrics": { factory_id: "fac_1", evidence: "unavailable", explanation: "Factory metrics evidence is unavailable." } });
+			assert.match(text(metrics), /Factory metrics/);
+			const factories = await boot("?view=factories", {});
+			assert.match(text(factories), /Published active factories in the configured state directory/);
+		},
+	);
+});
