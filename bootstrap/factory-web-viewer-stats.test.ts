@@ -1,0 +1,203 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import test from "node:test";
+import { verifyReadOnlyViewer } from "./test-support/factory-viewer-fixture.ts";
+import { bootShellApp, collectAllElements, flushMicrotasks, jsonResp, type FakeElement } from "./factory-web-viewer-dom-harness.ts";
+
+/* Ticket 06 (viewer-operator-ux): the Stats tab (tiles, charts, Evidence), driven through the served assets in the DOM harness. */
+
+function emptyViewerDb(t: test.TestContext) {
+	const root = mkdtempSync(join(tmpdir(), "fwv-stats-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const statePath = join(root, "factories.sqlite");
+	const coordinationPath = join(root, "factory-coordination.sqlite");
+	const db = new DatabaseSync(statePath);
+	db.exec("PRAGMA user_version = 1; CREATE TABLE factories(factory_id TEXT, name TEXT, definition TEXT, digest TEXT);");
+	db.close();
+	return { root, statePath, coordinationPath };
+}
+
+const factory = { factory_id: "fac_1", name: "Alpha", current_version: "v3", management: "managed" };
+const METRICS = "/api/factories/fac_1/metrics";
+const text = (el: FakeElement) => el.textContent.replace(/\s+/g, " ").trim();
+const tag = (el: FakeElement) => el.tagName.toLowerCase();
+
+async function boot(t: test.TestContext, payload: unknown, search = "?factory=fac_1&view=stats") {
+	const { root, statePath, coordinationPath } = emptyViewerDb(t);
+	let app!: ReturnType<typeof bootShellApp>;
+	await verifyReadOnlyViewer(
+		{ stateDirs: root, viewerOptions: { statePath, coordinationPath, host: "127.0.0.1", port: 0 } },
+		async (viewer) => {
+			const [safeCode, appCode] = await Promise.all([
+				fetch(`${viewer.url}/safe.js`).then((r) => r.text()),
+				fetch(`${viewer.url}/app.js`).then((r) => r.text()),
+			]);
+			app = bootShellApp(viewer.url, safeCode, appCode, search, async (url) => {
+				if (url === "/api/factories") return jsonResp(200, [factory]);
+				if (url === METRICS) return jsonResp(200, payload);
+				return jsonResp(200, {});
+			});
+			await flushMicrotasks();
+		},
+	);
+	return app;
+}
+
+const duration = (mean: number, n: number) => ({ id: "cycle_time", label: "Cycle time", available: true, value: { unit: "ms", mean_ms: mean, min_ms: 1000, max_ms: 90000, total_ms: mean * n }, sample_size: n, unavailable_count: 0, unavailable_by_reason: {} });
+const rate = (id: string, v: number, num: number, den: number) => ({ id, label: id, available: true, value: v, numerator: num, denominator: den, sample_size: den, unavailable_count: 0, unavailable_by_reason: {} });
+const noSample = (id: string, extra: Record<string, unknown> = {}) => ({ id, label: id, available: false, status: "evidence_unavailable", value: null, numerator: 0, denominator: 0, sample_size: 0, unavailable_count: 0, unavailable_by_reason: {}, ...extra });
+
+const healthy = (extra: Record<string, unknown> = {}) => ({
+	report_only: true, schema_version: 1, factory_id: "fac_1", factory_name: "Alpha", generated_at: "2026-12-21T12:00:00.000Z", speed_and_cost_withheld: false,
+	outcomes: { available: true, settled_count: 5, cleared_count: 1, with_outcome_count: 4, unrecorded_count: 1, coverage_label: "5 settled, 4 with outcome", by_kind: { merged: 2, reverted: 1, abandoned: 1, "escaped-defect": 0 }, records: [{ input_id: "in_1", current: { input_id: "in_1", seq: 1, outcome: "merged", recorded_at: "2026-12-20T00:00:00.000Z" }, history_count: 1 }] },
+	token_ledger: { available: true, totals: { input: 1200, cache_read: 300, cache_write: 100, output: 450 }, recorded_attempts: 7, usage_unavailable_count: 0, usage_unavailable_by_reason: {}, runs_without_evidence_count: 0, runs_without_evidence_by_reason: {}, command_nodes_skipped: 0, models: ["m1"] },
+	cycle_time_series: [
+		{ input_id: "in_1", settled_at: "2026-12-18T10:00:00.000Z", duration_ms: 30000 },
+		{ input_id: "in_2", settled_at: "2026-12-19T10:00:00.000Z", duration_ms: 90000 },
+		{ input_id: "in_3", settled_at: "2026-12-21T09:00:00.000Z", duration_ms: 45000 },
+	],
+	metrics: {
+		queue_wait: duration(1000, 3),
+		cycle_time: duration(60000, 3),
+		blocked_head_time: { ...noSample("blocked_head_time"), by_kind: {} },
+		exhaustion_rate: rate("exhaustion_rate", 0, 0, 5),
+		operator_clearance_rate: rate("operator_clearance_rate", 0.2, 1, 5),
+		first_pass_approval_rate: rate("first_pass_approval_rate", 0.75, 3, 4),
+		rollbacks_per_bound_version: { ...noSample("rollbacks_per_bound_version"), by_version: {} },
+		check_and_command_failure_rate: noSample("check_and_command_failure_rate"),
+		human_intervention_rate: noSample("human_intervention_rate"),
+	},
+	...extra,
+});
+
+const noData = () => healthy({
+	outcomes: { available: true, settled_count: 0, cleared_count: 0, with_outcome_count: 0, unrecorded_count: 0, coverage_label: "0 settled, 0 with outcome", by_kind: { merged: 0, reverted: 0, abandoned: 0, "escaped-defect": 0 }, records: [] },
+	token_ledger: { available: false, usage_unavailable_count: 0, usage_unavailable_by_reason: {} },
+	cycle_time_series: [],
+	metrics: { cycle_time: noSample("cycle_time"), first_pass_approval_rate: noSample("first_pass_approval_rate") },
+});
+
+const tiles = (app: ReturnType<typeof bootShellApp>) => app.content.querySelectorAll("section").filter((s) => s.classList.contains("card") && !s.classList.contains("metrics-summary-card"));
+const tileNamed = (app: ReturnType<typeof bootShellApp>, name: string) => tiles(app).find((s) => text(s.querySelector("h3")!) === name)!;
+const charts = (app: ReturnType<typeof bootShellApp>) => app.content.querySelectorAll("svg");
+const evidence = (app: ReturnType<typeof bootShellApp>) => app.content.querySelectorAll("details").find((d) => d.querySelector("h4") && text(d.querySelector("h4")!) === "Evidence")!;
+
+test("Stats leads with four tiles, each a value with its denominator", async (t) => {
+	const app = await boot(t, healthy());
+	const headings = app.content.querySelectorAll("h3").map(text);
+	for (const name of ["Runs settled", "First-pass approval", "Typical cycle time", "Outcomes recorded"]) assert.ok(headings.includes(name), `tile "${name}"`);
+	assert.match(text(tileNamed(app, "Runs settled")), /5.*1 of 5 cleared by an operator/);
+	assert.match(text(tileNamed(app, "First-pass approval")), /75\.0%.*3 of 4 runs/);
+	assert.match(text(tileNamed(app, "Typical cycle time")), /1\.0m.*3 runs/);
+	assert.match(text(tileNamed(app, "Outcomes recorded")), /4 of 5 settled runs.*5 settled, 4 with outcome/);
+	app.dispose();
+});
+
+test("A tile with no usable sample says No data yet and never shows a zero", async (t) => {
+	const app = await boot(t, noData());
+	for (const name of ["Runs settled", "First-pass approval", "Typical cycle time", "Outcomes recorded"]) {
+		const tile = text(tileNamed(app, name));
+		assert.match(tile, /No data yet/, `${name}: ${tile}`);
+		assert.doesNotMatch(tile, /(^|[^\d.])0(\.0)?(%| ms| s)?($|[^\d])/, `${name} shows no zero: ${tile}`);
+	}
+	app.dispose();
+});
+
+test("A tile whose evidence is counted unavailable says it cannot be confirmed, not zero", async (t) => {
+	const app = await boot(t, healthy({
+		outcomes: { available: false, error: "Outcome store unreadable", settled_count: 0, cleared_count: 0, with_outcome_count: null, unrecorded_count: null, coverage_label: "0 settled, outcome evidence unavailable", by_kind: {}, records: [] },
+		metrics: { cycle_time: noSample("cycle_time", { unavailable_count: 2, unavailable_by_reason: { not_settled: 2 } }), first_pass_approval_rate: noSample("first_pass_approval_rate", { unavailable_count: 1, unavailable_by_reason: { session_dir_removed: 1 } }) },
+	}));
+	for (const name of ["Runs settled", "First-pass approval", "Typical cycle time", "Outcomes recorded"]) assert.match(text(tileNamed(app, name)), /Can't confirm/, name);
+	assert.equal(evidence(app).hasAttribute("open"), true, "evidence-unavailable states open Evidence");
+	app.dispose();
+});
+
+test("Three charts are inline SVG with a visible heading, a text alternative and no colour-only meaning", async (t) => {
+	const app = await boot(t, healthy());
+	const svgs = charts(app);
+	assert.equal(svgs.length, 3);
+	const headings = app.content.querySelectorAll("h3").map(text);
+	for (const title of ["Cycle time per input", "Outcomes", "Token split"]) assert.ok(headings.includes(title), `heading "${title}"`);
+	for (const svg of svgs) {
+		assert.equal(svg.getAttribute("role"), "img");
+		assert.ok((svg.getAttribute("aria-label") ?? "").length > 10, "aria-label text alternative");
+		assert.deepEqual(svg.children.map(tag).slice(0, 2), ["title", "desc"]);
+		assert.match(svg.getAttribute("viewBox") ?? "", /^0 0 320 \d+$/);
+		assert.equal(svg.getAttribute("width"), "100%", "scales with its container, no fixed pixel width");
+		assert.equal(svg.hasAttribute("style"), false);
+	}
+	assert.match(svgs[0].getAttribute("aria-label")!, /3 inputs settled from 2026-12-18 to 2026-12-21\. Latest 45\.0s, shortest 30\.0s, longest 1\.5m\./);
+	// Cycle chart: one marker per input, joined by a line.
+	assert.equal(svgs[0].querySelectorAll("circle").length, 3);
+	assert.equal(svgs[0].querySelectorAll("path").length, 1);
+	// Outcomes and tokens: every bar is directly labelled by name and value in the SVG and again in an adjacent text list.
+	for (const [i, name, value] of [[1, "Merged", "2"], [1, "Escaped defect", "0"], [1, "Unrecorded", "1"], [2, "Input", "1200"], [2, "Cache", "400"], [2, "Output", "450"]] as const) {
+		const labels = svgs[i].querySelectorAll("text").map(text);
+		assert.ok(labels.includes(name) && labels.includes(value), `${name} labelled in chart ${i}`);
+		assert.ok(text(svgs[i].parentNode as FakeElement).includes(`${name}: ${value}`), `${name} listed beside chart ${i}`);
+	}
+	// Colours are presentation attributes only; no element carries a style attribute anywhere in the view.
+	assert.deepEqual(collectAllElements(app.content).filter((e) => e.hasAttribute("style")).map(tag), []);
+	for (const rect of svgs[1].querySelectorAll("rect")) assert.match(rect.getAttribute("fill")!, /^#[0-9a-f]{6}$/);
+	app.dispose();
+});
+
+test("A chart with no data shows an explicit empty state, never an empty axis", async (t) => {
+	const app = await boot(t, noData());
+	assert.equal(charts(app).length, 0, "no empty axes");
+	const cards = ["Cycle time per input", "Outcomes", "Token split"].map((title) => app.content.querySelectorAll("section").find((s) => s.querySelector("h3") && text(s.querySelector("h3")!) === title)!);
+	for (const card of cards) assert.match(text(card), /No data yet/);
+	app.dispose();
+});
+
+test("Withheld speed and token figures are explained plainly in the tiles and charts", async (t) => {
+	const app = await boot(t, healthy({ speed_and_cost_withheld: true, speed_and_cost_withheld_reason: "No quality metric available alongside speed and cost", token_ledger: undefined, cycle_time_series: undefined }));
+	assert.match(text(tileNamed(app, "Typical cycle time")), /Withheld/);
+	assert.equal(charts(app).length, 1, "only the outcomes chart is drawn");
+	const content = text(app.content);
+	assert.ok((content.match(/Speed and cost figures are withheld until a quality metric is available\./g) ?? []).length >= 3, "explained in the lead, the cycle chart and the token chart");
+	assert.doesNotMatch(text(tileNamed(app, "Typical cycle time")), /No data yet|\b0\b/);
+	app.dispose();
+});
+
+test("Evidence is one collapsed native disclosure holding every table, the CLI note and a data table per chart", async (t) => {
+	const app = await boot(t, healthy());
+	const details = evidence(app);
+	assert.equal(tag(details), "details");
+	assert.equal(details.hasAttribute("open"), false, "collapsed when nothing is unavailable");
+	assert.equal(app.content.querySelectorAll("details").length, 1, "one Evidence section");
+	const body = text(details);
+	for (const legacy of ["Matches /factory metrics --json.", "Store-only speed metrics", "Quality metrics (store-only and run-evidence)", "Token and cache ledger", "Outcome records (separate from settlement)", "Recorded post-settlement outcomes"]) {
+		assert.ok(body.includes(legacy), `Evidence keeps "${legacy}"`);
+	}
+	assert.ok(details.querySelector(".metrics-summary-card"), "the old tables live in Evidence");
+	for (const caption of ["Data: cycle time per input", "Data: outcomes", "Data: token split"]) assert.ok(body.includes(caption), caption);
+	assert.ok(body.includes("in_2") && body.includes("2026-12-19T10:00:00.000Z"), "the cycle data table lists each input");
+	// Nothing outside Evidence holds a table.
+	assert.equal(app.content.querySelectorAll("table").filter((tb) => {
+		for (let n = tb.parentNode as FakeElement | null; n; n = n.parentNode as FakeElement | null) if (n === details) return false;
+		return true;
+	}).length, 0);
+	app.dispose();
+});
+
+test("Evidence lists the unavailable reasons and opens itself for counted unavailable evidence", async (t) => {
+	const payload = healthy();
+	(payload.metrics as any).first_pass_approval_rate = noSample("first_pass_approval_rate", { unavailable_count: 2, unavailable_by_reason: { session_dir_removed: 2 } });
+	const app = await boot(t, payload);
+	const details = evidence(app);
+	assert.equal(details.hasAttribute("open"), true);
+	assert.ok(text(details).includes("session_dir_removed: 2"));
+	app.dispose();
+});
+
+test("Unavailable metrics evidence still shows its banner and no tiles or charts", async (t) => {
+	const app = await boot(t, { factory_id: "fac_1", evidence: "unavailable", explanation: "Gone" });
+	assert.equal(charts(app).length, 0);
+	assert.match(text(app.content), /Gone/);
+	app.dispose();
+});

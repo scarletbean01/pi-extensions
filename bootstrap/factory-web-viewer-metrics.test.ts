@@ -200,6 +200,19 @@ test("GET /api/factories/:id/metrics matches full transformed command JSON (metr
 			const nullViewerRecord = (res.body.outcomes as { records: Array<{ input_id: string; current: Record<string, unknown> }> }).records
 				.find(r => r.input_id === submitted2.input_id);
 			assert.equal("note" in nullViewerRecord!.current, false, "null note must be omitted by viewer projection (N-d4)");
+
+			// Stats chart series: additive, identifier-only, same points as the command JSON, nothing private.
+			const series = res.body.cycle_time_series as Array<Record<string, unknown>>;
+			assert.deepEqual(series, expectedCommandJson.cycle_time_series, "viewer and command JSON agree on cycle_time_series");
+			assert.equal(series.length, 2, "one point per input with a usable cycle time");
+			for (const point of series) assert.deepEqual(Object.keys(point).sort(), ["duration_ms", "input_id", "settled_at"]);
+			assert.deepEqual(series.map(p => p.input_id).sort(), [submitted1.input_id, submitted2.input_id].sort());
+			const seriesTimes = series.map(p => Date.parse(p.settled_at as string));
+			assert.deepEqual(seriesTimes, [...seriesTimes].sort((x, y) => x - y), "series is oldest settlement first");
+			const bodyText = JSON.stringify(res.body);
+			for (const leak of ["alice@example.test", "bob@example.test", "recorded_by", "record_digest", "outcome_id", "METRICS_BRIEF_1", "METRICS_BRIEF_2"]) {
+				assert.equal(bodyText.includes(leak), false, `whole metrics body must not contain ${leak}`);
+			}
 		},
 	);
 });
@@ -364,6 +377,7 @@ test("metrics endpoint enforces speed/cost withholding when no quality metric is
 			);
 			assert.equal(res.body.speed_and_cost_withheld, true);
 			assert.equal("token_ledger" in res.body, false, "token_ledger must be omitted when withheld");
+			assert.equal("cycle_time_series" in res.body, false, "cycle_time_series is speed evidence and must be omitted when withheld");
 
 			const metrics = res.body.metrics as Record<string, Record<string, unknown>>;
 			assert.equal("queue_wait" in metrics, false, "queue_wait must be omitted when withheld");

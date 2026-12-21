@@ -1939,6 +1939,7 @@ test("Behavioural: every word a view shows comes from the label table (values sw
 			const metrics = (extra: Record<string, unknown> = {}) => ({
 				report_only: true, schema_version: 1, factory_id: "fac_1", factory_name: "Alpha", generated_at: "t0", speed_and_cost_withheld: false,
 				outcomes: { available: true, settled_count: 2, cleared_count: 0, with_outcome_count: 1, unrecorded_count: 1, coverage_label: "2 settled, 1 with outcome", by_kind: { merged: 1 }, records: [{ input_id: "in_1", current: { seq: 1, outcome: "merged", note: "ok" }, history_count: 2, history: [] }] },
+				cycle_time_series: [{ input_id: "in_1", settled_at: "2026-12-18T10:00:00.000Z", duration_ms: 60000 }, { input_id: "in_2", settled_at: "2026-12-20T10:00:00.000Z", duration_ms: 90000 }],
 				token_ledger: { available: true, totals: { input: 1, cache_read: 2, cache_write: 3, output: 4 }, recorded_attempts: 1, usage_unavailable_count: 1, usage_unavailable_by_reason: { pre_ledger_version: 1 }, runs_without_evidence_count: 1, runs_without_evidence_by_reason: { x: 1 }, command_nodes_skipped: 1, models: ["m1"] },
 				metrics: {
 					queue_wait: { id: "queue_wait", label: "Queue wait", available: true, value: { mean_ms: 1000, min_ms: 1, max_ms: 2, total_ms: 3 }, sample_size: 1, unavailable_count: 0, unavailable_by_reason: {} },
@@ -2097,7 +2098,11 @@ test("Behavioural: every word a view shows comes from the label table (values sw
 				["proposals", "?factory=fac_1&view=needs-you", { "/api/factories/fac_1/proposals": proposals }],
 				["proposals empty", "?factory=fac_1&view=needs-you", { "/api/factories/fac_1/proposals": { factory_id: "fac_1", evidence: "available", explanation: "Proposals", records: [], absence: "no records" } }],
 				["metrics", "?factory=fac_1&view=stats", { "/api/factories/fac_1/metrics": metrics() }],
-				["metrics withheld", "?factory=fac_1&view=stats", { "/api/factories/fac_1/metrics": metrics({ speed_and_cost_withheld: true, speed_and_cost_withheld_reason: "No quality metric" }) }],
+				// Ticket 06: Stats in every state it words itself (healthy above; one-point chart, no data, partial evidence, withheld, unavailable).
+				["metrics one point", "?factory=fac_1&view=stats", { "/api/factories/fac_1/metrics": metrics({ cycle_time_series: [{ input_id: "in_1", settled_at: "2026-12-18T10:00:00.000Z", duration_ms: 60000 }] }) }],
+				["metrics no data", "?factory=fac_1&view=stats", { "/api/factories/fac_1/metrics": metrics({ cycle_time_series: [], outcomes: { available: true, settled_count: 0, cleared_count: 0, with_outcome_count: 0, unrecorded_count: 0, coverage_label: "0 settled, 0 with outcome", by_kind: {}, records: [] }, token_ledger: { available: false, usage_unavailable_count: 0, usage_unavailable_by_reason: {} }, metrics: {} }) }],
+				["metrics partial", "?factory=fac_1&view=stats", { "/api/factories/fac_1/metrics": metrics({ outcomes: { available: false, error: "Outcome store unreadable", settled_count: 3, cleared_count: 0, with_outcome_count: null, unrecorded_count: null, coverage_label: "3 settled, outcome evidence unavailable", by_kind: {}, records: [] }, token_ledger: { available: true, totals: { input: 1, cache_read: 0, cache_write: 0, output: 1 }, recorded_attempts: 0, usage_unavailable_count: 0, usage_unavailable_by_reason: {} } }) }],
+				["metrics withheld", "?factory=fac_1&view=stats", { "/api/factories/fac_1/metrics": metrics({ speed_and_cost_withheld: true, speed_and_cost_withheld_reason: "No quality metric", cycle_time_series: undefined, token_ledger: undefined }) }],
 				["output mismatch", "?factory=fac_1&view=graph", { "/api/factories/fac_1/live": live(), "/api/factories/fac_1/output?node=left": { evidence: "available" } }, selectLeft],
 				["http error", "?factory=fac_1&view=work", { "/api/factories/fac_1/queue?filter=open": () => jsonResp(503, { error: "Backend said no" }) }],
 				["network error", "?factory=fac_1&view=needs-you", { "/api/factories/fac_1/requests": () => { throw new Error("socket closed"); } }],
