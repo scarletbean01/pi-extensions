@@ -503,3 +503,47 @@ test("Overview announces meaningful state changes politely and not the whole pag
 		app.dispose();
 	});
 });
+
+test("A settled run whose steps are no longer mounted still reads as ended, with no step row", async (t) => {
+	await withViewer(t, async (boot) => {
+		const ended = { factory_id: "fac_1", current_version: "v3", checked_at: CHECKED_AT, state: "ended", reason: "The most recent released run has a durable settlement.", run: { run_id: "run-1", attempt_id: "att-1", bound_version: "v3" }, outcome: "succeeded", settlement: "settled", capacity_release: "released", graph: { evidence: "not applicable", absence: "not applicable", explanation: "Historical settled run topology is not mounted as a live graph." } };
+		const app = await boot("?factory=fac_1", { [LIVE]: ended, [QUEUE]: emptyQueue });
+		assert.equal(headings(app.content)[0], "Ended: Finished cleanly");
+		assert.match(text(app.content), /■ Ended/);
+		assert.match(text(app.content), /steps of a finished run are not kept/);
+		assert.equal(app.content.querySelectorAll("table").length, 0);
+		assert.equal(app.content.querySelector("progress"), null);
+		app.dispose();
+	});
+});
+
+test("The Overview reserves a column beside the timeline for the Attention list and shows no placeholder wording in it", async (t) => {
+	await withViewer(t, async (boot) => {
+		const app = await boot("?factory=fac_1", { [LIVE]: runningLive(sevenSteps), [QUEUE]: emptyQueue });
+		const row = app.content.querySelectorAll("div").find((d) => d.classList.contains("row") && d.children.length === 2 && d.querySelector("section"))!;
+		assert.ok(row, "timeline row exists");
+		const [timeline, attention] = row.children as FakeElement[];
+		assert.ok(timeline.classList.contains("l7") && attention.classList.contains("l5"));
+		assert.equal(attention.children.length, 0, "nothing is shown in the reserved column");
+		assert.doesNotMatch(text(app.content), /nothing needs you|needs you/i, "no claim about attention before the list exists");
+		app.dispose();
+	});
+});
+
+test("The Overview and Live Graph tabs switch without leaking one view's DOM into the other", async (t) => {
+	await withViewer(t, async (boot) => {
+		const app = await boot("?factory=fac_1", { [LIVE]: runningLive(sevenSteps), [QUEUE]: emptyQueue });
+		const tab = (view: string) => app.viewsNav.querySelectorAll("[data-view]").find((a) => a.getAttribute("data-view") === view)!;
+		for (const fn of tab("live").listeners.get("click") ?? []) fn({ button: 0, preventDefault() {} });
+		await flushMicrotasks();
+		assert.ok(app.content.querySelectorAll("svg").length > 0, "Live Graph draws the graph");
+		assert.equal(app.content.querySelectorAll("table").length, 0, "and none of the Overview");
+		assert.equal(tab("live").getAttribute("aria-current"), "page");
+		for (const fn of tab("overview").listeners.get("click") ?? []) fn({ button: 0, preventDefault() {} });
+		await flushMicrotasks();
+		assert.equal(headings(app.content)[0], "Running, step 3 of 7: reviewer");
+		assert.equal(app.content.querySelectorAll("svg").length, 0);
+		assert.equal(tab("overview").getAttribute("aria-current"), "page");
+		app.dispose();
+	});
+});

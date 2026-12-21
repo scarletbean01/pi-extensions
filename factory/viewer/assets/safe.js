@@ -561,7 +561,6 @@
     overview_retired: "Permanently retired",
     overview_retired_note: "This factory was permanently retired. It shows no progress and launches nothing; its retained records stay readable.",
     overview_steps: "Steps of this run",
-    overview_steps_heading: "Steps",
     overview_progress_name: "Steps finished",
     overview_steps_finished: (p1, p2) => `${p1} of ${p2} steps finished`,
     overview_elapsed: (p1) => `Elapsed ${p1}`,
