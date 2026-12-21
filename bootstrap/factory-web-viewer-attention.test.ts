@@ -85,7 +85,7 @@ const attentionColumn = (app: Booted) => {
 const cards = (app: Booted) => attentionColumn(app).querySelectorAll("li").filter((li) => li.classList.contains("collection-item"));
 const commandOf = (card: FakeElement) => text(card.querySelector("code")!);
 
-test("A blocked queue head is an Attention item with headline, reason, who must act, a link to the Queue and a command hint", async (t) => {
+test("A blocked queue head is an Attention item with headline, reason, who must act, a link to Work and a command hint", async (t) => {
 	await withViewer(t, async (boot) => {
 		const app = await boot("?factory=fac_1", { [LIVE]: { ...idleLive, state: "blocked", reason: "Stopped." }, [QUEUE]: blockedHeadQueue() });
 		const col = attentionColumn(app);
@@ -97,9 +97,9 @@ test("A blocked queue head is an Attention item with headline, reason, who must 
 		assert.match(text(card), /The factory stop fence is active\./, "the reason is the head's own explanation");
 		assert.match(text(card), /Who must act: You, in the managing Pi session/);
 		assert.match(text(card), /Needs you/, "the tier is a word as well as a symbol");
-		const link = card.querySelectorAll("a").find((a) => /Queue/.test(a.textContent))!;
-		assert.ok(link, "links to the Queue");
-		assert.equal(link.getAttribute("href"), "/?factory=fac_1&view=queue&filter=open");
+		const link = card.querySelectorAll("a").find((a) => /Work/.test(a.textContent))!;
+		assert.ok(link, "links to Work");
+		assert.equal(link.getAttribute("href"), "/?factory=fac_1&view=work&filter=open");
 		assert.equal(commandOf(card), "/factory resume fac_1", "docs/factory-guide.md: a stopped head is cleared by /factory resume");
 		assert.equal(card.querySelectorAll("button").length, 1, "the only control is the copy button");
 		app.dispose();
@@ -164,7 +164,7 @@ test("A pending Direction request is an Attention item marked waiting for you, w
 		assert.match(text(card), /Waiting for you/);
 		assert.match(text(card), /Who must act: You, in the managing Pi session/);
 		assert.equal(commandOf(card), "/factory respond fac_1 req-7");
-		assert.equal(card.querySelectorAll("a").find((a) => /Requests/.test(a.textContent))?.getAttribute("href"), "/?factory=fac_1&view=requests");
+		assert.equal(card.querySelectorAll("a").find((a) => /Needs you/.test(a.textContent))?.getAttribute("href"), "/?factory=fac_1&view=needs-you");
 		app.dispose();
 	});
 });
@@ -176,7 +176,7 @@ test("A Constraint proposal awaiting review is an Attention item with the verifi
 		const [card] = cards(app);
 		assert.equal(card.querySelector("h4")?.textContent, "A proposed rule is waiting for review");
 		assert.equal(commandOf(card), "/factory review-proposal fac_1 prop-3");
-		assert.equal(card.querySelectorAll("a").find((a) => /Proposals/.test(a.textContent))?.getAttribute("href"), "/?factory=fac_1&view=proposals");
+		assert.equal(card.querySelectorAll("a").find((a) => /Needs you/.test(a.textContent))?.getAttribute("href"), "/?factory=fac_1&view=needs-you");
 		app.dispose();
 	});
 });
@@ -372,7 +372,7 @@ test("No Attention item offers anything but the copy button and links to read-on
 		assert.equal(col.querySelectorAll("button").length, cards(app).length, "one copy button per item and nothing else");
 		assert.equal(col.querySelectorAll("button").filter((b) => !/^Copy command$/.test(b.textContent)).length, 0);
 		assert.equal(col.querySelectorAll("form, input, select, textarea").length, 0);
-		for (const a of col.querySelectorAll("a")) assert.match(a.getAttribute("href") ?? "", /^\/\?factory=fac_1&view=(queue&filter=open|requests|proposals)$/);
+		for (const a of col.querySelectorAll("a")) assert.match(a.getAttribute("href") ?? "", /^\/\?factory=fac_1&view=(work&filter=open|needs-you)$/);
 		assert.ok(!app.requested.some((u) => /method=|POST/.test(u)));
 		app.dispose();
 	});

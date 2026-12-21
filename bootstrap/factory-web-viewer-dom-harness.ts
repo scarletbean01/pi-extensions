@@ -265,7 +265,7 @@ export function bootShellApp(
 	const tabsList = new FakeElement("ul", null, fakeDocument);
 	tabsList.setAttribute("class", "tabs tabs-transparent");
 
-	const viewNames = ["factories", "overview", "live", "inspect", "queue", "receipts", "requests", "proposals", "metrics"];
+	const viewNames = ["overview", "graph", "work", "needs-you", "stats"];
 	viewNames.forEach((v, idx) => {
 		const li = new FakeElement("li", null, fakeDocument);
 		li.setAttribute("class", "tab");
@@ -279,7 +279,15 @@ export function bootShellApp(
 	const tabIndicator = new FakeElement("li", null, fakeDocument);
 	tabIndicator.setAttribute("class", "indicator");
 	tabsList.append(tabIndicator);
-	viewsNav.append(menuToggle, headerScope, tabsList);
+	/* The secondary Definition link sits beside the tabs, not among them. */
+	const definitionList = new FakeElement("ul", null, fakeDocument);
+	definitionList.setAttribute("class", "right");
+	const definitionItem = new FakeElement("li", null, fakeDocument);
+	const definitionLink = new FakeElement("a", null, fakeDocument);
+	definitionLink.setAttribute("data-view", "definition");
+	definitionItem.append(definitionLink);
+	definitionList.append(definitionItem);
+	viewsNav.append(menuToggle, definitionList, headerScope, tabsList);
 	header.append(viewsNav);
 
 	const drawerBackdrop = new FakeElement("div", null, fakeDocument);
@@ -300,7 +308,12 @@ export function bootShellApp(
 	factoriesList.id = "factories-list";
 	factoriesList.setAttribute("class", "collection");
 	factoriesNav.append(factoriesList);
-	sidebar.append(drawerClose, factoriesNav);
+	/* The sidebar heading is the way back to the factories list. */
+	const factoriesHeading = new FakeElement("h2", null, fakeDocument);
+	const factoriesLink = new FakeElement("a", null, fakeDocument);
+	factoriesLink.setAttribute("data-view", "factories");
+	factoriesHeading.append(factoriesLink);
+	sidebar.append(drawerClose, factoriesHeading, factoriesNav);
 
 	const mainContent = new FakeElement("main", null, fakeDocument);
 	mainContent.id = "main-content";
@@ -316,6 +329,7 @@ export function bootShellApp(
 	body.append(skipLink, header, drawerBackdrop, sidebar, mainContent);
 
 	const pushHistory: string[] = [];
+	const replaceHistory: string[] = [];
 	const locationObj = { origin: viewerUrl, pathname: "/", search: initialSearch };
 	const mqlListeners: Array<() => void> = [];
 	let nextTimerId = 1;
@@ -351,6 +365,12 @@ export function bootShellApp(
 		history: {
 			pushState(_s: unknown, _t: string, nextUrl: string) {
 				pushHistory.push(nextUrl);
+				const parsed = new URL(nextUrl, viewerUrl);
+				locationObj.pathname = parsed.pathname;
+				locationObj.search = parsed.search;
+			},
+			replaceState(_s: unknown, _t: string, nextUrl: string) {
+				replaceHistory.push(nextUrl);
 				const parsed = new URL(nextUrl, viewerUrl);
 				locationObj.pathname = parsed.pathname;
 				locationObj.search = parsed.search;
@@ -424,6 +444,9 @@ export function bootShellApp(
 		fakeDocument,
 		locationObj,
 		pushHistory,
+		replaceHistory,
+		definitionLink,
+		factoriesLink,
 		triggerResize,
 		dispatchDocKey,
 		dispatchWindowPopstate,

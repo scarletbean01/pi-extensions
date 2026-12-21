@@ -534,11 +534,11 @@ test("The Overview and Live Graph tabs switch without leaking one view's DOM int
 	await withViewer(t, async (boot) => {
 		const app = await boot("?factory=fac_1", { [LIVE]: runningLive(sevenSteps), [QUEUE]: emptyQueue });
 		const tab = (view: string) => app.viewsNav.querySelectorAll("[data-view]").find((a) => a.getAttribute("data-view") === view)!;
-		for (const fn of tab("live").listeners.get("click") ?? []) fn({ button: 0, preventDefault() {} });
+		for (const fn of tab("graph").listeners.get("click") ?? []) fn({ button: 0, preventDefault() {} });
 		await flushMicrotasks();
 		assert.ok(app.content.querySelectorAll("svg").length > 0, "Live Graph draws the graph");
 		assert.equal(app.content.querySelectorAll("table").length, 0, "and none of the Overview");
-		assert.equal(tab("live").getAttribute("aria-current"), "page");
+		assert.equal(tab("graph").getAttribute("aria-current"), "page");
 		for (const fn of tab("overview").listeners.get("click") ?? []) fn({ button: 0, preventDefault() {} });
 		await flushMicrotasks();
 		assert.equal(headings(app.content)[0], "Running, step 3 of 7: reviewer");
@@ -607,7 +607,7 @@ test("The finished-step and elapsed memory survives an Uncertain blip and a tab 
 		assert.ok(progressOf(app)!.value >= 2, "an Uncertain snapshot does not wipe what was seen finished");
 		assert.ok(minutes(elapsedOf(app)) >= minutes(before) - 1, "nor the earliest start");
 		const tab = (view: string) => app.viewsNav.querySelectorAll("[data-view]").find((a) => a.getAttribute("data-view") === view)!;
-		for (const fn of tab("live").listeners.get("click") ?? []) fn({ button: 0, preventDefault() {} });
+		for (const fn of tab("graph").listeners.get("click") ?? []) fn({ button: 0, preventDefault() {} });
 		await flushMicrotasks();
 		for (const fn of tab("overview").listeners.get("click") ?? []) fn({ button: 0, preventDefault() {} });
 		await flushMicrotasks();

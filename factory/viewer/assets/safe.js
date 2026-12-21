@@ -120,7 +120,11 @@
     all_include_finished: "All (include finished)",
     submission_reference: "Submission reference",
     look_up_receipt: "Look up receipt",
-    enter_a_submission_reference_above_or_: "Enter a submission reference above or follow a receipt link from the Queue view.",
+    work_receipt_loading: "Loading the receipt…",
+    work_requested_receipt: "Receipt you asked for",
+    work_lookup_heading: "Look up a receipt",
+    needs_you_requests: "Requests",
+    needs_you_proposals: "Proposals",
     question: "Question: ",
     choices: "Choices: ",
     route: (p1) => ` -> route: ${p1}`,
@@ -144,7 +148,7 @@
     evidence_unavailable_4: (p1) => `evidence unavailable — ${p1}`,
     settled_with_outcome: (p1, p2) => `${p1} settled, ${p2} with outcome`,
     select_a_factory_from_the_factories_si: "Select a factory from the Factories sidebar or Factories view first.",
-    loading_live_graph: "Loading Live Graph…",
+    loading_live_graph: "Loading Graph…",
     loading: (p1) => `Loading ${p1}…`,
     deleted_2: "Deleted",
     this_factory_is_permanently_deleted: "This factory is permanently deleted",
@@ -366,7 +370,7 @@
     inspected: "inspected",
     unrecorded: (p1) => `unrecorded=${p1}`,
     management: "management",
-    live_graph: "Live Graph",
+    live_graph: "Graph",
     factory: "Factory",
     factory_id: "Factory ID",
     status: "Status",
@@ -640,13 +644,11 @@
     view: Object.seal({
       "factories": "Factories",
       "overview": "Overview",
-      "live": "Live Graph",
-      "inspect": "Inspect",
-      "queue": "Queue",
-      "receipts": "Receipts",
-      "requests": "Requests",
-      "proposals": "Proposals",
-      "metrics": "Metrics",
+      "graph": "Graph",
+      "work": "Work",
+      "needs-you": "Needs you",
+      "stats": "Stats",
+      "definition": "Definition",
     }),
     status: Object.seal({
       "running": "Running",
@@ -822,7 +824,19 @@
 
   const VALID_ID = Object.freeze(/^[A-Za-z0-9_-]{1,128}$/);
   const VALID_VERSION = Object.freeze(/^v[1-9][0-9]*$/);
-  const VALID_VIEWS = freezeSet(["factories", "overview", "live", "inspect", "queue", "receipts", "requests", "proposals", "metrics"]);
+  /* Views a page URL may name: the canonical ones, then the retired names that redirect to their new home. */
+  const CANONICAL_VIEWS = freezeSet(["factories", "overview", "graph", "work", "needs-you", "stats", "definition"]);
+  const VIEW_REDIRECTS = Object.freeze({
+    __proto__: null,
+    live: "graph",
+    inspect: "definition",
+    queue: "work",
+    receipts: "work",
+    requests: "needs-you",
+    proposals: "needs-you",
+    metrics: "stats",
+  });
+  const VALID_VIEWS = freezeSet([...CANONICAL_VIEWS, ...Object.keys(VIEW_REDIRECTS)]);
 
   const PAGE_OWNED_IDS = freezeSet([
     "menu-toggle",
@@ -972,20 +986,47 @@
     return revalidated;
   }
 
+  function canonicalView(view) {
+    if (typeof view !== "string") return "";
+    if (Object.hasOwn(VIEW_REDIRECTS, view)) return VIEW_REDIRECTS[view];
+    return CANONICAL_VIEWS.has(view) ? view : "";
+  }
+
   function pageUrl(params) {
     const sp = new URLSearchParams();
     if (params.factory && VALID_ID.test(params.factory)) sp.set("factory", params.factory);
-    const view = VALID_VIEWS.has(params.view) ? params.view : (params.factory ? "overview" : "factories");
+    const view = canonicalView(params.view) || (params.factory ? "overview" : "factories");
     sp.set("view", view);
-    if (view === "inspect") {
+    if (view === "definition") {
       if (params.version && VALID_VERSION.test(params.version)) sp.set("version", params.version);
       if (params.node && VALID_ID.test(params.node)) sp.set("node", params.node);
-    } else if (view === "queue") {
-      sp.set("filter", params.filter === "all" ? "all" : "open");
-    } else if (view === "receipts" && typeof params.reference === "string" && params.reference.trim()) {
-      sp.set("reference", params.reference.trim());
+    } else if (view === "work") {
+      const reference = typeof params.reference === "string" ? params.reference.trim() : "";
+      if (params.filter || !reference) sp.set("filter", params.filter === "all" ? "all" : "open");
+      if (reference) sp.set("reference", reference);
     }
     return `/?${sp.toString()}`;
+  }
+
+  /* A retired `?view=` value names its new home; every other known parameter is carried over unchanged.
+     Returns the replacement query string, or null when the query needs no redirect. */
+  function redirectLegacySearch(search) {
+    const sp = new URLSearchParams(search);
+    const legacy = sp.get("view") || "";
+    if (!Object.hasOwn(VIEW_REDIRECTS, legacy)) return null;
+    const out = new URLSearchParams();
+    const factory = sp.get("factory") || "";
+    if (VALID_ID.test(factory)) out.set("factory", factory);
+    out.set("view", VIEW_REDIRECTS[legacy]);
+    const version = sp.get("version") || "";
+    if (VALID_VERSION.test(version)) out.set("version", version);
+    const node = sp.get("node") || "";
+    if (VALID_ID.test(node)) out.set("node", node);
+    const filter = sp.get("filter") || "";
+    if (filter === "all" || filter === "open") out.set("filter", filter);
+    const reference = (sp.get("reference") || "").trim();
+    if (reference) out.set("reference", reference);
+    return `?${out.toString()}`;
   }
 
   function pageUrlFromApiOrHref(rawUrl, baseOrigin) {
@@ -996,7 +1037,7 @@
     try {
       const parsed = new URL(checked, origin);
       if (parsed.pathname === "/" || parsed.pathname === "/index.html") {
-        return `${parsed.pathname}${parsed.search}${parsed.hash}`;
+        return `${parsed.pathname}${redirectLegacySearch(parsed.search) ?? parsed.search}${parsed.hash}`;
       }
       const apiMatch = /^\/api\/factories\/([^/]+)\/(live|inspect|queue|receipts|requests|proposals|metrics)$/.exec(parsed.pathname);
       if (!apiMatch) return null;
@@ -1021,9 +1062,8 @@
   }
 
   function getViewLabel(view, fallback) {
-    if (typeof view === "string" && Object.hasOwn(VIEW_LABELS, view)) {
-      return VIEW_LABELS[view];
-    }
+    const canonical = canonicalView(view);
+    if (canonical) return VIEW_LABELS[canonical];
     if (typeof view === "string" && view.trim()) {
       return fallback || T.unknown(view);
     }
@@ -1573,7 +1613,7 @@
     const hidden = event && event.hidden !== undefined ? Boolean(event.hidden) : Boolean(pollState?.hidden);
     const inFlight = Boolean(pollState?.inFlight);
     const hasPendingTimer = Boolean(pollState?.hasPendingTimer);
-    const eligible = (activeView === "live" || activeView === "overview") && typeof selectedFactoryId === "string" && selectedFactoryId.length > 0 && !hidden;
+    const eligible = (activeView === "graph" || activeView === "overview") && typeof selectedFactoryId === "string" && selectedFactoryId.length > 0 && !hidden;
     const type = event && typeof event.type === "string" ? event.type : "";
 
     if (type === "visibility-change") {
@@ -1891,7 +1931,7 @@
         if (kind === "uncertain") unconfirmed = true;
         else if ((head.eligible === false && ATTENTION_BLOCKING_KINDS.has(kind)) || (headEntry && headEntry.disposition === "blocked" && kind !== "empty")) {
           blocked.push({
-            key: `blocked:${headInput}`, tier: "person", source: "blocked", view: "queue", blockingKind: kind,
+            key: `blocked:${headInput}`, tier: "person", source: "blocked", view: "work", blockingKind: kind,
             reference: attentionText(head.reference), inputId: headInput, reason: attentionText(head.explanation),
           });
         }
@@ -1916,11 +1956,11 @@
         const ids = { inputId: attentionText(item.input_id), attemptId: attentionText(item.attempt_id), requestId: attentionText(item.request_id), proposalId: attentionText(item.proposal_id) };
         const requestState = item.request_state === "awaiting_consumption" || item.request_state === "uncertain" ? item.request_state : "awaiting_answer";
         if (item.kind === "intervention") {
-          if (requestState !== "awaiting_answer") unconfirmedRequests.push({ key: `request:${ids.requestId || index}`, tier: "notice", source: "request", view: "requests", requestState, ...ids });
-          else requests.push({ key: `request:${ids.requestId || index}`, tier: "person", source: "request", view: "requests", requestState, ...ids });
+          if (requestState !== "awaiting_answer") unconfirmedRequests.push({ key: `request:${ids.requestId || index}`, tier: "notice", source: "request", view: "needs-you", requestState, ...ids });
+          else requests.push({ key: `request:${ids.requestId || index}`, tier: "person", source: "request", view: "needs-you", requestState, ...ids });
         }
-        else if (item.kind === "constraint_proposal") proposals.push({ key: `proposal:${ids.proposalId || index}`, tier: "person", source: "proposal", view: "proposals", ...ids });
-        else if (item.kind === "failed_run") { if (stillRelevant(ids.inputId)) failedRuns.push({ key: `failed:${ids.attemptId || ids.inputId || index}`, tier: "failure", source: "failed_run", view: "queue", ...ids }); }
+        else if (item.kind === "constraint_proposal") proposals.push({ key: `proposal:${ids.proposalId || index}`, tier: "person", source: "proposal", view: "needs-you", ...ids });
+        else if (item.kind === "failed_run") { if (stillRelevant(ids.inputId)) failedRuns.push({ key: `failed:${ids.attemptId || ids.inputId || index}`, tier: "failure", source: "failed_run", view: "work", ...ids }); }
         else unconfirmed = true;
       });
       const reported = new Set(failedRuns.map((item) => item.inputId).filter(Boolean));
@@ -1928,10 +1968,10 @@
         if (entry.disposition !== "settled" || (entry.run_outcome !== "failed" && entry.run_outcome !== "partial")) continue;
         const inputId = attentionText(entry.input_id);
         if (inputId && reported.has(inputId)) continue;
-        results.push({ key: `result:${inputId || entry.reference}`, tier: "failure", source: "result", view: "queue", outcome: entry.run_outcome, reference: attentionText(entry.reference), inputId });
+        results.push({ key: `result:${inputId || entry.reference}`, tier: "failure", source: "result", view: "work", outcome: entry.run_outcome, reference: attentionText(entry.reference), inputId });
       }
     }
-    const notices = unconfirmed ? [{ key: "notice:uncertain", tier: "notice", source: "uncertain", view: "queue" }] : [];
+    const notices = unconfirmed ? [{ key: "notice:uncertain", tier: "notice", source: "uncertain", view: "work" }] : [];
     const ordered = [...blocked, ...requests, ...proposals, ...failedRuns, ...results, ...unconfirmedRequests, ...notices];
     return { deleted: false, readable: q !== null, total: ordered.length, items: ordered.slice(0, ATTENTION_ITEM_CAP) };
   }
@@ -1966,6 +2006,9 @@
     VALID_ID,
     VALID_VERSION,
     VALID_VIEWS,
+    CANONICAL_VIEWS,
+    canonicalView,
+    redirectLegacySearch,
     PAGE_OWNED_IDS,
     LABELS,
     T,
