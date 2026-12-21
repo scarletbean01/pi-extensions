@@ -325,6 +325,7 @@ test("Stats headings follow a valid hierarchy without h4 -> h3 inversions or h2 
 		.map((e) => ({ level: Number(e.tagName[1]), text: text(e) }));
 	assert.equal(headings[0].level, 3, "first heading under h2 Stats is h3");
 	const evIdx = headings.findIndex((h) => h.text === "Evidence");
+	assert.ok(evIdx >= 0);
 	assert.equal(headings[evIdx].level, 3, "Evidence disclosure uses h3");
 	const sumIdx = headings.findIndex((h) => h.text.startsWith("Metrics summary:"));
 	assert.equal(headings[sumIdx].level, 4, "Metrics summary uses h4 inside h3 Evidence");
@@ -334,4 +335,34 @@ test("Stats headings follow a valid hierarchy without h4 -> h3 inversions or h2 
 		prev = h.level;
 	}
 	app.dispose();
+});
+
+test("SF-2 & Nit 1: Evidence summary reads Evidence and auto-opens when only token_ledger is unavailable", async (t) => {
+	const healthyApp = await boot(t, healthy());
+	const healthySummary = evidence(healthyApp).querySelector("summary")!;
+	assert.equal(text(healthySummary), "Evidence", "collapsed summary visibly reads Evidence");
+	assert.equal(healthySummary.getAttribute("aria-label"), "Evidence");
+	assert.equal(evidence(healthyApp).hasAttribute("open"), false, "healthy factory keeps Evidence collapsed");
+	healthyApp.dispose();
+
+	const ledgerUnavail = await boot(t, healthy({
+		token_ledger: { available: false, status: "evidence_unavailable", totals: null, recorded_attempts: 0, usage_unavailable_count: 2, usage_unavailable_by_reason: { pre_ledger_version: 2 }, runs_without_evidence_count: 0, runs_without_evidence_by_reason: {}, command_nodes_skipped: 0, models: [] },
+	}));
+	assert.equal(evidence(ledgerUnavail).hasAttribute("open"), true, "usage_unavailable_count > 0 opens Evidence even when metrics/outcomes are available");
+	assert.match(text(ledgerUnavail.content), /Can't confirm this chart/);
+	ledgerUnavail.dispose();
+
+	const runsMissing = await boot(t, healthy({
+		token_ledger: { available: false, status: "evidence_unavailable", totals: null, recorded_attempts: 0, usage_unavailable_count: 0, usage_unavailable_by_reason: {}, runs_without_evidence_count: 1, runs_without_evidence_by_reason: { session_dir_removed: 1 }, command_nodes_skipped: 0, models: [] },
+	}));
+	assert.equal(evidence(runsMissing).hasAttribute("open"), true, "runs_without_evidence_count > 0 opens Evidence");
+	runsMissing.dispose();
+
+	const withheld = await boot(t, healthy({
+		speed_and_cost_withheld: true,
+		speed_and_cost_withheld_reason: "No quality metric",
+		token_ledger: { available: false, status: "evidence_unavailable", totals: null, recorded_attempts: 0, usage_unavailable_count: 2, usage_unavailable_by_reason: { pre_ledger_version: 2 }, runs_without_evidence_count: 0, runs_without_evidence_by_reason: {}, command_nodes_skipped: 0, models: [] },
+	}));
+	assert.equal(evidence(withheld).hasAttribute("open"), false, "withheld speed/cost does not auto-open Evidence for token_ledger alone");
+	withheld.dispose();
 });

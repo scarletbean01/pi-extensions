@@ -1,4 +1,4 @@
-/* Read-only Factory Web Viewer client (ticket 08).
+/* Read-only Factory Web Viewer client.
    Renders exclusively via safe DOM nodes, textContent, and allowlisted attributes. */
 "use strict";
 
@@ -434,12 +434,16 @@ function plainResultNode(data) {
 }
 
 /* A native, keyboard-operable "Details" disclosure holding a view's identifier and evidence fields. */
-function detailsDisclosure(headingText, bodyNodes, shouldOpen, context, headingTag = "h4") {
+function detailsDisclosure(headingText, bodyNodes, shouldOpen, context, headingTag = "h4", summaryLabel = labelOf("details")) {
   const disclosure = el("details", undefined, { class: "collapsible" });
-  /* The visible word stays "Details"; the accessible name adds the section so repeated disclosures are distinguishable. */
-  disclosure.append(el("summary", labelOf("details"), {
+  const visibleSummary = summaryLabel || labelOf("details");
+  /* The visible word stays "Details" (or a section label such as "Evidence" on Stats); the accessible name combines heading and context when needed. */
+  const ariaLabel = visibleSummary === labelOf("details") || visibleSummary !== headingText
+    ? (context ? T.details_named_for(headingText, context) : T.details_named(headingText))
+    : visibleSummary;
+  disclosure.append(el("summary", visibleSummary, {
     class: "collapsible-header",
-    "aria-label": context ? T.details_named_for(headingText, context) : T.details_named(headingText),
+    "aria-label": ariaLabel,
   }));
   const body = el("div", undefined, { class: "collapsible-body" });
   body.append(el(headingTag, headingText), el("p", hintText("details"), { class: "grey-text text-darken-3" }), ...bodyNodes);
@@ -916,7 +920,7 @@ function createFactoriesDom() {
   const deletedSlot = el("div");
   activeSlot.append(noneSlot, heading, row, detailsHost);
   root.append(staleSlot, activeSlot, damagedSlot, deletedSlot);
-  return { root, staleSlot, staleSig: "", heading, row, detailsHost, details: null, idsSig: null, noneSlot, cards: new Map(), damagedSlot, damagedSig: null, deletedSlot, deletedSig: null };
+  return { root, staleSlot, staleSig: "", heading, row, detailsHost, details: null, detailsNeeded: false, idsSig: null, noneSlot, cards: new Map(), damagedSlot, damagedSig: null, deletedSlot, deletedSig: null };
 }
 
 function patchFactoriesDom(fd) {
@@ -964,9 +968,10 @@ function patchFactoriesDom(fd) {
         fd.detailsBody = el("div");
         fd.details = detailsDisclosure(T.factory_identifiers, [fd.detailsBody], needOpen, undefined, "h3");
         fd.detailsHost.append(fd.details);
-      } else if (needOpen) {
+      } else if (needOpen && !fd.detailsNeeded) {
         setDetailsOpen(fd.details, true);
       }
+      fd.detailsNeeded = needOpen;
       fd.detailsBody.replaceChildren(table);
     }
   }
@@ -1217,7 +1222,12 @@ function renderDelegateOutputSection(del, evidenceSink) {
     factItem(T.usage, formatDelegateUsageText(del.usage)),
   );
   /* Posture, versions, session and transcript are evidence: they go under the attempt's Details, the warning pill stays beside the heading. */
-  if (evidenceSink) evidenceSink.push(metaDl); else sec.append(metaDl);
+  if (evidenceSink) {
+    evidenceSink.push(metaDl);
+    if (!isBypass) return null;
+  } else {
+    sec.append(metaDl);
+  }
   return sec;
 }
 
@@ -1387,7 +1397,8 @@ function buildAttemptBodyNodes(att, attKey, ds, existingEntry, nextTrackedDisclo
       nodes.push(renderCommandOutputSection(att.command, evidence));
     }
     if (att.delegate && typeof att.delegate === "object") {
-      nodes.push(renderDelegateOutputSection(att.delegate, evidence));
+      const delegateSec = renderDelegateOutputSection(att.delegate, evidence);
+      if (delegateSec) nodes.push(delegateSec);
     }
 
     if (att.verification && Array.isArray(att.verification.items) && att.verification.items.length > 0) {
@@ -1524,7 +1535,8 @@ function buildAttemptBodyNodes(att, attKey, ds, existingEntry, nextTrackedDisclo
       nodes.push(renderCommandOutputSection(att.command, evidence));
     }
     if (att.delegate && typeof att.delegate === "object") {
-      nodes.push(renderDelegateOutputSection(att.delegate, evidence));
+      const delegateSec = renderDelegateOutputSection(att.delegate, evidence);
+      if (delegateSec) nodes.push(delegateSec);
     }
     if (typeof att.omitted_characters === "number" && att.omitted_characters > 0) {
       nodes.push(el("p", T.truncated_character_omitted(att.omitted_characters), { class: "grey-text text-darken-3" }));
@@ -1864,16 +1876,17 @@ function leadItem(label) {
   return { box, dd };
 }
 
-/* Model or harness, read from the node's Attempt output once it has loaded; a command node runs no model. */
+/* Model or harness, preferring delegate evidence from Attempt output and falling back to the bound Pi agent model from /live; a command node runs no model. */
 function panelModelText(node, att, outAtt, ds) {
   if (node.kind === "command" || (att && att.command) || (outAtt && outAtt.command && !outAtt.delegate)) return T.node_model_not_applicable;
-  if (!outAtt && !ds.outputHasRendered) return T.node_model_not_loaded;
-  if (!outAtt && (ds.outputLastError || ds.outputEvidenceUnavailable)) return T.node_model_unreadable;
+  const nodeModel = typeof node.model === "string" && node.model.trim() ? node.model.trim() : "";
+  if (!outAtt && !ds.outputHasRendered) return nodeModel || T.node_model_not_loaded;
+  if (!outAtt && (ds.outputLastError || ds.outputEvidenceUnavailable)) return nodeModel || T.node_model_unreadable;
   const delegate = outAtt && outAtt.delegate && typeof outAtt.delegate === "object" ? outAtt.delegate : null;
   const harness = delegate && typeof delegate.harness === "string" && delegate.harness ? delegate.harness : "";
   const model = delegate && delegate.usage && typeof delegate.usage.model === "string" && delegate.usage.model ? delegate.usage.model : "";
   if (model && harness) return T.node_model_value(model, harness);
-  return model || harness || T.not_recorded;
+  return model || harness || nodeModel || T.not_recorded;
 }
 
 /* Details opens by itself only for damaged, uncertain or unavailable evidence or a bound version that differs from the current one. */
@@ -3102,7 +3115,7 @@ function overviewStepCellNodes(step) {
   const meta = STEP_META[step.stateKey] || STEP_META.unknown;
   const nodes = [el("span", `${meta.symbol} ${meta.label}`, { class: `chip ${toneClasses(meta.tone)}` })];
   if (step.revision > 1) nodes.push(document.createTextNode(" "), el("span", T.overview_revision(step.revision), { class: `chip ${toneClasses("muted")}` }));
-  const duration = formatRunDuration(step.durationMs);
+  const duration = formatNodeDuration(step.durationMs);
   if (duration) nodes.push(el("div", duration, { class: "grey-text text-darken-3" }));
   if (step.subtree) nodes.push(el("div", T.overview_subtree(step.subtree.finished, step.subtree.total), { class: "grey-text text-darken-3" }));
   return nodes;
@@ -3383,7 +3396,7 @@ function createAttentionCard(item, factoryId, open) {
 /* Patches the list in place: a card whose content did not change is the same element across polls, so focus and open Details survive. */
 function patchAttention(ov, model, factoryId) {
   const mode = model.deleted ? "deleted" : (model.items.length ? "list" : (model.readable ? "empty" : "unreadable"));
-  const sig = JSON.stringify([factoryId, mode, model.total > ATTENTION_ITEM_CAP, model.items]);
+  const sig = JSON.stringify([factoryId, mode, model.readable, model.total > ATTENTION_ITEM_CAP, model.items]);
   if (sig === ov.attentionSig) return;
   ov.attentionSig = sig;
   /* A chip keeps its own display, so an empty one is removed rather than hidden. */
@@ -3412,7 +3425,15 @@ function patchAttention(ov, model, factoryId) {
     && ov.attentionList.children.length === nodes.length
     && nodes.every((node, i) => ov.attentionList.children[i] === node);
   if (!same) reconcileSlotChildren(ov.attentionList, nodes);
-  if (ov.attentionList.parentNode !== ov.attentionBody) ov.attentionBody.replaceChildren(ov.attentionList);
+  if (!model.readable) {
+    if (ov.attentionList.parentNode !== ov.attentionBody || ov.attentionBody.children.length !== 2 || ov.attentionBody.children[1].textContent !== T.attention_unreadable) {
+      ov.attentionBody.replaceChildren(ov.attentionList, el("p", T.attention_unreadable));
+    }
+    return;
+  }
+  if (ov.attentionList.parentNode !== ov.attentionBody || ov.attentionBody.children.length !== 1) {
+    ov.attentionBody.replaceChildren(ov.attentionList);
+  }
 }
 
 function createOverviewDom() {
@@ -3523,9 +3544,13 @@ function mountOrPatchOverview(data, transition, stale) {
 
   const queueState = state.overviewQueue && state.overviewQueue.factoryId === state.selectedFactoryId ? state.overviewQueue : null;
   const model = stateVal === "deleted" ? null : overviewTimelineModel(queueState, data);
+  const boundVersion = liveBoundVersion(data);
+  const driftText = stateVal !== "deleted" && stateVal !== "uncertain" && boundVersion && data?.current_version && boundVersion !== data.current_version
+    ? LABELS.values.runningVersionDiffers(boundVersion, data.current_version)
+    : "";
   const sublineText = stateVal === "idle" && model?.lastFinishedAt && formatAge(model.lastFinishedAt, data?.checked_at)
     ? T.overview_last_result(formatAge(model.lastFinishedAt, data?.checked_at))
-    : (stateVal === "deleted" ? T.overview_retired_note : "");
+    : (stateVal === "deleted" ? T.overview_retired_note : driftText);
   setTextIfChanged(ov.subline, sublineText);
   ov.subline.hidden = !sublineText;
 
@@ -4028,7 +4053,9 @@ function renderWorkView(container, data) {
       el("strong", T.queue_position_mark(r.queue_position ?? T.unknown_mark)),
       el("code", r.reference || r.input_id),
       document.createTextNode(" "),
-      r.bound_version ? document.createTextNode(`${LABELS.values.needsVersion(r.bound_version)} `) : unconfirmedNode(),
+      r.bound_version
+        ? document.createTextNode(`${currentVersion && r.bound_version !== currentVersion ? LABELS.values.needsVersionDiffers(r.bound_version, currentVersion) : LABELS.values.needsVersion(r.bound_version)} `)
+        : unconfirmedNode(),
       document.createTextNode(" "),
       statusPill(r.disposition),
     ];
@@ -4201,11 +4228,20 @@ function renderReceiptBody(container, data, errorInfo) {
     return;
   }
 
+  const currentOfRecord = isAbsenceObject(data.current_version) ? "" : data.current_version;
   const lead = el("dl", undefined, { class: "row" });
   lead.append(
     factItem(labelOf("receipt"), el("code", data.reference), "receipt"),
     factItem(labelOf("queueStatus"), statusPill(data.disposition), "queueStatus"),
-    factItem(labelOf("boundVersion"), data.bound_version ? LABELS.values.needsVersion(data.bound_version) : unconfirmedNode(), "boundVersion"),
+    factItem(
+      labelOf("boundVersion"),
+      data.bound_version
+        ? (currentOfRecord && data.bound_version !== currentOfRecord
+          ? LABELS.values.needsVersionDiffers(data.bound_version, currentOfRecord)
+          : LABELS.values.needsVersion(data.bound_version))
+        : unconfirmedNode(),
+      "boundVersion",
+    ),
   );
   container.append(lead);
   const facts = el("dl", undefined, { class: "row" });
@@ -4246,7 +4282,6 @@ function renderReceiptBody(container, data, errorInfo) {
     attBody.append(af);
   }
   receiptDetailNodes.push(attBody);
-  const currentOfRecord = isAbsenceObject(data.current_version) ? "" : data.current_version;
   const receiptNeedsOpen = Boolean(att && !isAbsenceObject(att) && att.uncertain)
     || !att || att.absence === "evidence unavailable"
     || (isAbsenceObject(data.current_version) && data.current_version.absence === "evidence unavailable")
@@ -4994,8 +5029,9 @@ function renderMetricsView(container, data) {
   storeCard.append(storeContent);
   const metricList = Object.values(m).filter((metric) => metric && typeof metric === "object");
   const metricsNeedOpen = data.outcomes?.available === false
+    || (!withheld && statsLedgerUnconfirmed(data.token_ledger))
     || metricList.some((metric) => metric.available === false && (metric.unavailable_count ?? 0) > 0);
-  container.append(detailsDisclosure(T.metrics_evidence, [metricsNote, storeCard, ...statsChartDataTables(data, withheld)], metricsNeedOpen, undefined, "h3"));
+  container.append(detailsDisclosure(T.metrics_evidence, [metricsNote, storeCard, ...statsChartDataTables(data, withheld)], metricsNeedOpen, undefined, "h3", T.metrics_evidence));
 }
 
 function render(view, data, errorInfo) {

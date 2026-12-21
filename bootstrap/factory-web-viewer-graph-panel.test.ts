@@ -680,3 +680,66 @@ test("Graph nodeDetails opts out of the polite live region, headings never inver
 		app.dispose();
 	});
 });
+
+test("SF-1: Standard Pi agent node displays node.model from /live without a synthetic delegate object, and delegate node prefers /output harness/model", async (t) => {
+	await withViewer(t, async (boot) => {
+		let release: () => void = () => {};
+		const gate = new Promise<void>((resolve) => { release = resolve; });
+		const nodes = [
+			graphNode("pi_worker", "agent", "succeeded", agentAttempt({ attempt_id: "pi_worker.1" }), { model: "anthropic/claude-sonnet-4" }),
+			graphNode("del_worker", "delegate", "succeeded", agentAttempt({ attempt_id: "del_worker.1" })),
+			graphNode("pi_fail", "agent", "failed", agentAttempt({ attempt_id: "pi_fail.1" }), { model: "openai/gpt-5" }),
+		];
+		const app = await boot("?factory=fac_1&view=graph", {
+			[LIVE]: liveOf(nodes),
+			[OUTPUT("pi_worker")]: async () => {
+				await gate;
+				return jsonResp(200, outputOf("pi_worker", { attempt_id: "pi_worker.1", attempt_number: 1, max_attempts: 1, status: "succeeded", summary: "Done", detail: "Pi work detail" }));
+			},
+			[OUTPUT("del_worker")]: outputOf("del_worker", {
+				attempt_id: "del_worker.1", attempt_number: 1, max_attempts: 1, status: "succeeded", summary: "Delegated", detail: "Delegate work detail",
+				delegate: { harness: "claude", cli_version: "2.1", permission_posture: "scoped", usage: { model: "opus-x" } },
+			}),
+			[OUTPUT("pi_fail")]: () => jsonResp(503, { error: "down" }),
+		});
+		const modelText = () => text(panelBody(app).querySelectorAll("dd")[1]);
+		await select(app, "pi_worker");
+		assert.equal(modelText(), "anthropic/claude-sonnet-4", "agent node shows node.model immediately before /output resolves");
+		release();
+		await flushMicrotasks();
+		assert.equal(modelText(), "anthropic/claude-sonnet-4", "agent node keeps node.model after /output loads without delegate");
+		await select(app, "pi_fail");
+		assert.equal(modelText(), "openai/gpt-5", "agent node keeps node.model even when /output fails");
+		await select(app, "del_worker");
+		assert.equal(modelText(), "opus-x via claude", "delegate node uses delegate.usage.model and harness from /output");
+		app.dispose();
+	});
+});
+
+test("Nit 2: Non-bypass delegate leaves no empty Delegate heading in Attempt output, while bypass keeps its warning pill", async (t) => {
+	await withViewer(t, async (boot) => {
+		const nodes = [
+			graphNode("scoped_del", "delegate", "succeeded", agentAttempt({ attempt_id: "scoped_del.1" })),
+			graphNode("bypass_del", "delegate", "succeeded", agentAttempt({ attempt_id: "bypass_del.1" })),
+		];
+		const app = await boot("?factory=fac_1&view=graph", {
+			[LIVE]: liveOf(nodes),
+			[OUTPUT("scoped_del")]: outputOf("scoped_del", {
+				attempt_id: "scoped_del.1", attempt_number: 1, max_attempts: 1, status: "succeeded", summary: "Scoped done", detail: "Scoped detail",
+				delegate: { harness: "claude", cli_version: "2.1", permission_posture: "scoped", usage: { model: "opus-s" } },
+			}),
+			[OUTPUT("bypass_del")]: outputOf("bypass_del", {
+				attempt_id: "bypass_del.1", attempt_number: 1, max_attempts: 1, status: "succeeded", summary: "Bypass done", detail: "Bypass detail",
+				delegate: { harness: "claude", cli_version: "2.1", permission_posture: "bypass", unbounded_external_effects: true, usage: { model: "opus-b" } },
+			}),
+		});
+		await select(app, "scoped_del");
+		const scopedOut = panelBody(app).querySelectorAll("section").find((s) => s.querySelectorAll("h4").some((h) => text(h) === "Attempt output"))!;
+		assert.equal(scopedOut.querySelectorAll("h6").some((h) => text(h).startsWith("Delegate")), false, "no empty Delegate heading for non-bypass delegate");
+		assert.ok(text(scopedOut).includes("opus-s") || text(scopedOut).includes("claude"), "delegate metadata moved into Attempt evidence Details");
+		await select(app, "bypass_del");
+		const bypassOut = panelBody(app).querySelectorAll("section").find((s) => s.querySelectorAll("h4").some((h) => text(h) === "Attempt output"))!;
+		assert.equal(bypassOut.querySelectorAll("h6").some((h) => text(h).includes("Unbounded external effects")), true, "bypass delegate keeps warning pill heading");
+		app.dispose();
+	});
+});

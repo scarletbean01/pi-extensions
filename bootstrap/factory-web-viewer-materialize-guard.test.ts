@@ -1579,11 +1579,11 @@ test("Plain labels lead every view, with identifiers and evidence under a closed
 				await flushMicrotasks();
 				return app;
 			};
-			const viewDetails = (root: FakeElement) => root.querySelectorAll("details").filter((d) => d.querySelector("summary")?.textContent === "Details");
+			const viewDetails = (root: FakeElement, summary = "Details") => root.querySelectorAll("details").filter((d) => d.querySelector("summary")?.textContent === summary);
 			const isOpen = (d: FakeElement) => d.open || d.hasAttribute("open");
-			const assertNativeDetails = (d: FakeElement, label: string) => {
+			const assertNativeDetails = (d: FakeElement, label: string, expectedSummary = "Details") => {
 				assert.equal(d.tagName, "DETAILS", `${label}: Details must be a native <details>`);
-				assert.equal(d.querySelector("summary")?.textContent, "Details", `${label}: summary reads Details`);
+				assert.equal(d.querySelector("summary")?.textContent, expectedSummary, `${label}: summary reads ${expectedSummary}`);
 				assert.ok(collectAllElements(d).some((c) => /^H[3-6]$/.test(c.tagName)), `${label}: Details carries a real heading`);
 				assert.equal(d.querySelectorAll("button, input, select, a[href]").some((c) => c.tagName !== "A"), false, `${label}: Details adds no controls`);
 			};
@@ -1741,15 +1741,15 @@ test("Plain labels lead every view, with identifiers and evidence under a closed
 				},
 			});
 			const metrics = await boot("?factory=fac_1&view=stats", { "/api/factories/fac_1/metrics": metricsBase({}) });
-			const [metricsDetails] = viewDetails(metrics.content);
-			assertNativeDetails(metricsDetails, "metrics");
+			const [metricsDetails] = viewDetails(metrics.content, "Evidence");
+			assertNativeDetails(metricsDetails, "metrics", "Evidence");
 			assert.equal(isOpen(metricsDetails), false);
 			assert.match(metrics.content.textContent, /Typical cycle time/);
 			assert.match(metrics.content.textContent, /First-pass approval/);
 			assert.ok(metricsDetails.textContent.includes("Matches /factory metrics --json."), "the CLI-match note lives in Details");
 			assert.ok(metricsDetails.querySelector(".metrics-summary-card"), "the metrics tables live in Details");
 			const metricsMissing = await boot("?factory=fac_1&view=stats", { "/api/factories/fac_1/metrics": metricsBase({ available: false, value: null, unavailable_count: 1, unavailable_by_reason: { session_dir_removed: 1 } }) });
-			assert.equal(isOpen(viewDetails(metricsMissing.content)[0]), true, "unavailable metric evidence opens Details");
+			assert.equal(isOpen(viewDetails(metricsMissing.content, "Evidence")[0]), true, "unavailable metric evidence opens Details");
 			assert.match(metricsMissing.content.textContent, /Can't confirm: data missing/);
 
 			// Factories
@@ -2267,7 +2267,7 @@ test("Details accessible names, in-progress and no-sample wording, and empty-que
 				await flushMicrotasks();
 				return app;
 			};
-			const detailsOf = (root: FakeElement) => root.querySelectorAll("details").filter((d) => d.querySelector("summary")?.textContent === "Details");
+			const detailsOf = (root: FakeElement, summary = "Details") => root.querySelectorAll("details").filter((d) => d.querySelector("summary")?.textContent === summary);
 			const isOpen = (d: FakeElement) => d.open || d.hasAttribute("open");
 			const liveBase = (extra: Record<string, unknown>) => ({
 				factory_id: "fac_1", current_version: "v2", checked_at: "t", state: "running", reason: "Active",
@@ -2307,14 +2307,14 @@ test("Details accessible names, in-progress and no-sample wording, and empty-que
 			});
 			const noSample = await boot("?factory=fac_1&view=stats", { "/api/factories/fac_1/metrics": metricsBase({ unavailable_count: 0 }) });
 			assert.match(noSample.content.textContent, /No data yet/);
-			assert.doesNotMatch(noSample.content.textContent.slice(0, noSample.content.textContent.indexOf("Details")), /Can't confirm/);
-			assert.equal(isOpen(detailsOf(noSample.content)[0]), false, "no-sample metrics keep Details closed");
+			assert.doesNotMatch(noSample.content.textContent.slice(0, noSample.content.textContent.indexOf("Evidence")), /Can't confirm/);
+			assert.equal(isOpen(detailsOf(noSample.content, "Evidence")[0]), false, "no-sample metrics keep Details closed");
 			const damaged = await boot("?factory=fac_1&view=stats", { "/api/factories/fac_1/metrics": metricsBase({ unavailable_count: 2 }) });
 			assert.match(damaged.content.textContent, /Can't confirm: data missing/);
-			assert.equal(isOpen(detailsOf(damaged.content)[0]), true, "counted unavailable evidence opens Details");
+			assert.equal(isOpen(detailsOf(damaged.content, "Evidence")[0]), true, "counted unavailable evidence opens Details");
 			const withheld = await boot("?factory=fac_1&view=stats", { "/api/factories/fac_1/metrics": metricsBase({ unavailable_count: 0 }, { speed_and_cost_withheld: true, speed_and_cost_withheld_reason: "No quality metric" }) });
 			assert.match(withheld.content.textContent, /Speed and cost figures are withheld/);
-			assert.equal(isOpen(detailsOf(withheld.content)[0]), false, "withheld figures are explained in the lead; Details stays closed");
+			assert.equal(isOpen(detailsOf(withheld.content, "Evidence")[0]), false, "withheld figures are explained in the lead; Details stays closed");
 
 			// An empty Queue still renders its Details.
 			const emptyQueue = await boot("?factory=fac_1&view=work", { "/api/factories/fac_1/queue?filter=open": { factory_id: "fac_1", filter: "open", evidence: "available", explanation: "Open", entries: [], absence: "no records" } });

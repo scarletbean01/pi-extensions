@@ -3832,3 +3832,57 @@ test("Fix round 1 (non-blocking): /live graph feedback_edges includes reject_exi
     },
   );
 });
+
+test("SF-1: /live projects sanitized model on standard Pi agent nodes only and leaks no other definition fields", async t => {
+  const f = serviceFixture(t, ["builder"]);
+  const statePath = join(f.root, "factories.sqlite");
+  const coordinationPath = join(f.root, "factory-coordination.sqlite");
+  const viewerEnv = { PATH: join(f.root, "bin"), PI_BOOTSTRAP_STATE_DIR: f.stateDir };
+  const ops = factoryOperations(statePath, f.service, { coordinationPath });
+  const sentinelTask = "SENTINEL_LIVE_TASK_PROMPT_DO_NOT_LEAK";
+  const sentinelSub = "SENTINEL_LIVE_SUBTASK_DO_NOT_LEAK";
+  const draft: GenerateRequest = {
+    project_cwd: f.cwd,
+    topology: "graph",
+    task: sentinelTask,
+    agents: [
+      { node_id: "build", persona: "builder", sub_task: sentinelSub },
+      {
+        kind: "command",
+        node_id: "gate",
+        depends_on: ["build"],
+        command: process.execPath,
+        args: ["-e", "process.exit(0)"],
+      },
+    ],
+  };
+  const sessionModel = { provider: "test-provider", id: "claude-sonnet-4", thinkingLevel: "medium" as const };
+  const fac = ops({ action: "publish", name: "agent-model-live", draft, sessionModel });
+  const auth = createManagerAuthority({ pi_session_id: "s-agent-model" });
+  ops({ action: "resume", factory_id: fac.factory_id, authority: auth });
+  ops({ action: "submit", factory_id: fac.factory_id, authority: auth, reference: "r-model", brief: "SENTINEL_LIVE_BRIEF_DO_NOT_LEAK" });
+  await ops({ action: "launch", factory_id: fac.factory_id, authority: auth });
+  revokeManagerAuthority(auth);
+
+  await verifyReadOnlyViewer(
+    { stateDirs: f.root, viewerOptions: { statePath, coordinationPath, env: viewerEnv, home: f.home } },
+    async viewer => {
+      const res = await fetch(`${viewer.url}/api/factories/${fac.factory_id}/live`);
+      const raw = await res.text();
+      assert.equal(res.status, 200);
+      for (const s of [sentinelTask, sentinelSub, "SENTINEL_LIVE_BRIEF_DO_NOT_LEAK", "builder.md", f.cwd, f.home]) {
+        assert.equal(raw.includes(s), false, `/live leaked sentinel ${s}`);
+      }
+      const live = JSON.parse(raw) as any;
+      const buildNode = live.graph.nodes.find((n: any) => n.id === "build")!;
+      const gateNode = live.graph.nodes.find((n: any) => n.id === "gate")!;
+      assert.equal(buildNode.kind, "agent");
+      assert.equal(buildNode.model, "test-provider/claude-sonnet-4");
+      assert.equal(Object.hasOwn(gateNode, "model"), false, "command nodes must not emit model");
+      const allowedKeys = new Set(["id", "kind", "model", "attempt_id", "status", "status_text", "reason", "parked", "join", "current_attempt", "configuration_url", "configuration_link", "steering"]);
+      for (const k of Object.keys(buildNode)) {
+        assert.equal(allowedKeys.has(k), true, `unexpected graph node key: ${k}`);
+      }
+    },
+  );
+});

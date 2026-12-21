@@ -7,7 +7,7 @@ import {
   type ResolvedRunObservations,
 } from "./attempt-resolution.ts";
 import { headSummary, nodeLink, type TypedAbsence } from "./inspect.ts";
-import { deletionMarkerFields } from "./sanitize.ts";
+import { deletionMarkerFields, sanitizeOperatorText } from "./sanitize.ts";
 
 export { assertRegularFileIfExists };
 
@@ -76,10 +76,17 @@ function projectGraph(
       finalized: Boolean(obs.finalized),
       ...(obs.last_verdict ? { last_verdict: obs.last_verdict } : {}),
     } : undefined;
+    const isCommand = node.kind === "command" || ("kind" in entry && entry.kind === "command");
+    const isDelegate = node.kind === "delegate" || ("kind" in entry && entry.kind === "delegate");
+    const agentEntry = (isCommand || isDelegate) ? undefined : (entry as Exclude<typeof entry, { kind: "command" | "delegate" }>);
+    const nodeModel = agentEntry && typeof agentEntry.model === "string" && agentEntry.model.trim()
+      ? sanitizeOperatorText(agentEntry.model.trim(), 256, blockedPaths)
+      : undefined;
     const attemptIdForLive = obs.corrupt_or_unverified ? undefined : obs.attempt_id;
     return {
       id: node.node_id,
       kind: node.kind ?? "agent",
+      ...(nodeModel ? { model: nodeModel } : {}),
       ...(attemptIdForLive !== undefined ? { attempt_id: attemptIdForLive } : {}),
       status: obs.status,
       status_text: obs.status_text,

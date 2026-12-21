@@ -345,3 +345,32 @@ test("Status dot and card chip colours keep their text readable (the viewer has 
 		t0.diagnostic(`${tone} ${ratio(bg, fg).toFixed(2)}:1`); assert.ok(ratio(bg, fg) >= 4.5, `${tone}: chip text ${fg} on ${bg} is ${ratio(bg, fg).toFixed(2)}:1`);
 	}
 });
+
+test("Nit 4: Operator-closed Factories identifiers Details stays closed across unrelated metadata changes", async (t) => {
+	await withViewer(t, async (boot) => {
+		let current = payload([
+			{ ...card("fac_a", "Alpha", available("idle")), current_version: "", management: "managed" },
+			{ ...card("fac_b", "Beta", available("idle")), current_version: "v1", management: "managed" },
+		]);
+		const app = await boot("?view=factories", {
+			"/api/factories": () => jsonResp(200, current),
+		});
+		const details = app.content.querySelectorAll("details").find((d) => d.querySelector("summary")?.textContent === "Details")!;
+		assert.equal(details.hasAttribute("open"), true, "auto-opens when a factory lacks current_version");
+
+		// Operator closes Details manually.
+		details.open = false;
+		details.removeAttribute("open");
+		for (const fn of details.listeners.get("toggle") ?? []) fn({});
+
+		// Unrelated factory changes name/version while fac_a still lacks current_version.
+		current = payload([
+			{ ...card("fac_a", "Alpha", available("idle")), current_version: "", management: "managed" },
+			{ ...card("fac_b", "Beta Renamed", available("idle")), current_version: "v2", management: "managed" },
+		]);
+		app.fireTimers();
+		await flushMicrotasks();
+		assert.equal(details.hasAttribute("open"), false, "operator-closed Details stays closed after unrelated metadata update");
+		app.dispose();
+	});
+});
