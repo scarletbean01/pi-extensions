@@ -589,7 +589,7 @@
     attention_blocked_plain: "The next input is held",
     attention_request: "A request is waiting for your answer",
     attention_request_recorded: "Your answer is saved and waiting to be picked up",
-    attention_request_recorded_reason: "The answer was recorded but the waiting node has not used it yet. The wake command resends the wake-up only.",
+    attention_request_recorded_reason: "The answer was recorded and the waiting node has not used it yet. This usually clears within moments. If it stays here, the wake command resends the wake-up only.",
     attention_request_uncertain: "A request cannot be confirmed",
     attention_request_uncertain_reason: "The request's records could not be fully checked. List the requests in the managing Pi session to see where it stands.",
     attention_stopped_reason: "The factory is stopped. Resume it only if you want launches to continue.",
@@ -1862,6 +1862,7 @@
   const ATTENTION_BLOCKING_KINDS = freezeSet(["unmanaged", "stopped", "checkout_held", "preflight", "compatibility", "ceiling"]);
   const ATTENTION_RESULT_WINDOW = 5;
   const ATTENTION_ITEM_CAP = 50;
+  const ATTENTION_SCAN_CAP = 5000;
   const COMMAND_TOKEN = Object.freeze(/^[A-Za-z0-9._:-]{1,128}$/);
 
   function attentionText(value) {
@@ -1879,7 +1880,6 @@
     const failedRuns = [];
     const results = [];
     const unconfirmedRequests = [];
-    let attentionTotal = 0;
     let unconfirmed = Boolean(live && live.state === "uncertain");
     if (q) {
       if (q.evidence === "unavailable" || q.evidence === "uncertain") unconfirmed = true;
@@ -1909,14 +1909,14 @@
         return true;
       };
       const rawItems = q.attention && Array.isArray(q.attention.items) ? q.attention.items : [];
-      attentionTotal = rawItems.length;
-      const items = rawItems.slice(0, ATTENTION_ITEM_CAP);
+      /* Classify and window every item first; only the displayed list is capped, so a fresh item is never cut off behind old ones. */
+      const items = rawItems.slice(0, ATTENTION_SCAN_CAP);
       items.forEach((item, index) => {
         if (!item || typeof item !== "object") return;
         const ids = { inputId: attentionText(item.input_id), attemptId: attentionText(item.attempt_id), requestId: attentionText(item.request_id), proposalId: attentionText(item.proposal_id) };
         const requestState = item.request_state === "awaiting_consumption" || item.request_state === "uncertain" ? item.request_state : "awaiting_answer";
         if (item.kind === "intervention") {
-          if (requestState === "uncertain") unconfirmedRequests.push({ key: `request:${ids.requestId || index}`, tier: "notice", source: "request", view: "requests", requestState, ...ids });
+          if (requestState !== "awaiting_answer") unconfirmedRequests.push({ key: `request:${ids.requestId || index}`, tier: "notice", source: "request", view: "requests", requestState, ...ids });
           else requests.push({ key: `request:${ids.requestId || index}`, tier: "person", source: "request", view: "requests", requestState, ...ids });
         }
         else if (item.kind === "constraint_proposal") proposals.push({ key: `proposal:${ids.proposalId || index}`, tier: "person", source: "proposal", view: "proposals", ...ids });
@@ -1932,7 +1932,8 @@
       }
     }
     const notices = unconfirmed ? [{ key: "notice:uncertain", tier: "notice", source: "uncertain", view: "queue" }] : [];
-    return { deleted: false, readable: q !== null, total: attentionTotal, items: [...blocked, ...requests, ...proposals, ...failedRuns, ...results, ...unconfirmedRequests, ...notices] };
+    const ordered = [...blocked, ...requests, ...proposals, ...failedRuns, ...results, ...unconfirmedRequests, ...notices];
+    return { deleted: false, readable: q !== null, total: ordered.length, items: ordered.slice(0, ATTENTION_ITEM_CAP) };
   }
 
   /* The Pi command that acts on an item, built only from commands the factory docs and Pi registrations define, and only from safe tokens. */

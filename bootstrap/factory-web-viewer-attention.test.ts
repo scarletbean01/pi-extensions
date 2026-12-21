@@ -448,7 +448,7 @@ test("A request whose answer is saved says so and offers wake; an uncertain one 
 		const app = await boot("?factory=fac_1", { [LIVE]: idleLive, [QUEUE]: queue });
 		assert.deepEqual(cards(app).map((c) => [c.querySelector("h4")?.textContent, commandOf(c), c.querySelector("span")?.textContent]), [
 			["A request is waiting for your answer", "/factory respond fac_1 req-a", "⚑ Waiting for you"],
-			["Your answer is saved and waiting to be picked up", "/factory wake fac_1 req-b", "⚑ Needs you"],
+			["Your answer is saved and waiting to be picked up", "/factory wake fac_1 req-b", "◦ Notice"],
 			["A request cannot be confirmed", "/factory requests fac_1", "◦ Notice"],
 		]);
 		assert.doesNotMatch(text(cards(app)[2]), /factory respond|answer it/i);
@@ -534,10 +534,42 @@ test("Through the real queue endpoint: one failed run is listed, and five newer 
 	await runOne(0, "failure");
 	const one = await overview();
 	assert.ok(one.queue.attention.items.some((item: any) => item.kind === "failed_run"), "the real server reports the settled failure as a failed_run item");
-	assert.ok(one.cards.length >= 1, `a single recent failure is listed: ${JSON.stringify(one.cards)}`);
+	assert.ok(one.cards.includes("A run failed and needs a look"), `a single recent failure is listed: ${JSON.stringify(one.cards)}`);
 	for (let n = 1; n <= 5; n++) await runOne(n, "success");
 	const aged = await overview();
 	assert.ok(aged.queue.attention.items.some((item: any) => item.kind === "failed_run"), "the server still reports the old failure (Inspect keeps it)");
 	assert.deepEqual(aged.cards, [], "five newer results push the failure out of the Overview list");
 	assert.match(aged.text, /Nothing needs you right now\./);
+});
+
+test("More than 50 old failed runs never hide a fresh item, and the count chip counts relevant items only", async (t) => {
+	await withViewer(t, async (boot) => {
+		const old = Array.from({ length: 60 }, (_, i) => row(i + 1, `ref-old-${i}`, { disposition: "settled", run_outcome: "failed", finished_at: `2026-12-01T10:${String(i).padStart(2, "0")}:00Z` }));
+		const fresh = row(70, "ref-fresh", { disposition: "settled", run_outcome: "needs_attention", finished_at: "2026-12-21T11:00:00Z" });
+		const blockedRun = row(71, "ref-blocked", { disposition: "settled", run_outcome: "blocked", finished_at: "2026-12-21T11:10:00Z" });
+		const oldItems = old.map((e) => attentionItem("failed_run", { input_id: e.input_id, attempt_id: `att-${e.input_id}` }));
+		const queue = queueWith({
+			entries: [...old, fresh, blockedRun],
+			attention: attentionOf(
+				...oldItems,
+				attentionItem("failed_run", { input_id: fresh.input_id, attempt_id: "att-fresh" }),
+				attentionItem("failed_run", { input_id: blockedRun.input_id, attempt_id: "att-blocked" }),
+				attentionItem("uncertain"),
+				attentionItem("intervention", { request_id: "req-late", request_state: "awaiting_answer" }),
+			),
+		});
+		const app = await boot("?factory=fac_1", { [LIVE]: idleLive, [QUEUE]: queue });
+		const headlines = cards(app).map((c) => c.querySelector("h4")?.textContent);
+		assert.deepEqual(headlines, [
+			"A request is waiting for your answer",
+			...Array(5).fill("A run failed and needs a look"),
+			"Can't confirm some of the evidence",
+		], "the late items show; of the 60 old failures only the 3 inside the five-result window remain");
+		assert.equal(cards(app).filter((c) => /att-fresh|att-blocked/.test(text(c))).length, 2, "the fresh needs_attention and blocked results are among them");
+		const col = text(attentionColumn(app));
+		assert.match(col, /7 open/);
+		assert.doesNotMatch(col, /50\+ open/);
+		assert.doesNotMatch(col, /Nothing needs you/);
+		app.dispose();
+	});
 });
