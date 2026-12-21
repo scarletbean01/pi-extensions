@@ -1140,7 +1140,7 @@ function buildAttemptBodyNodes(att, attKey, ds, existingEntry, nextTrackedDisclo
         const li = el("li", undefined, { class: "collection-item" });
         const head = el("div");
         head.append(
-          statusPill(item.result, item.result),
+          statusPill(item.result),
           document.createTextNode(" "),
           el("code", item.check_id || T.unknown_3),
           document.createTextNode(` · ${item.applicability || T.unknown_3} · ${item.scope_kind || T.unknown_3}`),

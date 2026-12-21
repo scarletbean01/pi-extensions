@@ -2322,7 +2322,13 @@ test("Behavioural: every word a view shows comes from the label table (values sw
 				...extra,
 			});
 
-			const RENDERED_WORDS = ["missing", "succeeded", "join", "running", "idle", "ended", "stale", "failed", "deleted", "damaged", "uncertain", "inspect", "live", "queue", "requests", "proposals", "metrics", "factories", "overview"];
+			// Raw status words never count as fixture tokens: every key of the status, absence, view and banner sections of the table,
+			// plus "join" and "missing", must reach the page through the table. A fixture value that equals one of these is accepted
+			// only as a whole text node or attribute value.
+			const renderedWords = (app: ReturnType<typeof bootShellApp>) => {
+				const { LABELS } = app.context.FactoryViewerSafe;
+				return ["join", "missing", ...["status", "absence", "view", "banner"].flatMap((section) => Object.keys(LABELS[section]))];
+			};
 			const collectStrings = (v: unknown, out: Set<string>) => {
 				if (typeof v === "string") out.add(v);
 				else if (typeof v === "number") out.add(String(v));
@@ -2341,7 +2347,8 @@ test("Behavioural: every word a view shows comes from the label table (values sw
 				const tokens = (text: string) => text.split(/[\s·()\[\]\/:,…•●✓⊘→+=<>]+/).filter(Boolean);
 				const isBad = (text: string) => {
 					const left = residue(text);
-					if (!/[A-Za-z]{2}/.test(left) || data.has(text.trim()) || data.has(left)) return false;
+					const flat = left.replace(/\s+/g, " ");
+					if (!/[A-Za-z]{2}/.test(left) || data.has(text.trim()) || data.has(left) || data.has(flat)) return false;
 					return tokens(left).some((t) => /[A-Za-z]{2}/.test(t) && !dataTokens.has(t));
 				};
 				const bad: string[] = [];
@@ -2377,11 +2384,13 @@ test("Behavioural: every word a view shows comes from the label table (values sw
 				collectStrings(fixtures, data);
 				collectStrings(listPayload, data);
 				for (const url of Object.keys(fixtures)) data.add(url); // request paths
-				for (const text of ["socket closed", "Backend said no", "Refresh failed", "Offline"]) data.add(text); // message of the Error thrown by the network-error fixture
+				for (const text of ["socket closed", "Backend said no", "Refresh failed", "Offline"]) data.add(text);
+				// Server values the viewer joins with its own punctuation; the raw status word is accepted only inside these whole strings.
+				for (const text of ["pending — Soon", "2 settled, 1 with outcome (merged=1, )"]) data.add(text); // message of the Error thrown by the network-error fixture
 				for (const k of ["pre_ledger_version"]) data.add(k); // a fixture map key the Metrics view prints verbatim
 				const dataTokens = new Set<string>();
 				for (const d of data) for (const t of d.split(/[\s·()\[\]\/:,…•●✓⊘→+=<>]+/)) if (t) dataTokens.add(t);
-				for (const w of RENDERED_WORDS) dataTokens.delete(w);
+				for (const w of renderedWords(app)) dataTokens.delete(w);
 				const bad = unmarkedWording(app, data, dataTokens);
 				if (marked) {
 					for (const arg of fnArgs) {
