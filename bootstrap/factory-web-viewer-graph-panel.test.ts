@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { EXECUTION_STATES } from "./outcomes.ts";
 import { verifyReadOnlyViewer } from "./test-support/factory-viewer-fixture.ts";
 import { bootShellApp, collectAllElements, flushMicrotasks, jsonResp, type FakeElement } from "./factory-web-viewer-dom-harness.ts";
 
@@ -94,6 +95,10 @@ test("Node durations: recorded start and end, running elapsed that never runs ba
 		assert.equal(ms(running, t0(12, 0), prior), 167_000, "an earlier check time never runs backwards");
 		assert.equal(ms(running, t0(14, 30), prior), 175_000, "time moving on is followed");
 		assert.equal(ms(running, "2026-12-21T15:14:22Z", prior), 10_967_000, "a forward jump is followed");
+		// Clock skew: a snapshot time that is not after the start keeps the value already shown (never vanishes), and shows nothing if none was shown.
+		assert.equal(ms(running, t0(5), prior), 10_967_000, "skewed snapshot keeps the last good value");
+		assert.equal(ms(running, undefined, prior), 10_967_000, "a missing snapshot time keeps it too");
+		assert.equal(S.summarizeNodeDuration(running, t0(5), new Map()), null, "nothing was shown, so nothing is invented");
 		// A re-run (new attempt, new start) starts again from its own start.
 		assert.equal(ms(node("running", { attempt_id: "n.2", started_at: t0(14, 20) }), t0(14, 30), prior), 10_000);
 
@@ -226,7 +231,9 @@ test("Causes, exit code, signal, policies and lineage ids appear only under Deta
 		});
 		const { T } = app.context.FactoryViewerSafe;
 		const textOutsideDetails = (node: FakeElement): string => {
-			if (tag(node) === "details") return "";
+			// Only the two evidence disclosures count as "under Details"; an attempt's own (answer) disclosure does not hide anything.
+			const label = tag(node) === "details" ? ((node.children[0] as FakeElement).getAttribute("aria-label") ?? "") : "";
+			if (label.startsWith(`Details: ${T.node_evidence}`) || label.startsWith(`Details: ${T.attempt_evidence}`)) return "";
 			return (node.children as any[]).map((c) => (c instanceof Object && "children" in c ? textOutsideDetails(c as FakeElement) : (c.textContent ?? ""))).join(" ");
 		};
 		const inspect = async (nodeId: string, evidenceLabels: string[], values: string[]) => {
@@ -242,6 +249,12 @@ test("Causes, exit code, signal, policies and lineage ids appear only under Deta
 				assert.ok(!outside.includes(value), `${nodeId}: ${value} stays out of the answer (${outside})`);
 			}
 		};
+		// The fetched report's own facts (exit code, signal, posture, session) must also be out of the attempt body itself.
+		for (const [nodeId, values] of [["run-tests", ["Exit code", "Signal", "7", "SIGTERM"]], ["merge", ["Permission posture", "bypass", "sess-1", "CLI version"]]] as const) {
+			await select(app, nodeId);
+			const rest = textOutsideDetails(panelBody(app)).replace(/\s+/g, " ");
+			for (const v of values) assert.ok(!rest.includes(v), `${nodeId}: "${v}" from the fetched output is not beside the answer (${rest})`);
+		}
 		await inspect("run-tests", [T.exit_code, T.signal, T.node_blocker_failure_causes, T.attempt_id, T.instance_id, T.process_state, T.resource_state, T.view_configuration_for_in("run-tests", "v3")], ["7", "SIGTERM", "Upstream broke", "run-tests.1", "inst-9"]);
 		await inspect("merge", [T.join_policy, T.permission_posture, T.cli_version, T.session_id, T.attempt_id], ["all_success", "bypass", "merge.1"]);
 		await inspect("left", [T.attempt_id, T.permission_posture], ["left.1", "inst-7"]);
@@ -465,8 +478,8 @@ test("The legend lists every node status with its colour and its symbol and word
 		const section = key.parentNode as FakeElement;
 		const items = section.querySelectorAll("li");
 		// Every status a node can have (outcomes.ts EXECUTION_STATES) is listed once.
-		const statuses = ["pending", "waiting", "running", "succeeded", "partial", "failed", "blocked", "skipped", "cancelled", "needs_attention"];
-		assert.equal(items.length, statuses.length);
+		const statuses = [...EXECUTION_STATES];
+		assert.equal(items.length, statuses.length, "the key has exactly one entry per status the server can report");
 		for (const status of statuses) {
 			const meta = S.resolveStatusMeta(status);
 			const item = items.find((li) => text(li) === `${meta.symbol} ${meta.label}`);
@@ -550,6 +563,65 @@ test("An open attempt Details and the focus on its summary survive a poll that r
 		assert.equal(nodeG(app, "left"), nodeBefore, "the node is not rebuilt");
 		assert.equal(panelOf(app), panelBefore, "the panel is not rebuilt");
 		assert.equal(nodeDetails(app), detailsBefore, "the node Details is not rebuilt");
+		app.dispose();
+	});
+});
+
+/* ---------- Review round 1 ---------- */
+
+test("The elapsed-time row stays out of the polite live region, and a running node's name carries no ticking time", async (t) => {
+	await withViewer(t, async (boot) => {
+		const app = await boot("?factory=fac_1&view=graph", { [LIVE]: liveOf(durationNodes()), [OUTPUT("busy")]: outputOf("busy", { attempt_id: "busy.1", attempt_number: 1, status: "running", evidence: "not applicable", absence: "not applicable", explanation: "Recorded when the attempt finishes." }) });
+		await select(app, "busy");
+		const panel = panelOf(app);
+		assert.equal(panel.getAttribute("aria-live"), "polite");
+		const durationDd = panelBody(app).querySelectorAll("dd")[0];
+		let n: any = durationDd;
+		let live = "";
+		while (n && n !== panel) { const v = n.getAttribute?.("aria-live"); if (v) { live = v; break; } n = n.parentNode; }
+		assert.equal(live, "off", "the nearest live region around the duration row is off");
+		assert.doesNotMatch(nodeG(app, "busy").getAttribute("aria-label")!, /Duration/, "a running node's accessible name has no ticking time");
+		assert.match(nodeG(app, "done").getAttribute("aria-label")!, /Duration 2m 10s/, "a finished node's name keeps its fixed duration");
+		app.dispose();
+	});
+});
+
+test("An Uncertain (needs_attention) node opens its Details when the trouble first appears and the operator's choice then survives polls", async (t) => {
+	await withViewer(t, async (boot) => {
+		const mk = (status: string, extra: Record<string, unknown> = {}) => liveOf([graphNode("left", "agent", status, agentAttempt({ status, completed_at: undefined })), ...baseNodes().slice(1)], extra);
+		let snapshot: any = mk("running");
+		const app = await boot("?factory=fac_1&view=graph", { ...baseFixtures(), [LIVE]: async () => jsonResp(200, snapshot) });
+		await select(app, "left");
+		const details = nodeDetails(app);
+		assert.equal(details.hasAttribute("open"), false, "running: closed");
+		snapshot = mk("needs_attention", { checked_at: "2026-12-21T12:14:24Z" });
+		app.fireTimers();
+		await flushMicrotasks();
+		assert.equal(nodeDetails(app), details);
+		assert.equal(details.hasAttribute("open"), true, "needs_attention opens Details by itself");
+		details.open = false;
+		details.removeAttribute("open");
+		snapshot = mk("needs_attention", { checked_at: "2026-12-21T12:14:26Z" });
+		app.fireTimers();
+		await flushMicrotasks();
+		assert.equal(details.hasAttribute("open"), false, "a Details the operator closed stays closed while the trouble persists");
+		app.dispose();
+	});
+});
+
+test("Model or harness says 'not loaded yet' before the output arrives, 'could not be read' after a failed read, and 'not recorded' only for a loaded report without one", async (t) => {
+	await withViewer(t, async (boot) => {
+		let release: () => void = () => {};
+		const gate = new Promise<void>((resolve) => { release = resolve; });
+		const app = await boot("?factory=fac_1&view=graph", { ...baseFixtures(), [OUTPUT("left")]: async () => { await gate; return jsonResp(200, outputOf("left", { attempt_id: "left.1", attempt_number: 1, status: "succeeded", summary: "x" })); }, [OUTPUT("later")]: () => jsonResp(503, { error: "no" }) });
+		const model = () => panelBody(app).querySelectorAll("dd")[1];
+		await select(app, "left");
+		assert.equal(text(model()), "Not loaded yet");
+		release();
+		await flushMicrotasks();
+		assert.equal(text(model()), "Not recorded", "loaded, and the report names no model");
+		await select(app, "later");
+		assert.equal(text(model()), "Could not be read", "a failed read is not 'not recorded'");
 		app.dispose();
 	});
 });

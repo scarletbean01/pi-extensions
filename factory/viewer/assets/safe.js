@@ -315,6 +315,8 @@
     duration_so_far: (p1) => `${p1} so far`,
     not_recorded: "Not recorded",
     node_model_or_harness: "Model or harness",
+    node_model_not_loaded: "Not loaded yet",
+    node_model_unreadable: "Could not be read",
     node_model_not_applicable: "Not used (this node runs a command)",
     node_model_value: (p1, p2) => `${p1} via ${p2}`,
     node_evidence: "Node evidence",
@@ -1940,9 +1942,13 @@
     if (endMs !== null) return endMs >= startMs ? { ms: endMs - startMs, running: false, key: null } : null;
     if (!node || node.status !== "running") return null;
     const nowMs = parseTimeMs(checkedAtIso);
-    if (nowMs === null || nowMs < startMs) return null;
     const attemptId = typeof att.attempt_id === "string" ? att.attempt_id : "";
     const key = `${node.id}\u0000${attemptId}\u0000${att.started_at}`;
+    /* A snapshot time that is missing or not after the start (clock skew) keeps a value already shown rather than making it vanish. */
+    if (nowMs === null || nowMs < startMs) {
+      const shown = prior instanceof Map ? prior.get(key) : undefined;
+      return typeof shown === "number" ? { ms: shown, running: true, key } : null;
+    }
     let ms = nowMs - startMs;
     if (prior instanceof Map) {
       const last = prior.get(key);

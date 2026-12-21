@@ -1641,8 +1641,10 @@ function leadItem(label) {
 }
 
 /* Model or harness, read from the node's Attempt output once it has loaded; a command node runs no model. */
-function panelModelText(node, att, outAtt) {
+function panelModelText(node, att, outAtt, ds) {
   if (node.kind === "command" || (att && att.command) || (outAtt && outAtt.command && !outAtt.delegate)) return T.node_model_not_applicable;
+  if (!outAtt && !ds.outputHasRendered) return T.node_model_not_loaded;
+  if (!outAtt && ds.outputLastError) return T.node_model_unreadable;
   const delegate = outAtt && outAtt.delegate && typeof outAtt.delegate === "object" ? outAtt.delegate : null;
   const harness = delegate && typeof delegate.harness === "string" && delegate.harness ? delegate.harness : "";
   const model = delegate && delegate.usage && typeof delegate.usage.model === "string" && delegate.usage.model ? delegate.usage.model : "";
@@ -1654,7 +1656,8 @@ function panelModelText(node, att, outAtt) {
 function nodeDetailsTrouble(ds) {
   const c = ds.troubleInputs;
   if (!c) return false;
-  if (isEvidenceTrouble(c.node.status)) return true;
+  /* An Uncertain node (needs_attention) is unresolved evidence, so its Details opens by itself. */
+  if (c.node.status === "needs_attention" || isEvidenceTrouble(c.node.status)) return true;
   if (c.att && isAbsenceObject(c.att.attempt_id)) return true;
   if (c.cfgLink && isAbsenceObject(c.cfgLink)) return true;
   if (ds.outputAtt && isEvidenceTrouble(ds.outputAtt.evidence)) return true;
@@ -1668,7 +1671,7 @@ function refreshPanelLead(ds) {
   setTextIfChanged(ds.summaryEl, oneLineSummary(lead.att && lead.att.summary) || oneLineSummary(ds.outputAtt && ds.outputAtt.summary) || T.no_summary_recorded);
   const durationText = lead.duration ? formatNodeDuration(lead.duration.ms) : null;
   setTextIfChanged(ds.durationDd, durationText ? (lead.duration.running ? T.duration_so_far(durationText) : durationText) : T.not_recorded);
-  setTextIfChanged(ds.modelDd, panelModelText(lead.node, lead.att, ds.outputAtt));
+  setTextIfChanged(ds.modelDd, panelModelText(lead.node, lead.att, ds.outputAtt, ds));
   const needed = nodeDetailsTrouble(ds);
   if (needed && !ds.detailsNeeded && ds.nodeDetails) setDetailsOpen(ds.nodeDetails, true);
   ds.detailsNeeded = needed;
@@ -1776,7 +1779,8 @@ function patchLiveNodeDetail(detailEl, node, boundVersion, detailState, options)
     const modelItem = leadItem(T.node_model_or_harness);
     ds.durationDd = durationItem.dd;
     ds.modelDd = modelItem.dd;
-    const leadDl = el("dl", undefined, { class: "row" });
+    /* The panel is a polite live region; the elapsed time changes every poll, so this row stays out of announcements. */
+    const leadDl = el("dl", undefined, { class: "row", "aria-live": "off" });
     leadDl.append(durationItem.box, modelItem.box);
     ds.reasonEl = nextSigs.reason ? el("p", nextSigs.reason) : null;
     ds.factsDl = el("dl", undefined, { class: "row" });
@@ -2191,13 +2195,15 @@ function createGraphController(initialGraph, detailEl, initialBoundVersion, init
     const isSelected = state.selectedGraphNodeId === n.id;
     const duration = durations.get(n.id) || null;
     const durationText = duration ? formatNodeDuration(duration.ms) : null;
+    /* A running node's elapsed time changes every poll, so it is not part of the node's accessible name (a focused node would be re-read). */
+    const nameDuration = duration && !duration.running ? durationText : null;
     const baseMeta = n.current_attempt?.loop
       ? T.attempt_4(n.kind || T.unknown_3, n.current_attempt.loop.attempt, n.current_attempt.loop.max_attempts)
       : `${n.kind || "unknown"}`;
     return {
       gClass: `graph-node status-${n.status || "unknown"}${isSelected ? " selected" : ""}`,
       ariaPressed: isSelected ? "true" : "false",
-      ariaLabel: T.node_aria_label(n.id, Boolean(n.join), statusLabel, n.reason, durationText),
+      ariaLabel: T.node_aria_label(n.id, Boolean(n.join), statusLabel, n.reason, nameDuration),
       rectX: pos.x,
       rectY: pos.y,
       rectW: pos.w,
