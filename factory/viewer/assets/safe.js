@@ -358,7 +358,7 @@
     open: (p1) => `Open ${p1}`,
     receipt_for: (p1) => `Receipt for ${p1}`,
     switched_to_run: (p1, p2) => `Switched to run ${p1} (${p2}).`,
-    live_graph_is_stale_last_check: (p1, p2) => `Live graph is stale: ${p1}. Last check: ${p2}.`,
+    live_graph_is_stale_last_check: (p1, p2) => `Snapshot is stale: ${p1}. Last check: ${p2}.`,
     live_connection_recovered_state: (p1) => `Live connection recovered. State: ${p1}.`,
     factory_live_state_changed_to: (p1) => `Factory live state changed to ${p1}.`,
     node_2: " · Node ",
