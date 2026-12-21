@@ -206,8 +206,313 @@ for (const [name, nodeId, expect] of [
 			const values = lead.querySelectorAll("dd").map(text);
 			assert.deepEqual(values, [expect.duration, expect.model]);
 			assert.ok(text(kids[iOutput]).includes(expect.output), `${name}: full Attempt output shows ${expect.output}`);
-			assert.equal(nodeDetails(app).hasAttribute("open"), nodeId === "later" ? false : false, "Details is closed when nothing is wrong");
+			assert.equal(nodeDetails(app).hasAttribute("open"), false, "Details is closed when nothing is wrong");
 			app.dispose();
 		});
 	});
 }
+
+/* ---------- Slice (c): everything but the answer sits under one Details ---------- */
+
+const joinNode = () => graphNode("merge", "agent", "succeeded", agentAttempt({ attempt_id: "merge.1" }), { join: { policy: "all_success", sources: ["left", "run-tests"] }, reason: "Both inputs finished." });
+const joinOutput = outputOf("merge", { attempt_id: "merge.1", attempt_number: 1, max_attempts: 2, status: "succeeded", summary: "Merged", detail: "Merged detail", delegate: agentOutput.latest_attempt.delegate });
+
+test("Causes, exit code, signal, policies and lineage ids appear only under Details", async (t) => {
+	await withViewer(t, async (boot) => {
+		const app = await boot("?factory=fac_1&view=graph", {
+			...baseFixtures(),
+			[LIVE]: liveOf([...baseNodes(), joinNode()]),
+			[OUTPUT("merge")]: joinOutput,
+		});
+		const { T } = app.context.FactoryViewerSafe;
+		const textOutsideDetails = (node: FakeElement): string => {
+			if (tag(node) === "details") return "";
+			return (node.children as any[]).map((c) => (c instanceof Object && "children" in c ? textOutsideDetails(c as FakeElement) : (c.textContent ?? ""))).join(" ");
+		};
+		const inspect = async (nodeId: string, evidenceLabels: string[], values: string[]) => {
+			await select(app, nodeId);
+			const outside = textOutsideDetails(panelBody(app)).replace(/\s+/g, " ");
+			const inside = (panelBody(app).querySelectorAll("details") as FakeElement[]).map(text).join(" | ");
+			for (const label of evidenceLabels) {
+				assert.ok(inside.includes(label), `${nodeId}: Details holds "${label}"`);
+				assert.ok(!outside.includes(label), `${nodeId}: "${label}" stays out of the answer (${outside})`);
+			}
+			for (const value of values) {
+				assert.ok(inside.includes(value), `${nodeId}: Details holds ${value}`);
+				assert.ok(!outside.includes(value), `${nodeId}: ${value} stays out of the answer (${outside})`);
+			}
+		};
+		await inspect("run-tests", [T.exit_code, T.signal, T.node_blocker_failure_causes, T.attempt_id, T.instance_id, T.process_state, T.resource_state, T.view_configuration_for_in("run-tests", "v3")], ["7", "SIGTERM", "Upstream broke", "run-tests.1", "inst-9"]);
+		await inspect("merge", [T.join_policy, T.permission_posture, T.cli_version, T.session_id, T.attempt_id], ["all_success", "bypass", "merge.1"]);
+		await inspect("left", [T.attempt_id, T.permission_posture], ["left.1", "inst-7"]);
+
+		// What stays beside the answer: the unbounded-effects warning pill is not hidden under Details.
+		await select(app, "merge");
+		const outputSection = (panelBody(app).children as FakeElement[]).find((c) => tag(c) === "section")!;
+		assert.ok(text(outputSection).includes(T.unbounded_external_effects), "the bypass warning stays visible beside the output");
+		// The command streams stay in the full output, in front of Details.
+		await select(app, "run-tests");
+		const cmdOutput = (panelBody(app).children as FakeElement[]).find((c) => tag(c) === "section")!;
+		assert.ok(text(cmdOutput).includes("stdout words") && text(cmdOutput).includes("stderr words"));
+		app.dispose();
+	});
+});
+
+test("The node Details disclosure keeps its open state across a poll, and a Details the operator closed stays closed", async (t) => {
+	await withViewer(t, async (boot) => {
+		let snapshot: any = liveOf(baseNodes());
+		const app = await boot("?factory=fac_1&view=graph", { ...baseFixtures(), [LIVE]: async () => jsonResp(200, snapshot) });
+		await select(app, "run-tests");
+		const details = nodeDetails(app);
+		assert.equal(details.hasAttribute("open"), false, "healthy node: closed by default");
+		details.open = true;
+		details.setAttribute("open", "");
+		const timestamps = (details.querySelectorAll("details") as FakeElement[]).find((d) => text(d.children[0] as FakeElement).includes("Optional attempt timestamps"))!;
+		timestamps.open = true;
+		timestamps.setAttribute("open", "");
+		const outputsBefore = app.requested.filter((u) => u.includes("/output")).length;
+
+		snapshot = liveOf(baseNodes(), { checked_at: "2026-12-21T12:14:24Z" });
+		app.fireTimers();
+		await flushMicrotasks();
+		assert.equal(nodeDetails(app), details, "the same Details element after a poll");
+		assert.equal(details.hasAttribute("open"), true, "open stays open");
+		assert.equal(timestamps.hasAttribute("open"), true, "the nested timestamps disclosure stays open too");
+		assert.equal(app.requested.filter((u) => u.includes("/output")).length, outputsBefore, "a poll that changes nothing about the node does not re-read its Attempt output");
+
+		details.open = false;
+		details.removeAttribute("open");
+		snapshot = liveOf(baseNodes(), { checked_at: "2026-12-21T12:14:26Z" });
+		app.fireTimers();
+		await flushMicrotasks();
+		assert.equal(details.hasAttribute("open"), false, "closed stays closed");
+		app.dispose();
+	});
+});
+
+test("Details opens by itself for unverified identity, unavailable Attempt output evidence, or a bound version that differs from the current one", async (t) => {
+	await withViewer(t, async (boot) => {
+		// Unverified attempt identity.
+		const unverified = graphNode("left", "agent", "running", { ...agentAttempt({ completed_at: undefined, status: "running" }), attempt_id: { absence: "evidence unavailable", explanation: "Identity unverified." } });
+		let app = await boot("?factory=fac_1&view=graph", { [LIVE]: liveOf([unverified]), [OUTPUT("left")]: noResultOutput });
+		await select(app, "left");
+		assert.equal(nodeDetails(app).hasAttribute("open"), true, "unverified attempt identity opens Details");
+		app.dispose();
+
+		// A damaged attempt in the fetched output opens Details once the output arrives (not before).
+		let release: () => void = () => {};
+		const gate = new Promise<void>((resolve) => { release = resolve; });
+		app = await boot("?factory=fac_1&view=graph", {
+			[LIVE]: liveOf(baseNodes()),
+			[OUTPUT("left")]: async () => { await gate; return jsonResp(200, outputOf("left", { attempt_id: "left.1", attempt_number: 1, max_attempts: 2, status: "failed", evidence: "unavailable", absence: "evidence unavailable", explanation: "Result record is damaged.", causes: { items: [{ node_id: "up", state: "failed", reason: "Upstream broke" }], total_count: 1, omitted_count: 0 } })); },
+		});
+		await select(app, "left");
+		assert.equal(nodeDetails(app).hasAttribute("open"), false, "nothing is wrong yet");
+		release();
+		await flushMicrotasks();
+		assert.equal(nodeDetails(app).hasAttribute("open"), true, "unavailable output evidence opens the node Details");
+		const attemptDetails = (nodeDetails(app).parentNode as FakeElement).querySelectorAll("details").find((d) => text(d.children[0] as FakeElement) === "Details" && d !== nodeDetails(app));
+		assert.ok(attemptDetails && attemptDetails.hasAttribute("open"), "and the attempt's own evidence Details");
+		app.dispose();
+
+		// A bound version that differs from the current version.
+		app = await boot("?factory=fac_1&view=graph", { [LIVE]: liveOf(baseNodes(), { current_version: "v4" }), [OUTPUT("left")]: agentOutput });
+		await select(app, "left");
+		assert.equal(nodeDetails(app).hasAttribute("open"), true, "bound version mismatch opens Details");
+		app.dispose();
+
+		// Healthy: closed, including the attempt evidence Details.
+		app = await boot("?factory=fac_1&view=graph", { ...baseFixtures() });
+		await select(app, "left");
+		assert.equal(nodeDetails(app).hasAttribute("open"), false);
+		const nested = (panelBody(app).children as FakeElement[]).find((c) => tag(c) === "section")!.querySelectorAll("details").filter((d) => text(d.children[0] as FakeElement) === "Details");
+		assert.ok(nested.length >= 1 && nested.every((d) => !d.hasAttribute("open")), "attempt evidence Details closed for a healthy attempt");
+		app.dispose();
+	});
+});
+
+/* ---------- Slice (d): node durations on the graph, ticking in place ---------- */
+
+const metaLine = (app: Booted, id: string) => nodeG(app, id).querySelectorAll("text").find((x) => x.getAttribute("class") === "node-meta-line")!;
+const durationNodes = () => [
+	graphNode("done", "agent", "succeeded", { attempt_id: "done.1", attempt_number: 1, max_attempts: 1, started_at: t0(0), completed_at: t0(2, 10), status: "succeeded" }),
+	graphNode("busy", "agent", "running", { attempt_id: "busy.1", attempt_number: 1, max_attempts: 1, started_at: t0(11, 35), status: "running" }),
+	graphNode("fast", "command", "succeeded", { attempt_id: "fast.1", attempt_number: 1, max_attempts: 1, started_at: t0(5), completed_at: t0(5), status: "succeeded" }),
+	graphNode("unborn", "agent", "pending"),
+	graphNode("noend", "agent", "failed", { attempt_id: "noend.1", attempt_number: 1, max_attempts: 1, started_at: t0(3), status: "failed" }),
+	graphNode("nostart", "agent", "succeeded", { attempt_id: "nostart.1", attempt_number: 1, max_attempts: 1, completed_at: t0(3), status: "succeeded" }),
+	graphNode("backwards", "agent", "succeeded", { attempt_id: "backwards.1", attempt_number: 1, max_attempts: 1, started_at: t0(9), completed_at: t0(4), status: "succeeded" }),
+	graphNode("looped", "agent", "running", { attempt_id: "looped.2", attempt_number: 2, max_attempts: 3, started_at: t0(13, 0), status: "running", loop: { attempt: 2, max_attempts: 3, parked: false, finalized: false } }),
+];
+
+test("Each graph node shows how long it ran; nodes with nothing recorded show nothing misleading", async (t) => {
+	await withViewer(t, async (boot) => {
+		const app = await boot("?factory=fac_1&view=graph", { [LIVE]: liveOf(durationNodes()) });
+		const metas = Object.fromEntries(durationNodes().map((n) => [n.id, text(metaLine(app, n.id))]));
+		assert.deepEqual(metas, {
+			done: "agent · 2m 10s",
+			busy: "agent · 2m 47s",
+			fast: "command · under 1s",
+			unborn: "agent",
+			noend: "agent",
+			nostart: "agent",
+			backwards: "agent",
+			looped: "agent · attempt 2/3 · 1m 22s",
+		});
+		for (const [id, line] of Object.entries(metas)) assert.doesNotMatch(line, /NaN|undefined|null|Infinity|-\d|(^|\s)0s/, `${id}: ${line}`);
+		assert.match(nodeG(app, "done").getAttribute("aria-label")!, /Duration 2m 10s/, "the accessible name carries the duration");
+		assert.doesNotMatch(nodeG(app, "unborn").getAttribute("aria-label")!, /Duration/);
+		app.dispose();
+	});
+});
+
+test("A running node's elapsed time ticks in place and never runs backwards, whatever the clock does", async (t) => {
+	await withViewer(t, async (boot) => {
+		let snapshot: any = liveOf(durationNodes());
+		const app = await boot("?factory=fac_1&view=graph", { [LIVE]: async () => jsonResp(200, snapshot), [OUTPUT("busy")]: outputOf("busy", { attempt_id: "busy.1", attempt_number: 1, status: "running", evidence: "not applicable", absence: "not applicable", explanation: "Recorded when the attempt finishes." }) });
+		const g = nodeG(app, "busy");
+		const meta = metaLine(app, "busy");
+		await select(app, "busy");
+		const durationDd = (panelBody(app).children as FakeElement[]).find((c) => tag(c) === "dl")!.querySelectorAll("dd")[0];
+		assert.equal(text(durationDd), "2m 47s so far");
+		const nodeCount = collectAllElements(app.content).length;
+		const outputReads = () => app.requested.filter((u) => u.includes("/output")).length;
+		const reads = outputReads();
+
+		const tick = async (checkedAt: string) => {
+			snapshot = liveOf(durationNodes(), { checked_at: checkedAt });
+			app.fireTimers();
+			await flushMicrotasks();
+		};
+		await tick("2026-12-21T12:14:30Z");
+		assert.equal(text(metaLine(app, "busy")), "agent · 2m 55s", "time moves on");
+		assert.equal(metaLine(app, "busy"), meta, "the text element is patched in place");
+		assert.equal(nodeG(app, "busy"), g, "the node element is not rebuilt");
+		assert.equal(text(durationDd), "2m 55s so far", "the panel's duration ticks too");
+		assert.equal(panelBody(app).querySelectorAll("dd")[0], durationDd, "the panel row is patched in place");
+		assert.equal(collectAllElements(app.content).length, nodeCount, "no elements were added or removed");
+
+		await tick("2026-12-21T12:14:30Z");
+		assert.equal(text(metaLine(app, "busy")), "agent · 2m 55s", "a clock that does not advance keeps the value");
+		await tick("2026-12-21T12:12:00Z");
+		assert.equal(text(metaLine(app, "busy")), "agent · 2m 55s", "a clock that steps back never lowers it");
+		assert.equal(text(durationDd), "2m 55s so far");
+		await tick("2026-12-21T13:14:22Z");
+		assert.equal(text(metaLine(app, "busy")), "agent · 1h 2m", "a clock that jumps forward is followed");
+		await tick("2026-12-21T12:30:00Z");
+		assert.equal(text(metaLine(app, "busy")), "agent · 1h 2m", "and a later step back still never lowers it");
+
+		// The node finishes: its recorded start and end give the final duration.
+		const finished = durationNodes().map((n) => n.id === "busy" ? graphNode("busy", "agent", "succeeded", { attempt_id: "busy.1", attempt_number: 1, max_attempts: 1, started_at: t0(11, 35), completed_at: t0(13, 5), status: "succeeded" }) : n);
+		snapshot = liveOf(finished, { checked_at: "2026-12-21T13:20:00Z" });
+		app.fireTimers();
+		await flushMicrotasks();
+		assert.equal(text(metaLine(app, "busy")), "agent · 1m 30s");
+		assert.equal(text(durationDd), "1m 30s", "a finished node no longer says 'so far'");
+		assert.ok(outputReads() >= reads, "(a finished node reads its output once, as before)");
+		app.dispose();
+	});
+});
+
+test("Elapsed-time ticks do not add requests: Attempt output is read on selection and on completion only", async (t) => {
+	await withViewer(t, async (boot) => {
+		let snapshot: any = liveOf(durationNodes());
+		const app = await boot("?factory=fac_1&view=graph", { [LIVE]: async () => jsonResp(200, snapshot), [OUTPUT("busy")]: outputOf("busy", { attempt_id: "busy.1", attempt_number: 1, status: "running", evidence: "not applicable", absence: "not applicable", explanation: "Recorded when the attempt finishes." }) });
+		await select(app, "busy");
+		const outputs = () => app.requested.filter((u) => u.includes("/output")).length;
+		assert.equal(outputs(), 1, "one read on selection");
+		for (const sec of ["26", "28", "30", "32"]) {
+			snapshot = liveOf(durationNodes(), { checked_at: `2026-12-21T12:14:${sec}Z` });
+			app.fireTimers();
+			await flushMicrotasks();
+		}
+		assert.equal(outputs(), 1, "ticking the elapsed time never re-reads the Attempt output");
+		assert.equal(app.requested.filter((u) => u.includes("/live")).length, 5, "one live read per tick and nothing else was polled");
+		app.dispose();
+	});
+});
+
+/* ---------- Slice (e): the node status key ---------- */
+
+const luminance = (hex: string) => {
+	const [r, g, b] = [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255).map((v) => (v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4));
+	return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+};
+const contrast = (a: string, b: string) => {
+	const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x);
+	return (hi + 0.05) / (lo + 0.05);
+};
+/* The colours the graph really paints with: style.css rules for `.graph-node.status-<key> rect.node-box`, over the plain node rule. */
+const nodeColours = (css: string, key: string) => {
+	const rule = (selector: string) => {
+		for (const m of css.matchAll(/([^{}]+)\{([^}]*)\}/g)) {
+			if (m[1].split(",").map((s) => s.trim()).includes(selector)) return m[2];
+		}
+		return "";
+	};
+	const pick = (body: string, prop: string) => new RegExp(`(?:^|[;\\s])${prop}:\\s*(#[0-9a-fA-F]{6})`).exec(body)?.[1];
+	const plain = rule(".graph-node rect.node-box");
+	const specific = rule(`.graph-node.status-${key} rect.node-box`);
+	return { fill: pick(specific, "fill") ?? pick(plain, "fill")!, stroke: pick(specific, "stroke") ?? pick(plain, "stroke")!, dashed: /stroke-dasharray/.test(specific) };
+};
+
+test("The legend lists every node status with its colour and its symbol and word, and the colours pass contrast", async (t) => {
+	await withViewer(t, async (boot, assets) => {
+		const app = await boot("?factory=fac_1&view=graph", { [LIVE]: liveOf(baseNodes()) });
+		const S = app.context.FactoryViewerSafe;
+		const key = app.content.querySelectorAll("h4").find((h) => text(h) === "Node status key")!;
+		assert.ok(key, "the key has a real heading");
+		const section = key.parentNode as FakeElement;
+		const items = section.querySelectorAll("li");
+		// Every status a node can have (outcomes.ts EXECUTION_STATES) is listed once.
+		const statuses = ["pending", "waiting", "running", "succeeded", "partial", "failed", "blocked", "skipped", "cancelled", "needs_attention"];
+		assert.equal(items.length, statuses.length);
+		for (const status of statuses) {
+			const meta = S.resolveStatusMeta(status);
+			const item = items.find((li) => text(li) === `${meta.symbol} ${meta.label}`);
+			assert.ok(item, `${status} is listed with its symbol and word (${items.map(text).join(" | ")})`);
+			const swatch = item!.querySelectorAll("g")[0];
+			assert.ok(swatch.getAttribute("class")!.split(" ").includes(`status-${status}`), `${status}: the swatch is drawn with the node's own status class`);
+			assert.equal(item!.querySelectorAll("svg")[0].getAttribute("aria-hidden"), "true", "the swatch is decoration; the symbol and word carry the meaning");
+		}
+		assert.equal(new Set(items.map(text)).size, statuses.length, "every symbol-and-word pair is distinct");
+
+		// Colours: node text on its fill, and outline against both the graph background and the white card.
+		const css = assets.cssCode;
+		const page = "#fafafa";
+		const card = "#ffffff";
+		const nodeText = /\.graph-node text\s*\{[^}]*fill:\s*(#[0-9a-f]{6})/i.exec(css)![1];
+		const metaText = /\.node-meta-line\s*\{[^}]*fill:\s*(#[0-9a-f]{6})/i.exec(css)![1];
+		const legendText = "#424242"; // .grey-text.text-darken-3 in the vendored Materialize
+		assert.ok(contrast(legendText, card) >= 4.5, "legend note text on the card");
+		const ratios: Record<string, string> = {};
+		for (const status of statuses) {
+			const { fill, stroke } = nodeColours(css, status);
+			assert.ok(fill && stroke, `${status}: colours read from style.css`);
+			const row = { text: contrast(nodeText, fill), meta: contrast(metaText, fill), outlineOnPage: contrast(stroke, page), outlineOnCard: contrast(stroke, card), outlineOnFill: contrast(stroke, fill) };
+			assert.ok(row.text >= 4.5 && row.meta >= 4.5, `${status}: text on node fill ${JSON.stringify(row)}`);
+			assert.ok(row.outlineOnPage >= 3 && row.outlineOnCard >= 3 && row.outlineOnFill >= 3, `${status}: outline is a 3:1 non-text boundary ${JSON.stringify(row)}`);
+			ratios[status] = `${row.text.toFixed(2)} / ${Math.min(row.outlineOnPage, row.outlineOnCard, row.outlineOnFill).toFixed(2)}`;
+		}
+		t.diagnostic(`node text / weakest outline contrast per status: ${JSON.stringify(ratios)}`);
+
+		// Colour is never the only cue: statuses that share an outline colour differ by symbol, word or dash.
+		const byLook = new Map<string, string[]>();
+		for (const status of statuses) {
+			const c = nodeColours(css, status);
+			const look = `${c.fill}|${c.stroke}|${c.dashed}`;
+			byLook.set(look, [...(byLook.get(look) ?? []), status]);
+		}
+		for (const group of byLook.values()) {
+			const words = new Set(group.map((s) => S.resolveStatusMeta(s).label));
+			assert.equal(words.size, group.length, `statuses that look alike (${group.join(", ")}) differ in their word`);
+		}
+		app.dispose();
+	});
+});
+
+test("No dark mode exists for the viewer: the legend has no colour scheme to check", async (t) => {
+	await withViewer(t, async (_boot, assets) => {
+		assert.doesNotMatch(assets.cssCode, /prefers-color-scheme/, "the viewer has no dark mode, so dark contrast does not apply");
+	});
+});

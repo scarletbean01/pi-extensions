@@ -1787,6 +1787,7 @@ test("Behavioural: every word a view shows comes from the label table (values sw
 
 			// Strings handed to table functions as arguments end up inside a marked result, so they are logged and checked separately.
 			let fnArgs: string[] = [];
+			const calledKeys = new Set<string>();
 			const markTable = (context: any) => {
 				const safe = context.FactoryViewerSafe;
 				const seen = new Set<unknown>();
@@ -1796,7 +1797,7 @@ test("Behavioural: every word a view shows comes from the label table (values sw
 					for (const key of Object.keys(holder)) {
 						const v = holder[key];
 						if (typeof v === "string") holder[key] = `«${v}»`;
-						else if (typeof v === "function") holder[key] = (...args: unknown[]) => { for (const a of args) if (typeof a === "string") fnArgs.push(a); return `«${v(...args)}»`; };
+						else if (typeof v === "function") holder[key] = (...args: unknown[]) => { calledKeys.add(key); for (const a of args) if (typeof a === "string") fnArgs.push(a); return `«${v(...args)}»`; };
 						else if (v && typeof v === "object") mark(v);
 					}
 				};
@@ -2043,6 +2044,37 @@ test("Behavioural: every word a view shows comes from the label table (values sw
 				for (const fn of node.listeners.get("click") ?? []) fn({});
 				await flushMicrotasks();
 			};
+			// Ticket 07: the Graph tab's node panel, durations and status key, in every state they word themselves.
+			const gAttempt = (extra: Record<string, unknown> = {}) => ({ attempt_id: "ga.1", attempt_number: 1, max_attempts: 2, instance_id: "gi1", process_state: "idle", resource_state: "open", started_at: "2026-12-21T11:00:00Z", updated_at: "2026-12-21T11:02:10Z", completed_at: "2026-12-21T11:02:10Z", status: "succeeded", summary: "Wrote the notes\nand checked them", ...extra });
+			const graphLive = (nodes: unknown[], extra: Record<string, unknown> = {}) => live({
+				checked_at: "2026-12-21T12:00:00Z", launch_blocker: undefined, head_status: undefined, steering: undefined,
+				graph: { evidence: "available", bound_version: "v1", topology: "graph", nodes, edges: [{ from: "agentic", to: "shell", kind: "dependency", dependency_policy: "require_success", state: "fired" }] },
+				...extra,
+			});
+			const graphNodes = [
+				{ id: "agentic", kind: "agent", status: "succeeded", current_attempt: gAttempt(), configuration_link: { href: "/?factory=fac_1&view=definition&version=v1&node=agentic", node_id: "agentic", version: "v1" } },
+				{ id: "shell", kind: "command", status: "failed", join: { policy: "all_success", sources: ["agentic"] }, reason: "Tests failed.", current_attempt: gAttempt({ attempt_id: "gs.1", status: "failed", started_at: "2026-12-21T11:03:00Z", completed_at: "2026-12-21T11:03:00Z", summary: "Tests failed", command: { exit_code: 7, signal: "SIGTERM", duration_ms: 4000 }, causes: [{ node_id: "agentic", state: "failed", reason: "Upstream broke", check: { name: "lint", evidence: "recorded" } }] }) },
+				{ id: "busy", kind: "agent", status: "running", current_attempt: gAttempt({ attempt_id: "gb.2", attempt_number: 2, status: "running", started_at: "2026-12-21T11:05:00Z", completed_at: undefined, summary: undefined, loop: { attempt: 2, max_attempts: 3, parked: false, finalized: false } }) },
+				{ id: "idle", kind: "agent", status: "pending" },
+				{ id: "odd", kind: "agent", status: "running", current_attempt: gAttempt({ attempt_id: { absence: "evidence unavailable", explanation: "Identity unverified." }, status: "running", completed_at: undefined, started_at: "2026-12-21T11:59:59Z" }) },
+			];
+			const gOutput = (node: string, attempt: Record<string, unknown>) => ({ factory_id: "fac_1", node_id: node, run_id: "run-1", bound_version: "v1", evidence: "available", latest_attempt: { evidence: "available", status_text: "Done", ...attempt } });
+			const selectNode = (id: string) => async (app: ReturnType<typeof bootShellApp>) => {
+				const node = app.content.querySelectorAll("g").find((g) => g.getAttribute("data-node-id") === id)!;
+				for (const fn of node.listeners.get("click") ?? []) fn({});
+				await flushMicrotasks();
+			};
+			// A one-letter unit is below the word check's two-letter floor: every duration must reach the page through the table, so none may be left unmarked.
+			const assertDurationsMarked = async (app: ReturnType<typeof bootShellApp>) => {
+				const strip = (s: string) => { let out = s; for (let guard = 0; guard < 50 && /«[^«»]*»/.test(out); guard++) out = out.replace(/«[^«»]*»/g, " "); return out; };
+				const texts = app.content.querySelectorAll("text").map((x) => x.textContent);
+				const aria = app.content.querySelectorAll("g").map((g) => g.getAttribute("aria-label") ?? "");
+				const panel = app.content.querySelectorAll("dd").map((d) => d.textContent);
+				const bare = [...texts, ...aria, ...panel].map(strip).filter((x) => /\b\d+\s?[smh]\b/.test(x));
+				assert.deepEqual(bare, [], "no duration is written outside the table");
+				assert.ok(texts.some((x) => x.startsWith("«") && x.includes("·")), "node durations come from the table");
+				assert.ok(app.content.textContent.includes("«Node status key»"), "the status key is shown");
+			};
 			const cases: Array<[string, string, Record<string, unknown>, ((app: ReturnType<typeof bootShellApp>) => Promise<void>)?]> = [
 				["factories", "?view=factories", {}],
 				["live running + selected node", "?factory=fac_1&view=graph", { "/api/factories/fac_1/live": live(), "/api/factories/fac_1/output?node=left": output }, selectLeft],
@@ -2110,6 +2142,13 @@ test("Behavioural: every word a view shows comes from the label table (values sw
 				}],
 				["metrics unconfirmed charts", "?factory=fac_1&view=stats", { "/api/factories/fac_1/metrics": metrics({ cycle_time_series: [], token_ledger: { available: false, usage_unavailable_count: 2, usage_unavailable_by_reason: { pre_ledger_version: 2 } }, metrics: { cycle_time: { id: "cycle_time", label: "Cycle time", available: false, value: null, sample_size: 0, unavailable_count: 1, unavailable_by_reason: { pre_ledger_version: 1 } } } }) }],
 				["metrics withheld", "?factory=fac_1&view=stats", { "/api/factories/fac_1/metrics": metrics({ speed_and_cost_withheld: true, speed_and_cost_withheld_reason: "No quality metric", cycle_time_series: undefined, token_ledger: undefined }) }],
+				["graph panel agent node", "?factory=fac_1&view=graph", { "/api/factories/fac_1/live": graphLive(graphNodes), "/api/factories/fac_1/output?node=agentic": gOutput("agentic", { attempt_id: "ga.1", attempt_number: 1, max_attempts: 2, status: "succeeded", summary: "Wrote the notes", detail: "Full detail", delegate: { harness: "claude", cli_version: "2.1", permission_posture: "bypass", unbounded_external_effects: true, session_id: "sess-1", usage: { model: "opus-x" } } }) }, async (app) => { await selectNode("agentic")(app); await assertDurationsMarked(app); }],
+				["graph panel command node with causes", "?factory=fac_1&view=graph", { "/api/factories/fac_1/live": graphLive(graphNodes), "/api/factories/fac_1/output?node=shell": gOutput("shell", { attempt_id: "gs.1", attempt_number: 1, max_attempts: 1, status: "failed", summary: "Tests failed", detail: "3 failed", command: { exit_code: 7, signal: "SIGTERM", duration_ms: 4000, stdout_bytes: 1, stderr_bytes: 1, stdout_excerpt: "out", stderr_excerpt: "err" } }) }, async (app) => { await selectNode("shell")(app); await assertDurationsMarked(app); }],
+				["graph panel running node", "?factory=fac_1&view=graph", { "/api/factories/fac_1/live": graphLive(graphNodes), "/api/factories/fac_1/output?node=busy": { factory_id: "fac_1", node_id: "busy", evidence: "available", attempts: [{ attempt_id: "gb.2", attempt_number: 2, max_attempts: 3, status: "running", status_text: "Running", evidence: "not applicable", absence: "not applicable", explanation: "Recorded when the attempt finishes." }] } }, async (app) => { await selectNode("busy")(app); await assertDurationsMarked(app); const dds = app.content.querySelectorAll("dd").map((d) => d.textContent); assert.ok(dds.some((d) => /^«.*so far.*»$/.test(d) && d.includes("55m")), `the panel says how long it has run so far: ${dds.join(" | ")}`); }],
+				["graph panel node with no result", "?factory=fac_1&view=graph", { "/api/factories/fac_1/live": graphLive(graphNodes), "/api/factories/fac_1/output?node=idle": { factory_id: "fac_1", node_id: "idle", evidence: "not applicable", absence: "no records", explanation: "Nothing has run.", attempts: [] } }, async (app) => { await selectNode("idle")(app); await assertDurationsMarked(app); }],
+				["graph panel unverified identity and unavailable evidence", "?factory=fac_1&view=graph", { "/api/factories/fac_1/live": graphLive(graphNodes, { current_version: "v9" }), "/api/factories/fac_1/output?node=odd": { factory_id: "fac_1", node_id: "odd", evidence: "unavailable", attempts: [{ attempt_number: { absence: "evidence unavailable", explanation: "Unverified." }, max_attempts: 2, status: "failed", evidence: "unavailable", absence: "evidence unavailable", explanation: "Result record is damaged.", causes: { items: [{ node_id: "agentic", state: "failed", reason: "Upstream broke" }], total_count: 1, omitted_count: 0 } }] } }, async (app) => { await selectNode("odd")(app); await assertDurationsMarked(app); }],
+				["graph panel unreadable output", "?factory=fac_1&view=graph", { "/api/factories/fac_1/live": graphLive(graphNodes), "/api/factories/fac_1/output?node=agentic": () => jsonResp(503, { error: "Backend said no" }) }, async (app) => { await selectNode("agentic")(app); await assertDurationsMarked(app); }],
+				["graph nothing selected", "?factory=fac_1&view=graph", { "/api/factories/fac_1/live": graphLive(graphNodes) }, async (app) => { await assertDurationsMarked(app); }],
 				["output mismatch", "?factory=fac_1&view=graph", { "/api/factories/fac_1/live": live(), "/api/factories/fac_1/output?node=left": { evidence: "available" } }, selectLeft],
 				["http error", "?factory=fac_1&view=work", { "/api/factories/fac_1/queue?filter=open": () => jsonResp(503, { error: "Backend said no" }) }],
 				["network error", "?factory=fac_1&view=needs-you", { "/api/factories/fac_1/requests": () => { throw new Error("socket closed"); } }],
@@ -2123,12 +2162,23 @@ test("Behavioural: every word a view shows comes from the label table (values sw
 				["metrics unavailable", "?factory=fac_1&view=stats", { "/api/factories/fac_1/metrics": { factory_id: "fac_1", evidence: "unavailable", explanation: "Gone" } }],
 			];
 			const bypasses: Record<string, string[]> = {};
+			let everythingRendered = "";
 			for (const [name, search, fixtures, drive] of cases) {
 				const result = await run(name, search, fixtures, true, drive);
+				everythingRendered += ` ${result.app.content.textContent}`;
 				assert.ok(result.app.content.textContent.includes("«") || result.app.factoriesList.textContent.includes("«"), `${name}: the view renders table wording`);
 				if (result.bad.length) bypasses[name] = [...new Set(result.bad)].slice(0, 12);
 			}
 			assert.deepEqual(bypasses, {}, "wording that bypasses the label table");
+
+			// Ticket 07: every label the Graph panel, node durations and status key added has a state that renders it.
+			const { T: tableForKeys } = (await run("keys", "?factory=fac_1&view=graph", { "/api/factories/fac_1/live": live() }, false)).app.context.FactoryViewerSafe;
+			const ticket07Labels = ["node_meta_duration", "duration_under_a_second", "duration_so_far", "not_recorded", "node_model_or_harness", "node_model_not_applicable", "node_model_value", "node_evidence", "attempt_evidence", "node_status_key", "node_status_key_note", "node_aria_label"];
+			for (const key of ticket07Labels) {
+				assert.ok(key in tableForKeys, `${key} is in the label table`);
+				if (typeof tableForKeys[key] === "string") assert.ok(everythingRendered.includes(`«${tableForKeys[key]}»`), `${key} has a rendering state`);
+				else assert.ok(calledKeys.has(key), `${key} has a rendering state`);
+			}
 
 			// Negative control: with the table left unmarked, the same check flags the rendered wording.
 			const control = await run("control", "?factory=fac_1&view=work", { "/api/factories/fac_1/queue?filter=open": queue([entry]) }, false);
