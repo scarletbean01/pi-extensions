@@ -470,7 +470,7 @@
     factory_viewer: "Factory Viewer",
     factory_id_current_version_management: (p1, p2, p3, p4) => `Factory: ${p1} · ID: ${p2} · Current version: ${p3} · Management: ${p4}`,
     factory_id_2: (p1) => `Factory ID: ${p1}`,
-    select_a_factory_from_the_sidebar_or_l: "Select a factory from the sidebar or list to inspect its live graph and records.",
+    select_a_factory_from_the_sidebar_or_l: "Select a factory from the sidebar or list to inspect its progress, graph, and records.",
     damaged_read_only: " · Damaged · Read-only",
     deleted_read_only: " · Deleted · Read-only",
     read_only: " · Read-only",
@@ -813,6 +813,7 @@
       runningVersion: (v) => `Running ${v}`,
       runningVersionDiffers: (v, cur) => `Running ${v} (latest is ${cur || "unknown"})`,
       needsVersion: (v) => `Runs on ${v}`,
+      needsVersionDiffers: (v, cur) => `Runs on ${v} (latest is ${cur || "unknown"})`,
       resultClean: "Finished cleanly",
       resultPartial: "Finished with partial results",
       resultFailed: "Finished with failures",
@@ -1903,7 +1904,8 @@
       if (allDone || revision > 1) finishedIds.add(n.id);
       const att = nodeAttempt(n);
       const startMs = parseTimeMs(att.started_at);
-      const endMs = FINISHED_NODE_STATES.has(n.status) ? parseTimeMs(att.completed_at) : checkedMs;
+      const completedMs = parseTimeMs(att.completed_at);
+      const endMs = completedMs !== null ? completedMs : (n.status === "running" ? checkedMs : null);
       steps.push({
         id: n.id,
         stateKey,

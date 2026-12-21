@@ -772,3 +772,64 @@ test("Overview elapsed time never moves backwards on clock skew, and cyclic pare
 		app.dispose();
 	});
 });
+
+test("SF-3: Parked waiting and needs_attention step chips do not tick live, and sub-second steps render 'under 1s'", async (t) => {
+	await withViewer(t, async (boot) => {
+		let checkedAt = "2026-12-21T12:10:00Z";
+		const nodes = [
+			{ id: "parked_left", kind: "agent", status: "waiting", parked: true, current_attempt: { started_at: "2026-12-21T12:00:00Z", completed_at: "2026-12-21T12:01:30Z" } },
+			{ id: "uncertain_mid", kind: "agent", status: "needs_attention", current_attempt: { started_at: "2026-12-21T12:00:00Z" } },
+			{ id: "fast_cmd", kind: "command", status: "succeeded", current_attempt: { started_at: "2026-12-21T12:00:00.000Z", completed_at: "2026-12-21T12:00:00.400Z" } },
+			{ id: "active_right", kind: "agent", status: "running", current_attempt: { started_at: "2026-12-21T12:09:00Z" } },
+		];
+		const app = await boot("?factory=fac_1", {
+			[LIVE]: () => jsonResp(200, {
+				factory_id: "fac_1", current_version: "v3", checked_at: checkedAt, state: "running", reason: "Active",
+				run: { run_id: "run-1", attempt_id: "att-1", bound_version: "v3" }, outcome: "incomplete", settlement: "unsettled", capacity_release: "held",
+				graph: { evidence: "available", bound_version: "v3", topology: "graph", nodes, edges: [] },
+			}),
+			[QUEUE]: emptyQueue,
+		});
+		const stepText = (id: string) => {
+			const table = app.content.querySelector("table")!;
+			const ths = table.querySelectorAll("th").map(text);
+			const tds = table.querySelectorAll("td").map(text);
+			return tds[ths.indexOf(id)];
+		};
+		assert.match(stepText("parked_left"), /1m 30s/, "parked waiting step shows recorded duration");
+		assert.doesNotMatch(stepText("uncertain_mid"), /\d+[smh]|under 1s/, "needs_attention without completed_at shows no live duration");
+		assert.match(stepText("fast_cmd"), /under 1s/, "sub-second step renders 'under 1s'");
+		assert.match(stepText("active_right"), /1m/, "running step shows elapsed time");
+
+		checkedAt = "2026-12-21T12:15:00Z";
+		app.fireTimers();
+		await flushMicrotasks();
+		assert.match(stepText("parked_left"), /1m 30s/, "parked waiting duration stays fixed when checked_at advances");
+		assert.doesNotMatch(stepText("parked_left"), /15m/);
+		assert.doesNotMatch(stepText("uncertain_mid"), /\d+[smh]|under 1s/, "needs_attention still shows no ticking duration");
+		assert.match(stepText("active_right"), /6m/, "running step advances with checked_at");
+		app.dispose();
+	});
+});
+
+test("SF-4: Overview status lead calls out bound-version drift in plain words when current differs from bound", async (t) => {
+	await withViewer(t, async (boot) => {
+		const drift = await boot("?factory=fac_1", {
+			[LIVE]: runningLive(sevenSteps, { current_version: "v3", run: { run_id: "run-1", attempt_id: "att-1", bound_version: "v2" } }),
+			[QUEUE]: emptyQueue,
+		});
+		const leadBeforeDetails = drift.content.textContent.slice(0, drift.content.textContent.indexOf("Details"));
+		assert.match(leadBeforeDetails, /Running v2 \(latest is v3\)/, "drift callout appears in Overview lead before Details");
+		assert.equal(isOpen(detailsOf(drift)), true, "Details still auto-opens on drift");
+		assert.match(text(detailsOf(drift)), /differs from current v3/, "legacy string kept inside Details");
+		drift.dispose();
+
+		const same = await boot("?factory=fac_1", {
+			[LIVE]: runningLive(sevenSteps, { current_version: "v3", run: { run_id: "run-1", attempt_id: "att-1", bound_version: "v3" } }),
+			[QUEUE]: emptyQueue,
+		});
+		const sameLead = same.content.textContent.slice(0, same.content.textContent.indexOf("Details"));
+		assert.doesNotMatch(sameLead, /latest is/, "no drift callout when bound equals current");
+		same.dispose();
+	});
+});

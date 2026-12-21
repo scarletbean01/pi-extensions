@@ -899,9 +899,20 @@ test("manual acceptance fixture helper covers scenarios 1-5 read-only without se
 			}
 
 			const list = await getChecked("/api/factories");
-			assert.equal(list.factories.length, 6);
-			assert.deepEqual(list.deleted, []);
+			assert.equal(list.factories.length, 7);
+			assert.equal(list.deleted.length, 1);
+			assert.equal(list.deleted[0].factory_id, fixture.factories.etaDeleted);
 			assert.deepEqual(list.damaged, []);
+
+			const zetaLive = await getChecked(`/api/factories/${fixture.factories.zetaIdle}/live`);
+			assert.equal(zetaLive.state, "idle");
+			assert.equal(zetaLive.run, null);
+			const zetaQueueAll = await getChecked(`/api/factories/${fixture.factories.zetaIdle}/queue?filter=all`);
+			assert.equal(zetaQueueAll.entries.some((e: any) => e.reference === fixture.references.zetaPastResult && e.disposition === "discarded"), true);
+
+			const etaLive = await getChecked(`/api/factories/${fixture.factories.etaDeleted}/live`);
+			assert.equal(etaLive.state, "deleted");
+			assert.equal(etaLive.deleted, true);
 
 			const attemptOutputLive = await getChecked(`/api/factories/${fixture.factories.attemptOutput}/live`);
 			const attemptOutputNodes = new Map(attemptOutputLive.graph.nodes.map((node: any) => [node.id, node]));

@@ -447,3 +447,42 @@ test("Opening a Work row without a reference shows a plain message instead of an
 		app.dispose();
 	});
 });
+
+test("SF-4: Work rows and expanded Receipts call out bound-version drift in plain words when current differs from bound", async (t) => {
+	await withViewer(t, async (boot) => {
+		const app = await boot("?factory=fac_1&view=work", {
+			"/api/factories/fac_1/queue?filter=open": queueOf([
+				queueRow(1, "ref-old", { bound_version: "v2" }),
+				queueRow(2, "ref-cur", { bound_version: "v3" }),
+			]),
+			"/api/factories/fac_1/receipts?reference=ref-old": {
+				type: "receipt", factory_id: "fac_1", reference: "ref-old", input_id: "in-1", queue_position: 1,
+				accepted_at: "2026-12-21T08:00:00Z", bound_version: "v2", current_version: "v3",
+				disposition: "queued", disposition_explanation: "Queued", attempt: { absence: "no records", explanation: "Not yet" },
+			},
+			"/api/factories/fac_1/receipts?reference=ref-cur": {
+				type: "receipt", factory_id: "fac_1", reference: "ref-cur", input_id: "in-2", queue_position: 2,
+				accepted_at: "2026-12-21T08:01:00Z", bound_version: "v3", current_version: "v3",
+				disposition: "queued", disposition_explanation: "Queued", attempt: { absence: "no records", explanation: "Not yet" },
+			},
+		});
+		const oldRow = app.content.querySelectorAll("details").find((d) => text(d.querySelector("summary")!).includes("ref-old"))!;
+		const curRow = app.content.querySelectorAll("details").find((d) => text(d.querySelector("summary")!).includes("ref-cur"))!;
+		assert.match(text(oldRow.querySelector("summary")!), /Runs on v2 \(latest is v3\)/, "Work row lead calls out drift");
+		assert.doesNotMatch(text(curRow.querySelector("summary")!), /latest is/, "no drift callout when bound equals current");
+
+		oldRow.open = true;
+		oldRow.setAttribute("open", "");
+		for (const fn of oldRow.listeners.get("toggle") ?? []) fn({});
+		curRow.open = true;
+		curRow.setAttribute("open", "");
+		for (const fn of curRow.listeners.get("toggle") ?? []) fn({});
+		await flushMicrotasks();
+
+		const oldLead = oldRow.querySelectorAll("dl")[0];
+		const curLead = curRow.querySelectorAll("dl")[0];
+		assert.match(text(oldLead), /Runs on v2 \(latest is v3\)/, "expanded Receipt lead calls out drift");
+		assert.doesNotMatch(text(curLead), /latest is/, "expanded Receipt omits drift when bound equals current");
+		app.dispose();
+	});
+});

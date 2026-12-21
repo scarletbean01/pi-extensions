@@ -446,6 +446,20 @@ test("A poll patches the list in place: the copy button keeps focus, an open Det
 	});
 });
 
+test("Nit 3: When live state is uncertain and /queue fails, Attention shows both the uncertain notice and unreadable message", async (t) => {
+	await withViewer(t, async (boot) => {
+		const uncertain = { ...idleLive, state: "uncertain", reason: "Release record damaged." };
+		const app = await boot("?factory=fac_1", {
+			[LIVE]: uncertain,
+			[QUEUE]: () => jsonResp(503, { error: "queue unavailable" }),
+		});
+		const colText = text(attentionColumn(app));
+		assert.match(colText, /uncertain|unconfirmed/i, "uncertain notice is still rendered");
+		assert.match(colText, /Attention could not be read just now\./, "unreadable queue notice is not masked by uncertain item");
+		app.dispose();
+	});
+});
+
 test("A failed result ages out of the list once five newer results have finished", async (t) => {
 	await withViewer(t, async (boot) => {
 		const finished = (n: number, outcome: string) => row(n, `ref-${n}`, { disposition: "settled", run_outcome: outcome, finished_at: `2026-12-21T1${n}:00:00Z` });
