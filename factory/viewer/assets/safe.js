@@ -1771,8 +1771,8 @@
     const hours = Math.floor(totalSeconds / 3600);
     const minutes = Math.floor((totalSeconds % 3600) / 60);
     const seconds = totalSeconds % 60;
-    if (hours > 0) return T.clock_join(T.duration_hours(hours), T.duration_minutes(minutes));
-    if (minutes > 0) return T.clock_join(T.duration_minutes(minutes), T.duration_seconds(seconds));
+    if (hours > 0) return minutes ? T.clock_join(T.duration_hours(hours), T.duration_minutes(minutes)) : T.duration_hours(hours);
+    if (minutes > 0) return seconds ? T.clock_join(T.duration_minutes(minutes), T.duration_seconds(seconds)) : T.duration_minutes(minutes);
     return T.duration_seconds(seconds);
   }
 

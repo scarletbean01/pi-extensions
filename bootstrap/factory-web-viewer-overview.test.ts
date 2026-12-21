@@ -163,11 +163,11 @@ test("Skipped and failed steps count as finished, the bar reaches full, and an e
 		];
 		const app = await boot("?factory=fac_1", { [LIVE]: endedLive(nodes), [QUEUE]: emptyQueue });
 		const row = stepRow(app);
-		assert.equal(row.build, "✕ Failed4m 0s", "a failed step says Failed");
+		assert.equal(row.build, "✕ Failed4m", "a failed step says Failed");
 		assert.equal(row.ship, "↷ Skipped");
 		assert.deepEqual(progressOf(app), { value: 3, max: 3 }, "failed and skipped are terminal, so the bar can reach full");
 		assert.equal(headings(app.content)[0], "Ended: Finished with failures");
-		assert.match(text(app.content), /Elapsed 5m 0s/, "elapsed stops at the last step's end, not at the later check time");
+		assert.match(text(app.content), /Elapsed 5m/, "elapsed stops at the last step's end, not at the later check time");
 		assert.doesNotMatch(text(app.content), /● Running/, "an ended run shows nothing running");
 		app.dispose();
 	});
@@ -243,5 +243,95 @@ test("Elapsed time runs to the check time while running and falls back when noth
 		const unstarted = await boot("?factory=fac_1", { [LIVE]: runningLive([{ id: "a", status: "pending" }, { id: "b", status: "pending" }]), [QUEUE]: emptyQueue });
 		assert.match(text(unstarted.content), /Elapsed time was not recorded/);
 		unstarted.dispose();
+	});
+});
+
+const entry = (n: number, reference: string, disposition: string, extra: Record<string, unknown> = {}) => ({
+	queue_position: n, reference, input_id: `in-${n}`, bound_version: "v3", disposition, disposition_explanation: "x", uncertain: false,
+	accepted_at: "2026-12-21T08:00:00Z", is_head: false, receipt_url: `/?factory=fac_1&view=receipts&reference=${reference}`, receipt_snapshot_url: `/api/factories/fac_1/receipts?reference=${reference}`, ...extra,
+});
+const queueOf = (entries: unknown[], head: Record<string, unknown> = { eligible: false, blocking_kind: "factory_held", explanation: "The running run holds this factory's slot." }) => ({
+	factory_id: "fac_1", filter: "all", evidence: "available", total_count: entries.length, entries, explanation: "x", head_status: head,
+});
+const listItems = (app: Booted, label: string) => (app.content.querySelectorAll("ul").find((u) => u.getAttribute("aria-label") === label)?.querySelectorAll("li") ?? []).map(text);
+
+test("One timeline card lists what is up next, the head's plain state, and the last few results with outcome and age", async (t) => {
+	await withViewer(t, async (boot) => {
+		const queue = queueOf([
+			entry(1, "PR-479", "settled", { run_outcome: "failed", finished_at: "2026-12-21T09:00:00Z" }),
+			entry(2, "PR-480", "settled", { run_outcome: "succeeded", finished_at: "2026-12-21T10:30:00Z" }),
+			entry(3, "PR-481", "discarded", { finished_at: "2026-12-21T11:00:00Z" }),
+			entry(4, "PR-482", "running", { is_head: false, run_outcome: "running" }),
+			entry(5, "PR-483", "queued", { is_head: true }),
+			entry(6, "PR-484", "queued"),
+		]);
+		const app = await boot("?factory=fac_1", { [LIVE]: runningLive(sevenSteps), [QUEUE]: queue });
+		const cards = app.content.querySelectorAll("section").filter((c) => c.classList.contains("card"));
+		const timeline = cards.find((c) => headings(c).includes("Up next"))!;
+		assert.ok(timeline && headings(timeline).includes("Just finished"), "Up next and Just finished share one card");
+		assert.equal(cards.filter((c) => headings(c).includes("Just finished")).length, 1);
+		assert.deepEqual(listItems(app, "Up next"), [
+			"PR-482 · Running now",
+			"PR-483 · Blocked: The running run holds this factory's slot.",
+			"PR-484 · Waiting in line",
+		]);
+		assert.match(text(timeline), /3 in the queue/);
+		assert.deepEqual(listItems(app, "Just finished"), [
+			"PR-481 ⊗ Discarded · 1h 14m ago",
+			"PR-480 ✓ Finished cleanly · 1h 44m ago",
+			"PR-479 ✕ Finished with failures · 3h 14m ago",
+		], "newest first, each with its outcome and age");
+		app.dispose();
+	});
+});
+
+test("The head says it is next to launch when it can launch, and an empty queue says Nothing queued", async (t) => {
+	await withViewer(t, async (boot) => {
+		const eligible = await boot("?factory=fac_1", { [LIVE]: { ...runningLive([], { state: "waiting", graph: { evidence: "not applicable", absence: "no records", explanation: "x" }, run: null }) }, [QUEUE]: queueOf([entry(1, "PR-1", "queued", { is_head: true })], { eligible: true, blocking_kind: null, explanation: "ok" }) });
+		assert.deepEqual(listItems(eligible, "Up next"), ["PR-1 · Next to launch"]);
+		assert.equal(headings(eligible.content)[0], "Waiting to launch: the next input is ready");
+		eligible.dispose();
+		const empty = await boot("?factory=fac_1", { [LIVE]: runningLive(sevenSteps), [QUEUE]: emptyQueue });
+		assert.deepEqual(listItems(empty, "Up next"), ["Nothing queued."]);
+		assert.deepEqual(listItems(empty, "Just finished"), ["Nothing has finished yet."]);
+		empty.dispose();
+	});
+});
+
+test("An idle factory shows no step row, says Idle with the time of its last result, and says nothing is queued", async (t) => {
+	await withViewer(t, async (boot) => {
+		const idle = { factory_id: "fac_1", current_version: "v3", checked_at: CHECKED_AT, state: "idle", reason: "Nothing queued.", run: null, graph: { evidence: "not applicable", absence: "no records", explanation: "No verified released run has been recorded for this factory." }, head_status: { eligible: false, blocking_kind: "empty", explanation: "Nothing queued." } };
+		const app = await boot("?factory=fac_1", { [LIVE]: idle, [QUEUE]: queueOf([entry(1, "ISSUE-311", "settled", { run_outcome: "succeeded", finished_at: "2026-12-21T06:14:22Z" })]) });
+		assert.equal(headings(app.content)[0], "Idle: nothing is waiting");
+		assert.match(text(app.content), /○ Idle/);
+		assert.match(text(app.content), /Last result 6h ago/);
+		assert.equal(app.content.querySelectorAll("table").length, 0, "no step row for an idle factory");
+		assert.equal(app.content.querySelector("progress"), null, "no progress bar for an idle factory");
+		assert.deepEqual(listItems(app, "Up next"), ["Nothing queued."]);
+		app.dispose();
+	});
+});
+
+test("A blocked factory leads with the reason and keeps the blocked head in the timeline", async (t) => {
+	await withViewer(t, async (boot) => {
+		const blocked = { factory_id: "fac_1", current_version: "v3", checked_at: CHECKED_AT, state: "blocked", reason: "The factory is held by another run.", run: null, graph: { evidence: "not applicable", absence: "not applicable", explanation: "x" }, head_status: { eligible: false, blocking_kind: "factory_held", explanation: "The factory is held by another run." } };
+		const app = await boot("?factory=fac_1", { [LIVE]: blocked, [QUEUE]: queueOf([entry(1, "REL-77", "queued", { is_head: true })], { eligible: false, blocking_kind: "factory_held", explanation: "The factory is held by another run." }) });
+		assert.equal(headings(app.content)[0], "Blocked: The factory is held by another run.");
+		assert.match(text(app.content), /⊘ Blocked/);
+		assert.deepEqual(listItems(app, "Up next"), ["REL-77 · Blocked: The factory is held by another run."]);
+		app.dispose();
+	});
+});
+
+test("A queue that cannot be read says so without breaking the status or going stale", async (t) => {
+	await withViewer(t, async (boot) => {
+		const app = await boot("?factory=fac_1", { [LIVE]: runningLive(sevenSteps), [QUEUE]: () => jsonResp(503, { error: "Backend said no" }) });
+		assert.equal(headings(app.content)[0], "Running, step 3 of 7: reviewer");
+		assert.deepEqual(listItems(app, "Up next"), ["The queue could not be read just now."]);
+		assert.doesNotMatch(text(app.content), /Stale/);
+		const unavailable = await boot("?factory=fac_1", { [LIVE]: runningLive(sevenSteps), [QUEUE]: { factory_id: "fac_1", evidence: "unavailable", entries: [], absence: "evidence unavailable", explanation: "Queue evidence is unavailable." } });
+		assert.deepEqual(listItems(unavailable, "Up next"), ["The queue could not be read just now."]);
+		app.dispose();
+		unavailable.dispose();
 	});
 });
