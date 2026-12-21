@@ -1,8 +1,8 @@
 # 10: Guard tests for untraced Antigravity stories
 
-**What to build:** Four spec stories had no test and no verified-live note when ticket 09 traced the spec (see the Antigravity section of the [traceability matrix](../../delegate-wrappers/traceability-matrix.md)). Add small deterministic guard tests so each is traced. See the [spec](../spec.md) (User Stories 6, 58, 59, 62, 63).
+**What to build:** Five spec stories had no test and no verified-live note when ticket 09 traced the spec (see the Antigravity section of the [traceability matrix](../../delegate-wrappers/traceability-matrix.md)). Add small deterministic guard tests so each is traced. See the [spec](../spec.md) (User Stories 6, 58, 59, 62, 63).
 
-**Blocked by:** none
+**Blocked by:** none, but story 58 first needs a small refactor: `bootstrap/planning.ts` (retained-Factory stub path, near line 1871) hardcodes `capabilities: { claude, codex, antigravity }`; build that map from the registry keys before the guard test can pass. The story 59 guard must match import or call syntax, not the substring `spawn` (the adapter legitimately has `spawnError`).
 
 **Status:** ready-for-agent
 
