@@ -516,3 +516,40 @@ test("No dark mode exists for the viewer: the legend has no colour scheme to che
 		assert.doesNotMatch(assets.cssCode, /prefers-color-scheme/, "the viewer has no dark mode, so dark contrast does not apply");
 	});
 });
+
+/* ---------- Continuity: open disclosures and keyboard focus survive a poll that rebuilds an attempt body ---------- */
+
+test("An open attempt Details and the focus on its summary survive a poll that re-reads the Attempt output", async (t) => {
+	await withViewer(t, async (boot) => {
+		let live: any = liveOf(baseNodes());
+		let output: any = agentOutput;
+		const app = await boot("?factory=fac_1&view=graph", { ...baseFixtures(), [LIVE]: async () => jsonResp(200, live), [OUTPUT("left")]: async () => jsonResp(200, output) });
+		await select(app, "left");
+		const attemptEvidence = () => (panelBody(app).children as FakeElement[]).find((c) => tag(c) === "section")!.querySelectorAll("details").find((d) => text(d.children[0] as FakeElement) === "Details")!;
+		const summaryBefore = attemptEvidence().children[0] as FakeElement;
+		attemptEvidence().open = true;
+		attemptEvidence().setAttribute("open", "");
+		summaryBefore.focus();
+		assert.equal(app.fakeDocument.activeElement, summaryBefore);
+		const svg = app.content.querySelectorAll("svg")[0];
+		const nodeBefore = nodeG(app, "left");
+		const panelBefore = panelOf(app);
+		const detailsBefore = nodeDetails(app);
+		const reads = app.requested.filter((u) => u.includes("/output")).length;
+
+		// The attempt's completion time moves: the output is re-read once and the attempt body is rebuilt with new content.
+		live = liveOf([graphNode("left", "agent", "succeeded", agentAttempt({ completed_at: t0(2, 20) })), ...baseNodes().slice(1)], { checked_at: "2026-12-21T12:14:24Z" });
+		output = outputOf("left", { ...agentOutput.latest_attempt, summary: "A different summary", delegate: { ...agentOutput.latest_attempt.delegate, session_id: "sess-2" } });
+		app.fireTimers();
+		await flushMicrotasks();
+		assert.equal(app.requested.filter((u) => u.includes("/output")).length, reads + 1, "one re-read, no more");
+		assert.ok(text(panelBody(app)).includes("sess-2"), "the attempt body was rebuilt with the new report");
+		assert.equal(attemptEvidence().hasAttribute("open"), true, "the open attempt Details stays open");
+		assert.equal(app.fakeDocument.activeElement, attemptEvidence().children[0], "keyboard focus returns to the attempt Details summary");
+		assert.equal(app.content.querySelectorAll("svg")[0], svg, "the graph is not rebuilt");
+		assert.equal(nodeG(app, "left"), nodeBefore, "the node is not rebuilt");
+		assert.equal(panelOf(app), panelBefore, "the panel is not rebuilt");
+		assert.equal(nodeDetails(app), detailsBefore, "the node Details is not rebuilt");
+		app.dispose();
+	});
+});
