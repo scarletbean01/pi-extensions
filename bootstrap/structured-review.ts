@@ -258,7 +258,7 @@ export function formatStructuredFindingsPreview(
 
 export function formatStructuredReviewContractInstructions(loop: ReviewLoop, options?: { retrievalChannel?: "tool" | "file" }): string {
 	const giveUp = options?.retrievalChannel === "file"
-		? `finish with a failure result (status "failure") and no verdict`
+		? `stop without returning a verdict (the attempt is recorded as a failure)`
 		: `call bootstrap_complete with status "failure" and no verdict`;
 	return [
 		`Structured review policy (bound to this run):`,

@@ -1868,7 +1868,7 @@ export function prepareFromRetainedDefinition(
 					intervention: node.intervention !== undefined,
 					decision: hasDecision,
 					parent: (node as { delegation?: unknown }).delegation !== undefined,
-				}, { source: "plan_file", capabilities: { claude: stubCaps, codex: stubCaps, antigravity: stubCaps } });
+				}, { source: "plan_file", capabilities: Object.fromEntries(Object.keys(DELEGATE_HARNESS_CAPABILITIES).map(harness => [harness, stubCaps])) as typeof DELEGATE_HARNESS_CAPABILITIES });
 			} else {
 				const entry = getDelegateHarnessEntry(node.delegate?.harness);
 				if (!entry || !node.delegate) {

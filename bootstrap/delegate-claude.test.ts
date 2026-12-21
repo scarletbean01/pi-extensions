@@ -1416,7 +1416,7 @@ test("delegate evidence validation accepts older records without auth and reject
 test("claude delegate prompt names no bootstrap_* tool for a structured-review decision in a collaborative run", t => {
 	const dir = makeTempDir(t);
 	const config = makeConfig(dir, {
-		instance_id: "a1-review", node_id: "review", attempt_id: "a1-review-1", 
+		instance_id: "a1-review", node_id: "review", attempt_id: "a1-review-1",
 		collaboration_mode: "collaborative",
 		roster: [
 			{ instance_id: "a1-build", node_id: "build", persona_name: "delegate", sub_task: "Build it" },
@@ -1435,6 +1435,6 @@ test("claude delegate prompt names no bootstrap_* tool for a structured-review d
 	const inv = claudeDelegateAdapter.buildInvocation(config, context);
 	const text = JSON.stringify(inv);
 	assert.match(text, /coordination happens through your final result/);
-	assert.match(text, /finish with a failure result/);
+	assert.match(text, /stop without returning a verdict/);
 	assert.doesNotMatch(text, /bootstrap_[a-z_]+/);
 });
