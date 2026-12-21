@@ -249,7 +249,7 @@ test("The list poll patches rows in place: focus, the open drawer and selection 
 		assert.match(text(rowNamed(app, "fac_na")), /◷ Waiting/);
 		assert.equal(app.sidebar.classList.contains("open"), true, "the drawer was not reset");
 		assert.equal(rowNamed(app, "fac_run").getAttribute("aria-current"), "page", "the selected row keeps its marker");
-		assert.ok(app.activeTimers() >= 1, "the next tick is armed after the read");
+		assert.equal(app.activeTimers(), 1, "the next tick is armed after the read");
 	});
 });
 
@@ -318,7 +318,7 @@ test("A poll that is in flight when the user navigates lands without disturbing 
 		await flushMicrotasks();
 		assert.equal(text(app.content), overviewText, "the Overview is untouched by the late list");
 		assert.match(text(rowNamed(app, "fac_run")), /⊘ Blocked/, "the sidebar took the new status");
-		assert.equal(app.activeTimers() >= 1, true);
+		assert.equal(app.activeTimers(), 2, "both the live poll and list poll timers are armed");
 	});
 });
 

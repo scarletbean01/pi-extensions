@@ -89,7 +89,7 @@ function emptyViewerDb(t: test.TestContext) {
 const attemptDisclosuresIn = (root: any): any[] => {
 	const out: any[] = [];
 	const walk = (n: any) => {
-		if (n.tagName === "details" && n.children[0]?.children?.some((c: any) => c.getAttribute?.("role") === "heading")) out.push(n);
+		if (n.tagName === "DETAILS" && n.children[0]?.children?.some((c: any) => c.getAttribute?.("role") === "heading")) out.push(n);
 		for (const c of n.children ?? []) walk(c);
 	};
 	walk(root);
@@ -1256,7 +1256,7 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 				dataset: Record<string, string>;
 				constructor(tagName: string, namespaceURI: string | null = null, ownerDoc: { activeElement: FakeNode; body: FakeNode } | null = null) {
 					super(ownerDoc);
-					this.tagName = tagName.toLowerCase();
+					this.tagName = namespaceURI ? tagName : tagName.toUpperCase();
 					this.namespaceURI = namespaceURI;
 					const attrs = this.attributes;
 					const getClasses = () => (attrs.get("class") ?? "").split(/\s+/).filter(Boolean);
@@ -1410,8 +1410,8 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 					if (s.startsWith("#") && el.id === s.slice(1)) return true;
 					if (s.startsWith(".") && el.classList.contains(s.slice(1))) return true;
 					if (s === "[data-view]" && el.hasAttribute("data-view")) return true;
-					if (s === "a[href]" && el.tagName === "a" && el.hasAttribute("href")) return true;
-					if (/^[a-z]+$/i.test(s) && el.tagName === s.toLowerCase()) return true;
+					if (s === "a[href]" && el.tagName.toLowerCase() === "a" && el.hasAttribute("href")) return true;
+					if (/^[a-z]+$/i.test(s) && el.tagName.toLowerCase() === s.toLowerCase()) return true;
 				}
 				return false;
 			}
@@ -1639,7 +1639,7 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 					const safe = context.FactoryViewerSafe;
 					for (const el of collectAllElements(body)) {
 						if (el === skipLink) continue;
-						if (el.tagName === "a" && el.hasAttribute("href")) {
+						if (el.tagName === "A" && el.hasAttribute("href")) {
 							const href = el.getAttribute("href")!;
 							assert.equal(safe.safeHref(href, viewer.url), href, `Every rendered <a> href must pass safeHref: ${href}`);
 						}
@@ -1885,7 +1885,7 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 
 				// Switch to inspect -> a.b and a_b have distinct DOM IDs, and node "content" never collides with PAGE_OWNED_IDS; unsafe /.//evil.com link is rejected
 				await clickTab("definition");
-				const articles = collectAllElements(app.content).filter(e => e.tagName === "article");
+				const articles = collectAllElements(app.content).filter(e => e.tagName === "ARTICLE");
 				assert.equal(articles.length, 3);
 				assert.notEqual(articles[0].id, articles[1].id);
 				for (const art of articles) {
@@ -2097,7 +2097,7 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 				await flushMicrotasks();
 				assert.ok(liveStaleSignal);
 				assert.equal(liveStaleSignal.aborted, false);
-				const f2Link = collectAllElements(appLiveRace.sidebar).find(e => e.tagName === "a" && (e.getAttribute("href") ?? "").includes("fac_2"))!;
+				const f2Link = collectAllElements(appLiveRace.sidebar).find(e => e.tagName === "A" && (e.getAttribute("href") ?? "").includes("fac_2"))!;
 				for (const fn of f2Link.listeners.get("click") ?? []) fn({ button: 0, preventDefault() {} });
 				await flushMicrotasks();
 				assert.equal(liveStaleSignal.aborted, true);
@@ -2367,10 +2367,10 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 				// Expand <details> in detail panel
 				await flushMicrotasks();
 				assert.equal(outputFetchCount, 1, "Selecting a node must fetch /output once");
-				const detailsBefore = collectAllElements(appLiveFlow.content).find(e => e.tagName === "details" && e.children[0]?.textContent.includes("Optional attempt timestamps"))!;
+				const detailsBefore = collectAllElements(appLiveFlow.content).find(e => e.tagName === "DETAILS" && e.children[0]?.textContent.includes("Optional attempt timestamps"))!;
 				assert.ok(detailsBefore);
 				detailsBefore.open = true;
-				const attemptDetailsBefore = collectAllElements(appLiveFlow.content).find(e => e.tagName === "details" && e.textContent.includes("Attempt 1 of 2"))!;
+				const attemptDetailsBefore = collectAllElements(appLiveFlow.content).find(e => e.tagName === "DETAILS" && e.textContent.includes("Attempt 1 of 2"))!;
 				assert.ok(attemptDetailsBefore);
 				assert.equal(attemptDetailsBefore.open, true);
 
@@ -2382,7 +2382,7 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 					const svgNow = collectAllElements(appLiveFlow.content).find(e => e.tagName === "svg")!;
 					const nodeBuildNow = collectAllElements(svgNow).find(e => e.getAttribute("data-node-id") === "build")!;
 					const nodeReviewNow = collectAllElements(svgNow).find(e => e.getAttribute("data-node-id") === "review")!;
-					const allDetails = collectAllElements(appLiveFlow.content).filter(e => e.tagName === "details");
+					const allDetails = collectAllElements(appLiveFlow.content).filter(e => e.tagName === "DETAILS");
 					assert.equal(allDetails.length, 6, "Same-run poll must keep the Run evidence Details plus Attempt output, its evidence Details, Structured outputs, the node Details and timestamps <details>");
 					const detailsNow = allDetails.find(e => e.children[0]?.textContent.includes("Optional attempt timestamps"))!;
 					const attemptDetailsNow = allDetails.find(e => e.children[0]?.textContent.includes("Attempt 1 of 2"))!;
@@ -2457,7 +2457,7 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 				assert.match(appLiveFlow.content.textContent, /\? Uncertain/);
 
 				// Factory switch during Stale period -> clears Stale and previous factory immediately (even while fac_2 is loading), shows Beta only
-				const betaLink = collectAllElements(appLiveFlow.sidebar).find(e => e.tagName === "a" && (e.getAttribute("href") ?? "").includes("fac_2"))!;
+				const betaLink = collectAllElements(appLiveFlow.sidebar).find(e => e.tagName === "A" && (e.getAttribute("href") ?? "").includes("fac_2"))!;
 				assert.ok(betaLink);
 				for (const fn of betaLink.listeners.get("click") ?? []) fn({ button: 0, preventDefault() {} });
 				assert.equal(appLiveFlow.content.textContent.includes("⟳ Stale"), false, "Factory switch must discard Stale immediately");
@@ -2470,7 +2470,7 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 				assert.equal(appLiveFlow.content.textContent.includes("Release manifest damaged"), false);
 
 				// Switch back to fac_1 where phase 14 returns 404 -> error state, NOT Stale
-				const alphaLink = collectAllElements(appLiveFlow.sidebar).find(e => e.tagName === "a" && (e.getAttribute("href") ?? "").includes("fac_1"))!;
+				const alphaLink = collectAllElements(appLiveFlow.sidebar).find(e => e.tagName === "A" && (e.getAttribute("href") ?? "").includes("fac_1"))!;
 				for (const fn of alphaLink.listeners.get("click") ?? []) fn({ button: 0, preventDefault() {} });
 				await flushMicrotasks();
 				assert.match(appLiveFlow.content.textContent, /! HTTP 404/);
@@ -2595,7 +2595,7 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 				assert.equal(appHome.factoriesList.textContent.includes("RetiredFac"), false, "Active sidebar list must exclude deleted factory");
 				assert.equal(appHome.factoriesList.textContent.includes("fac_dmg"), false, "Active sidebar list must exclude damaged factory");
 
-				const sidebarDetails = collectAllElements(appHome.sidebar).find(e => e.tagName === "details");
+				const sidebarDetails = collectAllElements(appHome.sidebar).find(e => e.tagName === "DETAILS");
 				assert.ok(sidebarDetails, "Sidebar must render a <details> Deleted section");
 				assert.equal(sidebarDetails.open, false, "Sidebar Deleted section must be collapsed by default");
 				assert.match(sidebarDetails.textContent, /Deleted/);
@@ -2864,18 +2864,18 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 				assert.equal(outBlocks.length, 2, "Summary and detail must use .output-text");
 
 				// N5/N6: Attempt output card sets aria-live="off" so large output is never announced inside detailPanel, no nested polite/assertive aria-live inside outputSection, and status chip renders once (in <summary>, not in body facts <dl>)
-				const outputHeading = collectAllElements(appOut.content).find(e => e.tagName === "h4" && e.textContent === "Attempt output")!;
+				const outputHeading = collectAllElements(appOut.content).find(e => e.tagName === "H4" && e.textContent === "Attempt output")!;
 				assert.ok(outputHeading, "Expected Attempt output heading");
-				const outputSection = collectAllElements(appOut.content).find(e => e.tagName === "section" && e.children.some(c => c.children.includes(outputHeading)))!;
+				const outputSection = collectAllElements(appOut.content).find(e => e.tagName === "SECTION" && e.children.some(c => c.children.includes(outputHeading)))!;
 				assert.ok(outputSection, "Expected Attempt output section");
 				assert.equal(outputSection.getAttribute("aria-live"), "off", "Attempt output card must set aria-live='off'");
 				const activeNestedAriaLive = collectAllElements(outputSection).filter(e => e !== outputSection && e.hasAttribute("aria-live"));
 				assert.equal(activeNestedAriaLive.length, 0, "Attempt output section must not nest aria-live inside Attempt output card");
-				const outputDetails = collectAllElements(outputSection).find(e => e.tagName === "details")!;
+				const outputDetails = collectAllElements(outputSection).find(e => e.tagName === "DETAILS")!;
 				assert.ok(outputDetails);
 				const statusChipsInDetails = collectAllElements(outputDetails).filter(e => e.classList.contains("chip"));
 				assert.equal(statusChipsInDetails.length, 1, "Status chip must render once (in <summary>), not duplicated in body facts");
-				assert.equal(collectAllElements(outputDetails).some(e => e.tagName === "dt" && e.textContent === "Status"), false, "Body facts must not duplicate Status");
+				assert.equal(collectAllElements(outputDetails).some(e => e.tagName === "DT" && e.textContent === "Status"), false, "Body facts must not duplicate Status");
 				appOut.assertSafeDom();
 			}
 
@@ -3178,13 +3178,13 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 
 				// 1. Rich node: verification, warnings, next_steps, collapsed structured outputs & artifacts with real headings
 				const getOutputSection = () => {
-					const h = collectAllElements(appT02.content).find(e => e.tagName === "h4" && e.textContent === "Attempt output")!;
-					return collectAllElements(appT02.content).find(e => e.tagName === "section" && e.children.some(c => c.children.includes(h)))!;
+					const h = collectAllElements(appT02.content).find(e => e.tagName === "H4" && e.textContent === "Attempt output")!;
+					return collectAllElements(appT02.content).find(e => e.tagName === "SECTION" && e.children.some(c => c.children.includes(h)))!;
 				};
 
 				await clickNode("rich");
 				const outSection = getOutputSection();
-				const detailsEls = collectAllElements(outSection).filter(e => e.tagName === "details");
+				const detailsEls = collectAllElements(outSection).filter(e => e.tagName === "DETAILS");
 				assert.equal(detailsEls.length, 4, "Expected attempt, structured outputs, artifacts and attempt evidence disclosures");
 				assert.equal(detailsEls[3]!.hasAttribute("open"), false, "Attempt evidence Details must start collapsed when nothing is wrong");
 				assert.equal(detailsEls[0]!.hasAttribute("open"), true, "Latest attempt disclosure must be open");
@@ -3195,11 +3195,11 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 					(e): e is FakeElement => e instanceof FakeElement && e.getAttribute("role") === "heading" && e.getAttribute("aria-level") === "5",
 				);
 				assert.ok(attemptHeadingEl, "Attempt summary must expose an aria-level=5 heading");
-				assert.equal(attemptHeadingEl.tagName, "strong", "Attempt summary heading must use an inline strong element instead of block h5");
+				assert.equal(attemptHeadingEl.tagName, "STRONG", "Attempt summary heading must use an inline strong element instead of block h5");
 				assert.equal(attemptHeadingEl.classList.contains("inline"), false, "Attempt summary heading must not carry unused .inline class");
 				assert.ok(attemptSummary.children.some((e): e is FakeElement => e instanceof FakeElement && e.classList.contains("chip")), "Attempt summary heading and status chip must be siblings");
-				assert.ok(collectAllElements(detailsEls[1]!.children[0] as FakeElement).some(e => e.tagName === "h6"), "Structured outputs summary must contain real h6 heading");
-				assert.ok(collectAllElements(detailsEls[2]!.children[0] as FakeElement).some(e => e.tagName === "h6"), "Artifacts summary must contain real h6 heading");
+				assert.ok(collectAllElements(detailsEls[1]!.children[0] as FakeElement).some(e => e.tagName === "H6"), "Structured outputs summary must contain real h6 heading");
+				assert.ok(collectAllElements(detailsEls[2]!.children[0] as FakeElement).some(e => e.tagName === "H6"), "Artifacts summary must contain real h6 heading");
 				assert.match(outSection.textContent, /… \[truncated, 19 items omitted\]/);
 				assert.match(outSection.textContent, /… \[truncated, 20 items omitted\]/);
 				assert.match(outSection.textContent, /"verdict": "ok"/);
@@ -3378,8 +3378,8 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 					await flushMicrotasks();
 				};
 				const getOutputSection = () => {
-					const h = collectAllElements(appT03.content).find(e => e.tagName === "h4" && e.textContent === "Attempt output")!;
-					return collectAllElements(appT03.content).find(e => e.tagName === "section" && e.children.some(c => c.children.includes(h)))!;
+					const h = collectAllElements(appT03.content).find(e => e.tagName === "H4" && e.textContent === "Attempt output")!;
+					return collectAllElements(appT03.content).find(e => e.tagName === "SECTION" && e.children.some(c => c.children.includes(h)))!;
 				};
 
 				// 1. Multi-attempt node: 3 disclosures newest first, only newest open, older collapsed & keyboard-reachable summaries with inline level-5 heading + tone chips + omitted marker
@@ -3395,14 +3395,14 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 				assert.match(headings[1]!.textContent, /Attempt 21 of 25.*◐ Partial/);
 				assert.match(headings[2]!.textContent, /Attempt 20 of 25.*✕ Failed/);
 				for (const summaryEl of headings) {
-					assert.equal(summaryEl.tagName, "summary");
+					assert.equal(summaryEl.tagName, "SUMMARY");
 					const headingChild = summaryEl.children.find(
 						(e): e is FakeElement => e instanceof FakeElement && e.getAttribute("role") === "heading" && e.getAttribute("aria-level") === "5",
 					);
 					assert.ok(headingChild, "Attempt summary must contain inline role=heading aria-level=5 child");
-					assert.equal(headingChild.tagName, "strong", "Attempt summary heading must not be a block h1-h6 tag");
+					assert.equal(headingChild.tagName, "STRONG", "Attempt summary heading must not be a block h1-h6 tag");
 					assert.equal(headingChild.classList.contains("inline"), false, "Attempt summary heading must not carry unused .inline class");
-					assert.equal(summaryEl.children.some(e => e instanceof FakeElement && /^h[1-6]$/.test(e.tagName)), false, "Attempt summary must not contain block heading tags");
+					assert.equal(summaryEl.children.some(e => e instanceof FakeElement && /^h[1-6]$/i.test(e.tagName)), false, "Attempt summary must not contain block heading tags");
 					const chip = summaryEl.children.find((e): e is FakeElement => e instanceof FakeElement && e.classList.contains("chip"))!;
 					assert.ok(chip, "Status chip must be a direct sibling of the heading inside summary");
 					assert.ok(chip.classList.contains("lighten-5") || chip.classList.contains("lighten-4") || chip.classList.contains("lighten-3"));
@@ -3479,8 +3479,8 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 				const gMixedUnv = collectAllElements(appUnv.content).find(e => e.getAttribute("data-node-id") === "mixed_node")!;
 				for (const fn of gMixedUnv.listeners.get("click") ?? []) fn({});
 				await flushMicrotasks();
-				const unvH = collectAllElements(appUnv.content).find(e => e.tagName === "h4" && e.textContent === "Attempt output")!;
-				const unvSec = collectAllElements(appUnv.content).find(e => e.tagName === "section" && e.children.some(c => c.children.includes(unvH)))!;
+				const unvH = collectAllElements(appUnv.content).find(e => e.tagName === "H4" && e.textContent === "Attempt output")!;
+				const unvSec = collectAllElements(appUnv.content).find(e => e.tagName === "SECTION" && e.children.some(c => c.children.includes(unvH)))!;
 				const unvDetails = attemptDisclosuresIn(unvSec);
 				assert.equal(unvDetails.length, 2);
 				assert.match(unvDetails[0]!.children[0]!.textContent, /Attempt \(number unverified\) of 4/);
@@ -3663,7 +3663,7 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 				assert.equal(outACalls, 1);
 				assert.match(appM1.content.textContent, /Attempt output is recorded when the attempt finishes\./);
 
-				const att1Details0 = collectAllElements(appM1.content).find(e => e.tagName === "details" && e.children[0]?.textContent.includes("Attempt 1 of 3"))!;
+				const att1Details0 = collectAllElements(appM1.content).find(e => e.tagName === "DETAILS" && e.children[0]?.textContent.includes("Attempt 1 of 3"))!;
 				const att1Summary0 = att1Details0.children[0] as FakeElement;
 				att1Summary0.focus();
 				assert.equal(appM1.fakeDocument.activeElement, att1Summary0);
@@ -3680,7 +3680,7 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 				assert.equal(outACalls, 2, "Finishing attempt during poll must refetch /output");
 				assert.match(appM1.content.textContent, /Attempt 1 completed summary/);
 				assert.match(appM1.content.textContent, /Attempt 1 completed detail/);
-				const att1DetailsAfterFinish = collectAllElements(appM1.content).find(e => e.tagName === "details" && e.children[0]?.textContent.includes("Attempt 1 of 3"))!;
+				const att1DetailsAfterFinish = collectAllElements(appM1.content).find(e => e.tagName === "DETAILS" && e.children[0]?.textContent.includes("Attempt 1 of 3"))!;
 				assert.equal(att1DetailsAfterFinish, att1Details0, "Same attempt disclosure must patch in place");
 				assert.equal(att1DetailsAfterFinish.hasAttribute("open"), true);
 				assert.equal(att1DetailsAfterFinish.open, true);
@@ -3688,8 +3688,8 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 				assert.equal(svgM1.getAttribute("viewBox"), zoomedM1);
 
 				// User opens Structured outputs, leaves Artifacts closed, and moves focus to Structured outputs <summary>
-				const outSubDetails = collectAllElements(att1DetailsAfterFinish).find(e => e.tagName === "details" && e.children[0]?.textContent.includes("Structured outputs"))!;
-				const artSubDetails = collectAllElements(att1DetailsAfterFinish).find(e => e.tagName === "details" && e.children[0]?.textContent.includes("Artifacts"))!;
+				const outSubDetails = collectAllElements(att1DetailsAfterFinish).find(e => e.tagName === "DETAILS" && e.children[0]?.textContent.includes("Structured outputs"))!;
+				const artSubDetails = collectAllElements(att1DetailsAfterFinish).find(e => e.tagName === "DETAILS" && e.children[0]?.textContent.includes("Artifacts"))!;
 				assert.equal(outSubDetails.open, false);
 				assert.equal(artSubDetails.open, false);
 				outSubDetails.setAttribute("open", "");
@@ -3706,8 +3706,8 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 				// Poll 5 (new attempt 2 arrives as running) -> refetches /output; NEW newest attempt 2 opens by default, previously newest Attempt 1 (untouched) returns to default collapsed while Structured outputs explicit open & focus survive!
 				await appM1.advanceTimers(2000);
 				assert.equal(outACalls, 3, "New attempt appearing during poll must refetch /output");
-				const att2Details = collectAllElements(appM1.content).find(e => e.tagName === "details" && e.children[0]?.textContent.includes("Attempt 2 of 3"))!;
-				const att1DetailsAfterAtt2 = collectAllElements(appM1.content).find(e => e.tagName === "details" && e.children[0]?.textContent.includes("Attempt 1 of 3"))!;
+				const att2Details = collectAllElements(appM1.content).find(e => e.tagName === "DETAILS" && e.children[0]?.textContent.includes("Attempt 2 of 3"))!;
+				const att1DetailsAfterAtt2 = collectAllElements(appM1.content).find(e => e.tagName === "DETAILS" && e.children[0]?.textContent.includes("Attempt 1 of 3"))!;
 				assert.equal(att2Details.open, true, "New newest attempt must open by default");
 				assert.equal(att2Details.hasAttribute("open"), true);
 				assert.equal(att1DetailsAfterAtt2, att1Details0);
@@ -3946,7 +3946,7 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 				const gM3A = collectAllElements(svgM3Before).find(e => e.getAttribute("data-node-id") === "node_a")!;
 				for (const fn of gM3A.listeners.get("click") ?? []) fn({});
 				await flushMicrotasks();
-				const tsDetailsM3 = collectAllElements(appM3.content).find(e => e.tagName === "details" && e.children[0]?.textContent.includes("Optional attempt timestamps"))!;
+				const tsDetailsM3 = collectAllElements(appM3.content).find(e => e.tagName === "DETAILS" && e.children[0]?.textContent.includes("Optional attempt timestamps"))!;
 				tsDetailsM3.open = true;
 
 				// Poll 2 finishes node_a, refetch fails with 503 -> error appears inside Attempt output section only; SVG & timestamps stay intact!
@@ -3956,8 +3956,8 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 				assert.equal(gM3A.getAttribute("aria-pressed"), "true");
 				assert.equal(tsDetailsM3.open, true, "Failed output refetch must leave the rest of the detail panel untouched");
 				assert.match(tsDetailsM3.textContent, /2026-11-28T12:00:02Z/);
-				const m3OutHeading = collectAllElements(appM3.content).find(e => e.tagName === "h4" && e.textContent === "Attempt output")!;
-				const m3OutSection = collectAllElements(appM3.content).find(e => e.tagName === "section" && e.children.some(c => c.children.includes(m3OutHeading)))!;
+				const m3OutHeading = collectAllElements(appM3.content).find(e => e.tagName === "H4" && e.textContent === "Attempt output")!;
+				const m3OutSection = collectAllElements(appM3.content).find(e => e.tagName === "SECTION" && e.children.some(c => c.children.includes(m3OutHeading)))!;
 				assert.match(m3OutSection.textContent, /! HTTP 503/);
 				const topLevelAlerts = collectAllElements(appM3.content).filter(e => e.getAttribute("role") === "alert");
 				assert.equal(topLevelAlerts.length, 1);
@@ -4071,7 +4071,7 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 				for (const fn of gM4A.listeners.get("click") ?? []) fn({});
 				await flushMicrotasks();
 
-				const outSubBefore = collectAllElements(appM4.content).find(e => e.tagName === "details" && e.children[0]?.textContent.includes("Structured outputs"))!;
+				const outSubBefore = collectAllElements(appM4.content).find(e => e.tagName === "DETAILS" && e.children[0]?.textContent.includes("Structured outputs"))!;
 				const outSubSummaryBefore = outSubBefore.children[0] as FakeElement;
 				outSubSummaryBefore.focus();
 				assert.equal(appM4.fakeDocument.activeElement, outSubSummaryBefore);
@@ -4324,8 +4324,8 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 					for (const fn of gM6A.listeners.get("click") ?? []) fn({});
 					await flushMicrotasks();
 					assert.equal(announcer.textContent, "", "Selecting a running node must not announce");
-					const outHeadingM6 = collectAllElements(appM6.content).find(e => e.tagName === "h4" && e.textContent === "Attempt output")!;
-					const outSecM6 = collectAllElements(appM6.content).find(e => e.tagName === "section" && e.children.some(c => c.children.includes(outHeadingM6)))!;
+					const outHeadingM6 = collectAllElements(appM6.content).find(e => e.tagName === "H4" && e.textContent === "Attempt output")!;
+					const outSecM6 = collectAllElements(appM6.content).find(e => e.tagName === "SECTION" && e.children.some(c => c.children.includes(outHeadingM6)))!;
 					assert.equal(outSecM6.getAttribute("aria-live"), "off", "Attempt output card must have aria-live='off'");
 
 					// 3. Poll 2 finishes attempt 1 -> short polite announcement
@@ -4436,20 +4436,20 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 					assert.equal(m7OutACalls, 2, "Re-clicking same node without prior error must not refetch");
 
 					// (a) Attempt 1 is open by default; Poll 2 adds Attempt 2 -> Attempt 2 opens by default, Attempt 1 (untouched) collapses!
-					const d1Before = collectAllElements(appM7.content).find(e => e.tagName === "details" && e.children[0]?.textContent.includes("Attempt 1 of 4"))!;
+					const d1Before = collectAllElements(appM7.content).find(e => e.tagName === "DETAILS" && e.children[0]?.textContent.includes("Attempt 1 of 4"))!;
 					assert.equal(d1Before.open, true);
 					await appM7.advanceTimers(2000);
-					const d2At2 = collectAllElements(appM7.content).find(e => e.tagName === "details" && e.children[0]?.textContent.includes("Attempt 2 of 4"))!;
-					const d1At2 = collectAllElements(appM7.content).find(e => e.tagName === "details" && e.children[0]?.textContent.includes("Attempt 1 of 4"))!;
+					const d2At2 = collectAllElements(appM7.content).find(e => e.tagName === "DETAILS" && e.children[0]?.textContent.includes("Attempt 2 of 4"))!;
+					const d1At2 = collectAllElements(appM7.content).find(e => e.tagName === "DETAILS" && e.children[0]?.textContent.includes("Attempt 1 of 4"))!;
 					assert.equal(d2At2.open, true, "Newest attempt 2 must open by default");
 					assert.equal(d1At2.open, false, "Untouched attempt 1 must collapse when no longer newest");
 
 					// User explicitly opens Attempt 1; leaves Attempt 2 untouched; Poll 3 adds Attempt 3 -> Attempt 3 open, Attempt 2 collapsed, Attempt 1 (user-opened) stays open!
 					d1At2.open = true;
 					await appM7.advanceTimers(2000);
-					const d3At3 = collectAllElements(appM7.content).find(e => e.tagName === "details" && e.children[0]?.textContent.includes("Attempt 3 of 4"))!;
-					const d2At3 = collectAllElements(appM7.content).find(e => e.tagName === "details" && e.children[0]?.textContent.includes("Attempt 2 of 4"))!;
-					const d1At3 = collectAllElements(appM7.content).find(e => e.tagName === "details" && e.children[0]?.textContent.includes("Attempt 1 of 4"))!;
+					const d3At3 = collectAllElements(appM7.content).find(e => e.tagName === "DETAILS" && e.children[0]?.textContent.includes("Attempt 3 of 4"))!;
+					const d2At3 = collectAllElements(appM7.content).find(e => e.tagName === "DETAILS" && e.children[0]?.textContent.includes("Attempt 2 of 4"))!;
+					const d1At3 = collectAllElements(appM7.content).find(e => e.tagName === "DETAILS" && e.children[0]?.textContent.includes("Attempt 1 of 4"))!;
 					assert.equal(d3At3.open, true, "Newest attempt 3 must open by default");
 					assert.equal(d2At3.open, false, "Untouched attempt 2 must collapse when attempt 3 arrives");
 					assert.equal(d1At3.open, true, "Explicitly opened attempt 1 must remain open when attempt 3 arrives");
@@ -4500,7 +4500,7 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 					assert.deepEqual(steeringBadges, ["◦ Pending", "✓ Consumed", "⊗ Cancelled", "! Unconsumed"]);
 					assert.match(appSteering.content.textContent, /a\.1/);
 					assert.match(appSteering.content.textContent, /pending <script>alert\(1\)<\/script>/);
-					assert.equal(collectAllElements(appSteering.content).some(node => node.tagName === "script"), false, "steering text must never become markup");
+					assert.equal(collectAllElements(appSteering.content).some(node => node.tagName === "SCRIPT"), false, "steering text must never become markup");
 					const steeringGraphNode = collectAllElements(appSteering.content).find(node => node.getAttribute("data-node-id") === "node_a")!;
 					for (const fn of steeringGraphNode.listeners.get("click") ?? []) fn({});
 					await flushMicrotasks();
@@ -4575,7 +4575,7 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 
 					// Per-row cell assertions (kills M5, M6, M10, M16).
 					const rowCellsByLabel = (root: typeof metricsFull.content, label: string): string[] => {
-						const row = collectAllElements(root).find(node => node.tagName === "tr" && node.children[0]?.textContent === label);
+						const row = collectAllElements(root).find(node => node.tagName === "TR" && node.children[0]?.textContent === label);
 						assert.ok(row, `expected table row for "${label}"`);
 						return row!.children.map(cell => cell.textContent);
 					};
@@ -4598,7 +4598,7 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 					assert.equal(rollbacksCells[4], "2 settled, 1 with outcome");
 
 					assert.equal(
-						collectAllElements(metricsCard!).some(node => ["button", "form", "input", "select", "textarea"].includes(node.tagName)),
+						collectAllElements(metricsCard!).some(node => ["BUTTON", "FORM", "INPUT", "SELECT", "TEXTAREA"].includes(node.tagName)),
 						false,
 						"metrics summary card must contain no mutating controls",
 					);

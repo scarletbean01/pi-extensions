@@ -83,7 +83,7 @@ const noData = () => healthy({
 const tiles = (app: ReturnType<typeof bootShellApp>) => app.content.querySelectorAll("section").filter((s) => s.classList.contains("card") && !s.classList.contains("metrics-summary-card"));
 const tileNamed = (app: ReturnType<typeof bootShellApp>, name: string) => tiles(app).find((s) => text(s.querySelector("h3")!) === name)!;
 const charts = (app: ReturnType<typeof bootShellApp>) => app.content.querySelectorAll("svg");
-const evidence = (app: ReturnType<typeof bootShellApp>) => app.content.querySelectorAll("details").find((d) => d.querySelector("h4") && text(d.querySelector("h4")!) === "Evidence")!;
+const evidence = (app: ReturnType<typeof bootShellApp>) => app.content.querySelectorAll("details").find((d) => d.querySelector("h3") && text(d.querySelector("h3")!) === "Evidence")!;
 
 test("Stats leads with four tiles, each a value with its denominator", async (t) => {
 	const app = await boot(t, healthy());
@@ -278,5 +278,60 @@ test("An unsorted series is ordered by settlement time (ties by input id) before
 	assert.deepEqual(rows, ["in_c", "in_a", "in_b"]);
 	const labels = charts(app)[2].querySelectorAll("text").map(text);
 	assert.ok(labels.includes("1235") && labels.includes("100.0K"), labels.join(","));
+	app.dispose();
+});
+
+test("Negative cycle-time durations and negative outcome/token counts are rejected cleanly without corrupt SVG geometry", async (t) => {
+	const day = (d: number) => `2026-12-${String(d).padStart(2, "0")}T10:00:00.000Z`;
+	const mixed = await boot(t, healthy({
+		cycle_time_series: [
+			{ input_id: "in_neg", settled_at: day(18), duration_ms: -60000 },
+			{ input_id: "in_ok", settled_at: day(19), duration_ms: 30000 },
+		],
+		outcomes: {
+			available: true,
+			settled_count: 2,
+			with_outcome_count: 1,
+			unrecorded_count: -5,
+			coverage_label: "2 settled, 1 with outcome",
+			by_kind: { merged: -3, reverted: 1 },
+			records: [],
+		},
+		token_ledger: {
+			available: true,
+			totals: { input: -10, cache_read: 0, cache_write: 0, output: 100 },
+			recorded_attempts: 1,
+			usage_unavailable_count: 0,
+			usage_unavailable_by_reason: {},
+		},
+	}));
+	const cycleSvg = charts(mixed)[0];
+	const circles = cycleSvg.querySelectorAll("circle");
+	assert.equal(circles.length, 1, "negative duration point is excluded");
+	const cy = Number(circles[0].getAttribute("cy"));
+	assert.ok(cy >= 0 && cy <= 190, `cy=${cy} stays within SVG viewBox`);
+	assert.doesNotMatch(cycleSvg.getAttribute("aria-label")!, /(?:^|[^\d])-\d+/);
+	const outcomesText = text(mixed.content.querySelectorAll("section").find((s) => s.querySelector("h3") && text(s.querySelector("h3")!) === "Outcomes")!);
+	assert.doesNotMatch(outcomesText, /-\d+/, "negative outcome counts are clamped to 0");
+	const tokenCard = text(mixed.content.querySelectorAll("section").find((s) => s.querySelector("h3") && text(s.querySelector("h3")!) === "Token split")!);
+	assert.doesNotMatch(tokenCard, /-\d+/, "negative token totals are not drawn");
+	mixed.dispose();
+});
+
+test("Stats headings follow a valid hierarchy without h4 -> h3 inversions or h2 -> h4 skips", async (t) => {
+	const app = await boot(t, healthy());
+	const headings = collectAllElements(app.content)
+		.filter((e) => /^H[1-6]$/.test(e.tagName))
+		.map((e) => ({ level: Number(e.tagName[1]), text: text(e) }));
+	assert.equal(headings[0].level, 3, "first heading under h2 Stats is h3");
+	const evIdx = headings.findIndex((h) => h.text === "Evidence");
+	assert.equal(headings[evIdx].level, 3, "Evidence disclosure uses h3");
+	const sumIdx = headings.findIndex((h) => h.text.startsWith("Metrics summary:"));
+	assert.equal(headings[sumIdx].level, 4, "Metrics summary uses h4 inside h3 Evidence");
+	let prev = 2;
+	for (const h of headings) {
+		assert.ok(h.level <= prev + 1, `heading skip h${prev} -> h${h.level} ("${h.text}")`);
+		prev = h.level;
+	}
 	app.dispose();
 });

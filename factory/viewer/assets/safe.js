@@ -121,6 +121,7 @@
     submission_reference: "Submission reference",
     look_up_receipt: "Look up receipt",
     work_receipt_loading: "Loading the receipt…",
+    work_receipt_reference_missing: "Receipt reference was not recorded for this queue entry.",
     work_requested_receipt: "Receipt you asked for",
     work_lookup_heading: "Look up a receipt",
     needs_you_requests: "Requests",
@@ -1858,7 +1859,7 @@
   /* Progress of a run: finished steps over the steps of its bound-version graph. Skipped steps count as finished, a failed
      step is terminal so it counts too, and child nodes roll up into their parent's subtree. `priorFinished` is the set of step
      ids the caller has already seen finished for this run, so a review-loop re-run never lowers the count. */
-  function summarizeRunProgress(data, priorFinished, priorStartMs) {
+  function summarizeRunProgress(data, priorFinished, priorStartMs, priorElapsedMs) {
     if (!hasRenderableGraph(data)) return null;
     const nodes = data.graph.nodes.filter((n) => n && typeof n === "object" && typeof n.id === "string");
     const byId = new Map(nodes.map((n) => [n.id, n]));
@@ -1900,7 +1901,8 @@
       });
     }
     const total = steps.length;
-    const complete = total > 0 && steps.every((st) => st.finishedNow);
+    if (total === 0) return null;
+    const complete = steps.every((st) => st.finishedNow);
     /* A step counted as finished only because an earlier attempt finished never fills the bar while work is still running. */
     const finished = complete ? total : Math.min(steps.filter((st) => finishedIds.has(st.id)).length, Math.max(0, total - 1));
     const allMs = nodes.flatMap((n) => [parseTimeMs(nodeAttempt(n).started_at)]).filter((v) => v !== null);
@@ -1909,10 +1911,16 @@
     const seenStarts = [...allMs, ...(typeof priorStartMs === "number" ? [priorStartMs] : [])];
     const startMs = runStartMs !== null ? runStartMs : (seenStarts.length ? Math.min(...seenStarts) : null);
     let endMs = checkedMs;
-    if (complete || data.state === "ended") {
+    const isEnded = complete || data.state === "ended";
+    if (isEnded) {
       const ends = nodes.flatMap((n) => [parseTimeMs(nodeAttempt(n).completed_at)]).filter((v) => v !== null);
       endMs = ends.length ? Math.max(...ends) : null;
     }
+    const rawElapsedMs = startMs !== null && endMs !== null && endMs >= startMs ? endMs - startMs : null;
+    const priorElapsed = typeof priorElapsedMs === "number" && Number.isFinite(priorElapsedMs) && priorElapsedMs >= 0 ? priorElapsedMs : null;
+    const elapsedMs = isEnded
+      ? rawElapsedMs
+      : (rawElapsedMs !== null ? (priorElapsed !== null ? Math.max(rawElapsedMs, priorElapsed) : rawElapsedMs) : priorElapsed);
     const active = steps.map((st, index) => ({ ...st, number: index + 1 })).filter((st) => ["running", "waiting", "waitingForYou", "needs_attention"].includes(st.stateKey));
     return {
       total,
@@ -1922,7 +1930,7 @@
       finishedIds,
       startMs,
       complete,
-      elapsedMs: startMs !== null && endMs !== null && endMs >= startMs ? endMs - startMs : null,
+      elapsedMs,
     };
   }
 
@@ -2052,6 +2060,7 @@
         if (entry.disposition === "settled") return recent.has(inputId);
         return true;
       };
+      if (isAbsenceObject(q.attention) && q.attention.absence === "evidence unavailable") unconfirmed = true;
       const rawItems = q.attention && Array.isArray(q.attention.items) ? q.attention.items : [];
       /* Classify and window every item first; only the displayed list is capped, so a fresh item is never cut off behind old ones. */
       const items = rawItems.slice(0, ATTENTION_SCAN_CAP);

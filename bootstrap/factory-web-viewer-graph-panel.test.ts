@@ -625,3 +625,58 @@ test("Model or harness says 'not loaded yet' before the output arrives, 'could n
 		app.dispose();
 	});
 });
+
+test("HTTP 200 unavailable /output with empty attempts reports Could not be read and opens Node evidence Details", async (t) => {
+	await withViewer(t, async (boot) => {
+		const app = await boot("?factory=fac_1&view=graph", {
+			[LIVE]: liveOf(baseNodes()),
+			[OUTPUT("left")]: { factory_id: "fac_1", node_id: "left", evidence: "unavailable", absence: "evidence unavailable", explanation: "Missing output file.", attempts: [] },
+		});
+		await select(app, "left");
+		const dds = panelBody(app).querySelectorAll("dd").map(text);
+		assert.equal(dds[1], "Could not be read", "model/harness must report Could not be read, not Not recorded");
+		assert.equal(nodeDetails(app).hasAttribute("open"), true, "Node evidence Details opens automatically");
+		app.dispose();
+	});
+});
+
+test("Graph nodeDetails opts out of the polite live region, headings never invert or skip, and next-run keeps the announcer mounted", async (t) => {
+	await withViewer(t, async (boot) => {
+		let runId = "run-1";
+		const app = await boot("?factory=fac_1&view=graph", {
+			[LIVE]: () => jsonResp(200, liveOf(baseNodes(), { run: { run_id: runId, attempt_id: `att-${runId}`, bound_version: "v3" } })),
+			[OUTPUT("left")]: agentOutput,
+		});
+		await select(app, "left");
+		assert.equal(nodeDetails(app).getAttribute("aria-live"), "off", "nodeDetails opts out of detailPanel polite live region");
+		const announcerBefore = collectAllElements(app.content).find((e) => e.classList.contains("sr-only") && e.getAttribute("aria-live") === "polite")!;
+		assert.ok(announcerBefore);
+
+		// Check heading outline on Graph: no skip > +1 and no aria-level=5 -> h4 inversion inside Attempt evidence.
+		const headingLevels = (root: FakeElement) => collectAllElements(root)
+			.map((el) => {
+				if (/^H[1-6]$/.test(el.tagName)) return { el, level: Number(el.tagName[1]), text: text(el) };
+				if (el.getAttribute("role") === "heading" && el.getAttribute("aria-level")) return { el, level: Number(el.getAttribute("aria-level")), text: text(el) };
+				return null;
+			})
+			.filter((x): x is { el: FakeElement; level: number; text: string } => x !== null);
+		const outline = headingLevels(app.content);
+		let prev = 2; // #view-heading is h2
+		for (const h of outline) {
+			assert.ok(h.level <= prev + 1, `heading skip h${prev} -> h${h.level} ("${h.text}")`);
+			prev = h.level;
+		}
+		const attemptEv = panelBody(app).querySelectorAll("details").find((d) => d.querySelector("summary")?.getAttribute("aria-label")?.startsWith("Details: Attempt evidence"))!;
+		assert.ok(attemptEv.querySelector("h6"), "Attempt evidence uses h6 under aria-level=5 attempt summary");
+		assert.equal(attemptEv.querySelector("h4"), null, "Attempt evidence must not use h4 inside aria-level=5");
+
+		// Trigger next-run: announcer node is preserved in place and populated cleanly.
+		runId = "run-2";
+		app.fireTimers();
+		await flushMicrotasks();
+		const announcerAfter = collectAllElements(app.content).find((e) => e.classList.contains("sr-only") && e.getAttribute("aria-live") === "polite")!;
+		assert.equal(announcerAfter, announcerBefore, "next-run keeps the same announcer node mounted");
+		assert.match(text(announcerAfter), /Switched to run run-2/);
+		app.dispose();
+	});
+});

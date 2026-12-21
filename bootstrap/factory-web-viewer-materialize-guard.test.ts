@@ -1584,7 +1584,7 @@ test("Plain labels lead every view, with identifiers and evidence under a closed
 			const assertNativeDetails = (d: FakeElement, label: string) => {
 				assert.equal(d.tagName, "DETAILS", `${label}: Details must be a native <details>`);
 				assert.equal(d.querySelector("summary")?.textContent, "Details", `${label}: summary reads Details`);
-				assert.ok(collectAllElements(d).some((c) => c.tagName === "H4"), `${label}: Details carries a real heading`);
+				assert.ok(collectAllElements(d).some((c) => /^H[3-6]$/.test(c.tagName)), `${label}: Details carries a real heading`);
 				assert.equal(d.querySelectorAll("button, input, select, a[href]").some((c) => c.tagName !== "A"), false, `${label}: Details adds no controls`);
 			};
 
@@ -2153,6 +2153,14 @@ test("Behavioural: every word a view shows comes from the label table (values sw
 					for (const fn of details.listeners.get("toggle") ?? []) fn({});
 					await flushMicrotasks();
 				}],
+				["work row missing reference", "?factory=fac_1&view=work", { "/api/factories/fac_1/queue?filter=open": queue([{ ...entry, reference: "", input_id: "in-no-ref" }]) }, async (app) => {
+					const summary = app.content.querySelectorAll("summary").find((el) => el.textContent.includes("in-no-ref"))!;
+					const details = summary.parentNode as FakeElement;
+					details.open = true;
+					details.setAttribute("open", "");
+					for (const fn of details.listeners.get("toggle") ?? []) fn({});
+					await flushMicrotasks();
+				}],
 				["work deep link outside the list", "?factory=fac_1&view=receipts&reference=ref-9", { "/api/factories/fac_1/queue?filter=open": queue([entry]), "/api/factories/fac_1/receipts?reference=ref-9": receipt }],
 				["needs you with both sections", "?factory=fac_1&view=needs-you", { "/api/factories/fac_1/requests": requests, "/api/factories/fac_1/proposals": proposals }],
 				["needs you deleted", "?factory=fac_del&view=needs-you", { "/api/factories/fac_del/requests": { ...requests, factory_id: "fac_del", deleted: true, deletion: { deleted_at: "2026-12-01T00:00:00Z" } }, "/api/factories/fac_del/proposals": { ...proposals, factory_id: "fac_del", deleted: true, deletion: { deleted_at: "2026-12-01T00:00:00Z" } } }],
@@ -2213,7 +2221,7 @@ test("Behavioural: every word a view shows comes from the label table (values sw
 			}
 
 			// Ticket 08: every label the cards and sidebar dots added has a state that renders it.
-			const ticket08Labels = ["factory_cards_heading", "factory_card_queue_empty", "factory_card_attention", "factory_card_attention_none", "factory_card_no_summary", "factory_card_damaged_summary", "factory_summary", "sidebar_status_alt", "sidebar_attention"];
+			const ticket08Labels = ["factory_cards_heading", "factory_card_queue_empty", "factory_card_attention", "factory_card_attention_none", "factory_card_no_summary", "factory_card_damaged_summary", "factory_summary", "sidebar_status_alt", "sidebar_attention", "work_receipt_reference_missing"];
 			for (const key of ticket08Labels) {
 				assert.ok(key in tableForKeys, `${key} is in the label table`);
 				if (typeof tableForKeys[key] === "string") assert.ok(everythingRendered.includes(`«${tableForKeys[key]}»`), `${key} has a rendering state`);
