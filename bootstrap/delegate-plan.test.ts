@@ -6,7 +6,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { FAILURE_POLICIES, WORKSPACE_STRATEGY } from "./ownership.ts";
 import { normalizeDelegateConfig, resolveDelegateAuth } from "./delegate-config.ts";
-import { normalizeAgents, prepareFromRetainedDefinition, preparePlan, type RequestedAgent, type RetainedFactoryDefinition } from "./planning.ts";
+import { normalizeAgents, prepareFactoryDefinition, prepareFromRetainedDefinition, preparePlan, type RequestedAgent, type RetainedFactoryDefinition } from "./planning.ts";
 import { limitedDelegateAdapter } from "./test-support/delegate-adapter.ts";
 
 const config = { harness: "claude", model: "example", effort: "high" };
@@ -227,6 +227,23 @@ function makeRetainedDelegateDefinition(nodeOverrides: Partial<RetainedFactoryDe
 		}],
 	};
 }
+
+test("every production planning path rejects a delegate declaring delegation with the named [leaf-only] error", () => {
+	const request = {
+		topology: "graph" as const, project_cwd: process.cwd(), task: "Review docs",
+		agents: [{ ...assignment, delegation: {} }],
+	};
+	assert.throws(() => preparePlan(deps, request, undefined, false), /\[leaf-only\]/, "dispatcher planning");
+	assert.throws(() => preparePlan(deps, request, undefined, true, "publication"), /\[leaf-only\]/, "publication planning");
+	assert.throws(() => prepareFactoryDefinition(deps, request), /\[leaf-only\]/, "plan_file Factory publication");
+	const retained = makeRetainedDelegateDefinition({ delegation: {} } as Partial<RetainedFactoryDefinition["agents"][number]["node"]>);
+	assert.throws(() => prepareFromRetainedDefinition(deps, retained), /\[leaf-only\]/, "retained definition launch");
+	assert.throws(
+		() => prepareFromRetainedDefinition({ ...deps, env: { PI_BOOTSTRAP_TEST_DELEGATE: "1" } }, retained),
+		/\[leaf-only\]/,
+		"retained definition launch (stub runtime)",
+	);
+});
 
 test("retained Factory definition rejects delegate required_checks with [verification_evidence]", () => {
 	assert.throws(
