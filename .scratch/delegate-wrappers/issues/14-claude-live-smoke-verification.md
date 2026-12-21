@@ -11,7 +11,7 @@ Codex CLI live verification is **not** duplicated here; it is recorded in [dw-09
 
 **Blocked by:** User authorization for a controlled live authenticated Claude Code run (potential API/account cost).
 
-**Status:** ready-for-agent
+**Status:** blocked — needs API-key or cloud-provider credentials. Authorised live run on 2026-12-22 (claude 2.1.353): the subscription-isolation live test PASSED; the API-key smoke test (`PI_BOOTSTRAP_LIVE_CLAUDE_TEST=1`) skipped itself because no `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` or Bedrock/Vertex/Foundry variables are set, and `--bare` refuses subscription login. Resume, usage fields, the `--bare` flag set and Bedrock remain unverified.
 
 ## Acceptance criteria
 
