@@ -1680,3 +1680,41 @@ tracerTest("stub delegate receives pinned knowledge index path, omits bootstrap_
 	const shardBytes = readFileSync(join(sessionDir, "factory-knowledge", archTopic.path), "utf8");
 	assert.equal(shardBytes, "PINNED_ARCH_INVARIANT\n");
 });
+
+test("stub delegate prompt names no bootstrap_* tool for a structured-review decision in a collaborative run", () => {
+	const cwd = mkdtempSync(join(tmpdir(), "delegate-nopi-"));
+	try {
+		const inv = createStubDelegateAdapter().buildInvocation(
+			{
+				task_id: "t1", token: "tok", node_id: "review", instance_id: "a1-review", attempt_id: "a1-review",
+				persona_name: "review", kind: "delegate", delegate: { harness: "claude", permission_posture: "scoped", revision: "fresh", inactivity_s: 60 },
+				project_cwd: cwd, session_dir: cwd, sub_task: "Review it", collaboration_mode: "collaborative",
+				roster: [
+					{ instance_id: "a1-build", node_id: "build", persona_name: "delegate", sub_task: "Build it" },
+					{ instance_id: "a1-review", node_id: "review", persona_name: "delegate", sub_task: "Review it" },
+				],
+				review_plan: {
+					version: 1,
+					loops: [{
+						id: "loop-1", target: "a1-build", reviewer: "a1-review", field: "verdict", approve: "approve", reject: "reject",
+						on_reject: "a1-build", max_revisions: 2, members: ["a1-build", "a1-review"], resume_mode: "clean_slate", structured_review: true,
+					}],
+				},
+			},
+			{
+				key: "a1-review", inputKey: "a1-review",
+				taskInputPath: join(cwd, "a1-review.input.json"),
+				upstreamIndexPath: join(cwd, "upstream-index.json"),
+				predecessorsMap: {},
+				baseEnv: {},
+				delegatePolicy: { permission_posture: "scoped", write_scope: { mode: "blocking", paths: [] } },
+				delegateInputs: { taskInput: buildTaskInputRecord({ run_id: "t1", token: "tok", node_id: "review", instance_id: "a1-review", attempt_id: "a1-review", brief: { task: "t" }, assignment: { sub_task: "Review it" } }), artifactPathsFile: join(cwd, "a.json"), predecessors: [] },
+			},
+		);
+		const text = JSON.stringify(inv);
+		assert.match(text, /coordination happens through your final result/);
+		assert.doesNotMatch(text, /bootstrap_[a-z_]+/);
+	} finally {
+		rmSync(cwd, { recursive: true, force: true });
+	}
+});

@@ -256,13 +256,16 @@ export function formatStructuredFindingsPreview(
 	return lines.join("\n");
 }
 
-export function formatStructuredReviewContractInstructions(loop: ReviewLoop): string {
+export function formatStructuredReviewContractInstructions(loop: ReviewLoop, options?: { retrievalChannel?: "tool" | "file" }): string {
+	const giveUp = options?.retrievalChannel === "file"
+		? `stop without returning a verdict (the attempt is recorded as a failure)`
+		: `call bootstrap_complete with status "failure" and no verdict`;
 	return [
 		`Structured review policy (bound to this run):`,
 		`- On status "success", supply outputs.findings explicitly as an array (use [] when there are no current findings; list only current findings, not already-resolved ones from earlier attempts).`,
 		`- Each finding allows only: severity ("blocker" | "advisory"), summary (non-blank), requirement/evidence/resolution (required non-blank for blockers; optional non-blank if supplied for advisories), optional file (project-relative path), optional line (positive integer, only with file).`,
 		`- Caps: at most ${STRUCTURED_REVIEW_MAX_FINDINGS} findings and ${STRUCTURED_REVIEW_MAX_BYTES} bytes (16 KiB) of UTF-8 serialized JSON; oversized submissions are rejected.`,
-		`- Verdict consistency: ${JSON.stringify(loop.approve)} requires zero blockers (empty or advisory-only); ${JSON.stringify(loop.reject)} requires at least one blocker. Invalid or mismatched submissions fail without saving a verdict or routing and can be corrected in this attempt; if a valid review cannot be completed, call bootstrap_complete with status "failure" and no verdict.`,
+		`- Verdict consistency: ${JSON.stringify(loop.approve)} requires zero blockers (empty or advisory-only); ${JSON.stringify(loop.reject)} requires at least one blocker. Invalid or mismatched submissions fail without saving a verdict or routing and can be corrected in this attempt; if a valid review cannot be completed, ${giveUp}.`,
 	].join("\n");
 }
 

@@ -305,7 +305,7 @@ function formatBoundedList(label: string, items: string[] | undefined, maxTotalB
 	return { lines, anyTruncated: bounded.omitted > 0 || bounded.anyTruncated };
 }
 
-export function formatBoundedRoster(roster: RosterEntry[] | undefined, selfInstanceId: string, retrievalHint: string): string {
+export function formatBoundedRoster(roster: RosterEntry[] | undefined, selfInstanceId: string, retrievalHint: string, options?: { retrievalChannel?: "tool" | "file" }): string {
 	if (!roster?.length) return "";
 	const bounded = appendBoundedLines(roster, ROSTER_TOTAL_MAX_BYTES, member => {
 		const rolePart = member.role ? `, role ${truncateUtf8(member.role, 128).text}` : "";
@@ -316,7 +316,8 @@ export function formatBoundedRoster(roster: RosterEntry[] | undefined, selfInsta
 		const line = `- ${member.instance_id} (${nodeIdentity(member)})${member.step ? ` step ${member.step}` : ""}${rolePart}${ownPart}${writePart}${readPart}${member.instance_id === selfInstanceId ? " ← you" : ""}: ${sub.text}${sub.truncated ? " [Truncated]" : ""}`;
 		return { line, truncated: sub.truncated };
 	});
-	const lines = ["Run roster (for orientation; coordination happens through bootstrap_complete):", ...bounded.lines];
+	const channel = options?.retrievalChannel === "file" ? "your final result" : "bootstrap_complete";
+	const lines = [`Run roster (for orientation; coordination happens through ${channel}):`, ...bounded.lines];
 	if (bounded.omitted > 0) lines.push(`- [Truncated roster: ${bounded.omitted} more member(s). ${retrievalHint}]`);
 	else if (bounded.anyTruncated) lines.push(`[Truncated roster details. ${retrievalHint}]`);
 	return lines.join("\n") + "\n";
@@ -442,7 +443,7 @@ export function formatAuthoritativeBriefWithMeta(
 		const neighborLine = formatNeighborOrientation(config, roster, staticTopology);
 		if (neighborLine) lines.push(neighborLine);
 	} else if (roster?.length) {
-		lines.push(formatBoundedRoster(roster, config.instance_id, retrievalHint).trimEnd());
+		lines.push(formatBoundedRoster(roster, config.instance_id, retrievalHint, options).trimEnd());
 	}
 	const s = truncateUtf8(subTask, BRIEF_FIELD_MAX_BYTES * 2);
 	if (s.truncated) anyTruncated = true;
@@ -454,7 +455,7 @@ export function formatAuthoritativeBriefWithMeta(
 	}
 	const ownDecision = reviewLoopFor(config.review_plan, config.instance_id);
 	if (ownDecision?.reviewer === config.instance_id && ownDecision.structured_review) {
-		lines.push(formatStructuredReviewContractInstructions(ownDecision));
+		lines.push(formatStructuredReviewContractInstructions(ownDecision, options));
 	}
 	if (requiredChecks?.length) {
 		lines.push(`Required verification checks: ${requiredChecks.join(", ")}`);
@@ -1020,7 +1021,7 @@ export function formatPeerDataSection(params: {
 				? `{ kind: "result", node_id: ${JSON.stringify(item.nodeId)}, attempt_id: ${JSON.stringify(item.attemptId)} }`
 				: `{ kind: "result", node_id: ${JSON.stringify(item.nodeId)} }`;
 			const truncNote = slice.truncated
-				? `\n[Truncated at ${slice.keptBytes} of ${slice.totalBytes} bytes. ${fileChannel ? "Retrieve full input from the read-only predecessor result file." : `Retrieve full input via bootstrap_read_input(${readArgs}).`}]`
+				? `\n[Truncated at ${slice.keptBytes} of ${slice.totalBytes} bytes. ${fileChannel ? `Retrieve full input from the read-only predecessor result file ${item.path}.` : `Retrieve full input via bootstrap_read_input(${readArgs}).`}]`
 				: "";
 			sections.push(`${slice.text}${truncNote}`);
 		}
@@ -1039,7 +1040,7 @@ export function formatPeerDataSection(params: {
 			? `{ kind: "result", node_id: ${JSON.stringify(predNode)}, attempt_id: ${JSON.stringify(predAttemptId)} }`
 			: `{ kind: "result", node_id: ${JSON.stringify(predNode)} }`;
 		const truncNote = slice.truncated
-			? `\n[Truncated at ${slice.keptBytes} of ${slice.totalBytes} bytes. ${fileChannel ? "Retrieve full input from the read-only predecessor result file." : `Retrieve full input via bootstrap_read_input(${readArgs}).`}]`
+			? `\n[Truncated at ${slice.keptBytes} of ${slice.totalBytes} bytes. ${fileChannel ? `Retrieve full input from the read-only predecessor result file${predecessorPath ? ` ${predecessorPath}` : ""}.` : `Retrieve full input via bootstrap_read_input(${readArgs}).`}]`
 			: "";
 		sections.push(`${slice.text}${truncNote}`);
 	}

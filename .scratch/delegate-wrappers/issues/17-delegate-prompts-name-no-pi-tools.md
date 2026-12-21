@@ -10,12 +10,20 @@
 
 **Blocked by:** None.
 
-**Status:** ready-for-agent
+**Status:** done
 
 ## Acceptance criteria
 
-- [ ] Delegate prompts for the claude, codex, antigravity and stub adapters contain no `bootstrap_*` tool name, in every prompt path (brief, structured-review contract instructions, bounded roster, upstream index, truncation notes, revision feedback), while Pi-worker prompts stay byte-identical.
-- [ ] One test per adapter builds a real invocation prompt (a Decision node with a structured-review contract, and a non-independent collaboration mode) and asserts that it matches no `/bootstrap_[a-z_]+/`.
-- [ ] File-mode hints name the read-only file (path or attempt id) where that is available.
-- [ ] Strict typecheck and the focused delegate tests pass.
-- [ ] `bootstrap/README.md` and `bootstrap/HOST.md` are updated where behaviour changes.
+- [x] Delegate prompts for the claude, codex, antigravity and stub adapters contain no `bootstrap_*` tool name, in every prompt path (brief, structured-review contract instructions, bounded roster, upstream index, truncation notes, revision feedback), while Pi-worker prompts stay byte-identical.
+- [x] One test per adapter builds a real invocation prompt (a Decision node with a structured-review contract, and a non-independent collaboration mode) and asserts that it matches no `/bootstrap_[a-z_]+/`.
+- [x] File-mode hints name the read-only file (path or attempt id) where that is available.
+- [x] Strict typecheck and the focused delegate tests pass.
+- [x] `bootstrap/README.md` and `bootstrap/HOST.md` are updated where behaviour changes.
+
+## Verification note
+
+- `formatStructuredReviewContractInstructions` and `formatBoundedRoster` take `{ retrievalChannel }`; with `file` they say "finish with a failure result (status "failure") and no verdict" and "coordination happens through your final result". Default (Pi) text is unchanged. All four adapters already pass `retrievalChannel: "file"` to the brief.
+- Predecessor truncation hints in file mode now name the predecessor result file path. The task-input hint stays generic because the brief already prints "Full immutable task input: <path>" and `factory-knowledge.test.ts` pins that wording; the structured-review preview names the attempt id.
+- Red-first: four new tests (claude, codex, antigravity, stub; Decision node with structured review, collaborative mode, roster) failed before the source change and pass after.
+- Pi bytes: rendered brief, roster and structured-review instructions for a Pi collaborative Decision config are identical on main and this branch (`cmp`).
+- Focused tests: 286 pass, 0 fail. Strict typecheck PASS, no diagnostics.
