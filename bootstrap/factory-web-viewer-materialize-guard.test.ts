@@ -814,11 +814,11 @@ test("Shell behaviour: tab hrefs, unavailable tabs, .active/aria-current/indicat
 			assert.equal(getTab(app, "queue").getAttribute("aria-current"), "page");
 			assert.equal(getTab(app, "live").classList.contains("active"), false);
 			assert.equal(getTab(app, "live").hasAttribute("aria-current"), false);
-			assert.equal(app.tabIndicator.style.left, "330px");
-			assert.equal(app.tabIndicator.style.width, "115px");
+			assert.equal(app.tabIndicator.style.left, "440px");
+			assert.equal(app.tabIndicator.style.width, "120px");
 
 			app.triggerResize(false, 80);
-			assert.equal(app.tabIndicator.style.left, "270px");
+			assert.equal(app.tabIndicator.style.left, "360px");
 			assert.equal(app.tabIndicator.style.width, "80px");
 
 			// Receipt reference reflected in receipts tab href
@@ -860,14 +860,14 @@ test("Shell behaviour: tab hrefs, unavailable tabs, .active/aria-current/indicat
 			assert.equal(requestsTab.getAttribute("aria-current"), "page");
 			assert.equal(getTab(appRec, "receipts").classList.contains("active"), false);
 			assert.equal(getTab(appRec, "receipts").hasAttribute("aria-current"), false);
-			assert.equal(appRec.tabIndicator.style.left, "550px");
+			assert.equal(appRec.tabIndicator.style.left, "660px");
 
 			// popstate also updates active tab & indicator
 			appRec.dispatchWindowPopstate("?factory=fac_1&view=proposals");
 			await flushMicrotasks();
 			assert.equal(getTab(appRec, "proposals").classList.contains("active"), true);
 			assert.equal(getTab(appRec, "proposals").getAttribute("aria-current"), "page");
-			assert.equal(appRec.tabIndicator.style.left, "660px");
+			assert.equal(appRec.tabIndicator.style.left, "770px");
 
 			// 4. Narrow drawer closed state is inert/not focusable; open focuses inside, Escape restores focus
 			const appNarrow = bootShellApp(viewer.url, safeCode, appCode, "?view=factories", apiHandler, { narrow: true });

@@ -195,7 +195,7 @@ export function matchesSelector(el: FakeElement, sel: string): boolean {
 		if (s === "[data-view]" && el.hasAttribute("data-view")) return true;
 		if (s === "a[href]" && el.tagName === "a" && el.hasAttribute("href")) return true;
 		if (s === "button:not([disabled])" && el.tagName === "button" && !el.disabled && !el.hasAttribute("disabled")) return true;
-		if (/^[a-z]+$/i.test(s) && el.tagName === s.toLowerCase()) return true;
+		if (/^[a-z][a-z0-9]*$/i.test(s) && el.tagName === s.toLowerCase()) return true;
 	}
 	return false;
 }

@@ -516,7 +516,7 @@ test("served safe.js pure client logic enforces safeHref, typed live absence, nu
 			}
 
 			// 1b. pageUrl and pageUrlFromApiOrHref (S29/S29b/S29c)
-			assert.equal(safe.pageUrl({ factory: "fac_1" }), "/?factory=fac_1&view=live");
+			assert.equal(safe.pageUrl({ factory: "fac_1" }), "/?factory=fac_1&view=overview");
 			assert.equal(safe.pageUrl({ view: "bogus" }), "/?view=factories");
 			assert.equal(safe.pageUrl({ factory: "../bad", view: "live" }), "/?view=live");
 			assert.equal(safe.pageUrl({ factory: "fac_1", view: "inspect", version: "v2", node: "merge" }), "/?factory=fac_1&view=inspect&version=v2&node=merge");
@@ -2073,7 +2073,7 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 				for (const fn of f2Link.listeners.get("click") ?? []) fn({ button: 0, preventDefault() {} });
 				await flushMicrotasks();
 				assert.equal(liveStaleSignal.aborted, true);
-				assert.match(appLiveRace.content.textContent, /Fac2 idle/);
+				assert.match(appLiveRace.content.textContent, /Idle: nothing is waiting/);
 				resolveLiveStale(jsonResp(200, {
 					factory_id: "fac_1",
 					current_version: "v1",
@@ -2085,7 +2085,7 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 				await flushMicrotasks();
 				assert.equal(appLiveRace.content.textContent.includes("STALE_LIVE_LEAK"), false, "Late live response for fac_1 must be discarded");
 				assert.equal(appLiveRace.content.textContent.includes("Stale"), false, "Late live response for fac_1 must not mark fac_2 as Stale");
-				assert.match(appLiveRace.content.textContent, /Fac2 idle/);
+				assert.match(appLiveRace.content.textContent, /Idle: nothing is waiting/);
 			}
 
 			// G. Ticket 09: live polling (~2s incl. idle), no overlap, visibility pause/resume, in-place DOM preservation, next run, ended persistence, stale vs uncertain & 404 & switch
@@ -2434,7 +2434,7 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 				for (const fn of betaLink.listeners.get("click") ?? []) fn({ button: 0, preventDefault() {} });
 				assert.equal(appLiveFlow.content.textContent.includes("⟳ Stale"), false, "Factory switch must discard Stale immediately");
 				assert.equal(appLiveFlow.content.textContent.includes("Release manifest damaged"), false, "Factory switch must discard previous factory data immediately");
-				assert.match(appLiveFlow.content.textContent, /Loading Live Graph/);
+				assert.match(appLiveFlow.content.textContent, /Loading Overview/);
 				resolveBeta(jsonResp(503, { error: "Beta unavailable" }));
 				await flushMicrotasks();
 				assert.match(appLiveFlow.content.textContent, /! HTTP 503/);
