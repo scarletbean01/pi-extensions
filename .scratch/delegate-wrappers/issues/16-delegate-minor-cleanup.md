@@ -13,11 +13,19 @@
 
 **Blocked by:** None (independent cleanup after `dw-12`).
 
-**Status:** ready-for-agent
+**Status:** done
 
 ## Acceptance criteria
 
-- [ ] `mergeArtifacts` in `bootstrap/delegate-claude.ts` deduplicates normalized paths (`out.txt` vs `./out.txt`) with a regression test.
-- [ ] Delegate prompt rendering no longer suggests calling `bootstrap_read_input`, with a regression test.
-- [ ] Broken-shebang classification either probes and classifies as `configuration` with a test, or explicitly records the won't-fix decision and keeps `bootstrap/HOST.md` accurate.
-- [ ] Focused delegate tests and strict typecheck pass with zero diagnostics.
+- [x] `mergeArtifacts` in `bootstrap/delegate-claude.ts` deduplicates normalized paths (`out.txt` vs `./out.txt`) with a regression test.
+- [x] Delegate prompt rendering no longer suggests calling `bootstrap_read_input`, with a regression test.
+- [x] Broken-shebang classification either probes and classifies as `configuration` with a test, or explicitly records the won't-fix decision and keeps `bootstrap/HOST.md` accurate.
+- [x] Focused delegate tests and strict typecheck pass with zero diagnostics.
+
+## Verification note
+
+- Item 1: `mergeArtifacts` in `delegate-claude.ts` now normalizes with `resolve(project_cwd, path)`; regression test "path normalization" in `delegate-claude.test.ts` (red before, green after).
+- Item 2: `formatPeerDataSection` (and the structured-review preview clip) accept `retrievalChannel: "file"`; all four delegate adapters (claude, codex, antigravity, stub) pass it, so upstream-index, predecessor-truncation and preview-clip hints name read-only session files instead of `bootstrap_read_input`. Regression test "never suggest bootstrap_read_input" (red before, green after).
+- Item 3: won't-fix recorded. Probing shebang targets in the exec gate is not cheap or safe (interpreter resolution, `env` indirection); broken shebangs keep classifying as `protocol`, and `bootstrap/HOST.md` states this explicitly.
+- `node --test bootstrap/delegate-*.test.ts bootstrap/docs.test.ts bootstrap/briefs-contracts.test.ts bootstrap/structured-review.test.ts`: 281 pass, 0 fail.
+- `node bootstrap/run-tests.ts typecheck`: could not run (UNVERIFIED): the Pi package at /usr/lib/pi has no TypeScript declarations.

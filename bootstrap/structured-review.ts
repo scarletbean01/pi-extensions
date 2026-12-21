@@ -171,7 +171,7 @@ export function validateStructuredReviewResult(
 
 export function formatStructuredFindingsPreview(
 	findings: readonly StructuredReviewFinding[],
-	params: { reviewerNodeId: string; attemptId?: string; maxBytes?: number },
+	params: { reviewerNodeId: string; attemptId?: string; maxBytes?: number; retrievalChannel?: "tool" | "file" },
 ): string {
 	const blockers = findings.filter(f => f.severity === "blocker");
 	const advisories = findings.filter(f => f.severity === "advisory");
@@ -248,7 +248,9 @@ export function formatStructuredFindingsPreview(
 	if (clipped || shownCount < ordered.length) {
 		const attemptLabel = params.attemptId ? ` for attempt ${params.attemptId}` : "";
 		lines.push(
-			`[Preview clipped: showing ${shownCount} of ${ordered.length} findings. Retrieve full saved result${attemptLabel} via bootstrap_read_input(${retrievalArgs}).]`,
+			params.retrievalChannel === "file"
+				? `[Preview clipped: showing ${shownCount} of ${ordered.length} findings. Retrieve full saved result${attemptLabel} from the read-only predecessor result file.]`
+				: `[Preview clipped: showing ${shownCount} of ${ordered.length} findings. Retrieve full saved result${attemptLabel} via bootstrap_read_input(${retrievalArgs}).]`,
 		);
 	}
 	return lines.join("\n");
