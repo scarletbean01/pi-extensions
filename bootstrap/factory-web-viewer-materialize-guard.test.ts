@@ -1840,6 +1840,31 @@ test("Behavioural: every word a view shows comes from the label table (values sw
 			};
 			const queue = (entries: unknown[]) => ({ factory_id: "fac_1", filter: "open", evidence: "available", explanation: "Open queue", total_count: entries.length, entries, head_status: { eligible: true, explanation: "Head can launch." } });
 			const entry = { queue_position: 1, reference: "ref-1", input_id: "in-1", bound_version: "v1", bound_version_evidence: "unavailable", disposition: "queued", disposition_explanation: "Waiting", uncertain: true, accepted_at: "t0", is_head: true, receipt_url: "/?factory=fac_1&view=receipts&reference=ref-1" };
+			const overviewLive = (extra: Record<string, unknown> = {}) => live({
+				launch_blocker: undefined, head_status: undefined, steering: undefined,
+				graph: {
+					evidence: "available", bound_version: "v1", topology: "graph",
+					nodes: [
+						{ id: "left", kind: "agent", status: "succeeded", current_attempt: { ...attempt, started_at: "2026-12-21T11:00:00Z", completed_at: "2026-12-21T11:05:00Z" } },
+						{ id: "right", kind: "agent", status: "running", current_attempt: { ...attempt, attempt_number: 2, status: "running", started_at: "2026-12-21T11:06:00Z", loop: { attempt: 2, max_attempts: 3, parked: false, finalized: false } } },
+						{ id: "last", kind: "command", status: "pending" },
+					],
+					edges: [],
+				},
+				...extra,
+			});
+			const overviewQueue = {
+				...queue([]),
+				filter: "all",
+				entries: [
+					{ ...entry, queue_position: 1, reference: "ref-done", input_id: "in-d", disposition: "settled", is_head: false, uncertain: false, run_outcome: "succeeded", finished_at: "2026-12-21T10:00:00Z" },
+					{ ...entry, queue_position: 2, reference: "ref-bad", input_id: "in-b", disposition: "settled", is_head: false, uncertain: false, run_outcome: "uncertain", finished_at: "2026-12-21T10:30:00Z" },
+					{ ...entry, queue_position: 3, reference: "ref-gone", input_id: "in-g", disposition: "discarded", is_head: false, uncertain: false },
+					{ ...entry, queue_position: 4, reference: "ref-run", input_id: "in-r", disposition: "running", is_head: false, uncertain: false },
+					{ ...entry, queue_position: 5, reference: "ref-next", input_id: "in-n", disposition: "queued", is_head: true, uncertain: false },
+				],
+				head_status: { eligible: true, explanation: "Head can launch." },
+			};
 			const receipt = {
 				type: "receipt", factory_id: "fac_1", reference: "ref-1", input_id: "in-1", queue_position: 1, accepted_at: "t0", bound_version: "v1", current_version: { absence: "evidence unavailable", explanation: "Unreadable" },
 				disposition: "queued", disposition_explanation: "Waiting",
@@ -1968,6 +1993,19 @@ test("Behavioural: every word a view shows comes from the label table (values sw
 				["live uncertain", "?factory=fac_1&view=live", { "/api/factories/fac_1/live": live({ state: "uncertain", run: { absence: "evidence unavailable", explanation: "Lost" }, graph: { evidence: "unavailable", absence: "evidence unavailable", explanation: "Lost" }, outcome: undefined, settlement: undefined }) }],
 				["live idle", "?factory=fac_1&view=live", { "/api/factories/fac_1/live": { factory_id: "fac_1", current_version: "v2", checked_at: "t", state: "idle", reason: "Nothing queued.", run: null, graph: { evidence: "not applicable", absence: "no records", explanation: "Idle" } } }],
 				["live ended clean", "?factory=fac_1&view=live", { "/api/factories/fac_1/live": live({ state: "ended", outcome: "succeeded", settlement: "settled", capacity_release: "released", run: { run_id: "run-1", attempt_id: "att-1", bound_version: "v2" } }) }],
+				// Ticket 03: the Overview in every state it words itself (default tab, so no ?view).
+				["overview running + loop revision", "?factory=fac_1", { "/api/factories/fac_1/live": overviewLive(), "/api/factories/fac_1/queue?filter=all": overviewQueue }],
+				["overview running + stale", "?factory=fac_1", { "/api/factories/fac_1/live": overviewLive(), "/api/factories/fac_1/queue?filter=all": overviewQueue }, async (app) => {
+					app.context.mountOrPatchOverview(overviewLive(), null, { lastCheckedAt: "t5", reason: "Refresh failed", detail: "Offline" });
+				}],
+				["overview ended", "?factory=fac_1", { "/api/factories/fac_1/live": overviewLive({ state: "ended", outcome: "failed", settlement: "settled", capacity_release: "released" }), "/api/factories/fac_1/queue?filter=all": overviewQueue }],
+				["overview ended unconfirmed", "?factory=fac_1", { "/api/factories/fac_1/live": overviewLive({ state: "ended", outcome: undefined, settlement: undefined }), "/api/factories/fac_1/queue?filter=all": overviewQueue }],
+				["overview idle", "?factory=fac_1", { "/api/factories/fac_1/live": { factory_id: "fac_1", current_version: "v2", checked_at: "2026-12-21T12:00:00Z", state: "idle", reason: "Nothing queued.", run: null, graph: { evidence: "not applicable", absence: "no records", explanation: "None" } }, "/api/factories/fac_1/queue?filter=all": overviewQueue }],
+				["overview waiting", "?factory=fac_1", { "/api/factories/fac_1/live": { factory_id: "fac_1", current_version: "v2", checked_at: "2026-12-21T12:00:00Z", state: "waiting", reason: "An input is ready.", run: null, graph: { evidence: "not applicable", absence: "no records", explanation: "None" } }, "/api/factories/fac_1/queue?filter=all": { ...queue([]), entries: [{ ...entry, disposition: "queued", is_head: true }], head_status: { eligible: true, explanation: "Ready." } } }],
+				["overview blocked", "?factory=fac_1", { "/api/factories/fac_1/live": { factory_id: "fac_1", current_version: "v2", checked_at: "2026-12-21T12:00:00Z", state: "blocked", reason: "Held by another run.", run: null, graph: { evidence: "not applicable", absence: "not applicable", explanation: "None" } }, "/api/factories/fac_1/queue?filter=all": { ...queue([]), entries: [{ ...entry, disposition: "queued", is_head: true }], head_status: { eligible: false, blocking_kind: "factory_held", explanation: "Held by another run." } } }],
+				["overview uncertain", "?factory=fac_1", { "/api/factories/fac_1/live": overviewLive({ state: "uncertain", run: { absence: "evidence unavailable", explanation: "Lost" }, graph: { evidence: "unavailable", absence: "evidence unavailable", explanation: "Lost" } }), "/api/factories/fac_1/queue?filter=all": overviewQueue }],
+				["overview deleted", "?factory=fac_del", { "/api/factories/fac_del/live": { factory_id: "fac_del", current_version: "v1", deleted: true, deletion: { deleted_at: "2026-12-01T00:00:00Z" }, state: "deleted", reason: "Gone", run: null, graph: { evidence: "not applicable", absence: "not applicable", explanation: "Deleted" } } }],
+				["overview queue unreadable", "?factory=fac_1", { "/api/factories/fac_1/live": overviewLive(), "/api/factories/fac_1/queue?filter=all": () => jsonResp(503, { error: "Backend said no" }) }],
 				["inspect", "?factory=fac_1&view=inspect&version=v1&node=left", { "/api/factories/fac_1/inspect": { ...inspect, target_node: { verified: true, version: "v1", node: { id: "left", anchor: "left" }, explanation: "Resolved" } } }],
 				["inspect unavailable", "?factory=fac_1&view=inspect", { "/api/factories/fac_1/inspect": { factory_id: "fac_1", evidence: "unavailable", explanation: "Cannot inspect" } }],
 				["queue", "?factory=fac_1&view=queue", { "/api/factories/fac_1/queue?filter=open": queue([entry]) }],
