@@ -2355,7 +2355,7 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 					const nodeBuildNow = collectAllElements(svgNow).find(e => e.getAttribute("data-node-id") === "build")!;
 					const nodeReviewNow = collectAllElements(svgNow).find(e => e.getAttribute("data-node-id") === "review")!;
 					const allDetails = collectAllElements(appLiveFlow.content).filter(e => e.tagName === "details");
-					assert.equal(allDetails.length, 3, "Same-run poll must keep Attempt output, Structured outputs, and timestamps <details>");
+					assert.equal(allDetails.length, 4, "Same-run poll must keep the Run evidence Details plus Attempt output, Structured outputs, and timestamps <details>");
 					const detailsNow = allDetails.find(e => e.children[0]?.textContent.includes("Optional attempt timestamps"))!;
 					const attemptDetailsNow = allDetails.find(e => e.children[0]?.textContent.includes("Attempt 1 of 2"))!;
 					const outputsDetailsNow = allDetails.find(e => e.children[0]?.textContent.includes("Structured outputs"))!;

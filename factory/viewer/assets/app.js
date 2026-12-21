@@ -282,13 +282,14 @@ function renderValue(value, fallbackLabel) {
   return document.createTextNode(String(value));
 }
 
-function factItem(label, valueNodeOrText) {
+function factItem(label, valueNodeOrText, hintKey) {
   const box = el("div", undefined, { class: "col s12 m6 l4" });
   box.append(el("dt", label, { class: "grey-text text-darken-3" }));
   const dd = el("dd");
   if (valueNodeOrText instanceof Node) dd.append(valueNodeOrText);
   else dd.append(renderValue(valueNodeOrText));
   box.append(dd);
+  if (hintKey) box.append(hintLine(hintKey));
   return box;
 }
 
@@ -354,6 +355,113 @@ function errorBanner(status, message, detail) {
   box.append(head);
   if (detail) box.append(el("p", detail));
   return box;
+}
+
+/* ---------- Label table (the single source of display wording) ---------- */
+
+/* Each internal term maps to { label, hint, glossaryTerm }. `label` is the plain wording a view leads with;
+   `legacy` is the evidence wording kept verbatim inside Details so the auditor's strings stay available. */
+const LABELS = Object.freeze({
+  __proto__: null,
+  details: { label: "Details", hint: "Identifiers and evidence for checking this record. Opens by itself when evidence is damaged, uncertain or unavailable, or when the running version differs from the latest.", glossaryTerm: "Evidence unavailable" },
+  unconfirmed: { label: "Can't confirm: data missing", hint: "The evidence needed to confirm this was not found or could not be verified.", glossaryTerm: "Evidence unavailable" },
+  boundVersion: { label: "Version", legacy: "Bound version", hint: "The factory definition version this work is bound to.", glossaryTerm: "Factory definition version" },
+  currentVersion: { label: "Latest version", legacy: "Current version", hint: "The factory definition version new inputs are bound to.", glossaryTerm: "Factory definition version" },
+  runIdentity: { label: "Run", legacy: "Run identity", hint: "The run this view describes.", glossaryTerm: "Run" },
+  checkedAt: { label: "Last checked", legacy: "Checked at", hint: "When the viewer last read the evidence.", glossaryTerm: "Evidence unavailable" },
+  liveState: { label: "State", legacy: "Live state", hint: "What the factory is doing right now.", glossaryTerm: "Run" },
+  runResult: { label: "Result", legacy: "Run outcome", hint: "How the run ended, or that it has not finished.", glossaryTerm: "Settlement" },
+  wrapUp: { label: "Wrap-up", legacy: "Execution settlement", hint: "Whether the run's work has been fully accounted for.", glossaryTerm: "Settlement" },
+  capacity: { label: "Capacity", legacy: "Capacity release", hint: "Whether the run still holds the factory's run slot.", glossaryTerm: "Capacity hold" },
+  factoryName: { label: "Factory", hint: "The software factory's name.", glossaryTerm: "Software factory" },
+  management: { label: "Status", legacy: "Management", hint: "Whether Pi currently manages this factory.", glossaryTerm: "Software factory" },
+  evidence: { label: "Evidence", legacy: "Overall evidence", hint: "Whether the records behind this view could be verified.", glossaryTerm: "Evidence unavailable" },
+  stopState: { label: "Factory state", legacy: "Stop state", hint: "Whether the factory is stopped.", glossaryTerm: "Stopped factory" },
+  queueRoom: { label: "Queue room", legacy: "Queue capacity", hint: "How many queued inputs the factory holds out of its limit.", glossaryTerm: "Input admission" },
+  queueEntry: { label: "Input", hint: "A queued factory input, in the order it will run.", glossaryTerm: "Factory input" },
+  queueStatus: { label: "Status", hint: "Where this input stands: waiting, launched or finished.", glossaryTerm: "Launch attempt" },
+  receipt: { label: "Receipt", hint: "Proof that this input was admitted to the queue.", glossaryTerm: "Submission reference" },
+  receiptAttempt: { label: "Launch", legacy: "Recorded launch attempt", hint: "The recorded attempt to start a run for this input.", glossaryTerm: "Launch attempt" },
+  request: { label: "Question", hint: "What the run is waiting to have answered.", glossaryTerm: "Direction request" },
+  requestStatus: { label: "Answer", hint: "Whether an answer is recorded and used.", glossaryTerm: "Response recorded / consumed" },
+  proposal: { label: "Proposed rule", hint: "A rule the factory suggested learning. It is not active until confirmed.", glossaryTerm: "Constraint proposal" },
+  proposalStatus: { label: "Review", hint: "Whether the proposal was confirmed, rejected or is still waiting.", glossaryTerm: "Constraint proposal" },
+  metricCycle: { label: "Typical cycle time", hint: "Average time from admission to settlement.", glossaryTerm: "Settlement" },
+  metricFirstPass: { label: "First-pass approval", hint: "Share of runs approved without a revision.", glossaryTerm: "Outcome coverage" },
+  metricOutcomes: { label: "Outcomes recorded", hint: "Settled runs that have a recorded outcome.", glossaryTerm: "Outcome record" },
+  values: Object.freeze({
+    __proto__: null,
+    runningVersion: (v) => `Running ${v}`,
+    runningVersionDiffers: (v, cur) => `Running ${v} (latest is ${cur || "unknown"})`,
+    needsVersion: (v) => `Runs on ${v}`,
+    resultClean: "Finished cleanly",
+    resultPartial: "Finished with partial results",
+    resultFailed: "Finished with failures",
+    resultCancelled: "Cancelled",
+    resultBlocked: "Stopped: blocked",
+    resultPending: "Still wrapping up",
+    notStarted: "Not finished yet",
+    answerWaiting: "Waiting for an answer",
+    answerRecorded: "Answered, not used yet",
+    answerUsed: "Answered and used",
+  }),
+});
+
+function labelOf(key) {
+  return LABELS[key].label;
+}
+
+function legacyLabelOf(key) {
+  return LABELS[key].legacy || LABELS[key].label;
+}
+
+function hintText(key) {
+  const entry = LABELS[key];
+  return `${entry.hint} (Glossary: ${entry.glossaryTerm})`;
+}
+
+function hintLine(key) {
+  return el("dd", hintText(key), { class: "grey-text text-darken-3" });
+}
+
+function unconfirmedNode() {
+  return symbolChipWithText(resolveStatusMeta("uncertain"), labelOf("unconfirmed"));
+}
+
+function plainRunResult(data) {
+  const outcome = typeof data?.outcome === "string" ? data.outcome : "";
+  const settlement = typeof data?.settlement === "string" ? data.settlement : "";
+  const words = LABELS.values;
+  if (!outcome && !settlement) return null;
+  if (settlement === "unsettled") return words.resultPending;
+  if (settlement !== "settled" && settlement !== "cleared") return null;
+  if (outcome === "succeeded") return words.resultClean;
+  if (outcome === "partial") return words.resultPartial;
+  if (outcome === "failed") return words.resultFailed;
+  if (outcome === "cancelled") return words.resultCancelled;
+  if (outcome === "blocked") return words.resultBlocked;
+  return null;
+}
+
+function plainResultNode(data) {
+  const text = plainRunResult(data);
+  return text ? document.createTextNode(text) : unconfirmedNode();
+}
+
+/* A native, keyboard-operable "Details" disclosure holding a view's identifier and evidence fields. */
+function detailsDisclosure(headingText, bodyNodes, shouldOpen) {
+  const disclosure = el("details", undefined, { class: "collapsible" });
+  disclosure.append(el("summary", labelOf("details"), { class: "collapsible-header" }));
+  const body = el("div", undefined, { class: "collapsible-body" });
+  body.append(el("h4", headingText), el("p", hintText("details"), { class: "grey-text text-darken-3" }), ...bodyNodes);
+  disclosure.append(body);
+  setDetailsOpen(disclosure, Boolean(shouldOpen));
+  return disclosure;
+}
+
+/* True when evidence is damaged, uncertain or unavailable (so Details should open by itself). */
+function isEvidenceTrouble(value) {
+  return value === "unavailable" || value === "uncertain" || value === "damaged" || value === "evidence unavailable";
 }
 
 function isNarrowViewport() {
@@ -683,13 +791,19 @@ function renderFactoriesView(container) {
       const href = pageUrl({ factory: f.factory_id, view: "live" });
       return [
         { asRowHeader: true, content: el("strong", f.name || f.factory_id) },
-        el("code", f.factory_id),
-        f.current_version || "Unknown (not provided)",
         statusPill(f.management),
         buildLink(`Open Live Graph for ${f.name || f.factory_id}`, href, "btn teal darken-3 white-text"),
       ];
     });
-    container.append(buildTable("Published active factories in the configured state directory", ["Factory", "Factory ID", "Current version", "Management", "Live Graph"], rows));
+    container.append(buildTable("Published active factories in the configured state directory", [labelOf("factoryName"), labelOf("management"), "Live Graph"], rows));
+    const evidenceRows = state.factories.map((f) => [
+      { asRowHeader: true, content: el("strong", f.name || f.factory_id) },
+      el("code", f.factory_id),
+      f.current_version || "Unknown (not provided)",
+      statusPill(f.management),
+    ]);
+    const factoriesNeedOpen = state.factories.some((f) => !f.current_version || !f.management);
+    container.append(detailsDisclosure("Factory identifiers", [buildTable("Identifiers of the published active factories", ["Factory", "Factory ID", legacyLabelOf("currentVersion"), legacyLabelOf("management")], evidenceRows)], factoriesNeedOpen));
   } else {
     container.append(banner("no records", "No active factories", "No active factories", "No active factories remain; see Damaged or Deleted sections below."));
   }
@@ -2173,13 +2287,13 @@ function buildLiveFactsList(data) {
   const list = [
     {
       key: "live-state",
-      label: "Live state",
+      label: legacyLabelOf("liveState"),
       sig: stateVal,
       build: () => statusPill(stateVal),
     },
     {
       key: "bound-version",
-      label: "Bound version",
+      label: legacyLabelOf("boundVersion"),
       sig: JSON.stringify(boundVersion ? [boundVersion, data?.current_version] : resolveLiveBoundVersionAbsence(data)),
       build: () => (boundVersion
         ? (boundVersion !== data?.current_version
@@ -2189,13 +2303,13 @@ function buildLiveFactsList(data) {
     },
     {
       key: "current-version",
-      label: "Current version",
+      label: legacyLabelOf("currentVersion"),
       sig: String(data?.current_version ?? ""),
       build: () => data?.current_version,
     },
     {
       key: "run-identity",
-      label: "Run identity",
+      label: legacyLabelOf("runIdentity"),
       sig: JSON.stringify(hasRun ? [run.run_id, run.attempt_id] : resolveLiveRunIdentityAbsence(data)),
       build: () => (hasRun
         ? `${run.run_id} (attempt ${run.attempt_id ?? "unknown"})`
@@ -2203,7 +2317,7 @@ function buildLiveFactsList(data) {
     },
     {
       key: "checked-at",
-      label: "Checked at",
+      label: legacyLabelOf("checkedAt"),
       sig: String(data?.checked_at ?? ""),
       build: () => data?.checked_at,
     },
@@ -2218,12 +2332,57 @@ function buildLiveFactsList(data) {
   }
   if (hasRun) {
     list.push(
-      { key: "run-outcome", label: "Run outcome", sig: String(data.outcome ?? ""), build: () => statusPill(data.outcome) },
-      { key: "execution-settlement", label: "Execution settlement", sig: String(data.settlement ?? ""), build: () => statusPill(data.settlement) },
-      { key: "capacity-release", label: "Capacity release", sig: String(data.capacity_release ?? ""), build: () => statusPill(data.capacity_release) },
+      { key: "run-outcome", label: legacyLabelOf("runResult"), sig: String(data.outcome ?? ""), build: () => statusPill(data.outcome) },
+      { key: "execution-settlement", label: legacyLabelOf("wrapUp"), sig: String(data.settlement ?? ""), build: () => statusPill(data.settlement) },
+      { key: "capacity-release", label: legacyLabelOf("capacity"), sig: String(data.capacity_release ?? ""), build: () => statusPill(data.capacity_release) },
     );
   }
   return list;
+}
+
+function liveBoundVersion(data) {
+  const run = data?.run || null;
+  const hasRun = hasVerifiedRunIdentity(data);
+  return (hasRun && typeof run.bound_version === "string" && run.bound_version)
+    ? run.bound_version
+    : (typeof data?.graph?.bound_version === "string" && data.graph.bound_version ? data.graph.bound_version : null);
+}
+
+function buildLiveLeadList(data) {
+  const boundVersion = liveBoundVersion(data);
+  const words = LABELS.values;
+  const list = [
+    {
+      key: "lead-version",
+      label: labelOf("boundVersion"),
+      hint: "boundVersion",
+      sig: JSON.stringify(boundVersion ? [boundVersion, data?.current_version] : resolveLiveBoundVersionAbsence(data)),
+      build: () => (boundVersion
+        ? (boundVersion !== data?.current_version
+          ? words.runningVersionDiffers(boundVersion, data?.current_version)
+          : words.runningVersion(boundVersion))
+        : absenceNode(resolveLiveBoundVersionAbsence(data))),
+    },
+  ];
+  if (hasVerifiedRunIdentity(data)) {
+    list.push({
+      key: "lead-result",
+      label: labelOf("runResult"),
+      hint: "runResult",
+      sig: JSON.stringify([data.outcome ?? "", data.settlement ?? ""]),
+      build: () => plainResultNode(data),
+    });
+  }
+  return list;
+}
+
+/* Details opens by itself for damaged, uncertain or unavailable evidence, or a bound version that differs from the current one. */
+function liveDetailsNeedOpen(data) {
+  const stateVal = typeof data?.state === "string" && data.state.trim() ? data.state : "uncertain";
+  if (stateVal === "uncertain" || isEvidenceTrouble(data?.evidence) || isEvidenceTrouble(data?.graph?.evidence)) return true;
+  if (data?.run && isAbsenceObject(data.run) && data.run.absence === "evidence unavailable") return true;
+  const bound = liveBoundVersion(data);
+  return Boolean(bound && data?.current_version && bound !== data.current_version);
 }
 
 function liveBannerTitle(stateVal, hasRun) {
@@ -2307,8 +2466,8 @@ function syncSteeringSlot(steeringSlot, steering, prevSig) {
   return nextSig;
 }
 
-function syncFactsGrid(factsEl, factNodesMap, factOrderRef, data) {
-  const nextFacts = buildLiveFactsList(data);
+function syncFactsGrid(factsEl, factNodesMap, factOrderRef, data, buildList = buildLiveFactsList) {
+  const nextFacts = buildList(data);
   const diff = planKeyedDiff(factOrderRef.order, nextFacts, (f) => f.key);
   for (const k of diff.removedKeys) {
     const entry = factNodesMap.get(k);
@@ -2327,7 +2486,7 @@ function syncFactsGrid(factsEl, factNodesMap, factOrderRef, data) {
   }
   const newBoxes = [];
   for (const added of diff.added) {
-    const box = factItem(added.item.label, added.item.build());
+    const box = factItem(added.item.label, added.item.build(), added.item.hint);
     const dd = box.querySelector("dd") || box.children[1];
     factNodesMap.set(added.key, { box, dd, sig: added.item.sig });
     newBoxes.push(box);
@@ -2366,6 +2525,9 @@ function mountOrPatchLiveView(data, transition, stale) {
     const announcer = el("div", undefined, { class: "sr-only", "aria-live": "polite" });
     const stateBanner = banner(stateVal, undefined, liveBannerTitle(stateVal, hasRun), data?.reason);
     const blockerSlot = el("div");
+    const leadEl = el("dl", undefined, { class: "row" });
+    const leadNodesMap = new Map();
+    const leadOrderRef = { order: [] };
     const factsEl = el("dl", undefined, { class: "row" });
     const factNodesMap = new Map();
     const factOrderRef = { order: [] };
@@ -2375,7 +2537,10 @@ function mountOrPatchLiveView(data, transition, stale) {
 
     const staleSig = syncStaleSlot(staleSlot, stale, null);
     const blockerSig = syncBlockerSlot(blockerSlot, data?.launch_blocker, null);
+    syncFactsGrid(leadEl, leadNodesMap, leadOrderRef, data, buildLiveLeadList);
     syncFactsGrid(factsEl, factNodesMap, factOrderRef, data);
+    const detailsNeeded = liveDetailsNeedOpen(data);
+    const detailsEl = detailsDisclosure("Run evidence", [factsEl], detailsNeeded);
     const headSig = syncHeadSlot(headSlot, data?.head_status, null);
     const steeringSig = syncSteeringSlot(steeringSlot, data?.steering, null);
 
@@ -2393,7 +2558,7 @@ function mountOrPatchLiveView(data, transition, stale) {
       graphSlot.append(banner(graphFallback.pillKey, undefined, "Run graph", graphFallback.reason));
     }
 
-    dom.content.replaceChildren(staleSlot, announcer, stateBanner, blockerSlot, factsEl, headSlot, steeringSlot, graphSlot);
+    dom.content.replaceChildren(staleSlot, announcer, stateBanner, blockerSlot, leadEl, detailsEl, headSlot, steeringSlot, graphSlot);
     if (transition?.mode === "next-run") {
       setTextIfChanged(announcer, `Switched to run ${data.run?.run_id || "unknown"} (${stateVal}).`);
     }
@@ -2408,9 +2573,14 @@ function mountOrPatchLiveView(data, transition, stale) {
       stateBanner,
       blockerSlot,
       blockerSig,
+      leadEl,
+      leadNodesMap,
+      leadOrderRef,
       factsEl,
       factNodesMap,
       factOrderRef,
+      detailsEl,
+      detailsNeeded,
       headSlot,
       headSig,
       steeringSlot,
@@ -2427,7 +2597,12 @@ function mountOrPatchLiveView(data, transition, stale) {
   ld.staleSig = syncStaleSlot(ld.staleSlot, stale, ld.staleSig);
   updateLiveStateBannerEl(ld.stateBanner, stateVal, hasRun, data?.reason);
   ld.blockerSig = syncBlockerSlot(ld.blockerSlot, data?.launch_blocker, ld.blockerSig);
+  syncFactsGrid(ld.leadEl, ld.leadNodesMap, ld.leadOrderRef, data, buildLiveLeadList);
   syncFactsGrid(ld.factsEl, ld.factNodesMap, ld.factOrderRef, data);
+  /* Open Details when trouble first appears; afterwards the operator's own open/closed choice survives the poll. */
+  const detailsNeeded = liveDetailsNeedOpen(data);
+  if (detailsNeeded && !ld.detailsNeeded) setDetailsOpen(ld.detailsEl, true);
+  ld.detailsNeeded = detailsNeeded;
   ld.headSig = syncHeadSlot(ld.headSlot, data?.head_status, ld.headSig);
   ld.steeringSig = syncSteeringSlot(ld.steeringSlot, data?.steering, ld.steeringSig);
 
@@ -2481,11 +2656,15 @@ function renderLiveView(container, data) {
   if (data?.launch_blocker && typeof data.launch_blocker === "object") {
     container.append(banner("blocked", "Launch blocker", `Queue head blocked (${data.launch_blocker.kind || "unknown"})`, data.launch_blocker.explanation));
   }
+  const lead = el("dl", undefined, { class: "row" });
+  for (const f of buildLiveLeadList(data)) {
+    lead.append(factItem(f.label, f.build(), f.hint));
+  }
   const facts = el("dl", undefined, { class: "row" });
   for (const f of buildLiveFactsList(data)) {
     facts.append(factItem(f.label, f.build()));
   }
-  container.append(facts);
+  container.append(lead, detailsDisclosure("Run evidence", [facts], liveDetailsNeedOpen(data)));
   const headBlock = renderHeadStatusBlock(data?.head_status);
   if (headBlock) container.append(headBlock);
   container.append(renderSteeringNotesSection(data?.steering));
@@ -2657,6 +2836,16 @@ function renderInspectNodeCard(node, isTarget) {
   return card;
 }
 
+/* Details opens by itself for damaged, uncertain or unavailable inspection evidence. */
+function inspectDetailsNeedOpen(data, curVer, cap) {
+  if (isEvidenceTrouble(resolveInspectOverallEvidence(data)) || curVer?.evidence === "unavailable") return true;
+  if (data.damaged_records && data.damaged_records.count > 0) return true;
+  if (isAbsenceObject(cap) && cap.absence === "evidence unavailable") return true;
+  if (Array.isArray(data.versions) && data.versions.some((v) => v?.evidence === "unavailable")) return true;
+  const def = data.definition;
+  return !def || def.evidence === "unavailable" || (isAbsenceObject(def) && def.absence === "evidence unavailable");
+}
+
 function renderInspectView(container, data) {
   if (data?.evidence === "unavailable" && !data?.attention_summary) {
     container.append(banner("unavailable", "Evidence unavailable", "Factory inspection unavailable", data.explanation));
@@ -2679,27 +2868,35 @@ function renderInspectView(container, data) {
   const stopVal = resolveStopStateValue(stop);
   const topFacts = el("dl", undefined, { class: "row" });
   topFacts.append(
-    factItem("Factory name", summary.name || data.name),
-    factItem("Management state", statusPill(mgmt?.state)),
-    factItem("Stop state", stopVal.kind === "absence" ? absenceNode(stopVal.value) : statusPill(stopVal.value)),
-    factItem("Current version", curVer?.evidence === "unavailable" ? absenceNode(curVer) : (curVer?.version || data.current_version)),
-    factItem("Inspected version", data.inspected_version),
-    factItem("Overall evidence", statusPill(resolveInspectOverallEvidence(data))),
+    factItem(labelOf("factoryName"), summary.name || data.name, "factoryName"),
+    factItem(labelOf("management"), statusPill(mgmt?.state), "management"),
+    factItem(labelOf("stopState"), stopVal.kind === "absence" ? absenceNode(stopVal.value) : statusPill(stopVal.value), "stopState"),
+    factItem(labelOf("evidence"), statusPill(resolveInspectOverallEvidence(data)), "evidence"),
   );
+  const identityFacts = el("dl", undefined, { class: "row" });
+  identityFacts.append(
+    factItem(legacyLabelOf("currentVersion"), curVer?.evidence === "unavailable" ? absenceNode(curVer) : (curVer?.version || data.current_version), "currentVersion"),
+    factItem("Inspected version", data.inspected_version),
+  );
+  const inspectDetailNodes = [identityFacts];
   attnBody.append(topFacts);
   if (mgmt?.explanation) attnBody.append(el("p", mgmt.explanation));
   if (stop?.explanation && !isAbsenceObject(stop)) attnBody.append(el("p", stop.explanation));
 
   if (cap && !isAbsenceObject(cap)) {
     const holdDisplay = resolveBlockingHoldDisplay(cap.blocking_hold);
+    const capLead = el("dl", undefined, { class: "row" });
+    capLead.append(
+      factItem(labelOf("queueRoom"), isAbsenceObject(cap.queue) ? absenceNode(cap.queue) : `${cap.queue_used ?? "Unknown"} of ${cap.queue_limit ?? "Unknown"}`, "queueRoom"),
+    );
+    attnBody.append(capLead);
     const capFacts = el("dl", undefined, { class: "row" });
     capFacts.append(
-      factItem("Queue capacity", isAbsenceObject(cap.queue) ? absenceNode(cap.queue) : `${cap.queue_used ?? "Unknown"} of ${cap.queue_limit ?? "Unknown"}`),
       factItem("Factory run slot", statusPill(cap.factory_slot?.state)),
       factItem("Checkout slot", statusPill(cap.checkout_slot?.state)),
       factItem("Blocking hold", holdDisplay.kind === "absence" ? absenceNode(holdDisplay.value) : holdDisplay.text),
     );
-    attnBody.append(capFacts);
+    inspectDetailNodes.push(capFacts);
   } else if (cap) {
     attnBody.append(absenceNode(cap));
   }
@@ -2734,6 +2931,8 @@ function renderInspectView(container, data) {
   }
   attnSec.append(attnBody);
   container.append(attnSec);
+  const inspectDetailsSlot = el("div");
+  container.append(inspectDetailsSlot);
   container.append(renderSteeringNotesSection(data.steering));
 
   /* Target node banner if query targeted a specific node/factory */
@@ -2791,7 +2990,7 @@ function renderInspectView(container, data) {
     });
     verBody.append(form);
 
-    verBody.append(buildTable("Retained definition versions", ["Version", "Flags", "Restore provenance", "Digest", "Created at", "Evidence"], data.versions.map((v) => {
+    inspectDetailNodes.push(buildTable("Retained definition versions", ["Version", "Flags", "Restore provenance", "Digest", "Created at", "Evidence"], data.versions.map((v) => {
       const flags = [];
       if (v.current) flags.push("current");
       if (v.inspected) flags.push("inspected");
@@ -2824,7 +3023,7 @@ function renderInspectView(container, data) {
       factItem("Topology", def.topology),
       factItem("Restore provenance", defRestored.kind === "absence" ? absenceNode(defRestored.value) : defRestored.text),
     );
-    defBody.append(defFacts);
+    inspectDetailNodes.push(defFacts);
     if (Array.isArray(def.nodes)) {
       const targetId = data.target_node?.verified && data.target_node?.node ? data.target_node.node.id : "";
       for (const n of def.nodes) {
@@ -2863,9 +3062,6 @@ function renderInspectView(container, data) {
   /* 5. Operation & evidence summary */
   if (data.operation_evidence) {
     const oe = data.operation_evidence;
-    const oeSec = el("section", undefined, { class: "card" });
-    const oeBody = el("div", undefined, { class: "card-content" });
-    oeBody.append(el("h3", "Operation & evidence summary", { class: "card-title" }));
     const rows = [
       ["Launch attempts", oe.attempts],
       ["Input admission", oe.admission],
@@ -2879,10 +3075,10 @@ function renderInspectView(container, data) {
       isAbsenceObject(area) ? absenceNode(area) : (area?.explanation || statusPill(undefined)),
       area?.detail_url ? buildLink(`Open ${getViewLabel(area.detail_view)}`, area.detail_url) : "—",
     ]);
-    oeBody.append(buildTable("Operation and evidence summary links", ["Evidence area", "Summary", "Detail view"], rows));
-    oeSec.append(oeBody);
-    container.append(oeSec);
+    inspectDetailNodes.push(el("h5", "Operation & evidence summary"), buildTable("Operation and evidence summary links", ["Evidence area", "Summary", "Detail view"], rows));
   }
+
+  inspectDetailsSlot.append(detailsDisclosure("Inspection evidence", inspectDetailNodes, inspectDetailsNeedOpen(data, curVer, cap)));
 
   if (focusAnchor) {
     const targetEl = document.getElementById(focusAnchor);
@@ -2917,7 +3113,32 @@ function renderQueueView(container, data) {
     return;
   }
 
-  container.append(buildTable(
+  const currentVersion = typeof selectedFactoryRecord()?.current_version === "string" ? selectedFactoryRecord().current_version : "";
+  const lead = el("ul", undefined, { class: "collection" });
+  lead.setAttribute("aria-label", `${labelOf("queueEntry")}s in run order`);
+  for (const r of rows) {
+    const item = el("li", undefined, { class: "collection-item" });
+    item.append(
+      el("strong", `#${r.queue_position ?? "?"} `),
+      el("code", r.reference || r.input_id),
+      document.createTextNode(" "),
+      r.bound_version ? document.createTextNode(`${LABELS.values.needsVersion(r.bound_version)} `) : unconfirmedNode(),
+      document.createTextNode(" "),
+      statusPill(r.disposition),
+    );
+    if (r.is_head) item.append(document.createTextNode(" "), statusPill("queued", "Queue head"));
+    if (r.uncertain === true) item.append(document.createTextNode(" "), statusPill("uncertain", "Uncertain"));
+    item.append(document.createTextNode(" "), buildLink(`Receipt for ${r.reference}`, r.receipt_url));
+    lead.append(item);
+  }
+  container.append(el("p", `${labelOf("queueEntry")}s: ${hintText("queueEntry")}`, { class: "grey-text text-darken-3" }), lead);
+  const queueNeedsOpen = isEvidenceTrouble(ev)
+    || rows.some((r) => r.uncertain === true || r.bound_version_evidence === "unavailable" || (currentVersion && r.bound_version && r.bound_version !== currentVersion));
+  container.append(detailsDisclosure("Queue evidence", [queueEvidenceTable(rows, activeFilter, data)], queueNeedsOpen));
+}
+
+function queueEvidenceTable(rows, activeFilter, data) {
+  return (buildTable(
     `FIFO queue entries (${activeFilter} filter, total admitted: ${data.total_count ?? rows.length})`,
     ["Position", "Submission reference", "Bound version", "Disposition", "Uncertainty", "Accepted at", "Head", "Receipt"],
     rows.map((r) => {
@@ -2945,7 +3166,7 @@ function renderQueueView(container, data) {
 
 function renderReceiptsView(container, data, errorInfo) {
   appendDeletedBannerIfPresent(container, data, selectedFactoryRecord());
-  container.append(banner("info", "Read-only receipt", "Receipt evidence is not a run report.", "Receipts document input admission, bound version, disposition, and launch attempt state only."));
+  const receiptNote = banner("info", "Read-only receipt", "Receipt evidence is not a run report.", "Receipts document input admission, bound version, disposition, and launch attempt state only.");
 
   const form = el("form", undefined, { class: "row" });
   const field = el("div", undefined, { class: "input-field col s12 m8" });
@@ -2978,35 +3199,41 @@ function renderReceiptsView(container, data, errorInfo) {
     return;
   }
 
+  const lead = el("dl", undefined, { class: "row" });
+  lead.append(
+    factItem(labelOf("receipt"), el("code", data.reference), "receipt"),
+    factItem(labelOf("queueStatus"), statusPill(data.disposition), "queueStatus"),
+    factItem(labelOf("boundVersion"), data.bound_version ? LABELS.values.needsVersion(data.bound_version) : unconfirmedNode(), "boundVersion"),
+  );
+  container.append(lead);
   const facts = el("dl", undefined, { class: "row" });
   facts.append(
     factItem("Submission reference", el("code", data.reference)),
     factItem("Input ID", el("code", data.input_id)),
     factItem("Queue position", data.queue_position),
     factItem("Accepted at", data.accepted_at),
-    factItem("Bound version", el("code", data.bound_version)),
-    factItem("Current version", isAbsenceObject(data.current_version) ? absenceNode(data.current_version) : el("code", data.current_version)),
+    factItem(legacyLabelOf("boundVersion"), el("code", data.bound_version)),
+    factItem(legacyLabelOf("currentVersion"), isAbsenceObject(data.current_version) ? absenceNode(data.current_version) : el("code", data.current_version)),
     factItem("Disposition", statusPill(data.disposition)),
     factItem("Disposition details", data.disposition_explanation),
   );
-  container.append(facts);
+  const receiptDetailNodes = [receiptNote, facts];
 
-  const attSec = el("section", undefined, { class: "card" });
-  const attBody = el("div", undefined, { class: "card-content" });
-  attBody.append(el("h3", "Recorded launch attempt", { class: "card-title" }));
   const att = data.attempt;
+  const attBody = el("div");
+  attBody.append(el("h5", legacyLabelOf("receiptAttempt")));
   if (!att || isAbsenceObject(att)) {
     attBody.append(absenceNode(att || { absence: "evidence unavailable", explanation: "Attempt evidence unavailable." }));
   } else {
     if (att.uncertain) {
-      attBody.append(banner("uncertain", "Uncertain", "Attempt evidence is uncertain", att.state_explanation));
+      container.append(banner("uncertain", "Uncertain", "Attempt evidence is uncertain", att.state_explanation));
     }
     const af = el("dl", undefined, { class: "row" });
     af.append(
       factItem("Attempt ID", el("code", att.attempt_id)),
       factItem("Attempt state", statusPill(att.state)),
       factItem("State explanation", att.state_explanation),
-      factItem("Bound version", el("code", att.bound_version)),
+      factItem(legacyLabelOf("boundVersion"), el("code", att.bound_version)),
       factItem("Task ID", el("code", att.task_id)),
       factItem("Request ID", el("code", att.request_id)),
       factItem("Release authorized", typeof att.release_authorized === "boolean" ? (att.release_authorized ? "Yes" : "No") : statusPill(undefined)),
@@ -3016,8 +3243,13 @@ function renderReceiptsView(container, data, errorInfo) {
     );
     attBody.append(af);
   }
-  attSec.append(attBody);
-  container.append(attSec);
+  receiptDetailNodes.push(attBody);
+  const currentOfRecord = isAbsenceObject(data.current_version) ? "" : data.current_version;
+  const receiptNeedsOpen = Boolean(att && !isAbsenceObject(att) && att.uncertain)
+    || !att || att.absence === "evidence unavailable"
+    || (isAbsenceObject(data.current_version) && data.current_version.absence === "evidence unavailable")
+    || Boolean(data.bound_version && currentOfRecord && data.bound_version !== currentOfRecord);
+  container.append(detailsDisclosure("Receipt evidence", receiptDetailNodes, receiptNeedsOpen));
 }
 
 function renderRequestsView(container, data) {
@@ -3053,6 +3285,14 @@ function renderRequestsView(container, data) {
     qWrap.append(el("strong", "Question: "), isAbsenceObject(r.question) ? absenceNode(r.question) : renderValue(r.question));
     cardBody.append(qWrap);
 
+    const answerWords = LABELS.values;
+    const answerText = r.response_recorded === true
+      ? (r.response_consumed === true ? answerWords.answerUsed : answerWords.answerRecorded)
+      : (r.response_recorded === false ? answerWords.answerWaiting : null);
+    const leadFacts = el("dl", undefined, { class: "row" });
+    leadFacts.append(factItem(labelOf("requestStatus"), answerText ? document.createTextNode(answerText) : unconfirmedNode(), "requestStatus"));
+    cardBody.append(leadFacts);
+
     const facts = el("dl", undefined, { class: "row" });
     facts.append(
       factItem("Node", isAbsenceObject(r.node_id) ? absenceNode(r.node_id) : (r.node_id ? el("code", r.node_id) : statusPill(undefined))),
@@ -3073,8 +3313,6 @@ function renderRequestsView(container, data) {
         ? `${r.reconciliation}${r.reconciliation_explanation ? ` — ${r.reconciliation_explanation}` : ""}`
         : statusPill(undefined)),
     );
-    cardBody.append(facts);
-
     const choicesDiv = el("div", undefined, { class: "section" });
     choicesDiv.append(el("strong", "Choices: "));
     if (isAbsenceObject(r.choices)) {
@@ -3092,9 +3330,6 @@ function renderRequestsView(container, data) {
     }
     cardBody.append(choicesDiv);
 
-    const opt = el("details", undefined, { class: "collapsible" });
-    opt.append(el("summary", "Optional request provenance, verdict, admissions & risk lane", { class: "collapsible-header" }));
-    const optBody = el("div", undefined, { class: "collapsible-body" });
     const of = el("dl", undefined, { class: "row" });
     of.append(
       factItem("State explanation", r.state_explanation),
@@ -3120,9 +3355,9 @@ function renderRequestsView(container, data) {
         })()
         : `${r.risk_lane.lane} (${r.risk_lane.requirement}, scope: ${r.risk_lane.scope})`));
     }
-    optBody.append(of);
-    opt.append(optBody);
-    cardBody.append(opt);
+    const requestNeedsOpen = r.uncertain === true
+      || [r.question, r.node_id, r.node_attempt_id, r.response_recorded, r.response_consumed, r.choices, r.admissions].some((v) => isAbsenceObject(v) && v.absence === "evidence unavailable");
+    cardBody.append(detailsDisclosure("Request evidence and provenance", [facts, of], requestNeedsOpen));
     card.append(cardBody);
     container.append(card);
   }
@@ -3131,7 +3366,8 @@ function renderRequestsView(container, data) {
 function renderProposalsView(container, data) {
   appendDeletedBannerIfPresent(container, data);
   const propEv = resolveSnapshotEvidence(data);
-  container.append(banner("info", "Not active constraints", data?.note || "Proposals are not the active constraints file.", "Reviewing, confirming, retiring, or resolving proposal conflicts stays in Pi."));
+  const notActiveNote = banner("info", "Not active constraints", data?.note || "Proposals are not the active constraints file.", "Reviewing, confirming, retiring, or resolving proposal conflicts stays in Pi.");
+  container.append(el("h3", `${labelOf("proposal")}s (not active yet)`));
   container.append(banner(
     propEv,
     undefined,
@@ -3143,10 +3379,26 @@ function renderProposalsView(container, data) {
   if (!recs.length) {
     const emptyInfo = resolveEmptyCollectionBanner(data, propEv, "No proposals recorded.");
     container.append(banner(emptyInfo.pillKey, undefined, "Proposal records", emptyInfo.reason));
+    container.append(detailsDisclosure("Proposal evidence", [notActiveNote], isEvidenceTrouble(propEv)));
     return;
   }
 
-  container.append(buildTable(
+  const lead = el("ul", undefined, { class: "collection" });
+  for (const p of recs) {
+    const item = el("li", undefined, { class: "collection-item" });
+    const verif = resolveBooleanVerification(p.uncertain);
+    item.append(el("span", p.text), document.createTextNode(" "), statusPill(p.outcome));
+    if (p.uncertain === true) item.append(document.createTextNode(" "), statusPill(verif.status, verif.label));
+    lead.append(item);
+  }
+  container.append(el("p", hintText("proposal"), { class: "grey-text text-darken-3" }), lead);
+  const proposalsNeedOpen = isEvidenceTrouble(propEv)
+    || recs.some((p) => p.uncertain === true || (isAbsenceObject(p.file_sync_state) && p.file_sync_state.absence === "evidence unavailable"));
+  container.append(detailsDisclosure("Proposal evidence", [notActiveNote, proposalsEvidenceTable(recs)], proposalsNeedOpen));
+}
+
+function proposalsEvidenceTable(recs) {
+  return (buildTable(
     "Learned constraint proposals (not the active constraints file)",
     ["Proposal", "Action & IDs", "Text", "Provenance", "Outcome", "File sync state", "Uncertainty"],
     recs.map((p) => {
@@ -3302,15 +3554,36 @@ function renderMetricsView(container, data) {
     return;
   }
 
-  container.append(banner(
+  const metricsNote = banner(
     "info",
     "Read-only summary",
     "Shared telemetry projection",
     "Matches /factory metrics --json. No currency cost is stored, and speed/cost numbers are withheld when no quality metric is available.",
-  ));
+  );
 
   const m = data.metrics || {};
   const withheld = data.speed_and_cost_withheld === true;
+
+  const leadFacts = el("dl", undefined, { class: "row" });
+  const cycle = m.cycle_time;
+  const firstPass = m.first_pass_approval_rate;
+  if (!withheld) {
+    leadFacts.append(factItem(labelOf("metricCycle"), cycle?.available && cycle.value
+      ? `${formatMetricsDurationMs(cycle.value.mean_ms)} (${cycle.sample_size} ${cycle.sample_size === 1 ? "run" : "runs"})`
+      : unconfirmedNode(), "metricCycle"));
+  }
+  leadFacts.append(
+    factItem(labelOf("metricFirstPass"), firstPass?.available && typeof firstPass.value === "number"
+      ? `${(firstPass.value * 100).toFixed(1)}%`
+      : unconfirmedNode(), "metricFirstPass"),
+    factItem(labelOf("metricOutcomes"), data.outcomes?.available
+      ? (data.outcomes.coverage_label || `${data.outcomes.settled_count ?? 0} settled, ${data.outcomes.with_outcome_count ?? 0} with outcome`)
+      : unconfirmedNode(), "metricOutcomes"),
+  );
+  if (withheld) {
+    container.append(el("p", "Speed and cost figures are withheld until a quality metric is available."));
+  }
+  container.append(leadFacts);
 
   // Store-only metrics summary card
   const storeCard = el("section", undefined, { class: "card metrics-summary-card", "aria-label": "Factory metrics summary" });
@@ -3434,7 +3707,10 @@ function renderMetricsView(container, data) {
   }
   storeContent.append(outcomeSection);
   storeCard.append(storeContent);
-  container.append(storeCard);
+  const metricList = Object.values(m).filter((metric) => metric && typeof metric === "object");
+  const metricsNeedOpen = data.outcomes?.available === false
+    || metricList.some((metric) => metric.available === false && (metric.unavailable_count ?? 0) > 0);
+  container.append(detailsDisclosure("Metrics evidence", [metricsNote, storeCard], metricsNeedOpen));
 }
 
 function render(view, data, errorInfo) {

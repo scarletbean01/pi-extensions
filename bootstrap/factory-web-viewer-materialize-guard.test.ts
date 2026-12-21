@@ -1594,7 +1594,11 @@ test("Materialize Slice 2 components: chips, card-panel banners, cards, dl.row f
 			// 2. Live Graph: card-panel banners (including Stale), dl.row + div.col s12 m6 l4, node selection & collapsible details
 			const appLive = bootShellApp(viewer.url, safeCode, appCode, "?factory=fac_1&view=live", async (url) => jsonResp(200, fixtures[url] ?? {}));
 			await flushMicrotasks();
-			const liveFacts = appLive.content.querySelector("dl");
+			const liveLead = appLive.content.querySelector("dl");
+			assert.ok(liveLead && liveLead.classList.contains("row"), "Live Graph leads with a plain dl.row summary");
+			const liveEvidence = appLive.content.querySelector("details");
+			assert.ok(liveEvidence && liveEvidence.classList.contains("collapsible"), "Live Graph keeps its identifier and evidence facts in a native Details disclosure");
+			const liveFacts = liveEvidence.querySelector("dl");
 			assert.ok(liveFacts && liveFacts.classList.contains("row"));
 			const factCols = liveFacts.children.filter((c): c is FakeElement => c instanceof FakeElement);
 			assert.ok(factCols.length >= 5);
@@ -1964,6 +1968,231 @@ test("Slice 3: every .chip and .card-panel across all seven views carries a tone
 				.find((a) => a.textContent === longNodeId);
 			assert.ok(depLink, "Node link inside ul.collection must render");
 			assert.equal(depLink.classList.contains("mono"), true, "Node link inside ul.collection must carry .mono to wrap");
+		},
+	);
+});
+
+/* Ticket 02 (viewer-operator-ux): one label table and a native "Details" disclosure on every existing view. */
+test("Plain labels lead every view, with identifiers and evidence under a closed Details that opens itself for trouble", async (t) => {
+	const { root, statePath, coordinationPath } = emptyViewerDb(t);
+	await verifyReadOnlyViewer(
+		{ stateDirs: root, viewerOptions: { statePath, coordinationPath, host: "127.0.0.1", port: 0 } },
+		async (viewer) => {
+			const [safeCode, appCode] = await Promise.all([
+				fetch(`${viewer.url}/safe.js`).then((r) => r.text()),
+				fetch(`${viewer.url}/app.js`).then((r) => r.text()),
+			]);
+			const factory = { factory_id: "fac_1", name: "Alpha", current_version: "v2", management: "managed" };
+			const liveBase = (extra: Record<string, unknown> = {}, bound = "v2") => ({
+				factory_id: "fac_1",
+				current_version: "v2",
+				checked_at: "2026-12-21T12:00:00Z",
+				state: "ended",
+				reason: "Done",
+				run: { run_id: "run-1", attempt_id: "att-1", bound_version: bound },
+				outcome: "succeeded",
+				settlement: "settled",
+				capacity_release: "released",
+				graph: { evidence: "available", bound_version: bound, topology: "graph", nodes: [{ id: "left", kind: "agent", status: "succeeded" }], edges: [] },
+				...extra,
+			});
+			const boot = async (search: string, fixtures: Record<string, unknown>) => {
+				const app = bootShellApp(viewer.url, safeCode, appCode, search, async (url) => {
+					if (url === "/api/factories") return jsonResp(200, [factory]);
+					return jsonResp(200, fixtures[url] ?? {});
+				});
+				await flushMicrotasks();
+				return app;
+			};
+			const viewDetails = (root: FakeElement) => root.querySelectorAll("details").filter((d) => d.querySelector("summary")?.textContent === "Details");
+			const isOpen = (d: FakeElement) => d.open || d.hasAttribute("open");
+			const assertNativeDetails = (d: FakeElement, label: string) => {
+				assert.equal(d.tagName, "details", `${label}: Details must be a native <details>`);
+				assert.equal(d.querySelector("summary")?.textContent, "Details", `${label}: summary reads Details`);
+				assert.ok(collectAllElements(d).some((c) => c.tagName === "h4"), `${label}: Details carries a real heading`);
+				assert.equal(d.querySelectorAll("button, input, select, a[href]").some((c) => c.tagName !== "a"), false, `${label}: Details adds no controls`);
+			};
+
+			// Live Graph
+			const live = await boot("?factory=fac_1&view=live", { "/api/factories/fac_1/live": liveBase() });
+			assert.match(live.content.textContent, /Running v2/);
+			assert.match(live.content.textContent, /Finished cleanly/);
+			assert.match(live.content.textContent, /\(Glossary: Factory definition version\)/);
+			const [liveDetails] = viewDetails(live.content);
+			assertNativeDetails(liveDetails, "live");
+			assert.equal(isOpen(liveDetails), false, "healthy live Details starts closed");
+			for (const legacy of ["Bound version", "Current version", "Run identity", "Checked at", "Run outcome", "Execution settlement", "Capacity release", "v2 (matches current)"]) {
+				assert.ok(liveDetails.textContent.includes(legacy), `live Details keeps "${legacy}"`);
+			}
+			assert.equal(live.content.textContent.slice(0, live.content.textContent.indexOf("Details")).includes("Execution settlement"), false, "evidence fields are not in the lead");
+
+			// Live: bound version differs, uncertain state, and unconfirmable result all open Details
+			const liveDiffers = await boot("?factory=fac_1&view=live", { "/api/factories/fac_1/live": liveBase({}, "v1") });
+			assert.match(liveDiffers.content.textContent, /Running v1 \(latest is v2\)/);
+			assert.equal(isOpen(viewDetails(liveDiffers.content)[0]), true, "differing bound version opens Details");
+			assert.ok(viewDetails(liveDiffers.content)[0].textContent.includes("differs from current v2"));
+			const liveUncertain = await boot("?factory=fac_1&view=live", { "/api/factories/fac_1/live": liveBase({ state: "uncertain", reason: "Damaged evidence" }) });
+			assert.equal(isOpen(viewDetails(liveUncertain.content)[0]), true, "uncertain live evidence opens Details");
+			const liveNoResult = await boot("?factory=fac_1&view=live", { "/api/factories/fac_1/live": liveBase({ outcome: undefined, settlement: undefined }) });
+			assert.match(liveNoResult.content.textContent, /Can't confirm: data missing/);
+
+			// Live poll: same Details element, open state survives, auto-open fires once when trouble appears
+			const liveEl = viewDetails(live.content)[0];
+			liveEl.open = true;
+			liveEl.setAttribute("open", "");
+			live.context.mountOrPatchLiveView(liveBase({ checked_at: "2026-12-21T12:00:02Z" }), null, null);
+			assert.equal(viewDetails(live.content)[0], liveEl, "poll patches the Details element in place");
+			assert.equal(isOpen(liveEl), true, "operator-opened Details stays open across a poll");
+			liveEl.open = false;
+			liveEl.removeAttribute("open");
+			live.context.mountOrPatchLiveView(liveBase({ checked_at: "2026-12-21T12:00:04Z" }), null, null);
+			assert.equal(isOpen(liveEl), false, "operator-closed Details stays closed across a healthy poll");
+			live.context.mountOrPatchLiveView(liveBase({ checked_at: "2026-12-21T12:00:06Z" }, "v1"), null, null);
+			assert.equal(viewDetails(live.content)[0], liveEl);
+			assert.equal(isOpen(liveEl), true, "Details opens by itself when the bound version starts to differ");
+			liveEl.open = false;
+			liveEl.removeAttribute("open");
+			live.context.mountOrPatchLiveView(liveBase({ checked_at: "2026-12-21T12:00:08Z" }, "v1"), null, null);
+			assert.equal(isOpen(liveEl), false, "persisting trouble does not re-open Details the operator closed");
+			assert.match(live.content.textContent, /Running v1 \(latest is v2\)/);
+
+			// Inspect
+			const inspectBase = (extra: Record<string, unknown> = {}) => ({
+				factory_id: "fac_1",
+				current_version: "v2",
+				inspected_version: "v2",
+				evidence: "available",
+				attention_summary: { name: "Alpha", management: { state: "managed" }, stop_state: { state: "active" }, current_version: { version: "v2" } },
+				versions: [{ version: "v2", current: true, inspected: true, restored_from: { absence: "not applicable" }, digest: "abcdef0123456789abcd", created_at: "t0", evidence: "available" }],
+				definition: { version: "v2", topology: "graph", restored_from: { absence: "not applicable" }, nodes: [] },
+				operation_evidence: { attempts: { explanation: "none" }, admission: { explanation: "none" }, bound_versions: { explanation: "none" }, capacity: { explanation: "none" }, requests: { explanation: "none" }, proposals: { explanation: "none" }, attention: { explanation: "none" } },
+				...extra,
+			});
+			const inspect = await boot("?factory=fac_1&view=inspect", { "/api/factories/fac_1/inspect": inspectBase() });
+			const [inspectDetails] = viewDetails(inspect.content);
+			assertNativeDetails(inspectDetails, "inspect");
+			assert.equal(isOpen(inspectDetails), false);
+			for (const legacy of ["Current version", "Inspected version", "Retained definition versions", "Operation & evidence summary", "Restore provenance"]) {
+				assert.ok(inspectDetails.textContent.includes(legacy), `inspect Details keeps "${legacy}"`);
+			}
+			assert.match(inspect.content.textContent, /\(Glossary: Software factory\)/);
+			const inspectDamaged = await boot("?factory=fac_1&view=inspect", { "/api/factories/fac_1/inspect": inspectBase({ damaged_records: { count: 1, explanation: "A record is damaged", items: [{ scope: "version", version: "v1", absence: "evidence unavailable", explanation: "Damaged" }] } }) });
+			assert.equal(isOpen(viewDetails(inspectDamaged.content)[0]), true, "damaged inspect records open Details");
+
+			// Queue
+			const queueBase = (bound: string, extra: Record<string, unknown> = {}) => ({
+				factory_id: "fac_1",
+				filter: "open",
+				evidence: "available",
+				explanation: "Open queue",
+				entries: [{ queue_position: 1, reference: "ref-1", input_id: "in-1", bound_version: bound, disposition: "queued", disposition_explanation: "Waiting", uncertain: false, accepted_at: "t0", is_head: true, receipt_url: "/?factory=fac_1&view=receipts&reference=ref-1", ...extra }],
+			});
+			const queue = await boot("?factory=fac_1&view=queue", { "/api/factories/fac_1/queue?filter=open": queueBase("v2") });
+			const [queueDetails] = viewDetails(queue.content);
+			assertNativeDetails(queueDetails, "queue");
+			assert.equal(isOpen(queueDetails), false);
+			assert.match(queue.content.textContent, /Runs on v2/);
+			for (const legacy of ["Bound version", "Accepted at", "Uncertainty", "Submission reference"]) {
+				assert.ok(queueDetails.textContent.includes(legacy), `queue Details keeps "${legacy}"`);
+			}
+			const queueDiffers = await boot("?factory=fac_1&view=queue", { "/api/factories/fac_1/queue?filter=open": queueBase("v1") });
+			assert.equal(isOpen(viewDetails(queueDiffers.content)[0]), true, "queue row bound to a non-current version opens Details");
+			const queueUncertain = await boot("?factory=fac_1&view=queue", { "/api/factories/fac_1/queue?filter=open": queueBase("v2", { uncertain: true }) });
+			assert.equal(isOpen(viewDetails(queueUncertain.content)[0]), true, "uncertain queue entry opens Details");
+
+			// Receipts
+			const receiptBase = (att: Record<string, unknown>, bound = "v2") => ({
+				type: "receipt", factory_id: "fac_1", reference: "ref-1", input_id: "in-1", queue_position: 1, accepted_at: "t0",
+				bound_version: bound, current_version: "v2", disposition: "queued", disposition_explanation: "Waiting",
+				attempt: { attempt_id: "att-1", state: "released", state_explanation: "Released", bound_version: bound, task_id: "task-1", request_id: "req-1", release_authorized: true, release_authorized_at: "t0", created_at: "t0", updated_at: "t1", uncertain: false, ...att },
+			});
+			const receipts = await boot("?factory=fac_1&view=receipts&reference=ref-1", { "/api/factories/fac_1/receipts?reference=ref-1": receiptBase({}) });
+			const [receiptDetails] = viewDetails(receipts.content);
+			assertNativeDetails(receiptDetails, "receipts");
+			assert.equal(isOpen(receiptDetails), false);
+			assert.ok(receiptDetails.textContent.includes("Receipt evidence is not a run report."), "the not-a-run-report note lives in Details");
+			assert.ok(receiptDetails.textContent.includes("Recorded launch attempt"));
+			const receiptLead = receipts.content.textContent.slice(0, receipts.content.textContent.indexOf("Receipt evidence"));
+			assert.match(receiptLead, /Runs on v2/);
+			const receiptUncertain = await boot("?factory=fac_1&view=receipts&reference=ref-1", { "/api/factories/fac_1/receipts?reference=ref-1": receiptBase({ uncertain: true }) });
+			assert.equal(isOpen(viewDetails(receiptUncertain.content)[0]), true, "uncertain attempt opens Details");
+			assert.ok(receiptUncertain.content.querySelectorAll(".card-panel").some((p) => p.textContent.includes("Attempt evidence is uncertain")), "uncertain attempt banner stays in the lead");
+			const receiptDiffers = await boot("?factory=fac_1&view=receipts&reference=ref-1", { "/api/factories/fac_1/receipts?reference=ref-1": receiptBase({}, "v1") });
+			assert.equal(isOpen(viewDetails(receiptDiffers.content)[0]), true, "receipt bound to a non-current version opens Details");
+
+			// Requests
+			const requestsBase = (extra: Record<string, unknown> = {}) => ({
+				factory_id: "fac_1", evidence: "available", explanation: "Requests",
+				records: [{ request_id: "req-1", kind: "direction", state: "pending", uncertain: false, question: "Proceed?", node_id: "left", node_attempt_id: "left.1", response_recorded: false, response_consumed: false, reconciliation: "pending", choices: [{ choice_id: "ok", label: "OK", route: "approve" }], ...extra }],
+			});
+			const requests = await boot("?factory=fac_1&view=requests", { "/api/factories/fac_1/requests": requestsBase() });
+			const [requestDetails] = viewDetails(requests.content);
+			assertNativeDetails(requestDetails, "requests");
+			assert.equal(isOpen(requestDetails), false);
+			assert.match(requests.content.textContent, /Waiting for an answer/);
+			for (const legacy of ["Node attempt", "Response recorded", "Response consumed", "Reconciliation"]) {
+				assert.ok(requestDetails.textContent.includes(legacy), `request Details keeps "${legacy}"`);
+			}
+			const requestUncertain = await boot("?factory=fac_1&view=requests", { "/api/factories/fac_1/requests": requestsBase({ uncertain: true, uncertainty: "Unsure" }) });
+			assert.equal(isOpen(viewDetails(requestUncertain.content)[0]), true, "uncertain request opens Details");
+			const requestUnavailable = await boot("?factory=fac_1&view=requests", { "/api/factories/fac_1/requests": requestsBase({ response_recorded: { absence: "evidence unavailable", explanation: "Gone" } }) });
+			assert.match(requestUnavailable.content.textContent, /Can't confirm: data missing/);
+			assert.equal(isOpen(viewDetails(requestUnavailable.content)[0]), true, "unavailable request evidence opens Details");
+
+			// Proposals
+			const proposalsBase = (extra: Record<string, unknown> = {}) => ({
+				factory_id: "fac_1", evidence: "available", explanation: "Proposals",
+				records: [{ proposal_id: "prop-1", action: "add", reference: "ref-1", text: "Prefer small commits", provenance: { source: "agent", run_id: "r1", attempt_id: "a1", evidence_ref: "e1" }, outcome: "pending", outcome_explanation: "Pending", file_sync_state: { absence: "not applicable" }, uncertain: false, ...extra }],
+			});
+			const proposals = await boot("?factory=fac_1&view=proposals", { "/api/factories/fac_1/proposals": proposalsBase() });
+			const [proposalDetails] = viewDetails(proposals.content);
+			assertNativeDetails(proposalDetails, "proposals");
+			assert.equal(isOpen(proposalDetails), false);
+			assert.match(proposals.content.textContent, /Proposed rules \(not active yet\)/);
+			assert.ok(proposalDetails.textContent.includes("Not active constraints"), "the not-active note lives in Details");
+			assert.ok(proposalDetails.querySelector("table"), "the full proposals table lives in Details");
+			const proposalUncertain = await boot("?factory=fac_1&view=proposals", { "/api/factories/fac_1/proposals": proposalsBase({ uncertain: true, uncertainty: "Pending write" }) });
+			assert.equal(isOpen(viewDetails(proposalUncertain.content)[0]), true, "uncertain proposal opens Details");
+
+			// Metrics
+			const metricsBase = (firstPass: Record<string, unknown>) => ({
+				report_only: true, schema_version: 1, factory_id: "fac_1", factory_name: "Alpha", generated_at: "2026-12-21T12:00:00.000Z", speed_and_cost_withheld: false,
+				outcomes: { available: true, settled_count: 2, cleared_count: 0, with_outcome_count: 1, unrecorded_count: 1, coverage_label: "2 settled, 1 with outcome", by_kind: { merged: 1 }, records: [] },
+				token_ledger: { available: false, usage_unavailable_count: 0, usage_unavailable_by_reason: {} },
+				metrics: {
+					cycle_time: { id: "cycle_time", label: "Cycle time", available: true, value: { mean_ms: 5000, min_ms: 5000, max_ms: 5000, total_ms: 5000 }, sample_size: 1, unavailable_count: 0, unavailable_by_reason: {} },
+					first_pass_approval_rate: { id: "first_pass_approval_rate", label: "First-pass approval rate", available: true, value: 1, numerator: 1, denominator: 1, sample_size: 1, unavailable_count: 0, unavailable_by_reason: {}, ...firstPass },
+				},
+			});
+			const metrics = await boot("?factory=fac_1&view=metrics", { "/api/factories/fac_1/metrics": metricsBase({}) });
+			const [metricsDetails] = viewDetails(metrics.content);
+			assertNativeDetails(metricsDetails, "metrics");
+			assert.equal(isOpen(metricsDetails), false);
+			assert.match(metrics.content.textContent, /Typical cycle time/);
+			assert.match(metrics.content.textContent, /First-pass approval/);
+			assert.ok(metricsDetails.textContent.includes("Matches /factory metrics --json."), "the CLI-match note lives in Details");
+			assert.ok(metricsDetails.querySelector(".metrics-summary-card"), "the metrics tables live in Details");
+			const metricsMissing = await boot("?factory=fac_1&view=metrics", { "/api/factories/fac_1/metrics": metricsBase({ available: false, value: null, unavailable_count: 1, unavailable_by_reason: { session_dir_removed: 1 } }) });
+			assert.equal(isOpen(viewDetails(metricsMissing.content)[0]), true, "unavailable metric evidence opens Details");
+			assert.match(metricsMissing.content.textContent, /Can't confirm: data missing/);
+
+			// Factories
+			const factories = await boot("?view=factories", {});
+			const [factoryDetails] = viewDetails(factories.content);
+			assertNativeDetails(factoryDetails, "factories");
+			assert.equal(isOpen(factoryDetails), false);
+			assert.ok(factoryDetails.textContent.includes("Factory ID"));
+			assert.ok(factories.content.querySelector(".btn")?.textContent.startsWith("Open Live Graph for Alpha"));
+
+			// Typed absences, Stale and Deleted treatments are unchanged beside the new Details
+			const deleted = await boot("?factory=fac_1&view=live", { "/api/factories/fac_1/live": { factory_id: "fac_1", current_version: "v2", deleted: true, deletion: { deleted_at: "2026-12-01T00:00:00Z" }, state: "deleted", reason: "Deleted", run: null, graph: { evidence: "not applicable", absence: "not applicable", explanation: "Deleted" } } });
+			assert.ok(deleted.content.querySelectorAll(".card-panel").some((p) => p.textContent.includes("⊗ Deleted")));
+			assert.match(deleted.content.textContent, /Not applicable/);
+
+			// Every rendered chip and banner keeps its tone class set, and no view gained a control that acts
+			for (const [name, app] of Object.entries({ live, inspect, queue, receipts, requests, proposals, metrics, factories })) {
+				assertEveryChipAndPanelHasToneClassSet(app.content, `labels:${name}`);
+			}
 		},
 	);
 });
