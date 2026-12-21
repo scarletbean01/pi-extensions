@@ -1,0 +1,21 @@
+# 17: Delegate prompts name no Pi tools, with end-to-end prompt tests
+
+**What to build:** Finish what [16](16-delegate-minor-cleanup.md) started. Ticket 16 removed `bootstrap_read_input` from delegate prompts, but the brief that every adapter renders through `formatAuthoritativeBriefWithMeta` still names another Pi bridge tool, and the regression coverage is thin.
+
+**Gap (from the independent review of 16):**
+- `bootstrap/structured-review.ts` (`formatStructuredReviewContractInstructions`, near line 265) tells a structured-review reviewer to "call bootstrap_complete with status \"failure\" and no verdict". Delegate Decision nodes are allowed, so a delegate reviewer gets this text.
+- `bootstrap/contracts.ts` (`formatBoundedRoster`, near line 319) says "coordination happens through bootstrap_complete" for non-independent collaboration modes.
+- `bootstrap/delegate-claude.test.ts` covers only the multi-predecessor truncation note, calling `formatPeerDataSection` directly. Not covered: the upstream-index hint, the single-predecessor and revision-feedback truncation note, the clipped structured-review preview, and any prompt rendered end to end by an adapter.
+- Nit: the file-mode hints say "the read-only predecessor result file" without naming the path.
+
+**Blocked by:** None.
+
+**Status:** ready-for-agent
+
+## Acceptance criteria
+
+- [ ] Delegate prompts for the claude, codex, antigravity and stub adapters contain no `bootstrap_*` tool name, in every prompt path (brief, structured-review contract instructions, bounded roster, upstream index, truncation notes, revision feedback), while Pi-worker prompts stay byte-identical.
+- [ ] One test per adapter builds a real invocation prompt (a Decision node with a structured-review contract, and a non-independent collaboration mode) and asserts that it matches no `/bootstrap_[a-z_]+/`.
+- [ ] File-mode hints name the read-only file (path or attempt id) where that is available.
+- [ ] Strict typecheck and the focused delegate tests pass.
+- [ ] `bootstrap/README.md` and `bootstrap/HOST.md` are updated where behaviour changes.
