@@ -1520,7 +1520,7 @@ test("Slice 3: every .chip and .card-panel across all seven views carries a tone
 			await flushMicrotasks();
 			const facBtn = appFac.content.querySelector(".btn");
 			assert.ok(facBtn);
-			assert.equal(facBtn.textContent, "Open Live Graph for Alpha Long Factory Name");
+			assert.equal(facBtn.textContent, "Open Overview for Alpha Long Factory Name");
 
 			// 4. Regression C.3: node links inside ul.collection carry .mono for wrapping
 			const depLink = appIns.content
@@ -1744,7 +1744,7 @@ test("Plain labels lead every view, with identifiers and evidence under a closed
 			assertNativeDetails(factoryDetails, "factories");
 			assert.equal(isOpen(factoryDetails), false);
 			assert.ok(factoryDetails.textContent.includes("Factory ID"));
-			assert.ok(factories.content.querySelector(".btn")?.textContent.startsWith("Open Live Graph for Alpha"));
+			assert.ok(factories.content.querySelector(".btn")?.textContent.startsWith("Open Overview for Alpha"));
 
 			// Typed absences, Stale and Deleted treatments are unchanged beside the new Details
 			const deleted = await boot("?factory=fac_1&view=live", { "/api/factories/fac_1/live": { factory_id: "fac_1", current_version: "v2", deleted: true, deletion: { deleted_at: "2026-12-01T00:00:00Z" }, state: "deleted", reason: "Deleted", run: null, graph: { evidence: "not applicable", absence: "not applicable", explanation: "Deleted" } } });

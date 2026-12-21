@@ -333,7 +333,7 @@
     token_and_cache_ledger_no_currency_cos: "Token and cache ledger (no currency cost stored)",
     quality_metrics_store_only_and_run_evi: "Quality metrics (store-only and run-evidence)",
     recorded_post_settlement_outcomes: "Recorded post-settlement outcomes",
-    open_live_graph_for: (p1) => `Open Live Graph for ${p1}`,
+    open_overview_for: (p1) => `Open Overview for ${p1}`,
     inspect: (p1) => `Inspect ${p1}`,
     open_deleted_factory: (p1) => `Open deleted factory ${p1}`,
     bound_version: "bound version",

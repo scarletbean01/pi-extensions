@@ -767,7 +767,7 @@ function renderFactoriesView(container) {
       return [
         { asRowHeader: true, content: el("strong", f.name || f.factory_id) },
         statusPill(f.management),
-        buildLink(T.open_live_graph_for(f.name || f.factory_id), href, "btn teal darken-3 white-text"),
+        buildLink(T.open_overview_for(f.name || f.factory_id), href, "btn teal darken-3 white-text"),
       ];
     });
     container.append(buildTable(T.published_active_factories_in_the_conf, [labelOf("factoryName"), labelOf("management"), T.live_graph], rows));
@@ -2814,12 +2814,11 @@ function patchOverviewTimeline(ov, model) {
   if (!model) {
     ov.upNextList.replaceChildren(el("li", T.overview_queue_unavailable, { class: "collection-item" }));
     ov.finishedList.replaceChildren();
-    setTextIfChanged(ov.depthChip, "");
-    ov.depthChip.hidden = true;
+    ov.depthSlot.replaceChildren();
     return;
   }
-  setTextIfChanged(ov.depthChip, model.open.length ? T.overview_queue_depth(model.open.length) : "");
-  ov.depthChip.hidden = !model.open.length;
+  /* A chip keeps its own display, so an empty one is removed rather than hidden. */
+  ov.depthSlot.replaceChildren(...(model.open.length ? [el("span", T.overview_queue_depth(model.open.length), { class: `chip ${toneClasses("info")}` })] : []));
   const upNext = model.open.slice(0, OVERVIEW_TIMELINE_LIMIT + 2).map((entry) => {
     const item = el("li", undefined, { class: "collection-item" });
     item.append(el("code", entry.reference || entry.input_id), document.createTextNode(" · "), document.createTextNode(overviewQueueState(entry, model.head)));
@@ -2857,13 +2856,13 @@ function createOverviewDom() {
   const timelineCard = el("section", undefined, { class: "card" });
   const timelineBody = el("div", undefined, { class: "card-content" });
   const upNextHeading = el("h3", T.overview_up_next, { class: "card-title" });
-  const depthChip = el("span", "", { class: `chip ${toneClasses("info")}` });
+  const depthSlot = el("div");
   const upNextList = el("ul", undefined, { class: "collection" });
   upNextList.setAttribute("aria-label", T.overview_up_next);
   const finishedHeading = el("h3", T.overview_just_finished, { class: "card-title" });
   const finishedList = el("ul", undefined, { class: "collection" });
   finishedList.setAttribute("aria-label", T.overview_just_finished);
-  timelineBody.append(upNextHeading, depthChip, upNextList, finishedHeading, finishedList);
+  timelineBody.append(upNextHeading, depthSlot, upNextList, finishedHeading, finishedList);
   timelineCard.append(timelineBody);
 
   const timelineCol = el("div", undefined, { class: "col s12 l7" });
@@ -2883,7 +2882,7 @@ function createOverviewDom() {
     factsEl, factNodesMap: new Map(), factOrderRef: { order: [] },
     headSlot, headSig: null,
     detailsEl: null, detailsNeeded: false,
-    timelineCol, timelineCard, timelineShown: true, depthChip, upNextList, finishedList, timelineSig: null,
+    timelineCol, timelineCard, timelineShown: true, depthSlot, upNextList, finishedList, timelineSig: null,
     attentionSlot,
   };
 }

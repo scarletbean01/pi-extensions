@@ -141,6 +141,16 @@ test("Queue snapshot lists FIFO inputs in acceptance order, filters Open vs All,
 				],
 			);
 
+			// Ticket 03: finished rows report the derived run result and when they ended; open and discarded rows report no end time.
+			const byRef = Object.fromEntries(allRes.body.entries.map((e: any) => [e.reference, e]));
+			assert.equal(byRef["ref-settled-v1"].run_outcome, "succeeded");
+			assert.ok(!Number.isNaN(Date.parse(byRef["ref-settled-v1"].finished_at)));
+			assert.equal(byRef["ref-discarded-v1"].finished_at, undefined);
+			assert.equal(byRef["ref-queued-v3"].finished_at, undefined);
+			for (const row of allRes.body.entries) {
+				if (row.run_outcome !== undefined) assert.match(row.run_outcome, /^[a-z_]{3,20}$/, "run_outcome is a bounded word, never free text");
+			}
+
 			// Every row has accepted_at, disposition_explanation, uncertain: false, and identifier-only receipt links that resolve.
 			for (const entry of allRes.body.entries) {
 				assert.equal(typeof entry.accepted_at, "string");
