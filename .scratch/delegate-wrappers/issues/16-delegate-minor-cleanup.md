@@ -13,11 +13,20 @@
 
 **Blocked by:** None (independent cleanup after `dw-12`).
 
-**Status:** ready-for-agent
+**Status:** done
 
 ## Acceptance criteria
 
-- [ ] `mergeArtifacts` in `bootstrap/delegate-claude.ts` deduplicates normalized paths (`out.txt` vs `./out.txt`) with a regression test.
-- [ ] Delegate prompt rendering no longer suggests calling `bootstrap_read_input`, with a regression test.
-- [ ] Broken-shebang classification either probes and classifies as `configuration` with a test, or explicitly records the won't-fix decision and keeps `bootstrap/HOST.md` accurate.
-- [ ] Focused delegate tests and strict typecheck pass with zero diagnostics.
+- [x] `mergeArtifacts` in `bootstrap/delegate-claude.ts` deduplicates normalized paths (`out.txt` vs `./out.txt`) with a regression test.
+- [x] Delegate prompt rendering no longer suggests calling `bootstrap_read_input`, with a regression test.
+- [x] Broken-shebang classification either probes and classifies as `configuration` with a test, or explicitly records the won't-fix decision and keeps `bootstrap/HOST.md` accurate.
+- [x] Focused delegate tests and strict typecheck pass with zero diagnostics.
+
+## Verification note
+
+- Item 1: `mergeArtifacts` in `delegate-claude.ts` now normalizes with `resolve(project_cwd, path)`; regression test "path normalization" in `delegate-claude.test.ts` (red before, green after).
+- Item 2: `formatPeerDataSection` (and the structured-review preview clip) accept `retrievalChannel: "file"`; all four delegate adapters (claude, codex, antigravity, stub) pass it, so upstream-index, predecessor-truncation and preview-clip hints name read-only session files instead of `bootstrap_read_input`. Regression test "never suggest bootstrap_read_input" (red before, green after).
+- Item 3: won't-fix recorded. Probing shebang targets in the exec gate is not cheap or safe (interpreter resolution, `env` indirection); broken shebangs keep classifying as `protocol`, and `bootstrap/HOST.md` states this explicitly.
+- `node --test bootstrap/delegate-*.test.ts bootstrap/docs.test.ts bootstrap/briefs-contracts.test.ts bootstrap/structured-review.test.ts`: 281 pass, 0 fail.
+- `PI_BOOTSTRAP_TYPECHECK_PI_ROOT=~/.cache/delegate-wrappers-work/typecheck-pi/node_modules/@earendil-works/pi-coding-agent node bootstrap/run-tests.ts typecheck`: PASS, no diagnostics (Pi 1.8.0, TypeScript 6.0.3), run by the orchestrator and the reviewer on 2026-12-22. The default `/usr/lib/pi` has no TypeScript declarations, so the variable is required.
+- Independent review: no blockers. `bootstrap_complete` is still named in two brief strings and regression coverage is partial; both moved to [17](17-delegate-prompts-name-no-pi-tools.md).

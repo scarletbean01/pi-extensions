@@ -360,12 +360,13 @@ function buildAntigravityPrompt(config: WorkerConfig, context: Parameters<NodeRu
 	const peerData = feedback && predecessors.length === 1
 		? formatPeerDataSection({
 			config,
+			retrievalChannel: "file",
 			upstreamIndex,
 			predecessorResult: feedback.result,
 			predecessorPath: feedback.path,
 			predecessorLabel: `Latest review findings (${feedback.nodeId}, ${feedbackAttemptId})`,
 		})
-		: formatPeerDataSection({ config, upstreamIndex, predecessorResults: predecessors });
+		: formatPeerDataSection({ config, upstreamIndex, predecessorResults: predecessors, retrievalChannel: "file" });
 	const fallbackInstanceId = loop?.fallback?.instance_id;
 	const history = loop && attempt > 1 ? (upstreamIndex?.entries ?? [])
 		.filter(entry => (entry.instance_id === config.instance_id || entry.instance_id === loop.reviewer || (fallbackInstanceId !== undefined && entry.instance_id === fallbackInstanceId)) && entry.attempt_id !== feedback?.attemptId)

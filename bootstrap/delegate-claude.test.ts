@@ -11,6 +11,7 @@ import {
 	claudeDelegateAdapter,
 } from "./delegate-claude.ts";
 import { openDelegateTranscript, supportsDelegateTranscripts } from "./delegate-transcript.ts";
+import { formatPeerDataSection } from "./contracts.ts";
 import { checkDelegateEvidence } from "./delegate-evidence.ts";
 import { probeDelegatePreflight } from "./delegate-adapters.ts";
 import type { DelegateInputs } from "./delegate-inputs.ts";
@@ -1222,6 +1223,40 @@ test("claude required_artifact_paths omits artifacts schema and preserves discov
 	assert.equal(outEntries.length, 1);
 	assert.equal(outEntries[0].type, "file");
 	assert.equal(outEntries[0].action, "created");
+});
+
+test("claude merges discovered and declared artifacts that differ only by path normalization", t => {
+	const dir = makeTempDir(t);
+	writeFileSync(join(dir, "out.txt"), "required output\n");
+	writeFileSync(join(dir, "notes.md"), "extra notes\n");
+	const cfg = makeConfig(dir, { output_contract: { required_artifact_paths: ["out.txt"] } });
+	const stream = claudeDelegateAdapter.openEventStream!(cfg);
+	stream.onLine(JSON.stringify({
+		type: "result",
+		subtype: "success",
+		is_error: false,
+		structured_output: {
+			summary: "Wrote outputs",
+			artifacts: [{ type: "file", path: "./out.txt", action: "created" }, { type: "file", path: "notes.md", action: "created" }],
+		},
+	}));
+	const out = stream.finish(makeOutcome(), transcriptMeta);
+	assert.equal(out.result.status, "success");
+	assert.deepEqual(out.result.artifacts?.map(a => a.path).sort(), ["notes.md", "out.txt"]);
+});
+
+test("delegate peer data hints never suggest bootstrap_read_input when retrievalChannel is file", t => {
+	const dir = makeTempDir(t);
+	const cfg = makeConfig(dir);
+	const result = { agent_name: "implementer", node_id: "up", status: "success" as const, summary: "x".repeat(200_000) };
+	const params = {
+		config: cfg,
+		predecessorResults: [{ instanceId: "a1-up", nodeId: "up", path: join(dir, "a1-up.result.json"), result }],
+	};
+	assert.match(formatPeerDataSection(params), /bootstrap_read_input/);
+	const delegateText = formatPeerDataSection({ ...params, retrievalChannel: "file" });
+	assert.match(delegateText, /Truncated at/);
+	assert.doesNotMatch(delegateText, /bootstrap_read_input/);
 });
 
 test("bounded transcript framing keeps full NDJSON on disk while failing closed on oversized or truncated lines", t => {

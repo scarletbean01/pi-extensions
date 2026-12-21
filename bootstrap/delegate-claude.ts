@@ -1,4 +1,5 @@
 /** Pure Claude Code headless harness adapter. Never spawns, signals, or reaps processes. */
+import { resolve } from "node:path";
 import {
 	enrichArtifactsWithProvenance,
 	formatAuthoritativeBriefWithMeta,
@@ -506,19 +507,21 @@ function parseStructuredArtifacts(value: unknown): ArtifactMetadata[] {
 function mergeArtifacts(
 	discovered: ArtifactMetadata[] | undefined,
 	declared: ArtifactMetadata[] | undefined,
+	projectCwd: string,
 ): ArtifactMetadata[] | undefined {
 	if (!discovered?.length) return declared;
 	if (!declared?.length) return discovered;
 	const merged: ArtifactMetadata[] = [];
 	const seenPaths = new Set<string>();
+	const normalizeKey = (path: string) => resolve(projectCwd, path);
 	for (const item of discovered) {
 		merged.push(item);
-		if (item.path !== undefined) seenPaths.add(item.path);
+		if (item.path !== undefined) seenPaths.add(normalizeKey(item.path));
 	}
 	for (const item of declared) {
-		if (item.path !== undefined && seenPaths.has(item.path)) continue;
+		if (item.path !== undefined && seenPaths.has(normalizeKey(item.path))) continue;
 		merged.push(item);
-		if (item.path !== undefined) seenPaths.add(item.path);
+		if (item.path !== undefined) seenPaths.add(normalizeKey(item.path));
 	}
 	return merged;
 }
@@ -543,12 +546,13 @@ function buildClaudePromptAndSystem(config: WorkerConfig, context: Parameters<No
 	const peerData = feedback && predecessors.length === 1
 		? formatPeerDataSection({
 			config,
+			retrievalChannel: "file",
 			upstreamIndex,
 			predecessorResult: feedback.result,
 			predecessorPath: feedback.path,
 			predecessorLabel: `Latest review findings (${feedback.nodeId}, ${feedbackAttemptId})`,
 		})
-		: formatPeerDataSection({ config, upstreamIndex, predecessorResults: predecessors });
+		: formatPeerDataSection({ config, upstreamIndex, predecessorResults: predecessors, retrievalChannel: "file" });
 	const fallbackInstanceId = loop?.fallback?.instance_id;
 	const history = loop && attempt > 1 ? (upstreamIndex?.entries ?? [])
 		.filter(entry => (entry.instance_id === config.instance_id || entry.instance_id === loop.reviewer || (fallbackInstanceId !== undefined && entry.instance_id === fallbackInstanceId)) && entry.attempt_id !== feedback?.attemptId)
@@ -826,7 +830,7 @@ export const claudeDelegateAdapter: NodeRunnerAdapter = {
 						const declaredArtifacts = structured?.artifacts === undefined
 							? undefined
 							: parseStructuredArtifacts(structured.artifacts);
-						const artifacts = mergeArtifacts(discoveredArtifacts, declaredArtifacts);
+						const artifacts = mergeArtifacts(discoveredArtifacts, declaredArtifacts, config.project_cwd);
 						const enrichedArtifacts = enrichArtifactsWithProvenance(artifacts, config.project_cwd, config.session_dir, {
 							node_id: config.node_id,
 							instance_id: config.instance_id,
