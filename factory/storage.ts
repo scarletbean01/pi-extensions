@@ -421,7 +421,7 @@ export interface ClearanceEligibility {
 	consequences: string;
 }
 
-export interface AttentionItem { kind: "failed_run" | "uncertain" | "intervention" | "constraint_proposal" | "report_notice"; attempt_id?: string; input_id?: string; task_id?: string; request_id?: string; proposal_id?: string; reason: string }
+export interface AttentionItem { kind: "failed_run" | "uncertain" | "intervention" | "constraint_proposal" | "report_notice"; attempt_id?: string; input_id?: string; task_id?: string; request_id?: string; proposal_id?: string; request_state?: "awaiting_answer" | "awaiting_consumption" | "uncertain"; reason: string }
 
 export type AttemptSettlement = SettlementObservations & { capacity_release: "held" | "released"; settled_at?: string; released_holds?: { factory_held_at: string; checkout_held_at: string } };
 

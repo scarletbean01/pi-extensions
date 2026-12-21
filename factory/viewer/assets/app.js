@@ -51,6 +51,7 @@ const {
   splitQueueEntries,
   summarizeAttentionItems,
   attentionCommand,
+  ATTENTION_ITEM_CAP,
   STEP_META,
 } = Safe;
 
@@ -2853,7 +2854,10 @@ const ATTENTION_COPIED_MS = 3000;
 
 function attentionHeadline(item) {
   if (item.source === "blocked") return item.reference ? T.attention_blocked(item.reference) : T.attention_blocked_plain;
-  if (item.source === "request") return T.attention_request;
+  if (item.source === "request") {
+    if (item.requestState === "awaiting_consumption") return T.attention_request_recorded;
+    return item.requestState === "uncertain" ? T.attention_request_uncertain : T.attention_request;
+  }
   if (item.source === "proposal") return T.attention_proposal;
   if (item.source === "failed_run") return T.attention_failed_run;
   if (item.source === "result") return (item.outcome === "partial" ? T.attention_result_partial : T.attention_result_failed)(item.reference || item.inputId || T.unknown_3);
@@ -2861,8 +2865,16 @@ function attentionHeadline(item) {
 }
 
 function attentionReason(item) {
-  if (item.source === "blocked") return item.reason || T.overview_blocked_plain;
-  if (item.source === "request") return T.attention_request_reason;
+  if (item.source === "blocked") {
+    const base = item.reason || T.overview_blocked_plain;
+    if (item.blockingKind === "stopped") return T.attention_reason_join(base, T.attention_stopped_reason);
+    if (item.blockingKind === "unmanaged") return T.attention_reason_join(base, T.attention_unmanaged_reason);
+    return base;
+  }
+  if (item.source === "request") {
+    if (item.requestState === "awaiting_consumption") return T.attention_request_recorded_reason;
+    return item.requestState === "uncertain" ? T.attention_request_uncertain_reason : T.attention_request_reason;
+  }
   if (item.source === "proposal") return T.attention_proposal_reason;
   if (item.source === "failed_run") return T.attention_failed_run_reason;
   if (item.source === "result") return T.attention_result_reason;
@@ -2870,6 +2882,7 @@ function attentionReason(item) {
 }
 
 function attentionWho(item) {
+  if (item.source === "blocked" && item.blockingKind === "unmanaged") return T.attention_who(T.attention_who_unmanaged);
   return T.attention_who(item.tier === "person" ? T.attention_who_person : (item.tier === "failure" ? T.attention_who_failure : T.attention_who_notice));
 }
 
@@ -2906,7 +2919,7 @@ function copyAttentionCommand(command, codeEl, statusEl) {
 
 function createAttentionCard(item, factoryId, open) {
   const tier = ATTENTION_TIERS[item.tier] || ATTENTION_TIERS.notice;
-  const waiting = item.source === "request";
+  const waiting = item.source === "request" && item.requestState === "awaiting_answer";
   const card = el("li", undefined, { class: "collection-item" });
   const word = waiting ? LABELS.step.waitingForYou : tier.word();
   const headline = attentionHeadline(item);
@@ -2946,10 +2959,10 @@ function createAttentionCard(item, factoryId, open) {
 /* Patches the list in place: a card whose content did not change is the same element across polls, so focus and open Details survive. */
 function patchAttention(ov, model, factoryId) {
   const mode = model.deleted ? "deleted" : (model.items.length ? "list" : (model.readable ? "empty" : "unreadable"));
-  const sig = JSON.stringify([factoryId, mode, model.items]);
+  const sig = JSON.stringify([factoryId, mode, model.total > ATTENTION_ITEM_CAP, model.items]);
   if (sig === ov.attentionSig) return;
   ov.attentionSig = sig;
-  setTextIfChanged(ov.attentionCount, model.items.length ? T.attention_count(model.items.length) : "");
+  setTextIfChanged(ov.attentionCount, model.items.length ? (model.total > ATTENTION_ITEM_CAP ? T.attention_count_capped(ATTENTION_ITEM_CAP) : T.attention_count(model.items.length)) : "");
   ov.attentionCount.hidden = !model.items.length;
   const kept = new Map();
   for (const item of model.items) {

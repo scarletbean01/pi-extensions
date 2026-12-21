@@ -1895,6 +1895,7 @@ test("Behavioural: every word a view shows comes from the label table (values sw
 					["attention blocked head (resume)", "?factory=fac_1", q({ head_status: stoppedHead }, [])],
 					["attention blocked head (no single command)", "?factory=fac_1", q({ head_status: { ...stoppedHead, blocking_kind: "checkout_held" } }, [])],
 					["attention request", "?factory=fac_1", q({}, [attentionItem("intervention", { request_id: "req-1", input_id: "in-1", attempt_id: "att-1" })])],
+					["attention request states", "?factory=fac_1", q({ head_status: { ...stoppedHead, blocking_kind: "unmanaged" } }, [attentionItem("intervention", { request_id: "req-a", request_state: "awaiting_answer" }), attentionItem("intervention", { request_id: "req-b", request_state: "awaiting_consumption" }), attentionItem("intervention", { request_id: "req-c", request_state: "uncertain" })])],
 					["attention proposal", "?factory=fac_1", q({}, [attentionItem("constraint_proposal", { proposal_id: "prop-1" })])],
 					["attention failed run and results", "?factory=fac_1", q({ entries: failedEntries }, [attentionItem("failed_run", { attempt_id: "att-2", input_id: "in-2" })])],
 					["attention uncertain evidence", "?factory=fac_1", q({ evidence: "uncertain" }, [attentionItem("uncertain"), attentionItem("report_notice")])],

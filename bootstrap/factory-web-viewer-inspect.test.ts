@@ -1163,6 +1163,9 @@ test("Inspect reports pending and uncertain direction request counts and attenti
 			const queueAttn = JSON.parse(queueText).attention.items.find((item: any) => item.kind === "intervention");
 			assert.deepEqual(queueAttn, intAttn, "the queue read carries the pending request as an Attention item with its request id");
 			assert.equal(typeof queueAttn.request_id, "string");
+			const states = JSON.parse(queueText).attention.items.filter((item: any) => item.kind === "intervention").map((item: any) => item.request_state);
+			assert.ok(states.every((v: unknown) => ["awaiting_answer", "awaiting_consumption", "uncertain"].includes(v as string)), `request_state is a bounded word: ${states}`);
+			assert.ok(states.length >= 1 && states.every((v: string) => v === "uncertain"), `reconciliation-uncertain requests are reported as uncertain: ${states}`);
 		},
 	);
 });

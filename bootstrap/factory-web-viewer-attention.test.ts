@@ -4,6 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { createManagerAuthority, factoryOperations, revokeManagerAuthority } from "../factory/operations.ts";
+import type { GenerateRequest } from "./lifecycle.ts";
+import { serviceFixture } from "./test-support/chain-fixture.ts";
+import { atomicJson, completionRecord, resultPath } from "./session-store.ts";
 import { verifyReadOnlyViewer } from "./test-support/factory-viewer-fixture.ts";
 import { bootShellApp, collectAllElements, flushMicrotasks, jsonResp, type FakeElement } from "./factory-web-viewer-dom-harness.ts";
 
@@ -220,13 +224,11 @@ test("Evidence that cannot be confirmed is one notice item and its Details opens
 		const found = cards(app);
 		assert.equal(found.length, 1, "several unconfirmed records read as one notice");
 		assert.equal(found[0].querySelector("h4")?.textContent, "Can't confirm some of the evidence");
-		assert.match(text(found[0]), /Who must act: Nobody yet/);
+		assert.match(text(found[0]), /Who must act: You: check the evidence/);
 		assert.equal(commandOf(found[0]), "/factory inspect fac_1");
 		const details = found[0].querySelectorAll("details").find((d) => d.querySelector("summary")?.textContent === "Details")!;
 		assert.ok(details, "the item has a Details disclosure");
 		assert.ok(details.open || details.hasAttribute("open"), "uncertain evidence opens Details by itself");
-		const closedOthers = cards(app).length;
-		assert.equal(closedOthers, 1);
 		app.dispose();
 	});
 });
@@ -257,17 +259,19 @@ test("An Uncertain live snapshot or an unavailable queue shows the same single n
 
 test("Items are ordered needs-a-person, then failures, then notices, whatever order the server lists them", async (t) => {
 	await withViewer(t, async (boot) => {
-		const queue = queueWith({
+		const items = [
+			attentionItem("uncertain"),
+			attentionItem("failed_run", { attempt_id: "att-1", input_id: "in-8" }),
+			attentionItem("constraint_proposal", { proposal_id: "prop-1" }),
+			attentionItem("intervention", { request_id: "req-1" }),
+		];
+		let served = items;
+		const queue = () => jsonResp(200, queueWith({
 			evidence: "uncertain",
 			entries: [row(1, "ref-held", { is_head: true }), row(2, "ref-bad", { disposition: "settled", run_outcome: "failed", finished_at: "2026-12-21T11:00:00Z" })],
 			head_status: { eligible: false, blocking_kind: "stopped", input_id: "in-1", reference: "ref-held", explanation: "Stopped." },
-			attention: attentionOf(
-				attentionItem("uncertain"),
-				attentionItem("failed_run", { attempt_id: "att-1", input_id: "in-8" }),
-				attentionItem("constraint_proposal", { proposal_id: "prop-1" }),
-				attentionItem("intervention", { request_id: "req-1" }),
-			),
-		});
+			attention: attentionOf(...served),
+		}));
 		const app = await boot("?factory=fac_1", { [LIVE]: idleLive, [QUEUE]: queue });
 		const order = () => cards(app).map((c) => c.querySelector("h4")?.textContent);
 		const expected = [
@@ -281,9 +285,10 @@ test("Items are ordered needs-a-person, then failures, then notices, whatever or
 		assert.deepEqual(order(), expected);
 		const tiers = cards(app).map((c) => c.querySelector("span")?.textContent);
 		assert.deepEqual(tiers, ["⚑ Needs you", "⚑ Waiting for you", "⚑ Needs you", "✕ Failed", "✕ Failed", "◦ Notice"]);
+		served = [...items].reverse();
 		app.fireTimers();
 		await flushMicrotasks();
-		assert.deepEqual(order(), expected, "stable across polls");
+		assert.deepEqual(order(), expected, "stable across polls even when the server lists the items in another order");
 		app.dispose();
 	});
 });
@@ -383,6 +388,7 @@ test("A poll patches the list in place: the copy button keeps focus, an open Det
 		});
 		const app = await boot("?factory=fac_1", { [LIVE]: async () => jsonResp(200, live), [QUEUE]: async () => jsonResp(200, queue) });
 		const before = cards(app);
+		const listBefore = attentionColumn(app).querySelector("ul");
 		assert.equal(before.length, 2);
 		const button = before[0].querySelector("button")!;
 		button.focus();
@@ -397,7 +403,7 @@ test("A poll patches the list in place: the copy button keeps focus, an open Det
 		assert.equal(after[1], requestCard);
 		assert.equal(app.fakeDocument.activeElement, button, "focus stays on the copy button");
 		assert.ok(after[1].querySelector("details")!.open, "an open Details survives");
-		assert.equal(attentionColumn(app).querySelector("ul"), (attentionColumn(app).querySelector("ul")), "list kept");
+		assert.equal(attentionColumn(app).querySelector("ul"), listBefore, "the list element is kept");
 
 		// A new item arrives: existing cards keep their nodes, order is preserved.
 		queue = { ...queue, attention: attentionOf(attentionItem("intervention", { request_id: "req-1" }), attentionItem("constraint_proposal", { proposal_id: "p-2" })) };
@@ -430,4 +436,108 @@ test("A failed result ages out of the list once five newer results have finished
 		assert.match(text(attentionColumn(app)), /Nothing needs you right now\./);
 		app.dispose();
 	});
+});
+
+test("A request whose answer is saved says so and offers wake; an uncertain one is a notice that claims nothing must be answered", async (t) => {
+	await withViewer(t, async (boot) => {
+		const queue = queueWith({ attention: attentionOf(
+			attentionItem("intervention", { request_id: "req-a", request_state: "awaiting_answer" }),
+			attentionItem("intervention", { request_id: "req-b", request_state: "awaiting_consumption" }),
+			attentionItem("intervention", { request_id: "req-c", request_state: "uncertain" }),
+		) });
+		const app = await boot("?factory=fac_1", { [LIVE]: idleLive, [QUEUE]: queue });
+		assert.deepEqual(cards(app).map((c) => [c.querySelector("h4")?.textContent, commandOf(c), c.querySelector("span")?.textContent]), [
+			["A request is waiting for your answer", "/factory respond fac_1 req-a", "⚑ Waiting for you"],
+			["Your answer is saved and waiting to be picked up", "/factory wake fac_1 req-b", "⚑ Needs you"],
+			["A request cannot be confirmed", "/factory requests fac_1", "◦ Notice"],
+		]);
+		assert.doesNotMatch(text(cards(app)[2]), /factory respond|answer it/i);
+		app.dispose();
+	});
+});
+
+test("A stopped head says to resume only if launches should continue, and an unmanaged head points at an interactive session", async (t) => {
+	await withViewer(t, async (boot) => {
+		const stopped = await boot("?factory=fac_1", { [LIVE]: { ...idleLive, state: "blocked" }, [QUEUE]: blockedHeadQueue() });
+		assert.match(text(cards(stopped)[0]), /Resume it only if you want launches to continue\./);
+		const unmanaged = await boot("?factory=fac_1", { [LIVE]: { ...idleLive, state: "blocked" }, [QUEUE]: blockedHeadQueue("unmanaged", "Not managed.") });
+		assert.match(text(cards(unmanaged)[0]), /Who must act: You, in an interactive Pi session/);
+		assert.match(text(cards(unmanaged)[0]), /\/factory resume or \/factory takeover/);
+		assert.equal(commandOf(cards(unmanaged)[0]), "/factory resume fac_1");
+		stopped.dispose();
+		unmanaged.dispose();
+	});
+});
+
+test("Failed runs Inspect reports for old, cleared or discarded inputs are not listed; one for a recent or unknown input is", async (t) => {
+	await withViewer(t, async (boot) => {
+		const done = (n: number, disposition: string, outcome = "failed") => row(n, `ref-${n}`, { disposition, run_outcome: outcome, finished_at: `2026-12-21T1${n}:00:00Z` });
+		const entries = [done(0, "settled"), done(1, "cleared"), done(2, "discarded"), done(3, "settled", "succeeded"), done(4, "settled", "succeeded"), done(5, "settled", "succeeded"), done(6, "settled", "succeeded"), done(7, "settled", "succeeded")].map((e, i) => ({ ...e, input_id: `in-${i}` }));
+		const reported = ["in-0", "in-1", "in-2"].map((input_id) => attentionItem("failed_run", { input_id, attempt_id: `att-${input_id}` }));
+		const queue = queueWith({ entries, attention: attentionOf(...reported, attentionItem("failed_run", { input_id: "in-unknown", attempt_id: "att-x" })) });
+		const app = await boot("?factory=fac_1", { [LIVE]: idleLive, [QUEUE]: queue });
+		assert.deepEqual(cards(app).map((c) => c.querySelector("h4")?.textContent), ["A run failed and needs a look"], "only the item with no matching input is kept (conservative)");
+		app.dispose();
+	});
+});
+
+test("The count chip says 50+ when more items exist than are shown", async (t) => {
+	await withViewer(t, async (boot) => {
+		const many = Array.from({ length: 60 }, (_, i) => attentionItem("constraint_proposal", { proposal_id: `p-${i}` }));
+		const app = await boot("?factory=fac_1", { [LIVE]: idleLive, [QUEUE]: queueWith({ attention: attentionOf(...many) }) });
+		assert.equal(cards(app).length, 50);
+		assert.match(text(attentionColumn(app)), /50\+ open/);
+		app.dispose();
+	});
+});
+
+test("Through the real queue endpoint: one failed run is listed, and five newer successes age it out so Nothing-needs-you shows", async (t) => {
+	const f = serviceFixture(t, ["builder"]);
+	const statePath = join(f.root, "factories.sqlite");
+	const coordinationPath = join(f.root, "factory-coordination.sqlite");
+	const ops = factoryOperations(statePath, f.service, { coordinationPath });
+	const draft: GenerateRequest = { project_cwd: f.cwd, topology: "graph", task: "PRIVATE_TASK", agents: [{ node_id: "build", persona: "builder", sub_task: "PRIVATE_SUBTASK" }] };
+	const fac = ops({ action: "publish", name: "attention-fac", draft, sessionModel: { provider: "test-provider", id: "test-model", thinkingLevel: "medium" } });
+	const auth = createManagerAuthority({ pi_session_id: "sess-attention" });
+	t.after(() => revokeManagerAuthority(auth));
+	ops({ action: "resume", factory_id: fac.factory_id, authority: auth });
+	const runOne = async (n: number, status: "success" | "failure") => {
+		ops({ action: "submit", factory_id: fac.factory_id, authority: auth, reference: `ref-${n}`, brief: "PRIVATE_BRIEF" });
+		await ops({ action: "launch", factory_id: fac.factory_id, authority: auth });
+		const w = f.configs[n]!;
+		atomicJson(resultPath(w.session_dir, w.instance_id), completionRecord(w, { agent_name: "builder", status, summary: "Done", detail: "" }, "none", new Date().toISOString()));
+		await ops({ action: "settle_run", factory_id: fac.factory_id, authority: auth });
+	};
+	/* Reads the real queue endpoint and renders the Overview from it in the DOM harness. */
+	const overview = async () => {
+		let result: { queue: any; cards: unknown[]; text: string } | undefined;
+		await verifyReadOnlyViewer(
+			{ stateDirs: f.root, viewerOptions: { statePath, coordinationPath, env: { PATH: join(f.root, "bin") }, home: f.home } },
+			async (viewer) => {
+				const queue = await (await fetch(`${viewer.url}/api/factories/${fac.factory_id}/queue?filter=all`)).json() as any;
+				const [safeCode, appCode] = await Promise.all([fetch(`${viewer.url}/safe.js`).then((r) => r.text()), fetch(`${viewer.url}/app.js`).then((r) => r.text())]);
+				const id = fac.factory_id;
+				const app = bootShellApp(viewer.url, safeCode, appCode, `?factory=${id}`, async (url) => {
+					if (url === "/api/factories") return jsonResp(200, [{ factory_id: id, name: "attention-fac", current_version: "v1", management: "managed" }]);
+					if (url === `/api/factories/${id}/live`) return jsonResp(200, { ...idleLive, factory_id: id });
+					if (url === `/api/factories/${id}/queue?filter=all`) return jsonResp(200, queue);
+					return jsonResp(200, {});
+				});
+				await flushMicrotasks();
+				const col = attentionColumn(app as any);
+				result = { queue, cards: col.querySelectorAll("li").filter((li) => li.classList.contains("collection-item")).map((c) => c.querySelector("h4")?.textContent), text: text(col) };
+				app.dispose();
+			},
+		);
+		return result!;
+	};
+	await runOne(0, "failure");
+	const one = await overview();
+	assert.ok(one.queue.attention.items.some((item: any) => item.kind === "failed_run"), "the real server reports the settled failure as a failed_run item");
+	assert.ok(one.cards.length >= 1, `a single recent failure is listed: ${JSON.stringify(one.cards)}`);
+	for (let n = 1; n <= 5; n++) await runOne(n, "success");
+	const aged = await overview();
+	assert.ok(aged.queue.attention.items.some((item: any) => item.kind === "failed_run"), "the server still reports the old failure (Inspect keeps it)");
+	assert.deepEqual(aged.cards, [], "five newer results push the failure out of the Overview list");
+	assert.match(aged.text, /Nothing needs you right now\./);
 });
