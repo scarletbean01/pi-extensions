@@ -49,6 +49,9 @@ const {
   formatRunDuration,
   formatAge,
   splitQueueEntries,
+  summarizeAttentionItems,
+  attentionCommand,
+  ATTENTION_ITEM_CAP,
   STEP_META,
 } = Safe;
 
@@ -2840,6 +2843,153 @@ function patchOverviewTimeline(ov, model) {
   ov.finishedList.replaceChildren(...(finished.length ? finished : [el("li", T.overview_nothing_finished, { class: "collection-item" })]));
 }
 
+/* ---------- Attention list (Overview) ---------- */
+
+const ATTENTION_TIERS = Object.freeze({
+  person: { symbol: "⚑", tone: "warn", word: () => T.attention_tier_person },
+  failure: { symbol: "✕", tone: "error", word: () => T.attention_tier_failure },
+  notice: { symbol: "◦", tone: "muted", word: () => T.attention_tier_notice },
+});
+const ATTENTION_COPIED_MS = 3000;
+
+function attentionHeadline(item) {
+  if (item.source === "blocked") return item.reference ? T.attention_blocked(item.reference) : T.attention_blocked_plain;
+  if (item.source === "request") {
+    if (item.requestState === "awaiting_consumption") return T.attention_request_recorded;
+    return item.requestState === "uncertain" ? T.attention_request_uncertain : T.attention_request;
+  }
+  if (item.source === "proposal") return T.attention_proposal;
+  if (item.source === "failed_run") return T.attention_failed_run;
+  if (item.source === "result") return (item.outcome === "partial" ? T.attention_result_partial : T.attention_result_failed)(item.reference || item.inputId || T.unknown_3);
+  return T.attention_notice;
+}
+
+function attentionReason(item) {
+  if (item.source === "blocked") {
+    const base = item.reason || T.overview_blocked_plain;
+    if (item.blockingKind === "stopped") return T.attention_reason_join(base, T.attention_stopped_reason);
+    if (item.blockingKind === "unmanaged") return T.attention_reason_join(base, T.attention_unmanaged_reason);
+    return base;
+  }
+  if (item.source === "request") {
+    if (item.requestState === "awaiting_consumption") return T.attention_request_recorded_reason;
+    return item.requestState === "uncertain" ? T.attention_request_uncertain_reason : T.attention_request_reason;
+  }
+  if (item.source === "proposal") return T.attention_proposal_reason;
+  if (item.source === "failed_run") return T.attention_failed_run_reason;
+  if (item.source === "result") return T.attention_result_reason;
+  return T.attention_notice_reason;
+}
+
+function attentionWho(item) {
+  if (item.source === "blocked" && item.blockingKind === "unmanaged") return T.attention_who(T.attention_who_unmanaged);
+  return T.attention_who(item.tier === "person" ? T.attention_who_person : (item.tier === "failure" ? T.attention_who_failure : T.attention_who_notice));
+}
+
+/* Selecting the command makes the text easy to copy by hand when the clipboard is not available. */
+function selectNodeText(node) {
+  try {
+    const selection = window.getSelection && window.getSelection();
+    if (!selection || !document.createRange) return;
+    const range = document.createRange();
+    range.selectNodeContents(node);
+    selection.removeAllRanges();
+    selection.addRange(range);
+  } catch (_err) {
+    /* The text stays selectable by hand. */
+  }
+}
+
+function copyAttentionCommand(command, codeEl, statusEl) {
+  const finish = (message) => {
+    statusEl.textContent = message;
+    setTimeout(() => { if (statusEl.textContent === message) statusEl.textContent = ""; }, ATTENTION_COPIED_MS);
+  };
+  const clipboard = typeof navigator !== "undefined" && navigator && navigator.clipboard;
+  if (!clipboard || typeof clipboard.writeText !== "function") {
+    selectNodeText(codeEl);
+    finish(T.attention_copy_failed);
+    return;
+  }
+  Promise.resolve().then(() => clipboard.writeText(command)).then(
+    () => finish(T.attention_copied),
+    () => { selectNodeText(codeEl); finish(T.attention_copy_failed); },
+  );
+}
+
+function createAttentionCard(item, factoryId, open) {
+  const tier = ATTENTION_TIERS[item.tier] || ATTENTION_TIERS.notice;
+  const waiting = item.source === "request" && item.requestState === "awaiting_answer";
+  const card = el("li", undefined, { class: "collection-item" });
+  const word = waiting ? LABELS.step.waitingForYou : tier.word();
+  const headline = attentionHeadline(item);
+  card.append(
+    el("span", `${tier.symbol} ${word}`, { class: `chip ${toneClasses(tier.tone)}` }),
+    el("h4", headline),
+    el("p", attentionReason(item)),
+    el("p", attentionWho(item)),
+  );
+  const viewLabel = getViewLabel(item.view, item.view);
+  const href = pageUrl({ factory: factoryId, view: item.view });
+  if (href) {
+    const linkRow = el("p");
+    linkRow.append(buildLink(T.attention_open_in(viewLabel), href));
+    card.append(linkRow);
+  }
+  const { command, noSingleCommand } = attentionCommand(item, factoryId);
+  if (noSingleCommand) card.append(el("p", T.attention_no_single_command, { class: "grey-text text-darken-3" }));
+  if (command) {
+    const codeEl = el("code", command, { class: "mono" });
+    const status = el("span", "", { "aria-live": "polite" });
+    const button = el("button", T.attention_copy, { type: "button", class: "btn-flat teal-text text-darken-3", "aria-label": T.attention_copy_named(command) });
+    button.addEventListener("click", () => copyAttentionCommand(command, codeEl, status));
+    const row = el("p");
+    row.append(codeEl, document.createTextNode(" "), button, document.createTextNode(" "), status);
+    card.append(el("p", T.attention_command_label, { class: "grey-text text-darken-3" }), row);
+  }
+  const facts = el("dl", undefined, { class: "row" });
+  for (const [label, value] of [[T.attention_fact_input, item.inputId], [T.attention_fact_attempt, item.attemptId], [T.attention_fact_request, item.requestId], [T.attention_fact_proposal, item.proposalId]]) {
+    if (value) facts.append(factItem(label, el("code", value, { class: "mono" })));
+  }
+  const details = detailsDisclosure(T.attention_heading, [facts, el("p", hintText("attention"), { class: "grey-text text-darken-3" })], open, headline);
+  card.append(details);
+  return { node: card, details };
+}
+
+/* Patches the list in place: a card whose content did not change is the same element across polls, so focus and open Details survive. */
+function patchAttention(ov, model, factoryId) {
+  const mode = model.deleted ? "deleted" : (model.items.length ? "list" : (model.readable ? "empty" : "unreadable"));
+  const sig = JSON.stringify([factoryId, mode, model.total > ATTENTION_ITEM_CAP, model.items]);
+  if (sig === ov.attentionSig) return;
+  ov.attentionSig = sig;
+  setTextIfChanged(ov.attentionCount, model.items.length ? (model.total > ATTENTION_ITEM_CAP ? T.attention_count_capped(ATTENTION_ITEM_CAP) : T.attention_count(model.items.length)) : "");
+  ov.attentionCount.hidden = !model.items.length;
+  const kept = new Map();
+  for (const item of model.items) {
+    const itemSig = JSON.stringify(item);
+    const prior = ov.attentionCards.get(item.key);
+    if (prior && prior.sig === itemSig) {
+      kept.set(item.key, prior);
+      continue;
+    }
+    /* Changed content rebuilds that card only, carrying over whether the operator opened its Details. */
+    const open = item.source === "uncertain" || Boolean(prior && prior.details && (prior.details.open || prior.details.hasAttribute("open")));
+    kept.set(item.key, { sig: itemSig, ...createAttentionCard(item, factoryId, open) });
+  }
+  ov.attentionCards = kept;
+  if (mode !== "list") {
+    const message = mode === "deleted" ? T.attention_deleted : (mode === "empty" ? T.attention_empty : T.attention_unreadable);
+    ov.attentionBody.replaceChildren(el("p", message));
+    return;
+  }
+  const nodes = model.items.map((item) => kept.get(item.key).node);
+  const same = ov.attentionList.parentNode === ov.attentionBody
+    && ov.attentionList.children.length === nodes.length
+    && nodes.every((node, i) => ov.attentionList.children[i] === node);
+  if (!same) ov.attentionList.replaceChildren(...nodes);
+  if (ov.attentionList.parentNode !== ov.attentionBody) ov.attentionBody.replaceChildren(ov.attentionList);
+}
+
 function createOverviewDom() {
   const staleSlot = el("div");
   const announcer = el("div", undefined, { class: "sr-only", "aria-live": "polite" });
@@ -2872,8 +3022,18 @@ function createOverviewDom() {
 
   const timelineCol = el("div", undefined, { class: "col s12 l7" });
   timelineCol.append(timelineCard);
-  /* Reserved for the Attention list (ticket 04); it holds nothing until that list exists. */
   const attentionSlot = el("div", undefined, { class: "col s12 l5" });
+  const attentionCard = el("section", undefined, { class: "card" });
+  const attentionContent = el("div", undefined, { class: "card-content" });
+  const attentionHeading = el("h3", T.attention_heading, { class: "card-title" });
+  const attentionCount = el("span", "", { class: `chip ${toneClasses("warn")}` });
+  attentionCount.hidden = true;
+  const attentionBody = el("div");
+  const attentionList = el("ul", undefined, { class: "collection" });
+  attentionList.setAttribute("aria-label", T.attention_heading);
+  attentionContent.append(attentionHeading, attentionCount, attentionBody);
+  attentionCard.append(attentionContent);
+  attentionSlot.append(attentionCard);
   const row = el("div", undefined, { class: "row" });
   row.append(timelineCol, attentionSlot);
 
@@ -2888,7 +3048,7 @@ function createOverviewDom() {
     headSlot, headSig: null,
     detailsEl: null, detailsNeeded: false,
     timelineCol, timelineCard, timelineShown: true, depthSlot, upNextList, finishedList, timelineSig: null,
-    attentionSlot,
+    attentionSlot, attentionCount, attentionBody, attentionList, attentionCards: new Map(), attentionSig: null,
   };
 }
 
@@ -2964,6 +3124,7 @@ function mountOrPatchOverview(data, transition, stale) {
     ov.timelineCol.replaceChildren(...(showTimeline ? [ov.timelineCard] : []));
   }
   if (showTimeline) patchOverviewTimeline(ov, model);
+  patchAttention(ov, summarizeAttentionItems(data, stateVal === "deleted" ? null : (queueState ? queueState.data : null)), state.selectedFactoryId);
 
   if (fresh) {
     dom.content.replaceChildren(...ov.root);

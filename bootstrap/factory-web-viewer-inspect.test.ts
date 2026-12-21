@@ -766,6 +766,12 @@ test("Inspect operation evidence, 3-way typed absence, sentinel leak scan, coord
 			assert.equal(propAttn.detail_view, "proposals");
 			assert.equal(propAttn.detail_url, `/api/factories/${activeFac.factory_id}/proposals`);
 			assert.equal(propAttn.explanation, "A learned-constraint proposal is pending human confirmation in Pi.");
+			// Ticket 04: the queue read carries the same Attention items so the Overview needs no extra request.
+			const queueRes = await fetch(`${viewer.url}/api/factories/${activeFac.factory_id}/queue?filter=all`);
+			const queueText = await queueRes.text();
+			assertNoLeaks(queueText, "queue attention with proposal");
+			assert.deepEqual(JSON.parse(queueText).attention, settledJson.attention_summary.attention, "queue attention is the Inspect attention summary");
+			assert.ok(JSON.parse(queueText).attention.items.some((item: any) => item.kind === "constraint_proposal" && typeof item.proposal_id === "string"));
 		},
 	);
 
@@ -1151,6 +1157,15 @@ test("Inspect reports pending and uncertain direction request counts and attenti
 			assert.equal(intAttn.detail_view, "requests");
 			assert.equal(intAttn.detail_url, `/api/factories/${fac.factory_id}/requests`);
 			assert.equal(intAttn.explanation, "A node or review loop is waiting for human direction or exhaustion review in Pi.");
+			const queueRes = await fetch(`${viewer.url}/api/factories/${fac.factory_id}/queue?filter=all`);
+			const queueText = await queueRes.text();
+			for (const sentinel of ["SENTINEL_REQ_Q1", "SENTINEL_REQ_R1", f.root, f.cwd, f.home, statePath, coordinationPath]) assert.equal(queueText.includes(sentinel), false, `queue attention leaked ${sentinel}`);
+			const queueAttn = JSON.parse(queueText).attention.items.find((item: any) => item.kind === "intervention");
+			assert.deepEqual(queueAttn, intAttn, "the queue read carries the pending request as an Attention item with its request id");
+			assert.equal(typeof queueAttn.request_id, "string");
+			const states = JSON.parse(queueText).attention.items.filter((item: any) => item.kind === "intervention").map((item: any) => item.request_state);
+			assert.ok(states.every((v: unknown) => ["awaiting_answer", "awaiting_consumption", "uncertain"].includes(v as string)), `request_state is a bounded word: ${states}`);
+			assert.ok(states.length >= 1 && states.every((v: string) => v === "uncertain"), `reconciliation-uncertain requests are reported as uncertain: ${states}`);
 		},
 	);
 });

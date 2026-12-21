@@ -577,6 +577,60 @@
     overview_last_result: (p1) => `Last result ${p1}`,
     overview_queue_unavailable: "The queue could not be read just now.",
     overview_join: (p1, p2) => `${p1} · ${p2}`,
+    attention_heading: "Attention",
+    attention_count: (p1) => `${p1} open`,
+    attention_empty: "Nothing needs you right now.",
+    attention_unreadable: "Attention could not be read just now.",
+    attention_deleted: "This factory was permanently retired, so it has no live Attention items.",
+    attention_tier_person: "Needs you",
+    attention_tier_failure: "Failed",
+    attention_tier_notice: "Notice",
+    attention_blocked: (p1) => `The next input is held: ${p1}`,
+    attention_blocked_plain: "The next input is held",
+    attention_request: "A request is waiting for your answer",
+    attention_request_recorded: "Your answer is saved and waiting to be picked up",
+    attention_request_recorded_reason: "The answer was recorded and the waiting node has not used it yet. This usually clears within moments. If it stays here, the wake command resends the wake-up only.",
+    attention_request_uncertain: "A request cannot be confirmed",
+    attention_request_uncertain_reason: "The request's records could not be fully checked. List the requests in the managing Pi session to see where it stands.",
+    attention_stopped_reason: "The factory is stopped. Resume it only if you want launches to continue.",
+    attention_unmanaged_reason: "No Pi session manages this factory. Use /factory resume or /factory takeover from an interactive Pi session.",
+    attention_reason_join: (p1, p2) => `${p1} ${p2}`,
+    attention_count_capped: (p1) => `${p1}+ open`,
+    attention_request_reason: "A node or review loop is waiting for a person to give direction or review its limit.",
+    attention_proposal: "A proposed rule is waiting for review",
+    attention_proposal_reason: "A learned-constraint proposal does nothing until a person confirms or rejects it.",
+    attention_failed_run: "A run failed and needs a look",
+    attention_failed_run_reason: "A launch or run failed, or its wrap-up could not finish cleanly.",
+    attention_result_failed: (p1) => `A recent run failed: ${p1}`,
+    attention_result_partial: (p1) => `A recent run partly failed: ${p1}`,
+    attention_result_reason: "This run settled without a clean result.",
+    attention_notice: "Can't confirm some of the evidence",
+    attention_notice_reason: "Some records could not be read or checked, so the viewer cannot say for certain what happened.",
+    attention_who_person: "You, in the managing Pi session",
+    attention_who_unmanaged: "You, in an interactive Pi session",
+    attention_who_failure: "You: look at it in the managing Pi session",
+    attention_who_notice: "You: check the evidence in the managing Pi session",
+    attention_who: (p1) => `Who must act: ${p1}`,
+    attention_no_single_command: "No single command fixes this. Open the managing Pi session and inspect the blocker.",
+    attention_open_in: (p1) => `See it in ${p1}`,
+    attention_command_label: "Pi command",
+    attention_copy: "Copy command",
+    attention_copy_named: (p1) => `Copy command: ${p1}`,
+    attention_copied: "Copied",
+    attention_copy_failed: "Could not copy. Select the command text and copy it yourself.",
+    attention_fact_input: "Input",
+    attention_fact_attempt: "Attempt",
+    attention_fact_request: "Request",
+    attention_fact_proposal: "Proposal",
+    attention_cmd_resume: (p1) => `/factory resume ${p1}`,
+    attention_cmd_inspect: (p1) => `/factory inspect ${p1}`,
+    attention_cmd_respond: (p1, p2) => `/factory respond ${p1} ${p2}`,
+    attention_cmd_wake: (p1, p2) => `/factory wake ${p1} ${p2}`,
+    attention_cmd_requests: (p1) => `/factory requests ${p1}`,
+    attention_cmd_review: (p1, p2) => `/factory review-proposal ${p1} ${p2}`,
+    attention_cmd_proposals: (p1) => `/factory proposals ${p1}`,
+    attention_cmd_receipt: (p1, p2) => `/factory receipt ${p1} ${p2}`,
+    attention_cmd_queue: (p1) => `/factory queue ${p1} --all`,
     clock_join: (p1, p2) => `${p1} ${p2}`,
   });
 
@@ -669,6 +723,7 @@
       "info": "Info",
       "stale": "Stale",
     }),
+    attention: { label: "Attention", hint: "Things that need the operator's eyes or a decision. Nothing here acts on anything: run the Pi command in the managing Pi session.", glossaryTerm: "Attention item" },
     details: { label: "Details", hint: "Identifiers and evidence for checking this record. Opens by itself when evidence is damaged, uncertain or unavailable, or when the running version differs from the latest.", glossaryTerm: "Evidence unavailable" },
     unconfirmed: { label: "Can't confirm: data missing", hint: "The evidence needed to confirm this was not found or could not be verified.", glossaryTerm: "Evidence unavailable" },
     boundVersion: { label: "Version", legacy: "Bound version", hint: "The factory definition version this work is bound to.", glossaryTerm: "Factory definition version" },
@@ -1801,6 +1856,112 @@
     return { open, done };
   }
 
+  /* ---------- Attention items (Overview) ---------- */
+
+  /* A head held for a reason a person must clear. A head held by its own running run (factory_held) is ordinary busy time. */
+  const ATTENTION_BLOCKING_KINDS = freezeSet(["unmanaged", "stopped", "checkout_held", "preflight", "compatibility", "ceiling"]);
+  const ATTENTION_RESULT_WINDOW = 5;
+  const ATTENTION_ITEM_CAP = 50;
+  const ATTENTION_SCAN_CAP = 5000;
+  const COMMAND_TOKEN = Object.freeze(/^[A-Za-z0-9._:-]{1,128}$/);
+
+  function attentionText(value) {
+    return typeof value === "string" && value ? value : null;
+  }
+
+  /* The ordered Attention items for one factory, from the live snapshot and the queue read (which carries Inspect's attention items).
+     Order: needs a person, then failures, then notices; each group keeps a fixed source order so a poll never reshuffles it. */
+  function summarizeAttentionItems(live, queue) {
+    if (live && live.state === "deleted") return { deleted: true, readable: true, items: [] };
+    const q = queue && typeof queue === "object" && Array.isArray(queue.entries) ? queue : null;
+    const blocked = [];
+    const requests = [];
+    const proposals = [];
+    const failedRuns = [];
+    const results = [];
+    const unconfirmedRequests = [];
+    let unconfirmed = Boolean(live && live.state === "uncertain");
+    if (q) {
+      if (q.evidence === "unavailable" || q.evidence === "uncertain") unconfirmed = true;
+      const head = q.head_status && typeof q.head_status === "object" ? q.head_status : null;
+      const headEntry = q.entries.find((e) => e && typeof e === "object" && e.is_head);
+      const headInput = attentionText(head && head.input_id);
+      if (head && headInput) {
+        const kind = attentionText(head.blocking_kind) || "";
+        if (kind === "uncertain") unconfirmed = true;
+        else if ((head.eligible === false && ATTENTION_BLOCKING_KINDS.has(kind)) || (headEntry && headEntry.disposition === "blocked" && kind !== "empty")) {
+          blocked.push({
+            key: `blocked:${headInput}`, tier: "person", source: "blocked", view: "queue", blockingKind: kind,
+            reference: attentionText(head.reference), inputId: headInput, reason: attentionText(head.explanation),
+          });
+        }
+      }
+      const split = splitQueueEntries(q.entries);
+      const recent = new Set(split.done.slice(0, ATTENTION_RESULT_WINDOW).map((e) => e.input_id));
+      const entryByInput = new Map(q.entries.filter((e) => e && typeof e === "object").map((e) => [e.input_id, e]));
+      /* Inspect reports a failed run for every settled failure, forever. A finished input stays listed only while it is among the most recent results;
+         a cleared or discarded input has been dealt with. An item with no matching input is kept (conservative). */
+      const stillRelevant = (inputId) => {
+        const entry = inputId ? entryByInput.get(inputId) : null;
+        if (!entry) return true;
+        if (entry.disposition === "cleared" || entry.disposition === "discarded") return false;
+        if (entry.disposition === "settled") return recent.has(inputId);
+        return true;
+      };
+      const rawItems = q.attention && Array.isArray(q.attention.items) ? q.attention.items : [];
+      /* Classify and window every item first; only the displayed list is capped, so a fresh item is never cut off behind old ones. */
+      const items = rawItems.slice(0, ATTENTION_SCAN_CAP);
+      items.forEach((item, index) => {
+        if (!item || typeof item !== "object") return;
+        const ids = { inputId: attentionText(item.input_id), attemptId: attentionText(item.attempt_id), requestId: attentionText(item.request_id), proposalId: attentionText(item.proposal_id) };
+        const requestState = item.request_state === "awaiting_consumption" || item.request_state === "uncertain" ? item.request_state : "awaiting_answer";
+        if (item.kind === "intervention") {
+          if (requestState !== "awaiting_answer") unconfirmedRequests.push({ key: `request:${ids.requestId || index}`, tier: "notice", source: "request", view: "requests", requestState, ...ids });
+          else requests.push({ key: `request:${ids.requestId || index}`, tier: "person", source: "request", view: "requests", requestState, ...ids });
+        }
+        else if (item.kind === "constraint_proposal") proposals.push({ key: `proposal:${ids.proposalId || index}`, tier: "person", source: "proposal", view: "proposals", ...ids });
+        else if (item.kind === "failed_run") { if (stillRelevant(ids.inputId)) failedRuns.push({ key: `failed:${ids.attemptId || ids.inputId || index}`, tier: "failure", source: "failed_run", view: "queue", ...ids }); }
+        else unconfirmed = true;
+      });
+      const reported = new Set(failedRuns.map((item) => item.inputId).filter(Boolean));
+      for (const entry of split.done.slice(0, ATTENTION_RESULT_WINDOW)) {
+        if (entry.disposition !== "settled" || (entry.run_outcome !== "failed" && entry.run_outcome !== "partial")) continue;
+        const inputId = attentionText(entry.input_id);
+        if (inputId && reported.has(inputId)) continue;
+        results.push({ key: `result:${inputId || entry.reference}`, tier: "failure", source: "result", view: "queue", outcome: entry.run_outcome, reference: attentionText(entry.reference), inputId });
+      }
+    }
+    const notices = unconfirmed ? [{ key: "notice:uncertain", tier: "notice", source: "uncertain", view: "queue" }] : [];
+    const ordered = [...blocked, ...requests, ...proposals, ...failedRuns, ...results, ...unconfirmedRequests, ...notices];
+    return { deleted: false, readable: q !== null, total: ordered.length, items: ordered.slice(0, ATTENTION_ITEM_CAP) };
+  }
+
+  /* The Pi command that acts on an item, built only from commands the factory docs and Pi registrations define, and only from safe tokens. */
+  function attentionCommand(item, factoryId) {
+    if (typeof factoryId !== "string" || !VALID_ID.test(factoryId)) return { command: null, noSingleCommand: false };
+    const token = (value) => (typeof value === "string" && COMMAND_TOKEN.test(value) ? value : null);
+    switch (item.source) {
+      case "blocked":
+        if (item.blockingKind === "unmanaged" || item.blockingKind === "stopped") return { command: T.attention_cmd_resume(factoryId), noSingleCommand: false };
+        return { command: T.attention_cmd_inspect(factoryId), noSingleCommand: true };
+      case "request": {
+        const id = token(item.requestId);
+        if (item.requestState === "uncertain" || !id) return { command: T.attention_cmd_requests(factoryId), noSingleCommand: false };
+        return { command: item.requestState === "awaiting_consumption" ? T.attention_cmd_wake(factoryId, id) : T.attention_cmd_respond(factoryId, id), noSingleCommand: false };
+      }
+      case "proposal": {
+        const id = token(item.proposalId);
+        return { command: id ? T.attention_cmd_review(factoryId, id) : T.attention_cmd_proposals(factoryId), noSingleCommand: false };
+      }
+      case "result": {
+        const ref = token(item.reference);
+        return { command: ref ? T.attention_cmd_receipt(factoryId, ref) : T.attention_cmd_queue(factoryId), noSingleCommand: false };
+      }
+      default:
+        return { command: T.attention_cmd_inspect(factoryId), noSingleCommand: false };
+    }
+  }
+
   root.FactoryViewerSafe = Object.freeze({
     VALID_ID,
     VALID_VERSION,
@@ -1854,5 +2015,8 @@
     formatRunDuration,
     formatAge,
     splitQueueEntries,
+    summarizeAttentionItems,
+    attentionCommand,
+    ATTENTION_ITEM_CAP,
   });
 })(typeof globalThis !== "undefined" ? globalThis : this);

@@ -517,15 +517,15 @@ test("A settled run whose steps are no longer mounted still reads as ended, with
 	});
 });
 
-test("The Overview reserves a column beside the timeline for the Attention list and shows no placeholder wording in it", async (t) => {
+test("The Overview shows its Attention list in the column beside the timeline", async (t) => {
 	await withViewer(t, async (boot) => {
 		const app = await boot("?factory=fac_1", { [LIVE]: runningLive(sevenSteps), [QUEUE]: emptyQueue });
 		const row = app.content.querySelectorAll("div").find((d) => d.classList.contains("row") && d.children.length === 2 && d.querySelector("section"))!;
 		assert.ok(row, "timeline row exists");
 		const [timeline, attention] = row.children as FakeElement[];
 		assert.ok(timeline.classList.contains("l7") && attention.classList.contains("l5"));
-		assert.equal(attention.children.length, 0, "nothing is shown in the reserved column");
-		assert.doesNotMatch(text(app.content), /nothing needs you|needs you/i, "no claim about attention before the list exists");
+		assert.equal(attention.querySelector("h3")?.textContent, "Attention");
+		assert.match(text(attention), /Nothing needs you right now\./, "a readable queue with nothing outstanding says so (ticket 04 covers every item type)");
 		app.dispose();
 	});
 });

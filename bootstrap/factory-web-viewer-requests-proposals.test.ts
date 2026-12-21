@@ -461,6 +461,13 @@ test("Slice 2: Requests cover pending/awaiting_consumption/continuing/terminated
 			assert.doesNotMatch(awaiting.reconciliation_explanation, /\bsettled\b/i);
 			assert.equal(awaiting.uncertain, false);
 
+			// Ticket 04: the queue read tells the Overview which of these still need an answer.
+			const queueRead = await getJson(`${viewer.url}/api/factories/${fac.factory_id}/queue?filter=all`);
+			const stateOf = (id: string) => queueRead.body.attention.items.find((item: any) => item.kind === "intervention" && item.request_id === id)?.request_state;
+			assert.equal(stateOf(pendingBuildId), "awaiting_answer");
+			assert.equal(stateOf(awaitingId), "awaiting_consumption");
+			assert.equal(queueRead.text.includes("PRIVATE_DECLINE_NOTE"), false, "queue attention does not carry the recorded answer");
+
 			const cont = recs.find(r => r.request_id === continuingId);
 			assert.ok(cont);
 			assert.equal(cont.state, "responded");
