@@ -111,7 +111,8 @@ test("A tile whose evidence is counted unavailable says it cannot be confirmed, 
 		outcomes: { available: false, error: "Outcome store unreadable", settled_count: 0, cleared_count: 0, with_outcome_count: null, unrecorded_count: null, coverage_label: "0 settled, outcome evidence unavailable", by_kind: {}, records: [] },
 		metrics: { cycle_time: noSample("cycle_time", { unavailable_count: 2, unavailable_by_reason: { not_settled: 2 } }), first_pass_approval_rate: noSample("first_pass_approval_rate", { unavailable_count: 1, unavailable_by_reason: { session_dir_removed: 1 } }) },
 	}));
-	for (const name of ["Runs settled", "First-pass approval", "Typical cycle time", "Outcomes recorded"]) assert.match(text(tileNamed(app, name)), /Can't confirm/, name);
+	assert.match(text(tileNamed(app, "Runs settled")), /No data yet/, "the settled count does not depend on the outcome store");
+	for (const name of ["First-pass approval", "Typical cycle time", "Outcomes recorded"]) assert.match(text(tileNamed(app, name)), /Can't confirm/, name);
 	assert.equal(evidence(app).hasAttribute("open"), true, "evidence-unavailable states open Evidence");
 	app.dispose();
 });
@@ -142,7 +143,10 @@ test("Three charts are inline SVG with a visible heading, a text alternative and
 	}
 	// Colours are presentation attributes only; no element carries a style attribute anywhere in the view.
 	assert.deepEqual(collectAllElements(app.content).filter((e) => e.hasAttribute("style")).map(tag), []);
-	for (const rect of svgs[1].querySelectorAll("rect")) assert.match(rect.getAttribute("fill")!, /^#[0-9a-f]{6}$/);
+	for (const rect of svgs[1].querySelectorAll("rect").concat(svgs[2].querySelectorAll("rect"))) assert.match(rect.getAttribute("fill")!, /^#[0-9a-f]{6}$/);
+	// One series over nominal categories: every bar takes the same slot-1 hue; the neutral grey marks Unrecorded only.
+	assert.deepEqual([...new Set(svgs[2].querySelectorAll("rect").map((r) => r.getAttribute("fill")))], ["#257de0"]);
+	assert.deepEqual(svgs[1].querySelectorAll("rect").map((r) => r.getAttribute("fill")), ["#257de0", "#257de0", "#257de0", "#757575"]);
 	app.dispose();
 });
 
@@ -199,5 +203,62 @@ test("Unavailable metrics evidence still shows its banner and no tiles or charts
 	const app = await boot(t, { factory_id: "fac_1", evidence: "unavailable", explanation: "Gone" });
 	assert.equal(charts(app).length, 0);
 	assert.match(text(app.content), /Gone/);
+	app.dispose();
+});
+
+test("Large token totals get compact on-chart labels that stay inside the viewBox, with exact figures kept in the list and Evidence", async (t) => {
+	const app = await boot(t, healthy({ token_ledger: { available: true, totals: { input: 12345678, cache_read: 123456789, cache_write: 1000000, output: 999999999 }, recorded_attempts: 7, usage_unavailable_count: 0, usage_unavailable_by_reason: {}, runs_without_evidence_count: 0, runs_without_evidence_by_reason: {}, command_nodes_skipped: 0, models: [] } }));
+	const svg = charts(app)[2];
+	const labels = svg.querySelectorAll("text").map(text);
+	for (const compact of ["12.3M", "124.5M", "1.0B"]) assert.ok(labels.includes(compact), `${compact} in ${labels.join(",")}`);
+	assert.equal(labels.some((l) => /^\d{7,}$/.test(l)), false, "no raw 7+ digit label on the chart");
+	const widest = 6.7;
+	for (const tx of svg.querySelectorAll("text")) {
+		if (tx.getAttribute("text-anchor") === "end") continue;
+		assert.ok(Number(tx.getAttribute("x")) + text(tx).length * widest <= 320, `label "${text(tx)}" fits the 320 viewBox`);
+	}
+	assert.ok(text(svg.parentNode as FakeElement).includes("Cache: 124456789"), "exact total in the text list");
+	assert.ok(text(evidence(app)).includes("124456789"), "exact total in the Evidence table");
+	app.dispose();
+});
+
+test("Chart empty states agree with the tiles: counted unavailable evidence says it cannot be confirmed", async (t) => {
+	const app = await boot(t, healthy({
+		cycle_time_series: [],
+		token_ledger: { available: false, usage_unavailable_count: 2, usage_unavailable_by_reason: { pre_ledger_version: 2 }, runs_without_evidence_count: 0, runs_without_evidence_by_reason: {} },
+		metrics: { cycle_time: noSample("cycle_time", { unavailable_count: 1, unavailable_by_reason: { not_settled: 1 } }), first_pass_approval_rate: noSample("first_pass_approval_rate") },
+	}));
+	const card = (title: string) => app.content.querySelectorAll("section").find((s) => s.querySelector("h3") && text(s.querySelector("h3")!) === title)!;
+	assert.match(text(tileNamed(app, "Typical cycle time")), /Can't confirm/);
+	assert.match(text(card("Cycle time per input")), /Can't confirm this chart/);
+	assert.match(text(card("Token split")), /Can't confirm this chart/);
+	assert.doesNotMatch(text(card("Token split")), /No data yet/);
+	app.dispose();
+});
+
+test("The page draws and lists only the latest 100 cycle-time points and says so", async (t) => {
+	const series = Array.from({ length: 250 }, (_, i) => ({ input_id: `in_${i}`, settled_at: new Date(Date.UTC(2026, 0, 1) + i * 3600_000).toISOString(), duration_ms: 1000 + i }));
+	const app = await boot(t, healthy({ cycle_time_series: series }));
+	const svg = charts(app)[0];
+	assert.equal(svg.querySelectorAll("circle").length, 100);
+	assert.match(svg.getAttribute("aria-label")!, /Showing the latest 100 of 250 inputs\./);
+	const body = text(evidence(app));
+	assert.ok(body.includes("Showing the latest 100 of 250 inputs."));
+	assert.ok(body.includes("in_249") && body.includes("in_150") && !body.includes("in_149 "), "the table lists the latest 100 only");
+	assert.equal(evidence(app).querySelectorAll("table").find((tb) => text(tb).includes("Data: cycle time per input"))!.querySelectorAll("tr").length, 101, "header plus 100 rows");
+	assert.match(text(tileNamed(app, "Typical cycle time")), /1\.0m.*3 runs/, "the tile keeps the payload's own figure");
+	app.dispose();
+});
+
+test("A single settled input draws its date under the point, and Runs settled with no settled runs says No data yet even when outcomes are unreadable", async (t) => {
+	const one = await boot(t, healthy({ cycle_time_series: [{ input_id: "in_1", settled_at: "2026-12-18T10:00:00.000Z", duration_ms: 60000 }] }));
+	const svg = charts(one)[0];
+	const point = Number(svg.querySelectorAll("circle")[0].getAttribute("cx"));
+	const dateLabel = svg.querySelectorAll("text").find((x) => text(x) === "2026-12-18")!;
+	assert.equal(Number(dateLabel.getAttribute("x")), point);
+	one.dispose();
+	const app = await boot(t, healthy({ outcomes: { available: false, error: "x", settled_count: 0, cleared_count: 0, with_outcome_count: null, unrecorded_count: null, coverage_label: "0 settled, outcome evidence unavailable", by_kind: {}, records: [] } }));
+	assert.match(text(tileNamed(app, "Runs settled")), /No data yet/);
+	assert.match(text(tileNamed(app, "Outcomes recorded")), /Can't confirm/);
 	app.dispose();
 });

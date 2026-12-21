@@ -4127,9 +4127,11 @@ function metricMissingNode(metric) {
 
 /* Series colours are SVG presentation attributes (no style attribute, no new CSS): the dataviz categorical slots 1 to 4 and a neutral grey,
    validated for the white card surface; the labels and the Evidence data tables carry the identity of each mark as well. */
-const STATS_COLOURS = Object.freeze({ one: "#257de0", two: "#f47230", three: "#00b894", four: "#f2a600", neutral: "#757575", ring: "#ffffff", grid: "#e0e0e0", axis: "#757575" });
+const STATS_COLOURS = Object.freeze({ one: "#257de0", neutral: "#757575", ring: "#ffffff", grid: "#e0e0e0", axis: "#757575" });
 const STATS_TEXT_CLASS = "grey-text text-darken-3";
 const STATS_VIEW_WIDTH = 320;
+/* The page draws and lists only the latest points of the cycle-time series; the payload itself is unbounded. */
+const STATS_CYCLE_POINT_LIMIT = 100;
 
 function statsTile(label, valueNode, detailNode) {
   const col = el("div", undefined, { class: "col s12 m6 l3" });
@@ -4158,7 +4160,7 @@ function statsTiles(data, m, withheld) {
   if (statsHasCount(outcomes.settled_count) && outcomes.settled_count > 0) {
     row.append(statsTile(T.stats_tile_runs_settled, String(outcomes.settled_count), T.stats_cleared_of(outcomes.cleared_count ?? 0, outcomes.settled_count)));
   } else {
-    row.append(statsTile(T.stats_tile_runs_settled, outcomes.available === false ? unconfirmedNode() : noData()));
+    row.append(statsTile(T.stats_tile_runs_settled, noData()));
   }
 
   // First-pass approval
@@ -4220,25 +4222,50 @@ function statsCycleSeries(data) {
     && statsHasCount(point.duration_ms) && Number.isFinite(Date.parse(point.settled_at)));
 }
 
+/* Compact on-chart numbers (12.3M); the exact figure stays in the text list and the Evidence table. */
+function statsCompact(n) {
+  if (n < 10000) return String(n);
+  const units = [T.stats_compact_k, T.stats_compact_m, T.stats_compact_b];
+  let value = n;
+  let unit = 0;
+  do { value /= 1000; unit += 1; } while (unit < units.length && Number(value.toFixed(1)) >= 1000);
+  return units[unit - 1](value.toFixed(1));
+}
+
+/* Same rule as metricMissingNode: counted or unknown unavailable evidence is unconfirmed; a clean absence is "No data yet". */
+function statsMetricUnconfirmed(metric) {
+  return (metric?.unavailable_count ?? 0) > 0 || metric === undefined || metric === null;
+}
+
+function statsLedgerUnconfirmed(ledger) {
+  return !ledger || (ledger.usage_unavailable_count ?? 0) > 0 || (ledger.runs_without_evidence_count ?? 0) > 0;
+}
+
+function statsCycleDrawn(series) {
+  return series.length > STATS_CYCLE_POINT_LIMIT ? series.slice(-STATS_CYCLE_POINT_LIMIT) : series;
+}
+
 function statsDay(iso) {
   return String(iso).slice(0, 10);
 }
 
 function statsCycleChart(data, withheld) {
   const title = T.stats_chart_cycle_title;
-  const series = withheld ? [] : statsCycleSeries(data);
-  if (!series.length) return statsChartCard(title, statsEmptyBody(withheld, false));
+  const all = withheld ? [] : statsCycleSeries(data);
+  if (!all.length) return statsChartCard(title, statsEmptyBody(withheld, statsMetricUnconfirmed(data.metrics?.cycle_time)));
+  const series = statsCycleDrawn(all);
   const durations = series.map((p) => p.duration_ms);
   const latest = series[series.length - 1];
   const from = statsDay(series[0].settled_at);
   const to = statsDay(latest.settled_at);
-  const summary = T.stats_cycle_summary(series.length, formatMetricsDurationMs(latest.duration_ms), formatMetricsDurationMs(Math.min(...durations)), formatMetricsDurationMs(Math.max(...durations)), from, to);
+  const summary = T.stats_cycle_summary(series.length, formatMetricsDurationMs(latest.duration_ms), formatMetricsDurationMs(durations.reduce((a, b) => Math.min(a, b))), formatMetricsDurationMs(durations.reduce((a, b) => Math.max(a, b))), from, to)
+    + (all.length > series.length ? ` ${T.stats_cycle_truncated(series.length, all.length)}` : "");
   const height = 190;
   const left = 56;
   const right = STATS_VIEW_WIDTH - 14;
   const top = 18;
   const bottom = 150;
-  const maxMs = Math.max(...durations, 1);
+  const maxMs = durations.reduce((a, b) => Math.max(a, b), 1);
   const t0 = Date.parse(series[0].settled_at);
   const t1 = Date.parse(latest.settled_at);
   const xOf = (iso) => (t1 > t0 ? left + ((Date.parse(iso) - t0) / (t1 - t0)) * (right - left) : (left + right) / 2);
@@ -4249,8 +4276,11 @@ function statsCycleChart(data, withheld) {
     plot.append(svgEl("line", { x1: left, y1: yOf(ms), x2: right, y2: yOf(ms), stroke: ms === 0 ? STATS_COLOURS.axis : STATS_COLOURS.grid, "stroke-width": "1" }));
     plot.append(statsText(left - 6, yOf(ms) + 4, formatMetricsDurationMs(ms), "end"));
   }
-  plot.append(statsText(left, height - 8, from, series.length > 1 ? "start" : "middle"));
-  if (series.length > 1) plot.append(statsText(right, height - 8, to, "end"));
+  if (series.length > 1) {
+    plot.append(statsText(left, height - 8, from, "start"), statsText(right, height - 8, to, "end"));
+  } else {
+    plot.append(statsText(xOf(latest.settled_at), height - 8, from, "middle"));
+  }
   svg.append(plot);
   if (series.length > 1) {
     svg.append(svgEl("path", { d: series.map((p, i) => `${i ? "L" : "M"}${xOf(p.settled_at).toFixed(1)} ${yOf(p.duration_ms).toFixed(1)}`).join(" "), fill: "none", stroke: STATS_COLOURS.one, "stroke-width": "2", "stroke-linejoin": "round", "stroke-linecap": "round" }));
@@ -4267,7 +4297,7 @@ function statsCycleChart(data, withheld) {
 function statsBarChart(title, summary, rows) {
   const rowHeight = 30;
   const labelWidth = 104;
-  const barMax = STATS_VIEW_WIDTH - labelWidth - 56;
+  const barMax = STATS_VIEW_WIDTH - labelWidth - 68;
   const largest = Math.max(...rows.map((r) => r.value), 1);
   const svg = statsChartSvg(title, summary, rows.length * rowHeight + 8);
   const labels = svgEl("g", { class: STATS_TEXT_CLASS });
@@ -4276,7 +4306,7 @@ function statsBarChart(title, summary, rows) {
     const width = row.value > 0 ? Math.max(2, (row.value / largest) * barMax) : 0;
     labels.append(statsText(0, y + 18, row.name));
     if (width > 0) svg.append(svgEl("rect", { x: labelWidth, y: y + 4, width: width.toFixed(1), height: "18", rx: "2", fill: row.colour }));
-    labels.append(statsText(labelWidth + width + 6, y + 18, String(row.value)));
+    labels.append(statsText(labelWidth + width + 6, y + 18, statsCompact(row.value)));
   });
   svg.append(labels);
   const list = el("ul", undefined, { class: "grey-text text-darken-3" });
@@ -4289,9 +4319,9 @@ function statsOutcomeRows(outcomes) {
   const count = (kind) => (statsHasCount(byKind[kind]) ? byKind[kind] : 0);
   return [
     { name: T.stats_outcome_merged, value: count("merged"), colour: STATS_COLOURS.one },
-    { name: T.stats_outcome_reverted, value: count("reverted"), colour: STATS_COLOURS.two },
-    { name: T.stats_outcome_abandoned, value: count("abandoned"), colour: STATS_COLOURS.three },
-    { name: T.stats_outcome_escaped_defect, value: count("escaped-defect"), colour: STATS_COLOURS.four },
+    { name: T.stats_outcome_reverted, value: count("reverted"), colour: STATS_COLOURS.one },
+    { name: T.stats_outcome_abandoned, value: count("abandoned"), colour: STATS_COLOURS.one },
+    { name: T.stats_outcome_escaped_defect, value: count("escaped-defect"), colour: STATS_COLOURS.one },
     { name: T.stats_outcome_unrecorded, value: statsHasCount(outcomes.unrecorded_count) ? outcomes.unrecorded_count : 0, colour: STATS_COLOURS.neutral },
   ];
 }
@@ -4300,8 +4330,8 @@ function statsTokenRows(ledger) {
   const t = ledger.totals;
   return [
     { name: T.stats_token_input, value: t.input, colour: STATS_COLOURS.one },
-    { name: T.stats_token_cache, value: t.cache_read + t.cache_write, colour: STATS_COLOURS.two },
-    { name: T.stats_token_output, value: t.output, colour: STATS_COLOURS.three },
+    { name: T.stats_token_cache, value: t.cache_read + t.cache_write, colour: STATS_COLOURS.one },
+    { name: T.stats_token_output, value: t.output, colour: STATS_COLOURS.one },
   ];
 }
 
@@ -4326,15 +4356,17 @@ function statsCharts(data, withheld) {
   const ledger = data.token_ledger || {};
   row.append(!withheld && statsTokensAvailable(data)
     ? statsChartCard(T.stats_chart_tokens_title, statsBarChart(T.stats_chart_tokens_title, T.stats_tokens_summary(ledger.recorded_attempts), statsTokenRows(ledger)))
-    : statsChartCard(T.stats_chart_tokens_title, statsEmptyBody(withheld, false)));
+    : statsChartCard(T.stats_chart_tokens_title, statsEmptyBody(withheld, statsLedgerUnconfirmed(data.token_ledger))));
   return row;
 }
 
 /* One data table per chart, for the Evidence section; a chart without data has no table. */
 function statsChartDataTables(data, withheld) {
   const tables = [];
-  const series = withheld ? [] : statsCycleSeries(data);
+  const all = withheld ? [] : statsCycleSeries(data);
+  const series = statsCycleDrawn(all);
   if (series.length) {
+    if (all.length > series.length) tables.push(el("p", T.stats_cycle_truncated(series.length, all.length)));
     tables.push(buildTable(
       T.stats_data_cycle,
       [T.input, T.stats_col_settled_at, T.stats_col_cycle_time],
