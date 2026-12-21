@@ -1932,7 +1932,7 @@
         else if ((head.eligible === false && ATTENTION_BLOCKING_KINDS.has(kind)) || (headEntry && headEntry.disposition === "blocked" && kind !== "empty")) {
           blocked.push({
             key: `blocked:${headInput}`, tier: "person", source: "blocked", view: "work", blockingKind: kind,
-            reference: attentionText(head.reference), inputId: headInput, reason: attentionText(head.explanation),
+            reference: attentionText(head.reference), linkReference: attentionText(head.reference), inputId: headInput, reason: attentionText(head.explanation),
           });
         }
       }
@@ -1960,7 +1960,7 @@
           else requests.push({ key: `request:${ids.requestId || index}`, tier: "person", source: "request", view: "needs-you", requestState, ...ids });
         }
         else if (item.kind === "constraint_proposal") proposals.push({ key: `proposal:${ids.proposalId || index}`, tier: "person", source: "proposal", view: "needs-you", ...ids });
-        else if (item.kind === "failed_run") { if (stillRelevant(ids.inputId)) failedRuns.push({ key: `failed:${ids.attemptId || ids.inputId || index}`, tier: "failure", source: "failed_run", view: "work", ...ids }); }
+        else if (item.kind === "failed_run") { if (stillRelevant(ids.inputId)) failedRuns.push({ key: `failed:${ids.attemptId || ids.inputId || index}`, tier: "failure", source: "failed_run", view: "work", linkReference: attentionText(entryByInput.get(ids.inputId)?.reference), ...ids }); }
         else unconfirmed = true;
       });
       const reported = new Set(failedRuns.map((item) => item.inputId).filter(Boolean));
@@ -1968,7 +1968,7 @@
         if (entry.disposition !== "settled" || (entry.run_outcome !== "failed" && entry.run_outcome !== "partial")) continue;
         const inputId = attentionText(entry.input_id);
         if (inputId && reported.has(inputId)) continue;
-        results.push({ key: `result:${inputId || entry.reference}`, tier: "failure", source: "result", view: "work", outcome: entry.run_outcome, reference: attentionText(entry.reference), inputId });
+        results.push({ key: `result:${inputId || entry.reference}`, tier: "failure", source: "result", view: "work", outcome: entry.run_outcome, reference: attentionText(entry.reference), linkReference: attentionText(entry.reference), inputId });
       }
     }
     const notices = unconfirmed ? [{ key: "notice:uncertain", tier: "notice", source: "uncertain", view: "work" }] : [];

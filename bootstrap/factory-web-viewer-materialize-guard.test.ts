@@ -2071,8 +2071,8 @@ test("Behavioural: every word a view shows comes from the label table (values sw
 				["inspect unavailable", "?factory=fac_1&view=definition", { "/api/factories/fac_1/inspect": { factory_id: "fac_1", evidence: "unavailable", explanation: "Cannot inspect" } }],
 				["queue", "?factory=fac_1&view=work", { "/api/factories/fac_1/queue?filter=open": queue([entry]) }],
 				["queue empty", "?factory=fac_1&view=work", { "/api/factories/fac_1/queue?filter=open": { ...queue([]), absence: "no records" } }],
-				["receipts", "?factory=fac_1&view=work&reference=ref-1", { "/api/factories/fac_1/receipts?reference=ref-1": receipt }],
-				["receipts blank", "?factory=fac_1&view=work", {}],
+				["work queue unreadable, deep-linked receipt", "?factory=fac_1&view=work&reference=ref-1", { "/api/factories/fac_1/receipts?reference=ref-1": receipt }],
+				["work queue mismatch", "?factory=fac_1&view=work", {}],
 				["work rows expand to their receipt", "?factory=fac_1&view=work", { "/api/factories/fac_1/queue?filter=open": queue([entry]), "/api/factories/fac_1/receipts?reference=ref-1": receipt }, async (app) => {
 					const summary = app.content.querySelectorAll("summary").find((el) => el.textContent.includes("ref-1"))!;
 					for (const fn of summary.listeners.get("click") ?? []) fn({});

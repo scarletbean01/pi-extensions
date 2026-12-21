@@ -259,6 +259,34 @@ test("Work rows expand to their receipt, read only when a row first opens, and a
 	});
 });
 
+test("A failed queue read still shows a deep-linked receipt and the lookup form, and a failed receipt is read again when reopened", async (t) => {
+	await withViewer(t, async (boot) => {
+		const app = await boot("?factory=fac_1&view=receipts&reference=ref-1", {
+			"/api/factories/fac_1/queue?filter=open": () => jsonResp(503, { error: "Queue is down" }),
+			"/api/factories/fac_1/receipts?reference=ref-1": receiptOf("ref-1"),
+		});
+		assert.match(app.content.textContent, /Queue is down/);
+		assert.match(app.content.textContent, /Receipt evidence is not a run report\./, "the receipt is read independently of the queue");
+		assert.ok(app.requested.includes("/api/factories/fac_1/receipts?reference=ref-1"));
+		assert.equal(app.content.querySelectorAll("form").length, 1, "the lookup form stays");
+		app.dispose();
+
+		let calls = 0;
+		const retry = await boot("?factory=fac_1&view=work", {
+			"/api/factories/fac_1/queue?filter=open": queueOf([queueRow(1, "ref-1")]),
+			"/api/factories/fac_1/receipts?reference=ref-1": () => (++calls === 1 ? jsonResp(503, { error: "Flaky" }) : jsonResp(200, receiptOf("ref-1"))),
+		});
+		await click(rowSummaries(retry)[0]);
+		assert.match(text(retry.content), /Flaky/);
+		await click(rowSummaries(retry)[0]);
+		assert.equal(calls, 2, "reopening a failed row reads it again");
+		assert.match(text(retry.content), /not a run report/);
+		await click(rowSummaries(retry)[0]);
+		assert.equal(calls, 2, "a read that worked is not repeated");
+		retry.dispose();
+	});
+});
+
 test("Needs you shows Requests and Proposals as two read-only sections, each failing on its own", async (t) => {
 	await withViewer(t, async (boot) => {
 		const both = {

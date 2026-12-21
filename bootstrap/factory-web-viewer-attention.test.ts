@@ -99,7 +99,7 @@ test("A blocked queue head is an Attention item with headline, reason, who must 
 		assert.match(text(card), /Needs you/, "the tier is a word as well as a symbol");
 		const link = card.querySelectorAll("a").find((a) => /Work/.test(a.textContent))!;
 		assert.ok(link, "links to Work");
-		assert.equal(link.getAttribute("href"), "/?factory=fac_1&view=work&filter=open");
+		assert.equal(link.getAttribute("href"), "/?factory=fac_1&view=work&reference=ref-held");
 		assert.equal(commandOf(card), "/factory resume fac_1", "docs/factory-guide.md: a stopped head is cleared by /factory resume");
 		assert.equal(card.querySelectorAll("button").length, 1, "the only control is the copy button");
 		app.dispose();
@@ -201,6 +201,25 @@ test("A failed run is a failure item and a failed or partial result among the la
 		], "failures newest result first; a cleared input and a clean result raise nothing");
 		assert.match(text(cards(app)[0]), /Who must act: You: look at it in the managing Pi session/);
 		assert.match(text(cards(app)[0]), /Failed/);
+		app.dispose();
+	});
+});
+
+test("A finished result links to its receipt row; a failed run maps its input to a reference, else keeps the plain link", async (t) => {
+	await withViewer(t, async (boot) => {
+		const queue = queueWith({
+			entries: [
+				row(1, "ref-bad", { disposition: "settled", run_outcome: "failed", finished_at: "2026-12-21T11:00:00Z" }),
+				row(2, "ref-half", { disposition: "settled", run_outcome: "partial", finished_at: "2026-12-21T11:30:00Z" }),
+			],
+			attention: attentionOf(attentionItem("failed_run", { attempt_id: "att-1", input_id: "in-1" }), attentionItem("failed_run", { attempt_id: "att-x", input_id: "in-unknown" })),
+		});
+		const app = await boot("?factory=fac_1", { [LIVE]: idleLive, [QUEUE]: queue });
+		const hrefOf = (c: FakeElement) => c.querySelectorAll("a").find((a) => /Work/.test(a.textContent))?.getAttribute("href");
+		const byHeadline = Object.fromEntries(cards(app).map((c) => [c.querySelector("h4")?.textContent, hrefOf(c)]));
+		assert.equal(byHeadline["A recent run partly failed: ref-half"], "/?factory=fac_1&view=work&reference=ref-half", "a result opens its receipt row");
+		const failedHrefs = cards(app).filter((c) => c.querySelector("h4")?.textContent === "A run failed and needs a look").map(hrefOf).sort();
+		assert.deepEqual(failedHrefs, ["/?factory=fac_1&view=work&filter=open", "/?factory=fac_1&view=work&reference=ref-bad"], "a known input maps to its reference; an unknown one keeps the plain link");
 		app.dispose();
 	});
 });
@@ -372,7 +391,7 @@ test("No Attention item offers anything but the copy button and links to read-on
 		assert.equal(col.querySelectorAll("button").length, cards(app).length, "one copy button per item and nothing else");
 		assert.equal(col.querySelectorAll("button").filter((b) => !/^Copy command$/.test(b.textContent)).length, 0);
 		assert.equal(col.querySelectorAll("form, input, select, textarea").length, 0);
-		for (const a of col.querySelectorAll("a")) assert.match(a.getAttribute("href") ?? "", /^\/\?factory=fac_1&view=(work&filter=open|needs-you)$/);
+		for (const a of col.querySelectorAll("a")) assert.match(a.getAttribute("href") ?? "", /^\/\?factory=fac_1&view=(work&filter=open|work&reference=[a-z0-9-]+|needs-you)$/);
 		assert.ok(!app.requested.some((u) => /method=|POST/.test(u)));
 		app.dispose();
 	});

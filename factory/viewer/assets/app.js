@@ -590,7 +590,7 @@ function updateChrome() {
     tab.classList.toggle("blue-grey-text", !available);
     tab.classList.toggle("text-lighten-2", !available);
     if (parentLi) parentLi.classList.toggle("disabled", !available);
-    if (parentLi && !parentLi.classList.contains("tab")) parentLi.classList.toggle("active", isCurrent);
+    if (parentLi && parentLi.tagName === "li" && !parentLi.classList.contains("tab")) parentLi.classList.toggle("active", isCurrent);
     if (isCurrent) {
       tab.setAttribute("aria-current", "page");
     } else {
@@ -2932,7 +2932,8 @@ function createAttentionCard(item, factoryId, open) {
     el("p", attentionWho(item)),
   );
   const viewLabel = getViewLabel(item.view, item.view);
-  const href = pageUrl({ factory: factoryId, view: item.view });
+  /* Finished inputs are not in the Open list, so a card that knows its input opens that receipt row directly. */
+  const href = pageUrl({ factory: factoryId, view: item.view, reference: item.linkReference || "" });
   if (href) {
     const linkRow = el("p");
     linkRow.append(buildLink(T.attention_open_in(viewLabel), href));
@@ -3579,14 +3580,7 @@ function renderWorkView(container, data) {
   const rows = Array.isArray(data?.entries) ? data.entries : [];
   const wanted = state.receiptReference;
   /* A receipt reference that is not in this list (for example a finished input under the open filter) opens on its own above the rows. */
-  if (wanted && !rows.some((r) => r.reference === wanted)) {
-    const standalone = el("ul", undefined, { class: "collection" });
-    standalone.setAttribute("aria-label", T.work_requested_receipt);
-    const item = el("li", undefined, { class: "collection-item" });
-    item.append(createReceiptRow([el("code", wanted)], wanted, true));
-    standalone.append(item);
-    container.append(standalone);
-  }
+  if (wanted && !rows.some((r) => r.reference === wanted)) container.append(requestedReceiptRow(wanted));
 
   if (!rows.length) {
     const emptyInfo = resolveEmptyCollectionBanner(data, ev, T.no_queue_entries);
@@ -3623,6 +3617,15 @@ function renderWorkView(container, data) {
   container.append(renderReceiptLookupForm());
 }
 
+function requestedReceiptRow(reference) {
+  const standalone = el("ul", undefined, { class: "collection" });
+  standalone.setAttribute("aria-label", T.work_requested_receipt);
+  const item = el("li", undefined, { class: "collection-item" });
+  item.append(createReceiptRow([el("code", reference)], reference, true));
+  standalone.append(item);
+  return standalone;
+}
+
 /* One Work row: a native disclosure whose body is the input's receipt, read the first time the row opens. */
 function createReceiptRow(summaryNodes, reference, open) {
   const disclosure = el("details", undefined, { class: "collapsible" });
@@ -3633,12 +3636,14 @@ function createReceiptRow(summaryNodes, reference, open) {
   body.append(slot);
   disclosure.append(summary, body);
   let requested = false;
+  /* Read once per row; a failed read is tried again the next time the row is opened. */
   const loadOnce = () => {
     if (requested || !reference) return;
     requested = true;
-    void loadReceiptInto(slot, reference);
+    void loadReceiptInto(slot, reference).then((ok) => { if (!ok) requested = false; });
   };
   summary.addEventListener("click", loadOnce);
+  disclosure.addEventListener("toggle", () => { if (disclosure.open || disclosure.hasAttribute("open")) loadOnce(); });
   if (open) {
     setDetailsOpen(disclosure, true);
     loadOnce();
@@ -3646,14 +3651,25 @@ function createReceiptRow(summaryNodes, reference, open) {
   return disclosure;
 }
 
+const receiptControllers = new Set();
+
+/* Receipt reads belong to the page that started them: leaving it (or reloading it) cancels them. */
+function abortReceiptRequests() {
+  for (const controller of receiptControllers) controller.abort();
+  receiptControllers.clear();
+}
+
+/* Returns true when the receipt was read and shown, false when the read failed (so the row may try again) or was cancelled. */
 async function loadReceiptInto(slot, reference) {
   const factoryId = state.selectedFactoryId;
+  const controller = new AbortController();
+  receiptControllers.add(controller);
   slot.setAttribute("aria-busy", "true");
   slot.replaceChildren(el("p", T.work_receipt_loading));
   let data = null;
   let errorInfo = null;
   try {
-    data = await fetchJsonStrict(`/api/factories/${encodeURIComponent(factoryId)}/receipts?${new URLSearchParams({ reference })}`);
+    data = await fetchJsonStrict(`/api/factories/${encodeURIComponent(factoryId)}/receipts?${new URLSearchParams({ reference })}`, controller.signal);
     if (!matchesSelectedFactory(data, factoryId)) {
       errorInfo = {
         status: null,
@@ -3663,15 +3679,19 @@ async function loadReceiptInto(slot, reference) {
       data = null;
     }
   } catch (err) {
+    if (err && err.name === "AbortError") return false;
     errorInfo = {
       status: err?.status || null,
       title: err?.message || T.snapshot_request_failed,
       detail: err?.detail || T.unable_to_fetch_snapshot_evidence_from,
     };
+  } finally {
+    receiptControllers.delete(controller);
   }
   slot.replaceChildren();
   renderReceiptBody(slot, data, errorInfo);
   slot.setAttribute("aria-busy", "false");
+  return errorInfo === null;
 }
 
 function renderReceiptLookupForm() {
@@ -4288,6 +4308,11 @@ function render(view, data, errorInfo) {
   }
   if (errorInfo) {
     dom.content.append(errorBanner(errorInfo.status, errorInfo.title, errorInfo.detail));
+    /* A failed queue read must not hide a deep-linked receipt or the lookup: both read the receipts route, not the queue. */
+    if (view === "work") {
+      if (state.receiptReference) dom.content.append(requestedReceiptRow(state.receiptReference));
+      dom.content.append(renderReceiptLookupForm());
+    }
     return;
   }
   if (view === "graph") renderLiveView(dom.content, data);
@@ -4604,6 +4629,7 @@ async function fetchNeedsYouSections(factoryId, signal) {
 
 async function loadCurrentView() {
   clearPollTimer();
+  abortReceiptRequests();
   const reqFactory = state.selectedFactoryId;
   const reqView = state.activeView;
   if (reqView !== "graph" || !state.liveDom || state.liveDom.factoryId !== reqFactory) {
@@ -4693,7 +4719,7 @@ function applyUrlParams(search) {
   if (redirected !== null) {
     search = redirected;
     if (window.history && typeof window.history.replaceState === "function") {
-      window.history.replaceState(null, "", `${window.location.pathname}${redirected}`);
+      window.history.replaceState(null, "", `${window.location.pathname}${redirected}${window.location.hash || ""}`);
     }
   }
   const sp = new URLSearchParams(search);
