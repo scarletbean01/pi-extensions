@@ -309,7 +309,20 @@
     unknown_mark: "?",
     unknown_version: "v?",
     artifact: "artifact",
-    node_aria_label: (p1, p2, p3, p4) => `${p1}${p2 ? " (join)" : ""}: ${p3}${p4 ? `. ${p4}` : ""}`,
+    node_aria_label: (p1, p2, p3, p4, p5) => `${p1}${p2 ? " (join)" : ""}: ${p3}${p4 ? `. ${p4}` : ""}${p5 ? `. Duration ${p5}` : ""}`,
+    node_meta_duration: (p1, p2) => `${p1} · ${p2}`,
+    duration_under_a_second: "under 1s",
+    duration_so_far: (p1) => `${p1} so far`,
+    not_recorded: "Not recorded",
+    node_model_or_harness: "Model or harness",
+    node_model_not_loaded: "Not loaded yet",
+    node_model_unreadable: "Could not be read",
+    node_model_not_applicable: "Not used (this node runs a command)",
+    node_model_value: (p1, p2) => `${p1} via ${p2}`,
+    node_evidence: "Node evidence",
+    attempt_evidence: "Attempt evidence",
+    node_status_key: "Node status key",
+    node_status_key_note: "Every status has a symbol and a word as well as a colour. The outline style (dashed or solid) is a further cue.",
     queue_inputs_intro: (p1) => `Inputs: ${p1}`,
     queue_inputs_in_run_order: "Inputs in run order",
     queue_position_mark: (p1) => `#${p1} `,
@@ -1918,6 +1931,50 @@
     return T.overview_ago(formatRunDuration(Math.max(0, now - then)));
   }
 
+  /* How long a node's current attempt took, from its recorded start and end. A running node has no end, so it is measured up to the snapshot's
+     own check time (never the page's clock). `prior` remembers the largest elapsed time already shown per attempt, so elapsed time never runs
+     backwards when a later snapshot carries an earlier check time. Anything not recorded, unparseable or contradictory is null: never a zero. */
+  function summarizeNodeDuration(node, checkedAtIso, prior) {
+    const att = nodeAttempt(node);
+    const startMs = parseTimeMs(att.started_at);
+    if (startMs === null) return null;
+    const endMs = parseTimeMs(att.completed_at);
+    if (endMs !== null) return endMs >= startMs ? { ms: endMs - startMs, running: false, key: null } : null;
+    if (!node || node.status !== "running") return null;
+    const nowMs = parseTimeMs(checkedAtIso);
+    const attemptId = typeof att.attempt_id === "string" ? att.attempt_id : "";
+    const key = `${node.id}\u0000${attemptId}\u0000${att.started_at}`;
+    /* A snapshot time that is missing or not after the start (clock skew) keeps a value already shown rather than making it vanish. */
+    if (nowMs === null || nowMs < startMs) {
+      const shown = prior instanceof Map ? prior.get(key) : undefined;
+      return typeof shown === "number" ? { ms: shown, running: true, key } : null;
+    }
+    let ms = nowMs - startMs;
+    if (prior instanceof Map) {
+      const last = prior.get(key);
+      if (typeof last === "number" && last > ms) ms = last;
+      prior.set(key, ms);
+    }
+    return { ms, running: true, key };
+  }
+
+  /* Whole seconds; a recorded run shorter than a second says so instead of showing a zero. */
+  function formatNodeDuration(ms) {
+    if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0) return null;
+    return ms < 1000 ? T.duration_under_a_second : formatRunDuration(ms);
+  }
+
+  const ONE_LINE_SUMMARY_LIMIT = 140;
+
+  /* The first non-empty line of an Attempt output summary, whitespace collapsed and capped. */
+  function oneLineSummary(value) {
+    if (typeof value !== "string") return null;
+    const line = value.split(/\r?\n/).map((part) => part.replace(/\s+/g, " ").trim()).find(Boolean);
+    if (!line) return null;
+    const chars = Array.from(line);
+    return chars.length > ONE_LINE_SUMMARY_LIMIT ? `${chars.slice(0, ONE_LINE_SUMMARY_LIMIT).join("")}…` : line;
+  }
+
   const FINISHED_DISPOSITIONS = freezeSet(["settled", "cleared", "discarded"]);
 
   /* Splits the admitted inputs into what is still to run (queue order) and what finished (newest first). */
@@ -2090,6 +2147,9 @@
     summarizeRunProgress,
     formatRunDuration,
     formatAge,
+    summarizeNodeDuration,
+    formatNodeDuration,
+    oneLineSummary,
     splitQueueEntries,
     summarizeAttentionItems,
     attentionCommand,
