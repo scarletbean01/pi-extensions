@@ -62,7 +62,7 @@ async function withViewer(t: test.TestContext, body: (boot: Boot) => Promise<voi
 				const requested: string[] = [];
 				const app = bootShellApp(viewer.url, safeCode, appCode, search, async (url, init) => {
 					requested.push(url);
-					if (url === "/api/factories") return jsonResp(200, { factories: [factory], deleted: [deletedFactory], damaged: [] });
+					if (url === "/api/factories" && !("/api/factories" in fixtures)) return jsonResp(200, { factories: [factory], deleted: [deletedFactory], damaged: [] });
 					const fixture = fixtures[url];
 					if (typeof fixture === "function") return (fixture as (init?: { signal?: AbortSignal }) => any)(init);
 					return fixture === undefined ? jsonResp(404, { error: "Not found" }) : jsonResp(200, fixture);
@@ -392,5 +392,58 @@ test("Stats and Graph keep their content under the new names, and the Overview's
 		assert.ok(hrefs.includes("/?factory=fac_1&view=work&reference=ref-1"), "the receipt link in Queue evidence points into Work");
 		assert.equal(hrefs.some((h) => /view=(live|inspect|queue|receipts|requests|proposals|metrics)\b/.test(h)), false, "no link shown uses a retired view name");
 		work.dispose();
+	});
+});
+
+test("Cold-load race on Work: /queue resolving before /api/factories auto-opens Queue evidence on version mismatch unless operator toggled it", async (t) => {
+	await withViewer(t, async (boot) => {
+		let releaseFactories!: (r: unknown) => void;
+		const app = await boot("?factory=fac_1&view=work", {
+			"/api/factories": () => new Promise((r) => { releaseFactories = r; }),
+			"/api/factories/fac_1/queue?filter=open": queueOf([queueRow(1, "ref-1", { bound_version: "v1" })]),
+		});
+		const evDetails = app.content.querySelectorAll("details").find((d) => d.querySelector("h3") && text(d.querySelector("h3")!) === "Queue evidence")!;
+		assert.ok(evDetails, "Work Evidence disclosure uses h3 (no h2 -> h4 skip)");
+		assert.equal(evDetails.hasAttribute("open"), false, "closed before /api/factories supplies current_version");
+		releaseFactories(jsonResp(200, [{ factory_id: "fac_1", name: "Alpha", current_version: "v3", management: "managed" }]));
+		await flushMicrotasks();
+		assert.equal(evDetails.hasAttribute("open"), true, "auto-opens once /api/factories reports a differing current_version");
+		app.dispose();
+	});
+
+	// Operator manually toggles before /api/factories resolves: choice is preserved.
+	await withViewer(t, async (boot) => {
+		let releaseFactories!: (r: unknown) => void;
+		const app = await boot("?factory=fac_1&view=work", {
+			"/api/factories": () => new Promise((r) => { releaseFactories = r; }),
+			"/api/factories/fac_1/queue?filter=open": queueOf([queueRow(1, "ref-1", { bound_version: "v1" })]),
+		});
+		const evDetails = app.content.querySelectorAll("details").find((d) => d.querySelector("h3") && text(d.querySelector("h3")!) === "Queue evidence")!;
+		evDetails.open = true;
+		evDetails.setAttribute("open", "");
+		for (const fn of evDetails.listeners.get("toggle") ?? []) fn({});
+		evDetails.open = false;
+		evDetails.removeAttribute("open");
+		for (const fn of evDetails.listeners.get("toggle") ?? []) fn({});
+		releaseFactories(jsonResp(200, [{ factory_id: "fac_1", name: "Alpha", current_version: "v3", management: "managed" }]));
+		await flushMicrotasks();
+		assert.equal(evDetails.hasAttribute("open"), false, "preserves operator-closed state");
+		app.dispose();
+	});
+});
+
+test("Opening a Work row without a reference shows a plain message instead of an empty box", async (t) => {
+	await withViewer(t, async (boot) => {
+		const app = await boot("?factory=fac_1&view=work", {
+			"/api/factories/fac_1/queue?filter=open": queueOf([queueRow(1, "", { reference: undefined, input_id: "in-no-ref" })]),
+		});
+		const rowDetails = app.content.querySelectorAll("details").find((d) => text(d.querySelector("summary")!).includes("in-no-ref"))!;
+		rowDetails.open = true;
+		rowDetails.setAttribute("open", "");
+		for (const fn of rowDetails.listeners.get("toggle") ?? []) fn({});
+		await flushMicrotasks();
+		assert.match(text(rowDetails), /Receipt reference was not recorded for this queue entry\./);
+		assert.equal(app.requested.some((u) => u.includes("/receipts")), false, "no /receipts fetch without reference");
+		app.dispose();
 	});
 });

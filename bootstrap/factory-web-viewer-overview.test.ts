@@ -77,7 +77,7 @@ async function withViewer(t: test.TestContext, body: (boot: Boot) => Promise<voi
 				const requested: string[] = [];
 				const app = bootShellApp(viewer.url, safeCode, appCode, search, async (url, init) => {
 					requested.push(url);
-					if (url === "/api/factories") return jsonResp(200, [factory]);
+					if (url === "/api/factories" && !("/api/factories" in fixtures)) return jsonResp(200, [factory]);
 					const fixture = fixtures[url];
 					if (typeof fixture === "function") return (fixture as (init?: { signal?: AbortSignal }) => any)(init);
 					return jsonResp(200, fixture ?? {});
@@ -639,5 +639,136 @@ test("Finished results get plain, accurate wording and the depth chip does not c
 		]) });
 		assert.deepEqual(listItems(second, "Just finished").map((x) => x.replace(/ · .*$/, "")), ["R-unc ? Can't confirm: data missing".replace("? ", "? "), "R-inc ◔ Did not finish", "R-skip ↷ Skipped"]);
 		second.dispose();
+	});
+});
+
+test("Overview name updates from raw id once /api/factories resolves after /live", async (t) => {
+	await withViewer(t, async (boot) => {
+		let releaseFactories!: (r: unknown) => void;
+		const app = await boot("?factory=fac_1", {
+			"/api/factories": () => new Promise((r) => { releaseFactories = r; }),
+			[LIVE]: runningLive(sevenSteps),
+			[QUEUE]: emptyQueue,
+		});
+		assert.match(text(app.content), /fac_1/, "before /api/factories arrives, raw factory id is shown");
+		releaseFactories(jsonResp(200, [{ factory_id: "fac_1", name: "Alpha Factory", current_version: "v3", management: "managed" }]));
+		await flushMicrotasks();
+		assert.match(text(app.content), /Alpha Factory/, "name updates in place when /api/factories resolves");
+		app.dispose();
+	});
+});
+
+test("Late /queue responses never overwrite state.overviewQueue across factory switch, same-factory reload, or factory mismatch", async (t) => {
+	// 1. Cross-factory late queue response (fac_1 -> fac_2)
+	await withViewer(t, async (boot) => {
+		const resolvers: Record<string, Array<(r: unknown) => void>> = {};
+		const defer = (key: string) => new Promise((r) => { (resolvers[key] ??= []).push(r); });
+		let fac2Fail = false;
+		const app = await boot("?factory=fac_1", {
+			"/api/factories": [{ factory_id: "fac_1", name: "Alpha", current_version: "v3", management: "managed" }, { factory_id: "fac_2", name: "Beta", current_version: "v3", management: "managed" }],
+			"/api/factories/fac_1/live": runningLive(sevenSteps),
+			"/api/factories/fac_1/queue?filter=all": () => defer("q1"),
+			"/api/factories/fac_2/live": () => (fac2Fail ? jsonResp(503, { error: "blip" }) : jsonResp(200, runningLive(sevenSteps, { factory_id: "fac_2" }))),
+			"/api/factories/fac_2/queue?filter=all": () => jsonResp(200, { ...queueOf([entry(1, "BETA-REF", "queued", { is_head: true })]), factory_id: "fac_2" }),
+		});
+		// Switch to fac_2 while fac_1 queue is still in flight
+		const f2Link = app.sidebar.querySelectorAll("a").find((a) => (a.getAttribute("href") ?? "").includes("fac_2"))!;
+		for (const fn of f2Link.listeners.get("click") ?? []) fn({ button: 0, preventDefault() {} });
+		await flushMicrotasks();
+		assert.match(text(app.content), /BETA-REF/);
+		// Late fac_1 queue resolves now
+		resolvers.q1[0](jsonResp(200, queueOf([entry(1, "ALPHA-STALE", "queued", { is_head: true })])));
+		await flushMicrotasks();
+		// Trigger a transient stale blip on fac_2: fac_2 must keep BETA-REF
+		fac2Fail = true;
+		app.fireTimers();
+		await flushMicrotasks();
+		assert.match(text(app.content), /BETA-REF/, "late fac_1 queue must not clobber fac_2 queue");
+		assert.doesNotMatch(text(app.content), /ALPHA-STALE/);
+		app.dispose();
+	});
+
+	// 2. Same-factory reload late queue response (old Overview -> Work -> new Overview)
+	await withViewer(t, async (boot) => {
+		const resolvers: Array<(r: unknown) => void> = [];
+		let qCalls = 0;
+		let liveFail = false;
+		const app = await boot("?factory=fac_1", {
+			[LIVE]: () => (liveFail ? jsonResp(503, { error: "blip" }) : jsonResp(200, runningLive(sevenSteps))),
+			[QUEUE]: () => (++qCalls === 1 ? new Promise((r) => { resolvers.push(r); }) : jsonResp(200, queueOf([entry(1, "NEW-REF", "queued", { is_head: true })]))),
+		});
+		const tab = (view: string) => app.viewsNav.querySelectorAll("[data-view]").find((a) => a.getAttribute("data-view") === view)!;
+		for (const fn of tab("work").listeners.get("click") ?? []) fn({ button: 0, preventDefault() {} });
+		await flushMicrotasks();
+		for (const fn of tab("overview").listeners.get("click") ?? []) fn({ button: 0, preventDefault() {} });
+		await flushMicrotasks();
+		assert.match(text(app.content), /NEW-REF/);
+		resolvers[0](jsonResp(200, queueOf([entry(1, "OLD-REF", "queued", { is_head: true })])));
+		await flushMicrotasks();
+		liveFail = true;
+		app.fireTimers();
+		await flushMicrotasks();
+		assert.match(text(app.content), /NEW-REF/, "late older same-factory queue must not clobber NEW-REF");
+		assert.doesNotMatch(text(app.content), /OLD-REF/);
+		app.dispose();
+	});
+
+	// 3. /live factory mismatch setting stale skips fetchOverviewQueue
+	await withViewer(t, async (boot) => {
+		let mismatch = false;
+		let qCalls = 0;
+		const app = await boot("?factory=fac_1", {
+			[LIVE]: () => jsonResp(200, runningLive(sevenSteps, mismatch ? { factory_id: "fac_other" } : {})),
+			[QUEUE]: () => { qCalls++; return jsonResp(200, queueOf([entry(1, "GOOD-REF", "queued", { is_head: true })])); },
+		});
+		assert.equal(qCalls, 1);
+		mismatch = true;
+		app.fireTimers();
+		await flushMicrotasks();
+		assert.equal(qCalls, 1, "factory mismatch on /live skips fetching /queue");
+		assert.match(text(app.content), /GOOD-REF/, "retains prior queue on stale blip");
+		app.dispose();
+	});
+});
+
+test("Overview elapsed time never moves backwards on clock skew, and cyclic parent_node_id does not produce bar.max = 0", async (t) => {
+	await withViewer(t, async (boot) => {
+		let checkedAt = "2026-12-21T12:20:00Z";
+		const app = await boot("?factory=fac_1", {
+			[LIVE]: () => jsonResp(200, runningLive([{ id: "a", status: "running", start: t0(0) }], { checked_at: checkedAt })),
+			[QUEUE]: emptyQueue,
+		});
+		assert.equal(elapsedOf(app), "20m");
+		// Earlier checked_at still >= start
+		checkedAt = "2026-12-21T12:05:00Z";
+		app.fireTimers();
+		await flushMicrotasks();
+		assert.equal(elapsedOf(app), "20m", "skewed earlier checked_at does not move elapsed backwards");
+		// Earlier checked_at < start
+		checkedAt = "2026-12-21T11:50:00Z";
+		app.fireTimers();
+		await flushMicrotasks();
+		assert.equal(elapsedOf(app), "20m", "checked_at before start does not flash not recorded");
+		app.dispose();
+	});
+
+	await withViewer(t, async (boot) => {
+		const cyclic = {
+			...runningLive([]),
+			graph: {
+				evidence: "available",
+				bound_version: "v3",
+				topology: "graph",
+				nodes: [
+					{ id: "a", kind: "agent", status: "running", parent_node_id: "b", current_attempt: { started_at: t0(0) } },
+					{ id: "b", kind: "agent", status: "running", parent_node_id: "a", current_attempt: { started_at: t0(0) } },
+				],
+				edges: [],
+			},
+		};
+		const app = await boot("?factory=fac_1", { [LIVE]: cyclic, [QUEUE]: emptyQueue });
+		const bar = app.content.querySelector("progress");
+		assert.equal(bar, null, "cyclic graph with zero root steps omits progress bar instead of setting bar.max = 0");
+		app.dispose();
 	});
 });

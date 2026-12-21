@@ -4,8 +4,15 @@ import vm from "node:vm";
 
 export class FakeNode {
 	parentNode: FakeNode | null = null;
+	protected ownerDoc: { activeElement: FakeNode; body: FakeNode } | null = null;
+	protected blurIfContainsActive() {
+		if (this instanceof FakeElement && this.ownerDoc && this.contains(this.ownerDoc.activeElement)) {
+			this.ownerDoc.activeElement = this.ownerDoc.body;
+		}
+	}
 	remove() {
 		if (this.parentNode && "children" in this.parentNode) {
+			this.blurIfContainsActive();
 			const parent = this.parentNode as FakeElement;
 			parent.children = parent.children.filter((c) => c !== this);
 			this.parentNode = null;
@@ -40,7 +47,6 @@ export class FakeElement extends FakeNode {
 	open = false;
 	inert = false;
 	clientWidth = 800;
-	#ownerDoc: { activeElement: FakeNode } | null = null;
 	classList: {
 		add: (...cls: string[]) => void;
 		remove: (...cls: string[]) => void;
@@ -49,11 +55,11 @@ export class FakeElement extends FakeNode {
 	};
 	dataset: Record<string, string>;
 
-	constructor(tagName: string, namespaceURI: string | null = null, ownerDoc: { activeElement: FakeNode } | null = null) {
+	constructor(tagName: string, namespaceURI: string | null = null, ownerDoc: { activeElement: FakeNode; body: FakeNode } | null = null) {
 		super();
 		this.tagName = namespaceURI ? tagName : tagName.toUpperCase();
 		this.namespaceURI = namespaceURI;
-		this.#ownerDoc = ownerDoc;
+		this.ownerDoc = ownerDoc;
 		const attrs = this.attributes;
 		const getClasses = () => (attrs.get("class") ?? "").split(/\s+/).filter(Boolean);
 		const setClasses = (list: string[]) => {
@@ -101,7 +107,17 @@ export class FakeElement extends FakeNode {
 		return this.children.map((c) => (c as FakeTextNode | FakeElement).textContent).join("");
 	}
 	set textContent(v: string) {
-		this.children = v === "" ? [] : [new FakeTextNode(String(v))];
+		for (const ch of this.children) {
+			if (ch instanceof FakeElement) (ch as any).blurIfContainsActive();
+			ch.parentNode = null;
+		}
+		if (v === "") {
+			this.children = [];
+		} else {
+			const text = new FakeTextNode(String(v));
+			text.parentNode = this;
+			this.children = [text];
+		}
 	}
 	setAttribute(k: string, v: string) {
 		this.attributes.set(k, String(v));
@@ -137,7 +153,10 @@ export class FakeElement extends FakeNode {
 		return newNode;
 	}
 	replaceChildren(...nodes: Array<FakeNode | string>) {
-		for (const ch of this.children) ch.parentNode = null;
+		for (const ch of this.children) {
+			if (ch instanceof FakeElement) (ch as any).blurIfContainsActive();
+			ch.parentNode = null;
+		}
 		this.children = [];
 		this.append(...nodes);
 	}
@@ -159,7 +178,7 @@ export class FakeElement extends FakeNode {
 		return false;
 	}
 	focus() {
-		if (this.#ownerDoc) this.#ownerDoc.activeElement = this;
+		if (this.ownerDoc) this.ownerDoc.activeElement = this;
 	}
 	scrollIntoView() {}
 	closest(sel: string) {
@@ -451,7 +470,12 @@ export function bootShellApp(
 		dispatchDocKey,
 		dispatchWindowPopstate,
 		dispose,
-		fireTimers: () => { for (const fn of [...timers.values()]) fn(); },
+		fireTimers: () => {
+			for (const [id, fn] of [...timers.entries()]) {
+				timers.delete(id);
+				fn();
+			}
+		},
 		activeTimers: () => timers.size,
 		setHidden: (hidden: boolean) => {
 			fakeDocument.hidden = hidden;

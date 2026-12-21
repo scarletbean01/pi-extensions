@@ -180,6 +180,7 @@ const state = {
   outputController: null,
   liveSession: createLiveSessionState(""),
   liveDom: null,
+  workDom: null,
   overviewDom: null,
   overviewQueue: null,
   overviewProgress: null,
@@ -433,7 +434,7 @@ function plainResultNode(data) {
 }
 
 /* A native, keyboard-operable "Details" disclosure holding a view's identifier and evidence fields. */
-function detailsDisclosure(headingText, bodyNodes, shouldOpen, context) {
+function detailsDisclosure(headingText, bodyNodes, shouldOpen, context, headingTag = "h4") {
   const disclosure = el("details", undefined, { class: "collapsible" });
   /* The visible word stays "Details"; the accessible name adds the section so repeated disclosures are distinguishable. */
   disclosure.append(el("summary", labelOf("details"), {
@@ -441,7 +442,7 @@ function detailsDisclosure(headingText, bodyNodes, shouldOpen, context) {
     "aria-label": context ? T.details_named_for(headingText, context) : T.details_named(headingText),
   }));
   const body = el("div", undefined, { class: "collapsible-body" });
-  body.append(el("h4", headingText), el("p", hintText("details"), { class: "grey-text text-darken-3" }), ...bodyNodes);
+  body.append(el(headingTag, headingText), el("p", hintText("details"), { class: "grey-text text-darken-3" }), ...bodyNodes);
   disclosure.append(body);
   setDetailsOpen(disclosure, Boolean(shouldOpen));
   return disclosure;
@@ -961,7 +962,7 @@ function patchFactoriesDom(fd) {
       const needOpen = active.some((f) => !f.current_version || !f.management);
       if (!fd.details) {
         fd.detailsBody = el("div");
-        fd.details = detailsDisclosure(T.factory_identifiers, [fd.detailsBody], needOpen);
+        fd.details = detailsDisclosure(T.factory_identifiers, [fd.detailsBody], needOpen, undefined, "h3");
         fd.detailsHost.append(fd.details);
       } else if (needOpen) {
         setDetailsOpen(fd.details, true);
@@ -1128,6 +1129,7 @@ function createDetailState() {
     outputNodeSnapshot: null,
     outputHasRendered: false,
     outputLastError: false,
+    outputEvidenceUnavailable: false,
     outputDisclosureOpen: new Map(),
     outputAttemptEntries: new Map(),
     outputTrackedDisclosures: new Map(),
@@ -1145,6 +1147,7 @@ function resetDetailOutputState(ds) {
   ds.outputNodeSnapshot = null;
   ds.outputHasRendered = false;
   ds.outputLastError = false;
+  ds.outputEvidenceUnavailable = false;
   ds.outputDisclosureOpen = new Map();
   ds.outputAttemptEntries = new Map();
   ds.outputTrackedDisclosures = new Map();
@@ -1534,7 +1537,7 @@ function buildAttemptBodyNodes(att, attKey, ds, existingEntry, nextTrackedDisclo
     const evFocusKey = `output:${evKey}`;
     const trouble = isEvidenceTrouble(att.evidence) || isAbsenceObject(att.attempt_id) || isAbsenceObject(att.attempt_number);
     const evOpen = ds?.outputDisclosureOpen?.has(evKey) ? Boolean(ds.outputDisclosureOpen.get(evKey)) : trouble;
-    const details = detailsDisclosure(T.attempt_evidence, evidence, evOpen, attemptHeadingOf(att));
+    const details = detailsDisclosure(T.attempt_evidence, evidence, evOpen, attemptHeadingOf(att), "h6");
     const summaryEl = details.children[0];
     summaryEl.setAttribute("data-focus-key", evFocusKey);
     evidenceEntry = { details, summaryEl, defaultOpen: trouble };
@@ -1655,6 +1658,10 @@ function renderAttemptOutputBody(slot, data, errorInfo, ds) {
   renderAttemptOutputSlot(slot, data, errorInfo, ds);
   if (ds) {
     ds.outputAtt = errorInfo ? null : (outputAttemptsOf(data)[0] || null);
+    ds.outputEvidenceUnavailable = Boolean(!errorInfo && data && typeof data === "object" && (
+      isEvidenceTrouble(data.evidence)
+      || (isAbsenceObject(data) && data.absence === "evidence unavailable")
+    ));
     refreshPanelLead(ds);
   }
 }
@@ -1747,6 +1754,7 @@ async function requestNodeOutput(factoryId, nodeId, ds, nodeSnapshot, options) {
   const outputKey = `${factoryId}\u0000${nodeId}`;
   ds.outputLoadedKey = "";
   ds.outputLastError = false;
+  ds.outputEvidenceUnavailable = false;
   ds.outputFactoryId = factoryId;
   ds.outputNodeSnapshot = nodeSnapshot || null;
   const url = outputApiUrl(factoryId, nodeId);
@@ -1860,7 +1868,7 @@ function leadItem(label) {
 function panelModelText(node, att, outAtt, ds) {
   if (node.kind === "command" || (att && att.command) || (outAtt && outAtt.command && !outAtt.delegate)) return T.node_model_not_applicable;
   if (!outAtt && !ds.outputHasRendered) return T.node_model_not_loaded;
-  if (!outAtt && ds.outputLastError) return T.node_model_unreadable;
+  if (!outAtt && (ds.outputLastError || ds.outputEvidenceUnavailable)) return T.node_model_unreadable;
   const delegate = outAtt && outAtt.delegate && typeof outAtt.delegate === "object" ? outAtt.delegate : null;
   const harness = delegate && typeof delegate.harness === "string" && delegate.harness ? delegate.harness : "";
   const model = delegate && delegate.usage && typeof delegate.usage.model === "string" && delegate.usage.model ? delegate.usage.model : "";
@@ -1876,6 +1884,7 @@ function nodeDetailsTrouble(ds) {
   if (c.node.status === "needs_attention" || isEvidenceTrouble(c.node.status)) return true;
   if (c.att && isAbsenceObject(c.att.attempt_id)) return true;
   if (c.cfgLink && isAbsenceObject(c.cfgLink)) return true;
+  if (ds.outputEvidenceUnavailable) return true;
   if (ds.outputAtt && isEvidenceTrouble(ds.outputAtt.evidence)) return true;
   return Boolean(c.boundVersion && c.currentVersion && c.boundVersion !== c.currentVersion);
 }
@@ -2023,7 +2032,8 @@ function patchLiveNodeDetail(detailEl, node, boundVersion, detailState, options)
     ds.detailsBody = el("div");
     ds.detailsBody.append(...[ds.reasonEl, ds.factsDl, ds.causesWrap, ds.actionsEl, ds.detailsEl].filter(Boolean));
     ds.detailsNeeded = nodeDetailsTrouble(ds);
-    ds.nodeDetails = detailsDisclosure(T.node_evidence, [ds.detailsBody], ds.detailsNeeded, node.id);
+    ds.nodeDetails = detailsDisclosure(T.node_evidence, [ds.detailsBody], ds.detailsNeeded, node.id, "h4");
+    ds.nodeDetails.setAttribute("aria-live", "off");
     detailEl.replaceChildren(ds.headingEl, ds.headerEl, ds.summaryEl, leadDl, ds.outputSec, ds.nodeDetails);
     refreshPanelLead(ds);
     void requestNodeOutput(state.selectedFactoryId, node.id, ds, node);
@@ -2887,7 +2897,10 @@ function mountOrPatchLiveView(data, transition, stale) {
     abortOutputRequest();
     if (transition?.clearSelection) state.selectedGraphNodeId = "";
     const staleSlot = el("div");
-    const announcer = el("div", undefined, { class: "sr-only", "aria-live": "polite" });
+    const priorAnnouncer = state.liveDom?.announcer && state.liveDom.announcer.parentNode === dom.content
+      ? state.liveDom.announcer
+      : null;
+    const announcer = priorAnnouncer || el("div", undefined, { class: "sr-only", "aria-live": "polite" });
     const stateBanner = banner(stateVal, undefined, liveBannerTitle(stateVal, hasRun), data?.reason);
     const blockerSlot = el("div");
     const leadEl = el("dl", undefined, { class: "row" });
@@ -2905,7 +2918,7 @@ function mountOrPatchLiveView(data, transition, stale) {
     syncFactsGrid(leadEl, leadNodesMap, leadOrderRef, data, buildLiveLeadList);
     syncFactsGrid(factsEl, factNodesMap, factOrderRef, data);
     const detailsNeeded = liveDetailsNeedOpen(data);
-    const detailsEl = detailsDisclosure(T.run_evidence, [factsEl], detailsNeeded);
+    const detailsEl = detailsDisclosure(T.run_evidence, [factsEl], detailsNeeded, undefined, "h3");
     const headSig = syncHeadSlot(headSlot, data?.head_status, null);
     const steeringSig = syncSteeringSlot(steeringSlot, data?.steering, null);
 
@@ -2923,7 +2936,12 @@ function mountOrPatchLiveView(data, transition, stale) {
       graphSlot.append(banner(graphFallback.pillKey, undefined, T.run_graph, graphFallback.reason));
     }
 
-    dom.content.replaceChildren(staleSlot, announcer, stateBanner, blockerSlot, leadEl, detailsEl, headSlot, steeringSlot, graphSlot);
+    const liveChildren = [staleSlot, announcer, stateBanner, blockerSlot, leadEl, detailsEl, headSlot, steeringSlot, graphSlot];
+    if (priorAnnouncer) {
+      reconcileSlotChildren(dom.content, liveChildren);
+    } else {
+      dom.content.replaceChildren(...liveChildren);
+    }
     if (transition?.mode === "next-run") {
       setTextIfChanged(announcer, T.switched_to_run(data.run?.run_id || T.unknown_3, stateVal));
     }
@@ -3029,7 +3047,7 @@ function renderLiveView(container, data) {
   for (const f of buildLiveFactsList(data)) {
     facts.append(factItem(f.label, f.build()));
   }
-  container.append(lead, detailsDisclosure(T.run_evidence, [facts], liveDetailsNeedOpen(data)));
+  container.append(lead, detailsDisclosure(T.run_evidence, [facts], liveDetailsNeedOpen(data), undefined, "h3"));
   const headBlock = renderHeadStatusBlock(data?.head_status);
   if (headBlock) container.append(headBlock);
   container.append(renderSteeringNotesSection(data?.steering));
@@ -3139,7 +3157,7 @@ function patchOverviewSteps(ov, progress, stateVal) {
       entry.cell.replaceChildren(...overviewStepCellNodes(step));
     }
   }
-  ov.steps.bar.max = progress.total;
+  ov.steps.bar.max = Math.max(1, progress.total);
   ov.steps.bar.value = progress.finished;
   const duration = formatRunDuration(progress.elapsedMs);
   setTextIfChanged(ov.steps.meta, T.overview_join(
@@ -3286,10 +3304,21 @@ function selectNodeText(node) {
   }
 }
 
+const attentionCopyTimers = new WeakMap();
+
 function copyAttentionCommand(command, codeEl, statusEl) {
   const finish = (message) => {
+    const prevTimer = attentionCopyTimers.get(statusEl);
+    if (prevTimer !== undefined) {
+      clearTimeout(prevTimer);
+      attentionCopyTimers.delete(statusEl);
+    }
     statusEl.textContent = message;
-    setTimeout(() => { if (statusEl.textContent === message) statusEl.textContent = ""; }, ATTENTION_COPIED_MS);
+    const timer = setTimeout(() => {
+      if (attentionCopyTimers.get(statusEl) === timer) attentionCopyTimers.delete(statusEl);
+      if (statusEl.textContent === message) statusEl.textContent = "";
+    }, ATTENTION_COPIED_MS);
+    attentionCopyTimers.set(statusEl, timer);
   };
   const clipboard = typeof navigator !== "undefined" && navigator && navigator.clipboard;
   if (!clipboard || typeof clipboard.writeText !== "function") {
@@ -3297,7 +3326,15 @@ function copyAttentionCommand(command, codeEl, statusEl) {
     finish(T.attention_copy_failed);
     return;
   }
-  Promise.resolve().then(() => clipboard.writeText(command)).then(
+  let result;
+  try {
+    result = clipboard.writeText(command);
+  } catch (_err) {
+    selectNodeText(codeEl);
+    finish(T.attention_copy_failed);
+    return;
+  }
+  Promise.resolve(result).then(
     () => finish(T.attention_copied),
     () => { selectNodeText(codeEl); finish(T.attention_copy_failed); },
   );
@@ -3338,7 +3375,7 @@ function createAttentionCard(item, factoryId, open) {
   for (const [label, value] of [[T.attention_fact_input, item.inputId], [T.attention_fact_attempt, item.attemptId], [T.attention_fact_request, item.requestId], [T.attention_fact_proposal, item.proposalId]]) {
     if (value) facts.append(factItem(label, el("code", value, { class: "mono" })));
   }
-  const details = detailsDisclosure(T.attention_heading, [facts, el("p", hintText("attention"), { class: "grey-text text-darken-3" })], open, headline);
+  const details = detailsDisclosure(T.attention_heading, [facts, el("p", hintText("attention"), { class: "grey-text text-darken-3" })], open, headline, "h5");
   card.append(details);
   return { node: card, details };
 }
@@ -3349,8 +3386,9 @@ function patchAttention(ov, model, factoryId) {
   const sig = JSON.stringify([factoryId, mode, model.total > ATTENTION_ITEM_CAP, model.items]);
   if (sig === ov.attentionSig) return;
   ov.attentionSig = sig;
-  setTextIfChanged(ov.attentionCount, model.items.length ? (model.total > ATTENTION_ITEM_CAP ? T.attention_count_capped(ATTENTION_ITEM_CAP) : T.attention_count(model.items.length)) : "");
-  ov.attentionCount.hidden = !model.items.length;
+  /* A chip keeps its own display, so an empty one is removed rather than hidden. */
+  const countText = model.items.length ? (model.total > ATTENTION_ITEM_CAP ? T.attention_count_capped(ATTENTION_ITEM_CAP) : T.attention_count(model.items.length)) : "";
+  ov.attentionCountSlot.replaceChildren(...(countText ? [el("span", countText, { class: `chip ${toneClasses("warn")}` })] : []));
   const kept = new Map();
   for (const item of model.items) {
     const itemSig = JSON.stringify(item);
@@ -3373,7 +3411,7 @@ function patchAttention(ov, model, factoryId) {
   const same = ov.attentionList.parentNode === ov.attentionBody
     && ov.attentionList.children.length === nodes.length
     && nodes.every((node, i) => ov.attentionList.children[i] === node);
-  if (!same) ov.attentionList.replaceChildren(...nodes);
+  if (!same) reconcileSlotChildren(ov.attentionList, nodes);
   if (ov.attentionList.parentNode !== ov.attentionBody) ov.attentionBody.replaceChildren(ov.attentionList);
 }
 
@@ -3413,12 +3451,11 @@ function createOverviewDom() {
   const attentionCard = el("section", undefined, { class: "card" });
   const attentionContent = el("div", undefined, { class: "card-content" });
   const attentionHeading = el("h3", T.attention_heading, { class: "card-title" });
-  const attentionCount = el("span", "", { class: `chip ${toneClasses("warn")}` });
-  attentionCount.hidden = true;
+  const attentionCountSlot = el("div");
   const attentionBody = el("div");
   const attentionList = el("ul", undefined, { class: "collection" });
   attentionList.setAttribute("aria-label", T.attention_heading);
-  attentionContent.append(attentionHeading, attentionCount, attentionBody);
+  attentionContent.append(attentionHeading, attentionCountSlot, attentionBody);
   attentionCard.append(attentionContent);
   attentionSlot.append(attentionCard);
   const row = el("div", undefined, { class: "row" });
@@ -3435,7 +3472,7 @@ function createOverviewDom() {
     headSlot, headSig: null,
     detailsEl: null, detailsNeeded: false,
     timelineCol, timelineCard, timelineShown: true, depthSlot, upNextList, finishedList, timelineSig: null,
-    attentionSlot, attentionCount, attentionBody, attentionList, attentionCards: new Map(), attentionSig: null,
+    attentionSlot, attentionCountSlot, attentionBody, attentionList, attentionCards: new Map(), attentionSig: null,
   };
 }
 
@@ -3455,14 +3492,15 @@ function mountOrPatchOverview(data, transition, stale) {
      and a tab switch, and resets only when a different verified run appears. */
   const mem = state.overviewProgress;
   if (!mem || mem.factoryId !== state.selectedFactoryId || (runKey !== null && mem.runKey !== null && mem.runKey !== runKey)) {
-    state.overviewProgress = { factoryId: state.selectedFactoryId, runKey, ids: new Set(), startMs: null };
+    state.overviewProgress = { factoryId: state.selectedFactoryId, runKey, ids: new Set(), startMs: null, elapsedMs: null };
   } else if (mem.runKey === null && runKey !== null) {
     mem.runKey = runKey;
   }
-  const progress = stateVal === "deleted" || stateVal === "uncertain" ? null : summarizeRunProgress(data, state.overviewProgress.ids, state.overviewProgress.startMs);
+  const progress = stateVal === "deleted" || stateVal === "uncertain" ? null : summarizeRunProgress(data, state.overviewProgress.ids, state.overviewProgress.startMs, state.overviewProgress.elapsedMs);
   if (progress) {
     state.overviewProgress.ids = progress.finishedIds;
     state.overviewProgress.startMs = progress.startMs;
+    state.overviewProgress.elapsedMs = progress.elapsedMs;
   }
 
   ov.staleSig = syncStaleSlot(ov.staleSlot, stale, ov.staleSig);
@@ -3517,7 +3555,12 @@ function mountOrPatchOverview(data, transition, stale) {
     dom.content.replaceChildren(...ov.root);
     ov.lastAnnouncedState = stateVal;
     ov.hadStale = Boolean(stale);
-    if (transition?.mode === "next-run") setTextIfChanged(ov.announcer, T.switched_to_run(data.run?.run_id || T.unknown_3, stateVal));
+    if (transition?.mode === "next-run") {
+      const msg = T.switched_to_run(data.run?.run_id || T.unknown_3, stateVal);
+      Promise.resolve().then(() => {
+        if (state.overviewDom === ov) setTextIfChanged(ov.announcer, msg);
+      });
+    }
     return;
   }
   const hasStaleNow = Boolean(stale);
@@ -3930,10 +3973,10 @@ function renderInspectView(container, data) {
       isAbsenceObject(area) ? absenceNode(area) : (area?.explanation || statusPill(undefined)),
       area?.detail_url ? buildLink(T.open(getViewLabel(area.detail_view)), area.detail_url) : "—",
     ]);
-    inspectDetailNodes.push(el("h5", T.operation_evidence_summary), buildTable(T.operation_and_evidence_summary_links, [T.evidence_area, T.summary, T.detail_view], rows));
+    inspectDetailNodes.push(el("h4", T.operation_evidence_summary), buildTable(T.operation_and_evidence_summary_links, [T.evidence_area, T.summary, T.detail_view], rows));
   }
 
-  inspectDetailsSlot.append(detailsDisclosure(T.inspection_evidence, inspectDetailNodes, inspectDetailsNeedOpen(data, curVer, cap)));
+  inspectDetailsSlot.append(detailsDisclosure(T.inspection_evidence, inspectDetailNodes, inspectDetailsNeedOpen(data, curVer, cap), undefined, "h3"));
 
   if (focusAnchor) {
     const targetEl = document.getElementById(focusAnchor);
@@ -3971,7 +4014,7 @@ function renderWorkView(container, data) {
     container.append(banner(emptyInfo.pillKey, undefined, T.queue_entries, emptyInfo.reason));
     const emptyFacts = el("dl", undefined, { class: "row" });
     emptyFacts.append(factItem(T.queue_total_admitted, data?.total_count ?? 0));
-    container.append(detailsDisclosure(T.queue_evidence, [emptyFacts], isEvidenceTrouble(ev)));
+    container.append(detailsDisclosure(T.queue_evidence, [emptyFacts], isEvidenceTrouble(ev), undefined, "h3"));
     container.append(renderReceiptLookupForm());
     return;
   }
@@ -3995,9 +4038,26 @@ function renderWorkView(container, data) {
     lead.append(item);
   }
   container.append(el("p", T.queue_inputs_intro(hintText("queueEntry")), { class: "grey-text text-darken-3" }), lead);
-  const queueNeedsOpen = isEvidenceTrouble(ev)
-    || rows.some((r) => r.uncertain === true || r.bound_version_evidence === "unavailable" || (currentVersion && r.bound_version && r.bound_version !== currentVersion));
-  container.append(detailsDisclosure(T.queue_evidence, [queueEvidenceTable(rows, activeFilter, data)], queueNeedsOpen));
+  const queueBaseNeedsOpen = isEvidenceTrouble(ev)
+    || rows.some((r) => r.uncertain === true || r.bound_version_evidence === "unavailable");
+  const queueNeedsOpen = queueBaseNeedsOpen
+    || rows.some((r) => Boolean(currentVersion && r.bound_version && r.bound_version !== currentVersion));
+  const queueDetails = detailsDisclosure(T.queue_evidence, [queueEvidenceTable(rows, activeFilter, data)], queueNeedsOpen, undefined, "h3");
+  const workState = {
+    factoryId: state.selectedFactoryId,
+    detailsEl: queueDetails,
+    rows,
+    baseNeedsOpen: queueBaseNeedsOpen,
+    detailsNeeded: queueNeedsOpen,
+    lastSetOpen: queueNeedsOpen,
+    operatorToggled: false,
+  };
+  queueDetails.addEventListener("toggle", () => {
+    const isOpen = Boolean(queueDetails.open || queueDetails.hasAttribute("open"));
+    if (isOpen !== workState.lastSetOpen) workState.operatorToggled = true;
+  });
+  state.workDom = workState;
+  container.append(queueDetails);
   container.append(renderReceiptLookupForm());
 }
 
@@ -4022,7 +4082,11 @@ function createReceiptRow(summaryNodes, reference, open) {
   let requested = false;
   /* Read once per row; a failed read is tried again the next time the row is opened. */
   const loadOnce = () => {
-    if (requested || !reference) return;
+    if (requested) return;
+    if (!reference) {
+      slot.replaceChildren(el("p", T.work_receipt_reference_missing, { class: "grey-text text-darken-3" }));
+      return;
+    }
     requested = true;
     void loadReceiptInto(slot, reference).then((ok) => { if (!ok) requested = false; });
   };
@@ -4159,7 +4223,7 @@ function renderReceiptBody(container, data, errorInfo) {
 
   const att = data.attempt;
   const attBody = el("div");
-  attBody.append(el("h5", legacyLabelOf("receiptAttempt")));
+  attBody.append(el("h4", legacyLabelOf("receiptAttempt")));
   if (!att || isAbsenceObject(att)) {
     attBody.append(absenceNode(att || { absence: "evidence unavailable", explanation: T.attempt_evidence_unavailable }));
   } else {
@@ -4187,7 +4251,7 @@ function renderReceiptBody(container, data, errorInfo) {
     || !att || att.absence === "evidence unavailable"
     || (isAbsenceObject(data.current_version) && data.current_version.absence === "evidence unavailable")
     || Boolean(data.bound_version && currentOfRecord && data.bound_version !== currentOfRecord);
-  container.append(detailsDisclosure(T.receipt_evidence, receiptDetailNodes, receiptNeedsOpen));
+  container.append(detailsDisclosure(T.receipt_evidence, receiptDetailNodes, receiptNeedsOpen, undefined, "h3"));
 }
 
 /* Needs you: Requests and Proposals as two sections of one read-only tab. `sections` holds each section's data or error. */
@@ -4599,7 +4663,7 @@ function statsCycleSeries(data) {
   const series = Array.isArray(data.cycle_time_series) ? data.cycle_time_series : [];
   /* Oldest settlement first, ties by input id, so the latest-100 cut and the axis never depend on the payload's order. */
   return series.filter((point) => point && typeof point.input_id === "string" && typeof point.settled_at === "string"
-    && statsHasCount(point.duration_ms) && Number.isFinite(Date.parse(point.settled_at)))
+    && statsHasCount(point.duration_ms) && point.duration_ms >= 0 && Number.isFinite(Date.parse(point.settled_at)))
     .sort((a, b) => Date.parse(a.settled_at) - Date.parse(b.settled_at) || (a.input_id < b.input_id ? -1 : a.input_id > b.input_id ? 1 : 0));
 }
 
@@ -4697,13 +4761,13 @@ function statsBarChart(title, summary, rows) {
 
 function statsOutcomeRows(outcomes) {
   const byKind = outcomes.by_kind && typeof outcomes.by_kind === "object" ? outcomes.by_kind : {};
-  const count = (kind) => (statsHasCount(byKind[kind]) ? byKind[kind] : 0);
+  const count = (kind) => (statsHasCount(byKind[kind]) && byKind[kind] >= 0 ? byKind[kind] : 0);
   return [
     { name: T.stats_outcome_merged, value: count("merged"), colour: STATS_COLOURS.one },
     { name: T.stats_outcome_reverted, value: count("reverted"), colour: STATS_COLOURS.one },
     { name: T.stats_outcome_abandoned, value: count("abandoned"), colour: STATS_COLOURS.one },
     { name: T.stats_outcome_escaped_defect, value: count("escaped-defect"), colour: STATS_COLOURS.one },
-    { name: T.stats_outcome_unrecorded, value: statsHasCount(outcomes.unrecorded_count) ? outcomes.unrecorded_count : 0, colour: STATS_COLOURS.neutral },
+    { name: T.stats_outcome_unrecorded, value: statsHasCount(outcomes.unrecorded_count) && outcomes.unrecorded_count >= 0 ? outcomes.unrecorded_count : 0, colour: STATS_COLOURS.neutral },
   ];
 }
 
@@ -4724,7 +4788,7 @@ function statsOutcomesAvailable(data) {
 function statsTokensAvailable(data) {
   const ledger = data.token_ledger || {};
   const t = ledger.totals;
-  return Boolean(ledger.available && t && [t.input, t.cache_read, t.cache_write, t.output].every(statsHasCount) && (ledger.recorded_attempts ?? 0) > 0);
+  return Boolean(ledger.available && t && [t.input, t.cache_read, t.cache_write, t.output].every((v) => statsHasCount(v) && v >= 0) && (ledger.recorded_attempts ?? 0) > 0);
 }
 
 function statsCharts(data, withheld) {
@@ -4802,7 +4866,7 @@ function renderMetricsView(container, data) {
   // Store-only metrics summary card
   const storeCard = el("section", undefined, { class: "card metrics-summary-card", "aria-label": T.factory_metrics_summary });
   const storeContent = el("div", undefined, { class: "card-content" });
-  storeContent.append(el("h3", T.metrics_summary(data.factory_name || data.factory_id), { class: "card-title" }));
+  storeContent.append(el("h4", T.metrics_summary(data.factory_name || data.factory_id), { class: "card-title" }));
   if (data.generated_at) {
     storeContent.append(el("p", T.generated_at(data.generated_at), { class: "grey-text text-darken-3" }));
   }
@@ -4836,7 +4900,7 @@ function renderMetricsView(container, data) {
     const unavailText = formatTokenReasonsSummary(T.ledger_key_usage_unavailable, ledger.usage_unavailable_count, ledger.usage_unavailable_by_reason) || T.usage_unavailable_0;
     const runsUnavailText = formatTokenReasonsSummary(T.ledger_key_runs_without_evidence, ledger.runs_without_evidence_count, ledger.runs_without_evidence_by_reason);
     const ledgerDetails = el("div", undefined, { class: "metrics-token-ledger" });
-    ledgerDetails.append(el("h4", T.token_and_cache_ledger));
+    ledgerDetails.append(el("h5", T.token_and_cache_ledger));
     if (!ledger.available || !ledger.totals) {
       const meta = [unavailText, runsUnavailText].filter(Boolean).join(", ");
       ledgerDetails.append(el("p", T.evidence_unavailable(meta)));
@@ -4887,7 +4951,7 @@ function renderMetricsView(container, data) {
   // Outcome coverage & records (separate from settlement)
   const outcomes = data.outcomes || {};
   const outcomeSection = el("div", undefined, { class: "metrics-outcomes" });
-  outcomeSection.append(el("h4", T.outcome_records_separate_from_settleme));
+  outcomeSection.append(el("h5", T.outcome_records_separate_from_settleme));
   if (!outcomes.available) {
     const errText = outcomes.error ? ` (${outcomes.error})` : "";
     outcomeSection.append(el("p", T.evidence_unavailable_3(errText, outcomes.coverage_label || T.settled_outcome_evidence_unavailable(outcomes.settled_count ?? 0))));
@@ -4924,10 +4988,13 @@ function renderMetricsView(container, data) {
   const metricList = Object.values(m).filter((metric) => metric && typeof metric === "object");
   const metricsNeedOpen = data.outcomes?.available === false
     || metricList.some((metric) => metric.available === false && (metric.unavailable_count ?? 0) > 0);
-  container.append(detailsDisclosure(T.metrics_evidence, [metricsNote, storeCard, ...statsChartDataTables(data, withheld)], metricsNeedOpen));
+  container.append(detailsDisclosure(T.metrics_evidence, [metricsNote, storeCard, ...statsChartDataTables(data, withheld)], metricsNeedOpen, undefined, "h3"));
 }
 
 function render(view, data, errorInfo) {
+  if (view !== "work" || errorInfo || !state.selectedFactoryId) {
+    state.workDom = null;
+  }
   if (!isLiveFamilyView(view) || errorInfo || !state.selectedFactoryId) {
     abortOutputRequest();
     state.liveDom = null;
@@ -5100,6 +5167,22 @@ async function loadFactoriesList({ poll = false } = {}) {
   }
   renderSidebarFactories();
   updateChrome();
+  if (state.factoriesStatus === "loaded") {
+    if (state.activeView === "overview" && state.overviewDom && state.overviewDom.factoryId === state.selectedFactoryId) {
+      const rec = selectedFactoryRecord();
+      setTextIfChanged(state.overviewDom.nameEl, rec?.name || state.selectedFactoryId);
+    }
+    if (state.activeView === "work" && state.workDom && state.workDom.factoryId === state.selectedFactoryId) {
+      const ws = state.workDom;
+      const currentVersion = typeof selectedFactoryRecord()?.current_version === "string" ? selectedFactoryRecord().current_version : "";
+      const needed = ws.baseNeedsOpen || Boolean(currentVersion && ws.rows.some((r) => r.bound_version && r.bound_version !== currentVersion));
+      if (needed && !ws.detailsNeeded && !ws.operatorToggled) {
+        ws.lastSetOpen = true;
+        setDetailsOpen(ws.detailsEl, true);
+      }
+      ws.detailsNeeded = needed;
+    }
+  }
   if (state.activeView === "factories") {
     dom.content.setAttribute("aria-busy", "false");
     render("factories", null, null);
@@ -5194,15 +5277,14 @@ function applyLivePollAction(action) {
 /* The Overview's timeline reads the queue after each live snapshot; a failed queue read never makes the snapshot stale. */
 async function fetchOverviewQueue(factoryId, data, signal) {
   if (data?.state === "deleted") {
-    state.overviewQueue = { factoryId, data: null };
-    return;
+    return { factoryId, data: null };
   }
   try {
     const queue = await fetchJsonStrict(`/api/factories/${encodeURIComponent(factoryId)}/queue?filter=all`, signal);
-    state.overviewQueue = { factoryId, data: matchesSelectedFactory(queue, factoryId) ? queue : null };
+    return { factoryId, data: matchesSelectedFactory(queue, factoryId) ? queue : null };
   } catch (err) {
     if (err && err.name === "AbortError") throw err;
-    state.overviewQueue = { factoryId, data: null };
+    return { factoryId, data: null };
   }
 }
 
@@ -5253,9 +5335,10 @@ async function fetchLiveView({ isPoll }) {
       receivedAt: new Date().toISOString(),
     });
     state.liveSession = outcome.session;
-    if (reqView === "overview" && state.liveSession.lastGood) {
-      await fetchOverviewQueue(reqFactory, state.liveSession.lastGood, controller.signal);
+    if (reqView === "overview" && state.liveSession.lastGood && !state.liveSession.stale) {
+      const nextQueue = await fetchOverviewQueue(reqFactory, state.liveSession.lastGood, controller.signal);
       if (seq !== state.requestSeq || reqFactory !== state.selectedFactoryId || reqView !== state.activeView) return;
+      state.overviewQueue = nextQueue;
     }
     if (state.liveSession.lastGood) {
       mountLiveFamilyView(reqView, state.liveSession.lastGood, outcome.transition, state.liveSession.stale);
@@ -5346,6 +5429,7 @@ async function loadCurrentView() {
 
   state.liveSession = createLiveSessionState("");
   state.liveDom = null;
+  state.workDom = null;
   state.overviewDom = null;
   const seq = ++state.requestSeq;
 

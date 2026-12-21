@@ -592,3 +592,81 @@ test("More than 50 old failed runs never hide a fresh item, and the count chip c
 		app.dispose();
 	});
 });
+
+test("Count chip element is absent when there are 0 Attention items and appears when items arrive", async (t) => {
+	await withViewer(t, async (boot) => {
+		let queue: any = queueWith({});
+		const app = await boot("?factory=fac_1", { [LIVE]: idleLive, [QUEUE]: async () => jsonResp(200, queue) });
+		const headingRowChips = () => {
+			const h = attentionColumn(app).querySelector("h3")!;
+			const parent = h.parentNode as FakeElement;
+			const countSlot = parent.children[parent.children.indexOf(h) + 1] as FakeElement;
+			return countSlot.querySelectorAll(".chip");
+		};
+		assert.equal(headingRowChips().length, 0, "no .chip element exists in the count slot at 0 items");
+		queue = queueWith({ attention: attentionOf(attentionItem("intervention", { request_id: "req-1" })) });
+		app.fireTimers();
+		await flushMicrotasks();
+		assert.equal(headingRowChips().length, 1, "one .chip element appears when count > 0");
+		assert.equal(text(headingRowChips()[0]), "1 open");
+		queue = queueWith({});
+		app.fireTimers();
+		await flushMicrotasks();
+		assert.equal(headingRowChips().length, 0, "the .chip element is removed again when count drops to 0");
+		app.dispose();
+	});
+});
+
+test("Disconnecting the focused card resets activeElement to body (matching real browsers)", async (t) => {
+	await withViewer(t, async (boot) => {
+		let queue: any = queueWith({
+			attention: attentionOf(attentionItem("intervention", { request_id: "req-1" }), attentionItem("constraint_proposal", { proposal_id: "p-2" })),
+		});
+		const app = await boot("?factory=fac_1", { [LIVE]: idleLive, [QUEUE]: async () => jsonResp(200, queue) });
+		const firstBtn = cards(app)[0].querySelector("button")!;
+		firstBtn.focus();
+		assert.equal(app.fakeDocument.activeElement, firstBtn);
+		queue = queueWith({ attention: attentionOf(attentionItem("constraint_proposal", { proposal_id: "p-2" })) });
+		app.fireTimers();
+		await flushMicrotasks();
+		assert.equal(app.fakeDocument.activeElement, app.body, "removing the focused card blurs activeElement to body");
+		app.dispose();
+	});
+});
+
+test("copyAttentionCommand invokes clipboard.writeText synchronously and cancels the prior clear timer on double-click", async (t) => {
+	await withViewer(t, async (boot) => {
+		const queue = queueWith({ attention: attentionOf(attentionItem("intervention", { request_id: "req-1" })) });
+		const app = await boot("?factory=fac_1", { [LIVE]: idleLive, [QUEUE]: queue });
+		const copied: string[] = [];
+		app.context.navigator = { clipboard: { writeText: (cmd: string) => { copied.push(cmd); return Promise.resolve(); } } };
+		const btn = cards(app)[0].querySelector("button")!;
+		const status = btn.parentNode!.querySelectorAll("span").find((s) => s.getAttribute("aria-live") === "polite")!;
+		for (const fn of btn.listeners.get("click") ?? []) fn({});
+		assert.equal(copied.length, 1, "clipboard.writeText runs synchronously inside the click handler");
+		await flushMicrotasks();
+		assert.equal(text(status), "Copied");
+		const timersAfterFirst = app.activeTimers();
+		// Second click cancels the previous 3s clear timer instead of stacking a second one.
+		for (const fn of btn.listeners.get("click") ?? []) fn({});
+		assert.equal(copied.length, 2);
+		await flushMicrotasks();
+		assert.equal(text(status), "Copied");
+		assert.equal(app.activeTimers(), timersAfterFirst, "double-click cancels the prior confirmation clear timer");
+		app.dispose();
+	});
+});
+
+test("A corrupt q.attention absence object triggers an unconfirmed notice even when q.evidence is available", async (t) => {
+	await withViewer(t, async (boot) => {
+		const queue = {
+			...queueWith({}),
+			evidence: "available",
+			attention: { absence: "evidence unavailable", explanation: "Attention store corrupt." },
+		};
+		const app = await boot("?factory=fac_1", { [LIVE]: idleLive, [QUEUE]: queue });
+		assert.deepEqual(cards(app).map((c) => c.querySelector("h4")?.textContent), ["Can't confirm some of the evidence"]);
+		assert.doesNotMatch(text(attentionColumn(app)), /Nothing needs you right now\./);
+		app.dispose();
+	});
+});
