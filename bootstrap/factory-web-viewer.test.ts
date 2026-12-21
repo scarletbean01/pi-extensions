@@ -1078,7 +1078,7 @@ test("manual acceptance fixture CLI rejects invalid arguments, handles SIGHUP, a
 		child.once("exit", code => { clearTimeout(timer); reject(new Error(`exited early ${code}: ${stdout}`)); });
 	});
 	const urlMatch = /Factory Viewer \(isolated temp fixture\): (http:\/\/[^\s]+)/.exec(stdout);
-	const alphaMatch = /Scenario 1\/4\/5[^\n]*\?factory=([A-Za-z0-9_-]+)&view=live/.exec(stdout);
+	const alphaMatch = /Scenario 1\/4\/5[^\n]*\?factory=([A-Za-z0-9_-]+)&view=graph/.exec(stdout);
 	assert.ok(urlMatch && alphaMatch, `Missing startup URL or alpha factory id in stdout: ${stdout}`);
 	assert.match(stdout, new RegExp(`kill -USR1 ${child.pid}`));
 

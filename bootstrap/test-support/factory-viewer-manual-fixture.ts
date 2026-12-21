@@ -964,13 +964,14 @@ async function runCli() {
 		console.log(`Factory Viewer (isolated temp fixture): ${viewer.url}`);
 		console.log(`PID: ${process.pid}`);
 		console.log(`Temp root (deleted on exit): ${fixture.root}`);
-		console.log(`  Scenario 1/4/5 (alpha, v2 running / v3 current): ${viewer.url}/?factory=${fixture.factories.alphaLiveV2}&view=live`);
-		console.log(`  Attempt output (review history and commands):    ${viewer.url}/?factory=${fixture.factories.attemptOutput}&view=live`);
-		console.log(`  Scenario 2a    (beta, reserved/blocked):         ${viewer.url}/?factory=${fixture.factories.betaUnreleased}&view=live`);
-		console.log(`  Scenario 2b/3  (gamma, contradictory/uncertain): ${viewer.url}/?factory=${fixture.factories.gammaUncertain}&view=live`);
-		console.log(`  Scenario 3/4   (delta, unmanaged/blocked):       ${viewer.url}/?factory=${fixture.factories.deltaUnmanaged}&view=live`);
-		console.log(`  Inspect/Queue  (epsilon, v2 damaged, v3<-v1):    ${viewer.url}/?factory=${fixture.factories.epsilonVersions}&view=inspect&version=v3`);
-		console.log(`  Receipt lookup (alpha settled v1):               ${viewer.url}/?factory=${fixture.factories.alphaLiveV2}&view=receipts&reference=${fixture.references.alphaSettled}`);
+		console.log(`  Scenario 1/4/5 (alpha, v2 running / v3 current): ${viewer.url}/?factory=${fixture.factories.alphaLiveV2}&view=graph`);
+		console.log(`  Attempt output (review history and commands):    ${viewer.url}/?factory=${fixture.factories.attemptOutput}&view=graph`);
+		console.log(`  Scenario 2a    (beta, reserved/blocked):         ${viewer.url}/?factory=${fixture.factories.betaUnreleased}&view=graph`);
+		console.log(`  Scenario 2b/3  (gamma, contradictory/uncertain): ${viewer.url}/?factory=${fixture.factories.gammaUncertain}&view=graph`);
+		console.log(`  Scenario 3/4   (delta, unmanaged/blocked):       ${viewer.url}/?factory=${fixture.factories.deltaUnmanaged}&view=graph`);
+		console.log(`  Definition/Work (epsilon, v2 damaged, v3<-v1):   ${viewer.url}/?factory=${fixture.factories.epsilonVersions}&view=definition&version=v3`);
+		console.log(`  Receipt lookup (alpha settled v1, Work tab):     ${viewer.url}/?factory=${fixture.factories.alphaLiveV2}&view=work&reference=${fixture.references.alphaSettled}`);
+		console.log(`  Legacy redirect (old ?view=receipts -> work):    ${viewer.url}/?factory=${fixture.factories.alphaLiveV2}&view=receipts&reference=${fixture.references.alphaSettled}`);
 		console.log(`  Scenario 5 trigger (when ready):                 kill -USR1 ${process.pid}${process.stdin.isTTY ? " (or press Enter here)" : ""}`);
 
 		if (advanceLiveAfterMs !== null) {
