@@ -1015,3 +1015,14 @@ test("README and HOST docs accurately document token-efficiency P2 behavior", ()
 	// Pi 1.10.0+ <model> banner stripping is documented.
 	assert.match(readme, /`<model>` banner stripped/);
 });
+
+test("ADR 0015, RELEASE-NOTES and README name Antigravity as the third adapter with its scoped-posture known limits", () => {
+	const adr = readFileSync(join(repoRoot, "docs", "adr", "0015-headless-harness-adapters-for-delegate-nodes.md"), "utf8");
+	assert.match(adr, /Antigravity CLI[^\n]*third-adapter/);
+	for (const [name, text] of [["ADR 0015", adr], ["RELEASE-NOTES", releaseNotes], ["README", readme]] as const) {
+		assert.match(text, /Antigravity/, `${name} names Antigravity`);
+		assert.match(text, /`--add-dir <session_dir>` leaves `<session_dir>` writable/, `${name} lists the writable session directory limit`);
+		assert.match(text, /saved `agy` settings hooks, plugins, or MCP servers may still apply/, `${name} lists the saved hooks/plugins/MCP limit`);
+	}
+	assert.match(readme, /`harness: "antigravity"` is registered via the pure Antigravity CLI adapter/);
+});
