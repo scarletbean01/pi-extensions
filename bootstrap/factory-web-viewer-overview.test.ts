@@ -275,7 +275,7 @@ test("One timeline card lists what is up next, the head's plain state, and the l
 			"PR-483 · Blocked: The running run holds this factory's slot.",
 			"PR-484 · Waiting in line",
 		]);
-		assert.match(text(timeline), /3 in the queue/);
+		assert.match(text(timeline), /2 in the queue/);
 		assert.deepEqual(listItems(app, "Just finished"), [
 			"PR-481 ⊗ Discarded · 1h 14m ago",
 			"PR-480 ✓ Finished cleanly · 1h 44m ago",
@@ -545,5 +545,99 @@ test("The Overview and Live Graph tabs switch without leaking one view's DOM int
 		assert.equal(app.content.querySelectorAll("svg").length, 0);
 		assert.equal(tab("overview").getAttribute("aria-current"), "page");
 		app.dispose();
+	});
+});
+
+const elapsedOf = (app: Booted) => /Elapsed ([0-9hms ]+)/.exec(text(app.content))?.[1]?.trim();
+const minutes = (label: string | undefined) => (label ? Number(/(\d+)m/.exec(label)?.[1] ?? 0) + 60 * Number(/(\d+)h/.exec(label)?.[1] ?? 0) : NaN);
+
+test("Elapsed time only grows through a review loop, with or without a served run start", async (t) => {
+	for (const served of [false, true]) {
+		await withViewer(t, async (boot) => {
+			const at = (m: number) => `2026-12-21T12:${String(m).padStart(2, "0")}:00Z`;
+			const phases: Array<{ nodes: NodeSpec[]; checked: number; heading: string }> = [
+				{ nodes: [{ id: "builder", status: "succeeded", start: t0(0), end: t0(10) }, { id: "reviewer", status: "running", start: t0(10) }], checked: 20, heading: "Running, step 2 of 2: reviewer" },
+				{ nodes: [{ id: "builder", status: "running", start: t0(16), attempt: 2, loop: 2 }, { id: "reviewer", status: "pending" }], checked: 25, heading: "Running, step 1 of 2: builder" },
+				{ nodes: [{ id: "builder", status: "succeeded", start: t0(16), end: t0(24), attempt: 2, loop: 2 }, { id: "reviewer", status: "running", start: t0(24), attempt: 2, loop: 2 }], checked: 28, heading: "Running, step 2 of 2: reviewer" },
+			];
+			let phase = 0;
+			const snap = () => runningLive(phases[phase].nodes, { checked_at: at(phases[phase].checked), ...(served ? { run: { run_id: "run-1", attempt_id: "att-1", bound_version: "v3", started_at: t0(0) } } : {}) });
+			const app = await boot("?factory=fac_1", { [LIVE]: async () => jsonResp(200, snap()), [QUEUE]: emptyQueue });
+			const seen = [minutes(elapsedOf(app))];
+			assert.equal(headings(app.content)[0], phases[0].heading);
+			for (phase = 1; phase < phases.length; phase++) {
+				app.fireTimers();
+				await flushMicrotasks();
+				seen.push(minutes(elapsedOf(app)));
+				assert.equal(headings(app.content)[0], phases[phase].heading);
+			}
+			assert.deepEqual(seen, [20, 25, 28], `elapsed grows (${served ? "served run start" : "page memory"})`);
+			app.dispose();
+		});
+	}
+});
+
+test("The finished-step and elapsed memory survives an Uncertain blip and a tab round trip, and resets for a different run", async (t) => {
+	await withViewer(t, async (boot) => {
+		const loop = (extra: Record<string, unknown> = {}) => runningLive([
+			{ id: "a", status: "succeeded", start: t0(0), end: t0(5) },
+			{ id: "b", status: "succeeded", start: t0(5), end: t0(9) },
+			{ id: "c", status: "running", start: t0(9) },
+			{ id: "d", status: "pending" },
+		], extra);
+		const reset = runningLive([
+			{ id: "a", status: "running", start: t0(11), attempt: 1 },
+			{ id: "b", status: "pending" }, { id: "c", status: "pending" }, { id: "d", status: "pending" },
+		], { checked_at: "2026-12-21T12:15:00Z" });
+		const uncertain = { factory_id: "fac_1", current_version: "v3", checked_at: CHECKED_AT, state: "uncertain", reason: "x", run: null, graph: { evidence: "unavailable", absence: "evidence unavailable", explanation: "x" } };
+		let snapshot: any = loop();
+		const app = await boot("?factory=fac_1", { [LIVE]: async () => jsonResp(200, snapshot), [QUEUE]: emptyQueue });
+		assert.deepEqual(progressOf(app), { value: 2, max: 4 });
+		const before = elapsedOf(app);
+		snapshot = uncertain;
+		app.fireTimers();
+		await flushMicrotasks();
+		assert.equal(app.content.querySelector("progress"), null);
+		// Back to running mid-loop: a is re-running, so only the remembered finish keeps the bar from dropping.
+		snapshot = runningLive([
+			{ id: "a", status: "running", start: t0(12) }, { id: "b", status: "pending" }, { id: "c", status: "pending" }, { id: "d", status: "pending" },
+		], { checked_at: "2026-12-21T12:13:00Z" });
+		app.fireTimers();
+		await flushMicrotasks();
+		assert.ok(progressOf(app)!.value >= 2, "an Uncertain snapshot does not wipe what was seen finished");
+		assert.ok(minutes(elapsedOf(app)) >= minutes(before) - 1, "nor the earliest start");
+		const tab = (view: string) => app.viewsNav.querySelectorAll("[data-view]").find((a) => a.getAttribute("data-view") === view)!;
+		for (const fn of tab("live").listeners.get("click") ?? []) fn({ button: 0, preventDefault() {} });
+		await flushMicrotasks();
+		for (const fn of tab("overview").listeners.get("click") ?? []) fn({ button: 0, preventDefault() {} });
+		await flushMicrotasks();
+		assert.ok(progressOf(app)!.value >= 2, "a tab round trip keeps the memory");
+		snapshot = { ...reset, run: { run_id: "run-2", attempt_id: "att-2", bound_version: "v3" } };
+		app.fireTimers();
+		await flushMicrotasks();
+		assert.deepEqual(progressOf(app), { value: 0, max: 4 }, "a different run starts from scratch");
+		app.dispose();
+	});
+});
+
+test("Finished results get plain, accurate wording and the depth chip does not count the running input", async (t) => {
+	await withViewer(t, async (boot) => {
+		const rows = (list: unknown[]) => queueOf(list);
+		const first = await boot("?factory=fac_1", { [LIVE]: runningLive(sevenSteps), [QUEUE]: rows([
+			entry(1, "R-err", "settled", { run_outcome: "error", finished_at: "2026-12-21T11:02:00Z" }),
+			entry(2, "R-look", "cleared", { run_outcome: "needs_attention", finished_at: "2026-12-21T11:03:00Z" }),
+			entry(3, "R-clr", "cleared", { finished_at: "2026-12-21T11:04:00Z" }),
+			entry(4, "R-run", "running", { run_outcome: "running" }),
+		]) });
+		assert.deepEqual(listItems(first, "Just finished").map((x) => x.replace(/ · .*$/, "")), ["R-clr ◈ Cleared by an operator", "R-look ◈ Cleared by an operator", "R-err ! Ended with an error"]);
+		assert.doesNotMatch(text(first.content), /\d in the queue/, "one running input and nothing waiting shows no depth");
+		first.dispose();
+		const second = await boot("?factory=fac_1", { [LIVE]: runningLive(sevenSteps), [QUEUE]: rows([
+			entry(1, "R-skip", "settled", { run_outcome: "skipped", finished_at: "2026-12-21T11:00:00Z" }),
+			entry(2, "R-inc", "settled", { run_outcome: "incomplete", finished_at: "2026-12-21T11:01:00Z" }),
+			entry(3, "R-unc", "settled", { run_outcome: "uncertain", finished_at: "2026-12-21T11:02:00Z" }),
+		]) });
+		assert.deepEqual(listItems(second, "Just finished").map((x) => x.replace(/ · .*$/, "")), ["R-unc ? Can't confirm: data missing".replace("? ", "? "), "R-inc ◔ Did not finish", "R-skip ↷ Skipped"]);
+		second.dispose();
 	});
 });

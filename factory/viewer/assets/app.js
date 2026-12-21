@@ -2776,19 +2776,22 @@ function overviewQueueState(entry, head) {
 
 function overviewFinishedResultNode(entry) {
   const words = LABELS.values;
+  const extra = { skipped: words.resultSkipped, incomplete: words.resultIncomplete, error: words.resultError, needs_attention: words.resultNeedsLook };
   let key = null;
   let wording = null;
   if (entry.disposition === "discarded") {
     key = "discarded";
     wording = words.resultDiscarded;
   } else if (typeof entry.run_outcome === "string") {
-    wording = plainRunResult({ outcome: entry.run_outcome, settlement: "settled" });
     key = entry.run_outcome;
+    wording = plainRunResult({ outcome: entry.run_outcome, settlement: "settled" });
   }
-  if (!wording && entry.disposition === "cleared" && !entry.run_outcome) {
+  /* A cleared input keeps saying so unless its recorded outcome is one of the plain results. */
+  if (!wording && entry.disposition === "cleared") {
     key = "cleared";
     wording = words.resultCleared;
   }
+  if (!wording && Object.hasOwn(extra, key)) wording = extra[key];
   if (!wording) return unconfirmedNode();
   const meta = resolveStatusMeta(key);
   return el("span", `${meta.symbol} ${wording}`, { class: `chip ${toneClasses(meta.tone)}` });
@@ -2818,7 +2821,9 @@ function patchOverviewTimeline(ov, model) {
     return;
   }
   /* A chip keeps its own display, so an empty one is removed rather than hidden. */
-  ov.depthSlot.replaceChildren(...(model.open.length ? [el("span", T.overview_queue_depth(model.open.length), { class: `chip ${toneClasses("info")}` })] : []));
+  /* Depth counts the inputs still waiting, not the one already running. */
+  const waiting = model.open.filter((entry) => entry.disposition !== "running").length;
+  ov.depthSlot.replaceChildren(...(waiting ? [el("span", T.overview_queue_depth(waiting), { class: `chip ${toneClasses("info")}` })] : []));
   const upNext = model.open.slice(0, OVERVIEW_TIMELINE_LIMIT + 2).map((entry) => {
     const item = el("li", undefined, { class: "collection-item" });
     item.append(el("code", entry.reference || entry.input_id), document.createTextNode(" · "), document.createTextNode(overviewQueueState(entry, model.head)));
@@ -2898,11 +2903,20 @@ function mountOrPatchOverview(data, transition, stale) {
     ov = createOverviewDom();
     ov.factoryId = state.selectedFactoryId;
     state.overviewDom = ov;
-    state.overviewProgress = null;
   }
-  if (!state.overviewProgress || state.overviewProgress.runKey !== runKey) state.overviewProgress = { runKey, ids: new Set() };
-  const progress = stateVal === "deleted" || stateVal === "uncertain" ? null : summarizeRunProgress(data, state.overviewProgress.ids);
-  if (progress) state.overviewProgress.ids = progress.finishedIds;
+  /* The "seen finished" and earliest-start memory belongs to one run of one factory: it survives an Uncertain blip (no run key)
+     and a tab switch, and resets only when a different verified run appears. */
+  const mem = state.overviewProgress;
+  if (!mem || mem.factoryId !== state.selectedFactoryId || (runKey !== null && mem.runKey !== null && mem.runKey !== runKey)) {
+    state.overviewProgress = { factoryId: state.selectedFactoryId, runKey, ids: new Set(), startMs: null };
+  } else if (mem.runKey === null && runKey !== null) {
+    mem.runKey = runKey;
+  }
+  const progress = stateVal === "deleted" || stateVal === "uncertain" ? null : summarizeRunProgress(data, state.overviewProgress.ids, state.overviewProgress.startMs);
+  if (progress) {
+    state.overviewProgress.ids = progress.finishedIds;
+    state.overviewProgress.startMs = progress.startMs;
+  }
 
   ov.staleSig = syncStaleSlot(ov.staleSlot, stale, ov.staleSig);
 

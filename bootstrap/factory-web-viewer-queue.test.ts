@@ -1532,6 +1532,10 @@ test("Queue, Receipt, and Inspect pin exact field-set allowlists and share consi
 				seenDispositions.add(row.disposition);
 				// Ticket 03 adds two optional, bounded fields: the derived run result and, for finished inputs only, when they ended.
 				const finished = row.disposition === "settled" || row.disposition === "cleared" || row.disposition === "discarded";
+				// Not derived from the row itself: a settled input must report both; inputs with no attempt must report neither.
+				const noAttempt = ["discarded", "queued", "blocked", "retryable"].includes(row.disposition);
+				if (row.disposition === "settled") assert.equal(typeof row.run_outcome, "string", `settled ${row.reference} reports its result`);
+				if (noAttempt) assert.equal(row.run_outcome, undefined, `${row.reference} has no attempt, so no result`);
 				const optionalKeys = [
 					...(typeof row.run_outcome === "string" ? ["run_outcome"] : []),
 					...(finished && row.disposition !== "discarded" ? ["finished_at"] : []),

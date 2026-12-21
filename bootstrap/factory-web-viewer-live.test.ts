@@ -65,7 +65,8 @@ test("closed-manager HTTP views follow the verified v2 run, not v3, without chan
       const live = await snapshot(`${factoryURL}/live`);
       assert.equal(live.state, "running");
       assert.ok(Number.isFinite(Date.parse(live.checked_at)));
-      assert.deepEqual(live.run, { run_id: run.task_id, attempt_id: run.attempt_id, bound_version: "v2" });
+      assert.deepEqual(live.run, { run_id: run.task_id, attempt_id: run.attempt_id, bound_version: "v2", started_at: live.run.started_at });
+      assert.ok(!Number.isNaN(Date.parse(live.run.started_at)), "the run reports when its launch was released");
       assert.equal(live.current_version, "v3");
       assert.deepEqual(live.graph.nodes.map((node: { id: string }) => node.id), ["left", "right", "merge"]);
       assert.deepEqual(live.graph.edges.map(({ from, to }: { from: string; to: string }) => [from, to]), [["left", "merge"], ["right", "merge"]]);
@@ -269,7 +270,8 @@ test("Live Graph projects bound-version topology, joins, feedback edges, current
       assert.equal(live.factory_id, fac.factory_id);
       assert.equal(live.state, "running");
       assert.equal(live.current_version, "v4");
-      assert.deepEqual(live.run, { run_id: launched.task_id, attempt_id: launched.attempt_id, bound_version: "v2" });
+      assert.deepEqual(live.run, { run_id: launched.task_id, attempt_id: launched.attempt_id, bound_version: "v2", started_at: live.run.started_at });
+      assert.ok(!Number.isNaN(Date.parse(live.run.started_at)), "the run reports when its launch was released");
       assert.equal(live.graph.evidence, "available");
       assert.equal(live.graph.bound_version, "v2");
       assert.equal(live.graph.topology, "graph");
@@ -364,7 +366,8 @@ test("Live Graph projects bound-version topology, joins, feedback edges, current
       const otherLive = JSON.parse(otherText);
       assert.equal(otherLive.factory_id, otherFac.factory_id);
       assert.equal(otherLive.state, "running");
-      assert.deepEqual(otherLive.run, { run_id: otherLaunched.task_id, attempt_id: otherLaunched.attempt_id, bound_version: "v1" });
+      assert.deepEqual(otherLive.run, { run_id: otherLaunched.task_id, attempt_id: otherLaunched.attempt_id, bound_version: "v1", started_at: otherLive.run.started_at });
+      assert.ok(!Number.isNaN(Date.parse(otherLive.run.started_at)), "the run reports when its launch was released");
       assert.deepEqual(otherLive.graph.nodes.map((n: any) => n.id), ["other_alpha", "other_beta"]);
       assert.deepEqual(otherLive.graph.edges.map((e: any) => [e.from, e.to]), [["other_alpha", "other_beta"]]);
     },
@@ -938,7 +941,8 @@ test("Live Graph reports graph.absence as not applicable for a settled historica
       assert.equal(res.status, 200);
       const live = await res.json() as any;
       assert.equal(live.state, "ended");
-      assert.deepEqual(live.run, { run_id: launched.task_id, attempt_id: launched.attempt_id, bound_version: "v1" });
+      assert.deepEqual(live.run, { run_id: launched.task_id, attempt_id: launched.attempt_id, bound_version: "v1", started_at: live.run.started_at });
+      assert.ok(!Number.isNaN(Date.parse(live.run.started_at)), "the run reports when its launch was released");
       assert.equal(live.outcome, "succeeded");
       assert.equal(live.settlement, "settled");
       assert.equal(live.capacity_release, "released");
@@ -1789,7 +1793,8 @@ test("Live Graph liveSnapshot guards cover unreleased uncertainty, multiple acti
       async viewer => {
         const live = await (await fetch(`${viewer.url}/api/factories/${fac.factory_id}/live`)).json() as any;
         assert.equal(live.state, "running");
-        assert.deepEqual(live.run, { run_id: run2.task_id, attempt_id: run2.attempt_id, bound_version: "v2" });
+        assert.deepEqual(live.run, { run_id: run2.task_id, attempt_id: run2.attempt_id, bound_version: "v2", started_at: live.run.started_at });
+      assert.ok(!Number.isNaN(Date.parse(live.run.started_at)), "the run reports when its launch was released");
         assert.equal(live.graph.bound_version, "v2");
         assert.deepEqual(live.graph.nodes.map((n: any) => n.id), ["new_step"]);
       },
@@ -2707,7 +2712,8 @@ test("Ticket 05: Live state covers closed set (idle, waiting, blocked, running, 
       async viewer => {
         const live = assertLiveShape(await (await fetch(`${viewer.url}/api/factories/${fac.factory_id}/live`)).text(), "running");
         assert.equal(live.state, "running");
-        assert.deepEqual(live.run, { run_id: run1.task_id, attempt_id: run1.attempt_id, bound_version: "v1" });
+        assert.deepEqual(live.run, { run_id: run1.task_id, attempt_id: run1.attempt_id, bound_version: "v1", started_at: live.run.started_at });
+      assert.ok(!Number.isNaN(Date.parse(live.run.started_at)), "the run reports when its launch was released");
         assert.equal(live.outcome, "incomplete");
         assert.equal(live.settlement, "unsettled");
         assert.equal(live.capacity_release, "held");
@@ -2742,7 +2748,8 @@ test("Ticket 05: Live state covers closed set (idle, waiting, blocked, running, 
         const live = assertLiveShape(await (await fetch(`${viewer.url}/api/factories/${fac.factory_id}/live`)).text(), "ended held");
         assert.equal(live.state, "ended");
         assert.notEqual(live.state, "running");
-        assert.deepEqual(live.run, { run_id: run1.task_id, attempt_id: run1.attempt_id, bound_version: "v1" });
+        assert.deepEqual(live.run, { run_id: run1.task_id, attempt_id: run1.attempt_id, bound_version: "v1", started_at: live.run.started_at });
+      assert.ok(!Number.isNaN(Date.parse(live.run.started_at)), "the run reports when its launch was released");
         assert.equal(live.outcome, "failed");
         assert.equal(live.settlement, "unsettled");
         assert.equal(live.capacity_release, "held");
@@ -2783,7 +2790,8 @@ test("Ticket 05: Live state covers closed set (idle, waiting, blocked, running, 
       async viewer => {
         const live = assertLiveShape(await (await fetch(`${viewer.url}/api/factories/${fac.factory_id}/live`)).text(), "ended settled");
         assert.equal(live.state, "ended");
-        assert.deepEqual(live.run, { run_id: run1.task_id, attempt_id: run1.attempt_id, bound_version: "v1" });
+        assert.deepEqual(live.run, { run_id: run1.task_id, attempt_id: run1.attempt_id, bound_version: "v1", started_at: live.run.started_at });
+      assert.ok(!Number.isNaN(Date.parse(live.run.started_at)), "the run reports when its launch was released");
         assert.equal(live.outcome, "failed");
         assert.equal(live.settlement, "settled");
         assert.equal(live.capacity_release, "released");
@@ -2803,7 +2811,8 @@ test("Ticket 05: Live state covers closed set (idle, waiting, blocked, running, 
       async viewer => {
         const live = assertLiveShape(await (await fetch(`${viewer.url}/api/factories/${fac.factory_id}/live`)).text(), "ended with queued next");
         assert.equal(live.state, "ended");
-        assert.deepEqual(live.run, { run_id: run1.task_id, attempt_id: run1.attempt_id, bound_version: "v1" });
+        assert.deepEqual(live.run, { run_id: run1.task_id, attempt_id: run1.attempt_id, bound_version: "v1", started_at: live.run.started_at });
+      assert.ok(!Number.isNaN(Date.parse(live.run.started_at)), "the run reports when its launch was released");
         assert.equal(live.outcome, "failed");
         assert.equal(live.settlement, "settled");
         assert.equal(live.capacity_release, "released");
@@ -2924,7 +2933,8 @@ test("Ticket 05: Live state covers closed set (idle, waiting, blocked, running, 
       async viewer => {
         const live = assertLiveShape(await (await fetch(`${viewer.url}/api/factories/${fac.factory_id}/live`)).text(), "run2 released");
         assert.equal(live.state, "running");
-        assert.deepEqual(live.run, { run_id: run2.task_id, attempt_id: run2.attempt_id, bound_version: "v1" });
+        assert.deepEqual(live.run, { run_id: run2.task_id, attempt_id: run2.attempt_id, bound_version: "v1", started_at: live.run.started_at });
+      assert.ok(!Number.isNaN(Date.parse(live.run.started_at)), "the run reports when its launch was released");
         assert.notEqual(live.run.run_id, run1.task_id);
         assert.equal(live.settlement, "unsettled");
         assert.equal(live.capacity_release, "held");
@@ -3035,7 +3045,8 @@ test("Ticket 05: Live state covers closed set (idle, waiting, blocked, running, 
         assert.equal(text.includes("PRIVATE_"), false);
         const live = JSON.parse(text);
         assert.equal(live.state, "ended");
-        assert.deepEqual(live.run, { run_id: cRun.task_id, attempt_id: cRun.attempt_id, bound_version: "v1" });
+        assert.deepEqual(live.run, { run_id: cRun.task_id, attempt_id: cRun.attempt_id, bound_version: "v1", started_at: live.run.started_at });
+      assert.ok(!Number.isNaN(Date.parse(live.run.started_at)), "the run reports when its launch was released");
         assert.equal(live.outcome, "failed");
         assert.equal(live.settlement, "unknown");
         assert.equal(live.capacity_release, "released");

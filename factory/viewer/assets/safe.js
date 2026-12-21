@@ -719,7 +719,10 @@
       queueHeld: "Held",
       resultDiscarded: "Discarded",
       resultCleared: "Cleared by an operator",
-      resultUncertain: "Result could not be confirmed",
+      resultSkipped: "Skipped",
+      resultIncomplete: "Did not finish",
+      resultError: "Ended with an error",
+      resultNeedsLook: "Needs a look",
     }),
   });
 
@@ -1700,7 +1703,7 @@
   /* Progress of a run: finished steps over the steps of its bound-version graph. Skipped steps count as finished, a failed
      step is terminal so it counts too, and child nodes roll up into their parent's subtree. `priorFinished` is the set of step
      ids the caller has already seen finished for this run, so a review-loop re-run never lowers the count. */
-  function summarizeRunProgress(data, priorFinished) {
+  function summarizeRunProgress(data, priorFinished, priorStartMs) {
     if (!hasRenderableGraph(data)) return null;
     const nodes = data.graph.nodes.filter((n) => n && typeof n === "object" && typeof n.id === "string");
     const byId = new Map(nodes.map((n) => [n.id, n]));
@@ -1746,7 +1749,10 @@
     /* A step counted as finished only because an earlier attempt finished never fills the bar while work is still running. */
     const finished = complete ? total : Math.min(steps.filter((st) => finishedIds.has(st.id)).length, Math.max(0, total - 1));
     const allMs = nodes.flatMap((n) => [parseTimeMs(nodeAttempt(n).started_at)]).filter((v) => v !== null);
-    const startMs = allMs.length ? Math.min(...allMs) : null;
+    /* The run's own start when the snapshot carries it; otherwise the earliest node start seen so far, which a re-run never moves forward. */
+    const runStartMs = parseTimeMs(data.run && data.run.started_at);
+    const seenStarts = [...allMs, ...(typeof priorStartMs === "number" ? [priorStartMs] : [])];
+    const startMs = runStartMs !== null ? runStartMs : (seenStarts.length ? Math.min(...seenStarts) : null);
     let endMs = checkedMs;
     if (complete || data.state === "ended") {
       const ends = nodes.flatMap((n) => [parseTimeMs(nodeAttempt(n).completed_at)]).filter((v) => v !== null);
@@ -1759,6 +1765,7 @@
       steps,
       active,
       finishedIds,
+      startMs,
       complete,
       elapsedMs: startMs !== null && endMs !== null && endMs >= startMs ? endMs - startMs : null,
     };
