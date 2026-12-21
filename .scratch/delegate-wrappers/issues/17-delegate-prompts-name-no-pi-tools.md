@@ -27,3 +27,9 @@
 - Red-first: four new tests (claude, codex, antigravity, stub; Decision node with structured review, collaborative mode, roster) failed before the source change and pass after.
 - Pi bytes: rendered brief, roster and structured-review instructions for a Pi collaborative Decision config are identical on main and this branch (`cmp`).
 - Focused tests: 286 pass, 0 fail. Strict typecheck PASS, no diagnostics.
+
+## Review follow-up (2026-12-22)
+
+- Independent review: 48 scenarios on all four adapters render zero `bootstrap_*` names; 48 Pi outputs are byte-identical to main; the ADR 0005 prompt and benchmark tests pass.
+- Finding fixed: the structured-review failure instruction said to return `status "failure"`, which no delegate decision schema allows. It now says to stop without returning a verdict (recorded as a failure). Planning rejects structured review for delegate runners (`decisions.ts`, `planning.ts`), so that text is defensive and unreachable today; README and HOST.md say so.
+- Known gap: the new per-adapter tests cover the roster and structured-review wording only, not the upstream-index hint or the truncation notes. The leak sweep of those paths ran in the review harness, not in the repo.

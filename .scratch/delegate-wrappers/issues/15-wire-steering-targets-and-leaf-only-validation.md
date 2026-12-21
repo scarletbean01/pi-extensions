@@ -10,7 +10,7 @@
 
 **Blocked by:** Hierarchy-track plan schema introducing `delegation` / plan-time `steeringTargets`.
 
-**Status:** done with exceptions
+**Status:** closed by owner decision 2026-12-22 with exceptions: the leaf-only half is proven (plan-level test, matrix row 8 PASS). Plan-time `steeringTargets` was NOT wired because no production source exists until the hierarchy track adds one; matrix row 6 stays PARTIAL.
 
 ## Acceptance criteria
 
