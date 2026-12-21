@@ -2066,6 +2066,35 @@
     return { deleted: false, readable: q !== null, total: ordered.length, items: ordered.slice(0, ATTENTION_ITEM_CAP) };
   }
 
+  /* Inputs still waiting to run: the open ones, not the one already running. The Overview's queue chip and the factory cards count the same way. */
+  function countWaitingInputs(open) {
+    return Array.isArray(open) ? open.filter((entry) => entry && entry.disposition !== "running").length : 0;
+  }
+
+  const CARD_REASON_LIMIT = 256;
+
+  /* What a factory card (and the server's `summary` on the factories list) says about one factory, from the same live snapshot and queue read
+     the Overview uses: the same state, the same queue depth and the same Attention count. Returns null when either read cannot be counted. */
+  function summarizeFactoryCard(live, queue) {
+    if (!live || typeof live !== "object") return null;
+    const state = typeof live.state === "string" && live.state.trim() ? live.state : "uncertain";
+    const readable = state !== "deleted" && queue && typeof queue === "object" && Array.isArray(queue.entries) && queue.evidence !== "unavailable";
+    if (!readable) return null;
+    const attention = summarizeAttentionItems(live, queue);
+    if (!attention.readable || typeof attention.total !== "number") return null;
+    const card = { state, queue_depth: countWaitingInputs(splitQueueEntries(queue.entries).open), attention_count: attention.total };
+    if (state === "blocked" && typeof live.reason === "string" && live.reason) card.reason = live.reason.slice(0, CARD_REASON_LIMIT);
+    if (state === "ended") {
+      if (typeof live.outcome === "string" && live.outcome.length <= 32) card.outcome = live.outcome;
+      if (typeof live.settlement === "string" && live.settlement.length <= 32) card.settlement = live.settlement;
+    }
+    if (state === "running") {
+      const progress = summarizeRunProgress(live, new Set(), null);
+      if (progress) card.progress = { total: progress.total, finished: progress.finished, active: progress.active.map((st) => ({ number: st.number, id: st.id, state_key: st.stateKey })) };
+    }
+    return card;
+  }
+
   /* The Pi command that acts on an item, built only from commands the factory docs and Pi registrations define, and only from safe tokens. */
   function attentionCommand(item, factoryId) {
     if (typeof factoryId !== "string" || !VALID_ID.test(factoryId)) return { command: null, noSingleCommand: false };
@@ -2152,6 +2181,8 @@
     oneLineSummary,
     splitQueueEntries,
     summarizeAttentionItems,
+    countWaitingInputs,
+    summarizeFactoryCard,
     attentionCommand,
     ATTENTION_ITEM_CAP,
   });

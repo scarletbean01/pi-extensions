@@ -54,6 +54,7 @@ const {
   formatAge,
   splitQueueEntries,
   summarizeAttentionItems,
+  countWaitingInputs,
   attentionCommand,
   ATTENTION_ITEM_CAP,
   STEP_META,
@@ -2995,7 +2996,7 @@ function patchOverviewTimeline(ov, model) {
   }
   /* A chip keeps its own display, so an empty one is removed rather than hidden. */
   /* Depth counts the inputs still waiting, not the one already running. */
-  const waiting = model.open.filter((entry) => entry.disposition !== "running").length;
+  const waiting = countWaitingInputs(model.open);
   ov.depthSlot.replaceChildren(...(waiting ? [el("span", T.overview_queue_depth(waiting), { class: `chip ${toneClasses("info")}` })] : []));
   const upNext = model.open.slice(0, OVERVIEW_TIMELINE_LIMIT + 2).map((entry) => {
     const item = el("li", undefined, { class: "collection-item" });

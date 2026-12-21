@@ -15,6 +15,7 @@ import { enforceOutputResponseBudget, findRetainedEndedAttempt, loadRetainedRunF
 import { absentProposalsSnapshot, proposalsSnapshot, unavailableProposalsSnapshot } from "./proposals.ts";
 import { viewerSteeringForHistoricalManifest, viewerSteeringForRelease, type ViewerSteeringSnapshot } from "./steering.ts";
 import { queueSnapshot, receiptSnapshot, unavailableQueueSnapshot } from "./queue.ts";
+import { summarizeFactories, type FactorySummary, type SummaryBounds } from "./summary.ts";
 import { absentRequestsSnapshot, collectRequestBlockedPaths, createViewerDirectionReader, projectViewerDeletion, requestsSnapshot, sanitizeOperatorText, unavailableRequestsSnapshot } from "./requests.ts";
 
 export interface ViewerReaderOptions {
@@ -30,6 +31,8 @@ export interface ViewerOptions extends ViewerReaderOptions {
 }
 export interface StartViewerDeps {
   createReader?: typeof createViewerReader;
+  /** Test seam: bounds on how many factories the list summarises and for how long. */
+  summaryBounds?: SummaryBounds;
 }
 export interface ViewerServer { url: string; close(): Promise<void>; server: Server }
 const token = /^[A-Za-z0-9_-]{1,128}$/;
@@ -171,7 +174,7 @@ export function createViewerReader(options: ViewerReaderOptions) {
 
 export async function startViewer(
   options: ViewerOptions,
-  { createReader = createViewerReader }: StartViewerDeps = {},
+  { createReader = createViewerReader, summaryBounds }: StartViewerDeps = {},
 ): Promise<ViewerServer> {
   const host = options.host ?? "127.0.0.1";
   if (host !== "127.0.0.1" && host !== "::1") throw new Error("Viewer must bind to loopback (127.0.0.1 or ::1)");
@@ -214,7 +217,7 @@ export async function startViewer(
       if (url.pathname === "/api/factories") {
         if ([...url.searchParams.keys()].length) { json(res, 400, { error: "Unsupported query parameter" }); return; }
         const all = op({ action: "list", all: true, include_damaged: true });
-        const factories: Array<{ factory_id: string; name: string; current_version: string; management: string }> = [];
+        const factories: Array<{ factory_id: string; name: string; current_version: string; management: string; summary?: FactorySummary }> = [];
         const deleted: Array<{ factory_id: string; name: string; current_version: string; management: string; deleted: true; deletion?: ReturnType<typeof projectViewerDeletion> }> = [];
         const damaged: Array<{ factory_id: string; name: string; current_version: string; evidence: "unavailable"; status: "uncertain"; damaged: true; explanation: string }> = [];
         for (const entry of all) {
@@ -247,6 +250,9 @@ export async function startViewer(
             });
           }
         }
+        // Additive: each active factory carries a read-only `summary` computed from the same sources as its Overview.
+        const summaries = await summarizeFactories(factories.map(f => f.factory_id), inspectLive, blockedPaths, summaryBounds);
+        for (const f of factories) f.summary = summaries.get(f.factory_id);
         json(res, 200, { factories, deleted, damaged }); return;
       }
       const match = /^\/api\/factories\/([^/]+)\/(live|inspect|queue|receipts|requests|proposals|output|metrics)$/.exec(url.pathname);
