@@ -9,7 +9,7 @@
 - [x] ADR 0015's implementation-status paragraph and its "Consequences" bullet describe Antigravity as the third adapter in place of the Gemini CLI follow-up; no new ADR is written and `GLOSSARY.md` is unchanged.
 - [x] The delegate documentation and release notes name the adapter, its preflight (`agy login --status`, version 1.6.1), its environment (`PATH` and `HOME` only), the always-disabled shared server, and its known limits (sandbox gaps from ticket 03, usage semantics from ticket 01, resume findings from ticket 05).
 - [x] The traceability matrix has rows for the Antigravity stories, including the row that marked a Gemini adapter out of scope.
-- [x] The shared Node runner and dispatcher contain no Antigravity-specific code (the planner's retained-Factory stub path still names `antigravity` in a hardcoded capability map; fixing it is part of ticket 10, story 58), and the dispatcher stays inside its eight-tool schema ceiling.
+- [x] The shared Node runner and dispatcher contain no Antigravity-specific code (the planner's retained-Factory stub path and the dispatcher `harness` enum are built from the delegate registry keys; guarded by a test, ticket 10), and the dispatcher stays inside its eight-tool schema ceiling.
 - [x] The documentation consistency tests pass with the edited docs.
 - [x] The full deterministic test suite and typecheck pass, and the live tests stay off by default in CI.
 - [x] Each spec user story is traced to a test or an explicit "verified live" note, and any story that is not is recorded as a follow-up ticket.

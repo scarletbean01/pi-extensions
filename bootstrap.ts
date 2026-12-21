@@ -17,6 +17,7 @@ import { buildMarkdownReport, formatAgentStates, formatAutomaticCleanup, formatC
 import { createGraphWidgets } from "./bootstrap/graph-widget.ts";
 import { wakeViaComs } from "./bootstrap/recovery.ts";
 import { errorMessage, isRecord, MAX_CLEANUP_SETTLE_MS, pathEntryExists, type BootstrapManifest, type BootstrapResult } from "./bootstrap/session-store.ts";
+import { DELEGATE_CAPABILITIES } from "./bootstrap/delegate-config.ts";
 import { outputContractSchema, resultSchema } from "./bootstrap/schemas.ts";
 import { applyExtensionDefaults } from "./themeMap.ts";
 import { openBriefEditor } from "./factory/editor.ts";
@@ -1724,7 +1725,7 @@ export default function (pi: ExtensionAPI) {
 			agents: Type.Optional(Type.Array(Type.Object({
 				kind: Type.Optional(Type.Union([Type.Literal("agent"), Type.Literal("command"), Type.Literal("delegate")], { description: "Defaults to agent." })),
 				delegate: Type.Optional(Type.Object({
-					harness: Type.Union([Type.Literal("claude"), Type.Literal("codex"), Type.Literal("antigravity")]),
+					harness: Type.Union(Object.keys(DELEGATE_CAPABILITIES).map(harness => Type.Literal(harness))),
 					model: Type.Optional(Type.String({ minLength: 1 })),
 					effort: Type.Optional(Type.String({ minLength: 1 })),
 					permission_posture: Type.Optional(Type.Union([Type.Literal("scoped"), Type.Literal("bypass")])),

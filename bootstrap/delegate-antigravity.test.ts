@@ -2,7 +2,11 @@ import assert from "node:assert/strict";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import { syncBuiltinESMExports } from "node:module";
+import test, { mock } from "node:test";
+import fs from "node:fs";
+import { dirname } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
 	ANTIGRAVITY_DELEGATE_CAPABILITIES,
 	antigravityDelegateAdapter,
@@ -605,4 +609,73 @@ test("antigravity parses real captured structured_output approve and reject stre
 	assert.equal(rejectSettled.result.summary, "needs fix");
 	assert.deepEqual(rejectSettled.result.outputs, { verdict: "reject" });
 	assert.equal(rejectSettled.delegateEvidence?.error_class, null);
+});
+
+const bootstrapDir = dirname(fileURLToPath(import.meta.url));
+const sourceOf = (file: string) => readFileSync(join(bootstrapDir, file), "utf8");
+const repoSourceOf = (file: string) => readFileSync(join(bootstrapDir, "..", file), "utf8");
+
+test("Antigravity preflight and invocation never open, read or hash a credential file", () => {
+	const dir = mkdtempSync(join(tmpdir(), "agy-cred-"));
+	const touched: string[] = [];
+	const fsReaders = ["readFileSync", "openSync", "createReadStream", "readdirSync", "opendirSync", "copyFileSync", "readlinkSync", "statSync", "lstatSync"] as const;
+	try {
+		const home = join(dir, "home");
+		mkdirSync(join(home, ".gemini"), { recursive: true });
+		mkdirSync(join(home, ".config", "agy"), { recursive: true });
+		writeFileSync(join(home, ".gemini", "oauth_creds.json"), "{\"refresh_token\":\"x\"}", "utf8");
+		writeFileSync(join(home, ".config", "agy", "credentials.json"), "{}", "utf8");
+		const bin = join(dir, "agy");
+		writeFileSync(bin, `#!/usr/bin/env node\nconst a = process.argv.slice(2);\nif (a[0] === "--version") { console.log("1.6.1"); process.exit(0); }\nif (a[0] === "login") { console.log("Signed in"); process.exit(0); }\nprocess.exit(2);\n`, "utf8");
+		chmodSync(bin, 0o755);
+		const env = { PATH: `${dir}:${process.env.PATH ?? "/usr/bin:/bin"}`, HOME: home };
+
+		const real = new Map<string, (...args: unknown[]) => unknown>();
+		for (const name of fsReaders) {
+			const original = (fs as unknown as Record<string, (...args: unknown[]) => unknown>)[name];
+			real.set(name, original);
+			mock.method(fs as never, name as never, ((...args: unknown[]) => {
+				if (typeof args[0] === "string") touched.push(args[0]);
+				return original.apply(fs, args);
+			}) as never);
+		}
+		syncBuiltinESMExports();
+		let result;
+		try {
+			result = probeDelegatePreflight("antigravity", env);
+			antigravityDelegateAdapter.buildInvocation(makeConfig(), makeInvocationContext({ baseEnv: env }) as never);
+		} finally {
+			mock.restoreAll();
+			syncBuiltinESMExports();
+		}
+		assert.equal(result?.ok, true);
+		const credentialTouches = touched.filter((path) => path.startsWith(home) || /oauth|credential|auth\.json|\.gemini/i.test(path));
+		assert.deepEqual(credentialTouches, []);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("delegate-antigravity.ts imports no file-reading or hashing API", () => {
+	const source = sourceOf("delegate-antigravity.ts");
+	assert.doesNotMatch(source, /from\s+["']node:(fs|fs\/promises|crypto)["']/);
+	assert.doesNotMatch(source, /\b(readFileSync|openSync|createReadStream|createHash)\b/);
+});
+
+test("delegate-antigravity.ts imports no child_process and calls no spawn or kill", () => {
+	const source = sourceOf("delegate-antigravity.ts");
+	assert.doesNotMatch(source, /from\s+["'](node:)?child_process["']/);
+	assert.doesNotMatch(source, /require\(\s*["'](node:)?child_process["']\s*\)/);
+	assert.doesNotMatch(source, /(?<![.\w])(spawn|spawnSync|execFile|execFileSync|exec|execSync|fork)\s*\(/);
+	assert.doesNotMatch(source, /\.kill\s*\(|\bprocess\.kill\b|\bkillGroup\w*\s*\(/);
+});
+
+test("runner, planner and dispatcher contain no Antigravity harness-name string and are registry-driven", () => {
+	const runnerFiles = ["node-runner.ts", "node-runner-capabilities.ts", "node-runner-command.ts", "node-runner-contract.ts", "node-runner-scope.ts", "planning.ts"].map(sourceOf);
+	runnerFiles.push(repoSourceOf("bootstrap.ts"));
+	for (const source of runnerFiles) {
+		assert.doesNotMatch(source, /["'`](antigravity|agy)["'`]/i);
+	}
+	const planning = sourceOf("planning.ts");
+	assert.match(planning, /capabilities: Object\.fromEntries\(Object\.keys\(DELEGATE_HARNESS_CAPABILITIES\)/);
 });
