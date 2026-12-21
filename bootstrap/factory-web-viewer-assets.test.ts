@@ -85,6 +85,17 @@ function emptyViewerDb(t: test.TestContext) {
 	return { root, statePath, coordinationPath };
 }
 
+// Attempt-level disclosures only: the summary carries the inline attempt heading (nested evidence/outputs/artifacts disclosures do not).
+const attemptDisclosuresIn = (root: any): any[] => {
+	const out: any[] = [];
+	const walk = (n: any) => {
+		if (n.tagName === "details" && n.children[0]?.children?.some((c: any) => c.getAttribute?.("role") === "heading")) out.push(n);
+		for (const c of n.children ?? []) walk(c);
+	};
+	walk(root);
+	return out;
+};
+
 test("vendored Materialize CSS is served on exact allowlist route with strict CSP and traversal paths are rejected", async t => {
 	const { root, statePath, coordinationPath } = emptyViewerDb(t);
 	await verifyReadOnlyViewer(
@@ -2356,7 +2367,7 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 				// Expand <details> in detail panel
 				await flushMicrotasks();
 				assert.equal(outputFetchCount, 1, "Selecting a node must fetch /output once");
-				const detailsBefore = collectAllElements(appLiveFlow.content).find(e => e.tagName === "details" && e.textContent.includes("Optional attempt timestamps"))!;
+				const detailsBefore = collectAllElements(appLiveFlow.content).find(e => e.tagName === "details" && e.children[0]?.textContent.includes("Optional attempt timestamps"))!;
 				assert.ok(detailsBefore);
 				detailsBefore.open = true;
 				const attemptDetailsBefore = collectAllElements(appLiveFlow.content).find(e => e.tagName === "details" && e.textContent.includes("Attempt 1 of 2"))!;
@@ -2372,7 +2383,7 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 					const nodeBuildNow = collectAllElements(svgNow).find(e => e.getAttribute("data-node-id") === "build")!;
 					const nodeReviewNow = collectAllElements(svgNow).find(e => e.getAttribute("data-node-id") === "review")!;
 					const allDetails = collectAllElements(appLiveFlow.content).filter(e => e.tagName === "details");
-					assert.equal(allDetails.length, 4, "Same-run poll must keep the Run evidence Details plus Attempt output, Structured outputs, and timestamps <details>");
+					assert.equal(allDetails.length, 6, "Same-run poll must keep the Run evidence Details plus Attempt output, its evidence Details, Structured outputs, the node Details and timestamps <details>");
 					const detailsNow = allDetails.find(e => e.children[0]?.textContent.includes("Optional attempt timestamps"))!;
 					const attemptDetailsNow = allDetails.find(e => e.children[0]?.textContent.includes("Attempt 1 of 2"))!;
 					const outputsDetailsNow = allDetails.find(e => e.children[0]?.textContent.includes("Structured outputs"))!;
@@ -3174,7 +3185,8 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 				await clickNode("rich");
 				const outSection = getOutputSection();
 				const detailsEls = collectAllElements(outSection).filter(e => e.tagName === "details");
-				assert.equal(detailsEls.length, 3, "Expected attempt, structured outputs, and artifacts disclosures");
+				assert.equal(detailsEls.length, 4, "Expected attempt, structured outputs, artifacts and attempt evidence disclosures");
+				assert.equal(detailsEls[3]!.hasAttribute("open"), false, "Attempt evidence Details must start collapsed when nothing is wrong");
 				assert.equal(detailsEls[0]!.hasAttribute("open"), true, "Latest attempt disclosure must be open");
 				assert.equal(detailsEls[1]!.hasAttribute("open"), false, "Structured outputs disclosure must start collapsed");
 				assert.equal(detailsEls[2]!.hasAttribute("open"), false, "Artifacts disclosure must start collapsed");
@@ -3373,7 +3385,7 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 				// 1. Multi-attempt node: 3 disclosures newest first, only newest open, older collapsed & keyboard-reachable summaries with inline level-5 heading + tone chips + omitted marker
 				await clickNode("loop_node");
 				const loopSec = getOutputSection();
-				const loopDetails = collectAllElements(loopSec).filter(e => e.tagName === "details");
+				const loopDetails = attemptDisclosuresIn(loopSec);
 				assert.equal(loopDetails.length, 3);
 				assert.equal(loopDetails[0]!.hasAttribute("open"), true, "Newest attempt disclosure must be open");
 				assert.equal(loopDetails[1]!.hasAttribute("open"), false, "Older attempt 21 must start collapsed");
@@ -3405,7 +3417,7 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 				// 2. Single-attempt node: 1 disclosure, open
 				await clickNode("single_node");
 				const singleSec = getOutputSection();
-				const singleDetails = collectAllElements(singleSec).filter(e => e.tagName === "details");
+				const singleDetails = attemptDisclosuresIn(singleSec);
 				assert.equal(singleDetails.length, 1);
 				assert.equal(singleDetails[0]!.hasAttribute("open"), true);
 				assert.equal(singleSec.textContent.includes("attempts omitted"), false);
@@ -3414,7 +3426,7 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 				// 3. Mixed finished / unfinished / damaged attempts: each renders its own independent typed state
 				await clickNode("mixed_node");
 				const mixedSec = getOutputSection();
-				const mixedDetails = collectAllElements(mixedSec).filter(e => e.tagName === "details");
+				const mixedDetails = attemptDisclosuresIn(mixedSec);
 				assert.equal(mixedDetails.length, 3);
 				assert.equal(mixedDetails[0]!.hasAttribute("open"), true);
 				assert.equal(mixedDetails[1]!.hasAttribute("open"), false);
@@ -3469,7 +3481,7 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 				await flushMicrotasks();
 				const unvH = collectAllElements(appUnv.content).find(e => e.tagName === "h4" && e.textContent === "Attempt output")!;
 				const unvSec = collectAllElements(appUnv.content).find(e => e.tagName === "section" && e.children.some(c => c.children.includes(unvH)))!;
-				const unvDetails = collectAllElements(unvSec).filter(e => e.tagName === "details");
+				const unvDetails = attemptDisclosuresIn(unvSec);
 				assert.equal(unvDetails.length, 2);
 				assert.match(unvDetails[0]!.children[0]!.textContent, /Attempt \(number unverified\) of 4/);
 				assert.match(unvDetails[0]!.textContent, /Attempt number unverified/);
@@ -3934,7 +3946,7 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 				const gM3A = collectAllElements(svgM3Before).find(e => e.getAttribute("data-node-id") === "node_a")!;
 				for (const fn of gM3A.listeners.get("click") ?? []) fn({});
 				await flushMicrotasks();
-				const tsDetailsM3 = collectAllElements(appM3.content).find(e => e.tagName === "details" && e.textContent.includes("Optional attempt timestamps"))!;
+				const tsDetailsM3 = collectAllElements(appM3.content).find(e => e.tagName === "details" && e.children[0]?.textContent.includes("Optional attempt timestamps"))!;
 				tsDetailsM3.open = true;
 
 				// Poll 2 finishes node_a, refetch fails with 503 -> error appears inside Attempt output section only; SVG & timestamps stay intact!

@@ -48,6 +48,9 @@ const {
   resolveFinishedOutputAnnouncement,
   summarizeRunProgress,
   formatRunDuration,
+  formatNodeDuration,
+  summarizeNodeDuration,
+  oneLineSummary,
   formatAge,
   splitQueueEntries,
   summarizeAttentionItems,
@@ -893,6 +896,15 @@ function createDetailState() {
     reasonEl: null,
     factsDl: null,
     causesWrap: null,
+    summaryEl: null,
+    durationDd: null,
+    modelDd: null,
+    nodeDetails: null,
+    detailsBody: null,
+    detailsNeeded: false,
+    leadState: null,
+    troubleInputs: null,
+    outputAtt: null,
     outputSec: null,
     outputBody: null,
     outputLoadedKey: "",
@@ -911,6 +923,7 @@ function createDetailState() {
 }
 
 function resetDetailOutputState(ds) {
+  ds.outputAtt = null;
   ds.outputLoadedKey = "";
   ds.outputFactoryId = "";
   ds.outputNodeSnapshot = null;
@@ -955,7 +968,7 @@ function delegateAuthText(d) {
   return d.auth === "api_key" && typeof d.provider === "string" && d.provider ? T.api_key_via(d.provider) : d.auth;
 }
 
-function renderDelegateOutputSection(del) {
+function renderDelegateOutputSection(del, evidenceSink) {
   const sec = el("div", undefined, { class: "section" });
   const heading = el("h6", T.delegate);
   const isBypass = del.permission_posture === "bypass" || del.unbounded_external_effects === true;
@@ -984,11 +997,12 @@ function renderDelegateOutputSection(del) {
     factItem(T.transcript, transcriptNode),
     factItem(T.usage, formatDelegateUsageText(del.usage)),
   );
-  sec.append(metaDl);
+  /* Posture, versions, session and transcript are evidence: they go under the attempt's Details, the warning pill stays beside the heading. */
+  if (evidenceSink) evidenceSink.push(metaDl); else sec.append(metaDl);
   return sec;
 }
 
-function renderCommandOutputSection(cmd) {
+function renderCommandOutputSection(cmd, evidenceSink) {
   const cmdSec = el("div", undefined, { class: "section" });
   cmdSec.append(el("h6", T.command_output));
   const metaDl = el("dl", undefined, { class: "row" });
@@ -998,7 +1012,8 @@ function renderCommandOutputSection(cmd) {
     factItem(T.duration, cmd.duration_ms !== undefined ? T.ms(cmd.duration_ms) : T.unknown_not_provided),
     factItem(T.output_bytes, T.stdout_b_stderr_b(cmd.stdout_bytes ?? 0, cmd.stderr_bytes ?? 0)),
   );
-  cmdSec.append(metaDl);
+  /* Exit code and signal are evidence: they go under the attempt's Details. */
+  if (evidenceSink) evidenceSink.push(metaDl); else cmdSec.append(metaDl);
   if (cmd.spawn_error) {
     const errDiv = el("div", undefined, { class: "section" });
     errDiv.append(el("strong", T.spawn_error), el("div", cmd.spawn_error, { class: "output-text" }));
@@ -1120,6 +1135,7 @@ function upsertSubDisclosure(existingSub, subKey, focusKey, headingText, isOpen,
 
 function buildAttemptBodyNodes(att, attKey, ds, existingEntry, nextTrackedDisclosures, nextFocusTargets) {
   const nodes = [];
+  const evidence = [];
   let outputsEntry = null;
   let artifactsEntry = null;
 
@@ -1132,7 +1148,7 @@ function buildAttemptBodyNodes(att, attKey, ds, existingEntry, nextTrackedDisclo
       facts.append(factItem(T.attempt_number, absenceNode(att.attempt_number)));
     }
     if (att.completed_at) facts.append(factItem(T.completed_at, att.completed_at));
-    nodes.push(facts);
+    evidence.push(facts);
 
     const sumSec = el("div", undefined, { class: "section" });
     sumSec.append(el("h6", T.summary));
@@ -1149,10 +1165,10 @@ function buildAttemptBodyNodes(att, attKey, ds, existingEntry, nextTrackedDisclo
     nodes.push(detSec);
 
     if (att.command && typeof att.command === "object") {
-      nodes.push(renderCommandOutputSection(att.command));
+      nodes.push(renderCommandOutputSection(att.command, evidence));
     }
     if (att.delegate && typeof att.delegate === "object") {
-      nodes.push(renderDelegateOutputSection(att.delegate));
+      nodes.push(renderDelegateOutputSection(att.delegate, evidence));
     }
 
     if (att.verification && Array.isArray(att.verification.items) && att.verification.items.length > 0) {
@@ -1253,7 +1269,7 @@ function buildAttemptBodyNodes(att, attKey, ds, existingEntry, nextTrackedDisclo
     if (isAbsenceObject(att.attempt_number)) {
       const facts = el("dl", undefined, { class: "row" });
       facts.append(factItem(T.attempt_number, absenceNode(att.attempt_number)));
-      nodes.push(facts);
+      evidence.push(facts);
     }
     if (att.disposition_reason) {
       const dispSec = el("div", undefined, { class: "section" });
@@ -1283,25 +1299,44 @@ function buildAttemptBodyNodes(att, attKey, ds, existingEntry, nextTrackedDisclo
       if (att.causes.omitted_count > 0) {
         causesSec.append(el("p", att.causes.omitted_marker || T.truncated_items_omitted(att.causes.omitted_count), { class: "grey-text text-darken-3" }));
       }
-      nodes.push(causesSec);
+      evidence.push(causesSec);
     }
     if (att.command && typeof att.command === "object") {
-      nodes.push(renderCommandOutputSection(att.command));
+      nodes.push(renderCommandOutputSection(att.command, evidence));
     }
     if (att.delegate && typeof att.delegate === "object") {
-      nodes.push(renderDelegateOutputSection(att.delegate));
+      nodes.push(renderDelegateOutputSection(att.delegate, evidence));
     }
     if (typeof att.omitted_characters === "number" && att.omitted_characters > 0) {
       nodes.push(el("p", T.truncated_character_omitted(att.omitted_characters), { class: "grey-text text-darken-3" }));
     }
   }
-  return { nodes, outputsEntry, artifactsEntry };
+  /* Lineage ids, exit code, signal, posture and causes of this attempt sit under one Details that opens itself only for trouble. */
+  let evidenceEntry = null;
+  if (evidence.length > 0) {
+    const evKey = `${attKey}:evidence`;
+    const evFocusKey = `output:${evKey}`;
+    const trouble = isEvidenceTrouble(att.evidence) || isAbsenceObject(att.attempt_id) || isAbsenceObject(att.attempt_number);
+    const evOpen = ds?.outputDisclosureOpen?.has(evKey) ? Boolean(ds.outputDisclosureOpen.get(evKey)) : trouble;
+    const details = detailsDisclosure(T.attempt_evidence, evidence, evOpen, attemptHeadingOf(att));
+    const summaryEl = details.children[0];
+    summaryEl.setAttribute("data-focus-key", evFocusKey);
+    evidenceEntry = { details, summaryEl, defaultOpen: trouble };
+    nodes.push(details);
+    nextTrackedDisclosures.set(evKey, { detailsEl: details, defaultOpen: trouble });
+    nextFocusTargets.set(evFocusKey, summaryEl);
+  }
+  return { nodes, outputsEntry, artifactsEntry, evidenceEntry };
+}
+
+function attemptHeadingOf(att) {
+  return typeof att.attempt_number === "number"
+    ? T.attempt_of(att.attempt_number, att.max_attempts ?? T.unknown_mark)
+    : T.attempt_number_unverified_of(att.max_attempts ?? T.unknown_mark);
 }
 
 function upsertAttemptDisclosure(att, attKey, isOpen, defaultOpen, ds, existingEntry, nextTrackedDisclosures, nextFocusTargets) {
-  const attemptHeading = typeof att.attempt_number === "number"
-    ? T.attempt_of(att.attempt_number, att.max_attempts ?? T.unknown_mark)
-    : T.attempt_number_unverified_of(att.max_attempts ?? T.unknown_mark);
+  const attemptHeading = attemptHeadingOf(att);
   const statusLabel = att.status_text || undefined;
   const summarySig = JSON.stringify([attemptHeading, att.status, statusLabel]);
   const bodySig = JSON.stringify(att);
@@ -1330,6 +1365,7 @@ function upsertAttemptDisclosure(att, attKey, isOpen, defaultOpen, ds, existingE
       bodySig,
       outputsEntry: built.outputsEntry,
       artifactsEntry: built.artifactsEntry,
+      evidenceEntry: built.evidenceEntry,
     };
   } else {
     if (entry.summarySig !== summarySig) {
@@ -1342,7 +1378,16 @@ function upsertAttemptDisclosure(att, attKey, isOpen, defaultOpen, ds, existingE
       entry.bodySig = bodySig;
       entry.outputsEntry = built.outputsEntry;
       entry.artifactsEntry = built.artifactsEntry;
+      entry.evidenceEntry = built.evidenceEntry;
     } else {
+      if (entry.evidenceEntry) {
+        const evKey = `${attKey}:evidence`;
+        const evFocusKey = `output:${evKey}`;
+        const evOpen = ds?.outputDisclosureOpen?.has(evKey) ? Boolean(ds.outputDisclosureOpen.get(evKey)) : entry.evidenceEntry.defaultOpen;
+        setDetailsOpen(entry.evidenceEntry.details, evOpen);
+        nextTrackedDisclosures.set(evKey, { detailsEl: entry.evidenceEntry.details, defaultOpen: entry.evidenceEntry.defaultOpen });
+        nextFocusTargets.set(evFocusKey, entry.evidenceEntry.summaryEl);
+      }
       if (entry.outputsEntry) {
         const outKey = `${attKey}:outputs`;
         const outFocusKey = `output:${outKey}`;
@@ -1383,7 +1428,22 @@ function reconcileSlotChildren(slot, targetNodes) {
   }
 }
 
+function outputAttemptsOf(data) {
+  if (!data || typeof data !== "object") return [];
+  return Array.isArray(data.attempts)
+    ? data.attempts.filter((a) => a && typeof a === "object")
+    : (data.latest_attempt && typeof data.latest_attempt === "object" ? [data.latest_attempt] : []);
+}
+
 function renderAttemptOutputBody(slot, data, errorInfo, ds) {
+  renderAttemptOutputSlot(slot, data, errorInfo, ds);
+  if (ds) {
+    ds.outputAtt = errorInfo ? null : (outputAttemptsOf(data)[0] || null);
+    refreshPanelLead(ds);
+  }
+}
+
+function renderAttemptOutputSlot(slot, data, errorInfo, ds) {
   syncOpenDisclosuresFromDom(ds);
   const focusedKey = getFocusedOutputKey(slot, ds);
   slot.setAttribute("aria-busy", "false");
@@ -1409,9 +1469,7 @@ function renderAttemptOutputBody(slot, data, errorInfo, ds) {
     slot.replaceChildren(absenceNode({ absence: "evidence unavailable", explanation: T.attempt_output_response_was_empty_or_i }));
     return;
   }
-  const attempts = Array.isArray(data.attempts)
-    ? data.attempts.filter((a) => a && typeof a === "object")
-    : (data.latest_attempt && typeof data.latest_attempt === "object" ? [data.latest_attempt] : []);
+  const attempts = outputAttemptsOf(data);
   if (attempts.length === 0) {
     clearRenderedEntries();
     const nodes = [];
@@ -1575,6 +1633,47 @@ function buildTimestampFactNodes(att) {
   return items;
 }
 
+function leadItem(label) {
+  const box = el("div", undefined, { class: "col s12 m6" });
+  const dd = el("dd");
+  box.append(el("dt", label, { class: "grey-text text-darken-3" }), dd);
+  return { box, dd };
+}
+
+/* Model or harness, read from the node's Attempt output once it has loaded; a command node runs no model. */
+function panelModelText(node, att, outAtt) {
+  if (node.kind === "command" || (att && att.command) || (outAtt && outAtt.command && !outAtt.delegate)) return T.node_model_not_applicable;
+  const delegate = outAtt && outAtt.delegate && typeof outAtt.delegate === "object" ? outAtt.delegate : null;
+  const harness = delegate && typeof delegate.harness === "string" && delegate.harness ? delegate.harness : "";
+  const model = delegate && delegate.usage && typeof delegate.usage.model === "string" && delegate.usage.model ? delegate.usage.model : "";
+  if (model && harness) return T.node_model_value(model, harness);
+  return model || harness || T.not_recorded;
+}
+
+/* Details opens by itself only for damaged, uncertain or unavailable evidence or a bound version that differs from the current one. */
+function nodeDetailsTrouble(ds) {
+  const c = ds.troubleInputs;
+  if (!c) return false;
+  if (isEvidenceTrouble(c.node.status)) return true;
+  if (c.att && isAbsenceObject(c.att.attempt_id)) return true;
+  if (c.cfgLink && isAbsenceObject(c.cfgLink)) return true;
+  if (ds.outputAtt && isEvidenceTrouble(ds.outputAtt.evidence)) return true;
+  return Boolean(c.boundVersion && c.currentVersion && c.boundVersion !== c.currentVersion);
+}
+
+/* Re-reads the answer-first lines (summary, duration, model or harness) in place; runs on every poll and when the Attempt output arrives. */
+function refreshPanelLead(ds) {
+  const lead = ds.leadState;
+  if (ds.mode !== "node" || !lead || !ds.summaryEl) return;
+  setTextIfChanged(ds.summaryEl, oneLineSummary(lead.att && lead.att.summary) || oneLineSummary(ds.outputAtt && ds.outputAtt.summary) || T.no_summary_recorded);
+  const durationText = lead.duration ? formatNodeDuration(lead.duration.ms) : null;
+  setTextIfChanged(ds.durationDd, durationText ? (lead.duration.running ? T.duration_so_far(durationText) : durationText) : T.not_recorded);
+  setTextIfChanged(ds.modelDd, panelModelText(lead.node, lead.att, ds.outputAtt));
+  const needed = nodeDetailsTrouble(ds);
+  if (needed && !ds.detailsNeeded && ds.nodeDetails) setDetailsOpen(ds.nodeDetails, true);
+  ds.detailsNeeded = needed;
+}
+
 function patchLiveNodeDetail(detailEl, node, boundVersion, detailState, options) {
   const ds = detailState || createDetailState();
   if (!ds.headingEl) {
@@ -1594,6 +1693,14 @@ function patchLiveNodeDetail(detailEl, node, boundVersion, detailState, options)
       ds.reasonEl = null;
       ds.factsDl = null;
       ds.causesWrap = null;
+      ds.summaryEl = null;
+      ds.durationDd = null;
+      ds.modelDd = null;
+      ds.nodeDetails = null;
+      ds.detailsBody = null;
+      ds.detailsNeeded = false;
+      ds.leadState = null;
+      ds.troubleInputs = null;
       ds.outputSec = null;
       ds.outputBody = null;
       resetDetailOutputState(ds);
@@ -1630,6 +1737,32 @@ function patchLiveNodeDetail(detailEl, node, boundVersion, detailState, options)
     actions: JSON.stringify(cfgLink ? { cfgLink, bv: boundVersion } : null),
     timestamps: hasTimestamps ? JSON.stringify([att.started_at, att.updated_at, att.completed_at, att.waiting_for_human_since]) : "",
   };
+  const buildCauses = () => buildTable(T.node_blocker_failure_causes, [T.source_node, T.state, T.reason, T.check], att.causes.map((c) => [
+    el("code", c.node_id),
+    statusPill(c.state),
+    c.reason,
+    c.check ? `${c.check.name} (${c.check.evidence})` : "—",
+  ]));
+  const buildTimestamps = () => {
+    const wrap = el("details", undefined, { class: "collapsible" });
+    wrap.append(el("summary", T.optional_attempt_timestamps, { class: "collapsible-header" }));
+    const tsBody = el("div", undefined, { class: "collapsible-body" });
+    const dl = el("dl", undefined, { class: "row" });
+    dl.append(...buildTimestampFactNodes(att));
+    tsBody.append(dl);
+    wrap.append(tsBody);
+    return { wrap, dl };
+  };
+  const buildActions = (holder) => {
+    holder.replaceChildren();
+    if (cfgLink && isAbsenceObject(cfgLink)) {
+      holder.append(absenceNode(cfgLink));
+    } else if (cfgLink && typeof cfgLink.href === "string") {
+      holder.append(buildLink(T.view_configuration_for_in(node.id, cfgLink.version || boundVersion || T.bound_version), cfgLink.href, "btn teal darken-3 white-text"));
+    }
+  };
+  ds.leadState = { node, att, duration: options?.duration || null };
+  ds.troubleInputs = { node, att, cfgLink, boundVersion, currentVersion: options?.currentVersion || "" };
 
   if (ds.mode !== "node" || ds.nodeId !== node.id) {
     ds.mode = "node";
@@ -1638,17 +1771,17 @@ function patchLiveNodeDetail(detailEl, node, boundVersion, detailState, options)
     ds.bodyPlaceholder = null;
     ds.headerEl = el("div");
     ds.headerEl.append(...buildDetailHeaderNodes(node));
+    ds.summaryEl = el("p");
+    const durationItem = leadItem(T.duration);
+    const modelItem = leadItem(T.node_model_or_harness);
+    ds.durationDd = durationItem.dd;
+    ds.modelDd = modelItem.dd;
+    const leadDl = el("dl", undefined, { class: "row" });
+    leadDl.append(durationItem.box, modelItem.box);
     ds.reasonEl = nextSigs.reason ? el("p", nextSigs.reason) : null;
     ds.factsDl = el("dl", undefined, { class: "row" });
     ds.factsDl.append(...buildDetailFactNodes(node, att));
-    ds.causesWrap = nextSigs.causes
-      ? buildTable(T.node_blocker_failure_causes, [T.source_node, T.state, T.reason, T.check], att.causes.map((c) => [
-        el("code", c.node_id),
-        statusPill(c.state),
-        c.reason,
-        c.check ? `${c.check.name} (${c.check.evidence})` : "—",
-      ]))
-      : null;
+    ds.causesWrap = nextSigs.causes ? buildCauses() : null;
     ds.outputSec = el("section", undefined, { class: "card", "aria-live": "off" });
     const outputCardBody = el("div", undefined, { class: "card-content" });
     outputCardBody.append(el("h4", T.attempt_output, { class: "card-title" }));
@@ -1657,31 +1790,22 @@ function patchLiveNodeDetail(detailEl, node, boundVersion, detailState, options)
     ds.outputSec.append(outputCardBody);
     resetDetailOutputState(ds);
     ds.actionsEl = el("div", undefined, { class: "section" });
-    if (cfgLink && isAbsenceObject(cfgLink)) {
-      ds.actionsEl.append(absenceNode(cfgLink));
-    } else if (cfgLink && typeof cfgLink.href === "string") {
-      ds.actionsEl.append(buildLink(T.view_configuration_for_in(node.id, cfgLink.version || boundVersion || T.bound_version), cfgLink.href, "btn teal darken-3 white-text"));
-    }
+    buildActions(ds.actionsEl);
     if (hasTimestamps) {
-      ds.detailsEl = el("details", undefined, { class: "collapsible" });
-      ds.detailsEl.append(el("summary", T.optional_attempt_timestamps, { class: "collapsible-header" }));
-      const tsBody = el("div", undefined, { class: "collapsible-body" });
-      ds.detailsDl = el("dl", undefined, { class: "row" });
-      ds.detailsDl.append(...buildTimestampFactNodes(att));
-      tsBody.append(ds.detailsDl);
-      ds.detailsEl.append(tsBody);
+      const ts = buildTimestamps();
+      ds.detailsEl = ts.wrap;
+      ds.detailsDl = ts.dl;
     } else {
       ds.detailsEl = null;
       ds.detailsDl = null;
     }
-    const children = [ds.headingEl, ds.headerEl];
-    if (ds.reasonEl) children.push(ds.reasonEl);
-    children.push(ds.factsDl);
-    if (ds.causesWrap) children.push(ds.causesWrap);
-    children.push(ds.outputSec);
-    children.push(ds.actionsEl);
-    if (ds.detailsEl) children.push(ds.detailsEl);
-    detailEl.replaceChildren(...children);
+    /* Causes, exit code, signal, policies and lineage ids all live under this one disclosure, never beside the answer. */
+    ds.detailsBody = el("div");
+    ds.detailsBody.append(...[ds.reasonEl, ds.factsDl, ds.causesWrap, ds.actionsEl, ds.detailsEl].filter(Boolean));
+    ds.detailsNeeded = nodeDetailsTrouble(ds);
+    ds.nodeDetails = detailsDisclosure(T.node_evidence, [ds.detailsBody], ds.detailsNeeded, node.id);
+    detailEl.replaceChildren(ds.headingEl, ds.headerEl, ds.summaryEl, leadDl, ds.outputSec, ds.nodeDetails);
+    refreshPanelLead(ds);
     void requestNodeOutput(state.selectedFactoryId, node.id, ds, node);
     return ds;
   }
@@ -1695,7 +1819,7 @@ function patchLiveNodeDetail(detailEl, node, boundVersion, detailState, options)
         setTextIfChanged(ds.reasonEl, nextSigs.reason);
       } else {
         ds.reasonEl = el("p", nextSigs.reason);
-        detailEl.insertBefore(ds.reasonEl, ds.factsDl);
+        ds.detailsBody.insertBefore(ds.reasonEl, ds.factsDl);
       }
     } else if (ds.reasonEl) {
       ds.reasonEl.remove();
@@ -1711,22 +1835,12 @@ function patchLiveNodeDetail(detailEl, node, boundVersion, detailState, options)
       ds.causesWrap = null;
     }
     if (nextSigs.causes) {
-      ds.causesWrap = buildTable(T.node_blocker_failure_causes, [T.source_node, T.state, T.reason, T.check], att.causes.map((c) => [
-        el("code", c.node_id),
-        statusPill(c.state),
-        c.reason,
-        c.check ? `${c.check.name} (${c.check.evidence})` : "—",
-      ]));
-      detailEl.insertBefore(ds.causesWrap, ds.outputSec || ds.actionsEl);
+      ds.causesWrap = buildCauses();
+      ds.detailsBody.insertBefore(ds.causesWrap, ds.actionsEl);
     }
   }
   if (nextSigs.actions !== ds.sigs.actions) {
-    ds.actionsEl.replaceChildren();
-    if (cfgLink && isAbsenceObject(cfgLink)) {
-      ds.actionsEl.append(absenceNode(cfgLink));
-    } else if (cfgLink && typeof cfgLink.href === "string") {
-      ds.actionsEl.append(buildLink(T.view_configuration_for_in(node.id, cfgLink.version || boundVersion || T.bound_version), cfgLink.href, "btn teal darken-3 white-text"));
-    }
+    buildActions(ds.actionsEl);
   }
   if (nextSigs.timestamps !== ds.sigs.timestamps) {
     if (hasTimestamps) {
@@ -1734,14 +1848,10 @@ function patchLiveNodeDetail(detailEl, node, boundVersion, detailState, options)
         ds.detailsDl.replaceChildren(...buildTimestampFactNodes(att));
       } else {
         if (ds.detailsEl) ds.detailsEl.remove();
-        ds.detailsEl = el("details", undefined, { class: "collapsible" });
-        ds.detailsEl.append(el("summary", T.optional_attempt_timestamps, { class: "collapsible-header" }));
-        const tsBody = el("div", undefined, { class: "collapsible-body" });
-        ds.detailsDl = el("dl", undefined, { class: "row" });
-        ds.detailsDl.append(...buildTimestampFactNodes(att));
-        tsBody.append(ds.detailsDl);
-        ds.detailsEl.append(tsBody);
-        detailEl.append(ds.detailsEl);
+        const ts = buildTimestamps();
+        ds.detailsEl = ts.wrap;
+        ds.detailsDl = ts.dl;
+        ds.detailsBody.append(ds.detailsEl);
       }
     } else if (ds.detailsEl) {
       ds.detailsEl.remove();
@@ -1750,6 +1860,7 @@ function patchLiveNodeDetail(detailEl, node, boundVersion, detailState, options)
     }
   }
   ds.sigs = nextSigs;
+  refreshPanelLead(ds);
   const outputKey = `${state.selectedFactoryId}\u0000${node.id}`;
   const prevFactoryId = ds.outputFactoryId;
   const isSameFactory = prevFactoryId === state.selectedFactoryId;
@@ -1892,8 +2003,32 @@ function computeEdgeRenderData(edge, idx, positions) {
   };
 }
 
-function createGraphController(initialGraph, detailEl, initialBoundVersion) {
+/* Node status key: the same node classes the graph draws with, so the swatch can never drift from the node outline. */
+const NODE_STATUS_KEY = Object.freeze(["pending", "waiting", "running", "needs_attention", "succeeded", "partial", "failed", "blocked", "skipped", "cancelled"]);
+
+function buildNodeStatusKey() {
+  const wrap = el("div", undefined, { class: "section" });
+  wrap.append(el("h4", T.node_status_key), el("p", T.node_status_key_note, { class: "grey-text text-darken-3" }));
+  const list = el("ul", undefined, { class: "row" });
+  for (const key of NODE_STATUS_KEY) {
+    const meta = resolveStatusMeta(key);
+    const item = el("li", undefined, { class: "col s6 m4 l3" });
+    const swatch = svgEl("svg", { width: "30", height: "20", viewBox: "0 0 30 20", "aria-hidden": "true", focusable: "false" });
+    const g = svgEl("g", { class: `graph-node status-${key}` });
+    g.append(svgEl("rect", { class: "node-box", x: 2, y: 2, width: 26, height: 16, rx: 3 }));
+    swatch.append(g);
+    item.append(swatch, document.createTextNode(` ${meta.symbol} ${meta.label}`));
+    list.append(item);
+  }
+  wrap.append(list);
+  return wrap;
+}
+
+function createGraphController(initialGraph, detailEl, initialBoundVersion, initialContext) {
   let currentBoundVersion = initialGraph.bound_version || initialBoundVersion;
+  let currentContext = initialContext || {};
+  const durationMemo = new Map();
+  let durations = new Map();
   let initialLayout = layoutGraphNodes(
     Array.isArray(initialGraph.nodes) ? initialGraph.nodes : [],
     Array.isArray(initialGraph.edges) ? initialGraph.edges : [],
@@ -2008,6 +2143,8 @@ function createGraphController(initialGraph, detailEl, initialBoundVersion) {
     const target = nodeEntries.get(nodeId)?.nodeData || null;
     patchLiveNodeDetail(detailEl, target, currentBoundVersion, detailState, {
       retryOutputOnError: reselectedSame,
+      duration: durations.get(nodeId) || null,
+      currentVersion: currentContext.currentVersion,
     });
   }
 
@@ -2052,10 +2189,15 @@ function createGraphController(initialGraph, detailEl, initialBoundVersion) {
     const meta = resolveStatusMeta(n.status, n.status_text || undefined);
     const statusLabel = meta.label;
     const isSelected = state.selectedGraphNodeId === n.id;
+    const duration = durations.get(n.id) || null;
+    const durationText = duration ? formatNodeDuration(duration.ms) : null;
+    const baseMeta = n.current_attempt?.loop
+      ? T.attempt_4(n.kind || T.unknown_3, n.current_attempt.loop.attempt, n.current_attempt.loop.max_attempts)
+      : `${n.kind || "unknown"}`;
     return {
       gClass: `graph-node status-${n.status || "unknown"}${isSelected ? " selected" : ""}`,
       ariaPressed: isSelected ? "true" : "false",
-      ariaLabel: T.node_aria_label(n.id, Boolean(n.join), statusLabel, n.reason),
+      ariaLabel: T.node_aria_label(n.id, Boolean(n.join), statusLabel, n.reason, durationText),
       rectX: pos.x,
       rectY: pos.y,
       rectW: pos.w,
@@ -2070,9 +2212,7 @@ function createGraphController(initialGraph, detailEl, initialBoundVersion) {
       statusText: `${meta.symbol} ${statusLabel}`,
       metaX: pos.x + 12,
       metaY: pos.y + 61,
-      metaText: n.current_attempt?.loop
-        ? T.attempt_4(n.kind || T.unknown_3, n.current_attempt.loop.attempt, n.current_attempt.loop.max_attempts)
-        : `${n.kind || "unknown"}`,
+      metaText: durationText ? T.node_meta_duration(baseMeta, durationText) : baseMeta,
     };
   }
 
@@ -2152,13 +2292,23 @@ function createGraphController(initialGraph, detailEl, initialBoundVersion) {
     }
   }
 
-  function applyGraph(graph, boundVersion) {
+  function applyGraph(graph, boundVersion, context) {
     currentBoundVersion = graph.bound_version || boundVersion;
+    if (context) currentContext = context;
     setTextIfChanged(heading, T.run_graph_topology_bound(graph.topology || T.unknown_3, currentBoundVersion || T.unknown_3));
     const nodes = Array.isArray(graph.nodes) ? graph.nodes : [];
     const edges = Array.isArray(graph.edges) ? graph.edges : [];
     const layout = layoutGraphNodes(nodes, edges);
     initialBox = { x: 0, y: 0, width: layout.width, height: layout.height };
+
+    /* Durations are read once per snapshot: elapsed time of a running node comes from the snapshot's own check time and never runs backwards. */
+    durations = new Map();
+    for (const n of nodes) {
+      const duration = summarizeNodeDuration(n, currentContext.checkedAt, durationMemo);
+      if (duration) durations.set(n.id, duration);
+    }
+    const liveKeys = new Set(Array.from(durations.values(), (d) => d.key).filter(Boolean));
+    for (const key of Array.from(durationMemo.keys())) if (!liveKeys.has(key)) durationMemo.delete(key);
 
     const keyedEdges = buildKeyedEdges(edges)
       .map((item, idx) => ({ ...item, renderData: computeEdgeRenderData(item.edge, idx, layout.positions) }))
@@ -2219,7 +2369,10 @@ function createGraphController(initialGraph, detailEl, initialBoundVersion) {
 
     const selected = visibleNodes.find((n) => n.id === state.selectedGraphNodeId) || null;
     if (state.selectedGraphNodeId && !selected) state.selectedGraphNodeId = "";
-    patchLiveNodeDetail(detailEl, selected, currentBoundVersion, detailState);
+    patchLiveNodeDetail(detailEl, selected, currentBoundVersion, detailState, {
+      duration: selected ? durations.get(selected.id) || null : null,
+      currentVersion: currentContext.currentVersion,
+    });
   }
 
   let drag = null;
@@ -2254,9 +2407,9 @@ function createGraphController(initialGraph, detailEl, initialBoundVersion) {
   });
 
   stage.append(svg);
-  cardBody.append(stage);
+  cardBody.append(stage, buildNodeStatusKey());
   wrapper.append(cardBody);
-  applyGraph(initialGraph, initialBoundVersion);
+  applyGraph(initialGraph, initialBoundVersion, currentContext);
   return {
     wrapper,
     patch: applyGraph,
@@ -2489,6 +2642,10 @@ function syncFactsGrid(factsEl, factNodesMap, factOrderRef, data, buildList = bu
   factOrderRef.order = nextFacts.map((f) => f.key);
 }
 
+function graphContextOf(data) {
+  return { checkedAt: data?.checked_at, currentVersion: data?.current_version };
+}
+
 function mountOrPatchLiveView(data, transition, stale) {
   dom.content.setAttribute("aria-live", "off");
   const hasRun = hasVerifiedRunIdentity(data);
@@ -2536,7 +2693,7 @@ function mountOrPatchLiveView(data, transition, stale) {
       const detailPanel = el("section", undefined, { class: "card", "aria-live": "polite" });
       const detailBody = el("div", undefined, { class: "card-content" });
       detailPanel.append(detailBody);
-      graphCtrl = createGraphController(data.graph, detailBody, boundVersion);
+      graphCtrl = createGraphController(data.graph, detailBody, boundVersion, graphContextOf(data));
       graphSlot.append(graphCtrl.wrapper, detailPanel);
     } else {
       const graphFallback = resolveLiveGraphBanner(data, stateVal);
@@ -2595,12 +2752,12 @@ function mountOrPatchLiveView(data, transition, stale) {
   if (hasRenderableGraph(data)) {
     ld.fallbackGraphSig = "";
     if (ld.graphCtrl) {
-      ld.graphCtrl.patch(data.graph, boundVersion);
+      ld.graphCtrl.patch(data.graph, boundVersion, graphContextOf(data));
     } else {
       const detailPanel = el("section", undefined, { class: "card", "aria-live": "polite" });
       const detailBody = el("div", undefined, { class: "card-content" });
       detailPanel.append(detailBody);
-      ld.graphCtrl = createGraphController(data.graph, detailBody, boundVersion);
+      ld.graphCtrl = createGraphController(data.graph, detailBody, boundVersion, graphContextOf(data));
       ld.graphSlot.replaceChildren(ld.graphCtrl.wrapper, detailPanel);
     }
   } else {
@@ -2658,7 +2815,7 @@ function renderLiveView(container, data) {
     const detailPanel = el("section", undefined, { class: "card", "aria-live": "polite" });
     const detailBody = el("div", undefined, { class: "card-content" });
     detailPanel.append(detailBody);
-    container.append(createGraphController(data.graph, detailBody, boundVersion).wrapper, detailPanel);
+    container.append(createGraphController(data.graph, detailBody, boundVersion, graphContextOf(data)).wrapper, detailPanel);
   } else {
     const graphFallback = resolveLiveGraphBanner(data, stateVal);
     container.append(banner(graphFallback.pillKey, undefined, T.run_graph, graphFallback.reason));
