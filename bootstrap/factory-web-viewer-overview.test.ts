@@ -335,3 +335,94 @@ test("A queue that cannot be read says so without breaking the status or going s
 		unavailable.dispose();
 	});
 });
+
+const detailsOf = (app: Booted) => app.content.querySelectorAll("details").find((d) => d.querySelector("summary")?.textContent === "Details")!;
+const isOpen = (d: FakeElement) => d.open || d.hasAttribute("open");
+
+test("A Deleted factory says it was permanently retired and shows no progress, head or timeline", async (t) => {
+	await withViewer(t, async (boot) => {
+		const deleted = {
+			factory_id: "fac_1", current_version: "v3", checked_at: CHECKED_AT, state: "deleted", deleted: true,
+			deletion: { deleted_at: "2026-12-01T00:00:00Z" }, reason: "Factory was permanently deleted at 2026-12-01T00:00:00Z.", run: null,
+			graph: { evidence: "not applicable", absence: "not applicable", explanation: "This factory is deleted; no live run graph is active." },
+		};
+		const app = await boot("?factory=fac_1", { [LIVE]: deleted, [QUEUE]: queueOf([entry(1, "PR-1", "queued", { is_head: true })]) });
+		assert.equal(headings(app.content)[0], "Permanently retired");
+		assert.match(text(app.content), /⊗ Deleted/);
+		assert.match(text(app.content), /permanently deleted/i, "the retired banner is shown");
+		assert.match(text(app.content), /retained records stay readable/);
+		assert.equal(app.content.querySelectorAll("table").length, 0, "no step row");
+		assert.equal(app.content.querySelector("progress"), null, "no progress");
+		assert.ok(!headings(app.content).includes("Up next"), "no timeline and no queue head for a retired factory");
+		assert.ok(!app.requested.includes(QUEUE), "the queue is not even read");
+		assert.ok(text(detailsOf(app)).includes("2026-12-01T00:00:00Z"), "the deletion time stays in Details");
+		app.dispose();
+	});
+});
+
+test("An Uncertain snapshot keeps its banner and opens Details, and a failed refresh adds a distinct Stale banner", async (t) => {
+	await withViewer(t, async (boot) => {
+		const uncertain = { factory_id: "fac_1", current_version: "v3", checked_at: CHECKED_AT, state: "uncertain", reason: "The current release could not be verified against its run and capacity records.", run: null, graph: { evidence: "unavailable", absence: "evidence unavailable", explanation: "x" } };
+		let failing = false;
+		const app = await boot("?factory=fac_1", {
+			[LIVE]: async () => { if (failing) throw new Error("socket closed"); return jsonResp(200, uncertain); },
+			[QUEUE]: queueOf([]),
+		});
+		assert.equal(headings(app.content)[0], "Can't confirm what this factory is doing");
+		assert.match(text(app.content), /\? Uncertain/);
+		assert.match(text(app.content), /could not be verified against its run/);
+		assert.equal(isOpen(detailsOf(app)), true, "uncertain evidence opens Details by itself");
+		assert.equal(app.content.querySelector("progress"), null, "no progress is claimed from uncertain evidence");
+		assert.doesNotMatch(text(app.content), /Stale/);
+		failing = true;
+		app.fireTimers();
+		await flushMicrotasks();
+		assert.match(text(app.content), /⟳ Stale/, "the refresh failure adds a Stale banner");
+		assert.match(text(app.content), /\? Uncertain/, "and the Uncertain banner stays, distinct from it");
+		app.dispose();
+	});
+});
+
+test("A failed refresh keeps the last good Overview and marks it Stale, then recovers", async (t) => {
+	await withViewer(t, async (boot) => {
+		let failing = false;
+		const app = await boot("?factory=fac_1", {
+			[LIVE]: async () => { if (failing) throw new Error("socket closed"); return jsonResp(200, runningLive(sevenSteps)); },
+			[QUEUE]: emptyQueue,
+		});
+		const heading = app.content.querySelectorAll("h3")[0];
+		failing = true;
+		app.fireTimers();
+		await flushMicrotasks();
+		assert.match(text(app.content), /⟳ Stale/);
+		assert.equal(headings(app.content)[0], "Running, step 3 of 7: reviewer", "the last good status stays on screen");
+		assert.equal(app.content.querySelectorAll("h3")[0], heading, "patched in place, not rebuilt");
+		failing = false;
+		app.fireTimers();
+		await flushMicrotasks();
+		assert.doesNotMatch(text(app.content), /Stale/);
+		app.dispose();
+	});
+});
+
+test("Details stays closed for a healthy run, opens when the bound version differs, and keeps the operator's choice across polls", async (t) => {
+	await withViewer(t, async (boot) => {
+		let snapshot: any = runningLive(sevenSteps);
+		const app = await boot("?factory=fac_1", { [LIVE]: async () => jsonResp(200, snapshot), [QUEUE]: emptyQueue });
+		const details = detailsOf(app);
+		assert.equal(isOpen(details), false);
+		for (const legacy of ["Bound version", "Run identity", "Checked at", "Execution settlement"]) assert.ok(text(details).includes(legacy), `Details keeps "${legacy}"`);
+		snapshot = runningLive(sevenSteps, { checked_at: "2026-12-21T12:14:24Z" }, "v2");
+		app.fireTimers();
+		await flushMicrotasks();
+		assert.equal(detailsOf(app), details, "same element across polls");
+		assert.equal(isOpen(details), true, "a bound version that differs from the current one opens Details");
+		details.open = false;
+		details.removeAttribute("open");
+		snapshot = runningLive(sevenSteps, { checked_at: "2026-12-21T12:14:26Z" }, "v2");
+		app.fireTimers();
+		await flushMicrotasks();
+		assert.equal(isOpen(details), false, "the operator's own choice survives a poll");
+		app.dispose();
+	});
+});

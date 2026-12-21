@@ -2883,7 +2883,7 @@ function createOverviewDom() {
     factsEl, factNodesMap: new Map(), factOrderRef: { order: [] },
     headSlot, headSig: null,
     detailsEl: null, detailsNeeded: false,
-    timelineCard, depthChip, upNextList, finishedList, timelineSig: null,
+    timelineCol, timelineCard, timelineShown: true, depthChip, upNextList, finishedList, timelineSig: null,
     attentionSlot,
   };
 }
@@ -2944,8 +2944,13 @@ function mountOrPatchOverview(data, transition, stale) {
   }
   ov.detailsNeeded = detailsNeeded;
 
-  ov.timelineCard.hidden = stateVal === "deleted";
-  if (stateVal !== "deleted") patchOverviewTimeline(ov, model);
+  /* A retired factory has no queue head and nothing to run, so its timeline leaves the page altogether. */
+  const showTimeline = stateVal !== "deleted";
+  if (showTimeline !== ov.timelineShown) {
+    ov.timelineShown = showTimeline;
+    ov.timelineCol.replaceChildren(...(showTimeline ? [ov.timelineCard] : []));
+  }
+  if (showTimeline) patchOverviewTimeline(ov, model);
 
   if (fresh) {
     dom.content.replaceChildren(...ov.root);
