@@ -6,6 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import vm from "node:vm";
 import { verifyReadOnlyViewer } from "./test-support/factory-viewer-fixture.ts";
+import { bootShellApp, collectAllElements, FakeElement, FakeNode, FakeTextNode, flushMicrotasks, jsonResp, type FetchHandler } from "./factory-web-viewer-dom-harness.ts";
 
 function emptyViewerDb(t: test.TestContext) {
 	const root = mkdtempSync(join(tmpdir(), "fwv-mat-guard-"));
@@ -434,458 +435,6 @@ function validateStyleClassesUsed(localCss: string, usedClasses: Set<string>): v
 	);
 }
 
-/* ---------- DOM Test Harness (reusing existing fake-DOM + node:vm seam) ---------- */
-
-class FakeNode {
-	parentNode: FakeNode | null = null;
-	remove() {
-		if (this.parentNode && "children" in this.parentNode) {
-			const parent = this.parentNode as FakeElement;
-			parent.children = parent.children.filter((c) => c !== this);
-			this.parentNode = null;
-		}
-	}
-}
-
-class FakeTextNode extends FakeNode {
-	nodeType = 3;
-	#text: string;
-	constructor(text: string) {
-		super();
-		this.#text = String(text);
-	}
-	get textContent() { return this.#text; }
-	set textContent(v: string) { this.#text = String(v); }
-}
-
-class FakeElement extends FakeNode {
-	nodeType = 1;
-	tagName: string;
-	namespaceURI: string | null;
-	children: FakeNode[] = [];
-	attributes = new Map<string, string>();
-	listeners = new Map<string, Array<(e: any) => void>>();
-	style: Record<string, string> = {};
-	offsetLeft = 0;
-	offsetWidth = 90;
-	value = "";
-	disabled = false;
-	selected = false;
-	open = false;
-	inert = false;
-	clientWidth = 800;
-	#ownerDoc: { activeElement: FakeNode } | null = null;
-	classList: {
-		add: (...cls: string[]) => void;
-		remove: (...cls: string[]) => void;
-		toggle: (cls: string, force?: boolean) => boolean;
-		contains: (cls: string) => boolean;
-	};
-	dataset: Record<string, string>;
-
-	constructor(tagName: string, namespaceURI: string | null = null, ownerDoc: { activeElement: FakeNode } | null = null) {
-		super();
-		this.tagName = tagName.toLowerCase();
-		this.namespaceURI = namespaceURI;
-		this.#ownerDoc = ownerDoc;
-		const attrs = this.attributes;
-		const getClasses = () => (attrs.get("class") ?? "").split(/\s+/).filter(Boolean);
-		const setClasses = (list: string[]) => {
-			if (list.length) attrs.set("class", list.join(" "));
-			else attrs.delete("class");
-		};
-		this.classList = {
-			add: (...cls) => {
-				const set = new Set(getClasses());
-				for (const c of cls) set.add(c);
-				setClasses([...set]);
-			},
-			remove: (...cls) => {
-				const drop = new Set(cls);
-				setClasses(getClasses().filter((c) => !drop.has(c)));
-			},
-			toggle: (cls, force) => {
-				const set = new Set(getClasses());
-				const next = force === undefined ? !set.has(cls) : Boolean(force);
-				if (next) set.add(cls);
-				else set.delete(cls);
-				setClasses([...set]);
-				return next;
-			},
-			contains: (cls) => getClasses().includes(cls),
-		};
-		this.dataset = new Proxy({}, {
-			get(_t, prop) {
-				if (typeof prop !== "string") return undefined;
-				return attrs.get(`data-${prop.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`)}`);
-			},
-			set(_t, prop, val) {
-				if (typeof prop !== "string") return false;
-				attrs.set(`data-${prop.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`)}`, String(val));
-				return true;
-			},
-		});
-	}
-
-	get id() { return this.attributes.get("id") ?? ""; }
-	set id(v: string) { this.attributes.set("id", String(v)); }
-	get firstChild() { return this.children[0] ?? null; }
-	get lastChild() { return this.children[this.children.length - 1] ?? null; }
-	get textContent(): string {
-		return this.children.map((c) => (c as FakeTextNode | FakeElement).textContent).join("");
-	}
-	set textContent(v: string) {
-		this.children = v === "" ? [] : [new FakeTextNode(String(v))];
-	}
-	setAttribute(k: string, v: string) {
-		this.attributes.set(k, String(v));
-		if (k === "value") this.value = String(v);
-		if (k === "open") this.open = true;
-		if (k === "inert") this.inert = true;
-	}
-	getAttribute(k: string) { return this.attributes.has(k) ? this.attributes.get(k)! : null; }
-	removeAttribute(k: string) {
-		this.attributes.delete(k);
-		if (k === "open") this.open = false;
-		if (k === "inert") this.inert = false;
-	}
-	hasAttribute(k: string) { return this.attributes.has(k); }
-	append(...nodes: Array<FakeNode | string>) {
-		for (const n of nodes) {
-			const child = typeof n === "string" ? new FakeTextNode(n) : n;
-			child.remove();
-			child.parentNode = this;
-			this.children.push(child);
-		}
-	}
-	insertBefore(newNode: FakeNode, refNode: FakeNode | null) {
-		newNode.remove();
-		newNode.parentNode = this;
-		if (!refNode) {
-			this.children.push(newNode);
-			return newNode;
-		}
-		const idx = this.children.indexOf(refNode);
-		if (idx === -1) this.children.push(newNode);
-		else this.children.splice(idx, 0, newNode);
-		return newNode;
-	}
-	replaceChildren(...nodes: Array<FakeNode | string>) {
-		for (const ch of this.children) ch.parentNode = null;
-		this.children = [];
-		this.append(...nodes);
-	}
-	addEventListener(type: string, fn: (e: any) => void) {
-		const list = this.listeners.get(type) ?? [];
-		list.push(fn);
-		this.listeners.set(type, list);
-	}
-	removeEventListener(type: string, fn: (e: any) => void) {
-		const list = this.listeners.get(type);
-		if (list) this.listeners.set(type, list.filter((f) => f !== fn));
-	}
-	contains(other: FakeNode | null): boolean {
-		let cur = other;
-		while (cur) {
-			if (cur === this) return true;
-			cur = cur.parentNode;
-		}
-		return false;
-	}
-	focus() {
-		if (this.#ownerDoc) this.#ownerDoc.activeElement = this;
-	}
-	scrollIntoView() {}
-	closest(sel: string) {
-		let cur: FakeNode | null = this;
-		while (cur) {
-			if (cur instanceof FakeElement && matchesSelector(cur, sel)) return cur;
-			cur = cur.parentNode;
-		}
-		return null;
-	}
-	setPointerCapture() {}
-	querySelectorAll(sel: string): FakeElement[] {
-		const out: FakeElement[] = [];
-		const walk = (node: FakeNode) => {
-			if (node instanceof FakeElement) {
-				if (matchesSelector(node, sel)) out.push(node);
-				for (const ch of node.children) walk(ch);
-			}
-		};
-		for (const ch of this.children) walk(ch);
-		return out;
-	}
-	querySelector(sel: string): FakeElement | null {
-		return this.querySelectorAll(sel)[0] ?? null;
-	}
-}
-
-function matchesSelector(el: FakeElement, sel: string): boolean {
-	for (const part of sel.split(",")) {
-		const s = part.trim();
-		if (s.startsWith("#") && el.id === s.slice(1)) return true;
-		if (s.startsWith(".") && el.classList.contains(s.slice(1))) return true;
-		if (s === "[data-view]" && el.hasAttribute("data-view")) return true;
-		if (s === "a[href]" && el.tagName === "a" && el.hasAttribute("href")) return true;
-		if (s === "button:not([disabled])" && el.tagName === "button" && !el.disabled && !el.hasAttribute("disabled")) return true;
-		if (/^[a-z]+$/i.test(s) && el.tagName === s.toLowerCase()) return true;
-	}
-	return false;
-}
-
-function collectAllElements(rootEl: FakeElement): FakeElement[] {
-	const out: FakeElement[] = [];
-	const walk = (n: FakeNode) => {
-		if (n instanceof FakeElement) {
-			out.push(n);
-			for (const ch of n.children) walk(ch);
-		}
-	};
-	walk(rootEl);
-	return out;
-}
-
-type FetchHandler = (url: string, init?: { signal?: AbortSignal }) => Promise<{ ok: boolean; status: number; text: () => Promise<string> }>;
-
-function bootShellApp(
-	viewerUrl: string,
-	safeCode: string,
-	appCode: string,
-	initialSearch: string,
-	fetchHandler: FetchHandler,
-	options: { narrow?: boolean; afterSafe?: (context: any) => void } = {},
-) {
-	const docListeners = new Map<string, Array<(e: any) => void>>();
-	const winListeners = new Map<string, Array<(e: any) => void>>();
-	let isNarrow = Boolean(options.narrow);
-
-	const body = new FakeElement("body");
-	const documentElement = new FakeElement("html");
-	const fakeDocument: any = {
-		body,
-		documentElement,
-		activeElement: body,
-		hidden: false,
-		createElement: (tag: string) => new FakeElement(tag, null, fakeDocument),
-		createElementNS: (ns: string, tag: string) => new FakeElement(tag, ns, fakeDocument),
-		createTextNode: (txt: string) => new FakeTextNode(txt),
-		getElementById: (id: string) => collectAllElements(body).find((e) => e.id === id) ?? null,
-		querySelector: (sel: string) => body.querySelector(sel),
-		querySelectorAll: (sel: string) => body.querySelectorAll(sel),
-		addEventListener: (type: string, fn: (e: any) => void) => {
-			const list = docListeners.get(type) ?? [];
-			list.push(fn);
-			docListeners.set(type, list);
-		},
-	};
-
-	const skipLink = new FakeElement("a", null, fakeDocument);
-	skipLink.setAttribute("class", "skip-link");
-	skipLink.setAttribute("href", "#main-content");
-
-	const header = new FakeElement("header", null, fakeDocument);
-	const viewsNav = new FakeElement("nav", null, fakeDocument);
-	viewsNav.setAttribute("class", "nav-extended blue-grey darken-3");
-	viewsNav.setAttribute("aria-label", "Views");
-	const menuToggle = new FakeElement("button", null, fakeDocument);
-	menuToggle.id = "menu-toggle";
-	menuToggle.setAttribute("class", "btn-flat white-text sidenav-trigger hide-on-large-only");
-	menuToggle.setAttribute("aria-expanded", "false");
-	menuToggle.setAttribute("aria-controls", "sidebar");
-	const headerScope = new FakeElement("span", null, fakeDocument);
-	headerScope.id = "header-scope";
-	headerScope.setAttribute("class", "right hide-on-med-and-down");
-	const tabsList = new FakeElement("ul", null, fakeDocument);
-	tabsList.setAttribute("class", "tabs tabs-transparent");
-
-	const viewNames = ["factories", "live", "inspect", "queue", "receipts", "requests", "proposals", "metrics"];
-	viewNames.forEach((v, idx) => {
-		const li = new FakeElement("li", null, fakeDocument);
-		li.setAttribute("class", "tab");
-		li.offsetLeft = idx * 110;
-		li.offsetWidth = 100 + idx * 5;
-		const tab = new FakeElement("a", null, fakeDocument);
-		tab.setAttribute("data-view", v);
-		li.append(tab);
-		tabsList.append(li);
-	});
-	const tabIndicator = new FakeElement("li", null, fakeDocument);
-	tabIndicator.setAttribute("class", "indicator");
-	tabsList.append(tabIndicator);
-	viewsNav.append(menuToggle, headerScope, tabsList);
-	header.append(viewsNav);
-
-	const drawerBackdrop = new FakeElement("div", null, fakeDocument);
-	drawerBackdrop.id = "drawer-backdrop";
-	drawerBackdrop.setAttribute("class", "sidenav-overlay");
-	drawerBackdrop.setAttribute("hidden", "");
-
-	const sidebar = new FakeElement("aside", null, fakeDocument);
-	sidebar.id = "sidebar";
-	sidebar.setAttribute("class", "sidenav sidenav-fixed");
-	const drawerClose = new FakeElement("button", null, fakeDocument);
-	drawerClose.id = "drawer-close";
-	drawerClose.setAttribute("class", "btn-flat teal-text text-darken-3 hide-on-large-only right");
-	const factoriesNav = new FakeElement("div", null, fakeDocument);
-	factoriesNav.setAttribute("role", "navigation");
-	factoriesNav.setAttribute("aria-label", "Factories");
-	const factoriesList = new FakeElement("div", null, fakeDocument);
-	factoriesList.id = "factories-list";
-	factoriesList.setAttribute("class", "collection");
-	factoriesNav.append(factoriesList);
-	sidebar.append(drawerClose, factoriesNav);
-
-	const mainContent = new FakeElement("main", null, fakeDocument);
-	mainContent.id = "main-content";
-	const viewHeading = new FakeElement("h2", null, fakeDocument);
-	viewHeading.id = "view-heading";
-	const factorySubtitle = new FakeElement("p", null, fakeDocument);
-	factorySubtitle.id = "factory-subtitle";
-	const content = new FakeElement("section", null, fakeDocument);
-	content.id = "content";
-	content.setAttribute("aria-busy", "false");
-	mainContent.append(viewHeading, factorySubtitle, content);
-
-	body.append(skipLink, header, drawerBackdrop, sidebar, mainContent);
-
-	const pushHistory: string[] = [];
-	const locationObj = { origin: viewerUrl, pathname: "/", search: initialSearch };
-	const mqlListeners: Array<() => void> = [];
-	let nextTimerId = 1;
-	const timers = new Map<number, () => void>();
-	const fakeSetTimeout = (fn: () => void, _ms = 0) => {
-		const id = nextTimerId++;
-		timers.set(id, fn);
-		return id;
-	};
-	const fakeClearTimeout = (id: number) => {
-		timers.delete(id);
-	};
-
-	const context: Record<string, any> = {
-		URL,
-		URLSearchParams,
-		Object,
-		Set,
-		Map,
-		Array,
-		String,
-		Boolean,
-		Number,
-		Math,
-		Promise,
-		Error,
-		TypeError,
-		AbortController,
-		Node: FakeNode,
-		Element: FakeElement,
-		document: fakeDocument,
-		location: locationObj,
-		history: {
-			pushState(_s: unknown, _t: string, nextUrl: string) {
-				pushHistory.push(nextUrl);
-				const parsed = new URL(nextUrl, viewerUrl);
-				locationObj.pathname = parsed.pathname;
-				locationObj.search = parsed.search;
-			},
-		},
-		fetch: (url: string, init?: { signal?: AbortSignal }) => fetchHandler(url, init),
-		setTimeout: fakeSetTimeout,
-		clearTimeout: fakeClearTimeout,
-		matchMedia: (q: string) => ({
-			matches: q.includes("992px") ? isNarrow : false,
-			addEventListener: (_t: string, fn: () => void) => { mqlListeners.push(fn); },
-		}),
-		getComputedStyle: () => ({ display: "block", visibility: "visible" }),
-		addEventListener: (type: string, fn: (e: any) => void) => {
-			const list = winListeners.get(type) ?? [];
-			list.push(fn);
-			winListeners.set(type, list);
-		},
-	};
-	context.window = context;
-	context.globalThis = context;
-
-	vm.runInNewContext(safeCode, context);
-	options.afterSafe?.(context);
-	vm.runInNewContext(appCode, context);
-
-	const triggerResize = (nextNarrow: boolean, tabWidthBase = 100) => {
-		isNarrow = nextNarrow;
-		const lis = tabsList.children.filter((c): c is FakeElement => c instanceof FakeElement && c.classList.contains("tab"));
-		lis.forEach((li, idx) => {
-			li.offsetLeft = idx * (tabWidthBase + 10);
-			li.offsetWidth = tabWidthBase;
-		});
-		for (const fn of winListeners.get("resize") ?? []) fn({});
-	};
-
-	const dispatchDocKey = (key: string, shiftKey = false) => {
-		let prevented = false;
-		const ev = { key, shiftKey, preventDefault() { prevented = true; } };
-		for (const fn of docListeners.get("keydown") ?? []) fn(ev);
-		return prevented;
-	};
-
-	const dispatchWindowPopstate = (nextSearch: string) => {
-		locationObj.search = nextSearch;
-		for (const fn of winListeners.get("popstate") ?? []) fn({});
-	};
-
-	const dispose = () => {
-		fakeDocument.hidden = true;
-		for (const fn of docListeners.get("visibilitychange") ?? []) fn({});
-		timers.clear();
-	};
-
-	return {
-		context,
-		body,
-		skipLink,
-		header,
-		viewsNav,
-		tabsList,
-		tabIndicator,
-		headerScope,
-		menuToggle,
-		drawerClose,
-		drawerBackdrop,
-		sidebar,
-		factoriesList,
-		mainContent,
-		content,
-		fakeDocument,
-		locationObj,
-		pushHistory,
-		triggerResize,
-		dispatchDocKey,
-		dispatchWindowPopstate,
-		dispose,
-		fireTimers: () => { for (const fn of [...timers.values()]) fn(); },
-		collectRenderedClasses: () => {
-			const used = new Set<string>();
-			for (const el of collectAllElements(body)) {
-				const raw = el.getAttribute("class") ?? "";
-				for (const cls of raw.split(/\s+/)) {
-					if (cls) used.add(cls);
-				}
-			}
-			return used;
-		},
-	};
-}
-
-const jsonResp = (status: number, bodyObj: unknown) => ({
-	ok: status >= 200 && status < 300,
-	status,
-	text: async () => JSON.stringify(bodyObj),
-});
-
-const flushMicrotasks = async () => {
-	for (let i = 0; i < 8; i++) await new Promise((r) => setTimeout(r, 0));
-};
-
 test("Materialize guard: every served shell and emitted class exists in materialize.min.css or allowlist, style.css selectors match 10 categories, and negative controls fail", async (t) => {
 	const { root, statePath, coordinationPath } = emptyViewerDb(t);
 	await verifyReadOnlyViewer(
@@ -1098,6 +647,15 @@ test("Materialize guard: every served shell and emitted class exists in material
 			for (const c of appErr.collectRenderedClasses()) usedClasses.add(c); // open drawer classes
 			appErr.dispatchDocKey("Escape");
 
+			// The Overview (default tab) with its queue timeline
+			const overviewFixtures: Record<string, unknown> = { ...fixtures, "/api/factories/fac_1/queue?filter=all": fixtures["/api/factories/fac_1/queue?filter=open"] };
+			const appOverview = bootShellApp(viewer.url, safeCode, appCode, "?factory=fac_1", async (url) => jsonResp(200, overviewFixtures[url] ?? {}));
+			await flushMicrotasks();
+			for (const c of appOverview.collectRenderedClasses()) usedClasses.add(c);
+			appOverview.context.mountOrPatchOverview(fixtures["/api/factories/fac_1/live"], null, { lastCheckedAt: "2026-11-25T12:00:00Z", reason: "Refresh failed", detail: "" });
+			for (const c of appOverview.collectRenderedClasses()) usedClasses.add(c);
+			appOverview.dispose();
+
 			// All 7 views + graph node selection
 			const app = bootShellApp(viewer.url, safeCode, appCode, "?factory=fac_1&view=live", async (url) => jsonResp(200, fixtures[url] ?? {}));
 			await flushMicrotasks();
@@ -1265,11 +823,11 @@ test("Shell behaviour: tab hrefs, unavailable tabs, .active/aria-current/indicat
 			assert.equal(getTab(app, "queue").getAttribute("aria-current"), "page");
 			assert.equal(getTab(app, "live").classList.contains("active"), false);
 			assert.equal(getTab(app, "live").hasAttribute("aria-current"), false);
-			assert.equal(app.tabIndicator.style.left, "330px");
-			assert.equal(app.tabIndicator.style.width, "115px");
+			assert.equal(app.tabIndicator.style.left, "440px");
+			assert.equal(app.tabIndicator.style.width, "120px");
 
 			app.triggerResize(false, 80);
-			assert.equal(app.tabIndicator.style.left, "270px");
+			assert.equal(app.tabIndicator.style.left, "360px");
 			assert.equal(app.tabIndicator.style.width, "80px");
 
 			// Receipt reference reflected in receipts tab href
@@ -1311,14 +869,14 @@ test("Shell behaviour: tab hrefs, unavailable tabs, .active/aria-current/indicat
 			assert.equal(requestsTab.getAttribute("aria-current"), "page");
 			assert.equal(getTab(appRec, "receipts").classList.contains("active"), false);
 			assert.equal(getTab(appRec, "receipts").hasAttribute("aria-current"), false);
-			assert.equal(appRec.tabIndicator.style.left, "550px");
+			assert.equal(appRec.tabIndicator.style.left, "660px");
 
 			// popstate also updates active tab & indicator
 			appRec.dispatchWindowPopstate("?factory=fac_1&view=proposals");
 			await flushMicrotasks();
 			assert.equal(getTab(appRec, "proposals").classList.contains("active"), true);
 			assert.equal(getTab(appRec, "proposals").getAttribute("aria-current"), "page");
-			assert.equal(appRec.tabIndicator.style.left, "660px");
+			assert.equal(appRec.tabIndicator.style.left, "770px");
 
 			// 4. Narrow drawer closed state is inert/not focusable; open focuses inside, Escape restores focus
 			const appNarrow = bootShellApp(viewer.url, safeCode, appCode, "?view=factories", apiHandler, { narrow: true });
@@ -1889,6 +1447,7 @@ test("Slice 3: every .chip and .card-panel across all seven views carries a tone
 
 			for (const [label, search] of [
 				["factories", "?view=factories"],
+				["overview", "?factory=fac_1"],
 				["live", "?factory=fac_1&view=live"],
 				["inspect", "?factory=fac_1&view=inspect"],
 				["queue", "?factory=fac_1&view=queue&filter=open"],
@@ -1896,7 +1455,7 @@ test("Slice 3: every .chip and .card-panel across all seven views carries a tone
 				["requests", "?factory=fac_1&view=requests"],
 				["proposals", "?factory=fac_1&view=proposals"],
 			] as const) {
-				const app = bootShellApp(viewer.url, safeCode, appCode, search, async (url) => jsonResp(200, fixtures[url] ?? {}));
+				const app = bootShellApp(viewer.url, safeCode, appCode, search, async (url) => jsonResp(200, (url.endsWith("queue?filter=all") ? fixtures[url.replace("all", "open")] : fixtures[url]) ?? {}));
 				await flushMicrotasks();
 				if (label === "live") {
 					const nodeLeft = app.content.querySelectorAll("g").find((g) => g.getAttribute("data-node-id") === "left");
@@ -1961,7 +1520,7 @@ test("Slice 3: every .chip and .card-panel across all seven views carries a tone
 			await flushMicrotasks();
 			const facBtn = appFac.content.querySelector(".btn");
 			assert.ok(facBtn);
-			assert.equal(facBtn.textContent, "Open Live Graph for Alpha Long Factory Name");
+			assert.equal(facBtn.textContent, "Open Overview for Alpha Long Factory Name");
 
 			// 4. Regression C.3: node links inside ul.collection carry .mono for wrapping
 			const depLink = appIns.content
@@ -2185,7 +1744,7 @@ test("Plain labels lead every view, with identifiers and evidence under a closed
 			assertNativeDetails(factoryDetails, "factories");
 			assert.equal(isOpen(factoryDetails), false);
 			assert.ok(factoryDetails.textContent.includes("Factory ID"));
-			assert.ok(factories.content.querySelector(".btn")?.textContent.startsWith("Open Live Graph for Alpha"));
+			assert.ok(factories.content.querySelector(".btn")?.textContent.startsWith("Open Overview for Alpha"));
 
 			// Typed absences, Stale and Deleted treatments are unchanged beside the new Details
 			const deleted = await boot("?factory=fac_1&view=live", { "/api/factories/fac_1/live": { factory_id: "fac_1", current_version: "v2", deleted: true, deletion: { deleted_at: "2026-12-01T00:00:00Z" }, state: "deleted", reason: "Deleted", run: null, graph: { evidence: "not applicable", absence: "not applicable", explanation: "Deleted" } } });
@@ -2291,6 +1850,31 @@ test("Behavioural: every word a view shows comes from the label table (values sw
 			};
 			const queue = (entries: unknown[]) => ({ factory_id: "fac_1", filter: "open", evidence: "available", explanation: "Open queue", total_count: entries.length, entries, head_status: { eligible: true, explanation: "Head can launch." } });
 			const entry = { queue_position: 1, reference: "ref-1", input_id: "in-1", bound_version: "v1", bound_version_evidence: "unavailable", disposition: "queued", disposition_explanation: "Waiting", uncertain: true, accepted_at: "t0", is_head: true, receipt_url: "/?factory=fac_1&view=receipts&reference=ref-1" };
+			const overviewLive = (extra: Record<string, unknown> = {}) => live({
+				launch_blocker: undefined, head_status: undefined, steering: undefined,
+				graph: {
+					evidence: "available", bound_version: "v1", topology: "graph",
+					nodes: [
+						{ id: "left", kind: "agent", status: "succeeded", current_attempt: { ...attempt, started_at: "2026-12-21T11:00:00Z", completed_at: "2026-12-21T11:05:00Z" } },
+						{ id: "right", kind: "agent", status: "running", current_attempt: { ...attempt, attempt_number: 2, status: "running", started_at: "2026-12-21T11:06:00Z", loop: { attempt: 2, max_attempts: 3, parked: false, finalized: false } } },
+						{ id: "last", kind: "command", status: "pending" },
+					],
+					edges: [],
+				},
+				...extra,
+			});
+			const overviewQueue = {
+				...queue([]),
+				filter: "all",
+				entries: [
+					{ ...entry, queue_position: 1, reference: "ref-done", input_id: "in-d", disposition: "settled", is_head: false, uncertain: false, run_outcome: "succeeded", finished_at: "2026-12-21T10:00:00Z" },
+					{ ...entry, queue_position: 2, reference: "ref-bad", input_id: "in-b", disposition: "settled", is_head: false, uncertain: false, run_outcome: "uncertain", finished_at: "2026-12-21T10:30:00Z" },
+					{ ...entry, queue_position: 3, reference: "ref-gone", input_id: "in-g", disposition: "discarded", is_head: false, uncertain: false },
+					{ ...entry, queue_position: 4, reference: "ref-run", input_id: "in-r", disposition: "running", is_head: false, uncertain: false },
+					{ ...entry, queue_position: 5, reference: "ref-next", input_id: "in-n", disposition: "queued", is_head: true, uncertain: false },
+				],
+				head_status: { eligible: true, explanation: "Head can launch." },
+			};
 			const receipt = {
 				type: "receipt", factory_id: "fac_1", reference: "ref-1", input_id: "in-1", queue_position: 1, accepted_at: "t0", bound_version: "v1", current_version: { absence: "evidence unavailable", explanation: "Unreadable" },
 				disposition: "queued", disposition_explanation: "Waiting",
@@ -2419,6 +2003,19 @@ test("Behavioural: every word a view shows comes from the label table (values sw
 				["live uncertain", "?factory=fac_1&view=live", { "/api/factories/fac_1/live": live({ state: "uncertain", run: { absence: "evidence unavailable", explanation: "Lost" }, graph: { evidence: "unavailable", absence: "evidence unavailable", explanation: "Lost" }, outcome: undefined, settlement: undefined }) }],
 				["live idle", "?factory=fac_1&view=live", { "/api/factories/fac_1/live": { factory_id: "fac_1", current_version: "v2", checked_at: "t", state: "idle", reason: "Nothing queued.", run: null, graph: { evidence: "not applicable", absence: "no records", explanation: "Idle" } } }],
 				["live ended clean", "?factory=fac_1&view=live", { "/api/factories/fac_1/live": live({ state: "ended", outcome: "succeeded", settlement: "settled", capacity_release: "released", run: { run_id: "run-1", attempt_id: "att-1", bound_version: "v2" } }) }],
+				// Ticket 03: the Overview in every state it words itself (default tab, so no ?view).
+				["overview running + loop revision", "?factory=fac_1", { "/api/factories/fac_1/live": overviewLive(), "/api/factories/fac_1/queue?filter=all": overviewQueue }],
+				["overview running + stale", "?factory=fac_1", { "/api/factories/fac_1/live": overviewLive(), "/api/factories/fac_1/queue?filter=all": overviewQueue }, async (app) => {
+					app.context.mountOrPatchOverview(overviewLive(), null, { lastCheckedAt: "t5", reason: "Refresh failed", detail: "Offline" });
+				}],
+				["overview ended", "?factory=fac_1", { "/api/factories/fac_1/live": overviewLive({ state: "ended", outcome: "failed", settlement: "settled", capacity_release: "released" }), "/api/factories/fac_1/queue?filter=all": overviewQueue }],
+				["overview ended unconfirmed", "?factory=fac_1", { "/api/factories/fac_1/live": overviewLive({ state: "ended", outcome: undefined, settlement: undefined }), "/api/factories/fac_1/queue?filter=all": overviewQueue }],
+				["overview idle", "?factory=fac_1", { "/api/factories/fac_1/live": { factory_id: "fac_1", current_version: "v2", checked_at: "2026-12-21T12:00:00Z", state: "idle", reason: "Nothing queued.", run: null, graph: { evidence: "not applicable", absence: "no records", explanation: "None" } }, "/api/factories/fac_1/queue?filter=all": overviewQueue }],
+				["overview waiting", "?factory=fac_1", { "/api/factories/fac_1/live": { factory_id: "fac_1", current_version: "v2", checked_at: "2026-12-21T12:00:00Z", state: "waiting", reason: "An input is ready.", run: null, graph: { evidence: "not applicable", absence: "no records", explanation: "None" } }, "/api/factories/fac_1/queue?filter=all": { ...queue([]), entries: [{ ...entry, disposition: "queued", is_head: true }], head_status: { eligible: true, explanation: "Ready." } } }],
+				["overview blocked", "?factory=fac_1", { "/api/factories/fac_1/live": { factory_id: "fac_1", current_version: "v2", checked_at: "2026-12-21T12:00:00Z", state: "blocked", reason: "Held by another run.", run: null, graph: { evidence: "not applicable", absence: "not applicable", explanation: "None" } }, "/api/factories/fac_1/queue?filter=all": { ...queue([]), entries: [{ ...entry, disposition: "queued", is_head: true }], head_status: { eligible: false, blocking_kind: "factory_held", explanation: "Held by another run." } } }],
+				["overview uncertain", "?factory=fac_1", { "/api/factories/fac_1/live": overviewLive({ state: "uncertain", run: { absence: "evidence unavailable", explanation: "Lost" }, graph: { evidence: "unavailable", absence: "evidence unavailable", explanation: "Lost" } }), "/api/factories/fac_1/queue?filter=all": overviewQueue }],
+				["overview deleted", "?factory=fac_del", { "/api/factories/fac_del/live": { factory_id: "fac_del", current_version: "v1", deleted: true, deletion: { deleted_at: "2026-12-01T00:00:00Z" }, state: "deleted", reason: "Gone", run: null, graph: { evidence: "not applicable", absence: "not applicable", explanation: "Deleted" } } }],
+				["overview queue unreadable", "?factory=fac_1", { "/api/factories/fac_1/live": overviewLive(), "/api/factories/fac_1/queue?filter=all": () => jsonResp(503, { error: "Backend said no" }) }],
 				["inspect", "?factory=fac_1&view=inspect&version=v1&node=left", { "/api/factories/fac_1/inspect": { ...inspect, target_node: { verified: true, version: "v1", node: { id: "left", anchor: "left" }, explanation: "Resolved" } } }],
 				["inspect unavailable", "?factory=fac_1&view=inspect", { "/api/factories/fac_1/inspect": { factory_id: "fac_1", evidence: "unavailable", explanation: "Cannot inspect" } }],
 				["queue", "?factory=fac_1&view=queue", { "/api/factories/fac_1/queue?filter=open": queue([entry]) }],

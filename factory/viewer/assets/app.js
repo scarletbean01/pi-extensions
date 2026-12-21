@@ -45,6 +45,11 @@ const {
   planKeyedDiff,
   shouldRefetchNodeOutput,
   resolveFinishedOutputAnnouncement,
+  summarizeRunProgress,
+  formatRunDuration,
+  formatAge,
+  splitQueueEntries,
+  STEP_META,
 } = Safe;
 
 const FETCH_TIMEOUT_MS = 15000;
@@ -157,6 +162,9 @@ const state = {
   outputController: null,
   liveSession: createLiveSessionState(""),
   liveDom: null,
+  overviewDom: null,
+  overviewQueue: null,
+  overviewProgress: null,
   liveInFlight: false,
   livePollTimer: null,
 };
@@ -504,6 +512,11 @@ function syncDrawerForViewport() {
   }
 }
 
+/* Views that read the live snapshot and poll on its cadence. */
+function isLiveFamilyView(view) {
+  return view === "live" || view === "overview";
+}
+
 function selectedFactoryRecord() {
   return (
     state.factories.find((f) => f && f.factory_id === state.selectedFactoryId)
@@ -611,7 +624,7 @@ function createSidebarFactoryItem(f, metaText, targetView) {
     box.append(el("div", metaText, { class: "grey-text text-darken-3" }));
     return box;
   }
-  const href = pageUrl({ factory: f.factory_id, view: targetView || "live" });
+  const href = pageUrl({ factory: f.factory_id, view: targetView || "overview" });
   const isSelected = f.factory_id === state.selectedFactoryId;
   const a = el("a", undefined, {
     href,
@@ -668,7 +681,7 @@ function renderSidebarFactories() {
     for (const f of state.factories) {
       if (!f || typeof f.factory_id !== "string") continue;
       const mgmt = resolveSidebarManagementLabel(f.management);
-      dom.factoriesList.append(createSidebarFactoryItem(f, `${f.current_version || T.unknown_version} · ${mgmt} · ${f.factory_id}`, "live"));
+      dom.factoriesList.append(createSidebarFactoryItem(f, `${f.current_version || T.unknown_version} · ${mgmt} · ${f.factory_id}`, "overview"));
     }
   }
 
@@ -701,7 +714,7 @@ function renderSidebarFactories() {
     for (const f of state.deletedFactories) {
       if (!f || typeof f.factory_id !== "string") continue;
       const deletedAt = f.deletion?.deleted_at || T.unknown_time;
-      delList.append(createSidebarFactoryItem(f, T.deleted_3(f.current_version || T.unknown_version, deletedAt, f.factory_id), "live"));
+      delList.append(createSidebarFactoryItem(f, T.deleted_3(f.current_version || T.unknown_version, deletedAt, f.factory_id), "overview"));
     }
     delBody.append(delList);
   }
@@ -750,11 +763,11 @@ function renderFactoriesView(container) {
   }
   if (state.factories.length > 0) {
     const rows = state.factories.map((f) => {
-      const href = pageUrl({ factory: f.factory_id, view: "live" });
+      const href = pageUrl({ factory: f.factory_id, view: "overview" });
       return [
         { asRowHeader: true, content: el("strong", f.name || f.factory_id) },
         statusPill(f.management),
-        buildLink(T.open_live_graph_for(f.name || f.factory_id), href, "btn teal darken-3 white-text"),
+        buildLink(T.open_overview_for(f.name || f.factory_id), href, "btn teal darken-3 white-text"),
       ];
     });
     container.append(buildTable(T.published_active_factories_in_the_conf, [labelOf("factoryName"), labelOf("management"), T.live_graph], rows));
@@ -797,7 +810,7 @@ function renderFactoriesView(container) {
     const delBody = el("div", undefined, { class: "card-content" });
     delBody.append(el("h3", T.deleted_factories, { class: "card-title" }));
     const delRows = state.deletedFactories.map((f) => {
-      const href = pageUrl({ factory: f.factory_id, view: "live" });
+      const href = pageUrl({ factory: f.factory_id, view: "overview" });
       return [
         { asRowHeader: true, content: el("strong", f.name || f.factory_id) },
         el("code", f.factory_id),
@@ -2642,6 +2655,337 @@ function renderLiveView(container, data) {
   }
 }
 
+/* ---------- Overview (status line, step chips, progress, timeline) ---------- */
+
+const OVERVIEW_TIMELINE_LIMIT = 3;
+
+function overviewStatusWord(progress) {
+  return progress?.active.some((st) => st.stateKey === "waitingForYou") ? LABELS.step.waitingForYou : LABELS.status.running;
+}
+
+/* The plain one-line status and, where useful, a second line under it. */
+function overviewStatusText(data, stateVal, progress) {
+  if (stateVal === "deleted") return T.overview_retired;
+  if (stateVal === "uncertain") return T.overview_uncertain;
+  if (stateVal === "idle") return T.overview_idle;
+  if (stateVal === "waiting") return T.overview_waiting;
+  if (stateVal === "blocked") {
+    return typeof data?.reason === "string" && data.reason ? T.overview_blocked(data.reason) : T.overview_blocked_plain;
+  }
+  if (stateVal === "ended") {
+    const result = plainRunResult(data);
+    return result ? T.overview_ended(result) : T.overview_ended_unconfirmed;
+  }
+  if (stateVal === "running") {
+    const word = overviewStatusWord(progress);
+    if (!progress) return word;
+    if (progress.active.length === 1) {
+      const [only] = progress.active;
+      return T.overview_status_step(word, only.number, progress.total, only.id);
+    }
+    if (progress.active.length > 1) {
+      return T.overview_status_parallel(word, progress.active.length, progress.total, progress.active.map((st) => st.id).join(", "));
+    }
+    return T.overview_status_between(word, progress.finished, progress.total);
+  }
+  return T.factory_live_state(stateVal);
+}
+
+function overviewStepCellNodes(step) {
+  const meta = STEP_META[step.stateKey] || STEP_META.unknown;
+  const nodes = [el("span", `${meta.symbol} ${meta.label}`, { class: `chip ${toneClasses(meta.tone)}` })];
+  if (step.revision > 1) nodes.push(document.createTextNode(" "), el("span", T.overview_revision(step.revision), { class: `chip ${toneClasses("muted")}` }));
+  const duration = formatRunDuration(step.durationMs);
+  if (duration) nodes.push(el("div", duration, { class: "grey-text text-darken-3" }));
+  if (step.subtree) nodes.push(el("div", T.overview_subtree(step.subtree.finished, step.subtree.total), { class: "grey-text text-darken-3" }));
+  return nodes;
+}
+
+function createOverviewSteps(progress) {
+  const scroller = el("div", undefined, { class: "table-wrap" });
+  const table = el("table");
+  const headRow = el("tr");
+  const bodyRow = el("tr");
+  const cells = new Map();
+  for (const step of progress.steps) {
+    headRow.append(el("th", step.id, { scope: "col" }));
+    const cell = el("td");
+    bodyRow.append(cell);
+    cells.set(step.id, { cell, sig: null });
+  }
+  const thead = el("thead");
+  thead.append(headRow);
+  const tbody = el("tbody");
+  tbody.append(bodyRow);
+  table.append(el("caption", T.overview_steps), thead, tbody);
+  scroller.append(table);
+  const bar = el("progress", undefined, { "aria-label": T.overview_progress_name });
+  if (bar.style) bar.style.width = "100%";
+  const meta = el("p");
+  return { ids: progress.steps.map((st) => st.id).join("\u0000"), scroller, bar, meta, cells };
+}
+
+function patchOverviewSteps(ov, progress, stateVal) {
+  const slot = ov.stepsSlot;
+  if (!progress) {
+    ov.steps = null;
+    const note = stateVal === "ended" ? T.overview_steps_not_kept : "";
+    if (ov.stepsNote !== note) {
+      ov.stepsNote = note;
+      slot.replaceChildren(...(note ? [el("p", note, { class: "grey-text text-darken-3" })] : []));
+    }
+    return;
+  }
+  ov.stepsNote = null;
+  const ids = progress.steps.map((st) => st.id).join("\u0000");
+  if (!ov.steps || ov.steps.ids !== ids) {
+    ov.steps = createOverviewSteps(progress);
+    slot.replaceChildren(ov.steps.scroller, ov.steps.bar, ov.steps.meta);
+  }
+  for (const step of progress.steps) {
+    const entry = ov.steps.cells.get(step.id);
+    const sig = JSON.stringify([step.stateKey, step.revision, step.durationMs, step.subtree]);
+    if (entry.sig !== sig) {
+      entry.sig = sig;
+      entry.cell.replaceChildren(...overviewStepCellNodes(step));
+    }
+  }
+  ov.steps.bar.max = progress.total;
+  ov.steps.bar.value = progress.finished;
+  const duration = formatRunDuration(progress.elapsedMs);
+  setTextIfChanged(ov.steps.meta, T.overview_join(
+    T.overview_steps_finished(progress.finished, progress.total),
+    duration ? T.overview_elapsed(duration) : T.overview_elapsed_unknown,
+  ));
+}
+
+/* Plain wording for where a queued input stands; the head carries the server's own explanation when it is held. */
+function overviewQueueState(entry, head) {
+  const words = LABELS.values;
+  if (entry.disposition === "running") return words.queueRunning;
+  if (entry.disposition === "launching") return words.queueLaunching;
+  if (entry.disposition === "retryable") return words.queueRetry;
+  const headBlocked = head && head.eligible === false && head.blocking_kind && head.blocking_kind !== "empty";
+  if (entry.is_head && (entry.disposition === "blocked" || headBlocked)) {
+    return typeof head?.explanation === "string" && head.explanation ? T.overview_blocked(head.explanation) : words.queueHeld;
+  }
+  if (entry.disposition === "blocked") return words.queueHeld;
+  if (entry.is_head && head?.eligible === true) return words.queueNext;
+  return words.queueWaiting;
+}
+
+function overviewFinishedResultNode(entry) {
+  const words = LABELS.values;
+  const extra = { skipped: words.resultSkipped, incomplete: words.resultIncomplete, error: words.resultError, needs_attention: words.resultNeedsLook };
+  let key = null;
+  let wording = null;
+  if (entry.disposition === "discarded") {
+    key = "discarded";
+    wording = words.resultDiscarded;
+  } else if (typeof entry.run_outcome === "string") {
+    key = entry.run_outcome;
+    wording = plainRunResult({ outcome: entry.run_outcome, settlement: "settled" });
+  }
+  /* A cleared input keeps saying so unless its recorded outcome is one of the plain results. */
+  if (!wording && entry.disposition === "cleared") {
+    key = "cleared";
+    wording = words.resultCleared;
+  }
+  if (!wording && Object.hasOwn(extra, key)) wording = extra[key];
+  if (!wording) return unconfirmedNode();
+  const meta = resolveStatusMeta(key);
+  return el("span", `${meta.symbol} ${wording}`, { class: `chip ${toneClasses(meta.tone)}` });
+}
+
+function overviewTimelineModel(queueState, data) {
+  const queue = queueState?.data;
+  if (!queue || queue.evidence === "unavailable" || !Array.isArray(queue.entries)) return null;
+  const { open, done } = splitQueueEntries(queue.entries);
+  return {
+    head: queue.head_status && typeof queue.head_status === "object" ? queue.head_status : null,
+    open,
+    done: done.slice(0, OVERVIEW_TIMELINE_LIMIT),
+    checkedAt: data?.checked_at,
+    lastFinishedAt: done[0]?.finished_at,
+  };
+}
+
+function patchOverviewTimeline(ov, model) {
+  const sig = JSON.stringify(model);
+  if (sig === ov.timelineSig) return;
+  ov.timelineSig = sig;
+  if (!model) {
+    ov.upNextList.replaceChildren(el("li", T.overview_queue_unavailable, { class: "collection-item" }));
+    ov.finishedList.replaceChildren();
+    ov.depthSlot.replaceChildren();
+    return;
+  }
+  /* A chip keeps its own display, so an empty one is removed rather than hidden. */
+  /* Depth counts the inputs still waiting, not the one already running. */
+  const waiting = model.open.filter((entry) => entry.disposition !== "running").length;
+  ov.depthSlot.replaceChildren(...(waiting ? [el("span", T.overview_queue_depth(waiting), { class: `chip ${toneClasses("info")}` })] : []));
+  const upNext = model.open.slice(0, OVERVIEW_TIMELINE_LIMIT + 2).map((entry) => {
+    const item = el("li", undefined, { class: "collection-item" });
+    item.append(el("code", entry.reference || entry.input_id), document.createTextNode(" · "), document.createTextNode(overviewQueueState(entry, model.head)));
+    return item;
+  });
+  ov.upNextList.replaceChildren(...(upNext.length ? upNext : [el("li", T.overview_nothing_queued, { class: "collection-item" })]));
+  const finished = model.done.map((entry) => {
+    const item = el("li", undefined, { class: "collection-item" });
+    item.append(el("code", entry.reference || entry.input_id), document.createTextNode(" "), overviewFinishedResultNode(entry));
+    const age = formatAge(entry.finished_at, model.checkedAt);
+    if (age) item.append(document.createTextNode(" · "), el("span", age, { class: "grey-text text-darken-3" }));
+    return item;
+  });
+  ov.finishedList.replaceChildren(...(finished.length ? finished : [el("li", T.overview_nothing_finished, { class: "collection-item" })]));
+}
+
+function createOverviewDom() {
+  const staleSlot = el("div");
+  const announcer = el("div", undefined, { class: "sr-only", "aria-live": "polite" });
+  const bannerSlot = el("div");
+  const statusCard = el("section", undefined, { class: "card" });
+  const statusBody = el("div", undefined, { class: "card-content" });
+  const pillRow = el("div");
+  const pill = el("span", "", { class: "chip" });
+  const nameEl = el("span", "", { class: "grey-text text-darken-3" });
+  pillRow.append(pill, document.createTextNode(" "), nameEl);
+  const heading = el("h3", "", { class: "card-title" });
+  const subline = el("p", "", { class: "grey-text text-darken-3" });
+  const stepsSlot = el("div");
+  const factsEl = el("dl", undefined, { class: "row" });
+  const headSlot = el("div");
+  statusBody.append(pillRow, heading, subline, stepsSlot);
+  statusCard.append(statusBody);
+
+  const timelineCard = el("section", undefined, { class: "card" });
+  const timelineBody = el("div", undefined, { class: "card-content" });
+  const upNextHeading = el("h3", T.overview_up_next, { class: "card-title" });
+  const depthSlot = el("div");
+  const upNextList = el("ul", undefined, { class: "collection" });
+  upNextList.setAttribute("aria-label", T.overview_up_next);
+  const finishedHeading = el("h3", T.overview_just_finished, { class: "card-title" });
+  const finishedList = el("ul", undefined, { class: "collection" });
+  finishedList.setAttribute("aria-label", T.overview_just_finished);
+  timelineBody.append(upNextHeading, depthSlot, upNextList, finishedHeading, finishedList);
+  timelineCard.append(timelineBody);
+
+  const timelineCol = el("div", undefined, { class: "col s12 l7" });
+  timelineCol.append(timelineCard);
+  /* Reserved for the Attention list (ticket 04); it holds nothing until that list exists. */
+  const attentionSlot = el("div", undefined, { class: "col s12 l5" });
+  const row = el("div", undefined, { class: "row" });
+  row.append(timelineCol, attentionSlot);
+
+  return {
+    root: [staleSlot, announcer, bannerSlot, statusCard, row],
+    staleSlot, staleSig: null, hadStale: false,
+    announcer, lastAnnouncedState: null,
+    bannerSlot, bannerSig: "",
+    pill, nameEl, heading, subline,
+    stepsSlot, steps: null, stepsNote: null,
+    factsEl, factNodesMap: new Map(), factOrderRef: { order: [] },
+    headSlot, headSig: null,
+    detailsEl: null, detailsNeeded: false,
+    timelineCol, timelineCard, timelineShown: true, depthSlot, upNextList, finishedList, timelineSig: null,
+    attentionSlot,
+  };
+}
+
+function mountOrPatchOverview(data, transition, stale) {
+  dom.content.setAttribute("aria-live", "off");
+  const stateVal = typeof data?.state === "string" && data.state.trim() ? data.state : "uncertain";
+  const runKey = getLiveRunKey(data);
+  let ov = state.overviewDom;
+  const fresh = !ov || ov.factoryId !== state.selectedFactoryId;
+  if (fresh) {
+    abortOutputRequest();
+    ov = createOverviewDom();
+    ov.factoryId = state.selectedFactoryId;
+    state.overviewDom = ov;
+  }
+  /* The "seen finished" and earliest-start memory belongs to one run of one factory: it survives an Uncertain blip (no run key)
+     and a tab switch, and resets only when a different verified run appears. */
+  const mem = state.overviewProgress;
+  if (!mem || mem.factoryId !== state.selectedFactoryId || (runKey !== null && mem.runKey !== null && mem.runKey !== runKey)) {
+    state.overviewProgress = { factoryId: state.selectedFactoryId, runKey, ids: new Set(), startMs: null };
+  } else if (mem.runKey === null && runKey !== null) {
+    mem.runKey = runKey;
+  }
+  const progress = stateVal === "deleted" || stateVal === "uncertain" ? null : summarizeRunProgress(data, state.overviewProgress.ids, state.overviewProgress.startMs);
+  if (progress) {
+    state.overviewProgress.ids = progress.finishedIds;
+    state.overviewProgress.startMs = progress.startMs;
+  }
+
+  ov.staleSig = syncStaleSlot(ov.staleSlot, stale, ov.staleSig);
+
+  /* Uncertain and Deleted keep the banners the other views show; every other state reads from the status card alone. */
+  const bannerSig = stateVal === "uncertain" ? JSON.stringify([stateVal, data?.reason]) : (stateVal === "deleted" ? JSON.stringify(["deleted", data?.deletion]) : "");
+  if (bannerSig !== ov.bannerSig) {
+    ov.bannerSig = bannerSig;
+    if (stateVal === "uncertain") ov.bannerSlot.replaceChildren(banner(stateVal, undefined, liveBannerTitle(stateVal, false), data?.reason));
+    else if (stateVal === "deleted") ov.bannerSlot.replaceChildren(renderDeletedBanner(data));
+    else ov.bannerSlot.replaceChildren();
+  }
+
+  const meta = resolveStatusMeta(stateVal);
+  setAttrIfChanged(ov.pill, "class", `chip ${toneClasses(meta.tone)}`);
+  setTextIfChanged(ov.pill, `${meta.symbol} ${meta.label}`);
+  const rec = selectedFactoryRecord();
+  setTextIfChanged(ov.nameEl, rec?.name || state.selectedFactoryId);
+  setTextIfChanged(ov.heading, overviewStatusText(data, stateVal, progress));
+
+  const queueState = state.overviewQueue && state.overviewQueue.factoryId === state.selectedFactoryId ? state.overviewQueue : null;
+  const model = stateVal === "deleted" ? null : overviewTimelineModel(queueState, data);
+  const sublineText = stateVal === "idle" && model?.lastFinishedAt && formatAge(model.lastFinishedAt, data?.checked_at)
+    ? T.overview_last_result(formatAge(model.lastFinishedAt, data?.checked_at))
+    : (stateVal === "deleted" ? T.overview_retired_note : "");
+  setTextIfChanged(ov.subline, sublineText);
+  ov.subline.hidden = !sublineText;
+
+  patchOverviewSteps(ov, progress, stateVal);
+
+  syncFactsGrid(ov.factsEl, ov.factNodesMap, ov.factOrderRef, data);
+  ov.headSig = syncHeadSlot(ov.headSlot, stateVal === "deleted" ? null : data?.head_status, ov.headSig);
+  const detailsNeeded = liveDetailsNeedOpen(data);
+  if (!ov.detailsEl) {
+    ov.detailsEl = detailsDisclosure(T.run_evidence, [ov.factsEl, ov.headSlot], detailsNeeded);
+    ov.heading.parentNode.append(ov.detailsEl);
+  } else if (detailsNeeded && !ov.detailsNeeded) {
+    setDetailsOpen(ov.detailsEl, true);
+  }
+  ov.detailsNeeded = detailsNeeded;
+
+  /* A retired factory has no queue head and nothing to run, so its timeline leaves the page altogether. */
+  const showTimeline = stateVal !== "deleted";
+  if (showTimeline !== ov.timelineShown) {
+    ov.timelineShown = showTimeline;
+    ov.timelineCol.replaceChildren(...(showTimeline ? [ov.timelineCard] : []));
+  }
+  if (showTimeline) patchOverviewTimeline(ov, model);
+
+  if (fresh) {
+    dom.content.replaceChildren(...ov.root);
+    ov.lastAnnouncedState = stateVal;
+    ov.hadStale = Boolean(stale);
+    if (transition?.mode === "next-run") setTextIfChanged(ov.announcer, T.switched_to_run(data.run?.run_id || T.unknown_3, stateVal));
+    return;
+  }
+  const hasStaleNow = Boolean(stale);
+  if (hasStaleNow && !ov.hadStale) {
+    setTextIfChanged(ov.announcer, T.live_graph_is_stale_last_check(stale.reason, stale.lastCheckedAt || T.unknown_3));
+  } else if (!hasStaleNow && ov.hadStale) {
+    setTextIfChanged(ov.announcer, T.live_connection_recovered_state(stateVal));
+  } else if (stateVal !== ov.lastAnnouncedState) {
+    setTextIfChanged(ov.announcer, T.factory_live_state_changed_to(stateVal));
+  } else if (transition?.mode === "next-run") {
+    setTextIfChanged(ov.announcer, T.switched_to_run(data.run?.run_id || T.unknown_3, stateVal));
+  }
+  ov.hadStale = hasStaleNow;
+  ov.lastAnnouncedState = stateVal;
+}
+
 function renderInspectNodeCard(node, isTarget) {
   const card = el("article", undefined, {
     id: safeNodeDomId(node.anchor, node.id),
@@ -3687,9 +4031,10 @@ function renderMetricsView(container, data) {
 }
 
 function render(view, data, errorInfo) {
-  if (view !== "live" || errorInfo || !state.selectedFactoryId) {
+  if (!isLiveFamilyView(view) || errorInfo || !state.selectedFactoryId) {
     abortOutputRequest();
     state.liveDom = null;
+    state.overviewDom = null;
     dom.content.setAttribute("aria-live", "polite");
     dom.content.replaceChildren();
   }
@@ -3710,6 +4055,7 @@ function render(view, data, errorInfo) {
     return;
   }
   if (view === "live") renderLiveView(dom.content, data);
+  else if (view === "overview") mountOrPatchOverview(data, null, null);
   else if (view === "inspect") renderInspectView(dom.content, data);
   else if (view === "queue") renderQueueView(dom.content, data);
   else if (view === "requests") renderRequestsView(dom.content, data);
@@ -3840,7 +4186,7 @@ async function loadFactoriesList() {
 
 function buildApiUrlForCurrentState() {
   const f = encodeURIComponent(state.selectedFactoryId);
-  if (state.activeView === "live") return `/api/factories/${f}/live`;
+  if (isLiveFamilyView(state.activeView)) return `/api/factories/${f}/live`;
   if (state.activeView === "inspect") {
     const sp = new URLSearchParams();
     if (state.inspectVersion) sp.set("version", state.inspectVersion);
@@ -3900,9 +4246,29 @@ function applyLivePollAction(action) {
   }
 }
 
+/* The Overview's timeline reads the queue after each live snapshot; a failed queue read never makes the snapshot stale. */
+async function fetchOverviewQueue(factoryId, data, signal) {
+  if (data?.state === "deleted") {
+    state.overviewQueue = { factoryId, data: null };
+    return;
+  }
+  try {
+    const queue = await fetchJsonStrict(`/api/factories/${encodeURIComponent(factoryId)}/queue?filter=all`, signal);
+    state.overviewQueue = { factoryId, data: matchesSelectedFactory(queue, factoryId) ? queue : null };
+  } catch (err) {
+    if (err && err.name === "AbortError") throw err;
+    state.overviewQueue = { factoryId, data: null };
+  }
+}
+
+function mountLiveFamilyView(view, data, transition, stale) {
+  if (view === "overview") mountOrPatchOverview(data, transition, stale);
+  else mountOrPatchLiveView(data, transition, stale);
+}
+
 async function fetchLiveView({ isPoll }) {
   if (isPoll && state.liveInFlight) return;
-  if (state.activeView !== "live" || !state.selectedFactoryId) return;
+  if (!isLiveFamilyView(state.activeView) || !state.selectedFactoryId) return;
   const url = buildApiUrlForCurrentState();
   if (!url) return;
 
@@ -3917,11 +4283,14 @@ async function fetchLiveView({ isPoll }) {
   if (state.liveSession.factoryId !== reqFactory) {
     state.liveSession = createLiveSessionState(reqFactory);
     state.liveDom = null;
+    state.overviewDom = null;
+    state.overviewQueue = null;
   }
   if (!isPoll && !state.liveSession.lastGood) {
     state.liveDom = null;
+    state.overviewDom = null;
     dom.content.setAttribute("aria-live", "polite");
-    dom.content.replaceChildren(el("p", T.loading_live_graph));
+    dom.content.replaceChildren(el("p", reqView === "overview" ? T.loading(getViewLabel(reqView, reqView)) : T.loading_live_graph));
     dom.content.setAttribute("aria-busy", "true");
   }
 
@@ -3939,10 +4308,14 @@ async function fetchLiveView({ isPoll }) {
       receivedAt: new Date().toISOString(),
     });
     state.liveSession = outcome.session;
+    if (reqView === "overview" && state.liveSession.lastGood) {
+      await fetchOverviewQueue(reqFactory, state.liveSession.lastGood, controller.signal);
+      if (seq !== state.requestSeq || reqFactory !== state.selectedFactoryId || reqView !== state.activeView) return;
+    }
     if (state.liveSession.lastGood) {
-      mountOrPatchLiveView(state.liveSession.lastGood, outcome.transition, state.liveSession.stale);
+      mountLiveFamilyView(reqView, state.liveSession.lastGood, outcome.transition, state.liveSession.stale);
     } else if (state.liveSession.error) {
-      render("live", null, state.liveSession.error);
+      render(reqView, null, state.liveSession.error);
     }
   } catch (err) {
     if (err && err.name === "AbortError") return;
@@ -3960,9 +4333,9 @@ async function fetchLiveView({ isPoll }) {
       state.selectedGraphNodeId = "";
     }
     if (state.liveSession.lastGood) {
-      mountOrPatchLiveView(state.liveSession.lastGood, outcome.transition, state.liveSession.stale);
+      mountLiveFamilyView(reqView, state.liveSession.lastGood, outcome.transition, state.liveSession.stale);
     } else if (state.liveSession.error) {
-      render("live", null, state.liveSession.error);
+      render(reqView, null, state.liveSession.error);
     }
   } finally {
     if (seq === state.requestSeq) {
@@ -3992,13 +4365,14 @@ async function loadCurrentView() {
   updateChrome();
   renderSidebarFactories();
 
-  if (reqView === "live" && reqFactory) {
+  if (isLiveFamilyView(reqView) && reqFactory) {
     await fetchLiveView({ isPoll: false });
     return;
   }
 
   state.liveSession = createLiveSessionState("");
   state.liveDom = null;
+  state.overviewDom = null;
   const seq = ++state.requestSeq;
 
   if (reqView === "factories") {
@@ -4065,15 +4439,17 @@ function applyUrlParams(search) {
   if (VALID_VIEWS.has(viewParam)) {
     state.activeView = viewParam;
   } else {
-    state.activeView = state.selectedFactoryId ? "live" : "factories";
+    state.activeView = state.selectedFactoryId ? "overview" : "factories";
   }
 
-  if (state.selectedFactoryId !== prevFactory || state.activeView !== "live" || prevView !== state.activeView) {
+  if (state.selectedFactoryId !== prevFactory || !isLiveFamilyView(state.activeView) || prevView !== state.activeView) {
     clearPollTimer();
     state.selectedGraphNodeId = state.selectedFactoryId !== prevFactory ? "" : state.selectedGraphNodeId;
-    if (state.selectedFactoryId !== prevFactory || state.activeView !== "live") {
-      state.liveSession = createLiveSessionState(state.activeView === "live" ? state.selectedFactoryId : "");
+    if (state.selectedFactoryId !== prevFactory || !isLiveFamilyView(state.activeView) || prevView !== state.activeView) {
+      state.liveSession = createLiveSessionState(isLiveFamilyView(state.activeView) ? state.selectedFactoryId : "");
       state.liveDom = null;
+      state.overviewDom = null;
+      state.overviewQueue = null;
     }
   }
 

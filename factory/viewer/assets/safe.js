@@ -333,7 +333,7 @@
     token_and_cache_ledger_no_currency_cos: "Token and cache ledger (no currency cost stored)",
     quality_metrics_store_only_and_run_evi: "Quality metrics (store-only and run-evidence)",
     recorded_post_settlement_outcomes: "Recorded post-settlement outcomes",
-    open_live_graph_for: (p1) => `Open Live Graph for ${p1}`,
+    open_overview_for: (p1) => `Open Overview for ${p1}`,
     inspect: (p1) => `Inspect ${p1}`,
     open_deleted_factory: (p1) => `Open deleted factory ${p1}`,
     bound_version: "bound version",
@@ -548,6 +548,36 @@
     metrics_evidence: "Metrics evidence",
     request_aborted: "Request aborted",
     network_error: "Network error",
+    overview_status_step: (p1, p2, p3, p4) => `${p1}, step ${p2} of ${p3}: ${p4}`,
+    overview_status_parallel: (p1, p2, p3, p4) => `${p1}, ${p2} of ${p3} steps at once: ${p4}`,
+    overview_status_between: (p1, p2, p3) => `${p1}, ${p2} of ${p3} steps finished`,
+    overview_ended: (p1) => `Ended: ${p1}`,
+    overview_ended_unconfirmed: "Ended: can't confirm the result",
+    overview_idle: "Idle: nothing is waiting",
+    overview_waiting: "Waiting to launch: the next input is ready",
+    overview_blocked: (p1) => `Blocked: ${p1}`,
+    overview_blocked_plain: "Blocked: the next launch is held",
+    overview_uncertain: "Can't confirm what this factory is doing",
+    overview_retired: "Permanently retired",
+    overview_retired_note: "This factory was permanently retired. It shows no progress and launches nothing; its retained records stay readable.",
+    overview_steps: "Steps of this run",
+    overview_progress_name: "Steps finished",
+    overview_steps_finished: (p1, p2) => `${p1} of ${p2} steps finished`,
+    overview_elapsed: (p1) => `Elapsed ${p1}`,
+    overview_elapsed_unknown: "Elapsed time was not recorded",
+    overview_revision: (p1) => `revision ${p1}`,
+    overview_subtree: (p1, p2) => `${p1} of ${p2} steps in this subtree finished`,
+    overview_steps_not_kept: "The steps of a finished run are not kept once it ends.",
+    overview_up_next: "Up next",
+    overview_just_finished: "Just finished",
+    overview_nothing_queued: "Nothing queued.",
+    overview_nothing_finished: "Nothing has finished yet.",
+    overview_queue_depth: (p1) => `${p1} in the queue`,
+    overview_ago: (p1) => `${p1} ago`,
+    overview_last_result: (p1) => `Last result ${p1}`,
+    overview_queue_unavailable: "The queue could not be read just now.",
+    overview_join: (p1, p2) => `${p1} · ${p2}`,
+    clock_join: (p1, p2) => `${p1} ${p2}`,
   });
 
   const LABELS = Object.seal({
@@ -555,6 +585,7 @@
     text: T,
     view: Object.seal({
       "factories": "Factories",
+      "overview": "Overview",
       "live": "Live Graph",
       "inspect": "Inspect",
       "queue": "Queue",
@@ -615,6 +646,20 @@
       "deleted": "Deleted",
       "damaged": "Damaged",
     }),
+    step: Object.seal({
+      "succeeded": "Done",
+      "partial": "Partly done",
+      "failed": "Failed",
+      "blocked": "Blocked",
+      "cancelled": "Cancelled",
+      "skipped": "Skipped",
+      "running": "Running",
+      "waiting": "Waiting",
+      "waitingForYou": "Waiting for you",
+      "pending": "Not started",
+      "needs_attention": "Uncertain",
+      "unknown": "Unknown",
+    }),
     absence: Object.seal({
       "no records": "No records",
       "not applicable": "Not applicable",
@@ -666,6 +711,18 @@
       answerWaiting: "Waiting for an answer",
       answerRecorded: "Answered, not used yet",
       answerUsed: "Answered and used",
+      queueWaiting: "Waiting in line",
+      queueNext: "Next to launch",
+      queueRunning: "Running now",
+      queueLaunching: "Launching",
+      queueRetry: "Waiting for a retry",
+      queueHeld: "Held",
+      resultDiscarded: "Discarded",
+      resultCleared: "Cleared by an operator",
+      resultSkipped: "Skipped",
+      resultIncomplete: "Did not finish",
+      resultError: "Ended with an error",
+      resultNeedsLook: "Needs a look",
     }),
   });
 
@@ -710,7 +767,7 @@
 
   const VALID_ID = Object.freeze(/^[A-Za-z0-9_-]{1,128}$/);
   const VALID_VERSION = Object.freeze(/^v[1-9][0-9]*$/);
-  const VALID_VIEWS = freezeSet(["factories", "live", "inspect", "queue", "receipts", "requests", "proposals", "metrics"]);
+  const VALID_VIEWS = freezeSet(["factories", "overview", "live", "inspect", "queue", "receipts", "requests", "proposals", "metrics"]);
 
   const PAGE_OWNED_IDS = freezeSet([
     "menu-toggle",
@@ -785,6 +842,21 @@
     damaged: { symbol: "!", tone: "tone-error" },
   });
 
+  const STEP_META = labelledMeta("step", {
+    succeeded: { symbol: "✓", tone: "tone-ok" },
+    partial: { symbol: "◐", tone: "tone-warn" },
+    failed: { symbol: "✕", tone: "tone-error" },
+    blocked: { symbol: "⊘", tone: "tone-error" },
+    cancelled: { symbol: "⊗", tone: "tone-muted" },
+    skipped: { symbol: "↷", tone: "tone-muted" },
+    running: { symbol: "●", tone: "tone-info" },
+    waiting: { symbol: "◷", tone: "tone-warn" },
+    waitingForYou: { symbol: "◷", tone: "tone-warn" },
+    pending: { symbol: "◦", tone: "tone-muted" },
+    needs_attention: { symbol: "?", tone: "tone-warn" },
+    unknown: { symbol: "?", tone: "tone-warn" },
+  });
+
   const ABSENCE_META = labelledMeta("absence", {
     "no records": { symbol: "○", tone: "tone-muted" },
     "not applicable": { symbol: "—", tone: "tone-muted" },
@@ -848,7 +920,7 @@
   function pageUrl(params) {
     const sp = new URLSearchParams();
     if (params.factory && VALID_ID.test(params.factory)) sp.set("factory", params.factory);
-    const view = VALID_VIEWS.has(params.view) ? params.view : (params.factory ? "live" : "factories");
+    const view = VALID_VIEWS.has(params.view) ? params.view : (params.factory ? "overview" : "factories");
     sp.set("view", view);
     if (view === "inspect") {
       if (params.version && VALID_VERSION.test(params.version)) sp.set("version", params.version);
@@ -1446,7 +1518,7 @@
     const hidden = event && event.hidden !== undefined ? Boolean(event.hidden) : Boolean(pollState?.hidden);
     const inFlight = Boolean(pollState?.inFlight);
     const hasPendingTimer = Boolean(pollState?.hasPendingTimer);
-    const eligible = activeView === "live" && typeof selectedFactoryId === "string" && selectedFactoryId.length > 0 && !hidden;
+    const eligible = (activeView === "live" || activeView === "overview") && typeof selectedFactoryId === "string" && selectedFactoryId.length > 0 && !hidden;
     const type = event && typeof event.type === "string" ? event.type : "";
 
     if (type === "visibility-change") {
@@ -1599,6 +1671,136 @@
       : T.attempt_of_node_finished_2(nodeId, statusLabel);
   }
 
+  /* ---------- Overview: progress, elapsed time and queue timeline (pure, driven by the live snapshot and queue entries) ---------- */
+
+  const FINISHED_NODE_STATES = freezeSet(["succeeded", "partial", "failed", "blocked", "cancelled", "skipped"]);
+
+  function parseTimeMs(value) {
+    if (typeof value !== "string" || !value) return null;
+    const ms = Date.parse(value);
+    return Number.isFinite(ms) ? ms : null;
+  }
+
+  function nodeAttempt(node) {
+    return node && typeof node.current_attempt === "object" && node.current_attempt ? node.current_attempt : {};
+  }
+
+  /* A node re-run by a review loop (or retried) reports attempt 2 or more; the first attempt shows no revision. */
+  function nodeRevision(node) {
+    const att = nodeAttempt(node);
+    const loopAttempt = att.loop && Number.isInteger(att.loop.attempt) ? att.loop.attempt : 0;
+    const attemptNumber = Number.isInteger(att.attempt_number) ? att.attempt_number : 0;
+    const revision = loopAttempt > 1 ? loopAttempt : attemptNumber;
+    return revision > 1 ? revision : 0;
+  }
+
+  function stepStateKey(node) {
+    const status = typeof node?.status === "string" ? node.status : "";
+    if (status === "waiting" && nodeAttempt(node).waiting_for_human_since) return "waitingForYou";
+    return Object.hasOwn(STEP_META, status) ? status : "unknown";
+  }
+
+  /* Progress of a run: finished steps over the steps of its bound-version graph. Skipped steps count as finished, a failed
+     step is terminal so it counts too, and child nodes roll up into their parent's subtree. `priorFinished` is the set of step
+     ids the caller has already seen finished for this run, so a review-loop re-run never lowers the count. */
+  function summarizeRunProgress(data, priorFinished, priorStartMs) {
+    if (!hasRenderableGraph(data)) return null;
+    const nodes = data.graph.nodes.filter((n) => n && typeof n === "object" && typeof n.id === "string");
+    const byId = new Map(nodes.map((n) => [n.id, n]));
+    const parentOf = (n) => (typeof n.parent_node_id === "string" && n.parent_node_id !== n.id && byId.has(n.parent_node_id) ? n.parent_node_id : null);
+    const children = new Map();
+    for (const n of nodes) {
+      const parent = parentOf(n);
+      if (parent) children.set(parent, [...(children.get(parent) || []), n]);
+    }
+    const subtreeOf = (n, seen = new Set()) => {
+      if (seen.has(n.id)) return [];
+      seen.add(n.id);
+      return [n, ...(children.get(n.id) || []).flatMap((c) => subtreeOf(c, seen))];
+    };
+    const checkedMs = parseTimeMs(data.checked_at);
+    const prior = priorFinished instanceof Set ? priorFinished : new Set();
+    const finishedIds = new Set(prior);
+    const steps = [];
+    for (const n of nodes) {
+      if (parentOf(n)) continue;
+      const subtree = subtreeOf(n);
+      const subFinished = subtree.filter((m) => FINISHED_NODE_STATES.has(m.status)).length;
+      const own = stepStateKey(n);
+      const allDone = subFinished === subtree.length;
+      /* A parent whose own attempt ended while children are still unfinished is still running. */
+      const stateKey = FINISHED_NODE_STATES.has(n.status) && !allDone ? "running" : own;
+      const revision = nodeRevision(n);
+      if (allDone || revision > 1) finishedIds.add(n.id);
+      const att = nodeAttempt(n);
+      const startMs = parseTimeMs(att.started_at);
+      const endMs = FINISHED_NODE_STATES.has(n.status) ? parseTimeMs(att.completed_at) : checkedMs;
+      steps.push({
+        id: n.id,
+        stateKey,
+        revision,
+        finishedNow: allDone,
+        durationMs: startMs !== null && endMs !== null && endMs >= startMs ? endMs - startMs : null,
+        subtree: subtree.length > 1 ? { finished: subFinished, total: subtree.length } : null,
+      });
+    }
+    const total = steps.length;
+    const complete = total > 0 && steps.every((st) => st.finishedNow);
+    /* A step counted as finished only because an earlier attempt finished never fills the bar while work is still running. */
+    const finished = complete ? total : Math.min(steps.filter((st) => finishedIds.has(st.id)).length, Math.max(0, total - 1));
+    const allMs = nodes.flatMap((n) => [parseTimeMs(nodeAttempt(n).started_at)]).filter((v) => v !== null);
+    /* The run's own start when the snapshot carries it; otherwise the earliest node start seen so far, which a re-run never moves forward. */
+    const runStartMs = parseTimeMs(data.run && data.run.started_at);
+    const seenStarts = [...allMs, ...(typeof priorStartMs === "number" ? [priorStartMs] : [])];
+    const startMs = runStartMs !== null ? runStartMs : (seenStarts.length ? Math.min(...seenStarts) : null);
+    let endMs = checkedMs;
+    if (complete || data.state === "ended") {
+      const ends = nodes.flatMap((n) => [parseTimeMs(nodeAttempt(n).completed_at)]).filter((v) => v !== null);
+      endMs = ends.length ? Math.max(...ends) : null;
+    }
+    const active = steps.map((st, index) => ({ ...st, number: index + 1 })).filter((st) => ["running", "waiting", "waitingForYou", "needs_attention"].includes(st.stateKey));
+    return {
+      total,
+      finished,
+      steps,
+      active,
+      finishedIds,
+      startMs,
+      complete,
+      elapsedMs: startMs !== null && endMs !== null && endMs >= startMs ? endMs - startMs : null,
+    };
+  }
+
+  function formatRunDuration(ms) {
+    if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0) return null;
+    const totalSeconds = Math.round(ms / 1000);
+    const hours = Math.floor(totalSeconds / 3600);
+    const minutes = Math.floor((totalSeconds % 3600) / 60);
+    const seconds = totalSeconds % 60;
+    if (hours > 0) return minutes ? T.clock_join(T.duration_hours(hours), T.duration_minutes(minutes)) : T.duration_hours(hours);
+    if (minutes > 0) return seconds ? T.clock_join(T.duration_minutes(minutes), T.duration_seconds(seconds)) : T.duration_minutes(minutes);
+    return T.duration_seconds(seconds);
+  }
+
+  /* "6h ago": the age of an instant relative to the snapshot's own check time (never the client's clock). */
+  function formatAge(thenIso, nowIso) {
+    const then = parseTimeMs(thenIso);
+    const now = parseTimeMs(nowIso);
+    if (then === null || now === null) return null;
+    return T.overview_ago(formatRunDuration(Math.max(0, now - then)));
+  }
+
+  const FINISHED_DISPOSITIONS = freezeSet(["settled", "cleared", "discarded"]);
+
+  /* Splits the admitted inputs into what is still to run (queue order) and what finished (newest first). */
+  function splitQueueEntries(entries) {
+    const rows = Array.isArray(entries) ? entries.filter((e) => e && typeof e === "object") : [];
+    const open = rows.filter((e) => !FINISHED_DISPOSITIONS.has(e.disposition)).sort((a, b) => (a.queue_position ?? 0) - (b.queue_position ?? 0));
+    const stamp = (e) => parseTimeMs(e.finished_at) ?? parseTimeMs(e.accepted_at) ?? 0;
+    const done = rows.filter((e) => FINISHED_DISPOSITIONS.has(e.disposition)).sort((a, b) => stamp(b) - stamp(a) || (b.queue_position ?? 0) - (a.queue_position ?? 0));
+    return { open, done };
+  }
+
   root.FactoryViewerSafe = Object.freeze({
     VALID_ID,
     VALID_VERSION,
@@ -1608,6 +1810,7 @@
     T,
     VIEW_LABELS,
     STATUS_META,
+    STEP_META,
     ABSENCE_META,
     STALE_META,
     LIVE_POLL_INTERVAL_MS,
@@ -1647,5 +1850,9 @@
     planKeyedDiff,
     shouldRefetchNodeOutput,
     resolveFinishedOutputAnnouncement,
+    summarizeRunProgress,
+    formatRunDuration,
+    formatAge,
+    splitQueueEntries,
   });
 })(typeof globalThis !== "undefined" ? globalThis : this);

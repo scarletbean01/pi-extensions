@@ -238,7 +238,7 @@ export function liveSnapshot(
       const baseFields = {
         ...base,
         state: outcome.terminal ? "ended" : "running",
-        run: { run_id: attempt.task_id, attempt_id: attempt.attempt_id, bound_version: attempt.bound_version },
+        run: { run_id: attempt.task_id, attempt_id: attempt.attempt_id, bound_version: attempt.bound_version, ...(attempt.release_authorized_at ? { started_at: attempt.release_authorized_at } : {}) },
         graph,
         outcome: outcome.state,
         settlement: attempt.settlement?.execution_settlement.state ?? "unsettled",
@@ -294,7 +294,7 @@ export function liveSnapshot(
       ...base,
       state: "ended",
       ...endedHeadExtras(head_status, head, baseReason),
-      run: { run_id: ended.task_id, attempt_id: ended.attempt_id, bound_version: ended.bound_version },
+      run: { run_id: ended.task_id, attempt_id: ended.attempt_id, bound_version: ended.bound_version, ...(ended.release_authorized_at ? { started_at: ended.release_authorized_at } : {}) },
       graph: {
         evidence: "not applicable" as const,
         absence: "not applicable" as const,

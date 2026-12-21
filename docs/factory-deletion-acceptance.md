@@ -55,6 +55,7 @@ node factory/viewer/cli.ts
 
 - [ ] **Sidebar `Deleted` section:** Verify `alpha` is absent from the main **Factories** list and appears inside a collapsed `Deleted (1)` `<details>` section. Expand `Deleted (1)` and click `alpha`.
 - [ ] **Deleted banner and read-only views:** Visit **Inspect**, **Queue**, **Receipts**, **Requests**, and **Proposals** for `alpha`. Verify each view loads its retained history with a visible **Deleted** banner showing the deletion timestamp (and managing session).
+- [ ] **Overview:** Selecting `alpha` opens its **Overview**. Verify it says `Permanently retired`, shows the Deleted banner, and shows no step row, progress bar, queue head or Up next timeline.
 - [ ] **Live Graph:** Open **Live Graph** for `alpha`. Verify it shows a `Deleted` state and **never** implies `idle`, `waiting`, or `running`.
 - [ ] **Read-only guarantee:** Confirm no mutating controls appear anywhere in the UI and no writes or migrations occur.
 
