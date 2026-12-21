@@ -1030,3 +1030,29 @@ test("codex invocation delivers pinned factory knowledge index path without boot
 		assert.ok(userPrompt.includes(`Factory knowledge index: ${expectedIndex}`));
 	});
 });
+
+test("codex delegate prompt names no bootstrap_* tool for a structured-review decision in a collaborative run", () => {
+	withTempDirs(({ sessionDir, cwd }) => {
+		const config = makeConfig({
+			instance_id: "a1-review", node_id: "review", attempt_id: "a1-review", sessionDir, cwd,
+			collaboration_mode: "collaborative",
+			roster: [
+				{ instance_id: "a1-build", node_id: "build", persona_name: "delegate", sub_task: "Build it" },
+				{ instance_id: "a1-review", node_id: "review", persona_name: "delegate", sub_task: "Review it" },
+			],
+			review_plan: {
+				version: 1,
+				loops: [{
+					id: "loop-1", target: "a1-build", reviewer: "a1-review", field: "verdict", approve: "approve", reject: "reject",
+					on_reject: "a1-build", max_revisions: 2, members: ["a1-build", "a1-review"], resume_mode: "clean_slate", structured_review: true,
+				}],
+			},
+		});
+		const context = makeContext({}, sessionDir);
+		context.delegateInputs!.taskInput.roster = config.roster!;
+		const inv = codexDelegateAdapter.buildInvocation(config, context);
+		const text = JSON.stringify(inv);
+		assert.match(text, /coordination happens through your final result/);
+		assert.doesNotMatch(text, /bootstrap_[a-z_]+/);
+	});
+});
