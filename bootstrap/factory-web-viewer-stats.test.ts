@@ -262,3 +262,21 @@ test("A single settled input draws its date under the point, and Runs settled wi
 	assert.match(text(tileNamed(app, "Outcomes recorded")), /Can't confirm/);
 	app.dispose();
 });
+
+test("An unsorted series is ordered by settlement time (ties by input id) before the latest points are kept, and compact labels round non-integers", async (t) => {
+	const day = (d: number) => `2026-12-${String(d).padStart(2, "0")}T10:00:00.000Z`;
+	const app = await boot(t, healthy({
+		cycle_time_series: [
+			{ input_id: "in_b", settled_at: day(20), duration_ms: 2000 },
+			{ input_id: "in_a", settled_at: day(20), duration_ms: 3000 },
+			{ input_id: "in_c", settled_at: day(18), duration_ms: 1000 },
+		],
+		token_ledger: { available: true, totals: { input: 1234.5678, cache_read: 0, cache_write: 0, output: 99999.95 }, recorded_attempts: 1, usage_unavailable_count: 0, usage_unavailable_by_reason: {} },
+	}));
+	assert.match(charts(app)[0].getAttribute("aria-label")!, /settled from 2026-12-18 to 2026-12-20\. Latest 2\.0s/, "ordered, last tie-break by input id");
+	const rows = evidence(app).querySelectorAll("table").find((tb) => text(tb).includes("Data: cycle time per input"))!.querySelectorAll("tr").slice(1).map((r) => text(r).slice(0, 4));
+	assert.deepEqual(rows, ["in_c", "in_a", "in_b"]);
+	const labels = charts(app)[2].querySelectorAll("text").map(text);
+	assert.ok(labels.includes("1235") && labels.includes("100.0K"), labels.join(","));
+	app.dispose();
+});

@@ -4125,7 +4125,7 @@ function metricMissingNode(metric) {
 
 /* ---------- Stats: tiles, charts and chart data ---------- */
 
-/* Series colours are SVG presentation attributes (no style attribute, no new CSS): the dataviz categorical slots 1 to 4 and a neutral grey,
+/* Series colours are SVG presentation attributes (no style attribute, no new CSS): the dataviz categorical slot 1 and a neutral grey,
    validated for the white card surface; the labels and the Evidence data tables carry the identity of each mark as well. */
 const STATS_COLOURS = Object.freeze({ one: "#257de0", neutral: "#757575", ring: "#ffffff", grid: "#e0e0e0", axis: "#757575" });
 const STATS_TEXT_CLASS = "grey-text text-darken-3";
@@ -4218,13 +4218,15 @@ function statsEmptyBody(withheld, unconfirmed) {
 
 function statsCycleSeries(data) {
   const series = Array.isArray(data.cycle_time_series) ? data.cycle_time_series : [];
+  /* Oldest settlement first, ties by input id, so the latest-100 cut and the axis never depend on the payload's order. */
   return series.filter((point) => point && typeof point.input_id === "string" && typeof point.settled_at === "string"
-    && statsHasCount(point.duration_ms) && Number.isFinite(Date.parse(point.settled_at)));
+    && statsHasCount(point.duration_ms) && Number.isFinite(Date.parse(point.settled_at)))
+    .sort((a, b) => Date.parse(a.settled_at) - Date.parse(b.settled_at) || (a.input_id < b.input_id ? -1 : a.input_id > b.input_id ? 1 : 0));
 }
 
 /* Compact on-chart numbers (12.3M); the exact figure stays in the text list and the Evidence table. */
 function statsCompact(n) {
-  if (n < 10000) return String(n);
+  if (n < 10000) return String(Math.round(n));
   const units = [T.stats_compact_k, T.stats_compact_m, T.stats_compact_b];
   let value = n;
   let unit = 0;
