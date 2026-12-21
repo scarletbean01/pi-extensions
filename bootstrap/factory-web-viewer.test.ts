@@ -480,7 +480,7 @@ test("static assets are local and expose accessible view navigation with strict 
 	}
 	const html = await (await fetch(base)).text();
 	assert.match(html, /aria-label="Views"/);
-	assert.match(html, /Live Graph/);
+	assert.match(html, />Needs you</);
 });
 
 async function runCliViewer(env: Record<string, string>, t: test.TestContext, cwd: string = repoRoot): Promise<{

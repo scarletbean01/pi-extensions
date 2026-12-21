@@ -657,7 +657,7 @@ test("Materialize guard: every served shell and emitted class exists in material
 			appOverview.dispose();
 
 			// All 7 views + graph node selection
-			const app = bootShellApp(viewer.url, safeCode, appCode, "?factory=fac_1&view=live", async (url) => jsonResp(200, fixtures[url] ?? {}));
+			const app = bootShellApp(viewer.url, safeCode, appCode, "?factory=fac_1&view=graph", async (url) => jsonResp(200, fixtures[url] ?? {}));
 			await flushMicrotasks();
 			for (const c of app.collectRenderedClasses()) usedClasses.add(c);
 			const nodeLeft = app.content.querySelectorAll("g").find((g) => g.getAttribute("data-node-id") === "left");
@@ -667,13 +667,13 @@ test("Materialize guard: every served shell and emitted class exists in material
 			}
 			for (const c of app.collectRenderedClasses()) usedClasses.add(c);
 
-			for (const viewName of ["factories", "inspect", "queue", "requests", "proposals", "metrics"]) {
-				const tab = app.viewsNav.querySelectorAll("[data-view]").find((el) => el.getAttribute("data-view") === viewName)!;
+			for (const viewName of ["factories", "definition", "work", "needs-you", "stats"]) {
+				const tab = app.body.querySelectorAll("[data-view]").find((el) => el.getAttribute("data-view") === viewName)!;
 				for (const fn of tab.listeners.get("click") ?? []) fn({ button: 0, preventDefault() {} });
 				await flushMicrotasks();
 				for (const c of app.collectRenderedClasses()) usedClasses.add(c);
 			}
-			const appRec = bootShellApp(viewer.url, safeCode, appCode, "?factory=fac_1&view=receipts&reference=ref-1", async (url) => jsonResp(200, fixtures[url] ?? {}));
+			const appRec = bootShellApp(viewer.url, safeCode, appCode, "?factory=fac_1&view=work&reference=ref-1", async (url) => jsonResp(200, fixtures[url] ?? {}));
 			await flushMicrotasks();
 			for (const c of appRec.collectRenderedClasses()) usedClasses.add(c);
 
@@ -775,17 +775,24 @@ test("Shell behaviour: tab hrefs, unavailable tabs, .active/aria-current/indicat
 			const appNoFac = bootShellApp(viewer.url, safeCode, appCode, "?view=factories", apiHandler);
 			await flushMicrotasks();
 			const getTab = (app: ReturnType<typeof bootShellApp>, view: string) =>
-				app.viewsNav.querySelectorAll("[data-view]").find((el) => el.getAttribute("data-view") === view)!;
+				app.body.querySelectorAll("[data-view]").find((el) => el.getAttribute("data-view") === view)!;
 
+			// The factories list is not a tab: its heading link in the sidebar is the way back to it, and it is always available.
 			const facTab0 = getTab(appNoFac, "factories");
 			assert.equal(facTab0.getAttribute("href"), "/?view=factories");
-			assert.equal(facTab0.classList.contains("active"), true);
 			assert.equal(facTab0.getAttribute("aria-current"), "page");
 			assert.equal(facTab0.hasAttribute("aria-disabled"), false);
+			assert.equal(facTab0.textContent, "Factories");
 			assert.equal(appNoFac.tabIndicator.style.left, "0px");
-			assert.equal(appNoFac.tabIndicator.style.width, "100px");
+			assert.equal(appNoFac.tabIndicator.style.width, "0px", "no tab is current on the factories list, so the indicator is hidden");
 
-			for (const view of ["live", "inspect", "queue", "receipts", "requests", "proposals", "metrics"]) {
+			// Exactly five tabs plus the secondary Definition link, with their plain names
+			const tabLis = appNoFac.tabsList.children.filter((c: any) => c.classList?.contains("tab"));
+			assert.deepEqual(tabLis.map((li: any) => li.children[0].textContent), ["Overview", "Graph", "Work", "Needs you", "Stats"]);
+			assert.equal(getTab(appNoFac, "definition").textContent, "Definition");
+			assert.equal(appNoFac.tabsList.querySelectorAll("[data-view]").length, 5, "Definition is not one of the tabs");
+
+			for (const view of ["overview", "graph", "work", "needs-you", "stats", "definition"]) {
 				const tEl = getTab(appNoFac, view);
 				assert.equal(tEl.hasAttribute("href"), false, `Unavailable ${view} tab must have no href`);
 				assert.equal(tEl.getAttribute("aria-disabled"), "true", `Unavailable ${view} tab must carry aria-disabled="true"`);
@@ -798,7 +805,7 @@ test("Shell behaviour: tab hrefs, unavailable tabs, .active/aria-current/indicat
 			// Plain click on unavailable tab must not navigate or fetch
 			const beforeCount = fetchedUrls.length;
 			let preventedUnavailable = false;
-			for (const fn of getTab(appNoFac, "live").listeners.get("click") ?? []) {
+			for (const fn of getTab(appNoFac, "graph").listeners.get("click") ?? []) {
 				fn({ button: 0, preventDefault() { preventedUnavailable = true; } });
 			}
 			await flushMicrotasks();
@@ -807,38 +814,43 @@ test("Shell behaviour: tab hrefs, unavailable tabs, .active/aria-current/indicat
 			assert.equal(appNoFac.pushHistory.length, 0);
 			assert.equal(fetchedUrls.length, beforeCount);
 
-			// 2. Tab hrefs per view, including filter=all and receipt reference
-			const app = bootShellApp(viewer.url, safeCode, appCode, "?factory=fac_1&view=queue&filter=all", apiHandler);
+			// 2. Tab hrefs per view, including filter=all on Work
+			const app = bootShellApp(viewer.url, safeCode, appCode, "?factory=fac_1&view=work&filter=all", apiHandler);
 			await flushMicrotasks();
 			assert.equal(getTab(app, "factories").getAttribute("href"), "/?factory=fac_1&view=factories");
-			assert.equal(getTab(app, "live").getAttribute("href"), "/?factory=fac_1&view=live");
-			assert.equal(getTab(app, "inspect").getAttribute("href"), "/?factory=fac_1&view=inspect");
-			assert.equal(getTab(app, "queue").getAttribute("href"), "/?factory=fac_1&view=queue&filter=all");
-			assert.equal(getTab(app, "receipts").getAttribute("href"), "/?factory=fac_1&view=receipts");
-			assert.equal(getTab(app, "requests").getAttribute("href"), "/?factory=fac_1&view=requests");
-			assert.equal(getTab(app, "proposals").getAttribute("href"), "/?factory=fac_1&view=proposals");
+			assert.equal(getTab(app, "overview").getAttribute("href"), "/?factory=fac_1&view=overview");
+			assert.equal(getTab(app, "graph").getAttribute("href"), "/?factory=fac_1&view=graph");
+			assert.equal(getTab(app, "work").getAttribute("href"), "/?factory=fac_1&view=work&filter=all");
+			assert.equal(getTab(app, "needs-you").getAttribute("href"), "/?factory=fac_1&view=needs-you");
+			assert.equal(getTab(app, "stats").getAttribute("href"), "/?factory=fac_1&view=stats");
+			assert.equal(getTab(app, "definition").getAttribute("href"), "/?factory=fac_1&view=definition");
+			assert.equal(getTab(app, "definition").hasAttribute("aria-disabled"), false);
 
 			// .active and aria-current follow the view; indicator tracks active tab & resize
-			assert.equal(getTab(app, "queue").classList.contains("active"), true);
-			assert.equal(getTab(app, "queue").getAttribute("aria-current"), "page");
-			assert.equal(getTab(app, "live").classList.contains("active"), false);
-			assert.equal(getTab(app, "live").hasAttribute("aria-current"), false);
-			assert.equal(app.tabIndicator.style.left, "440px");
-			assert.equal(app.tabIndicator.style.width, "120px");
+			assert.equal(getTab(app, "work").classList.contains("active"), true);
+			assert.equal(getTab(app, "work").getAttribute("aria-current"), "page");
+			assert.equal(getTab(app, "graph").classList.contains("active"), false);
+			assert.equal(getTab(app, "graph").hasAttribute("aria-current"), false);
+			assert.equal(app.tabIndicator.style.left, "220px");
+			assert.equal(app.tabIndicator.style.width, "110px");
 
 			app.triggerResize(false, 80);
-			assert.equal(app.tabIndicator.style.left, "360px");
+			assert.equal(app.tabIndicator.style.left, "180px");
 			assert.equal(app.tabIndicator.style.width, "80px");
 
-			// Receipt reference reflected in receipts tab href
-			const appRec = bootShellApp(viewer.url, safeCode, appCode, "?factory=fac_1&view=receipts&reference=ref%3A1", apiHandler);
+			// Definition is current without moving the indicator onto a tab
+			const appDef = bootShellApp(viewer.url, safeCode, appCode, "?factory=fac_1&view=definition", apiHandler);
 			await flushMicrotasks();
-			assert.equal(getTab(appRec, "receipts").getAttribute("href"), "/?factory=fac_1&view=receipts&reference=ref%3A1");
-			assert.equal(getTab(appRec, "receipts").classList.contains("active"), true);
-			assert.equal(getTab(appRec, "receipts").getAttribute("aria-current"), "page");
+			assert.equal(getTab(appDef, "definition").getAttribute("aria-current"), "page");
+			assert.equal(getTab(appDef, "definition").classList.contains("active"), true);
+			assert.equal(appDef.tabIndicator.style.width, "0px");
 
 			// 3. Plain vs modified and middle clicks on an available tab
-			const requestsTab = getTab(appRec, "requests");
+			const appRec = bootShellApp(viewer.url, safeCode, appCode, "?factory=fac_1&view=work&reference=ref%3A1", apiHandler);
+			await flushMicrotasks();
+			assert.equal(getTab(appRec, "work").getAttribute("href"), "/?factory=fac_1&view=work&filter=open", "the Work tab opens the plain list, without the deep-linked receipt");
+			assert.equal(getTab(appRec, "work").classList.contains("active"), true);
+			const needsTab = getTab(appRec, "needs-you");
 			for (const modEvent of [
 				{ button: 0, ctrlKey: true },
 				{ button: 0, metaKey: true },
@@ -848,35 +860,35 @@ test("Shell behaviour: tab hrefs, unavailable tabs, .active/aria-current/indicat
 			]) {
 				let modPrevented = false;
 				const pushesBefore = appRec.pushHistory.length;
-				for (const fn of requestsTab.listeners.get("click") ?? []) {
+				for (const fn of needsTab.listeners.get("click") ?? []) {
 					fn({ ...modEvent, preventDefault() { modPrevented = true; } });
 				}
 				await flushMicrotasks();
 				assert.equal(modPrevented, false, `Modified/middle click ${JSON.stringify(modEvent)} must fall through without preventDefault`);
 				assert.equal(appRec.pushHistory.length, pushesBefore, `Modified/middle click ${JSON.stringify(modEvent)} must not pushState`);
-				assert.equal(getTab(appRec, "receipts").classList.contains("active"), true);
+				assert.equal(getTab(appRec, "work").classList.contains("active"), true);
 			}
 
 			// Plain click navigates in-page and moves .active, aria-current, and indicator
 			let plainPrevented = false;
-			for (const fn of requestsTab.listeners.get("click") ?? []) {
+			for (const fn of needsTab.listeners.get("click") ?? []) {
 				fn({ button: 0, preventDefault() { plainPrevented = true; } });
 			}
 			await flushMicrotasks();
 			assert.equal(plainPrevented, true);
-			assert.equal(appRec.locationObj.search, "?factory=fac_1&view=requests");
-			assert.equal(requestsTab.classList.contains("active"), true);
-			assert.equal(requestsTab.getAttribute("aria-current"), "page");
-			assert.equal(getTab(appRec, "receipts").classList.contains("active"), false);
-			assert.equal(getTab(appRec, "receipts").hasAttribute("aria-current"), false);
-			assert.equal(appRec.tabIndicator.style.left, "660px");
+			assert.equal(appRec.locationObj.search, "?factory=fac_1&view=needs-you");
+			assert.equal(needsTab.classList.contains("active"), true);
+			assert.equal(needsTab.getAttribute("aria-current"), "page");
+			assert.equal(getTab(appRec, "work").classList.contains("active"), false);
+			assert.equal(getTab(appRec, "work").hasAttribute("aria-current"), false);
+			assert.equal(appRec.tabIndicator.style.left, "330px");
 
 			// popstate also updates active tab & indicator
-			appRec.dispatchWindowPopstate("?factory=fac_1&view=proposals");
+			appRec.dispatchWindowPopstate("?factory=fac_1&view=stats");
 			await flushMicrotasks();
-			assert.equal(getTab(appRec, "proposals").classList.contains("active"), true);
-			assert.equal(getTab(appRec, "proposals").getAttribute("aria-current"), "page");
-			assert.equal(appRec.tabIndicator.style.left, "770px");
+			assert.equal(getTab(appRec, "stats").classList.contains("active"), true);
+			assert.equal(getTab(appRec, "stats").getAttribute("aria-current"), "page");
+			assert.equal(appRec.tabIndicator.style.left, "440px");
 
 			// 4. Narrow drawer closed state is inert/not focusable; open focuses inside, Escape restores focus
 			const appNarrow = bootShellApp(viewer.url, safeCode, appCode, "?view=factories", apiHandler, { narrow: true });
@@ -937,7 +949,7 @@ test("Shell behaviour: tab hrefs, unavailable tabs, .active/aria-current/indicat
 			assert.equal(errEl.classList.contains("text-darken-4"), true);
 			assert.equal(errEl.getAttribute("role"), "alert");
 			const errChip = errEl.querySelector(".chip");
-			assert.ok(errChip && errChip.tagName === "span", "Sidebar error must render span.chip");
+			assert.ok(errChip && errChip.tagName === "SPAN", "Sidebar error must render span.chip");
 			assert.equal(errChip.classList.contains("red"), true);
 			assert.equal(errChip.classList.contains("lighten-5"), true);
 			assert.equal(errChip.classList.contains("red-text"), true);
@@ -955,7 +967,7 @@ test("Shell behaviour: tab hrefs, unavailable tabs, .active/aria-current/indicat
 			const fallbackErrEl = appSidebarErr.factoriesList.querySelector(".red");
 			assert.ok(fallbackErrEl);
 			const fallbackChip = fallbackErrEl.querySelector(".chip");
-			assert.ok(fallbackChip && fallbackChip.tagName === "span");
+			assert.ok(fallbackChip && fallbackChip.tagName === "SPAN");
 			assert.match(fallbackChip.textContent, /! HTTP 500/);
 			const strongEl = fallbackErrEl.querySelector("strong");
 			assert.ok(strongEl);
@@ -966,10 +978,10 @@ test("Shell behaviour: tab hrefs, unavailable tabs, .active/aria-current/indicat
 			assert.match(fallbackReason.textContent, /Upstream blank/);
 
 			// 6. updateChrome removes stale href and marks unavailable if safeHref rejects href
-			const appRejectedHref = bootShellApp(viewer.url, safeCode, appCode, "?factory=fac_1&view=live", apiHandler);
+			const appRejectedHref = bootShellApp(viewer.url, safeCode, appCode, "?factory=fac_1&view=graph", apiHandler);
 			await flushMicrotasks();
-			const liveTabBefore = getTab(appRejectedHref, "live");
-			assert.equal(liveTabBefore.getAttribute("href"), "/?factory=fac_1&view=live");
+			const liveTabBefore = getTab(appRejectedHref, "graph");
+			assert.equal(liveTabBefore.getAttribute("href"), "/?factory=fac_1&view=graph");
 			assert.equal(liveTabBefore.hasAttribute("aria-disabled"), false);
 			appRejectedHref.context.location.origin = "null";
 			appRejectedHref.context.updateChrome();
@@ -1153,7 +1165,7 @@ test("Materialize Slice 2 components: chips, card-panel banners, cards, dl.row f
 			assert.ok(sidebarDetails.querySelector(".collapsible-body"));
 
 			// 2. Live Graph: card-panel banners (including Stale), dl.row + div.col s12 m6 l4, node selection & collapsible details
-			const appLive = bootShellApp(viewer.url, safeCode, appCode, "?factory=fac_1&view=live", async (url) => jsonResp(200, fixtures[url] ?? {}));
+			const appLive = bootShellApp(viewer.url, safeCode, appCode, "?factory=fac_1&view=graph", async (url) => jsonResp(200, fixtures[url] ?? {}));
 			await flushMicrotasks();
 			const liveLead = appLive.content.querySelector("dl");
 			assert.ok(liveLead && liveLead.classList.contains("row"), "Live Graph leads with a plain dl.row summary");
@@ -1192,14 +1204,14 @@ test("Materialize Slice 2 components: chips, card-panel banners, cards, dl.row f
 			appLive.dispose();
 
 			// Deleted banner uses card-panel + toneClasses("deleted" -> muted)
-			const appDel = bootShellApp(viewer.url, safeCode, appCode, "?factory=fac_del&view=live", async (url) => jsonResp(200, fixtures[url] ?? {}));
+			const appDel = bootShellApp(viewer.url, safeCode, appCode, "?factory=fac_del&view=graph", async (url) => jsonResp(200, fixtures[url] ?? {}));
 			await flushMicrotasks();
 			const delPanel = appDel.content.querySelectorAll(".card-panel").find((el) => el.textContent.includes("⊗ Deleted"));
 			assert.ok(delPanel && delPanel.classList.contains("grey") && delPanel.classList.contains("lighten-3"));
 			appDel.dispose();
 
 			// 3. Inspect: input-field with static active label, select.browser-default, collection link list, collapsible accordions
-			const appIns = bootShellApp(viewer.url, safeCode, appCode, "?factory=fac_1&view=inspect", async (url) => jsonResp(200, fixtures[url] ?? {}));
+			const appIns = bootShellApp(viewer.url, safeCode, appCode, "?factory=fac_1&view=definition", async (url) => jsonResp(200, fixtures[url] ?? {}));
 			await flushMicrotasks();
 			const insSelect = appIns.content.querySelector("#inspect-version-select");
 			assert.ok(insSelect && insSelect.classList.contains("browser-default"));
@@ -1210,9 +1222,10 @@ test("Materialize Slice 2 components: chips, card-panel banners, cards, dl.row f
 			assert.ok(appIns.content.querySelectorAll(".collapsible").length >= 2);
 
 			// 4. Queue: pressed filter is btn with aria-pressed="true", unpressed is btn-flat with aria-pressed="false"
-			const appQueue = bootShellApp(viewer.url, safeCode, appCode, "?factory=fac_1&view=queue&filter=open", async (url) => jsonResp(200, fixtures[url] ?? {}));
+			const appQueue = bootShellApp(viewer.url, safeCode, appCode, "?factory=fac_1&view=work&filter=open", async (url) => jsonResp(200, fixtures[url] ?? {}));
 			await flushMicrotasks();
-			const qBtns = appQueue.content.querySelectorAll("button");
+			const filterButtons = () => appQueue.content.querySelectorAll("button").filter((b) => b.hasAttribute("aria-pressed"));
+			const qBtns = filterButtons();
 			assert.equal(qBtns.length, 2);
 			assert.equal(qBtns[0].classList.contains("btn"), true);
 			assert.equal(qBtns[0].classList.contains("teal"), true);
@@ -1222,14 +1235,14 @@ test("Materialize Slice 2 components: chips, card-panel banners, cards, dl.row f
 
 			for (const fn of qBtns[1].listeners.get("click") ?? []) fn({});
 			await flushMicrotasks();
-			const qBtnsAll = appQueue.content.querySelectorAll("button");
+			const qBtnsAll = filterButtons();
 			assert.equal(qBtnsAll[0].classList.contains("btn-flat"), true);
 			assert.equal(qBtnsAll[0].getAttribute("aria-pressed"), "false");
 			assert.equal(qBtnsAll[1].classList.contains("btn"), true);
 			assert.equal(qBtnsAll[1].getAttribute("aria-pressed"), "true");
 
-			// 5. Receipts: input-field with static active label + btn submit
-			const appRec = bootShellApp(viewer.url, safeCode, appCode, "?factory=fac_1&view=receipts&reference=ref-1", async (url) => jsonResp(200, fixtures[url] ?? {}));
+			// 5. Work receipt: row opened by a deep link, input-field lookup with static active label + btn submit
+			const appRec = bootShellApp(viewer.url, safeCode, appCode, "?factory=fac_1&view=work&reference=ref-1", async (url) => jsonResp(200, fixtures[url] ?? {}));
 			await flushMicrotasks();
 			const recInput = appRec.content.querySelector("#receipt-ref-input");
 			assert.ok(recInput && (recInput.parentNode as FakeElement).classList.contains("input-field"));
@@ -1239,7 +1252,7 @@ test("Materialize Slice 2 components: chips, card-panel banners, cards, dl.row f
 			assert.ok(uncertainAttemptBanner && uncertainAttemptBanner.classList.contains("amber") && uncertainAttemptBanner.classList.contains("lighten-5"));
 
 			// 6. Requests: card / card-content / card-title, collection choices, collapsible accordion
-			const appReq = bootShellApp(viewer.url, safeCode, appCode, "?factory=fac_1&view=requests", async (url) => jsonResp(200, fixtures[url] ?? {}));
+			const appReq = bootShellApp(viewer.url, safeCode, appCode, "?factory=fac_1&view=needs-you", async (url) => jsonResp(200, fixtures[url] ?? {}));
 			await flushMicrotasks();
 			const reqArticle = appReq.content.querySelector("article");
 			assert.ok(reqArticle && reqArticle.classList.contains("card"));
@@ -1249,7 +1262,7 @@ test("Materialize Slice 2 components: chips, card-panel banners, cards, dl.row f
 			assert.ok(reqArticle.querySelector(".collapsible-body"));
 
 			// 7. Proposals: card-panel banners, striped highlight table, chips
-			const appProp = bootShellApp(viewer.url, safeCode, appCode, "?factory=fac_1&view=proposals", async (url) => jsonResp(200, fixtures[url] ?? {}));
+			const appProp = bootShellApp(viewer.url, safeCode, appCode, "?factory=fac_1&view=needs-you", async (url) => jsonResp(200, fixtures[url] ?? {}));
 			await flushMicrotasks();
 			assert.ok(appProp.content.querySelectorAll(".card-panel").length >= 2);
 			assert.ok(appProp.content.querySelector("table")?.classList.contains("highlight"));
@@ -1448,12 +1461,12 @@ test("Slice 3: every .chip and .card-panel across all seven views carries a tone
 			for (const [label, search] of [
 				["factories", "?view=factories"],
 				["overview", "?factory=fac_1"],
-				["live", "?factory=fac_1&view=live"],
-				["inspect", "?factory=fac_1&view=inspect"],
-				["queue", "?factory=fac_1&view=queue&filter=open"],
-				["receipts", "?factory=fac_1&view=receipts&reference=ref-1"],
-				["requests", "?factory=fac_1&view=requests"],
-				["proposals", "?factory=fac_1&view=proposals"],
+				["live", "?factory=fac_1&view=graph"],
+				["inspect", "?factory=fac_1&view=definition"],
+				["queue", "?factory=fac_1&view=work&filter=open"],
+				["receipts", "?factory=fac_1&view=work&reference=ref-1"],
+				["requests", "?factory=fac_1&view=needs-you"],
+				["proposals", "?factory=fac_1&view=needs-you"],
 			] as const) {
 				const app = bootShellApp(viewer.url, safeCode, appCode, search, async (url) => jsonResp(200, (url.endsWith("queue?filter=all") ? fixtures[url.replace("all", "open")] : fixtures[url]) ?? {}));
 				await flushMicrotasks();
@@ -1472,12 +1485,12 @@ test("Slice 3: every .chip and .card-panel across all seven views carries a tone
 			}
 
 			// 2. Regression C.1: no "None" added for empty dependencies/choices; join retains trailing " — "
-			const appIns = bootShellApp(viewer.url, safeCode, appCode, "?factory=fac_1&view=inspect", async (url) => jsonResp(200, fixtures[url] ?? {}));
+			const appIns = bootShellApp(viewer.url, safeCode, appCode, "?factory=fac_1&view=definition", async (url) => jsonResp(200, fixtures[url] ?? {}));
 			await flushMicrotasks();
 			assert.equal(appIns.content.textContent.includes("None"), false, "Empty dependencies must not render 'None'");
 			assert.equal(appIns.content.textContent.includes("policy: all_success — "), true, "Join policy must keep trailing ' — '");
 
-			const appReq = bootShellApp(viewer.url, safeCode, appCode, "?factory=fac_1&view=requests", async (url) => jsonResp(200, fixtures[url] ?? {}));
+			const appReq = bootShellApp(viewer.url, safeCode, appCode, "?factory=fac_1&view=needs-you", async (url) => jsonResp(200, fixtures[url] ?? {}));
 			await flushMicrotasks();
 			assert.equal(appReq.content.textContent.includes("None"), false, "Empty choices must not render 'None'");
 
@@ -1500,7 +1513,7 @@ test("Slice 3: every .chip and .card-panel across all seven views carries a tone
 			assert.ok(missingKindRowTh);
 			assert.equal(missingKindRowTh.textContent, "? Unknown (not provided)", "Missing item.kind must render '? Unknown (not provided)' without appending item.label");
 
-			const appProp = bootShellApp(viewer.url, safeCode, appCode, "?factory=fac_1&view=proposals", async (url) => jsonResp(200, fixtures[url] ?? {}));
+			const appProp = bootShellApp(viewer.url, safeCode, appCode, "?factory=fac_1&view=needs-you", async (url) => jsonResp(200, fixtures[url] ?? {}));
 			await flushMicrotasks();
 			const propTable = appProp.content.querySelector("table");
 			assert.ok(propTable, "Proposals table must render");
@@ -1569,14 +1582,14 @@ test("Plain labels lead every view, with identifiers and evidence under a closed
 			const viewDetails = (root: FakeElement) => root.querySelectorAll("details").filter((d) => d.querySelector("summary")?.textContent === "Details");
 			const isOpen = (d: FakeElement) => d.open || d.hasAttribute("open");
 			const assertNativeDetails = (d: FakeElement, label: string) => {
-				assert.equal(d.tagName, "details", `${label}: Details must be a native <details>`);
+				assert.equal(d.tagName, "DETAILS", `${label}: Details must be a native <details>`);
 				assert.equal(d.querySelector("summary")?.textContent, "Details", `${label}: summary reads Details`);
-				assert.ok(collectAllElements(d).some((c) => c.tagName === "h4"), `${label}: Details carries a real heading`);
-				assert.equal(d.querySelectorAll("button, input, select, a[href]").some((c) => c.tagName !== "a"), false, `${label}: Details adds no controls`);
+				assert.ok(collectAllElements(d).some((c) => c.tagName === "H4"), `${label}: Details carries a real heading`);
+				assert.equal(d.querySelectorAll("button, input, select, a[href]").some((c) => c.tagName !== "A"), false, `${label}: Details adds no controls`);
 			};
 
 			// Live Graph
-			const live = await boot("?factory=fac_1&view=live", { "/api/factories/fac_1/live": liveBase() });
+			const live = await boot("?factory=fac_1&view=graph", { "/api/factories/fac_1/live": liveBase() });
 			assert.match(live.content.textContent, /Running v2/);
 			assert.match(live.content.textContent, /Finished cleanly/);
 			assert.match(live.content.textContent, /\(Glossary: Factory definition version\)/);
@@ -1589,13 +1602,13 @@ test("Plain labels lead every view, with identifiers and evidence under a closed
 			assert.equal(live.content.textContent.slice(0, live.content.textContent.indexOf("Details")).includes("Execution settlement"), false, "evidence fields are not in the lead");
 
 			// Live: bound version differs, uncertain state, and unconfirmable result all open Details
-			const liveDiffers = await boot("?factory=fac_1&view=live", { "/api/factories/fac_1/live": liveBase({}, "v1") });
+			const liveDiffers = await boot("?factory=fac_1&view=graph", { "/api/factories/fac_1/live": liveBase({}, "v1") });
 			assert.match(liveDiffers.content.textContent, /Running v1 \(latest is v2\)/);
 			assert.equal(isOpen(viewDetails(liveDiffers.content)[0]), true, "differing bound version opens Details");
 			assert.ok(viewDetails(liveDiffers.content)[0].textContent.includes("differs from current v2"));
-			const liveUncertain = await boot("?factory=fac_1&view=live", { "/api/factories/fac_1/live": liveBase({ state: "uncertain", reason: "Damaged evidence" }) });
+			const liveUncertain = await boot("?factory=fac_1&view=graph", { "/api/factories/fac_1/live": liveBase({ state: "uncertain", reason: "Damaged evidence" }) });
 			assert.equal(isOpen(viewDetails(liveUncertain.content)[0]), true, "uncertain live evidence opens Details");
-			const liveNoResult = await boot("?factory=fac_1&view=live", { "/api/factories/fac_1/live": liveBase({ outcome: undefined, settlement: undefined }) });
+			const liveNoResult = await boot("?factory=fac_1&view=graph", { "/api/factories/fac_1/live": liveBase({ outcome: undefined, settlement: undefined }) });
 			assert.match(liveNoResult.content.textContent, /Can't confirm: data missing/);
 
 			// Live poll: same Details element, open state survives, auto-open fires once when trouble appears
@@ -1630,7 +1643,7 @@ test("Plain labels lead every view, with identifiers and evidence under a closed
 				operation_evidence: { attempts: { explanation: "none" }, admission: { explanation: "none" }, bound_versions: { explanation: "none" }, capacity: { explanation: "none" }, requests: { explanation: "none" }, proposals: { explanation: "none" }, attention: { explanation: "none" } },
 				...extra,
 			});
-			const inspect = await boot("?factory=fac_1&view=inspect", { "/api/factories/fac_1/inspect": inspectBase() });
+			const inspect = await boot("?factory=fac_1&view=definition", { "/api/factories/fac_1/inspect": inspectBase() });
 			const [inspectDetails] = viewDetails(inspect.content);
 			assertNativeDetails(inspectDetails, "inspect");
 			assert.equal(isOpen(inspectDetails), false);
@@ -1638,7 +1651,7 @@ test("Plain labels lead every view, with identifiers and evidence under a closed
 				assert.ok(inspectDetails.textContent.includes(legacy), `inspect Details keeps "${legacy}"`);
 			}
 			assert.match(inspect.content.textContent, /\(Glossary: Software factory\)/);
-			const inspectDamaged = await boot("?factory=fac_1&view=inspect", { "/api/factories/fac_1/inspect": inspectBase({ damaged_records: { count: 1, explanation: "A record is damaged", items: [{ scope: "version", version: "v1", absence: "evidence unavailable", explanation: "Damaged" }] } }) });
+			const inspectDamaged = await boot("?factory=fac_1&view=definition", { "/api/factories/fac_1/inspect": inspectBase({ damaged_records: { count: 1, explanation: "A record is damaged", items: [{ scope: "version", version: "v1", absence: "evidence unavailable", explanation: "Damaged" }] } }) });
 			assert.equal(isOpen(viewDetails(inspectDamaged.content)[0]), true, "damaged inspect records open Details");
 
 			// Queue
@@ -1649,7 +1662,7 @@ test("Plain labels lead every view, with identifiers and evidence under a closed
 				explanation: "Open queue",
 				entries: [{ queue_position: 1, reference: "ref-1", input_id: "in-1", bound_version: bound, disposition: "queued", disposition_explanation: "Waiting", uncertain: false, accepted_at: "t0", is_head: true, receipt_url: "/?factory=fac_1&view=receipts&reference=ref-1", ...extra }],
 			});
-			const queue = await boot("?factory=fac_1&view=queue", { "/api/factories/fac_1/queue?filter=open": queueBase("v2") });
+			const queue = await boot("?factory=fac_1&view=work", { "/api/factories/fac_1/queue?filter=open": queueBase("v2") });
 			const [queueDetails] = viewDetails(queue.content);
 			assertNativeDetails(queueDetails, "queue");
 			assert.equal(isOpen(queueDetails), false);
@@ -1657,9 +1670,9 @@ test("Plain labels lead every view, with identifiers and evidence under a closed
 			for (const legacy of ["Bound version", "Accepted at", "Uncertainty", "Submission reference"]) {
 				assert.ok(queueDetails.textContent.includes(legacy), `queue Details keeps "${legacy}"`);
 			}
-			const queueDiffers = await boot("?factory=fac_1&view=queue", { "/api/factories/fac_1/queue?filter=open": queueBase("v1") });
+			const queueDiffers = await boot("?factory=fac_1&view=work", { "/api/factories/fac_1/queue?filter=open": queueBase("v1") });
 			assert.equal(isOpen(viewDetails(queueDiffers.content)[0]), true, "queue row bound to a non-current version opens Details");
-			const queueUncertain = await boot("?factory=fac_1&view=queue", { "/api/factories/fac_1/queue?filter=open": queueBase("v2", { uncertain: true }) });
+			const queueUncertain = await boot("?factory=fac_1&view=work", { "/api/factories/fac_1/queue?filter=open": queueBase("v2", { uncertain: true }) });
 			assert.equal(isOpen(viewDetails(queueUncertain.content)[0]), true, "uncertain queue entry opens Details");
 
 			// Receipts
@@ -1668,7 +1681,8 @@ test("Plain labels lead every view, with identifiers and evidence under a closed
 				bound_version: bound, current_version: "v2", disposition: "queued", disposition_explanation: "Waiting",
 				attempt: { attempt_id: "att-1", state: "released", state_explanation: "Released", bound_version: bound, task_id: "task-1", request_id: "req-1", release_authorized: true, release_authorized_at: "t0", created_at: "t0", updated_at: "t1", uncertain: false, ...att },
 			});
-			const receipts = await boot("?factory=fac_1&view=receipts&reference=ref-1", { "/api/factories/fac_1/receipts?reference=ref-1": receiptBase({}) });
+			const emptyOpenQueue = { "/api/factories/fac_1/queue?filter=open": { factory_id: "fac_1", filter: "open", evidence: "available", explanation: "Open", entries: [] } };
+			const receipts = await boot("?factory=fac_1&view=work&reference=ref-1", { ...emptyOpenQueue, "/api/factories/fac_1/receipts?reference=ref-1": receiptBase({}) });
 			const [receiptDetails] = viewDetails(receipts.content);
 			assertNativeDetails(receiptDetails, "receipts");
 			assert.equal(isOpen(receiptDetails), false);
@@ -1676,10 +1690,10 @@ test("Plain labels lead every view, with identifiers and evidence under a closed
 			assert.ok(receiptDetails.textContent.includes("Recorded launch attempt"));
 			const receiptLead = receipts.content.textContent.slice(0, receipts.content.textContent.indexOf("Receipt evidence"));
 			assert.match(receiptLead, /Runs on v2/);
-			const receiptUncertain = await boot("?factory=fac_1&view=receipts&reference=ref-1", { "/api/factories/fac_1/receipts?reference=ref-1": receiptBase({ uncertain: true }) });
+			const receiptUncertain = await boot("?factory=fac_1&view=work&reference=ref-1", { ...emptyOpenQueue, "/api/factories/fac_1/receipts?reference=ref-1": receiptBase({ uncertain: true }) });
 			assert.equal(isOpen(viewDetails(receiptUncertain.content)[0]), true, "uncertain attempt opens Details");
 			assert.ok(receiptUncertain.content.querySelectorAll(".card-panel").some((p) => p.textContent.includes("Attempt evidence is uncertain")), "uncertain attempt banner stays in the lead");
-			const receiptDiffers = await boot("?factory=fac_1&view=receipts&reference=ref-1", { "/api/factories/fac_1/receipts?reference=ref-1": receiptBase({}, "v1") });
+			const receiptDiffers = await boot("?factory=fac_1&view=work&reference=ref-1", { ...emptyOpenQueue, "/api/factories/fac_1/receipts?reference=ref-1": receiptBase({}, "v1") });
 			assert.equal(isOpen(viewDetails(receiptDiffers.content)[0]), true, "receipt bound to a non-current version opens Details");
 
 			// Requests
@@ -1687,7 +1701,7 @@ test("Plain labels lead every view, with identifiers and evidence under a closed
 				factory_id: "fac_1", evidence: "available", explanation: "Requests",
 				records: [{ request_id: "req-1", kind: "direction", state: "pending", uncertain: false, question: "Proceed?", node_id: "left", node_attempt_id: "left.1", response_recorded: false, response_consumed: false, reconciliation: "pending", choices: [{ choice_id: "ok", label: "OK", route: "approve" }], ...extra }],
 			});
-			const requests = await boot("?factory=fac_1&view=requests", { "/api/factories/fac_1/requests": requestsBase() });
+			const requests = await boot("?factory=fac_1&view=needs-you", { "/api/factories/fac_1/requests": requestsBase() });
 			const [requestDetails] = viewDetails(requests.content);
 			assertNativeDetails(requestDetails, "requests");
 			assert.equal(isOpen(requestDetails), false);
@@ -1695,9 +1709,9 @@ test("Plain labels lead every view, with identifiers and evidence under a closed
 			for (const legacy of ["Node attempt", "Response recorded", "Response consumed", "Reconciliation"]) {
 				assert.ok(requestDetails.textContent.includes(legacy), `request Details keeps "${legacy}"`);
 			}
-			const requestUncertain = await boot("?factory=fac_1&view=requests", { "/api/factories/fac_1/requests": requestsBase({ uncertain: true, uncertainty: "Unsure" }) });
+			const requestUncertain = await boot("?factory=fac_1&view=needs-you", { "/api/factories/fac_1/requests": requestsBase({ uncertain: true, uncertainty: "Unsure" }) });
 			assert.equal(isOpen(viewDetails(requestUncertain.content)[0]), true, "uncertain request opens Details");
-			const requestUnavailable = await boot("?factory=fac_1&view=requests", { "/api/factories/fac_1/requests": requestsBase({ response_recorded: { absence: "evidence unavailable", explanation: "Gone" } }) });
+			const requestUnavailable = await boot("?factory=fac_1&view=needs-you", { "/api/factories/fac_1/requests": requestsBase({ response_recorded: { absence: "evidence unavailable", explanation: "Gone" } }) });
 			assert.match(requestUnavailable.content.textContent, /Can't confirm: data missing/);
 			assert.equal(isOpen(viewDetails(requestUnavailable.content)[0]), true, "unavailable request evidence opens Details");
 
@@ -1706,14 +1720,14 @@ test("Plain labels lead every view, with identifiers and evidence under a closed
 				factory_id: "fac_1", evidence: "available", explanation: "Proposals",
 				records: [{ proposal_id: "prop-1", action: "add", reference: "ref-1", text: "Prefer small commits", provenance: { source: "agent", run_id: "r1", attempt_id: "a1", evidence_ref: "e1" }, outcome: "pending", outcome_explanation: "Pending", file_sync_state: { absence: "not applicable" }, uncertain: false, ...extra }],
 			});
-			const proposals = await boot("?factory=fac_1&view=proposals", { "/api/factories/fac_1/proposals": proposalsBase() });
+			const proposals = await boot("?factory=fac_1&view=needs-you", { "/api/factories/fac_1/proposals": proposalsBase() });
 			const [proposalDetails] = viewDetails(proposals.content);
 			assertNativeDetails(proposalDetails, "proposals");
 			assert.equal(isOpen(proposalDetails), false);
 			assert.match(proposals.content.textContent, /Proposed rules \(not active yet\)/);
 			assert.ok(proposalDetails.textContent.includes("Not active constraints"), "the not-active note lives in Details");
 			assert.ok(proposalDetails.querySelector("table"), "the full proposals table lives in Details");
-			const proposalUncertain = await boot("?factory=fac_1&view=proposals", { "/api/factories/fac_1/proposals": proposalsBase({ uncertain: true, uncertainty: "Pending write" }) });
+			const proposalUncertain = await boot("?factory=fac_1&view=needs-you", { "/api/factories/fac_1/proposals": proposalsBase({ uncertain: true, uncertainty: "Pending write" }) });
 			assert.equal(isOpen(viewDetails(proposalUncertain.content)[0]), true, "uncertain proposal opens Details");
 
 			// Metrics
@@ -1726,7 +1740,7 @@ test("Plain labels lead every view, with identifiers and evidence under a closed
 					first_pass_approval_rate: { id: "first_pass_approval_rate", label: "First-pass approval rate", available: true, value: 1, numerator: 1, denominator: 1, sample_size: 1, unavailable_count: 0, unavailable_by_reason: {}, ...firstPass },
 				},
 			});
-			const metrics = await boot("?factory=fac_1&view=metrics", { "/api/factories/fac_1/metrics": metricsBase({}) });
+			const metrics = await boot("?factory=fac_1&view=stats", { "/api/factories/fac_1/metrics": metricsBase({}) });
 			const [metricsDetails] = viewDetails(metrics.content);
 			assertNativeDetails(metricsDetails, "metrics");
 			assert.equal(isOpen(metricsDetails), false);
@@ -1734,7 +1748,7 @@ test("Plain labels lead every view, with identifiers and evidence under a closed
 			assert.match(metrics.content.textContent, /First-pass approval/);
 			assert.ok(metricsDetails.textContent.includes("Matches /factory metrics --json."), "the CLI-match note lives in Details");
 			assert.ok(metricsDetails.querySelector(".metrics-summary-card"), "the metrics tables live in Details");
-			const metricsMissing = await boot("?factory=fac_1&view=metrics", { "/api/factories/fac_1/metrics": metricsBase({ available: false, value: null, unavailable_count: 1, unavailable_by_reason: { session_dir_removed: 1 } }) });
+			const metricsMissing = await boot("?factory=fac_1&view=stats", { "/api/factories/fac_1/metrics": metricsBase({ available: false, value: null, unavailable_count: 1, unavailable_by_reason: { session_dir_removed: 1 } }) });
 			assert.equal(isOpen(viewDetails(metricsMissing.content)[0]), true, "unavailable metric evidence opens Details");
 			assert.match(metricsMissing.content.textContent, /Can't confirm: data missing/);
 
@@ -1747,7 +1761,7 @@ test("Plain labels lead every view, with identifiers and evidence under a closed
 			assert.ok(factories.content.querySelector(".btn")?.textContent.startsWith("Open Overview for Alpha"));
 
 			// Typed absences, Stale and Deleted treatments are unchanged beside the new Details
-			const deleted = await boot("?factory=fac_1&view=live", { "/api/factories/fac_1/live": { factory_id: "fac_1", current_version: "v2", deleted: true, deletion: { deleted_at: "2026-12-01T00:00:00Z" }, state: "deleted", reason: "Deleted", run: null, graph: { evidence: "not applicable", absence: "not applicable", explanation: "Deleted" } } });
+			const deleted = await boot("?factory=fac_1&view=graph", { "/api/factories/fac_1/live": { factory_id: "fac_1", current_version: "v2", deleted: true, deletion: { deleted_at: "2026-12-01T00:00:00Z" }, state: "deleted", reason: "Deleted", run: null, graph: { evidence: "not applicable", absence: "not applicable", explanation: "Deleted" } } });
 			assert.ok(deleted.content.querySelectorAll(".card-panel").some((p) => p.textContent.includes("⊗ Deleted")));
 			assert.match(deleted.content.textContent, /Not applicable/);
 
@@ -1978,10 +1992,14 @@ test("Behavioural: every word a view shows comes from the label table (values sw
 						for (const child of node.children) walk(child);
 					}
 				};
-				// The shell markup is static HTML (index.html); the script writes the heading, subtitle, header scope, content and sidebar list.
+				// The shell markup is static HTML (index.html); the script writes the heading, subtitle, header scope, content, sidebar list,
+				// and the names of the five tabs, the Definition link and the sidebar's Factories link.
 				walk(app.mainContent);
 				walk(app.headerScope);
 				walk(app.factoriesList);
+				walk(app.tabsList);
+				walk(app.definitionLink);
+				walk(app.factoriesLink);
 				return bad;
 			};
 
@@ -2026,14 +2044,14 @@ test("Behavioural: every word a view shows comes from the label table (values sw
 			};
 			const cases: Array<[string, string, Record<string, unknown>, ((app: ReturnType<typeof bootShellApp>) => Promise<void>)?]> = [
 				["factories", "?view=factories", {}],
-				["live running + selected node", "?factory=fac_1&view=live", { "/api/factories/fac_1/live": live(), "/api/factories/fac_1/output?node=left": output }, selectLeft],
-				["live stale", "?factory=fac_1&view=live", { "/api/factories/fac_1/live": live() }, async (app) => {
+				["live running + selected node", "?factory=fac_1&view=graph", { "/api/factories/fac_1/live": live(), "/api/factories/fac_1/output?node=left": output }, selectLeft],
+				["live stale", "?factory=fac_1&view=graph", { "/api/factories/fac_1/live": live() }, async (app) => {
 					app.context.mountOrPatchLiveView(live(), null, { lastCheckedAt: "t5", reason: "Refresh failed", detail: "Offline" });
 				}],
-				["live deleted", "?factory=fac_del&view=live", { "/api/factories/fac_del/live": { factory_id: "fac_del", current_version: "v1", deleted: true, deletion: { deleted_at: "2026-12-01T00:00:00Z" }, state: "deleted", reason: "Gone", run: null, graph: { evidence: "not applicable", absence: "not applicable", explanation: "Deleted" } } }],
-				["live uncertain", "?factory=fac_1&view=live", { "/api/factories/fac_1/live": live({ state: "uncertain", run: { absence: "evidence unavailable", explanation: "Lost" }, graph: { evidence: "unavailable", absence: "evidence unavailable", explanation: "Lost" }, outcome: undefined, settlement: undefined }) }],
-				["live idle", "?factory=fac_1&view=live", { "/api/factories/fac_1/live": { factory_id: "fac_1", current_version: "v2", checked_at: "t", state: "idle", reason: "Nothing queued.", run: null, graph: { evidence: "not applicable", absence: "no records", explanation: "Idle" } } }],
-				["live ended clean", "?factory=fac_1&view=live", { "/api/factories/fac_1/live": live({ state: "ended", outcome: "succeeded", settlement: "settled", capacity_release: "released", run: { run_id: "run-1", attempt_id: "att-1", bound_version: "v2" } }) }],
+				["live deleted", "?factory=fac_del&view=graph", { "/api/factories/fac_del/live": { factory_id: "fac_del", current_version: "v1", deleted: true, deletion: { deleted_at: "2026-12-01T00:00:00Z" }, state: "deleted", reason: "Gone", run: null, graph: { evidence: "not applicable", absence: "not applicable", explanation: "Deleted" } } }],
+				["live uncertain", "?factory=fac_1&view=graph", { "/api/factories/fac_1/live": live({ state: "uncertain", run: { absence: "evidence unavailable", explanation: "Lost" }, graph: { evidence: "unavailable", absence: "evidence unavailable", explanation: "Lost" }, outcome: undefined, settlement: undefined }) }],
+				["live idle", "?factory=fac_1&view=graph", { "/api/factories/fac_1/live": { factory_id: "fac_1", current_version: "v2", checked_at: "t", state: "idle", reason: "Nothing queued.", run: null, graph: { evidence: "not applicable", absence: "no records", explanation: "Idle" } } }],
+				["live ended clean", "?factory=fac_1&view=graph", { "/api/factories/fac_1/live": live({ state: "ended", outcome: "succeeded", settlement: "settled", capacity_release: "released", run: { run_id: "run-1", attempt_id: "att-1", bound_version: "v2" } }) }],
 				// Ticket 03: the Overview in every state it words itself (default tab, so no ?view).
 				["overview running + loop revision", "?factory=fac_1", { "/api/factories/fac_1/live": overviewLive(), "/api/factories/fac_1/queue?filter=all": overviewQueue }],
 				["overview running + stale", "?factory=fac_1", { "/api/factories/fac_1/live": overviewLive(), "/api/factories/fac_1/queue?filter=all": overviewQueue }, async (app) => {
@@ -2049,29 +2067,48 @@ test("Behavioural: every word a view shows comes from the label table (values sw
 				["overview queue unreadable", "?factory=fac_1", { "/api/factories/fac_1/live": overviewLive(), "/api/factories/fac_1/queue?filter=all": () => jsonResp(503, { error: "Backend said no" }) }],
 				// Ticket 04: the Attention list in every state it words itself (each source, mixed, empty, Deleted, uncertain, unreadable, copy outcomes).
 				...attentionCases(),
-				["inspect", "?factory=fac_1&view=inspect&version=v1&node=left", { "/api/factories/fac_1/inspect": { ...inspect, target_node: { verified: true, version: "v1", node: { id: "left", anchor: "left" }, explanation: "Resolved" } } }],
-				["inspect unavailable", "?factory=fac_1&view=inspect", { "/api/factories/fac_1/inspect": { factory_id: "fac_1", evidence: "unavailable", explanation: "Cannot inspect" } }],
-				["queue", "?factory=fac_1&view=queue", { "/api/factories/fac_1/queue?filter=open": queue([entry]) }],
-				["queue empty", "?factory=fac_1&view=queue", { "/api/factories/fac_1/queue?filter=open": { ...queue([]), absence: "no records" } }],
-				["receipts", "?factory=fac_1&view=receipts&reference=ref-1", { "/api/factories/fac_1/receipts?reference=ref-1": receipt }],
-				["receipts blank", "?factory=fac_1&view=receipts", {}],
-				["requests", "?factory=fac_1&view=requests", { "/api/factories/fac_1/requests": requests }],
-				["requests empty", "?factory=fac_1&view=requests", { "/api/factories/fac_1/requests": { factory_id: "fac_1", evidence: "available", explanation: "Requests", records: [], absence: "no records" } }],
-				["proposals", "?factory=fac_1&view=proposals", { "/api/factories/fac_1/proposals": proposals }],
-				["proposals empty", "?factory=fac_1&view=proposals", { "/api/factories/fac_1/proposals": { factory_id: "fac_1", evidence: "available", explanation: "Proposals", records: [], absence: "no records" } }],
-				["metrics", "?factory=fac_1&view=metrics", { "/api/factories/fac_1/metrics": metrics() }],
-				["metrics withheld", "?factory=fac_1&view=metrics", { "/api/factories/fac_1/metrics": metrics({ speed_and_cost_withheld: true, speed_and_cost_withheld_reason: "No quality metric" }) }],
-				["output mismatch", "?factory=fac_1&view=live", { "/api/factories/fac_1/live": live(), "/api/factories/fac_1/output?node=left": { evidence: "available" } }, selectLeft],
-				["http error", "?factory=fac_1&view=queue", { "/api/factories/fac_1/queue?filter=open": () => jsonResp(503, { error: "Backend said no" }) }],
-				["network error", "?factory=fac_1&view=requests", { "/api/factories/fac_1/requests": () => { throw new Error("socket closed"); } }],
-				["timeout", "?factory=fac_1&view=proposals", { "/api/factories/fac_1/proposals": (init?: { signal?: AbortSignal }) => new Promise((_resolve, reject) => init?.signal?.addEventListener("abort", () => reject(Object.assign(new Error("aborted"), { name: "AbortError" })))) }, async (app) => {
+				["definition", "?factory=fac_1&view=definition&version=v1&node=left", { "/api/factories/fac_1/inspect": { ...inspect, target_node: { verified: true, version: "v1", node: { id: "left", anchor: "left" }, explanation: "Resolved" } } }],
+				["inspect unavailable", "?factory=fac_1&view=definition", { "/api/factories/fac_1/inspect": { factory_id: "fac_1", evidence: "unavailable", explanation: "Cannot inspect" } }],
+				["queue", "?factory=fac_1&view=work", { "/api/factories/fac_1/queue?filter=open": queue([entry]) }],
+				["queue empty", "?factory=fac_1&view=work", { "/api/factories/fac_1/queue?filter=open": { ...queue([]), absence: "no records" } }],
+				["work queue unreadable, deep-linked receipt", "?factory=fac_1&view=work&reference=ref-1", { "/api/factories/fac_1/receipts?reference=ref-1": receipt }],
+				["work queue mismatch", "?factory=fac_1&view=work", {}],
+				["work rows expand to their receipt", "?factory=fac_1&view=work", { "/api/factories/fac_1/queue?filter=open": queue([entry]), "/api/factories/fac_1/receipts?reference=ref-1": receipt }, async (app) => {
+					const summary = app.content.querySelectorAll("summary").find((el) => el.textContent.includes("ref-1"))!;
+					const details = summary.parentNode as FakeElement;
+					details.open = true;
+					details.setAttribute("open", "");
+					for (const fn of details.listeners.get("toggle") ?? []) fn({});
+					await flushMicrotasks();
+				}],
+				["work receipt unreadable", "?factory=fac_1&view=work", { "/api/factories/fac_1/queue?filter=open": queue([entry]), "/api/factories/fac_1/receipts?reference=ref-1": () => jsonResp(404, { error: "Backend said no" }) }, async (app) => {
+					const summary = app.content.querySelectorAll("summary").find((el) => el.textContent.includes("ref-1"))!;
+					const details = summary.parentNode as FakeElement;
+					details.open = true;
+					details.setAttribute("open", "");
+					for (const fn of details.listeners.get("toggle") ?? []) fn({});
+					await flushMicrotasks();
+				}],
+				["work deep link outside the list", "?factory=fac_1&view=receipts&reference=ref-9", { "/api/factories/fac_1/queue?filter=open": queue([entry]), "/api/factories/fac_1/receipts?reference=ref-9": receipt }],
+				["needs you with both sections", "?factory=fac_1&view=needs-you", { "/api/factories/fac_1/requests": requests, "/api/factories/fac_1/proposals": proposals }],
+				["needs you deleted", "?factory=fac_del&view=needs-you", { "/api/factories/fac_del/requests": { ...requests, factory_id: "fac_del", deleted: true, deletion: { deleted_at: "2026-12-01T00:00:00Z" } }, "/api/factories/fac_del/proposals": { ...proposals, factory_id: "fac_del", deleted: true, deletion: { deleted_at: "2026-12-01T00:00:00Z" } } }],
+				["requests", "?factory=fac_1&view=needs-you", { "/api/factories/fac_1/requests": requests }],
+				["requests empty", "?factory=fac_1&view=needs-you", { "/api/factories/fac_1/requests": { factory_id: "fac_1", evidence: "available", explanation: "Requests", records: [], absence: "no records" } }],
+				["proposals", "?factory=fac_1&view=needs-you", { "/api/factories/fac_1/proposals": proposals }],
+				["proposals empty", "?factory=fac_1&view=needs-you", { "/api/factories/fac_1/proposals": { factory_id: "fac_1", evidence: "available", explanation: "Proposals", records: [], absence: "no records" } }],
+				["metrics", "?factory=fac_1&view=stats", { "/api/factories/fac_1/metrics": metrics() }],
+				["metrics withheld", "?factory=fac_1&view=stats", { "/api/factories/fac_1/metrics": metrics({ speed_and_cost_withheld: true, speed_and_cost_withheld_reason: "No quality metric" }) }],
+				["output mismatch", "?factory=fac_1&view=graph", { "/api/factories/fac_1/live": live(), "/api/factories/fac_1/output?node=left": { evidence: "available" } }, selectLeft],
+				["http error", "?factory=fac_1&view=work", { "/api/factories/fac_1/queue?filter=open": () => jsonResp(503, { error: "Backend said no" }) }],
+				["network error", "?factory=fac_1&view=needs-you", { "/api/factories/fac_1/requests": () => { throw new Error("socket closed"); } }],
+				["timeout", "?factory=fac_1&view=needs-you", { "/api/factories/fac_1/proposals": (init?: { signal?: AbortSignal }) => new Promise((_resolve, reject) => init?.signal?.addEventListener("abort", () => reject(Object.assign(new Error("aborted"), { name: "AbortError" })))) }, async (app) => {
 					app.fireTimers();
 					await flushMicrotasks();
 				}],
-				["factory mismatch", "?factory=fac_1&view=queue", { "/api/factories/fac_1/queue?filter=open": { factory_id: "other", filter: "open", entries: [] } }],
-				["factory mismatch without id", "?factory=fac_1&view=requests", { "/api/factories/fac_1/requests": { evidence: "available", records: [] } }],
-				["boolean values", "?factory=fac_1&view=requests", { "/api/factories/fac_1/requests": { factory_id: "fac_1", evidence: "available", explanation: "R", records: [{ request_id: "req-b", kind: "direction", state: "pending", uncertain: false, question: true, response_recorded: false, response_consumed: false, choices: [] }] } }],
-				["metrics unavailable", "?factory=fac_1&view=metrics", { "/api/factories/fac_1/metrics": { factory_id: "fac_1", evidence: "unavailable", explanation: "Gone" } }],
+				["factory mismatch", "?factory=fac_1&view=work", { "/api/factories/fac_1/queue?filter=open": { factory_id: "other", filter: "open", entries: [] } }],
+				["factory mismatch without id", "?factory=fac_1&view=needs-you", { "/api/factories/fac_1/requests": { evidence: "available", records: [] } }],
+				["boolean values", "?factory=fac_1&view=needs-you", { "/api/factories/fac_1/requests": { factory_id: "fac_1", evidence: "available", explanation: "R", records: [{ request_id: "req-b", kind: "direction", state: "pending", uncertain: false, question: true, response_recorded: false, response_consumed: false, choices: [] }] } }],
+				["metrics unavailable", "?factory=fac_1&view=stats", { "/api/factories/fac_1/metrics": { factory_id: "fac_1", evidence: "unavailable", explanation: "Gone" } }],
 			];
 			const bypasses: Record<string, string[]> = {};
 			for (const [name, search, fixtures, drive] of cases) {
@@ -2082,11 +2119,11 @@ test("Behavioural: every word a view shows comes from the label table (values sw
 			assert.deepEqual(bypasses, {}, "wording that bypasses the label table");
 
 			// Negative control: with the table left unmarked, the same check flags the rendered wording.
-			const control = await run("control", "?factory=fac_1&view=queue", { "/api/factories/fac_1/queue?filter=open": queue([entry]) }, false);
+			const control = await run("control", "?factory=fac_1&view=work", { "/api/factories/fac_1/queue?filter=open": queue([entry]) }, false);
 			assert.ok(control.bad.length > 5, "the check must flag wording when the table is not marked");
 
 			// The Live poll reducer (safe.js) words a mismatched response through the table too, including the "missing" id placeholder.
-			const polled = await run("poll reducer", "?factory=fac_1&view=live", { "/api/factories/fac_1/live": live() }, true);
+			const polled = await run("poll reducer", "?factory=fac_1&view=graph", { "/api/factories/fac_1/live": live() }, true);
 			const safeApi = polled.app.context.FactoryViewerSafe;
 			fnArgs = [];
 			const reduced = safeApi.reduceLiveFetchOutcome(safeApi.createLiveSessionState("fac_1"), { kind: "success", data: {} });
@@ -2096,8 +2133,8 @@ test("Behavioural: every word a view shows comes from the label table (values sw
 			// "AbortError" is an API name, not wording: with every table value swapped, an aborted request is still treated as an
 			// abort (no error banner) while a real HTTP failure is still shown as an error.
 			const abortFixture = { "/api/factories/fac_1/queue?filter=open": () => { throw Object.assign(new Error("aborted"), { name: "AbortError" }); } };
-			const aborted = await run("abort", "?factory=fac_1&view=queue", abortFixture, true);
-			const failed = await run("fail", "?factory=fac_1&view=queue", { "/api/factories/fac_1/queue?filter=open": () => jsonResp(503, { error: "Backend said no" }) }, true);
+			const aborted = await run("abort", "?factory=fac_1&view=work", abortFixture, true);
+			const failed = await run("fail", "?factory=fac_1&view=work", { "/api/factories/fac_1/queue?filter=open": () => jsonResp(503, { error: "Backend said no" }) }, true);
 			assert.ok(failed.app.content.textContent.includes("«"), "a failed request renders its error banner");
 			assert.ok(aborted.app.content.textContent.startsWith("«Loading"), "an aborted request renders no error banner when table values are swapped");
 			assert.ok(!failed.app.content.textContent.includes("Loading"), "a failed request replaces the loading text");
@@ -2130,15 +2167,15 @@ test("Details accessible names, in-progress and no-sample wording, and empty-que
 			});
 
 			// A running run reads as in progress, never as wrapping up; a finished-but-unsettled one does.
-			const running = await boot("?factory=fac_1&view=live", { "/api/factories/fac_1/live": liveBase({}) });
+			const running = await boot("?factory=fac_1&view=graph", { "/api/factories/fac_1/live": liveBase({}) });
 			assert.match(running.content.textContent, /Still in progress/);
 			assert.doesNotMatch(running.content.textContent, /wrapping up/);
-			const wrapping = await boot("?factory=fac_1&view=live", { "/api/factories/fac_1/live": liveBase({ state: "ended", outcome: "succeeded" }) });
+			const wrapping = await boot("?factory=fac_1&view=graph", { "/api/factories/fac_1/live": liveBase({ state: "ended", outcome: "succeeded" }) });
 			assert.match(wrapping.content.textContent, /Finished, still wrapping up/);
 
 			// Each Details has a visible "Details" word and an accessible name that names its section.
 			assert.equal(detailsOf(running.content)[0].querySelector("summary")?.getAttribute("aria-label"), "Details: Run evidence");
-			const requests = await boot("?factory=fac_1&view=requests", { "/api/factories/fac_1/requests": {
+			const requests = await boot("?factory=fac_1&view=needs-you", { "/api/factories/fac_1/requests": {
 				factory_id: "fac_1", evidence: "available", explanation: "R",
 				records: ["req-a", "req-b"].map((id) => ({ request_id: id, kind: "direction", state: "pending", uncertain: false, question: "Q?", response_recorded: false, response_consumed: false, choices: [] })),
 			} });
@@ -2158,19 +2195,19 @@ test("Details accessible names, in-progress and no-sample wording, and empty-que
 				},
 				...extra,
 			});
-			const noSample = await boot("?factory=fac_1&view=metrics", { "/api/factories/fac_1/metrics": metricsBase({ unavailable_count: 0 }) });
+			const noSample = await boot("?factory=fac_1&view=stats", { "/api/factories/fac_1/metrics": metricsBase({ unavailable_count: 0 }) });
 			assert.match(noSample.content.textContent, /No data yet/);
 			assert.doesNotMatch(noSample.content.textContent.slice(0, noSample.content.textContent.indexOf("Details")), /Can't confirm/);
 			assert.equal(isOpen(detailsOf(noSample.content)[0]), false, "no-sample metrics keep Details closed");
-			const damaged = await boot("?factory=fac_1&view=metrics", { "/api/factories/fac_1/metrics": metricsBase({ unavailable_count: 2 }) });
+			const damaged = await boot("?factory=fac_1&view=stats", { "/api/factories/fac_1/metrics": metricsBase({ unavailable_count: 2 }) });
 			assert.match(damaged.content.textContent, /Can't confirm: data missing/);
 			assert.equal(isOpen(detailsOf(damaged.content)[0]), true, "counted unavailable evidence opens Details");
-			const withheld = await boot("?factory=fac_1&view=metrics", { "/api/factories/fac_1/metrics": metricsBase({ unavailable_count: 0 }, { speed_and_cost_withheld: true, speed_and_cost_withheld_reason: "No quality metric" }) });
+			const withheld = await boot("?factory=fac_1&view=stats", { "/api/factories/fac_1/metrics": metricsBase({ unavailable_count: 0 }, { speed_and_cost_withheld: true, speed_and_cost_withheld_reason: "No quality metric" }) });
 			assert.match(withheld.content.textContent, /Speed and cost figures are withheld/);
 			assert.equal(isOpen(detailsOf(withheld.content)[0]), false, "withheld figures are explained in the lead; Details stays closed");
 
 			// An empty Queue still renders its Details.
-			const emptyQueue = await boot("?factory=fac_1&view=queue", { "/api/factories/fac_1/queue?filter=open": { factory_id: "fac_1", filter: "open", evidence: "available", explanation: "Open", entries: [], absence: "no records" } });
+			const emptyQueue = await boot("?factory=fac_1&view=work", { "/api/factories/fac_1/queue?filter=open": { factory_id: "fac_1", filter: "open", evidence: "available", explanation: "Open", entries: [], absence: "no records" } });
 			assert.equal(detailsOf(emptyQueue.content).length, 1);
 			assert.equal(isOpen(detailsOf(emptyQueue.content)[0]), false);
 		},

@@ -176,7 +176,7 @@ test("served HTML shell, stylesheets, and app.js have strict local-only hygiene,
 			assert.match(html, /<link[^>]*href="\/style\.css"/);
 			assert.match(html, /<script[^>]*src="\/safe\.js"/);
 			assert.match(html, /<script[^>]*src="\/app\.js"/);
-			for (const viewLabel of ["Factories", "Live Graph", "Inspect", "Queue", "Receipts", "Requests", "Proposals", "Metrics"]) {
+			for (const viewLabel of ["Factories", "Overview", "Graph", "Work", "Needs you", "Stats", "Definition"]) {
 				assert.ok(html.includes(viewLabel), `HTML missing view navigation label "${viewLabel}"`);
 			}
 
@@ -474,9 +474,9 @@ test("served safe.js pure client logic enforces safeHref, typed live absence, nu
 			assert.ok(safe, "FactoryViewerSafe must be exported on globalThis");
 
 			// 1. safeHref
-			assert.equal(safe.safeHref("/?factory=fac_1&view=live", viewer.url), "/?factory=fac_1&view=live");
+			assert.equal(safe.safeHref("/?factory=fac_1&view=graph", viewer.url), "/?factory=fac_1&view=graph");
 			assert.equal(safe.safeHref("/api/factories/fac_1/inspect?version=v2", viewer.url), "/api/factories/fac_1/inspect?version=v2");
-			assert.equal(safe.safeHref("?factory=fac_1&view=queue", viewer.url), "/?factory=fac_1&view=queue");
+			assert.equal(safe.safeHref("?factory=fac_1&view=work", viewer.url), "/?factory=fac_1&view=work");
 			assert.equal(safe.safeHref("/a/./b?x=1#y", viewer.url), "/a/b?x=1#y");
 			assert.equal(safe.safeHref("/a/b/../c", viewer.url), "/a/c");
 			for (const badHref of [
@@ -518,22 +518,34 @@ test("served safe.js pure client logic enforces safeHref, typed live absence, nu
 			// 1b. pageUrl and pageUrlFromApiOrHref (S29/S29b/S29c)
 			assert.equal(safe.pageUrl({ factory: "fac_1" }), "/?factory=fac_1&view=overview");
 			assert.equal(safe.pageUrl({ view: "bogus" }), "/?view=factories");
-			assert.equal(safe.pageUrl({ factory: "../bad", view: "live" }), "/?view=live");
-			assert.equal(safe.pageUrl({ factory: "fac_1", view: "inspect", version: "v2", node: "merge" }), "/?factory=fac_1&view=inspect&version=v2&node=merge");
-			assert.equal(safe.pageUrl({ factory: "fac_1", view: "inspect", version: "bad", node: "bad/node" }), "/?factory=fac_1&view=inspect");
-			assert.equal(safe.pageUrl({ factory: "fac_1", view: "queue", filter: "all" }), "/?factory=fac_1&view=queue&filter=all");
-			assert.equal(safe.pageUrl({ factory: "fac_1", view: "queue", filter: "other" }), "/?factory=fac_1&view=queue&filter=open");
-			assert.equal(safe.pageUrl({ factory: "fac_1", view: "receipts", reference: "  t08:run-v3  " }), "/?factory=fac_1&view=receipts&reference=t08%3Arun-v3");
-			assert.equal(safe.pageUrl({ factory: "fac_1", view: "receipts", reference: "   " }), "/?factory=fac_1&view=receipts");
+			assert.equal(safe.pageUrl({ factory: "../bad", view: "graph" }), "/?view=graph");
+			assert.equal(safe.pageUrl({ factory: "fac_1", view: "definition", version: "v2", node: "merge" }), "/?factory=fac_1&view=definition&version=v2&node=merge");
+			assert.equal(safe.pageUrl({ factory: "fac_1", view: "definition", version: "bad", node: "bad/node" }), "/?factory=fac_1&view=definition");
+			assert.equal(safe.pageUrl({ factory: "fac_1", view: "work", filter: "all" }), "/?factory=fac_1&view=work&filter=all");
+			assert.equal(safe.pageUrl({ factory: "fac_1", view: "work", filter: "other" }), "/?factory=fac_1&view=work&filter=open");
+			assert.equal(safe.pageUrl({ factory: "fac_1", view: "work", filter: "all", reference: "  t08:run-v3  " }), "/?factory=fac_1&view=work&filter=all&reference=t08%3Arun-v3");
+			assert.equal(safe.pageUrl({ factory: "fac_1", view: "work", reference: "   " }), "/?factory=fac_1&view=work&filter=open");
+			// A retired view name still builds a link, to its new home.
+			assert.equal(safe.pageUrl({ factory: "fac_1", view: "live" }), "/?factory=fac_1&view=graph");
+			assert.equal(safe.pageUrl({ factory: "fac_1", view: "queue", filter: "all" }), "/?factory=fac_1&view=work&filter=all");
+			assert.equal(safe.pageUrl({ factory: "fac_1", view: "receipts", reference: "t08:run-v3" }), "/?factory=fac_1&view=work&reference=t08%3Arun-v3");
+			assert.equal(safe.pageUrl({ factory: "fac_1", view: "requests" }), "/?factory=fac_1&view=needs-you");
+			assert.equal(safe.pageUrl({ factory: "fac_1", view: "proposals" }), "/?factory=fac_1&view=needs-you");
+			assert.equal(safe.pageUrl({ factory: "fac_1", view: "metrics" }), "/?factory=fac_1&view=stats");
+			assert.equal(safe.pageUrl({ factory: "fac_1", view: "inspect", version: "v2" }), "/?factory=fac_1&view=definition&version=v2");
 
-			assert.equal(safe.pageUrlFromApiOrHref("/?factory=fac_1&view=live", viewer.url), "/?factory=fac_1&view=live");
-			assert.equal(safe.pageUrlFromApiOrHref("/index.html?factory=fac_1&view=inspect&version=v2", viewer.url), "/index.html?factory=fac_1&view=inspect&version=v2");
-			assert.equal(safe.pageUrlFromApiOrHref("/api/factories/fac_1/inspect?version=v3&node=merge", viewer.url), "/?factory=fac_1&view=inspect&version=v3&node=merge");
-			assert.equal(safe.pageUrlFromApiOrHref("/api/factories/fac_1/queue?filter=all", viewer.url), "/?factory=fac_1&view=queue&filter=all");
-			assert.equal(safe.pageUrlFromApiOrHref("/api/factories/fac_1/receipts?reference=t08%3Arun-v3", viewer.url), "/?factory=fac_1&view=receipts&reference=t08%3Arun-v3");
-			assert.equal(safe.pageUrlFromApiOrHref("/api/factories/fac_1/requests", viewer.url), "/?factory=fac_1&view=requests");
-			assert.equal(safe.pageUrlFromApiOrHref("/api/factories/fac_1/proposals", viewer.url), "/?factory=fac_1&view=proposals");
-			assert.equal(safe.pageUrlFromApiOrHref("/api/factories/fac_1/live", viewer.url), "/?factory=fac_1&view=live");
+			assert.equal(safe.pageUrlFromApiOrHref("/?factory=fac_1&view=graph", viewer.url), "/?factory=fac_1&view=graph");
+			// A retired page link that is already shown anywhere is rewritten to its new home, parameters kept.
+			assert.equal(safe.pageUrlFromApiOrHref("/?factory=fac_1&view=live", viewer.url), "/?factory=fac_1&view=graph");
+			assert.equal(safe.pageUrlFromApiOrHref("/?factory=fac_1&view=receipts&reference=ref-1", viewer.url), "/?factory=fac_1&view=work&reference=ref-1");
+			assert.equal(safe.pageUrlFromApiOrHref("/index.html?factory=fac_1&view=inspect&version=v2", viewer.url), "/index.html?factory=fac_1&view=definition&version=v2");
+			assert.equal(safe.pageUrlFromApiOrHref("/api/factories/fac_1/inspect?version=v3&node=merge", viewer.url), "/?factory=fac_1&view=definition&version=v3&node=merge");
+			assert.equal(safe.pageUrlFromApiOrHref("/api/factories/fac_1/queue?filter=all", viewer.url), "/?factory=fac_1&view=work&filter=all");
+			assert.equal(safe.pageUrlFromApiOrHref("/api/factories/fac_1/receipts?reference=t08%3Arun-v3", viewer.url), "/?factory=fac_1&view=work&reference=t08%3Arun-v3");
+			assert.equal(safe.pageUrlFromApiOrHref("/api/factories/fac_1/requests", viewer.url), "/?factory=fac_1&view=needs-you");
+			assert.equal(safe.pageUrlFromApiOrHref("/api/factories/fac_1/proposals", viewer.url), "/?factory=fac_1&view=needs-you");
+			assert.equal(safe.pageUrlFromApiOrHref("/api/factories/fac_1/live", viewer.url), "/?factory=fac_1&view=graph");
+			assert.equal(safe.pageUrlFromApiOrHref("/api/factories/fac_1/metrics", viewer.url), "/?factory=fac_1&view=stats");
 			for (const badApiOrHref of [
 				"javascript:alert(1)",
 				"/.//evil.com",
@@ -928,16 +940,16 @@ test("served safe.js pure client logic enforces safeHref, typed live absence, nu
 			assert.equal(step.session.error.status, 404);
 
 			// Poll scheduler
-			assert.equal(safe.computeNextPollAction({ activeView: "live", selectedFactoryId: "fac_1", hidden: false, inFlight: false, hasPendingTimer: false }, { type: "timer-fired" }).action, "fetch-now");
-			const inFlightTick = safe.computeNextPollAction({ activeView: "live", selectedFactoryId: "fac_1", hidden: false, inFlight: true, hasPendingTimer: false }, { type: "timer-fired" });
+			assert.equal(safe.computeNextPollAction({ activeView: "graph", selectedFactoryId: "fac_1", hidden: false, inFlight: false, hasPendingTimer: false }, { type: "timer-fired" }).action, "fetch-now");
+			const inFlightTick = safe.computeNextPollAction({ activeView: "graph", selectedFactoryId: "fac_1", hidden: false, inFlight: true, hasPendingTimer: false }, { type: "timer-fired" });
 			assert.equal(inFlightTick.action, "schedule-timer");
 			assert.equal(inFlightTick.skippedInFlight, true);
-			assert.equal(safe.computeNextPollAction({ activeView: "live", selectedFactoryId: "fac_1", hidden: true, inFlight: false, hasPendingTimer: true }, { type: "visibility-change", hidden: true }).action, "cancel-timer");
-			assert.equal(safe.computeNextPollAction({ activeView: "live", selectedFactoryId: "fac_1", hidden: true, inFlight: false, hasPendingTimer: false }, { type: "sync" }).action, "cancel-timer");
-			assert.equal(safe.computeNextPollAction({ activeView: "live", selectedFactoryId: "fac_1", hidden: true, inFlight: false, hasPendingTimer: false }, { type: "fetch-finished" }).action, "cancel-timer");
-			assert.equal(safe.computeNextPollAction({ activeView: "live", selectedFactoryId: "fac_1", hidden: true, inFlight: false, hasPendingTimer: false }, { type: "timer-fired" }).action, "cancel-timer");
-			assert.equal(safe.computeNextPollAction({ activeView: "live", selectedFactoryId: "fac_1", hidden: true, inFlight: false, hasPendingTimer: false }, { type: "visibility-change", hidden: false }).action, "fetch-now");
-			assert.equal(safe.computeNextPollAction({ activeView: "live", selectedFactoryId: "fac_1", hidden: true, inFlight: true, hasPendingTimer: false }, { type: "visibility-change", hidden: false }).action, "noop");
+			assert.equal(safe.computeNextPollAction({ activeView: "graph", selectedFactoryId: "fac_1", hidden: true, inFlight: false, hasPendingTimer: true }, { type: "visibility-change", hidden: true }).action, "cancel-timer");
+			assert.equal(safe.computeNextPollAction({ activeView: "graph", selectedFactoryId: "fac_1", hidden: true, inFlight: false, hasPendingTimer: false }, { type: "sync" }).action, "cancel-timer");
+			assert.equal(safe.computeNextPollAction({ activeView: "graph", selectedFactoryId: "fac_1", hidden: true, inFlight: false, hasPendingTimer: false }, { type: "fetch-finished" }).action, "cancel-timer");
+			assert.equal(safe.computeNextPollAction({ activeView: "graph", selectedFactoryId: "fac_1", hidden: true, inFlight: false, hasPendingTimer: false }, { type: "timer-fired" }).action, "cancel-timer");
+			assert.equal(safe.computeNextPollAction({ activeView: "graph", selectedFactoryId: "fac_1", hidden: true, inFlight: false, hasPendingTimer: false }, { type: "visibility-change", hidden: false }).action, "fetch-now");
+			assert.equal(safe.computeNextPollAction({ activeView: "graph", selectedFactoryId: "fac_1", hidden: true, inFlight: true, hasPendingTimer: false }, { type: "visibility-change", hidden: false }).action, "noop");
 			assert.equal(safe.computeNextPollAction({ activeView: "inspect", selectedFactoryId: "fac_1", hidden: false, inFlight: false, hasPendingTimer: false }, { type: "sync" }).action, "cancel-timer");
 
 			// Keyed diff planner
@@ -1456,7 +1468,7 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 				headerScope.id = "header-scope";
 				const tabsList = new FakeElement("ul", null, fakeDocument);
 				tabsList.setAttribute("class", "tabs tabs-transparent");
-				for (const v of ["factories", "live", "inspect", "queue", "receipts", "requests", "proposals"]) {
+				for (const v of ["factories", "overview", "graph", "work", "needs-you", "stats", "definition"]) {
 					const li = new FakeElement("li", null, fakeDocument);
 					li.setAttribute("class", "tab");
 					const tab = new FakeElement("a", null, fakeDocument);
@@ -1589,6 +1601,11 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 							locationObj.pathname = parsed.pathname;
 							locationObj.search = parsed.search;
 						},
+						replaceState(_s: unknown, _t: string, nextUrl: string) {
+							const parsed = new URL(nextUrl, viewer.url);
+							locationObj.pathname = parsed.pathname;
+							locationObj.search = parsed.search;
+						},
 					},
 					fetch: (url: string, init?: { signal?: AbortSignal }) => fetchHandler(url, init),
 					setTimeout: fakeSetTimeout,
@@ -1687,7 +1704,7 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 			// B. Delayed /api/factories on ?factory=fac_1&view=live must show Loading factories... in sidebar while live resolves
 			{
 				let resolveFactories!: (r: any) => void;
-				const app = bootApp("?factory=fac_1&view=live", async (url) => {
+				const app = bootApp("?factory=fac_1&view=graph", async (url) => {
 					if (url === "/api/factories") return new Promise(res => { resolveFactories = res; });
 					if (url === "/api/factories/fac_1/live") {
 						return jsonResp(200, {
@@ -1749,18 +1766,18 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 				assert.match(appHome.content.textContent, /Request timed out/i);
 				assert.equal(appHome.content.textContent.includes("No published factories"), false);
 
-				const appLive = bootApp("?factory=fac_1&view=live", async (url, init) => {
+				const appLive = bootApp("?factory=fac_1&view=graph", async (url, init) => {
 					if (url === "/api/factories") return jsonResp(200, [{ factory_id: "fac_1", name: "F1", current_version: "v1", management: "managed" }]);
 					return hangingFetch(url, init);
 				});
 				await flushMicrotasks();
 				assert.equal(appLive.content.getAttribute("aria-busy"), "true");
-				assert.match(appLive.content.textContent, /Loading Live Graph/);
+				assert.match(appLive.content.textContent, /Loading Graph/);
 				await appLive.advanceTimers(15_000);
 				assert.equal(appLive.content.getAttribute("aria-busy"), "false");
 				assert.match(appLive.content.textContent, /Request timed out/i);
 
-				const appReceipts = bootApp("?factory=fac_1&view=receipts&reference=ref1", async (url, init) => {
+				const appReceipts = bootApp("?factory=fac_1&view=work&reference=ref1", async (url, init) => {
 					if (url === "/api/factories") return jsonResp(200, []);
 					return hangingFetch(url, init);
 				});
@@ -1826,7 +1843,7 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 						},
 					},
 				};
-				const app = bootApp("?factory=fac_1&view=live", async url => jsonResp(200, fixtures[url] ?? {}));
+				const app = bootApp("?factory=fac_1&view=graph", async url => jsonResp(200, fixtures[url] ?? {}));
 				await flushMicrotasks();
 				// Uncertain live body with omitted graph and run:null -> Evidence unavailable, NOT No records or Not applicable
 				assert.match(app.content.textContent, /Evidence unavailable/);
@@ -1841,22 +1858,22 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 					await flushMicrotasks();
 				};
 
-				await clickTab("queue");
+				await clickTab("work");
 				assert.match(app.content.textContent, /Unknown \(not provided\)/);
 				assert.equal(app.content.textContent.includes("No queue entries."), false);
 
 				// Switch to proposals (empty without absence/explanation) -> Unknown (not provided), NEVER "No proposals recorded."
-				await clickTab("proposals");
+				await clickTab("needs-you");
 				assert.match(app.content.textContent, /Unknown \(not provided\)/);
 				assert.equal(app.content.textContent.includes("No proposals recorded."), false);
 
 				// Switch to requests (contains hostile <script> string) -> lands only in text nodes
-				await clickTab("requests");
+				await clickTab("needs-you");
 				assert.ok(collectTextNodes(app.content).some(t => t.includes("<script>alert('xss')</script>")));
 				app.assertSafeDom();
 
 				// Switch to inspect -> a.b and a_b have distinct DOM IDs, and node "content" never collides with PAGE_OWNED_IDS; unsafe /.//evil.com link is rejected
-				await clickTab("inspect");
+				await clickTab("definition");
 				const articles = collectAllElements(app.content).filter(e => e.tagName === "article");
 				assert.equal(articles.length, 3);
 				assert.notEqual(articles[0].id, articles[1].id);
@@ -1868,13 +1885,13 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 				app.assertSafeDom();
 
 				// Receipt body without type:"receipt" renders Receipt unavailable + Unknown (not provided)
-				const appBadReceipt = bootApp("?factory=fac_1&view=receipts&reference=bad", async url => jsonResp(200, fixtures[url] ?? {}));
+				const appBadReceipt = bootApp("?factory=fac_1&view=work&reference=bad", async url => jsonResp(200, fixtures[url] ?? {}));
 				await flushMicrotasks();
 				assert.match(appBadReceipt.content.textContent, /Receipt unavailable/);
 				assert.match(appBadReceipt.content.textContent, /Unknown \(not provided\)/);
 
 				// Factory mismatch alert
-				const appMismatch = bootApp("?factory=fac_1&view=live", async url => {
+				const appMismatch = bootApp("?factory=fac_1&view=graph", async url => {
 					if (url === "/api/factories") return jsonResp(200, []);
 					return jsonResp(200, { factory_id: "fac_other", state: "running" });
 				});
@@ -1884,7 +1901,7 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 				assert.ok(alertEl, "Mismatch must render role=alert error banner");
 
 				// Running body with graph evidence:"available" & nodes:[] -> Unknown (not provided), NOT No records
-				const appEmptyGraph = bootApp("?factory=fac_1&view=live", async url => {
+				const appEmptyGraph = bootApp("?factory=fac_1&view=graph", async url => {
 					if (url === "/api/factories") return jsonResp(200, []);
 					return jsonResp(200, {
 						factory_id: "fac_1",
@@ -1899,7 +1916,7 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 				assert.equal(appEmptyGraph.content.textContent.includes("No records"), false);
 
 				// Running body with omitted graph -> Run graph banner with Unknown (not provided)
-				const appOmittedGraph = bootApp("?factory=fac_1&view=live", async url => {
+				const appOmittedGraph = bootApp("?factory=fac_1&view=graph", async url => {
 					if (url === "/api/factories") return jsonResp(200, []);
 					return jsonResp(200, {
 						factory_id: "fac_1",
@@ -1913,7 +1930,7 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 				assert.match(appOmittedGraph.content.textContent, /Unknown \(not provided\)/);
 
 				// Unmanaged live body -> Not applicable
-				const appUnmanaged = bootApp("?factory=fac_1&view=live", async url => {
+				const appUnmanaged = bootApp("?factory=fac_1&view=graph", async url => {
 					if (url === "/api/factories") return jsonResp(200, []);
 					return jsonResp(200, {
 						factory_id: "fac_1",
@@ -1926,7 +1943,7 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 				assert.match(appUnmanaged.content.textContent, /Not applicable/);
 
 				// Empty requests body without absence/explanation -> Unknown (not provided), NEVER "No requests recorded."
-				const appEmptyReqs = bootApp("?factory=fac_1&view=requests", async url => {
+				const appEmptyReqs = bootApp("?factory=fac_1&view=needs-you", async url => {
 					if (url === "/api/factories") return jsonResp(200, []);
 					return jsonResp(200, { factory_id: "fac_1", records: [] });
 				});
@@ -1948,7 +1965,7 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 				}
 
 				// S11 + low item (b): running with run:{} must NOT say "Verified released run", and typed run absence object renders cleanly
-				const appRunEmptyObj = bootApp("?factory=fac_1&view=live", async url => {
+				const appRunEmptyObj = bootApp("?factory=fac_1&view=graph", async url => {
 					if (url === "/api/factories") return jsonResp(200, []);
 					return jsonResp(200, {
 						factory_id: "fac_1",
@@ -1963,7 +1980,7 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 				assert.equal(appRunEmptyObj.content.textContent.includes("Verified released run"), false);
 				assert.match(appRunEmptyObj.content.textContent, /Factory live state: running/);
 
-				const appRunTypedAbsence = bootApp("?factory=fac_1&view=live", async url => {
+				const appRunTypedAbsence = bootApp("?factory=fac_1&view=graph", async url => {
 					if (url === "/api/factories") return jsonResp(200, []);
 					return jsonResp(200, {
 						factory_id: "fac_1",
@@ -1979,7 +1996,7 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 				assert.match(appRunTypedAbsence.content.textContent, /Launch not released yet/);
 
 				// B7/B8: non-polling view clears all fake timers and removes AbortSignal listeners after success
-				const appCleanup = bootApp("?factory=fac_1&view=inspect", async url => {
+				const appCleanup = bootApp("?factory=fac_1&view=definition", async url => {
 					if (url === "/api/factories") return jsonResp(200, []);
 					return jsonResp(200, {
 						factory_id: "fac_1",
@@ -1997,7 +2014,7 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 				// B11/B12: cancellation forwarding + stale-response guard when switching views/factories mid-flight
 				let resolveStale!: (r: any) => void;
 				let staleSignal: AbortSignal | undefined;
-				const appRace = bootApp("?factory=fac_1&view=inspect", (url, init) => {
+				const appRace = bootApp("?factory=fac_1&view=definition", (url, init) => {
 					if (url === "/api/factories") return Promise.resolve(jsonResp(200, [{ factory_id: "fac_1", name: "F1", current_version: "v1", management: "managed" }]));
 					if (url.includes("/inspect")) {
 						staleSignal = init?.signal;
@@ -2019,7 +2036,7 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 				assert.ok(staleSignal, "fetch must receive AbortSignal");
 				assert.equal(staleSignal.aborted, false);
 				// Switch to Queue before Inspect resolves -> must abort Inspect signal
-				const queueTab = appRace.viewsNav.querySelectorAll("[data-view]").find(t => t.getAttribute("data-view") === "queue")!;
+				const queueTab = appRace.viewsNav.querySelectorAll("[data-view]").find(t => t.getAttribute("data-view") === "work")!;
 				for (const fn of queueTab.listeners.get("click") ?? []) fn({ button: 0, preventDefault() {} });
 				await flushMicrotasks();
 				assert.equal(staleSignal.aborted, true, "Switching view must abort in-flight request signal (B12)");
@@ -2042,7 +2059,7 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 				// B11/B12 on Live view: late fac_1 live response ignoring abort must be discarded after switching to fac_2
 				let resolveLiveStale!: (r: any) => void;
 				let liveStaleSignal: AbortSignal | undefined;
-				const appLiveRace = bootApp("?factory=fac_1&view=live", (url, init) => {
+				const appLiveRace = bootApp("?factory=fac_1&view=graph", (url, init) => {
 					if (url === "/api/factories") {
 						return Promise.resolve(jsonResp(200, [
 							{ factory_id: "fac_1", name: "F1", current_version: "v1", management: "managed" },
@@ -2155,7 +2172,7 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 				// G1. Idle polling every ~2s, visibility pause/resume, and no polling on Inspect
 				let idlePolls = 0;
 				let inspectPolls = 0;
-				const appIdle = bootApp("?factory=fac_1&view=live", async url => {
+				const appIdle = bootApp("?factory=fac_1&view=graph", async url => {
 					if (url === "/api/factories") return jsonResp(200, [{ factory_id: "fac_1", name: "F1", current_version: "v1", management: "managed" }]);
 					if (url === "/api/factories/fac_1/live") {
 						idlePolls++;
@@ -2194,7 +2211,7 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 				assert.equal(appIdle.activeTimers(), 0, "Poll timer must cancel when hidden");
 				await appIdle.advanceTimers(6000);
 				assert.equal(idlePolls, 3, "Must not poll while document.hidden is true");
-				assert.equal(appIdle.context.FactoryViewerSafe.computeNextPollAction({ activeView: "live", selectedFactoryId: "fac_1", hidden: true, inFlight: false, hasPendingTimer: false }, { type: "fetch-finished" }).action, "cancel-timer");
+				assert.equal(appIdle.context.FactoryViewerSafe.computeNextPollAction({ activeView: "graph", selectedFactoryId: "fac_1", hidden: true, inFlight: false, hasPendingTimer: false }, { type: "fetch-finished" }).action, "cancel-timer");
 
 				// Resume with immediate refresh on visible
 				await appIdle.setVisibility(false);
@@ -2203,7 +2220,7 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 				assert.equal(idlePolls, 5);
 
 				// Switching to Inspect stops polling completely
-				const inspectTab = appIdle.viewsNav.querySelectorAll("[data-view]").find(t => t.getAttribute("data-view") === "inspect")!;
+				const inspectTab = appIdle.viewsNav.querySelectorAll("[data-view]").find(t => t.getAttribute("data-view") === "definition")!;
 				for (const fn of inspectTab.listeners.get("click") ?? []) fn({ button: 0, preventDefault() {} });
 				await flushMicrotasks();
 				assert.equal(inspectPolls, 1);
@@ -2217,7 +2234,7 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 				let maxConcurrent = 0;
 				let totalLiveCalls = 0;
 				let resolveSlow!: (r: any) => void;
-				const appNoOverlap = bootApp("?factory=fac_1&view=live", async url => {
+				const appNoOverlap = bootApp("?factory=fac_1&view=graph", async url => {
 					if (url === "/api/factories") return jsonResp(200, []);
 					totalLiveCalls++;
 					if (totalLiveCalls === 1) {
@@ -2245,7 +2262,7 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 				let phase = 0;
 				let resolveBeta!: (r: any) => void;
 				let outputFetchCount = 0;
-				const appLiveFlow = bootApp("?factory=fac_1&view=live", async url => {
+				const appLiveFlow = bootApp("?factory=fac_1&view=graph", async url => {
 					if (url === "/api/factories") {
 						return jsonResp(200, [
 							{ factory_id: "fac_1", name: "Alpha", current_version: "v2", management: "managed" },
@@ -2450,7 +2467,7 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 
 				// Also verify 404 arriving on a poll AFTER a good snapshot clears lastGood and shows error (NOT Stale)
 				let poll404Phase = 0;
-				const app404Poll = bootApp("?factory=fac_1&view=live", async url => {
+				const app404Poll = bootApp("?factory=fac_1&view=graph", async url => {
 					if (url === "/api/factories") return jsonResp(200, []);
 					poll404Phase++;
 					if (poll404Phase === 1) return jsonResp(200, makeRunSnap("fac_1", "run-1", "att-1", "running", "2026-11-24T12:00:00Z", { build: "running", review: "waiting" }));
@@ -2584,7 +2601,7 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 				assert.match(appHome.content.textContent, /Damaged|Uncertain/);
 
 				// Deleted factory Live Graph never implies activity (never Idle/Waiting/Running) and shows deletion time
-				const appDel = bootApp("?factory=fac_del&view=live", async url => jsonResp(200, delFixtures[url] ?? {}));
+				const appDel = bootApp("?factory=fac_del&view=graph", async url => jsonResp(200, delFixtures[url] ?? {}));
 				await flushMicrotasks();
 				assert.match(appDel.content.textContent, /Deleted/);
 				assert.ok(appDel.content.textContent.includes(deletedAt), "Deleted Live Graph must show deletion time");
@@ -2598,17 +2615,17 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 					await flushMicrotasks();
 				};
 
-				for (const viewName of ["inspect", "queue", "requests", "proposals"]) {
+				for (const viewName of ["definition", "work", "needs-you"]) {
 					await clickDelTab(viewName);
 					assert.match(appDel.content.textContent, /Deleted/i, `${viewName} must show deleted banner`);
 					assert.ok(appDel.content.textContent.includes(deletedAt), `${viewName} must show deletion time`);
 				}
 				// Receipts without reference still shows deleted banner from factory list metadata, and with reference shows deleted banner from receipt snapshot
-				await clickDelTab("receipts");
+				await clickDelTab("work");
 				assert.match(appDel.content.textContent, /Deleted/i);
 				assert.ok(appDel.content.textContent.includes(deletedAt));
 
-				const appDelRec = bootApp("?factory=fac_del&view=receipts&reference=ref-del", async url => jsonResp(200, delFixtures[url] ?? {}));
+				const appDelRec = bootApp("?factory=fac_del&view=work&reference=ref-del", async url => jsonResp(200, delFixtures[url] ?? {}));
 				await flushMicrotasks();
 				assert.match(appDelRec.content.textContent, /Deleted/i);
 				assert.ok(appDelRec.content.textContent.includes(deletedAt));
@@ -2660,7 +2677,7 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 				let resolveB!: (r: any) => void;
 				let signalB: AbortSignal | undefined;
 
-				const appOut = bootApp("?factory=fac_1&view=live", async (url, init) => {
+				const appOut = bootApp("?factory=fac_1&view=graph", async (url, init) => {
 					if (url === "/api/factories") {
 						return jsonResp(200, [
 							{ factory_id: "fac_1", name: "Fac1", current_version: "v1", management: "managed" },
@@ -2808,7 +2825,7 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 				// 5. Switch back to node_a (in-flight), then switch factory to fac_2 -> aborts node_a & discards stale response
 				await clickNode("node_a");
 				assert.ok(signalA && !signalA.aborted);
-				appOut.context.navigateToUrl("/?factory=fac_2&view=live", true);
+				appOut.context.navigateToUrl("/?factory=fac_2&view=graph", true);
 				await flushMicrotasks();
 				assert.equal(signalA.aborted, true, "Switching factory must abort in-flight output request");
 				resolveA(jsonResp(200, {
@@ -2879,7 +2896,7 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 					},
 				};
 
-				const appN1 = bootApp("?factory=fac_1&view=live", async (url, init) => {
+				const appN1 = bootApp("?factory=fac_1&view=graph", async (url, init) => {
 					if (url === "/api/factories") {
 						return jsonResp(200, [{ factory_id: "fac_1", name: "Fac1", current_version: "v1", management: "managed" }]);
 					}
@@ -2910,7 +2927,7 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 				assert.match(appN1.content.textContent, /Loading attempt output/);
 
 				// Trigger same-factory reload (click Live Graph tab) while output request is in flight
-				const liveTab = appN1.viewsNav.querySelectorAll("[data-view]").find(t => t.getAttribute("data-view") === "live")!;
+				const liveTab = appN1.viewsNav.querySelectorAll("[data-view]").find(t => t.getAttribute("data-view") === "graph")!;
 				for (const fn of liveTab.listeners.get("click") ?? []) fn({ button: 0, preventDefault() {} });
 				await flushMicrotasks();
 
@@ -2943,7 +2960,7 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 				// Also verify AbortError recovery: if an output request aborts without rendering, the next live patch re-issues /output
 				let abortPhaseCalls = 0;
 				let abortPhaseLiveCalls = 0;
-				const appN1Abort = bootApp("?factory=fac_1&view=live", async (url) => {
+				const appN1Abort = bootApp("?factory=fac_1&view=graph", async (url) => {
 					if (url === "/api/factories") {
 						return jsonResp(200, [{ factory_id: "fac_1", name: "Fac1", current_version: "v1", management: "managed" }]);
 					}
@@ -2984,7 +3001,7 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 				assert.equal(abortPhaseCalls, 1);
 				assert.match(appN1Abort.content.textContent, /Loading attempt output/);
 
-				const liveTabAbort = appN1Abort.viewsNav.querySelectorAll("[data-view]").find(t => t.getAttribute("data-view") === "live")!;
+				const liveTabAbort = appN1Abort.viewsNav.querySelectorAll("[data-view]").find(t => t.getAttribute("data-view") === "graph")!;
 				for (const fn of liveTabAbort.listeners.get("click") ?? []) fn({ button: 0, preventDefault() {} });
 				await flushMicrotasks();
 				assert.ok(abortPhaseLiveCalls >= 2);
@@ -3020,7 +3037,7 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 					},
 				};
 
-				const appT02 = bootApp("?factory=fac_t02&view=live", async (url) => {
+				const appT02 = bootApp("?factory=fac_t02&view=graph", async (url) => {
 					if (url === "/api/factories") return jsonResp(200, [{ factory_id: "fac_t02", name: "FacT02", current_version: "v1", management: "managed" }]);
 					if (url === "/api/factories/fac_t02/live") return jsonResp(200, snap);
 					if (url === "/api/factories/fac_t02/output?node=rich") {
@@ -3232,7 +3249,7 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 					},
 				};
 
-				const appT03 = bootApp("?factory=fac_t03&view=live", async (url) => {
+				const appT03 = bootApp("?factory=fac_t03&view=graph", async (url) => {
 					if (url === "/api/factories") return jsonResp(200, [{ factory_id: "fac_t03", name: "FacT03", current_version: "v1", management: "managed" }]);
 					if (url === "/api/factories/fac_t03/live") return jsonResp(200, snap);
 					if (url === "/api/factories/fac_t03/output?node=loop_node") {
@@ -3410,7 +3427,7 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 				appT03.assertSafeDom();
 
 				// 4. Unverified attempt number & total_attempts typed absence + omitted_characters rendering (B2/B3)
-				const appUnv = bootApp("?factory=fac_t03&view=live", async (url) => {
+				const appUnv = bootApp("?factory=fac_t03&view=graph", async (url) => {
 					if (url === "/api/factories") return jsonResp(200, [{ factory_id: "fac_t03", name: "FacT03", current_version: "v1", management: "managed" }]);
 					if (url === "/api/factories/fac_t03/live") return jsonResp(200, snap);
 					if (url === "/api/factories/fac_t03/output?node=mixed_node") {
@@ -3490,7 +3507,7 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 				// M1 + M4: Node finishing during poll, plain poll issues 0 requests, new attempt opens by default while user's open/closed choices & focus survive
 				let liveStep = 0;
 				let outACalls = 0;
-				const appM1 = bootApp("?factory=fac_t04&view=live", async (url) => {
+				const appM1 = bootApp("?factory=fac_t04&view=graph", async (url) => {
 					if (url === "/api/factories") return jsonResp(200, [{ factory_id: "fac_t04", name: "FacT04", current_version: "v1", management: "managed" }]);
 					if (url === "/api/factories/fac_t04/live") {
 						liveStep++;
@@ -3711,7 +3728,7 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 				let outCallIdx = 0;
 				const outSignals: AbortSignal[] = [];
 				const outResolvers: Array<(r: any) => void> = [];
-				const appM2 = bootApp("?factory=fac_1&view=live", async (url, init) => {
+				const appM2 = bootApp("?factory=fac_1&view=graph", async (url, init) => {
 					if (url === "/api/factories") {
 						return jsonResp(200, [
 							{ factory_id: "fac_1", name: "F1", current_version: "v1", management: "managed" },
@@ -3845,7 +3862,7 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 				await flushMicrotasks();
 				assert.equal(outCallIdx, 5);
 				assert.equal(outSignals[4]!.aborted, false);
-				appM2.context.navigateToUrl("/?factory=fac_2&view=live", true);
+				appM2.context.navigateToUrl("/?factory=fac_2&view=graph", true);
 				await flushMicrotasks();
 				assert.equal(outSignals[4]!.aborted, true, "Switching factory must abort in-flight output request");
 				outResolvers[4]!(jsonResp(200, {
@@ -3860,7 +3877,7 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 
 				// M3: Failed poll-triggered refetch shows error inside Attempt output section only, leaving graph and rest of panel untouched
 				let m3LiveStep = 0;
-				const appM3 = bootApp("?factory=fac_err&view=live", async (url) => {
+				const appM3 = bootApp("?factory=fac_err&view=graph", async (url) => {
 					if (url === "/api/factories") return jsonResp(200, [{ factory_id: "fac_err", name: "FacErr", current_version: "v1", management: "managed" }]);
 					if (url === "/api/factories/fac_err/live") {
 						m3LiveStep++;
@@ -3959,7 +3976,7 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 				}
 
 				let m4LiveStep = 0;
-				const appM4 = bootApp("?factory=fac_m4&view=live", async (url) => {
+				const appM4 = bootApp("?factory=fac_m4&view=graph", async (url) => {
 					if (url === "/api/factories") return jsonResp(200, [{ factory_id: "fac_m4", name: "FacM4", current_version: "v1", management: "managed" }]);
 					if (url === "/api/factories/fac_m4/live") {
 						m4LiveStep++;
@@ -4064,7 +4081,7 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 				{
 					let m5Step = 0;
 					let m5OutCalls = 0;
-					const appM5Flap = bootApp("?factory=fac_m5&view=live", async (url) => {
+					const appM5Flap = bootApp("?factory=fac_m5&view=graph", async (url) => {
 						if (url === "/api/factories") return jsonResp(200, [{ factory_id: "fac_m5", name: "FacM5", current_version: "v1", management: "managed" }]);
 						if (url === "/api/factories/fac_m5/live") {
 							m5Step++;
@@ -4163,7 +4180,7 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 				{
 					let seqStep = 0;
 					let seqOutCalls = 0;
-					const appSeq = bootApp("?factory=fac_seq&view=live", async (url) => {
+					const appSeq = bootApp("?factory=fac_seq&view=graph", async (url) => {
 						if (url === "/api/factories") return jsonResp(200, [{ factory_id: "fac_seq", name: "FacSeq", current_version: "v1", management: "managed" }]);
 						if (url === "/api/factories/fac_seq/live") {
 							seqStep++;
@@ -4217,7 +4234,7 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 				// M6 (NB1): Attempt output card has aria-live="off"; short polite announcement fires once per finished transition, never on selection or unchanged polls
 				{
 					let m6Step = 0;
-					const appM6 = bootApp("?factory=fac_m6&view=live", async (url) => {
+					const appM6 = bootApp("?factory=fac_m6&view=graph", async (url) => {
 						if (url === "/api/factories") return jsonResp(200, [{ factory_id: "fac_m6", name: "FacM6", current_version: "v1", management: "managed" }]);
 						if (url === "/api/factories/fac_m6/live") {
 							m6Step++;
@@ -4323,7 +4340,7 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 					let m7Step = 0;
 					let m7OutACalls = 0;
 					let m7OutBCalls = 0;
-					const appM7 = bootApp("?factory=fac_m7&view=live", async (url) => {
+					const appM7 = bootApp("?factory=fac_m7&view=graph", async (url) => {
 						if (url === "/api/factories") return jsonResp(200, [{ factory_id: "fac_m7", name: "FacM7", current_version: "v1", management: "managed" }]);
 						if (url === "/api/factories/fac_m7/live") {
 							m7Step++;
@@ -4452,7 +4469,7 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 						{ note_id: "sn-0003-c", node_id: "node_a", state: "cancelled", created_at: "2026-12-07T00:00:03.000Z", cancelled_at: "2026-12-07T00:00:04.000Z", text: "cancelled note" },
 						{ note_id: "sn-0004-d", node_id: "node_a", state: "unconsumed", created_at: "2026-12-07T00:00:05.000Z", text: "unconsumed note" },
 					];
-					const appSteering = bootApp("?factory=fac_steering&view=live", async url => {
+					const appSteering = bootApp("?factory=fac_steering&view=graph", async url => {
 						if (url === "/api/factories") return jsonResp(200, [{ factory_id: "fac_steering", name: "Steering", current_version: "v1", management: "managed" }]);
 						if (url === "/api/factories/fac_steering/live") return jsonResp(200, {
 							factory_id: "fac_steering", current_version: "v1", state: "running", reason: "Running",
@@ -4478,7 +4495,7 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 					assert.ok(collectAllElements(appSteering.content).filter(node => node.classList.contains("steering-notes")).length >= 2, "live run and selected Attempt output should both show steering details");
 					appSteering.assertSafeDom();
 
-					const unavailable = bootApp("?factory=fac_unavailable&view=live", async url => {
+					const unavailable = bootApp("?factory=fac_unavailable&view=graph", async url => {
 						if (url === "/api/factories") return jsonResp(200, [{ factory_id: "fac_unavailable", name: "Unavailable", current_version: "v1", management: "managed" }]);
 						if (url === "/api/factories/fac_unavailable/live") return jsonResp(200, { factory_id: "fac_unavailable", state: "ended", run: null, graph: { evidence: "not applicable", absence: "not applicable", explanation: "Historical" }, steering: { evidence: "unavailable", absence: "evidence unavailable", explanation: "Steering notes are unavailable because the session directory was removed." } });
 						throw new Error(`Unexpected URL ${url}`);
@@ -4488,7 +4505,7 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 					assert.match(unavailable.content.textContent, /Evidence unavailable/);
 					unavailable.assertSafeDom();
 
-					const metricsFull = bootApp("?factory=fac_metrics&view=metrics", async url => {
+					const metricsFull = bootApp("?factory=fac_metrics&view=stats", async url => {
 						if (url === "/api/factories") return jsonResp(200, [{ factory_id: "fac_metrics", name: "Metrics Fac", current_version: "v1", management: "managed" }]);
 						if (url === "/api/factories/fac_metrics/metrics") {
 							return jsonResp(200, {
@@ -4575,7 +4592,7 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 					);
 					metricsFull.assertSafeDom();
 
-					const metricsWithheld = bootApp("?factory=fac_withheld&view=metrics", async url => {
+					const metricsWithheld = bootApp("?factory=fac_withheld&view=stats", async url => {
 						if (url === "/api/factories") return jsonResp(200, [{ factory_id: "fac_withheld", name: "Withheld Fac", current_version: "v1", management: "managed" }]);
 						if (url === "/api/factories/fac_withheld/metrics") {
 							return jsonResp(200, {

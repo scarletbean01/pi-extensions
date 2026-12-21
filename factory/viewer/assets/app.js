@@ -14,6 +14,7 @@ const {
   safeHref,
   pageUrl,
   pageUrlFromApiOrHref,
+  redirectLegacySearch,
   isAbsenceObject,
   getViewLabel,
   resolveStatusMeta,
@@ -517,7 +518,7 @@ function syncDrawerForViewport() {
 
 /* Views that read the live snapshot and poll on its cadence. */
 function isLiveFamilyView(view) {
-  return view === "live" || view === "overview";
+  return view === "graph" || view === "overview";
 }
 
 function selectedFactoryRecord() {
@@ -535,8 +536,7 @@ function tabHrefForView(view) {
   return pageUrl({
     factory: state.selectedFactoryId,
     view,
-    filter: view === "queue" ? state.queueFilter : "",
-    reference: view === "receipts" ? state.receiptReference : "",
+    filter: view === "work" ? state.queueFilter : "",
   });
 }
 
@@ -544,7 +544,7 @@ function updateTabIndicator() {
   const indicator = dom.tabIndicator;
   if (!indicator || !indicator.style) return;
   const activeTab = dom.viewTabs.find((tab) => tab.dataset.view === state.activeView);
-  const tabLi = activeTab?.parentNode && activeTab.parentNode.nodeType === 1 ? activeTab.parentNode : null;
+  const tabLi = activeTab?.parentNode && activeTab.parentNode.nodeType === 1 && activeTab.parentNode.classList.contains("tab") ? activeTab.parentNode : null;
   if (!activeTab || !tabLi) {
     indicator.style.left = "0px";
     indicator.style.width = "0px";
@@ -585,10 +585,12 @@ function updateChrome() {
     const href = rawHref ? safeHref(rawHref) : null;
     const available = Boolean(href);
     const parentLi = tab.parentNode && tab.parentNode.nodeType === 1 ? tab.parentNode : null;
+    setTextIfChanged(tab, getViewLabel(view, view));
     tab.classList.toggle("active", isCurrent);
     tab.classList.toggle("blue-grey-text", !available);
     tab.classList.toggle("text-lighten-2", !available);
     if (parentLi) parentLi.classList.toggle("disabled", !available);
+    if (parentLi && String(parentLi.tagName).toLowerCase() === "li" && !parentLi.classList.contains("tab")) parentLi.classList.toggle("active", isCurrent);
     if (isCurrent) {
       tab.setAttribute("aria-current", "page");
     } else {
@@ -695,7 +697,7 @@ function renderSidebarFactories() {
     const dmgList = el("div", undefined, { class: "collection" });
     for (const f of state.damagedFactories) {
       if (!f || typeof f.factory_id !== "string") continue;
-      dmgList.append(createSidebarFactoryItem(f, T.damaged_uncertain_3(f.factory_id), "inspect"));
+      dmgList.append(createSidebarFactoryItem(f, T.damaged_uncertain_3(f.factory_id), "definition"));
     }
     dmgSec.append(dmgList);
     secondary.append(dmgSec);
@@ -799,7 +801,7 @@ function renderFactoriesView(container) {
         statusPill("uncertain", T.damaged_uncertain_2),
         f.explanation || T.deletion_evidence_is_damaged,
         canOpen
-          ? buildLink(T.inspect(f.name || f.factory_id), pageUrl({ factory: f.factory_id, view: "inspect" }), "btn-flat teal-text text-darken-3")
+          ? buildLink(T.inspect(f.name || f.factory_id), pageUrl({ factory: f.factory_id, view: "definition" }), "btn-flat teal-text text-darken-3")
           : "—",
       ];
     });
@@ -1487,7 +1489,7 @@ async function requestNodeOutput(factoryId, nodeId, ds, nodeSnapshot, options) {
   }
   try {
     const data = await fetchJsonStrict(url, controller.signal);
-    if (seq !== state.outputRequestSeq || factoryId !== state.selectedFactoryId || nodeId !== state.selectedGraphNodeId || state.activeView !== "live") return;
+    if (seq !== state.outputRequestSeq || factoryId !== state.selectedFactoryId || nodeId !== state.selectedGraphNodeId || state.activeView !== "graph") return;
     if (!matchesSelectedOutputTarget(data, factoryId, nodeId)) {
       const gotFactory = data && typeof data === "object" && typeof data.factory_id === "string" ? data.factory_id : T.missing_2;
       const gotNode = data && typeof data === "object" && typeof data.node_id === "string" ? data.node_id : T.missing_2;
@@ -1507,7 +1509,7 @@ async function requestNodeOutput(factoryId, nodeId, ds, nodeSnapshot, options) {
     }
   } catch (err) {
     if (err && err.name === "AbortError") return;
-    if (seq !== state.outputRequestSeq || factoryId !== state.selectedFactoryId || nodeId !== state.selectedGraphNodeId || state.activeView !== "live") return;
+    if (seq !== state.outputRequestSeq || factoryId !== state.selectedFactoryId || nodeId !== state.selectedGraphNodeId || state.activeView !== "graph") return;
     renderAttemptOutputBody(slot, null, {
       status: err?.status || null,
       message: err?.message || T.failed_to_load_attempt_output,
@@ -2930,7 +2932,8 @@ function createAttentionCard(item, factoryId, open) {
     el("p", attentionWho(item)),
   );
   const viewLabel = getViewLabel(item.view, item.view);
-  const href = pageUrl({ factory: factoryId, view: item.view });
+  /* Finished inputs are not in the Open list, so a card that knows its input opens that receipt row directly. */
+  const href = pageUrl({ factory: factoryId, view: item.view, reference: item.linkReference || "" });
   if (href) {
     const linkRow = el("p");
     linkRow.append(buildLink(T.attention_open_in(viewLabel), href));
@@ -3454,7 +3457,7 @@ function renderInspectView(container, data) {
     form.append(field, btnCol);
     form.addEventListener("submit", (e) => {
       e.preventDefault();
-      navigateToUrl(pageUrl({ factory: state.selectedFactoryId, view: "inspect", version: select.value }), true);
+      navigateToUrl(pageUrl({ factory: state.selectedFactoryId, view: "definition", version: select.value }), true);
     });
     verBody.append(form);
 
@@ -3464,7 +3467,7 @@ function renderInspectView(container, data) {
       if (v.inspected) flags.push(T.inspected);
       const restored = resolveRestoredFromDisplay(v.restored_from);
       return [
-        { asRowHeader: true, content: buildLink(v.version, pageUrl({ factory: state.selectedFactoryId, view: "inspect", version: v.version })) },
+        { asRowHeader: true, content: buildLink(v.version, pageUrl({ factory: state.selectedFactoryId, view: "definition", version: v.version })) },
         flags.length ? flags.join(", ") : "retained",
         restored.kind === "absence" ? absenceNode(restored.value) : restored.text,
         isAbsenceObject(v.digest) ? absenceNode(v.digest) : (v.digest ? el("code", String(v.digest).slice(0, 16) + "…") : statusPill(undefined)),
@@ -3557,14 +3560,14 @@ function renderInspectView(container, data) {
   }
 }
 
-function renderQueueView(container, data) {
-  appendDeletedBannerIfPresent(container, data);
+function renderWorkView(container, data) {
+  appendDeletedBannerIfPresent(container, data, selectedFactoryRecord());
   const activeFilter = data?.filter === "all" ? "all" : state.queueFilter;
   const filterBar = el("div", undefined, { class: "section", role: "group", "aria-label": T.queue_filter_2 });
   const btnOpen = el("button", T.open_unfinished_uncertain, { type: "button", class: activeFilter === "open" ? "btn teal darken-3 white-text" : "btn-flat teal-text text-darken-3", "aria-pressed": activeFilter === "open" ? "true" : "false" });
   const btnAll = el("button", T.all_include_finished, { type: "button", class: activeFilter === "all" ? "btn teal darken-3 white-text" : "btn-flat teal-text text-darken-3", "aria-pressed": activeFilter === "all" ? "true" : "false" });
-  btnOpen.addEventListener("click", () => navigateToUrl(pageUrl({ factory: state.selectedFactoryId, view: "queue", filter: "open" }), true));
-  btnAll.addEventListener("click", () => navigateToUrl(pageUrl({ factory: state.selectedFactoryId, view: "queue", filter: "all" }), true));
+  btnOpen.addEventListener("click", () => navigateToUrl(pageUrl({ factory: state.selectedFactoryId, view: "work", filter: "open" }), true));
+  btnAll.addEventListener("click", () => navigateToUrl(pageUrl({ factory: state.selectedFactoryId, view: "work", filter: "all" }), true));
   filterBar.append(btnOpen, document.createTextNode(" "), btnAll);
   container.append(filterBar);
 
@@ -3575,12 +3578,17 @@ function renderQueueView(container, data) {
   if (headBlock) container.append(headBlock);
 
   const rows = Array.isArray(data?.entries) ? data.entries : [];
+  const wanted = state.receiptReference;
+  /* A receipt reference that is not in this list (for example a finished input under the open filter) opens on its own above the rows. */
+  if (wanted && !rows.some((r) => r.reference === wanted)) container.append(requestedReceiptRow(wanted));
+
   if (!rows.length) {
     const emptyInfo = resolveEmptyCollectionBanner(data, ev, T.no_queue_entries);
     container.append(banner(emptyInfo.pillKey, undefined, T.queue_entries, emptyInfo.reason));
     const emptyFacts = el("dl", undefined, { class: "row" });
     emptyFacts.append(factItem(T.queue_total_admitted, data?.total_count ?? 0));
     container.append(detailsDisclosure(T.queue_evidence, [emptyFacts], isEvidenceTrouble(ev)));
+    container.append(renderReceiptLookupForm());
     return;
   }
 
@@ -3589,23 +3597,121 @@ function renderQueueView(container, data) {
   lead.setAttribute("aria-label", T.queue_inputs_in_run_order);
   for (const r of rows) {
     const item = el("li", undefined, { class: "collection-item" });
-    item.append(
+    const summaryNodes = [
       el("strong", T.queue_position_mark(r.queue_position ?? T.unknown_mark)),
       el("code", r.reference || r.input_id),
       document.createTextNode(" "),
       r.bound_version ? document.createTextNode(`${LABELS.values.needsVersion(r.bound_version)} `) : unconfirmedNode(),
       document.createTextNode(" "),
       statusPill(r.disposition),
-    );
-    if (r.is_head) item.append(document.createTextNode(" "), statusPill("queued", T.queue_head));
-    if (r.uncertain === true) item.append(document.createTextNode(" "), statusPill("uncertain", T.uncertain));
-    item.append(document.createTextNode(" "), buildLink(T.receipt_for(r.reference), r.receipt_url));
+    ];
+    if (r.is_head) summaryNodes.push(document.createTextNode(" "), statusPill("queued", T.queue_head));
+    if (r.uncertain === true) summaryNodes.push(document.createTextNode(" "), statusPill("uncertain", T.uncertain));
+    item.append(createReceiptRow(summaryNodes, r.reference, Boolean(wanted) && r.reference === wanted));
     lead.append(item);
   }
   container.append(el("p", T.queue_inputs_intro(hintText("queueEntry")), { class: "grey-text text-darken-3" }), lead);
   const queueNeedsOpen = isEvidenceTrouble(ev)
     || rows.some((r) => r.uncertain === true || r.bound_version_evidence === "unavailable" || (currentVersion && r.bound_version && r.bound_version !== currentVersion));
   container.append(detailsDisclosure(T.queue_evidence, [queueEvidenceTable(rows, activeFilter, data)], queueNeedsOpen));
+  container.append(renderReceiptLookupForm());
+}
+
+function requestedReceiptRow(reference) {
+  const standalone = el("ul", undefined, { class: "collection" });
+  standalone.setAttribute("aria-label", T.work_requested_receipt);
+  const item = el("li", undefined, { class: "collection-item" });
+  item.append(createReceiptRow([el("code", reference)], reference, true));
+  standalone.append(item);
+  return standalone;
+}
+
+/* One Work row: a native disclosure whose body is the input's receipt, read the first time the row opens. */
+function createReceiptRow(summaryNodes, reference, open) {
+  const disclosure = el("details", undefined, { class: "collapsible" });
+  const summary = el("summary", undefined, { class: "collapsible-header" });
+  summary.append(...summaryNodes);
+  const body = el("div", undefined, { class: "collapsible-body" });
+  const slot = el("div");
+  body.append(slot);
+  disclosure.append(summary, body);
+  let requested = false;
+  /* Read once per row; a failed read is tried again the next time the row is opened. */
+  const loadOnce = () => {
+    if (requested || !reference) return;
+    requested = true;
+    void loadReceiptInto(slot, reference).then((ok) => { if (!ok) requested = false; });
+  };
+  disclosure.addEventListener("toggle", () => { if (disclosure.open || disclosure.hasAttribute("open")) loadOnce(); });
+  if (open) {
+    setDetailsOpen(disclosure, true);
+    loadOnce();
+  }
+  return disclosure;
+}
+
+const receiptControllers = new Set();
+
+/* Receipt reads belong to the page that started them: leaving it (or reloading it) cancels them. */
+function abortReceiptRequests() {
+  for (const controller of receiptControllers) controller.abort();
+  receiptControllers.clear();
+}
+
+/* Returns true when the receipt was read and shown, false when the read failed (so the row may try again) or was cancelled. */
+async function loadReceiptInto(slot, reference) {
+  const factoryId = state.selectedFactoryId;
+  const controller = new AbortController();
+  receiptControllers.add(controller);
+  slot.setAttribute("aria-busy", "true");
+  slot.replaceChildren(el("p", T.work_receipt_loading));
+  let data = null;
+  let errorInfo = null;
+  try {
+    data = await fetchJsonStrict(`/api/factories/${encodeURIComponent(factoryId)}/receipts?${new URLSearchParams({ reference })}`, controller.signal);
+    if (!matchesSelectedFactory(data, factoryId)) {
+      errorInfo = {
+        status: null,
+        title: T.response_did_not_match_the_selected_fa,
+        detail: T.expected_factory_but_received(factoryId, typeof data?.factory_id === "string" ? data.factory_id : T.missing_2),
+      };
+      data = null;
+    }
+  } catch (err) {
+    if (err && err.name === "AbortError") return false;
+    errorInfo = {
+      status: err?.status || null,
+      title: err?.message || T.snapshot_request_failed,
+      detail: err?.detail || T.unable_to_fetch_snapshot_evidence_from,
+    };
+  } finally {
+    receiptControllers.delete(controller);
+  }
+  slot.replaceChildren();
+  renderReceiptBody(slot, data, errorInfo);
+  slot.setAttribute("aria-busy", "false");
+  return errorInfo === null;
+}
+
+function renderReceiptLookupForm() {
+  const wrap = el("div", undefined, { class: "section" });
+  wrap.append(el("h3", T.work_lookup_heading));
+  const form = el("form", undefined, { class: "row" });
+  const field = el("div", undefined, { class: "input-field col s12 m8" });
+  const input = el("input", undefined, { id: "receipt-ref-input", name: "reference", type: "text", required: true, value: state.receiptReference || "" });
+  const label = el("label", T.submission_reference, { for: "receipt-ref-input", class: "active grey-text text-darken-3" });
+  field.append(input, label);
+  const btnCol = el("div", undefined, { class: "input-field col s12 m4" });
+  btnCol.append(el("button", T.look_up_receipt, { type: "submit", class: "btn teal darken-3 white-text" }));
+  form.append(field, btnCol);
+  form.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const ref = input.value.trim();
+    if (!ref) return;
+    navigateToUrl(pageUrl({ factory: state.selectedFactoryId, view: "work", filter: state.queueFilter, reference: ref }), true);
+  });
+  wrap.append(form);
+  return wrap;
 }
 
 function queueEvidenceTable(rows, activeFilter, data) {
@@ -3635,33 +3741,10 @@ function queueEvidenceTable(rows, activeFilter, data) {
   ));
 }
 
-function renderReceiptsView(container, data, errorInfo) {
-  appendDeletedBannerIfPresent(container, data, selectedFactoryRecord());
+function renderReceiptBody(container, data, errorInfo) {
   const receiptNote = banner("info", T.read_only_receipt, T.receipt_evidence_is_not_a_run_report, T.receipts_document_input_admission_boun);
-
-  const form = el("form", undefined, { class: "row" });
-  const field = el("div", undefined, { class: "input-field col s12 m8" });
-  const input = el("input", undefined, { id: "receipt-ref-input", name: "reference", type: "text", required: true, value: state.receiptReference || "" });
-  const label = el("label", T.submission_reference, { for: "receipt-ref-input", class: "active grey-text text-darken-3" });
-  field.append(input, label);
-  const btnCol = el("div", undefined, { class: "input-field col s12 m4" });
-  const submit = el("button", T.look_up_receipt, { type: "submit", class: "btn teal darken-3 white-text" });
-  btnCol.append(submit);
-  form.append(field, btnCol);
-  form.addEventListener("submit", (e) => {
-    e.preventDefault();
-    const ref = input.value.trim();
-    if (!ref) return;
-    navigateToUrl(pageUrl({ factory: state.selectedFactoryId, view: "receipts", reference: ref }), true);
-  });
-  container.append(form);
-
   if (errorInfo) {
     container.append(errorBanner(errorInfo.status, errorInfo.title, errorInfo.detail));
-    return;
-  }
-  if (!state.receiptReference) {
-    container.append(el("p", T.enter_a_submission_reference_above_or_));
     return;
   }
   if (!data || data.type !== "receipt") {
@@ -3723,8 +3806,24 @@ function renderReceiptsView(container, data, errorInfo) {
   container.append(detailsDisclosure(T.receipt_evidence, receiptDetailNodes, receiptNeedsOpen));
 }
 
+/* Needs you: Requests and Proposals as two sections of one read-only tab. `sections` holds each section's data or error. */
+function renderNeedsYouView(container, sections) {
+  const bannerSource = [sections.requests?.data, sections.proposals?.data].find((d) => d?.deleted);
+  appendDeletedBannerIfPresent(container, bannerSource, selectedFactoryRecord());
+  const parts = [
+    [T.needs_you_requests, sections.requests, renderRequestsView],
+    [T.needs_you_proposals, sections.proposals, renderProposalsView],
+  ];
+  for (const [heading, section, renderSection] of parts) {
+    const box = el("section");
+    box.append(el("h3", heading));
+    if (section?.error) box.append(errorBanner(section.error.status, section.error.title, section.error.detail));
+    else renderSection(box, section?.data);
+    container.append(box);
+  }
+}
+
 function renderRequestsView(container, data) {
-  appendDeletedBannerIfPresent(container, data);
   const reqEv = resolveSnapshotEvidence(data);
   container.append(banner(
     reqEv,
@@ -3835,10 +3934,9 @@ function renderRequestsView(container, data) {
 }
 
 function renderProposalsView(container, data) {
-  appendDeletedBannerIfPresent(container, data);
   const propEv = resolveSnapshotEvidence(data);
   const notActiveNote = banner("info", T.not_active_constraints, data?.note || T.proposals_are_not_the_active_constrain, T.reviewing_confirming_retiring_or_resol);
-  container.append(el("h3", T.proposed_rules_not_active_yet));
+  container.append(el("h4", T.proposed_rules_not_active_yet));
   container.append(banner(
     propEv,
     undefined,
@@ -4207,21 +4305,21 @@ function render(view, data, errorInfo) {
     dom.content.append(el("p", T.select_a_factory_from_the_factories_si));
     return;
   }
-  if (view === "receipts") {
-    renderReceiptsView(dom.content, data, errorInfo);
-    return;
-  }
   if (errorInfo) {
     dom.content.append(errorBanner(errorInfo.status, errorInfo.title, errorInfo.detail));
+    /* A failed queue read must not hide a deep-linked receipt or the lookup: both read the receipts route, not the queue. */
+    if (view === "work") {
+      if (state.receiptReference) dom.content.append(requestedReceiptRow(state.receiptReference));
+      dom.content.append(renderReceiptLookupForm());
+    }
     return;
   }
-  if (view === "live") renderLiveView(dom.content, data);
+  if (view === "graph") renderLiveView(dom.content, data);
   else if (view === "overview") mountOrPatchOverview(data, null, null);
-  else if (view === "inspect") renderInspectView(dom.content, data);
-  else if (view === "queue") renderQueueView(dom.content, data);
-  else if (view === "requests") renderRequestsView(dom.content, data);
-  else if (view === "proposals") renderProposalsView(dom.content, data);
-  else if (view === "metrics") renderMetricsView(dom.content, data);
+  else if (view === "definition") renderInspectView(dom.content, data);
+  else if (view === "work") renderWorkView(dom.content, data);
+  else if (view === "needs-you") renderNeedsYouView(dom.content, data);
+  else if (view === "stats") renderMetricsView(dom.content, data);
 }
 
 /* ---------- Fetching & Routing ---------- */
@@ -4340,31 +4438,21 @@ async function loadFactoriesList() {
   if (state.activeView === "factories") {
     dom.content.setAttribute("aria-busy", "false");
     render("factories", null, null);
-  } else if (state.activeView === "receipts" && !state.receiptReference && state.selectedFactoryId) {
-    render("receipts", null, null);
   }
 }
 
 function buildApiUrlForCurrentState() {
   const f = encodeURIComponent(state.selectedFactoryId);
   if (isLiveFamilyView(state.activeView)) return `/api/factories/${f}/live`;
-  if (state.activeView === "inspect") {
+  if (state.activeView === "definition") {
     const sp = new URLSearchParams();
     if (state.inspectVersion) sp.set("version", state.inspectVersion);
     if (state.inspectNode) sp.set("node", state.inspectNode);
     const qs = sp.toString();
     return `/api/factories/${f}/inspect${qs ? `?${qs}` : ""}`;
   }
-  if (state.activeView === "queue") {
-    return `/api/factories/${f}/queue?filter=${encodeURIComponent(state.queueFilter)}`;
-  }
-  if (state.activeView === "receipts") {
-    if (!state.receiptReference) return null;
-    return `/api/factories/${f}/receipts?${new URLSearchParams({ reference: state.receiptReference })}`;
-  }
-  if (state.activeView === "requests") return `/api/factories/${f}/requests`;
-  if (state.activeView === "proposals") return `/api/factories/${f}/proposals`;
-  if (state.activeView === "metrics") return `/api/factories/${f}/metrics`;
+  if (state.activeView === "work") return `/api/factories/${f}/queue?filter=${encodeURIComponent(state.queueFilter)}`;
+  if (state.activeView === "stats") return `/api/factories/${f}/metrics`;
   return null;
 }
 
@@ -4510,11 +4598,40 @@ async function fetchLiveView({ isPoll }) {
   }
 }
 
+/* Requests and Proposals are read together; one failing section shows its own error and never hides the other. */
+async function fetchNeedsYouSections(factoryId, signal) {
+  const read = async (path) => {
+    try {
+      const data = await fetchJsonStrict(`/api/factories/${encodeURIComponent(factoryId)}/${path}`, signal);
+      if (matchesSelectedFactory(data, factoryId)) return { data };
+      return {
+        error: {
+          status: null,
+          title: T.response_did_not_match_the_selected_fa,
+          detail: T.expected_factory_but_received(factoryId, typeof data?.factory_id === "string" ? data.factory_id : T.missing_2),
+        },
+      };
+    } catch (err) {
+      if (err && err.name === "AbortError") throw err;
+      return {
+        error: {
+          status: err?.status || null,
+          title: err?.message || T.snapshot_request_failed,
+          detail: err?.detail || T.unable_to_fetch_snapshot_evidence_from,
+        },
+      };
+    }
+  };
+  const [requests, proposals] = await Promise.all([read("requests"), read("proposals")]);
+  return { requests, proposals };
+}
+
 async function loadCurrentView() {
   clearPollTimer();
+  abortReceiptRequests();
   const reqFactory = state.selectedFactoryId;
   const reqView = state.activeView;
-  if (reqView !== "live" || !state.liveDom || state.liveDom.factoryId !== reqFactory) {
+  if (reqView !== "graph" || !state.liveDom || state.liveDom.factoryId !== reqFactory) {
     abortOutputRequest();
   }
   if (state.controller) {
@@ -4547,8 +4664,8 @@ async function loadCurrentView() {
     return;
   }
 
-  const url = buildApiUrlForCurrentState();
-  if (!url) {
+  const url = reqView === "needs-you" ? "" : buildApiUrlForCurrentState();
+  if (!url && reqView !== "needs-you") {
     dom.content.setAttribute("aria-busy", "false");
     render(reqView, null, null);
     return;
@@ -4562,6 +4679,12 @@ async function loadCurrentView() {
   const controller = new AbortController();
   state.controller = controller;
   try {
+    if (reqView === "needs-you") {
+      const sections = await fetchNeedsYouSections(reqFactory, controller.signal);
+      if (seq !== state.requestSeq || reqFactory !== state.selectedFactoryId || reqView !== state.activeView) return;
+      render(reqView, sections, null);
+      return;
+    }
     const data = await fetchJsonStrict(url, controller.signal);
     if (seq !== state.requestSeq || reqFactory !== state.selectedFactoryId || reqView !== state.activeView) return;
     if (!matchesSelectedFactory(data, reqFactory)) {
@@ -4590,6 +4713,14 @@ async function loadCurrentView() {
 }
 
 function applyUrlParams(search) {
+  /* A retired ?view= value is replaced in place (not pushed), so Back never returns to it. */
+  const redirected = redirectLegacySearch(search);
+  if (redirected !== null) {
+    search = redirected;
+    if (window.history && typeof window.history.replaceState === "function") {
+      window.history.replaceState(null, "", `${window.location.pathname}${redirected}${window.location.hash || ""}`);
+    }
+  }
   const sp = new URLSearchParams(search);
   const facParam = sp.get("factory") || "";
   const prevFactory = state.selectedFactoryId;
@@ -4647,6 +4778,7 @@ function initEventHandlers() {
         return;
       }
       e.preventDefault();
+      if (dom.sidebar?.contains(tab) && isNarrowViewport()) setDrawerOpen(false, "main");
       navigateToUrl(href, true);
     });
   }
