@@ -4656,10 +4656,10 @@ test("app.js delegate output section renders text-only metadata, bypass badge (i
 		},
 		document: { createTextNode: (value: string) => makeNode("#text", value) },
 	});
-	const textTableStart = appJs.indexOf("const T = Object.freeze({");
-	const textTableEnd = appJs.indexOf("\n});\n", textTableStart) + 5;
-	assert.ok(textTableStart > 0 && textTableEnd > textTableStart, "must locate the page wording table in app.js");
-	vm.runInContext(`${appJs.slice(textTableStart, textTableEnd)}\n${snippet}`, context);
+	// The page wording table lives in safe.js (loaded before app.js) and reaches app.js through FactoryViewerSafe.
+	const safeJs = readFileSync(new URL("../factory/viewer/assets/safe.js", import.meta.url), "utf8");
+	vm.runInContext(safeJs, context);
+	vm.runInContext(`const { T, LABELS } = globalThis.FactoryViewerSafe;\n${snippet}`, context);
 	const render = context.renderDelegateOutputSection as (del: Record<string, unknown>) => FakeNode;
 
 	const sha = "a".repeat(64);
@@ -4736,10 +4736,9 @@ test("factory viewer node delegate fact shows the Auth mode next to the posture"
 	assert.ok(start > 0, "app.js must expose delegateAuthText");
 	const end = appJs.indexOf("\n}\n", start) + 3;
 	const context = vm.createContext({});
-	const textTableStart = appJs.indexOf("const T = Object.freeze({");
-	const textTableEnd = appJs.indexOf("\n});\n", textTableStart) + 5;
-	assert.ok(textTableStart > 0 && textTableEnd > textTableStart, "must locate the page wording table in app.js");
-	vm.runInContext(`${appJs.slice(textTableStart, textTableEnd)}\n${appJs.slice(start, end)}`, context);
+	const safeJs = readFileSync(new URL("../factory/viewer/assets/safe.js", import.meta.url), "utf8");
+	vm.runInContext(safeJs, context);
+	vm.runInContext(`const { T } = globalThis.FactoryViewerSafe;\n${appJs.slice(start, end)}`, context);
 	const text = context.delegateAuthText as (d: Record<string, unknown>) => string | undefined;
 	assert.equal(text({ harness: "claude", auth: "subscription" }), "subscription");
 	assert.equal(text({ harness: "claude", auth: "api_key", provider: "foundry" }), "api_key via foundry");

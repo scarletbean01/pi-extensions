@@ -654,7 +654,7 @@ function bootShellApp(
 	appCode: string,
 	initialSearch: string,
 	fetchHandler: FetchHandler,
-	options: { narrow?: boolean } = {},
+	options: { narrow?: boolean; afterSafe?: (context: any) => void } = {},
 ) {
 	const docListeners = new Map<string, Array<(e: any) => void>>();
 	const winListeners = new Map<string, Array<(e: any) => void>>();
@@ -808,6 +808,7 @@ function bootShellApp(
 	context.globalThis = context;
 
 	vm.runInNewContext(safeCode, context);
+	options.afterSafe?.(context);
 	vm.runInNewContext(appCode, context);
 
 	const triggerResize = (nextNarrow: boolean, tabWidthBase = 100) => {
@@ -2197,7 +2198,9 @@ test("Plain labels lead every view, with identifiers and evidence under a closed
 	);
 });
 
-test("Page wording comes from the label table: no view passes literal display text to a rendering helper, and each view renders its table wording", async (t) => {
+/* Behavioural guard for the one label table: swap every table value for a marked value, render every view with rich
+   fixtures, and require that all visible text and accessible-name attributes are marked wording or fixture data. */
+test("Behavioural: every word a view shows comes from the label table (values swapped for markers)", async (t) => {
 	const { root, statePath, coordinationPath } = emptyViewerDb(t);
 	await verifyReadOnlyViewer(
 		{ stateDirs: root, viewerOptions: { statePath, coordinationPath, host: "127.0.0.1", port: 0 } },
@@ -2207,66 +2210,271 @@ test("Page wording comes from the label table: no view passes literal display te
 				fetch(`${viewer.url}/app.js`).then((r) => r.text()),
 			]);
 
-			// The tables are the only place literal display wording may live: cut them out, then scan what is left.
-			const tableStart = appCode.indexOf("const T = Object.freeze({");
-			const tableEnd = appCode.indexOf("\n});\n", tableStart) + 5;
-			const labelsStart = appCode.indexOf("const LABELS = Object.freeze({");
-			const labelsEnd = appCode.indexOf("\n});\n", labelsStart) + 5;
-			assert.ok(tableStart > 0 && tableEnd > tableStart && labelsStart >= tableEnd && labelsEnd > labelsStart, "label tables must be present");
-			const outside = appCode.slice(0, tableStart) + appCode.slice(tableEnd, labelsStart) + appCode.slice(labelsEnd);
-			const literal = "(?:\"[^\"]*[A-Za-z]{2}|`[^`$]*[A-Za-z]{2})";
-			const bypasses: Array<[string, RegExp]> = [
-				["el(tag, literal text)", new RegExp(`\\bel\\(\\s*"[a-z0-9]+"\\s*,\\s*${literal}`)],
-				["factItem(literal label)", new RegExp(`\\bfactItem\\(\\s*${literal}`)],
-				["buildTable(literal caption)", new RegExp(`\\bbuildTable\\(\\s*${literal}`)],
-				["banner(key, literal ...)", new RegExp(`\\b(?:banner|errorBanner)\\([^()]*?,\\s*${literal}`)],
-				["statusPill(value, literal label)", new RegExp(`\\bstatusPill\\([^()]*?,\\s*${literal}`)],
-				["createTextNode(literal)", new RegExp(`createTextNode\\(\\s*${literal}`)],
-				["textContent = literal", new RegExp(`\\.textContent\\s*=\\s*${literal}`)],
-				["buildLink(literal label)", new RegExp(`\\bbuildLink\\(\\s*${literal}`)],
-			];
-			for (const [name, pattern] of bypasses) {
-				const hit = outside.match(pattern);
-				assert.equal(hit, null, `display wording bypasses the label table via ${name}: ${hit?.[0]}`);
-			}
-			// Negative control: the scan would catch a bypass.
-			assert.ok(bypasses[0][1].test(`el("p", "Hello there")`), "scan must flag literal el() text");
+			const markTable = (context: any) => {
+				const safe = context.FactoryViewerSafe;
+				const seen = new Set<unknown>();
+				const mark = (holder: any) => {
+					if (seen.has(holder)) return;
+					seen.add(holder);
+					for (const key of Object.keys(holder)) {
+						const v = holder[key];
+						if (typeof v === "string") holder[key] = `«${v}»`;
+						else if (typeof v === "function") holder[key] = (...args: unknown[]) => `«${v(...args)}»`;
+						else if (v && typeof v === "object") mark(v);
+					}
+				};
+				mark(safe.T);
+				mark(safe.LABELS);
+			};
 
 			const factory = { factory_id: "fac_1", name: "Alpha", current_version: "v2", management: "managed" };
-			const boot = async (search: string, fixtures: Record<string, unknown>) => {
+			const deletedFactory = { factory_id: "fac_del", name: "Retired", current_version: "v1", management: "managed", deleted: true, deletion: { deleted_at: "2026-12-01T00:00:00Z", deleted_by: { pi_session_id: "sess-1", incarnation_id: "inc-1" } } };
+			const damagedFactory = { factory_id: "fac_dmg", name: "Damaged", damaged: true, evidence: "unavailable", status: "uncertain", explanation: "Corrupt record" };
+			const listPayload = { factories: [factory], deleted: [deletedFactory], damaged: [damagedFactory] };
+			const attempt = { attempt_id: "left.1", attempt_number: 1, max_attempts: 2, instance_id: "i1", process_state: "idle", resource_state: "open", started_at: "t0", updated_at: "t1", status: "succeeded", summary: "Did the work", completed_at: "t2" };
+			const live = (extra: Record<string, unknown> = {}) => ({
+				factory_id: "fac_1", current_version: "v2", checked_at: "t9", state: "running", reason: "Run is active.",
+				run: { run_id: "run-1", attempt_id: "att-1", bound_version: "v1" },
+				outcome: "incomplete", settlement: "unsettled", capacity_release: "held",
+				launch_blocker: { kind: "capacity", explanation: "Waiting for a slot." },
+				head_status: { eligible: false, blocking_kind: "capacity", explanation: "Head waits.", input: { reference: "ref-1", bound_version: "v1" } },
+				steering: { evidence: "available", task_id: "run-1", attempt_id: "att-1", notes: [{ note_id: "n1", state: "pending", text: "Keep it small", created_at: "t3", node_id: "left" }] },
+				graph: {
+					evidence: "available", bound_version: "v1", topology: "graph",
+					nodes: [
+						{ id: "left", kind: "agent", status: "succeeded", parked: true, current_attempt: attempt, configuration_link: { href: "/?factory=fac_1&view=inspect&version=v1&node=left", node_id: "left", version: "v1" } },
+						{ id: "right", kind: "command", status: "failed", join: { policy: "all_success" } },
+					],
+					edges: [{ from: "left", to: "right", kind: "dependency", dependency_policy: "require_success", state: "fired" }],
+				},
+				...extra,
+			});
+			const output = {
+				factory_id: "fac_1", node_id: "left", run_id: "run-1", bound_version: "v1", evidence: "available",
+				latest_attempt: {
+					attempt_id: "left.1", attempt_number: 1, max_attempts: 2, status: "succeeded", status_text: "Succeeded", result_status: "success", evidence: "available",
+					summary: "Left summary", detail: "Line 1\nLine 2",
+					verification: { items: [{ check_id: "tests", result: "pass", applicability: "current", scope_kind: "declared" }], total_count: 1, omitted_count: 0 },
+					warnings: { items: ["Warn 1"], total_count: 1, omitted_count: 0 },
+					next_steps: { items: ["Step 1"], total_count: 1, omitted_count: 0 },
+					command: { exit_code: 0, signal: null, duration_ms: 100, stdout_bytes: 5, stderr_bytes: 0, stdout_excerpt: "ok", stderr_excerpt: "" },
+					outputs_text: "{\n  \"ok\": true\n}",
+					artifacts: { items: [{ type: "file", action: "created", description: "Bundle", missing: true }], total_count: 1, omitted_count: 0 },
+				},
+			};
+			const inspect = {
+				factory_id: "fac_1", current_version: "v2", inspected_version: "v1", evidence: "available",
+				attention_summary: {
+					name: "Alpha", management: { state: "managed", explanation: "Managed by Pi." }, stop_state: { state: "active" }, current_version: { version: "v2" },
+					capacity: { queue_used: 1, queue_limit: 5, factory_slot: { state: "held" }, checkout_slot: { state: "free" }, blocking_hold: { absence: "not applicable" } },
+					queue_head: { explanation: "Head is waiting." },
+					attention: { items: [{ kind: "blocked", label: "Blocked head", explanation: "Needs you", detail_view: "queue", detail_url: "/?factory=fac_1&view=queue" }] },
+				},
+				damaged_records: { count: 1, explanation: "A record is damaged.", items: [{ scope: "version", version: "v0", absence: "evidence unavailable", explanation: "Damaged." }] },
+				versions: [{ version: "v1", current: false, inspected: true, restored_from: { absence: "not applicable" }, digest: "abcdef0123456789abcd", created_at: "t0", evidence: "available" }, { version: "v2", current: true, restored_from: { version: "v1" }, digest: { absence: "evidence unavailable" }, created_at: "t1", evidence: "unavailable" }],
+				definition: {
+					version: "v1", topology: "graph", restored_from: { absence: "not applicable" },
+					nodes: [
+						{ id: "left", anchor: "left", kind: "agent", persona: { name: "builder" }, model: { id: "m1", thinking: "low" }, dependencies: { items: [] }, join: { policy: "all_success", sources: [{ href: "/?factory=fac_1&view=inspect&version=v1&node=right", node_id: "right", version: "v1" }] }, decision: { field: "verdict", approve: "ok", reject: "no", max_revisions: 2, max_revisions_source: "node", on_exhausted: "ask", feedback_target: { absence: "not applicable" } }, feedback_target: { absence: "not applicable" }, required_checks: { items: ["test"] }, policies: {}, limits: {} },
+						{ id: "right", anchor: "right", kind: "command", command: { executable: "node", args: ["x.js"] }, dependencies: { absence: "no records" }, join: { absence: "not applicable" }, decision: { absence: "not applicable" }, feedback_target: { absence: "not applicable" }, required_checks: { absence: "not applicable" } },
+						{ id: "del", anchor: "del", kind: "delegate", delegate: { harness: "claude", permission_posture: "bypass", revision: "r1", inactivity_s: 30, unbounded_external_effects: true }, dependencies: { items: [] } },
+					],
+					limits: { max_total_attempts: 3, max_total_attempts_source: "built-in", ready_timeout_ms: 1000 },
+					not_frozen: { note: "Some inputs are not frozen.", not_frozen: [{ label: "Clock", explanation: "Time moves." }] },
+				},
+				operation_evidence: { attempts: { explanation: "none" }, admission: { absence: "no records" }, bound_versions: { explanation: "none" }, capacity: { explanation: "none" }, requests: { explanation: "none", detail_view: "requests", detail_url: "/?factory=fac_1&view=requests" }, proposals: { explanation: "none" }, attention: { explanation: "none" } },
+				steering: { evidence: "unavailable", absence: "evidence unavailable", explanation: "Gone." },
+			};
+			const queue = (entries: unknown[]) => ({ factory_id: "fac_1", filter: "open", evidence: "available", explanation: "Open queue", total_count: entries.length, entries, head_status: { eligible: true, explanation: "Head can launch." } });
+			const entry = { queue_position: 1, reference: "ref-1", input_id: "in-1", bound_version: "v1", bound_version_evidence: "unavailable", disposition: "queued", disposition_explanation: "Waiting", uncertain: true, accepted_at: "t0", is_head: true, receipt_url: "/?factory=fac_1&view=receipts&reference=ref-1" };
+			const receipt = {
+				type: "receipt", factory_id: "fac_1", reference: "ref-1", input_id: "in-1", queue_position: 1, accepted_at: "t0", bound_version: "v1", current_version: { absence: "evidence unavailable", explanation: "Unreadable" },
+				disposition: "queued", disposition_explanation: "Waiting",
+				attempt: { attempt_id: "att-1", state: "released", state_explanation: "Released", bound_version: "v1", task_id: "task-1", request_id: "req-1", release_authorized: true, release_authorized_at: { absence: "not applicable" }, created_at: "t0", updated_at: "t1", uncertain: true },
+			};
+			const requests = {
+				factory_id: "fac_1", evidence: "available", explanation: "Requests",
+				records: [
+					{ request_id: "req-1", kind: "direction", state: "pending", uncertain: true, uncertainty: "Unsure", question: "Proceed?", node_id: "left", node_attempt_id: "left.1", response_recorded: true, response_consumed: true, consumption_explanation: "Used", reconciliation: "pending", reconciliation_explanation: "Soon", choices: [{ choice_id: "ok", label: "OK", route: "approve" }], exhaustion: { blocked_by: "x", on_exhausted: "ask" }, verdict: { state: "approved" }, admissions: [{ node_id: "n", kind: "k", state: "s" }], risk_lane: { lane: "wide", requirement: "r", scope: "s" } },
+					{ request_id: "req-2", kind: "exhaustion", state: "pending", uncertain: false, question: { absence: "evidence unavailable" }, response_recorded: false, response_consumed: false, choices: [] },
+				],
+			};
+			const proposals = {
+				factory_id: "fac_1", evidence: "available", explanation: "Proposals",
+				records: [{ proposal_id: "prop-1", action: "add", reference: "ref-1", text: "Prefer small commits", provenance: { source: "agent", run_id: "r1", attempt_id: "a1", evidence_ref: "e1" }, outcome: "confirmed", outcome_explanation: "Confirmed", rejection_reason: "none", conflicting_ids: ["c1"], target_constraint_id: "t1", assigned_constraint_id: "a1", file_sync_state: "pending_write", file_sync_state_explanation: "Pending", uncertain: true, uncertainty: "Pending write" }],
+			};
+			const metrics = (extra: Record<string, unknown> = {}) => ({
+				report_only: true, schema_version: 1, factory_id: "fac_1", factory_name: "Alpha", generated_at: "t0", speed_and_cost_withheld: false,
+				outcomes: { available: true, settled_count: 2, cleared_count: 0, with_outcome_count: 1, unrecorded_count: 1, coverage_label: "2 settled, 1 with outcome", by_kind: { merged: 1 }, records: [{ input_id: "in_1", current: { seq: 1, outcome: "merged", note: "ok" }, history_count: 2, history: [] }] },
+				token_ledger: { available: true, totals: { input: 1, cache_read: 2, cache_write: 3, output: 4 }, recorded_attempts: 1, usage_unavailable_count: 1, usage_unavailable_by_reason: { pre_ledger_version: 1 }, runs_without_evidence_count: 1, runs_without_evidence_by_reason: { x: 1 }, command_nodes_skipped: 1, models: ["m1"] },
+				metrics: {
+					queue_wait: { id: "queue_wait", label: "Queue wait", available: true, value: { mean_ms: 1000, min_ms: 1, max_ms: 2, total_ms: 3 }, sample_size: 1, unavailable_count: 0, unavailable_by_reason: {} },
+					cycle_time: { id: "cycle_time", label: "Cycle time", available: true, value: { mean_ms: 5000, min_ms: 1, max_ms: 2, total_ms: 3 }, sample_size: 2, unavailable_count: 0, unavailable_by_reason: {} },
+					blocked_head_time: { id: "blocked_head_time", label: "Blocked head time", available: false, value: null, sample_size: 0, unavailable_count: 1, unavailable_by_reason: { x: 1 }, by_kind: { cap: { label: "Capacity", available: true, value: { mean_ms: 70000, min_ms: 1, max_ms: 2, total_ms: 3 }, sample_size: 1, unavailable_count: 0, unavailable_by_reason: {} } } },
+					first_pass_approval_rate: { id: "first_pass_approval_rate", label: "First-pass approval rate", available: false, value: null, numerator: 0, denominator: 0, sample_size: 0, unavailable_count: 0, unavailable_by_reason: {}, outcome_coverage: { label: "0 settled, 0 with outcome" } },
+					rollbacks_per_bound_version: { id: "rb", label: "Rollbacks per bound version", available: true, value: 1.5, total_rollbacks: 3, run_count: 2, sample_size: 2, unavailable_count: 0, unavailable_by_reason: {}, by_version: { v1: { available: true, value: 1, total_rollbacks: 1, run_count: 1, unavailable_count: 0, unavailable_by_reason: {} } }, outcome_coverage: { label: "2 settled" } },
+					human_intervention_rate: { id: "h", label: "Human intervention rate", available: true, value: 0.5, numerator: 1, denominator: 2, sample_size: 2, unavailable_count: 0, unavailable_by_reason: {}, steering_note_count: 1, direction_request_count: 0, outcome_coverage: { label: "2 settled" } },
+				},
+				...extra,
+			});
+
+			const collectStrings = (v: unknown, out: Set<string>) => {
+				if (typeof v === "string") out.add(v);
+				else if (typeof v === "number") out.add(String(v));
+				else if (Array.isArray(v)) for (const x of v) collectStrings(x, out);
+				else if (v && typeof v === "object") for (const [k, x] of Object.entries(v)) { out.add(k); collectStrings(x, out); }
+			};
+			const unmarkedWording = (app: ReturnType<typeof bootShellApp>, data: Set<string>) => {
+				const strip = (text: string) => {
+					let out = text;
+					for (let guard = 0; guard < 50 && /«[^«»]*»/.test(out); guard++) out = out.replace(/«[^«»]*»/g, " ");
+					for (const d of [...data].sort((a, b) => b.length - a.length)) if (d.length > 1) out = out.split(d).join(" ");
+					return out;
+				};
+				const bad: string[] = [];
+				const walk = (node: FakeNode) => {
+					if (node instanceof FakeTextNode) {
+						const left = strip(node.textContent);
+						if (/[A-Za-z]{2}/.test(left)) bad.push(`text "${node.textContent}"`);
+					} else if (node instanceof FakeElement) {
+						for (const attr of ["title", "aria-label", "placeholder", "alt"]) {
+							const val = node.getAttribute(attr);
+							if (val && /[A-Za-z]{2}/.test(strip(val))) bad.push(`${attr}="${val}" on <${node.tagName}>`);
+						}
+						for (const child of node.children) walk(child);
+					}
+				};
+				// The shell markup itself is static HTML (index.html); the script's output is #content and the sidebar list.
+				walk(app.content);
+				walk(app.factoriesList);
+				return bad;
+			};
+
+			const run = async (name: string, search: string, fixtures: Record<string, unknown>, marked: boolean, drive?: (app: ReturnType<typeof bootShellApp>) => Promise<void>) => {
 				const app = bootShellApp(viewer.url, safeCode, appCode, search, async (url) => {
-					if (url === "/api/factories") return jsonResp(200, [factory]);
+					if (url === "/api/factories") return jsonResp(200, listPayload);
 					return jsonResp(200, fixtures[url] ?? {});
-				});
+				}, marked ? { afterSafe: markTable } : {});
+				await flushMicrotasks();
+				if (drive) await drive(app);
+				const data = new Set<string>();
+				collectStrings(fixtures, data);
+				collectStrings(listPayload, data);
+				return { name, app, bad: unmarkedWording(app, data) };
+			};
+
+			const selectLeft = async (app: ReturnType<typeof bootShellApp>) => {
+				const node = app.content.querySelectorAll("g").find((g) => g.getAttribute("data-node-id") === "left")!;
+				for (const fn of node.listeners.get("click") ?? []) fn({});
+				await flushMicrotasks();
+			};
+			const cases: Array<[string, string, Record<string, unknown>, ((app: ReturnType<typeof bootShellApp>) => Promise<void>)?]> = [
+				["factories", "?view=factories", {}],
+				["live running + selected node", "?factory=fac_1&view=live", { "/api/factories/fac_1/live": live(), "/api/factories/fac_1/output?node=left": output }, selectLeft],
+				["live stale", "?factory=fac_1&view=live", { "/api/factories/fac_1/live": live() }, async (app) => {
+					app.context.mountOrPatchLiveView(live(), null, { lastCheckedAt: "t5", reason: "Refresh failed", detail: "Offline" });
+				}],
+				["live deleted", "?factory=fac_del&view=live", { "/api/factories/fac_del/live": { factory_id: "fac_del", current_version: "v1", deleted: true, deletion: { deleted_at: "2026-12-01T00:00:00Z" }, state: "deleted", reason: "Gone", run: null, graph: { evidence: "not applicable", absence: "not applicable", explanation: "Deleted" } } }],
+				["live uncertain", "?factory=fac_1&view=live", { "/api/factories/fac_1/live": live({ state: "uncertain", run: { absence: "evidence unavailable", explanation: "Lost" }, graph: { evidence: "unavailable", absence: "evidence unavailable", explanation: "Lost" }, outcome: undefined, settlement: undefined }) }],
+				["live idle", "?factory=fac_1&view=live", { "/api/factories/fac_1/live": { factory_id: "fac_1", current_version: "v2", checked_at: "t", state: "idle", reason: "Nothing queued.", run: null, graph: { evidence: "not applicable", absence: "no records", explanation: "Idle" } } }],
+				["live ended clean", "?factory=fac_1&view=live", { "/api/factories/fac_1/live": live({ state: "ended", outcome: "succeeded", settlement: "settled", capacity_release: "released", run: { run_id: "run-1", attempt_id: "att-1", bound_version: "v2" } }) }],
+				["inspect", "?factory=fac_1&view=inspect&version=v1&node=left", { "/api/factories/fac_1/inspect": { ...inspect, target_node: { verified: true, version: "v1", node: { id: "left", anchor: "left" }, explanation: "Resolved" } } }],
+				["inspect unavailable", "?factory=fac_1&view=inspect", { "/api/factories/fac_1/inspect": { factory_id: "fac_1", evidence: "unavailable", explanation: "Cannot inspect" } }],
+				["queue", "?factory=fac_1&view=queue", { "/api/factories/fac_1/queue?filter=open": queue([entry]) }],
+				["queue empty", "?factory=fac_1&view=queue", { "/api/factories/fac_1/queue?filter=open": { ...queue([]), absence: "no records" } }],
+				["receipts", "?factory=fac_1&view=receipts&reference=ref-1", { "/api/factories/fac_1/receipts?reference=ref-1": receipt }],
+				["receipts blank", "?factory=fac_1&view=receipts", {}],
+				["requests", "?factory=fac_1&view=requests", { "/api/factories/fac_1/requests": requests }],
+				["requests empty", "?factory=fac_1&view=requests", { "/api/factories/fac_1/requests": { factory_id: "fac_1", evidence: "available", explanation: "Requests", records: [], absence: "no records" } }],
+				["proposals", "?factory=fac_1&view=proposals", { "/api/factories/fac_1/proposals": proposals }],
+				["proposals empty", "?factory=fac_1&view=proposals", { "/api/factories/fac_1/proposals": { factory_id: "fac_1", evidence: "available", explanation: "Proposals", records: [], absence: "no records" } }],
+				["metrics", "?factory=fac_1&view=metrics", { "/api/factories/fac_1/metrics": metrics() }],
+				["metrics withheld", "?factory=fac_1&view=metrics", { "/api/factories/fac_1/metrics": metrics({ speed_and_cost_withheld: true, speed_and_cost_withheld_reason: "No quality metric" }) }],
+				["metrics unavailable", "?factory=fac_1&view=metrics", { "/api/factories/fac_1/metrics": { factory_id: "fac_1", evidence: "unavailable", explanation: "Gone" } }],
+			];
+			const bypasses: Record<string, string[]> = {};
+			for (const [name, search, fixtures, drive] of cases) {
+				const result = await run(name, search, fixtures, true, drive);
+				assert.ok(result.app.content.textContent.includes("«") || result.app.factoriesList.textContent.includes("«"), `${name}: the view renders table wording`);
+				if (result.bad.length) bypasses[name] = [...new Set(result.bad)].slice(0, 12);
+			}
+			assert.deepEqual(bypasses, {}, "wording that bypasses the label table");
+
+			// Negative control: with the table left unmarked, the same check flags the rendered wording.
+			const control = await run("control", "?factory=fac_1&view=queue", { "/api/factories/fac_1/queue?filter=open": queue([entry]) }, false);
+			assert.ok(control.bad.length > 5, "the check must flag wording when the table is not marked");
+		},
+	);
+});
+
+test("Details accessible names, in-progress and no-sample wording, and empty-queue Details", async (t) => {
+	const { root, statePath, coordinationPath } = emptyViewerDb(t);
+	await verifyReadOnlyViewer(
+		{ stateDirs: root, viewerOptions: { statePath, coordinationPath, host: "127.0.0.1", port: 0 } },
+		async (viewer) => {
+			const [safeCode, appCode] = await Promise.all([
+				fetch(`${viewer.url}/safe.js`).then((r) => r.text()),
+				fetch(`${viewer.url}/app.js`).then((r) => r.text()),
+			]);
+			const factory = { factory_id: "fac_1", name: "Alpha", current_version: "v2", management: "managed" };
+			const boot = async (search: string, fixtures: Record<string, unknown>) => {
+				const app = bootShellApp(viewer.url, safeCode, appCode, search, async (url) => (url === "/api/factories" ? jsonResp(200, [factory]) : jsonResp(200, fixtures[url] ?? {})));
 				await flushMicrotasks();
 				return app;
 			};
-			const text = (app: { content: FakeElement }) => app.content.textContent;
-			const headings = (app: { content: FakeElement }) => collectAllElements(app.content).filter((e) => /^h[3-5]$/.test(e.tagName)).map((e) => e.textContent);
+			const detailsOf = (root: FakeElement) => root.querySelectorAll("details").filter((d) => d.querySelector("summary")?.textContent === "Details");
+			const isOpen = (d: FakeElement) => d.open || d.hasAttribute("open");
+			const liveBase = (extra: Record<string, unknown>) => ({
+				factory_id: "fac_1", current_version: "v2", checked_at: "t", state: "running", reason: "Active",
+				run: { run_id: "run-1", attempt_id: "att-1", bound_version: "v2" }, outcome: "incomplete", settlement: "unsettled", capacity_release: "held",
+				graph: { evidence: "available", bound_version: "v2", topology: "graph", nodes: [{ id: "left", kind: "agent", status: "running" }], edges: [] },
+				...extra,
+			});
 
-			// Every view renders its headings and banners from the table wording (unchanged strings).
-			const live = await boot("?factory=fac_1&view=live", { "/api/factories/fac_1/live": { factory_id: "fac_1", current_version: "v2", checked_at: "t", state: "idle", reason: "No queued inputs.", run: null, graph: { evidence: "not applicable", absence: "no records", explanation: "Idle" } } });
-			assert.match(text(live), /Factory live state: idle/);
-			assert.match(text(live), /Run graph/);
-			assert.ok(headings(live).includes("Steering notes"));
-			const inspect = await boot("?factory=fac_1&view=inspect", { "/api/factories/fac_1/inspect": { factory_id: "fac_1", current_version: "v2", inspected_version: "v2", evidence: "available", attention_summary: { name: "Alpha", management: { state: "managed" }, stop_state: { state: "active" } }, versions: [], definition: { version: "v2", topology: "graph", nodes: [] } } });
-			for (const h of ["What needs my attention?", "Definition versions & selector", "Inspected definition (v2)"]) assert.ok(headings(inspect).includes(h), `inspect heading ${h}`);
-			assert.match(text(inspect), /Outstanding attention/);
-			const queue = await boot("?factory=fac_1&view=queue", { "/api/factories/fac_1/queue?filter=open": { factory_id: "fac_1", filter: "open", evidence: "available", explanation: "Open queue", entries: [] } });
-			assert.match(text(queue), /Queue \(open filter\)/);
-			assert.match(text(queue), /Queue entries/);
-			const receipts = await boot("?factory=fac_1&view=receipts", {});
-			assert.match(text(receipts), /Enter a submission reference above/);
-			const requests = await boot("?factory=fac_1&view=requests", { "/api/factories/fac_1/requests": { factory_id: "fac_1", evidence: "available", explanation: "Requests", records: [] } });
-			assert.match(text(requests), /Direction & exhaustion requests \(read-only observation\)/);
-			assert.match(text(requests), /Request records/);
-			const proposals = await boot("?factory=fac_1&view=proposals", { "/api/factories/fac_1/proposals": { factory_id: "fac_1", evidence: "available", explanation: "Proposals", records: [] } });
-			assert.match(text(proposals), /Constraint proposals/);
-			assert.match(text(proposals), /Not active constraints/);
-			const metrics = await boot("?factory=fac_1&view=metrics", { "/api/factories/fac_1/metrics": { factory_id: "fac_1", evidence: "unavailable", explanation: "Factory metrics evidence is unavailable." } });
-			assert.match(text(metrics), /Factory metrics/);
-			const factories = await boot("?view=factories", {});
-			assert.match(text(factories), /Published active factories in the configured state directory/);
+			// A running run reads as in progress, never as wrapping up; a finished-but-unsettled one does.
+			const running = await boot("?factory=fac_1&view=live", { "/api/factories/fac_1/live": liveBase({}) });
+			assert.match(running.content.textContent, /Still in progress/);
+			assert.doesNotMatch(running.content.textContent, /wrapping up/);
+			const wrapping = await boot("?factory=fac_1&view=live", { "/api/factories/fac_1/live": liveBase({ state: "ended", outcome: "succeeded" }) });
+			assert.match(wrapping.content.textContent, /Finished, still wrapping up/);
+
+			// Each Details has a visible "Details" word and an accessible name that names its section.
+			assert.equal(detailsOf(running.content)[0].querySelector("summary")?.getAttribute("aria-label"), "Details: Run evidence");
+			const requests = await boot("?factory=fac_1&view=requests", { "/api/factories/fac_1/requests": {
+				factory_id: "fac_1", evidence: "available", explanation: "R",
+				records: ["req-a", "req-b"].map((id) => ({ request_id: id, kind: "direction", state: "pending", uncertain: false, question: "Q?", response_recorded: false, response_consumed: false, choices: [] })),
+			} });
+			const names = detailsOf(requests.content).map((d) => d.querySelector("summary")?.getAttribute("aria-label"));
+			assert.equal(names.length, 2);
+			assert.equal(new Set(names).size, 2, "repeated Details are distinguishable by accessible name");
+			assert.ok(names.every((n) => n?.startsWith("Details: ") && /req-[ab]/.test(n)));
+
+			// Metrics: no usable sample yet is neutral and keeps Details closed; counted unavailable evidence opens it; withheld stays closed.
+			const metricsBase = (rate: Record<string, unknown>, extra: Record<string, unknown> = {}) => ({
+				report_only: true, schema_version: 1, factory_id: "fac_1", factory_name: "Alpha", generated_at: "t", speed_and_cost_withheld: false,
+				outcomes: { available: true, settled_count: 0, with_outcome_count: 0, unrecorded_count: 0, coverage_label: "0 settled, 0 with outcome", by_kind: {}, records: [] },
+				token_ledger: { available: false },
+				metrics: {
+					cycle_time: { id: "cycle_time", available: false, value: null, sample_size: 0, unavailable_count: 0, unavailable_by_reason: {} },
+					first_pass_approval_rate: { id: "f", label: "First-pass", available: false, value: null, sample_size: 0, unavailable_by_reason: {}, ...rate },
+				},
+				...extra,
+			});
+			const noSample = await boot("?factory=fac_1&view=metrics", { "/api/factories/fac_1/metrics": metricsBase({ unavailable_count: 0 }) });
+			assert.match(noSample.content.textContent, /No data yet/);
+			assert.doesNotMatch(noSample.content.textContent.slice(0, noSample.content.textContent.indexOf("Details")), /Can't confirm/);
+			assert.equal(isOpen(detailsOf(noSample.content)[0]), false, "no-sample metrics keep Details closed");
+			const damaged = await boot("?factory=fac_1&view=metrics", { "/api/factories/fac_1/metrics": metricsBase({ unavailable_count: 2 }) });
+			assert.match(damaged.content.textContent, /Can't confirm: data missing/);
+			assert.equal(isOpen(detailsOf(damaged.content)[0]), true, "counted unavailable evidence opens Details");
+			const withheld = await boot("?factory=fac_1&view=metrics", { "/api/factories/fac_1/metrics": metricsBase({ unavailable_count: 0 }, { speed_and_cost_withheld: true, speed_and_cost_withheld_reason: "No quality metric" }) });
+			assert.match(withheld.content.textContent, /Speed and cost figures are withheld/);
+			assert.equal(isOpen(detailsOf(withheld.content)[0]), false, "withheld figures are explained in the lead; Details stays closed");
+
+			// An empty Queue still renders its Details.
+			const emptyQueue = await boot("?factory=fac_1&view=queue", { "/api/factories/fac_1/queue?filter=open": { factory_id: "fac_1", filter: "open", evidence: "available", explanation: "Open", entries: [], absence: "no records" } });
+			assert.equal(detailsOf(emptyQueue.content).length, 1);
+			assert.equal(isOpen(detailsOf(emptyQueue.content)[0]), false);
 		},
 	);
 });

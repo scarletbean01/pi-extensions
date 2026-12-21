@@ -5,6 +5,8 @@
 const SVG_NS = "http://www.w3.org/2000/svg";
 const Safe = window.FactoryViewerSafe;
 const {
+  LABELS,
+  T,
   VALID_ID,
   VALID_VERSION,
   VALID_VIEWS,
@@ -359,559 +361,8 @@ function errorBanner(status, message, detail) {
 
 /* ---------- Label table (the single source of display wording) ---------- */
 
-/* Literal page wording: every sentence, heading, caption and field name a view shows. Entries that take values are functions. */
-const T = Object.freeze({
-  __proto__: null,
-  steering_notes: (p1) => `Steering notes${p1}`,
-  no_steering_notes_recorded_for_this_no: "No steering notes recorded for this node.",
-  no_steering_notes_recorded: "No steering notes recorded.",
-  steering_notes_omitted: (p1) => `${p1} steering notes omitted.`,
-  unknown_not_provided: "Unknown (not provided)",
-  link_unavailable: (p1) => `${p1} (link unavailable)`,
-  http: (p1) => `! HTTP ${p1}`,
-  error: "! Error",
-  request_failed: "Request failed",
-  unknown_factory: "Unknown factory",
-  loading_factories: "Loading factories...",
-  damaged_uncertain: (p1) => `Damaged / uncertain (${p1})`,
-  deleted: (p1) => `Deleted (${p1})`,
-  no_deleted_factories: "No deleted factories.",
-  damaged_uncertain_factories: "Damaged / uncertain factories",
-  deleted_factories: "Deleted factories",
-  queue_head_eligibility: "Queue head eligibility",
-  without_stop_fence: (p1) => `Without stop fence: ${p1}`,
-  delegate: "Delegate ",
-  command_output: "Command output",
-  spawn_error: "Spawn error",
-  termination_error: "Termination error",
-  standard_output: "Standard output",
-  no_standard_output_excerpt_recorded: "No standard output excerpt recorded.",
-  standard_error: "Standard error",
-  no_standard_error_excerpt_recorded: "No standard error excerpt recorded.",
-  truncated_items_omitted: (p1) => `… [truncated, ${p1} items omitted]`,
-  summary: "Summary",
-  no_summary_recorded: "No summary recorded.",
-  detail: "Detail",
-  no_detail_recorded: "No detail recorded.",
-  verification: "Verification",
-  unknown: "unknown",
-  no_description_recorded: "No description recorded.",
-  truncated_character_omitted: (p1, p2) => `… [truncated, ${p1} character${p2} omitted]`,
-  disposition_reason: "Disposition reason",
-  recorded_error: "Recorded error",
-  causes: "Causes",
-  truncated_attempt_omitted: (p1, p2) => `… [truncated, ${p1} attempt${p2} omitted]`,
-  loading_attempt_output: "Loading attempt output…",
-  parked: "◷ Parked",
-  selected_node: "Selected node",
-  select_a_node_in_the_graph_click_or_pr: "Select a node in the graph (click or press Enter/Space on a focused node) to inspect its current attempt and version-bound configuration.",
-  attempt_output: "Attempt output",
-  optional_attempt_timestamps: "Optional attempt timestamps",
-  run_graph_topology_bound: (p1, p2) => `Run graph topology (${p1}, bound ${p2})`,
-  dependency_require_success_solid_line_: "Dependency (require_success): solid line + filled arrow",
-  dependency_allow_partial_dashed_line_h: "Dependency (allow_partial): dashed line + hollow arrow",
-  feedback_edge_dotted_dashed_loop_arc_d: "Feedback edge: dotted-dashed loop arc + diamond arrow",
-  join_node_join_badge_multiple_inbound_: "Join node: [JOIN] badge + multiple inbound edges",
-  zoom_in: "Zoom in (+)",
-  zoom_out: "Zoom out (-)",
-  reset_0: "Reset (0)",
-  pan_left: "Pan left",
-  pan_right: "Pan right",
-  pan_up: "Pan up",
-  pan_down: "Pan down",
-  policy: (p1) => `policy: ${p1} — `,
-  unknown_2: "Unknown",
-  approve_reject: (p1, p2, p3) => `${p1}: approve=${p2}, reject=${p3}`,
-  max_revisions_on_exhausted: (p1, p2, p3) => `Max revisions: ${p1} (${p2}) · On exhausted: ${p3}`,
-  optional_node_policies_limits: "Optional node policies & limits",
-  what_needs_my_attention: "What needs my attention?",
-  queue_head: "Queue head",
-  outstanding_attention: "Outstanding attention",
-  damaged_or_unavailable_records: "Damaged or unavailable records",
-  definition_versions_selector: "Definition versions & selector",
-  selecting_a_retained_version_inspects_: "Selecting a retained version inspects that definition only; current version, queue, and capacity remain live.",
-  current: " (current)",
-  damaged: " [damaged]",
-  inspected_definition_version: "Inspected definition version",
-  inspect_version: "Inspect version",
-  inspected_definition: (p1) => `Inspected definition (${p1})`,
-  definition_limits_runtime_assumptions_: "Definition limits & runtime assumptions (what is not frozen)",
-  operation_evidence_summary: "Operation & evidence summary",
-  open_unfinished_uncertain: "Open (unfinished & uncertain)",
-  all_include_finished: "All (include finished)",
-  submission_reference: "Submission reference",
-  look_up_receipt: "Look up receipt",
-  enter_a_submission_reference_above_or_: "Enter a submission reference above or follow a receipt link from the Queue view.",
-  question: "Question: ",
-  choices: "Choices: ",
-  route: (p1) => ` -> route: ${p1}`,
-  s_not_active_yet: (p1) => `${p1}s (not active yet)`,
-  source: (p1) => `Source: ${p1}`,
-  rejection_reason: (p1) => `Rejection reason: ${p1}`,
-  conflicts: (p1) => `Conflicts: ${p1}`,
-  ref: (p1) => `Ref: ${p1}`,
-  target: (p1) => `Target: ${p1}`,
-  assigned: (p1) => `Assigned: ${p1}`,
-  speed_and_cost_figures_are_withheld_un: "Speed and cost figures are withheld until a quality metric is available.",
-  metrics_summary: (p1) => `Metrics summary: ${p1}`,
-  generated_at: (p1) => `Generated at: ${p1}`,
-  token_and_cache_ledger: "Token and cache ledger",
-  evidence_unavailable: (p1) => `evidence unavailable (${p1})`,
-  outcome_records_separate_from_settleme: "Outcome records (separate from settlement)",
-  settled_outcome_evidence_unavailable: (p1) => `${p1} settled, outcome evidence unavailable`,
-  evidence_unavailable_2: (p1, p2) => `evidence unavailable${p1} — ${p2}`,
-  t_0_settled_0_with_outcome: "0 settled, 0 with outcome",
-  evidence_unavailable_3: (p1) => `evidence unavailable — ${p1}`,
-  settled_with_outcome: (p1, p2) => `${p1} settled, ${p2} with outcome`,
-  select_a_factory_from_the_factories_si: "Select a factory from the Factories sidebar or Factories view first.",
-  loading_live_graph: "Loading Live Graph…",
-  loading: (p1) => `Loading ${p1}…`,
-  deleted_2: "Deleted",
-  this_factory_is_permanently_deleted: "This factory is permanently deleted",
-  no_published_factories: "No published factories",
-  no_factories_are_published_in_this_con: "No factories are published in this configured state directory.",
-  no_records: "No records",
-  no_active_factories: "No active factories",
-  no_active_factories_remain_see_damaged: "No active factories remain; see Damaged or Deleted sections below.",
-  damaged_2: "Damaged",
-  deletion_evidence_could_not_be_verifie: "Deletion evidence could not be verified for one or more factories",
-  affected_factories_fail_closed_and_are: "Affected factories fail closed and are never shown as active.",
-  stale: "Stale",
-  showing_last_good_snapshot_refresh_fai: "Showing last good snapshot (refresh failed)",
-  launch_blocker: "Launch blocker",
-  queue_head_blocked: (p1) => `Queue head blocked (${p1})`,
-  run_graph: "Run graph",
-  evidence_unavailable_4: "Evidence unavailable",
-  factory_inspection_unavailable: "Factory inspection unavailable",
-  unverifiable_link_target: "Unverifiable link target",
-  target_could_not_be_verified_in: (p1) => `Target could not be verified in ${p1}`,
-  target_resolved: "Target resolved",
-  showing_in: (p1, p2) => `Showing ${p1} in ${p2}`,
-  definition_unavailable: "Definition unavailable",
-  definition_is_unavailable: (p1) => `Definition ${p1} is unavailable`,
-  the_selected_retained_definition_could: "The selected retained definition could not be verified.",
-  queue_filter: (p1) => `Queue (${p1} filter)`,
-  queue_entries: "Queue entries",
-  read_only_receipt: "Read-only receipt",
-  receipt_evidence_is_not_a_run_report: "Receipt evidence is not a run report.",
-  receipts_document_input_admission_boun: "Receipts document input admission, bound version, disposition, and launch attempt state only.",
-  receipt_unavailable: "Receipt unavailable",
-  uncertain: "Uncertain",
-  attempt_evidence_is_uncertain: "Attempt evidence is uncertain",
-  direction_exhaustion_requests_read_onl: "Direction & exhaustion requests (read-only observation)",
-  answering_or_waking_requests_stays_in_: (p1) => `${p1} Answering or waking requests stays in Pi.`,
-  request_records: "Request records",
-  request_evidence_uncertainty: "Request evidence uncertainty",
-  not_active_constraints: "Not active constraints",
-  proposals_are_not_the_active_constrain: "Proposals are not the active constraints file.",
-  reviewing_confirming_retiring_or_resol: "Reviewing, confirming, retiring, or resolving proposal conflicts stays in Pi.",
-  constraint_proposals: "Constraint proposals",
-  proposal_records: "Proposal records",
-  factory_metrics: "Factory metrics",
-  factory_metrics_evidence_is_unavailabl: "Factory metrics evidence is unavailable.",
-  read_only_summary: "Read-only summary",
-  shared_telemetry_projection: "Shared telemetry projection",
-  matches_factory_metrics_json_no_curren: "Matches /factory metrics --json. No currency cost is stored, and speed/cost numbers are withheld when no quality metric is available.",
-  withheld: "Withheld",
-  speed_and_token_totals_withheld: "Speed and token totals withheld",
-  no_quality_metric_available_alongside_: "No quality metric available alongside speed and cost",
-  unable_to_load_factories_list: "Unable to load factories list",
-  eligible_to_launch: "Eligible to launch",
-  blocking_kind: "Blocking kind",
-  head_input: "Head input",
-  harness: "Harness",
-  unavailable: "unavailable",
-  cli_version: "CLI version",
-  permission_posture: "Permission posture",
-  auth_mode: "Auth mode",
-  error_class: "Error class",
-  none: "none",
-  session_id: "Session ID",
-  transcript: "Transcript",
-  usage: "Usage",
-  exit_code: "Exit code",
-  null: "null",
-  signal: "Signal",
-  duration: "Duration",
-  ms: (p1) => `${p1} ms`,
-  output_bytes: "Output bytes",
-  stdout_b_stderr_b: (p1, p2) => `stdout ${p1} B, stderr ${p2} B`,
-  attempt_id: "Attempt ID",
-  attempt_number: "Attempt number",
-  completed_at: "Completed at",
-  attempt_count: "Attempt count",
-  of: (p1, p2) => `${p1} of ${p2}`,
-  instance_id: "Instance ID",
-  process_state: "Process state",
-  resource_state: "Resource state",
-  result_status: "Result status",
-  command_outcome: "Command outcome",
-  exit_signal_duration_ms: (p1, p2, p3) => `exit=${p1}, signal=${p2}, duration=${p3}ms`,
-  waiting_on: "Waiting on",
-  review_loop: "Review loop",
-  finalized: "finalized",
-  not_finalized: "not finalized",
-  last_verdict: (p1) => ` · last verdict: ${p1}`,
-  attempt: (p1, p2, p3, p4) => `attempt ${p1}/${p2} · ${p3}${p4}`,
-  join_policy: "Join policy",
-  started_at: "Started at",
-  updated_at: "Updated at",
-  waiting_for_human_since: "Waiting for human since",
-  persona: "Persona",
-  model: "Model",
-  command: "Command",
-  delegate_2: "Delegate",
-  dependencies: "Dependencies",
-  join: "Join",
-  decision: "Decision",
-  feedback_target: "Feedback target",
-  required_checks: "Required checks",
-  tools_policy: "Tools policy",
-  skills_policy: "Skills policy",
-  extensions_policy: "Extensions policy",
-  dependency_policy: "Dependency policy",
-  intervention_policy: "Intervention policy",
-  task_timeout: "Task timeout",
-  dependency_wait_timeout: "Dependency wait timeout",
-  inspected_version: "Inspected version",
-  factory_run_slot: "Factory run slot",
-  checkout_slot: "Checkout slot",
-  blocking_hold: "Blocking hold",
-  version: "Version",
-  topology: "Topology",
-  restore_provenance: "Restore provenance",
-  max_total_attempts: "Max total attempts",
-  ready_timeout: "Ready timeout",
-  default_task_timeout: "Default task timeout",
-  liveness_timeout: "Liveness timeout",
-  cancel_grace: "Cancel grace",
-  input_id: "Input ID",
-  queue_position: "Queue position",
-  accepted_at: "Accepted at",
-  disposition: "Disposition",
-  disposition_details: "Disposition details",
-  attempt_state: "Attempt state",
-  state_explanation: "State explanation",
-  task_id: "Task ID",
-  request_id: "Request ID",
-  release_authorized: "Release authorized",
-  release_authorized_at: "Release authorized at",
-  created_at: "Created at",
-  node: "Node",
-  node_attempt: "Node attempt",
-  response_recorded: "Response recorded",
-  response_consumed: "Response consumed",
-  reconciliation: "Reconciliation",
-  run_task_id: "Run task ID",
-  exhaustion: "Exhaustion",
-  blocked_by_on_exhausted: (p1, p2) => `blocked by: ${p1}; on_exhausted: ${p2}`,
-  terminated: "Terminated",
-  at: (p1, p2) => `${p1} at ${p2}`,
-  decision_verdict: "Decision verdict",
-  downstream_admissions: "Downstream admissions",
-  risk_lane: "Risk lane",
-  scope: (p1, p2, p3) => `${p1} (${p2}, scope: ${p3})`,
-  run: "run",
-  runs: "runs",
-  damaged_uncertain_2: "Damaged / uncertain",
-  unbounded_external_effects: "Unbounded external effects",
-  missing: "Missing",
-  command_2: "command",
-  delegate_3: "delegate",
-  agent: "agent",
-  version_damaged: "Version damaged",
-  published_active_factories_in_the_conf: "Published active factories in the configured state directory",
-  identifiers_of_the_published_active_fa: "Identifiers of the published active factories",
-  factories_with_damaged_deletion_eviden: "Factories with damaged deletion evidence",
-  permanently_retired_deleted_factories: "Permanently retired (deleted) factories",
-  attempt_causes: "Attempt causes",
-  node_blocker_failure_causes: "Node blocker/failure causes",
-  outstanding_attention_items_requiring_: "Outstanding attention items requiring operator review in Pi",
-  damaged_or_unavailable_record_areas: "Damaged or unavailable record areas",
-  retained_definition_versions: "Retained definition versions",
-  inputs_not_frozen_by_the_definition: "Inputs not frozen by the definition",
-  operation_and_evidence_summary_links: "Operation and evidence summary links",
-  fifo_queue_entries_filter_total_admitt: (p1, p2) => `FIFO queue entries (${p1} filter, total admitted: ${p2})`,
-  learned_constraint_proposals_not_the_a: "Learned constraint proposals (not the active constraints file)",
-  store_only_speed_metrics: "Store-only speed metrics",
-  token_and_cache_ledger_no_currency_cos: "Token and cache ledger (no currency cost stored)",
-  quality_metrics_store_only_and_run_evi: "Quality metrics (store-only and run-evidence)",
-  recorded_post_settlement_outcomes: "Recorded post-settlement outcomes",
-  open_live_graph_for: (p1) => `Open Live Graph for ${p1}`,
-  inspect: (p1) => `Inspect ${p1}`,
-  open_deleted_factory: (p1) => `Open deleted factory ${p1}`,
-  bound_version: "bound version",
-  view_configuration_for_in: (p1, p2) => `View configuration for ${p1} in ${p2}`,
-  open: (p1) => `Open ${p1}`,
-  receipt_for: (p1) => `Receipt for ${p1}`,
-  switched_to_run: (p1, p2) => `Switched to run ${p1} (${p2}).`,
-  live_graph_is_stale_last_check: (p1, p2) => `Live graph is stale: ${p1}. Last check: ${p2}.`,
-  live_connection_recovered_state: (p1) => `Live connection recovered. State: ${p1}.`,
-  factory_live_state_changed_to: (p1) => `Factory live state changed to ${p1}.`,
-  node_2: " · Node ",
-  yes: "Yes",
-  no: "No",
-  sha256: (p1) => ` (sha256=${p1})`,
-  feedback_target_2: "Feedback target: ",
-  loop_body: "Loop body: ",
-  run_2: "Run: ",
-  attempt_2: " · Attempt: ",
-  evidence: "Evidence: ",
-  run_3: (p1) => `Run ${p1}`,
-  attempt_3: (p1) => `Attempt ${p1}`,
-  created: (p1) => `Created ${p1}`,
-  consuming_attempt: (p1) => `Consuming attempt ${p1}`,
-  claimed: (p1) => `Claimed ${p1}`,
-  cancelled: (p1) => `Cancelled ${p1}`,
-  cache_hit: (p1) => `cache_hit=${p1}%`,
-  model_2: (p1) => `model=${p1}`,
-  effort: (p1) => `effort=${p1}`,
-  current_2: "current",
-  inspected: "inspected",
-  unrecorded: (p1) => `unrecorded=${p1}`,
-  live_graph: "Live Graph",
-  factory: "Factory",
-  factory_id: "Factory ID",
-  status: "Status",
-  explanation: "Explanation",
-  inspect_2: "Inspect",
-  current_version: "Current version",
-  deleted_at: "Deleted at",
-  open_2: "Open",
-  source_node: "Source node",
-  state: "State",
-  reason: "Reason",
-  check: "Check",
-  item: "Item",
-  view: "View",
-  scope_2: "Scope",
-  target_2: "Target",
-  absence: "Absence",
-  flags: "Flags",
-  digest: "Digest",
-  evidence_2: "Evidence",
-  input: "Input",
-  evidence_area: "Evidence area",
-  detail_view: "Detail view",
-  position: "Position",
-  bound_version_2: "Bound version",
-  uncertainty: "Uncertainty",
-  head: "Head",
-  receipt: "Receipt",
-  proposal_2: "Proposal",
-  action_ids: "Action & IDs",
-  text: "Text",
-  provenance: "Provenance",
-  outcome: "Outcome",
-  file_sync_state: "File sync state",
-  metric: "Metric",
-  value: "Value",
-  breakdown: "Breakdown",
-  unavailable_2: "Unavailable",
-  field: "Field",
-  denominator_detail: "Denominator / detail",
-  outcome_coverage: "Outcome coverage",
-  sequence_history: "Sequence / history",
-  note: "Note",
-  steering_note_evidence_was_not_provide: "Steering note evidence was not provided.",
-  glossary: (p1, p2) => `${p1} (Glossary: ${p2})`,
-  factory_id_status_damaged_uncertain: (p1, p2) => `Factory: ${p1} · ID: ${p2} · Status: Damaged / uncertain`,
-  factory_id_current_version_deleted_at: (p1, p2, p3, p4) => `Factory: ${p1} · ID: ${p2} · Current version: ${p3} · Deleted at ${p4}`,
-  failed_to_load_factories_list: "Failed to load factories list.",
-  no_published_factories_2: "No published factories.",
-  no_active_factories_2: "No active factories.",
-  deleted_at_history_and_retained_versio: (p1, p2) => `Deleted at ${p1}${p2}. History and retained versions remain readable; no mutations or new launches are permitted.`,
-  attempt_output_response_was_empty_or_i: "Attempt output response was empty or invalid.",
-  invalid_factory_or_node_identifier: "Invalid factory or node identifier",
-  unable_to_request_attempt_output_witho: "Unable to request attempt output without valid identifiers.",
-  output_response_did_not_match_the_sele: "Output response did not match the selected node",
-  expected_factory_node_but_received: (p1, p2, p3, p4) => `Expected factory "${p1}" node "${p2}" but received "${p3}" / "${p4}".`,
-  deleted_factory_permanently_retired: "Deleted factory (permanently retired)",
-  verified_released_run: "Verified released run",
-  factory_live_state: (p1) => `Factory live state: ${p1}`,
-  dependency_list_was_not_provided: "Dependency list was not provided.",
-  join_policy_was_not_provided: "Join policy was not provided.",
-  decision_configuration_was_not_provide: "Decision configuration was not provided.",
-  dependency_policy_was_not_provided: "Dependency policy was not provided.",
-  intervention_policy_was_not_provided: "Intervention policy was not provided.",
-  task_timeout_was_not_provided: "Task timeout was not provided.",
-  dependency_wait_timeout_was_not_provid: "Dependency wait timeout was not provided.",
-  damaged_record_item_details_were_not_p: "Damaged record item details were not provided.",
-  attempt_evidence_unavailable: "Attempt evidence unavailable.",
-  choices_were_not_provided: "Choices were not provided.",
-  evidence_unavailable_5: "evidence unavailable",
-  ms_2: (p1) => `${p1}ms`,
-  unavailable_0: "unavailable=0",
-  request_timed_out: "Request timed out",
-  request_to_timed_out_after_s: (p1, p2) => `Request to ${p1} timed out after ${p2}s.`,
-  unable_to_fetch_from_the_local_viewer: (p1) => `Unable to fetch ${p1} from the local viewer.`,
-  http_2: (p1) => `HTTP ${p1}`,
-  invalid_json_response: "Invalid JSON response",
-  the_viewer_received_a_non_json_respons: "The viewer received a non-JSON response from the snapshot API.",
-  request_to_failed_with_http: (p1, p2) => `Request to ${p1} failed with HTTP ${p2}.`,
-  invalid_factories_list: "Invalid factories list",
-  expected_factories_list_object_or_json: "Expected factories list object or JSON array from /api/factories.",
-  response_did_not_match_the_selected_fa: "Response did not match the selected factory",
-  missing_2: "missing",
-  expected_factory_but_received: (p1, p2) => `Expected factory "${p1}" but received "${p2}".`,
-  factory_viewer: "Factory Viewer",
-  factory_id_current_version_management: (p1, p2, p3, p4) => `Factory: ${p1} · ID: ${p2} · Current version: ${p3} · Management: ${p4}`,
-  factory_id_2: (p1) => `Factory ID: ${p1}`,
-  select_a_factory_from_the_sidebar_or_l: "Select a factory from the sidebar or list to inspect its live graph and records.",
-  damaged_read_only: " · Damaged · Read-only",
-  deleted_read_only: " · Deleted · Read-only",
-  read_only: " · Read-only",
-  read_only_local_dashboard: "Read-only local dashboard",
-  damaged_uncertain_3: (p1) => `! Damaged · ? Uncertain · ${p1}`,
-  unknown_time: "Unknown time",
-  deleted_3: (p1, p2, p3) => `${p1} · ⊗ Deleted (${p2}) · ${p3}`,
-  by: (p1, p2) => ` by ${p1} (${p2})`,
-  by_2: (p1) => ` by ${p1}`,
-  no_records_2: "no records",
-  factory_identifiers: "Factory identifiers",
-  deletion_evidence_is_damaged: "Deletion evidence is damaged.",
-  bound: "bound",
-  in: (p1, p2, p3) => `${p1} (${p2} in ${p3})`,
-  input_2: (p1) => `input=${p1}`,
-  cached_input: (p1) => `cached_input=${p1}`,
-  cache_write: (p1) => `cache_write=${p1}`,
-  output: (p1) => `output=${p1}`,
-  api_key_via: (p1) => `api_key via ${p1}`,
-  unbounded_external_effects_2: (p1) => `${p1} — unbounded external effects`,
-  warnings: "Warnings",
-  next_steps: "Next steps",
-  structured_outputs: "Structured outputs",
-  artifacts: (p1) => `Artifacts (${p1})`,
-  attempt_of: (p1, p2) => `Attempt ${p1} of ${p2}`,
-  attempt_number_unverified_of: (p1) => `Attempt (number unverified) of ${p1}`,
-  attempt_output_evidence_is_unavailable: "Attempt output evidence is unavailable.",
-  failed_to_load_attempt_output: "Failed to load attempt output",
-  unable_to_fetch_attempt_output_from_th: "Unable to fetch attempt output from the local viewer.",
-  reject: "reject",
-  feedback_max: (p1, p2, p3) => `feedback (${p1} -> ${p2}, max ${p3})`,
-  run_graph_diagram_use_0_and_arrow_keys: "Run graph diagram. Use +, -, 0, and arrow keys to zoom and pan. Tab to nodes and press Enter or Space to select.",
-  graph_zoom_and_pan_controls: "Graph zoom and pan controls",
-  join_2: (p1) => `${p1} [JOIN]`,
-  attempt_4: (p1, p2, p3) => `${p1} · attempt ${p2}/${p3}`,
-  differs_from_current: (p1, p2) => `${p1} (differs from current ${p2})`,
-  matches_current: (p1) => `${p1} (matches current)`,
-  attempt_5: (p1, p2) => `${p1} (attempt ${p2})`,
-  ended_run_not_active: "Ended run (not active)",
-  factory_live_state_ended: "Factory live state: ended",
-  card_panel: (p1) => `card-panel ${p1}`,
-  chip: (p1) => `chip ${p1}`,
-  refresh_failed: "Refresh failed",
-  last_successful_check_failure: (p1, p2, p3) => `Last successful check: ${p1} · Failure: ${p2}${p3}`,
-  run_evidence: "Run evidence",
-  thinking: (p1, p2) => `${p1} (thinking: ${p2})`,
-  harness_2: (p1) => `harness=${p1}`,
-  posture: (p1) => `posture=${p1}`,
-  auth: (p1) => `auth=${p1}`,
-  revision: (p1) => `revision=${p1}`,
-  inactivity_s: (p1) => `inactivity_s=${p1}`,
-  choices_2: (p1, p2) => `${p1} Choices: ${p2}`,
-  inherited: "inherited",
-  node_3: "node",
-  ms_3: (p1, p2) => `${p1} ms (${p2})`,
-  launch_attempts: "Launch attempts",
-  input_admission: "Input admission",
-  bound_versions: "Bound versions",
-  capacity: "Capacity",
-  requests: "Requests",
-  proposals: "Proposals",
-  attention: "Attention",
-  inspection_evidence: "Inspection evidence",
-  queue_filter_2: "Queue filter",
-  no_queue_entries: "No queue entries.",
-  s_in_run_order: (p1) => `${p1}s in run order`,
-  queue_evidence: "Queue evidence",
-  receipt_evidence: "Receipt evidence",
-  no_requests_recorded: "No requests recorded.",
-  recorded: "recorded",
-  at_2: (p1) => ` at ${p1}`,
-  yes_2: (p1, p2, p3) => `Yes (${p1}${p2}${p3})`,
-  request_evidence_and_provenance: "Request evidence and provenance",
-  no_proposals_recorded: "No proposals recorded.",
-  proposal_evidence: "Proposal evidence",
-  unavailable_3: (p1, p2) => `unavailable=${p1} [${p2}]`,
-  unavailable_4: (p1) => `unavailable=${p1}`,
-  mean: (p1) => `mean ${p1}`,
-  min_max_total_n: (p1, p2, p3, p4) => `min ${p1}, max ${p2}, total ${p3}, n=${p4}`,
-  rate: "Rate",
-  rollbacks_per_bound_version: "Rollbacks per bound version",
-  total_n: (p1, p2) => `total ${p1}, n=${p2}`,
-  factory_metrics_summary: "Factory metrics summary",
-  usage_unavailable_0: "usage_unavailable=0",
-  input_tokens: "Input tokens",
-  cache_read_tokens: "Cache-read tokens",
-  cache_write_tokens: "Cache-write tokens",
-  output_tokens: "Output tokens",
-  recorded_attempts: "Recorded attempts",
-  usage_unavailable: "Usage unavailable",
-  runs_without_evidence: "Runs without evidence",
-  command_nodes_skipped: "Command nodes skipped",
-  models: "Models",
-  steering_direction: (p1, p2) => `steering=${p1}, direction=${p2}`,
-  seq_total: (p1, p2) => `seq ${p1} (${p2} total)`,
-  seq: (p1) => `seq ${p1}`,
-  metrics_evidence: "Metrics evidence",
-  request_aborted: "Request aborted",
-  aborterror: "AbortError",
-  network_error: "Network error",
-  snapshot_request_failed: "Snapshot request failed",
-  unable_to_fetch_snapshot_evidence_from: "Unable to fetch snapshot evidence from the local viewer.",
-});
-
-
-
 /* Each internal term maps to { label, hint, glossaryTerm }. `label` is the plain wording a view leads with;
    `legacy` is the evidence wording kept verbatim inside Details so the auditor's strings stay available. */
-const LABELS = Object.freeze({
-  __proto__: null,
-  text: T,
-  details: { label: "Details", hint: "Identifiers and evidence for checking this record. Opens by itself when evidence is damaged, uncertain or unavailable, or when the running version differs from the latest.", glossaryTerm: "Evidence unavailable" },
-  unconfirmed: { label: "Can't confirm: data missing", hint: "The evidence needed to confirm this was not found or could not be verified.", glossaryTerm: "Evidence unavailable" },
-  boundVersion: { label: "Version", legacy: "Bound version", hint: "The factory definition version this work is bound to.", glossaryTerm: "Factory definition version" },
-  currentVersion: { label: "Latest version", legacy: "Current version", hint: "The factory definition version new inputs are bound to.", glossaryTerm: "Factory definition version" },
-  runIdentity: { label: "Run", legacy: "Run identity", hint: "The run this view describes.", glossaryTerm: "Run" },
-  checkedAt: { label: "Last checked", legacy: "Checked at", hint: "When the viewer last read the evidence.", glossaryTerm: "Evidence unavailable" },
-  liveState: { label: "State", legacy: "Live state", hint: "What the factory is doing right now.", glossaryTerm: "Run" },
-  runResult: { label: "Result", legacy: "Run outcome", hint: "How the run ended, or that it has not finished.", glossaryTerm: "Settlement" },
-  wrapUp: { label: "Wrap-up", legacy: "Execution settlement", hint: "Whether the run's work has been fully accounted for.", glossaryTerm: "Settlement" },
-  capacity: { label: "Capacity", legacy: "Capacity release", hint: "Whether the run still holds the factory's run slot.", glossaryTerm: "Capacity hold" },
-  factoryName: { label: "Factory", hint: "The software factory's name.", glossaryTerm: "Software factory" },
-  management: { label: "Status", legacy: "Management", hint: "Whether Pi currently manages this factory.", glossaryTerm: "Software factory" },
-  evidence: { label: "Evidence", legacy: "Overall evidence", hint: "Whether the records behind this view could be verified.", glossaryTerm: "Evidence unavailable" },
-  stopState: { label: "Factory state", legacy: "Stop state", hint: "Whether the factory is stopped.", glossaryTerm: "Stopped factory" },
-  queueRoom: { label: "Queue room", legacy: "Queue capacity", hint: "How many queued inputs the factory holds out of its limit.", glossaryTerm: "Input admission" },
-  queueEntry: { label: "Input", hint: "A queued factory input, in the order it will run.", glossaryTerm: "Factory input" },
-  queueStatus: { label: "Status", hint: "Where this input stands: waiting, launched or finished.", glossaryTerm: "Launch attempt" },
-  receipt: { label: "Receipt", hint: "Proof that this input was admitted to the queue.", glossaryTerm: "Submission reference" },
-  receiptAttempt: { label: "Launch", legacy: "Recorded launch attempt", hint: "The recorded attempt to start a run for this input.", glossaryTerm: "Launch attempt" },
-  request: { label: "Question", hint: "What the run is waiting to have answered.", glossaryTerm: "Direction request" },
-  requestStatus: { label: "Answer", hint: "Whether an answer is recorded and used.", glossaryTerm: "Response recorded / consumed" },
-  proposal: { label: "Proposed rule", hint: "A rule the factory suggested learning. It is not active until confirmed.", glossaryTerm: "Constraint proposal" },
-  proposalStatus: { label: "Review", hint: "Whether the proposal was confirmed, rejected or is still waiting.", glossaryTerm: "Constraint proposal" },
-  metricCycle: { label: "Typical cycle time", hint: "Average time from admission to settlement.", glossaryTerm: "Settlement" },
-  metricFirstPass: { label: "First-pass approval", hint: "Share of runs approved without a revision.", glossaryTerm: "Outcome coverage" },
-  metricOutcomes: { label: "Outcomes recorded", hint: "Settled runs that have a recorded outcome.", glossaryTerm: "Outcome record" },
-  values: Object.freeze({
-    __proto__: null,
-    runningVersion: (v) => `Running ${v}`,
-    runningVersionDiffers: (v, cur) => `Running ${v} (latest is ${cur || "unknown"})`,
-    needsVersion: (v) => `Runs on ${v}`,
-    resultClean: "Finished cleanly",
-    resultPartial: "Finished with partial results",
-    resultFailed: "Finished with failures",
-    resultCancelled: "Cancelled",
-    resultBlocked: "Stopped: blocked",
-    resultPending: "Still wrapping up",
-    notStarted: "Not finished yet",
-    answerWaiting: "Waiting for an answer",
-    answerRecorded: "Answered, not used yet",
-    answerUsed: "Answered and used",
-  }),
-});
 
 function labelOf(key) {
   return LABELS[key].label;
@@ -939,7 +390,8 @@ function plainRunResult(data) {
   const settlement = typeof data?.settlement === "string" ? data.settlement : "";
   const words = LABELS.values;
   if (!outcome && !settlement) return null;
-  if (settlement === "unsettled") return words.resultPending;
+  const finishedOutcomes = ["succeeded", "partial", "failed", "cancelled", "blocked"];
+  if (settlement === "unsettled") return finishedOutcomes.includes(outcome) ? words.resultPending : words.resultInProgress;
   if (settlement !== "settled" && settlement !== "cleared") return null;
   if (outcome === "succeeded") return words.resultClean;
   if (outcome === "partial") return words.resultPartial;
@@ -955,9 +407,13 @@ function plainResultNode(data) {
 }
 
 /* A native, keyboard-operable "Details" disclosure holding a view's identifier and evidence fields. */
-function detailsDisclosure(headingText, bodyNodes, shouldOpen) {
+function detailsDisclosure(headingText, bodyNodes, shouldOpen, context) {
   const disclosure = el("details", undefined, { class: "collapsible" });
-  disclosure.append(el("summary", labelOf("details"), { class: "collapsible-header" }));
+  /* The visible word stays "Details"; the accessible name adds the section so repeated disclosures are distinguishable. */
+  disclosure.append(el("summary", labelOf("details"), {
+    class: "collapsible-header",
+    "aria-label": context ? T.details_named_for(headingText, context) : T.details_named(headingText),
+  }));
   const body = el("div", undefined, { class: "collapsible-body" });
   body.append(el("h4", headingText), el("p", hintText("details"), { class: "grey-text text-darken-3" }), ...bodyNodes);
   disclosure.append(body);
@@ -1086,7 +542,7 @@ function updateTabIndicator() {
 
 function updateChrome() {
   const fac = selectedFactoryRecord();
-  const facLabel = fac ? `${fac.name || fac.factory_id} (${fac.current_version || "Unknown (not provided)"})` : (state.selectedFactoryId || "");
+  const facLabel = fac ? `${fac.name || fac.factory_id} (${fac.current_version || T.unknown_not_provided})` : (state.selectedFactoryId || "");
   if (dom.viewHeading) dom.viewHeading.textContent = getViewLabel(state.activeView, T.factory_viewer);
   if (dom.factorySubtitle) {
     if (fac && fac.damaged) {
@@ -1212,7 +668,7 @@ function renderSidebarFactories() {
     for (const f of state.factories) {
       if (!f || typeof f.factory_id !== "string") continue;
       const mgmt = resolveSidebarManagementLabel(f.management);
-      dom.factoriesList.append(createSidebarFactoryItem(f, `${f.current_version || "v?"} · ${mgmt} · ${f.factory_id}`, "live"));
+      dom.factoriesList.append(createSidebarFactoryItem(f, `${f.current_version || T.unknown_version} · ${mgmt} · ${f.factory_id}`, "live"));
     }
   }
 
@@ -1245,7 +701,7 @@ function renderSidebarFactories() {
     for (const f of state.deletedFactories) {
       if (!f || typeof f.factory_id !== "string") continue;
       const deletedAt = f.deletion?.deleted_at || T.unknown_time;
-      delList.append(createSidebarFactoryItem(f, T.deleted_3(f.current_version || "v?", deletedAt, f.factory_id), "live"));
+      delList.append(createSidebarFactoryItem(f, T.deleted_3(f.current_version || T.unknown_version, deletedAt, f.factory_id), "live"));
     }
     delBody.append(delList);
   }
@@ -1288,7 +744,7 @@ function renderFactoriesView(container) {
     if (state.factoriesAbsence) {
       container.append(banner(state.factoriesAbsence.absence, undefined, T.no_published_factories, state.factoriesAbsence.explanation || T.no_factories_are_published_in_this_con));
     } else {
-      container.append(banner(T.no_records_2, T.no_records, T.no_published_factories, T.no_factories_are_published_in_this_con));
+      container.append(banner(T.no_records_3, T.no_records_2, T.no_published_factories, T.no_factories_are_published_in_this_con));
     }
     return;
   }
@@ -1311,7 +767,7 @@ function renderFactoriesView(container) {
     const factoriesNeedOpen = state.factories.some((f) => !f.current_version || !f.management);
     container.append(detailsDisclosure(T.factory_identifiers, [buildTable(T.identifiers_of_the_published_active_fa, [T.factory, T.factory_id, legacyLabelOf("currentVersion"), legacyLabelOf("management")], evidenceRows)], factoriesNeedOpen));
   } else {
-    container.append(banner(T.no_records_2, T.no_active_factories, T.no_active_factories, T.no_active_factories_remain_see_damaged));
+    container.append(banner(T.no_records_3, T.no_active_factories, T.no_active_factories, T.no_active_factories_remain_see_damaged));
   }
 
   if (state.damagedFactories.length > 0) {
@@ -1367,7 +823,7 @@ function renderHeadStatusBlock(head) {
   facts.append(
     factItem(T.eligible_to_launch, statusPill(elig.eligibleStatus, elig.eligibleLabel)),
     factItem(T.blocking_kind, elig.blockingKind === "text" ? elig.blockingText : statusPill(elig.blockingStatus, elig.blockingLabel)),
-    factItem(T.head_input, isAbsenceObject(head.input) ? absenceNode(head.input) : (head.input ? `${head.input.reference || head.input.input_id || "Unknown (not provided)"} (${head.input.bound_version || "Unknown (not provided)"})` : statusPill(undefined))),
+    factItem(T.head_input, isAbsenceObject(head.input) ? absenceNode(head.input) : (head.input ? `${head.input.reference || head.input.input_id || T.unknown_not_provided} (${head.input.bound_version || T.unknown_not_provided})` : statusPill(undefined))),
   );
   body.append(facts);
   if (head.explanation) body.append(el("p", head.explanation));
@@ -1500,7 +956,7 @@ function renderDelegateOutputSection(del) {
     factItem(T.cli_version, del.cli_version || T.unavailable),
     factItem(T.permission_posture, postureText),
     ...(delegateAuthText(del) ? [factItem(T.auth_mode, delegateAuthText(del))] : []),
-    factItem(T.error_class, del.error_class || T.none),
+    factItem(T.error_class, del.error_class || T.none_2),
     ...(del.session_id ? [factItem(T.session_id, del.session_id)] : []),
     factItem(T.transcript, transcriptNode),
     factItem(T.usage, formatDelegateUsageText(del.usage)),
@@ -1515,7 +971,7 @@ function renderCommandOutputSection(cmd) {
   const metaDl = el("dl", undefined, { class: "row" });
   metaDl.append(
     factItem(T.exit_code, cmd.exit_code === null || cmd.exit_code === undefined ? T.null : String(cmd.exit_code)),
-    factItem(T.signal, cmd.signal || T.none),
+    factItem(T.signal, cmd.signal || T.none_2),
     factItem(T.duration, cmd.duration_ms !== undefined ? T.ms(cmd.duration_ms) : T.unknown_not_provided),
     factItem(T.output_bytes, T.stdout_b_stderr_b(cmd.stdout_bytes ?? 0, cmd.stderr_bytes ?? 0)),
   );
@@ -1686,8 +1142,8 @@ function buildAttemptBodyNodes(att, attKey, ds, existingEntry, nextTrackedDisclo
         head.append(
           statusPill(item.result, item.result),
           document.createTextNode(" "),
-          el("code", item.check_id || T.unknown),
-          document.createTextNode(` · ${item.applicability || T.unknown} · ${item.scope_kind || T.unknown}`),
+          el("code", item.check_id || T.unknown_3),
+          document.createTextNode(` · ${item.applicability || T.unknown_3} · ${item.scope_kind || T.unknown_3}`),
         );
         if (item.completed_at) head.append(document.createTextNode(` · ${item.completed_at}`));
         li.append(head);
@@ -1743,7 +1199,7 @@ function buildAttemptBodyNodes(att, attKey, ds, existingEntry, nextTrackedDisclo
           for (const art of att.artifacts.items) {
             const li = el("li", undefined, { class: "collection-item" });
             const head = el("div");
-            const label = art.action ? `${art.type || "artifact"} (${art.action})` : (art.type || "artifact");
+            const label = art.action ? `${art.type || T.artifact} (${art.action})` : (art.type || T.artifact);
             head.append(el("strong", label));
             if (art.missing) {
               head.append(document.createTextNode(" "), statusPill("unavailable", T.missing));
@@ -1767,7 +1223,7 @@ function buildAttemptBodyNodes(att, attKey, ds, existingEntry, nextTrackedDisclo
     }
 
     if (typeof att.omitted_characters === "number" && att.omitted_characters > 0) {
-      nodes.push(el("p", T.truncated_character_omitted(att.omitted_characters, att.omitted_characters === 1 ? "" : "s"), { class: "grey-text text-darken-3" }));
+      nodes.push(el("p", T.truncated_character_omitted(att.omitted_characters), { class: "grey-text text-darken-3" }));
     }
   } else {
     nodes.push(absenceNode(att));
@@ -1813,7 +1269,7 @@ function buildAttemptBodyNodes(att, attKey, ds, existingEntry, nextTrackedDisclo
       nodes.push(renderDelegateOutputSection(att.delegate));
     }
     if (typeof att.omitted_characters === "number" && att.omitted_characters > 0) {
-      nodes.push(el("p", T.truncated_character_omitted(att.omitted_characters, att.omitted_characters === 1 ? "" : "s"), { class: "grey-text text-darken-3" }));
+      nodes.push(el("p", T.truncated_character_omitted(att.omitted_characters), { class: "grey-text text-darken-3" }));
     }
   }
   return { nodes, outputsEntry, artifactsEntry };
@@ -1821,8 +1277,8 @@ function buildAttemptBodyNodes(att, attKey, ds, existingEntry, nextTrackedDisclo
 
 function upsertAttemptDisclosure(att, attKey, isOpen, defaultOpen, ds, existingEntry, nextTrackedDisclosures, nextFocusTargets) {
   const attemptHeading = typeof att.attempt_number === "number"
-    ? T.attempt_of(att.attempt_number, att.max_attempts ?? "?")
-    : T.attempt_number_unverified_of(att.max_attempts ?? "?");
+    ? T.attempt_of(att.attempt_number, att.max_attempts ?? T.unknown_mark)
+    : T.attempt_number_unverified_of(att.max_attempts ?? T.unknown_mark);
   const statusLabel = att.status_text || att.status;
   const summarySig = JSON.stringify([attemptHeading, att.status, statusLabel]);
   const bodySig = JSON.stringify(att);
@@ -1969,7 +1425,7 @@ function renderAttemptOutputBody(slot, data, errorInfo, ds) {
     nodes.push(totalWrap);
   }
   if (typeof data.omitted_attempts === "number" && data.omitted_attempts > 0) {
-    nodes.push(el("p", data.omitted_marker || T.truncated_attempt_omitted(data.omitted_attempts, data.omitted_attempts === 1 ? "" : "s"), { class: "grey-text text-darken-3" }));
+    nodes.push(el("p", data.omitted_marker || T.truncated_attempt_omitted(data.omitted_attempts), { class: "grey-text text-darken-3" }));
   }
 
   if (ds) {
@@ -2064,7 +1520,7 @@ function buildDetailFactNodes(node, att) {
   if (att) {
     items.push(
       factItem(T.attempt_id, isAbsenceObject(att.attempt_id) ? absenceNode(att.attempt_id) : el("code", att.attempt_id)),
-      factItem(T.attempt_count, T.of(att.attempt_number ?? "?", att.max_attempts ?? "?")),
+      factItem(T.attempt_count, T.of(att.attempt_number ?? T.unknown_mark, att.max_attempts ?? T.unknown_mark)),
       factItem(T.instance_id, el("code", att.instance_id)),
       factItem(T.process_state, att.process_state),
       factItem(T.resource_state, att.resource_state),
@@ -2072,7 +1528,7 @@ function buildDetailFactNodes(node, att) {
     if (att.result_status) items.push(factItem(T.result_status, att.result_status));
     if (att.summary) items.push(factItem(T.summary, att.summary));
     if (att.command) {
-      items.push(factItem(T.command_outcome, T.exit_signal_duration_ms(att.command.exit_code ?? T.null, att.command.signal ?? T.none, att.command.duration_ms)));
+      items.push(factItem(T.command_outcome, T.exit_signal_duration_ms(att.command.exit_code ?? T.null, att.command.signal ?? T.none_2, att.command.duration_ms)));
     }
     if (Array.isArray(att.waiting_on) && att.waiting_on.length) {
       items.push(factItem(T.waiting_on, att.waiting_on.join(", ")));
@@ -2369,7 +1825,7 @@ function computeEdgeRenderData(edge, idx, positions) {
     const arcY = Math.max(startY, endY) + 46 + (idx % 2) * 18;
     const mx = (startX + endX) / 2;
     const my = arcY - 6;
-    const lblText = T.feedback_max(edge.reject || T.reject, edge.to, edge.max_revisions ?? "?");
+    const lblText = T.feedback_max(edge.reject || T.reject, edge.to, edge.max_revisions ?? T.unknown_mark);
     const lblW = Math.min(260, lblText.length * 6.5 + 14);
     return {
       pathClass: "edge-feedback",
@@ -2394,7 +1850,8 @@ function computeEdgeRenderData(edge, idx, positions) {
     ? "require"
     : (edge.dependency_policy === "allow_partial" ? "partial" : "unknown");
   const st = edge.state || "unknown";
-  const lblText = `${st} (${pol})`;
+  const polWord = pol === "require" ? T.edge_policy_require : (pol === "partial" ? T.edge_policy_partial : T.edge_policy_unknown);
+  const lblText = `${st} (${polWord})`;
   const lblW = lblText.length * 6.2 + 12;
   const mx = (x1 + x2) / 2;
   const my = (y1 + y2) / 2 - 8;
@@ -2424,7 +1881,7 @@ function createGraphController(initialGraph, detailEl, initialBoundVersion) {
 
   const wrapper = el("section", undefined, { class: "card" });
   const cardBody = el("div", undefined, { class: "card-content" });
-  const heading = el("h3", T.run_graph_topology_bound(initialGraph.topology || T.unknown, currentBoundVersion || T.unknown), { class: "card-title" });
+  const heading = el("h3", T.run_graph_topology_bound(initialGraph.topology || T.unknown_3, currentBoundVersion || T.unknown_3), { class: "card-title" });
   cardBody.append(heading);
 
   const legend = el("div", undefined, { class: "row grey-text text-darken-3" });
@@ -2575,7 +2032,7 @@ function createGraphController(initialGraph, detailEl, initialBoundVersion) {
     return {
       gClass: `graph-node status-${n.status || "unknown"}${isSelected ? " selected" : ""}`,
       ariaPressed: isSelected ? "true" : "false",
-      ariaLabel: `${n.id}${n.join ? " (join)" : ""}: ${statusLabel}${n.reason ? `. ${n.reason}` : ""}`,
+      ariaLabel: T.node_aria_label(n.id, Boolean(n.join), statusLabel, n.reason),
       rectX: pos.x,
       rectY: pos.y,
       rectW: pos.w,
@@ -2591,7 +2048,7 @@ function createGraphController(initialGraph, detailEl, initialBoundVersion) {
       metaX: pos.x + 12,
       metaY: pos.y + 61,
       metaText: n.current_attempt?.loop
-        ? T.attempt_4(n.kind || T.unknown, n.current_attempt.loop.attempt, n.current_attempt.loop.max_attempts)
+        ? T.attempt_4(n.kind || T.unknown_3, n.current_attempt.loop.attempt, n.current_attempt.loop.max_attempts)
         : `${n.kind || "unknown"}`,
     };
   }
@@ -2674,7 +2131,7 @@ function createGraphController(initialGraph, detailEl, initialBoundVersion) {
 
   function applyGraph(graph, boundVersion) {
     currentBoundVersion = graph.bound_version || boundVersion;
-    setTextIfChanged(heading, T.run_graph_topology_bound(graph.topology || T.unknown, currentBoundVersion || T.unknown));
+    setTextIfChanged(heading, T.run_graph_topology_bound(graph.topology || T.unknown_3, currentBoundVersion || T.unknown_3));
     const nodes = Array.isArray(graph.nodes) ? graph.nodes : [];
     const edges = Array.isArray(graph.edges) ? graph.edges : [];
     const layout = layoutGraphNodes(nodes, edges);
@@ -2803,7 +2260,7 @@ function buildLiveFactsList(data) {
       sig: JSON.stringify(boundVersion ? [boundVersion, data?.current_version] : resolveLiveBoundVersionAbsence(data)),
       build: () => (boundVersion
         ? (boundVersion !== data?.current_version
-          ? T.differs_from_current(boundVersion, data?.current_version || T.unknown)
+          ? T.differs_from_current(boundVersion, data?.current_version || T.unknown_3)
           : T.matches_current(boundVersion))
         : absenceNode(resolveLiveBoundVersionAbsence(data))),
     },
@@ -2818,7 +2275,7 @@ function buildLiveFactsList(data) {
       label: legacyLabelOf("runIdentity"),
       sig: JSON.stringify(hasRun ? [run.run_id, run.attempt_id] : resolveLiveRunIdentityAbsence(data)),
       build: () => (hasRun
-        ? T.attempt_5(run.run_id, run.attempt_id ?? T.unknown)
+        ? T.attempt_5(run.run_id, run.attempt_id ?? T.unknown_3)
         : absenceNode(resolveLiveRunIdentityAbsence(data))),
     },
     {
@@ -2900,10 +2357,10 @@ function liveBannerTitle(stateVal, hasRun) {
 
 function updateLiveStateBannerEl(bannerEl, stateVal, hasRun, reasonText) {
   const meta = resolveBannerMeta(stateVal, undefined);
-  setAttrIfChanged(bannerEl, "class", T.card_panel(toneClasses(meta.tone)));
+  setAttrIfChanged(bannerEl, "class", `card-panel ${toneClasses(meta.tone)}`);
   const head = bannerEl.firstChild;
   const pill = head.children[0];
-  setAttrIfChanged(pill, "class", T.chip(toneClasses(meta.tone)));
+  setAttrIfChanged(pill, "class", `chip ${toneClasses(meta.tone)}`);
   setTextIfChanged(pill, `${meta.symbol} ${meta.label}`);
   const titleText = liveBannerTitle(stateVal, hasRun);
   let titleEl = head.children[1] || null;
@@ -2951,7 +2408,7 @@ function syncBlockerSlot(blockerSlot, launchBlocker, prevSig) {
     return "";
   }
   blockerSlot.replaceChildren(
-    banner("blocked", T.launch_blocker, T.queue_head_blocked(launchBlocker.kind || T.unknown), launchBlocker.explanation),
+    banner("blocked", T.launch_blocker, T.queue_head_blocked(launchBlocker.kind || T.unknown_3), launchBlocker.explanation),
   );
   return nextSig;
 }
@@ -3066,7 +2523,7 @@ function mountOrPatchLiveView(data, transition, stale) {
 
     dom.content.replaceChildren(staleSlot, announcer, stateBanner, blockerSlot, leadEl, detailsEl, headSlot, steeringSlot, graphSlot);
     if (transition?.mode === "next-run") {
-      setTextIfChanged(announcer, T.switched_to_run(data.run?.run_id || T.unknown, stateVal));
+      setTextIfChanged(announcer, T.switched_to_run(data.run?.run_id || T.unknown_3, stateVal));
     }
     state.liveDom = {
       factoryId: state.selectedFactoryId,
@@ -3138,7 +2595,7 @@ function mountOrPatchLiveView(data, transition, stale) {
 
   const hasStaleNow = Boolean(stale);
   if (hasStaleNow && !ld.hadStale) {
-    setTextIfChanged(ld.announcer, T.live_graph_is_stale_last_check(stale.reason, stale.lastCheckedAt || T.unknown));
+    setTextIfChanged(ld.announcer, T.live_graph_is_stale_last_check(stale.reason, stale.lastCheckedAt || T.unknown_3));
   } else if (!hasStaleNow && ld.hadStale) {
     setTextIfChanged(ld.announcer, T.live_connection_recovered_state(stateVal));
   } else if (stateVal !== ld.lastAnnouncedState) {
@@ -3160,7 +2617,7 @@ function renderLiveView(container, data) {
   const stateVal = typeof data?.state === "string" && data.state.trim() ? data.state : "uncertain";
   container.append(banner(stateVal, undefined, liveBannerTitle(stateVal, hasRun), data?.reason));
   if (data?.launch_blocker && typeof data.launch_blocker === "object") {
-    container.append(banner("blocked", T.launch_blocker, T.queue_head_blocked(data.launch_blocker.kind || T.unknown), data.launch_blocker.explanation));
+    container.append(banner("blocked", T.launch_blocker, T.queue_head_blocked(data.launch_blocker.kind || T.unknown_3), data.launch_blocker.explanation));
   }
   const lead = el("dl", undefined, { class: "row" });
   for (const f of buildLiveLeadList(data)) {
@@ -3280,7 +2737,7 @@ function renderInspectNodeCard(node, isTarget) {
     : (node.decision && typeof node.decision === "object"
       ? (() => {
         const wrap = el("div");
-        wrap.append(el("p", node.decision.explanation || T.approve_reject(node.decision.field || T.unknown_2, node.decision.approve ?? "?", node.decision.reject ?? "?")));
+        wrap.append(el("p", node.decision.explanation || T.approve_reject(node.decision.field || T.unknown_4, node.decision.approve ?? T.unknown_mark, node.decision.reject ?? T.unknown_mark)));
         const meta = el("div");
         meta.append(document.createTextNode(T.feedback_target_2), renderNodeLinkOrAbsence(node.decision.feedback_target_link || node.decision.feedback_target));
         wrap.append(meta);
@@ -3317,7 +2774,7 @@ function renderInspectNodeCard(node, isTarget) {
     factItem(T.dependency_policy, isAbsenceObject(pol.dependency)
       ? absenceNode(pol.dependency)
       : (pol.dependency && typeof pol.dependency === "object"
-        ? `${pol.dependency.policy || "Unknown (not provided)"} — ${pol.dependency.explanation || ""}`
+        ? `${pol.dependency.policy || T.unknown_not_provided} — ${pol.dependency.explanation || ""}`
         : absenceNode({ absence: "evidence unavailable", explanation: T.dependency_policy_was_not_provided }))),
     factItem(T.intervention_policy, isAbsenceObject(pol.intervention)
       ? absenceNode(pol.intervention)
@@ -3327,12 +2784,12 @@ function renderInspectNodeCard(node, isTarget) {
     factItem(T.task_timeout, isAbsenceObject(node.limits?.task_timeout_ms)
       ? absenceNode(node.limits.task_timeout_ms)
       : (node.limits?.task_timeout_ms && typeof node.limits.task_timeout_ms === "object"
-        ? T.ms_3(node.limits.task_timeout_ms.value ?? T.unknown_2, node.limits.task_timeout_ms.inherited ? T.inherited : T.node_3)
+        ? T.ms_3(node.limits.task_timeout_ms.value ?? T.unknown_4, node.limits.task_timeout_ms.inherited ? T.inherited : T.node_3)
         : absenceNode({ absence: "evidence unavailable", explanation: T.task_timeout_was_not_provided }))),
     factItem(T.dependency_wait_timeout, isAbsenceObject(node.limits?.dependency_wait_timeout_ms)
       ? absenceNode(node.limits.dependency_wait_timeout_ms)
       : (node.limits?.dependency_wait_timeout_ms && typeof node.limits.dependency_wait_timeout_ms === "object"
-        ? T.ms_3(node.limits.dependency_wait_timeout_ms.value ?? T.unknown_2, node.limits.dependency_wait_timeout_ms.inherited ? T.inherited : T.node_3)
+        ? T.ms_3(node.limits.dependency_wait_timeout_ms.value ?? T.unknown_4, node.limits.dependency_wait_timeout_ms.inherited ? T.inherited : T.node_3)
         : absenceNode({ absence: "evidence unavailable", explanation: T.dependency_wait_timeout_was_not_provid }))),
   );
   optBody.append(pf);
@@ -3354,7 +2811,7 @@ function inspectDetailsNeedOpen(data, curVer, cap) {
 
 function renderInspectView(container, data) {
   if (data?.evidence === "unavailable" && !data?.attention_summary) {
-    container.append(banner("unavailable", T.evidence_unavailable_4, T.factory_inspection_unavailable, data.explanation));
+    container.append(banner("unavailable", T.evidence_unavailable_5, T.factory_inspection_unavailable, data.explanation));
     return;
   }
   appendDeletedBannerIfPresent(container, data);
@@ -3393,7 +2850,7 @@ function renderInspectView(container, data) {
     const holdDisplay = resolveBlockingHoldDisplay(cap.blocking_hold);
     const capLead = el("dl", undefined, { class: "row" });
     capLead.append(
-      factItem(labelOf("queueRoom"), isAbsenceObject(cap.queue) ? absenceNode(cap.queue) : T.of(cap.queue_used ?? T.unknown_2, cap.queue_limit ?? T.unknown_2), "queueRoom"),
+      factItem(labelOf("queueRoom"), isAbsenceObject(cap.queue) ? absenceNode(cap.queue) : T.of(cap.queue_used ?? T.unknown_4, cap.queue_limit ?? T.unknown_4), "queueRoom"),
     );
     attnBody.append(capLead);
     const capFacts = el("dl", undefined, { class: "row" });
@@ -3459,7 +2916,7 @@ function renderInspectView(container, data) {
     dmg.append(el("p", data.damaged_records.explanation));
     if (Array.isArray(data.damaged_records.items)) {
       dmg.append(buildTable(T.damaged_or_unavailable_record_areas, [T.scope_2, T.target_2, T.absence, T.explanation], data.damaged_records.items.map((item) => [
-        { asRowHeader: true, content: el("code", item?.scope ?? T.unknown) },
+        { asRowHeader: true, content: el("code", item?.scope ?? T.unknown_3) },
         item?.version || item?.attempt_id || "—",
         absenceNode(item),
         item?.explanation,
@@ -3517,10 +2974,10 @@ function renderInspectView(container, data) {
   /* 4. Inspected definition nodes */
   const defSec = el("section", undefined, { class: "card" });
   const defBody = el("div", undefined, { class: "card-content" });
-  defBody.append(el("h3", T.inspected_definition(data.inspected_version || T.unknown), { class: "card-title" }));
+  defBody.append(el("h3", T.inspected_definition(data.inspected_version || T.unknown_3), { class: "card-title" }));
   const def = data.definition;
   if (!def || def.evidence === "unavailable" || isAbsenceObject(def)) {
-    defBody.append(banner("unavailable", T.definition_unavailable, T.definition_is_unavailable(data.inspected_version || T.unknown), def?.explanation || T.the_selected_retained_definition_could));
+    defBody.append(banner("unavailable", T.definition_unavailable, T.definition_is_unavailable(data.inspected_version || T.unknown_3), def?.explanation || T.the_selected_retained_definition_could));
   } else {
     const defRestored = resolveRestoredFromDisplay(def.restored_from);
     const defFacts = el("dl", undefined, { class: "row" });
@@ -3616,16 +3073,19 @@ function renderQueueView(container, data) {
   if (!rows.length) {
     const emptyInfo = resolveEmptyCollectionBanner(data, ev, T.no_queue_entries);
     container.append(banner(emptyInfo.pillKey, undefined, T.queue_entries, emptyInfo.reason));
+    const emptyFacts = el("dl", undefined, { class: "row" });
+    emptyFacts.append(factItem(T.queue_total_admitted, data?.total_count ?? 0));
+    container.append(detailsDisclosure(T.queue_evidence, [emptyFacts], isEvidenceTrouble(ev)));
     return;
   }
 
   const currentVersion = typeof selectedFactoryRecord()?.current_version === "string" ? selectedFactoryRecord().current_version : "";
   const lead = el("ul", undefined, { class: "collection" });
-  lead.setAttribute("aria-label", T.s_in_run_order(labelOf("queueEntry")));
+  lead.setAttribute("aria-label", T.queue_inputs_in_run_order);
   for (const r of rows) {
     const item = el("li", undefined, { class: "collection-item" });
     item.append(
-      el("strong", `#${r.queue_position ?? "?"} `),
+      el("strong", T.queue_position_mark(r.queue_position ?? T.unknown_mark)),
       el("code", r.reference || r.input_id),
       document.createTextNode(" "),
       r.bound_version ? document.createTextNode(`${LABELS.values.needsVersion(r.bound_version)} `) : unconfirmedNode(),
@@ -3637,7 +3097,7 @@ function renderQueueView(container, data) {
     item.append(document.createTextNode(" "), buildLink(T.receipt_for(r.reference), r.receipt_url));
     lead.append(item);
   }
-  container.append(el("p", `${labelOf("queueEntry")}s: ${hintText("queueEntry")}`, { class: "grey-text text-darken-3" }), lead);
+  container.append(el("p", T.queue_inputs_intro(hintText("queueEntry")), { class: "grey-text text-darken-3" }), lead);
   const queueNeedsOpen = isEvidenceTrouble(ev)
     || rows.some((r) => r.uncertain === true || r.bound_version_evidence === "unavailable" || (currentVersion && r.bound_version && r.bound_version !== currentVersion));
   container.append(detailsDisclosure(T.queue_evidence, [queueEvidenceTable(rows, activeFilter, data)], queueNeedsOpen));
@@ -3649,7 +3109,7 @@ function queueEvidenceTable(rows, activeFilter, data) {
     [T.position, T.submission_reference, T.bound_version_2, T.disposition, T.uncertainty, T.accepted_at, T.head, T.receipt],
     rows.map((r) => {
       const verNode = el("span");
-      verNode.append(el("code", r.bound_version || "?"));
+      verNode.append(el("code", r.bound_version || T.unknown_mark));
       if (r.bound_version_evidence === "unavailable") {
         verNode.append(document.createTextNode(" "), statusPill("unavailable", T.version_damaged));
       }
@@ -3657,7 +3117,7 @@ function queueEvidenceTable(rows, activeFilter, data) {
       dispNode.append(statusPill(r.disposition), el("div", r.disposition_explanation, { class: "grey-text text-darken-3" }));
       const verif = resolveBooleanVerification(r.uncertain);
       return [
-        { asRowHeader: true, content: String(r.queue_position ?? "?") },
+        { asRowHeader: true, content: String(r.queue_position ?? T.unknown_mark) },
         el("code", r.reference || r.input_id),
         verNode,
         dispNode,
@@ -3779,7 +3239,7 @@ function renderRequestsView(container, data) {
     const card = el("article", undefined, { class: "card" });
     const cardBody = el("div", undefined, { class: "card-content" });
     const head = el("div", undefined, { class: "card-title" });
-    head.append(el("strong", r.request_id, { class: "mono" }), document.createTextNode(" "), statusPill(r.state), el("span", r.kind || T.unknown, { class: `chip ${toneClasses("muted")}` }));
+    head.append(el("strong", r.request_id, { class: "mono" }), document.createTextNode(" "), statusPill(r.state), el("span", r.kind || T.unknown_3, { class: `chip ${toneClasses("muted")}` }));
     if (r.uncertain) head.append(statusPill("uncertain", T.uncertain));
     cardBody.append(head);
 
@@ -3813,7 +3273,7 @@ function renderRequestsView(container, data) {
       factItem(T.response_consumed, isAbsenceObject(r.response_consumed)
         ? absenceNode(r.response_consumed)
         : (typeof r.response_consumed === "boolean"
-          ? `${r.response_consumed ? "Yes" : "No"} — ${r.consumption_explanation || r.consumption || ""}${r.consumed_at ? ` (${r.consumed_at})` : ""}`
+          ? `${r.response_consumed ? T.yes : T.no} — ${r.consumption_explanation || r.consumption || ""}${r.consumed_at ? ` (${r.consumed_at})` : ""}`
           : statusPill(undefined))),
       factItem(T.reconciliation, r.reconciliation
         ? `${r.reconciliation}${r.reconciliation_explanation ? ` — ${r.reconciliation_explanation}` : ""}`
@@ -3863,7 +3323,7 @@ function renderRequestsView(container, data) {
     }
     const requestNeedsOpen = r.uncertain === true
       || [r.question, r.node_id, r.node_attempt_id, r.response_recorded, r.response_consumed, r.choices, r.admissions].some((v) => isAbsenceObject(v) && v.absence === "evidence unavailable");
-    cardBody.append(detailsDisclosure(T.request_evidence_and_provenance, [facts, of], requestNeedsOpen));
+    cardBody.append(detailsDisclosure(T.request_evidence_and_provenance, [facts, of], requestNeedsOpen, r.request_id));
     card.append(cardBody);
     container.append(card);
   }
@@ -3873,7 +3333,7 @@ function renderProposalsView(container, data) {
   appendDeletedBannerIfPresent(container, data);
   const propEv = resolveSnapshotEvidence(data);
   const notActiveNote = banner("info", T.not_active_constraints, data?.note || T.proposals_are_not_the_active_constrain, T.reviewing_confirming_retiring_or_resol);
-  container.append(el("h3", T.s_not_active_yet(labelOf("proposal"))));
+  container.append(el("h3", T.proposed_rules_not_active_yet));
   container.append(banner(
     propEv,
     undefined,
@@ -3954,11 +3414,11 @@ function proposalsEvidenceTable(recs) {
 
 // Display-only duration formatter; mirrors formatDurationMs in factory/telemetry.ts (keep in sync if units change).
 function formatMetricsDurationMs(ms) {
-  if (typeof ms !== "number" || !Number.isFinite(ms)) return T.evidence_unavailable_5;
+  if (typeof ms !== "number" || !Number.isFinite(ms)) return T.evidence_unavailable_6;
   if (ms < 1000) return T.ms_2(Math.round(ms));
-  if (ms < 60000) return `${(ms / 1000).toFixed(1)}s`;
-  if (ms < 3600000) return `${(ms / 60000).toFixed(1)}m`;
-  return `${(ms / 3600000).toFixed(1)}h`;
+  if (ms < 60000) return T.duration_seconds((ms / 1000).toFixed(1));
+  if (ms < 3600000) return T.duration_minutes((ms / 60000).toFixed(1));
+  return T.duration_hours((ms / 3600000).toFixed(1));
 }
 
 function formatMetricsUnavailableReasons(total, byReason) {
@@ -3978,7 +3438,7 @@ function metricsDurationRow(metric, labelOverride) {
   if (!metric || !metric.available || !metric.value) {
     return [
       { asRowHeader: true, content: label },
-      T.evidence_unavailable_5,
+      T.evidence_unavailable_6,
       "—",
       formatMetricsUnavailableReasons(metric?.unavailable_count, metric?.unavailable_by_reason),
     ];
@@ -3998,7 +3458,7 @@ function metricsRateRow(metric, extraDetail) {
   if (!metric || !metric.available || typeof metric.value !== "number") {
     return [
       { asRowHeader: true, content: label },
-      T.evidence_unavailable_5,
+      T.evidence_unavailable_6,
       extraDetail || "—",
       formatMetricsUnavailableReasons(metric?.unavailable_count, metric?.unavailable_by_reason),
       coverage,
@@ -4021,7 +3481,7 @@ function metricsRollbacksRow(metric, labelOverride, includeCoverage) {
   if (!metric || !metric.available || typeof metric.value !== "number") {
     return [
       { asRowHeader: true, content: label },
-      T.evidence_unavailable_5,
+      T.evidence_unavailable_6,
       "—",
       formatMetricsUnavailableReasons(metric?.unavailable_count, metric?.unavailable_by_reason),
       coverage,
@@ -4046,6 +3506,13 @@ function formatTokenReasonsSummary(prefix, total, byReason) {
       .map(([reason, value]) => `${reason}: ${value}`)
     : [];
   return entries.length ? `${prefix}=${count} [${entries.join(", ")}]` : `${prefix}=${count}`;
+}
+
+/* A metric with no usable sample yet is not damage: only counted unavailable evidence reads as "can't confirm". */
+function metricMissingNode(metric) {
+  return (metric?.unavailable_count ?? 0) > 0 || metric === undefined || metric === null
+    ? unconfirmedNode()
+    : document.createTextNode(LABELS.values.noDataYet);
 }
 
 function renderMetricsView(container, data) {
@@ -4075,13 +3542,13 @@ function renderMetricsView(container, data) {
   const firstPass = m.first_pass_approval_rate;
   if (!withheld) {
     leadFacts.append(factItem(labelOf("metricCycle"), cycle?.available && cycle.value
-      ? `${formatMetricsDurationMs(cycle.value.mean_ms)} (${cycle.sample_size} ${cycle.sample_size === 1 ? T.run : T.runs})`
-      : unconfirmedNode(), "metricCycle"));
+      ? `${formatMetricsDurationMs(cycle.value.mean_ms)} (${T.run_count(cycle.sample_size)})`
+      : metricMissingNode(cycle), "metricCycle"));
   }
   leadFacts.append(
     factItem(labelOf("metricFirstPass"), firstPass?.available && typeof firstPass.value === "number"
       ? `${(firstPass.value * 100).toFixed(1)}%`
-      : unconfirmedNode(), "metricFirstPass"),
+      : metricMissingNode(firstPass), "metricFirstPass"),
     factItem(labelOf("metricOutcomes"), data.outcomes?.available
       ? (data.outcomes.coverage_label || T.settled_with_outcome(data.outcomes.settled_count ?? 0, data.outcomes.with_outcome_count ?? 0))
       : unconfirmedNode(), "metricOutcomes"),
@@ -4125,8 +3592,8 @@ function renderMetricsView(container, data) {
     ));
 
     const ledger = data.token_ledger || {};
-    const unavailText = formatTokenReasonsSummary("usage_unavailable", ledger.usage_unavailable_count, ledger.usage_unavailable_by_reason) || T.usage_unavailable_0;
-    const runsUnavailText = formatTokenReasonsSummary("runs_without_evidence", ledger.runs_without_evidence_count, ledger.runs_without_evidence_by_reason);
+    const unavailText = formatTokenReasonsSummary(T.ledger_key_usage_unavailable, ledger.usage_unavailable_count, ledger.usage_unavailable_by_reason) || T.usage_unavailable_0;
+    const runsUnavailText = formatTokenReasonsSummary(T.ledger_key_runs_without_evidence, ledger.runs_without_evidence_count, ledger.runs_without_evidence_by_reason);
     const ledgerDetails = el("div", undefined, { class: "metrics-token-ledger" });
     ledgerDetails.append(el("h4", T.token_and_cache_ledger));
     if (!ledger.available || !ledger.totals) {
@@ -4182,9 +3649,9 @@ function renderMetricsView(container, data) {
   outcomeSection.append(el("h4", T.outcome_records_separate_from_settleme));
   if (!outcomes.available) {
     const errText = outcomes.error ? ` (${outcomes.error})` : "";
-    outcomeSection.append(el("p", T.evidence_unavailable_2(errText, outcomes.coverage_label || T.settled_outcome_evidence_unavailable(outcomes.settled_count ?? 0))));
+    outcomeSection.append(el("p", T.evidence_unavailable_3(errText, outcomes.coverage_label || T.settled_outcome_evidence_unavailable(outcomes.settled_count ?? 0))));
   } else if ((outcomes.settled_count ?? 0) === 0 && (outcomes.with_outcome_count ?? 0) === 0) {
-    outcomeSection.append(el("p", T.evidence_unavailable_3(outcomes.coverage_label || T.t_0_settled_0_with_outcome)));
+    outcomeSection.append(el("p", T.evidence_unavailable_4(outcomes.coverage_label || T.t_0_settled_0_with_outcome)));
   } else {
     const byKind = outcomes.by_kind && typeof outcomes.by_kind === "object" ? outcomes.by_kind : {};
     const kindParts = ["merged", "reverted", "abandoned", "escaped-defect"]
@@ -4198,7 +3665,7 @@ function renderMetricsView(container, data) {
         T.recorded_post_settlement_outcomes,
         [T.input, T.outcome, T.sequence_history, T.note],
         recs.map((rec) => {
-          const seq = rec?.current?.seq ?? "?";
+          const seq = rec?.current?.seq ?? T.unknown_mark;
           const totalHist = rec?.history_count ?? 1;
           const histText = totalHist > 1 ? T.seq_total(seq, totalHist) : T.seq(seq);
           return [
