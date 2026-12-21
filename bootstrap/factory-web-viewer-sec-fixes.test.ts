@@ -304,6 +304,44 @@ test("Nit 1: pickSummaryCard allowlists keys, loadRunner retries next request, a
 	assert.deepEqual(Object.keys(picked.progress!).sort(), ["active", "finished", "total"]);
 	assert.deepEqual(Object.keys(picked.progress!.active[0]!).sort(), ["id", "number", "state_key"]);
 
+	// Real cross-realm VM result from safe.js must be rebuilt with host prototypes (including progress.active).
+	const safe = loadSafe();
+	const rawVmCard = safe.summarizeFactoryCard(
+		{
+			state: "running",
+			checked_at: "2026-01-01T00:00:10.000Z",
+			graph: {
+				evidence: "available",
+				nodes: [{ id: "step-a", status: "running", current_attempt: { started_at: "2026-01-01T00:00:00.000Z" } }],
+				edges: [],
+			},
+		},
+		{ evidence: "available", entries: [], attention: { items: [] } },
+	);
+	assert.equal(rawVmCard.progress.active instanceof Array, false, "sanity: raw VM array is cross-realm");
+	const pickedVm = pickSummaryCard(rawVmCard, []);
+	assert.equal(Object.getPrototypeOf(pickedVm), Object.prototype);
+	assert.equal(Object.getPrototypeOf(pickedVm.progress), Object.prototype);
+	assert.equal(Array.isArray(pickedVm.progress!.active), true);
+	assert.equal(pickedVm.progress!.active instanceof Array, true);
+	assert.equal(Object.getPrototypeOf(pickedVm.progress!.active), Array.prototype);
+	assert.equal(Object.getPrototypeOf(pickedVm.progress!.active[0]), Object.prototype);
+	assert.deepEqual(pickedVm.progress!.active, [{ number: 1, id: "step-a", state_key: "running" }]);
+
+	// Non-finite numbers (NaN / Infinity) are rejected or coerced cleanly.
+	assert.throws(() => pickSummaryCard({ state: "idle", queue_depth: Number.NaN, attention_count: 0 }, []));
+	assert.throws(() => pickSummaryCard({ state: "idle", queue_depth: 0, attention_count: Number.POSITIVE_INFINITY }, []));
+	const pickedBadProgress = pickSummaryCard(
+		{ state: "running", queue_depth: 0, attention_count: 0, progress: { total: Number.POSITIVE_INFINITY, finished: 0, active: [] } },
+		[],
+	);
+	assert.equal("progress" in pickedBadProgress, false);
+	const pickedBadActiveNum = pickSummaryCard(
+		{ state: "running", queue_depth: 0, attention_count: 0, progress: { total: 1, finished: 0, active: [{ number: Number.NaN, id: "s", state_key: "running" }] } },
+		[],
+	);
+	assert.equal(pickedBadActiveNum.progress!.active[0]!.number, 0);
+
 	// Load failure: loadRunner is attempted once per summarizeFactories call, not once per factory.
 	let loadAttempts = 0;
 	let readCalls = 0;

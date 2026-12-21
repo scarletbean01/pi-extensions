@@ -82,14 +82,14 @@ export function pickSummaryCard(
 	card: Record<string, unknown>,
 	blockedPaths: readonly string[],
 ): FactorySummaryAvailable {
-	if (typeof card.state !== "string" || typeof card.queue_depth !== "number" || typeof card.attention_count !== "number") {
+	if (typeof card.state !== "string" || !Number.isFinite(card.queue_depth) || !Number.isFinite(card.attention_count)) {
 		throw new Error("Factory summary returned invalid required fields");
 	}
 	const out: FactorySummaryAvailable = {
 		evidence: "available",
 		state: card.state,
-		queue_depth: card.queue_depth,
-		attention_count: card.attention_count,
+		queue_depth: card.queue_depth as number,
+		attention_count: card.attention_count as number,
 	};
 	if (typeof card.reason === "string" && card.reason) {
 		const sanitized = sanitizeOperatorText(card.reason, CARD_REASON_LIMIT, blockedPaths);
@@ -103,17 +103,22 @@ export function pickSummaryCard(
 	}
 	if (card.progress && typeof card.progress === "object") {
 		const rawProgress = card.progress as Record<string, unknown>;
-		if (typeof rawProgress.total === "number" && typeof rawProgress.finished === "number" && Array.isArray(rawProgress.active)) {
+		if (Number.isFinite(rawProgress.total) && Number.isFinite(rawProgress.finished) && Array.isArray(rawProgress.active)) {
+			const active: Array<{ number: number; id: string; state_key: string }> = [];
+			for (let i = 0; i < rawProgress.active.length; i += 1) {
+				const st = rawProgress.active[i];
+				if (!st || typeof st !== "object") continue;
+				const row = st as Record<string, unknown>;
+				active.push({
+					number: Number.isFinite(row.number) ? (row.number as number) : 0,
+					id: typeof row.id === "string" ? row.id : "",
+					state_key: typeof row.state_key === "string" ? row.state_key : "unknown",
+				});
+			}
 			out.progress = {
-				total: rawProgress.total,
-				finished: rawProgress.finished,
-				active: rawProgress.active
-					.filter((st): st is Record<string, unknown> => Boolean(st) && typeof st === "object")
-					.map(st => ({
-						number: typeof st.number === "number" ? st.number : 0,
-						id: typeof st.id === "string" ? st.id : "",
-						state_key: typeof st.state_key === "string" ? st.state_key : "unknown",
-					})),
+				total: rawProgress.total as number,
+				finished: rawProgress.finished as number,
+				active,
 			};
 		}
 	}
