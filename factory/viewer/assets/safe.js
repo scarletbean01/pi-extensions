@@ -634,7 +634,7 @@
     factory_card_no_summary: "No summary was provided for this factory.",
     factory_card_damaged_summary: "No summary is shown for a damaged entry.",
     factory_summary: "Summary",
-    sidebar_status_alt: (p1, p2) => `Status: ${p1}${p2 > 0 ? `; ${p2} ${p2 === 1 ? "item needs" : "items need"} attention` : ""}`,
+    sidebar_status_alt: (p1) => `Status: ${p1}`,
     sidebar_attention: (p1) => `${p1} to look at`,
     attention_heading: "Attention",
     attention_count: (p1) => `${p1} open`,

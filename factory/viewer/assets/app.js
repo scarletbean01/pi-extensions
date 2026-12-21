@@ -700,7 +700,7 @@ function patchSidebarItem(entry, f, metaText, kind) {
   const sig = JSON.stringify(dot);
   if (sig === entry.dotSig) return;
   entry.dotSig = sig;
-  const chip = el("span", `${dot.symbol} ${dot.label}`, { class: `chip ${toneClasses(dot.tone)}`, role: "img", "aria-label": T.sidebar_status_alt(dot.label, dot.attention) });
+  const chip = el("span", `${dot.symbol} ${dot.label}`, { class: `chip ${toneClasses(dot.tone)}`, role: "img", "aria-label": T.sidebar_status_alt(dot.label) });
   const nodes = [chip];
   if (dot.attention > 0) nodes.push(document.createTextNode(" "), el("span", T.sidebar_attention(dot.attention), { class: `chip ${toneClasses("warn")}` }));
   entry.status.replaceChildren(...nodes);
@@ -876,6 +876,7 @@ function createFactoryCard(f) {
 
 function patchFactoryCard(card, f) {
   setTextIfChanged(card.title, f.name || f.factory_id);
+  setTextIfChanged(card.link, T.open_overview_for(f.name || f.factory_id));
   const sig = JSON.stringify([f.name, f.summary]);
   if (sig === card.sig) return;
   card.sig = sig;
@@ -4931,7 +4932,7 @@ function render(view, data, errorInfo) {
     abortOutputRequest();
     state.liveDom = null;
     state.overviewDom = null;
-    dom.content.setAttribute("aria-live", "polite");
+    dom.content.setAttribute("aria-live", view === "factories" ? "off" : "polite");
     /* The Factories page patches itself in place; every other view starts clean. */
     if (view !== "factories" || errorInfo) dom.content.replaceChildren();
   }

@@ -47,7 +47,7 @@ function pageCardApi(): CardApi {
 	if (cardApi) return cardApi;
 	const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "assets", "safe.js"), "utf8");
 	const context = createContext({ URLSearchParams });
-	runInContext(source, context, { filename: "safe.js" });
+	runInContext(source, context, { filename: "safe.js", timeout: 1000 });
 	cardApi = (context as { FactoryViewerSafe: CardApi }).FactoryViewerSafe;
 	return cardApi;
 }

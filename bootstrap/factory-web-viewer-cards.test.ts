@@ -119,14 +119,26 @@ test("Opening a factory from a card uses a real link to its Overview (Definition
 	});
 });
 
-test("Each sidebar row carries a status dot with a symbol, a word and a text alternative", async (t) => {
+test("Each sidebar row carries a status dot with a symbol, a word and a text alternative without duplicating attention wording", async (t) => {
 	await withViewer(t, async (boot) => {
 		const app = await boot("?view=factories", { "/api/factories": mixed });
 		const chipOf = (id: string) => rowNamed(app, id).querySelectorAll("span").find((s) => s.getAttribute("role") === "img")!;
+		const accessibleText = (node: any): string => {
+			if (!node) return "";
+			if (typeof node.getAttribute !== "function") return node.textContent ?? "";
+			if (node.getAttribute("aria-hidden") === "true") return "";
+			if (node.getAttribute("role") === "img" && node.getAttribute("aria-label")) return node.getAttribute("aria-label");
+			return (node.children ?? []).map(accessibleText).join(" ");
+		};
 		const run = chipOf("fac_run");
 		assert.match(run.textContent, /^● Running$/, "symbol and word, not colour alone");
-		assert.equal(run.getAttribute("aria-label"), "Status: Running; 1 item needs attention");
+		assert.equal(run.getAttribute("aria-label"), "Status: Running");
 		assert.match(text(rowNamed(app, "fac_run")), /1 to look at/);
+		const runAcc = accessibleText(rowNamed(app, "fac_run")).replace(/\s+/g, " ").trim();
+		assert.match(runAcc, /Status: Running/);
+		assert.match(runAcc, /1 to look at/);
+		assert.doesNotMatch(runAcc, /needs attention|need attention/i, "attention count is not duplicated in the accessible name");
+		assert.equal(runAcc.match(/1 to look at/g)?.length, 1);
 		assert.equal(chipOf("fac_idle").getAttribute("aria-label"), "Status: Idle");
 		assert.match(chipOf("fac_blk").textContent, /^⊘ Blocked$/);
 		assert.match(chipOf("fac_na").textContent, /Evidence unavailable/i, "an unreadable summary is not guessed");
@@ -134,6 +146,62 @@ test("Each sidebar row carries a status dot with a symbol, a word and a text alt
 		assert.match(side, /Damaged \/ uncertain \(1\)/);
 		assert.match(side, /Evidence unavailable/i, "the damaged row says so");
 		assert.match(side, /⊗ Deleted/);
+	});
+});
+
+test("Factories page keeps #content aria-live off across polls while error state uses role=alert", async (t) => {
+	await withViewer(t, async (boot) => {
+		let list: unknown = mixed;
+		const app = await boot("?view=factories", {
+			"/api/factories": () => jsonResp(200, list),
+			"/api/factories/fac_run/queue?filter=open": { factory_id: "fac_run", filter: "open", evidence: "available", total_count: 0, entries: [], explanation: "None", absence: "no records" },
+		});
+		assert.equal(app.content.getAttribute("aria-live"), "off", "Factories page must not poll inside a polite live region");
+		list = payload([card("fac_run", "Runner", available("blocked", { reason: "Held." }))]);
+		app.fireTimers();
+		await flushMicrotasks();
+		assert.equal(app.content.getAttribute("aria-live"), "off", "aria-live stays off across list polls");
+
+		// Switching to a tab that expects polite restores it cleanly.
+		const link = cardNamed(app, "Runner").querySelectorAll("a")[0]!;
+		for (const fn of link.listeners.get("click") ?? []) fn({ button: 0, preventDefault() {} });
+		await flushMicrotasks();
+		const workTab = app.tabsList.querySelectorAll("a").find((a) => a.getAttribute("data-view") === "work")!;
+		assert.ok(workTab, "Work tab exists");
+		for (const fn of workTab.listeners.get("click") ?? []) fn({ button: 0, preventDefault() {} });
+		await flushMicrotasks();
+		assert.equal(app.content.getAttribute("aria-live"), "polite", "switching to Work restores aria-live=polite");
+
+		// Initial load failure on Factories keeps #content aria-live="off" and surfaces the error via role="alert".
+		const failing = await boot("?view=factories", { "/api/factories": () => jsonResp(503, { error: "Backend said no" }) });
+		assert.equal(failing.content.getAttribute("aria-live"), "off");
+		const alert = collectAllElements(failing.content).find((e) => e.getAttribute("role") === "alert");
+		assert.ok(alert, "error state must expose role=alert");
+		assert.match(text(alert), /Backend said no/);
+	});
+});
+
+test("Renaming a factory across a poll updates both the card heading and its action link label", async (t) => {
+	await withViewer(t, async (boot) => {
+		let list: unknown = mixed;
+		const app = await boot("?view=factories", { "/api/factories": () => jsonResp(200, list) });
+		const cardBefore = cardNamed(app, "Runner");
+		const linkBefore = cardBefore.querySelectorAll("a")[0]!;
+		assert.equal(linkBefore.textContent, "Open Overview for Runner");
+		list = payload([
+			card("fac_run", "RunnerRenamed", available("running", { queue_depth: 2, attention_count: 1, progress: { total: 3, finished: 1, active: [{ number: 2, id: "review", state_key: "running" }] } })),
+			card("fac_blk", "Blocker", available("blocked", { queue_depth: 1, attention_count: 3, reason: "Held by another run." })),
+			card("fac_idle", "Idler", available("idle")),
+			card("fac_unc", "Unsure", available("uncertain", { attention_count: 1 })),
+			card("fac_na", "Unreadable", { evidence: "unavailable", absence: "evidence unavailable", explanation: "Could not be read." }),
+		]);
+		app.fireTimers();
+		await flushMicrotasks();
+		const cardAfter = cardNamed(app, "RunnerRenamed");
+		assert.equal(cardAfter, cardBefore, "card is patched in place");
+		const linkAfter = cardAfter.querySelectorAll("a")[0]!;
+		assert.equal(linkAfter, linkBefore, "link node is preserved in place");
+		assert.equal(linkAfter.textContent, "Open Overview for RunnerRenamed");
 	});
 });
 
