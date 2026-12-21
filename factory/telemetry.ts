@@ -949,7 +949,7 @@ export function projectFactoryMetrics(
 	// 2. Cycle time: input.accepted_at -> terminal attempt settlement.settled_at / clearance.cleared_at
 	const cycleTimeSamples: number[] = [];
 	const cycleTimeUnavailable: Partial<Record<MetricUnavailableReason, number>> = {};
-	const cycleTimeSeries: CycleTimePoint[] = [];
+	const cycleTimeSeriesWithMs: Array<{ ms: number; point: CycleTimePoint }> = [];
 	for (const input of source.queue) {
 		const attempts = attemptsByInput.get(input.input_id) ?? [];
 		const terminal = attempts.filter(isTerminalAttempt);
@@ -970,14 +970,20 @@ export function projectFactoryMetrics(
 		const duration = computeDuration(input.accepted_at, resolveTerminalTimestamp(latest));
 		if (duration.ok) {
 			cycleTimeSamples.push(duration.ms);
-			cycleTimeSeries.push({
-				input_id: input.input_id,
-				settled_at: new Date(Date.parse(resolveTerminalTimestamp(latest) as string)).toISOString(),
-				duration_ms: duration.ms,
+			const settledMs = Date.parse(resolveTerminalTimestamp(latest) as string);
+			cycleTimeSeriesWithMs.push({
+				ms: settledMs,
+				point: {
+					input_id: input.input_id,
+					settled_at: new Date(settledMs).toISOString(),
+					duration_ms: duration.ms,
+				},
 			});
 		} else addUnavailable(cycleTimeUnavailable, duration.reason);
 	}
-	cycleTimeSeries.sort((a, b) => Date.parse(a.settled_at) - Date.parse(b.settled_at) || a.input_id.localeCompare(b.input_id));
+	const cycleTimeSeries = cycleTimeSeriesWithMs
+		.sort((a, b) => a.ms - b.ms || a.point.input_id.localeCompare(b.point.input_id))
+		.map(item => item.point);
 	const cycleTime = buildDurationMetric(
 		"cycle_time",
 		"Cycle time",
