@@ -2808,8 +2808,7 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 				// 5. Switch back to node_a (in-flight), then switch factory to fac_2 -> aborts node_a & discards stale response
 				await clickNode("node_a");
 				assert.ok(signalA && !signalA.aborted);
-				const fac2Link = collectAllElements(appOut.sidebar).find(e => e.tagName === "a" && (e.getAttribute("href") ?? "").includes("fac_2"))!;
-				for (const fn of fac2Link.listeners.get("click") ?? []) fn({ button: 0, preventDefault() {} });
+				appOut.context.navigateToUrl("/?factory=fac_2&view=live", true);
 				await flushMicrotasks();
 				assert.equal(signalA.aborted, true, "Switching factory must abort in-flight output request");
 				resolveA(jsonResp(200, {
@@ -3846,8 +3845,7 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 				await flushMicrotasks();
 				assert.equal(outCallIdx, 5);
 				assert.equal(outSignals[4]!.aborted, false);
-				const fac2LinkM2 = collectAllElements(appM2.sidebar).find(e => e.tagName === "a" && (e.getAttribute("href") ?? "").includes("fac_2"))!;
-				for (const fn of fac2LinkM2.listeners.get("click") ?? []) fn({ button: 0, preventDefault() {} });
+				appM2.context.navigateToUrl("/?factory=fac_2&view=live", true);
 				await flushMicrotasks();
 				assert.equal(outSignals[4]!.aborted, true, "Switching factory must abort in-flight output request");
 				outResolvers[4]!(jsonResp(200, {
