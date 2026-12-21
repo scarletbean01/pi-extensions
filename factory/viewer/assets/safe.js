@@ -1869,10 +1869,23 @@
       const parent = parentOf(n);
       if (parent) children.set(parent, [...(children.get(parent) || []), n]);
     }
-    const subtreeOf = (n, seen = new Set()) => {
-      if (seen.has(n.id)) return [];
-      seen.add(n.id);
-      return [n, ...(children.get(n.id) || []).flatMap((c) => subtreeOf(c, seen))];
+    const subtreeOf = (rootNode) => {
+      const result = [];
+      const seen = new Set();
+      const stack = [rootNode];
+      while (stack.length > 0) {
+        const current = stack.pop();
+        if (!current || seen.has(current.id)) continue;
+        seen.add(current.id);
+        result.push(current);
+        const kids = children.get(current.id);
+        if (kids) {
+          for (let i = kids.length - 1; i >= 0; i -= 1) {
+            if (!seen.has(kids[i].id)) stack.push(kids[i]);
+          }
+        }
+      }
+      return result;
     };
     const checkedMs = parseTimeMs(data.checked_at);
     const prior = priorFinished instanceof Set ? priorFinished : new Set();
@@ -2003,8 +2016,11 @@
   function splitQueueEntries(entries) {
     const rows = Array.isArray(entries) ? entries.filter((e) => e && typeof e === "object") : [];
     const open = rows.filter((e) => !FINISHED_DISPOSITIONS.has(e.disposition)).sort((a, b) => (a.queue_position ?? 0) - (b.queue_position ?? 0));
-    const stamp = (e) => parseTimeMs(e.finished_at) ?? parseTimeMs(e.accepted_at) ?? 0;
-    const done = rows.filter((e) => FINISHED_DISPOSITIONS.has(e.disposition)).sort((a, b) => stamp(b) - stamp(a) || (b.queue_position ?? 0) - (a.queue_position ?? 0));
+    const done = rows
+      .filter((e) => FINISHED_DISPOSITIONS.has(e.disposition))
+      .map((entry) => ({ entry, stamp: parseTimeMs(entry.finished_at) ?? parseTimeMs(entry.accepted_at) ?? 0, pos: entry.queue_position ?? 0 }))
+      .sort((a, b) => b.stamp - a.stamp || b.pos - a.pos)
+      .map((item) => item.entry);
     return { open, done };
   }
 
@@ -2090,11 +2106,24 @@
   }
 
   /* Inputs still waiting to run: the open ones, not the one already running. The Overview's queue chip and the factory cards count the same way. */
-  function countWaitingInputs(open) {
-    return Array.isArray(open) ? open.filter((entry) => entry && entry.disposition !== "running").length : 0;
+  function countWaitingInputs(entries) {
+    if (!Array.isArray(entries)) return 0;
+    let count = 0;
+    for (const entry of entries) {
+      if (entry && typeof entry === "object" && !FINISHED_DISPOSITIONS.has(entry.disposition) && entry.disposition !== "running") {
+        count += 1;
+      }
+    }
+    return count;
   }
 
   const CARD_REASON_LIMIT = 256;
+
+  function sliceCodePoints(value, limit) {
+    if (value.length <= limit) return value;
+    const chars = Array.from(value);
+    return chars.length > limit ? chars.slice(0, limit).join("") : value;
+  }
 
   /* What a factory card (and the server's `summary` on the factories list) says about one factory, from the same live snapshot and queue read
      the Overview uses: the same state, the same queue depth and the same Attention count. Returns null when either read cannot be counted. */
@@ -2105,8 +2134,8 @@
     if (!readable) return null;
     const attention = summarizeAttentionItems(live, queue);
     if (!attention.readable || typeof attention.total !== "number") return null;
-    const card = { state, queue_depth: countWaitingInputs(splitQueueEntries(queue.entries).open), attention_count: attention.total };
-    if (state === "blocked" && typeof live.reason === "string" && live.reason) card.reason = live.reason.slice(0, CARD_REASON_LIMIT);
+    const card = { state, queue_depth: countWaitingInputs(queue.entries), attention_count: attention.total };
+    if (state === "blocked" && typeof live.reason === "string" && live.reason) card.reason = sliceCodePoints(live.reason, CARD_REASON_LIMIT);
     if (state === "ended") {
       if (typeof live.outcome === "string" && live.outcome.length <= 32) card.outcome = live.outcome;
       if (typeof live.settlement === "string" && live.settlement.length <= 32) card.settlement = live.settlement;

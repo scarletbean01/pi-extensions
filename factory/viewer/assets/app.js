@@ -3249,11 +3249,11 @@ function patchOverviewTimeline(ov, model) {
 
 /* ---------- Attention list (Overview) ---------- */
 
-const ATTENTION_TIERS = Object.freeze({
+const ATTENTION_TIERS = Object.freeze(Object.assign(Object.create(null), {
   person: { symbol: "⚑", tone: "warn", word: () => T.attention_tier_person },
   failure: { symbol: "✕", tone: "error", word: () => T.attention_tier_failure },
   notice: { symbol: "◦", tone: "muted", word: () => T.attention_tier_notice },
-});
+}));
 const ATTENTION_COPIED_MS = 3000;
 
 function attentionHeadline(item) {
@@ -4662,9 +4662,16 @@ function statsEmptyBody(withheld, unconfirmed) {
 function statsCycleSeries(data) {
   const series = Array.isArray(data.cycle_time_series) ? data.cycle_time_series : [];
   /* Oldest settlement first, ties by input id, so the latest-100 cut and the axis never depend on the payload's order. */
-  return series.filter((point) => point && typeof point.input_id === "string" && typeof point.settled_at === "string"
-    && statsHasCount(point.duration_ms) && point.duration_ms >= 0 && Number.isFinite(Date.parse(point.settled_at)))
-    .sort((a, b) => Date.parse(a.settled_at) - Date.parse(b.settled_at) || (a.input_id < b.input_id ? -1 : a.input_id > b.input_id ? 1 : 0));
+  const parsed = [];
+  for (const point of series) {
+    if (!point || typeof point.input_id !== "string" || typeof point.settled_at !== "string"
+      || !statsHasCount(point.duration_ms) || point.duration_ms < 0) continue;
+    const ms = Date.parse(point.settled_at);
+    if (!Number.isFinite(ms)) continue;
+    parsed.push({ point, ms });
+  }
+  parsed.sort((a, b) => a.ms - b.ms || (a.point.input_id < b.point.input_id ? -1 : a.point.input_id > b.point.input_id ? 1 : 0));
+  return parsed.map((item) => item.point);
 }
 
 /* Compact on-chart numbers (12.3M); the exact figure stays in the text list and the Evidence table. */

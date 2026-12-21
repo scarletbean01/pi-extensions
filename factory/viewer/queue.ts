@@ -11,7 +11,7 @@ const FINISHED_DISPOSITIONS = new Set<string>(["settled", "discarded", "cleared"
 const KNOWN_RUN_OUTCOMES = new Set<string>(["succeeded", "partial", "failed", "cancelled", "blocked", "skipped", "incomplete", "running", "uncertain", "needs_attention", "error"]);
 
 function boundedRunOutcome(attempt: AttemptSummary | undefined): string | undefined {
-	const outcome = deriveRunOutcome(attempt);
+	const outcome = deriveRunOutcome(attempt ? normalizeAttemptForOutcome(attempt) : attempt);
 	if (!outcome) return undefined;
 	return KNOWN_RUN_OUTCOMES.has(outcome) ? outcome : "uncertain";
 }
