@@ -4,15 +4,15 @@
 
 **Blocked by:** 04, 05, 06, 07
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] The adapter never spawns, signals or reaps processes; all lifecycle lives in the shared runner.
-- [ ] Capabilities declared: `completion_channel: stdout_stream`, native schema output (Decision node allowed), session resume, steering between attempts, no direction requests.
-- [ ] Preflight fails clearly (as a configuration `failure`) on missing binary, unsupported version or missing credentials, before any attempt is spent.
-- [ ] The scoped posture maps to read-only/workspace-write or tool allowlist controls; bypass uses the harness's permission-bypass option; no raw args can be injected from the dispatcher.
-- [ ] Usage is normalized so input is stored as uncached input and cached/cache-write/output are separate; fields Claude does not emit are null; the model is read from the stream, else the configured model marked configured.
-- [ ] A delegate used as a Decision node emits `approve`/`reject` via schema-enforced output; non-schema-valid verdicts are failures, never guessed.
-- [ ] Resume reuses the session identifier and pins the recorded system prompt (snapshot setting) so cache stability is preserved.
-- [ ] Pure fixture tests of recorded event streams cover success, error-flag-on-success, failed turn, auth failure, rate limit, and usage normalization and null handling.
-- [ ] An opt-in live smoke test (gated on the binary being present and authenticated, skipped otherwise) runs one minimal task end to end, resume, and checks observed usage fields; the default suite and CI need no network, credentials or real binary.
-- [ ] Behavior described in `bootstrap/README.md`, `bootstrap/HOST.md` and `docs/` is updated where this ticket changes it, and stale claims are removed.
+- [x] The adapter never spawns, signals or reaps processes; all lifecycle lives in the shared runner.
+- [x] Capabilities declared: `completion_channel: stdout_stream`, native schema output (Decision node allowed), session resume, steering between attempts, no direction requests.
+- [x] Preflight fails clearly (as a configuration `failure`) on missing binary, unsupported version or missing credentials, before any attempt is spent.
+- [x] The scoped posture maps to read-only/workspace-write or tool allowlist controls; bypass uses the harness's permission-bypass option; no raw args can be injected from the dispatcher.
+- [x] Usage is normalized so input is stored as uncached input and cached/cache-write/output are separate; fields Claude does not emit are null; the model is read from the stream, else the configured model marked configured.
+- [x] A delegate used as a Decision node emits `approve`/`reject` via schema-enforced output; non-schema-valid verdicts are failures, never guessed.
+- [x] Resume reuses the session identifier and pins the recorded system prompt (snapshot setting) so cache stability is preserved.
+- [x] Pure fixture tests of recorded event streams cover success, error-flag-on-success, failed turn, auth failure, rate limit, and usage normalization and null handling.
+- [x] An opt-in live smoke test (gated on the binary being present and authenticated, skipped otherwise) runs one minimal task end to end, resume, and checks observed usage fields; the default suite and CI need no network, credentials or real binary.
+- [x] Behavior described in `bootstrap/README.md`, `bootstrap/HOST.md` and `docs/` is updated where this ticket changes it, and stale claims are removed.

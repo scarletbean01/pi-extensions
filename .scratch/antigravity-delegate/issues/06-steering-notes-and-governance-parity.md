@@ -4,12 +4,12 @@
 
 **Blocked by:** 01, 05
 
-**Status:** ready-for-agent
+**Status:** done — implemented on main (commits `e2007e2`, `164639e`); verified 2026-12-22 against code, docs and tests
 
-- [ ] A pending Steering note targeting an Antigravity delegate is claimed once between attempts and appended to the next turn or revision prompt, and is never applied to a finished attempt.
-- [ ] A Steering note submitted while an attempt is running is rejected for a headless delegate.
-- [ ] Declaring intervention on an Antigravity delegate is a plan validation error, and a `closed` Risk lane hit settles `blocked`.
-- [ ] A delegate that asks a clarifying question settles with its best attempt or fails per its Output contract, without requesting direction.
-- [ ] An Antigravity delegate declared as a hierarchical **Parent node** is refused with the leaf-only error.
-- [ ] A direct Coms handoff to an Antigravity delegate is delivered, and the pane wake-up and recovery paths behave as for the other delegates.
-- [ ] Tests run through the shared end-to-end seam and the existing steering, consumer and planning tests.
+- [x] A pending Steering note targeting an Antigravity delegate is claimed once between attempts and appended to the next turn or revision prompt, and is never applied to a finished attempt.
+- [x] A Steering note submitted while an attempt is running is rejected for a headless delegate.
+- [x] Declaring intervention on an Antigravity delegate is a plan validation error, and a `closed` Risk lane hit settles `blocked`.
+- [x] A delegate that asks a clarifying question settles with its best attempt or fails per its Output contract, without requesting direction.
+- [x] An Antigravity delegate declared as a hierarchical **Parent node** is refused with the leaf-only error.
+- [x] A direct Coms handoff to an Antigravity delegate is delivered, and the pane wake-up and recovery paths behave as for the other delegates.
+- [x] Tests run through the shared end-to-end seam and the existing steering, consumer and planning tests.

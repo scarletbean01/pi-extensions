@@ -6,17 +6,17 @@ Registration touches every place that names the available harnesses (harness uni
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** done — implemented on main (commits `e2007e2`, `164639e`); verified 2026-12-22 against code, docs and tests
 
-- [ ] `harness: "antigravity"` is accepted by delegate config normalization and by the generic harness registry; an unknown harness is rejected with a message that lists every registered harness.
-- [ ] The adapter never spawns, signals or reaps a process, and the shared runner and planner need no change beyond harness lists (any needed runner change is recorded as a finding in this ticket's evidence).
-- [ ] Capabilities are declared statically: `headless_process`, `stdout_stream`, `steering_notes`, `direct_coms_handoff`, `token_telemetry`, `direction_requests: false`, `bounded_local`; `native_schema_output`, `decision_verdicts` and `resumable_session` are off until their tickets pass.
-- [ ] Planning preflight, run before attempt reservation or spend, fails with `[configuration]` when `agy` is not on `PATH`, when `agy --version` is below 1.6.1, when `agy login --status` exits non-zero, and when `HOME` is undefined (a distinct message). It never reads, copies or hashes a credential file.
-- [ ] `effort` is validated against `none`, `low`, `medium`, `high`, `xhigh` and `max`; `model` is passed through verbatim.
-- [ ] The delegate is launched in print mode with `stream-json` output, always with the shared server disabled (not configurable), with stdin closed, and with an environment of `PATH` and `HOME` only (`GEMINI_API_KEY` and other variables are not copied).
-- [ ] The brief, constraints and peer context are rendered inline into one prompt; task-input, upstream-index and artifact digests are verified before the exec gate releases.
-- [ ] A terminal `SUCCESS` result with exit code 0 settles `success`; an exit code of 0 alone never does.
-- [ ] Delegate evidence records harness `antigravity`, CLI version, conversation ID, transcript path and SHA-256, normalized usage (`cache_write_tokens` is `null`, unreported fields are `null`), the configured model and the permission posture. `v12` manifest and `delegate_evidence` v1 shapes are unchanged.
-- [ ] Real `agy` streams captured during this ticket become the first fixtures. A controlled run settles whether `input_tokens` already excludes cached tokens and whether `output_tokens` includes thinking tokens, and the result is documented.
-- [ ] The shared end-to-end delegate test gains `antigravity` as a third harness with a fake `agy`; pure adapter fixture tests cover stream parsing, usage normalization and null handling.
-- [ ] Preflight and config cases are covered in the existing delegate planning tests.
+- [x] `harness: "antigravity"` is accepted by delegate config normalization and by the generic harness registry; an unknown harness is rejected with a message that lists every registered harness.
+- [x] The adapter never spawns, signals or reaps a process, and the shared runner and planner need no change beyond harness lists (any needed runner change is recorded as a finding in this ticket's evidence).
+- [x] Capabilities are declared statically: `headless_process`, `stdout_stream`, `steering_notes`, `direct_coms_handoff`, `token_telemetry`, `direction_requests: false`, `bounded_local`; `native_schema_output`, `decision_verdicts` and `resumable_session` are off until their tickets pass.
+- [x] Planning preflight, run before attempt reservation or spend, fails with `[configuration]` when `agy` is not on `PATH`, when `agy --version` is below 1.6.1, when `agy login --status` exits non-zero, and when `HOME` is undefined (a distinct message). It never reads, copies or hashes a credential file.
+- [x] `effort` is validated against `none`, `low`, `medium`, `high`, `xhigh` and `max`; `model` is passed through verbatim.
+- [x] The delegate is launched in print mode with `stream-json` output, always with the shared server disabled (not configurable), with stdin closed, and with an environment of `PATH` and `HOME` only (`GEMINI_API_KEY` and other variables are not copied).
+- [x] The brief, constraints and peer context are rendered inline into one prompt; task-input, upstream-index and artifact digests are verified before the exec gate releases.
+- [x] A terminal `SUCCESS` result with exit code 0 settles `success`; an exit code of 0 alone never does.
+- [x] Delegate evidence records harness `antigravity`, CLI version, conversation ID, transcript path and SHA-256, normalized usage (`cache_write_tokens` is `null`, unreported fields are `null`), the configured model and the permission posture. `v12` manifest and `delegate_evidence` v1 shapes are unchanged.
+- [x] Real `agy` streams captured during this ticket become the first fixtures. A controlled run settles whether `input_tokens` already excludes cached tokens and whether `output_tokens` includes thinking tokens, and the result is documented.
+- [x] The shared end-to-end delegate test gains `antigravity` as a third harness with a fake `agy`; pure adapter fixture tests cover stream parsing, usage normalization and null handling.
+- [x] Preflight and config cases are covered in the existing delegate planning tests.
