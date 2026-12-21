@@ -297,8 +297,12 @@ _Avoid_: Driver, adapter, runtime
 **Resource closure**:
 Whether a run's node terminals are closed. Independent of settlement and of the run's outcome.
 
+**Attention item**:
+One thing that needs the operator's eyes or a decision: a blocked queue head, a pending **Direction request**, a **Constraint proposal** awaiting review, a failed or partial **Attempt**, or evidence that cannot be confirmed. Each is shown with who must act.
+_Avoid_: Alert, notification, issue
+
 **Outstanding attention**:
-What a failed or unresolved run leaves for the operator to look at after it settles.
+The **Attention items** still open after a run settles, as left behind by a failed or unresolved run.
 
 **Handoff**:
 The transfer of one attempt's saved result to the next node's attempt. Delivering it is not accepting it: the destination accepts it by claiming it before doing any work, and whoever claims first owns it.
