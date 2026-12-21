@@ -17,3 +17,4 @@
 - Refactor first: `bootstrap/planning.ts` retained-Factory stub path builds its capability map from `Object.keys(DELEGATE_HARNESS_CAPABILITIES)`, and the dispatcher `harness` enum in `bootstrap.ts` from `Object.keys(DELEGATE_CAPABILITIES)` (same schema output, so the dispatcher schema baseline test is unchanged). The story 58 and 59 guards failed before the refactor / on the first regex and pass now.
 - New tests in `bootstrap/delegate-antigravity.test.ts` (stories 6, 58, 59) and `bootstrap/docs.test.ts` (stories 62, 63); matrix rows A6, A58, A59, A62, A63 now cite them and are PASS.
 - Story 6 combines an fs read/open/stat mock over a HOME holding credential files (preflight + invocation) with a static no-fs/crypto-import check.
+- Known limit: delegate-evidence.ts hardcodes harness names (pre-existing); a fourth harness needs one edit there.

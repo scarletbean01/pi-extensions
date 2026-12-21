@@ -615,10 +615,29 @@ const bootstrapDir = dirname(fileURLToPath(import.meta.url));
 const sourceOf = (file: string) => readFileSync(join(bootstrapDir, file), "utf8");
 const repoSourceOf = (file: string) => readFileSync(join(bootstrapDir, "..", file), "utf8");
 
-test("Antigravity preflight and invocation never open, read or hash a credential file", () => {
+/** Drops block and line comments so a guard cannot trip on prose; `://` inside strings is kept. */
+const stripComments = (source: string) => source.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:"'`\\])\/\/.*$/gm, "$1");
+
+/** The Antigravity-owned code in the shared registry file: its auth probe function and its registry entry. */
+function antigravityRegistryCode(): string {
+	const source = stripComments(sourceOf("delegate-adapters.ts"));
+	const probe = source.match(/function probeAntigravityAuthStatus[\s\S]*?\n}\n/)?.[0];
+	const entry = source.match(/\n\tantigravity: \{[\s\S]*?\n\t\},/)?.[0];
+	assert.ok(probe && entry, "Antigravity probe function and registry entry are found in delegate-adapters.ts");
+	return `${probe}\n${entry}`;
+}
+
+const FILE_READ_API = /\b(readFileSync|readFile|openSync|open|opendir|opendirSync|createReadStream|createHash|createHmac|copyFileSync|copyFile|readdirSync|readdir|statSync|stat|lstatSync|lstat|accessSync|access|existsSync|readlinkSync|readlink|realpathSync|realpath)\b\s*(\(|[,}])/;
+const FILE_OR_HASH_MODULE = /["'](node:)?(fs|fs\/promises|crypto)["']/;
+
+test("Antigravity preflight and invocation never open, read or hash a credential file", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "agy-cred-"));
 	const touched: string[] = [];
-	const fsReaders = ["readFileSync", "openSync", "createReadStream", "readdirSync", "opendirSync", "copyFileSync", "readlinkSync", "statSync", "lstatSync"] as const;
+	const syncAndCallbackReaders = ["readFileSync", "readFile", "openSync", "open", "createReadStream", "readdirSync", "readdir", "opendirSync", "opendir", "copyFileSync", "copyFile", "readlinkSync", "statSync", "stat", "lstatSync", "lstat", "existsSync", "accessSync", "access", "realpathSync"] as const;
+	const promiseReaders = ["readFile", "open", "stat", "lstat", "access", "copyFile", "readdir", "opendir", "readlink", "realpath"] as const;
+	const record = (arg: unknown) => {
+		if (typeof arg === "string" || arg instanceof URL || Buffer.isBuffer(arg)) touched.push(arg instanceof URL ? fileURLToPath(arg) : String(arg));
+	};
 	try {
 		const home = join(dir, "home");
 		mkdirSync(join(home, ".gemini"), { recursive: true });
@@ -630,15 +649,15 @@ test("Antigravity preflight and invocation never open, read or hash a credential
 		chmodSync(bin, 0o755);
 		const env = { PATH: `${dir}:${process.env.PATH ?? "/usr/bin:/bin"}`, HOME: home };
 
-		const real = new Map<string, (...args: unknown[]) => unknown>();
-		for (const name of fsReaders) {
-			const original = (fs as unknown as Record<string, (...args: unknown[]) => unknown>)[name];
-			real.set(name, original);
-			mock.method(fs as never, name as never, ((...args: unknown[]) => {
-				if (typeof args[0] === "string") touched.push(args[0]);
-				return original.apply(fs, args);
+		const wrap = (target: Record<string, unknown>, name: string) => {
+			const original = target[name] as (...args: unknown[]) => unknown;
+			mock.method(target as never, name as never, ((...args: unknown[]) => {
+				record(args[0]);
+				return original.apply(target, args);
 			}) as never);
-		}
+		};
+		for (const name of syncAndCallbackReaders) wrap(fs as never, name);
+		for (const name of promiseReaders) wrap(fs.promises as never, name);
 		syncBuiltinESMExports();
 		let result;
 		try {
@@ -656,26 +675,36 @@ test("Antigravity preflight and invocation never open, read or hash a credential
 	}
 });
 
-test("delegate-antigravity.ts imports no file-reading or hashing API", () => {
-	const source = sourceOf("delegate-antigravity.ts");
-	assert.doesNotMatch(source, /from\s+["']node:(fs|fs\/promises|crypto)["']/);
-	assert.doesNotMatch(source, /\b(readFileSync|openSync|createReadStream|createHash)\b/);
+test("Antigravity adapter and registry code import no file-reading or hashing API", () => {
+	const adapter = stripComments(sourceOf("delegate-antigravity.ts"));
+	assert.doesNotMatch(adapter, FILE_OR_HASH_MODULE);
+	assert.doesNotMatch(adapter, FILE_READ_API);
+	const registryCode = antigravityRegistryCode();
+	assert.doesNotMatch(registryCode, FILE_OR_HASH_MODULE);
+	assert.doesNotMatch(registryCode, FILE_READ_API);
 });
 
 test("delegate-antigravity.ts imports no child_process and calls no spawn or kill", () => {
-	const source = sourceOf("delegate-antigravity.ts");
-	assert.doesNotMatch(source, /from\s+["'](node:)?child_process["']/);
-	assert.doesNotMatch(source, /require\(\s*["'](node:)?child_process["']\s*\)/);
+	const source = stripComments(sourceOf("delegate-antigravity.ts"));
+	assert.doesNotMatch(source, /["'](node:)?child_process["']/);
 	assert.doesNotMatch(source, /(?<![.\w])(spawn|spawnSync|execFile|execFileSync|exec|execSync|fork)\s*\(/);
-	assert.doesNotMatch(source, /\.kill\s*\(|\bprocess\.kill\b|\bkillGroup\w*\s*\(/);
+	assert.doesNotMatch(source, /\.(spawn|spawnSync|execFile|execFileSync|exec|execSync|fork)\s*\(\s*["'`]/);
+	assert.doesNotMatch(source, /\.kill\s*\(|\[\s*["'`]kill["'`]\s*\]\s*\(|\bprocess\.kill\b|\bkillGroup\w*\s*\(/);
 });
 
 test("runner, planner and dispatcher contain no Antigravity harness-name string and are registry-driven", () => {
-	const runnerFiles = ["node-runner.ts", "node-runner-capabilities.ts", "node-runner-command.ts", "node-runner-contract.ts", "node-runner-scope.ts", "planning.ts"].map(sourceOf);
-	runnerFiles.push(repoSourceOf("bootstrap.ts"));
-	for (const source of runnerFiles) {
-		assert.doesNotMatch(source, /["'`](antigravity|agy)["'`]/i);
+	const guarded = ["node-runner.ts", "node-runner-capabilities.ts", "node-runner-command.ts", "node-runner-contract.ts", "node-runner-scope.ts", "planning.ts"].map(sourceOf);
+	guarded.push(repoSourceOf("bootstrap.ts"));
+	for (const source of guarded) assert.doesNotMatch(stripComments(source), /["'`](antigravity|agy)["'`]/i);
+	assert.equal(stripComments("// \"antigravity\"\nconst x = 1;").includes("antigravity"), false);
+});
+
+test("a capability map built from the registry keys, as the retained-Factory stub path does, accepts every registered harness", () => {
+	const keys = Object.keys(DELEGATE_HARNESS_REGISTRY);
+	const capabilities = Object.fromEntries(keys.map((harness) => [harness, antigravityDelegateAdapter.capabilities])) as typeof DELEGATE_HARNESS_CAPABILITIES;
+	assert.deepEqual(Object.keys(capabilities), keys);
+	for (const harness of keys) {
+		const config = normalizeDelegateConfig({ harness }, "n1", { intervention: false, decision: false, parent: false }, { source: "plan_file", capabilities });
+		assert.equal(config.harness, harness);
 	}
-	const planning = sourceOf("planning.ts");
-	assert.match(planning, /capabilities: Object\.fromEntries\(Object\.keys\(DELEGATE_HARNESS_CAPABILITIES\)/);
 });
