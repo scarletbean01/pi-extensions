@@ -2355,7 +2355,7 @@ test("served app.js wiring renders loading/timeout/error states, live absences, 
 					const nodeBuildNow = collectAllElements(svgNow).find(e => e.getAttribute("data-node-id") === "build")!;
 					const nodeReviewNow = collectAllElements(svgNow).find(e => e.getAttribute("data-node-id") === "review")!;
 					const allDetails = collectAllElements(appLiveFlow.content).filter(e => e.tagName === "details");
-					assert.equal(allDetails.length, 3, "Same-run poll must keep Attempt output, Structured outputs, and timestamps <details>");
+					assert.equal(allDetails.length, 4, "Same-run poll must keep the Run evidence Details plus Attempt output, Structured outputs, and timestamps <details>");
 					const detailsNow = allDetails.find(e => e.children[0]?.textContent.includes("Optional attempt timestamps"))!;
 					const attemptDetailsNow = allDetails.find(e => e.children[0]?.textContent.includes("Attempt 1 of 2"))!;
 					const outputsDetailsNow = allDetails.find(e => e.children[0]?.textContent.includes("Structured outputs"))!;
@@ -4656,7 +4656,10 @@ test("app.js delegate output section renders text-only metadata, bypass badge (i
 		},
 		document: { createTextNode: (value: string) => makeNode("#text", value) },
 	});
-	vm.runInContext(snippet, context);
+	// The page wording table lives in safe.js (loaded before app.js) and reaches app.js through FactoryViewerSafe.
+	const safeJs = readFileSync(new URL("../factory/viewer/assets/safe.js", import.meta.url), "utf8");
+	vm.runInContext(safeJs, context);
+	vm.runInContext(`const { T, LABELS } = globalThis.FactoryViewerSafe;\n${snippet}`, context);
 	const render = context.renderDelegateOutputSection as (del: Record<string, unknown>) => FakeNode;
 
 	const sha = "a".repeat(64);
@@ -4733,7 +4736,9 @@ test("factory viewer node delegate fact shows the Auth mode next to the posture"
 	assert.ok(start > 0, "app.js must expose delegateAuthText");
 	const end = appJs.indexOf("\n}\n", start) + 3;
 	const context = vm.createContext({});
-	vm.runInContext(appJs.slice(start, end), context);
+	const safeJs = readFileSync(new URL("../factory/viewer/assets/safe.js", import.meta.url), "utf8");
+	vm.runInContext(safeJs, context);
+	vm.runInContext(`const { T } = globalThis.FactoryViewerSafe;\n${appJs.slice(start, end)}`, context);
 	const text = context.delegateAuthText as (d: Record<string, unknown>) => string | undefined;
 	assert.equal(text({ harness: "claude", auth: "subscription" }), "subscription");
 	assert.equal(text({ harness: "claude", auth: "api_key", provider: "foundry" }), "api_key via foundry");
