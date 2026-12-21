@@ -334,6 +334,13 @@ export interface FactoryMetricsSource {
 	readonly outcome_evidence_error?: string;
 }
 
+export interface CycleTimePoint {
+	readonly input_id: string;
+	/** Terminal settlement or clearance time of the input's latest terminal attempt. */
+	readonly settled_at: string;
+	readonly duration_ms: number;
+}
+
 export interface FactoryMetricsProjection {
 	readonly report_only: true;
 	readonly schema_version: 1;
@@ -343,6 +350,8 @@ export interface FactoryMetricsProjection {
 	readonly deleted?: boolean;
 	readonly outcomes: OutcomeSummary;
 	readonly token_ledger: TokenLedgerSummary;
+	/** One point per input with a usable cycle time (the same samples as `metrics.cycle_time`), oldest settlement first. */
+	readonly cycle_time_series: readonly CycleTimePoint[];
 	readonly metrics: {
 		readonly queue_wait: DurationMetric;
 		readonly cycle_time: DurationMetric;
@@ -940,6 +949,7 @@ export function projectFactoryMetrics(
 	// 2. Cycle time: input.accepted_at -> terminal attempt settlement.settled_at / clearance.cleared_at
 	const cycleTimeSamples: number[] = [];
 	const cycleTimeUnavailable: Partial<Record<MetricUnavailableReason, number>> = {};
+	const cycleTimeSeries: CycleTimePoint[] = [];
 	for (const input of source.queue) {
 		const attempts = attemptsByInput.get(input.input_id) ?? [];
 		const terminal = attempts.filter(isTerminalAttempt);
@@ -958,9 +968,16 @@ export function projectFactoryMetrics(
 			continue;
 		}
 		const duration = computeDuration(input.accepted_at, resolveTerminalTimestamp(latest));
-		if (duration.ok) cycleTimeSamples.push(duration.ms);
-		else addUnavailable(cycleTimeUnavailable, duration.reason);
+		if (duration.ok) {
+			cycleTimeSamples.push(duration.ms);
+			cycleTimeSeries.push({
+				input_id: input.input_id,
+				settled_at: new Date(Date.parse(resolveTerminalTimestamp(latest) as string)).toISOString(),
+				duration_ms: duration.ms,
+			});
+		} else addUnavailable(cycleTimeUnavailable, duration.reason);
 	}
+	cycleTimeSeries.sort((a, b) => Date.parse(a.settled_at) - Date.parse(b.settled_at) || a.input_id.localeCompare(b.input_id));
 	const cycleTime = buildDurationMetric(
 		"cycle_time",
 		"Cycle time",
@@ -1543,6 +1560,7 @@ export function projectFactoryMetrics(
 		...(source.deleted ? { deleted: true } : {}),
 		outcomes: outcomesSummary,
 		token_ledger: tokenLedger,
+		cycle_time_series: cycleTimeSeries,
 		metrics: {
 			queue_wait: queueWait,
 			cycle_time: cycleTime,
@@ -1736,6 +1754,7 @@ export function formatFactoryMetricsJson(projection: FactoryMetricsProjection): 
 		};
 	}
 	const { queue_wait: _qw, cycle_time: _ct, blocked_head_time: _bht, ...qualityMetrics } = projection.metrics;
+	// `cycle_time_series` is speed evidence: withheld with the speed figures.
 	return {
 		report_only: projection.report_only,
 		schema_version: projection.schema_version,
