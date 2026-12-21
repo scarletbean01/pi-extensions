@@ -18,7 +18,6 @@
     unknown_not_provided_2: "? Unknown (not provided)",
     restore_provenance_was_not_provided: "Restore provenance was not provided.",
     blocking_hold_details_were_not_provide: "Blocking hold details were not provided.",
-    cannot_mutate_frozen_set: "Cannot mutate frozen Set",
     run_identity_evidence_is_unavailable: "Run identity evidence is unavailable.",
     no_released_run_applies: "No released run applies.",
     no_active_or_retained_run_identity: "No active or retained run identity.",
@@ -548,7 +547,6 @@
     seq: (p1) => `seq ${p1}`,
     metrics_evidence: "Metrics evidence",
     request_aborted: "Request aborted",
-    aborterror: "AbortError",
     network_error: "Network error",
   });
 
@@ -693,7 +691,7 @@
 
   function freezeSet(values) {
     const set = new Set(values);
-    const blocked = () => { throw new TypeError(T.cannot_mutate_frozen_set); };
+    const blocked = () => { throw new TypeError("Cannot mutate frozen Set"); };
     Object.defineProperties(set, {
       add: { value: blocked, enumerable: false },
       delete: { value: blocked, enumerable: false },
@@ -1347,7 +1345,7 @@
       if (!matchesSelectedFactory(outcome.data, session.factoryId)) {
         const got = outcome.data && typeof outcome.data === "object" && typeof outcome.data.factory_id === "string"
           ? outcome.data.factory_id
-          : "missing";
+          : T.missing_2;
         const reason = T.response_did_not_match_the_selected_fa;
         const detail = T.expected_factory_but_received(session.factoryId, got);
         if (session.lastGood) {

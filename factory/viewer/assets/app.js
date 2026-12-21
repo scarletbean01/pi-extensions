@@ -1279,7 +1279,7 @@ function upsertAttemptDisclosure(att, attKey, isOpen, defaultOpen, ds, existingE
   const attemptHeading = typeof att.attempt_number === "number"
     ? T.attempt_of(att.attempt_number, att.max_attempts ?? T.unknown_mark)
     : T.attempt_number_unverified_of(att.max_attempts ?? T.unknown_mark);
-  const statusLabel = att.status_text || att.status;
+  const statusLabel = att.status_text || undefined;
   const summarySig = JSON.stringify([attemptHeading, att.status, statusLabel]);
   const bodySig = JSON.stringify(att);
   const focusKey = `output:${attKey}`;
@@ -1473,8 +1473,8 @@ async function requestNodeOutput(factoryId, nodeId, ds, nodeSnapshot, options) {
     const data = await fetchJsonStrict(url, controller.signal);
     if (seq !== state.outputRequestSeq || factoryId !== state.selectedFactoryId || nodeId !== state.selectedGraphNodeId || state.activeView !== "live") return;
     if (!matchesSelectedOutputTarget(data, factoryId, nodeId)) {
-      const gotFactory = data && typeof data === "object" && typeof data.factory_id === "string" ? data.factory_id : "missing";
-      const gotNode = data && typeof data === "object" && typeof data.node_id === "string" ? data.node_id : "missing";
+      const gotFactory = data && typeof data === "object" && typeof data.factory_id === "string" ? data.factory_id : T.missing_2;
+      const gotNode = data && typeof data === "object" && typeof data.node_id === "string" ? data.node_id : T.missing_2;
       renderAttemptOutputBody(slot, null, {
         status: null,
         message: T.output_response_did_not_match_the_sele,
@@ -1508,7 +1508,7 @@ async function requestNodeOutput(factoryId, nodeId, ds, nodeSnapshot, options) {
 function buildDetailHeaderNodes(node) {
   const nodes = [
     el("strong", node.id, { class: "mono" }),
-    statusPill(node.status, node.status_text || node.status),
+    statusPill(node.status, node.status_text || undefined),
   ];
   if (node.kind) nodes.push(el("span", node.kind, { class: `chip ${toneClasses("muted")}` }));
   if (node.parked) nodes.push(el("span", T.parked, { class: `chip ${toneClasses("warn")}` }));
@@ -3727,7 +3727,7 @@ async function fetchJsonStrict(url, externalSignal, timeoutMs = FETCH_TIMEOUT_MS
   if (externalSignal) {
     if (externalSignal.aborted) {
       const abortErr = new Error(T.request_aborted);
-      abortErr.name = T.aborterror;
+      abortErr.name = "AbortError";
       throw abortErr;
     }
     externalSignal.addEventListener("abort", handleExternalAbort, { once: true });

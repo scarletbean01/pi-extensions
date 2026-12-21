@@ -847,6 +847,7 @@ function bootShellApp(
 		viewsNav,
 		tabsList,
 		tabIndicator,
+		headerScope,
 		menuToggle,
 		drawerClose,
 		drawerBackdrop,
@@ -861,6 +862,7 @@ function bootShellApp(
 		dispatchDocKey,
 		dispatchWindowPopstate,
 		dispose,
+		fireTimers: () => { for (const fn of [...timers.values()]) fn(); },
 		collectRenderedClasses: () => {
 			const used = new Set<string>();
 			for (const el of collectAllElements(body)) {
@@ -2210,6 +2212,8 @@ test("Behavioural: every word a view shows comes from the label table (values sw
 				fetch(`${viewer.url}/app.js`).then((r) => r.text()),
 			]);
 
+			// Strings handed to table functions as arguments end up inside a marked result, so they are logged and checked separately.
+			let fnArgs: string[] = [];
 			const markTable = (context: any) => {
 				const safe = context.FactoryViewerSafe;
 				const seen = new Set<unknown>();
@@ -2219,7 +2223,7 @@ test("Behavioural: every word a view shows comes from the label table (values sw
 					for (const key of Object.keys(holder)) {
 						const v = holder[key];
 						if (typeof v === "string") holder[key] = `«${v}»`;
-						else if (typeof v === "function") holder[key] = (...args: unknown[]) => `«${v(...args)}»`;
+						else if (typeof v === "function") holder[key] = (...args: unknown[]) => { for (const a of args) if (typeof a === "string") fnArgs.push(a); return `«${v(...args)}»`; };
 						else if (v && typeof v === "object") mark(v);
 					}
 				};
@@ -2318,49 +2322,77 @@ test("Behavioural: every word a view shows comes from the label table (values sw
 				...extra,
 			});
 
+			const RENDERED_WORDS = ["missing", "succeeded", "join", "running", "idle", "ended", "stale", "failed", "deleted", "damaged", "uncertain", "inspect", "live", "queue", "requests", "proposals", "metrics", "factories", "overview"];
 			const collectStrings = (v: unknown, out: Set<string>) => {
 				if (typeof v === "string") out.add(v);
 				else if (typeof v === "number") out.add(String(v));
 				else if (Array.isArray(v)) for (const x of v) collectStrings(x, out);
-				else if (v && typeof v === "object") for (const [k, x] of Object.entries(v)) { out.add(k); collectStrings(x, out); }
+				else if (v && typeof v === "object") for (const x of Object.values(v)) collectStrings(x, out);
 			};
-			const unmarkedWording = (app: ReturnType<typeof bootShellApp>, data: Set<string>) => {
-				const strip = (text: string) => {
+			// Fixture data is accepted only when it is the whole text node or the whole attribute value; marked wording is removed first.
+			const unmarkedWording = (app: ReturnType<typeof bootShellApp>, data: Set<string>, dataTokens: Set<string>) => {
+				const residue = (text: string) => {
 					let out = text;
 					for (let guard = 0; guard < 50 && /«[^«»]*»/.test(out); guard++) out = out.replace(/«[^«»]*»/g, " ");
-					for (const d of [...data].sort((a, b) => b.length - a.length)) if (d.length > 1) out = out.split(d).join(" ");
-					return out;
+					return out.trim();
+				};
+				// Data is accepted as a whole text node / attribute value, or token by token. Words the viewer itself renders
+				// (status, absence and view keys, "join") never count as data tokens: they must arrive through the table.
+				const tokens = (text: string) => text.split(/[\s·()\[\]\/:,…•●✓⊘→+=<>]+/).filter(Boolean);
+				const isBad = (text: string) => {
+					const left = residue(text);
+					if (!/[A-Za-z]{2}/.test(left) || data.has(text.trim()) || data.has(left)) return false;
+					return tokens(left).some((t) => /[A-Za-z]{2}/.test(t) && !dataTokens.has(t));
 				};
 				const bad: string[] = [];
 				const walk = (node: FakeNode) => {
 					if (node instanceof FakeTextNode) {
-						const left = strip(node.textContent);
-						if (/[A-Za-z]{2}/.test(left)) bad.push(`text "${node.textContent}"`);
+						if (isBad(node.textContent)) bad.push(`text "${node.textContent}"`);
 					} else if (node instanceof FakeElement) {
 						for (const attr of ["title", "aria-label", "placeholder", "alt"]) {
 							const val = node.getAttribute(attr);
-							if (val && /[A-Za-z]{2}/.test(strip(val))) bad.push(`${attr}="${val}" on <${node.tagName}>`);
+							if (val && isBad(val)) bad.push(`${attr}="${val}" on <${node.tagName}>`);
 						}
 						for (const child of node.children) walk(child);
 					}
 				};
-				// The shell markup itself is static HTML (index.html); the script's output is #content and the sidebar list.
-				walk(app.content);
+				// The shell markup is static HTML (index.html); the script writes the heading, subtitle, header scope, content and sidebar list.
+				walk(app.mainContent);
+				walk(app.headerScope);
 				walk(app.factoriesList);
 				return bad;
 			};
 
 			const run = async (name: string, search: string, fixtures: Record<string, unknown>, marked: boolean, drive?: (app: ReturnType<typeof bootShellApp>) => Promise<void>) => {
-				const app = bootShellApp(viewer.url, safeCode, appCode, search, async (url) => {
+				fnArgs = [];
+				const app = bootShellApp(viewer.url, safeCode, appCode, search, async (url, init) => {
 					if (url === "/api/factories") return jsonResp(200, listPayload);
-					return jsonResp(200, fixtures[url] ?? {});
+					const fixture = fixtures[url];
+					if (typeof fixture === "function") return (fixture as (init?: { signal?: AbortSignal }) => any)(init);
+					return jsonResp(200, fixture ?? {});
 				}, marked ? { afterSafe: markTable } : {});
 				await flushMicrotasks();
 				if (drive) await drive(app);
 				const data = new Set<string>();
 				collectStrings(fixtures, data);
 				collectStrings(listPayload, data);
-				return { name, app, bad: unmarkedWording(app, data) };
+				for (const url of Object.keys(fixtures)) data.add(url); // request paths
+				for (const text of ["socket closed", "Backend said no", "Refresh failed", "Offline"]) data.add(text); // message of the Error thrown by the network-error fixture
+				for (const k of ["pre_ledger_version"]) data.add(k); // a fixture map key the Metrics view prints verbatim
+				const dataTokens = new Set<string>();
+				for (const d of data) for (const t of d.split(/[\s·()\[\]\/:,…•●✓⊘→+=<>]+/)) if (t) dataTokens.add(t);
+				for (const w of RENDERED_WORDS) dataTokens.delete(w);
+				const bad = unmarkedWording(app, data, dataTokens);
+				if (marked) {
+					for (const arg of fnArgs) {
+						let left = arg;
+						for (let guard = 0; guard < 50 && /«[^«»]*»/.test(left); guard++) left = left.replace(/«[^«»]*»/g, " ");
+						left = left.trim();
+						if (/[A-Za-z]{2}/.test(left) && !data.has(arg.trim()) && !data.has(left)
+							&& left.split(/[\s·()\[\]\/:,…•●✓⊘→+=<>]+/).some((t) => /[A-Za-z]{2}/.test(t) && !dataTokens.has(t))) bad.push(`table function argument "${arg}"`);
+					}
+				}
+				return { name, app, bad };
 			};
 
 			const selectLeft = async (app: ReturnType<typeof bootShellApp>) => {
@@ -2390,6 +2422,16 @@ test("Behavioural: every word a view shows comes from the label table (values sw
 				["proposals empty", "?factory=fac_1&view=proposals", { "/api/factories/fac_1/proposals": { factory_id: "fac_1", evidence: "available", explanation: "Proposals", records: [], absence: "no records" } }],
 				["metrics", "?factory=fac_1&view=metrics", { "/api/factories/fac_1/metrics": metrics() }],
 				["metrics withheld", "?factory=fac_1&view=metrics", { "/api/factories/fac_1/metrics": metrics({ speed_and_cost_withheld: true, speed_and_cost_withheld_reason: "No quality metric" }) }],
+				["output mismatch", "?factory=fac_1&view=live", { "/api/factories/fac_1/live": live(), "/api/factories/fac_1/output?node=left": { evidence: "available" } }, selectLeft],
+				["http error", "?factory=fac_1&view=queue", { "/api/factories/fac_1/queue?filter=open": () => jsonResp(503, { error: "Backend said no" }) }],
+				["network error", "?factory=fac_1&view=requests", { "/api/factories/fac_1/requests": () => { throw new Error("socket closed"); } }],
+				["timeout", "?factory=fac_1&view=proposals", { "/api/factories/fac_1/proposals": (init?: { signal?: AbortSignal }) => new Promise((_resolve, reject) => init?.signal?.addEventListener("abort", () => reject(Object.assign(new Error("aborted"), { name: "AbortError" })))) }, async (app) => {
+					app.fireTimers();
+					await flushMicrotasks();
+				}],
+				["factory mismatch", "?factory=fac_1&view=queue", { "/api/factories/fac_1/queue?filter=open": { factory_id: "other", filter: "open", entries: [] } }],
+				["factory mismatch without id", "?factory=fac_1&view=requests", { "/api/factories/fac_1/requests": { evidence: "available", records: [] } }],
+				["boolean values", "?factory=fac_1&view=requests", { "/api/factories/fac_1/requests": { factory_id: "fac_1", evidence: "available", explanation: "R", records: [{ request_id: "req-b", kind: "direction", state: "pending", uncertain: false, question: true, response_recorded: false, response_consumed: false, choices: [] }] } }],
 				["metrics unavailable", "?factory=fac_1&view=metrics", { "/api/factories/fac_1/metrics": { factory_id: "fac_1", evidence: "unavailable", explanation: "Gone" } }],
 			];
 			const bypasses: Record<string, string[]> = {};
@@ -2403,6 +2445,23 @@ test("Behavioural: every word a view shows comes from the label table (values sw
 			// Negative control: with the table left unmarked, the same check flags the rendered wording.
 			const control = await run("control", "?factory=fac_1&view=queue", { "/api/factories/fac_1/queue?filter=open": queue([entry]) }, false);
 			assert.ok(control.bad.length > 5, "the check must flag wording when the table is not marked");
+
+			// The Live poll reducer (safe.js) words a mismatched response through the table too, including the "missing" id placeholder.
+			const polled = await run("poll reducer", "?factory=fac_1&view=live", { "/api/factories/fac_1/live": live() }, true);
+			const safeApi = polled.app.context.FactoryViewerSafe;
+			fnArgs = [];
+			const reduced = safeApi.reduceLiveFetchOutcome(safeApi.createLiveSessionState("fac_1"), { kind: "success", data: {} });
+			assert.ok(JSON.stringify(reduced).includes("«"), "the reducer words a mismatched response through the table");
+			assert.ok(fnArgs.length > 0 && fnArgs.every((a) => a !== "missing"), "the missing-id placeholder comes from the table");
+
+			// "AbortError" is an API name, not wording: with every table value swapped, an aborted request is still treated as an
+			// abort (no error banner) while a real HTTP failure is still shown as an error.
+			const abortFixture = { "/api/factories/fac_1/queue?filter=open": () => { throw Object.assign(new Error("aborted"), { name: "AbortError" }); } };
+			const aborted = await run("abort", "?factory=fac_1&view=queue", abortFixture, true);
+			const failed = await run("fail", "?factory=fac_1&view=queue", { "/api/factories/fac_1/queue?filter=open": () => jsonResp(503, { error: "Backend said no" }) }, true);
+			assert.ok(failed.app.content.textContent.includes("«"), "a failed request renders its error banner");
+			assert.ok(aborted.app.content.textContent.startsWith("«Loading"), "an aborted request renders no error banner when table values are swapped");
+			assert.ok(!failed.app.content.textContent.includes("Loading"), "a failed request replaces the loading text");
 		},
 	);
 });
