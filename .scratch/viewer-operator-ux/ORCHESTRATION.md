@@ -28,7 +28,7 @@ If a ticket proves harder than the `builder` agent type, tell the owner before m
 - Viewer suites: `timeout 900 node --test --experimental-strip-types --test-force-exit --test-timeout=60000 bootstrap/factory-web-viewer*.test.ts bootstrap/factory-viewer-command.test.ts bootstrap/delegate-viewer.test.ts` → 137 pass, 0 fail.
 - Docs: `timeout 600 node --test --experimental-strip-types --test-force-exit --test-timeout=60000 bootstrap/docs.test.ts` → 17 pass.
 - Typecheck: `node bootstrap/run-tests.ts typecheck` reports UNVERIFIED on this machine (no valid Pi TypeScript declarations at `/usr/lib/pi`). Do not call it a pass; report it as unverified. `PI_BOOTSTRAP_TYPECHECK_PI_ROOT` can point at an npm-installed `@earendil-works/pi-coding-agent` if the owner installs one.
-- Deterministic: `timeout 1500 node bootstrap/run-tests.ts deterministic`; baseline recorded in the scratchpad (`baseline-deterministic.txt`) and in each verification note.
+- Deterministic: `timeout 1500 node bootstrap/run-tests.ts deterministic`; baseline on the integration tip: 2433 tests, 2428 pass, 1 fail, 4 skipped. The one failure is pre-existing and unrelated: `delegate-runner.test.ts` "delegate fails output contract when required artifact is missing, explicit artifact escapes scope, or required check lacks evidence" (ENOENT on a temp `external.result.json`). The 4 skips are missing-capability skips, not coverage. Any other failure is new.
 
 ## Reviewer checks
 
