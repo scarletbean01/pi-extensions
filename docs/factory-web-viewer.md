@@ -171,7 +171,7 @@ The Inspect API reports each Agent node's repository context policy under `polic
 
 Initial factory-list and view loads display an explicit loading indicator (`Loading factories...` / `Loading <View>…` with `aria-busy="true"`), never pre-populating `"No records"`. Client `fetchJsonStrict` calls enforce a 15-second timeout (`FETCH_TIMEOUT_MS = 15000` via `AbortController`), surfacing `"Request timed out"` on expiry. Switching factories or views aborts in-flight requests and discards stale or `factory_id`-mismatched responses.
 
-### Polling and in-place Live Graph and Overview updates
+### Polling and in-place Live Graph updates
 
 - While **Overview** or **Live Graph** is active for a selected factory and the page is visible (`!document.hidden`), the client polls `/api/factories/:id/live` roughly every 2 seconds (`LIVE_POLL_INTERVAL_MS = 2000`), including while `idle`, `waiting`, `blocked`, `ended`, or `uncertain`.
 - Ticks are skipped while a request is in flight (never overlapping), polling pauses when `document.hidden` is true, and returning to visibility triggers an immediate refresh.
