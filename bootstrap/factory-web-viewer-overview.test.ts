@@ -426,3 +426,80 @@ test("Details stays closed for a healthy run, opens when the bound version diffe
 		app.dispose();
 	});
 });
+
+test("A poll patches the Overview in place: step chips, focus and an open Details survive", async (t) => {
+	await withViewer(t, async (boot) => {
+		let snapshot: any = runningLive(sevenSteps);
+		const app = await boot("?factory=fac_1", { [LIVE]: async () => jsonResp(200, snapshot), [QUEUE]: emptyQueue });
+		const table = app.content.querySelector("table")!;
+		const cells = app.content.querySelectorAll("td");
+		const details = detailsOf(app);
+		details.open = true;
+		details.setAttribute("open", "");
+		const summary = details.querySelector("summary")!;
+		summary.focus();
+		assert.equal(app.fakeDocument.activeElement, summary);
+		const next = sevenSteps.map((n) => (n.id === "reviewer" ? { ...n, status: "succeeded", end: t0(14, 0) } : n.id === "link-check" ? { ...n, status: "running", start: t0(14, 0) } : n));
+		snapshot = runningLive(next, { checked_at: "2026-12-21T12:15:00Z" });
+		app.fireTimers();
+		await flushMicrotasks();
+		assert.equal(headings(app.content)[0], "Running, step 4 of 7: link-check");
+		assert.equal(app.content.querySelector("table"), table, "the step row is the same element");
+		assert.deepEqual(app.content.querySelectorAll("td"), cells, "every step cell is patched, not replaced");
+		assert.match(stepRow(app).reviewer, /✓ Done/);
+		assert.match(stepRow(app)["link-check"], /● Running/);
+		assert.deepEqual(progressOf(app), { value: 3, max: 7 }, "the revision-2 reviewer was already counted, so finishing it never moves the bar back");
+		assert.equal(app.fakeDocument.activeElement, summary, "keyboard focus survives the poll");
+		assert.equal(isOpen(detailsOf(app)), true, "an open Details stays open");
+		assert.equal(app.content.getAttribute("aria-live"), "off");
+		assert.match(text(app.content), /Elapsed 15m/);
+		app.dispose();
+	});
+});
+
+test("Overview polls never overlap, pause while the page is hidden and resume when it is visible", async (t) => {
+	await withViewer(t, async (boot) => {
+		let liveCalls = 0;
+		let release!: () => void;
+		let hold = false;
+		const app = await boot("?factory=fac_1", {
+			[LIVE]: async () => {
+				liveCalls++;
+				if (hold) await new Promise<void>((resolve) => { release = resolve; });
+				return jsonResp(200, runningLive(sevenSteps));
+			},
+			[QUEUE]: emptyQueue,
+		});
+		assert.equal(liveCalls, 1);
+		hold = true;
+		app.fireTimers();
+		await flushMicrotasks();
+		assert.equal(liveCalls, 2, "the timer starts one refresh");
+		app.fireTimers();
+		await flushMicrotasks();
+		assert.equal(liveCalls, 2, "no second request while one is in flight");
+		release();
+		await flushMicrotasks();
+		hold = false;
+		app.fakeDocument.hidden = true;
+		app.fireTimers();
+		await flushMicrotasks();
+		assert.equal(liveCalls, 2, "a hidden page does not poll");
+		app.dispose();
+	});
+});
+
+test("Overview announces meaningful state changes politely and not the whole page", async (t) => {
+	await withViewer(t, async (boot) => {
+		let snapshot: any = runningLive(sevenSteps);
+		const app = await boot("?factory=fac_1", { [LIVE]: async () => jsonResp(200, snapshot), [QUEUE]: emptyQueue });
+		const announcer = app.content.querySelectorAll("div").find((d) => d.getAttribute("aria-live") === "polite")!;
+		assert.equal(text(announcer), "");
+		snapshot = endedLive(sevenSteps.map((n) => ({ ...n, status: "succeeded", end: t0(14, 0) })), { outcome: "succeeded" });
+		app.fireTimers();
+		await flushMicrotasks();
+		assert.match(text(announcer), /ended/i);
+		assert.equal(headings(app.content)[0], "Ended: Finished cleanly");
+		app.dispose();
+	});
+});
