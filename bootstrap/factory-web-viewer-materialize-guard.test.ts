@@ -1875,6 +1875,36 @@ test("Behavioural: every word a view shows comes from the label table (values sw
 				],
 				head_status: { eligible: true, explanation: "Head can launch." },
 			};
+			const attentionItem = (kind: string, ids: Record<string, string> = {}) => ({ kind, label: "Server label", explanation: "Server wording", detail_view: "queue", detail_url: "/api/factories/fac_1/queue", ...ids });
+			const attentionQueue = (extra: Record<string, unknown>, items: unknown[] = []) => ({ ...overviewQueue, attention: { count: items.length, items, explanation: "Server wording" }, ...extra });
+			const failedEntries = [
+				{ ...entry, queue_position: 1, reference: "ref-bad", input_id: "in-b", disposition: "settled", is_head: false, uncertain: false, run_outcome: "failed", finished_at: "2026-12-21T10:30:00Z" },
+				{ ...entry, queue_position: 2, reference: "ref-half", input_id: "in-h", disposition: "settled", is_head: false, uncertain: false, run_outcome: "partial", finished_at: "2026-12-21T10:40:00Z" },
+			];
+			const stoppedHead = { eligible: false, blocking_kind: "stopped", input_id: "in-1", reference: "ref-1", explanation: "Head stopped." };
+			const idleOverviewLive = { factory_id: "fac_1", current_version: "v2", checked_at: "2026-12-21T12:00:00Z", state: "idle", reason: "Nothing queued.", run: null, graph: { evidence: "not applicable", absence: "no records", explanation: "None" } };
+			const clickCopy = (clipboard: unknown) => async (app: ReturnType<typeof bootShellApp>) => {
+				app.context.navigator = clipboard;
+				const button = app.content.querySelectorAll("button").find((b) => b.getAttribute("aria-label")?.startsWith("«Copy command"))!;
+				for (const fn of button.listeners.get("click") ?? []) fn({});
+				await flushMicrotasks();
+			};
+			function attentionCases(): Array<[string, string, Record<string, unknown>, ((app: ReturnType<typeof bootShellApp>) => Promise<void>)?]> {
+				const q = (extra: Record<string, unknown>, items: unknown[] = []) => ({ "/api/factories/fac_1/live": idleOverviewLive, "/api/factories/fac_1/queue?filter=all": attentionQueue(extra, items) });
+				return [
+					["attention blocked head (resume)", "?factory=fac_1", q({ head_status: stoppedHead }, [])],
+					["attention blocked head (no single command)", "?factory=fac_1", q({ head_status: { ...stoppedHead, blocking_kind: "checkout_held" } }, [])],
+					["attention request", "?factory=fac_1", q({}, [attentionItem("intervention", { request_id: "req-1", input_id: "in-1", attempt_id: "att-1" })])],
+					["attention proposal", "?factory=fac_1", q({}, [attentionItem("constraint_proposal", { proposal_id: "prop-1" })])],
+					["attention failed run and results", "?factory=fac_1", q({ entries: failedEntries }, [attentionItem("failed_run", { attempt_id: "att-2", input_id: "in-2" })])],
+					["attention uncertain evidence", "?factory=fac_1", q({ evidence: "uncertain" }, [attentionItem("uncertain"), attentionItem("report_notice")])],
+					["attention mixed", "?factory=fac_1", q({ evidence: "uncertain", entries: failedEntries, head_status: stoppedHead }, [attentionItem("report_notice"), attentionItem("failed_run", { input_id: "in-3" }), attentionItem("constraint_proposal", { proposal_id: "prop-2" }), attentionItem("intervention", { request_id: "req-2" })])],
+					["attention unsafe ids", "?factory=fac_1", q({}, [attentionItem("intervention", { request_id: "bad id" }), attentionItem("constraint_proposal", { proposal_id: "bad id" })])],
+					["attention copy succeeds", "?factory=fac_1", q({ head_status: stoppedHead }, []), clickCopy({ clipboard: { writeText: async () => {} } })],
+					["attention copy refused", "?factory=fac_1", q({ head_status: stoppedHead }, []), clickCopy({ clipboard: { writeText: async () => { throw new Error("denied"); } } })],
+					["attention copy unavailable", "?factory=fac_1", q({ head_status: stoppedHead }, []), clickCopy(undefined)],
+				];
+			}
 			const receipt = {
 				type: "receipt", factory_id: "fac_1", reference: "ref-1", input_id: "in-1", queue_position: 1, accepted_at: "t0", bound_version: "v1", current_version: { absence: "evidence unavailable", explanation: "Unreadable" },
 				disposition: "queued", disposition_explanation: "Waiting",
@@ -2016,6 +2046,8 @@ test("Behavioural: every word a view shows comes from the label table (values sw
 				["overview uncertain", "?factory=fac_1", { "/api/factories/fac_1/live": overviewLive({ state: "uncertain", run: { absence: "evidence unavailable", explanation: "Lost" }, graph: { evidence: "unavailable", absence: "evidence unavailable", explanation: "Lost" } }), "/api/factories/fac_1/queue?filter=all": overviewQueue }],
 				["overview deleted", "?factory=fac_del", { "/api/factories/fac_del/live": { factory_id: "fac_del", current_version: "v1", deleted: true, deletion: { deleted_at: "2026-12-01T00:00:00Z" }, state: "deleted", reason: "Gone", run: null, graph: { evidence: "not applicable", absence: "not applicable", explanation: "Deleted" } } }],
 				["overview queue unreadable", "?factory=fac_1", { "/api/factories/fac_1/live": overviewLive(), "/api/factories/fac_1/queue?filter=all": () => jsonResp(503, { error: "Backend said no" }) }],
+				// Ticket 04: the Attention list in every state it words itself (each source, mixed, empty, Deleted, uncertain, unreadable, copy outcomes).
+				...attentionCases(),
 				["inspect", "?factory=fac_1&view=inspect&version=v1&node=left", { "/api/factories/fac_1/inspect": { ...inspect, target_node: { verified: true, version: "v1", node: { id: "left", anchor: "left" }, explanation: "Resolved" } } }],
 				["inspect unavailable", "?factory=fac_1&view=inspect", { "/api/factories/fac_1/inspect": { factory_id: "fac_1", evidence: "unavailable", explanation: "Cannot inspect" } }],
 				["queue", "?factory=fac_1&view=queue", { "/api/factories/fac_1/queue?filter=open": queue([entry]) }],

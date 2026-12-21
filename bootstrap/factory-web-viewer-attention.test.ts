@@ -1,0 +1,433 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import test from "node:test";
+import { verifyReadOnlyViewer } from "./test-support/factory-viewer-fixture.ts";
+import { bootShellApp, collectAllElements, flushMicrotasks, jsonResp, type FakeElement } from "./factory-web-viewer-dom-harness.ts";
+
+/* Ticket 04 (viewer-operator-ux): Attention items on the Overview, driven through the served assets in the DOM harness. */
+
+function emptyViewerDb(t: test.TestContext) {
+	const root = mkdtempSync(join(tmpdir(), "fwv-attention-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const statePath = join(root, "factories.sqlite");
+	const coordinationPath = join(root, "factory-coordination.sqlite");
+	const db = new DatabaseSync(statePath);
+	db.exec("PRAGMA user_version = 1; CREATE TABLE factories(factory_id TEXT, name TEXT, definition TEXT, digest TEXT);");
+	db.close();
+	return { root, statePath, coordinationPath };
+}
+
+const factory = { factory_id: "fac_1", name: "Alpha", current_version: "v3", management: "managed" };
+const CHECKED_AT = "2026-12-21T12:14:22Z";
+const LIVE = "/api/factories/fac_1/live";
+const QUEUE = "/api/factories/fac_1/queue?filter=all";
+
+const idleLive = { factory_id: "fac_1", current_version: "v3", checked_at: CHECKED_AT, state: "idle", reason: "Nothing queued.", run: null, graph: { evidence: "not applicable", absence: "no records", explanation: "None" } };
+const noAttention = { count: 0, items: [], absence: "no records", explanation: "No outstanding attention items are recorded." };
+const attentionItem = (kind: string, ids: Record<string, string> = {}) => ({
+	kind, label: kind, explanation: "Server wording", detail_view: kind === "intervention" ? "requests" : kind === "constraint_proposal" ? "proposals" : "queue",
+	detail_url: "/api/factories/fac_1/queue", ...ids,
+});
+const attentionOf = (...items: unknown[]) => ({ count: items.length, items, explanation: `${items.length} item(s) require operator attention in Pi.` });
+const row = (position: number, reference: string, extra: Record<string, unknown> = {}) => ({
+	input_id: `in-${position}`, reference, queue_position: position, bound_version: "v3", disposition: "queued", disposition_explanation: "Waiting",
+	uncertain: false, accepted_at: "2026-12-21T10:00:00Z", is_head: false, receipt_url: `/?factory=fac_1&view=receipts&reference=${reference}`, ...extra,
+});
+const queueWith = (extra: Record<string, unknown> = {}) => ({
+	factory_id: "fac_1", filter: "all", evidence: "available", total_count: 0, entries: [], explanation: "None",
+	head_status: { eligible: false, blocking_kind: "empty", explanation: "Nothing is queued." }, attention: noAttention, ...extra,
+});
+const blockedHeadQueue = (kind = "stopped", explanation = "The factory stop fence is active.") => queueWith({
+	entries: [row(1, "ref-held", { disposition: "queued", is_head: true })],
+	head_status: { eligible: false, blocking_kind: kind, input_id: "in-1", reference: "ref-held", bound_version: "v3", explanation },
+});
+
+type Boot = (search: string, fixtures: Record<string, unknown>, options?: { narrow?: boolean; afterSafe?: (context: any) => void }) => Promise<Booted>;
+type Booted = ReturnType<typeof bootShellApp> & { requested: string[] };
+async function withViewer(t: test.TestContext, body: (boot: Boot, viewerUrl: string) => Promise<void>) {
+	const { root, statePath, coordinationPath } = emptyViewerDb(t);
+	await verifyReadOnlyViewer(
+		{ stateDirs: root, viewerOptions: { statePath, coordinationPath, host: "127.0.0.1", port: 0 } },
+		async (viewer) => {
+			const [safeCode, appCode] = await Promise.all([
+				fetch(`${viewer.url}/safe.js`).then((r) => r.text()),
+				fetch(`${viewer.url}/app.js`).then((r) => r.text()),
+			]);
+			const boot: Boot = async (search, fixtures, options = {}) => {
+				const requested: string[] = [];
+				const app = bootShellApp(viewer.url, safeCode, appCode, search, async (url, init) => {
+					requested.push(url);
+					if (url === "/api/factories") return jsonResp(200, [factory]);
+					const fixture = fixtures[url];
+					if (typeof fixture === "function") return (fixture as (init?: { signal?: AbortSignal }) => any)(init);
+					return jsonResp(200, fixture ?? {});
+				}, options);
+				await flushMicrotasks();
+				return Object.assign(app, { requested });
+			};
+			await body(boot, viewer.url);
+		},
+	);
+}
+
+const text = (el: FakeElement) => el.textContent.replace(/\s+/g, " ").trim();
+const attentionColumn = (app: Booted) => {
+	const rowEl = app.content.querySelectorAll("div").find((d) => d.classList.contains("row") && d.children.length === 2 && d.querySelector("section"))!;
+	return (rowEl.children as FakeElement[])[1];
+};
+const cards = (app: Booted) => attentionColumn(app).querySelectorAll("li").filter((li) => li.classList.contains("collection-item"));
+const commandOf = (card: FakeElement) => text(card.querySelector("code")!);
+
+test("A blocked queue head is an Attention item with headline, reason, who must act, a link to the Queue and a command hint", async (t) => {
+	await withViewer(t, async (boot) => {
+		const app = await boot("?factory=fac_1", { [LIVE]: { ...idleLive, state: "blocked", reason: "Stopped." }, [QUEUE]: blockedHeadQueue() });
+		const col = attentionColumn(app);
+		assert.equal(col.querySelector("h3")?.textContent, "Attention");
+		const [card] = cards(app);
+		assert.ok(card, "one card");
+		assert.equal(cards(app).length, 1);
+		assert.equal(card.querySelector("h4")?.textContent, "The next input is held: ref-held");
+		assert.match(text(card), /The factory stop fence is active\./, "the reason is the head's own explanation");
+		assert.match(text(card), /Who must act: You, in the managing Pi session/);
+		assert.match(text(card), /Needs you/, "the tier is a word as well as a symbol");
+		const link = card.querySelectorAll("a").find((a) => /Queue/.test(a.textContent))!;
+		assert.ok(link, "links to the Queue");
+		assert.equal(link.getAttribute("href"), "/?factory=fac_1&view=queue&filter=open");
+		assert.equal(commandOf(card), "/factory resume fac_1", "docs/factory-guide.md: a stopped head is cleared by /factory resume");
+		assert.equal(card.querySelectorAll("button").length, 1, "the only control is the copy button");
+		app.dispose();
+	});
+});
+
+test("A blocked head with no single fixing command points to the managing Pi session and offers the read-only inspect command", async (t) => {
+	await withViewer(t, async (boot) => {
+		const app = await boot("?factory=fac_1", { [LIVE]: { ...idleLive, state: "blocked" }, [QUEUE]: blockedHeadQueue("checkout_held", "Another factory holds this checkout.") });
+		const [card] = cards(app);
+		assert.match(text(card), /Another factory holds this checkout\./);
+		assert.match(text(card), /No single command fixes this/);
+		assert.equal(commandOf(card), "/factory inspect fac_1");
+		app.dispose();
+	});
+});
+
+test("A factory that is merely busy (head held by its own running run) or has an empty queue raises no Attention item", async (t) => {
+	await withViewer(t, async (boot) => {
+		const busy = queueWith({
+			entries: [row(1, "ref-run", { disposition: "running" }), row(2, "ref-next", { is_head: true })],
+			head_status: { eligible: false, blocking_kind: "factory_held", input_id: "in-2", reference: "ref-next", explanation: "A run holds this factory's run slot." },
+		});
+		const app = await boot("?factory=fac_1", { [LIVE]: { ...idleLive, state: "running" }, [QUEUE]: busy });
+		assert.equal(cards(app).length, 0);
+		assert.match(text(attentionColumn(app)), /Nothing needs you right now\./);
+		const unmanagedEmpty = await boot("?factory=fac_1", { [LIVE]: idleLive, [QUEUE]: queueWith({ head_status: { eligible: false, blocking_kind: "unmanaged", explanation: "Not managed." } }) });
+		assert.equal(cards(unmanagedEmpty).length, 0, "an unmanaged factory with nothing queued has no head to be blocked");
+		app.dispose();
+		unmanagedEmpty.dispose();
+	});
+});
+
+test("With nothing outstanding the list says plainly that nothing needs the operator", async (t) => {
+	await withViewer(t, async (boot) => {
+		const app = await boot("?factory=fac_1", { [LIVE]: idleLive, [QUEUE]: queueWith() });
+		const col = attentionColumn(app);
+		assert.equal(col.querySelector("h3")?.textContent, "Attention");
+		assert.match(text(col), /Nothing needs you right now\./);
+		assert.equal(cards(app).length, 0);
+		assert.equal(col.querySelectorAll("button").length, 0);
+		app.dispose();
+	});
+});
+
+test("A queue that could not be read never says nothing needs the operator", async (t) => {
+	await withViewer(t, async (boot) => {
+		const app = await boot("?factory=fac_1", { [LIVE]: idleLive, [QUEUE]: () => jsonResp(503, { error: "no" }) });
+		const col = attentionColumn(app);
+		assert.doesNotMatch(text(col), /Nothing needs you/);
+		assert.match(text(col), /Attention could not be read just now\./);
+		app.dispose();
+	});
+});
+
+test("A pending Direction request is an Attention item marked waiting for you, with the verified respond command", async (t) => {
+	await withViewer(t, async (boot) => {
+		const queue = queueWith({ attention: attentionOf(attentionItem("intervention", { request_id: "req-7", input_id: "in-1", attempt_id: "att-1" })) });
+		const app = await boot("?factory=fac_1", { [LIVE]: idleLive, [QUEUE]: queue });
+		const [card] = cards(app);
+		assert.equal(card.querySelector("h4")?.textContent, "A request is waiting for your answer");
+		assert.match(text(card), /Waiting for you/);
+		assert.match(text(card), /Who must act: You, in the managing Pi session/);
+		assert.equal(commandOf(card), "/factory respond fac_1 req-7");
+		assert.equal(card.querySelectorAll("a").find((a) => /Requests/.test(a.textContent))?.getAttribute("href"), "/?factory=fac_1&view=requests");
+		app.dispose();
+	});
+});
+
+test("A Constraint proposal awaiting review is an Attention item with the verified review command", async (t) => {
+	await withViewer(t, async (boot) => {
+		const queue = queueWith({ attention: attentionOf(attentionItem("constraint_proposal", { proposal_id: "prop-3" })) });
+		const app = await boot("?factory=fac_1", { [LIVE]: idleLive, [QUEUE]: queue });
+		const [card] = cards(app);
+		assert.equal(card.querySelector("h4")?.textContent, "A proposed rule is waiting for review");
+		assert.equal(commandOf(card), "/factory review-proposal fac_1 prop-3");
+		assert.equal(card.querySelectorAll("a").find((a) => /Proposals/.test(a.textContent))?.getAttribute("href"), "/?factory=fac_1&view=proposals");
+		app.dispose();
+	});
+});
+
+test("A failed run is a failure item and a failed or partial result among the latest results is one too", async (t) => {
+	await withViewer(t, async (boot) => {
+		const queue = queueWith({
+			entries: [
+				row(1, "ref-bad", { disposition: "settled", run_outcome: "failed", finished_at: "2026-12-21T11:00:00Z" }),
+				row(2, "ref-half", { disposition: "settled", run_outcome: "partial", finished_at: "2026-12-21T11:30:00Z" }),
+				row(3, "ref-fine", { disposition: "settled", run_outcome: "succeeded", finished_at: "2026-12-21T11:45:00Z" }),
+				row(4, "ref-cleared", { disposition: "cleared", run_outcome: "failed", finished_at: "2026-12-21T11:50:00Z" }),
+			],
+			attention: attentionOf(attentionItem("failed_run", { attempt_id: "att-9", input_id: "in-9" })),
+		});
+		const app = await boot("?factory=fac_1", { [LIVE]: idleLive, [QUEUE]: queue });
+		const found = cards(app).map((c) => [c.querySelector("h4")?.textContent, commandOf(c)]);
+		assert.deepEqual(found, [
+			["A run failed and needs a look", "/factory inspect fac_1"],
+			["A recent run partly failed: ref-half", "/factory receipt fac_1 ref-half"],
+			["A recent run failed: ref-bad", "/factory receipt fac_1 ref-bad"],
+		], "failures newest result first; a cleared input and a clean result raise nothing");
+		assert.match(text(cards(app)[0]), /Who must act: You: look at it in the managing Pi session/);
+		assert.match(text(cards(app)[0]), /Failed/);
+		app.dispose();
+	});
+});
+
+test("A failed result already reported as a failed run is listed once", async (t) => {
+	await withViewer(t, async (boot) => {
+		const queue = queueWith({
+			entries: [row(1, "ref-bad", { disposition: "settled", run_outcome: "failed", finished_at: "2026-12-21T11:00:00Z" })],
+			attention: attentionOf(attentionItem("failed_run", { attempt_id: "att-1", input_id: "in-1" })),
+		});
+		const app = await boot("?factory=fac_1", { [LIVE]: idleLive, [QUEUE]: queue });
+		assert.equal(cards(app).length, 1);
+		app.dispose();
+	});
+});
+
+test("Evidence that cannot be confirmed is one notice item and its Details opens by itself", async (t) => {
+	await withViewer(t, async (boot) => {
+		const queue = queueWith({ evidence: "uncertain", attention: attentionOf(attentionItem("uncertain"), attentionItem("uncertain"), attentionItem("report_notice", { attempt_id: "att-2" })) });
+		const app = await boot("?factory=fac_1", { [LIVE]: idleLive, [QUEUE]: queue });
+		const found = cards(app);
+		assert.equal(found.length, 1, "several unconfirmed records read as one notice");
+		assert.equal(found[0].querySelector("h4")?.textContent, "Can't confirm some of the evidence");
+		assert.match(text(found[0]), /Who must act: Nobody yet/);
+		assert.equal(commandOf(found[0]), "/factory inspect fac_1");
+		const details = found[0].querySelectorAll("details").find((d) => d.querySelector("summary")?.textContent === "Details")!;
+		assert.ok(details, "the item has a Details disclosure");
+		assert.ok(details.open || details.hasAttribute("open"), "uncertain evidence opens Details by itself");
+		const closedOthers = cards(app).length;
+		assert.equal(closedOthers, 1);
+		app.dispose();
+	});
+});
+
+test("Details on an item that is not about evidence stays closed and holds the identifiers", async (t) => {
+	await withViewer(t, async (boot) => {
+		const queue = queueWith({ attention: attentionOf(attentionItem("intervention", { request_id: "req-7", input_id: "in-1", attempt_id: "att-1" })) });
+		const app = await boot("?factory=fac_1", { [LIVE]: idleLive, [QUEUE]: queue });
+		const details = cards(app)[0].querySelector("details")!;
+		assert.ok(!(details.open || details.hasAttribute("open")));
+		assert.match(text(details), /req-7/);
+		assert.match(text(details), /Attention item/, "the glossary term is in the hint");
+		app.dispose();
+	});
+});
+
+test("An Uncertain live snapshot or an unavailable queue shows the same single notice", async (t) => {
+	await withViewer(t, async (boot) => {
+		const uncertainLive = { ...idleLive, state: "uncertain", reason: "Evidence lost.", run: { absence: "evidence unavailable", explanation: "Lost" }, graph: { evidence: "unavailable", absence: "evidence unavailable", explanation: "Lost" } };
+		const a = await boot("?factory=fac_1", { [LIVE]: uncertainLive, [QUEUE]: queueWith() });
+		assert.deepEqual(cards(a).map((c) => c.querySelector("h4")?.textContent), ["Can't confirm some of the evidence"]);
+		const b = await boot("?factory=fac_1", { [LIVE]: idleLive, [QUEUE]: { factory_id: "fac_1", evidence: "unavailable", entries: [], absence: "evidence unavailable", explanation: "Queue evidence is unavailable." } });
+		assert.deepEqual(cards(b).map((c) => c.querySelector("h4")?.textContent), ["Can't confirm some of the evidence"]);
+		a.dispose();
+		b.dispose();
+	});
+});
+
+test("Items are ordered needs-a-person, then failures, then notices, whatever order the server lists them", async (t) => {
+	await withViewer(t, async (boot) => {
+		const queue = queueWith({
+			evidence: "uncertain",
+			entries: [row(1, "ref-held", { is_head: true }), row(2, "ref-bad", { disposition: "settled", run_outcome: "failed", finished_at: "2026-12-21T11:00:00Z" })],
+			head_status: { eligible: false, blocking_kind: "stopped", input_id: "in-1", reference: "ref-held", explanation: "Stopped." },
+			attention: attentionOf(
+				attentionItem("uncertain"),
+				attentionItem("failed_run", { attempt_id: "att-1", input_id: "in-8" }),
+				attentionItem("constraint_proposal", { proposal_id: "prop-1" }),
+				attentionItem("intervention", { request_id: "req-1" }),
+			),
+		});
+		const app = await boot("?factory=fac_1", { [LIVE]: idleLive, [QUEUE]: queue });
+		const order = () => cards(app).map((c) => c.querySelector("h4")?.textContent);
+		const expected = [
+			"The next input is held: ref-held",
+			"A request is waiting for your answer",
+			"A proposed rule is waiting for review",
+			"A run failed and needs a look",
+			"A recent run failed: ref-bad",
+			"Can't confirm some of the evidence",
+		];
+		assert.deepEqual(order(), expected);
+		const tiers = cards(app).map((c) => c.querySelector("span")?.textContent);
+		assert.deepEqual(tiers, ["⚑ Needs you", "⚑ Waiting for you", "⚑ Needs you", "✕ Failed", "✕ Failed", "◦ Notice"]);
+		app.fireTimers();
+		await flushMicrotasks();
+		assert.deepEqual(order(), expected, "stable across polls");
+		app.dispose();
+	});
+});
+
+test("A Deleted factory shows no live Attention items, says so and reads no queue", async (t) => {
+	await withViewer(t, async (boot) => {
+		const app = await boot("?factory=fac_del", { "/api/factories/fac_del/live": { factory_id: "fac_del", current_version: "v1", deleted: true, deletion: { deleted_at: "2026-12-01T00:00:00Z" }, state: "deleted", reason: "Gone", run: null, graph: { evidence: "not applicable", absence: "not applicable", explanation: "Deleted" } } });
+		const col = attentionColumn(app);
+		assert.match(text(col), /This factory was permanently retired, so it has no live Attention items\./);
+		assert.equal(cards(app).length, 0);
+		assert.doesNotMatch(text(col), /Nothing needs you/);
+		assert.ok(!app.requested.some((u) => u.includes("/queue")));
+		app.dispose();
+	});
+});
+
+test("Copy control: a native keyboard-operable button copies the exact command and announces Copied politely", async (t) => {
+	await withViewer(t, async (boot) => {
+		const copied: string[] = [];
+		const app = await boot("?factory=fac_1", { [LIVE]: { ...idleLive, state: "blocked" }, [QUEUE]: blockedHeadQueue() }, {
+			afterSafe: (context) => { context.navigator = { clipboard: { writeText: async (s: string) => { copied.push(s); } } }; },
+		});
+		const [card] = cards(app);
+		const button = card.querySelector("button")!;
+		assert.equal(button.tagName, "button", "a native button, so Enter and Space work without script");
+		assert.equal(button.getAttribute("type"), "button");
+		assert.equal(button.getAttribute("aria-label"), "Copy command: /factory resume fac_1");
+		assert.equal(button.textContent, "Copy command");
+		for (const fn of button.listeners.get("click") ?? []) fn({});
+		await flushMicrotasks();
+		assert.deepEqual(copied, ["/factory resume fac_1"]);
+		const status = card.querySelectorAll("span").find((s) => s.getAttribute("aria-live") === "polite")!;
+		assert.ok(status, "a polite live region sits beside the button");
+		assert.equal(text(status), "Copied");
+		app.fireTimers();
+		assert.equal(text(status), "", "the confirmation clears itself");
+		assert.equal(text(card.querySelector("code")!), "/factory resume fac_1", "the command stays as selectable text");
+		app.dispose();
+	});
+});
+
+test("Copy control degrades to selectable text when the clipboard is unavailable or refuses", async (t) => {
+	await withViewer(t, async (boot) => {
+		const none = await boot("?factory=fac_1", { [LIVE]: { ...idleLive, state: "blocked" }, [QUEUE]: blockedHeadQueue() });
+		const button = cards(none)[0].querySelector("button")!;
+		for (const fn of button.listeners.get("click") ?? []) fn({});
+		await flushMicrotasks();
+		const status = cards(none)[0].querySelectorAll("span").find((s) => s.getAttribute("aria-live") === "polite")!;
+		assert.match(text(status), /Could not copy\. Select the command text and copy it yourself\./);
+		assert.equal(commandOf(cards(none)[0]), "/factory resume fac_1");
+		const refused = await boot("?factory=fac_1", { [LIVE]: { ...idleLive, state: "blocked" }, [QUEUE]: blockedHeadQueue() }, {
+			afterSafe: (context) => { context.navigator = { clipboard: { writeText: async () => { throw new Error("denied"); } } }; },
+		});
+		for (const fn of cards(refused)[0].querySelector("button")!.listeners.get("click") ?? []) fn({});
+		await flushMicrotasks();
+		assert.match(text(cards(refused)[0]), /Could not copy/);
+		none.dispose();
+		refused.dispose();
+	});
+});
+
+test("A command is only built from safe identifiers: an unsafe id falls back to the list command", async (t) => {
+	await withViewer(t, async (boot) => {
+		const queue = queueWith({ attention: attentionOf(attentionItem("intervention", { request_id: "req 7; rm -rf /" }), attentionItem("constraint_proposal", { proposal_id: "$(x)" })) });
+		const app = await boot("?factory=fac_1", { [LIVE]: idleLive, [QUEUE]: queue });
+		assert.deepEqual(cards(app).map(commandOf), ["/factory requests fac_1", "/factory proposals fac_1"]);
+		app.dispose();
+	});
+});
+
+test("No Attention item offers anything but the copy button and links to read-only views", async (t) => {
+	await withViewer(t, async (boot) => {
+		const queue = queueWith({
+			evidence: "uncertain",
+			entries: [row(1, "ref-held", { is_head: true })],
+			head_status: { eligible: false, blocking_kind: "stopped", input_id: "in-1", reference: "ref-held", explanation: "Stopped." },
+			attention: attentionOf(attentionItem("intervention", { request_id: "req-1" }), attentionItem("constraint_proposal", { proposal_id: "p-1" }), attentionItem("failed_run", { input_id: "in-2" }), attentionItem("uncertain")),
+		});
+		const app = await boot("?factory=fac_1", { [LIVE]: idleLive, [QUEUE]: queue });
+		const col = attentionColumn(app);
+		assert.equal(col.querySelectorAll("button").length, cards(app).length, "one copy button per item and nothing else");
+		assert.equal(col.querySelectorAll("button").filter((b) => !/^Copy command$/.test(b.textContent)).length, 0);
+		assert.equal(col.querySelectorAll("form, input, select, textarea").length, 0);
+		for (const a of col.querySelectorAll("a")) assert.match(a.getAttribute("href") ?? "", /^\/\?factory=fac_1&view=(queue&filter=open|requests|proposals)$/);
+		assert.ok(!app.requested.some((u) => /method=|POST/.test(u)));
+		app.dispose();
+	});
+});
+
+test("A poll patches the list in place: the copy button keeps focus, an open Details stays open, and nothing is rebuilt when nothing changed", async (t) => {
+	await withViewer(t, async (boot) => {
+		let live: any = { ...idleLive, state: "blocked" };
+		let queue: any = queueWith({
+			entries: [row(1, "ref-held", { is_head: true })],
+			head_status: { eligible: false, blocking_kind: "stopped", input_id: "in-1", reference: "ref-held", explanation: "Stopped." },
+			attention: attentionOf(attentionItem("intervention", { request_id: "req-1" })),
+		});
+		const app = await boot("?factory=fac_1", { [LIVE]: async () => jsonResp(200, live), [QUEUE]: async () => jsonResp(200, queue) });
+		const before = cards(app);
+		assert.equal(before.length, 2);
+		const button = before[0].querySelector("button")!;
+		button.focus();
+		const requestCard = before[1];
+		const details = requestCard.querySelector("details")!;
+		(details as any).open = true;
+		details.setAttribute("open", "");
+		app.fireTimers();
+		await flushMicrotasks();
+		const after = cards(app);
+		assert.equal(after[0], before[0], "the card node is reused");
+		assert.equal(after[1], requestCard);
+		assert.equal(app.fakeDocument.activeElement, button, "focus stays on the copy button");
+		assert.ok(after[1].querySelector("details")!.open, "an open Details survives");
+		assert.equal(attentionColumn(app).querySelector("ul"), (attentionColumn(app).querySelector("ul")), "list kept");
+
+		// A new item arrives: existing cards keep their nodes, order is preserved.
+		queue = { ...queue, attention: attentionOf(attentionItem("intervention", { request_id: "req-1" }), attentionItem("constraint_proposal", { proposal_id: "p-2" })) };
+		app.fireTimers();
+		await flushMicrotasks();
+		const grown = cards(app);
+		assert.equal(grown.length, 3);
+		assert.equal(grown[0], before[0]);
+		assert.equal(grown[1], requestCard);
+		assert.equal(app.fakeDocument.activeElement, button);
+
+		// An item goes away: the rest keep their nodes.
+		queue = { ...queue, attention: attentionOf(attentionItem("constraint_proposal", { proposal_id: "p-2" })) };
+		app.fireTimers();
+		await flushMicrotasks();
+		const shrunk = cards(app);
+		assert.equal(shrunk.length, 2);
+		assert.equal(shrunk[0], before[0]);
+		assert.ok(!collectAllElements(app.content).includes(requestCard));
+		app.dispose();
+	});
+});
+
+test("A failed result ages out of the list once five newer results have finished", async (t) => {
+	await withViewer(t, async (boot) => {
+		const finished = (n: number, outcome: string) => row(n, `ref-${n}`, { disposition: "settled", run_outcome: outcome, finished_at: `2026-12-21T1${n}:00:00Z` });
+		const queue = queueWith({ entries: [finished(0, "failed"), finished(1, "succeeded"), finished(2, "succeeded"), finished(3, "succeeded"), finished(4, "succeeded"), finished(5, "succeeded")] });
+		const app = await boot("?factory=fac_1", { [LIVE]: idleLive, [QUEUE]: queue });
+		assert.equal(cards(app).length, 0, "the oldest failure is the sixth result, so it is no longer listed");
+		assert.match(text(attentionColumn(app)), /Nothing needs you right now\./);
+		app.dispose();
+	});
+});

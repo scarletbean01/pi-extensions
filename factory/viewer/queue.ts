@@ -1,6 +1,6 @@
 import { deriveRunOutcome } from "../queue.ts";
 import type { AttemptSummary, InputReceipt, Inspection } from "../operations.ts";
-import { DISPOSITION_EXPLANATIONS, headSummary, type TypedAbsence } from "./inspect.ts";
+import { DISPOSITION_EXPLANATIONS, headSummary, summarizeAttention, type TypedAbsence } from "./inspect.ts";
 import { deletionMarkerFields } from "./sanitize.ts";
 
 export type QueueFilter = "open" | "all";
@@ -153,6 +153,8 @@ export function queueSnapshot(
 		...(absence ? { absence } : {}),
 		explanation,
 		head_status: headSummary(inspection.head_status, inspection),
+		/* The Overview's Attention list reads the same items Inspect reports, so it needs no further request. */
+		attention: summarizeAttention(inspection, factoryId),
 	};
 }
 

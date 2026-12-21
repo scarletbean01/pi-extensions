@@ -248,7 +248,8 @@ function summarizeCapacity(value: Inspection, blockedPaths: readonly string[] = 
 	};
 }
 
-function summarizeAttention(value: Inspection, factoryId: string) {
+/** Attention items for one factory: shared by Inspect and the queue read the Overview uses. */
+export function summarizeAttention(value: Inspection, factoryId: string) {
 	const rawItems: AttentionItem[] = [...(value.attention ?? [])];
 	if (value.factory.management === "unmanaged" && value.attention === undefined && (value.uncertainty ?? []).length > 0) {
 		rawItems.push({ kind: "uncertain", reason: "Uncertain evidence on unmanaged factory." });
