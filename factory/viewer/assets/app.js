@@ -162,6 +162,11 @@ const state = {
   factoriesStatus: "loading",
   factoriesAbsence: null,
   factoriesError: null,
+  factoriesDom: null,
+  factoriesStale: null,
+  factoriesCheckedAt: "",
+  listPollTimer: null,
+  listInFlight: false,
   selectedFactoryId: "",
   activeView: "factories",
   inspectVersion: "",
@@ -617,101 +622,105 @@ function updateChrome() {
 }
 
 let sidebarSecondaryBox = null;
+let sidebarStaleSlot = null;
+let sidebarSecondaryBody = null;
+let sidebarSecondarySig = null;
+let sidebarStaleSig = "";
+let sidebarMode = "";
+const sidebarItems = new Map();
 
 function ensureSidebarSecondaryContainer() {
   const parent = dom.factoriesList?.parentNode;
   if (!parent) return null;
   if (!sidebarSecondaryBox || sidebarSecondaryBox.parentNode !== parent) {
     sidebarSecondaryBox = el("div", undefined, { class: "section" });
+    sidebarStaleSlot = el("div");
+    sidebarSecondaryBody = el("div");
+    sidebarSecondaryBox.append(sidebarStaleSlot, sidebarSecondaryBody);
     parent.append(sidebarSecondaryBox);
+    sidebarSecondarySig = null;
+    sidebarStaleSig = "";
   }
   return sidebarSecondaryBox;
 }
 
-function createSidebarFactoryItem(f, metaText, targetView) {
-  const canLink = typeof f.factory_id === "string" && VALID_ID.test(f.factory_id);
-  if (!canLink) {
-    const box = el("div", undefined, { class: "collection-item grey-text text-darken-4" });
-    const nameEl = el("div");
-    nameEl.append(el("strong", f.name || f.factory_id || T.unknown_factory));
-    box.append(nameEl);
-    box.append(el("div", metaText, { class: "grey-text text-darken-3" }));
-    return box;
+/* What a status dot says: a symbol and a word (never colour alone) plus its text alternative. Damaged entries and
+   factories without a readable summary say "evidence unavailable"; nothing is guessed. */
+function factoryDotModel(f, kind) {
+  let meta;
+  let attention = 0;
+  if (kind === "deleted") {
+    meta = resolveStatusMeta("deleted");
+  } else if (kind === "damaged" || !f.summary || f.summary.evidence !== "available") {
+    meta = resolveAbsenceMeta("evidence unavailable");
+  } else {
+    meta = resolveStatusMeta(f.summary.state);
+    attention = Number.isInteger(f.summary.attention_count) && f.summary.attention_count > 0 ? f.summary.attention_count : 0;
   }
-  const href = pageUrl({ factory: f.factory_id, view: targetView || "overview" });
-  const isSelected = f.factory_id === state.selectedFactoryId;
-  const a = el("a", undefined, {
-    href,
-    class: isSelected
-      ? "collection-item active teal darken-3 white-text"
-      : "collection-item grey-text text-darken-4",
-    ...(isSelected ? { "aria-current": "page" } : {}),
-  });
-  const nameEl = el("div");
-  nameEl.append(el("strong", f.name || f.factory_id));
-  a.append(nameEl);
-  a.append(el("div", metaText, { class: isSelected ? "white-text" : "grey-text text-darken-3" }));
-  a.addEventListener("click", (e) => {
-    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
-    e.preventDefault();
-    if (isNarrowViewport()) setDrawerOpen(false, "main");
-    navigateToUrl(href, true);
-  });
-  return a;
+  return { symbol: meta.symbol, label: meta.label, tone: meta.tone, attention };
 }
 
-function renderSidebarFactories() {
-  if (!dom.factoriesList) return;
-  dom.factoriesList.replaceChildren();
-  const secondary = ensureSidebarSecondaryContainer();
-  if (secondary) secondary.replaceChildren();
-  if (state.factoriesStatus === "loading") {
-    dom.factoriesList.setAttribute("aria-busy", "true");
-    dom.factoriesList.append(el("div", T.loading_factories, { class: `collection-item ${toneClasses("muted")}` }));
-    return;
-  }
-  dom.factoriesList.setAttribute("aria-busy", "false");
-  if (state.factoriesStatus === "error" || state.factoriesError) {
-    const err = state.factoriesError || { status: null, message: T.failed_to_load_factories_list, detail: "" };
-    const errBox = el("div", undefined, { class: `collection-item ${toneClasses("error")}`, role: "alert" });
-    const head = el("div");
-    head.append(el("span", err.status ? T.http(err.status) : T.error, { class: `chip ${toneClasses("error")}` }));
-    head.append(el("strong", err.message || T.request_failed));
-    errBox.append(head);
-    if (err.detail) errBox.append(el("p", err.detail));
-    dom.factoriesList.append(errBox);
-    return;
-  }
-  const hasAny = state.factories.length > 0 || state.deletedFactories.length > 0 || state.damagedFactories.length > 0;
-  if (!hasAny) {
-    const item = el("div", undefined, { class: "collection-item" });
-    item.append(absenceNode(state.factoriesAbsence || { absence: "no records", explanation: T.no_published_factories_2 }));
-    dom.factoriesList.append(item);
-  } else if (!state.factories.length) {
-    const item = el("div", undefined, { class: "collection-item" });
-    item.append(absenceNode({ absence: "no records", explanation: T.no_active_factories_2 }));
-    dom.factoriesList.append(item);
+function createSidebarItem(f, targetView) {
+  const canLink = typeof f.factory_id === "string" && VALID_ID.test(f.factory_id);
+  const nameStrong = el("strong");
+  const meta = el("div");
+  const status = el("div");
+  const entry = { canLink, nameStrong, meta, status, dotSig: null, selected: null, root: null };
+  if (!canLink) {
+    entry.root = el("div", undefined, { class: "collection-item grey-text text-darken-4" });
   } else {
-    for (const f of state.factories) {
-      if (!f || typeof f.factory_id !== "string") continue;
-      const mgmt = resolveSidebarManagementLabel(f.management);
-      dom.factoriesList.append(createSidebarFactoryItem(f, `${f.current_version || T.unknown_version} · ${mgmt} · ${f.factory_id}`, "overview"));
-    }
+    const href = pageUrl({ factory: f.factory_id, view: targetView || "overview" });
+    entry.root = el("a", undefined, { href, class: "collection-item grey-text text-darken-4" });
+    entry.root.addEventListener("click", (e) => {
+      if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+      e.preventDefault();
+      if (isNarrowViewport()) setDrawerOpen(false, "main");
+      navigateToUrl(href, true);
+    });
   }
+  const nameBox = el("div");
+  nameBox.append(nameStrong);
+  entry.root.append(nameBox, meta, status);
+  return entry;
+}
 
-  if (!secondary) return;
+/* Updates one row in place, so a poll never replaces a link that has focus. */
+function patchSidebarItem(entry, f, metaText, kind) {
+  const selected = entry.canLink && f.factory_id === state.selectedFactoryId;
+  if (entry.selected !== selected) {
+    entry.selected = selected;
+    setAttrIfChanged(entry.root, "class", selected ? "collection-item active teal darken-3 white-text" : "collection-item grey-text text-darken-4");
+    if (selected) entry.root.setAttribute("aria-current", "page");
+    else entry.root.removeAttribute("aria-current");
+    setAttrIfChanged(entry.meta, "class", selected ? "white-text" : "grey-text text-darken-3");
+  }
+  setTextIfChanged(entry.nameStrong, f.name || f.factory_id || T.unknown_factory);
+  setTextIfChanged(entry.meta, metaText);
+  const dot = factoryDotModel(f, kind);
+  const sig = JSON.stringify(dot);
+  if (sig === entry.dotSig) return;
+  entry.dotSig = sig;
+  const chip = el("span", `${dot.symbol} ${dot.label}`, { class: `chip ${toneClasses(dot.tone)}`, role: "img", "aria-label": T.sidebar_status_alt(dot.label, dot.attention) });
+  const nodes = [chip];
+  if (dot.attention > 0) nodes.push(document.createTextNode(" "), el("span", T.sidebar_attention(dot.attention), { class: `chip ${toneClasses("warn")}` }));
+  entry.status.replaceChildren(...nodes);
+}
+
+function buildSidebarSecondary() {
+  const frag = [];
   if (state.damagedFactories.length > 0) {
     const dmgSec = el("section", undefined, { class: "section" });
     dmgSec.append(el("h3", T.damaged_uncertain(state.damagedFactories.length), { class: "red-text text-darken-4" }));
     const dmgList = el("div", undefined, { class: "collection" });
     for (const f of state.damagedFactories) {
       if (!f || typeof f.factory_id !== "string") continue;
-      dmgList.append(createSidebarFactoryItem(f, T.damaged_uncertain_3(f.factory_id), "definition"));
+      const item = createSidebarItem(f, "definition");
+      patchSidebarItem(item, f, T.damaged_uncertain_3(f.factory_id), "damaged");
+      dmgList.append(item.root);
     }
     dmgSec.append(dmgList);
-    secondary.append(dmgSec);
+    frag.push(dmgSec);
   }
-
   const deletedDetails = el("details", undefined, {
     class: "collapsible",
     ...(state.deletedSectionOpen ? { open: true } : {}),
@@ -728,12 +737,91 @@ function renderSidebarFactories() {
     for (const f of state.deletedFactories) {
       if (!f || typeof f.factory_id !== "string") continue;
       const deletedAt = f.deletion?.deleted_at || T.unknown_time;
-      delList.append(createSidebarFactoryItem(f, T.deleted_3(f.current_version || T.unknown_version, deletedAt, f.factory_id), "overview"));
+      const item = createSidebarItem(f, "overview");
+      patchSidebarItem(item, f, T.deleted_3(f.current_version || T.unknown_version, deletedAt, f.factory_id), "deleted");
+      delList.append(item.root);
     }
     delBody.append(delList);
   }
   deletedDetails.append(delBody);
-  secondary.append(deletedDetails);
+  frag.push(deletedDetails);
+  return frag;
+}
+
+function renderSidebarFactories() {
+  if (!dom.factoriesList) return;
+  const secondary = ensureSidebarSecondaryContainer();
+  const setMode = (mode) => {
+    if (sidebarMode === mode) return false;
+    sidebarMode = mode;
+    sidebarItems.clear();
+    dom.factoriesList.replaceChildren();
+    return true;
+  };
+  if (state.factoriesStatus === "loading") {
+    setMode("loading");
+    dom.factoriesList.replaceChildren();
+    dom.factoriesList.setAttribute("aria-busy", "true");
+    dom.factoriesList.append(el("div", T.loading_factories, { class: `collection-item ${toneClasses("muted")}` }));
+    if (sidebarSecondaryBody) sidebarSecondaryBody.replaceChildren();
+    sidebarSecondarySig = null;
+    return;
+  }
+  dom.factoriesList.setAttribute("aria-busy", "false");
+  if (state.factoriesStatus === "error" || state.factoriesError) {
+    setMode("error");
+    dom.factoriesList.replaceChildren();
+    const err = state.factoriesError || { status: null, message: T.failed_to_load_factories_list, detail: "" };
+    const errBox = el("div", undefined, { class: `collection-item ${toneClasses("error")}`, role: "alert" });
+    const head = el("div");
+    head.append(el("span", err.status ? T.http(err.status) : T.error, { class: `chip ${toneClasses("error")}` }));
+    head.append(el("strong", err.message || T.request_failed));
+    errBox.append(head);
+    if (err.detail) errBox.append(el("p", err.detail));
+    dom.factoriesList.append(errBox);
+    if (sidebarSecondaryBody) sidebarSecondaryBody.replaceChildren();
+    sidebarSecondarySig = null;
+    return;
+  }
+  const hasAny = state.factories.length > 0 || state.deletedFactories.length > 0 || state.damagedFactories.length > 0;
+  const active = state.factories.filter((f) => f && typeof f.factory_id === "string");
+  if (!hasAny || !active.length) {
+    const mode = !hasAny ? "none" : "no-active";
+    setMode(mode);
+    dom.factoriesList.replaceChildren();
+    const item = el("div", undefined, { class: "collection-item" });
+    item.append(!hasAny
+      ? absenceNode(state.factoriesAbsence || { absence: "no records", explanation: T.no_published_factories_2 })
+      : absenceNode({ absence: "no records", explanation: T.no_active_factories_2 }));
+    dom.factoriesList.append(item);
+  } else {
+    setMode("list");
+    const wanted = new Set(active.map((f) => f.factory_id));
+    for (const [id, entry] of sidebarItems) {
+      if (!wanted.has(id)) {
+        entry.root.remove();
+        sidebarItems.delete(id);
+      }
+    }
+    active.forEach((f, index) => {
+      let entry = sidebarItems.get(f.factory_id);
+      if (!entry) {
+        entry = createSidebarItem(f, "overview");
+        sidebarItems.set(f.factory_id, entry);
+      }
+      patchSidebarItem(entry, f, `${f.current_version || T.unknown_version} · ${resolveSidebarManagementLabel(f.management)} · ${f.factory_id}`, "active");
+      /* Only move a row that is out of place: moving an attached node would drop its focus. */
+      if (dom.factoriesList.children[index] !== entry.root) dom.factoriesList.insertBefore(entry.root, dom.factoriesList.children[index] || null);
+    });
+  }
+
+  if (!secondary) return;
+  sidebarStaleSig = syncStaleSlot(sidebarStaleSlot, state.factoriesStale, sidebarStaleSig);
+  const sig = JSON.stringify([state.damagedFactories, state.deletedFactories, state.selectedFactoryId]);
+  if (sig !== sidebarSecondarySig) {
+    sidebarSecondarySig = sig;
+    sidebarSecondaryBody.replaceChildren(...buildSidebarSecondary());
+  }
 }
 
 function formatDeletionBannerText(source) {
@@ -756,88 +844,214 @@ function appendDeletedBannerIfPresent(container, data, fallback) {
 
 /* ---------- Pure DOM View Renderers ---------- */
 
+/* The one-line status on a card: the Overview's own wording for the same state, fed by the summary. */
+function factoryCardStatusText(summary) {
+  const progress = summary.progress && typeof summary.progress === "object"
+    ? {
+      total: summary.progress.total,
+      finished: summary.progress.finished,
+      active: (Array.isArray(summary.progress.active) ? summary.progress.active : []).map((st) => ({ number: st.number, id: st.id, stateKey: st.state_key })),
+    }
+    : null;
+  return overviewStatusText(summary, summary.state, progress);
+}
+
+function createFactoryCard(f) {
+  const article = el("article", undefined, { class: "card" });
+  const body = el("div", undefined, { class: "card-content" });
+  const title = el("h4", undefined, { class: "card-title" });
+  const pillSlot = el("div");
+  const statusEl = el("p");
+  const facts = el("div");
+  body.append(title, pillSlot, statusEl, facts);
+  const action = el("div", undefined, { class: "card-action" });
+  article.append(body, action);
+  const col = el("div", undefined, { class: "col s12 m6 l4" });
+  col.append(article);
+  const href = pageUrl({ factory: f.factory_id, view: "overview" });
+  const link = buildLink(T.open_overview_for(f.name || f.factory_id), href, "btn teal darken-3 white-text");
+  action.append(link);
+  return { col, title, pillSlot, statusEl, facts, link, sig: null };
+}
+
+function patchFactoryCard(card, f) {
+  setTextIfChanged(card.title, f.name || f.factory_id);
+  const sig = JSON.stringify([f.name, f.summary]);
+  if (sig === card.sig) return;
+  card.sig = sig;
+  const summary = f.summary;
+  if (!summary || summary.evidence !== "available") {
+    card.pillSlot.replaceChildren(absenceNode({
+      absence: "evidence unavailable",
+      explanation: summary && typeof summary.explanation === "string" && summary.explanation ? summary.explanation : T.factory_card_no_summary,
+    }));
+    card.statusEl.replaceChildren();
+    card.facts.replaceChildren();
+    return;
+  }
+  const meta = resolveStatusMeta(summary.state);
+  card.pillSlot.replaceChildren(el("span", `${meta.symbol} ${meta.label}`, { class: `chip ${toneClasses(meta.tone)}` }));
+  setTextIfChanged(card.statusEl, factoryCardStatusText(summary));
+  const depth = Number.isInteger(summary.queue_depth) ? summary.queue_depth : 0;
+  const attention = Number.isInteger(summary.attention_count) ? summary.attention_count : 0;
+  const attentionTone = attention > 0 ? "warn" : "muted";
+  card.facts.replaceChildren(
+    el("span", depth > 0 ? T.overview_queue_depth(depth) : T.factory_card_queue_empty, { class: `chip ${toneClasses("info")}` }),
+    document.createTextNode(" "),
+    el("span", attention > 0 ? T.factory_card_attention(attention) : T.factory_card_attention_none, { class: `chip ${toneClasses(attentionTone)}` }),
+  );
+}
+
+function createFactoriesDom() {
+  const root = el("div");
+  const staleSlot = el("div");
+  const activeSlot = el("div");
+  const heading = el("h3", T.factory_cards_heading);
+  const row = el("div", undefined, { class: "row" });
+  const detailsHost = el("div");
+  const noneSlot = el("div");
+  const damagedSlot = el("div");
+  const deletedSlot = el("div");
+  activeSlot.append(noneSlot, heading, row, detailsHost);
+  root.append(staleSlot, activeSlot, damagedSlot, deletedSlot);
+  return { root, staleSlot, staleSig: "", heading, row, detailsHost, details: null, idsSig: null, noneSlot, cards: new Map(), damagedSlot, damagedSig: null, deletedSlot, deletedSig: null };
+}
+
+function patchFactoriesDom(fd) {
+  fd.staleSig = syncStaleSlot(fd.staleSlot, state.factoriesStale, fd.staleSig);
+  const active = state.factories.filter((f) => f && typeof f.factory_id === "string");
+  fd.heading.hidden = fd.row.hidden = active.length === 0;
+  if (!active.length) {
+    if (!fd.noneSlot.firstChild) fd.noneSlot.append(banner(T.no_records_3, T.no_active_factories, T.no_active_factories, T.no_active_factories_remain_see_damaged));
+    fd.row.replaceChildren();
+    fd.cards.clear();
+    fd.detailsHost.replaceChildren();
+    fd.details = null;
+    fd.idsSig = null;
+  } else {
+    fd.noneSlot.replaceChildren();
+    const wanted = new Set(active.map((f) => f.factory_id));
+    for (const [id, card] of fd.cards) {
+      if (!wanted.has(id)) {
+        card.col.remove();
+        fd.cards.delete(id);
+      }
+    }
+    active.forEach((f, index) => {
+      let card = fd.cards.get(f.factory_id);
+      if (!card) {
+        card = createFactoryCard(f);
+        fd.cards.set(f.factory_id, card);
+      }
+      patchFactoryCard(card, f);
+      if (fd.row.children[index] !== card.col) fd.row.insertBefore(card.col, fd.row.children[index] || null);
+    });
+    /* The identifiers keep their own Details, in the shape the table always had. */
+    const idsSig = JSON.stringify(active.map((f) => [f.factory_id, f.name, f.current_version, f.management]));
+    if (idsSig !== fd.idsSig) {
+      fd.idsSig = idsSig;
+      const evidenceRows = active.map((f) => [
+        { asRowHeader: true, content: el("strong", f.name || f.factory_id) },
+        el("code", f.factory_id),
+        f.current_version || T.unknown_not_provided,
+        statusPill(f.management),
+      ]);
+      const table = buildTable(T.identifiers_of_the_published_active_fa, [T.factory, T.factory_id, legacyLabelOf("currentVersion"), legacyLabelOf("management")], evidenceRows);
+      const needOpen = active.some((f) => !f.current_version || !f.management);
+      if (!fd.details) {
+        fd.detailsBody = el("div");
+        fd.details = detailsDisclosure(T.factory_identifiers, [fd.detailsBody], needOpen);
+        fd.detailsHost.append(fd.details);
+      } else if (needOpen) {
+        setDetailsOpen(fd.details, true);
+      }
+      fd.detailsBody.replaceChildren(table);
+    }
+  }
+
+  const damagedSig = JSON.stringify(state.damagedFactories);
+  if (damagedSig !== fd.damagedSig) {
+    fd.damagedSig = damagedSig;
+    fd.damagedSlot.replaceChildren(...(state.damagedFactories.length ? [buildDamagedSection()] : []));
+  }
+  const deletedSig = JSON.stringify(state.deletedFactories);
+  if (deletedSig !== fd.deletedSig) {
+    fd.deletedSig = deletedSig;
+    fd.deletedSlot.replaceChildren(...(state.deletedFactories.length ? [buildDeletedSection()] : []));
+  }
+}
+
+function buildDamagedSection() {
+  const dmgSec = el("section", undefined, { class: "card" });
+  const dmgBody = el("div", undefined, { class: "card-content" });
+  dmgBody.append(el("h3", T.damaged_uncertain_factories, { class: "card-title" }));
+  dmgBody.append(banner("unavailable", T.damaged_2, T.deletion_evidence_could_not_be_verifie, T.affected_factories_fail_closed_and_are));
+  const dmgRows = state.damagedFactories.map((f) => {
+    const canOpen = typeof f.factory_id === "string" && VALID_ID.test(f.factory_id);
+    return [
+      { asRowHeader: true, content: el("strong", f.name || f.factory_id) },
+      el("code", f.factory_id),
+      statusPill("uncertain", T.damaged_uncertain_2),
+      absenceNode({ absence: "evidence unavailable", explanation: T.factory_card_damaged_summary }),
+      f.explanation || T.deletion_evidence_is_damaged,
+      canOpen
+        ? buildLink(T.inspect(f.name || f.factory_id), pageUrl({ factory: f.factory_id, view: "definition" }), "btn-flat teal-text text-darken-3")
+        : "—",
+    ];
+  });
+  dmgBody.append(buildTable(T.factories_with_damaged_deletion_eviden, [T.factory, T.factory_id, T.status, T.factory_summary, T.explanation, T.inspect_2], dmgRows));
+  dmgSec.append(dmgBody);
+  return dmgSec;
+}
+
+function buildDeletedSection() {
+  const delSec = el("section", undefined, { class: "card" });
+  const delBody = el("div", undefined, { class: "card-content" });
+  delBody.append(el("h3", T.deleted_factories, { class: "card-title" }));
+  const delRows = state.deletedFactories.map((f) => {
+    const href = pageUrl({ factory: f.factory_id, view: "overview" });
+    return [
+      { asRowHeader: true, content: el("strong", f.name || f.factory_id) },
+      el("code", f.factory_id),
+      f.current_version || T.unknown_not_provided,
+      statusPill("deleted"),
+      f.deletion?.deleted_at || T.unknown_not_provided,
+      buildLink(T.open_deleted_factory(f.name || f.factory_id), href, "btn-flat teal-text text-darken-3"),
+    ];
+  });
+  delBody.append(buildTable(T.permanently_retired_deleted_factories, [T.factory, T.factory_id, T.current_version, T.status, T.deleted_at, T.open_2], delRows));
+  delSec.append(delBody);
+  return delSec;
+}
+
+/* The Factories page: a card per active factory, patched in place so a list poll keeps focus on a card's link. */
 function renderFactoriesView(container) {
   if (state.factoriesStatus === "loading") {
-    container.append(el("p", T.loading_factories));
+    state.factoriesDom = null;
+    container.replaceChildren(el("p", T.loading_factories));
     return;
   }
   if (state.factoriesStatus === "error" || state.factoriesError) {
+    state.factoriesDom = null;
     const err = state.factoriesError || { status: null, message: T.unable_to_load_factories_list, detail: "" };
-    container.append(errorBanner(err.status, err.message || T.unable_to_load_factories_list, err.detail));
+    container.replaceChildren(errorBanner(err.status, err.message || T.unable_to_load_factories_list, err.detail));
     return;
   }
   const hasAny = state.factories.length > 0 || state.deletedFactories.length > 0 || state.damagedFactories.length > 0;
   if (!hasAny) {
-    if (state.factoriesAbsence) {
-      container.append(banner(state.factoriesAbsence.absence, undefined, T.no_published_factories, state.factoriesAbsence.explanation || T.no_factories_are_published_in_this_con));
-    } else {
-      container.append(banner(T.no_records_3, T.no_records_2, T.no_published_factories, T.no_factories_are_published_in_this_con));
-    }
+    state.factoriesDom = null;
+    container.replaceChildren(state.factoriesAbsence
+      ? banner(state.factoriesAbsence.absence, undefined, T.no_published_factories, state.factoriesAbsence.explanation || T.no_factories_are_published_in_this_con)
+      : banner(T.no_records_3, T.no_records_2, T.no_published_factories, T.no_factories_are_published_in_this_con));
     return;
   }
-  if (state.factories.length > 0) {
-    const rows = state.factories.map((f) => {
-      const href = pageUrl({ factory: f.factory_id, view: "overview" });
-      return [
-        { asRowHeader: true, content: el("strong", f.name || f.factory_id) },
-        statusPill(f.management),
-        buildLink(T.open_overview_for(f.name || f.factory_id), href, "btn teal darken-3 white-text"),
-      ];
-    });
-    container.append(buildTable(T.published_active_factories_in_the_conf, [labelOf("factoryName"), labelOf("management"), T.live_graph], rows));
-    const evidenceRows = state.factories.map((f) => [
-      { asRowHeader: true, content: el("strong", f.name || f.factory_id) },
-      el("code", f.factory_id),
-      f.current_version || T.unknown_not_provided,
-      statusPill(f.management),
-    ]);
-    const factoriesNeedOpen = state.factories.some((f) => !f.current_version || !f.management);
-    container.append(detailsDisclosure(T.factory_identifiers, [buildTable(T.identifiers_of_the_published_active_fa, [T.factory, T.factory_id, legacyLabelOf("currentVersion"), legacyLabelOf("management")], evidenceRows)], factoriesNeedOpen));
-  } else {
-    container.append(banner(T.no_records_3, T.no_active_factories, T.no_active_factories, T.no_active_factories_remain_see_damaged));
+  let fd = state.factoriesDom;
+  if (!fd || fd.root.parentNode !== container) {
+    fd = createFactoriesDom();
+    state.factoriesDom = fd;
+    container.replaceChildren(fd.root);
   }
-
-  if (state.damagedFactories.length > 0) {
-    const dmgSec = el("section", undefined, { class: "card" });
-    const dmgBody = el("div", undefined, { class: "card-content" });
-    dmgBody.append(el("h3", T.damaged_uncertain_factories, { class: "card-title" }));
-    dmgBody.append(banner("unavailable", T.damaged_2, T.deletion_evidence_could_not_be_verifie, T.affected_factories_fail_closed_and_are));
-    const dmgRows = state.damagedFactories.map((f) => {
-      const canOpen = typeof f.factory_id === "string" && VALID_ID.test(f.factory_id);
-      return [
-        { asRowHeader: true, content: el("strong", f.name || f.factory_id) },
-        el("code", f.factory_id),
-        statusPill("uncertain", T.damaged_uncertain_2),
-        f.explanation || T.deletion_evidence_is_damaged,
-        canOpen
-          ? buildLink(T.inspect(f.name || f.factory_id), pageUrl({ factory: f.factory_id, view: "definition" }), "btn-flat teal-text text-darken-3")
-          : "—",
-      ];
-    });
-    dmgBody.append(buildTable(T.factories_with_damaged_deletion_eviden, [T.factory, T.factory_id, T.status, T.explanation, T.inspect_2], dmgRows));
-    dmgSec.append(dmgBody);
-    container.append(dmgSec);
-  }
-
-  if (state.deletedFactories.length > 0) {
-    const delSec = el("section", undefined, { class: "card" });
-    const delBody = el("div", undefined, { class: "card-content" });
-    delBody.append(el("h3", T.deleted_factories, { class: "card-title" }));
-    const delRows = state.deletedFactories.map((f) => {
-      const href = pageUrl({ factory: f.factory_id, view: "overview" });
-      return [
-        { asRowHeader: true, content: el("strong", f.name || f.factory_id) },
-        el("code", f.factory_id),
-        f.current_version || T.unknown_not_provided,
-        statusPill("deleted"),
-        f.deletion?.deleted_at || T.unknown_not_provided,
-        buildLink(T.open_deleted_factory(f.name || f.factory_id), href, "btn-flat teal-text text-darken-3"),
-      ];
-    });
-    delBody.append(buildTable(T.permanently_retired_deleted_factories, [T.factory, T.factory_id, T.current_version, T.status, T.deleted_at, T.open_2], delRows));
-    delSec.append(delBody);
-    container.append(delSec);
-  }
+  patchFactoriesDom(fd);
 }
 
 function renderHeadStatusBlock(head) {
@@ -4718,7 +4932,8 @@ function render(view, data, errorInfo) {
     state.liveDom = null;
     state.overviewDom = null;
     dom.content.setAttribute("aria-live", "polite");
-    dom.content.replaceChildren();
+    /* The Factories page patches itself in place; every other view starts clean. */
+    if (view !== "factories" || errorInfo) dom.content.replaceChildren();
   }
   if (view === "factories") {
     renderFactoriesView(dom.content);
@@ -4808,53 +5023,79 @@ async function fetchJsonStrict(url, externalSignal, timeoutMs = FETCH_TIMEOUT_MS
   return parsed;
 }
 
-async function loadFactoriesList() {
-  state.factoriesStatus = "loading";
-  state.factoriesAbsence = null;
-  state.factoriesError = null;
-  renderSidebarFactories();
-  try {
-    const payload = await fetchJsonStrict("/api/factories");
-    if (Array.isArray(payload)) {
-      state.factories = payload;
-      state.deletedFactories = [];
-      state.damagedFactories = [];
-      state.factoriesAbsence = null;
-    } else if (payload && typeof payload === "object" && isAbsenceObject(payload)) {
-      state.factories = Array.isArray(payload.factories)
-        ? payload.factories
-        : (Array.isArray(payload.records) ? payload.records : []);
-      state.deletedFactories = Array.isArray(payload.deleted) ? payload.deleted : [];
-      state.damagedFactories = Array.isArray(payload.damaged) ? payload.damaged : [];
-      state.factoriesAbsence = payload;
-    } else if (
-      payload
-      && typeof payload === "object"
-      && Array.isArray(payload.factories)
-      && (payload.deleted === undefined || Array.isArray(payload.deleted))
-      && (payload.damaged === undefined || Array.isArray(payload.damaged))
-    ) {
-      state.factories = payload.factories;
-      state.deletedFactories = Array.isArray(payload.deleted) ? payload.deleted : [];
-      state.damagedFactories = Array.isArray(payload.damaged) ? payload.damaged : [];
-      state.factoriesAbsence = null;
-    } else {
-      throw { status: null, message: T.invalid_factories_list, detail: T.expected_factories_list_object_or_json };
-    }
-    state.factoriesStatus = "loaded";
-    state.factoriesError = null;
-  } catch (err) {
-    state.factories = [];
+function applyFactoriesPayload(payload) {
+  if (Array.isArray(payload)) {
+    state.factories = payload;
     state.deletedFactories = [];
     state.damagedFactories = [];
     state.factoriesAbsence = null;
-    state.factoriesStatus = "error";
-    state.factoriesError = {
-      status: err?.status ?? null,
-      timedOut: Boolean(err?.timedOut),
-      message: err?.message || T.failed_to_load_factories_list,
-      detail: err?.detail || "",
-    };
+  } else if (payload && typeof payload === "object" && isAbsenceObject(payload)) {
+    state.factories = Array.isArray(payload.factories)
+      ? payload.factories
+      : (Array.isArray(payload.records) ? payload.records : []);
+    state.deletedFactories = Array.isArray(payload.deleted) ? payload.deleted : [];
+    state.damagedFactories = Array.isArray(payload.damaged) ? payload.damaged : [];
+    state.factoriesAbsence = payload;
+  } else if (
+    payload
+    && typeof payload === "object"
+    && Array.isArray(payload.factories)
+    && (payload.deleted === undefined || Array.isArray(payload.deleted))
+    && (payload.damaged === undefined || Array.isArray(payload.damaged))
+  ) {
+    state.factories = payload.factories;
+    state.deletedFactories = Array.isArray(payload.deleted) ? payload.deleted : [];
+    state.damagedFactories = Array.isArray(payload.damaged) ? payload.damaged : [];
+    state.factoriesAbsence = null;
+  } else {
+    throw { status: null, message: T.invalid_factories_list, detail: T.expected_factories_list_object_or_json };
+  }
+}
+
+/* One read of the factories list. The first read shows "loading"; a poll patches in place, and when it fails after a good read the
+   last list stays on screen under the existing Stale banner. Reads never overlap: a poll is skipped while one is in flight. */
+async function loadFactoriesList({ poll = false } = {}) {
+  if (state.listInFlight) return;
+  state.listInFlight = true;
+  const hadGoodList = state.factoriesStatus === "loaded";
+  if (!poll) {
+    state.factoriesStatus = "loading";
+    state.factoriesAbsence = null;
+    state.factoriesError = null;
+    state.factoriesStale = null;
+    renderSidebarFactories();
+  }
+  try {
+    const payload = await fetchJsonStrict("/api/factories");
+    applyFactoriesPayload(payload);
+    state.factoriesStatus = "loaded";
+    state.factoriesError = null;
+    state.factoriesStale = null;
+    state.factoriesCheckedAt = new Date().toISOString();
+  } catch (err) {
+    if (poll && hadGoodList) {
+      state.factoriesStatus = "loaded";
+      state.factoriesStale = {
+        lastCheckedAt: state.factoriesCheckedAt,
+        reason: err?.message || T.refresh_failed,
+        detail: err?.detail || "",
+      };
+    } else {
+      state.factories = [];
+      state.deletedFactories = [];
+      state.damagedFactories = [];
+      state.factoriesAbsence = null;
+      state.factoriesStatus = "error";
+      state.factoriesStale = null;
+      state.factoriesError = {
+        status: err?.status ?? null,
+        timedOut: Boolean(err?.timedOut),
+        message: err?.message || T.failed_to_load_factories_list,
+        detail: err?.detail || "",
+      };
+    }
+  } finally {
+    state.listInFlight = false;
   }
   renderSidebarFactories();
   updateChrome();
@@ -4862,6 +5103,37 @@ async function loadFactoriesList() {
     dom.content.setAttribute("aria-busy", "false");
     render("factories", null, null);
   }
+  scheduleListPoll();
+}
+
+function listPollSnapshot() {
+  return { scope: "list", hidden: Boolean(document.hidden), inFlight: state.listInFlight, hasPendingTimer: state.listPollTimer !== null };
+}
+
+function clearListPollTimer() {
+  if (state.listPollTimer !== null) {
+    clearTimeout(state.listPollTimer);
+    state.listPollTimer = null;
+  }
+}
+
+/* The same planner the live poll uses, in its "list" scope: eligible whenever the page is visible, on every view. */
+function applyListPollAction(action) {
+  if (!action) return;
+  if (action.cancelTimer || action.action === "cancel-timer") clearListPollTimer();
+  if (action.action === "schedule-timer") {
+    clearListPollTimer();
+    state.listPollTimer = setTimeout(() => {
+      state.listPollTimer = null;
+      applyListPollAction(computeNextPollAction(listPollSnapshot(), { type: "timer-fired" }));
+    }, action.delayMs);
+  } else if (action.action === "fetch-now") {
+    void loadFactoriesList({ poll: true });
+  }
+}
+
+function scheduleListPoll() {
+  applyListPollAction(computeNextPollAction(listPollSnapshot(), { type: "fetch-finished" }));
 }
 
 function buildApiUrlForCurrentState() {
@@ -5266,6 +5538,7 @@ function initEventHandlers() {
       hidden: Boolean(document.hidden),
     });
     applyLivePollAction(action);
+    applyListPollAction(computeNextPollAction(listPollSnapshot(), { type: "visibility-change", hidden: Boolean(document.hidden) }));
   });
 }
 

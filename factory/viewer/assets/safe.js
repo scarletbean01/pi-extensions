@@ -627,6 +627,15 @@
     overview_last_result: (p1) => `Last result ${p1}`,
     overview_queue_unavailable: "The queue could not be read just now.",
     overview_join: (p1, p2) => `${p1} · ${p2}`,
+    factory_cards_heading: "Active factories",
+    factory_card_queue_empty: "Nothing waiting in the queue",
+    factory_card_attention: (p1) => (p1 === 1 ? "1 item needs attention" : `${p1} items need attention`),
+    factory_card_attention_none: "Nothing needs you",
+    factory_card_no_summary: "No summary was provided for this factory.",
+    factory_card_damaged_summary: "No summary is shown for a damaged entry.",
+    factory_summary: "Summary",
+    sidebar_status_alt: (p1, p2) => `Status: ${p1}${p2 > 0 ? `; ${p2} ${p2 === 1 ? "item needs" : "items need"} attention` : ""}`,
+    sidebar_attention: (p1) => `${p1} to look at`,
     attention_heading: "Attention",
     attention_count: (p1) => `${p1} open`,
     attention_empty: "Nothing needs you right now.",
@@ -985,6 +994,8 @@
 
   const STALE_META = labelledMeta("banner", { stale: { symbol: "⟳", tone: "tone-stale" } }).stale;
   const LIVE_POLL_INTERVAL_MS = 2000;
+  /* The factories list reads every factory, so it refreshes more slowly than one Overview. */
+  const LIST_POLL_INTERVAL_MS = 10000;
   const FINISHED_OUTPUT_STATUSES = freezeSet([
     "succeeded",
     "partial",
@@ -1659,7 +1670,10 @@
     const hidden = event && event.hidden !== undefined ? Boolean(event.hidden) : Boolean(pollState?.hidden);
     const inFlight = Boolean(pollState?.inFlight);
     const hasPendingTimer = Boolean(pollState?.hasPendingTimer);
-    const eligible = (activeView === "graph" || activeView === "overview") && typeof selectedFactoryId === "string" && selectedFactoryId.length > 0 && !hidden;
+    /* The factories list poll (sidebar dots and cards) runs on every view while the page is visible. */
+    const isList = pollState?.scope === "list";
+    const interval = isList ? LIST_POLL_INTERVAL_MS : LIVE_POLL_INTERVAL_MS;
+    const eligible = isList ? !hidden : (activeView === "graph" || activeView === "overview") && typeof selectedFactoryId === "string" && selectedFactoryId.length > 0 && !hidden;
     const type = event && typeof event.type === "string" ? event.type : "";
 
     if (type === "visibility-change") {
@@ -1677,7 +1691,7 @@
         return Object.freeze({ action: "cancel-timer" });
       }
       if (inFlight) {
-        return Object.freeze({ action: "schedule-timer", delayMs: LIVE_POLL_INTERVAL_MS, skippedInFlight: true });
+        return Object.freeze({ action: "schedule-timer", delayMs: interval, skippedInFlight: true });
       }
       return Object.freeze({ action: "fetch-now", cancelTimer: false });
     }
@@ -1687,7 +1701,7 @@
         return Object.freeze({ action: "cancel-timer" });
       }
       if (!hasPendingTimer) {
-        return Object.freeze({ action: "schedule-timer", delayMs: LIVE_POLL_INTERVAL_MS, skippedInFlight: false });
+        return Object.freeze({ action: "schedule-timer", delayMs: interval, skippedInFlight: false });
       }
       return Object.freeze({ action: "noop" });
     }
@@ -2137,6 +2151,7 @@
     ABSENCE_META,
     STALE_META,
     LIVE_POLL_INTERVAL_MS,
+    LIST_POLL_INTERVAL_MS,
     safeHref,
     pageUrl,
     pageUrlFromApiOrHref,
