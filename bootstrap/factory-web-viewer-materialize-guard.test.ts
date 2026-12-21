@@ -647,6 +647,15 @@ test("Materialize guard: every served shell and emitted class exists in material
 			for (const c of appErr.collectRenderedClasses()) usedClasses.add(c); // open drawer classes
 			appErr.dispatchDocKey("Escape");
 
+			// The Overview (default tab) with its queue timeline
+			const overviewFixtures: Record<string, unknown> = { ...fixtures, "/api/factories/fac_1/queue?filter=all": fixtures["/api/factories/fac_1/queue?filter=open"] };
+			const appOverview = bootShellApp(viewer.url, safeCode, appCode, "?factory=fac_1", async (url) => jsonResp(200, overviewFixtures[url] ?? {}));
+			await flushMicrotasks();
+			for (const c of appOverview.collectRenderedClasses()) usedClasses.add(c);
+			appOverview.context.mountOrPatchOverview(fixtures["/api/factories/fac_1/live"], null, { lastCheckedAt: "2026-11-25T12:00:00Z", reason: "Refresh failed", detail: "" });
+			for (const c of appOverview.collectRenderedClasses()) usedClasses.add(c);
+			appOverview.dispose();
+
 			// All 7 views + graph node selection
 			const app = bootShellApp(viewer.url, safeCode, appCode, "?factory=fac_1&view=live", async (url) => jsonResp(200, fixtures[url] ?? {}));
 			await flushMicrotasks();
@@ -1438,6 +1447,7 @@ test("Slice 3: every .chip and .card-panel across all seven views carries a tone
 
 			for (const [label, search] of [
 				["factories", "?view=factories"],
+				["overview", "?factory=fac_1"],
 				["live", "?factory=fac_1&view=live"],
 				["inspect", "?factory=fac_1&view=inspect"],
 				["queue", "?factory=fac_1&view=queue&filter=open"],
@@ -1445,7 +1455,7 @@ test("Slice 3: every .chip and .card-panel across all seven views carries a tone
 				["requests", "?factory=fac_1&view=requests"],
 				["proposals", "?factory=fac_1&view=proposals"],
 			] as const) {
-				const app = bootShellApp(viewer.url, safeCode, appCode, search, async (url) => jsonResp(200, fixtures[url] ?? {}));
+				const app = bootShellApp(viewer.url, safeCode, appCode, search, async (url) => jsonResp(200, (url.endsWith("queue?filter=all") ? fixtures[url.replace("all", "open")] : fixtures[url]) ?? {}));
 				await flushMicrotasks();
 				if (label === "live") {
 					const nodeLeft = app.content.querySelectorAll("g").find((g) => g.getAttribute("data-node-id") === "left");
