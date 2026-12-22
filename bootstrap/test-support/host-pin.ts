@@ -1,20 +1,23 @@
 import type test from "node:test";
 
 /**
- * Return a copy of `env` pinned to `backend`, stripping `HC_TERMINAL_ID` when pinning to `"herdr"`
- * so ambient `hc` terminal variables cannot hijack Herdr-only test fixtures.
+ * Return a copy of `env` with ambient `HC_TERMINAL_ID` and `PI_BOOTSTRAP_HOST` cleared
+ * (so `HERDR_ENV` context selection stays under test), or explicitly pinned when `backend` is passed.
  */
-export function pinHostEnv(env: NodeJS.ProcessEnv, backend: "herdr" | "hc" = "herdr"): NodeJS.ProcessEnv {
-	const next: NodeJS.ProcessEnv = { ...env, PI_BOOTSTRAP_HOST: backend };
-	if (backend === "herdr") delete next.HC_TERMINAL_ID;
+export function pinHostEnv(env: NodeJS.ProcessEnv, backend?: "herdr" | "hc"): NodeJS.ProcessEnv {
+	const next: NodeJS.ProcessEnv = { ...env };
+	delete next.HC_TERMINAL_ID;
+	if (backend === undefined) delete next.PI_BOOTSTRAP_HOST;
+	else next.PI_BOOTSTRAP_HOST = backend;
 	return next;
 }
 
-function applyProcessHostPin(backend: "herdr" | "hc"): () => void {
+function applyProcessHostPin(backend?: "herdr" | "hc"): () => void {
 	const savedHost = process.env.PI_BOOTSTRAP_HOST;
 	const savedHcTerminalId = process.env.HC_TERMINAL_ID;
-	process.env.PI_BOOTSTRAP_HOST = backend;
-	if (backend === "herdr") delete process.env.HC_TERMINAL_ID;
+	delete process.env.HC_TERMINAL_ID;
+	if (backend === undefined) delete process.env.PI_BOOTSTRAP_HOST;
+	else process.env.PI_BOOTSTRAP_HOST = backend;
 	return () => {
 		if (savedHost === undefined) delete process.env.PI_BOOTSTRAP_HOST;
 		else process.env.PI_BOOTSTRAP_HOST = savedHost;
@@ -23,15 +26,15 @@ function applyProcessHostPin(backend: "herdr" | "hc"): () => void {
 	};
 }
 
-/** Pin `process.env` to `backend` for a single test and restore it in `t.after(...)`. */
-export function pinProcessHost(t: test.TestContext, backend: "herdr" | "hc" = "herdr"): void {
+/** Clear `HC_TERMINAL_ID` / `PI_BOOTSTRAP_HOST` (or pin `backend` when passed) for a single test and restore in `t.after(...)`. */
+export function pinProcessHost(t: test.TestContext, backend?: "herdr" | "hc"): void {
 	t.after(applyProcessHostPin(backend));
 }
 
-/** Pin `process.env` to `backend` for an entire `node:test` file via `before`/`after` hooks. */
+/** Clear `HC_TERMINAL_ID` / `PI_BOOTSTRAP_HOST` (or pin `backend` when passed) for an entire `node:test` file via `before`/`after`. */
 export function pinFileHost(
 	testModule: { before: typeof test.before; after: typeof test.after },
-	backend: "herdr" | "hc" = "herdr",
+	backend?: "herdr" | "hc",
 ): void {
 	let restore: (() => void) | undefined;
 	testModule.before(() => {

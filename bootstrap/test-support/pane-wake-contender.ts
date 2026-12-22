@@ -12,6 +12,10 @@ if (readyFile && goFile) {
 	while (!existsSync(goFile) && Date.now() < deadline) {
 		Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
 	}
+	if (!existsSync(goFile)) {
+		console.error(`pane-wake-contender timed out waiting for goFile: ${goFile}`);
+		process.exit(1);
+	}
 } else {
 	const targetMs = Number(startAt ?? "0");
 	while (Date.now() < targetMs) { /* align contenders to maximize race window */ }
