@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
@@ -13,11 +14,14 @@ import {
 	buildCheckoutHoldRow,
 	buildFactoryHoldRow,
 	buildInputRow,
+	buildRestartRow,
+	FACTORY_STORAGE_VERSION,
 	validateAttemptRow,
 	validateCheckoutHoldRow,
 	validateFactoryHoldRow,
 	validateInputRow,
 	validateManagedRunRow,
+	type RestartTrigger,
 	type StoredAttempt,
 	type StoredCheckoutHold,
 	type StoredFactoryHold,
@@ -30,21 +34,28 @@ import type { RecoveryDeps, RecoveryReport } from "../bootstrap/recovery.ts";
 import { pathEntryExists, type FactoryManagedInfo } from "../bootstrap/session-store.ts";
 import { errorMessage } from "../bootstrap/session-store.ts";
 import { authorityMatches, requireAuthority, type ManagerAuthority } from "./authority.ts";
+import { attemptHasExhaustionRequest } from "./requests.ts";
 import {
 	assertFactoryMutable,
 	assertLaunchStorageSchema,
 	assertNoSymlinkComponents,
 	assertPassiveDatabase,
+	countRestartsForInput,
 	decodeStoredAttemptRow,
 	decodeStoredAttemptWithRowId,
 	attachPassiveCoordInTransaction,
 	databaseExists,
 	digest,
+	ensureCurrentSchema,
+	hasPendingRestartForInput,
 	inspectCoordContinuityReadOnly,
+	loadFactoryVersionCatalog,
 	openPassiveDatabase,
 	openWritableWithCoord,
 	readAnchorFile,
 	requireVerifiedManager,
+	resolveBoundVersion,
+	schemaVersion,
 	selectAttemptRowsWithTokens,
 	selectCheckoutHold,
 	selectFactoryHold,
@@ -124,6 +135,12 @@ export type SettleRunResult = {
 	reason: string;
 	settlement?: AttemptSettlement;
 	retirement_diagnostics?: RetirementDiagnostic[];
+	restart_pending?: {
+		restart_id: string;
+		restart_seq: number;
+		max_restarts: number;
+		trigger: RestartTrigger;
+	};
 };
 
 export type CancelRunResult = {
@@ -889,6 +906,74 @@ export async function settleRun(ctx: SettlementContext, request: SettleRun): Pro
 		}).kept;
 		// A settled attempt can no longer act on any request: close what is still open so it is neither answered nor consumed later.
 		if (hasRequestTables(db)) fenceAttempt(db, attempt.attempt_id, observed.outcome === "cancelled" ? "cancelled" : observed.outcome === "failed" ? "failed" : "closed");
+		let restartPending: SettleRunResult["restart_pending"];
+		if (
+			(observed.outcome === "failed" || observed.outcome === "blocked")
+			&& observed.cancellation.intent === "none"
+			&& observed.evidence_unreadable !== true
+			&& observed.resume_risk.length === 0
+		) {
+			const settleVersion = schemaVersion(db);
+			const catalog = loadFactoryVersionCatalog(db, settleVersion, factoryRow, { strictHistory: false });
+			const bound = resolveBoundVersion(catalog, factoryRow, attempt.bound_version);
+			const maxRestarts = bound.definition?.restart?.max_restarts ?? 0;
+			if (
+				bound.definition
+				&& maxRestarts >= 1
+				&& !hasPendingRestartForInput(db, factoryId, attempt.input_id, settleVersion)
+				&& !attemptHasExhaustionRequest(db, path, bootstrap, attempt, bound.definition)
+			) {
+				const used = countRestartsForInput(db, factoryId, attempt.input_id, settleVersion);
+				if (used < maxRestarts) {
+					if (settleVersion < FACTORY_STORAGE_VERSION) {
+						ensureCurrentSchema(db);
+					}
+					const trigger: RestartTrigger = observed.outcome === "blocked" ? "run_blocked" : "run_failed";
+					const rawReason = observed.attention[0] ?? observed.execution_settlement.reason;
+					const reason = rawReason.length > 512 ? `${rawReason.slice(0, 509)}...` : rawReason;
+					const restartRow = buildRestartRow({
+						restart_id: `rst-${randomUUID()}`,
+						factory_id: factoryId,
+						input_id: attempt.input_id,
+						from_attempt_id: attempt.attempt_id,
+						restart_seq: used + 1,
+						max_restarts: maxRestarts,
+						trigger,
+						reason: reason || `run outcome is ${observed.outcome}`,
+						state: "pending",
+						launched_attempt_id: null,
+						created_at: nowIso,
+						updated_at: nowIso,
+					});
+					db.prepare(
+						`INSERT INTO factory_restarts (
+							restart_id, factory_id, input_id, from_attempt_id, restart_seq, max_restarts,
+							trigger, reason, state, launched_attempt_id, created_at, updated_at, record_digest
+						) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+					).run(
+						restartRow.restart_id,
+						restartRow.factory_id,
+						restartRow.input_id,
+						restartRow.from_attempt_id,
+						restartRow.restart_seq,
+						restartRow.max_restarts,
+						restartRow.trigger,
+						restartRow.reason,
+						restartRow.state,
+						restartRow.launched_attempt_id,
+						restartRow.created_at,
+						restartRow.updated_at,
+						restartRow.record_digest,
+					);
+					restartPending = {
+						restart_id: restartRow.restart_id,
+						restart_seq: restartRow.restart_seq,
+						max_restarts: restartRow.max_restarts,
+						trigger: restartRow.trigger,
+					};
+				}
+			}
+		}
 		request.assertAuthority?.();
 		if (!authorityMatches(manager, requireAuthority(request.authority))) throw new Error("Settlement authority changed before commit");
 		atLaunchCommit?.("settle_before_commit");
@@ -900,6 +985,7 @@ export async function settleRun(ctx: SettlementContext, request: SettleRun): Pro
 			reason: observed.execution_settlement.reason,
 			settlement: { ...observed, capacity_release: "released", settled_at: nowIso },
 			...(keptDiagnostics.length > 0 ? { retirement_diagnostics: keptDiagnostics } : {}),
+			...(restartPending ? { restart_pending: restartPending } : {}),
 		};
 	} catch (error) {
 		if (inTx) { try { db.exec("ROLLBACK"); } catch { /* already finished */ } }

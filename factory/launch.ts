@@ -17,12 +17,15 @@ import {
 	buildFactoryHoldRow,
 	buildInputRow,
 	buildManagedRunRow,
+	buildRestartRow,
+	FACTORY_STORAGE_VERSION,
 	isInputQueued,
 	validateAttemptRow,
 	type StoredAttempt,
 	type StoredFactory,
 	type StoredInput,
 	type StoredManagedRun,
+	type StoredRestart,
 } from "../bootstrap/factory-records.ts";
 import {
 	factoryRunPath,
@@ -69,6 +72,9 @@ import {
 	selectManagedRunByTaskId,
 	selectManagedRunsForCheckout,
 	selectManager,
+	selectPendingRestartForInput,
+	selectPendingRestartInputIds,
+	selectRestartedLinks,
 	selectState,
 	unmanagedFactoryError,
 	validateToken,
@@ -159,6 +165,8 @@ export async function launchOrRetryFactory(ctx: LaunchContext, request: Launch |
 				? selectAttemptsWithTokens(ro, factoryId, catalog.currentVersion)
 				: { attempts: [], tokenDigests: new Map<string, string | null>(), nonceDigests: new Map<string, string | null>(), checkoutKeys: new Map<string, string>() };
 			const factoryHold = version >= 4 ? selectFactoryHold(ro, factoryId) : undefined;
+			const pendingRestartInputIds = selectPendingRestartInputIds(ro, factoryId, version);
+			const restartedLinks = selectRestartedLinks(ro, factoryId, version);
 			// Retry is permitted only for the exact attempt whose durable takeover reconciliation fenced release.
 			let retryProofValid = false;
 			if (retryRequest) {
@@ -166,7 +174,7 @@ export async function launchOrRetryFactory(ctx: LaunchContext, request: Launch |
 				if (!priorRaw) throw new Error(`Retry prior attempt ${retryRequest.previous_attempt_id} is missing`);
 				const prior = verifyAttemptRow(priorRaw);
 				const retryInput = verifiedInputs.find(item => item.input_id === retryRequest.input_id);
-				if (prior.state !== "proven_not_released" || prior.release_authorized || prior.input_id !== retryRequest.input_id || prior.factory_id !== factoryId || !retryInput || retryInput.bound_version !== prior.bound_version || retryInput.disposition !== "launching" || verifiedInputs.some(item => isInputQueued(item) && item.queue_position < retryInput.queue_position)) throw new Error("Retry requires exact, durably proven non-release attempt and its unchanged FIFO input");
+				if (prior.state !== "proven_not_released" || prior.release_authorized || prior.input_id !== retryRequest.input_id || prior.factory_id !== factoryId || !retryInput || retryInput.bound_version !== prior.bound_version || retryInput.disposition !== "launching" || verifiedInputs.some(item => isInputQueued({ disposition: item.disposition, has_pending_restart: pendingRestartInputIds.has(item.input_id) }) && item.queue_position < retryInput.queue_position)) throw new Error("Retry requires exact, durably proven non-release attempt and its unchanged FIFO input");
 				const oldFactoryHold = selectFactoryHold(ro, factoryId);
 				const oldCheckoutHold = selectCheckoutHold(ro, prior.canonical_checkout);
 				if (!oldFactoryHold || oldFactoryHold.attempt_id !== prior.attempt_id || oldFactoryHold.input_id !== prior.input_id || oldFactoryHold.request_id !== prior.request_id || oldFactoryHold.task_id !== prior.task_id || oldFactoryHold.state !== "failed_before_release" || !oldCheckoutHold || oldCheckoutHold.attempt_id !== prior.attempt_id || oldCheckoutHold.input_id !== prior.input_id || oldCheckoutHold.request_id !== prior.request_id || oldCheckoutHold.task_id !== prior.task_id || oldCheckoutHold.factory_id !== factoryId || oldCheckoutHold.factory_db_path !== realpathSync(path) || oldCheckoutHold.canonical_checkout !== prior.canonical_checkout || oldCheckoutHold.checkout_key !== priorRaw.checkout_key || oldCheckoutHold.state !== "failed_before_release") throw new Error("Retry refused: exact durable holds for the proven prior attempt are missing or contradictory");
@@ -174,7 +182,7 @@ export async function launchOrRetryFactory(ctx: LaunchContext, request: Launch |
 				retryProofValid = true;
 			}
 			// Launch consumes FIFO head; retry consumes the exact original input/version without changing FIFO position.
-			const head = retryRequest ? verifiedInputs.find(item => item.input_id === retryRequest.input_id) : firstWaitingInput(verifiedInputs, attempts);
+			const head = retryRequest ? verifiedInputs.find(item => item.input_id === retryRequest.input_id) : firstWaitingInput(verifiedInputs, attempts, pendingRestartInputIds);
 			if (expectedHeadId !== undefined && head?.input_id !== expectedHeadId) throw new Error(`FIFO head changed before launch (expected ${expectedHeadId}, found ${head?.input_id ?? "none"})`);
 			const headBound = head ? resolveBoundVersion(catalog, factoryRow, head.bound_version) : undefined;
 			if (headBound?.error) throw new Error(headBound.error);
@@ -208,6 +216,8 @@ export async function launchOrRetryFactory(ctx: LaunchContext, request: Launch |
 				attemptTokenDigests: tokenDigests,
 				attemptNonceDigests: nonceDigests,
 				attemptCheckoutKeys: checkoutKeys,
+				pendingRestartInputIds,
+				restartedLinks,
 				factoryHold,
 				checkoutHold: coordEv.checkoutHold,
 				checkoutHoldConflictError: coordEv.checkoutHoldConflictError,
@@ -283,8 +293,10 @@ export async function launchOrRetryFactory(ctx: LaunchContext, request: Launch |
 				const catalog = loadFactoryVersionCatalog(db, 7, factoryRow, { strictHistory: false });
 				const verifiedInputs = verifyQueueCompleteness(factoryRow, inputs, state.last_input_position, catalog.currentVersion);
 				const { attempts: existingAttempts, tokenDigests: existingTokenDigests, nonceDigests: existingNonceDigests, checkoutKeys: existingCheckoutKeys } = selectAttemptsWithTokens(db, factoryId, catalog.currentVersion);
+				const reservePendingRestarts = selectPendingRestartInputIds(db, factoryId, FACTORY_STORAGE_VERSION);
+				const reserveRestartedLinks = selectRestartedLinks(db, factoryId, FACTORY_STORAGE_VERSION);
 				// Re-resolve the normal FIFO head or exact retry input inside the reservation transaction.
-				const reserveHead = retryRequest ? verifiedInputs.find(item => item.input_id === retryRequest.input_id) : firstWaitingInput(verifiedInputs, existingAttempts);
+				const reserveHead = retryRequest ? verifiedInputs.find(item => item.input_id === retryRequest.input_id) : firstWaitingInput(verifiedInputs, existingAttempts, reservePendingRestarts);
 				if (!reserveHead || reserveHead.input_id !== headInput.input_id) {
 					throw new Error(`FIFO head changed before reservation (${reserveHead?.input_id} !== ${headInput.input_id})`);
 				}
@@ -327,6 +339,8 @@ export async function launchOrRetryFactory(ctx: LaunchContext, request: Launch |
 					attemptTokenDigests: existingTokenDigests,
 					attemptNonceDigests: existingNonceDigests,
 					attemptCheckoutKeys: existingCheckoutKeys,
+					pendingRestartInputIds: reservePendingRestarts,
+					restartedLinks: reserveRestartedLinks,
 					factoryHold: existingFactoryHold,
 					checkoutHold: coordEv.checkoutHold,
 					checkoutHoldConflictError: coordEv.checkoutHoldConflictError,
@@ -352,7 +366,7 @@ export async function launchOrRetryFactory(ctx: LaunchContext, request: Launch |
 					const prior = verifyAttemptRow(priorRaw);
 					const oldF = selectFactoryHold(db, factoryId);
 					const oldC = selectCheckoutHold(db, prior.canonical_checkout);
-					if (prior.state !== "proven_not_released" || prior.release_authorized || prior.input_id !== retryRequest.input_id || prior.factory_id !== factoryId || prior.bound_version !== reserveHead.bound_version || prior.request_id !== oldF?.request_id || prior.request_id !== oldC?.request_id || prior.task_id !== oldF?.task_id || prior.task_id !== oldC?.task_id || prior.attempt_id !== oldF?.attempt_id || prior.attempt_id !== oldC?.attempt_id || oldF.input_id !== prior.input_id || oldF.state !== "failed_before_release" || oldC.input_id !== prior.input_id || oldC.state !== "failed_before_release" || oldC.factory_id !== factoryId || oldC.factory_db_path !== realpathSync(path) || oldC.canonical_checkout !== prior.canonical_checkout || oldC.checkout_key !== priorRaw.checkout_key || reserveHead.disposition !== "launching" || verifiedInputs.some(item => isInputQueued(item) && item.queue_position < reserveHead.queue_position)) throw new Error("Retry proof, FIFO position, or held identities changed before reservation");
+					if (prior.state !== "proven_not_released" || prior.release_authorized || prior.input_id !== retryRequest.input_id || prior.factory_id !== factoryId || prior.bound_version !== reserveHead.bound_version || prior.request_id !== oldF?.request_id || prior.request_id !== oldC?.request_id || prior.task_id !== oldF?.task_id || prior.task_id !== oldC?.task_id || prior.attempt_id !== oldF?.attempt_id || prior.attempt_id !== oldC?.attempt_id || oldF.input_id !== prior.input_id || oldF.state !== "failed_before_release" || oldC.input_id !== prior.input_id || oldC.state !== "failed_before_release" || oldC.factory_id !== factoryId || oldC.factory_db_path !== realpathSync(path) || oldC.canonical_checkout !== prior.canonical_checkout || oldC.checkout_key !== priorRaw.checkout_key || reserveHead.disposition !== "launching" || verifiedInputs.some(item => isInputQueued({ disposition: item.disposition, has_pending_restart: reservePendingRestarts.has(item.input_id) }) && item.queue_position < reserveHead.queue_position)) throw new Error("Retry proof, FIFO position, or held identities changed before reservation");
 					verifyHistoricalNonReleaseRun(priorRaw, factoryId, factoryRow.name, realpathSync(path), realpathSync(coordPath), bootstrap);
 					retryReservationValid = true;
 				}
@@ -365,6 +379,12 @@ export async function launchOrRetryFactory(ctx: LaunchContext, request: Launch |
 				const headRow = inputs.find(row => row.input_id === reserveHead!.input_id)!;
 				if (headRow.input_id !== headInput.input_id) {
 					throw new Error(`FIFO head changed before reservation (${headRow.input_id} !== ${headInput.input_id})`);
+				}
+				const pendingRestartRow: StoredRestart | undefined = !retryRequest && headRow.disposition === "settled"
+					? selectPendingRestartForInput(db, factoryId, headRow.input_id, FACTORY_STORAGE_VERSION)
+					: undefined;
+				if (!retryRequest && headRow.disposition === "settled" && !pendingRestartRow) {
+					throw new Error(`Pending restart for input ${headRow.input_id} is no longer available before reservation`);
 				}
 				const attemptId = `att-${randomUUID()}`;
 				const requestId = generateFactoryRequestId(factoryId, attemptId);
@@ -480,6 +500,28 @@ export async function launchOrRetryFactory(ctx: LaunchContext, request: Launch |
 					mRunRow.factory_db_path, mRunRow.input_id, mRunRow.attempt_id, mRunRow.canonical_checkout, mRunRow.checkout_key,
 					mRunRow.created_at, mRunRow.record_digest,
 				);
+
+				if (pendingRestartRow) {
+					const launchedRestart = buildRestartRow({
+						...pendingRestartRow,
+						state: "launched",
+						launched_attempt_id: attemptId,
+						updated_at: nowIso,
+					});
+					const restartUpdate = db.prepare(
+						`UPDATE factory_restarts SET state = ?, launched_attempt_id = ?, updated_at = ?, record_digest = ?
+						WHERE restart_id = ? AND state = 'pending' AND launched_attempt_id IS NULL`,
+					).run(
+						launchedRestart.state,
+						launchedRestart.launched_attempt_id,
+						launchedRestart.updated_at,
+						launchedRestart.record_digest,
+						pendingRestartRow.restart_id,
+					);
+					if (Number(restartUpdate.changes) !== 1) {
+						throw new Error(`Pending restart ${pendingRestartRow.restart_id} was already claimed before reservation commit`);
+					}
+				}
 
 				const commitAuth = requireAuthority(request.authority);
 				if (!authorityMatches(manager, commitAuth)) {

@@ -88,6 +88,7 @@ import {
 	FACTORY_RUNTIME_ASSUMPTIONS,
 	hasAcceptedInputs,
 	hasTable,
+	hasPendingRestartForInput,
 	inspectCoordContinuityReadOnly,
 	inspectPassiveRelease,
 	isFactoryStopped,
@@ -105,7 +106,9 @@ import {
 	selectManagedRunsForCheckoutKey,
 	selectManagedRunsForFactory,
 	selectManager,
+	selectPendingRestartInputIds,
 	selectPointer,
+	selectRestartedLinks,
 	selectState,
 	summarizeNodePolicies,
 	summary,
@@ -530,6 +533,8 @@ export type InspectLaunchEvidenceParams = {
 	attemptTokenDigests?: Map<string, string | null>;
 	attemptNonceDigests?: Map<string, string | null>;
 	attemptCheckoutKeys?: Map<string, string>;
+	pendingRestartInputIds?: ReadonlySet<string>;
+	restartedLinks?: ReadonlyMap<string, string>;
 	steeringByTask?: Map<string, SteeringProjection | undefined>;
 	factoryHold: StoredFactoryHold | undefined;
 	checkoutHold: StoredCheckoutHold | undefined;
@@ -569,6 +574,8 @@ export function inspectLaunchEvidenceDetail(params: InspectLaunchEvidenceParams)
 		attemptTokenDigests,
 		attemptNonceDigests,
 		attemptCheckoutKeys,
+		pendingRestartInputIds,
+		restartedLinks,
 		factoryHold,
 		checkoutHold,
 		checkoutHoldConflictError,
@@ -640,10 +647,13 @@ export function inspectLaunchEvidenceDetail(params: InspectLaunchEvidenceParams)
 			}));
 		const hasActiveHold = Boolean(
 			factoryHold?.attempt_id === attempt.attempt_id
-			|| factoryHold?.input_id === attempt.input_id
 			|| checkoutHold?.attempt_id === attempt.attempt_id
-			|| checkoutHold?.input_id === attempt.input_id
-			|| factoryCheckoutHolds.some(hold => hold.attempt_id === attempt.attempt_id || hold.input_id === attempt.input_id),
+			|| factoryCheckoutHolds.some(hold => hold.attempt_id === attempt.attempt_id)
+			|| ((!restartedLinks || restartedLinks.size === 0) && (
+				factoryHold?.input_id === attempt.input_id
+				|| checkoutHold?.input_id === attempt.input_id
+				|| factoryCheckoutHolds.some(hold => hold.input_id === attempt.input_id)
+			)),
 		);
 		const matchingRuns = new Map<string, StoredManagedRun>();
 		for (const r of [...managedRuns, ...checkoutManagedRuns]) {
@@ -673,6 +683,7 @@ export function inspectLaunchEvidenceDetail(params: InspectLaunchEvidenceParams)
 			expectedFactoryId: factory.factory_id,
 			expectedFactoryName: factory.name,
 			expectedStateDbPath: factoryDbPath,
+			restartedLinks,
 		});
 		return res.matched && res.ok;
 	};
@@ -1224,7 +1235,7 @@ export function inspectLaunchEvidenceDetail(params: InspectLaunchEvidenceParams)
 		return clearance_eligibility ? { ...attempt, clearance_eligibility } : attempt;
 	});
 
-	const queue_used = queueOccupancy(inputs, attempts);
+	const queue_used = queueOccupancy(inputs, attempts, pendingRestartInputIds);
 	const ownCheckoutHold = checkoutHold && checkoutHold.factory_id === factory.factory_id && checkoutHold.factory_db_path === factoryDbPath;
 	const factory_slot: CapacityView["factory_slot"] = uncertainty.length > 0 && (factoryHold || factoryCheckoutHolds.length > 0 || attempts.length > 0)
 		? "uncertain"
@@ -1301,7 +1312,7 @@ export function inspectLaunchEvidenceDetail(params: InspectLaunchEvidenceParams)
 	};
 
 	let head_status: HeadStatus;
-	const head = firstWaitingInput(inputs, attempts);
+	const head = firstWaitingInput(inputs, attempts, pendingRestartInputIds);
 	const headFields = head
 		? {
 			input_id: head.input_id,
@@ -1333,7 +1344,7 @@ export function inspectLaunchEvidenceDetail(params: InspectLaunchEvidenceParams)
 		};
 	} else if (!head) {
 		head_status = { eligible: false, blocking_kind: "empty", reason: "No queued input waiting to launch" };
-	} else if (head.disposition !== "queued") {
+	} else if (head.disposition !== "queued" && !(head.disposition === "settled" && pendingRestartInputIds?.has(head.input_id))) {
 		head_status = {
 			eligible: false,
 			...headFields,
@@ -1735,8 +1746,10 @@ export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: 
 			let stopped: boolean | undefined;
 			let controlError: string | undefined;
 			try { stopped = isFactoryStopped(db, factoryId, version); } catch (error) { controlError = errorMessage(error); }
+			const pendingRestartInputIds = selectPendingRestartInputIds(db, factoryId, version);
+			const restartedLinks = selectRestartedLinks(db, factoryId, version);
 			// Launch eligibility is evaluated against the head's bound version, never the current pointer.
-			const head = firstWaitingInput(verifiedQueue, attempts);
+			const head = firstWaitingInput(verifiedQueue, attempts, pendingRestartInputIds);
 			const headBound = head ? resolveBoundVersion(catalog, row, head.bound_version) : undefined;
 			const stand = standIn(headBound?.definition);
 			const launchTarget = stand.definition;
@@ -1796,6 +1809,8 @@ export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: 
 				attemptTokenDigests: tokenDigests,
 				attemptNonceDigests: nonceDigests,
 				attemptCheckoutKeys: checkoutKeys,
+				pendingRestartInputIds,
+				restartedLinks,
 				steeringByTask,
 				factoryHold,
 			});
@@ -1830,7 +1845,12 @@ export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: 
 			const attemptByInput = new Map(ev.attempts.map(a => [a.input_id, a]));
 			const queueWithAttempts = verifiedQueue.map(item => {
 				const att = attemptByInput.get(item.input_id);
-				return att ? { ...item, attempt: att } : item;
+				const pendingRestart = pendingRestartInputIds.has(item.input_id);
+				return {
+					...item,
+					...(pendingRestart ? { has_pending_restart: true } : {}),
+					...(att ? { attempt: att } : {}),
+				};
 			});
 			const steeringRuns = ev.attempts.filter(attempt => attempt.release_authorized).map(attempt => {
 				const steering = steeringByTask.has(attempt.task_id)
@@ -1922,6 +1942,8 @@ export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: 
 			throw new Error(`Receipt not found for factory ${factoryId} (${hasRef ? `reference "${lookupRef}"` : `input_id "${lookupId}"`})`);
 		}
 		const receipt = verifyInputRow(stored, maybeCatalog?.currentVersion);
+		const pendingRestart = hasPendingRestartForInput(db, factoryId, receipt.input_id, version);
+		const receiptWithRestart = pendingRestart ? { ...receipt, has_pending_restart: true } : receipt;
 		if (version >= 4) {
 			const attemptRow = db.prepare(
 				`SELECT attempt_id, factory_id, input_id, bound_version, request_id, task_id, canonical_checkout, checkout_key, state,
@@ -1938,7 +1960,7 @@ export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: 
 					})
 					: {};
 				return {
-					...receipt,
+					...receiptWithRestart,
 					...deletionFields,
 					attempt: {
 						...verifiedAttempt,
@@ -1948,7 +1970,7 @@ export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: 
 				};
 			}
 		}
-		return { ...receipt, ...deletionFields };
+		return { ...receiptWithRestart, ...deletionFields };
 	} catch (error) { throw readFailure(error); }
 	finally { db?.close(); }
 }

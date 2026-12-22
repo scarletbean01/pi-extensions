@@ -30,6 +30,7 @@ import {
 	ensureCurrentSchema,
 	formatDeletedFactoryError,
 	hasTable,
+	hasPendingRestartForInput,
 	openWritableDb,
 	schemaVersion,
 	selectDeletion,
@@ -175,9 +176,12 @@ export function recordInputOutcome(ctx: OutcomesContext, request: RecordOutcome)
 				validateInputRow(inputRow);
 
 				const disposition = inputRow.disposition as InputDisposition;
-				if (!isInputOutcomeEligible(inputRow)) {
+				const pendingRestart = hasPendingRestartForInput(db, factoryId, inputId, currentVersion);
+				if (!isInputOutcomeEligible({ disposition, has_pending_restart: pendingRestart })) {
 					throw new Error(
-						`Cannot record outcome for input ${inputId} in disposition "${disposition}": only settled or cleared inputs accept outcome records`,
+						pendingRestart
+							? `Cannot record outcome for input ${inputId} while a restart is pending`
+							: `Cannot record outcome for input ${inputId} in disposition "${disposition}": only settled or cleared inputs accept outcome records`,
 					);
 				}
 

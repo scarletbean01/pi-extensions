@@ -10,7 +10,7 @@ import type { InterventionChoice, InterventionPolicy } from "./intervention.ts";
 import type { RiskLaneAssessment } from "./lanes.ts";
 import type { ReviewPlan, RevisionCapacity, RevisionLimit } from "./review-loop.ts";
 import type { PlannedDecision } from "./decisions.ts";
-import { FACTORY_STORAGE_VERSION, MISSING_DELETION_TABLE_ERROR, MISSING_OUTCOME_TABLE_ERROR, sha256Hex, validateAttemptRow, validateFactoryVersionRow, type StoredAttempt, type StoredFactoryVersion } from "./factory-records.ts";
+import { FACTORY_STORAGE_VERSION, MISSING_DELETION_TABLE_ERROR, MISSING_OUTCOME_TABLE_ERROR, MISSING_RESTART_TABLE_ERROR, sha256Hex, validateAttemptRow, validateFactoryVersionRow, type StoredAttempt, type StoredFactoryVersion } from "./factory-records.ts";
 
 export type TerminationReason = "cancelled" | "failed" | "closed";
 export type RequestState = "pending" | "responded" | TerminationReason;
@@ -194,8 +194,11 @@ export function requestVersion(db: DatabaseSync): number {
 	if (version >= 13 && !db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'factory_deletions'").get()) {
 		throw new Error(MISSING_DELETION_TABLE_ERROR);
 	}
-	if (version >= FACTORY_STORAGE_VERSION && !db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'factory_input_outcomes'").get()) {
+	if (version >= 14 && !db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'factory_input_outcomes'").get()) {
 		throw new Error(MISSING_OUTCOME_TABLE_ERROR);
+	}
+	if (version >= FACTORY_STORAGE_VERSION && !db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'factory_restarts'").get()) {
+		throw new Error(MISSING_RESTART_TABLE_ERROR);
 	}
 	return version;
 }

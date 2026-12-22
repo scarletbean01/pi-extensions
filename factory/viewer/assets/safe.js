@@ -2014,9 +2014,11 @@
 
   const FINISHED_DISPOSITIONS = freezeSet(["settled", "cleared", "discarded"]);
 
-  /* Whether an admitted queue entry is finished. Kept in one place so a future server finality flag can replace this check cleanly. */
+  /* Whether an admitted queue entry is finished. Uses the server-projected finality flag when present. */
   function isFinishedEntry(entry) {
-    return Boolean(entry && typeof entry === "object" && FINISHED_DISPOSITIONS.has(entry.disposition));
+    if (!entry || typeof entry !== "object") return false;
+    if (typeof entry.is_final === "boolean") return entry.is_final;
+    return FINISHED_DISPOSITIONS.has(entry.disposition);
   }
 
   /* Splits the admitted inputs into what is still to run (queue order) and what finished (newest first). */

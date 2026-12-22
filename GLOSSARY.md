@@ -247,7 +247,7 @@ A durable management state that rejects new admissions and launch starts after a
 _Avoid_: Cancelled (for factory stop), paused run
 
 **Deleted factory**:
-A software factory a person has permanently retired. It leaves the default listing and refuses every action that would change it or its work, while its definition versions, receipts and run evidence stay inspectable. Its name stays reserved. It is only possible when the factory has no active work, no uncertainty, no pending requests, no pending constraint proposals and no queued inputs left to launch, and it is not reversible.
+A software factory a person has permanently retired. It leaves the default listing and refuses every action that would change it or its work, while its definition versions, receipts and run evidence stay inspectable. Its name stays reserved. It is only possible when the factory has no active work, no uncertainty, no pending requests, no pending constraint proposals, no pending **Restart** and no queued inputs left to launch, and it is not reversible.
 _Avoid_: Purged factory, stopped factory, archived factory
 
 **Discarded input**:
@@ -267,7 +267,7 @@ A human's recorded decision to release the capacity holds of a run whose release
 _Avoid_: Force release, unlock, reset
 
 **Outcome record**:
-A person's recorded statement, after an input has settled or been cleared, of what its change became: merged, reverted, abandoned, or an escaped defect. It is the quality half of factory telemetry and never changes settlement or the run's outcome. Settlement proves the run is no longer active; it does not say the change was good.
+A person's recorded statement, after an input has reached final settlement (with no pending **Restart**) or been cleared, of what its change became: merged, reverted, abandoned, or an escaped defect. It is the quality half of factory telemetry and never changes settlement or the run's outcome. Settlement proves the run is no longer active; it does not say the change was good.
 _Avoid_: Result, verdict, status
 
 **Metric tier**:

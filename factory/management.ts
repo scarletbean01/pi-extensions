@@ -45,6 +45,8 @@ import {
 	selectDeletion,
 	selectFactoryHold,
 	selectManager,
+	selectPendingRestartInputIds,
+	selectRestartedLinks,
 	selectState,
 	setFactoryStopped,
 	summary,
@@ -113,7 +115,9 @@ function collectDeleteBlockers(
 	try { proposals = listProposalRows(db, factoryId); }
 	catch (error) { proposalEvidenceError = errorMessage(error); }
 
-	const head = firstWaitingInput(verifiedInputs, attempts);
+	const pendingRestartInputIds = selectPendingRestartInputIds(db, factoryId, version);
+	const restartedLinks = selectRestartedLinks(db, factoryId, version);
+	const head = firstWaitingInput(verifiedInputs, attempts, pendingRestartInputIds);
 	const headBound = head ? resolveBoundVersion(catalog, factoryRow, head.bound_version) : undefined;
 	const newestEntry = [...catalog.definitionsByVersion.entries()].sort((a, b) => Number(b[0].slice(1)) - Number(a[0].slice(1)))[0];
 	const launchTarget = headBound?.definition ?? catalog.currentDefinition ?? newestEntry?.[1] ?? verifyStoredFactory(factoryRow);
@@ -152,6 +156,8 @@ function collectDeleteBlockers(
 		attemptTokenDigests: tokenDigests,
 		attemptNonceDigests: nonceDigests,
 		attemptCheckoutKeys: checkoutKeys,
+		pendingRestartInputIds,
+		restartedLinks,
 		factoryHold,
 		checkoutHold: coordEv.checkoutHold,
 		checkoutHoldConflictError: coordEv.checkoutHoldConflictError,
@@ -241,9 +247,9 @@ function collectDeleteBlockers(
 		);
 	}
 
-	const queuedInputs = waitingInputs(verifiedInputs, attempts);
+	const queuedInputs = waitingInputs(verifiedInputs, attempts, pendingRestartInputIds);
 	if (queuedInputs.length > 0) {
-		blockers.push(`queued input(s) eligible to launch: ${queuedInputs.map(i => `${i.reference} (${i.input_id}, ${i.disposition})`).join(", ")}`);
+		blockers.push(`queued input(s) eligible to launch: ${queuedInputs.map(i => pendingRestartInputIds.has(i.input_id) ? `${i.reference} (${i.input_id}, pending restart)` : `${i.reference} (${i.input_id}, ${i.disposition})`).join(", ")}`);
 	}
 	return { blockers, currentVersion: catalog.currentVersion ?? "v1" };
 }

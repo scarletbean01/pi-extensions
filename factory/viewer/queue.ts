@@ -95,7 +95,8 @@ export function queueSnapshot(
 			|| boundDamaged
 			|| missingAttemptForFinished;
 		const runOutcome = boundedRunOutcome(entry.attempt);
-		const endedAt = isInputFinal(entry) ? finishedAt(entry.attempt) : undefined;
+		const isFinal = isInputFinal(entry);
+		const endedAt = isFinal ? finishedAt(entry.attempt) : undefined;
 		return {
 			input_id: entry.input_id,
 			reference: entry.reference,
@@ -104,6 +105,7 @@ export function queueSnapshot(
 			...(boundDamaged ? { bound_version_evidence: "unavailable" as const } : {}),
 			disposition: entry.disposition,
 			disposition_explanation: DISPOSITION_EXPLANATIONS[entry.disposition],
+			is_final: isFinal,
 			uncertain,
 			accepted_at: entry.accepted_at,
 			...(runOutcome ? { run_outcome: runOutcome } : {}),
@@ -115,7 +117,7 @@ export function queueSnapshot(
 
 	const entries = filter === "all"
 		? allRows
-		: allRows.filter(row => row.uncertain || !isInputFinal(row));
+		: allRows.filter(row => row.uncertain || !row.is_final);
 
 	const anyUncertain = Boolean(
 		inspection.uncertainty.length

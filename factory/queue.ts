@@ -83,6 +83,7 @@ export interface QueueRowView {
 	accepted_at: string;
 	brief_preview: string;
 	uncertainty: string[] | null;
+	has_pending_restart?: boolean;
 }
 
 export interface QueueView {
@@ -160,6 +161,7 @@ export function buildQueueView(view: Inspection, openOnly = false): QueueView {
 			accepted_at: item.accepted_at,
 			brief_preview: sanitizeBriefPreview(item.brief),
 			uncertainty: attempt?.uncertainty?.length ? [...attempt.uncertainty] : null,
+			...(item.has_pending_restart ? { has_pending_restart: true } : {}),
 		};
 	});
 	const rows = openOnly ? allRows.filter(isOpenQueueRow) : allRows;

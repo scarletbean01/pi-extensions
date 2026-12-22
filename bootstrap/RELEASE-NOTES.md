@@ -1,3 +1,11 @@
+# Factory automatic restart of failed or blocked runs (`SQLite v15`)
+
+## What is new
+
+- **Opt-in `restart` setting on Factory definition versions:** A factory draft can set `restart: true` (default limit `1`), `restart: {}` (default limit `1`), or `restart: { max_restarts: 1 | 2 | 3 }`. Omitting `restart` (or setting `false`) leaves it off and omits it from the retained definition JSON so frozen digests stay unchanged. Out-of-range values are rejected at publish and update with a message naming the range `1 to 3`. Each input follows the version it was accepted under.
+- **Atomic pending restart and launch:** When a run settles cleanly with outcome `failed` or `blocked` (including a `partial` node feeding a `require_success` node) with no cancellation intent, no exhaustion request (failing closed if unreadable), no uncertainty, and remaining allowance, the settlement transaction writes a `pending` row in `factory_restarts`. The settled input stays non-final (`is_final: false` in the viewer queue snapshot), retains its queue position ahead of queued inputs, keeps occupying queue capacity, and blocks factory deletion and outcome recording until launched and resolved. On the next scheduler advance (or after resume if stopped), the factory launches a fresh **Run** with new attempt/request/task identities, new **Capacity holds**, and the operator's original brief unchanged, leaving the checkout as the previous run left it.
+- **Once-only & storage upgrade:** `factory_restarts` enforces uniqueness per `from_attempt_id`, `(factory_id, input_id, restart_seq)`, `launched_attempt_id`, and one `pending` row per input so repeated/concurrent scheduler advances and takeover launch at most one restart per failed run. `FACTORY_STORAGE_VERSION` moves from `14` to `15` on explicit write only; read-only paths do not migrate v14 stores, and older builds refuse v15 stores.
+
 # Common extensions
 
 ## What is new

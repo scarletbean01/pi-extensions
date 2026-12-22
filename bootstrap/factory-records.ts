@@ -5,12 +5,18 @@ export const QUEUED_DISPOSITIONS = new Set<string>(["queued", "blocked", "retrya
 export const VALID_DISPOSITIONS = new Set<string>(["queued", "launching", "running", "blocked", "retryable", "settled", "cleared", "discarded"]);
 const FINAL_DISPOSITIONS = new Set<string>(["settled", "cleared", "discarded"]);
 
+export interface InputFinalityRef {
+	disposition: string;
+	has_pending_restart?: boolean;
+}
+
 /**
  * Whether a **Factory input** is finished and retired from launch eligibility.
- * Single source of truth for input finality so a future change (such as a
- * `settled` input with a pending **Restart**) alters every reader from one place.
+ * Single source of truth for input finality: a `settled` input with a pending
+ * **Restart** is not final until that restart runs and resolves.
  */
-export function isInputFinal(input: Pick<StoredInput, "disposition">): boolean {
+export function isInputFinal(input: InputFinalityRef): boolean {
+	if (input.disposition === "settled" && input.has_pending_restart) return false;
 	return FINAL_DISPOSITIONS.has(input.disposition);
 }
 
@@ -18,7 +24,7 @@ export function isInputFinal(input: Pick<StoredInput, "disposition">): boolean {
  * Whether a **Factory input** may accept a post-settlement **Outcome record**
  * and count toward outcome coverage ("N settled, M with outcome").
  */
-export function isInputOutcomeEligible(input: Pick<StoredInput, "disposition">): boolean {
+export function isInputOutcomeEligible(input: InputFinalityRef): boolean {
 	return isInputFinal(input) && input.disposition !== "discarded";
 }
 
@@ -26,7 +32,7 @@ export function isInputOutcomeEligible(input: Pick<StoredInput, "disposition">):
  * Whether a **Factory input** is in a queued-family waiting state for head
  * selection, queue occupancy, or FIFO ordering checks.
  */
-export function isInputQueued(input: Pick<StoredInput, "disposition">): boolean {
+export function isInputQueued(input: InputFinalityRef): boolean {
 	return QUEUED_DISPOSITIONS.has(input.disposition)
 		|| (input.disposition === "settled" && !isInputFinal(input));
 }
@@ -35,13 +41,23 @@ export const CHECKOUT_KEY_PATTERN = /^dev:\d+:ino:\d+$/;
 export const VERSION_PATTERN = /^v([1-9]\d*)$/;
 export const MISSING_DELETION_TABLE_ERROR = "Factory deletion table is missing; restore the original evidence";
 export const MISSING_OUTCOME_TABLE_ERROR = "Factory input outcome table is missing; restore the original evidence";
+export const MISSING_RESTART_TABLE_ERROR = "Factory restart table is missing; restore the original evidence";
+export const RESTART_MIN_LIMIT = 1;
+export const RESTART_MAX_LIMIT = 3;
+export const DEFAULT_RESTART_LIMIT = 1;
+export const RESTART_TRIGGERS = ["run_failed", "run_blocked"] as const;
+export type RestartTrigger = (typeof RESTART_TRIGGERS)[number];
+export const RESTART_STATES = ["pending", "launched"] as const;
+export type RestartState = (typeof RESTART_STATES)[number];
+const VALID_RESTART_TRIGGERS = new Set<string>(RESTART_TRIGGERS);
+const VALID_RESTART_STATES = new Set<string>(RESTART_STATES);
 /**
- * Current factory SQLite storage version (v14): adds append-only `factory_input_outcomes`.
- * Batching rule: P2 takes exactly one `WorkerCompletion` bump (v10 in `bootstrap/session-store.ts`)
- * and one SQLite bump (v14 here), introduced together in ticket 01. No other P2 ticket may add
- * a `WorkerCompletion` or SQLite version bump.
+ * Current factory SQLite storage version (v15): adds `factory_restarts` for durable
+ * pending and launched **Restart** records linked to settled failed or blocked runs.
+ * v14 stores remain readable without migration on read-only paths and migrate forward
+ * to v15 on the first explicit write.
  */
-export const FACTORY_STORAGE_VERSION = 14 as const;
+export const FACTORY_STORAGE_VERSION = 15 as const;
 export const INPUT_OUTCOME_KINDS = ["merged", "reverted", "abandoned", "escaped-defect"] as const;
 export type InputOutcomeKind = (typeof INPUT_OUTCOME_KINDS)[number];
 
@@ -210,6 +226,30 @@ export interface StoredInputOutcome {
 	record_digest: string;
 }
 
+export interface StoredRestart {
+	restart_id: string;
+	factory_id: string;
+	input_id: string;
+	from_attempt_id: string;
+	restart_seq: number;
+	max_restarts: number;
+	trigger: RestartTrigger;
+	reason: string;
+	state: RestartState;
+	launched_attempt_id: string | null;
+	created_at: string;
+	updated_at: string;
+	record_digest: string;
+}
+
+export function isRestartTrigger(value: unknown): value is RestartTrigger {
+	return typeof value === "string" && VALID_RESTART_TRIGGERS.has(value);
+}
+
+export function isRestartState(value: unknown): value is RestartState {
+	return typeof value === "string" && VALID_RESTART_STATES.has(value);
+}
+
 const VALID_INPUT_OUTCOME_KINDS = new Set<string>(INPUT_OUTCOME_KINDS);
 
 export function isInputOutcomeKind(value: unknown): value is InputOutcomeKind {
@@ -363,6 +403,28 @@ export function inputOutcomeRecordDigest(row: Omit<StoredInputOutcome, "record_d
 		row.recorded_by,
 		row.seq,
 	]));
+}
+
+export function restartRecordDigest(row: Omit<StoredRestart, "record_digest">): string {
+	return sha256Hex(JSON.stringify([
+		"factory-restart-v1",
+		row.restart_id,
+		row.factory_id,
+		row.input_id,
+		row.from_attempt_id,
+		row.restart_seq,
+		row.max_restarts,
+		row.trigger,
+		row.reason,
+		row.state,
+		row.launched_attempt_id,
+		row.created_at,
+		row.updated_at,
+	]));
+}
+
+export function buildRestartRow(row: Omit<StoredRestart, "record_digest">): StoredRestart {
+	return { ...row, record_digest: restartRecordDigest(row) };
 }
 
 export function buildInputOutcomeRow(row: Omit<StoredInputOutcome, "record_digest">): StoredInputOutcome {
@@ -554,6 +616,44 @@ export function validateInputOutcomeRow(row: StoredInputOutcome): StoredInputOut
 		|| inputOutcomeRecordDigest(row) !== row.record_digest
 	) {
 		throw new Error(`Factory storage corruption detected for ${row.factory_id} input ${row.input_id}: outcome evidence mismatch`);
+	}
+	return row;
+}
+
+/** Validate persisted `factory_restarts` row invariants and digest. */
+export function validateRestartRow(row: StoredRestart): StoredRestart {
+	if (
+		typeof row.restart_id !== "string"
+		|| row.restart_id.length === 0
+		|| typeof row.factory_id !== "string"
+		|| row.factory_id.length === 0
+		|| typeof row.input_id !== "string"
+		|| row.input_id.length === 0
+		|| typeof row.from_attempt_id !== "string"
+		|| row.from_attempt_id.length === 0
+		|| !Number.isInteger(row.restart_seq)
+		|| row.restart_seq < RESTART_MIN_LIMIT
+		|| row.restart_seq > RESTART_MAX_LIMIT
+		|| !Number.isInteger(row.max_restarts)
+		|| row.max_restarts < RESTART_MIN_LIMIT
+		|| row.max_restarts > RESTART_MAX_LIMIT
+		|| row.restart_seq > row.max_restarts
+		|| !isRestartTrigger(row.trigger)
+		|| typeof row.reason !== "string"
+		|| row.reason.length === 0
+		|| !isRestartState(row.state)
+		|| (row.state === "pending" && row.launched_attempt_id !== null)
+		|| (row.state === "launched" && (typeof row.launched_attempt_id !== "string" || row.launched_attempt_id.length === 0))
+		|| typeof row.created_at !== "string"
+		|| row.created_at.length === 0
+		|| Number.isNaN(Date.parse(row.created_at))
+		|| typeof row.updated_at !== "string"
+		|| row.updated_at.length === 0
+		|| Number.isNaN(Date.parse(row.updated_at))
+		|| !SHA256_HEX.test(row.record_digest)
+		|| restartRecordDigest(row) !== row.record_digest
+	) {
+		throw new Error(`Factory storage corruption detected for ${row.factory_id} input ${row.input_id} restart ${row.restart_id}: restart evidence mismatch`);
 	}
 	return row;
 }

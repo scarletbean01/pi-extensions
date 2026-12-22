@@ -145,10 +145,36 @@ export interface InlinePersona {
 	color?: string;
 }
 
+export interface RestartPolicy {
+	max_restarts: 1 | 2 | 3;
+}
+
+export type DraftRestartPolicy = boolean | { max_restarts?: number };
+
+export function normalizeRestartPolicy(value: unknown, label = "Factory draft.restart"): RestartPolicy | undefined {
+	if (value === undefined || value === false) return undefined;
+	if (value === true) return { max_restarts: 1 };
+	if (!isRecord(value)) {
+		throw new Error(`${label} must be a boolean or an object with optional max_restarts in range 1 to 3`);
+	}
+	for (const key of Object.keys(value)) {
+		if (key !== "max_restarts") {
+			throw new Error(`${label}: unknown setting ${JSON.stringify(key)}`);
+		}
+	}
+	const rawMax = value.max_restarts;
+	if (rawMax === undefined) return { max_restarts: 1 };
+	if (typeof rawMax !== "number" || !Number.isInteger(rawMax) || rawMax < 1 || rawMax > 3) {
+		throw new Error(`${label}.max_restarts must be an integer from 1 to 3 (got ${JSON.stringify(rawMax)})`);
+	}
+	return { max_restarts: rawMax as 1 | 2 | 3 };
+}
+
 export interface GenerateRequest {
 	cleanup?: CleanupMode;
 	cleanup_settle_ms?: number;
 	max_total_attempts?: number;
+	restart?: DraftRestartPolicy;
 	topology: "chain" | "team" | "graph";
 	task: string;
 	goal?: string;
@@ -302,6 +328,7 @@ export interface RetainedFactoryDefinition {
 	max_total_attempts_source: DecisionPlan["max_total_attempts_source"];
 	write_scope_mode?: WriteScopeMode;
 	write_scope_mode_source?: WriteScopeModeSource;
+	restart?: RestartPolicy;
 	warnings?: string[];
 	agents: RetainedFactoryNode[];
 }
@@ -1767,6 +1794,7 @@ export function prepareFactoryDefinition(
 		throw new Error("Escalation fallback is only supported on direct runs; Factory publication rejects decision.fallback");
 	}
 	validateFirstAttempts(prepared);
+	const restart = normalizeRestartPolicy(request.restart);
 	const warnings = closedLanePlanningWarnings(prepared.nodes, decisionPlan?.decisions, lanes, { factoryManaged: true });
 	return {
 		topology: request.topology, request_form: form, workspace_strategy: WORKSPACE_STRATEGY,
@@ -1779,6 +1807,7 @@ export function prepareFactoryDefinition(
 		max_total_attempts_source: decisionPlan?.max_total_attempts_source ?? "built-in",
 		write_scope_mode: writeScope.mode,
 		write_scope_mode_source: writeScope.source,
+		...(restart ? { restart } : {}),
 		...(warnings.length ? { warnings } : {}),
 		agents: mapped.map<RetainedFactoryNode>(({ node, def, extensions, resolvedModel, isolation }) => {
 			if (node.kind === "command") {
@@ -1828,6 +1857,15 @@ export function prepareFromRetainedDefinition(
 	definition: RetainedFactoryDefinition,
 	options: { checkHerdrEnv?: boolean } = {},
 ): PreparedPlan {
+	if (definition.restart !== undefined) {
+		if (!isRecord(definition.restart) || Object.keys(definition.restart).some(key => key !== "max_restarts")) {
+			throw new Error("Retained factory restart policy is invalid; expected { max_restarts: 1..3 }");
+		}
+		const maxRestarts = definition.restart.max_restarts;
+		if (typeof maxRestarts !== "number" || !Number.isInteger(maxRestarts) || maxRestarts < 1 || maxRestarts > 3) {
+			throw new Error(`Retained factory restart.max_restarts must be an integer from 1 to 3 (got ${JSON.stringify(maxRestarts)})`);
+		}
+	}
 	if (process.platform === "win32") throw new Error("Bootstrap currently requires POSIX /bin/sh; Windows launching is not supported");
 	if (!definition || typeof definition !== "object" || Array.isArray(definition)) {
 		throw new Error("Invalid retained factory definition");

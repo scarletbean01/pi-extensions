@@ -1476,6 +1476,7 @@ test("Queue, Receipt, and Inspect pin exact field-set allowlists and share consi
 		"disposition",
 		"disposition_explanation",
 		"input_id",
+		"is_final",
 		"is_head",
 		"queue_position",
 		"receipt_snapshot_url",

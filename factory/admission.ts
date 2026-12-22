@@ -25,6 +25,7 @@ import {
 	requireVerifiedManager,
 	schemaVersion,
 	selectManager,
+	selectPendingRestartInputIds,
 	selectState,
 	unmanagedFactoryError,
 	validateToken,
@@ -101,21 +102,39 @@ export function verifyQueueCompleteness(identity: Identity, inputs: StoredInput[
 	return verified;
 }
 
-/** Active attempts are not waiting, except for a proven non-release that still needs explicit retry. */
-export function waitingInputs<T extends Pick<StoredInput, "input_id" | "disposition">>(inputs: readonly T[], attempts: readonly Pick<AttemptSummary, "input_id" | "state">[]): T[] {
+/** Active attempts are not waiting, except for a proven non-release that still needs explicit retry or a settled input with a pending Restart. */
+export function waitingInputs<T extends Pick<StoredInput, "input_id" | "disposition">>(
+	inputs: readonly T[],
+	attempts: readonly Pick<AttemptSummary, "input_id" | "state">[],
+	pendingRestartInputIds?: ReadonlySet<string>,
+): T[] {
 	const latestState = new Map(attempts.map(attempt => [attempt.input_id, attempt.state]));
-	return inputs.filter(input => isInputQueued(input) || (input.disposition === "launching" && latestState.get(input.input_id) === "proven_not_released"));
+	return inputs.filter(input =>
+		isInputQueued({ disposition: input.disposition, has_pending_restart: pendingRestartInputIds?.has(input.input_id) })
+		|| (input.disposition === "launching" && latestState.get(input.input_id) === "proven_not_released"),
+	);
 }
 
-/** The earliest waiting input keeps its place even if blocked or awaiting retry. */
-export function firstWaitingInput<T extends Pick<StoredInput, "input_id" | "disposition" | "queue_position">>(inputs: readonly T[], attempts: readonly Pick<AttemptSummary, "input_id" | "state">[]): T | undefined {
-	return waitingInputs(inputs, attempts).reduce<T | undefined>((head, input) => !head || input.queue_position < head.queue_position ? input : head, undefined);
+/** The earliest waiting input keeps its place even if blocked, awaiting retry, or pending a Restart. */
+export function firstWaitingInput<T extends Pick<StoredInput, "input_id" | "disposition" | "queue_position">>(
+	inputs: readonly T[],
+	attempts: readonly Pick<AttemptSummary, "input_id" | "state">[],
+	pendingRestartInputIds?: ReadonlySet<string>,
+): T | undefined {
+	return waitingInputs(inputs, attempts, pendingRestartInputIds).reduce<T | undefined>((head, input) => !head || input.queue_position < head.queue_position ? input : head, undefined);
 }
 
-export function queueOccupancy(inputs: readonly Pick<StoredInput, "input_id" | "disposition">[], attempts: readonly Pick<AttemptSummary, "input_id" | "state">[]): number {
+export function queueOccupancy(
+	inputs: readonly Pick<StoredInput, "input_id" | "disposition">[],
+	attempts: readonly Pick<AttemptSummary, "input_id" | "state">[],
+	pendingRestartInputIds?: ReadonlySet<string>,
+): number {
 	const latestState = new Map<string, string>();
 	for (const attempt of attempts) latestState.set(attempt.input_id, attempt.state);
-	return inputs.filter(input => isInputQueued(input) || (input.disposition === "launching" && ["reserved", "failed_before_release", "proven_not_released"].includes(latestState.get(input.input_id) ?? ""))).length;
+	return inputs.filter(input =>
+		isInputQueued({ disposition: input.disposition, has_pending_restart: pendingRestartInputIds?.has(input.input_id) })
+		|| (input.disposition === "launching" && ["reserved", "failed_before_release", "proven_not_released"].includes(latestState.get(input.input_id) ?? "")),
+	).length;
 }
 
 export function verifyQueueSummary(
@@ -142,10 +161,12 @@ export function admitInput(db: DatabaseSync, factoryRow: StoredFactory, state: S
 	const { factory_id, name } = factoryRow;
 	if (isFactoryStopped(db, factory_id)) throw new Error(`Factory "${name}" (${factory_id}) is stopped; explicitly resume it before admitting new work`);
 	verifyStoredFactory(factoryRow);
-	const currentVersion = loadFactoryVersionCatalog(db, schemaVersion(db), factoryRow, { strictHistory: false }).currentVersion;
+	const version = schemaVersion(db);
+	const currentVersion = loadFactoryVersionCatalog(db, version, factoryRow, { strictHistory: false }).currentVersion;
 	const rows = db.prepare("SELECT * FROM factory_inputs WHERE factory_id = ? ORDER BY queue_position ASC").all(factory_id).map(decodeStoredInputRow);
 	const verified = verifyQueueCompleteness(factoryRow, rows, state.last_input_position, currentVersion);
-	if (queueOccupancy(verified, selectAttemptsWithTokens(db, factory_id).attempts) >= MAX_QUEUED_INPUTS) {
+	const pendingRestarts = selectPendingRestartInputIds(db, factory_id, version);
+	if (queueOccupancy(verified, selectAttemptsWithTokens(db, factory_id).attempts, pendingRestarts) >= MAX_QUEUED_INPUTS) {
 		throw new Error(`Factory "${name}" (${factory_id}) queue is full (${MAX_QUEUED_INPUTS}/${MAX_QUEUED_INPUTS} queued inputs); no inputs were evicted`);
 	}
 	const row: Omit<StoredInput, "record_digest"> = {
@@ -276,8 +297,10 @@ export async function discardInput(ctx: AdmissionContext, request: DiscardInput)
 			let positionKind: "waiting" | "acceptance" = "acceptance";
 			try {
 				const earlier = db.prepare("SELECT input_id, disposition FROM factory_inputs WHERE factory_id = ? AND queue_position < ?").all(factoryId, targetReceipt.queue_position) as Pick<StoredInput, "input_id" | "disposition">[];
-				const attempts = schemaVersion(db) >= 4 ? selectAttemptsWithTokens(db, factoryId).attempts : [];
-				queuePosition = waitingInputs(earlier, attempts).length + 1;
+				const dbVersion = schemaVersion(db);
+				const attempts = dbVersion >= 4 ? selectAttemptsWithTokens(db, factoryId).attempts : [];
+				const pendingRestarts = selectPendingRestartInputIds(db, factoryId, dbVersion);
+				queuePosition = waitingInputs(earlier, attempts, pendingRestarts).length + 1;
 				positionKind = "waiting";
 			} catch { /* Display only: unrelated attempt evidence must not prevent discard of an intact queued input. */ }
 			target = Object.freeze({ factory_id: factoryId, input_id: inputId, reference: targetReceipt.reference, queue_position: queuePosition, queue_position_kind: positionKind, bound_version: targetReceipt.bound_version, consequences: "Retain this receipt permanently and remove this unstarted input from launch eligibility; this cannot cancel a started run." });

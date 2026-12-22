@@ -1,10 +1,10 @@
 import type { GenerateRequest } from "../bootstrap/lifecycle.ts";
-import { resolveInlinePersonas } from "../bootstrap/planning.ts";
+import { normalizeRestartPolicy, resolveInlinePersonas } from "../bootstrap/planning.ts";
 import { isRecord } from "../bootstrap/session-store.ts";
 
 // Unlike bootstrap_generate, a draft reaches the planner directly from JSON, not Pi's tool schema.
 // Reject unrecognized settings instead of publishing a definition that silently omits them.
-const PLAN_KEYS = "topology task goal acceptance_criteria constraints personas agents project_cwd workspace_strategy collaboration_mode failure_policy write_scope_mode coms_extension cleanup cleanup_settle_ms max_total_attempts ready_timeout_ms task_timeout_ms dependency_wait_timeout_ms liveness_timeout_ms cancel_grace_ms";
+const PLAN_KEYS = "topology task goal acceptance_criteria constraints personas agents project_cwd workspace_strategy collaboration_mode failure_policy write_scope_mode coms_extension cleanup cleanup_settle_ms max_total_attempts restart ready_timeout_ms task_timeout_ms dependency_wait_timeout_ms liveness_timeout_ms cancel_grace_ms";
 const AGENT_ONLY_SETTINGS = new Set(["persona", "name", "model", "thinking", "skills", "allowed_skills", "tools", "extensions", "context_files", "intervention"]);
 const COMMAND_ONLY_SETTINGS = new Set(["command", "args", "working_directory"]);
 const DELEGATE_ONLY_SETTINGS = new Set(["delegate"]);
@@ -27,6 +27,12 @@ export function validateDraftShape(draft: unknown): asserts draft is GenerateReq
 	const plan = settings(draft, PLAN_KEYS, "Factory draft");
 	if (plan.coms_extension !== undefined && (typeof plan.coms_extension !== "string" || !plan.coms_extension.trim())) {
 		throw new Error("coms_extension must be a non-empty path");
+	}
+	if (plan.restart !== undefined) {
+		if (typeof plan.restart !== "boolean") {
+			settings(plan.restart, "max_restarts", "Factory draft.restart");
+		}
+		normalizeRestartPolicy(plan.restart, "Factory draft.restart");
 	}
 	resolveInlinePersonas(plan.personas);
 	if (!Array.isArray(plan.agents)) throw new Error("Factory draft agents must be an array");

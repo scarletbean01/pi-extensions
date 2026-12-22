@@ -6,6 +6,7 @@ import {
 	FACTORY_STORAGE_VERSION,
 	MISSING_DELETION_TABLE_ERROR,
 	MISSING_OUTCOME_TABLE_ERROR,
+	MISSING_RESTART_TABLE_ERROR,
 	sha256Hex,
 	validateAttemptRow,
 	validateCheckoutHoldRow,
@@ -13,12 +14,14 @@ import {
 	validateFactoryVersionRow,
 	validateInputRow,
 	validateManagedRunRow,
+	validateRestartRow,
 	type StoredAttempt,
 	type StoredCheckoutHold,
 	type StoredFactoryHold,
 	type StoredFactoryVersion,
 	type StoredInput,
 	type StoredManagedRun,
+	type StoredRestart,
 } from "./factory-records.ts";
 import {
 	assertNoSymlinkPath,
@@ -349,6 +352,112 @@ function isOneAuthorized(value: number | boolean): boolean {
 	return value === 1 || value === true;
 }
 
+function loadValidatedRestartLinks(
+	db: DatabaseSync,
+	version: number,
+	factoryId: string,
+	inputId: string,
+): { ok: true; links: Map<string, string> } | { ok: false; reason: string } {
+	const links = new Map<string, string>();
+	if (version < FACTORY_STORAGE_VERSION) return { ok: true, links };
+	if (!db.prepare("SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND name = 'factory_restarts'").get()) {
+		return { ok: false, reason: MISSING_RESTART_TABLE_ERROR };
+	}
+	try {
+		const rows = db.prepare(
+			`SELECT restart_id, factory_id, input_id, from_attempt_id, restart_seq, max_restarts, trigger, reason,
+				state, launched_attempt_id, created_at, updated_at, record_digest
+			FROM main.factory_restarts WHERE factory_id = ? AND input_id = ? ORDER BY restart_seq ASC`,
+		).all(factoryId, inputId) as unknown as StoredRestart[];
+		for (const raw of rows) {
+			const row = validateRestartRow(raw);
+			if (row.state === "launched" && row.launched_attempt_id) {
+				links.set(row.from_attempt_id, row.launched_attempt_id);
+			}
+		}
+		return { ok: true, links };
+	} catch (error) {
+		return { ok: false, reason: errorMessage(error) };
+	}
+}
+
+function isValidRestartedSourceAttempt(
+	db: DatabaseSync,
+	version: number,
+	attempt: Pick<StoredAttempt, "attempt_id" | "factory_id" | "input_id" | "state">,
+	inputRow: Pick<StoredInput, "disposition">,
+): boolean {
+	if (attempt.state !== "settled" || version < FACTORY_STORAGE_VERSION) return false;
+	if (!["settled", "launching", "running", "cleared"].includes(inputRow.disposition)) return false;
+	if (!db.prepare("SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND name = 'factory_restarts'").get()) {
+		return false;
+	}
+	try {
+		const raw = db.prepare(
+			`SELECT restart_id, factory_id, input_id, from_attempt_id, restart_seq, max_restarts, trigger, reason,
+				state, launched_attempt_id, created_at, updated_at, record_digest
+			FROM main.factory_restarts WHERE from_attempt_id = ?`,
+		).get(attempt.attempt_id) as StoredRestart | undefined;
+		if (!raw) return false;
+		const row = validateRestartRow(raw);
+		if (row.factory_id !== attempt.factory_id || row.input_id !== attempt.input_id || row.state !== "launched" || !row.launched_attempt_id) {
+			return false;
+		}
+		const launched = db.prepare(
+			"SELECT factory_id, input_id FROM main.factory_attempts WHERE attempt_id = ?",
+		).get(row.launched_attempt_id) as { factory_id: string; input_id: string } | undefined;
+		return Boolean(launched && launched.factory_id === attempt.factory_id && launched.input_id === attempt.input_id);
+	} catch {
+		return false;
+	}
+}
+
+function tailDispositionMatches(tailState: string, disposition: string): boolean {
+	if (tailState === "settled" || tailState === "cleared") return disposition === tailState;
+	if (tailState === "released") return disposition === "running";
+	if (tailState === "reserved" || tailState === "failed_before_release" || tailState === "proven_not_released") return disposition === "launching";
+	return false;
+}
+
+function validRestartedTail(
+	siblings: readonly TerminallySupersededSiblingView[],
+	terminalIdx: number,
+	inputRow: { factory_id: string; bound_version: string; disposition: string },
+	expectedFactoryId: string,
+	boundVersion: string,
+	restartedLinks: ReadonlyMap<string, string> | undefined,
+): boolean {
+	if (terminalIdx === siblings.length - 1) {
+		return inputRow.disposition === siblings[terminalIdx]!.state;
+	}
+	if (!restartedLinks || restartedLinks.size === 0) return false;
+	let i = terminalIdx;
+	while (i < siblings.length - 1) {
+		const cur = siblings[i]!;
+		if (cur.factory_id !== expectedFactoryId || cur.bound_version !== boundVersion) return false;
+		if (cur.state === "settled") {
+			const launchedId = restartedLinks.get(cur.attempt_id);
+			if (!launchedId) return false;
+			if (!isOneAuthorized(cur.release_authorized) || !cur.has_terminal_record) return false;
+			const nextIdx = siblings.findIndex((item, idx) => idx > i && item.attempt_id === launchedId);
+			if (nextIdx < 0) return false;
+			// Any siblings between i and nextIdx cannot exist in a valid restart chain.
+			if (nextIdx !== i + 1) return false;
+			i = nextIdx;
+			continue;
+		}
+		if (cur.state === "proven_not_released" && isZeroAuthorized(cur.release_authorized)) {
+			i += 1;
+			continue;
+		}
+		return false;
+	}
+	const tail = siblings[siblings.length - 1]!;
+	return tail.factory_id === expectedFactoryId
+		&& tail.bound_version === boundVersion
+		&& tailDispositionMatches(tail.state, inputRow.disposition);
+}
+
 /**
  * Shared pure structural/invariant evaluator for a "terminally superseded non-release" attempt.
  * Both read-only inspection (`inspectLaunchEvidence`) and SQLite/release-gate checks
@@ -363,6 +472,7 @@ export function evaluateTerminallySupersededStructure(params: {
 	expectedFactoryId: string;
 	expectedFactoryName: string;
 	expectedStateDbPath: string;
+	restartedLinks?: ReadonlyMap<string, string>;
 }): { matched: false } | { matched: true; ok: true; managedRunPresent: boolean } | { matched: true; ok: false; reason: string } {
 	const {
 		attempt,
@@ -373,6 +483,7 @@ export function evaluateTerminallySupersededStructure(params: {
 		expectedFactoryId,
 		expectedFactoryName,
 		expectedStateDbPath,
+		restartedLinks,
 	} = params;
 	if (attempt.state !== "proven_not_released") {
 		return { matched: false };
@@ -403,7 +514,6 @@ export function evaluateTerminallySupersededStructure(params: {
 	const later = terminalIdx >= 0 ? siblings[terminalIdx] : undefined;
 	if (
 		!later
-		|| terminalIdx !== siblings.length - 1
 		|| siblings.slice(0, terminalIdx).some(item => item.state !== "proven_not_released" || !isZeroAuthorized(item.release_authorized))
 		|| later.factory_id !== expectedFactoryId
 		|| later.input_id !== attempt.input_id
@@ -417,11 +527,11 @@ export function evaluateTerminallySupersededStructure(params: {
 		|| !later.has_terminal_record
 		|| inputRow.factory_id !== expectedFactoryId
 		|| inputRow.bound_version !== attempt.bound_version
-		|| inputRow.disposition !== later.state
+		|| !validRestartedTail(siblings, terminalIdx, inputRow, expectedFactoryId, attempt.bound_version, restartedLinks)
 	) {
 		return { matched: true, ok: false, reason: `Superseded attempt ${attempt.attempt_id} conflicts with sibling attempt or input disposition "${inputRow.disposition}"` };
 	}
-	if (hasActiveHold) {
+	if (hasActiveHold && terminalIdx === siblings.length - 1) {
 		return { matched: true, ok: false, reason: `Superseded attempt ${attempt.attempt_id} still has an active capacity hold` };
 	}
 	if (matchingManagedRuns.length > 1) {
@@ -503,9 +613,18 @@ export function verifyTerminallySupersededNonReleaseAttempt(params: {
 			return { matched: true, ok: false, reason: errorMessage(error) };
 		}
 	}
+	const mainVersion = Number(db.prepare("PRAGMA main.user_version").get()?.user_version ?? 0);
+	const restartLinksResult = loadValidatedRestartLinks(db, mainVersion, meta.factory_id, meta.input_id);
+	if (!restartLinksResult.ok) {
+		return { matched: true, ok: false, reason: restartLinksResult.reason };
+	}
 	const hasActiveHold = Boolean(
-		db.prepare("SELECT 1 AS x FROM main.factory_holds WHERE attempt_id = ? OR input_id = ?").get(attempt.attempt_id, attempt.input_id)
-		|| db.prepare("SELECT 1 AS x FROM coord.checkout_holds WHERE attempt_id = ? OR (factory_id = ? AND input_id = ?)").get(attempt.attempt_id, meta.factory_id, attempt.input_id),
+		db.prepare("SELECT 1 AS x FROM main.factory_holds WHERE attempt_id = ?").get(attempt.attempt_id)
+		|| db.prepare("SELECT 1 AS x FROM coord.checkout_holds WHERE attempt_id = ?").get(attempt.attempt_id)
+		|| (restartLinksResult.links.size === 0 && (
+			db.prepare("SELECT 1 AS x FROM main.factory_holds WHERE input_id = ?").get(attempt.input_id)
+			|| db.prepare("SELECT 1 AS x FROM coord.checkout_holds WHERE factory_id = ? AND input_id = ?").get(meta.factory_id, attempt.input_id)
+		)),
 	);
 	const matchingManagedRuns = db.prepare(
 		`SELECT task_id, request_id_digest, factory_id, factory_name, factory_db_path, input_id, attempt_id, canonical_checkout, checkout_key, created_at, record_digest
@@ -520,6 +639,7 @@ export function verifyTerminallySupersededNonReleaseAttempt(params: {
 		expectedFactoryId: meta.factory_id,
 		expectedFactoryName: meta.factory_name,
 		expectedStateDbPath: meta.state_db_path,
+		restartedLinks: restartLinksResult.links,
 	});
 	if (!structural.matched || !structural.ok) {
 		return structural;
@@ -712,17 +832,20 @@ export function inspectFactoryReleaseState(params: {
 			db.exec("PRAGMA query_only = ON; BEGIN");
 			const version = db.prepare("PRAGMA main.user_version").get()?.user_version;
 			const coordVersion = db.prepare("PRAGMA coord.user_version").get()?.user_version;
-			if ((version !== 4 && version !== 5 && version !== 6 && version !== 7 && version !== 8 && version !== 9 && version !== 10 && version !== 11 && version !== 12 && version !== 13 && version !== FACTORY_STORAGE_VERSION) || coordVersion !== 2) {
+			if ((version !== 4 && version !== 5 && version !== 6 && version !== 7 && version !== 8 && version !== 9 && version !== 10 && version !== 11 && version !== 12 && version !== 13 && version !== 14 && version !== FACTORY_STORAGE_VERSION) || coordVersion !== 2) {
 				return fail(`Unsupported factory storage version (main=${version}, coord=${coordVersion})`);
 			}
-			if ((version === 12 || version === 13 || version === FACTORY_STORAGE_VERSION) && !db.prepare("SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND name = 'factory_constraint_proposals'").get()) {
+			if ((version === 12 || version === 13 || version === 14 || version === FACTORY_STORAGE_VERSION) && !db.prepare("SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND name = 'factory_constraint_proposals'").get()) {
 				return fail("Factory constraint proposal table is missing; restore the original evidence");
 			}
-			if ((version === 13 || version === FACTORY_STORAGE_VERSION) && !db.prepare("SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND name = 'factory_deletions'").get()) {
+			if ((version === 13 || version === 14 || version === FACTORY_STORAGE_VERSION) && !db.prepare("SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND name = 'factory_deletions'").get()) {
 				return fail(MISSING_DELETION_TABLE_ERROR);
 			}
-			if (version === FACTORY_STORAGE_VERSION && !db.prepare("SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND name = 'factory_input_outcomes'").get()) {
+			if ((version === 14 || version === FACTORY_STORAGE_VERSION) && !db.prepare("SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND name = 'factory_input_outcomes'").get()) {
 				return fail(MISSING_OUTCOME_TABLE_ERROR);
+			}
+			if (version === FACTORY_STORAGE_VERSION && !db.prepare("SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND name = 'factory_restarts'").get()) {
+				return fail(MISSING_RESTART_TABLE_ERROR);
 			}
 			const coordMeta = db.prepare("SELECT id, anchor_id, created_at, record_digest FROM coord.coord_meta WHERE id = 1").get() as
 				| { id: number; anchor_id: string; created_at: string; record_digest: string }
@@ -824,8 +947,10 @@ export function inspectFactoryReleaseState(params: {
 
 			// A settled or operator-cleared attempt no longer owns either hold: its release proof is the attempt, input and run association plus the release marker.
 			if (attempt.state === "settled" || attempt.state === "cleared") {
+				const dispositionOk = inputRow.disposition === attempt.state
+					|| isValidRestartedSourceAttempt(db, Number(version), attempt, inputRow);
 				if (
-					attempt.release_authorized !== 1 || inputRow.disposition !== attempt.state
+					attempt.release_authorized !== 1 || !dispositionOk
 					|| attempt.release_token_digest !== tokenDigest
 					|| !attempt.release_nonce_digest || !/^[a-f0-9]{64}$/.test(attempt.release_nonce_digest)
 				) return fail(`Contradictory settled or cleared state (attempt=${attempt.state}, input=${inputRow.disposition})`, attemptFailExtra);
