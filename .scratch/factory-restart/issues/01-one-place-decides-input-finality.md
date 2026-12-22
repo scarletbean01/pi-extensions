@@ -4,11 +4,11 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** done (e44f7c8; reviewed CLEAN by Claude Opus 5.6. Typecheck clean; deterministic suite 2620 pass, 0 fail, 4 opt-in live tests skipped)
 
-- [ ] Head selection, queue occupancy and capacity, receipts, inspect and attention items, metrics, outcome records and deletion preconditions all use the shared finality question.
-- [ ] No output, stored data or storage version changes. The existing factory tests pass without edits to their assertions.
-- [ ] A search for direct checks of the `settled` disposition leaves only ones that are about settlement itself, and each of those is listed in the ticket's notes.
+- [x] Head selection, queue occupancy and capacity, receipts, inspect and attention items, metrics, outcome records and deletion preconditions all use the shared finality question.
+- [x] No output, stored data or storage version changes. The existing factory tests pass without edits to their assertions.
+- [x] A search for direct checks of the `settled` disposition leaves only ones that are about settlement itself, and each of those is listed in the ticket's notes.
 
 ## Notes
 

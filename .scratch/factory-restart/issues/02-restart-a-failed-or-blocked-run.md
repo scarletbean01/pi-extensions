@@ -19,3 +19,11 @@
 - [ ] Storage moves past version 14 by explicit write only. Read-only commands do not migrate, and older builds refuse the new store.
 - [ ] Tests drive the factory operations and queue scheduler against a fake Herdr and real temporary databases. The factory docs are updated.
 - [ ] Every doc this ticket makes stale or incomplete is updated in the same change: the factory docs, `bootstrap/README.md`, `bootstrap/HOST.md` where the Host contract is touched, `bootstrap/RELEASE-NOTES.md` and `GLOSSARY.md`.
+
+## Notes from ticket 01's review
+
+See ticket 01's notes for the remaining direct `settled` checks. In addition:
+
+- Project finality in the viewer queue snapshot and switch `isFinishedEntry` in `factory/viewer/assets/safe.js` to it (`factory/viewer/summary.ts` runs the same script on the server).
+- `factory/admission.ts` (near line 278) selects only `input_id, disposition` and casts the row; if `isInputFinal` needs another field, the typechecker will not catch the missing column.
+- `factory/inspection.ts` (near line 1336) marks any head that is not `queued` as ineligible; a settled head with a pending Restart needs handling there.
