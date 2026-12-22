@@ -1016,9 +1016,19 @@ export default function (pi) {
 			};
 			const submittedViaCustom = await openBriefEditor(customSubmitCtx, "Title", "Help");
 
+			// Cursor movement must wrap the same text that is drawn: each control character takes one column.
+			let wrappedResult = "";
+			const wrapped = new RawBriefEditor(tui, theme, text => { wrappedResult = text; });
+			wrapped.handleInput("\\x1b[200~" + "\\x07".repeat(300) + "\\x1b[201~");
+			wrapped.render(120);
+			wrapped.handleInput("\\x1b[A");
+			wrapped.handleInput("U");
+			wrapped.handleInput("\\r");
+
 			ctx.ui.notify(JSON.stringify({
 				stockResult,
 				rawResult,
+				upCursorIndex: wrappedResult.indexOf("U"),
 				expectedRaw: "word" + pastedTail + "A\\nZ",
 				renderedJoined: renderedRows.join("\\n"),
 				cancelledResult: cancelledResult === undefined ? null : cancelledResult,
@@ -1069,6 +1079,7 @@ export default function (pi) {
 	assert.equal(withoutPiCursorMarkers.includes("\x07"), false, "rendered TUI rows must not contain raw BEL");
 	assert.equal(withoutPiCursorMarkers.includes("\x1b"), false, "rendered TUI rows must not contain raw pasted ESC");
 	assert.equal(withoutPiCursorMarkers.includes("\x7f"), false, "rendered TUI rows must not contain raw DEL");
+	assert.ok(parsed.upCursorIndex > 0 && parsed.upCursorIndex < 300, `Up must move one drawn row, got index ${parsed.upCursorIndex}`);
 	assert.equal(parsed.cancelledResult, null);
 	assert.equal(parsed.submittedViaCustom, "  \ta\r\nb  ");
 	assert.ok(parsed.injectedMatches > 0);
