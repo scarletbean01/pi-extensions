@@ -709,37 +709,188 @@ test("a Coms handoff waits behind another extension's queued steer and survives 
 	assert.equal(receiver.stderr(), "");
 });
 
-test("a Coms handoff held over a terminating tool result starts its own turn without an extra model call", { timeout: 25_000 }, async t => {
+/** Mimics the Bootstrap worker: completion ends the run, and every later run start is refused as already delivered. */
+function completingWorker(iso: IsolatedPiEnvironment, shutdown: boolean): string {
+	const path = join(iso.root, "completing-worker.ts");
+	writeFileSync(path, `export default function (pi) {
+	let delivered = false;
+	pi.registerTool({
+		name: "bootstrap_complete", label: "complete", description: "Record the result.", parameters: { type: "object", properties: {} },
+		execute: async (_id, _params, _signal, _update, ctx) => {
+			delivered = true;
+			${shutdown ? "ctx.shutdown();" : ""}
+			return { content: [{ type: "text", text: "recorded" }], details: {}, terminate: true };
+		},
+	});
+	pi.on("before_agent_start", async (_event, ctx) => { if (delivered) ctx.abort(); });
+}
+`);
+	return path;
+}
+
+test("Coms prompts held when a worker completes are answered by the completing run", { timeout: 25_000 }, async t => {
 	const first = gate();
 	const provider = await startScriptedProvider(async requestNumber => {
 		if (requestNumber === 0) {
 			await first.wait;
-			return { toolCall: { name: "finish", arguments: {} } };
+			return { toolCall: { name: "bootstrap_complete", arguments: {} } };
 		}
 		return { text: `Reply ${requestNumber}` };
 	});
 	t.after(async () => { first.open(); await provider.close(); });
 	const rig = await deliveryRig(t, provider.url);
-	const finishPath = join(rig.iso.root, "finish-tool.ts");
-	writeFileSync(finishPath, `export default function (pi) {
-	pi.registerTool({
-		name: "finish", label: "finish", description: "End the run.", parameters: { type: "object", properties: {} },
-		execute: async () => ({ content: [{ type: "text", text: "done" }], details: {}, terminate: true }),
-	});
-}
-`);
-	const receiver = await rig.start([finishPath]);
+	const receiver = await rig.start([completingWorker(rig.iso, true)]);
 
 	const initial = receiver.prompt("hold-turn", "Start an in-progress turn.");
 	await waitFor(() => provider.bodies().length === 1, "initial turn did not reach the provider");
-	await rig.send("held-handoff");
+	await rig.send("first-question");
+	await rig.send("second-question");
 	first.open();
 	await initial;
+	await receiver.group.closed;
 
-	await waitFor(() => rig.replies.length === 1, `held handoff was not delivered\n${receiver.stderr()}`);
-	assert.equal(rig.replies[0].response, "Reply 1");
-	assert.equal(provider.bodies().length, 2);
-	assert.equal(occurrences(provider.bodies()[1], "Handoff held-handoff"), 1);
+	assert.deepEqual(rig.replies.map(r => [r.msg_id, r.response, r.error]), [["first-question", "Reply 1", null], ["second-question", "Reply 2", null]]);
+	assert.equal(provider.bodies().length, 3);
+	assert.equal(receiver.stderr(), "");
+});
+
+test("a Coms prompt whose run a finished worker refuses is answered with an error, not an empty success", { timeout: 25_000 }, async t => {
+	const provider = await startScriptedProvider(requestNumber => requestNumber === 0
+		? { toolCall: { name: "bootstrap_complete", arguments: {} } }
+		: { text: "Unexpected." });
+	t.after(() => provider.close());
+	const rig = await deliveryRig(t, provider.url);
+	const receiver = await rig.start([completingWorker(rig.iso, false)]);
+	await receiver.prompt("complete", "Complete the task.");
+
+	await rig.send("late-question");
+	await waitFor(() => rig.replies.length === 1, `refused prompt got no reply\n${receiver.stderr()}`);
+	assert.equal(rig.replies[0].response, null);
+	assert.match(rig.replies[0].error, /before a reply was produced/);
+	assert.equal(provider.bodies().length, 1);
+	assert.equal(receiver.stderr(), "");
+});
+
+/** Start a run for one handoff and hold two more behind it. The held prompts' own model requests stay gated. */
+async function twoHeldPrompts(t: test.TestContext, iso = isolatedPiEnvironment()) {
+	const first = gate();
+	const held = gate();
+	const provider = await startScriptedProvider(async requestNumber => {
+		const body = provider.bodies()[requestNumber];
+		if (body.includes("Handoff second-handoff")) await held.wait;
+		else if (body.includes("Handoff first-handoff") && !body.includes("context summarization")) await first.wait;
+		return { text: `Reply ${requestNumber}` };
+	});
+	t.after(async () => { first.open(); held.open(); await provider.close(); });
+	const rig = await deliveryRig(t, provider.url, iso);
+	const receiver = await rig.start();
+	const arm = async () => {
+		const before = provider.bodies().length;
+		await rig.send("first-handoff");
+		await waitFor(() => provider.bodies().length === before + 1, "first handoff's turn did not reach the provider");
+		await rig.send("second-handoff");
+		await rig.send("third-handoff");
+	};
+	return { provider, rig, receiver, held, arm };
+}
+
+const rpcResponded = (stdout: string, id: string): boolean => stdout.split("\n").some(line => {
+	try {
+		const message = JSON.parse(line);
+		return message.type === "response" && message.id === id;
+	} catch { return false; }
+});
+
+for (const command of ["abort", "compact"]) {
+	test(`an RPC ${command} does not wait for the runs of held Coms prompts`, { timeout: 25_000 }, async t => {
+		const iso = isolatedPiEnvironment();
+		writeFileSync(join(iso.agentDir, "settings.json"), JSON.stringify({
+			defaultProjectTrust: "never", retry: { enabled: false }, compaction: { keepRecentTokens: 1 },
+		}), { mode: 0o600 });
+		const { provider, rig, receiver, held, arm } = await twoHeldPrompts(t, iso);
+		await receiver.prompt("history", "Earlier turn of history.");
+		await arm();
+
+		receiver.group.child.stdin.write(JSON.stringify({ id: "stop-1", type: command }) + "\n");
+		// The held prompts' model requests are still gated, so this can only arrive if nothing waits for them.
+		await waitFor(() => rpcResponded(receiver.stdout(), "stop-1"), `${command} waited for held prompts`);
+		held.open();
+
+		await waitFor(() => rig.replies.length === 3, `held prompts were not delivered after ${command}\n${receiver.stderr()}`);
+		assert.deepEqual(rig.replies.map(r => r.msg_id), ["first-handoff", "second-handoff", "third-handoff"]);
+		assert.equal(rig.replies[0].response, null);
+		assert.match(rig.replies[0].error, /aborted before a reply was produced/);
+		assert.ok(rig.replies.slice(1).every(r => r.error === null && /^Reply \d$/.test(r.response)));
+		assert.equal(occurrences(provider.bodies().at(-1)!, "Handoff third-handoff"), 1);
+		assert.equal(receiver.stderr(), "");
+	});
+}
+
+for (const command of ["new_session", "quit"]) {
+	test(`an RPC ${command} does not run held Coms prompts and tells their senders`, { timeout: 25_000 }, async t => {
+		const { provider, rig, receiver, arm } = await twoHeldPrompts(t);
+		// themeMap.ts sets the title 150 ms after session start with that session's ctx; replacing it sooner throws.
+		await delay(200);
+		await arm();
+
+		if (command === "quit") {
+			receiver.group.child.stdin.end();
+			await receiver.group.closed;
+		} else {
+			receiver.group.child.stdin.write(JSON.stringify({ id: "stop-1", type: command }) + "\n");
+			await waitFor(() => rpcResponded(receiver.stdout(), "stop-1"), `${command} waited for held prompts`);
+		}
+
+		await waitFor(() => rig.replies.length === 3, `senders were not told\n${receiver.stderr()}`);
+		for (const msgId of ["second-handoff", "third-handoff"]) {
+			const reply = rig.replies.find(r => r.msg_id === msgId);
+			assert.equal(reply.response, null);
+			assert.match(reply.error, /shut down before handling this prompt/);
+		}
+		await delay(600);
+		assert.equal(provider.bodies().length, 1, "a held prompt must not start a run on a session being left");
+		assert.equal(receiver.stderr(), "");
+	});
+}
+
+test("a Coms prompt that arrives while an aborted run is settling does not delay the abort", { timeout: 25_000 }, async t => {
+	const first = gate();
+	const late = gate();
+	const provider = await startScriptedProvider(async requestNumber => {
+		await (requestNumber === 0 ? first : late).wait;
+		return { text: `Reply ${requestNumber}` };
+	});
+	t.after(async () => { first.open(); late.open(); await provider.close(); });
+	const rig = await deliveryRig(t, provider.url);
+	const settlingPath = join(rig.iso.root, "settling");
+	const slowPath = join(rig.iso.root, "slow-settle.ts");
+	// Keeps agent_settled open until Coms has accepted the prompt sent during it.
+	writeFileSync(slowPath, `import { writeFileSync } from "node:fs";
+export default function (pi) {
+	let done = false;
+	pi.on("agent_settled", async (_event, ctx) => {
+		if (done) return;
+		done = true;
+		writeFileSync(${JSON.stringify(settlingPath)}, "");
+		while (!ctx.sessionManager.getEntries().some(e => e.customType === "coms-log" && e.data?.msg_id === "during-settle")) {
+			await new Promise(resolve => setTimeout(resolve, 5));
+		}
+	});
+}
+`);
+	const receiver = await rig.start([], [slowPath]);
+
+	await rig.send("first-handoff");
+	await waitFor(() => provider.bodies().length === 1, "first handoff's turn did not reach the provider");
+	receiver.group.child.stdin.write(JSON.stringify({ id: "stop-1", type: "abort" }) + "\n");
+	await waitFor(() => existsSync(settlingPath), "aborted run did not settle");
+	await rig.send("during-settle");
+	await waitFor(() => rpcResponded(receiver.stdout(), "stop-1"), "abort waited for a prompt that arrived while settling");
+	late.open();
+
+	await waitFor(() => rig.replies.length === 2, `prompt that arrived while settling was not delivered\n${receiver.stderr()}`);
+	assert.equal(rig.replies[1].msg_id, "during-settle");
+	assert.equal(rig.replies[1].response, "Reply 1");
 	assert.equal(receiver.stderr(), "");
 });
 

@@ -357,8 +357,9 @@ test("a Coms wake that arrives after the attempt was recorded as failed does not
 	const f = fixture(t);
 	await f.start();
 	await f.hooks.get("before_agent_start")!({ systemPrompt: "BASE" });
-	await f.hooks.get("agent_settled")!({ aborted: true }, f.context);
-	assert.match(readJson<any>(join(f.root, `${f.config.instance_id}.error.json`)).error, /aborted before recording a result/);
+	await f.hooks.get("agent_settled")!({ aborted: false }, f.context);
+	const failure = readJson<any>(join(f.root, `${f.config.instance_id}.error.json`)).error;
+	assert.match(failure, /settled without calling bootstrap_complete/);
 	assert.equal(f.aborts, 0);
 
 	const result = await f.hooks.get("before_agent_start")!({
@@ -367,6 +368,9 @@ test("a Coms wake that arrives after the attempt was recorded as failed does not
 	});
 	assert.equal(f.aborts, 1);
 	assert.equal(result, undefined);
+	// The refused run settles as aborted; that must not replace why the attempt actually failed.
+	await f.hooks.get("agent_settled")!({ aborted: true }, f.context);
+	assert.equal(readJson<any>(join(f.root, `${f.config.instance_id}.error.json`)).error, failure);
 });
 
 test("a Coms wake that arrives after the attempt was cancelled does not start a turn", async t => {

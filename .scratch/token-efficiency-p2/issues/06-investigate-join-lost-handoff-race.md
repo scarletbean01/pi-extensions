@@ -6,7 +6,7 @@ Spec: `../spec.md` (User Story 21; Testing Decisions: Seam 4).
 
 **Blocked by:** None. The former Pi blocker was worked around in `coms.ts` (see "Closing the gap").
 
-**Status:** done with exceptions — the trial-2 window and the run-startup and mid-run windows are fixed. One contrived window remains: an extension loaded after Coms queues its own steer or follow-up in the same `turn_end`, and that turn is then aborted.
+**Status:** done with exceptions — the trial-2 window and the run-startup and mid-run windows are fixed. One contrived window remains: an extension loaded after Coms queues its own steer or follow-up in the same `turn_end`, and that turn is then aborted. Slow handlers in other extensions are a second limit; see "Remaining limits".
 
 **Origin / attribution:** **Pre-existing; not introduced by `HEAD`.** The handoff is lost between Pi 1.10's agent session and `coms.ts`. `coms.ts` is byte-identical at `d1c82db`, `fff60de` and the fix base `ec8de0c`. The regression test reproduces the loss with no Bootstrap worker loaded: a minimal extension that aborts the first handoff's turn in `before_agent_start` is enough. All 3 `BEFORE` join transcripts show the same `inbound_prompt` → `aborted` → `outbound_response` sequence, with the window open for 26, 28 and 28 ms. `BEFORE`'s second handoff simply arrived after the window closed (37 ms to 1,036 ms later).
 
@@ -39,27 +39,31 @@ So a handoff already on Pi's queue still cannot be recovered without delivering 
 
 **Change (`coms.ts`).** While the session is busy, Coms keeps inbound prompts (`heldInbound`) and hands each to Pi exactly once:
 
-- At `turn_end` of a run's last turn (not aborted or failed, no tool calls, nothing else queued, per `ctx.hasPendingMessages()` and the boundary's `pendingMessages`). Pi then takes it as a follow-up of the same run, as before. One per turn, or all under `followUpMode: "all"` (read from settings).
-- Otherwise on `agent_settled`, one prompt per settle, as a new run.
-- A 250 ms poll of `ctx.isIdle()` covers cases that emit neither event (manual compaction, a run that fails to start).
+- At `turn_end` of a run's last turn (not aborted or failed; no tool calls, or every result set `terminate`; nothing else queued, per `ctx.hasPendingMessages()` and the boundary's `pendingMessages`). Pi then takes it as a follow-up of the same run. One per turn, or all under `followUpMode: "all"` (`pi.getSettings()`, or the settings files on older Pi).
+- Otherwise by a timer, 250 ms after the run settled, one prompt, as a new run. Nothing is handed over inside `agent_settled`: Pi awaits such a run before resolving `abort()`, and so before compaction, `/new` or quit.
+- The same timer covers cases that emit no settle event (manual compaction, a run that fails to start).
 
 This also covers TUI Esc: by its source, it calls `clearQueue()`, which discards custom follow-ups from Pi's queue (not exercised in a live TUI).
 
-**Worker guard (`bootstrap/worker.ts`).** Because held prompts now arrive right after an aborted run, a worker whose attempt was recorded as failed or cancelled now refuses the wake. Before, it would admit or start another turn.
+**Worker (`bootstrap/worker.ts`).** A worker whose attempt was recorded as failed or cancelled refuses the wake, and the refused run's settlement keeps the recorded failure reason.
 
-**Behavior changes.** A run that ends on a terminating tool result gets a held prompt in a new run (through `before_agent_start`) rather than as an in-run follow-up. Held prompts are lost on session shutdown, as queued ones were.
+**Behavior changes.**
 
-**Tests (`bootstrap/runtime-coms-reliability.test.ts`, real Pi 1.11.0 RPC).** Written first and seen to fail on the old code, except the terminating-tool regression guard and the residual-window test:
+- A run that is aborted or fails now starts a new run for a held prompt, about 250 ms after it settles. One abort does not wait for that run.
+- Held prompts are dropped on `/new`, `/resume`, `/fork`, `/reload` and quit, and at a worker's shutdown if its last turn could not take them. Coms now sends each sender an error for every unanswered prompt.
+- A prompt whose turn produced nothing (no assistant message, or aborted or failed with no text) is answered with an error instead of an empty success. This also applies to the prompt that was running when the user aborted.
+- A run that ends on terminating tool results takes a held prompt as its follow-up, as before this ticket.
 
-- "Coms handoffs queued before a mid-run abort are each delivered once in new turns" (replaces the old "logged as stranded" test)
-- "a Coms handoff that arrives while a run is starting survives that run's abort"
-- "a Coms handoff waits behind a queued human follow-up and survives that turn's abort"
-- "a Coms handoff waits behind another extension's queued steer and survives that turn's abort"
-- "a Coms handoff held over a terminating tool result starts its own turn without an extra model call"
-- "a Coms handoff held during manual compaction is delivered although no run ever settles"
-- "a handoff stranded by a steer queued behind Coms in the same turn_end is logged" (the residual window)
+**Tests (`bootstrap/runtime-coms-reliability.test.ts`, real Pi 1.11.0 RPC).** Each failed on the code before its fix, except the residual-window test:
 
-Worker guard: `bootstrap/worker.test.ts` "a Coms wake that arrives after the attempt was recorded as failed does not restart it" and "... was cancelled does not start a turn".
+- Delivery across aborts: "Coms handoffs queued before a mid-run abort are each delivered once in new turns", "... arrives while a run is starting survives that run's abort", "... waits behind a queued human follow-up ...", "... waits behind another extension's queued steer ...", "... held during manual compaction is delivered although no run ever settles".
+- Not blocking: "an RPC abort / compact does not wait for the runs of held Coms prompts", "an RPC new_session / quit does not run held Coms prompts and tells their senders", "a Coms prompt that arrives while an aborted run is settling does not delay the abort".
+- Worker completion: "Coms prompts held when a worker completes are answered by the completing run", "a Coms prompt whose run a finished worker refuses is answered with an error, not an empty success". Both use an extension that mimics the worker's delivered check.
+- Residual window: "a handoff stranded by a steer queued behind Coms in the same turn_end is logged".
+
+Worker: `bootstrap/worker.test.ts` "a Coms wake that arrives after the attempt was recorded as failed does not restart it" (also asserts the reason is kept) and "... was cancelled does not start a turn".
+
+**Remaining limits.** Besides the window in the status line: an `agent_settled` handler of another extension that runs for more than 250 ms can make an abort wait for a held prompt's run, and a `session_shutdown` handler that long can let a held prompt start a run on the session being left. Neither is tested.
 
 **Not verified:** Pi older than 1.11.0, a live TUI, and a live multi-agent run with a real model.
 

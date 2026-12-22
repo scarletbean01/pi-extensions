@@ -3812,7 +3812,8 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 			return;
 		}
 		if (!started || !admitted) return;
-		recordFailure(event.aborted ? "Worker was aborted before recording a result" : "Worker settled without calling bootstrap_complete");
+		// An earlier failure stands: a refused wake also settles without a result, and must not rewrite the reason.
+		if (!failureRecorded) recordFailure(event.aborted ? "Worker was aborted before recording a result" : "Worker settled without calling bootstrap_complete");
 		releaseSettledCheckoutObservation();
 		ctx.shutdown();
 	});
