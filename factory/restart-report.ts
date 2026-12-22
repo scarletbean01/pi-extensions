@@ -163,13 +163,22 @@ function buildRunArtifactMatcher(
 	observations: ReadonlyMap<string, ResolvedNodeObservation>,
 	projectCwd: string,
 ): ArtifactRedactionMatcher {
-	const allArtifacts = nodeOrder.flatMap(nodeId => {
+	const exact = new Set<string>();
+	const lower = new Set<string>();
+	for (const nodeId of nodeOrder) {
 		const obs = observations.get(nodeId);
-		return obs?.has_result && obs.result_record?.result.artifacts
-			? obs.result_record.result.artifacts
-			: [];
-	});
-	return compileArtifactRedactionMatcher(collectArtifactPathTokens(allArtifacts, projectCwd));
+		const artifacts = obs?.has_result ? obs.result_record?.result.artifacts : undefined;
+		if (!artifacts?.length) continue;
+		// Compile each artifact individually and merge into one matcher so neither the
+		// 20-artifact per-list cap (even within one node) nor the 512-token cap in
+		// `collectArtifactPathTokens` can drop any artifact path from the report.
+		for (const artifact of artifacts) {
+			const compiled = compileArtifactRedactionMatcher(collectArtifactPathTokens([artifact], projectCwd));
+			for (const token of compiled.exact) exact.add(token);
+			for (const token of compiled.lower) lower.add(token);
+		}
+	}
+	return { exact, lower };
 }
 
 function nodePriority(obs: ResolvedNodeObservation): number {

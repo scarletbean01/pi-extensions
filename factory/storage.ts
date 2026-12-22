@@ -1871,31 +1871,6 @@ export function lookupRestartReportForAttemptLaunch(
 	}
 }
 
-/**
- * Resolve the restart record (and its validated saved report, if present) whose report must be
- * delivered when launching a pending restart or manually retrying an unreleased restarted launch.
- */
-export function selectRestartReportForAttemptLaunch(
-	db: DatabaseSync,
-	factoryId: string,
-	inputId: string,
-	version: SchemaVer,
-	options: {
-		pendingRestart?: StoredRestart;
-		retryPriorAttemptId?: string;
-		attempts?: ReadonlyArray<{ attempt_id: string; state: string; task_id: string }>;
-	},
-): { restart: StoredRestart; report?: PreviousRunReport; fromTaskId?: string } | undefined {
-	const lookup = lookupRestartReportForAttemptLaunch(db, factoryId, inputId, version, options);
-	if (lookup.kind === "none") return undefined;
-	if (lookup.kind === "corrupt_saved") throw new Error(lookup.reason);
-	return {
-		restart: lookup.restart,
-		...(lookup.kind === "ok" ? { report: lookup.report } : {}),
-		...(lookup.fromTaskId ? { fromTaskId: lookup.fromTaskId } : {}),
-	};
-}
-
 const DELETION_TABLE_COLUMNS = [
 	"factory_id",
 	"deleted_at",

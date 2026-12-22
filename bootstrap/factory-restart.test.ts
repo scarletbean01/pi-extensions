@@ -1728,6 +1728,193 @@ test("T1: run-wide artifact matcher scrubs artifact paths across summary, why li
 	assert.match(rep, /Causes:\n  - build \(partial\): Half done, see \[redacted-path\] for rest/);
 });
 
+test("T1 round 2: artifact scrubbing bypasses per-list 20-artifact and run-wide 512-token caps across nodes and within one node", async t => {
+	await t.test("earlier_node_25_artifacts", async st => {
+		const draft = {
+			topology: "graph",
+			restart: true,
+			task: "Artifact cap 20+",
+			agents: [
+				{ node_id: "first", persona: "builder", sub_task: "First" },
+				{ node_id: "second", persona: "builder", sub_task: "Second" },
+				{ node_id: "verify", persona: "checker", depends_on: ["second"], dependency_policy: "require_success", sub_task: "Verify" },
+			],
+		};
+		const f = restartFixture(st, { personas: ["builder", "checker"], draft: { ...draft, project_cwd: "" } });
+		const fac = f.publish("art-25", { ...draft, project_cwd: f.cwd });
+		const auth = f.makeAuthority();
+		f.open()({ action: "resume", factory_id: fac.factory_id, authority: auth });
+		f.open()({ action: "submit", factory_id: fac.factory_id, reference: "in-1", brief: "Work", authority: auth });
+		const r1 = await f.open()({ action: "launch", factory_id: fac.factory_id, authority: auth });
+		const dir1 = join(f.cwd, ".pi", "agent-sessions", r1.task_id);
+		const m1 = readJson<BootstrapManifest>(join(dir1, "manifest.json"));
+		mkdirSync(join(f.cwd, "private"), { recursive: true });
+		const firstArts = Array.from({ length: 25 }, (_, i) => {
+			const p = `private/a${i}.txt`;
+			writeFileSync(join(f.cwd, p), "x");
+			return { type: "file", path: p, description: `art ${i}` };
+		});
+		writeFileSync(join(f.cwd, "private", "plan.txt"), "secret plan\n");
+
+		const firstW = workerFromConfig(st, join(dir1, `${m1.pane_manifest.find(e => e.node_id === "first")!.instance_id}.config.json`), { model: { provider: MODEL.provider, id: MODEL.id } });
+		const secondW = workerFromConfig(st, join(dir1, `${m1.pane_manifest.find(e => e.node_id === "second")!.instance_id}.config.json`), { model: { provider: MODEL.provider, id: MODEL.id } });
+		const verifyW = workerFromConfig(st, join(dir1, `${m1.pane_manifest.find(e => e.node_id === "verify")!.instance_id}.config.json`), { model: { provider: MODEL.provider, id: MODEL.id } });
+		await firstW.start();
+		await secondW.start();
+		await verifyW.start();
+		await firstW.beforeStart();
+		await firstW.complete({ status: "success", summary: "ok", detail: "d", artifacts: firstArts });
+		await secondW.beforeStart();
+		await secondW.complete({
+			status: "partial",
+			summary: "Half done, see private/plan.txt for rest",
+			detail: "d",
+			artifacts: [{ type: "file", path: "private/plan.txt", description: "plan" }],
+		});
+		await verifyW.beforeStart(notification(secondW, verifyW));
+		await verifyW.deliverFollowUps();
+
+		await f.open()({ action: "settle_run", factory_id: fac.factory_id, authority: auth });
+		const r2 = await f.open()({ action: "launch", factory_id: fac.factory_id, authority: auth });
+		const dir2 = join(f.cwd, ".pi", "agent-sessions", r2.task_id);
+		const entry2 = readJson<BootstrapManifest>(join(dir2, "manifest.json")).pane_manifest[0]!;
+		const inp2 = parseTaskInput(readJson<unknown>(taskInputPath(dir2, entry2.instance_id)), {
+			run_id: r2.task_id,
+			node_id: entry2.node_id,
+			persona_name: entry2.persona_name,
+			instance_id: entry2.instance_id,
+			attempt_id: entry2.attempt_id!,
+		});
+		const rep = inp2.brief.previous_run_report!.report_text;
+		assert.doesNotMatch(rep, /private\/plan\.txt/, `later node artifact path leaked:\n${rep}`);
+		assert.match(rep, /^Why it restarted: verify blocked:.*\[redacted-path\]/m);
+		assert.match(rep, /- second \(partial; reported partial\): Half done, see \[redacted-path\] for rest/);
+		assert.match(rep, /Causes:\n  - second \(partial\): Half done, see \[redacted-path\] for rest/);
+	});
+
+	await t.test("run_exceeds_512_tokens", async st => {
+		const earlierNodes = Array.from({ length: 10 }, (_, i) => `e${i}`);
+		const draft = {
+			topology: "graph",
+			restart: true,
+			task: "Artifact cap 512+",
+			agents: [
+				...earlierNodes.map(n => ({ node_id: n, persona: "builder", sub_task: n })),
+				{ node_id: "second", persona: "builder", sub_task: "Second" },
+				{ node_id: "verify", persona: "checker", depends_on: ["second"], dependency_policy: "require_success", sub_task: "Verify" },
+			],
+		};
+		const f = restartFixture(st, { personas: ["builder", "checker"], draft: { ...draft, project_cwd: "" } });
+		const fac = f.publish("art-512", { ...draft, project_cwd: f.cwd });
+		const auth = f.makeAuthority();
+		f.open()({ action: "resume", factory_id: fac.factory_id, authority: auth });
+		f.open()({ action: "submit", factory_id: fac.factory_id, reference: "in-1", brief: "Work", authority: auth });
+		const r1 = await f.open()({ action: "launch", factory_id: fac.factory_id, authority: auth });
+		const dir1 = join(f.cwd, ".pi", "agent-sessions", r1.task_id);
+		const m1 = readJson<BootstrapManifest>(join(dir1, "manifest.json"));
+
+		for (const n of earlierNodes) {
+			mkdirSync(join(f.cwd, "private", n), { recursive: true });
+			const arts = Array.from({ length: 20 }, (_, i) => {
+				const p = `private/${n}/a${i}.txt`;
+				writeFileSync(join(f.cwd, p), "x");
+				return { type: "file", path: p, description: `art ${i}` };
+			});
+			const w = workerFromConfig(st, join(dir1, `${m1.pane_manifest.find(e => e.node_id === n)!.instance_id}.config.json`), { model: { provider: MODEL.provider, id: MODEL.id } });
+			await w.start();
+			await w.beforeStart();
+			await w.complete({ status: "success", summary: "ok", detail: "d", artifacts: arts });
+		}
+		writeFileSync(join(f.cwd, "private", "plan.txt"), "secret plan\n");
+		const secondW = workerFromConfig(st, join(dir1, `${m1.pane_manifest.find(e => e.node_id === "second")!.instance_id}.config.json`), { model: { provider: MODEL.provider, id: MODEL.id } });
+		const verifyW = workerFromConfig(st, join(dir1, `${m1.pane_manifest.find(e => e.node_id === "verify")!.instance_id}.config.json`), { model: { provider: MODEL.provider, id: MODEL.id } });
+		await secondW.start();
+		await verifyW.start();
+		await secondW.beforeStart();
+		await secondW.complete({
+			status: "partial",
+			summary: "Half done, see private/plan.txt for rest",
+			detail: "d",
+			artifacts: [{ type: "file", path: "private/plan.txt", description: "plan" }],
+		});
+		await verifyW.beforeStart(notification(secondW, verifyW));
+		await verifyW.deliverFollowUps();
+
+		await f.open()({ action: "settle_run", factory_id: fac.factory_id, authority: auth });
+		const r2 = await f.open()({ action: "launch", factory_id: fac.factory_id, authority: auth });
+		const dir2 = join(f.cwd, ".pi", "agent-sessions", r2.task_id);
+		const entry2 = readJson<BootstrapManifest>(join(dir2, "manifest.json")).pane_manifest[0]!;
+		const inp2 = parseTaskInput(readJson<unknown>(taskInputPath(dir2, entry2.instance_id)), {
+			run_id: r2.task_id,
+			node_id: entry2.node_id,
+			persona_name: entry2.persona_name,
+			instance_id: entry2.instance_id,
+			attempt_id: entry2.attempt_id!,
+		});
+		const rep = inp2.brief.previous_run_report!.report_text;
+		assert.doesNotMatch(rep, /private\/plan\.txt/, `later node artifact path leaked past 512 tokens:\n${rep}`);
+		assert.match(rep, /^Why it restarted: verify blocked:.*\[redacted-path\]/m);
+		assert.match(rep, /- second \(partial; reported partial\): Half done, see \[redacted-path\] for rest/);
+		assert.match(rep, /Causes:\n  - second \(partial\): Half done, see \[redacted-path\] for rest/);
+	});
+
+	await t.test("single_node_25_artifacts", async st => {
+		const draft = {
+			topology: "graph",
+			restart: true,
+			task: "Single node 25 artifacts",
+			agents: [
+				{ node_id: "build", persona: "builder", sub_task: "Build" },
+				{ node_id: "verify", persona: "checker", depends_on: ["build"], dependency_policy: "require_success", sub_task: "Verify" },
+			],
+		};
+		const f = restartFixture(st, { personas: ["builder", "checker"], draft: { ...draft, project_cwd: "" } });
+		const fac = f.publish("art-single-25", { ...draft, project_cwd: f.cwd });
+		const auth = f.makeAuthority();
+		f.open()({ action: "resume", factory_id: fac.factory_id, authority: auth });
+		f.open()({ action: "submit", factory_id: fac.factory_id, reference: "in-1", brief: "Work", authority: auth });
+		const r1 = await f.open()({ action: "launch", factory_id: fac.factory_id, authority: auth });
+		const dir1 = join(f.cwd, ".pi", "agent-sessions", r1.task_id);
+		const m1 = readJson<BootstrapManifest>(join(dir1, "manifest.json"));
+		mkdirSync(join(f.cwd, "private"), { recursive: true });
+		const arts = Array.from({ length: 25 }, (_, i) => {
+			const p = i === 24 ? "private/late-25.txt" : `private/s${i}.txt`;
+			writeFileSync(join(f.cwd, p), "x");
+			return { type: "file", path: p, description: `art ${i}` };
+		});
+		const b = workerFromConfig(st, join(dir1, `${m1.pane_manifest.find(e => e.node_id === "build")!.instance_id}.config.json`), { model: { provider: MODEL.provider, id: MODEL.id } });
+		const v = workerFromConfig(st, join(dir1, `${m1.pane_manifest.find(e => e.node_id === "verify")!.instance_id}.config.json`), { model: { provider: MODEL.provider, id: MODEL.id } });
+		await b.start();
+		await v.start();
+		await b.beforeStart();
+		await b.complete({
+			status: "partial",
+			summary: "Half done, see private/late-25.txt for rest",
+			detail: "d",
+			artifacts: arts,
+		});
+		await v.beforeStart(notification(b, v));
+		await v.deliverFollowUps();
+
+		await f.open()({ action: "settle_run", factory_id: fac.factory_id, authority: auth });
+		const r2 = await f.open()({ action: "launch", factory_id: fac.factory_id, authority: auth });
+		const dir2 = join(f.cwd, ".pi", "agent-sessions", r2.task_id);
+		const entry2 = readJson<BootstrapManifest>(join(dir2, "manifest.json")).pane_manifest[0]!;
+		const inp2 = parseTaskInput(readJson<unknown>(taskInputPath(dir2, entry2.instance_id)), {
+			run_id: r2.task_id,
+			node_id: entry2.node_id,
+			persona_name: entry2.persona_name,
+			instance_id: entry2.instance_id,
+			attempt_id: entry2.attempt_id!,
+		});
+		const rep = inp2.brief.previous_run_report!.report_text;
+		assert.doesNotMatch(rep, /private\/late-25\.txt/, `25th artifact on same node leaked:\n${rep}`);
+		assert.match(rep, /^Why it restarted: verify blocked:.*\[redacted-path\]/m);
+		assert.match(rep, /- build \(partial; reported partial\): Half done, see \[redacted-path\] for rest/);
+		assert.match(rep, /Causes:\n  - build \(partial\): Half done, see \[redacted-path\] for rest/);
+	});
+});
+
 test("S2: manual retry of unreleased restarted launch proceeds with unavailable-report notice (corrupt row and legacy pruned session)", async t => {
 	for (const mode of ["corrupt_row", "legacy_pruned"] as const) {
 		await t.test(mode, async st => {
