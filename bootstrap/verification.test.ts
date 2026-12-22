@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import { verifyEvidence } from "./evidence.ts";
 import { BootstrapService, type ExecResult } from "./lifecycle.ts";
 import { atomicJson, readJson, readyPath, type WorkerConfig } from "./session-store.ts";
+import { pinHostEnv } from "./test-support/host-pin.ts";
 import {
 	captureSnapshot,
 	DEFAULT_SNAPSHOT_MAX_BYTES,
@@ -1046,7 +1047,7 @@ test("verification evaluation and status memoize snapshots per (realpath cwd, sc
 	const oldSec = Math.floor((Date.now() - 10_000) / 1000);
 	utimesSync(fileA, oldSec, oldSec);
 	const extensionDir = dirname(dirname(fileURLToPath(import.meta.url)));
-	const env = { ...process.env, HOME: homeDir, PATH: `${binDir}:${process.env.PATH ?? ""}`, PI_BOOTSTRAP_STATE_DIR: stateDir, HERDR_ENV: "1", HERDR_PANE_ID: "caller" };
+	const env = pinHostEnv({ ...process.env, HOME: homeDir, PATH: `${binDir}:${process.env.PATH ?? ""}`, PI_BOOTSTRAP_STATE_DIR: stateDir, HERDR_ENV: "1", HERDR_PANE_ID: "caller" });
 	const tabs: Array<{ tab_id: string; pane_id: string; terminal_id: string; label: string }> = [];
 	let seq = 0;
 	const exec = async (_cmd: string, args: string[]): Promise<ExecResult> => {

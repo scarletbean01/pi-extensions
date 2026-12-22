@@ -7,6 +7,8 @@ import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import test from "node:test";
+import { pinFileHost } from "./test-support/host-pin.ts";
+pinFileHost(test);
 import { fileURLToPath } from "node:url";
 import { atomicJson, readJson, readyPath, type WorkerConfig } from "./session-store.ts";
 import { directionProcess } from "./factory-requests.ts";

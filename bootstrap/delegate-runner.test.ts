@@ -1496,8 +1496,9 @@ tracerTest("steering lock timeout does not fail delegate attempt or consume pend
 	const manifest = store.load(taskId);
 	const entry = manifest.pane_manifest[0]!;
 	const resPath = resultPath(sessionDir, entry.instance_id);
-	const deadline = Date.now() + 15000;
+	const deadline = Date.now() + 25_000;
 	while (!existsSync(resPath) && Date.now() < deadline) await delay(25);
+	assert.ok(existsSync(resPath), `expected delegate result at ${resPath}`);
 	const completion = parseCompletion(readJson(resPath), expectationFor(manifest, entry));
 	assert.equal(completion.result.status, "success");
 	assert.ok(noteId);

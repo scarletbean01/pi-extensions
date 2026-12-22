@@ -14,6 +14,7 @@ import { BootstrapService, type ExecResult, type GenerateRequest } from "../life
 import { spawnGroup, type SpawnedGroup } from "../test-harness.ts";
 import { createManagerAuthority, factoryOperations, revokeManagerAuthority } from "../../factory/operations.ts";
 import { startViewer } from "../../factory/viewer/server.ts";
+import { pinHostEnv } from "./host-pin.ts";
 
 export interface ManualAcceptanceFixture {
 	root: string;
@@ -588,7 +589,7 @@ export async function createManualAcceptanceFixture(
 		}),
 	];
 	const betaGroup = spawnGroup(process.execPath, betaLaunchArgs, {
-		env: { ...process.env, PATH: bin, HOME: home, PI_FACTORY_COORDINATION_DIR: root },
+		env: pinHostEnv({ ...process.env, PATH: bin, HOME: home, PI_FACTORY_COORDINATION_DIR: root }),
 	});
 	activeGroup = betaGroup;
 	betaGroup.child.stdin.end("");

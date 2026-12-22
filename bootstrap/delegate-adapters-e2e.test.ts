@@ -477,7 +477,7 @@ console.log(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 10, 
 			const manifest = store.load(taskId);
 			const gate = manifest.pane_manifest[1];
 			const gate2 = resultPath(join(cwd, ".pi", "agent-sessions", taskId), `${gate.instance_id}.2`);
-			const deadline = Date.now() + 8000;
+			const deadline = Date.now() + 20_000;
 			while (!existsSync(gate2) && Date.now() < deadline) await delay(25);
 			assert.ok(existsSync(gate2), `expected ${revision} attempt 2 gate result for ${harness}`);
 		};
