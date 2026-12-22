@@ -21,6 +21,7 @@ import {
 	type FactoryKnowledgeSummary,
 	type LoadedFactoryKnowledge,
 } from "./knowledge.ts";
+import { previousRunReportsEqual } from "./restart-report.ts";
 import type { TaskInputRecord } from "./contracts.ts";
 import type { BootstrapManifest, WorkerConfig } from "./session-store.ts";
 
@@ -195,5 +196,20 @@ export function verifyLaunchTimeEvidenceAtAdmission(cfg: WorkerConfig, taskInput
 		verifyPinnedFactoryKnowledge(cfg.session_dir, cfg.factory_knowledge);
 	} else if (taskInput?.brief.factory_knowledge !== undefined) {
 		throw new Error("Unexpected brief.factory_knowledge in immutable task input");
+	}
+
+	if (cfg.previous_run_report !== undefined) {
+		if (!taskInput) {
+			throw new Error("Missing immutable task input for restarted run");
+		}
+		const pr = taskInput.brief.previous_run_report;
+		if (!pr) {
+			throw new Error("Immutable task input is missing brief.previous_run_report");
+		}
+		if (!previousRunReportsEqual(pr, cfg.previous_run_report)) {
+			throw new Error("Immutable task input brief.previous_run_report does not match worker config");
+		}
+	} else if (taskInput?.brief.previous_run_report !== undefined) {
+		throw new Error("Unexpected brief.previous_run_report in immutable task input");
 	}
 }

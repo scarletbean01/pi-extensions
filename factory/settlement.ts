@@ -14,6 +14,7 @@ import {
 	buildCheckoutHoldRow,
 	buildFactoryHoldRow,
 	buildInputRow,
+	buildRestartReportRow,
 	buildRestartRow,
 	FACTORY_STORAGE_VERSION,
 	RESTART_MAX_LIMIT,
@@ -39,6 +40,7 @@ import { pathEntryExists, type FactoryManagedInfo } from "../bootstrap/session-s
 import { errorMessage } from "../bootstrap/session-store.ts";
 import { authorityMatches, requireAuthority, type ManagerAuthority } from "./authority.ts";
 import { attemptHasExhaustionRequest } from "./requests.ts";
+import { buildPreviousRunReport, extractRestartObservedReason } from "./restart-report.ts";
 import {
 	assertFactoryMutable,
 	assertLaunchStorageSchema,
@@ -52,6 +54,7 @@ import {
 	databaseExists,
 	digest,
 	ensureCurrentSchema,
+	ensureRestartReportsTable,
 	hasPendingRestartForInput,
 	inspectCoordContinuityReadOnly,
 	openPassiveDatabase,
@@ -148,6 +151,7 @@ export type SettleRunResult = {
 		max_restarts: number;
 		trigger: RestartTrigger;
 	};
+	restart_unavailable_reason?: string;
 };
 
 export type CancelRunResult = {
@@ -202,9 +206,20 @@ export function assertOwnsBothHolds(
 
 const SETTLEMENT_PREFIX = "settlement:";
 
-export function encodeSettlement(obs: SettlementObservations, settledAt: string, holds: { factory_held_at: string; checkout_held_at: string }): string {
+export function encodeSettlement(
+	obs: SettlementObservations,
+	settledAt: string,
+	holds: { factory_held_at: string; checkout_held_at: string },
+	extra?: { restart_unavailable_reason?: string },
+): string {
 	// The hold rows are deleted on settlement; their history is kept here, inside the digest-protected attempt record.
-	return SETTLEMENT_PREFIX + JSON.stringify({ ...obs, capacity_release: "released", settled_at: settledAt, released_holds: holds });
+	return SETTLEMENT_PREFIX + JSON.stringify({
+		...obs,
+		capacity_release: "released",
+		settled_at: settledAt,
+		released_holds: holds,
+		...(extra?.restart_unavailable_reason ? { restart_unavailable_reason: extra.restart_unavailable_reason } : {}),
+	});
 }
 
 export function decodeSettlement(error: string | null): AttemptSettlement | undefined {
@@ -929,25 +944,15 @@ export async function settleRun(ctx: SettlementContext, request: SettleRun): Pro
 			return { settled: false, reason: `Execution is ${observed.execution_settlement.state}: ${observed.execution_settlement.reason}`, settlement: { ...observed, capacity_release: "held" } };
 		}
 		const nowIso = new Date().toISOString();
-		const next = buildAttemptRow({ ...attempt, state: "settled", error: encodeSettlement(observed, nowIso, { factory_held_at: fHold.held_at, checkout_held_at: cHold.held_at }), updated_at: nowIso });
-		db.prepare("UPDATE factory_attempts SET state = ?, error = ?, updated_at = ?, record_digest = ? WHERE attempt_id = ? AND state = 'released'").run(next.state, next.error, next.updated_at, next.record_digest, next.attempt_id);
-		const nextInput = buildInputRow({ ...inputRaw, disposition: "settled" });
-		db.prepare("UPDATE factory_inputs SET disposition = ?, record_digest = ? WHERE input_id = ?").run(nextInput.disposition, nextInput.record_digest, nextInput.input_id);
-		db.prepare("DELETE FROM factory_holds WHERE factory_id = ? AND attempt_id = ?").run(factoryId, attempt.attempt_id);
-		db.prepare("DELETE FROM coord.checkout_holds WHERE canonical_checkout = ? AND attempt_id = ?").run(attempt.canonical_checkout, attempt.attempt_id);
-		// The coordination association is retired with the holds so no other factory on this checkout reads it as an orphan; the attempt row keeps the history.
-		db.prepare("DELETE FROM coord.managed_runs WHERE task_id = ? AND attempt_id = ?").run(attempt.task_id, attempt.attempt_id);
-		const keptDiagnostics = retireSupersededNonReleaseManagedRuns(db, {
-			factoryId,
-			factoryName: factoryRow.name,
-			factoryDbPath: realpathSync(path),
-			coordDbPath: realpathSync(coordPath),
-			bootstrap,
-			inputId: attempt.input_id,
-		}).kept;
-		// A settled attempt can no longer act on any request: close what is still open so it is neither answered nor consumed later.
-		if (hasRequestTables(db)) fenceAttempt(db, attempt.attempt_id, observed.outcome === "cancelled" ? "cancelled" : observed.outcome === "failed" ? "failed" : "closed");
+		const canonicalFactoryDb = realpathSync(path);
+		const canonicalCoordDb = realpathSync(coordPath);
 		let restartPending: SettleRunResult["restart_pending"];
+		let restartUnavailableReason: string | undefined;
+		let plannedRestartInsert: {
+			restartRow: ReturnType<typeof buildRestartRow>;
+			reportRow: ReturnType<typeof buildRestartReportRow>;
+			needsSchemaUpgrade: boolean;
+		} | undefined;
 		if (
 			(observed.outcome === "failed" || observed.outcome === "blocked")
 			&& observed.cancellation.intent === "none"
@@ -965,54 +970,131 @@ export async function settleRun(ctx: SettlementContext, request: SettleRun): Pro
 			) {
 				const used = countRestartsForInput(db, factoryId, attempt.input_id, settleVersion);
 				if (used < maxRestarts) {
-					if (settleVersion < FACTORY_STORAGE_VERSION) {
-						ensureCurrentSchema(db);
-					}
+					const restartId = `rst-${randomUUID()}`;
 					const trigger: RestartTrigger = observed.outcome === "blocked" ? "run_blocked" : "run_failed";
-					const rawReason = observed.attention[0] ?? observed.execution_settlement.reason;
-					const reason = rawReason.length > 512 ? `${rawReason.slice(0, 509)}...` : rawReason;
-					const restartRow = buildRestartRow({
-						restart_id: `rst-${randomUUID()}`,
-						factory_id: factoryId,
-						input_id: attempt.input_id,
-						from_attempt_id: attempt.attempt_id,
-						restart_seq: used + 1,
-						max_restarts: maxRestarts,
-						trigger,
-						reason: reason || `run outcome is ${observed.outcome}`,
-						state: "pending",
-						launched_attempt_id: null,
-						created_at: nowIso,
-						updated_at: nowIso,
+					const rawReason = extractRestartObservedReason(observed);
+					const builtReport = buildPreviousRunReport({
+						factoryId,
+						inputId: attempt.input_id,
+						fromAttemptId: attempt.attempt_id,
+						fromTaskId: attempt.task_id,
+						boundVersion: attempt.bound_version,
+						canonicalCheckout: attempt.canonical_checkout,
+						factoryDbPath: canonicalFactoryDb,
+						coordDbPath: canonicalCoordDb,
+						definition: boundDefinition,
+						restartId,
+						restartSeq: used + 1,
+						maxRestarts,
+						outcome: observed.outcome,
+						observedReason: rawReason,
 					});
-					db.prepare(
-						`INSERT INTO factory_restarts (
-							restart_id, factory_id, input_id, from_attempt_id, restart_seq, max_restarts,
-							trigger, reason, state, launched_attempt_id, created_at, updated_at, record_digest
-						) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-					).run(
-						restartRow.restart_id,
-						restartRow.factory_id,
-						restartRow.input_id,
-						restartRow.from_attempt_id,
-						restartRow.restart_seq,
-						restartRow.max_restarts,
-						restartRow.trigger,
-						restartRow.reason,
-						restartRow.state,
-						restartRow.launched_attempt_id,
-						restartRow.created_at,
-						restartRow.updated_at,
-						restartRow.record_digest,
-					);
-					restartPending = {
-						restart_id: restartRow.restart_id,
-						restart_seq: restartRow.restart_seq,
-						max_restarts: restartRow.max_restarts,
-						trigger: restartRow.trigger,
-					};
+					if (!builtReport.ok) {
+						restartUnavailableReason = builtReport.reason;
+					} else {
+						const reason = rawReason.length > 512 ? `${rawReason.slice(0, 509)}...` : rawReason;
+						const restartRow = buildRestartRow({
+							restart_id: restartId,
+							factory_id: factoryId,
+							input_id: attempt.input_id,
+							from_attempt_id: attempt.attempt_id,
+							restart_seq: used + 1,
+							max_restarts: maxRestarts,
+							trigger,
+							reason: reason || `run outcome is ${observed.outcome}`,
+							state: "pending",
+							launched_attempt_id: null,
+							created_at: nowIso,
+							updated_at: nowIso,
+						});
+						const reportRow = buildRestartReportRow({
+							restart_id: restartRow.restart_id,
+							factory_id: factoryId,
+							input_id: attempt.input_id,
+							from_attempt_id: attempt.attempt_id,
+							from_task_id: attempt.task_id,
+							report_text: builtReport.report.report_text,
+							report_digest: builtReport.report.report_digest,
+							truncated: builtReport.report.truncated ? 1 : 0,
+							created_at: nowIso,
+						});
+						plannedRestartInsert = {
+							restartRow,
+							reportRow,
+							needsSchemaUpgrade: settleVersion < FACTORY_STORAGE_VERSION,
+						};
+					}
 				}
 			}
+		}
+		const settlementExtra = restartUnavailableReason ? { restart_unavailable_reason: restartUnavailableReason } : undefined;
+		const next = buildAttemptRow({ ...attempt, state: "settled", error: encodeSettlement(observed, nowIso, { factory_held_at: fHold.held_at, checkout_held_at: cHold.held_at }, settlementExtra), updated_at: nowIso });
+		db.prepare("UPDATE factory_attempts SET state = ?, error = ?, updated_at = ?, record_digest = ? WHERE attempt_id = ? AND state = 'released'").run(next.state, next.error, next.updated_at, next.record_digest, next.attempt_id);
+		const nextInput = buildInputRow({ ...inputRaw, disposition: "settled" });
+		db.prepare("UPDATE factory_inputs SET disposition = ?, record_digest = ? WHERE input_id = ?").run(nextInput.disposition, nextInput.record_digest, nextInput.input_id);
+		db.prepare("DELETE FROM factory_holds WHERE factory_id = ? AND attempt_id = ?").run(factoryId, attempt.attempt_id);
+		db.prepare("DELETE FROM coord.checkout_holds WHERE canonical_checkout = ? AND attempt_id = ?").run(attempt.canonical_checkout, attempt.attempt_id);
+		// The coordination association is retired with the holds so no other factory on this checkout reads it as an orphan; the attempt row keeps the history.
+		db.prepare("DELETE FROM coord.managed_runs WHERE task_id = ? AND attempt_id = ?").run(attempt.task_id, attempt.attempt_id);
+		const keptDiagnostics = retireSupersededNonReleaseManagedRuns(db, {
+			factoryId,
+			factoryName: factoryRow.name,
+			factoryDbPath: canonicalFactoryDb,
+			coordDbPath: canonicalCoordDb,
+			bootstrap,
+			inputId: attempt.input_id,
+		}).kept;
+		// A settled attempt can no longer act on any request: close what is still open so it is neither answered nor consumed later.
+		if (hasRequestTables(db)) fenceAttempt(db, attempt.attempt_id, observed.outcome === "cancelled" ? "cancelled" : observed.outcome === "failed" ? "failed" : "closed");
+		if (plannedRestartInsert) {
+			if (plannedRestartInsert.needsSchemaUpgrade) {
+				ensureCurrentSchema(db);
+			}
+			ensureRestartReportsTable(db);
+			const { restartRow, reportRow } = plannedRestartInsert;
+			db.prepare(
+				`INSERT INTO factory_restarts (
+					restart_id, factory_id, input_id, from_attempt_id, restart_seq, max_restarts,
+					trigger, reason, state, launched_attempt_id, created_at, updated_at, record_digest
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			).run(
+				restartRow.restart_id,
+				restartRow.factory_id,
+				restartRow.input_id,
+				restartRow.from_attempt_id,
+				restartRow.restart_seq,
+				restartRow.max_restarts,
+				restartRow.trigger,
+				restartRow.reason,
+				restartRow.state,
+				restartRow.launched_attempt_id,
+				restartRow.created_at,
+				restartRow.updated_at,
+				restartRow.record_digest,
+			);
+			db.prepare(
+				`INSERT INTO factory_restart_reports (
+					restart_id, factory_id, input_id, from_attempt_id, from_task_id,
+					report_text, report_digest, truncated, created_at, record_digest
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			).run(
+				reportRow.restart_id,
+				reportRow.factory_id,
+				reportRow.input_id,
+				reportRow.from_attempt_id,
+				reportRow.from_task_id,
+				reportRow.report_text,
+				reportRow.report_digest,
+				reportRow.truncated,
+				reportRow.created_at,
+				reportRow.record_digest,
+			);
+			restartPending = {
+				restart_id: restartRow.restart_id,
+				restart_seq: restartRow.restart_seq,
+				max_restarts: restartRow.max_restarts,
+				trigger: restartRow.trigger,
+			};
 		}
 		request.assertAuthority?.();
 		if (!authorityMatches(manager, requireAuthority(request.authority))) throw new Error("Settlement authority changed before commit");
@@ -1023,9 +1105,10 @@ export async function settleRun(ctx: SettlementContext, request: SettleRun): Pro
 		return {
 			settled: true,
 			reason: observed.execution_settlement.reason,
-			settlement: { ...observed, capacity_release: "released", settled_at: nowIso },
+			settlement: { ...observed, capacity_release: "released", settled_at: nowIso, ...(settlementExtra ?? {}) },
 			...(keptDiagnostics.length > 0 ? { retirement_diagnostics: keptDiagnostics } : {}),
 			...(restartPending ? { restart_pending: restartPending } : {}),
+			...(restartUnavailableReason ? { restart_unavailable_reason: restartUnavailableReason } : {}),
 		};
 	} catch (error) {
 		if (inTx) { try { db.exec("ROLLBACK"); } catch { /* already finished */ } }

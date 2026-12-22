@@ -242,6 +242,19 @@ export interface StoredRestart {
 	record_digest: string;
 }
 
+export interface StoredRestartReport {
+	restart_id: string;
+	factory_id: string;
+	input_id: string;
+	from_attempt_id: string;
+	from_task_id: string;
+	report_text: string;
+	report_digest: string;
+	truncated: number;
+	created_at: string;
+	record_digest: string;
+}
+
 export function isRestartTrigger(value: unknown): value is RestartTrigger {
 	return typeof value === "string" && VALID_RESTART_TRIGGERS.has(value);
 }
@@ -421,6 +434,25 @@ export function restartRecordDigest(row: Omit<StoredRestart, "record_digest">): 
 		row.created_at,
 		row.updated_at,
 	]));
+}
+
+export function restartReportRecordDigest(row: Omit<StoredRestartReport, "record_digest">): string {
+	return sha256Hex(JSON.stringify([
+		"factory-restart-report-v1",
+		row.restart_id,
+		row.factory_id,
+		row.input_id,
+		row.from_attempt_id,
+		row.from_task_id,
+		row.report_text,
+		row.report_digest,
+		row.truncated,
+		row.created_at,
+	]));
+}
+
+export function buildRestartReportRow(row: Omit<StoredRestartReport, "record_digest">): StoredRestartReport {
+	return { ...row, record_digest: restartReportRecordDigest(row) };
 }
 
 export function buildRestartRow(row: Omit<StoredRestart, "record_digest">): StoredRestart {
@@ -616,6 +648,35 @@ export function validateInputOutcomeRow(row: StoredInputOutcome): StoredInputOut
 		|| inputOutcomeRecordDigest(row) !== row.record_digest
 	) {
 		throw new Error(`Factory storage corruption detected for ${row.factory_id} input ${row.input_id}: outcome evidence mismatch`);
+	}
+	return row;
+}
+
+/** Validate persisted `factory_restart_reports` row invariants and digests. */
+export function validateRestartReportRow(row: StoredRestartReport): StoredRestartReport {
+	if (
+		typeof row.restart_id !== "string"
+		|| row.restart_id.length === 0
+		|| typeof row.factory_id !== "string"
+		|| row.factory_id.length === 0
+		|| typeof row.input_id !== "string"
+		|| row.input_id.length === 0
+		|| typeof row.from_attempt_id !== "string"
+		|| row.from_attempt_id.length === 0
+		|| typeof row.from_task_id !== "string"
+		|| row.from_task_id.length === 0
+		|| typeof row.report_text !== "string"
+		|| row.report_text.length === 0
+		|| !SHA256_HEX.test(row.report_digest)
+		|| sha256Hex(row.report_text) !== row.report_digest
+		|| (row.truncated !== 0 && row.truncated !== 1)
+		|| typeof row.created_at !== "string"
+		|| row.created_at.length === 0
+		|| Number.isNaN(Date.parse(row.created_at))
+		|| !SHA256_HEX.test(row.record_digest)
+		|| restartReportRecordDigest(row) !== row.record_digest
+	) {
+		throw new Error(`Factory storage corruption detected for ${row.factory_id} input ${row.input_id} restart ${row.restart_id}: restart report evidence mismatch`);
 	}
 	return row;
 }

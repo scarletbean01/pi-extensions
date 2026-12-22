@@ -11,6 +11,7 @@ import {
 	resolveCheckoutIdentity,
 } from "../bootstrap/factory-evidence.ts";
 import { reserveFactoryRunIndex } from "../bootstrap/factory-index.ts";
+import { previousRunReportsEqual, type PreviousRunReport } from "../bootstrap/restart-report.ts";
 import {
 	buildAttemptRow,
 	buildCheckoutHoldRow,
@@ -35,6 +36,7 @@ import {
 } from "../bootstrap/session-store.ts";
 import { firstWaitingInput, verifyQueueCompleteness } from "./admission.ts";
 import { authorityMatches, requireAuthority, type ManagerAuthority } from "./authority.ts";
+import { buildPreviousRunReport } from "./restart-report.ts";
 import {
 	attemptCheckoutKeysFor,
 	collectCheckoutEvidence,
@@ -75,6 +77,7 @@ import {
 	selectManager,
 	selectPendingRestartForInput,
 	selectPendingRestartInputIds,
+	selectRestartReportForAttemptLaunch,
 	selectRestartedLinks,
 	selectRestartRows,
 	selectState,
@@ -141,6 +144,7 @@ export async function launchOrRetryFactory(ctx: LaunchContext, request: Launch |
 	let preflightDefinition: Definition;
 	let preflightDefinitionDigest: string;
 	let headInput: InputReceipt;
+	let preflightPreviousRunReport: PreviousRunReport | undefined;
 	{
 		const { db: ro, hasCoord } = openPreflightConnection(path, coordPath);
 		try {
@@ -247,6 +251,45 @@ export async function launchOrRetryFactory(ctx: LaunchContext, request: Launch |
 				throw new Error(inspected.head_status.reason ?? "FIFO head is not eligible to launch");
 			}
 			request.assertAuthorityAndTrust?.(canonicalCheckout);
+			const inputAttempts = attempts.filter(a => a.input_id === head!.input_id);
+			const preflightPendingRestart = !retryRequest && head!.disposition === "settled"
+				? selectPendingRestartForInput(ro, factoryId, head!.input_id, version)
+				: undefined;
+			const resolvedRestart = selectRestartReportForAttemptLaunch(ro, factoryId, head!.input_id, version, {
+				...(preflightPendingRestart ? { pendingRestart: preflightPendingRestart } : {}),
+				...(retryRequest ? { retryPriorAttemptId: retryRequest.previous_attempt_id } : {}),
+				attempts: inputAttempts,
+			});
+			if (resolvedRestart) {
+				if (resolvedRestart.report) {
+					preflightPreviousRunReport = resolvedRestart.report;
+				} else {
+					const fromTaskId = resolvedRestart.fromTaskId;
+					if (!fromTaskId) {
+						throw new Error(`Cannot build previous run report for restart ${resolvedRestart.restart.restart_id}: source attempt is missing`);
+					}
+					const built = buildPreviousRunReport({
+						factoryId,
+						inputId: head!.input_id,
+						fromAttemptId: resolvedRestart.restart.from_attempt_id,
+						fromTaskId,
+						boundVersion: head!.bound_version,
+						canonicalCheckout,
+						factoryDbPath: canonicalFactoryDb,
+						coordDbPath: existsSync(coordPath) ? realpathSync(coordPath) : coordPath,
+						definition: headBound!.definition!,
+						restartId: resolvedRestart.restart.restart_id,
+						restartSeq: resolvedRestart.restart.restart_seq,
+						maxRestarts: resolvedRestart.restart.max_restarts,
+						outcome: resolvedRestart.restart.trigger === "run_blocked" ? "blocked" : "failed",
+						observedReason: resolvedRestart.restart.reason,
+					});
+					if (!built.ok) {
+						throw new Error(`Restart refused: ${built.reason}`);
+					}
+					preflightPreviousRunReport = built.report;
+				}
+			}
 			headInput = head!;
 			preflightDefinition = headBound!.definition!;
 			preflightDefinitionDigest = headBound!.raw!.digest;
@@ -267,6 +310,7 @@ export async function launchOrRetryFactory(ctx: LaunchContext, request: Launch |
 	const manifest = await bootstrap.launchFromDefinition({
 		definition: preflightDefinition,
 		submittedBrief: headInput.brief,
+		...(preflightPreviousRunReport !== undefined ? { previousRunReport: preflightPreviousRunReport } : {}),
 		signal: request.signal,
 		reserveAttempt: (_workspaceId, candidateTaskId) => {
 			const liveAuth = requireAuthority(request.authority);
@@ -387,6 +431,26 @@ export async function launchOrRetryFactory(ctx: LaunchContext, request: Launch |
 					: undefined;
 				if (!retryRequest && headRow.disposition === "settled" && !pendingRestartRow) {
 					throw new Error(`Pending restart for input ${headRow.input_id} is no longer available before reservation`);
+				}
+				const reserveInputAttempts = existingAttempts.filter(a => a.input_id === headRow.input_id);
+				const reserveRestartInfo = selectRestartReportForAttemptLaunch(db, factoryId, headRow.input_id, FACTORY_STORAGE_VERSION, {
+					...(pendingRestartRow ? { pendingRestart: pendingRestartRow } : {}),
+					...(retryRequest ? { retryPriorAttemptId: retryRequest.previous_attempt_id } : {}),
+					attempts: reserveInputAttempts,
+				});
+				if (preflightPreviousRunReport !== undefined) {
+					if (!reserveRestartInfo) {
+						throw new Error(`Previous run report changed before reservation (expected restart ${preflightPreviousRunReport.restart_id})`);
+					}
+					if (reserveRestartInfo.report) {
+						if (!previousRunReportsEqual(reserveRestartInfo.report, preflightPreviousRunReport)) {
+							throw new Error(`Previous run report changed between preflight and reservation for restart ${preflightPreviousRunReport.restart_id}`);
+						}
+					} else if (reserveRestartInfo.restart.restart_id !== preflightPreviousRunReport.restart_id) {
+						throw new Error(`Restart record changed between preflight and reservation (${reserveRestartInfo.restart.restart_id} !== ${preflightPreviousRunReport.restart_id})`);
+					}
+				} else if (reserveRestartInfo) {
+					throw new Error(`Unexpected restart record ${reserveRestartInfo.restart.restart_id} appeared before reservation`);
 				}
 				const attemptId = `att-${randomUUID()}`;
 				const requestId = generateFactoryRequestId(factoryId, attemptId);

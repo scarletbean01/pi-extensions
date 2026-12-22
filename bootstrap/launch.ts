@@ -23,6 +23,7 @@ import { executableOnPath, type Host, type HostPreflightResult } from "./host.ts
 import type { HostBackendName } from "./host-backend.ts";
 import { assertLaunchTimeEvidencePinned, launchTimeEvidenceFingerprintFields, summarizeLaunchTimeEvidence } from "./launch-evidence.ts";
 import { pinFactoryKnowledgeToSession } from "./knowledge.ts";
+import type { PreviousRunReport } from "./restart-report.ts";
 import { effectiveAllowedSkills, isProjectTrustedInStore, modelMatches } from "./model-utils.ts";
 import { WORKSPACE_STRATEGY } from "./ownership.ts";
 import { DEFAULT_WRITE_SCOPE_MODE } from "./write-scope.ts";
@@ -168,6 +169,7 @@ export interface ExecutePreparedLaunchParams extends PreparedLaunchData {
 	preflight?: HostPreflightResult;
 	factoryManaged?: FactoryManagedInfo;
 	submittedBrief?: string;
+	previousRunReport?: PreviousRunReport;
 	durableWrites?: boolean;
 	beforeRelease?: (manifest: BootstrapManifest, markReleaseCommitted?: () => void) => Record<string, unknown>;
 	signal?: AbortSignal;
@@ -747,6 +749,7 @@ export async function executePreparedLaunch(
 						...delegateEnvelope,
 						...(params.factoryManaged && node.intervention ? { intervention: node.intervention } : {}),
 						...(params.submittedBrief !== undefined ? { submitted_brief: params.submittedBrief } : {}),
+						...(params.previousRunReport !== undefined ? { previous_run_report: params.previousRunReport } : {}),
 						// Without a decision plan, scope worker lanes to delegates so their attempts stay exclusive/attributable without serializing parallel non-delegate siblings.
 						version: manifestVersion, ...(reviewPlan ? { review_plan: reviewPlan } : {}), ...((decisionPlan || node.kind === "delegate") && activeLanes ? { lanes: activeLanes } : {}), ...(learnedConstraints ? { learned_constraints: learnedConstraints } : {}), ...(factoryKnowledge ? { factory_knowledge: factoryKnowledge } : {}), task_id: taskId, token: manifest.token, session_dir: sessionDir, project_cwd: cwd,
 						coms_dir: deps.env.PI_COMS_DIR ?? join(deps.home, ".pi", "coms"), coms_project: manifest.coms_project,
@@ -794,6 +797,7 @@ export async function executePreparedLaunch(
 							...(learnedSummary !== undefined ? { learned_constraints: learnedSummary } : {}),
 							...(knowledgeSummary !== undefined ? { factory_knowledge: knowledgeSummary } : {}),
 							...(params.submittedBrief !== undefined ? { submitted_brief: params.submittedBrief } : {}),
+							...(params.previousRunReport !== undefined ? { previous_run_report: params.previousRunReport } : {}),
 						},
 						assignment: {
 							...(node.kind === "command" ? { kind: "command" as const, command: node.command!, args: node.args ?? [], working_directory: node.working_directory ?? cwd } : {}),
@@ -1089,6 +1093,7 @@ export async function launchFromPreparedDefinition(
 		prepared: PreparedPlan;
 		definition: RetainedFactoryDefinition;
 		submittedBrief: string;
+		previousRunReport?: PreviousRunReport;
 		signal?: AbortSignal;
 		update?: (manifest: BootstrapManifest) => void;
 		reserveAttempt: (workspaceId: string, candidateTaskId: string) => {
@@ -1114,6 +1119,7 @@ export async function launchFromPreparedDefinition(
 		v: "factory-v1",
 		factory_managed: reserved.factory_managed,
 		submitted_brief: options.submittedBrief,
+		...(options.previousRunReport !== undefined ? { previous_run_report: { restart_id: options.previousRunReport.restart_id, report_digest: options.previousRunReport.report_digest } } : {}),
 		definition: options.definition,
 		...launchTimeEvidenceFingerprintFields(prepared.launchEvidence),
 	})).digest("hex");
@@ -1129,6 +1135,7 @@ export async function launchFromPreparedDefinition(
 			preflight,
 			factoryManaged: reserved.factory_managed,
 			submittedBrief: options.submittedBrief,
+			...(options.previousRunReport !== undefined ? { previousRunReport: options.previousRunReport } : {}),
 			durableWrites: true,
 			artifactValidation: "publication",
 			hasExplicitCleanupPolicy: true,

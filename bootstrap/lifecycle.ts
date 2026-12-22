@@ -11,6 +11,7 @@ import { join } from "node:path";
 import { type CancelRecord } from "./cancellation.ts";
 import { type LearnedConstraintsSummary } from "./constraints.ts";
 import { type FactoryKnowledgeSummary } from "./knowledge.ts";
+import { type PreviousRunReport } from "./restart-report.ts";
 import { type NodeAttemptCount } from "./contracts.ts";
 import { type BoundDirectionDefinition, type DirectionReceiver, type DirectionRequestView, type DirectionRoutingView, type requestDecisionEvidence, type StoredRequest } from "./factory-requests.ts";
 import { type SettlementObservations } from "./factory-settlement.ts";
@@ -355,6 +356,7 @@ export class BootstrapService {
 	async launchFromDefinition(options: {
 		definition: RetainedFactoryDefinition;
 		submittedBrief: string;
+		previousRunReport?: PreviousRunReport;
 		signal?: AbortSignal;
 		update?: (manifest: BootstrapManifest) => void;
 		reserveAttempt: (workspaceId: string, candidateTaskId: string) => {
@@ -371,6 +373,7 @@ export class BootstrapService {
 			prepared,
 			definition: options.definition,
 			submittedBrief: options.submittedBrief,
+			...(options.previousRunReport !== undefined ? { previousRunReport: options.previousRunReport } : {}),
 			signal: options.signal,
 			update: options.update,
 			reserveAttempt: options.reserveAttempt,

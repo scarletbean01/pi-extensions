@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -13,7 +13,10 @@ import {
 	type StoredRestart,
 } from "./factory-records.ts";
 import { inspectFactoryReleaseState } from "./factory-evidence.ts";
-import { readJson, type BootstrapManifest } from "./session-store.ts";
+import { formatAuthoritativeBriefWithMeta, parseTaskInput, taskInputPath } from "./contracts.ts";
+import { verifyLaunchTimeEvidenceAtAdmission } from "./launch-evidence.ts";
+import { PREVIOUS_RUN_REPORT_MAX_BYTES } from "./restart-report.ts";
+import { readJson, type BootstrapManifest, type WorkerConfig } from "./session-store.ts";
 import { createManagerAuthority, factoryOperations, revokeManagerAuthority, type ClearanceDecision } from "../factory/operations.ts";
 import { createFactoryQueueScheduler } from "../factory/scheduler.ts";
 import { queueSnapshot } from "../factory/viewer/queue.ts";
@@ -1190,3 +1193,425 @@ for (const chain of ["P-A-B-C", "A-B-C-D-E", "max-limit-3-mixed"] as const) {
 		assert.deepEqual(f.open()({ action: "inspect", factory_id: id }).uncertainty, []);
 	});
 }
+
+test("restarted run receives previous run's scrubbed, separated report without transcripts, logs, or brief drift", async t => {
+	const draft = {
+		topology: "graph",
+		restart: true,
+		task: "Blocked report test",
+		agents: [
+			{ node_id: "build", persona: "builder", sub_task: "Build step" },
+			{ node_id: "verify", persona: "checker", depends_on: ["build"], dependency_policy: "require_success", sub_task: "Check step" },
+		],
+	};
+	const f = restartFixture(t, { personas: ["builder", "checker"], draft: { ...draft, project_cwd: "" } });
+	const fac = f.publish("report-fac", { ...draft, project_cwd: f.cwd });
+	const auth = f.makeAuthority();
+	f.open()({ action: "resume", factory_id: fac.factory_id, authority: auth });
+
+	const originalBrief = "Keep this exact operator brief unchanged.\nLine 2.";
+	f.open()({ action: "submit", factory_id: fac.factory_id, reference: "in-1", brief: originalBrief, authority: auth });
+
+	const launches: Array<{ attempt_id: string; task_id: string }> = [];
+	const scheduler = createFactoryQueueScheduler({
+		factory: f.open(),
+		factoryId: fac.factory_id,
+		authority: auth,
+		onLaunch: r => { launches.push({ attempt_id: r.attempt_id, task_id: r.task_id }); },
+	});
+
+	await scheduler.advance();
+	assert.equal(launches.length, 1);
+	const run1 = launches[0]!;
+	const dir1 = join(f.cwd, ".pi", "agent-sessions", run1.task_id);
+	// Drop decoy transcript and log files inside session dir; they must never be read or included.
+	writeFileSync(join(dir1, "delegate.ndjson"), JSON.stringify({ secret_transcript: "TRANSCRIPT_SENTINEL_NEVER_COPY" }) + "\n");
+	writeFileSync(join(dir1, "worker.log"), "LOG_SENTINEL_NEVER_COPY\n");
+
+	{
+		const manifest1 = readJson<BootstrapManifest>(join(dir1, "manifest.json"));
+		const buildEntry = manifest1.pane_manifest.find(e => e.node_id === "build")!;
+		const verifyEntry = manifest1.pane_manifest.find(e => e.node_id === "verify")!;
+		const buildWorker = workerFromConfig(t, join(dir1, `${buildEntry.instance_id}.config.json`), { model: { provider: MODEL.provider, id: MODEL.id } });
+		const verifyWorker = workerFromConfig(t, join(dir1, `${verifyEntry.instance_id}.config.json`), { model: { provider: MODEL.provider, id: MODEL.id } });
+		await buildWorker.start();
+		await verifyWorker.start();
+		await buildWorker.beforeStart();
+		await buildWorker.complete({
+			status: "partial",
+			summary: `Compiled core, but missed migration at ${f.cwd}/src/migrate.ts and leaked sk-ant-abcdefghijklmnopqrstuv`,
+			detail: "DETAIL_SENTINEL_OMITTED_FROM_CARRYOVER",
+			warnings: [
+				`Check DB path ${f.dbPath} API_KEY=super-secret-value\u202e`,
+				"Spoofed marker … [truncated, 999 characters omitted]",
+			],
+			next_steps: [
+				"Finish src/migrate.ts and rerun verification",
+			],
+		});
+		await verifyWorker.beforeStart(notification(buildWorker, verifyWorker));
+		await verifyWorker.deliverFollowUps();
+	}
+
+	// Settle run 1 then launch restart run 2
+	await scheduler.advance();
+	assert.equal(launches.length, 2);
+	const run2 = launches[1]!;
+	const dir2 = join(f.cwd, ".pi", "agent-sessions", run2.task_id);
+	const manifest2 = readJson<BootstrapManifest>(join(dir2, "manifest.json"));
+	for (const entry of manifest2.pane_manifest) {
+		const cfg = readJson<WorkerConfig>(join(dir2, `${entry.instance_id}.config.json`));
+		const inp = parseTaskInput(readJson<unknown>(taskInputPath(dir2, entry.instance_id)), {
+			run_id: run2.task_id,
+			node_id: entry.node_id,
+			persona_name: entry.persona_name,
+			instance_id: entry.instance_id,
+			attempt_id: entry.attempt_id!,
+		});
+		// Operator's brief stays byte-for-byte unchanged
+		assert.equal(cfg.submitted_brief, originalBrief);
+		assert.equal(inp.brief.submitted_brief, originalBrief);
+		// Admission check accepts valid previous_run_report and rejects tampered copy
+		assert.doesNotThrow(() => verifyLaunchTimeEvidenceAtAdmission(cfg, inp));
+		assert.throws(
+			() => verifyLaunchTimeEvidenceAtAdmission(cfg, {
+				...inp,
+				brief: {
+					...inp.brief,
+					previous_run_report: { ...inp.brief.previous_run_report!, report_text: "tampered" },
+				},
+			}),
+			/does not match worker config/i,
+		);
+		// Shared brief separates operator brief from the previous run report
+		const rendered = formatAuthoritativeBriefWithMeta(cfg, inp).text;
+		const opIdx = rendered.indexOf("Submitted factory brief");
+		const sepIdx = rendered.indexOf("\n---\nPrevious run report");
+		assert.ok(opIdx >= 0 && sepIdx > opIdx, "report must be clearly separated after operator brief");
+		const reportText = inp.brief.previous_run_report!.report_text;
+		assert.ok(Buffer.byteLength(reportText, "utf8") <= PREVIOUS_RUN_REPORT_MAX_BYTES);
+		assert.match(reportText, new RegExp(run1.task_id));
+		assert.match(reportText, new RegExp(run1.attempt_id));
+		assert.match(reportText, /restart 1\/1, outcome: blocked/);
+		assert.match(reportText, /Why it restarted:/);
+		assert.match(reportText, /Changes left by the previous run are still in the checkout/);
+		assert.match(reportText, /- build \(partial; reported partial\):/);
+		assert.match(reportText, /- verify \(blocked\):/);
+		assert.match(reportText, /Warnings:/);
+		assert.match(reportText, /Next steps:/);
+		assert.match(reportText, /Finish src\/migrate\.ts and rerun verification/);
+		assert.match(reportText, /Causes:/);
+		assert.match(reportText, /build \(partial\)/);
+		// Scrubbed: no paths, secrets, bidi controls, spoofed markers, transcripts, logs, or raw detail
+		assert.doesNotMatch(reportText, new RegExp(f.cwd.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+		assert.doesNotMatch(reportText, new RegExp(f.dbPath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+		assert.doesNotMatch(reportText, /sk-ant-abcdefghijklmnopqrstuv/);
+		assert.doesNotMatch(reportText, /super-secret-value/);
+		assert.doesNotMatch(reportText, /\u202e/);
+		assert.doesNotMatch(reportText, /\[truncated, 999 characters omitted\]/);
+		assert.doesNotMatch(reportText, /TRANSCRIPT_SENTINEL_NEVER_COPY/);
+		assert.doesNotMatch(reportText, /LOG_SENTINEL_NEVER_COPY/);
+		assert.doesNotMatch(reportText, /DETAIL_SENTINEL_OMITTED_FROM_CARRYOVER/);
+		assert.match(reportText, /\[redacted-path\]/);
+		assert.match(reportText, /\[redacted-secret\]/);
+		assert.match(reportText, /\[truncated-marker\]/);
+	}
+});
+
+test("multiple restarts stay within the byte bound with visible truncation and identify the run each describes", async t => {
+	const f = restartFixture(t);
+	const fac = f.publish("multi-report", { ...f.draft, restart: { max_restarts: 3 } });
+	const auth = f.makeAuthority();
+	f.open()({ action: "resume", factory_id: fac.factory_id, authority: auth });
+	f.open()({ action: "submit", factory_id: fac.factory_id, reference: "in-1", brief: "Long multi-restart work", authority: auth });
+
+	const launches: Array<{ attempt_id: string; task_id: string }> = [];
+	const scheduler = createFactoryQueueScheduler({
+		factory: f.open(),
+		factoryId: fac.factory_id,
+		authority: auth,
+		onLaunch: r => { launches.push({ attempt_id: r.attempt_id, task_id: r.task_id }); },
+	});
+
+	const readLaunchedReport = (taskId: string) => {
+		const dir = join(f.cwd, ".pi", "agent-sessions", taskId);
+		const manifest = readJson<BootstrapManifest>(join(dir, "manifest.json"));
+		const entry = manifest.pane_manifest[0]!;
+		const inp = parseTaskInput(readJson<unknown>(taskInputPath(dir, entry.instance_id)), {
+			run_id: taskId,
+			node_id: entry.node_id,
+			persona_name: entry.persona_name,
+			instance_id: entry.instance_id,
+			attempt_id: entry.attempt_id!,
+		});
+		return inp.brief.previous_run_report!;
+	};
+
+	const bigWarning = (tag: string) => `${tag} `.repeat(300);
+
+	await scheduler.advance(); // run 1
+	const r1 = launches[0]!;
+	await f.runWorkers(r1.task_id, {
+		builder: {
+			status: "failure",
+			summary: `RUN1_SUMMARY ${bigWarning("w1")}`,
+			extra: {
+				warnings: Array.from({ length: 12 }, (_, i) => `R1_WARN_${i} ${bigWarning("x")}`),
+				next_steps: Array.from({ length: 12 }, (_, i) => `R1_NEXT_${i} ${bigWarning("y")}`),
+			},
+		},
+	});
+
+	await scheduler.advance(); // restart 1/3 -> run 2
+	const r2 = launches[1]!;
+	const rep1 = readLaunchedReport(r2.task_id);
+	assert.equal(rep1.from_task_id, r1.task_id);
+	assert.equal(rep1.from_attempt_id, r1.attempt_id);
+	assert.equal(rep1.restart_seq, 1);
+	assert.equal(rep1.max_restarts, 3);
+	assert.equal(rep1.truncated, true);
+	assert.ok(Buffer.byteLength(rep1.report_text, "utf8") <= PREVIOUS_RUN_REPORT_MAX_BYTES);
+	assert.match(rep1.report_text, /\[truncated,/);
+	assert.match(rep1.report_text, /RUN1_SUMMARY/);
+
+	await f.runWorkers(r2.task_id, {
+		builder: {
+			status: "failure",
+			summary: `RUN2_SUMMARY ${bigWarning("w2")}`,
+			extra: {
+				warnings: Array.from({ length: 12 }, (_, i) => `R2_WARN_${i} ${bigWarning("z")}`),
+				next_steps: Array.from({ length: 12 }, (_, i) => `R2_NEXT_${i} ${bigWarning("q")}`),
+			},
+		},
+	});
+
+	await scheduler.advance(); // restart 2/3 -> run 3
+	const r3 = launches[2]!;
+	const rep2 = readLaunchedReport(r3.task_id);
+	assert.equal(rep2.from_task_id, r2.task_id);
+	assert.equal(rep2.from_attempt_id, r2.attempt_id);
+	assert.equal(rep2.restart_seq, 2);
+	assert.equal(rep2.max_restarts, 3);
+	assert.equal(rep2.truncated, true);
+	assert.ok(Buffer.byteLength(rep2.report_text, "utf8") <= PREVIOUS_RUN_REPORT_MAX_BYTES);
+	assert.match(rep2.report_text, /\[truncated,/);
+	assert.match(rep2.report_text, /RUN2_SUMMARY/);
+	assert.doesNotMatch(rep2.report_text, /RUN1_SUMMARY/);
+
+	await f.runWorkers(r3.task_id, {
+		builder: { status: "failure", summary: "RUN3_FINAL_SHORT" },
+	});
+
+	await scheduler.advance(); // restart 3/3 -> run 4
+	const r4 = launches[3]!;
+	const rep3 = readLaunchedReport(r4.task_id);
+	assert.equal(rep3.from_task_id, r3.task_id);
+	assert.equal(rep3.from_attempt_id, r3.attempt_id);
+	assert.equal(rep3.restart_seq, 3);
+	assert.equal(rep3.max_restarts, 3);
+	assert.ok(Buffer.byteLength(rep3.report_text, "utf8") <= PREVIOUS_RUN_REPORT_MAX_BYTES);
+	assert.match(rep3.report_text, /RUN3_FINAL_SHORT/);
+	assert.doesNotMatch(rep3.report_text, /RUN2_SUMMARY/);
+	assert.doesNotMatch(rep3.report_text, /RUN1_SUMMARY/);
+});
+
+test("saved report survives session-dir pruning between settlement and launch, and takeover delivers it", async t => {
+	const f = restartFixture(t);
+	const fac = f.publish("pruned-report", { ...f.draft, restart: true });
+	let auth = createManagerAuthority({ pi_session_id: "mgr-1", pi_session_file: join(f.root, "mgr-1.jsonl"), pid: 999999991 });
+	f.open()({ action: "resume", factory_id: fac.factory_id, authority: auth });
+	f.open()({ action: "submit", factory_id: fac.factory_id, reference: "in-1", brief: "Survive pruning", authority: auth });
+
+	const run1 = await f.open()({ action: "launch", factory_id: fac.factory_id, authority: auth });
+	await f.runWorkers(run1.task_id, { builder: { status: "failure", summary: "Pruned run summary survives" } });
+	const settled = await f.open()({ action: "settle_run", factory_id: fac.factory_id, authority: auth });
+	assert.equal(settled.restart_pending?.restart_seq, 1);
+
+	// Delete the previous run's session directory before the restarted run launches.
+	rmSync(join(f.cwd, ".pi", "agent-sessions", run1.task_id), { recursive: true, force: true });
+
+	// Simulate manager crash + takeover
+	const db = new DatabaseSync(f.dbPath, { readOnly: true });
+	const inc = (db.prepare("SELECT incarnation_id FROM factory_managers WHERE factory_id = ?").get(fac.factory_id) as { incarnation_id: string }).incarnation_id;
+	db.close();
+	revokeManagerAuthority(auth);
+	auth = createManagerAuthority({ pi_session_id: "mgr-2", pi_session_file: join(f.root, "mgr-2.jsonl"), pid: 999999992 });
+	f.open()({ action: "takeover", factory_id: fac.factory_id, authority: auth, confirmed_manager_incarnation_id: inc });
+
+	const launches: Array<{ task_id: string }> = [];
+	const sched = createFactoryQueueScheduler({
+		factory: f.open(),
+		factoryId: fac.factory_id,
+		authority: auth,
+		onLaunch: r => { launches.push({ task_id: r.task_id }); },
+	});
+	await sched.advance();
+	assert.equal(launches.length, 1);
+	const dir2 = join(f.cwd, ".pi", "agent-sessions", launches[0]!.task_id);
+	const entry2 = readJson<BootstrapManifest>(join(dir2, "manifest.json")).pane_manifest[0]!;
+	const inp2 = parseTaskInput(readJson<unknown>(taskInputPath(dir2, entry2.instance_id)), {
+		run_id: launches[0]!.task_id,
+		node_id: entry2.node_id,
+		persona_name: entry2.persona_name,
+		instance_id: entry2.instance_id,
+		attempt_id: entry2.attempt_id!,
+	});
+	assert.equal(inp2.brief.submitted_brief, "Survive pruning");
+	assert.equal(inp2.brief.previous_run_report?.from_task_id, run1.task_id);
+	assert.match(inp2.brief.previous_run_report!.report_text, /Pruned run summary survives/);
+});
+
+test("unreadable evidence prevents restart without blocking settlement and inspect shows why", async t => {
+	const f = restartFixture(t);
+	const fac = f.publish("unreadable-evidence", { ...f.draft, restart: true });
+	const auth = f.makeAuthority();
+	f.open()({ action: "resume", factory_id: fac.factory_id, authority: auth });
+	f.open()({ action: "submit", factory_id: fac.factory_id, reference: "in-1", brief: "First work", authority: auth });
+	const second = f.open()({ action: "submit", factory_id: fac.factory_id, reference: "in-2", brief: "Second work", authority: auth });
+
+	const run1 = await f.open()({ action: "launch", factory_id: fac.factory_id, authority: auth });
+	await f.runWorkers(run1.task_id, { builder: { status: "failure", summary: "Real failure" } });
+
+	// Replace result.json with a symlink to a copy outside session_dir: settlement still observes
+	// terminal failure, while the report builder refuses non-regular symlinked evidence.
+	const dir1 = join(f.cwd, ".pi", "agent-sessions", run1.task_id);
+	const manifest1 = readJson<BootstrapManifest>(join(dir1, "manifest.json"));
+	const resFile = join(dir1, `${manifest1.pane_manifest[0]!.instance_id}.result.json`);
+	const targetCopy = join(f.root, "symlinked-result.json");
+	renameSync(resFile, targetCopy);
+	symlinkSync(targetCopy, resFile);
+
+	const settled = await f.open()({ action: "settle_run", factory_id: fac.factory_id, authority: auth });
+	assert.equal(settled.settled, true, "unreadable report evidence must never block settlement");
+	assert.equal(settled.restart_pending, undefined, "nothing restarts when evidence cannot be read");
+	assert.match(settled.restart_unavailable_reason ?? "", /unreadable|symlink/i);
+	assert.equal(f.readRestartRows(fac.factory_id).length, 0);
+
+	// Inspect clearly shows why nothing restarted
+	const view = f.open()({ action: "inspect", factory_id: fac.factory_id });
+	assert.ok(
+		view.attention.some(a => a.kind === "report_notice" && a.attempt_id === run1.attempt_id && /restart skipped/i.test(a.reason)),
+		`expected report_notice explaining skipped restart, got ${JSON.stringify(view.attention)}`,
+	);
+	assert.match(view.attempts[0]!.settlement?.restart_unavailable_reason ?? "", /unreadable|symlink/i);
+
+	// Input is final (no stuck state), so the queue moves on to input #2
+	const nextLaunches: string[] = [];
+	const sched = createFactoryQueueScheduler({
+		factory: f.open(),
+		factoryId: fac.factory_id,
+		authority: auth,
+		onLaunch: r => { nextLaunches.push(r.input_id); },
+	});
+	await sched.advance();
+	assert.deepEqual(nextLaunches, [second.input_id]);
+});
+
+test("corrupt saved restart report and unreadable legacy pending restart refuse launch and inspect explains why", async t => {
+	// Case A: tampered report_text in factory_restart_reports
+	const f = restartFixture(t);
+	const fac = f.publish("corrupt-report", { ...f.draft, restart: true });
+	const auth = f.makeAuthority();
+	f.open()({ action: "resume", factory_id: fac.factory_id, authority: auth });
+	f.open()({ action: "submit", factory_id: fac.factory_id, reference: "in-1", brief: "Work", authority: auth });
+	const run1 = await f.open()({ action: "launch", factory_id: fac.factory_id, authority: auth });
+	await f.runWorkers(run1.task_id, { builder: { status: "failure", summary: "Orig" } });
+	const settled = await f.open()({ action: "settle_run", factory_id: fac.factory_id, authority: auth });
+	assert.ok(settled.restart_pending);
+
+	const db = new DatabaseSync(f.dbPath);
+	db.prepare("UPDATE factory_restart_reports SET report_text = 'tampered' WHERE restart_id = ?").run(settled.restart_pending!.restart_id);
+	db.close();
+
+	const viewA = f.open()({ action: "inspect", factory_id: fac.factory_id });
+	assert.equal(viewA.head_status.eligible, false);
+	assert.equal(viewA.head_status.blocking_kind, "uncertain");
+	assert.match(viewA.head_status.reason ?? "", /restart report evidence mismatch/i);
+	assert.ok(viewA.attention.some(a => a.kind === "uncertain" && /restart report evidence mismatch/i.test(a.reason)));
+	await assert.rejects(() => f.open()({ action: "launch", factory_id: fac.factory_id, authority: auth }), /restart report evidence mismatch/i);
+
+	// Case B: legacy pending restart row without factory_restart_reports and missing session dir
+	const db2 = new DatabaseSync(f.dbPath);
+	db2.prepare("DELETE FROM factory_restart_reports WHERE restart_id = ?").run(settled.restart_pending!.restart_id);
+	db2.close();
+	rmSync(join(f.cwd, ".pi", "agent-sessions", run1.task_id), { recursive: true, force: true });
+
+	const viewB = f.open()({ action: "inspect", factory_id: fac.factory_id });
+	assert.equal(viewB.head_status.eligible, false);
+	assert.equal(viewB.head_status.blocking_kind, "uncertain");
+	assert.match(viewB.head_status.reason ?? "", /unreadable|missing/i);
+	await assert.rejects(() => f.open()({ action: "launch", factory_id: fac.factory_id, authority: auth }), /restart refused.*unreadable|missing/i);
+});
+
+test("manual retry of an unreleased restarted launch delivers the right previous run report across a mixed limit-3 chain", async t => {
+	const f = restartFixture(t);
+	const fac = f.publish("mixed-report-chain", { ...f.draft, restart: { max_restarts: 3 } });
+	let mgrSeq = 1;
+	let auth = createManagerAuthority({ pi_session_id: `mr-${mgrSeq}`, pi_session_file: join(f.root, `mr-${mgrSeq}.jsonl`), pid: 999999980 + mgrSeq });
+	f.open()({ action: "resume", factory_id: fac.factory_id, authority: auth });
+	const brief = "Exact brief for mixed chain";
+	const first = f.open()({ action: "submit", factory_id: fac.factory_id, reference: "in-1", brief, authority: auth });
+
+	const readReportForTask = (taskId: string) => {
+		const dir = join(f.cwd, ".pi", "agent-sessions", taskId);
+		const entry = readJson<BootstrapManifest>(join(dir, "manifest.json")).pane_manifest[0]!;
+		const inp = parseTaskInput(readJson<unknown>(taskInputPath(dir, entry.instance_id)), {
+			run_id: taskId,
+			node_id: entry.node_id,
+			persona_name: entry.persona_name,
+			instance_id: entry.instance_id,
+			attempt_id: entry.attempt_id!,
+		});
+		return { brief: inp.brief.submitted_brief, report: inp.brief.previous_run_report };
+	};
+
+	const takeoverAfterFail = () => {
+		const db = new DatabaseSync(f.dbPath, { readOnly: true });
+		const inc = (db.prepare("SELECT incarnation_id FROM factory_managers WHERE factory_id = ?").get(fac.factory_id) as { incarnation_id: string }).incarnation_id;
+		db.close();
+		revokeManagerAuthority(auth);
+		auth = createManagerAuthority({ pi_session_id: `mr-${++mgrSeq}`, pi_session_file: join(f.root, `mr-${mgrSeq}.jsonl`), pid: 999999980 + mgrSeq });
+		f.open()({ action: "takeover", factory_id: fac.factory_id, authority: auth, confirmed_manager_incarnation_id: inc });
+		return f.open()({ action: "inspect", factory_id: fac.factory_id }).attempts.at(-1)!.attempt_id;
+	};
+
+	// A1 launches and settles failed with report A1
+	const a1 = await f.open()({ action: "launch", factory_id: fac.factory_id, authority: auth });
+	assert.equal(readReportForTask(a1.task_id).report, undefined);
+	await f.runWorkers(a1.task_id, { builder: { status: "failure", summary: "ATTEMPT_1_FAILURE" } });
+	assert.equal((await f.open()({ action: "settle_run", factory_id: fac.factory_id, authority: auth })).restart_pending?.restart_seq, 1);
+
+	// Restart 1 (A2) fails before release -> takeover -> manual retry (A3) must carry A1's report!
+	const badA2 = f.open({ atLaunchCommit: p => { if (p === "release_before_commit") throw new Error("a2 pre-release fail"); } });
+	await assert.rejects(() => badA2({ action: "launch", factory_id: fac.factory_id, authority: auth }), /a2 pre-release fail/);
+	const a2Id = takeoverAfterFail();
+
+	const a3 = await f.open()({ action: "retry_launch", factory_id: fac.factory_id, input_id: first.input_id, previous_attempt_id: a2Id, confirmed: true, authority: auth });
+	const rA3 = readReportForTask(a3.task_id);
+	assert.equal(rA3.brief, brief);
+	assert.equal(rA3.report?.from_task_id, a1.task_id);
+	assert.equal(rA3.report?.restart_seq, 1);
+	assert.match(rA3.report!.report_text, /ATTEMPT_1_FAILURE/);
+
+	// A3 settles failed -> Restart 2 (A4) fails before release -> manual retry (A5) must carry A3's report!
+	await f.runWorkers(a3.task_id, { builder: { status: "failure", summary: "ATTEMPT_3_FAILURE" } });
+	assert.equal((await f.open()({ action: "settle_run", factory_id: fac.factory_id, authority: auth })).restart_pending?.restart_seq, 2);
+
+	const badA4 = f.open({ atLaunchCommit: p => { if (p === "release_before_commit") throw new Error("a4 pre-release fail"); } });
+	await assert.rejects(() => badA4({ action: "launch", factory_id: fac.factory_id, authority: auth }), /a4 pre-release fail/);
+	const a4Id = takeoverAfterFail();
+
+	const a5 = await f.open()({ action: "retry_launch", factory_id: fac.factory_id, input_id: first.input_id, previous_attempt_id: a4Id, confirmed: true, authority: auth });
+	const rA5 = readReportForTask(a5.task_id);
+	assert.equal(rA5.brief, brief);
+	assert.equal(rA5.report?.from_task_id, a3.task_id);
+	assert.equal(rA5.report?.restart_seq, 2);
+	assert.match(rA5.report!.report_text, /ATTEMPT_3_FAILURE/);
+	assert.doesNotMatch(rA5.report!.report_text, /ATTEMPT_1_FAILURE/);
+	assert.ok(Buffer.byteLength(rA5.report!.report_text, "utf8") <= PREVIOUS_RUN_REPORT_MAX_BYTES);
+
+	// A5 succeeds and settles cleanly
+	await f.runWorkers(a5.task_id, { builder: { status: "success", summary: "Finally done" } });
+	assert.equal((await f.open()({ action: "settle_run", factory_id: fac.factory_id, authority: auth })).restart_pending, undefined);
+	assert.deepEqual(f.open()({ action: "inspect", factory_id: fac.factory_id }).uncertainty, []);
+});

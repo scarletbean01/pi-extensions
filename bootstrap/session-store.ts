@@ -2,6 +2,7 @@
 import type { InterventionPolicy } from "./intervention.ts";
 import { parseLearnedConstraintsSnapshot, type LearnedConstraintsSnapshot } from "./constraints.ts";
 import { parseFactoryKnowledgeSnapshot, type FactoryKnowledgeSnapshot } from "./knowledge.ts";
+import { parsePreviousRunReport, type PreviousRunReport } from "./restart-report.ts";
 import { parseLaneConfig, type LaneConfig, type RiskLaneAssessment } from "./lanes.ts";
 import { parseReviewPlan, reviewLoopFor, type EscalationPhase, type ReviewPlan } from "./review-plan.ts";
 import { closeSync, constants, existsSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -329,6 +330,8 @@ export interface WorkerConfig extends DelegateEnvelope {
 	/** Set only for a factory-managed node its definition opted in to ask a human for direction. */
 	intervention?: InterventionPolicy;
 	submitted_brief?: string;
+	/** Carried-over report from the previous run on an automatic **Restart**, separate from `submitted_brief`. */
+	previous_run_report?: PreviousRunReport;
 	version?: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | typeof KNOWLEDGE_VERSION | typeof DELEGATE_VERSION;
 	review_plan?: ReviewPlan;
 	/** Frozen project risk-lane globs captured at launch when lanes are configured on a decision run. */
@@ -1421,6 +1424,9 @@ export function parseWorkerConfig(raw: unknown): WorkerConfig {
 	if (raw.factory_managed !== undefined) parseFactoryManagedInfo(raw.factory_managed);
 	if (raw.submitted_brief !== undefined && (typeof raw.submitted_brief !== "string" || !raw.submitted_brief.isWellFormed())) {
 		throw new Error("Invalid bootstrap child submitted_brief");
+	}
+	if (raw.previous_run_report !== undefined) {
+		parsePreviousRunReport(raw.previous_run_report, "worker configuration previous_run_report");
 	}
 	if (raw.topology === "graph" && (raw.version === undefined || raw.version === 1 || raw.version === 2)) throw new Error(`Unsupported worker topology ${JSON.stringify(raw.topology)}`);
 	const readable = readableRecordVersions(raw, { graphPair: true });
