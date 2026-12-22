@@ -1766,6 +1766,10 @@ test("shared input finality predicates agree across head selection, occupancy, q
 	const snapAll = queueSnapshot(inspection, "fac-1", "all");
 	assert.equal(snapAll.entries.find(row => row.input_id === "in-settled")?.finished_at, "2026-01-01T00:01:00.000Z");
 	assert.equal(snapAll.entries.find(row => row.input_id === "in-queued")?.finished_at, undefined);
+
+	const snapMissingAttempt = queueSnapshot({ ...inspection, attempts: attempts.filter(a => a.input_id !== "in-settled"), queue: inspection.queue.map(item => item.input_id === "in-settled" ? { ...item, attempt: undefined } : item) }, "fac-1", "all");
+	assert.equal(snapMissingAttempt.entries.find(row => row.input_id === "in-settled")?.uncertain, true);
+	assert.equal(snapMissingAttempt.entries.find(row => row.input_id === "in-discarded")?.uncertain, false);
 });
 
 

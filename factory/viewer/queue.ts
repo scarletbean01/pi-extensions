@@ -1,4 +1,4 @@
-import { isInputFinal, isInputOutcomeEligible } from "../../bootstrap/factory-records.ts";
+import { isInputFinal } from "../../bootstrap/factory-records.ts";
 import { deriveRunOutcome } from "../queue.ts";
 import type { AttemptSummary, InputReceipt, Inspection } from "../operations.ts";
 import { DISPOSITION_EXPLANATIONS, headSummary, summarizeAttention, type TypedAbsence } from "./inspect.ts";
@@ -89,7 +89,7 @@ export function queueSnapshot(
 	const allRows = inspection.queue.map(entry => {
 		const attemptUncertain = entry.attempt ? attemptUncertaintyState(entry.attempt).uncertain : false;
 		const boundDamaged = damagedVersions.has(entry.bound_version);
-		const missingAttemptForFinished = isInputOutcomeEligible(entry)
+		const missingAttemptForFinished = (entry.disposition === "settled" || entry.disposition === "cleared")
 			&& !entry.attempt;
 		const uncertain = attemptUncertain
 			|| boundDamaged

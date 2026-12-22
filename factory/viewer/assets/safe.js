@@ -2101,7 +2101,7 @@
       });
       const reported = new Set(failedRuns.map((item) => item.inputId).filter(Boolean));
       for (const entry of split.done.slice(0, ATTENTION_RESULT_WINDOW)) {
-        if (!isFinishedEntry(entry) || entry.disposition === "cleared" || entry.disposition === "discarded" || (entry.run_outcome !== "failed" && entry.run_outcome !== "partial")) continue;
+        if (entry.disposition === "cleared" || entry.disposition === "discarded" || (entry.run_outcome !== "failed" && entry.run_outcome !== "partial")) continue;
         const inputId = attentionText(entry.input_id);
         if (inputId && reported.has(inputId)) continue;
         results.push({ key: `result:${inputId || entry.reference}`, tier: "failure", source: "result", view: "work", outcome: entry.run_outcome, reference: attentionText(entry.reference), linkReference: attentionText(entry.reference), inputId });
