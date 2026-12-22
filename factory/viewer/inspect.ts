@@ -346,8 +346,8 @@ function projectAgentPolicies(agentEntry: Exclude<RetainedAgent, { kind: "comman
 					: "No extra extensions declared beyond inherited live Pi extensions.",
 			},
 		explanation: extMode === "isolated"
-			? "Isolated (--no-extensions); loads only Coms, worker, and any declared additions."
-			: "Inherits live Pi extensions plus any declared additions.",
+			? "Isolated (--no-extensions); loads only Coms, worker, and any declared and common additions."
+			: "Inherits live Pi extensions plus any declared and common additions.",
 	};
 	const mcpMode = (agentEntry as { mcp?: { mode: "disabled" | "inherit" } }).mcp?.mode;
 	const mcp = mcpMode === "disabled"

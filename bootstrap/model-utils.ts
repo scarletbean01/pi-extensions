@@ -108,6 +108,15 @@ export function validateIsolationConfig(path: string, isolation: unknown): Parti
 	return resolved;
 }
 
+/** Validate the optional `commonExtensions` array in `bootstrap.json` fail-closed. */
+export function validateCommonExtensionsConfig(path: string, value: unknown): string[] {
+	if (value === undefined) return [];
+	if (!Array.isArray(value) || !value.every(entry => typeof entry === "string" && entry.trim() && !entry.includes("\0"))) {
+		throw new Error(`${path}: "commonExtensions" must be an array of non-empty strings`);
+	}
+	return value as string[];
+}
+
 /**
  * Resolve per-node isolation policy in strict precedence order:
  * persona frontmatter -> project `bootstrap.json` -> global `bootstrap.json` -> built-in defaults (`false`, `false`, `false`, `contextFiles: true`).

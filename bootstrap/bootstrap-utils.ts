@@ -8,12 +8,12 @@
  * Extension to AgentDef:
  *   - extensions?: string[]   parsed from the `extensions:` CSV frontmatter field
  *   - color?: string          parsed from the `color:` frontmatter field
- * Bootstrap loads the declared extensions into each launched child.
+ * Bootstrap loads the declared (and common) extensions into each launched child.
  */
 
 import { spawnSync } from "node:child_process";
-import { accessSync, closeSync, constants, readdirSync, readFileSync, existsSync, fsyncSync, mkdirSync, openSync, lstatSync, realpathSync, statSync } from "node:fs";
-import { basename, delimiter, extname, isAbsolute, join, normalize, resolve, sep } from "node:path";
+import { accessSync, closeSync, constants, readdirSync, readFileSync, existsSync, fsyncSync, globSync, mkdirSync, openSync, lstatSync, realpathSync, statSync } from "node:fs";
+import { basename, delimiter, extname, isAbsolute, join, matchesGlob, normalize, relative, resolve, sep } from "node:path";
 import { homedir } from "node:os";
 import { createHash, randomUUID } from "node:crypto";
 
@@ -344,11 +344,14 @@ export function resolveSessionDir(
  * Relative names that are not found in the project are then tried, in order,
  * under each `fallbackDirs` entry (e.g. the extensions directory beside a
  * global persona), with any leading `extensions/` segment removed.
+ * `npm:<name>` expands to every extension of the package installed in the first
+ * of the `npmRoots` (`node_modules` directories) that holds it.
  */
-export function resolveExtensionPaths(cwd: string, names: string[], fallbackDirs: string[] = []): string[] {
+export function resolveExtensionPaths(cwd: string, names: string[], fallbackDirs: string[] = [], npmRoots: string[] = []): string[] {
 	const extDir = resolve(cwd, "extensions");
-	return names.map(name => {
+	return names.flatMap(name => {
 		if (!name.trim()) throw new Error("[bootstrap-utils] empty extension declaration");
+		if (name.trim().startsWith("npm:")) return resolvePackageExtensions(name.trim(), npmRoots);
 		const declared = normalize(name.trim());
 		const bases = isAbsolute(declared)
 			? [resolve(declared)]
@@ -367,6 +370,83 @@ export function resolveExtensionPaths(cwd: string, names: string[], fallbackDirs
 		if (!file) throw new Error(`[bootstrap-utils] extension not found: ${name} (tried ${candidates.join(", ")})`);
 		return file;
 	});
+}
+
+const NPM_PACKAGE_NAME = /^(?:@[a-z0-9~-][a-z0-9._~-]*\/)?[a-z0-9~-][a-z0-9._~-]*$/i;
+
+/** The extension files an installed package declares in `pi.extensions`. Nothing is downloaded. */
+function resolvePackageExtensions(declaration: string, npmRoots: string[]): string[] {
+	const fail = (reason: string) => new Error(`[bootstrap-utils] ${declaration}: ${reason}`);
+	const name = declaration.slice("npm:".length).trim();
+	if (name.lastIndexOf("@") > 0) throw fail("version suffixes are not supported; name the installed package only");
+	if (!NPM_PACKAGE_NAME.test(name)) throw fail("invalid npm package name");
+	const root = npmRoots.map(dir => join(dir, name)).find(dir => existsSync(dir));
+	if (!root) throw new Error(`[bootstrap-utils] extension package not installed: ${declaration} (looked in ${npmRoots.join(", ")}); install it with \`pi install ${declaration}\``);
+	let entries: unknown;
+	try { entries = readPiExtensions(root); }
+	catch (error) { throw fail(`cannot read ${join(root, "package.json")}: ${(error as Error).message}`); }
+	if (!isStringList(entries) || entries.length === 0) throw fail(`${join(root, "package.json")} declares no pi.extensions`);
+	// The rest follows Pi's package manager: plain paths, `*`/`?` globs, then `!`, `+` and `-` overrides.
+	const isOverride = (entry: string) => /^[!+-]/.test(entry);
+	const found = entries.filter(entry => !isOverride(entry)).flatMap(entry => {
+		if (/[*?]/.test(entry)) {
+			return globSync(entry, { cwd: root }).map(match => resolve(root, match))
+				.filter(path => relative(root, path).split(sep).every(segment => segment === ".." || !segment.startsWith(".")))
+				.sort();
+		}
+		const path = resolve(root, entry);
+		if (!existsSync(path)) throw fail(`pi.extensions entry ${JSON.stringify(entry)} does not exist`);
+		return [path];
+	}).flatMap(path => statSync(path).isDirectory() ? discoverExtensions(path, fail) : [path]);
+	const overrides = entries.filter(isOverride);
+	const patterns = (prefix: string) => overrides.filter(entry => entry.startsWith(prefix)).map(entry => entry.slice(1));
+	const [excluded, forced, banned] = [patterns("!"), patterns("+"), patterns("-")];
+	const files = [...new Set(found)].filter(file => {
+		const path = relative(root, file).split(sep).join("/");
+		const exactly = (pattern: string) => [path, file].includes(pattern.replace(/^\.\//, ""));
+		const glob = (pattern: string) => [path, basename(file), file].some(candidate => matchesGlob(candidate, pattern));
+		return (!excluded.some(glob) || forced.some(exactly)) && !banned.some(exactly);
+	});
+	if (files.length === 0) throw fail("pi.extensions resolves to no extension files");
+	return files;
+}
+
+const isFile = (path: string) => existsSync(path) && statSync(path).isFile();
+
+/** What Pi loads from one directory's own `package.json` or `index.ts`/`index.js`; `undefined` if it has neither. */
+function directoryExtensions(dir: string, fail: (reason: string) => Error): string[] | undefined {
+	if (existsSync(join(dir, "package.json"))) {
+		let entries: unknown;
+		try { entries = readPiExtensions(dir); } catch { /* Pi ignores an unreadable manifest here. */ }
+		const declared = isStringList(entries) ? entries.map(entry => resolve(dir, entry)).filter(path => existsSync(path)) : [];
+		const nested = declared.find(path => !isFile(path));
+		if (nested) throw fail(`nested pi.extensions directory entries are not supported (${nested})`);
+		if (declared.length) return declared;
+	}
+	const index = ["index.ts", "index.js"].map(name => join(dir, name)).find(path => existsSync(path));
+	return index ? [index] : undefined;
+}
+
+/** Pi's discovery for an extension directory: its own entry points, else its files and one level of subdirectories. */
+function discoverExtensions(dir: string, fail: (reason: string) => Error): string[] {
+	const own = directoryExtensions(dir, fail);
+	if (own) return own;
+	const ignoreFile = [".gitignore", ".ignore", ".fdignore"].map(name => join(dir, name)).find(path => existsSync(path));
+	if (ignoreFile) throw fail(`ignore files are not supported (${ignoreFile}); list the files in pi.extensions`);
+	return readdirSync(dir).sort().flatMap(name => {
+		if (name.startsWith(".") || name === "node_modules") return [];
+		const path = join(dir, name);
+		if (!existsSync(path)) return [];
+		if (statSync(path).isDirectory()) return directoryExtensions(path, fail) ?? [];
+		return /\.(ts|js)$/.test(name) ? [path] : [];
+	});
+}
+
+const isStringList = (value: unknown): value is string[] => Array.isArray(value) && value.every(item => typeof item === "string");
+
+/** `pi.extensions` of the `package.json` in `dir`, unchecked. */
+function readPiExtensions(dir: string): unknown {
+	return JSON.parse(readFileSync(join(dir, "package.json"), "utf8").replace(/^\uFEFF/, ""))?.pi?.extensions;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

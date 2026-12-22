@@ -1,3 +1,15 @@
+# Common extensions
+
+## What is new
+
+- `bootstrap.json` (global and project) takes a `commonExtensions` list that every Bootstrap Agent loads, before the persona's own extensions. See [Common extensions](README.md#common-extensions).
+- Persona `extensions:` and `commonExtensions` accept `npm:<name>` for an installed Pi package.
+
+## Compatibility
+
+- With no list, or an empty one, launches and request fingerprints are unchanged.
+- Already published Factory definition versions do not gain common extensions; publish a new version to add them.
+
 # Claude delegates default to subscription auth
 
 ## What is new

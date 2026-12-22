@@ -35,7 +35,7 @@ import {
 } from "./write-scope.ts";
 import { launchTimeEvidenceFingerprintFields, resolveLaunchTimeEvidence, summarizeLaunchTimeEvidence, type LaunchTimeEvidence } from "./launch-evidence.ts";
 import type { FactoryKnowledgeSummary } from "./knowledge.ts";
-import { effectiveAllowedSkills, isThinkingLevel, readBootstrapConfig, readModelAliases, resolveIsolationPolicy, resolveModel, validateIsolationConfig, type IsolationPolicy } from "./model-utils.ts";
+import { effectiveAllowedSkills, isThinkingLevel, readBootstrapConfig, readModelAliases, resolveIsolationPolicy, resolveModel, validateCommonExtensionsConfig, validateIsolationConfig, type IsolationPolicy } from "./model-utils.ts";
 import { DEPENDENCY_POLICIES, JOIN_POLICIES, type DependencyPolicy, type JoinPolicy } from "./outcomes.ts";
 import { COLLABORATION_MODES, computeOwnershipSchedule, FAILURE_POLICIES, normalizeOwnershipPaths, WORKSPACE_STRATEGY, type CollaborationMode, type FailurePolicy, type OwnershipConflict, type ResolvedCollaborationMode, type WorkspaceStrategy } from "./ownership.ts";
 import { readOnlyWriteToolWarnings, sharedCheckoutPlanningWarnings } from "./planning-warnings.ts";
@@ -191,6 +191,8 @@ export interface PlanPreview {
 	learned_constraints?: LearnedConstraintsSummary;
 	factory_knowledge?: FactoryKnowledgeSummary;
 	warnings?: string[];
+	/** Extensions from `bootstrap.json` `commonExtensions`; each agent's `extensions` includes them. */
+	common_extensions?: string[];
 	topology: "chain" | "team" | "graph";
 	workspace_strategy: WorkspaceStrategy;
 	collaboration_mode: ResolvedCollaborationMode;
@@ -360,6 +362,8 @@ export interface PreparedPlan {
 	allowedSkills?: Array<string[] | null>;
 	thinking: Array<string | null>;
 	isolation?: Array<IsolationPolicy | null>;
+	/** Resolved `commonExtensions` of the live `bootstrap.json` files; absent when none applies to any node. */
+	commonExtensions?: string[];
 }
 
 export interface PreparedLaunchData {
@@ -1122,6 +1126,20 @@ export function preparePlan(
 	let available: AgentDef[] | undefined;
 	const scannedAgents = () => (available ??= hasAgentNode ? scanAgents(cwd, agentDir) : []);
 
+	// The project's installed copy of an `npm:` extension is preferred over the global one, as in Pi.
+	const npmRoots = [join(cwd, ".pi", "npm", "node_modules"), join(agentDir, "npm", "node_modules")];
+	const commonDeclarations = [
+		// Relative entries resolve only beside the file that lists them, so a project cannot shadow a global entry.
+		{ configPath: globalConfigPath, entries: validateCommonExtensionsConfig(globalConfigPath, globalConfig.commonExtensions), base: agentDir, fallbackDirs: [] },
+		{ configPath: projectConfigPath, entries: validateCommonExtensionsConfig(projectConfigPath, projectConfig.commonExtensions), base: cwd, fallbackDirs: [join(cwd, ".pi", "extensions")] },
+	];
+	let commonExtensions: string[] | undefined;
+	// Resolved on first use, so a plan without agent nodes never depends on them.
+	const resolveCommonExtensions = () => commonExtensions ??= [...new Set(commonDeclarations.flatMap(({ configPath, entries, base, fallbackDirs }) => {
+		try { return resolveExtensionPaths(base, entries, fallbackDirs, npmRoots).map(path => realpathSync(path)); }
+		catch (error) { throw new Error(`${configPath}: "commonExtensions": ${errorMessage(error)}`); }
+	}))];
+
 	const resolvePersonaEntry = (label: string, persona: string) => {
 		const inlineDef = inlinePersonas.get(persona.toLowerCase());
 		const def = inlineDef ?? scannedAgents().find(candidate => candidate.name.toLowerCase() === persona.toLowerCase());
@@ -1138,8 +1156,10 @@ export function preparePlan(
 			const searchDirs = def.source === "inline"
 				? [deps.extensionDir]
 				: [join(dirname(dirname(def.file)), "extensions"), deps.extensionDir];
-			const extensions = resolveExtensionPaths(cwd, def.extensions ?? [], searchDirs)
+			const own = resolveExtensionPaths(cwd, def.extensions ?? [], searchDirs, npmRoots)
 				.map(path => realpathSync(path));
+			// Common extensions load first, so the persona's footer wins; one the persona declares itself keeps the persona's place.
+			const extensions = [...resolveCommonExtensions().filter(path => !own.includes(path)), ...own];
 			return { def, extensions, resolvedModel: resolveModel(def, model, aliases), isolation };
 		} catch (error) { throw new Error(`${label}: ${errorMessage(error)}`); }
 	};
@@ -1229,6 +1249,7 @@ export function preparePlan(
 		form, collaborationMode, failurePolicy, writeScope, nodes, readyTimeout, taskTimeout, dependencyWaitTimeout, livenessTimeout, cancelGrace,
 		mapped, coms, worker, piBinary, commandNodeBinary, instances, inbound, outbound, attempts, ownershipSchedule,
 		decisionPlan, ...(fallbackSpecs.size > 0 ? { fallbackSpecs } : {}), lanes, launchEvidence, learnedConstraints, allowedSkills, thinking, isolation,
+		...(commonExtensions?.length ? { commonExtensions } : {}),
 	};
 }
 
@@ -1261,6 +1282,7 @@ function computePlanFingerprint(
 	isolation?: Array<IsolationPolicy | null>,
 	legacyCommandModel = false,
 	writeScopeMode: WriteScopeMode = DEFAULT_WRITE_SCOPE_MODE,
+	commonExtensions?: string[],
 ): string {
 	if (!legacyCommandModel && nodes.every(node => node.kind === "command")) model = undefined;
 	const learnedConstraints = launchEvidence?.learned_constraints;
@@ -1346,7 +1368,7 @@ function computePlanFingerprint(
 		}
 		: {};
 	const delegateNodes = nodes.some(node => node.kind === "delegate") ? { delegate_nodes: nodes.map(node => node.delegate ?? null) } : {};
-	const resolved = { ...canonical, ...commandNodes, ...delegateNodes, ...(allowedSkills ? { allowed_skills: allowedSkills } : {}), ...cleanupOptions, ...launchEvidenceCanonical, ...isolationCanonical, ...(writeScopeMode !== DEFAULT_WRITE_SCOPE_MODE ? { write_scope_mode: writeScopeMode } : {}) };
+	const resolved = { ...canonical, ...commandNodes, ...delegateNodes, ...(allowedSkills ? { allowed_skills: allowedSkills } : {}), ...cleanupOptions, ...launchEvidenceCanonical, ...isolationCanonical, ...(writeScopeMode !== DEFAULT_WRITE_SCOPE_MODE ? { write_scope_mode: writeScopeMode } : {}), ...(commonExtensions ? { common_extensions: commonExtensions } : {}) };
 	if (request.topology === "graph") {
 		const graphCanonical = {
 			...resolved,
@@ -1394,10 +1416,10 @@ function computePlanFingerprint(
 function preparedFingerprint(
 	request: GenerateRequest,
 	model: { provider: string; id: string } | undefined,
-	{ cwd, nodes, readyTimeout, thinking, collaborationMode, failurePolicy, allowedSkills, decisionPlan, lanes, launchEvidence, isolation, writeScope }: PreparedPlan,
+	{ cwd, nodes, readyTimeout, thinking, collaborationMode, failurePolicy, allowedSkills, decisionPlan, lanes, launchEvidence, isolation, writeScope, commonExtensions }: PreparedPlan,
 	legacyCommandModel = false,
 ): string {
-	return computePlanFingerprint(request, cwd, nodes, readyTimeout, thinking, model, true, collaborationMode, failurePolicy, true, allowedSkills, decisionPlan, lanes, launchEvidence, isolation, legacyCommandModel, writeScope.mode);
+	return computePlanFingerprint(request, cwd, nodes, readyTimeout, thinking, model, true, collaborationMode, failurePolicy, true, allowedSkills, decisionPlan, lanes, launchEvidence, isolation, legacyCommandModel, writeScope.mode, commonExtensions);
 }
 
 /** Fingerprint written before canonical fingerprints existed; only a legacy-form request can match one. */
@@ -1436,6 +1458,7 @@ export function buildPlanPreview(
 		...(evidenceSummary.learned_constraints ? { learned_constraints: evidenceSummary.learned_constraints } : {}),
 		...(evidenceSummary.factory_knowledge ? { factory_knowledge: evidenceSummary.factory_knowledge } : {}),
 		...(warnings.length ? { warnings } : {}),
+		...(prepared.commonExtensions ? { common_extensions: prepared.commonExtensions } : {}),
 		topology: request.topology, workspace_strategy: WORKSPACE_STRATEGY, collaboration_mode: collaborationMode, failure_policy: failurePolicy,
 		...(prepared.writeScope.mode !== DEFAULT_WRITE_SCOPE_MODE || prepared.writeScope.source !== "built-in" ? { write_scope_mode: prepared.writeScope.mode, write_scope_mode_source: prepared.writeScope.source } : {}),
 		task: request.task,
@@ -1911,6 +1934,9 @@ export function prepareFromRetainedDefinition(
 	const projectLimits = validateGraphLimits(projectConfigPath, projectConfig.graph);
 	validateIsolationConfig(globalConfigPath, globalConfig.isolation);
 	validateIsolationConfig(projectConfigPath, projectConfig.isolation);
+	// Checked but not resolved: the version's extension paths were fixed at publication.
+	validateCommonExtensionsConfig(globalConfigPath, globalConfig.commonExtensions);
+	validateCommonExtensionsConfig(projectConfigPath, projectConfig.commonExtensions);
 	if (globalConfig.lanes !== undefined) {
 		throw new Error(`${globalConfigPath}: "lanes" is only supported in project .pi/bootstrap.json`);
 	}
@@ -2260,7 +2286,8 @@ export function prepareDirectLaunch(
 		}
 	}
 	const isGraph = request.topology === "graph";
-	const hasIsolationOverride = prepared.isolation !== undefined;
+	// Fingerprints from before isolation overrides or common extensions cannot describe a plan that has either.
+	const hasIsolationOverride = prepared.isolation !== undefined || prepared.commonExtensions !== undefined;
 	// Old pure-command reservations hashed the dispatcher model. Match them only with the original model.
 	const legacyCommandFingerprint = model && request.request_id && nodes.every(node => node.kind === "command")
 		? preparedFingerprint(request, model, prepared, true) : undefined;

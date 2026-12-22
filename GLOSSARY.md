@@ -8,6 +8,10 @@ Extensions for the Pi coding agent. Bootstrap launches a graph of Pi agents from
 A markdown file with frontmatter that defines who an agent is: its description, model, tools, extensions and allowed skills, plus the system prompt in its body.
 _Avoid_: Agent file, agent definition, agent (for the file)
 
+**Common extension**:
+An extension listed in `bootstrap.json` that every **Persona** gets when it runs as a Bootstrap agent, in addition to the extensions the persona declares itself. Personas cannot opt out.
+_Avoid_: Global extension (a project can list common extensions too), inherited extension (inheritance is Pi's own discovery, which isolated launch turns off)
+
 **Agent**:
 A running Pi instance launched from a persona. One persona can back several agents.
 _Avoid_: Worker (for the instance as a whole)

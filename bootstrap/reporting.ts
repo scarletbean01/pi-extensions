@@ -532,13 +532,15 @@ export function formatRunOutcome(outcome: RunOutcome, agents: AgentState[], esca
 }
 
 function formatExtensionNames(extensions: string[], projectCwd: string): string {
+	// An installed package's file is often just `index.ts`: name it from its package down.
+	const shortName = (ext: string) => ext.split("/node_modules/").length > 1 ? ext.split("/node_modules/").at(-1)! : basename(ext);
 	const counts = new Map<string, number>();
 	for (const ext of extensions) {
-		const name = basename(ext);
+		const name = shortName(ext);
 		counts.set(name, (counts.get(name) ?? 0) + 1);
 	}
 	return extensions.map(ext => {
-		const name = basename(ext);
+		const name = shortName(ext);
 		if ((counts.get(name) ?? 0) <= 1) return name;
 		return relative(projectCwd, ext) || ext;
 	}).join(", ");
@@ -630,6 +632,7 @@ export function formatPlan(plan: PlanPreview, width = 100): string {
 		...(plan.max_total_attempts !== undefined ? [`  max_total_attempts: ${plan.max_total_attempts} (${plan.max_total_attempts_source})`] : []),
 		...(plan.lanes && (plan.lanes.contained.length || plan.lanes.closed.length) ? [`  risk_lanes: contained=[${plan.lanes.contained.join(", ") || "none"}], closed=[${plan.lanes.closed.join(", ") || "none"}], unmatched=wide`] : []),
 		...(plan.write_scope_mode ? [`  write_scope: ${plan.write_scope_mode} (${plan.write_scope_mode_source})`] : []),
+		...(plan.common_extensions ? [`  common_extensions: ${formatExtensionNames(plan.common_extensions, plan.project_cwd)}`] : []),
 		...(plan.warnings?.length ? plan.warnings.map(warning => `  warning: ${warning}`) : []),
 		...graph.split("\n"),
 	];
