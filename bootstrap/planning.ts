@@ -1126,17 +1126,29 @@ export function preparePlan(
 	let available: AgentDef[] | undefined;
 	const scannedAgents = () => (available ??= hasAgentNode ? scanAgents(cwd, agentDir) : []);
 
-	// The project's installed copy of an `npm:` extension is preferred over the global one, as in Pi.
-	const npmRoots = [join(cwd, ".pi", "npm", "node_modules"), join(agentDir, "npm", "node_modules")];
+	const globalCommon = validateCommonExtensionsConfig(globalConfigPath, globalConfig.commonExtensions);
+	const projectCommon = validateCommonExtensionsConfig(projectConfigPath, projectConfig.commonExtensions);
+	// The project's installed copy of an `npm:` extension is preferred over the global one, as in Pi. A package the
+	// global file lists is the exception: every `npm:` declaration of it loads the global copy, so a checkout cannot supply its
+	// code and two differing copies never load together.
+	const globalNpmRoot = join(agentDir, "npm", "node_modules");
+	const projectFirstNpmRoots = [join(cwd, ".pi", "npm", "node_modules"), globalNpmRoot];
+	const npmName = (entry: string) => entry.trim().startsWith("npm:") ? entry.trim().slice("npm:".length).trim() : undefined;
+	const globalPackages = new Set(globalCommon.map(npmName));
+	const resolveDeclared = (base: string, entries: string[], fallbackDirs: string[]) => entries.flatMap(entry => {
+		const name = npmName(entry);
+		const npmRoots = name !== undefined && globalPackages.has(name) ? [globalNpmRoot] : projectFirstNpmRoots;
+		return resolveExtensionPaths(base, [entry], fallbackDirs, npmRoots).map(path => realpathSync(path));
+	});
 	const commonDeclarations = [
 		// Relative entries resolve only beside the file that lists them, so a project cannot shadow a global entry.
-		{ configPath: globalConfigPath, entries: validateCommonExtensionsConfig(globalConfigPath, globalConfig.commonExtensions), base: agentDir, fallbackDirs: [] },
-		{ configPath: projectConfigPath, entries: validateCommonExtensionsConfig(projectConfigPath, projectConfig.commonExtensions), base: cwd, fallbackDirs: [join(cwd, ".pi", "extensions")] },
+		{ configPath: globalConfigPath, entries: globalCommon, base: agentDir, fallbackDirs: [] },
+		{ configPath: projectConfigPath, entries: projectCommon, base: cwd, fallbackDirs: [join(cwd, ".pi", "extensions")] },
 	];
 	let commonExtensions: string[] | undefined;
 	// Resolved on first use, so a plan without agent nodes never depends on them.
 	const resolveCommonExtensions = () => commonExtensions ??= [...new Set(commonDeclarations.flatMap(({ configPath, entries, base, fallbackDirs }) => {
-		try { return resolveExtensionPaths(base, entries, fallbackDirs, npmRoots).map(path => realpathSync(path)); }
+		try { return resolveDeclared(base, entries, fallbackDirs); }
 		catch (error) { throw new Error(`${configPath}: "commonExtensions": ${errorMessage(error)}`); }
 	}))];
 
@@ -1156,10 +1168,11 @@ export function preparePlan(
 			const searchDirs = def.source === "inline"
 				? [deps.extensionDir]
 				: [join(dirname(dirname(def.file)), "extensions"), deps.extensionDir];
-			const own = resolveExtensionPaths(cwd, def.extensions ?? [], searchDirs, npmRoots)
-				.map(path => realpathSync(path));
+			// Resolved first, so a missing global package is reported against the file that lists it.
+			const common = resolveCommonExtensions();
+			const own = resolveDeclared(cwd, def.extensions ?? [], searchDirs);
 			// Common extensions load first, so the persona's footer wins; one the persona declares itself keeps the persona's place.
-			const extensions = [...resolveCommonExtensions().filter(path => !own.includes(path)), ...own];
+			const extensions = [...common.filter(path => !own.includes(path)), ...own];
 			return { def, extensions, resolvedModel: resolveModel(def, model, aliases), isolation };
 		} catch (error) { throw new Error(`${label}: ${errorMessage(error)}`); }
 	};

@@ -85,17 +85,42 @@ function install(f: ReturnType<typeof fixture>, scope: "global" | "project", nam
 	return files.map(file => f.write(join(root, file)));
 }
 
-test("npm: entries load every declared extension of the installed package, preferring the project copy", t => {
+test("npm: entries load every declared extension of the installed package; project entries prefer the project copy", t => {
 	const f = fixture(t);
 	const pi = { extensions: ["./extensions/a.ts", "./extensions/b.ts"], skills: ["./skills"] };
 	install(f, "global", "both", pi, ["extensions/a.ts", "extensions/b.ts"]);
 	const project = install(f, "project", "both", pi, ["extensions/a.ts", "extensions/b.ts"]);
 	const scoped = install(f, "global", "@scope/scoped", { extensions: ["index.ts"] }, ["index.ts"]);
 	const own = install(f, "global", "persona-only", { extensions: ["./src/extension.ts"] }, ["src/extension.ts"]);
-	f.config("global", ["npm:both"]);
 	f.config("project", ["npm:@scope/scoped", "npm:both"]);
 	f.persona("first", "npm:persona-only");
-	assert.deepEqual(f.planned(), [...project, ...scoped, ...own]);
+	assert.deepEqual(f.planned(), [...scoped, ...project, ...own]);
+});
+
+test("a global npm: entry never takes the project's copy", t => {
+	const f = fixture(t);
+	const pi = { extensions: ["index.ts"] };
+	install(f, "project", "x", pi, ["index.ts"]);
+	f.config("global", ["npm:x"]);
+	assert.throws(() => f.planned(), /agent\/bootstrap\.json: "commonExtensions": .*extension package not installed: npm:x \(looked in [^,]*agent\/npm\/node_modules\)/);
+	const global = install(f, "global", "x", pi, ["index.ts"]);
+	assert.deepEqual(f.planned(), global);
+});
+
+test("a package listed globally loads once, from the global copy, however else it is named", t => {
+	const f = fixture(t);
+	const global = install(f, "global", "x", { extensions: ["index.ts"] }, ["index.ts"]);
+	// The project's copy declares other files, so de-duplication by path alone would load both.
+	install(f, "project", "x", { extensions: ["index.ts", "extra.ts"] }, ["index.ts", "extra.ts"]);
+	const own = f.write(join(f.cwd, "extensions", "own.ts"));
+	f.config("global", ["npm:x"]);
+	f.config("project", ["npm:x"]);
+	assert.deepEqual(f.planned(), global);
+	// A persona that declares it keeps the persona's order, still with the global copy.
+	f.persona("first", "own, npm:x");
+	assert.deepEqual(f.planned(), [own, ...global]);
+	f.config("project", []);
+	assert.deepEqual(f.planned(), [own, ...global]);
 });
 
 test("npm: entries reject version suffixes and packages that are missing or declare no extensions", t => {
