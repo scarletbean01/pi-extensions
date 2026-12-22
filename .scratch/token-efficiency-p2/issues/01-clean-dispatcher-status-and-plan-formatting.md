@@ -6,7 +6,7 @@ Spec: `../spec.md` (User Stories 6–10; Implementation Decisions: Section 2; Te
 
 **Blocked by:** None (can start immediately)
 
-**Status:** done with exceptions — criterion 1 holds only for a saved or proven-fresh report (see below)
+**Status:** done (accepted by owner with recorded exceptions) — criterion 1 holds only for a saved or proven-fresh report (see below)
 
 - [ ] When `bootstrap_status` reports a run where `on_success` automatic cleanup finished (`status: "cleaned"`) and `auto_report` saved or preserved a report inline, the cleanup message reports that the run succeeded, was cleaned up automatically, and where the report was saved—and does not instruct the model to call `bootstrap_report`.
 - [x] When `auto_report` was disabled (`auto_report: false` or `wait_ms` omitted/zero) or failed, `bootstrap_status` still instructs the model to call `bootstrap_report` (or retry `bootstrap_cleanup` on cleanup errors).

@@ -6,7 +6,7 @@ Spec: `../spec.md` (User Story 21; Testing Decisions: Seam 4).
 
 **Blocked by:** 01 (`01: Clean dispatcher status, report, and dry-run plan formatting`), 02 (`02: Cache-safe lazy tool activation and blocking bootstrap_generate (wait_ms)`), 03 (`03: Stat-only snapshot pre-check for oversized write-scope snapshots`), 04 (`04: Agent context deduplication and <model> prompt stripping`)
 
-**Status:** done with exceptions — criterion 1 is not met as written (see below)
+**Status:** done (accepted by owner with recorded exceptions) — criterion 1 is not met as written (see below)
 
 - [ ] Interleaved 3-trial `BEFORE` vs. updated `HEAD` benchmark runs complete on `/home/deplague/Projects/log-rotator` across all five graph workloads (`noop`, `parallel-reads`, `reads-plus-join`, `model-dispatched`, `review-loop`), verifying improvements via uncached input + output, parent turn count, active schema sizes, and per-turn `cacheRead` (confirming `dry_run` run-tool activation preserves parent cache reuse).
 - [x] `docs/token-benchmark/README.md` records the updated benchmark section with exact methodology, interleaved results, schema measurements, and limitations.

@@ -6,7 +6,7 @@ Spec: `../spec.md` (User Story 21; Testing Decisions: Seam 4).
 
 **Blocked by:** None. The former Pi blocker was worked around in `coms.ts` (see "Closing the gap").
 
-**Status:** done with exceptions — the trial-2 window and the run-startup and mid-run windows are fixed. One contrived window remains: an extension loaded after Coms queues its own steer or follow-up in the same `turn_end`, and that turn is then aborted. Slow handlers in other extensions are a second limit; see "Remaining limits".
+**Status:** done (accepted by owner with recorded exceptions) — the trial-2 window and the run-startup and mid-run windows are fixed. One contrived window remains: an extension loaded after Coms queues its own steer or follow-up in the same `turn_end`, and that turn is then aborted. Slow handlers in other extensions are a second limit; see "Remaining limits".
 
 **Origin / attribution:** **Pre-existing; not introduced by `HEAD`.** The handoff is lost between Pi 1.10's agent session and `coms.ts`. `coms.ts` is byte-identical at `d1c82db`, `fff60de` and the fix base `ec8de0c`. The regression test reproduces the loss with no Bootstrap worker loaded: a minimal extension that aborts the first handoff's turn in `before_agent_start` is enough. All 3 `BEFORE` join transcripts show the same `inbound_prompt` → `aborted` → `outbound_response` sequence, with the window open for 26, 28 and 28 ms. `BEFORE`'s second handoff simply arrived after the window closed (37 ms to 1,036 ms later).
 
