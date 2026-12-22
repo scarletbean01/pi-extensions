@@ -106,6 +106,7 @@ export interface ProjectedSteeringNote {
 	claimed_at?: string;
 	delivery_mode?: SteeringDeliveryMode;
 	cancelled_at?: string;
+	durability_unconfirmed?: boolean;
 }
 
 export interface SteeringRunContext {
@@ -939,6 +940,7 @@ export function createSteeringNoteRecordsBatch(params: {
 	text: string;
 	durable?: boolean;
 	writeJson?: typeof atomicJson;
+	removeFile?: (filePath: string) => void;
 }): SteeringNoteRecord[] {
 	assertTaskId(params.taskId);
 	if (typeof params.runToken !== "string" || !params.runToken.trim()) {
@@ -954,6 +956,7 @@ export function createSteeringNoteRecordsBatch(params: {
 	const validText = validateSteeringNoteText(params.text);
 	const durable = Boolean(params.durable);
 	const writeJson = params.writeJson ?? atomicJson;
+	const removeFile = params.removeFile ?? ((filePath: string) => rmSync(filePath, { force: true }));
 	ensureSteeringDir(params.sessionDir, durable);
 
 	return withSyncRunLock(join(params.sessionDir, STEERING_DIR_NAME), () => {
@@ -994,7 +997,7 @@ export function createSteeringNoteRecordsBatch(params: {
 			const remaining: string[] = [];
 			for (const item of written) {
 				try {
-					rmSync(item.path, { force: true });
+					removeFile(item.path);
 				} catch {
 					if (pathEntryExists(item.path)) remaining.push(item.noteId);
 				}
@@ -1176,27 +1179,35 @@ export function cancelSteeringNotesBatch(params: {
 				cancelled_at: cancelledAt,
 				cancelled_by: "human",
 			};
+			const cancelPath = steeringCancelPath(params.sessionDir, noteId);
+			const cancelledProjection = (durabilityUnconfirmed = false): ProjectedSteeringNote => ({
+				note_id: note.note_id,
+				seq: note.seq,
+				task_id: note.task_id,
+				node_id: note.node_id,
+				instance_id: note.instance_id,
+				created_at: note.created_at,
+				author: note.author,
+				text: note.text,
+				state: "cancelled",
+				cancelled_at: cancelRecord.cancelled_at,
+				...(durabilityUnconfirmed ? { durability_unconfirmed: true } : {}),
+			});
 			try {
-				writeJson(steeringCancelPath(params.sessionDir, noteId), cancelRecord, durable);
-				cancelled.push({
-					note_id: note.note_id,
-					seq: note.seq,
-					task_id: note.task_id,
-					node_id: note.node_id,
-					instance_id: note.instance_id,
-					created_at: note.created_at,
-					author: note.author,
-					text: note.text,
-					state: "cancelled",
-					cancelled_at: cancelRecord.cancelled_at,
-				});
+				writeJson(cancelPath, cancelRecord, durable);
+				cancelled.push(cancelledProjection());
 			} catch (error) {
-				notCancelled.push({
-					note_id: noteId,
-					node_id: note.node_id,
-					state: "pending",
-					reason: errorMessage(error),
-				});
+				if (pathEntryExists(cancelPath)) {
+					// A durable atomicJson can throw at directory fsync after the rename, leaving the cancel record on disk.
+					cancelled.push(cancelledProjection(true));
+				} else {
+					notCancelled.push({
+						note_id: noteId,
+						node_id: note.node_id,
+						state: "pending",
+						reason: errorMessage(error),
+					});
+				}
 			}
 		}
 

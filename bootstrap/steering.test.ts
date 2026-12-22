@@ -4100,26 +4100,14 @@ test("bootsteer completions include @all and @persona:<name> in both send and ca
 	]);
 });
 
-test("fix round 1: S1 unique group labels, S2 batch rollback + lock, S3 partial bulk cancel, S4 parked hint, S5 token scrub, S6 pending-only cancel completions, T1 multiline & claim-race notify", async t => {
+test("cancel completions omit targets with 0 pending notes and use pending counts", async t => {
 	const f = setupDispatcherEnv(t);
 	const bootsteer = f.commands.get("bootsteer");
-
-	// S6: with 0 pending notes, cancel position offers neither @all nor @persona:<name>.
-	const reviewPlan = {
-		max_total_attempts: 4, max_total_attempts_source: "request" as const, node_count: 3,
-		loops: [{
-			target: "a1-build", reviewer: "a3-review", members: ["a1-build", "a3-review"],
-			field: "verdict", approve: "approve", reject: "changes_requested", on_reject: "build",
-			max_revisions: 2, on_exhausted: "needs_attention" as const,
-		}],
-	};
-	const run = seedRunManifest(f.store, f.cwd, "fix1-run", {
-		topology: "chain",
-		reviewPlan,
+	const run = seedRunManifest(f.store, f.cwd, "cancel-comp-pending", {
 		nodes: [
-			{ node_id: "build", instance_id: "a1-build", persona_name: "implementer", successor: "a3-review" },
+			{ node_id: "build", instance_id: "a1-build", persona_name: "implementer" },
 			{ node_id: "fix", instance_id: "a2-fix", persona_name: "implementer" },
-			{ node_id: "review", instance_id: "a3-review", persona_name: "reviewer", predecessor: "a1-build" },
+			{ node_id: "review", instance_id: "a3-review", persona_name: "reviewer" },
 		],
 	});
 	await f.hooks.get("session_start")!({}, f.ctx);
@@ -4128,22 +4116,6 @@ test("fix round 1: S1 unique group labels, S2 batch rollback + lock, S3 partial 
 	assert.ok(!emptyCancel.includes(`cancel ${run.task_id} @all`));
 	assert.ok(!emptyCancel.includes(`cancel ${run.task_id} @persona:implementer`));
 
-	// S4 + T1 multiline: mark build Parked (attempt 1 completed inside unfinalized loop) and broadcast multi-line note; verify newlines preserved & parked hint emitted.
-	atomicJson(resultPath(run.session_dir, "a1-build.1"), completionRecord({
-		version: 5, review_plan: reviewPlan, task_id: run.task_id, node_id: "build", persona_name: "implementer",
-		attempt_id: "a1-build.1", instance_id: "a1-build",
-	} as WorkerConfig, { agent_name: "implementer", node_id: "build", status: "success", summary: "Built", detail: "Ok" }, "sent", new Date().toISOString()));
-	f.notifications.length = 0;
-	await bootsteer.handler(`${run.task_id} @all Line one\nLine two`, f.ctx);
-	assert.ok(f.service.listSteeringNotes(run.task_id, { cwd: f.cwd }).every(n => n.text === "Line one\nLine two"));
-	assert.ok(f.notifications.some(([msg, level]) => level === "info" && /build/.test(msg) && /delivered only if a revision happens/i.test(msg)));
-
-	// S6: with pending notes only on implementer after claiming review's note, cancel completions use pending counts and omit reviewer.
-	steering.claimPendingSteeringNotes({
-		sessionDir: run.session_dir, taskId: run.task_id, runToken: run.token,
-		nodeId: "review", instanceId: "a3-review", attemptId: "a3-review.1", deliveryMode: "startup",
-	});
-	f.service.cancelSteeringNotesBulk(run.task_id, { kind: "all" }, f.cwd); // clear all pending first
 	await bootsteer.handler(`${run.task_id} @persona:implementer Only implementer pending`, f.ctx);
 	const cancelComps = bootsteer.getArgumentCompletions(`cancel ${run.task_id} `) ?? [];
 	const allComp = cancelComps.find((c: any) => c.value === `cancel ${run.task_id} @all`);
@@ -4152,18 +4124,70 @@ test("fix round 1: S1 unique group labels, S2 batch rollback + lock, S3 partial 
 	assert.equal(allComp?.description, "2 pending notes");
 	assert.equal(impComp?.description, "2 pending notes");
 	assert.equal(revComp, undefined, "target with 0 pending notes must not be offered in cancel position");
+});
 
-	// T1: command-level claim race in bulk cancel emits "Could not cancel".
-	f.service.cancelSteeringNotesBulk(run.task_id, { kind: "all" }, f.cwd);
+test("cancel completions offer @persona:<name> for pending note even with no live worker", async t => {
+	const f = setupDispatcherEnv(t);
+	const bootsteer = f.commands.get("bootsteer");
+	const run = seedRunManifest(f.store, f.cwd, "cancel-comp-dead", {
+		nodes: [
+			{ node_id: "build", instance_id: "a1-build", persona_name: "implementer" },
+			{ node_id: "review", instance_id: "a2-review", persona_name: "reviewer" },
+		],
+	});
+	f.service.addSteeringNote(run.task_id, "review", "Pending for non-live reviewer", f.cwd);
+	// Remove review's ready.json so listSteerableNodes omits review while its note remains pending.
+	rmSync(readyPath(run.session_dir, "a2-review"), { force: true });
+	assert.deepEqual(f.service.listSteerableNodes(run.task_id, f.cwd).map(n => n.node_id), ["build"]);
+
+	await f.hooks.get("session_start")!({}, f.ctx);
+	const cancelComps = bootsteer.getArgumentCompletions(`cancel ${run.task_id} `) ?? [];
+	const revComp = cancelComps.find((c: any) => c.value === `cancel ${run.task_id} @persona:reviewer`);
+	assert.ok(revComp, "persona with pending note but no live worker must still be offered in cancel completions");
+	assert.equal(revComp.description, "1 pending note");
+});
+
+test("broadcast preserves multi-line newlines and emits parked delivery hint", async t => {
+	const f = setupDispatcherEnv(t);
+	const bootsteer = f.commands.get("bootsteer");
+	const reviewPlan = {
+		max_total_attempts: 4, max_total_attempts_source: "request" as const, node_count: 2,
+		loops: [{
+			target: "a1-build", reviewer: "a2-review", members: ["a1-build", "a2-review"],
+			field: "verdict", approve: "approve", reject: "changes_requested", on_reject: "build",
+			max_revisions: 2, on_exhausted: "needs_attention" as const,
+		}],
+	};
+	const run = seedRunManifest(f.store, f.cwd, "parked-multiline", {
+		topology: "chain",
+		reviewPlan,
+		nodes: [
+			{ node_id: "build", instance_id: "a1-build", persona_name: "implementer", successor: "a2-review" },
+			{ node_id: "review", instance_id: "a2-review", persona_name: "reviewer", predecessor: "a1-build" },
+		],
+	});
+	atomicJson(resultPath(run.session_dir, "a1-build.1"), completionRecord({
+		version: 5, review_plan: reviewPlan, task_id: run.task_id, node_id: "build", persona_name: "implementer",
+		attempt_id: "a1-build.1", instance_id: "a1-build",
+	} as WorkerConfig, { agent_name: "implementer", node_id: "build", status: "success", summary: "Built", detail: "Ok" }, "sent", new Date().toISOString()));
+
+	f.notifications.length = 0;
+	await bootsteer.handler(`${run.task_id} @all Line one\nLine two`, f.ctx);
+	assert.ok(f.service.listSteeringNotes(run.task_id, { cwd: f.cwd }).every(n => n.text === "Line one\nLine two"));
+	assert.ok(f.notifications.some(([msg, level]) => level === "info" && /build/.test(msg) && /delivered only if a revision happens/i.test(msg)));
+});
+
+test("command-level bulk cancel reports claim race with Could not cancel", async t => {
+	const f = setupDispatcherEnv(t);
+	const bootsteer = f.commands.get("bootsteer");
+	const run = seedRunManifest(f.store, f.cwd, "bulk-claim-race", {
+		nodes: [
+			{ node_id: "build", instance_id: "a1-build", persona_name: "implementer" },
+			{ node_id: "fix", instance_id: "a2-fix", persona_name: "implementer" },
+		],
+	});
 	await bootsteer.handler(`${run.task_id} @persona:implementer Race cancel`, f.ctx);
-	const origBatch = steering.cancelSteeringNotesBatch;
-	// Hook status so build is claimed right before cancelSteeringNotesBulk reads records inside lock?
-	// Even cleaner: claim build inside readSteeringRecords? No, hook status on 2nd call during cancelSteeringNotesBulk:
-	// Actually cancelSteeringNotesBulk calls steeringContext once, reads pending, then calls cancelSteeringNotesBatch.
-	// If we claim build right when listSteeringNotes is not involved — wait: we can wrap fs or hook status? No, in cancelSteeringNotesBulk:
-	// steeringContext -> readSteeringRecords -> cancelSteeringNotesBatch.
-	// Let's test via pickPendingSteeringCancelTarget (which calls listSteeringNotes first, then cancelSteeringNotesBulk)!
-	const origList = f.service.listSteeringNotes.bind(f.service);
+
 	const origSelect = f.ctx.ui.select;
 	let claimedInRace = false;
 	f.ctx.ui.select = async (_title: string, choices: string[]) => {
@@ -4183,25 +4207,34 @@ test("fix round 1: S1 unique group labels, S2 batch rollback + lock, S3 partial 
 		assert.ok(f.notifications.some(([msg, level]) => level === "warning" && /Could not cancel 1 steering note/.test(msg) && /already consumed/.test(msg)));
 	} finally {
 		f.ctx.ui.select = origSelect;
-		void origList;
-		void origBatch;
 	}
+});
 
-	// S1 + T1 group label scrubbing: two long texts sharing 245-char prefix + secret path in text.
+test("identical-text cancel group labels are unique and scrub paths", async t => {
+	const f = setupDispatcherEnv(t);
+	const bootsteer = f.commands.get("bootsteer");
+	const run = seedRunManifest(f.store, f.cwd, "cancel-labels", {
+		nodes: [
+			{ node_id: "build", instance_id: "a1-build", persona_name: "implementer" },
+			{ node_id: "fix", instance_id: "a2-fix", persona_name: "implementer" },
+		],
+	});
 	const sharedPrefix = `${f.cwd}/secret.txt ${"x".repeat(240)}`;
 	const groupA = `${sharedPrefix} ALPHA`;
 	const groupB = `${sharedPrefix} BETA`;
 	await bootsteer.handler(`${run.task_id} @persona:implementer ${groupA}`, f.ctx);
 	await bootsteer.handler(`${run.task_id} @persona:implementer ${groupB}`, f.ctx);
-	const seenS1Choices: string[][] = [];
+
+	const origSelect = f.ctx.ui.select;
+	const seenChoices: string[][] = [];
 	f.ctx.ui.select = async (_title: string, choices: string[]) => {
-		seenS1Choices.push(choices);
+		seenChoices.push(choices);
 		const groupChoices = choices.filter(c => c.startsWith("All 2 pending notes with this text"));
-		return groupChoices[1]; // Select group B specifically!
+		return groupChoices[1];
 	};
 	try {
 		await bootsteer.handler(`cancel ${run.task_id}`, f.ctx);
-		const groupChoices = seenS1Choices[0]!.filter(c => c.startsWith("All 2 pending notes with this text"));
+		const groupChoices = seenChoices[0]!.filter(c => c.startsWith("All 2 pending notes with this text"));
 		assert.equal(groupChoices.length, 2);
 		assert.notEqual(groupChoices[0], groupChoices[1], "group labels with identical prefix must be unique");
 		assert.doesNotMatch(groupChoices[0]!, /secret\.txt/);
@@ -4212,8 +4245,15 @@ test("fix round 1: S1 unique group labels, S2 batch rollback + lock, S3 partial 
 	} finally {
 		f.ctx.ui.select = origSelect;
 	}
+});
 
-	// S5: raw @... token with path/control chars is scrubbed before echoing.
+test("invalid @target and @persona:<name> tokens are scrubbed before echoing", async t => {
+	const f = setupDispatcherEnv(t);
+	const bootsteer = f.commands.get("bootsteer");
+	const run = seedRunManifest(f.store, f.cwd, "scrub-tokens", {
+		nodes: [{ node_id: "build", instance_id: "a1-build", persona_name: "implementer" }],
+	});
+
 	f.notifications.length = 0;
 	await bootsteer.handler(`${run.task_id} @/tmp/secret/bad\u001b[31m hello`, f.ctx);
 	assert.equal(f.notifications.at(-1)?.[1], "error");
@@ -4225,8 +4265,16 @@ test("fix round 1: S1 unique group labels, S2 batch rollback + lock, S3 partial 
 	assert.equal(f.notifications.at(-1)?.[1], "error");
 	assert.doesNotMatch(f.notifications.at(-1)?.[0] ?? "", /\/tmp\/secret\/persona/);
 	assert.match(f.notifications.at(-1)?.[0] ?? "", /\[redacted-path\]/);
+});
 
-	// S2 + T1 lock: fault injection mid-broadcast rolls back all written notes (even post-rename) and runs under steering lock.
+test("createSteeringNoteRecordsBatch rolls back written notes under steering lock and reports unremovable files", async t => {
+	const f = setupDispatcherEnv(t);
+	const run = seedRunManifest(f.store, f.cwd, "batch-rollback", {
+		nodes: [
+			{ node_id: "build", instance_id: "a1-build", persona_name: "implementer" },
+			{ node_id: "fix", instance_id: "a2-fix", persona_name: "implementer" },
+		],
+	});
 	const beforeFaultCount = f.service.listSteeringNotes(run.task_id, { cwd: f.cwd }).length;
 	let writeAttempt = 0;
 	let sawLockHeld = false;
@@ -4253,18 +4301,52 @@ test("fix round 1: S1 unique group labels, S2 batch rollback + lock, S3 partial 
 		});
 	}, /Simulated post-rename fsync failure/);
 	assert.equal(sawLockHeld, true, "batch create must hold the steering lock");
-	assert.equal(f.service.listSteeringNotes(run.task_id, { cwd: f.cwd }).length, beforeFaultCount, "S2 rollback must leave 0 new notes on disk");
+	assert.equal(f.service.listSteeringNotes(run.task_id, { cwd: f.cwd }).length, beforeFaultCount, "rollback must leave 0 new notes on disk");
 
-	// S3 + T1 lock: partial failure in cancelSteeringNotesBatch reports failed note in not_cancelled and runs under steering lock.
-	const pendingForS3 = f.service.listSteeringNotes(run.task_id, { cwd: f.cwd }).filter(n => n.state === "pending");
-	assert.equal(pendingForS3.length, 2);
+	// When rollback cannot remove a written note file, error names the remaining note_id(s).
+	let failedWriteAttempt = 0;
+	assert.throws(() => {
+		steering.createSteeringNoteRecordsBatch({
+			sessionDir: run.session_dir,
+			taskId: run.task_id,
+			runToken: run.token,
+			targets: [
+				{ nodeId: "build", instanceId: "a1-build" },
+				{ nodeId: "fix", instanceId: "a2-fix" },
+			],
+			text: "Rollback leaves file",
+			writeJson: (filePath, record, durable) => {
+				failedWriteAttempt++;
+				atomicJson(filePath, record, durable);
+				if (failedWriteAttempt === 2) {
+					throw new Error("Simulated write failure");
+				}
+			},
+			removeFile: () => {
+				throw new Error("EACCES: unlink denied");
+			},
+		});
+	}, /Simulated write failure \(rollback left steering note\(s\) on disk: sn-0001-[a-f0-9]+, sn-0002-[a-f0-9]+\)/);
+});
+
+test("cancelSteeringNotesBatch reports pre-write failures in not_cancelled and counts post-rename fsync throws as cancelled", async t => {
+	const f = setupDispatcherEnv(t);
+	const run = seedRunManifest(f.store, f.cwd, "cancel-faults", {
+		nodes: [
+			{ node_id: "build", instance_id: "a1-build", persona_name: "implementer" },
+			{ node_id: "fix", instance_id: "a2-fix", persona_name: "implementer" },
+		],
+	});
+	const n1 = f.service.addSteeringNote(run.task_id, "build", "Note 1", f.cwd);
+	const n2 = f.service.addSteeringNote(run.task_id, "fix", "Note 2", f.cwd);
+
 	let cancelWriteAttempt = 0;
 	let cancelSawLock = false;
 	const s3Res = steering.cancelSteeringNotesBatch({
 		sessionDir: run.session_dir,
 		taskId: run.task_id,
 		runToken: run.token,
-		noteIds: pendingForS3.map(n => n.note_id),
+		noteIds: [n1.note_id, n2.note_id],
 		writeJson: (filePath, record, durable) => {
 			cancelWriteAttempt++;
 			if (existsSync(join(run.session_dir, `${steering.STEERING_DIR_NAME}.lock`))) {
@@ -4280,6 +4362,24 @@ test("fix round 1: S1 unique group labels, S2 batch rollback + lock, S3 partial 
 	assert.equal(s3Res.cancelled.length, 1);
 	assert.equal(s3Res.not_cancelled.length, 1);
 	assert.match(s3Res.not_cancelled[0]!.reason, /Simulated cancel write EIO/);
+
+	// Post-rename fsync failure: cancel record exists on disk, so note is counted as cancelled with durability_unconfirmed.
+	const postRenameRes = steering.cancelSteeringNotesBatch({
+		sessionDir: run.session_dir,
+		taskId: run.task_id,
+		runToken: run.token,
+		noteIds: [n2.note_id],
+		durable: true,
+		writeJson: (filePath, record, durable) => {
+			atomicJson(filePath, record, durable);
+			throw new Error("Simulated directory fsync failure after rename");
+		},
+	});
+	assert.equal(postRenameRes.cancelled.length, 1);
+	assert.equal(postRenameRes.cancelled[0]!.note_id, n2.note_id);
+	assert.equal(postRenameRes.cancelled[0]!.durability_unconfirmed, true);
+	assert.equal(postRenameRes.not_cancelled.length, 0);
+	assert.equal(f.service.listSteeringNotes(run.task_id, { cwd: f.cwd }).filter(n => n.state === "pending").length, 0);
 });
 
 

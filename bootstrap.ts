@@ -391,6 +391,7 @@ export default function (pi: ExtensionAPI) {
 		skipped: Array<{ task_id: string; reason: string }>;
 		nodesByRun: Map<string, ReturnType<BootstrapService["listSteerableNodes"]>>;
 		notesByRun: Map<string, ReturnType<BootstrapService["listSteeringNotes"]>>;
+		personasByRun: Map<string, Map<string, string>>;
 		failedReason?: string;
 	} | undefined;
 	let sessionShutDown = false;
@@ -2317,7 +2318,9 @@ export default function (pi: ExtensionAPI) {
 			return;
 		}
 		if (result.cancelled.length > 0) {
-			const summary = result.cancelled.map(item => `${item.note_id} (${item.node_id})`).join(", ");
+			const summary = result.cancelled
+				.map(item => `${item.note_id} (${item.node_id})${item.durability_unconfirmed ? " [durability unconfirmed]" : ""}`)
+				.join(", ");
 			ctx.ui.notify(
 				`Cancelled ${result.cancelled.length} pending steering note(s) in run ${result.task_id}${targetLabel ? ` (${targetLabel})` : ""}: ${summary}.`,
 				"info",
@@ -2358,6 +2361,7 @@ export default function (pi: ExtensionAPI) {
 						skipped,
 						nodesByRun: new Map(),
 						notesByRun: new Map(),
+						personasByRun: new Map(),
 					};
 					const unwarnedSkipped = skipped.filter(item => {
 						const key = `skipped:${item.task_id}:${item.reason}`;
@@ -2377,6 +2381,7 @@ export default function (pi: ExtensionAPI) {
 						skipped: [],
 						nodesByRun: new Map(),
 						notesByRun: new Map(),
+						personasByRun: new Map(),
 						failedReason: msg,
 					};
 					warnOnce(`discover:${msg}`, `Steering completion discovery warning: ${msg}`);
@@ -2417,6 +2422,25 @@ export default function (pi: ExtensionAPI) {
 					return [];
 				}
 			};
+			const getCachedPersonaByInstance = (taskId: string): Map<string, string> => {
+				if (cache.personasByRun.has(taskId)) return cache.personasByRun.get(taskId)!;
+				try {
+					const manifest = service.store.load(taskId, activeProjectCwd, true);
+					const map = new Map<string, string>();
+					for (const entry of manifest.pane_manifest) {
+						if (entry.kind !== "command" && entry.persona_name) {
+							map.set(entry.instance_id, entry.persona_name);
+						}
+					}
+					cache.personasByRun.set(taskId, map);
+					return map;
+				} catch (error) {
+					const msg = errorMessage(error);
+					cache.personasByRun.set(taskId, new Map());
+					warnOnce(`manifest:${taskId}:${msg}`, `Steering completion warning for run ${taskId}: ${msg}`);
+					return new Map();
+				}
+			};
 			const items = new Map<string, { value: string; label: string; description?: string }>();
 			const add = (value: string, label: string, description?: string) => {
 				if (value.startsWith(prefix)) items.set(value, { value, label, ...(description ? { description } : {}) });
@@ -2445,7 +2469,7 @@ export default function (pi: ExtensionAPI) {
 				const pendingNotes = getCachedNotes(taskId).filter(item => item.state === "pending");
 				if (pendingNotes.length === 0) return;
 				add(`${commandPrefix}@all`, "@all", `${pendingNotes.length} pending ${pendingNotes.length === 1 ? "note" : "notes"}`);
-				const personaByInstance = new Map(getCachedNodes(taskId).map(node => [node.instance_id, node.persona_name]));
+				const personaByInstance = getCachedPersonaByInstance(taskId);
 				const pendingByPersona = new Map<string, number>();
 				for (const note of pendingNotes) {
 					const persona = personaByInstance.get(note.instance_id);
