@@ -10,4 +10,4 @@ Source spec: [`./spec.md`](./spec.md). Tickets are local markdown under `issues/
 | 04 | [Agent context deduplication and `<model>` prompt stripping](./issues/04-agent-context-dedup-and-model-strip.md) | — |
 | 05 | [Interleaved token benchmark verification and docs sweep](./issues/05-interleaved-benchmark-and-docs-sweep.md) | 01, 02, 03, 04 |
 
-Initial frontier (ready to start in parallel): `01`, `03`, `04`.
+State on 2026-12-22: 02, 03 and 04 are `done`; 01, 05 and 06 ([join lost-handoff race](./issues/06-investigate-join-lost-handoff-race.md), opened by 05) are `done with exceptions`. Each ticket ends with its evidence.

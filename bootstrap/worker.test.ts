@@ -352,6 +352,42 @@ test("a worker that settles without completing records a recoverable failure", a
 	assert.equal(f.shutdowns, 1);
 });
 
+test("a Coms wake that arrives after the attempt was recorded as failed does not restart it", async t => {
+	// Coms hands over a held prompt once an aborted run settles, which is where the worker records the failure.
+	const f = fixture(t);
+	await f.start();
+	await f.hooks.get("before_agent_start")!({ systemPrompt: "BASE" });
+	await f.hooks.get("agent_settled")!({ aborted: true }, f.context);
+	assert.match(readJson<any>(join(f.root, `${f.config.instance_id}.error.json`)).error, /aborted before recording a result/);
+	assert.equal(f.aborts, 0);
+
+	const result = await f.hooks.get("before_agent_start")!({
+		systemPrompt: "BASE", messageType: "custom",
+		message: { customType: "coms-inbound", content: "[from peer @ /tmp]\n\nOne more question.", details: { msg_id: "late", sender_session: "peer-session" } },
+	});
+	assert.equal(f.aborts, 1);
+	assert.equal(result, undefined);
+});
+
+test("a Coms wake that arrives after the attempt was cancelled does not start a turn", async t => {
+	const f = fixture(t);
+	await f.start();
+	await f.hooks.get("before_agent_start")!({ systemPrompt: "BASE" });
+	writeCancelRecord(f.root, {
+		identity: { run_id: f.config.task_id, node_id: f.config.node_id, persona_name: f.config.persona_name, attempt_id: f.config.attempt_id, instance_id: f.config.instance_id },
+		scope: "node", reason: "Cancelled", requestedAt: new Date().toISOString(), graceMs: 0,
+	});
+	await f.hooks.get("agent_settled")!({ aborted: true }, f.context);
+	const abortsAtCancel = f.aborts;
+
+	const result = await f.hooks.get("before_agent_start")!({
+		systemPrompt: "BASE", messageType: "custom",
+		message: { customType: "coms-inbound", content: "[from peer @ /tmp]\n\nOne more question.", details: { msg_id: "late", sender_session: "peer-session" } },
+	});
+	assert.equal(f.aborts, abortsAtCancel + 1);
+	assert.equal(result, undefined);
+});
+
 test("already delivered durable results are not forwarded again after worker reload", async t => {
 	const f = fixture(t, { topology: "chain", successor: "a2-second" });
 	atomicJson(resultPath(f.root, f.config.instance_id), {

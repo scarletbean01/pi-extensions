@@ -1957,6 +1957,8 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 		const customMessage = event.messageType === "custom" ? event.message : undefined;
 		const messageDetails = customMessage?.details;
 		startingHandoffId = handoffWake && isRecord(messageDetails) && typeof messageDetails.msg_id === "string" ? messageDetails.msg_id : undefined;
+		// A recorded failure is final. Coms can hand over a prompt it held as soon as the failed run settles.
+		if (failureRecorded && !completed && handoffWake) { ctx.abort(); return; }
 		if (ownLoop(config) && completed && handoffWake && !delivered) {
 			// Let an in-flight completion finish writing the previous attempt before advancing.
 			if (completionSettled) await completionSettled;
@@ -2001,6 +2003,8 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 				}
 			} catch (error) { ctx.abort(); recordFailure(errorMessage(error), incoming); return; }
 		} else if (delivered || holdForAttention) { ctx.abort(); return; }
+		// Likewise a cancelled attempt: it counts as completed, but must not start another turn.
+		if (handoffWake && completed && !delivered && readCancellation(config).cancelled) { ctx.abort(); return; }
 		const incomingDisposition = dispositionPath(incoming.session_dir, activeKey(incoming));
 		if (incoming.review_plan && existsSync(incomingDisposition)) {
 			settleReviewDisposition(incoming, incomingDisposition);

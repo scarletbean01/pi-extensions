@@ -42,10 +42,12 @@ function installRawBriefBehavior(editor: PiEditor, onExactSubmit?: (text: string
 		Object.defineProperty(editor, name, { configurable: true, writable: true, value });
 	};
 
-	const layoutText = privateEditorMethod(editor, "layoutText");
-	if (layoutText) definePrivateMethod("layoutText", (...args) => withDisplayLines(editor, () => layoutText(...args)));
-	const buildVisualLineMap = privateEditorMethod(editor, "buildVisualLineMap");
-	if (buildVisualLineMap) definePrivateMethod("buildVisualLineMap", (...args) => withDisplayLines(editor, () => buildVisualLineMap(...args)));
+	// render is public, so controls stay sanitized even if Pi renames its private layout methods again.
+	// Cursor movement must wrap the same text that is drawn. Pi 1.11 lays out in getVisualLayout; older versions use the other two.
+	for (const name of ["render", "getVisualLayout", "layoutText", "buildVisualLineMap"]) {
+		const layout = privateEditorMethod(editor, name);
+		if (layout) definePrivateMethod(name, (...args) => withDisplayLines(editor, () => layout(...args)));
+	}
 	const normalizeText = privateEditorMethod(editor, "normalizeText");
 	if (normalizeText) definePrivateMethod("normalizeText", (text) => typeof text === "string" ? text : "");
 	const expandPasteMarkers = privateEditorMethod(editor, "expandPasteMarkers");

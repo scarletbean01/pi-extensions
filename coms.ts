@@ -14,7 +14,7 @@
  */
 
 import type { AgentToolResult, ExtensionAPI, ExtensionContext, Theme } from "@mariozechner/pi-coding-agent";
-import { DynamicBorder } from "@mariozechner/pi-coding-agent";
+import { DynamicBorder, SettingsManager } from "@mariozechner/pi-coding-agent";
 import { Text, Container, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@mariozechner/pi-tui";
 import type { AutocompleteItem } from "@mariozechner/pi-tui";
 import { Type } from "@sinclair/typebox";
@@ -40,6 +40,7 @@ function configuredPositiveMs(rawValue: string | undefined, fallbackMs: number):
 const ACK_TIMEOUT_MS = configuredPositiveMs(process.env.PI_COMS_ACK_TIMEOUT_MS, 5_000);
 const PING_INTERVAL_MS = configuredPositiveMs(process.env.PI_COMS_PING_INTERVAL_MS, 10_000);
 const KEEPALIVE_INTERVAL_MS = 30_000;
+const HELD_POLL_MS = 250;
 const LINE_CAP_BYTES = 256 * 1024; // Includes the trailing newline byte of each frame.
 
 const FALLBACK_PALETTE = [
@@ -709,13 +710,15 @@ export default function (pi: ExtensionAPI) {
 	let currentCtx: ExtensionContext | null = null;
 	let currentInbound: InboundContext | null = null;
 	type InboundMessage = { customType: "coms-inbound"; content: string; display: true; details: Record<string, unknown> };
-	/** Inbound prompts that arrived while an aborted run was finishing; delivered on agent_settled. */
-	const heldInbound: InboundMessage[] = [];
 	/**
-	 * Inbound prompts handed to Pi whose coms-inbound message has not started yet. Pi does not drain its
-	 * follow-up queue after an aborted run and gives extensions no way to read or drain that queue, so an
-	 * entry still here when an aborted run settles is stranded until some later run starts. Diagnostic only.
+	 * Inbound prompts Coms has accepted but not yet handed to Pi. Pi never drains its follow-up queue after an
+	 * aborted run and lets extensions neither read nor clear it, so a prompt left there is stranded. While the
+	 * session is busy, Coms therefore keeps prompts here and hands them over only where Pi is sure to consume
+	 * them: at the last turn of a run (turn_end), or once the session is idle.
 	 */
+	const heldInbound: InboundMessage[] = [];
+	let heldTimer: NodeJS.Timeout | null = null;
+	/** Handed to Pi, coms-inbound message not started yet. Diagnostic only, see agent_settled. */
 	const awaitingStart = new Set<string>();
 
 	function currentRunAborted(): boolean {
@@ -723,6 +726,66 @@ export default function (pi: ExtensionAPI) {
 			return currentCtx?.signal?.aborted === true;
 		} catch {
 			return false; // stale context after a session replacement: no run of ours is active
+		}
+	}
+
+	/** Busy covers the whole run, including its startup (before it has an abort signal), and compaction. */
+	function sessionIdle(): boolean {
+		try {
+			return currentCtx?.isIdle() !== false;
+		} catch {
+			return true; // stale context after a session replacement: no run of ours is active
+		}
+	}
+
+	/** Follow-up of the current turn when the session is busy, otherwise the start of a new run. */
+	function handToPi(message: InboundMessage): void {
+		const msgId = message.details.msg_id as string;
+		awaitingStart.add(msgId);
+		try {
+			pi.sendMessage(message, { deliverAs: "followUp", triggerTurn: true });
+		} catch (err) {
+			awaitingStart.delete(msgId);
+			throw err;
+		}
+	}
+
+	function stopHeldTimer(): void {
+		if (heldTimer) clearInterval(heldTimer);
+		heldTimer = null;
+	}
+
+	function holdInbound(message: InboundMessage): void {
+		heldInbound.push(message);
+		if (heldTimer) return;
+		// No turn or settle event follows a manual compaction, or a run that failed to start.
+		heldTimer = setInterval(() => { if (sessionIdle()) releaseHeld(); }, HELD_POLL_MS);
+		heldTimer.unref?.();
+	}
+
+	function releaseHeld(all = false): void {
+		for (const message of heldInbound.splice(0, all ? heldInbound.length : 1)) {
+			try {
+				handToPi(message);
+			} catch (e: any) {
+				const msgId = message.details.msg_id as string;
+				inboundQueue.delete(msgId);
+				try {
+					pi.appendEntry("coms-log", { event: "inbound_delivery_failed", msg_id: msgId, reason: e?.message ?? String(e) });
+				} catch {
+					// best-effort
+				}
+			}
+		}
+		if (heldInbound.length === 0) stopHeldTimer();
+	}
+
+	/** Extensions are not told the follow-up mode; read the setting Pi takes it from. */
+	function followUpModeAll(ctx: ExtensionContext): boolean {
+		try {
+			return SettingsManager.create(ctx.cwd, undefined, { projectTrusted: ctx.isProjectTrusted() }).getFollowUpMode() === "all";
+		} catch {
+			return false; // one at a time is the safe choice: nothing is left waiting on Pi's queue
 		}
 	}
 
@@ -776,17 +839,11 @@ export default function (pi: ExtensionAPI) {
 			},
 		};
 		try {
-			// Pi queues a busy follow-up on the running agent, but an aborted run never drains that
-			// queue, even when the follow-up arrives during agent_end (for example while this extension
-			// is still sending the aborted turn's reply). Hold it and deliver it once the run settles.
-			if (currentRunAborted()) heldInbound.push(message);
-			else {
-				awaitingStart.add(env.msg_id);
-				pi.sendMessage(message, { deliverAs: "followUp", triggerTurn: true });
-			}
+			// A busy session must not queue it in Pi yet (see heldInbound); keep arrival order.
+			if (heldInbound.length === 0 && sessionIdle()) handToPi(message);
+			else holdInbound(message);
 		} catch (err) {
 			// If sendMessage fails, drop the inbound and nack.
-			awaitingStart.delete(env.msg_id);
 			inboundQueue.delete(env.msg_id);
 			nack(socket, env.msg_id, "internal error");
 			return;
@@ -1763,10 +1820,23 @@ export default function (pi: ExtensionAPI) {
 		}
 	});
 
+	pi.on("turn_end", async (event, ctx) => {
+		if (heldInbound.length === 0) return;
+		// Hand over only at a run's last turn, where Pi takes the follow-up before anything else can end the run.
+		// After tool calls more turns may follow, and anything already queued would go first; an abort during
+		// either would strand it. Those, aborted and failed turns leave it held until a later turn or settle.
+		const message = (event as any)?.message;
+		if (!message || message.stopReason === "aborted" || message.stopReason === "error") return;
+		if (Array.isArray(message.content) && message.content.some((part: any) => part?.type === "toolCall")) return;
+		// pendingMessages (turn_end boundary, Pi 1.10+) also shows custom messages queued by other extensions.
+		if (currentRunAborted() || ctx.hasPendingMessages() || (event as any).context?.pendingMessages?.length) return;
+		releaseHeld(followUpModeAll(ctx));
+	});
+
 	pi.on("agent_settled", async (event) => {
 		if ((event as any)?.aborted === true) {
-			// Queued before the abort (mid-run, or while the run was starting): Pi left it on the agent's
-			// follow-up queue. It is delivered only if another run starts; record it so a stalled peer is visible.
+			// Still on Pi's follow-up queue after all (another extension queued or aborted behind our turn_end):
+			// it runs only if another run starts, so record it to make a stalled peer visible.
 			for (const msgId of [...awaitingStart]) {
 				awaitingStart.delete(msgId);
 				if (!inboundQueue.has(msgId)) continue;
@@ -1777,22 +1847,8 @@ export default function (pi: ExtensionAPI) {
 				}
 			}
 		}
-		// Pi defers a triggerTurn message sent during agent_settled until the session is idle, then starts a run.
-		for (const message of heldInbound.splice(0)) {
-			const msgId = message.details.msg_id as string;
-			try {
-				awaitingStart.add(msgId);
-				pi.sendMessage(message, { deliverAs: "followUp", triggerTurn: true });
-			} catch (e: any) {
-				awaitingStart.delete(msgId);
-				inboundQueue.delete(msgId);
-				try {
-					pi.appendEntry("coms-log", { event: "inbound_delivery_failed", msg_id: msgId, reason: e?.message ?? String(e) });
-				} catch {
-					// best-effort
-				}
-			}
-		}
+		// One new run per settle; its own last turn releases the rest. Pi starts it once the session is idle.
+		releaseHeld();
 	});
 
 	// ━━ /coms slash command ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -1828,6 +1884,8 @@ export default function (pi: ExtensionAPI) {
 		process.off("SIGTERM", onSigterm);
 		if (pingTimer) { try { clearInterval(pingTimer); } catch { /* ignore */ } pingTimer = null; }
 		if (keepaliveTimer) { try { clearInterval(keepaliveTimer); } catch { /* ignore */ } keepaliveTimer = null; }
+		stopHeldTimer();
+		heldInbound.length = 0;
 		if (server) {
 			try { server.close(); } catch { /* ignore */ }
 			server = null;

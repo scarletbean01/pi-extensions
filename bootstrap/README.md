@@ -187,6 +187,14 @@ Each agent process gets a Coms hop limit of `max(5, total attempt budget + 2)`. 
 
 Coms still assigns a numbered name when a requested name is already in use. A Bootstrap Agent checks its registered Coms name before acknowledging readiness; if Coms renamed it, launch fails immediately with an error naming the planned and assigned names.
 
+**Delivery to a busy Agent.** Pi (checked on 1.10.0 and 1.11.0) never drains its follow-up queue after an aborted run and gives extensions no way to read or clear that queue. So while a session is busy (a run, including its startup, or a compaction), Coms keeps an incoming prompt itself instead of queueing it in Pi:
+
+- At a run's last turn (no tool calls, nothing else queued) Coms hands it over and it joins that run as a follow-up: one prompt per turn, or all held prompts together with `followUpMode: "all"`.
+- If the run ends any other way (abort, error, a terminating tool result, manual compaction), it starts a new run once the session is idle, one prompt at a time. A prompt therefore survives an abort, and its turn starts right after it. This includes Esc in the TUI, which would otherwise clear Pi's queue.
+- A worker whose Attempt is already recorded as failed or cancelled refuses that wake without a model call.
+
+Two limits remain. Held prompts live in memory, so they are lost if the session shuts down first. And if an extension loaded after Coms queues its own steer or follow-up in the same `turn_end`, and that turn is then aborted, Pi keeps the prompt for a later run; Coms logs it as `inbound_stranded`.
+
 ## Dispatcher tool activation
 
 Dispatcher tool descriptions are concise contracts; the reference behavior remains in this guide and [HOST.md](HOST.md). All eight tools remain registered and are **activate-once** within each dispatcher session:

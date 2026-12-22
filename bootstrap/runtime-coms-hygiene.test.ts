@@ -167,7 +167,7 @@ import { registerHooks } from "node:module";
 import * as readline from "node:readline";
 
 const typeboxUrl = \`data:text/javascript,\${encodeURIComponent("export const Type = new Proxy({}, {get: (_, name) => (...args) => ({kind: name, args})});")}\`;
-const piAgentUrl = \`data:text/javascript,\${encodeURIComponent("export class DynamicBorder {}")}\`;
+const piAgentUrl = \`data:text/javascript,\${encodeURIComponent("export class DynamicBorder {} export class SettingsManager {}")}\`;
 const piTuiUrl = \`data:text/javascript,\${encodeURIComponent("export class Text {} export class Container {} export function truncateToWidth(s) { return s; } export function visibleWidth(s) { return s.length; } export function wrapTextWithAnsi(s) { return [s]; }")}\`;
 
 registerHooks({
