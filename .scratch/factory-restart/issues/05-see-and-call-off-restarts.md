@@ -13,3 +13,8 @@
 - [ ] A pending restart survives a crash, reload and takeover, and is shown from durable records.
 - [ ] The factory docs are updated.
 - [ ] Every doc this ticket makes stale or incomplete is updated in the same change: the factory docs, `bootstrap/README.md`, `bootstrap/HOST.md` where the Host contract is touched, `bootstrap/RELEASE-NOTES.md` and `GLOSSARY.md`.
+
+## Notes from ticket 02's review
+
+- Until this ticket lands, a pending restart cannot be discarded ("input is settled; launch may have started"), so one that cannot launch blocks the queue.
+- The viewer shows "Finished and settled." and a "Failed run ... requires operator review" item beside `is_final: false`.

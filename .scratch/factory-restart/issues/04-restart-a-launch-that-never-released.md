@@ -14,3 +14,7 @@
 - [ ] A manual retry and an automatic restart of the same attempt cannot both launch.
 - [ ] Once the limit is used up, the input waits for the operator as it does today. The factory docs are updated.
 - [ ] Every doc this ticket makes stale or incomplete is updated in the same change: the factory docs, `bootstrap/README.md`, `bootstrap/HOST.md` where the Host contract is touched, `bootstrap/RELEASE-NOTES.md` and `GLOSSARY.md`.
+
+## Notes from ticket 02's review
+
+- Reuse ticket 02's handling of mixed chains of unreleased and restarted attempts (retry gate in `factory/launch.ts`, evidence evaluator in `bootstrap/factory-evidence.ts`) and test the automatic relaunch over the same chains. Ticket 02's review proved non-release only by takeover, not by the same session's settle.

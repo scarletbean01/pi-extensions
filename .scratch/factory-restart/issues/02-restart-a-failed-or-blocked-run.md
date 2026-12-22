@@ -4,21 +4,21 @@
 
 **Blocked by:** 01
 
-**Status:** ready-for-agent
+**Status:** done (1237f28; CLEAN after three review rounds by Claude Opus 5.6. Typecheck clean; deterministic suite 2636 pass, 0 fail, 4 opt-in or missing-capability skips)
 
-- [ ] A definition can set a restart limit of 1 to 3, default 1 when restarts are on. Absent means off, frozen versions keep their digests, and an out-of-range value is rejected at publish and update with a message naming the range.
-- [ ] The limit is part of the version digest, and each input follows the version it was accepted under.
-- [ ] A `partial` node feeding a require-success node ends `blocked`, and the input restarts with its brief unchanged. A `failed` run restarts too.
-- [ ] The pending restart is recorded in the same transaction that settles the run, so no queued input can launch first.
-- [ ] The restart takes new **Capacity holds** through the normal reservation path, with new attempt, task and request identities under the same input, bound version and queue position.
-- [ ] Nothing restarts for `succeeded`, `partial`, `cancelled` or `needs_attention` outcomes, a run with cancellation intent, a run that raised an exhaustion request, any uncertainty, an **Operator clearance**, or a deleted factory.
-- [ ] A **Stopped factory** launches no restart; a restart pending when it stopped launches after resume.
-- [ ] A used-up limit leaves the input settled as today and the queue moves on.
-- [ ] Repeated and concurrent scheduler advances, and a takeover between settlement and launch, produce exactly one restart per failed run.
-- [ ] Factory deletion refuses while a restart is pending.
-- [ ] Storage moves past version 14 by explicit write only. Read-only commands do not migrate, and older builds refuse the new store.
-- [ ] Tests drive the factory operations and queue scheduler against a fake Herdr and real temporary databases. The factory docs are updated.
-- [ ] Every doc this ticket makes stale or incomplete is updated in the same change: the factory docs, `bootstrap/README.md`, `bootstrap/HOST.md` where the Host contract is touched, `bootstrap/RELEASE-NOTES.md` and `GLOSSARY.md`.
+- [x] A definition can set a restart limit of 1 to 3, default 1 when restarts are on. Absent means off, frozen versions keep their digests, and an out-of-range value is rejected at publish and update with a message naming the range.
+- [x] The limit is part of the version digest, and each input follows the version it was accepted under.
+- [x] A `partial` node feeding a require-success node ends `blocked`, and the input restarts with its brief unchanged. A `failed` run restarts too.
+- [x] The pending restart is recorded in the same transaction that settles the run, so no queued input can launch first.
+- [x] The restart takes new **Capacity holds** through the normal reservation path, with new attempt, task and request identities under the same input, bound version and queue position.
+- [x] Nothing restarts for `succeeded`, `partial`, `cancelled` or `needs_attention` outcomes, a run with cancellation intent, a run that raised an exhaustion request, any uncertainty, an **Operator clearance**, or a deleted factory.
+- [x] A **Stopped factory** launches no restart; a restart pending when it stopped launches after resume.
+- [x] A used-up limit leaves the input settled as today and the queue moves on.
+- [x] Repeated and concurrent scheduler advances, and a takeover between settlement and launch, produce exactly one restart per failed run.
+- [x] Factory deletion refuses while a restart is pending.
+- [x] Storage moves past version 14 by explicit write only. Read-only commands do not migrate, and older builds refuse the new store.
+- [x] Tests drive the factory operations and queue scheduler against a fake Herdr and real temporary databases. The factory docs are updated.
+- [x] Every doc this ticket makes stale or incomplete is updated in the same change: the factory docs, `bootstrap/README.md`, `bootstrap/HOST.md` where the Host contract is touched, `bootstrap/RELEASE-NOTES.md` and `GLOSSARY.md`.
 
 ## Notes from ticket 01's review
 
