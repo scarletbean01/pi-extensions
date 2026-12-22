@@ -867,3 +867,191 @@ test("pending restart is atomic with settlement, unique per failed attempt, and 
 	assert.equal(decSettled.restart_pending, undefined, "unreadable exhaustion check must fail closed and not restart");
 	assert.equal(f2.readRestartRows(facDec.factory_id).length, 0);
 });
+
+for (const retriedOutcome of ["success", "failure"] as const) {
+	test(`restart whose launch fails before release can be manually retried and settles cleanly (retried=${retriedOutcome})`, async t => {
+		const f = restartFixture(t);
+		const fac = f.publish(`retry-after-restart-${retriedOutcome}`, {
+			...f.draft,
+			restart: { max_restarts: 2 },
+		});
+		const auth1 = createManagerAuthority({ pi_session_id: "mgr-1", pi_session_file: join(f.root, "mgr-1.jsonl"), pid: 999999997 });
+		f.open()({ action: "resume", factory_id: fac.factory_id, authority: auth1 });
+		const first = f.open()({ action: "submit", factory_id: fac.factory_id, reference: "in-1", brief: "Work", authority: auth1 });
+		const second = f.open()({ action: "submit", factory_id: fac.factory_id, reference: "in-2", brief: "Next queued", authority: auth1 });
+
+		// A: run fails and settles with pending restart (1/2)
+		const runA = await f.open()({ action: "launch", factory_id: fac.factory_id, authority: auth1 });
+		await f.runWorkers(runA.task_id, { builder: { status: "failure", summary: "Run A failed" } });
+		const settleA = await f.open()({ action: "settle_run", factory_id: fac.factory_id, authority: auth1 });
+		assert.equal(settleA.settled, true, settleA.reason);
+		assert.equal(settleA.restart_pending?.restart_seq, 1);
+
+		// B: restart launch fails before release -> takeover proves non-release
+		const failingRestartOps = f.open({
+			atLaunchCommit: phase => { if (phase === "release_before_commit") throw new Error("restart pre-release failure"); },
+		});
+		await assert.rejects(
+			() => failingRestartOps({ action: "launch", factory_id: fac.factory_id, input_id: first.input_id, authority: auth1 }),
+			/restart pre-release failure/,
+		);
+		const deadInc = (new DatabaseSync(f.dbPath, { readOnly: true }).prepare("SELECT incarnation_id FROM factory_managers WHERE factory_id = ?").get(fac.factory_id) as { incarnation_id: string }).incarnation_id;
+		revokeManagerAuthority(auth1);
+		const auth2 = f.makeAuthority("mgr-2");
+		f.open()({ action: "takeover", factory_id: fac.factory_id, authority: auth2, confirmed_manager_incarnation_id: deadInc });
+		const afterTakeover = f.open()({ action: "inspect", factory_id: fac.factory_id });
+		const attemptB = afterTakeover.attempts.find(a => a.attempt_id !== runA.attempt_id)!;
+		assert.equal(attemptB.state, "proven_not_released");
+		assert.deepEqual(afterTakeover.uncertainty, []);
+
+		// C: manual retry succeeds despite earlier settled attempt A
+		const runC = await f.open()({
+			action: "retry_launch",
+			factory_id: fac.factory_id,
+			input_id: first.input_id,
+			previous_attempt_id: attemptB.attempt_id,
+			confirmed: true,
+			authority: auth2,
+		});
+		assert.notEqual(runC.attempt_id, runA.attempt_id);
+		assert.notEqual(runC.attempt_id, attemptB.attempt_id);
+
+		await f.runWorkers(runC.task_id, { builder: { status: retriedOutcome, summary: `Run C ${retriedOutcome}` } });
+		const launches: Array<{ input_id: string; task_id: string }> = [];
+		const scheduler = createFactoryQueueScheduler({
+			factory: f.open(),
+			factoryId: fac.factory_id,
+			authority: auth2,
+			onLaunch: r => { launches.push({ input_id: r.input_id, task_id: r.task_id }); },
+		});
+		await scheduler.advance();
+
+		const coordDb = new DatabaseSync(f.coordinationPath, { readOnly: true });
+		try {
+			const remaining = coordDb.prepare("SELECT attempt_id FROM managed_runs").all() as Array<{ attempt_id: string }>;
+			assert.equal(remaining.some(r => r.attempt_id === attemptB.attempt_id), false, "superseded proven_not_released attempt B managed_run must be retired");
+		} finally {
+			coordDb.close();
+		}
+
+		const afterC = f.open()({ action: "inspect", factory_id: fac.factory_id });
+		assert.deepEqual(afterC.uncertainty, [], afterC.uncertainty.join("; "));
+
+		if (retriedOutcome === "success") {
+			assert.equal(launches.length, 1);
+			assert.equal(launches[0]!.input_id, second.input_id, "next queued input launches immediately after retried run succeeds");
+		} else {
+			// Limit is 2, manual retry did not consume restart allowance -> restart 2/2 (D) launches ahead of second!
+			assert.equal(launches.length, 1);
+			assert.equal(launches[0]!.input_id, first.input_id, "further restart 2/2 launches ahead of queued input #2");
+			const rows = f.readRestartRows(fac.factory_id);
+			assert.deepEqual(rows.map(r => [r.restart_seq, r.max_restarts, r.state]), [
+				[1, 2, "launched"],
+				[2, 2, "launched"],
+			]);
+			await f.runWorkers(launches[0]!.task_id, { builder: { status: "success", summary: "Run D succeeded" } });
+			await scheduler.advance();
+			assert.equal(launches.length, 2);
+			assert.equal(launches[1]!.input_id, second.input_id, "next queued input launches after restart D succeeds");
+			assert.deepEqual(f.open()({ action: "inspect", factory_id: fac.factory_id }).uncertainty, []);
+		}
+	});
+}
+
+test("damaged current-version record does not stop a failed or blocked run from settling", async t => {
+	for (const v1Restart of [false, true] as const) {
+		const f = restartFixture(t);
+		const fac = f.publish(`damaged-current-${v1Restart}`, { ...f.draft, ...(v1Restart ? { restart: true } : {}) });
+		const auth = f.makeAuthority();
+		f.open()({ action: "resume", factory_id: fac.factory_id, authority: auth });
+		const first = f.open()({ action: "submit", factory_id: fac.factory_id, reference: "in-1", brief: "Bound to v1", authority: auth });
+		const run = await f.open()({ action: "launch", factory_id: fac.factory_id, authority: auth });
+		assert.equal(run.bound_version, "v1");
+
+		// Publish v2 and then corrupt v2's definition row
+		f.open()({ action: "update", factory_id: fac.factory_id, draft: { ...f.draft, task: "v2 task", restart: true }, sessionModel: MODEL, authority: auth });
+		const db = new DatabaseSync(f.dbPath);
+		try {
+			db.prepare("UPDATE factory_versions SET definition = ? WHERE factory_id = ? AND version = 'v2'").run("{corrupt", fac.factory_id);
+		} finally {
+			db.close();
+		}
+
+		await f.runWorkers(run.task_id, { builder: { status: "failure", summary: "Failed on v1" } });
+		const settled = await f.open()({ action: "settle_run", factory_id: fac.factory_id, authority: auth });
+		assert.equal(settled.settled, true, `settlement must succeed even when current v2 is damaged (${settled.reason})`);
+		assert.equal(settled.settlement?.capacity_release, "released");
+		assert.equal(first.bound_version, "v1");
+		if (v1Restart) {
+			assert.equal(settled.restart_pending?.restart_seq, 1, "intact bound v1 with restart on still records pending restart");
+		} else {
+			assert.equal(settled.restart_pending, undefined, "intact bound v1 with restart off records no restart");
+		}
+	}
+});
+
+test("scoped hold check: restart link on input #1 does not relax hold checking on unrelated input #2", async t => {
+	const f = restartFixture(t);
+	const fac = f.publish("scoped-hold", { ...f.draft, restart: true });
+	const authA = createManagerAuthority({ pi_session_id: "mgr-a", pi_session_file: join(f.root, "mgr-a.jsonl"), pid: 999999995 });
+	f.open()({ action: "resume", factory_id: fac.factory_id, authority: authA });
+	f.open()({ action: "submit", factory_id: fac.factory_id, reference: "in-1", brief: "Restarted input", authority: authA });
+	const in2 = f.open()({ action: "submit", factory_id: fac.factory_id, reference: "in-2", brief: "Unrelated input", authority: authA });
+	const sched = createFactoryQueueScheduler({ factory: f.open(), factoryId: fac.factory_id, authority: authA });
+	const r1 = await f.open()({ action: "launch", factory_id: fac.factory_id, authority: authA });
+	await f.runWorkers(r1.task_id, { builder: { status: "failure" } });
+	await sched.advance(); // settles r1, launches restart r1b
+	const r1b = f.open()({ action: "inspect", factory_id: fac.factory_id }).attempts.at(-1)!;
+	await f.runWorkers(r1b.task_id, { builder: { status: "success" } });
+	await f.open()({ action: "settle_run", factory_id: fac.factory_id, authority: authA });
+
+	// Input #2 fails before release -> takeover -> manual retry -> succeeds & settles (leaving a non-restart proven_not_released sibling)
+	const failOps = f.open({
+		atLaunchCommit: phase => { if (phase === "release_before_commit") throw new Error("in2 pre-release fail"); },
+	});
+	await assert.rejects(() => failOps({ action: "launch", factory_id: fac.factory_id, authority: authA }), /in2 pre-release fail/);
+	const deadInc = (new DatabaseSync(f.dbPath, { readOnly: true }).prepare("SELECT incarnation_id FROM factory_managers WHERE factory_id = ?").get(fac.factory_id) as { incarnation_id: string }).incarnation_id;
+	revokeManagerAuthority(authA);
+	const authB = f.makeAuthority("mgr-b");
+	f.open()({ action: "takeover", factory_id: fac.factory_id, authority: authB, confirmed_manager_incarnation_id: deadInc });
+	const pnr2 = f.open()({ action: "inspect", factory_id: fac.factory_id }).attempts.find(a => a.input_id === in2.input_id)!;
+	assert.equal(pnr2.state, "proven_not_released");
+	const r2 = await f.open()({
+		action: "retry_launch",
+		factory_id: fac.factory_id,
+		input_id: in2.input_id,
+		previous_attempt_id: pnr2.attempt_id,
+		confirmed: true,
+		authority: authB,
+	});
+	await f.runWorkers(r2.task_id, { builder: { status: "success" } });
+	await f.open()({ action: "settle_run", factory_id: fac.factory_id, authority: authB });
+
+	// Inject a stale factory_holds row referencing input #2's settled attempt r2 while input #1 has a launched restart link.
+	// Inspect must still treat pnr2 as non-superseded (not relaxed by input #1's restart link) and report uncertainty.
+	const nowIso = new Date().toISOString();
+	const db = new DatabaseSync(f.dbPath);
+	try {
+		const { buildFactoryHoldRow } = await import("./factory-records.ts");
+		const h = buildFactoryHoldRow({
+			factory_id: fac.factory_id,
+			attempt_id: r2.attempt_id,
+			input_id: in2.input_id,
+			request_id: r2.request_id,
+			task_id: r2.task_id,
+			state: "released",
+			held_at: nowIso,
+			updated_at: nowIso,
+		});
+		db.prepare(
+			"INSERT INTO factory_holds (factory_id, attempt_id, input_id, request_id, task_id, state, held_at, updated_at, record_digest) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+		).run(h.factory_id, h.attempt_id, h.input_id, h.request_id, h.task_id, h.state, h.held_at, h.updated_at, h.record_digest);
+	} finally {
+		db.close();
+	}
+	const after = f.open()({ action: "inspect", factory_id: fac.factory_id });
+	assert.ok(
+		after.uncertainty.some(msg => msg.includes(pnr2.attempt_id) && msg.includes("disposition is \"settled\"")),
+		`expected pnr2 input-level hold check to stay strict (got: ${after.uncertainty.join("; ")})`,
+	);
+});

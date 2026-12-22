@@ -43,6 +43,7 @@ import {
 } from "./inspection.ts";
 import {
 	checkSelfSessionPreReleaseNonRelease,
+	decodeSettlement,
 	hasConsistentUnreleasedHoldBinding,
 	selectAttemptsWithTokens,
 	verifyAttemptRow,
@@ -75,6 +76,7 @@ import {
 	selectPendingRestartForInput,
 	selectPendingRestartInputIds,
 	selectRestartedLinks,
+	selectRestartRows,
 	selectState,
 	unmanagedFactoryError,
 	validateToken,
@@ -730,19 +732,50 @@ export async function launchOrRetryFactory(ctx: LaunchContext, request: Launch |
 					? checkoutRuns.some(run => run.task_id === committedTaskId)
 						&& checkoutRuns.every(run => run.task_id === committedTaskId || isReleaseGateSupersededRun(run))
 					: false;
-				if (retryRequest && historicalRows.length >= 1 && checkoutRuns.length >= historicalRows.length + 1) {
+				if (retryRequest && historicalRows.length >= 1 && checkoutRuns.length >= 1) {
 					try {
-						for (const historical of historicalRows) {
-							const valid = validateAttemptRow(historical);
-							if (valid.factory_id !== factoryId || valid.bound_version !== committedBoundVersion || valid.canonical_checkout !== committedCheckout || valid.checkout_key !== committedCheckoutKey) throw new Error("Historical attempt identity does not match retry target");
+						const retryRestartLinks = new Map<string, string>();
+						if (releaseSchema >= FACTORY_STORAGE_VERSION) {
+							for (const row of selectRestartRows(db, factoryId, releaseSchema)) {
+								if (row.input_id === headInput.input_id && row.state === "launched" && row.launched_attempt_id) {
+									retryRestartLinks.set(row.from_attempt_id, row.launched_attempt_id);
+								}
+							}
+						}
+						const nonReleaseHistoricalRows: StoredAttempt[] = [];
+						for (let idx = 0; idx < historicalRows.length; idx++) {
+							const valid = validateAttemptRow(historicalRows[idx]!);
+							if (valid.factory_id !== factoryId || valid.bound_version !== committedBoundVersion || valid.canonical_checkout !== committedCheckout || valid.checkout_key !== committedCheckoutKey) {
+								throw new Error("Historical attempt identity does not match retry target");
+							}
+							const nextAttemptId = idx + 1 < historicalRows.length ? historicalRows[idx + 1]!.attempt_id : committedAttemptId;
+							const isSettledRestartSource = valid.state === "settled" && retryRestartLinks.get(valid.attempt_id) === nextAttemptId;
+							if (isSettledRestartSource) {
+								if (
+									valid.release_authorized !== 1
+									|| valid.release_authorized_at === null
+									|| !valid.release_token_digest
+									|| !/^[a-f0-9]{64}$/.test(valid.release_token_digest)
+									|| !valid.release_nonce_digest
+									|| !/^[a-f0-9]{64}$/.test(valid.release_nonce_digest)
+									|| !decodeSettlement(valid.error)
+								) {
+									throw new Error("Historical settled restart source has invalid settlement or release metadata");
+								}
+								if (checkoutRuns.some(run => run.attempt_id === valid.attempt_id || run.task_id === valid.task_id)) {
+									throw new Error("Historical settled restart source still has a managed-run association");
+								}
+								continue;
+							}
 							verifyHistoricalNonReleaseRun(valid, factoryId, factoryRow.name, committedFactoryDbPath!, committedCoordDbPath!, bootstrap);
 							const historicalRun = checkoutRuns.find(run => run.attempt_id === valid.attempt_id);
 							if (!historicalRun || historicalRun.task_id !== valid.task_id || historicalRun.input_id !== valid.input_id || historicalRun.request_id_digest !== digest(valid.request_id)) throw new Error("Historical attempt has no exact managed-run association");
+							nonReleaseHistoricalRows.push(valid);
 						}
 						historicalRunsValid = historicalRows.some(row => row.attempt_id === retryRequest.previous_attempt_id)
 							&& checkoutRuns.every(run =>
 								run.task_id === committedTaskId
-								|| historicalRows.some(row => row.task_id === run.task_id)
+								|| nonReleaseHistoricalRows.some(row => row.task_id === run.task_id)
 								|| isReleaseGateSupersededRun(run),
 							);
 					} catch { historicalRunsValid = false; }

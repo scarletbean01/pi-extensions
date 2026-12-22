@@ -16,14 +16,18 @@ import {
 	buildInputRow,
 	buildRestartRow,
 	FACTORY_STORAGE_VERSION,
+	RESTART_MAX_LIMIT,
+	RESTART_MIN_LIMIT,
 	validateAttemptRow,
 	validateCheckoutHoldRow,
 	validateFactoryHoldRow,
+	validateFactoryVersionRow,
 	validateInputRow,
 	validateManagedRunRow,
 	type RestartTrigger,
 	type StoredAttempt,
 	type StoredCheckoutHold,
+	type StoredFactory,
 	type StoredFactoryHold,
 	type StoredInput,
 	type StoredManagedRun,
@@ -43,18 +47,17 @@ import {
 	countRestartsForInput,
 	decodeStoredAttemptRow,
 	decodeStoredAttemptWithRowId,
+	decodeStoredFactoryVersionRow,
 	attachPassiveCoordInTransaction,
 	databaseExists,
 	digest,
 	ensureCurrentSchema,
 	hasPendingRestartForInput,
 	inspectCoordContinuityReadOnly,
-	loadFactoryVersionCatalog,
 	openPassiveDatabase,
 	openWritableWithCoord,
 	readAnchorFile,
 	requireVerifiedManager,
-	resolveBoundVersion,
 	schemaVersion,
 	selectAttemptRowsWithTokens,
 	selectCheckoutHold,
@@ -63,19 +66,23 @@ import {
 	selectManager,
 	validateToken,
 	verifyCoordSchemaForRelease,
+	verifyDefinitionJson,
 	verifyInputRow,
+	verifyStoredFactory,
 	withAttachedCoordOnOpenDb,
 	type AttemptSettlement,
 	type AttemptSummary,
 	type ClearanceDecision,
 	type ClearanceRecord,
 	type ClearanceTarget,
+	type Definition,
 	type FactoryBootstrapService,
 	type FactoryCancellationTarget,
 	type Inspection,
 	type LaunchCommitBoundary,
 	type NonReleaseEvidenceReader,
 	type RetirementDiagnostic,
+	type SchemaVer,
 } from "./storage.ts";
 
 export type CancelRun = {
@@ -752,6 +759,40 @@ export async function redeliverHandoff(ctx: SettlementContext, request: Redelive
 	);
 }
 
+/** Read only the bound version's definition for restart eligibility; never touches current version and fails closed to no restart. */
+function readBoundDefinitionForRestart(
+	db: DatabaseSync,
+	settleVersion: SchemaVer,
+	factoryRow: StoredFactory,
+	boundVersion: string,
+): Definition | undefined {
+	try {
+		if (settleVersion < 5) {
+			return boundVersion === "v1" ? verifyStoredFactory(factoryRow) : undefined;
+		}
+		const raw = db.prepare(
+			`SELECT factory_id, version, version_num, definition, digest, restored_from_version, created_at, record_digest
+			FROM factory_versions WHERE factory_id = ? AND version = ?`,
+		).get(factoryRow.factory_id, boundVersion);
+		if (raw === undefined) return undefined;
+		const row = validateFactoryVersionRow(decodeStoredFactoryVersionRow(raw));
+		if (row.version_num === 1 && (row.definition !== factoryRow.definition || row.digest !== factoryRow.digest)) {
+			return undefined;
+		}
+		return verifyDefinitionJson(factoryRow.factory_id, row.definition, row.digest, boundVersion);
+	} catch {
+		return undefined;
+	}
+}
+
+function readRestartLimit(definition: Definition | undefined): number {
+	const raw = definition?.restart?.max_restarts;
+	if (typeof raw !== "number" || !Number.isInteger(raw) || raw < RESTART_MIN_LIMIT || raw > RESTART_MAX_LIMIT) {
+		return 0;
+	}
+	return raw;
+}
+
 export async function settleRun(ctx: SettlementContext, request: SettleRun): Promise<SettleRunResult> {
 	const { path, coordPath, bootstrap, atLaunchCommit, inspectFactory } = ctx;
 	if (!bootstrap.settlementObservations) throw new Error("Factory settlement runtime is unavailable");
@@ -914,14 +955,13 @@ export async function settleRun(ctx: SettlementContext, request: SettleRun): Pro
 			&& observed.resume_risk.length === 0
 		) {
 			const settleVersion = schemaVersion(db);
-			const catalog = loadFactoryVersionCatalog(db, settleVersion, factoryRow, { strictHistory: false });
-			const bound = resolveBoundVersion(catalog, factoryRow, attempt.bound_version);
-			const maxRestarts = bound.definition?.restart?.max_restarts ?? 0;
+			const boundDefinition = readBoundDefinitionForRestart(db, settleVersion, factoryRow, attempt.bound_version);
+			const maxRestarts = readRestartLimit(boundDefinition);
 			if (
-				bound.definition
+				boundDefinition
 				&& maxRestarts >= 1
 				&& !hasPendingRestartForInput(db, factoryId, attempt.input_id, settleVersion)
-				&& !attemptHasExhaustionRequest(db, path, bootstrap, attempt, bound.definition)
+				&& !attemptHasExhaustionRequest(db, path, bootstrap, attempt, boundDefinition)
 			) {
 				const used = countRestartsForInput(db, factoryId, attempt.input_id, settleVersion);
 				if (used < maxRestarts) {

@@ -645,11 +645,15 @@ export function inspectLaunchEvidenceDetail(params: InspectLaunchEvidenceParams)
 						? Boolean(item.clearance ?? decodeClearance(item.error ?? null))
 						: false,
 			}));
+		const inputHasRestartLink = Boolean(
+			restartedLinks
+			&& attempts.some(item => item.factory_id === factory.factory_id && item.input_id === attempt.input_id && restartedLinks.has(item.attempt_id)),
+		);
 		const hasActiveHold = Boolean(
 			factoryHold?.attempt_id === attempt.attempt_id
 			|| checkoutHold?.attempt_id === attempt.attempt_id
 			|| factoryCheckoutHolds.some(hold => hold.attempt_id === attempt.attempt_id)
-			|| ((!restartedLinks || restartedLinks.size === 0) && (
+			|| (!inputHasRestartLink && (
 				factoryHold?.input_id === attempt.input_id
 				|| checkoutHold?.input_id === attempt.input_id
 				|| factoryCheckoutHolds.some(hold => hold.input_id === attempt.input_id)

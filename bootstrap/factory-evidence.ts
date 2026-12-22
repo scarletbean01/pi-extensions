@@ -419,6 +419,45 @@ function tailDispositionMatches(tailState: string, disposition: string): boolean
 	return false;
 }
 
+function isValidSettledRestartSource(
+	cur: TerminallySupersededSiblingView,
+	next: TerminallySupersededSiblingView | undefined,
+	expectedFactoryId: string,
+	boundVersion: string,
+	restartedLinks: ReadonlyMap<string, string> | undefined,
+): boolean {
+	if (!next || !restartedLinks || restartedLinks.size === 0) return false;
+	return cur.state === "settled"
+		&& cur.factory_id === expectedFactoryId
+		&& cur.bound_version === boundVersion
+		&& isOneAuthorized(cur.release_authorized)
+		&& cur.release_authorized_at !== null
+		&& Boolean(cur.release_token_digest && /^[a-f0-9]{64}$/.test(cur.release_token_digest))
+		&& Boolean(cur.release_nonce_digest && /^[a-f0-9]{64}$/.test(cur.release_nonce_digest))
+		&& cur.has_terminal_record
+		&& restartedLinks.get(cur.attempt_id) === next.attempt_id;
+}
+
+function validPrecedingSiblings(
+	siblings: readonly TerminallySupersededSiblingView[],
+	terminalIdx: number,
+	expectedFactoryId: string,
+	boundVersion: string,
+	restartedLinks: ReadonlyMap<string, string> | undefined,
+): boolean {
+	for (let i = 0; i < terminalIdx; i++) {
+		const cur = siblings[i]!;
+		if (cur.state === "proven_not_released" && isZeroAuthorized(cur.release_authorized)) {
+			continue;
+		}
+		if (isValidSettledRestartSource(cur, siblings[i + 1], expectedFactoryId, boundVersion, restartedLinks)) {
+			continue;
+		}
+		return false;
+	}
+	return true;
+}
+
 function validRestartedTail(
 	siblings: readonly TerminallySupersededSiblingView[],
 	terminalIdx: number,
@@ -431,23 +470,13 @@ function validRestartedTail(
 		return inputRow.disposition === siblings[terminalIdx]!.state;
 	}
 	if (!restartedLinks || restartedLinks.size === 0) return false;
-	let i = terminalIdx;
-	while (i < siblings.length - 1) {
+	for (let i = terminalIdx; i < siblings.length - 1; i++) {
 		const cur = siblings[i]!;
 		if (cur.factory_id !== expectedFactoryId || cur.bound_version !== boundVersion) return false;
-		if (cur.state === "settled") {
-			const launchedId = restartedLinks.get(cur.attempt_id);
-			if (!launchedId) return false;
-			if (!isOneAuthorized(cur.release_authorized) || !cur.has_terminal_record) return false;
-			const nextIdx = siblings.findIndex((item, idx) => idx > i && item.attempt_id === launchedId);
-			if (nextIdx < 0) return false;
-			// Any siblings between i and nextIdx cannot exist in a valid restart chain.
-			if (nextIdx !== i + 1) return false;
-			i = nextIdx;
+		if (cur.state === "proven_not_released" && isZeroAuthorized(cur.release_authorized)) {
 			continue;
 		}
-		if (cur.state === "proven_not_released" && isZeroAuthorized(cur.release_authorized)) {
-			i += 1;
+		if (isValidSettledRestartSource(cur, siblings[i + 1], expectedFactoryId, boundVersion, restartedLinks)) {
 			continue;
 		}
 		return false;
@@ -514,7 +543,7 @@ export function evaluateTerminallySupersededStructure(params: {
 	const later = terminalIdx >= 0 ? siblings[terminalIdx] : undefined;
 	if (
 		!later
-		|| siblings.slice(0, terminalIdx).some(item => item.state !== "proven_not_released" || !isZeroAuthorized(item.release_authorized))
+		|| !validPrecedingSiblings(siblings, terminalIdx, expectedFactoryId, attempt.bound_version, restartedLinks)
 		|| later.factory_id !== expectedFactoryId
 		|| later.input_id !== attempt.input_id
 		|| later.bound_version !== attempt.bound_version
