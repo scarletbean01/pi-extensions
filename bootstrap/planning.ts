@@ -1129,7 +1129,7 @@ export function preparePlan(
 	const globalCommon = validateCommonExtensionsConfig(globalConfigPath, globalConfig.commonExtensions);
 	const projectCommon = validateCommonExtensionsConfig(projectConfigPath, projectConfig.commonExtensions);
 	// The project's installed copy of an `npm:` extension is preferred over the global one, as in Pi. A package the
-	// global file lists is the exception: every declaration of it loads the global copy, so a checkout cannot supply its
+	// global file lists is the exception: every `npm:` declaration of it loads the global copy, so a checkout cannot supply its
 	// code and two differing copies never load together.
 	const globalNpmRoot = join(agentDir, "npm", "node_modules");
 	const projectFirstNpmRoots = [join(cwd, ".pi", "npm", "node_modules"), globalNpmRoot];

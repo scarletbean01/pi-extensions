@@ -3,7 +3,7 @@
 ## What is new
 
 - `bootstrap.json` (global and project) takes a `commonExtensions` list that every Bootstrap Agent loads, before the persona's own extensions. See [Common extensions](README.md#common-extensions).
-- Persona `extensions:` and `commonExtensions` accept `npm:<name>` for an installed Pi package. An `npm:` entry in the global file loads only the global install, never a project's `.pi/npm` copy, and that copy is then used for every declaration of the package.
+- Persona `extensions:` and `commonExtensions` accept `npm:<name>` for an installed Pi package. An `npm:` entry in the global file loads only the global install, never a project's `.pi/npm` copy, and that copy is then used for every `npm:` declaration of the package.
 
 ## Compatibility
 
