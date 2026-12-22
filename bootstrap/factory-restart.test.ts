@@ -1055,3 +1055,138 @@ test("scoped hold check: restart link on input #1 does not relax hold checking o
 		`expected pnr2 input-level hold check to stay strict (got: ${after.uncertainty.join("; ")})`,
 	);
 });
+
+for (const chain of ["P-A-B-C", "A-B-C-D-E", "max-limit-3-mixed"] as const) {
+	test(`mixed non-release and settled-restart chain recovers via retry and settles cleanly (${chain})`, async t => {
+		const maxRestarts = chain === "P-A-B-C" ? 1 : chain === "A-B-C-D-E" ? 2 : 3;
+		const f = restartFixture(t);
+		const fac = f.publish(`mixed-${chain}`, { ...f.draft, restart: { max_restarts: maxRestarts } });
+		let auth = createManagerAuthority({ pi_session_id: "m0", pi_session_file: join(f.root, "m0.jsonl"), pid: 999999990 });
+		let mgrSeq = 0;
+		const id = fac.factory_id;
+		f.open()({ action: "resume", factory_id: id, authority: auth });
+		const first = f.open()({ action: "submit", factory_id: id, reference: "in-1", brief: "Mixed chain work", authority: auth });
+		const second = f.open()({ action: "submit", factory_id: id, reference: "in-2", brief: "Next queued", authority: auth });
+
+		const failLaunch = async (useInputId = false) => {
+			const bad = f.open({ atLaunchCommit: phase => { if (phase === "release_before_commit") throw new Error("pre-release fail"); } });
+			await assert.rejects(
+				() => bad({ action: "launch", factory_id: id, ...(useInputId ? { input_id: first.input_id } : {}), authority: auth }),
+				/pre-release fail/,
+			);
+			const db = new DatabaseSync(f.dbPath, { readOnly: true });
+			const inc = (db.prepare("SELECT incarnation_id FROM factory_managers WHERE factory_id = ?").get(id) as { incarnation_id: string }).incarnation_id;
+			db.close();
+			revokeManagerAuthority(auth);
+			auth = createManagerAuthority({ pi_session_id: `m${++mgrSeq}`, pi_session_file: join(f.root, `m${mgrSeq}.jsonl`), pid: 999999990 + mgrSeq });
+			f.open()({ action: "takeover", factory_id: id, authority: auth, confirmed_manager_incarnation_id: inc });
+			const view = f.open()({ action: "inspect", factory_id: id });
+			assert.deepEqual(view.uncertainty, [], `unexpected uncertainty after takeover: ${view.uncertainty.join("; ")}`);
+			return view.attempts.at(-1)!.attempt_id;
+		};
+		const retry = async (previousAttemptId: string) => {
+			return f.open()({
+				action: "retry_launch",
+				factory_id: id,
+				input_id: first.input_id,
+				previous_attempt_id: previousAttemptId,
+				confirmed: true,
+				authority: auth,
+			});
+		};
+		const finishRun = async (taskId: string, status: "failure" | "success") => {
+			await f.runWorkers(taskId, { builder: { status, summary: `worker ${status}` } });
+			const settled = await f.open()({ action: "settle_run", factory_id: id, authority: auth });
+			assert.equal(settled.settled, true, settled.reason);
+			const view = f.open()({ action: "inspect", factory_id: id });
+			assert.deepEqual(view.uncertainty, [], `unexpected uncertainty after settle(${status}): ${view.uncertainty.join("; ")}`);
+			return settled;
+		};
+
+		if (chain === "P-A-B-C") {
+			// P -> retry A failed (rst 1/1) -> restart B not released -> retry C succeeds -> input #2 launches
+			const p = await failLaunch();
+			const a = await retry(p);
+			const sA = await finishRun(a.task_id, "failure");
+			assert.equal(sA.restart_pending?.restart_seq, 1);
+			await failLaunch(true).then(async b => {
+				const c = await retry(b);
+				const sC = await finishRun(c.task_id, "success");
+				assert.equal(sC.restart_pending, undefined);
+			});
+		} else if (chain === "A-B-C-D-E") {
+			// A failed (rst 1/2) -> restart B not released -> retry C failed (rst 2/2) -> restart D not released -> retry E succeeds -> input #2 launches
+			const a = await f.open()({ action: "launch", factory_id: id, authority: auth });
+			assert.equal((await finishRun(a.task_id, "failure")).restart_pending?.restart_seq, 1);
+			const b = await failLaunch(true);
+			const c = await retry(b);
+			assert.equal((await finishRun(c.task_id, "failure")).restart_pending?.restart_seq, 2);
+			const d = await failLaunch(true);
+			const e = await retry(d);
+			assert.equal((await finishRun(e.task_id, "success")).restart_pending, undefined);
+		} else {
+			// Max limit 3 mixed chain:
+			// P1 -> P2 -> retry S1 (rst 1/3) -> P3 -> retry S2 (rst 2/3) -> P4 -> P5 -> retry S3 (rst 3/3) -> P6 -> retry S4 (success)
+			const p1 = await failLaunch();
+			const badRetry = f.open({ atLaunchCommit: phase => { if (phase === "release_before_commit") throw new Error("retry pre-release fail"); } });
+			await assert.rejects(
+				() => badRetry({ action: "retry_launch", factory_id: id, input_id: first.input_id, previous_attempt_id: p1, confirmed: true, authority: auth }),
+				/retry pre-release fail/,
+			);
+			const db = new DatabaseSync(f.dbPath, { readOnly: true });
+			const inc = (db.prepare("SELECT incarnation_id FROM factory_managers WHERE factory_id = ?").get(id) as { incarnation_id: string }).incarnation_id;
+			db.close();
+			revokeManagerAuthority(auth);
+			auth = createManagerAuthority({ pi_session_id: `m${++mgrSeq}`, pi_session_file: join(f.root, `m${mgrSeq}.jsonl`), pid: 999999990 + mgrSeq });
+			f.open()({ action: "takeover", factory_id: id, authority: auth, confirmed_manager_incarnation_id: inc });
+			const p2Real = f.open()({ action: "inspect", factory_id: id }).attempts.at(-1)!.attempt_id;
+			assert.notEqual(p2Real, p1);
+
+			const s1 = await retry(p2Real);
+			assert.equal((await finishRun(s1.task_id, "failure")).restart_pending?.restart_seq, 1);
+
+			const p3 = await failLaunch(true);
+			const s2 = await retry(p3);
+			assert.equal((await finishRun(s2.task_id, "failure")).restart_pending?.restart_seq, 2);
+
+			const p4 = await failLaunch(true);
+			const badRetry2 = f.open({ atLaunchCommit: phase => { if (phase === "release_before_commit") throw new Error("retry pre-release fail 2"); } });
+			await assert.rejects(
+				() => badRetry2({ action: "retry_launch", factory_id: id, input_id: first.input_id, previous_attempt_id: p4, confirmed: true, authority: auth }),
+				/retry pre-release fail 2/,
+			);
+			const db2 = new DatabaseSync(f.dbPath, { readOnly: true });
+			const inc2 = (db2.prepare("SELECT incarnation_id FROM factory_managers WHERE factory_id = ?").get(id) as { incarnation_id: string }).incarnation_id;
+			db2.close();
+			revokeManagerAuthority(auth);
+			auth = createManagerAuthority({ pi_session_id: `m${++mgrSeq}`, pi_session_file: join(f.root, `m${mgrSeq}.jsonl`), pid: 999999990 + mgrSeq });
+			f.open()({ action: "takeover", factory_id: id, authority: auth, confirmed_manager_incarnation_id: inc2 });
+			const p5 = f.open()({ action: "inspect", factory_id: id }).attempts.at(-1)!.attempt_id;
+
+			const s3 = await retry(p5);
+			assert.equal((await finishRun(s3.task_id, "failure")).restart_pending?.restart_seq, 3);
+
+			const p6 = await failLaunch(true);
+			const s4 = await retry(p6);
+			assert.equal((await finishRun(s4.task_id, "success")).restart_pending, undefined);
+		}
+
+		// No orphaned managed_runs remain and the next queued input launches cleanly.
+		const coordDb = new DatabaseSync(f.coordinationPath, { readOnly: true });
+		try {
+			assert.equal((coordDb.prepare("SELECT COUNT(*) AS n FROM managed_runs").get() as { n: number }).n, 0, "all managed_runs must be retired after final settlement");
+		} finally {
+			coordDb.close();
+		}
+		const launched: string[] = [];
+		const sched = createFactoryQueueScheduler({
+			factory: f.open(),
+			factoryId: id,
+			authority: auth,
+			onLaunch: r => { launched.push(r.input_id); },
+		});
+		await sched.advance();
+		assert.deepEqual(launched, [second.input_id], "next queued input must launch after mixed chain settles");
+		assert.deepEqual(f.open()({ action: "inspect", factory_id: id }).uncertainty, []);
+	});
+}

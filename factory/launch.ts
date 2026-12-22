@@ -742,6 +742,10 @@ export async function launchOrRetryFactory(ctx: LaunchContext, request: Launch |
 								}
 							}
 						}
+						let lastSettledIdx = -1;
+						for (let idx = 0; idx < historicalRows.length; idx++) {
+							if (historicalRows[idx]!.state === "settled") lastSettledIdx = idx;
+						}
 						const nonReleaseHistoricalRows: StoredAttempt[] = [];
 						for (let idx = 0; idx < historicalRows.length; idx++) {
 							const valid = validateAttemptRow(historicalRows[idx]!);
@@ -768,11 +772,33 @@ export async function launchOrRetryFactory(ctx: LaunchContext, request: Launch |
 								continue;
 							}
 							verifyHistoricalNonReleaseRun(valid, factoryId, factoryRow.name, committedFactoryDbPath!, committedCoordDbPath!, bootstrap);
-							const historicalRun = checkoutRuns.find(run => run.attempt_id === valid.attempt_id);
-							if (!historicalRun || historicalRun.task_id !== valid.task_id || historicalRun.input_id !== valid.input_id || historicalRun.request_id_digest !== digest(valid.request_id)) throw new Error("Historical attempt has no exact managed-run association");
+							const matchingRuns = checkoutRuns.filter(run => run.attempt_id === valid.attempt_id || run.task_id === valid.task_id);
+							if (matchingRuns.length > 1) {
+								throw new Error("Historical attempt has multiple managed-run associations");
+							}
+							const historicalRun = matchingRuns[0];
+							const isSupersededBeforeSettled = idx < lastSettledIdx;
+							if (historicalRun) {
+								if (
+									historicalRun.task_id !== valid.task_id
+									|| historicalRun.attempt_id !== valid.attempt_id
+									|| historicalRun.input_id !== valid.input_id
+									|| historicalRun.request_id_digest !== digest(valid.request_id)
+									|| historicalRun.factory_id !== factoryId
+									|| historicalRun.factory_name !== factoryRow.name
+									|| historicalRun.factory_db_path !== committedFactoryDbPath
+									|| historicalRun.canonical_checkout !== committedCheckout
+									|| historicalRun.checkout_key !== committedCheckoutKey
+								) {
+									throw new Error("Historical attempt has a mismatched managed-run association");
+								}
+							} else if (!isSupersededBeforeSettled) {
+								throw new Error("Historical attempt has no exact managed-run association");
+							}
 							nonReleaseHistoricalRows.push(valid);
 						}
-						historicalRunsValid = historicalRows.some(row => row.attempt_id === retryRequest.previous_attempt_id)
+						const previousIdx = historicalRows.findIndex(row => row.attempt_id === retryRequest.previous_attempt_id);
+						historicalRunsValid = previousIdx > lastSettledIdx
 							&& checkoutRuns.every(run =>
 								run.task_id === committedTaskId
 								|| nonReleaseHistoricalRows.some(row => row.task_id === run.task_id)
