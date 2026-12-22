@@ -551,6 +551,11 @@ interface DeliveryRig {
 	start: (extraExtensions?: string[], laterExtensions?: string[]) => Promise<Awaited<ReturnType<typeof startComsAgent>>>;
 }
 
+const promptLine = (iso: IsolatedPiEnvironment, msgId: string, senderEndpoint: string): string => JSON.stringify({
+	type: "prompt", msg_id: msgId, sender_session: `${msgId}-session`, sender_endpoint: senderEndpoint,
+	sender_name: msgId, sender_cwd: iso.root, hops: 0, timestamp: new Date().toISOString(), prompt: `Handoff ${msgId}`,
+}) + "\n";
+
 async function deliveryRig(t: test.TestContext, providerUrl: string, iso = isolatedPiEnvironment()): Promise<DeliveryRig> {
 	mkdirSync(join(iso.comsDir, "sockets"), { recursive: true });
 	const senderEndpoint = join(iso.comsDir, "sockets", "rig-sender.sock");
@@ -563,10 +568,7 @@ async function deliveryRig(t: test.TestContext, providerUrl: string, iso = isola
 		replies,
 		start: async (extraExtensions = [], laterExtensions = []) => (receiver = await startComsAgent(iso, providerUrl, 2_000, t, "receiver", extraExtensions, laterExtensions)),
 		send: async msgId => {
-			const ack = JSON.parse(await rawExchange(receiver!.endpoint, JSON.stringify({
-				type: "prompt", msg_id: msgId, sender_session: `${msgId}-session`, sender_endpoint: senderEndpoint,
-				sender_name: msgId, sender_cwd: iso.root, hops: 0, timestamp: new Date().toISOString(), prompt: `Handoff ${msgId}`,
-			}) + "\n"));
+			const ack = JSON.parse(await rawExchange(receiver!.endpoint, promptLine(iso, msgId, senderEndpoint)));
 			assert.equal(ack.type, "ack");
 		},
 	};
@@ -893,6 +895,96 @@ export default function (pi) {
 	assert.equal(rig.replies[1].response, "Reply 1");
 	assert.equal(receiver.stderr(), "");
 });
+
+test("SIGTERM waits for the shutdown replies and removes the Coms registration", { timeout: 25_000 }, async t => {
+	// Coms and Pi both handle the signal, so shutdown is entered twice; Pi exits when the second call returns.
+	const first = gate();
+	const provider = await startScriptedProvider(async () => { await first.wait; return { text: "Unused." }; });
+	const iso = isolatedPiEnvironment();
+	mkdirSync(join(iso.comsDir, "sockets"), { recursive: true });
+	const senderEndpoint = join(iso.comsDir, "sockets", "slow-sender.sock");
+	const replies: any[] = [];
+	const sockets = new Set<import("node:net").Socket>();
+	let acknowledged = 0;
+	const sender = createNetServer(socket => {
+		sockets.add(socket);
+		socket.once("close", () => sockets.delete(socket));
+		socket.on("error", () => {});
+		let bytes = Buffer.alloc(0);
+		socket.on("data", chunk => {
+			bytes = Buffer.concat([bytes, chunk]);
+			const nl = bytes.indexOf(0x0a);
+			if (nl < 0) return;
+			const env = JSON.parse(bytes.subarray(0, nl).toString("utf8"));
+			replies.push(env);
+			setTimeout(() => { acknowledged++; socket.end(JSON.stringify({ type: "ack", msg_id: env.msg_id }) + "\n"); }, 150);
+		});
+	});
+	await new Promise<void>((resolve, reject) => { sender.once("error", reject); sender.listen(senderEndpoint, resolve); });
+	t.after(async () => {
+		first.open();
+		for (const socket of sockets) socket.destroy();
+		await new Promise<void>(done => sender.close(() => done()));
+		await provider.close();
+		iso.cleanup();
+	});
+	const receiver = await startComsAgent(iso, provider.url, 2_000, t, "receiver");
+	const registryPath = join(iso.comsDir, "projects", project, "agents", "receiver.json");
+	for (const msgId of ["first-handoff", "second-handoff"]) {
+		assert.equal(JSON.parse(await rawExchange(receiver.endpoint, promptLine(iso, msgId, senderEndpoint))).type, "ack");
+	}
+	await waitFor(() => provider.bodies().length === 1, "first handoff's turn did not reach the provider");
+
+	receiver.group.child.kill("SIGTERM");
+	await receiver.group.closed;
+
+	assert.equal(acknowledged, 2, "Pi exited before the shutdown replies were delivered");
+	assert.deepEqual(replies.map(r => r.msg_id).sort(), ["first-handoff", "second-handoff"]);
+	assert.ok(replies.every(r => /shut down before handling this prompt/.test(r.error)));
+	assert.equal(existsSync(registryPath), false, "registry entry was left behind");
+	assert.equal(existsSync(receiver.endpoint), false, "socket was left behind");
+});
+
+for (const command of ["new_session", "quit"]) {
+	test(`an unresponsive sender does not hold up an RPC ${command} for the acknowledgement timeout`, { timeout: 25_000 }, async t => {
+		const first = gate();
+		const provider = await startScriptedProvider(async () => { await first.wait; return { text: "Unused." }; });
+		const iso = isolatedPiEnvironment();
+		mkdirSync(join(iso.comsDir, "sockets"), { recursive: true });
+		const senderEndpoint = join(iso.comsDir, "sockets", "silent-sender.sock");
+		const sockets = new Set<import("node:net").Socket>();
+		const sender = createNetServer(socket => {
+			sockets.add(socket);
+			socket.once("close", () => sockets.delete(socket));
+			socket.on("error", () => {});
+			socket.resume();
+		});
+		await new Promise<void>((resolve, reject) => { sender.once("error", reject); sender.listen(senderEndpoint, resolve); });
+		t.after(async () => {
+			first.open();
+			for (const socket of sockets) socket.destroy();
+			await new Promise<void>(done => sender.close(() => done()));
+			await provider.close();
+			iso.cleanup();
+		});
+		const receiver = await startComsAgent(iso, provider.url, 20_000, t, "receiver");
+		// See themeMap.ts: replacing a session within 150 ms of its start throws from the title timer.
+		await delay(200);
+		receiver.group.child.stdin.write(JSON.stringify({ id: "hold-turn", type: "prompt", message: "Start an in-progress turn." }) + "\n");
+		await waitFor(() => provider.bodies().length === 1, "initial turn did not reach the provider");
+		assert.equal(JSON.parse(await rawExchange(receiver.endpoint, promptLine(iso, "held-handoff", senderEndpoint))).type, "ack");
+
+		if (command === "quit") {
+			let exited = false;
+			void receiver.group.closed.then(() => { exited = true; });
+			receiver.group.child.stdin.end();
+			await waitFor(() => exited, "quit waited for an unresponsive sender", 5_000);
+		} else {
+			receiver.group.child.stdin.write(JSON.stringify({ id: "stop-1", type: command }) + "\n");
+			await waitFor(() => rpcResponded(receiver.stdout(), "stop-1"), `${command} waited for an unresponsive sender`, 5_000);
+		}
+	});
+}
 
 test("a Coms handoff held during manual compaction is delivered although no run ever settles", { timeout: 25_000 }, async t => {
 	const summary = gate();

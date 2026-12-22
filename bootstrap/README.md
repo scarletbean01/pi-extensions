@@ -199,7 +199,12 @@ What this means for the operator:
 - **`/new`, `/resume`, `/fork`, `/reload` and quitting** do not run held prompts. They are dropped, and each sender gets the error `agent shut down before handling this prompt`.
 - A run that is aborted or fails before producing text replies with an error, never with an empty success. This includes a wake that a finished, failed or cancelled worker refuses without a model call.
 
-Three limits remain. If an extension loaded after Coms queues its own steer or follow-up in the same `turn_end`, and that turn is then aborted, Pi keeps the prompt for a later run; Coms logs it as `inbound_stranded`. If another extension's `agent_settled` handler runs for more than 250 ms, an abort can also wait for the held prompt's run. If its `session_shutdown` handler does, a held prompt can start a run on the session being left.
+Remaining limits:
+
+- If a turn fails before producing text and Pi retries it automatically, Coms has already replied `run failed before a reply was produced`. The retry's answer is not sent, so that error can be false.
+- A shutdown waits at most 500 ms for each sender to acknowledge its error reply.
+
+And three about held prompts. If an extension loaded after Coms queues its own steer or follow-up in the same `turn_end`, and that turn is then aborted, Pi keeps the prompt for a later run; Coms logs it as `inbound_stranded`. If another extension's `agent_settled` handler runs for more than 250 ms, an abort can also wait for the held prompt's run. If its `session_shutdown` handler does, a held prompt can start a run on the session being left.
 
 ## Dispatcher tool activation
 

@@ -65,6 +65,11 @@ Worker: `bootstrap/worker.test.ts` "a Coms wake that arrives after the attempt w
 
 **Remaining limits.** Besides the window in the status line: an `agent_settled` handler of another extension that runs for more than 250 ms can make an abort wait for a held prompt's run, and a `session_shutdown` handler that long can let a held prompt start a run on the session being left. Neither is tested.
 
+- Automatic retry: if a turn fails with no text, Coms replies `run failed before a reply was produced` at that `agent_end`. When Pi then retries and succeeds, the answer is not sent, because the prompt is already answered. The error is then false (before this branch the sender got an empty success at the same point). No code change and no test.
+- A shutdown waits at most 500 ms (or the ACK timeout, if shorter) for each error reply to be acknowledged. A slower sender may not be told.
+
+**Shutdown.** The socket and registry entry are removed before the error replies are sent, and a second shutdown call waits for the first. On SIGTERM Pi otherwise exited before the replies were acknowledged and left the registry file. Tests: "SIGTERM waits for the shutdown replies and removes the Coms registration", "an unresponsive sender does not hold up an RPC new_session / quit for the acknowledgement timeout".
+
 **Not verified:** Pi older than 1.11.0, a live TUI, and a live multi-agent run with a real model.
 
 ## Evidence (existing, read-only)

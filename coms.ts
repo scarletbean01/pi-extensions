@@ -41,6 +41,8 @@ const ACK_TIMEOUT_MS = configuredPositiveMs(process.env.PI_COMS_ACK_TIMEOUT_MS, 
 const PING_INTERVAL_MS = configuredPositiveMs(process.env.PI_COMS_PING_INTERVAL_MS, 10_000);
 const KEEPALIVE_INTERVAL_MS = 30_000;
 const HELD_RELEASE_MS = 250;
+/** A quit or a new session waits for the shutdown replies, so an unresponsive sender must not cost a full ACK timeout. */
+const SHUTDOWN_ACK_TIMEOUT_MS = Math.min(ACK_TIMEOUT_MS, 500);
 const LINE_CAP_BYTES = 256 * 1024; // Includes the trailing newline byte of each frame.
 
 const FALLBACK_PALETTE = [
@@ -560,7 +562,7 @@ function readOneLine(socket: net.Socket): Promise<string> {
 	});
 }
 
-function sendEnvelope(endpoint: string, envelope: Envelope | Pong | { type: string; msg_id?: string; [k: string]: any }): Promise<any> {
+function sendEnvelope(endpoint: string, envelope: Envelope | Pong | { type: string; msg_id?: string; [k: string]: any }, ackTimeoutMs = ACK_TIMEOUT_MS): Promise<any> {
 	return new Promise((resolve, reject) => {
 		const sock = net.createConnection({ path: endpoint });
 		let settled = false;
@@ -573,7 +575,7 @@ function sendEnvelope(endpoint: string, envelope: Envelope | Pong | { type: stri
 			try { sock.destroy(); } catch { /* ignore */ }
 			reject(err);
 		};
-		timer = setTimeout(() => fail(new Error(`coms: delivery unknown: acknowledgement not received within ${ACK_TIMEOUT_MS} ms`)), ACK_TIMEOUT_MS);
+		timer = setTimeout(() => fail(new Error(`coms: delivery unknown: acknowledgement not received within ${ackTimeoutMs} ms`)), ackTimeoutMs);
 		sock.once("error", (err: NodeJS.ErrnoException) => {
 			if (connected) {
 				fail(new Error(`coms: delivery unknown: transport failed before acknowledgement: ${err.message}`));
@@ -1780,7 +1782,7 @@ export default function (pi: ExtensionAPI) {
 		lastFinishedMessage = { role: msg.role, stopReason: msg.stopReason };
 	});
 
-	async function dispatchInboundResponse(inbound: InboundContext, assistantText: string, failure?: string): Promise<void> {
+	async function dispatchInboundResponse(inbound: InboundContext, assistantText: string, failure?: string, ackTimeoutMs?: number): Promise<void> {
 		if (!identity || inbound.fulfilled) return;
 		inbound.fulfilled = true;
 
@@ -1810,7 +1812,7 @@ export default function (pi: ExtensionAPI) {
 		};
 
 		try {
-			await sendEnvelope(inbound.sender_endpoint, respEnv);
+			await sendEnvelope(inbound.sender_endpoint, respEnv, ackTimeoutMs);
 			try {
 				pi.appendEntry("coms-log", {
 					event: "outbound_response",
@@ -1909,16 +1911,18 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	// ━━ Clean shutdown ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-	let shuttingDown = false;
+	let shutdown: Promise<void> | null = null;
 	function onSigint(): void {
 		void cleanShutdown();
 	}
 	function onSigterm(): void {
 		void cleanShutdown();
 	}
-	async function cleanShutdown(): Promise<void> {
-		if (shuttingDown) return;
-		shuttingDown = true;
+	/** SIGTERM gets here twice, from the signal and from session_shutdown, and Pi exits once the second returns. */
+	function cleanShutdown(): Promise<void> {
+		return (shutdown ??= runShutdown());
+	}
+	async function runShutdown(): Promise<void> {
 		process.off("SIGINT", onSigint);
 		process.off("SIGTERM", onSigterm);
 		if (pingTimer) { try { clearInterval(pingTimer); } catch { /* ignore */ } pingTimer = null; }
@@ -1929,8 +1933,7 @@ export default function (pi: ExtensionAPI) {
 			try { server.close(); } catch { /* ignore */ }
 			server = null;
 		}
-		// Say so, rather than leave senders waiting for a reply that cannot come.
-		await Promise.all([...inboundQueue.values()].map(inbound => dispatchInboundResponse(inbound, "", "agent shut down before handling this prompt")));
+		// Unregister before anything is awaited, so that no peer finds a session that is going away.
 		if (identity) {
 			if (process.platform !== "win32") {
 				try { fs.unlinkSync(identity.endpoint); } catch { /* ignore */ }
@@ -1943,6 +1946,9 @@ export default function (pi: ExtensionAPI) {
 		if (currentCtx?.hasUI) {
 			try { currentCtx.ui.setWidget("coms-pool", undefined); } catch { /* ignore */ }
 		}
+		// Say so, rather than leave senders waiting for a reply that cannot come.
+		await Promise.all([...inboundQueue.values()].map(inbound =>
+			dispatchInboundResponse(inbound, "", "agent shut down before handling this prompt", SHUTDOWN_ACK_TIMEOUT_MS)));
 	}
 
 	pi.on("session_shutdown", async () => { await cleanShutdown(); });
