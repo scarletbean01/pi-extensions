@@ -70,6 +70,10 @@ _Avoid_: Publish, deploy, push
 One try to start a run for a factory input. It can end before any node is allowed to execute.
 _Avoid_: Node attempt, run retry
 
+**Restart**:
+A new **Run** that the factory launches on its own after a **Launch attempt** failed before release, or after a settled run ended failed or blocked. It runs the whole plan again, knowing what the previous run reported, and works on the checkout as that run left it.
+_Avoid_: Retry (the manual relaunch of an attempt that never released), resume (no earlier node results are reused), revision (inside one run)
+
 **Capacity hold**:
 A reservation of both a factory's run slot and its checkout for a launch attempt or its run.
 _Avoid_: Manager ownership, node ownership, tab ownership

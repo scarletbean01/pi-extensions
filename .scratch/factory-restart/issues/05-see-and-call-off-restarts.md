@@ -1,0 +1,15 @@
+# 05: See and call off restarts
+
+**What to build:** An operator can see why a run happened again, why the next input has not started, and can call off a restart they no longer want. See the [spec](../spec.md) (User Stories 27-28, 30-31, 33) and Further Notes 1.
+
+**Blocked by:** 02
+
+**Status:** ready-for-agent
+
+- [ ] The receipt lists every run of an input and why each restart happened.
+- [ ] Inspect, the queue view and attention items show a pending restart and how many remain, including in the web viewer.
+- [ ] The operator is told when a restart launches and when the limit is used up.
+- [ ] `/factory discard` calls off a pending restart after confirmation, revalidated at commit, keeping the earlier runs' records. Nothing relaunches it afterwards, and the queue moves on.
+- [ ] A pending restart survives a crash, reload and takeover, and is shown from durable records.
+- [ ] The factory docs are updated.
+- [ ] Every doc this ticket makes stale or incomplete is updated in the same change: the factory docs, `bootstrap/README.md`, `bootstrap/HOST.md` where the Host contract is touched, `bootstrap/RELEASE-NOTES.md` and `GLOSSARY.md`.
