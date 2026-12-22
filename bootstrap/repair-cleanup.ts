@@ -46,9 +46,9 @@ import {
 	type ReportEntry,
 } from "./session-store.ts";
 import {
-	cancelSteeringNoteRecord, createSteeringNoteRecord, MissingSteeringSessionError,
-	resolveNodeSteerability, steeringClaimPath,
-	type ProjectedSteeringNote, type SteerableNodeMode, type SteeringProjection,
+	cancelSteeringNoteRecord, cancelSteeringNotesBatch, createSteeringNoteRecord, createSteeringNoteRecordsBatch,
+	MissingSteeringSessionError, projectSteeringNotes, readSteeringRecords, resolveNodeSteerability, steeringClaimPath,
+	type ProjectedSteeringNote, type SteerableNodeMode, type SteeringEffectiveState, type SteeringProjection,
 } from "./steering.ts";
 import { contradictoryAdmissionReason, currentAttempt, handoffClaimPath, handoffOfferPath, markHandoffQueued, parseHandoffOffer, sendViaUnixComs } from "./handoff.ts";
 import { verifyManagedBoundReviewPlan } from "./factory-requests.ts";
@@ -2361,6 +2361,254 @@ export function cancelSteeringNote(
 			nodesByInstance,
 			durable: Boolean(manifest.factory_managed),
 		});
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException)?.code === "ENOENT" && !existsSync(manifest.session_dir)) {
+			throw new MissingSteeringSessionError(taskId, manifest.status === "cleaned");
+		}
+		throw error;
+	}
+}
+
+export type BroadcastSteeringTarget =
+	| { kind: "all" }
+	| { kind: "persona"; personaName: string };
+
+export interface BroadcastSteeringNoteResult {
+	task_id: string;
+	target: { kind: "all" } | { kind: "persona"; persona_name: string };
+	created: Array<ProjectedSteeringNote & {
+		target_mode: SteerableNodeMode;
+		concurrently_finished?: boolean;
+		post_state_label?: string;
+	}>;
+	skipped: Array<{
+		node_id: string;
+		instance_id: string;
+		persona_name: string;
+		state_label: string;
+		reason: string;
+	}>;
+}
+
+export function broadcastSteeringNote(
+	deps: ObservationDeps,
+	taskId: string,
+	target: BroadcastSteeringTarget,
+	text: string,
+	cwd?: string,
+): BroadcastSteeringNoteResult {
+	const { status, runContext, nodesByInstance } = steeringContext(deps, taskId, cwd);
+	const { manifest } = status;
+	if (manifest.session_dir_removed || manifest.status === "cleaned") {
+		throw new Error(`Run "${taskId}" is cleaned or its session directory is unavailable`);
+	}
+	if (manifest.status === "error") {
+		throw new Error(`Run "${taskId}" is in error state (${manifest.phase}) and cannot accept steering notes`);
+	}
+	if (runContext.run_cancelled) {
+		throw new Error(`Run "${taskId}" is cancelled and cannot accept steering notes`);
+	}
+	if (runContext.outcome_terminal) {
+		throw new Error(`Run "${taskId}" has already settled (${status.outcome.state}) and cannot accept steering notes`);
+	}
+
+	let matchedEntries = manifest.pane_manifest;
+	let canonicalPersona = "";
+	if (target.kind === "persona") {
+		const wantedPersona = target.personaName.trim();
+		if (!wantedPersona) {
+			throw new Error("Persona name cannot be empty in @persona:<name>");
+		}
+		matchedEntries = manifest.pane_manifest.filter(
+			entry => entry.persona_name.toLowerCase() === wantedPersona.toLowerCase(),
+		);
+		if (matchedEntries.length === 0) {
+			throw new Error(`Unknown persona "${wantedPersona}" in run "${taskId}"`);
+		}
+		canonicalPersona = matchedEntries[0]!.persona_name;
+	}
+
+	const eligible: Array<{ entry: typeof matchedEntries[number]; mode: SteerableNodeMode }> = [];
+	const skipped: BroadcastSteeringNoteResult["skipped"] = [];
+	for (const entry of matchedEntries) {
+		const nodeState = nodesByInstance.get(entry.instance_id);
+		if (!nodeState) {
+			skipped.push({
+				node_id: entry.node_id,
+				instance_id: entry.instance_id,
+				persona_name: entry.persona_name,
+				state_label: "unavailable",
+				reason: `Node "${entry.node_id}" state is unavailable in run "${taskId}"`,
+			});
+			continue;
+		}
+		const eligibility = resolveNodeSteerability(runContext, nodeState, { requireLiveWorker: true });
+		if (!eligibility.steerable) {
+			skipped.push({
+				node_id: entry.node_id,
+				instance_id: entry.instance_id,
+				persona_name: entry.persona_name,
+				state_label: eligibility.stateLabel,
+				reason: eligibility.reason,
+			});
+			continue;
+		}
+		eligible.push({ entry, mode: eligibility.mode });
+	}
+
+	if (eligible.length === 0) {
+		const detail = skipped.length > 0 ? `: ${skipped.map(s => `${s.node_id} (${s.state_label})`).join("; ")}` : "";
+		if (target.kind === "persona") {
+			throw new Error(`No eligible nodes for persona "${canonicalPersona}" in run "${taskId}"${detail}`);
+		}
+		throw new Error(`Run "${taskId}" has no eligible Agent Nodes for steering${detail}`);
+	}
+
+	const records = createSteeringNoteRecordsBatch({
+		sessionDir: manifest.session_dir,
+		taskId: manifest.task_id,
+		runToken: manifest.token,
+		targets: eligible.map(item => ({ nodeId: item.entry.node_id, instanceId: item.entry.instance_id })),
+		text,
+		durable: Boolean(manifest.factory_managed),
+	});
+
+	const modeByInstance = new Map(eligible.map(item => [item.entry.instance_id, item.mode]));
+	const claimedById = new Set<string>();
+	let anyUnclaimed = false;
+	for (const record of records) {
+		try {
+			if (pathEntryExists(steeringClaimPath(manifest.session_dir, record.note_id))) {
+				claimedById.add(record.note_id);
+			} else {
+				anyUnclaimed = true;
+			}
+		} catch {
+			anyUnclaimed = true;
+		}
+	}
+
+	let post: ReturnType<typeof steeringContext> | undefined;
+	if (anyUnclaimed) {
+		try {
+			post = steeringContext(deps, taskId, cwd);
+		} catch {
+			// Never throw after notes have already been durably written.
+		}
+	}
+
+	const created = records.map(record => {
+		let targetMode: SteerableNodeMode = modeByInstance.get(record.instance_id) ?? "waiting";
+		let concurrentlyFinished = false;
+		let postStateLabel: string | undefined;
+		let state: ProjectedSteeringNote["state"] = "pending";
+		if (claimedById.has(record.note_id)) {
+			state = "consumed";
+		} else if (post) {
+			try {
+				const postNode = post.nodesByInstance.get(record.instance_id);
+				const postEligibility = postNode
+					? resolveNodeSteerability(post.runContext, postNode, { requireLiveWorker: true })
+					: undefined;
+				if (!postEligibility || !postEligibility.steerable) {
+					concurrentlyFinished = true;
+					postStateLabel = postEligibility ? postEligibility.stateLabel : "unavailable";
+					state = "unconsumed";
+				} else {
+					targetMode = postEligibility.mode;
+				}
+			} catch {
+				// Never throw after notes have already been durably written.
+			}
+		}
+		return {
+			note_id: record.note_id,
+			seq: record.seq,
+			task_id: record.task_id,
+			node_id: record.node_id,
+			instance_id: record.instance_id,
+			created_at: record.created_at,
+			author: record.author,
+			text: record.text,
+			state,
+			target_mode: targetMode,
+			...(concurrentlyFinished ? { concurrently_finished: true, post_state_label: postStateLabel } : {}),
+		};
+	});
+
+	return {
+		task_id: manifest.task_id,
+		target: target.kind === "persona" ? { kind: "persona", persona_name: canonicalPersona } : { kind: "all" },
+		created,
+		skipped,
+	};
+}
+
+export type BulkCancelSteeringTarget =
+	| { kind: "all" }
+	| { kind: "persona"; personaName: string }
+	| { kind: "note_ids"; noteIds: string[] };
+
+export interface BulkCancelSteeringResult {
+	task_id: string;
+	cancelled: ProjectedSteeringNote[];
+	not_cancelled: Array<{
+		note_id: string;
+		node_id?: string;
+		state?: SteeringEffectiveState | "unknown";
+		reason: string;
+	}>;
+}
+
+export function cancelSteeringNotesBulk(
+	deps: ObservationDeps,
+	taskId: string,
+	target: BulkCancelSteeringTarget,
+	cwd?: string,
+): BulkCancelSteeringResult {
+	const { status, runContext, nodesByInstance } = steeringContext(deps, taskId, cwd);
+	const { manifest } = status;
+	if (manifest.session_dir_removed) {
+		throw new MissingSteeringSessionError(taskId, manifest.status === "cleaned");
+	}
+	try {
+		let noteIds: string[];
+		if (target.kind === "note_ids") {
+			noteIds = target.noteIds;
+		} else {
+			let instanceFilter: Set<string> | undefined;
+			if (target.kind === "persona") {
+				const wantedPersona = target.personaName.trim();
+				if (!wantedPersona) {
+					throw new Error("Persona name cannot be empty in @persona:<name>");
+				}
+				const matchedEntries = manifest.pane_manifest.filter(
+					entry => entry.persona_name.toLowerCase() === wantedPersona.toLowerCase(),
+				);
+				if (matchedEntries.length === 0) {
+					throw new Error(`Unknown persona "${wantedPersona}" in run "${taskId}"`);
+				}
+				instanceFilter = new Set(matchedEntries.map(entry => entry.instance_id));
+			}
+			const records = readSteeringRecords(manifest.session_dir, { task_id: manifest.task_id, run_token: manifest.token });
+			const projected = projectSteeringNotes(records, runContext, nodesByInstance);
+			noteIds = projected
+				.filter(note => note.state === "pending" && (!instanceFilter || instanceFilter.has(note.instance_id)))
+				.map(note => note.note_id);
+		}
+		if (noteIds.length === 0) {
+			return { task_id: manifest.task_id, cancelled: [], not_cancelled: [] };
+		}
+		const result = cancelSteeringNotesBatch({
+			sessionDir: manifest.session_dir,
+			taskId: manifest.task_id,
+			runToken: manifest.token,
+			noteIds,
+			runContext,
+			nodesByInstance,
+			durable: Boolean(manifest.factory_managed),
+		});
+		return { task_id: manifest.task_id, ...result };
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException)?.code === "ENOENT" && !existsSync(manifest.session_dir)) {
 			throw new MissingSteeringSessionError(taskId, manifest.status === "cleaned");

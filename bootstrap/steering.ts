@@ -927,6 +927,66 @@ export function createSteeringNoteRecord(params: {
 	});
 }
 
+/**
+ * Atomically create one ordinary SteeringNoteRecord per target under a single steering lock,
+ * enforcing the 200-notes-per-run cap all-or-nothing.
+ */
+export function createSteeringNoteRecordsBatch(params: {
+	sessionDir: string;
+	taskId: string;
+	runToken: string;
+	targets: ReadonlyArray<{ nodeId: string; instanceId: string }>;
+	text: string;
+	durable?: boolean;
+}): SteeringNoteRecord[] {
+	assertTaskId(params.taskId);
+	if (typeof params.runToken !== "string" || !params.runToken.trim()) {
+		throw new Error("run_token must be a non-empty string");
+	}
+	if (params.targets.length === 0) {
+		throw new Error("Broadcast requires at least one target node");
+	}
+	const validTargets = params.targets.map(target => ({
+		nodeId: assertSimpleIdentifier(target.nodeId, "node_id"),
+		instanceId: assertSimpleIdentifier(target.instanceId, "instance_id"),
+	}));
+	const validText = validateSteeringNoteText(params.text);
+	const durable = Boolean(params.durable);
+	ensureSteeringDir(params.sessionDir, durable);
+
+	return withSyncRunLock(join(params.sessionDir, STEERING_DIR_NAME), () => {
+		const existing = readSteeringRecords(params.sessionDir, { task_id: params.taskId, run_token: params.runToken });
+		if (existing.notes.length + validTargets.length > STEERING_MAX_NOTES_PER_RUN) {
+			throw new Error(
+				`Cannot broadcast ${validTargets.length} steering note(s) to run "${params.taskId}": `
+				+ `${existing.notes.length} existing + ${validTargets.length} new would exceed the ${STEERING_MAX_NOTES_PER_RUN}-note limit per run; no notes were written`,
+			);
+		}
+		let seq = existing.notes.reduce((max, item) => Math.max(max, item.seq), 0);
+		const createdAt = new Date().toISOString();
+		const created: SteeringNoteRecord[] = [];
+		for (const target of validTargets) {
+			seq += 1;
+			const noteId = `sn-${String(seq).padStart(4, "0")}-${randomUUID().slice(0, 6)}`;
+			const record: SteeringNoteRecord = {
+				version: 1,
+				note_id: noteId,
+				seq,
+				task_id: params.taskId,
+				run_token: params.runToken,
+				node_id: target.nodeId,
+				instance_id: target.instanceId,
+				created_at: createdAt,
+				author: "human",
+				text: validText,
+			};
+			atomicJson(steeringNotePath(params.sessionDir, noteId), record, durable);
+			created.push(record);
+		}
+		return created;
+	});
+}
+
 export function cancelSteeringNoteRecord(params: {
 	sessionDir: string;
 	taskId: string;
@@ -986,6 +1046,130 @@ export function cancelSteeringNoteRecord(params: {
 			state: "cancelled",
 			cancelled_at: cancelRecord.cancelled_at,
 		};
+	});
+}
+
+/**
+ * Atomically cancel multiple pending steering notes under a single steering lock,
+ * reporting any notes that were claimed or otherwise non-pending meanwhile.
+ */
+export function cancelSteeringNotesBatch(params: {
+	sessionDir: string;
+	taskId: string;
+	runToken: string;
+	noteIds: ReadonlyArray<string>;
+	runContext?: SteeringRunContext;
+	nodesByInstance?: ReadonlyMap<string, SteeringNodeState>;
+	durable?: boolean;
+}): {
+	cancelled: ProjectedSteeringNote[];
+	not_cancelled: Array<{
+		note_id: string;
+		node_id?: string;
+		state?: SteeringEffectiveState | "unknown";
+		reason: string;
+	}>;
+} {
+	assertTaskId(params.taskId);
+	const validNoteIds = [...new Set(params.noteIds.map(id => assertSimpleIdentifier(id, "note_id")))];
+	assertSessionDirectorySafe(params.sessionDir);
+	if (validNoteIds.length === 0) {
+		return { cancelled: [], not_cancelled: [] };
+	}
+	const durable = Boolean(params.durable);
+	if (!pathEntryExists(steeringDirPath(params.sessionDir))) {
+		return {
+			cancelled: [],
+			not_cancelled: validNoteIds.map(noteId => ({
+				note_id: noteId,
+				state: "unknown" as const,
+				reason: `Unknown steering note "${noteId}" for run "${params.taskId}"`,
+			})),
+		};
+	}
+
+	return withSyncRunLock(join(params.sessionDir, STEERING_DIR_NAME), () => {
+		const records = readSteeringRecords(params.sessionDir, { task_id: params.taskId, run_token: params.runToken });
+		const notesById = new Map(records.notes.map(item => [item.note_id, item]));
+		const cancelled: ProjectedSteeringNote[] = [];
+		const notCancelled: Array<{
+			note_id: string;
+			node_id?: string;
+			state?: SteeringEffectiveState | "unknown";
+			reason: string;
+		}> = [];
+		const cancelledAt = new Date().toISOString();
+
+		for (const noteId of validNoteIds) {
+			const note = notesById.get(noteId);
+			if (!note) {
+				notCancelled.push({
+					note_id: noteId,
+					state: "unknown",
+					reason: `Unknown steering note "${noteId}" for run "${params.taskId}"`,
+				});
+				continue;
+			}
+			const claim = records.claims.get(noteId);
+			if (claim) {
+				notCancelled.push({
+					note_id: noteId,
+					node_id: note.node_id,
+					state: "consumed",
+					reason: `already consumed (attempt ${claim.attempt_id})`,
+				});
+				continue;
+			}
+			const existingCancel = records.cancels.get(noteId);
+			if (existingCancel) {
+				notCancelled.push({
+					note_id: noteId,
+					node_id: note.node_id,
+					state: "cancelled",
+					reason: `already cancelled (at ${existingCancel.cancelled_at})`,
+				});
+				continue;
+			}
+			if (params.runContext && params.nodesByInstance) {
+				const [projected] = projectSteeringNotes(
+					{ notes: [note], cancels: records.cancels, claims: records.claims },
+					params.runContext,
+					params.nodesByInstance,
+				);
+				if (projected && projected.state !== "pending") {
+					notCancelled.push({
+						note_id: noteId,
+						node_id: note.node_id,
+						state: projected.state,
+						reason: `already ${projected.state}`,
+					});
+					continue;
+				}
+			}
+			const cancelRecord: SteeringCancelRecord = {
+				version: 1,
+				note_id: noteId,
+				task_id: params.taskId,
+				run_token: params.runToken,
+				cancelled_at: cancelledAt,
+				cancelled_by: "human",
+			};
+			atomicJson(steeringCancelPath(params.sessionDir, noteId), cancelRecord, durable);
+			cancelled.push({
+				note_id: note.note_id,
+				seq: note.seq,
+				task_id: note.task_id,
+				node_id: note.node_id,
+				instance_id: note.instance_id,
+				created_at: note.created_at,
+				author: note.author,
+				text: note.text,
+				state: "cancelled",
+				cancelled_at: cancelRecord.cancelled_at,
+			});
+		}
+
+		return { cancelled, not_cancelled: notCancelled };
 	});
 }
 

@@ -47,13 +47,17 @@ import {
 } from "./planning.ts";
 import { type RecoveryDeps, type RecoveryReport, type RecoveryRequest } from "./recovery.ts";
 import {
-	addSteeringNote as addRunSteeringNote, autoReport as persistAutoReport, cancel as cancelDirectRun, type AutoReportResult,
+	addSteeringNote as addRunSteeringNote, autoReport as persistAutoReport,
+	broadcastSteeringNote as broadcastRunSteeringNote, cancel as cancelDirectRun, type AutoReportResult,
 	cancelFactoryRun as cancelManagedRun, cancelSteeringNote as cancelRunSteeringNote,
+	cancelSteeringNotesBulk as cancelRunSteeringNotesBulk,
 	cleanup as cleanupRun, closeOwnedEntries, persistPreReleaseCancel,
 	reconcileRun, recover as recoverRun, report as persistReport,
 	retryFactoryDelivery as retryManagedDelivery, statusForVisibilityWithStandaloneRepair,
 	statusWithCleanup as readStatusWithCleanup, statusWithStandaloneRepair,
 	waitForStatus as waitForRunStatus,
+	type BroadcastSteeringNoteResult, type BroadcastSteeringTarget,
+	type BulkCancelSteeringResult, type BulkCancelSteeringTarget,
 	type CancelOptions, type CancelResult, type RepairCleanupDeps,
 } from "./repair-cleanup.ts";
 import {
@@ -573,5 +577,22 @@ export class BootstrapService {
 
 	cancelSteeringNote(taskId: string, noteId: string, cwd?: string): ProjectedSteeringNote {
 		return this.withPassiveObservation(() => cancelRunSteeringNote(this.observationDeps(), taskId, noteId, cwd));
+	}
+
+	broadcastSteeringNote(
+		taskId: string,
+		target: BroadcastSteeringTarget,
+		text: string,
+		cwd?: string,
+	): BroadcastSteeringNoteResult {
+		return this.withPassiveObservation(() => broadcastRunSteeringNote(this.observationDeps(), taskId, target, text, cwd));
+	}
+
+	cancelSteeringNotesBulk(
+		taskId: string,
+		target: BulkCancelSteeringTarget,
+		cwd?: string,
+	): BulkCancelSteeringResult {
+		return this.withPassiveObservation(() => cancelRunSteeringNotesBulk(this.observationDeps(), taskId, target, cwd));
 	}
 }

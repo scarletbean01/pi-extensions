@@ -12,6 +12,7 @@ import { formatFactoryKnowledgeSummary } from "./bootstrap/knowledge.ts";
 import { formatRiskLaneSummary } from "./bootstrap/lanes.ts";
 import { formatHeldOutCheckConfirmDetail, formatHeldOutCheckLabel, formatHeldOutCheckResult, readHeldOutChecks, runHeldOutCheck, type HeldOutCheck } from "./bootstrap/held-out-check.ts";
 import { BootstrapService, MAX_WAIT_MS, type GenerateRequest, type RunStatus } from "./bootstrap/lifecycle.ts";
+import type { BroadcastSteeringTarget, BulkCancelSteeringTarget } from "./bootstrap/repair-cleanup.ts";
 import { closestTrustDecision } from "./bootstrap/model-utils.ts";
 import { buildMarkdownReport, formatAgentStates, formatAutomaticCleanup, formatCancelResult, formatLaunch, formatPlan, formatRecovery, formatReportDigest, formatRunList, formatRunOutcome, formatSteeringProjection, reportResultsMatchAgents } from "./bootstrap/reporting.ts";
 import { createGraphWidgets } from "./bootstrap/graph-widget.ts";
@@ -2184,7 +2185,10 @@ export default function (pi: ExtensionAPI) {
 		const selected = await ctx.ui.select("Select an eligible Agent Node", choices);
 		return typeof selected === "string" ? nodes[choices.indexOf(selected)] : undefined;
 	};
-	const pickPendingSteeringNote = async (ctx: ExtensionCommandContext, taskId: string): Promise<string | undefined> => {
+	const pickPendingSteeringCancelTarget = async (
+		ctx: ExtensionCommandContext,
+		taskId: string,
+	): Promise<{ kind: "note_id"; noteId: string } | { kind: "note_ids"; noteIds: string[] } | undefined> => {
 		const pending = service.listSteeringNotes(taskId, { cwd: ctx.cwd }).filter(note => note.state === "pending");
 		if (pending.length === 0) {
 			ctx.ui?.notify?.(`No pending steering notes for run ${taskId}.`, "info");
@@ -2193,11 +2197,28 @@ export default function (pi: ExtensionAPI) {
 		if (!ctx.hasUI || !ctx.ui?.select) throw new Error("Interactive note cancellation requires Pi UI picker support");
 		const manifest = service.store.load(taskId, ctx.cwd, true);
 		const { home } = service.getEnvironment();
-		const choices = pending.map(note =>
-			`${note.note_id} — ${note.node_id} — ${scrubSteeringNoteText(note.text, { maxChars: STEERING_DISPLAY_MAX_CHARS, blockedPaths: [manifest.session_dir, manifest.project_cwd, home] })}`,
-		);
+		const blockedPaths = [manifest.session_dir, manifest.project_cwd, home];
+		const choices: string[] = [];
+		const actions: Array<{ kind: "note_id"; noteId: string } | { kind: "note_ids"; noteIds: string[] }> = [];
+		const byText = new Map<string, typeof pending>();
+		for (const note of pending) {
+			const group = byText.get(note.text) ?? [];
+			group.push(note);
+			byText.set(note.text, group);
+		}
+		for (const [text, group] of byText) {
+			if (group.length < 2) continue;
+			const scrubbed = scrubSteeringNoteText(text, { maxChars: STEERING_DISPLAY_MAX_CHARS, blockedPaths });
+			choices.push(`All ${group.length} pending notes with this text — ${scrubbed}`);
+			actions.push({ kind: "note_ids", noteIds: group.map(item => item.note_id) });
+		}
+		for (const note of pending) {
+			const scrubbed = scrubSteeringNoteText(note.text, { maxChars: STEERING_DISPLAY_MAX_CHARS, blockedPaths });
+			choices.push(`${note.note_id} — ${note.node_id} — ${scrubbed}`);
+			actions.push({ kind: "note_id", noteId: note.note_id });
+		}
 		const selected = await ctx.ui.select(`Select a pending Steering note to cancel in run ${taskId}`, choices);
-		return typeof selected === "string" ? pending[choices.indexOf(selected)]?.note_id : undefined;
+		return typeof selected === "string" ? actions[choices.indexOf(selected)] : undefined;
 	};
 	const addAndNotifySteeringNote = (ctx: ExtensionCommandContext, taskId: string, nodeId: string, instruction: string): void => {
 		steeringCompletionCache = undefined;
@@ -2228,6 +2249,79 @@ export default function (pi: ExtensionAPI) {
 						? "queued for parked node; delivered only if a revision happens"
 						: "queued for next attempt";
 		ctx.ui.notify(`Added steering note ${created.note_id} for ${created.node_id} in run ${created.task_id} (${deliveryHint}).`, "info");
+	};
+	const broadcastAndNotifySteeringNote = (
+		ctx: ExtensionCommandContext,
+		taskId: string,
+		target: BroadcastSteeringTarget,
+		instruction: string,
+	): void => {
+		steeringCompletionCache = undefined;
+		let result: ReturnType<BootstrapService["broadcastSteeringNote"]>;
+		try {
+			result = service.broadcastSteeringNote(taskId, target, instruction, ctx.cwd);
+		} catch (error) {
+			const echoed = scrubSteeringNoteText(instruction, {
+				maxChars: Math.max(2500, Array.from(instruction).length),
+				singleLine: false,
+			});
+			throw new Error(`${errorMessage(error)}${echoed ? `\nEntered text:\n${echoed}` : ""}`);
+		}
+		const targetLabel = result.target.kind === "persona"
+			? `persona ${result.target.persona_name}`
+			: "all nodes";
+		const delivered = result.created.filter(item => !item.concurrently_finished);
+		const finished = result.created.filter(item => item.concurrently_finished);
+		if (delivered.length > 0) {
+			const summary = delivered.map(item => `${item.node_id} (${item.note_id})`).join(", ");
+			ctx.ui.notify(
+				`Broadcast ${delivered.length} steering note(s) in run ${result.task_id} (${targetLabel}): ${summary}.`,
+				"info",
+			);
+		}
+		if (finished.length > 0) {
+			const detail = finished.map(item => `${item.node_id} (${item.note_id}: ${item.post_state_label ?? "settled"})`).join(", ");
+			ctx.ui.notify(
+				`Added ${finished.length} steering note(s) in run ${result.task_id}, but ${detail} finished concurrently; not queued for a next attempt and recorded as unconsumed.`,
+				"warning",
+			);
+		}
+		if (result.skipped.length > 0) {
+			const detail = result.skipped.map(item => `${item.node_id} (${item.reason})`).join("; ");
+			ctx.ui.notify(
+				`Skipped ${result.skipped.length} ineligible node(s) in run ${result.task_id}: ${detail}.`,
+				"warning",
+			);
+		}
+	};
+	const cancelBulkAndNotifySteeringNotes = (
+		ctx: ExtensionCommandContext,
+		taskId: string,
+		target: BulkCancelSteeringTarget,
+		targetLabel?: string,
+	): void => {
+		const result = service.cancelSteeringNotesBulk(taskId, target, ctx.cwd);
+		steeringCompletionCache = undefined;
+		if (result.cancelled.length === 0 && result.not_cancelled.length === 0) {
+			ctx.ui.notify(`No pending steering notes for run ${taskId}${targetLabel ? ` (${targetLabel})` : ""}.`, "info");
+			return;
+		}
+		if (result.cancelled.length > 0) {
+			const summary = result.cancelled.map(item => `${item.note_id} (${item.node_id})`).join(", ");
+			ctx.ui.notify(
+				`Cancelled ${result.cancelled.length} pending steering note(s) in run ${result.task_id}${targetLabel ? ` (${targetLabel})` : ""}: ${summary}.`,
+				"info",
+			);
+		}
+		if (result.not_cancelled.length > 0) {
+			const detail = result.not_cancelled
+				.map(item => `${item.note_id}${item.node_id ? ` (${item.node_id})` : ""}: ${item.reason}`)
+				.join("; ");
+			ctx.ui.notify(
+				`Could not cancel ${result.not_cancelled.length} steering note(s) in run ${result.task_id}: ${detail}.`,
+				"warning",
+			);
+		}
 	};
 	const bootsteerCompletions = (prefix: string) => {
 		if (inAgentSession() || !activeProjectCwd) return null;
@@ -2324,6 +2418,19 @@ export default function (pi: ExtensionAPI) {
 					add(`${commandPrefix}${node.node_id}`, node.node_id, `${node.persona_name}; ${node.state === "waiting_for_human" ? "human-wait" : node.state}; pending ${node.pending_steering}, consumed ${node.consumed_steering}`);
 				}
 			};
+			const broadcastTargetItems = (taskId: string, commandPrefix = "", includeAllIfPending = false) => {
+				const nodes = getCachedNodes(taskId);
+				if (nodes.length > 0 || (includeAllIfPending && getCachedNotes(taskId).some(item => item.state === "pending"))) {
+					add(`${commandPrefix}@all`, "@all", `all ${nodes.length} eligible Agent Nodes`);
+				}
+				const personaCounts = new Map<string, number>();
+				for (const node of nodes) {
+					personaCounts.set(node.persona_name, (personaCounts.get(node.persona_name) ?? 0) + 1);
+				}
+				for (const [personaName, count] of personaCounts) {
+					add(`${commandPrefix}@persona:${personaName}`, `@persona:${personaName}`, `${count} eligible ${count === 1 ? "node" : "nodes"}`);
+				}
+			};
 			const noteItems = (taskId: string, commandPrefix = "", partial = "") => {
 				for (const note of getCachedNotes(taskId).filter(item => item.state === "pending" && item.note_id.startsWith(partial))) {
 					add(`${commandPrefix}${note.note_id}`, note.note_id, `pending note for node ${note.node_id}`);
@@ -2332,21 +2439,35 @@ export default function (pi: ExtensionAPI) {
 			if (parts.length === 0 || (parts.length === 1 && !trailingSpace)) {
 				for (const subcommand of ["list", "cancel"]) add(subcommand, subcommand, "");
 				for (const run of runs) runItem(run);
-				if (defaultRun) nodeItems(defaultRun);
+				if (defaultRun) {
+					broadcastTargetItems(defaultRun);
+					nodeItems(defaultRun);
+				}
 			} else if (parts[0] === "cancel") {
 				const rest = parts.slice(1);
 				if (rest.length === 0 || (rest.length === 1 && runById.has(rest[0]!))) {
-					if (rest.length === 1) noteItems(rest[0]!, `cancel ${rest[0]} `);
-					else {
+					if (rest.length === 1) {
+						broadcastTargetItems(rest[0]!, `cancel ${rest[0]} `, true);
+						noteItems(rest[0]!, `cancel ${rest[0]} `);
+					} else {
 						for (const run of runs) runItem(run, "cancel ");
-						if (defaultRun) noteItems(defaultRun, "cancel ");
+						if (defaultRun) {
+							broadcastTargetItems(defaultRun, "cancel ", true);
+							noteItems(defaultRun, "cancel ");
+						}
 					}
 				} else if (rest.length === 1) {
 					for (const run of runs) runItem(run, "cancel ");
-					if (defaultRun) noteItems(defaultRun, "cancel ", rest[0]!);
+					if (defaultRun) {
+						broadcastTargetItems(defaultRun, "cancel ", true);
+						noteItems(defaultRun, "cancel ", rest[0]!);
+					}
 				} else {
 					const run = runById.get(rest[0]!);
-					if (run && (rest.length === 2 || trailingSpace)) noteItems(run.task_id, `cancel ${run.task_id} `, trailingSpace ? "" : rest[1]!);
+					if (run && (rest.length === 2 || trailingSpace)) {
+						broadcastTargetItems(run.task_id, `cancel ${run.task_id} `, true);
+						noteItems(run.task_id, `cancel ${run.task_id} `, trailingSpace ? "" : rest[1]!);
+					}
 				}
 			} else if (parts[0] === "list") {
 				if (parts.length === 1 || (parts.length === 2 && !trailingSpace)) {
@@ -2357,10 +2478,16 @@ export default function (pi: ExtensionAPI) {
 				}
 			} else if (parts.length === 1) {
 				const run = runById.get(parts[0]!);
-				if (run && trailingSpace) nodeItems(run.task_id, `${run.task_id} `);
+				if (run && trailingSpace) {
+					broadcastTargetItems(run.task_id, `${run.task_id} `);
+					nodeItems(run.task_id, `${run.task_id} `);
+				}
 			} else if (parts.length === 2) {
 				const run = runById.get(parts[0]!);
-				if (run) nodeItems(run.task_id, `${run.task_id} `);
+				if (run) {
+					broadcastTargetItems(run.task_id, `${run.task_id} `);
+					nodeItems(run.task_id, `${run.task_id} `);
+				}
 			}
 			return items.size ? [...items.values()] : null;
 		} catch (error) {
@@ -2370,7 +2497,7 @@ export default function (pi: ExtensionAPI) {
 		}
 	};
 	pi.registerCommand("bootsteer", {
-		description: "Guide, attach, list, or cancel human-authored runtime steering notes: /bootsteer, /bootsteer [task_id] <node_id> <instruction>, /bootsteer list [task_id] [node_id], /bootsteer cancel [task_id] [note_id]",
+		description: "Guide, attach, list, or cancel human-authored runtime steering notes: /bootsteer, /bootsteer [task_id] <node_id> <instruction>, /bootsteer [task_id] @all <instruction>, /bootsteer [task_id] @persona:<name> <instruction>, /bootsteer list [task_id] [node_id], /bootsteer cancel [task_id] [note_id] (@all | @persona:<name>)",
 		getArgumentCompletions: bootsteerCompletions,
 		handler: async (args, ctx) => {
 			if (inAgentSession()) {
@@ -2386,11 +2513,64 @@ export default function (pi: ExtensionAPI) {
 					}
 					const taskId = await resolveDefaultSteeringRun(ctx, false, true);
 					if (!taskId) return; // Esc from the Run picker.
-					const node = await pickSteerableNode(ctx, taskId);
-					if (!node) return; // Esc from the Agent Node picker, or no eligible nodes.
-					const instruction = await ctx.ui.editor(`Steering note for ${node.node_id} (${node.persona_name}; ${node.state === "waiting_for_human" ? "human-wait" : node.state}). Enter a multi-line instruction.`);
-					if (typeof instruction !== "string" || !instruction.trim()) return; // Esc or an empty editor submission.
-					addAndNotifySteeringNote(ctx, taskId, node.node_id, instruction);
+					const nodes = service.listSteerableNodes(taskId, ctx.cwd);
+					if (nodes.length === 0) {
+						ctx.ui.notify(`Run ${taskId} has no eligible Agent Nodes for steering.`, "info");
+						return;
+					}
+					const personaGroups = new Map<string, typeof nodes>();
+					for (const node of nodes) {
+						const group = personaGroups.get(node.persona_name) ?? [];
+						group.push(node);
+						personaGroups.set(node.persona_name, group);
+					}
+					const personaCounts = [...personaGroups.values()].map(group => group.length);
+					const minPersona = Math.min(...personaCounts);
+					const maxPersona = Math.max(...personaCounts);
+					const personaReach = minPersona === maxPersona
+						? `${minPersona} ${minPersona === 1 ? "node" : "nodes"}`
+						: `${minPersona}-${maxPersona} nodes`;
+					const targetChoices = [
+						`A node — 1 node (${nodes.length} eligible)`,
+						`A persona — ${personaReach} (${personaGroups.size} ${personaGroups.size === 1 ? "persona" : "personas"})`,
+						`All nodes — ${nodes.length} ${nodes.length === 1 ? "node" : "nodes"}`,
+					];
+					const targetChoice = await ctx.ui.select(`Select steering target type in run ${taskId}`, targetChoices);
+					if (typeof targetChoice !== "string") return; // Esc from target-type picker.
+					const targetIdx = targetChoices.indexOf(targetChoice);
+					if (targetIdx === 0) {
+						const node = await pickSteerableNode(ctx, taskId);
+						if (!node) return; // Esc from the Agent Node picker, or no eligible nodes.
+						const instruction = await ctx.ui.editor(`Steering note for ${node.node_id} (${node.persona_name}; ${node.state === "waiting_for_human" ? "human-wait" : node.state}). Enter a multi-line instruction.`);
+						if (typeof instruction !== "string" || !instruction.trim()) return; // Esc or an empty editor submission.
+						addAndNotifySteeringNote(ctx, taskId, node.node_id, instruction);
+						return;
+					}
+					if (targetIdx === 1) {
+						const personaEntries = [...personaGroups.entries()];
+						const personaChoices = personaEntries.map(
+							([name, group]) => `${name} — ${group.length} ${group.length === 1 ? "node" : "nodes"} (${group.map(n => n.node_id).join(", ")})`,
+						);
+						const selectedPersona = await ctx.ui.select(`Select a Persona to steer in run ${taskId}`, personaChoices);
+						if (typeof selectedPersona !== "string") return; // Esc from persona picker.
+						const chosen = personaEntries[personaChoices.indexOf(selectedPersona)];
+						if (!chosen) return;
+						const [personaName, group] = chosen;
+						const instruction = await ctx.ui.editor(
+							`Steering note for persona ${personaName} (${group.length}): ${group.map(n => n.node_id).join(", ")}. Enter a multi-line instruction.`,
+						);
+						if (typeof instruction !== "string" || !instruction.trim()) return;
+						broadcastAndNotifySteeringNote(ctx, taskId, { kind: "persona", personaName }, instruction);
+						return;
+					}
+					if (targetIdx === 2) {
+						const instruction = await ctx.ui.editor(
+							`Steering note for all nodes (${nodes.length}): ${nodes.map(n => n.node_id).join(", ")}. Enter a multi-line instruction.`,
+						);
+						if (typeof instruction !== "string" || !instruction.trim()) return;
+						broadcastAndNotifySteeringNote(ctx, taskId, { kind: "all" }, instruction);
+						return;
+					}
 					return;
 				}
 				if (first.token === "list") {
@@ -2460,38 +2640,59 @@ export default function (pi: ExtensionAPI) {
 				}
 				if (first.token === "cancel") {
 					const tokens = first.rest.trim() ? first.rest.trim().split(/\s+/) : [];
-					if (tokens.length > 2) throw new Error("Usage: /bootsteer cancel [task_id] [note_id]");
+					if (tokens.length > 2) throw new Error("Usage: /bootsteer cancel [task_id] [note_id|@all|@persona:<name>]");
 					let taskId: string;
-					let noteId: string | undefined;
+					let targetToken: string | undefined;
 					if (tokens.length === 0) {
 						const selected = await resolveDefaultSteeringRun(ctx, false, true);
 						if (!selected) return;
 						taskId = selected;
 					} else if (tokens.length === 1) {
-						if (isActiveSteeringRun(tokens[0]!, ctx) || service.hasRun(tokens[0]!, ctx.cwd)) {
+						if (tokens[0] === "@all" || tokens[0]!.startsWith("@")) {
+							const selected = await resolveDefaultSteeringRun(ctx, false, true);
+							if (!selected) return;
+							taskId = selected;
+							targetToken = tokens[0]!;
+						} else if (isActiveSteeringRun(tokens[0]!, ctx) || service.hasRun(tokens[0]!, ctx.cwd)) {
 							taskId = tokens[0]!;
 						} else {
 							const selected = await resolveDefaultSteeringRun(ctx, false, true);
 							if (!selected) return;
 							taskId = selected;
-							noteId = tokens[0]!;
+							targetToken = tokens[0]!;
 						}
 					} else {
 						taskId = tokens[0]!;
-						noteId = tokens[1]!;
+						targetToken = tokens[1]!;
 					}
-					if (!noteId) {
-						const selected = await pickPendingSteeringNote(ctx, taskId);
-						if (!selected) return; // Esc or no pending notes: no cancellation is written.
-						noteId = selected;
+					if (!targetToken) {
+						const picked = await pickPendingSteeringCancelTarget(ctx, taskId);
+						if (!picked) return; // Esc or no pending notes: no cancellation is written.
+						if (picked.kind === "note_ids") {
+							cancelBulkAndNotifySteeringNotes(ctx, taskId, { kind: "note_ids", noteIds: picked.noteIds }, "matching text");
+							return;
+						}
+						targetToken = picked.noteId;
 					}
-					const cancelled = service.cancelSteeringNote(taskId, noteId, ctx.cwd);
+					if (targetToken === "@all") {
+						cancelBulkAndNotifySteeringNotes(ctx, taskId, { kind: "all" }, "@all");
+						return;
+					}
+					if (targetToken.startsWith("@persona:")) {
+						const personaName = targetToken.slice("@persona:".length);
+						cancelBulkAndNotifySteeringNotes(ctx, taskId, { kind: "persona", personaName }, targetToken);
+						return;
+					}
+					if (targetToken.startsWith("@")) {
+						throw new Error(`Unknown steering target "${targetToken}"; expected @all, @persona:<name>, or a note_id`);
+					}
+					const cancelled = service.cancelSteeringNote(taskId, targetToken, ctx.cwd);
 					steeringCompletionCache = undefined;
 					ctx.ui.notify(`Cancelled steering note ${cancelled.note_id} for node ${cancelled.node_id} in run ${cancelled.task_id}.`, "info");
 					return;
 				}
 				let taskId: string;
-				let nodeId: string;
+				let targetToken: string;
 				let instruction: string;
 				const isExplicitNonTerminalRun = (
 					isActiveSteeringRun(first.token, ctx)
@@ -2502,17 +2703,29 @@ export default function (pi: ExtensionAPI) {
 				if (isExplicitNonTerminalRun) {
 					taskId = first.token;
 					const second = splitFirstToken(first.rest);
-					if (!second) throw new Error("Usage: /bootsteer <task_id> <node_id> <instruction>");
-					nodeId = second.token;
+					if (!second) throw new Error("Usage: /bootsteer <task_id> <node_id|@all|@persona:<name>> <instruction>");
+					targetToken = second.token;
 					instruction = second.rest;
 				} else {
 					const selected = await resolveDefaultSteeringRun(ctx, false, true);
 					if (!selected) return; // Esc from the Run picker.
 					taskId = selected;
-					nodeId = first.token;
+					targetToken = first.token;
 					instruction = first.rest;
 				}
-				addAndNotifySteeringNote(ctx, taskId, nodeId, instruction);
+				if (targetToken === "@all") {
+					broadcastAndNotifySteeringNote(ctx, taskId, { kind: "all" }, instruction);
+					return;
+				}
+				if (targetToken.startsWith("@persona:")) {
+					const personaName = targetToken.slice("@persona:".length);
+					broadcastAndNotifySteeringNote(ctx, taskId, { kind: "persona", personaName }, instruction);
+					return;
+				}
+				if (targetToken.startsWith("@")) {
+					throw new Error(`Unknown steering target "${targetToken}"; expected @all, @persona:<name>, or <node_id>`);
+				}
+				addAndNotifySteeringNote(ctx, taskId, targetToken, instruction);
 			} catch (error) {
 				ctx.ui?.notify?.(errorMessage(error), "error");
 			}
