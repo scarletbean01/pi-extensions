@@ -29,8 +29,10 @@ import {
 	assertPathInsideDir,
 	assertRegularFileIfExists,
 	MAX_EVIDENCE_FILE_BYTES,
+	resolveNodeAttempts,
 	resolveRunObservations,
 	type ResolvedNodeObservation,
+	type ResolvedRunObservations,
 } from "./viewer/attempt-resolution.ts";
 import {
 	collectArtifactPathTokens,
@@ -160,22 +162,46 @@ function renderCausesSection(
 
 function buildRunArtifactMatcher(
 	nodeOrder: readonly string[],
-	observations: ReadonlyMap<string, ResolvedNodeObservation>,
-	projectCwd: string,
+	resolved: Pick<ResolvedRunObservations, "manifest" | "roster" | "runBlockedPaths" | "observations" | "contexts">,
 ): ArtifactRedactionMatcher {
+	const { manifest, roster, runBlockedPaths, observations, contexts } = resolved;
+	const byInstance = new Map(manifest.pane_manifest.map(entry => [entry.instance_id, entry.node_id]));
 	const exact = new Set<string>();
 	const lower = new Set<string>();
 	for (const nodeId of nodeOrder) {
-		const obs = observations.get(nodeId);
-		const artifacts = obs?.has_result ? obs.result_record?.result.artifacts : undefined;
-		if (!artifacts?.length) continue;
-		// Compile each artifact individually and merge into one matcher so neither the
-		// 20-artifact per-list cap (even within one node) nor the 512-token cap in
-		// `collectArtifactPathTokens` can drop any artifact path from the report.
-		for (const artifact of artifacts) {
-			const compiled = compileArtifactRedactionMatcher(collectArtifactPathTokens([artifact], projectCwd));
-			for (const token of compiled.exact) exact.add(token);
-			for (const token of compiled.lower) lower.add(token);
+		const latestObs = observations.get(nodeId);
+		if (!latestObs) continue;
+		const launched = roster.get(nodeId);
+		const context = contexts.get(nodeId);
+		let attemptObsList: readonly ResolvedNodeObservation[] = [latestObs];
+		if (launched && context && context.latestAttemptNum > 1) {
+			try {
+				attemptObsList = resolveNodeAttempts(
+					manifest,
+					launched,
+					byInstance,
+					runBlockedPaths,
+					latestObs,
+					context.latestAttemptNum,
+					{ resolved: true, context },
+				).attempts;
+			} catch {
+				// Skip unreadable earlier attempts rather than blocking the restart.
+				attemptObsList = [latestObs];
+			}
+		}
+		for (const attObs of attemptObsList) {
+			if (attObs.corrupt_or_unverified || !attObs.has_result) continue;
+			const artifacts = attObs.result_record?.result.artifacts;
+			if (!artifacts?.length) continue;
+			// Compile each artifact individually and merge into one matcher so neither the
+			// 20-artifact per-list cap (even within one node) nor the 512-token cap in
+			// `collectArtifactPathTokens` can drop any artifact path from the report.
+			for (const artifact of artifacts) {
+				const compiled = compileArtifactRedactionMatcher(collectArtifactPathTokens([artifact], manifest.project_cwd));
+				for (const token of compiled.exact) exact.add(token);
+				for (const token of compiled.lower) lower.add(token);
+			}
 		}
 	}
 	return { exact, lower };
@@ -512,7 +538,7 @@ export function buildPreviousRunReport(params: BuildPreviousRunReportParams): Bu
 			factoryId,
 			{ manifest, definition, attempt_id: fromAttemptId, bound_version: boundVersion },
 			blockedPaths,
-			{ enforceNodeRecordSizeLimit: true },
+			{ enforceNodeRecordSizeLimit: true, skipLoopResultPrecheck: true },
 		);
 		const nodeOrder = definition.agents.map(entry => entry.node.node_id);
 		for (const nodeId of nodeOrder) {
@@ -538,7 +564,7 @@ export function buildPreviousRunReport(params: BuildPreviousRunReportParams): Bu
 			}
 		}
 
-		const matcher = buildRunArtifactMatcher(nodeOrder, resolved.observations, manifest.project_cwd);
+		const matcher = buildRunArtifactMatcher(nodeOrder, resolved);
 		const rawReason = deriveRestartReason(outcome, observedReason, nodeOrder, resolved.observations);
 		const rendered = renderPrioritizedReport({
 			fromTaskId,

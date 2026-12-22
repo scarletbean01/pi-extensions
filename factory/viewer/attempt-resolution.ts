@@ -431,6 +431,7 @@ export interface ResolveRunObservationsOptions {
 	enforceNodeRecordSizeLimit?: boolean;
 	enforceSizeLimitNodeId?: string;
 	skipLoopResultPrecheckNodeId?: string;
+	skipLoopResultPrecheck?: boolean;
 }
 
 interface SharedNodeContext {
@@ -1040,7 +1041,9 @@ function resolveSharedNodeContext(
 			? fallbackAttemptNumber(loop)
 			: loop.max_revisions + 1)
 		: 1;
-	const skipLoopResultPrecheck = options.skipLoopResultPrecheckNodeId === entry.node_id;
+	const skipLoopResultPrecheck = Boolean(
+		options.skipLoopResultPrecheck || options.skipLoopResultPrecheckNodeId === entry.node_id,
+	);
 
 	assertRegularDirNoSymlink(dir, "session directory");
 	if (loop) {

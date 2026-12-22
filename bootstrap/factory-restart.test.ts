@@ -1777,13 +1777,15 @@ test("T1 round 2: artifact scrubbing bypasses per-list 20-artifact and run-wide 
 		await f.open()({ action: "settle_run", factory_id: fac.factory_id, authority: auth });
 		const r2 = await f.open()({ action: "launch", factory_id: fac.factory_id, authority: auth });
 		const dir2 = join(f.cwd, ".pi", "agent-sessions", r2.task_id);
-		const entry2 = readJson<BootstrapManifest>(join(dir2, "manifest.json")).pane_manifest[0]!;
-		const inp2 = parseTaskInput(readJson<unknown>(taskInputPath(dir2, entry2.instance_id)), {
+		const m2 = readJson<BootstrapManifest>(join(dir2, "manifest.json"));
+		const entry2 = m2.pane_manifest[0]!;
+		const key2 = m2.review_plan ? `${entry2.instance_id}.1` : entry2.instance_id;
+		const inp2 = parseTaskInput(readJson<unknown>(taskInputPath(dir2, key2)), {
 			run_id: r2.task_id,
 			node_id: entry2.node_id,
 			persona_name: entry2.persona_name,
 			instance_id: entry2.instance_id,
-			attempt_id: entry2.attempt_id!,
+			attempt_id: m2.review_plan ? key2 : entry2.attempt_id!,
 		});
 		const rep = inp2.brief.previous_run_report!.report_text;
 		assert.doesNotMatch(rep, /private\/plan\.txt/, `later node artifact path leaked:\n${rep}`);
@@ -1843,13 +1845,15 @@ test("T1 round 2: artifact scrubbing bypasses per-list 20-artifact and run-wide 
 		await f.open()({ action: "settle_run", factory_id: fac.factory_id, authority: auth });
 		const r2 = await f.open()({ action: "launch", factory_id: fac.factory_id, authority: auth });
 		const dir2 = join(f.cwd, ".pi", "agent-sessions", r2.task_id);
-		const entry2 = readJson<BootstrapManifest>(join(dir2, "manifest.json")).pane_manifest[0]!;
-		const inp2 = parseTaskInput(readJson<unknown>(taskInputPath(dir2, entry2.instance_id)), {
+		const m2 = readJson<BootstrapManifest>(join(dir2, "manifest.json"));
+		const entry2 = m2.pane_manifest[0]!;
+		const key2 = m2.review_plan ? `${entry2.instance_id}.1` : entry2.instance_id;
+		const inp2 = parseTaskInput(readJson<unknown>(taskInputPath(dir2, key2)), {
 			run_id: r2.task_id,
 			node_id: entry2.node_id,
 			persona_name: entry2.persona_name,
 			instance_id: entry2.instance_id,
-			attempt_id: entry2.attempt_id!,
+			attempt_id: m2.review_plan ? key2 : entry2.attempt_id!,
 		});
 		const rep = inp2.brief.previous_run_report!.report_text;
 		assert.doesNotMatch(rep, /private\/plan\.txt/, `later node artifact path leaked past 512 tokens:\n${rep}`);
@@ -1899,19 +1903,169 @@ test("T1 round 2: artifact scrubbing bypasses per-list 20-artifact and run-wide 
 		await f.open()({ action: "settle_run", factory_id: fac.factory_id, authority: auth });
 		const r2 = await f.open()({ action: "launch", factory_id: fac.factory_id, authority: auth });
 		const dir2 = join(f.cwd, ".pi", "agent-sessions", r2.task_id);
-		const entry2 = readJson<BootstrapManifest>(join(dir2, "manifest.json")).pane_manifest[0]!;
-		const inp2 = parseTaskInput(readJson<unknown>(taskInputPath(dir2, entry2.instance_id)), {
+		const m2 = readJson<BootstrapManifest>(join(dir2, "manifest.json"));
+		const entry2 = m2.pane_manifest[0]!;
+		const key2 = m2.review_plan ? `${entry2.instance_id}.1` : entry2.instance_id;
+		const inp2 = parseTaskInput(readJson<unknown>(taskInputPath(dir2, key2)), {
 			run_id: r2.task_id,
 			node_id: entry2.node_id,
 			persona_name: entry2.persona_name,
 			instance_id: entry2.instance_id,
-			attempt_id: entry2.attempt_id!,
+			attempt_id: m2.review_plan ? key2 : entry2.attempt_id!,
 		});
 		const rep = inp2.brief.previous_run_report!.report_text;
 		assert.doesNotMatch(rep, /private\/late-25\.txt/, `25th artifact on same node leaked:\n${rep}`);
 		assert.match(rep, /^Why it restarted: verify blocked:.*\[redacted-path\]/m);
 		assert.match(rep, /- build \(partial; reported partial\): Half done, see \[redacted-path\] for rest/);
 		assert.match(rep, /Causes:\n  - build \(partial\): Half done, see \[redacted-path\] for rest/);
+	});
+});
+
+test("T5: review-loop artifact paths from earlier attempts are scrubbed, and unreadable earlier attempts are skipped", async t => {
+	const makeLoopDraft = (cwd: string) => ({
+		topology: "graph",
+		restart: true,
+		task: "Loop earlier attempt artifact scrub",
+		project_cwd: cwd,
+		agents: [
+			{ node_id: "build", persona: "builder", sub_task: "Build" },
+			{
+				node_id: "review",
+				persona: "reviewer",
+				depends_on: ["build"],
+				sub_task: "Review",
+				output_contract: { properties: { verdict: { type: "string", required: true, enum: ["approve", "reject"] } } },
+				decision: { field: "verdict", approve: "approve", reject: "reject", on_reject: "build", max_revisions: 2 },
+			},
+		],
+	});
+
+	await t.test("earlier_attempt_artifact_scrubbed", async st => {
+		const f = restartFixture(st, { personas: ["builder", "reviewer"] });
+		const fac = f.publish("loop-art", makeLoopDraft(f.cwd));
+		const auth = f.makeAuthority();
+		f.open()({ action: "resume", factory_id: fac.factory_id, authority: auth });
+		f.open()({ action: "submit", factory_id: fac.factory_id, reference: "in-1", brief: "Work", authority: auth });
+
+		const r1 = await f.open()({ action: "launch", factory_id: fac.factory_id, authority: auth });
+		const dir1 = join(f.cwd, ".pi", "agent-sessions", r1.task_id);
+		const m1 = readJson<BootstrapManifest>(join(dir1, "manifest.json"));
+		const buildEntry = m1.pane_manifest.find(e => e.node_id === "build")!;
+		const reviewEntry = m1.pane_manifest.find(e => e.node_id === "review")!;
+		const b = workerFromConfig(st, join(dir1, `${buildEntry.instance_id}.config.json`), { model: { provider: MODEL.provider, id: MODEL.id } });
+		const r = workerFromConfig(st, join(dir1, `${reviewEntry.instance_id}.config.json`), { model: { provider: MODEL.provider, id: MODEL.id } });
+		mkdirSync(join(f.cwd, "private"), { recursive: true });
+		writeFileSync(join(f.cwd, "private", "plan.txt"), "secret plan\n");
+
+		await b.start();
+		await r.start();
+		await b.beforeStart();
+		await b.complete({
+			status: "success",
+			summary: "v1",
+			detail: "d",
+			artifacts: [{ type: "file", path: "private/plan.txt", description: "plan" }],
+		});
+		await r.beforeStart(notification(b, r));
+		await r.deliverFollowUps();
+		await r.complete({ status: "success", summary: "Reject", detail: "r", outputs: { verdict: "reject" } });
+		await b.beforeStart(notification(r, b));
+		await b.deliverFollowUps();
+		const c2 = await b.complete({ status: "failure", summary: "Cannot fix private/plan.txt", detail: "d" });
+		assert.ok(!c2.isError);
+		try {
+			await r.beforeStart(notification(b, r));
+			await r.deliverFollowUps();
+		} catch { /* blocked disposition may already close review */ }
+
+		const settled = await f.open()({ action: "settle_run", factory_id: fac.factory_id, authority: auth });
+		assert.equal(settled.restart_pending?.restart_seq, 1);
+
+		const r2 = await f.open()({ action: "launch", factory_id: fac.factory_id, authority: auth });
+		const dir2 = join(f.cwd, ".pi", "agent-sessions", r2.task_id);
+		const m2 = readJson<BootstrapManifest>(join(dir2, "manifest.json"));
+		const entry2 = m2.pane_manifest[0]!;
+		const key2 = m2.review_plan ? `${entry2.instance_id}.1` : entry2.instance_id;
+		const inp2 = parseTaskInput(readJson<unknown>(taskInputPath(dir2, key2)), {
+			run_id: r2.task_id,
+			node_id: entry2.node_id,
+			persona_name: entry2.persona_name,
+			instance_id: entry2.instance_id,
+			attempt_id: m2.review_plan ? key2 : entry2.attempt_id!,
+		});
+		const rep = inp2.brief.previous_run_report!.report_text;
+		assert.doesNotMatch(rep, /private\/plan\.txt/, `earlier attempt artifact path leaked:\n${rep}`);
+		assert.match(rep, /^Why it restarted: build failed: Cannot fix \[redacted-path\]$/m);
+		assert.match(rep, /- build \(failed; reported failure\): Cannot fix \[redacted-path\]/);
+		assert.match(rep, /Causes:\n  - build \(failed\): Cannot fix \[redacted-path\]/);
+	});
+
+	await t.test("unreadable_earlier_attempt_skipped", async st => {
+		const f = restartFixture(st, { personas: ["builder", "reviewer"] });
+		const draft = makeLoopDraft(f.cwd);
+		(draft.agents[1]!.decision as { max_revisions: number }).max_revisions = 3;
+		const fac = f.publish("loop-unreadable-a1", draft);
+		const auth = f.makeAuthority();
+		f.open()({ action: "resume", factory_id: fac.factory_id, authority: auth });
+		f.open()({ action: "submit", factory_id: fac.factory_id, reference: "in-1", brief: "Work", authority: auth });
+
+		const r1 = await f.open()({ action: "launch", factory_id: fac.factory_id, authority: auth });
+		const dir1 = join(f.cwd, ".pi", "agent-sessions", r1.task_id);
+		const m1 = readJson<BootstrapManifest>(join(dir1, "manifest.json"));
+		const buildEntry = m1.pane_manifest.find(e => e.node_id === "build")!;
+		const reviewEntry = m1.pane_manifest.find(e => e.node_id === "review")!;
+		const b = workerFromConfig(st, join(dir1, `${buildEntry.instance_id}.config.json`), { model: { provider: MODEL.provider, id: MODEL.id } });
+		const r = workerFromConfig(st, join(dir1, `${reviewEntry.instance_id}.config.json`), { model: { provider: MODEL.provider, id: MODEL.id } });
+
+		await b.start();
+		await r.start();
+		await b.beforeStart();
+		await b.complete({ status: "success", summary: "v1", detail: "d" });
+		await r.beforeStart(notification(b, r));
+		await r.deliverFollowUps();
+		await r.complete({ status: "success", summary: "Reject 1", detail: "r1", outputs: { verdict: "reject" } });
+		await b.beforeStart(notification(r, b));
+		await b.deliverFollowUps();
+		await b.complete({ status: "success", summary: "v2", detail: "d2" });
+		await r.beforeStart(notification(b, r));
+		await r.deliverFollowUps();
+		await r.complete({ status: "success", summary: "Reject 2", detail: "r2", outputs: { verdict: "reject" } });
+		await b.beforeStart(notification(r, b));
+		await b.deliverFollowUps();
+		const c3 = await b.complete({ status: "failure", summary: "Failed attempt 3", detail: "d3" });
+		assert.ok(!c3.isError);
+		try {
+			await r.beforeStart(notification(b, r));
+			await r.deliverFollowUps();
+		} catch { /* blocked disposition may already close review */ }
+
+		// Replace build's earlier attempt 1 result file (unreferenced by latest attempt handoffs)
+		// with a symlink so settlement still observes the run settled while strict regular-file
+		// reading in `resolveNodeAttempts` marks attempt 1 corrupt_or_unverified.
+		// The unreadable earlier attempt must be skipped, not block the restart.
+		const a1Path = join(dir1, `${buildEntry.instance_id}.1.result.json`);
+		assert.equal(existsSync(a1Path), true, `expected ${a1Path} in ${readdirSync(dir1).join(", ")}`);
+		const a1Copy = join(f.root, "symlinked-a1-result.json");
+		renameSync(a1Path, a1Copy);
+		symlinkSync(a1Copy, a1Path);
+
+		const settled = await f.open()({ action: "settle_run", factory_id: fac.factory_id, authority: auth });
+		assert.equal(settled.settled, true);
+		assert.equal(settled.restart_pending?.restart_seq, 1, `unreadable earlier attempt must not block restart (reason=${settled.restart_unavailable_reason})`);
+
+		const r2 = await f.open()({ action: "launch", factory_id: fac.factory_id, authority: auth });
+		const dir2 = join(f.cwd, ".pi", "agent-sessions", r2.task_id);
+		const m2 = readJson<BootstrapManifest>(join(dir2, "manifest.json"));
+		const entry2 = m2.pane_manifest[0]!;
+		const key2 = m2.review_plan ? `${entry2.instance_id}.1` : entry2.instance_id;
+		const inp2 = parseTaskInput(readJson<unknown>(taskInputPath(dir2, key2)), {
+			run_id: r2.task_id,
+			node_id: entry2.node_id,
+			persona_name: entry2.persona_name,
+			instance_id: entry2.instance_id,
+			attempt_id: m2.review_plan ? key2 : entry2.attempt_id!,
+		});
+		assert.match(inp2.brief.previous_run_report!.report_text, /Failed attempt 3/);
 	});
 });
 
