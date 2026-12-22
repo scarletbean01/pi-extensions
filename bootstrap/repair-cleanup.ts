@@ -47,8 +47,10 @@ import {
 } from "./session-store.ts";
 import {
 	cancelSteeringNoteRecord, cancelSteeringNotesBatch, createSteeringNoteRecord, createSteeringNoteRecordsBatch,
-	MissingSteeringSessionError, projectSteeringNotes, readSteeringRecords, resolveNodeSteerability, steeringClaimPath,
-	type ProjectedSteeringNote, type SteerableNodeMode, type SteeringEffectiveState, type SteeringProjection,
+	MissingSteeringSessionError, projectSteeringNotes, readSteeringRecords, resolveNodeSteerability,
+	scrubSteeringNoteText, steeringClaimPath,
+	type ProjectedSteeringNote, type SteerableNodeMode, type SteeringEffectiveState,
+	type SteeringNoteRecord, type SteeringProjection, type SteeringRunContext,
 } from "./steering.ts";
 import { contradictoryAdmissionReason, currentAttempt, handoffClaimPath, handoffOfferPath, markHandoffQueued, parseHandoffOffer, sendViaUnixComs } from "./handoff.ts";
 import { verifyManagedBoundReviewPlan } from "./factory-requests.ts";
@@ -2254,6 +2256,117 @@ export async function cleanup(
 	}, undefined, signal);
 }
 
+function assertRunAcceptsSteeringNotes(
+	taskId: string,
+	manifest: BootstrapManifest,
+	runContext: SteeringRunContext,
+	outcomeState: string,
+): void {
+	if (manifest.session_dir_removed || manifest.status === "cleaned") {
+		throw new Error(`Run "${taskId}" is cleaned or its session directory is unavailable`);
+	}
+	if (manifest.status === "error") {
+		throw new Error(`Run "${taskId}" is in error state (${manifest.phase}) and cannot accept steering notes`);
+	}
+	if (runContext.run_cancelled) {
+		throw new Error(`Run "${taskId}" is cancelled and cannot accept steering notes`);
+	}
+	if (runContext.outcome_terminal) {
+		throw new Error(`Run "${taskId}" has already settled (${outcomeState}) and cannot accept steering notes`);
+	}
+}
+
+function matchPersonaEntries(
+	manifest: BootstrapManifest,
+	taskId: string,
+	rawPersonaName: string,
+): { canonicalPersona: string; entries: BootstrapManifest["pane_manifest"] } {
+	const wantedPersona = rawPersonaName.trim();
+	if (!wantedPersona) {
+		throw new Error("Persona name cannot be empty in @persona:<name>");
+	}
+	const safePersonaLabel = scrubSteeringNoteText(wantedPersona, { maxChars: 120, redactGenericPaths: true }) || "<invalid>";
+	const entries = manifest.pane_manifest.filter(
+		entry => entry.persona_name.toLowerCase() === wantedPersona.toLowerCase(),
+	);
+	if (entries.length === 0) {
+		throw new Error(`Unknown persona "${safePersonaLabel}" in run "${taskId}"`);
+	}
+	return { canonicalPersona: entries[0]!.persona_name, entries };
+}
+
+function resolvePostWriteSteeringStatus(
+	deps: ObservationDeps,
+	taskId: string,
+	cwd: string | undefined,
+	manifest: BootstrapManifest,
+	items: ReadonlyArray<{ record: SteeringNoteRecord; initialMode: SteerableNodeMode }>,
+): Array<ProjectedSteeringNote & {
+	target_mode: SteerableNodeMode;
+	concurrently_finished?: boolean;
+	post_state_label?: string;
+}> {
+	const claimedById = new Set<string>();
+	let anyUnclaimed = false;
+	for (const { record } of items) {
+		try {
+			if (pathEntryExists(steeringClaimPath(manifest.session_dir, record.note_id))) {
+				claimedById.add(record.note_id);
+			} else {
+				anyUnclaimed = true;
+			}
+		} catch {
+			anyUnclaimed = true;
+		}
+	}
+	let post: ReturnType<typeof steeringContext> | undefined;
+	if (anyUnclaimed) {
+		try {
+			post = steeringContext(deps, taskId, cwd);
+		} catch {
+			// Never throw after notes have already been durably written.
+		}
+	}
+	return items.map(({ record, initialMode }) => {
+		let targetMode: SteerableNodeMode = initialMode;
+		let concurrentlyFinished = false;
+		let postStateLabel: string | undefined;
+		let state: ProjectedSteeringNote["state"] = "pending";
+		if (claimedById.has(record.note_id)) {
+			state = "consumed";
+		} else if (post) {
+			try {
+				const postNode = post.nodesByInstance.get(record.instance_id);
+				const postEligibility = postNode
+					? resolveNodeSteerability(post.runContext, postNode, { requireLiveWorker: true })
+					: undefined;
+				if (!postEligibility || !postEligibility.steerable) {
+					concurrentlyFinished = true;
+					postStateLabel = postEligibility ? postEligibility.stateLabel : "unavailable";
+					state = "unconsumed";
+				} else {
+					targetMode = postEligibility.mode;
+				}
+			} catch {
+				// Never throw after notes have already been durably written.
+			}
+		}
+		return {
+			note_id: record.note_id,
+			seq: record.seq,
+			task_id: record.task_id,
+			node_id: record.node_id,
+			instance_id: record.instance_id,
+			created_at: record.created_at,
+			author: record.author,
+			text: record.text,
+			state,
+			target_mode: targetMode,
+			...(concurrentlyFinished ? { concurrently_finished: true, post_state_label: postStateLabel } : {}),
+		};
+	});
+}
+
 export function addSteeringNote(
 	deps: ObservationDeps,
 	taskId: string,
@@ -2267,18 +2380,7 @@ export function addSteeringNote(
 } {
 	const { status, runContext, nodesByInstance } = steeringContext(deps, taskId, cwd);
 	const { manifest } = status;
-	if (manifest.session_dir_removed || manifest.status === "cleaned") {
-		throw new Error(`Run "${taskId}" is cleaned or its session directory is unavailable`);
-	}
-	if (manifest.status === "error") {
-		throw new Error(`Run "${taskId}" is in error state (${manifest.phase}) and cannot accept steering notes`);
-	}
-	if (runContext.run_cancelled) {
-		throw new Error(`Run "${taskId}" is cancelled and cannot accept steering notes`);
-	}
-	if (runContext.outcome_terminal) {
-		throw new Error(`Run "${taskId}" has already settled (${status.outcome.state}) and cannot accept steering notes`);
-	}
+	assertRunAcceptsSteeringNotes(taskId, manifest, runContext, status.outcome.state);
 	const wantedNode = assertSimpleIdentifier(nodeId, "node_id").toLowerCase();
 	const entry = manifest.pane_manifest.find(item => item.node_id.toLowerCase() === wantedNode);
 	if (!entry) {
@@ -2301,43 +2403,7 @@ export function addSteeringNote(
 		text,
 		durable: Boolean(manifest.factory_managed),
 	});
-	let targetMode: SteerableNodeMode = eligibility.mode;
-	let concurrentlyFinished = false;
-	let postStateLabel: string | undefined;
-	let state: ProjectedSteeringNote["state"] = "pending";
-	try {
-		if (pathEntryExists(steeringClaimPath(manifest.session_dir, record.note_id))) {
-			state = "consumed";
-		} else {
-			const post = steeringContext(deps, taskId, cwd);
-			const postNode = post.nodesByInstance.get(entry.instance_id);
-			const postEligibility = postNode
-				? resolveNodeSteerability(post.runContext, postNode, { requireLiveWorker: true })
-				: undefined;
-			if (!postEligibility || !postEligibility.steerable) {
-				concurrentlyFinished = true;
-				postStateLabel = postEligibility ? postEligibility.stateLabel : "unavailable";
-				state = "unconsumed";
-			} else {
-				targetMode = postEligibility.mode;
-			}
-		}
-	} catch {
-		// Never throw after the note has already been durably written.
-	}
-	return {
-		note_id: record.note_id,
-		seq: record.seq,
-		task_id: record.task_id,
-		node_id: record.node_id,
-		instance_id: record.instance_id,
-		created_at: record.created_at,
-		author: record.author,
-		text: record.text,
-		state,
-		target_mode: targetMode,
-		...(concurrentlyFinished ? { concurrently_finished: true, post_state_label: postStateLabel } : {}),
-	};
+	return resolvePostWriteSteeringStatus(deps, taskId, cwd, manifest, [{ record, initialMode: eligibility.mode }])[0]!;
 }
 
 export function cancelSteeringNote(
@@ -2399,33 +2465,14 @@ export function broadcastSteeringNote(
 ): BroadcastSteeringNoteResult {
 	const { status, runContext, nodesByInstance } = steeringContext(deps, taskId, cwd);
 	const { manifest } = status;
-	if (manifest.session_dir_removed || manifest.status === "cleaned") {
-		throw new Error(`Run "${taskId}" is cleaned or its session directory is unavailable`);
-	}
-	if (manifest.status === "error") {
-		throw new Error(`Run "${taskId}" is in error state (${manifest.phase}) and cannot accept steering notes`);
-	}
-	if (runContext.run_cancelled) {
-		throw new Error(`Run "${taskId}" is cancelled and cannot accept steering notes`);
-	}
-	if (runContext.outcome_terminal) {
-		throw new Error(`Run "${taskId}" has already settled (${status.outcome.state}) and cannot accept steering notes`);
-	}
+	assertRunAcceptsSteeringNotes(taskId, manifest, runContext, status.outcome.state);
 
 	let matchedEntries = manifest.pane_manifest;
 	let canonicalPersona = "";
 	if (target.kind === "persona") {
-		const wantedPersona = target.personaName.trim();
-		if (!wantedPersona) {
-			throw new Error("Persona name cannot be empty in @persona:<name>");
-		}
-		matchedEntries = manifest.pane_manifest.filter(
-			entry => entry.persona_name.toLowerCase() === wantedPersona.toLowerCase(),
-		);
-		if (matchedEntries.length === 0) {
-			throw new Error(`Unknown persona "${wantedPersona}" in run "${taskId}"`);
-		}
-		canonicalPersona = matchedEntries[0]!.persona_name;
+		const matched = matchPersonaEntries(manifest, taskId, target.personaName);
+		canonicalPersona = matched.canonicalPersona;
+		matchedEntries = matched.entries;
 	}
 
 	const eligible: Array<{ entry: typeof matchedEntries[number]; mode: SteerableNodeMode }> = [];
@@ -2474,67 +2521,13 @@ export function broadcastSteeringNote(
 	});
 
 	const modeByInstance = new Map(eligible.map(item => [item.entry.instance_id, item.mode]));
-	const claimedById = new Set<string>();
-	let anyUnclaimed = false;
-	for (const record of records) {
-		try {
-			if (pathEntryExists(steeringClaimPath(manifest.session_dir, record.note_id))) {
-				claimedById.add(record.note_id);
-			} else {
-				anyUnclaimed = true;
-			}
-		} catch {
-			anyUnclaimed = true;
-		}
-	}
-
-	let post: ReturnType<typeof steeringContext> | undefined;
-	if (anyUnclaimed) {
-		try {
-			post = steeringContext(deps, taskId, cwd);
-		} catch {
-			// Never throw after notes have already been durably written.
-		}
-	}
-
-	const created = records.map(record => {
-		let targetMode: SteerableNodeMode = modeByInstance.get(record.instance_id) ?? "waiting";
-		let concurrentlyFinished = false;
-		let postStateLabel: string | undefined;
-		let state: ProjectedSteeringNote["state"] = "pending";
-		if (claimedById.has(record.note_id)) {
-			state = "consumed";
-		} else if (post) {
-			try {
-				const postNode = post.nodesByInstance.get(record.instance_id);
-				const postEligibility = postNode
-					? resolveNodeSteerability(post.runContext, postNode, { requireLiveWorker: true })
-					: undefined;
-				if (!postEligibility || !postEligibility.steerable) {
-					concurrentlyFinished = true;
-					postStateLabel = postEligibility ? postEligibility.stateLabel : "unavailable";
-					state = "unconsumed";
-				} else {
-					targetMode = postEligibility.mode;
-				}
-			} catch {
-				// Never throw after notes have already been durably written.
-			}
-		}
-		return {
-			note_id: record.note_id,
-			seq: record.seq,
-			task_id: record.task_id,
-			node_id: record.node_id,
-			instance_id: record.instance_id,
-			created_at: record.created_at,
-			author: record.author,
-			text: record.text,
-			state,
-			target_mode: targetMode,
-			...(concurrentlyFinished ? { concurrently_finished: true, post_state_label: postStateLabel } : {}),
-		};
-	});
+	const created = resolvePostWriteSteeringStatus(
+		deps,
+		taskId,
+		cwd,
+		manifest,
+		records.map(record => ({ record, initialMode: modeByInstance.get(record.instance_id) ?? "waiting" })),
+	);
 
 	return {
 		task_id: manifest.task_id,
@@ -2578,17 +2571,8 @@ export function cancelSteeringNotesBulk(
 		} else {
 			let instanceFilter: Set<string> | undefined;
 			if (target.kind === "persona") {
-				const wantedPersona = target.personaName.trim();
-				if (!wantedPersona) {
-					throw new Error("Persona name cannot be empty in @persona:<name>");
-				}
-				const matchedEntries = manifest.pane_manifest.filter(
-					entry => entry.persona_name.toLowerCase() === wantedPersona.toLowerCase(),
-				);
-				if (matchedEntries.length === 0) {
-					throw new Error(`Unknown persona "${wantedPersona}" in run "${taskId}"`);
-				}
-				instanceFilter = new Set(matchedEntries.map(entry => entry.instance_id));
+				const { entries } = matchPersonaEntries(manifest, taskId, target.personaName);
+				instanceFilter = new Set(entries.map(entry => entry.instance_id));
 			}
 			const records = readSteeringRecords(manifest.session_dir, { task_id: manifest.task_id, run_token: manifest.token });
 			const projected = projectSteeringNotes(records, runContext, nodesByInstance);

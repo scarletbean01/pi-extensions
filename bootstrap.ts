@@ -2209,7 +2209,9 @@ export default function (pi: ExtensionAPI) {
 		for (const [text, group] of byText) {
 			if (group.length < 2) continue;
 			const scrubbed = scrubSteeringNoteText(text, { maxChars: STEERING_DISPLAY_MAX_CHARS, blockedPaths });
-			choices.push(`All ${group.length} pending notes with this text — ${scrubbed}`);
+			const firstId = group[0]!.note_id;
+			const lastId = group[group.length - 1]!.note_id;
+			choices.push(`All ${group.length} pending notes with this text (${firstId}..${lastId}) — ${scrubbed}`);
 			actions.push({ kind: "note_ids", noteIds: group.map(item => item.note_id) });
 		}
 		for (const note of pending) {
@@ -2278,6 +2280,14 @@ export default function (pi: ExtensionAPI) {
 				`Broadcast ${delivered.length} steering note(s) in run ${result.task_id} (${targetLabel}): ${summary}.`,
 				"info",
 			);
+			const parked = delivered.filter(item => item.target_mode === "parked");
+			if (parked.length > 0) {
+				const parkedSummary = parked.map(item => `${item.node_id} (${item.note_id})`).join(", ");
+				ctx.ui.notify(
+					`Parked recipient(s) ${parkedSummary}: queued for parked node; delivered only if a revision happens.`,
+					"info",
+				);
+			}
 		}
 		if (finished.length > 0) {
 			const detail = finished.map(item => `${item.node_id} (${item.note_id}: ${item.post_state_label ?? "settled"})`).join(", ");
@@ -2418,9 +2428,9 @@ export default function (pi: ExtensionAPI) {
 					add(`${commandPrefix}${node.node_id}`, node.node_id, `${node.persona_name}; ${node.state === "waiting_for_human" ? "human-wait" : node.state}; pending ${node.pending_steering}, consumed ${node.consumed_steering}`);
 				}
 			};
-			const broadcastTargetItems = (taskId: string, commandPrefix = "", includeAllIfPending = false) => {
+			const broadcastTargetItems = (taskId: string, commandPrefix = "") => {
 				const nodes = getCachedNodes(taskId);
-				if (nodes.length > 0 || (includeAllIfPending && getCachedNotes(taskId).some(item => item.state === "pending"))) {
+				if (nodes.length > 0) {
 					add(`${commandPrefix}@all`, "@all", `all ${nodes.length} eligible Agent Nodes`);
 				}
 				const personaCounts = new Map<string, number>();
@@ -2429,6 +2439,21 @@ export default function (pi: ExtensionAPI) {
 				}
 				for (const [personaName, count] of personaCounts) {
 					add(`${commandPrefix}@persona:${personaName}`, `@persona:${personaName}`, `${count} eligible ${count === 1 ? "node" : "nodes"}`);
+				}
+			};
+			const cancelBroadcastTargetItems = (taskId: string, commandPrefix = "") => {
+				const pendingNotes = getCachedNotes(taskId).filter(item => item.state === "pending");
+				if (pendingNotes.length === 0) return;
+				add(`${commandPrefix}@all`, "@all", `${pendingNotes.length} pending ${pendingNotes.length === 1 ? "note" : "notes"}`);
+				const personaByInstance = new Map(getCachedNodes(taskId).map(node => [node.instance_id, node.persona_name]));
+				const pendingByPersona = new Map<string, number>();
+				for (const note of pendingNotes) {
+					const persona = personaByInstance.get(note.instance_id);
+					if (!persona) continue;
+					pendingByPersona.set(persona, (pendingByPersona.get(persona) ?? 0) + 1);
+				}
+				for (const [personaName, count] of pendingByPersona) {
+					add(`${commandPrefix}@persona:${personaName}`, `@persona:${personaName}`, `${count} pending ${count === 1 ? "note" : "notes"}`);
 				}
 			};
 			const noteItems = (taskId: string, commandPrefix = "", partial = "") => {
@@ -2447,25 +2472,25 @@ export default function (pi: ExtensionAPI) {
 				const rest = parts.slice(1);
 				if (rest.length === 0 || (rest.length === 1 && runById.has(rest[0]!))) {
 					if (rest.length === 1) {
-						broadcastTargetItems(rest[0]!, `cancel ${rest[0]} `, true);
+						cancelBroadcastTargetItems(rest[0]!, `cancel ${rest[0]} `);
 						noteItems(rest[0]!, `cancel ${rest[0]} `);
 					} else {
 						for (const run of runs) runItem(run, "cancel ");
 						if (defaultRun) {
-							broadcastTargetItems(defaultRun, "cancel ", true);
+							cancelBroadcastTargetItems(defaultRun, "cancel ");
 							noteItems(defaultRun, "cancel ");
 						}
 					}
 				} else if (rest.length === 1) {
 					for (const run of runs) runItem(run, "cancel ");
 					if (defaultRun) {
-						broadcastTargetItems(defaultRun, "cancel ", true);
+						cancelBroadcastTargetItems(defaultRun, "cancel ");
 						noteItems(defaultRun, "cancel ", rest[0]!);
 					}
 				} else {
 					const run = runById.get(rest[0]!);
 					if (run && (rest.length === 2 || trailingSpace)) {
-						broadcastTargetItems(run.task_id, `cancel ${run.task_id} `, true);
+						cancelBroadcastTargetItems(run.task_id, `cancel ${run.task_id} `);
 						noteItems(run.task_id, `cancel ${run.task_id} `, trailingSpace ? "" : rest[1]!);
 					}
 				}
@@ -2684,7 +2709,8 @@ export default function (pi: ExtensionAPI) {
 						return;
 					}
 					if (targetToken.startsWith("@")) {
-						throw new Error(`Unknown steering target "${targetToken}"; expected @all, @persona:<name>, or a note_id`);
+						const safeTarget = scrubSteeringNoteText(targetToken, { maxChars: 120, redactGenericPaths: true }) || "<invalid>";
+						throw new Error(`Unknown steering target "${safeTarget}"; expected @all, @persona:<name>, or a note_id`);
 					}
 					const cancelled = service.cancelSteeringNote(taskId, targetToken, ctx.cwd);
 					steeringCompletionCache = undefined;
@@ -2723,7 +2749,8 @@ export default function (pi: ExtensionAPI) {
 					return;
 				}
 				if (targetToken.startsWith("@")) {
-					throw new Error(`Unknown steering target "${targetToken}"; expected @all, @persona:<name>, or <node_id>`);
+					const safeTarget = scrubSteeringNoteText(targetToken, { maxChars: 120, redactGenericPaths: true }) || "<invalid>";
+					throw new Error(`Unknown steering target "${safeTarget}"; expected @all, @persona:<name>, or <node_id>`);
 				}
 				addAndNotifySteeringNote(ctx, taskId, targetToken, instruction);
 			} catch (error) {

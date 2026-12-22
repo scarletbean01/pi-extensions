@@ -1,6 +1,6 @@
 /** Durable file-backed steering notes: validation, scrubbing, atomic note/cancel storage, exclusive claims, and pure state projection. */
 import { randomUUID } from "node:crypto";
-import { lstatSync, mkdirSync, opendirSync } from "node:fs";
+import { lstatSync, mkdirSync, opendirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { resolveRunnerCapabilities } from "./node-runner-capabilities.ts";
@@ -938,6 +938,7 @@ export function createSteeringNoteRecordsBatch(params: {
 	targets: ReadonlyArray<{ nodeId: string; instanceId: string }>;
 	text: string;
 	durable?: boolean;
+	writeJson?: typeof atomicJson;
 }): SteeringNoteRecord[] {
 	assertTaskId(params.taskId);
 	if (typeof params.runToken !== "string" || !params.runToken.trim()) {
@@ -952,6 +953,7 @@ export function createSteeringNoteRecordsBatch(params: {
 	}));
 	const validText = validateSteeringNoteText(params.text);
 	const durable = Boolean(params.durable);
+	const writeJson = params.writeJson ?? atomicJson;
 	ensureSteeringDir(params.sessionDir, durable);
 
 	return withSyncRunLock(join(params.sessionDir, STEERING_DIR_NAME), () => {
@@ -965,25 +967,43 @@ export function createSteeringNoteRecordsBatch(params: {
 		let seq = existing.notes.reduce((max, item) => Math.max(max, item.seq), 0);
 		const createdAt = new Date().toISOString();
 		const created: SteeringNoteRecord[] = [];
-		for (const target of validTargets) {
-			seq += 1;
-			const noteId = `sn-${String(seq).padStart(4, "0")}-${randomUUID().slice(0, 6)}`;
-			const record: SteeringNoteRecord = {
-				version: 1,
-				note_id: noteId,
-				seq,
-				task_id: params.taskId,
-				run_token: params.runToken,
-				node_id: target.nodeId,
-				instance_id: target.instanceId,
-				created_at: createdAt,
-				author: "human",
-				text: validText,
-			};
-			atomicJson(steeringNotePath(params.sessionDir, noteId), record, durable);
-			created.push(record);
+		const written: Array<{ noteId: string; path: string }> = [];
+		try {
+			for (const target of validTargets) {
+				seq += 1;
+				const noteId = `sn-${String(seq).padStart(4, "0")}-${randomUUID().slice(0, 6)}`;
+				const noteFile = steeringNotePath(params.sessionDir, noteId);
+				const record: SteeringNoteRecord = {
+					version: 1,
+					note_id: noteId,
+					seq,
+					task_id: params.taskId,
+					run_token: params.runToken,
+					node_id: target.nodeId,
+					instance_id: target.instanceId,
+					created_at: createdAt,
+					author: "human",
+					text: validText,
+				};
+				written.push({ noteId, path: noteFile });
+				writeJson(noteFile, record, durable);
+				created.push(record);
+			}
+			return created;
+		} catch (error) {
+			const remaining: string[] = [];
+			for (const item of written) {
+				try {
+					rmSync(item.path, { force: true });
+				} catch {
+					if (pathEntryExists(item.path)) remaining.push(item.noteId);
+				}
+			}
+			if (remaining.length > 0) {
+				throw new Error(`${errorMessage(error)} (rollback left steering note(s) on disk: ${remaining.join(", ")})`);
+			}
+			throw error;
 		}
-		return created;
 	});
 }
 
@@ -1061,6 +1081,7 @@ export function cancelSteeringNotesBatch(params: {
 	runContext?: SteeringRunContext;
 	nodesByInstance?: ReadonlyMap<string, SteeringNodeState>;
 	durable?: boolean;
+	writeJson?: typeof atomicJson;
 }): {
 	cancelled: ProjectedSteeringNote[];
 	not_cancelled: Array<{
@@ -1077,6 +1098,7 @@ export function cancelSteeringNotesBatch(params: {
 		return { cancelled: [], not_cancelled: [] };
 	}
 	const durable = Boolean(params.durable);
+	const writeJson = params.writeJson ?? atomicJson;
 	if (!pathEntryExists(steeringDirPath(params.sessionDir))) {
 		return {
 			cancelled: [],
@@ -1154,19 +1176,28 @@ export function cancelSteeringNotesBatch(params: {
 				cancelled_at: cancelledAt,
 				cancelled_by: "human",
 			};
-			atomicJson(steeringCancelPath(params.sessionDir, noteId), cancelRecord, durable);
-			cancelled.push({
-				note_id: note.note_id,
-				seq: note.seq,
-				task_id: note.task_id,
-				node_id: note.node_id,
-				instance_id: note.instance_id,
-				created_at: note.created_at,
-				author: note.author,
-				text: note.text,
-				state: "cancelled",
-				cancelled_at: cancelRecord.cancelled_at,
-			});
+			try {
+				writeJson(steeringCancelPath(params.sessionDir, noteId), cancelRecord, durable);
+				cancelled.push({
+					note_id: note.note_id,
+					seq: note.seq,
+					task_id: note.task_id,
+					node_id: note.node_id,
+					instance_id: note.instance_id,
+					created_at: note.created_at,
+					author: note.author,
+					text: note.text,
+					state: "cancelled",
+					cancelled_at: cancelRecord.cancelled_at,
+				});
+			} catch (error) {
+				notCancelled.push({
+					note_id: noteId,
+					node_id: note.node_id,
+					state: "pending",
+					reason: errorMessage(error),
+				});
+			}
 		}
 
 		return { cancelled, not_cancelled: notCancelled };
