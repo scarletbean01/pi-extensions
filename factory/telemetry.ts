@@ -9,7 +9,7 @@
  */
 import { join } from "node:path";
 import { deriveNodeAttemptCountsFromIndex, readValidatedUpstreamIndex, upstreamIndexPath, type NodeAttemptCount, type UpstreamIndex, type UpstreamIndexEntry, type VerificationSummary } from "../bootstrap/contracts.ts";
-import { INPUT_OUTCOME_KINDS, type InputOutcomeKind, type StoredInputOutcome } from "../bootstrap/factory-records.ts";
+import { INPUT_OUTCOME_KINDS, isInputOutcomeEligible, type InputOutcomeKind, type StoredInputOutcome } from "../bootstrap/factory-records.ts";
 import { attemptNumber, reviewVerdict } from "../bootstrap/review-loop.ts";
 import { errorMessage, isLexicallyContainedPath, parseCompletion, parseManifest, pathEntryExists, readRegularJsonNoSymlink, type BootstrapManifest, type CompletionExpectation, type WorkerCompletion } from "../bootstrap/session-store.ts";
 import { readSteeringRecords, type SteeringProjection } from "../bootstrap/steering.ts";
@@ -1486,7 +1486,7 @@ export function projectFactoryMetrics(
 	};
 
 	// Outcome summary and coverage ("N settled, M with outcome"), kept strictly separate from settlement state.
-	const settledInputs = source.queue.filter(i => i.disposition === "settled" || i.disposition === "cleared");
+	const settledInputs = source.queue.filter(isInputOutcomeEligible);
 	const clearedCount = source.queue.filter(i => i.disposition === "cleared").length;
 	const settledInputIds = new Set(settledInputs.map(i => i.input_id));
 	const outcomeEntries = source.outcome_evidence_error ? [] : (source.outcomes ?? []);

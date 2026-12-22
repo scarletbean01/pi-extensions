@@ -1612,4 +1612,160 @@ test("E3-E4: completionCache 2s TTL + entry/finally invalidation, fresh resoluti
 	assert.ok(ctrlJson.factory.control_error.length > 0);
 });
 
+test("shared input finality predicates agree across head selection, occupancy, queue view and viewer snapshot", async () => {
+	const { isInputFinal, isInputOutcomeEligible, isInputQueued } = await import("./factory-records.ts");
+	const { firstWaitingInput, queueOccupancy, waitingInputs } = await import("../factory/admission.ts");
+	const { buildQueueView } = await import("../factory/queue.ts");
+	const { queueSnapshot } = await import("../factory/viewer/queue.ts");
+
+	const dispositions = [
+		"queued",
+		"launching",
+		"running",
+		"blocked",
+		"retryable",
+		"settled",
+		"cleared",
+		"discarded",
+	] as const;
+
+	assert.deepEqual(
+		dispositions.filter(disposition => isInputFinal({ disposition })),
+		["settled", "cleared", "discarded"],
+	);
+	assert.deepEqual(
+		dispositions.filter(disposition => isInputOutcomeEligible({ disposition })),
+		["settled", "cleared"],
+	);
+	assert.deepEqual(
+		dispositions.filter(disposition => isInputQueued({ disposition })),
+		["queued", "blocked", "retryable"],
+	);
+	assert.equal(isInputFinal({ disposition: "unknown" }), false);
+	assert.equal(isInputOutcomeEligible({ disposition: "unknown" }), false);
+	assert.equal(isInputQueued({ disposition: "unknown" }), false);
+
+	const inputs = [
+		{ input_id: "in-settled", reference: "r-settled", queue_position: 1, bound_version: "v1", disposition: "settled" as const, brief: "s", brief_bytes: 1, accepted_at: "2026-01-01T00:00:00.000Z", factory_id: "fac-1" },
+		{ input_id: "in-cleared", reference: "r-cleared", queue_position: 2, bound_version: "v1", disposition: "cleared" as const, brief: "c", brief_bytes: 1, accepted_at: "2026-01-01T00:00:01.000Z", factory_id: "fac-1" },
+		{ input_id: "in-discarded", reference: "r-discarded", queue_position: 3, bound_version: "v1", disposition: "discarded" as const, brief: "d", brief_bytes: 1, accepted_at: "2026-01-01T00:00:02.000Z", factory_id: "fac-1" },
+		{ input_id: "in-launching-pnr", reference: "r-pnr", queue_position: 4, bound_version: "v1", disposition: "launching" as const, brief: "p", brief_bytes: 1, accepted_at: "2026-01-01T00:00:03.000Z", factory_id: "fac-1" },
+		{ input_id: "in-launching-res", reference: "r-res", queue_position: 5, bound_version: "v1", disposition: "launching" as const, brief: "r", brief_bytes: 1, accepted_at: "2026-01-01T00:00:04.000Z", factory_id: "fac-1" },
+		{ input_id: "in-blocked", reference: "r-blocked", queue_position: 6, bound_version: "v1", disposition: "blocked" as const, brief: "b", brief_bytes: 1, accepted_at: "2026-01-01T00:00:05.000Z", factory_id: "fac-1" },
+		{ input_id: "in-queued", reference: "r-queued", queue_position: 7, bound_version: "v1", disposition: "queued" as const, brief: "q", brief_bytes: 1, accepted_at: "2026-01-01T00:00:06.000Z", factory_id: "fac-1" },
+		{ input_id: "in-retryable", reference: "r-retry", queue_position: 8, bound_version: "v1", disposition: "retryable" as const, brief: "t", brief_bytes: 1, accepted_at: "2026-01-01T00:00:07.000Z", factory_id: "fac-1" },
+		{ input_id: "in-running", reference: "r-running", queue_position: 9, bound_version: "v1", disposition: "running" as const, brief: "u", brief_bytes: 1, accepted_at: "2026-01-01T00:00:08.000Z", factory_id: "fac-1" },
+	];
+	const attempts = [
+		{
+			attempt_id: "att-settled", factory_id: "fac-1", input_id: "in-settled", bound_version: "v1",
+			request_id: "req-s", task_id: "task-s", canonical_checkout: "/tmp/c", state: "settled" as const,
+			release_authorized: true, release_authorized_at: "2026-01-01T00:00:00.000Z",
+			created_at: "2026-01-01T00:00:00.000Z", updated_at: "2026-01-01T00:01:00.000Z", historical: true,
+			settlement: {
+				outcome: "succeeded" as const,
+				cancellation: { intent: "none" as const },
+				resource_closure: { state: "closed" as const, recorded_closed: [], not_recorded_closed: [] },
+				execution_settlement: { state: "settled" as const, reason: "done" },
+				resume_risk: [],
+				attention: [],
+				capacity_release: "released" as const,
+				settled_at: "2026-01-01T00:01:00.000Z",
+			},
+		},
+		{
+			attempt_id: "att-cleared", factory_id: "fac-1", input_id: "in-cleared", bound_version: "v1",
+			request_id: "req-c", task_id: "task-c", canonical_checkout: "/tmp/c", state: "cleared" as const,
+			release_authorized: true, release_authorized_at: "2026-01-01T00:00:01.000Z",
+			created_at: "2026-01-01T00:00:01.000Z", updated_at: "2026-01-01T00:02:00.000Z", historical: true,
+			clearance: {
+				cleared_at: "2026-01-01T00:02:00.000Z",
+				reason: "cleared",
+				evidence: "gone",
+				acknowledged_unknown_effects: true as const,
+				prior_input_disposition: "running",
+				missing_or_contradictory: ["unknown"],
+				observations: {
+					cancellation: { intent: "none" as const },
+					resource_closure: { state: "unknown" as const, recorded_closed: [], not_recorded_closed: [] },
+					execution_settlement: { state: "unknown" as const, reason: "missing" },
+					outcome: "incomplete" as const,
+					resume_risk: [],
+					attention: [],
+				},
+				released_holds: { factory_held_at: "2026-01-01T00:00:01.000Z", checkout_held_at: "2026-01-01T00:00:01.000Z" },
+			},
+			settlement: {
+				cancellation: { intent: "none" as const },
+				resource_closure: { state: "unknown" as const, recorded_closed: [], not_recorded_closed: [] },
+				execution_settlement: { state: "unknown" as const, reason: "missing" },
+				outcome: "incomplete" as const,
+				resume_risk: [],
+				attention: [],
+				capacity_release: "released" as const,
+				released_holds: { factory_held_at: "2026-01-01T00:00:01.000Z", checkout_held_at: "2026-01-01T00:00:01.000Z" },
+			},
+		},
+		{
+			attempt_id: "att-pnr", factory_id: "fac-1", input_id: "in-launching-pnr", bound_version: "v1",
+			request_id: "req-p", task_id: "task-p", canonical_checkout: "/tmp/c", state: "proven_not_released" as const,
+			release_authorized: false, release_authorized_at: null,
+			created_at: "2026-01-01T00:00:03.000Z", updated_at: "2026-01-01T00:00:04.000Z",
+		},
+		{
+			attempt_id: "att-res", factory_id: "fac-1", input_id: "in-launching-res", bound_version: "v1",
+			request_id: "req-r", task_id: "task-r", canonical_checkout: "/tmp/c", state: "reserved" as const,
+			release_authorized: false, release_authorized_at: null,
+			created_at: "2026-01-01T00:00:04.000Z", updated_at: "2026-01-01T00:00:05.000Z",
+		},
+		{
+			attempt_id: "att-run", factory_id: "fac-1", input_id: "in-running", bound_version: "v1",
+			request_id: "req-u", task_id: "task-u", canonical_checkout: "/tmp/c", state: "released" as const,
+			release_authorized: true, release_authorized_at: "2026-01-01T00:00:08.000Z",
+			created_at: "2026-01-01T00:00:08.000Z", updated_at: "2026-01-01T00:00:09.000Z",
+		},
+	];
+
+	assert.deepEqual(
+		waitingInputs(inputs, attempts).map(item => item.input_id),
+		["in-launching-pnr", "in-blocked", "in-queued", "in-retryable"],
+	);
+	assert.equal(firstWaitingInput(inputs, attempts)?.input_id, "in-launching-pnr");
+	assert.equal(queueOccupancy(inputs, attempts), 5);
+
+	const attemptByInput = new Map(attempts.map(a => [a.input_id, a]));
+	const inspection = {
+		factory: { factory_id: "fac-1", name: "finality-fac", current_version: "v1", management: "managed" as const },
+		inspected_version: "v1",
+		versions: [{ version: "v1", version_num: 1, digest: "a".repeat(64), restored_from_version: null, created_at: "2026-01-01T00:00:00.000Z", is_current: true }],
+		runtime_assumptions: { queue_model: "single-active-fifo", crash_recovery: "durable", scheduler: "external" },
+		queue: inputs.map(item => {
+			const att = attemptByInput.get(item.input_id);
+			return att ? { ...item, attempt: att } : item;
+		}),
+		attempts,
+		capacity: { queue_used: 5, queue_limit: 32, factory_slot: "held" as const, checkout_slot: "held" as const },
+		head_status: { eligible: false, input_id: "in-launching-pnr", reference: "r-pnr", blocking_kind: "factory_held" as const, reason: "held" },
+		uncertainty: [],
+		attention: [],
+	};
+	const qvOpen = buildQueueView(inspection, true);
+	assert.deepEqual(
+		qvOpen.inputs.map(row => row.input_id),
+		["in-cleared", "in-launching-pnr", "in-launching-res", "in-blocked", "in-queued", "in-retryable", "in-running"],
+	);
+	assert.equal(qvOpen.inputs.some(row => row.input_id === "in-settled" || row.input_id === "in-discarded"), false);
+
+	const snapOpen = queueSnapshot(inspection, "fac-1", "open");
+	assert.deepEqual(
+		snapOpen.entries.map(row => row.input_id),
+		["in-cleared", "in-launching-pnr", "in-launching-res", "in-blocked", "in-queued", "in-retryable", "in-running"],
+	);
+	assert.equal(snapOpen.entries.some(row => row.input_id === "in-settled" || row.input_id === "in-discarded"), false);
+
+	const snapAll = queueSnapshot(inspection, "fac-1", "all");
+	assert.equal(snapAll.entries.find(row => row.input_id === "in-settled")?.finished_at, "2026-01-01T00:01:00.000Z");
+	assert.equal(snapAll.entries.find(row => row.input_id === "in-queued")?.finished_at, undefined);
+});
+
 

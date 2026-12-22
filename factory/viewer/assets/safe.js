@@ -2014,12 +2014,17 @@
 
   const FINISHED_DISPOSITIONS = freezeSet(["settled", "cleared", "discarded"]);
 
+  /* Whether an admitted queue entry is finished. Kept in one place so a future server finality flag can replace this check cleanly. */
+  function isFinishedEntry(entry) {
+    return Boolean(entry && typeof entry === "object" && FINISHED_DISPOSITIONS.has(entry.disposition));
+  }
+
   /* Splits the admitted inputs into what is still to run (queue order) and what finished (newest first). */
   function splitQueueEntries(entries) {
     const rows = Array.isArray(entries) ? entries.filter((e) => e && typeof e === "object") : [];
-    const open = rows.filter((e) => !FINISHED_DISPOSITIONS.has(e.disposition)).sort((a, b) => (a.queue_position ?? 0) - (b.queue_position ?? 0));
+    const open = rows.filter((e) => !isFinishedEntry(e)).sort((a, b) => (a.queue_position ?? 0) - (b.queue_position ?? 0));
     const done = rows
-      .filter((e) => FINISHED_DISPOSITIONS.has(e.disposition))
+      .filter(isFinishedEntry)
       .map((entry) => ({ entry, stamp: parseTimeMs(entry.finished_at) ?? parseTimeMs(entry.accepted_at) ?? 0, pos: entry.queue_position ?? 0 }))
       .sort((a, b) => b.stamp - a.stamp || b.pos - a.pos)
       .map((item) => item.entry);
@@ -2075,7 +2080,7 @@
         const entry = inputId ? entryByInput.get(inputId) : null;
         if (!entry) return true;
         if (entry.disposition === "cleared" || entry.disposition === "discarded") return false;
-        if (entry.disposition === "settled") return recent.has(inputId);
+        if (isFinishedEntry(entry)) return recent.has(inputId);
         return true;
       };
       if (isAbsenceObject(q.attention) && q.attention.absence === "evidence unavailable") unconfirmed = true;
@@ -2096,7 +2101,7 @@
       });
       const reported = new Set(failedRuns.map((item) => item.inputId).filter(Boolean));
       for (const entry of split.done.slice(0, ATTENTION_RESULT_WINDOW)) {
-        if (entry.disposition !== "settled" || (entry.run_outcome !== "failed" && entry.run_outcome !== "partial")) continue;
+        if (!isFinishedEntry(entry) || entry.disposition === "cleared" || entry.disposition === "discarded" || (entry.run_outcome !== "failed" && entry.run_outcome !== "partial")) continue;
         const inputId = attentionText(entry.input_id);
         if (inputId && reported.has(inputId)) continue;
         results.push({ key: `result:${inputId || entry.reference}`, tier: "failure", source: "result", view: "work", outcome: entry.run_outcome, reference: attentionText(entry.reference), linkReference: attentionText(entry.reference), inputId });
@@ -2112,7 +2117,7 @@
     if (!Array.isArray(entries)) return 0;
     let count = 0;
     for (const entry of entries) {
-      if (entry && typeof entry === "object" && !FINISHED_DISPOSITIONS.has(entry.disposition) && entry.disposition !== "running") {
+      if (entry && typeof entry === "object" && !isFinishedEntry(entry) && entry.disposition !== "running") {
         count += 1;
       }
     }

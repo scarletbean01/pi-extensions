@@ -4,7 +4,7 @@ import {
 	buildInputRow,
 	buildStateRow,
 	inputRecordDigest,
-	QUEUED_DISPOSITIONS,
+	isInputQueued,
 	type StoredFactory,
 	type StoredInput,
 	type StoredState,
@@ -104,7 +104,7 @@ export function verifyQueueCompleteness(identity: Identity, inputs: StoredInput[
 /** Active attempts are not waiting, except for a proven non-release that still needs explicit retry. */
 export function waitingInputs<T extends Pick<StoredInput, "input_id" | "disposition">>(inputs: readonly T[], attempts: readonly Pick<AttemptSummary, "input_id" | "state">[]): T[] {
 	const latestState = new Map(attempts.map(attempt => [attempt.input_id, attempt.state]));
-	return inputs.filter(input => QUEUED_DISPOSITIONS.has(input.disposition) || (input.disposition === "launching" && latestState.get(input.input_id) === "proven_not_released"));
+	return inputs.filter(input => isInputQueued(input) || (input.disposition === "launching" && latestState.get(input.input_id) === "proven_not_released"));
 }
 
 /** The earliest waiting input keeps its place even if blocked or awaiting retry. */
@@ -115,7 +115,7 @@ export function firstWaitingInput<T extends Pick<StoredInput, "input_id" | "disp
 export function queueOccupancy(inputs: readonly Pick<StoredInput, "input_id" | "disposition">[], attempts: readonly Pick<AttemptSummary, "input_id" | "state">[]): number {
 	const latestState = new Map<string, string>();
 	for (const attempt of attempts) latestState.set(attempt.input_id, attempt.state);
-	return inputs.filter(input => QUEUED_DISPOSITIONS.has(input.disposition) || (input.disposition === "launching" && ["reserved", "failed_before_release", "proven_not_released"].includes(latestState.get(input.input_id) ?? ""))).length;
+	return inputs.filter(input => isInputQueued(input) || (input.disposition === "launching" && ["reserved", "failed_before_release", "proven_not_released"].includes(latestState.get(input.input_id) ?? ""))).length;
 }
 
 export function verifyQueueSummary(

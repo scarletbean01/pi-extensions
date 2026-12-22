@@ -3,6 +3,33 @@ import { createHash } from "node:crypto";
 export type InputDisposition = "queued" | "launching" | "running" | "blocked" | "retryable" | "settled" | "cleared" | "discarded";
 export const QUEUED_DISPOSITIONS = new Set<string>(["queued", "blocked", "retryable"]);
 export const VALID_DISPOSITIONS = new Set<string>(["queued", "launching", "running", "blocked", "retryable", "settled", "cleared", "discarded"]);
+const FINAL_DISPOSITIONS = new Set<string>(["settled", "cleared", "discarded"]);
+
+/**
+ * Whether a **Factory input** is finished and retired from launch eligibility.
+ * Single source of truth for input finality so a future change (such as a
+ * `settled` input with a pending **Restart**) alters every reader from one place.
+ */
+export function isInputFinal(input: Pick<StoredInput, "disposition">): boolean {
+	return FINAL_DISPOSITIONS.has(input.disposition);
+}
+
+/**
+ * Whether a **Factory input** may accept a post-settlement **Outcome record**
+ * and count toward outcome coverage ("N settled, M with outcome").
+ */
+export function isInputOutcomeEligible(input: Pick<StoredInput, "disposition">): boolean {
+	return isInputFinal(input) && input.disposition !== "discarded";
+}
+
+/**
+ * Whether a **Factory input** is in a queued-family waiting state for head
+ * selection, queue occupancy, or FIFO ordering checks.
+ */
+export function isInputQueued(input: Pick<StoredInput, "disposition">): boolean {
+	return QUEUED_DISPOSITIONS.has(input.disposition)
+		|| (input.disposition === "settled" && !isInputFinal(input));
+}
 export const VALID_HOLD_STATES = new Set<string>(["reserved", "released", "failed_before_release"]);
 export const CHECKOUT_KEY_PATTERN = /^dev:\d+:ino:\d+$/;
 export const VERSION_PATTERN = /^v([1-9]\d*)$/;

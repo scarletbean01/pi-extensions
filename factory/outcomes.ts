@@ -15,6 +15,7 @@ import {
 	FACTORY_STORAGE_VERSION,
 	INPUT_OUTCOME_KINDS,
 	isInputOutcomeKind,
+	isInputOutcomeEligible,
 	MISSING_OUTCOME_TABLE_ERROR,
 	validateInputOutcomeRow,
 	validateInputRow,
@@ -39,8 +40,6 @@ import {
 export const MAX_OUTCOME_NOTE_BYTES = 4096;
 export const MAX_OUTCOME_RECORDED_BY_BYTES = 256;
 const MAX_SEQ_RETRY_ATTEMPTS = 5;
-
-export const ALLOWED_OUTCOME_DISPOSITIONS = new Set<InputDisposition>(["settled", "cleared"]);
 
 export interface RecordOutcome {
 	action: "record_outcome";
@@ -176,7 +175,7 @@ export function recordInputOutcome(ctx: OutcomesContext, request: RecordOutcome)
 				validateInputRow(inputRow);
 
 				const disposition = inputRow.disposition as InputDisposition;
-				if (!ALLOWED_OUTCOME_DISPOSITIONS.has(disposition)) {
+				if (!isInputOutcomeEligible(inputRow)) {
 					throw new Error(
 						`Cannot record outcome for input ${inputId} in disposition "${disposition}": only settled or cleared inputs accept outcome records`,
 					);

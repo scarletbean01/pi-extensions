@@ -1,3 +1,4 @@
+import { isInputFinal } from "../bootstrap/factory-records.ts";
 import type { AttemptSummary, FactoryDeletionInfo, HeadStatus, Inspection, InputDisposition } from "./operations.ts";
 
 const BRIEF_PREVIEW_MAX = 60;
@@ -131,7 +132,7 @@ export interface QueueView {
 
 function isOpenQueueRow(row: QueueRowView): boolean {
 	if (row.uncertainty?.length || row.run_outcome === "uncertain") return true;
-	return row.disposition !== "settled" && row.disposition !== "discarded" && row.disposition !== "cleared";
+	return !isInputFinal(row);
 }
 
 export function buildQueueView(view: Inspection, openOnly = false): QueueView {

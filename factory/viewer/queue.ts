@@ -1,11 +1,10 @@
+import { isInputFinal, isInputOutcomeEligible } from "../../bootstrap/factory-records.ts";
 import { deriveRunOutcome } from "../queue.ts";
 import type { AttemptSummary, InputReceipt, Inspection } from "../operations.ts";
 import { DISPOSITION_EXPLANATIONS, headSummary, summarizeAttention, type TypedAbsence } from "./inspect.ts";
 import { deletionMarkerFields } from "./sanitize.ts";
 
 export type QueueFilter = "open" | "all";
-
-const FINISHED_DISPOSITIONS = new Set<string>(["settled", "discarded", "cleared"]);
 
 /** Run results the Overview can word plainly; anything else is reported as uncertain rather than echoed. */
 const KNOWN_RUN_OUTCOMES = new Set<string>(["succeeded", "partial", "failed", "cancelled", "blocked", "skipped", "incomplete", "running", "uncertain", "needs_attention", "error"]);
@@ -90,14 +89,13 @@ export function queueSnapshot(
 	const allRows = inspection.queue.map(entry => {
 		const attemptUncertain = entry.attempt ? attemptUncertaintyState(entry.attempt).uncertain : false;
 		const boundDamaged = damagedVersions.has(entry.bound_version);
-		const missingAttemptForFinished = FINISHED_DISPOSITIONS.has(entry.disposition)
-			&& entry.disposition !== "discarded"
+		const missingAttemptForFinished = isInputOutcomeEligible(entry)
 			&& !entry.attempt;
 		const uncertain = attemptUncertain
 			|| boundDamaged
 			|| missingAttemptForFinished;
 		const runOutcome = boundedRunOutcome(entry.attempt);
-		const endedAt = FINISHED_DISPOSITIONS.has(entry.disposition) ? finishedAt(entry.attempt) : undefined;
+		const endedAt = isInputFinal(entry) ? finishedAt(entry.attempt) : undefined;
 		return {
 			input_id: entry.input_id,
 			reference: entry.reference,
@@ -117,7 +115,7 @@ export function queueSnapshot(
 
 	const entries = filter === "all"
 		? allRows
-		: allRows.filter(row => row.uncertain || !FINISHED_DISPOSITIONS.has(row.disposition));
+		: allRows.filter(row => row.uncertain || !isInputFinal(row));
 
 	const anyUncertain = Boolean(
 		inspection.uncertainty.length
