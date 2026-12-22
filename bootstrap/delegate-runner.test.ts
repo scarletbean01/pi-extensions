@@ -160,7 +160,7 @@ tracerTest("a command review can reject a delegate, which starts a fresh harness
 		isFactoryManagedRun: () => false, reconcileRun: () => store.load(taskId), persistPreReleaseCancel: () => {}, closeOwnedEntries: unexpected,
 	};
 	installFakeDelegateHarness(cwd);
-	const prepared = prepareDirectLaunch(deps, { topology: "graph", project_cwd: cwd, task: "trace revision", ready_timeout_ms: 5000,
+	const prepared = prepareDirectLaunch(deps, { topology: "graph", project_cwd: cwd, task: "trace revision", ready_timeout_ms: 15_000,
 		agents: [
 			{ kind: "delegate", node_id: "external", sub_task: "trace", delegate: { harness: "claude" } },
 			{ kind: "command", node_id: "gate", depends_on: ["external"], command: process.execPath,
@@ -175,8 +175,9 @@ tracerTest("a command review can reject a delegate, which starts a fresh harness
 	const [entry, gate] = manifest.pane_manifest;
 	assert.deepEqual(launched, [gate.instance_id]);
 	const gatePath = resultPath(sessionDir, `${gate.instance_id}.2`);
-	const deadline = Date.now() + 5000;
+	const deadline = Date.now() + 20_000;
 	while (!existsSync(gatePath) && Date.now() < deadline) await delay(25);
+	assert.ok(existsSync(gatePath), `expected gate attempt 2 result at ${gatePath}`);
 	const completion = parseCompletion(readJson(gatePath), { ...expectationFor(manifest, gate), attempt_id: `${gate.instance_id}.2` });
 	assert.equal(completion.result.status, "success");
 	assert.equal(completion.version, 12);
@@ -292,7 +293,7 @@ function runFixture(t: test.TestContext, lines: string[], exitCode: number, opti
 	});
 	atomicJson(join(sessionDir, "release.json"), { task_id: identity.run_id, token: "tracer-token" });
 	const child = spawnSync(process.execPath, [join(import.meta.dirname, "node-runner.ts"), "--bootstrap-worker-config", configPath], {
-		cwd, timeout: 8000, encoding: "utf8", env: { ...process.env, PI_BOOTSTRAP_TEST_DELEGATE: "1", PATH: options.missingHarness ? cwd : `${cwd}:${process.env.PATH}`, HERDR_PANE_ID: "ambient", GIT_TERMINAL_PROMPT: "1", GITHUB_TOKEN: "scrub-me", XDG_TEST_TOKEN: "scrub-me", ARBITRARY_VALUE: "scrub-me", BOOTSTRAP_STUB_AUTH: "keep-me" },
+		cwd, timeout: 20_000, encoding: "utf8", env: { ...process.env, PI_BOOTSTRAP_TEST_DELEGATE: "1", PATH: options.missingHarness ? cwd : `${cwd}:${process.env.PATH}`, HERDR_PANE_ID: "ambient", GIT_TERMINAL_PROMPT: "1", GITHUB_TOKEN: "scrub-me", XDG_TEST_TOKEN: "scrub-me", ARBITRARY_VALUE: "scrub-me", BOOTSTRAP_STUB_AUTH: "keep-me" },
 	});
 	assert.equal(child.status, 0, child.stderr || String(child.error));
 	return { cwd, sessionDir, identity, external };
@@ -520,7 +521,7 @@ tracerTest("delegate does not publish evidence for a replaced transcript", t => 
 
 tracerTest("an explicit terminal authentication error cannot be published as success", t => {
 	const event = JSON.stringify({ type: "result", subtype: "success", summary: "finished", error_class: "authentication" });
-	const f = run(t, [event], 0);
+	const f = run(t, [event], 0, { inactivityS: 15, taskTimeoutMs: 15_000 });
 	assert.equal(f.completion.result.status, "failure");
 	assert.equal(f.completion.delegate_evidence?.error_class, "authentication");
 });

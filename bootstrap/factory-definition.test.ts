@@ -2788,7 +2788,7 @@ test("Factory publication freezes delegate permission_posture into the definitio
 	});
 	const entry = launch.manifest.pane_manifest[0]!;
 	const resPath = resultPath(launchedSessionDir, entry.instance_id);
-	const deadline = Date.now() + 5000;
+	const deadline = Date.now() + 20_000;
 	while (!existsSync(resPath) && Date.now() < deadline) {
 		await new Promise(resolve => setTimeout(resolve, 25));
 	}

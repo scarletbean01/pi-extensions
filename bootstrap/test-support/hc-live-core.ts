@@ -250,6 +250,7 @@ export interface StopCoreOptions {
 	startPid?: number;
 	holderPids?: number[];
 	readProcEnviron?: (pid: number) => string;
+	readCgroup?: (pid: number | "self") => string;
 	isProcessAlive?: (pid: number) => boolean;
 	signalProcess?: (pid: number, signal: "SIGTERM" | "SIGKILL") => void;
 	stopWaitMs?: number;
@@ -276,7 +277,7 @@ export async function stopCoreWithFallback(
 	let verified: Awaited<ReturnType<typeof readCoreStatus>> | undefined;
 	let verifyError: unknown;
 	try {
-		verified = await readCoreStatus(root, env, options.identity);
+		verified = await readCoreStatus(root, env, options.identity, undefined, options.readCgroup);
 	} catch (error) {
 		verifyError = error;
 	}

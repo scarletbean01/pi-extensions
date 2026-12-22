@@ -182,25 +182,27 @@ cat ${JSON.stringify(statusReply)}
 	), /hosted by hc.*run from a terminal that is not/i);
 
 	// Valid isolated process (with or without daemon marker HC_RUNTIME=1) succeeds and reports identity + cgroup.
+	// Inject a non-hc cgroup so this unit test stays independent of the test runner's own cgroup (e.g. hc-hold-*.service).
+	const safeReadCgroup = () => callerScope;
 	const isolatedPid = await spawnSleep(env);
 	writeFileSync(statusReply, JSON.stringify({ core: { id: "core-1" }, version: "0.1.22", pid: isolatedPid }));
-	const verified = await readCoreStatus(root, env);
+	const verified = await readCoreStatus(root, env, undefined, undefined, safeReadCgroup);
 	assert.equal(verified.identity.id, "core-1");
 	assert.equal(verified.identity.pid, isolatedPid);
 	assert.ok(verified.cgroup.length > 0);
 
 	const daemonPid = await spawnSleep({ ...env, HC_RUNTIME: "1" });
 	writeFileSync(statusReply, JSON.stringify({ core: { id: "core-1" }, version: "0.1.22", pid: daemonPid }));
-	const verifiedDaemon = await readCoreStatus(root, env);
+	const verifiedDaemon = await readCoreStatus(root, env, undefined, undefined, safeReadCgroup);
 	assert.equal(verifiedDaemon.identity.pid, daemonPid);
 
 	const badRuntimePid = await spawnSleep({ ...env, HC_RUNTIME: "0" });
 	writeFileSync(statusReply, JSON.stringify({ core: { id: "core-1" }, version: "0.1.22", pid: badRuntimePid }));
-	await assert.rejects(() => readCoreStatus(root, env), /HC_RUNTIME|isolation/);
+	await assert.rejects(() => readCoreStatus(root, env, undefined, undefined, safeReadCgroup), /HC_RUNTIME|isolation/);
 
 	const coreWithTerminalIdPid = await spawnSleep({ ...env, HC_RUNTIME: "1", HC_TERMINAL_ID: "t1" });
 	writeFileSync(statusReply, JSON.stringify({ core: { id: "core-1" }, version: "0.1.22", pid: coreWithTerminalIdPid }));
-	await assert.rejects(() => readCoreStatus(root, env), /HC_TERMINAL_ID|isolation/);
+	await assert.rejects(() => readCoreStatus(root, env, undefined, undefined, safeReadCgroup), /HC_TERMINAL_ID|isolation/);
 
 	// Terminal self-probe mode allows HC_TERMINAL_ID, HC_TERMINAL_SOCKET, and HC_SCOPE on the caller env
 	// while still enforcing HC_RUNTIME=1-only on the daemon /proc/<pid>/environ and rejecting mismatched HC_TERMINAL_SOCKET.
@@ -208,7 +210,7 @@ cat ${JSON.stringify(statusReply)}
 	const terminalEnv = { ...env, HC_TERMINAL_ID: "t1", HC_TERMINAL_SOCKET: env.HC_SOCKET, HC_SCOPE: "1234-abcd" };
 	const terminalCmd = await command(root, terminalEnv, "hc", ["get", "--json", "t1"], 5_000, { allowTerminalMarkers: true });
 	assert.equal(terminalCmd.code, 0);
-	const terminalStatus = await readCoreStatus(root, terminalEnv, undefined, undefined, undefined, { allowTerminalMarkers: true });
+	const terminalStatus = await readCoreStatus(root, terminalEnv, undefined, undefined, safeReadCgroup, { allowTerminalMarkers: true });
 	assert.equal(terminalStatus.identity.id, "core-1");
 	assert.equal(terminalStatus.identity.pid, daemonPid);
 	await assert.rejects(
@@ -316,6 +318,8 @@ cat ${JSON.stringify(statusReply)}
 		return child.pid!;
 	};
 
+	const safeReadCgroup = () => "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-ghostty-1.scope";
+
 	// Case 1: verification succeeds -> verified stop removes socket and reaps core pid.
 	{
 		const s = await makeScratch("verified");
@@ -323,7 +327,7 @@ cat ${JSON.stringify(statusReply)}
 		writeFileSync(s.startPidFile, String(pid));
 		writeFileSync(s.stopBehavior, "remove-all");
 		writeFileSync(s.statusReply, JSON.stringify({ core: { id: "c1" }, version: "0.1.22", pid, holders: [] }));
-		const res = await stopCoreWithFallback(s.root, s.env, { startPid: pid });
+		const res = await stopCoreWithFallback(s.root, s.env, { startPid: pid, readCgroup: safeReadCgroup });
 		assert.equal(res.mode, "verified");
 		assert.equal(res.stopped, true);
 		assert.equal(res.remainingCoreAlive, false);
@@ -623,6 +627,8 @@ cat ${JSON.stringify(statusReply)}
 		assert.deepEqual(signals, [], `badPid ${String(badPid)} must never be signalled`);
 	}
 
+	const safeReadCgroup = () => "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-ghostty-1.scope";
+
 	// F. Verified teardown path: failing `hc server stop` is recorded as stopError, not verifyError / fallback mode.
 	{
 		const s = await makeEnv("verified-stop-fail", { withSocket: true, stopExitCode: 1 });
@@ -631,7 +637,7 @@ cat ${JSON.stringify(statusReply)}
 		await new Promise(resolve => setTimeout(resolve, 50));
 		assert.equal(child.exitCode, null);
 		writeFileSync(s.statusReply, JSON.stringify({ core: { id: "c1" }, version: "0.1.22", pid: child.pid!, holders: [] }));
-		const res = await stopCoreWithFallback(s.root, s.env, { startPid: child.pid! });
+		const res = await stopCoreWithFallback(s.root, s.env, { startPid: child.pid!, readCgroup: safeReadCgroup });
 		assert.equal(res.mode, "verified");
 		assert.equal(res.verifyError, undefined);
 		assert.match(res.stopError ?? "", /hc server stop failed/i);
@@ -674,7 +680,7 @@ cat ${JSON.stringify(statusReply)}
 		await new Promise<void>(resolve => server.listen(env.HC_SOCKET!, resolve));
 		t.after(() => new Promise<void>(resolve => server.close(() => resolve())));
 		writeFileSync(statusReply, JSON.stringify({ core: { id: "c1" }, version: "0.1.22", pid: child.pid!, holders: [] }));
-		const res = await stopCoreWithFallback(root, env, { startPid: child.pid! });
+		const res = await stopCoreWithFallback(root, env, { startPid: child.pid!, readCgroup: safeReadCgroup });
 		assert.equal(res.mode, "verified", res.verifyError);
 		assert.match(res.stopError ?? "", /hc server stop failed/i);
 		assert.equal(res.socketRemaining, false);
