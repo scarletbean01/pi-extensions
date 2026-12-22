@@ -1,4 +1,5 @@
-import { basename, relative } from "node:path";
+import { relative } from "node:path";
+import { extensionShortName } from "./bootstrap-utils.ts";
 import { attemptNumber } from "./review-plan.ts";
 import type { NodeAttemptCount } from "./contracts.ts";
 import { formatLearnedConstraintsSummary, type LearnedConstraintsSummary } from "./constraints.ts";
@@ -532,15 +533,13 @@ export function formatRunOutcome(outcome: RunOutcome, agents: AgentState[], esca
 }
 
 function formatExtensionNames(extensions: string[], projectCwd: string): string {
-	// An installed package's file is often just `index.ts`: name it from its package down.
-	const shortName = (ext: string) => ext.split("/node_modules/").length > 1 ? ext.split("/node_modules/").at(-1)! : basename(ext);
 	const counts = new Map<string, number>();
 	for (const ext of extensions) {
-		const name = shortName(ext);
+		const name = extensionShortName(ext);
 		counts.set(name, (counts.get(name) ?? 0) + 1);
 	}
 	return extensions.map(ext => {
-		const name = shortName(ext);
+		const name = extensionShortName(ext);
 		if ((counts.get(name) ?? 0) <= 1) return name;
 		return relative(projectCwd, ext) || ext;
 	}).join(", ");

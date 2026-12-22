@@ -2287,14 +2287,14 @@ export function prepareDirectLaunch(
 	}
 	const isGraph = request.topology === "graph";
 	// Fingerprints from before isolation overrides or common extensions cannot describe a plan that has either.
-	const hasIsolationOverride = prepared.isolation !== undefined || prepared.commonExtensions !== undefined;
+	const hasIsolationOrCommonExtensions = prepared.isolation !== undefined || prepared.commonExtensions !== undefined;
 	// Old pure-command reservations hashed the dispatcher model. Match them only with the original model.
 	const legacyCommandFingerprint = model && request.request_id && nodes.every(node => node.kind === "command")
 		? preparedFingerprint(request, model, prepared, true) : undefined;
 	// A reservation predating canonical fingerprints has neither a thinking level nor allowed skills.
-	const legacyFingerprint = !hasIsolationOverride && cleanup === "manual" && cleanupSettleMs === DEFAULT_CLEANUP_SETTLE_MS && !reviewPlan && !isGraph && allowedSkills === undefined && thinking.every(level => level === null) ? oldestFingerprint(request, cwd, nodes, model) : undefined;
+	const legacyFingerprint = !hasIsolationOrCommonExtensions && cleanup === "manual" && cleanupSettleMs === DEFAULT_CLEANUP_SETTLE_MS && !reviewPlan && !isGraph && allowedSkills === undefined && thinking.every(level => level === null) ? oldestFingerprint(request, cwd, nodes, model) : undefined;
 	// Pre-09 node-form runs lacked collaboration_mode/failure_policy (and pre-04 runs also lacked dependency_policy).
-	const usesDefaultTeamPolicies = !hasIsolationOverride && !reviewPlan && !isGraph && collaborationMode === "independent" && failurePolicy === "independent" && !nodes.some(node => node.read_paths !== undefined || node.write_paths !== undefined);
+	const usesDefaultTeamPolicies = !hasIsolationOrCommonExtensions && !reviewPlan && !isGraph && collaborationMode === "independent" && failurePolicy === "independent" && !nodes.some(node => node.read_paths !== undefined || node.write_paths !== undefined);
 	const pre09Fingerprint = usesDefaultTeamPolicies ? computePlanFingerprint(request, cwd, nodes, readyTimeout, thinking, model, true, collaborationMode, failurePolicy, false, allowedSkills) : undefined;
 	const pre04Fingerprint = usesDefaultTeamPolicies && usesOutcomes(nodes) ? computePlanFingerprint(request, cwd, nodes, readyTimeout, thinking, model, false, collaborationMode, failurePolicy, false, allowedSkills) : undefined;
 	const launchedBeforeTeamPolicies = (taskId: string): boolean => {

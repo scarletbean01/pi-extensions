@@ -82,7 +82,7 @@ A missing entry fails planning.
 
 **Tools.** Loading an extension does not grant its tools: a persona with a `tools:` list still has only those tools (plus Bootstrap's own), so list an extension's tool there if the Agent needs it.
 
-**Dry run, replays and factory versions.** The dry run prints a `common_extensions` line and includes the files in each Agent's extensions. A non-empty list is part of the plan, so changing it makes a reused `request_id` or a staged `plan_id` fail as a different plan. Publishing a factory definition version fixes the resolved files into it; later `bootstrap.json` edits do not change which files that version loads (the files' contents are not snapshotted). A review loop's fallback persona likewise keeps the files bound at launch.
+**Dry run, replays and factory versions.** The dry run prints a `common_extensions` line and includes the files in each Agent's extensions. A non-empty list is part of the plan, so changing it makes a reused `request_id` or a staged `plan_id` fail as a different plan. Publishing a factory definition version fixes the resolved files into it; later `bootstrap.json` edits do not change which files that version loads (the files' contents are not snapshotted). A review loop's fallback persona likewise keeps the files bound at launch. Launching a retained version still validates the live `bootstrap.json` files, so a malformed `commonExtensions` value blocks that launch even though the version ignores the list.
 
 ## Models and thinking levels
 

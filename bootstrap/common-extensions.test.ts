@@ -5,8 +5,10 @@ import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { createManagerAuthority, factoryOperations } from "../factory/operations.ts";
+import { publicInspect } from "../factory/viewer/inspect.ts";
 import { prepareFallbackWorkerLaunch, readBoundFallbackSpec } from "./launch.ts";
 import type { GenerateRequest } from "./lifecycle.ts";
+import { planPreview, prepareFactoryDefinition, preparePlan } from "./planning.ts";
 import { formatPlan } from "./reporting.ts";
 import { serviceFixture } from "./test-support/chain-fixture.ts";
 
@@ -278,4 +280,74 @@ test("a common extension the persona declares itself keeps the persona's order",
 	f.config("project", ["a", "b"]);
 	f.persona("first", "c, a");
 	assert.deepEqual(f.planned(), [b, c, a]);
+});
+
+test("the viewer names common additions from the retained paths and keeps npm: entries whole", t => {
+	const f = fixture(t);
+	install(f, "global", "pi-btw", { extensions: ["./extensions/btw.ts"] }, ["extensions/btw.ts"]);
+	install(f, "global", "@scope/todo", { extensions: ["./index.ts", "./extra.ts"] }, ["index.ts", "extra.ts"]);
+	f.write(join(f.agentDir, "extensions", "shared.ts"));
+	// The persona's own file is reached through a symlink, so its retained path does not carry the declared name.
+	symlinkSync(f.write(join(f.root, "elsewhere", "target.ts")), join(f.cwd, "extensions", "alias.ts"));
+	const open = () => factoryOperations(join(f.root, "factory.sqlite"), f.service);
+	const draft: GenerateRequest = {
+		project_cwd: f.cwd, topology: "graph", task: "Test changes",
+		agents: [{ persona: "first", node_id: "build", sub_task: "Build the change" }],
+	};
+	const projected = (name: string) => {
+		const factory = open()({ action: "publish", name, draft, sessionModel: { ...model, thinkingLevel: "medium" } });
+		const snapshot = publicInspect(open()({ action: "inspect", factory_id: factory.factory_id }), factory.factory_id);
+		const extensions = (snapshot as any).definition.nodes[0].policies.extensions;
+		assert.ok(!JSON.stringify(extensions).includes(f.root), "no absolute path is shown");
+		return extensions;
+	};
+
+	const none = projected("none");
+	assert.equal(none.common, undefined);
+	assert.doesNotMatch(none.explanation, /Common additions/);
+
+	f.config("global", ["npm:pi-btw"]);
+	const commonOnly = projected("common-only");
+	assert.deepEqual(commonOnly.common, ["pi-btw/extensions/btw.ts"]);
+	assert.match(commonOnly.explanation, /Common additions: pi-btw\/extensions\/btw\.ts\./);
+	assert.equal(commonOnly.declared.explanation, "The persona declares no extensions of its own.");
+
+	f.config("global", ["shared", "npm:pi-btw", "npm:@scope/todo"]);
+	f.persona("first", "npm:@scope/todo, alias, extensions/alias.ts");
+	const mixed = projected("mixed");
+	assert.deepEqual(mixed.declared, ["npm:@scope/todo", "alias", "alias.ts"]);
+	assert.deepEqual(mixed.common, ["shared.ts", "pi-btw/extensions/btw.ts"]);
+});
+
+test("a dangling symlink matched by a pi.extensions glob is skipped, as Pi skips it", t => {
+	const f = fixture(t);
+	const [one] = install(f, "global", "dangling", { extensions: ["src/*.ts"] }, ["src/one.ts"]);
+	symlinkSync(join(f.root, "nowhere.ts"), join(f.agentDir, "npm", "node_modules", "dangling", "src", "gone.ts"));
+	f.config("global", ["npm:dangling"]);
+	assert.deepEqual(f.planned(), [one]);
+});
+
+test("delegate nodes get no common extensions", t => {
+	const f = fixture(t);
+	const shared = f.write(join(f.agentDir, "extensions", "shared.ts"));
+	const delegate = { kind: "delegate" as const, node_id: "external", sub_task: "Review", delegate: { harness: "claude" as const, model: "configured" } };
+	const deps = {
+		env: { PATH: join(f.root, "bin") }, home: f.home, execPath: process.execPath, extensionDir,
+		checkHostAvailable: () => {}, preflightDelegate: () => ({ ok: true as const }),
+	};
+	const request = { ...f.request, topology: "graph" as const, agents: [delegate] };
+
+	f.config("global", ["missing"]);
+	const alone = planPreview(deps, request, model);
+	assert.equal(alone.common_extensions, undefined);
+	assert.deepEqual(alone.agents[0].extensions, []);
+
+	f.config("global", ["shared"]);
+	const mixed = { ...request, agents: [{ node_id: "build", persona: "first", sub_task: "Build" }, delegate] };
+	const preview = planPreview(deps, mixed, model);
+	assert.deepEqual(preview.agents.map(agent => agent.extensions), [[shared], []]);
+	const prepared = preparePlan(deps, mixed, model);
+	assert.deepEqual(prepared.mapped.map(entry => entry.extensions), [[shared], []]);
+	const published = prepareFactoryDefinition(deps, mixed, { ...model, thinkingLevel: "medium" });
+	assert.equal("extensions" in published.agents[1], false);
 });

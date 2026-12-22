@@ -372,7 +372,7 @@ export function resolveExtensionPaths(cwd: string, names: string[], fallbackDirs
 	});
 }
 
-const NPM_PACKAGE_NAME = /^(?:@[a-z0-9~-][a-z0-9._~-]*\/)?[a-z0-9~-][a-z0-9._~-]*$/i;
+export const NPM_PACKAGE_NAME = /^(?:@[a-z0-9~-][a-z0-9._~-]*\/)?[a-z0-9~-][a-z0-9._~-]*$/i;
 
 /** The extension files an installed package declares in `pi.extensions`. Nothing is downloaded. */
 function resolvePackageExtensions(declaration: string, npmRoots: string[]): string[] {
@@ -397,7 +397,11 @@ function resolvePackageExtensions(declaration: string, npmRoots: string[]): stri
 		const path = resolve(root, entry);
 		if (!existsSync(path)) throw fail(`pi.extensions entry ${JSON.stringify(entry)} does not exist`);
 		return [path];
-	}).flatMap(path => statSync(path).isDirectory() ? discoverExtensions(path, fail) : [path]);
+	}).flatMap(path => {
+		// A glob can match a dangling symlink, which Pi skips.
+		if (!existsSync(path)) return [];
+		return statSync(path).isDirectory() ? discoverExtensions(path, fail) : [path];
+	});
 	const overrides = entries.filter(isOverride);
 	const patterns = (prefix: string) => overrides.filter(entry => entry.startsWith(prefix)).map(entry => entry.slice(1));
 	const [excluded, forced, banned] = [patterns("!"), patterns("+"), patterns("-")];
@@ -409,6 +413,12 @@ function resolvePackageExtensions(declaration: string, npmRoots: string[]): stri
 	});
 	if (files.length === 0) throw fail("pi.extensions resolves to no extension files");
 	return files;
+}
+
+/** A file's name for display. An installed package's file is often `index.ts`, so it is named from its package down. */
+export function extensionShortName(path: string): string {
+	const parts = path.split("/node_modules/");
+	return parts.length > 1 ? parts.at(-1)! : basename(path);
 }
 
 const isFile = (path: string) => existsSync(path) && statSync(path).isFile();
