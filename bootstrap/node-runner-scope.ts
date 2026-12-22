@@ -26,21 +26,35 @@ export async function attachExecutionScope(pid: number): Promise<string | undefi
 	} catch { /* system scope unavailable; the gate has not run the harness yet */ }
 }
 
+export interface ScopeFs {
+	readFileSync: (path: string, encoding?: BufferEncoding) => string | Buffer;
+	statSync: (path: string) => unknown;
+}
+
+const defaultScopeFs: ScopeFs = { readFileSync, statSync };
+
 /** populated covers nested groups, not just the original process group. */
-function scopeState(scope: string): "empty" | "live" | "unknown" {
+function scopeState(scope: string, fs: ScopeFs = defaultScopeFs): "empty" | "live" | "unknown" {
 	try {
-		readFileSync(`${cgroupRoot}/cgroup.controllers`);
+		fs.readFileSync(`${cgroupRoot}/cgroup.controllers`);
 	} catch { return "unknown"; }
-	try {
-		const events = readFileSync(`${cgroupRoot}${scope}/cgroup.events`, "utf8");
-		if (/^populated 0$/m.test(events)) return "empty";
-		if (/^populated 1$/m.test(events)) return "live";
-	} catch (error) {
-		// A cgroup that was positively attached cannot be removed while populated.
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-			try { statSync(`${cgroupRoot}${scope}`); } catch (statError) {
-				if ((statError as NodeJS.ErrnoException).code === "ENOENT") return "empty";
+	for (let attempt = 0; attempt < 3; attempt++) {
+		try {
+			const events = String(fs.readFileSync(`${cgroupRoot}${scope}/cgroup.events`, "utf8"));
+			if (/^populated 0$/m.test(events)) return "empty";
+			if (/^populated 1$/m.test(events)) return "live";
+			return "unknown";
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			// A cgroup that was positively attached cannot be removed while populated;
+			// cgroupfs may report ENODEV instead of ENOENT when teardown races with open/read.
+			if (code !== "ENOENT" && code !== "ENODEV") return "unknown";
+			try {
+				fs.statSync(`${cgroupRoot}${scope}`);
+			} catch (statError) {
+				return (statError as NodeJS.ErrnoException).code === "ENOENT" ? "empty" : "unknown";
 			}
+			// Scope directory still exists right as cgroup.events failed; re-read briefly.
 		}
 	}
 	return "unknown";
@@ -66,8 +80,8 @@ function scanDelegateDescendants(marker: string): "empty" | "live" | "unknown" {
 	return unreadable ? "unknown" : "empty";
 }
 
-export function executionState(handle: CommandProcessGroupRecord): "empty" | "live" | "unknown" {
-	if (handle.scope) return scopeState(handle.scope);
+export function executionState(handle: CommandProcessGroupRecord, scopeFs?: ScopeFs): "empty" | "live" | "unknown" {
+	if (handle.scope) return scopeState(handle.scope, scopeFs);
 	if (processGroupAlive(handle.pgid, handle.start_time)) return "live";
 	if (handle.launch_mode !== "headless_process") return "empty";
 	return handle.descendant_marker ? scanDelegateDescendants(handle.descendant_marker) : "unknown";

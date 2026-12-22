@@ -6,6 +6,7 @@ import { dirname, join, resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { DISPATCHER_SCHEMA_BASE_CHARS, DISPATCHER_SCHEMA_BUDGET, DISPATCHER_SCHEMA_BUDGET_SLACK, DISPATCHER_SCHEMA_BYTES, DISPATCHER_SCHEMA_CHARS, DISPATCHER_SCHEMA_HEADROOM } from "./test-support/schema-baseline.ts";
+import { pinProcessHost } from "./test-support/host-pin.ts";
 
 // Pi supplies TypeBox at runtime; the tool registration check only needs its schema constructors.
 const typeboxUrl = `data:text/javascript,${encodeURIComponent('export const Type = new Proxy({}, {get: (_, name) => (...args) => ({kind: name, args})});')}`;
@@ -354,16 +355,28 @@ test("real dry-run response for a decision plan does not report review-loop exec
 	writeFileSync(join(cwd, ".pi", "agents", "reviewer.md"), "---\nname: reviewer\ntools: read\n---\nReview.\n");
 	writeFileSync(join(cwd, "extensions", "coms.ts"), "export default function () {}\n");
 	for (const name of ["pi", "herdr"]) writeFileSync(join(bin, name), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
-	const saved = { PATH: process.env.PATH, HOME: process.env.HOME, state: process.env.PI_BOOTSTRAP_STATE_DIR, agentDir: process.env.PI_CODING_AGENT_DIR };
+	pinProcessHost(t, "herdr");
+	const saved = {
+		PATH: process.env.PATH,
+		HOME: process.env.HOME,
+		state: process.env.PI_BOOTSTRAP_STATE_DIR,
+		agentDir: process.env.PI_CODING_AGENT_DIR,
+		herdrEnv: process.env.HERDR_ENV,
+		herdrPaneId: process.env.HERDR_PANE_ID,
+	};
 	process.env.HOME = home;
 	process.env.PATH = bin;
 	process.env.PI_BOOTSTRAP_STATE_DIR = join(root, "state");
 	process.env.PI_CODING_AGENT_DIR = agentDir;
+	delete process.env.HERDR_ENV;
+	delete process.env.HERDR_PANE_ID;
 	t.after(() => {
 		process.env.PATH = saved.PATH;
 		if (saved.HOME === undefined) delete process.env.HOME; else process.env.HOME = saved.HOME;
 		if (saved.state === undefined) delete process.env.PI_BOOTSTRAP_STATE_DIR; else process.env.PI_BOOTSTRAP_STATE_DIR = saved.state;
 		if (saved.agentDir === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = saved.agentDir;
+		if (saved.herdrEnv === undefined) delete process.env.HERDR_ENV; else process.env.HERDR_ENV = saved.herdrEnv;
+		if (saved.herdrPaneId === undefined) delete process.env.HERDR_PANE_ID; else process.env.HERDR_PANE_ID = saved.herdrPaneId;
 		rmSync(root, { recursive: true, force: true });
 	});
 

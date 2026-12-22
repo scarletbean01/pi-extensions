@@ -2788,11 +2788,18 @@ test("Factory publication freezes delegate permission_posture into the definitio
 	});
 	const entry = launch.manifest.pane_manifest[0]!;
 	const resPath = resultPath(launchedSessionDir, entry.instance_id);
+	const readFailureArtifact = () => {
+		for (const path of [join(launchedSessionDir, `${entry.instance_id}.error.json`), join(launchedSessionDir, `${entry.instance_id}.disposition.json`)]) {
+			if (existsSync(path)) return `${path}: ${readFileSync(path, "utf8")}`;
+		}
+		return undefined;
+	};
 	const deadline = Date.now() + 5000;
-	while (!existsSync(resPath) && Date.now() < deadline) {
+	let failureArtifact: string | undefined;
+	while (!existsSync(resPath) && !(failureArtifact = readFailureArtifact()) && Date.now() < deadline) {
 		await new Promise(resolve => setTimeout(resolve, 25));
 	}
-	assert.ok(existsSync(resPath), "retained bypass factory launch must produce completion");
+	assert.ok(existsSync(resPath), `retained bypass factory launch must produce completion${failureArtifact ? `\n${failureArtifact}` : ""}`);
 	const completion = parseCompletion(readJson(resPath), expectationFor(launch.manifest, entry));
 	assert.equal(completion.result.status, "success");
 	assert.equal(completion.delegate_evidence?.permission_posture, "bypass");

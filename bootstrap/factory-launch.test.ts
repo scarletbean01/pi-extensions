@@ -8,6 +8,8 @@ import { tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import { dirname, join } from "node:path";
 import test from "node:test";
+import { pinFileHost } from "./test-support/host-pin.ts";
+pinFileHost(test);
 import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
 import { createManagerAuthority, factoryOperations, revokeManagerAuthority } from "../factory/operations.ts";

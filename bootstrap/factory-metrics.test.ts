@@ -5,6 +5,8 @@ import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
+import { pinFileHost } from "./test-support/host-pin.ts";
+pinFileHost(test);
 import { fileURLToPath } from "node:url";
 import { upstreamIndexPath, type UpstreamIndex } from "./contracts.ts";
 import { factoryOperations } from "../factory/operations.ts";

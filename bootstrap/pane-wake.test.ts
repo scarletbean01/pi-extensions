@@ -1147,38 +1147,52 @@ process.exit(2);
 		mkdirSync(binDir, { recursive: true, mode: 0o700 });
 		t.after(() => rmSync(root, { recursive: true, force: true }));
 
-		const raceHerdr = `#!/usr/bin/env node
-const fs = require("node:fs");
-const args = process.argv.slice(2);
-fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify(args) + "\\n");
-if (args[0] === "pane" && args[1] === "get") {
-	process.stdout.write(JSON.stringify({ result: { pane: { pane_id: args[2], workspace_id: "ws-1" } } }));
-	process.exit(0);
-}
-if (args[0] === "pane" && args[1] === "send-text") {
-	Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 150);
-	process.exit(0);
-}
-if (args[0] === "pane" && args[1] === "send-keys") {
-	process.exit(0);
-}
-process.exit(2);
+		const raceHerdr = `#!/bin/sh
+if [ "$#" -eq 4 ]; then
+	printf '["%s","%s","%s","%s"]\\n' "$1" "$2" "$3" "$4" >> ${JSON.stringify(logPath)}
+else
+	printf '["%s","%s","%s"]\\n' "$1" "$2" "$3" >> ${JSON.stringify(logPath)}
+fi
+if [ "$1" = "pane" ] && [ "$2" = "get" ]; then
+	printf '{"result":{"pane":{"pane_id":"%s","workspace_id":"ws-1"}}}' "$3"
+	exit 0
+fi
+if [ "$1" = "pane" ] && [ "$2" = "send-text" ]; then
+	sleep 0.5
+	exit 0
+fi
+if [ "$1" = "pane" ] && [ "$2" = "send-keys" ]; then
+	exit 0
+fi
+exit 2
 `;
 		writeFileSync(join(binDir, "herdr"), raceHerdr, { mode: 0o755 });
 		const f = setupChainFixture(root, { paneId: `pane-xproc-race-${round}` });
 		const env = { ...process.env, PATH: `${binDir}:${process.env.PATH ?? ""}` };
-		const startAt = String(Date.now() + 200);
+		const readyFiles = [0, 1].map(idx => join(root, `ready-${idx}.flag`));
+		const goFile = join(root, "go.flag");
 
-		const results = await Promise.all([0, 1].map(() => new Promise<any>((resolve, reject) => {
-			const child = spawn(process.execPath, [contenderPath, f.sessionDir, f.offer.destination.attempt_id, f.offer.handoff_id, startAt], {
-				env,
-				stdio: ["ignore", "pipe", "pipe"],
-			});
+		const childPromises = [0, 1].map(idx => new Promise<any>((resolve, reject) => {
+			const child = spawn(
+				process.execPath,
+				[contenderPath, f.sessionDir, f.offer.destination.attempt_id, f.offer.handoff_id, "0", readyFiles[idx]!, goFile],
+				{
+					env,
+					stdio: ["ignore", "pipe", "pipe"],
+				},
+			);
 			let stdout = ""; let stderr = "";
 			child.stdout.on("data", c => { stdout += c; });
 			child.stderr.on("data", c => { stderr += c; });
 			child.on("close", code => code === 0 ? resolve(JSON.parse(stdout)) : reject(new Error(stderr)));
-		})));
+		}));
+		const barrierDeadline = Date.now() + 30_000;
+		while (!readyFiles.every(file => existsSync(file)) && Date.now() < barrierDeadline) {
+			await new Promise(resolve => setTimeout(resolve, 10));
+		}
+		assert.equal(readyFiles.every(file => existsSync(file)), true, `round ${round}: both contenders must reach barrier`);
+		writeFileSync(goFile, "1");
+		const results = await Promise.all(childPromises);
 		const calls = readFileSync(logPath, "utf8").trim().split("\n").filter(Boolean).map(l => JSON.parse(l) as string[]);
 		assert.equal(calls.filter(c => c[1] === "send-text").length, 1, `round ${round}: expected 1 send-text, got ${JSON.stringify(calls)}`);
 		assert.equal(results.filter(r => r.outcome === "sent").length, 1, `round ${round}: expected 1 sent, got ${JSON.stringify(results)}`);

@@ -475,11 +475,23 @@ console.log(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 10, 
 			await executePreparedLaunch(deps, { ...prepared, taskId });
 			collectReadyPgids();
 			const manifest = store.load(taskId);
+			const external = manifest.pane_manifest[0];
 			const gate = manifest.pane_manifest[1];
-			const gate2 = resultPath(join(cwd, ".pi", "agent-sessions", taskId), `${gate.instance_id}.2`);
+			const runSessionDir = join(cwd, ".pi", "agent-sessions", taskId);
+			const gate2 = resultPath(runSessionDir, `${gate.instance_id}.2`);
+			const attemptIds = [`${external.instance_id}.1`, `${gate.instance_id}.1`, `${external.instance_id}.2`, `${gate.instance_id}.2`];
+			const readFailureArtifact = () => {
+				for (const id of attemptIds) {
+					for (const path of [join(runSessionDir, `${id}.error.json`), join(runSessionDir, `${id}.disposition.json`)]) {
+						if (existsSync(path)) return `${path}: ${readFileSync(path, "utf8")}`;
+					}
+				}
+				return undefined;
+			};
 			const deadline = Date.now() + 8000;
-			while (!existsSync(gate2) && Date.now() < deadline) await delay(25);
-			assert.ok(existsSync(gate2), `expected ${revision} attempt 2 gate result for ${harness}`);
+			let failureArtifact: string | undefined;
+			while (!existsSync(gate2) && !(failureArtifact = readFailureArtifact()) && Date.now() < deadline) await delay(25);
+			assert.ok(existsSync(gate2), `expected ${revision} attempt 2 gate result for ${harness}${failureArtifact ? `\n${failureArtifact}` : ""}`);
 		};
 
 		await runPair("fresh", `dw12-${harness}-fresh`);

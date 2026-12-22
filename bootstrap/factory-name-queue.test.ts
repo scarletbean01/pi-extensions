@@ -5,6 +5,8 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { pinFileHost } from "./test-support/host-pin.ts";
+pinFileHost(test);
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { writeProjectConstraintsDurable } from "./constraints.ts";

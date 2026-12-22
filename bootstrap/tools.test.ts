@@ -1,4 +1,6 @@
 import test from "node:test";
+import { pinFileHost } from "./test-support/host-pin.ts";
+pinFileHost(test);
 import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";

@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import { createManagerAuthority, factoryOperations, type LaunchCommitBoundary } from "../../factory/operations.ts";
 import { BootstrapService, type ExecResult } from "../lifecycle.ts";
 import { atomicJson, readJson, readyPath, type WorkerConfig } from "../session-store.ts";
+import { pinHostEnv } from "./host-pin.ts";
 
 interface ChildConfig {
 	mode: "launch" | "race-launch" | "kill-launch" | "inspect";
@@ -82,7 +83,7 @@ const service = new BootstrapService({
 	extensionDir,
 	stateDir: input.stateDir,
 	home: input.home,
-	env: { ...process.env, PATH: input.bin, HERDR_ENV: "1", HERDR_PANE_ID: `pane-${process.pid}` },
+	env: pinHostEnv({ ...process.env, PATH: input.bin, HERDR_ENV: "1", HERDR_PANE_ID: `pane-${process.pid}` }),
 	pollMs: 5,
 });
 
