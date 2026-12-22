@@ -1,5 +1,6 @@
 import { basename } from "node:path";
 import type { AttentionItem, CapacityView, HeadStatus, InputDisposition, Inspection } from "../operations.ts";
+import { extensionShortName, NPM_PACKAGE_NAME } from "../../bootstrap/bootstrap-utils.ts";
 import { resolveDelegateAuth } from "../../bootstrap/delegate-auth.ts";
 import { requiredChecksOf } from "../../bootstrap/evidence.ts";
 import { inboundEdgesOf } from "../../bootstrap/session-store.ts";
@@ -313,6 +314,23 @@ function relationship(knownIds: ReadonlySet<string>, factoryId: string, version:
 	return { label, targets: values.map(target => nodeLink(knownIds, factoryId, version, target)) };
 }
 
+/** Retained `paths` list the common additions first and the persona's own files last: this returns the common ones. */
+function commonAdditions(declared: readonly string[], paths: readonly string[]): string[] {
+	// Spellings of one file (`x`, `x.ts`, `extensions/x`) count once.
+	const entries = new Set(declared.map(entry => entry.trim()).map(entry => entry.startsWith("npm:") ? entry : entry.replace(/^(\.\/)?(extensions\/)?/, "").replace(/\.ts$/, "")));
+	let own = 0;
+	for (const entry of entries) {
+		// A package can declare several files; every other entry is one.
+		own += entry.startsWith("npm:") ? Math.max(1, paths.filter(path => path.includes(`/node_modules/${entry.slice("npm:".length).trim()}/`)).length) : 1;
+	}
+	return paths.slice(0, Math.max(0, paths.length - own));
+}
+
+function declaredExtensionName(entry: string): string {
+	if (entry.startsWith("npm:") && NPM_PACKAGE_NAME.test(entry.slice("npm:".length).trim())) return entry;
+	return entry.includes("/") || entry.includes("\\") ? basename(entry) : entry;
+}
+
 function projectAgentPolicies(agentEntry: Exclude<RetainedAgent, { kind: "command" | "delegate" }>) {
 	const tools = agentEntry.tools.mode === "declared"
 		? { mode: "declared" as const, names: [...agentEntry.tools.names], explanation: `Declared tools: ${agentEntry.tools.names.join(", ")}.` }
@@ -335,19 +353,24 @@ function projectAgentPolicies(agentEntry: Exclude<RetainedAgent, { kind: "comman
 			explanation: "Inherits live Pi runtime skill availability at launch.",
 		};
 	const extMode = agentEntry.extensions.mode;
+	const common = commonAdditions(agentEntry.extensions.declared, agentEntry.extensions.paths ?? []).map(extensionShortName);
+	const commonNote = common.length > 0 ? ` Common additions: ${common.join(", ")}.` : "";
 	const extensions = {
 		mode: extMode,
 		declared: agentEntry.extensions.declared.length > 0
-			? agentEntry.extensions.declared.map(ext => (ext.includes("/") || ext.includes("\\")) ? basename(ext) : ext)
+			? agentEntry.extensions.declared.map(declaredExtensionName)
 			: {
 				absence: "no records" as const,
-				explanation: extMode === "isolated"
-					? "No extra extensions declared beyond Coms and the Bootstrap worker."
-					: "No extra extensions declared beyond inherited live Pi extensions.",
+				explanation: common.length > 0
+					? "The persona declares no extensions of its own."
+					: extMode === "isolated"
+						? "No extra extensions declared beyond Coms and the Bootstrap worker."
+						: "No extra extensions declared beyond inherited live Pi extensions.",
 			},
-		explanation: extMode === "isolated"
-			? "Isolated (--no-extensions); loads only Coms, worker, and any declared additions."
-			: "Inherits live Pi extensions plus any declared additions.",
+		...(common.length > 0 ? { common } : {}),
+		explanation: (extMode === "isolated"
+			? "Isolated (--no-extensions); loads only Coms, worker, and any declared and common additions."
+			: "Inherits live Pi extensions plus any declared and common additions.") + commonNote,
 	};
 	const mcpMode = (agentEntry as { mcp?: { mode: "disabled" | "inherit" } }).mcp?.mode;
 	const mcp = mcpMode === "disabled"

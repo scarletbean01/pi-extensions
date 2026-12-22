@@ -870,8 +870,8 @@ export function summarizeNodePolicies(definition: Definition): Record<string, Fa
 		const agentEntry = agent as Exclude<(typeof definition.agents)[number], { kind: "command" | "delegate" }>;
 		const extMode = agentEntry.extensions?.mode ?? "inherit_with_additions";
 		const extNote = extMode === "isolated"
-			? "Isolated (--no-extensions); loads only Coms, worker, and declared additions; extension contents are not snapshotted"
-			: "Inherits live Pi extensions plus declared additions; extension contents are not snapshotted";
+			? "Isolated (--no-extensions); loads only Coms, worker, and declared and common additions; extension contents are not snapshotted"
+			: "Inherits live Pi extensions plus declared and common additions; extension contents are not snapshotted";
 		const mcpPolicy = (agentEntry as { mcp?: { mode: "disabled" | "inherit" } }).mcp;
 		const contextFilesMode = agentEntry.context_files?.mode;
 		out[agentEntry.node.node_id] = {
