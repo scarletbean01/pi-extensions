@@ -143,3 +143,35 @@ export function previousRunReportsEqual(a: PreviousRunReport, b: PreviousRunRepo
 		&& a.report_digest === b.report_digest
 		&& a.report_text === b.report_text;
 }
+
+/**
+ * Build an explicit bounded notice when a human-confirmed manual `/factory retry` of an
+ * unreleased restarted launch proceeds even though the earlier run's report cannot be read.
+ */
+export function buildUnavailablePreviousRunReport(params: {
+	restart_id: string;
+	restart_seq: number;
+	max_restarts: number;
+	from_attempt_id: string;
+	from_task_id: string;
+	outcome: string;
+	reason: string;
+}): PreviousRunReport {
+	const text = [
+		`Previous run report unavailable (run ${params.from_task_id}, attempt ${params.from_attempt_id}, restart ${params.restart_seq}/${params.max_restarts}, outcome: ${params.outcome}):`,
+		`Why unavailable: ${params.reason}`,
+		"Checkout state: Changes left by the previous run may still be in the checkout. Do not reset or redo finished work unless needed.",
+	].join("\n");
+	const capped = truncatePreviousRunReport(text, PREVIOUS_RUN_REPORT_MAX_BYTES);
+	return {
+		restart_id: params.restart_id,
+		restart_seq: params.restart_seq,
+		max_restarts: params.max_restarts,
+		from_attempt_id: params.from_attempt_id,
+		from_task_id: params.from_task_id,
+		outcome: params.outcome,
+		truncated: capped.truncated,
+		report_text: capped.text,
+		report_digest: previousRunReportDigest(capped.text),
+	};
+}

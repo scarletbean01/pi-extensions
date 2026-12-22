@@ -5,8 +5,11 @@
  */
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
+import type { StoredRestart } from "../bootstrap/factory-records.ts";
 import type { SettlementObservations } from "../bootstrap/factory-settlement.ts";
+import type { CauseRef } from "../bootstrap/outcomes.ts";
 import {
+	buildUnavailablePreviousRunReport,
 	PREVIOUS_RUN_REPORT_MAX_BYTES,
 	previousRunReportDigest,
 	truncatePreviousRunReport,
@@ -21,7 +24,7 @@ import {
 	readRegularJsonNoSymlink,
 	type BootstrapManifest,
 } from "../bootstrap/session-store.ts";
-import type { Definition } from "./storage.ts";
+import { restartTriggerOutcome, type Definition, type RestartReportLookup } from "./storage.ts";
 import {
 	assertPathInsideDir,
 	assertRegularFileIfExists,
@@ -85,7 +88,15 @@ const COMPACT_BUDGETS: RenderBudgets = {
 	maxCauses: 4,
 };
 
-function sanitizeSingleLine(text: string, maxChars: number, blockedPaths: readonly string[], matcher?: ArtifactRedactionMatcher): { text: string; truncated: boolean } {
+const GENERIC_OUTCOME_REASON_RE = /^run outcome is (?:failed|blocked)$/i;
+const NODE_ID_MAX_CHARS = 128;
+
+function sanitizeSingleLine(
+	text: string,
+	maxChars: number,
+	blockedPaths: readonly string[],
+	matcher: ArtifactRedactionMatcher,
+): { text: string; truncated: boolean } {
 	const cleaned = sanitizeOutputText(text, maxChars, blockedPaths, matcher).replace(/\n+/g, " ").trim();
 	return {
 		text: cleaned,
@@ -98,7 +109,7 @@ function renderListSection(
 	rawItems: readonly string[] | undefined,
 	budgets: RenderBudgets,
 	blockedPaths: readonly string[],
-	matcher: ArtifactRedactionMatcher | undefined,
+	matcher: ArtifactRedactionMatcher,
 ): { lines: string[]; truncated: boolean } {
 	if (!rawItems?.length) return { lines: [], truncated: false };
 	const lines = [`  ${heading}:`];
@@ -116,126 +127,306 @@ function renderListSection(
 	return { lines, truncated };
 }
 
-function renderReportText(params: {
+function renderCausesSection(
+	rawCauses: readonly CauseRef[] | undefined,
+	budgets: RenderBudgets,
+	blockedPaths: readonly string[],
+	matcher: ArtifactRedactionMatcher,
+): { lines: string[]; truncated: boolean } {
+	if (!rawCauses?.length) return { lines: [], truncated: false };
+	const lines = ["  Causes:"];
+	const kept = rawCauses.slice(0, budgets.maxCauses);
+	let truncated = rawCauses.length > kept.length;
+	for (const cause of kept) {
+		const cNodeId = sanitizeSingleLine(cause.node_id, NODE_ID_MAX_CHARS, blockedPaths, matcher);
+		const cState = sanitizeSingleLine(cause.state, 64, blockedPaths, matcher);
+		const cReason = sanitizeSingleLine(cause.reason, budgets.causeMaxChars, blockedPaths, matcher);
+		if (cNodeId.truncated || cState.truncated || cReason.truncated) truncated = true;
+		let checkSuffix = "";
+		if (cause.check) {
+			const cCheckName = sanitizeSingleLine(cause.check.name, NODE_ID_MAX_CHARS, blockedPaths, matcher);
+			const cCheckEv = sanitizeSingleLine(cause.check.evidence, 64, blockedPaths, matcher);
+			if (cCheckName.truncated || cCheckEv.truncated) truncated = true;
+			checkSuffix = ` [check ${cCheckName.text}: ${cCheckEv.text}]`;
+		}
+		lines.push(`  - ${cNodeId.text} (${cState.text}): ${cReason.text}${checkSuffix}`);
+	}
+	const omitted = rawCauses.length - kept.length;
+	if (omitted > 0) {
+		lines.push(`  - … [truncated, ${omitted} cause${omitted === 1 ? "" : "s"} omitted]`);
+	}
+	return { lines, truncated };
+}
+
+function buildRunArtifactMatcher(
+	nodeOrder: readonly string[],
+	observations: ReadonlyMap<string, ResolvedNodeObservation>,
+	projectCwd: string,
+): ArtifactRedactionMatcher {
+	const allArtifacts = nodeOrder.flatMap(nodeId => {
+		const obs = observations.get(nodeId);
+		return obs?.has_result && obs.result_record?.result.artifacts
+			? obs.result_record.result.artifacts
+			: [];
+	});
+	return compileArtifactRedactionMatcher(collectArtifactPathTokens(allArtifacts, projectCwd));
+}
+
+function nodePriority(obs: ResolvedNodeObservation): number {
+	if (obs.attempt_status === "failed") return 0;
+	if (obs.attempt_status === "blocked") return 1;
+	if (obs.attempt_status === "partial") return 2;
+	return 3;
+}
+
+function renderNodeStateLine(
+	nodeId: string,
+	obs: ResolvedNodeObservation,
+	blockedPaths: readonly string[],
+	matcher: ArtifactRedactionMatcher,
+): { text: string; truncated: boolean } {
+	const safeNode = sanitizeSingleLine(nodeId, NODE_ID_MAX_CHARS, blockedPaths, matcher);
+	const statusPart = obs.has_result && obs.result_record
+		? `${obs.attempt_status}; reported ${obs.result_record.result.status}`
+		: obs.attempt_status;
+	return {
+		text: `- ${safeNode.text} (${statusPart})`,
+		truncated: safeNode.truncated,
+	};
+}
+
+function renderNodeBlock(
+	nodeId: string,
+	obs: ResolvedNodeObservation,
+	budgets: RenderBudgets,
+	blockedPaths: readonly string[],
+	matcher: ArtifactRedactionMatcher,
+): { text: string; truncated: boolean } {
+	const safeNode = sanitizeSingleLine(nodeId, NODE_ID_MAX_CHARS, blockedPaths, matcher);
+	let truncated = safeNode.truncated;
+	const lines: string[] = [];
+	if (obs.has_result && obs.result_record) {
+		const res = obs.result_record.result;
+		const summaryClean = sanitizeSingleLine(res.summary, budgets.summaryMaxChars, blockedPaths, matcher);
+		if (summaryClean.truncated) truncated = true;
+		lines.push(`- ${safeNode.text} (${obs.attempt_status}; reported ${res.status}): ${summaryClean.text}`);
+		const warnings = renderListSection("Warnings", res.warnings, budgets, blockedPaths, matcher);
+		if (warnings.truncated) truncated = true;
+		lines.push(...warnings.lines);
+		const nextSteps = renderListSection("Next steps", res.next_steps, budgets, blockedPaths, matcher);
+		if (nextSteps.truncated) truncated = true;
+		lines.push(...nextSteps.lines);
+	} else if (obs.has_disposition && obs.disposition_record) {
+		const disp = obs.disposition_record;
+		const dispReason = sanitizeSingleLine(
+			disp.reason || `Recorded disposition: ${disp.state}.`,
+			budgets.causeMaxChars,
+			blockedPaths,
+			matcher,
+		);
+		if (dispReason.truncated) truncated = true;
+		lines.push(`- ${safeNode.text} (${obs.attempt_status}): ${dispReason.text}`);
+		const causes = renderCausesSection(obs.raw_causes ?? obs.causes, budgets, blockedPaths, matcher);
+		if (causes.truncated) truncated = true;
+		lines.push(...causes.lines);
+	} else if (obs.upstream_closed) {
+		const dispReason = sanitizeSingleLine(
+			obs.raw_reason || obs.reason || "Blocked by upstream review closure.",
+			budgets.causeMaxChars,
+			blockedPaths,
+			matcher,
+		);
+		if (dispReason.truncated) truncated = true;
+		lines.push(`- ${safeNode.text} (${obs.attempt_status}): ${dispReason.text}`);
+		const causes = renderCausesSection(obs.raw_causes ?? obs.causes, budgets, blockedPaths, matcher);
+		if (causes.truncated) truncated = true;
+		lines.push(...causes.lines);
+	} else if (obs.attempt_status === "cancelled") {
+		const cancelReason = sanitizeSingleLine(obs.cancel_reason || "Cancelled.", budgets.causeMaxChars, blockedPaths, matcher);
+		if (cancelReason.truncated) truncated = true;
+		lines.push(`- ${safeNode.text} (cancelled): ${cancelReason.text}`);
+	} else if (obs.error_source) {
+		const errClean = sanitizeSingleLine(
+			obs.error_message || obs.evidence_problem || "Execution error without a recorded result.",
+			budgets.causeMaxChars,
+			blockedPaths,
+			matcher,
+		);
+		if (errClean.truncated) truncated = true;
+		lines.push(`- ${safeNode.text} (${obs.attempt_status}): ${errClean.text}`);
+	} else {
+		lines.push(`- ${safeNode.text} (${obs.attempt_status})`);
+	}
+	return { text: lines.join("\n"), truncated };
+}
+
+function renderNodeSummaryOnlyLine(
+	nodeId: string,
+	obs: ResolvedNodeObservation,
+	maxChars: number,
+	blockedPaths: readonly string[],
+	matcher: ArtifactRedactionMatcher,
+): { text: string; truncated: boolean } {
+	const stateLine = renderNodeStateLine(nodeId, obs, blockedPaths, matcher);
+	let raw = "";
+	if (obs.has_result && obs.result_record) raw = obs.result_record.result.summary;
+	else if (obs.has_disposition && obs.disposition_record) raw = obs.disposition_record.reason || `Recorded disposition: ${obs.disposition_record.state}.`;
+	else if (obs.upstream_closed) raw = obs.raw_reason || obs.reason || "Blocked by upstream review closure.";
+	else if (obs.error_source) raw = obs.error_message || obs.evidence_problem || "Execution error without a recorded result.";
+	else if (obs.attempt_status === "cancelled") raw = obs.cancel_reason || "Cancelled.";
+	if (!raw) return stateLine;
+	const clean = sanitizeSingleLine(raw, maxChars, blockedPaths, matcher);
+	return {
+		text: `${stateLine.text}: ${clean.text}`,
+		truncated: stateLine.truncated || clean.truncated,
+	};
+}
+
+function deriveRestartReason(
+	outcome: string,
+	observedReason: string,
+	nodeOrder: readonly string[],
+	observations: ReadonlyMap<string, ResolvedNodeObservation>,
+): string {
+	const trimmed = observedReason.trim();
+	if (trimmed && !GENERIC_OUTCOME_REASON_RE.test(trimmed)) return trimmed;
+	const preferredStates: string[] = outcome === "blocked"
+		? ["blocked", "failed", "partial"]
+		: ["failed", "blocked", "partial"];
+	for (const wanted of preferredStates) {
+		for (const nodeId of nodeOrder) {
+			const obs = observations.get(nodeId);
+			if (!obs || obs.attempt_status !== wanted) continue;
+			if (obs.has_result && obs.result_record?.result.summary) {
+				return `${nodeId} ${wanted}: ${obs.result_record.result.summary}`;
+			}
+			if (obs.has_disposition && obs.disposition_record) {
+				const reason = obs.disposition_record.reason || `disposition ${obs.disposition_record.state}`;
+				const firstCause = (obs.raw_causes ?? obs.causes)?.[0];
+				return firstCause
+					? `${nodeId} ${wanted}: ${reason} (cause: ${firstCause.node_id} ${firstCause.state}: ${firstCause.reason})`
+					: `${nodeId} ${wanted}: ${reason}`;
+			}
+			if (obs.upstream_closed) {
+				const reason = obs.raw_reason || obs.reason || "blocked by upstream review closure";
+				const firstCause = (obs.raw_causes ?? obs.causes)?.[0];
+				return firstCause
+					? `${nodeId} ${wanted}: ${reason} (cause: ${firstCause.node_id} ${firstCause.state}: ${firstCause.reason})`
+					: `${nodeId} ${wanted}: ${reason}`;
+			}
+			if (obs.error_source) {
+				return `${nodeId} ${wanted}: ${obs.error_message || obs.evidence_problem || "execution error without a recorded result"}`;
+			}
+		}
+	}
+	return trimmed || `run outcome is ${outcome}`;
+}
+
+function renderReportHeader(params: {
 	fromTaskId: string;
 	fromAttemptId: string;
 	restartSeq: number;
 	maxRestarts: number;
 	outcome: string;
-	observedReason: string;
+	reason: string;
+	reasonMaxChars: number;
+	blockedPaths: readonly string[];
+	matcher: ArtifactRedactionMatcher;
+}): { lines: string[]; truncated: boolean } {
+	const reasonClean = sanitizeSingleLine(params.reason, params.reasonMaxChars, params.blockedPaths, params.matcher);
+	return {
+		lines: [
+			`Previous run report (run ${params.fromTaskId}, attempt ${params.fromAttemptId}, restart ${params.restartSeq}/${params.maxRestarts}, outcome: ${params.outcome}):`,
+			`Why it restarted: ${reasonClean.text}`,
+			"Checkout state: Changes left by the previous run are still in the checkout. Do not reset or redo finished work unless needed.",
+			"Nodes:",
+		],
+		truncated: reasonClean.truncated,
+	};
+}
+
+function renderPrioritizedReport(params: {
+	fromTaskId: string;
+	fromAttemptId: string;
+	restartSeq: number;
+	maxRestarts: number;
+	outcome: string;
+	rawReason: string;
 	nodeOrder: readonly string[];
 	observations: ReadonlyMap<string, ResolvedNodeObservation>;
-	projectCwd: string;
 	blockedPaths: readonly string[];
-	budgets: RenderBudgets;
+	matcher: ArtifactRedactionMatcher;
 }): { text: string; truncated: boolean } {
-	const {
-		fromTaskId,
-		fromAttemptId,
-		restartSeq,
-		maxRestarts,
-		outcome,
-		observedReason,
-		nodeOrder,
-		observations,
-		projectCwd,
-		blockedPaths,
-		budgets,
-	} = params;
-	const reasonClean = sanitizeSingleLine(observedReason || `run outcome is ${outcome}`, budgets.reasonMaxChars, blockedPaths);
-	let truncated = reasonClean.truncated;
-	const lines: string[] = [
-		`Previous run report (run ${fromTaskId}, attempt ${fromAttemptId}, restart ${restartSeq}/${maxRestarts}, outcome: ${outcome}):`,
-		`Why it restarted: ${reasonClean.text}`,
-		"Checkout state: Changes left by the previous run are still in the checkout. Do not reset or redo finished work unless needed.",
-		"Nodes:",
-	];
-	for (const nodeId of nodeOrder) {
-		const obs = observations.get(nodeId)!;
-		if (obs.has_result && obs.result_record) {
-			const res = obs.result_record.result;
-			const matcher = compileArtifactRedactionMatcher(collectArtifactPathTokens(res.artifacts, projectCwd));
-			const summaryClean = sanitizeSingleLine(res.summary, budgets.summaryMaxChars, blockedPaths, matcher);
-			if (summaryClean.truncated) truncated = true;
-			lines.push(`- ${nodeId} (${obs.attempt_status}; reported ${res.status}): ${summaryClean.text}`);
-			const warnings = renderListSection("Warnings", res.warnings, budgets, blockedPaths, matcher);
-			if (warnings.truncated) truncated = true;
-			lines.push(...warnings.lines);
-			const nextSteps = renderListSection("Next steps", res.next_steps, budgets, blockedPaths, matcher);
-			if (nextSteps.truncated) truncated = true;
-			lines.push(...nextSteps.lines);
-			continue;
-		}
-		if (obs.has_disposition && obs.disposition_record) {
-			const disp = obs.disposition_record;
-			const dispReason = sanitizeSingleLine(
-				disp.reason || `Recorded disposition: ${disp.state}.`,
-				budgets.causeMaxChars,
-				blockedPaths,
-			);
-			if (dispReason.truncated) truncated = true;
-			lines.push(`- ${nodeId} (${obs.attempt_status}): ${dispReason.text}`);
-			const rawCauses = obs.raw_causes ?? obs.causes;
-			if (rawCauses?.length) {
-				lines.push("  Causes:");
-				const kept = rawCauses.slice(0, budgets.maxCauses);
-				if (rawCauses.length > kept.length) truncated = true;
-				for (const cause of kept) {
-					const cReason = sanitizeSingleLine(cause.reason, budgets.causeMaxChars, blockedPaths);
-					if (cReason.truncated) truncated = true;
-					const checkSuffix = cause.check ? ` [check ${cause.check.name}: ${cause.check.evidence}]` : "";
-					lines.push(`  - ${cause.node_id} (${cause.state}): ${cReason.text}${checkSuffix}`);
-				}
-				const omitted = rawCauses.length - kept.length;
-				if (omitted > 0) {
-					lines.push(`  - … [truncated, ${omitted} cause${omitted === 1 ? "" : "s"} omitted]`);
-				}
-			}
-			continue;
-		}
-		if (obs.upstream_closed) {
-			const dispReason = sanitizeSingleLine(
-				obs.raw_reason || obs.reason || "Blocked by upstream review closure.",
-				budgets.causeMaxChars,
-				blockedPaths,
-			);
-			if (dispReason.truncated) truncated = true;
-			lines.push(`- ${nodeId} (${obs.attempt_status}): ${dispReason.text}`);
-			const rawCauses = obs.raw_causes ?? obs.causes;
-			if (rawCauses?.length) {
-				lines.push("  Causes:");
-				const kept = rawCauses.slice(0, budgets.maxCauses);
-				if (rawCauses.length > kept.length) truncated = true;
-				for (const cause of kept) {
-					const cReason = sanitizeSingleLine(cause.reason, budgets.causeMaxChars, blockedPaths);
-					if (cReason.truncated) truncated = true;
-					lines.push(`  - ${cause.node_id} (${cause.state}): ${cReason.text}`);
-				}
-				const omitted = rawCauses.length - kept.length;
-				if (omitted > 0) {
-					lines.push(`  - … [truncated, ${omitted} cause${omitted === 1 ? "" : "s"} omitted]`);
-				}
-			}
-			continue;
-		}
-		if (obs.attempt_status === "cancelled") {
-			const cancelReason = sanitizeSingleLine(obs.cancel_reason || "Cancelled.", budgets.causeMaxChars, blockedPaths);
-			if (cancelReason.truncated) truncated = true;
-			lines.push(`- ${nodeId} (cancelled): ${cancelReason.text}`);
-			continue;
-		}
-		if (obs.error_source) {
-			const errClean = sanitizeSingleLine(
-				obs.error_message || obs.evidence_problem || "Execution error without a recorded result.",
-				budgets.causeMaxChars,
-				blockedPaths,
-			);
-			if (errClean.truncated) truncated = true;
-			lines.push(`- ${nodeId} (${obs.attempt_status}): ${errClean.text}`);
-			continue;
-		}
+	const { nodeOrder, observations, blockedPaths, matcher } = params;
+	const fullHeader = renderReportHeader({
+		...params,
+		reason: params.rawReason,
+		reasonMaxChars: FULL_BUDGETS.reasonMaxChars,
+	});
+	const fullBlocks = nodeOrder.map(nodeId =>
+		renderNodeBlock(nodeId, observations.get(nodeId)!, FULL_BUDGETS, blockedPaths, matcher),
+	);
+	const fullText = [...fullHeader.lines, ...fullBlocks.map(b => b.text)].join("\n");
+	if (Buffer.byteLength(fullText, "utf8") <= PREVIOUS_RUN_REPORT_MAX_BYTES) {
+		return { text: fullText, truncated: fullHeader.truncated || fullBlocks.some(b => b.truncated) };
 	}
-	return { text: lines.join("\n"), truncated };
+
+	const compactHeader = renderReportHeader({
+		...params,
+		reason: params.rawReason,
+		reasonMaxChars: COMPACT_BUDGETS.reasonMaxChars,
+	});
+	const compactBlocks = nodeOrder.map(nodeId =>
+		renderNodeBlock(nodeId, observations.get(nodeId)!, COMPACT_BUDGETS, blockedPaths, matcher),
+	);
+	const compactText = [...compactHeader.lines, ...compactBlocks.map(b => b.text)].join("\n");
+	if (Buffer.byteLength(compactText, "utf8") <= PREVIOUS_RUN_REPORT_MAX_BYTES) {
+		return { text: compactText, truncated: true };
+	}
+
+	// Reserve one state line for every node, then spend the remaining budget on
+	// failed, blocked, and partial nodes first before any other node details.
+	const rendered = nodeOrder.map(nodeId =>
+		renderNodeStateLine(nodeId, observations.get(nodeId)!, blockedPaths, matcher).text,
+	);
+	const footerReserve = "\n… [truncated, previous run report capped at 8192 bytes; details omitted for lower-priority nodes]";
+	const headerText = compactHeader.lines.join("\n");
+	const baseBytes = () =>
+		Buffer.byteLength(headerText, "utf8")
+		+ 1
+		+ Buffer.byteLength(rendered.join("\n"), "utf8")
+		+ Buffer.byteLength(footerReserve, "utf8");
+
+	if (baseBytes() > PREVIOUS_RUN_REPORT_MAX_BYTES) {
+		// Extreme case (e.g. hundreds of nodes): keep the header + prioritized state lines
+		// and cut cleanly on a UTF-8 character boundary.
+		const prioritized = nodeOrder
+			.map((nodeId, idx) => ({ idx, priority: nodePriority(observations.get(nodeId)!), text: rendered[idx]! }))
+			.sort((a, b) => a.priority - b.priority || a.idx - b.idx);
+		const fallback = [headerText, ...prioritized.map(item => item.text)].join("\n");
+		return truncatePreviousRunReport(fallback, PREVIOUS_RUN_REPORT_MAX_BYTES);
+	}
+
+	const indicesByPriority = nodeOrder
+		.map((nodeId, idx) => ({ idx, priority: nodePriority(observations.get(nodeId)!) }))
+		.sort((a, b) => a.priority - b.priority || a.idx - b.idx)
+		.map(item => item.idx);
+
+	for (const idx of indicesByPriority) {
+		const nodeId = nodeOrder[idx]!;
+		const obs = observations.get(nodeId)!;
+		const previous = rendered[idx]!;
+		const candidate = compactBlocks[idx]!.text;
+		rendered[idx] = candidate;
+		if (baseBytes() <= PREVIOUS_RUN_REPORT_MAX_BYTES) continue;
+		const summaryCandidate = renderNodeSummaryOnlyLine(nodeId, obs, COMPACT_BUDGETS.summaryMaxChars, blockedPaths, matcher).text;
+		rendered[idx] = summaryCandidate;
+		if (baseBytes() <= PREVIOUS_RUN_REPORT_MAX_BYTES) continue;
+		rendered[idx] = previous;
+	}
+
+	const finalText = `${headerText}\n${rendered.join("\n")}${footerReserve}`;
+	return { text: finalText, truncated: true };
 }
 
 function unreadableReason(detail: string, blockedPaths: readonly string[]): string {
@@ -338,39 +529,20 @@ export function buildPreviousRunReport(params: BuildPreviousRunReportParams): Bu
 			}
 		}
 
-		const full = renderReportText({
+		const matcher = buildRunArtifactMatcher(nodeOrder, resolved.observations, manifest.project_cwd);
+		const rawReason = deriveRestartReason(outcome, observedReason, nodeOrder, resolved.observations);
+		const rendered = renderPrioritizedReport({
 			fromTaskId,
 			fromAttemptId,
 			restartSeq,
 			maxRestarts,
 			outcome,
-			observedReason,
+			rawReason,
 			nodeOrder,
 			observations: resolved.observations,
-			projectCwd: manifest.project_cwd,
 			blockedPaths: resolved.runBlockedPaths,
-			budgets: FULL_BUDGETS,
+			matcher,
 		});
-		let finalText = full.text;
-		let truncated = full.truncated;
-		if (Buffer.byteLength(finalText, "utf8") > PREVIOUS_RUN_REPORT_MAX_BYTES) {
-			const compact = renderReportText({
-				fromTaskId,
-				fromAttemptId,
-				restartSeq,
-				maxRestarts,
-				outcome,
-				observedReason,
-				nodeOrder,
-				observations: resolved.observations,
-				projectCwd: manifest.project_cwd,
-				blockedPaths: resolved.runBlockedPaths,
-				budgets: COMPACT_BUDGETS,
-			});
-			const capped = truncatePreviousRunReport(compact.text, PREVIOUS_RUN_REPORT_MAX_BYTES);
-			finalText = capped.text;
-			truncated = true;
-		}
 		return {
 			ok: true,
 			report: {
@@ -380,9 +552,9 @@ export function buildPreviousRunReport(params: BuildPreviousRunReportParams): Bu
 				from_attempt_id: fromAttemptId,
 				from_task_id: fromTaskId,
 				outcome,
-				truncated,
-				report_text: finalText,
-				report_digest: previousRunReportDigest(finalText),
+				truncated: rendered.truncated,
+				report_text: rendered.text,
+				report_digest: previousRunReportDigest(rendered.text),
 			},
 		};
 	} catch (error) {
@@ -391,6 +563,101 @@ export function buildPreviousRunReport(params: BuildPreviousRunReportParams): Bu
 	}
 }
 
+/** Shared fallback builder for a legacy `factory_restarts` row with no saved `factory_restart_reports` row. */
+export function buildPreviousRunReportForRestart(params: {
+	restart: StoredRestart;
+	fromTaskId: string;
+	boundVersion: string;
+	canonicalCheckout: string;
+	factoryDbPath: string;
+	coordDbPath: string;
+	definition: Definition;
+}): BuildPreviousRunReportResult {
+	const { restart } = params;
+	return buildPreviousRunReport({
+		factoryId: restart.factory_id,
+		inputId: restart.input_id,
+		fromAttemptId: restart.from_attempt_id,
+		fromTaskId: params.fromTaskId,
+		boundVersion: params.boundVersion,
+		canonicalCheckout: params.canonicalCheckout,
+		factoryDbPath: params.factoryDbPath,
+		coordDbPath: params.coordDbPath,
+		definition: params.definition,
+		restartId: restart.restart_id,
+		restartSeq: restart.restart_seq,
+		maxRestarts: restart.max_restarts,
+		outcome: restartTriggerOutcome(restart.trigger),
+		observedReason: restart.reason,
+	});
+}
+
 export function extractRestartObservedReason(observed: SettlementObservations): string {
 	return observed.attention[0] ?? observed.execution_settlement.reason;
+}
+
+export type ResolvedRestartReport =
+	| { kind: "none" }
+	| { kind: "ok"; restart: StoredRestart; report: PreviousRunReport }
+	| { kind: "unavailable"; restart: StoredRestart; reason: string; unavailableReport: PreviousRunReport };
+
+/**
+ * Resolve a lookup result from `lookupRestartReportForAttemptLaunch` into either a validated
+ * saved/fallback `PreviousRunReport` or a scrubbed unavailable-report notice (used by human-confirmed
+ * manual `/factory retry` and read-only `/factory inspect`). Automatic restart callers reject
+ * `kind: "unavailable"`.
+ */
+export function resolveRestartReportLookup(params: {
+	lookup: RestartReportLookup;
+	definition: Definition | undefined;
+	boundVersion: string;
+	canonicalCheckout: string;
+	factoryDbPath: string;
+	coordDbPath: string;
+}): ResolvedRestartReport {
+	const { lookup, definition, boundVersion, canonicalCheckout, factoryDbPath, coordDbPath } = params;
+	if (lookup.kind === "none") return { kind: "none" };
+	if (lookup.kind === "ok") return { kind: "ok", restart: lookup.restart, report: lookup.report };
+
+	const blockedPaths = [factoryDbPath, coordDbPath, canonicalCheckout, homedir(), tmpdir()];
+	const makeUnavailable = (rawReason: string): ResolvedRestartReport => {
+		const cleanReason = sanitizeOperatorText(rawReason, 320, blockedPaths);
+		return {
+			kind: "unavailable",
+			restart: lookup.restart,
+			reason: cleanReason,
+			unavailableReport: buildUnavailablePreviousRunReport({
+				restart_id: lookup.restart.restart_id,
+				restart_seq: lookup.restart.restart_seq,
+				max_restarts: lookup.restart.max_restarts,
+				from_attempt_id: lookup.restart.from_attempt_id,
+				from_task_id: lookup.fromTaskId ?? "unknown",
+				outcome: restartTriggerOutcome(lookup.restart.trigger),
+				reason: cleanReason,
+			}),
+		};
+	};
+
+	if (lookup.kind === "corrupt_saved") {
+		return makeUnavailable(lookup.reason);
+	}
+	if (!definition) {
+		return makeUnavailable(`bound definition ${boundVersion} is unavailable to rebuild previous run report`);
+	}
+	if (!lookup.fromTaskId) {
+		return makeUnavailable(`source attempt ${lookup.restart.from_attempt_id} is missing`);
+	}
+	const built = buildPreviousRunReportForRestart({
+		restart: lookup.restart,
+		fromTaskId: lookup.fromTaskId,
+		boundVersion,
+		canonicalCheckout,
+		factoryDbPath,
+		coordDbPath,
+		definition,
+	});
+	if (!built.ok) {
+		return makeUnavailable(built.reason);
+	}
+	return { kind: "ok", restart: lookup.restart, report: built.report };
 }

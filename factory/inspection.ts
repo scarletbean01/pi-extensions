@@ -66,7 +66,7 @@ import {
 import { authorityMatches, requireAuthority } from "./authority.ts";
 import { verifyConstraintProposalEligibility } from "./proposals.ts";
 import { reconciledRequests } from "./requests.ts";
-import { buildPreviousRunReport } from "./restart-report.ts";
+import { resolveRestartReportLookup } from "./restart-report.ts";
 import {
 	checkSelfSessionPreReleaseNonRelease,
 	CLEARANCE_ACTION,
@@ -106,11 +106,11 @@ import {
 	selectManagedRunsForCheckout,
 	selectManagedRunsForCheckoutKey,
 	selectManagedRunsForFactory,
+	lookupRestartReportForAttemptLaunch,
 	selectManager,
 	selectPendingRestartForInput,
 	selectPendingRestartInputIds,
 	selectPointer,
-	selectRestartReportForAttemptLaunch,
 	selectRestartedLinks,
 	selectState,
 	summarizeNodePolicies,
@@ -1826,40 +1826,51 @@ export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: 
 					? (proposalSyncBlockers[0]!.sync_error ?? `Confirmed constraint ${proposalSyncBlockers[0]!.proposal_id} has pending durable write (${proposalSyncBlockers[0]!.file_sync_state}); reconcile via /factory resume ${factoryId} before launching`)
 					: undefined);
 			let restartReportError: string | undefined;
+			let retryMissingReport: { attempt_id: string; input_id: string; task_id: string; reason: string } | undefined;
 			if (head && head.disposition === "settled" && pendingRestartInputIds.has(head.input_id)) {
-				try {
-					const pendingRestart = selectPendingRestartForInput(db, factoryId, head.input_id, version);
-					if (pendingRestart) {
-						const info = selectRestartReportForAttemptLaunch(db, factoryId, head.input_id, version, {
-							pendingRestart,
-							attempts: attempts.filter(a => a.input_id === head.input_id),
-						});
-						if (info && !info.report && headBound?.definition) {
-							if (!info.fromTaskId) {
-								restartReportError = `Restart report unavailable for ${pendingRestart.restart_id}: source attempt is missing`;
-							} else {
-								const built = buildPreviousRunReport({
-									factoryId,
-									inputId: head.input_id,
-									fromAttemptId: pendingRestart.from_attempt_id,
-									fromTaskId: info.fromTaskId,
-									boundVersion: head.bound_version,
-									canonicalCheckout: headBound.definition.project_cwd,
-									factoryDbPath: canonicalFactoryDb,
-									coordDbPath: existsSync(coordPath) ? realpathSync(coordPath) : coordPath,
-									definition: headBound.definition,
-									restartId: pendingRestart.restart_id,
-									restartSeq: pendingRestart.restart_seq,
-									maxRestarts: pendingRestart.max_restarts,
-									outcome: pendingRestart.trigger === "run_blocked" ? "blocked" : "failed",
-									observedReason: pendingRestart.reason,
-								});
-								if (!built.ok) restartReportError = built.reason;
-							}
-						}
+				const pendingRestart = selectPendingRestartForInput(db, factoryId, head.input_id, version);
+				if (pendingRestart) {
+					const lookup = lookupRestartReportForAttemptLaunch(db, factoryId, head.input_id, version, {
+						pendingRestart,
+						attempts: attempts.filter(a => a.input_id === head.input_id),
+					});
+					const resolved = resolveRestartReportLookup({
+						lookup,
+						definition: headBound?.definition,
+						boundVersion: head.bound_version,
+						canonicalCheckout: headBound?.definition?.project_cwd ?? launchTarget.project_cwd,
+						factoryDbPath: canonicalFactoryDb,
+						coordDbPath: canonicalCoordDb,
+					});
+					if (resolved.kind === "unavailable") {
+						restartReportError = resolved.reason;
 					}
-				} catch (error) {
-					restartReportError = errorMessage(error);
+				}
+			} else {
+				const retryableAttempt = ev.attempts.find(a => !a.historical && a.state === "proven_not_released" && !a.release_authorized);
+				if (retryableAttempt) {
+					const retryBound = resolveBoundVersion(catalog, row, retryableAttempt.bound_version);
+					const retryDef = retryBound.definition;
+					const lookup = lookupRestartReportForAttemptLaunch(db, factoryId, retryableAttempt.input_id, version, {
+						retryPriorAttemptId: retryableAttempt.attempt_id,
+						attempts: attempts.filter(a => a.input_id === retryableAttempt.input_id),
+					});
+					const resolved = resolveRestartReportLookup({
+						lookup,
+						definition: retryDef,
+						boundVersion: retryableAttempt.bound_version,
+						canonicalCheckout: retryDef?.project_cwd ?? launchTarget.project_cwd,
+						factoryDbPath: canonicalFactoryDb,
+						coordDbPath: canonicalCoordDb,
+					});
+					if (resolved.kind === "unavailable") {
+						retryMissingReport = {
+							attempt_id: retryableAttempt.attempt_id,
+							input_id: retryableAttempt.input_id,
+							task_id: retryableAttempt.task_id,
+							reason: resolved.reason,
+						};
+					}
 				}
 			}
 			const combinedHeadError = [proposalHeadError, restartReportError].filter(Boolean).join("; ") || undefined;
@@ -1887,7 +1898,18 @@ export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: 
 					reason: `Constraint proposal ${p.proposal_id} (${p.proposal_action}) is pending confirmation: ${p.text}`,
 				})),
 			];
-			const attemptByInput = new Map(ev.attempts.map(a => [a.input_id, a]));
+			const annotatedAttempts = retryMissingReport
+				? ev.attempts.map(att => att.attempt_id === retryMissingReport!.attempt_id && att.retry_eligibility?.eligible
+					? {
+						...att,
+						retry_eligibility: {
+							eligible: true,
+							reason: `${att.retry_eligibility.reason}; previous run report is unavailable (${retryMissingReport!.reason}); manual /factory retry will launch with an unavailable-report notice`,
+						},
+					}
+					: att)
+				: ev.attempts;
+			const attemptByInput = new Map(annotatedAttempts.map(a => [a.input_id, a]));
 			const queueWithAttempts = verifiedQueue.map(item => {
 				const att = attemptByInput.get(item.input_id);
 				const pendingRestart = pendingRestartInputIds.has(item.input_id);
@@ -1926,6 +1948,7 @@ export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: 
 				runtime_assumptions: FACTORY_RUNTIME_ASSUMPTIONS,
 				queue: queueWithAttempts,
 				...ev,
+				attempts: annotatedAttempts,
 				head_status: effectiveHeadStatus,
 				...(controlError ? { control_error: controlError } : { stopped }),
 				...deletionFields,
@@ -1943,6 +1966,13 @@ export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: 
 					...(interventions ?? []),
 					...proposalAttention,
 					...(restartReportError ? [{ kind: "uncertain" as const, reason: restartReportError }] : []),
+					...(retryMissingReport ? [{
+						kind: "report_notice" as const,
+						attempt_id: retryMissingReport.attempt_id,
+						input_id: retryMissingReport.input_id,
+						task_id: retryMissingReport.task_id,
+						reason: `Previous run report unavailable; manual /factory retry will launch with an unavailable-report notice: ${retryMissingReport.reason}`,
+					}] : []),
 					...ev.attempts.flatMap((att): AttentionItem[] => att.node_counts_error ? [{ kind: "report_notice", attempt_id: att.attempt_id, input_id: att.input_id, task_id: att.task_id, reason: att.node_counts_error }] : []),
 					...ev.attempts.flatMap((att): AttentionItem[] => att.settlement?.restart_unavailable_reason ? [{ kind: "report_notice", attempt_id: att.attempt_id, input_id: att.input_id, task_id: att.task_id, reason: `Restart skipped: ${att.settlement.restart_unavailable_reason}` }] : []),
 					...ev.attempts.filter(att => att.state === "failed_before_release" && !att.historical).map((att): AttentionItem => ({ kind: "failed_run", attempt_id: att.attempt_id, input_id: att.input_id, task_id: att.task_id, reason: att.error ?? "Launch failed before release; inspect the retained attempt" })),

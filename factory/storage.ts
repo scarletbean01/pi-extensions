@@ -46,6 +46,7 @@ import {
 	type StoredAttempt,
 	type StoredCheckoutHold,
 	type StoredRestartReport,
+	type RestartTrigger,
 	type StoredFactory,
 	type StoredFactoryDeletion,
 	type StoredFactoryHold,
@@ -773,6 +774,11 @@ export const FACTORY_RESTARTS_TABLE_SQL = `
  * time for automatic **Restart** runs. Kept additive (no `user_version` bump) like
  * `factory_run_indexes`: never created on read-only paths, created inside the settlement write
  * transaction when recording a pending restart.
+ *
+ * `restart_id` intentionally omits a SQL foreign key to `factory_restarts`: both rows are inserted
+ * in the same settlement transaction, nothing deletes restart rows, and `restartReportFromStored`
+ * cross-checks `restart_id`, `factory_id`, `input_id`, and `from_attempt_id`. Omitting the FK keeps
+ * corruption tests that drop `factory_restarts` failing cleanly with `MISSING_RESTART_TABLE_ERROR`.
  */
 export const FACTORY_RESTART_REPORTS_TABLE_SQL = `
 	CREATE TABLE IF NOT EXISTS factory_restart_reports (
@@ -1771,6 +1777,10 @@ export function selectRestartReportRow(db: DatabaseSync, restartId: string): Sto
 	return raw === undefined ? undefined : validateRestartReportRow(decodeStoredRestartReportRow(raw));
 }
 
+export function restartTriggerOutcome(trigger: RestartTrigger): "blocked" | "failed" {
+	return trigger === "run_blocked" ? "blocked" : "failed";
+}
+
 export function restartReportFromStored(restart: StoredRestart, row: StoredRestartReport): PreviousRunReport {
 	if (
 		row.restart_id !== restart.restart_id
@@ -1786,11 +1796,79 @@ export function restartReportFromStored(restart: StoredRestart, row: StoredResta
 		max_restarts: restart.max_restarts,
 		from_attempt_id: row.from_attempt_id,
 		from_task_id: row.from_task_id,
-		outcome: restart.trigger === "run_blocked" ? "blocked" : "failed",
+		outcome: restartTriggerOutcome(restart.trigger),
 		truncated: row.truncated === 1,
 		report_text: row.report_text,
 		report_digest: row.report_digest,
 	}, "stored previous_run_report");
+}
+
+export type RestartReportLookup =
+	| { kind: "none" }
+	| { kind: "ok"; restart: StoredRestart; report: PreviousRunReport; fromTaskId?: string }
+	| { kind: "missing_saved"; restart: StoredRestart; fromTaskId?: string }
+	| { kind: "corrupt_saved"; restart: StoredRestart; fromTaskId?: string; reason: string };
+
+/**
+ * Look up the restart record (and its validated saved report, if any) associated with either a
+ * pending automatic restart or a manual retry of an unreleased restarted launch. Never throws for
+ * a corrupt saved report row—callers decide whether to fail closed (automatic restart) or proceed
+ * with an explicit unavailable-report notice (human-confirmed manual retry).
+ */
+export function lookupRestartReportForAttemptLaunch(
+	db: DatabaseSync,
+	factoryId: string,
+	inputId: string,
+	version: SchemaVer,
+	options: {
+		pendingRestart?: StoredRestart;
+		retryPriorAttemptId?: string;
+		attempts?: ReadonlyArray<{ attempt_id: string; state: string; task_id: string }>;
+	},
+): RestartReportLookup {
+	let restart: StoredRestart | undefined;
+	let fromTaskId: string | undefined;
+	if (options.pendingRestart) {
+		restart = options.pendingRestart;
+		fromTaskId = options.attempts?.find(a => a.attempt_id === restart!.from_attempt_id)?.task_id;
+	} else {
+		if (!options.retryPriorAttemptId || !options.attempts?.length || version < FACTORY_STORAGE_VERSION) {
+			return { kind: "none" };
+		}
+		const attempts = options.attempts;
+		let lastSettledIdx = -1;
+		for (let i = 0; i < attempts.length; i++) {
+			if (attempts[i]!.state === "settled") lastSettledIdx = i;
+		}
+		if (lastSettledIdx < 0) return { kind: "none" };
+		const lastSettled = attempts[lastSettledIdx]!;
+		const restartRows = selectRestartRows(db, factoryId, version).filter(row => row.input_id === inputId);
+		const matched = restartRows.find(row => row.state === "launched" && row.from_attempt_id === lastSettled.attempt_id);
+		if (!matched || !matched.launched_attempt_id) return { kind: "none" };
+		const launchedIdx = attempts.findIndex(a => a.attempt_id === matched.launched_attempt_id);
+		const priorIdx = attempts.findIndex(a => a.attempt_id === options.retryPriorAttemptId);
+		if (launchedIdx <= lastSettledIdx || priorIdx < launchedIdx) return { kind: "none" };
+		restart = matched;
+		fromTaskId = lastSettled.task_id;
+	}
+	try {
+		const row = selectRestartReportRow(db, restart.restart_id);
+		if (!row) {
+			return { kind: "missing_saved", restart, ...(fromTaskId ? { fromTaskId } : {}) };
+		}
+		const report = restartReportFromStored(restart, row);
+		if (fromTaskId && report.from_task_id !== fromTaskId) {
+			throw new Error(`Restart report ${row.restart_id} task_id does not match attempt ${restart.from_attempt_id}`);
+		}
+		return { kind: "ok", restart, report, fromTaskId: fromTaskId ?? report.from_task_id };
+	} catch (error) {
+		return {
+			kind: "corrupt_saved",
+			restart,
+			...(fromTaskId ? { fromTaskId } : {}),
+			reason: error instanceof Error ? error.message : String(error),
+		};
+	}
 }
 
 /**
@@ -1808,38 +1886,14 @@ export function selectRestartReportForAttemptLaunch(
 		attempts?: ReadonlyArray<{ attempt_id: string; state: string; task_id: string }>;
 	},
 ): { restart: StoredRestart; report?: PreviousRunReport; fromTaskId?: string } | undefined {
-	if (options.pendingRestart) {
-		const restart = options.pendingRestart;
-		const row = selectRestartReportRow(db, restart.restart_id);
-		const report = row ? restartReportFromStored(restart, row) : undefined;
-		const fromAttempt = options.attempts?.find(a => a.attempt_id === restart.from_attempt_id);
-		if (report && fromAttempt && fromAttempt.task_id !== report.from_task_id) {
-			throw new Error(`Restart report ${row!.restart_id} task_id does not match attempt ${restart.from_attempt_id}`);
-		}
-		return { restart, ...(report ? { report } : {}), ...(fromAttempt ? { fromTaskId: fromAttempt.task_id } : {}) };
-	}
-	if (!options.retryPriorAttemptId || !options.attempts?.length || version < FACTORY_STORAGE_VERSION) {
-		return undefined;
-	}
-	const attempts = options.attempts;
-	let lastSettledIdx = -1;
-	for (let i = 0; i < attempts.length; i++) {
-		if (attempts[i]!.state === "settled") lastSettledIdx = i;
-	}
-	if (lastSettledIdx < 0) return undefined;
-	const lastSettled = attempts[lastSettledIdx]!;
-	const restartRows = selectRestartRows(db, factoryId, version).filter(row => row.input_id === inputId);
-	const restart = restartRows.find(row => row.state === "launched" && row.from_attempt_id === lastSettled.attempt_id);
-	if (!restart || !restart.launched_attempt_id) return undefined;
-	const launchedIdx = attempts.findIndex(a => a.attempt_id === restart.launched_attempt_id);
-	const priorIdx = attempts.findIndex(a => a.attempt_id === options.retryPriorAttemptId);
-	if (launchedIdx <= lastSettledIdx || priorIdx < launchedIdx) return undefined;
-	const row = selectRestartReportRow(db, restart.restart_id);
-	const report = row ? restartReportFromStored(restart, row) : undefined;
-	if (report && report.from_task_id !== lastSettled.task_id) {
-		throw new Error(`Restart report ${row!.restart_id} task_id does not match settled attempt ${lastSettled.attempt_id}`);
-	}
-	return { restart, ...(report ? { report } : {}), fromTaskId: lastSettled.task_id };
+	const lookup = lookupRestartReportForAttemptLaunch(db, factoryId, inputId, version, options);
+	if (lookup.kind === "none") return undefined;
+	if (lookup.kind === "corrupt_saved") throw new Error(lookup.reason);
+	return {
+		restart: lookup.restart,
+		...(lookup.kind === "ok" ? { report: lookup.report } : {}),
+		...(lookup.fromTaskId ? { fromTaskId: lookup.fromTaskId } : {}),
+	};
 }
 
 const DELETION_TABLE_COLUMNS = [
