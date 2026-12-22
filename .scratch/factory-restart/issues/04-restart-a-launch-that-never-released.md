@@ -18,3 +18,7 @@
 ## Notes from ticket 02's review
 
 - Reuse ticket 02's handling of mixed chains of unreleased and restarted attempts (retry gate in `factory/launch.ts`, evidence evaluator in `bootstrap/factory-evidence.ts`) and test the automatic relaunch over the same chains. Ticket 02's review proved non-release only by takeover, not by the same session's settle.
+
+## Notes from ticket 03's review
+
+- An automatic relaunch of an unreleased restart must not reuse the manual retry's "Previous run report unavailable" notice: automatic restarts never launch without the report. It takes the same path as a manual retry, so it must not loop on, or hide, an unavailable report.

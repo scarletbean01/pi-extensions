@@ -18,3 +18,7 @@
 
 - Until this ticket lands, a pending restart cannot be discarded ("input is settled; launch may have started"), so one that cannot launch blocks the queue.
 - The viewer shows "Finished and settled." and a "Failed run ... requires operator review" item beside `is_final: false`.
+
+## Notes from ticket 03's review
+
+- Predates restarts, found in ticket 03's review: the viewer scrubs a dependent node's cause text only with that node's own artifacts, so an upstream artifact path can show (`factory/viewer/output.ts`).
