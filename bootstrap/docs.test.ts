@@ -935,6 +935,8 @@ test("/bootsteer registration, help, cross-surface docs, and both Host backends 
 	const help = command.description ?? "";
 	for (const syntax of [
 		"/bootsteer [task_id] <node_id> <instruction>",
+		"/bootsteer [task_id] @all <instruction>",
+		"/bootsteer [task_id] @persona:<name> <instruction>",
 		"/bootsteer list [task_id] [node_id]",
 		"/bootsteer cancel [task_id] [note_id]",
 	]) assert.ok(help.includes(syntax), `/bootsteer help must include ${syntax}`);

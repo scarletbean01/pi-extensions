@@ -344,6 +344,10 @@ _Avoid_: Delivered, acknowledged
 A human-authored runtime instruction attached to one **Agent** **Node** (or a **Delegate node** between attempts when its **Harness adapter** declares `steering_notes`) in an active **Run** that guides execution within that node's existing assignment, write scope, and **Risk lane** rules without modifying any **Factory definition version**. It is recorded pending, may be cancelled before claim, is consumed once by an active or next **Attempt**, and never revives a finished attempt.
 _Avoid_: Comment, directive, prompt patch
 
+**Broadcast**:
+One human instruction sent as a separate **Steering note** to each **Node** of one **Run** that can receive it at the moment of sending: either all of them or those of one **Persona**. Nodes that appear later do not get it.
+_Avoid_: Group note (there is no shared note), standing instruction, constraint
+
 **Risk lane**:
 A deterministic classification (`contained`, `wide`, or `closed`) of a decision attempt's approval requirement derived strictly from project `.pi/bootstrap.json` `"lanes"` globs and repository snapshots of the loop body's changed paths (`<reviewer>.1.lane-before.json` against `<reviewer>.<n>.lane-after.json`). Most restrictive lane wins (`contained` < `wide` < `closed`), unmatched paths and unknown change scopes fail closed to at least `wide`, models never assign a lane, and `closed` requires a recorded human approval choice for that attempt (or settles `blocked` when the decision node cannot request human approval).
 _Avoid_: Trust level, self-declared risk
