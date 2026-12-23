@@ -4849,3 +4849,77 @@ test("direct run planning rejects restart with a clear message", async t => {
 		/restart applies only to factory definitions/i,
 	);
 });
+
+test("discard of pending launch_not_released restart reports remaining_restarts for replaced earlier restart", async t => {
+	const f = restartFixture(t);
+	const fac = f.publish("discard-nr-replaced-rem", { ...f.draft, restart: { max_restarts: 3 } });
+	const auth = f.makeAuthority("dnr-rr");
+	f.open()({ action: "resume", factory_id: fac.factory_id, authority: auth });
+	const inp = f.open()({ action: "submit", factory_id: fac.factory_id, reference: "dnr-in", brief: "Work", authority: auth });
+
+	// Run 1 fails & settles -> restart 1/3 pending -> launches run 2
+	const run1 = await f.open()({ action: "launch", factory_id: fac.factory_id, authority: auth });
+	await f.runWorkers(run1.task_id, { builder: { status: "failure", summary: "f1" } });
+	await f.open()({ action: "settle_run", factory_id: fac.factory_id, authority: auth });
+
+	// Run 2 fails before release -> restart 2/3 pending (launch_not_released)
+	const bad = () => f.open({ atLaunchCommit: p => { if (p === "release_before_commit") throw new Error("boom"); } });
+	const settle = async () => {
+		f.markLatestAttemptExited(fac.factory_id);
+		return f.open()({ action: "settle_run", factory_id: fac.factory_id, authority: auth });
+	};
+	await assert.rejects(() => bad()({ action: "launch", factory_id: fac.factory_id, input_id: inp.input_id, authority: auth }), /boom/);
+	const s2 = await settle();
+	assert.equal(s2.restart_pending?.restart_seq, 2);
+	assert.equal(s2.restart_pending?.trigger, "launch_not_released");
+
+	// Corrupt saved report so manual retry replaces restart 2/3 (marking it discarded);
+	// that manual retry also fails before release.
+	const db = new DatabaseSync(f.dbPath);
+	const savedReports = db.prepare("SELECT restart_id, report_text FROM factory_restart_reports").all() as Array<{ restart_id: string; report_text: string }>;
+	db.prepare("UPDATE factory_restart_reports SET report_text = 'tampered'").run();
+	db.close();
+	const prior2 = f.open()({ action: "inspect", factory_id: fac.factory_id }).attempts.at(-1)!;
+	await assert.rejects(() => bad()({
+		action: "retry_launch",
+		factory_id: fac.factory_id,
+		input_id: inp.input_id,
+		previous_attempt_id: prior2.attempt_id,
+		confirmed: true,
+		authority: auth,
+	}), /boom/);
+
+	// Restore saved report and settle run 3 -> restart 3/3 pending (launch_not_released)
+	const db2 = new DatabaseSync(f.dbPath);
+	for (const r of savedReports) {
+		db2.prepare("UPDATE factory_restart_reports SET report_text = ? WHERE restart_id = ?").run(r.report_text, r.restart_id);
+	}
+	db2.close();
+	const s3 = await settle();
+	assert.equal(s3.restart_pending?.restart_seq, 3);
+	assert.equal(s3.restart_pending?.trigger, "launch_not_released");
+
+	const discarded = await f.open()({
+		action: "discard",
+		factory_id: fac.factory_id,
+		input_id: inp.input_id,
+		authority: auth,
+		confirm: async () => true,
+	});
+	assert.equal(discarded.disposition, "settled");
+	assert.equal(discarded.restart_called_off, true);
+	assert.equal(discarded.restarts?.length, 3);
+	assert.equal(discarded.restarts?.[0]?.state, "launched");
+	assert.equal(discarded.restarts?.[0]?.remaining_restarts, 2);
+	assert.equal(discarded.restarts?.[1]?.state, "discarded");
+	assert.equal(discarded.restarts?.[1]?.remaining_restarts, 1, "launch_not_released discard result must report 1 remaining for replaced restart 2/3");
+	assert.equal(discarded.restarts?.[2]?.state, "discarded");
+	assert.equal(discarded.restarts?.[2]?.remaining_restarts, 0);
+
+	const receipt = f.open()({ action: "receipt", factory_id: fac.factory_id, reference: "dnr-in" });
+	assert.deepEqual(receipt.restarts?.map(r => [r.restart_seq, r.state, r.remaining_restarts]), [
+		[1, "launched", 2],
+		[2, "discarded", 1],
+		[3, "discarded", 0],
+	]);
+});
