@@ -470,7 +470,7 @@ export default function (pi: ExtensionAPI) {
 			reference: Type.Optional(Type.String({ minLength: 1, description: "Literal submission reference for receipt recovery; pass either reference or input_id." })),
 			input_id: Type.Optional(Type.String({ minLength: 1, description: "Accepted input ID for receipt recovery; pass either reference or input_id." })),
 			version: Type.Optional(Type.String({ pattern: "^v[1-9][0-9]*$", description: "inspect only: retained version instead of current; changes no bindings." })),
-			open: Type.Optional(Type.Boolean({ description: "queue only: when true, show only unfinished inputs (queued, launching, running, or needing attention)." })),
+			open: Type.Optional(Type.Boolean({ description: "queue only: true shows unfinished inputs (queued, launching, running, settled with pending restart, or uncertain)." })),
 		}, { additionalProperties: false }),
 		async execute(_id, params) {
 			try {
@@ -1170,7 +1170,7 @@ export default function (pi: ExtensionAPI) {
 					const attempt = before.attempts.find(item => item.attempt_id === previousAttemptId && item.input_id === inputId);
 					if (!attempt?.retry_eligibility?.eligible) throw new Error(attempt?.retry_eligibility?.reason ?? "Exact attempt is not eligible for retry");
 					const target = factory({ action: "publication_target", factory_id: factoryId });
-					const replaceNote = attempt.retry_eligibility.reason?.includes("will replace it")
+					const replaceNote = attempt.retry_eligibility.replaces_pending_restart
 						? " This replaces the unreadable pending restart (marked discarded; it still counts toward max_restarts) and launches with an unavailable-report notice."
 						: "";
 					const confirmed = await ctx.ui.confirm("Retry proven unreleased launch?", `Factory ${target.name} (${factoryId}), input ${inputId}, prior attempt ${previousAttemptId}. This keeps the same accepted brief, bound version and FIFO position; it creates a new attempt and request. Both holds are transferred atomically. Only durable proof of non-release is retryable.${replaceNote}`);

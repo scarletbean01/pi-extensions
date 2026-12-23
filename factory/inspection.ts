@@ -2098,6 +2098,7 @@ export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: 
 							...att,
 							retry_eligibility: {
 								eligible: true,
+								replaces_pending_restart: true,
 								reason: `automatic restart ${pendingForAtt.restart_id} (${pendingForAtt.restart_seq}/${pendingForAtt.max_restarts}) cannot launch because previous run report is unavailable (${restartReportError}); confirmed manual /factory retry will replace it with an unavailable-report notice`,
 							},
 						};

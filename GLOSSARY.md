@@ -63,7 +63,7 @@ A human-confirmed command that turns an external issue, pull request, or failed 
 _Avoid_: Import, sync, webhook ingestion
 
 **Factory export**:
-A human-confirmed command that sends a settled **Factory input**'s evidence to the code host, attached to the pull request its run recorded.
+A human-confirmed command that sends a finally settled or cleared **Factory input**'s evidence to the code host, attached to the pull request its run recorded.
 _Avoid_: Publish, deploy, push
 
 **Launch attempt**:

@@ -74,7 +74,8 @@ sqlite3 "$TMP_DMG/factories.sqlite" "UPDATE factory_deletions SET record_digest 
 
 ## 6. Older-build and v12 read-only checks
 
-- [ ] **v13 refusal by v12-era build (if available):** If a v12-era checkout is available, point it read-only at a copy of the v13 `"$TMP_STORE/factories.sqlite"` (written by `resume`/`publish`/`delete` on the new build). Verify the older build checks the version first and refuses to open the database with an unsupported-storage-version error (`Unsupported factory storage version 13` in operations, `Unsupported factory storage version (main=13, ...)` in the evidence reader, or HTTP `503` `Evidence unavailable` in an old viewer) rather than showing `alpha` as active.
+- [ ] **v17 refusal by v12-era build (if available):** If a v12-era checkout is available, point it read-only at a copy of the v17 `"$TMP_STORE/factories.sqlite"` (written by `resume`/`publish`/`delete` on the new build). Verify the older build checks the version first and refuses to open the database with an unsupported-storage-version error (`Unsupported factory storage version 17` in operations, `Unsupported factory storage version (main=17, ...)` in the evidence reader, or HTTP `503` `Evidence unavailable` in an old viewer) rather than showing `alpha` as active.
+- [ ] **Pending Restart refuses deletion:** While an input has a pending **Restart**, verify `/factory delete` refuses and names the pending Restart (call it off first with `/factory discard <factory-id> <input-id>`, or let it run and settle).
 - [ ] **Read-only v12 preservation:** Create a v12 copy using the same downgrade the automated tests use, then point `/factory inspect`, `/factory list`, and the web viewer at `$TMP_V12`:
 
 ```sh

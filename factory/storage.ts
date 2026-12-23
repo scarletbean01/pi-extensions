@@ -393,7 +393,7 @@ export interface AttemptSummary {
 	updated_at: string;
 	uncertainty?: string[];
 	non_release_proof?: { status: "proven" | "not_proven"; reason: string };
-	retry_eligibility?: { eligible: boolean; reason: string };
+	retry_eligibility?: { eligible: boolean; reason: string; replaces_pending_restart?: boolean };
 	/** For the attempt holding capacity: whether an operator may clear the hold, what is missing or contradictory, and the exact action. */
 	clearance_eligibility?: ClearanceEligibility;
 	/** Set once an operator cleared the hold; separate from `settlement`, which keeps what the evidence said about execution. */

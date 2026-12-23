@@ -1,6 +1,6 @@
 /** Shared measured dispatcher schema baseline constants used by tools.test.ts and docs.test.ts. */
-export const DISPATCHER_SCHEMA_CHARS = 25_110;
-export const DISPATCHER_SCHEMA_BYTES = 25_116;
+export const DISPATCHER_SCHEMA_CHARS = 25_122;
+export const DISPATCHER_SCHEMA_BYTES = 25_128;
 export const DISPATCHER_SCHEMA_BASE_CHARS = 24_678;
 export const DISPATCHER_SCHEMA_BUDGET_SLACK = 450;
 export const DISPATCHER_SCHEMA_BUDGET = DISPATCHER_SCHEMA_BASE_CHARS + DISPATCHER_SCHEMA_BUDGET_SLACK;

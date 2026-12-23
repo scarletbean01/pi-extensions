@@ -166,7 +166,7 @@ Establishes exclusive local management authority for the active Pi session incar
 
 1. Displays a stable `reference` (`sub-<uuid>` if omitted) **before** opening the editor and before committing.
 2. Opens a raw plain-text editor (`RawBriefEditor` in TUI mode, `ctx.ui.editor` in RPC mode) that preserves multiline text, CRLF/CR/LF endings, tabs, leading/trailing whitespace, and control characters verbatim. File or issue references in the brief stay literal text.
-3. Validates limits: **16 KiB UTF-8 (16,384 bytes)** per brief and **32 queued inputs** per factory (`queued`, `blocked`, `retryable`).
+3. Validates limits: **16 KiB UTF-8 (16,384 bytes)** per brief and **32 queued inputs** per factory (`queued`, `blocked`, `retryable`, a `settled` input with a pending **Restart**, and a `launching` input whose latest attempt is `reserved`, `failed_before_release`, or `proven_not_released`).
 4. Commits an immutable receipt binding `input_id`, `reference`, `queue_position`, `brief`, and the `current_version` at the commit instant.
    - **Identical retry:** reusing the same `reference` with the exact same brief returns the original receipt and current disposition without consuming queue capacity or rebinding.
    - **Conflicting retry:** reusing the same `reference` with a different brief is rejected.

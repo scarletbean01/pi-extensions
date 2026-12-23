@@ -3613,6 +3613,7 @@ test("fr-04 fix S5: confirmed manual retry atomically replaces a pending launch_
 	assert.equal(view.head_status.eligible, false);
 	assert.equal(view.head_status.blocking_kind, "uncertain");
 	assert.equal(prior.retry_eligibility?.eligible, true);
+	assert.equal(prior.retry_eligibility?.replaces_pending_restart, true);
 	assert.match(prior.retry_eligibility?.reason ?? "", /will replace it with an unavailable-report notice/i);
 
 	await assert.rejects(() => f.open()({ action: "launch", factory_id: fac.factory_id, input_id: inp.input_id, authority: auth }), /Restart refused:/i);
@@ -3644,6 +3645,106 @@ test("fr-04 fix S5: confirmed manual retry atomically replaces a pending launch_
 		attempt_id: entry.attempt_id!,
 	});
 	assert.match(taskIn.brief.previous_run_report?.report_text ?? "", /Previous run report unavailable/i);
+});
+
+test("fr-07 fix N5: /factory retry confirm dialog warns when replacing an unreadable pending restart", async t => {
+	const f = serviceFixture(t, ["builder"]);
+	const stateDir = join(f.root, "state");
+	const factoryStateDir = join(f.root, "factory-state");
+	mkdirSync(stateDir, { recursive: true });
+	mkdirSync(factoryStateDir, { recursive: true });
+	const dbPath = join(factoryStateDir, "factories.sqlite");
+	const coordPath = join(f.root, "factory-coordination.sqlite");
+	const open = (overrides?: { atLaunchCommit?: (phase: string) => void }) =>
+		factoryOperations(dbPath, f.service, {
+			coordinationPath: coordPath,
+			...(overrides?.atLaunchCommit ? { atLaunchCommit: overrides.atLaunchCommit as any } : {}),
+		});
+	const draft = {
+		topology: "chain",
+		task: "Restart dialog fixture",
+		project_cwd: f.cwd,
+		restart: { max_restarts: 2 },
+		agents: [{ name: "builder", sub_task: "Build the requested change" }],
+	};
+	const fac = open()({ action: "publish", name: "fr07-n5", draft, sessionModel: MODEL });
+	let auth = createManagerAuthority({ pi_session_id: "n5-0", pi_session_file: join(f.root, "n5-0.jsonl"), pid: 999999911 });
+	open()({ action: "resume", factory_id: fac.factory_id, authority: auth });
+	const inp = open()({ action: "submit", factory_id: fac.factory_id, reference: "in-1", brief: "Work", authority: auth });
+
+	const r1 = await open()({ action: "launch", factory_id: fac.factory_id, authority: auth });
+	const dir1 = join(f.cwd, ".pi", "agent-sessions", r1.task_id);
+	const manifest1 = readJson<BootstrapManifest>(join(dir1, "manifest.json"));
+	for (const entry of manifest1.pane_manifest) {
+		const worker = workerFromConfig(t, join(dir1, `${entry.instance_id}.config.json`), {
+			model: { provider: MODEL.provider, id: MODEL.id },
+		});
+		await worker.start();
+		await worker.beforeStart();
+		await worker.complete({ status: "failure", summary: "R1_FAIL", detail: "R1 failed" });
+	}
+	await open()({ action: "settle_run", factory_id: fac.factory_id, authority: auth });
+
+	const bad = open({ atLaunchCommit: p => { if (p === "release_before_commit") throw new Error("r2 fail"); } });
+	await assert.rejects(() => bad({ action: "launch", factory_id: fac.factory_id, input_id: inp.input_id, authority: auth }), /r2 fail/);
+	const inc = (new DatabaseSync(dbPath, { readOnly: true }).prepare("SELECT incarnation_id FROM factory_managers WHERE factory_id = ?").get(fac.factory_id) as { incarnation_id: string }).incarnation_id;
+	const lastAtt = open()({ action: "inspect", factory_id: fac.factory_id }).attempts.at(-1)!;
+	const dir2 = join(f.cwd, ".pi", "agent-sessions", lastAtt.task_id);
+	for (const name of readdirSync(dir2).filter(n => n.endsWith(".ready.json"))) {
+		const p = join(dir2, name);
+		writeFileSync(p, JSON.stringify({ ...readJson<Record<string, unknown>>(p), pid: 999999800 }));
+	}
+	revokeManagerAuthority(auth);
+	auth = createManagerAuthority({ pi_session_id: "n5-1", pi_session_file: join(f.root, "n5-1.jsonl") });
+	open()({ action: "takeover", factory_id: fac.factory_id, authority: auth, confirmed_manager_incarnation_id: inc });
+
+	const db = new DatabaseSync(dbPath);
+	db.prepare("UPDATE factory_restart_reports SET report_text = 'tampered'").run();
+	db.close();
+
+	const view = open()({ action: "inspect", factory_id: fac.factory_id });
+	const prior = view.attempts.at(-1)!;
+	assert.equal(prior.retry_eligibility?.eligible, true);
+	assert.equal(prior.retry_eligibility?.replaces_pending_restart, true);
+
+	const prevStateDir = process.env.PI_BOOTSTRAP_STATE_DIR;
+	const prevFactoryDir = process.env.PI_FACTORY_STATE_DIR;
+	const prevCoordDir = process.env.PI_FACTORY_COORDINATION_DIR;
+	process.env.PI_BOOTSTRAP_STATE_DIR = stateDir;
+	process.env.PI_FACTORY_STATE_DIR = factoryStateDir;
+	process.env.PI_FACTORY_COORDINATION_DIR = f.root;
+	t.after(() => {
+		if (prevStateDir === undefined) delete process.env.PI_BOOTSTRAP_STATE_DIR; else process.env.PI_BOOTSTRAP_STATE_DIR = prevStateDir;
+		if (prevFactoryDir === undefined) delete process.env.PI_FACTORY_STATE_DIR; else process.env.PI_FACTORY_STATE_DIR = prevFactoryDir;
+		if (prevCoordDir === undefined) delete process.env.PI_FACTORY_COORDINATION_DIR; else process.env.PI_FACTORY_COORDINATION_DIR = prevCoordDir;
+	});
+
+	const { default: registerBootstrap } = await import("../bootstrap.ts");
+	const commands = new Map<string, { handler: Function }>();
+	registerBootstrap({
+		registerTool: () => {},
+		registerCommand: (name: string, cmd: any) => commands.set(name, cmd),
+		on: () => {},
+		sendMessage: () => {},
+		exec: f.exec,
+	} as any);
+
+	const dialogs: Array<{ title: string; message: string }> = [];
+	const ctx = {
+		hasUI: true,
+		cwd: f.cwd,
+		ui: {
+			notify: () => {},
+			confirm: async (title: string, message: string) => {
+				dialogs.push({ title, message });
+				return false;
+			},
+		},
+		sessionManager: { getSessionId: () => "n5-1", getSessionFile: () => join(f.root, "n5-1.jsonl") },
+	};
+	await commands.get("factory")!.handler(`retry ${fac.factory_id} ${inp.input_id} ${prior.attempt_id}`, ctx);
+	assert.equal(dialogs.length, 1);
+	assert.match(dialogs[0]!.message, /replaces the unreadable pending restart.*marked discarded.*still counts toward max_restarts/i);
 });
 
 test("fr-04 fix T2 & T5: onBeforeReleaseError proves and restarts directly, surfaces restart_exhausted, and savepoint preserves failure record if planning throws", async t => {
