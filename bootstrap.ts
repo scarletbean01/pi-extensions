@@ -746,7 +746,7 @@ export default function (pi: ExtensionAPI) {
 	const invalidateCompletionCache = () => { completionCache = undefined; };
 
 	pi.registerCommand("factory", {
-		description: "Discover, inspect, publish, update or restore versions, explicitly resume management, submit plain-text briefs, launch the FIFO head, cancel a run, settle a finished one or clear an uncertain hold, or recover receipts for a software factory",
+		description: "Discover, inspect, publish, update or restore versions, explicitly resume management, submit plain-text briefs, launch the FIFO head, retry an unreleased launch, discard an unstarted input or pending restart, cancel a run, settle a finished one or clear an uncertain hold, record post-settlement outcomes, view metrics, or recover receipts for a software factory",
 		getArgumentCompletions: prefix => {
 			const spaceIdx = prefix.indexOf(" ");
 			if (spaceIdx === -1) {
@@ -1170,7 +1170,10 @@ export default function (pi: ExtensionAPI) {
 					const attempt = before.attempts.find(item => item.attempt_id === previousAttemptId && item.input_id === inputId);
 					if (!attempt?.retry_eligibility?.eligible) throw new Error(attempt?.retry_eligibility?.reason ?? "Exact attempt is not eligible for retry");
 					const target = factory({ action: "publication_target", factory_id: factoryId });
-					const confirmed = await ctx.ui.confirm("Retry proven unreleased launch?", `Factory ${target.name} (${factoryId}), input ${inputId}, prior attempt ${previousAttemptId}. This keeps the same accepted brief, bound version and FIFO position; it creates a new attempt and request. Both holds are transferred atomically. Only durable proof of non-release is retryable.`);
+					const replaceNote = attempt.retry_eligibility.reason?.includes("will replace it")
+						? " This replaces the unreadable pending restart (marked discarded; it still counts toward max_restarts) and launches with an unavailable-report notice."
+						: "";
+					const confirmed = await ctx.ui.confirm("Retry proven unreleased launch?", `Factory ${target.name} (${factoryId}), input ${inputId}, prior attempt ${previousAttemptId}. This keeps the same accepted brief, bound version and FIFO position; it creates a new attempt and request. Both holds are transferred atomically. Only durable proof of non-release is retryable.${replaceNote}`);
 					if (!confirmed) return;
 					assertLiveAuthority(ctx, authority, capturedBinding);
 					const after = factory({ action: "inspect", factory_id: factoryId });

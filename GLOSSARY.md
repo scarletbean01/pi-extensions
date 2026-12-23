@@ -67,11 +67,11 @@ A human-confirmed command that sends a settled **Factory input**'s evidence to t
 _Avoid_: Publish, deploy, push
 
 **Launch attempt**:
-One try to start a run for a factory input. It can end before any node is allowed to execute.
+One try to start a run for a factory input. It can end before any node is allowed to execute. See **Restart** for automatic relaunches (and manual `/factory retry` when restarts are off, exhausted, skipped, or replacing an unreadable pending restart).
 _Avoid_: Node attempt, run retry
 
 **Restart**:
-A new **Run** that the factory launches on its own after a **Launch attempt** failed before release, or after a settled run ended failed or blocked. It runs the whole plan again, knowing what the previous run reported, and works on the checkout as that run left it. Calling off a pending **Restart** with `/factory discard` keeps the earlier runs' records intact (leaving a settled input's `settled` disposition intact, or for a pending `launch_not_released` restart releasing its `failed_before_release` holds and retiring `coord.managed_runs` for every verified `proven_not_released` attempt, returning the input to `settled` when an earlier settled run exists or marking it `discarded` otherwise) so nothing relaunches it and the queue moves on.
+A new **Run** that the factory launches on its own after a **Launch attempt** failed before release, or after a settled run ended failed or blocked. It runs the whole plan again, knowing what the previous run reported, and works on the checkout as that run left it. Calling off a pending **Restart** with `/factory discard` keeps the earlier runs' records intact (leaving a settled input's `settled` disposition intact, or for a pending `launch_not_released` restart releasing its `failed_before_release` holds and retiring `coord.managed_runs` for every verified `proven_not_released` attempt, returning the input to `settled` when an earlier settled run exists or marking it `discarded` otherwise) so nothing relaunches it and the queue moves on. Replacing an unreadable pending `launch_not_released` restart via confirmed manual `/factory retry` marks that row `discarded` and still counts toward `max_restarts`.
 _Avoid_: Retry (the manual relaunch of an attempt that never released), resume (no earlier node results are reused), revision (inside one run)
 
 **Capacity hold**:
@@ -251,7 +251,7 @@ A software factory a person has permanently retired. It leaves the default listi
 _Avoid_: Purged factory, stopped factory, archived factory
 
 **Discarded input**:
-An accepted input whose receipt is retained permanently but which is removed from launch eligibility after direct human confirmation and commit-time revalidation.
+An accepted input whose receipt is retained permanently but which is removed from launch eligibility after direct human confirmation and commit-time revalidation. Calling off a pending **Restart** with `/factory discard` uses the same confirmation and revalidation while keeping earlier runs' records intact; the input itself becomes `discarded` only when a pending `launch_not_released` restart had no earlier settled run (otherwise it stays or returns to `settled`).
 _Avoid_: Deleted input, cancelled run
 
 **Execution handle**:
@@ -259,7 +259,7 @@ The durable record a **Node runner** publishes before starting work so cancellat
 _Avoid_: Pidfile, pgid record, job handle
 
 **Settlement**:
-Reliable evidence that no original **Attempt**, revision, in-flight local process, or external job of a **Run** can still act, tracked across local execution and external/remote axes. **Settlement** (or proof that a launch never released) is what frees a factory's **Capacity holds**.
+Reliable evidence that no original **Attempt**, revision, in-flight local process, or external job of a **Run** can still act, tracked across local execution and external/remote axes. **Settlement** (or proof that a launch never released) is what frees a factory's **Capacity holds**. When **Restart** is enabled, settling a failed or blocked run (or proving a launch never released) ends that **Run** or **Launch attempt**, not necessarily the **Factory input**.
 _Avoid_: Done, finished, closed
 
 **Operator clearance**:
@@ -306,7 +306,7 @@ _Avoid_: Driver, adapter, runtime
 Whether a run's node terminals are closed. Independent of settlement and of the run's outcome.
 
 **Attention item**:
-One thing that needs the operator's eyes or a decision: a blocked queue head, a pending **Direction request**, a **Constraint proposal** awaiting review, a failed or partial **Attempt**, or evidence that cannot be confirmed. Each is shown with who must act.
+One thing that needs the operator's eyes or a decision: a blocked queue head, a pending **Direction request**, a **Constraint proposal** awaiting review, a pending **Restart**, a used-up **Restart** limit, a failed or partial **Attempt**, or evidence that cannot be confirmed. Each is shown with who must act.
 _Avoid_: Alert, notification, issue
 
 **Outstanding attention**:

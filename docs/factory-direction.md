@@ -1,7 +1,7 @@
 # Human direction requests
 
 ## Storage
-Current factory storage is SQLite `user_version = 11`. The v10 → v11 migration preserves requests, responses, and approval bindings and adds storage for exhaustion answers. Read-only commands don't migrate; workers don't run DDL. Explicitly resume or take over management to upgrade an older factory.
+Exhaustion storage was added in SQLite `user_version = 11` (current factory storage is v17; see [factory-guide.md section 10](factory-guide.md#10-automatic-restarts-sqlite-storage-v17)). The v10 → v11 migration preserves requests, responses, and approval bindings and adds storage for exhaustion answers. Read-only commands don't migrate; workers don't run DDL. Explicitly resume or take over management to upgrade an older factory.
 
 ## Opting in
 A definition opts a node in with `intervention: { choices: [{ choice_id, label }...], required?: [choice_id...] }`. Publication validates it and names the node and setting on failure; inspection shows it under `node_policies.<node>.intervention`. Only a factory-managed run's worker receives the `bootstrap_request_direction` tool, and the factory re-validates the node's opt-in against the attempt's bound definition version, never against what the worker claims.
