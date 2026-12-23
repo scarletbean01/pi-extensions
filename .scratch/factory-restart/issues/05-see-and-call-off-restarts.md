@@ -4,15 +4,15 @@
 
 **Blocked by:** 02
 
-**Status:** ready-for-agent
+**Status:** done (19b268b; CLEAN after three review rounds by Claude Opus 5.6. Typecheck clean; deterministic suite 2667 pass, 0 fail, 4 opt-in or missing-capability skips)
 
-- [ ] The receipt lists every run of an input and why each restart happened.
-- [ ] Inspect, the queue view and attention items show a pending restart and how many remain, including in the web viewer.
-- [ ] The operator is told when a restart launches and when the limit is used up.
-- [ ] `/factory discard` calls off a pending restart after confirmation, revalidated at commit, keeping the earlier runs' records. Nothing relaunches it afterwards, and the queue moves on.
-- [ ] A pending restart survives a crash, reload and takeover, and is shown from durable records.
-- [ ] The factory docs are updated.
-- [ ] Every doc this ticket makes stale or incomplete is updated in the same change: the factory docs, `bootstrap/README.md`, `bootstrap/HOST.md` where the Host contract is touched, `bootstrap/RELEASE-NOTES.md` and `GLOSSARY.md`.
+- [x] The receipt lists every run of an input and why each restart happened.
+- [x] Inspect, the queue view and attention items show a pending restart and how many remain, including in the web viewer.
+- [x] The operator is told when a restart launches and when the limit is used up.
+- [x] `/factory discard` calls off a pending restart after confirmation, revalidated at commit, keeping the earlier runs' records. Nothing relaunches it afterwards, and the queue moves on.
+- [x] A pending restart survives a crash, reload and takeover, and is shown from durable records.
+- [x] The factory docs are updated.
+- [x] Every doc this ticket makes stale or incomplete is updated in the same change: the factory docs, `bootstrap/README.md`, `bootstrap/HOST.md` where the Host contract is touched, `bootstrap/RELEASE-NOTES.md` and `GLOSSARY.md`.
 
 ## Notes from ticket 02's review
 
