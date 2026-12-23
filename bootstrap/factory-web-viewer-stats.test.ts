@@ -25,7 +25,7 @@ const METRICS = "/api/factories/fac_1/metrics";
 const text = (el: FakeElement) => el.textContent.replace(/\s+/g, " ").trim();
 const tag = (el: FakeElement) => el.tagName.toLowerCase();
 
-async function boot(t: test.TestContext, payload: unknown, search = "?factory=fac_1&view=stats") {
+async function boot(t: test.TestContext, payload: unknown, search = "?factory=fac_1&view=stats", options?: { afterSafe?: (context: any) => void }) {
 	const { root, statePath, coordinationPath } = emptyViewerDb(t);
 	let app!: ReturnType<typeof bootShellApp>;
 	await verifyReadOnlyViewer(
@@ -39,7 +39,7 @@ async function boot(t: test.TestContext, payload: unknown, search = "?factory=fa
 				if (url === "/api/factories") return jsonResp(200, [factory]);
 				if (url === METRICS) return jsonResp(200, payload);
 				return jsonResp(200, {});
-			});
+			}, options);
 			await flushMicrotasks();
 		},
 	);
@@ -369,4 +369,65 @@ test("SF-2 & Nit 1: Evidence summary reads Evidence and auto-opens when only tok
 	}));
 	assert.equal(evidence(withheld).hasAttribute("open"), false, "withheld speed/cost does not auto-open Evidence for token_ledger alone");
 	withheld.dispose();
+});
+
+test("Evidence renders hold and rollback units, Recorded node completions label, and Settled inputs hint", async (t) => {
+	let metricOutcomesHint = "";
+	const app = await boot(t, healthy({
+		metrics: {
+			...healthy().metrics,
+			blocked_head_time: {
+				...duration(15_000, 2, "holds"),
+				id: "blocked_head_time",
+				label: "Blocked-head time",
+				by_kind: {
+					checkout_held: {
+						...duration(15_000, 2, "holds"),
+						id: "blocked_head_time.checkout_held",
+						label: "Blocked head (checkout_held)",
+						kind: "checkout_held",
+					},
+				},
+			},
+			rollbacks_per_bound_version: {
+				id: "rollbacks_per_bound_version",
+				label: "Rollbacks per bound version",
+				available: true,
+				status: "available",
+				value: 1.5,
+				total_rollbacks: 3,
+				run_count: 2,
+				sample_size: 2,
+				sample_unit: "runs",
+				unavailable_count: 0,
+				unavailable_by_reason: {},
+				by_version: {
+					v3: {
+						id: "rollbacks_per_bound_version.v3",
+						label: "Rollbacks (v3)",
+						available: true,
+						status: "available",
+						value: 1.5,
+						total_rollbacks: 3,
+						run_count: 2,
+						sample_size: 2,
+						sample_unit: "runs",
+						unavailable_count: 0,
+						unavailable_by_reason: {},
+					},
+				},
+			},
+		},
+	}), "?factory=fac_1&view=stats", {
+		afterSafe(context) {
+			metricOutcomesHint = context.FactoryViewerSafe.LABELS.metricOutcomes.hint;
+		},
+	});
+	const body = text(evidence(app));
+	assert.match(body, /n=2 holds/, "Evidence duration table names holds");
+	assert.match(body, /total 3, n=2 runs/, "Evidence rollback row names runs");
+	assert.ok(body.includes("Recorded node completions"), "Evidence token ledger labels node completions");
+	assert.ok(!body.includes("Recorded attempts"), "Evidence token ledger drops Recorded attempts label");
+	assert.match(metricOutcomesHint, /^Settled inputs/, `metricOutcomes hint should say Settled inputs, got: ${metricOutcomesHint}`);
+	app.dispose();
 });

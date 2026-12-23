@@ -916,6 +916,17 @@ export function projectFactoryMetrics(
 		else inputsWithUnparsableRelease.add(inputId);
 	}
 
+	const findLatestTerminalAttempt = (attempts: readonly FactoryMetricsAttemptSource[]): FactoryMetricsAttemptSource | undefined => {
+		const terminal = attempts.filter(isTerminalAttempt);
+		if (terminal.length === 0) return undefined;
+		return [...terminal].sort((a, b) => compareTimestampDesc(
+			Date.parse(resolveTerminalTimestamp(a) ?? a.updated_at),
+			Date.parse(resolveTerminalTimestamp(b) ?? b.updated_at),
+			a.attempt_id,
+			b.attempt_id,
+		))[0];
+	};
+
 	// Waiting intervals for blocked-head overlap calculation (excludes discarded inputs and corrupt release timestamps).
 	const waitingIntervals: Array<{ input_id: string; startMs: number; endMs: number }> = [];
 	for (const input of source.queue) {
@@ -927,6 +938,13 @@ export function projectFactoryMetrics(
 		const endMs = releaseMs ?? generatedAtMs;
 		if (endMs > start.ms) {
 			waitingIntervals.push({ input_id: input.input_id, startMs: start.ms, endMs });
+		}
+		if (input.has_pending_restart && releaseMs !== undefined) {
+			const latestTerminal = findLatestTerminalAttempt(attemptsByInput.get(input.input_id) ?? []);
+			const restartStart = latestTerminal ? parseTimestampMs(resolveTerminalTimestamp(latestTerminal)) : undefined;
+			if (restartStart?.ok && generatedAtMs > restartStart.ms) {
+				waitingIntervals.push({ input_id: input.input_id, startMs: restartStart.ms, endMs: generatedAtMs });
+			}
 		}
 	}
 
@@ -972,18 +990,11 @@ export function projectFactoryMetrics(
 			addUnavailable(cycleTimeUnavailable, "not_settled");
 			continue;
 		}
-		const attempts = attemptsByInput.get(input.input_id) ?? [];
-		const terminal = attempts.filter(isTerminalAttempt);
-		if (terminal.length === 0) {
+		const latest = findLatestTerminalAttempt(attemptsByInput.get(input.input_id) ?? []);
+		if (!latest) {
 			addUnavailable(cycleTimeUnavailable, "not_settled");
 			continue;
 		}
-		const latest = [...terminal].sort((a, b) => compareTimestampDesc(
-			Date.parse(resolveTerminalTimestamp(a) ?? a.updated_at),
-			Date.parse(resolveTerminalTimestamp(b) ?? b.updated_at),
-			a.attempt_id,
-			b.attempt_id,
-		))[0];
 		if (latest.uncertainty?.length) {
 			addUnavailable(cycleTimeUnavailable, "uncertain");
 			continue;
@@ -1739,7 +1750,7 @@ function formatTokenLedgerLine(ledger: TokenLedgerSummary): string {
 		`output=${output}`,
 	];
 	const meta = [
-		`recorded=${ledger.recorded_attempts}`,
+		`recorded=${ledger.recorded_attempts} node ${ledger.recorded_attempts === 1 ? "completion" : "completions"}`,
 		unavail || "usage_unavailable=0",
 		...(runsUnavail ? [runsUnavail] : []),
 		...(ledger.command_nodes_skipped > 0 ? [`command_nodes=${ledger.command_nodes_skipped}`] : []),

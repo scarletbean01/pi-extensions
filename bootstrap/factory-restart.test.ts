@@ -397,6 +397,23 @@ test("failed run exhausts limit of 2 after 3 total attempts, then input settles 
 	assert.equal(view.uncertainty.length, 0, view.uncertainty.join("; "));
 	assert.equal(view.queue.find(q => q.input_id === first.input_id)?.has_pending_restart, undefined);
 	assert.equal(view.capacity.queue_used, 0, "input #1 is finally settled and input #2 is now running");
+
+	const { projectFactoryMetrics } = await import("../factory/telemetry.ts");
+	const exhaustMetrics = projectFactoryMetrics(view);
+	const run3Att = view.attempts.find(a => a.task_id === launches[2]!.task_id)!;
+	const run3SettledMs = Date.parse(run3Att.settlement!.settled_at!);
+	assert.equal(exhaustMetrics.metrics.cycle_time.sample_unit, "inputs");
+	assert.equal(exhaustMetrics.metrics.cycle_time.sample_size, 1);
+	assert.equal(exhaustMetrics.metrics.cycle_time.value?.mean_ms, run3SettledMs - Date.parse(first.accepted_at));
+	assert.deepEqual(exhaustMetrics.metrics.cycle_time.unavailable_by_reason, { not_settled: 1 });
+	assert.equal(exhaustMetrics.cycle_time_series.length, 1);
+	assert.equal(exhaustMetrics.cycle_time_series[0]!.settled_at, new Date(run3SettledMs).toISOString());
+	assert.equal(exhaustMetrics.outcomes.settled_count, 1);
+	assert.equal(exhaustMetrics.metrics.exhaustion_rate.denominator, 4, "3 runs of first + running second");
+	assert.equal(exhaustMetrics.metrics.operator_clearance_rate.denominator, 3, "3 terminal runs of first");
+	assert.equal(exhaustMetrics.metrics.first_pass_approval_rate.numerator, 0);
+	assert.equal(exhaustMetrics.metrics.first_pass_approval_rate.denominator, 3);
+	assert.equal(exhaustMetrics.metrics.rollbacks_per_bound_version.run_count, 3);
 });
 
 test("exclusions: succeeded, partial, cancelled, needs_attention, exhaustion request, uncertainty, clearance, and deleted factory never restart", async t => {
@@ -2501,6 +2518,12 @@ test("fr-05: discard calls off a pending restart after confirmation, keeps earli
 	assert.equal(seenTarget.pending_restart?.remaining_restarts, 2);
 	assert.equal(f.open()({ action: "inspect", factory_id: fac.factory_id }).queue[0]?.has_pending_restart, true);
 
+	const { projectFactoryMetrics } = await import("../factory/telemetry.ts");
+	const beforeDiscardMetrics = projectFactoryMetrics(f.open()({ action: "inspect", factory_id: fac.factory_id }));
+	assert.equal(beforeDiscardMetrics.metrics.cycle_time.available, false, "pending restart keeps cycle time unavailable");
+	assert.deepEqual(beforeDiscardMetrics.cycle_time_series, []);
+	assert.equal(beforeDiscardMetrics.outcomes.settled_count, 0);
+
 	// Confirming discard calls off the pending restart, keeps earlier run records intact, and moves the queue on
 	const discarded = await f.open()({
 		action: "discard",
@@ -2514,6 +2537,20 @@ test("fr-05: discard calls off a pending restart after confirmation, keeps earli
 	assert.equal(discarded?.restarts?.length, 1);
 	assert.equal(discarded?.restarts?.[0]?.state, "discarded");
 	assert.equal(discarded?.restarts?.[0]?.remaining_restarts, 0);
+
+	const afterDiscardInspect = f.open()({ action: "inspect", factory_id: fac.factory_id });
+	const run1Att = afterDiscardInspect.attempts.find(a => a.task_id === run1.task_id)!;
+	const run1SettledMs = Date.parse(run1Att.settlement!.settled_at!);
+	const afterDiscardMetrics = projectFactoryMetrics(afterDiscardInspect);
+	assert.equal(afterDiscardMetrics.metrics.cycle_time.sample_unit, "inputs");
+	assert.equal(afterDiscardMetrics.metrics.cycle_time.sample_size, 1);
+	assert.equal(afterDiscardMetrics.metrics.cycle_time.value?.mean_ms, run1SettledMs - Date.parse(in1.accepted_at));
+	assert.deepEqual(afterDiscardMetrics.cycle_time_series, [{
+		input_id: in1.input_id,
+		settled_at: new Date(run1SettledMs).toISOString(),
+		duration_ms: run1SettledMs - Date.parse(in1.accepted_at),
+	}]);
+	assert.equal(afterDiscardMetrics.outcomes.settled_count, 1);
 
 	const receipt = f.open()({ action: "receipt", factory_id: fac.factory_id, reference: "d-1" });
 	assert.equal(receipt.disposition, "settled");
@@ -4124,7 +4161,7 @@ test("telemetry and outcomes stay truthful across pending, running, and finally 
 	assert.equal(launches[1]!.input_id, in1.input_id);
 	assert.throws(
 		() => f.open()({ action: "record_outcome", factory_id: fac.factory_id, input_id: in1.input_id, outcome: "merged", caller: "human" }),
-		/only settled or cleared inputs accept outcome records/i,
+		/a restart is running.*only settled or cleared inputs accept outcome records/i,
 	);
 	const runningInspect = f.open()({ action: "inspect", factory_id: fac.factory_id });
 	const runningMetrics = projectFactoryMetrics(runningInspect);
@@ -4183,4 +4220,32 @@ test("telemetry and outcomes stay truthful across pending, running, and finally 
 	assert.equal(viewerOutcomes.settled_count, cliOutcomes.settled_count);
 	assert.equal(viewerOutcomes.with_outcome_count, cliOutcomes.with_outcome_count);
 	assert.equal(viewerOutcomes.coverage_label, cliOutcomes.coverage_label);
+});
+
+test("blocked_head_time sees a real foreign checkout hold while a pending restart waits at the head", async t => {
+	const { projectFactoryMetrics } = await import("../factory/telemetry.ts");
+	const f = restartFixture(t);
+	const facH = f.publish("rst-hold-h", { ...f.draft, restart: { max_restarts: 1 } });
+	const facOther = f.publish("rst-hold-other", { ...f.draft });
+	const authH = f.makeAuthority();
+	const authOther = f.makeAuthority();
+	f.open()({ action: "resume", factory_id: facH.factory_id, authority: authH });
+	f.open()({ action: "resume", factory_id: facOther.factory_id, authority: authOther });
+	f.open()({ action: "submit", factory_id: facH.factory_id, reference: "h-1", brief: "Restart head", authority: authH });
+	f.open()({ action: "submit", factory_id: facOther.factory_id, reference: "o-1", brief: "Foreign holder", authority: authOther });
+
+	const run1 = await f.open()({ action: "launch", factory_id: facH.factory_id, authority: authH });
+	await f.runWorkers(run1.task_id, { builder: { status: "failure", summary: "fail to queue restart" } });
+	await f.open()({ action: "settle_run", factory_id: facH.factory_id, authority: authH });
+
+	await f.open()({ action: "launch", factory_id: facOther.factory_id, authority: authOther });
+	const inspectH = f.open()({ action: "inspect", factory_id: facH.factory_id });
+	assert.equal(inspectH.head_status.blocking_kind, "checkout_held");
+	const proj = projectFactoryMetrics(inspectH, { now: Date.now() + 5_000 });
+	assert.equal(proj.metrics.blocked_head_time.available, true);
+	assert.equal(proj.metrics.blocked_head_time.sample_unit, "holds");
+	assert.equal(proj.metrics.blocked_head_time.sample_size, 1);
+	assert.equal(proj.metrics.blocked_head_time.by_kind.checkout_held?.available, true);
+	assert.equal(proj.metrics.blocked_head_time.by_kind.checkout_held?.sample_unit, "holds");
+	assert.ok((proj.metrics.blocked_head_time.by_kind.checkout_held?.value?.total_ms ?? 0) > 0);
 });

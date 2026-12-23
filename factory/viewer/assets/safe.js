@@ -563,7 +563,7 @@
     cache_read_tokens: "Cache-read tokens",
     cache_write_tokens: "Cache-write tokens",
     output_tokens: "Output tokens",
-    recorded_attempts: "Recorded attempts",
+    recorded_attempts: "Recorded node completions",
     usage_unavailable: "Usage unavailable",
     runs_without_evidence: "Runs without evidence",
     command_nodes_skipped: "Command nodes skipped",

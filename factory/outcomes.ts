@@ -178,10 +178,17 @@ export function recordInputOutcome(ctx: OutcomesContext, request: RecordOutcome)
 				const disposition = inputRow.disposition as InputDisposition;
 				const pendingRestart = hasPendingRestartForInput(db, factoryId, inputId, currentVersion);
 				if (!isInputOutcomeEligible({ disposition, has_pending_restart: pendingRestart })) {
+					const hasEarlierSettledAttempt = !pendingRestart
+						&& (disposition === "running" || disposition === "launching")
+						&& db.prepare(
+							"SELECT 1 FROM factory_attempts WHERE factory_id = ? AND input_id = ? AND state = 'settled' LIMIT 1",
+						).get(factoryId, inputId) !== undefined;
 					throw new Error(
 						pendingRestart
 							? `Cannot record outcome for input ${inputId} while a restart is pending`
-							: `Cannot record outcome for input ${inputId} in disposition "${disposition}": only settled or cleared inputs accept outcome records`,
+							: hasEarlierSettledAttempt
+								? `Cannot record outcome for input ${inputId} in disposition "${disposition}" (a restart is ${disposition}): only settled or cleared inputs accept outcome records`
+								: `Cannot record outcome for input ${inputId} in disposition "${disposition}": only settled or cleared inputs accept outcome records`,
 					);
 				}
 

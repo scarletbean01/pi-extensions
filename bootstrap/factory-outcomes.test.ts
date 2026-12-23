@@ -574,7 +574,7 @@ test("quality rates carry 'N settled, M with outcome', token ledger mixes v10/v9
 	const report = formatFactoryMetricsReport(projection);
 	const coverageOccurrences = report.match(/2 settled, 0 with outcome/g) ?? [];
 	assert.ok(coverageOccurrences.length >= 6, `Expected >= 6 coverage suffixes in report, got ${coverageOccurrences.length}:\n${report}`);
-	assert.match(report, /Token ledger: input=1200, cache_read=400, cache_write=100, output=300 \(recorded=1, usage_unavailable=1 \[pre_ledger_version: 1\], command_nodes=1, models=anthropic\/claude-sonnet-4\)/);
+	assert.match(report, /Token ledger: input=1200, cache_read=400, cache_write=100, output=300 \(recorded=1 node completion, usage_unavailable=1 \[pre_ledger_version: 1\], command_nodes=1, models=anthropic\/claude-sonnet-4\)/);
 	assert.match(report, /Outcome records \(separate from settlement\): 2 settled, 0 with outcome \(unrecorded=2\)/);
 
 	// No currency figure anywhere in report or JSON.

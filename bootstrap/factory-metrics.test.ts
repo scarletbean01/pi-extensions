@@ -180,6 +180,8 @@ test("store-only metrics match raw timestamps and split blocked-head time by blo
 	// Blocked-head time split by kind (only hold intervals overlapping a waiting head, own hold counted ONCE):
 	// factory_held: att_1 overlapped in_2 from 10:00:30 to 10:01:00 (30s). att_2 had NO waiting head overlapping!
 	// checkout_held: foreign active hold from 10:31:00 to 10:32:00 overlapping waiting in_3 (60s).
+	assert.equal(projection.metrics.blocked_head_time.sample_unit, "holds");
+	assert.equal(projection.metrics.blocked_head_time.by_kind.factory_held.sample_unit, "holds");
 	assert.deepEqual(projection.metrics.blocked_head_time.by_kind.factory_held.value, {
 		unit: "ms",
 		mean_ms: 30_000,
@@ -187,6 +189,7 @@ test("store-only metrics match raw timestamps and split blocked-head time by blo
 		max_ms: 30_000,
 		total_ms: 30_000,
 	});
+	assert.equal(projection.metrics.blocked_head_time.by_kind.checkout_held.sample_unit, "holds");
 	assert.deepEqual(projection.metrics.blocked_head_time.by_kind.checkout_held.value, {
 		unit: "ms",
 		mean_ms: 60_000,
@@ -2131,4 +2134,103 @@ test("restarted inputs count once for input metrics, per run for run metrics, ex
 	assert.match(report, /Rollbacks per bound version: mean 0\.00 \(total 0, n=2 runs,/);
 	assert.match(report, /Check and command failure rate: 50\.0% \(1\/2 checks,/);
 	assert.match(report, /Human intervention rate: 0\.0% \(0\/2 runs,/);
+	assert.match(report, /Token ledger: .*recorded=2 node completions,/);
+});
+
+test("blocked_head_time counts active foreign checkout hold overlapping a pending restart", () => {
+	// Scenario A: settled failed run with pending restart blocked by another factory's checkout hold.
+	const proj = projectFactoryMetrics({
+		factory: { factory_id: "fac_h", name: "fac-h" },
+		queue: [{
+			input_id: "in_rst",
+			accepted_at: "2026-12-13T10:00:00.000Z",
+			disposition: "settled",
+			has_pending_restart: true,
+		}],
+		attempts: [{
+			attempt_id: "att_1",
+			input_id: "in_rst",
+			bound_version: "v1",
+			task_id: "task-1",
+			state: "settled",
+			release_authorized: true,
+			release_authorized_at: "2026-12-13T10:00:30.000Z",
+			created_at: "2026-12-13T10:00:25.000Z",
+			updated_at: "2026-12-13T10:02:00.000Z",
+			settlement: {
+				settled_at: "2026-12-13T10:02:00.000Z",
+				released_holds: { factory_held_at: "2026-12-13T10:00:25.000Z" },
+			},
+		}],
+		capacity: {
+			blocking_hold: {
+				scope: "checkout",
+				factory_id: "fac_other",
+				input_id: "in_other",
+				held_at: "2026-12-13T10:03:00.000Z",
+				state: "active",
+			},
+		},
+		head_status: { eligible: false, blocking_kind: "checkout_held" },
+		requests: [],
+	}, { now: "2026-12-13T10:05:00.000Z" });
+
+	assert.equal(proj.metrics.blocked_head_time.available, true);
+	assert.equal(proj.metrics.blocked_head_time.sample_unit, "holds");
+	assert.equal(proj.metrics.blocked_head_time.sample_size, 1);
+	assert.equal(proj.metrics.blocked_head_time.value?.total_ms, 120_000, "foreign hold 10:03 -> 10:05 overlaps pending restart");
+	assert.equal(proj.metrics.blocked_head_time.by_kind.checkout_held?.available, true);
+	assert.equal(proj.metrics.blocked_head_time.by_kind.checkout_held?.sample_unit, "holds");
+	assert.equal(proj.metrics.blocked_head_time.by_kind.checkout_held?.value?.total_ms, 120_000);
+	assert.equal(proj.metrics.blocked_head_time.by_kind.factory_held, undefined, "own earlier hold must not block its own pending restart");
+
+	// Scenario B: pending launch_not_released restart after an earlier settled run, with foreign hold starting before settled_at.
+	const projPreRelease = projectFactoryMetrics({
+		factory: { factory_id: "fac_h", name: "fac-h" },
+		queue: [{
+			input_id: "in_rst",
+			accepted_at: "2026-12-13T10:00:00.000Z",
+			disposition: "failed_before_release",
+			has_pending_restart: true,
+		}],
+		attempts: [
+			{
+				attempt_id: "att_1",
+				input_id: "in_rst",
+				bound_version: "v1",
+				task_id: "task-1",
+				state: "settled",
+				release_authorized: true,
+				release_authorized_at: "2026-12-13T10:00:30.000Z",
+				created_at: "2026-12-13T10:00:25.000Z",
+				updated_at: "2026-12-13T10:02:00.000Z",
+				settlement: { settled_at: "2026-12-13T10:02:00.000Z" },
+			},
+			{
+				attempt_id: "att_2",
+				input_id: "in_rst",
+				bound_version: "v1",
+				task_id: "task-2",
+				state: "proven_not_released",
+				release_authorized: false,
+				created_at: "2026-12-13T10:02:30.000Z",
+				updated_at: "2026-12-13T10:02:40.000Z",
+			},
+		],
+		capacity: {
+			blocking_hold: {
+				scope: "checkout",
+				factory_id: "fac_other",
+				input_id: "in_other",
+				held_at: "2026-12-13T10:01:00.000Z",
+				state: "active",
+			},
+		},
+		head_status: { eligible: false, blocking_kind: "checkout_held" },
+		requests: [],
+	}, { now: "2026-12-13T10:05:00.000Z" });
+
+	assert.equal(projPreRelease.metrics.blocked_head_time.available, true);
+	assert.equal(projPreRelease.metrics.blocked_head_time.by_kind.checkout_held?.sample_unit, "holds");
+	assert.equal(projPreRelease.metrics.blocked_head_time.by_kind.checkout_held?.value?.total_ms, 180_000, "clips foreign hold to latest terminal 10:02 -> 10:05");
 });
