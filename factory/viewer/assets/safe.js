@@ -296,6 +296,14 @@
     risk_lane: "Risk lane",
     scope: (p1, p2, p3) => `${p1} (${p2}, scope: ${p3})`,
     run_count: (p1) => `${p1} ${p1 === 1 ? "run" : "runs"}`,
+    input_count: (p1) => `${p1} ${p1 === 1 ? "input" : "inputs"}`,
+    metric_unit: (unit, count) => {
+      if (unit === "inputs") return count === 1 ? "input" : "inputs";
+      if (unit === "runs") return count === 1 ? "run" : "runs";
+      if (unit === "holds") return count === 1 ? "hold" : "holds";
+      if (unit === "checks") return count === 1 ? "check" : "checks";
+      return "";
+    },
     duration_seconds: (p1) => `${p1}s`,
     duration_minutes: (p1) => `${p1}m`,
     duration_hours: (p1) => `${p1}h`,
@@ -545,10 +553,10 @@
     unavailable_3: (p1, p2) => `unavailable=${p1} [${p2}]`,
     unavailable_4: (p1) => `unavailable=${p1}`,
     mean: (p1) => `mean ${p1}`,
-    min_max_total_n: (p1, p2, p3, p4) => `min ${p1}, max ${p2}, total ${p3}, n=${p4}`,
+    min_max_total_n: (p1, p2, p3, p4, p5) => `min ${p1}, max ${p2}, total ${p3}, n=${p4}${p5 ? ` ${p5}` : ""}`,
     rate: "Rate",
     rollbacks_per_bound_version: "Rollbacks per bound version",
-    total_n: (p1, p2) => `total ${p1}, n=${p2}`,
+    total_n: (p1, p2, p3) => `total ${p1}, n=${p2}${p3 ? ` ${p3}` : ""}`,
     factory_metrics_summary: "Factory metrics summary",
     usage_unavailable_0: "usage_unavailable=0",
     input_tokens: "Input tokens",
@@ -564,10 +572,10 @@
     seq_total: (p1, p2) => `seq ${p1} (${p2} total)`,
     seq: (p1) => `seq ${p1}`,
     metrics_evidence: "Evidence",
-    stats_tile_runs_settled: "Runs settled",
-    stats_cleared_of: (cleared, settled) => `${cleared} of ${settled} cleared by an operator`,
-    stats_of_runs: (num, den) => `${num} of ${den} runs`,
-    stats_with_outcome_of: (withOutcome, settled) => `${withOutcome} of ${settled} settled runs`,
+    stats_tile_inputs_settled: "Inputs settled",
+    stats_cleared_of: (cleared, settled) => `${cleared} of ${settled} ${settled === 1 ? "input" : "inputs"} cleared by an operator`,
+    stats_of_runs: (num, den) => `${num} of ${den} ${den === 1 ? "run" : "runs"}`,
+    stats_with_outcome_of: (withOutcome, settled) => `${withOutcome} of ${settled} settled ${settled === 1 ? "input" : "inputs"}`,
     stats_withheld_value: "Withheld",
     stats_chart_cycle_title: "Cycle time per input",
     stats_chart_outcomes_title: "Outcomes",
@@ -577,8 +585,8 @@
     stats_compact_k: (n) => `${n}K`,
     stats_compact_m: (n) => `${n}M`,
     stats_compact_b: (n) => `${n}B`,
-    stats_outcomes_summary: (settled) => `Outcomes of ${settled} settled ${settled === 1 ? "run" : "runs"}.`,
-    stats_tokens_summary: (attempts) => `Tokens from ${attempts} recorded ${attempts === 1 ? "attempt" : "attempts"}.`,
+    stats_outcomes_summary: (settled) => `Outcomes of ${settled} settled ${settled === 1 ? "input" : "inputs"}.`,
+    stats_tokens_summary: (attempts) => `Tokens from ${attempts} recorded node ${attempts === 1 ? "completion" : "completions"}.`,
     stats_outcome_merged: "Merged",
     stats_outcome_reverted: "Reverted",
     stats_outcome_abandoned: "Abandoned",
@@ -820,7 +828,7 @@
     proposalStatus: { label: "Review", hint: "Whether the proposal was confirmed, rejected or is still waiting.", glossaryTerm: "Constraint proposal" },
     metricCycle: { label: "Typical cycle time", hint: "Average time from admission to settlement.", glossaryTerm: "Settlement" },
     metricFirstPass: { label: "First-pass approval", hint: "Share of runs approved without a revision.", glossaryTerm: "Outcome coverage" },
-    metricOutcomes: { label: "Outcomes recorded", hint: "Settled runs that have a recorded outcome.", glossaryTerm: "Outcome record" },
+    metricOutcomes: { label: "Outcomes recorded", hint: "Settled inputs that have a recorded outcome.", glossaryTerm: "Outcome record" },
     values: Object.seal({
       __proto__: null,
       runningVersion: (v) => `Running ${v}`,

@@ -267,7 +267,7 @@ A human's recorded decision to release the capacity holds of a run whose release
 _Avoid_: Force release, unlock, reset
 
 **Outcome record**:
-A person's recorded statement, after an input has reached final settlement (with no pending **Restart**) or been cleared, of what its change became: merged, reverted, abandoned, or an escaped defect. It is the quality half of factory telemetry and never changes settlement or the run's outcome. Settlement proves the run is no longer active; it does not say the change was good.
+A person's recorded statement, after an input has reached final settlement (with no pending or running **Restart**) or been cleared, of what its change became: merged, reverted, abandoned, or an escaped defect. It applies to the input's final result, is the quality half of factory telemetry, and never changes settlement or the run's outcome. Settlement proves the run is no longer active; it does not say the change was good.
 _Avoid_: Result, verdict, status
 
 **Metric tier**:
@@ -275,7 +275,7 @@ The evidence source a factory metric uses: `store_only` is computed from durable
 _Avoid_: Confidence rating, metric status
 
 **Outcome coverage**:
-The count paired with each quality rate: “N settled, M with outcome,” where N counts settled or cleared input IDs and M counts those unique inputs with a current Outcome record. Missing records are uncovered outcomes, not successes. If outcome evidence cannot be read, coverage is `{ available: false, settled_count: N, with_outcome_count: null, label: "N settled, outcome evidence unavailable" }`.
+The count paired with each quality rate: “N settled, M with outcome,” where N counts unique finally settled or cleared input IDs (excluding inputs with a pending or running **Restart**, and counting restarted inputs once) and M counts those unique inputs with a current Outcome record. Missing records are uncovered outcomes, not successes. If outcome evidence cannot be read, coverage is `{ available: false, settled_count: N, with_outcome_count: null, label: "N settled, outcome evidence unavailable" }`.
 _Avoid_: Outcome rate, settlement rate
 
 **Usage unavailable**:

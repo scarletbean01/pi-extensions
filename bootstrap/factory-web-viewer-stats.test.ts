@@ -46,9 +46,9 @@ async function boot(t: test.TestContext, payload: unknown, search = "?factory=fa
 	return app;
 }
 
-const duration = (mean: number, n: number) => ({ id: "cycle_time", label: "Cycle time", available: true, value: { unit: "ms", mean_ms: mean, min_ms: 1000, max_ms: 90000, total_ms: mean * n }, sample_size: n, unavailable_count: 0, unavailable_by_reason: {} });
-const rate = (id: string, v: number, num: number, den: number) => ({ id, label: id, available: true, value: v, numerator: num, denominator: den, sample_size: den, unavailable_count: 0, unavailable_by_reason: {} });
-const noSample = (id: string, extra: Record<string, unknown> = {}) => ({ id, label: id, available: false, status: "evidence_unavailable", value: null, numerator: 0, denominator: 0, sample_size: 0, unavailable_count: 0, unavailable_by_reason: {}, ...extra });
+const duration = (mean: number, n: number, sample_unit = "inputs") => ({ id: "cycle_time", label: "Cycle time", available: true, value: { unit: "ms", mean_ms: mean, min_ms: 1000, max_ms: 90000, total_ms: mean * n }, sample_size: n, sample_unit, unavailable_count: 0, unavailable_by_reason: {} });
+const rate = (id: string, v: number, num: number, den: number, sample_unit = "runs") => ({ id, label: id, available: true, value: v, numerator: num, denominator: den, sample_size: den, sample_unit, unavailable_count: 0, unavailable_by_reason: {} });
+const noSample = (id: string, extra: Record<string, unknown> = {}) => ({ id, label: id, available: false, status: "evidence_unavailable", value: null, numerator: 0, denominator: 0, sample_size: 0, sample_unit: "runs", unavailable_count: 0, unavailable_by_reason: {}, ...extra });
 
 const healthy = (extra: Record<string, unknown> = {}) => ({
 	report_only: true, schema_version: 1, factory_id: "fac_1", factory_name: "Alpha", generated_at: "2026-12-21T12:00:00.000Z", speed_and_cost_withheld: false,
@@ -88,17 +88,17 @@ const evidence = (app: ReturnType<typeof bootShellApp>) => app.content.querySele
 test("Stats leads with four tiles, each a value with its denominator", async (t) => {
 	const app = await boot(t, healthy());
 	const headings = app.content.querySelectorAll("h3").map(text);
-	for (const name of ["Runs settled", "First-pass approval", "Typical cycle time", "Outcomes recorded"]) assert.ok(headings.includes(name), `tile "${name}"`);
-	assert.match(text(tileNamed(app, "Runs settled")), /5.*1 of 5 cleared by an operator/);
+	for (const name of ["Inputs settled", "First-pass approval", "Typical cycle time", "Outcomes recorded"]) assert.ok(headings.includes(name), `tile "${name}"`);
+	assert.match(text(tileNamed(app, "Inputs settled")), /5.*1 of 5 inputs cleared by an operator/);
 	assert.match(text(tileNamed(app, "First-pass approval")), /75\.0%.*3 of 4 runs/);
-	assert.match(text(tileNamed(app, "Typical cycle time")), /1\.0m.*3 runs/);
-	assert.match(text(tileNamed(app, "Outcomes recorded")), /4 of 5 settled runs.*5 settled, 4 with outcome/);
+	assert.match(text(tileNamed(app, "Typical cycle time")), /1\.0m.*3 inputs/);
+	assert.match(text(tileNamed(app, "Outcomes recorded")), /4 of 5 settled inputs.*5 settled, 4 with outcome/);
 	app.dispose();
 });
 
 test("A tile with no usable sample says No data yet and never shows a zero", async (t) => {
 	const app = await boot(t, noData());
-	for (const name of ["Runs settled", "First-pass approval", "Typical cycle time", "Outcomes recorded"]) {
+	for (const name of ["Inputs settled", "First-pass approval", "Typical cycle time", "Outcomes recorded"]) {
 		const tile = text(tileNamed(app, name));
 		assert.match(tile, /No data yet/, `${name}: ${tile}`);
 		assert.doesNotMatch(tile, /(^|[^\d.])0(\.0)?(%| ms| s)?($|[^\d])/, `${name} shows no zero: ${tile}`);
@@ -109,9 +109,9 @@ test("A tile with no usable sample says No data yet and never shows a zero", asy
 test("A tile whose evidence is counted unavailable says it cannot be confirmed, not zero", async (t) => {
 	const app = await boot(t, healthy({
 		outcomes: { available: false, error: "Outcome store unreadable", settled_count: 0, cleared_count: 0, with_outcome_count: null, unrecorded_count: null, coverage_label: "0 settled, outcome evidence unavailable", by_kind: {}, records: [] },
-		metrics: { cycle_time: noSample("cycle_time", { unavailable_count: 2, unavailable_by_reason: { not_settled: 2 } }), first_pass_approval_rate: noSample("first_pass_approval_rate", { unavailable_count: 1, unavailable_by_reason: { session_dir_removed: 1 } }) },
+		metrics: { cycle_time: noSample("cycle_time", { sample_unit: "inputs", unavailable_count: 2, unavailable_by_reason: { not_settled: 2 } }), first_pass_approval_rate: noSample("first_pass_approval_rate", { unavailable_count: 1, unavailable_by_reason: { session_dir_removed: 1 } }) },
 	}));
-	assert.match(text(tileNamed(app, "Runs settled")), /No data yet/, "the settled count does not depend on the outcome store");
+	assert.match(text(tileNamed(app, "Inputs settled")), /No data yet/, "the settled count does not depend on the outcome store");
 	for (const name of ["First-pass approval", "Typical cycle time", "Outcomes recorded"]) assert.match(text(tileNamed(app, name)), /Can't confirm/, name);
 	assert.equal(evidence(app).hasAttribute("open"), true, "evidence-unavailable states open Evidence");
 	app.dispose();
@@ -181,6 +181,10 @@ test("Evidence is one collapsed native disclosure holding every table, the CLI n
 	assert.ok(details.querySelector(".metrics-summary-card"), "the old tables live in Evidence");
 	for (const caption of ["Data: cycle time per input", "Data: outcomes", "Data: token split"]) assert.ok(body.includes(caption), caption);
 	assert.ok(body.includes("in_2") && body.includes("2026-12-19T10:00:00.000Z"), "the cycle data table lists each input");
+	assert.match(body, /n=3 inputs/, "Evidence duration table names inputs");
+	assert.match(body, /3\/4 runs/, "Evidence rate table names runs");
+	assert.match(text(app.content), /Outcomes of 5 settled inputs\./, "outcomes chart summary names inputs");
+	assert.match(text(app.content), /Tokens from 7 recorded node completions\./, "token chart summary names node completions");
 	// Nothing outside Evidence holds a table.
 	assert.equal(app.content.querySelectorAll("table").filter((tb) => {
 		for (let n = tb.parentNode as FakeElement | null; n; n = n.parentNode as FakeElement | null) if (n === details) return false;
@@ -246,11 +250,11 @@ test("The page draws and lists only the latest 100 cycle-time points and says so
 	assert.ok(body.includes("Showing the latest 100 of 250 inputs."));
 	assert.ok(body.includes("in_249") && body.includes("in_150") && !body.includes("in_149 "), "the table lists the latest 100 only");
 	assert.equal(evidence(app).querySelectorAll("table").find((tb) => text(tb).includes("Data: cycle time per input"))!.querySelectorAll("tr").length, 101, "header plus 100 rows");
-	assert.match(text(tileNamed(app, "Typical cycle time")), /1\.0m.*3 runs/, "the tile keeps the payload's own figure");
+	assert.match(text(tileNamed(app, "Typical cycle time")), /1\.0m.*3 inputs/, "the tile keeps the payload's own figure");
 	app.dispose();
 });
 
-test("A single settled input draws its date under the point, and Runs settled with no settled runs says No data yet even when outcomes are unreadable", async (t) => {
+test("A single settled input draws its date under the point, and Inputs settled with no settled inputs says No data yet even when outcomes are unreadable", async (t) => {
 	const one = await boot(t, healthy({ cycle_time_series: [{ input_id: "in_1", settled_at: "2026-12-18T10:00:00.000Z", duration_ms: 60000 }] }));
 	const svg = charts(one)[0];
 	const point = Number(svg.querySelectorAll("circle")[0].getAttribute("cx"));
@@ -258,7 +262,7 @@ test("A single settled input draws its date under the point, and Runs settled wi
 	assert.equal(Number(dateLabel.getAttribute("x")), point);
 	one.dispose();
 	const app = await boot(t, healthy({ outcomes: { available: false, error: "x", settled_count: 0, cleared_count: 0, with_outcome_count: null, unrecorded_count: null, coverage_label: "0 settled, outcome evidence unavailable", by_kind: {}, records: [] } }));
-	assert.match(text(tileNamed(app, "Runs settled")), /No data yet/);
+	assert.match(text(tileNamed(app, "Inputs settled")), /No data yet/);
 	assert.match(text(tileNamed(app, "Outcomes recorded")), /Can't confirm/);
 	app.dispose();
 });

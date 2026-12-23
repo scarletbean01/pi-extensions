@@ -9,7 +9,7 @@
  */
 import { join } from "node:path";
 import { deriveNodeAttemptCountsFromIndex, readValidatedUpstreamIndex, upstreamIndexPath, type NodeAttemptCount, type UpstreamIndex, type UpstreamIndexEntry, type VerificationSummary } from "../bootstrap/contracts.ts";
-import { INPUT_OUTCOME_KINDS, isInputOutcomeEligible, type InputOutcomeKind, type StoredInputOutcome } from "../bootstrap/factory-records.ts";
+import { INPUT_OUTCOME_KINDS, isInputFinal, isInputOutcomeEligible, type InputOutcomeKind, type StoredInputOutcome } from "../bootstrap/factory-records.ts";
 import { attemptNumber, reviewVerdict } from "../bootstrap/review-loop.ts";
 import { errorMessage, isLexicallyContainedPath, parseCompletion, parseManifest, pathEntryExists, readRegularJsonNoSymlink, type BootstrapManifest, type CompletionExpectation, type WorkerCompletion } from "../bootstrap/session-store.ts";
 import { readSteeringRecords, type SteeringProjection } from "../bootstrap/steering.ts";
@@ -129,6 +129,8 @@ export type MetricUnavailableReason =
 
 export type MetricTier = "store_only" | "run_evidence";
 
+export type MetricSampleUnit = "inputs" | "runs" | "holds" | "checks";
+
 export interface TelemetryMetric<T> {
 	readonly id: string;
 	readonly label: string;
@@ -137,6 +139,7 @@ export interface TelemetryMetric<T> {
 	readonly status: "available" | "evidence_unavailable";
 	readonly value: T | null;
 	readonly sample_size: number;
+	readonly sample_unit: MetricSampleUnit;
 	readonly unavailable_count: number;
 	readonly unavailable_by_reason: Partial<Record<MetricUnavailableReason, number>>;
 }
@@ -258,6 +261,7 @@ export interface FactoryMetricsInputSource {
 	readonly input_id: string;
 	readonly accepted_at: string;
 	readonly disposition: string;
+	readonly has_pending_restart?: boolean;
 }
 
 export interface FactoryMetricsAttemptSource {
@@ -417,6 +421,7 @@ function buildDurationMetric(
 	id: string,
 	label: string,
 	tier: MetricTier,
+	sampleUnit: MetricSampleUnit,
 	samples: readonly number[],
 	unavailableByReason: Partial<Record<MetricUnavailableReason, number>>,
 ): DurationMetric {
@@ -431,6 +436,7 @@ function buildDurationMetric(
 			status: "evidence_unavailable",
 			value: null,
 			sample_size: 0,
+			sample_unit: sampleUnit,
 			unavailable_count: unavailableCount,
 			unavailable_by_reason: unavailableByReason,
 		};
@@ -458,6 +464,7 @@ function buildDurationMetric(
 			total_ms: total,
 		},
 		sample_size: samples.length,
+		sample_unit: sampleUnit,
 		unavailable_count: unavailableCount,
 		unavailable_by_reason: unavailableByReason,
 	};
@@ -467,6 +474,7 @@ function buildRateMetric(
 	id: string,
 	label: string,
 	tier: MetricTier,
+	sampleUnit: MetricSampleUnit,
 	numerator: number,
 	denominator: number,
 	unavailableByReason: Partial<Record<MetricUnavailableReason, number>>,
@@ -482,6 +490,7 @@ function buildRateMetric(
 			status: "evidence_unavailable",
 			value: null,
 			sample_size: 0,
+			sample_unit: sampleUnit,
 			numerator: 0,
 			denominator: 0,
 			unavailable_count: unavailableCount,
@@ -497,6 +506,7 @@ function buildRateMetric(
 		status: "available",
 		value: numerator / denominator,
 		sample_size: denominator,
+		sample_unit: sampleUnit,
 		numerator,
 		denominator,
 		unavailable_count: unavailableCount,
@@ -834,6 +844,7 @@ function buildRollbackMetric(
 			status: "evidence_unavailable",
 			value: null,
 			sample_size: 0,
+			sample_unit: "runs",
 			total_rollbacks: 0,
 			run_count: 0,
 			unavailable_count: unavailableCount,
@@ -849,6 +860,7 @@ function buildRollbackMetric(
 		status: "available",
 		value: totalRollbacks / runCount,
 		sample_size: runCount,
+		sample_unit: "runs",
 		total_rollbacks: totalRollbacks,
 		run_count: runCount,
 		unavailable_count: unavailableCount,
@@ -942,19 +954,28 @@ export function projectFactoryMetrics(
 		"queue_wait",
 		"Queue wait",
 		"store_only",
+		"inputs",
 		queueWaitSamples,
 		queueWaitUnavailable,
 	);
 
-	// 2. Cycle time: input.accepted_at -> terminal attempt settlement.settled_at / clearance.cleared_at
+	// 2. Cycle time: input.accepted_at -> final terminal attempt settlement.settled_at / clearance.cleared_at
 	const cycleTimeSamples: number[] = [];
 	const cycleTimeUnavailable: Partial<Record<MetricUnavailableReason, number>> = {};
 	const cycleTimeSeriesWithMs: Array<{ ms: number; point: CycleTimePoint }> = [];
 	for (const input of source.queue) {
+		if (input.disposition === "discarded") {
+			addUnavailable(cycleTimeUnavailable, "discarded");
+			continue;
+		}
+		if (!isInputFinal(input)) {
+			addUnavailable(cycleTimeUnavailable, "not_settled");
+			continue;
+		}
 		const attempts = attemptsByInput.get(input.input_id) ?? [];
 		const terminal = attempts.filter(isTerminalAttempt);
 		if (terminal.length === 0) {
-			addUnavailable(cycleTimeUnavailable, input.disposition === "discarded" ? "discarded" : "not_settled");
+			addUnavailable(cycleTimeUnavailable, "not_settled");
 			continue;
 		}
 		const latest = [...terminal].sort((a, b) => compareTimestampDesc(
@@ -988,6 +1009,7 @@ export function projectFactoryMetrics(
 		"cycle_time",
 		"Cycle time",
 		"store_only",
+		"inputs",
 		cycleTimeSamples,
 		cycleTimeUnavailable,
 	);
@@ -1092,6 +1114,7 @@ export function projectFactoryMetrics(
 			`blocked_head_time.${kind}`,
 			`Blocked head (${kind})`,
 			"store_only",
+			"holds",
 			bucketSamples.get(kind) ?? [],
 			bucketUnavailable.get(kind) ?? {},
 		);
@@ -1102,6 +1125,7 @@ export function projectFactoryMetrics(
 		"blocked_head_time",
 		"Blocked-head time",
 		"store_only",
+		"holds",
 		blockedSamplesAll,
 		blockedUnavailableAll,
 	);
@@ -1152,6 +1176,7 @@ export function projectFactoryMetrics(
 		"exhaustion_rate",
 		"Exhaustion rate",
 		"store_only",
+		"runs",
 		exhaustionNumerator,
 		exhaustionDenominator,
 		exhaustionUnavailable,
@@ -1184,6 +1209,7 @@ export function projectFactoryMetrics(
 		"operator_clearance_rate",
 		"Operator clearance rate",
 		"store_only",
+		"runs",
 		clearanceNumerator,
 		clearanceDenominator,
 		clearanceUnavailable,
@@ -1431,6 +1457,7 @@ export function projectFactoryMetrics(
 		"first_pass_approval_rate",
 		"First-pass approval rate",
 		"run_evidence",
+		"runs",
 		firstPassNumerator,
 		firstPassDenominator,
 		firstPassUnavailable,
@@ -1466,6 +1493,7 @@ export function projectFactoryMetrics(
 		"check_and_command_failure_rate",
 		"Check and command failure rate",
 		"run_evidence",
+		"checks",
 		checkFailures,
 		checkTotal,
 		checkUnavailable,
@@ -1475,6 +1503,7 @@ export function projectFactoryMetrics(
 		"human_intervention_rate",
 		"Human intervention rate",
 		"run_evidence",
+		"runs",
 		humanInterventionRuns,
 		humanInterventionDenominator,
 		humanInterventionUnavailable,
@@ -1598,6 +1627,15 @@ function formatUnavailable(metric: TelemetryMetric<unknown>): string {
 	return reasons ? `unavailable=${metric.unavailable_count} [${reasons}]` : `unavailable=${metric.unavailable_count}`;
 }
 
+function formatMetricUnit(unit: MetricSampleUnit, count: number): string {
+	switch (unit) {
+		case "inputs": return count === 1 ? "input" : "inputs";
+		case "runs": return count === 1 ? "run" : "runs";
+		case "holds": return count === 1 ? "hold" : "holds";
+		case "checks": return count === 1 ? "check" : "checks";
+	}
+}
+
 function formatDurationLine(metric: DurationMetric, indent = ""): string {
 	const unavail = formatUnavailable(metric);
 	if (!metric.available || metric.value === null) {
@@ -1610,7 +1648,7 @@ function formatDurationLine(metric: DurationMetric, indent = ""): string {
 		`min ${formatDurationMs(min_ms)}`,
 		`max ${formatDurationMs(max_ms)}`,
 		`total ${formatDurationMs(total_ms)}`,
-		`n=${metric.sample_size}`,
+		`n=${metric.sample_size} ${formatMetricUnit(metric.sample_unit, metric.sample_size)}`,
 		...(unavail ? [unavail] : ["unavailable=0"]),
 	];
 	return `${indent}${metric.label}: mean ${formatDurationMs(mean_ms)} (${parts.join(", ")})`;
@@ -1633,7 +1671,7 @@ function formatRateLine(metric: RateMetric, showCoverageWhenEmpty: boolean): str
 	const pct = `${(metric.value * 100).toFixed(1)}%`;
 	const tail = unavail || "unavailable=0";
 	const cov = formatCoverageSuffix(metric.outcome_coverage, true);
-	return `${metric.label}: ${pct} (${metric.numerator}/${metric.denominator}, ${tail})${cov}`;
+	return `${metric.label}: ${pct} (${metric.numerator}/${metric.denominator} ${formatMetricUnit(metric.sample_unit, metric.denominator)}, ${tail})${cov}`;
 }
 
 function formatRollbacksLine(metric: RollbacksByVersionMetric, showCoverageWhenEmpty: boolean): string {
@@ -1646,7 +1684,7 @@ function formatRollbacksLine(metric: RollbacksByVersionMetric, showCoverageWhenE
 	}
 	const tail = unavail || "unavailable=0";
 	const cov = formatCoverageSuffix(metric.outcome_coverage, true);
-	return `${metric.label}: mean ${metric.value.toFixed(2)} (total ${metric.total_rollbacks}, n=${metric.run_count}, ${tail})${cov}`;
+	return `${metric.label}: mean ${metric.value.toFixed(2)} (total ${metric.total_rollbacks}, n=${metric.run_count} ${formatMetricUnit(metric.sample_unit, metric.run_count)}, ${tail})${cov}`;
 }
 
 function formatRollbackVersionLine(bucket: RollbackVersionBucket): string {
@@ -1657,7 +1695,7 @@ function formatRollbackVersionLine(bucket: RollbackVersionBucket): string {
 			: `  ${bucket.bound_version}: evidence unavailable`;
 	}
 	const tail = unavail || "unavailable=0";
-	return `  ${bucket.bound_version}: ${bucket.value.toFixed(2)} rollbacks/run (total ${bucket.total_rollbacks}, n=${bucket.run_count}, ${tail})`;
+	return `  ${bucket.bound_version}: ${bucket.value.toFixed(2)} rollbacks/run (total ${bucket.total_rollbacks}, n=${bucket.run_count} ${formatMetricUnit(bucket.sample_unit, bucket.run_count)}, ${tail})`;
 }
 
 function formatHumanInterventionLine(metric: HumanInterventionMetric, showCoverageWhenEmpty: boolean): string {
@@ -1671,7 +1709,7 @@ function formatHumanInterventionLine(metric: HumanInterventionMetric, showCovera
 	const pct = `${(metric.value * 100).toFixed(1)}%`;
 	const tail = unavail || "unavailable=0";
 	const cov = formatCoverageSuffix(metric.outcome_coverage, true);
-	return `${metric.label}: ${pct} (${metric.numerator}/${metric.denominator}, steering=${metric.steering_note_count}, direction=${metric.direction_request_count}, ${tail})${cov}`;
+	return `${metric.label}: ${pct} (${metric.numerator}/${metric.denominator} ${formatMetricUnit(metric.sample_unit, metric.denominator)}, steering=${metric.steering_note_count}, direction=${metric.direction_request_count}, ${tail})${cov}`;
 }
 
 function formatTokenLedgerReasons(prefix: string, total: number, byReason: Partial<Record<string, number>>): string {

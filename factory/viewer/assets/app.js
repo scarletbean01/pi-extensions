@@ -4576,7 +4576,7 @@ function metricsDurationRow(metric, labelOverride) {
   return [
     { asRowHeader: true, content: label },
     T.mean(formatMetricsDurationMs(v.mean_ms)),
-    T.min_max_total_n(formatMetricsDurationMs(v.min_ms), formatMetricsDurationMs(v.max_ms), formatMetricsDurationMs(v.total_ms), metric.sample_size),
+    T.min_max_total_n(formatMetricsDurationMs(v.min_ms), formatMetricsDurationMs(v.max_ms), formatMetricsDurationMs(v.total_ms), metric.sample_size, T.metric_unit(metric.sample_unit, metric.sample_size)),
     formatMetricsUnavailableReasons(metric.unavailable_count, metric.unavailable_by_reason),
   ];
 }
@@ -4594,7 +4594,8 @@ function metricsRateRow(metric, extraDetail) {
     ];
   }
   const pct = `${(metric.value * 100).toFixed(1)}%`;
-  const denom = `${metric.numerator}/${metric.denominator}${extraDetail ? `, ${extraDetail}` : ""}`;
+  const unit = T.metric_unit(metric.sample_unit, metric.denominator);
+  const denom = `${metric.numerator}/${metric.denominator}${unit ? ` ${unit}` : ""}${extraDetail ? `, ${extraDetail}` : ""}`;
   return [
     { asRowHeader: true, content: label },
     pct,
@@ -4619,7 +4620,7 @@ function metricsRollbacksRow(metric, labelOverride, includeCoverage) {
   return [
     { asRowHeader: true, content: label },
     T.mean(metric.value.toFixed(2)),
-    T.total_n(metric.total_rollbacks, metric.run_count),
+    T.total_n(metric.total_rollbacks, metric.run_count, T.metric_unit(metric.sample_unit, metric.run_count)),
     formatMetricsUnavailableReasons(metric.unavailable_count, metric.unavailable_by_reason),
     coverage,
   ];
@@ -4677,11 +4678,11 @@ function statsTiles(data, m, withheld) {
   const outcomes = data.outcomes || {};
   const noData = () => document.createTextNode(LABELS.values.noDataYet);
 
-  // Runs settled
+  // Inputs settled
   if (statsHasCount(outcomes.settled_count) && outcomes.settled_count > 0) {
-    row.append(statsTile(T.stats_tile_runs_settled, String(outcomes.settled_count), T.stats_cleared_of(outcomes.cleared_count ?? 0, outcomes.settled_count)));
+    row.append(statsTile(T.stats_tile_inputs_settled, String(outcomes.settled_count), T.stats_cleared_of(outcomes.cleared_count ?? 0, outcomes.settled_count)));
   } else {
-    row.append(statsTile(T.stats_tile_runs_settled, noData()));
+    row.append(statsTile(T.stats_tile_inputs_settled, noData()));
   }
 
   // First-pass approval
@@ -4693,7 +4694,7 @@ function statsTiles(data, m, withheld) {
   // Typical cycle time
   const cycle = m.cycle_time;
   if (withheld) row.append(statsTile(labelOf("metricCycle"), T.stats_withheld_value));
-  else if (cycle?.available && cycle.value) row.append(statsTile(labelOf("metricCycle"), formatMetricsDurationMs(cycle.value.mean_ms), T.run_count(cycle.sample_size)));
+  else if (cycle?.available && cycle.value) row.append(statsTile(labelOf("metricCycle"), formatMetricsDurationMs(cycle.value.mean_ms), T.input_count(cycle.sample_size)));
   else row.append(statsTile(labelOf("metricCycle"), metricMissingNode(cycle)));
 
   // Outcomes recorded

@@ -4068,3 +4068,119 @@ test("fr-04 fix2 item 5: stale holds after discard, settled-link scoping, settle
 	roDb.close();
 	assert.equal(cancelledOnError, true, "unreadable evidence in isPreReleaseAttemptCancelled must fail closed as cancelled");
 });
+
+test("telemetry and outcomes stay truthful across pending, running, and finally settled restarts and match viewer snapshot", async t => {
+	const { formatFactoryMetricsJson, projectFactoryMetrics } = await import("../factory/telemetry.ts");
+	const { metricsSnapshot } = await import("../factory/viewer/metrics.ts");
+
+	const f = restartFixture(t, {
+		personas: ["builder"],
+		draft: {
+			topology: "chain",
+			task: "Restart telemetry",
+			project_cwd: "TEMP",
+			restart: { max_restarts: 1 },
+			agents: [{ name: "builder", sub_task: "Build" }],
+		},
+	});
+	const fac = f.publish("rst-metrics", { ...f.draft, project_cwd: f.cwd });
+	const auth = f.makeAuthority();
+	f.open()({ action: "resume", factory_id: fac.factory_id, authority: auth });
+	const in1 = f.open()({
+		action: "submit",
+		factory_id: fac.factory_id,
+		reference: "m-1",
+		brief: "Ship telemetry fix",
+		authority: auth,
+	});
+	const launches: Array<{ input_id: string; attempt_id: string; task_id: string }> = [];
+	const scheduler = createFactoryQueueScheduler({
+		factory: f.open(),
+		factoryId: fac.factory_id,
+		authority: auth,
+		onLaunch: info => launches.push({ input_id: info.input_id, attempt_id: info.attempt_id, task_id: info.task_id }),
+	});
+
+	// 1. Run 1 fails and settles with pending restart (before scheduler relaunches).
+	await scheduler.advance();
+	assert.equal(launches.length, 1);
+	await f.runWorkers(launches[0]!.task_id, { builder: { status: "failure", summary: "first try failed" } });
+	await f.open()({ action: "settle_run", factory_id: fac.factory_id, authority: auth });
+	assert.equal(launches.length, 1);
+
+	assert.throws(
+		() => f.open()({ action: "record_outcome", factory_id: fac.factory_id, input_id: in1.input_id, outcome: "merged", caller: "human" }),
+		/restart is pending/i,
+	);
+	const pendingInspect = f.open()({ action: "inspect", factory_id: fac.factory_id });
+	const pendingMetrics = projectFactoryMetrics(pendingInspect);
+	assert.equal(pendingMetrics.metrics.cycle_time.available, false);
+	assert.deepEqual(pendingMetrics.cycle_time_series, []);
+	assert.equal(pendingMetrics.outcomes.settled_count, 0);
+
+	// 2. Restart launches and is currently running.
+	await scheduler.advance();
+	assert.equal(launches.length, 2);
+	assert.equal(launches[1]!.input_id, in1.input_id);
+	assert.throws(
+		() => f.open()({ action: "record_outcome", factory_id: fac.factory_id, input_id: in1.input_id, outcome: "merged", caller: "human" }),
+		/only settled or cleared inputs accept outcome records/i,
+	);
+	const runningInspect = f.open()({ action: "inspect", factory_id: fac.factory_id });
+	const runningMetrics = projectFactoryMetrics(runningInspect);
+	assert.equal(runningMetrics.metrics.cycle_time.available, false);
+	assert.deepEqual(runningMetrics.cycle_time_series, []);
+	assert.equal(runningMetrics.outcomes.settled_count, 0);
+
+	// 3. Run 2 succeeds and settles cleanly (final settlement).
+	await f.runWorkers(launches[1]!.task_id, { builder: { status: "success", summary: "second try passed" } });
+	await scheduler.advance();
+	const out = f.open()({ action: "record_outcome", factory_id: fac.factory_id, input_id: in1.input_id, outcome: "merged", caller: "human" });
+	assert.equal(out.disposition, "settled");
+	assert.equal(out.outcome.outcome, "merged");
+
+	const finalInspect = f.open()({ action: "inspect", factory_id: fac.factory_id });
+	const run1Att = finalInspect.attempts.find(a => a.attempt_id === launches[0]!.attempt_id)!;
+	const run2Att = finalInspect.attempts.find(a => a.attempt_id === launches[1]!.attempt_id)!;
+	const acceptedMs = Date.parse(in1.accepted_at);
+	const firstReleaseMs = Date.parse(run1Att.release_authorized_at!);
+	const finalSettledMs = Date.parse(run2Att.settlement!.settled_at!);
+	const run1SettledMs = Date.parse(run1Att.settlement!.settled_at!);
+	assert.ok(finalSettledMs >= run1SettledMs, "final settlement is at or after run 1 settlement");
+
+	const finalMetrics = projectFactoryMetrics(finalInspect);
+	assert.equal(finalMetrics.metrics.queue_wait.sample_unit, "inputs");
+	assert.equal(finalMetrics.metrics.queue_wait.sample_size, 1);
+	assert.equal(finalMetrics.metrics.queue_wait.value?.mean_ms, firstReleaseMs - acceptedMs);
+	assert.equal(finalMetrics.metrics.cycle_time.sample_unit, "inputs");
+	assert.equal(finalMetrics.metrics.cycle_time.sample_size, 1);
+	assert.equal(finalMetrics.metrics.cycle_time.value?.mean_ms, finalSettledMs - acceptedMs);
+	assert.equal(finalMetrics.cycle_time_series.length, 1);
+	assert.equal(finalMetrics.cycle_time_series[0]!.settled_at, new Date(finalSettledMs).toISOString());
+	assert.equal(finalMetrics.outcomes.settled_count, 1);
+	assert.equal(finalMetrics.outcomes.with_outcome_count, 1);
+	assert.equal(finalMetrics.metrics.exhaustion_rate.denominator, 2);
+	assert.equal(finalMetrics.metrics.exhaustion_rate.sample_unit, "runs");
+	assert.equal(finalMetrics.metrics.operator_clearance_rate.denominator, 2);
+	assert.equal(finalMetrics.metrics.operator_clearance_rate.sample_unit, "runs");
+	assert.equal(finalMetrics.metrics.first_pass_approval_rate.numerator, 1);
+	assert.equal(finalMetrics.metrics.first_pass_approval_rate.denominator, 2);
+	assert.equal(finalMetrics.metrics.first_pass_approval_rate.sample_unit, "runs");
+	assert.equal(finalMetrics.metrics.rollbacks_per_bound_version.run_count, 2);
+	assert.equal(finalMetrics.metrics.rollbacks_per_bound_version.sample_unit, "runs");
+	assert.equal(finalMetrics.metrics.human_intervention_rate.denominator, 2);
+	assert.equal(finalMetrics.metrics.human_intervention_rate.sample_unit, "runs");
+
+	// Viewer snapshot agrees with CLI JSON projection on every metric, sample_unit, cycle_time_series, and outcome coverage.
+	const cliJson = JSON.parse(JSON.stringify(formatFactoryMetricsJson(finalMetrics))) as Record<string, unknown>;
+	const viewerJson = metricsSnapshot(finalInspect, [f.cwd, f.root]);
+	assert.deepEqual(viewerJson.metrics, cliJson.metrics);
+	assert.deepEqual(viewerJson.cycle_time_series, cliJson.cycle_time_series);
+	assert.deepEqual(viewerJson.token_ledger, cliJson.token_ledger);
+	assert.equal(viewerJson.speed_and_cost_withheld, cliJson.speed_and_cost_withheld);
+	const viewerOutcomes = viewerJson.outcomes as Record<string, unknown>;
+	const cliOutcomes = cliJson.outcomes as Record<string, unknown>;
+	assert.equal(viewerOutcomes.settled_count, cliOutcomes.settled_count);
+	assert.equal(viewerOutcomes.with_outcome_count, cliOutcomes.with_outcome_count);
+	assert.equal(viewerOutcomes.coverage_label, cliOutcomes.coverage_label);
+});

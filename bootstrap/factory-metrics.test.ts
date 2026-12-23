@@ -12,7 +12,7 @@ import { upstreamIndexPath, type UpstreamIndex } from "./contracts.ts";
 import { factoryOperations } from "../factory/operations.ts";
 import { BootstrapService } from "./lifecycle.ts";
 import { formatFactoryMetricsReport, projectFactoryMetrics, type FactoryMetricsProjection } from "../factory/telemetry.ts";
-import { atomicJson, completionRecord, readJson, readyPath, resultPath, type BootstrapManifest, type WorkerConfig } from "./session-store.ts";
+import { atomicJson, completionRecord, readJson, readyPath, resultPath, TOKEN_LEDGER_VERSION, type BootstrapManifest, type WorkerConfig } from "./session-store.ts";
 import { steeringDirPath, steeringNotePath } from "./steering.ts";
 
 const typeboxUrl = `data:text/javascript,${encodeURIComponent('export const Type = new Proxy({}, {get: (_, name) => (...args) => ({kind: name, args})});')}`;
@@ -212,12 +212,12 @@ test("store-only metrics match raw timestamps and split blocked-head time by blo
 	assert.deepEqual(projection.metrics.operator_clearance_rate.unavailable_by_reason, { not_settled: 2, superseded: 1 });
 
 	const report = formatFactoryMetricsReport(projection);
-	assert.match(report, /Queue wait: mean 20\.0s \(min 10\.0s, max 30\.0s, total 1\.0m, n=3, unavailable=2 \[discarded: 1, not_released: 1\]\)/);
-	assert.match(report, /Cycle time: mean 1\.5m \(min 1\.0m, max 2\.0m, total 3\.0m, n=2, unavailable=3 \[discarded: 1, not_settled: 2\]\)/);
+	assert.match(report, /Queue wait: mean 20\.0s \(min 10\.0s, max 30\.0s, total 1\.0m, n=3 inputs, unavailable=2 \[discarded: 1, not_released: 1\]\)/);
+	assert.match(report, /Cycle time: mean 1\.5m \(min 1\.0m, max 2\.0m, total 3\.0m, n=2 inputs, unavailable=3 \[discarded: 1, not_settled: 2\]\)/);
 	assert.match(report, /Blocked head \(checkout_held\):/);
 	assert.match(report, /Blocked head \(factory_held\):/);
-	assert.match(report, /Exhaustion rate: 50\.0% \(1\/2, unavailable=3 \[not_released: 1, superseded: 1, uncertain: 1\]\)/);
-	assert.match(report, /Operator clearance rate: 50\.0% \(1\/2, unavailable=3 \[not_settled: 2, superseded: 1\]\)/);
+	assert.match(report, /Exhaustion rate: 50\.0% \(1\/2 runs, unavailable=3 \[not_released: 1, superseded: 1, uncertain: 1\]\)/);
+	assert.match(report, /Operator clearance rate: 50\.0% \(1\/2 runs, unavailable=3 \[not_settled: 2, superseded: 1\]\)/);
 });
 
 test("single input settling with nothing queued reports blocked_head_time as evidence unavailable (no double-count)", () => {
@@ -766,11 +766,11 @@ test("/factory metrics prints report and --json from one shared projection witho
 	assert.equal(jsonOutput.metrics.exhaustion_rate.denominator, 2);
 	assert.equal(jsonOutput.metrics.operator_clearance_rate.numerator, 0);
 	assert.equal(jsonOutput.metrics.operator_clearance_rate.denominator, 1);
-	assert.match(humanReport, /Queue wait: mean .+ n=2, unavailable=1 \[not_released: 1\]/);
-	assert.match(humanReport, /Cycle time: mean .+ n=1, unavailable=2 \[not_settled: 2\]/);
+	assert.match(humanReport, /Queue wait: mean .+ n=2 inputs, unavailable=1 \[not_released: 1\]/);
+	assert.match(humanReport, /Cycle time: mean .+ n=1 input, unavailable=2 \[not_settled: 2\]/);
 	assert.match(humanReport, /Blocked head \(factory_held\):/);
-	assert.match(humanReport, /Exhaustion rate: 0\.0% \(0\/2, unavailable=0\)/);
-	assert.match(humanReport, /Operator clearance rate: 0\.0% \(0\/1, unavailable=1 \[not_settled: 1\]\)/);
+	assert.match(humanReport, /Exhaustion rate: 0\.0% \(0\/2 runs, unavailable=0\)/);
+	assert.match(humanReport, /Operator clearance rate: 0\.0% \(0\/1 run, unavailable=1 \[not_settled: 1\]\)/);
 
 	// Usage validation.
 	await cmd.handler("metrics metrics-pipe --bad-flag", ctx);
@@ -1393,12 +1393,12 @@ test("run-evidence metrics match prepared upstream-index, result files, steering
 	assert.equal(projection.metrics.human_intervention_rate.direction_request_count, 1);
 
 	const report = formatFactoryMetricsReport(projection);
-	assert.match(report, /First-pass approval rate: 66\.7% \(2\/3, unavailable=0\)/);
-	assert.match(report, /Rollbacks per bound version: mean 0\.67 \(total 2, n=3, unavailable=0\)/);
-	assert.match(report, /  v1: 0\.00 rollbacks\/run \(total 0, n=1, unavailable=0\)/);
-	assert.match(report, /  v2: 1\.00 rollbacks\/run \(total 2, n=2, unavailable=0\)/);
-	assert.match(report, /Check and command failure rate: 50\.0% \(2\/4, unavailable=0\)/);
-	assert.match(report, /Human intervention rate: 66\.7% \(2\/3, steering=1, direction=1, unavailable=0\)/);
+	assert.match(report, /First-pass approval rate: 66\.7% \(2\/3 runs, unavailable=0\)/);
+	assert.match(report, /Rollbacks per bound version: mean 0\.67 \(total 2, n=3 runs, unavailable=0\)/);
+	assert.match(report, /  v1: 0\.00 rollbacks\/run \(total 0, n=1 run, unavailable=0\)/);
+	assert.match(report, /  v2: 1\.00 rollbacks\/run \(total 2, n=2 runs, unavailable=0\)/);
+	assert.match(report, /Check and command failure rate: 50\.0% \(2\/4 checks, unavailable=0\)/);
+	assert.match(report, /Human intervention rate: 66\.7% \(2\/3 runs, steering=1, direction=1, unavailable=0\)/);
 });
 
 test("run-evidence metrics bucket removed sessions, uncertain runs, and damaged files without throwing", t => {
@@ -1899,4 +1899,236 @@ test("isolated unavailability paths kill M1/M2/M3/M8/M10/M11/M15/M16 and N4", t 
 	});
 	const n4 = base([makeAttempt("att_n4", "run-n4")]);
 	assert.deepEqual(n4.metrics.first_pass_approval_rate.unavailable_by_reason, { corrupt_upstream_index: 1 });
+});
+
+test("restarted inputs count once for input metrics, per run for run metrics, exclude non-final restarts from cycle_time, and label denominator units", t => {
+	const root = mkdtempSync(join(tmpdir(), "bootstrap-factory-metrics-restart-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const checkout = join(root, "repo");
+	mkdirSync(checkout, { recursive: true });
+	const paneManifest = [{ instance_id: "build", node_id: "build", persona_name: "builder", kind: "agent", attempt_id: "build.1", depends_on: [] }] as BootstrapManifest["pane_manifest"];
+	// Run 1 (failed) — 100 input / 20 output tokens, failure so not first-pass approved.
+	writePreparedRun({
+		checkout,
+		taskId: "run-r1-fail",
+		paneManifest,
+		entries: [{
+			node_id: "build",
+			instance_id: "build",
+			persona_name: "builder",
+			attempt_id: "build.1",
+			status: "failure",
+			summary: "failed attempt 1",
+			completed_at: "2026-12-13T10:02:00.000Z",
+			result_path: join(checkout, ".pi", "agent-sessions", "run-r1-fail", "build.result.json"),
+			result_hash: "h-r1",
+			verification: [{
+				check_id: "unit",
+				result: "fail",
+				attempt_id: "build.1",
+				completed_at: "2026-12-13T10:01:50.000Z",
+				scope_kind: "declared",
+				applicability: "current",
+			}],
+		}],
+		results: [{
+			file: "build.result.json",
+			payload: {
+				version: TOKEN_LEDGER_VERSION,
+				identity: { run_id: "run-r1-fail", instance_id: "build", node_id: "build", attempt_id: "build.1", persona_name: "builder" },
+				result: { agent_name: "builder", node_id: "build", status: "failure", summary: "failed attempt 1", detail: "boom" },
+				delivery: "sent",
+				completed_at: "2026-12-13T10:02:00.000Z",
+				usage: { model: "anthropic/test", input: 100, cache_read: 10, cache_write: 5, output: 20 },
+			},
+		}],
+	});
+	// Run 2 (succeeded) — 200 input / 40 output tokens, approved first pass.
+	writePreparedRun({
+		checkout,
+		taskId: "run-r1-ok",
+		paneManifest,
+		entries: [{
+			node_id: "build",
+			instance_id: "build",
+			persona_name: "builder",
+			attempt_id: "build.1",
+			status: "success",
+			summary: "succeeded attempt 2",
+			completed_at: "2026-12-13T10:06:00.000Z",
+			result_path: join(checkout, ".pi", "agent-sessions", "run-r1-ok", "build.result.json"),
+			result_hash: "h-r2",
+			verification: [{
+				check_id: "unit",
+				result: "pass",
+				attempt_id: "build.1",
+				completed_at: "2026-12-13T10:05:50.000Z",
+				scope_kind: "declared",
+				applicability: "current",
+			}],
+		}],
+		results: [{
+			file: "build.result.json",
+			payload: {
+				version: TOKEN_LEDGER_VERSION,
+				identity: { run_id: "run-r1-ok", instance_id: "build", node_id: "build", attempt_id: "build.1", persona_name: "builder" },
+				result: { agent_name: "builder", node_id: "build", status: "success", summary: "succeeded attempt 2", detail: "ok" },
+				delivery: "sent",
+				completed_at: "2026-12-13T10:06:00.000Z",
+				usage: { model: "anthropic/test", input: 200, cache_read: 20, cache_write: 10, output: 40 },
+			},
+		}],
+	});
+
+	const nonRelease = {
+		attempt_id: "att_nr",
+		input_id: "in_final",
+		task_id: "run-nr",
+		canonical_checkout: checkout,
+		bound_version: "v1",
+		state: "proven_not_released",
+		release_authorized: false,
+		release_authorized_at: null,
+		created_at: "2026-12-13T10:00:05.000Z",
+		updated_at: "2026-12-13T10:00:10.000Z",
+	};
+	const run1 = {
+		attempt_id: "att_r1",
+		input_id: "in_final",
+		task_id: "run-r1-fail",
+		canonical_checkout: checkout,
+		bound_version: "v1",
+		state: "settled",
+		release_authorized: true,
+		release_authorized_at: "2026-12-13T10:00:30.000Z", // +30s from accepted_at
+		created_at: "2026-12-13T10:00:20.000Z",
+		updated_at: "2026-12-13T10:02:00.000Z",
+		settlement: { settled_at: "2026-12-13T10:02:00.000Z" }, // +2m
+	};
+	const run2 = {
+		attempt_id: "att_r2",
+		input_id: "in_final",
+		task_id: "run-r1-ok",
+		canonical_checkout: checkout,
+		bound_version: "v1",
+		state: "settled",
+		release_authorized: true,
+		release_authorized_at: "2026-12-13T10:03:00.000Z",
+		created_at: "2026-12-13T10:02:30.000Z",
+		updated_at: "2026-12-13T10:06:00.000Z",
+		settlement: { settled_at: "2026-12-13T10:06:00.000Z" }, // +6m final
+	};
+
+	// Stage 1: Run 1 settled with a pending restart -> NOT final; cycle_time, cycle_time_series, and outcomes exclude it.
+	const pendingRestartProj = projectFactoryMetrics({
+		factory: { factory_id: "fac_rst", name: "restart-fac" },
+		queue: [{ input_id: "in_final", accepted_at: "2026-12-13T10:00:00.000Z", disposition: "settled", has_pending_restart: true }],
+		attempts: [nonRelease, run1],
+		capacity: {},
+		head_status: { eligible: true },
+		requests: [],
+		outcomes: [],
+	});
+	assert.equal(pendingRestartProj.metrics.cycle_time.available, false);
+	assert.deepEqual(pendingRestartProj.metrics.cycle_time.unavailable_by_reason, { not_settled: 1 });
+	assert.deepEqual(pendingRestartProj.cycle_time_series, []);
+	assert.equal(pendingRestartProj.outcomes.settled_count, 0);
+
+	// Stage 2: Restart launched and currently running (with earlier settled Run 1) -> STILL not final.
+	const runningRestartProj = projectFactoryMetrics({
+		factory: { factory_id: "fac_rst", name: "restart-fac" },
+		queue: [{ input_id: "in_final", accepted_at: "2026-12-13T10:00:00.000Z", disposition: "running" }],
+		attempts: [
+			nonRelease,
+			run1,
+			{ ...run2, state: "released", settlement: undefined },
+		],
+		capacity: {},
+		head_status: { eligible: false, blocking_kind: "factory_held" },
+		requests: [],
+		outcomes: [],
+	});
+	assert.equal(runningRestartProj.metrics.cycle_time.available, false);
+	assert.deepEqual(runningRestartProj.metrics.cycle_time.unavailable_by_reason, { not_settled: 1 });
+	assert.deepEqual(runningRestartProj.cycle_time_series, []);
+	assert.equal(runningRestartProj.outcomes.settled_count, 0);
+
+	// Stage 3: Finally settled after Run 2 -> input metrics count once to final settlement; run metrics count both runs.
+	const finalProj = projectFactoryMetrics({
+		factory: { factory_id: "fac_rst", name: "restart-fac" },
+		queue: [{ input_id: "in_final", accepted_at: "2026-12-13T10:00:00.000Z", disposition: "settled" }],
+		attempts: [nonRelease, run1, run2],
+		capacity: {},
+		head_status: { eligible: false, blocking_kind: "empty" },
+		requests: [],
+		outcomes: [{
+			input_id: "in_final",
+			history_count: 1,
+			current: {
+				outcome_id: "out_1",
+				factory_id: "fac_rst",
+				input_id: "in_final",
+				outcome: "merged",
+				note: "passed on restart",
+				recorded_at: "2026-12-13T10:07:00.000Z",
+				recorded_by: "human:test",
+				seq: 1,
+				record_digest: "d1",
+			},
+			history: [],
+		}],
+	});
+
+	// Input-level metrics: count once.
+	assert.equal(finalProj.metrics.queue_wait.sample_unit, "inputs");
+	assert.equal(finalProj.metrics.queue_wait.sample_size, 1);
+	assert.equal(finalProj.metrics.queue_wait.value?.mean_ms, 30_000, "accepted_at -> earliest released attempt");
+	assert.equal(finalProj.metrics.cycle_time.sample_unit, "inputs");
+	assert.equal(finalProj.metrics.cycle_time.sample_size, 1);
+	assert.equal(finalProj.metrics.cycle_time.value?.mean_ms, 360_000, "accepted_at -> final settlement (Run 2)");
+	assert.deepEqual(finalProj.cycle_time_series, [{
+		input_id: "in_final",
+		settled_at: "2026-12-13T10:06:00.000Z",
+		duration_ms: 360_000,
+	}]);
+	assert.equal(finalProj.outcomes.settled_count, 1);
+	assert.equal(finalProj.outcomes.with_outcome_count, 1);
+
+	// Hold-level metric unit.
+	assert.equal(finalProj.metrics.blocked_head_time.sample_unit, "holds");
+
+	// Run-level metrics: count Run 1 and Run 2 individually (excluding superseded non-release).
+	assert.equal(finalProj.metrics.exhaustion_rate.sample_unit, "runs");
+	assert.equal(finalProj.metrics.exhaustion_rate.denominator, 2);
+	assert.equal(finalProj.metrics.operator_clearance_rate.sample_unit, "runs");
+	assert.equal(finalProj.metrics.operator_clearance_rate.denominator, 2);
+	assert.equal(finalProj.metrics.first_pass_approval_rate.sample_unit, "runs");
+	assert.equal(finalProj.metrics.first_pass_approval_rate.numerator, 1);
+	assert.equal(finalProj.metrics.first_pass_approval_rate.denominator, 2);
+	assert.equal(finalProj.metrics.rollbacks_per_bound_version.sample_unit, "runs");
+	assert.equal(finalProj.metrics.rollbacks_per_bound_version.run_count, 2);
+	assert.equal(finalProj.metrics.rollbacks_per_bound_version.by_version.v1.sample_unit, "runs");
+	assert.equal(finalProj.metrics.human_intervention_rate.sample_unit, "runs");
+	assert.equal(finalProj.metrics.human_intervention_rate.denominator, 2);
+
+	// Check-level metric unit: 2 checks across the 2 runs (1 fail, 1 pass).
+	assert.equal(finalProj.metrics.check_and_command_failure_rate.sample_unit, "checks");
+	assert.equal(finalProj.metrics.check_and_command_failure_rate.numerator, 1);
+	assert.equal(finalProj.metrics.check_and_command_failure_rate.denominator, 2);
+
+	// Token ledger sums both terminal runs (2 node completions), skips superseded.
+	assert.equal(finalProj.token_ledger.recorded_attempts, 2);
+	assert.deepEqual(finalProj.token_ledger.totals, { input: 300, cache_read: 30, cache_write: 15, output: 60 });
+	assert.equal(finalProj.token_ledger.runs_without_evidence_count, 0);
+
+	// CLI human report states each denominator unit.
+	const report = formatFactoryMetricsReport(finalProj);
+	assert.match(report, /Queue wait: .*n=1 input,/);
+	assert.match(report, /Cycle time: .*n=1 input,/);
+	assert.match(report, /Exhaustion rate: 0\.0% \(0\/2 runs,/);
+	assert.match(report, /Operator clearance rate: 0\.0% \(0\/2 runs,/);
+	assert.match(report, /First-pass approval rate: 50\.0% \(1\/2 runs,/);
+	assert.match(report, /Rollbacks per bound version: mean 0\.00 \(total 0, n=2 runs,/);
+	assert.match(report, /Check and command failure rate: 50\.0% \(1\/2 checks,/);
+	assert.match(report, /Human intervention rate: 0\.0% \(0\/2 runs,/);
 });
