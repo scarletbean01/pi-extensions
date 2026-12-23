@@ -1085,17 +1085,18 @@ export function hasTable(db: DatabaseSync, name: string): boolean {
 }
 
 /**
- * Current factory SQLite storage version (v16): extends `factory_restarts.state` CHECK
- * constraint with `'discarded'` so operators can call off a pending **Restart** durably.
+ * Current factory SQLite storage version (v17): extends `factory_restarts.trigger` CHECK
+ * constraint with `'launch_not_released'` so proven non-release launch attempts can be
+ * restarted automatically under the same per-input limit.
  */
 export { FACTORY_STORAGE_VERSION };
-export type SchemaVer = 0 | 1 | 2 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | typeof FACTORY_STORAGE_VERSION;
+export type SchemaVer = 0 | 1 | 2 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | typeof FACTORY_STORAGE_VERSION;
 export function schemaVersion(db: DatabaseSync): SchemaVer {
 	const version = db.prepare("PRAGMA user_version").get()?.user_version;
 	if (version === 3) {
 		throw new Error("Unsupported path-only factory launch schema version 3 without physical checkout identity; refusing unsafe rekeying or clearance");
 	}
-	if (version !== 0 && version !== 1 && version !== 2 && version !== 4 && version !== 5 && version !== 6 && version !== 7 && version !== 8 && version !== 9 && version !== 10 && version !== 11 && version !== 12 && version !== 13 && version !== 14 && version !== 15 && version !== FACTORY_STORAGE_VERSION) throw new Error(`Unsupported factory storage version ${version}`);
+	if (version !== 0 && version !== 1 && version !== 2 && version !== 4 && version !== 5 && version !== 6 && version !== 7 && version !== 8 && version !== 9 && version !== 10 && version !== 11 && version !== 12 && version !== 13 && version !== 14 && version !== 15 && version !== 16 && version !== FACTORY_STORAGE_VERSION) throw new Error(`Unsupported factory storage version ${version}`);
 	if (version === 0 && db.prepare("SELECT 1 FROM sqlite_schema LIMIT 1").get()) {
 		throw new Error("Factory storage corruption detected: version-zero database has a nonempty schema");
 	}
@@ -1308,9 +1309,9 @@ export function readFailure(error: unknown): unknown {
 		: error;
 }
 
-function migrateRestartsTableToV16(db: DatabaseSync): void {
+function migrateRestartsTableToV17(db: DatabaseSync): void {
 	db.exec(`
-		CREATE TABLE factory_restarts_v16 (
+		CREATE TABLE factory_restarts_v17 (
 			restart_id TEXT PRIMARY KEY NOT NULL,
 			factory_id TEXT NOT NULL REFERENCES factories(factory_id),
 			input_id TEXT NOT NULL REFERENCES factory_inputs(input_id),
@@ -1326,7 +1327,7 @@ function migrateRestartsTableToV16(db: DatabaseSync): void {
 			record_digest TEXT NOT NULL,
 			UNIQUE (factory_id, input_id, restart_seq)
 		) STRICT;
-		INSERT INTO factory_restarts_v16 (
+		INSERT INTO factory_restarts_v17 (
 			restart_id, factory_id, input_id, from_attempt_id, restart_seq, max_restarts,
 			trigger, reason, state, launched_attempt_id, created_at, updated_at, record_digest
 		) SELECT
@@ -1334,7 +1335,7 @@ function migrateRestartsTableToV16(db: DatabaseSync): void {
 			trigger, reason, state, launched_attempt_id, created_at, updated_at, record_digest
 		FROM factory_restarts;
 		DROP TABLE factory_restarts;
-		ALTER TABLE factory_restarts_v16 RENAME TO factory_restarts;
+		ALTER TABLE factory_restarts_v17 RENAME TO factory_restarts;
 		CREATE INDEX IF NOT EXISTS factory_restarts_by_input
 			ON factory_restarts (factory_id, input_id, restart_seq);
 		CREATE UNIQUE INDEX IF NOT EXISTS factory_restarts_one_pending_per_input
@@ -1360,7 +1361,7 @@ export function ensureCurrentSchema(db: DatabaseSync): void {
 	if (schemaVersion(db) === 12) db.exec(`${FACTORY_DELETION_TABLE_SQL}\nPRAGMA user_version = 13;`);
 	if (schemaVersion(db) === 13) db.exec(`${FACTORY_INPUT_OUTCOMES_TABLE_SQL}\nPRAGMA user_version = 14;`);
 	if (schemaVersion(db) === 14) db.exec(`${FACTORY_RESTARTS_TABLE_SQL}\nPRAGMA user_version = ${FACTORY_STORAGE_VERSION};`);
-	if (schemaVersion(db) === 15) migrateRestartsTableToV16(db);
+	if (schemaVersion(db) === 15 || schemaVersion(db) === 16) migrateRestartsTableToV17(db);
 }
 
 export function ensureV4Schema(db: DatabaseSync): SchemaVer {
@@ -1669,15 +1670,15 @@ export function resolveBoundVersion(
 }
 
 /** Run controls and release gates also accept legacy runs, without migrating their storage. */
-export function assertLaunchStorageSchema(db: DatabaseSync, gate: string): 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | typeof FACTORY_STORAGE_VERSION {
+export function assertLaunchStorageSchema(db: DatabaseSync, gate: string): 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | typeof FACTORY_STORAGE_VERSION {
 	const version = schemaVersion(db);
-	if (version !== 4 && version !== 5 && version !== 6 && version !== 7 && version !== 8 && version !== 9 && version !== 10 && version !== 11 && version !== 12 && version !== 13 && version !== 14 && version !== 15 && version !== FACTORY_STORAGE_VERSION) throw new Error(`Factory storage version mismatch at ${gate}`);
+	if (version !== 4 && version !== 5 && version !== 6 && version !== 7 && version !== 8 && version !== 9 && version !== 10 && version !== 11 && version !== 12 && version !== 13 && version !== 14 && version !== 15 && version !== 16 && version !== FACTORY_STORAGE_VERSION) throw new Error(`Factory storage version mismatch at ${gate}`);
 	return version;
 }
 
 export function verifyBoundVersionAtGate(
 	db: DatabaseSync,
-	schemaVer: 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | typeof FACTORY_STORAGE_VERSION,
+	schemaVer: 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | typeof FACTORY_STORAGE_VERSION,
 	factoryRow: StoredFactory,
 	boundVersion: string,
 	checkout: string,
@@ -1950,6 +1951,12 @@ export function selectRestartReportRow(db: DatabaseSync, restartId: string): Sto
 	return raw === undefined ? undefined : validateRestartReportRow(decodeStoredRestartReportRow(raw));
 }
 
+export function restartTriggerLabel(trigger: RestartTrigger): string {
+	if (trigger === "run_blocked") return "blocked";
+	if (trigger === "launch_not_released") return "launch not released";
+	return "failed";
+}
+
 export function restartTriggerOutcome(trigger: RestartTrigger): "blocked" | "failed" {
 	return trigger === "run_blocked" ? "blocked" : "failed";
 }
@@ -2001,11 +2008,14 @@ export function lookupRestartReportForAttemptLaunch(
 ): RestartReportLookup {
 	let restart: StoredRestart | undefined;
 	let fromTaskId: string | undefined;
-	if (options.pendingRestart) {
+	if (options.pendingRestart && options.pendingRestart.trigger !== "launch_not_released") {
 		restart = options.pendingRestart;
 		fromTaskId = options.attempts?.find(a => a.attempt_id === restart!.from_attempt_id)?.task_id;
 	} else {
-		if (!options.retryPriorAttemptId || !options.attempts?.length || version < 15) {
+		const priorAttemptId = options.pendingRestart?.trigger === "launch_not_released"
+			? options.pendingRestart.from_attempt_id
+			: options.retryPriorAttemptId;
+		if (!priorAttemptId || !options.attempts?.length || version < 15) {
 			return { kind: "none" };
 		}
 		const attempts = options.attempts;
@@ -2019,7 +2029,7 @@ export function lookupRestartReportForAttemptLaunch(
 		const matched = restartRows.find(row => row.state === "launched" && row.from_attempt_id === lastSettled.attempt_id);
 		if (!matched || !matched.launched_attempt_id) return { kind: "none" };
 		const launchedIdx = attempts.findIndex(a => a.attempt_id === matched.launched_attempt_id);
-		const priorIdx = attempts.findIndex(a => a.attempt_id === options.retryPriorAttemptId);
+		const priorIdx = attempts.findIndex(a => a.attempt_id === priorAttemptId);
 		if (launchedIdx <= lastSettledIdx || priorIdx < launchedIdx) return { kind: "none" };
 		restart = matched;
 		fromTaskId = lastSettled.task_id;

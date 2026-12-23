@@ -388,7 +388,7 @@ function isValidRestartedSourceAttempt(
 	inputRow: Pick<StoredInput, "disposition">,
 ): boolean {
 	if (attempt.state !== "settled" || version < 15) return false;
-	if (!["settled", "launching", "running", "cleared"].includes(inputRow.disposition)) return false;
+	if (!["settled", "launching", "running", "cleared", "discarded"].includes(inputRow.disposition)) return false;
 	if (!db.prepare("SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND name = 'factory_restarts'").get()) {
 		return false;
 	}
@@ -593,6 +593,228 @@ export function evaluateTerminallySupersededStructure(params: {
 }
 
 /**
+ * Shared pure structural/invariant evaluator for a `proven_not_released` attempt belonging to an
+ * input whose pending `launch_not_released` restart was called off via `/factory discard`.
+ */
+export function evaluateDiscardedNonReleaseStructure(params: {
+	attempt: TerminallySupersededAttemptView;
+	inputRow: { factory_id: string; bound_version: string; disposition: string };
+	siblings: readonly TerminallySupersededSiblingView[];
+	hasActiveHold: boolean;
+	matchingManagedRuns: readonly StoredManagedRun[];
+	expectedFactoryId: string;
+	expectedFactoryName: string;
+	expectedStateDbPath: string;
+	restartedLinks?: ReadonlyMap<string, string>;
+	discardedNonReleaseAttemptIds?: ReadonlySet<string>;
+}): { matched: false } | { matched: true; ok: true; managedRunPresent: boolean } | { matched: true; ok: false; reason: string } {
+	const {
+		attempt,
+		inputRow,
+		siblings,
+		hasActiveHold,
+		matchingManagedRuns,
+		expectedFactoryId,
+		expectedFactoryName,
+		expectedStateDbPath,
+		restartedLinks,
+		discardedNonReleaseAttemptIds,
+	} = params;
+	if (attempt.state !== "proven_not_released" || inputRow.disposition !== "discarded") {
+		return { matched: false };
+	}
+	if (!discardedNonReleaseAttemptIds || discardedNonReleaseAttemptIds.size === 0) {
+		return { matched: false };
+	}
+	const attemptIdx = siblings.findIndex(item => item.attempt_id === attempt.attempt_id);
+	const tail = siblings[siblings.length - 1];
+	if (attemptIdx < 0 || !tail || !discardedNonReleaseAttemptIds.has(tail.attempt_id)) {
+		return { matched: false };
+	}
+	if (
+		attempt.factory_id !== expectedFactoryId
+		|| !isZeroAuthorized(attempt.release_authorized)
+		|| attempt.release_authorized_at !== null
+		|| attempt.release_token_digest !== null
+		|| attempt.release_nonce_digest !== null
+		|| attempt.error !== PROVEN_NON_RELEASE_ERROR
+		|| inputRow.factory_id !== expectedFactoryId
+		|| inputRow.bound_version !== attempt.bound_version
+		|| tail.factory_id !== expectedFactoryId
+		|| tail.bound_version !== attempt.bound_version
+		|| tail.state !== "proven_not_released"
+		|| !isZeroAuthorized(tail.release_authorized)
+	) {
+		return { matched: true, ok: false, reason: `Discarded proven_not_released attempt ${attempt.attempt_id} has invalid release or input metadata` };
+	}
+	for (let i = attemptIdx; i < siblings.length - 1; i++) {
+		const cur = siblings[i]!;
+		if (cur.factory_id !== expectedFactoryId || cur.bound_version !== attempt.bound_version) {
+			return { matched: true, ok: false, reason: `Discarded attempt ${attempt.attempt_id} conflicts with sibling attempt identity` };
+		}
+		if (cur.state === "proven_not_released" && isZeroAuthorized(cur.release_authorized)) continue;
+		if (isValidSettledRestartSource(cur, siblings[i + 1], expectedFactoryId, attempt.bound_version, restartedLinks)) continue;
+		return { matched: true, ok: false, reason: `Discarded attempt ${attempt.attempt_id} conflicts with sibling attempt state "${cur.state}"` };
+	}
+	if (hasActiveHold) {
+		return { matched: true, ok: false, reason: `Discarded attempt ${attempt.attempt_id} still has an active capacity hold` };
+	}
+	if (matchingManagedRuns.length > 1) {
+		return { matched: true, ok: false, reason: `Discarded attempt ${attempt.attempt_id} has multiple coordination managed_run records` };
+	}
+	let managedRunPresent = false;
+	if (matchingManagedRuns.length === 1) {
+		let mr: StoredManagedRun;
+		try {
+			mr = validateManagedRunRow(matchingManagedRuns[0]!);
+		} catch (error) {
+			return { matched: true, ok: false, reason: errorMessage(error) };
+		}
+		if (
+			mr.task_id !== attempt.task_id
+			|| mr.request_id_digest !== sha256Hex(attempt.request_id)
+			|| mr.factory_id !== expectedFactoryId
+			|| mr.factory_name !== expectedFactoryName
+			|| mr.factory_db_path !== expectedStateDbPath
+			|| mr.input_id !== attempt.input_id
+			|| mr.attempt_id !== attempt.attempt_id
+			|| mr.canonical_checkout !== attempt.canonical_checkout
+			|| mr.checkout_key !== attempt.checkout_key
+		) {
+			return { matched: true, ok: false, reason: "Managed run association is missing or mismatched" };
+		}
+		managedRunPresent = true;
+	}
+	return { matched: true, ok: true, managedRunPresent };
+}
+
+/**
+ * Load validated `from_attempt_id`s for `launch_not_released` restarts that were discarded on an input.
+ */
+function loadDiscardedNonReleaseAttemptIds(
+	db: DatabaseSync,
+	version: number,
+	factoryId: string,
+	inputId: string,
+): { ok: true; ids: Set<string> } | { ok: false; reason: string } {
+	const ids = new Set<string>();
+	if (version < 15) return { ok: true, ids };
+	if (!db.prepare("SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND name = 'factory_restarts'").get()) {
+		return { ok: false, reason: MISSING_RESTART_TABLE_ERROR };
+	}
+	try {
+		const rows = db.prepare(
+			`SELECT restart_id, factory_id, input_id, from_attempt_id, restart_seq, max_restarts, trigger, reason,
+				state, launched_attempt_id, created_at, updated_at, record_digest
+			FROM main.factory_restarts WHERE factory_id = ? AND input_id = ? AND trigger = 'launch_not_released' AND state = 'discarded'`,
+		).all(factoryId, inputId) as unknown as StoredRestart[];
+		for (const raw of rows) {
+			const row = validateRestartRow(raw);
+			ids.add(row.from_attempt_id);
+		}
+		return { ok: true, ids };
+	} catch (error) {
+		return { ok: false, reason: errorMessage(error) };
+	}
+}
+
+/**
+ * Verify whether a `proven_not_released` attempt belongs to an input whose pending
+ * `launch_not_released` restart was discarded via `/factory discard` (with holds released
+ * and non-release evidence verified).
+ */
+export function verifyDiscardedNonReleaseAttempt(params: {
+	db: DatabaseSync;
+	attempt: StoredAttemptWithRowId;
+	inputRow: StoredInput;
+	meta: FactoryManagedInfo;
+	releaseMarkerPresent?: boolean;
+	sessionDirRemoved?: boolean;
+}): { matched: false } | { matched: true; ok: true; managedRunPresent: boolean } | { matched: true; ok: false; reason: string } {
+	const { db, attempt, inputRow, meta } = params;
+	if (attempt.state !== "proven_not_released" || inputRow.disposition !== "discarded") {
+		return { matched: false };
+	}
+	const mainVersion = Number(db.prepare("PRAGMA main.user_version").get()?.user_version ?? 0);
+	const discardedIdsRes = loadDiscardedNonReleaseAttemptIds(db, mainVersion, meta.factory_id, meta.input_id);
+	if (!discardedIdsRes.ok) {
+		return { matched: true, ok: false, reason: discardedIdsRes.reason };
+	}
+	if (discardedIdsRes.ids.size === 0) {
+		return { matched: false };
+	}
+	let siblingsRaw: StoredAttemptWithRowId[];
+	try {
+		siblingsRaw = db.prepare(
+			`SELECT rowid, attempt_id, factory_id, input_id, bound_version, request_id, task_id, canonical_checkout, checkout_key, state,
+				release_authorized, release_authorized_at, release_token_digest, release_nonce_digest, error, created_at, updated_at, record_digest
+			FROM main.factory_attempts WHERE factory_id = ? AND input_id = ? ORDER BY created_at ASC, rowid ASC`,
+		).all(meta.factory_id, meta.input_id) as unknown as StoredAttemptWithRowId[];
+	} catch (error) {
+		return { matched: true, ok: false, reason: errorMessage(error) };
+	}
+	const siblings: TerminallySupersededSiblingView[] = [];
+	for (const raw of siblingsRaw) {
+		try {
+			const validated = validateAttemptRow(raw);
+			siblings.push({
+				attempt_id: validated.attempt_id,
+				factory_id: validated.factory_id,
+				input_id: validated.input_id,
+				bound_version: validated.bound_version,
+				state: validated.state,
+				release_authorized: validated.release_authorized,
+				release_authorized_at: validated.release_authorized_at,
+				release_token_digest: validated.release_token_digest,
+				release_nonce_digest: validated.release_nonce_digest,
+				has_terminal_record: typeof validated.error === "string" && validated.error.length > 0,
+			});
+		} catch (error) {
+			return { matched: true, ok: false, reason: errorMessage(error) };
+		}
+	}
+	const restartLinksResult = loadValidatedRestartLinks(db, mainVersion, meta.factory_id, meta.input_id);
+	if (!restartLinksResult.ok) {
+		return { matched: true, ok: false, reason: restartLinksResult.reason };
+	}
+	const hasActiveHold = Boolean(
+		db.prepare("SELECT 1 AS x FROM main.factory_holds WHERE attempt_id = ? OR input_id = ?").get(attempt.attempt_id, attempt.input_id)
+		|| db.prepare("SELECT 1 AS x FROM coord.checkout_holds WHERE attempt_id = ? OR (factory_id = ? AND input_id = ?)").get(attempt.attempt_id, meta.factory_id, attempt.input_id),
+	);
+	const matchingManagedRuns = db.prepare(
+		`SELECT task_id, request_id_digest, factory_id, factory_name, factory_db_path, input_id, attempt_id, canonical_checkout, checkout_key, created_at, record_digest
+		FROM coord.managed_runs WHERE task_id = ? OR attempt_id = ?`,
+	).all(attempt.task_id, attempt.attempt_id) as unknown as StoredManagedRun[];
+	const structural = evaluateDiscardedNonReleaseStructure({
+		attempt,
+		inputRow,
+		siblings,
+		hasActiveHold,
+		matchingManagedRuns,
+		expectedFactoryId: meta.factory_id,
+		expectedFactoryName: meta.factory_name,
+		expectedStateDbPath: meta.state_db_path,
+		restartedLinks: restartLinksResult.links,
+		discardedNonReleaseAttemptIds: discardedIdsRes.ids,
+	});
+	if (!structural.matched || !structural.ok) {
+		return structural;
+	}
+	if (params.releaseMarkerPresent) {
+		return { matched: true, ok: false, reason: "Contradictory release marker exists for discarded proven non-release" };
+	}
+	if (params.sessionDirRemoved) {
+		return { matched: true, ok: false, reason: "Session directory is unavailable to verify discarded non-release evidence" };
+	}
+	try {
+		verifyFactoryNonReleaseEvidence(attempt.task_id, meta, { db, requireAbortWhenError: true, rejectUncertainManifest: true });
+	} catch (error) {
+		return { matched: true, ok: false, reason: errorMessage(error) };
+	}
+	return structural;
+}
+
+/**
  * Verify whether an attempt is a "terminally superseded non-release" attempt:
  * `proven_not_released`, `release_authorized = 0`, all release digests/timestamps null,
  * exact error `"release permission was never committed"`, a strictly later sibling attempt of the
@@ -647,10 +869,11 @@ export function verifyTerminallySupersededNonReleaseAttempt(params: {
 	if (!restartLinksResult.ok) {
 		return { matched: true, ok: false, reason: restartLinksResult.reason };
 	}
+	const hasSettledRestartLink = siblings.some(s => s.state === "settled" && restartLinksResult.links.has(s.attempt_id));
 	const hasActiveHold = Boolean(
 		db.prepare("SELECT 1 AS x FROM main.factory_holds WHERE attempt_id = ?").get(attempt.attempt_id)
 		|| db.prepare("SELECT 1 AS x FROM coord.checkout_holds WHERE attempt_id = ?").get(attempt.attempt_id)
-		|| (restartLinksResult.links.size === 0 && (
+		|| (!hasSettledRestartLink && (
 			db.prepare("SELECT 1 AS x FROM main.factory_holds WHERE input_id = ?").get(attempt.input_id)
 			|| db.prepare("SELECT 1 AS x FROM coord.checkout_holds WHERE factory_id = ? AND input_id = ?").get(meta.factory_id, attempt.input_id)
 		)),
@@ -861,7 +1084,7 @@ export function inspectFactoryReleaseState(params: {
 			db.exec("PRAGMA query_only = ON; BEGIN");
 			const version = db.prepare("PRAGMA main.user_version").get()?.user_version;
 			const coordVersion = db.prepare("PRAGMA coord.user_version").get()?.user_version;
-			if ((version !== 4 && version !== 5 && version !== 6 && version !== 7 && version !== 8 && version !== 9 && version !== 10 && version !== 11 && version !== 12 && version !== 13 && version !== 14 && version !== 15 && version !== FACTORY_STORAGE_VERSION) || coordVersion !== 2) {
+			if ((version !== 4 && version !== 5 && version !== 6 && version !== 7 && version !== 8 && version !== 9 && version !== 10 && version !== 11 && version !== 12 && version !== 13 && version !== 14 && version !== 15 && version !== 16 && version !== FACTORY_STORAGE_VERSION) || coordVersion !== 2) {
 				return fail(`Unsupported factory storage version (main=${version}, coord=${coordVersion})`);
 			}
 			if (version >= 12 && !db.prepare("SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND name = 'factory_constraint_proposals'").get()) {
@@ -1015,6 +1238,28 @@ export function inspectFactoryReleaseState(params: {
 				if (superseded.matched) {
 					if (!superseded.ok) {
 						return fail(superseded.reason, attemptFailExtra);
+					}
+					return {
+						kind: "historical_non_release",
+						release_authorized: false,
+						attempt_state: attempt.state,
+						release_marker_present: false,
+						submitted_brief: inputRow.brief,
+						submitted_brief_digest: inputRow.brief_digest,
+						...(verified_binding ? { verified_binding } : {}),
+					};
+				}
+				const discarded = verifyDiscardedNonReleaseAttempt({
+					db,
+					attempt: { ...attempt, rowid: rawAttempt.rowid },
+					inputRow,
+					meta,
+					releaseMarkerPresent,
+					sessionDirRemoved: Boolean(sessionDirRemoved) || !sessionExists,
+				});
+				if (discarded.matched) {
+					if (!discarded.ok) {
+						return fail(discarded.reason, attemptFailExtra);
 					}
 					return {
 						kind: "historical_non_release",

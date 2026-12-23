@@ -47,6 +47,8 @@ import {
 	checkSelfSessionPreReleaseNonRelease,
 	decodeSettlement,
 	hasConsistentUnreleasedHoldBinding,
+	insertPendingNonReleaseRestart,
+	planNonReleaseRestart,
 	selectAttemptsWithTokens,
 	verifyAttemptRow,
 	verifyHistoricalNonReleaseRun,
@@ -171,11 +173,28 @@ export async function launchOrRetryFactory(ctx: LaunchContext, request: Launch |
 				? selectAttemptsWithTokens(ro, factoryId, catalog.currentVersion)
 				: { attempts: [], tokenDigests: new Map<string, string | null>(), nonceDigests: new Map<string, string | null>(), checkoutKeys: new Map<string, string>() };
 			const factoryHold = version >= 4 ? selectFactoryHold(ro, factoryId) : undefined;
-			const pendingRestartInputIds = selectPendingRestartInputIds(ro, factoryId, version);
-			const restartedLinks = selectRestartedLinks(ro, factoryId, version);
+			const restartRows = selectRestartRows(ro, factoryId, version);
+			const pendingRestartInputIds = new Set<string>();
+			const pendingNonReleaseRestartByInput = new Map<string, StoredRestart>();
+			const discardedNonReleaseAttemptIds = new Set<string>();
+			const restartedLinks = new Map<string, string>();
+			for (const r of restartRows) {
+				if (r.state === "pending") {
+					pendingRestartInputIds.add(r.input_id);
+					if (r.trigger === "launch_not_released") pendingNonReleaseRestartByInput.set(r.input_id, r);
+				} else if (r.state === "launched" && r.launched_attempt_id) {
+					restartedLinks.set(r.from_attempt_id, r.launched_attempt_id);
+				} else if (r.state === "discarded" && r.trigger === "launch_not_released") {
+					discardedNonReleaseAttemptIds.add(r.from_attempt_id);
+				}
+			}
 			// Retry is permitted only for the exact attempt whose durable takeover reconciliation fenced release.
 			let retryProofValid = false;
 			if (retryRequest) {
+				const pendingForRetry = selectPendingRestartForInput(ro, factoryId, retryRequest.input_id, version);
+				if (pendingForRetry) {
+					throw new Error(`Retry refused: automatic restart ${pendingForRetry.restart_id} (${pendingForRetry.restart_seq}/${pendingForRetry.max_restarts}) is already pending for input ${retryRequest.input_id}; let it launch or call it off with /factory discard ${factoryId} ${retryRequest.input_id}`);
+				}
 				const priorRaw = ro.prepare(`SELECT attempt_id, factory_id, input_id, bound_version, request_id, task_id, canonical_checkout, checkout_key, state, release_authorized, release_authorized_at, release_token_digest, release_nonce_digest, error, created_at, updated_at, record_digest FROM factory_attempts WHERE attempt_id = ?`).get(retryRequest.previous_attempt_id) as StoredAttempt | undefined;
 				if (!priorRaw) throw new Error(`Retry prior attempt ${retryRequest.previous_attempt_id} is missing`);
 				const prior = verifyAttemptRow(priorRaw);
@@ -223,6 +242,8 @@ export async function launchOrRetryFactory(ctx: LaunchContext, request: Launch |
 				attemptNonceDigests: nonceDigests,
 				attemptCheckoutKeys: checkoutKeys,
 				pendingRestartInputIds,
+				pendingNonReleaseRestartByInput,
+				discardedNonReleaseAttemptIds,
 				restartedLinks,
 				factoryHold,
 				checkoutHold: coordEv.checkoutHold,
@@ -253,7 +274,7 @@ export async function launchOrRetryFactory(ctx: LaunchContext, request: Launch |
 			request.assertAuthorityAndTrust?.(canonicalCheckout);
 			const canonicalCoordDb = existsSync(coordPath) ? realpathSync(coordPath) : coordPath;
 			const inputAttempts = attempts.filter(a => a.input_id === head!.input_id);
-			const preflightPendingRestart = !retryRequest && head!.disposition === "settled"
+			const preflightPendingRestart = !retryRequest && (head!.disposition === "settled" || (head!.disposition === "launching" && pendingRestartInputIds.has(head!.input_id)))
 				? selectPendingRestartForInput(ro, factoryId, head!.input_id, version)
 				: undefined;
 			const preflightLookup = lookupRestartReportForAttemptLaunch(ro, factoryId, head!.input_id, version, {
@@ -296,6 +317,7 @@ export async function launchOrRetryFactory(ctx: LaunchContext, request: Launch |
 	let committedCheckoutKey: string | undefined;
 	let committedBoundVersion: string | undefined;
 	let committedRestart: LaunchResult["restart"];
+	let committedRestartFromAttemptId: string | undefined;
 
 	const manifest = await bootstrap.launchFromDefinition({
 		definition: preflightDefinition,
@@ -329,8 +351,21 @@ export async function launchOrRetryFactory(ctx: LaunchContext, request: Launch |
 				const catalog = loadFactoryVersionCatalog(db, 7, factoryRow, { strictHistory: false });
 				const verifiedInputs = verifyQueueCompleteness(factoryRow, inputs, state.last_input_position, catalog.currentVersion);
 				const { attempts: existingAttempts, tokenDigests: existingTokenDigests, nonceDigests: existingNonceDigests, checkoutKeys: existingCheckoutKeys } = selectAttemptsWithTokens(db, factoryId, catalog.currentVersion);
-				const reservePendingRestarts = selectPendingRestartInputIds(db, factoryId, FACTORY_STORAGE_VERSION);
-				const reserveRestartedLinks = selectRestartedLinks(db, factoryId, FACTORY_STORAGE_VERSION);
+				const reserveRestartRows = selectRestartRows(db, factoryId, FACTORY_STORAGE_VERSION);
+				const reservePendingRestarts = new Set<string>();
+				const reservePendingNonReleaseByInput = new Map<string, StoredRestart>();
+				const reserveDiscardedNonReleaseIds = new Set<string>();
+				const reserveRestartedLinks = new Map<string, string>();
+				for (const r of reserveRestartRows) {
+					if (r.state === "pending") {
+						reservePendingRestarts.add(r.input_id);
+						if (r.trigger === "launch_not_released") reservePendingNonReleaseByInput.set(r.input_id, r);
+					} else if (r.state === "launched" && r.launched_attempt_id) {
+						reserveRestartedLinks.set(r.from_attempt_id, r.launched_attempt_id);
+					} else if (r.state === "discarded" && r.trigger === "launch_not_released") {
+						reserveDiscardedNonReleaseIds.add(r.from_attempt_id);
+					}
+				}
 				// Re-resolve the normal FIFO head or exact retry input inside the reservation transaction.
 				const reserveHead = retryRequest ? verifiedInputs.find(item => item.input_id === retryRequest.input_id) : firstWaitingInput(verifiedInputs, existingAttempts, reservePendingRestarts);
 				if (!reserveHead || reserveHead.input_id !== headInput.input_id) {
@@ -376,6 +411,8 @@ export async function launchOrRetryFactory(ctx: LaunchContext, request: Launch |
 					attemptNonceDigests: existingNonceDigests,
 					attemptCheckoutKeys: existingCheckoutKeys,
 					pendingRestartInputIds: reservePendingRestarts,
+					pendingNonReleaseRestartByInput: reservePendingNonReleaseByInput,
+					discardedNonReleaseAttemptIds: reserveDiscardedNonReleaseIds,
 					restartedLinks: reserveRestartedLinks,
 					factoryHold: existingFactoryHold,
 					checkoutHold: coordEv.checkoutHold,
@@ -397,6 +434,10 @@ export async function launchOrRetryFactory(ctx: LaunchContext, request: Launch |
 				}
 				let retryReservationValid = false;
 				if (retryRequest) {
+					const pendingForRetry = selectPendingRestartForInput(db, factoryId, retryRequest.input_id, FACTORY_STORAGE_VERSION);
+					if (pendingForRetry) {
+						throw new Error(`Retry refused: automatic restart ${pendingForRetry.restart_id} (${pendingForRetry.restart_seq}/${pendingForRetry.max_restarts}) is already pending for input ${retryRequest.input_id}; let it launch or call it off with /factory discard ${factoryId} ${retryRequest.input_id}`);
+					}
 					const priorRaw = db.prepare(`SELECT attempt_id, factory_id, input_id, bound_version, request_id, task_id, canonical_checkout, checkout_key, state, release_authorized, release_authorized_at, release_token_digest, release_nonce_digest, error, created_at, updated_at, record_digest FROM factory_attempts WHERE attempt_id = ?`).get(retryRequest.previous_attempt_id) as StoredAttempt | undefined;
 					if (!priorRaw) throw new Error("Retry prior attempt disappeared before reservation");
 					const prior = verifyAttemptRow(priorRaw);
@@ -416,11 +457,49 @@ export async function launchOrRetryFactory(ctx: LaunchContext, request: Launch |
 				if (headRow.input_id !== headInput.input_id) {
 					throw new Error(`FIFO head changed before reservation (${headRow.input_id} !== ${headInput.input_id})`);
 				}
-				const pendingRestartRow: StoredRestart | undefined = !retryRequest && headRow.disposition === "settled"
+				const pendingRestartRow: StoredRestart | undefined = !retryRequest && (headRow.disposition === "settled" || (headRow.disposition === "launching" && reservePendingRestarts.has(headRow.input_id)))
 					? selectPendingRestartForInput(db, factoryId, headRow.input_id, FACTORY_STORAGE_VERSION)
 					: undefined;
 				if (!retryRequest && headRow.disposition === "settled" && !pendingRestartRow) {
 					throw new Error(`Pending restart for input ${headRow.input_id} is no longer available before reservation`);
+				}
+				let pendingNonReleaseFromAttemptId: string | undefined;
+				if (!retryRequest && headRow.disposition === "launching") {
+					if (!pendingRestartRow || pendingRestartRow.trigger !== "launch_not_released") {
+						throw new Error(`Pending non-release restart for input ${headRow.input_id} is no longer available before reservation`);
+					}
+					const priorRaw = db.prepare(`SELECT attempt_id, factory_id, input_id, bound_version, request_id, task_id, canonical_checkout, checkout_key, state, release_authorized, release_authorized_at, release_token_digest, release_nonce_digest, error, created_at, updated_at, record_digest FROM factory_attempts WHERE attempt_id = ?`).get(pendingRestartRow.from_attempt_id) as StoredAttempt | undefined;
+					if (!priorRaw) throw new Error("Non-release restart prior attempt disappeared before reservation");
+					const prior = verifyAttemptRow(priorRaw);
+					const oldF = selectFactoryHold(db, factoryId);
+					const oldC = selectCheckoutHold(db, prior.canonical_checkout);
+					if (
+						prior.state !== "proven_not_released"
+						|| prior.release_authorized
+						|| prior.input_id !== headRow.input_id
+						|| prior.factory_id !== factoryId
+						|| prior.bound_version !== reserveHead.bound_version
+						|| !oldF || !oldC
+						|| prior.request_id !== oldF.request_id
+						|| prior.request_id !== oldC.request_id
+						|| prior.task_id !== oldF.task_id
+						|| prior.task_id !== oldC.task_id
+						|| prior.attempt_id !== oldF.attempt_id
+						|| prior.attempt_id !== oldC.attempt_id
+						|| oldF.input_id !== prior.input_id
+						|| oldF.state !== "failed_before_release"
+						|| oldC.input_id !== prior.input_id
+						|| oldC.state !== "failed_before_release"
+						|| oldC.factory_id !== factoryId
+						|| oldC.factory_db_path !== canonicalFactoryDb
+						|| oldC.canonical_checkout !== prior.canonical_checkout
+						|| oldC.checkout_key !== priorRaw.checkout_key
+						|| verifiedInputs.some(item => isInputQueued({ disposition: item.disposition, has_pending_restart: reservePendingRestarts.has(item.input_id) }) && item.queue_position < reserveHead.queue_position)
+					) {
+						throw new Error("Non-release restart proof, FIFO position, or held identities changed before reservation");
+					}
+					verifyHistoricalNonReleaseRun(priorRaw, factoryId, factoryRow.name, canonicalFactoryDb, canonicalCoordDb, bootstrap);
+					pendingNonReleaseFromAttemptId = pendingRestartRow.from_attempt_id;
 				}
 				const reserveInputAttempts = existingAttempts.filter(a => a.input_id === headRow.input_id);
 				const reserveLookup = lookupRestartReportForAttemptLaunch(db, factoryId, headRow.input_id, FACTORY_STORAGE_VERSION, {
@@ -596,6 +675,8 @@ export async function launchOrRetryFactory(ctx: LaunchContext, request: Launch |
 					if (Number(restartUpdate.changes) !== 1) {
 						throw new Error(`Pending restart ${pendingRestartRow.restart_id} was already claimed before reservation commit`);
 					}
+					const fromTaskId = reserveInputAttempts.find(a => a.attempt_id === pendingRestartRow.from_attempt_id)?.task_id
+						?? (reserveLookup.kind !== "none" ? reserveLookup.fromTaskId : undefined);
 					committedRestart = {
 						restart_id: pendingRestartRow.restart_id,
 						restart_seq: pendingRestartRow.restart_seq,
@@ -604,7 +685,7 @@ export async function launchOrRetryFactory(ctx: LaunchContext, request: Launch |
 						trigger: pendingRestartRow.trigger,
 						reason: pendingRestartRow.reason,
 						from_attempt_id: pendingRestartRow.from_attempt_id,
-						...(reserveLookup.kind !== "none" && reserveLookup.fromTaskId ? { from_task_id: reserveLookup.fromTaskId } : {}),
+						...(fromTaskId ? { from_task_id: fromTaskId } : {}),
 					};
 				}
 
@@ -652,6 +733,7 @@ export async function launchOrRetryFactory(ctx: LaunchContext, request: Launch |
 				committedCheckout = canonicalCheckout;
 				committedCheckoutKey = checkoutKey;
 				committedBoundVersion = headRow.bound_version;
+				committedRestartFromAttemptId = pendingNonReleaseFromAttemptId;
 				return { request_id: requestId, task_id: taskId, factory_managed };
 			} finally {
 				if (inTx) try { db.exec("ROLLBACK"); } catch { /* already closed or rolled back */ }
@@ -806,16 +888,17 @@ export async function launchOrRetryFactory(ctx: LaunchContext, request: Launch |
 				) {
 					throw new Error(`Hold mismatch at release gate for attempt ${committedAttemptId}`);
 				}
-				const historicalRows = retryRequest ? db.prepare(`SELECT attempt_id, factory_id, input_id, bound_version, request_id, task_id, canonical_checkout, checkout_key, state, release_authorized, release_authorized_at, release_token_digest, release_nonce_digest, error, created_at, updated_at, record_digest FROM factory_attempts WHERE input_id = ? AND attempt_id <> ? ORDER BY created_at, rowid`).all(headInput.input_id, committedAttemptId).map(decodeStoredAttemptRow) : [];
+				const checkNonReleaseHistory = retryRequest ? retryRequest.previous_attempt_id : committedRestartFromAttemptId;
+				const historicalRows = checkNonReleaseHistory !== undefined ? db.prepare(`SELECT attempt_id, factory_id, input_id, bound_version, request_id, task_id, canonical_checkout, checkout_key, state, release_authorized, release_authorized_at, release_token_digest, release_nonce_digest, error, created_at, updated_at, record_digest FROM factory_attempts WHERE input_id = ? AND attempt_id <> ? ORDER BY created_at, rowid`).all(headInput.input_id, committedAttemptId).map(decodeStoredAttemptRow) : [];
 				const isReleaseGateSupersededRun = (run: StoredManagedRun): boolean =>
 					run.factory_id === factoryId && run.factory_db_path === committedFactoryDbPath
 						? verifyTerminallySupersededRunRowInDb(db, run, factoryRow.name, committedFactoryDbPath!, committedCoordDbPath!, bootstrap)
 						: verifyCrossRootTerminallySupersededRun(run, committedCoordDbPath!, bootstrap);
-				let historicalRunsValid = !retryRequest
+				let historicalRunsValid = checkNonReleaseHistory === undefined
 					? checkoutRuns.some(run => run.task_id === committedTaskId)
 						&& checkoutRuns.every(run => run.task_id === committedTaskId || isReleaseGateSupersededRun(run))
 					: false;
-				if (retryRequest && historicalRows.length >= 1 && checkoutRuns.length >= 1) {
+				if (checkNonReleaseHistory !== undefined && historicalRows.length >= 1 && checkoutRuns.length >= 1) {
 					try {
 						const retryRestartLinks = new Map<string, string>();
 						if (releaseSchema >= 15) {
@@ -880,7 +963,7 @@ export async function launchOrRetryFactory(ctx: LaunchContext, request: Launch |
 							}
 							nonReleaseHistoricalRows.push(valid);
 						}
-						const previousIdx = historicalRows.findIndex(row => row.attempt_id === retryRequest.previous_attempt_id);
+						const previousIdx = historicalRows.findIndex(row => row.attempt_id === checkNonReleaseHistory);
 						historicalRunsValid = previousIdx > lastSettledIdx
 							&& checkoutRuns.every(run =>
 								run.task_id === committedTaskId
@@ -1113,6 +1196,19 @@ export async function launchOrRetryFactory(ctx: LaunchContext, request: Launch |
 								db.prepare("UPDATE coord.checkout_holds SET state = ?, updated_at = ?, record_digest = ? WHERE canonical_checkout = ?").run(
 									nextCHold.state, nextCHold.updated_at, nextCHold.record_digest, nextCHold.canonical_checkout,
 								);
+							}
+							if (nextAttemptState === "proven_not_released") {
+								const planned = planNonReleaseRestart(db, {
+									factoryRow: failureFactory,
+									attempt: failedAttempt,
+									canonicalDb,
+									canonicalCoord,
+									rawReason: errorText || "launch failed before release",
+									nowIso,
+								});
+								if (planned.kind === "pending") {
+									insertPendingNonReleaseRestart(db, planned);
+								}
 							}
 						}
 					}

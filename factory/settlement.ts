@@ -41,7 +41,7 @@ import { errorMessage } from "../bootstrap/session-store.ts";
 import { authorityMatches, requireAuthority, type ManagerAuthority } from "./authority.ts";
 import { attemptHasExhaustionRequest } from "./requests.ts";
 import { homedir, tmpdir } from "node:os";
-import { buildPreviousRunReport, extractRestartObservedReason } from "./restart-report.ts";
+import { buildPreviousRunReport, extractRestartObservedReason, resolveRestartReportLookup } from "./restart-report.ts";
 import { sanitizeOperatorText } from "./viewer/sanitize.ts";
 import {
 	assertFactoryMutable,
@@ -59,10 +59,12 @@ import {
 	ensureRestartReportsTable,
 	hasPendingRestartForInput,
 	inspectCoordContinuityReadOnly,
+	lookupRestartReportForAttemptLaunch,
 	openPassiveDatabase,
 	openWritableWithCoord,
 	readAnchorFile,
 	requireVerifiedManager,
+	restartTriggerLabel,
 	schemaVersion,
 	selectAttemptRowsWithTokens,
 	selectCheckoutHold,
@@ -573,6 +575,7 @@ export function reconcileProvenNonRelease(
 		FROM factory_attempts WHERE factory_id = ? AND state IN ('failed_before_release', 'reserved', 'proven_not_released') ORDER BY created_at ASC, rowid ASC`).all(factoryId).map(decodeStoredAttemptRow);
 	if (attempts.length === 0) return [];
 	const runWithCoord = (canonicalCoord: string): RetirementDiagnostic[] => {
+		const factoryRaw = db.prepare("SELECT factory_id, name, definition, digest FROM factories WHERE factory_id = ?").get(factoryId) as StoredFactory | undefined;
 		for (const raw of attempts) {
 			if (raw.state === "proven_not_released") continue;
 			const attempt = validateAttemptRow(raw);
@@ -605,12 +608,28 @@ export function reconcileProvenNonRelease(
 			try {
 				validateNonReleaseEvidence(attempt, factoryId, factoryName, factoryDbPath, canonicalCoord, bootstrap);
 			} catch { continue; }
-			const next = buildAttemptRow({ ...attempt, state: "proven_not_released", error: PROVEN_NON_RELEASE_ERROR, updated_at: new Date().toISOString() });
-			db.prepare("UPDATE factory_attempts SET state = ?, error = ?, updated_at = ?, record_digest = ? WHERE attempt_id = ? AND state = ? AND release_authorized = 0").run(next.state, next.error, next.updated_at, next.record_digest, next.attempt_id, attempt.state);
+			const priorError = attempt.error;
+			const priorState = attempt.state;
+			const nowIso = new Date().toISOString();
+			const next = buildAttemptRow({ ...attempt, state: "proven_not_released", error: PROVEN_NON_RELEASE_ERROR, updated_at: nowIso });
+			const updated = db.prepare("UPDATE factory_attempts SET state = ?, error = ?, updated_at = ?, record_digest = ? WHERE attempt_id = ? AND state = ? AND release_authorized = 0").run(next.state, next.error, next.updated_at, next.record_digest, next.attempt_id, priorState);
 			const nextFactoryHold = buildFactoryHoldRow({ ...vf, state: "failed_before_release", updated_at: next.updated_at });
 			db.prepare("UPDATE factory_holds SET state = ?, updated_at = ?, record_digest = ? WHERE factory_id = ? AND attempt_id = ?").run(nextFactoryHold.state, nextFactoryHold.updated_at, nextFactoryHold.record_digest, factoryId, attempt.attempt_id);
 			const nextCheckoutHold = buildCheckoutHoldRow({ ...vc, state: "failed_before_release", updated_at: next.updated_at });
 			db.prepare("UPDATE coord.checkout_holds SET state = ?, updated_at = ?, record_digest = ? WHERE canonical_checkout = ? AND attempt_id = ?").run(nextCheckoutHold.state, nextCheckoutHold.updated_at, nextCheckoutHold.record_digest, vc.canonical_checkout, attempt.attempt_id);
+			if (Number(updated.changes) === 1 && factoryRaw) {
+				const planned = planNonReleaseRestart(db, {
+					factoryRow: factoryRaw,
+					attempt: next,
+					canonicalDb: factoryDbPath,
+					canonicalCoord,
+					rawReason: priorError ?? (priorState === "reserved" ? "launch interrupted before release" : "launch failed before release"),
+					nowIso,
+				});
+				if (planned.kind === "pending") {
+					insertPendingNonReleaseRestart(db, planned);
+				}
+			}
 		}
 		return retireSupersededNonReleaseManagedRuns(db, {
 			factoryId,
@@ -813,6 +832,118 @@ function readRestartLimit(definition: Definition | undefined): number {
 	return raw;
 }
 
+export type PlannedNonReleaseRestart =
+	| { kind: "none" }
+	| { kind: "pending"; restartRow: ReturnType<typeof buildRestartRow>; needsSchemaUpgrade: boolean }
+	| { kind: "exhausted"; info: RestartExhaustedInfo }
+	| { kind: "unavailable"; reason: string };
+
+/**
+ * Evaluate whether a newly-proven `proven_not_released` attempt should record a pending
+ * `launch_not_released` restart inside the caller's write transaction. Shares the per-input
+ * limit with failed/blocked runs and fails closed if an earlier settled run's report is
+ * unavailable.
+ */
+export function planNonReleaseRestart(
+	db: DatabaseSync,
+	params: {
+		factoryRow: StoredFactory;
+		attempt: Pick<StoredAttempt, "attempt_id" | "input_id" | "bound_version" | "canonical_checkout">;
+		canonicalDb: string;
+		canonicalCoord: string;
+		rawReason: string;
+		nowIso: string;
+	},
+): PlannedNonReleaseRestart {
+	const { factoryRow, attempt, canonicalDb, canonicalCoord, rawReason, nowIso } = params;
+	const factoryId = factoryRow.factory_id;
+	const version = schemaVersion(db);
+	const boundDefinition = readBoundDefinitionForRestart(db, version, factoryRow, attempt.bound_version);
+	const maxRestarts = readRestartLimit(boundDefinition);
+	if (!boundDefinition || maxRestarts < 1) return { kind: "none" };
+	if (hasPendingRestartForInput(db, factoryId, attempt.input_id, version)) return { kind: "none" };
+	const used = countRestartsForInput(db, factoryId, attempt.input_id, version);
+	const reason = sanitizeOperatorText(rawReason, 512, [canonicalDb, canonicalCoord, attempt.canonical_checkout, homedir(), tmpdir()]) || "launch failed before release";
+	if (used >= maxRestarts) {
+		return {
+			kind: "exhausted",
+			info: {
+				used_restarts: used,
+				max_restarts: maxRestarts,
+				trigger: "launch_not_released",
+				reason,
+			},
+		};
+	}
+	const inputAttempts = db.prepare(
+		`SELECT attempt_id, state, task_id FROM factory_attempts WHERE factory_id = ? AND input_id = ? ORDER BY created_at ASC, rowid ASC`,
+	).all(factoryId, attempt.input_id) as Array<{ attempt_id: string; state: string; task_id: string }>;
+	const lookup = lookupRestartReportForAttemptLaunch(db, factoryId, attempt.input_id, version, {
+		retryPriorAttemptId: attempt.attempt_id,
+		attempts: inputAttempts,
+	});
+	const resolved = resolveRestartReportLookup({
+		lookup,
+		definition: boundDefinition,
+		boundVersion: attempt.bound_version,
+		canonicalCheckout: attempt.canonical_checkout,
+		factoryDbPath: canonicalDb,
+		coordDbPath: canonicalCoord,
+	});
+	if (resolved.kind === "unavailable") {
+		return { kind: "unavailable", reason: resolved.reason };
+	}
+	const restartRow = buildRestartRow({
+		restart_id: `rst-${randomUUID()}`,
+		factory_id: factoryId,
+		input_id: attempt.input_id,
+		from_attempt_id: attempt.attempt_id,
+		restart_seq: used + 1,
+		max_restarts: maxRestarts,
+		trigger: "launch_not_released",
+		reason,
+		state: "pending",
+		launched_attempt_id: null,
+		created_at: nowIso,
+		updated_at: nowIso,
+	});
+	return {
+		kind: "pending",
+		restartRow,
+		needsSchemaUpgrade: version < FACTORY_STORAGE_VERSION,
+	};
+}
+
+export function insertPendingNonReleaseRestart(
+	db: DatabaseSync,
+	planned: Extract<PlannedNonReleaseRestart, { kind: "pending" }>,
+): void {
+	if (planned.needsSchemaUpgrade) {
+		ensureCurrentSchema(db);
+	}
+	const { restartRow } = planned;
+	db.prepare(
+		`INSERT INTO factory_restarts (
+			restart_id, factory_id, input_id, from_attempt_id, restart_seq, max_restarts,
+			trigger, reason, state, launched_attempt_id, created_at, updated_at, record_digest
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+	).run(
+		restartRow.restart_id,
+		restartRow.factory_id,
+		restartRow.input_id,
+		restartRow.from_attempt_id,
+		restartRow.restart_seq,
+		restartRow.max_restarts,
+		restartRow.trigger,
+		restartRow.reason,
+		restartRow.state,
+		restartRow.launched_attempt_id,
+		restartRow.created_at,
+		restartRow.updated_at,
+		restartRow.record_digest,
+	);
+}
+
 export async function settleRun(ctx: SettlementContext, request: SettleRun): Promise<SettleRunResult> {
 	const { path, coordPath, bootstrap, atLaunchCommit, inspectFactory } = ctx;
 	if (!bootstrap.settlementObservations) throw new Error("Factory settlement runtime is unavailable");
@@ -907,15 +1038,54 @@ export async function settleRun(ctx: SettlementContext, request: SettleRun): Pro
 				inTx = false;
 				return { settled: false, reason: `Launch failed before release and non-release is not yet proven: ${proof.reason}` };
 			}
+			const priorError = attempt.error;
 			const nowIso = new Date().toISOString();
 			const next = buildAttemptRow({ ...attempt, state: "proven_not_released", error: PROVEN_NON_RELEASE_ERROR, updated_at: nowIso });
 			db.prepare("UPDATE factory_attempts SET state = ?, error = ?, updated_at = ?, record_digest = ? WHERE attempt_id = ? AND state = 'failed_before_release' AND release_authorized = 0")
 				.run(next.state, next.error, next.updated_at, next.record_digest, next.attempt_id);
+			const planned = planNonReleaseRestart(db, {
+				factoryRow,
+				attempt: next,
+				canonicalDb,
+				canonicalCoord,
+				rawReason: priorError ?? "launch failed before release",
+				nowIso,
+			});
+			let restartPending: SettleRunResult["restart_pending"];
+			let restartExhausted: RestartExhaustedInfo | undefined;
+			let restartUnavailableReason: string | undefined;
+			if (planned.kind === "pending") {
+				insertPendingNonReleaseRestart(db, planned);
+				restartPending = {
+					restart_id: planned.restartRow.restart_id,
+					restart_seq: planned.restartRow.restart_seq,
+					max_restarts: planned.restartRow.max_restarts,
+					trigger: planned.restartRow.trigger,
+				};
+			} else if (planned.kind === "exhausted") {
+				restartExhausted = planned.info;
+			} else if (planned.kind === "unavailable") {
+				restartUnavailableReason = planned.reason;
+			}
 			request.assertAuthority?.();
 			if (!authorityMatches(manager, requireAuthority(request.authority))) throw new Error("Settlement authority changed before commit");
 			db.exec("COMMIT");
 			inTx = false;
-			return { settled: false, proven_not_released: true, reason: `Attempt ${attempt.attempt_id} is proven not released and eligible for /factory retry ${factoryId} ${attempt.input_id} ${attempt.attempt_id}` };
+			const reason = restartPending
+				? `Attempt ${attempt.attempt_id} is proven not released; restart ${restartPending.restart_seq}/${restartPending.max_restarts} (${restartTriggerLabel(restartPending.trigger)}) is pending`
+				: restartExhausted
+					? `Attempt ${attempt.attempt_id} is proven not released and restart limit is used up (${restartExhausted.used_restarts}/${restartExhausted.max_restarts}); eligible for /factory retry ${factoryId} ${attempt.input_id} ${attempt.attempt_id}`
+					: restartUnavailableReason
+						? `Attempt ${attempt.attempt_id} is proven not released; automatic restart skipped (${restartUnavailableReason}); eligible for /factory retry ${factoryId} ${attempt.input_id} ${attempt.attempt_id}`
+						: `Attempt ${attempt.attempt_id} is proven not released and eligible for /factory retry ${factoryId} ${attempt.input_id} ${attempt.attempt_id}`;
+			return {
+				settled: false,
+				proven_not_released: true,
+				reason,
+				...(restartPending ? { restart_pending: restartPending } : {}),
+				...(restartUnavailableReason ? { restart_unavailable_reason: restartUnavailableReason } : {}),
+				...(restartExhausted ? { restart_exhausted: restartExhausted } : {}),
+			};
 		} catch (error) {
 			if (inTx) { try { db.exec("ROLLBACK"); } catch { /* already finished */ } }
 			throw error;

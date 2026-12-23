@@ -1565,7 +1565,11 @@ export default function (pi: ExtensionAPI) {
 					const result = await factory({ action: "settle_run", factory_id: factoryId, authority, assertAuthority: () => assertLiveAuthority(ctx, authority, capturedBinding) });
 					if (result.restart_exhausted) {
 						const ex = result.restart_exhausted;
-						ctx.ui.notify(`Restart limit used up (${ex.used_restarts}/${ex.max_restarts}) after ${ex.trigger === "run_blocked" ? "blocked" : "failed"} run (${ex.reason}); input settled without restarting.`, "warning");
+						const triggerPhrase = ex.trigger === "launch_not_released" ? "launch not released" : `${ex.trigger === "run_blocked" ? "blocked" : "failed"} run`;
+						const outcomePhrase = result.proven_not_released ? "input waits for operator" : "input settled without restarting";
+						ctx.ui.notify(`Restart limit used up (${ex.used_restarts}/${ex.max_restarts}) after ${triggerPhrase} (${ex.reason}); ${outcomePhrase}.`, "warning");
+					} else if (result.restart_unavailable_reason) {
+						ctx.ui.notify(`Restart skipped: ${result.restart_unavailable_reason}`, "warning");
 					} else if (result.restart_pending) {
 						const r = result.restart_pending;
 						ctx.ui.notify(`Restart ${r.restart_seq}/${r.max_restarts} pending (${Math.max(0, r.max_restarts - r.restart_seq + 1)} remaining, trigger: ${r.trigger}).`, "info");

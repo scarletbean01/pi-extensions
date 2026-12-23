@@ -452,7 +452,7 @@ export function factoryOperations(
 		if (request.action === "record_outcome") return recordInputOutcome({ path }, request);
 
 		if (request.action === "submit") return submitInput({ path, atCommit }, request);
-		if (request.action === "discard") return discardInput({ path, atCommit }, request);
+		if (request.action === "discard") return discardInput({ path, coordPath, bootstrap, atCommit }, request);
 		if (request.action === "launch" || request.action === "retry_launch") {
 			return launchOrRetryFactory({ path, coordPath, bootstrap, atLaunchCommit }, request);
 		}

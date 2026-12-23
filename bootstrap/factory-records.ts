@@ -45,19 +45,20 @@ export const MISSING_RESTART_TABLE_ERROR = "Factory restart table is missing; re
 export const RESTART_MIN_LIMIT = 1;
 export const RESTART_MAX_LIMIT = 3;
 export const DEFAULT_RESTART_LIMIT = 1;
-export const RESTART_TRIGGERS = ["run_failed", "run_blocked"] as const;
+export const RESTART_TRIGGERS = ["run_failed", "run_blocked", "launch_not_released"] as const;
 export type RestartTrigger = (typeof RESTART_TRIGGERS)[number];
 export const RESTART_STATES = ["pending", "launched", "discarded"] as const;
 export type RestartState = (typeof RESTART_STATES)[number];
 const VALID_RESTART_TRIGGERS = new Set<string>(RESTART_TRIGGERS);
 const VALID_RESTART_STATES = new Set<string>(RESTART_STATES);
 /**
- * Current factory SQLite storage version (v16): extends `factory_restarts.state` CHECK
- * constraint with `'discarded'` so operators can call off a pending **Restart** durably.
- * v14 and v15 stores remain readable without migration on read-only paths and migrate
- * forward to v16 on the first explicit write.
+ * Current factory SQLite storage version (v17): extends `factory_restarts.trigger` CHECK
+ * constraint with `'launch_not_released'` so proven non-release launch attempts can be
+ * restarted automatically under the same per-input limit.
+ * v14, v15, and v16 stores remain readable without migration on read-only paths and migrate
+ * forward to v17 on the first explicit write.
  */
-export const FACTORY_STORAGE_VERSION = 16 as const;
+export const FACTORY_STORAGE_VERSION = 17 as const;
 export const INPUT_OUTCOME_KINDS = ["merged", "reverted", "abandoned", "escaped-defect"] as const;
 export type InputOutcomeKind = (typeof INPUT_OUTCOME_KINDS)[number];
 

@@ -45,8 +45,7 @@ import {
 	selectDeletion,
 	selectFactoryHold,
 	selectManager,
-	selectPendingRestartInputIds,
-	selectRestartedLinks,
+	selectRestartRows,
 	selectState,
 	setFactoryStopped,
 	summary,
@@ -115,8 +114,21 @@ function collectDeleteBlockers(
 	try { proposals = listProposalRows(db, factoryId); }
 	catch (error) { proposalEvidenceError = errorMessage(error); }
 
-	const pendingRestartInputIds = selectPendingRestartInputIds(db, factoryId, version);
-	const restartedLinks = selectRestartedLinks(db, factoryId, version);
+	const restartRows = selectRestartRows(db, factoryId, version);
+	const pendingRestartInputIds = new Set<string>();
+	const pendingNonReleaseRestartByInput = new Map<string, typeof restartRows[number]>();
+	const discardedNonReleaseAttemptIds = new Set<string>();
+	const restartedLinks = new Map<string, string>();
+	for (const r of restartRows) {
+		if (r.state === "pending") {
+			pendingRestartInputIds.add(r.input_id);
+			if (r.trigger === "launch_not_released") pendingNonReleaseRestartByInput.set(r.input_id, r);
+		} else if (r.state === "launched" && r.launched_attempt_id) {
+			restartedLinks.set(r.from_attempt_id, r.launched_attempt_id);
+		} else if (r.state === "discarded" && r.trigger === "launch_not_released") {
+			discardedNonReleaseAttemptIds.add(r.from_attempt_id);
+		}
+	}
 	const head = firstWaitingInput(verifiedInputs, attempts, pendingRestartInputIds);
 	const headBound = head ? resolveBoundVersion(catalog, factoryRow, head.bound_version) : undefined;
 	const newestEntry = [...catalog.definitionsByVersion.entries()].sort((a, b) => Number(b[0].slice(1)) - Number(a[0].slice(1)))[0];
@@ -157,6 +169,8 @@ function collectDeleteBlockers(
 		attemptNonceDigests: nonceDigests,
 		attemptCheckoutKeys: checkoutKeys,
 		pendingRestartInputIds,
+		pendingNonReleaseRestartByInput,
+		discardedNonReleaseAttemptIds,
 		restartedLinks,
 		factoryHold,
 		checkoutHold: coordEv.checkoutHold,

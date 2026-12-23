@@ -84,9 +84,12 @@ export function formatDispositionExplanation(
 		restart_called_off?: boolean;
 	},
 ): string {
-	if (disposition === "settled" && (options?.has_pending_restart || options?.pending_restart)) {
+	if ((disposition === "settled" || disposition === "launching") && (options?.has_pending_restart || options?.pending_restart)) {
 		const p = options.pending_restart;
 		if (p) {
+			if (p.trigger === "launch_not_released") {
+				return `Pending restart ${p.restart_seq} of ${p.max_restarts} (${p.remaining_restarts} remaining); previous launch attempt was proven never to have released.`;
+			}
 			const triggerLabel = p.trigger === "run_blocked" ? "blocked" : "failed";
 			return `Pending restart ${p.restart_seq} of ${p.max_restarts} (${p.remaining_restarts} remaining); previous run ended ${triggerLabel}.`;
 		}
@@ -94,6 +97,9 @@ export function formatDispositionExplanation(
 	}
 	if (disposition === "settled" && options?.restart_called_off) {
 		return "Settled; pending restart called off by operator.";
+	}
+	if (disposition === "discarded" && options?.restart_called_off) {
+		return "Discarded; pending restart called off by operator.";
 	}
 	return DISPOSITION_EXPLANATIONS[disposition];
 }
@@ -107,12 +113,12 @@ const ATTENTION_META: Record<AttentionItem["kind"], { label: string; detailView:
 	pending_restart: {
 		label: "Pending restart",
 		detailView: "queue",
-		explanation: "A failed or blocked run is waiting to restart automatically; call it off with /factory discard in Pi if no longer wanted.",
+		explanation: "A failed or blocked run, or an unreleased launch attempt, is waiting to restart automatically; call it off with /factory discard in Pi if no longer wanted.",
 	},
 	restart_exhausted: {
 		label: "Restart limit used up",
 		detailView: "queue",
-		explanation: "The input reached its automatic restart limit and settled without restarting.",
+		explanation: "The input reached its automatic restart limit without restarting.",
 	},
 	uncertain: {
 		label: "Uncertain evidence",

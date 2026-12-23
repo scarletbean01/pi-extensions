@@ -93,7 +93,7 @@ function restartFixture(
 		const db = new DatabaseSync(dbPath, { readOnly: true });
 		try {
 			const ver = Number(db.prepare("PRAGMA user_version").get()?.user_version);
-			if (ver < FACTORY_STORAGE_VERSION) return [];
+			if (ver < 15) return [];
 			return db.prepare("SELECT * FROM factory_restarts WHERE factory_id = ? ORDER BY input_id ASC, restart_seq ASC").all(factoryId) as unknown as StoredRestart[];
 		} finally {
 			db.close();
@@ -665,14 +665,14 @@ test("repeated and concurrent scheduler advances and takeover produce exactly on
 	assert.equal(f.open()({ action: "inspect", factory_id: fac.factory_id }).attempts.length, 2);
 });
 
-test("storage upgrades v14/v15 -> v16 on explicit write only; read-only commands do not migrate; missing table & v17 fail closed", async t => {
+test("storage upgrades v14/v15/v16 -> v17 on explicit write only; read-only commands and evidence checks accept v16; missing table & v18 fail closed", async t => {
 	const f = restartFixture(t);
 	const fac = f.publish("migrate-fac", { ...f.draft, restart: true });
 	const auth = f.makeAuthority();
 	f.open()({ action: "resume", factory_id: fac.factory_id, authority: auth });
 	f.open()({ action: "submit", factory_id: fac.factory_id, reference: "in-1", brief: "Work", authority: auth });
 
-	// Downgrade the fresh v16 store to simulate an existing v14 store
+	// Downgrade the fresh v17 store to simulate an existing v14 store
 	const db = new DatabaseSync(f.dbPath);
 	db.exec("DROP TABLE factory_restarts; PRAGMA user_version = 14;");
 	db.close();
@@ -686,19 +686,19 @@ test("storage upgrades v14/v15 -> v16 on explicit write only; read-only commands
 	assert.equal(queueSnapshot(view, fac.factory_id, "all").entries.length, 1);
 	assert.deepEqual(readFileSync(f.dbPath), beforeBytes, "read-only commands must not migrate v14 store");
 
-	// Explicit write migrates v14 -> v16 inside the transaction
+	// Explicit write migrates v14 -> v17 inside the transaction
 	const run = await f.open()({ action: "launch", factory_id: fac.factory_id, authority: auth });
 	const check = new DatabaseSync(f.dbPath, { readOnly: true });
 	assert.equal(Number(check.prepare("PRAGMA user_version").get()?.user_version), FACTORY_STORAGE_VERSION);
 	assert.ok(check.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'factory_restarts'").get());
 	check.close();
 
-	// Settling failed run creates pending restart on migrated v16 store
+	// Settling failed run creates pending restart on migrated v17 store
 	await f.runWorkers(run.task_id, { builder: { status: "failure" } });
 	const settled = await f.open()({ action: "settle_run", factory_id: fac.factory_id, authority: auth });
 	assert.equal(settled.restart_pending?.restart_seq, 1);
 
-	// Downgrade to a v15 factory_restarts table (CHECK without 'discarded') while preserving the pending row
+	// Downgrade to a v15 factory_restarts table (CHECK without 'discarded' or 'launch_not_released') while preserving the pending row
 	const v15 = new DatabaseSync(f.dbPath);
 	const existingRow = v15.prepare("SELECT * FROM factory_restarts").get() as Record<string, unknown>;
 	v15.exec(`
@@ -734,35 +734,78 @@ test("storage upgrades v14/v15 -> v16 on explicit write only; read-only commands
 	assert.equal(f.open()({ action: "receipt", factory_id: fac.factory_id, reference: "in-1" }).pending_restart?.restart_id, existingRow.restart_id);
 	assert.deepEqual(readFileSync(f.dbPath), v15Before, "read-only commands must not migrate v15 store");
 
-	// Explicit write (discard pending restart) migrates v15 -> v16 and preserves row identity/history
+	// Downgrade to a v16 factory_restarts table (CHECK with 'discarded' but without 'launch_not_released')
+	const v16 = new DatabaseSync(f.dbPath);
+	v16.exec(`
+		CREATE TABLE factory_restarts_v16 (
+			restart_id TEXT PRIMARY KEY NOT NULL,
+			factory_id TEXT NOT NULL REFERENCES factories(factory_id),
+			input_id TEXT NOT NULL REFERENCES factory_inputs(input_id),
+			from_attempt_id TEXT NOT NULL UNIQUE REFERENCES factory_attempts(attempt_id),
+			restart_seq INTEGER NOT NULL CHECK (restart_seq >= 1 AND restart_seq <= 3),
+			max_restarts INTEGER NOT NULL CHECK (max_restarts >= 1 AND max_restarts <= 3),
+			trigger TEXT NOT NULL CHECK (trigger IN ('run_failed', 'run_blocked')),
+			reason TEXT NOT NULL,
+			state TEXT NOT NULL CHECK (state IN ('pending', 'launched', 'discarded')),
+			launched_attempt_id TEXT UNIQUE REFERENCES factory_attempts(attempt_id),
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL,
+			record_digest TEXT NOT NULL,
+			UNIQUE (factory_id, input_id, restart_seq)
+		) STRICT;
+		INSERT INTO factory_restarts_v16 SELECT * FROM factory_restarts;
+		DROP TABLE factory_restarts;
+		ALTER TABLE factory_restarts_v16 RENAME TO factory_restarts;
+		CREATE INDEX factory_restarts_by_input ON factory_restarts (factory_id, input_id, restart_seq);
+		CREATE UNIQUE INDEX factory_restarts_one_pending_per_input ON factory_restarts (factory_id, input_id) WHERE state = 'pending';
+		PRAGMA user_version = 16;
+	`);
+	v16.close();
+
+	const v16Before = readFileSync(f.dbPath);
+	// Read-only commands AND worker evidence release check accept v16 without migrating
+	const v16View = f.open()({ action: "inspect", factory_id: fac.factory_id });
+	assert.equal(v16View.queue[0]?.has_pending_restart, true);
+	const sessionDir = join(f.cwd, ".pi", "agent-sessions", run.task_id);
+	const manifest = readJson<BootstrapManifest>(join(sessionDir, "manifest.json"));
+	const v16Evidence = inspectFactoryReleaseState({
+		taskId: run.task_id,
+		token: manifest.token,
+		sessionDir,
+		primaryMeta: manifest.factory_managed,
+	});
+	assert.equal(v16Evidence.kind, "released", v16Evidence.reason);
+	assert.deepEqual(readFileSync(f.dbPath), v16Before, "read-only commands and evidence checks must not migrate v16 store");
+
+	// Explicit write (discard pending restart) migrates v16 -> v17 and preserves row identity/history
 	const discarded = await f.open()({ action: "discard", factory_id: fac.factory_id, input_id: run.input_id, authority: auth, confirm: async () => true });
 	assert.equal(discarded?.restarts?.[0]?.state, "discarded");
 	assert.equal(discarded?.restarts?.[0]?.restart_id, existingRow.restart_id);
-	const afterV16 = new DatabaseSync(f.dbPath, { readOnly: true });
-	assert.equal(Number(afterV16.prepare("PRAGMA user_version").get()?.user_version), FACTORY_STORAGE_VERSION);
-	afterV16.close();
+	const afterV17 = new DatabaseSync(f.dbPath, { readOnly: true });
+	assert.equal(Number(afterV17.prepare("PRAGMA user_version").get()?.user_version), FACTORY_STORAGE_VERSION);
+	afterV17.close();
 
-	// Missing factory_restarts on v16 fails closed
+	// Missing factory_restarts on v17 fails closed
 	const corrupt = new DatabaseSync(f.dbPath);
 	corrupt.exec("DROP TABLE factory_restarts;");
 	corrupt.close();
 	assert.throws(() => f.open()({ action: "inspect", factory_id: fac.factory_id }), new RegExp(MISSING_RESTART_TABLE_ERROR.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
 
-	// Unsupported future version 17 fails closed (older-build refusal pattern)
+	// Unsupported future version 18 fails closed (older-build refusal pattern)
 	const future = new DatabaseSync(f.dbPath);
-	future.exec("PRAGMA user_version = 17;");
+	future.exec("PRAGMA user_version = 18;");
 	future.close();
-	assert.throws(() => f.open()({ action: "inspect", factory_id: fac.factory_id }), /unsupported.*17/i);
+	assert.throws(() => f.open()({ action: "inspect", factory_id: fac.factory_id }), /unsupported.*18/i);
 });
 
 test("superseded proven_not_released attempt followed by settled run and automatic restart stays valid with zero uncertainty", async t => {
 	const f = restartFixture(t);
-	const fac = f.publish("superseded-restart", { ...f.draft, restart: true });
+	const fac = f.publish("superseded-restart", { ...f.draft, restart: { max_restarts: 2 } });
 	const auth = createManagerAuthority({ pi_session_id: "mgr-first", pi_session_file: join(f.root, "mgr-1.jsonl"), pid: 999999998 });
 	f.open()({ action: "resume", factory_id: fac.factory_id, authority: auth });
-	const first = f.open()({ action: "submit", factory_id: fac.factory_id, reference: "in-1", brief: "Work", authority: auth });
+	f.open()({ action: "submit", factory_id: fac.factory_id, reference: "in-1", brief: "Work", authority: auth });
 
-	// Launch #1 fails before release (real release_before_commit failure + takeover proof)
+	// Launch #1 fails before release (real release_before_commit failure + takeover proof) -> auto-restart 1/2 pending
 	const failingOps = f.open({
 		atLaunchCommit: phase => { if (phase === "release_before_commit") throw new Error("fake pre-release failure"); },
 	});
@@ -774,19 +817,18 @@ test("superseded proven_not_released attempt followed by settled run and automat
 	const viewAfterFail = f.open()({ action: "inspect", factory_id: fac.factory_id });
 	const failedAttempt = viewAfterFail.attempts[0]!;
 	assert.equal(failedAttempt.state, "proven_not_released");
+	assert.equal(viewAfterFail.queue[0]?.pending_restart?.trigger, "launch_not_released");
 
-	// Manual retry succeeds -> releases att-2
-	const run2 = await f.open()({
-		action: "retry_launch",
-		factory_id: fac.factory_id,
-		input_id: first.input_id,
-		previous_attempt_id: failedAttempt.attempt_id,
-		confirmed: true,
-		authority: auth2,
-	});
-	// att-2 fails after release -> settles -> auto restart launches att-3
-	await f.runWorkers(run2.task_id, { builder: { status: "failure" } });
+	// Scheduler automatically relaunches att-2 without manual retry
 	const scheduler = createFactoryQueueScheduler({ factory: f.open(), factoryId: fac.factory_id, authority: auth2 });
+	await scheduler.advance();
+	const viewAfterRelaunch = f.open()({ action: "inspect", factory_id: fac.factory_id });
+	const run2 = viewAfterRelaunch.attempts[1]!;
+	assert.equal(run2.state, "released");
+	assert.deepEqual(viewAfterRelaunch.uncertainty, []);
+
+	// att-2 fails after release -> settles -> auto restart 2/2 launches att-3
+	await f.runWorkers(run2.task_id, { builder: { status: "failure" } });
 	await scheduler.advance();
 	const viewRestarting = f.open()({ action: "inspect", factory_id: fac.factory_id });
 	assert.equal(viewRestarting.attempts.length, 3);
@@ -925,25 +967,25 @@ test("pending restart is atomic with settlement, unique per failed attempt, and 
 });
 
 for (const retriedOutcome of ["success", "failure"] as const) {
-	test(`restart whose launch fails before release can be manually retried and settles cleanly (retried=${retriedOutcome})`, async t => {
+	test(`restart whose launch fails before release can be manually retried once limit is used up and settles cleanly (retried=${retriedOutcome})`, async t => {
 		const f = restartFixture(t);
 		const fac = f.publish(`retry-after-restart-${retriedOutcome}`, {
 			...f.draft,
-			restart: { max_restarts: 2 },
+			restart: { max_restarts: 1 },
 		});
 		const auth1 = createManagerAuthority({ pi_session_id: "mgr-1", pi_session_file: join(f.root, "mgr-1.jsonl"), pid: 999999997 });
 		f.open()({ action: "resume", factory_id: fac.factory_id, authority: auth1 });
 		const first = f.open()({ action: "submit", factory_id: fac.factory_id, reference: "in-1", brief: "Work", authority: auth1 });
 		const second = f.open()({ action: "submit", factory_id: fac.factory_id, reference: "in-2", brief: "Next queued", authority: auth1 });
 
-		// A: run fails and settles with pending restart (1/2)
+		// A: run fails and settles with pending restart (1/1)
 		const runA = await f.open()({ action: "launch", factory_id: fac.factory_id, authority: auth1 });
 		await f.runWorkers(runA.task_id, { builder: { status: "failure", summary: "Run A failed" } });
 		const settleA = await f.open()({ action: "settle_run", factory_id: fac.factory_id, authority: auth1 });
 		assert.equal(settleA.settled, true, settleA.reason);
 		assert.equal(settleA.restart_pending?.restart_seq, 1);
 
-		// B: restart launch fails before release -> takeover proves non-release
+		// B: restart launch fails before release -> takeover proves non-release (limit 1/1 used up, waits for manual retry)
 		const failingRestartOps = f.open({
 			atLaunchCommit: phase => { if (phase === "release_before_commit") throw new Error("restart pre-release failure"); },
 		});
@@ -958,9 +1000,11 @@ for (const retriedOutcome of ["success", "failure"] as const) {
 		const afterTakeover = f.open()({ action: "inspect", factory_id: fac.factory_id });
 		const attemptB = afterTakeover.attempts.find(a => a.attempt_id !== runA.attempt_id)!;
 		assert.equal(attemptB.state, "proven_not_released");
+		assert.equal(attemptB.retry_eligibility?.eligible, true);
+		assert.equal(afterTakeover.head_status.eligible, false);
 		assert.deepEqual(afterTakeover.uncertainty, []);
 
-		// C: manual retry succeeds despite earlier settled attempt A
+		// C: manual retry succeeds despite earlier settled attempt A and does not consume restart allowance
 		const runC = await f.open()({
 			action: "retry_launch",
 			factory_id: fac.factory_id,
@@ -992,25 +1036,9 @@ for (const retriedOutcome of ["success", "failure"] as const) {
 
 		const afterC = f.open()({ action: "inspect", factory_id: fac.factory_id });
 		assert.deepEqual(afterC.uncertainty, [], afterC.uncertainty.join("; "));
-
-		if (retriedOutcome === "success") {
-			assert.equal(launches.length, 1);
-			assert.equal(launches[0]!.input_id, second.input_id, "next queued input launches immediately after retried run succeeds");
-		} else {
-			// Limit is 2, manual retry did not consume restart allowance -> restart 2/2 (D) launches ahead of second!
-			assert.equal(launches.length, 1);
-			assert.equal(launches[0]!.input_id, first.input_id, "further restart 2/2 launches ahead of queued input #2");
-			const rows = f.readRestartRows(fac.factory_id);
-			assert.deepEqual(rows.map(r => [r.restart_seq, r.max_restarts, r.state]), [
-				[1, 2, "launched"],
-				[2, 2, "launched"],
-			]);
-			await f.runWorkers(launches[0]!.task_id, { builder: { status: "success", summary: "Run D succeeded" } });
-			await scheduler.advance();
-			assert.equal(launches.length, 2);
-			assert.equal(launches[1]!.input_id, second.input_id, "next queued input launches after restart D succeeds");
-			assert.deepEqual(f.open()({ action: "inspect", factory_id: fac.factory_id }).uncertainty, []);
-		}
+		assert.equal(f.readRestartRows(fac.factory_id).length, 1, "manual retry must not add a restart row");
+		assert.equal(launches.length, 1);
+		assert.equal(launches[0]!.input_id, second.input_id, "next queued input launches after retried run settles");
 	});
 }
 
@@ -1061,7 +1089,7 @@ test("scoped hold check: restart link on input #1 does not relax hold checking o
 	await f.runWorkers(r1b.task_id, { builder: { status: "success" } });
 	await f.open()({ action: "settle_run", factory_id: fac.factory_id, authority: authA });
 
-	// Input #2 fails before release -> takeover -> manual retry -> succeeds & settles (leaving a non-restart proven_not_released sibling)
+	// Input #2 fails before release -> takeover proves non-release -> automatic restart launches r2 -> succeeds & settles
 	const failOps = f.open({
 		atLaunchCommit: phase => { if (phase === "release_before_commit") throw new Error("in2 pre-release fail"); },
 	});
@@ -1072,14 +1100,7 @@ test("scoped hold check: restart link on input #1 does not relax hold checking o
 	f.open()({ action: "takeover", factory_id: fac.factory_id, authority: authB, confirmed_manager_incarnation_id: deadInc });
 	const pnr2 = f.open()({ action: "inspect", factory_id: fac.factory_id }).attempts.find(a => a.input_id === in2.input_id)!;
 	assert.equal(pnr2.state, "proven_not_released");
-	const r2 = await f.open()({
-		action: "retry_launch",
-		factory_id: fac.factory_id,
-		input_id: in2.input_id,
-		previous_attempt_id: pnr2.attempt_id,
-		confirmed: true,
-		authority: authB,
-	});
+	const r2 = await f.open()({ action: "launch", factory_id: fac.factory_id, input_id: in2.input_id, authority: authB });
 	await f.runWorkers(r2.task_id, { builder: { status: "success" } });
 	await f.open()({ action: "settle_run", factory_id: fac.factory_id, authority: authB });
 
@@ -1113,8 +1134,8 @@ test("scoped hold check: restart link on input #1 does not relax hold checking o
 });
 
 for (const chain of ["P-A-B-C", "A-B-C-D-E", "max-limit-3-mixed"] as const) {
-	test(`mixed non-release and settled-restart chain recovers via retry and settles cleanly (${chain})`, async t => {
-		const maxRestarts = chain === "P-A-B-C" ? 1 : chain === "A-B-C-D-E" ? 2 : 3;
+	test(`mixed non-release and settled-restart chain recovers automatically and settles cleanly (${chain})`, async t => {
+		const maxRestarts = chain === "P-A-B-C" ? 2 : 3;
 		const f = restartFixture(t);
 		const fac = f.publish(`mixed-${chain}`, { ...f.draft, restart: { max_restarts: maxRestarts } });
 		let auth = createManagerAuthority({ pi_session_id: "m0", pi_session_file: join(f.root, "m0.jsonl"), pid: 999999990 });
@@ -1140,15 +1161,10 @@ for (const chain of ["P-A-B-C", "A-B-C-D-E", "max-limit-3-mixed"] as const) {
 			assert.deepEqual(view.uncertainty, [], `unexpected uncertainty after takeover: ${view.uncertainty.join("; ")}`);
 			return view.attempts.at(-1)!.attempt_id;
 		};
-		const retry = async (previousAttemptId: string) => {
-			return f.open()({
-				action: "retry_launch",
-				factory_id: id,
-				input_id: first.input_id,
-				previous_attempt_id: previousAttemptId,
-				confirmed: true,
-				authority: auth,
-			});
+		const autoRelaunch = async () => {
+			const launched = await f.open()({ action: "launch", factory_id: id, input_id: first.input_id, authority: auth });
+			assert.equal(launched.restart?.trigger, "launch_not_released");
+			return launched;
 		};
 		const finishRun = async (taskId: string, status: "failure" | "success") => {
 			await f.runWorkers(taskId, { builder: { status, summary: `worker ${status}` } });
@@ -1160,71 +1176,35 @@ for (const chain of ["P-A-B-C", "A-B-C-D-E", "max-limit-3-mixed"] as const) {
 		};
 
 		if (chain === "P-A-B-C") {
-			// P -> retry A failed (rst 1/1) -> restart B not released -> retry C succeeds -> input #2 launches
-			const p = await failLaunch();
-			const a = await retry(p);
-			const sA = await finishRun(a.task_id, "failure");
-			assert.equal(sA.restart_pending?.restart_seq, 1);
-			await failLaunch(true).then(async b => {
-				const c = await retry(b);
-				const sC = await finishRun(c.task_id, "success");
-				assert.equal(sC.restart_pending, undefined);
-			});
+			// P not released (rst 1/2 launch_not_released) -> auto A failed (rst 2/2 run_failed) -> B not released (limit used up) -> manual retry C succeeds -> input #2 launches
+			await failLaunch();
+			const a = await autoRelaunch();
+			assert.equal((await finishRun(a.task_id, "failure")).restart_pending?.restart_seq, 2);
+			const b = await failLaunch(true);
+			assert.equal(f.open()({ action: "inspect", factory_id: id }).head_status.eligible, false, "limit exhausted waits for operator");
+			const c = await f.open()({ action: "retry_launch", factory_id: id, input_id: first.input_id, previous_attempt_id: b, confirmed: true, authority: auth });
+			assert.equal((await finishRun(c.task_id, "success")).restart_pending, undefined);
 		} else if (chain === "A-B-C-D-E") {
-			// A failed (rst 1/2) -> restart B not released -> retry C failed (rst 2/2) -> restart D not released -> retry E succeeds -> input #2 launches
+			// A failed (rst 1/3 run_failed) -> B not released (rst 2/3 launch_not_released) -> auto C failed (rst 3/3 run_failed) -> D not released (limit used up) -> manual retry E succeeds
 			const a = await f.open()({ action: "launch", factory_id: id, authority: auth });
 			assert.equal((await finishRun(a.task_id, "failure")).restart_pending?.restart_seq, 1);
-			const b = await failLaunch(true);
-			const c = await retry(b);
-			assert.equal((await finishRun(c.task_id, "failure")).restart_pending?.restart_seq, 2);
+			await failLaunch(true);
+			const c = await autoRelaunch();
+			assert.equal((await finishRun(c.task_id, "failure")).restart_pending?.restart_seq, 3);
 			const d = await failLaunch(true);
-			const e = await retry(d);
+			const e = await f.open()({ action: "retry_launch", factory_id: id, input_id: first.input_id, previous_attempt_id: d, confirmed: true, authority: auth });
 			assert.equal((await finishRun(e.task_id, "success")).restart_pending, undefined);
 		} else {
 			// Max limit 3 mixed chain:
-			// P1 -> P2 -> retry S1 (rst 1/3) -> P3 -> retry S2 (rst 2/3) -> P4 -> P5 -> retry S3 (rst 3/3) -> P6 -> retry S4 (success)
-			const p1 = await failLaunch();
-			const badRetry = f.open({ atLaunchCommit: phase => { if (phase === "release_before_commit") throw new Error("retry pre-release fail"); } });
-			await assert.rejects(
-				() => badRetry({ action: "retry_launch", factory_id: id, input_id: first.input_id, previous_attempt_id: p1, confirmed: true, authority: auth }),
-				/retry pre-release fail/,
-			);
-			const db = new DatabaseSync(f.dbPath, { readOnly: true });
-			const inc = (db.prepare("SELECT incarnation_id FROM factory_managers WHERE factory_id = ?").get(id) as { incarnation_id: string }).incarnation_id;
-			db.close();
-			revokeManagerAuthority(auth);
-			auth = createManagerAuthority({ pi_session_id: `m${++mgrSeq}`, pi_session_file: join(f.root, `m${mgrSeq}.jsonl`), pid: 999999990 + mgrSeq });
-			f.open()({ action: "takeover", factory_id: id, authority: auth, confirmed_manager_incarnation_id: inc });
-			const p2Real = f.open()({ action: "inspect", factory_id: id }).attempts.at(-1)!.attempt_id;
-			assert.notEqual(p2Real, p1);
-
-			const s1 = await retry(p2Real);
-			assert.equal((await finishRun(s1.task_id, "failure")).restart_pending?.restart_seq, 1);
-
+			// P1 (rst 1/3 launch_not_released) -> P2 (rst 2/3 launch_not_released) -> S1 failed (rst 3/3 run_failed) -> P3 (limit used up) -> manual retry S2 succeeds
+			await failLaunch();
+			await failLaunch(true);
+			const s1 = await autoRelaunch();
+			assert.equal((await finishRun(s1.task_id, "failure")).restart_pending?.restart_seq, 3);
 			const p3 = await failLaunch(true);
-			const s2 = await retry(p3);
-			assert.equal((await finishRun(s2.task_id, "failure")).restart_pending?.restart_seq, 2);
-
-			const p4 = await failLaunch(true);
-			const badRetry2 = f.open({ atLaunchCommit: phase => { if (phase === "release_before_commit") throw new Error("retry pre-release fail 2"); } });
-			await assert.rejects(
-				() => badRetry2({ action: "retry_launch", factory_id: id, input_id: first.input_id, previous_attempt_id: p4, confirmed: true, authority: auth }),
-				/retry pre-release fail 2/,
-			);
-			const db2 = new DatabaseSync(f.dbPath, { readOnly: true });
-			const inc2 = (db2.prepare("SELECT incarnation_id FROM factory_managers WHERE factory_id = ?").get(id) as { incarnation_id: string }).incarnation_id;
-			db2.close();
-			revokeManagerAuthority(auth);
-			auth = createManagerAuthority({ pi_session_id: `m${++mgrSeq}`, pi_session_file: join(f.root, `m${mgrSeq}.jsonl`), pid: 999999990 + mgrSeq });
-			f.open()({ action: "takeover", factory_id: id, authority: auth, confirmed_manager_incarnation_id: inc2 });
-			const p5 = f.open()({ action: "inspect", factory_id: id }).attempts.at(-1)!.attempt_id;
-
-			const s3 = await retry(p5);
-			assert.equal((await finishRun(s3.task_id, "failure")).restart_pending?.restart_seq, 3);
-
-			const p6 = await failLaunch(true);
-			const s4 = await retry(p6);
-			assert.equal((await finishRun(s4.task_id, "success")).restart_pending, undefined);
+			assert.equal(f.open()({ action: "inspect", factory_id: id }).head_status.eligible, false);
+			const s2 = await f.open()({ action: "retry_launch", factory_id: id, input_id: first.input_id, previous_attempt_id: p3, confirmed: true, authority: auth });
+			assert.equal((await finishRun(s2.task_id, "success")).restart_pending, undefined);
 		}
 
 		// No orphaned managed_runs remain and the next queued input launches cleanly.
@@ -1634,21 +1614,24 @@ test("manual retry of an unreleased restarted launch delivers the right previous
 	await f.runWorkers(a1.task_id, { builder: { status: "failure", summary: "ATTEMPT_1_FAILURE" } });
 	assert.equal((await f.open()({ action: "settle_run", factory_id: fac.factory_id, authority: auth })).restart_pending?.restart_seq, 1);
 
-	// Restart 1 (A2) fails before release -> takeover -> manual retry (A3) must carry A1's report!
+	// Restart 1 (A2) fails before release -> takeover records pending restart 2/3 (launch_not_released)
 	const badA2 = f.open({ atLaunchCommit: p => { if (p === "release_before_commit") throw new Error("a2 pre-release fail"); } });
 	await assert.rejects(() => badA2({ action: "launch", factory_id: fac.factory_id, authority: auth }), /a2 pre-release fail/);
-	const a2Id = takeoverAfterFail();
+	takeoverAfterFail();
 
-	const a3 = await f.open()({ action: "retry_launch", factory_id: fac.factory_id, input_id: first.input_id, previous_attempt_id: a2Id, confirmed: true, authority: auth });
+	// Automatic relaunch (A3) must carry A1's report and unchanged brief!
+	const a3 = await f.open()({ action: "launch", factory_id: fac.factory_id, input_id: first.input_id, authority: auth });
+	assert.equal(a3.restart?.trigger, "launch_not_released");
+	assert.equal(a3.restart?.restart_seq, 2);
 	const rA3 = readReportForTask(a3.task_id);
 	assert.equal(rA3.brief, brief);
 	assert.equal(rA3.report?.from_task_id, a1.task_id);
 	assert.equal(rA3.report?.restart_seq, 1);
 	assert.match(rA3.report!.report_text, /ATTEMPT_1_FAILURE/);
 
-	// A3 settles failed -> Restart 2 (A4) fails before release -> manual retry (A5) must carry A3's report!
+	// A3 settles failed -> Restart 3/3 (A4) fails before release -> limit used up -> manual retry (A5) must carry A3's report!
 	await f.runWorkers(a3.task_id, { builder: { status: "failure", summary: "ATTEMPT_3_FAILURE" } });
-	assert.equal((await f.open()({ action: "settle_run", factory_id: fac.factory_id, authority: auth })).restart_pending?.restart_seq, 2);
+	assert.equal((await f.open()({ action: "settle_run", factory_id: fac.factory_id, authority: auth })).restart_pending?.restart_seq, 3);
 
 	const badA4 = f.open({ atLaunchCommit: p => { if (p === "release_before_commit") throw new Error("a4 pre-release fail"); } });
 	await assert.rejects(() => badA4({ action: "launch", factory_id: fac.factory_id, authority: auth }), /a4 pre-release fail/);
@@ -1658,7 +1641,7 @@ test("manual retry of an unreleased restarted launch delivers the right previous
 	const rA5 = readReportForTask(a5.task_id);
 	assert.equal(rA5.brief, brief);
 	assert.equal(rA5.report?.from_task_id, a3.task_id);
-	assert.equal(rA5.report?.restart_seq, 2);
+	assert.equal(rA5.report?.restart_seq, 3);
 	assert.match(rA5.report!.report_text, /ATTEMPT_3_FAILURE/);
 	assert.doesNotMatch(rA5.report!.report_text, /ATTEMPT_1_FAILURE/);
 	assert.ok(Buffer.byteLength(rA5.report!.report_text, "utf8") <= PREVIOUS_RUN_REPORT_MAX_BYTES);
@@ -2859,4 +2842,402 @@ test("fr-05 fix N3: discard winning after launch preflight prevents reservation 
 	assert.equal(row.state, "discarded");
 	assert.equal(row.launched_attempt_id, null);
 	assert.equal(attemptCount, 1, "no second attempt should be reserved after discard wins");
+});
+
+test("fr-04: same-session settle proves non-release and scheduler relaunches automatically without /factory retry", async t => {
+	const f = restartFixture(t);
+	const fac = f.publish("fr04-same-session", { ...f.draft, restart: true });
+	const auth = f.makeAuthority();
+	f.open()({ action: "resume", factory_id: fac.factory_id, authority: auth });
+	const first = f.open()({ action: "submit", factory_id: fac.factory_id, reference: "in-1", brief: "Original brief", authority: auth });
+	const second = f.open()({ action: "submit", factory_id: fac.factory_id, reference: "in-2", brief: "Queued second", authority: auth });
+
+	// Fail before release in the SAME managing session (no takeover).
+	const failOps = f.open({
+		atLaunchCommit: phase => { if (phase === "release_before_commit") throw new Error("herdr start failed"); },
+	});
+	await assert.rejects(() => failOps({ action: "launch", factory_id: fac.factory_id, authority: auth }), /herdr start failed/);
+
+	// While the launched worker PID in ready.json is still alive, non-release MUST NOT be proven or relaunched.
+	const afterFail = f.open()({ action: "inspect", factory_id: fac.factory_id });
+	const attempt1 = afterFail.attempts[0]!;
+	assert.equal(attempt1.state, "failed_before_release");
+	assert.equal(attempt1.release_authorized, false);
+	const settledEvents: Array<Awaited<ReturnType<ReturnType<typeof f.open>>>> = [];
+	const launched: Array<{ input_id: string; task_id: string; trigger?: string; seq?: number }> = [];
+	const sched = createFactoryQueueScheduler({
+		factory: f.open(),
+		factoryId: fac.factory_id,
+		authority: auth,
+		onSettle: s => { settledEvents.push(s); },
+		onLaunch: r => { launched.push({ input_id: r.input_id, task_id: r.task_id, trigger: r.restart?.trigger, seq: r.restart?.restart_seq }); },
+	});
+	await sched.advance();
+	assert.equal(launched.length, 0, "must not relaunch while launched node is still alive");
+	assert.equal(f.readRestartRows(fac.factory_id).length, 0);
+
+	// Mark the worker process exited (dead PID in ready.json).
+	const sessionDir = join(f.cwd, ".pi", "agent-sessions", attempt1.task_id);
+	const readyFile = join(sessionDir, readdirSync(sessionDir).find(n => n.endsWith(".ready.json"))!);
+	const ready = readJson<Record<string, unknown>>(readyFile);
+	writeFileSync(readyFile, JSON.stringify({ ...ready, pid: 999999991 }));
+
+	await sched.advance();
+	assert.equal(launched.length, 1, "scheduler must automatically relaunch proven non-release ahead of queued input");
+	assert.equal(launched[0]!.input_id, first.input_id);
+	assert.equal(launched[0]!.trigger, "launch_not_released");
+	assert.equal(launched[0]!.seq, 1);
+
+	const rows = f.readRestartRows(fac.factory_id);
+	assert.equal(rows.length, 1);
+	assert.equal(rows[0]!.trigger, "launch_not_released");
+	assert.equal(rows[0]!.state, "launched");
+	assert.equal(rows[0]!.from_attempt_id, attempt1.attempt_id);
+	assert.match(rows[0]!.reason, /herdr start failed/);
+
+	// Finish restarted run as success -> queue moves on to second input.
+	await f.runWorkers(launched[0]!.task_id, { builder: { status: "success", summary: "Done" } });
+	await sched.advance();
+	assert.equal(launched.length, 2);
+	assert.equal(launched[1]!.input_id, second.input_id);
+	assert.deepEqual(f.open()({ action: "inspect", factory_id: fac.factory_id }).uncertainty, []);
+
+	// Receipt shows both runs and why the restart happened.
+	const receipt = f.open()({ action: "receipt", factory_id: fac.factory_id, reference: "in-1" });
+	assert.equal(receipt.runs?.length, 2);
+	assert.equal(receipt.runs?.[1]?.restart?.trigger, "launch_not_released");
+	assert.match(receipt.runs?.[1]?.restart?.reason ?? "", /herdr start failed/);
+});
+
+test("fr-04: uncertain launch (missing abort.json or contradictory release.json) is never relaunched", async t => {
+	for (const mode of ["missing_abort", "release_marker_present"] as const) {
+		await t.test(mode, async st => {
+			const f = restartFixture(st);
+			const fac = f.publish(`fr04-uncertain-${mode}`, { ...f.draft, restart: true });
+			const auth = f.makeAuthority();
+			f.open()({ action: "resume", factory_id: fac.factory_id, authority: auth });
+			f.open()({ action: "submit", factory_id: fac.factory_id, reference: "in-1", brief: "Work", authority: auth });
+
+			const failOps = f.open({
+				atLaunchCommit: phase => { if (phase === "release_before_commit") throw new Error("pre-release boom"); },
+			});
+			await assert.rejects(() => failOps({ action: "launch", factory_id: fac.factory_id, authority: auth }), /pre-release boom/);
+
+			const view0 = f.open()({ action: "inspect", factory_id: fac.factory_id });
+			const att = view0.attempts[0]!;
+			const sessionDir = join(f.cwd, ".pi", "agent-sessions", att.task_id);
+			const readyFile = join(sessionDir, readdirSync(sessionDir).find(n => n.endsWith(".ready.json"))!);
+			writeFileSync(readyFile, JSON.stringify({ ...readJson<Record<string, unknown>>(readyFile), pid: 999999991 }));
+			if (mode === "missing_abort") {
+				rmSync(join(sessionDir, "abort.json"), { force: true });
+			} else {
+				writeFileSync(join(sessionDir, "release.json"), JSON.stringify({ task_id: att.task_id, bogus: true }));
+			}
+
+			const launched: string[] = [];
+			const sched = createFactoryQueueScheduler({
+				factory: f.open(),
+				factoryId: fac.factory_id,
+				authority: auth,
+				onLaunch: r => { launched.push(r.task_id); },
+			});
+			await sched.advance();
+			assert.equal(launched.length, 0, "uncertain launch must never relaunch");
+			assert.equal(f.readRestartRows(fac.factory_id).length, 0, "uncertain launch must not record a restart");
+			const after = f.open()({ action: "inspect", factory_id: fac.factory_id });
+			assert.equal(after.head_status.eligible, false);
+			if (mode === "missing_abort") {
+				const settleRes = await f.open()({ action: "settle_run", factory_id: fac.factory_id, authority: auth });
+				assert.equal(settleRes.settled, false);
+				assert.equal(settleRes.proven_not_released, undefined);
+				assert.match(settleRes.reason, /abort\.json marker is missing/);
+			} else {
+				assert.ok(after.uncertainty.length > 0, "expected uncertainty on contradictory release.json");
+			}
+		});
+	}
+});
+
+test("fr-04: manual /factory retry and automatic restart cannot both launch; restarts-off keeps manual retry unchanged", async t => {
+	// 1. Concurrent race with restarts ON: only one launches (never both).
+	const f = restartFixture(t);
+	const fac = f.publish("fr04-race", { ...f.draft, restart: true });
+	const auth1 = createManagerAuthority({ pi_session_id: "race-1", pi_session_file: join(f.root, "race-1.jsonl"), pid: 999999961 });
+	f.open()({ action: "resume", factory_id: fac.factory_id, authority: auth1 });
+	const inp = f.open()({ action: "submit", factory_id: fac.factory_id, reference: "in-1", brief: "Race work", authority: auth1 });
+
+	const failOps = f.open({ atLaunchCommit: p => { if (p === "release_before_commit") throw new Error("fail once"); } });
+	await assert.rejects(() => failOps({ action: "launch", factory_id: fac.factory_id, authority: auth1 }), /fail once/);
+	const deadInc = (new DatabaseSync(f.dbPath, { readOnly: true }).prepare("SELECT incarnation_id FROM factory_managers WHERE factory_id = ?").get(fac.factory_id) as { incarnation_id: string }).incarnation_id;
+	revokeManagerAuthority(auth1);
+	const auth2 = f.makeAuthority("race-2");
+	f.open()({ action: "takeover", factory_id: fac.factory_id, authority: auth2, confirmed_manager_incarnation_id: deadInc });
+
+	const pendingView = f.open()({ action: "inspect", factory_id: fac.factory_id });
+	const priorAtt = pendingView.attempts[0]!;
+	assert.equal(priorAtt.retry_eligibility?.eligible, false, "manual retry is not eligible while automatic restart is pending");
+	assert.equal(pendingView.head_status.eligible, true, "automatic restart is eligible");
+
+	const [autoRes, retryRes] = await Promise.allSettled([
+		f.open()({ action: "launch", factory_id: fac.factory_id, input_id: inp.input_id, authority: auth2 }),
+		f.open()({ action: "retry_launch", factory_id: fac.factory_id, input_id: inp.input_id, previous_attempt_id: priorAtt.attempt_id, confirmed: true, authority: auth2 }),
+	]);
+	const fulfilled = [autoRes, retryRes].filter(r => r.status === "fulfilled");
+	assert.equal(fulfilled.length, 1, "exactly one of automatic launch and manual retry may succeed");
+	assert.equal(autoRes.status, "fulfilled");
+	assert.equal(retryRes.status, "rejected");
+
+	// 2. Restarts OFF: no pending restart created, manual retry behaves as before.
+	const fOff = restartFixture(t);
+	const facOff = fOff.publish("fr04-off", fOff.draft);
+	const authOff1 = createManagerAuthority({ pi_session_id: "off-1", pi_session_file: join(fOff.root, "off-1.jsonl"), pid: 999999962 });
+	fOff.open()({ action: "resume", factory_id: facOff.factory_id, authority: authOff1 });
+	const inpOff = fOff.open()({ action: "submit", factory_id: facOff.factory_id, reference: "in-1", brief: "Manual only", authority: authOff1 });
+	const failOff = fOff.open({ atLaunchCommit: p => { if (p === "release_before_commit") throw new Error("fail off"); } });
+	await assert.rejects(() => failOff({ action: "launch", factory_id: facOff.factory_id, authority: authOff1 }), /fail off/);
+	const deadIncOff = (new DatabaseSync(fOff.dbPath, { readOnly: true }).prepare("SELECT incarnation_id FROM factory_managers WHERE factory_id = ?").get(facOff.factory_id) as { incarnation_id: string }).incarnation_id;
+	revokeManagerAuthority(authOff1);
+	const authOff2 = fOff.makeAuthority("off-2");
+	fOff.open()({ action: "takeover", factory_id: facOff.factory_id, authority: authOff2, confirmed_manager_incarnation_id: deadIncOff });
+
+	const viewOff = fOff.open()({ action: "inspect", factory_id: facOff.factory_id });
+	assert.equal(viewOff.head_status.eligible, false);
+	assert.equal(viewOff.attempts[0]!.retry_eligibility?.eligible, true);
+	assert.equal(fOff.readRestartRows(facOff.factory_id).length, 0);
+	const retriedOff = await fOff.open()({
+		action: "retry_launch",
+		factory_id: facOff.factory_id,
+		input_id: inpOff.input_id,
+		previous_attempt_id: viewOff.attempts[0]!.attempt_id,
+		confirmed: true,
+		authority: authOff2,
+	});
+	assert.equal(retriedOff.release_authorized, true);
+	assert.equal(fOff.readRestartRows(facOff.factory_id).length, 0);
+});
+
+test("fr-04: unavailable previous run report prevents automatic non-release restart without looping or reusing manual notice", async t => {
+	// Case A: report already corrupt when non-release is proven -> no pending restart created, scheduler does not loop.
+	const f = restartFixture(t);
+	const fac = f.publish("fr04-report-corrupt-before", { ...f.draft, restart: { max_restarts: 2 } });
+	let auth = createManagerAuthority({ pi_session_id: "rep-a1", pi_session_file: join(f.root, "rep-a1.jsonl"), pid: 999999963 });
+	f.open()({ action: "resume", factory_id: fac.factory_id, authority: auth });
+	const inp = f.open()({ action: "submit", factory_id: fac.factory_id, reference: "in-1", brief: "Brief", authority: auth });
+
+	const r1 = await f.open()({ action: "launch", factory_id: fac.factory_id, authority: auth });
+	await f.runWorkers(r1.task_id, { builder: { status: "failure", summary: "R1_FAIL" } });
+	await f.open()({ action: "settle_run", factory_id: fac.factory_id, authority: auth });
+
+	const bad = f.open({ atLaunchCommit: p => { if (p === "release_before_commit") throw new Error("r2 fail"); } });
+	await assert.rejects(() => bad({ action: "launch", factory_id: fac.factory_id, input_id: inp.input_id, authority: auth }), /r2 fail/);
+
+	const db = new DatabaseSync(f.dbPath);
+	const inc = (db.prepare("SELECT incarnation_id FROM factory_managers WHERE factory_id = ?").get(fac.factory_id) as { incarnation_id: string }).incarnation_id;
+	db.prepare("UPDATE factory_restart_reports SET report_text = 'tampered'").run();
+	db.close();
+
+	revokeManagerAuthority(auth);
+	auth = f.makeAuthority("rep-a2");
+	f.open()({ action: "takeover", factory_id: fac.factory_id, authority: auth, confirmed_manager_incarnation_id: inc });
+
+	assert.equal(f.readRestartRows(fac.factory_id).length, 1, "no second pending restart when report is unavailable");
+	const launchedA: string[] = [];
+	const schedA = createFactoryQueueScheduler({ factory: f.open(), factoryId: fac.factory_id, authority: auth, onLaunch: r => { launchedA.push(r.task_id); } });
+	await schedA.advance();
+	await schedA.advance();
+	assert.equal(launchedA.length, 0, "scheduler must not loop or launch without the report");
+	const viewA = f.open()({ action: "inspect", factory_id: fac.factory_id });
+	assert.equal(viewA.head_status.eligible, false);
+	assert.ok(viewA.attention.some(a => a.kind === "report_notice" && /Restart skipped: previous run report unavailable/i.test(a.reason)));
+
+	// Case B: report becomes corrupt AFTER pending launch_not_released restart was recorded -> automatic launch refuses cleanly.
+	const f2 = restartFixture(t);
+	const fac2 = f2.publish("fr04-report-corrupt-after", { ...f2.draft, restart: { max_restarts: 2 } });
+	let auth2 = createManagerAuthority({ pi_session_id: "rep-b1", pi_session_file: join(f2.root, "rep-b1.jsonl"), pid: 999999964 });
+	f2.open()({ action: "resume", factory_id: fac2.factory_id, authority: auth2 });
+	const inp2 = f2.open()({ action: "submit", factory_id: fac2.factory_id, reference: "in-1", brief: "Brief", authority: auth2 });
+
+	const b1 = await f2.open()({ action: "launch", factory_id: fac2.factory_id, authority: auth2 });
+	await f2.runWorkers(b1.task_id, { builder: { status: "failure", summary: "B1_FAIL" } });
+	await f2.open()({ action: "settle_run", factory_id: fac2.factory_id, authority: auth2 });
+
+	const badB = f2.open({ atLaunchCommit: p => { if (p === "release_before_commit") throw new Error("b2 fail"); } });
+	await assert.rejects(() => badB({ action: "launch", factory_id: fac2.factory_id, input_id: inp2.input_id, authority: auth2 }), /b2 fail/);
+	const incB = (new DatabaseSync(f2.dbPath, { readOnly: true }).prepare("SELECT incarnation_id FROM factory_managers WHERE factory_id = ?").get(fac2.factory_id) as { incarnation_id: string }).incarnation_id;
+	revokeManagerAuthority(auth2);
+	auth2 = f2.makeAuthority("rep-b2");
+	f2.open()({ action: "takeover", factory_id: fac2.factory_id, authority: auth2, confirmed_manager_incarnation_id: incB });
+	assert.equal(f2.readRestartRows(fac2.factory_id).at(-1)?.state, "pending");
+
+	const db2 = new DatabaseSync(f2.dbPath);
+	db2.prepare("UPDATE factory_restart_reports SET report_text = 'tampered'").run();
+	db2.close();
+
+	await assert.rejects(
+		() => f2.open()({ action: "launch", factory_id: fac2.factory_id, input_id: inp2.input_id, authority: auth2 }),
+		/Restart refused:/i,
+	);
+	const viewB = f2.open()({ action: "inspect", factory_id: fac2.factory_id });
+	assert.equal(viewB.head_status.eligible, false);
+	assert.equal(viewB.head_status.blocking_kind, "uncertain");
+	assert.ok(viewB.attention.some(a => a.kind === "uncertain"));
+	assert.equal(viewB.attention.some(a => a.kind === "report_notice" && /manual \/factory retry/i.test(a.reason)), false, "must not reuse manual retry unavailable-report notice");
+});
+
+test("fr-04: exclusions (stopped, deleted, limit exhausted) and ticket 05 visibility & discard of pending launch_not_released restart", async t => {
+	const f = restartFixture(t);
+	const fac = f.publish("fr04-vis-discard", { ...f.draft, restart: { max_restarts: 2 } });
+	let auth = createManagerAuthority({ pi_session_id: "vd-1", pi_session_file: join(f.root, "vd-1.jsonl"), pid: 999999965 });
+	f.open()({ action: "resume", factory_id: fac.factory_id, authority: auth });
+	const first = f.open()({ action: "submit", factory_id: fac.factory_id, reference: "in-1", brief: "First", authority: auth });
+	const second = f.open()({ action: "submit", factory_id: fac.factory_id, reference: "in-2", brief: "Second", authority: auth });
+
+	// Stopped factory: pending launch_not_released restart does not launch while stopped.
+	const bad = f.open({ atLaunchCommit: p => { if (p === "release_before_commit") throw new Error("stop fail"); } });
+	await assert.rejects(() => bad({ action: "launch", factory_id: fac.factory_id, authority: auth }), /stop fail/);
+	f.open()({ action: "stop", factory_id: fac.factory_id, authority: auth });
+	const inc = (new DatabaseSync(f.dbPath, { readOnly: true }).prepare("SELECT incarnation_id FROM factory_managers WHERE factory_id = ?").get(fac.factory_id) as { incarnation_id: string }).incarnation_id;
+	revokeManagerAuthority(auth);
+	auth = f.makeAuthority("vd-2");
+	f.open()({ action: "takeover", factory_id: fac.factory_id, authority: auth, confirmed_manager_incarnation_id: inc });
+
+	const viewPending = f.open()({ action: "inspect", factory_id: fac.factory_id });
+	assert.equal(viewPending.queue[0]?.has_pending_restart, true);
+	assert.equal(viewPending.queue[0]?.pending_restart?.trigger, "launch_not_released");
+	assert.equal(viewPending.queue[0]?.pending_restart?.remaining_restarts, 2);
+	assert.equal(viewPending.head_status.eligible, false);
+	assert.equal(viewPending.head_status.blocking_kind, "stopped");
+	assert.ok(viewPending.attention.some(a => a.kind === "pending_restart" && a.trigger === "launch_not_released"));
+
+	const qSnap = queueSnapshot(viewPending, fac.factory_id, "all");
+	assert.equal(qSnap.entries[0]?.is_final, false);
+	assert.match(qSnap.entries[0]?.disposition_explanation ?? "", /never to have released/i);
+	assert.match(formatQueueTable(buildQueueView(viewPending)), /restart 1\/2, 2 left/);
+
+	// Deletion refuses while launch_not_released restart is pending.
+	await assert.rejects(
+		() => f.open()({ action: "delete", factory_id: fac.factory_id, authority: auth, confirm: async () => true }),
+		/pending restart|queued input/i,
+	);
+
+	// Discard calls off pending launch_not_released restart, releases holds, moves queue on, leaves zero uncertainty.
+	const discarded = await f.open()({
+		action: "discard",
+		factory_id: fac.factory_id,
+		input_id: first.input_id,
+		authority: auth,
+		confirm: async target => {
+			assert.equal(target.discard_kind, "pending_restart");
+			assert.equal(target.pending_restart?.trigger, "launch_not_released");
+			return true;
+		},
+	});
+	assert.equal(discarded?.disposition, "discarded");
+	assert.equal(discarded?.restart_called_off, true);
+	assert.equal(discarded?.restarts?.[0]?.state, "discarded");
+
+	const afterDiscard = f.open()({ action: "inspect", factory_id: fac.factory_id });
+	assert.deepEqual(afterDiscard.uncertainty, [], afterDiscard.uncertainty.join("; "));
+	assert.equal(afterDiscard.queue[0]?.disposition, "discarded");
+	assert.equal(afterDiscard.queue[0]?.restart_called_off, true);
+	assert.equal(afterDiscard.capacity.factory_slot, "free");
+	assert.equal(afterDiscard.capacity.checkout_slot, "free");
+	assert.match(queueSnapshot(afterDiscard, fac.factory_id, "all").entries[0]?.disposition_explanation ?? "", /called off/i);
+
+	// Resume launches the SECOND input (never relaunches the discarded first input).
+	f.open()({ action: "resume", factory_id: fac.factory_id, authority: auth });
+	const nextLaunch = await f.open()({ action: "launch", factory_id: fac.factory_id, authority: auth });
+	assert.equal(nextLaunch.input_id, second.input_id);
+	await f.runWorkers(nextLaunch.task_id, { builder: { status: "success" } });
+	await f.open()({ action: "settle_run", factory_id: fac.factory_id, authority: auth });
+
+	// Deletion now succeeds cleanly after discard and settling second input.
+	const del = await f.open()({ action: "delete", factory_id: fac.factory_id, authority: auth, confirm: async () => true });
+	assert.equal(del.deleted, true);
+});
+
+test("fr-04: discard of pending launch_not_released restart after an earlier settled run keeps earlier run record and unblocks delete", async t => {
+	const f = restartFixture(t);
+	const fac = f.publish("fr04-discard-after-settled", { ...f.draft, restart: { max_restarts: 2 } });
+	let auth = createManagerAuthority({ pi_session_id: "ds-1", pi_session_file: join(f.root, "ds-1.jsonl"), pid: 999999966 });
+	f.open()({ action: "resume", factory_id: fac.factory_id, authority: auth });
+	const first = f.open()({ action: "submit", factory_id: fac.factory_id, reference: "in-1", brief: "Work", authority: auth });
+
+	const r1 = await f.open()({ action: "launch", factory_id: fac.factory_id, authority: auth });
+	await f.runWorkers(r1.task_id, { builder: { status: "failure", summary: "R1_FAIL" } });
+	await f.open()({ action: "settle_run", factory_id: fac.factory_id, authority: auth });
+
+	const bad = f.open({ atLaunchCommit: p => { if (p === "release_before_commit") throw new Error("r2 fail"); } });
+	await assert.rejects(() => bad({ action: "launch", factory_id: fac.factory_id, input_id: first.input_id, authority: auth }), /r2 fail/);
+	const inc = (new DatabaseSync(f.dbPath, { readOnly: true }).prepare("SELECT incarnation_id FROM factory_managers WHERE factory_id = ?").get(fac.factory_id) as { incarnation_id: string }).incarnation_id;
+	revokeManagerAuthority(auth);
+	auth = f.makeAuthority("ds-2");
+	f.open()({ action: "takeover", factory_id: fac.factory_id, authority: auth, confirmed_manager_incarnation_id: inc });
+
+	const discarded = await f.open()({ action: "discard", factory_id: fac.factory_id, input_id: first.input_id, authority: auth, confirm: async () => true });
+	assert.equal(discarded?.disposition, "discarded");
+
+	const view = f.open()({ action: "inspect", factory_id: fac.factory_id });
+	assert.deepEqual(view.uncertainty, [], view.uncertainty.join("; "));
+	const receipt = f.open()({ action: "receipt", factory_id: fac.factory_id, reference: "in-1" });
+	assert.equal(receipt.runs?.length, 2, "earlier settled run and unreleased attempt records must both remain");
+	assert.equal(receipt.runs?.[0]?.task_id, r1.task_id);
+	assert.equal(receipt.restarts?.at(-1)?.state, "discarded");
+
+	// Worker release check on earlier settled run stays valid as released.
+	const r1Dir = join(f.cwd, ".pi", "agent-sessions", r1.task_id);
+	const r1Manifest = readJson<BootstrapManifest>(join(r1Dir, "manifest.json"));
+	const r1Check = inspectFactoryReleaseState({
+		taskId: r1.task_id,
+		token: r1Manifest.token,
+		sessionDir: r1Dir,
+		primaryMeta: r1Manifest.factory_managed,
+	});
+	assert.equal(r1Check.kind, "released", r1Check.reason);
+
+	const del = await f.open()({ action: "delete", factory_id: fac.factory_id, authority: auth, confirm: async () => true });
+	assert.equal(del.deleted, true);
+});
+
+test("fr-04: discard and launch serialize safely for a pending launch_not_released restart", async t => {
+	const f = restartFixture(t);
+	const fac = f.publish("fr04-discard-race", { ...f.draft, restart: true });
+	let auth = createManagerAuthority({ pi_session_id: "dr-1", pi_session_file: join(f.root, "dr-1.jsonl"), pid: 999999967 });
+	f.open()({ action: "resume", factory_id: fac.factory_id, authority: auth });
+	const inp = f.open()({ action: "submit", factory_id: fac.factory_id, reference: "in-1", brief: "Work", authority: auth });
+
+	const bad = f.open({ atLaunchCommit: p => { if (p === "release_before_commit") throw new Error("fail"); } });
+	await assert.rejects(() => bad({ action: "launch", factory_id: fac.factory_id, authority: auth }), /fail/);
+	const inc = (new DatabaseSync(f.dbPath, { readOnly: true }).prepare("SELECT incarnation_id FROM factory_managers WHERE factory_id = ?").get(fac.factory_id) as { incarnation_id: string }).incarnation_id;
+	revokeManagerAuthority(auth);
+	auth = f.makeAuthority("dr-2");
+	f.open()({ action: "takeover", factory_id: fac.factory_id, authority: auth, confirmed_manager_incarnation_id: inc });
+
+	const origLaunchFromDef = f.service.launchFromDefinition!.bind(f.service);
+	let discardRan = false;
+	const racingService = Object.assign(Object.create(f.service), {
+		launchFromDefinition: async (params: Parameters<typeof origLaunchFromDef>[0]) => {
+			if (!discardRan) {
+				discardRan = true;
+				await f.open()({
+					action: "discard",
+					factory_id: fac.factory_id,
+					input_id: inp.input_id,
+					authority: auth,
+					confirm: async () => true,
+				});
+			}
+			return origLaunchFromDef(params);
+		},
+	});
+	const racingOps = factoryOperations(f.dbPath, racingService, { coordinationPath: f.coordinationPath });
+	await assert.rejects(
+		() => racingOps({ action: "launch", factory_id: fac.factory_id, authority: auth }),
+		/no longer eligible|no longer available|FIFO head changed|Pending non-release restart|not eligible/i,
+	);
+	assert.equal(discardRan, true);
+	const after = f.open()({ action: "inspect", factory_id: fac.factory_id });
+	assert.equal(after.attempts.length, 1, "no second attempt should be reserved after discard wins");
+	assert.equal(after.queue[0]?.disposition, "discarded");
+	assert.deepEqual(after.uncertainty, []);
 });

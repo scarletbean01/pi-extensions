@@ -4,6 +4,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { cancelPath, readRunCancelRecordSafe } from "../bootstrap/cancellation.ts";
 import { listProposalRows, proposalView } from "../bootstrap/constraint-proposals.ts";
 import {
+	evaluateDiscardedNonReleaseStructure,
 	evaluateTerminallySupersededStructure,
 	readAndValidateManagedManifest,
 	resolveCheckoutIdentity,
@@ -15,6 +16,8 @@ import {
 	MISSING_DELETION_TABLE_ERROR,
 	MISSING_OUTCOME_TABLE_ERROR,
 	parseVersionToken,
+	RESTART_MAX_LIMIT,
+	RESTART_MIN_LIMIT,
 	VALID_HOLD_STATES,
 	validateInputOutcomeRow,
 	type StoredAttempt,
@@ -109,6 +112,7 @@ import {
 	selectManagedRunsForFactory,
 	lookupRestartReportForAttemptLaunch,
 	remainingRestartsFor,
+	restartTriggerLabel,
 	selectManager,
 	selectPendingRestartForInput,
 	selectPendingRestartInputIds,
@@ -543,6 +547,8 @@ export type InspectLaunchEvidenceParams = {
 	attemptNonceDigests?: Map<string, string | null>;
 	attemptCheckoutKeys?: Map<string, string>;
 	pendingRestartInputIds?: ReadonlySet<string>;
+	pendingNonReleaseRestartByInput?: ReadonlyMap<string, StoredRestart>;
+	discardedNonReleaseAttemptIds?: ReadonlySet<string>;
 	restartedLinks?: ReadonlyMap<string, string>;
 	steeringByTask?: Map<string, SteeringProjection | undefined>;
 	factoryHold: StoredFactoryHold | undefined;
@@ -584,6 +590,8 @@ export function inspectLaunchEvidenceDetail(params: InspectLaunchEvidenceParams)
 		attemptNonceDigests,
 		attemptCheckoutKeys,
 		pendingRestartInputIds,
+		pendingNonReleaseRestartByInput,
+		discardedNonReleaseAttemptIds,
 		restartedLinks,
 		factoryHold,
 		checkoutHold,
@@ -656,7 +664,7 @@ export function inspectLaunchEvidenceDetail(params: InspectLaunchEvidenceParams)
 			}));
 		const inputHasRestartLink = Boolean(
 			restartedLinks
-			&& attempts.some(item => item.factory_id === factory.factory_id && item.input_id === attempt.input_id && restartedLinks.has(item.attempt_id)),
+			&& attempts.some(item => item.factory_id === factory.factory_id && item.input_id === attempt.input_id && item.state === "settled" && restartedLinks.has(item.attempt_id)),
 		);
 		const hasActiveHold = Boolean(
 			factoryHold?.attempt_id === attempt.attempt_id
@@ -697,6 +705,73 @@ export function inspectLaunchEvidenceDetail(params: InspectLaunchEvidenceParams)
 			expectedFactoryName: factory.name,
 			expectedStateDbPath: factoryDbPath,
 			restartedLinks,
+		});
+		return res.matched && res.ok;
+	};
+	const isBaseDiscardedNonRelease = (attempt: AttemptSummary): boolean => {
+		if (!discardedNonReleaseAttemptIds || discardedNonReleaseAttemptIds.size === 0) return false;
+		const expectedKey = attemptCheckoutKeys?.get(attempt.attempt_id);
+		const inputRow = inputById.get(attempt.input_id);
+		if (!expectedKey || !inputRow) return false;
+		if (!attemptTokenDigests?.has(attempt.attempt_id) || !attemptNonceDigests?.has(attempt.attempt_id)) return false;
+		const attemptTokenDigest = attemptTokenDigests.get(attempt.attempt_id);
+		const attemptNonceDigest = attemptNonceDigests.get(attempt.attempt_id);
+		if (attemptTokenDigest === undefined || attemptNonceDigest === undefined) return false;
+		const siblings: TerminallySupersededSiblingView[] = attempts
+			.filter(item => item.factory_id === factory.factory_id && item.input_id === attempt.input_id)
+			.map(item => ({
+				attempt_id: item.attempt_id,
+				factory_id: item.factory_id,
+				input_id: item.input_id,
+				bound_version: item.bound_version,
+				state: item.state,
+				release_authorized: item.release_authorized,
+				release_authorized_at: item.release_authorized_at,
+				release_token_digest: attemptTokenDigests?.get(item.attempt_id) ?? null,
+				release_nonce_digest: attemptNonceDigests?.get(item.attempt_id) ?? null,
+				has_terminal_record: item.state === "settled"
+					? Boolean(item.settlement ?? decodeSettlement(item.error ?? null))
+					: item.state === "cleared"
+						? Boolean(item.clearance ?? decodeClearance(item.error ?? null))
+						: false,
+			}));
+		const hasActiveHold = Boolean(
+			factoryHold?.attempt_id === attempt.attempt_id
+			|| factoryHold?.input_id === attempt.input_id
+			|| checkoutHold?.attempt_id === attempt.attempt_id
+			|| checkoutHold?.input_id === attempt.input_id
+			|| factoryCheckoutHolds.some(hold => hold.attempt_id === attempt.attempt_id || hold.input_id === attempt.input_id),
+		);
+		const matchingRuns = new Map<string, StoredManagedRun>();
+		for (const r of [...managedRuns, ...checkoutManagedRuns]) {
+			if (r.attempt_id === attempt.attempt_id || r.task_id === attempt.task_id) matchingRuns.set(r.task_id, r);
+		}
+		const res = evaluateDiscardedNonReleaseStructure({
+			attempt: {
+				attempt_id: attempt.attempt_id,
+				factory_id: attempt.factory_id,
+				input_id: attempt.input_id,
+				bound_version: attempt.bound_version,
+				request_id: attempt.request_id,
+				task_id: attempt.task_id,
+				canonical_checkout: attempt.canonical_checkout,
+				checkout_key: expectedKey,
+				state: attempt.state,
+				release_authorized: attempt.release_authorized,
+				release_authorized_at: attempt.release_authorized_at,
+				release_token_digest: attemptTokenDigest,
+				release_nonce_digest: attemptNonceDigest,
+				error: attempt.error ?? null,
+			},
+			inputRow,
+			siblings,
+			hasActiveHold,
+			matchingManagedRuns: [...matchingRuns.values()],
+			expectedFactoryId: factory.factory_id,
+			expectedFactoryName: factory.name,
+			expectedStateDbPath: factoryDbPath,
+			restartedLinks,
+			discardedNonReleaseAttemptIds,
 		});
 		return res.matched && res.ok;
 	};
@@ -743,7 +818,8 @@ export function inspectLaunchEvidenceDetail(params: InspectLaunchEvidenceParams)
 		}
 		const expectedCheckoutKey = attemptCheckoutKeys?.get(attempt.attempt_id);
 		const managedRun = managedRunByAttempt.get(attempt.attempt_id) ?? checkoutManagedRunByTask.get(attempt.task_id);
-		const baseSuperseded = isBaseTerminallySuperseded(attempt);
+		const baseDiscarded = isBaseDiscardedNonRelease(attempt);
+		const baseSuperseded = isBaseTerminallySuperseded(attempt) || baseDiscarded;
 		if (
 			(!managedRun && !baseSuperseded)
 			|| (managedRun && (
@@ -1334,6 +1410,25 @@ export function inspectLaunchEvidenceDetail(params: InspectLaunchEvidenceParams)
 			...(currentVersion !== undefined ? { current_version: currentVersion } : {}),
 		}
 		: {};
+	const pendingNonRelease = head && head.disposition === "launching"
+		? pendingNonReleaseRestartByInput?.get(head.input_id)
+		: undefined;
+	const pendingNonReleaseMatches = Boolean(
+		head
+		&& pendingNonRelease
+		&& pendingNonRelease.state === "pending"
+		&& pendingNonRelease.trigger === "launch_not_released"
+		&& factoryHold
+		&& factoryHold.attempt_id === pendingNonRelease.from_attempt_id
+		&& factoryHold.input_id === head.input_id
+		&& factoryHold.state === "failed_before_release"
+		&& checkoutHold
+		&& ownCheckoutHold
+		&& checkoutHold.attempt_id === factoryHold.attempt_id
+		&& checkoutHold.state === "failed_before_release"
+		&& attemptById.get(factoryHold.attempt_id)?.state === "proven_not_released"
+		&& !attemptById.get(factoryHold.attempt_id)?.release_authorized,
+	);
 	if (!managed) {
 		head_status = { eligible: false, blocking_kind: "unmanaged", reason: `Factory "${factory.name}" (${factory.factory_id}) is unmanaged` };
 	} else if (currentVersionError) {
@@ -1341,14 +1436,14 @@ export function inspectLaunchEvidenceDetail(params: InspectLaunchEvidenceParams)
 		head_status = { eligible: false, ...headFields, blocking_kind: "uncertain", reason: currentVersionError };
 	} else if (uncertainty.length > 0) {
 		head_status = { eligible: false, ...headFields, blocking_kind: "uncertain", reason: uncertainty.join("; ") };
-	} else if (factoryHold) {
+	} else if (factoryHold && !pendingNonReleaseMatches) {
 		head_status = {
 			eligible: false,
 			...headFields,
 			blocking_kind: "factory_held",
 			reason: `Factory slot is held by attempt ${factoryHold.attempt_id} (input ${factoryHold.input_id}, run ${factoryHold.task_id}, state ${factoryHold.state})`,
 		};
-	} else if (checkoutHold) {
+	} else if (checkoutHold && !pendingNonReleaseMatches) {
 		head_status = {
 			eligible: false,
 			...headFields,
@@ -1357,7 +1452,7 @@ export function inspectLaunchEvidenceDetail(params: InspectLaunchEvidenceParams)
 		};
 	} else if (!head) {
 		head_status = { eligible: false, blocking_kind: "empty", reason: "No queued input waiting to launch" };
-	} else if (head.disposition !== "queued" && !(head.disposition === "settled" && pendingRestartInputIds?.has(head.input_id))) {
+	} else if (head.disposition !== "queued" && !(head.disposition === "settled" && pendingRestartInputIds?.has(head.input_id)) && !pendingNonReleaseMatches) {
 		head_status = {
 			eligible: false,
 			...headFields,
@@ -1762,18 +1857,26 @@ export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: 
 			const restartRows = selectRestartRows(db, factoryId, version);
 			const pendingRestartInputIds = new Set<string>();
 			const pendingRestartByInput = new Map<string, StoredRestart>();
+			const pendingNonReleaseRestartByInput = new Map<string, StoredRestart>();
 			const pendingRestartFromAttemptIds = new Set<string>();
 			const discardedRestartInputIds = new Set<string>();
+			const discardedNonReleaseAttemptIds = new Set<string>();
 			const restartedLinks = new Map<string, string>();
 			for (const r of restartRows) {
 				if (r.state === "pending") {
 					pendingRestartInputIds.add(r.input_id);
 					pendingRestartByInput.set(r.input_id, r);
 					pendingRestartFromAttemptIds.add(r.from_attempt_id);
+					if (r.trigger === "launch_not_released") {
+						pendingNonReleaseRestartByInput.set(r.input_id, r);
+					}
 				} else if (r.state === "launched" && r.launched_attempt_id) {
 					restartedLinks.set(r.from_attempt_id, r.launched_attempt_id);
 				} else if (r.state === "discarded") {
 					discardedRestartInputIds.add(r.input_id);
+					if (r.trigger === "launch_not_released") {
+						discardedNonReleaseAttemptIds.add(r.from_attempt_id);
+					}
 				}
 			}
 			// Launch eligibility is evaluated against the head's bound version, never the current pointer.
@@ -1838,6 +1941,8 @@ export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: 
 				attemptNonceDigests: nonceDigests,
 				attemptCheckoutKeys: checkoutKeys,
 				pendingRestartInputIds,
+				pendingNonReleaseRestartByInput,
+				discardedNonReleaseAttemptIds,
 				restartedLinks,
 				steeringByTask,
 				factoryHold,
@@ -1847,8 +1952,9 @@ export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: 
 					? (proposalSyncBlockers[0]!.sync_error ?? `Confirmed constraint ${proposalSyncBlockers[0]!.proposal_id} has pending durable write (${proposalSyncBlockers[0]!.file_sync_state}); reconcile via /factory resume ${factoryId} before launching`)
 					: undefined);
 			let restartReportError: string | undefined;
-			let retryMissingReport: { attempt_id: string; input_id: string; task_id: string; reason: string } | undefined;
-			if (head && head.disposition === "settled" && pendingRestartInputIds.has(head.input_id)) {
+			let retryMissingReport: { attempt_id: string; input_id: string; task_id: string; reason: string; auto_skipped: boolean } | undefined;
+			let nonReleaseExhausted: { attempt_id: string; input_id: string; task_id: string; used_restarts: number; max_restarts: number } | undefined;
+			if (head && (head.disposition === "settled" || head.disposition === "launching") && pendingRestartInputIds.has(head.input_id)) {
 				const pendingRestart = selectPendingRestartForInput(db, factoryId, head.input_id, version);
 				if (pendingRestart) {
 					const lookup = lookupRestartReportForAttemptLaunch(db, factoryId, head.input_id, version, {
@@ -1872,6 +1978,20 @@ export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: 
 				if (retryableAttempt) {
 					const retryBound = resolveBoundVersion(catalog, row, retryableAttempt.bound_version);
 					const retryDef = retryBound.definition;
+					const maxRestartsRaw = retryDef?.restart?.max_restarts;
+					const maxRestarts = typeof maxRestartsRaw === "number" && Number.isInteger(maxRestartsRaw) && maxRestartsRaw >= RESTART_MIN_LIMIT && maxRestartsRaw <= RESTART_MAX_LIMIT
+						? maxRestartsRaw
+						: 0;
+					const usedRestarts = maxRestarts > 0 ? restartRows.filter(r => r.input_id === retryableAttempt.input_id).length : 0;
+					if (maxRestarts > 0 && usedRestarts >= maxRestarts) {
+						nonReleaseExhausted = {
+							attempt_id: retryableAttempt.attempt_id,
+							input_id: retryableAttempt.input_id,
+							task_id: retryableAttempt.task_id,
+							used_restarts: usedRestarts,
+							max_restarts: maxRestarts,
+						};
+					}
 					const lookup = lookupRestartReportForAttemptLaunch(db, factoryId, retryableAttempt.input_id, version, {
 						retryPriorAttemptId: retryableAttempt.attempt_id,
 						attempts: attempts.filter(a => a.input_id === retryableAttempt.input_id),
@@ -1890,6 +2010,7 @@ export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: 
 							input_id: retryableAttempt.input_id,
 							task_id: retryableAttempt.task_id,
 							reason: resolved.reason,
+							auto_skipped: maxRestarts > 0 && usedRestarts < maxRestarts,
 						};
 					}
 				}
@@ -1919,17 +2040,28 @@ export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: 
 					reason: `Constraint proposal ${p.proposal_id} (${p.proposal_action}) is pending confirmation: ${p.text}`,
 				})),
 			];
-			const annotatedAttempts = retryMissingReport
-				? ev.attempts.map(att => att.attempt_id === retryMissingReport!.attempt_id && att.retry_eligibility?.eligible
-					? {
+			const annotatedAttempts = ev.attempts.map(att => {
+				const pendingForAtt = pendingNonReleaseRestartByInput.get(att.input_id);
+				if (!att.historical && att.state === "proven_not_released" && pendingForAtt && pendingForAtt.from_attempt_id === att.attempt_id) {
+					return {
+						...att,
+						retry_eligibility: {
+							eligible: false,
+							reason: `automatic restart ${pendingForAtt.restart_id} (${pendingForAtt.restart_seq}/${pendingForAtt.max_restarts}) is already pending for this attempt; let it launch or call it off with /factory discard ${factoryId} ${att.input_id}`,
+						},
+					};
+				}
+				if (retryMissingReport && att.attempt_id === retryMissingReport.attempt_id && att.retry_eligibility?.eligible) {
+					return {
 						...att,
 						retry_eligibility: {
 							eligible: true,
-							reason: `${att.retry_eligibility.reason}; previous run report is unavailable (${retryMissingReport!.reason}); manual /factory retry will launch with an unavailable-report notice`,
+							reason: `${att.retry_eligibility.reason}; previous run report is unavailable (${retryMissingReport.reason}); manual /factory retry will launch with an unavailable-report notice`,
 						},
-					}
-					: att)
-				: ev.attempts;
+					};
+				}
+				return att;
+			});
 			const attemptByInput = new Map(annotatedAttempts.map(a => [a.input_id, a]));
 			const taskIdByAttempt = new Map(annotatedAttempts.map(a => [a.attempt_id, a.task_id]));
 			const queueWithAttempts = verifiedQueue.map(item => {
@@ -1946,7 +2078,9 @@ export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: 
 			const pendingRestartAttention: AttentionItem[] = [...pendingRestartByInput.values()].map(pending => {
 				const fromTaskId = taskIdByAttempt.get(pending.from_attempt_id);
 				const remaining = remainingRestartsFor(pending);
-				const triggerLabel = pending.trigger === "run_blocked" ? "blocked" : "failed";
+				const triggerPhrase = pending.trigger === "launch_not_released"
+					? "launch not released"
+					: `${restartTriggerLabel(pending.trigger)} run`;
 				return {
 					kind: "pending_restart",
 					input_id: pending.input_id,
@@ -1957,7 +2091,7 @@ export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: 
 					max_restarts: pending.max_restarts,
 					remaining_restarts: remaining,
 					trigger: pending.trigger,
-					reason: `Restart ${pending.restart_seq}/${pending.max_restarts} pending (${remaining} remaining) after ${triggerLabel} run (${pending.reason}); call off with /factory discard ${factoryId} ${pending.input_id}`,
+					reason: `Restart ${pending.restart_seq}/${pending.max_restarts} pending (${remaining} remaining) after ${triggerPhrase} (${pending.reason}); call off with /factory discard ${factoryId} ${pending.input_id}`,
 				};
 			});
 			const steeringRuns = ev.attempts.filter(attempt => attempt.release_authorized).map(attempt => {
@@ -2013,7 +2147,20 @@ export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: 
 						attempt_id: retryMissingReport.attempt_id,
 						input_id: retryMissingReport.input_id,
 						task_id: retryMissingReport.task_id,
-						reason: `Previous run report unavailable; manual /factory retry will launch with an unavailable-report notice: ${retryMissingReport.reason}`,
+						reason: retryMissingReport.auto_skipped
+							? `Restart skipped: previous run report unavailable; manual /factory retry will launch with an unavailable-report notice: ${retryMissingReport.reason}`
+							: `Previous run report unavailable; manual /factory retry will launch with an unavailable-report notice: ${retryMissingReport.reason}`,
+					}] : []),
+					...(nonReleaseExhausted ? [{
+						kind: "restart_exhausted" as const,
+						attempt_id: nonReleaseExhausted.attempt_id,
+						input_id: nonReleaseExhausted.input_id,
+						task_id: nonReleaseExhausted.task_id,
+						used_restarts: nonReleaseExhausted.used_restarts,
+						max_restarts: nonReleaseExhausted.max_restarts,
+						remaining_restarts: 0,
+						trigger: "launch_not_released" as const,
+						reason: `Restart limit used up (${nonReleaseExhausted.used_restarts}/${nonReleaseExhausted.max_restarts}) after launch not released; waiting for operator (/factory retry ${factoryId} ${nonReleaseExhausted.input_id} ${nonReleaseExhausted.attempt_id})`,
 					}] : []),
 					...ev.attempts.flatMap((att): AttentionItem[] => att.node_counts_error ? [{ kind: "report_notice", attempt_id: att.attempt_id, input_id: att.input_id, task_id: att.task_id, reason: att.node_counts_error }] : []),
 					...ev.attempts.flatMap((att): AttentionItem[] => att.settlement?.restart_unavailable_reason ? [{ kind: "report_notice", attempt_id: att.attempt_id, input_id: att.input_id, task_id: att.task_id, reason: `Restart skipped: ${att.settlement.restart_unavailable_reason}` }] : []),
@@ -2026,7 +2173,7 @@ export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: 
 						max_restarts: att.settlement.restart_exhausted.max_restarts,
 						remaining_restarts: 0,
 						trigger: att.settlement.restart_exhausted.trigger,
-						reason: `Restart limit used up (${att.settlement.restart_exhausted.used_restarts}/${att.settlement.restart_exhausted.max_restarts}) after ${att.settlement.restart_exhausted.trigger === "run_blocked" ? "blocked" : "failed"} run (${att.settlement.restart_exhausted.reason}); input settled without restarting`,
+						reason: `Restart limit used up (${att.settlement.restart_exhausted.used_restarts}/${att.settlement.restart_exhausted.max_restarts}) after ${att.settlement.restart_exhausted.trigger === "launch_not_released" ? "launch not released" : `${restartTriggerLabel(att.settlement.restart_exhausted.trigger)} run`} (${att.settlement.restart_exhausted.reason}); input settled without restarting`,
 					}] : []),
 					...ev.attempts.filter(att => att.state === "failed_before_release" && !att.historical).map((att): AttentionItem => ({ kind: "failed_run", attempt_id: att.attempt_id, input_id: att.input_id, task_id: att.task_id, reason: att.error ?? "Launch failed before release; inspect the retained attempt" })),
 					...ev.attempts.filter(att => !pendingRestartFromAttemptIds.has(att.attempt_id) && !restartedLinks.has(att.attempt_id)).flatMap(att => (att.settlement?.attention ?? []).map((reason): AttentionItem => ({ kind: "failed_run", attempt_id: att.attempt_id, input_id: att.input_id, task_id: att.task_id, reason }))),
