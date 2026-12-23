@@ -678,6 +678,7 @@ export type ResumeResult = {
 	resumed: true;
 	already_managed: boolean;
 	retirement_diagnostics?: Array<{ attempt_id: string; task_id: string; reason: string }>;
+	restart_skipped?: Array<{ attempt_id: string; input_id: string; task_id: string; reason: string }>;
 	constraint_sync_errors?: string[];
 };
 export type CommitBoundary = (phase: "before_commit" | "after_commit" | "constraints_after_file_write") => void;

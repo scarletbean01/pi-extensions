@@ -664,7 +664,7 @@
     attention_pending_restart: (seq, max, rem) => (seq && max ? `Restart ${seq} of ${max} is pending (${rem} remaining)` : "A restart is pending"),
     attention_pending_restart_reason: "This input will launch again automatically. Call it off in the managing Pi session if you no longer want it.",
     attention_restart_exhausted: (used, max) => (used != null && max != null ? `Restart limit used up (${used}/${max})` : "Restart limit used up"),
-    attention_restart_exhausted_reason: "This input used all of its automatic restarts without restarting. Review the receipt in the managing Pi session.",
+    attention_restart_exhausted_reason: "This input used all of its automatic restarts; no further restart will launch. Review the receipt in the managing Pi session.",
     attention_result_failed: (p1) => `A recent run failed: ${p1}`,
     attention_result_partial: (p1) => `A recent run partly failed: ${p1}`,
     attention_result_reason: "This run settled without a clean result.",

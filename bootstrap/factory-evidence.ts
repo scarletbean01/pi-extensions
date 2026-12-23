@@ -412,9 +412,16 @@ function isValidRestartedSourceAttempt(
 	}
 }
 
-function tailDispositionMatches(tailState: string, disposition: string): boolean {
+function tailDispositionMatches(
+	tailState: string,
+	disposition: string,
+	options?: { tailDiscarded?: boolean; terminalState?: string },
+): boolean {
 	if (tailState === "settled" || tailState === "cleared") return disposition === tailState;
 	if (tailState === "released") return disposition === "running";
+	if (tailState === "proven_not_released" && options?.tailDiscarded) {
+		return disposition === "discarded" || (options.terminalState === "settled" && disposition === "settled");
+	}
 	if (tailState === "reserved" || tailState === "failed_before_release" || tailState === "proven_not_released") return disposition === "launching";
 	return false;
 }
@@ -465,6 +472,7 @@ function validRestartedTail(
 	expectedFactoryId: string,
 	boundVersion: string,
 	restartedLinks: ReadonlyMap<string, string> | undefined,
+	discardedNonReleaseAttemptIds?: ReadonlySet<string>,
 ): boolean {
 	if (terminalIdx === siblings.length - 1) {
 		return inputRow.disposition === siblings[terminalIdx]!.state;
@@ -484,7 +492,10 @@ function validRestartedTail(
 	const tail = siblings[siblings.length - 1]!;
 	return tail.factory_id === expectedFactoryId
 		&& tail.bound_version === boundVersion
-		&& tailDispositionMatches(tail.state, inputRow.disposition);
+		&& tailDispositionMatches(tail.state, inputRow.disposition, {
+			tailDiscarded: Boolean(discardedNonReleaseAttemptIds?.has(tail.attempt_id)),
+			terminalState: siblings[terminalIdx]!.state,
+		});
 }
 
 /**
@@ -502,6 +513,7 @@ export function evaluateTerminallySupersededStructure(params: {
 	expectedFactoryName: string;
 	expectedStateDbPath: string;
 	restartedLinks?: ReadonlyMap<string, string>;
+	discardedNonReleaseAttemptIds?: ReadonlySet<string>;
 }): { matched: false } | { matched: true; ok: true; managedRunPresent: boolean } | { matched: true; ok: false; reason: string } {
 	const {
 		attempt,
@@ -513,6 +525,7 @@ export function evaluateTerminallySupersededStructure(params: {
 		expectedFactoryName,
 		expectedStateDbPath,
 		restartedLinks,
+		discardedNonReleaseAttemptIds,
 	} = params;
 	if (attempt.state !== "proven_not_released") {
 		return { matched: false };
@@ -556,11 +569,12 @@ export function evaluateTerminallySupersededStructure(params: {
 		|| !later.has_terminal_record
 		|| inputRow.factory_id !== expectedFactoryId
 		|| inputRow.bound_version !== attempt.bound_version
-		|| !validRestartedTail(siblings, terminalIdx, inputRow, expectedFactoryId, attempt.bound_version, restartedLinks)
+		|| !validRestartedTail(siblings, terminalIdx, inputRow, expectedFactoryId, attempt.bound_version, restartedLinks, discardedNonReleaseAttemptIds)
 	) {
 		return { matched: true, ok: false, reason: `Superseded attempt ${attempt.attempt_id} conflicts with sibling attempt or input disposition "${inputRow.disposition}"` };
 	}
-	if (hasActiveHold && terminalIdx === siblings.length - 1) {
+	const tailIsDiscarded = Boolean(discardedNonReleaseAttemptIds?.has(siblings[siblings.length - 1]!.attempt_id));
+	if (hasActiveHold && (terminalIdx === siblings.length - 1 || tailIsDiscarded)) {
 		return { matched: true, ok: false, reason: `Superseded attempt ${attempt.attempt_id} still has an active capacity hold` };
 	}
 	if (matchingManagedRuns.length > 1) {
@@ -620,7 +634,7 @@ export function evaluateDiscardedNonReleaseStructure(params: {
 		restartedLinks,
 		discardedNonReleaseAttemptIds,
 	} = params;
-	if (attempt.state !== "proven_not_released" || inputRow.disposition !== "discarded") {
+	if (attempt.state !== "proven_not_released" || (inputRow.disposition !== "discarded" && inputRow.disposition !== "settled")) {
 		return { matched: false };
 	}
 	if (!discardedNonReleaseAttemptIds || discardedNonReleaseAttemptIds.size === 0) {
@@ -646,6 +660,29 @@ export function evaluateDiscardedNonReleaseStructure(params: {
 		|| !isZeroAuthorized(tail.release_authorized)
 	) {
 		return { matched: true, ok: false, reason: `Discarded proven_not_released attempt ${attempt.attempt_id} has invalid release or input metadata` };
+	}
+	if (inputRow.disposition === "settled") {
+		let lastSettledIdx = -1;
+		for (let i = 0; i < siblings.length; i++) {
+			if (siblings[i]!.state === "settled") lastSettledIdx = i;
+		}
+		if (
+			lastSettledIdx < 0
+			|| lastSettledIdx >= attemptIdx
+			|| !validPrecedingSiblings(siblings, lastSettledIdx, expectedFactoryId, attempt.bound_version, restartedLinks)
+			|| !isValidSettledRestartSource(siblings[lastSettledIdx]!, siblings[lastSettledIdx + 1], expectedFactoryId, attempt.bound_version, restartedLinks)
+		) {
+			return { matched: true, ok: false, reason: `Discarded attempt ${attempt.attempt_id} conflicts with input disposition "settled" without a valid earlier settled run` };
+		}
+		for (let i = lastSettledIdx + 1; i < siblings.length - 1; i++) {
+			const cur = siblings[i]!;
+			if (cur.factory_id !== expectedFactoryId || cur.bound_version !== attempt.bound_version) {
+				return { matched: true, ok: false, reason: `Discarded attempt ${attempt.attempt_id} conflicts with sibling attempt identity` };
+			}
+			if (cur.state !== "proven_not_released" || !isZeroAuthorized(cur.release_authorized)) {
+				return { matched: true, ok: false, reason: `Discarded attempt ${attempt.attempt_id} conflicts with sibling attempt state "${cur.state}"` };
+			}
+		}
 	}
 	for (let i = attemptIdx; i < siblings.length - 1; i++) {
 		const cur = siblings[i]!;
@@ -732,7 +769,7 @@ export function verifyDiscardedNonReleaseAttempt(params: {
 	sessionDirRemoved?: boolean;
 }): { matched: false } | { matched: true; ok: true; managedRunPresent: boolean } | { matched: true; ok: false; reason: string } {
 	const { db, attempt, inputRow, meta } = params;
-	if (attempt.state !== "proven_not_released" || inputRow.disposition !== "discarded") {
+	if (attempt.state !== "proven_not_released" || (inputRow.disposition !== "discarded" && inputRow.disposition !== "settled")) {
 		return { matched: false };
 	}
 	const mainVersion = Number(db.prepare("PRAGMA main.user_version").get()?.user_version ?? 0);
@@ -869,11 +906,16 @@ export function verifyTerminallySupersededNonReleaseAttempt(params: {
 	if (!restartLinksResult.ok) {
 		return { matched: true, ok: false, reason: restartLinksResult.reason };
 	}
+	const discardedIdsRes = loadDiscardedNonReleaseAttemptIds(db, mainVersion, meta.factory_id, meta.input_id);
+	if (!discardedIdsRes.ok) {
+		return { matched: true, ok: false, reason: discardedIdsRes.reason };
+	}
+	const hasDiscardedTail = siblings.length > 0 && discardedIdsRes.ids.has(siblings[siblings.length - 1]!.attempt_id);
 	const hasSettledRestartLink = siblings.some(s => s.state === "settled" && restartLinksResult.links.has(s.attempt_id));
 	const hasActiveHold = Boolean(
 		db.prepare("SELECT 1 AS x FROM main.factory_holds WHERE attempt_id = ?").get(attempt.attempt_id)
 		|| db.prepare("SELECT 1 AS x FROM coord.checkout_holds WHERE attempt_id = ?").get(attempt.attempt_id)
-		|| (!hasSettledRestartLink && (
+		|| ((!hasSettledRestartLink || hasDiscardedTail) && (
 			db.prepare("SELECT 1 AS x FROM main.factory_holds WHERE input_id = ?").get(attempt.input_id)
 			|| db.prepare("SELECT 1 AS x FROM coord.checkout_holds WHERE factory_id = ? AND input_id = ?").get(meta.factory_id, attempt.input_id)
 		)),
@@ -892,6 +934,7 @@ export function verifyTerminallySupersededNonReleaseAttempt(params: {
 		expectedFactoryName: meta.factory_name,
 		expectedStateDbPath: meta.state_db_path,
 		restartedLinks: restartLinksResult.links,
+		discardedNonReleaseAttemptIds: discardedIdsRes.ids,
 	});
 	if (!structural.matched || !structural.ok) {
 		return structural;

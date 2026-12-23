@@ -118,7 +118,7 @@ const ATTENTION_META: Record<AttentionItem["kind"], { label: string; detailView:
 	restart_exhausted: {
 		label: "Restart limit used up",
 		detailView: "queue",
-		explanation: "The input reached its automatic restart limit without restarting.",
+		explanation: "The input used all of its automatic restarts; no further restart will launch.",
 	},
 	uncertain: {
 		label: "Uncertain evidence",

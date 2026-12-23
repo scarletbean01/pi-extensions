@@ -193,7 +193,27 @@ export async function launchOrRetryFactory(ctx: LaunchContext, request: Launch |
 			if (retryRequest) {
 				const pendingForRetry = selectPendingRestartForInput(ro, factoryId, retryRequest.input_id, version);
 				if (pendingForRetry) {
-					throw new Error(`Retry refused: automatic restart ${pendingForRetry.restart_id} (${pendingForRetry.restart_seq}/${pendingForRetry.max_restarts}) is already pending for input ${retryRequest.input_id}; let it launch or call it off with /factory discard ${factoryId} ${retryRequest.input_id}`);
+					const retryInputForPending = verifiedInputs.find(item => item.input_id === retryRequest.input_id);
+					const pendingBound = retryInputForPending ? resolveBoundVersion(catalog, factoryRow, retryInputForPending.bound_version) : undefined;
+					const pendingLookup = pendingForRetry.trigger === "launch_not_released" && pendingForRetry.from_attempt_id === retryRequest.previous_attempt_id
+						? lookupRestartReportForAttemptLaunch(ro, factoryId, retryRequest.input_id, version, {
+							pendingRestart: pendingForRetry,
+							attempts: attempts.filter(a => a.input_id === retryRequest.input_id),
+						})
+						: undefined;
+					const pendingResolved = pendingLookup && pendingBound?.definition && retryInputForPending
+						? resolveRestartReportLookup({
+							lookup: pendingLookup,
+							definition: pendingBound.definition,
+							boundVersion: retryInputForPending.bound_version,
+							canonicalCheckout: pendingBound.definition.project_cwd,
+							factoryDbPath: realpathSync(path),
+							coordDbPath: existsSync(coordPath) ? realpathSync(coordPath) : coordPath,
+						})
+						: undefined;
+					if (pendingResolved?.kind !== "unavailable") {
+						throw new Error(`Retry refused: automatic restart ${pendingForRetry.restart_id} (${pendingForRetry.restart_seq}/${pendingForRetry.max_restarts}) is already pending for input ${retryRequest.input_id}; let it launch or call it off with /factory discard ${factoryId} ${retryRequest.input_id}`);
+					}
 				}
 				const priorRaw = ro.prepare(`SELECT attempt_id, factory_id, input_id, bound_version, request_id, task_id, canonical_checkout, checkout_key, state, release_authorized, release_authorized_at, release_token_digest, release_nonce_digest, error, created_at, updated_at, record_digest FROM factory_attempts WHERE attempt_id = ?`).get(retryRequest.previous_attempt_id) as StoredAttempt | undefined;
 				if (!priorRaw) throw new Error(`Retry prior attempt ${retryRequest.previous_attempt_id} is missing`);
@@ -433,10 +453,30 @@ export async function launchOrRetryFactory(ctx: LaunchContext, request: Launch |
 					);
 				}
 				let retryReservationValid = false;
+				let replaceablePendingRestart: StoredRestart | undefined;
 				if (retryRequest) {
 					const pendingForRetry = selectPendingRestartForInput(db, factoryId, retryRequest.input_id, FACTORY_STORAGE_VERSION);
 					if (pendingForRetry) {
-						throw new Error(`Retry refused: automatic restart ${pendingForRetry.restart_id} (${pendingForRetry.restart_seq}/${pendingForRetry.max_restarts}) is already pending for input ${retryRequest.input_id}; let it launch or call it off with /factory discard ${factoryId} ${retryRequest.input_id}`);
+						const pendingLookup = pendingForRetry.trigger === "launch_not_released" && pendingForRetry.from_attempt_id === retryRequest.previous_attempt_id
+							? lookupRestartReportForAttemptLaunch(db, factoryId, retryRequest.input_id, FACTORY_STORAGE_VERSION, {
+								pendingRestart: pendingForRetry,
+								attempts: existingAttempts.filter(a => a.input_id === retryRequest.input_id),
+							})
+							: undefined;
+						const pendingResolved = pendingLookup
+							? resolveRestartReportLookup({
+								lookup: pendingLookup,
+								definition: def,
+								boundVersion: reserveHead.bound_version,
+								canonicalCheckout,
+								factoryDbPath: canonicalFactoryDb,
+								coordDbPath: canonicalCoordDb,
+							})
+							: undefined;
+						if (pendingResolved?.kind !== "unavailable") {
+							throw new Error(`Retry refused: automatic restart ${pendingForRetry.restart_id} (${pendingForRetry.restart_seq}/${pendingForRetry.max_restarts}) is already pending for input ${retryRequest.input_id}; let it launch or call it off with /factory discard ${factoryId} ${retryRequest.input_id}`);
+						}
+						replaceablePendingRestart = pendingForRetry;
 					}
 					const priorRaw = db.prepare(`SELECT attempt_id, factory_id, input_id, bound_version, request_id, task_id, canonical_checkout, checkout_key, state, release_authorized, release_authorized_at, release_token_digest, release_nonce_digest, error, created_at, updated_at, record_digest FROM factory_attempts WHERE attempt_id = ?`).get(retryRequest.previous_attempt_id) as StoredAttempt | undefined;
 					if (!priorRaw) throw new Error("Retry prior attempt disappeared before reservation");
@@ -655,6 +695,21 @@ export async function launchOrRetryFactory(ctx: LaunchContext, request: Launch |
 					mRunRow.created_at, mRunRow.record_digest,
 				);
 
+				if (replaceablePendingRestart) {
+					const discarded = buildRestartRow({
+						...replaceablePendingRestart,
+						state: "discarded",
+						launched_attempt_id: null,
+						updated_at: nowIso,
+					});
+					const replaced = db.prepare(
+						`UPDATE factory_restarts SET state = ?, updated_at = ?, record_digest = ?
+						WHERE restart_id = ? AND state = 'pending' AND launched_attempt_id IS NULL`,
+					).run(discarded.state, discarded.updated_at, discarded.record_digest, replaceablePendingRestart.restart_id);
+					if (Number(replaced.changes) !== 1) {
+						throw new Error(`Pending restart ${replaceablePendingRestart.restart_id} was already claimed before manual retry commit`);
+					}
+				}
 				if (pendingRestartRow) {
 					const launchedRestart = buildRestartRow({
 						...pendingRestartRow,
@@ -1198,16 +1253,23 @@ export async function launchOrRetryFactory(ctx: LaunchContext, request: Launch |
 								);
 							}
 							if (nextAttemptState === "proven_not_released") {
-								const planned = planNonReleaseRestart(db, {
-									factoryRow: failureFactory,
-									attempt: failedAttempt,
-									canonicalDb,
-									canonicalCoord,
-									rawReason: errorText || "launch failed before release",
-									nowIso,
-								});
-								if (planned.kind === "pending") {
-									insertPendingNonReleaseRestart(db, planned);
+								db.exec("SAVEPOINT plan_non_release_restart");
+								try {
+									const planned = planNonReleaseRestart(db, {
+										factoryRow: failureFactory,
+										attempt: failedAttempt,
+										canonicalDb,
+										canonicalCoord,
+										rawReason: errorText || "launch failed before release",
+										nowIso,
+									});
+									if (planned.kind === "pending") {
+										insertPendingNonReleaseRestart(db, planned);
+									}
+									db.exec("RELEASE SAVEPOINT plan_non_release_restart");
+								} catch {
+									try { db.exec("ROLLBACK TO SAVEPOINT plan_non_release_restart"); } catch { /* ignore */ }
+									try { db.exec("RELEASE SAVEPOINT plan_non_release_restart"); } catch { /* ignore */ }
 								}
 							}
 						}

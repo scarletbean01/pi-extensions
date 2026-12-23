@@ -333,6 +333,7 @@ export async function discardInput(ctx: AdmissionContext, request: DiscardInput)
 	};
 	let targetReceipt: InputReceipt;
 	let initialPendingRestart: StoredRestart | undefined;
+	let initialHasEarlierSettled = false;
 	let target: DiscardTarget;
 	{
 		const db = openWritableDb(path, false);
@@ -364,6 +365,17 @@ export async function discardInput(ctx: AdmissionContext, request: DiscardInput)
 			} catch { /* Display only: unrelated attempt evidence must not prevent discard of an intact queued input. */ }
 			if (initialPendingRestart) {
 				const pendingView = toPendingRestartView(initialPendingRestart, taskIdByAttempt);
+				let consequences: string;
+				if (initialPendingRestart.trigger === "launch_not_released") {
+					initialHasEarlierSettled = Boolean(db.prepare(
+						"SELECT 1 AS x FROM factory_attempts WHERE factory_id = ? AND input_id = ? AND state = 'settled' LIMIT 1",
+					).get(factoryId, inputId));
+					consequences = initialHasEarlierSettled
+						? `Call off pending restart ${pendingView.restart_seq} of ${pendingView.max_restarts} (${pendingView.remaining_restarts} remaining; trigger: ${restartTriggerLabel(pendingView.trigger)}). Both capacity holds are released, the input returns to "settled" (so post-settlement outcome recording stays available), earlier runs' records stay intact, nothing will relaunch this input, and the queue moves on.`
+						: `Call off pending restart ${pendingView.restart_seq} of ${pendingView.max_restarts} (${pendingView.remaining_restarts} remaining; trigger: ${restartTriggerLabel(pendingView.trigger)}). Both capacity holds are released, the input becomes "discarded", earlier runs' records stay intact, nothing will relaunch this input, and the queue moves on.`;
+				} else {
+					consequences = `Call off pending restart ${pendingView.restart_seq} of ${pendingView.max_restarts} (${pendingView.remaining_restarts} remaining; trigger: ${restartTriggerLabel(pendingView.trigger)}). The input stays "settled", earlier runs' records stay intact, nothing will relaunch this input, and the queue moves on.`;
+				}
 				target = Object.freeze({
 					factory_id: factoryId,
 					input_id: inputId,
@@ -373,7 +385,7 @@ export async function discardInput(ctx: AdmissionContext, request: DiscardInput)
 					bound_version: targetReceipt.bound_version,
 					discard_kind: "pending_restart" as const,
 					pending_restart: pendingView,
-					consequences: `Call off pending restart ${pendingView.restart_seq} of ${pendingView.max_restarts} (${pendingView.remaining_restarts} remaining; trigger: ${restartTriggerLabel(pendingView.trigger)}). Earlier runs' records stay intact, nothing will relaunch this input, and the queue moves on.`,
+					consequences,
 				});
 			} else {
 				target = Object.freeze({
@@ -451,7 +463,23 @@ export async function discardInput(ctx: AdmissionContext, request: DiscardInput)
 				) {
 					throw new Error("Discard refused: exact durable holds for the proven non-release attempt are missing or contradictory");
 				}
-				verifyHistoricalNonReleaseRun(priorRaw, factoryId, factoryRow.name, canonicalDb, canonicalCoord, ctx.bootstrap!);
+				const hasEarlierSettled = Boolean(db.prepare(
+					"SELECT 1 AS x FROM factory_attempts WHERE factory_id = ? AND input_id = ? AND state = 'settled' LIMIT 1",
+				).get(factoryId, inputId));
+				if (hasEarlierSettled !== initialHasEarlierSettled) {
+					throw new Error("Discard target changed during confirmation; inspect again");
+				}
+				const nonReleaseRows = db.prepare(
+					`SELECT attempt_id, factory_id, input_id, bound_version, request_id, task_id, canonical_checkout, checkout_key, state,
+						release_authorized, release_authorized_at, release_token_digest, release_nonce_digest, error, created_at, updated_at, record_digest
+					FROM factory_attempts WHERE factory_id = ? AND input_id = ? AND state = 'proven_not_released' ORDER BY created_at ASC, rowid ASC`,
+				).all(factoryId, inputId).map(decodeStoredAttemptRow);
+				for (const attRaw of nonReleaseRows) {
+					verifyHistoricalNonReleaseRun(attRaw, factoryId, factoryRow.name, canonicalDb, canonicalCoord, ctx.bootstrap!);
+				}
+				if (!nonReleaseRows.some(attRaw => attRaw.attempt_id === prior.attempt_id)) {
+					verifyHistoricalNonReleaseRun(priorRaw, factoryId, factoryRow.name, canonicalDb, canonicalCoord, ctx.bootstrap!);
+				}
 				const dbVersion = schemaVersion(db);
 				if (dbVersion < FACTORY_STORAGE_VERSION) {
 					ensureCurrentSchema(db);
@@ -470,20 +498,16 @@ export async function discardInput(ctx: AdmissionContext, request: DiscardInput)
 				if (Number(updated.changes) !== 1) {
 					throw new Error("Discard target changed during confirmation; inspect again");
 				}
-				const nextInput = buildInputRow({ ...row, disposition: "discarded" });
+				const nextDisposition: "settled" | "discarded" = hasEarlierSettled ? "settled" : "discarded";
+				const nextInput = buildInputRow({ ...row, disposition: nextDisposition });
 				db.prepare("UPDATE factory_inputs SET disposition = ?, record_digest = ? WHERE input_id = ? AND disposition = ?")
 					.run(nextInput.disposition, nextInput.record_digest, inputId, row.disposition);
 				db.prepare("DELETE FROM factory_holds WHERE factory_id = ? AND attempt_id = ?").run(factoryId, prior.attempt_id);
 				db.prepare("DELETE FROM coord.checkout_holds WHERE canonical_checkout = ? AND attempt_id = ?").run(prior.canonical_checkout, prior.attempt_id);
 				db.prepare("DELETE FROM coord.managed_runs WHERE task_id = ? AND attempt_id = ?").run(prior.task_id, prior.attempt_id);
-				retireSupersededNonReleaseManagedRuns(db, {
-					factoryId,
-					factoryName: factoryRow.name,
-					factoryDbPath: canonicalDb,
-					coordDbPath: canonicalCoord,
-					bootstrap: ctx.bootstrap!,
-					inputId,
-				});
+				for (const attRaw of nonReleaseRows) {
+					db.prepare("DELETE FROM coord.managed_runs WHERE task_id = ? AND attempt_id = ?").run(attRaw.task_id, attRaw.attempt_id);
+				}
 				const attemptRows = db.prepare(
 					`SELECT attempt_id, factory_id, input_id, bound_version, request_id, task_id, canonical_checkout, checkout_key, state,
 						release_authorized, release_authorized_at, release_token_digest, release_nonce_digest, error, created_at, updated_at, record_digest
@@ -492,7 +516,7 @@ export async function discardInput(ctx: AdmissionContext, request: DiscardInput)
 				const taskIdByAttempt = new Map(attemptRows.map(a => [a.attempt_id, a.task_id]));
 				const restarts = selectRestartRowsForInput(db, factoryId, inputId, FACTORY_STORAGE_VERSION)
 					.map(r => toRestartRecordView(r, taskIdByAttempt));
-				return { ...current, disposition: "discarded" as const, restart_called_off: true, restarts };
+				return { ...current, disposition: nextDisposition, restart_called_off: true, restarts };
 			});
 		} finally { db.close(); }
 	}

@@ -1,10 +1,12 @@
 import { randomUUID } from "node:crypto";
-import { realpathSync } from "node:fs";
+import { realpathSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
+import { cancelPath, runCancelPath } from "../bootstrap/cancellation.ts";
 import {
 	PROVEN_NON_RELEASE_ERROR,
 	resolveCheckoutIdentity,
+	verifyDiscardedNonReleaseAttempt,
 	verifyFactoryNonReleaseEvidence,
 	verifyTerminallySupersededNonReleaseAttempt,
 	type StoredAttemptWithRowId,
@@ -447,7 +449,9 @@ export function verifyTerminallySupersededRunRowInDb(
 		};
 		if (!bootstrap.validateFactoryNonReleaseEvidence) return false;
 		const res = verifyTerminallySupersededNonReleaseAttempt({ db, attempt: raw, inputRow, meta });
-		return res.matched && res.ok;
+		if (res.matched) return res.ok;
+		const disc = verifyDiscardedNonReleaseAttempt({ db, attempt: raw, inputRow, meta });
+		return disc.matched && disc.ok;
 	} catch {
 		return false;
 	}
@@ -517,6 +521,17 @@ export function retireSupersededNonReleaseManagedRuns(
 			};
 			const res = verifyTerminallySupersededNonReleaseAttempt({ db, attempt: raw, inputRow, meta });
 			if (!res.matched) {
+				const disc = verifyDiscardedNonReleaseAttempt({ db, attempt: raw, inputRow, meta });
+				if (disc.matched) {
+					if (!disc.ok) {
+						recordKeptIfRowExists(attempt.attempt_id, attempt.task_id, disc.reason);
+						continue;
+					}
+					if (!disc.managedRunPresent) continue;
+					const deleted = db.prepare("DELETE FROM coord.managed_runs WHERE task_id = ? AND attempt_id = ?").run(attempt.task_id, attempt.attempt_id);
+					if (Number(deleted.changes) > 0) retired += Number(deleted.changes);
+					continue;
+				}
 				// Normal proven_not_released rows waiting for retry are not superseded; only diagnose settled/cleared inputs with leftover unretired rows.
 				if (inputRow.disposition === "settled" || inputRow.disposition === "cleared") {
 					recordKeptIfRowExists(attempt.attempt_id, attempt.task_id, `Attempt ${attempt.attempt_id} has no later terminal sibling`);
@@ -558,6 +573,13 @@ export function hasUnretiredSupersededManagedRun(factoryDbPath: string, coordPat
 	}
 }
 
+export interface RestartSkippedDiagnostic {
+	attempt_id: string;
+	input_id: string;
+	task_id: string;
+	reason: string;
+}
+
 export function reconcileProvenNonRelease(
 	db: DatabaseSync,
 	factoryId: string,
@@ -566,6 +588,7 @@ export function reconcileProvenNonRelease(
 	factoryName: string,
 	bootstrap: NonReleaseEvidenceReader,
 	coordPreAttached?: boolean,
+	onRestartSkipped?: (entry: RestartSkippedDiagnostic) => void,
 ): RetirementDiagnostic[] {
 	// Takeover is called only after the exact prior manager process is fenced. An intact reserved
 	// attempt can therefore be fenced too, but only with its exact run manifest/sidecar, both holds,
@@ -618,16 +641,44 @@ export function reconcileProvenNonRelease(
 			const nextCheckoutHold = buildCheckoutHoldRow({ ...vc, state: "failed_before_release", updated_at: next.updated_at });
 			db.prepare("UPDATE coord.checkout_holds SET state = ?, updated_at = ?, record_digest = ? WHERE canonical_checkout = ? AND attempt_id = ?").run(nextCheckoutHold.state, nextCheckoutHold.updated_at, nextCheckoutHold.record_digest, vc.canonical_checkout, attempt.attempt_id);
 			if (Number(updated.changes) === 1 && factoryRaw) {
-				const planned = planNonReleaseRestart(db, {
-					factoryRow: factoryRaw,
-					attempt: next,
-					canonicalDb: factoryDbPath,
-					canonicalCoord,
-					rawReason: priorError ?? (priorState === "reserved" ? "launch interrupted before release" : "launch failed before release"),
-					nowIso,
-				});
-				if (planned.kind === "pending") {
-					insertPendingNonReleaseRestart(db, planned);
+				const strictProof = checkSelfSessionPreReleaseNonRelease(next, factoryId, factoryName, factoryDbPath, canonicalCoord, bootstrap);
+				if (!strictProof.ok) {
+					const ver = schemaVersion(db);
+					const boundDef = readBoundDefinitionForRestart(db, ver, factoryRaw, next.bound_version);
+					const maxRestarts = readRestartLimit(boundDef);
+					if (
+						boundDef
+						&& maxRestarts >= 1
+						&& !hasPendingRestartForInput(db, factoryId, next.input_id, ver)
+						&& countRestartsForInput(db, factoryId, next.input_id, ver) < maxRestarts
+						&& !isPreReleaseAttemptCancelled(db, next, factoryRaw, factoryDbPath, canonicalCoord)
+					) {
+						onRestartSkipped?.({
+							attempt_id: next.attempt_id,
+							input_id: next.input_id,
+							task_id: next.task_id,
+							reason: strictProof.reason,
+						});
+					}
+				} else {
+					const planned = planNonReleaseRestart(db, {
+						factoryRow: factoryRaw,
+						attempt: next,
+						canonicalDb: factoryDbPath,
+						canonicalCoord,
+						rawReason: priorError ?? (priorState === "reserved" ? "launch interrupted before release" : "launch failed before release"),
+						nowIso,
+					});
+					if (planned.kind === "pending") {
+						insertPendingNonReleaseRestart(db, planned);
+					} else if (planned.kind === "unavailable") {
+						onRestartSkipped?.({
+							attempt_id: next.attempt_id,
+							input_id: next.input_id,
+							task_id: next.task_id,
+							reason: planned.reason,
+						});
+					}
 				}
 			}
 		}
@@ -832,6 +883,53 @@ function readRestartLimit(definition: Definition | undefined): number {
 	return raw;
 }
 
+/**
+ * Fail-closed check whether a pre-release launch attempt was cancelled: returns true if either
+ * manifest has phase `"cancelled"`, any run or node cancel record exists, or any evidence/cancel
+ * record is unreadable.
+ */
+export function isPreReleaseAttemptCancelled(
+	db: DatabaseSync,
+	attempt: Pick<StoredAttempt, "attempt_id" | "input_id" | "bound_version" | "request_id" | "task_id" | "canonical_checkout" | "checkout_key">,
+	factoryRow: Pick<StoredFactory, "factory_id" | "name">,
+	canonicalDb: string,
+	canonicalCoord: string,
+): boolean {
+	try {
+		const meta: FactoryManagedInfo = {
+			version: 1,
+			factory_id: factoryRow.factory_id,
+			factory_name: factoryRow.name,
+			input_id: attempt.input_id,
+			attempt_id: attempt.attempt_id,
+			request_id: attempt.request_id,
+			bound_version: attempt.bound_version,
+			canonical_checkout: attempt.canonical_checkout,
+			checkout_key: attempt.checkout_key,
+			state_db_path: canonicalDb,
+			coord_db_path: canonicalCoord,
+		};
+		const { indexed, local } = verifyFactoryNonReleaseEvidence(attempt.task_id, meta, { db });
+		if (indexed.phase === "cancelled" || local.phase === "cancelled") {
+			return true;
+		}
+		const sessionDir = join(attempt.canonical_checkout, ".pi", "agent-sessions", attempt.task_id);
+		if (pathEntryExists(runCancelPath(sessionDir))) return true;
+		for (const manifest of [local, indexed]) {
+			for (const entry of manifest.pane_manifest) {
+				if (pathEntryExists(cancelPath(sessionDir, entry.instance_id))) return true;
+				if (entry.attempt_id && entry.attempt_id !== entry.instance_id && pathEntryExists(cancelPath(sessionDir, entry.attempt_id))) return true;
+			}
+		}
+		for (const name of readdirSync(sessionDir)) {
+			if (name === "cancel.json" || name.endsWith(".cancel.json")) return true;
+		}
+		return false;
+	} catch {
+		return true;
+	}
+}
+
 export type PlannedNonReleaseRestart =
 	| { kind: "none" }
 	| { kind: "pending"; restartRow: ReturnType<typeof buildRestartRow>; needsSchemaUpgrade: boolean }
@@ -841,14 +939,14 @@ export type PlannedNonReleaseRestart =
 /**
  * Evaluate whether a newly-proven `proven_not_released` attempt should record a pending
  * `launch_not_released` restart inside the caller's write transaction. Shares the per-input
- * limit with failed/blocked runs and fails closed if an earlier settled run's report is
- * unavailable.
+ * limit with failed/blocked runs and fails closed if cancelled or if an earlier settled run's
+ * report is unavailable.
  */
 export function planNonReleaseRestart(
 	db: DatabaseSync,
 	params: {
 		factoryRow: StoredFactory;
-		attempt: Pick<StoredAttempt, "attempt_id" | "input_id" | "bound_version" | "canonical_checkout">;
+		attempt: Pick<StoredAttempt, "attempt_id" | "input_id" | "bound_version" | "request_id" | "task_id" | "canonical_checkout" | "checkout_key">;
 		canonicalDb: string;
 		canonicalCoord: string;
 		rawReason: string;
@@ -862,6 +960,7 @@ export function planNonReleaseRestart(
 	const maxRestarts = readRestartLimit(boundDefinition);
 	if (!boundDefinition || maxRestarts < 1) return { kind: "none" };
 	if (hasPendingRestartForInput(db, factoryId, attempt.input_id, version)) return { kind: "none" };
+	if (isPreReleaseAttemptCancelled(db, attempt, factoryRow, canonicalDb, canonicalCoord)) return { kind: "none" };
 	const used = countRestartsForInput(db, factoryId, attempt.input_id, version);
 	const reason = sanitizeOperatorText(rawReason, 512, [canonicalDb, canonicalCoord, attempt.canonical_checkout, homedir(), tmpdir()]) || "launch failed before release";
 	if (used >= maxRestarts) {

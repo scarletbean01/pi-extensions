@@ -23,7 +23,7 @@ import {
 import { attemptCheckoutKeysFor, collectCheckoutEvidence, inspectLaunchEvidenceDetail } from "./inspection.ts";
 import { reconcilePendingConstraintWrites } from "./proposals.ts";
 import { reconciledRequests } from "./requests.ts";
-import { reconcileProvenNonRelease, selectAttemptsWithTokens } from "./settlement.ts";
+import { reconcileProvenNonRelease, selectAttemptsWithTokens, type RestartSkippedDiagnostic } from "./settlement.ts";
 import {
 	alreadyDeletedResult,
 	assertFactoryMutable,
@@ -299,7 +299,10 @@ export function takeoverFactory(ctx: ManagementContext, request: Takeover): Resu
 		if (priorManagerCanStillRun(manager)) throw new Error(`Cannot take over factory "${factoryRow.name}": recorded manager process ${manager.pid} with the confirmed boot/process incarnation is still alive`);
 		// Validate strict retained history before replacing authority; a failure must leave the old manager intact.
 		const takeoverCurrentVersion = schema >= 5 ? loadFactoryVersionCatalog(db, schema, factoryRow, { strictHistory: true }).currentVersion : "v1";
-		const keptDiagnostics = schema >= 4 ? reconcileProvenNonRelease(db, factoryId, realpathSync(path), coordPath, factoryRow.name, bootstrap, hasCoord) : [];
+		const restartSkipped: RestartSkippedDiagnostic[] = [];
+		const keptDiagnostics = schema >= 4
+			? reconcileProvenNonRelease(db, factoryId, realpathSync(path), coordPath, factoryRow.name, bootstrap, hasCoord, entry => restartSkipped.push(entry))
+			: [];
 		ensureCurrentSchema(db);
 		const replacement: Omit<StoredManager, "record_digest"> = { factory_id: factoryId, incarnation_id: authRecord.incarnation_id, authority_digest: authRecord.secret_digest, pi_session_id: authRecord.pi_session_id, pi_session_file: authRecord.pi_session_file, pid: authRecord.pid, resumed_at: new Date().toISOString() };
 		const updateResult = db.prepare("UPDATE factory_managers SET incarnation_id=?, authority_digest=?, pi_session_id=?, pi_session_file=?, pid=?, resumed_at=?, record_digest=? WHERE factory_id=? AND incarnation_id=?").run(replacement.incarnation_id, replacement.authority_digest, replacement.pi_session_id, replacement.pi_session_file, replacement.pid, replacement.resumed_at, managerRecordDigest(replacement), factoryId, manager.incarnation_id);
@@ -314,6 +317,7 @@ export function takeoverFactory(ctx: ManagementContext, request: Takeover): Resu
 			resumed: true,
 			already_managed: false,
 			...(keptDiagnostics.length > 0 ? { retirement_diagnostics: keptDiagnostics } : {}),
+			...(restartSkipped.length > 0 ? { restart_skipped: restartSkipped } : {}),
 			...(constraintSyncErrors.length > 0 ? { constraint_sync_errors: constraintSyncErrors } : {}),
 		};
 	} finally { if (inTx && db) try { db.exec("ROLLBACK"); } catch {} db?.close(); }

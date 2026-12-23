@@ -77,6 +77,7 @@ import {
 	CLEARANCE_CONSEQUENCES,
 	decodeClearance,
 	decodeSettlement,
+	isPreReleaseAttemptCancelled,
 	requiresNonReleaseEvidence,
 	selectAttemptsWithTokens,
 	validateNonReleaseEvidence,
@@ -662,15 +663,18 @@ export function inspectLaunchEvidenceDetail(params: InspectLaunchEvidenceParams)
 						? Boolean(item.clearance ?? decodeClearance(item.error ?? null))
 						: false,
 			}));
+		const inputAttempts = attempts.filter(item => item.factory_id === factory.factory_id && item.input_id === attempt.input_id);
+		const tailAttempt = inputAttempts[inputAttempts.length - 1];
+		const hasDiscardedTail = Boolean(tailAttempt && discardedNonReleaseAttemptIds?.has(tailAttempt.attempt_id));
 		const inputHasRestartLink = Boolean(
 			restartedLinks
-			&& attempts.some(item => item.factory_id === factory.factory_id && item.input_id === attempt.input_id && item.state === "settled" && restartedLinks.has(item.attempt_id)),
+			&& inputAttempts.some(item => item.state === "settled" && restartedLinks.has(item.attempt_id)),
 		);
 		const hasActiveHold = Boolean(
 			factoryHold?.attempt_id === attempt.attempt_id
 			|| checkoutHold?.attempt_id === attempt.attempt_id
 			|| factoryCheckoutHolds.some(hold => hold.attempt_id === attempt.attempt_id)
-			|| (!inputHasRestartLink && (
+			|| ((!inputHasRestartLink || hasDiscardedTail) && (
 				factoryHold?.input_id === attempt.input_id
 				|| checkoutHold?.input_id === attempt.input_id
 				|| factoryCheckoutHolds.some(hold => hold.input_id === attempt.input_id)
@@ -705,6 +709,7 @@ export function inspectLaunchEvidenceDetail(params: InspectLaunchEvidenceParams)
 			expectedFactoryName: factory.name,
 			expectedStateDbPath: factoryDbPath,
 			restartedLinks,
+			discardedNonReleaseAttemptIds,
 		});
 		return res.matched && res.ok;
 	};
@@ -1953,6 +1958,7 @@ export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: 
 					: undefined);
 			let restartReportError: string | undefined;
 			let retryMissingReport: { attempt_id: string; input_id: string; task_id: string; reason: string; auto_skipped: boolean } | undefined;
+			let retryAutoRestartSkipped: { attempt_id: string; input_id: string; task_id: string; reason: string } | undefined;
 			let nonReleaseExhausted: { attempt_id: string; input_id: string; task_id: string; used_restarts: number; max_restarts: number } | undefined;
 			if (head && (head.disposition === "settled" || head.disposition === "launching") && pendingRestartInputIds.has(head.input_id)) {
 				const pendingRestart = selectPendingRestartForInput(db, factoryId, head.input_id, version);
@@ -2012,6 +2018,39 @@ export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: 
 							reason: resolved.reason,
 							auto_skipped: maxRestarts > 0 && usedRestarts < maxRestarts,
 						};
+					} else if (maxRestarts > 0 && usedRestarts < maxRestarts) {
+						const expectedCheckoutKey = checkoutKeys.get(retryableAttempt.attempt_id);
+						if (expectedCheckoutKey) {
+							const strictProof = checkSelfSessionPreReleaseNonRelease({
+								task_id: retryableAttempt.task_id,
+								input_id: retryableAttempt.input_id,
+								attempt_id: retryableAttempt.attempt_id,
+								request_id: retryableAttempt.request_id,
+								bound_version: retryableAttempt.bound_version,
+								canonical_checkout: retryableAttempt.canonical_checkout,
+								checkout_key: expectedCheckoutKey,
+								release_authorized: 0,
+								release_authorized_at: null,
+								release_token_digest: tokenDigests.get(retryableAttempt.attempt_id) ?? null,
+								release_nonce_digest: nonceDigests.get(retryableAttempt.attempt_id) ?? null,
+							}, factoryId, row.name, canonicalFactoryDb, canonicalCoordDb, bootstrap);
+							if (!strictProof.ok && !isPreReleaseAttemptCancelled(db, {
+								attempt_id: retryableAttempt.attempt_id,
+								input_id: retryableAttempt.input_id,
+								bound_version: retryableAttempt.bound_version,
+								request_id: retryableAttempt.request_id,
+								task_id: retryableAttempt.task_id,
+								canonical_checkout: retryableAttempt.canonical_checkout,
+								checkout_key: expectedCheckoutKey,
+							}, row, canonicalFactoryDb, canonicalCoordDb)) {
+								retryAutoRestartSkipped = {
+									attempt_id: retryableAttempt.attempt_id,
+									input_id: retryableAttempt.input_id,
+									task_id: retryableAttempt.task_id,
+									reason: strictProof.reason,
+								};
+							}
+						}
 					}
 				}
 			}
@@ -2043,11 +2082,29 @@ export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: 
 			const annotatedAttempts = ev.attempts.map(att => {
 				const pendingForAtt = pendingNonReleaseRestartByInput.get(att.input_id);
 				if (!att.historical && att.state === "proven_not_released" && pendingForAtt && pendingForAtt.from_attempt_id === att.attempt_id) {
+					if (restartReportError) {
+						return {
+							...att,
+							retry_eligibility: {
+								eligible: true,
+								reason: `automatic restart ${pendingForAtt.restart_id} (${pendingForAtt.restart_seq}/${pendingForAtt.max_restarts}) cannot launch because previous run report is unavailable (${restartReportError}); confirmed manual /factory retry will replace it with an unavailable-report notice`,
+							},
+						};
+					}
 					return {
 						...att,
 						retry_eligibility: {
 							eligible: false,
 							reason: `automatic restart ${pendingForAtt.restart_id} (${pendingForAtt.restart_seq}/${pendingForAtt.max_restarts}) is already pending for this attempt; let it launch or call it off with /factory discard ${factoryId} ${att.input_id}`,
+						},
+					};
+				}
+				if (retryAutoRestartSkipped && att.attempt_id === retryAutoRestartSkipped.attempt_id && att.retry_eligibility?.eligible) {
+					return {
+						...att,
+						retry_eligibility: {
+							eligible: true,
+							reason: `${att.retry_eligibility.reason}; automatic restart not queued (${retryAutoRestartSkipped.reason}); use manual /factory retry if appropriate`,
 						},
 					};
 				}
@@ -2142,6 +2199,13 @@ export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: 
 					...pendingRestartAttention,
 					...proposalAttention,
 					...(restartReportError ? [{ kind: "uncertain" as const, reason: restartReportError }] : []),
+					...(retryAutoRestartSkipped ? [{
+						kind: "report_notice" as const,
+						attempt_id: retryAutoRestartSkipped.attempt_id,
+						input_id: retryAutoRestartSkipped.input_id,
+						task_id: retryAutoRestartSkipped.task_id,
+						reason: `Restart skipped: automatic non-release restart not queued (${retryAutoRestartSkipped.reason}); manual /factory retry remains available`,
+					}] : []),
 					...(retryMissingReport ? [{
 						kind: "report_notice" as const,
 						attempt_id: retryMissingReport.attempt_id,
