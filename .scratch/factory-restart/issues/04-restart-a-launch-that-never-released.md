@@ -4,16 +4,16 @@
 
 **Blocked by:** 03
 
-**Status:** ready-for-agent
+**Status:** done (8881a70; CLEAN after three review rounds by Claude Opus 5.6. Typecheck clean; deterministic suite on main 2690 pass, 1 fail, 4 opt-in or missing-capability skips; the failure is a load timeout in command-node.test.ts, which passes 114/114 alone)
 
-- [ ] Only proven non-release qualifies. An uncertain launch is never relaunched.
-- [ ] Launch failures and failed or blocked runs share one per-input limit.
-- [ ] If a restarted run fails to launch, the next try still carries the earlier run's report.
-- [ ] The exclusions from ticket 02 apply.
-- [ ] Manual `/factory retry` behaves as before and does not use up the limit. With restarts off, nothing changes.
-- [ ] A manual retry and an automatic restart of the same attempt cannot both launch.
-- [ ] Once the limit is used up, the input waits for the operator as it does today. The factory docs are updated.
-- [ ] Every doc this ticket makes stale or incomplete is updated in the same change: the factory docs, `bootstrap/README.md`, `bootstrap/HOST.md` where the Host contract is touched, `bootstrap/RELEASE-NOTES.md` and `GLOSSARY.md`.
+- [x] Only proven non-release qualifies. An uncertain launch is never relaunched.
+- [x] Launch failures and failed or blocked runs share one per-input limit.
+- [x] If a restarted run fails to launch, the next try still carries the earlier run's report.
+- [x] The exclusions from ticket 02 apply.
+- [x] Manual `/factory retry` behaves as before and does not use up the limit. With restarts off, nothing changes.
+- [x] A manual retry and an automatic restart of the same attempt cannot both launch.
+- [x] Once the limit is used up, the input waits for the operator as it does today. The factory docs are updated.
+- [x] Every doc this ticket makes stale or incomplete is updated in the same change: the factory docs, `bootstrap/README.md`, `bootstrap/HOST.md` where the Host contract is touched, `bootstrap/RELEASE-NOTES.md` and `GLOSSARY.md`.
 
 ## Notes from ticket 02's review
 
