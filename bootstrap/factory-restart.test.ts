@@ -591,17 +591,32 @@ test("exclusions: succeeded, partial, cancelled, needs_attention, exhaustion req
 		assert.equal(f.readRestartRows(fac.factory_id).length, 0, "operator clearance never restarts");
 	}
 
-	// 7. deleted factory never launches or restarts
+	// 7. deleted factory never launches or restarts (after failing a run and discarding its pending restart)
 	{
 		const f = restartFixture(t);
 		const fac = f.publish("ex-deleted", { ...f.draft, restart: { max_restarts: 2 } });
 		const auth = f.makeAuthority();
 		f.open()({ action: "resume", factory_id: fac.factory_id, authority: auth });
+		const inp = f.open()({ action: "submit", factory_id: fac.factory_id, reference: "del-1", brief: "Work", authority: auth });
+		const run1 = await f.open()({ action: "launch", factory_id: fac.factory_id, authority: auth });
+		await f.runWorkers(run1.task_id, { builder: { status: "failure", summary: "fail before delete" } });
+		const settled = await f.open()({ action: "settle_run", factory_id: fac.factory_id, authority: auth });
+		assert.equal(settled.restart_pending?.restart_seq, 1);
+		await f.open()({ action: "discard", factory_id: fac.factory_id, input_id: inp.input_id, authority: auth, confirm: async () => true });
 		const deleted = await f.open()({ action: "delete", factory_id: fac.factory_id, authority: auth, confirm: async () => true });
 		assert.equal(deleted.deleted, true);
-		const scheduler = createFactoryQueueScheduler({ factory: f.open(), factoryId: fac.factory_id, authority: auth });
+		const launches: string[] = [];
+		const scheduler = createFactoryQueueScheduler({
+			factory: f.open(),
+			factoryId: fac.factory_id,
+			authority: auth,
+			onLaunch: r => { launches.push(r.task_id); },
+		});
 		await scheduler.advance();
-		assert.equal(f.readRestartRows(fac.factory_id).length, 0);
+		assert.equal(launches.length, 0, "deleted factory must never launch");
+		const rows = f.readRestartRows(fac.factory_id);
+		assert.equal(rows.length, 1, "deleted factory must not create a new restart row");
+		assert.equal(rows[0]!.state, "discarded");
 	}
 });
 
@@ -992,7 +1007,13 @@ test("pending restart is atomic with settlement, unique per failed attempt, and 
 	const decSettled = await failClosedOps({ action: "settle_run", factory_id: facDec.factory_id, authority: auth2 });
 	assert.equal(decSettled.settled, true, decSettled.reason);
 	assert.equal(decSettled.restart_pending, undefined, "unreadable exhaustion check must fail closed and not restart");
+	assert.match(decSettled.restart_unavailable_reason ?? "", /exhaustion evidence unreadable/i);
 	assert.equal(f2.readRestartRows(facDec.factory_id).length, 0);
+	const decView = failClosedOps({ action: "inspect", factory_id: facDec.factory_id });
+	assert.ok(
+		decView.attention.some(a => a.kind === "restart_skipped" && a.skip_action === "receipt" && /exhaustion evidence unreadable/i.test(a.reason)),
+		`expected restart_skipped attention item for unreadable exhaustion evidence, got ${JSON.stringify(decView.attention)}`,
+	);
 });
 
 for (const retriedOutcome of ["success", "failure"] as const) {
@@ -1358,7 +1379,7 @@ test("restarted run receives previous run's scrubbed, separated report without t
 		assert.match(reportText, new RegExp(run1.attempt_id));
 		assert.match(reportText, /restart 1\/1, outcome: blocked/);
 		assert.match(reportText, /Why it restarted:/);
-		assert.match(reportText, /Changes left by the previous run are still in the checkout/);
+		assert.match(reportText, /Changes from the previous run were left in the checkout; other work may have changed it since/);
 		assert.match(reportText, /- build \(partial; reported partial\):/);
 		assert.match(reportText, /- verify \(blocked\):/);
 		assert.match(reportText, /Warnings:/);
@@ -1554,8 +1575,8 @@ test("unreadable evidence prevents restart without blocking settlement and inspe
 	// Inspect clearly shows why nothing restarted
 	const view = f.open()({ action: "inspect", factory_id: fac.factory_id });
 	assert.ok(
-		view.attention.some(a => a.kind === "report_notice" && a.attempt_id === run1.attempt_id && /restart skipped/i.test(a.reason)),
-		`expected report_notice explaining skipped restart, got ${JSON.stringify(view.attention)}`,
+		view.attention.some(a => a.kind === "restart_skipped" && a.skip_action === "receipt" && a.attempt_id === run1.attempt_id && /restart skipped/i.test(a.reason)),
+		`expected restart_skipped explaining skipped restart, got ${JSON.stringify(view.attention)}`,
 	);
 	assert.match(view.attempts[0]!.settlement?.restart_unavailable_reason ?? "", /unreadable|symlink/i);
 
@@ -2227,13 +2248,11 @@ test("fr-05: receipt lists every run and restart reason; inspect/queue/attention
 	const inp = f.open()({ action: "submit", factory_id: fac.factory_id, reference: "vis-1", brief: "Fix bug", authority: auth });
 	f.open()({ action: "submit", factory_id: fac.factory_id, reference: "vis-2", brief: "Next task", authority: auth });
 
-	const settledEvents: any[] = [];
 	const launchedEvents: any[] = [];
 	const makeScheduler = () => createFactoryQueueScheduler({
 		factory: f.open(),
 		factoryId: fac.factory_id,
 		authority: auth,
-		onSettle: s => { settledEvents.push(s); },
 		onLaunch: l => { launchedEvents.push(l); },
 	});
 
@@ -2340,8 +2359,6 @@ test("fr-05: receipt lists every run and restart reason; inspect/queue/attention
 		await vw.deliverFollowUps();
 	}
 	await makeScheduler().advance();
-	assert.equal(settledEvents.at(-1)?.restart_pending?.restart_seq, 2);
-	assert.equal(settledEvents.at(-1)?.restart_pending?.trigger, "run_blocked");
 	assert.equal(launchedEvents.length, 3);
 	const run3 = launchedEvents[2];
 	assert.equal(run3.restart?.restart_seq, 2);
@@ -2350,11 +2367,9 @@ test("fr-05: receipt lists every run and restart reason; inspect/queue/attention
 	assert.equal(run3.restart?.trigger, "run_blocked");
 	assert.equal(run3.restart?.from_task_id, run2.task_id);
 
-	// Fail run 3 -> limit used up! onSettle receives restart_exhausted, inspect shows it durably, queue moves to vis-2
+	// Fail run 3 -> limit used up! inspect shows restart_exhausted durably, queue moves to vis-2
 	await f.runWorkers(run3.task_id, { builder: { status: "failure", summary: "Final failure" }, verifier: { status: "failure" } });
 	await makeScheduler().advance();
-	assert.equal(settledEvents.at(-1)?.restart_exhausted?.used_restarts, 2);
-	assert.equal(settledEvents.at(-1)?.restart_exhausted?.max_restarts, 2);
 	assert.equal(launchedEvents.at(-1)?.reference, "vis-2");
 
 	// Receipt lists every run (1, 2, 3) and why each restart happened
@@ -2915,13 +2930,11 @@ test("fr-04: same-session settle proves non-release and scheduler relaunches aut
 	const attempt1 = afterFail.attempts[0]!;
 	assert.equal(attempt1.state, "failed_before_release");
 	assert.equal(attempt1.release_authorized, false);
-	const settledEvents: Array<Awaited<ReturnType<ReturnType<typeof f.open>>>> = [];
 	const launched: Array<{ input_id: string; task_id: string; trigger?: string; seq?: number }> = [];
 	const sched = createFactoryQueueScheduler({
 		factory: f.open(),
 		factoryId: fac.factory_id,
 		authority: auth,
-		onSettle: s => { settledEvents.push(s); },
 		onLaunch: r => { launched.push({ input_id: r.input_id, task_id: r.task_id, trigger: r.restart?.trigger, seq: r.restart?.restart_seq }); },
 	});
 	await sched.advance();
@@ -3102,7 +3115,7 @@ test("fr-04: unavailable previous run report prevents automatic non-release rest
 	assert.equal(launchedA.length, 0, "scheduler must not loop or launch without the report");
 	const viewA = f.open()({ action: "inspect", factory_id: fac.factory_id });
 	assert.equal(viewA.head_status.eligible, false);
-	assert.ok(viewA.attention.some(a => a.kind === "report_notice" && /Restart skipped: previous run report unavailable/i.test(a.reason)));
+	assert.ok(viewA.attention.some(a => a.kind === "restart_skipped" && a.skip_action === "retry" && /Restart skipped: previous run report unavailable/i.test(a.reason)));
 
 	// Case B: report becomes corrupt AFTER pending launch_not_released restart was recorded -> automatic launch refuses cleanly.
 	const f2 = restartFixture(t);
@@ -3948,8 +3961,8 @@ test("fr-04 fix2 item 4: cancelled launch and live-worker takeover after exit bo
 	const cancelView = f.open()({ action: "inspect", factory_id: fac.factory_id });
 	assert.match(cancelView.attempts[0]?.retry_eligibility?.reason ?? "", /automatic restart not queued.*cancelled.*use \/factory retry/i);
 	assert.ok(
-		cancelView.attention.some(a => a.kind === "report_notice" && /automatic restart not queued.*cancelled.*use \/factory retry/i.test(a.reason)),
-		`expected cancelled launch report_notice (got: ${JSON.stringify(cancelView.attention)})`,
+		cancelView.attention.some(a => a.kind === "restart_skipped" && a.skip_action === "retry" && /automatic restart not queued.*cancelled.*use \/factory retry/i.test(a.reason)),
+		`expected cancelled launch restart_skipped (got: ${JSON.stringify(cancelView.attention)})`,
 	);
 
 	// 2. Takeover while worker is live (skips auto-restart), then worker exits:
@@ -3973,8 +3986,8 @@ test("fr-04 fix2 item 4: cancelled launch and live-worker takeover after exit bo
 	assert.equal(afterExitView.attempts[0]?.retry_eligibility?.eligible, true);
 	assert.match(afterExitView.attempts[0]?.retry_eligibility?.reason ?? "", /automatic restart not queued; use \/factory retry/i);
 	assert.ok(
-		afterExitView.attention.some(a => a.kind === "report_notice" && /automatic restart not queued; use \/factory retry/i.test(a.reason)),
-		`expected takeover-after-exit report_notice (got: ${JSON.stringify(afterExitView.attention)})`,
+		afterExitView.attention.some(a => a.kind === "restart_skipped" && a.skip_action === "retry" && /automatic restart not queued; use \/factory retry/i.test(a.reason)),
+		`expected takeover-after-exit restart_skipped (got: ${JSON.stringify(afterExitView.attention)})`,
 	);
 });
 
@@ -4349,4 +4362,338 @@ test("blocked_head_time sees a real foreign checkout hold while a pending restar
 	assert.equal(proj.metrics.blocked_head_time.by_kind.checkout_held?.available, true);
 	assert.equal(proj.metrics.blocked_head_time.by_kind.checkout_held?.sample_unit, "holds");
 	assert.ok((proj.metrics.blocked_head_time.by_kind.checkout_held?.value?.total_ms ?? 0) > 0);
+});
+
+test("backward clock step preserves per-input attempt order for settled-then-settled and settled-then-not-released", async t => {
+	const origNow = Date.now;
+	const origDate = globalThis.Date;
+	let fakeMs = Date.parse("2026-12-23T12:00:00.000Z");
+	class FakeDate extends origDate {
+		constructor(...args: any[]) {
+			if (args.length === 0) super(fakeMs);
+			else super(...(args as [any]));
+		}
+		static override now(): number {
+			return fakeMs;
+		}
+	}
+	t.after(() => {
+		globalThis.Date = origDate;
+		origDate.now = origNow;
+	});
+	globalThis.Date = FakeDate as unknown as DateConstructor;
+
+	// Case A: settled -> clock steps back -> restart settles (succeeded)
+	{
+		const f = restartFixture(t);
+		const fac = f.publish("clock-a", { ...f.draft, restart: { max_restarts: 2 } });
+		const auth = f.makeAuthority("clk-a");
+		f.open()({ action: "resume", factory_id: fac.factory_id, authority: auth });
+		f.open()({ action: "submit", factory_id: fac.factory_id, reference: "in-1", brief: "Work", authority: auth });
+
+		const run1 = await f.open()({ action: "launch", factory_id: fac.factory_id, authority: auth });
+		await f.runWorkers(run1.task_id, { builder: { status: "failure", summary: "first fail" } });
+		await f.open()({ action: "settle_run", factory_id: fac.factory_id, authority: auth });
+
+		// Step clock backward by 10 minutes before reserving the restart.
+		fakeMs -= 10 * 60 * 1000;
+		const run2 = await f.open()({ action: "launch", factory_id: fac.factory_id, authority: auth });
+		await f.runWorkers(run2.task_id, { builder: { status: "success", summary: "second ok" } });
+		await f.open()({ action: "settle_run", factory_id: fac.factory_id, authority: auth });
+
+		const receipt = f.open()({ action: "receipt", factory_id: fac.factory_id, reference: "in-1" });
+		assert.equal(receipt.attempt?.attempt_id, run2.attempt_id, "latest attempt must be the restarted run");
+		assert.equal(receipt.attempt?.settlement?.outcome, "succeeded");
+		assert.deepEqual(receipt.runs?.map(r => r.attempt_id), [run1.attempt_id, run2.attempt_id]);
+		const view = f.open()({ action: "inspect", factory_id: fac.factory_id });
+		assert.deepEqual(view.uncertainty, []);
+	}
+
+	// Case B: settled -> clock steps back -> restart fails before release -> non-release queues restart 2/2 cleanly
+	{
+		fakeMs = Date.parse("2026-12-23T12:00:00.000Z");
+		const f = restartFixture(t);
+		const fac = f.publish("clock-b", { ...f.draft, restart: { max_restarts: 2 } });
+		const auth = f.makeAuthority("clk-b");
+		f.open()({ action: "resume", factory_id: fac.factory_id, authority: auth });
+		const inp = f.open()({ action: "submit", factory_id: fac.factory_id, reference: "in-1", brief: "Work", authority: auth });
+
+		const run1 = await f.open()({ action: "launch", factory_id: fac.factory_id, authority: auth });
+		await f.runWorkers(run1.task_id, { builder: { status: "failure", summary: "first fail" } });
+		await f.open()({ action: "settle_run", factory_id: fac.factory_id, authority: auth });
+
+		fakeMs -= 10 * 60 * 1000;
+		const bad = f.open({ atLaunchCommit: p => { if (p === "release_before_commit") throw new Error("pre-release fail"); } });
+		await assert.rejects(() => bad({ action: "launch", factory_id: fac.factory_id, input_id: inp.input_id, authority: auth }), /pre-release fail/);
+		f.markLatestAttemptExited(fac.factory_id);
+		const nonRel = await f.open()({ action: "settle_run", factory_id: fac.factory_id, authority: auth });
+		assert.equal(nonRel.proven_not_released, true);
+		assert.equal(nonRel.restart_pending?.restart_seq, 2);
+		assert.equal(nonRel.restart_pending?.trigger, "launch_not_released");
+
+		const view = f.open()({ action: "inspect", factory_id: fac.factory_id });
+		assert.deepEqual(view.uncertainty, [], `backward clock must not cause conflict uncertainty: ${JSON.stringify(view.uncertainty)}`);
+		assert.equal(view.head_status.eligible, true, view.head_status.reason);
+	}
+});
+
+test("settlement records restart_unavailable_reason for orphan exhaust mailbox, evidence_unreadable, resume_risk, and unreadable bound definition", async t => {
+	// 1. Orphan exhaust_ mailbox
+	{
+		const f = restartFixture(t);
+		const fac = f.publish("orphan-exhaust", { ...f.draft, restart: { max_restarts: 2 } });
+		const auth = f.makeAuthority();
+		f.open()({ action: "resume", factory_id: fac.factory_id, authority: auth });
+		f.open()({ action: "submit", factory_id: fac.factory_id, reference: "in-1", brief: "Work", authority: auth });
+		const run1 = await f.open()({ action: "launch", factory_id: fac.factory_id, authority: auth });
+		await f.runWorkers(run1.task_id, { builder: { status: "failure", summary: "fail" } });
+		const db = new DatabaseSync(f.dbPath);
+		db.exec("PRAGMA foreign_keys = OFF;");
+		db.prepare(
+			"INSERT INTO factory_direction_mailboxes (request_id, factory_id, identity, waiting, wake, digest) VALUES (?, ?, ?, ?, ?, ?)",
+		).run("exhaust_orphan_1", fac.factory_id, null, 0, 0, "0".repeat(64));
+		db.close();
+		const settled = await f.open()({ action: "settle_run", factory_id: fac.factory_id, authority: auth });
+		assert.equal(settled.settled, true);
+		assert.equal(settled.restart_pending, undefined);
+		assert.match(settled.restart_unavailable_reason ?? "", /orphan exhaust_ mailbox/i);
+	}
+
+	// 2. evidence_unreadable and 3. resume_risk via settlementObservations proxy
+	for (const mode of ["evidence_unreadable", "resume_risk"] as const) {
+		const f = restartFixture(t);
+		const fac = f.publish(`guard-${mode}`, { ...f.draft, restart: { max_restarts: 2 } });
+		const auth = f.makeAuthority();
+		f.open()({ action: "resume", factory_id: fac.factory_id, authority: auth });
+		f.open()({ action: "submit", factory_id: fac.factory_id, reference: "in-1", brief: "Work", authority: auth });
+		const run1 = await f.open()({ action: "launch", factory_id: fac.factory_id, authority: auth });
+		await f.runWorkers(run1.task_id, { builder: { status: "failure", summary: "fail" } });
+		const proxied = new Proxy(f.service, {
+			get(target, prop, receiver) {
+				if (prop === "settlementObservations") {
+					return (taskId: string, checkout: string) => {
+						const obs = target.settlementObservations(taskId, checkout);
+						if (mode === "evidence_unreadable") return { ...obs, evidence_unreadable: true };
+						return { ...obs, resume_risk: ["worker restarted after claim"] };
+					};
+				}
+				const val = Reflect.get(target, prop, receiver);
+				return typeof val === "function" ? val.bind(target) : val;
+			},
+		});
+		const ops = factoryOperations(f.dbPath, proxied, { coordinationPath: f.coordinationPath });
+		const settled = await ops({ action: "settle_run", factory_id: fac.factory_id, authority: auth });
+		assert.equal(settled.settled, true);
+		assert.equal(settled.restart_pending, undefined);
+		assert.match(
+			settled.restart_unavailable_reason ?? "",
+			mode === "evidence_unreadable" ? /settlement evidence is unreadable/i : /unresolved resume risk.*worker restarted/i,
+		);
+	}
+
+	// 4. Corrupt bound definition fails closed as uncertain and creates no restart row
+	{
+		const f = restartFixture(t);
+		const fac = f.publish("bad-bound-def", { ...f.draft, restart: { max_restarts: 2 } });
+		const auth = f.makeAuthority();
+		f.open()({ action: "resume", factory_id: fac.factory_id, authority: auth });
+		f.open()({ action: "submit", factory_id: fac.factory_id, reference: "in-1", brief: "Work", authority: auth });
+		const run1 = await f.open()({ action: "launch", factory_id: fac.factory_id, authority: auth });
+		await f.runWorkers(run1.task_id, { builder: { status: "failure", summary: "fail" } });
+		const db = new DatabaseSync(f.dbPath);
+		db.prepare("UPDATE factory_versions SET definition = '{corrupt' WHERE factory_id = ? AND version = 'v1'").run(fac.factory_id);
+		db.close();
+		const settled = await f.open()({ action: "settle_run", factory_id: fac.factory_id, authority: auth });
+		assert.equal(settled.settled, false);
+		assert.match(settled.reason ?? "", /evidence is uncertain/i);
+		assert.equal(f.readRestartRows(fac.factory_id).length, 0);
+	}
+});
+
+test("viewer queueSnapshot, summarizeAttentionItems, publicInspect, and overview UI accurately surface skipped restarts, limits, stopped state, and replaced receipts", async t => {
+	const { publicInspect } = await import("../factory/viewer/inspect.ts");
+	const { queueSnapshot } = await import("../factory/viewer/queue.ts");
+	const safe = loadSafeApi();
+
+	// Load overviewQueueState and attentionReason/Headline from app.js safely.
+	const appSrc = readFileSync(new URL("../factory/viewer/assets/app.js", import.meta.url), "utf8");
+	const safeSrc = readFileSync(new URL("../factory/viewer/assets/safe.js", import.meta.url), "utf8");
+	const overviewMatch = /function overviewQueueState\(entry, head\) \{[\s\S]*?\n\}/.exec(appSrc);
+	const reasonMatch = /function attentionReason\(item\) \{[\s\S]*?\n\}/.exec(appSrc);
+	assert.ok(overviewMatch, "overviewQueueState must exist in app.js");
+	assert.ok(reasonMatch, "attentionReason must exist in app.js");
+	const uiCtx = createContext(Object.create(null)) as any;
+	new Script(`${safeSrc}\nconst { LABELS, T } = FactoryViewerSafe;\n${overviewMatch![0]}\n${reasonMatch![0]}\nthis.overviewQueueState = overviewQueueState;\nthis.attentionReason = attentionReason;`, { filename: "ui-check.js" }).runInContext(uiCtx, { timeout: 1000 });
+
+	// B1 (settlement skipped) + B3 (max_restarts in definition.limits)
+	{
+		const f = restartFixture(t);
+		const fac = f.publish("viewer-skip-settle", { ...f.draft, restart: { max_restarts: 3 } });
+		const facOff = f.publish("viewer-off", { ...f.draft });
+		const auth = f.makeAuthority();
+		f.open()({ action: "resume", factory_id: fac.factory_id, authority: auth });
+		f.open()({ action: "submit", factory_id: fac.factory_id, reference: "s-1", brief: "Work", authority: auth });
+		const run1 = await f.open()({ action: "launch", factory_id: fac.factory_id, authority: auth });
+		await f.runWorkers(run1.task_id, { builder: { status: "failure", summary: "fail" } });
+		const dir1 = join(f.cwd, ".pi", "agent-sessions", run1.task_id);
+		const manifest1 = readJson<BootstrapManifest>(join(dir1, "manifest.json"));
+		const resFile = join(dir1, `${manifest1.pane_manifest[0]!.instance_id}.result.json`);
+		const copy = join(f.root, "copied-res.json");
+		renameSync(resFile, copy);
+		symlinkSync(copy, resFile);
+		await f.open()({ action: "settle_run", factory_id: fac.factory_id, authority: auth });
+
+		const insp = f.open()({ action: "inspect", factory_id: fac.factory_id });
+		const inspOff = f.open()({ action: "inspect", factory_id: facOff.factory_id });
+		const pInsp = publicInspect(insp, fac.factory_id, undefined, [f.cwd, f.root]) as any;
+		const pInspOff = publicInspect(inspOff, facOff.factory_id, undefined, [f.cwd, f.root]) as any;
+		assert.equal(pInsp.definition.limits.max_restarts, 3);
+		assert.equal(pInspOff.definition.limits.max_restarts, 0);
+		assert.match(appSrc, /factItem\(T\.max_restarts,/);
+
+		const vQueue = queueSnapshot(insp, fac.factory_id, "all", [f.cwd, f.root]);
+		const skipItem = (vQueue.attention as any).items.find((i: any) => i.kind === "restart_skipped");
+		assert.ok(skipItem, `queueSnapshot must include restart_skipped: ${JSON.stringify(vQueue.attention)}`);
+		assert.equal(skipItem.skip_action, "receipt");
+		assert.match(skipItem.reason, /restart skipped/i);
+		assert.doesNotMatch(skipItem.reason, new RegExp(f.cwd.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+
+		const summary = safe.summarizeAttentionItems({ state: "idle" }, vQueue);
+		assert.equal(summary.items.some(i => i.source === "uncertain"), false, "restart_skipped must not degrade Overview to uncertain");
+		const uiSkip = summary.items.find(i => i.source === "restart_skipped");
+		assert.ok(uiSkip);
+		assert.equal(safe.attentionCommand(uiSkip, fac.factory_id).command, `/factory receipt ${fac.factory_id} s-1`);
+		assert.match(uiCtx.attentionReason(uiSkip), /\/factory receipt/);
+	}
+
+	// B1 (non-release skipped -> retry hint) + B4 (overviewQueueState) + B5 (cancelled at limit) + B7 (stopped pending restart)
+	{
+		const f = restartFixture(t);
+		const fac = f.publish("viewer-nonrel", { ...f.draft, restart: { max_restarts: 1 } });
+		const auth = f.makeAuthority();
+		f.open()({ action: "resume", factory_id: fac.factory_id, authority: auth });
+		const inp = f.open()({ action: "submit", factory_id: fac.factory_id, reference: "nr-1", brief: "Work", authority: auth });
+
+		const run1 = await f.open()({ action: "launch", factory_id: fac.factory_id, authority: auth });
+		await f.runWorkers(run1.task_id, { builder: { status: "failure", summary: "fail 1" } });
+		await f.open()({ action: "settle_run", factory_id: fac.factory_id, authority: auth });
+
+		// B7: stop factory while restart 1/1 is pending
+		f.open()({ action: "stop", factory_id: fac.factory_id, authority: auth });
+		const stoppedInsp = f.open()({ action: "inspect", factory_id: fac.factory_id });
+		const stoppedPending = stoppedInsp.attention.find(a => a.kind === "pending_restart")!;
+		assert.equal(stoppedPending.stopped, true);
+		assert.match(stoppedPending.reason, /\/factory resume/);
+		const stoppedQueue = queueSnapshot(stoppedInsp, fac.factory_id, "all", [f.cwd, f.root]);
+		const stoppedSummary = safe.summarizeAttentionItems({ state: "blocked" }, stoppedQueue);
+		const stoppedUiPending = stoppedSummary.items.find(i => i.source === "pending_restart");
+		assert.equal(stoppedUiPending?.stopped, true);
+		assert.match(uiCtx.attentionReason(stoppedUiPending), /\/factory resume/);
+
+		// B4: overviewQueueState with pending_restart (stopped head vs ready)
+		assert.match(
+			uiCtx.overviewQueueState({ disposition: "launching", has_pending_restart: true, is_head: true, pending_restart: { restart_seq: 1, max_restarts: 1 } }, { eligible: false, blocking_kind: "stopped", explanation: "Factory is stopped." }),
+			/Blocked: Factory is stopped\./,
+		);
+		assert.equal(
+			uiCtx.overviewQueueState({ disposition: "launching", has_pending_restart: true, is_head: false, pending_restart: { restart_seq: 1, max_restarts: 2 } }, null),
+			"Restart 1 of 2 pending",
+		);
+
+		// B5: resume, fail restarted launch before release, and cancel it -> at limit 1/1, must report cancellation
+		f.open()({ action: "resume", factory_id: fac.factory_id, authority: auth });
+		const bad = f.open({ atLaunchCommit: p => { if (p === "release_before_commit") throw new Error("cancel fail"); } });
+		await assert.rejects(() => bad({ action: "launch", factory_id: fac.factory_id, input_id: inp.input_id, authority: auth }), /cancel fail/);
+		const afterFail = f.open()({ action: "inspect", factory_id: fac.factory_id });
+		const att2 = afterFail.attempts.find(a => a.state === "failed_before_release")!;
+		const sessionDir = join(f.cwd, ".pi", "agent-sessions", att2.task_id);
+		writeFileSync(join(sessionDir, "cancel.json"), JSON.stringify({ cancelled_at: new Date().toISOString() }));
+		f.markLatestAttemptExited(fac.factory_id);
+		await f.open()({ action: "settle_run", factory_id: fac.factory_id, authority: auth });
+
+		const cancelInsp = f.open()({ action: "inspect", factory_id: fac.factory_id });
+		const cancelItem = cancelInsp.attention.find(a => a.kind === "restart_skipped");
+		assert.ok(cancelItem, `expected restart_skipped for cancelled launch at limit, got ${JSON.stringify(cancelInsp.attention)}`);
+		assert.equal(cancelItem.skip_action, "retry");
+		assert.match(cancelItem.reason, /cancelled before release/i);
+		assert.match(cancelItem.reason, /limit also used up \(1\/1\)/i);
+		assert.equal(cancelInsp.attention.some(a => a.kind === "restart_exhausted" && a.attempt_id === att2.attempt_id), false);
+
+		const cancelQueue = queueSnapshot(cancelInsp, fac.factory_id, "all", [f.cwd, f.root]);
+		const cancelSummary = safe.summarizeAttentionItems({ state: "idle" }, cancelQueue);
+		const uiCancel = cancelSummary.items.find(i => i.source === "restart_skipped");
+		assert.ok(uiCancel);
+		assert.equal(safe.attentionCommand(uiCancel, fac.factory_id).command, `/factory retry ${fac.factory_id} ${inp.input_id} ${att2.attempt_id}`);
+	}
+
+	// B6: receipt remaining_restarts on replaced discarded restart 2/3 when restart 3/3 is pending (limit 3)
+	{
+		const f = restartFixture(t);
+		const fac = f.publish("receipt-replaced-rem", { ...f.draft, restart: { max_restarts: 3 } });
+		let auth = f.makeAuthority("rr-1");
+		f.open()({ action: "resume", factory_id: fac.factory_id, authority: auth });
+		const inp = f.open()({ action: "submit", factory_id: fac.factory_id, reference: "rr-in", brief: "Work", authority: auth });
+
+		// Run 1 fails & settles -> restart 1/3 pending -> launches run 2
+		const run1 = await f.open()({ action: "launch", factory_id: fac.factory_id, authority: auth });
+		await f.runWorkers(run1.task_id, { builder: { status: "failure", summary: "f1" } });
+		await f.open()({ action: "settle_run", factory_id: fac.factory_id, authority: auth });
+
+		// Run 2 fails before release -> restart 2/3 pending (launch_not_released)
+		const bad2 = f.open({ atLaunchCommit: p => { if (p === "release_before_commit") throw new Error("b2"); } });
+		await assert.rejects(() => bad2({ action: "launch", factory_id: fac.factory_id, input_id: inp.input_id, authority: auth }), /b2/);
+		f.markLatestAttemptExited(fac.factory_id);
+		await f.open()({ action: "settle_run", factory_id: fac.factory_id, authority: auth });
+
+		// Corrupt saved report so manual retry replaces restart 2/3 (marks it discarded)
+		const db = new DatabaseSync(f.dbPath);
+		db.prepare("UPDATE factory_restart_reports SET report_text = 'tampered'").run();
+		db.close();
+		const prior2 = f.open()({ action: "inspect", factory_id: fac.factory_id }).attempts.at(-1)!;
+		const run3 = await f.open()({
+			action: "retry_launch",
+			factory_id: fac.factory_id,
+			input_id: inp.input_id,
+			previous_attempt_id: prior2.attempt_id,
+			confirmed: true,
+			authority: auth,
+		});
+		// Run 3 fails and settles to queue restart 3/3 (1 remaining)
+		const inc = (new DatabaseSync(f.dbPath, { readOnly: true }).prepare("SELECT incarnation_id FROM factory_managers WHERE factory_id = ?").get(fac.factory_id) as { incarnation_id: string }).incarnation_id;
+		await f.runWorkers(run3.task_id, { builder: { status: "failure", summary: "f3" } });
+		revokeManagerAuthority(auth);
+		auth = f.makeAuthority("rr-2");
+		f.open()({ action: "takeover", factory_id: fac.factory_id, authority: auth, confirmed_manager_incarnation_id: inc });
+		const settled3 = await f.open()({ action: "settle_run", factory_id: fac.factory_id, authority: auth });
+		assert.equal(settled3.restart_pending?.restart_seq, 3);
+		assert.equal(settled3.restart_pending?.max_restarts, 3);
+
+		const receipt = f.open()({ action: "receipt", factory_id: fac.factory_id, reference: "rr-in" });
+		assert.equal(receipt.restarts?.length, 3);
+		assert.equal(receipt.restarts?.[0]?.state, "launched");
+		assert.equal(receipt.restarts?.[0]?.remaining_restarts, 2);
+		assert.equal(receipt.restarts?.[1]?.state, "discarded");
+		assert.equal(receipt.restarts?.[1]?.remaining_restarts, 1, "replaced discarded restart 2/3 must report 1 remaining, not 0");
+		assert.equal(receipt.restarts?.[2]?.state, "pending");
+		assert.equal(receipt.restarts?.[2]?.remaining_restarts, 1);
+	}
+});
+
+test("direct run planning rejects restart with a clear message", t => {
+	const f = serviceFixture(t, ["builder"]);
+	const request = {
+		topology: "graph" as const,
+		task: "Direct task",
+		project_cwd: f.cwd,
+		agents: [{ node_id: "builder", persona: "builder", sub_task: "Build" }],
+		restart: { max_restarts: 9 },
+	};
+	assert.throws(
+		() => f.service.plan(request as any),
+		/restart applies only to factory definitions/i,
+	);
+	assert.throws(
+		() => f.service.plan({ ...request, restart: true } as any),
+		/restart applies only to factory definitions/i,
+	);
 });

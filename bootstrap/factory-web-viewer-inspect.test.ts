@@ -974,7 +974,7 @@ test("Inspect surfaces uncertain capacity, blocking hold, attempt, node counts, 
 			assert.ok(noticeAttn);
 			assert.equal(noticeAttn.detail_view, "queue");
 			assert.equal(noticeAttn.detail_url, `/api/factories/${uncFac.factory_id}/queue`);
-			assert.equal(noticeAttn.explanation, "Per-node attempt or rollback count evidence for a run could not be verified.");
+			assert.equal(noticeAttn.explanation, "Per-node attempt/rollback counts or a previous run report notice could not be verified.");
 
 			// Unmanaged factory sharing the damaged coordination store still lands uncertain evidence in attention.
 			const unm = await getInspect(viewer.url, unmFac.factory_id);

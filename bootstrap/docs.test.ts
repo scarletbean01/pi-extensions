@@ -999,8 +999,12 @@ test("model-facing descriptions enforce the Steering note glossary's avoided syn
 test("README and HOST docs accurately document token-efficiency P2 behavior", () => {
 	// Schema budget baseline and safety bound derived from shared constants matching bootstrap/tools.test.ts.
 	const fmt = (n: number) => n.toLocaleString("en-US");
+	const roadmap = readFileSync(join(repoRoot, "docs", "factory-alignment-roadmap.md"), "utf8");
 	assert.match(readme, new RegExp(`${fmt(DISPATCHER_SCHEMA_CHARS)} characters \\/ ${fmt(DISPATCHER_SCHEMA_BYTES)} UTF-8 bytes across eight tools`));
 	assert.match(readme, new RegExp(`${fmt(DISPATCHER_SCHEMA_BUDGET)}\` assertion \\(\`${DISPATCHER_SCHEMA_BASE_CHARS} \\+ ${DISPATCHER_SCHEMA_BUDGET_SLACK}\`\\) is a loose safety bound, leaving ${DISPATCHER_SCHEMA_HEADROOM} characters of headroom`));
+	assert.match(roadmap, new RegExp(`${fmt(DISPATCHER_SCHEMA_CHARS)}.*${fmt(DISPATCHER_SCHEMA_BYTES)}`));
+	assert.match(roadmap, new RegExp(`${fmt(DISPATCHER_SCHEMA_BUDGET)}`));
+	assert.doesNotMatch(roadmap, /24,591|24,597|24,882/);
 
 	// Cache-safe activation on first bootstrap_generate call (including dry_run: true).
 	assert.match(readme, /Calling `bootstrap_generate` \(including `dry_run: true`/);
