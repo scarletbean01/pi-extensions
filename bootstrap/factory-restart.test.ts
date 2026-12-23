@@ -2397,6 +2397,80 @@ test("fr-05: receipt lists every run and restart reason; inspect/queue/attention
 	assert.equal(attnWindowed.items.some((i: any) => i.source === "restart_exhausted"), false, "old exhausted restart must age out like failed_run");
 });
 
+test("fr-05 R2: launched restart omits failed_run for the replaced attempt while running and after succeeding, keeping receipt history", async t => {
+	const f = restartFixture(t);
+	const fac = f.publish("fr05-r2-recover", { ...f.draft, restart: { max_restarts: 2 } });
+	const auth = f.makeAuthority();
+	f.open()({ action: "resume", factory_id: fac.factory_id, authority: auth });
+	const inp = f.open()({ action: "submit", factory_id: fac.factory_id, reference: "rec-1", brief: "Recoverable task", authority: auth });
+
+	// Run 1 fails and settles with pending restart 1/2
+	const run1 = await f.open()({ action: "launch", factory_id: fac.factory_id, authority: auth });
+	await f.runWorkers(run1.task_id, { builder: { status: "failure", summary: "Transient failure" } });
+	const settle1 = await f.open()({ action: "settle_run", factory_id: fac.factory_id, authority: auth });
+	assert.equal(settle1.settled, true);
+	assert.equal(settle1.restart_pending?.restart_seq, 1);
+
+	// Launch restart (run 2)
+	const run2 = await f.open()({ action: "launch", factory_id: fac.factory_id, authority: auth });
+	assert.equal(run2.restart?.from_attempt_id, run1.attempt_id);
+	assert.equal(run2.restart?.restart_seq, 1);
+
+	const safe = loadSafeApi();
+
+	// While run 2 is running, neither inspect nor viewer raises failed_run for replaced run 1
+	const runningInspect = f.open()({ action: "inspect", factory_id: fac.factory_id });
+	assert.equal(
+		runningInspect.attention?.some(a => a.kind === "failed_run" && a.attempt_id === run1.attempt_id),
+		false,
+		"inspect must omit failed_run for run 1 while its launched restart is running",
+	);
+	const runningQueue = queueSnapshot(runningInspect, fac.factory_id, "all", [f.root, f.cwd]);
+	const runningAttn = safe.summarizeAttentionItems({ state: "running" }, runningQueue);
+	assert.equal(
+		runningAttn.items.some((i: any) => i.source === "failed_run"),
+		false,
+		"viewer must omit failed_run for run 1 while its launched restart is running",
+	);
+
+	// Run 2 succeeds and settles cleanly
+	await f.runWorkers(run2.task_id, { builder: { status: "success", summary: "Recovered cleanly" } });
+	const settle2 = await f.open()({ action: "settle_run", factory_id: fac.factory_id, authority: auth });
+	assert.equal(settle2.settled, true);
+	assert.equal(settle2.restart_pending, undefined);
+
+	// After run 2 succeeds, neither inspect nor viewer raises failed_run or a failed result
+	const doneInspect = f.open()({ action: "inspect", factory_id: fac.factory_id });
+	assert.equal(
+		doneInspect.attention?.some(a => a.kind === "failed_run" && a.attempt_id === run1.attempt_id),
+		false,
+		"inspect must omit failed_run for replaced run 1 after restart succeeds",
+	);
+	assert.equal(
+		doneInspect.attention?.some(a => a.kind === "failed_run" && a.input_id === inp.input_id),
+		false,
+		"inspect must not raise failed_run for recovered input",
+	);
+	const doneQueue = queueSnapshot(doneInspect, fac.factory_id, "all", [f.root, f.cwd]);
+	assert.equal(doneQueue.evidence, "available");
+	const doneAttn = safe.summarizeAttentionItems({ state: "idle" }, doneQueue);
+	assert.equal(doneAttn.items.some((i: any) => i.source === "failed_run"), false, "viewer must omit failed_run after restart succeeds");
+	assert.equal(doneAttn.items.some((i: any) => i.source === "result"), false, "viewer must not show failed result after restart succeeds");
+	assert.equal(doneAttn.items.some((i: any) => i.source === "uncertain"), false, "recovered restart must not mark viewer uncertain");
+
+	// Receipt keeps full run and restart history
+	const rec = f.open()({ action: "receipt", factory_id: fac.factory_id, reference: "rec-1" });
+	assert.equal(rec.has_pending_restart, undefined);
+	assert.equal(rec.runs?.length, 2);
+	assert.deepEqual(rec.runs?.map(r => r.run_number), [1, 2]);
+	assert.equal(rec.runs?.[0]?.task_id, run1.task_id);
+	assert.equal(rec.runs?.[1]?.task_id, run2.task_id);
+	assert.equal(rec.runs?.[1]?.restart?.from_attempt_id, run1.attempt_id);
+	assert.equal(rec.runs?.[1]?.restart?.trigger, "run_failed");
+	assert.equal(rec.restarts?.length, 1);
+	assert.equal(rec.restarts?.[0]?.state, "launched");
+});
+
 test("fr-05: discard calls off a pending restart after confirmation, keeps earlier records, unblocks stuck restart and deletion, and moves queue on", async t => {
 	const f = restartFixture(t);
 	const fac = f.publish("fr05-discard", { ...f.draft, restart: { max_restarts: 2 } });
