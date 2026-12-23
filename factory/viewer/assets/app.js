@@ -3182,6 +3182,14 @@ function patchOverviewSteps(ov, progress, stateVal) {
 /* Plain wording for where a queued input stands; the head carries the server's own explanation when it is held. */
 function overviewQueueState(entry, head) {
   const words = LABELS.values;
+  if (entry.has_pending_restart) {
+    const headBlocked = head && head.eligible === false && head.blocking_kind && head.blocking_kind !== "empty";
+    if (entry.is_head && headBlocked) {
+      return typeof head?.explanation === "string" && head.explanation ? T.overview_blocked(head.explanation) : words.queueHeld;
+    }
+    const pr = entry.pending_restart;
+    return T.overview_pending_restart(pr?.restart_seq, pr?.max_restarts);
+  }
   if (entry.disposition === "running") return words.queueRunning;
   if (entry.disposition === "launching") return words.queueLaunching;
   if (entry.disposition === "retryable") return words.queueRetry;
@@ -3277,6 +3285,7 @@ function attentionHeadline(item) {
   }
   if (item.source === "proposal") return T.attention_proposal;
   if (item.source === "pending_restart") return T.attention_pending_restart(item.restartSeq, item.maxRestarts, item.remainingRestarts);
+  if (item.source === "restart_skipped") return T.attention_restart_skipped;
   if (item.source === "restart_exhausted") return T.attention_restart_exhausted(item.usedRestarts, item.maxRestarts);
   if (item.source === "failed_run") return T.attention_failed_run;
   if (item.source === "result") return (item.outcome === "partial" ? T.attention_result_partial : T.attention_result_failed)(item.reference || item.inputId || T.unknown_3);
@@ -3295,7 +3304,8 @@ function attentionReason(item) {
     return item.requestState === "uncertain" ? T.attention_request_uncertain_reason : T.attention_request_reason;
   }
   if (item.source === "proposal") return T.attention_proposal_reason;
-  if (item.source === "pending_restart") return T.attention_pending_restart_reason;
+  if (item.source === "pending_restart") return item.stopped ? T.attention_pending_restart_stopped_reason : T.attention_pending_restart_reason;
+  if (item.source === "restart_skipped") return T.attention_restart_skipped_reason(item.reason, item.skipAction);
   if (item.source === "restart_exhausted") return T.attention_restart_exhausted_reason;
   if (item.source === "failed_run") return T.attention_failed_run_reason;
   if (item.source === "result") return T.attention_result_reason;
@@ -3964,6 +3974,7 @@ function renderInspectView(container, data) {
       const lf = el("dl", undefined, { class: "row" });
       lf.append(
         factItem(T.max_total_attempts, `${def.limits.max_total_attempts ?? T.unknown_not_provided} (${def.limits.max_total_attempts_source || T.unknown_not_provided})`),
+        factItem(T.max_restarts, def.limits.max_restarts ? String(def.limits.max_restarts) : T.restarts_off),
         factItem(T.ready_timeout, def.limits.ready_timeout_ms !== undefined ? T.ms(def.limits.ready_timeout_ms) : statusPill(undefined)),
         factItem(T.default_task_timeout, isAbsenceObject(def.limits.task_timeout_ms) ? absenceNode(def.limits.task_timeout_ms) : (def.limits.task_timeout_ms !== undefined ? T.ms(def.limits.task_timeout_ms) : statusPill(undefined))),
         factItem(T.dependency_wait_timeout, def.limits.dependency_wait_timeout_ms !== undefined ? T.ms(def.limits.dependency_wait_timeout_ms) : statusPill(undefined)),
@@ -4294,7 +4305,7 @@ function renderReceiptBody(container, data, errorInfo) {
         `${rst.restart_seq}/${rst.max_restarts}`,
         statusPill(rst.state),
         rst.trigger,
-        String(rst.remaining_restarts),
+        rst.remaining_restarts != null ? String(rst.remaining_restarts) : "—",
         rst.reason,
       ]),
     ));

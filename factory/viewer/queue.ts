@@ -185,7 +185,7 @@ export function queueSnapshot(
 		explanation,
 		head_status: headSummary(inspection.head_status, inspection),
 		/* The Overview's Attention list reads the same items Inspect reports, so it needs no further request. */
-		attention: summarizeAttention(inspection, factoryId),
+		attention: summarizeAttention(inspection, factoryId, blockedPaths),
 	};
 }
 

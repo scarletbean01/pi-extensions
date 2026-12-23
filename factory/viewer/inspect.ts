@@ -120,6 +120,11 @@ const ATTENTION_META: Record<AttentionItem["kind"], { label: string; detailView:
 		detailView: "queue",
 		explanation: "The input used all of its automatic restarts; no further restart will launch.",
 	},
+	restart_skipped: {
+		label: "Restart skipped",
+		detailView: "queue",
+		explanation: "Automatic restart was skipped; inspect the reason and use /factory retry or /factory receipt in Pi.",
+	},
 	uncertain: {
 		label: "Uncertain evidence",
 		detailView: "queue",
@@ -138,7 +143,7 @@ const ATTENTION_META: Record<AttentionItem["kind"], { label: string; detailView:
 	report_notice: {
 		label: "Report notice",
 		detailView: "queue",
-		explanation: "Per-node attempt or rollback count evidence for a run could not be verified.",
+		explanation: "Per-node attempt/rollback counts or a previous run report notice could not be verified.",
 	},
 };
 
@@ -288,7 +293,7 @@ function summarizeCapacity(value: Inspection, blockedPaths: readonly string[] = 
 }
 
 /** Attention items for one factory: shared by Inspect and the queue read the Overview uses. */
-export function summarizeAttention(value: Inspection, factoryId: string) {
+export function summarizeAttention(value: Inspection, factoryId: string, blockedPaths: readonly string[] = []) {
 	const rawItems: AttentionItem[] = [...(value.attention ?? [])];
 	if (value.factory.management === "unmanaged" && value.attention === undefined && (value.uncertainty ?? []).length > 0) {
 		rawItems.push({ kind: "uncertain", reason: "Uncertain evidence on unmanaged factory." });
@@ -296,10 +301,13 @@ export function summarizeAttention(value: Inspection, factoryId: string) {
 	if (rawItems.length > 0) {
 		const items = rawItems.map(item => {
 			const meta = ATTENTION_META[item.kind] ?? { label: "Attention", explanation: "Requires operator attention.", detailView: "inspect" as const };
+			const skippedReason = item.kind === "restart_skipped"
+				? sanitizeOperatorText(item.reason, 512, blockedPaths)
+				: undefined;
 			return {
 				kind: item.kind,
 				label: meta.label,
-				explanation: meta.explanation,
+				explanation: skippedReason ?? meta.explanation,
 				detail_view: meta.detailView,
 				detail_url: `/api/factories/${encodeURIComponent(factoryId)}/${meta.detailView}`,
 				...(item.input_id ? { input_id: item.input_id } : {}),
@@ -314,6 +322,9 @@ export function summarizeAttention(value: Inspection, factoryId: string) {
 				...(item.max_restarts !== undefined ? { max_restarts: item.max_restarts } : {}),
 				...(item.remaining_restarts !== undefined ? { remaining_restarts: item.remaining_restarts } : {}),
 				...(item.trigger ? { trigger: item.trigger } : {}),
+				...(item.kind === "pending_restart" && item.stopped ? { stopped: true } : {}),
+				...(skippedReason !== undefined ? { reason: skippedReason } : {}),
+				...(item.kind === "restart_skipped" && item.skip_action ? { skip_action: item.skip_action } : {}),
 			};
 		});
 		return {
@@ -1018,7 +1029,7 @@ export function publicInspect(
 	const stopState = summarizeStopState(value);
 	const capacity = summarizeCapacity(value, blockedPaths);
 	const queueHead = headSummary(value.head_status, value);
-	const attention = summarizeAttention(value, factoryId);
+	const attention = summarizeAttention(value, factoryId, blockedPaths);
 	const runtimeAssumptions = summarizeRuntimeAssumptions(value.runtime_assumptions);
 	const versionRecords = summarizeVersions(value);
 	const damagedRecords = summarizeDamagedRecords(value);
@@ -1062,6 +1073,7 @@ export function publicInspect(
 			limits: {
 				max_total_attempts: definition.max_total_attempts,
 				max_total_attempts_source: definition.max_total_attempts_source ?? "built-in",
+				max_restarts: definition.restart?.max_restarts ?? 0,
 				ready_timeout_ms: definition.ready_timeout_ms,
 				task_timeout_ms: definition.task_timeout_ms === null || definition.task_timeout_ms === undefined
 					? { absence: "no records" as const, explanation: "No default task timeout is configured in this definition." }

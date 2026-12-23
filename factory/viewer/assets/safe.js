@@ -265,6 +265,8 @@
     topology: "Topology",
     restore_provenance: "Restore provenance",
     max_total_attempts: "Max total attempts",
+    max_restarts: "Max restarts",
+    restarts_off: "Off",
     ready_timeout: "Ready timeout",
     default_task_timeout: "Default task timeout",
     liveness_timeout: "Liveness timeout",
@@ -616,6 +618,7 @@
     overview_waiting: "Waiting to launch: the next input is ready",
     overview_blocked: (p1) => `Blocked: ${p1}`,
     overview_blocked_plain: "Blocked: the next launch is held",
+    overview_pending_restart: (seq, max) => (seq && max ? `Restart ${seq} of ${max} pending` : "Restart pending"),
     overview_uncertain: "Can't confirm what this factory is doing",
     overview_retired: "Permanently retired",
     overview_retired_note: "This factory was permanently retired. It shows no progress and launches nothing; its retained records stay readable.",
@@ -671,6 +674,12 @@
     attention_failed_run_reason: "A launch or run failed, or its wrap-up could not finish cleanly.",
     attention_pending_restart: (seq, max, rem) => (seq && max ? `Restart ${seq} of ${max} is pending (${rem} remaining)` : "A restart is pending"),
     attention_pending_restart_reason: "This input will launch again automatically. Call it off in the managing Pi session if you no longer want it.",
+    attention_pending_restart_stopped_reason: "The factory is stopped; this input will launch after /factory resume in the managing Pi session. Call it off if you no longer want it.",
+    attention_restart_skipped: "Automatic restart was skipped",
+    attention_restart_skipped_reason: (reason, action) => {
+      const hint = action === "retry" ? "Use /factory retry in the managing Pi session." : "Review /factory receipt in the managing Pi session.";
+      return reason ? `${reason} ${hint}` : hint;
+    },
     attention_restart_exhausted: (used, max) => (used != null && max != null ? `Restart limit used up (${used}/${max})` : "Restart limit used up"),
     attention_restart_exhausted_reason: "This input used all of its automatic restarts; no further restart will launch. Review the receipt in the managing Pi session.",
     attention_result_failed: (p1) => `A recent run failed: ${p1}`,
@@ -704,6 +713,7 @@
     attention_cmd_receipt: (p1, p2) => `/factory receipt ${p1} ${p2}`,
     attention_cmd_queue: (p1) => `/factory queue ${p1} --all`,
     attention_cmd_discard: (p1, p2) => `/factory discard ${p1} ${p2}`,
+    attention_cmd_retry: (p1, p2, p3) => `/factory retry ${p1} ${p2} ${p3}`,
     pending_restart_badge: (seq, max, rem) => (seq && max ? `Pending restart ${seq}/${max} (${rem} remaining)` : "Pending restart"),
     restart_called_off_badge: "Restart called off",
     receipt_runs: "Runs",
@@ -2078,6 +2088,7 @@
     const failedRuns = [];
     const results = [];
     const pendingRestarts = [];
+    const restartSkipped = [];
     const restartExhausted = [];
     const unconfirmedRequests = [];
     let unconfirmed = Boolean(live && live.state === "uncertain");
@@ -2133,8 +2144,25 @@
             maxRestarts: typeof item.max_restarts === "number" ? item.max_restarts : null,
             remainingRestarts: typeof item.remaining_restarts === "number" ? item.remaining_restarts : null,
             trigger: attentionText(item.trigger),
+            stopped: Boolean(item.stopped),
             ...ids,
           });
+        }
+        else if (item.kind === "restart_skipped") {
+          if (stillRelevant(ids.inputId)) {
+            const entry = entryByInput.get(ids.inputId);
+            restartSkipped.push({
+              key: `restart_skipped:${ids.attemptId || ids.inputId || index}`,
+              tier: "notice",
+              source: "restart_skipped",
+              view: "work",
+              reference: attentionText(entry?.reference),
+              linkReference: attentionText(entry?.reference),
+              reason: attentionText(item.reason),
+              skipAction: item.skip_action === "retry" ? "retry" : "receipt",
+              ...ids,
+            });
+          }
         }
         else if (item.kind === "restart_exhausted") {
           if (stillRelevant(ids.inputId)) {
@@ -2165,7 +2193,7 @@
       }
     }
     const notices = unconfirmed ? [{ key: "notice:uncertain", tier: "notice", source: "uncertain", view: "work" }] : [];
-    const ordered = [...blocked, ...requests, ...proposals, ...failedRuns, ...results, ...pendingRestarts, ...restartExhausted, ...unconfirmedRequests, ...notices];
+    const ordered = [...blocked, ...requests, ...proposals, ...failedRuns, ...results, ...pendingRestarts, ...restartSkipped, ...restartExhausted, ...unconfirmedRequests, ...notices];
     return { deleted: false, readable: q !== null, total: ordered.length, items: ordered.slice(0, ATTENTION_ITEM_CAP) };
   }
 
@@ -2231,6 +2259,15 @@
       case "pending_restart": {
         const id = token(item.inputId);
         return { command: id ? T.attention_cmd_discard(factoryId, id) : T.attention_cmd_inspect(factoryId), noSingleCommand: false };
+      }
+      case "restart_skipped": {
+        if (item.skipAction === "retry") {
+          const inputId = token(item.inputId);
+          const attemptId = token(item.attemptId);
+          if (inputId && attemptId) return { command: T.attention_cmd_retry(factoryId, inputId, attemptId), noSingleCommand: false };
+        }
+        const ref = token(item.reference);
+        return { command: ref ? T.attention_cmd_receipt(factoryId, ref) : T.attention_cmd_inspect(factoryId), noSingleCommand: false };
       }
       case "restart_exhausted": {
         const ref = token(item.reference);

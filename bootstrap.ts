@@ -648,6 +648,8 @@ export default function (pi: ExtensionAPI) {
 				alerts.add(`Pending restart${item.task_id ? ` (from ${item.task_id})` : ""}: ${item.reason}`);
 			} else if (item.kind === "restart_exhausted") {
 				alerts.add(`Restart limit used up${item.task_id ? ` (${item.task_id})` : ""}: ${item.reason}`);
+			} else if (item.kind === "restart_skipped") {
+				alerts.add(`Restart skipped${item.task_id ? ` (${item.task_id})` : ""}: ${item.reason}`);
 			} else if (item.kind !== "intervention") {
 				const label = item.kind === "failed_run"
 					? "Failed run"
