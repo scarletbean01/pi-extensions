@@ -1,6 +1,6 @@
 import { tmpdir } from "node:os";
 import { isAbsolute, relative, resolve } from "node:path";
-import type { FactoryDeletionInfo } from "../operations.ts";
+import type { FactoryDeletionInfo, PendingRestartView } from "../operations.ts";
 
 const CONTROL_AND_FORMAT_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u034F\u115F\u1160\u180B-\u180D\u2800\u3164\uFE00-\uFE0D\uFFA0\u2028\u2029\u{E0100}-\u{E01EF}\p{Cf}]+/gu;
 const VARIATION_SELECTORS_RE = /[\uFE0E\uFE0F]+/g;
@@ -733,5 +733,17 @@ export function deletionMarkerFields(
 	return {
 		deleted: true,
 		...(deletion ? { deletion } : {}),
+	};
+}
+
+/** Scrub and bound a pending restart summary's reason for viewer snapshots. */
+export function sanitizePendingRestart(
+	pending: PendingRestartView | undefined,
+	blockedPaths: readonly string[],
+): PendingRestartView | undefined {
+	if (!pending) return undefined;
+	return {
+		...pending,
+		reason: sanitizeOperatorText(pending.reason, 512, blockedPaths),
 	};
 }

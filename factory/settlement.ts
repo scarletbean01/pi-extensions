@@ -40,7 +40,9 @@ import { pathEntryExists, type FactoryManagedInfo } from "../bootstrap/session-s
 import { errorMessage } from "../bootstrap/session-store.ts";
 import { authorityMatches, requireAuthority, type ManagerAuthority } from "./authority.ts";
 import { attemptHasExhaustionRequest } from "./requests.ts";
+import { homedir, tmpdir } from "node:os";
 import { buildPreviousRunReport, extractRestartObservedReason } from "./restart-report.ts";
+import { sanitizeOperatorText } from "./viewer/sanitize.ts";
 import {
 	assertFactoryMutable,
 	assertLaunchStorageSchema,
@@ -996,7 +998,7 @@ export async function settleRun(ctx: SettlementContext, request: SettleRun): Pro
 					if (!builtReport.ok) {
 						restartUnavailableReason = builtReport.reason;
 					} else {
-						const reason = rawReason.length > 512 ? `${rawReason.slice(0, 509)}...` : rawReason;
+						const reason = builtReport.reason || sanitizeOperatorText(rawReason, 512, [canonicalFactoryDb, canonicalCoordDb, attempt.canonical_checkout, homedir(), tmpdir()]);
 						const restartRow = buildRestartRow({
 							restart_id: restartId,
 							factory_id: factoryId,
@@ -1029,7 +1031,24 @@ export async function settleRun(ctx: SettlementContext, request: SettleRun): Pro
 						};
 					}
 				} else {
-					const reason = rawReason.length > 512 ? `${rawReason.slice(0, 509)}...` : rawReason;
+					const builtReasonReport = buildPreviousRunReport({
+						factoryId,
+						inputId: attempt.input_id,
+						fromAttemptId: attempt.attempt_id,
+						fromTaskId: attempt.task_id,
+						boundVersion: attempt.bound_version,
+						canonicalCheckout: attempt.canonical_checkout,
+						factoryDbPath: canonicalFactoryDb,
+						coordDbPath: canonicalCoordDb,
+						definition: boundDefinition,
+						restartId: `rst-exhausted-${attempt.attempt_id}`,
+						restartSeq: used,
+						maxRestarts,
+						outcome: observed.outcome,
+						observedReason: rawReason,
+					});
+					const fallbackReason = sanitizeOperatorText(rawReason, 512, [canonicalFactoryDb, canonicalCoordDb, attempt.canonical_checkout, homedir(), tmpdir()]);
+					const reason = builtReasonReport.ok ? builtReasonReport.reason : fallbackReason;
 					restartExhausted = {
 						used_restarts: used,
 						max_restarts: maxRestarts,

@@ -2360,8 +2360,41 @@ test("fr-05: receipt lists every run and restart reason; inspect/queue/attention
 
 	// Exhaustion notice survives reload (fresh factoryOperations instance)
 	const reloaded = f.open()({ action: "inspect", factory_id: fac.factory_id });
-	assert.ok(reloaded.attention?.some(a => a.kind === "report_notice" && a.attempt_id === run3.attempt_id && /limit used up \(2\/2\)/i.test(a.reason)));
+	assert.ok(reloaded.attention?.some(a => a.kind === "restart_exhausted" && a.attempt_id === run3.attempt_id && a.used_restarts === 2 && a.max_restarts === 2 && a.remaining_restarts === 0 && /limit used up \(2\/2\)/i.test(a.reason)));
 	assert.ok(reloaded.attention?.some(a => a.kind === "failed_run" && a.attempt_id === run3.attempt_id));
+	assert.equal(reloaded.attention?.some(a => a.kind === "report_notice" && /limit used up/i.test(a.reason)), false, "exhaustion must not use report_notice");
+
+	// Viewer after exhaustion: shows restart_exhausted (NOT uncertain) and windows it like failed_run
+	const vQueueExhausted = queueSnapshot(reloaded, fac.factory_id, "all", [f.root, f.cwd]);
+	assert.equal(vQueueExhausted.evidence, "available");
+	const attnExhausted = safe.summarizeAttentionItems({ state: "idle" }, vQueueExhausted);
+	assert.equal(attnExhausted.items.some((i: any) => i.source === "uncertain"), false, "exhaustion must not mark viewer uncertain");
+	const exItem = attnExhausted.items.find((i: any) => i.source === "restart_exhausted");
+	assert.ok(exItem, "viewer must show restart_exhausted attention item");
+	assert.equal(exItem.usedRestarts, 2);
+	assert.equal(exItem.maxRestarts, 2);
+	assert.equal(safe.attentionCommand(exItem, fac.factory_id).command, `/factory receipt ${fac.factory_id} vis-1`);
+
+	// Windowing: once >5 newer finished inputs exist, restart_exhausted ages out just like failed_run
+	const olderQueue = {
+		...vQueueExhausted,
+		entries: [
+			...vQueueExhausted.entries.map(e => e.input_id === inp.input_id ? { ...e, finished_at: "2020-01-01T00:00:00.000Z" } : e),
+			...[1, 2, 3, 4, 5].map(i => ({
+				input_id: `in-newer-${i}`,
+				reference: `newer-${i}`,
+				queue_position: 10 + i,
+				disposition: "settled",
+				is_final: true,
+				uncertain: false,
+				accepted_at: `2026-01-0${i}T00:00:00.000Z`,
+				finished_at: `2026-01-0${i}T00:01:00.000Z`,
+				run_outcome: "succeeded",
+			})),
+		],
+	};
+	const attnWindowed = safe.summarizeAttentionItems({ state: "idle" }, olderQueue);
+	assert.equal(attnWindowed.items.some((i: any) => i.source === "restart_exhausted"), false, "old exhausted restart must age out like failed_run");
 });
 
 test("fr-05: discard calls off a pending restart after confirmation, keeps earlier records, unblocks stuck restart and deletion, and moves queue on", async t => {
@@ -2483,4 +2516,273 @@ test("fr-05: discard and launch serialize safely so both can never happen", asyn
 	db.close();
 	assert.equal(row.state, "launched");
 	assert.ok(row.launched_attempt_id);
+});
+
+test("fr-05 fix S1: unmigrated v15 store keeps released runs and launched restarts readable and schedulable", async t => {
+	const downgradeToV15 = (dbPath: string) => {
+		const db = new DatabaseSync(dbPath);
+		db.exec(`
+			CREATE TABLE factory_restarts_v15 (
+				restart_id TEXT PRIMARY KEY NOT NULL,
+				factory_id TEXT NOT NULL REFERENCES factories(factory_id),
+				input_id TEXT NOT NULL REFERENCES factory_inputs(input_id),
+				from_attempt_id TEXT NOT NULL UNIQUE REFERENCES factory_attempts(attempt_id),
+				restart_seq INTEGER NOT NULL CHECK (restart_seq >= 1 AND restart_seq <= 3),
+				max_restarts INTEGER NOT NULL CHECK (max_restarts >= 1 AND max_restarts <= 3),
+				trigger TEXT NOT NULL CHECK (trigger IN ('run_failed', 'run_blocked')),
+				reason TEXT NOT NULL,
+				state TEXT NOT NULL CHECK (state IN ('pending', 'launched')),
+				launched_attempt_id TEXT UNIQUE REFERENCES factory_attempts(attempt_id),
+				created_at TEXT NOT NULL,
+				updated_at TEXT NOT NULL,
+				record_digest TEXT NOT NULL,
+				UNIQUE (factory_id, input_id, restart_seq)
+			) STRICT;
+			INSERT INTO factory_restarts_v15 SELECT * FROM factory_restarts;
+			DROP TABLE factory_restarts;
+			ALTER TABLE factory_restarts_v15 RENAME TO factory_restarts;
+			CREATE INDEX factory_restarts_by_input ON factory_restarts (factory_id, input_id, restart_seq);
+			CREATE UNIQUE INDEX factory_restarts_one_pending_per_input ON factory_restarts (factory_id, input_id) WHERE state = 'pending';
+			PRAGMA user_version = 15;
+		`);
+		db.close();
+	};
+	const checkRelease = (cwd: string, taskId: string) => {
+		const dir = join(cwd, ".pi", "agent-sessions", taskId);
+		const manifest = readJson<BootstrapManifest>(join(dir, "manifest.json"));
+		return inspectFactoryReleaseState({
+			taskId,
+			token: manifest.token,
+			sessionDir: dir,
+			primaryMeta: manifest.factory_managed!,
+		});
+	};
+
+	// (a) Released initial run on an unmigrated v15 store
+	const f = restartFixture(t);
+	const fac = f.publish("fr05-v15-live", { ...f.draft, restart: true });
+	const auth = f.makeAuthority();
+	f.open()({ action: "resume", factory_id: fac.factory_id, authority: auth });
+	f.open()({ action: "submit", factory_id: fac.factory_id, reference: "v15-1", brief: "Work", authority: auth });
+	const run1 = await f.open()({ action: "launch", factory_id: fac.factory_id, authority: auth });
+	downgradeToV15(f.dbPath);
+	const v15BeforeA = readFileSync(f.dbPath);
+
+	const rel1 = checkRelease(f.cwd, run1.task_id);
+	assert.equal(rel1.kind, "released", `v15 released run must be recognized, got ${JSON.stringify(rel1)}`);
+	const view1 = f.open()({ action: "inspect", factory_id: fac.factory_id });
+	assert.deepEqual(view1.uncertainty, []);
+	assert.deepEqual(readFileSync(f.dbPath), v15BeforeA, "inspect must not migrate v15");
+
+	// Fail run 1, advance scheduler: settles and relaunches cleanly!
+	await f.runWorkers(run1.task_id, { builder: { status: "failure", summary: "v15 boom" } });
+	const launched: string[] = [];
+	const sched = createFactoryQueueScheduler({
+		factory: f.open(),
+		factoryId: fac.factory_id,
+		authority: auth,
+		onLaunch: l => { launched.push(l.task_id); },
+	});
+	await sched.advance();
+	assert.equal(launched.length, 1, "scheduler must settle and relaunch from v15 store");
+
+	// (b) Launched restart on an unmigrated v15 store (both attempts must validate cleanly)
+	const run2TaskId = launched[0]!;
+	downgradeToV15(f.dbPath);
+	const v15BeforeB = readFileSync(f.dbPath);
+	const rel2 = checkRelease(f.cwd, run2TaskId);
+	assert.equal(rel2.kind, "released", `v15 launched restart must be recognized, got ${JSON.stringify(rel2)}`);
+	const rel1After = checkRelease(f.cwd, run1.task_id);
+	assert.equal(rel1After.kind, "released", `v15 prior attempt of launched restart must remain valid, got ${JSON.stringify(rel1After)}`);
+	const view2 = f.open()({ action: "inspect", factory_id: fac.factory_id });
+	assert.deepEqual(view2.uncertainty, []);
+	assert.deepEqual(readFileSync(f.dbPath), v15BeforeB, "inspect must not migrate v15 with launched restart");
+});
+
+test("fr-05 fix S3 & N1: derived restart reason is scrubbed/bounded across settlement, receipt, queue, and viewer inspect", async t => {
+	const f = restartFixture(t);
+	const fac = f.publish("fr05-reason", { ...f.draft, restart: { max_restarts: 1 } });
+	const auth = f.makeAuthority();
+	f.open()({ action: "resume", factory_id: fac.factory_id, authority: auth });
+	const inp = f.open()({ action: "submit", factory_id: fac.factory_id, reference: "rsn-1", brief: "Work", authority: auth });
+	const secretPath = join(f.root, "secret", "private-file.ts");
+
+	// Run 1 fails with a specific message containing a path
+	const run1 = await f.open()({ action: "launch", factory_id: fac.factory_id, authority: auth });
+	await f.runWorkers(run1.task_id, { builder: { status: "failure", summary: `Boom at ${secretPath}` } });
+	await f.open()({ action: "settle_run", factory_id: fac.factory_id, authority: auth });
+
+	// S3: pending restart reason names the failing node's message (not just "run outcome is failed") and scrubs path
+	const pendingView = f.open()({ action: "inspect", factory_id: fac.factory_id });
+	const pendingReason = pendingView.queue[0]?.pending_restart?.reason ?? "";
+	assert.match(pendingReason, /builder failed: Boom at \[redacted-path\]/);
+	assert.equal(pendingReason.includes(secretPath), false);
+
+	// Launch run 2 and fail it to trigger exhaustion -> exhausted reason also derived & scrubbed
+	const run2 = await f.open()({ action: "launch", factory_id: fac.factory_id, authority: auth });
+	await f.runWorkers(run2.task_id, { builder: { status: "failure", summary: `Exhausted at ${secretPath}` } });
+	const settled2 = await f.open()({ action: "settle_run", factory_id: fac.factory_id, authority: auth });
+	assert.match(settled2.restart_exhausted?.reason ?? "", /builder failed: Exhausted at \[redacted-path\]/);
+	assert.equal((settled2.restart_exhausted?.reason ?? "").includes(secretPath), false);
+
+	const receipt = f.open()({ action: "receipt", factory_id: fac.factory_id, reference: "rsn-1" });
+	assert.match(receipt.runs?.[1]?.restart?.reason ?? "", /builder failed: Boom at \[redacted-path\]/);
+	assert.equal((receipt.runs?.[1]?.restart?.reason ?? "").includes(secretPath), false);
+
+	// N1 & N3: even if a raw path sits directly in factory_restarts.reason, viewer queue, receipt, and inspect all scrub it
+	const f2 = restartFixture(t);
+	const fac2 = f2.publish("fr05-n1-scrub", { ...f2.draft, restart: true });
+	const auth2 = f2.makeAuthority();
+	f2.open()({ action: "resume", factory_id: fac2.factory_id, authority: auth2 });
+	const inp2 = f2.open()({ action: "submit", factory_id: fac2.factory_id, reference: "sc-1", brief: "Work", authority: auth2 });
+	const r1 = await f2.open()({ action: "launch", factory_id: fac2.factory_id, authority: auth2 });
+	await f2.runWorkers(r1.task_id, { builder: { status: "failure", summary: "fail" } });
+	await f2.open()({ action: "settle_run", factory_id: fac2.factory_id, authority: auth2 });
+
+	const rawDbPath = join(f2.root, "leaked", "secret.txt");
+	const db = new DatabaseSync(f2.dbPath);
+	const orig = db.prepare("SELECT * FROM factory_restarts WHERE input_id = ?").get(inp2.input_id) as StoredRestart;
+	const poisoned = buildRestartRow({
+		restart_id: orig.restart_id,
+		factory_id: orig.factory_id,
+		input_id: orig.input_id,
+		from_attempt_id: orig.from_attempt_id,
+		restart_seq: orig.restart_seq,
+		max_restarts: orig.max_restarts,
+		trigger: orig.trigger,
+		reason: `leak at ${rawDbPath}`,
+		state: orig.state,
+		launched_attempt_id: orig.launched_attempt_id,
+		created_at: orig.created_at,
+		updated_at: orig.updated_at,
+	});
+	db.prepare("UPDATE factory_restarts SET reason = ?, record_digest = ? WHERE restart_id = ?")
+		.run(poisoned.reason, poisoned.record_digest, poisoned.restart_id);
+	db.close();
+
+	const v2 = f2.open()({ action: "inspect", factory_id: fac2.factory_id });
+	const rec2 = f2.open()({ action: "receipt", factory_id: fac2.factory_id, reference: "sc-1" });
+	const vq2 = queueSnapshot(v2, fac2.factory_id, "all", [f2.root, f2.cwd]);
+	const vr2 = receiptSnapshot(rec2, fac2.factory_id, v2.attempts[0], [f2.root, f2.cwd]);
+	const vi2 = publicInspect(v2, fac2.factory_id, undefined, [f2.root, f2.cwd]) as any;
+
+	assert.equal(vq2.entries[0]?.pending_restart?.reason.includes(rawDbPath), false, "queue must scrub path");
+	assert.match(vq2.entries[0]?.pending_restart?.reason ?? "", /\[redacted-path\]/);
+	assert.equal(vr2.pending_restart?.reason.includes(rawDbPath), false, "receipt pending_restart must scrub path");
+	assert.equal(vr2.restarts?.[0]?.reason.includes(rawDbPath), false, "receipt restarts must scrub path");
+	const viAdm = vi2.operation_evidence.admission.items.find((i: any) => i.input_id === inp2.input_id);
+	assert.equal(viAdm.pending_restart.reason.includes(rawDbPath), false, "viewer inspect must scrub path");
+	assert.match(viAdm.pending_restart.reason, /\[redacted-path\]/);
+	assert.equal(inp.input_id.length > 0, true);
+});
+
+test("fr-05 fix S5: called-off restart is marked in queue table, queue JSON, and viewer disposition text", async t => {
+	const f = restartFixture(t);
+	const fac = f.publish("fr05-called-off", { ...f.draft, restart: true });
+	const auth = f.makeAuthority();
+	f.open()({ action: "resume", factory_id: fac.factory_id, authority: auth });
+	const inp = f.open()({ action: "submit", factory_id: fac.factory_id, reference: "co-1", brief: "Work", authority: auth });
+	const run1 = await f.open()({ action: "launch", factory_id: fac.factory_id, authority: auth });
+	await f.runWorkers(run1.task_id, { builder: { status: "failure", summary: "Boom" } });
+	await f.open()({ action: "settle_run", factory_id: fac.factory_id, authority: auth });
+	await f.open()({ action: "discard", factory_id: fac.factory_id, input_id: inp.input_id, authority: auth, confirm: async () => true });
+
+	const view = f.open()({ action: "inspect", factory_id: fac.factory_id });
+	const qView = buildQueueView(view, false);
+	assert.equal(qView.inputs[0]?.restart_called_off, true);
+	const qText = formatQueueTable(qView);
+	assert.match(qText, /settled \(restart called off\)/);
+
+	const vQueue = queueSnapshot(view, fac.factory_id, "all", [f.root, f.cwd]);
+	assert.equal(vQueue.entries[0]?.restart_called_off, true);
+	assert.match(vQueue.entries[0]?.disposition_explanation ?? "", /called off/i);
+
+	const rec = f.open()({ action: "receipt", factory_id: fac.factory_id, reference: "co-1" });
+	assert.equal(rec.restart_called_off, true);
+	const vRec = receiptSnapshot(rec, fac.factory_id, view.attempts[0], [f.root, f.cwd]);
+	assert.equal(vRec.restart_called_off, true);
+	assert.match(vRec.disposition_explanation, /called off/i);
+
+	const vInsp = publicInspect(view, fac.factory_id, undefined, [f.root, f.cwd]) as any;
+	const vAdm = vInsp.operation_evidence.admission.items.find((i: any) => i.input_id === inp.input_id);
+	assert.equal(vAdm.restart_called_off, true);
+	assert.match(vAdm.disposition_explanation, /called off/i);
+});
+
+test("fr-05 fix S6: damaged earlier attempt shows evidence unavailable on receipt while intact latest attempt stays readable", async t => {
+	const f = restartFixture(t);
+	const fac = f.publish("fr05-s6", { ...f.draft, restart: true });
+	const auth = f.makeAuthority();
+	f.open()({ action: "resume", factory_id: fac.factory_id, authority: auth });
+	f.open()({ action: "submit", factory_id: fac.factory_id, reference: "s6-1", brief: "Work", authority: auth });
+	const run1 = await f.open()({ action: "launch", factory_id: fac.factory_id, authority: auth });
+	await f.runWorkers(run1.task_id, { builder: { status: "failure", summary: "First" } });
+	await f.open()({ action: "settle_run", factory_id: fac.factory_id, authority: auth });
+	const run2 = await f.open()({ action: "launch", factory_id: fac.factory_id, authority: auth });
+	await f.runWorkers(run2.task_id, { builder: { status: "success", summary: "Second ok" } });
+	await f.open()({ action: "settle_run", factory_id: fac.factory_id, authority: auth });
+
+	// Damage attempt 1's record_digest
+	const db = new DatabaseSync(f.dbPath);
+	db.prepare("UPDATE factory_attempts SET record_digest = 'bad-digest' WHERE attempt_id = ?").run(run1.attempt_id);
+	db.close();
+
+	const rec = f.open()({ action: "receipt", factory_id: fac.factory_id, reference: "s6-1" });
+	assert.equal(rec.attempt?.attempt_id, run2.attempt_id);
+	assert.equal(rec.runs?.length, 2);
+	assert.equal(rec.runs?.[0]?.attempt_id, run1.attempt_id);
+	assert.equal(rec.runs?.[0]?.state, "evidence unavailable");
+	assert.equal(rec.runs?.[0]?.evidence, "unavailable");
+	assert.equal(rec.runs?.[1]?.attempt_id, run2.attempt_id);
+	assert.equal(rec.runs?.[1]?.state, "settled");
+
+	// Damaging the latest attempt still fails closed
+	const db2 = new DatabaseSync(f.dbPath);
+	db2.prepare("UPDATE factory_attempts SET record_digest = 'bad-digest-2' WHERE attempt_id = ?").run(run2.attempt_id);
+	db2.close();
+	assert.throws(() => f.open()({ action: "receipt", factory_id: fac.factory_id, reference: "s6-1" }), /mismatch/i);
+});
+
+test("fr-05 fix N3: discard winning after launch preflight prevents reservation and launches nothing", async t => {
+	const f = restartFixture(t);
+	const fac = f.publish("fr05-race-discard", { ...f.draft, restart: true });
+	const auth = f.makeAuthority();
+	f.open()({ action: "resume", factory_id: fac.factory_id, authority: auth });
+	const inp = f.open()({ action: "submit", factory_id: fac.factory_id, reference: "rd-1", brief: "Work", authority: auth });
+	const run1 = await f.open()({ action: "launch", factory_id: fac.factory_id, authority: auth });
+	await f.runWorkers(run1.task_id, { builder: { status: "failure", summary: "Boom" } });
+	await f.open()({ action: "settle_run", factory_id: fac.factory_id, authority: auth });
+
+	// Intercept launchFromDefinition (runs right after launch preflight, before reservation BEGIN IMMEDIATE)
+	// and commit discard so discard wins the race.
+	const origLaunchFromDef = f.service.launchFromDefinition.bind(f.service);
+	let discardRan = false;
+	const racingService = Object.assign(Object.create(Object.getPrototypeOf(f.service)), f.service, {
+		launchFromDefinition: async (params: Parameters<typeof origLaunchFromDef>[0]) => {
+			if (!discardRan) {
+				discardRan = true;
+				await f.open()({
+					action: "discard",
+					factory_id: fac.factory_id,
+					input_id: inp.input_id,
+					authority: auth,
+					confirm: async () => true,
+				});
+			}
+			return origLaunchFromDef(params);
+		},
+	});
+	const racingOps = factoryOperations(f.dbPath, racingService, { coordinationPath: f.coordinationPath });
+	await assert.rejects(
+		() => racingOps({ action: "launch", factory_id: fac.factory_id, authority: auth }),
+		/no longer eligible|no longer available|FIFO head changed|Pending restart/i,
+	);
+	assert.equal(discardRan, true);
+	const db = new DatabaseSync(f.dbPath, { readOnly: true });
+	const row = db.prepare("SELECT state, launched_attempt_id FROM factory_restarts WHERE input_id = ?").get(inp.input_id) as { state: string; launched_attempt_id: string | null };
+	const attemptCount = (db.prepare("SELECT COUNT(*) AS n FROM factory_attempts WHERE input_id = ?").get(inp.input_id) as { n: number }).n;
+	db.close();
+	assert.equal(row.state, "discarded");
+	assert.equal(row.launched_attempt_id, null);
+	assert.equal(attemptCount, 1, "no second attempt should be reserved after discard wins");
 });

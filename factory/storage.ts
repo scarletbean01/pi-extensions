@@ -483,6 +483,8 @@ export interface ReceiptRunView {
 		from_attempt_id: string;
 		from_task_id?: string;
 	};
+	evidence?: "unavailable";
+	evidence_error?: string;
 }
 
 export interface RestartExhaustedInfo {
@@ -493,7 +495,7 @@ export interface RestartExhaustedInfo {
 }
 
 export interface AttentionItem {
-	kind: "failed_run" | "uncertain" | "intervention" | "constraint_proposal" | "report_notice" | "pending_restart";
+	kind: "failed_run" | "uncertain" | "intervention" | "constraint_proposal" | "report_notice" | "pending_restart" | "restart_exhausted";
 	attempt_id?: string;
 	input_id?: string;
 	task_id?: string;
@@ -502,6 +504,7 @@ export interface AttentionItem {
 	request_state?: "awaiting_answer" | "awaiting_consumption" | "uncertain";
 	restart_id?: string;
 	restart_seq?: number;
+	used_restarts?: number;
 	max_restarts?: number;
 	remaining_restarts?: number;
 	trigger?: RestartTrigger;
@@ -531,6 +534,7 @@ export interface InputReceipt {
 	deletion?: FactoryDeletionInfo;
 	has_pending_restart?: boolean;
 	pending_restart?: PendingRestartView;
+	restart_called_off?: boolean;
 	restarts?: RestartRecordView[];
 	runs?: ReceiptRunView[];
 	attempt?: AttemptSummary;

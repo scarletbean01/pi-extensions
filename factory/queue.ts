@@ -85,6 +85,7 @@ export interface QueueRowView {
 	uncertainty: string[] | null;
 	has_pending_restart?: boolean;
 	pending_restart?: PendingRestartView;
+	restart_called_off?: boolean;
 }
 
 export interface QueueView {
@@ -164,6 +165,7 @@ export function buildQueueView(view: Inspection, openOnly = false): QueueView {
 			uncertainty: attempt?.uncertainty?.length ? [...attempt.uncertainty] : null,
 			...(item.has_pending_restart ? { has_pending_restart: true } : {}),
 			...(item.pending_restart ? { pending_restart: item.pending_restart } : {}),
+			...(item.restart_called_off ? { restart_called_off: true } : {}),
 		};
 	});
 	const rows = openOnly ? allRows.filter(isOpenQueueRow) : allRows;
@@ -251,7 +253,9 @@ export function formatQueueTable(q: QueueView): string {
 				? (row.pending_restart
 					? `${row.disposition} (restart ${row.pending_restart.restart_seq}/${row.pending_restart.max_restarts}, ${row.pending_restart.remaining_restarts} left)`
 					: `${row.disposition} (restart pending)`)
-				: row.disposition,
+				: row.restart_called_off
+					? `${row.disposition} (restart called off)`
+					: row.disposition,
 			row.attempt_state ? `${row.attempt_state}${row.earlier_attempts > 0 ? ` (+${row.earlier_attempts} prior)` : ""}` : "-",
 			row.run_outcome ?? "-",
 			row.short_task_id ?? "-",

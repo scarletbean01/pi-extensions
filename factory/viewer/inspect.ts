@@ -4,7 +4,7 @@ import { extensionShortName, NPM_PACKAGE_NAME } from "../../bootstrap/bootstrap-
 import { resolveDelegateAuth } from "../../bootstrap/delegate-auth.ts";
 import { requiredChecksOf } from "../../bootstrap/evidence.ts";
 import { inboundEdgesOf } from "../../bootstrap/session-store.ts";
-import { deletionMarkerFields, sanitizeOperatorText } from "./sanitize.ts";
+import { deletionMarkerFields, sanitizeOperatorText, sanitizePendingRestart } from "./sanitize.ts";
 
 export type TypedAbsence = "no records" | "not applicable" | "evidence unavailable";
 
@@ -78,7 +78,11 @@ export const DISPOSITION_EXPLANATIONS: Record<InputDisposition, string> = {
 
 export function formatDispositionExplanation(
 	disposition: InputDisposition,
-	options?: { has_pending_restart?: boolean; pending_restart?: Pick<PendingRestartView, "restart_seq" | "max_restarts" | "remaining_restarts" | "trigger"> },
+	options?: {
+		has_pending_restart?: boolean;
+		pending_restart?: Pick<PendingRestartView, "restart_seq" | "max_restarts" | "remaining_restarts" | "trigger">;
+		restart_called_off?: boolean;
+	},
 ): string {
 	if (disposition === "settled" && (options?.has_pending_restart || options?.pending_restart)) {
 		const p = options.pending_restart;
@@ -87,6 +91,9 @@ export function formatDispositionExplanation(
 			return `Pending restart ${p.restart_seq} of ${p.max_restarts} (${p.remaining_restarts} remaining); previous run ended ${triggerLabel}.`;
 		}
 		return "Pending restart; another run will launch automatically.";
+	}
+	if (disposition === "settled" && options?.restart_called_off) {
+		return "Settled; pending restart called off by operator.";
 	}
 	return DISPOSITION_EXPLANATIONS[disposition];
 }
@@ -101,6 +108,11 @@ const ATTENTION_META: Record<AttentionItem["kind"], { label: string; detailView:
 		label: "Pending restart",
 		detailView: "queue",
 		explanation: "A failed or blocked run is waiting to restart automatically; call it off with /factory discard in Pi if no longer wanted.",
+	},
+	restart_exhausted: {
+		label: "Restart limit used up",
+		detailView: "queue",
+		explanation: "The input reached its automatic restart limit and settled without restarting.",
 	},
 	uncertain: {
 		label: "Uncertain evidence",
@@ -292,6 +304,7 @@ export function summarizeAttention(value: Inspection, factoryId: string) {
 				...(item.request_state ? { request_state: item.request_state } : {}),
 				...(item.restart_id ? { restart_id: item.restart_id } : {}),
 				...(item.restart_seq !== undefined ? { restart_seq: item.restart_seq } : {}),
+				...(item.used_restarts !== undefined ? { used_restarts: item.used_restarts } : {}),
 				...(item.max_restarts !== undefined ? { max_restarts: item.max_restarts } : {}),
 				...(item.remaining_restarts !== undefined ? { remaining_restarts: item.remaining_restarts } : {}),
 				...(item.trigger ? { trigger: item.trigger } : {}),
@@ -685,6 +698,7 @@ function summarizeOperationEvidence(
 	capacity: ReturnType<typeof summarizeCapacity>,
 	queueHead: ReturnType<typeof headSummary>,
 	attention: ReturnType<typeof summarizeAttention>,
+	blockedPaths: readonly string[] = [],
 ) {
 	const encodedId = encodeURIComponent(factoryId);
 	const queueUrl = `/api/factories/${encodedId}/queue`;
@@ -781,19 +795,23 @@ function summarizeOperationEvidence(
 			detail_url: queueUrl,
 		};
 
-	const admissionItems = value.queue.map(q => ({
-		input_id: q.input_id,
-		reference: q.reference,
-		queue_position: q.queue_position,
-		bound_version: q.bound_version,
-		disposition: q.disposition,
-		disposition_explanation: formatDispositionExplanation(q.disposition, q),
-		...(q.has_pending_restart ? { has_pending_restart: true } : {}),
-		...(q.pending_restart ? { pending_restart: q.pending_restart } : {}),
-		accepted_at: q.accepted_at,
-		detail_view: "receipts" as const,
-		detail_url: `/api/factories/${encodedId}/receipts?reference=${encodeURIComponent(q.reference)}`,
-	}));
+	const admissionItems = value.queue.map(q => {
+		const pendingRestart = sanitizePendingRestart(q.pending_restart, blockedPaths);
+		return {
+			input_id: q.input_id,
+			reference: q.reference,
+			queue_position: q.queue_position,
+			bound_version: q.bound_version,
+			disposition: q.disposition,
+			disposition_explanation: formatDispositionExplanation(q.disposition, q),
+			...(q.has_pending_restart ? { has_pending_restart: true } : {}),
+			...(pendingRestart ? { pending_restart: pendingRestart } : {}),
+			...(q.restart_called_off ? { restart_called_off: true } : {}),
+			accepted_at: q.accepted_at,
+			detail_view: "receipts" as const,
+			detail_url: `/api/factories/${encodedId}/receipts?reference=${encodeURIComponent(q.reference)}`,
+		};
+	});
 	const admission = admissionItems.length > 0
 		? {
 			count: admissionItems.length,
@@ -1007,7 +1025,7 @@ export function publicInspect(
 			? `Current version ${value.factory.current_version} definition record is damaged or unreadable.`
 			: `Current published definition version is ${value.factory.current_version}.`,
 	};
-	const operationEvidence = summarizeOperationEvidence(value, factoryId, versionRecords, capacity, queueHead, attention);
+	const operationEvidence = summarizeOperationEvidence(value, factoryId, versionRecords, capacity, queueHead, attention, blockedPaths);
 	const safeName = sanitizeOperatorText(value.factory.name, 128, blockedPaths);
 	return {
 		factory_id: factoryId,

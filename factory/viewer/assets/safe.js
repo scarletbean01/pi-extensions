@@ -663,6 +663,8 @@
     attention_failed_run_reason: "A launch or run failed, or its wrap-up could not finish cleanly.",
     attention_pending_restart: (seq, max, rem) => (seq && max ? `Restart ${seq} of ${max} is pending (${rem} remaining)` : "A restart is pending"),
     attention_pending_restart_reason: "This input will launch again automatically. Call it off in the managing Pi session if you no longer want it.",
+    attention_restart_exhausted: (used, max) => (used != null && max != null ? `Restart limit used up (${used}/${max})` : "Restart limit used up"),
+    attention_restart_exhausted_reason: "This input used all of its automatic restarts and settled without restarting. Review the receipt in the managing Pi session.",
     attention_result_failed: (p1) => `A recent run failed: ${p1}`,
     attention_result_partial: (p1) => `A recent run partly failed: ${p1}`,
     attention_result_reason: "This run settled without a clean result.",
@@ -695,6 +697,7 @@
     attention_cmd_queue: (p1) => `/factory queue ${p1} --all`,
     attention_cmd_discard: (p1, p2) => `/factory discard ${p1} ${p2}`,
     pending_restart_badge: (seq, max, rem) => (seq && max ? `Pending restart ${seq}/${max} (${rem} remaining)` : "Pending restart"),
+    restart_called_off_badge: "Restart called off",
     receipt_runs: "Runs",
     receipt_restarts: "Restarts",
     receipt_run_number: "Run #",
@@ -2067,6 +2070,7 @@
     const failedRuns = [];
     const results = [];
     const pendingRestarts = [];
+    const restartExhausted = [];
     const unconfirmedRequests = [];
     let unconfirmed = Boolean(live && live.state === "uncertain");
     if (q) {
@@ -2124,6 +2128,23 @@
             ...ids,
           });
         }
+        else if (item.kind === "restart_exhausted") {
+          if (stillRelevant(ids.inputId)) {
+            const entry = entryByInput.get(ids.inputId);
+            restartExhausted.push({
+              key: `restart_exhausted:${ids.attemptId || ids.inputId || index}`,
+              tier: "notice",
+              source: "restart_exhausted",
+              view: "work",
+              reference: attentionText(entry?.reference),
+              linkReference: attentionText(entry?.reference),
+              usedRestarts: typeof item.used_restarts === "number" ? item.used_restarts : null,
+              maxRestarts: typeof item.max_restarts === "number" ? item.max_restarts : null,
+              trigger: attentionText(item.trigger),
+              ...ids,
+            });
+          }
+        }
         else if (item.kind === "failed_run") { if (stillRelevant(ids.inputId)) failedRuns.push({ key: `failed:${ids.attemptId || ids.inputId || index}`, tier: "failure", source: "failed_run", view: "work", linkReference: attentionText(entryByInput.get(ids.inputId)?.reference), ...ids }); }
         else unconfirmed = true;
       });
@@ -2136,7 +2157,7 @@
       }
     }
     const notices = unconfirmed ? [{ key: "notice:uncertain", tier: "notice", source: "uncertain", view: "work" }] : [];
-    const ordered = [...blocked, ...requests, ...proposals, ...failedRuns, ...results, ...pendingRestarts, ...unconfirmedRequests, ...notices];
+    const ordered = [...blocked, ...requests, ...proposals, ...failedRuns, ...results, ...pendingRestarts, ...restartExhausted, ...unconfirmedRequests, ...notices];
     return { deleted: false, readable: q !== null, total: ordered.length, items: ordered.slice(0, ATTENTION_ITEM_CAP) };
   }
 
@@ -2202,6 +2223,10 @@
       case "pending_restart": {
         const id = token(item.inputId);
         return { command: id ? T.attention_cmd_discard(factoryId, id) : T.attention_cmd_inspect(factoryId), noSingleCommand: false };
+      }
+      case "restart_exhausted": {
+        const ref = token(item.reference);
+        return { command: ref ? T.attention_cmd_receipt(factoryId, ref) : T.attention_cmd_inspect(factoryId), noSingleCommand: false };
       }
       case "result": {
         const ref = token(item.reference);

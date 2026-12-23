@@ -2,7 +2,7 @@ import { isInputFinal } from "../../bootstrap/factory-records.ts";
 import { deriveRunOutcome } from "../queue.ts";
 import type { AttemptSummary, InputReceipt, Inspection, PendingRestartView, ReceiptRunView, RestartRecordView } from "../operations.ts";
 import { formatDispositionExplanation, headSummary, summarizeAttention, type TypedAbsence } from "./inspect.ts";
-import { deletionMarkerFields, sanitizeOperatorText } from "./sanitize.ts";
+import { deletionMarkerFields, sanitizeOperatorText, sanitizePendingRestart } from "./sanitize.ts";
 
 export type QueueFilter = "open" | "all";
 
@@ -76,17 +76,6 @@ export function unavailableQueueSnapshot(factoryId: string) {
 	};
 }
 
-function sanitizePendingRestart(
-	pending: PendingRestartView | undefined,
-	blockedPaths: readonly string[],
-): PendingRestartView | undefined {
-	if (!pending) return undefined;
-	return {
-		...pending,
-		reason: sanitizeOperatorText(pending.reason, 512, blockedPaths),
-	};
-}
-
 function sanitizeRestartRecords(
 	restarts: readonly RestartRecordView[] | undefined,
 	blockedPaths: readonly string[],
@@ -146,6 +135,7 @@ export function queueSnapshot(
 			disposition_explanation: formatDispositionExplanation(entry.disposition, entry),
 			...(entry.has_pending_restart ? { has_pending_restart: true } : {}),
 			...(pendingRestart ? { pending_restart: pendingRestart } : {}),
+			...(entry.restart_called_off ? { restart_called_off: true } : {}),
 			is_final: isFinal,
 			uncertain,
 			accepted_at: entry.accepted_at,
@@ -257,6 +247,7 @@ export function receiptSnapshot(
 	const pendingRestart = sanitizePendingRestart(receipt.pending_restart, blockedPaths);
 	const restarts = sanitizeRestartRecords(receipt.restarts, blockedPaths);
 	const runs = sanitizeReceiptRuns(receipt.runs, blockedPaths);
+	const restartCalledOff = receipt.restart_called_off ?? (!receipt.has_pending_restart && Boolean(restarts?.some(r => r.state === "discarded")));
 	return {
 		type: "receipt" as const,
 		is_run_report: false as const,
@@ -273,9 +264,10 @@ export function receiptSnapshot(
 			explanation: "Current factory version could not be verified; receipt bound version is shown independently.",
 		},
 		disposition: receipt.disposition,
-		disposition_explanation: formatDispositionExplanation(receipt.disposition, receipt),
+		disposition_explanation: formatDispositionExplanation(receipt.disposition, { ...receipt, restart_called_off: restartCalledOff }),
 		...(receipt.has_pending_restart ? { has_pending_restart: true } : {}),
 		...(pendingRestart ? { pending_restart: pendingRestart } : {}),
+		...(restartCalledOff ? { restart_called_off: true } : {}),
 		...(restarts ? { restarts } : {}),
 		...(runs ? { runs } : {}),
 		attempt: projectReceiptAttempt(receipt, inspectedAttempt),

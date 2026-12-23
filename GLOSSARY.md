@@ -71,7 +71,7 @@ One try to start a run for a factory input. It can end before any node is allowe
 _Avoid_: Node attempt, run retry
 
 **Restart**:
-A new **Run** that the factory launches on its own after a **Launch attempt** failed before release, or after a settled run ended failed or blocked. It runs the whole plan again, knowing what the previous run reported, and works on the checkout as that run left it.
+A new **Run** that the factory launches on its own after a **Launch attempt** failed before release, or after a settled run ended failed or blocked. It runs the whole plan again, knowing what the previous run reported, and works on the checkout as that run left it. Calling off a pending **Restart** with `/factory discard` keeps the earlier runs' records and the input's `settled` disposition intact.
 _Avoid_: Retry (the manual relaunch of an attempt that never released), resume (no earlier node results are reused), revision (inside one run)
 
 **Capacity hold**:
@@ -251,7 +251,7 @@ A software factory a person has permanently retired. It leaves the default listi
 _Avoid_: Purged factory, stopped factory, archived factory
 
 **Discarded input**:
-An accepted input whose receipt is retained permanently but which is removed from launch eligibility after direct human confirmation and commit-time revalidation; calling off a pending **Restart** uses the same command and keeps earlier runs' records and the settled disposition intact.
+An accepted input whose receipt is retained permanently but which is removed from launch eligibility after direct human confirmation and commit-time revalidation.
 _Avoid_: Deleted input, cancelled run
 
 **Execution handle**:

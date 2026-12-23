@@ -60,7 +60,7 @@ export interface BuildPreviousRunReportParams {
 }
 
 export type BuildPreviousRunReportResult =
-	| { ok: true; report: PreviousRunReport }
+	| { ok: true; report: PreviousRunReport; reason: string }
 	| { ok: false; reason: string };
 
 interface RenderBudgets {
@@ -566,6 +566,7 @@ export function buildPreviousRunReport(params: BuildPreviousRunReportParams): Bu
 
 		const matcher = buildRunArtifactMatcher(nodeOrder, resolved);
 		const rawReason = deriveRestartReason(outcome, observedReason, nodeOrder, resolved.observations);
+		const scrubbedReason = sanitizeSingleLine(rawReason, FULL_BUDGETS.reasonMaxChars, resolved.runBlockedPaths, matcher).text || `run outcome is ${outcome}`;
 		const rendered = renderPrioritizedReport({
 			fromTaskId,
 			fromAttemptId,
@@ -580,6 +581,7 @@ export function buildPreviousRunReport(params: BuildPreviousRunReportParams): Bu
 		});
 		return {
 			ok: true,
+			reason: scrubbedReason,
 			report: {
 				restart_id: restartId,
 				restart_seq: restartSeq,

@@ -646,11 +646,13 @@ export default function (pi: ExtensionAPI) {
 				alerts.add(`${item.proposal_id ? `Constraint proposal ${item.proposal_id}` : "Constraint proposals"}: ${item.reason}`);
 			} else if (item.kind === "pending_restart") {
 				alerts.add(`Pending restart${item.task_id ? ` (from ${item.task_id})` : ""}: ${item.reason}`);
+			} else if (item.kind === "restart_exhausted") {
+				alerts.add(`Restart limit used up${item.task_id ? ` (${item.task_id})` : ""}: ${item.reason}`);
 			} else if (item.kind !== "intervention") {
 				const label = item.kind === "failed_run"
 					? "Failed run"
 					: item.kind === "report_notice"
-						? (/^(Restart |Previous run report)/.test(item.reason) ? "Restart notice" : "Node counts unavailable")
+						? "Report notice"
 						: "Uncertain evidence";
 				alerts.add(`${label}${item.task_id ? ` ${item.task_id}` : ""}: ${item.reason}`);
 			}
@@ -715,19 +717,6 @@ export default function (pi: ExtensionAPI) {
 					assertProjectTrusted(watch.ctx, piAgentDir(env, home), projectCwd);
 				},
 				onInspection: view => showFactory(watch, factoryId, view),
-				onSettle: settled => {
-					if (watchedFactories.get(factoryId) !== watch) return;
-					if (settled.restart_pending) {
-						const r = settled.restart_pending;
-						const remaining = Math.max(0, r.max_restarts - r.restart_seq + 1);
-						watch.ctx.ui.notify(`Factory ${factoryId}: restart ${r.restart_seq}/${r.max_restarts} pending (${remaining} remaining, trigger: ${r.trigger}).`, "info");
-					} else if (settled.restart_exhausted) {
-						const ex = settled.restart_exhausted;
-						watch.ctx.ui.notify(`Factory ${factoryId}: restart limit used up (${ex.used_restarts}/${ex.max_restarts}) after ${ex.trigger === "run_blocked" ? "blocked" : "failed"} run (${ex.reason}); input settled without restarting.`, "warning");
-					} else if (settled.restart_unavailable_reason) {
-						watch.ctx.ui.notify(`Factory ${factoryId}: restart skipped because previous run report is unavailable (${settled.restart_unavailable_reason}).`, "warning");
-					}
-				},
 				onLaunch: async launched => {
 					if (watchedFactories.get(factoryId) !== watch) return;
 					if (launched.restart) {

@@ -3277,6 +3277,7 @@ function attentionHeadline(item) {
   }
   if (item.source === "proposal") return T.attention_proposal;
   if (item.source === "pending_restart") return T.attention_pending_restart(item.restartSeq, item.maxRestarts, item.remainingRestarts);
+  if (item.source === "restart_exhausted") return T.attention_restart_exhausted(item.usedRestarts, item.maxRestarts);
   if (item.source === "failed_run") return T.attention_failed_run;
   if (item.source === "result") return (item.outcome === "partial" ? T.attention_result_partial : T.attention_result_failed)(item.reference || item.inputId || T.unknown_3);
   return T.attention_notice;
@@ -3295,6 +3296,7 @@ function attentionReason(item) {
   }
   if (item.source === "proposal") return T.attention_proposal_reason;
   if (item.source === "pending_restart") return T.attention_pending_restart_reason;
+  if (item.source === "restart_exhausted") return T.attention_restart_exhausted_reason;
   if (item.source === "failed_run") return T.attention_failed_run_reason;
   if (item.source === "result") return T.attention_result_reason;
   return T.attention_notice_reason;
@@ -4206,6 +4208,8 @@ function queueEvidenceTable(rows, activeFilter, data) {
       if (r.has_pending_restart) {
         const pr = r.pending_restart;
         dispNode.append(el("div", T.pending_restart_badge(pr?.restart_seq, pr?.max_restarts, pr?.remaining_restarts), { class: "grey-text text-darken-4" }));
+      } else if (r.restart_called_off) {
+        dispNode.append(el("div", T.restart_called_off_badge, { class: "grey-text text-darken-4" }));
       }
       const verif = resolveBooleanVerification(r.uncertain);
       return [
