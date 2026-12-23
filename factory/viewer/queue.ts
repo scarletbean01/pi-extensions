@@ -247,7 +247,12 @@ export function receiptSnapshot(
 	const pendingRestart = sanitizePendingRestart(receipt.pending_restart, blockedPaths);
 	const restarts = sanitizeRestartRecords(receipt.restarts, blockedPaths);
 	const runs = sanitizeReceiptRuns(receipt.runs, blockedPaths);
-	const restartCalledOff = receipt.restart_called_off ?? (!receipt.has_pending_restart && Boolean(restarts?.some(r => r.state === "discarded")));
+	const latestAttemptId = receipt.attempt?.attempt_id ?? receipt.runs?.[receipt.runs.length - 1]?.attempt_id;
+	const restartCalledOff = receipt.restart_called_off ?? (
+		!receipt.has_pending_restart
+		&& latestAttemptId !== undefined
+		&& Boolean(restarts?.some(r => r.state === "discarded" && r.from_attempt_id === latestAttemptId))
+	);
 	return {
 		type: "receipt" as const,
 		is_run_report: false as const,
