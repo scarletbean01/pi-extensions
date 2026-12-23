@@ -495,7 +495,7 @@ export interface RestartExhaustedInfo {
 }
 
 export interface AttentionItem {
-	kind: "failed_run" | "uncertain" | "intervention" | "constraint_proposal" | "report_notice" | "pending_restart" | "restart_exhausted";
+	kind: "failed_run" | "uncertain" | "intervention" | "constraint_proposal" | "report_notice" | "pending_restart" | "restart_exhausted" | "restart_skipped";
 	attempt_id?: string;
 	input_id?: string;
 	task_id?: string;
@@ -508,6 +508,8 @@ export interface AttentionItem {
 	max_restarts?: number;
 	remaining_restarts?: number;
 	trigger?: RestartTrigger;
+	skip_action?: "retry" | "receipt";
+	stopped?: boolean;
 	reason: string;
 }
 
@@ -839,8 +841,7 @@ export const FACTORY_INPUT_OUTCOMES_TABLE_SQL = `
  * Written inside the same transaction that settles a failed or blocked run (as `pending`),
  * and transitioned to `launched` inside the reservation transaction of the restarted run.
  */
-export const FACTORY_RESTARTS_TABLE_SQL = `
-	CREATE TABLE IF NOT EXISTS factory_restarts (
+const FACTORY_RESTARTS_BODY_SQL = `
 		restart_id TEXT PRIMARY KEY NOT NULL,
 		factory_id TEXT NOT NULL REFERENCES factories(factory_id),
 		input_id TEXT NOT NULL REFERENCES factory_inputs(input_id),
@@ -854,12 +855,18 @@ export const FACTORY_RESTARTS_TABLE_SQL = `
 		created_at TEXT NOT NULL,
 		updated_at TEXT NOT NULL,
 		record_digest TEXT NOT NULL,
-		UNIQUE (factory_id, input_id, restart_seq)
-	) STRICT;
+		UNIQUE (factory_id, input_id, restart_seq)`;
+
+const FACTORY_RESTARTS_INDEXES_SQL = `
 	CREATE INDEX IF NOT EXISTS factory_restarts_by_input
 		ON factory_restarts (factory_id, input_id, restart_seq);
 	CREATE UNIQUE INDEX IF NOT EXISTS factory_restarts_one_pending_per_input
-		ON factory_restarts (factory_id, input_id) WHERE state = 'pending';
+		ON factory_restarts (factory_id, input_id) WHERE state = 'pending';`;
+
+export const FACTORY_RESTARTS_TABLE_SQL = `
+	CREATE TABLE IF NOT EXISTS factory_restarts (${FACTORY_RESTARTS_BODY_SQL}
+	) STRICT;
+${FACTORY_RESTARTS_INDEXES_SQL}
 `;
 
 /**
@@ -1312,21 +1319,7 @@ export function readFailure(error: unknown): unknown {
 
 function migrateRestartsTableToV17(db: DatabaseSync): void {
 	db.exec(`
-		CREATE TABLE factory_restarts_v17 (
-			restart_id TEXT PRIMARY KEY NOT NULL,
-			factory_id TEXT NOT NULL REFERENCES factories(factory_id),
-			input_id TEXT NOT NULL REFERENCES factory_inputs(input_id),
-			from_attempt_id TEXT NOT NULL UNIQUE REFERENCES factory_attempts(attempt_id),
-			restart_seq INTEGER NOT NULL CHECK (restart_seq >= ${RESTART_MIN_LIMIT} AND restart_seq <= ${RESTART_MAX_LIMIT}),
-			max_restarts INTEGER NOT NULL CHECK (max_restarts >= ${RESTART_MIN_LIMIT} AND max_restarts <= ${RESTART_MAX_LIMIT}),
-			trigger TEXT NOT NULL CHECK (trigger IN (${RESTART_TRIGGER_CHECK_SQL})),
-			reason TEXT NOT NULL,
-			state TEXT NOT NULL CHECK (state IN (${RESTART_STATE_CHECK_SQL})),
-			launched_attempt_id TEXT UNIQUE REFERENCES factory_attempts(attempt_id),
-			created_at TEXT NOT NULL,
-			updated_at TEXT NOT NULL,
-			record_digest TEXT NOT NULL,
-			UNIQUE (factory_id, input_id, restart_seq)
+		CREATE TABLE factory_restarts_v17 (${FACTORY_RESTARTS_BODY_SQL}
 		) STRICT;
 		INSERT INTO factory_restarts_v17 (
 			restart_id, factory_id, input_id, from_attempt_id, restart_seq, max_restarts,
@@ -1337,10 +1330,7 @@ function migrateRestartsTableToV17(db: DatabaseSync): void {
 		FROM factory_restarts;
 		DROP TABLE factory_restarts;
 		ALTER TABLE factory_restarts_v17 RENAME TO factory_restarts;
-		CREATE INDEX IF NOT EXISTS factory_restarts_by_input
-			ON factory_restarts (factory_id, input_id, restart_seq);
-		CREATE UNIQUE INDEX IF NOT EXISTS factory_restarts_one_pending_per_input
-			ON factory_restarts (factory_id, input_id) WHERE state = 'pending';
+${FACTORY_RESTARTS_INDEXES_SQL}
 		PRAGMA user_version = ${FACTORY_STORAGE_VERSION};
 	`);
 }
@@ -1821,10 +1811,66 @@ export function decodeStoredRestartRow(value: unknown): StoredRestart {
 	};
 }
 
-export function remainingRestartsFor(row: Pick<StoredRestart, "state" | "restart_seq" | "max_restarts">): number {
-	if (row.state === "discarded") return 0;
+export function remainingRestartsFor(
+	row: Pick<StoredRestart, "state" | "restart_seq" | "max_restarts">,
+	options?: { replaced?: boolean },
+): number {
+	if (row.state === "discarded") {
+		return options?.replaced ? Math.max(0, row.max_restarts - row.restart_seq) : 0;
+	}
 	if (row.state === "pending") return Math.max(0, row.max_restarts - row.restart_seq + 1);
 	return Math.max(0, row.max_restarts - row.restart_seq);
+}
+
+export interface ClassifiedRestartRows {
+	pendingRestartInputIds: Set<string>;
+	pendingRestartByInput: Map<string, StoredRestart>;
+	pendingNonReleaseRestartByInput: Map<string, StoredRestart>;
+	pendingRestartFromAttemptIds: Set<string>;
+	discardedRestartFromAttemptsByInput: Map<string, Set<string>>;
+	discardedNonReleaseAttemptIds: Set<string>;
+	restartedLinks: Map<string, string>;
+}
+
+export function classifyRestartRows(restartRows: readonly StoredRestart[]): ClassifiedRestartRows {
+	const pendingRestartInputIds = new Set<string>();
+	const pendingRestartByInput = new Map<string, StoredRestart>();
+	const pendingNonReleaseRestartByInput = new Map<string, StoredRestart>();
+	const pendingRestartFromAttemptIds = new Set<string>();
+	const discardedRestartFromAttemptsByInput = new Map<string, Set<string>>();
+	const discardedNonReleaseAttemptIds = new Set<string>();
+	const restartedLinks = new Map<string, string>();
+	for (const r of restartRows) {
+		if (r.state === "pending") {
+			pendingRestartInputIds.add(r.input_id);
+			pendingRestartByInput.set(r.input_id, r);
+			pendingRestartFromAttemptIds.add(r.from_attempt_id);
+			if (r.trigger === "launch_not_released") {
+				pendingNonReleaseRestartByInput.set(r.input_id, r);
+			}
+		} else if (r.state === "launched" && r.launched_attempt_id) {
+			restartedLinks.set(r.from_attempt_id, r.launched_attempt_id);
+		} else if (r.state === "discarded") {
+			let sources = discardedRestartFromAttemptsByInput.get(r.input_id);
+			if (!sources) {
+				sources = new Set<string>();
+				discardedRestartFromAttemptsByInput.set(r.input_id, sources);
+			}
+			sources.add(r.from_attempt_id);
+			if (r.trigger === "launch_not_released") {
+				discardedNonReleaseAttemptIds.add(r.from_attempt_id);
+			}
+		}
+	}
+	return {
+		pendingRestartInputIds,
+		pendingRestartByInput,
+		pendingNonReleaseRestartByInput,
+		pendingRestartFromAttemptIds,
+		discardedRestartFromAttemptsByInput,
+		discardedNonReleaseAttemptIds,
+		restartedLinks,
+	};
 }
 
 export function toPendingRestartView(row: StoredRestart, taskIdByAttempt?: ReadonlyMap<string, string>): PendingRestartView {
@@ -1843,7 +1889,11 @@ export function toPendingRestartView(row: StoredRestart, taskIdByAttempt?: Reado
 	};
 }
 
-export function toRestartRecordView(row: StoredRestart, taskIdByAttempt?: ReadonlyMap<string, string>): RestartRecordView {
+export function toRestartRecordView(
+	row: StoredRestart,
+	taskIdByAttempt?: ReadonlyMap<string, string>,
+	options?: { replaced?: boolean },
+): RestartRecordView {
 	const fromTaskId = taskIdByAttempt?.get(row.from_attempt_id);
 	const launchedTaskId = row.launched_attempt_id ? (taskIdByAttempt?.get(row.launched_attempt_id) ?? null) : null;
 	return {
@@ -1852,7 +1902,7 @@ export function toRestartRecordView(row: StoredRestart, taskIdByAttempt?: Readon
 		...(fromTaskId ? { from_task_id: fromTaskId } : {}),
 		restart_seq: row.restart_seq,
 		max_restarts: row.max_restarts,
-		remaining_restarts: remainingRestartsFor(row),
+		remaining_restarts: remainingRestartsFor(row, options),
 		trigger: row.trigger,
 		reason: row.reason,
 		state: row.state,
@@ -1910,16 +1960,6 @@ export function hasPendingRestartForInput(db: DatabaseSync, factoryId: string, i
 
 export function countRestartsForInput(db: DatabaseSync, factoryId: string, inputId: string, version: SchemaVer): number {
 	return selectRestartRowsForInput(db, factoryId, inputId, version).length;
-}
-
-export function selectRestartedLinks(db: DatabaseSync, factoryId: string, version: SchemaVer): Map<string, string> {
-	const links = new Map<string, string>();
-	for (const row of selectRestartRows(db, factoryId, version)) {
-		if (row.state === "launched" && row.launched_attempt_id) {
-			links.set(row.from_attempt_id, row.launched_attempt_id);
-		}
-	}
-	return links;
 }
 
 export function ensureRestartReportsTable(db: DatabaseSync): void {

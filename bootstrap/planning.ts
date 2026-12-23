@@ -1028,6 +1028,9 @@ export function preparePlan(
 	artifactValidation: "standalone" | "publication" | "defer" = "standalone",
 ): PreparedPlan {
 	if (process.platform === "win32") throw new Error("Bootstrap currently requires POSIX /bin/sh; Windows launching is not supported");
+	if (artifactValidation !== "publication" && request.restart !== undefined) {
+		throw new Error("restart applies only to factory definitions; direct runs and dry-run staging do not support restart.");
+	}
 	if (request.topology !== "chain" && request.topology !== "team" && request.topology !== "graph") throw new Error("Invalid topology");
 	if (request.cleanup !== undefined && request.cleanup !== "on_success" && request.cleanup !== "manual") {
 		throw new Error('cleanup must be "on_success" or "manual"');
@@ -1751,6 +1754,9 @@ export function stagePlan(
 	if (request.personas !== undefined) {
 		throw new Error('Inline "personas" are only supported on Factory drafts; direct runs and dry-run staging must use Persona files in .pi/agents/ or ~/.pi/agent/agents/.');
 	}
+	if (request.restart !== undefined) {
+		throw new Error("restart applies only to factory definitions; direct runs and dry-run staging do not support restart.");
+	}
 	pruneExpiredStagedPlans(deps.store.indexRoot, deps.now);
 	const { dry_run: _dryRun, plan_id: _planId, request_id: _requestId, ...cleanRequest } = request as GenerateRequest & { dry_run?: unknown; plan_id?: unknown };
 	const prepared = preparePlan(deps, cleanRequest as GenerateRequest, model, false, "standalone");
@@ -2303,6 +2309,9 @@ export function prepareDirectLaunch(
 	checkAbort(signal);
 	if (request.personas !== undefined) {
 		throw new Error('Inline "personas" are only supported on Factory drafts; direct runs must use Persona files in .pi/agents/ or ~/.pi/agent/agents/.');
+	}
+	if (request.restart !== undefined) {
+		throw new Error("restart applies only to factory definitions; direct runs do not support restart.");
 	}
 	if (request.request_id !== undefined) {
 		requiredString(request.request_id, "request_id");

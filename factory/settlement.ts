@@ -644,7 +644,8 @@ export function reconcileProvenNonRelease(
 				const strictProof = checkSelfSessionPreReleaseNonRelease(next, factoryId, factoryName, factoryDbPath, canonicalCoord, bootstrap);
 				if (!strictProof.ok) {
 					const ver = schemaVersion(db);
-					const boundDef = readBoundDefinitionForRestart(db, ver, factoryRaw, next.bound_version);
+					const boundResult = readBoundDefinitionForRestart(db, ver, factoryRaw, next.bound_version);
+					const boundDef = boundResult.ok ? boundResult.definition : undefined;
 					const maxRestarts = readRestartLimit(boundDef);
 					if (
 						boundDef
@@ -855,23 +856,24 @@ function readBoundDefinitionForRestart(
 	settleVersion: SchemaVer,
 	factoryRow: StoredFactory,
 	boundVersion: string,
-): Definition | undefined {
+): { ok: true; definition: Definition } | { ok: false; reason: string } {
 	try {
 		if (settleVersion < 5) {
-			return boundVersion === "v1" ? verifyStoredFactory(factoryRow) : undefined;
+			if (boundVersion !== "v1") return { ok: false, reason: `unexpected bound version ${boundVersion} for storage v${settleVersion}` };
+			return { ok: true, definition: verifyStoredFactory(factoryRow) };
 		}
 		const raw = db.prepare(
 			`SELECT factory_id, version, version_num, definition, digest, restored_from_version, created_at, record_digest
 			FROM factory_versions WHERE factory_id = ? AND version = ?`,
 		).get(factoryRow.factory_id, boundVersion);
-		if (raw === undefined) return undefined;
+		if (raw === undefined) return { ok: false, reason: `bound version row ${boundVersion} is missing` };
 		const row = validateFactoryVersionRow(decodeStoredFactoryVersionRow(raw));
 		if (row.version_num === 1 && (row.definition !== factoryRow.definition || row.digest !== factoryRow.digest)) {
-			return undefined;
+			return { ok: false, reason: `bound version ${boundVersion} disagrees with factory definition` };
 		}
-		return verifyDefinitionJson(factoryRow.factory_id, row.definition, row.digest, boundVersion);
-	} catch {
-		return undefined;
+		return { ok: true, definition: verifyDefinitionJson(factoryRow.factory_id, row.definition, row.digest, boundVersion) };
+	} catch (error) {
+		return { ok: false, reason: errorMessage(error) };
 	}
 }
 
@@ -956,7 +958,8 @@ export function planNonReleaseRestart(
 	const { factoryRow, attempt, canonicalDb, canonicalCoord, rawReason, nowIso } = params;
 	const factoryId = factoryRow.factory_id;
 	const version = schemaVersion(db);
-	const boundDefinition = readBoundDefinitionForRestart(db, version, factoryRow, attempt.bound_version);
+	const boundResult = readBoundDefinitionForRestart(db, version, factoryRow, attempt.bound_version);
+	const boundDefinition = boundResult.ok ? boundResult.definition : undefined;
 	const maxRestarts = readRestartLimit(boundDefinition);
 	if (!boundDefinition || maxRestarts < 1) return { kind: "none" };
 	if (hasPendingRestartForInput(db, factoryId, attempt.input_id, version)) return { kind: "none" };
@@ -1231,99 +1234,121 @@ export async function settleRun(ctx: SettlementContext, request: SettleRun): Pro
 		if (
 			(observed.outcome === "failed" || observed.outcome === "blocked")
 			&& observed.cancellation.intent === "none"
-			&& observed.evidence_unreadable !== true
-			&& observed.resume_risk.length === 0
 		) {
 			const settleVersion = schemaVersion(db);
-			const boundDefinition = readBoundDefinitionForRestart(db, settleVersion, factoryRow, attempt.bound_version);
+			const boundResult = readBoundDefinitionForRestart(db, settleVersion, factoryRow, attempt.bound_version);
+			const boundDefinition = boundResult.ok ? boundResult.definition : undefined;
 			const maxRestarts = readRestartLimit(boundDefinition);
-			if (
+			const blockedPaths = [canonicalFactoryDb, canonicalCoordDb, attempt.canonical_checkout, homedir(), tmpdir()];
+			if (!boundResult.ok) {
+				if (settleVersion >= 15) {
+					restartUnavailableReason = sanitizeOperatorText(
+						`bound definition ${attempt.bound_version} could not be read to check restart policy (${boundResult.reason})`,
+						512,
+						blockedPaths,
+					);
+				}
+			} else if (
 				boundDefinition
 				&& maxRestarts >= 1
 				&& !hasPendingRestartForInput(db, factoryId, attempt.input_id, settleVersion)
-				&& !attemptHasExhaustionRequest(db, path, bootstrap, attempt, boundDefinition)
 			) {
-				const used = countRestartsForInput(db, factoryId, attempt.input_id, settleVersion);
-				const trigger: RestartTrigger = observed.outcome === "blocked" ? "run_blocked" : "run_failed";
-				const rawReason = extractRestartObservedReason(observed);
-				if (used < maxRestarts) {
-					const restartId = `rst-${randomUUID()}`;
-					const builtReport = buildPreviousRunReport({
-						factoryId,
-						inputId: attempt.input_id,
-						fromAttemptId: attempt.attempt_id,
-						fromTaskId: attempt.task_id,
-						boundVersion: attempt.bound_version,
-						canonicalCheckout: attempt.canonical_checkout,
-						factoryDbPath: canonicalFactoryDb,
-						coordDbPath: canonicalCoordDb,
-						definition: boundDefinition,
-						restartId,
-						restartSeq: used + 1,
-						maxRestarts,
-						outcome: observed.outcome,
-						observedReason: rawReason,
-					});
-					if (!builtReport.ok) {
-						restartUnavailableReason = builtReport.reason;
-					} else {
-						const reason = builtReport.reason || sanitizeOperatorText(rawReason, 512, [canonicalFactoryDb, canonicalCoordDb, attempt.canonical_checkout, homedir(), tmpdir()]);
-						const restartRow = buildRestartRow({
-							restart_id: restartId,
-							factory_id: factoryId,
-							input_id: attempt.input_id,
-							from_attempt_id: attempt.attempt_id,
-							restart_seq: used + 1,
-							max_restarts: maxRestarts,
-							trigger,
-							reason: reason || `run outcome is ${observed.outcome}`,
-							state: "pending",
-							launched_attempt_id: null,
-							created_at: nowIso,
-							updated_at: nowIso,
-						});
-						const reportRow = buildRestartReportRow({
-							restart_id: restartRow.restart_id,
-							factory_id: factoryId,
-							input_id: attempt.input_id,
-							from_attempt_id: attempt.attempt_id,
-							from_task_id: attempt.task_id,
-							report_text: builtReport.report.report_text,
-							report_digest: builtReport.report.report_digest,
-							truncated: builtReport.report.truncated ? 1 : 0,
-							created_at: nowIso,
-						});
-						plannedRestartInsert = {
-							restartRow,
-							reportRow,
-							needsSchemaUpgrade: settleVersion < FACTORY_STORAGE_VERSION,
-						};
-					}
+				if (observed.evidence_unreadable === true) {
+					restartUnavailableReason = "settlement evidence is unreadable";
+				} else if (observed.resume_risk.length > 0) {
+					restartUnavailableReason = sanitizeOperatorText(
+						`unresolved resume risk: ${observed.resume_risk.join("; ")}`,
+						512,
+						blockedPaths,
+					);
 				} else {
-					const builtReasonReport = buildPreviousRunReport({
-						factoryId,
-						inputId: attempt.input_id,
-						fromAttemptId: attempt.attempt_id,
-						fromTaskId: attempt.task_id,
-						boundVersion: attempt.bound_version,
-						canonicalCheckout: attempt.canonical_checkout,
-						factoryDbPath: canonicalFactoryDb,
-						coordDbPath: canonicalCoordDb,
-						definition: boundDefinition,
-						restartId: `rst-exhausted-${attempt.attempt_id}`,
-						restartSeq: used,
-						maxRestarts,
-						outcome: observed.outcome,
-						observedReason: rawReason,
-					});
-					const fallbackReason = sanitizeOperatorText(rawReason, 512, [canonicalFactoryDb, canonicalCoordDb, attempt.canonical_checkout, homedir(), tmpdir()]);
-					const reason = builtReasonReport.ok ? builtReasonReport.reason : fallbackReason;
-					restartExhausted = {
-						used_restarts: used,
-						max_restarts: maxRestarts,
-						trigger,
-						reason: reason || `run outcome is ${observed.outcome}`,
-					};
+					const exhaustionCheck = attemptHasExhaustionRequest(db, path, bootstrap, attempt, boundDefinition);
+					if (exhaustionCheck.status === "unreadable") {
+						restartUnavailableReason = sanitizeOperatorText(exhaustionCheck.reason, 512, blockedPaths);
+					} else if (exhaustionCheck.status === "none") {
+						const used = countRestartsForInput(db, factoryId, attempt.input_id, settleVersion);
+						const trigger: RestartTrigger = observed.outcome === "blocked" ? "run_blocked" : "run_failed";
+						const rawReason = extractRestartObservedReason(observed);
+						if (used < maxRestarts) {
+							const restartId = `rst-${randomUUID()}`;
+							const builtReport = buildPreviousRunReport({
+								factoryId,
+								inputId: attempt.input_id,
+								fromAttemptId: attempt.attempt_id,
+								fromTaskId: attempt.task_id,
+								boundVersion: attempt.bound_version,
+								canonicalCheckout: attempt.canonical_checkout,
+								factoryDbPath: canonicalFactoryDb,
+								coordDbPath: canonicalCoordDb,
+								definition: boundDefinition,
+								restartId,
+								restartSeq: used + 1,
+								maxRestarts,
+								outcome: observed.outcome,
+								observedReason: rawReason,
+							});
+							if (!builtReport.ok) {
+								restartUnavailableReason = builtReport.reason;
+							} else {
+								const reason = builtReport.reason || sanitizeOperatorText(rawReason, 512, blockedPaths);
+								const restartRow = buildRestartRow({
+									restart_id: restartId,
+									factory_id: factoryId,
+									input_id: attempt.input_id,
+									from_attempt_id: attempt.attempt_id,
+									restart_seq: used + 1,
+									max_restarts: maxRestarts,
+									trigger,
+									reason: reason || `run outcome is ${observed.outcome}`,
+									state: "pending",
+									launched_attempt_id: null,
+									created_at: nowIso,
+									updated_at: nowIso,
+								});
+								const reportRow = buildRestartReportRow({
+									restart_id: restartRow.restart_id,
+									factory_id: factoryId,
+									input_id: attempt.input_id,
+									from_attempt_id: attempt.attempt_id,
+									from_task_id: attempt.task_id,
+									report_text: builtReport.report.report_text,
+									report_digest: builtReport.report.report_digest,
+									truncated: builtReport.report.truncated ? 1 : 0,
+									created_at: nowIso,
+								});
+								plannedRestartInsert = {
+									restartRow,
+									reportRow,
+									needsSchemaUpgrade: settleVersion < FACTORY_STORAGE_VERSION,
+								};
+							}
+						} else {
+							const builtReasonReport = buildPreviousRunReport({
+								factoryId,
+								inputId: attempt.input_id,
+								fromAttemptId: attempt.attempt_id,
+								fromTaskId: attempt.task_id,
+								boundVersion: attempt.bound_version,
+								canonicalCheckout: attempt.canonical_checkout,
+								factoryDbPath: canonicalFactoryDb,
+								coordDbPath: canonicalCoordDb,
+								definition: boundDefinition,
+								restartId: `rst-exhausted-${attempt.attempt_id}`,
+								restartSeq: used,
+								maxRestarts,
+								outcome: observed.outcome,
+								observedReason: rawReason,
+							});
+							const fallbackReason = sanitizeOperatorText(rawReason, 512, blockedPaths);
+							const reason = builtReasonReport.ok ? builtReasonReport.reason : fallbackReason;
+							restartExhausted = {
+								used_restarts: used,
+								max_restarts: maxRestarts,
+								trigger,
+								reason: reason || `run outcome is ${observed.outcome}`,
+							};
+						}
+					}
 				}
 			}
 		}

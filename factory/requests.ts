@@ -163,29 +163,38 @@ function retryReceipt(db: DatabaseSync, view: DirectionRequestView): InputReceip
 	return row && verifyInputRow(row);
 }
 
-/** Fail closed: returns true when the attempt raised or has saved exhaustion evidence, or cannot prove none exists. */
+export type ExhaustionCheckResult =
+	| { status: "none" }
+	| { status: "exhausted" }
+	| { status: "unreadable"; reason: string };
+
+/** Fail closed: reports whether the attempt raised exhaustion evidence or why none can be proven. */
 export function attemptHasExhaustionRequest(
 	db: DatabaseSync,
 	storePath: string,
 	bootstrap: FactoryBootstrapService,
 	attempt: StoredAttempt,
 	boundDef: { agents: ReadonlyArray<{ decision?: unknown }> },
-): boolean {
+): ExhaustionCheckResult {
 	try {
 		if (requestVersion(db) >= 11) {
 			const hasSaved = Boolean(db.prepare("SELECT 1 FROM factory_requests WHERE factory_id = ? AND attempt_id = ? AND substr(request_id, 1, 8) = 'exhaust_' LIMIT 1").get(attempt.factory_id, attempt.attempt_id));
-			if (hasSaved) return true;
+			if (hasSaved) return { status: "exhausted" };
 			const hasAnswer = Boolean(db.prepare(
 				"SELECT 1 FROM factory_revision_escalation_answers a JOIN factory_requests r ON r.request_id = a.request_id WHERE a.factory_id = ? AND r.attempt_id = ? LIMIT 1",
 			).get(attempt.factory_id, attempt.attempt_id));
-			if (hasAnswer) return true;
+			if (hasAnswer) return { status: "exhausted" };
 			const hasOrphanMailbox = Boolean(db.prepare(
 				"SELECT 1 FROM factory_direction_mailboxes m LEFT JOIN factory_requests r USING (request_id) WHERE m.factory_id = ? AND r.request_id IS NULL AND substr(m.request_id, 1, 8) = 'exhaust_' LIMIT 1",
 			).get(attempt.factory_id));
-			if (hasOrphanMailbox) return true;
+			if (hasOrphanMailbox) {
+				return { status: "unreadable", reason: "orphan exhaust_ mailbox prevents proving no exhaustion request exists" };
+			}
 		}
-		if (!boundDef.agents.some(entry => entry.decision)) return false;
-		if (!bootstrap.directionExhaustions) return true;
+		if (!boundDef.agents.some(entry => entry.decision)) return { status: "none" };
+		if (!bootstrap.directionExhaustions) {
+			return { status: "unreadable", reason: "exhaustion evidence reader is unavailable" };
+		}
 		const definition = boundDirectionDefinition(db, attempt);
 		const ids = {
 			factory_id: attempt.factory_id,
@@ -201,9 +210,9 @@ export function attemptHasExhaustionRequest(
 			(node_id, node_attempt_id) => requestDecisionEvidence(db, { ...ids, node_id, node_attempt_id }),
 			false,
 		);
-		return views.length > 0;
-	} catch {
-		return true;
+		return views.length > 0 ? { status: "exhausted" } : { status: "none" };
+	} catch (error) {
+		return { status: "unreadable", reason: `exhaustion evidence unreadable: ${errorMessage(error)}` };
 	}
 }
 

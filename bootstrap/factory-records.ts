@@ -44,7 +44,6 @@ export const MISSING_OUTCOME_TABLE_ERROR = "Factory input outcome table is missi
 export const MISSING_RESTART_TABLE_ERROR = "Factory restart table is missing; restore the original evidence";
 export const RESTART_MIN_LIMIT = 1;
 export const RESTART_MAX_LIMIT = 3;
-export const DEFAULT_RESTART_LIMIT = 1;
 export const RESTART_TRIGGERS = ["run_failed", "run_blocked", "launch_not_released"] as const;
 export type RestartTrigger = (typeof RESTART_TRIGGERS)[number];
 export const RESTART_STATES = ["pending", "launched", "discarded"] as const;

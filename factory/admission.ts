@@ -17,7 +17,6 @@ import { inTransaction } from "../bootstrap/factory-requests.ts";
 import { authorityMatches, requireAuthority, type ManagerAuthority } from "./authority.ts";
 import {
 	hasConsistentUnreleasedHoldBinding,
-	retireSupersededNonReleaseManagedRuns,
 	selectAttemptsWithTokens,
 	verifyAttemptRow,
 	verifyHistoricalNonReleaseRun,

@@ -1,4 +1,4 @@
-import { heldReleasedAttempt, type factoryOperations, type Inspection, type LaunchResult, type ManagerAuthority, type SettleRunResult } from "./operations.ts";
+import { heldReleasedAttempt, type factoryOperations, type Inspection, type LaunchResult, type ManagerAuthority } from "./operations.ts";
 
 /** The managing Pi adapter: observe first, settle proven work, then dispatch only the observed eligible head. */
 export function createFactoryQueueScheduler(options: {
@@ -8,7 +8,6 @@ export function createFactoryQueueScheduler(options: {
 	assertAuthority?: () => void;
 	assertAuthorityAndTrust?: (projectCwd?: string) => void;
 	onInspection?: (view: Inspection) => void;
-	onSettle?: (result: SettleRunResult) => void | Promise<void>;
 	onLaunch?: (result: LaunchResult) => void | Promise<void>;
 }) {
 	const { factory, factoryId, authority, assertAuthorityAndTrust } = options;
@@ -28,7 +27,6 @@ export function createFactoryQueueScheduler(options: {
 				const failedReadyToProve = Boolean(heldFailed && !heldFailed.retry_eligibility?.reason?.startsWith("Cannot prove non-release yet"));
 				if ((heldReleasedAttempt(view)?.settlement?.execution_settlement.state === "settled" || failedReadyToProve) && !view.uncertainty.length) {
 					const settled = await factory({ action: "settle_run", factory_id: factoryId, authority, assertAuthority: options.assertAuthority });
-					await options.onSettle?.(settled);
 					if (!settled.settled && !settled.proven_not_released) return; // the evidence changed at the settlement gate
 					view = inspect();
 					if (view.deleted || view.factory.management !== "managed") return;

@@ -373,7 +373,7 @@ function renderReportHeader(params: {
 		lines: [
 			`Previous run report (run ${params.fromTaskId}, attempt ${params.fromAttemptId}, restart ${params.restartSeq}/${params.maxRestarts}, outcome: ${params.outcome}):`,
 			`Why it restarted: ${reasonClean.text}`,
-			"Checkout state: Changes left by the previous run are still in the checkout. Do not reset or redo finished work unless needed.",
+			"Checkout state: Changes from the previous run were left in the checkout; other work may have changed it since. Do not reset or redo finished work unless needed.",
 			"Nodes:",
 		],
 		truncated: reasonClean.truncated,
