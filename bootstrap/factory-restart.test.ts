@@ -3845,8 +3845,9 @@ test("fr-04 fix2 item 5: stale holds after discard, settled-link scoping, settle
 		evaluateDiscardedNonReleaseStructure,
 		verifyDiscardedNonReleaseAttempt,
 		verifyTerminallySupersededNonReleaseAttempt,
+		PROVEN_NON_RELEASE_ERROR,
 	} = await import("./factory-evidence.ts");
-	const { buildFactoryHoldRow, validateAttemptRow, validateInputRow, PROVEN_NON_RELEASE_ERROR } = await import("./factory-records.ts");
+	const { buildFactoryHoldRow, validateAttemptRow, validateInputRow } = await import("./factory-records.ts");
 	const { isPreReleaseAttemptCancelled } = await import("../factory/settlement.ts");
 
 	// 1. P-F-P chain: discard P3 (input returns to "settled"), inject input-level stale hold referencing F2.attempt_id.
@@ -4039,11 +4040,23 @@ test("fr-04 fix2 item 5: stale holds after discard, settled-link scoping, settle
 		discardedNonReleaseAttemptIds: new Set(["p-tail"]),
 	};
 	// [P] with disposition "settled" (no earlier settled run) must fail.
-	assert.equal(evaluateDiscardedNonReleaseStructure({ ...baseArgs, siblings: [mkSib("p-tail", "proven_not_released", 0)] }).ok, false);
+	const singleP = evaluateDiscardedNonReleaseStructure({ ...baseArgs, siblings: [mkSib("p-tail", "proven_not_released", 0)] });
+	assert.equal(singleP.matched, true);
+	assert.equal(singleP.ok, false);
+	assert.match((singleP as { reason: string }).reason, /without a valid earlier settled run/);
 	// [F, P] without a restart link from F -> P must fail.
-	assert.equal(evaluateDiscardedNonReleaseStructure({ ...baseArgs, siblings: [mkSib("f1", "settled", 1), mkSib("p-tail", "proven_not_released", 0)], restartedLinks: new Map() }).ok, false);
+	const unlinkedFp = evaluateDiscardedNonReleaseStructure({ ...baseArgs, siblings: [mkSib("f1", "settled", 1), mkSib("p-tail", "proven_not_released", 0)], restartedLinks: new Map() });
+	assert.equal(unlinkedFp.matched, true);
+	assert.equal(unlinkedFp.ok, false);
+	assert.match((unlinkedFp as { reason: string }).reason, /without a valid earlier settled run/);
 	// [F, non-proven middle, P] must fail even with a restart link from F -> mid.
-	assert.equal(evaluateDiscardedNonReleaseStructure({ ...baseArgs, siblings: [mkSib("f1", "settled", 1), mkSib("mid", "launching", 0), mkSib("p-tail", "proven_not_released", 0)], restartedLinks: new Map([["f1", "mid"]]) }).ok, false);
+	const badMid = evaluateDiscardedNonReleaseStructure({ ...baseArgs, siblings: [mkSib("f1", "settled", 1), mkSib("mid", "launching", 0), mkSib("p-tail", "proven_not_released", 0)], restartedLinks: new Map([["f1", "mid"]]) });
+	assert.equal(badMid.matched, true);
+	assert.equal(badMid.ok, false);
+	assert.match((badMid as { reason: string }).reason, /conflicts with sibling attempt state "launching"/);
+	// Valid [F, P] with a restart link from F -> P must pass.
+	const validFp = evaluateDiscardedNonReleaseStructure({ ...baseArgs, siblings: [mkSib("f1", "settled", 1), mkSib("p-tail", "proven_not_released", 0)], restartedLinks: new Map([["f1", "p-tail"]]) });
+	assert.deepEqual(validFp, { matched: true, ok: true, managedRunPresent: false });
 
 	// 4. Treating unreadable cancel evidence as cancelled (hits catch branch in isPreReleaseAttemptCancelled).
 	const roDb = new DatabaseSync(f2.dbPath, { readOnly: true });
