@@ -84,6 +84,7 @@ import {
 	type Inspection,
 	type LaunchCommitBoundary,
 	type NonReleaseEvidenceReader,
+	type RestartExhaustedInfo,
 	type RetirementDiagnostic,
 	type SchemaVer,
 } from "./storage.ts";
@@ -152,6 +153,7 @@ export type SettleRunResult = {
 		trigger: RestartTrigger;
 	};
 	restart_unavailable_reason?: string;
+	restart_exhausted?: RestartExhaustedInfo;
 };
 
 export type CancelRunResult = {
@@ -210,7 +212,7 @@ export function encodeSettlement(
 	obs: SettlementObservations,
 	settledAt: string,
 	holds: { factory_held_at: string; checkout_held_at: string },
-	extra?: { restart_unavailable_reason?: string },
+	extra?: { restart_unavailable_reason?: string; restart_exhausted?: RestartExhaustedInfo },
 ): string {
 	// The hold rows are deleted on settlement; their history is kept here, inside the digest-protected attempt record.
 	return SETTLEMENT_PREFIX + JSON.stringify({
@@ -219,6 +221,7 @@ export function encodeSettlement(
 		settled_at: settledAt,
 		released_holds: holds,
 		...(extra?.restart_unavailable_reason ? { restart_unavailable_reason: extra.restart_unavailable_reason } : {}),
+		...(extra?.restart_exhausted ? { restart_exhausted: extra.restart_exhausted } : {}),
 	});
 }
 
@@ -948,6 +951,7 @@ export async function settleRun(ctx: SettlementContext, request: SettleRun): Pro
 		const canonicalCoordDb = realpathSync(coordPath);
 		let restartPending: SettleRunResult["restart_pending"];
 		let restartUnavailableReason: string | undefined;
+		let restartExhausted: RestartExhaustedInfo | undefined;
 		let plannedRestartInsert: {
 			restartRow: ReturnType<typeof buildRestartRow>;
 			reportRow: ReturnType<typeof buildRestartReportRow>;
@@ -969,10 +973,10 @@ export async function settleRun(ctx: SettlementContext, request: SettleRun): Pro
 				&& !attemptHasExhaustionRequest(db, path, bootstrap, attempt, boundDefinition)
 			) {
 				const used = countRestartsForInput(db, factoryId, attempt.input_id, settleVersion);
+				const trigger: RestartTrigger = observed.outcome === "blocked" ? "run_blocked" : "run_failed";
+				const rawReason = extractRestartObservedReason(observed);
 				if (used < maxRestarts) {
 					const restartId = `rst-${randomUUID()}`;
-					const trigger: RestartTrigger = observed.outcome === "blocked" ? "run_blocked" : "run_failed";
-					const rawReason = extractRestartObservedReason(observed);
 					const builtReport = buildPreviousRunReport({
 						factoryId,
 						inputId: attempt.input_id,
@@ -1024,10 +1028,23 @@ export async function settleRun(ctx: SettlementContext, request: SettleRun): Pro
 							needsSchemaUpgrade: settleVersion < FACTORY_STORAGE_VERSION,
 						};
 					}
+				} else {
+					const reason = rawReason.length > 512 ? `${rawReason.slice(0, 509)}...` : rawReason;
+					restartExhausted = {
+						used_restarts: used,
+						max_restarts: maxRestarts,
+						trigger,
+						reason: reason || `run outcome is ${observed.outcome}`,
+					};
 				}
 			}
 		}
-		const settlementExtra = restartUnavailableReason ? { restart_unavailable_reason: restartUnavailableReason } : undefined;
+		const settlementExtra = restartUnavailableReason || restartExhausted
+			? {
+				...(restartUnavailableReason ? { restart_unavailable_reason: restartUnavailableReason } : {}),
+				...(restartExhausted ? { restart_exhausted: restartExhausted } : {}),
+			}
+			: undefined;
 		const next = buildAttemptRow({ ...attempt, state: "settled", error: encodeSettlement(observed, nowIso, { factory_held_at: fHold.held_at, checkout_held_at: cHold.held_at }, settlementExtra), updated_at: nowIso });
 		db.prepare("UPDATE factory_attempts SET state = ?, error = ?, updated_at = ?, record_digest = ? WHERE attempt_id = ? AND state = 'released'").run(next.state, next.error, next.updated_at, next.record_digest, next.attempt_id);
 		const nextInput = buildInputRow({ ...inputRaw, disposition: "settled" });
@@ -1109,6 +1126,7 @@ export async function settleRun(ctx: SettlementContext, request: SettleRun): Pro
 			...(keptDiagnostics.length > 0 ? { retirement_diagnostics: keptDiagnostics } : {}),
 			...(restartPending ? { restart_pending: restartPending } : {}),
 			...(restartUnavailableReason ? { restart_unavailable_reason: restartUnavailableReason } : {}),
+			...(restartExhausted ? { restart_exhausted: restartExhausted } : {}),
 		};
 	} catch (error) {
 		if (inTx) { try { db.exec("ROLLBACK"); } catch { /* already finished */ } }

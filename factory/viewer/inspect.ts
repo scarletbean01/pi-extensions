@@ -1,5 +1,5 @@
 import { basename } from "node:path";
-import type { AttentionItem, CapacityView, HeadStatus, InputDisposition, Inspection } from "../operations.ts";
+import type { AttentionItem, CapacityView, HeadStatus, InputDisposition, Inspection, PendingRestartView } from "../operations.ts";
 import { extensionShortName, NPM_PACKAGE_NAME } from "../../bootstrap/bootstrap-utils.ts";
 import { resolveDelegateAuth } from "../../bootstrap/delegate-auth.ts";
 import { requiredChecksOf } from "../../bootstrap/evidence.ts";
@@ -76,11 +76,31 @@ export const DISPOSITION_EXPLANATIONS: Record<InputDisposition, string> = {
 	discarded: "Discarded by operator before completion.",
 };
 
+export function formatDispositionExplanation(
+	disposition: InputDisposition,
+	options?: { has_pending_restart?: boolean; pending_restart?: Pick<PendingRestartView, "restart_seq" | "max_restarts" | "remaining_restarts" | "trigger"> },
+): string {
+	if (disposition === "settled" && (options?.has_pending_restart || options?.pending_restart)) {
+		const p = options.pending_restart;
+		if (p) {
+			const triggerLabel = p.trigger === "run_blocked" ? "blocked" : "failed";
+			return `Pending restart ${p.restart_seq} of ${p.max_restarts} (${p.remaining_restarts} remaining); previous run ended ${triggerLabel}.`;
+		}
+		return "Pending restart; another run will launch automatically.";
+	}
+	return DISPOSITION_EXPLANATIONS[disposition];
+}
+
 const ATTENTION_META: Record<AttentionItem["kind"], { label: string; detailView: "queue" | "requests" | "proposals"; explanation: string }> = {
 	failed_run: {
 		label: "Failed run",
 		detailView: "queue",
 		explanation: "A launch or run failed and requires operator review in Pi.",
+	},
+	pending_restart: {
+		label: "Pending restart",
+		detailView: "queue",
+		explanation: "A failed or blocked run is waiting to restart automatically; call it off with /factory discard in Pi if no longer wanted.",
 	},
 	uncertain: {
 		label: "Uncertain evidence",
@@ -270,6 +290,11 @@ export function summarizeAttention(value: Inspection, factoryId: string) {
 				...(item.request_id ? { request_id: item.request_id } : {}),
 				...(item.proposal_id ? { proposal_id: item.proposal_id } : {}),
 				...(item.request_state ? { request_state: item.request_state } : {}),
+				...(item.restart_id ? { restart_id: item.restart_id } : {}),
+				...(item.restart_seq !== undefined ? { restart_seq: item.restart_seq } : {}),
+				...(item.max_restarts !== undefined ? { max_restarts: item.max_restarts } : {}),
+				...(item.remaining_restarts !== undefined ? { remaining_restarts: item.remaining_restarts } : {}),
+				...(item.trigger ? { trigger: item.trigger } : {}),
 			};
 		});
 		return {
@@ -762,7 +787,9 @@ function summarizeOperationEvidence(
 		queue_position: q.queue_position,
 		bound_version: q.bound_version,
 		disposition: q.disposition,
-		disposition_explanation: DISPOSITION_EXPLANATIONS[q.disposition],
+		disposition_explanation: formatDispositionExplanation(q.disposition, q),
+		...(q.has_pending_restart ? { has_pending_restart: true } : {}),
+		...(q.pending_restart ? { pending_restart: q.pending_restart } : {}),
 		accepted_at: q.accepted_at,
 		detail_view: "receipts" as const,
 		detail_url: `/api/factories/${encodedId}/receipts?reference=${encodeURIComponent(q.reference)}`,

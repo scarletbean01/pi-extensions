@@ -197,7 +197,7 @@ export function requestVersion(db: DatabaseSync): number {
 	if (version >= 14 && !db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'factory_input_outcomes'").get()) {
 		throw new Error(MISSING_OUTCOME_TABLE_ERROR);
 	}
-	if (version >= FACTORY_STORAGE_VERSION && !db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'factory_restarts'").get()) {
+	if (version >= 15 && !db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'factory_restarts'").get()) {
 		throw new Error(MISSING_RESTART_TABLE_ERROR);
 	}
 	return version;

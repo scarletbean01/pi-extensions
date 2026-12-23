@@ -644,8 +644,15 @@ export default function (pi: ExtensionAPI) {
 		for (const item of view.attention ?? []) {
 			if (item.kind === "constraint_proposal") {
 				alerts.add(`${item.proposal_id ? `Constraint proposal ${item.proposal_id}` : "Constraint proposals"}: ${item.reason}`);
+			} else if (item.kind === "pending_restart") {
+				alerts.add(`Pending restart${item.task_id ? ` (from ${item.task_id})` : ""}: ${item.reason}`);
 			} else if (item.kind !== "intervention") {
-				alerts.add(`${item.kind === "failed_run" ? "Failed run" : item.kind === "report_notice" ? "Node counts unavailable" : "Uncertain evidence"}${item.task_id ? ` ${item.task_id}` : ""}: ${item.reason}`);
+				const label = item.kind === "failed_run"
+					? "Failed run"
+					: item.kind === "report_notice"
+						? (/^(Restart |Previous run report)/.test(item.reason) ? "Restart notice" : "Node counts unavailable")
+						: "Uncertain evidence";
+				alerts.add(`${label}${item.task_id ? ` ${item.task_id}` : ""}: ${item.reason}`);
 			}
 		}
 		if (blocker.input_id && !blocker.eligible && (blocker.blocking_kind !== "factory_held" || view.attempts.some(item => item.retry_eligibility?.eligible))) {
@@ -708,9 +715,27 @@ export default function (pi: ExtensionAPI) {
 					assertProjectTrusted(watch.ctx, piAgentDir(env, home), projectCwd);
 				},
 				onInspection: view => showFactory(watch, factoryId, view),
+				onSettle: settled => {
+					if (watchedFactories.get(factoryId) !== watch) return;
+					if (settled.restart_pending) {
+						const r = settled.restart_pending;
+						const remaining = Math.max(0, r.max_restarts - r.restart_seq + 1);
+						watch.ctx.ui.notify(`Factory ${factoryId}: restart ${r.restart_seq}/${r.max_restarts} pending (${remaining} remaining, trigger: ${r.trigger}).`, "info");
+					} else if (settled.restart_exhausted) {
+						const ex = settled.restart_exhausted;
+						watch.ctx.ui.notify(`Factory ${factoryId}: restart limit used up (${ex.used_restarts}/${ex.max_restarts}) after ${ex.trigger === "run_blocked" ? "blocked" : "failed"} run (${ex.reason}); input settled without restarting.`, "warning");
+					} else if (settled.restart_unavailable_reason) {
+						watch.ctx.ui.notify(`Factory ${factoryId}: restart skipped because previous run report is unavailable (${settled.restart_unavailable_reason}).`, "warning");
+					}
+				},
 				onLaunch: async launched => {
 					if (watchedFactories.get(factoryId) !== watch) return;
-					watch.ctx.ui.notify(`Factory ${factoryId} launched FIFO input ${launched.input_id} as run ${launched.task_id} (bound ${launched.bound_version}).`, "info");
+					if (launched.restart) {
+						const r = launched.restart;
+						watch.ctx.ui.notify(`Factory ${factoryId} launched restart ${r.restart_seq}/${r.max_restarts} (${r.remaining_restarts} remaining) for FIFO input ${launched.input_id} as run ${launched.task_id} (bound ${launched.bound_version}; trigger: ${r.trigger}, from ${r.from_attempt_id}: ${r.reason}).`, "info");
+					} else {
+						watch.ctx.ui.notify(`Factory ${factoryId} launched FIFO input ${launched.input_id} as run ${launched.task_id} (bound ${launched.bound_version}).`, "info");
+					}
 					try { await graphs.attach(launched.task_id, watch.ctx, service.status(launched.task_id, watch.ctx.cwd), { pruneFinished: true }); } catch { /* launch was durably committed */ }
 				},
 			});
@@ -1068,6 +1093,10 @@ export default function (pi: ExtensionAPI) {
 					const inputId = validateFactoryToken(rest[1], "input_id");
 					const result = await factory({ action: "discard", factory_id: factoryId, input_id: inputId, authority, assertAuthority: () => assertLiveAuthority(ctx, authority, capturedBinding), confirm: async target => {
 						assertLiveAuthority(ctx, authority, capturedBinding);
+						if (target.discard_kind === "pending_restart" && target.pending_restart) {
+							const r = target.pending_restart;
+							return ctx.ui.confirm("Call off pending factory restart?", `Factory ${factoryName} (${target.factory_id}), input ${target.input_id}, reference ${target.reference}, pending restart ${r.restart_seq}/${r.max_restarts} (${r.remaining_restarts} remaining, trigger: ${r.trigger}, reason: ${r.reason}), bound ${target.bound_version}. ${target.consequences}`);
+						}
 						return ctx.ui.confirm("Discard unstarted factory input?", `Factory ${factoryName} (${target.factory_id}), input ${target.input_id}, reference ${target.reference}, ${target.queue_position_kind === "waiting" ? "queue position" : "acceptance ordinal (waiting position unavailable)"} ${target.queue_position}, bound ${target.bound_version}. ${target.consequences}`);
 					} });
 					ctx.ui.notify(result ? JSON.stringify(result, null, 2) : "Discard cancelled; nothing changed", "info");
@@ -1164,6 +1193,10 @@ export default function (pi: ExtensionAPI) {
 					assertAuthorityAndTrust();
 					const launched = await factory({ action: "retry_launch", factory_id: factoryId, authority, input_id: inputId, previous_attempt_id: previousAttemptId, confirmed: true, assertAuthorityAndTrust });
 					if (!inAgentSession()) { try { await graphs.attach(launched.task_id, ctx, service.status(launched.task_id, ctx.cwd), { pruneFinished: true }); } catch { /* launch already committed */ } }
+					if (launched.restart) {
+						const r = launched.restart;
+						ctx.ui.notify(`Launched restart ${r.restart_seq}/${r.max_restarts} (${r.remaining_restarts} remaining) for input ${launched.input_id} as run ${launched.task_id} (from ${r.from_attempt_id}: ${r.reason}).`, "info");
+					}
 					const { manifest, ...summaryResult } = launched;
 					ctx.ui.notify(JSON.stringify({ ...summaryResult, manifest: publicManifest(manifest) }, null, 2), "info");
 					return;
@@ -1541,6 +1574,13 @@ export default function (pi: ExtensionAPI) {
 				if (action === "settle") {
 					const { factoryId, capturedBinding, authority } = beginManagerCommand(ctx, rest, { usage: "/factory settle <factory>", args: 1, subject: "settlement", needsUi: false });
 					const result = await factory({ action: "settle_run", factory_id: factoryId, authority, assertAuthority: () => assertLiveAuthority(ctx, authority, capturedBinding) });
+					if (result.restart_exhausted) {
+						const ex = result.restart_exhausted;
+						ctx.ui.notify(`Restart limit used up (${ex.used_restarts}/${ex.max_restarts}) after ${ex.trigger === "run_blocked" ? "blocked" : "failed"} run (${ex.reason}); input settled without restarting.`, "warning");
+					} else if (result.restart_pending) {
+						const r = result.restart_pending;
+						ctx.ui.notify(`Restart ${r.restart_seq}/${r.max_restarts} pending (${Math.max(0, r.max_restarts - r.restart_seq + 1)} remaining, trigger: ${r.trigger}).`, "info");
+					}
 					ctx.ui.notify(result.proven_not_released ? `Non-release proven: ${result.reason}` : JSON.stringify(result, null, 2), "info");
 					return;
 				}
@@ -1567,6 +1607,10 @@ export default function (pi: ExtensionAPI) {
 					});
 					if (!inAgentSession()) {
 						try { await graphs.attach(launched.task_id, ctx, service.status(launched.task_id, ctx.cwd), { pruneFinished: true }); } catch { /* launch already committed */ }
+					}
+					if (launched.restart) {
+						const r = launched.restart;
+						ctx.ui.notify(`Launched restart ${r.restart_seq}/${r.max_restarts} (${r.remaining_restarts} remaining) for input ${launched.input_id} as run ${launched.task_id} (from ${r.from_attempt_id}: ${r.reason}).`, "info");
 					}
 					const { manifest, ...summaryResult } = launched;
 					ctx.ui.notify(JSON.stringify({ ...summaryResult, manifest: publicManifest(manifest) }, null, 2), "info");

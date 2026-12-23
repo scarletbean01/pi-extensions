@@ -251,7 +251,7 @@ A software factory a person has permanently retired. It leaves the default listi
 _Avoid_: Purged factory, stopped factory, archived factory
 
 **Discarded input**:
-An accepted input whose receipt is retained permanently but which is removed from launch eligibility after direct human confirmation and commit-time revalidation.
+An accepted input whose receipt is retained permanently but which is removed from launch eligibility after direct human confirmation and commit-time revalidation; calling off a pending **Restart** uses the same command and keeps earlier runs' records and the settled disposition intact.
 _Avoid_: Deleted input, cancelled run
 
 **Execution handle**:

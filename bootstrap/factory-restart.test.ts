@@ -19,14 +19,23 @@ import { PREVIOUS_RUN_REPORT_MAX_BYTES } from "./restart-report.ts";
 import { readJson, type BootstrapManifest, type WorkerConfig } from "./session-store.ts";
 import { createManagerAuthority, factoryOperations, revokeManagerAuthority, type ClearanceDecision } from "../factory/operations.ts";
 import { createFactoryQueueScheduler } from "../factory/scheduler.ts";
-import { queueSnapshot } from "../factory/viewer/queue.ts";
+import { buildQueueView, formatQueueTable } from "../factory/queue.ts";
+import { publicInspect } from "../factory/viewer/inspect.ts";
+import { queueSnapshot, receiptSnapshot } from "../factory/viewer/queue.ts";
 import { notification, serviceFixture, workerFromConfig } from "./test-support/chain-fixture.ts";
 
 function loadSafeApi() {
 	const source = readFileSync(new URL("../factory/viewer/assets/safe.js", import.meta.url), "utf8");
 	const ctx = createContext(Object.create(null)) as Record<string, unknown>;
 	new Script(source, { filename: "safe.js" }).runInContext(ctx, { timeout: 1000 });
-	return (ctx as { FactoryViewerSafe: { splitQueueEntries(entries: unknown[]): { open: any[]; done: any[] }; countWaitingInputs(entries: unknown[]): number } }).FactoryViewerSafe;
+	return (ctx as {
+		FactoryViewerSafe: {
+			splitQueueEntries(entries: unknown[]): { open: any[]; done: any[] };
+			countWaitingInputs(entries: unknown[]): number;
+			summarizeAttentionItems(live: unknown, queue: unknown): { deleted: boolean; readable: boolean; total: number; items: any[] };
+			attentionCommand(item: unknown, factoryId: string): { command: string | null; noSingleCommand: boolean };
+		};
+	}).FactoryViewerSafe;
 }
 
 const MODEL = { provider: "test-provider", id: "test-model", thinkingLevel: "medium" as const };
@@ -656,14 +665,14 @@ test("repeated and concurrent scheduler advances and takeover produce exactly on
 	assert.equal(f.open()({ action: "inspect", factory_id: fac.factory_id }).attempts.length, 2);
 });
 
-test("storage upgrades v14 -> v15 on explicit write only; read-only commands do not migrate; missing table & v16 fail closed", async t => {
+test("storage upgrades v14/v15 -> v16 on explicit write only; read-only commands do not migrate; missing table & v17 fail closed", async t => {
 	const f = restartFixture(t);
 	const fac = f.publish("migrate-fac", { ...f.draft, restart: true });
 	const auth = f.makeAuthority();
 	f.open()({ action: "resume", factory_id: fac.factory_id, authority: auth });
 	f.open()({ action: "submit", factory_id: fac.factory_id, reference: "in-1", brief: "Work", authority: auth });
 
-	// Downgrade the fresh v15 store to simulate an existing v14 store
+	// Downgrade the fresh v16 store to simulate an existing v14 store
 	const db = new DatabaseSync(f.dbPath);
 	db.exec("DROP TABLE factory_restarts; PRAGMA user_version = 14;");
 	db.close();
@@ -677,29 +686,73 @@ test("storage upgrades v14 -> v15 on explicit write only; read-only commands do 
 	assert.equal(queueSnapshot(view, fac.factory_id, "all").entries.length, 1);
 	assert.deepEqual(readFileSync(f.dbPath), beforeBytes, "read-only commands must not migrate v14 store");
 
-	// Explicit write migrates v14 -> v15 inside the transaction
+	// Explicit write migrates v14 -> v16 inside the transaction
 	const run = await f.open()({ action: "launch", factory_id: fac.factory_id, authority: auth });
 	const check = new DatabaseSync(f.dbPath, { readOnly: true });
 	assert.equal(Number(check.prepare("PRAGMA user_version").get()?.user_version), FACTORY_STORAGE_VERSION);
 	assert.ok(check.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'factory_restarts'").get());
 	check.close();
 
-	// Settling failed run creates pending restart on migrated v15 store
+	// Settling failed run creates pending restart on migrated v16 store
 	await f.runWorkers(run.task_id, { builder: { status: "failure" } });
 	const settled = await f.open()({ action: "settle_run", factory_id: fac.factory_id, authority: auth });
 	assert.equal(settled.restart_pending?.restart_seq, 1);
 
-	// Missing factory_restarts on v15 fails closed
+	// Downgrade to a v15 factory_restarts table (CHECK without 'discarded') while preserving the pending row
+	const v15 = new DatabaseSync(f.dbPath);
+	const existingRow = v15.prepare("SELECT * FROM factory_restarts").get() as Record<string, unknown>;
+	v15.exec(`
+		CREATE TABLE factory_restarts_v15 (
+			restart_id TEXT PRIMARY KEY NOT NULL,
+			factory_id TEXT NOT NULL REFERENCES factories(factory_id),
+			input_id TEXT NOT NULL REFERENCES factory_inputs(input_id),
+			from_attempt_id TEXT NOT NULL UNIQUE REFERENCES factory_attempts(attempt_id),
+			restart_seq INTEGER NOT NULL CHECK (restart_seq >= 1 AND restart_seq <= 3),
+			max_restarts INTEGER NOT NULL CHECK (max_restarts >= 1 AND max_restarts <= 3),
+			trigger TEXT NOT NULL CHECK (trigger IN ('run_failed', 'run_blocked')),
+			reason TEXT NOT NULL,
+			state TEXT NOT NULL CHECK (state IN ('pending', 'launched')),
+			launched_attempt_id TEXT UNIQUE REFERENCES factory_attempts(attempt_id),
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL,
+			record_digest TEXT NOT NULL,
+			UNIQUE (factory_id, input_id, restart_seq)
+		) STRICT;
+		INSERT INTO factory_restarts_v15 SELECT * FROM factory_restarts;
+		DROP TABLE factory_restarts;
+		ALTER TABLE factory_restarts_v15 RENAME TO factory_restarts;
+		CREATE INDEX factory_restarts_by_input ON factory_restarts (factory_id, input_id, restart_seq);
+		CREATE UNIQUE INDEX factory_restarts_one_pending_per_input ON factory_restarts (factory_id, input_id) WHERE state = 'pending';
+		PRAGMA user_version = 15;
+	`);
+	v15.close();
+
+	const v15Before = readFileSync(f.dbPath);
+	// Read-only commands read v15 without migrating
+	const v15View = f.open()({ action: "inspect", factory_id: fac.factory_id });
+	assert.equal(v15View.queue[0]?.has_pending_restart, true);
+	assert.equal(f.open()({ action: "receipt", factory_id: fac.factory_id, reference: "in-1" }).pending_restart?.restart_id, existingRow.restart_id);
+	assert.deepEqual(readFileSync(f.dbPath), v15Before, "read-only commands must not migrate v15 store");
+
+	// Explicit write (discard pending restart) migrates v15 -> v16 and preserves row identity/history
+	const discarded = await f.open()({ action: "discard", factory_id: fac.factory_id, input_id: run.input_id, authority: auth, confirm: async () => true });
+	assert.equal(discarded?.restarts?.[0]?.state, "discarded");
+	assert.equal(discarded?.restarts?.[0]?.restart_id, existingRow.restart_id);
+	const afterV16 = new DatabaseSync(f.dbPath, { readOnly: true });
+	assert.equal(Number(afterV16.prepare("PRAGMA user_version").get()?.user_version), FACTORY_STORAGE_VERSION);
+	afterV16.close();
+
+	// Missing factory_restarts on v16 fails closed
 	const corrupt = new DatabaseSync(f.dbPath);
 	corrupt.exec("DROP TABLE factory_restarts;");
 	corrupt.close();
 	assert.throws(() => f.open()({ action: "inspect", factory_id: fac.factory_id }), new RegExp(MISSING_RESTART_TABLE_ERROR.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
 
-	// Unsupported future version 16 fails closed
+	// Unsupported future version 17 fails closed (older-build refusal pattern)
 	const future = new DatabaseSync(f.dbPath);
-	future.exec("PRAGMA user_version = 16;");
+	future.exec("PRAGMA user_version = 17;");
 	future.close();
-	assert.throws(() => f.open()({ action: "inspect", factory_id: fac.factory_id }), /unsupported.*16/i);
+	assert.throws(() => f.open()({ action: "inspect", factory_id: fac.factory_id }), /unsupported.*17/i);
 });
 
 test("superseded proven_not_released attempt followed by settled run and automatic restart stays valid with zero uncertainty", async t => {
@@ -2141,4 +2194,293 @@ test("S2: manual retry of unreleased restarted launch proceeds with unavailable-
 			assert.equal(finalSettled.restart_pending, undefined);
 		});
 	}
+});
+
+test("fr-05: receipt lists every run and restart reason; inspect/queue/attention/viewer show pending restart and survive takeover; scheduler notifies on launch and exhaustion", async t => {
+	const f = restartFixture(t);
+	const twoNodeDraft = {
+		...f.draft,
+		topology: "graph" as const,
+		agents: [
+			{ node_id: "builder", persona: "builder", sub_task: "Build change" },
+			{ node_id: "verifier", persona: "builder", depends_on: ["builder"], dependency_policy: "require_success" as const, sub_task: "Verify change" },
+		],
+	};
+	const fac = f.publish("fr05-vis", { ...twoNodeDraft, restart: { max_restarts: 2 } });
+	let auth = createManagerAuthority({ pi_session_id: "fr05-a", pi_session_file: join(f.root, "fr05-a.jsonl"), pid: 999999951 });
+	f.open()({ action: "resume", factory_id: fac.factory_id, authority: auth });
+	const inp = f.open()({ action: "submit", factory_id: fac.factory_id, reference: "vis-1", brief: "Fix bug", authority: auth });
+	f.open()({ action: "submit", factory_id: fac.factory_id, reference: "vis-2", brief: "Next task", authority: auth });
+
+	const settledEvents: any[] = [];
+	const launchedEvents: any[] = [];
+	const makeScheduler = () => createFactoryQueueScheduler({
+		factory: f.open(),
+		factoryId: fac.factory_id,
+		authority: auth,
+		onSettle: s => { settledEvents.push(s); },
+		onLaunch: l => { launchedEvents.push(l); },
+	});
+
+	// Launch run 1 and fail it (both nodes end terminal so settlement succeeds)
+	await makeScheduler().advance();
+	assert.equal(launchedEvents.length, 1);
+	assert.equal(launchedEvents[0].restart, undefined, "initial launch has no restart metadata");
+	const run1 = launchedEvents[0];
+	await f.runWorkers(run1.task_id, { builder: { status: "failure", summary: "First failure" }, verifier: { status: "failure" } });
+
+	// Settle run 1 directly so we inspect the durable pending restart BEFORE restart 1 launches
+	const settle1 = await f.open()({ action: "settle_run", factory_id: fac.factory_id, authority: auth });
+	assert.equal(settle1.settled, true);
+	assert.equal(settle1.restart_pending?.restart_seq, 1);
+	assert.equal(settle1.restart_pending?.max_restarts, 2);
+	assert.equal(settle1.restart_exhausted, undefined);
+
+	// Simulate crash/reload + takeover before inspecting pending restart
+	const db = new DatabaseSync(f.dbPath, { readOnly: true });
+	const inc = (db.prepare("SELECT incarnation_id FROM factory_managers WHERE factory_id = ?").get(fac.factory_id) as { incarnation_id: string }).incarnation_id;
+	db.close();
+	revokeManagerAuthority(auth);
+	auth = createManagerAuthority({ pi_session_id: "fr05-b", pi_session_file: join(f.root, "fr05-b.jsonl"), pid: 999999952 });
+	f.open()({ action: "takeover", factory_id: fac.factory_id, authority: auth, confirmed_manager_incarnation_id: inc });
+
+	// Inspect, queue view, receipt, and viewer all show pending restart 1/2 (2 remaining) from durable records
+	const view1 = f.open()({ action: "inspect", factory_id: fac.factory_id });
+	const qRow1 = view1.queue[0]!;
+	assert.equal(qRow1.has_pending_restart, true);
+	assert.equal(qRow1.pending_restart?.restart_seq, 1);
+	assert.equal(qRow1.pending_restart?.max_restarts, 2);
+	assert.equal(qRow1.pending_restart?.remaining_restarts, 2);
+	assert.equal(qRow1.pending_restart?.from_task_id, run1.task_id);
+	assert.ok(view1.attention?.some(a => a.kind === "pending_restart" && a.input_id === inp.input_id && a.remaining_restarts === 2));
+	assert.equal(view1.attention?.some(a => a.kind === "failed_run" && a.attempt_id === run1.attempt_id), false, "non-final run awaiting restart must not raise failed_run");
+
+	const queueText = formatQueueTable(buildQueueView(view1));
+	assert.match(queueText, /restart 1\/2, 2 left/);
+	assert.match(queueText, /pending restart 1\/2, 2 remaining/);
+
+	// Viewer queue, receipt, inspect, and attention items (no "Finished and settled." or "Failed run" beside is_final: false)
+	const vQueue = queueSnapshot(view1, fac.factory_id, "all", [f.root, f.cwd]);
+	const vEntry = vQueue.entries.find(e => e.input_id === inp.input_id)!;
+	assert.equal(vEntry.is_final, false);
+	assert.equal(vEntry.has_pending_restart, true);
+	assert.equal(vEntry.pending_restart?.remaining_restarts, 2);
+	assert.doesNotMatch(vEntry.disposition_explanation, /Finished and settled/i);
+	assert.match(vEntry.disposition_explanation, /Pending restart 1 of 2 \(2 remaining\)/);
+
+	const receiptPending = f.open()({ action: "receipt", factory_id: fac.factory_id, reference: "vis-1" });
+	assert.equal(receiptPending.has_pending_restart, true);
+	assert.equal(receiptPending.pending_restart?.remaining_restarts, 2);
+	assert.equal(receiptPending.runs?.length, 1);
+	assert.equal(receiptPending.restarts?.length, 1);
+	assert.equal(receiptPending.restarts?.[0]?.state, "pending");
+
+	const vReceipt = receiptSnapshot(receiptPending, fac.factory_id, view1.attempts[0], [f.root, f.cwd]);
+	assert.equal(vReceipt.disposition_explanation, vEntry.disposition_explanation);
+	assert.equal(vReceipt.has_pending_restart, true);
+	assert.equal(vReceipt.runs?.length, 1);
+	assert.equal(vReceipt.restarts?.length, 1);
+
+	const vInspect = publicInspect(view1, fac.factory_id, undefined, [f.root, f.cwd]) as any;
+	const vAdm = vInspect.operation_evidence.admission.items.find((i: any) => i.input_id === inp.input_id);
+	assert.equal(vAdm.disposition_explanation, vEntry.disposition_explanation);
+	assert.equal(vAdm.pending_restart.remaining_restarts, 2);
+
+	const safe = loadSafeApi();
+	const attnSummary = safe.summarizeAttentionItems({ state: "idle" }, vQueue);
+	assert.equal(attnSummary.items.some((i: any) => i.source === "failed_run"), false, "viewer must not show failed_run beside is_final: false");
+	assert.equal(attnSummary.items.some((i: any) => i.source === "result"), false, "viewer must not show failed result beside is_final: false");
+	assert.equal(attnSummary.items.some((i: any) => i.source === "uncertain"), false, "pending_restart must not mark viewer uncertain");
+	const prItem = attnSummary.items.find((i: any) => i.source === "pending_restart");
+	assert.ok(prItem, "viewer must show pending_restart attention item");
+	assert.equal(prItem.restartSeq, 1);
+	assert.equal(prItem.maxRestarts, 2);
+	assert.equal(prItem.remainingRestarts, 2);
+	assert.equal(safe.attentionCommand(prItem, fac.factory_id).command, `/factory discard ${fac.factory_id} ${inp.input_id}`);
+
+	// Advance scheduler: launches restart 1/2 (1 remaining after launch)
+	await makeScheduler().advance();
+	assert.equal(launchedEvents.length, 2);
+	const run2 = launchedEvents[1];
+	assert.equal(run2.restart?.restart_seq, 1);
+	assert.equal(run2.restart?.max_restarts, 2);
+	assert.equal(run2.restart?.remaining_restarts, 1);
+	assert.equal(run2.restart?.from_attempt_id, run1.attempt_id);
+	assert.equal(run2.restart?.from_task_id, run1.task_id);
+	assert.equal(run2.restart?.trigger, "run_failed");
+
+	// Run 2: partial on builder feeds require_success on verifier -> blocked -> restart 2/2 (0 remaining)
+	{
+		const dir = join(f.cwd, ".pi", "agent-sessions", run2.task_id);
+		const manifest = readJson<BootstrapManifest>(join(dir, "manifest.json"));
+		const bEntry = manifest.pane_manifest.find(e => e.node_id === "builder")!;
+		const vEntry = manifest.pane_manifest.find(e => e.node_id === "verifier")!;
+		const bw = workerFromConfig(t, join(dir, `${bEntry.instance_id}.config.json`), { model: { provider: MODEL.provider, id: MODEL.id } });
+		const vw = workerFromConfig(t, join(dir, `${vEntry.instance_id}.config.json`), { model: { provider: MODEL.provider, id: MODEL.id } });
+		await bw.start();
+		await vw.start();
+		await bw.beforeStart();
+		await bw.complete({ status: "partial", summary: "Half done", detail: "Needs more work" });
+		await vw.beforeStart(notification(bw, vw));
+		await vw.deliverFollowUps();
+	}
+	await makeScheduler().advance();
+	assert.equal(settledEvents.at(-1)?.restart_pending?.restart_seq, 2);
+	assert.equal(settledEvents.at(-1)?.restart_pending?.trigger, "run_blocked");
+	assert.equal(launchedEvents.length, 3);
+	const run3 = launchedEvents[2];
+	assert.equal(run3.restart?.restart_seq, 2);
+	assert.equal(run3.restart?.max_restarts, 2);
+	assert.equal(run3.restart?.remaining_restarts, 0);
+	assert.equal(run3.restart?.trigger, "run_blocked");
+	assert.equal(run3.restart?.from_task_id, run2.task_id);
+
+	// Fail run 3 -> limit used up! onSettle receives restart_exhausted, inspect shows it durably, queue moves to vis-2
+	await f.runWorkers(run3.task_id, { builder: { status: "failure", summary: "Final failure" }, verifier: { status: "failure" } });
+	await makeScheduler().advance();
+	assert.equal(settledEvents.at(-1)?.restart_exhausted?.used_restarts, 2);
+	assert.equal(settledEvents.at(-1)?.restart_exhausted?.max_restarts, 2);
+	assert.equal(launchedEvents.at(-1)?.reference, "vis-2");
+
+	// Receipt lists every run (1, 2, 3) and why each restart happened
+	const finalReceipt = f.open()({ action: "receipt", factory_id: fac.factory_id, reference: "vis-1" });
+	assert.equal(finalReceipt.has_pending_restart, undefined);
+	assert.equal(finalReceipt.runs?.length, 3);
+	assert.deepEqual(finalReceipt.runs?.map(r => r.run_number), [1, 2, 3]);
+	assert.equal(finalReceipt.runs?.[0]?.task_id, run1.task_id);
+	assert.equal(finalReceipt.runs?.[0]?.restart, undefined);
+	assert.equal(finalReceipt.runs?.[1]?.task_id, run2.task_id);
+	assert.equal(finalReceipt.runs?.[1]?.restart?.trigger, "run_failed");
+	assert.equal(finalReceipt.runs?.[1]?.restart?.from_task_id, run1.task_id);
+	assert.equal(finalReceipt.runs?.[2]?.task_id, run3.task_id);
+	assert.equal(finalReceipt.runs?.[2]?.restart?.trigger, "run_blocked");
+	assert.equal(finalReceipt.runs?.[2]?.restart?.from_task_id, run2.task_id);
+	assert.equal(finalReceipt.restarts?.length, 2);
+	assert.deepEqual(finalReceipt.restarts?.map(r => r.remaining_restarts), [1, 0]);
+
+	// Exhaustion notice survives reload (fresh factoryOperations instance)
+	const reloaded = f.open()({ action: "inspect", factory_id: fac.factory_id });
+	assert.ok(reloaded.attention?.some(a => a.kind === "report_notice" && a.attempt_id === run3.attempt_id && /limit used up \(2\/2\)/i.test(a.reason)));
+	assert.ok(reloaded.attention?.some(a => a.kind === "failed_run" && a.attempt_id === run3.attempt_id));
+});
+
+test("fr-05: discard calls off a pending restart after confirmation, keeps earlier records, unblocks stuck restart and deletion, and moves queue on", async t => {
+	const f = restartFixture(t);
+	const fac = f.publish("fr05-discard", { ...f.draft, restart: { max_restarts: 2 } });
+	const auth = f.makeAuthority();
+	f.open()({ action: "resume", factory_id: fac.factory_id, authority: auth });
+	const in1 = f.open()({ action: "submit", factory_id: fac.factory_id, reference: "d-1", brief: "Work 1", authority: auth });
+	const in2 = f.open()({ action: "submit", factory_id: fac.factory_id, reference: "d-2", brief: "Work 2", authority: auth });
+
+	const run1 = await f.open()({ action: "launch", factory_id: fac.factory_id, authority: auth });
+	await f.runWorkers(run1.task_id, { builder: { status: "failure", summary: "Boom" } });
+	await f.open()({ action: "settle_run", factory_id: fac.factory_id, authority: auth });
+
+	// Corrupt the saved report so the pending restart CANNOT launch (ticket 02 review note)
+	const corrupt = new DatabaseSync(f.dbPath);
+	corrupt.prepare("UPDATE factory_restart_reports SET report_text = 'tampered'").run();
+	corrupt.close();
+
+	// Declining confirmation keeps the pending restart intact
+	let seenTarget: any;
+	const declined = await f.open()({
+		action: "discard",
+		factory_id: fac.factory_id,
+		input_id: in1.input_id,
+		authority: auth,
+		confirm: async target => { seenTarget = target; return false; },
+	});
+	assert.equal(declined, undefined);
+	assert.equal(seenTarget.discard_kind, "pending_restart");
+	assert.equal(seenTarget.pending_restart?.restart_seq, 1);
+	assert.equal(seenTarget.pending_restart?.remaining_restarts, 2);
+	assert.equal(f.open()({ action: "inspect", factory_id: fac.factory_id }).queue[0]?.has_pending_restart, true);
+
+	// Confirming discard calls off the pending restart, keeps earlier run records intact, and moves the queue on
+	const discarded = await f.open()({
+		action: "discard",
+		factory_id: fac.factory_id,
+		input_id: in1.input_id,
+		authority: auth,
+		confirm: async () => true,
+	});
+	assert.equal(discarded?.disposition, "settled");
+	assert.equal(discarded?.has_pending_restart, undefined);
+	assert.equal(discarded?.restarts?.length, 1);
+	assert.equal(discarded?.restarts?.[0]?.state, "discarded");
+	assert.equal(discarded?.restarts?.[0]?.remaining_restarts, 0);
+
+	const receipt = f.open()({ action: "receipt", factory_id: fac.factory_id, reference: "d-1" });
+	assert.equal(receipt.disposition, "settled");
+	assert.equal(receipt.has_pending_restart, undefined);
+	assert.equal(receipt.runs?.length, 1);
+	assert.equal(receipt.runs?.[0]?.task_id, run1.task_id);
+	assert.equal(receipt.restarts?.[0]?.state, "discarded");
+
+	// Double-discard is refused
+	await assert.rejects(
+		() => f.open()({ action: "discard", factory_id: fac.factory_id, input_id: in1.input_id, authority: auth, confirm: async () => true }),
+		/Discard refused: input is settled/,
+	);
+
+	// Scheduler never relaunches d-1 and launches d-2 instead
+	const launched: string[] = [];
+	const sched = createFactoryQueueScheduler({
+		factory: f.open(),
+		factoryId: fac.factory_id,
+		authority: auth,
+		onLaunch: l => { launched.push(l.reference); },
+	});
+	await sched.advance();
+	assert.deepEqual(launched, ["d-2"]);
+
+	// Finish d-2 -> deletion is now allowed (discarded restart does not block deletion)
+	const run2TaskId = f.open()({ action: "receipt", factory_id: fac.factory_id, reference: "d-2" }).attempt!.task_id;
+	await f.runWorkers(run2TaskId, { builder: { status: "success", summary: "Done" } });
+	await f.open()({ action: "settle_run", factory_id: fac.factory_id, authority: auth });
+	const del = await f.open()({ action: "delete", factory_id: fac.factory_id, authority: auth, confirm: async () => true });
+	assert.equal(del.deleted, true);
+
+	// Check earlier run1 record and report row remain intact in durable storage
+	const check = new DatabaseSync(f.dbPath, { readOnly: true });
+	assert.equal((check.prepare("SELECT COUNT(*) AS n FROM factory_attempts WHERE input_id = ?").get(in1.input_id) as { n: number }).n, 1);
+	assert.equal((check.prepare("SELECT COUNT(*) AS n FROM factory_restart_reports WHERE input_id = ?").get(in1.input_id) as { n: number }).n, 1);
+	assert.equal((check.prepare("SELECT state FROM factory_restarts WHERE input_id = ?").get(in1.input_id) as { state: string }).state, "discarded");
+	check.close();
+	assert.equal(in2.reference, "d-2");
+});
+
+test("fr-05: discard and launch serialize safely so both can never happen", async t => {
+	const f = restartFixture(t);
+	const fac = f.publish("fr05-race", { ...f.draft, restart: true });
+	const auth = f.makeAuthority();
+	f.open()({ action: "resume", factory_id: fac.factory_id, authority: auth });
+	const inp = f.open()({ action: "submit", factory_id: fac.factory_id, reference: "r-1", brief: "Work", authority: auth });
+
+	const run1 = await f.open()({ action: "launch", factory_id: fac.factory_id, authority: auth });
+	await f.runWorkers(run1.task_id, { builder: { status: "failure", summary: "Boom" } });
+	await f.open()({ action: "settle_run", factory_id: fac.factory_id, authority: auth });
+
+	// While discard waits for confirmation, a racing launch claims the pending restart
+	let run2TaskId: string | undefined;
+	await assert.rejects(
+		() => f.open()({
+			action: "discard",
+			factory_id: fac.factory_id,
+			input_id: inp.input_id,
+			authority: auth,
+			confirm: async () => {
+				const run2 = await f.open()({ action: "launch", factory_id: fac.factory_id, authority: auth });
+				run2TaskId = run2.task_id;
+				return true;
+			},
+		}),
+		/Discard (refused|target changed)/,
+	);
+	assert.ok(run2TaskId, "racing launch succeeded");
+	const db = new DatabaseSync(f.dbPath, { readOnly: true });
+	const row = db.prepare("SELECT state, launched_attempt_id FROM factory_restarts WHERE input_id = ?").get(inp.input_id) as { state: string; launched_attempt_id: string | null };
+	db.close();
+	assert.equal(row.state, "launched");
+	assert.ok(row.launched_attempt_id);
 });

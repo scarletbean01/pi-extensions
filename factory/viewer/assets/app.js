@@ -3276,6 +3276,7 @@ function attentionHeadline(item) {
     return item.requestState === "uncertain" ? T.attention_request_uncertain : T.attention_request;
   }
   if (item.source === "proposal") return T.attention_proposal;
+  if (item.source === "pending_restart") return T.attention_pending_restart(item.restartSeq, item.maxRestarts, item.remainingRestarts);
   if (item.source === "failed_run") return T.attention_failed_run;
   if (item.source === "result") return (item.outcome === "partial" ? T.attention_result_partial : T.attention_result_failed)(item.reference || item.inputId || T.unknown_3);
   return T.attention_notice;
@@ -3293,6 +3294,7 @@ function attentionReason(item) {
     return item.requestState === "uncertain" ? T.attention_request_uncertain_reason : T.attention_request_reason;
   }
   if (item.source === "proposal") return T.attention_proposal_reason;
+  if (item.source === "pending_restart") return T.attention_pending_restart_reason;
   if (item.source === "failed_run") return T.attention_failed_run_reason;
   if (item.source === "result") return T.attention_result_reason;
   return T.attention_notice_reason;
@@ -4201,6 +4203,10 @@ function queueEvidenceTable(rows, activeFilter, data) {
       }
       const dispNode = el("div");
       dispNode.append(statusPill(r.disposition), el("div", r.disposition_explanation, { class: "grey-text text-darken-3" }));
+      if (r.has_pending_restart) {
+        const pr = r.pending_restart;
+        dispNode.append(el("div", T.pending_restart_badge(pr?.restart_seq, pr?.max_restarts, pr?.remaining_restarts), { class: "grey-text text-darken-4" }));
+      }
       const verif = resolveBooleanVerification(r.uncertain);
       return [
         { asRowHeader: true, content: String(r.queue_position ?? T.unknown_mark) },
@@ -4255,7 +4261,40 @@ function renderReceiptBody(container, data, errorInfo) {
     factItem(T.disposition, statusPill(data.disposition)),
     factItem(T.disposition_details, data.disposition_explanation),
   );
+  if (data.pending_restart) {
+    const pr = data.pending_restart;
+    facts.append(factItem(T.receipt_remaining, T.pending_restart_badge(pr.restart_seq, pr.max_restarts, pr.remaining_restarts)));
+  }
   const receiptDetailNodes = [receiptNote, facts];
+
+  if (Array.isArray(data.runs) && data.runs.length > 0) {
+    receiptDetailNodes.push(buildTable(
+      T.receipt_runs,
+      [T.receipt_run_number, T.task_id, T.attempt_id, T.status, T.outcome, T.receipt_restart_reason],
+      data.runs.map((run) => [
+        String(run.run_number),
+        el("code", run.task_id),
+        el("code", run.attempt_id),
+        statusPill(run.state),
+        run.outcome ? statusPill(run.outcome) : "—",
+        run.restart ? `${run.restart.restart_seq}/${run.restart.max_restarts} (${run.restart.trigger}): ${run.restart.reason}` : "—",
+      ]),
+    ));
+  }
+
+  if (Array.isArray(data.restarts) && data.restarts.length > 0) {
+    receiptDetailNodes.push(buildTable(
+      T.receipt_restarts,
+      [T.receipt_run_number, T.status, T.receipt_trigger, T.receipt_remaining, T.receipt_restart_reason],
+      data.restarts.map((rst) => [
+        `${rst.restart_seq}/${rst.max_restarts}`,
+        statusPill(rst.state),
+        rst.trigger,
+        String(rst.remaining_restarts),
+        rst.reason,
+      ]),
+    ));
+  }
 
   const att = data.attempt;
   const attBody = el("div");

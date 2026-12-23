@@ -1,8 +1,8 @@
 import { isInputFinal } from "../../bootstrap/factory-records.ts";
 import { deriveRunOutcome } from "../queue.ts";
-import type { AttemptSummary, InputReceipt, Inspection } from "../operations.ts";
-import { DISPOSITION_EXPLANATIONS, headSummary, summarizeAttention, type TypedAbsence } from "./inspect.ts";
-import { deletionMarkerFields } from "./sanitize.ts";
+import type { AttemptSummary, InputReceipt, Inspection, PendingRestartView, ReceiptRunView, RestartRecordView } from "../operations.ts";
+import { formatDispositionExplanation, headSummary, summarizeAttention, type TypedAbsence } from "./inspect.ts";
+import { deletionMarkerFields, sanitizeOperatorText } from "./sanitize.ts";
 
 export type QueueFilter = "open" | "all";
 
@@ -76,6 +76,44 @@ export function unavailableQueueSnapshot(factoryId: string) {
 	};
 }
 
+function sanitizePendingRestart(
+	pending: PendingRestartView | undefined,
+	blockedPaths: readonly string[],
+): PendingRestartView | undefined {
+	if (!pending) return undefined;
+	return {
+		...pending,
+		reason: sanitizeOperatorText(pending.reason, 512, blockedPaths),
+	};
+}
+
+function sanitizeRestartRecords(
+	restarts: readonly RestartRecordView[] | undefined,
+	blockedPaths: readonly string[],
+): RestartRecordView[] | undefined {
+	if (!restarts?.length) return undefined;
+	return restarts.map(r => ({
+		...r,
+		reason: sanitizeOperatorText(r.reason, 512, blockedPaths),
+	}));
+}
+
+function sanitizeReceiptRuns(
+	runs: readonly ReceiptRunView[] | undefined,
+	blockedPaths: readonly string[],
+): ReceiptRunView[] | undefined {
+	if (!runs?.length) return undefined;
+	return runs.map(run => ({
+		...run,
+		...(run.restart ? {
+			restart: {
+				...run.restart,
+				reason: sanitizeOperatorText(run.restart.reason, 512, blockedPaths),
+			},
+		} : {}),
+	}));
+}
+
 /** Operator-facing queue snapshot projected from a verified read-only Inspection. */
 export function queueSnapshot(
 	inspection: Inspection,
@@ -97,6 +135,7 @@ export function queueSnapshot(
 		const runOutcome = boundedRunOutcome(entry.attempt);
 		const isFinal = isInputFinal(entry);
 		const endedAt = isFinal ? finishedAt(entry.attempt) : undefined;
+		const pendingRestart = sanitizePendingRestart(entry.pending_restart, blockedPaths);
 		return {
 			input_id: entry.input_id,
 			reference: entry.reference,
@@ -104,7 +143,9 @@ export function queueSnapshot(
 			bound_version: entry.bound_version,
 			...(boundDamaged ? { bound_version_evidence: "unavailable" as const } : {}),
 			disposition: entry.disposition,
-			disposition_explanation: DISPOSITION_EXPLANATIONS[entry.disposition],
+			disposition_explanation: formatDispositionExplanation(entry.disposition, entry),
+			...(entry.has_pending_restart ? { has_pending_restart: true } : {}),
+			...(pendingRestart ? { pending_restart: pendingRestart } : {}),
 			is_final: isFinal,
 			uncertain,
 			accepted_at: entry.accepted_at,
@@ -213,6 +254,9 @@ export function receiptSnapshot(
 	inspectedAttempt?: AttemptSummary,
 	blockedPaths: readonly string[] = [],
 ) {
+	const pendingRestart = sanitizePendingRestart(receipt.pending_restart, blockedPaths);
+	const restarts = sanitizeRestartRecords(receipt.restarts, blockedPaths);
+	const runs = sanitizeReceiptRuns(receipt.runs, blockedPaths);
 	return {
 		type: "receipt" as const,
 		is_run_report: false as const,
@@ -229,7 +273,11 @@ export function receiptSnapshot(
 			explanation: "Current factory version could not be verified; receipt bound version is shown independently.",
 		},
 		disposition: receipt.disposition,
-		disposition_explanation: DISPOSITION_EXPLANATIONS[receipt.disposition],
+		disposition_explanation: formatDispositionExplanation(receipt.disposition, receipt),
+		...(receipt.has_pending_restart ? { has_pending_restart: true } : {}),
+		...(pendingRestart ? { pending_restart: pendingRestart } : {}),
+		...(restarts ? { restarts } : {}),
+		...(runs ? { runs } : {}),
 		attempt: projectReceiptAttempt(receipt, inspectedAttempt),
 	};
 }

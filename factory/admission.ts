@@ -2,11 +2,13 @@ import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import {
 	buildInputRow,
+	buildRestartRow,
 	buildStateRow,
 	inputRecordDigest,
 	isInputQueued,
 	type StoredFactory,
 	type StoredInput,
+	type StoredRestart,
 	type StoredState,
 } from "../bootstrap/factory-records.ts";
 import { inTransaction } from "../bootstrap/factory-requests.ts";
@@ -15,9 +17,11 @@ import { selectAttemptsWithTokens } from "./settlement.ts";
 import {
 	assertFactoryMutable,
 	assertFactoryNotDeleted,
+	decodeStoredAttemptRow,
 	decodeStoredInputRow,
 	digest,
 	ensureCurrentSchema,
+	FACTORY_STORAGE_VERSION,
 	hasAcceptedInputs,
 	isFactoryStopped,
 	loadFactoryVersionCatalog,
@@ -25,8 +29,12 @@ import {
 	requireVerifiedManager,
 	schemaVersion,
 	selectManager,
+	selectPendingRestartForInput,
 	selectPendingRestartInputIds,
+	selectRestartRowsForInput,
 	selectState,
+	toPendingRestartView,
+	toRestartRecordView,
 	unmanagedFactoryError,
 	validateToken,
 	verifyEstablishedState,
@@ -36,6 +44,7 @@ import {
 	type CommitBoundary,
 	type Identity,
 	type InputReceipt,
+	type PendingRestartView,
 } from "./storage.ts";
 
 export const MAX_BRIEF_BYTES = 16 * 1024;
@@ -50,13 +59,25 @@ export type Submit = {
 	authority: ManagerAuthority;
 };
 
+export type DiscardTarget = Readonly<{
+	factory_id: string;
+	input_id: string;
+	reference: string;
+	queue_position: number;
+	queue_position_kind: "waiting" | "acceptance";
+	bound_version: string;
+	consequences: string;
+	discard_kind?: "queued_input" | "pending_restart";
+	pending_restart?: PendingRestartView;
+}>;
+
 export type DiscardInput = {
 	action: "discard";
 	factory_id: string;
 	input_id: string;
 	authority: ManagerAuthority;
 	assertAuthority?: () => void;
-	confirm: (target: Readonly<{ factory_id: string; input_id: string; reference: string; queue_position: number; queue_position_kind: "waiting" | "acceptance"; bound_version: string; consequences: string }>) => Promise<boolean>;
+	confirm: (target: DiscardTarget) => Promise<boolean>;
 };
 
 export interface AdmissionContext {
@@ -263,24 +284,22 @@ export async function discardInput(ctx: AdmissionContext, request: DiscardInput)
 	const inputId = validateToken(request.input_id, "input_id");
 	request.assertAuthority?.();
 	const auth = requireAuthority(request.authority);
-	const readTargetRow = (db: DatabaseSync): { row: StoredInput; receipt: InputReceipt } => {
+	const readTargetRow = (db: DatabaseSync): { row: StoredInput; receipt: InputReceipt; pendingRestart?: StoredRestart } => {
 		const raw = db.prepare("SELECT input_id, factory_id, reference, queue_position, bound_version, disposition, brief, brief_bytes, brief_digest, accepted_at, record_digest FROM factory_inputs WHERE input_id = ? AND factory_id = ?").get(inputId, factoryId);
 		if (!raw) throw new Error("Discard input not found");
 		const row = decodeStoredInputRow(raw);
 		const receipt = verifyInputRow(row);
-		if (receipt.disposition !== "queued") throw new Error(`Discard refused: input is ${receipt.disposition}; launch may have started`);
-		return { row, receipt };
+		if (receipt.disposition === "queued") return { row, receipt };
+		if (receipt.disposition === "settled") {
+			const dbVersion = schemaVersion(db);
+			const pendingRestart = selectPendingRestartForInput(db, factoryId, inputId, dbVersion);
+			if (pendingRestart) return { row, receipt, pendingRestart };
+		}
+		throw new Error(`Discard refused: input is ${receipt.disposition}; launch may have started`);
 	};
 	let targetReceipt: InputReceipt;
-	let target: {
-		readonly factory_id: string;
-		readonly input_id: string;
-		readonly reference: string;
-		readonly queue_position: number;
-		readonly queue_position_kind: "waiting" | "acceptance";
-		readonly bound_version: string;
-		readonly consequences: string;
-	};
+	let initialPendingRestart: StoredRestart | undefined;
+	let target: DiscardTarget;
 	{
 		const db = openWritableDb(path, false);
 		if (!db) throw new Error(`Factory not found: ${factoryId}`);
@@ -292,18 +311,47 @@ export async function discardInput(ctx: AdmissionContext, request: DiscardInput)
 				assertAuthority: request.assertAuthority,
 				errorMessage: "Discard requires the current managing session authority",
 			});
-			targetReceipt = readTargetRow(db).receipt;
+			const loaded = readTargetRow(db);
+			targetReceipt = loaded.receipt;
+			initialPendingRestart = loaded.pendingRestart;
 			let queuePosition = targetReceipt.queue_position;
 			let positionKind: "waiting" | "acceptance" = "acceptance";
+			let taskIdByAttempt: Map<string, string> | undefined;
 			try {
 				const earlier = db.prepare("SELECT input_id, disposition FROM factory_inputs WHERE factory_id = ? AND queue_position < ?").all(factoryId, targetReceipt.queue_position) as Pick<StoredInput, "input_id" | "disposition">[];
 				const dbVersion = schemaVersion(db);
 				const attempts = dbVersion >= 4 ? selectAttemptsWithTokens(db, factoryId).attempts : [];
+				if (initialPendingRestart) {
+					taskIdByAttempt = new Map(attempts.map(a => [a.attempt_id, a.task_id]));
+				}
 				const pendingRestarts = selectPendingRestartInputIds(db, factoryId, dbVersion);
 				queuePosition = waitingInputs(earlier, attempts, pendingRestarts).length + 1;
 				positionKind = "waiting";
 			} catch { /* Display only: unrelated attempt evidence must not prevent discard of an intact queued input. */ }
-			target = Object.freeze({ factory_id: factoryId, input_id: inputId, reference: targetReceipt.reference, queue_position: queuePosition, queue_position_kind: positionKind, bound_version: targetReceipt.bound_version, consequences: "Retain this receipt permanently and remove this unstarted input from launch eligibility; this cannot cancel a started run." });
+			if (initialPendingRestart) {
+				const pendingView = toPendingRestartView(initialPendingRestart, taskIdByAttempt);
+				target = Object.freeze({
+					factory_id: factoryId,
+					input_id: inputId,
+					reference: targetReceipt.reference,
+					queue_position: queuePosition,
+					queue_position_kind: positionKind,
+					bound_version: targetReceipt.bound_version,
+					discard_kind: "pending_restart" as const,
+					pending_restart: pendingView,
+					consequences: `Call off pending restart ${pendingView.restart_seq} of ${pendingView.max_restarts} (${pendingView.remaining_restarts} remaining; trigger: ${pendingView.trigger === "run_blocked" ? "blocked" : "failed"}). Earlier runs' records stay intact, nothing will relaunch this input, and the queue moves on.`,
+				});
+			} else {
+				target = Object.freeze({
+					factory_id: factoryId,
+					input_id: inputId,
+					reference: targetReceipt.reference,
+					queue_position: queuePosition,
+					queue_position_kind: positionKind,
+					bound_version: targetReceipt.bound_version,
+					consequences: "Retain this receipt permanently and remove this unstarted input from launch eligibility; this cannot cancel a started run.",
+				});
+			}
 		} finally {
 			if (inReadTx) try { db.exec("ROLLBACK"); } catch { /* ignore */ }
 			db.close();
@@ -319,8 +367,53 @@ export async function discardInput(ctx: AdmissionContext, request: DiscardInput)
 				assertAuthority: request.assertAuthority,
 				errorMessage: "Discard requires the current managing session authority",
 			});
-			const { row, receipt: current } = readTargetRow(db);
-			if (current.input_id !== target.input_id || current.queue_position !== targetReceipt.queue_position || current.bound_version !== target.bound_version || current.disposition !== targetReceipt.disposition) throw new Error("Discard target changed during confirmation; inspect again");
+			const { row, receipt: current, pendingRestart } = readTargetRow(db);
+			if (current.input_id !== target.input_id || current.queue_position !== targetReceipt.queue_position || current.bound_version !== target.bound_version || current.disposition !== targetReceipt.disposition) {
+				throw new Error("Discard target changed during confirmation; inspect again");
+			}
+			if (initialPendingRestart) {
+				if (
+					!pendingRestart
+					|| pendingRestart.restart_id !== initialPendingRestart.restart_id
+					|| pendingRestart.from_attempt_id !== initialPendingRestart.from_attempt_id
+					|| pendingRestart.restart_seq !== initialPendingRestart.restart_seq
+					|| pendingRestart.max_restarts !== initialPendingRestart.max_restarts
+					|| pendingRestart.state !== "pending"
+					|| pendingRestart.launched_attempt_id !== null
+				) {
+					throw new Error("Discard target changed during confirmation; inspect again");
+				}
+				const dbVersion = schemaVersion(db);
+				if (dbVersion < FACTORY_STORAGE_VERSION) {
+					ensureCurrentSchema(db);
+				}
+				const nowIso = new Date().toISOString();
+				const discarded = buildRestartRow({
+					...pendingRestart,
+					state: "discarded",
+					launched_attempt_id: null,
+					updated_at: nowIso,
+				});
+				const updated = db.prepare(
+					`UPDATE factory_restarts SET state = ?, updated_at = ?, record_digest = ?
+					WHERE restart_id = ? AND state = 'pending' AND launched_attempt_id IS NULL`,
+				).run(discarded.state, discarded.updated_at, discarded.record_digest, pendingRestart.restart_id);
+				if (Number(updated.changes) !== 1) {
+					throw new Error("Discard target changed during confirmation; inspect again");
+				}
+				const attemptRows = db.prepare(
+					`SELECT attempt_id, factory_id, input_id, bound_version, request_id, task_id, canonical_checkout, checkout_key, state,
+						release_authorized, release_authorized_at, release_token_digest, release_nonce_digest, error, created_at, updated_at, record_digest
+					FROM factory_attempts WHERE input_id = ? ORDER BY created_at ASC, rowid ASC`,
+				).all(inputId).map(decodeStoredAttemptRow);
+				const taskIdByAttempt = new Map(attemptRows.map(a => [a.attempt_id, a.task_id]));
+				const restarts = selectRestartRowsForInput(db, factoryId, inputId, FACTORY_STORAGE_VERSION)
+					.map(r => toRestartRecordView(r, taskIdByAttempt));
+				return { ...current, restarts };
+			}
+			if (pendingRestart) {
+				throw new Error("Discard target changed during confirmation; inspect again");
+			}
 			const next = buildInputRow({ ...row, disposition: "discarded" });
 			db.prepare("UPDATE factory_inputs SET disposition=?, record_digest=? WHERE input_id=? AND disposition=?").run(next.disposition, next.record_digest, inputId, row.disposition);
 			return { ...current, disposition: "discarded" as const };

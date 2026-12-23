@@ -661,6 +661,8 @@
     attention_proposal_reason: "A learned-constraint proposal does nothing until a person confirms or rejects it.",
     attention_failed_run: "A run failed and needs a look",
     attention_failed_run_reason: "A launch or run failed, or its wrap-up could not finish cleanly.",
+    attention_pending_restart: (seq, max, rem) => (seq && max ? `Restart ${seq} of ${max} is pending (${rem} remaining)` : "A restart is pending"),
+    attention_pending_restart_reason: "This input will launch again automatically. Call it off in the managing Pi session if you no longer want it.",
     attention_result_failed: (p1) => `A recent run failed: ${p1}`,
     attention_result_partial: (p1) => `A recent run partly failed: ${p1}`,
     attention_result_reason: "This run settled without a clean result.",
@@ -691,6 +693,14 @@
     attention_cmd_proposals: (p1) => `/factory proposals ${p1}`,
     attention_cmd_receipt: (p1, p2) => `/factory receipt ${p1} ${p2}`,
     attention_cmd_queue: (p1) => `/factory queue ${p1} --all`,
+    attention_cmd_discard: (p1, p2) => `/factory discard ${p1} ${p2}`,
+    pending_restart_badge: (seq, max, rem) => (seq && max ? `Pending restart ${seq}/${max} (${rem} remaining)` : "Pending restart"),
+    receipt_runs: "Runs",
+    receipt_restarts: "Restarts",
+    receipt_run_number: "Run #",
+    receipt_restart_reason: "Restart reason",
+    receipt_trigger: "Trigger",
+    receipt_remaining: "Remaining",
     clock_join: (p1, p2) => `${p1} ${p2}`,
   });
 
@@ -2056,6 +2066,7 @@
     const proposals = [];
     const failedRuns = [];
     const results = [];
+    const pendingRestarts = [];
     const unconfirmedRequests = [];
     let unconfirmed = Boolean(live && live.state === "uncertain");
     if (q) {
@@ -2082,6 +2093,7 @@
         const entry = inputId ? entryByInput.get(inputId) : null;
         if (!entry) return true;
         if (entry.disposition === "cleared" || entry.disposition === "discarded") return false;
+        if (entry.disposition === "settled" && !isFinishedEntry(entry)) return false;
         if (isFinishedEntry(entry)) return recent.has(inputId);
         return true;
       };
@@ -2098,6 +2110,20 @@
           else requests.push({ key: `request:${ids.requestId || index}`, tier: "person", source: "request", view: "needs-you", requestState, ...ids });
         }
         else if (item.kind === "constraint_proposal") proposals.push({ key: `proposal:${ids.proposalId || index}`, tier: "person", source: "proposal", view: "needs-you", ...ids });
+        else if (item.kind === "pending_restart") {
+          pendingRestarts.push({
+            key: `restart:${attentionText(item.restart_id) || ids.inputId || index}`,
+            tier: "notice",
+            source: "pending_restart",
+            view: "work",
+            linkReference: attentionText(entryByInput.get(ids.inputId)?.reference),
+            restartSeq: typeof item.restart_seq === "number" ? item.restart_seq : null,
+            maxRestarts: typeof item.max_restarts === "number" ? item.max_restarts : null,
+            remainingRestarts: typeof item.remaining_restarts === "number" ? item.remaining_restarts : null,
+            trigger: attentionText(item.trigger),
+            ...ids,
+          });
+        }
         else if (item.kind === "failed_run") { if (stillRelevant(ids.inputId)) failedRuns.push({ key: `failed:${ids.attemptId || ids.inputId || index}`, tier: "failure", source: "failed_run", view: "work", linkReference: attentionText(entryByInput.get(ids.inputId)?.reference), ...ids }); }
         else unconfirmed = true;
       });
@@ -2110,7 +2136,7 @@
       }
     }
     const notices = unconfirmed ? [{ key: "notice:uncertain", tier: "notice", source: "uncertain", view: "work" }] : [];
-    const ordered = [...blocked, ...requests, ...proposals, ...failedRuns, ...results, ...unconfirmedRequests, ...notices];
+    const ordered = [...blocked, ...requests, ...proposals, ...failedRuns, ...results, ...pendingRestarts, ...unconfirmedRequests, ...notices];
     return { deleted: false, readable: q !== null, total: ordered.length, items: ordered.slice(0, ATTENTION_ITEM_CAP) };
   }
 
@@ -2172,6 +2198,10 @@
       case "proposal": {
         const id = token(item.proposalId);
         return { command: id ? T.attention_cmd_review(factoryId, id) : T.attention_cmd_proposals(factoryId), noSingleCommand: false };
+      }
+      case "pending_restart": {
+        const id = token(item.inputId);
+        return { command: id ? T.attention_cmd_discard(factoryId, id) : T.attention_cmd_inspect(factoryId), noSingleCommand: false };
       }
       case "result": {
         const ref = token(item.reference);

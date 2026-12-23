@@ -295,6 +295,7 @@ export async function launchOrRetryFactory(ctx: LaunchContext, request: Launch |
 	let committedCheckout: string | undefined;
 	let committedCheckoutKey: string | undefined;
 	let committedBoundVersion: string | undefined;
+	let committedRestart: LaunchResult["restart"];
 
 	const manifest = await bootstrap.launchFromDefinition({
 		definition: preflightDefinition,
@@ -595,6 +596,16 @@ export async function launchOrRetryFactory(ctx: LaunchContext, request: Launch |
 					if (Number(restartUpdate.changes) !== 1) {
 						throw new Error(`Pending restart ${pendingRestartRow.restart_id} was already claimed before reservation commit`);
 					}
+					committedRestart = {
+						restart_id: pendingRestartRow.restart_id,
+						restart_seq: pendingRestartRow.restart_seq,
+						max_restarts: pendingRestartRow.max_restarts,
+						remaining_restarts: Math.max(0, pendingRestartRow.max_restarts - pendingRestartRow.restart_seq),
+						trigger: pendingRestartRow.trigger,
+						reason: pendingRestartRow.reason,
+						from_attempt_id: pendingRestartRow.from_attempt_id,
+						...(reserveLookup.kind !== "none" && reserveLookup.fromTaskId ? { from_task_id: reserveLookup.fromTaskId } : {}),
+					};
 				}
 
 				const commitAuth = requireAuthority(request.authority);
@@ -807,7 +818,7 @@ export async function launchOrRetryFactory(ctx: LaunchContext, request: Launch |
 				if (retryRequest && historicalRows.length >= 1 && checkoutRuns.length >= 1) {
 					try {
 						const retryRestartLinks = new Map<string, string>();
-						if (releaseSchema >= FACTORY_STORAGE_VERSION) {
+						if (releaseSchema >= 15) {
 							for (const row of selectRestartRows(db, factoryId, releaseSchema)) {
 								if (row.input_id === headInput.input_id && row.state === "launched" && row.launched_attempt_id) {
 									retryRestartLinks.set(row.from_attempt_id, row.launched_attempt_id);
@@ -1129,5 +1140,6 @@ export async function launchOrRetryFactory(ctx: LaunchContext, request: Launch |
 		task_id: committedTaskId!,
 		release_authorized: true,
 		manifest,
+		...(committedRestart ? { restart: committedRestart } : {}),
 	};
 }

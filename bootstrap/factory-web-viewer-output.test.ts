@@ -4546,3 +4546,73 @@ test("Fix round 2 (ticket 05 B1 & N6): runner-clipped command excerpts drop trai
 		`${"Y".repeat(980)}{"artifacts":[{"path":"…`.length,
 	);
 });
+
+test("dependent node output scrubs upstream artifact paths in causes and disposition_reason", async t => {
+	const f = serviceFixture(t, ["builder", "reviewer"]);
+	const statePath = join(f.root, "factories.sqlite");
+	const coordinationPath = join(f.root, "factory-coordination.sqlite");
+	const ops = factoryOperations(statePath, f.service, { coordinationPath });
+	const secretArt = "private/upstream-secret-report.json";
+
+	const draft: GenerateRequest = {
+		project_cwd: f.cwd,
+		topology: "graph",
+		task: "Upstream artifact scrubbing",
+		agents: [
+			{ node_id: "build", persona: "builder", sub_task: "Produce artifact" },
+			{ node_id: "verify", persona: "reviewer", depends_on: ["build"], dependency_policy: "require_success", sub_task: "Verify build" },
+		],
+	};
+	const fac = ops({ action: "publish", name: "cause-scrub-fac", draft, sessionModel });
+	const auth = createManagerAuthority({ pi_session_id: "sess-cause-scrub" });
+	ops({ action: "resume", factory_id: fac.factory_id, authority: auth });
+	ops({ action: "submit", factory_id: fac.factory_id, authority: auth, reference: "cs-1", brief: "Check scrub" });
+	const launched = await ops({ action: "launch", factory_id: fac.factory_id, authority: auth });
+	const buildCfg = f.configs.find(c => c.node_id === "build")!;
+	const verifyCfg = f.configs.find(c => c.node_id === "verify")!;
+
+	const buildEntry = launched.manifest.pane_manifest.find(e => e.node_id === "build")!;
+	const verifyEntry = launched.manifest.pane_manifest.find(e => e.node_id === "verify")!;
+
+	// Upstream node reports partial with a relative artifact path
+	atomicJson(
+		resultPath(buildCfg.session_dir, buildEntry.instance_id),
+		completionRecord(
+			{ ...buildEntry, task_id: launched.task_id },
+			{
+				agent_name: "builder",
+				status: "partial",
+				summary: `Incomplete artifact ${secretArt}`,
+				detail: "",
+				artifacts: [{ type: "file", path: secretArt, description: "secret upstream report" }],
+			},
+			"none",
+			"2026-01-01T00:00:01.000Z",
+		),
+	);
+	// Dependent node records blocked disposition whose reason and cause mention the upstream artifact path
+	atomicJson(
+		dispositionPath(verifyCfg.session_dir, verifyEntry.instance_id),
+		dispositionRecord(
+			{ ...verifyEntry, task_id: launched.task_id },
+			"blocked",
+			`Blocked because ${secretArt} was incomplete`,
+			[{ node_id: "build", state: "partial", reason: `Produced partial output at ${secretArt}` }],
+			"2026-01-01T00:00:02.000Z",
+		),
+	);
+
+	const inspection = ops({ action: "inspect", factory_id: fac.factory_id });
+	const reader = createViewerReader({ statePath, coordinationPath, env: f.service.getEnvironment().env, home: f.service.getEnvironment().home });
+	const out = nodeOutputSnapshot(
+		fac.factory_id,
+		"verify",
+		inspection,
+		[{ manifest: launched.manifest, definition: inspection.definition!, attempt_id: launched.attempt_id, bound_version: launched.bound_version }],
+		reader.blockedPaths,
+	);
+	assert.equal(out.kind, "ok");
+	const text = JSON.stringify(out.body);
+	assert.equal(text.includes(secretArt), false, `upstream artifact path leaked in dependent node output: ${text}`);
+	assert.ok(text.includes("[redacted-path]"), `expected [redacted-path] in dependent node output: ${text}`);
+});

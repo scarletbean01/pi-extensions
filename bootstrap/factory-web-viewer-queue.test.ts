@@ -1555,7 +1555,8 @@ test("Queue, Receipt, and Inspect pin exact field-set allowlists and share consi
 
 				const rec = await getJson(`${viewer.url}${row.receipt_snapshot_url}`);
 				assert.equal(rec.status, 200, row.reference);
-				assert.deepEqual(Object.keys(rec.body).sort(), RECEIPT_KEYS, `receipt keys mismatch for ${row.reference}`);
+				const expectedReceiptKeys = noAttempt || row.disposition === "launching" ? RECEIPT_KEYS : [...RECEIPT_KEYS, "runs"].sort();
+				assert.deepEqual(Object.keys(rec.body).sort(), expectedReceiptKeys, `receipt keys mismatch for ${row.reference}`);
 
 				if (row.disposition === "discarded" || row.disposition === "queued" || row.disposition === "blocked" || row.disposition === "retryable") {
 					assert.deepEqual(Object.keys(rec.body.attempt).sort(), ATTEMPT_ABSENT_KEYS, `absent attempt keys mismatch for ${row.reference}`);

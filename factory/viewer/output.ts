@@ -730,12 +730,74 @@ function projectArtifactItem(
 	};
 }
 
+function mergeArtifactMatchers(
+	primary: ArtifactRedactionMatcher | undefined,
+	extra: ArtifactRedactionMatcher | undefined,
+): ArtifactRedactionMatcher | undefined {
+	if (!extra || (extra.exact.size === 0 && extra.lower.size === 0 && !extra.fallback)) return primary;
+	if (!primary || (primary.exact.size === 0 && primary.lower.size === 0 && !primary.fallback)) return extra;
+	return {
+		exact: primary.exact,
+		lower: primary.lower,
+		fallback: mergeArtifactMatchers(primary.fallback, extra),
+	};
+}
+
+/**
+ * Compile artifact path tokens from every other node in the run (including earlier review-loop
+ * attempts) so a dependent node's cause and disposition text cannot leak an upstream artifact path.
+ */
+function buildUpstreamArtifactMatcher(
+	resolved: Pick<ResolvedRunObservations, "manifest" | "roster" | "runBlockedPaths" | "observations" | "contexts">,
+	excludeNodeId: string,
+): ArtifactRedactionMatcher | undefined {
+	const { manifest, roster, runBlockedPaths, observations, contexts } = resolved;
+	const byInstance = new Map(manifest.pane_manifest.map(entry => [entry.instance_id, entry.node_id]));
+	const exact = new Set<string>();
+	const lower = new Set<string>();
+	for (const [otherNodeId, latestObs] of observations) {
+		if (otherNodeId === excludeNodeId) continue;
+		const launched = roster.get(otherNodeId);
+		const context = contexts.get(otherNodeId);
+		let attemptObsList: readonly ResolvedNodeObservation[] = [latestObs];
+		if (launched && context && context.latestAttemptNum > 1) {
+			try {
+				attemptObsList = resolveNodeAttempts(
+					manifest,
+					launched,
+					byInstance,
+					runBlockedPaths,
+					latestObs,
+					context.latestAttemptNum,
+					{ resolved: true, context },
+				).attempts;
+			} catch {
+				attemptObsList = [latestObs];
+			}
+		}
+		for (const attObs of attemptObsList) {
+			if (attObs.corrupt_or_unverified || !attObs.has_result) continue;
+			const artifacts = attObs.result_record?.result.artifacts;
+			if (!artifacts?.length) continue;
+			for (const artifact of artifacts) {
+				const compiled = compileArtifactRedactionMatcher(collectArtifactPathTokens([artifact], manifest.project_cwd));
+				for (const token of compiled.exact) exact.add(token);
+				for (const token of compiled.lower) lower.add(token);
+			}
+		}
+	}
+	if (exact.size === 0 && lower.size === 0) return undefined;
+	return { exact, lower };
+}
+
 function projectAttemptFromObservation(
 	obs: ResolvedNodeObservation,
 	blockedPaths: readonly string[],
 	projectCwd?: string,
 	sharedArtifactMatcher?: ArtifactRedactionMatcher,
+	upstreamArtifactMatcher?: ArtifactRedactionMatcher,
 ) {
+	const causeArtifactMatcher = mergeArtifactMatchers(sharedArtifactMatcher, upstreamArtifactMatcher);
 	const attemptIdVal = obs.corrupt_or_unverified || !obs.attempt_id
 		? {
 			absence: "evidence unavailable" as TypedAbsence,
@@ -797,9 +859,9 @@ function projectAttemptFromObservation(
 			disp.reason || `Recorded disposition: ${disp.state}.`,
 			OUTPUT_DISPOSITION_REASON_MAX_CHARS,
 			blockedPaths,
-			sharedArtifactMatcher,
+			causeArtifactMatcher,
 		);
-		const causes = projectScrubbedCauses(obs.raw_causes ?? obs.causes, blockedPaths, sharedArtifactMatcher);
+		const causes = projectScrubbedCauses(obs.raw_causes ?? obs.causes, blockedPaths, causeArtifactMatcher);
 		const command = projectAttemptCommand(disp.command_evidence, blockedPaths, sharedArtifactMatcher);
 		const delegate = projectAttemptDelegate(disp.delegate_evidence, blockedPaths, sharedArtifactMatcher);
 		const recordedAt = validateIsoTimestamp(disp.recorded_at);
@@ -900,9 +962,9 @@ function projectAttemptFromObservation(
 			obs.raw_reason || obs.reason || "Blocked by upstream review closure.",
 			OUTPUT_DISPOSITION_REASON_MAX_CHARS,
 			blockedPaths,
-			sharedArtifactMatcher,
+			causeArtifactMatcher,
 		);
-		const causes = projectScrubbedCauses(obs.raw_causes ?? obs.causes, blockedPaths, sharedArtifactMatcher);
+		const causes = projectScrubbedCauses(obs.raw_causes ?? obs.causes, blockedPaths, causeArtifactMatcher);
 		return notApplicable(
 			obs.attempt_status,
 			obs.attempt_status_text,
@@ -1190,8 +1252,15 @@ export function nodeOutputSnapshot(
 		),
 		resolved.manifest.project_cwd,
 	);
+	const upstreamArtifactMatcher = buildUpstreamArtifactMatcher(resolved, nodeId);
 	const projectedAttempts = resolvedAttempts.attempts.map((attObs, idx) =>
-		projectAttemptFromObservation(attObs, resolved.runBlockedPaths, resolved.manifest.project_cwd, attemptMatchers[idx]),
+		projectAttemptFromObservation(
+			attObs,
+			resolved.runBlockedPaths,
+			resolved.manifest.project_cwd,
+			attemptMatchers[idx],
+			upstreamArtifactMatcher,
+		),
 	);
 	const totalAttemptsVal = resolvedAttempts.totalAttemptsExact
 		? resolvedAttempts.totalAttempts

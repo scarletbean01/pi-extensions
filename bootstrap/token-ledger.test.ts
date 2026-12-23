@@ -588,7 +588,7 @@ test("SQLite v14 bump creates append-only factory_input_outcomes table and migra
 	// Fresh store is v14 with empty factory_input_outcomes table
 	const db14 = new DatabaseSync(dbPath, { readOnly: true });
 	try {
-		assert.equal(db14.prepare("PRAGMA user_version").get()?.user_version, 15);
+		assert.equal(db14.prepare("PRAGMA user_version").get()?.user_version, 16);
 		assert.equal(db14.prepare("SELECT COUNT(*) AS n FROM factory_input_outcomes").get()?.n, 0);
 	} finally {
 		db14.close();
@@ -615,7 +615,7 @@ test("SQLite v14 bump creates append-only factory_input_outcomes table and migra
 
 	const migrated = new DatabaseSync(dbPath, { readOnly: true });
 	try {
-		assert.equal(migrated.prepare("PRAGMA user_version").get()?.user_version, 15);
+		assert.equal(migrated.prepare("PRAGMA user_version").get()?.user_version, 16);
 		assert.equal(migrated.prepare("SELECT COUNT(*) AS n FROM factory_inputs WHERE factory_id = ?").get(fac.factory_id)?.n, 2);
 		assert.equal(migrated.prepare("SELECT COUNT(*) AS n FROM factory_attempts WHERE factory_id = ?").get(fac.factory_id)?.n, 1);
 		assert.equal(migrated.prepare("SELECT COUNT(*) AS n FROM factory_input_outcomes").get()?.n, 0);
@@ -673,14 +673,14 @@ test("SQLite v14 bump creates append-only factory_input_outcomes table and migra
 	assert.equal(relMissing.kind, "uncertain");
 	assert.match(relMissing.reason, /outcome table is missing/i);
 
-	// Unknown future version 16 fails closed
+	// Unknown future version 17 fails closed
 	const future = new DatabaseSync(dbPath);
 	try {
-		future.exec("PRAGMA user_version = 16;");
+		future.exec("PRAGMA user_version = 17;");
 	} finally {
 		future.close();
 	}
-	assert.throws(() => open()({ action: "inspect", factory_id: fac.factory_id }), /unsupported.*16/i);
+	assert.throws(() => open()({ action: "inspect", factory_id: fac.factory_id }), /unsupported.*17/i);
 	const relFuture = inspectFactoryReleaseState({
 		taskId: run.task_id,
 		token: manifest.token,
@@ -689,5 +689,5 @@ test("SQLite v14 bump creates append-only factory_input_outcomes table and migra
 		releaseMarker,
 	});
 	assert.equal(relFuture.kind, "uncertain");
-	assert.match(relFuture.reason, /unsupported.*16/i);
+	assert.match(relFuture.reason, /unsupported.*17/i);
 });

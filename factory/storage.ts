@@ -46,6 +46,7 @@ import {
 	type StoredAttempt,
 	type StoredCheckoutHold,
 	type StoredRestartReport,
+	type RestartState,
 	type RestartTrigger,
 	type StoredFactory,
 	type StoredFactoryDeletion,
@@ -432,13 +433,87 @@ export interface ClearanceEligibility {
 	consequences: string;
 }
 
-export interface AttentionItem { kind: "failed_run" | "uncertain" | "intervention" | "constraint_proposal" | "report_notice"; attempt_id?: string; input_id?: string; task_id?: string; request_id?: string; proposal_id?: string; request_state?: "awaiting_answer" | "awaiting_consumption" | "uncertain"; reason: string }
+export interface RestartRecordView {
+	restart_id: string;
+	from_attempt_id: string;
+	from_task_id?: string;
+	restart_seq: number;
+	max_restarts: number;
+	remaining_restarts: number;
+	trigger: RestartTrigger;
+	reason: string;
+	state: RestartState;
+	launched_attempt_id: string | null;
+	launched_task_id?: string | null;
+	created_at: string;
+	updated_at: string;
+}
+
+export interface PendingRestartView {
+	restart_id: string;
+	from_attempt_id: string;
+	from_task_id?: string;
+	restart_seq: number;
+	max_restarts: number;
+	remaining_restarts: number;
+	trigger: RestartTrigger;
+	reason: string;
+	created_at: string;
+	updated_at: string;
+}
+
+export interface ReceiptRunView {
+	run_number: number;
+	attempt_id: string;
+	task_id: string;
+	request_id: string;
+	bound_version: string;
+	state: string;
+	release_authorized: boolean;
+	release_authorized_at: string | null;
+	outcome?: string | null;
+	created_at: string;
+	updated_at: string;
+	restart?: {
+		restart_id: string;
+		restart_seq: number;
+		max_restarts: number;
+		trigger: RestartTrigger;
+		reason: string;
+		from_attempt_id: string;
+		from_task_id?: string;
+	};
+}
+
+export interface RestartExhaustedInfo {
+	used_restarts: number;
+	max_restarts: number;
+	trigger: RestartTrigger;
+	reason: string;
+}
+
+export interface AttentionItem {
+	kind: "failed_run" | "uncertain" | "intervention" | "constraint_proposal" | "report_notice" | "pending_restart";
+	attempt_id?: string;
+	input_id?: string;
+	task_id?: string;
+	request_id?: string;
+	proposal_id?: string;
+	request_state?: "awaiting_answer" | "awaiting_consumption" | "uncertain";
+	restart_id?: string;
+	restart_seq?: number;
+	max_restarts?: number;
+	remaining_restarts?: number;
+	trigger?: RestartTrigger;
+	reason: string;
+}
 
 export type AttemptSettlement = SettlementObservations & {
 	capacity_release: "held" | "released";
 	settled_at?: string;
 	released_holds?: { factory_held_at: string; checkout_held_at: string };
 	restart_unavailable_reason?: string;
+	restart_exhausted?: RestartExhaustedInfo;
 };
 
 export interface InputReceipt {
@@ -455,6 +530,9 @@ export interface InputReceipt {
 	deleted?: boolean;
 	deletion?: FactoryDeletionInfo;
 	has_pending_restart?: boolean;
+	pending_restart?: PendingRestartView;
+	restarts?: RestartRecordView[];
+	runs?: ReceiptRunView[];
 	attempt?: AttemptSummary;
 }
 
@@ -580,6 +658,16 @@ export type LaunchResult = {
 	task_id: string;
 	release_authorized: boolean;
 	manifest: BootstrapManifest;
+	restart?: {
+		restart_id: string;
+		restart_seq: number;
+		max_restarts: number;
+		remaining_restarts: number;
+		trigger: RestartTrigger;
+		reason: string;
+		from_attempt_id: string;
+		from_task_id?: string;
+	};
 };
 export type ResumeResult = {
 	factory: Factory;
@@ -993,17 +1081,17 @@ export function hasTable(db: DatabaseSync, name: string): boolean {
 }
 
 /**
- * Current factory SQLite storage version (v15): adds `factory_restarts` for durable
- * pending and launched **Restart** records linked to settled failed or blocked runs.
+ * Current factory SQLite storage version (v16): extends `factory_restarts.state` CHECK
+ * constraint with `'discarded'` so operators can call off a pending **Restart** durably.
  */
 export { FACTORY_STORAGE_VERSION };
-export type SchemaVer = 0 | 1 | 2 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | typeof FACTORY_STORAGE_VERSION;
+export type SchemaVer = 0 | 1 | 2 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | typeof FACTORY_STORAGE_VERSION;
 export function schemaVersion(db: DatabaseSync): SchemaVer {
 	const version = db.prepare("PRAGMA user_version").get()?.user_version;
 	if (version === 3) {
 		throw new Error("Unsupported path-only factory launch schema version 3 without physical checkout identity; refusing unsafe rekeying or clearance");
 	}
-	if (version !== 0 && version !== 1 && version !== 2 && version !== 4 && version !== 5 && version !== 6 && version !== 7 && version !== 8 && version !== 9 && version !== 10 && version !== 11 && version !== 12 && version !== 13 && version !== 14 && version !== FACTORY_STORAGE_VERSION) throw new Error(`Unsupported factory storage version ${version}`);
+	if (version !== 0 && version !== 1 && version !== 2 && version !== 4 && version !== 5 && version !== 6 && version !== 7 && version !== 8 && version !== 9 && version !== 10 && version !== 11 && version !== 12 && version !== 13 && version !== 14 && version !== 15 && version !== FACTORY_STORAGE_VERSION) throw new Error(`Unsupported factory storage version ${version}`);
 	if (version === 0 && db.prepare("SELECT 1 FROM sqlite_schema LIMIT 1").get()) {
 		throw new Error("Factory storage corruption detected: version-zero database has a nonempty schema");
 	}
@@ -1029,7 +1117,7 @@ export function schemaVersion(db: DatabaseSync): SchemaVer {
 	if (version >= 14 && !hasTable(db, "factory_input_outcomes")) {
 		throw new Error(MISSING_OUTCOME_TABLE_ERROR);
 	}
-	if (version >= FACTORY_STORAGE_VERSION && !hasTable(db, "factory_restarts")) {
+	if (version >= 15 && !hasTable(db, "factory_restarts")) {
 		throw new Error(MISSING_RESTART_TABLE_ERROR);
 	}
 	return version;
@@ -1216,6 +1304,41 @@ export function readFailure(error: unknown): unknown {
 		: error;
 }
 
+function migrateRestartsTableToV16(db: DatabaseSync): void {
+	db.exec(`
+		CREATE TABLE factory_restarts_v16 (
+			restart_id TEXT PRIMARY KEY NOT NULL,
+			factory_id TEXT NOT NULL REFERENCES factories(factory_id),
+			input_id TEXT NOT NULL REFERENCES factory_inputs(input_id),
+			from_attempt_id TEXT NOT NULL UNIQUE REFERENCES factory_attempts(attempt_id),
+			restart_seq INTEGER NOT NULL CHECK (restart_seq >= ${RESTART_MIN_LIMIT} AND restart_seq <= ${RESTART_MAX_LIMIT}),
+			max_restarts INTEGER NOT NULL CHECK (max_restarts >= ${RESTART_MIN_LIMIT} AND max_restarts <= ${RESTART_MAX_LIMIT}),
+			trigger TEXT NOT NULL CHECK (trigger IN (${RESTART_TRIGGER_CHECK_SQL})),
+			reason TEXT NOT NULL,
+			state TEXT NOT NULL CHECK (state IN (${RESTART_STATE_CHECK_SQL})),
+			launched_attempt_id TEXT UNIQUE REFERENCES factory_attempts(attempt_id),
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL,
+			record_digest TEXT NOT NULL,
+			UNIQUE (factory_id, input_id, restart_seq)
+		) STRICT;
+		INSERT INTO factory_restarts_v16 (
+			restart_id, factory_id, input_id, from_attempt_id, restart_seq, max_restarts,
+			trigger, reason, state, launched_attempt_id, created_at, updated_at, record_digest
+		) SELECT
+			restart_id, factory_id, input_id, from_attempt_id, restart_seq, max_restarts,
+			trigger, reason, state, launched_attempt_id, created_at, updated_at, record_digest
+		FROM factory_restarts;
+		DROP TABLE factory_restarts;
+		ALTER TABLE factory_restarts_v16 RENAME TO factory_restarts;
+		CREATE INDEX IF NOT EXISTS factory_restarts_by_input
+			ON factory_restarts (factory_id, input_id, restart_seq);
+		CREATE UNIQUE INDEX IF NOT EXISTS factory_restarts_one_pending_per_input
+			ON factory_restarts (factory_id, input_id) WHERE state = 'pending';
+		PRAGMA user_version = ${FACTORY_STORAGE_VERSION};
+	`);
+}
+
 export function ensureCurrentSchema(db: DatabaseSync): void {
 	ensureV7Schema(db);
 	if (schemaVersion(db) === 7) {
@@ -1233,6 +1356,7 @@ export function ensureCurrentSchema(db: DatabaseSync): void {
 	if (schemaVersion(db) === 12) db.exec(`${FACTORY_DELETION_TABLE_SQL}\nPRAGMA user_version = 13;`);
 	if (schemaVersion(db) === 13) db.exec(`${FACTORY_INPUT_OUTCOMES_TABLE_SQL}\nPRAGMA user_version = 14;`);
 	if (schemaVersion(db) === 14) db.exec(`${FACTORY_RESTARTS_TABLE_SQL}\nPRAGMA user_version = ${FACTORY_STORAGE_VERSION};`);
+	if (schemaVersion(db) === 15) migrateRestartsTableToV16(db);
 }
 
 export function ensureV4Schema(db: DatabaseSync): SchemaVer {
@@ -1541,15 +1665,15 @@ export function resolveBoundVersion(
 }
 
 /** Run controls and release gates also accept legacy runs, without migrating their storage. */
-export function assertLaunchStorageSchema(db: DatabaseSync, gate: string): 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | typeof FACTORY_STORAGE_VERSION {
+export function assertLaunchStorageSchema(db: DatabaseSync, gate: string): 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | typeof FACTORY_STORAGE_VERSION {
 	const version = schemaVersion(db);
-	if (version !== 4 && version !== 5 && version !== 6 && version !== 7 && version !== 8 && version !== 9 && version !== 10 && version !== 11 && version !== 12 && version !== 13 && version !== 14 && version !== FACTORY_STORAGE_VERSION) throw new Error(`Factory storage version mismatch at ${gate}`);
+	if (version !== 4 && version !== 5 && version !== 6 && version !== 7 && version !== 8 && version !== 9 && version !== 10 && version !== 11 && version !== 12 && version !== 13 && version !== 14 && version !== 15 && version !== FACTORY_STORAGE_VERSION) throw new Error(`Factory storage version mismatch at ${gate}`);
 	return version;
 }
 
 export function verifyBoundVersionAtGate(
 	db: DatabaseSync,
-	schemaVer: 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | typeof FACTORY_STORAGE_VERSION,
+	schemaVer: 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | typeof FACTORY_STORAGE_VERSION,
 	factoryRow: StoredFactory,
 	boundVersion: string,
 	checkout: string,
@@ -1691,14 +1815,67 @@ export function decodeStoredRestartRow(value: unknown): StoredRestart {
 	};
 }
 
+export function remainingRestartsFor(row: Pick<StoredRestart, "state" | "restart_seq" | "max_restarts">): number {
+	if (row.state === "discarded") return 0;
+	if (row.state === "pending") return Math.max(0, row.max_restarts - row.restart_seq + 1);
+	return Math.max(0, row.max_restarts - row.restart_seq);
+}
+
+export function toPendingRestartView(row: StoredRestart, taskIdByAttempt?: ReadonlyMap<string, string>): PendingRestartView {
+	const fromTaskId = taskIdByAttempt?.get(row.from_attempt_id);
+	return {
+		restart_id: row.restart_id,
+		from_attempt_id: row.from_attempt_id,
+		...(fromTaskId ? { from_task_id: fromTaskId } : {}),
+		restart_seq: row.restart_seq,
+		max_restarts: row.max_restarts,
+		remaining_restarts: remainingRestartsFor(row),
+		trigger: row.trigger,
+		reason: row.reason,
+		created_at: row.created_at,
+		updated_at: row.updated_at,
+	};
+}
+
+export function toRestartRecordView(row: StoredRestart, taskIdByAttempt?: ReadonlyMap<string, string>): RestartRecordView {
+	const fromTaskId = taskIdByAttempt?.get(row.from_attempt_id);
+	const launchedTaskId = row.launched_attempt_id ? (taskIdByAttempt?.get(row.launched_attempt_id) ?? null) : null;
+	return {
+		restart_id: row.restart_id,
+		from_attempt_id: row.from_attempt_id,
+		...(fromTaskId ? { from_task_id: fromTaskId } : {}),
+		restart_seq: row.restart_seq,
+		max_restarts: row.max_restarts,
+		remaining_restarts: remainingRestartsFor(row),
+		trigger: row.trigger,
+		reason: row.reason,
+		state: row.state,
+		launched_attempt_id: row.launched_attempt_id,
+		launched_task_id: launchedTaskId,
+		created_at: row.created_at,
+		updated_at: row.updated_at,
+	};
+}
+
 export function selectRestartRows(db: DatabaseSync, factoryId: string, version: SchemaVer): StoredRestart[] {
-	if (version < FACTORY_STORAGE_VERSION) return [];
+	if (version < 15) return [];
 	if (!hasTable(db, "factory_restarts")) throw new Error(MISSING_RESTART_TABLE_ERROR);
 	const rows = db.prepare(
 		`SELECT restart_id, factory_id, input_id, from_attempt_id, restart_seq, max_restarts, trigger, reason,
 			state, launched_attempt_id, created_at, updated_at, record_digest
 		FROM factory_restarts WHERE factory_id = ? ORDER BY input_id ASC, restart_seq ASC`,
 	).all(factoryId).map(decodeStoredRestartRow);
+	return rows.map(validateRestartRow);
+}
+
+export function selectRestartRowsForInput(db: DatabaseSync, factoryId: string, inputId: string, version: SchemaVer): StoredRestart[] {
+	if (version < 15) return [];
+	if (!hasTable(db, "factory_restarts")) throw new Error(MISSING_RESTART_TABLE_ERROR);
+	const rows = db.prepare(
+		`SELECT restart_id, factory_id, input_id, from_attempt_id, restart_seq, max_restarts, trigger, reason,
+			state, launched_attempt_id, created_at, updated_at, record_digest
+		FROM factory_restarts WHERE factory_id = ? AND input_id = ? ORDER BY restart_seq ASC`,
+	).all(factoryId, inputId).map(decodeStoredRestartRow);
 	return rows.map(validateRestartRow);
 }
 
@@ -1711,7 +1888,7 @@ export function selectPendingRestartInputIds(db: DatabaseSync, factoryId: string
 }
 
 export function selectPendingRestartForInput(db: DatabaseSync, factoryId: string, inputId: string, version: SchemaVer): StoredRestart | undefined {
-	if (version < FACTORY_STORAGE_VERSION) return undefined;
+	if (version < 15) return undefined;
 	if (!hasTable(db, "factory_restarts")) throw new Error(MISSING_RESTART_TABLE_ERROR);
 	const raw = db.prepare(
 		`SELECT restart_id, factory_id, input_id, from_attempt_id, restart_seq, max_restarts, trigger, reason,
@@ -1726,15 +1903,7 @@ export function hasPendingRestartForInput(db: DatabaseSync, factoryId: string, i
 }
 
 export function countRestartsForInput(db: DatabaseSync, factoryId: string, inputId: string, version: SchemaVer): number {
-	if (version < FACTORY_STORAGE_VERSION) return 0;
-	if (!hasTable(db, "factory_restarts")) throw new Error(MISSING_RESTART_TABLE_ERROR);
-	const rows = db.prepare(
-		`SELECT restart_id, factory_id, input_id, from_attempt_id, restart_seq, max_restarts, trigger, reason,
-			state, launched_attempt_id, created_at, updated_at, record_digest
-		FROM factory_restarts WHERE factory_id = ? AND input_id = ? ORDER BY restart_seq ASC`,
-	).all(factoryId, inputId).map(decodeStoredRestartRow);
-	for (const row of rows) validateRestartRow(row);
-	return rows.length;
+	return selectRestartRowsForInput(db, factoryId, inputId, version).length;
 }
 
 export function selectRestartedLinks(db: DatabaseSync, factoryId: string, version: SchemaVer): Map<string, string> {
@@ -1832,7 +2001,7 @@ export function lookupRestartReportForAttemptLaunch(
 		restart = options.pendingRestart;
 		fromTaskId = options.attempts?.find(a => a.attempt_id === restart!.from_attempt_id)?.task_id;
 	} else {
-		if (!options.retryPriorAttemptId || !options.attempts?.length || version < FACTORY_STORAGE_VERSION) {
+		if (!options.retryPriorAttemptId || !options.attempts?.length || version < 15) {
 			return { kind: "none" };
 		}
 		const attempts = options.attempts;

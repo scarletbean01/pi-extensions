@@ -1,5 +1,5 @@
 import { isInputFinal } from "../bootstrap/factory-records.ts";
-import type { AttemptSummary, FactoryDeletionInfo, HeadStatus, Inspection, InputDisposition } from "./operations.ts";
+import type { AttemptSummary, FactoryDeletionInfo, HeadStatus, Inspection, InputDisposition, PendingRestartView } from "./operations.ts";
 
 const BRIEF_PREVIEW_MAX = 60;
 const SHORT_TASK_ID_MAX = 16;
@@ -84,6 +84,7 @@ export interface QueueRowView {
 	brief_preview: string;
 	uncertainty: string[] | null;
 	has_pending_restart?: boolean;
+	pending_restart?: PendingRestartView;
 }
 
 export interface QueueView {
@@ -162,6 +163,7 @@ export function buildQueueView(view: Inspection, openOnly = false): QueueView {
 			brief_preview: sanitizeBriefPreview(item.brief),
 			uncertainty: attempt?.uncertainty?.length ? [...attempt.uncertainty] : null,
 			...(item.has_pending_restart ? { has_pending_restart: true } : {}),
+			...(item.pending_restart ? { pending_restart: item.pending_restart } : {}),
 		};
 	});
 	const rows = openOnly ? allRows.filter(isOpenQueueRow) : allRows;
@@ -245,7 +247,11 @@ export function formatQueueTable(q: QueueView): string {
 		const cells = q.inputs.map(row => [
 			`${row.is_head ? "*" : ""}${row.queue_position}`,
 			stripControlToSingleLine(row.reference),
-			row.disposition,
+			row.has_pending_restart
+				? (row.pending_restart
+					? `${row.disposition} (restart ${row.pending_restart.restart_seq}/${row.pending_restart.max_restarts}, ${row.pending_restart.remaining_restarts} left)`
+					: `${row.disposition} (restart pending)`)
+				: row.disposition,
 			row.attempt_state ? `${row.attempt_state}${row.earlier_attempts > 0 ? ` (+${row.earlier_attempts} prior)` : ""}` : "-",
 			row.run_outcome ?? "-",
 			row.short_task_id ?? "-",
@@ -265,8 +271,13 @@ export function formatQueueTable(q: QueueView): string {
 	const headRow = q.head_status.input_id
 		? q.inputs.find(item => item.input_id === q.head_status.input_id)
 		: undefined;
+	const headRestartNote = headRow?.pending_restart
+		? ` (pending restart ${headRow.pending_restart.restart_seq}/${headRow.pending_restart.max_restarts}, ${headRow.pending_restart.remaining_restarts} remaining)`
+		: headRow?.has_pending_restart
+			? " (pending restart)"
+			: "";
 	const headLine = q.head_status.input_id
-		? `Head: ${headRow ? `#${headRow.queue_position} ` : ""}${stripControlToSingleLine(q.head_status.reference ?? q.head_status.input_id)} (${stripControlToSingleLine(q.head_status.input_id)}) — ${q.head_status.eligible ? "eligible" : `blocked (${q.head_status.blocking_kind ?? "blocked"}: ${truncateText(stripControlToSingleLine(q.head_status.reason ?? ""), 110)})`}`
+		? `Head: ${headRow ? `#${headRow.queue_position} ` : ""}${stripControlToSingleLine(q.head_status.reference ?? q.head_status.input_id)} (${stripControlToSingleLine(q.head_status.input_id)})${headRestartNote} — ${q.head_status.eligible ? "eligible" : `blocked (${q.head_status.blocking_kind ?? "blocked"}: ${truncateText(stripControlToSingleLine(q.head_status.reason ?? ""), 110)})`}`
 		: `Head: none — ${q.head_status.blocking_kind ?? "empty"}${q.head_status.reason ? `: ${truncateText(stripControlToSingleLine(q.head_status.reason), 110)}` : ""}`;
 	const holdNote = q.capacity.blocking_hold
 		? ` · held by ${stripControlToSingleLine(shortTaskId(q.capacity.blocking_hold.task_id) ?? q.capacity.blocking_hold.task_id)} (${q.capacity.blocking_hold.scope})`

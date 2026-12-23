@@ -26,6 +26,7 @@ import {
 	type StoredInputOutcome,
 	type StoredManagedRun,
 	type StoredManager,
+	type StoredRestart,
 	type StoredState,
 } from "../bootstrap/factory-records.ts";
 import type { DirectionRequestView } from "../bootstrap/factory-requests.ts";
@@ -107,15 +108,20 @@ import {
 	selectManagedRunsForCheckoutKey,
 	selectManagedRunsForFactory,
 	lookupRestartReportForAttemptLaunch,
+	remainingRestartsFor,
 	selectManager,
 	selectPendingRestartForInput,
 	selectPendingRestartInputIds,
 	selectPointer,
 	selectRestartedLinks,
+	selectRestartRows,
+	selectRestartRowsForInput,
 	selectState,
 	summarizeNodePolicies,
 	summary,
 	toDeletionInfo,
+	toPendingRestartView,
+	toRestartRecordView,
 	unmanagedFactoryError,
 	validateToken,
 	verifyEstablishedState,
@@ -1753,8 +1759,20 @@ export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: 
 			let stopped: boolean | undefined;
 			let controlError: string | undefined;
 			try { stopped = isFactoryStopped(db, factoryId, version); } catch (error) { controlError = errorMessage(error); }
-			const pendingRestartInputIds = selectPendingRestartInputIds(db, factoryId, version);
-			const restartedLinks = selectRestartedLinks(db, factoryId, version);
+			const restartRows = selectRestartRows(db, factoryId, version);
+			const pendingRestartInputIds = new Set<string>();
+			const pendingRestartByInput = new Map<string, StoredRestart>();
+			const pendingRestartFromAttemptIds = new Set<string>();
+			const restartedLinks = new Map<string, string>();
+			for (const r of restartRows) {
+				if (r.state === "pending") {
+					pendingRestartInputIds.add(r.input_id);
+					pendingRestartByInput.set(r.input_id, r);
+					pendingRestartFromAttemptIds.add(r.from_attempt_id);
+				} else if (r.state === "launched" && r.launched_attempt_id) {
+					restartedLinks.set(r.from_attempt_id, r.launched_attempt_id);
+				}
+			}
 			// Launch eligibility is evaluated against the head's bound version, never the current pointer.
 			const head = firstWaitingInput(verifiedQueue, attempts, pendingRestartInputIds);
 			const headBound = head ? resolveBoundVersion(catalog, row, head.bound_version) : undefined;
@@ -1910,13 +1928,31 @@ export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: 
 					: att)
 				: ev.attempts;
 			const attemptByInput = new Map(annotatedAttempts.map(a => [a.input_id, a]));
+			const taskIdByAttempt = new Map(annotatedAttempts.map(a => [a.attempt_id, a.task_id]));
 			const queueWithAttempts = verifiedQueue.map(item => {
 				const att = attemptByInput.get(item.input_id);
-				const pendingRestart = pendingRestartInputIds.has(item.input_id);
+				const pending = pendingRestartByInput.get(item.input_id);
 				return {
 					...item,
-					...(pendingRestart ? { has_pending_restart: true } : {}),
+					...(pending ? { has_pending_restart: true, pending_restart: toPendingRestartView(pending, taskIdByAttempt) } : {}),
 					...(att ? { attempt: att } : {}),
+				};
+			});
+			const pendingRestartAttention: AttentionItem[] = [...pendingRestartByInput.values()].map(pending => {
+				const fromTaskId = taskIdByAttempt.get(pending.from_attempt_id);
+				const remaining = remainingRestartsFor(pending);
+				const triggerLabel = pending.trigger === "run_blocked" ? "blocked" : "failed";
+				return {
+					kind: "pending_restart",
+					input_id: pending.input_id,
+					attempt_id: pending.from_attempt_id,
+					...(fromTaskId ? { task_id: fromTaskId } : {}),
+					restart_id: pending.restart_id,
+					restart_seq: pending.restart_seq,
+					max_restarts: pending.max_restarts,
+					remaining_restarts: remaining,
+					trigger: pending.trigger,
+					reason: `Restart ${pending.restart_seq}/${pending.max_restarts} pending (${remaining} remaining) after ${triggerLabel} run (${pending.reason}); call off with /factory discard ${factoryId} ${pending.input_id}`,
 				};
 			});
 			const steeringRuns = ev.attempts.filter(attempt => attempt.release_authorized).map(attempt => {
@@ -1964,6 +2000,7 @@ export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: 
 					...(requestEvidenceError ? [{ kind: "uncertain" as const, reason: requestEvidenceError }] : []),
 					...(controlError ? [{ kind: "uncertain" as const, reason: controlError }] : []),
 					...(interventions ?? []),
+					...pendingRestartAttention,
 					...proposalAttention,
 					...(restartReportError ? [{ kind: "uncertain" as const, reason: restartReportError }] : []),
 					...(retryMissingReport ? [{
@@ -1975,8 +2012,15 @@ export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: 
 					}] : []),
 					...ev.attempts.flatMap((att): AttentionItem[] => att.node_counts_error ? [{ kind: "report_notice", attempt_id: att.attempt_id, input_id: att.input_id, task_id: att.task_id, reason: att.node_counts_error }] : []),
 					...ev.attempts.flatMap((att): AttentionItem[] => att.settlement?.restart_unavailable_reason ? [{ kind: "report_notice", attempt_id: att.attempt_id, input_id: att.input_id, task_id: att.task_id, reason: `Restart skipped: ${att.settlement.restart_unavailable_reason}` }] : []),
+					...ev.attempts.flatMap((att): AttentionItem[] => att.settlement?.restart_exhausted ? [{
+						kind: "report_notice",
+						attempt_id: att.attempt_id,
+						input_id: att.input_id,
+						task_id: att.task_id,
+						reason: `Restart limit used up (${att.settlement.restart_exhausted.used_restarts}/${att.settlement.restart_exhausted.max_restarts}) after ${att.settlement.restart_exhausted.trigger === "run_blocked" ? "blocked" : "failed"} run (${att.settlement.restart_exhausted.reason}); input settled without restarting`,
+					}] : []),
 					...ev.attempts.filter(att => att.state === "failed_before_release" && !att.historical).map((att): AttentionItem => ({ kind: "failed_run", attempt_id: att.attempt_id, input_id: att.input_id, task_id: att.task_id, reason: att.error ?? "Launch failed before release; inspect the retained attempt" })),
-					...ev.attempts.flatMap(att => (att.settlement?.attention ?? []).map((reason): AttentionItem => ({ kind: "failed_run", attempt_id: att.attempt_id, input_id: att.input_id, task_id: att.task_id, reason }))),
+					...ev.attempts.filter(att => !pendingRestartFromAttemptIds.has(att.attempt_id)).flatMap(att => (att.settlement?.attention ?? []).map((reason): AttentionItem => ({ kind: "failed_run", attempt_id: att.attempt_id, input_id: att.input_id, task_id: att.task_id, reason }))),
 					...ev.attempts.filter(att => att.settlement?.capacity_release === "held" && att.settlement.execution_settlement.state === "unknown" && !att.uncertainty?.length).map((att): AttentionItem => ({ kind: "uncertain", attempt_id: att.attempt_id, input_id: att.input_id, task_id: att.task_id, reason: `capacity hold cannot be released: ${att.settlement!.execution_settlement.reason}${att.clearance_eligibility?.eligible ? "; operator clearance is available (/factory clear)" : ""}` })),
 					...ev.uncertainty.map((reason): AttentionItem => ({ kind: "uncertain", reason })),
 				],
@@ -2019,16 +2063,55 @@ export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: 
 			throw new Error(`Receipt not found for factory ${factoryId} (${hasRef ? `reference "${lookupRef}"` : `input_id "${lookupId}"`})`);
 		}
 		const receipt = verifyInputRow(stored, maybeCatalog?.currentVersion);
-		const pendingRestart = hasPendingRestartForInput(db, factoryId, receipt.input_id, version);
-		const receiptWithRestart = pendingRestart ? { ...receipt, has_pending_restart: true } : receipt;
+		const inputRestarts = selectRestartRowsForInput(db, factoryId, receipt.input_id, version);
+		const pendingRestartRow = inputRestarts.find(r => r.state === "pending");
 		if (version >= 4) {
-			const attemptRow = db.prepare(
+			const attemptRows = db.prepare(
 				`SELECT attempt_id, factory_id, input_id, bound_version, request_id, task_id, canonical_checkout, checkout_key, state,
 					release_authorized, release_authorized_at, release_token_digest, release_nonce_digest, error, created_at, updated_at, record_digest
-				FROM factory_attempts WHERE input_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1`,
-			).get(receipt.input_id) as StoredAttempt | undefined;
-			if (attemptRow) {
-				const verifiedAttempt = verifyAttemptRow(attemptRow, maybeCatalog?.currentVersion);
+				FROM factory_attempts WHERE input_id = ? ORDER BY created_at ASC, rowid ASC`,
+			).all(receipt.input_id).map(decodeStoredAttemptRow);
+			const taskIdByAttempt = new Map(attemptRows.map(a => [a.attempt_id, a.task_id]));
+			const restartByLaunchedAttempt = new Map<string, StoredRestart>();
+			for (const r of inputRestarts) {
+				if (r.launched_attempt_id) restartByLaunchedAttempt.set(r.launched_attempt_id, r);
+			}
+			const restartFields = {
+				...(pendingRestartRow ? { has_pending_restart: true, pending_restart: toPendingRestartView(pendingRestartRow, taskIdByAttempt) } : {}),
+				...(inputRestarts.length > 0 ? { restarts: inputRestarts.map(r => toRestartRecordView(r, taskIdByAttempt)) } : {}),
+			};
+			if (attemptRows.length > 0) {
+				const verifiedAttempts = attemptRows.map(row => verifyAttemptRow(row, maybeCatalog?.currentVersion));
+				const runs = verifiedAttempts.map((att, idx) => {
+					const launchedBy = restartByLaunchedAttempt.get(att.attempt_id);
+					const fromTaskId = launchedBy ? taskIdByAttempt.get(launchedBy.from_attempt_id) : undefined;
+					const outcome = att.settlement?.outcome ?? att.clearance?.observations.outcome ?? null;
+					return {
+						run_number: idx + 1,
+						attempt_id: att.attempt_id,
+						task_id: att.task_id,
+						request_id: att.request_id,
+						bound_version: att.bound_version,
+						state: att.state,
+						release_authorized: att.release_authorized,
+						release_authorized_at: att.release_authorized_at,
+						...(outcome ? { outcome } : {}),
+						created_at: att.created_at,
+						updated_at: att.updated_at,
+						...(launchedBy ? {
+							restart: {
+								restart_id: launchedBy.restart_id,
+								restart_seq: launchedBy.restart_seq,
+								max_restarts: launchedBy.max_restarts,
+								trigger: launchedBy.trigger,
+								reason: launchedBy.reason,
+								from_attempt_id: launchedBy.from_attempt_id,
+								...(fromTaskId ? { from_task_id: fromTaskId } : {}),
+							},
+						} : {}),
+					};
+				});
+				const verifiedAttempt = verifiedAttempts[verifiedAttempts.length - 1]!;
 				const counts = verifiedAttempt.release_authorized
 					? deriveAttemptNodeCounts({
 						taskId: verifiedAttempt.task_id,
@@ -2037,8 +2120,10 @@ export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: 
 					})
 					: {};
 				return {
-					...receiptWithRestart,
+					...receipt,
+					...restartFields,
 					...deletionFields,
+					runs,
 					attempt: {
 						...verifiedAttempt,
 						...(counts.node_counts ? { node_counts: counts.node_counts } : {}),
@@ -2046,8 +2131,13 @@ export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: 
 					},
 				};
 			}
+			return { ...receipt, ...restartFields, ...deletionFields };
 		}
-		return { ...receiptWithRestart, ...deletionFields };
+		const restartFields = {
+			...(pendingRestartRow ? { has_pending_restart: true, pending_restart: toPendingRestartView(pendingRestartRow) } : {}),
+			...(inputRestarts.length > 0 ? { restarts: inputRestarts.map(r => toRestartRecordView(r)) } : {}),
+		};
+		return { ...receipt, ...restartFields, ...deletionFields };
 	} catch (error) { throw readFailure(error); }
 	finally { db?.close(); }
 }
