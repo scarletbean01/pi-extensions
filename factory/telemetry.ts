@@ -885,46 +885,23 @@ export function projectFactoryMetrics(
 		else attemptsByInput.set(attempt.input_id, [attempt]);
 	}
 
-	const compareTimestampAsc = (ta: number, tb: number, idA: string, idB: string): number => {
-		const fa = Number.isFinite(ta);
-		const fb = Number.isFinite(tb);
-		if (fa && fb && ta !== tb) return ta - tb;
-		if (fa !== fb) return fa ? -1 : 1;
-		return idA.localeCompare(idB);
-	};
-	const compareTimestampDesc = (ta: number, tb: number, idA: string, idB: string): number => {
-		const fa = Number.isFinite(ta);
-		const fb = Number.isFinite(tb);
-		if (fa && fb && ta !== tb) return tb - ta;
-		if (fa !== fb) return fa ? -1 : 1;
-		return idB.localeCompare(idA);
-	};
-
+	// Attempts arrive in stored attempt order (created_at ASC, rowid ASC), which is clamped monotonic at launch.
+	// Select the first released and last terminal attempts by that stored order rather than raw clock timestamps.
 	const earliestReleaseMsByInput = new Map<string, number>();
 	const inputsWithUnparsableRelease = new Set<string>();
 	for (const [inputId, attempts] of attemptsByInput) {
-		const released = attempts.filter(a => a.release_authorized);
-		if (released.length === 0) continue;
-		const ordered = [...released].sort((a, b) => compareTimestampAsc(
-			Date.parse(a.release_authorized_at ?? a.created_at),
-			Date.parse(b.release_authorized_at ?? b.created_at),
-			a.attempt_id,
-			b.attempt_id,
-		));
-		const parsed = parseTimestampMs(ordered[0].release_authorized_at);
+		const firstReleased = attempts.find(a => a.release_authorized);
+		if (!firstReleased) continue;
+		const parsed = parseTimestampMs(firstReleased.release_authorized_at);
 		if (parsed.ok) earliestReleaseMsByInput.set(inputId, parsed.ms);
 		else inputsWithUnparsableRelease.add(inputId);
 	}
 
 	const findLatestTerminalAttempt = (attempts: readonly FactoryMetricsAttemptSource[]): FactoryMetricsAttemptSource | undefined => {
-		const terminal = attempts.filter(isTerminalAttempt);
-		if (terminal.length === 0) return undefined;
-		return [...terminal].sort((a, b) => compareTimestampDesc(
-			Date.parse(resolveTerminalTimestamp(a) ?? a.updated_at),
-			Date.parse(resolveTerminalTimestamp(b) ?? b.updated_at),
-			a.attempt_id,
-			b.attempt_id,
-		))[0];
+		for (let i = attempts.length - 1; i >= 0; i--) {
+			if (isTerminalAttempt(attempts[i])) return attempts[i];
+		}
+		return undefined;
 	};
 
 	// Waiting intervals for blocked-head overlap calculation (excludes discarded inputs and corrupt release timestamps).
@@ -948,23 +925,17 @@ export function projectFactoryMetrics(
 		}
 	}
 
-	// 1. Queue wait: input.accepted_at -> earliest released attempt.release_authorized_at
+	// 1. Queue wait: input.accepted_at -> first released attempt.release_authorized_at (by stored attempt order)
 	const queueWaitSamples: number[] = [];
 	const queueWaitUnavailable: Partial<Record<MetricUnavailableReason, number>> = {};
 	for (const input of source.queue) {
 		const attempts = attemptsByInput.get(input.input_id) ?? [];
-		const released = attempts.filter(a => a.release_authorized);
-		if (released.length === 0) {
+		const firstReleased = attempts.find(a => a.release_authorized);
+		if (!firstReleased) {
 			addUnavailable(queueWaitUnavailable, input.disposition === "discarded" ? "discarded" : "not_released");
 			continue;
 		}
-		const ordered = [...released].sort((a, b) => compareTimestampAsc(
-			Date.parse(a.release_authorized_at ?? a.created_at),
-			Date.parse(b.release_authorized_at ?? b.created_at),
-			a.attempt_id,
-			b.attempt_id,
-		));
-		const duration = computeDuration(input.accepted_at, ordered[0].release_authorized_at);
+		const duration = computeDuration(input.accepted_at, firstReleased.release_authorized_at);
 		if (duration.ok) queueWaitSamples.push(duration.ms);
 		else addUnavailable(queueWaitUnavailable, duration.reason);
 	}

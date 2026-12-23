@@ -1004,6 +1004,7 @@ test("README and HOST docs accurately document token-efficiency P2 behavior", ()
 	assert.match(readme, new RegExp(`${fmt(DISPATCHER_SCHEMA_BUDGET)}\` assertion \\(\`${DISPATCHER_SCHEMA_BASE_CHARS} \\+ ${DISPATCHER_SCHEMA_BUDGET_SLACK}\`\\) is a loose safety bound, leaving ${DISPATCHER_SCHEMA_HEADROOM} characters of headroom`));
 	assert.match(roadmap, new RegExp(`${fmt(DISPATCHER_SCHEMA_CHARS)}.*${fmt(DISPATCHER_SCHEMA_BYTES)}`));
 	assert.match(roadmap, new RegExp(`${fmt(DISPATCHER_SCHEMA_BUDGET)}`));
+	assert.match(roadmap, new RegExp(`leaving \`${DISPATCHER_SCHEMA_HEADROOM}\` characters of headroom`));
 	assert.doesNotMatch(roadmap, /24,591|24,597|24,882/);
 
 	// Cache-safe activation on first bootstrap_generate call (including dry_run: true).

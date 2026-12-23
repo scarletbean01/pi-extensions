@@ -32,6 +32,7 @@ import {
 	hasAcceptedInputs,
 	isFactoryStopped,
 	loadFactoryVersionCatalog,
+	isReplacedDiscardedRestart,
 	openWritableDb,
 	openWritableWithCoord,
 	requireVerifiedManager,
@@ -513,8 +514,13 @@ export async function discardInput(ctx: AdmissionContext, request: DiscardInput)
 					FROM factory_attempts WHERE input_id = ? ORDER BY created_at ASC, rowid ASC`,
 				).all(inputId).map(decodeStoredAttemptRow);
 				const taskIdByAttempt = new Map(attemptRows.map(a => [a.attempt_id, a.task_id]));
-				const restarts = selectRestartRowsForInput(db, factoryId, inputId, FACTORY_STORAGE_VERSION)
-					.map(r => toRestartRecordView(r, taskIdByAttempt));
+				const latestAttemptId = attemptRows.length > 0 ? attemptRows[attemptRows.length - 1]!.attempt_id : undefined;
+				const inputRestarts = selectRestartRowsForInput(db, factoryId, inputId, FACTORY_STORAGE_VERSION);
+				const restarts = inputRestarts.map(r => toRestartRecordView(
+					r,
+					taskIdByAttempt,
+					isReplacedDiscardedRestart(r, inputRestarts, latestAttemptId) ? { replaced: true } : undefined,
+				));
 				return { ...current, disposition: nextDisposition, restart_called_off: true, restarts };
 			});
 		} finally { db.close(); }
@@ -567,8 +573,13 @@ export async function discardInput(ctx: AdmissionContext, request: DiscardInput)
 					FROM factory_attempts WHERE input_id = ? ORDER BY created_at ASC, rowid ASC`,
 				).all(inputId).map(decodeStoredAttemptRow);
 				const taskIdByAttempt = new Map(attemptRows.map(a => [a.attempt_id, a.task_id]));
-				const restarts = selectRestartRowsForInput(db, factoryId, inputId, FACTORY_STORAGE_VERSION)
-					.map(r => toRestartRecordView(r, taskIdByAttempt));
+				const latestAttemptId = attemptRows.length > 0 ? attemptRows[attemptRows.length - 1]!.attempt_id : undefined;
+				const inputRestarts = selectRestartRowsForInput(db, factoryId, inputId, FACTORY_STORAGE_VERSION);
+				const restarts = inputRestarts.map(r => toRestartRecordView(
+					r,
+					taskIdByAttempt,
+					isReplacedDiscardedRestart(r, inputRestarts, latestAttemptId) ? { replaced: true } : undefined,
+				));
 				return { ...current, restarts };
 			}
 			if (pendingRestart) {

@@ -4511,19 +4511,21 @@ test("settlement records restart_unavailable_reason for orphan exhaust mailbox, 
 });
 
 test("viewer queueSnapshot, summarizeAttentionItems, publicInspect, and overview UI accurately surface skipped restarts, limits, stopped state, and replaced receipts", async t => {
-	const { publicInspect } = await import("../factory/viewer/inspect.ts");
+	const { publicInspect, summarizeAttention } = await import("../factory/viewer/inspect.ts");
 	const { queueSnapshot } = await import("../factory/viewer/queue.ts");
 	const safe = loadSafeApi();
 
-	// Load overviewQueueState and attentionReason/Headline from app.js safely.
+	// Load overviewQueueState, attentionHeadline, and attentionReason from app.js safely.
 	const appSrc = readFileSync(new URL("../factory/viewer/assets/app.js", import.meta.url), "utf8");
 	const safeSrc = readFileSync(new URL("../factory/viewer/assets/safe.js", import.meta.url), "utf8");
 	const overviewMatch = /function overviewQueueState\(entry, head\) \{[\s\S]*?\n\}/.exec(appSrc);
+	const headlineMatch = /function attentionHeadline\(item\) \{[\s\S]*?\n\}/.exec(appSrc);
 	const reasonMatch = /function attentionReason\(item\) \{[\s\S]*?\n\}/.exec(appSrc);
 	assert.ok(overviewMatch, "overviewQueueState must exist in app.js");
+	assert.ok(headlineMatch, "attentionHeadline must exist in app.js");
 	assert.ok(reasonMatch, "attentionReason must exist in app.js");
 	const uiCtx = createContext(Object.create(null)) as any;
-	new Script(`${safeSrc}\nconst { LABELS, T } = FactoryViewerSafe;\n${overviewMatch![0]}\n${reasonMatch![0]}\nthis.overviewQueueState = overviewQueueState;\nthis.attentionReason = attentionReason;`, { filename: "ui-check.js" }).runInContext(uiCtx, { timeout: 1000 });
+	new Script(`${safeSrc}\nconst { LABELS, T } = FactoryViewerSafe;\n${overviewMatch![0]}\n${headlineMatch![0]}\n${reasonMatch![0]}\nthis.overviewQueueState = overviewQueueState;\nthis.attentionHeadline = attentionHeadline;\nthis.attentionReason = attentionReason;`, { filename: "ui-check.js" }).runInContext(uiCtx, { timeout: 1000 });
 
 	// B1 (settlement skipped) + B3 (max_restarts in definition.limits)
 	{
@@ -4562,8 +4564,39 @@ test("viewer queueSnapshot, summarizeAttentionItems, publicInspect, and overview
 		assert.equal(summary.items.some(i => i.source === "uncertain"), false, "restart_skipped must not degrade Overview to uncertain");
 		const uiSkip = summary.items.find(i => i.source === "restart_skipped");
 		assert.ok(uiSkip);
+		assert.equal(uiCtx.attentionHeadline(uiSkip), "Automatic restart was skipped");
 		assert.equal(safe.attentionCommand(uiSkip, fac.factory_id).command, `/factory receipt ${fac.factory_id} s-1`);
 		assert.match(uiCtx.attentionReason(uiSkip), /\/factory receipt/);
+
+		// Item 7: raw un-scrubbed path and blockedPaths token in restart_skipped reason must be scrubbed by queueSnapshot -> summarizeAttention.
+		const blockedMarker = "custom-blocked-workspace-token";
+		const rawPathInsp = {
+			...insp,
+			attention: [{
+				kind: "restart_skipped" as const,
+				skip_action: "receipt" as const,
+				input_id: insp.queue[0]!.input_id,
+				attempt_id: insp.attempts[0]!.attempt_id,
+				task_id: insp.attempts[0]!.task_id,
+				reason: `Restart skipped: unreadable file under ${join(f.cwd, "secret.json")} (${blockedMarker})`,
+			}],
+		};
+		const rawPathQueue = queueSnapshot(rawPathInsp, fac.factory_id, "all", [f.cwd, f.root, blockedMarker]);
+		const rawPathItem = (rawPathQueue.attention as any).items.find((i: any) => i.kind === "restart_skipped");
+		assert.ok(rawPathItem);
+		assert.doesNotMatch(rawPathItem.reason, new RegExp(f.cwd.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+		assert.doesNotMatch(rawPathItem.explanation, new RegExp(f.cwd.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+		assert.doesNotMatch(rawPathItem.reason, new RegExp(blockedMarker));
+		assert.doesNotMatch(rawPathItem.explanation, new RegExp(blockedMarker));
+		// Item 6: attention_restart_skipped_reason adds hint with full stop when missing, and does not duplicate when present.
+		assert.equal(
+			uiCtx.attentionReason({ source: "restart_skipped", reason: "Restart skipped: report unreadable", skipAction: "receipt" }),
+			"Restart skipped: report unreadable. Review /factory receipt in the managing Pi session.",
+		);
+		assert.equal(
+			uiCtx.attentionReason({ source: "restart_skipped", reason: "Restart skipped: automatic restart not queued (cancelled); use /factory retry", skipAction: "retry" }),
+			"Restart skipped: automatic restart not queued (cancelled); use /factory retry.",
+		);
 	}
 
 	// B1 (non-release skipped -> retry hint) + B4 (overviewQueueState) + B5 (cancelled at limit) + B7 (stopped pending restart)
@@ -4584,6 +4617,11 @@ test("viewer queueSnapshot, summarizeAttentionItems, publicInspect, and overview
 		const stoppedPending = stoppedInsp.attention.find(a => a.kind === "pending_restart")!;
 		assert.equal(stoppedPending.stopped, true);
 		assert.match(stoppedPending.reason, /\/factory resume/);
+		// Item 3: Inspect page's summarizeAttention must use stopped explanation when item.stopped is set.
+		const stoppedInspectAttn = summarizeAttention(stoppedInsp, fac.factory_id, [f.cwd, f.root]);
+		const stoppedInspectPending = stoppedInspectAttn.items.find(i => i.kind === "pending_restart");
+		assert.equal(stoppedInspectPending?.stopped, true);
+		assert.match(stoppedInspectPending?.explanation ?? "", /\/factory resume/);
 		const stoppedQueue = queueSnapshot(stoppedInsp, fac.factory_id, "all", [f.cwd, f.root]);
 		const stoppedSummary = safe.summarizeAttentionItems({ state: "blocked" }, stoppedQueue);
 		const stoppedUiPending = stoppedSummary.items.find(i => i.source === "pending_restart");
@@ -4676,10 +4714,116 @@ test("viewer queueSnapshot, summarizeAttentionItems, publicInspect, and overview
 		assert.equal(receipt.restarts?.[1]?.remaining_restarts, 1, "replaced discarded restart 2/3 must report 1 remaining, not 0");
 		assert.equal(receipt.restarts?.[2]?.state, "pending");
 		assert.equal(receipt.restarts?.[2]?.remaining_restarts, 1);
+
+		// Item 4: discard result must also report remaining_restarts: 1 for replaced discarded restart 2/3.
+		const discarded3 = await f.open()({
+			action: "discard",
+			factory_id: fac.factory_id,
+			input_id: inp.input_id,
+			authority: auth,
+			confirm: async () => true,
+		});
+		assert.equal(discarded3.restarts?.length, 3);
+		assert.equal(discarded3.restarts?.[0]?.state, "launched");
+		assert.equal(discarded3.restarts?.[0]?.remaining_restarts, 2);
+		assert.equal(discarded3.restarts?.[1]?.state, "discarded");
+		assert.equal(discarded3.restarts?.[1]?.remaining_restarts, 1, "discard result must report 1 remaining for replaced restart 2/3");
+		assert.equal(discarded3.restarts?.[2]?.state, "discarded");
+		assert.equal(discarded3.restarts?.[2]?.remaining_restarts, 0);
+	}
+
+	// Item 1: unavailable previous report notice alongside cancelled or exhausted launch must not mark Overview uncertain.
+	for (const mode of ["cancel", "exhaust"] as const) {
+		const f = restartFixture(t);
+		const fac = f.publish(`prev-report-${mode}`, { ...f.draft, restart: { max_restarts: mode === "exhaust" ? 1 : 2 } });
+		const auth = f.makeAuthority(`pr-${mode}`);
+		f.open()({ action: "resume", factory_id: fac.factory_id, authority: auth });
+		const inp = f.open()({ action: "submit", factory_id: fac.factory_id, reference: `pr-${mode}-in`, brief: "Work", authority: auth });
+
+		const run1 = await f.open()({ action: "launch", factory_id: fac.factory_id, authority: auth });
+		await f.runWorkers(run1.task_id, { builder: { status: "failure", summary: "f1" } });
+		await f.open()({ action: "settle_run", factory_id: fac.factory_id, authority: auth });
+
+		const bad = f.open({ atLaunchCommit: p => { if (p === "release_before_commit") throw new Error("boom"); } });
+		await assert.rejects(() => bad({ action: "launch", factory_id: fac.factory_id, input_id: inp.input_id, authority: auth }), /boom/);
+		const db = new DatabaseSync(f.dbPath);
+		db.prepare("UPDATE factory_restart_reports SET report_text = 'tampered'").run();
+		db.close();
+		const att2 = f.open()({ action: "inspect", factory_id: fac.factory_id }).attempts.at(-1)!;
+		if (mode === "cancel") {
+			writeFileSync(join(f.cwd, ".pi", "agent-sessions", att2.task_id, "cancel.json"), JSON.stringify({ cancelled_at: new Date().toISOString() }));
+		}
+		f.markLatestAttemptExited(fac.factory_id);
+		await f.open()({ action: "settle_run", factory_id: fac.factory_id, authority: auth });
+
+		const insp = f.open()({ action: "inspect", factory_id: fac.factory_id });
+		const rawNotice = insp.attention.find(a => a.kind === "report_notice");
+		assert.equal(rawNotice?.notice_kind, "previous_report_unavailable");
+
+		const pInsp = publicInspect(insp, fac.factory_id, undefined, [f.cwd, f.root]) as any;
+		const inspNotice = pInsp.attention.items.find((i: any) => i.kind === "report_notice");
+		assert.equal(inspNotice?.notice_kind, "previous_report_unavailable");
+		assert.equal(inspNotice?.label, "Previous run report unavailable");
+		assert.match(inspNotice?.explanation ?? "", /previous run report unavailable/i);
+		assert.doesNotMatch(inspNotice?.explanation ?? "", new RegExp(f.cwd.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+
+		const vQueue = queueSnapshot(insp, fac.factory_id, "all", [f.cwd, f.root]);
+		const summary = safe.summarizeAttentionItems({ state: "idle" }, vQueue);
+		assert.equal(summary.items.some(i => i.source === "uncertain"), false, `${mode}: unavailable previous report must not mark Overview uncertain`);
+		const uiNotice = summary.items.find(i => i.source === "previous_report_unavailable");
+		assert.ok(uiNotice, `${mode}: expected previous_report_unavailable item`);
+		assert.equal(uiCtx.attentionHeadline(uiNotice), "Previous run report unavailable");
+		assert.match(uiCtx.attentionReason(uiNotice), /previous run report unavailable/i);
+		assert.equal(safe.attentionCommand(uiNotice, fac.factory_id).command, `/factory retry ${fac.factory_id} ${inp.input_id} ${att2.attempt_id}`);
 	}
 });
 
-test("direct run planning rejects restart with a clear message", t => {
+test("metrics choose first released and last terminal attempt by stored order after a backward clock step", async t => {
+	const { metricsSnapshot } = await import("../factory/viewer/metrics.ts");
+	const RealDate = globalThis.Date;
+	let nowMs = RealDate.parse("2026-12-23T12:00:00.000Z");
+	class FakeDate extends RealDate {
+		constructor(...args: any[]) {
+			if (args.length === 0) super(nowMs);
+			else super(...(args as [any]));
+		}
+		static override now(): number {
+			return nowMs;
+		}
+	}
+	globalThis.Date = FakeDate as unknown as DateConstructor;
+	t.after(() => { globalThis.Date = RealDate; });
+
+	const f = restartFixture(t);
+	const fac = f.publish("clock-metrics", { ...f.draft, restart: { max_restarts: 2 } });
+	const auth = f.makeAuthority();
+	f.open()({ action: "resume", factory_id: fac.factory_id, authority: auth });
+	f.open()({ action: "submit", factory_id: fac.factory_id, reference: "clk-1", brief: "Work", authority: auth });
+
+	// Run 1 released and settled at +60s (failed)
+	nowMs += 60_000;
+	const run1 = await f.open()({ action: "launch", factory_id: fac.factory_id, authority: auth });
+	await f.runWorkers(run1.task_id, { builder: { status: "failure", summary: "first run failed" } });
+	await f.open()({ action: "settle_run", factory_id: fac.factory_id, authority: auth });
+
+	// Step clock back so Run 2 is released and settled at +20s after submit (succeeded)
+	nowMs -= 40_000;
+	const run2 = await f.open()({ action: "launch", factory_id: fac.factory_id, authority: auth });
+	await f.runWorkers(run2.task_id, { builder: { status: "success", summary: "second run succeeded" } });
+	await f.open()({ action: "settle_run", factory_id: fac.factory_id, authority: auth });
+
+	nowMs += 3_600_000;
+	const insp = f.open()({ action: "inspect", factory_id: fac.factory_id });
+	const metrics = metricsSnapshot(insp, [f.cwd, f.root]) as any;
+	assert.equal(insp.attempts.length, 2);
+	assert.equal(insp.attempts[0]!.release_authorized_at, "2026-12-23T12:01:00.000Z");
+	assert.equal(insp.attempts[1]!.release_authorized_at, "2026-12-23T12:00:20.000Z");
+	assert.equal(metrics.metrics.queue_wait.value.mean_ms, 60_000, "queue wait must use first stored released attempt (run 1)");
+	assert.equal(metrics.metrics.cycle_time.value.mean_ms, 20_000, "cycle time must end at last stored terminal attempt (run 2)");
+	assert.equal(metrics.cycle_time_series?.[0]?.settled_at, "2026-12-23T12:00:20.000Z");
+});
+
+test("direct run planning rejects restart with a clear message", async t => {
 	const f = serviceFixture(t, ["builder"]);
 	const request = {
 		topology: "graph" as const,
@@ -4694,6 +4838,14 @@ test("direct run planning rejects restart with a clear message", t => {
 	);
 	assert.throws(
 		() => f.service.plan({ ...request, restart: true } as any),
+		/restart applies only to factory definitions/i,
+	);
+	assert.throws(
+		() => f.service.stagePlan(request as any),
+		/restart applies only to factory definitions/i,
+	);
+	await assert.rejects(
+		() => f.service.generate(request as any),
 		/restart applies only to factory definitions/i,
 	);
 });

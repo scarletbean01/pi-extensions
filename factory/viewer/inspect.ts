@@ -104,6 +104,8 @@ export function formatDispositionExplanation(
 	return DISPOSITION_EXPLANATIONS[disposition];
 }
 
+const PENDING_RESTART_STOPPED_EXPLANATION = "The factory is stopped; this failed or blocked run, or unreleased launch attempt, will restart after /factory resume in Pi. Call it off with /factory discard in Pi if no longer wanted.";
+
 const ATTENTION_META: Record<AttentionItem["kind"], { label: string; detailView: "queue" | "requests" | "proposals"; explanation: string }> = {
 	failed_run: {
 		label: "Failed run",
@@ -301,13 +303,18 @@ export function summarizeAttention(value: Inspection, factoryId: string, blocked
 	if (rawItems.length > 0) {
 		const items = rawItems.map(item => {
 			const meta = ATTENTION_META[item.kind] ?? { label: "Attention", explanation: "Requires operator attention.", detailView: "inspect" as const };
-			const skippedReason = item.kind === "restart_skipped"
+			const isPrevReportUnavailable = item.kind === "report_notice" && item.notice_kind === "previous_report_unavailable";
+			const scrubbedReason = item.kind === "restart_skipped" || isPrevReportUnavailable
 				? sanitizeOperatorText(item.reason, 512, blockedPaths)
 				: undefined;
+			const label = isPrevReportUnavailable ? "Previous run report unavailable" : meta.label;
+			const explanation = scrubbedReason
+				?? (item.kind === "pending_restart" && item.stopped ? PENDING_RESTART_STOPPED_EXPLANATION : meta.explanation);
 			return {
 				kind: item.kind,
-				label: meta.label,
-				explanation: skippedReason ?? meta.explanation,
+				...(isPrevReportUnavailable ? { notice_kind: item.notice_kind } : {}),
+				label,
+				explanation,
 				detail_view: meta.detailView,
 				detail_url: `/api/factories/${encodeURIComponent(factoryId)}/${meta.detailView}`,
 				...(item.input_id ? { input_id: item.input_id } : {}),
@@ -323,7 +330,7 @@ export function summarizeAttention(value: Inspection, factoryId: string, blocked
 				...(item.remaining_restarts !== undefined ? { remaining_restarts: item.remaining_restarts } : {}),
 				...(item.trigger ? { trigger: item.trigger } : {}),
 				...(item.kind === "pending_restart" && item.stopped ? { stopped: true } : {}),
-				...(skippedReason !== undefined ? { reason: skippedReason } : {}),
+				...(scrubbedReason !== undefined ? { reason: scrubbedReason } : {}),
 				...(item.kind === "restart_skipped" && item.skip_action ? { skip_action: item.skip_action } : {}),
 			};
 		});

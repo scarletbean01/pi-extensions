@@ -112,6 +112,7 @@ import {
 	selectManagedRunsForCheckoutKey,
 	selectManagedRunsForFactory,
 	lookupRestartReportForAttemptLaunch,
+	isReplacedDiscardedRestart,
 	remainingRestartsFor,
 	restartTriggerLabel,
 	selectManager,
@@ -2220,7 +2221,9 @@ export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: 
 					}] : []),
 					...(retryMissingReport ? [{
 						kind: (retryMissingReport.auto_skipped ? "restart_skipped" : "report_notice") as "restart_skipped" | "report_notice",
-						...(retryMissingReport.auto_skipped ? { skip_action: "retry" as const } : {}),
+						...(retryMissingReport.auto_skipped
+							? { skip_action: "retry" as const }
+							: { notice_kind: "previous_report_unavailable" as const }),
 						attempt_id: retryMissingReport.attempt_id,
 						input_id: retryMissingReport.input_id,
 						task_id: retryMissingReport.task_id,
@@ -2317,13 +2320,11 @@ export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: 
 				...(pendingRestartRow ? { has_pending_restart: true, pending_restart: toPendingRestartView(pendingRestartRow, taskIdByAttempt) } : {}),
 				...(restartCalledOff ? { restart_called_off: true } : {}),
 				...(inputRestarts.length > 0 ? {
-					restarts: inputRestarts.map(r => {
-						const replaced = r.state === "discarded" && (
-							inputRestarts.some(other => other.restart_seq > r.restart_seq)
-							|| (latestAttemptId !== undefined && r.from_attempt_id !== latestAttemptId)
-						);
-						return toRestartRecordView(r, taskIdByAttempt, replaced ? { replaced: true } : undefined);
-					}),
+					restarts: inputRestarts.map(r => toRestartRecordView(
+						r,
+						taskIdByAttempt,
+						isReplacedDiscardedRestart(r, inputRestarts, latestAttemptId) ? { replaced: true } : undefined,
+					)),
 				} : {}),
 			};
 			if (attemptRows.length > 0) {

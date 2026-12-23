@@ -678,8 +678,14 @@
     attention_restart_skipped: "Automatic restart was skipped",
     attention_restart_skipped_reason: (reason, action) => {
       const hint = action === "retry" ? "Use /factory retry in the managing Pi session." : "Review /factory receipt in the managing Pi session.";
-      return reason ? `${reason} ${hint}` : hint;
+      if (!reason) return hint;
+      const cmd = action === "retry" ? "/factory retry" : "/factory receipt";
+      if (reason.includes(cmd)) return /[.!?]$/.test(reason) ? reason : `${reason}.`;
+      const sep = /[.!?]$/.test(reason) ? " " : ". ";
+      return `${reason}${sep}${hint}`;
     },
+    attention_previous_report_unavailable: "Previous run report unavailable",
+    attention_previous_report_unavailable_reason: (reason) => reason || "Manual /factory retry will launch with an unavailable-report notice.",
     attention_restart_exhausted: (used, max) => (used != null && max != null ? `Restart limit used up (${used}/${max})` : "Restart limit used up"),
     attention_restart_exhausted_reason: "This input used all of its automatic restarts; no further restart will launch. Review the receipt in the managing Pi session.",
     attention_result_failed: (p1) => `A recent run failed: ${p1}`,
@@ -2090,6 +2096,7 @@
     const pendingRestarts = [];
     const restartSkipped = [];
     const restartExhausted = [];
+    const reportNotices = [];
     const unconfirmedRequests = [];
     let unconfirmed = Boolean(live && live.state === "uncertain");
     if (q) {
@@ -2181,6 +2188,21 @@
             });
           }
         }
+        else if (item.kind === "report_notice" && item.notice_kind === "previous_report_unavailable") {
+          if (stillRelevant(ids.inputId)) {
+            const entry = entryByInput.get(ids.inputId);
+            reportNotices.push({
+              key: `previous_report_unavailable:${ids.attemptId || ids.inputId || index}`,
+              tier: "notice",
+              source: "previous_report_unavailable",
+              view: "work",
+              reference: attentionText(entry?.reference),
+              linkReference: attentionText(entry?.reference),
+              reason: attentionText(item.reason),
+              ...ids,
+            });
+          }
+        }
         else if (item.kind === "failed_run") { if (stillRelevant(ids.inputId)) failedRuns.push({ key: `failed:${ids.attemptId || ids.inputId || index}`, tier: "failure", source: "failed_run", view: "work", linkReference: attentionText(entryByInput.get(ids.inputId)?.reference), ...ids }); }
         else unconfirmed = true;
       });
@@ -2193,7 +2215,7 @@
       }
     }
     const notices = unconfirmed ? [{ key: "notice:uncertain", tier: "notice", source: "uncertain", view: "work" }] : [];
-    const ordered = [...blocked, ...requests, ...proposals, ...failedRuns, ...results, ...pendingRestarts, ...restartSkipped, ...restartExhausted, ...unconfirmedRequests, ...notices];
+    const ordered = [...blocked, ...requests, ...proposals, ...failedRuns, ...results, ...pendingRestarts, ...restartSkipped, ...restartExhausted, ...reportNotices, ...unconfirmedRequests, ...notices];
     return { deleted: false, readable: q !== null, total: ordered.length, items: ordered.slice(0, ATTENTION_ITEM_CAP) };
   }
 
@@ -2272,6 +2294,12 @@
       case "restart_exhausted": {
         const ref = token(item.reference);
         return { command: ref ? T.attention_cmd_receipt(factoryId, ref) : T.attention_cmd_inspect(factoryId), noSingleCommand: false };
+      }
+      case "previous_report_unavailable": {
+        const inputId = token(item.inputId);
+        const attemptId = token(item.attemptId);
+        if (inputId && attemptId) return { command: T.attention_cmd_retry(factoryId, inputId, attemptId), noSingleCommand: false };
+        return { command: T.attention_cmd_inspect(factoryId), noSingleCommand: false };
       }
       case "result": {
         const ref = token(item.reference);

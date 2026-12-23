@@ -496,6 +496,7 @@ export interface RestartExhaustedInfo {
 
 export interface AttentionItem {
 	kind: "failed_run" | "uncertain" | "intervention" | "constraint_proposal" | "report_notice" | "pending_restart" | "restart_exhausted" | "restart_skipped";
+	notice_kind?: "previous_report_unavailable";
 	attempt_id?: string;
 	input_id?: string;
 	task_id?: string;
@@ -1820,6 +1821,18 @@ export function remainingRestartsFor(
 	}
 	if (row.state === "pending") return Math.max(0, row.max_restarts - row.restart_seq + 1);
 	return Math.max(0, row.max_restarts - row.restart_seq);
+}
+
+/** True when a discarded restart row was superseded by a later restart or a newer attempt (e.g., manual retry). */
+export function isReplacedDiscardedRestart(
+	row: Pick<StoredRestart, "state" | "restart_seq" | "from_attempt_id">,
+	allInputRestarts: readonly Pick<StoredRestart, "restart_seq">[],
+	latestAttemptId?: string,
+): boolean {
+	return row.state === "discarded" && (
+		allInputRestarts.some(other => other.restart_seq > row.restart_seq)
+		|| (latestAttemptId !== undefined && row.from_attempt_id !== latestAttemptId)
+	);
 }
 
 export interface ClassifiedRestartRows {

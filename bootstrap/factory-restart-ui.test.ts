@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -264,4 +264,47 @@ test("fr-05 fix S4 & N3: bootstrap watcher emits single pending/exhausted alerts
 	assert.match(exhaustedAlerts[0]![0], /Restart limit used up \(/);
 	assert.match(exhaustedAlerts[0]![0], /impl failed: Second watch failure/);
 	assert.equal(watchCtx.notifications.some(([m]) => /Restart notice:/i.test(m)), false, "must not use Restart notice label");
+
+	// Verify watcher alert label and single prefix for restart_skipped
+	const pub3 = h.makeCtx({
+		editor: async () => JSON.stringify({
+			name: "rst-skip-watch-fac",
+			draft: {
+				topology: "graph",
+				task: "Watcher skip alert check",
+				project_cwd: h.cwd,
+				restart: true,
+				agents: [{ node_id: "impl", persona: "implementer", sub_task: "Do work" }],
+			},
+		}),
+		confirm: async () => true,
+	});
+	await factoryCmd.handler("publish", pub3.ctx);
+	const fac3 = JSON.parse(pub3.notifications.at(-1)![0]) as { factory_id: string };
+	await factoryCmd.handler(`resume ${fac3.factory_id}`, h.makeCtx({ sessionId: "rst-skip-prep" }).ctx);
+	await factoryCmd.handler(`submit ${fac3.factory_id} ws-1`, h.makeCtx({
+		sessionId: "rst-skip-prep",
+		editor: async () => "Watch skip brief",
+	}).ctx);
+	await factoryCmd.handler(`launch ${fac3.factory_id}`, h.makeCtx({ sessionId: "rst-skip-prep" }).ctx);
+	await factoryCmd.handler(`stop ${fac3.factory_id}`, h.makeCtx({ sessionId: "rst-skip-prep", confirm: async () => true }).ctx);
+	const recS = h.makeCtx();
+	await factoryCmd.handler(`receipt ${fac3.factory_id} ws-1`, recS.ctx);
+	const sTask = JSON.parse(recS.notifications.at(-1)![0]).attempt.task_id as string;
+	await h.failRun(sTask, "Skip watch failure");
+	const sDir = join(h.cwd, ".pi", "agent-sessions", sTask);
+	const resName = readdirSync(sDir).find(name => name.endsWith(".result.json"))!;
+	const resCopy = join(h.root, "skip-watch-res.json");
+	renameSync(join(sDir, resName), resCopy);
+	symlinkSync(resCopy, join(sDir, resName));
+	await factoryCmd.handler(`settle ${fac3.factory_id}`, h.makeCtx({ sessionId: "rst-skip-prep" }).ctx);
+
+	const skipWatchCtx = h.makeCtx({ sessionId: "rst-skip-prep" });
+	await factoryCmd.handler(`resume ${fac3.factory_id}`, skipWatchCtx.ctx);
+	await h.waitFor(() => skipWatchCtx.notifications.some(([m]) => m.includes("Restart skipped (")), "restart_skipped alert");
+	const skipAlerts = skipWatchCtx.notifications.filter(([m]) => m.includes("Restart skipped ("));
+	assert.equal(skipAlerts.length, 1, `expected exactly 1 restart_skipped alert, got: ${JSON.stringify(skipAlerts)}`);
+	assert.match(skipAlerts[0]![0], new RegExp(`Restart skipped \\(${sTask}\\): `));
+	assert.doesNotMatch(skipAlerts[0]![0], /Restart skipped \([^)]+\): Restart skipped:/i);
+	assert.equal(skipWatchCtx.notifications.some(([m]) => /Report notice/i.test(m)), false);
 });
