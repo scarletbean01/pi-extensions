@@ -1,0 +1,500 @@
+import assert from "node:assert/strict";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import test from "node:test";
+import { resolveModelLadder } from "./model-utils.ts";
+import { formatPlan } from "./reporting.ts";
+import { model, serviceFixture } from "./test-support/chain-fixture.ts";
+
+function writePersona(cwd: string, name: string, frontmatter: string[], body = "Complete the task."): string {
+	const dir = join(cwd, ".pi", "agents");
+	mkdirSync(dir, { recursive: true });
+	const file = join(dir, `${name}.md`);
+	writeFileSync(file, ["---", `name: ${name}`, ...frontmatter, "---", body, ""].join("\n"));
+	return file;
+}
+
+function writeProjectConfig(cwd: string, config: Record<string, unknown>) {
+	const dir = join(cwd, ".pi");
+	mkdirSync(dir, { recursive: true });
+	writeFileSync(join(dir, "bootstrap.json"), JSON.stringify(config));
+}
+
+function writeGlobalConfig(home: string, config: Record<string, unknown>) {
+	const dir = join(home, ".pi", "agent");
+	mkdirSync(dir, { recursive: true });
+	writeFileSync(join(dir, "bootstrap.json"), JSON.stringify(config));
+}
+
+test("resolveModelLadder resolves aliases, full IDs, colon tags, thinking precedence, and counts", () => {
+	const aliases = new Map([
+		["nemochonk", { model: "local/nemochonk", thinking: "minimal" }],
+		["opus", { model: "anthropic/claude-opus-4", thinking: "medium" }],
+		["plain", { model: "provider/plain" }],
+	]);
+	const ladder = resolveModelLadder({
+		name: "climber",
+		file: "/tmp/climber.md",
+		models: "nemochonk x3, opus:HIGH x2, ollama/llama3:8b, ollama/llama3:70b:max x1, plain",
+		thinking: "low",
+	}, aliases);
+	assert.deepEqual(ladder, [
+		{ model: "local/nemochonk", thinking: "low", tries: 3 },
+		{ model: "anthropic/claude-opus-4", thinking: "high", tries: 2 },
+		{ model: "ollama/llama3:8b", thinking: "low", tries: 1 },
+		{ model: "ollama/llama3:70b", thinking: "max", tries: 1 },
+		{ model: "provider/plain", thinking: "low", tries: 1 },
+	]);
+
+	// Without persona thinking:, alias thinking applies; rungs without either omit thinking.
+	const withoutPersonaThinking = resolveModelLadder({
+		name: "climber",
+		file: "/tmp/climber.md",
+		models: "nemochonk x2, plain",
+	}, aliases);
+	assert.deepEqual(withoutPersonaThinking, [
+		{ model: "local/nemochonk", thinking: "minimal", tries: 2 },
+		{ model: "provider/plain", tries: 1 },
+	]);
+
+	// Boundary: exactly 5 rungs and exactly 10 tries total.
+	const maxValid = resolveModelLadder({
+		name: "maxed",
+		file: "/tmp/maxed.md",
+		models: "plain x2, plain x2, plain x2, plain x2, plain x2",
+	}, aliases);
+	assert.equal(maxValid?.length, 5);
+	assert.equal(maxValid?.reduce((s, r) => s + r.tries, 0), 10);
+
+	// Persona without models: returns undefined.
+	assert.equal(resolveModelLadder({ name: "single", file: "/tmp/single.md", model: "plain" }, aliases), undefined);
+});
+
+test("planning rejects invalid ladders naming persona file, field, and offending entry", t => {
+	const f = serviceFixture(t, ["helper"]);
+	writeProjectConfig(f.cwd, {
+		modelAliases: {
+			cheap: { model: "test-provider/cheap", thinking: "low" },
+			strong: { model: "test-provider/strong", thinking: "high" },
+		},
+	});
+
+	const cases: Array<{ name: string; frontmatter: string[]; expectedField: RegExp; expectedEntry: RegExp }> = [
+		{ name: "both-fields", frontmatter: ["model: cheap", "models: strong x2"], expectedField: /"model", "models"/, expectedEntry: /strong x2/ },
+		{ name: "empty-both", frontmatter: ["model:", "models: strong x2"], expectedField: /"model", "models"/, expectedEntry: /strong x2/ },
+		{ name: "empty-list", frontmatter: ["models:"], expectedField: /"models"/, expectedEntry: /""/ },
+		{ name: "spaces-list", frontmatter: ['models: "   "'], expectedField: /"models"/, expectedEntry: /"   "/ },
+		{ name: "empty-entry", frontmatter: ["models: cheap, , strong"], expectedField: /"models"/, expectedEntry: /entry #2/ },
+		{ name: "trailing-comma", frontmatter: ["models: cheap,"], expectedField: /"models"/, expectedEntry: /entry #2/ },
+		{ name: "zero-count", frontmatter: ["models: cheap x0"], expectedField: /"models"/, expectedEntry: /cheap x0/ },
+		{ name: "huge-count", frontmatter: ["models: cheap x99999999999999999999"], expectedField: /"models"/, expectedEntry: /cheap x99999999999999999999.*exceeds maximum of 10 tries/ },
+		{ name: "leading-zero", frontmatter: ["models: cheap x02"], expectedField: /"models"/, expectedEntry: /cheap x02/ },
+		{ name: "negative-count", frontmatter: ["models: cheap x-1"], expectedField: /"models"/, expectedEntry: /cheap x-1/ },
+		{ name: "decimal-count", frontmatter: ["models: cheap x2.5"], expectedField: /"models"/, expectedEntry: /cheap x2\.5/ },
+		{ name: "alpha-count", frontmatter: ["models: cheap xabc"], expectedField: /"models"/, expectedEntry: /cheap xabc/ },
+		{ name: "uppercase-x", frontmatter: ["models: cheap X2"], expectedField: /"models"/, expectedEntry: /cheap X2/ },
+		{ name: "missing-x", frontmatter: ["models: cheap 2"], expectedField: /"models"/, expectedEntry: /cheap 2/ },
+		{ name: "extra-token", frontmatter: ["models: cheap x2 extra"], expectedField: /"models"/, expectedEntry: /cheap x2 extra/ },
+		{ name: "unknown-alias", frontmatter: ["models: cheap, ghost x2"], expectedField: /"models"/, expectedEntry: /ghost x2/ },
+		{ name: "bad-suffix", frontmatter: ["models: cheap:bogus x2"], expectedField: /"models"/, expectedEntry: /cheap:bogus x2/ },
+		{ name: "six-rungs", frontmatter: ["models: cheap, cheap, cheap, cheap, cheap, strong"], expectedField: /"models"/, expectedEntry: /strong/ },
+		{ name: "eleven-tries", frontmatter: ["models: cheap x6, strong x5"], expectedField: /"models"/, expectedEntry: /cheap x6, strong x5/ },
+	];
+
+	for (const tc of cases) {
+		const file = writePersona(f.cwd, tc.name, tc.frontmatter);
+		assert.throws(
+			() => f.service.plan({
+				topology: "chain",
+				task: `Validate ${tc.name}`,
+				project_cwd: f.cwd,
+				agents: [{ persona: tc.name, sub_task: "work" }],
+			}, model),
+			error => {
+				const msg = error instanceof Error ? error.message : String(error);
+				assert.ok(msg.includes(file), `${tc.name}: missing file path in ${msg}`);
+				assert.match(msg, tc.expectedField, `${tc.name}: missing field in ${msg}`);
+				assert.match(msg, tc.expectedEntry, `${tc.name}: missing entry in ${msg}`);
+				return true;
+			},
+		);
+	}
+});
+
+test("maxRevisions ceiling caps ladders counting N tries as N-1 revisions without trimming", t => {
+	const f = serviceFixture(t, ["helper"]);
+	writeGlobalConfig(f.home, { graph: { ceilings: { maxRevisions: 3 } } });
+	writeProjectConfig(f.cwd, {
+		modelAliases: {
+			cheap: { model: "test-provider/cheap", thinking: "low" },
+			strong: { model: "test-provider/strong", thinking: "high" },
+		},
+	});
+	// 4 tries = 3 revisions -> exactly at ceiling, allowed.
+	writePersona(f.cwd, "at-ceiling", ["models: cheap x3, strong"]);
+	const ok = f.service.plan({
+		topology: "chain",
+		task: "At ceiling",
+		project_cwd: f.cwd,
+		agents: [{ persona: "at-ceiling", sub_task: "work" }],
+	}, model);
+	assert.equal(ok.worst_case_attempts, 4);
+	assert.deepEqual(ok.agents[0]?.model_ladder, [
+		{ model: "test-provider/cheap", thinking: "low", tries: 3 },
+		{ model: "test-provider/strong", thinking: "high", tries: 1 },
+	]);
+
+	// 5 tries = 4 revisions -> over ceiling, error and never trimmed.
+	const overFile = writePersona(f.cwd, "over-ceiling", ["models: cheap x3, strong x2"]);
+	assert.throws(
+		() => f.service.plan({
+			topology: "chain",
+			task: "Over ceiling",
+			project_cwd: f.cwd,
+			agents: [{ persona: "over-ceiling", sub_task: "work" }],
+		}, model),
+		error => {
+			const msg = error instanceof Error ? error.message : String(error);
+			assert.ok(msg.includes(overFile), msg);
+			assert.match(msg, /"models"/, msg);
+			assert.match(msg, /5 tries.*4 revisions/, msg);
+			assert.match(msg, /maxRevisions ceiling \(3 revisions/, msg);
+			assert.match(msg, /never trimmed/i, msg);
+			return true;
+		},
+	);
+
+	// Project-only ceiling caps ladders (no global ceiling).
+	writeGlobalConfig(f.home, {});
+	writeProjectConfig(f.cwd, {
+		modelAliases: {
+			cheap: { model: "test-provider/cheap", thinking: "low" },
+			strong: { model: "test-provider/strong", thinking: "high" },
+		},
+		graph: { ceilings: { maxRevisions: 2 } },
+	});
+	const projectOverFile = writePersona(f.cwd, "project-over", ["models: cheap x2, strong x2"]);
+	assert.throws(
+		() => f.service.plan({
+			topology: "chain",
+			task: "Over project ceiling",
+			project_cwd: f.cwd,
+			agents: [{ persona: "project-over", sub_task: "work" }],
+		}, model),
+		error => {
+			const msg = error instanceof Error ? error.message : String(error);
+			assert.ok(msg.includes(projectOverFile), msg);
+			assert.match(msg, /maxRevisions ceiling \(2 revisions/, msg);
+			assert.match(msg, /never trimmed/i, msg);
+			return true;
+		},
+	);
+
+	// Both ceilings set: the smaller (project) wins over a higher global ceiling.
+	writeGlobalConfig(f.home, { graph: { ceilings: { maxRevisions: 5 } } });
+	assert.throws(
+		() => f.service.plan({
+			topology: "chain",
+			task: "Project smaller than global",
+			project_cwd: f.cwd,
+			agents: [{ persona: "project-over", sub_task: "work" }],
+		}, model),
+		/maxRevisions ceiling \(2 revisions/,
+	);
+
+	// Both ceilings set: the smaller (global) wins over a higher project ceiling.
+	writeGlobalConfig(f.home, { graph: { ceilings: { maxRevisions: 1 } } });
+	assert.throws(
+		() => f.service.plan({
+			topology: "chain",
+			task: "Global smaller than project",
+			project_cwd: f.cwd,
+			agents: [{ persona: "at-ceiling", sub_task: "work" }],
+		}, model),
+		/maxRevisions ceiling \(1 revisions/,
+	);
+});
+
+test("dry run shows resolved ladder rungs, worst-case attempts, and accepts offline model IDs", t => {
+	const f = serviceFixture(t, ["helper", "implementer", "reviewer"]);
+	writeProjectConfig(f.cwd, {
+		modelAliases: {
+			nemochonk: { model: "http-offline/nemochonk-local" },
+			opus: { model: "anthropic/claude-opus-4", thinking: "medium" },
+		},
+	});
+	// Includes a valid full model ID for a server that is offline; planning must not probe it.
+	writePersona(f.cwd, "climber", [
+		"models: nemochonk x3, opus:high x2, ollama/offline-model:7b",
+		"thinking: low",
+	]);
+
+	// Nodes outside loops only.
+	const preview = f.service.plan({
+		topology: "chain",
+		task: "Climb offline ladder",
+		project_cwd: f.cwd,
+		agents: [
+			{ node_id: "build", persona: "climber", sub_task: "build it" },
+			{ node_id: "summarize", persona: "helper", sub_task: "summarize" },
+		],
+	}, model);
+	assert.equal(preview.worst_case_attempts, 7); // 6 ladder tries + 1 single-model node
+	assert.ok(preview.fingerprint);
+	assert.equal(preview.agents[0]?.model, "http-offline/nemochonk-local");
+	assert.equal(preview.agents[0]?.thinking, "low");
+	assert.equal(preview.agents[0]?.max_attempts, 6);
+	assert.deepEqual(preview.agents[0]?.model_ladder, [
+		{ model: "http-offline/nemochonk-local", thinking: "low", tries: 3 },
+		{ model: "anthropic/claude-opus-4", thinking: "high", tries: 2 },
+		{ model: "ollama/offline-model:7b", thinking: "low", tries: 1 },
+	]);
+	const rendered = formatPlan(preview);
+	assert.match(rendered, /worst_case_attempts: 7/);
+	assert.match(rendered, /model_ladder \(6 tries max\):/);
+	assert.match(rendered, /1\. http-offline\/nemochonk-local \(thinking low\) x3/);
+	assert.match(rendered, /2\. anthropic\/claude-opus-4 \(thinking high\) x2/);
+	assert.match(rendered, /3\. ollama\/offline-model:7b \(thinking low\) x1/);
+
+	// Ladder node outside an unrelated single-model review loop.
+	const mixed = f.service.plan({
+		topology: "graph",
+		task: "Outside loop plus loop",
+		project_cwd: f.cwd,
+		agents: [
+			{ node_id: "prep", persona: "climber", sub_task: "prepare" },
+			{ node_id: "build", persona: "implementer", sub_task: "build", depends_on: ["prep"] },
+			{
+				node_id: "review",
+				persona: "reviewer",
+				sub_task: "review",
+				depends_on: ["build"],
+				decision: { on_reject: "build", max_revisions: 2 },
+			},
+		],
+	}, model);
+	// decisionPlan.max_total_attempts = 3 nodes + 2 revisions * 2 loop members = 7; prep adds 5 extra tries -> 12.
+	assert.equal(mixed.max_total_attempts, 7);
+	assert.equal(mixed.worst_case_attempts, 12);
+	assert.match(formatPlan(mixed), /worst_case_attempts: 12/);
+
+	// Ladder outside a loop plus a loop with decision.fallback reserves the fallback's 2 attempts.
+	writePersona(f.cwd, "stronger", ["model: test-provider/stronger", "thinking: high"]);
+	const withFallback = f.service.plan({
+		topology: "graph",
+		task: "Outside ladder plus fallback loop",
+		project_cwd: f.cwd,
+		agents: [
+			{ node_id: "prep", persona: "climber", sub_task: "prepare" },
+			{ node_id: "build", persona: "implementer", sub_task: "build", depends_on: ["prep"] },
+			{
+				node_id: "review",
+				persona: "reviewer",
+				sub_task: "review",
+				depends_on: ["build"],
+				decision: { on_reject: "build", max_revisions: 2, structured_review: true, fallback: { persona: "stronger" } },
+			},
+		],
+	}, model);
+	// 3 nodes + 2 revisions * 2 loop members + 2 fallback = 9; prep adds 5 extra tries -> 14.
+	assert.equal(withFallback.max_total_attempts, 9);
+	assert.equal(withFallback.worst_case_attempts, 14);
+	assert.match(formatPlan(withFallback), /worst_case_attempts: 14/);
+
+	// Explicit request cap below the uncapped need caps worst_case_attempts.
+	const capped = f.service.plan({
+		topology: "graph",
+		task: "Explicit cap below need",
+		project_cwd: f.cwd,
+		max_total_attempts: 5,
+		agents: [
+			{ node_id: "prep", persona: "climber", sub_task: "prepare" },
+			{ node_id: "build", persona: "implementer", sub_task: "build", depends_on: ["prep"] },
+			{
+				node_id: "review",
+				persona: "reviewer",
+				sub_task: "review",
+				depends_on: ["build"],
+				decision: { on_reject: "build", max_revisions: 2 },
+			},
+		],
+	}, model);
+	assert.equal(capped.max_total_attempts, 5);
+	assert.equal(capped.max_total_attempts_source, "request");
+	assert.equal(capped.worst_case_attempts, 5);
+	assert.match(formatPlan(capped), /worst_case_attempts: 5/);
+
+	// Configured default above the uncapped need never inflates worst_case_attempts.
+	writeProjectConfig(f.cwd, {
+		modelAliases: {
+			nemochonk: { model: "http-offline/nemochonk-local" },
+			opus: { model: "anthropic/claude-opus-4", thinking: "medium" },
+		},
+		graph: { defaults: { maxTotalAttempts: 24 } },
+	});
+	const highDefault = f.service.plan({
+		topology: "graph",
+		task: "Configured default above need",
+		project_cwd: f.cwd,
+		agents: [
+			{ node_id: "prep", persona: "climber", sub_task: "prepare" },
+			{ node_id: "build", persona: "implementer", sub_task: "build", depends_on: ["prep"] },
+			{
+				node_id: "review",
+				persona: "reviewer",
+				sub_task: "review",
+				depends_on: ["build"],
+				decision: { on_reject: "build", max_revisions: 2 },
+			},
+		],
+	}, model);
+	assert.equal(highDefault.max_total_attempts, 24);
+	assert.equal(highDefault.max_total_attempts_source, "project");
+	assert.equal(highDefault.worst_case_attempts, 12);
+	assert.match(formatPlan(highDefault), /worst_case_attempts: 12/);
+});
+
+test("changed ladder changes plan fingerprint while non-ladder plans keep theirs", t => {
+	const f = serviceFixture(t, ["helper"]);
+	writeProjectConfig(f.cwd, {
+		modelAliases: {
+			a: { model: "test-provider/model-a", thinking: "low" },
+			b: { model: "test-provider/model-b", thinking: "high" },
+		},
+	});
+	const plainReq = {
+		topology: "graph" as const,
+		task: "Plain run",
+		project_cwd: f.cwd,
+		agents: [{ node_id: "one", persona: "helper", sub_task: "do work" }],
+	};
+	const plainFp1 = f.service.plan(plainReq, model).fingerprint;
+	assert.ok(plainFp1);
+	// Adding an unused ladder persona file must not alter non-ladder plans.
+	writePersona(f.cwd, "ladder", ["models: a x2, b"]);
+	assert.equal(f.service.plan(plainReq, model).fingerprint, plainFp1);
+
+	const ladderReq = {
+		topology: "graph" as const,
+		task: "Ladder run",
+		project_cwd: f.cwd,
+		agents: [{ node_id: "one", persona: "ladder", sub_task: "do work" }],
+	};
+	const fpInitial = f.service.plan(ladderReq, model).fingerprint!;
+	assert.ok(fpInitial);
+	assert.notEqual(fpInitial, plainFp1);
+
+	// Changing try count changes fingerprint.
+	writePersona(f.cwd, "ladder", ["models: a x3, b"]);
+	const fpTries = f.service.plan(ladderReq, model).fingerprint!;
+	assert.notEqual(fpTries, fpInitial);
+
+	// Changing thinking level changes fingerprint.
+	writePersona(f.cwd, "ladder", ["models: a:medium x3, b"]);
+	const fpThinking = f.service.plan(ladderReq, model).fingerprint!;
+	assert.notEqual(fpThinking, fpTries);
+
+	// Changing model order changes fingerprint.
+	writePersona(f.cwd, "ladder", ["models: b, a:medium x3"]);
+	const fpOrder = f.service.plan(ladderReq, model).fingerprint!;
+	assert.notEqual(fpOrder, fpThinking);
+});
+
+test("launching ladders, ladder personas in review loops, and Factory publication are refused with clear reasons", async t => {
+	const f = serviceFixture(t, ["implementer", "reviewer", "helper"]);
+	writeProjectConfig(f.cwd, {
+		modelAliases: {
+			cheap: { model: "test-provider/cheap", thinking: "low" },
+			strong: { model: "test-provider/strong", thinking: "high" },
+		},
+	});
+	writePersona(f.cwd, "climber", ["models: cheap x2, strong"]);
+
+	const directReq = {
+		topology: "chain" as const,
+		task: "Refuse launch",
+		project_cwd: f.cwd,
+		agents: [{ node_id: "work", persona: "climber", sub_task: "work" }],
+	};
+	// Dry run and staging work.
+	const staged = f.service.stagePlan(directReq, model);
+	assert.equal(staged.plan.worst_case_attempts, 3);
+
+	// Direct launch is refused.
+	await assert.rejects(
+		() => f.service.generate(directReq, model),
+		/launching a run with a model ladder.*not yet supported/i,
+	);
+	// Staged launch is refused.
+	await assert.rejects(
+		() => f.service.generateFromPlanId(staged.plan_id, undefined, model),
+		/launching a run with a model ladder.*not yet supported/i,
+	);
+
+	// Ladder persona as review loop builder is refused.
+	assert.throws(
+		() => f.service.plan({
+			topology: "chain",
+			task: "Loop builder ladder",
+			project_cwd: f.cwd,
+			agents: [
+				{ node_id: "build", persona: "climber", sub_task: "build" },
+				{ node_id: "review", persona: "reviewer", sub_task: "review", decision: { on_reject: "build" } },
+			],
+		}, model),
+		/Node build.*not yet supported in review loops/i,
+	);
+
+	// Ladder persona as review loop reviewer is refused.
+	assert.throws(
+		() => f.service.plan({
+			topology: "chain",
+			task: "Loop reviewer ladder",
+			project_cwd: f.cwd,
+			agents: [
+				{ node_id: "build", persona: "implementer", sub_task: "build" },
+				{ node_id: "review", persona: "climber", sub_task: "review", decision: { on_reject: "build" } },
+			],
+		}, model),
+		/Node review.*not yet supported in review loops/i,
+	);
+
+	// Ladder persona as fallback persona is refused.
+	assert.throws(
+		() => f.service.plan({
+			topology: "chain",
+			task: "Loop fallback ladder",
+			project_cwd: f.cwd,
+			agents: [
+				{ node_id: "build", persona: "implementer", sub_task: "build" },
+				{
+					node_id: "review",
+					persona: "reviewer",
+					sub_task: "review",
+					decision: { on_reject: "build", structured_review: true, fallback: { persona: "climber" } },
+				},
+			],
+		}, model),
+		/fallback.*not yet supported on fallback personas/i,
+	);
+
+	// Factory publication refuses ladder persona outside a loop.
+	assert.throws(
+		() => f.service.prepareDefinition(directReq, model),
+		/not yet supported in Factory publication/i,
+	);
+
+	// Factory inline personas do not yet accept `models`.
+	assert.throws(
+		() => f.service.prepareDefinition({
+			topology: "chain",
+			task: "Inline ladder",
+			project_cwd: f.cwd,
+			personas: {
+				inlineClimber: { system_prompt: "Climb.", models: "cheap x2, strong" } as any,
+			},
+			agents: [{ node_id: "work", persona: "inlineClimber", sub_task: "work" }],
+		}, model),
+		/Persona inlineClimber\.models:.*not yet supported on inline Factory personas/i,
+	);
+});

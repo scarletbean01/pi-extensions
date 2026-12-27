@@ -3526,3 +3526,90 @@ test("queued, retried-after-failure, and removed persona continuations preserve 
 	assert.equal(getOption(plainInv.argv, "--tools"), "read,grep,find,ls");
 	assert.equal(plainInv.argv.includes("--skill"), false);
 });
+
+test("/sub --persona with a model ladder uses the first rung, notes the rest is ignored, and honors --model", async t => {
+	const fake = createFakePi({ events: [assistantMessageEnd("ok")] });
+	t.after(() => fake.cleanup());
+	const host = createFakeHost(await loadSubagentWidget(), fake.cwd);
+	const projectAgents = join(fake.cwd, ".pi", "agents");
+	mkdirSync(join(fake.cwd, ".pi"), { recursive: true });
+	writeFileSync(join(fake.cwd, ".pi", "bootstrap.json"), JSON.stringify({
+		modelAliases: {
+			cheap: { model: "vendor/cheap-rung", thinking: "low" },
+			strong: { model: "vendor/strong-rung", thinking: "high" },
+		},
+	}));
+	writePersonaFile(projectAgents, "climber.md", "---\nmodels: cheap x3, strong:high x2\n---\nClimb.");
+	writePersonaFile(projectAgents, "retry-one.md", "---\nmodels: cheap x3\n---\nRetry.");
+	writePersonaFile(projectAgents, "single-rung.md", "---\nmodels: cheap\n---\nSingle.");
+	const badFile = writePersonaFile(projectAgents, "conflict.md", "---\nmodel: cheap\nmodels: strong x2\n---\nConflict.");
+
+	// 1. Multi-rung ladder uses first rung and says rest of the ladder is ignored.
+	host.notifications.length = 0;
+	await withFakePiEnvironment(fake, () => host.commands.get("sub").handler("--persona climber climb task", host.ctx));
+	await waitFor(() => host.sentMessages[0], "climber completion");
+	const climberInv = fake.invocations().at(-1)!;
+	assert.equal(getOption(climberInv.argv, "--model"), "vendor/cheap-rung");
+	assert.equal(getOption(climberInv.argv, "--thinking"), "low");
+	assert.ok(host.notifications.some(n => n.level === "info" && n.message.includes("vendor/cheap-rung") && n.message.includes("rest of the ladder ignored")));
+
+	// 2. --model overrides first rung while still noting rest of the ladder is ignored.
+	host.notifications.length = 0;
+	await withFakePiEnvironment(fake, () => host.commands.get("sub").handler("--persona climber --model override/model override task", host.ctx));
+	await waitFor(() => host.sentMessages[1], "override completion");
+	const overrideInv = fake.invocations().at(-1)!;
+	assert.equal(getOption(overrideInv.argv, "--model"), "override/model");
+	assert.ok(host.notifications.some(n => n.level === "info" && n.message.includes("override/model") && n.message.includes("rest of the ladder ignored")));
+
+	// 3. Single rung with x3 ignores extra tries and says so.
+	host.notifications.length = 0;
+	await withFakePiEnvironment(fake, () => host.commands.get("sub").handler("--persona retry-one retry task", host.ctx));
+	await waitFor(() => host.sentMessages[2], "retry-one completion");
+	assert.ok(host.notifications.some(n => n.level === "info" && n.message.includes("rest of the ladder ignored")));
+
+	// 4. Single rung with 1 try has nothing ignored.
+	host.notifications.length = 0;
+	await withFakePiEnvironment(fake, () => host.commands.get("sub").handler("--persona single-rung single task", host.ctx));
+	await waitFor(() => host.sentMessages[3], "single-rung completion");
+	assert.equal(host.notifications.some(n => n.message.includes("rest of the ladder ignored")), false);
+
+	// 5. Conflicting model: and models: fails before spawn, naming file and fields.
+	const invCount = fake.invocations().length;
+	host.notifications.length = 0;
+	await withFakePiEnvironment(fake, () => host.commands.get("sub").handler("--persona conflict bad task", host.ctx));
+	assert.equal(fake.invocations().length, invCount);
+	assert.ok(host.notifications.some(n => n.level === "error" && n.message.includes(badFile) && n.message.includes("model") && n.message.includes("models")));
+
+	// 6. subagent_create tool result and queued /sub info notice both note the ignored ladder.
+	const create = host.tools.get("subagent_create");
+	const createRes = await withFakePiEnvironment(fake, () => create.execute("c-ladder", {
+		task: "tool ladder task", persona: "climber",
+	}, undefined, undefined, host.ctx));
+	assert.equal(createRes.isError, undefined);
+	assert.match(createRes.content[0].text, /rest of the ladder ignored/);
+	await waitFor(() => host.sentMessages[4], "tool ladder completion");
+
+	const slowFake = createFakePi({
+		scenariosByPrompt: {
+			"first slow": { delayMs: 30000 },
+			"queued ladder": { events: [assistantMessageEnd("done")] },
+		},
+	});
+	t.after(() => slowFake.cleanup());
+	const qAgents = join(slowFake.cwd, ".pi", "agents");
+	mkdirSync(join(slowFake.cwd, ".pi"), { recursive: true });
+	writeFileSync(join(slowFake.cwd, ".pi", "bootstrap.json"), JSON.stringify({
+		modelAliases: {
+			cheap: { model: "vendor/cheap-rung", thinking: "low" },
+			strong: { model: "vendor/strong-rung", thinking: "high" },
+		},
+	}));
+	writePersonaFile(qAgents, "climber.md", "---\nmodels: cheap x3, strong:high x2\n---\nClimb.");
+	const qHost = createFakeHost(await loadSubagentWidget(), slowFake.cwd, { maxConcurrent: 1 });
+	await withFakePiEnvironment(slowFake, () => qHost.commands.get("sub").handler("--persona climber first slow", qHost.ctx));
+	qHost.notifications.length = 0;
+	await withFakePiEnvironment(slowFake, () => qHost.commands.get("sub").handler("--persona climber queued ladder", qHost.ctx));
+	assert.ok(qHost.notifications.some(n => n.level === "info" && n.message.includes("queued") && n.message.includes("rest of the ladder ignored")));
+	await qHost.commands.get("subrm").handler("2", qHost.ctx);
+	await qHost.commands.get("subrm").handler("1", qHost.ctx);
+});

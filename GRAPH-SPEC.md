@@ -108,7 +108,7 @@ Rules:
 
 - Both files and the whole block are optional. A missing file contributes nothing.
 - The block is validated like `modelAliases`: a malformed file, a non-integer or non-positive value, or a default above its own ceiling stops planning, and the error names the file and key, even if the plan would not use the value.
-- Project and global entries merge field by field (unlike model aliases, which the project replaces as a whole): a project can set only `maxRevisions` and still inherit the global ceiling. For a ceiling, the lower of the project and global values applies, so a project cannot raise an operator's global limit.
+- Project and global entries merge field by field (unlike model aliases, which the project replaces as a whole): a project can set only `maxRevisions` and still inherit the global ceiling. For a ceiling, the lower of the project and global values applies, so a project cannot raise an operator's global limit. The effective `ceilings.maxRevisions` also caps **Model ladders** (`models:`), counting `N` tries as `N − 1` revisions (never trimmed); see [Model ladders](bootstrap/README.md#model-ladders-models).
 - A request that exceeds a ceiling fails at planning, never silently clamped.
 - The dry run shows each resolved value and where it came from (request, project, global or built-in).
 - The resolved values are recorded in the manifest and in each decision node's configuration. Editing `bootstrap.json` later never changes a running run, and reusing a `request_id` compares the resolved plan, so a changed default or ceiling that changes a resolved value is a different plan.

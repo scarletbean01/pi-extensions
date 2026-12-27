@@ -22,7 +22,9 @@
  * - Fields: Instructions precede Pi's base prompt, with Pi's documentation section removed; the body
  *   travels in `PI_SUBAGENT_PERSONA_PROMPT` (no persona prompt file is created), which the child helper
  *   removes after reading. `model:` accepts an alias or full provider/model ID, with an optional
- *   `:level` thinking suffix, matched case-insensitively.
+ *   `:level` thinking suffix, matched case-insensitively. `models:` (a model ladder) resolves to its
+ *   first rung and ignores the rest of the ladder (the info line says so when more than one rung or
+ *   try is declared). Combining `model:` and `models:` or declaring an invalid ladder fails before spawn.
  *   `thinking:` accepts any lowercase Bootstrap level (`off`, `minimal`, `low`, `medium`, `high`,
  *   `xhigh`, `max`) unchanged; it is case-sensitive. The flag and tool parameter accept only `low`,
  *   `medium`, `high`, `xhigh`. Only listed `skills:` entries apply: omitted or empty means no skills,
@@ -75,7 +77,7 @@ import { randomUUID } from "node:crypto";
 import { ResultBatches, WorkerPool } from "./subagent-widget/scheduling.ts";
 import { applyExtensionDefaults } from "./themeMap.ts";
 import { piAgentDir, scanAgents } from "./bootstrap/bootstrap-utils.ts";
-import { readBootstrapConfig, readModelAliases, resolveModel } from "./bootstrap/model-utils.ts";
+import { readBootstrapConfig, readModelAliases, resolveModel, resolveModelLadder } from "./bootstrap/model-utils.ts";
 import { extractMessageUsage } from "./bootstrap/usage.ts";
 
 const FALLBACK_MODEL = "openrouter/google/gemini-3.5-flash";
@@ -144,6 +146,7 @@ interface ResolvedPersona {
 	systemPrompt: string;
 	model: string;
 	thinking?: SubagentThinkingLevel;
+	ladderIgnored?: boolean;
 	tools: string;
 	skills: Array<{ path: string; checkExists: boolean }>;
 }
@@ -522,6 +525,9 @@ export default function (pi: ExtensionAPI, options: SubagentWidgetOptions = {}) 
 		if (def.model && PERSONA_FIELD_CONTROL_RE.test(def.model)) {
 			return { error: `${personaFile} ("model"): persona model must not contain control characters.` };
 		}
+		if (def.models && PERSONA_FIELD_CONTROL_RE.test(def.models)) {
+			return { error: `${personaFile} ("models"): persona models must not contain control characters.` };
+		}
 		if (def.systemPrompt.includes("\0")) {
 			return { error: `${personaFile} ("body"): persona instructions must not contain NUL characters.` };
 		}
@@ -544,7 +550,11 @@ export default function (pi: ExtensionAPI, options: SubagentWidgetOptions = {}) 
 				...readModelAliases(globalConfigPath, globalConfig),
 				...readModelAliases(projectConfigPath, projectConfig),
 			]);
-			const resolvedModel = resolveModel(def, ctxModel, aliases);
+			const ladder = resolveModelLadder(def, aliases);
+			const resolvedModel = ladder
+				? { model: ladder[0]!.model, thinking: ladder[0]!.thinking }
+				: resolveModel(def, ctxModel, aliases);
+			const ladderIgnored = ladder !== undefined && (ladder.length > 1 || ladder[0]!.tries > 1);
 			if (PERSONA_FIELD_CONTROL_RE.test(resolvedModel.model)) {
 				return { error: `${personaFile} ("model"): resolved persona model must not contain control characters.` };
 			}
@@ -562,6 +572,7 @@ export default function (pi: ExtensionAPI, options: SubagentWidgetOptions = {}) 
 					systemPrompt: def.systemPrompt,
 					model: resolvedModel.model,
 					thinking: resolvedModel.thinking as SubagentThinkingLevel | undefined,
+					...(ladderIgnored ? { ladderIgnored: true } : {}),
 					tools: def.tools,
 					skills: personaSkills.paths.map(skillPath => ({
 						path: skillPath,
@@ -700,7 +711,8 @@ export default function (pi: ExtensionAPI, options: SubagentWidgetOptions = {}) 
 	function formatSubagentInfo(state: SubState): string {
 		const metadata = formatPersonaMetadata(state);
 		if (state.persona) {
-			return `Subagent #${state.id} ${metadata ?? (sanitizePersonaMetadataPart(state.persona.name) || "persona")}`;
+			const ladderSuffix = state.persona.ladderIgnored ? "; rest of the ladder ignored" : "";
+			return `Subagent #${state.id} ${metadata ?? (sanitizePersonaMetadataPart(state.persona.name) || "persona")}${ladderSuffix}`;
 		}
 		return `Subagent #${state.id}: ${state.model} (${state.thinking} thinking)`;
 	}
@@ -1462,7 +1474,7 @@ export default function (pi: ExtensionAPI, options: SubagentWidgetOptions = {}) 
 				return textToolResult(state.error ?? `Could not launch subagent #${id}.`, { isError: true });
 			}
 
-			return textToolResult(`Subagent #${id} ${pool.isQueued(state) ? "queued" : "spawned"}.`, { terminate: true });
+			return textToolResult(`Subagent #${id} ${pool.isQueued(state) ? "queued" : "spawned"}${state.persona?.ladderIgnored ? " (rest of the ladder ignored)" : ""}.`, { terminate: true });
 		},
 	});
 
@@ -1645,7 +1657,7 @@ export default function (pi: ExtensionAPI, options: SubagentWidgetOptions = {}) 
 
 			// Fire-and-forget
 			scheduleAgent(state, task, ctx, parsed.options, "command");
-			if (pool.isQueued(state)) { ctx.ui.notify(`Subagent #${id} queued.`, "info"); return; }
+			if (pool.isQueued(state)) { ctx.ui.notify(`Subagent #${id} queued${state.persona?.ladderIgnored ? "; rest of the ladder ignored" : ""}.`, "info"); return; }
 			if (state.status === "error") {
 				ctx.ui.notify(state.error ?? `Could not launch subagent #${id}.`, "error");
 				return;

@@ -20,3 +20,8 @@
 - [ ] Runs with a ladder use a new record version that older readers refuse. Runs without one are unchanged.
 - [ ] The launch refusal from ticket 04 now applies only to review loops and factories.
 - [ ] The docs that describe this behaviour are updated, and the deterministic and typecheck suites pass.
+
+## Notes
+
+- Add a staged-plan drift test that changes a rung's alias target to cover `model_ladder` in `stagedPrereqDigest` (`bootstrap/planning.ts`).
+- Share one loop-and-fallback budget function between `planDecisions` (`bootstrap/decisions.ts`) and `buildPlanPreview` (`bootstrap/planning.ts`) without adding the derived value to the fingerprinted `limits`.

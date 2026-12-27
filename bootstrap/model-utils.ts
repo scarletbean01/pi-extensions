@@ -9,6 +9,13 @@ export interface ResolvedModel {
 	thinking?: string;
 }
 
+export interface ResolvedModelRung extends ResolvedModel {
+	tries: number;
+}
+
+export const MAX_MODEL_LADDER_RUNGS = 5;
+export const MAX_MODEL_LADDER_TRIES = 10;
+
 export interface IsolationPolicy {
 	inheritExtensions: boolean;
 	inheritMcp: boolean;
@@ -203,6 +210,100 @@ export function modelMatches(expected: string, actual: string): boolean {
 	return got === want || new RegExp(`^${want.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}-\\d{8}$`).test(got);
 }
 
+/** Resolve one non-empty model spec (alias or full provider/model ID with optional `:thinking` suffix). */
+function resolveSingleModelSpec(
+	file: string,
+	field: "model" | "models",
+	raw: string,
+	personaThinking: string | undefined,
+	aliases: ReadonlyMap<string, ResolvedModel>,
+	entryLabel?: string,
+): ResolvedModel {
+	const suffixNote = entryLabel !== undefined ? ` in entry ${JSON.stringify(entryLabel)}` : "";
+	const { model, thinking: suffix } = splitModelSpec(raw);
+	const colon = raw.lastIndexOf(":");
+	if (!model.includes("/") && colon >= 0 && suffix === undefined) {
+		throw new Error(`${file} ("${field}"): expected a thinking suffix of ${THINKING_CHOICES}, got "${raw.slice(colon + 1)}"${suffixNote}.`);
+	}
+	const thinking = suffix?.toLowerCase() ?? personaThinking;
+	if (model.includes("/")) return { model, ...(thinking !== undefined ? { thinking } : {}) };
+	const aliased = aliases.get(model.toLowerCase());
+	if (aliased) {
+		const resolvedThinking = thinking ?? aliased.thinking;
+		return { model: aliased.model, ...(resolvedThinking !== undefined ? { thinking: resolvedThinking } : {}) };
+	}
+	// A typo in an explicit model choice must not silently select another model.
+	throw new Error(`${file} ("${field}"): Unknown model alias "${raw}"${suffixNote}. Define it in bootstrap.json or use a full provider/model ID.`);
+}
+
+/**
+ * Parse and resolve a persona's `models:` ladder, returning `undefined` when the persona
+ * does not declare one. Rejects conflicts with `model:`, empty lists/entries, malformed or
+ * zero counts, unknown aliases, more than 5 rungs, and more than 10 total tries.
+ */
+export function resolveModelLadder(
+	persona: { name: string; file: string; model?: string; models?: string; thinking?: string; frontmatterErrors?: Record<string, string> },
+	aliases: ReadonlyMap<string, ResolvedModel>,
+): ResolvedModelRung[] | undefined {
+	if (persona.frontmatterErrors?.models) throw new Error(persona.frontmatterErrors.models);
+	if (persona.models === undefined) return undefined;
+	if (persona.model?.trim()) {
+		throw new Error(`${persona.file} ("model", "models"): cannot declare both \`model:\` and \`models:\` (entry: ${JSON.stringify(persona.models.trim() || "(empty)")}); remove one of them.`);
+	}
+	if (persona.thinking !== undefined && !isThinkingLevel(persona.thinking)) {
+		throw new Error(`${persona.file} ("thinking"): expected one of ${THINKING_CHOICES}, got "${persona.thinking}".`);
+	}
+	if (!persona.models.trim()) {
+		throw new Error(`${persona.file} ("models"): model ladder cannot be empty (entry: ${JSON.stringify(persona.models)}).`);
+	}
+	const rawEntries = persona.models.split(",");
+	const parsed: Array<{ modelSpec: string; tries: number; entry: string }> = [];
+	for (let i = 0; i < rawEntries.length; i++) {
+		const trimmed = rawEntries[i]!.trim();
+		if (!trimmed) {
+			throw new Error(`${persona.file} ("models"): empty entry #${i + 1} in ${JSON.stringify(persona.models)}.`);
+		}
+		const parts = trimmed.split(/\s+/);
+		if (parts.length > 2) {
+			throw new Error(`${persona.file} ("models"): malformed rung entry ${JSON.stringify(trimmed)}; expected "<model>[:<thinking>] [xN]".`);
+		}
+		const modelSpec = parts[0]!;
+		let tries = 1;
+		if (parts.length === 2) {
+			const countToken = parts[1]!;
+			const countMatch = /^x(\d+)$/.exec(countToken);
+			if (!countMatch) {
+				throw new Error(`${persona.file} ("models"): invalid try count ${JSON.stringify(countToken)} in entry ${JSON.stringify(trimmed)}; expected xN with a positive integer N.`);
+			}
+			if (countMatch[1]!.length > 1 && countMatch[1]!.startsWith("0")) {
+				throw new Error(`${persona.file} ("models"): invalid try count ${JSON.stringify(countToken)} in entry ${JSON.stringify(trimmed)}; expected xN without leading zeros.`);
+			}
+			tries = Number(countMatch[1]!);
+			if (tries === 0) {
+				throw new Error(`${persona.file} ("models"): try count ${JSON.stringify(countToken)} in entry ${JSON.stringify(trimmed)} must be at least 1.`);
+			}
+			if (!Number.isSafeInteger(tries) || tries > MAX_MODEL_LADDER_TRIES) {
+				throw new Error(`${persona.file} ("models"): try count ${JSON.stringify(countToken)} in entry ${JSON.stringify(trimmed)} exceeds maximum of ${MAX_MODEL_LADDER_TRIES} tries.`);
+			}
+		}
+		parsed.push({ modelSpec, tries, entry: trimmed });
+	}
+	if (parsed.length > MAX_MODEL_LADDER_RUNGS) {
+		throw new Error(`${persona.file} ("models"): model ladder has ${parsed.length} rungs (entry: ${JSON.stringify(parsed[MAX_MODEL_LADDER_RUNGS]!.entry)}); maximum is ${MAX_MODEL_LADDER_RUNGS}.`);
+	}
+	const resolved: ResolvedModelRung[] = [];
+	let totalTries = 0;
+	for (const { modelSpec, tries, entry } of parsed) {
+		const model = resolveSingleModelSpec(persona.file, "models", modelSpec, persona.thinking, aliases, entry);
+		totalTries += tries;
+		resolved.push({ ...model, tries });
+	}
+	if (totalTries > MAX_MODEL_LADDER_TRIES) {
+		throw new Error(`${persona.file} ("models"): model ladder totals ${totalTries} tries (entry: ${JSON.stringify(persona.models.trim())}); maximum is ${MAX_MODEL_LADDER_TRIES}.`);
+	}
+	return resolved;
+}
+
 /** Resolve the persona's model and thinking level, inheriting the session model when omitted. */
 export function resolveModel(
 	persona: { name: string; file: string; model?: string; thinking?: string },
@@ -214,17 +315,8 @@ export function resolveModel(
 	}
 	const raw = persona.model?.trim();
 	if (raw) {
-		const { model, thinking: suffix } = splitModelSpec(raw);
-		const colon = raw.lastIndexOf(":");
-		if (!model.includes("/") && colon >= 0 && suffix === undefined) {
-			throw new Error(`${persona.file} ("model"): expected a thinking suffix of ${THINKING_CHOICES}, got "${raw.slice(colon + 1)}".`);
-		}
-		const thinking = suffix?.toLowerCase() ?? persona.thinking;
-		if (model.includes("/")) return { model, thinking };
-		const aliased = aliases.get(model.toLowerCase());
-		if (aliased) return { model: aliased.model, thinking: thinking ?? aliased.thinking };
-		// A typo in an explicit model choice must not silently select another model.
-		throw new Error(`${persona.file} ("model"): Unknown model alias "${raw}". Define it in bootstrap.json or use a full provider/model ID.`);
+		const resolved = resolveSingleModelSpec(persona.file, "model", raw, persona.thinking, aliases);
+		return { model: resolved.model, thinking: resolved.thinking };
 	}
 	if (ctxModel) return { model: `${ctxModel.provider}/${ctxModel.id}`, thinking: persona.thinking };
 	throw new Error(`${persona.file}: "model" is missing for persona "${persona.name}" and there is no session model to inherit.`);

@@ -37,6 +37,8 @@ export interface AgentDef {
 	source?: string;
 	/** Raw frontmatter value for `model:` — alias (e.g. "opus") or provider/id. */
 	model?: string;
+	/** Raw frontmatter value for `models:` — comma-separated model ladder rungs. */
+	models?: string;
 	/** Raw frontmatter value for `thinking:`. */
 	thinking?: string;
 	/** Additional extension names or paths from CSV frontmatter. */
@@ -131,6 +133,11 @@ export function parseAgentFile(filePath: string): AgentDef | null {
 		const inheritMcp = parseBooleanField("inherit_mcp");
 		const inheritSkills = parseBooleanField("inherit_skills");
 		const contextFiles = parseBooleanField("context_files");
+		if (duplicateKeys?.has("models")) {
+			frontmatterErrors.models = `${resolvedPath} ("models"): duplicate frontmatter key is not allowed.`;
+		} else if (Object.hasOwn(frontmatter, "model") && Object.hasOwn(frontmatter, "models")) {
+			frontmatterErrors.models = `${resolvedPath} ("model", "models"): cannot declare both \`model:\` and \`models:\` (entry: ${JSON.stringify(frontmatter.models || "(empty)")}); remove one of them.`;
+		}
 
 		const agentDef: AgentDef = {
 			name: frontmatter.name || basename(filePath, ".md"),
@@ -139,6 +146,7 @@ export function parseAgentFile(filePath: string): AgentDef | null {
 			systemPrompt: body.trim(),
 			file: resolvedPath,
 			model: frontmatter.model || undefined,
+			...(frontmatter.models !== undefined ? { models: frontmatter.models } : {}),
 			...(frontmatter.thinking !== undefined ? { thinking: frontmatter.thinking } : {}),
 			color: frontmatter.color || undefined,
 			extensions: frontmatter.extensions

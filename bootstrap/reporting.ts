@@ -629,6 +629,7 @@ export function formatPlan(plan: PlanPreview, width = 100): string {
 		...(plan.ownership_conflicts.length ? [`  ownership_conflicts: ${plan.ownership_conflicts.map(formatConflict).join("; ")}`] : []),
 		...(plan.cleanup ? [`  cleanup: ${plan.cleanup}${plan.cleanup === "on_success" ? ` (settle window ${plan.cleanup_settle_ms}ms)` : ""}`] : []),
 		...(plan.max_total_attempts !== undefined ? [`  max_total_attempts: ${plan.max_total_attempts} (${plan.max_total_attempts_source})`] : []),
+		...(plan.worst_case_attempts !== undefined ? [`  worst_case_attempts: ${plan.worst_case_attempts}`] : []),
 		...(plan.lanes && (plan.lanes.contained.length || plan.lanes.closed.length) ? [`  risk_lanes: contained=[${plan.lanes.contained.join(", ") || "none"}], closed=[${plan.lanes.closed.join(", ") || "none"}], unmatched=wide`] : []),
 		...(plan.write_scope_mode ? [`  write_scope: ${plan.write_scope_mode} (${plan.write_scope_mode_source})`] : []),
 		...(plan.common_extensions ? [`  common_extensions: ${formatExtensionNames(plan.common_extensions, plan.project_cwd)}`] : []),
@@ -643,7 +644,8 @@ export function formatPlan(plan: PlanPreview, width = 100): string {
 				`\n  model ${agent.model}; thinking ${agent.thinking ?? "(default)"}; tools ${(agent.tools ?? []).join(", ") || "(unrestricted)"}${agent.extensions?.length ? `; extensions ${formatExtensionNames(agent.extensions, plan.project_cwd)}` : ""}` +
 				`; allowed skills: ${agent.allowed_skills === undefined ? "all" : agent.allowed_skills.join(", ") || "none"}` +
 				`${agent.inherit_extensions || agent.inherit_mcp || agent.inherit_skills ? `; inherit: ${[agent.inherit_extensions ? "extensions" : "", agent.inherit_mcp ? "mcp" : "", agent.inherit_skills ? "skills" : ""].filter(Boolean).join(", ")}` : ""}` +
-				`${agent.context_files === false ? "; context_files: disabled" : ""}`) +
+				`${agent.context_files === false ? "; context_files: disabled" : ""}` +
+				`${agent.model_ladder?.length ? `\n  model_ladder (${agent.max_attempts ?? agent.model_ladder.reduce((sum, rung) => sum + rung.tries, 0)} tries max):\n${agent.model_ladder.map((rung, idx) => `    ${idx + 1}. ${rung.model} (thinking ${rung.thinking ?? "(default)"}) x${rung.tries}`).join("\n")}` : ""}`) +
 			`${agent.role ? `\n  role: ${clip(agent.role, 160)}` : ""}` +
 			`${agent.ownership?.length ? `\n  ownership: ${clip(agent.ownership.join(", "), 160)}` : ""}` +
 			`${agent.read_paths?.length ? `\n  read_paths: ${clip(agent.read_paths.join(", "), 160)}` : ""}` +

@@ -39,7 +39,7 @@ The old interactive persona switcher (`system-select`) is gone, along with its `
 
 A persona can also back a subagent: `subagent-widget` snapshots its prompt, resolved model and thinking level, non-empty `tools:` list (absent or empty tools keep the read-only set), and resolved `skills:` paths (none when omitted or empty) at launch. Explicit `--model` and `--thinking` flags (or tool parameters) override the persona, which overrides the parent's model and thinking level, and those overrides stay sticky across continuations; `--skills` adds skills for that launch or turn only, `extensions:`, `color` and `description` are ignored (and common extensions do not apply), and `--write` cannot be combined with a persona, at launch or on continue. Continuations (`/subcont` and `subagent_continue`) reuse the launch snapshot—so later edits or deletions of the persona file do not affect already-started subagents—and `/subcont` rejects `--persona` while `subagent_continue` rejects a `persona` argument. Before continuing, `subagent-widget` checks that each snapshotted persona skill path still exists on disk and fails before starting a child if one is missing.
 
-When `/sub` or `/subcont` starts a turn immediately, its info line shows the persona name with the model and thinking level selected for that turn. The subagent widget row shows the persona name with its active or queued model and thinking level when terminal width permits; narrow rows prioritize the name. When a launch fails before spawn, its row shows the persona's resolved model (inherited from the parent when `model:` is omitted). The result delivered to the parent and the notify-only notice do not include the persona name.
+When `/sub` or `/subcont` starts a turn immediately, its info line shows the persona name with the model and thinking level selected for that turn. For a persona with a **Model ladder** (`models:`), `/sub` uses the first rung (still overridable with `--model`) and notes on the info line that the rest of the ladder is ignored when more than one rung or try is declared. The subagent widget row shows the persona name with its active or queued model and thinking level when terminal width permits; narrow rows prioritize the name. When a launch fails before spawn, its row shows the persona's resolved model (inherited from the parent when `model:` is omitted). The result delivered to the parent and the notify-only notice do not include the persona name.
 
 For details on how a persona can back a subagent, see the `subagent-widget.ts` header comment.
 
@@ -125,7 +125,24 @@ Full IDs are used exactly as you wrote them. They may contain a colon (for examp
 
 An unknown alias stops planning. Bootstrap never picks a different model for you.
 
-If a persona has no `model:` line (or leaves it blank), it uses the model of the session that launched it. If there is no such model, planning stops and names the persona.
+If a persona has no `model:` line (or leaves it blank) and no `models:` line, it uses the model of the session that launched it. If there is no such model, planning stops and names the persona.
+
+### Model ladders (`models:`)
+
+A persona may declare an ordered **Model ladder** on one flat frontmatter line instead of `model:`:
+
+```markdown
+models: nemochonk x3, opus:high x2
+```
+
+- Rungs are comma-separated. Each rung takes an alias or full `provider/model` ID, an optional `:thinking` suffix, and an optional whitespace-separated `xN` try count. Omitting `xN` means one try (`x1`).
+- A persona's `thinking:` applies to rungs without their own suffix, using the same precedence as `model:` (rung suffix → persona `thinking:` → alias `thinking`).
+- Planning rejects—naming the persona file, field and offending entry—declaring both `model:` and `models:`, duplicate `models:` keys, an empty list or entry, a malformed or zero count, an unknown alias, more than 5 rungs, or more than 10 tries in total.
+- The operator's `graph.ceilings.maxRevisions` ceiling caps ladders too, counting `N` tries as `N − 1` revisions. Exceeding the ceiling fails planning; ladders are never trimmed.
+- Planning does not probe model servers, so valid models whose server is offline still pass dry run.
+- Dry run (`bootstrap_generate` with `dry_run: true`) lists each node's resolved rungs (model, thinking level and tries) under `model_ladder`, and reports `worst_case_attempts` covering the whole run (including loop revisions and a fallback, limited by an explicit or configured `max_total_attempts`). Any change to a ladder changes the plan's fingerprint; plans without ladders keep their existing fingerprints.
+- In `/sub --persona`, only the first rung is used, `--model` still overrides it, and the info line says the rest of the ladder is ignored whenever more than one rung or try is declared.
+- **Current limitation:** launching any run with a ladder, using a ladder persona in a review loop (or as a fallback persona), declaring `models:` on inline Factory personas, and publishing a ladder persona in a Software factory are currently refused with explicit errors until later releases implement ladder execution, review-loop escalation, and factory support.
 
 ### Thinking levels
 

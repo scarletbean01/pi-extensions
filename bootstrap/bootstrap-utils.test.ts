@@ -269,3 +269,24 @@ test("agent parsing supports inherit_extensions and inherit_mcp booleans and rec
 	assert.ok(wa.contentSha256 && wb.contentSha256);
 	assert.notEqual(wa.contentSha256, wb.contentSha256);
 });
+
+test("models frontmatter preserves empty values and flags duplicate or conflicting keys", (t) => {
+	const root = fixture(t);
+	const valid = write(join(root, "ladder.md"), "---\nname: ladder\nmodels: cheap x3, strong:high x2\nthinking: low\n---\nWork.\n");
+	const parsedValid = parseAgentFile(valid);
+	assert.equal(parsedValid?.models, "cheap x3, strong:high x2");
+	assert.equal(parsedValid?.thinking, "low");
+	assert.equal(parsedValid?.frontmatterErrors, undefined);
+
+	const empty = write(join(root, "empty-ladder.md"), "---\nname: empty-ladder\nmodels:\n---\nWork.\n");
+	assert.equal(parseAgentFile(empty)?.models, "");
+
+	const dup = write(join(root, "dup-ladder.md"), "---\nname: dup-ladder\nmodels: a x2\nmodels: b x2\n---\nWork.\n");
+	assert.match(parseAgentFile(dup)?.frontmatterErrors?.models ?? "", /"models".*duplicate/i);
+
+	const both = write(join(root, "both.md"), "---\nname: both\nmodel: a\nmodels: b x2\n---\nWork.\n");
+	assert.match(parseAgentFile(both)?.frontmatterErrors?.models ?? "", /"model", "models"/);
+
+	const emptyBoth = write(join(root, "empty-both.md"), "---\nname: empty-both\nmodel:\nmodels: b x2\n---\nWork.\n");
+	assert.match(parseAgentFile(emptyBoth)?.frontmatterErrors?.models ?? "", /"model", "models"/);
+});
