@@ -63,6 +63,8 @@ After reconciliation, activation is strictly additive for the rest of that sessi
 
 ## Agent tools and mode gating
 
+A Pi Agent's `model_failure_cause` is attempt error evidence from Pi's settled activity, not from Host idle or exit status. It does not stand in for a completion record, prove the process stopped, or trigger a replacement Agent by itself.
+
 Worker active tools are right-sized per node and `collaboration_mode`:
 
 - `bootstrap_complete` is always active with a concise description (noting that the saved result is kept on retry), optional `detail` (normalized to `""` before validation and persistence), and `direction_conflict` included only when human intervention is enabled on a factory-managed run. Agent workers accumulate per-attempt token counts (`input`, `cache_read`, `cache_write`, `output`) and `model` from Pi `message_end` events via the shared parser (`bootstrap/usage.ts`, shared with `subagent-widget.ts`) and persist `usage` on `WorkerCompletion` at version 10 (`TOKEN_LEDGER_VERSION = 10`, with no currency cost). Command nodes record no usage (`none_by_design`), and pre-v10 completions read as `unavailable` (never zero). Under the P2 batching rule, `WorkerCompletion` v10 and SQLite store v14 (then current; `FACTORY_STORAGE_VERSION` is now `17`) were introduced together and no other P2 ticket may add a `WorkerCompletion` or SQLite version bump.

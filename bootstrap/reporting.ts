@@ -30,7 +30,7 @@ const resultLabel = (result: ReportEntry) => result.node_id
 /** "n1 (failed)", or for evidence "n1 (succeeded; check tests stale)": the nodes, and the evidence, that stopped later work. */
 const causeText = (cause: CauseRef) => `${cause.node_id} (${cause.check ? `${cause.state}; check ${cause.check.name} ${cause.check.evidence}` : cause.state})`;
 function entryState(entry: ReportEntry): ExecutionState {
-	if (entry.status === "blocked" || entry.status === "skipped" || entry.status === "cancelled") return entry.status;
+	if (entry.status === "blocked" || entry.status === "skipped" || entry.status === "cancelled" || entry.status === "needs_attention") return entry.status;
 	return entry.execution_state ?? executionFromResult(entry.status).state;
 }
 const reportStatus = (entry: ReportEntry) => {
@@ -471,6 +471,12 @@ export function buildMarkdownReport(results: ReportEntry[], nodeCounts?: NodeAtt
 		const status = reportStatus(result);
 		const icon = status === "success" ? "✅" : status === "partial" || status === "needs_attention" ? "⚠️" : "❌";
 		lines.push(`### ${icon} ${resultLabel(result)}`, `Status: ${status}`, `Summary: ${result.summary}`);
+		if (result.status === "needs_attention") {
+			if (result.write_scope) lines.push(`Write scope: ${formatWriteScopeSummary(result.write_scope)}`);
+			if (result.causes.length) lines.push("Caused by:", ...result.causes.map(cause => `  - ${causeText(cause)}: ${cause.reason}`));
+			lines.push(...formatReviewHistory(result), "");
+			continue;
+		}
 		if (result.risk_lane) lines.push(`Risk lane: ${formatRiskLaneSummary(result.risk_lane)}`);
 		if (result.write_scope) lines.push(`Write scope: ${formatWriteScopeSummary(result.write_scope)}`);
 		if (result.command_evidence) {

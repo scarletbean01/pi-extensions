@@ -15,3 +15,7 @@
 - [ ] Status and the report say the rung was skipped because its model was unavailable.
 - [ ] An agent that started any work is still proven stopped before the next one launches.
 - [ ] The docs that describe this behaviour are updated, and the deterministic and typecheck suites pass.
+
+## Notes
+
+- From the ticket 03 review: the classifier leaves two cases unclassified on purpose-safe grounds but could be widened: a `code` that only repeats the HTTP status, and rate-limit wording that matches the generic overflow patterns ("too many tokens", "token limit exceeded", "exceeds the limit of N").

@@ -210,6 +210,7 @@ Finalization (state)
 Ending the process
 
 - An agent may exit by itself once finalized, but nothing depends on it; for the first version, settled agents idle until their tab is closed.
+- A Pi Agent that settles without a result after a confirmed connection, authentication, or quota error records a [model failure cause](bootstrap/README.md#execution-outcomes-and-dependency-policies). This is diagnostic only; it does not change the node outcome or edge routing.
 - The `session_shutdown` handler in `worker.ts` already returns without recording anything when the agent is `completed`. A parked agent must count as completed there, so that closing its tab writes no failure. An agent that is running when its tab closes ends as `needs_attention` as today (the shutdown hook records the error if it runs; otherwise the missing heartbeat is diagnosed as exited). Nothing is replayed.
 
 Automatic cleanup

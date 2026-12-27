@@ -375,6 +375,46 @@ test("loop_limit structured rejection runs one bound fallback, holds overlapping
 	assert.equal(digest.match(/Escalation \(build → review\):/g)?.length, 1);
 });
 
+test("status projects a persona fallback's model failure, with or without its failed escalation phase", async t => {
+	const f = serviceFixture(t, ["implementer", "reviewer", "stronger"]);
+	writeStrongerPersona(f.cwd);
+	const run = await f.service.generate({
+		topology: "chain", task: "Fallback model fails", project_cwd: f.cwd,
+		agents: [
+			{ node_id: "build", persona: "implementer", sub_task: "Build" },
+			{ node_id: "review", persona: "reviewer", sub_task: "Review", decision: { on_reject: "build", max_revisions: 1, structured_review: true, fallback: { persona: "stronger" } } },
+		],
+	}, model);
+	const [buildEntry, reviewEntry] = run.pane_manifest;
+	const build = workerFromConfig(t, join(run.session_dir, `${buildEntry.instance_id}.config.json`));
+	const review = workerFromConfig(t, join(run.session_dir, `${reviewEntry.instance_id}.config.json`));
+	f.onTabClose.set(buildEntry.tab_id!, () => build.shutdown("quit"));
+	await build.start();
+	await review.start();
+	await build.beforeStart();
+	for (const revision of [1, 2]) {
+		await build.complete({ status: "success", summary: `Build ${revision}`, detail: "Done" });
+		await deliver(build, review);
+		await review.complete({ status: "success", summary: `Review ${revision}`, detail: "Fix", outputs: { verdict: "changes_requested", findings: [blockerFinding("Needs work")] } });
+		if (revision === 1) await deliver(review, build);
+	}
+	assert.equal((await f.service.statusWithCleanup(run.task_id)).escalation?.phase, "launching");
+	const fallback = workerFromConfig(t, join(run.session_dir, "a1-build-fallback.config.json"), strongerWorkerOverrides);
+	await fallback.start();
+	await fallback.deliverFollowUps();
+	const status = () => f.service.status(run.task_id);
+	assert.equal(status().escalation?.phase, "admitted");
+	const fallbackError = { error: "Model provider authentication failed", model_failure_cause: "authentication" };
+	// The error file can survive an unsuccessful escalation-record update.
+	atomicJson(join(run.session_dir, "a1-build-fallback.3.error.json"), fallbackError);
+	assert.equal(status().agents.find(agent => agent.node_id === "build")?.model_failure_cause, "authentication");
+	await fallback.hooks.get("agent_end")!({ messages: [{ role: "assistant", stopReason: "error", errorMessage: '401 {"type":"error","error":{"type":"authentication_error"}}' }] });
+	await fallback.hooks.get("agent_settled")!({ aborted: false });
+	const failed = status();
+	assert.equal(failed.escalation?.phase, "failed");
+	assert.equal(failed.agents.find(agent => agent.node_id === "build")?.model_failure_cause, "authentication");
+});
+
 test("fallback rejection applies on_exhausted without starting a second fallback", async t => {
 	const f = serviceFixture(t, ["implementer", "reviewer", "stronger", "reporter"]);
 	writeStrongerPersona(f.cwd);

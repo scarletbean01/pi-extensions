@@ -21,7 +21,7 @@ import { hostBackendOf, type Host, type HostBackendName } from "./host.ts";
 import { prepareFallbackWorkerLaunch, type RegistryEntry } from "./launch.ts";
 import { modelMatches } from "./model-utils.ts";
 import {
-	assembleReportEntries, assertSafeManagedFallbackManifest, cancelIdentity,
+	assembleReportEntries, assertSafeManagedFallbackManifest, cancelIdentity, reportHasOnlyModelFailuresOutstanding,
 	evaluateAutomaticCleanup, isFactoryManagedRun, observeManifest, observeRunStatus,
 	readCancelledRejection, readNodeAttemptCounts, selectAgents, steeringContext,
 	type AgentState, type ObservationDeps, type RunStatus, type StandaloneStatusRepair,
@@ -1225,7 +1225,7 @@ export async function report(
 		reconcileRun(deps, deps.store.load(taskId, cwd, true), true);
 		const status = deps.readStatus(taskId, cwd);
 		if (status.manifest.session_dir_removed) throw new Error(status.manifest.session_files_deleted ? "Session files were explicitly deleted; reports can no longer be written" : "Session files are unavailable (the project directory is missing); reports cannot be written");
-		if (!results && (status.pending.length || status.delivery_errors.length || status.worker_errors.length)) throw new Error(`Run is not complete. Pending: ${status.pending.join(", ") || "none"}. Delivery errors: ${status.delivery_errors.join("; ") || "none"}. Worker errors: ${status.worker_errors.join("; ") || "none"}`);
+		if (!results && (status.pending.length || status.delivery_errors.length || status.worker_errors.length) && !reportHasOnlyModelFailuresOutstanding(status)) throw new Error(`Run is not complete. Pending: ${status.pending.join(", ") || "none"}. Delivery errors: ${status.delivery_errors.join("; ") || "none"}. Worker errors: ${status.worker_errors.join("; ") || "none"}`);
 		const nodeCounts = readNodeAttemptCounts(status.manifest);
 		const learnedConstraints = status.manifest.learned_constraints
 			? { digest: status.manifest.learned_constraints.digest, used_ids: [...status.manifest.learned_constraints.used_ids] }

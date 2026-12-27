@@ -89,6 +89,7 @@ import {
 	writeScopeModeOf, type WriteScopeAssessment,
 } from "./write-scope.ts";
 import type { DelegateEvidence } from "./delegate-evidence.ts";
+import { modelFailureLabel, readModelFailureCause, type ModelFailureCause } from "./model-failure.ts";
 
 /** One agent's observable state, derived from durable files only (never from Herdr idle status). */
 export interface AgentState {
@@ -98,6 +99,7 @@ export interface AgentState {
 	working_directory?: string;
 	command_evidence?: CommandEvidence;
 	delegate_evidence?: DelegateEvidence;
+	model_failure_cause?: ModelFailureCause;
 	node_id: string;
 	persona_name: string;
 	attempt_id?: string;
@@ -1468,7 +1470,12 @@ export function observeRunStatus(
 		if (available && existsSync(failure)) {
 			// A torn or foreign file must not hide every other agent's status.
 			let message: string;
-			try { message = String(readJson<{ error: string }>(failure).error); } catch (error) { message = `unreadable error record (${errorMessage(error)})`; }
+			try {
+				const record = readJson<{ error: string; model_failure_cause?: unknown }>(failure);
+				const cause = !entry.kind || entry.kind === "agent" ? readModelFailureCause(record.model_failure_cause) : undefined;
+				if (cause) state.model_failure_cause = cause;
+				message = cause ? modelFailureLabel(cause) : String(record.error);
+			} catch (error) { message = `unreadable error record (${errorMessage(error)})`; }
 			workerErrors.push(`${label}: ${message}`);
 			state.error = message;
 		} else if (entry.error) {
@@ -1923,7 +1930,7 @@ export function observeRunStatus(
 			const acceptedView = handoff?.state === "accepted" ? handoff : Object.values(state.handoffs_in ?? {}).find(h => h.state === "accepted");
 			const accepted = acceptedView ? `accepted handoff ${acceptedView.handoff_id ?? `from ${acceptedView.source}`}` : undefined;
 			const acceptedNoResult = (prefix: string, sep = "; ", conj = "and") => `${prefix} ${accepted}${sep}no result was recorded ${conj} the task is not replayed automatically`;
-			if (isExited) {
+			if (isExited && !state.model_failure_cause) {
 				const message = accepted ? acceptedNoResult("process exited after it") : "process exited before recording a result";
 				workerErrors.push(`${label}: ${message}`); state.error ??= message;
 			}
@@ -2101,6 +2108,11 @@ export function observeRunStatus(
 							if (!pending.includes(targetState.node_id)) pending.push(targetState.node_id);
 						}
 					} else if (!revDecision) {
+						const hasFallbackError = existsSync(fbErrFile);
+						let fallbackError: { error?: unknown; model_failure_cause?: unknown } | undefined;
+						if (hasFallbackError) {
+							try { fallbackError = readJson<typeof fallbackError>(fbErrFile); } catch { /* keep existing fallback diagnostics */ }
+						}
 						if (esc.phase === "uncertain" || interruptedReason) {
 							const reason = interruptedReason ?? esc.error ?? "Fallback escalation state is uncertain";
 							targetState.error ??= reason;
@@ -2110,23 +2122,18 @@ export function observeRunStatus(
 							unsettledReviews.delete(targetState.node_id);
 							if (!pending.includes(targetState.node_id)) pending.push(targetState.node_id);
 							if (!workerErrors.some(err => err.includes(reason))) workerErrors.push(`${nodeLabel(targetEntry)}: ${reason}`);
-						} else if (esc.phase === "failed") {
-							const reason = esc.error ?? "Fallback escalation failed to start";
+						} else if (esc.phase === "failed" || hasFallbackError) {
+							const cause = readModelFailureCause(fallbackError?.model_failure_cause);
+							if (cause) targetState.model_failure_cause = cause;
+							const failed = esc.phase === "failed";
+							const reason = cause ? modelFailureLabel(cause) : failed ? esc.error ?? "Fallback escalation failed to start"
+								: String(fallbackError?.error ?? `Fallback ${esc.fallback_persona} recorded an error`);
 							targetState.error ??= reason;
-							targetState.execution = "failed";
+							targetState.execution = failed ? "failed" : "needs_attention";
 							targetState.execution_reason = reason;
 							targetState.parked = false;
 							unsettledReviews.delete(targetState.node_id);
-							if (!workerErrors.some(err => err.includes(reason))) workerErrors.push(`${nodeLabel(targetEntry)}: ${reason}`);
-						} else if (existsSync(fbErrFile)) {
-							let reason = `Fallback ${esc.fallback_persona} recorded an error`;
-							try { reason = String(readJson<{ error?: unknown }>(fbErrFile).error ?? reason); } catch { /* ignore */ }
-							targetState.error ??= reason;
-							targetState.execution = "needs_attention";
-							targetState.execution_reason = reason;
-							targetState.parked = false;
-							unsettledReviews.delete(targetState.node_id);
-							if (!pending.includes(targetState.node_id)) pending.push(targetState.node_id);
+							if (!failed && !pending.includes(targetState.node_id)) pending.push(targetState.node_id);
 							if (!workerErrors.some(err => err.includes(reason))) workerErrors.push(`${nodeLabel(targetEntry)}: ${reason}`);
 						} else if (existsSync(fbDispFile)) {
 							try {
@@ -2533,6 +2540,21 @@ export function readNodeAttemptCounts(manifest: BootstrapManifest): { counts?: N
 	}
 }
 
+function reportableModelFailure(agent: AgentState): ModelFailureCause | undefined {
+	return agent.execution === "needs_attention" && !agent.result_status ? agent.model_failure_cause : undefined;
+}
+
+/** The manual report can account for a resultless model failure, but not for unrelated unfinished work or errors. */
+export function reportHasOnlyModelFailuresOutstanding(status: RunStatus): boolean {
+	const failures = new Map(status.agents.flatMap(agent => {
+		const cause = reportableModelFailure(agent);
+		return cause ? [[agent.node_id, `${nodeLabel(agent)}: ${modelFailureLabel(cause)}`] as const] : [];
+	}));
+	const messages = new Set<string>(failures.values());
+	return failures.size > 0 && !status.delivery_errors.length
+		&& status.pending.every(node => failures.has(node)) && status.worker_errors.every(error => messages.has(error));
+}
+
 /**
  * One entry per node, from recorded results (or the explicit ones given) and the records of nodes that never executed, with review-loop
  * history. Reads only; shared by the persisted report and the read-only managed report. `allowUnreported` leaves nodes that have neither
@@ -2557,8 +2579,9 @@ export function assembleReportEntries(
 		const skipped = notExecuted.get(entry);
 		if (skipped) throw new Error(`Node ${entry.node_id} did not execute (${skipped.execution}); it cannot have a result`);
 		seen.add(entry);
-		const observed = executionByNode?.get(entry.node_id);
 		const observedAgent = agentByNode.get(entry.node_id);
+		const modelFailureCause = observedAgent?.model_failure_cause;
+		const observed = executionByNode?.get(entry.node_id);
 		const undeliveredEdges = observedAgent
 			? (observedAgent.handoffs_out ? Object.values(observedAgent.handoffs_out) : observedAgent.handoff_out ? [observedAgent.handoff_out] : [])
 				.filter(view => Boolean(view.not_delivered_reason))
@@ -2573,6 +2596,7 @@ export function assembleReportEntries(
 			...result, agent_name: result.agent_name ?? entry.persona_name, node_id: entry.node_id,
 			...(entry.kind === "command" ? { kind: "command" as const } : entry.kind === "delegate" ? { kind: "delegate" as const } : {}),
 			execution_state: observed?.execution ?? reportedState,
+			...(modelFailureCause ? { model_failure_cause: modelFailureCause } : {}),
 			...(observed?.execution_reason && observed.execution !== savedState ? { execution_reason: observed.execution_reason } : {}),
 			...(observed?.execution_causes.length ? { causes: observed.execution_causes } : {}),
 			...(undeliveredEdges.length ? { undelivered_edges: undeliveredEdges } : {}),
@@ -2583,6 +2607,18 @@ export function assembleReportEntries(
 			...(observedAgent?.usage ? { usage: observedAgent.usage } : {}),
 		};
 	});
+	for (const entry of entries) {
+		if (seen.has(entry) || notExecuted.has(entry)) continue;
+		const agent = agentByNode.get(entry.node_id);
+		const cause = agent && reportableModelFailure(agent);
+		if (!cause) continue;
+		seen.add(entry);
+		collected.push({
+			agent_name: entry.persona_name, node_id: entry.node_id, status: "needs_attention", execution_state: "needs_attention",
+			summary: modelFailureLabel(cause), detail: "", causes: agent.execution_causes, model_failure_cause: cause,
+			...(agent.write_scope ? { write_scope: agent.write_scope } : {}),
+		});
+	}
 	if (!options.allowUnreported && seen.size + notExecuted.size !== entries.length) throw new Error(`Report must include exactly one result for each planned agent${notExecuted.size ? ` that executed (${[...notExecuted.keys()].map(entry => entry.node_id).join(", ")} did not execute and are reported from their records)` : ""}`);
 	for (const [entry, agent] of notExecuted) {
 		const state = agent.execution as NotExecutedEntry["status"];

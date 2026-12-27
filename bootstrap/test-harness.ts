@@ -205,7 +205,7 @@ export interface FakeProvider {
 const REDACTED_HEADERS = new Set(["authorization", "x-api-key", "api-key", "cookie", "proxy-authorization"]);
 
 export interface FakeProviderToolCall { id?: string; name: string; arguments: unknown }
-export type FakeProviderReply = string | { toolCalls: FakeProviderToolCall[] };
+export type FakeProviderReply = string | { toolCalls: FakeProviderToolCall[] } | { status: number; error: { message: string; type: string; code?: string }; envelopeType?: "error" };
 
 /**
  * Local OpenAI-compatible (chat completions) provider. Calls are served from `replies` in order; any call with no scripted reply is
@@ -226,6 +226,11 @@ export async function startFakeProvider(options: { replies?: FakeProviderReply[]
 			if (reply === undefined) {
 				response.writeHead(503, { "content-type": "application/json" });
 				response.end(JSON.stringify({ error: { message: "bootstrap fake provider: unexpected model call", type: "unexpected_call" } }));
+				return;
+			}
+			if (typeof reply !== "string" && "status" in reply) {
+				response.writeHead(reply.status, { "content-type": "application/json" });
+				response.end(JSON.stringify({ type: reply.envelopeType, error: reply.error }));
 				return;
 			}
 			const chunk = (delta: object, finish: string | null) => `data: ${JSON.stringify({ id: "chatcmpl-fake", object: "chat.completion.chunk", created: 0, model: "model", choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`;
@@ -267,12 +272,12 @@ export async function startFakeProvider(options: { replies?: FakeProviderReply[]
 }
 
 /** Pi extension source that registers the fake provider as `bootstrap-fake/model`; load it with `-e` and `--model bootstrap-fake/model`. */
-export function fakeProviderExtensionSource(baseUrl: string, options: { markerFile?: string; reasoning?: boolean } = {}): string {
+export function fakeProviderExtensionSource(baseUrl: string, options: { markerFile?: string; reasoning?: boolean; api?: "openai-completions" | "openai-responses" | "anthropic-messages" } = {}): string {
 	const marker = options.markerFile
 		? `\tpi.on("before_provider_request", () => { writeFileSync(${JSON.stringify(options.markerFile)}, "unexpected"); });\n`
 		: "";
 	return `${options.markerFile ? 'import { writeFileSync } from "node:fs";\n' : ""}export default function (pi) {
-	pi.registerProvider("bootstrap-fake", { baseUrl: ${JSON.stringify(baseUrl)}, apiKey: "test-only", api: "openai-completions", models: [{ id: "model", name: "Bootstrap fake", reasoning: ${options.reasoning ?? false}, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 100000, maxTokens: 1000 }] });
+	pi.registerProvider("bootstrap-fake", { baseUrl: ${JSON.stringify(baseUrl)}, apiKey: "test-only", api: ${JSON.stringify(options.api ?? "openai-completions")}, models: [{ id: "model", name: "Bootstrap fake", reasoning: ${options.reasoning ?? false}, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 100000, maxTokens: 1000 }] });
 ${marker}}
 `;
 }

@@ -7,6 +7,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync, lstatSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { modelMatches } from "./model-utils.ts";
+import { classifyModelFailure, modelFailureLabel, type ModelFailureCause } from "./model-failure.ts";
 import { piHarnessDocs, piHarnessModel } from "./pi-harness-docs.mjs";
 import { resultFields } from "./schemas.ts";
 import {
@@ -198,6 +199,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 	let firstAdmittedAt: number | undefined;
 	let currentModel: string | undefined;
 	const attemptUsage = createAttemptUsageAccumulator();
+	let settledModelEvidence: { key: string; cause: ModelFailureCause } | undefined;
 	const pendingChecks = new Map<string, StartedVerificationCheck>();
 	let writeScopeBeforeKey: string | undefined;
 	let checkoutObservationLease: CheckoutObservationLease | undefined;
@@ -620,7 +622,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 	const errorFile = (cfg = config!) => join(cfg.session_dir, `${activeKey(cfg)}.error.json`);
 	/** Written when the user replaces this worker's session, so a later /reload of the replacement never revives the worker role. */
 	const detachedFile = (cfg: WorkerConfig) => join(cfg.session_dir, `${cfg.instance_id}.detached.json`);
-	const recordFailure = (message: string, cfg = config, writerMaySurvive = false) => {
+	const recordFailure = (message: string, cfg = config, writerMaySurvive = false, modelFailureCause?: ModelFailureCause) => {
 		if (!cfg) return;
 		if (cfg !== config) holdForAttention = true;
 		failureRecorded = true;
@@ -643,7 +645,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 				}));
 			}
 		} catch { /* ignore escalation update failure on crash */ }
-		try { atomicJson(errorFile(cfg), { error: message }); } catch { /* cleanup may have removed session files */ }
+		try { atomicJson(errorFile(cfg), { error: message, ...(modelFailureCause ? { model_failure_cause: modelFailureCause } : {}) }); } catch { /* cleanup may have removed session files */ }
 		if (initialized && failurePolicyOf(cfg) === "fail_fast") {
 			try {
 				publishFailFast({
@@ -3762,7 +3764,19 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 		};
 	});
 
+	// Pi can emit several low-level agent runs while retrying. Keep only the current run's
+	// classified evidence in memory and never write a model failure before final settlement.
+	pi.on("agent_start", () => { settledModelEvidence = undefined; });
+	pi.on("agent_end", event => {
+		settledModelEvidence = undefined;
+		if (!config || !released || !started || !admitted || completed || failureRecorded) return;
+		const cause = classifyModelFailure(event.messages);
+		if (cause) settledModelEvidence = { key: activeKey(config), cause };
+	});
+
 	pi.on("agent_settled", async (event, ctx) => {
+		const modelEvidence = settledModelEvidence;
+		settledModelEvidence = undefined;
 		const settledPreReleaseAbort = preReleaseAbortInFlight;
 		preReleaseAbortInFlight = false;
 		startingHandoffId = undefined;
@@ -3813,7 +3827,11 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 		}
 		if (!started || !admitted) return;
 		// An earlier failure stands: a refused wake also settles without a result, and must not rewrite the reason.
-		if (!failureRecorded) recordFailure(event.aborted ? "Worker was aborted before recording a result" : "Worker settled without calling bootstrap_complete");
+		if (!failureRecorded) {
+			const cause = !event.aborted && modelEvidence?.key === activeKey(config) ? modelEvidence.cause : undefined;
+			if (cause) recordFailure(modelFailureLabel(cause), config, false, cause);
+			else recordFailure(event.aborted ? "Worker was aborted before recording a result" : "Worker settled without calling bootstrap_complete");
+		}
 		releaseSettledCheckoutObservation();
 		ctx.shutdown();
 	});

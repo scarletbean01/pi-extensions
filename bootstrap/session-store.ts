@@ -120,10 +120,23 @@ export interface NotExecutedEntry {
 	causes: CauseRef[];
 	command_evidence?: CommandEvidence;
 }
-/** One node's line in a report: its worker's result (with the execution state it amounts to), or the record that it did not execute. */
-export type ReportEntry = ((BootstrapResult & { execution_state?: ExecutionState; execution_reason?: string; causes?: CauseRef[] }) | NotExecutedEntry) & {
+/** A worker error is evidence about a resultless attempt, not a result submitted by the worker. */
+interface ModelFailureReportEntry {
+	agent_name: string;
+	node_id: string;
+	status: "needs_attention";
+	execution_state: "needs_attention";
+	summary: string;
+	detail: string;
+	causes: CauseRef[];
+	command_evidence?: undefined;
+	model_failure_cause: import("./model-failure.ts").ModelFailureCause;
+}
+/** One node's line in a report: its worker's result, its model failure, or the record that it did not execute. */
+export type ReportEntry = ((BootstrapResult & { execution_state?: ExecutionState; execution_reason?: string; causes?: CauseRef[] }) | NotExecutedEntry | ModelFailureReportEntry) & {
 	kind?: NodeKind;
 	delegate_evidence?: DelegateEvidence;
+	model_failure_cause?: import("./model-failure.ts").ModelFailureCause;
 	review_history?: ReportReviewHistory;
 	risk_lane?: RiskLaneAssessment;
 	write_scope?: WriteScopeAssessment;

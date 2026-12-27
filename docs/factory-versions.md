@@ -55,7 +55,9 @@ Versions live in `factory_versions` and the pointer in `factory_pointers` (SQLit
 
 Evidence is never turned into success. `details.status` is `read_only` only when every node's outcome is recorded and nothing is pending or in error; otherwise it is `read_only_incomplete`, `details.issues` lists why (pending nodes, delivery or worker errors, nodes with no recorded result, an uncertain or errored run), the text is headed "INCOMPLETE or uncertain" and the call is marked as an error when the run itself is in an error/uncertain state. A damaged or unreadable review-loop record fails the report closed.
 
-The persisted-report service method (`BootstrapService.report`) is unchanged for direct runs and still refuses factory-managed runs (ticket 03's direct-mutation guard), as do cancel, cleanup, retry and `bootstrap_generate` replay.
+A resultless Pi Agent with recorded model failure evidence is shown as `needs_attention` with a plain connection, authentication, or quota reason, not a submitted result. This does not settle the run or change Restart eligibility.
+
+The persisted-report service method (`BootstrapService.report`) still refuses factory-managed runs (the direct-mutation guard), as do cancel, cleanup, retry and `bootstrap_generate` replay.
 
 ## Known limits of this slice
 
