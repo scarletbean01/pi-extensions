@@ -1,6 +1,6 @@
 # 04: Run one planned fallback to a Verdict
 
-**What to build:** In a Direct run with one two-Agent Loop body, let a planner opt in to one fallback pass. A valid structured rejection at the ordinary revision limit starts the planned fallback Agent for the same builder Node and checkout. The same reviewer judges the result in a fresh Attempt. See the [follow-on spec](../spec-follow-ons.md) and [ADR 0014](../../../docs/adr/0014-continue-review-loops-with-a-planned-fallback.md).
+**What to build:** In a Direct run with one two-Agent Loop body, let a planner opt in to one fallback pass. A valid structured rejection at the ordinary revision limit starts the planned fallback Agent for the same builder Node and checkout. The same reviewer judges the result in a fresh Attempt. See the [follow-on spec](../spec-follow-ons.md) and [ADR 0020](../../../docs/adr/0020-climb-a-persona-model-ladder-before-persona-fallback.md).
 
 **Blocked by:** [03 — Pilot one real review loop with Luna high](03-pilot-structured-review-with-luna-high.md).
 

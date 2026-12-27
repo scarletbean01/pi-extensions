@@ -67,7 +67,7 @@ The first escalation policy triggers only when a valid rejection reaches the ord
 - Allow one escalating loop per Run in the first version. Other ordinary loops may coexist. Include the fallback pass in the default attempt budget, subject to existing ceilings. Reject an effective cap that cannot cover all initial Attempts, the escalating loop's full ordinary revision allowance, and its fallback pass even if other loops take no revisions. A two-Agent loop with three ordinary revisions and one fallback pass needs at least 10 attempts. Other loops can still deplete the unreserved budget at runtime; `run_budget` does not trigger fallback.
 - Show escalation separately from the Verdict and Run outcome in status and reports: the trigger, actual fallback Agent, and whether it was admitted, completed, failed, or remained uncertain. Distinguish reserved capacity from Attempts that started. A rejection that starts fallback is not terminal exhaustion.
 
-See [ADR 0014](../../docs/adr/0014-continue-review-loops-with-a-planned-fallback.md) for the same-Run decision.
+See [ADR 0020](../../docs/adr/0020-climb-a-persona-model-ladder-before-persona-fallback.md) for the same-Run decision.
 
 ### 4. Narrow the focus of later reviews
 

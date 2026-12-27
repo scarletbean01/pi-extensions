@@ -1,6 +1,6 @@
 # Escalate a bounded review loop and diagnose stalls without routing on them
 
-Status: ready-for-agent. The first [structured-review spec](spec.md) and its [Luna-high pilot](issues/03-pilot-structured-review-with-luna-high.md) come first. This spec defines opt-in escalation for Direct runs. The diagnostic track is gated on pilot and replay evidence; `ready-for-agent` does not authorize picking a detection rule before that evidence exists. Decisions come from [ideas.md](ideas.md), use the [glossary](../../GLOSSARY.md), and follow [ADR 0013](../../docs/adr/0013-bind-structured-review-to-the-plan.md) and [ADR 0014](../../docs/adr/0014-continue-review-loops-with-a-planned-fallback.md).
+Status: ready-for-agent. The first [structured-review spec](spec.md) and its [Luna-high pilot](issues/03-pilot-structured-review-with-luna-high.md) come first. This spec defines opt-in escalation for Direct runs. The diagnostic track is gated on pilot and replay evidence; `ready-for-agent` does not authorize picking a detection rule before that evidence exists. Decisions come from [ideas.md](ideas.md), use the [glossary](../../GLOSSARY.md), and follow [ADR 0013](../../docs/adr/0013-bind-structured-review-to-the-plan.md) and [ADR 0020](../../docs/adr/0020-climb-a-persona-model-ladder-before-persona-fallback.md).
 
 ## Problem Statement
 

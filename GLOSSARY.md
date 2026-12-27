@@ -171,7 +171,7 @@ The state of an active **Parent node** whose **Attempt** is blocked awaiting the
 _Avoid_: Parked (for an active parent awaiting children), child pause, suspended parent
 
 **Attempt**:
-One execution of a **Node**. An ordinary revision uses the same **Agent**; **Model escalation** uses a fresh one for the same Node. A Factory **Launch attempt** is distinct and can end before any Node is admitted.
+One execution of a **Node**. An ordinary revision uses the same **Agent**; another attempt after a failure, **Model escalation** and **Persona fallback** each use a fresh one for the same Node. A Factory **Launch attempt** is distinct and can end before any Node is admitted.
 _Avoid_: Retry, try, run (for a single execution)
 
 **Attempt output**:
@@ -226,9 +226,21 @@ _Avoid_: Loop annotation, retry counter
 The nodes from a feedback edge's target forward to its decision node, inclusive; they are re-run together on each revision.
 _Avoid_: Cycle, loop (for the set of nodes)
 
+**Model ladder**:
+The ordered list of models a **Persona** names for its **Agent** nodes, cheapest first by convention, each with the number of unsuccessful **Attempts** it allows. A persona naming a single model has no ladder. Until its ladder and any **Persona fallback** are finished, a node counts as still in progress.
+_Avoid_: Fallback list, model chain, retry policy
+
+**Rung**:
+One entry of a **Model ladder**: a model, optionally its **Thinking level**, and how many unsuccessful **Attempts** it allows. An attempt is unsuccessful when it fails, ends `partial`, or is rejected while its node is the one being revised; successful re-runs, cancellation and waiting for a person never count. A rung whose model cannot be reached is skipped, which is not an unsuccessful attempt.
+_Avoid_: Tier, level, step
+
 **Model escalation**:
-A planned continuation of a **Run** in which, when an opted-in structured review loop reaches its revision limit on a valid rejection, a fresh fallback **Agent** takes up the existing assignment with its saved review history.
-_Avoid_: Model swap, ordinary revision, Factory input retry
+Moving a **Node** to the next **Rung** of its **Model ladder** once the current one is used up. The **Persona** and assignment stay the same; the checkout keeps the earlier attempts' changes.
+_Avoid_: Model swap, persona fallback, ordinary revision
+
+**Persona fallback**:
+A planned continuation of a **Run** in which a different **Persona** takes over a review loop's builder **Node**, with its saved review history, once the original persona has used up its **Model ladder**, or its revision limit if it has none. It happens at most once per loop.
+_Avoid_: Model escalation, ordinary revision, Factory input retry
 
 **Parked**:
 The state of a loop-body agent that has submitted an attempt and waits, alive and idle, for a revision or finalization.
