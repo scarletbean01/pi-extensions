@@ -21,6 +21,7 @@ import {
 	attemptNumber,
 	finalizePath,
 	readFinalization,
+	reviewFeedbackDestination,
 	reviewLoopFor,
 	reviewVerdict,
 	revisionCapacity,
@@ -420,6 +421,7 @@ export function createViewerDirectionReader(indexRoot: string) {
 				reviewerInstance: loop.reviewer,
 				reviewerNodeId: entry.node_id,
 				attempt: attemptNumber(key),
+				reviewPlan: manifest.review_plan,
 				liveIfNoAfterSnapshot: false,
 			})
 			: undefined;
@@ -454,7 +456,7 @@ export function createViewerDirectionReader(indexRoot: string) {
 			const outbound = outboundEdgesOf(manifest.pane_manifest, entry.instance_id);
 			const destinations = route === "approve"
 				? outbound.map(instance => ({ instance, attempt: 1 }))
-				: [{ instance: loop.target, attempt: attemptNumber(key) + 1 }];
+				: [reviewFeedbackDestination(dir, manifest.task_id, loop, attemptNumber(key))];
 			const digest = inputDigest(completion.result);
 			const admissions = destinations.map(({ instance, attempt }) => {
 				const target = manifest.pane_manifest.find(item => item.instance_id === instance)!;
@@ -554,7 +556,8 @@ export function createViewerDirectionReader(indexRoot: string) {
 				if (route === "reject" && finalization.finalized_by !== "dispatcher") throw new Error(`Missing exhaustion cause for ${key}`);
 				return [];
 			}
-			const destinations = [...outboundEdgesOf(manifest.pane_manifest, entry.instance_id).map(target => `${target}.1`), `${loop.target}.${attempt + 1}`];
+			const feedback = reviewFeedbackDestination(dir, manifest.task_id, loop, attempt);
+			const destinations = [...outboundEdgesOf(manifest.pane_manifest, entry.instance_id).map(target => `${target}.1`), attemptKey(manifest.review_plan, feedback.instance, feedback.attempt)];
 			if (destinations.some(destination => pathEntryExists(handoffOfferPath(dir, destination, entry.instance_id)) || pathEntryExists(handoffClaimPath(dir, destination, entry.instance_id)))) {
 				throw new Error(`Exhaustion evidence for ${key} contradicts a saved handoff`);
 			}
@@ -573,6 +576,7 @@ export function createViewerDirectionReader(indexRoot: string) {
 					reviewerInstance: loop.reviewer,
 					reviewerNodeId: entry.node_id,
 					attempt,
+					reviewPlan: manifest.review_plan,
 					liveIfNoAfterSnapshot: false,
 				})
 				: undefined;

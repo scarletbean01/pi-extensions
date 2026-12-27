@@ -3,9 +3,10 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { enrichArtifactsWithProvenance, formatAuthoritativeBriefWithMeta, formatDelegateReadOnlyRecordsBlock, formatPeerDataSection, resolvedOutboundEdges, truncateUtf8, validateArtifactHashes, validateOutputContract, type ArtifactMetadata } from "./contracts.ts";
 import { requiredChecksOf } from "./evidence.ts";
-import { activeKey, sourceKey } from "./node-admission.ts";
+import { activeKey } from "./node-admission.ts";
+import { delegateRevisionAttempts } from "./delegate-inputs.ts";
 import { hasPinnedKnowledge } from "./knowledge.ts";
-import { attemptKey, attemptNumber, reviewLoopFor, reviewVerdict } from "./review-loop.ts";
+import { attemptNumber, reviewLoopFor, reviewVerdict } from "./review-loop.ts";
 import { errorMessage, inboundEdgesOf, type BootstrapResult, type NodeKind } from "./session-store.ts";
 import { buildCommandEnv, discoverDeclaredArtifacts } from "./node-runner-command.ts";
 import type { NodeRunnerAdapter } from "./node-runner-contract.ts";
@@ -118,8 +119,7 @@ export function createStubDelegateAdapter(options: StubDelegateAdapterOptions = 
 			const attempt = attemptNumber(config.attempt_id);
 			const feedback = loop && attempt > 1 && loop.target === config.instance_id
 				? predecessors.find(source => source.instanceId === loop.reviewer) : undefined;
-			const prevAttemptId = loop && attempt > 1 ? attemptKey(config.review_plan, config.instance_id, attempt - 1) : undefined;
-			const feedbackAttemptId = feedback ? (feedback.attemptId ?? sourceKey(config, feedback.instanceId, attempt - 1)) : undefined;
+			const { prevAttemptId, feedbackAttemptId } = delegateRevisionAttempts(config, loop, feedback);
 			const peerData = feedback && predecessors.length === 1
 				? formatPeerDataSection({
 					config,

@@ -5,7 +5,8 @@ import {
 } from "./contracts.ts";
 import { handoffClaimPath, handoffSourceScope, isLegacyClaim, parseHandoffClaim, parseJoinHandoffClaim } from "./handoff.ts";
 import { isManagedWorker, requireManagedTaskInput, sourceExpectation, sourceKey, verifyStandaloneTaskInput } from "./node-admission.ts";
-import { attemptKey, attemptNumber, reviewLoopFor } from "./review-loop.ts";
+import { attemptKey, attemptNumber, revisionSourceForAttempt, reviewLoopFor, type ReviewLoop } from "./review-loop.ts";
+import { requireReviewedBuilderAttempt } from "./review-pairing.ts";
 import { parseCompletion, pathEntryExists, publishExclusive, readRegularJsonNoSymlink, resultPath, type BootstrapResult, type WorkerConfig } from "./session-store.ts";
 
 export interface DelegateSource {
@@ -20,6 +21,20 @@ export interface DelegateInputs {
 	upstreamIndex?: UpstreamIndex;
 	artifactPathsFile: string;
 	predecessors: Array<DelegateSource & { attemptId?: string; result: BootstrapResult }>;
+}
+
+/** Name the rejected builder from the accepted review, not the delegate's local attempt counter. */
+export function delegateRevisionAttempts(config: WorkerConfig, loop: ReviewLoop | undefined, feedback?: DelegateInputs["predecessors"][number]) {
+	const attempt = attemptNumber(config.attempt_id);
+	if (!loop || attempt <= 1) return {};
+	if (!feedback) return { prevAttemptId: attemptKey(config.review_plan, config.instance_id, attempt - 1) };
+	const review = feedback.attemptId ? attemptNumber(feedback.attemptId)
+		: revisionSourceForAttempt(config.session_dir, config.task_id, loop, config.instance_id, attempt, config.predecessor).predecessor_attempt;
+	const builder = requireReviewedBuilderAttempt(config.session_dir, config.task_id, loop, review);
+	return {
+		prevAttemptId: attemptKey(config.review_plan, builder.instance, builder.attempt),
+		feedbackAttemptId: feedback.attemptId ?? attemptKey(config.review_plan, feedback.instanceId, review),
+	};
 }
 
 /** Recheck what was accepted, without opening or claiming a new offer. */

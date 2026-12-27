@@ -16,7 +16,8 @@
  */
 import { createHash } from "node:crypto";
 import type { StructuredReviewFinding } from "./structured-review.ts";
-import { attemptKey, fallbackAttemptNumber, type ReviewLoop, type ReviewPlan } from "./review-plan.ts";
+import { attemptKey, type ReviewLoop, type ReviewPlan } from "./review-plan.ts";
+import { reviewedBuilderAttempt } from "./review-pairing.ts";
 import { readVerificationRecords, VERIFICATION_RECORD_VERSION, type VerificationRecord } from "./verification.ts";
 
 export type StallClassification = "suspected_stall" | "progress" | "undetermined";
@@ -205,9 +206,9 @@ export function suspicionsForLoop(params: {
 	try {
 		const evidence: AttemptEvidence[] = attempts.flatMap(attempt => {
 			if (attempt.findings === undefined) return [];
-			const builder = loop.fallback?.instance_id && attempt.number === fallbackAttemptNumber(loop) ? loop.fallback.instance_id : loop.target;
+			const builder = reviewedBuilderAttempt(sessionDir, runId, loop, attempt.number);
 			let records: VerificationRecord[] = [];
-			try { records = readVerificationRecords(sessionDir, builder, runId, attemptKey(plan, builder, attempt.number)); } catch { /* unreadable evidence is missing evidence */ }
+			try { if (builder) records = readVerificationRecords(sessionDir, builder.instance, runId, attemptKey(plan, builder.instance, builder.attempt)); } catch { /* unreadable evidence is missing evidence */ }
 			return [{
 				attempt: attempt.number,
 				structured_rejection: attempt.verdict === loop.reject,

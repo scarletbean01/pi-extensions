@@ -28,7 +28,7 @@ import {
 } from "../bootstrap/constraints.ts";
 import { validateAttemptRow, type StoredAttempt, type StoredFactory } from "../bootstrap/factory-records.ts";
 import { inTransaction, listRequests, requestView, type DirectionRequestView } from "../bootstrap/factory-requests.ts";
-import { revisionReserved, reviewVerdict } from "../bootstrap/review-loop.ts";
+import { attemptAuthorized, revisionReserved, reviewVerdict } from "../bootstrap/review-loop.ts";
 import { attemptNumber } from "../bootstrap/review-plan.ts";
 import {
 	errorMessage,
@@ -179,7 +179,7 @@ function consumedSteeringNoteIds(
 		const suffix = claim.attempt_id.slice(pane.instance_id.length + 1);
 		if (!/^[1-9]\d*$/.test(suffix)) continue;
 		const attempt = Number(suffix);
-		if (attempt === 1 || (attempt <= loop.max_revisions + 1 && revisionReserved(sessionDir, runId, loop, attempt))) {
+		if (Number.isSafeInteger(attempt) && (attempt === 1 || attemptAuthorized(sessionDir, runId, loop, pane.instance_id, attempt))) {
 			consumed.push(note.note_id);
 		}
 	}

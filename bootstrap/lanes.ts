@@ -6,7 +6,8 @@ import { readCheckoutContinuityLoss, riskLaneCooperationGroup } from "./checkout
 import { globToRegExp, pathsOverlap } from "./ownership.ts";
 import { requiredChecksOf, verifyEvidence } from "./evidence.ts";
 import type { CauseRef, EvidenceStatus } from "./outcomes.ts";
-import { attemptKey, fallbackAttemptNumber, reviewLoopFor, type ReviewPlan } from "./review-plan.ts";
+import { attemptKey, reviewLoopFor, type ReviewPlan } from "./review-plan.ts";
+import { requireReviewedBuilderAttempt, reviewedBuilderAttempt } from "./review-pairing.ts";
 import { assertNoSymlinkPath, atomicJson, errorMessage, isRecord, pathEntryExists, publishExclusive, readRegularJsonNoSymlink } from "./session-store.ts";
 import { captureSnapshot, diffSnapshots, isExcludedEntry, type RepoSnapshot, type SnapshotFileCacheEntry, type SnapshotOptions } from "./snapshot.ts";
 import type { PlannedDecision } from "./decisions.ts";
@@ -787,6 +788,7 @@ export function assessRiskLane(params: {
 	reviewerNodeId: string;
 	attempt: number;
 	liveIfNoAfterSnapshot: boolean;
+	reviewPlan?: ReviewPlan;
 	fileHashCache?: Map<string, SnapshotFileCacheEntry>;
 	cooperationGroup?: string;
 }): RiskLaneAssessment {
@@ -806,11 +808,18 @@ export function assessRiskLane(params: {
 	const beforeRes = readLaneSnapshotSafe(laneBeforePath(sessionDir, reviewerInstance, 1), {
 		kind: "before", runId, reviewer: reviewerInstance, attempt: 1, projectCwd,
 	});
-	// Also validate the attempt's own before-snapshot if present for attempt > 1 so tampered evidence never goes unreported.
+	// The comparison still uses the original loop-wide baseline. Validate the paired builder's own before-snapshot too.
+	const loop = reviewLoopFor(params.reviewPlan, reviewerInstance);
+	let builderAttempt = attempt;
+	try {
+		if (loop) builderAttempt = requireReviewedBuilderAttempt(sessionDir, runId, loop, attempt).attempt;
+	} catch (error) {
+		return unknownCheckoutLane(lanes, errorMessage(error));
+	}
 	let attemptBeforeError: string | undefined;
-	if (attempt > 1) {
-		const attBefore = readLaneSnapshotSafe(laneBeforePath(sessionDir, reviewerInstance, attempt), {
-			kind: "before", runId, reviewer: reviewerInstance, attempt, projectCwd,
+	if (builderAttempt > 1) {
+		const attBefore = readLaneSnapshotSafe(laneBeforePath(sessionDir, reviewerInstance, builderAttempt), {
+			kind: "before", runId, reviewer: reviewerInstance, attempt: builderAttempt, projectCwd,
 		});
 		if (attBefore.error) attemptBeforeError = attBefore.error;
 	}
@@ -972,16 +981,26 @@ export function verifyLoopRequiredChecks(params: {
 	const loop = params.selfInstanceId
 		? reviewLoopFor(params.reviewPlan, params.selfInstanceId)
 		: params.reviewPlan?.loops.find(candidate => candidate.members.every(member => params.loopMembers.includes(member)));
+	const builder = loop && reviewedBuilderAttempt(params.sessionDir, params.taskId, loop, params.attempt);
 	for (const memberId of params.loopMembers) {
-		const isEscalatedTarget = Boolean(loop?.fallback?.instance_id && params.attempt === fallbackAttemptNumber(loop) && memberId === loop.target);
-		const evidenceMemberId = isEscalatedTarget ? loop!.fallback!.instance_id! : memberId;
+		const isBuilder = loop && (memberId === loop.target || memberId === loop.fallback?.instance_id);
+		const evidenceMember = isBuilder ? builder : { instance: memberId, attempt: params.attempt };
+		const evidenceMemberId = evidenceMember?.instance ?? memberId;
 		const contract = memberId === params.selfInstanceId
 			? (params.selfContract ?? params.upstreamContracts?.[memberId])
 			: (params.upstreamContracts?.[evidenceMemberId] ?? params.upstreamContracts?.[memberId]);
 		if (!contract) continue;
 		const required = requiredChecksOf(contract);
 		if (required.length === 0) continue;
-		const recordKey = attemptKey(params.reviewPlan, evidenceMemberId, params.attempt);
+		if (!evidenceMember) {
+			for (const check of required) {
+				const reason = "No builder attempt is assigned to this review";
+				checks.push({ instance_id: evidenceMemberId, check, status: "missing", reason });
+				blockers.push(`check "${check}" on ${evidenceMemberId} has missing evidence (${reason})`);
+			}
+			continue;
+		}
+		const recordKey = attemptKey(params.reviewPlan, evidenceMemberId, evidenceMember.attempt);
 		const statuses = verifyEvidence(params.sessionDir, evidenceMemberId, params.projectCwd, required, params.taskId, recordKey, loopSnapshotOptions);
 		for (const entry of statuses) {
 			checks.push({ instance_id: evidenceMemberId, ...entry });
@@ -1038,6 +1057,7 @@ export function evaluateDecisionApprovalRiskLane(params: {
 		reviewerInstance: params.reviewerInstance,
 		reviewerNodeId: params.nodeId,
 		attempt: params.attempt,
+		reviewPlan: params.reviewPlan,
 		liveIfNoAfterSnapshot: true,
 		cooperationGroup: params.reviewPlan ? riskLaneCooperationGroup({ task_id: params.runId, instance_id: params.reviewerInstance, review_plan: params.reviewPlan }) : undefined,
 	});

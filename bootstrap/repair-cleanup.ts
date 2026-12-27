@@ -32,10 +32,11 @@ import { chainEdges, inspectRun, retryDelivery, type RecoveryDeps, type Recovery
 import {
 	attemptAuthorized, attemptClaimedOrStarted, attemptKey, attemptNumber, blockedReviewForwardEdge,
 	escalationPath, finalizeMemberAfterDecision, finalizeReview, finishReviewFinalizations,
-	interruptedEscalationReason, readEscalation, readFinalization, readLoopTransition, revisionReserved,
-	reviewLoopFor, reviewVerdict, settleReviewFailure, syntheticFallbackLaunch, updateEscalation,
+	interruptedEscalationReason, readEscalation, readFinalization, readLoopTransition,
+	reviewFeedbackDestination, reviewIterationForBuilder, reviewLoopFor, reviewVerdict, settleReviewFailure, syntheticFallbackLaunch, updateEscalation,
 	type EscalationRecord, type ReviewLoop,
 } from "./review-loop.ts";
+import { requireReviewedBuilderAttempt, reviewedBuilderAttempt, reviewMemberAttempt } from "./review-pairing.ts";
 import {
 	assertSimpleIdentifier, atomicJson, atomicText, checkAbort, commandProcessGroupPath, delay, dependencyPolicyOf,
 	dispositionPath, dispositionRecord, errorMessage, expectationFor, inboundEdgesOf,
@@ -230,8 +231,8 @@ export function statusForVisibilityWithStandaloneRepair(deps: ObservationDeps, t
 	return readStatusWithStandaloneRepair(deps, observeManifest(deps, deps.store.load(taskId, cwd, true)));
 }
 
-function attemptRecord(manifest: BootstrapManifest, entry: AgentLaunch) {
-	const current = currentAttempt(manifest, entry);
+function attemptRecord(manifest: BootstrapManifest, entry: AgentLaunch, number?: number) {
+	const current = number === undefined ? currentAttempt(manifest, entry) : { number, source: undefined };
 	const key = attemptKey(manifest.review_plan, entry.instance_id, current?.number);
 	const attempt_id = manifest.review_plan ? key : entry.attempt_id;
 	return { key, attempt_id, current, expected: { ...expectationFor(manifest, entry), attempt_id } };
@@ -635,7 +636,8 @@ async function fenceOriginalBuilder(
 			return { ok: false, reason: `Original builder ${loop.target} process (pid ${ready.pid}) is still alive after close; refusing to start fallback` };
 		}
 	}
-	const triggerKey = `${loop.target}.${loop.max_revisions + 1}`;
+	const original = requireReviewedBuilderAttempt(dir, manifest.task_id, loop, loop.max_revisions + 1);
+	const triggerKey = attemptKey(manifest.review_plan, original.instance, original.attempt);
 	const progFile = join(dir, `${loop.target}.progress.json`);
 	if (existsSync(progFile) && !existsSync(resultPath(dir, triggerKey)) && !existsSync(dispositionPath(dir, triggerKey))) {
 		try {
@@ -1388,13 +1390,45 @@ function propagateBlockedChain(manifest: BootstrapManifest, targetedInstances: S
 			let inbound = current?.source ? [current.source] : inboundEdgesOf(entry);
 			const loop = reviewLoopFor(manifest.review_plan, entry.instance_id);
 			const forward = byInstance.get(inboundEdgesOf(entry)[0]);
-			if (current && loop && entry.instance_id !== loop.target && forward && loop.members.includes(forward.instance_id) &&
-				readAttemptForCancel(manifest, forward, problems)?.current?.number === current.number + 1) {
-				// A parked follower's previous result belongs to the previous iteration. Its next attempt can be blocked
-				// before it has a handoff to claim, if the source of that attempt already failed or was cancelled.
-				key = attemptKey(manifest.review_plan, entry.instance_id, current.number + 1);
-				attempt_id = key;
-				inbound = [forward.instance_id];
+			let pairedForward: ReturnType<typeof attemptRecord> | undefined;
+			if (current && loop && entry.instance_id !== loop.target && forward && loop.members.includes(forward.instance_id)) {
+				let sourceIteration: number | undefined;
+				if (forward.instance_id === loop.target) {
+					const { session_dir: dir, task_id: run } = manifest;
+					try {
+						// A terminal builder may not appear in the legacy scan of successive handoff claims.
+						for (const iteration of [current.number + 1, current.number]) {
+							if (iteration > loop.max_revisions + 1) continue;
+							const assigned = reviewedBuilderAttempt(dir, run, loop, iteration);
+							const prior = !assigned && iteration > 1 ? reviewedBuilderAttempt(dir, run, loop, iteration - 1) : undefined;
+							const number = assigned?.attempt ?? (prior ? prior.attempt + 1 : undefined);
+							if (number === undefined || number === iteration || (!assigned && !attemptAuthorized(dir, run, loop, forward.instance_id, number))) continue;
+							if (reviewIterationForBuilder(dir, run, loop, { instance: forward.instance_id, attempt: number }) !== iteration) continue;
+							const record = attemptRecord(manifest, forward, number);
+							if (existsSync(resultPath(dir, record.key)) || existsSync(dispositionPath(dir, record.key))) {
+								pairedForward = record;
+								sourceIteration = iteration;
+								break;
+							}
+						}
+						if (!pairedForward) {
+							const sourceAttempt = readAttemptForCancel(manifest, forward, problems)?.current?.number;
+							if (sourceAttempt !== undefined) sourceIteration = reviewIterationForBuilder(dir, run, loop, { instance: forward.instance_id, attempt: sourceAttempt });
+						}
+					} catch (error) {
+						problems.set(forward.instance_id, `${nodeLabel(forward)}: ${errorMessage(error)}`);
+						continue;
+					}
+				} else {
+					sourceIteration = readAttemptForCancel(manifest, forward, problems)?.current?.number;
+				}
+				if (sourceIteration === current.number + 1) {
+					// A parked follower's previous result belongs to the previous iteration. Its next attempt can be blocked
+					// before it has a handoff to claim, if the source of that attempt already failed or was cancelled.
+					key = attemptKey(manifest.review_plan, entry.instance_id, sourceIteration);
+					attempt_id = key;
+					inbound = [forward.instance_id];
+				}
 			}
 			if (!inbound.length) continue;
 			if (existsSync(resultPath(manifest.session_dir, key)) || existsSync(dispositionPath(manifest.session_dir, key))) continue;
@@ -1412,7 +1446,7 @@ function propagateBlockedChain(manifest: BootstrapManifest, targetedInstances: S
 				const pred = byInstance.get(sourceId);
 				if (!pred) continue;
 				let predExec: { state: ExecutionState; causes: CauseRef[]; reason?: string } | undefined;
-				const predRecord = readAttemptForCancel(manifest, pred, problems);
+				const predRecord = pred === forward && pairedForward ? pairedForward : readAttemptForCancel(manifest, pred, problems);
 				if (!predRecord) continue;
 				const predDispPath = dispositionPath(manifest.session_dir, predRecord.key);
 				const predResPath = resultPath(manifest.session_dir, predRecord.key);
@@ -1623,7 +1657,10 @@ async function propagateLoopBodyCancel(
 			for (const id of loop.members) {
 				const entry = byInstance.get(id);
 				const att = entry ? readAttemptForCancel(manifest, entry, problems) : undefined;
-				if (att?.current && att.current.number > maxAttempt) maxAttempt = att.current.number;
+				if (att?.current) {
+					const iteration = id === loop.target ? reviewIterationForBuilder(manifest.session_dir, manifest.task_id, loop, { instance: id, attempt: att.current.number }) : att.current.number;
+					if (iteration !== undefined) maxAttempt = Math.max(maxAttempt, iteration);
+				}
 			}
 			const firstIdx = loop.members.findIndex(id => cancelledOrCancellingInstances.has(id));
 			const sourceEntry = byInstance.get(loop.members[firstIdx]);
@@ -1631,7 +1668,9 @@ async function propagateLoopBodyCancel(
 			for (const memberId of loop.members.slice(firstIdx + 1)) {
 				const member = byInstance.get(memberId);
 				if (!member) continue;
-				const key = attemptKey(manifest.review_plan, memberId, maxAttempt);
+				const memberAttempt = reviewMemberAttempt(manifest.session_dir, manifest.task_id, loop, maxAttempt, memberId);
+				if (memberAttempt === undefined) continue;
+				const key = attemptKey(manifest.review_plan, memberId, memberAttempt);
 				if (existsSync(resultPath(manifest.session_dir, key)) || existsSync(dispositionPath(manifest.session_dir, key))) continue;
 				if (isWorkingAttempt(member, key)) {
 					const arb = claimOutcome(manifest.session_dir, cancelIdentity(manifest, member, key), "cancelled", nowIso, key);
@@ -1802,11 +1841,12 @@ async function cancelEntries(
 						continue;
 					}
 				}
-				const target = entry.instance_id === loop.reviewer
-					? manifest.pane_manifest.find(member => member.instance_id === loop.target) : undefined;
+				const feedback = entry.instance_id === loop.reviewer
+					? reviewFeedbackDestination(manifest.session_dir, manifest.task_id, loop, number) : undefined;
+				const target = feedback && manifest.pane_manifest.find(member => member.instance_id === feedback.instance);
 				const targetAttempt = target && readAttemptForCancel(manifest, target, problems);
-				if (target && targetAttempt?.current?.number === number && !escalationCommittedForLoop &&
-					(nextAttempt > loop.max_revisions + 1 || claimCancelledNextAttempt(target, nextAttempt, loop))) {
+				if (feedback && target && targetAttempt?.current?.number === feedback.attempt - 1 && !escalationCommittedForLoop &&
+					(nextAttempt > loop.max_revisions + 1 || claimCancelledNextAttempt(target, feedback.attempt, loop))) {
 					const record = persistCancel(entry);
 					const disposition = dispositionRecord({ ...entry, attempt_id, task_id: manifest.task_id }, "cancelled", record.reason, [], nowIso);
 					publishExclusive(dispositionPath(manifest.session_dir, key), JSON.stringify(disposition, null, 2) + "\n");
@@ -1850,13 +1890,17 @@ async function cancelEntries(
 				}
 				// Arbitrate downstream loop members before persisting cancel intent or signalling.
 				const selfIdx = loop.members.indexOf(entry.instance_id);
+				const iteration = entry.instance_id === loop.target
+					? reviewIterationForBuilder(manifest.session_dir, manifest.task_id, loop, { instance: entry.instance_id, attempt: number }) : number;
 				let reviewerWon = false;
 				let unusableReviewer: AgentLaunch | undefined;
 				let reviewerVerdict: ReturnType<typeof reviewVerdict>;
 				for (const memberId of loop.members.slice(selfIdx + 1)) {
 					const member = manifest.pane_manifest.find(e => e.instance_id === memberId);
-					if (!member) continue;
-					const memberKey = attemptKey(manifest.review_plan, memberId, number);
+					if (!member || iteration === undefined) continue;
+					const memberAttempt = reviewMemberAttempt(manifest.session_dir, manifest.task_id, loop, iteration, memberId);
+					if (memberAttempt === undefined) continue;
+					const memberKey = attemptKey(manifest.review_plan, memberId, memberAttempt);
 					if (existsSync(resultPath(manifest.session_dir, memberKey))) {
 						if (memberId === loop.reviewer) {
 							reviewerWon = true;

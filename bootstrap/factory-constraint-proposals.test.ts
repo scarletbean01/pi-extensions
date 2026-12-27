@@ -13,6 +13,7 @@ import { notification, serviceFixture, workerFromConfig } from "./test-support/c
 import { inTransaction, openRequestDatabase, terminateNodeRequests } from "./factory-requests.ts";
 import { managerRecordDigest } from "./factory-records.ts";
 import { BootstrapService } from "./lifecycle.ts";
+import { recordReviewedBuilderAttempt } from "./review-pairing.ts";
 import { cancelSteeringNoteRecord, claimPendingSteeringNotes, createSteeringNoteRecord, steeringClaimPath } from "./steering.ts";
 import { atomicJson, readJson, readyPath, type WorkerConfig } from "./session-store.ts";
 
@@ -2587,6 +2588,27 @@ test("Slice 5c: resolve_constraint_conflict guards, hasExactCommittedEntry, aban
 	assert.equal(opsAb({ action: "proposals", factory_id: cAb.factoryId })[0]!.file_sync_state, "abandoned");
 });
 // Note on fsyncSync / fsyncDirectory: crash power-loss fsync ordering is OS/filesystem-level and not unit-observable via file contents without syscall interception; pre-rename ETag checks, atomic rename, mode preservation, and real SIGKILL two-phase SQLite recovery are tested directly above.
+
+test("a Steering claim from builder 3 uses review 2's reservation as proposal evidence", async t => {
+	const fx = proposalFactoryFixture(t);
+	const run = await runSimpleLoop(t, fx, { reviseFirst: true, steerBuild: { attemptSuffix: 3 } });
+	const { task_id: runId, session_dir: dir, review_plan: plan } = run.launch.manifest;
+	const [loop] = plan!.loops;
+	const settled = fx.service.readPassiveStatus(runId, fx.cwd);
+	// Keep the settled run identity/outcome from the fixture; present the proposal reader with shifted builder numbering.
+	for (const review of [1, 2]) rmSync(join(dir, `${loop.reviewer}.${review}.review-pairing.json`));
+	recordReviewedBuilderAttempt(dir, runId, loop, 1, { instance: loop.target, attempt: 2 });
+	const ops = factoryOperations(fx.dbPath, {
+		prepareDefinition: fx.service.prepareDefinition.bind(fx.service),
+		readPassiveStatus: () => settled,
+	}, { coordinationPath: fx.coordPath });
+	const proposal = ops({
+		action: "propose_constraint", factory_id: run.fac.factory_id, authority: run.authority,
+		text: "Preserve guidance from the authorized builder revision", run_id: runId, attempt_id: run.launch.attempt_id,
+		evidence_ref: `steering:${run.steeringNoteId}`,
+	});
+	assert.equal(proposal.proposal.outcome, "pending");
+});
 
 test("ticket 06: a durably consumed steering note admits and confirms an intervention constraint proposal", async t => {
 	const fx = proposalFactoryFixture(t);

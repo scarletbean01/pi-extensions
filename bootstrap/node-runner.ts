@@ -18,6 +18,7 @@ import {
 } from "./contracts.ts";
 import { verifyManagedBoundReviewPlan } from "./factory-requests.ts";
 import { acquireCheckoutObservation, riskLaneCheckoutPrerequisites, riskLaneCooperationGroup, type CheckoutObservationLease, type CheckoutObservationMode } from "./checkout-observation.ts";
+import { requireReviewedBuilderAttempt, reviewMemberAttempt } from "./review-pairing.ts";
 import { assessAttemptRiskLane, evaluateDecisionApprovalRiskLane, captureLaneSnapshot, laneBeforePath, prepareLaneSnapshot, recordLaneObservationError, writePreparedLaneSnapshot } from "./lanes.ts";
 import { blockingWriteScopeFailure, captureWriteScopeBefore, persistPreparedWriteScope, prepareWriteScopeCompletion, recordWriteScopeOnAttemptEnd, settleWriteScopeOnAbnormalEnd, writeScopeModeOf, type PreparedWriteScopeCompletion } from "./write-scope.ts";
 import {
@@ -54,8 +55,8 @@ import {
 	type OwnershipState,
 } from "./ownership.ts";
 import {
-	attemptKey, attemptNumber, deadLoopMembers, finalizeMemberAfterDecision, finalizeReview,
-	readFinalization, reserveRevision, reviewLoopFor, reviewRoutes, reviewVerdict, revisionReserved, settleReviewFailure,
+	attemptAuthorized, attemptKey, attemptNumber, deadLoopMembers, finalizeMemberAfterDecision, finalizeReview,
+	readFinalization, reserveRevision, reviewLoopFor, reviewRoutes, reviewVerdict, revisionSourceForAttempt, settleReviewFailure,
 } from "./review-loop.ts";
 import {
 	atomicJson, commandProcessGroupPath, completionRecord, delay, dispositionPath, dispositionRecord, errorMessage,
@@ -554,7 +555,7 @@ export function createNodeRunnerDriver(
 			const fin = srcLoop && srcLoop !== loop
 				? readFinalization(config.session_dir, config.task_id, srcLoop, src)
 				: undefined;
-			const attempt = fin ? attemptNumber(fin.attempt_id) : undefined;
+			const attempt = fin ? attemptNumber(fin.attempt_id) : src === config.predecessor ? config.predecessor_attempt : undefined;
 			const path = resultPath(config.session_dir, sourceKey(config, src, attempt));
 			predecessorsMap[srcNode] = path;
 			if (config.kind === "delegate") delegateSources.push({ instanceId: src, nodeId: srcNode, attempt, path });
@@ -564,7 +565,9 @@ export function createNodeRunnerDriver(
 		if (delegate) assertDelegateCredentialPolicy(delegate, config.node_id);
 		const delegateResume: DelegateResumeContext | undefined = (() => {
 			if (!delegate || delegate.revision !== "resume" || caps.loop_revision_mode !== "resumable_session" || !revising) return undefined;
-			const prevAttempt = attemptNumber(config.attempt_id) - 1;
+			const prevAttempt = loop?.target === config.instance_id && config.predecessor === loop.reviewer && config.predecessor_attempt !== undefined
+				? requireReviewedBuilderAttempt(config.session_dir, config.task_id, loop, config.predecessor_attempt).attempt
+				: attemptNumber(config.attempt_id) - 1;
 			if (prevAttempt < 1) return undefined;
 			const prevKey = attemptKey(config.review_plan, config.instance_id, prevAttempt);
 			const prevResultFile = resultPath(config.session_dir, prevKey);
@@ -1342,7 +1345,8 @@ export function createNodeRunnerDriver(
 				const execution = { ...executionFromResult(result.status), reason: result.summary };
 				if (decision) {
 					finalizeReview(config.session_dir, config.task_id, loop, attempt, undefined, decision.finalized_by, { force: true });
-					if (!reviewer && attempt > attemptNumber(decision.attempt_id)) {
+					const paired = reviewMemberAttempt(config.session_dir, config.task_id, loop, attemptNumber(decision.attempt_id), config.instance_id);
+					if (!reviewer && (paired === undefined || attempt > paired)) {
 						finalizeMemberAfterDecision(config.session_dir, config.task_id, loop, config.instance_id, attempt, decision.finalized_by);
 					}
 					suppressHandoff = verdict !== "approve";
@@ -1518,15 +1522,15 @@ export function createNodeRunnerDriver(
 				if (!loop) return;
 				if (readFinalization(config.session_dir, config.task_id, loop, config.instance_id)
 					|| readFinalization(config.session_dir, config.task_id, loop, loop.reviewer)) return;
-				if (!revisionReserved(config.session_dir, config.task_id, loop, currentAttempt + 1)) return;
+				if (!attemptAuthorized(config.session_dir, config.task_id, loop, config.instance_id, currentAttempt + 1)) return;
 				if (deadLoopMembers(config.session_dir, loop, config.roster ?? [], config.instance_id).length) return;
-				const feedback = config.instance_id === loop.target;
+				const nextAttempt = currentAttempt + 1;
 				incoming = {
 					...config,
-					attempt_id: attemptKey(config.review_plan, config.instance_id, currentAttempt + 1),
-					predecessor: feedback ? loop.reviewer : config.predecessor,
-					predecessor_attempt: feedback ? currentAttempt : currentAttempt + 1,
+					attempt_id: attemptKey(config.review_plan, config.instance_id, nextAttempt),
+					...revisionSourceForAttempt(config.session_dir, config.task_id, loop, config.instance_id, nextAttempt, config.predecessor),
 				};
+				if (!incoming.predecessor) return;
 				const nextDisp = dispositionPath(incoming.session_dir, activeKey(incoming));
 				if (existsSync(nextDisp)) {
 					settleReviewDisposition(incoming, nextDisp);
@@ -1981,7 +1985,7 @@ export function createNodeRunnerDriver(
 								} else if (completed && parksBetweenRevisions && ownLoop(config) && delivered && !holdForAttention) {
 									const loop = ownLoop(config)!;
 									const nextAttempt = attemptNumber(config.attempt_id) + 1;
-									if (revisionReserved(config.session_dir, config.task_id, loop, nextAttempt)) {
+									if (attemptAuthorized(config.session_dir, config.task_id, loop, config.instance_id, nextAttempt)) {
 										const next = { ...config, attempt_id: attemptKey(config.review_plan, config.instance_id, nextAttempt) };
 										recordCancelled(reason, undefined, false, next);
 									}
@@ -2079,7 +2083,7 @@ export function createNodeRunnerDriver(
 					node: config.node_id,
 					predecessor: config.predecessor,
 				});
-				if (latest.number > 1) {
+				if (latest.number > 1 || (latest.sourceAttempt !== undefined && latest.sourceAttempt !== 1)) {
 					config = {
 						...config,
 						attempt_id: attemptKey(config.review_plan, config.instance_id, latest.number),
@@ -2203,7 +2207,7 @@ export function createNodeRunnerDriver(
 						let finalization = readFinalization(config.session_dir, config.task_id, loop, config.instance_id);
 						if (!finalization) {
 							const nextAttempt = attemptNumber(config.attempt_id) + 1;
-							if (revisionReserved(config.session_dir, config.task_id, loop, nextAttempt)) {
+							if (attemptAuthorized(config.session_dir, config.task_id, loop, config.instance_id, nextAttempt)) {
 								const next = { ...config, attempt_id: attemptKey(config.review_plan, config.instance_id, nextAttempt) };
 								const cancel = readCancellation(next);
 								if (cancel.error) { failClosedCancelError(cancel.error, undefined, next); return; }
@@ -2267,16 +2271,15 @@ export function createNodeRunnerDriver(
 					const nextAttempt = attemptNumber(config.attempt_id) + 1;
 					if (readFinalization(config.session_dir, config.task_id, loop, config.instance_id)
 						|| readFinalization(config.session_dir, config.task_id, loop, loop.reviewer)) return;
-					if (!revisionReserved(config.session_dir, config.task_id, loop, nextAttempt)) return;
+					if (!attemptAuthorized(config.session_dir, config.task_id, loop, config.instance_id, nextAttempt)) return;
 					revising = true;
-					const feedback = config.instance_id === loop.target;
 					incoming = {
 						...config,
 						attempt_id: attemptKey(config.review_plan, config.instance_id, nextAttempt),
-						predecessor: feedback ? loop.reviewer : config.predecessor,
-						predecessor_attempt: feedback ? nextAttempt - 1 : nextAttempt,
+						...revisionSourceForAttempt(config.session_dir, config.task_id, loop, config.instance_id, nextAttempt, config.predecessor),
 					};
-					sources = incoming.predecessor ? [incoming.predecessor] : inboundSources;
+					if (!incoming.predecessor) return;
+					sources = [incoming.predecessor];
 				} else if (sources.length === 0) {
 					return;
 				}

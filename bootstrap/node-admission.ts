@@ -10,7 +10,7 @@ import { readDecisionDirection } from "./factory-requests.ts";
 import { assessRiskLane, closedLaneBlockedDetails, verifyLoopRequiredChecks } from "./lanes.ts";
 import { decideAdmission, effectiveDependencyPolicy, executionFromResult, type AdmissionDecision, type CauseRef, type NodeExecution } from "./outcomes.ts";
 import { ownershipPath, parseOwnershipRecord, type OwnershipAdmissionRecord, type OwnershipWaitDetail } from "./ownership.ts";
-import { attemptKey, attemptNumber, blockedReviewForwardEdge, isFallbackInstance, readFinalization, reviewLoopFor, reviewRoutes, reviewVerdict, type ReviewLoop } from "./review-loop.ts";
+import { attemptKey, attemptNumber, blockedReviewForwardEdge, isFallbackInstance, readFinalization, revisionSourceForAttempt, reviewLoopFor, reviewRoutes, reviewVerdict, type ReviewLoop } from "./review-loop.ts";
 import { verifyLaunchTimeEvidenceAtAdmission } from "./launch-evidence.ts";
 import { parseTaskInput, sha256Text, taskInputPath, type TaskInputRecord } from "./contracts.ts";
 import {
@@ -366,6 +366,7 @@ function evaluateForwardLaneGate(
 		reviewerInstance: sourceLoop.reviewer,
 		reviewerNodeId: sourceNodeId,
 		attempt,
+		reviewPlan: config.review_plan,
 		liveIfNoAfterSnapshot: false,
 	});
 	if (assessment.lane === "contained") return undefined;
@@ -511,7 +512,9 @@ export function evaluateJoinAdmission(config: WorkerConfig, inbound: string[]):
 			}
 			sourceAttempt = attemptNumber(finalization.attempt_id);
 		} else if (srcLoop) {
-			sourceAttempt = attemptNumber(config.attempt_id);
+			const expected = revisionSourceForAttempt(config.session_dir, config.task_id, srcLoop, config.instance_id, attemptNumber(config.attempt_id), src);
+			if (expected.predecessor !== src) { pendingSources.push(src); continue; }
+			sourceAttempt = expected.predecessor_attempt;
 		}
 		const rec = sourceRecord(config, src, sourceAttempt);
 		const execution = executionOf(rec);

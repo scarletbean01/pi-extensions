@@ -14,7 +14,8 @@
  *
  * Whether the destination then runs or completes is the destination's execution record (result / disposition), never inferred from these.
  */
-import { attemptAuthorized, attemptKey, attemptNumber, claimRevisionTransition, escalationSettled, fallbackAttemptNumber, interruptedEscalationReason, isFallbackInstance, readEscalation, type EscalationRecord, readFinalization, revisionReserved, reviewLoopFor, type ReviewPlan } from "./review-loop.ts";
+import { attemptAuthorized, attemptKey, attemptNumber, claimRevisionTransition, escalationSettled, fallbackAttemptNumber, interruptedEscalationReason, isFallbackInstance, readEscalation, type EscalationRecord, readFinalization, revisionReserved, revisionSourceForAttempt, reviewLoopFor, type ReviewPlan } from "./review-loop.ts";
+import { recordReviewedBuilderAttempt, reviewedBuilderAttempt } from "./review-pairing.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readdirSync } from "node:fs";
 import { createConnection } from "node:net";
@@ -689,6 +690,16 @@ export function evaluateHandoff(input: { config: WorkerConfig; expectedSession: 
 export function claimHandoff(config: WorkerConfig, proceed: Extract<HandoffDecision, { outcome: "proceed" }>, senderSession: string, now = new Date().toISOString()): { outcome: "accepted"; claim: HandoffClaim | LegacyHandoffClaim } | { outcome: "duplicate"; claim: HandoffClaim | LegacyHandoffClaim } | { outcome: "rejected"; reason: string; claim?: undefined } {
 	const attempt = attemptNumber(config.attempt_id);
 	const loop = reviewLoopFor(config.review_plan, config.instance_id);
+	const review = loop?.reviewer === config.instance_id ? loop : undefined;
+	const builder = review && reviewedBuilderAttempt(config.session_dir, config.task_id, review, attempt);
+	if (review) {
+		if (!builder) return { outcome: "rejected", reason: "no builder is assigned to this review" };
+		const sourceAttemptId = proceed.predecessor.identity?.attempt_id;
+		if ((config.predecessor === review.target || isFallbackInstance(review, config.predecessor ?? "")) &&
+			(config.predecessor !== builder.instance || (sourceAttemptId && attemptNumber(sourceAttemptId) !== builder.attempt))) {
+			return { outcome: "rejected", reason: "handoff source does not match the builder assigned to this review" };
+		}
+	}
 	if (loop && attempt > 1) {
 		const transition = claimRevisionTransition(config.session_dir, config.task_id, loop, config.instance_id, attempt - 1, attempt);
 		if (transition.outcome === "rejected") return transition;
@@ -702,6 +713,7 @@ export function claimHandoff(config: WorkerConfig, proceed: Extract<HandoffDecis
 			...(proceed.delivered_by ? { delivered_by: proceed.delivered_by } : {}),
 		}
 		: { task_id: config.task_id, token: config.token, predecessor: config.predecessor!, sender_session: senderSession };
+	if (review && builder) recordReviewedBuilderAttempt(config.session_dir, config.task_id, review, attempt, builder, Boolean(config.factory_managed));
 	if (publishExclusive(path, JSON.stringify(claim, null, 2) + "\n")) return { outcome: "accepted", claim };
 	return { outcome: "duplicate", claim: parseHandoffClaim(readJson<unknown>(path)) };
 }
@@ -889,23 +901,23 @@ export function latestReviewAttempt(input: {
 		const fallbackAttempt = fallbackAttemptNumber(loop);
 		return { number: fallbackAttempt, source: loop.reviewer, sourceAttempt: loop.max_revisions + 1 };
 	}
-	const feedback = instance === loop.target;
-	if (!feedback && !predecessor) return current;
+	if (predecessor && loop.members.includes(predecessor)) {
+		const first = revisionSourceForAttempt(dir, runId, loop, instance, 1, predecessor);
+		current = { number: 1, source: first.predecessor, sourceAttempt: first.predecessor_attempt };
+	}
+	if (instance !== loop.target && !predecessor) return current;
 	const hasFallbackPass = instance === loop.reviewer && Boolean(loop.fallback?.instance_id && readEscalation(dir, runId, loop));
 	const maxAttempt = hasFallbackPass ? fallbackAttemptNumber(loop) : loop.max_revisions + 1;
 	for (let number = 2; number <= maxAttempt; number++) {
-		const isEscalationReview = instance === loop.reviewer && number === fallbackAttemptNumber(loop);
-		const source = isEscalationReview
-			? loop.fallback!.instance_id!
-			: feedback
-			? loop.reviewer
-			: predecessor!;
 		const attemptId = `${instance}.${number}`;
+		const terminal = existsSync(dispositionPath(dir, attemptId)) || existsSync(join(dir, `${attemptId}.error.json`));
+		if (instance === loop.target && !terminal && !existsSync(handoffClaimPath(dir, attemptId, loop.reviewer))) break;
+		const { predecessor: source, predecessor_attempt: sourceAttempt } = revisionSourceForAttempt(dir, runId, loop, instance, number, predecessor);
+		if (!source) break;
 		const path = handoffClaimPath(dir, attemptId, source);
 		if (!existsSync(path)) {
-			if (attemptAuthorized(dir, runId, loop, instance, number) &&
-				(existsSync(dispositionPath(dir, attemptId)) || existsSync(join(dir, `${attemptId}.error.json`)))) {
-				current = { number, source, sourceAttempt: feedback ? number - 1 : number };
+			if (terminal && attemptAuthorized(dir, runId, loop, instance, number)) {
+				current = { number, source, sourceAttempt };
 			}
 			break;
 		}
@@ -913,7 +925,6 @@ export function latestReviewAttempt(input: {
 		const claim = parseHandoffClaim(readJson<unknown>(path), {
 			run_id: runId, source_instance_id: source, destination: { instance_id: instance, node_id: node, attempt_id: attemptId },
 		});
-		const sourceAttempt = feedback ? number - 1 : number;
 		if (isLegacyClaim(claim) || claim.source.attempt_id !== `${source}.${sourceAttempt}`) {
 			throw new Error(`Invalid revision handoff claim for ${attemptId}`);
 		}

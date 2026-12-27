@@ -54,10 +54,11 @@ import { resolveStubDelegateCapabilities } from "./delegate-stub.ts";
 import { instanceForNode } from "./planning.ts";
 import {
 	attemptAuthorized, attemptClaimedOrStarted, attemptKey, attemptNumber, blockedReviewForwardEdge,
-	fallbackAttemptNumber, finalizedReviewRejection, finalizePath,
+	fallbackAttemptNumber, finalizedReviewRejection, finalizePath, reviewFeedbackDestination, revisionSourceForAttempt,
 	readEscalation, readFinalization, readLoopTransition, revisionCapacity, revisionExhaustionReason,
 	revisionReserved, reviewLoopFor, reviewRoutes, reviewVerdict, type EscalationRecord, type ReviewLoop,
 } from "./review-loop.ts";
+import { requireReviewedBuilderAttempt, reviewAttemptForBuilder, reviewMemberAttempt } from "./review-pairing.ts";
 import {
 	assertNoSymlinkPath, assertSimpleIdentifier, assertTaskId, commandProcessGroupPath,
 	coordAnchorPath, coordMetaRecordDigest, dependencyPolicyOf, dispositionPath, errorMessage,
@@ -705,6 +706,7 @@ export function decisionAttemptRiskLane(
 		lanes: manifest.lanes,
 		reviewerInstance: loop.reviewer,
 		reviewerNodeId: entry.node_id,
+		reviewPlan: manifest.review_plan,
 		attempt: number,
 		liveIfNoAfterSnapshot,
 		...(fileHashCache ? { fileHashCache } : {}),
@@ -785,10 +787,11 @@ export function reviewAttempt(
 	loop: ReviewLoop,
 ): ReportReviewHistory["attempts"][number] | undefined {
 	const isFallbackAttempt = Boolean(loop.fallback?.instance_id && number === fallbackAttemptNumber(loop));
-	const isFallbackBuilder = Boolean(isFallbackAttempt && entry.instance_id === loop.target);
-	const actorInstance = isFallbackBuilder ? loop.fallback!.instance_id! : entry.instance_id;
-	const actorPersona = isFallbackBuilder ? loop.fallback!.persona : entry.persona_name;
-	const key = attemptKey(manifest.review_plan, actorInstance, number);
+	const fallbackBuilder = isFallbackAttempt && entry.instance_id === loop.target
+		? requireReviewedBuilderAttempt(manifest.session_dir, manifest.task_id, loop, number) : undefined;
+	const actorInstance = fallbackBuilder?.instance ?? entry.instance_id;
+	const actorPersona = fallbackBuilder && actorInstance === loop.fallback?.instance_id ? loop.fallback.persona : entry.persona_name;
+	const key = attemptKey(manifest.review_plan, actorInstance, fallbackBuilder?.attempt ?? number);
 	const expected = { ...expectationFor(manifest, entry), instance_id: actorInstance, persona_name: actorPersona, attempt_id: key };
 	const resultFile = resultPath(manifest.session_dir, key);
 	if (existsSync(resultFile)) {
@@ -1285,10 +1288,11 @@ export function observeRunStatus(
 		}
 		const revLoop = reviewLoopFor(manifest.review_plan, entry.instance_id);
 		if (revLoop) {
-			const revSource = entry.instance_id === revLoop.target ? revLoop.reviewer : inboundEdgesOf(entry)[0];
 			const nextAttempt = (reviewAttempts.get(entry.instance_id)?.number ?? 1) + 1;
-			if (revSource && nextAttempt <= revLoop.max_revisions + 1) {
+			if (nextAttempt <= revLoop.max_revisions + 1) {
 				try {
+					const { predecessor: revSource } = revisionSourceForAttempt(manifest.session_dir, manifest.task_id, revLoop, entry.instance_id, nextAttempt, inboundEdgesOf(entry)[0]);
+					if (!revSource) continue;
 					const nextKey = attemptKey(manifest.review_plan, entry.instance_id, nextAttempt);
 					const view = describeHandoff(manifest.session_dir, revSource, nextKey, { run_id: manifest.task_id, source_instance_id: revSource, destination: { node_id: entry.node_id, instance_id: entry.instance_id, attempt_id: `${entry.instance_id}.${nextAttempt}` }, version: expectedResultVersion(manifest) }, sourceScope(revSource), entry.instance_id);
 					if (view?.rejections.length) revisionRejections.set(entry.instance_id, view);
@@ -1421,11 +1425,16 @@ export function observeRunStatus(
 		}
 		const outboundView = (target: string) => {
 			const attempt = reviewAttempts.get(entry.instance_id)?.number ?? 1;
-			if (!loop?.members.includes(target) || attempt === (reviewAttempts.get(target)?.number ?? 1)) {
-				return handoffs.get(`${entry.instance_id}->${target}`);
-			}
+			if (!loop?.members.includes(target)) return handoffs.get(`${entry.instance_id}->${target}`);
+			let targetAttempt: number | undefined;
+			try {
+				targetAttempt = entry.instance_id === loop.target
+					? reviewAttemptForBuilder(manifest.session_dir, manifest.task_id, loop, { instance: entry.instance_id, attempt }) : attempt;
+			} catch { return undefined; /* pairing error is reported on the node */ }
+			if (targetAttempt === undefined) return undefined;
+			if (targetAttempt === (reviewAttempts.get(target)?.number ?? 1)) return handoffs.get(`${entry.instance_id}->${target}`);
 			// The recipient may still be parked on the previous attempt while this offer is queued.
-			const targetKey = attemptKey(manifest.review_plan, target, attempt);
+			const targetKey = attemptKey(manifest.review_plan, target, targetAttempt);
 			return describeHandoff(manifest.session_dir, entry.instance_id, targetKey, {
 				run_id: manifest.task_id, destination: { instance_id: target, node_id: entryByInstance.get(target)!.node_id, attempt_id: targetKey }, version: expectedResultVersion(manifest),
 			}, sourceScope(entry.instance_id), target);
@@ -1435,12 +1444,15 @@ export function observeRunStatus(
 		let feedback: HandoffView | undefined;
 		const attempt = reviewAttempts.get(entry.instance_id)?.number ?? 1;
 		if (available && loop?.reviewer === entry.instance_id && attempt <= loop.max_revisions) {
-			const targetKey = attemptKey(manifest.review_plan, loop.target, attempt + 1);
-			feedback = describeHandoff(manifest.session_dir, entry.instance_id, targetKey, {
-				run_id: manifest.task_id,
-				destination: { node_id: entryByInstance.get(loop.target)!.node_id, attempt_id: targetKey },
-				version: expectedResultVersion(manifest),
-			}, sourceScope(entry.instance_id), loop.target);
+			try {
+				const target = reviewFeedbackDestination(manifest.session_dir, manifest.task_id, loop, attempt);
+				const targetKey = attemptKey(manifest.review_plan, target.instance, target.attempt);
+				feedback = describeHandoff(manifest.session_dir, entry.instance_id, targetKey, {
+					run_id: manifest.task_id,
+					destination: { node_id: entryByInstance.get(target.instance)!.node_id, attempt_id: targetKey },
+					version: expectedResultVersion(manifest),
+				}, sourceScope(entry.instance_id), target.instance);
+			} catch { /* pairing error is reported on the node */ }
 		}
 		if (feedback || (manifest.topology === "graph" && outboundTargets.length > 0)) {
 			state.handoffs_out = Object.fromEntries(
@@ -1707,7 +1719,10 @@ export function observeRunStatus(
 									deadFeedback = true;
 									const targetNode = entryByInstance.get(loop.target)?.node_id ?? loop.target;
 									const deadNames = deadMembers.map(id => entryByInstance.get(id)?.node_id ?? id);
-									const revisionStarted = loop.members.some(id => (reviewAttempts.get(id)?.number ?? 1) > attemptNum);
+									const revisionStarted = loop.members.some(id => {
+										const paired = reviewMemberAttempt(manifest.session_dir, manifest.task_id, loop, attemptNum, id);
+										return paired !== undefined && (reviewAttempts.get(id)?.number ?? 1) > paired;
+									});
 									state.execution = "needs_attention";
 									state.execution_reason = `Feedback edge to ${targetNode} is dead: parked agent ${deadNames.join(", ")} exited ${revisionStarted ? "during" : "before"} revision`;
 									state.error ??= state.execution_reason;
@@ -1727,12 +1742,13 @@ export function observeRunStatus(
 										settledAttention++;
 										for (const memberId of loop.members) {
 											const memberEntry = entryByInstance.get(memberId);
-											if (repair && !factoryManaged && memberEntry) {
+											const memberAttempt = reviewMemberAttempt(manifest.session_dir, manifest.task_id, loop, attemptNum, memberId);
+											if (repair && !factoryManaged && memberEntry && memberAttempt !== undefined) {
 												repair.settleDeadLoopMember({
 													manifest,
 													loop,
 													entry: memberEntry,
-													attemptNum,
+													attemptNum: memberAttempt,
 													author: finalization.finalized_by,
 													nowIso,
 												});
@@ -2859,7 +2875,8 @@ export function directionExhaustions(
 			if (route === "reject" && finalization.finalized_by !== "dispatcher") throw new Error(`Missing exhaustion cause for ${key}`);
 			return [];
 		}
-		const destinations = [...outboundEdgesOf(manifest.pane_manifest, entry.instance_id).map(target => `${target}.1`), `${loop.target}.${attempt + 1}`];
+		const feedback = reviewFeedbackDestination(dir, manifest.task_id, loop, attempt);
+		const destinations = [...outboundEdgesOf(manifest.pane_manifest, entry.instance_id).map(target => `${target}.1`), attemptKey(manifest.review_plan, feedback.instance, feedback.attempt)];
 		if (destinations.some(destination => pathEntryExists(handoffOfferPath(dir, destination, entry.instance_id)) || pathEntryExists(handoffClaimPath(dir, destination, entry.instance_id)))) {
 			throw new Error(`Exhaustion evidence for ${key} contradicts a saved handoff`);
 		}
@@ -2916,7 +2933,7 @@ export function directionRouting(
 		const revisionAttempt = attemptNumber(key) + 1;
 		if (route === "reject") revisionCapacity(dir, manifest.task_id, manifest.review_plan!, loop, revisionAttempt - 1, true);
 		const outbound = outboundEdgesOf(manifest.pane_manifest, entry.instance_id);
-		const destinations = route === "approve" ? outbound.map(instance => ({ instance, attempt: 1 })) : [{ instance: loop.target, attempt: attemptNumber(key) + 1 }];
+		const destinations = route === "approve" ? outbound.map(instance => ({ instance, attempt: 1 })) : [reviewFeedbackDestination(dir, manifest.task_id, loop, attemptNumber(key))];
 		const digest = inputDigest(completion.result);
 		const admissions = destinations.map(({ instance, attempt }) => {
 			const target = manifest.pane_manifest.find(item => item.instance_id === instance)!;

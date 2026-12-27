@@ -12,11 +12,11 @@ import {
 	type ArtifactMetadata,
 	type OutputContract,
 } from "./contracts.ts";
-import { sourceKey } from "./node-admission.ts";
+import { delegateRevisionAttempts } from "./delegate-inputs.ts";
 import { hasPinnedKnowledge } from "./knowledge.ts";
 import { discoverDeclaredArtifacts } from "./node-runner-command.ts";
 import type { NodeRunnerAdapter } from "./node-runner-contract.ts";
-import { attemptKey, attemptNumber, reviewLoopFor, reviewVerdict, type ReviewLoop } from "./review-loop.ts";
+import { attemptNumber, reviewLoopFor, reviewVerdict, type ReviewLoop } from "./review-loop.ts";
 import { errorMessage, inboundEdgesOf, type BootstrapResult, type WorkerConfig } from "./session-store.ts";
 import { formatSteeringNotesBlock } from "./steering.ts";
 import { ANTIGRAVITY_DELEGATE_CAPABILITIES, normalizeDelegateConfig } from "./delegate-config.ts";
@@ -355,8 +355,7 @@ function buildAntigravityPrompt(config: WorkerConfig, context: Parameters<NodeRu
 	const attempt = attemptNumber(config.attempt_id);
 	const feedback = loop && attempt > 1 && loop.target === config.instance_id
 		? predecessors.find(source => source.instanceId === loop.reviewer) : undefined;
-	const prevAttemptId = loop && attempt > 1 ? attemptKey(config.review_plan, config.instance_id, attempt - 1) : undefined;
-	const feedbackAttemptId = feedback ? (feedback.attemptId ?? sourceKey(config, feedback.instanceId, attempt - 1)) : undefined;
+	const { prevAttemptId, feedbackAttemptId } = delegateRevisionAttempts(config, loop, feedback);
 	const peerData = feedback && predecessors.length === 1
 		? formatPeerDataSection({
 			config,

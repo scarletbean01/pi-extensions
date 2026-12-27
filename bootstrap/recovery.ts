@@ -7,7 +7,8 @@
  * else that is uncertain (claimed but unfinished work, execution without a receipt, unreadable evidence) is `needs_attention`: it is
  * reported with its evidence and nothing is replayed or overwritten.
  */
-import { attemptKey, attemptNumber, blockedReviewForwardEdge, deadLoopMembers, readEscalation, readFinalization, revisionReserved, reviewLoopFor, reviewVerdict, syntheticFallbackLaunch, type ReviewPlan } from "./review-loop.ts";
+import { reviewedBuilderAttempt } from "./review-pairing.ts";
+import { attemptKey, attemptNumber, blockedReviewForwardEdge, deadLoopMembers, readEscalation, readFinalization, revisionReserved, reviewFeedbackDestination, reviewLoopFor, reviewVerdict, syntheticFallbackLaunch, type ReviewPlan } from "./review-loop.ts";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import {
@@ -700,7 +701,21 @@ function reviewEdges(manifest: BootstrapManifest, destinations: AgentLaunch[], p
 			const sourceLoop = reviewLoopFor(plan, id);
 			if (!sourceLoop) { add(source, 1, 1); continue; }
 			if (sourceLoop === destLoop) {
-				for (let n = 1; n <= latest.number; n++) add(source, n, n);
+				if (sourceLoop.target === id) {
+					for (let review = 1; review <= sourceLoop.max_revisions + 1; review++) {
+						const builder = readRecord(source, () => reviewedBuilderAttempt(manifest.session_dir, manifest.task_id, sourceLoop, review));
+						if (!builder || builder.instance !== id) continue;
+						if (builder.attempt > latest.number) {
+							// A saved assignment can identify a completed builder not reachable through legacy revision claims.
+							if (builder.attempt === review) continue;
+							const key = attemptKey(plan, id, builder.attempt);
+							if (!existsSync(resultPath(manifest.session_dir, key)) && !existsSync(dispositionPath(manifest.session_dir, key))) continue;
+						}
+						add(source, builder.attempt, review);
+					}
+				} else {
+					for (let n = 1; n <= latest.number; n++) add(source, n, n);
+				}
 				continue;
 			}
 			if (sourceLoop.reviewer !== id) continue;
@@ -720,7 +735,9 @@ function reviewEdges(manifest: BootstrapManifest, destinations: AgentLaunch[], p
 			const reviewer = find(destLoop.reviewer);
 			if (!reviewer || !latestFor(reviewer)) continue;
 			for (let n = 2; n <= destLoop.max_revisions + 1; n++) {
-				if (readRecord(reviewer, () => revisionReserved(manifest.session_dir, manifest.task_id, destLoop, n))) add(reviewer, n - 1, n);
+				const feedback = readRecord(reviewer, () => revisionReserved(manifest.session_dir, manifest.task_id, destLoop, n)
+					? reviewFeedbackDestination(manifest.session_dir, manifest.task_id, destLoop, n - 1) : undefined);
+				if (feedback?.instance === destination.instance_id) add(reviewer, n - 1, feedback.attempt);
 			}
 			const escalation = destLoop.fallback?.instance_id
 				? readRecord(reviewer, () => readEscalation(manifest.session_dir, manifest.task_id, destLoop))
@@ -736,8 +753,10 @@ function reviewEdges(manifest: BootstrapManifest, destinations: AgentLaunch[], p
 			const target = find(destLoop.target);
 			const escalation = readRecord(destination, () => readEscalation(manifest.session_dir, manifest.task_id, destLoop));
 			if (target && escalation) {
+				const builder = readRecord(destination, () => reviewedBuilderAttempt(manifest.session_dir, manifest.task_id, destLoop, escalation.fallback_attempt));
+				if (!builder || builder.instance !== escalation.fallback_instance_id) continue;
 				edges.push({
-					source: syntheticFallbackLaunch(manifest.task_id, plan, target, destLoop, escalation),
+					source: { ...syntheticFallbackLaunch(manifest.task_id, plan, target, destLoop, escalation), attempt_id: attemptKey(plan, builder.instance, builder.attempt) },
 					destination: { ...destination, attempt_id: attemptKey(plan, destination.instance_id, escalation.fallback_attempt) },
 				});
 			}

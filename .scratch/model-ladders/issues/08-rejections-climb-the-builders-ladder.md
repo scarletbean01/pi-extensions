@@ -19,3 +19,7 @@
 - [ ] Every new attempt needs its own review and, in a `closed` Risk lane, its own human approval.
 - [ ] Combining a ladder builder with `decision.fallback` is refused until ticket 10.
 - [ ] The docs that describe this behaviour are updated, and the deterministic and typecheck suites pass.
+
+## Notes
+
+Add differing-number tests for the converted callers in `bootstrap/observation.ts`, `bootstrap/node-admission.ts`, `bootstrap/node-runner.ts`, `factory/viewer/requests.ts`, and the `delegateRevisionAttempts` call sites in `bootstrap/delegate-{antigravity,claude,codex,stub}.ts` once builder retries before review make those paths reachable in a real run.
