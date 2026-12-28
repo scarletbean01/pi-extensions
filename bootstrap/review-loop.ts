@@ -416,6 +416,16 @@ function computeBudgetState(dir: string, run: string, plan: ReviewPlan, loopForS
 					if (isFbRevision && instance === candidate.target) return false;
 					const memberAttempt = reviewMemberAttempt(dir, run, candidate, n, instance);
 					if (memberAttempt === undefined) return false;
+					// A ladder builder's failure retry is paid for by its succession record (no review_revision),
+					// not by a review revision slot; only count work if an explicit review pairing claims it.
+					if (instance === candidate.target && candidate.builder_ladder_tries !== undefined && !readReviewPairing(dir, run, candidate, n)) {
+						try {
+							const paidBySuccession = readNodeSuccessions(dir, run, instance).some(
+								rec => rec.review_revision === undefined && attemptNumber(rec.successor_attempt_id) === memberAttempt,
+							);
+							if (paidBySuccession) return false;
+						} catch { /* unreadable chain fails closed below */ }
+					}
 					const fileInst = resolveLadderAttemptRecord(dir, run, instance, memberAttempt, true).instance_id;
 					if (!files.some(name => name.startsWith(`${fileInst}.${memberAttempt}.`) && /(?:handoff(?:-offer|-claim)?|result|outcome-claim|disposition)\.json$/.test(name))) return false;
 					return instance !== candidate.target || reviewIterationForBuilder(dir, run, candidate, { instance, attempt: memberAttempt }) === n;

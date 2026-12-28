@@ -337,6 +337,7 @@ export type FactoryNodePolicySummary =
 		persona_name: string;
 		model: string;
 		thinking: string;
+		model_ladder?: Array<{ model: string; thinking?: string; tries: number }>;
 		tools: { mode: "declared"; names: string[] } | { mode: "inherit"; note: string };
 		skills: { mode: "declared"; names: string[] } | { mode: "inherit"; note: string };
 		extensions: { mode: "isolated" | "inherit" | "inherit_with_additions"; declared: string[]; paths: string[]; note: string };
@@ -696,7 +697,7 @@ export interface FactoryOperationsOptions {
 
 export type ReleasedFactoryRun = { manifest: BootstrapManifest; definition: Definition; attempt_id: string; bound_version: string };
 export type NonReleaseEvidenceReader = Partial<Pick<BootstrapService, "validateFactoryNonReleaseEvidence" | "validateFactoryPreReleaseAbortAndExit">>;
-export type FactoryBootstrapService = NonReleaseEvidenceReader & Pick<BootstrapService, "prepareDefinition"> & Partial<Pick<BootstrapService, "prepareFromDefinition" | "launchFromDefinition" | "status" | "readPassiveStatus" | "defaultCoordinationPath" | "store" | "cancelFactoryRun" | "settlementObservations" | "retryFactoryDelivery" | "directionObservation" | "directionRouting" | "directionExhaustions">>;
+export type FactoryBootstrapService = NonReleaseEvidenceReader & Pick<BootstrapService, "prepareDefinition"> & Partial<Pick<BootstrapService, "prepareFromDefinition" | "launchFromDefinition" | "status" | "readPassiveStatus" | "defaultCoordinationPath" | "store" | "cancelFactoryRun" | "advanceFactoryRun" | "settlementObservations" | "retryFactoryDelivery" | "directionObservation" | "directionRouting" | "directionExhaustions">>;
 
 export const MANAGER_TABLE_SQL = `
 	CREATE TABLE factory_managers (
@@ -1053,6 +1054,7 @@ export function summarizeNodePolicies(definition: Definition): Record<string, Fa
 			persona_name: agentEntry.persona_name,
 			model: agentEntry.model,
 			thinking: agentEntry.thinking,
+			...(agentEntry.model_ladder ? { model_ladder: agentEntry.model_ladder.map(rung => ({ ...rung })) } : {}),
 			tools: agentEntry.tools.mode === "declared"
 				? { mode: "declared", names: [...agentEntry.tools.names] }
 				: { mode: "inherit", note: "Inherits live Pi runtime tool availability at launch" },

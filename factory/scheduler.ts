@@ -22,6 +22,13 @@ export function createFactoryQueueScheduler(options: {
 			return inFlight ??= Promise.resolve().then(async () => {
 				let view = inspect();
 				if (view.deleted || view.factory.management !== "managed") return;
+				if (heldReleasedAttempt(view) && heldReleasedAttempt(view)?.settlement?.execution_settlement.state !== "settled") {
+					const adv = await factory({ action: "advance_run", factory_id: factoryId, authority, assertAuthority: options.assertAuthority });
+					if (adv.advanced) {
+						view = inspect();
+						if (view.deleted || view.factory.management !== "managed") return;
+					}
+				}
 				const heldFailed = view.attempts.find(item => !item.historical && item.state === "failed_before_release" && !item.release_authorized);
 				// Only enter the write transaction for failed_before_release when inspect's own check did not already see live nodes or missing markers.
 				const failedReadyToProve = Boolean(heldFailed && !heldFailed.retry_eligibility?.reason?.startsWith("Cannot prove non-release yet"));

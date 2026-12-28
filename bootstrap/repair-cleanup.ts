@@ -2260,6 +2260,43 @@ export async function cancelFactoryRun(
 	return cancelRun(deps, taskId, { cwd }, gate);
 }
 
+/**
+ * Factory operation boundary only: advance eligible model-ladder / node-succession steps of a
+ * factory-managed run under the run lock, re-checking managing-session authority via `gate`
+ * before each commit, fence, or launch. Never evaluates automatic cleanup or releases capacity holds.
+ */
+export async function advanceFactoryRun(
+	deps: RepairCleanupDeps,
+	taskId: string,
+	gate: (manifest: BootstrapManifest) => void,
+	cwd: string,
+	signal?: AbortSignal,
+): Promise<{ advanced: boolean; committed: number; finalized: number }> {
+	checkAbort(signal);
+	if (!isFactoryManagedRun(deps, taskId, cwd)) {
+		throw new Error("Factory run advancement requires a factory-managed run");
+	}
+	return withRunLock(join(deps.store.indexRoot, taskId), async () => {
+		const loaded = deps.store.load(taskId, cwd, true);
+		const manifest = observeManifest(deps, loaded);
+		if (manifest.session_dir_removed || manifest.status !== "applied") {
+			return { advanced: false, committed: 0, finalized: 0 };
+		}
+		if (!needsAnySuccessionAdvance(manifest) && !needsAnyLadderAdvance(manifest)) {
+			return { advanced: false, committed: 0, finalized: 0 };
+		}
+		const assertAuthority = () => gate(manifest);
+		assertAuthority();
+		const succDeps = { ...successionDeps(deps), assertAuthority };
+		const first = await advanceModelLadders(manifest, succDeps);
+		await advanceAllSuccessions(succDeps, manifest, signal);
+		const second = await advanceModelLadders(manifest, succDeps);
+		const committed = first.committed + second.committed;
+		const finalized = first.finalized + second.finalized;
+		return { advanced: committed > 0 || finalized > 0, committed, finalized };
+	}, undefined, signal);
+}
+
 export async function cleanup(
 	deps: RepairCleanupDeps,
 	taskId: string,

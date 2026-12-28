@@ -70,11 +70,14 @@ import {
 	type RespondRequestResult,
 } from "./requests.ts";
 import {
+	advanceRun,
 	cancelRun,
 	clearHold,
 	heldReleasedAttempt,
 	redeliverHandoff,
 	settleRun,
+	type AdvanceRun,
+	type AdvanceRunResult,
 	type CancelRun,
 	type CancelRunResult,
 	type ClearHold,
@@ -235,6 +238,7 @@ type AnyFactoryRequest =
 	| Submit
 	| Launch
 	| RetryLaunch
+	| AdvanceRun
 	| CancelRun
 	| SettleRun
 	| ClearHold
@@ -275,6 +279,7 @@ const FACTORY_ACTION_KINDS: Record<AnyFactoryRequest["action"], FactoryActionKin
 	discard: "async_mutate",
 	launch: "async_mutate",
 	retry_launch: "async_mutate",
+	advance_run: "async_mutate",
 	cancel_run: "async_mutate",
 	settle_run: "async_mutate",
 	clear_hold: "async_mutate",
@@ -354,6 +359,7 @@ export function factoryOperations(
 		| ReturnType<typeof redeliverHandoff>
 		| ReturnType<typeof settleRun>
 		| ReturnType<typeof clearHold>
+		| ReturnType<typeof advanceRun>
 		| ReturnType<typeof cancelRun>;
 	type FactoryOperationValue = Awaited<FactoryOperationDispatchResult>;
 	type FactoryOperationResult = FactoryOperationDispatchResult | Promise<FactoryOperationValue>;
@@ -376,6 +382,7 @@ export function factoryOperations(
 	function operate(request: Submit): InputReceipt;
 	function operate(request: Launch): Promise<LaunchResult>;
 	function operate(request: RetryLaunch): Promise<LaunchResult>;
+	function operate(request: AdvanceRun): Promise<AdvanceRunResult>;
 	function operate(request: CancelRun): Promise<CancelRunResult>;
 	function operate(request: SettleRun): Promise<SettleRunResult>;
 	function operate(request: ClearHold): Promise<ClearHoldResult>;
@@ -430,6 +437,7 @@ export function factoryOperations(
 		if (request.action === "redeliver_handoff") return redeliverHandoff(settlementContext(), request);
 		if (request.action === "settle_run") return settleRun(settlementContext(), request);
 		if (request.action === "clear_hold") return clearHold(settlementContext(), request);
+		if (request.action === "advance_run") return advanceRun(settlementContext(), request);
 		if (request.action === "cancel_run") return cancelRun(settlementContext(), request);
 
 		if (request.action === "requests") return listFactoryRequests(requestsContext(), request);

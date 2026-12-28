@@ -297,6 +297,7 @@ interface RetainedFactoryAgent {
 	system_prompt: string;
 	model: string;
 	thinking: string;
+	model_ladder?: ResolvedModelRung[];
 	tools: { mode: "declared"; names: string[] } | { mode: "inherit" };
 	skills: { mode: "declared"; names: string[] } | { mode: "inherit" };
 	extensions: { mode: "isolated" | "inherit"; declared: string[]; paths: string[] };
@@ -510,6 +511,7 @@ export function personaContentSha256(def: AgentDef): string {
 		tools: def.tools,
 		systemPrompt: def.systemPrompt,
 		model: def.model ?? null,
+		...(def.models !== undefined ? { models: def.models } : {}),
 		thinking: def.thinking ?? null,
 		extensions: def.extensions ?? null,
 		allowedSkills: def.allowedSkills ?? null,
@@ -554,6 +556,7 @@ const INLINE_PERSONA_KEYS = new Set([
 	"tools",
 	"system_prompt",
 	"model",
+	"models",
 	"thinking",
 	"skills",
 	"inherit_skills",
@@ -588,9 +591,6 @@ export function resolveInlinePersonas(raw: unknown): Map<string, AgentDef> {
 		const label = `Persona ${key}`;
 		if (!isRecord(value)) throw new Error(`${label} must be an object`);
 		for (const [settingKey, settingVal] of Object.entries(value)) {
-			if (settingKey === "models") {
-				throw new Error(`${label}.models: model ladders (\`models:\`) are not yet supported on inline Factory personas; inline Factory ladder support is not yet implemented.`);
-			}
 			if (!INLINE_PERSONA_KEYS.has(settingKey)) {
 				throw new Error(`${label}: unknown setting ${JSON.stringify(settingKey)}`);
 			}
@@ -610,6 +610,15 @@ export function resolveInlinePersonas(raw: unknown): Map<string, AgentDef> {
 			throw new Error(`${label}.tools entries must be individual tool names without commas`);
 		}
 		const model = optionalString(value.model, `${label}.model`);
+		const models = value.models === undefined ? undefined : (() => {
+			if (typeof value.models !== "string" || value.models.includes("\0")) {
+				throw new Error(`${label}.models must be a string without NUL characters`);
+			}
+			return value.models;
+		})();
+		if (model !== undefined && models !== undefined) {
+			throw new Error(`inline:${key} ("model", "models"): cannot declare both \`model:\` and \`models:\` (entry: ${JSON.stringify(models.trim() || "(empty)")}); remove one of them.`);
+		}
 		const thinking = optionalString(value.thinking, `${label}.thinking`);
 		const allowedSkills = optionalStringList(value.skills, `${label}.skills`);
 		if (allowedSkills?.includes("none")) {
@@ -632,6 +641,7 @@ export function resolveInlinePersonas(raw: unknown): Map<string, AgentDef> {
 			file: `inline:${key}`,
 			source: "inline",
 			...(model !== undefined ? { model } : {}),
+			...(models !== undefined ? { models } : {}),
 			...(thinking !== undefined ? { thinking } : {}),
 			...(extensions !== undefined ? { extensions } : {}),
 			...(allowedSkills !== undefined ? { allowedSkills } : {}),
@@ -1903,13 +1913,9 @@ export function prepareFactoryDefinition(
 	sessionModel?: { provider: string; id: string; thinkingLevel?: string },
 ): RetainedFactoryDefinition {
 	const prepared = preparePlan(deps, request, sessionModel, true, "publication");
-	const { cwd, cleanup, cleanupSettleMs, goal, acceptance_criteria, constraints, form, collaborationMode, failurePolicy, writeScope, readyTimeout, taskTimeout, dependencyWaitTimeout, livenessTimeout, cancelGrace, mapped, coms, decisionPlan, lanes } = prepared;
+	const { cwd, cleanup, cleanupSettleMs, goal, acceptance_criteria, constraints, form, collaborationMode, failurePolicy, writeScope, readyTimeout, taskTimeout, dependencyWaitTimeout, livenessTimeout, cancelGrace, mapped, coms, decisionPlan, ladderBudget, lanes } = prepared;
 	if ([...(decisionPlan?.decisions.values() ?? [])].some(decision => decision.fallback !== undefined)) {
 		throw new Error("Escalation fallback is only supported on direct runs; Factory publication rejects decision.fallback");
-	}
-	const ladderEntry = mapped.find(entry => entry.modelLadder !== undefined);
-	if (ladderEntry) {
-		throw new Error(`Node ${ladderEntry.node.node_id} (persona ${ladderEntry.def.name}): model ladders (\`models:\`) are not yet supported in Factory publication; Factory ladder support is not yet implemented.`);
 	}
 	validateFirstAttempts(prepared);
 	const restart = normalizeRestartPolicy(request.restart);
@@ -1921,13 +1927,13 @@ export function prepareFactoryDefinition(
 		cleanup, cleanup_settle_ms: cleanupSettleMs, ready_timeout_ms: readyTimeout,
 		task_timeout_ms: taskTimeout ?? null, dependency_wait_timeout_ms: dependencyWaitTimeout ?? DEFAULT_DEPENDENCY_WAIT_MS,
 		liveness_timeout_ms: livenessTimeout ?? DEFAULT_LIVENESS_MS, cancel_grace_ms: cancelGrace ?? DEFAULT_CANCEL_GRACE_MS,
-		max_total_attempts: decisionPlan?.max_total_attempts ?? mapped.length,
-		max_total_attempts_source: decisionPlan?.max_total_attempts_source ?? "built-in",
+		max_total_attempts: decisionPlan?.max_total_attempts ?? ladderBudget?.max_total_attempts ?? mapped.length,
+		max_total_attempts_source: decisionPlan?.max_total_attempts_source ?? ladderBudget?.max_total_attempts_source ?? "built-in",
 		write_scope_mode: writeScope.mode,
 		write_scope_mode_source: writeScope.source,
 		...(restart ? { restart } : {}),
 		...(warnings.length ? { warnings } : {}),
-		agents: mapped.map<RetainedFactoryNode>(({ node, def, extensions, resolvedModel, isolation }) => {
+		agents: mapped.map<RetainedFactoryNode>(({ node, def, extensions, resolvedModel, modelLadder, isolation }) => {
 			if (node.kind === "command") {
 				const decision = decisionPlan?.decisions.get(node.node_id);
 				return { kind: "command", node, ...(decision ? { decision } : {}) };
@@ -1937,20 +1943,33 @@ export function prepareFactoryDefinition(
 				return { kind: "delegate", node, ...(decision ? { decision } : {}) };
 			}
 			const tools = parseToolList(def.tools);
-			if (!/^[^\s/:\0]+\/[^\s/\0]+(?:\/[^\s/\0]+)*$/.test(resolvedModel.model)) {
-				throw new Error(`Node ${node.node_id}: model must resolve to a full provider/model ID (got ${JSON.stringify(resolvedModel.model)})`);
-			}
 			// These values will be individual POSIX launcher arguments, not shell source.
 			if (def.allowedSkills?.some(skill => skill.includes("\0"))) throw new Error(`Node ${node.node_id}: skills cannot contain NUL characters`);
-			const thinking = resolvedModel.thinking ?? (sessionModel && resolvedModel.model === `${sessionModel.provider}/${sessionModel.id}` ? sessionModel.thinkingLevel : null);
-			if (!isThinkingLevel(thinking)) {
-				throw new Error(`Node ${node.node_id}: model ${resolvedModel.model} has no valid resolved thinking level; declare a thinking level in the persona or model alias before publishing`);
-			}
+			const resolvePublishedThinking = (modelId: string, explicit: string | undefined, label: string): string => {
+				if (!/^[^\s/:\0]+\/[^\s/\0]+(?:\/[^\s/\0]+)*$/.test(modelId)) {
+					throw new Error(`${label}: model must resolve to a full provider/model ID (got ${JSON.stringify(modelId)})`);
+				}
+				const level = explicit ?? (sessionModel && modelId === `${sessionModel.provider}/${sessionModel.id}` ? sessionModel.thinkingLevel : null);
+				if (!isThinkingLevel(level)) {
+					throw new Error(`${label}: model ${modelId} has no valid resolved thinking level; declare a thinking level in the persona or model alias before publishing`);
+				}
+				return level;
+			};
+			const frozenLadder = modelLadder?.map((rung, idx) => ({
+				model: rung.model,
+				thinking: resolvePublishedThinking(rung.model, rung.thinking, `Node ${node.node_id} rung ${idx + 1}`),
+				tries: rung.tries,
+			}));
+			const frozenModel = frozenLadder ? frozenLadder[0]!.model : resolvedModel.model;
+			const thinking = frozenLadder
+				? frozenLadder[0]!.thinking
+				: resolvePublishedThinking(resolvedModel.model, resolvedModel.thinking, `Node ${node.node_id}`);
 			const skillNames = effectiveAllowedSkills(def.allowedSkills, isolation);
 			return {
 				node, decision: decisionPlan?.decisions.get(node.node_id), persona_name: def.name, persona_file: def.file,
-				system_prompt: def.systemPrompt, model: resolvedModel.model,
+				system_prompt: def.systemPrompt, model: frozenModel,
 				thinking,
+				...(frozenLadder ? { model_ladder: frozenLadder } : {}),
 				tools: tools.length ? { mode: "declared", names: tools } : { mode: "inherit" },
 				skills: skillNames === undefined ? { mode: "inherit" } : { mode: "declared", names: skillNames },
 				extensions: {
@@ -2243,7 +2262,7 @@ export function prepareFromRetainedDefinition(
 		if (isCommand || isDelegate) {
 			const agentRec = entry as unknown as Record<string, unknown>;
 			const nonAgentLabel = isDelegate ? "delegate" : "command";
-			for (const forbidden of ["model", "thinking", "tools", "skills", "extensions", "mcp", "context_files", "system_prompt"] as const) {
+			for (const forbidden of ["model", "model_ladder", "thinking", "tools", "skills", "extensions", "mcp", "context_files", "system_prompt"] as const) {
 				if (agentRec[forbidden] !== undefined) {
 					throw new Error(`Node ${entry.node.node_id}: retained ${nonAgentLabel} node cannot carry ${forbidden}`);
 				}
@@ -2263,6 +2282,35 @@ export function prepareFromRetainedDefinition(
 		}
 		if (!isThinkingLevel(agentEntry.thinking)) {
 			throw new Error(`Node ${agentEntry.node.node_id}: invalid retained thinking level ${JSON.stringify(agentEntry.thinking)}`);
+		}
+		let modelLadder: ResolvedModelRung[] | undefined;
+		if (agentEntry.model_ladder !== undefined) {
+			if (!Array.isArray(agentEntry.model_ladder) || agentEntry.model_ladder.length === 0 || agentEntry.model_ladder.length > 5) {
+				throw new Error(`Node ${agentEntry.node.node_id}: retained model_ladder must be a non-empty array of at most 5 rungs`);
+			}
+			let totalTries = 0;
+			modelLadder = agentEntry.model_ladder.map((rung, idx) => {
+				if (!isRecord(rung) || typeof rung.model !== "string" || !/^[^\s/:\0]+\/[^\s/\0]+(?:\/[^\s/\0]+)*$/.test(rung.model)) {
+					throw new Error(`Node ${agentEntry.node.node_id}: retained model_ladder rung ${idx + 1} has invalid model`);
+				}
+				if (!isThinkingLevel(rung.thinking)) {
+					throw new Error(`Node ${agentEntry.node.node_id}: retained model_ladder rung ${idx + 1} has invalid thinking level ${JSON.stringify(rung.thinking)}`);
+				}
+				if (typeof rung.tries !== "number" || !Number.isSafeInteger(rung.tries) || rung.tries < 1 || rung.tries > 10) {
+					throw new Error(`Node ${agentEntry.node.node_id}: retained model_ladder rung ${idx + 1} has invalid tries ${JSON.stringify(rung.tries)}`);
+				}
+				totalTries += rung.tries;
+				return { model: rung.model, thinking: rung.thinking, tries: rung.tries };
+			});
+			if (totalTries > 10) {
+				throw new Error(`Node ${agentEntry.node.node_id}: retained model_ladder exceeds 10 total tries (${totalTries})`);
+			}
+			if (totalTries - 1 > maxRevisionsCeiling) {
+				throw new Error(`Retained model ladder for ${agentEntry.node.node_id} totals ${totalTries} tries (${totalTries - 1} revisions), exceeding live configured maxRevisions ceiling (${maxRevisionsCeiling})`);
+			}
+			if (modelLadder[0]!.model !== agentEntry.model || modelLadder[0]!.thinking !== agentEntry.thinking) {
+				throw new Error(`Node ${agentEntry.node.node_id}: retained model_ladder rung 1 must match retained model/thinking`);
+			}
 		}
 		const toolsList = agentEntry.tools.mode === "declared" ? agentEntry.tools.names : [];
 		const allowedSkills = agentEntry.skills.mode === "declared" ? agentEntry.skills.names : undefined;
@@ -2333,9 +2381,39 @@ export function prepareFromRetainedDefinition(
 			},
 			extensions: extensionPaths,
 			resolvedModel: { model: agentEntry.model, thinking: agentEntry.thinking },
+			...(modelLadder ? { modelLadder } : {}),
 			isolation,
 		};
 	});
+	const ladderByNodeId = new Map(mapped.filter(entry => entry.modelLadder !== undefined).map(entry => [entry.node.node_id, entry.modelLadder!]));
+	if (decisionPlan) {
+		for (const [nodeId, decision] of decisionPlan.decisions) {
+			const targetLadder = ladderByNodeId.get(decision.on_reject);
+			const expectedTries = targetLadder ? totalLadderTries(targetLadder) : undefined;
+			if (decision.builder_ladder_tries !== expectedTries) {
+				throw new Error(`Node ${nodeId}: retained decision builder_ladder_tries (${decision.builder_ladder_tries ?? "none"}) does not match target ${decision.on_reject} model ladder (${expectedTries ?? "none"})`);
+			}
+			if (expectedTries !== undefined && decision.max_revisions !== expectedTries - 1) {
+				throw new Error(`Node ${nodeId}: retained decision max_revisions (${decision.max_revisions}) does not match target ${decision.on_reject} model ladder tries (${expectedTries})`);
+			}
+		}
+	}
+	const hasModelLadder = ladderByNodeId.size > 0;
+	let ladderBudget: PreparedPlan["ladderBudget"];
+	if (hasModelLadder) {
+		const maxTotal = definition.max_total_attempts;
+		if (!Number.isSafeInteger(maxTotal) || maxTotal < nodes.length) {
+			throw new Error("Retained max_total_attempts must cover the first attempt of every planned node");
+		}
+		if (maxTotal > maxTotalAttemptsCeiling) {
+			throw new Error(`Retained max_total_attempts (${maxTotal}) exceeds live configured ceiling (${maxTotalAttemptsCeiling})`);
+		}
+		ladderBudget = {
+			max_total_attempts: maxTotal,
+			max_total_attempts_source: definition.max_total_attempts_source ?? "built-in",
+			node_count: nodes.length,
+		};
+	}
 	const allowedSkills = mapped.some(({ node, def }) => node.kind !== "command" && def.allowedSkills !== undefined)
 		? mapped.map(({ node, def }) => node.kind === "command" ? null : (def.allowedSkills ?? null))
 		: undefined;
@@ -2374,6 +2452,7 @@ export function prepareFromRetainedDefinition(
 		attempts,
 		ownershipSchedule,
 		decisionPlan,
+		...(ladderBudget ? { ladderBudget } : {}),
 		lanes,
 		launchEvidence,
 		learnedConstraints,

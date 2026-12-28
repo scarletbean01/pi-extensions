@@ -404,7 +404,7 @@ test("changed ladder changes plan fingerprint while non-ladder plans keep theirs
 	assert.notEqual(fpOrder, fpThinking);
 });
 
-test("direct review loops accept ladders while Factory publication remains refused", async t => {
+test("direct review loops and Factory publication accept ladders", async t => {
 	const f = serviceFixture(t, ["implementer", "reviewer", "helper"]);
 	writeProjectConfig(f.cwd, {
 		modelAliases: {
@@ -544,24 +544,39 @@ test("direct review loops accept ladders while Factory publication remains refus
 	// built-in default maxRevisions = 3, climber = 3 tries (2*3 = 6 attempts) => 2 + 3*2 + 6 = 14.
 	assert.equal(fallbackLadder.worst_case_attempts, 14);
 
-	// Factory publication refuses ladder persona outside a loop.
-	assert.throws(
-		() => f.service.prepareDefinition(directReq, model),
-		/not yet supported in Factory publication/i,
-	);
+	// Factory publication accepts ladder personas outside a loop and freezes resolved rungs.
+	const factoryDef = f.service.prepareDefinition(directReq, model);
+	assert.deepEqual((factoryDef.agents[0] as { model_ladder?: unknown }).model_ladder, [
+		{ model: "test-provider/cheap", thinking: "low", tries: 2 },
+		{ model: "test-provider/strong", thinking: "high", tries: 1 },
+	]);
+	assert.equal(factoryDef.max_total_attempts, 3);
 
-	// Factory inline personas do not yet accept `models`.
+	// Factory inline personas accept `models` and validate it identically to file personas.
+	const inlineDef = f.service.prepareDefinition({
+		topology: "chain",
+		task: "Inline ladder",
+		project_cwd: f.cwd,
+		personas: {
+			inlineClimber: { system_prompt: "Climb.", models: "cheap x2, strong" },
+		},
+		agents: [{ node_id: "work", persona: "inlineClimber", sub_task: "work" }],
+	}, model);
+	assert.deepEqual((inlineDef.agents[0] as { model_ladder?: unknown }).model_ladder, [
+		{ model: "test-provider/cheap", thinking: "low", tries: 2 },
+		{ model: "test-provider/strong", thinking: "high", tries: 1 },
+	]);
 	assert.throws(
 		() => f.service.prepareDefinition({
 			topology: "chain",
-			task: "Inline ladder",
+			task: "Inline conflict",
 			project_cwd: f.cwd,
 			personas: {
-				inlineClimber: { system_prompt: "Climb.", models: "cheap x2, strong" } as any,
+				inlineClimber: { system_prompt: "Climb.", model: "cheap", models: "cheap x2, strong" },
 			},
 			agents: [{ node_id: "work", persona: "inlineClimber", sub_task: "work" }],
 		}, model),
-		/Persona inlineClimber\.models:.*not yet supported on inline Factory personas/i,
+		/inline:inlineClimber.*cannot declare both/i,
 	);
 });
 

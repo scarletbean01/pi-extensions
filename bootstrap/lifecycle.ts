@@ -48,7 +48,7 @@ import {
 } from "./planning.ts";
 import { type RecoveryDeps, type RecoveryReport, type RecoveryRequest } from "./recovery.ts";
 import {
-	addSteeringNote as addRunSteeringNote, autoReport as persistAutoReport,
+	addSteeringNote as addRunSteeringNote, advanceFactoryRun as advanceManagedRun, autoReport as persistAutoReport,
 	broadcastSteeringNote as broadcastRunSteeringNote, cancel as cancelDirectRun, type AutoReportResult,
 	cancelFactoryRun as cancelManagedRun, cancelSteeringNote as cancelRunSteeringNote,
 	cancelSteeringNotesBulk as cancelRunSteeringNotesBulk,
@@ -498,6 +498,11 @@ export class BootstrapService {
 	/** Factory operation boundary only: the gate commits intent under the current manager's transaction. */
 	async cancelFactoryRun(taskId: string, gate: (manifest: BootstrapManifest, writeIntent: () => void) => void, cwd: string): Promise<CancelResult> {
 		return cancelManagedRun(this.repairCleanupDeps(), taskId, gate, cwd);
+	}
+
+	/** Factory operation boundary only: advance eligible model-ladder/succession steps under verified managing authority. */
+	async advanceFactoryRun(taskId: string, gate: (manifest: BootstrapManifest) => void, cwd: string, signal?: AbortSignal): Promise<{ advanced: boolean; committed: number; finalized: number }> {
+		return advanceManagedRun(this.repairCleanupDeps(), taskId, gate, cwd, signal);
 	}
 
 	async cleanup(taskId: string, tabIds?: string[], deleteSessionFiles = false, cwd?: string, signal?: AbortSignal, agentNames?: string[]): Promise<BootstrapManifest> {

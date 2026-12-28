@@ -31,13 +31,13 @@ import {
 	type BoundDirectionDefinition, type DirectionReceiver, type DirectionRequestView,
 	type DirectionRoutingView, type requestDecisionEvidence, type StoredRequest,
 } from "./factory-requests.ts";
-import { localExecutionRisks, observeSettlement, type LocalExecutionObservation, type SettlementObservations } from "./factory-settlement.ts";
+import { localExecutionRisks, observeSettlement, type LocalExecutionObservation, type SettlementInput, type SettlementObservations } from "./factory-settlement.ts";
 import { executionState } from "./node-runner-scope.ts";
 import {
 	currentAttempt, describeHandoff, uncertainEscalationReason, uncertainNodeSuccessionReason, handoffClaimPath, handoffId, handoffOfferPath,
 	inputDigest, isLegacyClaim, parseHandoffClaim, reviewDeliveryClaimed, type HandoffView,
 } from "./handoff.ts";
-import { readNodeSuccessions, successionOutcomeKey, successionRootInstances, successorExitedWithoutOutcome, type SuccessionRecord } from "./succession-store.ts";
+import { isLaunchOwnerAlive, readNodeSuccessions, successionOutcomeKey, successionRootInstances, successorExitedWithoutOutcome, type SuccessionRecord } from "./succession-store.ts";
 import { assessRiskLane, laneAfterPath, type RiskLaneAssessment } from "./lanes.ts";
 import { riskLaneCooperationGroup } from "./checkout-observation.ts";
 import {
@@ -3877,8 +3877,32 @@ function directionAttempt(deps: ObservationDeps, request: StoredRequest, cwd: st
 	const dir = manifest.session_dir;
 	const key = request.node_attempt_id;
 	const scoped = Boolean(manifest.review_plan);
-	if (scoped ? !key.startsWith(`${entry.instance_id}.`) || !/^[1-9]\d*$/.test(key.slice(entry.instance_id.length + 1)) : key !== entry.instance_id) throw new Error("Request does not identify an attempt of the original node");
-	return { manifest, entry, node, dir, key, scoped };
+	const matchesKey = (inst: string) =>
+		scoped ? key.startsWith(`${inst}.`) && /^[1-9]\d*$/.test(key.slice(inst.length + 1)) : key === inst;
+	let actorInstanceId = entry.instance_id;
+	let actorPersona = entry.persona_name;
+	let actorAttemptId = scoped ? key : entry.attempt_id;
+	if (!matchesKey(entry.instance_id)) {
+		let matched: SuccessionRecord | undefined;
+		if (entry.model_ladder?.length) {
+			try {
+				matched = readNodeSuccessions(dir, manifest.task_id, entry.instance_id).find(
+					rec => rec.node_id === entry.node_id && rec.root_instance_id === entry.instance_id && matchesKey(rec.successor_instance_id),
+				);
+			} catch { /* fall through to fail closed */ }
+		}
+		if (!matched) throw new Error("Request does not identify an attempt of the original node");
+		actorInstanceId = matched.successor_instance_id;
+		actorPersona = matched.successor_persona;
+		actorAttemptId = scoped ? key : matched.successor_attempt_id;
+	}
+	const actorEntry: AgentLaunch = {
+		...entry,
+		instance_id: actorInstanceId,
+		persona_name: actorPersona,
+		attempt_id: actorAttemptId,
+	};
+	return { manifest, entry, actorEntry, actorInstanceId, actorPersona, actorAttemptId, node, dir, key, scoped };
 }
 
 /** Cheap discovery, not authority: only a candidate goes through full run and outcome verification. */
@@ -3945,11 +3969,17 @@ export function directionExhaustions(
 		if (!pathEntryExists(finalizePath(dir, loop.reviewer))) throw new Error(`Missing finalization evidence for ${loop.reviewer}`);
 		const key = finalization.attempt_id;
 		const attempt = attemptNumber(key);
+		const actor = entry.model_ladder?.length ? resolveLadderAttemptRecord(dir, manifest.task_id, entry.instance_id, attempt, true) : undefined;
+		const actorInst = actor?.instance_id ?? entry.instance_id;
+		const actorKey = actor?.key ?? key;
+		const actorEntry: AgentLaunch = actorInst !== entry.instance_id
+			? { ...entry, instance_id: actorInst, attempt_id: actorKey }
+			: entry;
 		const capacity = revisionCapacity(dir, manifest.task_id, manifest.review_plan!, loop, attempt, true);
-		const resultFile = resultPath(dir, key);
-		const dispositionFile = dispositionPath(dir, key);
-		const expected = { ...expectationFor(manifest, entry), attempt_id: key };
-		const outcome = readOutcomeClaimSafe(dir, cancelIdentity(manifest, entry, key), key);
+		const resultFile = resultPath(dir, actorKey);
+		const dispositionFile = dispositionPath(dir, actorKey);
+		const expected = { ...expectationFor(manifest, actorEntry), attempt_id: actorKey };
+		const outcome = readOutcomeClaimSafe(dir, cancelIdentity(manifest, actorEntry, actorKey), actorKey);
 		if (outcome.error) throw new Error(outcome.error);
 		const result = pathEntryExists(resultFile) ? parseCompletion(readRegularJsonNoSymlink(resultFile, "finalized review result"), expected).result : undefined;
 		const disposition = pathEntryExists(dispositionFile) ? parseDisposition(readRegularJsonNoSymlink(dispositionFile, "finalized review disposition"), expected) : undefined;
@@ -4002,13 +4032,13 @@ export function directionRouting(
 	dbPath: string,
 	evidence: ReturnType<typeof requestDecisionEvidence>,
 ): DirectionRoutingView {
-	const { manifest, entry, dir, key } = directionAttempt(deps, request, cwd, dbPath);
+	const { manifest, entry, actorEntry, dir, key } = directionAttempt(deps, request, cwd, dbPath);
 	verifyBoundReviewPlan(evidence.definition, manifest.review_plan, manifest.pane_manifest);
 	const loop = reviewLoopFor(manifest.review_plan, entry.instance_id);
 	if (loop?.reviewer !== entry.instance_id || !evidence.decision) throw new Error("Run decision does not match the bound definition");
 	const path = resultPath(dir, key);
 	const risk_lane = decisionAttemptRiskLane(manifest, entry, attemptNumber(key), !pathEntryExists(path));
-	const outcome = readOutcomeClaimSafe(dir, cancelIdentity(manifest, entry, key), key);
+	const outcome = readOutcomeClaimSafe(dir, cancelIdentity(manifest, actorEntry, key), key);
 	if (outcome.error) throw new Error(outcome.error);
 	if (!pathEntryExists(path)) {
 		if (outcome.claim?.outcome === "completed") throw new Error("Decision has a completion claim without its result");
@@ -4018,7 +4048,7 @@ export function directionRouting(
 		return { verdict: { state: "not_recorded" }, admissions: null, ...(revision ? { revision } : {}), ...(risk_lane ? { risk_lane } : {}) };
 	}
 	if (outcome.claim?.outcome !== "completed" || pathEntryExists(dispositionPath(dir, key))) throw new Error("Decision result lacks a matching completion claim or conflicts with termination evidence");
-	const completion = parseCompletion(readRegularJsonNoSymlink(path, "decision result"), { ...expectationFor(manifest, entry), attempt_id: key });
+	const completion = parseCompletion(readRegularJsonNoSymlink(path, "decision result"), { ...expectationFor(manifest, actorEntry), attempt_id: key });
 	const route = reviewVerdict(loop, completion.result);
 	if (!route) return { verdict: { state: "not_applicable" }, admissions: null, ...(risk_lane ? { risk_lane } : {}) };
 	const value = loop[route];
@@ -4063,26 +4093,36 @@ export function directionObservation(
 	dbPath: string,
 	receiver?: DirectionReceiver,
 ): "receiver_verified" | "unverified" | "result" | "cancelled" | "failed" {
-	const { manifest, entry, node, dir, key, scoped } = directionAttempt(deps, request, cwd, dbPath);
+	const { manifest, entry, actorEntry, actorInstanceId, actorAttemptId, node, dir, key, scoped } = directionAttempt(deps, request, cwd, dbPath);
 	const cancel = readRunCancelRecordSafe(dir, manifest.task_id);
-	const nodeCancel = readCancelRecordSafe(dir, cancelIdentity(manifest, entry));
+	const nodeCancel = readCancelRecordSafe(dir, cancelIdentity(manifest, actorEntry));
+	const rootCancel = actorInstanceId !== entry.instance_id ? readCancelRecordSafe(dir, cancelIdentity(manifest, entry)) : undefined;
+	const rootOperatorCancel = rootCancel?.record && rootCancel.record.cause !== "task_timeout" ? rootCancel.record : undefined;
 	const failed = readFailFast(dir, manifest.task_id, manifest.token);
-	const outcome = readOutcomeClaimSafe(dir, cancelIdentity(manifest, entry, scoped ? key : entry.attempt_id), key);
-	const error = cancel.error ?? nodeCancel.error ?? failed.error ?? outcome.error;
+	const outcome = readOutcomeClaimSafe(dir, cancelIdentity(manifest, actorEntry, scoped ? key : actorAttemptId), key);
+	const error = cancel.error ?? nodeCancel.error ?? rootCancel?.error ?? failed.error ?? outcome.error;
 	if (error) throw new Error(error);
 	const resultFile = resultPath(dir, key);
 	if (pathEntryExists(resultFile)) {
 		if (outcome.claim?.outcome === "cancelled" || pathEntryExists(dispositionPath(dir, key))) throw new Error("Original attempt has contradictory result and termination evidence");
-		const completion = parseCompletion(readRegularJsonNoSymlink(resultFile, "direction requester result"), { ...expectationFor(manifest, entry), attempt_id: scoped ? key : entry.attempt_id });
+		const completion = parseCompletion(readRegularJsonNoSymlink(resultFile, "direction requester result"), { ...expectationFor(manifest, actorEntry), attempt_id: scoped ? key : actorAttemptId });
 		return completion.result.status === "failure" ? "failed" : "result";
 	}
-	if (cancel.record || nodeCancel.record || failed.record || outcome.claim?.outcome === "cancelled" || node.cancelling || node.execution === "cancelled") return "cancelled";
+	if (cancel.record || nodeCancel.record || rootOperatorCancel || failed.record || outcome.claim?.outcome === "cancelled" || node.cancelling || node.execution === "cancelled") return "cancelled";
 	if (node.execution === "failed") return "failed";
 	if (outcome.claim || pathEntryExists(dispositionPath(dir, key))) throw new Error("Original attempt has terminal evidence without a result");
-	if (manifest.status !== "applied" || entry.status === "closed" || node.execution !== "running" || (scoped ? node.attempt_id !== key : node.instance_id !== key)) throw new Error(node.process_state === "exited" ? "Original requester exited" : "Original attempt is not running or its resource evidence changed");
+	let speakerMatches = scoped ? node.attempt_id === key : node.instance_id === key;
+	if (!scoped && !speakerMatches && actorInstanceId !== entry.instance_id) {
+		const speaker = resolveLadderNodeSpeaker(dir, manifest.task_id, entry.instance_id);
+		speakerMatches = speaker.state === "waiting" && speaker.active_instance_id === actorInstanceId;
+	}
+	if (manifest.status !== "applied" || (actorInstanceId === entry.instance_id && entry.status === "closed") || node.execution !== "running" || !speakerMatches) {
+		const actorProc = actorInstanceId === entry.instance_id ? node.process_state : processStateOfEntry(manifest, actorEntry);
+		throw new Error(actorProc === "exited" ? "Original requester exited" : "Original attempt is not running or its resource evidence changed");
+	}
 	if (!receiver) return "unverified";
-	const ready = parseWorkerReady(readRegularJsonNoSymlink(readyPath(dir, entry.instance_id), "direction requester readiness"));
-	if (ready.version !== 2 || receiver.instance_id !== entry.instance_id || receiver.run_token !== manifest.token || ready.token !== manifest.token || ready.task_id !== manifest.task_id || ready.instance_id !== entry.instance_id || ready.pid !== receiver.pid || ready.session_id !== receiver.session_id || ready.start_time !== receiver.start || ready.direction_incarnation !== receiver.incarnation) throw new Error("Original requester readiness identity is missing or changed");
+	const ready = parseWorkerReady(readRegularJsonNoSymlink(readyPath(dir, actorInstanceId), "direction requester readiness"));
+	if (ready.version !== 2 || receiver.instance_id !== actorInstanceId || receiver.run_token !== manifest.token || ready.token !== manifest.token || ready.task_id !== manifest.task_id || ready.instance_id !== actorInstanceId || ready.pid !== receiver.pid || ready.session_id !== receiver.session_id || ready.start_time !== receiver.start || ready.direction_incarnation !== receiver.incarnation) throw new Error("Original requester readiness identity is missing or changed");
 	const proc = directionProcess(receiver.pid);
 	if (proc.boot !== receiver.boot || proc.start !== receiver.start || ["Z", "X", "x"].includes(proc.state)) throw new Error("Original requester exited or its process identity changed");
 	return "receiver_verified";
@@ -4186,6 +4226,138 @@ export function observeLocalExecution(
 	});
 }
 
+function observeLadderSettlementAgents(
+	manifest: BootstrapManifest,
+): { extras: Array<SettlementInput["agents"][number]>; clearableOwnershipRoots: Set<string> } {
+	const extras: Array<SettlementInput["agents"][number]> = [];
+	const clearableOwnershipRoots = new Set<string>();
+	if (manifest.session_dir_removed) return { extras, clearableOwnershipRoots };
+	const hasReviewPlan = Boolean(manifest.review_plan);
+	const readReadyState = (instanceId: string): "alive" | "exited" | "unknown" => {
+		const rdyFile = readyPath(manifest.session_dir, instanceId);
+		if (!existsSync(rdyFile)) return "unknown";
+		try {
+			return processAlive(parseWorkerReady(readJson<unknown>(rdyFile))) ? "alive" : "exited";
+		} catch {
+			return "unknown";
+		}
+	};
+	const isProgressWorking = (instanceId: string): boolean => {
+		const progFile = join(manifest.session_dir, `${instanceId}.progress.json`);
+		if (!existsSync(progFile)) return false;
+		try {
+			const snap = readJson<ProgressSnapshot>(progFile);
+			return snap.token === manifest.token && snap.state === "working";
+		} catch {
+			return false;
+		}
+	};
+	const checkOwnership = (entry: AgentLaunch, instanceId: string, label: string, attemptId: string | undefined, ladderAllStopped: boolean): void => {
+		const ownFile = ownershipPath(manifest.session_dir, instanceId);
+		if (!existsSync(ownFile)) return;
+		try {
+			const expected = {
+				...expectationFor(manifest, entry),
+				instance_id: instanceId,
+				attempt_id: attemptId ?? (hasReviewPlan ? attemptKey(manifest.review_plan, instanceId, 1) : entry.attempt_id),
+			};
+			const own = parseOwnershipRecord(readJson<unknown>(ownFile), expected);
+			if (own.state === "admitted") {
+				if (ladderAllStopped) {
+					// Every agent of this ladder is positively stopped/absent with no working heartbeat or detach.
+					// Keep execution settlement "unknown" (never auto-settles), without blocking operator clearance.
+					extras.push({ node_id: label, resource: "planned", execution: "needs_attention", state: "error", process_state: "unknown" });
+				} else {
+					extras.push({ node_id: label, resource: "planned", execution: "waiting", state: "waiting", ownership_status: own.state });
+				}
+			}
+		} catch {
+			extras.push({ node_id: `${label} ownership`, resource: "planned", execution: "needs_attention", state: "error", process_state: "unknown" });
+		}
+	};
+	for (const entry of manifest.pane_manifest) {
+		if (!entry.model_ladder?.length) continue;
+		const hasFinal = existsSync(ladderFinalPath(manifest.session_dir, entry.instance_id));
+		const launchOwnerAlive = isLaunchOwnerAlive(manifest.session_dir, entry.instance_id);
+		if (launchOwnerAlive) {
+			extras.push({ node_id: `${entry.node_id} (launch owner)`, resource: "planned", execution: "running", state: "working", process_state: "alive" });
+		}
+		let chain: SuccessionRecord[];
+		try {
+			chain = readNodeSuccessions(manifest.session_dir, manifest.task_id, entry.instance_id);
+		} catch {
+			extras.push({ node_id: `${entry.node_id} (successions)`, resource: "planned", execution: "needs_attention", state: "error", process_state: "unknown" });
+			continue;
+		}
+		const rootProc = readReadyState(entry.instance_id);
+		const rootWorking = isProgressWorking(entry.instance_id);
+		const rootDetached = chain.length > 0 && detachedWithoutOutcome(manifest.session_dir, { instance_id: entry.instance_id });
+		const succStates = chain.map(succ => {
+			const succId = succ.successor_instance_id;
+			const succKey = successionOutcomeKey(succ, hasReviewPlan);
+			const succProc = readReadyState(succId);
+			const succWorking = isProgressWorking(succId);
+			const succDetached = detachedWithoutOutcome(manifest.session_dir, { instance_id: succId });
+			const succHasOutcome = existsSync(resultPath(manifest.session_dir, succKey)) || existsSync(dispositionPath(manifest.session_dir, succKey));
+			return { succ, succId, succKey, succProc, succWorking, succDetached, succHasOutcome };
+		});
+		const anyLiveOrRisk = launchOwnerAlive
+			|| rootProc === "alive"
+			|| (rootProc !== "exited" && rootWorking)
+			|| rootDetached
+			|| succStates.some(s => s.succProc === "alive" || (s.succProc !== "exited" && s.succWorking) || s.succDetached);
+		// Retained ownership on a ladder node stops being resume risk only when the root has positively exited
+		// and no agent of the ladder is alive, working without exit, detached, or launching.
+		const hasUncertainOrInterrupted = succStates.some(
+			s => s.succ.phase === "uncertain" || (!launchOwnerAlive && (s.succ.phase === "fencing_original" || s.succ.phase === "launching")),
+		);
+		const ladderAllStopped = !anyLiveOrRisk && rootProc === "exited" && (!hasFinal || hasUncertainOrInterrupted || succStates.length > 0);
+		if (ladderAllStopped && hasUncertainOrInterrupted) {
+			clearableOwnershipRoots.add(entry.instance_id);
+		}
+		if (!hasFinal) {
+			extras.push({ node_id: `${entry.node_id} (ladder)`, resource: "planned", execution: "waiting", state: "waiting", process_state: rootProc });
+		}
+		const rootLabel = `${entry.node_id} (${entry.instance_id})`;
+		if (chain.length > 0) {
+			if (rootDetached) {
+				extras.push({ node_id: rootLabel, resource: "planned", execution: "needs_attention", state: "error", detached_without_outcome: true });
+			}
+			checkOwnership(entry, entry.instance_id, rootLabel, undefined, ladderAllStopped && hasUncertainOrInterrupted);
+			const rootKey = hasReviewPlan ? attemptKey(manifest.review_plan, entry.instance_id, 1) : entry.instance_id;
+			const rootHasOutcome = existsSync(resultPath(manifest.session_dir, rootKey)) || existsSync(dispositionPath(manifest.session_dir, rootKey));
+			if (rootProc === "alive" && (rootWorking || (!rootHasOutcome && !hasFinal))) {
+				extras.push({ node_id: rootLabel, resource: "planned", execution: "running", state: "working", process_state: "alive" });
+			}
+		}
+		for (const { succ, succId, succProc, succWorking, succDetached, succHasOutcome } of succStates) {
+			const succLabel = `${entry.node_id} (${succId})`;
+			if (succ.phase === "uncertain") {
+				if (succProc === "alive") {
+					extras.push({ node_id: succLabel, resource: "planned", execution: "needs_attention", state: "error", process_state: "alive" });
+				} else if (succProc !== "exited" && succWorking) {
+					extras.push({ node_id: succLabel, resource: "planned", execution: "needs_attention", state: "error", process_state: "unknown", recent_working_heartbeat: true });
+				} else {
+					// Unknown liveness with no live process or working heartbeat: blocks auto-settlement without blocking operator clearance.
+					extras.push({ node_id: succLabel, resource: "planned", execution: "needs_attention", state: "error", process_state: "unknown" });
+				}
+			} else if (succ.phase === "committed" || succ.phase === "fencing_original" || succ.phase === "launching") {
+				const phaseProc = succ.phase === "committed" && succProc === "unknown" ? "exited" : succProc;
+				extras.push({ node_id: succLabel, resource: "planned", execution: "waiting", state: "waiting", process_state: phaseProc });
+			} else if (succ.phase === "admitted" && !hasFinal) {
+				extras.push({ node_id: succLabel, resource: "planned", execution: "running", state: "working", process_state: succProc });
+			} else if (succProc === "alive" && (succWorking || (!succHasOutcome && !hasFinal))) {
+				extras.push({ node_id: succLabel, resource: "planned", execution: "running", state: "working", process_state: "alive" });
+			}
+			if (succDetached) {
+				extras.push({ node_id: succLabel, resource: "planned", execution: "needs_attention", state: "error", detached_without_outcome: true });
+			}
+			checkOwnership(entry, succId, succLabel, hasReviewPlan ? attemptKey(manifest.review_plan, succId, 1) : succ.successor_attempt_id, ladderAllStopped && hasUncertainOrInterrupted);
+		}
+	}
+	return { extras, clearableOwnershipRoots };
+}
+
 /** Read-only settlement observations for a run; never resumes, repairs or cleans up. */
 export function settlementObservations(deps: ObservationDeps, taskId: string, cwd?: string): SettlementObservations {
 	let st: RunStatus;
@@ -4202,12 +4374,23 @@ export function settlementObservations(deps: ObservationDeps, taskId: string, cw
 		return { evidence_unreadable: true, cancellation: { intent: "unknown", error: reason }, resource_closure: { state: "unknown", recorded_closed: [], not_recorded_closed: [] }, execution_settlement: { state: "unknown", reason }, outcome: "incomplete", resume_risk: risk, attention: [] };
 	}
 	const cancel = st.manifest.session_dir_removed ? { error: "run session evidence is no longer present" } : readRunCancelRecordSafe(st.manifest.session_dir, taskId);
+	const { extras: ladderExtras, clearableOwnershipRoots } = observeLadderSettlementAgents(st.manifest);
 	return observeSettlement({
 		localExecution: observeLocalExecution(st.manifest, st),
 		manifestStatus: st.manifest.status,
 		sessionDirRemoved: Boolean(st.manifest.session_dir_removed),
 		cancel: { ...(cancel.record ? { record: cancel.record } : {}), ...(cancel.error ? { error: cancel.error } : {}) },
-		agents: st.agents.map(agent => ({ ...agent, detached_without_outcome: !st.manifest.session_dir_removed && !agent.result_status && detachedWithoutOutcome(st.manifest.session_dir, agent) })), outcome: st.outcome, pending: st.pending, workerErrors: st.worker_errors, deliveryErrors: st.delivery_errors,
+		agents: [
+			...st.agents.map(agent => ({
+				...agent,
+				...(clearableOwnershipRoots.has(agent.instance_id) && agent.ownership_status === "admitted"
+					? { ownership_status: undefined, process_state: "unknown" as const }
+					: {}),
+				detached_without_outcome: !st.manifest.session_dir_removed && !agent.result_status && detachedWithoutOutcome(st.manifest.session_dir, agent),
+			})),
+			...ladderExtras,
+		],
+		outcome: st.outcome, pending: st.pending, workerErrors: st.worker_errors, deliveryErrors: st.delivery_errors,
 	});
 }
 

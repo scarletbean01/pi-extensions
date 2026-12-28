@@ -117,6 +117,23 @@ export interface SuccessionAdapter {
 	resolvePreviousAttemptKey?: (manifest: BootstrapManifest, state: SuccessionStateView) => string;
 }
 
+export class SuccessionAuthorityError extends Error {
+	constructor(cause: unknown) {
+		super(errorMessage(cause), cause instanceof Error ? { cause } : undefined);
+		this.name = "SuccessionAuthorityError";
+	}
+}
+
+export function checkSuccessionAuthority(assertAuthority?: () => void): void {
+	if (!assertAuthority) return;
+	try {
+		assertAuthority();
+	} catch (error) {
+		if (error instanceof SuccessionAuthorityError) throw error;
+		throw new SuccessionAuthorityError(error);
+	}
+}
+
 export interface SuccessionRuntimeDeps {
 	store: { save(manifest: BootstrapManifest): void };
 	hostForManifest(manifest: BootstrapManifest): Host;
@@ -127,6 +144,8 @@ export interface SuccessionRuntimeDeps {
 	extensionDir?: string;
 	env?: NodeJS.ProcessEnv;
 	home?: string;
+	/** Optional factory managing-session authority check run before fencing and launching. */
+	assertAuthority?: () => void;
 }
 
 function readyTimeoutMsFor(manifest: BootstrapManifest, instanceId: string): number {
@@ -515,6 +534,7 @@ export async function advanceSuccession(
 	}
 
 	// Step 2: Fence previous agent.
+	checkSuccessionAuthority(deps.assertAuthority);
 	writeLaunchOwner(dir, state.rootInstanceId);
 	try {
 		adapter.update(manifest, { phase: "fencing_original" });
@@ -544,10 +564,35 @@ export async function advanceSuccession(
 			return;
 		}
 
+		// Step 3b: Preflight Host before final authority check and before marking "launching".
+		// If preflight fails, nothing was started — revert cleanly to "committed" and record the error
+		// without throwing so status reads continue reporting run state during a Host outage.
+		const host = deps.hostForManifest(manifest);
+		let preflight: Awaited<ReturnType<typeof host.preflight>>;
+		try {
+			preflight = await host.preflight(signal);
+		} catch (error) {
+			const note = `${labels.kindCap} launch waiting for Host preflight (${state.successorInstanceId}): ${errorMessage(error)}`;
+			try { adapter.update(manifest, { phase: "committed", error: note }); } catch { /* best effort */ }
+			manifest.cleanup_notes = manifest.cleanup_notes ?? [];
+			if (!manifest.cleanup_notes.includes(note)) {
+				manifest.cleanup_notes.push(note);
+				try { deps.store.save(manifest); } catch { /* best effort */ }
+			}
+			return;
+		}
+
+		// Re-check authority right before marking "launching" and starting Host launch with no await in between.
+		// No launch has begun yet, so revert cleanly to "committed" for the next authorized manager.
+		try {
+			checkSuccessionAuthority(deps.assertAuthority);
+		} catch (error) {
+			try { adapter.update(manifest, { phase: "committed" }); } catch { /* best effort */ }
+			throw error;
+		}
+
 		// Mark launching before Host start so any crash leaves the record uncertain instead of relaunching.
 		adapter.update(manifest, { phase: "launching" });
-		const host = deps.hostForManifest(manifest);
-		const preflight = await host.preflight(signal);
 		let handleStarted = false;
 		let launchedHandle: SuccessionHostHandles = {};
 		const closeAttemptedSuccessor = async (): Promise<boolean> => {
@@ -1091,6 +1136,7 @@ export function createNodeFailureAdapter(rootInstanceId: string, sequence: numbe
 				env: deps.env,
 				home: deps.home,
 				hostBackend: deps.hostBackendOf(manifest),
+				durable: Boolean(manifest.factory_managed),
 			});
 			return {
 				entry: prepared.entry,

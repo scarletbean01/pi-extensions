@@ -552,7 +552,7 @@ export function commitNodeSuccession(params: {
 
 const ALLOWED_SUCCESSION_TRANSITIONS: Record<SuccessionPhase, ReadonlySet<SuccessionPhase>> = {
 	committed: new Set(["committed", "fencing_original", "admitted", "failed", "uncertain"]),
-	fencing_original: new Set(["fencing_original", "launching", "failed", "uncertain"]),
+	fencing_original: new Set(["committed", "fencing_original", "launching", "failed", "uncertain"]),
 	launching: new Set(["launching", "admitted", "failed", "uncertain"]),
 	admitted: new Set(["admitted", "completed", "failed", "uncertain"]),
 	completed: new Set(["completed"]),

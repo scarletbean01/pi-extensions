@@ -1588,6 +1588,7 @@ test("every mutating factory operation is refused with a single-sentence 'this f
 		submit: () => f.open()({ action: "submit", factory_id: fac.factory_id, reference: "new-ref", brief: "Too late", authority: auth }),
 		launch: () => f.open()({ action: "launch", factory_id: fac.factory_id, authority: auth }),
 		retry_launch: () => f.open()({ action: "retry_launch", factory_id: fac.factory_id, input_id: sub.input_id, previous_attempt_id: "att-none", confirmed: true, authority: auth }),
+		advance_run: () => f.open()({ action: "advance_run", factory_id: fac.factory_id, authority: auth }),
 		cancel_run: () => f.open()({ action: "cancel_run", factory_id: fac.factory_id, input_id: sub.input_id, attempt_id: "att-none", task_id: "task-none", authority: auth, confirm: neverConfirm }),
 		settle_run: () => f.open()({ action: "settle_run", factory_id: fac.factory_id, authority: auth }),
 		clear_hold: () => f.open()({ action: "clear_hold", factory_id: fac.factory_id, input_id: sub.input_id, attempt_id: "att-none", task_id: "task-none", authority: auth, confirm: neverConfirmClearance }),

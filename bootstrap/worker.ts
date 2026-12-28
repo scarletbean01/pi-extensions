@@ -1,7 +1,7 @@
 /** Child-only extension: bind the exact persona, acknowledge readiness, and persist/route results. */
 import { attemptAuthorized, attemptKey, attemptNumber, claimLoopMemberSuccession, commitEscalation, deadLoopMembers, finalizeMemberAfterDecision, finalizeReview, isFallbackInstance, readEscalation, readFinalization, reserveRevision, revisionCapacity, revisionExhaustionReason, revisionSourceForAttempt, reviewLoopFor, reviewRoutes, reviewVerdict, settleReviewFailure, updateEscalation } from "./review-loop.ts";
 import { evaluateEscalationFailureOffer } from "./handoff.ts";
-import { successionGroupSettled, updateNodeSuccession } from "./succession-store.ts";
+import { readNodeSuccessions, successionGroupSettled, updateNodeSuccession } from "./succession-store.ts";
 import { collectLadderAttempts, evaluateBuilderRejectionStep, ladderFinalPath, loadLoopReviewHistory, loopAllowsStandingPartial, readNodeCancelCause, readRootWorkerConfigSafe, resolveLadderNodeSpeaker, workerLadderNextStep, writeBuilderLadderFinalFromReview, writeLadderFinal } from "./ladder-state.ts";
 import { resolveBuilderAttemptRecord, resolveLadderRootInstance } from "./ladder-speaker.ts";
 import { formatLadderAttemptHistory } from "./model-ladder.ts";
@@ -3553,6 +3553,39 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 				const partialWaitingForReview = Boolean(loop && ladderNextStep?.action === "finished" &&
 					ladderNextStep.final_outcome === "partial" && loopAllowsStandingPartial(config, loop));
 				const ladderRetainsHold = Boolean(ladderNextStep && (ladderNextStep.action === "fresh_same_rung" || ladderNextStep.action === "next_rung" || ladderNextStep.action === "persona_fallback" || ladderNextStep.action === "needs_attention"));
+				const releaseRetainedLadderOwnership = (rootId: string) => {
+					const releaseRetained = (instId: string, attId?: string) => {
+						if (instId === config.instance_id) return;
+						const ownFile = ownershipPath(config.session_dir, instId);
+						if (!existsSync(ownFile)) return;
+						try {
+							const existing = parseOwnershipRecord(readJson<unknown>(ownFile), {
+								run_id: config.task_id,
+								instance_id: instId,
+								node_id: config.node_id,
+								persona_name: config.persona_name,
+								attempt_id: config.review_plan ? attId : undefined,
+							});
+							if (existing.state === "released") return;
+							atomicJson(ownFile, ownershipRecord({
+								identity: existing.identity,
+								state: "released",
+								write_paths: existing.write_paths,
+								read_paths: existing.read_paths,
+								waiting_for: existing.waiting_for,
+								startup_seen: false,
+								admitted_at: existing.admitted_at,
+								released_at: new Date().toISOString(),
+							}));
+						} catch { /* leave unreadable or mismatched ownership untouched so it fails closed */ }
+					};
+					releaseRetained(rootId, config.review_plan ? `${rootId}.1` : undefined);
+					try {
+						for (const succ of readNodeSuccessions(config.session_dir, config.task_id, rootId)) {
+							releaseRetained(succ.successor_instance_id, config.review_plan ? `${succ.successor_instance_id}.1` : succ.successor_attempt_id);
+						}
+					} catch { /* ignore unreadable succession chain; settlement fails closed */ }
+				};
 				const persistLadderFinal = (step: Extract<NonNullable<typeof ladderNextStep>, { action: "finished" }>) => {
 					const rootInstanceId = config.succession?.root_instance_id ?? config.instance_id;
 					const lastAttemptNum = config.review_plan && config.attempt_id ? attemptNumber(config.attempt_id) : (config.succession?.sequence ?? 0) + 1;
@@ -3600,6 +3633,11 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 							finalized_at: new Date().toISOString(),
 						});
 					} catch { /* dispatcher can finalize if exclusive write raced */ }
+					// When a non-loop ladder successor finalizes the ladder, release retained holds on the root
+					// and every earlier successor (matching finalizeLadderNode in ladder-runner.ts).
+					if (!loop && config.succession) {
+						releaseRetainedLadderOwnership(rootInstanceId);
+					}
 				};
 				if ((!loop || isLoopBuilder) && ladderNextStep?.action === "finished" && !partialWaitingForReview) persistLadderFinal(ladderNextStep);
 				if (config.succession) {
@@ -3667,6 +3705,9 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 							updateEscalation(config.session_dir, config.task_id, loop, () => ({ phase: "failed", error: result.summary }));
 						}
 						settleReviewFailure(config, execution);
+						if (config.succession && ladderNextStep?.action === "finished" && readFinalization(config.session_dir, config.task_id, loop, loop.reviewer)) {
+							releaseRetainedLadderOwnership(config.succession.root_instance_id);
+						}
 					} else if (reviewer && !ladderRetainsHold) {
 						const escalationEligible = Boolean(verdict === "reject" && loop.fallback?.instance_id && attempt === loop.max_revisions + 1);
 						const activeEscForReview = loop.fallback?.instance_id ? readEscalation(config.session_dir, config.task_id, loop) : undefined;

@@ -33,10 +33,26 @@ import {
 	inboundEdgesOf, outboundEdgesOf, parseCompletion, parseDisposition, parseWorkerReady, processAlive, publishExclusive, readJson, readyPath, resultPath, withRunLock,
 	type AgentLaunch, type BootstrapManifest, type WorkerConfig,
 } from "./session-store.ts";
-import { commitNodeSuccessionWithHold } from "./succession.ts";
+import { checkSuccessionAuthority, commitNodeSuccessionWithHold, SuccessionAuthorityError } from "./succession.ts";
 import {
-	successorInstanceForAttempt, updateNodeSuccession, writeBoundSuccessionSpec,
+	readNodeSuccessions, successorInstanceForAttempt, updateNodeSuccession, writeBoundSuccessionSpec,
 } from "./succession-store.ts";
+
+/** Collect every successor instance from the node's succession chain so finalization releases all retained holds. */
+function collectAllSuccessorReleases(
+	manifest: BootstrapManifest,
+	rootInstanceId: string,
+	fallback?: { successor_instance_id: string; successor_attempt_id: string },
+): Array<{ instance_id: string; attempt_id: string }> {
+	try {
+		return readNodeSuccessions(manifest.session_dir, manifest.task_id, rootInstanceId)
+			.map(rec => ({ instance_id: rec.successor_instance_id, attempt_id: rec.successor_attempt_id }));
+	} catch {
+		return fallback
+			? [{ instance_id: fallback.successor_instance_id, attempt_id: fallback.successor_attempt_id }]
+			: [];
+	}
+}
 
 /** Release an admitted ownership record for a ladder root or successor once the ladder finishes. */
 function releaseOwnershipRecord(
@@ -78,6 +94,8 @@ export interface LadderAdvanceDeps {
 	dispatcher?: () => { session_id?: string; endpoint?: string; name?: string } | undefined;
 	env?: NodeJS.ProcessEnv;
 	signal?: AbortSignal;
+	/** Optional factory managing-session authority check run before each commit or finalization. */
+	assertAuthority?: () => void;
 }
 
 export interface PublishedLadderOffer {
@@ -359,9 +377,7 @@ export function finalizeCancelledLadderEntry(manifest: BootstrapManifest, entry:
 		: readNodeCancelCause(manifest.session_dir, manifest.task_id, entry.node_id, entry.persona_name, last.instance_id);
 	const hasReviewPlan = Boolean(manifest.review_plan);
 	const lastKey = hasReviewPlan && last.instance_id === entry.instance_id ? `${entry.instance_id}.1` : last.instance_id;
-	const succRelease = collected.attempts
-		.filter(a => a.instance_id !== entry.instance_id)
-		.map(a => ({ instance_id: a.instance_id, attempt_id: a.attempt_id }));
+	const succRelease = collectAllSuccessorReleases(manifest, entry.instance_id, collected.latest_succession);
 	clearLadderCommitError(manifest.session_dir, entry.instance_id);
 	finalizeLadderNode({
 		manifest,
@@ -432,6 +448,7 @@ export async function advanceModelLadders(
 			}
 		}
 		for (const { entry, startAttempt } of candidates) {
+			checkSuccessionAuthority(deps?.assertAuthority);
 			const ladder = entry.model_ladder;
 			if (!ladder?.length) continue;
 			if (existsSync(ladderFinalPath(manifest.session_dir, entry.instance_id))) continue;
@@ -461,9 +478,7 @@ export async function advanceModelLadders(
 
 			const last = collected.attempts[collected.attempts.length - 1]!;
 			const lastKey = hasReviewPlan ? last.attempt_id : last.instance_id;
-			const succRelease = collected.latest_succession
-				? [{ instance_id: collected.latest_succession.successor_instance_id, attempt_id: collected.latest_succession.successor_attempt_id }]
-				: [];
+			const succRelease = collectAllSuccessorReleases(manifest, entry.instance_id, collected.latest_succession);
 			const loop = manifest.review_plan ? reviewLoopFor(manifest.review_plan, entry.instance_id) : undefined;
 			const isFallbackRoot = Boolean(loop?.fallback?.instance_id === entry.instance_id);
 			const isLoopBuilder = Boolean(loop && (loop.target === entry.instance_id || isFallbackRoot));
@@ -1146,6 +1161,7 @@ export async function advanceModelLadders(
 			}
 
 			try {
+				checkSuccessionAuthority(deps?.assertAuthority);
 				const specs = readBoundLadderSpecs(manifest.session_dir, manifest.task_id, manifest.token, entry.instance_id);
 				const sequence = (collected.latest_succession?.sequence ?? 0) + 1;
 				// Non-builders retry the same iteration. A fresh instance makes the attempt ID unique
@@ -1186,6 +1202,7 @@ export async function advanceModelLadders(
 				clearLadderCommitError(manifest.session_dir, entry.instance_id);
 				committed++;
 			} catch (error) {
+				if (error instanceof SuccessionAuthorityError) throw error;
 				// If the succession record itself was already written before a later step threw (e.g. offer/hold),
 				// do not leave a bogus commit error blocking it.
 				if (!readLadderCommitError(manifest.session_dir, manifest.task_id, entry.instance_id)) {

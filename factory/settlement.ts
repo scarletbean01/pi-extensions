@@ -107,6 +107,22 @@ export type CancelRun = {
 	assertAuthority?: () => void;
 };
 
+export type AdvanceRun = {
+	action: "advance_run";
+	factory_id: string;
+	authority: ManagerAuthority;
+	assertAuthority?: () => void;
+	signal?: AbortSignal;
+};
+
+export type AdvanceRunResult = {
+	advanced: boolean;
+	committed: number;
+	finalized: number;
+	task_id?: string;
+	reason?: string;
+};
+
 export type SettleRun = {
 	action: "settle_run";
 	factory_id: string;
@@ -1559,6 +1575,100 @@ export async function clearHold(ctx: SettlementContext, request: ClearHold): Pro
 		if (inTx) { try { db.exec("ROLLBACK"); } catch { /* already finished */ } }
 		throw error;
 	} finally { db.close(); }
+}
+
+export async function advanceRun(ctx: SettlementContext, request: AdvanceRun): Promise<AdvanceRunResult> {
+	const { path, coordPath, bootstrap } = ctx;
+	if (!bootstrap.advanceFactoryRun) throw new Error("Factory run advancement runtime is unavailable");
+	const factoryId = validateToken(request.factory_id, "factory_id");
+	const verifyTarget = (expected?: { input_id: string; attempt_id: string; task_id: string; bound_version: string }, manifest?: { factory_managed?: FactoryManagedInfo; task_id: string; token: string }): StoredAttempt | undefined => {
+		request.assertAuthority?.();
+		const authority = requireAuthority(request.authority);
+		const db = openWritableWithCoord(path, coordPath);
+		try {
+			db.exec("BEGIN");
+			assertLaunchStorageSchema(db, "factory run advancement");
+			verifyCoordSchemaForRelease(db, coordPath);
+			const { manager } = requireVerifiedManager(db, factoryId, authority, {
+				assertAuthority: request.assertAuthority,
+				errorMessage: "Factory run advancement requires the current managing session authority",
+			});
+			// A stopped factory rejects new admissions and launch starts, never an already-released run.
+			const hold = selectFactoryHold(db, factoryId);
+			if (!hold || hold.state !== "released") {
+				if (expected) throw new Error("Advance target no longer holds released capacity");
+				db.exec("COMMIT");
+				return undefined;
+			}
+			const raw = db.prepare("SELECT * FROM factory_attempts WHERE attempt_id = ?").get(hold.attempt_id) as StoredAttempt | undefined;
+			if (!raw) throw new Error("Advance target attempt is missing");
+			const attempt = validateAttemptRow(raw);
+			if (attempt.factory_id !== factoryId || attempt.state !== "released" || attempt.release_authorized !== 1) {
+				throw new Error("Advance target identity or release eligibility changed");
+			}
+			if (expected && (
+				attempt.input_id !== expected.input_id
+				|| attempt.attempt_id !== expected.attempt_id
+				|| attempt.task_id !== expected.task_id
+				|| attempt.bound_version !== expected.bound_version
+			)) {
+				throw new Error("Advance target changed before step execution");
+			}
+			assertOwnsBothHolds(db, factoryId, attempt, path, "Advance target", { strictReleased: true });
+			const checkoutIdentity = resolveCheckoutIdentity(attempt.canonical_checkout);
+			if (checkoutIdentity.checkout_key !== attempt.checkout_key) {
+				throw new Error("Advance target physical checkout identity changed");
+			}
+			if (manifest) {
+				const meta = manifest.factory_managed;
+				if (
+					!meta
+					|| meta.factory_id !== factoryId
+					|| meta.input_id !== attempt.input_id
+					|| meta.attempt_id !== attempt.attempt_id
+					|| meta.bound_version !== attempt.bound_version
+					|| manifest.task_id !== attempt.task_id
+					|| meta.request_id !== attempt.request_id
+					|| meta.state_db_path !== realpathSync(path)
+					|| meta.coord_db_path !== realpathSync(coordPath)
+					|| !attempt.release_token_digest
+					|| digest(manifest.token) !== attempt.release_token_digest
+					|| (meta.canonical_checkout !== undefined && meta.canonical_checkout !== attempt.canonical_checkout)
+					|| (meta.checkout_key !== undefined && meta.checkout_key !== attempt.checkout_key)
+				) {
+					throw new Error("Advance target run/session binding changed before step execution");
+				}
+			}
+			request.assertAuthority?.();
+			if (!authorityMatches(manager, requireAuthority(request.authority))) {
+				throw new Error("Factory run advancement authority changed before step execution");
+			}
+			db.exec("COMMIT");
+			return attempt;
+		} catch (error) {
+			try { db.exec("ROLLBACK"); } catch { /* already finished */ }
+			throw error;
+		} finally {
+			db.close();
+		}
+	};
+	const attempt = verifyTarget();
+	if (!attempt) {
+		return { advanced: false, committed: 0, finalized: 0, reason: "No released run holds capacity" };
+	}
+	const expected = {
+		input_id: attempt.input_id,
+		attempt_id: attempt.attempt_id,
+		task_id: attempt.task_id,
+		bound_version: attempt.bound_version,
+	};
+	const result = await bootstrap.advanceFactoryRun(
+		attempt.task_id,
+		manifest => { verifyTarget(expected, manifest); },
+		attempt.canonical_checkout,
+		request.signal,
+	);
+	return { ...result, task_id: attempt.task_id };
 }
 
 export async function cancelRun(ctx: SettlementContext, request: CancelRun): Promise<CancelRunResult> {

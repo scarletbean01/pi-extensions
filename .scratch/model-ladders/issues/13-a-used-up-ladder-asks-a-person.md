@@ -16,3 +16,8 @@
 - [ ] A ladder cut short by the run-wide cap is treated as used up.
 - [ ] Queue, inspect, attention items and the viewer show the request like any other exhaustion request.
 - [ ] The docs that describe this behaviour are updated, and the deterministic and typecheck suites pass.
+
+## Notes
+
+- From ticket 12 review r1 (finding 5): a builder ladder (`cheap x1, strong x1`) used up by rejections in a factory currently gives a damaged exhaustion request in `directionExhaustions` (`bootstrap/observation.ts:3959-3961`): `"Unknown exhaustion cause for a2-review.2"`, because the ladder's finalization reason is not one of the two texts `directionExhaustions` accepts (`revisionExhaustionReason(loop, "loop_limit")` / `revisionExhaustionReason(loop, "run_budget")`). Handle ladder exhaustion reasons here.
+- From ticket 12 review r2 (finding 2): a factory review loop whose builder has `cheap x2, strong x1` with try 1 failing, try 2 rejected, and try 3 failing settles, but its exhaustion request is `uncertain` with `"Missing builder assignment for a2-review.2"` in `directionExhaustions`. Add a failure-reject-failure test when fixing exhaustion requests here.
