@@ -54,9 +54,9 @@ import {
 	type SteeringNoteRecord, type SteeringProjection, type SteeringRunContext,
 } from "./steering.ts";
 import { advanceAllSuccessions, needsAnySuccessionAdvance } from "./succession.ts";
-import { readNodeSuccessions } from "./succession-store.ts";
-import { advanceModelLadders } from "./ladder-runner.ts";
-import { needsAnyLadderAdvance } from "./ladder-state.ts";
+import { clearLaunchOwner, isLaunchOwnerAlive, readNodeSuccessions, successionOutcomeKey } from "./succession-store.ts";
+import { advanceModelLadders, finalizeCancelledLadderEntry } from "./ladder-runner.ts";
+import { collectLadderAttempts, needsAnyLadderAdvance, readLadderFinal, resolveLadderNodeSpeaker } from "./ladder-state.ts";
 import { contradictoryAdmissionReason, currentAttempt, handoffClaimPath, handoffOfferPath, markHandoffQueued, parseHandoffOffer, sendViaUnixComs } from "./handoff.ts";
 import { verifyManagedBoundReviewPlan } from "./factory-requests.ts";
 import { effectiveDependencyPolicy, decideAdmission, executionFromResult } from "./outcomes.ts";
@@ -528,6 +528,13 @@ export async function closeOwnedEntries(
 				manifest.cleanup_errors.push(`${succ.node_id} (${succ.successor_instance_id}): ${errorMessage(error)}`);
 			}
 		}
+		for (const entry of manifest.pane_manifest) {
+			if (subset && !selected.some(s => s.instance_id === entry.instance_id)) continue;
+			if (!entry.model_ladder?.length) continue;
+			if (!isLaunchOwnerAlive(manifest.session_dir, entry.instance_id)) {
+				clearLaunchOwner(manifest.session_dir, entry.instance_id);
+			}
+		}
 	}
 	const allClosed = manifest.pane_manifest.every(entry => entry.status === "closed" || entry.status === "planned");
 	if (!manifest.cleanup_errors.length) {
@@ -586,9 +593,10 @@ export function statusWithCleanup(
 		const loaded = deps.store.load(taskId, cwd, allowMissingSessionForVisibility);
 		if (allowMissingSessionForVisibility && loaded.session_dir_removed) return readStatusWithStandaloneRepair(deps, observeManifest(deps, loaded));
 		const manifest = reconcileRun(deps, loaded, true);
-		await advanceModelLadders(manifest);
-		await advanceAllSuccessions(successionDeps(deps), manifest, signal);
-		await advanceModelLadders(manifest);
+		const succDeps = successionDeps(deps);
+		await advanceModelLadders(manifest, succDeps);
+		await advanceAllSuccessions(succDeps, manifest, signal);
+		await advanceModelLadders(manifest, succDeps);
 		const status = readStatusWithStandaloneRepair(deps, manifest);
 		if (!evaluateAutomaticCleanup(deps, status).ready) return status;
 
@@ -929,14 +937,18 @@ export async function recover(
 			if (request.source !== undefined && new Set(atNewest.map(e => e.source.instance_id)).size > 1) {
 				throw new Error(`Ambiguous source ${request.source} for ${request.agent}; name an instance_id`);
 			}
-			const newest = atNewest[0];
+			const succMatches = matching.filter(e => e.succession !== undefined);
+			const newest = (request.source === undefined && succMatches.length) ? succMatches.at(-1)! : atNewest[0];
 			const host = deps.hostForManifest(manifest);
 			const paneWake = options.paneWake ?? (req => host.sendWakeUp(req));
-			return retryDelivery(manifest, newest.source, newest.destination, { ...options, paneWake, senderSession: options.senderSession ?? deps.dispatcher()?.session_id });
+			return retryDelivery(manifest, newest.source, newest.destination, { ...options, paneWake, senderSession: options.senderSession ?? deps.dispatcher()?.session_id }, newest.succession);
 		}
 
 		let edge = edges[0];
-		if (edges.length > 1) {
+		const successionEdges = edges.filter(e => e.succession !== undefined);
+		if (successionEdges.length && request.source === undefined) {
+			edge = successionEdges.at(-1)!;
+		} else if (edges.length > 1) {
 			if (request.source === undefined) {
 				const choices = edges.map(e => e.source.node_id).join(", ");
 				throw new Error(`${request.agent} is a join with multiple inbound edges (${choices}); pass source to name which inbound handoff to repair`);
@@ -958,7 +970,7 @@ export async function recover(
 		// The successor accepts a re-send only from the Coms session recorded for it, which is this dispatcher's own.
 		const host = deps.hostForManifest(manifest);
 		const paneWake = options.paneWake ?? (req => host.sendWakeUp(req));
-		return retryDelivery(manifest, edge.source, edge.destination, { ...options, paneWake, senderSession: options.senderSession ?? deps.dispatcher()?.session_id });
+		return retryDelivery(manifest, edge.source, edge.destination, { ...options, paneWake, senderSession: options.senderSession ?? deps.dispatcher()?.session_id }, edge.succession);
 	}, undefined, options.signal);
 }
 
@@ -1143,8 +1155,63 @@ export function persistPreReleaseCancel(
 	}
 }
 
+function activeLadderSuccessor(manifest: BootstrapManifest, entry: AgentLaunch): {
+	launch: AgentLaunch;
+	key: string;
+	record: ReturnType<typeof readNodeSuccessions>[number];
+} | undefined {
+	if (!entry.model_ladder?.length || manifest.session_dir_removed) return undefined;
+	const speaker = resolveLadderNodeSpeaker(manifest.session_dir, manifest.task_id, entry.instance_id);
+	if (speaker.state !== "waiting" || speaker.active_instance_id === entry.instance_id) return undefined;
+	const rec = speaker.chain.at(-1);
+	if (!rec || rec.successor_instance_id !== speaker.active_instance_id) return undefined;
+	const key = successionOutcomeKey(rec, Boolean(manifest.review_plan));
+	const launch: AgentLaunch = {
+		...entry,
+		instance_id: rec.successor_instance_id,
+		persona_name: rec.successor_persona,
+		attempt_id: rec.successor_attempt_id,
+		label: `${manifest.task_id}:${rec.successor_instance_id}`,
+		...(rec.tab_id !== undefined ? { tab_id: rec.tab_id } : { tab_id: undefined }),
+		...(rec.pane_id !== undefined ? { pane_id: rec.pane_id } : { pane_id: undefined }),
+		...(rec.terminal_id !== undefined ? { terminal_id: rec.terminal_id } : { terminal_id: undefined }),
+		...(rec.host_ref !== undefined ? { host_ref: rec.host_ref } : { host_ref: undefined }),
+		status: "ready",
+	};
+	return { launch, key, record: rec };
+}
+
 function validateForceCloseGrace(manifest: BootstrapManifest, selected: AgentLaunch[], available: boolean, nowMs: number, problems: Map<string, string>): void {
 	for (const entry of selected) {
+		const activeSucc = available ? activeLadderSuccessor(manifest, entry) : undefined;
+		if (activeSucc) {
+			const succKey = activeSucc.key;
+			const succExpected = { ...expectationFor(manifest, entry), instance_id: activeSucc.launch.instance_id, persona_name: activeSucc.launch.persona_name, attempt_id: activeSucc.launch.attempt_id };
+			if (!existsSync(resultPath(manifest.session_dir, succKey))) {
+				let skipSucc = false;
+				if (existsSync(dispositionPath(manifest.session_dir, succKey))) {
+					try {
+						const disp = parseDisposition(readJson<unknown>(dispositionPath(manifest.session_dir, succKey)), succExpected);
+						if (disp.state !== "cancelled" && disp.state !== "needs_attention") skipSucc = true;
+					} catch { /* fall through */ }
+				}
+				if (!skipSucc) {
+					const succCancel = readCancelRecordSafe(manifest.session_dir, cancelIdentity(manifest, activeSucc.launch));
+					if (succCancel.error) throw new Error(succCancel.error);
+					const rootCancel = readCancelRecordSafe(manifest.session_dir, cancelIdentity(manifest, entry));
+					if (rootCancel.error) throw new Error(rootCancel.error);
+					const cancelRec = succCancel.record ?? (rootCancel.record?.cause !== "task_timeout" ? rootCancel.record : undefined);
+					if (!cancelRec) {
+						throw new Error(`Cannot force-close ${nodeLabel(entry)}: cancellation must be requested first and the grace period must elapse`);
+					}
+					const remaining = graceRemainingMs(cancelRec, nowMs);
+					if (remaining > 0) {
+						throw new Error(`Cannot force-close ${nodeLabel(entry)} before the cancellation grace period elapses (${remaining}ms remaining)`);
+					}
+				}
+				continue;
+			}
+		}
 		const attempt = readAttemptForCancel(manifest, entry, problems);
 		if (!attempt) continue;
 		const { key, expected } = attempt;
@@ -1305,7 +1372,7 @@ async function propagateLoopBodyCancel(
 }
 
 async function cancelEntries(
-	deps: Pick<RepairCleanupDeps, "now" | "signalWorker" | "killProcessGroup">,
+	deps: Pick<RepairCleanupDeps, "now" | "signalWorker" | "killProcessGroup" | "hostForManifest">,
 	params: {
 		manifest: BootstrapManifest;
 		selected: AgentLaunch[];
@@ -1327,6 +1394,7 @@ async function cancelEntries(
 	const cancelling: CancelResult["cancelling"] = [];
 	const already_completed: string[] = [];
 	const already_settled: string[] = [];
+	const forceClosedSuccessors: string[] = [];
 	const cancelledOrCancellingInstances = new Set<string>();
 	const forceCloseTargets: AgentLaunch[] = [];
 
@@ -1380,6 +1448,170 @@ async function cancelEntries(
 		const attempt = readAttemptForCancel(manifest, entry, problems);
 		if (!attempt) continue;
 		const { key, attempt_id, current, expected } = attempt;
+		const isUnfinishedLadder = (entry: AgentLaunch): boolean => {
+			if (!available || !entry.model_ladder?.length) return false;
+			try {
+				if (readLadderFinal(manifest.session_dir, manifest.task_id, entry.instance_id)) return false;
+				const collected = collectLadderAttempts({
+					sessionDir: manifest.session_dir,
+					runId: manifest.task_id,
+					nodeId: entry.node_id,
+					personaName: entry.persona_name,
+					rootInstanceId: entry.instance_id,
+					ladder: entry.model_ladder,
+					hasReviewPlan: Boolean(manifest.review_plan),
+					version: manifest.version,
+				});
+				if (collected.root_blocked) return false;
+				const last = collected.attempts.at(-1);
+				return !last || last.outcome !== "successful";
+			} catch {
+				return false;
+			}
+		};
+		const cancelUnfinishedLadder = async (entry: AgentLaunch): Promise<void> => {
+			const cancelRecord = persistCancel(entry);
+			cancelledOrCancellingInstances.add(entry.instance_id);
+			const activeSucc = activeLadderSuccessor(manifest, entry);
+			if (!activeSucc) {
+				if (forceClose) {
+					if (entry.status !== "closed" && entry.status !== "planned") forceCloseTargets.push(entry);
+				} else {
+					await signalNode(deps, manifest, entry, cancelRecord);
+				}
+				cancelled.push(entry.node_id);
+				return;
+			}
+			const { launch: succLaunch, key: succKey, record: succRec } = activeSucc;
+			const succCancel = persistCancel(succLaunch);
+			const succHasResult = existsSync(resultPath(manifest.session_dir, succKey));
+			const succDispFile = dispositionPath(manifest.session_dir, succKey);
+			let succDisp: Disposition | undefined;
+			if (existsSync(succDispFile)) {
+				try {
+					succDisp = parseDisposition(readJson<unknown>(succDispFile), {
+						...expectationFor(manifest, entry),
+						instance_id: succLaunch.instance_id,
+						persona_name: succLaunch.persona_name,
+						attempt_id: succLaunch.attempt_id,
+					});
+				} catch { /* ignore unreadable disp */ }
+			}
+			const succWorking = isActivelyWorking(succLaunch, succKey);
+			if (forceClose) {
+				const hasHandle = Boolean(succRec.host_ref || succRec.tab_id || succRec.pane_id || succRec.terminal_id);
+				let closeError: string | undefined;
+				if (hasHandle) {
+					try {
+						await deps.hostForManifest(manifest).closeNode({
+							run_id: manifest.task_id,
+							node_id: succLaunch.node_id,
+							persona_name: succLaunch.persona_name,
+							kind: "agent",
+							instance_id: succLaunch.instance_id,
+							label: succLaunch.label,
+							tab_id: succRec.tab_id,
+							pane_id: succRec.pane_id,
+							terminal_id: succRec.terminal_id,
+							host_ref: succRec.host_ref,
+						});
+					} catch (error) {
+						closeError = `Failed to close successor ${succLaunch.instance_id}: ${errorMessage(error)}`;
+					}
+				}
+				const rdyFile = readyPath(manifest.session_dir, succLaunch.instance_id);
+				let stillAlive = false;
+				if (!closeError && existsSync(rdyFile)) {
+					// Wait up to 1s like fencePreviousAgent so a process exiting shortly after tab close is not marked stuck.
+					const waitEnd = Date.now() + 1000;
+					for (;;) {
+						try {
+							const ready = parseWorkerReady(readJson<unknown>(rdyFile));
+							if (!processAlive(ready)) { stillAlive = false; break; }
+							stillAlive = true;
+						} catch {
+							stillAlive = false;
+							break;
+						}
+						if (Date.now() >= waitEnd) break;
+						await delay(20);
+					}
+					if (stillAlive) closeError = `Successor ${succLaunch.instance_id} process is still alive after force-close`;
+				}
+				if (closeError) {
+					// Do NOT write a needs_attention disposition here: reconcileAdmittedNodeOutcome would latch
+					// the succession record to permanent "uncertain", blocking a subsequent successful force_close.
+					problems.set(succLaunch.instance_id, `${nodeLabel(entry)} (${succLaunch.instance_id}): ${closeError}`);
+					return;
+				}
+				if (forceClose && !hasHandle && succRec.phase === "uncertain") {
+					const prevId = succRec.predecessor_instance_id;
+					const prevChainRec = prevId === entry.instance_id
+						? undefined
+						: readNodeSuccessions(manifest.session_dir, manifest.task_id, entry.instance_id)
+							.find(r => r.successor_instance_id === prevId);
+					const prevHandle = prevId === entry.instance_id
+						? { tab_id: entry.tab_id, pane_id: entry.pane_id, terminal_id: entry.terminal_id, host_ref: entry.host_ref, label: entry.label, persona_name: entry.persona_name }
+						: prevChainRec
+							? { tab_id: prevChainRec.tab_id, pane_id: prevChainRec.pane_id, terminal_id: prevChainRec.terminal_id, host_ref: prevChainRec.host_ref, label: `${manifest.task_id}:${prevId}`, persona_name: prevChainRec.successor_persona }
+							: undefined;
+					if (prevHandle && (prevHandle.host_ref || prevHandle.tab_id || prevHandle.pane_id || prevHandle.terminal_id)) {
+						try {
+							await deps.hostForManifest(manifest).closeNode({
+								run_id: manifest.task_id,
+								node_id: entry.node_id,
+								persona_name: prevHandle.persona_name,
+								kind: "agent",
+								instance_id: prevId,
+								label: prevHandle.label,
+								tab_id: prevHandle.tab_id,
+								pane_id: prevHandle.pane_id,
+								terminal_id: prevHandle.terminal_id,
+								host_ref: prevHandle.host_ref,
+							});
+							forceClosedSuccessors.push(entry.node_id);
+						} catch (error) {
+							problems.set(prevId, `${nodeLabel(entry)} (${prevId}): Failed to close previous agent ${prevId}: ${errorMessage(error)}`);
+							return;
+						}
+					}
+					already_settled.push(entry.node_id);
+					return;
+				}
+				if (hasHandle) forceClosedSuccessors.push(entry.node_id);
+				if (!succHasResult && !succDisp) {
+					const forceReason = succWorking
+						? `${succCancel.reason} (force-closed after grace period; any in-flight tool side effects could not be undone)`
+						: `${succCancel.reason} (force-closed after grace period)`;
+					atomicJson(succDispFile, dispositionRecord({ ...succLaunch, task_id: manifest.task_id }, "cancelled", forceReason, [], nowIso));
+				}
+				cancelled.push(entry.node_id);
+				return;
+			}
+			await signalNode(deps, manifest, succLaunch, succCancel);
+			if (!succHasResult && !succDisp && (succWorking || params.workerAcknowledgesOnly)) {
+				const remaining = graceRemainingMs(succCancel, nowMs);
+				cancelling.push({
+					node_id: entry.node_id,
+					instance_id: succLaunch.instance_id,
+					grace_remaining_ms: remaining,
+					force_close_allowed: params.workerAcknowledgesOnly ? false : remaining === 0,
+					note: params.workerAcknowledgesOnly
+						? "Waiting for the active ladder agent to acknowledge cancellation. Force-close is refused for factory runs; if it never does, the hold needs operator clearance."
+						: "In-progress tool or model turn cannot be interrupted or undone by hooks; waiting to settle or force_close after grace period.",
+				});
+				return;
+			}
+			if (!succHasResult && !succDisp) {
+				atomicJson(succDispFile, dispositionRecord({ ...succLaunch, task_id: manifest.task_id }, "cancelled", succCancel.reason, [], nowIso));
+			}
+			cancelled.push(entry.node_id);
+		};
+		// Decide from the node's live state (active later ladder agent) BEFORE inspecting what attempt 1 left behind.
+		if (available && entry.model_ladder?.length && !reviewLoopFor(manifest.review_plan, entry.instance_id) && activeLadderSuccessor(manifest, entry) && isUnfinishedLadder(entry)) {
+			await cancelUnfinishedLadder(entry);
+			continue;
+		}
 		if (available && existsSync(resultPath(manifest.session_dir, key))) {
 			let completedResult: BootstrapResult | undefined;
 			try {
@@ -1388,6 +1620,10 @@ async function cancelEntries(
 			if (completedResult) {
 				const loop = reviewLoopFor(manifest.review_plan, entry.instance_id);
 				if (!loop) {
+					if (isUnfinishedLadder(entry)) {
+						await cancelUnfinishedLadder(entry);
+						continue;
+					}
 					already_completed.push(entry.node_id);
 					continue;
 				}
@@ -1535,6 +1771,10 @@ async function cancelEntries(
 			continue;
 		}
 		if (existingDisposition?.state === "cancelled" && !forceClose) {
+			if (isUnfinishedLadder(entry)) {
+				await cancelUnfinishedLadder(entry);
+				continue;
+			}
 			already_settled.push(entry.node_id);
 			cancelledOrCancellingInstances.add(entry.instance_id);
 			continue;
@@ -1655,7 +1895,7 @@ async function cancelEntries(
 		}
 	}
 
-	return { cancelled, cancelling, already_completed, already_settled, cancelledOrCancellingInstances, forceCloseTargets };
+	return { cancelled, cancelling, already_completed, already_settled, cancelledOrCancellingInstances, forceCloseTargets, forceClosedSuccessors };
 }
 
 function isTerminalForBlocking(manifest: BootstrapManifest, entry: AgentLaunch, problems: Map<string, string>): boolean {
@@ -1775,13 +2015,24 @@ async function cancelRun(
 			already_settled,
 			cancelledOrCancellingInstances,
 			forceCloseTargets,
+			forceClosedSuccessors,
 		} = await cancelEntries(deps, { manifest, selected, scope, reason, nowMs, nowIso, graceMs, available, released, forceClose: !!options.force_close, workerAcknowledgesOnly: !!factoryGate, problems });
 
-		let force_closed: string[] = [];
+		let force_closed: string[] = [...forceClosedSuccessors];
 		if (options.force_close && forceCloseTargets.length) {
 			const openTotal = manifest.pane_manifest.filter(entry => entry.status !== "closed" && entry.status !== "planned").length;
 			const subset = scope === "node" || forceCloseTargets.length < openTotal;
-			({ closed: force_closed } = await closeOwnedEntries(deps, manifest, forceCloseTargets, subset, options.signal));
+			const { closed } = await closeOwnedEntries(deps, manifest, forceCloseTargets, subset, options.signal);
+			for (const id of closed) if (!force_closed.includes(id)) force_closed.push(id);
+			// Finalize cancelled ladders ONLY after their terminal is proven closed, so a refused close
+			// keeps holds intact and remains retryable.
+			if (!manifest.session_dir_removed) {
+				for (const entry of forceCloseTargets) {
+					if (entry.status === "closed" && entry.model_ladder?.length && cancelled.includes(entry.node_id) && !reviewLoopFor(manifest.review_plan, entry.instance_id)) {
+						finalizeCancelledLadderEntry(manifest, entry);
+					}
+				}
+			}
 			deps.store.save(manifest);
 			// Re-check if any worker committed a result right as its resource closed.
 			for (const entry of forceCloseTargets) {
@@ -1789,7 +2040,9 @@ async function cancelRun(
 				if (!attempt) continue;
 				const { key } = attempt;
 				if (available && existsSync(resultPath(manifest.session_dir, key)) && !existsSync(dispositionPath(manifest.session_dir, key))) {
-					if (!already_completed.includes(entry.node_id)) already_completed.push(entry.node_id);
+					if (!(entry.model_ladder?.length && cancelled.includes(entry.node_id)) && !already_completed.includes(entry.node_id)) {
+						already_completed.push(entry.node_id);
+					}
 				}
 			}
 		}
@@ -1896,6 +2149,30 @@ export async function cleanup(
 		// A full cleanup ends the run: children still at the readiness barrier must exit. A subset close does not.
 		if (!subset && !manifest.session_dir_removed) atomicJson(join(manifest.session_dir, "abort.json"), { task_id: taskId, token: manifest.token, error: "Run cleaned up" });
 		await closeOwnedEntries(deps, manifest, selected, subset, signal);
+		if (!manifest.session_dir_removed) {
+			for (const entry of selected) {
+				if (entry.status !== "closed" || !entry.model_ladder?.length || reviewLoopFor(manifest.review_plan, entry.instance_id)) continue;
+				const activeSucc = activeLadderSuccessor(manifest, entry);
+				if (activeSucc && !manifest.cleanup_errors?.some(err => err.includes(activeSucc.launch.instance_id))) {
+					const rdyFile = readyPath(manifest.session_dir, activeSucc.launch.instance_id);
+					if (existsSync(rdyFile)) {
+						// Wait up to 1s like force-close so a late-exiting successor finalizes cleanly as cancelled.
+						const waitEnd = Date.now() + 1000;
+						for (;;) {
+							try {
+								const ready = parseWorkerReady(readJson<unknown>(rdyFile));
+								if (!processAlive(ready)) break;
+							} catch {
+								break;
+							}
+							if (Date.now() >= waitEnd) break;
+							await delay(20);
+						}
+					}
+				}
+				finalizeCancelledLadderEntry(manifest, entry);
+			}
+		}
 		if (manifest.status === "cleaned" && deleteSessionFiles && !manifest.session_dir_removed) {
 			deps.store.assertDirectory(manifest);
 			rmSync(manifest.session_dir, { recursive: true });
@@ -2048,12 +2325,20 @@ export function addSteeringNote(
 	if (!eligibility.steerable) {
 		throw new Error(eligibility.reason);
 	}
+	const speaker = entry.model_ladder?.length && !manifest.session_dir_removed
+		? resolveLadderNodeSpeaker(manifest.session_dir, manifest.task_id, entry.instance_id)
+		: { state: "not_ladder" as const };
+	const targetInstanceId = speaker.state === "waiting"
+		? speaker.active_instance_id
+		: speaker.state === "done"
+			? speaker.final.last_instance_id
+			: entry.instance_id;
 	const record = createSteeringNoteRecord({
 		sessionDir: manifest.session_dir,
 		taskId: manifest.task_id,
 		runToken: manifest.token,
 		nodeId: entry.node_id,
-		instanceId: entry.instance_id,
+		instanceId: targetInstanceId,
 		text,
 		durable: Boolean(manifest.factory_managed),
 	});
@@ -2165,16 +2450,29 @@ export function broadcastSteeringNote(
 		throw new Error(`Run "${taskId}" has no eligible Agent Nodes for steering${detail}`);
 	}
 
+	const resolveTargetInstance = (entry: AgentLaunch): string => {
+		if (!entry.model_ladder?.length || manifest.session_dir_removed) return entry.instance_id;
+		const speaker = resolveLadderNodeSpeaker(manifest.session_dir, manifest.task_id, entry.instance_id);
+		return speaker.state === "waiting"
+			? speaker.active_instance_id
+			: speaker.state === "done"
+				? speaker.final.last_instance_id
+				: entry.instance_id;
+	};
+	const targetEntries = eligible.map(item => ({
+		...item,
+		targetInstanceId: resolveTargetInstance(item.entry),
+	}));
 	const records = createSteeringNoteRecordsBatch({
 		sessionDir: manifest.session_dir,
 		taskId: manifest.task_id,
 		runToken: manifest.token,
-		targets: eligible.map(item => ({ nodeId: item.entry.node_id, instanceId: item.entry.instance_id })),
+		targets: targetEntries.map(item => ({ nodeId: item.entry.node_id, instanceId: item.targetInstanceId })),
 		text,
 		durable: Boolean(manifest.factory_managed),
 	});
 
-	const modeByInstance = new Map(eligible.map(item => [item.entry.instance_id, item.mode]));
+	const modeByInstance = new Map(targetEntries.map(item => [item.targetInstanceId, item.mode]));
 	const created = resolvePostWriteSteeringStatus(
 		deps,
 		taskId,

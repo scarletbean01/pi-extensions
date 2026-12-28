@@ -12,9 +12,12 @@ import { attemptKey, attemptNumber, blockedReviewForwardEdge, deadLoopMembers, r
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import {
-	currentAttempt, handoffClaimPath, handoffId, handoffNotification, handoffOfferPath, handoffRecoveryPath, handoffRejectionsPath, inputDigest, isLegacyClaim, offerHandoff, offerMismatch, parseHandoffClaim, parseHandoffOffer, parseHandoffRecovery, parseHandoffRejections, parseJoinHandoffClaim,
-	sendViaUnixComs, type HandoffClaim, type HandoffRecovery, type HandoffRetry,
+	currentAttempt, handoffClaimPath, handoffId, handoffNotification, handoffOfferPath, handoffRecoveryPath, handoffRejectionsPath, inputDigest, isLegacyClaim, nodeSuccessionNotification, offerHandoff, offerMismatch, parseHandoffClaim, parseHandoffOffer, parseHandoffRecovery, parseHandoffRejections, parseJoinHandoffClaim,
+	sendViaUnixComs, writeNodeSuccessionOffer, type HandoffClaim, type HandoffRecovery, type HandoffRetry,
 } from "./handoff.ts";
+import { resolveLadderNodeSpeaker, type LadderFinalRecord } from "./ladder-speaker.ts";
+import { readLadderCommitError } from "./ladder-state.ts";
+import { isLaunchOwnerAlive, latestNodeSuccession, successionOutcomeKey, type SuccessionRecord } from "./succession-store.ts";
 import {
 	atomicJson, dependencyPolicyOf, dispositionPath, errorMessage, expectationFor, nodeLabel, inboundEdgesOf, parseCompletion, parseDisposition, parseWorkerConfig, parseWorkerReady, processAlive, readJson, readyPath, resultPath,
 	type AgentLaunch, type BootstrapManifest, type Disposition, type WorkerCompletion, type WorkerConfig, type WorkerReady,
@@ -161,22 +164,192 @@ function destinationProblem(manifest: BootstrapManifest, destination: AgentLaunc
 	return undefined;
 }
 
+interface ResolvedSourceSpeaker {
+	state: "not_ladder" | "waiting" | "done";
+	instanceId: string;
+	attemptId?: string;
+	key: string;
+	expected: ReturnType<typeof expectationFor>;
+	final?: LadderFinalRecord;
+	chain?: SuccessionRecord[];
+}
+
+function resolveSourceSpeaker(manifest: BootstrapManifest, source: AgentLaunch): ResolvedSourceSpeaker {
+	const baseExpected = expectationFor(manifest, source);
+	const defaultKey = recordKey(manifest, source);
+	const speaker = resolveLadderNodeSpeaker(manifest.session_dir, manifest.task_id, source.instance_id);
+	if (speaker.state === "not_ladder") {
+		return { state: "not_ladder", instanceId: source.instance_id, attemptId: source.attempt_id, key: defaultKey, expected: baseExpected };
+	}
+	if (speaker.state === "waiting") {
+		return { state: "waiting", instanceId: speaker.active_instance_id, attemptId: speaker.active_attempt_id, key: defaultKey, expected: baseExpected, chain: speaker.chain };
+	}
+	const { final, chain } = speaker;
+	return {
+		state: "done",
+		instanceId: final.last_instance_id,
+		attemptId: final.last_attempt_id,
+		key: final.last_key,
+		expected: { ...baseExpected, instance_id: final.last_instance_id, attempt_id: final.last_attempt_id },
+		final,
+		chain,
+	};
+}
+
+/** Reconcile the durable records of a node-failure succession handoff (source is the committed SuccessionRecord). */
+export function assessNodeSuccessionHandoff(manifest: BootstrapManifest, rec: SuccessionRecord, now = Date.now()): HandoffAssessment {
+	const dir = manifest.session_dir;
+	const evidence: string[] = [];
+	const problems: string[] = [];
+	const hasReviewPlan = Boolean(manifest.review_plan);
+	const succKey = successionOutcomeKey(rec, hasReviewPlan);
+	const sourceEnd: RecoveryEnd = { node_id: rec.node_id, instance_id: rec.predecessor_instance_id, attempt_id: rec.predecessor_attempt_id };
+	const destEnd: RecoveryEnd = { node_id: rec.node_id, instance_id: rec.successor_instance_id, attempt_id: rec.successor_attempt_id };
+	const make = (stage: RecoveryStage, verdict: RecoveryVerdict, reason: string, nextSteps: string[], handoff_id?: string): HandoffAssessment =>
+		({ source: sourceEnd, destination: destEnd, ...(handoff_id ? { handoff_id } : {}), stage, verdict, reason, evidence, problems, next_steps: nextSteps });
+	const status = `bootstrap_status with wait_ms`;
+	const expectedDest = {
+		run_id: manifest.task_id,
+		node_id: rec.node_id,
+		persona_name: rec.successor_persona,
+		instance_id: rec.successor_instance_id,
+		attempt_id: rec.successor_attempt_id,
+		kind: "agent" as const,
+		version: manifest.version,
+	};
+	const offer = read(handoffOfferPath(dir, succKey, rec.predecessor_instance_id), parseHandoffOffer);
+	if (offer.state === "unreadable") problems.push(`succession handoff offer: ${offer.error}`);
+	const offeredId = offer.state === "ok" ? offer.value.handoff_id : rec.handoff_id;
+	const claim = read(handoffClaimPath(dir, succKey, rec.predecessor_instance_id), raw => parseHandoffClaim(raw, {
+		run_id: manifest.task_id,
+		source_instance_id: rec.predecessor_instance_id,
+		destination: { instance_id: rec.successor_instance_id, node_id: rec.node_id, attempt_id: rec.successor_attempt_id },
+	}));
+	const result = read(resultPath(dir, succKey), raw => parseCompletion(raw, expectedDest));
+	const disposition = read(dispositionPath(dir, succKey), raw => parseDisposition(raw, expectedDest));
+	const ready = read(readyPath(dir, rec.successor_instance_id), parseWorkerReady);
+	const config = read(join(dir, `${rec.successor_instance_id}.config.json`), parseWorkerConfig);
+	const recovery = read(handoffRecoveryPath(dir, succKey, rec.predecessor_instance_id), parseHandoffRecovery);
+
+	if (result.state === "ok") {
+		evidence.push(`${rec.successor_instance_id} already recorded a result (${result.value.result.status})`);
+		return make("completed", "none", `${rec.successor_instance_id} already finished: its result stands and nothing is delivered again`, [`Nothing to recover. Continue with ${status}.`], offeredId);
+	}
+	if (result.state === "unreadable") {
+		problems.push(`${rec.successor_instance_id}'s result is unusable: ${result.error}`);
+		return make("execution_without_receipt", "needs_attention", `${rec.successor_instance_id} has an unreadable result file; nothing is delivered or replayed`, [`Inspect ${rec.successor_instance_id} before deciding on a new run.`], offeredId);
+	}
+	if (claim.state === "unreadable") {
+		problems.push(`succession handoff acceptance receipt: ${claim.error}`);
+		return make("receipt_unreadable", "needs_attention", `the acceptance receipt for ${rec.successor_instance_id} cannot be read; nothing is delivered or replayed`, [`Inspect ${rec.successor_instance_id} before deciding on a new run.`], offeredId);
+	}
+	if (claim.state === "ok") {
+		const alive = ready.state === "ok" && processAlive(ready.value);
+		evidence.push(`${rec.successor_instance_id} accepted succession handoff ${rec.handoff_id}; worker process is ${alive ? "alive" : "gone"}`);
+		return alive && disposition.state === "missing"
+			? make("accepted_running", "wait", `${rec.successor_instance_id} already accepted the succession handoff and is working on it`, [`Wait with ${status}.`], offeredId)
+			: make("claimed_unfinished", "needs_attention", `${rec.successor_instance_id} accepted succession handoff ${rec.handoff_id} and no result was recorded; nothing is replayed`, [`Inspect ${rec.successor_instance_id} before deciding on a new run.`], offeredId);
+	}
+	if (disposition.state === "ok") {
+		evidence.push(`${rec.successor_instance_id} was recorded as ${disposition.value.state}: ${disposition.value.reason}`);
+		return disposition.value.state === "needs_attention"
+			? make("destination_ended", "needs_attention", `${rec.successor_instance_id} ended without accepting the succession handoff (${disposition.value.reason})`, [`Inspect ${rec.successor_instance_id}, then bootstrap_cleanup.`], offeredId)
+			: make("destination_ended", "none", `${rec.successor_instance_id} never executed (${disposition.value.state}), so there is no delivery to repair`, [`Nothing to recover. Continue with ${status}.`], offeredId);
+	}
+	if (disposition.state === "unreadable") {
+		problems.push(`${rec.successor_instance_id}'s disposition is unusable: ${disposition.error}`);
+		return make("destination_ended", "needs_attention", `${rec.successor_instance_id}'s disposition cannot be read; nothing is delivered`, [`Inspect ${rec.successor_instance_id} before deciding on a new run.`], offeredId);
+	}
+	if (rec.phase === "uncertain") {
+		return make("destination_unavailable", "needs_attention", rec.error ?? `Succession ${rec.successor_instance_id} is uncertain; nothing is delivered or replayed`, [`Inspect ${rec.successor_instance_id} before deciding on a new run.`], offeredId);
+	}
+	if (rec.phase === "failed" || rec.phase === "completed") {
+		return make("destination_ended", "none", `Succession ${rec.successor_instance_id} already settled (${rec.phase})`, [`Nothing to recover. Continue with ${status}.`], offeredId);
+	}
+	const runCancel = readRunCancelRecordSafe(dir, manifest.task_id);
+	if (runCancel.record) return make("destination_ended", "none", `the run was cancelled (${runCancel.record.reason}), so there is no delivery to repair`, [`Nothing to recover.`], offeredId);
+	const rootCancel = readCancelRecordSafe(dir, { run_id: manifest.task_id, node_id: rec.node_id, persona_name: rec.predecessor_persona, instance_id: rec.root_instance_id });
+	if (rootCancel.record && rootCancel.record.cause !== "task_timeout") {
+		return make("destination_ended", "none", `${rec.node_id} was cancelled (${rootCancel.record.reason}), so there is no delivery to repair`, [`Nothing to recover.`], offeredId);
+	}
+	const succCancel = readCancelRecordSafe(dir, { run_id: manifest.task_id, node_id: rec.node_id, persona_name: rec.successor_persona, instance_id: rec.successor_instance_id });
+	if (succCancel.record && succCancel.record.cause !== "task_timeout") {
+		return make("destination_ended", "none", `${rec.successor_instance_id} was cancelled (${succCancel.record.reason}), so there is no delivery to repair`, [`Nothing to recover.`], offeredId);
+	}
+	if (offer.state === "unreadable") return make("incompatible_plan", "needs_attention", `the succession handoff offer for ${rec.successor_instance_id} is unreadable`, [`Do not edit it.`], offeredId);
+	if (offer.state === "ok" && (offer.value.handoff_id !== rec.handoff_id || offer.value.input_digest !== rec.input_digest)) {
+		problems.push(`succession offer disagrees with committed record ${rec.handoff_id}`);
+		return make("incompatible_plan", "needs_attention", `the succession offer disagrees with committed record ${rec.handoff_id}; nothing is re-sent`, [`Inspect the offer and succession record.`], offeredId);
+	}
+	const errFile = join(dir, `${succKey}.error.json`);
+	if (existsSync(errFile)) {
+		return make("destination_unavailable", "needs_attention", `${rec.successor_instance_id} recorded an error before claiming the succession handoff`, [`Inspect ${rec.successor_instance_id}.`], offeredId);
+	}
+	if (ready.state !== "ok" || !processAlive(ready.value) || ready.value.task_id !== manifest.task_id || ready.value.token !== manifest.token || ready.value.instance_id !== rec.successor_instance_id) {
+		const ownerAlive = isLaunchOwnerAlive(dir, rec.root_instance_id);
+		if (ready.state === "missing" && (rec.phase === "committed" || ((rec.phase === "fencing_original" || rec.phase === "launching") && ownerAlive))) {
+			return make("awaiting_destination", "wait", `${rec.successor_instance_id} is still starting (${rec.phase}); waiting for readiness`, [`Wait with ${status}.`], offeredId);
+		}
+		return make("destination_unavailable", "needs_attention", `${rec.successor_instance_id} is not live and ready to receive the succession handoff`, [`Wait with ${status} if it is still launching, or inspect ${rec.successor_instance_id}.`], offeredId);
+	}
+	if (config.state !== "ok") {
+		return make("destination_unavailable", "needs_attention", `${rec.successor_instance_id}'s configuration is unusable`, [`Inspect ${rec.successor_instance_id}.`], offeredId);
+	}
+	if (recovery.state === "unreadable") {
+		return make("incompatible_plan", "needs_attention", `the dispatcher's redelivery record for ${rec.successor_instance_id} is unreadable`, [`Do not edit it.`], offeredId);
+	}
+	if (recovery.state === "ok") {
+		const r = recovery.value;
+		if (r.handoff_id !== rec.handoff_id || r.input_digest !== rec.input_digest || r.destination !== rec.successor_instance_id) {
+			return make("incompatible_plan", "needs_attention", `the redelivery record for ${rec.successor_instance_id} does not match succession ${rec.handoff_id}`, [`Inspect the redelivery record.`], offeredId);
+		}
+		const attempts = r.retries.filter(retry => retry.transport !== "in_progress");
+		const sent = attempts.filter(retry => retry.transport === "pending" || retry.transport === "acknowledged" || retry.transport === "pane_fallback");
+		const last = sent.at(-1);
+		const age = last ? now - Date.parse(last.acknowledged_at ?? last.at) : Infinity;
+		if (last && age < RETRY_WINDOW_MS) {
+			return make("awaiting_destination", "wait", `the succession handoff was already re-sent (${Math.max(0, Math.round(age / 1000))}s ago); waiting for ${rec.successor_instance_id} to claim it`, [`Wait with ${status}.`], offeredId);
+		}
+		if (attempts.length >= MAX_RETRIES) {
+			return make("retries_exhausted", "needs_attention", `the dispatcher tried ${attempts.length} times to re-send the succession handoff and ${rec.successor_instance_id} never claimed it`, [`Inspect ${rec.successor_instance_id}.`], offeredId);
+		}
+	}
+	evidence.push(`${rec.successor_instance_id} has not claimed succession handoff ${rec.handoff_id}, and its worker is live and ready`);
+	return make("deliverable", "retry_delivery", `${rec.node_id} committed succession ${rec.handoff_id} and ${rec.successor_instance_id} never claimed the offer`, [`bootstrap_recover with action retry_delivery and agent ${rec.node_id} re-sends the same succession offer without using up a try.`], offeredId);
+}
+
 /** Reconcile the durable records of the handoff from `source` into `destination`. Never writes and never throws for a bad record. */
-export function assessHandoff(manifest: BootstrapManifest, source: AgentLaunch, destination: AgentLaunch, now = Date.now()): HandoffAssessment {
+export function assessHandoff(manifest: BootstrapManifest, source: AgentLaunch, destination: AgentLaunch, now = Date.now(), succession?: SuccessionRecord): HandoffAssessment {
+	if (succession) return assessNodeSuccessionHandoff(manifest, succession, now);
 	const dir = manifest.session_dir;
 	const evidence: string[] = [];
 	const problems: string[] = [];
 	const src = source.node_id;
-	const sourceKey = recordKey(manifest, source);
+	const srcSpeaker = resolveSourceSpeaker(manifest, source);
+	const sourceKey = srcSpeaker.key;
 	const destinationKey = recordKey(manifest, destination);
 	const dst = destination.node_id;
 	const make = (stage: RecoveryStage, verdict: RecoveryVerdict, reason: string, nextSteps: string[], handoff_id?: string): HandoffAssessment =>
 		({ source: end(source, !!manifest.review_plan), destination: end(destination, !!manifest.review_plan), ...(handoff_id ? { handoff_id } : {}), stage, verdict, reason, evidence, problems, next_steps: nextSteps });
 	const status = `bootstrap_status with wait_ms`;
 
+	if (srcSpeaker.state === "waiting") {
+		const commitErr = readLadderCommitError(dir, manifest.task_id, source.instance_id);
+		if (commitErr) {
+			problems.push(commitErr.error);
+			return make("source_unfinished", "needs_attention", commitErr.error, [`Inspect ${src} before deciding on a new run.`]);
+		}
+		const uncertain = srcSpeaker.chain?.find(r => r.phase === "uncertain");
+		if (uncertain) {
+			const msg = uncertain.error ?? `Succession ${uncertain.successor_instance_id} is uncertain`;
+			return make("source_unfinished", "needs_attention", msg, [`Inspect ${src} before deciding on a new run.`]);
+		}
+		return make("source_unfinished", "wait", `${src}'s model ladder has not finished yet`, [`Wait with ${status}.`]);
+	}
+
 	// 1. What the source saved: nothing can be delivered without a trustworthy saved result (attempt_id mismatch is handled as incompatible_plan below).
-	const sourceResult = read(resultPath(dir, recordKey(manifest, source)), raw => parseCompletion(raw, { ...expectationFor(manifest, source), attempt_id: manifest.review_plan ? source.attempt_id : undefined }));
-	const sourceDisposition = read(dispositionPath(dir, sourceKey), raw => parseDisposition(raw, expectationFor(manifest, source)));
+	const sourceResult = read(resultPath(dir, sourceKey), raw => parseCompletion(raw, { ...srcSpeaker.expected, attempt_id: manifest.review_plan || srcSpeaker.state === "done" ? srcSpeaker.attemptId : undefined }));
+	const sourceDisposition = read(dispositionPath(dir, sourceKey), raw => parseDisposition(raw, srcSpeaker.expected));
 	const sourceLoop = manifest.review_plan ? reviewLoopFor(manifest.review_plan, source.instance_id) : undefined;
 	const sourceIsForwardReviewer = !!sourceLoop && sourceLoop.reviewer === source.instance_id &&
 		!sourceLoop.members.includes(destination.instance_id) && sourceLoop.fallback?.instance_id !== destination.instance_id;
@@ -317,7 +490,7 @@ export function assessHandoff(manifest: BootstrapManifest, source: AgentLaunch, 
 		return make("source_result_unusable", "needs_attention", msg, [`Inspect ${src}'s saved result before deciding on a new run.`], id);
 	}
 	if (manifest.review_plan) {
-		const sourceConfig = read(join(dir, `${source.instance_id}.config.json`), parseWorkerConfig);
+		const sourceConfig = read(join(dir, `${srcSpeaker.instanceId}.config.json`), parseWorkerConfig);
 		if (sourceConfig.state === "unreadable") {
 			const msg = `${src}'s worker configuration is unusable (${sourceConfig.error})`;
 			problems.push(msg);
@@ -419,8 +592,8 @@ export function assessHandoff(manifest: BootstrapManifest, source: AgentLaunch, 
 			: destination.attempt_id !== undefined && recorded.attempt_id !== (manifest.review_plan ? inputKey(manifest, destination) : destination.attempt_id) ? `${dst}'s saved task input is for attempt ${recorded.attempt_id}, but the plan now says ${destination.attempt_id}` : undefined;
 		if (changed) { problems.push(changed); return make("incompatible_plan", "needs_attention", `the plan changed since this handoff was prepared (${changed}); it is not re-sent`, [`A changed plan needs a new run (new request_id). Nothing was altered.`], offeredId); }
 	}
-	if (source.attempt_id !== undefined && completion.identity && completion.identity.attempt_id !== source.attempt_id) {
-		const changed = `${src}'s saved result is for attempt ${completion.identity.attempt_id}, but the plan now says ${source.attempt_id}`;
+	if (srcSpeaker.attemptId !== undefined && completion.identity && completion.identity.attempt_id !== srcSpeaker.attemptId) {
+		const changed = `${src}'s saved result is for attempt ${completion.identity.attempt_id}, but the plan now says ${srcSpeaker.attemptId}`;
 		problems.push(changed);
 		return make("incompatible_plan", "needs_attention", `the plan changed since this handoff was prepared (${changed}); it is not re-sent`, [`A changed plan needs a new run (new request_id). Nothing was altered.`], offeredId);
 	}
@@ -524,8 +697,17 @@ export function assessHandoff(manifest: BootstrapManifest, source: AgentLaunch, 
 					return make("incompatible_plan", "needs_attention", problem, [`Inspect ${sibLaunch.node_id}'s saved records before retrying delivery.`], id);
 				}
 			}
-			const sibKey = attemptKey(manifest.review_plan, sibId, sibAttempt?.number);
-			const expected = { ...expectationFor(manifest, sibLaunch), ...(manifest.review_plan ? { attempt_id: sibKey } : {}) };
+			const sibSpeaker = resolveLadderNodeSpeaker(dir, manifest.task_id, sibId);
+			if (sibSpeaker.state === "waiting") {
+				waitingFor.push(sibLaunch.node_id);
+				continue;
+			}
+			const sibKey = sibSpeaker.state === "done"
+				? sibSpeaker.final.last_key
+				: attemptKey(manifest.review_plan, sibId, sibAttempt?.number);
+			const expected = sibSpeaker.state === "done"
+				? { ...expectationFor(manifest, sibLaunch), instance_id: sibSpeaker.final.last_instance_id, attempt_id: sibSpeaker.final.last_attempt_id }
+				: { ...expectationFor(manifest, sibLaunch), ...(manifest.review_plan ? { attempt_id: sibKey } : {}) };
 			const siblingResult = read(resultPath(dir, sibKey), raw => parseCompletion(raw, expected));
 			if (siblingResult.state === "ok") {
 				if (siblingResult.value.result.status !== "failure"
@@ -551,7 +733,7 @@ export function assessHandoff(manifest: BootstrapManifest, source: AgentLaunch, 
 			return make("awaiting_destination", "wait", `${dst} is awaiting other inbound edges (${waitingFor.join(", ")})`, [`Wait with ${status}.`], id);
 		}
 	}
-	const sourceAttemptId = completion.identity?.attempt_id ?? source.attempt_id;
+	const sourceAttemptId = completion.identity?.attempt_id ?? srcSpeaker.attemptId;
 	const destAttemptId = manifest.review_plan || input.state !== "ok" ? destination.attempt_id : input.value.identity.attempt_id;
 	const expectedHandoffId = sourceAttemptId && destAttemptId
 		? handoffId({ run_id: manifest.task_id, source_attempt_id: sourceAttemptId, destination_node_id: destination.node_id, destination_attempt_id: destAttemptId, input_digest: digest })
@@ -765,22 +947,58 @@ function reviewEdges(manifest: BootstrapManifest, destinations: AgentLaunch[], p
 	return edges;
 }
 
+export interface ChainEdge {
+	source: AgentLaunch;
+	destination: AgentLaunch;
+	succession?: SuccessionRecord;
+}
+
 /** The chain edges a request is about: one destination's inbound handoff, or every edge. */
-export function chainEdges(manifest: BootstrapManifest, destinations: AgentLaunch[], problems = new Map<string, string>()): Array<{ source: AgentLaunch; destination: AgentLaunch }> {
-	if (manifest.review_plan) return reviewEdges(manifest, destinations, problems);
-	return destinations.flatMap(destination =>
-		inboundEdgesOf(destination)
-			.map(sourceId => manifest.pane_manifest.find(entry => entry.instance_id === sourceId))
-			.filter((source): source is AgentLaunch => source !== undefined)
-			.map(source => ({ source, destination }))
-	);
+export function chainEdges(manifest: BootstrapManifest, destinations: AgentLaunch[], problems = new Map<string, string>()): ChainEdge[] {
+	const edges: ChainEdge[] = manifest.review_plan
+		? reviewEdges(manifest, destinations, problems)
+		: destinations.flatMap(destination =>
+			inboundEdgesOf(destination)
+				.map(sourceId => manifest.pane_manifest.find(entry => entry.instance_id === sourceId))
+				.filter((source): source is AgentLaunch => source !== undefined)
+				.map(source => ({ source, destination }))
+		);
+	if (!manifest.session_dir_removed) {
+		for (const dest of destinations) {
+			if (!dest.model_ladder?.length) continue;
+			try {
+				const latest = latestNodeSuccession(manifest.session_dir, manifest.task_id, dest.instance_id);
+				if (!latest) continue;
+				edges.push({
+					source: {
+						...dest,
+						instance_id: latest.predecessor_instance_id,
+						persona_name: latest.predecessor_persona,
+						attempt_id: latest.predecessor_attempt_id,
+						label: `${manifest.task_id}:${latest.predecessor_instance_id}`,
+					},
+					destination: {
+						...dest,
+						instance_id: latest.successor_instance_id,
+						persona_name: latest.successor_persona,
+						attempt_id: latest.successor_attempt_id,
+						label: `${manifest.task_id}:${latest.successor_instance_id}`,
+					},
+					succession: latest,
+				});
+			} catch (error) {
+				problems.set(dest.instance_id, `${nodeLabel(dest)}: ${errorMessage(error)}`);
+			}
+		}
+	}
+	return edges;
 }
 
 const nextStepsOf = (assessments: HandoffAssessment[]) => [...new Set(assessments.flatMap(assessment => assessment.next_steps))];
 
 export function inspectRun(manifest: BootstrapManifest, destinations: AgentLaunch[], now = Date.now(), boundPlanError?: string): RecoveryReport {
 	const problems = new Map<string, string>();
-	let assessments = chainEdges(manifest, destinations, problems).map(({ source, destination }) => assessHandoff(manifest, source, destination, now));
+	let assessments = chainEdges(manifest, destinations, problems).map(({ source, destination, succession }) => assessHandoff(manifest, source, destination, now, succession));
 	if (boundPlanError) {
 		problems.set("__bound_plan__", boundPlanError);
 		assessments = assessments.map(assessment => assessment.verdict === "retry_delivery"
@@ -798,56 +1016,34 @@ export function inspectRun(manifest: BootstrapManifest, destinations: AgentLaunc
 	return { task_id: manifest.task_id, action: "inspect", assessments, ...(problems.size ? { record_errors: [...problems.values()] } : {}), ...(closed ? { closed } : {}), next_steps: nextStepsOf(assessments) };
 }
 
-/**
- * Re-send the same logical handoff to a destination that demonstrably never claimed it. The caller holds the run lock, so this cannot interleave with a
- * launch or cleanup. The original result is never rewritten; the offer is only ever created (when the source exited before recording it), never replaced;
- * the redelivery is recorded BEFORE the wake-up is sent, because that record is what lets the destination accept the dispatcher as a sender.
- */
-export async function retryDelivery(manifest: BootstrapManifest, source: AgentLaunch, destination: AgentLaunch, deps: RecoveryDeps): Promise<RecoveryReport> {
+/** Shared send-and-record step for both normal handoff redelivery and node-failure succession offer redelivery. */
+async function sendAndRecordRecoveryWake(params: {
+	manifest: BootstrapManifest;
+	deps: RecoveryDeps;
+	offer: { handoff_id: string; input_digest: string };
+	existingOffer: boolean;
+	recoveryFile: string;
+	existingRecovery?: HandoffRecovery;
+	sourceInstance: string;
+	destInstance: string;
+	destAttemptId: string;
+	destNodeId: string;
+	destConfig: WorkerConfig;
+	caps: ReturnType<typeof resolveRunnerCapabilities>;
+	direct: boolean;
+	senderSession: string;
+	prompt: string;
+	sourceScope: string;
+	now: () => number;
+}): Promise<{ delivery: RecoveryDelivery; comsError?: string; paneResult?: PaneWakeResult; retry: HandoffRetry }> {
+	const {
+		manifest, deps, offer, existingOffer, recoveryFile, existingRecovery,
+		sourceInstance, destInstance, destAttemptId, destConfig, caps, direct,
+		senderSession, prompt, sourceScope, now,
+	} = params;
 	const dir = manifest.session_dir;
-	const now = deps.now ?? Date.now;
-	const closed = runClosedReason(manifest);
-	const before = assessHandoff(manifest, source, destination, now());
-	const refuse = (why: string): RecoveryReport => ({ task_id: manifest.task_id, action: "retry_delivery", assessments: [before], refused: why, next_steps: before.verdict === "retry_delivery" ? [] : before.next_steps });
-	if (closed) return refuse(`${closed}; recovery is not attempted for a closed run. Nothing was sent`);
-	if (before.verdict !== "retry_delivery") return refuse(`${before.reason}. Nothing was sent`);
-	const destinationConfig = parseWorkerConfig(readJson<unknown>(join(dir, `${destination.instance_id}.config.json`)));
-	if (!destinationConfig.handoff_protocol) return refuse(`${destination.node_id} was launched before durable handoffs: it cannot verify a redelivery from the dispatcher, so only its own predecessor can notify it. Nothing was sent`);
-	const caps = (deps.resolveCapabilities ?? resolveRunnerCapabilities)(destinationConfig);
-	const direct = caps?.direct_coms_handoff && (!deps.senderSession || !deps.wake);
-	if (!direct && !deps.senderSession) return refuse("the dispatcher has no Coms identity in this session, so the successor could not verify a message from it (load Coms in this session). Nothing was sent");
-	if (!direct && !deps.wake) return refuse("no way to attempt a Coms wake-up from this session (Coms is not available). Nothing was sent");
-	const senderSession = deps.senderSession ?? `bootstrap-dispatcher-${manifest.task_id}`;
-	let sourceConfig = parseWorkerConfig(readJson<unknown>(join(dir, `${source.instance_id}.config.json`)));
-	if (manifest.review_plan) {
-		const mLoop = reviewLoopFor(manifest.review_plan, source.instance_id);
-		const sLoop = reviewLoopFor(sourceConfig.review_plan, source.instance_id);
-		if (Boolean(mLoop?.structured_review) !== Boolean(sLoop?.structured_review)) {
-			return refuse(`Source worker configuration for ${source.node_id} conflicts with the bound review policy. Nothing was sent`);
-		}
-		sourceConfig = { ...sourceConfig, attempt_id: source.attempt_id };
-	}
-	const resultFile = resultPath(dir, recordKey(manifest, source));
-	const completion = parseCompletion(readJson<unknown>(resultFile), expectationFor(manifest, source));
-	const sourceScope = scopeFor(manifest, source.instance_id);
-	const existing = existsSync(handoffOfferPath(dir, recordKey(manifest, destination), sourceScope));
-	const recoveryFile = handoffRecoveryPath(dir, recordKey(manifest, destination), sourceScope);
-	const destInput = parseTaskInput(readJson<unknown>(taskInputPath(dir, inputKey(manifest, destination))), { run_id: manifest.task_id, instance_id: destination.instance_id });
-	const expectedId = handoffId({
-		run_id: manifest.task_id,
-		source_attempt_id: sourceConfig.attempt_id!,
-		destination_node_id: destInput.identity.node_id,
-		destination_attempt_id: (manifest.review_plan ? destination.attempt_id : destInput.identity.attempt_id)!,
-		input_digest: inputDigest(completion.result),
-	});
-	const existingRecovery = existsSync(recoveryFile) ? parseHandoffRecovery(readJson<unknown>(recoveryFile)) : undefined;
-	if (existingRecovery && existingRecovery.handoff_id !== expectedId) {
-		throw new Error(`Recovery was recorded for handoff ${existingRecovery.handoff_id}, but this handoff is ${expectedId}; it was left untouched`);
-	}
-	// The same logical handoff: derived from the run, the source attempt, the destination and the exact saved input. Creating it never overwrites one.
-	const offer = offerHandoff(sourceConfig, completion, resultFile, undefined, "dispatcher", destination.instance_id, sourceScope, attemptNumber(destination.attempt_id));
 	const record: HandoffRecovery = existingRecovery
-		?? { version: 1, run_id: manifest.task_id, handoff_id: offer.handoff_id, input_digest: offer.input_digest, source: source.instance_id, destination: destination.instance_id, retries: [] };
+		?? { version: 1, run_id: manifest.task_id, handoff_id: offer.handoff_id, input_digest: offer.input_digest, source: sourceInstance, destination: destInstance, retries: [] };
 	const previous = record.retries.at(-1);
 	const retry = previous?.transport === "in_progress" && previous.sender_session === senderSession
 		? previous
@@ -858,15 +1054,14 @@ export async function retryDelivery(manifest: BootstrapManifest, source: AgentLa
 	delete retry.acknowledged_at;
 	delete retry.error;
 	atomicJson(recoveryFile, record);
-	const ready = parseWorkerReady(readJson<unknown>(readyPath(dir, destination.instance_id)));
+	const ready = parseWorkerReady(readJson<unknown>(readyPath(dir, destInstance)));
 	let comsError: string | undefined;
 	let paneResult: PaneWakeResult | undefined;
 	let fallbackAttempted = false;
 	try {
-		const prompt = handoffNotification(sourceConfig, offer, resultFile, completion.result.status === "failure");
 		if (direct) {
 			const sent = await sendViaUnixComs({
-				comsDir: destinationConfig.coms_dir, comsProject: destinationConfig.coms_project,
+				comsDir: destConfig.coms_dir, comsProject: destConfig.coms_project,
 				senderSessionId: senderSession, senderEndpoint: "", senderName: "bootstrap-dispatcher",
 				senderCwd: manifest.project_cwd, targetSessionOrInstance: ready.session_id,
 				targetEndpoint: ready.endpoint, prompt, signal: deps.signal,
@@ -875,22 +1070,23 @@ export async function retryDelivery(manifest: BootstrapManifest, source: AgentLa
 		} else {
 			await deps.wake!(ready.session_id, prompt, deps.signal);
 		}
-		retry.transport = "acknowledged"; retry.acknowledged_at = new Date(now()).toISOString();
+		retry.transport = "acknowledged";
+		retry.acknowledged_at = new Date(now()).toISOString();
 	} catch (error) {
 		comsError = errorMessage(error);
 		if (isComsFallbackEligibleError(comsError)) {
 			fallbackAttempted = true;
 			if (!supportsPaneWake(caps)) {
-				paneResult = { outcome: "skipped", reason: `${destinationConfig.kind ?? "agent"} node destination ${destination.instance_id} does not support PTY pane wake-up` };
+				paneResult = { outcome: "skipped", reason: `${destConfig.kind ?? "agent"} node destination ${destInstance} does not support PTY pane wake-up` };
 			} else {
 				const wakePane = deps.paneWake ?? tryPaneWake;
 				try {
 					paneResult = await wakePane({
 						sessionDir: dir,
-						destinationAttempt: manifest.review_plan ? destination.attempt_id ?? destInput.identity.attempt_id : destInput.identity.attempt_id,
-						destinationInstance: destination.instance_id,
+						destinationAttempt: destAttemptId,
+						destinationInstance: destInstance,
 						handoffId: offer.handoff_id,
-						sourceInstance: source.instance_id,
+						sourceInstance: sourceScope,
 						topology: manifest.topology,
 						...(manifest.review_plan ? { reviewPlan: manifest.review_plan } : {}),
 						resolveCapabilities: deps.resolveCapabilities,
@@ -909,11 +1105,11 @@ export async function retryDelivery(manifest: BootstrapManifest, source: AgentLa
 				retry.error = `Coms failed (${comsError}); pane fallback failed: ${paneResult.reason}`;
 			}
 		} else {
-			retry.transport = "failed"; retry.error = comsError;
+			retry.transport = "failed";
+			retry.error = comsError;
 		}
 	}
 	atomicJson(recoveryFile, record);
-	const after = assessHandoff(manifest, source, destination, now());
 	const delivery: RecoveryDelivery = {
 		handoff_id: offer.handoff_id,
 		attempt: retry.seq,
@@ -922,21 +1118,155 @@ export async function retryDelivery(manifest: BootstrapManifest, source: AgentLa
 		...(comsError ? { coms_error: comsError } : {}),
 		...(fallbackAttempted ? { fallback_attempted: true } : {}),
 		...(paneResult?.outcome === "failed" && /in progress or interrupted/i.test(paneResult.reason) ? { retryable: true } : {}),
-		offer: existing ? "existing" : "recorded_by_dispatcher",
+		offer: existingOffer ? "existing" : "recorded_by_dispatcher",
 	};
+	return { delivery, comsError, paneResult, retry };
+}
+
+function deliveryNextSteps(params: {
+	delivery: RecoveryDelivery;
+	handoffId: string;
+	destLabel: string;
+	comsError?: string;
+	paneResult?: PaneWakeResult;
+	retryError?: string;
+}): string[] {
+	const { delivery, handoffId: hid, destLabel, comsError, paneResult, retryError } = params;
+	if (delivery.transport === "acknowledged") {
+		return [`Delivery of handoff ${hid} was re-sent (Coms acknowledged it: that is not acceptance). Wait with bootstrap_status wait_ms and look for the handoff to show accepted on ${destLabel}.`];
+	}
+	if (delivery.transport === "pane_fallback") {
+		return [`Coms failed (${comsError}); pane fallback sent the wake-up for handoff ${hid}. A wake-up is not acceptance; check bootstrap_status wait_ms for ${destLabel} to claim it.`];
+	}
+	if (delivery.transport === "skipped") {
+		return [`Coms failed (${comsError}); pane fallback was skipped: ${paneResult?.outcome === "skipped" ? paneResult.reason : "no reason recorded"}. The fallback did not claim the handoff. Inspect bootstrap_status, then retry_delivery if the destination and pane are available.`];
+	}
+	if (delivery.retryable) {
+		return [`The pane wake-up is in progress or may have been interrupted (${retryError}); this failure is retryable and does not consume the redelivery attempt limit. Let the current pane call settle, then retry bootstrap_recover with action retry_delivery for ${destLabel}.`];
+	}
+	if (delivery.fallback_attempted) {
+		return [`Re-sending failed (${retryError}). The pane fallback did not confirm delivery. Inspect bootstrap_status, then retry_delivery once the destination can be reached.`];
+	}
+	return [`Coms redelivery failed (${comsError}); this failure is not eligible for pane fallback. Inspect bootstrap_status and retry_delivery only after resolving the Coms refusal.`];
+}
+
+async function retryNodeSuccessionDelivery(manifest: BootstrapManifest, rec: SuccessionRecord, deps: RecoveryDeps): Promise<RecoveryReport> {
+	const dir = manifest.session_dir;
+	const now = deps.now ?? Date.now;
+	const closed = runClosedReason(manifest);
+	const before = assessNodeSuccessionHandoff(manifest, rec, now());
+	const refuse = (why: string): RecoveryReport => ({ task_id: manifest.task_id, action: "retry_delivery", assessments: [before], refused: why, next_steps: before.verdict === "retry_delivery" ? [] : before.next_steps });
+	if (closed) return refuse(`${closed}; recovery is not attempted for a closed run. Nothing was sent`);
+	if (before.verdict !== "retry_delivery") return refuse(`${before.reason}. Nothing was sent`);
+	const succKey = successionOutcomeKey(rec, Boolean(manifest.review_plan));
+	const destinationConfig = parseWorkerConfig(readJson<unknown>(join(dir, `${rec.successor_instance_id}.config.json`)));
+	const caps = (deps.resolveCapabilities ?? resolveRunnerCapabilities)(destinationConfig);
+	const direct = Boolean(caps?.direct_coms_handoff && (!deps.senderSession || !deps.wake));
+	if (!direct && !deps.senderSession) return refuse("the dispatcher has no Coms identity in this session, so the successor could not verify a message from it (load Coms in this session). Nothing was sent");
+	if (!direct && !deps.wake) return refuse("no way to attempt a Coms wake-up from this session (Coms is not available). Nothing was sent");
+	const senderSession = deps.senderSession ?? `bootstrap-dispatcher-${manifest.task_id}`;
+	const offerPath = handoffOfferPath(dir, succKey, rec.predecessor_instance_id);
+	const existing = existsSync(offerPath);
+	const offer = writeNodeSuccessionOffer(dir, Boolean(manifest.review_plan), rec, new Date(now()).toISOString());
+	const recoveryFile = handoffRecoveryPath(dir, succKey, rec.predecessor_instance_id);
+	const existingRecovery = existsSync(recoveryFile) ? parseHandoffRecovery(readJson<unknown>(recoveryFile)) : undefined;
+	const prompt = nodeSuccessionNotification(manifest.token, manifest.task_id, offer);
+	const { delivery, comsError, paneResult, retry } = await sendAndRecordRecoveryWake({
+		manifest, deps, offer, existingOffer: existing, recoveryFile, existingRecovery,
+		sourceInstance: rec.predecessor_instance_id,
+		destInstance: rec.successor_instance_id,
+		destAttemptId: rec.successor_attempt_id,
+		destNodeId: rec.node_id,
+		destConfig: destinationConfig,
+		caps, direct: Boolean(direct), senderSession, prompt,
+		sourceScope: rec.predecessor_instance_id,
+		now,
+	});
+	const after = assessNodeSuccessionHandoff(manifest, rec, now());
+	return {
+		task_id: manifest.task_id,
+		action: "retry_delivery",
+		assessments: [after],
+		delivery,
+		next_steps: deliveryNextSteps({
+			delivery, handoffId: offer.handoff_id, destLabel: rec.successor_instance_id,
+			comsError, paneResult, retryError: retry.error,
+		}),
+	};
+}
+
+/**
+ * Re-send the same logical handoff to a destination that demonstrably never claimed it. The caller holds the run lock, so this cannot interleave with a
+ * launch or cleanup. The original result is never rewritten; the offer is only ever created (when the source exited before recording it), never replaced;
+ * the redelivery is recorded BEFORE the wake-up is sent, because that record is what lets the destination accept the dispatcher as a sender.
+ */
+export async function retryDelivery(manifest: BootstrapManifest, source: AgentLaunch, destination: AgentLaunch, deps: RecoveryDeps, succession?: SuccessionRecord): Promise<RecoveryReport> {
+	if (succession) return retryNodeSuccessionDelivery(manifest, succession, deps);
+	const dir = manifest.session_dir;
+	const now = deps.now ?? Date.now;
+	const closed = runClosedReason(manifest);
+	const before = assessHandoff(manifest, source, destination, now());
+	const refuse = (why: string): RecoveryReport => ({ task_id: manifest.task_id, action: "retry_delivery", assessments: [before], refused: why, next_steps: before.verdict === "retry_delivery" ? [] : before.next_steps });
+	if (closed) return refuse(`${closed}; recovery is not attempted for a closed run. Nothing was sent`);
+	if (before.verdict !== "retry_delivery") return refuse(`${before.reason}. Nothing was sent`);
+	const srcSpeaker = resolveSourceSpeaker(manifest, source);
+	const destinationConfig = parseWorkerConfig(readJson<unknown>(join(dir, `${destination.instance_id}.config.json`)));
+	if (!destinationConfig.handoff_protocol) return refuse(`${destination.node_id} was launched before durable handoffs: it cannot verify a redelivery from the dispatcher, so only its own predecessor can notify it. Nothing was sent`);
+	const caps = (deps.resolveCapabilities ?? resolveRunnerCapabilities)(destinationConfig);
+	const direct = caps?.direct_coms_handoff && (!deps.senderSession || !deps.wake);
+	if (!direct && !deps.senderSession) return refuse("the dispatcher has no Coms identity in this session, so the successor could not verify a message from it (load Coms in this session). Nothing was sent");
+	if (!direct && !deps.wake) return refuse("no way to attempt a Coms wake-up from this session (Coms is not available). Nothing was sent");
+	const senderSession = deps.senderSession ?? `bootstrap-dispatcher-${manifest.task_id}`;
+	let sourceConfig = parseWorkerConfig(readJson<unknown>(join(dir, `${srcSpeaker.instanceId}.config.json`)));
+	if (srcSpeaker.state === "done") {
+		sourceConfig = { ...sourceConfig, instance_id: source.instance_id, attempt_id: srcSpeaker.attemptId };
+	}
+	if (manifest.review_plan) {
+		const mLoop = reviewLoopFor(manifest.review_plan, source.instance_id);
+		const sLoop = reviewLoopFor(sourceConfig.review_plan, source.instance_id);
+		if (Boolean(mLoop?.structured_review) !== Boolean(sLoop?.structured_review)) {
+			return refuse(`Source worker configuration for ${source.node_id} conflicts with the bound review policy. Nothing was sent`);
+		}
+		sourceConfig = { ...sourceConfig, attempt_id: srcSpeaker.attemptId ?? source.attempt_id };
+	}
+	const resultFile = resultPath(dir, srcSpeaker.key);
+	const completion = parseCompletion(readJson<unknown>(resultFile), srcSpeaker.expected);
+	const sourceScope = scopeFor(manifest, source.instance_id);
+	const existing = existsSync(handoffOfferPath(dir, recordKey(manifest, destination), sourceScope));
+	const recoveryFile = handoffRecoveryPath(dir, recordKey(manifest, destination), sourceScope);
+	const destInput = parseTaskInput(readJson<unknown>(taskInputPath(dir, inputKey(manifest, destination))), { run_id: manifest.task_id, instance_id: destination.instance_id });
+	const expectedId = handoffId({
+		run_id: manifest.task_id,
+		source_attempt_id: sourceConfig.attempt_id!,
+		destination_node_id: destInput.identity.node_id,
+		destination_attempt_id: (manifest.review_plan ? destination.attempt_id : destInput.identity.attempt_id)!,
+		input_digest: inputDigest(completion.result),
+	});
+	const existingRecovery = existsSync(recoveryFile) ? parseHandoffRecovery(readJson<unknown>(recoveryFile)) : undefined;
+	if (existingRecovery && existingRecovery.handoff_id !== expectedId) {
+		throw new Error(`Recovery was recorded for handoff ${existingRecovery.handoff_id}, but this handoff is ${expectedId}; it was left untouched`);
+	}
+	// The same logical handoff: derived from the run, the source attempt, the destination and the exact saved input. Creating it never overwrites one.
+	const offer = offerHandoff(sourceConfig, completion, resultFile, undefined, "dispatcher", destination.instance_id, sourceScope, attemptNumber(destination.attempt_id));
+	const prompt = handoffNotification(sourceConfig, offer, resultFile, completion.result.status === "failure");
+	const { delivery, comsError, paneResult, retry } = await sendAndRecordRecoveryWake({
+		manifest, deps, offer, existingOffer: existing, recoveryFile, existingRecovery,
+		sourceInstance: source.instance_id,
+		destInstance: destination.instance_id,
+		destAttemptId: manifest.review_plan ? destination.attempt_id ?? destInput.identity.attempt_id : destInput.identity.attempt_id,
+		destNodeId: destination.node_id,
+		destConfig: destinationConfig,
+		caps, direct: Boolean(direct), senderSession, prompt,
+		sourceScope: source.instance_id,
+		now,
+	});
+	const after = assessHandoff(manifest, source, destination, now());
 	return {
 		task_id: manifest.task_id, action: "retry_delivery", assessments: [after], delivery,
-		next_steps: delivery.transport === "acknowledged"
-			? [`Delivery of handoff ${offer.handoff_id} was re-sent (Coms acknowledged it: that is not acceptance). Wait with bootstrap_status wait_ms and look for the handoff to show accepted on ${destination.node_id}.`]
-			: delivery.transport === "pane_fallback"
-				? [`Coms failed (${comsError}); pane fallback sent the wake-up for handoff ${offer.handoff_id}. A wake-up is not acceptance; check bootstrap_status wait_ms for ${destination.node_id} to claim it.`]
-				: delivery.transport === "skipped"
-					? [`Coms failed (${comsError}); pane fallback was skipped: ${paneResult?.outcome === "skipped" ? paneResult.reason : "no reason recorded"}. The fallback did not claim the handoff. Inspect bootstrap_status, then retry_delivery if the destination and pane are available.`]
-				: delivery.retryable
-						? [`The pane wake-up is in progress or may have been interrupted (${retry.error}); this failure is retryable and does not consume the redelivery attempt limit. Let the current pane call settle, then retry bootstrap_recover with action retry_delivery for ${destination.node_id}.`]
-						: delivery.fallback_attempted
-							? [`Re-sending failed (${retry.error}). The pane fallback did not confirm delivery. Inspect bootstrap_status, then retry_delivery once the destination can be reached.`]
-							: [`Coms redelivery failed (${comsError}); this failure is not eligible for pane fallback. Inspect bootstrap_status and retry_delivery only after resolving the Coms refusal.`],
+		next_steps: deliveryNextSteps({
+			delivery, handoffId: offer.handoff_id, destLabel: destination.node_id,
+			comsError, paneResult, retryError: retry.error,
+		}),
 	};
 }
 

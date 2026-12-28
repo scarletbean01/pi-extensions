@@ -846,26 +846,46 @@ export function hasHumanWait(nodes: Map<string, UpstreamProgress>): boolean {
 	return Array.from(nodes.values()).some(({ snapshot, settled }) => !settled && snapshot && humanWaitStartedAt(snapshot) !== undefined);
 }
 
-/** Check whether any unsettled instance on a dependency path is demonstrably waiting for checkout admission. */
-export function hasLiveCheckoutAdmissionWait(config: WorkerConfig, nodes: Map<string, UpstreamProgress>, ids: Iterable<string>): boolean {
-	for (const id of ids) {
-		const node = nodes.get(id);
-		if (node && !node.settled && liveCheckoutAdmissionWait(config, id, node.snapshot)) return true;
+/** Walk upstream from `source` through live, fresh, waiting nodes (or settled members of an unfinished review loop); a dead or working middle step stops the walk. */
+export function hasLiveUnbrokenCheckoutWait(
+	config: WorkerConfig,
+	nodes: Map<string, UpstreamProgress>,
+	source: string,
+	predecessors?: Map<string, string[]>,
+): boolean {
+	const visited = new Set<string>();
+	const stack = [source];
+	while (stack.length) {
+		const id = stack.pop()!;
+		if (visited.has(id)) continue;
+		visited.add(id);
+		const node = nodes.get(id) ?? readInstanceProgress(config, id, predecessors);
+		if (node.settled) {
+			// A parked member of an unfinished review loop can have a saved attempt-1 result while another member waits for a checkout on a revision.
+			const loop = config.review_plan ? reviewLoopFor(config.review_plan, id) : undefined;
+			if (loop) {
+				let finalized = false;
+				try {
+					finalized = Boolean(readFinalization(config.session_dir, config.task_id, loop, loop.reviewer));
+				} catch {
+					finalized = false;
+				}
+				if (!finalized) {
+					for (const member of loop.members) {
+						if (member !== id) stack.push(member);
+					}
+				}
+			}
+			continue;
+		}
+		const p = node.snapshot;
+		if (!p || p.token !== config.token || p.state !== "waiting" ||
+			!Number.isFinite(p.updated_at) || Date.now() - p.updated_at > HEARTBEAT_STALE_MS ||
+			processState(config, id) !== "alive") continue;
+		if (Number.isFinite(p.checkout_wait_since)) return true;
+		for (const parent of predecessors?.get(id) ?? []) stack.push(parent);
 	}
 	return false;
-}
-
-/** Follow only the unresolved, live portion of the linear chain upstream of this worker. */
-export function hasLiveChainCheckoutWait(config: WorkerConfig, source: string): boolean {
-	const roster = config.roster ?? [];
-	for (let index = roster.findIndex(member => member.instance_id === source), id = source; ; index--) {
-		const { snapshot, settled } = readInstanceProgress(config, id);
-		if (settled || snapshot?.state !== "waiting" || !Number.isFinite(snapshot.updated_at) ||
-			Date.now() - snapshot.updated_at > HEARTBEAT_STALE_MS || processState(config, id) !== "alive") return false;
-		if (Number.isFinite(snapshot.checkout_wait_since)) return true;
-		if (index <= 0) return false;
-		id = roster[index - 1]!.instance_id;
-	}
 }
 
 /** Walk unresolved dependency paths from `source` to check whether a live or lost human wait explains waiting. */
@@ -888,29 +908,6 @@ export function upstreamHumanWait(
 		for (const parent of predecessors?.get(id) ?? []) visit.add(parent);
 	}
 	return lost ? "lost" : undefined;
-}
-
-/** Find an actively working predecessor along a chain when the immediate predecessor is waiting upstream. */
-export function workingChainPredecessor(
-	config: WorkerConfig,
-	instanceId: string,
-	progress: ProgressSnapshot | undefined,
-): { id: string; progress: ProgressSnapshot } | undefined {
-	if (!progress || progress.token !== config.token) return undefined;
-	if (progress.state === "working") return { id: instanceId, progress };
-	if (progress.state === "waiting" && config.roster?.length) {
-		const idx = config.roster.findIndex(m => m.instance_id === instanceId);
-		for (let j = idx - 1; j >= 0; j--) {
-			try {
-				const rawId = config.roster[j].instance_id;
-				const speaker = resolveLadderNodeSpeaker(config.session_dir, config.task_id, rawId);
-				const id = speaker.state === "done" ? speaker.final.last_instance_id : speaker.state === "waiting" ? speaker.active_instance_id : rawId;
-				const up = readJson<ProgressSnapshot>(join(config.session_dir, `${id}.progress.json`));
-				if (up.token === config.token && up.state === "working") return { id, progress: up };
-			} catch { /* try earlier */ }
-		}
-	}
-	return undefined;
 }
 
 /** Return this node's ownership record when it is currently waiting on write-ownership holders. */
@@ -953,6 +950,8 @@ export interface DependentWaitParams {
 	predecessors?: Map<string, string[]>;
 	awaitedLoop?: ReviewLoop;
 	waitingSince: number;
+	/** Per-source wait-clock baselines updated only for sources with a live checkout wait (never resetting stalled siblings). */
+	sourceWaitingSince?: ReadonlyMap<string, number>;
 	dependencyWaitMs: number;
 	joinWakeSources?: ReadonlySet<string>;
 	pendingSources?: readonly string[];
@@ -964,7 +963,7 @@ export interface DependentWaitParams {
 }
 
 export type DependentWaitDecision =
-	| { action: "wait" }
+	| { action: "wait"; resetSources?: string[] }
 	| { action: "timeout"; reason: string; causes: CauseRef[]; label: string };
 
 /**
@@ -974,7 +973,7 @@ export type DependentWaitDecision =
  */
 export function evaluateDependentWait(params: DependentWaitParams): DependentWaitDecision {
 	const {
-		config, inboundSources, awaitedLoop, waitingSince, dependencyWaitMs,
+		config, inboundSources, awaitedLoop, waitingSince, sourceWaitingSince, dependencyWaitMs,
 		joinWakeSources, pendingSources = [], withoutOffers = [],
 		ownershipWait, missingOffer = false, singleExecution, nowMs = Date.now(),
 	} = params;
@@ -1001,25 +1000,32 @@ export function evaluateDependentWait(params: DependentWaitParams): DependentWai
 	if (!sources.length) return { action: "wait" };
 
 	const upstream = readUpstreamProgress(config, upstreamInstances, effectivePredecessors);
-	const expired = (ids: Iterable<string>) => nowMs - latestUpstreamProgress(upstream, ids, waitingSince) > dependencyWaitMs;
+	const baseFor = (src: string) => Math.max(waitingSince, sourceWaitingSince?.get(src) ?? waitingSince);
+	const expired = (ids: Iterable<string>, base = waitingSince) => nowMs - latestUpstreamProgress(upstream, ids, base) > dependencyWaitMs;
+	const expiredFor = (src: string, ids: Iterable<string>) => expired(ids, baseFor(src));
 
 	if (isJoin || !singleExecution) {
 		const waits = hasHumanWait(upstream) ? sources.map(src => upstreamHumanWait(config, src, upstream, effectivePredecessors)) : [];
+		const checkoutSources = sources.filter(src => hasLiveUnbrokenCheckoutWait(config, upstream, src, effectivePredecessors));
+		const checkoutSet = new Set(checkoutSources);
 		if (waits.some(Boolean)) {
-			// Human and checkout waits excuse only their own inbound path.
+			// Human and checkout waits excuse only their own inbound path (and never across a dead or working middle step).
 			sources = sources.filter((src, i) => waits[i] !== "live" &&
-				!hasLiveCheckoutAdmissionWait(config, upstream, sourcePaths.get(src)!) && expired(sourcePaths.get(src)!));
-			if (!sources.length) return { action: "wait" };
-		} else {
-			const liveCheckoutWait = sources.some(src => hasLiveCheckoutAdmissionWait(config, upstream, sourcePaths.get(src)!));
-			if (liveCheckoutWait) {
-				sources = sources.filter(src => !hasLiveCheckoutAdmissionWait(config, upstream, sourcePaths.get(src)!) && expired(sourcePaths.get(src)!));
-				if (!sources.length) return { action: "wait" };
-			} else if (!expired(upstreamInstances)) {
-				return { action: "wait" };
-			}
+				!checkoutSet.has(src) && expiredFor(src, sourcePaths.get(src)!));
+			if (!sources.length) return { action: "wait", ...(checkoutSources.length ? { resetSources: checkoutSources } : {}) };
+		} else if (checkoutSources.length) {
+			sources = sources.filter(src => !checkoutSet.has(src) && expiredFor(src, sourcePaths.get(src)!));
+			if (!sources.length) return { action: "wait", resetSources: checkoutSources };
+		} else if (sources.length === 1) {
+			if (!expiredFor(sources[0]!, upstreamInstances)) return { action: "wait" };
+		} else if (!expired(upstreamInstances)) {
+			return { action: "wait" };
+		} else if (sources.some(src => sourceWaitingSince?.has(src))) {
+			const stalled = sources.filter(src => expiredFor(src, sourcePaths.get(src)!));
+			if (!stalled.length) return { action: "wait" };
+			sources = stalled;
 		}
-	} else if (!expired(upstreamInstances)) {
+	} else if (!expiredFor(sources[0]!, upstreamInstances)) {
 		return { action: "wait" };
 	}
 

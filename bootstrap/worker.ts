@@ -15,12 +15,11 @@ import { piHarnessDocs, piHarnessModel } from "./pi-harness-docs.mjs";
 import { resultFields } from "./schemas.ts";
 import {
 	activeKey, admission, admissionForEdge, deliverySettled, evaluateDependentWait, evaluateJoinAdmission, evaluateSinglePredecessorStatus, executionOf,
-	findStalledOwnershipHolders, graphAncestors, graphPredecessors, handoffOwnershipWait, hasActiveUpstreamLadder, hasHumanWait, hasLiveChainCheckoutWait, hasLiveCheckoutAdmissionWait,
-	humanWait, ladderAncestorInstances, liveCheckoutAdmissionWait, isCorruptDbError, isManagedWorker, isOfferResultFailure, isTransientDbError, latestUpstreamProgress, ownExpectation,
+	findStalledOwnershipHolders, graphAncestors, graphPredecessors, handoffOwnershipWait,
+	humanWait, ladderAncestorInstances, isCorruptDbError, isManagedWorker, isOfferResultFailure, isTransientDbError, latestUpstreamProgress, ownExpectation,
 	ownershipExpectation, ownLoop, predecessorExpectation, predecessorKey, predecessorNode, predecessorRecord, processState,
 	progressTimestamp, readInstanceProgress, readUpstreamProgress, requireManagedTaskInput as sharedRequireManagedTaskInput, resolveReadyHostMetadata, resolveSourceInfo, sourceExpectation,
-	sourceKey, sourceNode, sourceRecord, upstreamHumanWait, verifyFactoryReleaseAuthority, verifyTaskInputConstraints,
-	workingChainPredecessor,
+	sourceKey, sourceNode, sourceRecord, verifyFactoryReleaseAuthority, verifyTaskInputConstraints,
 } from "./node-admission.ts";
 import { decideAdmission, effectiveDependencyPolicy, executionFromResult, type AdmissionDecision, type CauseRef, type DispositionState, type ExecutionState, type NodeExecution } from "./outcomes.ts";
 import { awaitDirection, createRequest, directionProcess, findOpenRequest, inTransaction, openRequestDatabase, readDecisionDirection, recordDirectionDelivery, setReceiverWaiting, terminateNodeRequests, verifyManagedBoundReviewPlan, type DirectionReceiver } from "./factory-requests.ts";
@@ -1238,6 +1237,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 		if (inboundSources.length > 0 && !completed) {
 			// Count inactivity, not total fleet runtime: later steps may wait for long chains.
 			const waitingSince = Date.now();
+			const sourceWaitingSince = new Map<string, number>();
 			const dependencyWaitMs = config.dependency_wait_timeout_ms ?? DEFAULT_DEPENDENCY_WAIT_MS;
 			const sourceLoop = reviewLoopFor(config.review_plan, config.predecessor ?? "");
 			const awaitedLoop = sourceLoop !== ownLoop(config) ? sourceLoop : undefined;
@@ -1333,13 +1333,20 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 							predecessors,
 							awaitedLoop,
 							waitingSince,
+							sourceWaitingSince,
 							dependencyWaitMs,
 							joinWakeSources,
 							pendingSources: joinDecision.outcome === "wait" ? joinDecision.pendingSources : [],
 							withoutOffers,
 							ownershipWait,
 						});
-						if (decision.action === "wait") return;
+						if (decision.action === "wait") {
+							if (decision.resetSources?.length) {
+								const resetAt = Date.now();
+								for (const src of decision.resetSources) sourceWaitingSince.set(src, resetAt);
+							}
+							return;
+						}
 						timeout = { reason: decision.reason, causes: decision.causes };
 					} catch (error) {
 						if (isTransientDbError(error)) {
@@ -1376,12 +1383,19 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 						predecessors,
 						awaitedLoop,
 						waitingSince,
+						sourceWaitingSince,
 						dependencyWaitMs,
 						ownershipWait,
 						missingOffer: Boolean(missingOffer),
 						singleExecution: execution,
 					});
-					if (decision.action === "wait") return;
+					if (decision.action === "wait") {
+						if (decision.resetSources?.length) {
+							const resetAt = Date.now();
+							for (const src of decision.resetSources) sourceWaitingSince.set(src, resetAt);
+						}
+						return;
+					}
 					throw new Error(decision.reason);
 				} catch (error) {
 					if (isTransientDbError(error) && Date.now() - waitingSince <= dependencyWaitMs) return;

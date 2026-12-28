@@ -7,7 +7,7 @@
  *   predecessor's result, session, progress, and handoff offer.
  * - Attempt history reconstruction calling the pure `bootstrap/model-ladder.ts` rules.
  */
-import { existsSync } from "node:fs";
+import { existsSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { cancelPath, humanWaitStartedAt, readCancelRecordSafe, runCancelPath, type ProgressSnapshot } from "./cancellation.ts";
 import { sha256Text } from "./contracts.ts";
@@ -21,7 +21,7 @@ import type { ResolvedModelRung } from "./model-utils.ts";
 import { ownershipPath } from "./ownership.ts";
 import { reviewBudgetSummary, type ReviewPlan } from "./review-loop.ts";
 import {
-	dispositionPath, errorMessage, inboundEdgesOf, isRecord, parseCompletion, parseDisposition,
+	atomicJson, dispositionPath, errorMessage, inboundEdgesOf, isRecord, parseCompletion, parseDisposition,
 	parseWorkerConfig, parseWorkerReady, pathEntryExists, processAlive, publishExclusive,
 	readJson, readRegularJsonNoSymlink, readyPath, resultPath,
 	type AgentLaunch, type BootstrapManifest, type CompletionExpectation, type WorkerConfig,
@@ -41,6 +41,96 @@ export {
 };
 
 export const LADDER_SPECS_VERSION = 1;
+export const LADDER_COMMIT_ERROR_VERSION = 1;
+
+export interface LadderCommitErrorRecord {
+	version: typeof LADDER_COMMIT_ERROR_VERSION;
+	run_id: string;
+	node_id: string;
+	root_instance_id: string;
+	after_attempt: number;
+	error: string;
+	/** True when the error cannot clear on retry (e.g., damaged/mismatched specs); false/omitted for transient I/O errors. */
+	permanent?: boolean;
+	recorded_at: string;
+}
+
+/** Dedicated error type for ladder commit failures that cannot clear on retry (missing, damaged, non-regular, symlinked, or mismatched specs/root config). */
+export class PermanentLadderCommitError extends Error {
+	constructor(message: string, options?: { cause?: unknown }) {
+		super(message, options);
+		this.name = "PermanentLadderCommitError";
+	}
+}
+
+/**
+ * Errors are transient by default so lock timeouts, ENOSPC, EDQUOT, EACCES, and other passing failures retry.
+ * Only PermanentLadderCommitError (or SyntaxError / missing specs or root config ENOENT) is permanent.
+ */
+export function isPermanentLadderCommitError(error: unknown): boolean {
+	if (error instanceof PermanentLadderCommitError || error instanceof SyntaxError) return true;
+	const msg = errorMessage(error);
+	if (error && typeof error === "object" && "code" in error && (error as { code?: unknown }).code === "ENOENT") {
+		return /ladder-specs\.json|\.config\.json|bound ladder specs|root worker config/i.test(msg);
+	}
+	return false;
+}
+
+export const ladderCommitErrorPath = (sessionDir: string, rootInstanceId: string): string =>
+	join(sessionDir, `${rootInstanceId}.ladder-commit-error.json`);
+
+export function writeLadderCommitError(sessionDir: string, record: LadderCommitErrorRecord): void {
+	atomicJson(ladderCommitErrorPath(sessionDir, record.root_instance_id), record);
+}
+
+export function clearLadderCommitError(sessionDir: string, rootInstanceId: string): void {
+	try { rmSync(ladderCommitErrorPath(sessionDir, rootInstanceId), { force: true }); } catch { /* best effort */ }
+}
+
+export function readLadderCommitError(sessionDir: string, runId: string, rootInstanceId: string): LadderCommitErrorRecord | undefined {
+	const path = ladderCommitErrorPath(sessionDir, rootInstanceId);
+	if (!pathEntryExists(path)) return undefined;
+	let parsed: LadderCommitErrorRecord;
+	try {
+		const raw = readRegularJsonNoSymlink<unknown>(path, "ladder commit error record");
+		if (!isRecord(raw) || raw.version !== LADDER_COMMIT_ERROR_VERSION ||
+			raw.run_id !== runId || raw.root_instance_id !== rootInstanceId ||
+			typeof raw.node_id !== "string" || !raw.node_id ||
+			typeof raw.after_attempt !== "number" || !Number.isSafeInteger(raw.after_attempt) || raw.after_attempt < 1 ||
+			typeof raw.error !== "string" || !raw.error ||
+			typeof raw.recorded_at !== "string" || !raw.recorded_at) {
+			parsed = {
+				version: LADDER_COMMIT_ERROR_VERSION,
+				run_id: runId,
+				node_id: rootInstanceId,
+				root_instance_id: rootInstanceId,
+				after_attempt: 1,
+				error: `Unreadable ladder commit error record for ${rootInstanceId}`,
+				permanent: true,
+				recorded_at: new Date().toISOString(),
+			};
+		} else {
+			parsed = raw as unknown as LadderCommitErrorRecord;
+		}
+	} catch (error) {
+		parsed = {
+			version: LADDER_COMMIT_ERROR_VERSION,
+			run_id: runId,
+			node_id: rootInstanceId,
+			root_instance_id: rootInstanceId,
+			after_attempt: 1,
+			error: `Unreadable ladder commit error record for ${rootInstanceId}: ${errorMessage(error)}`,
+			permanent: true,
+			recorded_at: new Date().toISOString(),
+		};
+	}
+	// Once a succession record exists for the attempt this error failed to commit, the error is stale.
+	try {
+		const chain = readNodeSuccessions(sessionDir, runId, rootInstanceId);
+		if (chain.some(r => r.sequence >= parsed.after_attempt)) return undefined;
+	} catch { /* corrupt chain surfaced separately */ }
+	return parsed;
+}
 
 export interface BoundLadderSpecs {
 	version: typeof LADDER_SPECS_VERSION;
@@ -70,7 +160,18 @@ export const ladderSpecsPath = (sessionDir: string, rootInstanceId: string): str
 
 export function readBoundLadderSpecs(sessionDir: string, runId: string, token: string, rootInstanceId: string): BoundLadderSpecs {
 	const path = ladderSpecsPath(sessionDir, rootInstanceId);
-	const raw = readRegularJsonNoSymlink<unknown>(path, "bound ladder specs");
+	let raw: unknown;
+	try {
+		raw = readRegularJsonNoSymlink<unknown>(path, "bound ladder specs");
+	} catch (error) {
+		const code = error && typeof error === "object" && "code" in error ? (error as { code?: unknown }).code : undefined;
+		const msg = errorMessage(error);
+		if (error instanceof SyntaxError || code === "ENOENT" || code === "EISDIR" || code === "ELOOP" ||
+			/Refusing (?:symlinked|non-regular file)|Storage path contains a symlink/i.test(msg)) {
+			throw new PermanentLadderCommitError(msg, { cause: error });
+		}
+		throw error;
+	}
 	if (!isRecord(raw) || raw.version !== LADDER_SPECS_VERSION ||
 		raw.run_id !== runId || raw.token !== token || raw.root_instance_id !== rootInstanceId ||
 		typeof raw.node_id !== "string" || !raw.node_id ||
@@ -84,10 +185,10 @@ export function readBoundLadderSpecs(sessionDir: string, runId: string, token: s
 		typeof raw.coms_extension !== "string" || !raw.coms_extension ||
 		typeof raw.inherit_extensions !== "boolean" || typeof raw.inherit_mcp !== "boolean" ||
 		typeof raw.inherit_skills !== "boolean" || typeof raw.context_files !== "boolean") {
-		throw new Error(`Bound ladder specs for ${rootInstanceId} are invalid or mismatched`);
+		throw new PermanentLadderCommitError(`Bound ladder specs for ${rootInstanceId} are invalid or mismatched`);
 	}
 	if (sha256Text(raw.system_prompt) !== raw.system_prompt_sha256) {
-		throw new Error(`Bound ladder specs system prompt digest mismatch for ${rootInstanceId}`);
+		throw new PermanentLadderCommitError(`Bound ladder specs system prompt digest mismatch for ${rootInstanceId}`);
 	}
 	return raw as unknown as BoundLadderSpecs;
 }
@@ -187,6 +288,8 @@ export function ladderCanStillMove(
 	if (!rootCfg?.model_ladder?.length) return false;
 	try {
 		if (readLadderFinal(sessionDir, runId, rootInstanceId)) return false;
+		const commitErr = readLadderCommitError(sessionDir, runId, rootInstanceId);
+		if (commitErr?.permanent === true) return false;
 		const collected = collectLadderAttempts({
 			sessionDir,
 			runId,
@@ -756,8 +859,22 @@ export function ladderEntryNeedsAdvance(manifest: BootstrapManifest, entry: Agen
 		if (collected.has_stopped_for_attention) return false;
 		// Root blocked by upstream dependencies must finalize as blocked without starting a successor (Finding 5).
 		if (collected.root_blocked) return true;
-		// Settled operator cancel must finalize and release holds (Finding 2).
-		if (collected.cancelled) return true;
+		// Settled operator cancel must ALWAYS finalize and release holds — even after a commit error!
+		const rootCancel = readNodeCancelCause(manifest.session_dir, manifest.task_id, entry.node_id, entry.persona_name, entry.instance_id);
+		if (collected.cancelled || rootCancel.operatorCancel || existsSync(runCancelPath(manifest.session_dir))) return true;
+		// Permanent commit errors stop retrying until cancelled or repaired (e.g., damaged ladder-specs.json fixed);
+		// transient commit errors always retry.
+		const commitErr = readLadderCommitError(manifest.session_dir, manifest.task_id, entry.instance_id);
+		if (commitErr?.permanent === true) {
+			try {
+				readBoundLadderSpecs(manifest.session_dir, manifest.task_id, manifest.token, entry.instance_id);
+				const rootCfg = readRootWorkerConfigSafe(manifest.session_dir, entry.instance_id);
+				if (!rootCfg?.retain_hold_on_failure) return false;
+				// Specs and root config read cleanly now — allow advanceModelLadders to retry and clear the error.
+			} catch {
+				return false;
+			}
+		}
 		const { remaining, cap_label } = runAttemptBudgetInfo(manifest);
 		const step = decideLadderStep({
 			ladder: entry.model_ladder,

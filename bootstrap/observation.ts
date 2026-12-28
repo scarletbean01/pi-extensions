@@ -92,7 +92,7 @@ import {
 } from "./write-scope.ts";
 import type { DelegateEvidence } from "./delegate-evidence.ts";
 import { modelFailureLabel, readModelFailureCause, type ModelFailureCause } from "./model-failure.ts";
-import { collectLadderAttempts, resolveLadderNodeSpeaker, runAttemptBudgetInfo } from "./ladder-state.ts";
+import { collectLadderAttempts, readLadderCommitError, resolveLadderNodeSpeaker, runAttemptBudgetInfo } from "./ladder-state.ts";
 import { skippedLadderRungs, slotForNextAttempt, summarizeLadder, type LadderAttemptRecord } from "./model-ladder.ts";
 
 /** One agent's observable state, derived from durable files only (never from Herdr idle status). */
@@ -940,7 +940,7 @@ export function steeringProjection(
 	};
 	const nodesByInstance = new Map<string, SteeringNodeState>();
 	for (const agent of agents) {
-		nodesByInstance.set(agent.instance_id, {
+		const nodeState: SteeringNodeState = {
 			node_id: agent.node_id,
 			instance_id: agent.instance_id,
 			kind: agent.kind,
@@ -951,7 +951,18 @@ export function steeringProjection(
 			cancelling: agent.cancelling,
 			state: agent.state,
 			error: agent.error,
-		});
+		};
+		nodesByInstance.set(agent.instance_id, nodeState);
+		const entry = manifest.pane_manifest.find(item => item.instance_id === agent.instance_id);
+		if (entry?.model_ladder?.length) {
+			const speaker = resolveLadderNodeSpeaker(manifest.session_dir, manifest.task_id, agent.instance_id);
+			const activeId = speaker.state === "waiting"
+				? speaker.active_instance_id
+				: speaker.state === "done"
+					? speaker.final.last_instance_id
+					: agent.instance_id;
+			if (activeId !== agent.instance_id) nodesByInstance.set(activeId, nodeState);
+		}
 	}
 	let records: ReturnType<typeof readSteeringRecords>;
 	try {
@@ -2526,6 +2537,31 @@ export function observeRunStatus(
 					}
 					continue;
 				}
+				const commitErr = readLadderCommitError(manifest.session_dir, manifest.task_id, rootEntry.instance_id);
+				if (commitErr && !collected.final_record && !collected.cancelled) {
+					rootState.waiting_for_next_agent = false;
+					rootState.execution = "needs_attention";
+					rootState.execution_reason = commitErr.error;
+					rootState.error = commitErr.error;
+					if (!pending.includes(rootState.node_id)) pending.push(rootState.node_id);
+					if (!workerErrors.some(err => err.includes(commitErr.error))) {
+						workerErrors.push(`${nodeLabel(rootEntry)}: ${commitErr.error}`);
+					}
+					continue;
+				}
+				if (collected.has_stopped_for_attention && !collected.pending && !collected.root_blocked) {
+					const reason = collected.attempts.find(a => a.outcome === "stopped_for_attention")?.reason
+						?? (summary.next_step.action === "needs_attention" ? summary.next_step.reason : "Model ladder stopped for attention");
+					rootState.waiting_for_next_agent = false;
+					rootState.execution = "needs_attention";
+					rootState.execution_reason = reason;
+					rootState.error ??= reason;
+					if (!pending.includes(rootState.node_id)) pending.push(rootState.node_id);
+					if (!workerErrors.some(err => err.includes(reason))) {
+						workerErrors.push(`${nodeLabel(rootEntry)}: ${reason}`);
+					}
+					continue;
+				}
 				const succWaitingToStart = latestSucc && (
 					latestSucc.phase === "committed" || latestSucc.phase === "fencing_original" || latestSucc.phase === "launching"
 				);
@@ -3472,20 +3508,45 @@ export function steeringContext(
 	const nodesByInstance = new Map<string, SteeringNodeState>();
 	for (const agent of status.agents) {
 		let steeringCapable: boolean | undefined;
-		const runner = manifest.pane_manifest.find(entry => entry.instance_id === agent.instance_id) ?? agent;
+		let processState = agent.process_state;
+		const entry = manifest.pane_manifest.find(entry => entry.instance_id === agent.instance_id);
+		const runner = entry ?? agent;
+		const speaker = entry?.model_ladder?.length && !manifest.session_dir_removed
+			? resolveLadderNodeSpeaker(manifest.session_dir, manifest.task_id, agent.instance_id)
+			: { state: "not_ladder" as const };
+		const activeInstanceId = speaker.state === "waiting"
+			? speaker.active_instance_id
+			: speaker.state === "done"
+				? speaker.final.last_instance_id
+				: agent.instance_id;
 		const runtimeCaps = resolveStubDelegateCapabilities(runner, deps.env);
 		const caps = runtimeCaps ?? resolveRunnerCapabilities(runner);
-		if (agent.process_state === "alive" && caps?.steering_notes && caps.completion_channel === "host_ipc" && !manifest.session_dir_removed) {
+		if (activeInstanceId !== agent.instance_id && !manifest.session_dir_removed) {
 			try {
-				const ready = parseWorkerReady(readJson<unknown>(readyPath(manifest.session_dir, agent.instance_id)));
-				if (ready.task_id === manifest.task_id && ready.token === manifest.token && ready.instance_id === agent.instance_id) {
+				const ready = parseWorkerReady(readJson<unknown>(readyPath(manifest.session_dir, activeInstanceId)));
+				if (ready.task_id === manifest.task_id && ready.token === manifest.token && ready.instance_id === activeInstanceId) {
+					processState = processAlive(ready) ? "alive" : "exited";
+					if (processState === "alive" && caps?.steering_notes && caps.completion_channel === "host_ipc") {
+						steeringCapable = typeof ready.steering === "number" && ready.steering >= 1;
+					}
+				} else {
+					processState = "unknown";
+				}
+			} catch {
+				processState = "unknown";
+				steeringCapable = false;
+			}
+		} else if (processState === "alive" && caps?.steering_notes && caps.completion_channel === "host_ipc" && !manifest.session_dir_removed) {
+			try {
+				const ready = parseWorkerReady(readJson<unknown>(readyPath(manifest.session_dir, activeInstanceId)));
+				if (ready.task_id === manifest.task_id && ready.token === manifest.token && ready.instance_id === activeInstanceId) {
 					steeringCapable = typeof ready.steering === "number" && ready.steering >= 1;
 				}
 			} catch {
 				steeringCapable = false;
 			}
 		}
-		nodesByInstance.set(agent.instance_id, {
+		const nodeState: SteeringNodeState = {
 			node_id: agent.node_id,
 			instance_id: agent.instance_id,
 			kind: agent.kind,
@@ -3496,12 +3557,14 @@ export function steeringContext(
 			cancelling: agent.cancelling,
 			state: agent.state,
 			error: agent.error,
-			process_state: agent.process_state,
+			process_state: processState,
 			resource_status: agent.resource,
 			...(steeringCapable !== undefined ? { steering_capable: steeringCapable } : {}),
 			...(runtimeCaps && { runtime_steering_notes: runtimeCaps.steering_notes }),
 			...(caps ? { mid_flight_steering: caps.completion_channel === "host_ipc" } : {}),
-		});
+		};
+		nodesByInstance.set(agent.instance_id, nodeState);
+		if (activeInstanceId !== agent.instance_id) nodesByInstance.set(activeInstanceId, nodeState);
 	}
 	return { status, runContext, nodesByInstance };
 }

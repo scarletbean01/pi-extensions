@@ -30,13 +30,12 @@ import {
 import { resolveComsDeliveryWithFallback } from "./pane-wake.ts";
 import {
 	activeKey, admission, admissionForEdge, deliverySettled, evaluateDependentWait, evaluateJoinAdmission, evaluateSinglePredecessorStatus, executionOf,
-	findStalledOwnershipHolders, graphAncestors, graphPredecessors, handoffOwnershipWait, hasActiveUpstreamLadder, hasHumanWait, hasLiveChainCheckoutWait, hasLiveCheckoutAdmissionWait,
+	findStalledOwnershipHolders, graphAncestors, graphPredecessors, handoffOwnershipWait,
 	isCorruptDbError, isManagedWorker, isOfferResultFailure, isTransientDbError, ladderAncestorInstances,
 	latestUpstreamProgress, ownExpectation, ownershipExpectation, ownLoop, predecessorExpectation, predecessorKey,
 	predecessorNode, processState, progressTimestamp, readUpstreamProgress, requireManagedTaskInput,
-	resolveReadyHostMetadata, resolveSourceInfo, sourceExpectation, sourceNode, sourceKey, sourceRecord, upstreamHumanWait, verifyFactoryReleaseAuthority,
-	liveCheckoutAdmissionWait,
-	verifyStandaloneTaskInput, workingChainPredecessor, humanWait,
+	resolveReadyHostMetadata, resolveSourceInfo, sourceExpectation, sourceNode, sourceKey, sourceRecord, verifyFactoryReleaseAuthority,
+	verifyStandaloneTaskInput, humanWait,
 } from "./node-admission.ts";
 import { materializeDelegateInputs, type DelegateSource } from "./delegate-inputs.ts";
 import { getDelegateHarnessEntry } from "./delegate-adapters.ts";
@@ -1837,6 +1836,7 @@ export function createNodeRunnerDriver(
 	const startPredecessorWatcher = () => {
 		if (inboundSources.length === 0 || completed) return;
 		const waitingSince = Date.now();
+		const sourceWaitingSince = new Map<string, number>();
 		const dependencyWaitMs = config.dependency_wait_timeout_ms ?? DEFAULT_DEPENDENCY_WAIT_MS;
 		const sourceLoop = reviewLoopFor(config.review_plan, config.predecessor ?? "");
 		const awaitedLoop = sourceLoop !== ownLoop(config) ? sourceLoop : undefined;
@@ -1880,13 +1880,20 @@ export function createNodeRunnerDriver(
 						predecessors,
 						awaitedLoop,
 						waitingSince,
+						sourceWaitingSince,
 						dependencyWaitMs,
 						joinWakeSources,
 						pendingSources: joinDecision.outcome === "wait" ? joinDecision.pendingSources : [],
 						withoutOffers,
 						ownershipWait,
 					});
-					if (decision.action === "wait") return;
+					if (decision.action === "wait") {
+						if (decision.resetSources?.length) {
+							const resetAt = Date.now();
+							for (const src of decision.resetSources) sourceWaitingSince.set(src, resetAt);
+						}
+						return;
+					}
 					endWithoutExecuting("needs_attention", decision.reason, decision.causes, decision.label);
 					return;
 				}
@@ -1914,11 +1921,18 @@ export function createNodeRunnerDriver(
 						predecessors,
 						awaitedLoop,
 						waitingSince,
+						sourceWaitingSince,
 						dependencyWaitMs,
 						ownershipWait,
 						singleExecution: status.execution,
 					});
-					if (decision.action === "wait") return;
+					if (decision.action === "wait") {
+						if (decision.resetSources?.length) {
+							const resetAt = Date.now();
+							for (const src of decision.resetSources) sourceWaitingSince.set(src, resetAt);
+						}
+						return;
+					}
 					endWithoutExecuting("needs_attention", decision.reason, decision.causes, decision.label);
 				}
 			} catch (error) {

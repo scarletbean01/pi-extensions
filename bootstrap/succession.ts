@@ -35,6 +35,7 @@ import {
 	type AgentLaunch, type BootstrapManifest, type WorkerConfig,
 } from "./session-store.ts";
 import { ownershipPath, parseOwnershipRecord } from "./ownership.ts";
+import { PermanentLadderCommitError } from "./ladder-state.ts";
 import {
 	clearLaunchOwner, commitNodeSuccession, interruptedSuccessionReason, latestNodeSuccession, readNodeSuccessions,
 	successionCooperationGroupForRoot, successionOutcomeKey, successionRootInstances,
@@ -508,221 +509,221 @@ export async function advanceSuccession(
 	// Step 2: Fence previous agent.
 	writeLaunchOwner(dir, state.rootInstanceId);
 	try {
-	adapter.update(manifest, { phase: "fencing_original" });
-	const fenced = await fencePreviousAgent(deps, manifest, state, labels, signal, adapter.resolvePreviousAttemptKey);
-	if (!fenced.ok) {
-		adapter.update(manifest, { phase: "uncertain", error: fenced.reason });
-		keepUncertainCheckoutHold(manifest, state);
-		return;
-	}
-
-	// Step 3: Prepare bound launch files without substitution.
-	let launch: SuccessionPreparedLaunch;
-	try {
-		launch = adapter.prepareLaunch(manifest, deps);
-	} catch (error) {
-		adapter.recordStartupFailure(
-			manifest,
-			state,
-			`${labels.kindCap} startup rejected without substitution: ${errorMessage(error)}`,
-			new Date(deps.now()).toISOString(),
-		);
-		return;
-	}
-
-	// Mark launching before Host start so any crash leaves the record uncertain instead of relaunching.
-	adapter.update(manifest, { phase: "launching" });
-	const host = deps.hostForManifest(manifest);
-	const preflight = await host.preflight(signal);
-	let handleStarted = false;
-	let launchedHandle: SuccessionHostHandles = {};
-	const closeAttemptedSuccessor = async (): Promise<boolean> => {
-		if (!handleStarted && !launchedHandle.host_ref && !launchedHandle.tab_id && !launchedHandle.pane_id && !launchedHandle.terminal_id) {
-			return true;
-		}
-		try {
-			await host.closeNode({
-				run_id: manifest.task_id,
-				node_id: launch.entry.node_id,
-				persona_name: launch.entry.persona_name,
-				kind: "agent",
-				instance_id: launch.entry.instance_id,
-				label: launch.entry.label,
-				tab_id: launchedHandle.tab_id,
-				pane_id: launchedHandle.pane_id,
-				terminal_id: launchedHandle.terminal_id,
-				host_ref: launchedHandle.host_ref,
-			}, signal);
-			const rdy = readyPath(dir, state.successorInstanceId);
-			if (existsSync(rdy)) {
-				const parsed = parseWorkerReady(readJson<unknown>(rdy));
-				if (processAlive(parsed)) return false;
-			}
-			return true;
-		} catch {
-			return false;
-		}
-	};
-	const settleStartupFailure = async (reason: string, closeFirst = true) => {
-		if (!existsSync(claimFile) && (!closeFirst || await closeAttemptedSuccessor())) {
-			adapter.recordStartupFailure(manifest, state, reason, new Date(deps.now()).toISOString());
-		} else {
-			adapter.update(manifest, { phase: "uncertain", error: reason });
+		adapter.update(manifest, { phase: "fencing_original" });
+		const fenced = await fencePreviousAgent(deps, manifest, state, labels, signal, adapter.resolvePreviousAttemptKey);
+		if (!fenced.ok) {
+			adapter.update(manifest, { phase: "uncertain", error: fenced.reason });
 			keepUncertainCheckoutHold(manifest, state);
+			return;
 		}
-	};
 
-	try {
-		const handle = await host.launchNode({
-			name: launch.entry.label,
-			runId: manifest.task_id,
-			instanceId: launch.entry.instance_id,
-			directory: manifest.project_cwd,
-			launcher: launch.launcher,
-			environment: launch.nodeEnvironment,
-			preflight,
-			onUpdate: partial => {
-				handleStarted = true;
-				launchedHandle = {
-					...launchedHandle,
-					...(partial.host_ref !== undefined ? { host_ref: partial.host_ref } : {}),
-					...(partial.tab_id !== undefined ? { tab_id: partial.tab_id } : {}),
-					...(partial.pane_id !== undefined ? { pane_id: partial.pane_id } : {}),
-					...(partial.terminal_id !== undefined ? { terminal_id: partial.terminal_id } : {}),
-				};
-				adapter.update(manifest, launchedHandle);
-			},
-		}, signal);
-		handleStarted = true;
-		launchedHandle = {
-			host_ref: handle.host_ref,
-			...(handle.tab_id !== undefined ? { tab_id: handle.tab_id } : {}),
-			...(handle.pane_id !== undefined ? { pane_id: handle.pane_id } : {}),
-			...(handle.terminal_id !== undefined ? { terminal_id: handle.terminal_id } : {}),
-		};
-		adapter.update(manifest, launchedHandle);
+		// Step 3: Prepare bound launch files without substitution.
+		let launch: SuccessionPreparedLaunch;
+		try {
+			launch = adapter.prepareLaunch(manifest, deps);
+		} catch (error) {
+			adapter.recordStartupFailure(
+				manifest,
+				state,
+				`${labels.kindCap} startup rejected without substitution: ${errorMessage(error)}`,
+				new Date(deps.now()).toISOString(),
+			);
+			return;
+		}
 
-		// Step 4: Confirm identity and bound model.
-		const deadline = deps.now() + readyTimeoutMsFor(manifest, state.rootInstanceId);
-		const rdyFile = readyPath(dir, state.successorInstanceId);
-		const scopedErr = join(dir, `${state.successorAttemptKey}.error.json`);
-		const bareErr = join(dir, `${state.successorInstanceId}.error.json`);
-		let ready: ReturnType<typeof parseWorkerReady> | undefined;
-		for (;;) {
-			checkAbort(signal);
-			if (existsSync(scopedErr) || existsSync(bareErr)) {
-				const errFile = existsSync(scopedErr) ? scopedErr : bareErr;
-				const errMsg = String(readJson<{ error?: unknown }>(errFile).error ?? `${labels.kindCap} worker failed on startup`);
-				await settleStartupFailure(errMsg);
-				ready = undefined;
-				break;
+		// Mark launching before Host start so any crash leaves the record uncertain instead of relaunching.
+		adapter.update(manifest, { phase: "launching" });
+		const host = deps.hostForManifest(manifest);
+		const preflight = await host.preflight(signal);
+		let handleStarted = false;
+		let launchedHandle: SuccessionHostHandles = {};
+		const closeAttemptedSuccessor = async (): Promise<boolean> => {
+			if (!handleStarted && !launchedHandle.host_ref && !launchedHandle.tab_id && !launchedHandle.pane_id && !launchedHandle.terminal_id) {
+				return true;
 			}
-			if (existsSync(rdyFile)) {
-				ready = parseWorkerReady(readJson<unknown>(rdyFile));
-				if (ready.task_id !== manifest.task_id || ready.token !== manifest.token || ready.instance_id !== state.successorInstanceId ||
-					ready.name !== state.successorInstanceId || !modelMatches(launch.expectedModel, ready.model) ||
-					!ready.session_id || !ready.endpoint || !Number.isInteger(ready.pid)) {
-					await settleStartupFailure(`${labels.kindCap} readiness identity or bound model mismatch (expected ${launch.expectedModel}, got ${ready.model ?? "unknown"})`);
+			try {
+				await host.closeNode({
+					run_id: manifest.task_id,
+					node_id: launch.entry.node_id,
+					persona_name: launch.entry.persona_name,
+					kind: "agent",
+					instance_id: launch.entry.instance_id,
+					label: launch.entry.label,
+					tab_id: launchedHandle.tab_id,
+					pane_id: launchedHandle.pane_id,
+					terminal_id: launchedHandle.terminal_id,
+					host_ref: launchedHandle.host_ref,
+				}, signal);
+				const rdy = readyPath(dir, state.successorInstanceId);
+				if (existsSync(rdy)) {
+					const parsed = parseWorkerReady(readJson<unknown>(rdy));
+					if (processAlive(parsed)) return false;
+				}
+				return true;
+			} catch {
+				return false;
+			}
+		};
+		const settleStartupFailure = async (reason: string, closeFirst = true) => {
+			if (!existsSync(claimFile) && (!closeFirst || await closeAttemptedSuccessor())) {
+				adapter.recordStartupFailure(manifest, state, reason, new Date(deps.now()).toISOString());
+			} else {
+				adapter.update(manifest, { phase: "uncertain", error: reason });
+				keepUncertainCheckoutHold(manifest, state);
+			}
+		};
+
+		try {
+			const handle = await host.launchNode({
+				name: launch.entry.label,
+				runId: manifest.task_id,
+				instanceId: launch.entry.instance_id,
+				directory: manifest.project_cwd,
+				launcher: launch.launcher,
+				environment: launch.nodeEnvironment,
+				preflight,
+				onUpdate: partial => {
+					handleStarted = true;
+					launchedHandle = {
+						...launchedHandle,
+						...(partial.host_ref !== undefined ? { host_ref: partial.host_ref } : {}),
+						...(partial.tab_id !== undefined ? { tab_id: partial.tab_id } : {}),
+						...(partial.pane_id !== undefined ? { pane_id: partial.pane_id } : {}),
+						...(partial.terminal_id !== undefined ? { terminal_id: partial.terminal_id } : {}),
+					};
+					adapter.update(manifest, launchedHandle);
+				},
+			}, signal);
+			handleStarted = true;
+			launchedHandle = {
+				host_ref: handle.host_ref,
+				...(handle.tab_id !== undefined ? { tab_id: handle.tab_id } : {}),
+				...(handle.pane_id !== undefined ? { pane_id: handle.pane_id } : {}),
+				...(handle.terminal_id !== undefined ? { terminal_id: handle.terminal_id } : {}),
+			};
+			adapter.update(manifest, launchedHandle);
+
+			// Step 4: Confirm identity and bound model.
+			const deadline = deps.now() + readyTimeoutMsFor(manifest, state.rootInstanceId);
+			const rdyFile = readyPath(dir, state.successorInstanceId);
+			const scopedErr = join(dir, `${state.successorAttemptKey}.error.json`);
+			const bareErr = join(dir, `${state.successorInstanceId}.error.json`);
+			let ready: ReturnType<typeof parseWorkerReady> | undefined;
+			for (;;) {
+				checkAbort(signal);
+				if (existsSync(scopedErr) || existsSync(bareErr)) {
+					const errFile = existsSync(scopedErr) ? scopedErr : bareErr;
+					const errMsg = String(readJson<{ error?: unknown }>(errFile).error ?? `${labels.kindCap} worker failed on startup`);
+					await settleStartupFailure(errMsg);
 					ready = undefined;
 					break;
 				}
-				if (ready.unmatched_skills?.length) {
-					await settleStartupFailure(unknownAllowedSkills(launch.personaName, ready.unmatched_skills));
-					ready = undefined;
-					break;
-				}
-				if (!processAlive(ready)) {
-					await settleStartupFailure(`${labels.kindCap} worker exited after acknowledging readiness (pid ${ready.pid})`, false);
-					ready = undefined;
-					break;
-				}
-				const regPath = join(launch.config.coms_dir, "projects", manifest.coms_project, "agents", `${state.successorInstanceId}.json`);
-				if (existsSync(regPath)) {
-					const reg = readJson<RegistryEntry>(regPath);
-					if (reg.pid !== ready.pid || reg.session_id !== ready.session_id || reg.name !== state.successorInstanceId) {
-						await settleStartupFailure(`${labels.kindCap} Coms identity mismatch for ${state.successorInstanceId}`);
+				if (existsSync(rdyFile)) {
+					ready = parseWorkerReady(readJson<unknown>(rdyFile));
+					if (ready.task_id !== manifest.task_id || ready.token !== manifest.token || ready.instance_id !== state.successorInstanceId ||
+						ready.name !== state.successorInstanceId || !modelMatches(launch.expectedModel, ready.model) ||
+						!ready.session_id || !ready.endpoint || !Number.isInteger(ready.pid)) {
+						await settleStartupFailure(`${labels.kindCap} readiness identity or bound model mismatch (expected ${launch.expectedModel}, got ${ready.model ?? "unknown"})`);
 						ready = undefined;
 						break;
 					}
+					if (ready.unmatched_skills?.length) {
+						await settleStartupFailure(unknownAllowedSkills(launch.personaName, ready.unmatched_skills));
+						ready = undefined;
+						break;
+					}
+					if (!processAlive(ready)) {
+						await settleStartupFailure(`${labels.kindCap} worker exited after acknowledging readiness (pid ${ready.pid})`, false);
+						ready = undefined;
+						break;
+					}
+					const regPath = join(launch.config.coms_dir, "projects", manifest.coms_project, "agents", `${state.successorInstanceId}.json`);
+					if (existsSync(regPath)) {
+						const reg = readJson<RegistryEntry>(regPath);
+						if (reg.pid !== ready.pid || reg.session_id !== ready.session_id || reg.name !== state.successorInstanceId) {
+							await settleStartupFailure(`${labels.kindCap} Coms identity mismatch for ${state.successorInstanceId}`);
+							ready = undefined;
+							break;
+						}
+					}
+					break;
 				}
-				break;
+				if (deps.now() >= deadline) {
+					await closeAttemptedSuccessor();
+					adapter.update(manifest, {
+						phase: "uncertain",
+						error: `${labels.kindCap} readiness timeout waiting for ${state.successorInstanceId}`,
+					});
+					keepUncertainCheckoutHold(manifest, state);
+					ready = undefined;
+					break;
+				}
+				await delay(deps.pollMs ?? 50, signal);
 			}
-			if (deps.now() >= deadline) {
-				await closeAttemptedSuccessor();
-				adapter.update(manifest, {
-					phase: "uncertain",
-					error: `${labels.kindCap} readiness timeout waiting for ${state.successorInstanceId}`,
-				});
-				keepUncertainCheckoutHold(manifest, state);
-				ready = undefined;
-				break;
-			}
-			await delay(deps.pollMs ?? 50, signal);
-		}
-		if (!ready) return;
+			if (!ready) return;
 
-		// Step 5: Ensure durable offer and deliver wake-up (ADR 0003: wake-up is only a hint).
-		if (!existsSync(claimFile)) {
-			const offer = adapter.ensureOffer(manifest, state);
-			if (offer) {
-				const dispatcher = deps.dispatcher();
-				let sent = false;
-				if (dispatcher?.session_id && ready.endpoint) {
-					const comsRes = await sendViaUnixComs({
-						comsDir: launch.config.coms_dir,
-						comsProject: manifest.coms_project,
-						senderSessionId: dispatcher.session_id,
-						senderEndpoint: dispatcher.endpoint ?? "",
-						senderName: dispatcher.name ?? "bootstrap",
-						senderCwd: manifest.project_cwd,
-						targetSessionOrInstance: ready.session_id,
-						targetEndpoint: ready.endpoint,
-						prompt: adapter.formatComsPrompt(manifest, state, offer),
-						msgIdPrefix: "bs",
-						signal,
-						env: deps.env,
-					});
-					if (comsRes.delivered) {
-						markHandoffQueued(launch.config, offer, undefined, state.offerSourceScope, "coms");
-						sent = true;
+			// Step 5: Ensure durable offer and deliver wake-up (ADR 0003: wake-up is only a hint).
+			if (!existsSync(claimFile)) {
+				const offer = adapter.ensureOffer(manifest, state);
+				if (offer) {
+					const dispatcher = deps.dispatcher();
+					let sent = false;
+					if (dispatcher?.session_id && ready.endpoint) {
+						const comsRes = await sendViaUnixComs({
+							comsDir: launch.config.coms_dir,
+							comsProject: manifest.coms_project,
+							senderSessionId: dispatcher.session_id,
+							senderEndpoint: dispatcher.endpoint ?? "",
+							senderName: dispatcher.name ?? "bootstrap",
+							senderCwd: manifest.project_cwd,
+							targetSessionOrInstance: ready.session_id,
+							targetEndpoint: ready.endpoint,
+							prompt: adapter.formatComsPrompt(manifest, state, offer),
+							msgIdPrefix: "bs",
+							signal,
+							env: deps.env,
+						});
+						if (comsRes.delivered) {
+							markHandoffQueued(launch.config, offer, undefined, state.offerSourceScope, "coms");
+							sent = true;
+						}
+					}
+					if (!sent) {
+						const wakeRes = await host.sendWakeUp({
+							sessionDir: dir,
+							destinationAttempt: offer.destination.attempt_id,
+							handoffId: offer.handoff_id,
+							destinationInstance: state.successorInstanceId,
+							sourceInstance: state.offerSourceScope,
+							reviewPlan: manifest.review_plan,
+							topology: manifest.topology,
+							signal,
+						});
+						if (wakeRes.outcome === "sent") {
+							markHandoffQueued(launch.config, offer, undefined, state.offerSourceScope, "pane_fallback");
+						}
 					}
 				}
-				if (!sent) {
-					const wakeRes = await host.sendWakeUp({
-						sessionDir: dir,
-						destinationAttempt: offer.destination.attempt_id,
-						handoffId: offer.handoff_id,
-						destinationInstance: state.successorInstanceId,
-						sourceInstance: state.offerSourceScope,
-						reviewPlan: manifest.review_plan,
-						topology: manifest.topology,
-						signal,
-					});
-					if (wakeRes.outcome === "sent") {
-						markHandoffQueued(launch.config, offer, undefined, state.offerSourceScope, "pane_fallback");
-					}
+			}
+		} catch (error) {
+			const reason = errorMessage(error);
+			if (!handleStarted && !existsSync(claimFile) && !existsSync(readyPath(dir, state.successorInstanceId))) {
+				try {
+					adapter.recordStartupFailure(manifest, state, reason, new Date(deps.now()).toISOString());
+				} catch (updateError) {
+					if (!(updateError instanceof SuccessionTransitionError)) throw updateError;
 				}
+			} else {
+				await closeAttemptedSuccessor();
+				try {
+					adapter.update(manifest, { phase: "uncertain", error: reason });
+				} catch (updateError) {
+					if (!(updateError instanceof SuccessionTransitionError)) throw updateError;
+					if (adapter.readState(manifest)?.phase === "completed") return;
+				}
+				keepUncertainCheckoutHold(manifest, state);
 			}
 		}
-	} catch (error) {
-		const reason = errorMessage(error);
-		if (!handleStarted && !existsSync(claimFile) && !existsSync(readyPath(dir, state.successorInstanceId))) {
-			try {
-				adapter.recordStartupFailure(manifest, state, reason, new Date(deps.now()).toISOString());
-			} catch (updateError) {
-				if (!(updateError instanceof SuccessionTransitionError)) throw updateError;
-			}
-		} else {
-			await closeAttemptedSuccessor();
-			try {
-				adapter.update(manifest, { phase: "uncertain", error: reason });
-			} catch (updateError) {
-				if (!(updateError instanceof SuccessionTransitionError)) throw updateError;
-				if (adapter.readState(manifest)?.phase === "completed") return;
-			}
-			keepUncertainCheckoutHold(manifest, state);
-		}
-	}
 	} finally {
 		clearLaunchOwner(dir, state.rootInstanceId);
 	}
@@ -1128,11 +1129,11 @@ function assertNoConflictingAdmittedWriter(manifest: BootstrapManifest, rootInst
 function assertRootRetainsHold(manifest: BootstrapManifest, rootInstanceId: string): void {
 	const cfgPath = join(manifest.session_dir, `${rootInstanceId}.config.json`);
 	if (!existsSync(cfgPath)) {
-		throw new Error(`Cannot commit succession for ${rootInstanceId}: missing root worker configuration`);
+		throw new PermanentLadderCommitError(`Cannot commit succession for ${rootInstanceId}: missing root worker configuration`);
 	}
 	const rootCfg = parseWorkerConfig(readRegularJsonNoSymlink<unknown>(cfgPath, "root worker config"));
 	if (!rootCfg.retain_hold_on_failure) {
-		throw new Error(`Cannot commit succession for ${rootInstanceId}: root worker config must set retain_hold_on_failure: true to hold write paths across failure`);
+		throw new PermanentLadderCommitError(`Cannot commit succession for ${rootInstanceId}: root worker config must set retain_hold_on_failure: true to hold write paths across failure`);
 	}
 }
 

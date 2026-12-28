@@ -15,3 +15,8 @@
 - [ ] Token usage is attributed to the model that spent it.
 - [ ] Nodes without a ladder look the same as before.
 - [ ] The docs that describe this behaviour are updated, and the deterministic and typecheck suites pass.
+
+## Notes
+
+- Decided by the user on 2026-12-28: when a ladder's last try ended `partial` and the remaining rungs are unreachable, the node ends `partial`, so that the last try's result stands (spec story 22) and normal dependency rules apply. Today it ends `failure`. The reason still names the unreachable models, and `ended_unreachable` stays set on the final record so that Restart applies. This is an exception to ticket 07's "if no rung is left, the node fails".
+- From ticket 07's review: the report can contradict status. When the last attempt leaves no result, `assembleReportEntries` (`bootstrap/observation.ts`) shows an earlier attempt's result and status instead of the final ladder record. Report the final record's outcome and reason, and use a result only if it belongs to the last attempt. Test `partial` and `failure` followed by an unreachable model.

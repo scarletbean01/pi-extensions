@@ -166,7 +166,6 @@ const successionLockPath = (dir: string, rootInstanceId: string): string =>
 
 const SUCCESSION_FILE_RE = /^([a-zA-Z0-9][a-zA-Z0-9_.-]*)\.([1-9]\d*)\.succession\.json$/;
 
-/** Detect a succession left mid-transition by a dead dispatcher without starting a second writer. */
 export const launchOwnerPath = (dir: string, rootInstanceId: string): string =>
 	join(dir, `${rootInstanceId}.launch-owner.json`);
 
@@ -195,6 +194,7 @@ export function isLaunchOwnerAlive(dir: string, rootInstanceId: string): boolean
 	}
 }
 
+/** Detect a succession left mid-transition by a dead dispatcher without starting a second writer. */
 export function interruptedSuccessionReason(
 	dir: string,
 	successorInstanceId: string,

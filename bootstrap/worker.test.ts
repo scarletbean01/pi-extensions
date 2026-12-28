@@ -10,7 +10,7 @@ import { atomicJson, completionRecord, delay, dispositionPath, KNOWLEDGE_VERSION
 import { buildTaskInputRecord, parseTaskInput, taskInputPath } from "./contracts.ts";
 import { formatPaneWakeLine, handoffClaimPath, handoffOfferPath, handoffRejectionsPath, inputDigest, markHandoffQueued, offerHandoff } from "./handoff.ts";
 import { HEARTBEAT_STALE_MS, writeCancelRecord, claimOutcome, type ProgressSnapshot } from "./cancellation.ts";
-import { hasLiveChainCheckoutWait, liveCheckoutAdmissionWait } from "./node-admission.ts";
+import { hasLiveUnbrokenCheckoutWait, liveCheckoutAdmissionWait, readUpstreamProgress } from "./node-admission.ts";
 import { publishFailFast } from "./ownership.ts";
 import { beginVerificationCheck, finishVerificationCheck, verificationPath } from "./verification.ts";
 import { pinFactoryKnowledgeToSession, readProjectKnowledge } from "./knowledge.ts";
@@ -756,10 +756,12 @@ test("an Agent leaf follows a live checkout wait through an unresolved chain pre
 	const waiting = { token: f.config.token, updated_at: now, state: "waiting" };
 	atomicJson(rootProgress, { ...waiting, checkout_wait_since: now });
 	atomicJson(middleProgress, { ...waiting, state: "working" });
-	assert.equal(hasLiveChainCheckoutWait(f.config, "a2-middle"), false, "a working middle node is no longer waiting on the root");
+	const chainPreds = new Map([["a2-middle", ["a1-first"]]]);
+	const readNodes = () => readUpstreamProgress(f.config, ["a1-first", "a2-middle"], chainPreds);
+	assert.equal(hasLiveUnbrokenCheckoutWait(f.config, readNodes(), "a2-middle", chainPreds), false, "a working middle node is no longer waiting on the root");
 	atomicJson(middleProgress, waiting);
 	atomicJson(readyPath(f.root, "a2-middle"), { ...readyFor("a2-middle"), pid: Number.MAX_SAFE_INTEGER });
-	assert.equal(hasLiveChainCheckoutWait(f.config, "a2-middle"), false, "a live root cannot excuse a dead middle node");
+	assert.equal(hasLiveUnbrokenCheckoutWait(f.config, readNodes(), "a2-middle", chainPreds), false, "a live root cannot excuse a dead middle node");
 	atomicJson(readyPath(f.root, "a2-middle"), readyFor("a2-middle"));
 	await f.start();
 	t.mock.timers.tick(1100);

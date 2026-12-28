@@ -11,20 +11,25 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { runCancelPath } from "./cancellation.ts";
 import { releaseCheckoutObservationGroup } from "./checkout-observation.ts";
-import { handoffOfferPath, offerHandoff } from "./handoff.ts";
 import {
-	buildSuccessionSpecFromLadder, collectLadderAttempts, ladderCanStillMove, ladderFinalPath,
-	readBoundLadderSpecs, readLadderFinal, readNodeCancelCause, readRootWorkerConfigSafe,
-	runAttemptBudgetInfo, writeLadderFinal, type LadderFinalRecord,
+	handoffNotification, handoffOfferPath, handoffRecoveryPath, markHandoffQueued, offerHandoff,
+	parseHandoffRecovery, sendViaUnixComs, type HandoffOffer, type HandoffRecovery, type HandoffRetry,
+} from "./handoff.ts";
+import type { Host } from "./host.ts";
+import {
+	buildSuccessionSpecFromLadder, clearLadderCommitError, collectLadderAttempts, isPermanentLadderCommitError,
+	ladderCanStillMove, ladderFinalPath,
+	readBoundLadderSpecs, readLadderCommitError, readLadderFinal, readNodeCancelCause, readRootWorkerConfigSafe,
+	runAttemptBudgetInfo, writeLadderCommitError, writeLadderFinal, type LadderFinalRecord,
 } from "./ladder-state.ts";
 import { decideLadderStep } from "./model-ladder.ts";
 import { admission, evaluateJoinAdmission, evaluateSinglePredecessorStatus, executionOf, processState, sourceNode, sourceRecord } from "./node-admission.ts";
 import { ownershipPath, ownershipRecord, parseOwnershipRecord, publishFailFast } from "./ownership.ts";
-import { reviewLoopFor } from "./review-plan.ts";
+import { attemptKey, reviewLoopFor } from "./review-plan.ts";
 import {
 	atomicJson, dispositionPath, dispositionRecord, errorMessage, failurePolicyOf,
-	inboundEdgesOf, outboundEdgesOf, parseCompletion, publishExclusive, readJson, resultPath, withRunLock,
-	type AgentLaunch, type BootstrapManifest,
+	inboundEdgesOf, outboundEdgesOf, parseCompletion, parseWorkerReady, publishExclusive, readJson, readyPath, resultPath, withRunLock,
+	type AgentLaunch, type BootstrapManifest, type WorkerConfig,
 } from "./session-store.ts";
 import { commitNodeSuccessionWithHold } from "./succession.ts";
 import {
@@ -66,6 +71,111 @@ function releaseOwnershipRecord(
 	}
 }
 
+export interface LadderAdvanceDeps {
+	hostForManifest?: (manifest: BootstrapManifest) => Host;
+	dispatcher?: () => { session_id?: string; endpoint?: string; name?: string } | undefined;
+	env?: NodeJS.ProcessEnv;
+	signal?: AbortSignal;
+}
+
+export interface PublishedLadderOffer {
+	offer: HandoffOffer;
+	sourceCfg: WorkerConfig;
+	resultFile: string;
+	dest: string;
+	sourceScope: string | undefined;
+}
+
+async function wakePublishedLadderOffer(
+	manifest: BootstrapManifest,
+	item: PublishedLadderOffer,
+	deps?: LadderAdvanceDeps,
+): Promise<void> {
+	if (!deps) return;
+	const rdyFile = readyPath(manifest.session_dir, item.dest);
+	const offerKey = attemptKey(manifest.review_plan, item.dest, 1);
+	const recoveryFile = handoffRecoveryPath(manifest.session_dir, offerKey, item.sourceScope);
+	let recoveryRecord: HandoffRecovery | undefined;
+	let recoveryRetry: HandoffRetry | undefined;
+	let sent = false;
+	const dispatcher = deps.dispatcher?.();
+	if (dispatcher?.session_id && existsSync(rdyFile)) {
+		try {
+			const ready = parseWorkerReady(readJson<unknown>(rdyFile));
+			if (ready.task_id === manifest.task_id && ready.token === manifest.token && ready.instance_id === item.dest && ready.endpoint) {
+				// Record the dispatcher sender in handoff-recovery.json BEFORE sending so the dependent accepts it (ADR 0003 / D3).
+				const existingRecovery = existsSync(recoveryFile) ? parseHandoffRecovery(readJson<unknown>(recoveryFile)) : undefined;
+				if (!existingRecovery || existingRecovery.handoff_id === item.offer.handoff_id) {
+					recoveryRecord = existingRecovery ?? {
+						version: 1,
+						run_id: manifest.task_id,
+						handoff_id: item.offer.handoff_id,
+						input_digest: item.offer.input_digest,
+						source: item.offer.source.instance_id,
+						destination: item.dest,
+						retries: [],
+					};
+					recoveryRetry = {
+						seq: recoveryRecord.retries.length + 1,
+						at: new Date().toISOString(),
+						sender_session: dispatcher.session_id,
+						transport: "pending",
+					};
+					recoveryRecord.retries.push(recoveryRetry);
+					atomicJson(recoveryFile, recoveryRecord);
+					const comsRes = await sendViaUnixComs({
+						comsDir: item.sourceCfg.coms_dir,
+						comsProject: manifest.coms_project,
+						senderSessionId: dispatcher.session_id,
+						senderEndpoint: dispatcher.endpoint ?? "",
+						senderName: dispatcher.name ?? "bootstrap",
+						senderCwd: manifest.project_cwd,
+						targetSessionOrInstance: ready.session_id,
+						targetEndpoint: ready.endpoint,
+						prompt: handoffNotification(item.sourceCfg, item.offer, item.resultFile, false),
+						msgIdPrefix: "bs",
+						signal: deps.signal,
+						env: deps.env,
+					});
+					if (comsRes.delivered) {
+						recoveryRetry.transport = "acknowledged";
+						recoveryRetry.acknowledged_at = new Date().toISOString();
+						atomicJson(recoveryFile, recoveryRecord);
+						markHandoffQueued(item.sourceCfg, item.offer, undefined, item.sourceScope, "coms");
+						sent = true;
+					} else {
+						recoveryRetry.transport = "failed";
+						recoveryRetry.error = comsRes.error ?? "coms: delivery unknown: no acknowledgement";
+						atomicJson(recoveryFile, recoveryRecord);
+					}
+				}
+			}
+		} catch { /* fall through to pane wake-up */ }
+	}
+	if (!sent && deps.hostForManifest) {
+		try {
+			const wakeRes = await deps.hostForManifest(manifest).sendWakeUp({
+				sessionDir: manifest.session_dir,
+				destinationAttempt: item.offer.destination.attempt_id,
+				handoffId: item.offer.handoff_id,
+				destinationInstance: item.dest,
+				sourceInstance: item.sourceScope,
+				reviewPlan: manifest.review_plan,
+				topology: manifest.topology,
+				signal: deps.signal,
+			});
+			if (wakeRes.outcome === "sent") {
+				if (recoveryRecord && recoveryRetry) {
+					recoveryRetry.transport = "pane_fallback";
+					recoveryRetry.acknowledged_at = new Date().toISOString();
+					atomicJson(recoveryFile, recoveryRecord);
+				}
+				markHandoffQueued(item.sourceCfg, item.offer, undefined, item.sourceScope, "pane_fallback");
+			}
+		} catch { /* best effort; recovery can still redeliver */ }
+	}
+}
+
 /** Perform the durable final-release step for a finished ladder (success, partial-stands, failure, capped, blocked, or cancelled). */
 export function finalizeLadderNode(params: {
 	manifest: BootstrapManifest;
@@ -74,8 +184,9 @@ export function finalizeLadderNode(params: {
 	releaseSuccessors?: readonly { instance_id: string; attempt_id: string }[];
 	/** Skip releasing checkout group when a writer may still survive / is uncertain. */
 	writerUncertain?: boolean;
-}): void {
+}): PublishedLadderOffer[] {
 	const { manifest, entry, record, releaseSuccessors = [], writerUncertain = false } = params;
+	const publishedOffers: PublishedLadderOffer[] = [];
 	writeLadderFinal(manifest.session_dir, record);
 	if (!writerUncertain) {
 		releaseOwnershipRecord(manifest, entry, entry.instance_id, manifest.review_plan ? `${entry.instance_id}.1` : undefined);
@@ -122,6 +233,7 @@ export function finalizeLadderNode(params: {
 					kind: "agent",
 					version: manifest.version,
 				});
+				const sourceCfg = { ...rootCfg, instance_id: entry.instance_id, attempt_id: record.last_attempt_id };
 				const destinations = rootCfg.outbound_edges?.length
 					? rootCfg.outbound_edges
 					: rootCfg.successor
@@ -129,13 +241,16 @@ export function finalizeLadderNode(params: {
 						: outboundEdgesOf(manifest.pane_manifest, entry.instance_id);
 				const sourceScope = rootCfg.topology === "graph" || rootCfg.review_plan ? entry.instance_id : undefined;
 				for (const dest of destinations) {
-					const offerFile = handoffOfferPath(manifest.session_dir, dest, sourceScope);
+					const offerKey = attemptKey(manifest.review_plan, dest, 1);
+					const offerFile = handoffOfferPath(manifest.session_dir, offerKey, sourceScope);
 					if (existsSync(offerFile)) continue;
-					offerHandoff(rootCfg, comp, resFile, record.finalized_at, "dispatcher", dest, sourceScope, 1);
+					const offer = offerHandoff(sourceCfg, comp, resFile, record.finalized_at, "dispatcher", dest, sourceScope, 1);
+					publishedOffers.push({ offer, sourceCfg, resultFile: resFile, dest, sourceScope });
 				}
 			}
 		} catch { /* best effort; recovery can still redeliver */ }
 	}
+	return publishedOffers;
 }
 
 /** Check whether an unadmitted root node's upstream dependencies currently admit, wait, block, or need attention. */
@@ -209,13 +324,67 @@ function checkUnadmittedDependencies(
 	return { outcome: "admit" };
 }
 
+/** Finalize a single operator-cancelled unfinished ladder entry (releasing holds and writing `ladder-final.json`). */
+export function finalizeCancelledLadderEntry(manifest: BootstrapManifest, entry: AgentLaunch): boolean {
+	if (!entry.model_ladder?.length || manifest.session_dir_removed) return false;
+	if (readLadderFinal(manifest.session_dir, manifest.task_id, entry.instance_id)) return false;
+	const collected = collectLadderAttempts({
+		sessionDir: manifest.session_dir,
+		runId: manifest.task_id,
+		nodeId: entry.node_id,
+		personaName: entry.persona_name,
+		rootInstanceId: entry.instance_id,
+		ladder: entry.model_ladder,
+		hasReviewPlan: Boolean(manifest.review_plan),
+		version: manifest.version,
+		runLockHeld: true,
+	});
+	const last = collected.attempts.at(-1);
+	if (!collected.cancelled || collected.pending || !last || last.outcome === "successful" || collected.has_stopped_for_attention || collected.latest_succession?.phase === "uncertain") return false;
+	const rootCancel = readNodeCancelCause(manifest.session_dir, manifest.task_id, entry.node_id, entry.persona_name, entry.instance_id);
+	const lastCancel = last.instance_id === entry.instance_id
+		? rootCancel
+		: readNodeCancelCause(manifest.session_dir, manifest.task_id, entry.node_id, entry.persona_name, last.instance_id);
+	const hasReviewPlan = Boolean(manifest.review_plan);
+	const lastKey = hasReviewPlan && last.instance_id === entry.instance_id ? `${entry.instance_id}.1` : last.instance_id;
+	const succRelease = collected.attempts
+		.filter(a => a.instance_id !== entry.instance_id)
+		.map(a => ({ instance_id: a.instance_id, attempt_id: a.attempt_id }));
+	clearLadderCommitError(manifest.session_dir, entry.instance_id);
+	finalizeLadderNode({
+		manifest,
+		entry,
+		releaseSuccessors: succRelease,
+		record: {
+			version: 1,
+			run_id: manifest.task_id,
+			node_id: entry.node_id,
+			root_instance_id: entry.instance_id,
+			final_outcome: "cancelled",
+			last_attempt: last.attempt,
+			last_instance_id: last.instance_id,
+			last_attempt_id: last.attempt_id,
+			last_key: lastKey,
+			last_model: last.model,
+			last_rung_index: last.rung_index,
+			last_try_in_rung: last.try_in_rung,
+			reason: last.reason ?? rootCancel.reason ?? lastCancel.reason ?? "Cancelled before next ladder attempt",
+			finalized_at: new Date().toISOString(),
+		},
+	});
+	return true;
+}
+
 /**
  * Advance every eligible ladder node in a manifest under the shared `review-budget` lock:
  * commits the next succession via `commitNodeSuccessionWithHold` when tries remain,
  * or runs `finalizeLadderNode` (releasing holds and triggering `fail_fast` if configured)
  * when the ladder ends.
  */
-export async function advanceModelLadders(manifest: BootstrapManifest): Promise<{ committed: number; finalized: number }> {
+export async function advanceModelLadders(
+	manifest: BootstrapManifest,
+	deps?: LadderAdvanceDeps,
+): Promise<{ committed: number; finalized: number }> {
 	let committed = 0;
 	let finalized = 0;
 	if (manifest.session_dir_removed || manifest.status !== "applied") return { committed, finalized };
@@ -224,6 +393,7 @@ export async function advanceModelLadders(manifest: BootstrapManifest): Promise<
 
 	const hasReviewPlan = Boolean(manifest.review_plan);
 	const runCancelled = existsSync(runCancelPath(manifest.session_dir));
+	const pendingWakeUps: PublishedLadderOffer[] = [];
 
 	await withRunLock(join(manifest.session_dir, "review-budget"), async () => {
 		for (const entry of manifest.pane_manifest) {
@@ -293,7 +463,8 @@ export async function advanceModelLadders(manifest: BootstrapManifest): Promise<
 			const operatorCancelled = runCancelled || collected.cancelled || rootCancel.operatorCancel || lastCancel.operatorCancel;
 
 			if (operatorCancelled && last.outcome !== "successful") {
-				finalizeLadderNode({
+				clearLadderCommitError(manifest.session_dir, entry.instance_id);
+				pendingWakeUps.push(...finalizeLadderNode({
 					manifest,
 					entry,
 					releaseSuccessors: succRelease,
@@ -313,7 +484,7 @@ export async function advanceModelLadders(manifest: BootstrapManifest): Promise<
 						reason: last.reason ?? rootCancel.reason ?? lastCancel.reason ?? "Cancelled before next ladder attempt",
 						finalized_at: new Date().toISOString(),
 					},
-				});
+				}));
 				finalized++;
 				continue;
 			}
@@ -343,7 +514,7 @@ export async function advanceModelLadders(manifest: BootstrapManifest): Promise<
 						);
 					} catch { /* best effort */ }
 				}
-				finalizeLadderNode({
+				pendingWakeUps.push(...finalizeLadderNode({
 					manifest,
 					entry,
 					releaseSuccessors: succRelease,
@@ -367,7 +538,7 @@ export async function advanceModelLadders(manifest: BootstrapManifest): Promise<
 						reason: step.reason,
 						finalized_at: new Date().toISOString(),
 					},
-				});
+				}));
 				finalized++;
 				continue;
 			}
@@ -495,13 +666,50 @@ export async function advanceModelLadders(manifest: BootstrapManifest): Promise<
 						trigger_reason: step.reason,
 					},
 				});
+				clearLadderCommitError(manifest.session_dir, entry.instance_id);
 				committed++;
 			} catch (error) {
+				// If the succession record itself was already written before a later step threw (e.g. offer/hold),
+				// do not leave a bogus commit error blocking it.
+				if (!readLadderCommitError(manifest.session_dir, manifest.task_id, entry.instance_id)) {
+					try {
+						const recheck = collectLadderAttempts({
+							sessionDir: manifest.session_dir,
+							runId: manifest.task_id,
+							nodeId: entry.node_id,
+							personaName: entry.persona_name,
+							rootInstanceId: entry.instance_id,
+							ladder,
+							hasReviewPlan,
+							version: manifest.version,
+							runLockHeld: true,
+						});
+						if (recheck.latest_succession && recheck.latest_succession.sequence >= last.attempt) {
+							clearLadderCommitError(manifest.session_dir, entry.instance_id);
+							continue;
+						}
+					} catch { /* record the error below */ }
+				}
 				manifest.cleanup_notes = manifest.cleanup_notes ?? [];
 				const note = `Model ladder for ${entry.node_id} could not commit next agent: ${errorMessage(error)}`;
 				if (!manifest.cleanup_notes.includes(note)) manifest.cleanup_notes.push(note);
+				try {
+					writeLadderCommitError(manifest.session_dir, {
+						version: 1,
+						run_id: manifest.task_id,
+						node_id: entry.node_id,
+						root_instance_id: entry.instance_id,
+						after_attempt: last.attempt,
+						error: note,
+						permanent: isPermanentLadderCommitError(error),
+						recorded_at: new Date().toISOString(),
+					});
+				} catch { /* best effort */ }
 			}
 		}
 	});
+	for (const item of pendingWakeUps) {
+		await wakePublishedLadderOffer(manifest, item, deps);
+	}
 	return { committed, finalized };
 }
