@@ -7,17 +7,17 @@
  * else that is uncertain (claimed but unfinished work, execution without a receipt, unreadable evidence) is `needs_attention`: it is
  * reported with its evidence and nothing is replayed or overwritten.
  */
-import { reviewedBuilderAttempt } from "./review-pairing.ts";
-import { attemptKey, attemptNumber, blockedReviewForwardEdge, deadLoopMembers, readEscalation, readFinalization, revisionReserved, reviewFeedbackDestination, reviewLoopFor, reviewVerdict, syntheticFallbackLaunch, type ReviewPlan } from "./review-loop.ts";
+import { explicitReviewForBuilder, readReviewPairing, reviewedBuilderAttempt } from "./review-pairing.ts";
+import { attemptKey, attemptNumber, blockedReviewForwardEdge, currentLoopIteration, deadLoopMembers, readEscalation, readFinalization, revisionReserved, reviewFeedbackDestination, reviewLoopFor, reviewVerdict, syntheticFallbackLaunch, type ReviewPlan } from "./review-loop.ts";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import {
 	currentAttempt, handoffClaimPath, handoffId, handoffNotification, handoffOfferPath, handoffRecoveryPath, handoffRejectionsPath, inputDigest, isLegacyClaim, nodeSuccessionNotification, offerHandoff, offerMismatch, parseHandoffClaim, parseHandoffOffer, parseHandoffRecovery, parseHandoffRejections, parseJoinHandoffClaim,
 	sendViaUnixComs, writeNodeSuccessionOffer, type HandoffClaim, type HandoffRecovery, type HandoffRetry,
 } from "./handoff.ts";
-import { resolveLadderNodeSpeaker, type LadderFinalRecord } from "./ladder-speaker.ts";
+import { resolveBuilderAttemptRecord, resolveLadderNodeSpeaker, resolveLadderRootInstance, type LadderFinalRecord } from "./ladder-speaker.ts";
 import { readLadderCommitError } from "./ladder-state.ts";
-import { isLaunchOwnerAlive, latestNodeSuccession, successionOutcomeKey, type SuccessionRecord } from "./succession-store.ts";
+import { isLaunchOwnerAlive, latestNodeSuccession, readNodeSuccessions, successionOutcomeKey, type SuccessionRecord } from "./succession-store.ts";
 import {
 	atomicJson, dependencyPolicyOf, dispositionPath, errorMessage, expectationFor, nodeLabel, inboundEdgesOf, parseCompletion, parseDisposition, parseWorkerConfig, parseWorkerReady, processAlive, readJson, readyPath, resultPath,
 	type AgentLaunch, type BootstrapManifest, type Disposition, type WorkerCompletion, type WorkerConfig, type WorkerReady,
@@ -174,9 +174,28 @@ interface ResolvedSourceSpeaker {
 	chain?: SuccessionRecord[];
 }
 
-function resolveSourceSpeaker(manifest: BootstrapManifest, source: AgentLaunch): ResolvedSourceSpeaker {
+function resolveSourceSpeaker(manifest: BootstrapManifest, source: AgentLaunch, destination?: AgentLaunch): ResolvedSourceSpeaker {
 	const baseExpected = expectationFor(manifest, source);
 	const defaultKey = recordKey(manifest, source);
+	if (manifest.review_plan && destination) {
+		const srcLoop = reviewLoopFor(manifest.review_plan, source.instance_id);
+		const destRoot = resolveLadderRootInstance(manifest.session_dir, manifest.task_id, destination.instance_id);
+		const destLoop = reviewLoopFor(manifest.review_plan, destRoot);
+		if (srcLoop && srcLoop === destLoop && srcLoop.target === source.instance_id && srcLoop.builder_ladder_tries !== undefined) {
+			const resolved = resolveBuilderAttemptRecord(manifest.session_dir, manifest.task_id, source.instance_id, attemptNumber(source.attempt_id), true);
+			return {
+				state: "not_ladder",
+				instanceId: resolved.instance_id,
+				attemptId: resolved.attempt_id,
+				key: resolved.key,
+				expected: {
+					...baseExpected,
+					instance_id: resolved.instance_id,
+					attempt_id: resolved.attempt_id,
+				},
+			};
+		}
+	}
 	const speaker = resolveLadderNodeSpeaker(manifest.session_dir, manifest.task_id, source.instance_id);
 	if (speaker.state === "not_ladder") {
 		return { state: "not_ladder", instanceId: source.instance_id, attemptId: source.attempt_id, key: defaultKey, expected: baseExpected };
@@ -325,7 +344,7 @@ export function assessHandoff(manifest: BootstrapManifest, source: AgentLaunch, 
 	const evidence: string[] = [];
 	const problems: string[] = [];
 	const src = source.node_id;
-	const srcSpeaker = resolveSourceSpeaker(manifest, source);
+	const srcSpeaker = resolveSourceSpeaker(manifest, source, destination);
 	const sourceKey = srcSpeaker.key;
 	const destinationKey = recordKey(manifest, destination);
 	const dst = destination.node_id;
@@ -352,7 +371,8 @@ export function assessHandoff(manifest: BootstrapManifest, source: AgentLaunch, 
 	const sourceDisposition = read(dispositionPath(dir, sourceKey), raw => parseDisposition(raw, srcSpeaker.expected));
 	const sourceLoop = manifest.review_plan ? reviewLoopFor(manifest.review_plan, source.instance_id) : undefined;
 	const sourceIsForwardReviewer = !!sourceLoop && sourceLoop.reviewer === source.instance_id &&
-		!sourceLoop.members.includes(destination.instance_id) && sourceLoop.fallback?.instance_id !== destination.instance_id;
+		!sourceLoop.members.includes(resolveLadderRootInstance(dir, manifest.task_id, destination.instance_id)) &&
+		sourceLoop.fallback?.instance_id !== destination.instance_id;
 	let sourceFinal: ReturnType<typeof readFinalization>;
 	if (sourceIsForwardReviewer) {
 		try {
@@ -851,6 +871,56 @@ export interface RecoveryReport {
 	next_steps: string[];
 }
 
+function latestUnpairedCompletedBuilderAttempt(
+	dir: string,
+	run: string,
+	loop: NonNullable<ReturnType<typeof reviewLoopFor>>,
+	targetId: string,
+): { instance: string; attempt: number } | undefined {
+	let chain: SuccessionRecord[] = [];
+	try { chain = readNodeSuccessions(dir, run, targetId); } catch { return undefined; }
+	const maxExtra = (loop.builder_ladder_tries ?? loop.max_revisions + 1) + 2;
+	let best: { attempt: number; isLatest: boolean } | undefined;
+	let latestAttemptNum = 0;
+	const scanSegment = (inst: string, start: number, end: number | undefined, isLastSegment: boolean) => {
+		const limit = end ?? start + maxExtra;
+		for (let n = start; n <= limit; n++) {
+			const key = `${inst}.${n}`;
+			const resFile = resultPath(dir, key);
+			const hasRes = existsSync(resFile);
+			const hasDisp = existsSync(dispositionPath(dir, key));
+			const hasClaim = existsSync(handoffClaimPath(dir, key, loop.reviewer));
+			if (n > start && end === undefined && !hasRes && !hasDisp && !hasClaim) break;
+			if (isLastSegment && n > latestAttemptNum) latestAttemptNum = n;
+			if (isLastSegment && ((n === start && !hasRes && !hasDisp) || (hasClaim && !hasRes && !hasDisp))) {
+				// Newer succession or claimed in-session revision is still launching/working; never offer an earlier attempt.
+				best = undefined;
+				break;
+			}
+			if (hasRes && explicitReviewForBuilder(dir, run, loop, { instance: targetId, attempt: n }) === undefined) {
+				try {
+					const raw = readJson<{ result?: { status?: string } }>(resFile);
+					if (raw?.result?.status === "failure") continue;
+				} catch {
+					continue;
+				}
+				best = { attempt: n, isLatest: isLastSegment };
+			}
+		}
+	};
+	const rootEnd = chain.length > 0 ? attemptNumber(chain[0]!.predecessor_attempt_id) : undefined;
+	scanSegment(targetId, 1, rootEnd, chain.length === 0);
+	for (let i = 0; i < chain.length; i++) {
+		const rec = chain[i]!;
+		const start = attemptNumber(rec.successor_attempt_id);
+		const end = i + 1 < chain.length ? attemptNumber(chain[i + 1]!.predecessor_attempt_id) : undefined;
+		scanSegment(rec.successor_instance_id, start, end, i === chain.length - 1);
+	}
+	return best && best.isLatest && best.attempt === latestAttemptNum
+		? { instance: targetId, attempt: best.attempt }
+		: undefined;
+}
+
 function reviewEdges(manifest: BootstrapManifest, destinations: AgentLaunch[], problems: Map<string, string>): Array<{ source: AgentLaunch; destination: AgentLaunch }> {
 	const plan = manifest.review_plan!;
 	const find = (instance: string) => manifest.pane_manifest.find(entry => entry.instance_id === instance);
@@ -884,19 +954,54 @@ function reviewEdges(manifest: BootstrapManifest, destinations: AgentLaunch[], p
 			if (!sourceLoop) { add(source, 1, 1); continue; }
 			if (sourceLoop === destLoop) {
 				if (sourceLoop.target === id) {
+					const maxIter = sourceLoop.builder_ladder_tries !== undefined
+						? Math.max(latest.number, currentLoopIteration(manifest.session_dir, manifest.task_id, sourceLoop))
+						: sourceLoop.max_revisions + 1;
 					for (let review = 1; review <= sourceLoop.max_revisions + 1; review++) {
-						const builder = readRecord(source, () => reviewedBuilderAttempt(manifest.session_dir, manifest.task_id, sourceLoop, review));
+						if (sourceLoop.builder_ladder_tries !== undefined && review > 1 &&
+							!readRecord(source, () => revisionReserved(manifest.session_dir, manifest.task_id, sourceLoop, review))) {
+							continue;
+						}
+						let builder = sourceLoop.builder_ladder_tries !== undefined
+							? readRecord(source, () => readReviewPairing(manifest.session_dir, manifest.task_id, sourceLoop, review))
+							: readRecord(source, () => reviewedBuilderAttempt(manifest.session_dir, manifest.task_id, sourceLoop, review));
+						if (sourceLoop.builder_ladder_tries !== undefined) {
+							const offerFile = handoffOfferPath(manifest.session_dir, attemptKey(plan, destination.instance_id, review), id);
+							if (existsSync(offerFile)) {
+								try {
+									const offer = parseHandoffOffer(readJson<unknown>(offerFile));
+									builder = { instance: id, attempt: attemptNumber(offer.source.attempt_id) };
+								} catch { /* let assessHandoff report unreadable offer */ }
+							}
+							if (!builder) {
+								builder = latestUnpairedCompletedBuilderAttempt(manifest.session_dir, manifest.task_id, sourceLoop, id);
+							}
+						}
 						if (!builder || builder.instance !== id) continue;
-						if (builder.attempt > latest.number) {
+						const resolvedKey = sourceLoop.builder_ladder_tries !== undefined
+							? resolveBuilderAttemptRecord(manifest.session_dir, manifest.task_id, id, builder.attempt, true).key
+							: attemptKey(plan, id, builder.attempt);
+						if (sourceLoop.builder_ladder_tries !== undefined) {
+							if (!existsSync(resultPath(manifest.session_dir, resolvedKey)) &&
+								!existsSync(dispositionPath(manifest.session_dir, resolvedKey)) &&
+								!existsSync(handoffOfferPath(manifest.session_dir, attemptKey(plan, destination.instance_id, review), id))) {
+								continue;
+							}
+						} else if (builder.attempt > latest.number) {
 							// A saved assignment can identify a completed builder not reachable through legacy revision claims.
 							if (builder.attempt === review) continue;
-							const key = attemptKey(plan, id, builder.attempt);
-							if (!existsSync(resultPath(manifest.session_dir, key)) && !existsSync(dispositionPath(manifest.session_dir, key))) continue;
+							if (!existsSync(resultPath(manifest.session_dir, resolvedKey)) && !existsSync(dispositionPath(manifest.session_dir, resolvedKey))) continue;
 						}
 						add(source, builder.attempt, review);
 					}
 				} else {
-					for (let n = 1; n <= latest.number; n++) add(source, n, n);
+					const maxIter = sourceLoop.builder_ladder_tries !== undefined
+						? Math.max(latest.number, currentLoopIteration(manifest.session_dir, manifest.task_id, sourceLoop))
+						: latest.number;
+					for (let n = 1; n <= maxIter; n++) {
+						if (n > latest.number && !existsSync(handoffOfferPath(manifest.session_dir, attemptKey(plan, destination.instance_id, n), id))) continue;
+						add(source, n, n);
+					}
 				}
 				continue;
 			}
@@ -919,7 +1024,23 @@ function reviewEdges(manifest: BootstrapManifest, destinations: AgentLaunch[], p
 			for (let n = 2; n <= destLoop.max_revisions + 1; n++) {
 				const feedback = readRecord(reviewer, () => revisionReserved(manifest.session_dir, manifest.task_id, destLoop, n)
 					? reviewFeedbackDestination(manifest.session_dir, manifest.task_id, destLoop, n - 1) : undefined);
-				if (feedback?.instance === destination.instance_id) add(reviewer, n - 1, feedback.attempt);
+				if (!feedback) continue;
+				if (feedback.instance === destination.instance_id) {
+					add(reviewer, n - 1, feedback.attempt);
+				} else if (destLoop.builder_ladder_tries !== undefined &&
+					resolveLadderRootInstance(manifest.session_dir, manifest.task_id, feedback.instance) === destination.instance_id) {
+					const succRec = readRecord(destination, () => latestNodeSuccession(manifest.session_dir, manifest.task_id, destination.instance_id));
+					edges.push({
+						source: { ...reviewer, attempt_id: attemptKey(plan, reviewer.instance_id, n - 1) },
+						destination: {
+							...destination,
+							instance_id: feedback.instance,
+							attempt_id: attemptKey(plan, feedback.instance, feedback.attempt),
+							status: succRec?.phase === "failed" ? "closed" : "launch_submitted",
+							...(succRec ? { tab_id: succRec.tab_id, pane_id: succRec.pane_id, terminal_id: succRec.terminal_id, host_ref: succRec.host_ref } : {}),
+						},
+					});
+				}
 			}
 			const escalation = destLoop.fallback?.instance_id
 				? readRecord(reviewer, () => readEscalation(manifest.session_dir, manifest.task_id, destLoop))
@@ -1209,7 +1330,7 @@ export async function retryDelivery(manifest: BootstrapManifest, source: AgentLa
 	const refuse = (why: string): RecoveryReport => ({ task_id: manifest.task_id, action: "retry_delivery", assessments: [before], refused: why, next_steps: before.verdict === "retry_delivery" ? [] : before.next_steps });
 	if (closed) return refuse(`${closed}; recovery is not attempted for a closed run. Nothing was sent`);
 	if (before.verdict !== "retry_delivery") return refuse(`${before.reason}. Nothing was sent`);
-	const srcSpeaker = resolveSourceSpeaker(manifest, source);
+	const srcSpeaker = resolveSourceSpeaker(manifest, source, destination);
 	const destinationConfig = parseWorkerConfig(readJson<unknown>(join(dir, `${destination.instance_id}.config.json`)));
 	if (!destinationConfig.handoff_protocol) return refuse(`${destination.node_id} was launched before durable handoffs: it cannot verify a redelivery from the dispatcher, so only its own predecessor can notify it. Nothing was sent`);
 	const caps = (deps.resolveCapabilities ?? resolveRunnerCapabilities)(destinationConfig);
@@ -1218,7 +1339,7 @@ export async function retryDelivery(manifest: BootstrapManifest, source: AgentLa
 	if (!direct && !deps.wake) return refuse("no way to attempt a Coms wake-up from this session (Coms is not available). Nothing was sent");
 	const senderSession = deps.senderSession ?? `bootstrap-dispatcher-${manifest.task_id}`;
 	let sourceConfig = parseWorkerConfig(readJson<unknown>(join(dir, `${srcSpeaker.instanceId}.config.json`)));
-	if (srcSpeaker.state === "done") {
+	if (srcSpeaker.state === "done" || srcSpeaker.instanceId !== source.instance_id) {
 		sourceConfig = { ...sourceConfig, instance_id: source.instance_id, attempt_id: srcSpeaker.attemptId };
 	}
 	if (manifest.review_plan) {

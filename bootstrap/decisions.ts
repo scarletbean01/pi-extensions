@@ -52,6 +52,7 @@ export interface GraphLimits {
 }
 
 export type LimitSource = "request" | "project" | "global" | "built-in";
+export type RevisionLimitSource = LimitSource | "model ladder";
 
 /**
  * Shared worst-case extra attempt need for all review loops and persona fallbacks.
@@ -97,7 +98,9 @@ export interface PlannedDecision {
 	on_reject: string;
 	max_revisions: number;
 	on_exhausted: "needs_attention" | "failed";
-	max_revisions_source: LimitSource;
+	max_revisions_source: RevisionLimitSource;
+	/** Total tries of the builder's model ladder when the builder declares `models:` (replaces `max_revisions`). */
+	builder_ladder_tries?: number;
 	loop_body: string[];
 	reject_exit_codes?: number[];
 	structured_review?: boolean;
@@ -149,7 +152,10 @@ export function planDecisions(
 	project: GraphLimits,
 	global: GraphLimits,
 	resolveCapabilities: (node: PlannedNode) => NodeRunnerCapabilities | undefined = resolveRunnerCapabilities,
-	options?: { allowMaxTotalAttemptsWithoutDecision?: boolean },
+	options?: {
+		allowMaxTotalAttemptsWithoutDecision?: boolean;
+		builderLadderTries?: ReadonlyMap<string, number>;
+	},
 ) {
 	const resolveLimit = (key: LimitKey, label: string, requested: unknown, builtIn: number) =>
 		resolveConfiguredLimit(key, label, requested, builtIn, project, global);
@@ -327,7 +333,11 @@ export function planDecisions(
 			}
 		}
 		for (const id of loop_body) inLoop.add(id);
+		const builderLadderTotal = options?.builderLadderTries?.get(targetNode.node_id);
 		if (fallbackPersona !== undefined) {
+			if (builderLadderTotal !== undefined) {
+				throw new Error(`Node ${node.node_id}: combining a ladder builder (${targetNode.node_id}) with decision.fallback is not yet supported`);
+			}
 			if (!resolveCapabilities(targetNode)?.persona_fallback) {
 				throw new Error(`Node ${node.node_id}: decision.fallback target ${targetNode.node_id} cannot be a ${targetNode.kind ?? "agent"} node`);
 			}
@@ -335,10 +345,23 @@ export function planDecisions(
 				throw new Error(`Node ${node.node_id}: decision.fallback requires a two-agent loop body (got ${loop_body.join(" → ")})`);
 			}
 		}
-		const revisions = resolveLimit("maxRevisions", `max_revisions for ${node.node_id}`, decision.max_revisions, 3);
+		let max_revisions: number;
+		let max_revisions_source: RevisionLimitSource;
+		if (builderLadderTotal !== undefined) {
+			if (decision.max_revisions !== undefined) {
+				throw new Error(`${label}: cannot set max_revisions when builder node ${targetNode.node_id} uses a model ladder; the ladder's total tries (${builderLadderTotal}) replace max_revisions`);
+			}
+			max_revisions = builderLadderTotal - 1;
+			max_revisions_source = "model ladder";
+		} else {
+			const revisions = resolveLimit("maxRevisions", `max_revisions for ${node.node_id}`, decision.max_revisions, 3);
+			max_revisions = revisions.value;
+			max_revisions_source = revisions.source;
+		}
 		decisions.set(node.node_id, {
 			field, approve, reject, on_reject: targetNode.node_id, on_exhausted, loop_body,
-			max_revisions: revisions.value, max_revisions_source: revisions.source,
+			max_revisions, max_revisions_source,
+			...(builderLadderTotal !== undefined ? { builder_ladder_tries: builderLadderTotal } : {}),
 			...(rejectExitCodes !== undefined ? { reject_exit_codes: rejectExitCodes } : {}),
 			...(structuredReview ? { structured_review: true } : {}),
 			...(fallbackPersona !== undefined ? { fallback: { persona: fallbackPersona } } : {}),

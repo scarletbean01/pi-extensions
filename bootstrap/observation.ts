@@ -92,7 +92,8 @@ import {
 } from "./write-scope.ts";
 import type { DelegateEvidence } from "./delegate-evidence.ts";
 import { modelFailureLabel, readModelFailureCause, type ModelFailureCause } from "./model-failure.ts";
-import { collectLadderAttempts, readLadderCommitError, resolveLadderNodeSpeaker, runAttemptBudgetInfo } from "./ladder-state.ts";
+import { activeClaimedRevisionAttempt, collectLadderAttempts, isParkedBuilderUnavailable, readLadderCommitError, resolveLadderNodeSpeaker, runAttemptBudgetInfo } from "./ladder-state.ts";
+import { ladderFinalPath, readLadderFinal, resolveBuilderAttemptRecord } from "./ladder-speaker.ts";
 import { skippedLadderRungs, slotForNextAttempt, summarizeLadder, type LadderAttemptRecord } from "./model-ladder.ts";
 
 /** One agent's observable state, derived from durable files only (never from Herdr idle status). */
@@ -800,9 +801,12 @@ export function reviewAttempt(
 	const isFallbackAttempt = Boolean(loop.fallback?.instance_id && number === fallbackAttemptNumber(loop));
 	const fallbackBuilder = isFallbackAttempt && entry.instance_id === loop.target
 		? requireReviewedBuilderAttempt(manifest.session_dir, manifest.task_id, loop, number) : undefined;
-	const actorInstance = fallbackBuilder?.instance ?? entry.instance_id;
+	const resolvedBuilder = entry.instance_id === loop.target && !fallbackBuilder
+		? resolveBuilderAttemptRecord(manifest.session_dir, manifest.task_id, loop.target, number, Boolean(manifest.review_plan))
+		: undefined;
+	const actorInstance = fallbackBuilder?.instance ?? resolvedBuilder?.instance_id ?? entry.instance_id;
 	const actorPersona = fallbackBuilder && actorInstance === loop.fallback?.instance_id ? loop.fallback.persona : entry.persona_name;
-	const key = attemptKey(manifest.review_plan, actorInstance, fallbackBuilder?.attempt ?? number);
+	const key = resolvedBuilder?.key ?? attemptKey(manifest.review_plan, actorInstance, fallbackBuilder?.attempt ?? number);
 	const expected = { ...expectationFor(manifest, entry), instance_id: actorInstance, persona_name: actorPersona, attempt_id: key };
 	const resultFile = resultPath(manifest.session_dir, key);
 	if (existsSync(resultFile)) {
@@ -1622,7 +1626,27 @@ export function observeRunStatus(
 		if (available && loop) {
 			try {
 				finalization = readFinalization(manifest.session_dir, manifest.task_id, loop, entry.instance_id, manifest.topology, manifest.version);
-				if (finalization && finalization.attempt_id !== attemptId &&
+				let expectedFinalAttemptId = attemptId;
+				if (loop.target === entry.instance_id && loop.builder_ladder_tries !== undefined && entry.model_ladder?.length) {
+					const collected = collectLadderAttempts({
+						sessionDir: manifest.session_dir,
+						runId: manifest.task_id,
+						nodeId: entry.node_id,
+						personaName: entry.persona_name,
+						rootInstanceId: entry.instance_id,
+						ladder: entry.model_ladder,
+						hasReviewPlan: true,
+						reviewPlan: manifest.review_plan,
+						version: manifest.version,
+					});
+					const lastAtt = collected.attempts.at(-1);
+					const activeClaimed = lastAtt
+						? activeClaimedRevisionAttempt(manifest.session_dir, loop.reviewer, lastAtt.instance_id, lastAtt.attempt)
+						: undefined;
+					const latestBuilderNum = activeClaimed ?? lastAtt?.attempt;
+					if (latestBuilderNum !== undefined) expectedFinalAttemptId = attemptKey(manifest.review_plan, entry.instance_id, latestBuilderNum);
+				}
+				if (finalization && finalization.attempt_id !== expectedFinalAttemptId &&
 					!(loop.target === entry.instance_id && loop.fallback?.instance_id && escalations.get(loop.reviewer))) {
 					throw new Error("Finalization does not match the latest attempt");
 				}
@@ -1748,11 +1772,23 @@ export function observeRunStatus(
 								}
 							} else {
 								const deadMembers = loop.members.filter(memberId => {
+									// A ladder builder whose ladder has not finalized yet can be replaced by the dispatcher;
+									// a cancelled ladder builder is not a dead parked agent waiting for feedback.
+									if (memberId === loop.target && loop.builder_ladder_tries !== undefined) {
+										if (!existsSync(ladderFinalPath(manifest.session_dir, loop.target))) return false;
+										try {
+											const lf = readLadderFinal(manifest.session_dir, manifest.task_id, loop.target);
+											if (lf?.final_outcome === "cancelled") return false;
+										} catch { /* fall through */ }
+									}
 									const memberEntry = entryByInstance.get(memberId);
 									if (!memberEntry || (memberEntry.status !== "closed" && !exited(memberEntry))) return false;
 									if (memberId === entry.instance_id) return true;
 									const memberAttempt = reviewAttempts.get(memberId)?.number ?? 1;
-									return existsSync(resultPath(manifest.session_dir, attemptKey(manifest.review_plan, memberId, memberAttempt)));
+									const memberKey = (memberId === loop.target && loop.builder_ladder_tries !== undefined)
+										? resolveBuilderAttemptRecord(manifest.session_dir, manifest.task_id, memberId, memberAttempt, true).key
+										: attemptKey(manifest.review_plan, memberId, memberAttempt);
+									return existsSync(resultPath(manifest.session_dir, memberKey));
 								});
 								if (deadMembers.length) {
 									deadFeedback = true;
@@ -1814,8 +1850,11 @@ export function observeRunStatus(
 					}
 				} else {
 					try {
+						const nextAttemptKey = (loop.target === entry.instance_id && loop.builder_ladder_tries !== undefined && entry.model_ladder?.length)
+							? resolveBuilderAttemptRecord(manifest.session_dir, manifest.task_id, entry.instance_id, attemptNum + 1, true).key
+							: attemptKey(manifest.review_plan, entry.instance_id, attemptNum + 1);
 						if (readLoopTransition(manifest.session_dir, manifest.task_id, entry.instance_id, attemptNum)?.winner === "revision" &&
-							!existsSync(resultPath(manifest.session_dir, attemptKey(manifest.review_plan, entry.instance_id, attemptNum + 1)))) {
+							!existsSync(resultPath(manifest.session_dir, nextAttemptKey))) {
 							openRevisionTransition = true;
 							state.execution = "needs_attention";
 							state.execution_reason = `Revision attempt ${attemptNum + 1} transition was recorded without claiming the handoff`;
@@ -2473,15 +2512,18 @@ export function observeRunStatus(
 					rootInstanceId: rootEntry.instance_id,
 					ladder: rootEntry.model_ladder,
 					hasReviewPlan,
+					reviewPlan: manifest.review_plan,
 					version: manifest.version,
 					runLockHeld: runLockIsHeld,
 				});
+				const rootLoop = manifest.review_plan ? reviewLoopFor(manifest.review_plan, rootEntry.instance_id) : undefined;
+				const isLoopBuilder = Boolean(rootLoop && rootLoop.target === rootEntry.instance_id);
 				const latestSucc = collected.latest_succession;
 				const activeSucc = collected.pending && latestSucc
 					? (() => {
 						const slot = slotForNextAttempt(rootEntry.model_ladder!, collected.attempts);
 						return {
-							attempt: latestSucc.sequence + 1,
+							attempt: hasReviewPlan ? attemptNumber(latestSucc.successor_attempt_id) : latestSucc.sequence + 1,
 							model: latestSucc.successor_model ?? slot?.rung.model ?? rootEntry.model_ladder![0]!.model,
 							...(slot?.rung.thinking !== undefined ? { thinking: slot.rung.thinking } : {}),
 							rung_index: slot?.rung_index ?? Math.max(0, rootEntry.model_ladder!.length - 1),
@@ -2489,11 +2531,69 @@ export function observeRunStatus(
 						};
 					})()
 					: undefined;
+				const lastCollected = collected.attempts.at(-1);
+				const activeClaimedRev = (isLoopBuilder && rootLoop && lastCollected && !collected.final_record)
+					? activeClaimedRevisionAttempt(manifest.session_dir, rootLoop.reviewer, lastCollected.instance_id, lastCollected.attempt)
+					: undefined;
+				if (activeSucc && latestSucc && !collected.final_record && lastCollected?.instance_id !== latestSucc.successor_instance_id) {
+					rootState.attempt_id = latestSucc.successor_attempt_id;
+				} else if (lastCollected) {
+					rootState.attempt_id = activeClaimedRev !== undefined ? `${lastCollected.instance_id}.${activeClaimedRev}` : lastCollected.attempt_id;
+					if (activeClaimedRev !== undefined && isLoopBuilder && !collected.final_record) {
+						const rdyFile = readyPath(manifest.session_dir, lastCollected.instance_id);
+						let alive = false;
+						if (existsSync(rdyFile)) {
+							try { alive = processAlive(parseWorkerReady(readJson<unknown>(rdyFile))); } catch { /* ignore */ }
+						}
+						if (alive) {
+							rootState.execution = "running";
+							rootState.state = "working";
+							rootState.execution_reason = `revising on ${lastCollected.model} (attempt ${activeClaimedRev})`;
+							rootState.parked = false;
+							delete rootState.error;
+							settledPending.delete(rootState.node_id);
+							if (!pending.includes(rootState.node_id)) pending.push(rootState.node_id);
+						}
+					} else if (isLoopBuilder && lastCollected.instance_id === latestSucc?.successor_instance_id && !collected.final_record) {
+						const lastResFile = resultPath(manifest.session_dir, lastCollected.attempt_id);
+						if (existsSync(lastResFile)) {
+							try {
+								const lastComp = parseCompletion(readJson<unknown>(lastResFile), {
+									...expectationFor(manifest, rootEntry),
+									instance_id: lastCollected.instance_id,
+									persona_name: latestSucc.successor_persona,
+									attempt_id: lastCollected.attempt_id,
+								});
+								const existingIdx = results.findIndex(r => r.node_id?.toLowerCase() === rootEntry.node_id.toLowerCase());
+								const lastResult = { ...lastComp.result, node_id: rootEntry.node_id };
+								if (existingIdx >= 0) results[existingIdx] = lastResult;
+								else results.push(lastResult);
+								rootState.result_status = lastComp.result.status;
+								rootState.summary = lastComp.result.summary;
+								rootState.delivery = lastComp.delivery;
+								rootState.execution = executionFromResult(lastComp.result.status).state;
+								rootState.execution_reason = lastComp.result.summary;
+								if (lastComp.result.status === "success" && lastCollected.outcome !== "rejected") {
+									const rdyFile = readyPath(manifest.session_dir, lastCollected.instance_id);
+									let alive = false;
+									if (existsSync(rdyFile)) {
+										try { alive = processAlive(parseWorkerReady(readJson<unknown>(rdyFile))); } catch { /* ignore */ }
+									}
+									if (alive) {
+										rootState.state = "done";
+										rootState.parked = true;
+									}
+								}
+							} catch { /* keep prior projection */ }
+						}
+					}
+				}
 				const summary = summarizeLadder({
 					ladder: rootEntry.model_ladder,
 					attempts: collected.attempts,
-					remaining_run_budget: runBudgetInfo.remaining,
+					remaining_run_budget: lastCollected?.outcome === "rejected" ? undefined : runBudgetInfo.remaining,
 					cap_label: runBudgetInfo.cap_label,
+					in_review_loop: isLoopBuilder,
 					active_attempt: activeSucc,
 				});
 				rootState.current_model = summary.current_model;
@@ -2506,11 +2606,19 @@ export function observeRunStatus(
 					rootState.current_model = collected.final_record.last_model;
 					rootState.waiting_for_next_agent = false;
 					settledPending.add(rootState.node_id);
+					unsettledReviews.delete(rootState.node_id);
 					for (let idx = workerErrors.length - 1; idx >= 0; idx--) {
 						if (workerErrors[idx]!.startsWith(`${nodeLabel(rootEntry)}:`)) workerErrors.splice(idx, 1);
 					}
 					if (collected.final_record.final_outcome === "exhausted" || collected.final_record.final_outcome === "failure") {
-						rootState.execution = "failed";
+						const revDecision = isLoopBuilder && rootLoop
+							? readFinalization(manifest.session_dir, manifest.task_id, rootLoop, rootLoop.reviewer, manifest.topology, manifest.version)
+							: undefined;
+						if (revDecision?.exhausted?.state === "needs_attention") {
+							rootState.execution = "needs_attention";
+						} else {
+							rootState.execution = "failed";
+						}
 						rootState.state = "done";
 						rootState.execution_reason = collected.final_record.reason;
 						rootState.error = collected.final_record.reason;
@@ -2566,7 +2674,8 @@ export function observeRunStatus(
 					latestSucc.phase === "committed" || latestSucc.phase === "fencing_original" || latestSucc.phase === "launching"
 				);
 				const needsNextAgent = !collected.pending && !collected.root_blocked && !collected.cancelled && (
-					summary.next_step.action === "fresh_same_rung" || summary.next_step.action === "next_rung"
+					summary.next_step.action === "fresh_same_rung" || summary.next_step.action === "next_rung" ||
+					(summary.next_step.action === "continue_in_session" && isLoopBuilder && Boolean(rootLoop && lastCollected && isParkedBuilderUnavailable(manifest, rootLoop, lastCollected)))
 				);
 				if (succWaitingToStart || needsNextAgent) {
 					const waitingReason = succWaitingToStart ? latestSucc!.trigger_reason : summary.next_step.reason;

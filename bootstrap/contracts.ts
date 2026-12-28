@@ -13,7 +13,7 @@ import { parsePreviousRunReport, type PreviousRunReport } from "./restart-report
 import { requiredChecksOf } from "./evidence.ts";
 import { formatStructuredFindingsPreview, formatStructuredReviewContractInstructions, parseStructuredFindings, validateBoundReviewCompletion, type StructuredReviewFinding } from "./structured-review.ts";
 import { evaluateNodeVerification } from "./verification.ts";
-import { resolveLadderNodeSpeaker } from "./ladder-speaker.ts";
+import { resolveLadderNodeSpeaker, resolveLadderRootInstance } from "./ladder-speaker.ts";
 
 export interface OutputFieldSpec {
 	type: "string" | "number" | "integer" | "boolean" | "array" | "object";
@@ -1144,12 +1144,25 @@ export function readBoundedInput(params: {
 			throw new Error(`Result path for ${node_id} escapes session scope: ${target}`);
 		}
 		const raw = readFileSync(realTarget);
-		const parsed = JSON.parse(raw.toString("utf8")) as { result?: unknown };
+		const parsed = JSON.parse(raw.toString("utf8")) as Record<string, unknown>;
 		const actualHash = parsed?.result ? resultHash(parsed.result) : sha256Text(raw);
 		if (idxEntry?.result_hash && actualHash !== idxEntry.result_hash) {
 			throw new Error(`Result hash mismatch for ${node_id}: result content changed after completion`);
 		}
-		const slice = sliceUtf8Range(raw, offset, max_bytes);
+		// Omit builder model usage when a review loop's reviewer reads its builder's result,
+		// so the reviewer never learns which model produced the work.
+		const callerLoop = reviewLoopFor(config.review_plan, config.instance_id);
+		const hideModelFromReviewer = Boolean(
+			callerLoop && callerLoop.builder_ladder_tries !== undefined && callerLoop.reviewer === config.instance_id &&
+			resolveLadderRootInstance(config.session_dir, config.task_id, targetInstance) === callerLoop.target
+		);
+		const effectiveBuf = hideModelFromReviewer && isRecord(parsed) && "usage" in parsed
+			? (() => {
+				const { usage: _usage, ...withoutUsage } = parsed;
+				return Buffer.from(JSON.stringify(withoutUsage, null, 2) + "\n", "utf8");
+			})()
+			: raw;
+		const slice = sliceUtf8Range(effectiveBuf, offset, max_bytes);
 		return { source: target, node_id: idxEntry?.node_id ?? rosterEntry?.node_id ?? node_id, attempt_id: idxEntry?.attempt_id ?? (ladderSpeaker?.state === "done" ? ladderSpeaker.final.last_attempt_id : undefined), result_hash: idxEntry?.result_hash ?? actualHash, ...slice };
 	}
 	if (kind === "artifact") {

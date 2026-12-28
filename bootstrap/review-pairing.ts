@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import { fallbackAttemptNumber, type ReviewLoop } from "./review-plan.ts";
-import { isRecord, pathEntryExists, publishExclusive, readStartupJson } from "./session-store.ts";
+import { isRecord, pathEntryExists, publishExclusive, readJson, readStartupJson } from "./session-store.ts";
 
 export interface BuilderAttempt {
 	instance: string;
@@ -30,6 +30,10 @@ export function explicitReviewForBuilder(dir: string, run: string, loop: ReviewL
 	for (let review = 1; review <= lastReview(loop); review++) {
 		if (sameBuilderAttempt(readPairing(dir, run, loop, review), builder)) return review;
 	}
+}
+
+export function readReviewPairing(dir: string, run: string, loop: ReviewLoop, review: number): BuilderAttempt | undefined {
+	return readPairing(dir, run, loop, review);
 }
 
 /** Without a record, use the old lockstep assignment only if another review has not already claimed it. */
@@ -76,5 +80,58 @@ export function reviewMemberAttempt(dir: string, run: string, loop: ReviewLoop, 
 	if (builder?.instance === member) return builder.attempt;
 	if (member === loop.target && loop.fallback?.instance_id && review === fallbackAttemptNumber(loop)) {
 		return reviewedBuilderAttempt(dir, run, loop, loop.max_revisions + 1)?.attempt;
+	}
+}
+
+/**
+ * Derive the builder attempt that an incoming handoff to the reviewer carries,
+ * walking accepted handoff claims backwards across middle loop members when needed.
+ */
+export function resolveIncomingBuilderAttempt(
+	dir: string,
+	run: string,
+	loop: ReviewLoop,
+	sourceInstance: string,
+	sourceAttemptId: string | undefined,
+): BuilderAttempt | undefined {
+	const parseAttNum = (id: string | undefined): number | undefined => {
+		if (!id) return undefined;
+		const part = id.split(".").at(-1);
+		const n = Number(part);
+		return positiveAttempt(n) ? n : undefined;
+	};
+	let curInst = sourceInstance;
+	let curAtt = parseAttNum(sourceAttemptId);
+	const visited = new Set<string>();
+	for (;;) {
+		if (curInst === loop.target) {
+			return curAtt !== undefined ? { instance: loop.target, attempt: curAtt } : undefined;
+		}
+		if (loop.fallback?.instance_id && curInst === loop.fallback.instance_id) {
+			return curAtt !== undefined ? { instance: loop.fallback.instance_id, attempt: curAtt } : undefined;
+		}
+		if (!loop.members.includes(curInst) || curAtt === undefined || visited.has(curInst)) return undefined;
+		visited.add(curInst);
+		// Walk backward along accepted handoff claims inside this loop.
+		const targetPrefix = `${curInst}.${curAtt}.from-`;
+		let foundPrev: { instance: string; attempt: number } | undefined;
+		for (const candidate of loop.members) {
+			if (candidate === curInst || candidate === loop.reviewer) continue;
+			const claimFile = join(dir, `${targetPrefix}${candidate}.handoff.json`);
+			if (!pathEntryExists(claimFile)) continue;
+			try {
+				const raw = readJson<unknown>(claimFile);
+				if (isRecord(raw) && raw.run_id === run && isRecord(raw.source) && typeof raw.source.attempt_id === "string") {
+					const n = parseAttNum(raw.source.attempt_id);
+					if (n !== undefined) {
+						foundPrev = { instance: candidate, attempt: n };
+						break;
+					}
+				}
+			} catch { /* ignore unreadable claim */ }
+		}
+		if (!foundPrev) return undefined;
+		curInst = foundPrev.instance;
+		curAtt = foundPrev.attempt;
 	}
 }

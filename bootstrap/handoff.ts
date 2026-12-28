@@ -16,8 +16,8 @@
  */
 import { attemptAuthorized, attemptKey, attemptNumber, claimRevisionTransition, escalationSettled, fallbackAttemptNumber, interruptedEscalationReason, isFallbackInstance, readEscalation, type EscalationRecord, readFinalization, revisionReserved, revisionSourceForAttempt, reviewLoopFor, type ReviewPlan } from "./review-loop.ts";
 import { contradictoryOfferClaimReason, interruptedSuccessionReason, readNodeSuccession, successionOfferDigest, successionOutcomeKey, successionRecordPath, type SuccessionRecord } from "./succession-store.ts";
-import { resolveLadderNodeSpeaker } from "./ladder-speaker.ts";
-import { recordReviewedBuilderAttempt, reviewedBuilderAttempt } from "./review-pairing.ts";
+import { readRootWorkerConfigSafe, resolveBuilderAttemptRecord, resolveLadderNodeSpeaker, resolveLadderRootInstance } from "./ladder-speaker.ts";
+import { readReviewPairing, recordReviewedBuilderAttempt, resolveIncomingBuilderAttempt, reviewedBuilderAttempt } from "./review-pairing.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readdirSync } from "node:fs";
 import { createConnection } from "node:net";
@@ -44,7 +44,7 @@ export const handoffRecoveryPath = (dir: string, destinationInstance: string, so
 	join(dir, `${edgePrefix(destinationInstance, sourceInstance)}.handoff-recovery.json`);
 
 export const handoffSourceScope = (config: Pick<WorkerConfig, "topology" | "predecessor" | "review_plan" | "succession">, sourceInstance?: string): string | undefined =>
-	config.succession ? (sourceInstance ?? config.succession.predecessor_instance_id) : (config.topology === "graph" || config.review_plan ? (sourceInstance ?? config.predecessor) : undefined);
+	config.succession ? (sourceInstance ?? config.predecessor ?? config.succession.predecessor_instance_id) : (config.topology === "graph" || config.review_plan ? (sourceInstance ?? config.predecessor) : undefined);
 
 export type HandoffTransport = "coms" | "pane_fallback" | "failed" | "skipped";
 
@@ -893,12 +893,17 @@ export function evaluateHandoff(input: { config: WorkerConfig; expectedSession: 
  */
 export function claimHandoff(config: WorkerConfig, proceed: Extract<HandoffDecision, { outcome: "proceed" }>, senderSession: string, now = new Date().toISOString()): { outcome: "accepted"; claim: HandoffClaim | LegacyHandoffClaim } | { outcome: "duplicate"; claim: HandoffClaim | LegacyHandoffClaim } | { outcome: "rejected"; reason: string; claim?: undefined } {
 	const attempt = attemptNumber(config.attempt_id);
-	const loop = reviewLoopFor(config.review_plan, config.instance_id);
+	const loop = reviewLoopFor(config.review_plan, config.succession?.root_instance_id ?? config.instance_id);
 	const review = loop?.reviewer === config.instance_id ? loop : undefined;
-	const builder = review && reviewedBuilderAttempt(config.session_dir, config.task_id, review, attempt);
+	const sourceAttemptId = proceed.predecessor.identity?.attempt_id;
+	const derivedBuilder = review && (
+		review.builder_ladder_tries !== undefined
+			? resolveIncomingBuilderAttempt(config.session_dir, config.task_id, review, config.predecessor ?? "", sourceAttemptId)
+			: undefined
+	);
+	const builder = review ? (derivedBuilder ?? reviewedBuilderAttempt(config.session_dir, config.task_id, review, attempt)) : undefined;
 	if (review) {
 		if (!builder) return { outcome: "rejected", reason: "no builder is assigned to this review" };
-		const sourceAttemptId = proceed.predecessor.identity?.attempt_id;
 		if ((config.predecessor === review.target || isFallbackInstance(review, config.predecessor ?? "")) &&
 			(config.predecessor !== builder.instance || (sourceAttemptId && attemptNumber(sourceAttemptId) !== builder.attempt))) {
 			return { outcome: "rejected", reason: "handoff source does not match the builder assigned to this review" };
@@ -1098,7 +1103,8 @@ export function latestReviewAttempt(input: {
 	predecessor?: string;
 }): { number: number; source?: string; sourceAttempt?: number } {
 	const { dir, runId, plan, instance, node, predecessor } = input;
-	const loop = reviewLoopFor(plan, instance);
+	const rootInstance = resolveLadderRootInstance(dir, runId, instance);
+	const loop = reviewLoopFor(plan, rootInstance);
 	let current: { number: number; source?: string; sourceAttempt?: number } = { number: 1, source: predecessor, sourceAttempt: predecessor ? 1 : undefined };
 	if (!loop) return current;
 	if (isFallbackInstance(loop, instance)) {
@@ -1109,15 +1115,26 @@ export function latestReviewAttempt(input: {
 		const first = revisionSourceForAttempt(dir, runId, loop, instance, 1, predecessor);
 		current = { number: 1, source: first.predecessor, sourceAttempt: first.predecessor_attempt };
 	}
-	if (instance !== loop.target && !predecessor) return current;
+	if (rootInstance !== loop.target && !predecessor) return current;
 	const hasFallbackPass = instance === loop.reviewer && Boolean(loop.fallback?.instance_id && readEscalation(dir, runId, loop));
 	const maxAttempt = hasFallbackPass ? fallbackAttemptNumber(loop) : loop.max_revisions + 1;
 	for (let number = 2; number <= maxAttempt; number++) {
 		const attemptId = `${instance}.${number}`;
 		const terminal = existsSync(dispositionPath(dir, attemptId)) || existsSync(join(dir, `${attemptId}.error.json`));
-		if (instance === loop.target && !terminal && !existsSync(handoffClaimPath(dir, attemptId, loop.reviewer))) break;
-		const { predecessor: source, predecessor_attempt: sourceAttempt } = revisionSourceForAttempt(dir, runId, loop, instance, number, predecessor);
-		if (!source) break;
+		if (rootInstance === loop.target && !terminal && !existsSync(handoffClaimPath(dir, attemptId, loop.reviewer))) break;
+		let { predecessor: source, predecessor_attempt: sourceAttempt } = revisionSourceForAttempt(dir, runId, loop, instance, number, predecessor);
+		if (!source && loop.builder_ladder_tries !== undefined && rootInstance !== loop.target && predecessor === loop.target) {
+			const predClaim = handoffClaimPath(dir, attemptId, predecessor);
+			if (existsSync(predClaim)) {
+				source = predecessor;
+			}
+		}
+		if (!source) {
+			if (terminal && rootInstance !== loop.target && attemptAuthorized(dir, runId, loop, instance, number)) {
+				current = { number };
+			}
+			break;
+		}
 		const path = handoffClaimPath(dir, attemptId, source);
 		if (!existsSync(path)) {
 			if (terminal && attemptAuthorized(dir, runId, loop, instance, number)) {
@@ -1129,7 +1146,13 @@ export function latestReviewAttempt(input: {
 		const claim = parseHandoffClaim(readJson<unknown>(path), {
 			run_id: runId, source_instance_id: source, destination: { instance_id: instance, node_id: node, attempt_id: attemptId },
 		});
-		if (isLegacyClaim(claim) || claim.source.attempt_id !== `${source}.${sourceAttempt}`) {
+		if (loop.builder_ladder_tries !== undefined && rootInstance !== loop.target && source === loop.target && !isLegacyClaim(claim) && !readReviewPairing(dir, runId, loop, number)) {
+			sourceAttempt = attemptNumber(claim.source.attempt_id);
+		}
+		const expectedSourceAttemptId = source === loop.target && loop.builder_ladder_tries !== undefined
+			? resolveBuilderAttemptRecord(dir, runId, source, sourceAttempt!, true).attempt_id
+			: `${source}.${sourceAttempt}`;
+		if (isLegacyClaim(claim) || claim.source.attempt_id !== expectedSourceAttemptId) {
 			throw new Error(`Invalid revision handoff claim for ${attemptId}`);
 		}
 		current = { number, source, sourceAttempt };
@@ -1233,8 +1256,29 @@ export function describeHandoff(sessionDir: string, source: string, destination:
 				});
 				if (inputDigest(saved.result) !== acceptedDigest) problems.push("the accepted input digest does not match the saved result of the source");
 			} else if (ladderSpeaker.state === "waiting") {
-				// Finding J: acceptance recorded before the ladder finished is itself invalid.
-				problems.push("the handoff was accepted before the source model ladder finished");
+				// Inside the builder's own review loop, reviewers and middle nodes always accept
+				// before ladder-final.json exists. Check the claimed builder attempt's digest instead.
+				const runId = expected?.run_id ?? acceptedRunId;
+				const rootCfg = readRootWorkerConfigSafe(sessionDir, source);
+				const srcLoop = rootCfg?.review_plan ? reviewLoopFor(rootCfg.review_plan, source) : undefined;
+				const destLoop = rootCfg?.review_plan ? reviewLoopFor(rootCfg.review_plan, resolveLadderRootInstance(sessionDir, runId, destinationInstance)) : undefined;
+				if (srcLoop && srcLoop === destLoop && srcLoop.target === source) {
+					const claimedAttemptId = modern?.source.attempt_id ?? joinSource?.attempt_id;
+					if (claimedAttemptId) {
+						const claimedInst = claimedAttemptId.split(".")[0] ?? source;
+						const resolvedInst = resolveLadderRootInstance(sessionDir, runId, claimedInst) === source ? claimedInst : source;
+						const saved = parseCompletion(readJson<unknown>(resultPath(sessionDir, claimedAttemptId)), {
+							run_id: runId,
+							instance_id: resolvedInst,
+							attempt_id: claimedAttemptId,
+							...(expected?.version !== undefined ? { version: expected.version } : {}),
+						});
+						if (inputDigest(saved.result) !== acceptedDigest) problems.push("the accepted input digest does not match the saved result of the source");
+					}
+				} else {
+					// Finding J: acceptance recorded before the ladder finished is itself invalid.
+					problems.push("the handoff was accepted before the source model ladder finished");
+				}
 			} else if (ladderSpeaker.state === "not_ladder") {
 				const sourceAttempt = destinationInstance !== destination ? modern?.source.attempt_id ?? joinSource?.attempt_id : undefined;
 				const saved = parseCompletion(readJson<unknown>(resultPath(sessionDir, sourceAttempt ?? source)), {

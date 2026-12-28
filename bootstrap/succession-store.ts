@@ -78,6 +78,8 @@ export interface SuccessionRecord {
 	successor_attempt_id: string;
 	successor_persona: string;
 	successor_model?: string;
+	/** Set when this succession is covered by an already-reserved review-loop revision (`<reviewer>.<rev>.revision.json`). */
+	review_revision?: number;
 	trigger_reason: string;
 	input_digest: string;
 	phase: SuccessionPhase;
@@ -134,6 +136,7 @@ export function successionOfferPayload(record: Pick<
 	| "successor_attempt_id"
 	| "successor_persona"
 	| "successor_model"
+	| "review_revision"
 	| "trigger_reason"
 >) {
 	return {
@@ -148,6 +151,7 @@ export function successionOfferPayload(record: Pick<
 		successor_attempt_id: record.successor_attempt_id,
 		successor_persona: record.successor_persona,
 		...(record.successor_model !== undefined ? { successor_model: record.successor_model } : {}),
+		...(record.review_revision !== undefined ? { review_revision: record.review_revision } : {}),
 		trigger_reason: record.trigger_reason,
 	};
 }
@@ -292,6 +296,9 @@ export function parseSuccessionRecord(raw: unknown, expectedRunId?: string, expe
 	}
 	if (raw.successor_model !== undefined && !validNonEmpty(raw.successor_model)) {
 		throw new Error("Succession record invalid successor_model");
+	}
+	if (raw.review_revision !== undefined && (typeof raw.review_revision !== "number" || !Number.isSafeInteger(raw.review_revision) || raw.review_revision < 2)) {
+		throw new Error("Succession record invalid review_revision");
 	}
 	if (!validNonEmpty(raw.trigger_reason)) throw new Error("Succession record missing trigger_reason");
 	if (typeof raw.input_digest !== "string" || !/^[0-9a-f]{64}$/.test(raw.input_digest)) {
@@ -464,6 +471,7 @@ export function commitNodeSuccession(params: {
 	successor_attempt_id: string;
 	successor_persona: string;
 	successor_model?: string;
+	review_revision?: number;
 	trigger_reason: string;
 	durable?: boolean;
 }): SuccessionRecord {
@@ -488,7 +496,8 @@ export function commitNodeSuccession(params: {
 			if (existingAtSeq.handoff_id === hid && existingAtSeq.input_digest === digest &&
 				existingAtSeq.successor_instance_id === params.successor_instance_id &&
 				existingAtSeq.successor_persona === params.successor_persona &&
-				existingAtSeq.successor_model === params.successor_model) {
+				existingAtSeq.successor_model === params.successor_model &&
+				existingAtSeq.review_revision === params.review_revision) {
 				return existingAtSeq;
 			}
 			throw new Error(`Conflicting succession record for ${params.root_instance_id} sequence ${params.sequence}`);
@@ -528,6 +537,7 @@ export function commitNodeSuccession(params: {
 			successor_attempt_id: params.successor_attempt_id,
 			successor_persona: params.successor_persona,
 			...(params.successor_model !== undefined ? { successor_model: params.successor_model } : {}),
+			...(params.review_revision !== undefined ? { review_revision: params.review_revision } : {}),
 			trigger_reason: params.trigger_reason,
 			input_digest: digest,
 			phase: "committed",

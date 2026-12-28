@@ -469,18 +469,47 @@ test("direct launch succeeds for ladders while review loops and Factory publicat
 		},
 	});
 
-	// Ladder persona as review loop builder is refused.
+	// Ladder persona as review loop builder is accepted (tries replace max_revisions).
+	const builderLoopPlan = f.service.plan({
+		topology: "chain",
+		task: "Loop builder ladder",
+		project_cwd: f.cwd,
+		agents: [
+			{ node_id: "build", persona: "climber", sub_task: "build" },
+			{ node_id: "review", persona: "reviewer", sub_task: "review", decision: { on_reject: "build" } },
+		],
+	}, model);
+	const reviewNode = builderLoopPlan.agents.find(a => a.node_id === "review")!;
+	assert.equal(reviewNode.decision?.builder_ladder_tries, 3);
+	assert.equal(reviewNode.decision?.max_revisions, 2);
+	assert.equal(builderLoopPlan.worst_case_attempts, 6);
+
+	// Setting max_revisions on a ladder-builder loop is a planning error.
 	assert.throws(
 		() => f.service.plan({
 			topology: "chain",
-			task: "Loop builder ladder",
+			task: "Loop builder ladder with max_revisions",
 			project_cwd: f.cwd,
 			agents: [
 				{ node_id: "build", persona: "climber", sub_task: "build" },
-				{ node_id: "review", persona: "reviewer", sub_task: "review", decision: { on_reject: "build" } },
+				{ node_id: "review", persona: "reviewer", sub_task: "review", decision: { on_reject: "build", max_revisions: 2 } },
 			],
 		}, model),
-		/Node build.*not yet supported in review loops/i,
+		/cannot set max_revisions.*model ladder/i,
+	);
+
+	// Combining a ladder builder with decision.fallback is refused until ticket 10.
+	assert.throws(
+		() => f.service.plan({
+			topology: "chain",
+			task: "Loop builder ladder with fallback",
+			project_cwd: f.cwd,
+			agents: [
+				{ node_id: "build", persona: "climber", sub_task: "build" },
+				{ node_id: "review", persona: "reviewer", sub_task: "review", decision: { on_reject: "build", structured_review: true, fallback: { persona: "implementer" } } },
+			],
+		}, model),
+		/combining a ladder builder.*decision\.fallback/i,
 	);
 
 	// Ladder persona as review loop reviewer is refused.
@@ -494,7 +523,7 @@ test("direct launch succeeds for ladders while review loops and Factory publicat
 				{ node_id: "review", persona: "climber", sub_task: "review", decision: { on_reject: "build" } },
 			],
 		}, model),
-		/Node review.*not yet supported in review loops/i,
+		/Node review.*not yet supported on reviewers or middle nodes in review loops/i,
 	);
 
 	// Ladder persona as fallback persona is refused.

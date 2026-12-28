@@ -28,6 +28,8 @@ export interface LadderAttemptRecord {
 	reason?: string;
 	status?: "success" | "partial" | "failure";
 	model_failure_cause?: ModelFailureCause;
+	/** Review attempt number that judged this builder attempt (when in a review loop). */
+	review_attempt?: number;
 }
 
 export interface LadderOutcomeInput {
@@ -141,6 +143,21 @@ export function skippedLadderRungs(attempts: readonly LadderAttemptRecord[] | un
 /** Total number of tries declared across all rungs of a ladder. */
 export function totalLadderTries(ladder: readonly ResolvedModelRung[]): number {
 	return ladder.reduce((sum, rung) => sum + rung.tries, 0);
+}
+
+/** Remaining tries available across non-skipped rungs after `attempts`. */
+export function remainingLadderTries(
+	ladder: readonly ResolvedModelRung[],
+	attempts: readonly LadderAttemptRecord[],
+): number {
+	const { usedByRung, skipped } = advanceStats(ladder, attempts);
+	let remaining = 0;
+	for (let i = 0; i < ladder.length; i++) {
+		if (skipped.has(i)) continue;
+		const rung = ladder[i]!;
+		remaining += Math.max(0, rung.tries - (usedByRung[i] ?? 0));
+	}
+	return remaining;
 }
 
 /**
@@ -332,7 +349,7 @@ export function decideLadderStep(ctx: LadderContext): LadderNextStep {
 				: `Model ladder exhausted after ${attempts.length} attempt(s)${skippedNote}; handing off to persona fallback: ${describeFailureReason(last)}`,
 		};
 	}
-	if (last.status === "partial") {
+	if (last.status === "partial" && last.outcome !== "rejected") {
 		return {
 			action: "finished",
 			final_outcome: "partial",

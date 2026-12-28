@@ -1147,7 +1147,30 @@ export function preparePlan(
 		includeFactoryKnowledge: request.use_factory_knowledge === true,
 	});
 	const learnedConstraints = launchEvidence.learned_constraints;
-	const decisionPlan = planDecisions(request, nodes, projectLimits, globalLimits, undefined, { allowMaxTotalAttemptsWithoutDecision: true });
+	const hasAgentNode = nodes.some(node => node.kind !== "command" && node.kind !== "delegate");
+	const inlinePersonas = resolveInlinePersonas(request.personas);
+	let available: AgentDef[] | undefined;
+	const scannedAgents = () => (available ??= hasAgentNode ? scanAgents(cwd, agentDir) : []);
+	const builderLadderTries = new Map<string, number>();
+	for (const agent of request.agents) {
+		const targetRef = agent.decision?.on_reject;
+		if (typeof targetRef !== "string" || !targetRef.trim()) continue;
+		const targetNode = nodes.find(node => node.node_id.toLowerCase() === targetRef.trim().toLowerCase());
+		if (!targetNode || targetNode.kind === "command" || targetNode.kind === "delegate") continue;
+		const inlineDef = inlinePersonas.get(targetNode.persona.toLowerCase());
+		const def = inlineDef ?? scannedAgents().find(candidate => candidate.name.toLowerCase() === targetNode.persona.toLowerCase());
+		if (!def || def.models === undefined) continue;
+		try {
+			const ladder = resolveModelLadder(def, aliases);
+			if (ladder) builderLadderTries.set(targetNode.node_id, totalLadderTries(ladder));
+		} catch {
+			// Deferred to resolvePersonaEntry so the persona error keeps its standard label.
+		}
+	}
+	const decisionPlan = planDecisions(request, nodes, projectLimits, globalLimits, undefined, {
+		allowMaxTotalAttemptsWithoutDecision: true,
+		...(builderLadderTries.size > 0 ? { builderLadderTries } : {}),
+	});
 	for (const node of nodes) {
 		if (node.kind === "delegate" && decisionPlan?.decisions.has(node.node_id)) {
 			const caps = deps.env[STUB_DELEGATE_FLAG] === "1"
@@ -1161,10 +1184,6 @@ export function preparePlan(
 			throw new Error(`Node ${node.node_id}: only an intervention-enabled decision node may offer routing choices`);
 		}
 	}
-	const hasAgentNode = nodes.some(node => node.kind !== "command" && node.kind !== "delegate");
-	const inlinePersonas = resolveInlinePersonas(request.personas);
-	let available: AgentDef[] | undefined;
-	const scannedAgents = () => (available ??= hasAgentNode ? scanAgents(cwd, agentDir) : []);
 
 	const globalCommon = validateCommonExtensionsConfig(globalConfigPath, globalConfig.commonExtensions);
 	const projectCommon = validateCommonExtensionsConfig(projectConfigPath, projectConfig.commonExtensions);
@@ -1275,13 +1294,14 @@ export function preparePlan(
 				personaContentSha256: contentSha256,
 			});
 		}
-		// Refuse ladder personas inside review loops and on fallback personas until review-loop ladder support lands.
+		// Refuse ladder personas on non-builder loop members (ticket 09) and fallback personas (ticket 10).
 		const mappedByNodeId = new Map(mapped.map(entry => [entry.node.node_id, entry]));
 		for (const [reviewerNodeId, decision] of decisionPlan.decisions) {
 			for (const memberId of decision.loop_body) {
+				if (memberId === decision.on_reject) continue;
 				const member = mappedByNodeId.get(memberId);
 				if (member?.modelLadder) {
-					throw new Error(`Node ${memberId} (persona ${member.def.name}): model ladders (\`models:\`) are not yet supported in review loops (loop ${decision.on_reject} → ${reviewerNodeId}); review-loop ladder support is not yet implemented.`);
+					throw new Error(`Node ${memberId} (persona ${member.def.name}): model ladders (\`models:\`) are not yet supported on reviewers or middle nodes in review loops (loop ${decision.on_reject} → ${reviewerNodeId}); support lands in a later release.`);
 				}
 			}
 			const fallback = fallbackSpecs.get(reviewerNodeId);
@@ -1328,7 +1348,11 @@ export function preparePlan(
 	}
 	let ladderBudget: PreparedPlan["ladderBudget"];
 	if (hasModelLadder) {
-		const extraLadderTries = mapped.reduce((sum, entry) => sum + (entry.modelLadder ? totalLadderTries(entry.modelLadder) - 1 : 0), 0);
+		const loopBuilderIds = new Set(decisionPlan ? [...decisionPlan.decisions.values()].map(d => d.on_reject) : []);
+		const extraLadderTries = mapped.reduce(
+			(sum, entry) => sum + (entry.modelLadder && !loopBuilderIds.has(entry.node.node_id) ? totalLadderTries(entry.modelLadder) - 1 : 0),
+			0,
+		);
 		const loopAndFallbackNeed = decisionPlan ? computeLoopAndFallbackBudget(decisionPlan.decisions.values()) : 0;
 		const uncappedNeed = nodes.length + loopAndFallbackNeed + extraLadderTries;
 		const resolvedBudget = resolveConfiguredLimit("maxTotalAttempts", "max_total_attempts", request.max_total_attempts, uncappedNeed, projectLimits, globalLimits);
@@ -1566,8 +1590,9 @@ export function buildPlanPreview(
 	const evidenceSummary = summarizeLaunchTimeEvidence(launchEvidence);
 	const factoryKnowledge = launchEvidence.factory_knowledge;
 	const hasModelLadder = mapped.some(entry => entry.modelLadder !== undefined);
+	const loopBuilderIds = new Set(decisionPlan ? [...decisionPlan.decisions.values()].map(d => d.on_reject) : []);
 	const extraLadderTries = hasModelLadder
-		? mapped.reduce((sum, entry) => sum + (entry.modelLadder ? totalLadderTries(entry.modelLadder) - 1 : 0), 0)
+		? mapped.reduce((sum, entry) => sum + (entry.modelLadder && !loopBuilderIds.has(entry.node.node_id) ? totalLadderTries(entry.modelLadder) - 1 : 0), 0)
 		: 0;
 	const loopAndFallbackNeed = decisionPlan ? computeLoopAndFallbackBudget(decisionPlan.decisions.values()) : 0;
 	const uncappedNeed = nodes.length + loopAndFallbackNeed + extraLadderTries;

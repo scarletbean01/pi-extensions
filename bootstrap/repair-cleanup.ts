@@ -56,7 +56,7 @@ import {
 import { advanceAllSuccessions, needsAnySuccessionAdvance } from "./succession.ts";
 import { clearLaunchOwner, isLaunchOwnerAlive, readNodeSuccessions, successionOutcomeKey } from "./succession-store.ts";
 import { advanceModelLadders, finalizeCancelledLadderEntry } from "./ladder-runner.ts";
-import { collectLadderAttempts, needsAnyLadderAdvance, readLadderFinal, resolveLadderNodeSpeaker } from "./ladder-state.ts";
+import { activeClaimedRevisionAttempt, collectLadderAttempts, needsAnyLadderAdvance, readLadderFinal, resolveLadderNodeSpeaker } from "./ladder-state.ts";
 import { contradictoryAdmissionReason, currentAttempt, handoffClaimPath, handoffOfferPath, markHandoffQueued, parseHandoffOffer, sendViaUnixComs } from "./handoff.ts";
 import { verifyManagedBoundReviewPlan } from "./factory-requests.ts";
 import { effectiveDependencyPolicy, decideAdmission, executionFromResult } from "./outcomes.ts";
@@ -938,7 +938,17 @@ export async function recover(
 				throw new Error(`Ambiguous source ${request.source} for ${request.agent}; name an instance_id`);
 			}
 			const succMatches = matching.filter(e => e.succession !== undefined);
-			const newest = (request.source === undefined && succMatches.length) ? succMatches.at(-1)! : atNewest[0];
+			const unclaimedFeedback = request.source === undefined && succMatches.length
+				? atNewest.filter(e =>
+					e.succession === undefined &&
+					attemptNumber(e.destination.attempt_id) > 1 &&
+					!existsSync(handoffClaimPath(manifest.session_dir, attemptKey(manifest.review_plan, e.destination.instance_id, attemptNumber(e.destination.attempt_id)), e.source.instance_id)))
+				: [];
+			const newest = unclaimedFeedback.length
+				? unclaimedFeedback.at(-1)!
+				: (request.source === undefined && succMatches.length)
+					? succMatches.at(-1)!
+					: atNewest[0];
 			const host = deps.hostForManifest(manifest);
 			const paneWake = options.paneWake ?? (req => host.sendWakeUp(req));
 			return retryDelivery(manifest, newest.source, newest.destination, { ...options, paneWake, senderSession: options.senderSession ?? deps.dispatcher()?.session_id }, newest.succession);
@@ -1165,12 +1175,43 @@ function activeLadderSuccessor(manifest: BootstrapManifest, entry: AgentLaunch):
 	if (speaker.state !== "waiting" || speaker.active_instance_id === entry.instance_id) return undefined;
 	const rec = speaker.chain.at(-1);
 	if (!rec || rec.successor_instance_id !== speaker.active_instance_id) return undefined;
-	const key = successionOutcomeKey(rec, Boolean(manifest.review_plan));
+	let attemptId = rec.successor_attempt_id;
+	let key = successionOutcomeKey(rec, Boolean(manifest.review_plan));
+	if (manifest.review_plan) {
+		const loop = reviewLoopFor(manifest.review_plan, entry.instance_id);
+		if (loop && loop.target === entry.instance_id) {
+			try {
+				const collected = collectLadderAttempts({
+					sessionDir: manifest.session_dir,
+					runId: manifest.task_id,
+					nodeId: entry.node_id,
+					personaName: entry.persona_name,
+					rootInstanceId: entry.instance_id,
+					ladder: entry.model_ladder,
+					hasReviewPlan: true,
+					reviewPlan: manifest.review_plan,
+					version: manifest.version,
+				});
+				const last = collected.attempts.at(-1);
+				const activeClaimed = activeClaimedRevisionAttempt(
+					manifest.session_dir,
+					loop.reviewer,
+					rec.successor_instance_id,
+					last?.instance_id === rec.successor_instance_id ? last.attempt : attemptNumber(rec.successor_attempt_id),
+				);
+				const currentNum = activeClaimed ?? (last?.instance_id === rec.successor_instance_id ? last.attempt : undefined);
+				if (currentNum !== undefined) {
+					attemptId = `${rec.successor_instance_id}.${currentNum}`;
+					key = attemptId;
+				}
+			} catch { /* fall back to succession record's first attempt */ }
+		}
+	}
 	const launch: AgentLaunch = {
 		...entry,
 		instance_id: rec.successor_instance_id,
 		persona_name: rec.successor_persona,
-		attempt_id: rec.successor_attempt_id,
+		attempt_id: attemptId,
 		label: `${manifest.task_id}:${rec.successor_instance_id}`,
 		...(rec.tab_id !== undefined ? { tab_id: rec.tab_id } : { tab_id: undefined }),
 		...(rec.pane_id !== undefined ? { pane_id: rec.pane_id } : { pane_id: undefined }),
@@ -1460,9 +1501,11 @@ async function cancelEntries(
 					rootInstanceId: entry.instance_id,
 					ladder: entry.model_ladder,
 					hasReviewPlan: Boolean(manifest.review_plan),
+					reviewPlan: manifest.review_plan,
 					version: manifest.version,
 				});
 				if (collected.root_blocked) return false;
+				if (collected.pending) return true;
 				const last = collected.attempts.at(-1);
 				return !last || last.outcome !== "successful";
 			} catch {
@@ -1608,7 +1651,7 @@ async function cancelEntries(
 			cancelled.push(entry.node_id);
 		};
 		// Decide from the node's live state (active later ladder agent) BEFORE inspecting what attempt 1 left behind.
-		if (available && entry.model_ladder?.length && !reviewLoopFor(manifest.review_plan, entry.instance_id) && activeLadderSuccessor(manifest, entry) && isUnfinishedLadder(entry)) {
+		if (available && entry.model_ladder?.length && activeLadderSuccessor(manifest, entry) && isUnfinishedLadder(entry)) {
 			await cancelUnfinishedLadder(entry);
 			continue;
 		}
@@ -2028,7 +2071,7 @@ async function cancelRun(
 			// keeps holds intact and remains retryable.
 			if (!manifest.session_dir_removed) {
 				for (const entry of forceCloseTargets) {
-					if (entry.status === "closed" && entry.model_ladder?.length && cancelled.includes(entry.node_id) && !reviewLoopFor(manifest.review_plan, entry.instance_id)) {
+					if (entry.status === "closed" && entry.model_ladder?.length && cancelled.includes(entry.node_id)) {
 						finalizeCancelledLadderEntry(manifest, entry);
 					}
 				}
@@ -2151,7 +2194,7 @@ export async function cleanup(
 		await closeOwnedEntries(deps, manifest, selected, subset, signal);
 		if (!manifest.session_dir_removed) {
 			for (const entry of selected) {
-				if (entry.status !== "closed" || !entry.model_ladder?.length || reviewLoopFor(manifest.review_plan, entry.instance_id)) continue;
+				if (entry.status !== "closed" || !entry.model_ladder?.length) continue;
 				const activeSucc = activeLadderSuccessor(manifest, entry);
 				if (activeSucc && !manifest.cleanup_errors?.some(err => err.includes(activeSucc.launch.instance_id))) {
 					const rdyFile = readyPath(manifest.session_dir, activeSucc.launch.instance_id);

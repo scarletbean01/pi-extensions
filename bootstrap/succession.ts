@@ -11,7 +11,7 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { cancelPath, runCancelPath, type ProgressSnapshot } from "./cancellation.ts";
-import { holdCheckoutObservationForSuccession, releaseCheckoutObservationGroup } from "./checkout-observation.ts";
+import { holdCheckoutObservationForSuccession, nodeCooperationGroupForRoot, releaseCheckoutObservationGroup } from "./checkout-observation.ts";
 import {
 	contradictoryAdmissionReason, contradictoryNodeSuccessionReason, handoffClaimPath, handoffOfferPath,
 	markHandoffQueued, nodeSuccessionNotification, parseHandoffOffer, sendViaUnixComs, writeNodeSuccessionOffer,
@@ -25,7 +25,7 @@ import {
 import { modelMatches } from "./model-utils.ts";
 import {
 	attemptKey, finalizeReview, interruptedEscalationReason, readEscalation, readFinalization,
-	syntheticFallbackLaunch, updateEscalation, type EscalationRecord, type ReviewLoop,
+	reviewLoopFor, syntheticFallbackLaunch, updateEscalation, type EscalationRecord, type ReviewLoop,
 } from "./review-loop.ts";
 import { requireReviewedBuilderAttempt } from "./review-pairing.ts";
 import {
@@ -35,14 +35,13 @@ import {
 	type AgentLaunch, type BootstrapManifest, type WorkerConfig,
 } from "./session-store.ts";
 import { ownershipPath, parseOwnershipRecord } from "./ownership.ts";
-import { PermanentLadderCommitError } from "./ladder-state.ts";
+import { ladderFinalPath, PermanentLadderCommitError, workerLadderNextStep } from "./ladder-state.ts";
 import {
 	clearLaunchOwner, commitNodeSuccession, interruptedSuccessionReason, latestNodeSuccession, readNodeSuccessions,
-	successionCooperationGroupForRoot, successionOutcomeKey, successionRootInstances,
+	successionOutcomeKey, successionRootInstances,
 	SuccessionTransitionError, updateNodeSuccession, writeLaunchOwner,
 	type SuccessionPhase, type SuccessionRecord, type SuccessionSourceKind,
 } from "./succession-store.ts";
-import { workerLadderNextStep } from "./ladder-state.ts";
 
 const DEFAULT_READY_TIMEOUT_MS = 60_000;
 
@@ -236,6 +235,10 @@ function reconcileAdmittedNodeOutcome(
 				adapter.update(manifest, { phase: ladderStep?.action === "needs_attention" ? "uncertain" : "failed", error: ladderStep?.reason ?? comp.result.summary });
 				if (ladderStep?.action === "needs_attention") keepUncertainCheckoutHold(manifest, state);
 			} else {
+				const loop = manifest.review_plan ? reviewLoopFor(manifest.review_plan, state.rootInstanceId) : undefined;
+				if (loop && loop.target === state.rootInstanceId && loop.builder_ladder_tries !== undefined && !existsSync(ladderFinalPath(dir, loop.target))) {
+					return false;
+				}
 				adapter.update(manifest, { phase: "completed" });
 				if (state.cooperationGroup) {
 					try {
@@ -961,7 +964,7 @@ function nodeSuccessionToState(
 		pane_id: record.pane_id,
 		terminal_id: record.terminal_id,
 		error: record.error,
-		cooperationGroup: successionCooperationGroupForRoot(manifest.task_id, record.root_instance_id),
+		cooperationGroup: nodeCooperationGroupForRoot(manifest.task_id, record.root_instance_id, manifest),
 		holdCheckoutOnUncertain: true,
 	};
 }
@@ -1161,7 +1164,7 @@ export function commitNodeSuccessionWithHold(params: {
 			nodeId: record.node_id,
 			instanceId: record.predecessor_instance_id,
 			attemptId: record.predecessor_attempt_id,
-			cooperationGroup: successionCooperationGroupForRoot(params.manifest.task_id, record.root_instance_id),
+			cooperationGroup: nodeCooperationGroupForRoot(params.manifest.task_id, record.root_instance_id, params.manifest),
 			writerMaySurvive: false,
 		});
 		return { record, offer };

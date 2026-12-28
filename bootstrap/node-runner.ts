@@ -17,13 +17,13 @@ import {
 	type UpstreamIndex,
 } from "./contracts.ts";
 import { verifyManagedBoundReviewPlan } from "./factory-requests.ts";
-import { acquireCheckoutObservation, riskLaneCheckoutPrerequisites, riskLaneCooperationGroup, type CheckoutObservationLease, type CheckoutObservationMode } from "./checkout-observation.ts";
+import { acquireCheckoutObservation, nodeCooperationGroup, riskLaneCheckoutPrerequisites, type CheckoutObservationLease, type CheckoutObservationMode } from "./checkout-observation.ts";
 import { requireReviewedBuilderAttempt, reviewMemberAttempt } from "./review-pairing.ts";
 import { assessAttemptRiskLane, evaluateDecisionApprovalRiskLane, captureLaneSnapshot, laneBeforePath, prepareLaneSnapshot, recordLaneObservationError, writePreparedLaneSnapshot } from "./lanes.ts";
 import { blockingWriteScopeFailure, captureWriteScopeBefore, persistPreparedWriteScope, prepareWriteScopeCompletion, recordWriteScopeOnAttemptEnd, settleWriteScopeOnAbnormalEnd, writeScopeModeOf, type PreparedWriteScopeCompletion } from "./write-scope.ts";
 import {
 	claimHandoff, claimJoinHandoff, evaluateHandoff, evaluateJoinHandoff, findPendingReleaseOffer, handoffClaimPath, handoffNotification,
-	handoffOfferPath, handoffSourceScope, latestReviewAttempt, offerHandoff,
+	handoffOfferPath, handoffSourceScope, latestReviewAttempt, offerHandoff, parseHandoffOffer,
 	parseJoinHandoffClaim, recordHandoffRejection, reviewDeliveryClaimed, tryRecordHandoffTransportOutcome,
 	sendViaUnixComs, type HandoffOffer,
 } from "./handoff.ts";
@@ -57,6 +57,7 @@ import {
 	attemptAuthorized, attemptKey, attemptNumber, deadLoopMembers, finalizeMemberAfterDecision, finalizeReview,
 	readFinalization, reserveRevision, reviewLoopFor, reviewRoutes, reviewVerdict, revisionSourceForAttempt, settleReviewFailure,
 } from "./review-loop.ts";
+import { evaluateBuilderRejectionStep, writeBuilderLadderFinalFromReview } from "./ladder-state.ts";
 import {
 	atomicJson, commandProcessGroupPath, completionRecord, delay, dispositionPath, dispositionRecord, errorMessage,
 	failurePolicyOf, inboundEdgesOf, isBootstrapLockTimeout, killProcessGroup, parseCommandProcessGroupRecord, parseCompletion, parseDisposition, parseWorkerConfig,
@@ -194,7 +195,7 @@ export function createNodeRunnerDriver(
 	};
 	const settleCheckoutObservation = (cfg: WorkerConfig) => {
 		if (!hasLocalCheckout) return;
-		const group = cfg.lanes ? riskLaneCooperationGroup(cfg) : undefined;
+		const group = nodeCooperationGroup(cfg);
 		if (!group) {
 			releaseCheckoutObservation();
 			return;
@@ -622,7 +623,7 @@ export function createNodeRunnerDriver(
 
 		if (hasLocalCheckout) {
 			const requestedObservationMode: CheckoutObservationMode = config.lanes || writeScopeModeOf(config) === "blocking" ? "exclusive" : "shared";
-			const requestedObservationGroup = config.lanes ? riskLaneCooperationGroup(config) : undefined;
+			const requestedObservationGroup = nodeCooperationGroup(config);
 			try {
 				if (checkoutObservationLease) releaseCheckoutObservation();
 				if (!checkoutObservationLease) {
@@ -1365,9 +1366,36 @@ export function createNodeRunnerDriver(
 				} else if (result.status === "failure") {
 					settleReviewFailure(config, execution);
 				} else if (reviewer) {
-					const exhausted = verdict === "reject"
-						? await reserveRevision(config.session_dir, config.task_id, config.review_plan!, loop, attempt + 1, durableReview)
-						: undefined;
+					let exhausted: string | undefined;
+					if (verdict === "reject") {
+						const builderLadder = evaluateBuilderRejectionStep({
+							sessionDir: config.session_dir,
+							runId: config.task_id,
+							reviewPlan: config.review_plan!,
+							loop,
+							reviewAttempt: attempt,
+							rejectionSummary: result.summary,
+							version: config.version,
+						});
+						if (builderLadder.isLadderBuilder && builderLadder.step) {
+							const bStep = builderLadder.step;
+							if (bStep.action === "continue_in_session") {
+								exhausted = await reserveRevision(config.session_dir, config.task_id, config.review_plan!, loop, attempt + 1, durableReview, { builderTriesRemaining: builderLadder.remainingTries });
+							} else if (bStep.action === "next_rung" || bStep.action === "fresh_same_rung") {
+								exhausted = await reserveRevision(config.session_dir, config.task_id, config.review_plan!, loop, attempt + 1, durableReview, { builderTriesRemaining: builderLadder.remainingTries });
+								if (!exhausted) {
+									// Fresh builder agent will be launched by the dispatcher; do NOT send feedback to the parked agent.
+									suppressHandoff = true;
+								}
+							} else if (bStep.action === "finished") {
+								exhausted = bStep.reason;
+							} else if (bStep.action === "needs_attention") {
+								suppressHandoff = true;
+							}
+						} else {
+							exhausted = await reserveRevision(config.session_dir, config.task_id, config.review_plan!, loop, attempt + 1, durableReview);
+						}
+					}
 					const lateDecision = readFinalization(config.session_dir, config.task_id, loop, loop.reviewer);
 					if (lateDecision) {
 						finalizeReview(config.session_dir, config.task_id, loop, attempt, undefined, lateDecision.finalized_by, { force: true });
@@ -1385,7 +1413,27 @@ export function createNodeRunnerDriver(
 								config.factory_managed ? { managed: { plan: config.review_plan!, nonSuccess: !verdict } } : undefined,
 							);
 						}
+						if (verdict === "approve") {
+							writeBuilderLadderFinalFromReview({
+								sessionDir: config.session_dir,
+								runId: config.task_id,
+								reviewPlan: config.review_plan!,
+								loop,
+								finalOutcome: "success",
+								reason: result.summary,
+								version: config.version,
+							});
+						}
 						if (exhausted) {
+							writeBuilderLadderFinalFromReview({
+								sessionDir: config.session_dir,
+								runId: config.task_id,
+								reviewPlan: config.review_plan!,
+								loop,
+								finalOutcome: loop.on_exhausted === "failed" ? "failure" : "exhausted",
+								reason: exhausted,
+								version: config.version,
+							});
 							suppressHandoff = true;
 							if (loop.on_exhausted === "failed") publishFailure(exhausted);
 						}
@@ -1536,10 +1584,24 @@ export function createNodeRunnerDriver(
 				if (!attemptAuthorized(config.session_dir, config.task_id, loop, config.instance_id, currentAttempt + 1)) return;
 				if (deadLoopMembers(config.session_dir, loop, config.roster ?? [], config.instance_id).length) return;
 				const nextAttempt = currentAttempt + 1;
+				const src = revisionSourceForAttempt(config.session_dir, config.task_id, loop, config.instance_id, nextAttempt, config.predecessor);
+				let revPred = src.predecessor;
+				let revPredAttempt = src.predecessor_attempt;
+				if (loop.builder_ladder_tries !== undefined && (revPred === loop.target || (!revPred && config.predecessor === loop.target))) {
+					const offerFile = handoffOfferPath(incoming.session_dir, attemptKey(incoming.review_plan, incoming.instance_id, nextAttempt), loop.target);
+					if (existsSync(offerFile)) {
+						try {
+							const offer = parseHandoffOffer(readJson<unknown>(offerFile));
+							revPred = loop.target;
+							revPredAttempt = attemptNumber(offer.source.attempt_id);
+						} catch { /* validated below */ }
+					}
+				}
 				incoming = {
 					...config,
 					attempt_id: attemptKey(config.review_plan, config.instance_id, nextAttempt),
-					...revisionSourceForAttempt(config.session_dir, config.task_id, loop, config.instance_id, nextAttempt, config.predecessor),
+					predecessor: revPred,
+					predecessor_attempt: revPredAttempt,
 				};
 				if (!incoming.predecessor) return;
 				const nextDisp = dispositionPath(incoming.session_dir, activeKey(incoming));
@@ -1680,16 +1742,26 @@ export function createNodeRunnerDriver(
 			}
 
 			if (incoming.predecessor) {
-				const singleInfo = resolveSourceInfo(incoming, incoming.predecessor);
+				const sourceLoop = reviewLoopFor(incoming.review_plan, incoming.predecessor);
+				if (sourceLoop && sourceLoop === loop && sourceLoop.builder_ladder_tries !== undefined && sourceLoop.target === incoming.predecessor) {
+					const offerFile = handoffOfferPath(incoming.session_dir, attemptKey(incoming.review_plan, incoming.instance_id, attemptNumber(incoming.attempt_id)), incoming.predecessor);
+					if (existsSync(offerFile)) {
+						try {
+							const offer = parseHandoffOffer(readJson<unknown>(offerFile));
+							incoming = { ...incoming, predecessor_attempt: attemptNumber(offer.source.attempt_id) };
+						} catch { /* validated in evaluateHandoff */ }
+					}
+				}
+				const singleInfo = resolveSourceInfo(incoming, incoming.predecessor!, incoming.predecessor_attempt);
 				if (!singleInfo) return;
 				const ready = parseWorkerReady(readJson<unknown>(readyPath(incoming.session_dir, singleInfo.readyInstanceId)));
-				const sourceLoop = reviewLoopFor(incoming.review_plan, incoming.predecessor);
 				if (!revising && sourceLoop && sourceLoop !== loop) {
-					const fin = readFinalization(incoming.session_dir, incoming.task_id, sourceLoop, incoming.predecessor);
+					const fin = readFinalization(incoming.session_dir, incoming.task_id, sourceLoop, incoming.predecessor!);
 					if (!fin) return;
 					incoming = { ...incoming, predecessor_attempt: attemptNumber(fin.attempt_id) };
 				}
-				const isLadderWinner = singleInfo.readyInstanceId !== incoming.predecessor;
+				const sameLoopLadderBuilder = Boolean(sourceLoop && sourceLoop === loop && sourceLoop.builder_ladder_tries !== undefined && sourceLoop.target === incoming.predecessor);
+				const isLadderWinner = singleInfo.readyInstanceId !== incoming.predecessor || sameLoopLadderBuilder;
 				const predPath = resultPath(incoming.session_dir, isLadderWinner ? singleInfo.resultKey : predecessorKey(incoming));
 				const predExp = isLadderWinner ? singleInfo.expected : predecessorExpectation(incoming);
 				const decision = evaluateHandoff({

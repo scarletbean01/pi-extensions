@@ -14,6 +14,7 @@ import { attemptKey, attemptNumber, blockedReviewForwardEdge, isFallbackInstance
 import { verifyLaunchTimeEvidenceAtAdmission } from "./launch-evidence.ts";
 import { parseTaskInput, sha256Text, taskInputPath, type TaskInputRecord } from "./contracts.ts";
 import { ladderCanStillMove, resolveLadderNodeSpeaker, resolveLadderPredecessorSource } from "./ladder-state.ts";
+import { resolveBuilderAttemptRecord } from "./ladder-speaker.ts";
 import {
 	assertNoSymlinkPath, dependencyPolicyOf, dispositionPath, errorMessage, expectedResultVersion, factoryRunPath, inboundEdgesOf,
 	parseCompletion, parseDisposition, parseManifest, parseWorkerReady, pathEntryExists, processAlive, readJson, readRegularJsonNoSymlink, readyPath, resultPath,
@@ -59,7 +60,7 @@ export function predecessorKey(config: WorkerConfig): string {
 }
 
 export function ownLoop(config: WorkerConfig) {
-	return reviewLoopFor(config.review_plan, config.instance_id);
+	return reviewLoopFor(config.review_plan, config.succession?.root_instance_id ?? config.instance_id);
 }
 
 export function sourceNode(config: WorkerConfig, sourceInstanceId: string): string {
@@ -129,7 +130,11 @@ export function predecessorExpectation(config: WorkerConfig): CompletionExpectat
 
 /** Read the source outcome that governs admission. */
 export function sourceRecord(config: WorkerConfig, sourceInstanceId: string, sourceAttempt?: number): { completion?: WorkerCompletion; disposition?: Disposition } {
-	const ladderSource = resolveLadderPredecessorSource(config.session_dir, config.task_id, sourceInstanceId);
+	const srcLoop = reviewLoopFor(config.review_plan, sourceInstanceId);
+	const sameLoopBuilder = Boolean(srcLoop && srcLoop === ownLoop(config) && srcLoop.target === sourceInstanceId);
+	const ladderSource = sameLoopBuilder
+		? { state: "not_ladder" as const }
+		: resolveLadderPredecessorSource(config.session_dir, config.task_id, sourceInstanceId);
 	if (ladderSource.state === "waiting") return {};
 	if (ladderSource.state === "done") {
 		const final = ladderSource.final;
@@ -172,8 +177,16 @@ export function sourceRecord(config: WorkerConfig, sourceInstanceId: string, sou
 		}
 		return {};
 	}
-	const expected = sourceExpectation(config, sourceInstanceId, sourceAttempt);
-	const key = sourceKey(config, sourceInstanceId, sourceAttempt);
+	const expected = sameLoopBuilder && srcLoop?.builder_ladder_tries !== undefined
+		? (() => {
+			const base = sourceExpectation(config, sourceInstanceId, sourceAttempt);
+			const rec = resolveBuilderAttemptRecord(config.session_dir, config.task_id, sourceInstanceId, sourceAttempt ?? 1, Boolean(config.review_plan));
+			return { ...base, instance_id: rec.instance_id, attempt_id: rec.attempt_id };
+		})()
+		: sourceExpectation(config, sourceInstanceId, sourceAttempt);
+	const key = sameLoopBuilder && srcLoop?.builder_ladder_tries !== undefined
+		? resolveBuilderAttemptRecord(config.session_dir, config.task_id, sourceInstanceId, sourceAttempt ?? 1, Boolean(config.review_plan)).key
+		: sourceKey(config, sourceInstanceId, sourceAttempt);
 	const result = resultPath(config.session_dir, key);
 	const disposition = dispositionPath(config.session_dir, key);
 	if (existsSync(result)) {
@@ -346,6 +359,22 @@ export function resolveSourceInfo(config: WorkerConfig, srcId: string, srcAttemp
 	expected: CompletionExpectation;
 	attemptId?: string;
 } | undefined {
+	const srcLoop = reviewLoopFor(config.review_plan, srcId);
+	const sameLoopBuilder = Boolean(srcLoop && srcLoop === ownLoop(config) && srcLoop.target === srcId);
+	if (sameLoopBuilder && srcLoop?.builder_ladder_tries !== undefined) {
+		const attNum = srcAttempt ?? config.predecessor_attempt ?? 1;
+		const resolved = resolveBuilderAttemptRecord(config.session_dir, config.task_id, srcId, attNum, Boolean(config.review_plan));
+		return {
+			readyInstanceId: resolved.instance_id,
+			resultKey: resolved.key,
+			attemptId: resolved.attempt_id,
+			expected: {
+				...sourceExpectation(config, srcId, attNum),
+				instance_id: resolved.instance_id,
+				attempt_id: resolved.attempt_id,
+			},
+		};
+	}
 	const speaker = resolveLadderNodeSpeaker(config.session_dir, config.task_id, srcId);
 	if (speaker.state === "waiting") return undefined;
 	if (speaker.state === "done") {

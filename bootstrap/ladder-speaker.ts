@@ -112,3 +112,80 @@ export function resolveLadderNodeSpeaker(
 		chain,
 	};
 }
+
+const attemptNumOf = (id?: string): number => Number(id?.split(".").at(-1) ?? 1);
+
+/** Return the root instance ID if `instanceId` is a ladder succession instance of some root in `sessionDir`, else `instanceId`. */
+export function resolveLadderRootInstance(
+	sessionDir: string,
+	runId: string,
+	instanceId: string,
+): string {
+	// Fast path: if `<instanceId>` has no `-s<N>` suffix, it cannot be a succession instance.
+	const m = /^(.*)-s[1-9]\d*$/.exec(instanceId);
+	if (!m) return instanceId;
+	const candidateRoot = m[1]!;
+	try {
+		const chain = readNodeSuccessions(sessionDir, runId, candidateRoot);
+		if (chain.some(rec => rec.successor_instance_id === instanceId)) return candidateRoot;
+	} catch { /* ignore unreadable chain */ }
+	return instanceId;
+}
+
+/**
+ * Resolve a builder root instance + 1-based attempt number to the actual instance/attempt/result key
+ * that ran (or runs) that attempt, accounting for node-failure/ladder succession segments.
+ * For non-ladder runs (no succession chain), returns `<root>.<attempt>` (or `<root>` without a review plan).
+ */
+export function resolveBuilderAttemptRecord(
+	sessionDir: string,
+	runId: string,
+	builderRootInstance: string,
+	attempt: number,
+	hasReviewPlan: boolean,
+): { instance_id: string; attempt_id: string; key: string } {
+	if (!hasReviewPlan) {
+		return { instance_id: builderRootInstance, attempt_id: builderRootInstance, key: builderRootInstance };
+	}
+	if (attempt <= 1) {
+		const id = `${builderRootInstance}.${attempt}`;
+		return { instance_id: builderRootInstance, attempt_id: id, key: id };
+	}
+	let chain: SuccessionRecord[] = [];
+	try {
+		chain = readNodeSuccessions(sessionDir, runId, builderRootInstance);
+	} catch {
+		const id = `${builderRootInstance}.${attempt}`;
+		return { instance_id: builderRootInstance, attempt_id: id, key: id };
+	}
+	if (chain.length === 0) {
+		const id = `${builderRootInstance}.${attempt}`;
+		return { instance_id: builderRootInstance, attempt_id: id, key: id };
+	}
+	let instanceId = builderRootInstance;
+	for (let i = 0; i < chain.length; i++) {
+		const rec = chain[i]!;
+		const prevEnd = attemptNumOf(rec.predecessor_attempt_id);
+		if (attempt <= prevEnd) {
+			const id = `${instanceId}.${attempt}`;
+			return { instance_id: instanceId, attempt_id: id, key: id };
+		}
+		instanceId = rec.successor_instance_id;
+	}
+	const id = `${instanceId}.${attempt}`;
+	return { instance_id: instanceId, attempt_id: id, key: id };
+}
+
+/** Return the active (latest) instance ID in a builder's succession chain (or the root instance itself). */
+export function activeBuilderSpeakerInstance(
+	sessionDir: string,
+	runId: string,
+	builderRootInstance: string,
+): string {
+	try {
+		const chain = readNodeSuccessions(sessionDir, runId, builderRootInstance);
+		return chain.at(-1)?.successor_instance_id ?? builderRootInstance;
+	} catch {
+		return builderRootInstance;
+	}
+}

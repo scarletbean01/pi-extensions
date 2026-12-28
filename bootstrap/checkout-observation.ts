@@ -7,7 +7,7 @@ import {
 	atomicJson, delay, parseCompletion, parseWorkerConfig, pathEntryExists, processAlive, processGroupAlive, processStartTime, readJson, readRegularJsonNoSymlink, resultPath, withSyncRunLock, type WorkerConfig,
 } from "./session-store.ts";
 import { readFinalization, reviewLoopFor } from "./review-loop.ts";
-import { parseSuccessionCooperationGroup, readNodeSuccessions, successionGroupSettled } from "./succession-store.ts";
+import { parseSuccessionCooperationGroup, readNodeSuccessions, successionCooperationGroup, successionCooperationGroupForRoot, successionGroupSettled } from "./succession-store.ts";
 import { ladderFinalPath } from "./ladder-state.ts";
 import { evaluateOwnershipDependencies } from "./ownership.ts";
 import { inspectFactoryReleaseState } from "./factory-evidence.ts";
@@ -154,8 +154,17 @@ function loopFinalized(record: CheckoutLeaseRecord): boolean {
 	try {
 		const cfg = leaseConfig(record);
 		if (!cfg || riskLaneCooperationGroup(cfg) !== record.cooperation_group) return false;
-		const loop = reviewLoopFor(cfg.review_plan, cfg.instance_id);
-		return Boolean(loop && readFinalization(cfg.session_dir, cfg.task_id, loop, loop.reviewer, cfg.topology));
+		const rootId = cfg.succession?.root_instance_id ?? cfg.instance_id;
+		const loop = reviewLoopFor(cfg.review_plan, rootId);
+		if (!loop) return false;
+		// Keep the Risk-lane checkout hold while any succession on the loop target is uncertain.
+		try {
+			const chain = readNodeSuccessions(cfg.session_dir, cfg.task_id, loop.target);
+			if (chain.some(r => r.phase === "uncertain")) return false;
+		} catch {
+			return false;
+		}
+		return Boolean(readFinalization(cfg.session_dir, cfg.task_id, loop, loop.reviewer, cfg.topology));
 	} catch { return false; }
 }
 
@@ -167,10 +176,11 @@ function groupSettled(record: CheckoutLeaseRecord): boolean {
 		let hasReviewPlan = false;
 		let rootRetainsOnFailure = false;
 		let rootHasLadder = false;
+		let rootCfg: WorkerConfig | undefined;
 		try {
 			const rootCfgPath = join(record.session_dir, `${parsedSucc.root_instance_id}.config.json`);
 			if (pathEntryExists(rootCfgPath)) {
-				const rootCfg = parseWorkerConfig(readRegularJsonNoSymlink<unknown>(rootCfgPath, "succession root worker config"));
+				rootCfg = parseWorkerConfig(readRegularJsonNoSymlink<unknown>(rootCfgPath, "succession root worker config"));
 				hasReviewPlan = Boolean(rootCfg.review_plan);
 				rootRetainsOnFailure = rootCfg.retain_hold_on_failure === true;
 				rootHasLadder = Boolean(rootCfg.model_ladder?.length);
@@ -188,12 +198,18 @@ function groupSettled(record: CheckoutLeaseRecord): boolean {
 			try {
 				const chain = readNodeSuccessions(record.session_dir, record.run_id, parsedSucc.root_instance_id);
 				if (chain.some(r => r.phase === "uncertain")) return false;
-				if (existsSync(ladderFinalPath(record.session_dir, parsedSucc.root_instance_id))) return true;
+				const loop = rootCfg?.review_plan ? reviewLoopFor(rootCfg.review_plan, parsedSucc.root_instance_id) : undefined;
+				if (existsSync(ladderFinalPath(record.session_dir, parsedSucc.root_instance_id))) {
+					return !loop || Boolean(readFinalization(record.session_dir, record.run_id, loop, loop.reviewer, rootCfg?.topology));
+				}
+				if (loop) {
+					return Boolean(readFinalization(record.session_dir, record.run_id, loop, loop.reviewer, rootCfg?.topology));
+				}
 				if (chain.length === 0) {
-					const rootKey = hasReviewPlan ? `${parsedSucc.root_instance_id}.1` : parsedSucc.root_instance_id;
+					const rootKey = hasReviewPlan ? (record.attempt_id || `${parsedSucc.root_instance_id}.1`) : parsedSucc.root_instance_id;
 					const resFile = resultPath(record.session_dir, rootKey);
 					if (!existsSync(resFile)) return false;
-					const comp = parseCompletion(readJson<unknown>(resFile), { run_id: record.run_id, instance_id: parsedSucc.root_instance_id });
+					const comp = parseCompletion(readJson<unknown>(resFile), { run_id: record.run_id, instance_id: parsedSucc.root_instance_id, ...(hasReviewPlan ? { attempt_id: rootKey } : {}) });
 					return comp.result.status !== "failure" && !(rootHasLadder && comp.result.status === "partial");
 				}
 			} catch {
@@ -606,9 +622,51 @@ export function riskLaneCheckoutPrerequisites(config: WorkerConfig): (() => bool
 	}).admitted;
 }
 
-export function riskLaneCooperationGroup(config: { task_id: string; instance_id: string; review_plan?: { loops: Array<{ target: string; reviewer: string; members: string[]; fallback?: { instance_id?: string } }> } }): string | undefined {
-	const loop = config.review_plan?.loops.find(candidate => candidate.members.includes(config.instance_id) || candidate.fallback?.instance_id === config.instance_id);
+export function riskLaneCooperationGroup(config: {
+	task_id: string;
+	instance_id: string;
+	succession?: { root_instance_id: string };
+	review_plan?: { loops: Array<{ target: string; reviewer: string; members: string[]; fallback?: { instance_id?: string } }> };
+}): string | undefined {
+	const root = config.succession?.root_instance_id ?? config.instance_id;
+	const loop = config.review_plan?.loops.find(candidate => candidate.members.includes(root) || candidate.fallback?.instance_id === config.instance_id);
 	return loop ? `risk-lane:${config.task_id}:${loop.target}:${loop.reviewer}` : undefined;
+}
+
+/**
+ * Unified checkout observation cooperation group for a worker or its ladder successors.
+ * Inside a review loop with Risk lanes enabled, all loop members and builder successors share
+ * the `risk-lane:` group so they never deadlock on each other and preserve continuity.
+ */
+export function nodeCooperationGroup(config: {
+	task_id: string;
+	instance_id: string;
+	succession?: { root_instance_id: string };
+	retain_hold_on_failure?: boolean;
+	lanes?: unknown;
+	review_plan?: { loops: Array<{ target: string; reviewer: string; members: string[]; builder_ladder_tries?: number; fallback?: { instance_id?: string } }> };
+}): string | undefined {
+	const risk = riskLaneCooperationGroup(config);
+	if (risk && (config.lanes || config.review_plan?.loops.some(l => l.builder_ladder_tries !== undefined && `risk-lane:${config.task_id}:${l.target}:${l.reviewer}` === risk))) {
+		return risk;
+	}
+	return successionCooperationGroup(config);
+}
+
+/** Unified cooperation group for a root instance in a manifest (uses `risk-lane:` when Risk lanes or a builder ladder cover the node's loop). */
+export function nodeCooperationGroupForRoot(
+	runId: string,
+	rootInstanceId: string,
+	manifest: {
+		lanes?: unknown;
+		review_plan?: { loops: Array<{ target: string; reviewer: string; members: string[]; builder_ladder_tries?: number; fallback?: { instance_id?: string } }> };
+	},
+): string {
+	const risk = riskLaneCooperationGroup({ task_id: runId, instance_id: rootInstanceId, review_plan: manifest.review_plan });
+	if (risk && (manifest.lanes || manifest.review_plan?.loops.some(l => l.builder_ladder_tries !== undefined && `risk-lane:${runId}:${l.target}:${l.reviewer}` === risk))) {
+		return risk;
+	}
+	return successionCooperationGroupForRoot(runId, rootInstanceId);
 }
 
 /**

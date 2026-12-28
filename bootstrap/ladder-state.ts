@@ -14,20 +14,22 @@ import { sha256Text } from "./contracts.ts";
 import { handoffClaimPath } from "./handoff.ts";
 import { readModelFailureCause, type ModelFailureCause } from "./model-failure.ts";
 import {
-	classifyAttemptOutcome, decideLadderStep, slotForNextAttempt, totalLadderTries,
+	classifyAttemptOutcome, decideLadderStep, remainingLadderTries, slotForNextAttempt, totalLadderTries,
 	type LadderAttemptRecord, type LadderNextStep,
 } from "./model-ladder.ts";
 import type { ResolvedModelRung } from "./model-utils.ts";
-import { ownershipPath } from "./ownership.ts";
-import { reviewBudgetSummary, type ReviewPlan } from "./review-loop.ts";
+import { ownershipPath, ownershipRecord, parseOwnershipRecord } from "./ownership.ts";
+import { attemptNumber, readFinalization, reviewBudgetSummary, reviewLoopFor, reviewVerdict, type ReviewLoop, type ReviewPlan } from "./review-loop.ts";
+import { explicitReviewForBuilder, reviewedBuilderAttempt } from "./review-pairing.ts";
+import { parseStructuredFindings } from "./structured-review.ts";
 import {
-	atomicJson, dispositionPath, errorMessage, inboundEdgesOf, isRecord, parseCompletion, parseDisposition,
+	atomicJson, dependencyPolicyOf, dispositionPath, errorMessage, inboundEdgesOf, isRecord, parseCompletion, parseDisposition,
 	parseWorkerConfig, parseWorkerReady, pathEntryExists, processAlive, publishExclusive,
 	readJson, readRegularJsonNoSymlink, readyPath, resultPath,
 	type AgentLaunch, type BootstrapManifest, type CompletionExpectation, type WorkerConfig,
 } from "./session-store.ts";
 import {
-	interruptedSuccessionReason, isLaunchOwnerAlive, readNodeSuccessions, successionOutcomeKey,
+	interruptedSuccessionReason, isLaunchOwnerAlive, readNodeSuccessions,
 	successionRootInstances, successorInstanceForAttempt, type BoundSuccessionSpec, type SuccessionRecord,
 } from "./succession-store.ts";
 import {
@@ -298,6 +300,7 @@ export function ladderCanStillMove(
 			rootInstanceId,
 			ladder: rootCfg.model_ladder,
 			hasReviewPlan: Boolean(rootCfg.review_plan),
+			reviewPlan: rootCfg.review_plan,
 			version: version ?? rootCfg.version,
 			runLockHeld: isLaunchOwnerAlive(sessionDir, rootInstanceId),
 		});
@@ -416,9 +419,104 @@ function parseRootExpectation(params: {
 	};
 }
 
+/** Check whether an attempt number in a review loop has any durable start/outcome artifact for `instanceId`. */
+function hasAttemptArtifact(sessionDir: string, instanceId: string, attemptNum: number, reviewerId?: string): boolean {
+	const key = `${instanceId}.${attemptNum}`;
+	return existsSync(resultPath(sessionDir, key))
+		|| existsSync(dispositionPath(sessionDir, key))
+		|| existsSync(join(sessionDir, `${key}.error.json`))
+		|| (reviewerId !== undefined && existsSync(handoffClaimPath(sessionDir, key, reviewerId)));
+}
+
+/** Return the latest in-session attempt number on `instanceId` that has a claimed feedback handoff from `reviewerId` without a result or disposition yet. */
+export function activeClaimedRevisionAttempt(
+	sessionDir: string,
+	reviewerId: string,
+	instanceId: string,
+	afterAttempt: number,
+	maxExtra = 20,
+): number | undefined {
+	let active: number | undefined;
+	for (let n = afterAttempt + 1; n <= afterAttempt + maxExtra; n++) {
+		const key = `${instanceId}.${n}`;
+		if (existsSync(resultPath(sessionDir, key)) || existsSync(dispositionPath(sessionDir, key))) {
+			active = undefined;
+			continue;
+		}
+		if (existsSync(handoffClaimPath(sessionDir, key, reviewerId))) {
+			active = n;
+			continue;
+		}
+		break;
+	}
+	return active;
+}
+
+/** Read the completed review verdict for a builder attempt, if one exists and succeeded. */
+function readBuilderReviewOutcome(
+	sessionDir: string,
+	runId: string,
+	loop: ReviewLoop,
+	builderRootInstance: string,
+	builderAttempt: number,
+	version?: number,
+):
+	| { state: "none" }
+	| { state: "approved"; review_attempt: number; reason: string }
+	| { state: "rejected"; review_attempt: number; reason: string }
+	| { state: "reviewer_ended_without_verdict"; review_attempt: number } {
+	let reviewNum: number | undefined;
+	try {
+		reviewNum = explicitReviewForBuilder(sessionDir, runId, loop, { instance: builderRootInstance, attempt: builderAttempt });
+	} catch {
+		return { state: "none" };
+	}
+	if (reviewNum === undefined) return { state: "none" };
+	const revKey = `${loop.reviewer}.${reviewNum}`;
+	const revResFile = resultPath(sessionDir, revKey);
+	if (existsSync(revResFile)) {
+		try {
+			const revComp = parseCompletion(readJson<unknown>(revResFile), {
+				run_id: runId,
+				instance_id: loop.reviewer,
+				attempt_id: revKey,
+				...(version !== undefined ? { version } : {}),
+			});
+			if (revComp.result.status !== "success") {
+				return { state: "reviewer_ended_without_verdict", review_attempt: reviewNum };
+			}
+			const verdict = reviewVerdict(loop, revComp.result);
+			if (verdict === "approve") {
+				return { state: "approved", review_attempt: reviewNum, reason: revComp.result.summary };
+			}
+			if (verdict === "reject") {
+				let blockerNote = "";
+				if (loop.structured_review && isRecord(revComp.result.outputs) && revComp.result.outputs.findings !== undefined) {
+					try {
+						const findings = parseStructuredFindings(revComp.result.outputs.findings);
+						const blockers = findings.filter(f => f.severity === "blocker").length;
+						if (blockers > 0) blockerNote = ` (${blockers} blocker${blockers === 1 ? "" : "s"})`;
+					} catch { /* keep summary only */ }
+				}
+				return {
+					state: "rejected",
+					review_attempt: reviewNum,
+					reason: `${revComp.result.summary}${blockerNote}`,
+				};
+			}
+		} catch {
+			return { state: "reviewer_ended_without_verdict", review_attempt: reviewNum };
+		}
+	}
+	if (existsSync(dispositionPath(sessionDir, revKey))) {
+		return { state: "reviewer_ended_without_verdict", review_attempt: reviewNum };
+	}
+	return { state: "none" };
+}
+
 /**
  * Reconstruct a ladder node's durable attempt history from root attempt 1
- * plus its node-failure succession chain.
+ * plus any in-session continuations (after review rejections) and node-failure/ladder succession chain.
  */
 export function collectLadderAttempts(params: {
 	sessionDir: string;
@@ -428,12 +526,15 @@ export function collectLadderAttempts(params: {
 	rootInstanceId: string;
 	ladder: readonly ResolvedModelRung[];
 	hasReviewPlan: boolean;
+	reviewPlan?: ReviewPlan;
 	version?: number;
 	runLockHeld?: boolean;
 }): LadderCollectedState {
-	const { sessionDir, runId, nodeId, personaName, rootInstanceId, ladder, hasReviewPlan, version, runLockHeld = false } = params;
+	const { sessionDir, runId, nodeId, personaName, rootInstanceId, ladder, hasReviewPlan, reviewPlan, version, runLockHeld = false } = params;
 	const rootKey = hasReviewPlan ? `${rootInstanceId}.1` : rootInstanceId;
 	const finalRecord = readLadderFinal(sessionDir, runId, rootInstanceId);
+	const resolvedLoop = reviewPlan ? reviewLoopFor(reviewPlan, rootInstanceId) : undefined;
+	const builderLoop = resolvedLoop?.target === rootInstanceId ? resolvedLoop : undefined;
 	const attempts: LadderAttemptRecord[] = [];
 	const runCancelled = existsSync(runCancelPath(sessionDir));
 	let rootBlocked = false;
@@ -447,6 +548,7 @@ export function collectLadderAttempts(params: {
 		fallbackModel: string | undefined,
 		fallbackThinking: string | undefined,
 		succRec?: SuccessionRecord,
+		isSegmentHead = false,
 	): { done: boolean; waitingHuman: boolean; operatorCancelled: boolean } => {
 		const slot = slotForNextAttempt(ladder, attempts) ?? {
 			rung_index: Math.max(0, ladder.length - 1),
@@ -468,7 +570,7 @@ export function collectLadderAttempts(params: {
 			: readNodeCancelCause(sessionDir, runId, nodeId, personaName, rootInstanceId);
 		const operatorCancelled = runCancelled || selfCancel.operatorCancel || rootCancel.operatorCancel;
 
-		if (succRec) {
+		if (succRec && isSegmentHead) {
 			if (succRec.phase === "uncertain") {
 				attempts.push({
 					attempt: attemptNum,
@@ -504,6 +606,79 @@ export function collectLadderAttempts(params: {
 			try {
 				const comp = parseCompletion(readJson<unknown>(resFile), expected);
 				const writeScopeBlocked = comp.handoff_suppression === "write_scope";
+				// In a review loop, a successful builder attempt — or a last-try partial when the next member allows partial —
+				// waits for the reviewer's verdict so a rejected partial is never recorded as a standing partial.
+				const lastTryPartialAllowsReview = (() => {
+					if (!builderLoop || comp.result.status !== "partial" || writeScopeBlocked) return false;
+					const nextAllows = builderLoop.members.some(memberId => {
+						if (memberId === rootInstanceId) return false;
+						const mCfg = readRootWorkerConfigSafe(sessionDir, memberId);
+						return mCfg ? dependencyPolicyOf(mCfg, true) === "allow_partial" : false;
+					});
+					if (!nextAllows) return false;
+					const tentative: LadderAttemptRecord = {
+						attempt: attemptNum,
+						instance_id: instanceId,
+						attempt_id: attemptId,
+						model: comp.usage?.model ?? model,
+						...(thinking !== undefined ? { thinking } : {}),
+						rung_index: slot.rung_index,
+						try_in_rung: slot.try_in_rung,
+						outcome: "unsuccessful",
+						status: "partial",
+						reason: comp.result.summary,
+					};
+					return remainingLadderTries(ladder, [...attempts, tentative]) === 0;
+				})();
+				if (builderLoop && (comp.result.status === "success" || lastTryPartialAllowsReview) && !writeScopeBlocked) {
+					const revOutcome = readBuilderReviewOutcome(sessionDir, runId, builderLoop, rootInstanceId, attemptNum, version);
+					if (revOutcome.state === "none" || revOutcome.state === "reviewer_ended_without_verdict") {
+						attempts.push({
+							attempt: attemptNum,
+							instance_id: instanceId,
+							attempt_id: attemptId,
+							model: comp.usage?.model ?? model,
+							...(thinking !== undefined ? { thinking } : {}),
+							rung_index: slot.rung_index,
+							try_in_rung: slot.try_in_rung,
+							outcome: comp.result.status === "partial" ? "unsuccessful" : "successful",
+							status: comp.result.status,
+							reason: comp.result.summary,
+						});
+						return { done: false, waitingHuman: false, operatorCancelled: false };
+					}
+					if (revOutcome.state === "rejected") {
+						attempts.push({
+							attempt: attemptNum,
+							instance_id: instanceId,
+							attempt_id: attemptId,
+							model: comp.usage?.model ?? model,
+							...(thinking !== undefined ? { thinking } : {}),
+							rung_index: slot.rung_index,
+							try_in_rung: slot.try_in_rung,
+							outcome: "rejected",
+							status: comp.result.status,
+							reason: revOutcome.reason,
+							review_attempt: revOutcome.review_attempt,
+						});
+						return { done: true, waitingHuman: false, operatorCancelled: operatorCancelled };
+					}
+					// Approved!
+					attempts.push({
+						attempt: attemptNum,
+						instance_id: instanceId,
+						attempt_id: attemptId,
+						model: comp.usage?.model ?? model,
+						...(thinking !== undefined ? { thinking } : {}),
+						rung_index: slot.rung_index,
+						try_in_rung: slot.try_in_rung,
+						outcome: "successful",
+						status: comp.result.status,
+						reason: revOutcome.reason,
+						review_attempt: revOutcome.review_attempt,
+					});
+					return { done: true, waitingHuman: false, operatorCancelled: false };
+				}
 				const outcome = classifyAttemptOutcome({
 					has_result: true,
 					status: comp.result.status,
@@ -558,7 +733,7 @@ export function collectLadderAttempts(params: {
 					return { done: true, waitingHuman: false, operatorCancelled: false };
 				}
 				// Root blocked/skipped by upstream dependencies never executed — finalize as blocked, launch nothing!
-				if (!succRec && (disp.state === "blocked" || disp.state === "skipped")) {
+				if (!succRec && attemptNum === 1 && (disp.state === "blocked" || disp.state === "skipped")) {
 					rootBlocked = true;
 					rootBlockedReason = disp.reason;
 					attempts.push({
@@ -607,7 +782,7 @@ export function collectLadderAttempts(params: {
 			}
 		}
 
-		const errInfo = readErrorFileInfo(errFile) ?? (bareErrFile ? readErrorFileInfo(bareErrFile) : undefined);
+		const errInfo = readErrorFileInfo(errFile) ?? (isSegmentHead && bareErrFile ? readErrorFileInfo(bareErrFile) : undefined);
 		if (errInfo) {
 			const outcome = classifyAttemptOutcome({
 				has_result: false,
@@ -629,7 +804,7 @@ export function collectLadderAttempts(params: {
 			return { done: true, waitingHuman: false, operatorCancelled };
 		}
 
-		if (succRec?.phase === "failed") {
+		if (succRec?.phase === "failed" && isSegmentHead) {
 			const outcome = classifyAttemptOutcome({ cancelled: operatorCancelled, error: succRec.error });
 			attempts.push({
 				attempt: attemptNum,
@@ -675,12 +850,12 @@ export function collectLadderAttempts(params: {
 		return { done: false, waitingHuman: false, operatorCancelled };
 	};
 
-	const rootAttemptId = `${rootInstanceId}.1`;
-	const rootStatus = pushAttempt(1, rootInstanceId, rootAttemptId, rootKey, ladder[0]?.model, ladder[0]?.thinking);
 	let chain: SuccessionRecord[] = [];
 	try {
 		chain = readNodeSuccessions(sessionDir, runId, rootInstanceId);
 	} catch (error) {
+		const rootAttemptId = `${rootInstanceId}.1`;
+		pushAttempt(1, rootInstanceId, rootAttemptId, rootKey, ladder[0]?.model, ladder[0]?.thinking, undefined, true);
 		attempts.push({
 			attempt: 2,
 			instance_id: rootInstanceId,
@@ -704,16 +879,40 @@ export function collectLadderAttempts(params: {
 		};
 	}
 
-	let latestDone = rootStatus.done;
-	let waitingHuman = rootStatus.waitingHuman;
-	let cancelled = rootStatus.operatorCancelled;
-	for (const rec of chain) {
-		const succKey = successionOutcomeKey(rec, hasReviewPlan);
-		const attemptNum = rec.sequence + 1;
-		const status = pushAttempt(attemptNum, rec.successor_instance_id, rec.successor_attempt_id, succKey, rec.successor_model, undefined, rec);
-		latestDone = status.done;
-		waitingHuman = status.waitingHuman;
-		cancelled = cancelled || status.operatorCancelled;
+	const walkSegment = (
+		instanceId: string,
+		startAttempt: number,
+		endAttempt: number | undefined,
+		fallbackModel: string | undefined,
+		fallbackThinking: string | undefined,
+		succRec?: SuccessionRecord,
+	): { done: boolean; waitingHuman: boolean; operatorCancelled: boolean } => {
+		let last = { done: false, waitingHuman: false, operatorCancelled: false };
+		const maxScan = endAttempt ?? (builderLoop ? startAttempt + totalLadderTries(ladder) + 2 : startAttempt);
+		for (let n = startAttempt; n <= maxScan; n++) {
+			if (n > startAttempt && endAttempt === undefined && !hasAttemptArtifact(sessionDir, instanceId, n, builderLoop?.reviewer)) {
+				break;
+			}
+			const attemptId = hasReviewPlan ? `${instanceId}.${n}` : (succRec ? succRec.successor_attempt_id : `${instanceId}.1`);
+			const key = hasReviewPlan ? attemptId : instanceId;
+			const status = pushAttempt(n, instanceId, attemptId, key, fallbackModel, fallbackThinking, succRec, n === startAttempt);
+			last = status;
+			if (!status.done && endAttempt === undefined) break;
+		}
+		return last;
+	};
+
+	const rootEnd = chain.length > 0 ? attemptNumber(chain[0]!.predecessor_attempt_id) : undefined;
+	let latestStatus = walkSegment(rootInstanceId, 1, rootEnd, ladder[0]?.model, ladder[0]?.thinking);
+	let waitingHuman = latestStatus.waitingHuman;
+	let cancelled = latestStatus.operatorCancelled;
+	for (let i = 0; i < chain.length; i++) {
+		const rec = chain[i]!;
+		const startAttempt = hasReviewPlan ? attemptNumber(rec.successor_attempt_id) : rec.sequence + 1;
+		const endAttempt = i + 1 < chain.length ? attemptNumber(chain[i + 1]!.predecessor_attempt_id) : undefined;
+		latestStatus = walkSegment(rec.successor_instance_id, startAttempt, endAttempt, rec.successor_model, undefined, rec);
+		waitingHuman = latestStatus.waitingHuman;
+		cancelled = cancelled || latestStatus.operatorCancelled;
 	}
 
 	const hasStopped = attempts.some(att => att.outcome === "stopped_for_attention");
@@ -721,7 +920,7 @@ export function collectLadderAttempts(params: {
 
 	return {
 		attempts,
-		pending: !latestDone,
+		pending: !latestStatus.done,
 		waiting_for_human: waitingHuman,
 		cancelled,
 		root_blocked: rootBlocked,
@@ -794,6 +993,8 @@ export function workerLadderNextStep(cfg: WorkerConfig, completedResult: { statu
 	if (!cfg.model_ladder?.length) return undefined;
 	const rootInstanceId = cfg.succession?.root_instance_id ?? cfg.instance_id;
 	const hasReviewPlan = Boolean(cfg.review_plan);
+	const loop = cfg.review_plan ? reviewLoopFor(cfg.review_plan, rootInstanceId) : undefined;
+	const isLoopBuilder = Boolean(loop && loop.target === rootInstanceId);
 	const collected = collectLadderAttempts({
 		sessionDir: cfg.session_dir,
 		runId: cfg.task_id,
@@ -802,11 +1003,13 @@ export function workerLadderNextStep(cfg: WorkerConfig, completedResult: { statu
 		rootInstanceId,
 		ladder: cfg.model_ladder,
 		hasReviewPlan,
+		reviewPlan: cfg.review_plan,
 		version: cfg.version,
 		runLockHeld: true,
 	});
 	// Ensure the just-completed attempt is represented even if its file wasn't flushed to the expected slot yet.
-	const existing = collected.attempts.find(a => a.instance_id === cfg.instance_id);
+	const attemptNum = hasReviewPlan && cfg.attempt_id ? attemptNumber(cfg.attempt_id) : (cfg.succession?.sequence ?? 0) + 1;
+	const existing = collected.attempts.find(a => a.instance_id === cfg.instance_id && a.attempt === attemptNum);
 	if (!existing) {
 		const slot = slotForNextAttempt(cfg.model_ladder, collected.attempts) ?? {
 			rung_index: Math.max(0, cfg.model_ladder.length - 1),
@@ -814,7 +1017,7 @@ export function workerLadderNextStep(cfg: WorkerConfig, completedResult: { statu
 			rung: cfg.model_ladder[Math.max(0, cfg.model_ladder.length - 1)]!,
 		};
 		collected.attempts.push({
-			attempt: (cfg.succession?.sequence ?? 0) + 1,
+			attempt: attemptNum,
 			instance_id: cfg.instance_id,
 			attempt_id: cfg.attempt_id ?? cfg.instance_id,
 			model: cfg.expected_model ?? slot.rung.model,
@@ -836,7 +1039,220 @@ export function workerLadderNextStep(cfg: WorkerConfig, completedResult: { statu
 		attempts: collected.attempts,
 		remaining_run_budget: remaining,
 		cap_label,
+		in_review_loop: isLoopBuilder,
 	});
+}
+
+/**
+ * Shared reviewer-side ladder evaluation after a review verdict rejects the builder.
+ * Used by BOTH agent reviewers (`bootstrap/worker.ts`) and command reviewers (`bootstrap/node-runner.ts`).
+ */
+export function evaluateBuilderRejectionStep(params: {
+	sessionDir: string;
+	runId: string;
+	reviewPlan: ReviewPlan;
+	loop: ReviewLoop;
+	reviewAttempt: number;
+	rejectionSummary: string;
+	version?: number;
+}): {
+	isLadderBuilder: boolean;
+	step?: LadderNextStep;
+	remainingTries?: number;
+	collected?: LadderCollectedState;
+	builderCfg?: WorkerConfig;
+} {
+	const { sessionDir, runId, reviewPlan, loop, reviewAttempt, rejectionSummary, version } = params;
+	const builderCfg = readRootWorkerConfigSafe(sessionDir, loop.target);
+	if (!builderCfg?.model_ladder?.length) return { isLadderBuilder: false };
+	const collected = collectLadderAttempts({
+		sessionDir,
+		runId,
+		nodeId: builderCfg.node_id,
+		personaName: builderCfg.persona_name,
+		rootInstanceId: loop.target,
+		ladder: builderCfg.model_ladder,
+		hasReviewPlan: true,
+		reviewPlan,
+		version: version ?? builderCfg.version,
+		runLockHeld: true,
+	});
+	// Ensure the just-saved rejection is represented as "rejected" on the paired builder attempt.
+	const paired = reviewedBuilderAttempt(sessionDir, runId, loop, reviewAttempt);
+	if (paired && paired.instance === loop.target) {
+		const idx = collected.attempts.findIndex(a => a.attempt === paired.attempt);
+		if (idx >= 0) {
+			collected.attempts[idx] = {
+				...collected.attempts[idx]!,
+				outcome: "rejected",
+				reason: rejectionSummary,
+				review_attempt: reviewAttempt,
+			};
+		}
+	}
+	const step = decideLadderStep({
+		ladder: builderCfg.model_ladder,
+		attempts: collected.attempts,
+		in_review_loop: true,
+	});
+	const remainingTries = remainingLadderTries(builderCfg.model_ladder, collected.attempts);
+	return { isLadderBuilder: true, step, remainingTries, collected, builderCfg };
+}
+
+/** Finalize a ladder builder's `<root>.ladder-final.json` on review approval or exhaustion (idempotent exclusive write). */
+export function writeBuilderLadderFinalFromReview(params: {
+	sessionDir: string;
+	runId: string;
+	reviewPlan: ReviewPlan;
+	loop: ReviewLoop;
+	finalOutcome: "success" | "failure" | "exhausted";
+	reason: string;
+	version?: number;
+}): boolean {
+	const { sessionDir, runId, reviewPlan, loop, finalOutcome, reason, version } = params;
+	const builderCfg = readRootWorkerConfigSafe(sessionDir, loop.target);
+	if (!builderCfg?.model_ladder?.length) return false;
+	if (existsSync(ladderFinalPath(sessionDir, loop.target))) return false;
+	const collected = collectLadderAttempts({
+		sessionDir,
+		runId,
+		nodeId: builderCfg.node_id,
+		personaName: builderCfg.persona_name,
+		rootInstanceId: loop.target,
+		ladder: builderCfg.model_ladder,
+		hasReviewPlan: true,
+		reviewPlan,
+		version: version ?? builderCfg.version,
+		runLockHeld: true,
+	});
+	const last = collected.attempts.at(-1);
+	if (!last) return false;
+	const wrote = writeLadderFinal(sessionDir, {
+		version: 1,
+		run_id: runId,
+		node_id: builderCfg.node_id,
+		root_instance_id: loop.target,
+		final_outcome: finalOutcome,
+		last_attempt: last.attempt,
+		last_instance_id: last.instance_id,
+		last_attempt_id: last.attempt_id,
+		last_key: last.attempt_id,
+		last_model: last.model,
+		last_rung_index: last.rung_index,
+		last_try_in_rung: last.try_in_rung,
+		reason,
+		finalized_at: new Date().toISOString(),
+	});
+	// Release retained ownership records on the builder root and all successors once the loop is finalized.
+	if (readFinalization(sessionDir, runId, loop, loop.reviewer)) {
+		const releaseOne = (instId: string, attId: string) => {
+			const ownFile = ownershipPath(sessionDir, instId);
+			if (!existsSync(ownFile)) return;
+			try {
+				const existing = parseOwnershipRecord(readJson<unknown>(ownFile), {
+					run_id: runId,
+					instance_id: instId,
+					node_id: builderCfg.node_id,
+					persona_name: builderCfg.persona_name,
+					attempt_id: attId,
+				});
+				if (existing.state === "released") return;
+				atomicJson(ownFile, ownershipRecord({
+					identity: existing.identity,
+					state: "released",
+					write_paths: existing.write_paths,
+					read_paths: existing.read_paths,
+					waiting_for: existing.waiting_for,
+					startup_seen: false,
+					admitted_at: existing.admitted_at,
+					released_at: new Date().toISOString(),
+				}));
+			} catch (error) {
+				if (/identity mismatch/i.test(errorMessage(error))) throw error;
+				/* leave unreadable ownership untouched so it fails closed */
+			}
+		};
+		releaseOne(loop.target, `${loop.target}.1`);
+		for (const att of collected.attempts) {
+			if (att.instance_id !== loop.target) releaseOne(att.instance_id, `${att.instance_id}.1`);
+		}
+	}
+	return wrote;
+}
+
+/**
+ * Format all saved review reports and findings for a fresh builder successor agent in a review loop.
+ * Never includes the reviewer's internal metadata beyond findings/verdict/summary.
+ */
+export function loadLoopReviewHistoryForBuilder(
+	sessionDir: string,
+	runId: string,
+	loop: ReviewLoop,
+	version?: number,
+): string {
+	const maxRev = loop.max_revisions + 1;
+	const sections: string[] = [];
+	for (let r = 1; r <= maxRev; r++) {
+		const revKey = `${loop.reviewer}.${r}`;
+		const resFile = resultPath(sessionDir, revKey);
+		if (!existsSync(resFile)) continue;
+		try {
+			const comp = parseCompletion(readJson<unknown>(resFile), {
+				run_id: runId,
+				instance_id: loop.reviewer,
+				attempt_id: revKey,
+				...(version !== undefined ? { version } : {}),
+			});
+			if (comp.result.status !== "success") continue;
+			const verdict = comp.result.outputs?.[loop.field];
+			const paired = reviewedBuilderAttempt(sessionDir, runId, loop, r);
+			const pairedNote = paired ? ` (judging builder attempt ${paired.attempt})` : "";
+			const lines = [
+				`- Review ${revKey}${pairedNote}: ${loop.field}=${JSON.stringify(verdict ?? "unknown")} — ${comp.result.summary}`,
+			];
+			if (comp.result.detail && comp.result.detail !== comp.result.summary) {
+				lines.push(`  Detail: ${comp.result.detail}`);
+			}
+			if (loop.structured_review && isRecord(comp.result.outputs) && comp.result.outputs.findings !== undefined) {
+				const findings = parseStructuredFindings(comp.result.outputs.findings);
+				if (findings.length > 0) {
+					lines.push("  Findings:");
+					for (const f of findings) {
+						const loc = f.file ? ` (${f.file}${f.line !== undefined ? `:${f.line}` : ""})` : "";
+						lines.push(`    - [${f.severity}] ${f.summary}${loc}`);
+						if (f.requirement) lines.push(`      requirement: ${f.requirement}`);
+						if (f.evidence) lines.push(`      evidence: ${f.evidence}`);
+						if (f.resolution) lines.push(`      resolution: ${f.resolution}`);
+					}
+				}
+			}
+			sections.push(lines.join("\n"));
+		} catch {
+			// Skip unreadable review records rather than blocking the prompt.
+		}
+	}
+	if (sections.length === 0) return "";
+	return ["Saved review reports and findings:", ...sections].join("\n");
+}
+
+/**
+ * Return true when a parked builder agent rejected with tries remaining on its rung
+ * is closed or has exited before claiming the revision offer, so the dispatcher must
+ * replace it with a fresh same-rung succession covered by the reserved revision.
+ */
+export function isParkedBuilderUnavailable(
+	manifest: BootstrapManifest,
+	loop: ReviewLoop,
+	last: LadderAttemptRecord,
+): boolean {
+	if (last.outcome !== "rejected") return false;
+	const nextKey = `${last.instance_id}.${last.attempt + 1}`;
+	if (existsSync(handoffClaimPath(manifest.session_dir, nextKey, loop.reviewer))) return false;
+	if (last.instance_id === loop.target) {
+		const rootEntry = manifest.pane_manifest.find(e => e.instance_id === loop.target);
+		if (rootEntry?.status === "closed") return true;
+	}
+	return workerReadyExited(manifest.session_dir, last.instance_id);
 }
 
 /** Whether a manifest entry's ladder still has work to advance (commit next succession or finalize). */
@@ -852,6 +1268,7 @@ export function ladderEntryNeedsAdvance(manifest: BootstrapManifest, entry: Agen
 			rootInstanceId: entry.instance_id,
 			ladder: entry.model_ladder,
 			hasReviewPlan: Boolean(manifest.review_plan),
+			reviewPlan: manifest.review_plan,
 			version: manifest.version,
 		});
 		if (collected.pending || collected.waiting_for_human || collected.attempts.length === 0) return false;
@@ -875,13 +1292,22 @@ export function ladderEntryNeedsAdvance(manifest: BootstrapManifest, entry: Agen
 				return false;
 			}
 		}
+		const last = collected.attempts[collected.attempts.length - 1]!;
+		const loop = manifest.review_plan ? reviewLoopFor(manifest.review_plan, entry.instance_id) : undefined;
+		const isLoopBuilder = Boolean(loop && loop.target === entry.instance_id);
 		const { remaining, cap_label } = runAttemptBudgetInfo(manifest);
 		const step = decideLadderStep({
 			ladder: entry.model_ladder,
 			attempts: collected.attempts,
-			remaining_run_budget: remaining,
+			remaining_run_budget: last.outcome === "rejected" ? undefined : remaining,
 			cap_label,
+			in_review_loop: isLoopBuilder,
 		});
+		if (step.action === "continue_in_session") {
+			if (!loop) return false;
+			if (readFinalization(manifest.session_dir, manifest.task_id, loop, loop.reviewer)) return true;
+			return isParkedBuilderUnavailable(manifest, loop, last);
+		}
 		return step.action !== "needs_attention";
 	} catch {
 		return false;

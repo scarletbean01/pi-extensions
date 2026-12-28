@@ -81,10 +81,22 @@ export function parseReviewPlan(raw: unknown): ReviewPlan {
 	const ids = new Set<string>();
 	let fallbackCount = 0;
 	for (const loop of raw.loops) {
-		if (!isRecord(loop) || !instance(loop.reviewer) || !instance(loop.target) || !Array.isArray(loop.members) ||
+		if (!isRecord(loop)) throw new Error("Invalid persisted review loop");
+		const hasBuilderLadder = loop.builder_ladder_tries !== undefined;
+		const validBuilderLadder = !hasBuilderLadder || (
+			typeof loop.builder_ladder_tries === "number" &&
+			Number.isInteger(loop.builder_ladder_tries) &&
+			loop.builder_ladder_tries >= 1 &&
+			loop.builder_ladder_tries <= 10 &&
+			Number(loop.max_revisions) === loop.builder_ladder_tries - 1
+		);
+		const validMaxRevisions = Number.isInteger(loop.max_revisions) &&
+			Number(loop.max_revisions) >= (hasBuilderLadder ? 0 : 1) &&
+			Number(loop.max_revisions) <= 10;
+		if (!instance(loop.reviewer) || !instance(loop.target) || !Array.isArray(loop.members) ||
 			!loop.members.includes(loop.reviewer) || !loop.members.includes(loop.target) ||
 			!loop.members.every(id => instance(id) && !ids.has(id) && ids.add(id)) ||
-			!Number.isInteger(loop.max_revisions) || Number(loop.max_revisions) < 1 || Number(loop.max_revisions) > 10 ||
+			!validBuilderLadder || !validMaxRevisions ||
 			![loop.field, loop.approve, loop.reject].every(value => typeof value === "string" && value.length > 0) ||
 			loop.approve === loop.reject || !["needs_attention", "failed"].includes(String(loop.on_exhausted)) ||
 			(loop.reject_exit_codes !== undefined && (
