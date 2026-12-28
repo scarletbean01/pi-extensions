@@ -25,3 +25,6 @@
 
 - Add a staged-plan drift test that changes a rung's alias target to cover `model_ladder` in `stagedPrereqDigest` (`bootstrap/planning.ts`).
 - Share one loop-and-fallback budget function between `planDecisions` (`bootstrap/decisions.ts`) and `buildPlanPreview` (`bootstrap/planning.ts`) without adding the derived value to the fingerprinted `limits`.
+- Ladder nodes must launch with `retain_hold_on_failure: true` on their worker config (enforced by `commitNodeSuccessionWithHold` for sequence 1) so no overlapping writer can be admitted between failure and commit.
+- `retain_hold_on_failure` currently retains ownership and checkout holds only on `failure`, not `partial`. Because this ticket counts `partial` as a used try, extend retained holds to `partial` while tries remain.
+- Retained holds currently have no "gave up" release during a live run (they are exclusive on the whole checkout and block disjoint siblings until success or full cleanup). Add a final-failure release step when a ladder finishes with no further succession.

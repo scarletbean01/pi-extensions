@@ -1,5 +1,6 @@
 /** Child-only extension: bind the exact persona, acknowledge readiness, and persist/route results. */
 import { attemptAuthorized, attemptKey, attemptNumber, commitEscalation, deadLoopMembers, finalizeMemberAfterDecision, finalizeReview, isFallbackInstance, readEscalation, readFinalization, reserveRevision, revisionCapacity, revisionSourceForAttempt, reviewLoopFor, reviewRoutes, reviewVerdict, settleReviewFailure, updateEscalation } from "./review-loop.ts";
+import { successionCooperationGroup, successionGroupSettled, updateNodeSuccession } from "./succession-store.ts";
 import { parseStructuredFindings, validateStructuredReviewResult } from "./structured-review.ts";
 import type { AgentToolResult, ExtensionAPI, ExtensionContext, ExtensionToolContext } from "@mariozechner/pi-coding-agent";
 import { Type } from "@sinclair/typebox";
@@ -41,7 +42,7 @@ import {
 	validateArtifactHashes, validateOutputContract, validateUpstreamAdmission,
 	type TaskInputRecord, type UpstreamIndex,
 } from "./contracts.ts";
-import { claimHandoff, claimJoinHandoff, evaluateHandoff, evaluateJoinHandoff, findPendingReleaseOffer, handoffClaimPath, handoffId, handoffNotification, handoffOfferPath, handoffSourceScope, inputDigest, isJoinClaim, isLegacyClaim, latestReviewAttempt, offerMismatch, parseHandoffClaim, parseHandoffOffer, parseJoinHandoffClaim, parseNotification, parsePaneWakeLine, offerHandoff, recordHandoffRejection, recordHandoffTransportOutcome, sendViaUnixComs, validateOfferIdentity, type HandoffOffer, type RejectionKind } from "./handoff.ts";
+import { claimHandoff, claimJoinHandoff, claimNodeSuccessionOffer, evaluateHandoff, evaluateJoinHandoff, evaluateNodeSuccessionOffer, findPendingReleaseOffer, handoffClaimPath, handoffId, handoffNotification, handoffOfferPath, handoffSourceScope, inputDigest, isJoinClaim, isLegacyClaim, latestReviewAttempt, nodeSuccessionNotification, offerMismatch, parseHandoffClaim, parseHandoffOffer, parseJoinHandoffClaim, parseNotification, parsePaneWakeLine, offerHandoff, recordHandoffRejection, recordHandoffTransportOutcome, sendViaUnixComs, validateOfferIdentity, type HandoffOffer, type RejectionKind } from "./handoff.ts";
 import { resolveComsDeliveryWithFallback, tryPaneWake } from "./pane-wake.ts";
 import {
 	beginVerificationCheck, evaluateNodeVerification, finishVerificationCheck, runVerificationCommand,
@@ -437,12 +438,32 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 		checkoutAdmitted = false;
 	};
 	const settleCheckoutObservation = (cfg: WorkerConfig) => {
-		const group = cfg.lanes ? riskLaneCooperationGroup(cfg) : undefined;
+		const succGroup = successionCooperationGroup(cfg);
+		const group = succGroup ?? (cfg.lanes ? riskLaneCooperationGroup(cfg) : undefined);
 		if (!group) {
 			releaseCheckoutObservation();
 			return;
 		}
 		checkoutObservationLease?.park();
+		if (succGroup) {
+			const settled = cfg.succession
+				? successionGroupSettled(cfg.session_dir, cfg.task_id, cfg.succession.root_instance_id, Boolean(cfg.review_plan))
+				: (() => {
+					const resFile = resultPath(cfg.session_dir, activeKey(cfg));
+					if (!existsSync(resFile)) return false;
+					try {
+						const comp = parseCompletion(readJson<unknown>(resFile), ownExpectation(cfg));
+						return comp.result.status !== "failure";
+					} catch {
+						return false;
+					}
+				})();
+			if (settled) {
+				checkoutObservationLease?.releaseGroup();
+				releaseCheckoutObservation();
+			}
+			return;
+		}
 		if (checkoutLoopFinalized(cfg)) {
 			checkoutObservationLease?.releaseGroup();
 			releaseCheckoutObservation();
@@ -519,6 +540,21 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 			const targetCancel = readCancelRecordSafe(cfg.session_dir, targetExpected);
 			if (targetCancel.error) return { cancelled: false, error: targetCancel.error };
 			if (targetCancel.record) return { cancelled: true, reason: targetCancel.record.reason };
+		}
+		if (cfg.succession) {
+			const succCancelIds = [...new Set([cfg.succession.root_instance_id, cfg.succession.predecessor_instance_id])];
+			for (const id of succCancelIds) {
+				const targetCancel = readCancelRecordSafe(cfg.session_dir, {
+					run_id: cfg.task_id,
+					node_id: cfg.node_id,
+					persona_name: cfg.persona_name,
+					instance_id: id,
+				});
+				if (targetCancel.error) return { cancelled: false, error: targetCancel.error };
+				if (targetCancel.record) return { cancelled: true, reason: targetCancel.record.reason };
+				const rawCancel = join(cfg.session_dir, `${id}.cancel.json`);
+				if (existsSync(rawCancel)) return { cancelled: true, reason: `Cancelled node instance ${id}` };
+			}
 		}
 		const runCancel = readRunCancelRecordSafe(cfg.session_dir, cfg.task_id);
 		if (runCancel.error) return { cancelled: false, error: runCancel.error };
@@ -641,6 +677,12 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 			const fbLoop = ownLoop(cfg);
 			if (isFallbackInstance(fbLoop, cfg.instance_id) && readEscalation(cfg.session_dir, cfg.task_id, fbLoop)) {
 				updateEscalation(cfg.session_dir, cfg.task_id, fbLoop, () => ({
+					phase: writerMaySurvive ? "uncertain" : "failed",
+					error: message,
+				}));
+			}
+			if (cfg.succession) {
+				updateNodeSuccession(cfg.session_dir, cfg.task_id, cfg.succession.root_instance_id, cfg.succession.sequence, () => ({
 					phase: writerMaySurvive ? "uncertain" : "failed",
 					error: message,
 				}));
@@ -774,6 +816,12 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 			const fbLoop = ownLoop(cfg);
 			if (isFallbackInstance(fbLoop, cfg.instance_id) && readEscalation(cfg.session_dir, cfg.task_id, fbLoop)) {
 				updateEscalation(cfg.session_dir, cfg.task_id, fbLoop, () => ({
+					phase: state === "needs_attention" ? "uncertain" : "failed",
+					error: reason,
+				}));
+			}
+			if (cfg.succession) {
+				updateNodeSuccession(cfg.session_dir, cfg.task_id, cfg.succession.root_instance_id, cfg.succession.sequence, () => ({
 					phase: state === "needs_attention" ? "uncertain" : "failed",
 					error: reason,
 				}));
@@ -1624,6 +1672,9 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 	});
 
 	const resolveWakeInbound = (cfg: WorkerConfig, revising: boolean): { isJoin: boolean; sources: string[] } => {
+		if (cfg.succession) {
+			return { isJoin: false, sources: [cfg.succession.predecessor_instance_id] };
+		}
 		if (revising) {
 			return { isJoin: false, sources: cfg.predecessor ? [cfg.predecessor] : [] };
 		}
@@ -1632,6 +1683,20 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 	};
 
 	const findClaimedHandoff = (cfg: WorkerConfig, targetHandoffId: string): { accepted_at: string } | undefined => {
+		if (cfg.succession) {
+			const key = attemptKey(cfg.review_plan, cfg.instance_id, attemptNumber(cfg.attempt_id));
+			const claimFile = handoffClaimPath(cfg.session_dir, key, cfg.succession.predecessor_instance_id);
+			if (!existsSync(claimFile)) return undefined;
+			try {
+				const claim = parseHandoffClaim(readJson<unknown>(claimFile), {
+					run_id: cfg.task_id,
+					source_instance_id: cfg.succession.predecessor_instance_id,
+					destination: { instance_id: cfg.instance_id, node_id: cfg.node_id, attempt_id: cfg.attempt_id },
+				});
+				if (!isLegacyClaim(claim) && claim.handoff_id === targetHandoffId) return { accepted_at: claim.accepted_at };
+			} catch { /* ignore */ }
+			return undefined;
+		}
 		const loop = ownLoop(cfg);
 		const inbound = inboundEdgesOf(cfg);
 		const maxAttempt = cfg.review_plan ? attemptNumber(cfg.attempt_id) : 1;
@@ -1747,8 +1812,10 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 				recordWakeRejection(incoming, "conflict", "runtime cannot dispatch pane wake-up message (sendMessage unavailable)", offer.source.instance_id);
 				return;
 			}
-			const failed = isOfferResultFailure(incoming, offer);
-			const notification = handoffNotification({ ...incoming, instance_id: offer.source.instance_id }, offer, offer.result_path, failed);
+			const failed = incoming.succession ? false : isOfferResultFailure(incoming, offer);
+			const notification = incoming.succession
+				? nodeSuccessionNotification(incoming.token, incoming.task_id, offer)
+				: handoffNotification({ ...incoming, instance_id: offer.source.instance_id }, offer, offer.result_path, failed);
 			pi.sendMessage({
 				customType: "bootstrap-pane-wake",
 				content: notification,
@@ -1886,8 +1953,8 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 		}
 		if (completed || holdForAttention || checkAndApplyFailFast(ctx)) return { action: "handled" as const };
 		startupSeen = true;
-		// The explicit startup message is intercepted for followers; an inbound Coms prompt activates them.
-		if (config.predecessor) return { action: "handled" as const };
+		// The explicit startup message is intercepted for followers and succession replacements; an inbound handoff offer activates them.
+		if (config.predecessor || config.succession) return { action: "handled" as const };
 		if (isManagedWorker(config)) {
 			try {
 				if (!started) {
@@ -2052,7 +2119,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 				admitted = wasAdmitted; ctx.abort(); return;
 			}
 		}
-		if (isHandoffInbound(customInbound) && collaborationModeOf(config) === "independent" && !revising && (!config.predecessor || completed)) {
+		if (isHandoffInbound(customInbound) && collaborationModeOf(config) === "independent" && !revising && ((!config.predecessor && !config.succession) || completed)) {
 			// Independent mode rejects unsolicited peer task activation while keeping user controls and internal handoffs.
 			admitted = wasAdmitted; ctx.abort(); return;
 		}
@@ -2092,7 +2159,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 			}
 		}
 		const { isJoin: isJoinAttempt, sources: inboundEdges } = resolveWakeInbound(incoming, revising || (!!loop && attemptNumber(incoming.attempt_id) > 1));
-		if (!completed && !config.predecessor) {
+		if (!completed && !config.predecessor && !config.succession) {
 			try {
 				if (!tryAdmitOwnership()) { admitted = wasAdmitted; ctx.abort(); return; }
 			} catch (error) {
@@ -2270,6 +2337,45 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 				}
 				ctx.shutdown(); return;
 			}
+		} else if (incoming.succession && !completed) {
+			try {
+				const inbound = event.messageType === "custom" ? normalizeInboundMessage(event.message) : undefined;
+				if (!inbound || !isHandoffInbound(inbound) || typeof inbound.content !== "string" || !inbound.content.includes("bootstrap-handoff:")) {
+					admitted = wasAdmitted; ctx.abort(); return;
+				}
+				const decision = evaluateNodeSuccessionOffer({ config: incoming, content: inbound.content });
+				if (decision.outcome === "duplicate") {
+					admitted = wasAdmitted; ctx.abort();
+					ctx.ui.notify(`Duplicate succession handoff ignored${isLegacyClaim(decision.claim) ? "" : `: ${decision.claim.handoff_id} was already accepted at ${decision.claim.accepted_at}`}`, "info");
+					return;
+				}
+				if (decision.outcome === "reject") {
+					try { recordHandoffRejection(incoming, decision.rejection, incoming.succession.predecessor_instance_id); } catch { /* project storage unavailable */ }
+					ctx.abort();
+					if (decision.rejection.severity === "integrity") {
+						admitted = false;
+						recordFailure(`Succession handoff rejected: ${decision.rejection.reason}`, incoming);
+						ctx.shutdown();
+					} else {
+						admitted = wasAdmitted;
+					}
+					return;
+				}
+				const cancel = readCancellation(incoming);
+				if (cancel.error) { failClosedCancelError(cancel.error, ctx, incoming); return; }
+				if (cancel.cancelled) { ctx.abort(); recordCancelled(cancel.reason ?? "Run or node cancelled", ctx, false, incoming); return; }
+				queuedHandoffWake = undefined;
+				if (!tryAdmitOwnership()) { admitted = wasAdmitted; ctx.abort(); return; }
+				const claimed = claimNodeSuccessionOffer(incoming, decision, "succession");
+				if (claimed.outcome === "duplicate") { admitted = wasAdmitted; ctx.abort(); return; }
+				acceptedHandoff = { handoff_id: claimed.claim.handoff_id, input_digest: decision.input_digest };
+				rememberClaim([claimed.claim.handoff_id], inbound);
+				updateNodeSuccession(incoming.session_dir, incoming.task_id, incoming.succession.root_instance_id, incoming.succession.sequence, () => ({ phase: "admitted" }));
+			} catch (error) {
+				ctx.abort();
+				recordFailure(`Succession admission failed: ${errorMessage(error)}`, incoming);
+				ctx.shutdown(); return;
+			}
 		} else if (incoming.predecessor && (!completed || revising)) {
 			try {
 				const inbound = event.messageType === "custom" ? normalizeInboundMessage(event.message) : undefined;
@@ -2423,8 +2529,8 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 		handoffRetryAttempts = 0;
 		transientWaitSince = undefined;
 		if (predecessorTimer) { clearInterval(predecessorTimer); predecessorTimer = undefined; }
-		const requestedObservationMode: CheckoutObservationMode = config.lanes || writeScopeModeOf(config) === "blocking" ? "exclusive" : "shared";
-		const requestedObservationGroup = config.lanes ? riskLaneCooperationGroup(config) : undefined;
+		const requestedObservationMode: CheckoutObservationMode = config.lanes || writeScopeModeOf(config) === "blocking" || Boolean(config.succession) || Boolean(config.retain_hold_on_failure) ? "exclusive" : "shared";
+		const requestedObservationGroup = successionCooperationGroup(config) ?? (config.lanes ? riskLaneCooperationGroup(config) : undefined);
 		const observationKey = activeKey(config);
 		if (!completed && checkoutObservationKey !== observationKey) {
 			const controller = new AbortController();
@@ -2614,11 +2720,25 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 			: acceptedHandoff?.handoff_id
 				? `Accepted handoff: ${acceptedHandoff.handoff_id} (input digest ${acceptedHandoff.input_digest.slice(0, 12)}…).\n`
 				: "";
-		const wakeNote = config.predecessor
+		const isSuccessionWorker = Boolean(config.succession);
+		const wakeNote = config.predecessor || isSuccessionWorker
 			? `The handoff notification only wakes you: your input${attemptScope} was accepted durably before this turn, so a repeated notification for the same handoff will not restart this attempt.\n`
 			: "";
 		const systemPrompt = buildAttemptSystemPrompt(basePrompt, config, taskInput);
-		let turnMessage = (revising || isFallbackWorker) && isLoopRevision
+		let turnMessage = isSuccessionWorker
+			? {
+				customType: "bootstrap-succession-assignment",
+				display: true,
+				content: (
+					`SUCCESSION ASSIGNMENT — Attempt ${config.attempt_id} (replacement for ${config.succession!.predecessor_attempt_id}, node ${config.node_id})\n` +
+					`${identityLine(config)}\n` +
+					handoffLine +
+					wakeNote +
+					`Earlier changes may remain in the checkout; inspect the checkout before editing.\n` +
+					`\nPerform your assigned task and call bootstrap_complete${attemptScope}.`
+				).trim(),
+			}
+			: (revising || isFallbackWorker) && isLoopRevision
 			? {
 				customType: isFallbackWorker ? "bootstrap-fallback-assignment" : "bootstrap-revision-assignment",
 				display: true,
@@ -3141,11 +3261,26 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 					config = currentWorkerConfig()!;
 				}
 				completed = true;
+				if (config.succession) {
+					try {
+						updateNodeSuccession(
+							config.session_dir,
+							config.task_id,
+							config.succession.root_instance_id,
+							config.succession.sequence,
+							() => result.status === "failure"
+								? { phase: "failed", error: result.summary }
+								: { phase: "completed" },
+						);
+					} catch { /* ignore succession update error on completion */ }
+				}
 				settleCheckoutObservation(config);
 				clearSteeringTimer();
 				clearUnseenPollSteering(config);
 				const loop = ownLoop(config);
-				if (!loop || !config.write_paths?.length) persistOwnership("released");
+				if ((!loop || !config.write_paths?.length) && !((config.succession || config.retain_hold_on_failure) && result.status === "failure")) {
+					persistOwnership("released");
+				}
 				if (result.status === "failure") publishFailure(config, result.summary);
 				if (predecessorTimer) { clearInterval(predecessorTimer); predecessorTimer = undefined; }
 				if (failFastTimer) { clearInterval(failFastTimer); failFastTimer = undefined; }

@@ -23,3 +23,6 @@
 ## Notes
 
 Add differing-number tests for the converted callers in `bootstrap/observation.ts`, `bootstrap/node-admission.ts`, `bootstrap/node-runner.ts`, `factory/viewer/requests.ts`, and the `delegateRevisionAttempts` call sites in `bootstrap/delegate-{antigravity,claude,codex,stub}.ts` once builder retries before review make those paths reachable in a real run.
+
+- In a review loop, `successionCooperationGroup(cfg)` currently takes precedence over `riskLaneCooperationGroup(cfg)`, and `groupSettled` in `bootstrap/checkout-observation.ts` only checks attempt `.1` when no succession records exist yet. Reconcile the Risk-lane and succession cooperation groups and multi-attempt root checks before enabling `retain_hold_on_failure` inside review loops.
+- `retain_hold_on_failure` currently retains holds only on `failure` (not `partial`), and has no live-run final-failure release step (see ticket 05 notes).

@@ -5,7 +5,8 @@
  * Shared-cwd ownership is an advisory scheduling contract unless backed by external
  * enforcement or separate workspaces; path declarations are never a filesystem sandbox.
  */
-import { handoffClaimPath, latestReviewAttempt, uncertainEscalationReason } from "./handoff.ts";
+import { handoffClaimPath, latestReviewAttempt, uncertainEscalationReason, uncertainNodeSuccessionReason } from "./handoff.ts";
+import { readNodeSuccessions, successionOutcomeKey, successorExitedWithoutOutcome } from "./succession-store.ts";
 import type { LaneConfig } from "./lanes.ts";
 import { attemptClaimedOrStarted, attemptKey, attemptNumber, isFallbackInstance, readEscalation, readFinalization, readLoopTransition, reviewLoopFor, type ReviewPlan } from "./review-loop.ts";
 import { existsSync, readdirSync, realpathSync } from "node:fs";
@@ -15,7 +16,7 @@ import {
 	type CauseRef, type CollaborationMode, type FailurePolicy, type ResolvedCollaborationMode, type WorkspaceStrategy,
 } from "./outcomes.ts";
 import {
-	assertIdentityMatches, commandProcessGroupPath, dispositionPath, errorMessage, expectedResultVersion, parseCommandProcessGroupRecord, parseCompletion, parseDisposition, parseWorkerReady, pathEntryExists, processAlive, processGroupAlive, publishExclusive, readJson, readRegularJsonNoSymlink, readyPath, resultPath,
+	assertIdentityMatches, commandProcessGroupPath, dispositionPath, errorMessage, expectedResultVersion, parseCommandProcessGroupRecord, parseCompletion, parseDisposition, parseWorkerConfig, parseWorkerReady, pathEntryExists, processAlive, processGroupAlive, publishExclusive, readJson, readRegularJsonNoSymlink, readyPath, resultPath,
 	type CompletionExpectation, type CompletionIdentity, type NodeKind, type Topology,
 } from "./session-store.ts";
 
@@ -490,6 +491,102 @@ export function evaluateOwnershipDependencies(params: {
 			...(expectedVersion !== undefined ? { version: expectedVersion } : {}),
 		};
 
+		// Node-failure succession holds write paths continuously from the first agent through the last.
+		let nodeSuccessions: ReturnType<typeof readNodeSuccessions> = [];
+		try {
+			nodeSuccessions = readNodeSuccessions(sessionDir, taskId, predInst);
+		} catch (error) {
+			waiting_on.push({ node_id: predNode, instance_id: predInst, status: "uncertain", reason: errorMessage(error) });
+			continue;
+		}
+		if (nodeSuccessions.length > 0) {
+			const hasReviewPlan = Boolean(reviewPlan);
+			let uncertainFound: string | undefined;
+			for (const rec of nodeSuccessions) {
+				const reason = rec.phase === "uncertain"
+					? (rec.error ?? `succession ${rec.successor_instance_id} is uncertain`)
+					: uncertainNodeSuccessionReason(sessionDir, hasReviewPlan, rec, runLockHeld);
+				if (reason) {
+					uncertainFound = reason;
+					break;
+				}
+			}
+			if (uncertainFound) {
+				waiting_on.push({ node_id: predNode, instance_id: predInst, status: "uncertain", reason: uncertainFound });
+				continue;
+			}
+			const latest = nodeSuccessions[nodeSuccessions.length - 1]!;
+			const succKey = successionOutcomeKey(latest, hasReviewPlan);
+			const succErrFile = join(sessionDir, `${succKey}.error.json`);
+			const succExited = successorExitedWithoutOutcome(sessionDir, latest.successor_instance_id, succKey);
+			if (latest.phase === "failed" || existsSync(succErrFile) || succExited) {
+				waiting_on.push({
+					node_id: predNode,
+					instance_id: predInst,
+					status: "uncertain",
+					reason: latest.error ?? (succExited
+						? `successor worker ${latest.successor_persona} exited without recording an outcome`
+						: `succession ${latest.successor_instance_id} is ${latest.phase}`),
+				});
+				continue;
+			}
+			if (latest.phase !== "completed") {
+				waiting_on.push({
+					node_id: predNode,
+					instance_id: predInst,
+					status: "running",
+					reason: `node succession (${latest.successor_persona}) is ${latest.phase}`,
+				});
+				continue;
+			}
+			const succResFile = resultPath(sessionDir, succKey);
+			if (existsSync(succResFile)) {
+				try {
+					parseCompletion(readJson<unknown>(succResFile), {
+						...expected,
+						instance_id: latest.successor_instance_id,
+						persona_name: latest.successor_persona,
+						attempt_id: latest.successor_attempt_id,
+					});
+					continue;
+				} catch (error) {
+					waiting_on.push({
+						node_id: predNode,
+						instance_id: predInst,
+						status: "uncertain",
+						reason: `unusable successor result file (${errorMessage(error)})`,
+					});
+					continue;
+				}
+			}
+			const succDispFile = dispositionPath(sessionDir, succKey);
+			if (existsSync(succDispFile)) {
+				try {
+					const disp = parseDisposition(readJson<unknown>(succDispFile), {
+						...expected,
+						instance_id: latest.successor_instance_id,
+						persona_name: latest.successor_persona,
+						attempt_id: latest.successor_attempt_id,
+					});
+					if (disp.state === "blocked" || disp.state === "skipped" || disp.state === "cancelled") {
+						continue;
+					}
+					waiting_on.push({ node_id: predNode, instance_id: predInst, status: "uncertain", reason: disp.reason });
+					continue;
+				} catch (error) {
+					waiting_on.push({ node_id: predNode, instance_id: predInst, status: "uncertain", reason: `unusable successor disposition file (${errorMessage(error)})` });
+					continue;
+				}
+			}
+			waiting_on.push({
+				node_id: predNode,
+				instance_id: predInst,
+				status: "uncertain",
+				reason: `succession ${latest.successor_instance_id} marked completed without a durable result`,
+			});
+			continue;
+		}
+
 		const loop = reviewLoopFor(reviewPlan, predInst);
 		const withinLoop = !!instanceId && (loop?.members.includes(instanceId) || isFallbackInstance(loop, instanceId));
 		let finalization: ReturnType<typeof readFinalization>;
@@ -561,7 +658,42 @@ export function evaluateOwnershipDependencies(params: {
 		const resFile = resultPath(sessionDir, key);
 		if ((!loop || withinLoop || finalization) && existsSync(resFile)) {
 			try {
-				parseCompletion(readJson<unknown>(resFile), { ...expected, ...(reviewPlan ? { attempt_id: key } : {}) });
+				const comp = parseCompletion(readJson<unknown>(resFile), { ...expected, ...(reviewPlan ? { attempt_id: key } : {}) });
+				if (comp.result.status === "failure") {
+					const cfgFile = join(sessionDir, `${predInst}.config.json`);
+					const ownFile = ownershipPath(sessionDir, predInst);
+					if (existsSync(cfgFile) && existsSync(ownFile)) {
+						try {
+							const predCfg = parseWorkerConfig(readJson<unknown>(cfgFile));
+							if (predCfg.retain_hold_on_failure) {
+								const ownRec = parseOwnershipRecord(readJson<unknown>(ownFile), {
+									run_id: taskId,
+									instance_id: predInst,
+									node_id: member?.node_id,
+									persona_name: member?.persona_name,
+									attempt_id: reviewPlan ? attemptKey(reviewPlan, predInst, 1) : undefined,
+								});
+								if (ownRec.state === "admitted") {
+									waiting_on.push({
+										node_id: predNode,
+										instance_id: predInst,
+										status: "running",
+										reason: "previous attempt failed while holding write paths for planned succession",
+									});
+									continue;
+								}
+							}
+						} catch (error) {
+							waiting_on.push({
+								node_id: predNode,
+								instance_id: predInst,
+								status: "uncertain",
+								reason: `unreadable retained-hold evidence (${errorMessage(error)})`,
+							});
+							continue;
+						}
+					}
+				}
 				continue; // Valid durable result settles the writer's execution.
 			} catch (error) {
 				waiting_on.push({

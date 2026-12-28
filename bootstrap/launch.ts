@@ -32,6 +32,7 @@ import {
 	type PreparedLaunchData, type PreparedPlan, type ResolvedNodeIsolation, type RetainedFactoryDefinition,
 } from "./planning.ts";
 import { attemptKey, fallbackAttemptNumber, fallbackInstanceForTarget, type ReviewLoop, type ReviewPlan } from "./review-loop.ts";
+import { readBoundSuccessionSpec, successionRecordPath, type BoundSuccessionSpec, type SuccessionRecord } from "./succession-store.ts";
 import {
 	assertNoSymlinkPath, atomicJson, atomicText, checkAbort, COMMAND_VERSION, CONSTRAINTS_VERSION,
 	createDurableDirectoryPath, CURRENT_VERSION, delay, errorMessage,
@@ -344,18 +345,42 @@ function writeAgentWorkerLaunchFiles(params: {
 	return { launcher, nodeEnvironment };
 }
 
-/** Validate bound fallback prerequisites without substitution and materialize worker config, input, and launcher script. */
-export function prepareFallbackWorkerLaunch(params: {
+/** Shared launch-file materialization for any bound successor agent (review fallback or node failure). */
+function prepareBoundAgentWorkerLaunch<TSpec extends {
+	coms_extension: string;
+	extensions: string[];
+	persona_name: string;
+	system_prompt: string;
+	model: string;
+	thinking?: string;
+	tools: string[];
+	allowed_skills?: string[];
+	inherit_extensions: boolean;
+	inherit_mcp: boolean;
+	inherit_skills: boolean;
+	context_files: boolean;
+}>(params: {
 	manifest: BootstrapManifest;
-	loop: ReviewLoop;
+	rootInstanceId: string;
+	successorInstanceId: string;
+	attemptId: string;
+	spec: TSpec;
 	extensionDir: string;
 	env: NodeJS.ProcessEnv;
 	home: string;
 	hostBackend: HostBackendName;
+	predecessor?: string;
+	predecessorAttempt?: number;
+	successor?: string;
+	handoffProtocol?: 1;
+	successionBinding?: WorkerConfig["succession"];
+	inputAttemptId?: string;
 	durable?: boolean;
-}): { entry: AgentLaunch; launcher: string; nodeEnvironment: Record<string, string>; spec: BoundFallbackSpec; config: WorkerConfig } {
-	const { manifest, loop, extensionDir, env, home, hostBackend, durable = false } = params;
-	const spec = readBoundFallbackSpec(manifest.session_dir, loop, manifest.task_id, manifest.token);
+}): { entry: AgentLaunch; launcher: string; nodeEnvironment: Record<string, string>; spec: TSpec; config: WorkerConfig } {
+	const {
+		manifest, rootInstanceId, successorInstanceId, attemptId, spec,
+		extensionDir, env, home, hostBackend, durable = false,
+	} = params;
 	accessSync(spec.coms_extension, constants.R_OK);
 	const worker = realpathSync(join(extensionDir, "bootstrap", "worker.ts"));
 	accessSync(worker, constants.R_OK);
@@ -363,36 +388,34 @@ export function prepareFallbackWorkerLaunch(params: {
 	for (const ext of spec.extensions) {
 		accessSync(ext, constants.R_OK);
 	}
-	const targetConfigFile = join(manifest.session_dir, `${loop.target}.config.json`);
+	const targetConfigFile = join(manifest.session_dir, `${rootInstanceId}.config.json`);
 	assertNoSymlinkPath(targetConfigFile);
 	const targetConfig = parseWorkerConfig(readRegularJsonNoSymlink<unknown>(targetConfigFile, "target worker config"));
-	if (targetConfig.task_id !== manifest.task_id || targetConfig.token !== manifest.token || targetConfig.instance_id !== loop.target) {
-		throw new Error(`Target worker config for ${loop.target} conflicts with run manifest`);
+	if (targetConfig.task_id !== manifest.task_id || targetConfig.token !== manifest.token || targetConfig.instance_id !== rootInstanceId) {
+		throw new Error(`Target worker config for ${rootInstanceId} conflicts with run manifest`);
 	}
-	const targetInputKey = attemptKey(manifest.review_plan, loop.target);
+	const targetInputKey = attemptKey(manifest.review_plan, rootInstanceId);
 	const targetInputFile = taskInputPath(manifest.session_dir, targetInputKey);
 	assertNoSymlinkPath(targetInputFile);
 	const targetInput = parseTaskInput(readRegularJsonNoSymlink<unknown>(targetInputFile, "immutable target task input"), {
 		run_id: manifest.task_id,
-		instance_id: loop.target,
+		instance_id: rootInstanceId,
 		node_id: targetConfig.node_id,
 		persona_name: targetConfig.persona_name,
-		attempt_id: targetInputKey,
+		attempt_id: manifest.review_plan ? targetInputKey : (targetConfig.attempt_id ?? targetInputKey),
 	});
-	const targetEntry = manifest.pane_manifest.find(item => item.instance_id === loop.target);
-	if (!targetEntry) throw new Error(`Missing manifest entry for target ${loop.target}`);
-	const fallbackAttempt = fallbackAttemptNumber(loop);
-	const attemptId = `${spec.fallback_instance_id}.${fallbackAttempt}`;
+	const targetEntry = manifest.pane_manifest.find(item => item.instance_id === rootInstanceId);
+	if (!targetEntry) throw new Error(`Missing manifest entry for target ${rootInstanceId}`);
 	const entry: AgentLaunch = {
 		...targetEntry,
-		instance_id: spec.fallback_instance_id,
+		instance_id: successorInstanceId,
 		attempt_id: attemptId,
 		persona_name: spec.persona_name,
-		label: `${manifest.task_id}:${spec.fallback_instance_id}`,
-		expected_coms_name: spec.fallback_instance_id,
+		label: `${manifest.task_id}:${successorInstanceId}`,
+		expected_coms_name: successorInstanceId,
 		expected_model: spec.model,
-		predecessor: loop.reviewer,
-		successor: loop.reviewer,
+		predecessor: params.predecessor,
+		successor: params.successor,
 		status: "planned",
 		tab_id: undefined,
 		pane_id: undefined,
@@ -401,30 +424,38 @@ export function prepareFallbackWorkerLaunch(params: {
 		error: undefined,
 	};
 	const upstreamContracts = targetConfig.upstream_contracts ? { ...targetConfig.upstream_contracts } : {};
-	if (upstreamContracts[loop.target] && !upstreamContracts[spec.fallback_instance_id]) {
-		upstreamContracts[spec.fallback_instance_id] = upstreamContracts[loop.target];
+	if (upstreamContracts[rootInstanceId] && !upstreamContracts[successorInstanceId]) {
+		upstreamContracts[successorInstanceId] = upstreamContracts[rootInstanceId];
 	}
-	const fallbackConfig: WorkerConfig = {
+	const successorConfig: WorkerConfig = {
 		...targetConfig,
-		instance_id: spec.fallback_instance_id,
+		instance_id: successorInstanceId,
 		attempt_id: attemptId,
 		persona_name: spec.persona_name,
 		persona: spec.system_prompt,
 		expected_model: spec.model,
 		tools: [...spec.tools],
-		predecessor: loop.reviewer,
-		predecessor_attempt: loop.max_revisions + 1,
-		successor: loop.reviewer,
-		startup_message: `bootstrap-start:${manifest.token}:${spec.fallback_instance_id}`,
+		predecessor: params.predecessor,
+		predecessor_attempt: params.predecessorAttempt,
+		successor: params.successor,
+		...(params.handoffProtocol !== undefined ? { handoff_protocol: params.handoffProtocol } : {}),
+		...(params.successionBinding !== undefined ? { succession: params.successionBinding } : {}),
+		startup_message: `bootstrap-start:${manifest.token}:${successorInstanceId}`,
 		...(Object.keys(upstreamContracts).length > 0 ? { upstream_contracts: upstreamContracts } : {}),
 	};
-	const fallbackInput = buildTaskInputRecord({
+	if (params.successionBinding) {
+		delete successorConfig.predecessor;
+		delete successorConfig.predecessor_attempt;
+		delete successorConfig.inbound_edges;
+	}
+	const inputKey = attemptKey(manifest.review_plan, successorInstanceId);
+	const successorInput = buildTaskInputRecord({
 		identity: {
 			run_id: manifest.task_id,
 			node_id: targetConfig.node_id,
 			persona_name: spec.persona_name,
-			attempt_id: attemptKey(manifest.review_plan, spec.fallback_instance_id),
-			instance_id: spec.fallback_instance_id,
+			attempt_id: params.inputAttemptId ?? inputKey,
+			instance_id: successorInstanceId,
 		},
 		brief: targetInput.brief,
 		assignment: targetInput.assignment,
@@ -441,9 +472,9 @@ export function prepareFallbackWorkerLaunch(params: {
 		taskId: manifest.task_id,
 		comsProject: manifest.coms_project,
 		entry,
-		config: fallbackConfig,
-		inputRecord: fallbackInput,
-		inputKey: attemptKey(manifest.review_plan, spec.fallback_instance_id),
+		config: successorConfig,
+		inputRecord: successorInput,
+		inputKey,
 		piBinary,
 		coms: spec.coms_extension,
 		worker,
@@ -461,7 +492,77 @@ export function prepareFallbackWorkerLaunch(params: {
 		comsMaxHops,
 		durable,
 	});
-	return { entry, launcher, nodeEnvironment, spec, config: fallbackConfig };
+	return { entry, launcher, nodeEnvironment, spec, config: successorConfig };
+}
+
+/** Validate bound fallback prerequisites without substitution and materialize worker config, input, and launcher script. */
+export function prepareFallbackWorkerLaunch(params: {
+	manifest: BootstrapManifest;
+	loop: ReviewLoop;
+	extensionDir: string;
+	env: NodeJS.ProcessEnv;
+	home: string;
+	hostBackend: HostBackendName;
+	durable?: boolean;
+}): { entry: AgentLaunch; launcher: string; nodeEnvironment: Record<string, string>; spec: BoundFallbackSpec; config: WorkerConfig } {
+	const { manifest, loop, extensionDir, env, home, hostBackend, durable = false } = params;
+	const spec = readBoundFallbackSpec(manifest.session_dir, loop, manifest.task_id, manifest.token);
+	const fallbackAttempt = fallbackAttemptNumber(loop);
+	return prepareBoundAgentWorkerLaunch({
+		manifest,
+		rootInstanceId: loop.target,
+		successorInstanceId: spec.fallback_instance_id,
+		attemptId: `${spec.fallback_instance_id}.${fallbackAttempt}`,
+		spec,
+		extensionDir,
+		env,
+		home,
+		hostBackend,
+		predecessor: loop.reviewer,
+		predecessorAttempt: loop.max_revisions + 1,
+		successor: loop.reviewer,
+		durable,
+	});
+}
+
+/** Validate bound node-failure succession prerequisites without substitution and materialize successor worker launch files. */
+export function prepareNodeSuccessionWorkerLaunch(params: {
+	manifest: BootstrapManifest;
+	record: SuccessionRecord;
+	extensionDir: string;
+	env: NodeJS.ProcessEnv;
+	home: string;
+	hostBackend: HostBackendName;
+	durable?: boolean;
+}): { entry: AgentLaunch; launcher: string; nodeEnvironment: Record<string, string>; spec: BoundSuccessionSpec; config: WorkerConfig } {
+	const { manifest, record, extensionDir, env, home, hostBackend, durable = false } = params;
+	const spec = readBoundSuccessionSpec(manifest.session_dir, record, manifest.token);
+	const inputKey = attemptKey(manifest.review_plan, spec.successor_instance_id);
+	return prepareBoundAgentWorkerLaunch({
+		manifest,
+		rootInstanceId: record.root_instance_id,
+		successorInstanceId: spec.successor_instance_id,
+		attemptId: record.successor_attempt_id,
+		spec,
+		extensionDir,
+		env,
+		home,
+		hostBackend,
+		handoffProtocol: HANDOFF_PROTOCOL,
+		successionBinding: {
+			version: 1,
+			kind: "node_failure",
+			root_instance_id: record.root_instance_id,
+			sequence: record.sequence,
+			predecessor_instance_id: record.predecessor_instance_id,
+			predecessor_attempt_id: record.predecessor_attempt_id,
+			handoff_id: record.handoff_id,
+			input_digest: record.input_digest,
+			record_path: successionRecordPath(manifest.session_dir, record.root_instance_id, record.sequence),
+		},
+		inputAttemptId: manifest.review_plan ? inputKey : record.successor_attempt_id,
+		durable,
+	});
 }
 
 /**

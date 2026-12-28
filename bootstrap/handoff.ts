@@ -15,6 +15,7 @@
  * Whether the destination then runs or completes is the destination's execution record (result / disposition), never inferred from these.
  */
 import { attemptAuthorized, attemptKey, attemptNumber, claimRevisionTransition, escalationSettled, fallbackAttemptNumber, interruptedEscalationReason, isFallbackInstance, readEscalation, type EscalationRecord, readFinalization, revisionReserved, revisionSourceForAttempt, reviewLoopFor, type ReviewPlan } from "./review-loop.ts";
+import { contradictoryOfferClaimReason, interruptedSuccessionReason, readNodeSuccession, successionOfferDigest, successionOutcomeKey, successionRecordPath, type SuccessionRecord } from "./succession-store.ts";
 import { recordReviewedBuilderAttempt, reviewedBuilderAttempt } from "./review-pairing.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readdirSync } from "node:fs";
@@ -41,8 +42,8 @@ export const handoffRejectionsPath = (dir: string, destinationInstance: string, 
 export const handoffRecoveryPath = (dir: string, destinationInstance: string, sourceInstance?: string) =>
 	join(dir, `${edgePrefix(destinationInstance, sourceInstance)}.handoff-recovery.json`);
 
-export const handoffSourceScope = (config: Pick<WorkerConfig, "topology" | "predecessor" | "review_plan">, sourceInstance?: string): string | undefined =>
-	config.topology === "graph" || config.review_plan ? (sourceInstance ?? config.predecessor) : undefined;
+export const handoffSourceScope = (config: Pick<WorkerConfig, "topology" | "predecessor" | "review_plan" | "succession">, sourceInstance?: string): string | undefined =>
+	config.succession ? (sourceInstance ?? config.succession.predecessor_instance_id) : (config.topology === "graph" || config.review_plan ? (sourceInstance ?? config.predecessor) : undefined);
 
 export type HandoffTransport = "coms" | "pane_fallback" | "failed" | "skipped";
 
@@ -215,22 +216,224 @@ export function contradictoryAdmissionReason(dir: string, plan: ReviewPlan | und
 		source_instance_id: esc.reviewer,
 		destination: { instance_id: esc.fallback_instance_id, attempt_id: attempt },
 	};
-	const read = <T>(path: string, parse: (raw: unknown) => T): { value?: T; reason?: string } => {
-		if (!existsSync(path)) return {};
-		try { return { value: parse(readJson<unknown>(path)) }; } catch (error) { return { reason: errorMessage(error) }; }
+	return contradictoryOfferClaimReason({
+		phase: esc.phase,
+		handoffId: esc.handoff_id,
+		offerPath: handoffOfferPath(dir, attempt, esc.reviewer),
+		claimPath: handoffClaimPath(dir, attempt, esc.reviewer),
+		parseOffer: raw => parseHandoffOffer(raw, expected),
+		parseClaim: raw => {
+			const claim = parseHandoffClaim(raw, expected);
+			return isLegacyClaim(claim) ? { legacy: true } : { handoff_id: claim.handoff_id, input_digest: claim.input_digest };
+		},
+		labelPrefix: "Fallback",
+		noun: "escalation",
+	});
+}
+
+/** Contradictory or interrupted admission evidence for a node-failure succession record. */
+export function contradictoryNodeSuccessionReason(dir: string, hasReviewPlan: boolean, record: SuccessionRecord): string | undefined {
+	const key = successionOutcomeKey(record, hasReviewPlan);
+	const expected: HandoffIdentityExpectation = {
+		run_id: record.run_id,
+		source_instance_id: record.predecessor_instance_id,
+		destination: { node_id: record.node_id, instance_id: record.successor_instance_id, attempt_id: record.successor_attempt_id },
 	};
-	const offer = read(handoffOfferPath(dir, attempt, esc.reviewer), raw => parseHandoffOffer(raw, expected));
-	const claim = read(handoffClaimPath(dir, attempt, esc.reviewer), raw => parseHandoffClaim(raw, expected));
-	const tail = "admission is contradictory or uncertain, nothing is replayed and ownership stays held";
-	if (offer.reason) return `Fallback offer record is invalid (${offer.reason}); ${tail}`;
-	if (claim.reason) return `Fallback acceptance record is invalid (${claim.reason}); ${tail}`;
-	if (offer.value && offer.value.handoff_id !== esc.handoff_id) return `Fallback offer is for handoff ${offer.value.handoff_id} but the escalation committed ${esc.handoff_id}; ${tail}`;
-	if (claim.value) {
-		if (isLegacyClaim(claim.value)) return `Fallback acceptance is a legacy receipt that cannot name handoff ${esc.handoff_id}; ${tail}`;
-		if (claim.value.handoff_id !== esc.handoff_id) return `Fallback acceptance is for handoff ${claim.value.handoff_id} but the escalation committed ${esc.handoff_id}; ${tail}`;
-		if (offer.value && claim.value.input_digest !== offer.value.input_digest) return `Fallback acceptance input digest differs from the offered input; ${tail}`;
+	return contradictoryOfferClaimReason({
+		phase: record.phase,
+		handoffId: record.handoff_id,
+		offerPath: handoffOfferPath(dir, key, record.predecessor_instance_id),
+		claimPath: handoffClaimPath(dir, key, record.predecessor_instance_id),
+		parseOffer: raw => parseHandoffOffer(raw, expected),
+		parseClaim: raw => {
+			const claim = parseHandoffClaim(raw, expected);
+			return isLegacyClaim(claim) ? { legacy: true } : { handoff_id: claim.handoff_id, input_digest: claim.input_digest };
+		},
+		labelPrefix: "Succession",
+		noun: "succession",
+	});
+}
+
+/** Why an unsettled node-failure succession must fail closed as uncertain. */
+export function uncertainNodeSuccessionReason(dir: string, hasReviewPlan: boolean, record: SuccessionRecord, runLockHeld: boolean): string | undefined {
+	const key = successionOutcomeKey(record, hasReviewPlan);
+	return contradictoryNodeSuccessionReason(dir, hasReviewPlan, record)
+		?? interruptedSuccessionReason(
+			dir,
+			record.successor_instance_id,
+			record.phase,
+			runLockHeld,
+			existsSync(handoffClaimPath(dir, key, record.predecessor_instance_id)),
+			{ prevLabel: "previous agent", targetLabel: "successor" },
+		);
+}
+
+/** Publish the durable handoff offer whose source is the committed node-failure succession record. */
+export function writeNodeSuccessionOffer(dir: string, hasReviewPlan: boolean, record: SuccessionRecord, now = new Date().toISOString()): HandoffOffer {
+	const key = successionOutcomeKey(record, hasReviewPlan);
+	const offer: HandoffOffer = {
+		version: 1,
+		handoff_id: record.handoff_id,
+		run_id: record.run_id,
+		state: "offered",
+		source: {
+			node_id: record.node_id,
+			persona_name: record.predecessor_persona,
+			attempt_id: record.predecessor_attempt_id,
+			instance_id: record.predecessor_instance_id,
+		},
+		destination: {
+			node_id: record.node_id,
+			attempt_id: record.successor_attempt_id,
+			instance_id: record.successor_instance_id,
+		},
+		input_digest: record.input_digest,
+		result_path: successionRecordPath(dir, record.root_instance_id, record.sequence),
+		offered_at: now,
+		offered_by: "dispatcher",
+	};
+	const path = handoffOfferPath(dir, key, record.predecessor_instance_id);
+	if (publishExclusive(path, JSON.stringify(offer, null, 2) + "\n")) return offer;
+	const existing = parseHandoffOffer(readJson<unknown>(path));
+	if (existing.handoff_id !== offer.handoff_id) {
+		throw new Error(`A different handoff (${existing.handoff_id}) was already offered to ${record.successor_instance_id}; refusing to replace it with ${offer.handoff_id}`);
 	}
-	return undefined;
+	return existing;
+}
+
+/** Wake-up notification text for a node-failure succession offer. */
+export function nodeSuccessionNotification(token: string, runId: string, offer: HandoffOffer): string {
+	return [
+		`bootstrap-handoff:${token}:${offer.source.instance_id}`,
+		`handoff-id: ${offer.handoff_id}`,
+		`input-digest: ${offer.input_digest}`,
+		`Run: ${runId}. Succession destination attempt: ${offer.destination.attempt_id}. Source record: ${offer.result_path}`,
+		`Read and claim the offered succession handoff for ${offer.destination.attempt_id} before working.`,
+	].join("\n");
+}
+
+export type NodeSuccessionOfferDecision =
+	| { outcome: "proceed"; offer: HandoffOffer; record: SuccessionRecord; input_digest: string }
+	| { outcome: "duplicate"; claim: HandoffClaim | LegacyHandoffClaim }
+	| { outcome: "reject"; rejection: HandoffRejection };
+
+/**
+ * Validate a node-failure succession offer strictly against its committed SuccessionRecord (ADR 0003).
+ * Does not read a predecessor result.json because the committed succession record IS the offer's source.
+ */
+export function evaluateNodeSuccessionOffer(input: { config: WorkerConfig; content: string }): NodeSuccessionOfferDecision {
+	const { config, content } = input;
+	const binding = config.succession;
+	if (!binding) return reject("offer", "integrity", "worker config has no succession binding") as NodeSuccessionOfferDecision;
+	if (!content.includes(`bootstrap-handoff:${config.token}:${binding.predecessor_instance_id}`)) {
+		return reject("run", "notification", `the notification is not for this run's succession handoff from ${binding.predecessor_instance_id} (token mismatch)`) as NodeSuccessionOfferDecision;
+	}
+	const notified = parseNotification(content);
+	const key = attemptKey(config.review_plan, config.instance_id, attemptNumber(config.attempt_id));
+	const offerFile = handoffOfferPath(config.session_dir, key, binding.predecessor_instance_id);
+	const claimFile = handoffClaimPath(config.session_dir, key, binding.predecessor_instance_id);
+	let claim: HandoffClaim | LegacyHandoffClaim | undefined;
+	try {
+		if (existsSync(claimFile)) {
+			claim = parseHandoffClaim(readJson<unknown>(claimFile), {
+				run_id: config.task_id,
+				source_instance_id: binding.predecessor_instance_id,
+				destination: { instance_id: config.instance_id, node_id: config.node_id, attempt_id: config.attempt_id },
+			});
+		}
+	} catch (error) {
+		return reject("conflict", "integrity", `the recorded acceptance is unusable: ${errorMessage(error)}; it was not reset`) as NodeSuccessionOfferDecision;
+	}
+	if (claim) {
+		const accepted = isLegacyClaim(claim) ? undefined : claim.handoff_id;
+		const named = notified.handoff_id ?? binding.handoff_id;
+		if (accepted && named && named !== accepted) {
+			return reject("conflict", "notification", `handoff ${named} cannot be accepted: handoff ${accepted} was already accepted for ${config.instance_id}`, named) as NodeSuccessionOfferDecision;
+		}
+		return { outcome: "duplicate", claim };
+	}
+	let offer: HandoffOffer | undefined;
+	try {
+		offer = existsSync(offerFile) ? parseHandoffOffer(readJson<unknown>(offerFile)) : undefined;
+	} catch (error) {
+		return reject("offer", "integrity", `the succession handoff offer is unusable: ${errorMessage(error)}`) as NodeSuccessionOfferDecision;
+	}
+	if (!offer) {
+		return reject("offer", "notification", `there is no succession handoff offer for ${config.instance_id}; the notification alone cannot authorize work`) as NodeSuccessionOfferDecision;
+	}
+	let record: SuccessionRecord | undefined;
+	try {
+		record = readNodeSuccession(config.session_dir, config.task_id, binding.root_instance_id, binding.sequence);
+	} catch (error) {
+		return reject("offer", "integrity", `the committed succession record is unusable: ${errorMessage(error)}`, offer.handoff_id) as NodeSuccessionOfferDecision;
+	}
+	if (!record) {
+		return reject("offer", "integrity", `there is no committed succession record for ${binding.root_instance_id} sequence ${binding.sequence}`, offer.handoff_id) as NodeSuccessionOfferDecision;
+	}
+	if (record.phase === "failed" || record.phase === "uncertain" || record.phase === "completed") {
+		return reject("conflict", "integrity", `succession record for ${record.successor_instance_id} is ${record.phase} and cannot be claimed`, offer.handoff_id) as NodeSuccessionOfferDecision;
+	}
+	if (record.node_id !== config.node_id ||
+		record.predecessor_instance_id !== binding.predecessor_instance_id ||
+		record.predecessor_attempt_id !== binding.predecessor_attempt_id ||
+		record.successor_instance_id !== config.instance_id ||
+		record.successor_attempt_id !== config.attempt_id ||
+		record.handoff_id !== binding.handoff_id ||
+		record.input_digest !== binding.input_digest) {
+		return reject("conflict", "integrity", `succession binding disagrees with committed record for ${config.instance_id}`, offer.handoff_id) as NodeSuccessionOfferDecision;
+	}
+	const expectedDigest = successionOfferDigest(record);
+	if (expectedDigest !== record.input_digest) {
+		return reject("input", "integrity", `committed succession record digest mismatch for ${config.instance_id}`, offer.handoff_id) as NodeSuccessionOfferDecision;
+	}
+	const mismatch = offerMismatch(offer, {
+		run_id: config.task_id,
+		source_instance_id: record.predecessor_instance_id,
+		source_attempt_id: record.predecessor_attempt_id,
+		destination: { node_id: config.node_id, instance_id: config.instance_id, attempt_id: config.attempt_id },
+		input_digest: record.input_digest,
+	});
+	if (mismatch) return reject(mismatch.kind, "integrity", mismatch.reason, offer.handoff_id) as NodeSuccessionOfferDecision;
+	if (offer.handoff_id !== record.handoff_id) {
+		return reject("conflict", "integrity", `succession offer handoff ${offer.handoff_id} does not match committed ${record.handoff_id}`, offer.handoff_id) as NodeSuccessionOfferDecision;
+	}
+	if (notified.handoff_id !== undefined && notified.handoff_id !== offer.handoff_id) {
+		return reject("conflict", "notification", `the notification names handoff ${notified.handoff_id}, but the offer is ${offer.handoff_id}`, notified.handoff_id) as NodeSuccessionOfferDecision;
+	}
+	if (notified.input_digest !== undefined && notified.input_digest !== offer.input_digest) {
+		return reject("input", "notification", `the notification carries input digest ${notified.input_digest}, but the offer is for ${offer.input_digest}`, offer.handoff_id) as NodeSuccessionOfferDecision;
+	}
+	return { outcome: "proceed", offer, record, input_digest: record.input_digest };
+}
+
+/** Exclusively claim a validated node-failure succession offer before any model/tool work. */
+export function claimNodeSuccessionOffer(
+	config: WorkerConfig,
+	proceed: Extract<NodeSuccessionOfferDecision, { outcome: "proceed" }>,
+	senderSession = "succession",
+	now = new Date().toISOString(),
+): { outcome: "accepted"; claim: HandoffClaim } | { outcome: "duplicate"; claim: HandoffClaim | LegacyHandoffClaim } {
+	const key = attemptKey(config.review_plan, config.instance_id, attemptNumber(config.attempt_id));
+	const path = handoffClaimPath(config.session_dir, key, proceed.offer.source.instance_id);
+	const claim: HandoffClaim = {
+		version: 1,
+		handoff_id: proceed.offer.handoff_id,
+		state: "accepted",
+		run_id: config.task_id,
+		source: {
+			node_id: proceed.offer.source.node_id,
+			attempt_id: proceed.offer.source.attempt_id,
+			instance_id: proceed.offer.source.instance_id,
+			session_id: senderSession,
+		},
+		destination: proceed.offer.destination,
+		input_digest: proceed.input_digest,
+		offer: "matched",
+		accepted_at: now,
+		delivered_by: "dispatcher",
+	};
+	if (publishExclusive(path, JSON.stringify(claim, null, 2) + "\n")) return { outcome: "accepted", claim };
+	return { outcome: "duplicate", claim: parseHandoffClaim(readJson<unknown>(path)) };
 }
 
 /** Why an unsettled escalation must be treated as uncertain: contradictory admission evidence, or an interrupted transition (see interruptedEscalationReason). */
@@ -596,8 +799,8 @@ export function findPendingReleaseOffer(
 		return { status: "none" };
 	}
 	const src = sources[0]!;
-	const srcLoop = reviewLoopFor(config.review_plan, src);
-	if (!options.revising && srcLoop && srcLoop !== ownLoopCfg && !readFinalization(config.session_dir, config.task_id, srcLoop, src)) {
+	const srcLoop = config.succession ? undefined : reviewLoopFor(config.review_plan, src);
+	if (!config.succession && !options.revising && srcLoop && srcLoop !== ownLoopCfg && !readFinalization(config.session_dir, config.task_id, srcLoop, src)) {
 		return { status: "none" };
 	}
 	const scope = handoffSourceScope(config, src);

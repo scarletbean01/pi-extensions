@@ -5,6 +5,7 @@ import type { HostNodeRef } from "./host-backend.ts";
 import { attemptKey, attemptNumber, ESCALATION_ACTIVE_PHASES, escalationSettled, fallbackAttemptNumber, isFallbackInstance, reviewLoopFor, type EscalationPhase, type ReviewLoop, type ReviewPlan } from "./review-plan.ts";
 export { attemptKey, attemptNumber, escalationSettled, fallbackAttemptNumber, fallbackInstanceForTarget, isFallbackInstance, reviewLoopFor, type EscalationPhase, type PlannedFallback, type ReviewLoop, type ReviewPlan } from "./review-plan.ts";
 import { explicitReviewForBuilder, requireReviewedBuilderAttempt, reviewAttemptForBuilder, reviewedBuilderAttempt, reviewMemberAttempt, type BuilderAttempt } from "./review-pairing.ts";
+import { interruptedSuccessionReason } from "./succession-store.ts";
 import { validateStructuredReviewResult } from "./structured-review.ts";
 import { decideAdmission, type AdmissionDecision, type NodeExecution } from "./outcomes.ts";
 import { atomicJson, COMMAND_VERSION, CONSTRAINTS_VERSION, dispositionPath, dispositionRecord, errorMessage, expectedResultVersion, isRecord, KNOWLEDGE_VERSION, LANE_VERSION, pathEntryExists, readRegularJsonNoSymlink, parseCompletion, parseDisposition, parseWorkerReady, processAlive, publishExclusive, readJson, readyPath, resolveRecordVersion, resultPath, withRunLock, withSyncRunLock, type AgentLaunch, type BootstrapResult, type CompletionIdentity, type NodeKind, type Topology, type WorkerConfig } from "./session-store.ts";
@@ -41,14 +42,10 @@ export function interruptedEscalationReason(
 	runLockHeld: boolean,
 	claimExists: boolean,
 ): string | undefined {
-	if (runLockHeld) return undefined;
-	if (esc.phase === "fencing_original") {
-		return "Dispatcher was interrupted while fencing original builder; escalation left uncertain without starting a second writer";
-	}
-	if (esc.phase === "launching" && !existsSync(readyPath(dir, esc.fallback_instance_id)) && !claimExists) {
-		return "Dispatcher was interrupted during fallback launch before readiness was confirmed; escalation left uncertain without starting a second writer";
-	}
-	return undefined;
+	return interruptedSuccessionReason(dir, esc.fallback_instance_id, esc.phase, runLockHeld, claimExists, {
+		prevLabel: "original builder",
+		targetLabel: "fallback",
+	});
 }
 
 const VALID_ESCALATION_PHASES = new Set<EscalationPhase>(ESCALATION_ACTIVE_PHASES);

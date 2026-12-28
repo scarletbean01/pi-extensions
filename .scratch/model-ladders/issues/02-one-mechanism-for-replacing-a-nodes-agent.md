@@ -6,11 +6,11 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] The existing `decision.fallback` runs entirely through the shared mechanism, and its fallback, capacity and recovery tests pass without edits to their assertions.
-- [ ] A test drives a succession that starts from a failed attempt with no reviewer: the next agent claims the offer exactly once before working.
-- [ ] The mechanism supports several successions in a row for one node, each agent having its own instance identity under the same node.
-- [ ] If the previous agent can't be proven stopped, or a launch was interrupted, no second agent starts and the node needs attention.
-- [ ] Write paths and checkout observation stay held from the first agent through the last.
-- [ ] The deterministic and typecheck suites pass.
+- [x] The existing `decision.fallback` runs entirely through the shared mechanism, and its fallback, capacity and recovery tests pass without edits to their assertions.
+- [x] A test drives a succession that starts from a failed attempt with no reviewer: the next agent claims the offer exactly once before working.
+- [x] The mechanism supports several successions in a row for one node, each agent having its own instance identity under the same node.
+- [x] If the previous agent can't be proven stopped, or a launch was interrupted, no second agent starts and the node needs attention.
+- [x] Write paths and checkout observation stay held from the first agent through the last.
+- [x] The deterministic and typecheck suites pass.

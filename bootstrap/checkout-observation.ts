@@ -2,11 +2,12 @@
 import { createHash, randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import { mkdirSync, realpathSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, realpathSync, rmSync, statSync } from "node:fs";
 import {
-	atomicJson, delay, parseWorkerConfig, pathEntryExists, processAlive, processGroupAlive, processStartTime, readRegularJsonNoSymlink, withSyncRunLock, type WorkerConfig,
+	atomicJson, delay, parseCompletion, parseWorkerConfig, pathEntryExists, processAlive, processGroupAlive, processStartTime, readJson, readRegularJsonNoSymlink, resultPath, withSyncRunLock, type WorkerConfig,
 } from "./session-store.ts";
 import { readFinalization, reviewLoopFor } from "./review-loop.ts";
+import { parseSuccessionCooperationGroup, readNodeSuccessions, successionGroupSettled } from "./succession-store.ts";
 import { evaluateOwnershipDependencies } from "./ownership.ts";
 import { inspectFactoryReleaseState } from "./factory-evidence.ts";
 
@@ -54,6 +55,8 @@ interface CheckoutLeaseRecord {
 	process_group_id?: number;
 	process_group_start_time?: string;
 	writer_may_survive?: boolean;
+	/** True when a succession hold was placed for an agent that never wrote a readiness file (distinguished from unreadable evidence). */
+	never_ready?: boolean;
 }
 
 export interface CheckoutObservationLease {
@@ -88,7 +91,8 @@ function validRecord(raw: unknown): raw is CheckoutLeaseRecord {
 		(record.start_time === undefined || typeof record.start_time === "string") &&
 		(record.process_group_id === undefined || (typeof record.process_group_id === "number" && Number.isInteger(record.process_group_id))) &&
 		(record.process_group_start_time === undefined || typeof record.process_group_start_time === "string") &&
-		(record.writer_may_survive === undefined || typeof record.writer_may_survive === "boolean");
+		(record.writer_may_survive === undefined || typeof record.writer_may_survive === "boolean") &&
+		(record.never_ready === undefined || typeof record.never_ready === "boolean");
 }
 
 function checkoutIdentity(projectCwd: string): string {
@@ -154,10 +158,52 @@ function loopFinalized(record: CheckoutLeaseRecord): boolean {
 	} catch { return false; }
 }
 
+function groupSettled(record: CheckoutLeaseRecord): boolean {
+	if (!record.cooperation_group) return true;
+	const parsedSucc = parseSuccessionCooperationGroup(record.cooperation_group);
+	if (parsedSucc) {
+		if (!record.session_dir || parsedSucc.run_id !== record.run_id) return false;
+		let hasReviewPlan = false;
+		let rootRetainsOnFailure = false;
+		try {
+			const rootCfgPath = join(record.session_dir, `${parsedSucc.root_instance_id}.config.json`);
+			if (pathEntryExists(rootCfgPath)) {
+				const rootCfg = parseWorkerConfig(readRegularJsonNoSymlink<unknown>(rootCfgPath, "succession root worker config"));
+				hasReviewPlan = Boolean(rootCfg.review_plan);
+				rootRetainsOnFailure = rootCfg.retain_hold_on_failure === true;
+			} else {
+				const manifestPath = join(record.session_dir, "manifest.json");
+				if (pathEntryExists(manifestPath)) {
+					const m = readRegularJsonNoSymlink<{ review_plan?: unknown }>(manifestPath, "run manifest");
+					hasReviewPlan = Boolean(m.review_plan);
+				}
+			}
+		} catch {
+			return false;
+		}
+		if (rootRetainsOnFailure) {
+			try {
+				const chain = readNodeSuccessions(record.session_dir, record.run_id, parsedSucc.root_instance_id);
+				if (chain.length === 0) {
+					const rootKey = hasReviewPlan ? `${parsedSucc.root_instance_id}.1` : parsedSucc.root_instance_id;
+					const resFile = resultPath(record.session_dir, rootKey);
+					if (!existsSync(resFile)) return false;
+					const comp = parseCompletion(readJson<unknown>(resFile), { run_id: record.run_id, instance_id: parsedSucc.root_instance_id });
+					return comp.result.status !== "failure";
+				}
+			} catch {
+				return false;
+			}
+		}
+		return successionGroupSettled(record.session_dir, record.run_id, parsedSucc.root_instance_id, hasReviewPlan);
+	}
+	return loopFinalized(record);
+}
+
 function compact(path: string): CheckoutLeaseRecord[] {
 	const now = readLeases(path).filter(record => {
 		if (processGroupIsAlive(record) || (!record.parked && ownerIsAlive(record))) return true;
-		const retained = writerMayBeActive(record) || (record.cooperation_group && !loopFinalized(record));
+		const retained = writerMayBeActive(record) || (record.cooperation_group && !groupSettled(record));
 		return retained && !factoryRetired(record);
 	});
 	if (now.length === 0) {
@@ -371,29 +417,167 @@ export function releaseCheckoutObservationAttempt(request: {
 	});
 }
 
-/** Cleanup calls this only after existing recovery has verified the selected writers stopped. */
+export interface KeptCheckoutHold {
+	node_id: string;
+	instance_id: string;
+	pid?: number;
+	process_group_id?: number;
+	reason: "writer_alive" | "process_group_alive" | "unverified_writer";
+}
+
+/** Cleanup calls this only after existing recovery has verified the selected writers stopped. Returns any matched holds kept for live or unverified writers. */
 export function releaseCheckoutObservationRun(request: {
-	projectCwd: string; sessionDir: string; runId: string; instanceIds?: ReadonlyArray<string>; releaseGroups?: boolean; registryDirectory?: string;
-}): void {
+	projectCwd: string; sessionDir: string; runId: string; instanceIds?: ReadonlyArray<string>; releaseGroups?: boolean; verifiedAllClosed?: boolean; registryDirectory?: string;
+}): KeptCheckoutHold[] {
 	let checkout: string;
 	try { checkout = checkoutIdentity(request.projectCwd); }
+	catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+		throw error;
+	}
+	const path = registryPath(checkout, request.registryDirectory);
+	if (!pathEntryExists(path)) return [];
+	const key = path.slice(0, -5);
+	const instances = request.instanceIds ? new Set(request.instanceIds) : undefined;
+	return withSyncRunLock(key, () => {
+		const leases = compact(path);
+		const kept: KeptCheckoutHold[] = [];
+		const remaining = leases.filter(lease => {
+			const selected = !instances || instances.has(lease.instance_id);
+			const match = lease.run_id === request.runId && (lease.session_dir === undefined || lease.session_dir === request.sessionDir) && selected;
+			if (!match) return true;
+			if (processGroupIsAlive(lease)) {
+				kept.push({ node_id: lease.node_id, instance_id: lease.instance_id, ...(lease.process_group_id !== undefined ? { process_group_id: lease.process_group_id } : {}), reason: "process_group_alive" });
+				return true;
+			}
+			if ((!lease.parked || lease.writer_may_survive) && ownerIsAlive(lease)) {
+				kept.push({ node_id: lease.node_id, instance_id: lease.instance_id, ...(lease.pid !== undefined ? { pid: lease.pid } : {}), reason: "writer_alive" });
+				return true;
+			}
+			// A Host resource closure alone cannot settle an uncertain lease without PID evidence,
+			// unless full cleanup verified every recorded terminal closed and the replaced agent never wrote a readiness file.
+			if (lease.writer_may_survive && lease.pid === undefined && lease.process_group_id === undefined) {
+				if (!(lease.never_ready === true && request.releaseGroups === true && request.verifiedAllClosed === true)) {
+					kept.push({ node_id: lease.node_id, instance_id: lease.instance_id, reason: "unverified_writer" });
+					return true;
+				}
+			}
+			return Boolean(lease.cooperation_group && !request.releaseGroups);
+		});
+		persist(path, remaining);
+		return kept;
+	});
+}
+
+/**
+ * Record or strengthen a parked exclusive checkout observation hold for a succession cooperation group.
+ * Preserves `writer_may_survive: true` once set so uncertain surviving writers fail closed across succession steps.
+ * Recording `pid` (and `startTime`) lets full cleanup release the hold once the process is proven exited.
+ */
+export function holdCheckoutObservationForSuccession(params: {
+	projectCwd: string;
+	sessionDir: string;
+	runId: string;
+	nodeId: string;
+	instanceId: string;
+	attemptId: string;
+	cooperationGroup: string;
+	writerMaySurvive?: boolean;
+	pid?: number;
+	startTime?: string;
+	neverReady?: boolean;
+	registryDirectory?: string;
+}): void {
+	let checkout: string;
+	try { checkout = checkoutIdentity(params.projectCwd); }
 	catch (error) {
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
 		throw error;
 	}
-	const path = registryPath(checkout, request.registryDirectory);
+	const path = registryPath(checkout, params.registryDirectory);
+	mkdirSync(join(path, ".."), { recursive: true, mode: 0o700 });
+	const key = path.slice(0, -5);
+	withSyncRunLock(key, () => {
+		const leases = compact(path);
+		const existingIdx = leases.findIndex(
+			lease => lease.run_id === params.runId &&
+				lease.session_dir === params.sessionDir &&
+				lease.cooperation_group === params.cooperationGroup &&
+				lease.process_group_id === undefined &&
+				lease.parked === true &&
+				lease.id.startsWith("succ-hold:"),
+		);
+		if (existingIdx >= 0) {
+			const existing = leases[existingIdx]!;
+			const keepExistingPid = existing.writer_may_survive === true && existing.pid !== undefined && ownerIsAlive(existing);
+			const existingUnreadable = existing.writer_may_survive === true && existing.pid === undefined && !existing.never_ready;
+			const resolvedPid = keepExistingPid ? existing.pid : (params.pid !== undefined ? params.pid : existing.pid);
+			const resolvedStart = keepExistingPid ? existing.start_time : (params.pid !== undefined ? params.startTime : existing.start_time);
+			const resolvedNeverReady = existingUnreadable ? false : (resolvedPid === undefined ? Boolean(params.neverReady) : false);
+			leases[existingIdx] = {
+				...existing,
+				node_id: params.nodeId,
+				instance_id: params.instanceId,
+				attempt_id: params.attemptId,
+				mode: "exclusive",
+				parked: true,
+				writer_may_survive: Boolean(existing.writer_may_survive || params.writerMaySurvive),
+				...(resolvedPid !== undefined ? { pid: resolvedPid } : {}),
+				...(resolvedStart !== undefined ? { start_time: resolvedStart } : {}),
+				...(resolvedNeverReady ? { never_ready: true } : {}),
+			};
+			if (resolvedPid === undefined) {
+				delete leases[existingIdx]!.pid;
+				delete leases[existingIdx]!.start_time;
+			}
+			if (!resolvedNeverReady) delete leases[existingIdx]!.never_ready;
+		} else {
+			leases.push({
+				version: 1,
+				id: `succ-hold:${randomUUID()}`,
+				checkout,
+				run_id: params.runId,
+				node_id: params.nodeId,
+				instance_id: params.instanceId,
+				attempt_id: params.attemptId,
+				mode: "exclusive",
+				cooperation_group: params.cooperationGroup,
+				parked: true,
+				session_dir: params.sessionDir,
+				...(params.writerMaySurvive ? { writer_may_survive: true } : {}),
+				...(params.pid !== undefined ? { pid: params.pid } : {}),
+				...(params.startTime !== undefined ? { start_time: params.startTime } : {}),
+				...(params.pid === undefined && params.neverReady ? { never_ready: true } : {}),
+			});
+		}
+		persist(path, leases);
+	});
+}
+
+/** Release non-active leases for a settled succession cooperation group. Active or uncertain surviving-writer holds stay put. */
+export function releaseCheckoutObservationGroup(params: {
+	projectCwd: string;
+	sessionDir: string;
+	runId: string;
+	cooperationGroup: string;
+	registryDirectory?: string;
+}): void {
+	let checkout: string;
+	try { checkout = checkoutIdentity(params.projectCwd); }
+	catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+		throw error;
+	}
+	const path = registryPath(checkout, params.registryDirectory);
 	if (!pathEntryExists(path)) return;
 	const key = path.slice(0, -5);
-	const instances = request.instanceIds ? new Set(request.instanceIds) : undefined;
 	withSyncRunLock(key, () => {
 		const leases = compact(path);
 		persist(path, leases.filter(lease => {
-			const selected = !instances || instances.has(lease.instance_id);
-			const match = lease.run_id === request.runId && (lease.session_dir === undefined || lease.session_dir === request.sessionDir) && selected;
-			if (!match || processGroupIsAlive(lease) || (!lease.parked && ownerIsAlive(lease))) return true;
-			// A Host resource closure alone cannot settle a legacy uncertain lease without PID evidence.
-			if (lease.writer_may_survive && lease.pid === undefined && lease.process_group_id === undefined) return true;
-			return Boolean(lease.cooperation_group && !request.releaseGroups);
+			const same = lease.run_id === params.runId &&
+				lease.session_dir === params.sessionDir &&
+				lease.cooperation_group === params.cooperationGroup;
+			return !same || writerMayBeActive(lease);
 		}));
 	});
 }

@@ -315,7 +315,7 @@ export interface BootstrapManifest extends DelegateEnvelope {
 	pane_manifest: AgentLaunch[];
 	error?: string;
 	cleanup_errors?: string[];
-	/** Cleanup found no live tab/pane for these agents and treated them as already closed. */
+	/** Cleanup found no live tab/pane for these agents, or kept a checkout observation hold for a still-running or unverified writer. */
 	cleanup_notes?: string[];
 	/** Session files are unavailable (deleted or missing); no further project writes are attempted. */
 	session_dir_removed?: boolean;
@@ -330,8 +330,25 @@ export interface BootstrapManifest extends DelegateEnvelope {
 	cancel_grace_ms?: number;
 }
 
+/** Binding stored on a node-failure successor worker config (no plan uses this yet; leaves all existing record versions unchanged). */
+export interface WorkerSuccessionBinding {
+	version: 1;
+	kind: "node_failure";
+	root_instance_id: string;
+	sequence: number;
+	predecessor_instance_id: string;
+	predecessor_attempt_id: string;
+	handoff_id: string;
+	input_digest: string;
+	record_path: string;
+}
+
 /** Normalized worker configuration. Version 1 files (no `version`) carried `agent_name` and are normalized on read. */
 export interface WorkerConfig extends DelegateEnvelope {
+	/** Present only on a node-failure successor agent launched through the shared succession mechanism. */
+	succession?: WorkerSuccessionBinding;
+	/** When true, keep write-path ownership and checkout observation held if this attempt fails before a succession is committed. */
+	retain_hold_on_failure?: boolean;
 	/** Launch-pinned attempt-one digest; absent on pre-input tracer records. */
 	delegate_input_hash?: string;
 	kind?: NodeKind;
@@ -1461,6 +1478,22 @@ export function parseWorkerConfig(raw: unknown): WorkerConfig {
 	checkEdgeList(raw.inbound_edges, "inbound_edges");
 	checkEdgeList(raw.outbound_edges, "outbound_edges");
 	if (raw.handoff_protocol !== undefined && raw.handoff_protocol !== 1) throw new Error(`Unsupported handoff protocol ${JSON.stringify(raw.handoff_protocol)}: this release reads protocol 1. The configuration was left untouched`);
+	if (raw.retain_hold_on_failure !== undefined && typeof raw.retain_hold_on_failure !== "boolean") {
+		throw new Error("Invalid worker configuration retain_hold_on_failure");
+	}
+	if (raw.succession !== undefined) {
+		const s = raw.succession;
+		if (!isRecord(s) || s.version !== 1 || s.kind !== "node_failure" ||
+			typeof s.root_instance_id !== "string" || !s.root_instance_id ||
+			typeof s.sequence !== "number" || !Number.isSafeInteger(s.sequence) || s.sequence < 1 ||
+			typeof s.predecessor_instance_id !== "string" || !s.predecessor_instance_id ||
+			typeof s.predecessor_attempt_id !== "string" || !s.predecessor_attempt_id ||
+			typeof s.handoff_id !== "string" || !s.handoff_id ||
+			typeof s.input_digest !== "string" || !/^[0-9a-f]{64}$/.test(s.input_digest) ||
+			typeof s.record_path !== "string" || !s.record_path) {
+			throw new Error("Invalid worker configuration succession binding");
+		}
+	}
 	const roster = raw.roster === undefined ? undefined : (Array.isArray(raw.roster) ? raw.roster : (() => { throw new Error("roster must be an array"); })()).map((member: unknown) => {
 		if (!isRecord(member)) throw new Error("roster entries must be objects");
 		if (raw.topology === "graph") checkEdgeList(member.inbound_edges, "roster inbound_edges");

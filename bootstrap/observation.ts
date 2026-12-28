@@ -34,9 +34,10 @@ import {
 import { localExecutionRisks, observeSettlement, type LocalExecutionObservation, type SettlementObservations } from "./factory-settlement.ts";
 import { executionState } from "./node-runner-scope.ts";
 import {
-	currentAttempt, describeHandoff, uncertainEscalationReason, handoffClaimPath, handoffId, handoffOfferPath,
+	currentAttempt, describeHandoff, uncertainEscalationReason, uncertainNodeSuccessionReason, handoffClaimPath, handoffId, handoffOfferPath,
 	inputDigest, isLegacyClaim, parseHandoffClaim, reviewDeliveryClaimed, type HandoffView,
 } from "./handoff.ts";
+import { readNodeSuccessions, successionOutcomeKey, successionRootInstances, successorExitedWithoutOutcome, type SuccessionRecord } from "./succession-store.ts";
 import { assessRiskLane, laneAfterPath, type RiskLaneAssessment } from "./lanes.ts";
 import { riskLaneCooperationGroup } from "./checkout-observation.ts";
 import {
@@ -1134,6 +1135,16 @@ export function evaluateAutomaticCleanup(
 					return {
 						ready: false,
 						waitReason: `Automatic cleanup is blocked while escalation fallback is ${esc.phase}.`,
+					};
+				}
+			}
+			const nodeSuccs = readNodeSuccessions(session_dir, task_id, entry.instance_id);
+			if (nodeSuccs.length > 0) {
+				const latestSucc = nodeSuccs[nodeSuccs.length - 1]!;
+				if (latestSucc.phase !== "completed" || nodeSuccs.some(r => r.phase === "uncertain")) {
+					return {
+						ready: false,
+						waitReason: `Automatic cleanup is blocked while node succession is ${latestSucc.phase}.`,
 					};
 				}
 			}
@@ -2287,6 +2298,133 @@ export function observeRunStatus(
 		}
 	}
 	const settledByReview = new Set<string>();
+	// Project node-failure succession chains (no reviewer) onto their single root node.
+	if (available) {
+		const hasReviewPlan = Boolean(manifest.review_plan);
+		const runLockIsHeld = lockHeld(join(deps.store.indexRoot, manifest.task_id));
+		for (const rootId of successionRootInstances(manifest.session_dir)) {
+			const rootEntry = entryByInstance.get(rootId);
+			const rootState = stateByInstance.get(rootId);
+			if (!rootEntry || !rootState) continue;
+			let chain: SuccessionRecord[];
+			try {
+				chain = readNodeSuccessions(manifest.session_dir, manifest.task_id, rootId);
+			} catch (error) {
+				const reason = errorMessage(error);
+				rootState.error ??= reason;
+				rootState.execution = "needs_attention";
+				rootState.execution_reason = reason;
+				rootState.parked = false;
+				if (!pending.includes(rootState.node_id)) pending.push(rootState.node_id);
+				workerErrors.push(`${nodeLabel(rootEntry)}: ${reason}`);
+				continue;
+			}
+			if (chain.length === 0) continue;
+			const latest = chain[chain.length - 1]!;
+			const succKey = successionOutcomeKey(latest, hasReviewPlan);
+			const succResFile = resultPath(manifest.session_dir, succKey);
+			const succDispFile = dispositionPath(manifest.session_dir, succKey);
+			const succErrFile = join(manifest.session_dir, `${succKey}.error.json`);
+			const succExited = successorExitedWithoutOutcome(manifest.session_dir, latest.successor_instance_id, succKey);
+			let uncertainReason: string | undefined;
+			for (const rec of chain) {
+				const r = rec.phase === "uncertain"
+					? (rec.error ?? `Succession ${rec.successor_instance_id} is uncertain`)
+					: uncertainNodeSuccessionReason(manifest.session_dir, hasReviewPlan, rec, runLockIsHeld);
+				if (r) {
+					uncertainReason = r;
+					break;
+				}
+			}
+			rootState.attempt_id = latest.successor_attempt_id;
+			rootState.parked = false;
+			if (uncertainReason) {
+				rootState.error ??= uncertainReason;
+				rootState.execution = "needs_attention";
+				rootState.execution_reason = uncertainReason;
+				if (!pending.includes(rootState.node_id)) pending.push(rootState.node_id);
+				if (!workerErrors.some(err => err.includes(uncertainReason!))) {
+					workerErrors.push(`${nodeLabel(rootEntry)}: ${uncertainReason}`);
+				}
+			} else if (existsSync(succResFile) && (latest.phase === "completed" || latest.phase === "failed" || latest.phase === "admitted")) {
+				try {
+					const succComp = parseCompletion(readJson<unknown>(succResFile), {
+						...expectationFor(manifest, rootEntry),
+						instance_id: latest.successor_instance_id,
+						persona_name: latest.successor_persona,
+						attempt_id: latest.successor_attempt_id,
+					});
+					const existingIdx = results.findIndex(r => r.node_id?.toLowerCase() === rootEntry.node_id.toLowerCase());
+					const succResult = { ...succComp.result, node_id: rootEntry.node_id };
+					if (existingIdx >= 0) results[existingIdx] = succResult;
+					else results.push(succResult);
+					rootState.result_status = succComp.result.status;
+					rootState.summary = succComp.result.summary;
+					rootState.delivery = succComp.delivery;
+					rootState.execution = executionFromResult(succComp.result.status).state;
+					rootState.execution_reason = succComp.result.summary;
+					if (succComp.result.status !== "failure") {
+						settledPending.add(rootState.node_id);
+						delete rootState.error;
+					} else {
+						rootState.error = succComp.result.summary;
+					}
+				} catch (error) {
+					const reason = `${nodeLabel(rootEntry)} (${latest.successor_attempt_id}): ${errorMessage(error)}`;
+					rootState.error ??= reason;
+					rootState.execution = "needs_attention";
+					rootState.execution_reason = reason;
+					if (!pending.includes(rootState.node_id)) pending.push(rootState.node_id);
+					workerErrors.push(reason);
+				}
+			} else if (existsSync(succErrFile) || succExited) {
+				let errMsg = succExited
+					? `Successor ${latest.successor_persona} exited before completing`
+					: `Successor ${latest.successor_persona} recorded an error`;
+				if (existsSync(succErrFile)) {
+					try { errMsg = String(readJson<{ error?: unknown }>(succErrFile).error ?? errMsg); } catch { /* keep generic */ }
+				}
+				rootState.error ??= errMsg;
+				rootState.execution = "needs_attention";
+				rootState.execution_reason = errMsg;
+				if (!pending.includes(rootState.node_id)) pending.push(rootState.node_id);
+				if (!workerErrors.some(err => err.includes(errMsg))) workerErrors.push(`${nodeLabel(rootEntry)}: ${errMsg}`);
+			} else if (latest.phase === "failed") {
+				const reason = latest.error ?? "Node succession failed";
+				rootState.error ??= reason;
+				rootState.execution = "failed";
+				rootState.execution_reason = reason;
+			} else if (existsSync(succDispFile)) {
+				try {
+					const disp = parseDisposition(readJson<unknown>(succDispFile), {
+						...expectationFor(manifest, rootEntry),
+						instance_id: latest.successor_instance_id,
+						persona_name: latest.successor_persona,
+						attempt_id: latest.successor_attempt_id,
+					});
+					rootState.execution = disp.state;
+					rootState.execution_reason = disp.reason;
+					rootState.execution_causes = disp.causes;
+					if (disp.state === "needs_attention") {
+						rootState.error ??= disp.reason;
+						if (!pending.includes(rootState.node_id)) pending.push(rootState.node_id);
+					}
+				} catch (error) {
+					const reason = errorMessage(error);
+					rootState.error ??= reason;
+					rootState.execution = "needs_attention";
+					rootState.execution_reason = reason;
+					workerErrors.push(`${nodeLabel(rootEntry)}: ${reason}`);
+				}
+			} else {
+				rootState.execution = latest.phase === "admitted" ? "running" : "waiting";
+				rootState.state = latest.phase === "admitted" ? "working" : "waiting";
+				rootState.execution_reason = `node succession (${latest.successor_persona}) is ${latest.phase}`;
+				delete rootState.error;
+				if (!pending.includes(rootState.node_id)) pending.push(rootState.node_id);
+			}
+		}
+	}
 	for (const agent of agents) {
 		if (deadFeedbackMembers.has(agent.node_id) && agent.parked) {
 			agent.parked = false;
