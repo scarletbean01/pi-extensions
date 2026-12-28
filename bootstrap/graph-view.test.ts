@@ -3171,3 +3171,125 @@ test("CJK/wide-grapheme Tier (d) early bailout uses actual truncated column widt
 		assert.equal(res.hiddenNodes, 0);
 	}
 });
+
+test("model ladder annotation shows model, try, rung, stays distinct from loop badge, and drops before node names", () => {
+	// Standalone ladder node on wide horizontal layout.
+	const chainModel: GraphViewModel = {
+		mode: "live",
+		runId: "r-lad",
+		topology: "chain",
+		outcome: "running",
+		pendingCount: 1,
+		errorCount: 0,
+		nodes: [
+			{
+				id: "build",
+				inboundEdges: [],
+				state: "running",
+				elapsedMs: 12_000,
+				ladder: { model: "nemochonk", try: 2, rungTries: 3, rung: 1, totalRungs: 2 },
+			},
+			{ id: "deploy", inboundEdges: ["build"], state: "pending", edgeStates: { build: "pending" } },
+		],
+	};
+	const wide = stripAnsi(renderGraph(chainModel, 80, fakeTheme));
+	assert.match(wide, /● build 00:12/);
+	assert.match(wide, /nemochonk 2\/3 · rung 1\/2/);
+	assert.match(wide, /deploy/);
+	assert.equal((wide.match(/build/g) ?? []).length, 1, "ladder node must be drawn as one node");
+
+	// Narrow layout drops ladder detail before node names (26 fits both, 22 forces dropping ladder detail).
+	const narrowHoriz = stripAnsi(renderGraph(chainModel, 22, fakeTheme));
+	assert.match(narrowHoriz, /build/);
+	assert.match(narrowHoriz, /deploy/);
+	assert.doesNotMatch(narrowHoriz, /nemochonk/);
+	assert.doesNotMatch(narrowHoriz, /rung 1\/2/);
+
+	// Very narrow vertical drops ladder detail before node names.
+	const narrowVert = stripAnsi(renderGraph(chainModel, 16, fakeTheme));
+	assert.match(narrowVert, /build/);
+	assert.match(narrowVert, /deploy/);
+	assert.doesNotMatch(narrowVert, /nemochonk/);
+
+	// Inside a review loop, Loop badge and ladder detail both appear and are unmistakably distinct.
+	const loopModel: GraphViewModel = {
+		mode: "live",
+		runId: "r-lad-loop",
+		topology: "graph",
+		outcome: "running",
+		pendingCount: 1,
+		errorCount: 0,
+		nodes: [
+			{
+				id: "build",
+				inboundEdges: [],
+				state: "running",
+				elapsedMs: 5_000,
+				loop: { attempt: 2, maxAttempts: 5 },
+				ladder: { model: "nemochonk", try: 2, rungTries: 3, rung: 1, totalRungs: 2 },
+			},
+			{
+				id: "review",
+				inboundEdges: ["build"],
+				state: "parked",
+				edgeStates: { build: "pending" },
+				loop: { attempt: 2, maxAttempts: 5, lastVerdict: "changes_requested" },
+			},
+		],
+	};
+	const loopWide = stripAnsi(renderGraph(loopModel, 100, fakeTheme));
+	assert.match(loopWide, /↺ 2\/5  \[nemochonk 2\/3 · rung 1\/2\]/);
+	assert.match(loopWide, /↺ 2\/5 \(changes_requested\)/);
+
+	// Narrow loop drops ladder detail while keeping Loop badge and full node names.
+	const loopNarrow = stripAnsi(renderGraph(loopModel, 52, fakeTheme));
+	assert.match(loopNarrow, /build/);
+	assert.match(loopNarrow, /review/);
+	assert.match(loopNarrow, /↺ 2\/5/);
+	assert.doesNotMatch(loopNarrow, /nemochonk/);
+
+	// Extended layout (skip edge) shows ladder detail when wide, drops cleanly without blank annotation row when narrow.
+	const skipModel: GraphViewModel = {
+		mode: "live",
+		runId: "r-lad-skip",
+		topology: "graph",
+		outcome: "running",
+		pendingCount: 1,
+		errorCount: 0,
+		nodes: [
+			{
+				id: "start",
+				inboundEdges: [],
+				state: "running",
+				ladder: { model: "nemochonk", try: 1, rungTries: 2, rung: 1, totalRungs: 2 },
+			},
+			{ id: "mid-a", inboundEdges: ["start"], state: "pending", edgeStates: { start: "pending" } },
+			{ id: "mid-b", inboundEdges: ["start"], state: "pending", edgeStates: { start: "pending" } },
+			{ id: "join", inboundEdges: ["start", "mid-a", "mid-b"], state: "pending", edgeStates: { start: "pending", "mid-a": "pending", "mid-b": "pending" } },
+		],
+	};
+	const skipWide = stripAnsi(renderGraph(skipModel, 120, fakeTheme));
+	assert.match(skipWide, /nemochonk 1\/2 · rung 1\/2/);
+	const skipNarrow = stripAnsi(renderGraph(skipModel, 44, fakeTheme));
+	assert.match(skipNarrow, /start/);
+	assert.match(skipNarrow, /join/);
+	assert.doesNotMatch(skipNarrow, /nemochonk/);
+	assert.equal(skipNarrow.split("\n").some(line => line.trim() === ""), false, "must not leave blank annotation row after dropping ladder");
+
+	// Non-ladder nodes render identically with no rung or bracket marker.
+	const plainLoop: GraphViewModel = {
+		mode: "live",
+		runId: "r-plain",
+		topology: "chain",
+		outcome: "running",
+		pendingCount: 1,
+		errorCount: 0,
+		nodes: [
+			{ id: "build", inboundEdges: [], state: "running", loop: { attempt: 2, maxAttempts: 4 } },
+			{ id: "review", inboundEdges: ["build"], state: "parked", edgeStates: { build: "pending" }, loop: { attempt: 2, maxAttempts: 4, lastVerdict: "changes_requested" } },
+		],
+	};
+	const plainOut = stripAnsi(renderGraph(plainLoop, 80, fakeTheme));
+	assert.doesNotMatch(plainOut, /rung|\[|\]/);
+	assert.match(plainOut, /↺ 2\/4\s+↺ 2\/4 \(changes_requested\)/);
+});

@@ -16,7 +16,8 @@ import type { RecoveryReport } from "./recovery.ts";
 import type { AutoReportResult } from "./repair-cleanup.ts";
 import { delegateAuthLabel, type DelegateEvidence } from "./delegate-evidence.ts";
 import { modelFailureLabel } from "./model-failure.ts";
-import { skippedLadderRungs, type SkippedLadderRung } from "./model-ladder.ts";
+import { skippedLadderRungs, type ReportLadderHistory, type SkippedLadderRung } from "./model-ladder.ts";
+import type { CompletionUsageState } from "./usage.ts";
 
 function formatSkippedLadderRungs(skipped: readonly SkippedLadderRung[] | undefined, verbose = false): string {
 	if (!skipped?.length) return "";
@@ -320,6 +321,54 @@ export function formatNonConvergenceSuspicion(suspicion: NonConvergenceSuspicion
 	return `Non-convergence suspected (report-only suspicion, not a Verdict; the Run is unchanged): review attempts ${suspicion.from_attempt}→${suspicion.to_attempt}; Blocker area recurs in ${suspicion.blocker_files.join(", ")}; ${state} (digest ${suspicion.state_digest} over the after-snapshots of checks ${suspicion.compared_checks.join(", ")}); no check improved (outcomes: ${checks}).`;
 }
 
+function formatAttemptUsage(usage: CompletionUsageState | undefined): string {
+	if (!usage) return "";
+	if (usage.status === "recorded") {
+		const u = usage.usage;
+		return `tokens: in=${u.input}, cache_read=${u.cache_read}, cache_write=${u.cache_write}, out=${u.output}`;
+	}
+	if (usage.status === "unavailable") {
+		return `tokens: unavailable (${usage.reason})`;
+	}
+	return "";
+}
+
+function formatLadderHistory(result: ReportEntry): string[] {
+	const history: ReportLadderHistory | undefined = result.ladder_history;
+	if (!history) return [];
+	if (history.version !== 1) return [`Unsupported ladder history version ${history.version}`];
+	const lines: string[] = [];
+	for (const att of history.attempts) {
+		const outcomeText = att.outcome === "unreachable"
+			? `unavailable (skipped as unreachable${att.model_failure_cause ? `: ${att.model_failure_cause}` : ""})`
+			: att.outcome === "rejected"
+				? "rejected"
+				: att.outcome === "stopped_for_attention"
+					? "stopped_for_attention"
+					: att.status ?? att.outcome;
+		const personaPrefix = att.fallback_persona ? `fallback ${att.fallback_persona}, ` : "";
+		const thinkingText = `thinking ${att.thinking ?? "(default)"}`;
+		const reasonText = att.reason ? ` — ${clip(att.reason, 200)}` : "";
+		const usageText = formatAttemptUsage(att.usage);
+		const usageBadge = usageText ? ` [${usageText}]` : "";
+		const nextText = att.next_reason ? ` → ${clip(att.next_reason, 200)}` : "";
+		lines.push(`  - Attempt ${att.attempt} (${personaPrefix}${att.model}, ${thinkingText}, rung ${att.rung}/${att.total_rungs}, try ${att.try_in_rung}/${att.rung_tries}): ${outcomeText}${reasonText}${usageBadge}${nextText}`);
+	}
+	if (history.usage_by_model.length > 0 || history.usage_unavailable_count > 0) {
+		lines.push("  Token usage by model:");
+		for (const m of history.usage_by_model) {
+			lines.push(`    - ${m.model}: input=${m.input}, cache_read=${m.cache_read}, cache_write=${m.cache_write}, output=${m.output} (${m.attempts} attempt${m.attempts === 1 ? "" : "s"})`);
+		}
+		if (history.usage_unavailable_count > 0) {
+			const reasons = Object.entries(history.usage_unavailable_by_reason)
+				.map(([r, c]) => `${r}=${c}`)
+				.join(", ");
+			lines.push(`    - unavailable: ${history.usage_unavailable_count} attempt${history.usage_unavailable_count === 1 ? "" : "s"}${reasons ? ` (${reasons})` : ""}`);
+		}
+	}
+	return lines;
+}
+
 function formatReviewHistory(result: ReportEntry): string[] {
 	const history = result.review_history;
 	if (!history) return [];
@@ -457,6 +506,9 @@ export function formatReportDigest(results: ReportEntry[], options: { runOutcome
 		...results.filter(result => result.review_history).flatMap(result => [
 			`Attempts for ${resultLabel(result)}:`, ...formatReviewHistory(result),
 		]),
+		...results.filter(result => result.ladder_history).flatMap(result => [
+			`Ladder attempts for ${resultLabel(result)}:`, ...formatLadderHistory(result),
+		]),
 		...(options.nodeCounts?.length ? [`Node counts (upstream-index.json, report-only): ${formatNodeAttemptCounts(options.nodeCounts)}`] : []),
 		...(options.nodeCountsError ? [`Node counts unavailable: ${options.nodeCountsError}`] : []),
 	].join("\n");
@@ -487,7 +539,10 @@ export function buildMarkdownReport(results: ReportEntry[], nodeCounts?: NodeAtt
 				lines.push(`Command: ${ev.command}${ev.args.length ? ` ${JSON.stringify(ev.args)}` : ""}`, `Working directory: ${ev.working_directory}`, `Exit result: ${exitSummary(ev)} (duration=${ev.duration_ms}ms, stdout=${ev.stdout_bytes}B, stderr=${ev.stderr_bytes}B${ev.process_group_killed ? `, pgid=${ev.process_group_id} killed` : ""}${ev.termination_error ? `, termination_error=${ev.termination_error}` : ""})`);
 			}
 			if (result.delegate_evidence) lines.push(...formatDelegateEvidenceLines(result.delegate_evidence));
+			const skippedLadderNote = formatSkippedLadderRungs(result.skipped_ladder_rungs, true);
+			if (skippedLadderNote) lines.push(`Skipped rungs (model unavailable): ${skippedLadderNote}`);
 			if (result.causes.length) lines.push("Caused by:", ...result.causes.map(cause => `  - ${causeText(cause)}: ${cause.reason}`));
+			if (result.ladder_history) lines.push("Ladder attempts:", ...formatLadderHistory(result));
 			lines.push(...formatReviewHistory(result), "");
 			continue;
 		}
@@ -496,7 +551,10 @@ export function buildMarkdownReport(results: ReportEntry[], nodeCounts?: NodeAtt
 		lines.push(`### ${icon} ${resultLabel(result)}`, `Status: ${status}`, `Summary: ${result.summary}`);
 		if (result.status === "needs_attention") {
 			if (result.write_scope) lines.push(`Write scope: ${formatWriteScopeSummary(result.write_scope)}`);
+			const skippedLadderNote = formatSkippedLadderRungs(result.skipped_ladder_rungs, true);
+			if (skippedLadderNote) lines.push(`Skipped rungs (model unavailable): ${skippedLadderNote}`);
 			if (result.causes.length) lines.push("Caused by:", ...result.causes.map(cause => `  - ${causeText(cause)}: ${cause.reason}`));
+			if (result.ladder_history) lines.push("Ladder attempts:", ...formatLadderHistory(result));
 			lines.push(...formatReviewHistory(result), "");
 			continue;
 		}
@@ -541,6 +599,7 @@ export function buildMarkdownReport(results: ReportEntry[], nodeCounts?: NodeAtt
 		if (result.undelivered_edges?.length) {
 			lines.push("Undelivered edges:", ...result.undelivered_edges.map(edge => `  - to ${edge.destination}: ${edge.reason}`));
 		}
+		if (result.ladder_history) lines.push("Ladder attempts:", ...formatLadderHistory(result));
 		lines.push(...formatReviewHistory(result), "");
 	}
 	if (nodeCounts?.length) {

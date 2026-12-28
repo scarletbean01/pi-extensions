@@ -26,7 +26,7 @@ import { decideLadderStep, remainingLadderTries, slotForNextAttempt, type Ladder
 import { resolveLadderAttemptRecord } from "./ladder-speaker.ts";
 import { admission, evaluateJoinAdmission, evaluateSinglePredecessorStatus, executionOf, processState, sourceNode, sourceRecord } from "./node-admission.ts";
 import { ownershipPath, ownershipRecord, parseOwnershipRecord, publishFailFast } from "./ownership.ts";
-import { attemptKey, attemptNumber, commitEscalationLocked, finalizeReview, readEscalation, readFinalization, reviewBudgetSummary, reviewLoopFor, reviewVerdict, revisionCapacity, revisionReserved, settleReviewFailure, updateEscalation, type EscalationTriggerKind } from "./review-loop.ts";
+import { attemptKey, attemptNumber, commitEscalationLocked, finalizeReview, readEscalation, readFinalization, reviewBudgetSummary, reviewLoopFor, reviewRoutes, reviewVerdict, revisionCapacity, revisionReserved, settleReviewFailure, updateEscalation, type EscalationTriggerKind } from "./review-loop.ts";
 import { reviewMemberInputAttempt } from "./review-pairing.ts";
 import {
 	atomicJson, dispositionPath, dispositionRecord, errorMessage, failurePolicyOf,
@@ -877,8 +877,53 @@ export async function advanceModelLadders(
 					} else if (!collected.latest_succession || collected.latest_succession.phase !== "failed") continue;
 				}
 				const standingMemberPartial = isOtherLoopMember && effectiveStep.final_outcome === "partial";
-				const rootCfg = standingMemberPartial && readRootWorkerConfigSafe(manifest.session_dir, entry.instance_id);
+				const rootCfg = (standingMemberPartial || (isLoopBuilder && effectiveStep.final_outcome === "partial" && effectiveStep.last_partial_stands))
+					? readRootWorkerConfigSafe(manifest.session_dir, entry.instance_id)
+					: undefined;
 				if (standingMemberPartial && !loopFinal && loop && rootCfg && loopAllowsStandingPartial(rootCfg, loop)) continue;
+				const standing = effectiveStep.standing_instance_id && effectiveStep.standing_attempt_id
+					? collected.attempts.find(att => att.instance_id === effectiveStep.standing_instance_id && att.attempt_id === effectiveStep.standing_attempt_id) ?? last
+					: last;
+				const standingKey = hasReviewPlan ? standing.attempt_id : standing.instance_id;
+				// Finding 4: when a builder's standing partial is followed by unreachable rungs and the loop's next
+				// member allows partial, publish the review offer and wait for the verdict before writing ladder-final.json.
+				if (isLoopBuilder && !loopFinal && loop && rootCfg &&
+					effectiveStep.final_outcome === "partial" && effectiveStep.last_partial_stands &&
+					effectiveStep.ended_unreachable && loopAllowsStandingPartial(rootCfg, loop)) {
+					try {
+						const resFile = resultPath(manifest.session_dir, standingKey);
+						if (rootCfg.handoff_protocol && existsSync(resFile)) {
+							const comp = parseCompletion(readJson<unknown>(resFile), {
+								run_id: manifest.task_id,
+								node_id: entry.node_id,
+								persona_name: entry.persona_name,
+								instance_id: standing.instance_id,
+								attempt_id: standing.attempt_id,
+								kind: "agent",
+								version: manifest.version,
+							});
+							const sourceCfg = { ...rootCfg, instance_id: entry.instance_id, attempt_id: standing.attempt_id };
+							const outbound = (rootCfg.outbound_edges?.length
+								? rootCfg.outbound_edges
+								: rootCfg.successor
+									? [rootCfg.successor]
+									: outboundEdgesOf(manifest.pane_manifest, entry.instance_id))
+								.filter(dest => loop.members.includes(dest));
+							const routes = comp.identity && manifest.review_plan
+								? reviewRoutes(manifest.session_dir, comp.identity, manifest.review_plan, comp.result, outbound)
+								: outbound.map(dest => ({ instance: dest, attempt: standing.attempt }));
+							const sourceScope = entry.instance_id;
+							for (const { instance: dest, attempt: destAttempt } of routes) {
+								const offerKey = attemptKey(manifest.review_plan, dest, destAttempt);
+								const offerFile = handoffOfferPath(manifest.session_dir, offerKey, sourceScope);
+								if (existsSync(offerFile)) continue;
+								const offer = offerHandoff(sourceCfg, comp, resFile, new Date().toISOString(), "dispatcher", dest, sourceScope, destAttempt);
+								pendingWakeUps.push({ offer, sourceCfg, resultFile: resFile, dest, sourceScope });
+							}
+						}
+					} catch { /* best effort; recovery can still redeliver */ }
+					continue;
+				}
 				// When a fallback ladder finishes with failure/exhausted, also mark the escalation record failed.
 				if (isFallbackRoot && loop && (effectiveStep.final_outcome === "failure" || effectiveStep.final_outcome === "exhausted")) {
 					try {
@@ -887,11 +932,16 @@ export async function advanceModelLadders(
 						}
 					} catch { /* best effort */ }
 				}
+				const rejectedAtt = last.outcome === "rejected" ? last : standing;
+				const finalizedOutcome: LadderFinalRecord["final_outcome"] =
+					rejectedAtt.outcome === "rejected" && loop?.on_exhausted === "needs_attention"
+						? "exhausted"
+						: effectiveStep.final_outcome;
 				// Settle the review loop before finalizing, so the shared checkout hold can be released.
-				if (loop && manifest.review_plan && (effectiveStep.final_outcome === "failure" || effectiveStep.final_outcome === "exhausted" || standingMemberPartial)) {
+				if (loop && manifest.review_plan && (finalizedOutcome === "failure" || finalizedOutcome === "exhausted" || standingMemberPartial)) {
 					try {
-						if (last.outcome === "rejected" && last.review_attempt !== undefined) {
-							finalizeReview(manifest.session_dir, manifest.task_id, loop, last.review_attempt, effectiveStep.reason, "dispatcher", {
+						if (rejectedAtt.outcome === "rejected" && rejectedAtt.review_attempt !== undefined) {
+							finalizeReview(manifest.session_dir, manifest.task_id, loop, rejectedAtt.review_attempt, effectiveStep.reason, "dispatcher", {
 								exhaustedState: loop.on_exhausted,
 							});
 						} else {
@@ -900,9 +950,9 @@ export async function advanceModelLadders(
 									session_dir: manifest.session_dir,
 									task_id: manifest.task_id,
 									review_plan: manifest.review_plan,
-									instance_id: last.instance_id,
+									instance_id: standing.instance_id,
 									node_id: entry.node_id,
-									attempt_id: last.attempt_id,
+									attempt_id: standing.attempt_id,
 									factory_managed: manifest.factory_managed,
 									roster: manifest.pane_manifest,
 								},
@@ -920,8 +970,8 @@ export async function advanceModelLadders(
 							entry.instance_id,
 							collected.latest_succession.sequence,
 							() => ({
-								phase: effectiveStep.final_outcome === "success" || effectiveStep.final_outcome === "partial" ? "completed" : "failed",
-								...(effectiveStep.final_outcome === "failure" || effectiveStep.final_outcome === "exhausted" ? { error: effectiveStep.reason } : {}),
+								phase: finalizedOutcome === "success" || finalizedOutcome === "partial" ? "completed" : "failed",
+								...(finalizedOutcome === "failure" || finalizedOutcome === "exhausted" ? { error: effectiveStep.reason } : {}),
 							}),
 						);
 					} catch { /* best effort */ }
@@ -935,14 +985,14 @@ export async function advanceModelLadders(
 						run_id: manifest.task_id,
 						node_id: entry.node_id,
 						root_instance_id: entry.instance_id,
-						final_outcome: effectiveStep.final_outcome,
-						last_attempt: last.attempt,
-						last_instance_id: last.instance_id,
-						last_attempt_id: last.attempt_id,
-						last_key: lastKey,
-						last_model: last.model,
-						last_rung_index: last.rung_index,
-						last_try_in_rung: last.try_in_rung,
+						final_outcome: finalizedOutcome,
+						last_attempt: standing.attempt,
+						last_instance_id: standing.instance_id,
+						last_attempt_id: standing.attempt_id,
+						last_key: standingKey,
+						last_model: standing.model,
+						last_rung_index: standing.rung_index,
+						last_try_in_rung: standing.try_in_rung,
 						...(effectiveStep.last_partial_stands ? { last_partial_stands: true } : {}),
 						...(effectiveStep.capped_by ? { capped_by: effectiveStep.capped_by } : {}),
 						...(effectiveStep.ended_unreachable ? { ended_unreachable: true } : {}),

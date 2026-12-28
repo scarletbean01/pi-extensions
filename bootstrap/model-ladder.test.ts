@@ -5,7 +5,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { ladderFinalPath, readLadderFinal } from "./ladder-speaker.ts";
 import { resolveModelLadder } from "./model-utils.ts";
-import { classifyAttemptOutcome, decideLadderStep, formatLadderAttemptHistory, skippedLadderRungs, summarizeLadder, type LadderAttemptRecord } from "./model-ladder.ts";
+import { buildLadderReportHistory, classifyAttemptOutcome, decideLadderStep, formatLadderAttemptHistory, skippedLadderRungs, summarizeLadder, type LadderAttemptRecord } from "./model-ladder.ts";
 import { formatPlan } from "./reporting.ts";
 import { model, serviceFixture } from "./test-support/chain-fixture.ts";
 
@@ -910,4 +910,203 @@ test("unreachable rungs: skippedLadderRungs, ended_unreachable, unreachable_mode
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+test("partial followed by unreachable remaining rungs ends partial with ended_unreachable and standing_attempt", () => {
+	const ladder = [
+		{ model: "test/m1", thinking: "low", tries: 1 },
+		{ model: "test/m2", thinking: "high", tries: 2 },
+	];
+	const att = (
+		attempt: number,
+		rung_index: number,
+		try_in_rung: number,
+		outcome: LadderAttemptRecord["outcome"],
+		extra: Partial<LadderAttemptRecord> = {},
+	): LadderAttemptRecord => ({
+		attempt,
+		instance_id: attempt === 1 ? "n1" : `n1-s${attempt - 1}`,
+		attempt_id: `${attempt === 1 ? "n1" : `n1-s${attempt - 1}`}.${attempt}`,
+		model: ladder[rung_index]!.model,
+		thinking: ladder[rung_index]!.thinking,
+		rung_index,
+		try_in_rung,
+		outcome,
+		...extra,
+	});
+
+	// Partial on rung 1, then rung 2 unreachable -> partial stands, ended_unreachable: true, names unreachable model.
+	const partialThenUnreach = decideLadderStep({
+		ladder,
+		attempts: [
+			att(1, 0, 1, "unsuccessful", { status: "partial", reason: "usable subset done" }),
+			att(2, 1, 1, "unreachable", { model_failure_cause: "connection", reason: "Could not connect to the model provider" }),
+		],
+	});
+	assert.equal(partialThenUnreach.action, "finished");
+	if (partialThenUnreach.action === "finished") {
+		assert.equal(partialThenUnreach.final_outcome, "partial");
+		assert.equal(partialThenUnreach.last_partial_stands, true);
+		assert.equal(partialThenUnreach.standing_instance_id, "n1");
+		assert.equal(partialThenUnreach.standing_attempt_id, "n1.1");
+		assert.equal(partialThenUnreach.ended_unreachable, true);
+		assert.deepEqual(partialThenUnreach.unreachable_models, ["test/m2"]);
+		assert.match(partialThenUnreach.reason, /test\/m2/);
+		assert.match(partialThenUnreach.reason, /partial/);
+	}
+
+	// Partial then failure then unreachable -> failure (the last counted try was failure, not partial).
+	const threeRung = [...ladder, { model: "test/m3", tries: 1 }];
+	const partialFailUnreach = decideLadderStep({
+		ladder: threeRung,
+		attempts: [
+			att(1, 0, 1, "unsuccessful", { status: "partial", reason: "partial work" }),
+			att(2, 1, 1, "unsuccessful", { status: "failure", reason: "broke build" }),
+			att(3, 1, 2, "unsuccessful", { status: "failure", reason: "still broken" }),
+			{ attempt: 4, instance_id: "n1-s3", attempt_id: "n1-s3.4", model: "test/m3", rung_index: 2, try_in_rung: 1, outcome: "unreachable", model_failure_cause: "quota" },
+		],
+	});
+	assert.equal(partialFailUnreach.action, "finished");
+	if (partialFailUnreach.action === "finished") {
+		assert.equal(partialFailUnreach.final_outcome, "failure");
+		assert.equal(partialFailUnreach.standing_instance_id, undefined);
+		assert.equal(partialFailUnreach.ended_unreachable, true);
+	}
+
+	// Rejected partial followed by unreachable -> failure WITH ended_unreachable: true (last remaining rung was unreachable).
+	const rejectedPartial = decideLadderStep({
+		ladder,
+		in_review_loop: true,
+		attempts: [
+			att(1, 0, 1, "rejected", { status: "partial", reason: "rejected by reviewer", review_attempt: 1 }),
+			att(2, 1, 1, "unreachable", { model_failure_cause: "connection" }),
+		],
+	});
+	assert.equal(rejectedPartial.action, "finished");
+	if (rejectedPartial.action === "finished") {
+		assert.equal(rejectedPartial.final_outcome, "failure");
+		assert.equal(rejectedPartial.standing_instance_id, "n1");
+		assert.equal(rejectedPartial.standing_attempt_id, "n1.1");
+		assert.equal(rejectedPartial.ended_unreachable, true);
+	}
+
+	// Rejected success BEFORE climb followed by unreachable -> failure, ended_unreachable: true, NO standing_instance_id (r2 Finding 2).
+	const rejectedSuccessThenUnreach = decideLadderStep({
+		ladder,
+		in_review_loop: true,
+		attempts: [
+			att(1, 0, 1, "rejected", { status: "success", reason: "needs fixes", review_attempt: 1 }),
+			att(2, 1, 1, "unreachable", { model_failure_cause: "connection" }),
+		],
+	});
+	assert.equal(rejectedSuccessThenUnreach.action, "finished");
+	if (rejectedSuccessThenUnreach.action === "finished") {
+		assert.equal(rejectedSuccessThenUnreach.final_outcome, "failure");
+		assert.equal(rejectedSuccessThenUnreach.standing_instance_id, undefined);
+		assert.equal(rejectedSuccessThenUnreach.ended_unreachable, true);
+	}
+
+	// Approved standing partial followed by unreachable -> success WITHOUT ended_unreachable.
+	const approvedPartial = decideLadderStep({
+		ladder,
+		in_review_loop: true,
+		attempts: [
+			att(1, 0, 1, "successful", { status: "partial", reason: "approved by reviewer", review_attempt: 1 }),
+			att(2, 1, 1, "unreachable", { model_failure_cause: "connection" }),
+		],
+	});
+	assert.equal(approvedPartial.action, "finished");
+	if (approvedPartial.action === "finished") {
+		assert.equal(approvedPartial.final_outcome, "success");
+		assert.equal(approvedPartial.standing_instance_id, "n1");
+		assert.equal(approvedPartial.standing_attempt_id, "n1.1");
+		assert.equal(approvedPartial.ended_unreachable, undefined);
+	}
+
+	// Non-builder (reviewer/middle) whose pass 1 was successful and pass 2 is unreachable MUST climb (or fail unreachable), never reuse pass 1 (r2 Finding 1).
+	const reviewerClimb = decideLadderStep({
+		ladder,
+		in_review_loop: false,
+		attempts: [
+			att(1, 0, 1, "successful", { status: "success", reason: "no good" }),
+			att(2, 0, 1, "unreachable", { model_failure_cause: "connection" }),
+		],
+	});
+	assert.equal(reviewerClimb.action, "next_rung");
+	if (reviewerClimb.action === "next_rung") {
+		assert.equal(reviewerClimb.model, "test/m2");
+	}
+	const reviewerNoRungLeft = decideLadderStep({
+		ladder: [{ model: "test/m1", tries: 2 }],
+		in_review_loop: false,
+		attempts: [
+			att(1, 0, 1, "successful", { status: "success", reason: "no good" }),
+			att(2, 0, 1, "unreachable", { model_failure_cause: "connection" }),
+		],
+	});
+	assert.equal(reviewerNoRungLeft.action, "finished");
+	if (reviewerNoRungLeft.action === "finished") {
+		assert.equal(reviewerNoRungLeft.final_outcome, "failure");
+		assert.equal(reviewerNoRungLeft.ended_unreachable, true);
+	}
+
+	// With persona fallback, partial followed by unreachable still hands off to persona fallback.
+	const withFallback = decideLadderStep({
+		ladder,
+		has_persona_fallback: true,
+		attempts: [
+			att(1, 0, 1, "unsuccessful", { status: "partial", reason: "partial work" }),
+			att(2, 1, 1, "unreachable", { model_failure_cause: "connection" }),
+		],
+	});
+	assert.equal(withFallback.action, "persona_fallback");
+});
+
+test("buildLadderReportHistory orders attempts, derives move reasons, marks skipped rungs, and attributes token usage by model", () => {
+	const ladder = [
+		{ model: "local/nemochonk", thinking: "low", tries: 2 },
+		{ model: "anthropic/opus", thinking: "high", tries: 1 },
+	];
+	const attempts: LadderAttemptRecord[] = [
+		{
+			attempt: 1, instance_id: "b1", attempt_id: "b1.1", model: "local/nemochonk", thinking: "low",
+			rung_index: 0, try_in_rung: 1, outcome: "unsuccessful", status: "failure", reason: "syntax error",
+			usage: { status: "recorded", usage: { input: 100, cache_read: 10, cache_write: 5, output: 20, model: "local/nemochonk" } },
+		},
+		{
+			attempt: 2, instance_id: "b1-s1", attempt_id: "b1-s1.2", model: "local/nemochonk", thinking: "low",
+			rung_index: 0, try_in_rung: 2, outcome: "unreachable", model_failure_cause: "connection", reason: "Could not connect to the model provider",
+		},
+		{
+			attempt: 3, instance_id: "b1-s2", attempt_id: "b1-s2.3", model: "anthropic/opus", thinking: "high",
+			rung_index: 1, try_in_rung: 1, outcome: "successful", status: "success", reason: "all fixed",
+			usage: { status: "recorded", usage: { input: 400, cache_read: 50, cache_write: 0, output: 80, model: "anthropic/opus" } },
+		},
+	];
+	const history = buildLadderReportHistory(ladder, attempts);
+	assert.equal(history.version, 1);
+	assert.equal(history.attempts.length, 3);
+	assert.equal(history.attempts[0]!.thinking, "low");
+	assert.match(history.attempts[0]!.next_reason ?? "", /Retrying on local\/nemochonk/);
+	assert.equal(history.attempts[1]!.outcome, "unreachable");
+	assert.match(history.attempts[1]!.next_reason ?? "", /Escalating to anthropic\/opus/);
+	assert.equal(history.attempts[2]!.next_reason, undefined);
+	assert.deepEqual(history.skipped_rungs, [{ rung: 1, model: "local/nemochonk", cause: "connection" }]);
+	assert.deepEqual(history.usage_by_model, [
+		{ model: "anthropic/opus", input: 400, cache_read: 50, cache_write: 0, output: 80, attempts: 1 },
+		{ model: "local/nemochonk", input: 100, cache_read: 10, cache_write: 5, output: 20, attempts: 1 },
+	]);
+	assert.equal(history.usage_unavailable_count, 0);
+
+	// Unavailable completion usage is counted by reason, never zero-synthesized.
+	const withUnavail = buildLadderReportHistory(ladder, [
+		{
+			attempt: 1, instance_id: "b1", attempt_id: "b1.1", model: "local/nemochonk", thinking: "low",
+			rung_index: 0, try_in_rung: 1, outcome: "unsuccessful", status: "failure", reason: "no usage",
+			usage: { status: "unavailable", reason: "usage_not_recorded" },
+		},
+	]);
+	assert.deepEqual(withUnavail.usage_by_model, []);
+	assert.equal(withUnavail.usage_unavailable_count, 1);
+	assert.deepEqual(withUnavail.usage_unavailable_by_reason, { usage_not_recorded: 1 });
 });

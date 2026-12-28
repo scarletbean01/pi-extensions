@@ -92,9 +92,9 @@ import {
 } from "./write-scope.ts";
 import type { DelegateEvidence } from "./delegate-evidence.ts";
 import { modelFailureLabel, readModelFailureCause, type ModelFailureCause } from "./model-failure.ts";
-import { activeClaimedRevisionAttempt, collectLadderAttempts, isParkedBuilderUnavailable, readLadderCommitError, resolveLadderNodeSpeaker, runAttemptBudgetInfo } from "./ladder-state.ts";
-import { ladderFinalPath, readLadderFinal, resolveBuilderAttemptRecord, resolveLadderAttemptRecord } from "./ladder-speaker.ts";
-import { skippedLadderRungs, slotForNextAttempt, summarizeLadder, type LadderAttemptRecord } from "./model-ladder.ts";
+import { activeClaimedRevisionAttempt, collectLadderAttempts, isParkedBuilderUnavailable, loopAllowsStandingPartial, readBuilderReviewOutcome, readLadderCommitError, readRootWorkerConfigSafe, resolveLadderNodeSpeaker, runAttemptBudgetInfo } from "./ladder-state.ts";
+import { ladderFinalPath, readLadderFinal, resolveBuilderAttemptRecord, resolveLadderAttemptRecord, type LadderFinalRecord } from "./ladder-speaker.ts";
+import { appendFallbackToLadderHistory, buildLadderReportHistory, classifyAttemptOutcome, decideLadderStep, skippedLadderRungs, slotForNextAttempt, summarizeLadder, type LadderAttemptRecord, type ReportLadderHistory } from "./model-ladder.ts";
 
 /** One agent's observable state, derived from durable files only (never from Herdr idle status). */
 export interface AgentState {
@@ -113,6 +113,10 @@ export interface AgentState {
 	ladder_rung_tries?: number;
 	waiting_for_next_agent?: boolean;
 	ladder_attempts?: LadderAttemptRecord[];
+	ladder_final?: LadderFinalRecord;
+	ladder_final_has_result?: boolean;
+	ladder_final_result_error?: string;
+	ladder_history?: ReportLadderHistory;
 	node_id: string;
 	persona_name: string;
 	attempt_id?: string;
@@ -1274,7 +1278,7 @@ export function observeRunStatus(
 	const humanWaits = new Set<string>();
 	const unsettledReviews = new Set<string>();
 	const closedReviewEdges = new Map<string, NonNullable<ReturnType<typeof blockedReviewForwardEdge>>>();
-	let settledAttention = 0;
+	const settledAttention = new Set<string>();
 	const available = !manifest.session_dir_removed;
 	const reviewAttempts = new Map<string, ReturnType<typeof currentAttempt>>();
 	const reviewErrors = new Map<string, string>();
@@ -1829,7 +1833,7 @@ export function observeRunStatus(
 									if (finalization) {
 										loopDecision = finalization;
 										state.finalized = true;
-										settledAttention++;
+										settledAttention.add(entry.node_id);
 										for (const memberId of loop.members) {
 											const memberEntry = entryByInstance.get(memberId);
 											const memberAttempt = reviewMemberAttempt(manifest.session_dir, manifest.task_id, loop, attemptNum, memberId);
@@ -1913,7 +1917,7 @@ export function observeRunStatus(
 					state.error ??= rejection.reason;
 					workerErrors.push(`${label}: ${rejection.reason}`);
 				}
-				if (state.execution === "needs_attention" && (!state.error || dispatcherDeadFeedback) && !deadFeedback) settledAttention++;
+				if (state.execution === "needs_attention" && (!state.error || dispatcherDeadFeedback) && !deadFeedback) settledAttention.add(entry.node_id);
 			}
 			if (cancelledRejection) {
 				state.execution = "cancelled";
@@ -2200,9 +2204,40 @@ export function observeRunStatus(
 					})()
 					: undefined;
 				if (esc && targetEntry && targetState) {
+					// r3 Finding 1: when a fallback ladder has a final record, resolve its result from that record's
+					// last_key/last_instance_id (not a trailing unreachable attempt); while a standing partial waits
+					// for allow_partial review, resolve from that standing partial attempt and show waiting.
+					const fbFinal = fbCollected?.final_record;
+					const fbStep = fbLadder?.length && fbCollected
+						? decideLadderStep({ ladder: fbLadder, attempts: fbCollected.attempts, in_review_loop: true })
+						: undefined;
+					const fbWaitingPartial = !fbFinal && Boolean(
+						fbStep && fbStep.action === "finished" &&
+						fbStep.final_outcome === "partial" &&
+						fbStep.last_partial_stands &&
+						fbStep.ended_unreachable && (() => {
+							const fbCfg = readRootWorkerConfigSafe(manifest.session_dir, esc.fallback_instance_id);
+							return Boolean(fbCfg && loopAllowsStandingPartial(fbCfg, loop));
+						})(),
+					);
+					const fbStanding = fbWaitingPartial && fbStep?.action === "finished" && fbStep.standing_instance_id && fbStep.standing_attempt_id
+						? fbCollected?.attempts.find(att => att.instance_id === fbStep.standing_instance_id && att.attempt_id === fbStep.standing_attempt_id)
+						: undefined;
 					const fbLast = fbCollected?.attempts.at(-1);
-					const fbAttKey = fbLast ? fbLast.attempt_id : attemptKey(manifest.review_plan, esc.fallback_instance_id, esc.fallback_attempt);
-					const fbInstForFile = fbLast ? fbLast.instance_id : esc.fallback_instance_id;
+					const fbAttKey = fbFinal
+						? fbFinal.last_key
+						: fbStanding
+							? fbStanding.attempt_id
+							: fbLast
+								? fbLast.attempt_id
+								: attemptKey(manifest.review_plan, esc.fallback_instance_id, esc.fallback_attempt);
+					const fbInstForFile = fbFinal
+						? fbFinal.last_instance_id
+						: fbStanding
+							? fbStanding.instance_id
+							: fbLast
+								? fbLast.instance_id
+								: esc.fallback_instance_id;
 					const fbResFile = resultPath(manifest.session_dir, fbAttKey);
 					const fbDispFile = dispositionPath(manifest.session_dir, fbAttKey);
 					const fbErrFile = join(manifest.session_dir, `${fbAttKey}.error.json`);
@@ -2228,13 +2263,48 @@ export function observeRunStatus(
 							targetState.result_status = fbComp.result.status;
 							targetState.summary = fbComp.result.summary;
 							targetState.delivery = fbComp.delivery;
-							targetState.execution = executionFromResult(fbComp.result.status).state;
-							targetState.execution_reason = fbComp.result.summary;
-							if (revDecision) {
-								targetState.finalized = true;
-								targetState.parked = false;
-								unsettledReviews.delete(targetState.node_id);
-								settledPending.add(targetState.node_id);
+							if (fbWaitingPartial && fbStanding && !revDecision) {
+								targetState.execution = "waiting";
+								targetState.state = "waiting";
+								targetState.execution_reason = `waiting for review of partial result on ${fbStanding.model} (attempt ${fbStanding.attempt})`;
+								delete targetState.error;
+								delete targetState.model_failure_cause;
+								for (let idx = workerErrors.length - 1; idx >= 0; idx--) {
+									if (workerErrors[idx]!.startsWith(`${nodeLabel(targetEntry)}:`)) workerErrors.splice(idx, 1);
+								}
+								if (!pending.includes(targetState.node_id)) pending.push(targetState.node_id);
+							} else {
+								targetState.execution = executionFromResult(fbComp.result.status).state;
+								targetState.execution_reason = fbComp.result.summary;
+								if (revDecision) {
+									targetState.finalized = true;
+									targetState.parked = false;
+									unsettledReviews.delete(targetState.node_id);
+									settledPending.add(targetState.node_id);
+									// r4 Finding 1: only override builder state for a fallback with a ladder (fbFinal set);
+									// keep single-model fallback behavior identical to pre-ticket-11 runs.
+									if (fbFinal) {
+										if (fbFinal.final_outcome === "success") {
+											targetState.execution = "succeeded";
+											targetState.execution_reason = fbFinal.reason;
+											delete targetState.error;
+											delete targetState.model_failure_cause;
+										} else if (revDecision.exhausted?.state === "needs_attention") {
+											targetState.execution = "needs_attention";
+											targetState.execution_reason = revDecision.exhausted.reason;
+											settledAttention.add(targetState.node_id);
+											delete targetState.error;
+											delete targetState.model_failure_cause;
+										} else if (revDecision.exhausted?.state === "failed") {
+											targetState.execution = "failed";
+											targetState.execution_reason = revDecision.exhausted.reason;
+											delete targetState.model_failure_cause;
+										}
+										for (let idx = workerErrors.length - 1; idx >= 0; idx--) {
+											if (workerErrors[idx]!.startsWith(`${nodeLabel(targetEntry)}:`)) workerErrors.splice(idx, 1);
+										}
+									}
+								}
 							}
 						} catch (error) {
 							const reason = `${nodeLabel(targetEntry)} attempt ${esc.fallback_attempt}: ${errorMessage(error)}`;
@@ -2645,18 +2715,264 @@ export function observeRunStatus(
 			}
 		}
 		// Project model-ladder state (current model, rung/try, waiting for next agent) from the single pure rules module.
-		if (manifest.pane_manifest.some(entry => entry.model_ladder?.length)) {
+		if (manifest.pane_manifest.some(entry => entry.model_ladder?.length) || manifest.review_plan?.loops.some(loop => loop.fallback?.model_ladder?.length)) {
 		const runBudgetInfo = (() => {
 			try { return runAttemptBudgetInfo(manifest); } catch { return {}; }
 		})();
 		for (const rootEntry of manifest.pane_manifest) {
-			if (!rootEntry.model_ladder?.length) continue;
 			const rootState = stateByInstance.get(rootEntry.instance_id);
 			if (!rootState) continue;
 			const escLoop = manifest.review_plan ? reviewLoopFor(manifest.review_plan, rootEntry.instance_id) : undefined;
+			const isSingleModelWithFallbackLadder = !rootEntry.model_ladder?.length && Boolean(escLoop?.target === rootEntry.instance_id && escLoop.fallback?.model_ladder?.length);
+			if (!rootEntry.model_ladder?.length && !isSingleModelWithFallbackLadder) continue;
 			if (escLoop?.target === rootEntry.instance_id && escLoop.fallback?.instance_id) {
-				try { if (readEscalation(manifest.session_dir, manifest.task_id, escLoop)) continue; } catch { /* fall through to fail closed */ }
+				let activeEsc: ReturnType<typeof readEscalation> | undefined;
+				try { activeEsc = readEscalation(manifest.session_dir, manifest.task_id, escLoop); } catch { /* fall through to fail closed */ }
+				if (activeEsc) {
+					// Finding 1 & r2 #6: preserve the builder's full climb history (whether ladder or single-model)
+					// and attach fallback attempts/usage, while leaving execution/result state strictly owned by escalation.
+					try {
+						let history: ReportLadderHistory;
+						if (rootEntry.model_ladder?.length) {
+							const builderCollected = collectLadderAttempts({
+								sessionDir: manifest.session_dir,
+								runId: manifest.task_id,
+								nodeId: rootEntry.node_id,
+								personaName: rootEntry.persona_name,
+								rootInstanceId: rootEntry.instance_id,
+								ladder: rootEntry.model_ladder,
+								hasReviewPlan,
+								reviewPlan: manifest.review_plan,
+								version: manifest.version,
+								runLockHeld: runLockIsHeld,
+							});
+							rootState.ladder_attempts = builderCollected.attempts;
+							history = buildLadderReportHistory(rootEntry.model_ladder, builderCollected.attempts, {
+								in_review_loop: true,
+								has_persona_fallback: true,
+							});
+						} else {
+							const builderModel = rootEntry.expected_model ?? rootEntry.persona_name;
+							const builderAttempts: LadderAttemptRecord[] = [];
+							const maxBuilderAtt = Math.max(1, activeEsc.fallback_attempt - 1);
+							for (let n = 1; n <= maxBuilderAtt; n++) {
+								try {
+									const revAtt = reviewAttempt(manifest, rootEntry, n, escLoop);
+									if (!revAtt) continue;
+									const attId = attemptKey(manifest.review_plan, rootEntry.instance_id, n);
+									const status = revAtt.state === "succeeded" ? "success" as const
+										: revAtt.state === "partial" ? "partial" as const
+										: revAtt.state === "failed" ? "failure" as const
+										: undefined;
+									// r3 Finding 2: check the reviewer's verdict for every builder attempt, not just trigger_attempt.
+									const bRevOutcome = readBuilderReviewOutcome(
+										manifest.session_dir,
+										manifest.task_id,
+										escLoop,
+										rootEntry.instance_id,
+										n,
+										manifest.version,
+									);
+									const bOutcome = bRevOutcome.state === "rejected"
+										? "rejected" as const
+										: bRevOutcome.state === "approved"
+											? "successful" as const
+											: classifyAttemptOutcome({ has_result: status !== undefined, status, error: revAtt.summary });
+									const bReason = bRevOutcome.state === "rejected" || bRevOutcome.state === "approved"
+										? bRevOutcome.reason
+										: revAtt.summary;
+									builderAttempts.push({
+										attempt: n,
+										instance_id: rootEntry.instance_id,
+										attempt_id: attId,
+										model: revAtt.usage?.status === "recorded" ? revAtt.usage.usage.model : builderModel,
+										rung_index: 0,
+										try_in_rung: n,
+										outcome: bOutcome,
+										...(status ? { status } : {}),
+										reason: bReason,
+										...(bRevOutcome.state === "rejected" || bRevOutcome.state === "approved" ? { review_attempt: bRevOutcome.review_attempt } : {}),
+										...(revAtt.usage ? { usage: revAtt.usage } : {}),
+									});
+								} catch { /* ignore unreadable builder attempt */ }
+							}
+							const singleLadder = [{ model: builderModel, tries: Math.max(1, builderAttempts.length) }];
+							history = buildLadderReportHistory(singleLadder, builderAttempts, {
+								in_review_loop: true,
+								has_persona_fallback: true,
+							});
+						}
+						const fbLadder = escLoop.fallback.model_ladder;
+						if (fbLadder?.length) {
+							try {
+								const fbCollected = collectLadderAttempts({
+									sessionDir: manifest.session_dir,
+									runId: manifest.task_id,
+									nodeId: rootEntry.node_id,
+									personaName: activeEsc.fallback_persona,
+									rootInstanceId: activeEsc.fallback_instance_id,
+									ladder: fbLadder,
+									hasReviewPlan: true,
+									reviewPlan: manifest.review_plan,
+									version: manifest.version,
+									runLockHeld: runLockIsHeld,
+									startAttempt: activeEsc.fallback_attempt,
+								});
+								const fbSummary = summarizeLadder({
+									ladder: fbLadder,
+									attempts: fbCollected.attempts,
+									in_review_loop: true,
+								});
+								if (fbCollected.final_record) {
+									rootState.current_model = fbCollected.final_record.last_model;
+									rootState.ladder_rung = fbCollected.final_record.last_rung_index + 1;
+									rootState.ladder_total_rungs = fbLadder.length;
+									rootState.ladder_try = fbCollected.final_record.last_try_in_rung;
+									rootState.ladder_rung_tries = fbLadder[fbCollected.final_record.last_rung_index]?.tries ?? fbCollected.final_record.last_try_in_rung;
+								} else {
+									const fbNextStep = fbSummary.next_step;
+									const fbStanding = fbNextStep.action === "finished" && fbNextStep.final_outcome === "partial" &&
+										fbNextStep.last_partial_stands && fbNextStep.ended_unreachable &&
+										fbNextStep.standing_instance_id && fbNextStep.standing_attempt_id
+										? fbCollected.attempts.find(att => att.instance_id === fbNextStep.standing_instance_id && att.attempt_id === fbNextStep.standing_attempt_id)
+										: undefined;
+									if (fbStanding) {
+										rootState.current_model = fbStanding.model;
+										rootState.ladder_rung = fbStanding.rung_index + 1;
+										rootState.ladder_total_rungs = fbLadder.length;
+										rootState.ladder_try = fbStanding.try_in_rung;
+										rootState.ladder_rung_tries = fbLadder[fbStanding.rung_index]?.tries ?? fbStanding.try_in_rung;
+									} else {
+										rootState.current_model = fbSummary.current_model;
+										rootState.ladder_rung = fbSummary.current_rung_index + 1;
+										rootState.ladder_total_rungs = fbSummary.total_rungs;
+										rootState.ladder_try = fbSummary.current_try_in_rung;
+										rootState.ladder_rung_tries = fbSummary.rung_tries_allowed;
+									}
+								}
+								if (fbCollected.attempts.length > 0) {
+									history = appendFallbackToLadderHistory(history, fbLadder, fbCollected.attempts, activeEsc.fallback_persona);
+								}
+							} catch { /* keep builder history even if fallback records are unreadable */ }
+						} else {
+							const fbModel = activeEsc.fallback_model ?? escLoop.fallback.model ?? activeEsc.fallback_persona;
+							const fbThinking = escLoop.fallback.thinking;
+							rootState.current_model = fbModel;
+							rootState.ladder_rung = 1;
+							rootState.ladder_total_rungs = 1;
+							rootState.ladder_try = 1;
+							rootState.ladder_rung_tries = 1;
+							const fbAttKey = attemptKey(manifest.review_plan, activeEsc.fallback_instance_id, activeEsc.fallback_attempt);
+							const fbResFile = resultPath(manifest.session_dir, fbAttKey);
+							const fbDispFile = dispositionPath(manifest.session_dir, fbAttKey);
+							const fbErrFile = join(manifest.session_dir, `${fbAttKey}.error.json`);
+							const fbAttempts: LadderAttemptRecord[] = [];
+							if (existsSync(fbResFile)) {
+								try {
+									const fbComp = parseCompletion(readJson<unknown>(fbResFile), {
+										...expectationFor(manifest, rootEntry),
+										instance_id: activeEsc.fallback_instance_id,
+										persona_name: activeEsc.fallback_persona,
+										attempt_id: fbAttKey,
+									});
+									const fbUsage = readCompletionUsage(fbComp, "agent");
+									const actualModel = fbComp.usage?.model ?? fbModel;
+									rootState.current_model = actualModel;
+									// r2 Finding 4: incorporate the reviewer's verdict so a rejected single-model fallback is not shown as success.
+									const fbRevOutcome = readBuilderReviewOutcome(
+										manifest.session_dir,
+										manifest.task_id,
+										escLoop,
+										activeEsc.fallback_instance_id,
+										activeEsc.fallback_attempt,
+										manifest.version,
+									);
+									const fbOutcome = fbRevOutcome.state === "rejected"
+										? "rejected" as const
+										: fbRevOutcome.state === "approved"
+											? "successful" as const
+											: classifyAttemptOutcome({ has_result: true, status: fbComp.result.status, error: fbComp.result.summary });
+									const fbReason = fbRevOutcome.state === "rejected" || fbRevOutcome.state === "approved"
+										? fbRevOutcome.reason
+										: fbComp.result.summary;
+									fbAttempts.push({
+										attempt: activeEsc.fallback_attempt,
+										instance_id: activeEsc.fallback_instance_id,
+										attempt_id: fbAttKey,
+										model: actualModel,
+										...(fbThinking !== undefined ? { thinking: fbThinking } : {}),
+										rung_index: 0,
+										try_in_rung: 1,
+										outcome: fbOutcome,
+										status: fbComp.result.status,
+										reason: fbReason,
+										...(fbRevOutcome.state === "rejected" || fbRevOutcome.state === "approved" ? { review_attempt: fbRevOutcome.review_attempt } : {}),
+										usage: fbUsage,
+									});
+								} catch { /* keep builder history if fallback result is unreadable */ }
+							} else if (existsSync(fbDispFile)) {
+								try {
+									const fbDisp = parseDisposition(readJson<unknown>(fbDispFile), {
+										...expectationFor(manifest, rootEntry),
+										instance_id: activeEsc.fallback_instance_id,
+										persona_name: activeEsc.fallback_persona,
+										attempt_id: fbAttKey,
+									});
+									fbAttempts.push({
+										attempt: activeEsc.fallback_attempt,
+										instance_id: activeEsc.fallback_instance_id,
+										attempt_id: fbAttKey,
+										model: fbModel,
+										...(fbThinking !== undefined ? { thinking: fbThinking } : {}),
+										rung_index: 0,
+										try_in_rung: 1,
+										outcome: classifyAttemptOutcome({ cancelled: fbDisp.state === "cancelled", interrupted: fbDisp.state === "needs_attention", error: fbDisp.reason }),
+										reason: fbDisp.reason,
+									});
+								} catch { /* ignore unreadable fallback disposition */ }
+							} else if (existsSync(fbErrFile)) {
+								try {
+									const fbErr = readJson<{ error?: unknown; model_failure_cause?: unknown }>(fbErrFile);
+									const cause = readModelFailureCause(fbErr.model_failure_cause);
+									fbAttempts.push({
+										attempt: activeEsc.fallback_attempt,
+										instance_id: activeEsc.fallback_instance_id,
+										attempt_id: fbAttKey,
+										model: fbModel,
+										...(fbThinking !== undefined ? { thinking: fbThinking } : {}),
+										rung_index: 0,
+										try_in_rung: 1,
+										outcome: classifyAttemptOutcome({ has_result: false, ...(cause ? { model_failure_cause: cause } : {}), error: String(fbErr.error ?? "") }),
+										...(cause ? { model_failure_cause: cause } : {}),
+										reason: cause ? modelFailureLabel(cause) : String(fbErr.error ?? "Fallback error"),
+									});
+								} catch { /* ignore unreadable fallback error */ }
+							}
+							if (fbAttempts.length > 0) {
+								history = appendFallbackToLadderHistory(
+									history,
+									[{ model: fbAttempts[0]!.model, ...(fbThinking !== undefined ? { thinking: fbThinking } : {}), tries: 1 }],
+									fbAttempts,
+									activeEsc.fallback_persona,
+								);
+							}
+						}
+						rootState.ladder_history = history;
+						// Clear stale root unreachable/model-failure workerErrors once the fallback has superseded the root attempt and settled without error.
+						if (
+							activeEsc.trigger_kind === "unreachable" &&
+							(rootState.execution === "succeeded" || rootState.execution === "partial")
+						) {
+							for (let idx = workerErrors.length - 1; idx >= 0; idx--) {
+								if (workerErrors[idx]!.startsWith(`${nodeLabel(rootEntry)}:`)) workerErrors.splice(idx, 1);
+							}
+							delete rootState.error;
+						}
+					} catch { /* keep escalation state unchanged if ladder history read fails */ }
+					continue;
+				}
 			}
+			if (!rootEntry.model_ladder?.length) continue;
 			try {
 				const collected = collectLadderAttempts({
 					sessionDir: manifest.session_dir,
@@ -2764,43 +3080,120 @@ export function observeRunStatus(
 				rootState.ladder_try = summary.current_try_in_rung;
 				rootState.ladder_rung_tries = summary.rung_tries_allowed;
 				rootState.ladder_attempts = collected.attempts;
+				rootState.ladder_history = buildLadderReportHistory(rootEntry.model_ladder, collected.attempts, {
+					in_review_loop: isLoopBuilder,
+					has_persona_fallback: Boolean(isLoopBuilder && rootLoop?.fallback?.instance_id),
+				});
 				if (collected.final_record) {
 					const revDecision = rootLoop && readFinalization(manifest.session_dir, manifest.task_id, rootLoop, rootLoop.reviewer, manifest.topology, manifest.version);
-					rootState.current_model = collected.final_record.last_model;
+					const finalRec = collected.final_record;
+					rootState.ladder_final = finalRec;
+					// Finding 5: keep model, rung, try, and rung_tries coherent from the final record (never mixed with last attempt).
+					rootState.current_model = finalRec.last_model;
+					rootState.ladder_rung = finalRec.last_rung_index + 1;
+					rootState.ladder_total_rungs = rootEntry.model_ladder.length;
+					rootState.ladder_try = finalRec.last_try_in_rung;
+					rootState.ladder_rung_tries = rootEntry.model_ladder[finalRec.last_rung_index]?.tries ?? finalRec.last_try_in_rung;
 					rootState.waiting_for_next_agent = false;
+					// BUG-19: recompute model_failure_cause strictly from the final attempt, never a stale earlier rung.
+					const finalAttempt = collected.attempts.find(att => att.attempt_id === finalRec.last_attempt_id);
+					if (finalAttempt?.model_failure_cause) rootState.model_failure_cause = finalAttempt.model_failure_cause;
+					else delete rootState.model_failure_cause;
+					// BUG-18 & Finding 6: reconcile results strictly against final_record.last_key,
+					// and distinguish missing result file from an unreadable/corrupt one.
+					const finalResultFile = resultPath(manifest.session_dir, finalRec.last_key);
+					const existingResIdx = results.findIndex(r => r.node_id?.toLowerCase() === rootEntry.node_id.toLowerCase());
+					let finalComp: WorkerCompletion | undefined;
+					let finalResultError: string | undefined;
+					if (existsSync(finalResultFile)) {
+						try {
+							finalComp = parseCompletion(readJson<unknown>(finalResultFile), {
+								...expectationFor(manifest, rootEntry),
+								instance_id: finalRec.last_instance_id,
+								persona_name: rootEntry.persona_name,
+								attempt_id: finalRec.last_attempt_id,
+							});
+						} catch (error) {
+							finalResultError = `${nodeLabel(rootEntry)} (${finalRec.last_attempt_id}): unusable final result record: ${errorMessage(error)}`;
+						}
+					}
+					if (finalComp) {
+						const finalResult = { ...finalComp.result, node_id: rootEntry.node_id };
+						if (existingResIdx >= 0) results[existingResIdx] = finalResult;
+						else results.push(finalResult);
+						rootState.result_status = finalComp.result.status;
+						rootState.summary = finalComp.result.summary;
+						rootState.delivery = finalComp.delivery;
+						rootState.usage = readCompletionUsage(finalComp, rootEntry.kind);
+						rootState.ladder_final_has_result = true;
+						delete rootState.ladder_final_result_error;
+					} else {
+						if (existingResIdx >= 0) results.splice(existingResIdx, 1);
+						delete rootState.result_status;
+						delete rootState.summary;
+						delete rootState.delivery;
+						delete rootState.usage;
+						rootState.ladder_final_has_result = false;
+						if (finalResultError) {
+							rootState.ladder_final_result_error = finalResultError;
+						} else {
+							delete rootState.ladder_final_result_error;
+						}
+					}
+					if (finalResultError) {
+						rootState.error = finalResultError;
+						rootState.execution = "needs_attention";
+						rootState.execution_reason = finalResultError;
+						rootState.state = "error";
+						if (!pending.includes(rootState.node_id)) pending.push(rootState.node_id);
+						if (!workerErrors.some(err => err.includes(finalResultError!))) workerErrors.push(finalResultError);
+						continue;
+					}
+					if ((finalRec.final_outcome === "success" || finalRec.final_outcome === "partial") && !finalComp) {
+						const missingErr = `${nodeLabel(rootEntry)} (${finalRec.last_attempt_id}): final ${finalRec.final_outcome} record has no result file`;
+						rootState.ladder_final_result_error = missingErr;
+						rootState.error = missingErr;
+						rootState.execution = "needs_attention";
+						rootState.execution_reason = missingErr;
+						rootState.state = "error";
+						if (!pending.includes(rootState.node_id)) pending.push(rootState.node_id);
+						if (!workerErrors.some(err => err.includes(missingErr))) workerErrors.push(missingErr);
+						continue;
+					}
 					settledPending.add(rootState.node_id);
 					unsettledReviews.delete(rootState.node_id);
 					for (let idx = workerErrors.length - 1; idx >= 0; idx--) {
 						if (workerErrors[idx]!.startsWith(`${nodeLabel(rootEntry)}:`)) workerErrors.splice(idx, 1);
 					}
-					if (collected.final_record.final_outcome === "exhausted" || collected.final_record.final_outcome === "failure") {
+					if (finalRec.final_outcome === "exhausted" || finalRec.final_outcome === "failure") {
 						if ((isLoopBuilder || rootLoop?.reviewer === rootEntry.instance_id) && revDecision?.exhausted?.state === "needs_attention") {
 							rootState.execution = "needs_attention";
+							settledAttention.add(rootState.node_id);
 						} else {
 							rootState.execution = "failed";
 						}
 						rootState.state = "done";
-						rootState.execution_reason = collected.final_record.reason;
-						rootState.error = collected.final_record.reason;
-					} else if (collected.final_record.final_outcome === "blocked") {
+						rootState.execution_reason = finalRec.reason;
+						rootState.error = finalRec.reason;
+					} else if (finalRec.final_outcome === "blocked") {
 						rootState.execution = "blocked";
 						rootState.state = "done";
-						rootState.execution_reason = collected.final_record.reason;
+						rootState.execution_reason = finalRec.reason;
 						delete rootState.error;
-					} else if (collected.final_record.final_outcome === "cancelled") {
+					} else if (finalRec.final_outcome === "cancelled") {
 						rootState.execution = "cancelled";
 						rootState.state = "done";
-						rootState.execution_reason = collected.final_record.reason;
+						rootState.execution_reason = finalRec.reason;
 						delete rootState.error;
-					} else if (collected.final_record.final_outcome === "partial") {
+					} else if (finalRec.final_outcome === "partial") {
 						rootState.execution = "partial";
 						rootState.state = "done";
-						rootState.execution_reason = collected.final_record.reason;
+						rootState.execution_reason = finalRec.reason;
 						delete rootState.error;
-					} else if (collected.final_record.final_outcome === "success") {
+					} else if (finalRec.final_outcome === "success") {
 						rootState.execution = "succeeded";
 						rootState.state = "done";
-						rootState.execution_reason = collected.final_record.reason;
+						rootState.execution_reason = finalRec.reason;
 						delete rootState.error;
 					}
 					if (rootLoop?.reviewer === rootEntry.instance_id && revDecision) {
@@ -2837,6 +3230,41 @@ export function observeRunStatus(
 						workerErrors.push(`${nodeLabel(rootEntry)}: ${reason}`);
 					}
 					continue;
+				}
+				// r2 #5: when a builder's standing partial is followed by unreachable rungs and the loop's next
+				// member allows partial, show the node waiting for review on the partial attempt's model/rung
+				// instead of surfacing the unreachable rung's outage as needs_attention.
+				const waitingForPartialReview = !collected.final_record && isLoopBuilder && rootLoop &&
+					summary.next_step.action === "finished" &&
+					summary.next_step.final_outcome === "partial" &&
+					summary.next_step.last_partial_stands &&
+					summary.next_step.ended_unreachable && (() => {
+						const rootCfg = readRootWorkerConfigSafe(manifest.session_dir, rootEntry.instance_id);
+						return Boolean(rootCfg && loopAllowsStandingPartial(rootCfg, rootLoop));
+					})();
+				if (waitingForPartialReview && summary.next_step.action === "finished") {
+					const standingStep = summary.next_step;
+					const standing = standingStep.standing_instance_id && standingStep.standing_attempt_id
+						? collected.attempts.find(att => att.instance_id === standingStep.standing_instance_id && att.attempt_id === standingStep.standing_attempt_id)
+						: undefined;
+					if (standing) {
+						rootState.current_model = standing.model;
+						rootState.ladder_rung = standing.rung_index + 1;
+						rootState.ladder_total_rungs = rootEntry.model_ladder.length;
+						rootState.ladder_try = standing.try_in_rung;
+						rootState.ladder_rung_tries = rootEntry.model_ladder[standing.rung_index]?.tries ?? standing.try_in_rung;
+						rootState.waiting_for_next_agent = false;
+						rootState.execution = "waiting";
+						rootState.state = "waiting";
+						rootState.execution_reason = `waiting for review of partial result on ${standing.model} (attempt ${standing.attempt})`;
+						delete rootState.error;
+						delete rootState.model_failure_cause;
+						for (let idx = workerErrors.length - 1; idx >= 0; idx--) {
+							if (workerErrors[idx]!.startsWith(`${nodeLabel(rootEntry)}:`)) workerErrors.splice(idx, 1);
+						}
+						if (!pending.includes(rootState.node_id)) pending.push(rootState.node_id);
+						continue;
+					}
 				}
 				const succWaitingToStart = latestSucc && (
 					latestSucc.phase === "committed" || latestSucc.phase === "fencing_original" || latestSucc.phase === "launching"
@@ -3093,7 +3521,7 @@ export function observeRunStatus(
 	}
 	const outcome = aggregateRun([...agents.map(agent => unsettledReviews.has(agent.node_id) ? "waiting" as const : agent.execution), ...(failFastInfo.error ? ["needs_attention" as const] : [])]);
 	// Exhaustion needs an operator's attention, but leaves no attempt that can still run.
-	if (settledAttention > 0 && settledAttention === outcome.counts.needs_attention &&
+	if (settledAttention.size > 0 && settledAttention.size === outcome.counts.needs_attention &&
 		!outcome.counts.pending && !outcome.counts.waiting && !outcome.counts.running) outcome.terminal = true;
 	const status: RunStatus = {
 		manifest, results, pending: pending.filter(node => !settledByReview.has(node) && !settledPending.has(node) && !deadFeedbackMembers.has(node)),
@@ -3170,6 +3598,55 @@ export function assembleReportEntries(
 	const notExecuted = new Map<AgentLaunch, AgentState>();
 	status.agents.forEach((agent, index) => { if (!agent.result_status && (NOT_EXECUTED_STATES as readonly string[]).includes(agent.execution)) notExecuted.set(entries[index], agent); });
 	const seen = new Set<AgentLaunch>();
+	// Shared helper for finalized ladder failures that left no result file (Finding 6 & #12).
+	const buildFinalNoResultEntry = (
+		entry: AgentLaunch,
+		agent: AgentState,
+		undeliveredEdges: Array<{ destination: string; reason: string }>,
+	): ReportEntry | undefined => {
+		const finalRec = agent.ladder_final;
+		if (!finalRec || agent.ladder_final_has_result) return undefined;
+		if (agent.ladder_final_result_error) return undefined;
+		if (finalRec.final_outcome !== "failure" && finalRec.final_outcome !== "exhausted") return undefined;
+		const skipped = skippedLadderRungs(agent.ladder_attempts);
+		const reason = finalRec.reason ?? agent.execution_reason ?? agent.error ?? "Model ladder ended without recording a result";
+		const shared = {
+			agent_name: entry.persona_name,
+			node_id: entry.node_id,
+			...(entry.kind === "command" ? { kind: "command" as const } : entry.kind === "delegate" ? { kind: "delegate" as const } : {}),
+			summary: reason,
+			detail: "",
+			execution_reason: reason,
+			causes: agent.execution_causes,
+			...(skipped.length ? { skipped_ladder_rungs: skipped } : {}),
+			...(agent.ladder_history ? { ladder_history: agent.ladder_history } : {}),
+			...(undeliveredEdges.length ? { undelivered_edges: undeliveredEdges } : {}),
+			...(agent.risk_lane ? { risk_lane: agent.risk_lane } : {}),
+			...(agent.write_scope ? { write_scope: agent.write_scope } : {}),
+		};
+		if (agent.execution === "needs_attention" && agent.model_failure_cause) {
+			return {
+				...shared,
+				status: "needs_attention",
+				execution_state: "needs_attention",
+				model_failure_cause: agent.model_failure_cause,
+			};
+		}
+		return {
+			...shared,
+			status: "failure",
+			execution_state: agent.execution,
+			...(agent.model_failure_cause ? { model_failure_cause: agent.model_failure_cause } : {}),
+		};
+	};
+	const undeliveredEdgesFor = (observedAgent: AgentState | undefined) => observedAgent
+		? (observedAgent.handoffs_out ? Object.values(observedAgent.handoffs_out) : observedAgent.handoff_out ? [observedAgent.handoff_out] : [])
+			.filter(view => Boolean(view.not_delivered_reason))
+			.map(view => ({
+				destination: entries.find(item => item.instance_id === view.destination)?.node_id ?? view.destination,
+				reason: `not delivered (${view.not_delivered_reason})`,
+			}))
+		: [];
 	// Explicit results are attributed to a node: by node_id, or by persona name when exactly one node uses that persona.
 	const collected: ReportEntry[] = (results ?? status.results).map(result => {
 		const entry = resultNode(entries, result, status.manifest.review_plan);
@@ -3180,24 +3657,33 @@ export function assembleReportEntries(
 		const observedAgent = agentByNode.get(entry.node_id);
 		const modelFailureCause = observedAgent?.model_failure_cause;
 		const skippedRungs = skippedLadderRungs(observedAgent?.ladder_attempts);
-		const observed = executionByNode?.get(entry.node_id);
-		const undeliveredEdges = observedAgent
-			? (observedAgent.handoffs_out ? Object.values(observedAgent.handoffs_out) : observedAgent.handoff_out ? [observedAgent.handoff_out] : [])
-				.filter(view => Boolean(view.not_delivered_reason))
-				.map(view => ({
-					destination: entries.find(item => item.instance_id === view.destination)?.node_id ?? view.destination,
-					reason: `not delivered (${view.not_delivered_reason})`,
-				}))
-			: [];
+		const observed = executionByNode?.get(entry.node_id) ?? (observedAgent?.ladder_final ? observedAgent : undefined);
+		const undeliveredEdges = undeliveredEdgesFor(observedAgent);
+		if (observedAgent?.ladder_final && !observedAgent.ladder_final_has_result) {
+			if (observedAgent.ladder_final_result_error) {
+				throw new Error(observedAgent.ladder_final_result_error);
+			}
+			const finalNoResult = buildFinalNoResultEntry(entry, observedAgent, undeliveredEdges);
+			if (finalNoResult) return finalNoResult;
+			throw new Error(`Node ${entry.node_id} finalized as ${observedAgent.ladder_final.final_outcome} without a valid final result`);
+		}
 		const reportedState = executionFromResult(result.status).state;
 		const savedState = observed?.result_status ? executionFromResult(observed.result_status).state : reportedState;
+		const includeExecutionReason = Boolean(
+			observed?.execution_reason && (
+				observed.execution !== savedState ||
+				observed.ladder_final?.ended_unreachable ||
+				observed.ladder_final?.capped_by
+			),
+		);
 		return {
 			...result, agent_name: result.agent_name ?? entry.persona_name, node_id: entry.node_id,
 			...(entry.kind === "command" ? { kind: "command" as const } : entry.kind === "delegate" ? { kind: "delegate" as const } : {}),
 			execution_state: observed?.execution ?? reportedState,
 			...(modelFailureCause ? { model_failure_cause: modelFailureCause } : {}),
 			...(skippedRungs.length ? { skipped_ladder_rungs: skippedRungs } : {}),
-			...(observed?.execution_reason && observed.execution !== savedState ? { execution_reason: observed.execution_reason } : {}),
+			...(observedAgent?.ladder_history ? { ladder_history: observedAgent.ladder_history } : {}),
+			...(includeExecutionReason ? { execution_reason: observed!.execution_reason } : {}),
 			...(observed?.execution_causes.length ? { causes: observed.execution_causes } : {}),
 			...(undeliveredEdges.length ? { undelivered_edges: undeliveredEdges } : {}),
 			...(observedAgent?.command_evidence ? { command_evidence: observedAgent.command_evidence } : {}),
@@ -3210,6 +3696,14 @@ export function assembleReportEntries(
 	for (const entry of entries) {
 		if (seen.has(entry) || notExecuted.has(entry)) continue;
 		const agent = agentByNode.get(entry.node_id);
+		if (agent?.ladder_final && !agent.ladder_final_has_result) {
+			const finalNoResult = buildFinalNoResultEntry(entry, agent, undeliveredEdgesFor(agent));
+			if (finalNoResult) {
+				seen.add(entry);
+				collected.push(finalNoResult);
+			}
+			continue;
+		}
 		const cause = agent && reportableModelFailure(agent);
 		if (cause) {
 			seen.add(entry);
@@ -3228,6 +3722,7 @@ export function assembleReportEntries(
 				summary: agent.execution_reason ?? agent.error ?? "Model ladder failed without recording a result", detail: "",
 				causes: agent.execution_causes,
 				...(skipped.length ? { skipped_ladder_rungs: skipped } : {}),
+				...(agent.ladder_history ? { ladder_history: agent.ladder_history } : {}),
 				...(agent.write_scope ? { write_scope: agent.write_scope } : {}),
 			});
 		}
@@ -3235,6 +3730,7 @@ export function assembleReportEntries(
 	if (!options.allowUnreported && seen.size + notExecuted.size !== entries.length) throw new Error(`Report must include exactly one result for each planned agent${notExecuted.size ? ` that executed (${[...notExecuted.keys()].map(entry => entry.node_id).join(", ")} did not execute and are reported from their records)` : ""}`);
 	for (const [entry, agent] of notExecuted) {
 		const state = agent.execution as NotExecutedEntry["status"];
+		const skipped = skippedLadderRungs(agent.ladder_attempts);
 		collected.push({
 			...(entry.kind === "command" ? { kind: "command" as const } : entry.kind === "delegate" ? { kind: "delegate" as const } : {}),
 			agent_name: entry.persona_name,
@@ -3244,6 +3740,8 @@ export function assembleReportEntries(
 			detail: "",
 			execution_state: state,
 			causes: agent.execution_causes,
+			...(skipped.length ? { skipped_ladder_rungs: skipped } : {}),
+			...(agent.ladder_history ? { ladder_history: agent.ladder_history } : {}),
 			...(agent.command_evidence ? { command_evidence: agent.command_evidence } : {}),
 			...(agent.delegate_evidence ? { delegate_evidence: agent.delegate_evidence } : {}),
 			...(agent.risk_lane ? { risk_lane: agent.risk_lane } : {}),

@@ -1932,3 +1932,365 @@ test("unreachable skip still proves the previous agent stopped before launching 
 	assert.equal(existsSync(readyPath(manifest.session_dir, chain[0]!.successor_instance_id)), false);
 	await w1.shutdown("quit");
 });
+
+test("partial followed by unreachable remaining rung ends partial with ended_unreachable, honours dependency policies, and reports accurately", async t => {
+	const f = serviceFixture(t, ["helper"]);
+	writeProjectConfig(f.cwd, {
+		modelAliases: {
+			m1: { model: "test-provider/local" },
+			m2: { model: "test-provider/backup" },
+		},
+	});
+	writePersona(f.cwd, "climber", ["models: m1:low x1, m2:high x1"]);
+	writePersona(f.cwd, "consumer", ["model: test-provider/helper"]);
+
+	const manifest = await f.service.generate({
+		topology: "graph",
+		failure_policy: "fail_fast",
+		task: "Partial followed by unreachable ends partial",
+		project_cwd: f.cwd,
+		agents: [
+			{ node_id: "build", persona: "climber", write_paths: ["src/**"], sub_task: "Build feature" },
+			{ node_id: "strict_next", persona: "consumer", depends_on: ["build"], sub_task: "Strict consumer" },
+			{ node_id: "partial_next", persona: "consumer", depends_on: ["build"], dependency_policy: "allow_partial", sub_task: "Partial consumer" },
+		],
+	}, model);
+	const rootEntry = manifest.pane_manifest.find(e => e.node_id === "build")!;
+	const strictEntry = manifest.pane_manifest.find(e => e.node_id === "strict_next")!;
+	const partialEntry = manifest.pane_manifest.find(e => e.node_id === "partial_next")!;
+
+	// Attempt 1 (m1): partial result.
+	const w1 = workerFromConfig(t, join(manifest.session_dir, `${rootEntry.instance_id}.config.json`), makeModelOverrides("test-provider/local"));
+	await w1.start();
+	await w1.beforeStart();
+	await w1.complete({ status: "partial", summary: "usable partial from m1" });
+	await w1.shutdown("quit");
+	markReadyExited(manifest.session_dir, rootEntry.instance_id);
+	await f.service.statusWithCleanup(manifest.task_id);
+
+	// Attempt 2 (m2): unreachable connection error -> no rung left; partial from attempt 1 stands, ended_unreachable is true.
+	const r1 = readNodeSuccessions(manifest.session_dir, manifest.task_id, rootEntry.instance_id)[0]!;
+	const w2 = workerFromConfig(t, join(manifest.session_dir, `${r1.successor_instance_id}.config.json`), makeModelOverrides("test-provider/backup"));
+	await w2.start();
+	await w2.beforeStart(successionWake(manifest.session_dir, manifest.token, rootEntry.instance_id, r1.successor_instance_id, r1.successor_attempt_id, r1));
+	await w2.hooks.get("agent_end")!({ messages: [assistantError("Connection error.: connect ECONNREFUSED 127.0.0.1:1234")] });
+	await w2.hooks.get("agent_settled")!({ aborted: false });
+	await w2.shutdown("quit");
+	markReadyExited(manifest.session_dir, r1.successor_instance_id);
+
+	const st = await f.service.statusWithCleanup(manifest.task_id);
+	const finalRec = readLadderFinal(manifest.session_dir, manifest.task_id, rootEntry.instance_id)!;
+	assert.equal(finalRec.final_outcome, "partial");
+	assert.equal(finalRec.last_partial_stands, true);
+	assert.equal(finalRec.ended_unreachable, true);
+	assert.equal(finalRec.last_key, rootEntry.instance_id);
+	assert.equal(finalRec.last_instance_id, rootEntry.instance_id);
+	assert.equal(finalRec.last_attempt_id, `${rootEntry.instance_id}.1`);
+	assert.equal(finalRec.last_model, "test-provider/local");
+	assert.equal(finalRec.last_rung_index, 0);
+	assert.equal(finalRec.last_try_in_rung, 1);
+	assert.deepEqual(finalRec.unreachable_models, ["test-provider/backup"]);
+	assert.match(finalRec.reason, /test-provider\/backup/);
+	assert.match(finalRec.reason, /partial/);
+	assert.equal(readFailFast(manifest.session_dir).record, undefined, "partial must not trigger fail_fast");
+
+	const buildAgent = st.agents.find(a => a.node_id === "build")!;
+	assert.equal(buildAgent.execution, "partial");
+	assert.equal(buildAgent.current_model, "test-provider/local");
+	assert.equal(buildAgent.ladder_rung, 1);
+	assert.equal(buildAgent.ladder_total_rungs, 2);
+	assert.equal(buildAgent.ladder_try, 1);
+	assert.equal(buildAgent.ladder_rung_tries, 1);
+	assert.equal(buildAgent.model_failure_cause, undefined, "standing partial attempt has no model_failure_cause");
+
+	// allow_partial dependent admits and succeeds; strict all_success dependent blocks.
+	const wPartial = workerFromConfig(t, join(manifest.session_dir, `${partialEntry.instance_id}.config.json`), makeModelOverrides("test-provider/helper"));
+	await wPartial.start();
+	await wPartial.beforeStart();
+	await wPartial.complete({ status: "success", summary: "consumed partial build" });
+	await wPartial.shutdown("quit");
+	markReadyExited(manifest.session_dir, partialEntry.instance_id);
+
+	const wStrict = workerFromConfig(t, join(manifest.session_dir, `${strictEntry.instance_id}.config.json`), makeModelOverrides("test-provider/helper"));
+	await wStrict.start();
+	await wStrict.beforeStart();
+	await sleep(1300);
+	await wStrict.shutdown("quit");
+	markReadyExited(manifest.session_dir, strictEntry.instance_id);
+
+	const finalSt = await f.service.statusWithCleanup(manifest.task_id);
+	assert.equal(finalSt.agents.find(a => a.node_id === "strict_next")?.execution, "blocked");
+
+	const report = await f.service.report(manifest.task_id, undefined, true, buildMarkdownReport, f.cwd);
+	const buildReport = report.results.find(r => r.node_id === "build")!;
+	assert.equal(buildReport.status, "partial");
+	assert.equal(buildReport.execution_state, "partial");
+	assert.equal(buildReport.summary, "usable partial from m1");
+	assert.match((buildReport as any).execution_reason ?? "", /test-provider\/backup/);
+	assert.deepEqual(buildReport.skipped_ladder_rungs, [
+		{ rung: 2, model: "test-provider/backup", cause: "connection" },
+	]);
+	assert.equal(buildReport.ladder_history?.attempts.length, 2);
+	assert.equal(buildReport.ladder_history?.attempts[0]?.status, "partial");
+	assert.equal(buildReport.ladder_history?.attempts[0]?.thinking, "low");
+	assert.equal(buildReport.ladder_history?.attempts[1]?.outcome, "unreachable");
+	assert.equal(buildReport.ladder_history?.attempts[1]?.thinking, "high");
+
+	// Non-ladder nodes have no ladder_history or skipped_ladder_rungs.
+	const partialReport = report.results.find(r => r.node_id === "partial_next")!;
+	assert.equal(partialReport.ladder_history, undefined);
+	assert.equal(partialReport.skipped_ladder_rungs, undefined);
+	assert.equal(report.results.find(r => r.node_id === "strict_next")?.status, "blocked");
+});
+
+test("failure followed by unreachable remaining rung reports final record outcome and reason, not stale attempt 1 result (BUG-18)", async t => {
+	const f = serviceFixture(t);
+	writeProjectConfig(f.cwd, {
+		modelAliases: {
+			m1: { model: "test-provider/local" },
+			m2: { model: "test-provider/backup" },
+		},
+	});
+	writePersona(f.cwd, "climber", ["models: m1 x1, m2 x1"]);
+
+	const manifest = await f.service.generate({
+		topology: "graph",
+		task: "Failure followed by unreachable reports final record",
+		project_cwd: f.cwd,
+		agents: [{ node_id: "build", persona: "climber", write_paths: ["src/**"], sub_task: "Build feature" }],
+	}, model);
+	const rootEntry = manifest.pane_manifest[0]!;
+
+	// Attempt 1 (m1): ordinary failure.
+	const w1 = workerFromConfig(t, join(manifest.session_dir, `${rootEntry.instance_id}.config.json`), makeModelOverrides("test-provider/local"));
+	await w1.start();
+	await w1.beforeStart();
+	await w1.complete({ status: "failure", summary: "stale summary from attempt 1" });
+	await w1.shutdown("quit");
+	markReadyExited(manifest.session_dir, rootEntry.instance_id);
+	await f.service.statusWithCleanup(manifest.task_id);
+
+	// Attempt 2 (m2): unreachable -> no result file.
+	const r1 = readNodeSuccessions(manifest.session_dir, manifest.task_id, rootEntry.instance_id)[0]!;
+	const w2 = workerFromConfig(t, join(manifest.session_dir, `${r1.successor_instance_id}.config.json`), makeModelOverrides("test-provider/backup"));
+	await w2.start();
+	await w2.beforeStart(successionWake(manifest.session_dir, manifest.token, rootEntry.instance_id, r1.successor_instance_id, r1.successor_attempt_id, r1));
+	await w2.hooks.get("agent_end")!({ messages: [assistantError("Connection error.: connect ECONNREFUSED 127.0.0.1:1234")] });
+	await w2.hooks.get("agent_settled")!({ aborted: false });
+	await w2.shutdown("quit");
+	markReadyExited(manifest.session_dir, r1.successor_instance_id);
+
+	await f.service.statusWithCleanup(manifest.task_id);
+	const finalRec = readLadderFinal(manifest.session_dir, manifest.task_id, rootEntry.instance_id)!;
+	assert.equal(finalRec.final_outcome, "failure");
+	assert.equal(finalRec.ended_unreachable, true);
+
+	const report = await f.service.report(manifest.task_id, undefined, true, buildMarkdownReport, f.cwd);
+	const buildReport = report.results.find(r => r.node_id === "build")!;
+	assert.equal(buildReport.status, "failure");
+	assert.equal(buildReport.execution_state, "failed");
+	assert.equal(buildReport.summary, finalRec.reason);
+	assert.match(buildReport.summary, /test-provider\/backup/);
+	assert.deepEqual(buildReport.skipped_ladder_rungs, [
+		{ rung: 2, model: "test-provider/backup", cause: "connection" },
+	]);
+	assert.equal(buildReport.ladder_history?.attempts.length, 2);
+	assert.equal(buildReport.ladder_history?.attempts[0]?.reason, "stale summary from attempt 1");
+	assert.equal(buildReport.ladder_history?.attempts[1]?.outcome, "unreachable");
+	const digest = formatReportDigest(report.results);
+	assert.match(digest, /Run outcome: failed/);
+	assert.match(digest, /test-provider\/backup/);
+	const md = readFileSync(report.report_md!, "utf8");
+	assert.match(md, /Ladder attempts:/);
+	assert.match(md, /unavailable \(skipped as unreachable: connection\)/);
+});
+
+test("first attempt unreachable followed by success or ordinary failure clears stale model_failure_cause (BUG-19)", async t => {
+	for (const finalStatus of ["success", "failure"] as const) {
+		const f = serviceFixture(t);
+		writeProjectConfig(f.cwd, {
+			modelAliases: {
+				m1: { model: "test-provider/local" },
+				m2: { model: "test-provider/strong" },
+			},
+		});
+		writePersona(f.cwd, "climber", ["models: m1 x1, m2 x1"]);
+
+		const manifest = await f.service.generate({
+			topology: "graph",
+			task: `Clear stale model_failure_cause on ${finalStatus}`,
+			project_cwd: f.cwd,
+			agents: [{ node_id: "build", persona: "climber", write_paths: ["src/**"], sub_task: "Build feature" }],
+		}, model);
+		const rootEntry = manifest.pane_manifest[0]!;
+
+		// Attempt 1 (m1): unreachable.
+		const w1 = workerFromConfig(t, join(manifest.session_dir, `${rootEntry.instance_id}.config.json`), makeModelOverrides("test-provider/local"));
+		await w1.start();
+		await w1.beforeStart();
+		await w1.hooks.get("agent_end")!({ messages: [assistantError("Connection error.: connect ECONNREFUSED 127.0.0.1:1234")] });
+		await w1.hooks.get("agent_settled")!({ aborted: false });
+		await w1.shutdown("quit");
+		markReadyExited(manifest.session_dir, rootEntry.instance_id);
+		await f.service.statusWithCleanup(manifest.task_id);
+
+		// Attempt 2 (m2): finishes on its own merits (success or ordinary failure).
+		const r1 = readNodeSuccessions(manifest.session_dir, manifest.task_id, rootEntry.instance_id)[0]!;
+		const w2 = workerFromConfig(t, join(manifest.session_dir, `${r1.successor_instance_id}.config.json`), makeModelOverrides("test-provider/strong"));
+		await w2.start();
+		await w2.beforeStart(successionWake(manifest.session_dir, manifest.token, rootEntry.instance_id, r1.successor_instance_id, r1.successor_attempt_id, r1));
+		await w2.complete({ status: finalStatus, summary: `attempt 2 ${finalStatus}` });
+		await w2.shutdown("quit");
+		markReadyExited(manifest.session_dir, r1.successor_instance_id);
+
+		const st = await f.service.statusWithCleanup(manifest.task_id);
+		const buildAgent = st.agents.find(a => a.node_id === "build")!;
+		assert.equal(buildAgent.model_failure_cause, undefined, `${finalStatus}: status must not carry stale model_failure_cause from rung 1`);
+		const report = await f.service.report(manifest.task_id);
+		const buildReport = report.results.find(r => r.node_id === "build")!;
+		assert.equal(buildReport.model_failure_cause, undefined, `${finalStatus}: report.json must not carry stale model_failure_cause from rung 1`);
+		assert.equal(buildReport.execution_state, finalStatus === "success" ? "succeeded" : "failed");
+	}
+});
+
+test("report lists ladder attempts in order with thinking level, move reason, and per-model token usage attribution", async t => {
+	const f = serviceFixture(t);
+	writeProjectConfig(f.cwd, {
+		modelAliases: {
+			m1: { model: "test-provider/cheap" },
+			m2: { model: "test-provider/strong" },
+		},
+	});
+	writePersona(f.cwd, "climber", ["models: m1:low x1, m2:high x1"]);
+
+	const manifest = await f.service.generate({
+		topology: "graph",
+		task: "Attribute token usage per model across ladder",
+		project_cwd: f.cwd,
+		agents: [{ node_id: "build", persona: "climber", write_paths: ["src/**"], sub_task: "Build feature" }],
+	}, model);
+	const rootEntry = manifest.pane_manifest[0]!;
+
+	// Attempt 1 (m1, thinking low): spends tokens on cheap model and fails.
+	const w1 = workerFromConfig(t, join(manifest.session_dir, `${rootEntry.instance_id}.config.json`), makeModelOverrides("test-provider/cheap"));
+	await w1.start();
+	await w1.beforeStart();
+	w1.hooks.get("message_end")!({
+		type: "message_end",
+		message: { role: "assistant", provider: "test-provider", model: "cheap", usage: { input: 120, cacheRead: 10, cacheWrite: 5, output: 30 } },
+	});
+	await w1.complete({ status: "failure", summary: "cheap model bug" });
+	await w1.shutdown("quit");
+	markReadyExited(manifest.session_dir, rootEntry.instance_id);
+	await f.service.statusWithCleanup(manifest.task_id);
+
+	// Attempt 2 (m2, thinking high): spends tokens on strong model and succeeds.
+	const r1 = readNodeSuccessions(manifest.session_dir, manifest.task_id, rootEntry.instance_id)[0]!;
+	const w2 = workerFromConfig(t, join(manifest.session_dir, `${r1.successor_instance_id}.config.json`), makeModelOverrides("test-provider/strong"));
+	await w2.start();
+	await w2.beforeStart(successionWake(manifest.session_dir, manifest.token, rootEntry.instance_id, r1.successor_instance_id, r1.successor_attempt_id, r1));
+	w2.hooks.get("message_end")!({
+		type: "message_end",
+		message: { role: "assistant", provider: "test-provider", model: "strong", usage: { input: 450, cacheRead: 50, cacheWrite: 0, output: 90 } },
+	});
+	await w2.complete({ status: "success", summary: "strong model fixed it" });
+	await w2.shutdown("quit");
+	markReadyExited(manifest.session_dir, r1.successor_instance_id);
+
+	await f.service.statusWithCleanup(manifest.task_id);
+	const report = await f.service.report(manifest.task_id, undefined, true, buildMarkdownReport, f.cwd);
+	const buildReport = report.results.find(r => r.node_id === "build")!;
+	assert.equal(buildReport.status, "success");
+	assert.ok(buildReport.ladder_history, "expected ladder_history on report entry");
+	assert.equal(buildReport.ladder_history.attempts.length, 2);
+	assert.equal(buildReport.ladder_history.attempts[0]!.model, "test-provider/cheap");
+	assert.equal(buildReport.ladder_history.attempts[0]!.thinking, "low");
+	assert.match(buildReport.ladder_history.attempts[0]!.next_reason ?? "", /Escalating to test-provider\/strong/);
+	assert.equal(buildReport.ladder_history.attempts[1]!.model, "test-provider/strong");
+	assert.equal(buildReport.ladder_history.attempts[1]!.thinking, "high");
+	assert.deepEqual(buildReport.ladder_history.usage_by_model, [
+		{ model: "test-provider/cheap", input: 120, cache_read: 10, cache_write: 5, output: 30, attempts: 1 },
+		{ model: "test-provider/strong", input: 450, cache_read: 50, cache_write: 0, output: 90, attempts: 1 },
+	]);
+	const md = readFileSync(report.report_md!, "utf8");
+	assert.match(md, /Attempt 1 \(test-provider\/cheap, thinking low, rung 1\/2, try 1\/1\): failure — cheap model bug/);
+	assert.match(md, /Attempt 2 \(test-provider\/strong, thinking high, rung 2\/2, try 1\/1\): success — strong model fixed it/);
+	assert.match(md, /Token usage by model:/);
+	assert.match(md, /test-provider\/cheap: input=120, cache_read=10, cache_write=5, output=30/);
+	assert.match(md, /test-provider\/strong: input=450, cache_read=50, cache_write=0, output=90/);
+	const digest = formatReportDigest(report.results);
+	assert.match(digest, /Ladder attempts for build \(persona climber\):/);
+	assert.match(digest, /test-provider\/cheap: input=120/);
+	assert.match(digest, /test-provider\/strong: input=450/);
+});
+
+test("corrupted final result on a succeeded ladder surfaces needs_attention and is never reported as success (Finding 6)", async t => {
+	const f = serviceFixture(t);
+	writePersona(f.cwd, "climber", ["models: test-provider/only x1"]);
+	const manifest = await f.service.generate({
+		topology: "graph",
+		task: "Corrupt final result must not report success",
+		project_cwd: f.cwd,
+		agents: [{ node_id: "build", persona: "climber", write_paths: ["src/**"], sub_task: "Build feature" }],
+	}, model);
+	const rootEntry = manifest.pane_manifest[0]!;
+	const w1 = workerFromConfig(t, join(manifest.session_dir, `${rootEntry.instance_id}.config.json`), makeModelOverrides("test-provider/only"));
+	await w1.start();
+	await w1.beforeStart();
+	await w1.complete({ status: "success", summary: "GOOD" });
+	await w1.shutdown("quit");
+	markReadyExited(manifest.session_dir, rootEntry.instance_id);
+	await f.service.statusWithCleanup(manifest.task_id);
+
+	// Corrupt the final result file after finalization.
+	writeFileSync(resultPath(manifest.session_dir, rootEntry.instance_id), "{not valid json");
+	const st = f.service.status(manifest.task_id);
+	const buildAgent = st.agents.find(a => a.node_id === "build")!;
+	assert.equal(buildAgent.execution, "needs_attention");
+	assert.ok(buildAgent.ladder_final_result_error, "expected ladder_final_result_error");
+	assert.ok(st.worker_errors.some(e => e.includes("unusable final result record")));
+	await assert.rejects(() => f.service.report(manifest.task_id), /Report must include exactly one result|unusable final result|Run is not complete/);
+});
+
+test("formatReportDigest and buildMarkdownReport print rejected and stopped_for_attention outcomes accurately (Finding 2)", () => {
+	const entries: any[] = [{
+		agent_name: "climber",
+		node_id: "build",
+		status: "success",
+		execution_state: "succeeded",
+		summary: "fixed on try 2",
+		detail: "",
+		ladder_history: {
+			version: 1,
+			attempts: [
+				{
+					attempt: 1, instance_id: "build-1", attempt_id: "build-1.1", model: "test-provider/a", thinking: "low",
+					rung: 1, total_rungs: 2, try_in_rung: 1, rung_tries: 2, outcome: "rejected", status: "success",
+					reason: "it is broken", next_reason: "Continuing in session",
+				},
+				{
+					attempt: 2, instance_id: "build-1", attempt_id: "build-1.2", model: "test-provider/a", thinking: "low",
+					rung: 1, total_rungs: 2, try_in_rung: 2, rung_tries: 2, outcome: "stopped_for_attention", status: "failure",
+					reason: "write scope violation", next_reason: "Stopped for attention",
+				},
+				{
+					attempt: 3, instance_id: "build-1-s1", attempt_id: "build-1-s1.3", model: "test-provider/b", thinking: "high",
+					rung: 2, total_rungs: 2, try_in_rung: 1, rung_tries: 1, outcome: "successful", status: "success",
+					reason: "fixed on try 2",
+				},
+			],
+			skipped_rungs: [],
+			usage_by_model: [],
+			usage_unavailable_count: 0,
+			usage_unavailable_by_reason: {},
+		},
+	}];
+	const digest = formatReportDigest(entries);
+	const md = buildMarkdownReport(entries);
+	for (const text of [digest, md]) {
+		assert.match(text, /Attempt 1 \(test-provider\/a, thinking low, rung 1\/2, try 1\/2\): rejected — it is broken/);
+		assert.doesNotMatch(text, /Attempt 1 .*: success/);
+		assert.match(text, /Attempt 2 \(test-provider\/a, thinking low, rung 1\/2, try 2\/2\): stopped_for_attention — write scope violation/);
+		assert.match(text, /Attempt 3 \(test-provider\/b, thinking high, rung 2\/2, try 1\/1\): success — fixed on try 2/);
+	}
+});

@@ -332,3 +332,74 @@ test("graph widget derives maxHeight from tui.terminal.rows and +N more counts h
 	assert.ok(tallLines.length > 24, `tall terminal (rows=60) should allow > 24 lines without capping at DEFAULT_MAX_HEIGHT:\n${tallLines.join("\n")}`);
 	assert.doesNotMatch(tallLines.join("\n"), /\+\d+ more/, `tall terminal should show all 16 nodes:\n${tallLines.join("\n")}`);
 });
+
+test("graph widget renders a ladder node as one node with model, try, rung, and distinct loop badge", () => {
+	const status = {
+		manifest: {
+			version: 13,
+			task_id: "r-ladder-widget",
+			topology: "graph",
+			status: "applied",
+			phase: "released",
+			created_at: "2026-12-28T00:00:00.000Z",
+			updated_at: "2026-12-28T00:00:10.000Z",
+			session_dir: "/tmp/nonexistent-session",
+			pane_manifest: [
+				{ node_id: "build", instance_id: "build-1", persona_name: "climber", status: "open" },
+				{ node_id: "review", instance_id: "review-1", persona_name: "reviewer", status: "open", inbound_edges: ["build-1"], predecessor: "build-1" },
+			],
+			review_plan: { loops: [{ target: "build-1", reviewer: "review-1" }] },
+		},
+		agents: [
+			{
+				node_id: "build",
+				instance_id: "build-1",
+				persona_name: "climber",
+				attempt_id: "build-1-s2.3",
+				attempt_limit: 5,
+				execution: "running",
+				state: "working",
+				elapsed_ms: 8_000,
+				current_model: "nemochonk",
+				ladder_try: 2,
+				ladder_rung_tries: 3,
+				ladder_rung: 1,
+				ladder_total_rungs: 2,
+			},
+			{
+				node_id: "review",
+				instance_id: "review-1",
+				persona_name: "reviewer",
+				attempt_id: "review-1.2",
+				attempt_limit: 5,
+				execution: "pending",
+				state: "pending",
+				parked: true,
+				last_verdict: "changes_requested",
+				edge_states: { "build-1": "pending" },
+			},
+		],
+		outcome: { state: "running", terminal: false, counts: { succeeded: 0, partial: 0, failed: 0, blocked: 0, skipped: 0, cancelled: 0, needs_attention: 0, pending: 2, waiting: 0, running: 1 } },
+		pending: ["build"],
+		worker_errors: [],
+		delivery_errors: [],
+	} as any;
+
+	let render!: (width: number) => string[];
+	const widgets = createGraphWidgets(() => status);
+	widgets.attach("r-ladder-widget", {
+		hasUI: true,
+		cwd: "/tmp/project",
+		ui: {
+			setWidget(_key: string, factory?: Function) {
+				if (factory) render = factory({ requestRender() {}, terminal: { rows: 30, columns: 100 } }, { fg: (_c: string, t: string) => t }).render;
+			},
+		},
+	} as any);
+	const out = render(100).join("\n");
+	widgets.reset();
+	assert.match(out, /2 nodes/);
+	assert.match(out, /↺ 3\/5  \[nemochonk 2\/3 · rung 1\/2\]/);
+	assert.match(out, /↺ 2\/5 \(changes_requested\)/);
+	assert.equal((out.match(/build/g) ?? []).length, 1, `expected single build node even after 3 agents:\n${out}`);
+});

@@ -20,11 +20,11 @@ import {
 import type { ResolvedModelRung } from "./model-utils.ts";
 import { ownershipPath, ownershipRecord, parseOwnershipRecord } from "./ownership.ts";
 import { attemptNumber, fallbackAttemptNumber, fallbackMaxReviewAttempt, readEscalation, readFinalization, reviewBudgetSummary, reviewLoopFor, reviewVerdict, type ReviewLoop, type ReviewPlan } from "./review-loop.ts";
-import { explicitReviewForBuilder, reviewedBuilderAttempt } from "./review-pairing.ts";
+import { explicitReviewForBuilder, reviewAttemptForBuilder, reviewedBuilderAttempt } from "./review-pairing.ts";
 import { parseStructuredFindings } from "./structured-review.ts";
 import {
 	atomicJson, dependencyPolicyOf, dispositionPath, errorMessage, inboundEdgesOf, isRecord, parseCompletion, parseDisposition,
-	parseWorkerConfig, parseWorkerReady, pathEntryExists, processAlive, publishExclusive,
+	parseWorkerConfig, parseWorkerReady, pathEntryExists, processAlive, publishExclusive, readCompletionUsage,
 	readJson, readRegularJsonNoSymlink, readyPath, resultPath,
 	type AgentLaunch, type BootstrapManifest, type CompletionExpectation, type WorkerConfig,
 } from "./session-store.ts";
@@ -471,7 +471,7 @@ export function activeClaimedRevisionAttempt(
 }
 
 /** Read the completed review verdict for a builder attempt, if one exists and succeeded. */
-function readBuilderReviewOutcome(
+export function readBuilderReviewOutcome(
 	sessionDir: string,
 	runId: string,
 	loop: ReviewLoop,
@@ -488,6 +488,13 @@ function readBuilderReviewOutcome(
 		reviewNum = explicitReviewForBuilder(sessionDir, runId, loop, { instance: builderRootInstance, attempt: builderAttempt });
 	} catch {
 		return { state: "none" };
+	}
+	if (reviewNum === undefined && builderRootInstance === loop.target && loop.builder_ladder_tries === undefined) {
+		try {
+			reviewNum = reviewAttemptForBuilder(sessionDir, runId, loop, { instance: builderRootInstance, attempt: builderAttempt });
+		} catch {
+			return { state: "none" };
+		}
 	}
 	if (reviewNum === undefined) return { state: "none" };
 	const review = resolveLadderAttemptRecord(sessionDir, runId, loop.reviewer, reviewNum, true);
@@ -627,6 +634,7 @@ export function collectLadderAttempts(params: {
 		if (existsSync(resFile)) {
 			try {
 				const comp = parseCompletion(readJson<unknown>(resFile), expected);
+				const usage = readCompletionUsage(comp, "agent");
 				const writeScopeBlocked = comp.handoff_suppression === "write_scope";
 				// In a review loop, a successful builder attempt — or a last-try partial when the next member allows partial —
 				// waits for the reviewer's verdict so a rejected partial is never recorded as a standing partial.
@@ -666,6 +674,7 @@ export function collectLadderAttempts(params: {
 							outcome: comp.result.status === "partial" ? "unsuccessful" : "successful",
 							status: comp.result.status,
 							reason: comp.result.summary,
+							usage,
 						});
 						return { done: false, waitingHuman: false, operatorCancelled: false };
 					}
@@ -682,6 +691,7 @@ export function collectLadderAttempts(params: {
 							status: comp.result.status,
 							reason: revOutcome.reason,
 							review_attempt: revOutcome.review_attempt,
+							usage,
 						});
 						return { done: true, waitingHuman: false, operatorCancelled: operatorCancelled };
 					}
@@ -698,6 +708,7 @@ export function collectLadderAttempts(params: {
 						status: comp.result.status,
 						reason: revOutcome.reason,
 						review_attempt: revOutcome.review_attempt,
+						usage,
 					});
 					return { done: true, waitingHuman: false, operatorCancelled: false };
 				}
@@ -718,6 +729,7 @@ export function collectLadderAttempts(params: {
 					outcome,
 					status: comp.result.status,
 					reason: comp.result.summary,
+					usage,
 				});
 				return { done: true, waitingHuman: false, operatorCancelled: operatorCancelled && comp.result.status !== "success" };
 			} catch (error) {
@@ -960,6 +972,38 @@ export function collectLadderAttempts(params: {
 	const hasStopped = attempts.some(att => att.outcome === "stopped_for_attention");
 	const everAdmitted = chain.length > 0 || rootWasAdmitted(sessionDir, rootInstanceId, rootKey);
 
+	// Finding 4: if all remaining rungs became unreachable after a builder's partial attempt and the next loop member
+	// allows partial, check whether the reviewer has now judged that standing partial attempt.
+	if (builderLoop && attempts.length > 0 && remainingLadderTries(ladder, attempts) === 0) {
+		let lastCounted: LadderAttemptRecord | undefined;
+		for (let i = attempts.length - 1; i >= 0; i--) {
+			const att = attempts[i]!;
+			if (att.outcome !== "unreachable" && att.outcome !== "not_counted") {
+				lastCounted = att;
+				break;
+			}
+		}
+		if (lastCounted && lastCounted.status === "partial" && lastCounted.outcome === "unsuccessful" && lastCounted !== attempts.at(-1)) {
+			const nextAllows = builderLoop.members.some(memberId => {
+				if (memberId === rootInstanceId) return false;
+				const mCfg = readRootWorkerConfigSafe(sessionDir, memberId);
+				return mCfg ? dependencyPolicyOf(mCfg, true) === "allow_partial" : false;
+			});
+			if (nextAllows) {
+				const revOutcome = readBuilderReviewOutcome(sessionDir, runId, builderLoop, rootInstanceId, lastCounted.attempt, version);
+				if (revOutcome.state === "rejected") {
+					lastCounted.outcome = "rejected";
+					lastCounted.reason = revOutcome.reason;
+					lastCounted.review_attempt = revOutcome.review_attempt;
+				} else if (revOutcome.state === "approved") {
+					lastCounted.outcome = "successful";
+					lastCounted.reason = revOutcome.reason;
+					lastCounted.review_attempt = revOutcome.review_attempt;
+				}
+			}
+		}
+	}
+
 	return {
 		attempts,
 		pending: !latestStatus.done,
@@ -1196,19 +1240,35 @@ export function writeBuilderLadderFinalFromReview(params: {
 	});
 	const last = collected.attempts.at(-1);
 	if (!last) return false;
+	let finalAtt = last;
+	if (finalAtt.outcome === "unreachable") {
+		for (let i = collected.attempts.length - 1; i >= 0; i--) {
+			const att = collected.attempts[i]!;
+			if (att.outcome !== "unreachable" && att.outcome !== "not_counted") {
+				finalAtt = att;
+				break;
+			}
+		}
+	}
+	const endedUnreachable = finalOutcome !== "success" && last.outcome === "unreachable";
+	const unreachableModels = endedUnreachable
+		? [...new Set(collected.attempts.filter(att => att.outcome === "unreachable").map(att => att.model))]
+		: [];
 	const wrote = writeLadderFinal(sessionDir, {
 		version: 1,
 		run_id: runId,
 		node_id: builderCfg.node_id,
 		root_instance_id: targetRoot,
 		final_outcome: finalOutcome,
-		last_attempt: last.attempt,
-		last_instance_id: last.instance_id,
-		last_attempt_id: last.attempt_id,
-		last_key: last.attempt_id,
-		last_model: last.model,
-		last_rung_index: last.rung_index,
-		last_try_in_rung: last.try_in_rung,
+		last_attempt: finalAtt.attempt,
+		last_instance_id: finalAtt.instance_id,
+		last_attempt_id: finalAtt.attempt_id,
+		last_key: finalAtt.attempt_id,
+		last_model: finalAtt.model,
+		last_rung_index: finalAtt.rung_index,
+		last_try_in_rung: finalAtt.try_in_rung,
+		...(endedUnreachable ? { ended_unreachable: true } : {}),
+		...(unreachableModels.length ? { unreachable_models: unreachableModels } : {}),
 		reason,
 		finalized_at: new Date().toISOString(),
 	});

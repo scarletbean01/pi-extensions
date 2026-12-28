@@ -22,6 +22,7 @@ import { normalizeDelegateConfig, type DelegateConfig } from "./delegate-config.
 import { checkDelegateEnvelope, checkDelegateEvidence, DELEGATE_VERSION, LADDER_VERSION, type DelegateEnvelope, type DelegateEvidence, type RunnerKind } from "./delegate-evidence.ts";
 import { COMPLETION_USAGE_VERSION, parseCompletionUsage, readCompletionUsage, type CompletionUsage, type CompletionUsageState } from "./usage.ts";
 import type { ResolvedModelRung } from "./model-utils.ts";
+import type { ReportLadderHistory } from "./model-ladder.ts";
 export { parseCompletionUsage, readCompletionUsage, type CompletionUsage, type CompletionUsageState };
 export { LADDER_VERSION };
 
@@ -140,6 +141,7 @@ export type ReportEntry = ((BootstrapResult & { execution_state?: ExecutionState
 	delegate_evidence?: DelegateEvidence;
 	model_failure_cause?: import("./model-failure.ts").ModelFailureCause;
 	skipped_ladder_rungs?: Array<{ rung: number; model: string; cause?: import("./model-failure.ts").ModelFailureCause }>;
+	ladder_history?: ReportLadderHistory;
 	review_history?: ReportReviewHistory;
 	risk_lane?: RiskLaneAssessment;
 	write_scope?: WriteScopeAssessment;

@@ -4,7 +4,7 @@
  */
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import { renderGraph } from "./graph-view.ts";
@@ -1783,5 +1783,567 @@ test("r5 Blocking 2: ladder reviewer failing or crashing during a later fallback
 		await approve(rev2, "rev2 approved fb try 2");
 		const st = await f.service.statusWithCleanup(run.task_id);
 		assert.equal(st.outcome.state, "succeeded");
+	}
+});
+
+test("r1 Finding 1: escalated builder keeps full climb history, fallback attempts, token usage, and live badge across failure, rejection, and unreachable triggers", async t => {
+	for (const trigger of ["failure", "rejection", "unreachable"] as const) {
+		const f = serviceFixture(t, ["builder-l", "reviewer", "fb-single"]);
+		writePersona(f.cwd, "builder-l", ["models: test-provider/cheap x2"]);
+		writePersona(f.cwd, "reviewer", ["model: test-provider/rev"]);
+		writePersona(f.cwd, "fb-single", ["model: test-provider/strong"]);
+
+		const run = await f.service.generate({
+			topology: "chain",
+			task: `Finding 1 escalation history (${trigger})`,
+			project_cwd: f.cwd,
+			agents: [
+				{ node_id: "build", persona: "builder-l", sub_task: "build" },
+				{
+					node_id: "review",
+					persona: "reviewer",
+					sub_task: "review",
+					decision: { on_reject: "build", structured_review: true, fallback: { persona: "fb-single" } },
+				},
+			],
+		}, model);
+		const buildEntry = run.pane_manifest[0]!;
+		const reviewEntry = run.pane_manifest[1]!;
+
+		const b1 = workerFromConfig(t, join(run.session_dir, `${buildEntry.instance_id}.config.json`), makeModelOverrides("test-provider/cheap"));
+		await b1.start();
+		await b1.beforeStart();
+		if (trigger === "failure") {
+			b1.hooks.get("message_end")!({
+				type: "message_end",
+				message: { role: "assistant", provider: "test-provider", model: "cheap", usage: { input: 100, cacheRead: 0, cacheWrite: 0, output: 20 } },
+			});
+			await b1.complete({ status: "failure", summary: "cheap failure 1" });
+			await b1.shutdown("quit");
+			markReadyExited(run.session_dir, buildEntry.instance_id);
+			await advanceModelLadders(run);
+			await f.service.statusWithCleanup(run.task_id);
+			const s1 = readNodeSuccessions(run.session_dir, run.task_id, buildEntry.instance_id)[0]!;
+			const b2 = workerFromConfig(t, join(run.session_dir, `${s1.successor_instance_id}.config.json`), makeModelOverrides("test-provider/cheap"));
+			await b2.start();
+			await b2.beforeStart(successionWake(run.session_dir, run.token, buildEntry.instance_id, s1.successor_attempt_id, s1));
+			b2.hooks.get("message_end")!({
+				type: "message_end",
+				message: { role: "assistant", provider: "test-provider", model: "cheap", usage: { input: 110, cacheRead: 0, cacheWrite: 0, output: 25 } },
+			});
+			await b2.complete({ status: "failure", summary: "cheap failure 2" });
+			await b2.shutdown("quit");
+			markReadyExited(run.session_dir, s1.successor_instance_id);
+		} else if (trigger === "unreachable") {
+			await b1.hooks.get("agent_end")!({ messages: [{ role: "assistant", stopReason: "error", errorMessage: "Connection error.: connect ECONNREFUSED 127.0.0.1:1234" }] });
+			await b1.hooks.get("agent_settled")!({ aborted: false });
+			const bProgFile = join(run.session_dir, `${buildEntry.instance_id}.progress.json`);
+			if (existsSync(bProgFile)) atomicJson(bProgFile, { ...readJson<Record<string, unknown>>(bProgFile), state: "failed" });
+			await b1.shutdown("quit");
+			markLeaseExited(f.cwd, run.session_dir, buildEntry.instance_id);
+			markReadyExited(run.session_dir, buildEntry.instance_id);
+		} else {
+			// rejection trigger
+			const rev = workerFromConfig(t, join(run.session_dir, `${reviewEntry.instance_id}.config.json`), makeModelOverrides("test-provider/rev"));
+			await rev.start();
+			b1.hooks.get("message_end")!({
+				type: "message_end",
+				message: { role: "assistant", provider: "test-provider", model: "cheap", usage: { input: 100, cacheRead: 0, cacheWrite: 0, output: 20 } },
+			});
+			await b1.complete({ status: "success", summary: "cheap try 1" });
+			await rev.beforeStart(notification(b1, rev));
+			await reject(rev, "blocker 1");
+			await b1.beforeStart(notification(rev, b1));
+			b1.hooks.get("message_end")!({
+				type: "message_end",
+				message: { role: "assistant", provider: "test-provider", model: "cheap", usage: { input: 110, cacheRead: 0, cacheWrite: 0, output: 25 } },
+			});
+			await b1.complete({ status: "success", summary: "cheap try 2" });
+			await rev.beforeStart(notification(b1, rev));
+			await reject(rev, "blocker 2");
+			await rev.shutdown("quit");
+			await b1.shutdown("quit");
+			markReadyExited(run.session_dir, buildEntry.instance_id);
+			markReadyExited(run.session_dir, reviewEntry.instance_id);
+		}
+
+		await advanceModelLadders(run);
+		const stBeforeFb = await f.service.statusWithCleanup(run.task_id);
+		const esc = readEscalation(run.session_dir, run.task_id, run.review_plan!.loops[0]!);
+		assert.ok(esc, `[${trigger}] expected escalation`);
+		const buildBeforeFb = stBeforeFb.agents.find(a => a.node_id === "build")!;
+		assert.equal(buildBeforeFb.current_model, "test-provider/strong", `[${trigger}] graph badge must show fallback model`);
+		assert.equal(buildBeforeFb.ladder_rung, 1);
+		assert.equal(buildBeforeFb.ladder_total_rungs, 1);
+
+		const revFinal = workerFromConfig(t, join(run.session_dir, `${reviewEntry.instance_id}.config.json`), makeModelOverrides("test-provider/rev"));
+		await revFinal.start();
+		const fb = workerFromConfig(t, join(run.session_dir, `${esc.fallback_instance_id}.config.json`), makeModelOverrides("test-provider/strong"));
+		await fb.start();
+		const fbWake = trigger === "rejection"
+			? fallbackRejectionWake(run.token, reviewEntry.instance_id, `${esc.fallback_instance_id}.${esc.fallback_attempt}`, esc, run.session_dir)
+			: escalationFailureWake(run.session_dir, run.token, esc.trigger_instance_id!, `${esc.fallback_instance_id}.${esc.fallback_attempt}`, esc);
+		await fb.beforeStart(fbWake);
+		fb.hooks.get("message_end")!({
+			type: "message_end",
+			message: { role: "assistant", provider: "test-provider", model: "strong", usage: { input: 300, cacheRead: 0, cacheWrite: 0, output: 60 } },
+		});
+		await fb.complete({ status: "success", summary: "fallback fixed it", detail: "done" });
+		await revFinal.beforeStart(notification(fb, revFinal));
+		await approve(revFinal, "approved fallback");
+		await fb.shutdown("quit");
+		await revFinal.shutdown("quit");
+		markReadyExited(run.session_dir, esc.fallback_instance_id);
+		markReadyExited(run.session_dir, reviewEntry.instance_id);
+
+		await f.service.statusWithCleanup(run.task_id);
+		const report = await f.service.report(run.task_id, undefined, true, buildMarkdownReport, f.cwd);
+		const buildReport = report.results.find(r => r.node_id === "build")!;
+		assert.ok(buildReport.ladder_history, `[${trigger}] expected ladder_history on escalated build`);
+		assert.ok(buildReport.ladder_history.attempts.some(a => a.fallback_persona === "fb-single"),
+			`[${trigger}] expected fallback attempt in ladder_history`);
+		if (trigger === "unreachable") {
+			assert.equal(buildReport.ladder_history.attempts[0]!.outcome, "unreachable");
+			assert.match(buildReport.ladder_history.attempts[0]!.next_reason ?? "", /persona fallback/);
+			assert.deepEqual(buildReport.ladder_history.usage_by_model, [
+				{ model: "test-provider/strong", input: 300, cache_read: 0, cache_write: 0, output: 60, attempts: 1 },
+			]);
+		} else {
+			assert.equal(buildReport.ladder_history.attempts.length, 3, `[${trigger}] expected 2 cheap + 1 fallback attempt`);
+			assert.match(buildReport.ladder_history.attempts[1]!.next_reason ?? "", /persona fallback/);
+			assert.deepEqual(buildReport.ladder_history.usage_by_model, [
+				{ model: "test-provider/cheap", input: 210, cache_read: 0, cache_write: 0, output: 45, attempts: 2 },
+				{ model: "test-provider/strong", input: 300, cache_read: 0, cache_write: 0, output: 60, attempts: 1 },
+			]);
+		}
+		const digest = formatReportDigest(report.results);
+		assert.match(digest, /fallback fb-single/);
+	}
+});
+
+test("r2 Finding 4: rejected single-model fallback attempt is reported as rejected (not success)", async t => {
+	const f = serviceFixture(t, ["builder-l", "reviewer", "fb-single"]);
+	writePersona(f.cwd, "builder-l", ["models: test-provider/cheap x1"]);
+	writePersona(f.cwd, "reviewer", ["model: test-provider/rev"]);
+	writePersona(f.cwd, "fb-single", ["model: test-provider/strong"]);
+
+	const run = await f.service.generate({
+		topology: "chain",
+		task: "r2 Finding 4 rejected single-model fallback",
+		project_cwd: f.cwd,
+		agents: [
+			{ node_id: "build", persona: "builder-l", sub_task: "build" },
+			{
+				node_id: "review",
+				persona: "reviewer",
+				sub_task: "review",
+				decision: { on_reject: "build", structured_review: true, on_exhausted: "needs_attention", fallback: { persona: "fb-single" } },
+			},
+		],
+	}, model);
+	const buildEntry = run.pane_manifest[0]!;
+	const reviewEntry = run.pane_manifest[1]!;
+
+	const b1 = workerFromConfig(t, join(run.session_dir, `${buildEntry.instance_id}.config.json`), makeModelOverrides("test-provider/cheap"));
+	const rev = workerFromConfig(t, join(run.session_dir, `${reviewEntry.instance_id}.config.json`), makeModelOverrides("test-provider/rev"));
+	await b1.start();
+	await rev.start();
+	await b1.beforeStart();
+	await b1.complete({ status: "failure", summary: "cheap failed" });
+	await b1.shutdown("quit");
+	markLeaseExited(f.cwd, run.session_dir, buildEntry.instance_id);
+	markReadyExited(run.session_dir, buildEntry.instance_id);
+	await advanceModelLadders(run);
+	await f.service.statusWithCleanup(run.task_id);
+
+	const esc = readEscalation(run.session_dir, run.task_id, run.review_plan!.loops[0]!)!;
+	const fb = workerFromConfig(t, join(run.session_dir, `${esc.fallback_instance_id}.config.json`), makeModelOverrides("test-provider/strong"));
+	await fb.start();
+	await fb.beforeStart(escalationFailureWake(run.session_dir, run.token, esc.trigger_instance_id!, `${esc.fallback_instance_id}.${esc.fallback_attempt}`, esc));
+	await fb.complete({ status: "success", summary: "fallback fixed after builder failures", detail: "done" });
+
+	await rev.beforeStart(notification(fb, rev));
+	await reject(rev, "fallback still broken");
+	await fb.shutdown("quit");
+	await rev.shutdown("quit");
+	markReadyExited(run.session_dir, esc.fallback_instance_id);
+	markReadyExited(run.session_dir, reviewEntry.instance_id);
+
+	const st = await f.service.statusWithCleanup(run.task_id);
+	const buildAgent = st.agents.find(a => a.node_id === "build")!;
+	const fbHistAtt = buildAgent.ladder_history?.attempts.find(a => a.fallback_persona === "fb-single")!;
+	assert.ok(fbHistAtt, "expected fallback attempt in ladder_history");
+	assert.equal(fbHistAtt.outcome, "rejected");
+	const report = await f.service.report(run.task_id, undefined, true, buildMarkdownReport, f.cwd);
+	const digest = formatReportDigest(report.results);
+	const md = readFileSync(report.report_md!, "utf8");
+	for (const text of [digest, md]) {
+		assert.match(text, /fallback fb-single, test-provider\/strong, .*\): rejected — fallback still broken/);
+		assert.doesNotMatch(text, /fallback fb-single, .*\): success/);
+	}
+});
+
+test("r2 #6: single-model builder falling back to a ladder persona keeps ladder_history, per-model usage, and live node badge", async t => {
+	const f = serviceFixture(t, ["builder-s", "reviewer", "fb-ladder"]);
+	writePersona(f.cwd, "builder-s", ["model: test-provider/cheap"]);
+	writePersona(f.cwd, "reviewer", ["model: test-provider/rev"]);
+	writePersona(f.cwd, "fb-ladder", ["models: test-provider/fb-a, test-provider/fb-b"]);
+
+	const run = await f.service.generate({
+		topology: "chain",
+		task: "r2 #6 single-model builder with fallback ladder",
+		project_cwd: f.cwd,
+		agents: [
+			{ node_id: "build", persona: "builder-s", sub_task: "build" },
+			{
+				node_id: "review",
+				persona: "reviewer",
+				sub_task: "review",
+				decision: { on_reject: "build", structured_review: true, max_revisions: 1, fallback: { persona: "fb-ladder" } },
+			},
+		],
+	}, model);
+	const buildEntry = run.pane_manifest[0]!;
+	const reviewEntry = run.pane_manifest[1]!;
+
+	const b = workerFromConfig(t, join(run.session_dir, `${buildEntry.instance_id}.config.json`), makeModelOverrides("test-provider/cheap"));
+	const rev = workerFromConfig(t, join(run.session_dir, `${reviewEntry.instance_id}.config.json`), makeModelOverrides("test-provider/rev"));
+	await b.start();
+	await rev.start();
+	await b.beforeStart();
+	await b.complete({ status: "success", summary: "single try 1" });
+	await rev.beforeStart(notification(b, rev));
+	await reject(rev, "reject 1");
+	await b.beforeStart(notification(rev, b));
+	await b.complete({ status: "success", summary: "single try 2" });
+	await rev.beforeStart(notification(b, rev));
+	await reject(rev, "reject 2");
+	await b.shutdown("quit");
+	markLeaseExited(f.cwd, run.session_dir, buildEntry.instance_id);
+	markReadyExited(run.session_dir, buildEntry.instance_id);
+	await f.service.statusWithCleanup(run.task_id);
+
+	const esc = readEscalation(run.session_dir, run.task_id, run.review_plan!.loops[0]!)!;
+	const fb = workerFromConfig(t, join(run.session_dir, `${esc.fallback_instance_id}.config.json`), makeModelOverrides("test-provider/fb-a"));
+	await fb.start();
+	await fb.beforeStart(fallbackRejectionWake(run.token, reviewEntry.instance_id, `${esc.fallback_instance_id}.${esc.fallback_attempt}`, esc, run.session_dir));
+	fb.hooks.get("message_end")!({
+		type: "message_end",
+		message: { role: "assistant", provider: "test-provider", model: "fb-a", usage: { input: 200, cacheRead: 0, cacheWrite: 0, output: 40 } },
+	});
+	await fb.complete({ status: "success", summary: "fb-a fixed it", detail: "done" });
+	await rev.beforeStart(notification(fb, rev));
+	await approve(rev, "approved fb-a");
+	await fb.shutdown("quit");
+	await rev.shutdown("quit");
+	markReadyExited(run.session_dir, esc.fallback_instance_id);
+	markReadyExited(run.session_dir, reviewEntry.instance_id);
+
+	const st = await f.service.statusWithCleanup(run.task_id);
+	const buildAgent = st.agents.find(a => a.node_id === "build")!;
+	assert.equal(buildAgent.current_model, "test-provider/fb-a");
+	assert.equal(buildAgent.ladder_rung, 1);
+	assert.equal(buildAgent.ladder_total_rungs, 2);
+	assert.ok(buildAgent.ladder_history, "expected ladder_history for single-model builder with fallback ladder");
+	assert.equal(buildAgent.ladder_history.attempts.length, 3, "expected 2 single-model builder attempts + 1 fallback attempt");
+	assert.equal(buildAgent.ladder_history.attempts[0]!.outcome, "rejected", "attempt 1 must be marked rejected");
+	assert.match(buildAgent.ladder_history.attempts[0]!.reason ?? "", /reject 1/);
+	assert.equal(buildAgent.ladder_history.attempts[1]!.outcome, "rejected", "attempt 2 must be marked rejected");
+	assert.match(buildAgent.ladder_history.attempts[1]!.reason ?? "", /reject 2/);
+	assert.ok(buildAgent.ladder_history.attempts.some(a => a.fallback_persona === "fb-ladder"));
+	assert.deepEqual(buildAgent.ladder_history.usage_by_model, [
+		{ model: "test-provider/fb-a", input: 200, cache_read: 0, cache_write: 0, output: 40, attempts: 1 },
+	]);
+	const report = await f.service.report(run.task_id, undefined, true, buildMarkdownReport, f.cwd);
+	const digest = formatReportDigest(report.results);
+	const md = readFileSync(report.report_md!, "utf8");
+	for (const text of [digest, md]) {
+		assert.match(text, /Attempt 1 \(test-provider\/cheap, .*\): rejected — reject 1/);
+		assert.match(text, /Attempt 2 \(test-provider\/cheap, .*\): rejected — reject 2/);
+		assert.doesNotMatch(text, /Attempt 1 \(test-provider\/cheap, .*\): success/);
+	}
+});
+
+test("r3 Finding 1: fallback ladder ending partial then unreachable waits for allow_partial review and settles cleanly on approve and reject", async t => {
+	for (const action of ["approve", "reject"] as const) {
+		const f = serviceFixture(t, ["builder-l", "reviewer", "fb-ladder"]);
+		writePersona(f.cwd, "builder-l", ["models: test-provider/cheap x1"]);
+		writePersona(f.cwd, "reviewer", ["model: test-provider/rev"]);
+		writePersona(f.cwd, "fb-ladder", ["models: test-provider/fb-a, test-provider/fb-b"]);
+
+		const run = await f.service.generate({
+			topology: "chain",
+			task: `r3 Finding 1 fallback partial unreachable (${action})`,
+			project_cwd: f.cwd,
+			agents: [
+				{ node_id: "build", persona: "builder-l", sub_task: "build" },
+				{
+					node_id: "review",
+					persona: "reviewer",
+					dependency_policy: "allow_partial",
+					sub_task: "review",
+					decision: { on_reject: "build", structured_review: true, on_exhausted: "needs_attention", fallback: { persona: "fb-ladder" } },
+				},
+			],
+		}, model);
+		const buildEntry = run.pane_manifest[0]!;
+		const reviewEntry = run.pane_manifest[1]!;
+
+		const b1 = workerFromConfig(t, join(run.session_dir, `${buildEntry.instance_id}.config.json`), makeModelOverrides("test-provider/cheap"));
+		const rev = workerFromConfig(t, join(run.session_dir, `${reviewEntry.instance_id}.config.json`), makeModelOverrides("test-provider/rev"));
+		await b1.start();
+		await rev.start();
+		await b1.beforeStart();
+		await b1.complete({ status: "failure", summary: "cheap failed" });
+		await b1.shutdown("quit");
+		markLeaseExited(f.cwd, run.session_dir, buildEntry.instance_id);
+		markReadyExited(run.session_dir, buildEntry.instance_id);
+		await advanceModelLadders(run);
+		await f.service.statusWithCleanup(run.task_id);
+
+		const esc = readEscalation(run.session_dir, run.task_id, run.review_plan!.loops[0]!)!;
+		// Fallback attempt 1 (fb-a): partial.
+		const fb1 = workerFromConfig(t, join(run.session_dir, `${esc.fallback_instance_id}.config.json`), makeModelOverrides("test-provider/fb-a"));
+		await fb1.start();
+		await fb1.beforeStart(escalationFailureWake(run.session_dir, run.token, esc.trigger_instance_id!, `${esc.fallback_instance_id}.${esc.fallback_attempt}`, esc));
+		await fb1.complete({ status: "partial", summary: "fb-a partial work", detail: "usable subset" });
+		const fb1Prog = join(run.session_dir, `${esc.fallback_instance_id}.progress.json`);
+		if (existsSync(fb1Prog)) atomicJson(fb1Prog, { ...readJson<Record<string, unknown>>(fb1Prog), state: "failed" });
+		await fb1.shutdown("quit");
+		markLeaseExited(f.cwd, run.session_dir, esc.fallback_instance_id);
+		markReadyExited(run.session_dir, esc.fallback_instance_id);
+		await advanceModelLadders(run);
+		await f.service.statusWithCleanup(run.task_id);
+
+		// Fallback attempt 2 (fb-b): unreachable.
+		const s1 = readNodeSuccessions(run.session_dir, run.task_id, esc.fallback_instance_id)[0]!;
+		assert.equal(s1.successor_model, "test-provider/fb-b");
+		const fb2 = workerFromConfig(t, join(run.session_dir, `${s1.successor_instance_id}.config.json`), makeModelOverrides("test-provider/fb-b"));
+		await fb2.start();
+		await fb2.beforeStart(successionWake(run.session_dir, run.token, esc.fallback_instance_id, s1.successor_attempt_id, s1));
+		await fb2.hooks.get("agent_end")!({ messages: [{ role: "assistant", stopReason: "error", errorMessage: "Connection error.: connect ECONNREFUSED 127.0.0.1:1234" }] });
+		await fb2.hooks.get("agent_settled")!({ aborted: false });
+		const fb2Prog = join(run.session_dir, `${s1.successor_instance_id}.progress.json`);
+		if (existsSync(fb2Prog)) atomicJson(fb2Prog, { ...readJson<Record<string, unknown>>(fb2Prog), state: "failed" });
+		await fb2.shutdown("quit");
+		markLeaseExited(f.cwd, run.session_dir, s1.successor_instance_id);
+		markReadyExited(run.session_dir, s1.successor_instance_id);
+		await advanceModelLadders(run);
+
+		// While waiting for allow_partial review, build shows waiting on fb-a's rung with no outage error.
+		const stWait = await f.service.statusWithCleanup(run.task_id);
+		const buildWait = stWait.agents.find(a => a.node_id === "build")!;
+		assert.equal(buildWait.execution, "waiting", `[${action}] expected waiting while partial awaits review`);
+		assert.match(buildWait.execution_reason ?? "", /waiting for review of partial result/);
+		assert.equal(buildWait.current_model, "test-provider/fb-a");
+		assert.equal(buildWait.ladder_rung, 1);
+		assert.equal(buildWait.error, undefined);
+
+		const offerPath = handoffOfferPath(run.session_dir, `${reviewEntry.instance_id}.1`, esc.fallback_instance_id);
+		assert.equal(existsSync(offerPath), true, `[${action}] expected review offer for fallback partial`);
+		const offer = readJson<{ handoff_id: string; input_digest: string }>(offerPath);
+		await rev.beforeStart({
+			systemPrompt: "BASE",
+			messageType: "custom",
+			message: {
+				customType: "coms-inbound",
+				details: { sender_session: `session-${esc.fallback_instance_id}` },
+				content: [
+					`bootstrap-handoff:${run.token}:${esc.fallback_instance_id}`,
+					`handoff-id: ${offer.handoff_id}`,
+					`input-digest: ${offer.input_digest}`,
+					`destination: ${reviewEntry.instance_id}.1`,
+				].join("\n"),
+			},
+		});
+		if (action === "approve") {
+			await approve(rev, "approved fallback partial");
+		} else {
+			await reject(rev, "rejected fallback partial");
+		}
+		await rev.shutdown("quit");
+		markReadyExited(run.session_dir, reviewEntry.instance_id);
+
+		const stDone = await f.service.statusWithCleanup(run.task_id);
+		const buildDone = stDone.agents.find(a => a.node_id === "build")!;
+		assert.equal(buildDone.current_model, "test-provider/fb-a", `[${action}] model must come from final record (fb-a)`);
+		assert.equal(buildDone.ladder_rung, 1, `[${action}] rung must come from final record (1)`);
+		assert.equal(buildDone.ladder_total_rungs, 2);
+		assert.equal(stDone.pending.includes("build"), false, `[${action}] build must not stay pending`);
+		const fbFinal = readLadderFinal(run.session_dir, run.task_id, esc.fallback_instance_id)!;
+		assert.equal(fbFinal.last_key, `${esc.fallback_instance_id}.${esc.fallback_attempt}`);
+		if (action === "approve") {
+			assert.equal(buildDone.execution, "succeeded");
+			assert.equal(fbFinal.final_outcome, "success");
+			assert.equal(stDone.outcome.state, "succeeded");
+			assert.equal(stDone.escalation?.phase, "completed");
+		} else {
+			assert.equal(buildDone.execution, "needs_attention");
+			assert.equal(fbFinal.final_outcome, "exhausted");
+			assert.equal(stDone.outcome.state, "needs_attention");
+			assert.equal(stDone.outcome.terminal, true, "exhausted fallback ladder must be terminal");
+		}
+		const report = await f.service.report(run.task_id);
+		assert.ok(report.results.some(r => r.node_id === "build"), `[${action}] report must be produced`);
+	}
+});
+
+test("r4 Finding 1 & #2: rejected single-model fallback preserves build succeeded and terminal; exhausted fallback ladder and exhausted ladder builder are terminal", async t => {
+	// (a) Single-model builder + single-model fallback (no ladders at all), both on_exhausted values.
+	for (const onExhausted of ["needs_attention", "failed"] as const) {
+		const f = serviceFixture(t, ["builder-s", "reviewer", "fb-s"]);
+		writePersona(f.cwd, "builder-s", ["model: test-provider/cheap"]);
+		writePersona(f.cwd, "reviewer", ["model: test-provider/rev"]);
+		writePersona(f.cwd, "fb-s", ["model: test-provider/strong"]);
+
+		const run = await f.service.generate({
+			topology: "chain",
+			task: `r4 single-model fallback (${onExhausted})`,
+			project_cwd: f.cwd,
+			agents: [
+				{ node_id: "build", persona: "builder-s", sub_task: "build" },
+				{
+					node_id: "review",
+					persona: "reviewer",
+					sub_task: "review",
+					decision: { on_reject: "build", structured_review: true, max_revisions: 1, on_exhausted: onExhausted, fallback: { persona: "fb-s" } },
+				},
+			],
+		}, model);
+		const bEntry = run.pane_manifest[0]!;
+		const rEntry = run.pane_manifest[1]!;
+		const b = workerFromConfig(t, join(run.session_dir, `${bEntry.instance_id}.config.json`), makeModelOverrides("test-provider/cheap"));
+		const rev = workerFromConfig(t, join(run.session_dir, `${rEntry.instance_id}.config.json`), makeModelOverrides("test-provider/rev"));
+		await b.start();
+		await rev.start();
+		await b.beforeStart();
+		await b.complete({ status: "success", summary: "try 1" });
+		await rev.beforeStart(notification(b, rev));
+		await reject(rev, "reject 1");
+		await b.beforeStart(notification(rev, b));
+		await b.complete({ status: "success", summary: "try 2" });
+		await rev.beforeStart(notification(b, rev));
+		await reject(rev, "reject 2");
+		await b.shutdown("quit");
+		markLeaseExited(f.cwd, run.session_dir, bEntry.instance_id);
+		markReadyExited(run.session_dir, bEntry.instance_id);
+		await f.service.statusWithCleanup(run.task_id);
+
+		const esc = readEscalation(run.session_dir, run.task_id, run.review_plan!.loops[0]!)!;
+		const fb = workerFromConfig(t, join(run.session_dir, `${esc.fallback_instance_id}.config.json`), makeModelOverrides("test-provider/strong"));
+		await fb.start();
+		await fb.beforeStart(fallbackRejectionWake(run.token, rEntry.instance_id, `${esc.fallback_instance_id}.${esc.fallback_attempt}`, esc, run.session_dir));
+		await fb.complete({ status: "success", summary: "fb try", detail: "done" });
+		await rev.beforeStart(notification(fb, rev));
+		await reject(rev, "reject fb");
+		await fb.shutdown("quit");
+		await rev.shutdown("quit");
+		markReadyExited(run.session_dir, esc.fallback_instance_id);
+		markReadyExited(run.session_dir, rEntry.instance_id);
+
+		const st = await f.service.statusWithCleanup(run.task_id);
+		assert.equal(st.agents.find(a => a.node_id === "build")?.execution, "succeeded", `single-model fallback (${onExhausted}): build must stay succeeded`);
+		assert.equal(st.outcome.state, onExhausted, `single-model fallback (${onExhausted}): unexpected outcome state`);
+		assert.equal(st.outcome.terminal, true, `single-model fallback (${onExhausted}): run must be terminal`);
+	}
+
+	// (b) One-rung fallback ladder, both on_exhausted values.
+	for (const onExhausted of ["needs_attention", "failed"] as const) {
+		const f = serviceFixture(t, ["builder-s", "reviewer", "fb-l"]);
+		writePersona(f.cwd, "builder-s", ["model: test-provider/cheap"]);
+		writePersona(f.cwd, "reviewer", ["model: test-provider/rev"]);
+		writePersona(f.cwd, "fb-l", ["models: test-provider/strong"]);
+
+		const run = await f.service.generate({
+			topology: "chain",
+			task: `r4 fallback ladder (${onExhausted})`,
+			project_cwd: f.cwd,
+			agents: [
+				{ node_id: "build", persona: "builder-s", sub_task: "build" },
+				{
+					node_id: "review",
+					persona: "reviewer",
+					sub_task: "review",
+					decision: { on_reject: "build", structured_review: true, max_revisions: 1, on_exhausted: onExhausted, fallback: { persona: "fb-l" } },
+				},
+			],
+		}, model);
+		const bEntry = run.pane_manifest[0]!;
+		const rEntry = run.pane_manifest[1]!;
+		const b = workerFromConfig(t, join(run.session_dir, `${bEntry.instance_id}.config.json`), makeModelOverrides("test-provider/cheap"));
+		const rev = workerFromConfig(t, join(run.session_dir, `${rEntry.instance_id}.config.json`), makeModelOverrides("test-provider/rev"));
+		await b.start();
+		await rev.start();
+		await b.beforeStart();
+		await b.complete({ status: "success", summary: "try 1" });
+		await rev.beforeStart(notification(b, rev));
+		await reject(rev, "reject 1");
+		await b.beforeStart(notification(rev, b));
+		await b.complete({ status: "success", summary: "try 2" });
+		await rev.beforeStart(notification(b, rev));
+		await reject(rev, "reject 2");
+		await b.shutdown("quit");
+		markLeaseExited(f.cwd, run.session_dir, bEntry.instance_id);
+		markReadyExited(run.session_dir, bEntry.instance_id);
+		await f.service.statusWithCleanup(run.task_id);
+
+		const esc = readEscalation(run.session_dir, run.task_id, run.review_plan!.loops[0]!)!;
+		const fb = workerFromConfig(t, join(run.session_dir, `${esc.fallback_instance_id}.config.json`), makeModelOverrides("test-provider/strong"));
+		await fb.start();
+		await fb.beforeStart(fallbackRejectionWake(run.token, rEntry.instance_id, `${esc.fallback_instance_id}.${esc.fallback_attempt}`, esc, run.session_dir));
+		await fb.complete({ status: "success", summary: "fb try", detail: "done" });
+		await rev.beforeStart(notification(fb, rev));
+		await reject(rev, "reject fb");
+		await fb.shutdown("quit");
+		await rev.shutdown("quit");
+		markReadyExited(run.session_dir, esc.fallback_instance_id);
+		markReadyExited(run.session_dir, rEntry.instance_id);
+
+		const st = await f.service.statusWithCleanup(run.task_id);
+		assert.equal(st.agents.find(a => a.node_id === "build")?.execution, onExhausted, `fallback ladder (${onExhausted}): build state`);
+		assert.equal(st.outcome.state, onExhausted, `fallback ladder (${onExhausted}): outcome state`);
+		assert.equal(st.outcome.terminal, true, `fallback ladder (${onExhausted}): run must be terminal`);
+	}
+
+	// (c) Exhausted ladder builder (no fallback), on_exhausted: needs_attention -> terminal: true (r4 #2).
+	{
+		const f = serviceFixture(t, ["builder-l", "reviewer"]);
+		writePersona(f.cwd, "builder-l", ["models: test-provider/cheap x1"]);
+		writePersona(f.cwd, "reviewer", ["model: test-provider/rev"]);
+
+		const run = await f.service.generate({
+			topology: "chain",
+			task: "r4 #2 exhausted ladder builder terminal",
+			project_cwd: f.cwd,
+			agents: [
+				{ node_id: "build", persona: "builder-l", sub_task: "build" },
+				{
+					node_id: "review",
+					persona: "reviewer",
+					sub_task: "review",
+					decision: { on_reject: "build", on_exhausted: "needs_attention" },
+				},
+			],
+		}, model);
+		const bEntry = run.pane_manifest[0]!;
+		const rEntry = run.pane_manifest[1]!;
+		const b = workerFromConfig(t, join(run.session_dir, `${bEntry.instance_id}.config.json`), makeModelOverrides("test-provider/cheap"));
+		const rev = workerFromConfig(t, join(run.session_dir, `${rEntry.instance_id}.config.json`), makeModelOverrides("test-provider/rev"));
+		await b.start();
+		await rev.start();
+		await b.beforeStart();
+		await b.complete({ status: "success", summary: "try 1" });
+		await rev.beforeStart(notification(b, rev));
+		await rev.complete({ status: "success", summary: "reject 1", outputs: { verdict: "changes_requested" } });
+		await b.shutdown("quit");
+		await rev.shutdown("quit");
+		markReadyExited(run.session_dir, bEntry.instance_id);
+		markReadyExited(run.session_dir, rEntry.instance_id);
+
+		const st = await f.service.statusWithCleanup(run.task_id);
+		assert.equal(st.agents.find(a => a.node_id === "build")?.execution, "needs_attention");
+		assert.equal(st.agents.find(a => a.node_id === "review")?.execution, "needs_attention");
+		assert.equal(st.outcome.state, "needs_attention");
+		assert.equal(st.outcome.terminal, true, "exhausted ladder builder must be terminal");
 	}
 });

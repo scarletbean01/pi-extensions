@@ -96,6 +96,14 @@ function liveGraph({ manifest, agents, outcome, pending, worker_errors, delivery
 					maxAttempts: agent.attempt_limit,
 					...(isDecision && agent.last_verdict ? { lastVerdict: agent.last_verdict } : {}),
 				} } : {}),
+				...(agent.current_model && agent.ladder_total_rungs ? { ladder: {
+					model: agent.current_model,
+					try: agent.ladder_try ?? 1,
+					rungTries: agent.ladder_rung_tries ?? 1,
+					rung: agent.ladder_rung ?? 1,
+					totalRungs: agent.ladder_total_rungs,
+					...(agent.waiting_for_next_agent ? { waitingForNextAgent: true } : {}),
+				} } : {}),
 			};
 		}),
 	};

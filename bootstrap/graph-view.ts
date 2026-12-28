@@ -27,6 +27,15 @@ export interface GraphLoopInfo {
 	lastVerdict?: string;
 }
 
+export interface GraphLadderInfo {
+	model: string;
+	try: number;
+	rungTries: number;
+	rung: number;
+	totalRungs: number;
+	waitingForNextAgent?: boolean;
+}
+
 export interface GraphViewNode {
 	id: string;
 	label?: string;
@@ -38,6 +47,7 @@ export interface GraphViewNode {
 	consumedSteering?: number;
 	elapsedMs?: number;
 	loop?: GraphLoopInfo;
+	ladder?: GraphLadderInfo;
 	edgeStates?: Record<string, GraphEdgeState>;
 }
 
@@ -302,10 +312,27 @@ function disambiguatedColFloor(col: GraphViewNode[], allLabels: string[], useCol
 	return full;
 }
 
-function formatLoopAnnotation(node: GraphViewNode, useColors: boolean, theme?: GraphTheme, includeVerdict = true): string | undefined {
-	if (!node.loop) return undefined;
-	const verdict = includeVerdict && node.loop.lastVerdict ? ` (${node.loop.lastVerdict})` : "";
-	return colorize(theme, useColors, "dim", `↺ ${node.loop.attempt}/${node.loop.maxAttempts}${verdict}`);
+function formatLadderText(node: GraphViewNode): string | undefined {
+	if (!node.ladder) return undefined;
+	return `${node.ladder.model} ${node.ladder.try}/${node.ladder.rungTries} · rung ${node.ladder.rung}/${node.ladder.totalRungs}`;
+}
+
+function formatLoopAnnotation(
+	node: GraphViewNode,
+	useColors: boolean,
+	theme?: GraphTheme,
+	includeVerdict = true,
+	includeLadder = true,
+): string | undefined {
+	const loopText = node.loop
+		? `↺ ${node.loop.attempt}/${node.loop.maxAttempts}${includeVerdict && node.loop.lastVerdict ? ` (${node.loop.lastVerdict})` : ""}`
+		: undefined;
+	const ladderText = includeLadder ? formatLadderText(node) : undefined;
+	if (!loopText && !ladderText) return undefined;
+	if (loopText && ladderText) {
+		return colorize(theme, useColors, "dim", `${loopText}  [${ladderText}]`);
+	}
+	return colorize(theme, useColors, "dim", loopText ?? ladderText!);
 }
 
 function sortByBarycenter<N extends { id: string }>(
@@ -597,6 +624,7 @@ function classifyGapComponents(edges: GapEdge[]): GapComponent[] {
 
 interface HorizontalCompactOptions {
 	droppedVerdicts?: Set<string>;
+	droppedLadders?: boolean;
 	compactGaps?: boolean;
 	colMaxWidths?: number[];
 }
@@ -691,10 +719,11 @@ function renderHorizontalDense(
 
 	const compactGaps = options.compactGaps === true;
 	const droppedVerdicts = options.droppedVerdicts;
+	const droppedLadders = options.droppedLadders === true;
 	const colMaxWidths = options.colMaxWidths;
 	const annotationAt = (l: number, r: number) => {
 		const node = levels[l][r];
-		return node && formatLoopAnnotation(node, useColors, theme, !droppedVerdicts?.has(node.id));
+		return node && formatLoopAnnotation(node, useColors, theme, !droppedVerdicts?.has(node.id), !droppedLadders);
 	};
 
 	const numCols = levels.length;
@@ -1486,6 +1515,7 @@ function prepareExtendedGrid(
 	useColors: boolean,
 	theme: GraphTheme | undefined,
 	compactGaps: boolean,
+	includeLadders = true,
 ): PreparedExtendedGrid | null {
 	const { levels, levelOf, outbound } = layout;
 	const numCols = levels.length;
@@ -1540,7 +1570,7 @@ function prepareExtendedGrid(
 
 	const gapWidths = gapPlans.map(p => p.width);
 	const hasAnnotationRow = Array.from({ length: numRows }, (_, r) =>
-		gridNodeAt.some(col => Boolean(col[r]?.realNode?.loop)),
+		gridNodeAt.some(col => Boolean(col[r]?.realNode?.loop || (includeLadders && col[r]?.realNode?.ladder))),
 	);
 	const globalSpacersAfterRow = Array.from({ length: Math.max(0, numRows - 1) }, (_, r) =>
 		Math.max(0, ...gapPlans.map(p => p.spacersAfterRow[r] ?? 0)),
@@ -1599,10 +1629,11 @@ function assembleExtendedLines(
 		renderedGaps,
 	} = prepared;
 	const droppedVerdicts = options.droppedVerdicts;
+	const droppedLadders = options.droppedLadders === true;
 	const colMaxWidths = options.colMaxWidths;
 	const annotationAt = (l: number, r: number) => {
 		const node = gridNodeAt[l][r]?.realNode;
-		return node && formatLoopAnnotation(node, useColors, theme, !droppedVerdicts?.has(node.id));
+		return node && formatLoopAnnotation(node, useColors, theme, !droppedVerdicts?.has(node.id), !droppedLadders);
 	};
 
 	const colWidths = layout.levels.map((col, l) =>
@@ -1710,10 +1741,14 @@ const MIN_VERTICAL_COMPACT_LABEL_CHARS = 9;
 
 function formatVerticalNode(node: GraphViewNode, maxBudget: number, useColors: boolean, theme?: GraphTheme): string {
 	const { glyph, text, full } = formatNodeParts(node, useColors, theme);
-	const fullLoop = formatLoopAnnotation(node, useColors, theme, true);
+	const fullLoopWithLadder = formatLoopAnnotation(node, useColors, theme, true, true);
+	if (fullLoopWithLadder && node.ladder && visibleLength(`${full} ${fullLoopWithLadder}`) <= maxBudget) {
+		return `${full} ${fullLoopWithLadder}`;
+	}
+	const fullLoop = formatLoopAnnotation(node, useColors, theme, true, false);
 	if (fullLoop && visibleLength(`${full} ${fullLoop}`) <= maxBudget) return `${full} ${fullLoop}`;
 
-	const compactLoop = formatLoopAnnotation(node, useColors, theme, false);
+	const compactLoop = formatLoopAnnotation(node, useColors, theme, false, false);
 	const loopSuffix = compactLoop ? ` ${compactLoop}` : "";
 	if (visibleLength(`${full}${loopSuffix}`) <= maxBudget) return `${full}${loopSuffix}`;
 
@@ -2116,6 +2151,7 @@ export function renderGraphWithLines(model: GraphViewModel, width: number, theme
 
 	const verdictDropOrder = orderVerdictNodesForDrop(layout);
 	const allDroppedVerdicts = new Set(verdictDropOrder);
+	const hasAnyLadder = layout.levels.some(col => col.some(n => n.ladder !== undefined));
 	const allLabels = [...new Set(layout.levels.flat().map(n => n.label ?? n.id))];
 	const fullColWidths = layout.levels.map(col => Math.max(0, ...col.map(n => visibleLength(formatNodeText(n, useColors, theme)))));
 	const floorColWidths = layout.levels.map(col => disambiguatedColFloor(col, allLabels, useColors, theme));
@@ -2138,15 +2174,25 @@ export function renderGraphWithLines(model: GraphViewModel, width: number, theme
 
 	const tryDenseWithCompaction = (): BodyLine[] | null | "unsupported" => {
 		if (minNormalWidth <= safeWidth) {
-			// Tier (a): full labels & full verdicts (kept unchecked for base tier-(a) byte identity)
+			// Tier (a): full labels, full verdicts & full ladder details (kept unchecked for base tier-(a) byte identity)
 			const tierA = renderHorizontalDense(layout, safeWidth, isLive, useColors, theme);
 			if (tierA === "unsupported") return "unsupported";
 			if (tierA) return tierA;
+
+			// Tier (a2): drop ladder details before verdicts, gaps, or node names.
+			if (hasAnyLadder) {
+				const tierA2 = renderHorizontalDense(layout, safeWidth, isLive, useColors, theme, {
+					droppedLadders: true,
+				});
+				if (tierA2 === "unsupported") return "unsupported";
+				if (tierA2) return tierA2;
+			}
 
 			// Tier (b): progressive verdict dropping (least important / longest first)
 			for (let i = 1; i <= verdictDropOrder.length; i++) {
 				const res = renderHorizontalDense(layout, safeWidth, isLive, useColors, theme, {
 					droppedVerdicts: new Set(verdictDropOrder.slice(0, i)),
+					...(hasAnyLadder ? { droppedLadders: true } : {}),
 				});
 				if (res === "unsupported") return "unsupported";
 				if (res) {
@@ -2162,6 +2208,7 @@ export function renderGraphWithLines(model: GraphViewModel, width: number, theme
 		// Tier (c): narrow gaps
 		const tierC = renderHorizontalDense(layout, safeWidth, isLive, useColors, theme, {
 			droppedVerdicts: allDroppedVerdicts,
+			...(hasAnyLadder ? { droppedLadders: true } : {}),
 			compactGaps: true,
 		});
 		if (tierC === "unsupported") return "unsupported";
@@ -2173,6 +2220,7 @@ export function renderGraphWithLines(model: GraphViewModel, width: number, theme
 		const tierD = fitHorizontalProportionally(fullColWidths, floorColWidths, colMaxWidths => {
 			const res = renderHorizontalDense(layout, safeWidth, isLive, useColors, theme, {
 				droppedVerdicts: allDroppedVerdicts,
+				...(hasAnyLadder ? { droppedLadders: true } : {}),
 				compactGaps: true,
 				colMaxWidths,
 			});
@@ -2187,15 +2235,25 @@ export function renderGraphWithLines(model: GraphViewModel, width: number, theme
 
 		let fit: BodyLine[] | null = null;
 		if (minNormalWidth <= safeWidth) {
-			const prepNormal = prepareExtendedGrid(layout, isLive, useColors, theme, false);
+			const prepNormal = prepareExtendedGrid(layout, isLive, useColors, theme, false, true);
 			if (!prepNormal) return null;
 			// Tier (a)
 			fit = assembleExtendedLines(layout, prepNormal, safeWidth, isLive, useColors, theme);
+			const prepNoLadders = !fit && hasAnyLadder
+				? prepareExtendedGrid(layout, isLive, useColors, theme, false, false)
+				: prepNormal;
+			// Tier (a2): drop ladder details before verdicts, gaps, or node names.
+			if (!fit && hasAnyLadder && prepNoLadders) {
+				fit = assembleExtendedLines(layout, prepNoLadders, safeWidth, isLive, useColors, theme, {
+					droppedLadders: true,
+				});
+			}
 			// Tier (b)
-			if (!fit) {
+			if (!fit && prepNoLadders) {
 				for (let i = 1; i <= verdictDropOrder.length; i++) {
-					fit = assembleExtendedLines(layout, prepNormal, safeWidth, isLive, useColors, theme, {
+					fit = assembleExtendedLines(layout, prepNoLadders, safeWidth, isLive, useColors, theme, {
 						droppedVerdicts: new Set(verdictDropOrder.slice(0, i)),
+						...(hasAnyLadder ? { droppedLadders: true } : {}),
 					});
 					if (fit) break;
 				}
@@ -2203,17 +2261,19 @@ export function renderGraphWithLines(model: GraphViewModel, width: number, theme
 		}
 
 		if (!fit && allowGapAndLabelCompaction) {
-			const prepCompact = prepareExtendedGrid(layout, isLive, useColors, theme, true);
+			const prepCompact = prepareExtendedGrid(layout, isLive, useColors, theme, true, !hasAnyLadder);
 			if (prepCompact) {
 				// Tier (c)
 				fit = assembleExtendedLines(layout, prepCompact, safeWidth, isLive, useColors, theme, {
 					droppedVerdicts: allDroppedVerdicts,
+					...(hasAnyLadder ? { droppedLadders: true } : {}),
 				});
 				// Tier (d)
 				if (!fit && canTruncateAnyCol) {
 					fit = fitHorizontalProportionally(fullColWidths, floorColWidths, colMaxWidths =>
 						assembleExtendedLines(layout, prepCompact, safeWidth, isLive, useColors, theme, {
 							droppedVerdicts: allDroppedVerdicts,
+							...(hasAnyLadder ? { droppedLadders: true } : {}),
 							colMaxWidths,
 						}),
 					);

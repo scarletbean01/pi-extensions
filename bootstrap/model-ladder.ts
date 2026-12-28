@@ -4,6 +4,7 @@
  */
 import type { ModelFailureCause } from "./model-failure.ts";
 import type { ResolvedModelRung } from "./model-utils.ts";
+import type { CompletionUsageState } from "./usage.ts";
 
 export type LadderAttemptOutcome =
 	| "successful"
@@ -30,6 +31,8 @@ export interface LadderAttemptRecord {
 	model_failure_cause?: ModelFailureCause;
 	/** Review attempt number that judged this builder attempt (when in a review loop). */
 	review_attempt?: number;
+	/** Token usage recorded for this attempt (absent when no result was recorded). */
+	usage?: CompletionUsageState;
 }
 
 export interface LadderOutcomeInput {
@@ -72,6 +75,10 @@ export type LadderNextStep =
 		reason: string;
 		capped_by?: string;
 		last_partial_stands?: boolean;
+		/** Instance ID of the attempt whose result stands (when earlier than the last attempt). */
+		standing_instance_id?: string;
+		/** Attempt ID of the attempt whose result stands (when earlier than the last attempt). */
+		standing_attempt_id?: string;
 		ended_unreachable?: boolean;
 		unreachable_models?: string[];
 	}
@@ -283,6 +290,30 @@ export function decideLadderStep(ctx: LadderContext): LadderNextStep {
 	const skippedNote = unreachableModels.length > 0
 		? ` (skipped as unreachable: ${unreachableModels.join(", ")})`
 		: "";
+	let lastCountedTry: LadderAttemptRecord | undefined;
+	for (let i = attempts.length - 1; i >= 0; i--) {
+		const att = attempts[i]!;
+		if (att.outcome !== "unreachable" && att.outcome !== "not_counted") {
+			lastCountedTry = att;
+			break;
+		}
+	}
+	if (
+		in_review_loop &&
+		last.outcome === "unreachable" &&
+		lastCountedTry?.status === "partial" &&
+		lastCountedTry.review_attempt !== undefined &&
+		lastCountedTry.outcome === "successful"
+	) {
+		return {
+			action: "finished",
+			final_outcome: "success",
+			standing_instance_id: lastCountedTry.instance_id,
+			standing_attempt_id: lastCountedTry.attempt_id,
+			...(unreachableModels.length > 0 ? { unreachable_models: unreachableModels } : {}),
+			reason: lastCountedTry.reason ?? `Approved on ${lastCountedTry.model} (attempt ${lastCountedTry.attempt})${skippedNote}`,
+		};
+	}
 	const nextSlot = findNextAvailableRung(ladder, usedByRung, skipped);
 	if (nextSlot) {
 		// In a review loop, a rejection with tries remaining on the same rung continues in session.
@@ -357,6 +388,31 @@ export function decideLadderStep(ctx: LadderContext): LadderNextStep {
 			...(unreachableModels.length > 0 ? { unreachable_models: unreachableModels } : {}),
 			reason: `Model ladder exhausted on last try with partial result on ${last.model} (attempt ${last.attempt})${skippedNote}; partial result stands: ${describeFailureReason(last)}`,
 		};
+	}
+	if (endedUnreachable) {
+		if (lastCountedTry?.status === "partial" && lastCountedTry.outcome !== "rejected") {
+			return {
+				action: "finished",
+				final_outcome: "partial",
+				last_partial_stands: true,
+				standing_instance_id: lastCountedTry.instance_id,
+				standing_attempt_id: lastCountedTry.attempt_id,
+				ended_unreachable: true,
+				...(unreachableModels.length > 0 ? { unreachable_models: unreachableModels } : {}),
+				reason: `Model ladder ended after ${attempts.length} attempt(s) across ${ladder.length} rung(s); remaining model(s) unreachable (${unreachableModels.join(", ")}); last try partial result on ${lastCountedTry.model} (attempt ${lastCountedTry.attempt}) stands: ${describeFailureReason(lastCountedTry)}`,
+			};
+		}
+		if (lastCountedTry?.status === "partial" && lastCountedTry.outcome === "rejected" && lastCountedTry.review_attempt !== undefined) {
+			return {
+				action: "finished",
+				final_outcome: "failure",
+				standing_instance_id: lastCountedTry.instance_id,
+				standing_attempt_id: lastCountedTry.attempt_id,
+				ended_unreachable: true,
+				...(unreachableModels.length > 0 ? { unreachable_models: unreachableModels } : {}),
+				reason: `Model ladder ended after ${attempts.length} attempt(s) across ${ladder.length} rung(s); remaining model(s) unreachable (${unreachableModels.join(", ")}): ${describeFailureReason(lastCountedTry)}`,
+			};
+		}
 	}
 	return {
 		action: "finished",
@@ -437,4 +493,171 @@ export function formatLadderAttemptHistory(attempts: readonly LadderAttemptRecor
 		...lines,
 		"Earlier changes remain in the checkout and may be rewritten.",
 	].join("\n");
+}
+
+export interface ReportLadderAttempt {
+	attempt: number;
+	instance_id?: string;
+	attempt_id?: string;
+	fallback_persona?: string;
+	model: string;
+	thinking?: string;
+	/** 1-based rung number. */
+	rung: number;
+	total_rungs: number;
+	try_in_rung: number;
+	rung_tries: number;
+	outcome: LadderAttemptOutcome;
+	status?: "success" | "partial" | "failure";
+	model_failure_cause?: ModelFailureCause;
+	reason?: string;
+	/** Why the ladder moved on after this attempt, derived via `decideLadderStep`. */
+	next_reason?: string;
+	usage?: CompletionUsageState;
+}
+
+export interface ReportLadderUsageByModel {
+	model: string;
+	input: number;
+	cache_read: number;
+	cache_write: number;
+	output: number;
+	attempts: number;
+}
+
+export interface ReportLadderHistory {
+	version: 1;
+	attempts: ReportLadderAttempt[];
+	skipped_rungs: SkippedLadderRung[];
+	usage_by_model: ReportLadderUsageByModel[];
+	usage_unavailable_count: number;
+	usage_unavailable_by_reason: Partial<Record<"pre_ledger_version" | "usage_not_recorded", number>>;
+}
+
+/**
+ * Build the report-facing ladder attempt history, skipped rungs, and per-model token usage.
+ * Uses `decideLadderStep` to derive each attempt's reason for moving on (single-derivation rule).
+ */
+export function buildLadderReportHistory(
+	ladder: readonly ResolvedModelRung[],
+	attempts: readonly LadderAttemptRecord[],
+	options: { in_review_loop?: boolean; has_persona_fallback?: boolean } = {},
+): ReportLadderHistory {
+	const totalRungs = ladder.length;
+	const reportAttempts: ReportLadderAttempt[] = [];
+	const usageByModel = new Map<string, ReportLadderUsageByModel>();
+	let usageUnavailableCount = 0;
+	const usageUnavailableByReason: Partial<Record<"pre_ledger_version" | "usage_not_recorded", number>> = {};
+
+	for (let i = 0; i < attempts.length; i++) {
+		const att = attempts[i]!;
+		const rung = ladder[att.rung_index];
+		let nextReason: string | undefined;
+		if (i < attempts.length - 1 || options.has_persona_fallback) {
+			const step = decideLadderStep({
+				ladder,
+				attempts: attempts.slice(0, i + 1),
+				in_review_loop: options.in_review_loop,
+				has_persona_fallback: options.has_persona_fallback,
+			});
+			if (i < attempts.length - 1 || step.action === "persona_fallback") {
+				nextReason = step.reason;
+			}
+		}
+		if (att.usage) {
+			if (att.usage.status === "recorded") {
+				const u = att.usage.usage;
+				const existing = usageByModel.get(u.model);
+				if (existing) {
+					existing.input += u.input;
+					existing.cache_read += u.cache_read;
+					existing.cache_write += u.cache_write;
+					existing.output += u.output;
+					existing.attempts += 1;
+				} else {
+					usageByModel.set(u.model, {
+						model: u.model,
+						input: u.input,
+						cache_read: u.cache_read,
+						cache_write: u.cache_write,
+						output: u.output,
+						attempts: 1,
+					});
+				}
+			} else if (att.usage.status === "unavailable") {
+				usageUnavailableCount += 1;
+				usageUnavailableByReason[att.usage.reason] = (usageUnavailableByReason[att.usage.reason] ?? 0) + 1;
+			}
+		}
+		reportAttempts.push({
+			attempt: att.attempt,
+			instance_id: att.instance_id,
+			attempt_id: att.attempt_id,
+			model: att.model,
+			...(att.thinking !== undefined ? { thinking: att.thinking } : {}),
+			rung: att.rung_index + 1,
+			total_rungs: totalRungs,
+			try_in_rung: att.try_in_rung,
+			rung_tries: rung?.tries ?? att.try_in_rung,
+			outcome: att.outcome,
+			...(att.status ? { status: att.status } : {}),
+			...(att.model_failure_cause ? { model_failure_cause: att.model_failure_cause } : {}),
+			...(att.reason ? { reason: att.reason } : {}),
+			...(nextReason ? { next_reason: nextReason } : {}),
+			...(att.usage ? { usage: att.usage } : {}),
+		});
+	}
+
+	return {
+		version: 1,
+		attempts: reportAttempts,
+		skipped_rungs: skippedLadderRungs(attempts),
+		usage_by_model: [...usageByModel.values()].sort((a, b) => a.model.localeCompare(b.model)),
+		usage_unavailable_count: usageUnavailableCount,
+		usage_unavailable_by_reason: usageUnavailableByReason,
+	};
+}
+
+/**
+ * Append persona fallback attempts (from either a fallback ladder or a single-model fallback)
+ * onto a builder's `ReportLadderHistory`, merging skipped rungs and per-model token usage.
+ */
+export function appendFallbackToLadderHistory(
+	base: ReportLadderHistory,
+	fbLadder: readonly ResolvedModelRung[],
+	fbAttempts: readonly LadderAttemptRecord[],
+	fallbackPersona: string,
+): ReportLadderHistory {
+	if (fbAttempts.length === 0) return base;
+	const fbHistory = buildLadderReportHistory(fbLadder, fbAttempts, { in_review_loop: true, has_persona_fallback: false });
+	const usageByModel = new Map<string, ReportLadderUsageByModel>();
+	for (const entry of [...base.usage_by_model, ...fbHistory.usage_by_model]) {
+		const existing = usageByModel.get(entry.model);
+		if (existing) {
+			existing.input += entry.input;
+			existing.cache_read += entry.cache_read;
+			existing.cache_write += entry.cache_write;
+			existing.output += entry.output;
+			existing.attempts += entry.attempts;
+		} else {
+			usageByModel.set(entry.model, { ...entry });
+		}
+	}
+	const unavailByReason: Partial<Record<"pre_ledger_version" | "usage_not_recorded", number>> = {
+		...base.usage_unavailable_by_reason,
+	};
+	for (const [reason, count] of Object.entries(fbHistory.usage_unavailable_by_reason) as Array<["pre_ledger_version" | "usage_not_recorded", number]>) {
+		unavailByReason[reason] = (unavailByReason[reason] ?? 0) + count;
+	}
+	return {
+		version: 1,
+		attempts: [
+			...base.attempts,
+			...fbHistory.attempts.map(att => ({ ...att, fallback_persona: fallbackPersona })),
+		],
+		skipped_rungs: [...base.skipped_rungs, ...fbHistory.skipped_rungs],
+		usage_by_model: [...usageByModel.values()].sort((a, b) => a.model.localeCompare(b.model)),
+		usage_unavailable_count: base.usage_unavailable_count + fbHistory.usage_unavailable_count,
+		usage_unavailable_by_reason: unavailByReason,
+	};
 }
