@@ -3,6 +3,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { resolveModelLadder } from "./model-utils.ts";
+import { classifyAttemptOutcome, decideLadderStep, formatLadderAttemptHistory, summarizeLadder, type LadderAttemptRecord } from "./model-ladder.ts";
 import { formatPlan } from "./reporting.ts";
 import { model, serviceFixture } from "./test-support/chain-fixture.ts";
 
@@ -273,8 +274,9 @@ test("dry run shows resolved ladder rungs, worst-case attempts, and accepts offl
 			},
 		],
 	}, model);
-	// decisionPlan.max_total_attempts = 3 nodes + 2 revisions * 2 loop members = 7; prep adds 5 extra tries -> 12.
-	assert.equal(mixed.max_total_attempts, 7);
+	// 3 nodes + 2 revisions * 2 loop members = 7; prep adds 5 extra tries -> 12.
+	// With ticket 05, max_total_attempts defaults to the worst case when a ladder is present.
+	assert.equal(mixed.max_total_attempts, 12);
 	assert.equal(mixed.worst_case_attempts, 12);
 	assert.match(formatPlan(mixed), /worst_case_attempts: 12/);
 
@@ -297,7 +299,7 @@ test("dry run shows resolved ladder rungs, worst-case attempts, and accepts offl
 		],
 	}, model);
 	// 3 nodes + 2 revisions * 2 loop members + 2 fallback = 9; prep adds 5 extra tries -> 14.
-	assert.equal(withFallback.max_total_attempts, 9);
+	assert.equal(withFallback.max_total_attempts, 14);
 	assert.equal(withFallback.worst_case_attempts, 14);
 	assert.match(formatPlan(withFallback), /worst_case_attempts: 14/);
 
@@ -400,7 +402,7 @@ test("changed ladder changes plan fingerprint while non-ladder plans keep theirs
 	assert.notEqual(fpOrder, fpThinking);
 });
 
-test("launching ladders, ladder personas in review loops, and Factory publication are refused with clear reasons", async t => {
+test("direct launch succeeds for ladders while review loops and Factory publication remain refused", async t => {
 	const f = serviceFixture(t, ["implementer", "reviewer", "helper"]);
 	writeProjectConfig(f.cwd, {
 		modelAliases: {
@@ -412,24 +414,58 @@ test("launching ladders, ladder personas in review loops, and Factory publicatio
 
 	const directReq = {
 		topology: "chain" as const,
-		task: "Refuse launch",
+		task: "Allow direct launch",
 		project_cwd: f.cwd,
 		agents: [{ node_id: "work", persona: "climber", sub_task: "work" }],
 	};
 	// Dry run and staging work.
 	const staged = f.service.stagePlan(directReq, model);
 	assert.equal(staged.plan.worst_case_attempts, 3);
+	assert.equal(staged.plan.max_total_attempts, 3);
 
-	// Direct launch is refused.
-	await assert.rejects(
-		() => f.service.generate(directReq, model),
-		/launching a run with a model ladder.*not yet supported/i,
+	// Direct launch succeeds on version 13 with retain_hold_on_failure.
+	const launched = await f.service.generate(directReq, model);
+	assert.equal(launched.version, 13);
+	assert.equal(launched.ladder_budget?.max_total_attempts, 3);
+	assert.deepEqual(launched.pane_manifest[0]?.model_ladder, [
+		{ model: "test-provider/cheap", thinking: "low", tries: 2 },
+		{ model: "test-provider/strong", thinking: "high", tries: 1 },
+	]);
+
+	// Lower explicit cap must cover every node's first attempt.
+	assert.throws(
+		() => f.service.plan({
+			topology: "chain",
+			task: "Cap too low",
+			project_cwd: f.cwd,
+			max_total_attempts: 1,
+			agents: [
+				{ node_id: "one", persona: "climber", sub_task: "one" },
+				{ node_id: "two", persona: "helper", sub_task: "two" },
+			],
+		}, model),
+		/max_total_attempts.*cannot cover every node's first attempt/i,
 	);
-	// Staged launch is refused.
+
+	// Staged-plan drift: changing a rung's alias target fails generateFromPlanId.
+	const stagedForDrift = f.service.stagePlan(directReq, model);
+	writeProjectConfig(f.cwd, {
+		modelAliases: {
+			cheap: { model: "test-provider/cheap-v2", thinking: "low" },
+			strong: { model: "test-provider/strong", thinking: "high" },
+		},
+	});
 	await assert.rejects(
-		() => f.service.generateFromPlanId(staged.plan_id, undefined, model),
-		/launching a run with a model ladder.*not yet supported/i,
+		() => f.service.generateFromPlanId(stagedForDrift.plan_id, undefined, model),
+		/drifted since dry_run/i,
 	);
+	// Restore alias for the remaining checks.
+	writeProjectConfig(f.cwd, {
+		modelAliases: {
+			cheap: { model: "test-provider/cheap", thinking: "low" },
+			strong: { model: "test-provider/strong", thinking: "high" },
+		},
+	});
 
 	// Ladder persona as review loop builder is refused.
 	assert.throws(
@@ -497,4 +533,168 @@ test("launching ladders, ladder personas in review loops, and Factory publicatio
 		}, model),
 		/Persona inlineClimber\.models:.*not yet supported on inline Factory personas/i,
 	);
+});
+
+test("pure ladder module table: classifyAttemptOutcome and decideLadderStep", () => {
+	// Outcome classification table.
+	const cases: Array<{ name: string; input: Parameters<typeof classifyAttemptOutcome>[0]; expected: ReturnType<typeof classifyAttemptOutcome> }> = [
+		{ name: "accepted success", input: { has_result: true, status: "success" }, expected: "successful" },
+		{ name: "rejected success in loop", input: { has_result: true, status: "success", rejected: true }, expected: "rejected" },
+		{ name: "partial counts as unsuccessful", input: { has_result: true, status: "partial" }, expected: "unsuccessful" },
+		{ name: "reported failure", input: { has_result: true, status: "failure" }, expected: "unsuccessful" },
+		{ name: "missing result / crash / timeout", input: { has_result: false, error: "timed out" }, expected: "unsuccessful" },
+		{ name: "unreachable connection", input: { has_result: false, model_failure_cause: "connection" }, expected: "unreachable" },
+		{ name: "unreachable auth", input: { has_result: false, model_failure_cause: "authentication" }, expected: "unreachable" },
+		{ name: "unreachable quota", input: { has_result: false, model_failure_cause: "quota" }, expected: "unreachable" },
+		{ name: "cancelled never uses a try", input: { cancelled: true }, expected: "not_counted" },
+		{ name: "human wait never uses a try", input: { waiting_for_human: true }, expected: "not_counted" },
+		{ name: "write scope blocked stops for attention", input: { has_result: true, status: "failure", write_scope_blocked: true }, expected: "stopped_for_attention" },
+		{ name: "unproven stop stops for attention", input: { stop_unproven: true }, expected: "stopped_for_attention" },
+		{ name: "interrupted launch stops for attention", input: { interrupted: true }, expected: "stopped_for_attention" },
+	];
+	for (const tc of cases) {
+		assert.equal(classifyAttemptOutcome(tc.input), tc.expected, tc.name);
+	}
+
+	const ladder = [
+		{ model: "test/m1", tries: 3 },
+		{ model: "test/m2", thinking: "high", tries: 2 },
+	];
+	const att = (attempt: number, rung_index: number, try_in_rung: number, outcome: LadderAttemptRecord["outcome"], extra: Partial<LadderAttemptRecord> = {}): LadderAttemptRecord => ({
+		attempt,
+		instance_id: attempt === 1 ? "a1" : `a1-s${attempt}`,
+		attempt_id: attempt === 1 ? "a1.1" : `a1-s${attempt}.${attempt}`,
+		model: ladder[rung_index]!.model,
+		rung_index,
+		try_in_rung,
+		outcome,
+		...extra,
+	});
+
+	// Empty history starts at rung 0, try 1.
+	assert.deepEqual(
+		{ ...decideLadderStep({ ladder, attempts: [] }), reason: undefined },
+		{ action: "fresh_same_rung", rung_index: 0, try_in_rung: 1, next_attempt: 1, model: "test/m1", reason: undefined },
+	);
+
+	// x3, x2 progression across failures.
+	assert.equal(decideLadderStep({ ladder, attempts: [att(1, 0, 1, "unsuccessful")] }).action, "fresh_same_rung");
+	const s2 = decideLadderStep({ ladder, attempts: [att(1, 0, 1, "unsuccessful"), att(2, 0, 2, "unsuccessful")] });
+	assert.equal(s2.action, "fresh_same_rung");
+	if (s2.action === "fresh_same_rung") {
+		assert.equal(s2.rung_index, 0);
+		assert.equal(s2.try_in_rung, 3);
+		assert.equal(s2.next_attempt, 3);
+	}
+	const s3 = decideLadderStep({
+		ladder,
+		attempts: [att(1, 0, 1, "unsuccessful"), att(2, 0, 2, "unsuccessful"), att(3, 0, 3, "unsuccessful")],
+	});
+	assert.equal(s3.action, "next_rung");
+	if (s3.action === "next_rung") {
+		assert.equal(s3.rung_index, 1);
+		assert.equal(s3.try_in_rung, 1);
+		assert.equal(s3.model, "test/m2");
+		assert.equal(s3.thinking, "high");
+	}
+	const s4 = decideLadderStep({
+		ladder,
+		attempts: [att(1, 0, 1, "unsuccessful"), att(2, 0, 2, "unsuccessful"), att(3, 0, 3, "unsuccessful"), att(4, 1, 1, "unsuccessful")],
+	});
+	assert.equal(s4.action, "fresh_same_rung");
+	const s5 = decideLadderStep({
+		ladder,
+		attempts: [
+			att(1, 0, 1, "unsuccessful"), att(2, 0, 2, "unsuccessful"), att(3, 0, 3, "unsuccessful"),
+			att(4, 1, 1, "unsuccessful"), att(5, 1, 2, "unsuccessful", { status: "failure", reason: "still broken" }),
+		],
+	});
+	assert.equal(s5.action, "finished");
+	if (s5.action === "finished") assert.equal(s5.final_outcome, "failure");
+
+	// Success at any point finishes the node.
+	const ok = decideLadderStep({
+		ladder,
+		attempts: [att(1, 0, 1, "unsuccessful"), att(2, 0, 2, "successful", { status: "success" })],
+	});
+	assert.equal(ok.action, "finished");
+	if (ok.action === "finished") assert.equal(ok.final_outcome, "success");
+
+	// Partial uses up a try while tries remain, and stands on the last try.
+	const partialRetry = decideLadderStep({
+		ladder,
+		attempts: [att(1, 0, 1, "unsuccessful", { status: "partial", reason: "half done" })],
+	});
+	assert.equal(partialRetry.action, "fresh_same_rung");
+	const partialLast = decideLadderStep({
+		ladder,
+		attempts: [
+			att(1, 0, 1, "unsuccessful"), att(2, 0, 2, "unsuccessful"), att(3, 0, 3, "unsuccessful"),
+			att(4, 1, 1, "unsuccessful"), att(5, 1, 2, "unsuccessful", { status: "partial", reason: "usable partial" }),
+		],
+	});
+	assert.equal(partialLast.action, "finished");
+	if (partialLast.action === "finished") {
+		assert.equal(partialLast.final_outcome, "partial");
+		assert.equal(partialLast.last_partial_stands, true);
+	}
+
+	// Unreachable skips remaining tries on that rung immediately.
+	const skip = decideLadderStep({
+		ladder,
+		attempts: [att(1, 0, 1, "unsuccessful"), att(2, 0, 2, "unreachable", { model_failure_cause: "connection" })],
+	});
+	assert.equal(skip.action, "next_rung");
+	if (skip.action === "next_rung") {
+		assert.equal(skip.rung_index, 1);
+		assert.equal(skip.model, "test/m2");
+		assert.match(skip.reason, /skipped as unreachable/);
+	}
+
+	// All rungs unreachable with persona fallback hands off to fallback; without it finishes failure.
+	const fb = decideLadderStep({
+		ladder,
+		attempts: [att(1, 0, 1, "unreachable"), att(2, 1, 1, "unreachable")],
+		has_persona_fallback: true,
+	});
+	assert.equal(fb.action, "persona_fallback");
+
+	// Stopped for attention halts ladder.
+	const attn = decideLadderStep({
+		ladder,
+		attempts: [att(1, 0, 1, "stopped_for_attention", { reason: "write scope blocked" })],
+	});
+	assert.equal(attn.action, "needs_attention");
+	assert.match(attn.reason, /write scope blocked/);
+
+	// Lower run-wide cap cuts ladder short and names the cap.
+	const capped = decideLadderStep({
+		ladder,
+		attempts: [att(1, 0, 1, "unsuccessful", { reason: "boom" })],
+		remaining_run_budget: 0,
+		cap_label: "max_total_attempts (2 from request)",
+	});
+	assert.equal(capped.action, "finished");
+	if (capped.action === "finished") {
+		assert.equal(capped.final_outcome, "exhausted");
+		assert.equal(capped.capped_by, "max_total_attempts (2 from request)");
+		assert.match(capped.reason, /max_total_attempts \(2 from request\)/);
+	}
+
+	// Review-loop rejection with tries remaining continues in session.
+	const cont = decideLadderStep({
+		ladder,
+		attempts: [att(1, 0, 1, "rejected", { status: "success", reason: "fix test" })],
+		in_review_loop: true,
+	});
+	assert.equal(cont.action, "continue_in_session");
+
+	// Summary and handoff formatting.
+	const summary = summarizeLadder({ ladder, attempts: [att(1, 0, 1, "unsuccessful", { reason: "syntax error" })] });
+	assert.equal(summary.current_model, "test/m1");
+	assert.equal(summary.current_try_in_rung, 2);
+	assert.equal(summary.total_tries_used, 1);
+	const history = formatLadderAttemptHistory([att(1, 0, 1, "unsuccessful", { status: "failure", reason: "syntax error" })]);
+	assert.match(history, /Attempt 1 \(test\/m1, rung 1, try 1\): failure — syntax error/);
+	assert.match(history, /Earlier changes remain in the checkout and may be rewritten/);
 });

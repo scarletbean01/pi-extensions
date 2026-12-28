@@ -5,7 +5,7 @@ import type { HostNodeRef } from "./host-backend.ts";
 import { attemptKey, attemptNumber, ESCALATION_ACTIVE_PHASES, escalationSettled, fallbackAttemptNumber, isFallbackInstance, reviewLoopFor, type EscalationPhase, type ReviewLoop, type ReviewPlan } from "./review-plan.ts";
 export { attemptKey, attemptNumber, escalationSettled, fallbackAttemptNumber, fallbackInstanceForTarget, isFallbackInstance, reviewLoopFor, type EscalationPhase, type PlannedFallback, type ReviewLoop, type ReviewPlan } from "./review-plan.ts";
 import { explicitReviewForBuilder, requireReviewedBuilderAttempt, reviewAttemptForBuilder, reviewedBuilderAttempt, reviewMemberAttempt, type BuilderAttempt } from "./review-pairing.ts";
-import { interruptedSuccessionReason } from "./succession-store.ts";
+import { interruptedSuccessionReason, readNodeSuccessions, successionRootInstances } from "./succession-store.ts";
 import { validateStructuredReviewResult } from "./structured-review.ts";
 import { decideAdmission, type AdmissionDecision, type NodeExecution } from "./outcomes.ts";
 import { atomicJson, COMMAND_VERSION, CONSTRAINTS_VERSION, dispositionPath, dispositionRecord, errorMessage, expectedResultVersion, isRecord, KNOWLEDGE_VERSION, LANE_VERSION, pathEntryExists, readRegularJsonNoSymlink, parseCompletion, parseDisposition, parseWorkerReady, processAlive, publishExclusive, readJson, readyPath, resolveRecordVersion, resultPath, withRunLock, withSyncRunLock, type AgentLaunch, type BootstrapResult, type CompletionIdentity, type NodeKind, type Topology, type WorkerConfig } from "./session-store.ts";
@@ -303,6 +303,14 @@ function computeBudgetState(dir: string, run: string, plan: ReviewPlan, loopForS
 			reserved += 2;
 		} else if (candidate.fallback && !finalized) {
 			protectedFallback += 2;
+		}
+	}
+	// Count all node-failure successions across the run (ladder retries share the same run-wide budget).
+	for (const rootId of successionRootInstances(dir)) {
+		try {
+			reserved += readNodeSuccessions(dir, run, rootId).length;
+		} catch {
+			// Corrupt succession chains fail closed elsewhere; do not throw during status summaries.
 		}
 	}
 	if (strict && reserved > plan.max_total_attempts) throw new Error("Revision reservations exceed the bound run attempt budget");

@@ -29,12 +29,12 @@ import {
 } from "./handoff.ts";
 import { resolveComsDeliveryWithFallback } from "./pane-wake.ts";
 import {
-	activeKey, admission, admissionForEdge, deliverySettled, evaluateJoinAdmission, evaluateSinglePredecessorStatus, executionOf,
-	findStalledOwnershipHolders, graphAncestors, graphPredecessors, handoffOwnershipWait, hasHumanWait, hasLiveChainCheckoutWait, hasLiveCheckoutAdmissionWait,
-	isCorruptDbError, isManagedWorker, isOfferResultFailure, isTransientDbError,
+	activeKey, admission, admissionForEdge, deliverySettled, evaluateDependentWait, evaluateJoinAdmission, evaluateSinglePredecessorStatus, executionOf,
+	findStalledOwnershipHolders, graphAncestors, graphPredecessors, handoffOwnershipWait, hasActiveUpstreamLadder, hasHumanWait, hasLiveChainCheckoutWait, hasLiveCheckoutAdmissionWait,
+	isCorruptDbError, isManagedWorker, isOfferResultFailure, isTransientDbError, ladderAncestorInstances,
 	latestUpstreamProgress, ownExpectation, ownershipExpectation, ownLoop, predecessorExpectation, predecessorKey,
 	predecessorNode, processState, progressTimestamp, readUpstreamProgress, requireManagedTaskInput,
-	resolveReadyHostMetadata, sourceExpectation, sourceNode, sourceKey, sourceRecord, upstreamHumanWait, verifyFactoryReleaseAuthority,
+	resolveReadyHostMetadata, resolveSourceInfo, sourceExpectation, sourceNode, sourceKey, sourceRecord, upstreamHumanWait, verifyFactoryReleaseAuthority,
 	liveCheckoutAdmissionWait,
 	verifyStandaloneTaskInput, workingChainPredecessor, humanWait,
 } from "./node-admission.ts";
@@ -318,6 +318,7 @@ export function createNodeRunnerDriver(
 		taskId: config.task_id,
 		token: config.token,
 		waitingFor: config.ownership_wait_for ?? [],
+		version: config.version,
 		topology: config.topology,
 		reviewPlan: config.review_plan,
 		lanes: config.lanes,
@@ -556,9 +557,20 @@ export function createNodeRunnerDriver(
 				? readFinalization(config.session_dir, config.task_id, srcLoop, src)
 				: undefined;
 			const attempt = fin ? attemptNumber(fin.attempt_id) : src === config.predecessor ? config.predecessor_attempt : undefined;
-			const path = resultPath(config.session_dir, sourceKey(config, src, attempt));
+			// Finding C: resolve winning ladder instance & attempt path for command/delegate inputs.
+			const info = resolveSourceInfo(config, src, attempt);
+			const keyForSrc = info?.resultKey ?? sourceKey(config, src, attempt);
+			const path = resultPath(config.session_dir, keyForSrc);
 			predecessorsMap[srcNode] = path;
-			if (config.kind === "delegate") delegateSources.push({ instanceId: src, nodeId: srcNode, attempt, path });
+			if (config.kind === "delegate") {
+				delegateSources.push({
+					instanceId: src,
+					nodeId: srcNode,
+					attempt,
+					path,
+					...(info && info.readyInstanceId !== src ? { speakerInstanceId: info.readyInstanceId, speakerAttemptId: info.attemptId } : {}),
+				});
+			}
 		}
 		const inputKey = attemptKey(config.review_plan, config.instance_id);
 		const delegate = config.kind === "delegate" ? config.delegate : undefined;
@@ -1586,15 +1598,23 @@ export function createNodeRunnerDriver(
 					} catch { /* ignore */ }
 					return;
 				}
-				const expected = parseWorkerReady(readJson<unknown>(readyPath(incoming.session_dir, sourceInstanceId)));
 				const sessionOf = (srcId: string): string | undefined => {
-					try { return readJson<WorkerReady>(readyPath(incoming.session_dir, srcId)).session_id; } catch { return undefined; }
+					try {
+						const info = resolveSourceInfo(incoming, srcId);
+						if (!info) return undefined;
+						return readJson<WorkerReady>(readyPath(incoming.session_dir, info.readyInstanceId)).session_id;
+					} catch { return undefined; }
 				};
+				const srcInfo = resolveSourceInfo(incoming, sourceInstanceId);
+				if (!inbound.ignoreSender && !srcInfo) return;
+				const expectedSession = inbound.ignoreSender
+					? (sessionOf(sourceInstanceId) ?? "")
+					: parseWorkerReady(readJson<unknown>(readyPath(incoming.session_dir, srcInfo!.readyInstanceId))).session_id;
 				const decision = evaluateJoinHandoff({
 					config: incoming,
 					inboundInstances: inboundSources,
 					sourceInstanceId,
-					expectedSession: expected.session_id,
+					expectedSession,
 					senderSession: inbound.sender_session,
 					ignoreSender: inbound.ignoreSender,
 					content: inbound.content,
@@ -1606,8 +1626,10 @@ export function createNodeRunnerDriver(
 							if (!fin) return undefined;
 							srcAttempt = attemptNumber(fin.attempt_id);
 						}
-						const p = resultPath(incoming.session_dir, sourceKey(incoming, srcId, srcAttempt));
-						return existsSync(p) ? parseCompletion(readJson<unknown>(p), sourceExpectation(incoming, srcId, srcAttempt)) : undefined;
+						const info = resolveSourceInfo(incoming, srcId, srcAttempt);
+						if (!info) return undefined;
+						const p = resultPath(incoming.session_dir, info.resultKey);
+						return existsSync(p) ? parseCompletion(readJson<unknown>(p), info.expected) : undefined;
 					},
 					sessionOf,
 				});
@@ -1659,21 +1681,25 @@ export function createNodeRunnerDriver(
 			}
 
 			if (incoming.predecessor) {
-				const ready = parseWorkerReady(readJson<unknown>(readyPath(incoming.session_dir, incoming.predecessor)));
+				const singleInfo = resolveSourceInfo(incoming, incoming.predecessor);
+				if (!singleInfo) return;
+				const ready = parseWorkerReady(readJson<unknown>(readyPath(incoming.session_dir, singleInfo.readyInstanceId)));
 				const sourceLoop = reviewLoopFor(incoming.review_plan, incoming.predecessor);
 				if (!revising && sourceLoop && sourceLoop !== loop) {
 					const fin = readFinalization(incoming.session_dir, incoming.task_id, sourceLoop, incoming.predecessor);
 					if (!fin) return;
 					incoming = { ...incoming, predecessor_attempt: attemptNumber(fin.attempt_id) };
 				}
-				const predPath = resultPath(incoming.session_dir, predecessorKey(incoming));
+				const isLadderWinner = singleInfo.readyInstanceId !== incoming.predecessor;
+				const predPath = resultPath(incoming.session_dir, isLadderWinner ? singleInfo.resultKey : predecessorKey(incoming));
+				const predExp = isLadderWinner ? singleInfo.expected : predecessorExpectation(incoming);
 				const decision = evaluateHandoff({
 					config: incoming,
 					expectedSession: ready.session_id,
 					senderSession: inbound.sender_session,
 					ignoreSender: inbound.ignoreSender,
 					content: inbound.content,
-					loadPredecessor: () => parseCompletion(readJson<unknown>(predPath), predecessorExpectation(incoming)),
+					loadPredecessor: () => parseCompletion(readJson<unknown>(predPath), predExp),
 				});
 				if (decision.outcome === "duplicate") return;
 				if (decision.outcome === "reject") {
@@ -1816,8 +1842,6 @@ export function createNodeRunnerDriver(
 		const awaitedLoop = sourceLoop !== ownLoop(config) ? sourceLoop : undefined;
 		const predecessors = config.topology === "graph" ? graphPredecessors(config) : undefined;
 		const upstreamInstances = predecessors ? graphAncestors(predecessors, inboundSources) : (awaitedLoop?.members ?? inboundSources);
-		const sourcePaths = new Map(inboundSources.map(src => [src, predecessors ? graphAncestors(predecessors, [src]) : upstreamInstances]));
-		let lastChainCheckoutWaitAt: number | undefined;
 		predecessorTimer = scheduleIdlePoll("predecessor", () => {
 			if (completed || started || holdForAttention) return;
 			const ownDisposition = dispositionPath(config.session_dir, activeKey(config));
@@ -1850,40 +1874,20 @@ export function createNodeRunnerDriver(
 						}
 						return;
 					}
-					const upstream = readUpstreamProgress(config, upstreamInstances, predecessors);
-					const expired = (ids: Iterable<string>) => Date.now() - latestUpstreamProgress(upstream, ids, waitingSince) > dependencyWaitMs;
-					const unresolved = new Set([
-						...(joinDecision.outcome === "wait" ? joinDecision.pendingSources : []),
-						...withoutOffers,
-					]);
-					const unheard = inboundSources.filter(src => !joinWakeSources.has(src));
-					let sources = unresolved.size ? [...unresolved] : unheard.length ? unheard : inboundSources;
-					const waits = hasHumanWait(upstream) ? sources.map(src => upstreamHumanWait(config, src, upstream, predecessors)) : [];
-					if (waits.some(Boolean)) {
-						sources = sources.filter((src, i) => waits[i] !== "live" &&
-							!hasLiveCheckoutAdmissionWait(config, upstream, sourcePaths.get(src)!) && expired(sourcePaths.get(src)!));
-						if (!sources.length) return;
-					} else {
-						const liveCheckoutWait = sources.some(src => hasLiveCheckoutAdmissionWait(config, upstream, sourcePaths.get(src)!));
-						if (liveCheckoutWait) {
-							sources = sources.filter(src => !hasLiveCheckoutAdmissionWait(config, upstream, sourcePaths.get(src)!) && expired(sourcePaths.get(src)!));
-							if (!sources.length) return;
-						} else if (!expired(upstreamInstances)) return;
-					}
-					const names = sources.map(src => sourceNode(config, src));
-					const reason = `No upstream progress or handoff from ${names.join(", ")} for ${dependencyWaitMs}ms`;
-					const causes = sources.map((src, index): CauseRef => {
-						const state = executionOf(sourceRecord(config, src))?.state;
-						if (state === "succeeded" || state === "partial") {
-							const detail = withoutOffers.includes(src)
-								? (ownershipWait ? "its previously validated handoff offer is missing" : "its handoff never arrived")
-								: "its handoff offer is on record but no notification admitted the join";
-							return { node_id: names[index], state: "needs_attention", reason: `${names[index]} finished (${state}) but ${detail}` };
-						}
-						return { node_id: names[index], state: state && state !== "pending" ? state : "needs_attention", reason: processState(config, src) === "exited" ? `${names[index]} process exited without recording an outcome` : reason };
+					const decision = evaluateDependentWait({
+						config,
+						inboundSources,
+						predecessors,
+						awaitedLoop,
+						waitingSince,
+						dependencyWaitMs,
+						joinWakeSources,
+						pendingSources: joinDecision.outcome === "wait" ? joinDecision.pendingSources : [],
+						withoutOffers,
+						ownershipWait,
 					});
-					const missing = causes.filter(cause => cause.reason !== reason).map(cause => cause.reason);
-					endWithoutExecuting("needs_attention", [reason, ...missing].join("; "), causes, "Join dependency failed");
+					if (decision.action === "wait") return;
+					endWithoutExecuting("needs_attention", decision.reason, decision.causes, decision.label);
 					return;
 				}
 				if (config.predecessor) {
@@ -1904,35 +1908,18 @@ export function createNodeRunnerDriver(
 						}
 						return;
 					}
-					const progressPath = join(config.session_dir, `${config.predecessor}.progress.json`);
-					const progress = existsSync(progressPath) ? readJson<ProgressSnapshot>(progressPath) : undefined;
-					const upstream = predecessors || awaitedLoop ? readUpstreamProgress(config, upstreamInstances, predecessors) : undefined;
-					const chainPredecessor = predecessors || status.execution ? undefined : workingChainPredecessor(config, config.predecessor, progress);
-					if (!status.execution) {
-						if (predecessors && upstream && hasHumanWait(upstream) && upstreamHumanWait(config, config.predecessor, upstream, predecessors) === "live") return;
-						if (predecessors && upstream && hasLiveCheckoutAdmissionWait(config, upstream, sourcePaths.get(config.predecessor) ?? [config.predecessor])) return;
-						if (config.topology === "chain") {
-							if (hasLiveChainCheckoutWait(config, config.predecessor)) {
-								lastChainCheckoutWaitAt = Date.now();
-								return;
-							}
-						} else if (liveCheckoutAdmissionWait(config, config.predecessor, progress)) return;
-						if (chainPredecessor && humanWait(config, chainPredecessor.id, chainPredecessor.progress) === "live" && processState(config, config.predecessor) !== "exited") return;
-					}
-					const lastActivity = upstream ? latestUpstreamProgress(upstream, upstreamInstances, waitingSince)
-						: status.record.completion ? Date.parse(status.record.completion.completed_at)
-						: status.record.disposition ? Date.parse(status.record.disposition.recorded_at)
-						: chainPredecessor ? progressTimestamp(chainPredecessor.progress) : waitingSince;
-					if (Date.now() - Math.max(lastActivity, lastChainCheckoutWaitAt ?? -Infinity) <= dependencyWaitMs) return;
-					if (progress?.token === config.token && progress.state === "working" && Number.isFinite(progress.activity_at)) {
-						const hbAge = Math.max(0, Date.now() - progress.updated_at);
-						const proc = processState(config, config.predecessor);
-						const detail = proc === "exited" ? "process exited" : hbAge > HEARTBEAT_STALE_MS ? "heartbeat stale" : proc === "alive" ? "live but stalled" : "liveness unknown";
-						const msg = `No useful progress or handoff from ${config.predecessor} for ${dependencyWaitMs}ms (last heartbeat ${hbAge}ms ago — ${detail})`;
-						endWithoutExecuting("needs_attention", msg, [{ node_id: predecessorNode(config), state: "needs_attention", reason: msg }], "Chain dependency failed");
-						return;
-					}
-					endWithoutExecuting("needs_attention", `No upstream progress or handoff for ${dependencyWaitMs}ms`, [], "Dependency wait timeout");
+					const decision = evaluateDependentWait({
+						config,
+						inboundSources,
+						predecessors,
+						awaitedLoop,
+						waitingSince,
+						dependencyWaitMs,
+						ownershipWait,
+						singleExecution: status.execution,
+					});
+					if (decision.action === "wait") return;
+					endWithoutExecuting("needs_attention", decision.reason, decision.causes, decision.label);
 				}
 			} catch (error) {
 				if (isTransientDbError(error)) {

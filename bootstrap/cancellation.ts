@@ -41,6 +41,8 @@ export interface CancelRecord {
 	requested_at: string;
 	grace_ms: number;
 	force_close_after: string;
+	/** Set when triggered by `task_timeout_ms` rather than an operator cancel. */
+	cause?: "task_timeout";
 }
 
 export interface RunCancelRecord {
@@ -135,6 +137,7 @@ export function parseCancelRecord(raw: unknown, expected: CancelExpectation): Ca
 	checkVersion(raw.version, "cancel record");
 	const identity = checkIdentity(raw.identity, expected, "cancel");
 	if (raw.scope !== "run" && raw.scope !== "node") throw new Error("malformed cancel record (scope)");
+	if (raw.cause !== undefined && raw.cause !== "task_timeout") throw new Error("malformed cancel record (cause)");
 	checkCancelTimingFields(raw, "cancel record");
 	return { ...raw, version: 1, identity } as CancelRecord;
 }
@@ -169,7 +172,7 @@ function forceCloseTimestamp(requestedAt: string, graceMs: number): string {
 /** Persist durable per-node cancellation intent (idempotent: preserves an earlier valid cancel record's timestamps, never overwrites unsupported/foreign records). */
 export function writeCancelRecord(
 	dir: string,
-	input: { identity: CancelIdentity; scope: "run" | "node"; reason: string; requestedAt: string; graceMs: number },
+	input: { identity: CancelIdentity; scope: "run" | "node"; reason: string; requestedAt: string; graceMs: number; cause?: "task_timeout" },
 ): CancelRecord {
 	const path = cancelPath(dir, input.identity.instance_id);
 	const record: CancelRecord = {
@@ -180,9 +183,17 @@ export function writeCancelRecord(
 		requested_at: input.requestedAt,
 		grace_ms: input.graceMs,
 		force_close_after: forceCloseTimestamp(input.requestedAt, input.graceMs),
+		...(input.cause !== undefined ? { cause: input.cause } : {}),
 	};
 	if (!publishExclusive(path, JSON.stringify(record, null, 2) + "\n")) {
-		return parseCancelRecord(readJson<unknown>(path), input.identity);
+		const existing = parseCancelRecord(readJson<unknown>(path), input.identity);
+		// An operator cancel (no `cause`) must survive an earlier `task_timeout` cancel record
+		// so a ladder never treats a cancelled node as a retryable timeout.
+		if (existing.cause === "task_timeout" && input.cause === undefined) {
+			atomicJson(path, record);
+			return record;
+		}
+		return existing;
 	}
 	return record;
 }

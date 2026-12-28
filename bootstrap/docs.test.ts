@@ -209,7 +209,7 @@ test("README documents graph topology, decisions, limits, cleanup and /bootgraph
 });
 
 test("README fallback capacity and suspicion claims stay aligned with runtime policy", () => {
-	const fallbackBonusMatch = /derivedTotal \+= revisions\.value \* loop_body\.length \+ \(fallbackPersona !== undefined \? (\d+) : 0\);/.exec(decisionsSource);
+	const fallbackBonusMatch = /total \+= decision\.max_revisions \* decision\.loop_body\.length \+ \(decision\.fallback !== undefined \? (\d+) : 0\);/.exec(decisionsSource);
 	const minimumFormulaMatch = /const minRequired = nodes\.length \+ fd\.max_revisions \* fd\.loop_body\.length \+ (\d+);/.exec(decisionsSource);
 	const defaultRevisionsMatch = /decision\.max_revisions, (\d+)\);/.exec(decisionsSource);
 	assert.ok(fallbackBonusMatch, "Could not find the fallback attempt contribution in decisions.ts");
@@ -220,7 +220,7 @@ test("README fallback capacity and suspicion claims stay aligned with runtime po
 	const tenAttemptExample = 2 + defaultRevisions * 2 + fallbackBonus;
 	assert.equal(Number(minimumFormulaMatch[1]), fallbackBonus, "built-in and minimum formulas must account for the same fallback pass");
 	assert.equal(tenAttemptExample, 10, "the bare two-Agent, two-node example must remain ten Attempts");
-	assert.ok(decisionsSource.includes("let derivedTotal = nodes.length;"), "built-in cap must start with every planned node");
+	assert.ok(decisionsSource.includes("const derivedTotal = nodes.length + computeLoopAndFallbackBudget(decisions.values());"), "built-in cap must start with every planned node");
 	assert.ok(readme.includes(`node_count + max_revisions × loop_body.length + ${fallbackBonus}`), "README fallback minimum formula drifted from decisions.ts");
 	assert.ok(readme.includes(`i.e. \`${tenAttemptExample}\` for a bare builder/reviewer pair with three revisions`), "README ten-Attempt example drifted from the code defaults");
 

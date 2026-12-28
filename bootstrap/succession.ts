@@ -36,11 +36,12 @@ import {
 } from "./session-store.ts";
 import { ownershipPath, parseOwnershipRecord } from "./ownership.ts";
 import {
-	commitNodeSuccession, interruptedSuccessionReason, latestNodeSuccession, readNodeSuccessions,
+	clearLaunchOwner, commitNodeSuccession, interruptedSuccessionReason, latestNodeSuccession, readNodeSuccessions,
 	successionCooperationGroupForRoot, successionOutcomeKey, successionRootInstances,
-	SuccessionTransitionError, updateNodeSuccession,
+	SuccessionTransitionError, updateNodeSuccession, writeLaunchOwner,
 	type SuccessionPhase, type SuccessionRecord, type SuccessionSourceKind,
 } from "./succession-store.ts";
+import { workerLadderNextStep } from "./ladder-state.ts";
 
 const DEFAULT_READY_TIMEOUT_MS = 60_000;
 
@@ -214,8 +215,25 @@ function reconcileAdmittedNodeOutcome(
 				persona_name: state.successorPersona,
 				attempt_id: manifest.review_plan ? state.successorAttemptKey : undefined,
 			});
-			if (comp.result.status === "failure") {
-				adapter.update(manifest, { phase: "failed", error: comp.result.summary });
+			const succCfgPath = join(dir, `${state.successorInstanceId}.config.json`);
+			let ladderStep: ReturnType<typeof workerLadderNextStep>;
+			if (existsSync(succCfgPath)) {
+				try {
+					const succCfg = parseWorkerConfig(readRegularJsonNoSymlink<unknown>(succCfgPath, "successor worker config"));
+					if (succCfg.model_ladder?.length) {
+						ladderStep = workerLadderNextStep(succCfg, {
+							status: comp.result.status,
+							summary: comp.result.summary,
+							writeScopeBlocked: comp.handoff_suppression === "write_scope",
+						});
+					}
+				} catch { /* fall back to standard non-ladder handling */ }
+			}
+			if (ladderStep && (ladderStep.action === "fresh_same_rung" || ladderStep.action === "next_rung")) {
+				adapter.update(manifest, { phase: "failed", error: ladderStep.reason });
+			} else if (comp.result.status === "failure" || ladderStep?.action === "needs_attention") {
+				adapter.update(manifest, { phase: ladderStep?.action === "needs_attention" ? "uncertain" : "failed", error: ladderStep?.reason ?? comp.result.summary });
+				if (ladderStep?.action === "needs_attention") keepUncertainCheckoutHold(manifest, state);
 			} else {
 				adapter.update(manifest, { phase: "completed" });
 				if (state.cooperationGroup) {
@@ -467,12 +485,29 @@ export async function advanceSuccession(
 		adapter.update(manifest, { phase: "admitted" });
 		return;
 	}
-	if (existsSync(runCancelPath(dir)) || state.cancelInstanceIds.some(id => existsSync(cancelPath(dir, id)))) {
+	const hasOperatorCancel = (): boolean => {
+		if (existsSync(runCancelPath(dir))) return true;
+		for (const id of state.cancelInstanceIds) {
+			if (!existsSync(cancelPath(dir, id))) continue;
+			// A task_timeout cancel record on a previous ladder attempt uses up a try; it is NOT an operator cancel.
+			try {
+				const rec = readJson<{ cause?: unknown }>(cancelPath(dir, id));
+				if (rec?.cause === "task_timeout") continue;
+			} catch {
+				return true;
+			}
+			return true;
+		}
+		return false;
+	};
+	if (hasOperatorCancel()) {
 		adapter.update(manifest, { phase: "failed", error: `Cancelled before ${labels.kindLower} launch` });
 		return;
 	}
 
 	// Step 2: Fence previous agent.
+	writeLaunchOwner(dir, state.rootInstanceId);
+	try {
 	adapter.update(manifest, { phase: "fencing_original" });
 	const fenced = await fencePreviousAgent(deps, manifest, state, labels, signal, adapter.resolvePreviousAttemptKey);
 	if (!fenced.ok) {
@@ -687,6 +722,9 @@ export async function advanceSuccession(
 			}
 			keepUncertainCheckoutHold(manifest, state);
 		}
+	}
+	} finally {
+		clearLaunchOwner(dir, state.rootInstanceId);
 	}
 }
 

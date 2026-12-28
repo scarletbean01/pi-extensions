@@ -16,6 +16,7 @@
  */
 import { attemptAuthorized, attemptKey, attemptNumber, claimRevisionTransition, escalationSettled, fallbackAttemptNumber, interruptedEscalationReason, isFallbackInstance, readEscalation, type EscalationRecord, readFinalization, revisionReserved, revisionSourceForAttempt, reviewLoopFor, type ReviewPlan } from "./review-loop.ts";
 import { contradictoryOfferClaimReason, interruptedSuccessionReason, readNodeSuccession, successionOfferDigest, successionOutcomeKey, successionRecordPath, type SuccessionRecord } from "./succession-store.ts";
+import { resolveLadderNodeSpeaker } from "./ladder-speaker.ts";
 import { recordReviewedBuilderAttempt, reviewedBuilderAttempt } from "./review-pairing.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readdirSync } from "node:fs";
@@ -1221,12 +1222,27 @@ export function describeHandoff(sessionDir: string, source: string, destination:
 	if (acceptedDigest && acceptedRunId) {
 		// The acceptance must still describe the input the source saved: proof that the successor took exactly that.
 		try {
-			const sourceAttempt = destinationInstance !== destination ? modern?.source.attempt_id ?? joinSource?.attempt_id : undefined;
-			const saved = parseCompletion(readJson<unknown>(resultPath(sessionDir, sourceAttempt ?? source)), {
-				run_id: expected?.run_id ?? acceptedRunId, instance_id: source, attempt_id: sourceAttempt,
-				...(expected?.version !== undefined ? { version: expected.version } : {}),
-			});
-			if (inputDigest(saved.result) !== acceptedDigest) problems.push("the accepted input digest does not match the saved result of the source");
+			const ladderSpeaker = resolveLadderNodeSpeaker(sessionDir, expected?.run_id ?? acceptedRunId, source);
+			if (ladderSpeaker.state === "done") {
+				const final = ladderSpeaker.final;
+				const saved = parseCompletion(readJson<unknown>(resultPath(sessionDir, final.last_key)), {
+					run_id: expected?.run_id ?? acceptedRunId,
+					instance_id: final.last_instance_id,
+					attempt_id: final.last_attempt_id,
+					...(expected?.version !== undefined ? { version: expected.version } : {}),
+				});
+				if (inputDigest(saved.result) !== acceptedDigest) problems.push("the accepted input digest does not match the saved result of the source");
+			} else if (ladderSpeaker.state === "waiting") {
+				// Finding J: acceptance recorded before the ladder finished is itself invalid.
+				problems.push("the handoff was accepted before the source model ladder finished");
+			} else if (ladderSpeaker.state === "not_ladder") {
+				const sourceAttempt = destinationInstance !== destination ? modern?.source.attempt_id ?? joinSource?.attempt_id : undefined;
+				const saved = parseCompletion(readJson<unknown>(resultPath(sessionDir, sourceAttempt ?? source)), {
+					run_id: expected?.run_id ?? acceptedRunId, instance_id: source, attempt_id: sourceAttempt,
+					...(expected?.version !== undefined ? { version: expected.version } : {}),
+				});
+				if (inputDigest(saved.result) !== acceptedDigest) problems.push("the accepted input digest does not match the saved result of the source");
+			}
 		} catch { /* the source's result is reported by its own node */ }
 	}
 	const state: HandoffView["state"] = (claim || joinSource) ? "accepted"

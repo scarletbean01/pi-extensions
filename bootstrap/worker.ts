@@ -1,6 +1,8 @@
 /** Child-only extension: bind the exact persona, acknowledge readiness, and persist/route results. */
 import { attemptAuthorized, attemptKey, attemptNumber, commitEscalation, deadLoopMembers, finalizeMemberAfterDecision, finalizeReview, isFallbackInstance, readEscalation, readFinalization, reserveRevision, revisionCapacity, revisionSourceForAttempt, reviewLoopFor, reviewRoutes, reviewVerdict, settleReviewFailure, updateEscalation } from "./review-loop.ts";
 import { successionCooperationGroup, successionGroupSettled, updateNodeSuccession } from "./succession-store.ts";
+import { collectLadderAttempts, ladderFinalPath, readNodeCancelCause, readRootWorkerConfigSafe, resolveLadderNodeSpeaker, workerLadderNextStep, writeLadderFinal } from "./ladder-state.ts";
+import { formatLadderAttemptHistory } from "./model-ladder.ts";
 import { parseStructuredFindings, validateStructuredReviewResult } from "./structured-review.ts";
 import type { AgentToolResult, ExtensionAPI, ExtensionContext, ExtensionToolContext } from "@mariozechner/pi-coding-agent";
 import { Type } from "@sinclair/typebox";
@@ -12,11 +14,11 @@ import { classifyModelFailure, modelFailureLabel, type ModelFailureCause } from 
 import { piHarnessDocs, piHarnessModel } from "./pi-harness-docs.mjs";
 import { resultFields } from "./schemas.ts";
 import {
-	activeKey, admission, admissionForEdge, deliverySettled, evaluateJoinAdmission, evaluateSinglePredecessorStatus, executionOf,
-	findStalledOwnershipHolders, graphAncestors, graphPredecessors, handoffOwnershipWait, hasHumanWait, hasLiveChainCheckoutWait, hasLiveCheckoutAdmissionWait,
-	humanWait, liveCheckoutAdmissionWait, isCorruptDbError, isManagedWorker, isOfferResultFailure, isTransientDbError, latestUpstreamProgress, ownExpectation,
+	activeKey, admission, admissionForEdge, deliverySettled, evaluateDependentWait, evaluateJoinAdmission, evaluateSinglePredecessorStatus, executionOf,
+	findStalledOwnershipHolders, graphAncestors, graphPredecessors, handoffOwnershipWait, hasActiveUpstreamLadder, hasHumanWait, hasLiveChainCheckoutWait, hasLiveCheckoutAdmissionWait,
+	humanWait, ladderAncestorInstances, liveCheckoutAdmissionWait, isCorruptDbError, isManagedWorker, isOfferResultFailure, isTransientDbError, latestUpstreamProgress, ownExpectation,
 	ownershipExpectation, ownLoop, predecessorExpectation, predecessorKey, predecessorNode, predecessorRecord, processState,
-	progressTimestamp, readUpstreamProgress, requireManagedTaskInput as sharedRequireManagedTaskInput, resolveReadyHostMetadata, sourceExpectation,
+	progressTimestamp, readInstanceProgress, readUpstreamProgress, requireManagedTaskInput as sharedRequireManagedTaskInput, resolveReadyHostMetadata, resolveSourceInfo, sourceExpectation,
 	sourceKey, sourceNode, sourceRecord, upstreamHumanWait, verifyFactoryReleaseAuthority, verifyTaskInputConstraints,
 	workingChainPredecessor,
 } from "./node-admission.ts";
@@ -27,7 +29,7 @@ import { captureLaneSnapshot, evaluateDecisionApprovalRiskLane, laneBeforePath, 
 import type { SnapshotFileCacheEntry, SnapshotOptions } from "./snapshot.ts";
 import { blockingWriteScopeFailure, captureWriteScopeBefore, persistPreparedWriteScope, prepareWriteScopeCompletion, recordWriteScopeOnAttemptEnd, settleWriteScopeOnAbnormalEnd, writeScopeModeOf, type PreparedWriteScopeCompletion } from "./write-scope.ts";
 import { requiredChecksOf, upstreamRequiredChecks, verifyEvidence } from "./evidence.ts";
-import { acquireCheckoutObservation, releaseCheckoutObservationAttempt, riskLaneCheckoutPrerequisites, riskLaneCooperationGroup, type CheckoutObservationLease, type CheckoutObservationMode } from "./checkout-observation.ts";
+import { acquireCheckoutObservation, releaseCheckoutObservationAttempt, releaseCheckoutObservationGroup, riskLaneCheckoutPrerequisites, riskLaneCooperationGroup, type CheckoutObservationLease, type CheckoutObservationMode } from "./checkout-observation.ts";
 import { inspectFactoryReleaseState, isFactoryTaskId, resolveCheckoutIdentity } from "./factory-evidence.ts";
 import {
 	assertNoSymlinkPath, atomicJson, BOOTSTRAP_LAUNCH_COMMAND, collaborationModeOf, completionRecord, delay, dependencyPolicyOf, dispositionPath, dispositionRecord, errorMessage, expectedResultVersion, factoryRunPath, failurePolicyOf, inboundEdgesOf, isBootstrapLockTimeout, isRecord, nodeIdentity, parseCompletion, parseDisposition, parseWorkerConfig, parseWorkerReady, pathEntryExists, processStartTime, publishExclusive, readJson, readRegularJsonNoSymlink, readyPath, resultPath, unknownAllowedSkills,
@@ -446,14 +448,19 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 		}
 		checkoutObservationLease?.park();
 		if (succGroup) {
-			const settled = cfg.succession
+			const rootInstanceId = cfg.succession?.root_instance_id ?? cfg.instance_id;
+			const settled = existsSync(ladderFinalPath(cfg.session_dir, rootInstanceId))
+				? successionGroupSettled(cfg.session_dir, cfg.task_id, rootInstanceId, Boolean(cfg.review_plan))
+				: cfg.succession
 				? successionGroupSettled(cfg.session_dir, cfg.task_id, cfg.succession.root_instance_id, Boolean(cfg.review_plan))
 				: (() => {
 					const resFile = resultPath(cfg.session_dir, activeKey(cfg));
 					if (!existsSync(resFile)) return false;
 					try {
 						const comp = parseCompletion(readJson<unknown>(resFile), ownExpectation(cfg));
-						return comp.result.status !== "failure";
+						if (comp.result.status === "failure") return false;
+						if (cfg.model_ladder?.length && comp.result.status === "partial") return false;
+						return true;
 					} catch {
 						return false;
 					}
@@ -517,7 +524,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 		instance_id: cfg.instance_id,
 	});
 
-	const readCancellation = (cfg = config): { cancelled: boolean; reason?: string; error?: string } => {
+	const readCancellation = (cfg = config): { cancelled: boolean; reason?: string; error?: string; isTimeout?: boolean } => {
 		if (!cfg) return { cancelled: false };
 		const expected = cancelIdentity(cfg);
 		const claim = readOutcomeClaimSafe(cfg.session_dir, expected, activeKey(cfg));
@@ -526,7 +533,9 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 		const nodeCancel = readCancelRecordSafe(cfg.session_dir, cfg.review_plan ? { ...expected, attempt_id: undefined } : expected);
 		if (nodeCancel.error) return { cancelled: false, error: nodeCancel.error };
 		const rec = nodeCancel.record;
-		if (rec && (!cfg.review_plan || !rec.identity.attempt_id || rec.identity.attempt_id === expected.attempt_id)) return { cancelled: true, reason: rec.reason };
+		if (rec && (!cfg.review_plan || !rec.identity.attempt_id || rec.identity.attempt_id === expected.attempt_id)) {
+			return { cancelled: true, reason: rec.reason, ...(rec.cause === "task_timeout" ? { isTimeout: true } : {}) };
+		}
 		const loop = ownLoop(cfg);
 		if (isFallbackInstance(loop, cfg.instance_id)) {
 			const targetRoster = cfg.roster?.find(item => item.instance_id === loop.target);
@@ -551,6 +560,8 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 					instance_id: id,
 				});
 				if (targetCancel.error) return { cancelled: false, error: targetCancel.error };
+				// A task_timeout on an earlier ladder attempt uses up a try; it does NOT cancel the successor!
+				if (targetCancel.record?.cause === "task_timeout") continue;
 				if (targetCancel.record) return { cancelled: true, reason: targetCancel.record.reason };
 				const rawCancel = join(cfg.session_dir, `${id}.cancel.json`);
 				if (existsSync(rawCancel)) return { cancelled: true, reason: `Cancelled node instance ${id}` };
@@ -628,9 +639,22 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 		}
 		settleReviewDisposition(cfg, dispFile);
 		settleWriteScopeAbnormal(cfg, visibleReason, writerMaySurvive);
+		const cancelCause = cfg.model_ladder?.length
+			? readNodeCancelCause(cfg.session_dir, cfg.task_id, cfg.node_id, cfg.persona_name, cfg.instance_id)
+			: { operatorCancel: false, isTimeout: false };
+		const timeoutOnLadder = Boolean(cfg.model_ladder?.length && cancelCause.isTimeout);
+		if (timeoutOnLadder && cfg.succession) {
+			try {
+				updateNodeSuccession(cfg.session_dir, cfg.task_id, cfg.succession.root_instance_id, cfg.succession.sequence, () => ({
+					phase: "failed",
+					error: visibleReason,
+				}));
+			} catch { /* ignore */ }
+		}
 		if (writerMaySurvive) checkoutObservationLease?.keepForSurvivingWriter();
+		else if (timeoutOnLadder) checkoutObservationLease?.park();
 		else settleCheckoutObservation(cfg);
-		if (ownershipAdmitted) persistOwnership("released");
+		if (ownershipAdmitted && !timeoutOnLadder) persistOwnership("released");
 		closeOpenRequests(cfg, "cancelled");
 		completed = true;
 		clearSteeringTimer();
@@ -689,7 +713,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 			}
 		} catch { /* ignore escalation update failure on crash */ }
 		try { atomicJson(errorFile(cfg), { error: message, ...(modelFailureCause ? { model_failure_cause: modelFailureCause } : {}) }); } catch { /* cleanup may have removed session files */ }
-		if (initialized && failurePolicyOf(cfg) === "fail_fast") {
+		if (initialized && failurePolicyOf(cfg) === "fail_fast" && !cfg.model_ladder?.length) {
 			try {
 				publishFailFast({
 					sessionDir: cfg.session_dir,
@@ -743,6 +767,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 		taskId: cfg.task_id,
 		token: cfg.token,
 		waitingFor: cfg.ownership_wait_for ?? [],
+		version: cfg.version,
 		topology: cfg.topology,
 		reviewPlan: cfg.review_plan,
 		lanes: cfg.lanes,
@@ -1156,6 +1181,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 				reason,
 				requestedAt: nowIso,
 				graceMs: config.cancel_grace_ms ?? DEFAULT_CANCEL_GRACE_MS,
+				cause: "task_timeout",
 			});
 			if (!cancelAborted) { cancelAborted = true; ctxRef.abort(); }
 		};
@@ -1217,8 +1243,6 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 			const awaitedLoop = sourceLoop !== ownLoop(config) ? sourceLoop : undefined;
 			const predecessors = config.topology === "graph" ? graphPredecessors(config) : undefined;
 			const upstreamInstances = predecessors ? graphAncestors(predecessors, inboundSources) : (awaitedLoop?.members ?? inboundSources);
-			const sourcePaths = new Map(inboundSources.map(src => [src, predecessors ? graphAncestors(predecessors, [src]) : upstreamInstances]));
-			let lastChainCheckoutWaitAt: number | undefined;
 			const offerPath = (cfg: WorkerConfig, src: string) =>
 				handoffOfferPath(cfg.session_dir, activeKey(cfg), handoffSourceScope(cfg, src));
 			const pollHandoffOwnership = (cfg: WorkerConfig, missing: string[], ownershipWaitSince: string): boolean => {
@@ -1228,11 +1252,13 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 					if (missing.includes(src)) continue;
 					const node = sourceNode(cfg, src);
 					try {
-						const path = resultPath(cfg.session_dir, sourceKey(cfg, src));
-						parseCompletion(readJson<unknown>(path), sourceExpectation(cfg, src));
+						const info = resolveSourceInfo(cfg, src);
+						if (!info) continue;
+						const path = resultPath(cfg.session_dir, info.resultKey);
+						parseCompletion(readJson<unknown>(path), info.expected);
 						const offer = cfg.handoff_protocol ? parseHandoffOffer(readJson<unknown>(offerPath(cfg, src))) : undefined;
-						const ready = parseWorkerReady(readJson<unknown>(readyPath(cfg.session_dir, src)));
-						if (ready.task_id !== cfg.task_id || ready.token !== cfg.token || ready.instance_id !== src) {
+						const ready = parseWorkerReady(readJson<unknown>(readyPath(cfg.session_dir, info.readyInstanceId)));
+						if (ready.task_id !== cfg.task_id || ready.token !== cfg.token || ready.instance_id !== info.readyInstanceId) {
 							throw new Error("readiness identity mismatch");
 						}
 						wake ??= {
@@ -1301,42 +1327,20 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 						// This record is written only after validating the handoff and finding a path conflict.
 						const ownershipWait = handoffOwnershipWait(cfg);
 						if (ownershipWait && joinDecision.outcome === "admit" && pollHandoffOwnership(cfg, withoutOffers, ownershipWait.updated_at)) return;
-						const upstream = readUpstreamProgress(cfg, upstreamInstances, predecessors);
-						const expired = (ids: Iterable<string>) => Date.now() - latestUpstreamProgress(upstream, ids, waitingSince) > dependencyWaitMs;
-						const unresolved = new Set([
-							...(joinDecision.outcome === "wait" ? joinDecision.pendingSources : []),
-							...withoutOffers,
-						]);
-						const unheard = inboundSources.filter(src => !joinWakeSources.has(src));
-						let sources = unresolved.size ? [...unresolved] : unheard.length ? unheard : inboundSources;
-						const waits = hasHumanWait(upstream) ? sources.map(src => upstreamHumanWait(cfg, src, upstream, predecessors)) : [];
-						if (waits.some(Boolean)) {
-							// Human and checkout waits excuse only their own inbound path. Ordinary
-							// heartbeats elsewhere must not hide a lost or stalled sibling.
-							sources = sources.filter((src, i) => waits[i] !== "live" &&
-								!hasLiveCheckoutAdmissionWait(cfg, upstream, sourcePaths.get(src)!) && expired(sourcePaths.get(src)!));
-							if (!sources.length) return;
-						} else {
-							const liveCheckoutWait = sources.some(src => hasLiveCheckoutAdmissionWait(cfg, upstream, sourcePaths.get(src)!));
-							if (liveCheckoutWait) {
-								sources = sources.filter(src => !hasLiveCheckoutAdmissionWait(cfg, upstream, sourcePaths.get(src)!) && expired(sourcePaths.get(src)!));
-								if (!sources.length) return;
-							} else if (!expired(upstreamInstances)) return;
-						}
-						const names = sources.map(src => sourceNode(cfg, src));
-						const reason = `No upstream progress or handoff from ${names.join(", ")} for ${dependencyWaitMs}ms`;
-						const causes = sources.map((src, index): CauseRef => {
-							const state = executionOf(sourceRecord(cfg, src))?.state;
-							if (state === "succeeded" || state === "partial") {
-								const detail = withoutOffers.includes(src)
-									? (ownershipWait ? "its previously validated handoff offer is missing" : "its handoff never arrived")
-									: "its handoff offer is on record but no notification admitted the join";
-								return { node_id: names[index], state: "needs_attention", reason: `${names[index]} finished (${state}) but ${detail}` };
-							}
-							return { node_id: names[index], state: state && state !== "pending" ? state : "needs_attention", reason: processState(cfg, src) === "exited" ? `${names[index]} process exited without recording an outcome` : reason };
+						const decision = evaluateDependentWait({
+							config: cfg,
+							inboundSources,
+							predecessors,
+							awaitedLoop,
+							waitingSince,
+							dependencyWaitMs,
+							joinWakeSources,
+							pendingSources: joinDecision.outcome === "wait" ? joinDecision.pendingSources : [],
+							withoutOffers,
+							ownershipWait,
 						});
-						const missing = causes.filter(cause => cause.reason !== reason).map(cause => cause.reason);
-						timeout = { reason: [reason, ...missing].join("; "), causes };
+						if (decision.action === "wait") return;
+						timeout = { reason: decision.reason, causes: decision.causes };
 					} catch (error) {
 						if (isTransientDbError(error)) {
 							let lastProgress = waitingSince;
@@ -1366,38 +1370,19 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 					const missingOffer = ownershipWait && incoming.handoff_protocol &&
 						!existsSync(offerPath(incoming, incoming.predecessor!));
 					if (ownershipWait && pollHandoffOwnership(incoming, missingOffer ? [incoming.predecessor!] : [], ownershipWait.updated_at)) return;
-					const progressPath = join(config.session_dir, `${config.predecessor}.progress.json`);
-					const progress = existsSync(progressPath) ? readJson<ProgressSnapshot>(progressPath) : undefined;
-					const upstream = predecessors || awaitedLoop ? readUpstreamProgress(config, upstreamInstances, predecessors) : undefined;
-					const chainPredecessor = predecessors || execution ? undefined : workingChainPredecessor(config, config.predecessor!, progress);
-					if (!execution) {
-						if (predecessors && upstream && hasHumanWait(upstream) && upstreamHumanWait(config, config.predecessor!, upstream, predecessors) === "live") return;
-						if (predecessors && upstream && hasLiveCheckoutAdmissionWait(config, upstream, sourcePaths.get(config.predecessor!) ?? [config.predecessor!])) return;
-						if (config.topology === "chain") {
-							if (hasLiveChainCheckoutWait(config, config.predecessor!)) {
-								lastChainCheckoutWaitAt = Date.now();
-								return;
-							}
-						} else if (liveCheckoutAdmissionWait(config, config.predecessor!, progress)) return;
-						if (chainPredecessor && humanWait(config, chainPredecessor.id, chainPredecessor.progress) === "live" && processState(config, config.predecessor!) !== "exited") return;
-					}
-					const lastActivity = upstream ? latestUpstreamProgress(upstream, upstreamInstances, waitingSince)
-						: record.completion ? Date.parse(record.completion.completed_at)
-						: record.disposition ? Date.parse(record.disposition.recorded_at)
-						: chainPredecessor ? progressTimestamp(chainPredecessor.progress) : waitingSince;
-					if (Date.now() - Math.max(lastActivity, lastChainCheckoutWaitAt ?? -Infinity) <= dependencyWaitMs) return;
-					if (ownershipWait) {
-						throw new Error(`${predecessorNode(config)} finished but ${missingOffer
-							? "its previously validated handoff offer is missing"
-							: "its handoff offer is on record but no notification admitted the node"}`);
-					}
-					if (progress?.token === config.token && progress.state === "working" && Number.isFinite(progress.activity_at)) {
-						const hbAge = Math.max(0, Date.now() - progress.updated_at);
-						const process = processState(config, config.predecessor!);
-						const detail = process === "exited" ? "process exited" : hbAge > HEARTBEAT_STALE_MS ? "heartbeat stale" : process === "alive" ? "live but stalled" : "liveness unknown";
-						throw new Error(`No useful progress or handoff from ${config.predecessor} for ${dependencyWaitMs}ms (last heartbeat ${hbAge}ms ago — ${detail})`);
-					}
-					throw new Error(`No predecessor progress or handoff from ${config.predecessor} for ${dependencyWaitMs}ms`);
+					const decision = evaluateDependentWait({
+						config,
+						inboundSources,
+						predecessors,
+						awaitedLoop,
+						waitingSince,
+						dependencyWaitMs,
+						ownershipWait,
+						missingOffer: Boolean(missingOffer),
+						singleExecution: execution,
+					});
+					if (decision.action === "wait") return;
+					throw new Error(decision.reason);
 				} catch (error) {
 					if (isTransientDbError(error) && Date.now() - waitingSince <= dependencyWaitMs) return;
 					// Without a handoff the predecessor's outcome is unresolved. That is this node's attention condition, not a failure it executed.
@@ -2227,16 +2212,28 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 					admitted = wasAdmitted; ctx.abort(); return;
 				}
 				const sessionOf = (srcId: string): string | undefined => {
-					try { return readJson<WorkerReady>(readyPath(config!.session_dir, srcId)).session_id; } catch { return undefined; }
+					try {
+						const info = resolveSourceInfo(config!, srcId);
+						if (!info) return undefined;
+						return readJson<WorkerReady>(readyPath(config!.session_dir, info.readyInstanceId)).session_id;
+					} catch { return undefined; }
 				};
 				const expectedSession = paneWake
 					? (sessionOf(sourceInstanceId) ?? "")
-					: readJson<WorkerReady>(readyPath(config.session_dir, sourceInstanceId)).session_id;
+					: (() => {
+						const info = resolveSourceInfo(config!, sourceInstanceId);
+						if (!info) return undefined;
+						return readJson<WorkerReady>(readyPath(config!.session_dir, info.readyInstanceId)).session_id;
+					})();
+				if (!paneWake && expectedSession === undefined) {
+					admitted = wasAdmitted; ctx.abort(); return;
+				}
+				const resolvedExpectedSession = expectedSession ?? "";
 				const decision = evaluateJoinHandoff({
 					config,
 					inboundInstances: inboundEdges,
 					sourceInstanceId,
-					expectedSession,
+					expectedSession: resolvedExpectedSession,
 					senderSession: details?.sender_session,
 					ignoreSender: paneWake,
 					content,
@@ -2252,8 +2249,10 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 							if (expected.predecessor !== srcId) return undefined;
 							srcAttempt = expected.predecessor_attempt;
 						}
-						const p = resultPath(config!.session_dir, sourceKey(config!, srcId, srcAttempt));
-						return existsSync(p) ? parseCompletion(readJson<unknown>(p), sourceExpectation(config!, srcId, srcAttempt)) : undefined;
+						const info = resolveSourceInfo(config!, srcId, srcAttempt);
+						if (!info) return undefined;
+						const p = resultPath(config!.session_dir, info.resultKey);
+						return existsSync(p) ? parseCompletion(readJson<unknown>(p), info.expected) : undefined;
 					},
 					sessionOf,
 				});
@@ -2307,13 +2306,15 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 				acceptedJoinHandoffs = claimed.claim.handoff_ids;
 				rememberClaim(claimed.claim.handoff_ids, inbound);
 				predecessorResults = decision.edges.map(edge => {
-					const srcAttemptId = attemptKey(config!.review_plan, edge.sourceInstanceId, attemptNumber(edge.predecessor.identity?.attempt_id));
+					const info = resolveSourceInfo(config!, edge.sourceInstanceId);
+					const srcAttemptId = info?.expected.attempt_id ?? attemptKey(config!.review_plan, edge.sourceInstanceId, attemptNumber(edge.predecessor.identity?.attempt_id));
+					const resKey = info?.resultKey ?? srcAttemptId;
 					return {
 						instanceId: edge.sourceInstanceId,
 						nodeId: sourceNode(config!, edge.sourceInstanceId),
 						attemptId: srcAttemptId,
 						result: edge.predecessor.result,
-						path: resultPath(config!.session_dir, srcAttemptId),
+						path: resultPath(config!.session_dir, resKey),
 					};
 				});
 			} catch (error) {
@@ -2384,15 +2385,18 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 				const content = inbound.content;
 				const paneWake = inbound.customType === "bootstrap-pane-wake";
 				let expectedSession: string | undefined;
+				const singleInfo = resolveSourceInfo(config, incoming.predecessor);
+				if (!singleInfo) { admitted = wasAdmitted; ctx.abort(); return; }
+				const readyInstance = singleInfo.readyInstanceId;
 				if (paneWake) {
 					try {
-						const ready = readJson<WorkerReady>(readyPath(config.session_dir, incoming.predecessor));
+						const ready = readJson<WorkerReady>(readyPath(config.session_dir, readyInstance));
 						if (typeof ready?.session_id === "string" && ready.session_id) expectedSession = ready.session_id;
 					} catch { /* sender identity is not required for a pane wake-up */ }
 				} else {
-					const ready = readJson<WorkerReady>(readyPath(config.session_dir, incoming.predecessor));
+					const ready = readJson<WorkerReady>(readyPath(config.session_dir, readyInstance));
 					const expected = config.review_plan ? parseWorkerReady(ready) : ready;
-					if (config.review_plan && (expected.task_id !== config.task_id || expected.token !== config.token || expected.instance_id !== incoming.predecessor)) {
+					if (config.review_plan && (expected.task_id !== config.task_id || expected.token !== config.token || expected.instance_id !== readyInstance)) {
 						throw new Error("Predecessor readiness identity mismatch");
 					}
 					expectedSession = expected.session_id;
@@ -2405,12 +2409,14 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 					if (!finalization) { admitted = wasAdmitted; ctx.abort(); return; }
 					incoming = { ...incoming, predecessor_attempt: attemptNumber(finalization.attempt_id) };
 				}
-				predecessorPath = resultPath(config.session_dir, predecessorKey(incoming));
+				const ladderDone = Boolean(incoming.predecessor && readRootWorkerConfigSafe(config.session_dir, incoming.predecessor)?.model_ladder?.length);
+				predecessorPath = resultPath(config.session_dir, ladderDone ? singleInfo.resultKey : predecessorKey(incoming));
 				// Coms only wakes this worker. The durable records decide whether the work may execute (handoff.ts): who sent it, whether it was
 				// already accepted, and that the offer matches this run, attempts and the saved input.
+				const predExp = ladderDone ? singleInfo.expected : predecessorExpectation(incoming);
 				const decision = evaluateHandoff({
 					config: incoming, expectedSession: expectedSession ?? "", senderSession: details?.sender_session, ignoreSender: paneWake, content,
-					loadPredecessor: () => parseCompletion(readJson<unknown>(predecessorPath!), predecessorExpectation(incoming)),
+					loadPredecessor: () => parseCompletion(readJson<unknown>(predecessorPath!), predExp),
 				});
 				if (decision.outcome === "duplicate") {
 					// A replay of an accepted handoff: the original acceptance stands, nothing restarts, and work already under way keeps its tools.
@@ -2725,6 +2731,68 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 			? `The handoff notification only wakes you: your input${attemptScope} was accepted durably before this turn, so a repeated notification for the same handoff will not restart this attempt.\n`
 			: "";
 		const systemPrompt = buildAttemptSystemPrompt(basePrompt, config, taskInput);
+		let successionHistoryBlock = "";
+		let successionPeerData = "";
+		if (isSuccessionWorker && config.model_ladder?.length) {
+			// Finding 7: give fresh agents the exact same upstream data section the root's admitted attempt had.
+			try {
+				const rootCfg = readRootWorkerConfigSafe(config.session_dir, config.succession!.root_instance_id);
+				if (rootCfg) {
+					const rootInbound = inboundEdgesOf(rootCfg);
+					if (rootInbound.length > 1) {
+						const loaded = rootInbound.flatMap(srcId => {
+							const info = resolveSourceInfo(rootCfg, srcId);
+							if (!info) return [];
+							const p = resultPath(rootCfg.session_dir, info.resultKey);
+							if (!existsSync(p)) return [];
+							const comp = parseCompletion(readJson<unknown>(p), info.expected);
+							return [{
+								instanceId: srcId,
+								nodeId: sourceNode(rootCfg, srcId),
+								attemptId: comp.identity?.attempt_id ?? info.expected.attempt_id,
+								result: comp.result,
+								path: p,
+							}];
+						});
+						if (loaded.length > 0) {
+							successionPeerData = formatPeerDataSection({ config: rootCfg, predecessorResults: loaded, upstreamIndex });
+						}
+					} else if (rootInbound.length === 1) {
+						const srcId = rootInbound[0]!;
+						const info = resolveSourceInfo(rootCfg, srcId);
+						if (info) {
+							const p = resultPath(rootCfg.session_dir, info.resultKey);
+							if (existsSync(p)) {
+								const comp = parseCompletion(readJson<unknown>(p), info.expected);
+								successionPeerData = formatPeerDataSection({
+									config: { ...rootCfg, predecessor: srcId },
+									predecessorResult: comp.result,
+									predecessorPath: p,
+									upstreamIndex,
+								});
+							}
+						}
+					}
+				}
+			} catch { /* best effort upstream context recovery */ }
+			try {
+				const collected = collectLadderAttempts({
+					sessionDir: config.session_dir,
+					runId: config.task_id,
+					nodeId: config.node_id,
+					personaName: config.persona_name,
+					rootInstanceId: config.succession!.root_instance_id,
+					ladder: config.model_ladder,
+					hasReviewPlan: Boolean(config.review_plan),
+					version: config.version,
+					runLockHeld: true,
+				});
+				const prior = collected.attempts.filter(att => att.instance_id !== config!.instance_id);
+				if (prior.length > 0) {
+					successionHistoryBlock = `\n${formatLadderAttemptHistory(prior)}\n`;
+				}
+			} catch { /* keep generic checkout note if history cannot be read */ }
+		}
 		let turnMessage = isSuccessionWorker
 			? {
 				customType: "bootstrap-succession-assignment",
@@ -2734,7 +2802,10 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 					`${identityLine(config)}\n` +
 					handoffLine +
 					wakeNote +
-					`Earlier changes may remain in the checkout; inspect the checkout before editing.\n` +
+					(successionPeerData ? `${successionPeerData}\n` : "") +
+					(successionHistoryBlock
+						? successionHistoryBlock
+						: `Earlier changes remain in the checkout and may be rewritten.\n`) +
 					`\nPerform your assigned task and call bootstrap_complete${attemptScope}.`
 				).trim(),
 			}
@@ -3261,6 +3332,59 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 					config = currentWorkerConfig()!;
 				}
 				completed = true;
+				const ladderNextStep = config.model_ladder?.length
+					? workerLadderNextStep(config, {
+						status: result.status,
+						summary: result.summary,
+						writeScopeBlocked: Boolean(writeScopeFailureReason) || completion.handoff_suppression === "write_scope",
+					})
+					: undefined;
+				const ladderRetainsHold = Boolean(ladderNextStep && (ladderNextStep.action === "fresh_same_rung" || ladderNextStep.action === "next_rung" || ladderNextStep.action === "needs_attention"));
+				if (ladderNextStep?.action === "finished") {
+					const rootInstanceId = config.succession?.root_instance_id ?? config.instance_id;
+					const lastAttemptNum = (config.succession?.sequence ?? 0) + 1;
+					const lastKey = config.review_plan ? (config.attempt_id ?? `${config.instance_id}.${lastAttemptNum}`) : config.instance_id;
+					let lastRungIndex = 0;
+					let lastTryInRung = 1;
+					try {
+						const collected = collectLadderAttempts({
+							sessionDir: config.session_dir,
+							runId: config.task_id,
+							nodeId: config.node_id,
+							personaName: config.persona_name,
+							rootInstanceId,
+							ladder: config.model_ladder!,
+							hasReviewPlan: Boolean(config.review_plan),
+							version: config.version,
+							runLockHeld: true,
+						});
+						const selfAtt = collected.attempts.find(att => att.instance_id === config.instance_id);
+						if (selfAtt) {
+							lastRungIndex = selfAtt.rung_index;
+							lastTryInRung = selfAtt.try_in_rung;
+						}
+					} catch { /* fall back to default slot metadata */ }
+					try {
+						writeLadderFinal(config.session_dir, {
+							version: 1,
+							run_id: config.task_id,
+							node_id: config.node_id,
+							root_instance_id: rootInstanceId,
+							final_outcome: ladderNextStep.final_outcome,
+							last_attempt: lastAttemptNum,
+							last_instance_id: config.instance_id,
+							last_attempt_id: config.attempt_id ?? `${config.instance_id}.${lastAttemptNum}`,
+							last_key: lastKey,
+							last_model: completion.usage?.model ?? config.expected_model ?? config.model_ladder![0]!.model,
+							last_rung_index: lastRungIndex,
+							last_try_in_rung: lastTryInRung,
+							...(ladderNextStep.last_partial_stands ? { last_partial_stands: true } : {}),
+							...(ladderNextStep.capped_by ? { capped_by: ladderNextStep.capped_by } : {}),
+							reason: ladderNextStep.reason,
+							finalized_at: new Date().toISOString(),
+						});
+					} catch { /* dispatcher can finalize if exclusive write raced */ }
+				}
 				if (config.succession) {
 					try {
 						updateNodeSuccession(
@@ -3268,9 +3392,21 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 							config.task_id,
 							config.succession.root_instance_id,
 							config.succession.sequence,
-							() => result.status === "failure"
-								? { phase: "failed", error: result.summary }
-								: { phase: "completed" },
+							() => {
+								if (ladderNextStep) {
+									if (ladderNextStep.action === "needs_attention") return { phase: "uncertain", error: ladderNextStep.reason };
+									if (ladderNextStep.action === "fresh_same_rung" || ladderNextStep.action === "next_rung") return { phase: "failed", error: ladderNextStep.reason };
+									if (ladderNextStep.action === "finished") {
+										return ladderNextStep.final_outcome === "success" || ladderNextStep.final_outcome === "partial"
+											? { phase: "completed" }
+											: { phase: "failed", error: ladderNextStep.reason };
+									}
+									return { phase: "completed" };
+								}
+								return result.status === "failure"
+									? { phase: "failed", error: result.summary }
+									: { phase: "completed" };
+							},
 						);
 					} catch { /* ignore succession update error on completion */ }
 				}
@@ -3278,15 +3414,25 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 				clearSteeringTimer();
 				clearUnseenPollSteering(config);
 				const loop = ownLoop(config);
-				if ((!loop || !config.write_paths?.length) && !((config.succession || config.retain_hold_on_failure) && result.status === "failure")) {
+				const retainForSuccession = ladderNextStep
+					? ladderRetainsHold
+					: Boolean((config.succession || config.retain_hold_on_failure) && result.status === "failure");
+				if ((!loop || !config.write_paths?.length) && !retainForSuccession) {
 					persistOwnership("released");
 				}
-				if (result.status === "failure") publishFailure(config, result.summary);
+				if (ladderNextStep) {
+					if (ladderNextStep.action === "finished" && (ladderNextStep.final_outcome === "failure" || ladderNextStep.final_outcome === "exhausted")) {
+						publishFailure(config, ladderNextStep.reason);
+					}
+				} else if (result.status === "failure") {
+					publishFailure(config, result.summary);
+				}
 				if (predecessorTimer) { clearInterval(predecessorTimer); predecessorTimer = undefined; }
 				if (failFastTimer) { clearInterval(failFastTimer); failFastTimer = undefined; }
 				// Deliberately omit contracts.ts's roster fallback: team runs share a roster with no deliverable outbound edges.
 				const outbound = config.outbound_edges ?? (config.successor ? [config.successor] : []);
-				let suppressHandoff = Boolean(writeScopeFailureReason) || completion.handoff_suppression === "write_scope";
+				const ladderFinalizedOk = ladderNextStep?.action === "finished" && (ladderNextStep.final_outcome === "success" || ladderNextStep.final_outcome === "partial");
+				let suppressHandoff = Boolean(writeScopeFailureReason) || completion.handoff_suppression === "write_scope" || ladderRetainsHold || (Boolean(ladderNextStep) && !ladderFinalizedOk);
 				if (loop) {
 					const reviewer = loop.reviewer === config.instance_id;
 					const verdict = reviewer ? reviewVerdict(loop, result) : undefined;
@@ -3372,6 +3518,9 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 					: config.review_plan && completion.identity
 					? reviewRoutes(config.session_dir, completion.identity, config.review_plan, result, outbound)
 					: outbound.map(instance => ({ instance, attempt: 1 }));
+				const handoffSourceConfig = config.succession?.root_instance_id
+					? { ...config, instance_id: config.succession.root_instance_id }
+					: config;
 				const deliverHandoffEdge = async (
 					dest: string,
 					destinationAttempt: number,
@@ -3393,7 +3542,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 					}
 					// The durable offer comes first: the notification only wakes the destination, which decides from this record.
 					let offer = config.handoff_protocol
-						? offerHandoff(config, completion, path, undefined, undefined, dest, sourceScope, destinationAttempt)
+						? offerHandoff(handoffSourceConfig, completion, path, undefined, undefined, dest, sourceScope, destinationAttempt)
 						: undefined;
 					const safeRecordOutcome = (transport: "failed" | "skipped", reason: string) => {
 						if (!offer) return;
@@ -3403,7 +3552,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 					};
 					try {
 						let comsError: string | undefined;
-						const notificationPrompt = handoffNotification(config, offer, path, result.status === "failure");
+						const notificationPrompt = handoffNotification(handoffSourceConfig, offer, path, result.status === "failure");
 						const callableTools = (ctx as { tools?: ReadonlyArray<string | { name?: string }> }).tools;
 						const hasToolsList = Array.isArray(callableTools);
 						const canExecuteComsTool = typeof ctx.executeTool === "function"
@@ -3499,11 +3648,12 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 					const queuedOffers: HandoffOffer[] = [];
 					const failedEdges: Array<[string, string]> = [];
 					let pendingEscalationDelivery = false;
+					const edgeSourceScope = config.succession?.root_instance_id ?? config.instance_id;
 					for (const { instance: dest, attempt: destinationAttempt } of routes) {
 						if (edgeDeliveries[dest]?.state === "sent") continue;
 						const destinationKey = attemptKey(config.review_plan, dest, destinationAttempt);
-						const offerFile = handoffOfferPath(config.session_dir, destinationKey, config.instance_id);
-						const claimFile = handoffClaimPath(config.session_dir, destinationKey, config.instance_id);
+						const offerFile = handoffOfferPath(config.session_dir, destinationKey, edgeSourceScope);
+						const claimFile = handoffClaimPath(config.session_dir, destinationKey, edgeSourceScope);
 						let existingOffer: HandoffOffer | undefined;
 						if (config.handoff_protocol && existsSync(offerFile)) {
 							try { existingOffer = parseHandoffOffer(readJson<unknown>(offerFile)); } catch { /* fall through */ }
@@ -3529,7 +3679,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 							continue;
 						}
 						try {
-							const edgeResult = await deliverHandoffEdge(dest, destinationAttempt, config.instance_id);
+							const edgeResult = await deliverHandoffEdge(dest, destinationAttempt, edgeSourceScope);
 							config = currentWorkerConfig()!;
 							if (edgeResult.sent) {
 								if (edgeResult.offer) queuedOffers.push(edgeResult.offer);
@@ -3600,16 +3750,16 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 				}
 				const successor = config.successor;
 				let handoffOffer: HandoffOffer | undefined;
-				if (successor) {
-					const chainScope = config.review_plan || config.outbound_edges !== undefined ? config.instance_id : undefined;
+				if (suppressHandoff || !successor) {
+					// Interim ladder attempts and suppressed completions must not queue a chain offer.
+					completion.delivery = "not_required";
+				} else {
+					const chainScope = config.review_plan || config.outbound_edges !== undefined ? (config.succession?.root_instance_id ?? config.instance_id) : undefined;
 					const chainResult = await deliverHandoffEdge(successor, 1, chainScope);
 					config = currentWorkerConfig()!;
 					if (!chainResult.sent) throw new Error(chainResult.error);
 					handoffOffer = chainResult.offer;
 					completion.delivery = "sent";
-				} else {
-					// The durable result is authoritative; dispatcher messaging is optional and never required for collection.
-					completion.delivery = "not_required";
 				}
 				atomicJson(path, completion);
 				delivered = true;

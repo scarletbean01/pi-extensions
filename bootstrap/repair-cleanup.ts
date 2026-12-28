@@ -55,6 +55,8 @@ import {
 } from "./steering.ts";
 import { advanceAllSuccessions, needsAnySuccessionAdvance } from "./succession.ts";
 import { readNodeSuccessions } from "./succession-store.ts";
+import { advanceModelLadders } from "./ladder-runner.ts";
+import { needsAnyLadderAdvance } from "./ladder-state.ts";
 import { contradictoryAdmissionReason, currentAttempt, handoffClaimPath, handoffOfferPath, markHandoffQueued, parseHandoffOffer, sendViaUnixComs } from "./handoff.ts";
 import { verifyManagedBoundReviewPlan } from "./factory-requests.ts";
 import { effectiveDependencyPolicy, decideAdmission, executionFromResult } from "./outcomes.ts";
@@ -578,13 +580,15 @@ export function statusWithCleanup(
 	const observed = allowMissingSessionForVisibility ? deps.readStatusForVisibility(taskId, cwd) : deps.readStatus(taskId, cwd);
 	if (allowMissingSessionForVisibility && observed.manifest.session_dir_removed) return observed;
 	if (isFactoryManagedRun(deps, taskId, cwd, observed.manifest)) return observed;
-	const hasCommittedEscalation = needsAnySuccessionAdvance(observed.manifest);
+	const hasCommittedEscalation = needsAnySuccessionAdvance(observed.manifest) || needsAnyLadderAdvance(observed.manifest);
 	if (!hasCommittedEscalation && !evaluateAutomaticCleanup(deps, observed).ready) return observed;
 	return withRunLock(join(deps.store.indexRoot, taskId), async () => {
 		const loaded = deps.store.load(taskId, cwd, allowMissingSessionForVisibility);
 		if (allowMissingSessionForVisibility && loaded.session_dir_removed) return readStatusWithStandaloneRepair(deps, observeManifest(deps, loaded));
 		const manifest = reconcileRun(deps, loaded, true);
+		await advanceModelLadders(manifest);
 		await advanceAllSuccessions(successionDeps(deps), manifest, signal);
+		await advanceModelLadders(manifest);
 		const status = readStatusWithStandaloneRepair(deps, manifest);
 		if (!evaluateAutomaticCleanup(deps, status).ready) return status;
 
@@ -1563,6 +1567,7 @@ async function cancelEntries(
 			continue;
 		}
 		// Persist durable cancellation intent BEFORE signalling the worker.
+		// If a task timeout already wrote the cancel record, writeCancelRecord atomically upgrades it.
 		const cancelRecord = writeCancelRecord(manifest.session_dir, {
 			identity: cancelIdentity(manifest, entry),
 			scope,

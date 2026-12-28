@@ -92,6 +92,8 @@ import {
 } from "./write-scope.ts";
 import type { DelegateEvidence } from "./delegate-evidence.ts";
 import { modelFailureLabel, readModelFailureCause, type ModelFailureCause } from "./model-failure.ts";
+import { collectLadderAttempts, resolveLadderNodeSpeaker, runAttemptBudgetInfo } from "./ladder-state.ts";
+import { slotForNextAttempt, summarizeLadder, type LadderAttemptRecord } from "./model-ladder.ts";
 
 /** One agent's observable state, derived from durable files only (never from Herdr idle status). */
 export interface AgentState {
@@ -102,6 +104,14 @@ export interface AgentState {
 	command_evidence?: CommandEvidence;
 	delegate_evidence?: DelegateEvidence;
 	model_failure_cause?: ModelFailureCause;
+	/** Current model for a ladder node (derived from durable records via `model-ladder.ts`). */
+	current_model?: string;
+	ladder_rung?: number;
+	ladder_total_rungs?: number;
+	ladder_try?: number;
+	ladder_rung_tries?: number;
+	waiting_for_next_agent?: boolean;
+	ladder_attempts?: LadderAttemptRecord[];
 	node_id: string;
 	persona_name: string;
 	attempt_id?: string;
@@ -892,6 +902,7 @@ export function resolveAgentOwnershipStatus(params: {
 			taskId: manifest.task_id,
 			token: manifest.token,
 			waitingFor: entry.ownership_wait_for,
+			version: manifest.version,
 			topology: manifest.topology,
 			reviewPlan: manifest.review_plan,
 			lanes: manifest.lanes,
@@ -1126,8 +1137,14 @@ export function evaluateAutomaticCleanup(
 		try {
 			const attempt = attemptNumber(agent.attempt_id);
 			const isFallbackTargetAttempt = Boolean(loop?.target === entry.instance_id && loop.fallback?.instance_id && attempt === fallbackAttemptNumber(loop));
-			const actorInstance = isFallbackTargetAttempt ? loop!.fallback!.instance_id! : entry.instance_id;
+			const ladderSpeaker = entry.model_ladder?.length ? resolveLadderNodeSpeaker(session_dir, task_id, entry.instance_id) : { state: "not_ladder" as const };
+			const actorInstance = isFallbackTargetAttempt
+				? loop!.fallback!.instance_id!
+				: ladderSpeaker.state === "done"
+					? ladderSpeaker.final.last_instance_id
+					: entry.instance_id;
 			const actorPersona = isFallbackTargetAttempt ? loop!.fallback!.persona : entry.persona_name;
+			const actorAttemptId = ladderSpeaker.state === "done" ? ladderSpeaker.final.last_attempt_id : agent.attempt_id;
 			const actorEntry = { ...entry, instance_id: actorInstance, persona_name: actorPersona };
 			if (loop?.fallback?.instance_id) {
 				const esc = readEscalation(session_dir, task_id, loop);
@@ -1151,8 +1168,8 @@ export function evaluateAutomaticCleanup(
 			const cancelInfo = readCancelRecordSafe(session_dir, cancelIdentity(manifest, actorEntry));
 			const targetCancelInfo = isFallbackTargetAttempt ? readCancelRecordSafe(session_dir, cancelIdentity(manifest, entry)) : { record: undefined };
 			if (cancelInfo.error || targetCancelInfo.error) return { ready: false };
-			const key = attemptKey(manifest.review_plan, actorInstance, attempt);
-			const { claim, error } = readOutcomeClaimSafe(session_dir, cancelIdentity(manifest, actorEntry, agent.attempt_id), key);
+			const key = ladderSpeaker.state === "done" ? ladderSpeaker.final.last_key : attemptKey(manifest.review_plan, actorInstance, attempt);
+			const { claim, error } = readOutcomeClaimSafe(session_dir, cancelIdentity(manifest, actorEntry, actorAttemptId), key);
 			if (error || claim?.outcome === "cancelled" || ((runCancelRequested || cancelInfo.record || targetCancelInfo.record) && claim?.outcome !== "completed")) {
 				return { ready: false, waitReason: `Automatic cleanup is blocked by cancellation state on ${agent.node_id}.` };
 			}
@@ -1160,7 +1177,7 @@ export function evaluateAutomaticCleanup(
 				...expectationFor(manifest, entry),
 				instance_id: actorInstance,
 				persona_name: actorPersona,
-				attempt_id: agent.attempt_id,
+				attempt_id: actorAttemptId,
 			});
 			if (completion.result.status !== "success" || existsSync(dispositionPath(session_dir, key))) return { ready: false };
 			const ready = parseWorkerReady(readJson<unknown>(readyPath(session_dir, actorInstance)));
@@ -1997,7 +2014,10 @@ export function observeRunStatus(
 					return { check, status };
 				});
 			} else {
-				state.evidence = verifyEvidence(manifest.session_dir, entry.instance_id, manifest.project_cwd, entry.required_checks, manifest.task_id, key, statusSnapshotOptions).map(({ check, status }) => ({ check, status }));
+				const speaker = entry.model_ladder?.length ? resolveLadderNodeSpeaker(manifest.session_dir, manifest.task_id, entry.instance_id) : { state: "not_ladder" as const };
+				const evInstance = speaker.state === "done" ? speaker.final.last_instance_id : speaker.state === "waiting" ? speaker.active_instance_id : entry.instance_id;
+				const evKey = speaker.state === "done" ? speaker.final.last_key : speaker.state === "waiting" ? (manifest.review_plan && speaker.active_attempt_id ? speaker.active_attempt_id : speaker.active_instance_id) : key;
+				state.evidence = verifyEvidence(manifest.session_dir, evInstance, manifest.project_cwd, entry.required_checks, manifest.task_id, evKey, statusSnapshotOptions).map(({ check, status }) => ({ check, status }));
 			}
 		}
 	}
@@ -2423,6 +2443,117 @@ export function observeRunStatus(
 				delete rootState.error;
 				if (!pending.includes(rootState.node_id)) pending.push(rootState.node_id);
 			}
+		}
+		// Project model-ladder state (current model, rung/try, waiting for next agent) from the single pure rules module.
+		if (manifest.pane_manifest.some(entry => entry.model_ladder?.length)) {
+		const runBudgetInfo = (() => {
+			try { return runAttemptBudgetInfo(manifest); } catch { return {}; }
+		})();
+		for (const rootEntry of manifest.pane_manifest) {
+			if (!rootEntry.model_ladder?.length) continue;
+			const rootState = stateByInstance.get(rootEntry.instance_id);
+			if (!rootState) continue;
+			try {
+				const collected = collectLadderAttempts({
+					sessionDir: manifest.session_dir,
+					runId: manifest.task_id,
+					nodeId: rootEntry.node_id,
+					personaName: rootEntry.persona_name,
+					rootInstanceId: rootEntry.instance_id,
+					ladder: rootEntry.model_ladder,
+					hasReviewPlan,
+					version: manifest.version,
+					runLockHeld: runLockIsHeld,
+				});
+				const latestSucc = collected.latest_succession;
+				const activeSucc = collected.pending && latestSucc
+					? (() => {
+						const slot = slotForNextAttempt(rootEntry.model_ladder!, collected.attempts);
+						return {
+							attempt: latestSucc.sequence + 1,
+							model: latestSucc.successor_model ?? slot?.rung.model ?? rootEntry.model_ladder![0]!.model,
+							...(slot?.rung.thinking !== undefined ? { thinking: slot.rung.thinking } : {}),
+							rung_index: slot?.rung_index ?? Math.max(0, rootEntry.model_ladder!.length - 1),
+							try_in_rung: slot?.try_in_rung ?? 1,
+						};
+					})()
+					: undefined;
+				const summary = summarizeLadder({
+					ladder: rootEntry.model_ladder,
+					attempts: collected.attempts,
+					remaining_run_budget: runBudgetInfo.remaining,
+					cap_label: runBudgetInfo.cap_label,
+					active_attempt: activeSucc,
+				});
+				rootState.current_model = summary.current_model;
+				rootState.ladder_rung = summary.current_rung_index + 1;
+				rootState.ladder_total_rungs = summary.total_rungs;
+				rootState.ladder_try = summary.current_try_in_rung;
+				rootState.ladder_rung_tries = summary.rung_tries_allowed;
+				rootState.ladder_attempts = collected.attempts;
+				if (collected.final_record) {
+					rootState.current_model = collected.final_record.last_model;
+					rootState.waiting_for_next_agent = false;
+					settledPending.add(rootState.node_id);
+					for (let idx = workerErrors.length - 1; idx >= 0; idx--) {
+						if (workerErrors[idx]!.startsWith(`${nodeLabel(rootEntry)}:`)) workerErrors.splice(idx, 1);
+					}
+					if (collected.final_record.final_outcome === "exhausted" || collected.final_record.final_outcome === "failure") {
+						rootState.execution = "failed";
+						rootState.state = "done";
+						rootState.execution_reason = collected.final_record.reason;
+						rootState.error = collected.final_record.reason;
+					} else if (collected.final_record.final_outcome === "blocked") {
+						rootState.execution = "blocked";
+						rootState.state = "done";
+						rootState.execution_reason = collected.final_record.reason;
+						delete rootState.error;
+					} else if (collected.final_record.final_outcome === "cancelled") {
+						rootState.execution = "cancelled";
+						rootState.state = "done";
+						rootState.execution_reason = collected.final_record.reason;
+						delete rootState.error;
+					} else if (collected.final_record.final_outcome === "partial") {
+						rootState.execution = "partial";
+						rootState.state = "done";
+						rootState.execution_reason = collected.final_record.reason;
+						delete rootState.error;
+					} else if (collected.final_record.final_outcome === "success") {
+						rootState.execution = "succeeded";
+						rootState.state = "done";
+						rootState.execution_reason = collected.final_record.reason;
+						delete rootState.error;
+					}
+					continue;
+				}
+				const succWaitingToStart = latestSucc && (
+					latestSucc.phase === "committed" || latestSucc.phase === "fencing_original" || latestSucc.phase === "launching"
+				);
+				const needsNextAgent = !collected.pending && !collected.root_blocked && !collected.cancelled && (
+					summary.next_step.action === "fresh_same_rung" || summary.next_step.action === "next_rung"
+				);
+				if (succWaitingToStart || needsNextAgent) {
+					const waitingReason = succWaitingToStart ? latestSucc!.trigger_reason : summary.next_step.reason;
+					rootState.waiting_for_next_agent = true;
+					rootState.execution = "waiting";
+					rootState.state = "waiting";
+					rootState.execution_reason = `waiting for next agent on ${summary.current_model} (try ${summary.current_try_in_rung}/${summary.rung_tries_allowed}, rung ${summary.current_rung_index + 1}/${summary.total_rungs}): ${waitingReason}`;
+					delete rootState.error;
+					if (!pending.includes(rootState.node_id)) pending.push(rootState.node_id);
+					for (let idx = workerErrors.length - 1; idx >= 0; idx--) {
+						if (workerErrors[idx]!.startsWith(`${nodeLabel(rootEntry)}:`)) workerErrors.splice(idx, 1);
+					}
+				} else {
+					rootState.waiting_for_next_agent = false;
+				}
+			} catch (error) {
+				const reason = errorMessage(error);
+				rootState.error ??= reason;
+				rootState.execution = "needs_attention";
+				rootState.execution_reason = reason;
+				if (!pending.includes(rootState.node_id)) pending.push(rootState.node_id);
+			}
+		}
 		}
 	}
 	for (const agent of agents) {

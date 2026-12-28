@@ -1,0 +1,382 @@
+/**
+ * Pure model-ladder decision rules (single source of truth for workers, launcher,
+ * status, recovery, and reports). Zero filesystem, Host, or runtime side effects.
+ */
+import type { ModelFailureCause } from "./model-failure.ts";
+import type { ResolvedModelRung } from "./model-utils.ts";
+
+export type LadderAttemptOutcome =
+	| "successful"
+	| "unsuccessful"
+	| "rejected"
+	| "unreachable"
+	| "stopped_for_attention"
+	| "not_counted";
+
+export interface LadderAttemptRecord {
+	/** 1-based node attempt number. */
+	attempt: number;
+	instance_id: string;
+	attempt_id: string;
+	model: string;
+	thinking?: string;
+	/** 0-based rung index in the resolved ladder. */
+	rung_index: number;
+	/** 1-based try number within the rung. */
+	try_in_rung: number;
+	outcome: LadderAttemptOutcome;
+	reason?: string;
+	status?: "success" | "partial" | "failure";
+	model_failure_cause?: ModelFailureCause;
+}
+
+export interface LadderOutcomeInput {
+	has_result?: boolean;
+	status?: "success" | "partial" | "failure";
+	error?: string;
+	model_failure_cause?: ModelFailureCause;
+	cancelled?: boolean;
+	waiting_for_human?: boolean;
+	write_scope_blocked?: boolean;
+	stop_unproven?: boolean;
+	interrupted?: boolean;
+	rejected?: boolean;
+}
+
+export type LadderNextStep =
+	| { action: "continue_in_session"; reason: string }
+	| {
+		action: "fresh_same_rung";
+		rung_index: number;
+		try_in_rung: number;
+		next_attempt: number;
+		model: string;
+		thinking?: string;
+		reason: string;
+	}
+	| {
+		action: "next_rung";
+		rung_index: number;
+		try_in_rung: number;
+		next_attempt: number;
+		model: string;
+		thinking?: string;
+		reason: string;
+	}
+	| { action: "persona_fallback"; reason: string }
+	| {
+		action: "finished";
+		final_outcome: "success" | "partial" | "failure" | "exhausted";
+		reason: string;
+		capped_by?: string;
+		last_partial_stands?: boolean;
+	}
+	| { action: "needs_attention"; reason: string };
+
+export interface LadderContext {
+	ladder: readonly ResolvedModelRung[];
+	attempts: readonly LadderAttemptRecord[];
+	/** Remaining run-wide attempt budget (0 means no further attempt may start). */
+	remaining_run_budget?: number;
+	/** Human-readable cap name when `remaining_run_budget === 0`. */
+	cap_label?: string;
+	/** Whether the enclosing loop declares a persona fallback. */
+	has_persona_fallback?: boolean;
+	/** Whether the node is being revised inside an active review loop. */
+	in_review_loop?: boolean;
+	/** Currently active/committed successor not yet recorded in `attempts` (keeps status accurate on the last attempt). */
+	active_attempt?: {
+		attempt: number;
+		model: string;
+		thinking?: string;
+		rung_index: number;
+		try_in_rung: number;
+	};
+}
+
+export interface LadderSummary {
+	current_rung_index: number;
+	total_rungs: number;
+	current_try_in_rung: number;
+	rung_tries_allowed: number;
+	current_model: string;
+	current_thinking?: string;
+	skipped_rungs: number[];
+	used_tries_by_rung: number[];
+	total_tries_allowed: number;
+	total_tries_used: number;
+	next_step: LadderNextStep;
+}
+
+/** Total number of tries declared across all rungs of a ladder. */
+export function totalLadderTries(ladder: readonly ResolvedModelRung[]): number {
+	return ladder.reduce((sum, rung) => sum + rung.tries, 0);
+}
+
+/**
+ * Classify one attempt outcome according to the ladder spec:
+ * - Blocked write scope, unproven stop, or interrupted launch stop for attention.
+ * - Cancellation and waiting for a person never use up a try.
+ * - Unreachable model marks its rung skipped for the rest of the ladder.
+ * - `partial` counts as an unsuccessful try; `success` finishes (unless rejected in a loop).
+ * - Failure, crash, timeout, missing result, or unclear evidence count as unsuccessful.
+ */
+export function classifyAttemptOutcome(input: LadderOutcomeInput): LadderAttemptOutcome {
+	if (input.stop_unproven || input.interrupted || input.write_scope_blocked) {
+		return "stopped_for_attention";
+	}
+	if (input.cancelled || input.waiting_for_human) {
+		return "not_counted";
+	}
+	if (input.model_failure_cause !== undefined) {
+		return "unreachable";
+	}
+	if (input.has_result && input.status === "success") {
+		return input.rejected ? "rejected" : "successful";
+	}
+	if (input.has_result && input.status === "partial") {
+		return "unsuccessful";
+	}
+	return "unsuccessful";
+}
+
+function advanceStats(ladder: readonly ResolvedModelRung[], attempts: readonly LadderAttemptRecord[]) {
+	const usedByRung = ladder.map(() => 0);
+	const skipped = new Set<number>();
+	let stoppedReason: string | undefined;
+	for (const att of attempts) {
+		if (att.outcome === "stopped_for_attention") {
+			stoppedReason ??= att.reason ?? `Attempt ${att.attempt} (${att.model}) stopped for attention`;
+			continue;
+		}
+		if (att.rung_index < 0 || att.rung_index >= ladder.length) continue;
+		if (att.outcome === "unreachable") {
+			skipped.add(att.rung_index);
+		} else if (att.outcome === "unsuccessful" || att.outcome === "rejected") {
+			usedByRung[att.rung_index] = (usedByRung[att.rung_index] ?? 0) + 1;
+		}
+	}
+	return { usedByRung, skipped, stoppedReason };
+}
+
+function findNextAvailableRung(
+	ladder: readonly ResolvedModelRung[],
+	usedByRung: readonly number[],
+	skipped: ReadonlySet<number>,
+): { rung_index: number; try_in_rung: number; rung: ResolvedModelRung } | undefined {
+	for (let i = 0; i < ladder.length; i++) {
+		if (skipped.has(i)) continue;
+		const rung = ladder[i]!;
+		const used = usedByRung[i] ?? 0;
+		if (used < rung.tries) {
+			return { rung_index: i, try_in_rung: used + 1, rung };
+		}
+	}
+	return undefined;
+}
+
+function describeFailureReason(att: LadderAttemptRecord): string {
+	if (att.outcome === "unreachable") {
+		return att.reason ?? `${att.model} was unreachable`;
+	}
+	if (att.status === "partial") {
+		return att.reason ? `partial result: ${att.reason}` : "partial result";
+	}
+	if (att.outcome === "rejected") {
+		return att.reason ? `rejected: ${att.reason}` : "rejected by review";
+	}
+	return att.reason ?? "attempt failed";
+}
+
+/**
+ * Pure state machine deciding what a ladder node does next and why.
+ * Every consumer (worker, launcher, status, recovery, reports) delegates here.
+ */
+export function decideLadderStep(ctx: LadderContext): LadderNextStep {
+	const { ladder, attempts, remaining_run_budget, cap_label, has_persona_fallback, in_review_loop } = ctx;
+	if (ladder.length === 0) {
+		return { action: "needs_attention", reason: "Model ladder is empty" };
+	}
+
+	const { usedByRung, skipped, stoppedReason } = advanceStats(ladder, attempts);
+	if (stoppedReason !== undefined) {
+		return { action: "needs_attention", reason: stoppedReason };
+	}
+
+	if (attempts.length === 0) {
+		const first = ladder[0]!;
+		return {
+			action: "fresh_same_rung",
+			rung_index: 0,
+			try_in_rung: 1,
+			next_attempt: 1,
+			model: first.model,
+			...(first.thinking !== undefined ? { thinking: first.thinking } : {}),
+			reason: `Initial attempt on ${first.model} (try 1/${first.tries}, rung 1/${ladder.length})`,
+		};
+	}
+
+	const last = attempts[attempts.length - 1]!;
+	if (last.outcome === "successful") {
+		return {
+			action: "finished",
+			final_outcome: "success",
+			reason: last.reason ?? `Succeeded on ${last.model} (attempt ${last.attempt})`,
+		};
+	}
+	if (last.outcome === "not_counted") {
+		return {
+			action: "needs_attention",
+			reason: last.reason ?? `Attempt ${last.attempt} (${last.model}) did not count and cannot auto-advance`,
+		};
+	}
+
+	const nextSlot = findNextAvailableRung(ladder, usedByRung, skipped);
+	if (nextSlot) {
+		// In a review loop, a rejection with tries remaining on the same rung continues in session.
+		if (
+			in_review_loop &&
+			last.outcome === "rejected" &&
+			nextSlot.rung_index === last.rung_index
+		) {
+			return {
+				action: "continue_in_session",
+				reason: `Continuing in session on ${nextSlot.rung.model} (try ${nextSlot.try_in_rung}/${nextSlot.rung.tries}, rung ${nextSlot.rung_index + 1}/${ladder.length}): ${describeFailureReason(last)}`,
+			};
+		}
+
+		if (remaining_run_budget !== undefined && remaining_run_budget <= 0) {
+			const cap = cap_label ?? "max_total_attempts";
+			const lastPartial = last.status === "partial";
+			return {
+				action: "finished",
+				final_outcome: lastPartial ? "partial" : "exhausted",
+				capped_by: cap,
+				...(lastPartial ? { last_partial_stands: true } : {}),
+				reason: `Ladder cut short by ${cap} after attempt ${last.attempt} (${last.model}): ${describeFailureReason(last)}`,
+			};
+		}
+
+		const nextAttempt = last.attempt + 1;
+		const lastWasUnreachable = last.outcome === "unreachable";
+		if (!lastWasUnreachable && nextSlot.rung_index === last.rung_index) {
+			return {
+				action: "fresh_same_rung",
+				rung_index: nextSlot.rung_index,
+				try_in_rung: nextSlot.try_in_rung,
+				next_attempt: nextAttempt,
+				model: nextSlot.rung.model,
+				...(nextSlot.rung.thinking !== undefined ? { thinking: nextSlot.rung.thinking } : {}),
+				reason: `Retrying on ${nextSlot.rung.model} (try ${nextSlot.try_in_rung}/${nextSlot.rung.tries}, rung ${nextSlot.rung_index + 1}/${ladder.length}) after attempt ${last.attempt}: ${describeFailureReason(last)}`,
+			};
+		}
+
+		const escalationCause = lastWasUnreachable
+			? `rung ${last.rung_index + 1} (${last.model}) skipped as unreachable`
+			: `rung ${last.rung_index + 1} (${last.model}) exhausted after ${usedByRung[last.rung_index] ?? 0}/${ladder[last.rung_index]?.tries ?? 0} tries`;
+		return {
+			action: "next_rung",
+			rung_index: nextSlot.rung_index,
+			try_in_rung: nextSlot.try_in_rung,
+			next_attempt: nextAttempt,
+			model: nextSlot.rung.model,
+			...(nextSlot.rung.thinking !== undefined ? { thinking: nextSlot.rung.thinking } : {}),
+			reason: `Escalating to ${nextSlot.rung.model} (try ${nextSlot.try_in_rung}/${nextSlot.rung.tries}, rung ${nextSlot.rung_index + 1}/${ladder.length}) because ${escalationCause}: ${describeFailureReason(last)}`,
+		};
+	}
+
+	// All rungs exhausted or skipped.
+	if (has_persona_fallback) {
+		const allSkipped = skipped.size === ladder.length;
+		return {
+			action: "persona_fallback",
+			reason: allSkipped
+				? `All ${ladder.length} ladder rung(s) skipped as unreachable; handing off to persona fallback`
+				: `Model ladder exhausted after ${attempts.length} attempt(s); handing off to persona fallback: ${describeFailureReason(last)}`,
+		};
+	}
+	if (last.status === "partial") {
+		return {
+			action: "finished",
+			final_outcome: "partial",
+			last_partial_stands: true,
+			reason: `Model ladder exhausted on last try with partial result on ${last.model} (attempt ${last.attempt}); partial result stands: ${describeFailureReason(last)}`,
+		};
+	}
+	const allSkipped = skipped.size === ladder.length;
+	return {
+		action: "finished",
+		final_outcome: "failure",
+		reason: allSkipped
+			? `All ${ladder.length} ladder rung(s) skipped as unreachable: ${describeFailureReason(last)}`
+			: `Model ladder exhausted after ${attempts.length} attempt(s) across ${ladder.length} rung(s): ${describeFailureReason(last)}`,
+	};
+}
+
+/**
+ * Determine which rung and try-within-rung a new (next) attempt belongs to,
+ * given the ladder and the already-recorded attempts before it.
+ */
+export function slotForNextAttempt(
+	ladder: readonly ResolvedModelRung[],
+	priorAttempts: readonly LadderAttemptRecord[],
+): { rung_index: number; try_in_rung: number; rung: ResolvedModelRung } | undefined {
+	const { usedByRung, skipped } = advanceStats(ladder, priorAttempts);
+	return findNextAvailableRung(ladder, usedByRung, skipped);
+}
+
+/** Summarize the current ladder state for status, widgets, and reports. */
+export function summarizeLadder(ctx: LadderContext): LadderSummary {
+	const { usedByRung, skipped } = advanceStats(ctx.ladder, ctx.attempts);
+	const next_step = decideLadderStep(ctx);
+	const total_tries_allowed = totalLadderTries(ctx.ladder);
+	const total_tries_used = usedByRung.reduce((sum, n) => sum + n, 0);
+	const last = ctx.attempts.length ? ctx.attempts[ctx.attempts.length - 1]! : undefined;
+	const active = ctx.active_attempt;
+	const activeRungIndex = active
+		? active.rung_index
+		: next_step.action === "fresh_same_rung" || next_step.action === "next_rung"
+			? next_step.rung_index
+			: last?.rung_index ?? 0;
+	const activeRung = ctx.ladder[activeRungIndex] ?? ctx.ladder[0]!;
+	const activeTry = active
+		? active.try_in_rung
+		: next_step.action === "fresh_same_rung" || next_step.action === "next_rung"
+			? next_step.try_in_rung
+			: last?.try_in_rung ?? 1;
+	const currentModel = active?.model ?? activeRung.model;
+	const currentThinking = active ? active.thinking : activeRung.thinking;
+	return {
+		current_rung_index: activeRungIndex,
+		total_rungs: ctx.ladder.length,
+		current_try_in_rung: activeTry,
+		rung_tries_allowed: activeRung.tries,
+		current_model: currentModel,
+		...(currentThinking !== undefined ? { current_thinking: currentThinking } : {}),
+		skipped_rungs: [...skipped].sort((a, b) => a - b),
+		used_tries_by_rung: usedByRung,
+		total_tries_allowed,
+		total_tries_used,
+		next_step,
+	};
+}
+
+/**
+ * Format earlier attempt reports for a fresh successor agent prompt,
+ * explicitly stating that earlier changes remain in the checkout and may be rewritten.
+ */
+export function formatLadderAttemptHistory(attempts: readonly LadderAttemptRecord[]): string {
+	if (attempts.length === 0) return "";
+	const lines = attempts.map(att => {
+		const outcomeLabel = att.outcome === "unreachable"
+			? `unreachable${att.model_failure_cause ? ` (${att.model_failure_cause})` : ""}`
+			: att.status ?? att.outcome;
+		const reasonText = att.reason ? ` — ${att.reason}` : "";
+		return `- Attempt ${att.attempt} (${att.model}, rung ${att.rung_index + 1}, try ${att.try_in_rung}): ${outcomeLabel}${reasonText}`;
+	});
+	return [
+		"Earlier attempts on this node:",
+		...lines,
+		"Earlier changes remain in the checkout and may be rewritten.",
+	].join("\n");
+}

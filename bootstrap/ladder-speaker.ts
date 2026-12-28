@@ -1,0 +1,108 @@
+/**
+ * Shared leaf resolver answering "which instance and attempt speaks for this node?"
+ * Free of imports from `contracts.ts`, `handoff.ts`, `node-admission.ts`, or `ladder-state.ts`
+ * so every reader in `bootstrap/` can share one source of truth without import cycles.
+ */
+import { join } from "node:path";
+import {
+	isRecord, parseWorkerConfig, pathEntryExists, readRegularJsonNoSymlink,
+	type WorkerConfig,
+} from "./session-store.ts";
+import { readNodeSuccessions, type SuccessionRecord } from "./succession-store.ts";
+
+export const LADDER_FINAL_VERSION = 1;
+
+export interface LadderFinalRecord {
+	version: typeof LADDER_FINAL_VERSION;
+	run_id: string;
+	node_id: string;
+	root_instance_id: string;
+	final_outcome: "success" | "partial" | "failure" | "exhausted" | "cancelled" | "blocked";
+	last_attempt: number;
+	last_instance_id: string;
+	last_attempt_id: string;
+	last_key: string;
+	last_model: string;
+	last_rung_index: number;
+	last_try_in_rung: number;
+	last_partial_stands?: boolean;
+	capped_by?: string;
+	reason: string;
+	finalized_at: string;
+}
+
+export const ladderFinalPath = (sessionDir: string, rootInstanceId: string): string =>
+	join(sessionDir, `${rootInstanceId}.ladder-final.json`);
+
+/** Read `<root>.config.json` when present (used for ladder checks, dependencies, and upstream prompt recovery). */
+export function readRootWorkerConfigSafe(sessionDir: string, rootInstanceId: string): WorkerConfig | undefined {
+	try {
+		const cfgPath = join(sessionDir, `${rootInstanceId}.config.json`);
+		if (!pathEntryExists(cfgPath)) return undefined;
+		return parseWorkerConfig(readRegularJsonNoSymlink<unknown>(cfgPath, "root worker config"));
+	} catch {
+		return undefined;
+	}
+}
+
+export function readLadderFinal(sessionDir: string, runId: string, rootInstanceId: string): LadderFinalRecord | undefined {
+	const path = ladderFinalPath(sessionDir, rootInstanceId);
+	if (!pathEntryExists(path)) return undefined;
+	const raw = readRegularJsonNoSymlink<unknown>(path, "ladder final record");
+	if (!isRecord(raw) || raw.version !== LADDER_FINAL_VERSION ||
+		raw.run_id !== runId || raw.root_instance_id !== rootInstanceId ||
+		typeof raw.node_id !== "string" || !raw.node_id ||
+		!["success", "partial", "failure", "exhausted", "cancelled", "blocked"].includes(raw.final_outcome as string) ||
+		typeof raw.last_attempt !== "number" || !Number.isSafeInteger(raw.last_attempt) || raw.last_attempt < 1 ||
+		typeof raw.last_instance_id !== "string" || !raw.last_instance_id ||
+		typeof raw.last_attempt_id !== "string" || !raw.last_attempt_id ||
+		typeof raw.last_key !== "string" || !raw.last_key ||
+		typeof raw.last_model !== "string" || !raw.last_model ||
+		typeof raw.reason !== "string" || typeof raw.finalized_at !== "string") {
+		throw new Error(`Invalid ladder final record for ${rootInstanceId}`);
+	}
+	return raw as unknown as LadderFinalRecord;
+}
+
+export type LadderNodeSpeaker =
+	| { state: "not_ladder" }
+	| { state: "waiting"; active_instance_id: string; active_attempt_id?: string; chain: SuccessionRecord[] }
+	| { state: "done"; final: LadderFinalRecord; chain: SuccessionRecord[] };
+
+/**
+ * Single unified helper answering "which instance and attempt speaks for this node?"
+ * Used across admission, joins, command/delegate runners, `bootstrap_read_input`, progress
+ * tracking, automatic cleanup, handoff inspection, and successor prompts.
+ */
+export function resolveLadderNodeSpeaker(
+	sessionDir: string,
+	runId: string,
+	rootInstanceId: string,
+): LadderNodeSpeaker {
+	const rootCfg = readRootWorkerConfigSafe(sessionDir, rootInstanceId);
+	if (!rootCfg?.model_ladder?.length) return { state: "not_ladder" };
+	let chain: SuccessionRecord[] = [];
+	try {
+		chain = readNodeSuccessions(sessionDir, runId, rootInstanceId);
+	} catch {
+		return { state: "waiting", active_instance_id: rootInstanceId, chain: [] };
+	}
+	try {
+		const final = readLadderFinal(sessionDir, runId, rootInstanceId);
+		if (final) return { state: "done", final, chain };
+	} catch {
+		return {
+			state: "waiting",
+			active_instance_id: chain.at(-1)?.successor_instance_id ?? rootInstanceId,
+			active_attempt_id: chain.at(-1)?.successor_attempt_id,
+			chain,
+		};
+	}
+	const latest = chain.at(-1);
+	return {
+		state: "waiting",
+		active_instance_id: latest?.successor_instance_id ?? rootInstanceId,
+		active_attempt_id: latest?.successor_attempt_id,
+		chain,
+	};
+}

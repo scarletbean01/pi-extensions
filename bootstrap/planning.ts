@@ -14,7 +14,7 @@ import { executableOnPath } from "./host.ts";
 import { DEFAULT_CANCEL_GRACE_MS, DEFAULT_DEPENDENCY_WAIT_MS, DEFAULT_LIVENESS_MS } from "./cancellation.ts";
 import { mergeBriefConstraints, type LearnedConstraintsSnapshot, type LearnedConstraintsSummary } from "./constraints.ts";
 import { canonicalJson, resolvePublishableRequiredArtifactPath, resolveStandaloneRequiredArtifactPath, validateOutputContractSyntax, type OutputContract } from "./contracts.ts";
-import { DEFAULT_DECISION_APPROVE, DEFAULT_DECISION_FIELD, DEFAULT_DECISION_REJECT, planDecisions, validateGraphLimits, type DecisionPlan, type PlannedDecision, type RequestedDecision } from "./decisions.ts";
+import { computeLoopAndFallbackBudget, DEFAULT_DECISION_APPROVE, DEFAULT_DECISION_FIELD, DEFAULT_DECISION_REJECT, planDecisions, resolveConfiguredLimit, validateGraphLimits, type DecisionPlan, type LimitSource, type PlannedDecision, type RequestedDecision } from "./decisions.ts";
 import {
 	DELEGATE_HARNESS_CAPABILITIES,
 	getDelegateHarnessEntry,
@@ -36,6 +36,7 @@ import {
 import { launchTimeEvidenceFingerprintFields, resolveLaunchTimeEvidence, summarizeLaunchTimeEvidence, type LaunchTimeEvidence } from "./launch-evidence.ts";
 import type { FactoryKnowledgeSummary } from "./knowledge.ts";
 import { effectiveAllowedSkills, isThinkingLevel, readBootstrapConfig, readModelAliases, resolveIsolationPolicy, resolveModel, resolveModelLadder, validateCommonExtensionsConfig, validateIsolationConfig, type IsolationPolicy, type ResolvedModelRung } from "./model-utils.ts";
+import { totalLadderTries } from "./model-ladder.ts";
 import { DEPENDENCY_POLICIES, JOIN_POLICIES, type DependencyPolicy, type JoinPolicy } from "./outcomes.ts";
 import { COLLABORATION_MODES, computeOwnershipSchedule, FAILURE_POLICIES, normalizeOwnershipPaths, WORKSPACE_STRATEGY, type CollaborationMode, type FailurePolicy, type OwnershipConflict, type ResolvedCollaborationMode, type WorkspaceStrategy } from "./ownership.ts";
 import { readOnlyWriteToolWarnings, sharedCheckoutPlanningWarnings } from "./planning-warnings.ts";
@@ -387,6 +388,7 @@ export interface PreparedPlan {
 	attempts: string[];
 	ownershipSchedule: ReturnType<typeof computeOwnershipSchedule>;
 	decisionPlan?: DecisionPlan;
+	ladderBudget?: { max_total_attempts: number; max_total_attempts_source: LimitSource; node_count: number };
 	fallbackSpecs?: Map<string, PreparedFallbackSpec>;
 	lanes?: LaneConfig;
 	launchEvidence: LaunchTimeEvidence;
@@ -501,7 +503,7 @@ const COMMAND_NODE_ISOLATION: ResolvedNodeIsolation = {
 	contextFiles: true,
 };
 
-function personaContentSha256(def: AgentDef): string {
+export function personaContentSha256(def: AgentDef): string {
 	return def.contentSha256 ?? createHash("sha256").update(canonicalJson({
 		name: def.name,
 		description: def.description,
@@ -1145,7 +1147,7 @@ export function preparePlan(
 		includeFactoryKnowledge: request.use_factory_knowledge === true,
 	});
 	const learnedConstraints = launchEvidence.learned_constraints;
-	const decisionPlan = planDecisions(request, nodes, projectLimits, globalLimits);
+	const decisionPlan = planDecisions(request, nodes, projectLimits, globalLimits, undefined, { allowMaxTotalAttemptsWithoutDecision: true });
 	for (const node of nodes) {
 		if (node.kind === "delegate" && decisionPlan?.decisions.has(node.node_id)) {
 			const caps = deps.env[STUB_DELEGATE_FLAG] === "1"
@@ -1320,11 +1322,41 @@ export function preparePlan(
 	const isolation = mapped.some(({ node, isolation }) => node.kind !== "command" && hasNonDefaultIsolation(isolation))
 		? mapped.map(({ node, isolation }) => node.kind === "command" ? null : { inheritExtensions: isolation.inheritExtensions, inheritMcp: isolation.inheritMcp, inheritSkills: isolation.inheritSkills, contextFiles: isolation.contextFiles })
 		: undefined;
+	const hasModelLadder = mapped.some(entry => entry.modelLadder !== undefined);
+	if (!hasModelLadder && !decisionPlan && request.max_total_attempts !== undefined) {
+		throw new Error("max_total_attempts requires a decision node");
+	}
+	let ladderBudget: PreparedPlan["ladderBudget"];
+	if (hasModelLadder) {
+		const extraLadderTries = mapped.reduce((sum, entry) => sum + (entry.modelLadder ? totalLadderTries(entry.modelLadder) - 1 : 0), 0);
+		const loopAndFallbackNeed = decisionPlan ? computeLoopAndFallbackBudget(decisionPlan.decisions.values()) : 0;
+		const uncappedNeed = nodes.length + loopAndFallbackNeed + extraLadderTries;
+		const resolvedBudget = resolveConfiguredLimit("maxTotalAttempts", "max_total_attempts", request.max_total_attempts, uncappedNeed, projectLimits, globalLimits);
+		if (resolvedBudget.value < nodes.length) {
+			throw new Error(`max_total_attempts (${resolvedBudget.value} from ${resolvedBudget.source}) cannot cover every node's first attempt (${nodes.length} required)`);
+		}
+		if (decisionPlan) {
+			const fallbackDecision = [...decisionPlan.decisions.values()].find(d => d.fallback !== undefined);
+			if (fallbackDecision) {
+				const minRequired = nodes.length + fallbackDecision.max_revisions * fallbackDecision.loop_body.length + 2;
+				if (resolvedBudget.value < minRequired) {
+					throw new Error(`max_total_attempts (${resolvedBudget.value} from ${resolvedBudget.source}) cannot cover initial attempts, loop revisions, and the fallback pass (${minRequired} required)`);
+				}
+			}
+			decisionPlan.max_total_attempts = resolvedBudget.value;
+			decisionPlan.max_total_attempts_source = resolvedBudget.source;
+		}
+		ladderBudget = {
+			max_total_attempts: resolvedBudget.value,
+			max_total_attempts_source: resolvedBudget.source,
+			node_count: nodes.length,
+		};
+	}
 	return {
 		topology: request.topology, task: request.task, cwd, cleanup, cleanupSettleMs, goal, acceptance_criteria, constraints,
 		form, collaborationMode, failurePolicy, writeScope, nodes, readyTimeout, taskTimeout, dependencyWaitTimeout, livenessTimeout, cancelGrace,
 		mapped, coms, worker, piBinary, commandNodeBinary, instances, inbound, outbound, attempts, ownershipSchedule,
-		decisionPlan, ...(fallbackSpecs.size > 0 ? { fallbackSpecs } : {}), lanes, launchEvidence, learnedConstraints, allowedSkills, thinking, isolation,
+		decisionPlan, ...(ladderBudget ? { ladderBudget } : {}), ...(fallbackSpecs.size > 0 ? { fallbackSpecs } : {}), lanes, launchEvidence, learnedConstraints, allowedSkills, thinking, isolation,
 		...(commonExtensions?.length ? { commonExtensions } : {}),
 	};
 }
@@ -1445,7 +1477,12 @@ function computePlanFingerprint(
 		}
 		: {};
 	const delegateNodes = nodes.some(node => node.kind === "delegate") ? { delegate_nodes: nodes.map(node => node.delegate ?? null) } : {};
-	const modelLaddersCanonical = modelLadders?.some(entry => entry !== null) ? { model_ladders: modelLadders } : {};
+	const modelLaddersCanonical = modelLadders?.some(entry => entry !== null)
+		? {
+			model_ladders: modelLadders,
+			...(!decisionPlan && request.max_total_attempts !== undefined ? { max_total_attempts: request.max_total_attempts } : {}),
+		}
+		: {};
 	const resolved = { ...canonical, ...commandNodes, ...delegateNodes, ...(allowedSkills ? { allowed_skills: allowedSkills } : {}), ...cleanupOptions, ...launchEvidenceCanonical, ...isolationCanonical, ...(writeScopeMode !== DEFAULT_WRITE_SCOPE_MODE ? { write_scope_mode: writeScopeMode } : {}), ...(commonExtensions ? { common_extensions: commonExtensions } : {}), ...modelLaddersCanonical };
 	if (request.topology === "graph") {
 		const graphCanonical = {
@@ -1518,7 +1555,7 @@ export function buildPlanPreview(
 	prepared: PreparedPlan,
 	model?: { provider: string; id: string },
 ): PlanPreview {
-	const { cwd, cleanup, cleanupSettleMs, goal, acceptance_criteria, constraints, collaborationMode, failurePolicy, nodes, mapped, coms, instances, inbound, outbound, attempts, readyTimeout, taskTimeout, dependencyWaitTimeout, livenessTimeout, cancelGrace, ownershipSchedule, decisionPlan, lanes, launchEvidence, learnedConstraints } = prepared;
+	const { cwd, cleanup, cleanupSettleMs, goal, acceptance_criteria, constraints, collaborationMode, failurePolicy, nodes, mapped, coms, instances, inbound, outbound, attempts, readyTimeout, taskTimeout, dependencyWaitTimeout, livenessTimeout, cancelGrace, ownershipSchedule, decisionPlan, ladderBudget, lanes, launchEvidence, learnedConstraints } = prepared;
 	const showCleanup = request.cleanup !== undefined || request.cleanup_settle_ms !== undefined || request.topology === "graph";
 	const warnings = [
 		...closedLanePlanningWarnings(nodes, decisionPlan?.decisions, lanes, { factoryManaged: false }),
@@ -1530,29 +1567,22 @@ export function buildPlanPreview(
 	const factoryKnowledge = launchEvidence.factory_knowledge;
 	const hasModelLadder = mapped.some(entry => entry.modelLadder !== undefined);
 	const extraLadderTries = hasModelLadder
-		? mapped.reduce((sum, entry) => {
-			const tries = entry.modelLadder ? entry.modelLadder.reduce((acc, rung) => acc + rung.tries, 0) : 1;
-			return sum + (tries - 1);
-		}, 0)
+		? mapped.reduce((sum, entry) => sum + (entry.modelLadder ? totalLadderTries(entry.modelLadder) - 1 : 0), 0)
 		: 0;
-	const loopAndFallbackNeed = decisionPlan
-		? [...decisionPlan.decisions.values()].reduce(
-			(sum, decision) => sum + decision.max_revisions * decision.loop_body.length + (decision.fallback !== undefined ? 2 : 0),
-			0,
-		)
-		: 0;
+	const loopAndFallbackNeed = decisionPlan ? computeLoopAndFallbackBudget(decisionPlan.decisions.values()) : 0;
 	const uncappedNeed = nodes.length + loopAndFallbackNeed + extraLadderTries;
+	const effectiveBudget = decisionPlan ?? ladderBudget;
 	const worstCaseAttempts = hasModelLadder
-		? (decisionPlan && decisionPlan.max_total_attempts_source !== "built-in"
-			? Math.min(uncappedNeed, decisionPlan.max_total_attempts)
+		? (effectiveBudget && effectiveBudget.max_total_attempts_source !== "built-in"
+			? Math.min(uncappedNeed, effectiveBudget.max_total_attempts)
 			: uncappedNeed)
 		: undefined;
 	return {
 		...(showCleanup ? { cleanup, cleanup_settle_ms: cleanupSettleMs } : {}),
 		...(showCleanup || decisionPlan || learnedConstraints || factoryKnowledge || hasModelLadder || nodes.some(node => node.kind === "command") ? { fingerprint: preparedFingerprint(request, model, prepared) } : {}),
-		...(decisionPlan ? {
-			max_total_attempts: decisionPlan.max_total_attempts,
-			max_total_attempts_source: decisionPlan.max_total_attempts_source,
+		...(effectiveBudget ? {
+			max_total_attempts: effectiveBudget.max_total_attempts,
+			max_total_attempts_source: effectiveBudget.max_total_attempts_source,
 		} : {}),
 		...(worstCaseAttempts !== undefined ? { worst_case_attempts: worstCaseAttempts } : {}),
 		...(lanes ? { lanes } : {}),
@@ -1660,7 +1690,7 @@ function stagedPrereqDigest(prepared: PreparedPlan): string {
 		cwd: prepared.cwd,
 		cleanup: prepared.cleanup,
 		cleanup_settle_ms: prepared.cleanupSettleMs,
-		max_total_attempts: prepared.decisionPlan?.max_total_attempts ?? null,
+		max_total_attempts: prepared.decisionPlan?.max_total_attempts ?? prepared.ladderBudget?.max_total_attempts ?? null,
 		lanes: prepared.lanes ?? null,
 		...(prepared.writeScope.mode !== DEFAULT_WRITE_SCOPE_MODE ? { write_scope_mode: prepared.writeScope.mode } : {}),
 		learned_constraints: evidenceSummary.learned_constraints ?? null,
@@ -2385,10 +2415,6 @@ export function prepareDirectLaunch(
 		deps.assertNotFactoryRequestId(request.request_id);
 	}
 	const prepared = preparePlan(deps, request, model, false, "defer");
-	const ladderEntry = prepared.mapped.find(entry => entry.modelLadder !== undefined);
-	if (ladderEntry) {
-		throw new Error(`Node ${ladderEntry.node.node_id} (persona ${ladderEntry.def.name}): launching a run with a model ladder (\`models:\`) is not yet supported; dry runs work now, and direct-run ladder execution is not yet implemented.`);
-	}
 	const { cwd, cleanup, cleanupSettleMs, nodes, readyTimeout, collaborationMode, failurePolicy, decisionPlan, allowedSkills, thinking } = prepared;
 	const reviewPlan: ReviewPlan | undefined = decisionPlan && {
 		max_total_attempts: decisionPlan.max_total_attempts,

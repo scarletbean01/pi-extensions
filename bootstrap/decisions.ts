@@ -46,12 +46,49 @@ export interface RequestedDecision {
 
 type LimitKey = "maxRevisions" | "maxTotalAttempts";
 type Limits = Partial<Record<LimitKey, number>>;
-interface GraphLimits {
+export interface GraphLimits {
 	defaults: Limits;
 	ceilings: Limits;
 }
 
-type LimitSource = "request" | "project" | "global" | "built-in";
+export type LimitSource = "request" | "project" | "global" | "built-in";
+
+/**
+ * Shared worst-case extra attempt need for all review loops and persona fallbacks.
+ * Excludes each node's initial attempt (`nodes.length`) and any extra model-ladder tries.
+ */
+export function computeLoopAndFallbackBudget(
+	decisions: Iterable<Pick<PlannedDecision, "max_revisions" | "loop_body" | "fallback">>,
+): number {
+	let total = 0;
+	for (const decision of decisions) {
+		total += decision.max_revisions * decision.loop_body.length + (decision.fallback !== undefined ? 2 : 0);
+	}
+	return total;
+}
+
+/** Resolve a graph limit from request -> project default -> global default -> built-in, enforcing ceilings. */
+export function resolveConfiguredLimit(
+	key: LimitKey,
+	label: string,
+	requested: unknown,
+	builtIn: number,
+	project: GraphLimits,
+	global: GraphLimits,
+): { value: number; source: LimitSource } {
+	const value = requested === undefined
+		? project.defaults[key] ?? global.defaults[key] ?? builtIn
+		: validateLimit(requested, key, label);
+	const source: LimitSource = requested !== undefined ? "request"
+		: project.defaults[key] !== undefined ? "project"
+		: global.defaults[key] !== undefined ? "global" : "built-in";
+	const ceiling = Math.min(project.ceilings[key] ?? Infinity, global.ceilings[key] ?? Infinity);
+	if (value > ceiling) {
+		const suggestion = source === "built-in" ? `. Set a default at "graph.defaults.${key}" at or below the ceiling` : "";
+		throw new Error(`${label} (${value} from ${source}) exceeds the configured ceiling (${ceiling})${suggestion}`);
+	}
+	return { value, source };
+}
 
 export interface PlannedDecision {
 	field: string;
@@ -106,21 +143,16 @@ export function validateGraphLimits(path: string, graph: unknown): GraphLimits {
 }
 
 /** The chain is already normalized into dependency order, including explicit step order. */
-export function planDecisions(request: GenerateRequest, nodes: PlannedNode[], project: GraphLimits, global: GraphLimits, resolveCapabilities: (node: PlannedNode) => NodeRunnerCapabilities | undefined = resolveRunnerCapabilities) {
-	const resolveLimit = (key: LimitKey, label: string, requested: unknown, builtIn: number) => {
-		const value = requested === undefined
-			? project.defaults[key] ?? global.defaults[key] ?? builtIn
-			: validateLimit(requested, key, label);
-		const source: LimitSource = requested !== undefined ? "request"
-			: project.defaults[key] !== undefined ? "project"
-			: global.defaults[key] !== undefined ? "global" : "built-in";
-		const ceiling = Math.min(project.ceilings[key] ?? Infinity, global.ceilings[key] ?? Infinity);
-		if (value > ceiling) {
-			const suggestion = source === "built-in" ? `. Set a default at "graph.defaults.${key}" at or below the ceiling` : "";
-			throw new Error(`${label} (${value} from ${source}) exceeds the configured ceiling (${ceiling})${suggestion}`);
-		}
-		return { value, source };
-	};
+export function planDecisions(
+	request: GenerateRequest,
+	nodes: PlannedNode[],
+	project: GraphLimits,
+	global: GraphLimits,
+	resolveCapabilities: (node: PlannedNode) => NodeRunnerCapabilities | undefined = resolveRunnerCapabilities,
+	options?: { allowMaxTotalAttemptsWithoutDecision?: boolean },
+) {
+	const resolveLimit = (key: LimitKey, label: string, requested: unknown, builtIn: number) =>
+		resolveConfiguredLimit(key, label, requested, builtIn, project, global);
 
 	const requests = new Map<string, RequestedDecision>();
 	for (const agent of request.agents) {
@@ -131,7 +163,9 @@ export function planDecisions(request: GenerateRequest, nodes: PlannedNode[], pr
 		requests.set((agent.node_id ?? agent.persona!).trim(), agent.decision);
 	}
 	if (requests.size === 0) {
-		if (request.max_total_attempts !== undefined) throw new Error("max_total_attempts requires a decision node");
+		if (request.max_total_attempts !== undefined && !options?.allowMaxTotalAttemptsWithoutDecision) {
+			throw new Error("max_total_attempts requires a decision node");
+		}
 		return undefined;
 	}
 
@@ -156,7 +190,6 @@ export function planDecisions(request: GenerateRequest, nodes: PlannedNode[], pr
 
 	const decisions = new Map<string, PlannedDecision>();
 	const inLoop = new Set<string>();
-	let derivedTotal = nodes.length;
 	for (const node of nodes) {
 		const decision = requests.get(node.node_id);
 		if (decision === undefined) continue;
@@ -303,7 +336,6 @@ export function planDecisions(request: GenerateRequest, nodes: PlannedNode[], pr
 			}
 		}
 		const revisions = resolveLimit("maxRevisions", `max_revisions for ${node.node_id}`, decision.max_revisions, 3);
-		derivedTotal += revisions.value * loop_body.length + (fallbackPersona !== undefined ? 2 : 0);
 		decisions.set(node.node_id, {
 			field, approve, reject, on_reject: targetNode.node_id, on_exhausted, loop_body,
 			max_revisions: revisions.value, max_revisions_source: revisions.source,
@@ -402,6 +434,7 @@ export function planDecisions(request: GenerateRequest, nodes: PlannedNode[], pr
 	for (const u of waitEdges.keys()) {
 		if (!indices.has(u)) strongConnect(u);
 	}
+	const derivedTotal = nodes.length + computeLoopAndFallbackBudget(decisions.values());
 	const total = resolveLimit("maxTotalAttempts", "max_total_attempts", request.max_total_attempts, derivedTotal);
 	if (fallbackDecisions.length === 1) {
 		const fd = fallbackDecisions[0]!;

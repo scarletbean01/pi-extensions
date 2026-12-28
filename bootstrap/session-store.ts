@@ -19,9 +19,11 @@ import type { HandoffTransport } from "./handoff.ts";
 import { HOST_BACKENDS, type HostBackendName, type HostNodeRef } from "./host-backend.ts";
 import { WRITE_SCOPE_MODES, type WriteScopeAssessment, type WriteScopeMode } from "./write-scope.ts";
 import { normalizeDelegateConfig, type DelegateConfig } from "./delegate-config.ts";
-import { checkDelegateEnvelope, checkDelegateEvidence, DELEGATE_VERSION, type DelegateEnvelope, type DelegateEvidence, type RunnerKind } from "./delegate-evidence.ts";
+import { checkDelegateEnvelope, checkDelegateEvidence, DELEGATE_VERSION, LADDER_VERSION, type DelegateEnvelope, type DelegateEvidence, type RunnerKind } from "./delegate-evidence.ts";
 import { COMPLETION_USAGE_VERSION, parseCompletionUsage, readCompletionUsage, type CompletionUsage, type CompletionUsageState } from "./usage.ts";
+import type { ResolvedModelRung } from "./model-utils.ts";
 export { parseCompletionUsage, readCompletionUsage, type CompletionUsage, type CompletionUsageState };
+export { LADDER_VERSION };
 
 /**
  * Identities (see the bootstrap README): the run is the public `task_id`; a node is one planned assignment;
@@ -243,6 +245,15 @@ export interface AgentLaunch {
 	write_scope_paths?: string[];
 	/** Earlier conflicting writers (instance_ids) this node waits for in deterministic plan order. */
 	ownership_wait_for?: string[];
+	/** Resolved model ladder declared by the node's persona (version 13 / LADDER_VERSION only). */
+	model_ladder?: ResolvedModelRung[];
+}
+
+/** Run-wide attempt budget frozen on a ladder manifest when no review plan carries it. */
+export interface LadderBudget {
+	max_total_attempts: number;
+	max_total_attempts_source: string;
+	node_count: number;
 }
 
 export type CleanupMode = "on_success" | "manual";
@@ -278,8 +289,10 @@ export interface BootstrapManifest extends DelegateEnvelope {
 	cleanup_policy?: CleanupPolicy;
 	cleanup_trigger?: "auto";
 	cleanup_at?: string;
-	version: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | typeof KNOWLEDGE_VERSION | typeof DELEGATE_VERSION;
+	version: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | typeof KNOWLEDGE_VERSION | typeof DELEGATE_VERSION | typeof LADDER_VERSION;
 	review_plan?: ReviewPlan;
+	/** Run-wide attempt budget for ladder runs (version 13 / LADDER_VERSION only). */
+	ladder_budget?: LadderBudget;
 	/** Frozen project risk-lane globs captured at launch when lanes are configured on a decision run. */
 	lanes?: LaneConfig;
 	/** Frozen project learned-constraints snapshot captured at launch when `.pi/constraints.json` is active. */
@@ -362,8 +375,12 @@ export interface WorkerConfig extends DelegateEnvelope {
 	submitted_brief?: string;
 	/** Carried-over report from the previous run on an automatic **Restart**, separate from `submitted_brief`. */
 	previous_run_report?: PreviousRunReport;
-	version?: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | typeof KNOWLEDGE_VERSION | typeof DELEGATE_VERSION;
+	version?: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | typeof KNOWLEDGE_VERSION | typeof DELEGATE_VERSION | typeof LADDER_VERSION;
 	review_plan?: ReviewPlan;
+	/** Resolved model ladder for this node (version 13 / LADDER_VERSION only). */
+	model_ladder?: ResolvedModelRung[];
+	/** Run-wide attempt budget frozen at launch for ladder runs (version 13 / LADDER_VERSION only). */
+	ladder_budget?: LadderBudget;
 	/** Frozen project risk-lane globs captured at launch when lanes are configured on a decision run. */
 	lanes?: LaneConfig;
 	/** Frozen project learned-constraints snapshot captured at launch when `.pi/constraints.json` is active. */
@@ -487,7 +504,7 @@ export interface WorkerCompletion extends DelegateEnvelope {
 	runner_kind?: RunnerKind;
 	delegate_evidence?: DelegateEvidence;
 	/** Absent on version 1 records, which carry only the persona-keyed result. */
-	version?: 2 | 5 | 6 | 7 | 8 | 9 | typeof TOKEN_LEDGER_VERSION | typeof KNOWLEDGE_VERSION | typeof DELEGATE_VERSION;
+	version?: 2 | 5 | 6 | 7 | 8 | 9 | typeof TOKEN_LEDGER_VERSION | typeof KNOWLEDGE_VERSION | typeof DELEGATE_VERSION | typeof LADDER_VERSION;
 	review_plan?: ReviewPlan;
 	identity?: CompletionIdentity;
 	result: BootstrapResult;
@@ -996,11 +1013,13 @@ export function parseCommandEvidence(
 }
 
 const FEATURE_VERSIONS = {
-	factory_knowledge: [KNOWLEDGE_VERSION, DELEGATE_VERSION],
-	learned_constraints: [CONSTRAINTS_VERSION, KNOWLEDGE_VERSION, DELEGATE_VERSION],
-	lanes: [LANE_VERSION, CONSTRAINTS_VERSION, KNOWLEDGE_VERSION, DELEGATE_VERSION],
-	command: [COMMAND_VERSION, LANE_VERSION, CONSTRAINTS_VERSION, KNOWLEDGE_VERSION, DELEGATE_VERSION],
-	optional_review_plan: [TOKEN_LEDGER_VERSION, CONSTRAINTS_VERSION, KNOWLEDGE_VERSION, DELEGATE_VERSION],
+	model_ladder: [LADDER_VERSION],
+	delegate: [DELEGATE_VERSION, LADDER_VERSION],
+	factory_knowledge: [KNOWLEDGE_VERSION, DELEGATE_VERSION, LADDER_VERSION],
+	learned_constraints: [CONSTRAINTS_VERSION, KNOWLEDGE_VERSION, DELEGATE_VERSION, LADDER_VERSION],
+	lanes: [LANE_VERSION, CONSTRAINTS_VERSION, KNOWLEDGE_VERSION, DELEGATE_VERSION, LADDER_VERSION],
+	command: [COMMAND_VERSION, LANE_VERSION, CONSTRAINTS_VERSION, KNOWLEDGE_VERSION, DELEGATE_VERSION, LADDER_VERSION],
+	optional_review_plan: [TOKEN_LEDGER_VERSION, CONSTRAINTS_VERSION, KNOWLEDGE_VERSION, DELEGATE_VERSION, LADDER_VERSION],
 } as const;
 type VersionedFeature = keyof typeof FEATURE_VERSIONS;
 
@@ -1016,6 +1035,7 @@ const SINGLE_RECORD_VERSIONS = [
 	COMMAND_VERSION,
 	GRAPH_REVIEW_VERSION,
 	REVIEW_VERSION,
+	LADDER_VERSION,
 ] as const;
 
 function readableRecordVersions(raw: Record<string, unknown>, options: { graphPair?: boolean; allowTokenLedger?: boolean } = {}): number[] {
@@ -1030,6 +1050,7 @@ function readableRecordVersions(raw: Record<string, unknown>, options: { graphPa
 
 export interface RecordVersionContext {
 	version?: number;
+	hasModelLadder?: boolean;
 	hasDelegate?: boolean;
 	hasKnowledge?: boolean;
 	hasConstraints?: boolean;
@@ -1038,6 +1059,7 @@ export interface RecordVersionContext {
 }
 
 export type FeatureRecordVersion =
+	| typeof LADDER_VERSION
 	| typeof DELEGATE_VERSION
 	| typeof KNOWLEDGE_VERSION
 	| typeof CONSTRAINTS_VERSION
@@ -1045,6 +1067,7 @@ export type FeatureRecordVersion =
 	| typeof COMMAND_VERSION;
 
 const RECORD_VERSION_LADDER: ReadonlyArray<{ version: FeatureRecordVersion; matches: (ctx: RecordVersionContext) => boolean }> = [
+	{ version: LADDER_VERSION, matches: ctx => ctx.version === LADDER_VERSION || ctx.hasModelLadder === true },
 	{ version: DELEGATE_VERSION, matches: ctx => ctx.version === DELEGATE_VERSION || ctx.hasDelegate === true },
 	{ version: KNOWLEDGE_VERSION, matches: ctx => ctx.version === KNOWLEDGE_VERSION || ctx.hasKnowledge === true },
 	{ version: CONSTRAINTS_VERSION, matches: ctx => ctx.version === CONSTRAINTS_VERSION || ctx.hasConstraints === true },
@@ -1055,6 +1078,31 @@ const RECORD_VERSION_LADDER: ReadonlyArray<{ version: FeatureRecordVersion; matc
 /** Resolve the highest-precedence feature record version, or `undefined` if none of the feature gates apply. */
 export function resolveRecordVersion(ctx: RecordVersionContext): FeatureRecordVersion | undefined {
 	return RECORD_VERSION_LADDER.find(entry => entry.matches(ctx))?.version;
+}
+
+function validateModelLadderEntries(raw: unknown, label: string): void {
+	if (!Array.isArray(raw) || raw.length === 0 || raw.length > 5) {
+		throw new Error(`${label} must be a non-empty array of at most 5 rungs`);
+	}
+	let total = 0;
+	for (const rung of raw) {
+		if (!isRecord(rung) || typeof rung.model !== "string" || !rung.model.trim() ||
+			typeof rung.tries !== "number" || !Number.isSafeInteger(rung.tries) || rung.tries < 1 || rung.tries > 10 ||
+			(rung.thinking !== undefined && (typeof rung.thinking !== "string" || !rung.thinking.trim()))) {
+			throw new Error(`${label} contains an invalid rung entry`);
+		}
+		total += rung.tries;
+	}
+	if (total > 10) throw new Error(`${label} exceeds 10 total tries`);
+}
+
+function validateLadderBudget(raw: unknown, label: string): void {
+	if (!isRecord(raw) ||
+		typeof raw.max_total_attempts !== "number" || !Number.isSafeInteger(raw.max_total_attempts) || raw.max_total_attempts < 1 ||
+		typeof raw.max_total_attempts_source !== "string" || !raw.max_total_attempts_source ||
+		typeof raw.node_count !== "number" || !Number.isSafeInteger(raw.node_count) || raw.node_count < 1) {
+		throw new Error(`${label} is invalid`);
+	}
 }
 
 function validateLaunchEvidenceFields(
@@ -1084,18 +1132,30 @@ function validateLaunchEvidenceFields(
 		if (!versionAllows("lanes", version)) {
 			throw new Error(`Risk lanes require ${lowerLabel} version ${LANE_VERSION} (got version ${version})`);
 		}
-		if ((version === CONSTRAINTS_VERSION || version === KNOWLEDGE_VERSION) && raw.review_plan === undefined) {
+		if ((version === CONSTRAINTS_VERSION || version === KNOWLEDGE_VERSION || version === LADDER_VERSION) && raw.review_plan === undefined) {
 			throw new Error("Risk lanes require review_plan configuration");
 		}
 		parseLaneConfig(raw.lanes);
 	} else if (version === LANE_VERSION) {
 		throw new Error(`${subject} version ${LANE_VERSION} requires risk lanes configuration`);
 	}
+	if (raw.ladder_budget !== undefined) {
+		if (!versionAllows("model_ladder", version)) {
+			throw new Error(`Model ladder budget requires ${lowerLabel} version ${LADDER_VERSION} (got version ${version})`);
+		}
+		validateLadderBudget(raw.ladder_budget, `${fieldPrefix}.ladder_budget`);
+	}
+	if (raw.model_ladder !== undefined) {
+		if (!versionAllows("model_ladder", version)) {
+			throw new Error(`Model ladder requires ${lowerLabel} version ${LADDER_VERSION} (got version ${version})`);
+		}
+		validateModelLadderEntries(raw.model_ladder, `${fieldPrefix}.model_ladder`);
+	}
 }
 
 function checkNodeKindFields(raw: Record<string, unknown>, version: number): DelegateConfig | undefined {
 	const kind = raw.kind;
-	if (kind === "delegate" && version === DELEGATE_VERSION) {
+	if (kind === "delegate" && versionAllows("delegate", version)) {
 		if (raw.host_ref !== undefined || raw.pane_id !== undefined || raw.terminal_id !== undefined || raw.tab_id !== undefined) throw new Error("Delegate cannot have a Host terminal");
 		return normalizeDelegateConfig(raw.delegate, nonEmpty(raw.node_id, "node_id"), { intervention: false, decision: false, parent: false }, { source: "plan_file" });
 	}
@@ -1356,6 +1416,12 @@ function parseManifestFields(raw: unknown, taskId: string): BootstrapManifest {
 					nonEmpty(entry.host_ref.address, "host_ref.address");
 				}
 			}
+			if (entry.model_ladder !== undefined) {
+				if (!versionAllows("model_ladder", version)) {
+					throw new Error(`model_ladder requires manifest version ${LADDER_VERSION} (got version ${version})`);
+				}
+				validateModelLadderEntries(entry.model_ladder, "model_ladder");
+			}
 			const instance = assertSimpleIdentifier(entry.instance_id, "instance_id");
 			if (nodes.has(identity.node_id.toLowerCase())) throw new Error(`duplicate node ID ${identity.node_id}`);
 			if (instances.has(instance)) throw new Error(`duplicate instance ${instance}`);
@@ -1364,6 +1430,9 @@ function parseManifestFields(raw: unknown, taskId: string): BootstrapManifest {
 		} catch (error) { throw new Error(`Invalid bootstrap manifest for "${taskId}": agent ${index + 1}: ${errorMessage(error)}`); }
 	});
 	checkDelegateEnvelope(raw, version, pane_manifest.map(entry => entry.kind ?? "agent"));
+	if (version === LADDER_VERSION && !pane_manifest.some(entry => entry.model_ladder !== undefined)) {
+		throw new Error(`Bootstrap manifest version ${LADDER_VERSION} requires at least one node with model_ladder`);
+	}
 	if (version === COMMAND_VERSION && !pane_manifest.some(entry => entry.kind === "command")) {
 		throw new Error(`Bootstrap manifest version ${COMMAND_VERSION} requires at least one command node`);
 	}
@@ -1586,9 +1655,14 @@ export function parseCompletion(raw: unknown, expected: CompletionExpectation): 
 	const readable = expectedCmdVersion !== undefined
 		? (expected.kind === "command" ? [expectedCmdVersion] : [expectedCmdVersion, TOKEN_LEDGER_VERSION])
 		: readableRecordVersions(raw, { allowTokenLedger: true });
-	const version = checkVersion(raw.version, "result record", true, "", expectedCmdVersion === DELEGATE_VERSION ? [DELEGATE_VERSION] : expectedCmdVersion === undefined && raw.version === DELEGATE_VERSION ? [DELEGATE_VERSION] : readable);
+	const allowedVersions = expectedCmdVersion === DELEGATE_VERSION ? [DELEGATE_VERSION]
+		: expectedCmdVersion === LADDER_VERSION ? [LADDER_VERSION]
+		: expectedCmdVersion === undefined && raw.version === DELEGATE_VERSION ? [DELEGATE_VERSION]
+		: expectedCmdVersion === undefined && raw.version === LADDER_VERSION ? [LADDER_VERSION]
+		: readable;
+	const version = checkVersion(raw.version, "result record", true, "", allowedVersions);
 	checkDelegateEnvelope(raw, version);
-	if (version === DELEGATE_VERSION) {
+	if (version === DELEGATE_VERSION || (version === LADDER_VERSION && raw.runner_extensions !== undefined)) {
 		const kind = raw.runner_kind;
 		if ((kind !== "agent" && kind !== "command" && kind !== "delegate") || !(raw.runner_kinds as RunnerKind[]).includes(kind) || (expected.kind && expected.kind !== kind)) {
 			throw new Error("Completion runner kind mismatch");
@@ -1625,7 +1699,7 @@ export function parseCompletion(raw: unknown, expected: CompletionExpectation): 
 			throw new Error("command_evidence contradicts claimed success status");
 		}
 	}
-	if (version === TOKEN_LEDGER_VERSION || version === DELEGATE_VERSION && raw.usage !== undefined) {
+	if (version === TOKEN_LEDGER_VERSION || ((version === DELEGATE_VERSION || version === LADDER_VERSION) && raw.usage !== undefined)) {
 		if (expected.kind === "command" || result.command_evidence !== undefined || raw.delegate_evidence !== undefined) {
 			throw new Error("Command node result cannot use token-ledger completion version 10");
 		}
@@ -1658,6 +1732,19 @@ export function parseCompletion(raw: unknown, expected: CompletionExpectation): 
  * `unavailable/pre_ledger_version` (still unavailable, never zero); `usage_not_recorded` only applies to a v10 record without `usage`.
  */
 export function completionRecord(config: WorkerConfig, result: BootstrapResult, delivery: WorkerCompletion["delivery"], completedAt: string, usage?: CompletionUsage, delegateEvidence?: DelegateEvidence): WorkerCompletion {
+	if (config.version === LADDER_VERSION) {
+		const hasDelegateEnvelope = config.runner_extensions !== undefined || config.runner_kinds !== undefined;
+		if (config.kind === "delegate") checkDelegateEvidence(delegateEvidence);
+		return {
+			version: LADDER_VERSION,
+			...(hasDelegateEnvelope ? { runner_kind: config.kind ?? "agent", runner_kinds: config.runner_kinds, runner_extensions: config.runner_extensions } : {}),
+			...(delegateEvidence ? { delegate_evidence: delegateEvidence } : {}),
+			...(usage ? { usage: parseCompletionUsage(usage) } : {}),
+			...(config.review_plan ? { review_plan: config.review_plan } : {}),
+			identity: { run_id: config.task_id, node_id: config.node_id, persona_name: config.persona_name, attempt_id: config.attempt_id!, instance_id: config.instance_id },
+			result: { ...result, agent_name: config.persona_name, node_id: config.node_id }, delivery, completed_at: completedAt,
+		};
+	}
 	if (config.version === DELEGATE_VERSION) {
 		if (config.kind === "delegate") checkDelegateEvidence(delegateEvidence);
 		return {

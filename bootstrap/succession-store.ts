@@ -1,11 +1,11 @@
 /** Durable records and pure helpers for agent succession (both review fallback and node failure). */
-import { existsSync, readdirSync } from "node:fs";
+import { existsSync, readdirSync, rmSync } from "node:fs";
 import { basename, join } from "node:path";
 import { canonicalJson, sha256Text } from "./contracts.ts";
 import type { HostNodeRef } from "./host-backend.ts";
 import {
 	atomicJson, assertNoSymlinkPath, errorMessage, isRecord, pathEntryExists,
-	processAlive, parseWorkerReady, publishExclusive, readJson, readRegularJsonNoSymlink,
+	processAlive, processStartTime, parseWorkerReady, publishExclusive, readJson, readRegularJsonNoSymlink,
 	readyPath, resultPath, dispositionPath, withSyncRunLock,
 } from "./session-store.ts";
 
@@ -167,6 +167,34 @@ const successionLockPath = (dir: string, rootInstanceId: string): string =>
 const SUCCESSION_FILE_RE = /^([a-zA-Z0-9][a-zA-Z0-9_.-]*)\.([1-9]\d*)\.succession\.json$/;
 
 /** Detect a succession left mid-transition by a dead dispatcher without starting a second writer. */
+export const launchOwnerPath = (dir: string, rootInstanceId: string): string =>
+	join(dir, `${rootInstanceId}.launch-owner.json`);
+
+export function writeLaunchOwner(dir: string, rootInstanceId: string): void {
+	const start_time = processStartTime(process.pid);
+	atomicJson(launchOwnerPath(dir, rootInstanceId), {
+		pid: process.pid,
+		...(start_time !== undefined ? { start_time } : {}),
+		updated_at: Date.now(),
+	});
+}
+
+export function clearLaunchOwner(dir: string, rootInstanceId: string): void {
+	try { rmSync(launchOwnerPath(dir, rootInstanceId), { force: true }); } catch { /* best effort */ }
+}
+
+export function isLaunchOwnerAlive(dir: string, rootInstanceId: string): boolean {
+	const path = launchOwnerPath(dir, rootInstanceId);
+	if (!existsSync(path)) return false;
+	try {
+		const raw = readJson<{ pid?: unknown; start_time?: unknown }>(path);
+		if (typeof raw.pid !== "number" || !Number.isInteger(raw.pid) || raw.pid <= 0) return false;
+		return processAlive({ pid: raw.pid, start_time: typeof raw.start_time === "string" ? raw.start_time : undefined });
+	} catch {
+		return false;
+	}
+}
+
 export function interruptedSuccessionReason(
 	dir: string,
 	successorInstanceId: string,
@@ -578,8 +606,10 @@ export const successionOutcomeKey = (record: Pick<SuccessionRecord, "successor_i
 export function successionGroupSettled(dir: string, runId: string, rootInstanceId: string, hasReviewPlan: boolean): boolean {
 	try {
 		const chain = readNodeSuccessions(dir, runId, rootInstanceId);
-		if (chain.length === 0) return true;
 		if (chain.some(r => r.phase === "uncertain")) return false;
+		const ladderFinalFile = join(dir, `${rootInstanceId}.ladder-final.json`);
+		if (existsSync(ladderFinalFile)) return true;
+		if (chain.length === 0) return true;
 		const latest = chain[chain.length - 1]!;
 		if (latest.phase !== "completed") return false;
 		const key = successionOutcomeKey(latest, hasReviewPlan);

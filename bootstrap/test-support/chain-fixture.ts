@@ -2,7 +2,7 @@
 import test from "node:test";
 import { AsyncLocalStorage, createHook } from "node:async_hooks";
 import { registerHooks } from "node:module";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -19,7 +19,7 @@ const { default: registerWorker } = await import("../worker.ts");
 
 interface FakeTab { tab_id: string; pane_id: string; terminal_id: string; label: string; cwd: string }
 
-export function serviceFixture(t: test.TestContext, personas: Iterable<string> = ["first", "second"], options: { signalWorker?: ConstructorParameters<typeof BootstrapService>[0]["signalWorker"]; independentStateRoots?: boolean; neverAcknowledgeFallback?: boolean } = {}) {
+export function serviceFixture(t: test.TestContext, personas: Iterable<string> = ["first", "second"], options: { signalWorker?: ConstructorParameters<typeof BootstrapService>[0]["signalWorker"]; independentStateRoots?: boolean; neverAcknowledgeFallback?: boolean; delegateHarness?: boolean; slowSuccessorLaunchMs?: number } = {}) {
 	const root = mkdtempSync(join(tmpdir(), "bootstrap-handoff-service-test-"));
 	const previousObservationDir = process.env.PI_BOOTSTRAP_TEST_CHECKOUT_OBSERVATION_DIR;
 	const observationDir = join(root, "checkout-observation");
@@ -37,6 +37,10 @@ export function serviceFixture(t: test.TestContext, personas: Iterable<string> =
 	const extensionDir = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
 	for (const dir of [join(cwd, ".pi", "agents"), join(cwd, "extensions"), bin]) mkdirSync(dir, { recursive: true });
 	writeFileSync(join(bin, "pi"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+	if (options.delegateHarness) {
+		copyFileSync(join(import.meta.dirname, "fake-delegate-harness"), join(bin, "bootstrap-fake-delegate"));
+		chmodSync(join(bin, "bootstrap-fake-delegate"), 0o700);
+	}
 	writeFileSync(join(bin, "herdr"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
 	writeFileSync(join(cwd, "extensions", "coms.ts"), "export default function () {}\n");
 	for (const name of new Set(personas)) {
@@ -70,6 +74,9 @@ export function serviceFixture(t: test.TestContext, personas: Iterable<string> =
 			const config = readJson<WorkerConfig>(join(sessionDir, `${instance}.config.json`));
 			configs.push(config);
 			if (options.neverAcknowledgeFallback && instance.endsWith("-fallback")) return ok();
+			if (options.slowSuccessorLaunchMs && /-s\d+$/.test(instance)) {
+				await new Promise(resolve => setTimeout(resolve, options.slowSuccessorLaunchMs));
+			}
 			const ready = {
 				task_id: task,
 				token: config.token,
@@ -100,7 +107,9 @@ export function serviceFixture(t: test.TestContext, personas: Iterable<string> =
 	const service = new BootstrapService({
 		exec, extensionDir, stateDir: options.independentStateRoots ? undefined : stateDir, home, pollMs: 5, signalWorker: options.signalWorker,
 		env: {
-			PATH: bin, HERDR_ENV: "1", HERDR_PANE_ID: "caller",
+			PATH: options.delegateHarness ? `${bin}:${process.env.PATH}` : bin,
+			...(options.delegateHarness ? { PI_BOOTSTRAP_TEST_DELEGATE: "1" } : {}),
+			HERDR_ENV: "1", HERDR_PANE_ID: "caller",
 			...(options.independentStateRoots ? { PI_BOOTSTRAP_STATE_DIR: stateDir, PI_FACTORY_STATE_DIR: join(root, "factory-state") } : {}),
 		},
 	});

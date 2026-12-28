@@ -271,7 +271,10 @@ export function formatAgentStates(agents: AgentState[], topology?: BootstrapMani
 		const steeringBadge = agent.pending_steering || agent.consumed_steering
 			? ` [steering: ${agent.pending_steering ?? 0} pending, ${agent.consumed_steering ?? 0} consumed]`
 			: "";
-		return `- ${agent.instance_id} (${nodeIdentity(agent)}): ${agent.state}${heartbeat}${liveness}${wait}${duration}${cancelling}${outcome}${delivery}${handoffs}${edgeStates}${joinSummary}${checks}${agent.error ? ` — ${clip(agent.error)}` : ""}${reason} [execution ${agent.execution}${why}]${cmdBadge}${delegateBadge}${evidence}${ownership}${attempt}${unreviewed}${agent.last_verdict ? ` [last verdict: ${clip(agent.last_verdict)}]` : ""}${laneBadge}${writeScopeBadge}${steeringBadge}`;
+		const ladderBadge = agent.current_model && agent.ladder_total_rungs
+			? ` [model: ${agent.current_model} ${agent.ladder_try ?? 1}/${agent.ladder_rung_tries ?? 1} · rung ${agent.ladder_rung ?? 1}/${agent.ladder_total_rungs}${agent.waiting_for_next_agent ? ", waiting for next agent" : ""}]`
+			: "";
+		return `- ${agent.instance_id} (${nodeIdentity(agent)}): ${agent.state}${heartbeat}${liveness}${wait}${duration}${cancelling}${outcome}${delivery}${handoffs}${edgeStates}${joinSummary}${checks}${agent.error ? ` — ${clip(agent.error)}` : ""}${reason} [execution ${agent.execution}${why}]${cmdBadge}${delegateBadge}${ladderBadge}${evidence}${ownership}${attempt}${unreviewed}${agent.last_verdict ? ` [last verdict: ${clip(agent.last_verdict)}]` : ""}${laneBadge}${writeScopeBadge}${steeringBadge}`;
 	});
 	const sharedWriteScopeNotes = [...unknownWriteScopeGroups.values()]
 		.filter(entry => entry.nodeIds.length > 1)

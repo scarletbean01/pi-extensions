@@ -13,6 +13,7 @@ import { parsePreviousRunReport, type PreviousRunReport } from "./restart-report
 import { requiredChecksOf } from "./evidence.ts";
 import { formatStructuredFindingsPreview, formatStructuredReviewContractInstructions, parseStructuredFindings, validateBoundReviewCompletion, type StructuredReviewFinding } from "./structured-review.ts";
 import { evaluateNodeVerification } from "./verification.ts";
+import { resolveLadderNodeSpeaker } from "./ladder-speaker.ts";
 
 export interface OutputFieldSpec {
 	type: "string" | "number" | "integer" | "boolean" | "array" | "object";
@@ -1108,15 +1109,30 @@ export function readBoundedInput(params: {
 	}
 	if (kind === "result") {
 		if (!node_id) throw new Error("node_id is required when kind is \"result\"");
-		const matches = (e: UpstreamIndexEntry) =>
-			(e.node_id.toLowerCase() === node_id.toLowerCase() || e.instance_id === node_id) &&
-			(params.attempt_id === undefined || e.attempt_id === params.attempt_id);
+		const rosterEntry = config.roster?.find(m => m.node_id.toLowerCase() === node_id.toLowerCase() || m.instance_id === node_id);
+		// Finding G: for a ladder node with no explicit `attempt_id`, return the final attempt;
+		// keep earlier attempts reachable by explicit `attempt_id`.
+		const ladderSpeaker = params.attempt_id === undefined && rosterEntry
+			? resolveLadderNodeSpeaker(config.session_dir, config.task_id, rosterEntry.instance_id)
+			: undefined;
+		const matches = (e: UpstreamIndexEntry) => {
+			if (ladderSpeaker?.state === "done") {
+				return e.instance_id === ladderSpeaker.final.last_instance_id && e.attempt_id === ladderSpeaker.final.last_attempt_id;
+			}
+			return (e.node_id.toLowerCase() === node_id.toLowerCase() || e.instance_id === node_id) &&
+				(params.attempt_id === undefined || e.attempt_id === params.attempt_id);
+		};
 		const idxEntry = config.review_plan ? index?.entries.findLast(matches) : index?.entries.find(matches);
 		if (params.attempt_id && !idxEntry) throw new Error(`No result for ${node_id} attempt ${params.attempt_id}`);
-		const rosterEntry = config.roster?.find(m => m.node_id.toLowerCase() === node_id.toLowerCase() || m.instance_id === node_id);
-		const targetInstance = idxEntry?.instance_id ?? rosterEntry?.instance_id ?? (config.predecessor === node_id ? config.predecessor : undefined);
+		const targetInstance = idxEntry?.instance_id
+			?? (ladderSpeaker?.state === "done" ? ladderSpeaker.final.last_instance_id : undefined)
+			?? rosterEntry?.instance_id
+			?? (config.predecessor === node_id ? config.predecessor : undefined);
 		if (!targetInstance) throw new Error(`Unknown upstream node: ${node_id}`);
-		const target = idxEntry?.result_path ?? resultPath(config.session_dir, attemptKey(config.review_plan, targetInstance));
+		const target = idxEntry?.result_path
+			?? (ladderSpeaker?.state === "done"
+				? resultPath(config.session_dir, ladderSpeaker.final.last_key)
+				: resultPath(config.session_dir, attemptKey(config.review_plan, targetInstance)));
 		let targetStat;
 		try { targetStat = lstatSync(target); }
 		catch { throw new Error(`Result file not found for ${node_id}: ${target}`); }
@@ -1134,7 +1150,7 @@ export function readBoundedInput(params: {
 			throw new Error(`Result hash mismatch for ${node_id}: result content changed after completion`);
 		}
 		const slice = sliceUtf8Range(raw, offset, max_bytes);
-		return { source: target, node_id: idxEntry?.node_id ?? rosterEntry?.node_id ?? node_id, attempt_id: idxEntry?.attempt_id, result_hash: idxEntry?.result_hash ?? actualHash, ...slice };
+		return { source: target, node_id: idxEntry?.node_id ?? rosterEntry?.node_id ?? node_id, attempt_id: idxEntry?.attempt_id ?? (ladderSpeaker?.state === "done" ? ladderSpeaker.final.last_attempt_id : undefined), result_hash: idxEntry?.result_hash ?? actualHash, ...slice };
 	}
 	if (kind === "artifact") {
 		if (!relOrAbsPath) throw new Error("path is required when kind is \"artifact\"");
@@ -1371,7 +1387,13 @@ export function validateUpstreamAdmission(params: {
 	const predId = sourceInstanceId ?? config.predecessor;
 	if (!predId) return [];
 	const blockers: string[] = [];
-	const idxEntry = upstreamIndex?.entries.find(e => e.instance_id === predId && (!config.review_plan || e.attempt_id === predecessor.identity?.attempt_id));
+	const predInstanceId = predecessor.identity?.instance_id ?? predId;
+	const predAttemptId = predecessor.identity?.attempt_id;
+	const idxEntry = upstreamIndex?.entries.find(e =>
+		e.instance_id === predInstanceId && (!predAttemptId || e.attempt_id === predAttemptId),
+	) ?? upstreamIndex?.entries.find(e =>
+		e.instance_id === predId && (!config.review_plan || e.attempt_id === predAttemptId),
+	);
 	if (idxEntry?.result_hash) {
 		const actualHash = resultHash(predecessor.result);
 		if (actualHash !== idxEntry.result_hash) {
@@ -1394,7 +1416,8 @@ export function validateUpstreamAdmission(params: {
 	blockers.push(...validateArtifactHashes(predecessor.result.artifacts, config.project_cwd, config.session_dir, idxEntry?.node_id ?? predId));
 	const requiredChecks = upstreamEntry ? requiredChecksOf(upstreamEntry) : [];
 	if (includeChecks && requiredChecks.length) {
-		const ver = evaluateNodeVerification(config.session_dir, predId, config.project_cwd, requiredChecks, config.task_id, attemptKey(config.review_plan, predId, config.predecessor_attempt));
+		const checkKey = config.review_plan ? attemptKey(config.review_plan, predInstanceId, config.predecessor_attempt) : predInstanceId;
+		const ver = evaluateNodeVerification(config.session_dir, predInstanceId, config.project_cwd, requiredChecks, config.task_id, checkKey);
 		blockers.push(...ver.blockers);
 	}
 	return blockers;

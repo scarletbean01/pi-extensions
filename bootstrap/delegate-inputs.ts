@@ -4,7 +4,7 @@ import {
 	type TaskInputRecord, type UpstreamIndex, type UpstreamIndexEntry,
 } from "./contracts.ts";
 import { handoffClaimPath, handoffSourceScope, isLegacyClaim, parseHandoffClaim, parseJoinHandoffClaim } from "./handoff.ts";
-import { isManagedWorker, requireManagedTaskInput, sourceExpectation, sourceKey, verifyStandaloneTaskInput } from "./node-admission.ts";
+import { isManagedWorker, requireManagedTaskInput, resolveSourceInfo, sourceExpectation, sourceKey, verifyStandaloneTaskInput } from "./node-admission.ts";
 import { attemptKey, attemptNumber, revisionSourceForAttempt, reviewLoopFor, type ReviewLoop } from "./review-loop.ts";
 import { requireReviewedBuilderAttempt } from "./review-pairing.ts";
 import { parseCompletion, pathEntryExists, publishExclusive, readRegularJsonNoSymlink, resultPath, type BootstrapResult, type WorkerConfig } from "./session-store.ts";
@@ -14,6 +14,9 @@ export interface DelegateSource {
 	nodeId: string;
 	attempt?: number;
 	path: string;
+	/** Present when a ladder node won on a successor instance/attempt. */
+	speakerInstanceId?: string;
+	speakerAttemptId?: string;
 }
 
 export interface DelegateInputs {
@@ -88,7 +91,13 @@ export function materializeDelegateInputs(
 	const loop = reviewLoopFor(config.review_plan, config.instance_id);
 	const artifactPaths = new Map<string, string[]>();
 	const predecessors = sources.map(source => {
-		const { identity, result } = parseCompletion(readRegularJsonNoSymlink<unknown>(source.path, "delegate predecessor result"), sourceExpectation(config, source.instanceId, source.attempt));
+		const info = resolveSourceInfo(config, source.instanceId, source.attempt);
+		const speakerId = source.speakerInstanceId ?? info?.readyInstanceId ?? source.instanceId;
+		const speakerAttemptId = source.speakerAttemptId ?? info?.attemptId;
+		const expect = speakerAttemptId
+			? { ...sourceExpectation(config, source.instanceId, source.attempt), instance_id: speakerId, attempt_id: speakerAttemptId }
+			: sourceExpectation(config, source.instanceId, source.attempt);
+		const { identity, result } = parseCompletion(readRegularJsonNoSymlink<unknown>(source.path, "delegate predecessor result"), expect);
 		const attemptId = identity?.attempt_id;
 		const digest = resultHash(result);
 		if (config.handoff_protocol) {
@@ -97,7 +106,7 @@ export function materializeDelegateInputs(
 				?? (key !== firstKey && external ? acceptedDigest(config, firstKey, firstKey, source, attemptId) : undefined);
 			if (claimed !== digest) throw new Error(`Delegate handoff input digest mismatch for ${source.nodeId} (missing or changed accepted input)`);
 		}
-		const entries = upstreamIndex?.entries.filter(entry => entry.instance_id === source.instanceId && entry.attempt_id === attemptId) ?? [];
+		const entries = upstreamIndex?.entries.filter(entry => entry.instance_id === speakerId && entry.attempt_id === attemptId) ?? [];
 		if ((config.delegate_input_hash !== undefined || entries.length) && (entries.length !== 1 || !upstreamIndexEntryMatches(entries[0], source.path, digest, result))) {
 			throw new Error(`Delegate upstream index digest or artifact metadata mismatch for ${source.nodeId}`);
 		}
@@ -112,7 +121,7 @@ export function materializeDelegateInputs(
 	});
 	if (config.delegate_input_hash !== undefined && upstreamIndex) {
 		const seen = new Set<string>();
-		const matched = new Set(predecessors.map(p => `${p.instanceId}\0${p.attemptId ?? ""}`));
+		const matched = new Set(predecessors.map(p => `${p.speakerInstanceId ?? p.instanceId}\0${p.attemptId ?? ""}`));
 		for (const entry of upstreamIndex.entries) {
 			const entryKey = `${entry.instance_id}\0${entry.attempt_id}`;
 			if (seen.has(entryKey)) {
@@ -121,7 +130,7 @@ export function materializeDelegateInputs(
 			seen.add(entryKey);
 			if (matched.has(entryKey)) continue;
 			const entryAttempt = attemptNumber(entry.attempt_id);
-			const expectedPath = resultPath(config.session_dir, sourceKey(config, entry.instance_id, entryAttempt));
+			const expectedPath = resultPath(config.session_dir, config.review_plan ? sourceKey(config, entry.instance_id, entryAttempt) : entry.instance_id);
 			if (entry.result_path !== expectedPath) {
 				throw new Error(`Delegate upstream index path mismatch for ${entry.node_id} (${entry.attempt_id})`);
 			}

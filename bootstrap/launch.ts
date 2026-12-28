@@ -33,6 +33,9 @@ import {
 } from "./planning.ts";
 import { attemptKey, fallbackAttemptNumber, fallbackInstanceForTarget, type ReviewLoop, type ReviewPlan } from "./review-loop.ts";
 import { readBoundSuccessionSpec, successionRecordPath, type BoundSuccessionSpec, type SuccessionRecord } from "./succession-store.ts";
+import { ladderSpecsPath, type BoundLadderSpecs } from "./ladder-state.ts";
+import { personaContentSha256 } from "./planning.ts";
+import { sha256Text } from "./contracts.ts";
 import {
 	assertNoSymlinkPath, atomicJson, atomicText, checkAbort, COMMAND_VERSION, CONSTRAINTS_VERSION,
 	createDurableDirectoryPath, CURRENT_VERSION, delay, errorMessage,
@@ -437,9 +440,11 @@ function prepareBoundAgentWorkerLaunch<TSpec extends {
 		tools: [...spec.tools],
 		predecessor: params.predecessor,
 		predecessor_attempt: params.predecessorAttempt,
-		successor: params.successor,
+		successor: params.successor ?? targetConfig.successor,
 		...(params.handoffProtocol !== undefined ? { handoff_protocol: params.handoffProtocol } : {}),
 		...(params.successionBinding !== undefined ? { succession: params.successionBinding } : {}),
+		...(targetConfig.model_ladder ? { model_ladder: targetConfig.model_ladder, retain_hold_on_failure: true } : {}),
+		...(targetConfig.ladder_budget ? { ladder_budget: targetConfig.ladder_budget } : {}),
 		startup_message: `bootstrap-start:${manifest.token}:${successorInstanceId}`,
 		...(Object.keys(upstreamContracts).length > 0 ? { upstream_contracts: upstreamContracts } : {}),
 	};
@@ -462,7 +467,7 @@ function prepareBoundAgentWorkerLaunch<TSpec extends {
 		roster: targetInput.roster,
 		...(Object.keys(upstreamContracts).length > 0 ? { upstream_contracts: upstreamContracts } : {}),
 	});
-	const comsMaxHops = Math.max(5, (manifest.review_plan?.max_total_attempts ?? manifest.pane_manifest.length) + 2);
+	const comsMaxHops = Math.max(5, (manifest.review_plan?.max_total_attempts ?? manifest.ladder_budget?.max_total_attempts ?? manifest.pane_manifest.length) + 2);
 	const herdrExt = hostBackend === "herdr"
 		? herdrStateExtension(manifest.project_cwd, piAgentDir(env, home))
 		: undefined;
@@ -606,7 +611,7 @@ export async function executePreparedLaunch(
 			};
 		}),
 	};
-	const comsMaxHops = Math.max(5, (decisionPlan?.max_total_attempts ?? nodes.length) + 2);
+	const comsMaxHops = Math.max(5, (decisionPlan?.max_total_attempts ?? prepared.ladderBudget?.max_total_attempts ?? nodes.length) + 2);
 	const requestKey = params.requestId ? createHash("sha256").update(requiredString(params.requestId, "request_id")).digest("hex") : randomUUID();
 	return withRunLock(join(deps.store.indexRoot, requestKey), async () => {
 		const requestPath = join(deps.store.indexRoot, `request-${requestKey}.json`);
@@ -643,7 +648,9 @@ export async function executePreparedLaunch(
 			const runner_kinds = [...new Set(mapped.map(({ node }) => node.kind ?? "agent"))];
 			const activeLanes = decisionPlan || runner_kinds.includes("delegate") ? lanes : undefined;
 			const delegateEnvelope = runner_kinds.includes("delegate") ? { runner_kinds, runner_extensions: DELEGATE_EXTENSIONS } : {};
+			const hasModelLadder = mapped.some(entry => entry.modelLadder !== undefined);
 			const manifestVersion = resolveRecordVersion({
+				hasModelLadder,
 				hasDelegate: runner_kinds.includes("delegate"),
 				hasKnowledge: Boolean(factoryKnowledge),
 				hasConstraints: Boolean(learnedConstraints),
@@ -654,7 +661,7 @@ export async function executePreparedLaunch(
 				: prepared.topology === "graph" ? (hasJoin ? JOIN_GRAPH_VERSION : GRAPH_VERSION) : CURRENT_VERSION);
 			const manifest: BootstrapManifest = {
 				...(params.factoryManaged ? { factory_managed: params.factoryManaged } : {}),
-				version: manifestVersion, ...(reviewPlan ? { review_plan: reviewPlan } : {}), ...(activeLanes ? { lanes: activeLanes } : {}), ...(learnedConstraints ? { learned_constraints: learnedConstraints } : {}), ...(factoryKnowledge ? { factory_knowledge: factoryKnowledge } : {}), request_form: form, collaboration_mode: collaborationMode, failure_policy: failurePolicy, workspace_strategy: WORKSPACE_STRATEGY, host_backend: host?.backend, ...delegateEnvelope,
+				version: manifestVersion, ...(reviewPlan ? { review_plan: reviewPlan } : {}), ...(hasModelLadder && prepared.ladderBudget ? { ladder_budget: prepared.ladderBudget } : {}), ...(activeLanes ? { lanes: activeLanes } : {}), ...(learnedConstraints ? { learned_constraints: learnedConstraints } : {}), ...(factoryKnowledge ? { factory_knowledge: factoryKnowledge } : {}), request_form: form, collaboration_mode: collaborationMode, failure_policy: failurePolicy, workspace_strategy: WORKSPACE_STRATEGY, host_backend: host?.backend, ...delegateEnvelope,
 				task_id: taskId, task: prepared.task, topology: prepared.topology,
 				...(params.hasExplicitCleanupPolicy || params.factoryManaged || prepared.topology === "graph"
 					? { cleanup_policy: { version: 1, mode: cleanup, settle_ms: cleanupSettleMs } } : {}),
@@ -666,13 +673,14 @@ export async function executePreparedLaunch(
 				...(dependencyWaitTimeout !== undefined ? { dependency_wait_timeout_ms: dependencyWaitTimeout } : {}),
 				...(livenessTimeout !== undefined ? { liveness_timeout_ms: livenessTimeout } : {}),
 				...(cancelGrace !== undefined ? { cancel_grace_ms: cancelGrace } : {}),
-				pane_manifest: mapped.map(({ node, def, resolvedModel }, i) => {
+				pane_manifest: mapped.map(({ node, def, resolvedModel, modelLadder }, i) => {
 					const waits = ownershipSchedule.waitsFor.get(instances[i]) ?? [];
 					const effectiveTaskTimeout = node.task_timeout_ms ?? taskTimeout;
 					const effectiveDepWait = node.inbound_edges.length > 0 ? (node.dependency_wait_timeout_ms ?? dependencyWaitTimeout) : undefined;
 					return {
 						...(node.kind === "command" ? { kind: "command" as const, command: node.command!, args: node.args ?? [], working_directory: node.working_directory ?? cwd } : {}),
 						...(node.kind === "delegate" ? { kind: "delegate" as const, delegate: node.delegate } : {}),
+						...(modelLadder ? { model_ladder: modelLadder } : {}),
 						node_id: node.node_id, persona_name: def.name, attempt_id: attempts[i], instance_id: instances[i], expected_coms_name: instances[i], expected_model: resolvedModel.model, label: `${taskId}:${instances[i]}`,
 						step: node.step, predecessor: inbound[i][0],
 						successor: outbound[i][0],
@@ -787,6 +795,36 @@ export async function executePreparedLaunch(
 				};
 				atomicJson(fallbackSpecPath(sessionDir, targetInstance), boundSpec, durable);
 			}
+			// Bind all ladder rungs' persona specs at launch so later escalation never does live substitution.
+			for (let i = 0; i < mapped.length; i++) {
+				const { node, def, extensions, modelLadder, isolation } = mapped[i]!;
+				if (!modelLadder?.length) continue;
+				const rootInstanceId = instances[i]!;
+				const resolvedSkills = effectiveAllowedSkills(def.allowedSkills, isolation);
+				const boundLadder: BoundLadderSpecs = {
+					version: 1,
+					run_id: taskId,
+					token: manifest.token,
+					node_id: node.node_id,
+					root_instance_id: rootInstanceId,
+					persona_name: def.name,
+					persona_file: def.file,
+					...(def.source !== undefined ? { persona_source: def.source } : {}),
+					persona_content_sha256: personaContentSha256(def),
+					system_prompt: def.systemPrompt,
+					system_prompt_sha256: sha256Text(def.systemPrompt),
+					rungs: modelLadder.map(rung => ({ ...rung })),
+					tools: parseToolList(def.tools),
+					extensions: [...new Set(extensions)],
+					...(resolvedSkills !== undefined ? { allowed_skills: resolvedSkills } : {}),
+					inherit_extensions: isolation.inheritExtensions,
+					inherit_mcp: isolation.inheritMcp,
+					inherit_skills: isolation.inheritSkills,
+					context_files: isolation.contextFiles,
+					coms_extension: coms,
+				};
+				atomicJson(ladderSpecsPath(sessionDir, rootInstanceId), boundLadder, durable);
+			}
 			atomicJson(upstreamIndexPath(sessionDir), { version: 2, run_id: taskId, updated_at: new Date().toISOString(), entries: [] }, durable);
 			const saveLaunchManifest = (): void => {
 				if (params.factoryManaged) assertManagedLocalManifestIntact(manifest);
@@ -840,13 +878,15 @@ export async function executePreparedLaunch(
 					? herdrStateExtension(cwd, piAgentDir(deps.env, deps.home))
 					: undefined;
 				const prepareNodeLaunch = (i: number) => {
-					const { node, def, extensions, resolvedModel, isolation } = mapped[i];
+					const { node, def, extensions, resolvedModel, modelLadder, isolation } = mapped[i];
 					const entry = manifest.pane_manifest[i];
 					const waits = ownershipSchedule.waitsFor.get(entry.instance_id) ?? [];
 					const config: WorkerConfig = {
 						...(node.kind === "command" ? { kind: "command" as const, command: node.command!, args: node.args ?? [], working_directory: node.working_directory ?? cwd } : {}),
 						...(params.factoryManaged ? { factory_managed: params.factoryManaged } : {}),
 						...(node.kind === "delegate" ? { kind: "delegate" as const, delegate: node.delegate } : {}),
+						...(modelLadder ? { model_ladder: modelLadder, retain_hold_on_failure: true } : {}),
+						...(hasModelLadder && prepared.ladderBudget ? { ladder_budget: prepared.ladderBudget } : {}),
 						...delegateEnvelope,
 						...(params.factoryManaged && node.intervention ? { intervention: node.intervention } : {}),
 						...(params.submittedBrief !== undefined ? { submitted_brief: params.submittedBrief } : {}),

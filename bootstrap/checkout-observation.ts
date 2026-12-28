@@ -8,6 +8,7 @@ import {
 } from "./session-store.ts";
 import { readFinalization, reviewLoopFor } from "./review-loop.ts";
 import { parseSuccessionCooperationGroup, readNodeSuccessions, successionGroupSettled } from "./succession-store.ts";
+import { ladderFinalPath } from "./ladder-state.ts";
 import { evaluateOwnershipDependencies } from "./ownership.ts";
 import { inspectFactoryReleaseState } from "./factory-evidence.ts";
 
@@ -165,12 +166,14 @@ function groupSettled(record: CheckoutLeaseRecord): boolean {
 		if (!record.session_dir || parsedSucc.run_id !== record.run_id) return false;
 		let hasReviewPlan = false;
 		let rootRetainsOnFailure = false;
+		let rootHasLadder = false;
 		try {
 			const rootCfgPath = join(record.session_dir, `${parsedSucc.root_instance_id}.config.json`);
 			if (pathEntryExists(rootCfgPath)) {
 				const rootCfg = parseWorkerConfig(readRegularJsonNoSymlink<unknown>(rootCfgPath, "succession root worker config"));
 				hasReviewPlan = Boolean(rootCfg.review_plan);
 				rootRetainsOnFailure = rootCfg.retain_hold_on_failure === true;
+				rootHasLadder = Boolean(rootCfg.model_ladder?.length);
 			} else {
 				const manifestPath = join(record.session_dir, "manifest.json");
 				if (pathEntryExists(manifestPath)) {
@@ -184,12 +187,14 @@ function groupSettled(record: CheckoutLeaseRecord): boolean {
 		if (rootRetainsOnFailure) {
 			try {
 				const chain = readNodeSuccessions(record.session_dir, record.run_id, parsedSucc.root_instance_id);
+				if (chain.some(r => r.phase === "uncertain")) return false;
+				if (existsSync(ladderFinalPath(record.session_dir, parsedSucc.root_instance_id))) return true;
 				if (chain.length === 0) {
 					const rootKey = hasReviewPlan ? `${parsedSucc.root_instance_id}.1` : parsedSucc.root_instance_id;
 					const resFile = resultPath(record.session_dir, rootKey);
 					if (!existsSync(resFile)) return false;
 					const comp = parseCompletion(readJson<unknown>(resFile), { run_id: record.run_id, instance_id: parsedSucc.root_instance_id });
-					return comp.result.status !== "failure";
+					return comp.result.status !== "failure" && !(rootHasLadder && comp.result.status === "partial");
 				}
 			} catch {
 				return false;
@@ -597,7 +602,7 @@ export function riskLaneCheckoutPrerequisites(config: WorkerConfig): (() => bool
 	if (!waits.size) return;
 	return () => evaluateOwnershipDependencies({
 		sessionDir: config.session_dir, taskId: config.task_id, token: config.token,
-		waitingFor: [...waits], topology: config.topology, reviewPlan: config.review_plan, lanes: config.lanes, roster: config.roster,
+		waitingFor: [...waits], version: config.version, topology: config.topology, reviewPlan: config.review_plan, lanes: config.lanes, roster: config.roster,
 	}).admitted;
 }
 

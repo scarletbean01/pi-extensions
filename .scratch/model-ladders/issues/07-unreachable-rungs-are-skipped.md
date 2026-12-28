@@ -19,3 +19,4 @@
 ## Notes
 
 - From the ticket 03 review: the classifier leaves two cases unclassified on purpose-safe grounds but could be widened: a `code` that only repeats the HTTP status, and rate-limit wording that matches the generic overflow patterns ("too many tokens", "token limit exceeded", "exceeds the limit of N").
+- From ticket 05 review (finding 17): live unreachable-model skipping is intentionally disabled until this ticket. The hook is in `bootstrap/ladder-state.ts` inside `collectLadderAttempts` (the `if (errInfo)` branch, where `errInfo.cause` is read and preserved on the attempt record, waiting to be passed as `model_failure_cause: errInfo.cause` into `classifyAttemptOutcome`).

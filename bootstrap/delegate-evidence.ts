@@ -3,6 +3,7 @@ import type { DelegateConfig } from "./delegate-config.ts";
 import { isAbsolute } from "node:path";
 
 export const DELEGATE_VERSION = 12;
+export const LADDER_VERSION = 13;
 export const DELEGATE_EXTENSIONS = Object.freeze({ delegate_evidence: 1 as const });
 export type RunnerKind = "agent" | "command" | "delegate";
 export const DELEGATE_ERROR_CLASSES = ["authentication", "network", "rate-limit", "configuration", "stall", "deadline", "protocol"] as const;
@@ -56,7 +57,7 @@ export function delegateRecord(value: unknown): value is Record<string, unknown>
 }
 
 export function checkDelegateEnvelope(raw: Record<string, unknown>, version: number, kinds?: readonly RunnerKind[]) {
-	if (version !== DELEGATE_VERSION) {
+	if (version !== DELEGATE_VERSION && !(version === LADDER_VERSION && (raw.runner_extensions !== undefined || raw.runner_kinds !== undefined || raw.delegate_evidence !== undefined))) {
 		if (raw.runner_extensions !== undefined || raw.runner_kinds !== undefined || raw.delegate_evidence !== undefined) throw new Error("Runner extensions require version 12");
 		return;
 	}

@@ -17,3 +17,7 @@
 - [ ] Cancelling a factory run stops the ladder as it does in a Direct run.
 - [ ] Bundled templates keep single models and their published output is unchanged.
 - [ ] The docs that describe this behaviour are updated, and the deterministic and typecheck suites pass.
+
+## Notes
+
+- From ticket 05 review r4: human waits (`bootstrap_request_direction`) are only reachable in factory runs. When factories run ladders, verify human waits in a **chain** are read from the ladder's current agent (now handled via the shared `evaluateDependentWait` / `readInstanceProgress` path in `bootstrap/node-admission.ts` rather than the old root-only chain check).

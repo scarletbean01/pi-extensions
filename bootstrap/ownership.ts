@@ -7,6 +7,7 @@
  */
 import { handoffClaimPath, latestReviewAttempt, uncertainEscalationReason, uncertainNodeSuccessionReason } from "./handoff.ts";
 import { readNodeSuccessions, successionOutcomeKey, successorExitedWithoutOutcome } from "./succession-store.ts";
+import { readLadderFinal } from "./ladder-state.ts";
 import type { LaneConfig } from "./lanes.ts";
 import { attemptClaimedOrStarted, attemptKey, attemptNumber, isFallbackInstance, readEscalation, readFinalization, readLoopTransition, reviewLoopFor, type ReviewPlan } from "./review-loop.ts";
 import { existsSync, readdirSync, realpathSync } from "node:fs";
@@ -466,6 +467,7 @@ export function evaluateOwnershipDependencies(params: {
 	taskId: string;
 	token?: string;
 	waitingFor: string[];
+	version?: number;
 	topology?: Topology;
 	reviewPlan?: ReviewPlan;
 	lanes?: LaneConfig;
@@ -475,8 +477,8 @@ export function evaluateOwnershipDependencies(params: {
 	staleMs?: number;
 	runLockHeld?: boolean;
 }): OwnershipEvaluation {
-	const { sessionDir, taskId, token, waitingFor, roster, topology, reviewPlan, lanes, instanceId, nowMs = Date.now(), staleMs = 10 * 60_000, runLockHeld = true } = params;
-	const expectedVersion = expectedResultVersion({ topology, review_plan: reviewPlan, lanes, roster });
+	const { sessionDir, taskId, token, waitingFor, version, roster, topology, reviewPlan, lanes, instanceId, nowMs = Date.now(), staleMs = 10 * 60_000, runLockHeld = true } = params;
+	const expectedVersion = expectedResultVersion({ version, topology, review_plan: reviewPlan, lanes, roster });
 	const waiting_on: OwnershipWaitDetail[] = [];
 	for (const predInst of waitingFor) {
 		const member = roster?.find(item => item.instance_id === predInst);
@@ -516,6 +518,15 @@ export function evaluateOwnershipDependencies(params: {
 				continue;
 			}
 			const latest = nodeSuccessions[nodeSuccessions.length - 1]!;
+			let ladderFinal: ReturnType<typeof readLadderFinal>;
+			try {
+				ladderFinal = readLadderFinal(sessionDir, taskId, predInst);
+			} catch (error) {
+				waiting_on.push({ node_id: predNode, instance_id: predInst, status: "uncertain", reason: errorMessage(error) });
+				continue;
+			}
+			// A finalized ladder with no uncertain succession has released its hold even when its last attempt failed.
+			if (ladderFinal) continue;
 			const succKey = successionOutcomeKey(latest, hasReviewPlan);
 			const succErrFile = join(sessionDir, `${succKey}.error.json`);
 			const succExited = successorExitedWithoutOutcome(sessionDir, latest.successor_instance_id, succKey);
@@ -659,13 +670,20 @@ export function evaluateOwnershipDependencies(params: {
 		if ((!loop || withinLoop || finalization) && existsSync(resFile)) {
 			try {
 				const comp = parseCompletion(readJson<unknown>(resFile), { ...expected, ...(reviewPlan ? { attempt_id: key } : {}) });
-				if (comp.result.status === "failure") {
+				if (comp.result.status === "failure" || comp.result.status === "partial") {
 					const cfgFile = join(sessionDir, `${predInst}.config.json`);
 					const ownFile = ownershipPath(sessionDir, predInst);
 					if (existsSync(cfgFile) && existsSync(ownFile)) {
 						try {
 							const predCfg = parseWorkerConfig(readJson<unknown>(cfgFile));
-							if (predCfg.retain_hold_on_failure) {
+							const retains = predCfg.retain_hold_on_failure && (
+								comp.result.status === "failure" || Boolean(predCfg.model_ladder?.length)
+							);
+							if (retains) {
+								const ladderFinal = predCfg.model_ladder?.length
+									? readLadderFinal(sessionDir, taskId, predInst)
+									: undefined;
+								if (ladderFinal) continue;
 								const ownRec = parseOwnershipRecord(readJson<unknown>(ownFile), {
 									run_id: taskId,
 									instance_id: predInst,
@@ -678,7 +696,9 @@ export function evaluateOwnershipDependencies(params: {
 										node_id: predNode,
 										instance_id: predInst,
 										status: "running",
-										reason: "previous attempt failed while holding write paths for planned succession",
+										reason: comp.result.status === "partial"
+											? "previous attempt ended partial while holding write paths for model ladder"
+											: "previous attempt failed while holding write paths for planned succession",
 									});
 									continue;
 								}

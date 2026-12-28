@@ -1,5 +1,5 @@
 /** Shared pure admission, release-verification, and record-reading helpers for agent workers and deterministic command nodes. */
-import { existsSync, lstatSync } from "node:fs";
+import { existsSync, lstatSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { HEARTBEAT_STALE_MS, humanWaitStartedAt, type ProgressSnapshot } from "./cancellation.ts";
 import { hostBackendOf, type HostBackendName, type HostNodeRef } from "./host-backend.ts";
@@ -13,6 +13,7 @@ import { ownershipPath, parseOwnershipRecord, type OwnershipAdmissionRecord, typ
 import { attemptKey, attemptNumber, blockedReviewForwardEdge, isFallbackInstance, readFinalization, revisionSourceForAttempt, reviewLoopFor, reviewRoutes, reviewVerdict, type ReviewLoop } from "./review-loop.ts";
 import { verifyLaunchTimeEvidenceAtAdmission } from "./launch-evidence.ts";
 import { parseTaskInput, sha256Text, taskInputPath, type TaskInputRecord } from "./contracts.ts";
+import { ladderCanStillMove, resolveLadderNodeSpeaker, resolveLadderPredecessorSource } from "./ladder-state.ts";
 import {
 	assertNoSymlinkPath, dependencyPolicyOf, dispositionPath, errorMessage, expectedResultVersion, factoryRunPath, inboundEdgesOf,
 	parseCompletion, parseDisposition, parseManifest, parseWorkerReady, pathEntryExists, processAlive, readJson, readRegularJsonNoSymlink, readyPath, resultPath,
@@ -128,6 +129,49 @@ export function predecessorExpectation(config: WorkerConfig): CompletionExpectat
 
 /** Read the source outcome that governs admission. */
 export function sourceRecord(config: WorkerConfig, sourceInstanceId: string, sourceAttempt?: number): { completion?: WorkerCompletion; disposition?: Disposition } {
+	const ladderSource = resolveLadderPredecessorSource(config.session_dir, config.task_id, sourceInstanceId);
+	if (ladderSource.state === "waiting") return {};
+	if (ladderSource.state === "done") {
+		const final = ladderSource.final;
+		const baseExpected = sourceExpectation(config, sourceInstanceId, sourceAttempt);
+		const expected: CompletionExpectation = {
+			...baseExpected,
+			instance_id: final.last_instance_id,
+			attempt_id: final.last_attempt_id,
+		};
+		const result = resultPath(config.session_dir, final.last_key);
+		const disposition = dispositionPath(config.session_dir, final.last_key);
+		if (existsSync(result)) {
+			const completion = parseCompletion(readJson<unknown>(result), expected);
+			return { completion };
+		}
+		if (existsSync(disposition)) {
+			return { disposition: parseDisposition(readJson<unknown>(disposition), expected) };
+		}
+		if (final.final_outcome === "failure" || final.final_outcome === "exhausted" || final.final_outcome === "cancelled") {
+			return {
+				disposition: {
+					version: 1,
+					identity: {
+						run_id: config.task_id,
+						node_id: final.node_id,
+						persona_name: expected.persona_name ?? final.node_id,
+						attempt_id: final.last_attempt_id,
+						instance_id: final.last_instance_id,
+					},
+					state: final.final_outcome === "cancelled" ? "cancelled" : "blocked",
+					reason: final.reason,
+					causes: [{
+						node_id: final.node_id,
+						state: final.final_outcome === "cancelled" ? "cancelled" : "failed",
+						reason: final.reason,
+					}],
+					recorded_at: final.finalized_at,
+				},
+			};
+		}
+		return {};
+	}
 	const expected = sourceExpectation(config, sourceInstanceId, sourceAttempt);
 	const key = sourceKey(config, sourceInstanceId, sourceAttempt);
 	const result = resultPath(config.session_dir, key);
@@ -292,6 +336,40 @@ export function executionOf(record: { completion?: WorkerCompletion; disposition
 	if (record.disposition) return { state: record.disposition.state, causes: record.disposition.causes, reason: record.disposition.reason };
 }
 
+/**
+ * Shared ladder-aware source resolver answering "which instance and attempt speaks for this node?"
+ * Returns `undefined` while a ladder node has not finished yet.
+ */
+export function resolveSourceInfo(config: WorkerConfig, srcId: string, srcAttempt?: number): {
+	readyInstanceId: string;
+	resultKey: string;
+	expected: CompletionExpectation;
+	attemptId?: string;
+} | undefined {
+	const speaker = resolveLadderNodeSpeaker(config.session_dir, config.task_id, srcId);
+	if (speaker.state === "waiting") return undefined;
+	if (speaker.state === "done") {
+		const final = speaker.final;
+		return {
+			readyInstanceId: final.last_instance_id,
+			resultKey: final.last_key,
+			attemptId: final.last_attempt_id,
+			expected: {
+				...sourceExpectation(config, srcId, srcAttempt),
+				instance_id: final.last_instance_id,
+				attempt_id: final.last_attempt_id,
+			},
+		};
+	}
+	const key = sourceKey(config, srcId, srcAttempt);
+	return {
+		readyInstanceId: srcId,
+		resultKey: key,
+		attemptId: config.review_plan ? key : undefined,
+		expected: sourceExpectation(config, srcId, srcAttempt),
+	};
+}
+
 /** May this edge admit the node, given what its source recorded, the effective dependency policy, and the evidence its required checks have now? */
 export function admissionForEdge(
 	config: WorkerConfig,
@@ -304,8 +382,17 @@ export function admissionForEdge(
 	if (!execution) return { admit: false, outcome: "wait", reason: `${node_id} has not recorded an outcome` };
 	const reported = execution.state === "succeeded" || execution.state === "partial";
 	const required = upstreamRequiredChecks(config, sourceInstanceId);
+	// Finding D: read required-check evidence from the winning ladder instance/key, not the root!
+	const info = reported ? resolveSourceInfo(config, sourceInstanceId, sourceAttempt) : undefined;
 	const checks = reported
-		? verifyEvidence(config.session_dir, sourceInstanceId, config.project_cwd, required, config.task_id, sourceKey(config, sourceInstanceId, sourceAttempt)).map(({ check, status }) => ({ name: check, status }))
+		? verifyEvidence(
+			config.session_dir,
+			info?.readyInstanceId ?? sourceInstanceId,
+			config.project_cwd,
+			required,
+			config.task_id,
+			info?.resultKey ?? sourceKey(config, sourceInstanceId, sourceAttempt),
+		).map(({ check, status }) => ({ name: check, status }))
 		: [];
 	const policy = inboundEdgesOf(config).length > 1
 		? effectiveDependencyPolicy(config.join_policy, dependencyPolicyOf(config, true))
@@ -592,11 +679,17 @@ export function progressTimestamp(p: ProgressSnapshot): number {
 	return p.updated_at;
 }
 
-/** Inspect whether an instance's readiness record still corresponds to a live OS process. */
+/** Inspect whether an instance's readiness record (or active ladder speaker's) still corresponds to a live OS process. */
 export function processState(config: WorkerConfig, id: string): "alive" | "exited" | "unknown" {
+	const speaker = resolveLadderNodeSpeaker(config.session_dir, config.task_id, id);
+	const targetId = speaker.state === "done"
+		? speaker.final.last_instance_id
+		: speaker.state === "waiting"
+			? speaker.active_instance_id
+			: id;
 	try {
-		const ready = parseWorkerReady(readJson<unknown>(readyPath(config.session_dir, id)));
-		if (ready.task_id === config.task_id && ready.token === config.token && ready.instance_id === id) {
+		const ready = parseWorkerReady(readJson<unknown>(readyPath(config.session_dir, targetId)));
+		if (ready.task_id === config.task_id && ready.token === config.token && ready.instance_id === targetId) {
 			return processAlive(ready) ? "alive" : "exited";
 		}
 	} catch { /* unreadable readiness is not proof of life */ }
@@ -619,6 +712,8 @@ export interface UpstreamProgress {
 	snapshot?: ProgressSnapshot;
 	activity?: number;
 	settled?: boolean;
+	/** True when an upstream model-ladder node has not finalized yet (even while waiting for dispatcher). */
+	ladder_active?: boolean;
 }
 
 /** Read the latest attempt's progress, completion, and disposition activity timestamps for one upstream instance. */
@@ -627,6 +722,55 @@ export function readInstanceProgress(config: WorkerConfig, id: string, predecess
 	const bump = (ts: number) => {
 		if (Number.isFinite(ts) && (node.activity === undefined || ts > node.activity)) node.activity = ts;
 	};
+	const ladderSpeaker = resolveLadderNodeSpeaker(config.session_dir, config.task_id, id);
+	if (ladderSpeaker.state !== "not_ladder") {
+		for (const rec of ladderSpeaker.chain) {
+			bump(Date.parse(rec.committed_at));
+			bump(Date.parse(rec.updated_at));
+		}
+		if (ladderSpeaker.state === "done") {
+			bump(Date.parse(ladderSpeaker.final.finalized_at));
+			node.settled = true;
+			return node;
+		}
+		// Finding 2 (r4): once a launching successor has reported ready, count the wait limit from its readiness.
+		const latestSucc = ladderSpeaker.chain.at(-1);
+		if (latestSucc?.phase === "launching") {
+			const rdyFile = readyPath(config.session_dir, latestSucc.successor_instance_id);
+			if (existsSync(rdyFile)) {
+				try { bump(statSync(rdyFile).mtimeMs); } catch { /* ignore */ }
+			}
+		}
+		// Finding A & F: only defer while the ladder can still move (never when stopped_for_attention, blocked, cancelled, or finished).
+		node.ladder_active = ladderCanStillMove(config.session_dir, config.task_id, id, config.version);
+		const activeId = ladderSpeaker.active_instance_id;
+		const activeKeyId = ladderSpeaker.active_attempt_id && config.review_plan ? ladderSpeaker.active_attempt_id : activeId;
+		const expected = { ...sourceExpectation(config, id), instance_id: activeId, ...(config.review_plan && ladderSpeaker.active_attempt_id ? { attempt_id: ladderSpeaker.active_attempt_id } : {}) };
+		try {
+			const p = readJson<ProgressSnapshot>(join(config.session_dir, `${activeId}.progress.json`));
+			if (p.token === config.token) {
+				node.snapshot = p;
+				if (p.state === "working") bump(progressTimestamp(p));
+			}
+		} catch { /* no progress yet */ }
+		if (activeId !== id) {
+			try {
+				const rp = readJson<ProgressSnapshot>(join(config.session_dir, `${id}.progress.json`));
+				if (rp.token === config.token) {
+					bump(progressTimestamp(rp));
+				}
+			} catch { /* ignore */ }
+		}
+		try {
+			const res = resultPath(config.session_dir, activeKeyId);
+			if (existsSync(res)) bump(Date.parse(parseCompletion(readJson<unknown>(res), expected).completed_at));
+		} catch { /* ignore */ }
+		try {
+			const disp = dispositionPath(config.session_dir, activeKeyId);
+			if (existsSync(disp)) bump(Date.parse(parseDisposition(readJson<unknown>(disp), expected).recorded_at));
+		} catch { /* ignore */ }
+		return node;
+	}
 	const member = config.roster?.find(m => m.instance_id === id);
 	const predId = (member ? inboundEdgesOf(member)[0] : undefined)
 		?? predecessors?.get(id)?.[0]
@@ -758,7 +902,9 @@ export function workingChainPredecessor(
 		const idx = config.roster.findIndex(m => m.instance_id === instanceId);
 		for (let j = idx - 1; j >= 0; j--) {
 			try {
-				const id = config.roster[j].instance_id;
+				const rawId = config.roster[j].instance_id;
+				const speaker = resolveLadderNodeSpeaker(config.session_dir, config.task_id, rawId);
+				const id = speaker.state === "done" ? speaker.final.last_instance_id : speaker.state === "waiting" ? speaker.active_instance_id : rawId;
 				const up = readJson<ProgressSnapshot>(join(config.session_dir, `${id}.progress.json`));
 				if (up.token === config.token && up.state === "working") return { id, progress: up };
 			} catch { /* try earlier */ }
@@ -776,6 +922,182 @@ export function handoffOwnershipWait(cfg: WorkerConfig): OwnershipAdmissionRecor
 	return undefined;
 }
 
+/** Return all upstream instance IDs whose model ladders may defer this node's wait limit (covers graph ancestors and earlier chain steps). */
+export function ladderAncestorInstances(
+	config: WorkerConfig,
+	inboundSources: readonly string[],
+	predecessors?: Map<string, string[]>,
+	awaitedLoopMembers?: readonly string[],
+): string[] {
+	if (predecessors) return [...graphAncestors(predecessors, [...inboundSources])];
+	if (config.topology === "chain" && config.roster?.length) {
+		const idx = config.roster.findIndex(m => m.instance_id === config.instance_id);
+		if (idx > 0) return config.roster.slice(0, idx).map(m => m.instance_id);
+	}
+	return [...(awaitedLoopMembers ?? inboundSources)];
+}
+
+/** Build a linear predecessor map for a chain roster so graph/chain share one wait & human-wait evaluator. */
+function chainPredecessorsMap(config: WorkerConfig): Map<string, string[]> | undefined {
+	if (config.topology !== "chain" || !config.roster?.length) return undefined;
+	const map = new Map<string, string[]>();
+	for (let i = 1; i < config.roster.length; i++) {
+		map.set(config.roster[i]!.instance_id, [config.roster[i - 1]!.instance_id]);
+	}
+	return map;
+}
+
+export interface DependentWaitParams {
+	config: WorkerConfig;
+	inboundSources: readonly string[];
+	predecessors?: Map<string, string[]>;
+	awaitedLoop?: ReviewLoop;
+	waitingSince: number;
+	dependencyWaitMs: number;
+	joinWakeSources?: ReadonlySet<string>;
+	pendingSources?: readonly string[];
+	withoutOffers?: readonly string[];
+	ownershipWait?: OwnershipAdmissionRecord;
+	missingOffer?: boolean;
+	singleExecution?: NodeExecution;
+	nowMs?: number;
+}
+
+export type DependentWaitDecision =
+	| { action: "wait" }
+	| { action: "timeout"; reason: string; causes: CauseRef[]; label: string };
+
+/**
+ * Single shared wait-limit evaluator ("has this dependent waited too long?") used by both agent
+ * workers and command/delegate runners, across graphs, chains, joins, and single predecessors.
+ * Eliminates divergent chain vs graph and agent vs command wait logic.
+ */
+export function evaluateDependentWait(params: DependentWaitParams): DependentWaitDecision {
+	const {
+		config, inboundSources, awaitedLoop, waitingSince, dependencyWaitMs,
+		joinWakeSources, pendingSources = [], withoutOffers = [],
+		ownershipWait, missingOffer = false, singleExecution, nowMs = Date.now(),
+	} = params;
+	const isJoin = inboundSources.length > 1;
+	const effectivePredecessors = params.predecessors ?? chainPredecessorsMap(config);
+	const upstreamInstances = ladderAncestorInstances(config, inboundSources, effectivePredecessors, awaitedLoop?.members);
+	const sourcePaths = new Map(inboundSources.map(src => [
+		src,
+		effectivePredecessors ? [...graphAncestors(effectivePredecessors, [src])] : upstreamInstances,
+	]));
+
+	let sources: string[];
+	if (isJoin) {
+		const unresolved = new Set([...pendingSources, ...withoutOffers]);
+		const unheard = joinWakeSources ? inboundSources.filter(src => !joinWakeSources.has(src)) : [];
+		sources = unresolved.size ? [...unresolved] : unheard.length ? unheard : [...inboundSources];
+	} else {
+		sources = [...inboundSources];
+	}
+
+	// Defer only while an ancestor ladder on this inbound path is waiting for the dispatcher to start
+	// or finalize an attempt (never while running/hung, once ready, or when stopped/blocked/cancelled/done).
+	sources = sources.filter(src => !hasActiveUpstreamLadder(config, sourcePaths.get(src) ?? [src]));
+	if (!sources.length) return { action: "wait" };
+
+	const upstream = readUpstreamProgress(config, upstreamInstances, effectivePredecessors);
+	const expired = (ids: Iterable<string>) => nowMs - latestUpstreamProgress(upstream, ids, waitingSince) > dependencyWaitMs;
+
+	if (isJoin || !singleExecution) {
+		const waits = hasHumanWait(upstream) ? sources.map(src => upstreamHumanWait(config, src, upstream, effectivePredecessors)) : [];
+		if (waits.some(Boolean)) {
+			// Human and checkout waits excuse only their own inbound path.
+			sources = sources.filter((src, i) => waits[i] !== "live" &&
+				!hasLiveCheckoutAdmissionWait(config, upstream, sourcePaths.get(src)!) && expired(sourcePaths.get(src)!));
+			if (!sources.length) return { action: "wait" };
+		} else {
+			const liveCheckoutWait = sources.some(src => hasLiveCheckoutAdmissionWait(config, upstream, sourcePaths.get(src)!));
+			if (liveCheckoutWait) {
+				sources = sources.filter(src => !hasLiveCheckoutAdmissionWait(config, upstream, sourcePaths.get(src)!) && expired(sourcePaths.get(src)!));
+				if (!sources.length) return { action: "wait" };
+			} else if (!expired(upstreamInstances)) {
+				return { action: "wait" };
+			}
+		}
+	} else if (!expired(upstreamInstances)) {
+		return { action: "wait" };
+	}
+
+	if (!isJoin) {
+		const predId = config.predecessor ?? sources[0]!;
+		const predNode = sourceNode(config, predId);
+		const state = singleExecution?.state;
+		if (ownershipWait) {
+			const msg = `${predNode} finished but ${missingOffer
+				? "its previously validated handoff offer is missing"
+				: "its handoff offer is on record but no notification admitted the node"}`;
+			return {
+				action: "timeout",
+				reason: msg,
+				causes: [{ node_id: predNode, state: state && state !== "pending" ? state : "needs_attention", reason: msg }],
+				label: "Chain dependency failed",
+			};
+		}
+		const speaker = resolveLadderNodeSpeaker(config.session_dir, config.task_id, predId);
+		const activePredId = speaker.state === "done"
+			? speaker.final.last_instance_id
+			: speaker.state === "waiting"
+				? speaker.active_instance_id
+				: predId;
+		const progress = upstream.get(predId)?.snapshot;
+		if (progress?.token === config.token && progress.state === "working" && Number.isFinite(progress.activity_at)) {
+			const hbAge = Math.max(0, nowMs - progress.updated_at);
+			const proc = processState(config, predId);
+			const detail = proc === "exited" ? "process exited" : hbAge > HEARTBEAT_STALE_MS ? "heartbeat stale" : proc === "alive" ? "live but stalled" : "liveness unknown";
+			const msg = `No useful progress or handoff from ${activePredId} for ${dependencyWaitMs}ms (last heartbeat ${hbAge}ms ago — ${detail})`;
+			return {
+				action: "timeout",
+				reason: msg,
+				causes: [{ node_id: predNode, state: state && state !== "pending" ? state : "needs_attention", reason: msg }],
+				label: "Chain dependency failed",
+			};
+		}
+		const msg = `No predecessor progress or handoff from ${activePredId} for ${dependencyWaitMs}ms`;
+		return {
+			action: "timeout",
+			reason: msg,
+			causes: [{ node_id: predNode, state: state && state !== "pending" ? state : "needs_attention", reason: msg }],
+			label: "Chain dependency failed",
+		};
+	}
+
+	const names = sources.map(src => sourceNode(config, src));
+	const reason = `No upstream progress or handoff from ${names.join(", ")} for ${dependencyWaitMs}ms`;
+	const causes = sources.map((src, index): CauseRef => {
+		const state = executionOf(sourceRecord(config, src))?.state;
+		if (state === "succeeded" || state === "partial") {
+			const detail = withoutOffers.includes(src)
+				? (ownershipWait ? "its previously validated handoff offer is missing" : "its handoff never arrived")
+				: "its handoff offer is on record but no notification admitted the join";
+			return { node_id: names[index]!, state: "needs_attention", reason: `${names[index]} finished (${state}) but ${detail}` };
+		}
+		return { node_id: names[index]!, state: state && state !== "pending" ? state : "needs_attention", reason: processState(config, src) === "exited" ? `${names[index]} process exited without recording an outcome` : reason };
+	});
+	const missing = causes.filter(cause => cause.reason !== reason).map(cause => cause.reason);
+	return {
+		action: "timeout",
+		reason: [reason, ...missing].join("; "),
+		causes,
+		label: "Join dependency failed",
+	};
+}
+
+/** True when any instance in `instances` is a model ladder that can still move (Findings A & F). */
+export function hasActiveUpstreamLadder(
+	config: WorkerConfig,
+	instances: Iterable<string>,
+): boolean {
+	for (const id of instances) {
+		if (ladderCanStillMove(config.session_dir, config.task_id, id, config.version)) return true;
+	}
+	return false;
+}
+
 /** Identify any write-ownership holders that are uncertain or stalled past `dependencyWaitMs`. */
 export function findStalledOwnershipHolders(
 	cfg: WorkerConfig,
@@ -788,6 +1110,8 @@ export function findStalledOwnershipHolders(
 	const recordedWait = ownershipWaitSince ? Date.parse(ownershipWaitSince) : Number.NaN;
 	const stalled = waitingOn.filter(holder => {
 		if (holder.status === "uncertain") return true;
+		// Finding F: a holder whose ladder can still move must not time out waiting siblings while dispatcher is closed.
+		if (hasActiveUpstreamLadder(cfg, [holder.instance_id])) return false;
 		const loop = reviewLoopFor(cfg.review_plan, holder.instance_id);
 		const tracked = loop
 			? [...loop.members, ...(loop.fallback?.instance_id ? [loop.fallback.instance_id] : [])]
