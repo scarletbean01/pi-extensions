@@ -63,7 +63,7 @@ After reconciliation, activation is strictly additive for the rest of that sessi
 
 ## Agent tools and mode gating
 
-A Pi Agent's `model_failure_cause` is attempt error evidence from Pi's settled activity, not from Host idle or exit status. It does not stand in for a completion record, prove the process stopped, or trigger a replacement Agent by itself.
+A Pi Agent's `model_failure_cause` is attempt error evidence from Pi's settled activity, not from Host idle or exit status. It does not stand in for a completion record or prove the process stopped. On a single-model node it does not trigger a replacement Agent; on a model-ladder node it causes the ladder to skip the rest of that rung (not counted as an unsuccessful try) once the previous Agent is proven stopped, and records `ended_unreachable: true` on `<root>.ladder-final.json` if every rung or the last remaining rung was skipped as unreachable.
 
 Worker active tools are right-sized per node and `collaboration_mode`:
 

@@ -93,7 +93,7 @@ import {
 import type { DelegateEvidence } from "./delegate-evidence.ts";
 import { modelFailureLabel, readModelFailureCause, type ModelFailureCause } from "./model-failure.ts";
 import { collectLadderAttempts, resolveLadderNodeSpeaker, runAttemptBudgetInfo } from "./ladder-state.ts";
-import { slotForNextAttempt, summarizeLadder, type LadderAttemptRecord } from "./model-ladder.ts";
+import { skippedLadderRungs, slotForNextAttempt, summarizeLadder, type LadderAttemptRecord } from "./model-ladder.ts";
 
 /** One agent's observable state, derived from durable files only (never from Herdr idle status). */
 export interface AgentState {
@@ -2866,6 +2866,7 @@ export function assembleReportEntries(
 		seen.add(entry);
 		const observedAgent = agentByNode.get(entry.node_id);
 		const modelFailureCause = observedAgent?.model_failure_cause;
+		const skippedRungs = skippedLadderRungs(observedAgent?.ladder_attempts);
 		const observed = executionByNode?.get(entry.node_id);
 		const undeliveredEdges = observedAgent
 			? (observedAgent.handoffs_out ? Object.values(observedAgent.handoffs_out) : observedAgent.handoff_out ? [observedAgent.handoff_out] : [])
@@ -2882,6 +2883,7 @@ export function assembleReportEntries(
 			...(entry.kind === "command" ? { kind: "command" as const } : entry.kind === "delegate" ? { kind: "delegate" as const } : {}),
 			execution_state: observed?.execution ?? reportedState,
 			...(modelFailureCause ? { model_failure_cause: modelFailureCause } : {}),
+			...(skippedRungs.length ? { skipped_ladder_rungs: skippedRungs } : {}),
 			...(observed?.execution_reason && observed.execution !== savedState ? { execution_reason: observed.execution_reason } : {}),
 			...(observed?.execution_causes.length ? { causes: observed.execution_causes } : {}),
 			...(undeliveredEdges.length ? { undelivered_edges: undeliveredEdges } : {}),
@@ -2896,13 +2898,26 @@ export function assembleReportEntries(
 		if (seen.has(entry) || notExecuted.has(entry)) continue;
 		const agent = agentByNode.get(entry.node_id);
 		const cause = agent && reportableModelFailure(agent);
-		if (!cause) continue;
-		seen.add(entry);
-		collected.push({
-			agent_name: entry.persona_name, node_id: entry.node_id, status: "needs_attention", execution_state: "needs_attention",
-			summary: modelFailureLabel(cause), detail: "", causes: agent.execution_causes, model_failure_cause: cause,
-			...(agent.write_scope ? { write_scope: agent.write_scope } : {}),
-		});
+		if (cause) {
+			seen.add(entry);
+			collected.push({
+				agent_name: entry.persona_name, node_id: entry.node_id, status: "needs_attention", execution_state: "needs_attention",
+				summary: modelFailureLabel(cause), detail: "", causes: agent.execution_causes, model_failure_cause: cause,
+				...(agent.write_scope ? { write_scope: agent.write_scope } : {}),
+			});
+			continue;
+		}
+		if (agent?.ladder_attempts?.length && agent.execution === "failed" && !agent.result_status) {
+			const skipped = skippedLadderRungs(agent.ladder_attempts);
+			seen.add(entry);
+			collected.push({
+				agent_name: entry.persona_name, node_id: entry.node_id, status: "failure", execution_state: "failed",
+				summary: agent.execution_reason ?? agent.error ?? "Model ladder failed without recording a result", detail: "",
+				causes: agent.execution_causes,
+				...(skipped.length ? { skipped_ladder_rungs: skipped } : {}),
+				...(agent.write_scope ? { write_scope: agent.write_scope } : {}),
+			});
+		}
 	}
 	if (!options.allowUnreported && seen.size + notExecuted.size !== entries.length) throw new Error(`Report must include exactly one result for each planned agent${notExecuted.size ? ` that executed (${[...notExecuted.keys()].map(entry => entry.node_id).join(", ")} did not execute and are reported from their records)` : ""}`);
 	for (const [entry, agent] of notExecuted) {

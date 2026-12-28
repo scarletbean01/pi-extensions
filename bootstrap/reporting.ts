@@ -15,6 +15,17 @@ import type { HandoffView } from "./handoff.ts";
 import type { RecoveryReport } from "./recovery.ts";
 import type { AutoReportResult } from "./repair-cleanup.ts";
 import { delegateAuthLabel, type DelegateEvidence } from "./delegate-evidence.ts";
+import { modelFailureLabel } from "./model-failure.ts";
+import { skippedLadderRungs, type SkippedLadderRung } from "./model-ladder.ts";
+
+function formatSkippedLadderRungs(skipped: readonly SkippedLadderRung[] | undefined, verbose = false): string {
+	if (!skipped?.length) return "";
+	return skipped
+		.map(item => verbose
+			? `rung ${item.rung} (${item.model})${item.cause ? ` — ${modelFailureLabel(item.cause)}` : ""}`
+			: `rung ${item.rung} (${item.model}${item.cause ? `: ${item.cause}` : ""})`)
+		.join(", ");
+}
 
 /** Working agents with no model/tool activity for this long are flagged; nothing is killed automatically. */
 export const STALL_MS = 10 * 60_000;
@@ -271,8 +282,9 @@ export function formatAgentStates(agents: AgentState[], topology?: BootstrapMani
 		const steeringBadge = agent.pending_steering || agent.consumed_steering
 			? ` [steering: ${agent.pending_steering ?? 0} pending, ${agent.consumed_steering ?? 0} consumed]`
 			: "";
+		const skippedRungsNote = formatSkippedLadderRungs(skippedLadderRungs(agent.ladder_attempts));
 		const ladderBadge = agent.current_model && agent.ladder_total_rungs
-			? ` [model: ${agent.current_model} ${agent.ladder_try ?? 1}/${agent.ladder_rung_tries ?? 1} · rung ${agent.ladder_rung ?? 1}/${agent.ladder_total_rungs}${agent.waiting_for_next_agent ? ", waiting for next agent" : ""}]`
+			? ` [model: ${agent.current_model} ${agent.ladder_try ?? 1}/${agent.ladder_rung_tries ?? 1} · rung ${agent.ladder_rung ?? 1}/${agent.ladder_total_rungs}${agent.waiting_for_next_agent ? ", waiting for next agent" : ""}${skippedRungsNote ? `; skipped as unavailable: ${skippedRungsNote}` : ""}]`
 			: "";
 		return `- ${agent.instance_id} (${nodeIdentity(agent)}): ${agent.state}${heartbeat}${liveness}${wait}${duration}${cancelling}${outcome}${delivery}${handoffs}${edgeStates}${joinSummary}${checks}${agent.error ? ` — ${clip(agent.error)}` : ""}${reason} [execution ${agent.execution}${why}]${cmdBadge}${delegateBadge}${ladderBadge}${evidence}${ownership}${attempt}${unreviewed}${agent.last_verdict ? ` [last verdict: ${clip(agent.last_verdict)}]` : ""}${laneBadge}${writeScopeBadge}${steeringBadge}`;
 	});
@@ -432,7 +444,9 @@ export function formatReportDigest(results: ReportEntry[], options: { runOutcome
 			const delegateBadge = result.delegate_evidence ? delegateEvidenceBadge(result.delegate_evidence) : "";
 			const laneBadge = result.risk_lane ? ` [lane: ${formatRiskLaneSummary(result.risk_lane)}]` : "";
 			const writeScopeBadge = result.write_scope ? ` [write_scope: ${formatWriteScopeSummary(result.write_scope)}]` : "";
-			return [`- ${resultLabel(result)}: ${reportStatus(result)} — ${clip(result.summary)}${reason ? ` — ${clip(reason)}` : ""}${causes}${cmdBadge}${delegateBadge}${undelivered}${next}${laneBadge}${writeScopeBadge}${auditBadge}`];
+			const skippedLadderNote = formatSkippedLadderRungs(result.skipped_ladder_rungs, true);
+			const skippedLadderBadge = skippedLadderNote ? ` [skipped as unavailable: ${skippedLadderNote}]` : "";
+			return [`- ${resultLabel(result)}: ${reportStatus(result)} — ${clip(result.summary)}${reason ? ` — ${clip(reason)}` : ""}${causes}${cmdBadge}${delegateBadge}${skippedLadderBadge}${undelivered}${next}${laneBadge}${writeScopeBadge}${auditBadge}`];
 		}),
 		...results.filter(result => result.review_history).flatMap(result => [
 			`Attempts for ${resultLabel(result)}:`, ...formatReviewHistory(result),
@@ -489,6 +503,8 @@ export function buildMarkdownReport(results: ReportEntry[], nodeCounts?: NodeAtt
 		if (result.delegate_evidence) lines.push(...formatDelegateEvidenceLines(result.delegate_evidence));
 		const reason = reportReason(result);
 		if (reason) lines.push(`Execution reason: ${reason}`);
+		const skippedLadderNote = formatSkippedLadderRungs(result.skipped_ladder_rungs, true);
+		if (skippedLadderNote) lines.push(`Skipped rungs (model unavailable): ${skippedLadderNote}`);
 		if (result.causes?.length) lines.push("Caused by:", ...result.causes.map(cause => `  - ${causeText(cause)}: ${cause.reason}`));
 		if (result.metrics) lines.push(`Metrics: ${Object.entries(result.metrics).map(([key, value]) => `${key}=${value}`).join(", ")}`);
 		if (result.detail) lines.push(`Detail: ${result.detail}`);

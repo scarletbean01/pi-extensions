@@ -70,6 +70,8 @@ export type LadderNextStep =
 		reason: string;
 		capped_by?: string;
 		last_partial_stands?: boolean;
+		ended_unreachable?: boolean;
+		unreachable_models?: string[];
 	}
 	| { action: "needs_attention"; reason: string };
 
@@ -106,6 +108,34 @@ export interface LadderSummary {
 	total_tries_allowed: number;
 	total_tries_used: number;
 	next_step: LadderNextStep;
+}
+
+export interface SkippedLadderRung {
+	/** 1-based rung number. */
+	rung: number;
+	model: string;
+	cause?: ModelFailureCause;
+}
+
+/** Return unique rungs skipped as unreachable, ordered by rung number. */
+export function skippedLadderRungs(attempts: readonly LadderAttemptRecord[] | undefined): SkippedLadderRung[] {
+	if (!attempts?.length) return [];
+	const byRung = new Map<number, SkippedLadderRung>();
+	for (const att of attempts) {
+		if (att.outcome !== "unreachable") continue;
+		const rung = att.rung_index + 1;
+		const existing = byRung.get(rung);
+		if (!existing) {
+			byRung.set(rung, {
+				rung,
+				model: att.model,
+				...(att.model_failure_cause ? { cause: att.model_failure_cause } : {}),
+			});
+		} else if (!existing.cause && att.model_failure_cause) {
+			existing.cause = att.model_failure_cause;
+		}
+	}
+	return [...byRung.values()].sort((a, b) => a.rung - b.rung);
 }
 
 /** Total number of tries declared across all rungs of a ladder. */
@@ -231,6 +261,11 @@ export function decideLadderStep(ctx: LadderContext): LadderNextStep {
 		};
 	}
 
+	const skippedIndices = [...skipped].sort((a, b) => a - b);
+	const unreachableModels = skippedIndices.map(i => ladder[i]!.model);
+	const skippedNote = unreachableModels.length > 0
+		? ` (skipped as unreachable: ${unreachableModels.join(", ")})`
+		: "";
 	const nextSlot = findNextAvailableRung(ladder, usedByRung, skipped);
 	if (nextSlot) {
 		// In a review loop, a rejection with tries remaining on the same rung continues in session.
@@ -253,6 +288,7 @@ export function decideLadderStep(ctx: LadderContext): LadderNextStep {
 				final_outcome: lastPartial ? "partial" : "exhausted",
 				capped_by: cap,
 				...(lastPartial ? { last_partial_stands: true } : {}),
+				...(unreachableModels.length > 0 ? { unreachable_models: unreachableModels } : {}),
 				reason: `Ladder cut short by ${cap} after attempt ${last.attempt} (${last.model}): ${describeFailureReason(last)}`,
 			};
 		}
@@ -272,7 +308,7 @@ export function decideLadderStep(ctx: LadderContext): LadderNextStep {
 		}
 
 		const escalationCause = lastWasUnreachable
-			? `rung ${last.rung_index + 1} (${last.model}) skipped as unreachable`
+			? `rung ${last.rung_index + 1} (${last.model}) skipped as unreachable (model unavailable)`
 			: `rung ${last.rung_index + 1} (${last.model}) exhausted after ${usedByRung[last.rung_index] ?? 0}/${ladder[last.rung_index]?.tries ?? 0} tries`;
 		return {
 			action: "next_rung",
@@ -286,13 +322,14 @@ export function decideLadderStep(ctx: LadderContext): LadderNextStep {
 	}
 
 	// All rungs exhausted or skipped.
+	const allSkipped = skipped.size === ladder.length;
+	const endedUnreachable = allSkipped || last.outcome === "unreachable";
 	if (has_persona_fallback) {
-		const allSkipped = skipped.size === ladder.length;
 		return {
 			action: "persona_fallback",
 			reason: allSkipped
-				? `All ${ladder.length} ladder rung(s) skipped as unreachable; handing off to persona fallback`
-				: `Model ladder exhausted after ${attempts.length} attempt(s); handing off to persona fallback: ${describeFailureReason(last)}`,
+				? `All ${ladder.length} ladder rung(s) skipped as unreachable (${unreachableModels.join(", ")}); handing off to persona fallback`
+				: `Model ladder exhausted after ${attempts.length} attempt(s)${skippedNote}; handing off to persona fallback: ${describeFailureReason(last)}`,
 		};
 	}
 	if (last.status === "partial") {
@@ -300,16 +337,20 @@ export function decideLadderStep(ctx: LadderContext): LadderNextStep {
 			action: "finished",
 			final_outcome: "partial",
 			last_partial_stands: true,
-			reason: `Model ladder exhausted on last try with partial result on ${last.model} (attempt ${last.attempt}); partial result stands: ${describeFailureReason(last)}`,
+			...(unreachableModels.length > 0 ? { unreachable_models: unreachableModels } : {}),
+			reason: `Model ladder exhausted on last try with partial result on ${last.model} (attempt ${last.attempt})${skippedNote}; partial result stands: ${describeFailureReason(last)}`,
 		};
 	}
-	const allSkipped = skipped.size === ladder.length;
 	return {
 		action: "finished",
 		final_outcome: "failure",
+		...(endedUnreachable ? { ended_unreachable: true } : {}),
+		...(unreachableModels.length > 0 ? { unreachable_models: unreachableModels } : {}),
 		reason: allSkipped
-			? `All ${ladder.length} ladder rung(s) skipped as unreachable: ${describeFailureReason(last)}`
-			: `Model ladder exhausted after ${attempts.length} attempt(s) across ${ladder.length} rung(s): ${describeFailureReason(last)}`,
+			? `All ${ladder.length} ladder rung(s) skipped as unreachable (${unreachableModels.join(", ")}): ${describeFailureReason(last)}`
+			: endedUnreachable
+				? `Model ladder ended after ${attempts.length} attempt(s) across ${ladder.length} rung(s); remaining model(s) unreachable (${unreachableModels.join(", ")}): ${describeFailureReason(last)}`
+				: `Model ladder exhausted after ${attempts.length} attempt(s) across ${ladder.length} rung(s)${skippedNote}: ${describeFailureReason(last)}`,
 	};
 }
 
@@ -369,7 +410,7 @@ export function formatLadderAttemptHistory(attempts: readonly LadderAttemptRecor
 	if (attempts.length === 0) return "";
 	const lines = attempts.map(att => {
 		const outcomeLabel = att.outcome === "unreachable"
-			? `unreachable${att.model_failure_cause ? ` (${att.model_failure_cause})` : ""}`
+			? `unavailable — skipped as unreachable${att.model_failure_cause ? ` (${att.model_failure_cause})` : ""}`
 			: att.status ?? att.outcome;
 		const reasonText = att.reason ? ` — ${att.reason}` : "";
 		return `- Attempt ${att.attempt} (${att.model}, rung ${att.rung_index + 1}, try ${att.try_in_rung}): ${outcomeLabel}${reasonText}`;

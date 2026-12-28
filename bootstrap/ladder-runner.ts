@@ -362,6 +362,8 @@ export async function advanceModelLadders(manifest: BootstrapManifest): Promise<
 						last_try_in_rung: last.try_in_rung,
 						...(step.last_partial_stands ? { last_partial_stands: true } : {}),
 						...(step.capped_by ? { capped_by: step.capped_by } : {}),
+						...(step.ended_unreachable ? { ended_unreachable: true } : {}),
+						...(step.unreachable_models?.length ? { unreachable_models: step.unreachable_models } : {}),
 						reason: step.reason,
 						finalized_at: new Date().toISOString(),
 					},

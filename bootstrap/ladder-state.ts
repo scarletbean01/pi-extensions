@@ -506,9 +506,9 @@ export function collectLadderAttempts(params: {
 
 		const errInfo = readErrorFileInfo(errFile) ?? (bareErrFile ? readErrorFileInfo(bareErrFile) : undefined);
 		if (errInfo) {
-			// Live unreachable-model skipping belongs to ticket 07: until then treat as ordinary unsuccessful.
 			const outcome = classifyAttemptOutcome({
 				has_result: false,
+				...(errInfo.cause ? { model_failure_cause: errInfo.cause } : {}),
 				error: errInfo.error,
 			});
 			attempts.push({

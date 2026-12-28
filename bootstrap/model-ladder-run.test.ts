@@ -8,7 +8,7 @@ import { advanceModelLadders } from "./ladder-runner.ts";
 import { collectLadderAttempts, ladderFinalPath, readLadderFinal, runAttemptBudgetInfo } from "./ladder-state.ts";
 import { createNodeRunnerDriver } from "./node-runner.ts";
 import { ownershipPath, parseOwnershipRecord, readFailFast } from "./ownership.ts";
-import { formatAgentStates } from "./reporting.ts";
+import { buildMarkdownReport, formatAgentStates, formatReportDigest } from "./reporting.ts";
 import { reserveRevision } from "./review-loop.ts";
 import { atomicJson, dispositionPath, LADDER_VERSION, parseManifest, readJson, readyPath, resultPath, type WorkerConfig } from "./session-store.ts";
 import { readNodeSuccessions, updateNodeSuccession } from "./succession-store.ts";
@@ -1636,4 +1636,299 @@ test("r4 Finding 3: unadmitted root uses own start evidence (not ownership) acro
 		}
 	}
 	await Promise.all(cases.map(run => run()));
+});
+
+const assistantError = (errorMessage: string) => ({ role: "assistant", stopReason: "error", errorMessage });
+
+test("unreachable rungs (connection, auth, quota) skip remaining tries without counting as unsuccessful and show unavailable in status and report", async t => {
+	const f = serviceFixture(t, ["helper"]);
+	writeProjectConfig(f.cwd, {
+		modelAliases: {
+			m1: { model: "test-provider/local" },
+			m2: { model: "test-provider/authbad" },
+			m3: { model: "test-provider/strong" },
+		},
+	});
+	writePersona(f.cwd, "climber", ["models: m1 x3, m2 x2, m3 x1"]);
+	writePersona(f.cwd, "consumer", ["model: test-provider/helper"]);
+
+	const manifest = await f.service.generate({
+		topology: "graph",
+		task: "Skip unreachable rungs and finish on rung 3",
+		project_cwd: f.cwd,
+		agents: [
+			{ node_id: "build", persona: "climber", write_paths: ["src/**"], sub_task: "Build feature" },
+			{ node_id: "next", persona: "consumer", depends_on: ["build"], sub_task: "Consume build" },
+		],
+	}, model);
+
+	const rootEntry = manifest.pane_manifest.find(e => e.node_id === "build")!;
+	const nextEntry = manifest.pane_manifest.find(e => e.node_id === "next")!;
+
+	// Attempt 1 (m1 try 1): ordinary failure consumes 1 try on rung 1.
+	const w1 = workerFromConfig(t, join(manifest.session_dir, `${rootEntry.instance_id}.config.json`), makeModelOverrides("test-provider/local"));
+	await w1.start();
+	await w1.beforeStart();
+	await w1.complete({ status: "failure", summary: "m1 logic bug" });
+	await w1.shutdown("quit");
+	markReadyExited(manifest.session_dir, rootEntry.instance_id);
+	await f.service.statusWithCleanup(manifest.task_id);
+
+	// Attempt 2 (m1 try 2): connection error skips try 3 on m1 and moves straight to m2.
+	const chain1 = readNodeSuccessions(manifest.session_dir, manifest.task_id, rootEntry.instance_id);
+	assert.equal(chain1.length, 1);
+	const r1 = chain1[0]!;
+	assert.equal(r1.successor_model, "test-provider/local");
+	const w2 = workerFromConfig(t, join(manifest.session_dir, `${r1.successor_instance_id}.config.json`), makeModelOverrides("test-provider/local"));
+	await w2.start();
+	await w2.beforeStart(successionWake(manifest.session_dir, manifest.token, rootEntry.instance_id, r1.successor_instance_id, r1.successor_attempt_id, r1));
+	await w2.hooks.get("agent_end")!({ messages: [assistantError("Connection error.: connect ECONNREFUSED 127.0.0.1:1234")] });
+	await w2.hooks.get("agent_settled")!({ aborted: false });
+	await w2.shutdown("quit");
+	markReadyExited(manifest.session_dir, r1.successor_instance_id);
+
+	// Passive status before advancing shows rung 1 skipped as unavailable and waiting for m2.
+	const stAfterConn = f.service.status(manifest.task_id);
+	const buildAfterConn = stAfterConn.agents.find(a => a.node_id === "build")!;
+	assert.equal(buildAfterConn.current_model, "test-provider/authbad");
+	assert.equal(buildAfterConn.ladder_rung, 2);
+	assert.equal(buildAfterConn.ladder_try, 1);
+	assert.equal(buildAfterConn.waiting_for_next_agent, true);
+	assert.match(formatAgentStates(stAfterConn.agents, "graph"), /skipped as unavailable: rung 1 \(test-provider\/local: connection\)/);
+
+	// Unreachable attempt is NOT counted as an unsuccessful try on rung 1 (still only attempt 1).
+	const collectedMid = collectLadderAttempts({
+		sessionDir: manifest.session_dir,
+		runId: manifest.task_id,
+		nodeId: "build",
+		personaName: "climber",
+		rootInstanceId: rootEntry.instance_id,
+		ladder: rootEntry.model_ladder!,
+		hasReviewPlan: false,
+		version: manifest.version,
+	});
+	assert.equal(collectedMid.attempts.filter(a => a.rung_index === 0 && a.outcome === "unsuccessful").length, 1);
+	assert.equal(collectedMid.attempts.filter(a => a.rung_index === 0 && a.outcome === "unreachable").length, 1);
+
+	await f.service.statusWithCleanup(manifest.task_id);
+	const chain2 = readNodeSuccessions(manifest.session_dir, manifest.task_id, rootEntry.instance_id);
+	assert.equal(chain2.length, 2);
+	const r2 = chain2[1]!;
+	assert.equal(r2.successor_model, "test-provider/authbad");
+
+	// Attempt 3 (m2 try 1): authentication error at launch skips try 2 on m2 and moves straight to m3.
+	const w3 = workerFromConfig(t, join(manifest.session_dir, `${r2.successor_instance_id}.config.json`), makeModelOverrides("test-provider/authbad"));
+	await w3.start();
+	const wake3 = await w3.beforeStart(successionWake(manifest.session_dir, manifest.token, r1.successor_instance_id, r2.successor_instance_id, r2.successor_attempt_id, r2));
+	const prompt3 = String((wake3 as { message?: { content?: unknown } } | undefined)?.message?.content ?? "");
+	assert.match(prompt3, /unavailable — skipped as unreachable \(connection\)/);
+	await w3.hooks.get("agent_end")!({ messages: [assistantError('401: {"message":"Invalid key test-secret-xyz","code":"invalid_api_key"}')] });
+	await w3.hooks.get("agent_settled")!({ aborted: false });
+	await w3.shutdown("quit");
+	markReadyExited(manifest.session_dir, r2.successor_instance_id);
+
+	await f.service.statusWithCleanup(manifest.task_id);
+	const chain3 = readNodeSuccessions(manifest.session_dir, manifest.task_id, rootEntry.instance_id);
+	assert.equal(chain3.length, 3);
+	const r3 = chain3[2]!;
+	assert.equal(r3.successor_model, "test-provider/strong");
+
+	// Attempt 4 (m3 try 1): succeeds.
+	const w4 = workerFromConfig(t, join(manifest.session_dir, `${r3.successor_instance_id}.config.json`), makeModelOverrides("test-provider/strong"));
+	await w4.start();
+	const wake4 = await w4.beforeStart(successionWake(manifest.session_dir, manifest.token, r2.successor_instance_id, r3.successor_instance_id, r3.successor_attempt_id, r3));
+	const prompt4 = String((wake4 as { message?: { content?: unknown } } | undefined)?.message?.content ?? "");
+	assert.match(prompt4, /unavailable — skipped as unreachable \(authentication\)/);
+	assert.doesNotMatch(prompt4, /test-secret-xyz/);
+	await w4.complete({ status: "success", summary: "built on strong model" });
+	await w4.shutdown("quit");
+	markReadyExited(manifest.session_dir, r3.successor_instance_id);
+
+	// Downstream consumes the winning rung 3 result.
+	const wNext = workerFromConfig(t, join(manifest.session_dir, `${nextEntry.instance_id}.config.json`), makeModelOverrides("test-provider/helper"));
+	await wNext.start();
+	await wNext.beforeStart(wakeFrom(w4, nextEntry.instance_id));
+	await wNext.complete({ status: "success", summary: "consumed" });
+	await wNext.shutdown("quit");
+
+	const finalRec = readLadderFinal(manifest.session_dir, manifest.task_id, rootEntry.instance_id);
+	assert.equal(finalRec?.final_outcome, "success");
+	assert.equal(finalRec?.ended_unreachable, undefined);
+
+	const finalStatus = await f.service.statusWithCleanup(manifest.task_id);
+	const statusText = formatAgentStates(finalStatus.agents, "graph");
+	assert.match(statusText, /skipped as unavailable: rung 1 \(test-provider\/local: connection\), rung 2 \(test-provider\/authbad: authentication\)/);
+	assert.doesNotMatch(statusText, /test-secret-xyz/);
+
+	const report = await f.service.report(manifest.task_id, undefined, true, buildMarkdownReport, f.cwd);
+	const buildReport = report.results.find(r => r.node_id === "build")!;
+	assert.deepEqual(buildReport.skipped_ladder_rungs, [
+		{ rung: 1, model: "test-provider/local", cause: "connection" },
+		{ rung: 2, model: "test-provider/authbad", cause: "authentication" },
+	]);
+	assert.match(formatReportDigest(report.results), /skipped as unavailable: rung 1 \(test-provider\/local\) — Could not connect to the model provider, rung 2 \(test-provider\/authbad\) — Model provider authentication failed/);
+	assert.match(readFileSync(report.report_md!, "utf8"), /Skipped rungs \(model unavailable\): rung 1 \(test-provider\/local\) — Could not connect to the model provider, rung 2 \(test-provider\/authbad\) — Model provider authentication failed/);
+	assert.doesNotMatch(readFileSync(report.report_md!, "utf8"), /test-secret-xyz/);
+});
+
+test("non-unreachable and unclear provider errors consume a try as usual instead of skipping the rung", async t => {
+	const f = serviceFixture(t, ["helper"]);
+	writeProjectConfig(f.cwd, {
+		modelAliases: {
+			m1: { model: "test-provider/cheap" },
+			m2: { model: "test-provider/strong" },
+		},
+	});
+	writePersona(f.cwd, "climber", ["models: m1 x2, m2 x1"]);
+
+	const manifest = await f.service.generate({
+		topology: "graph",
+		task: "Do not skip on overflow or unclear errors",
+		project_cwd: f.cwd,
+		agents: [{ node_id: "build", persona: "climber", sub_task: "Build feature" }],
+	}, model);
+	const rootEntry = manifest.pane_manifest[0]!;
+
+	// Attempt 1: context overflow (must NOT skip try 2 on m1).
+	const w1 = workerFromConfig(t, join(manifest.session_dir, `${rootEntry.instance_id}.config.json`), makeModelOverrides("test-provider/cheap"));
+	await w1.start();
+	await w1.beforeStart();
+	await w1.hooks.get("agent_end")!({ messages: [assistantError('400: {"code":"context_length_exceeded","message":"quota exceeded"}')] });
+	await w1.hooks.get("agent_settled")!({ aborted: false });
+	await w1.shutdown("quit");
+	markReadyExited(manifest.session_dir, rootEntry.instance_id);
+	await f.service.statusWithCleanup(manifest.task_id);
+
+	const chain1 = readNodeSuccessions(manifest.session_dir, manifest.task_id, rootEntry.instance_id);
+	assert.equal(chain1.length, 1);
+	assert.equal(chain1[0]!.successor_model, "test-provider/cheap", "context overflow must use a try on the same rung");
+
+	// Attempt 2: bare HTTP 429 without structured code (unclear -> consumes try 2, then advances to m2).
+	const r1 = chain1[0]!;
+	const w2 = workerFromConfig(t, join(manifest.session_dir, `${r1.successor_instance_id}.config.json`), makeModelOverrides("test-provider/cheap"));
+	await w2.start();
+	await w2.beforeStart(successionWake(manifest.session_dir, manifest.token, rootEntry.instance_id, r1.successor_instance_id, r1.successor_attempt_id, r1));
+	await w2.hooks.get("agent_end")!({ messages: [assistantError("429 Too Many Requests")] });
+	await w2.hooks.get("agent_settled")!({ aborted: false });
+	await w2.shutdown("quit");
+	markReadyExited(manifest.session_dir, r1.successor_instance_id);
+	await f.service.statusWithCleanup(manifest.task_id);
+
+	const chain2 = readNodeSuccessions(manifest.session_dir, manifest.task_id, rootEntry.instance_id);
+	assert.equal(chain2.length, 2);
+	assert.equal(chain2[1]!.successor_model, "test-provider/strong");
+});
+
+test("all rungs unreachable fails naming unreachable models, sets ended_unreachable, blocks dependents, and produces a report", async t => {
+	const f = serviceFixture(t, ["helper"]);
+	writeProjectConfig(f.cwd, {
+		modelAliases: {
+			m1: { model: "test-provider/local" },
+			m2: { model: "test-provider/backup" },
+		},
+	});
+	writePersona(f.cwd, "climber", ["models: m1 x2, m2 x2"]);
+	writePersona(f.cwd, "consumer", ["model: test-provider/helper"]);
+
+	const manifest = await f.service.generate({
+		topology: "graph",
+		task: "Fail when every rung is unreachable",
+		project_cwd: f.cwd,
+		failure_policy: "fail_fast",
+		agents: [
+			{ node_id: "build", persona: "climber", write_paths: ["src/**"], sub_task: "Build feature" },
+			{ node_id: "downstream", persona: "consumer", depends_on: ["build"], sub_task: "Consume build" },
+		],
+	}, model);
+	const rootEntry = manifest.pane_manifest.find(e => e.node_id === "build")!;
+	const downEntry = manifest.pane_manifest.find(e => e.node_id === "downstream")!;
+
+	// Rung 1 fails with connection error (skips try 2).
+	const w1 = workerFromConfig(t, join(manifest.session_dir, `${rootEntry.instance_id}.config.json`), makeModelOverrides("test-provider/local"));
+	await w1.start();
+	await w1.beforeStart();
+	await w1.hooks.get("agent_end")!({ messages: [assistantError("Connection error.: connect ECONNREFUSED 127.0.0.1:9999")] });
+	await w1.hooks.get("agent_settled")!({ aborted: false });
+	await w1.shutdown("quit");
+	markReadyExited(manifest.session_dir, rootEntry.instance_id);
+	await f.service.statusWithCleanup(manifest.task_id);
+
+	// fail_fast must NOT have fired yet while rung 2 can still run.
+	assert.equal(readFailFast(manifest.session_dir, manifest.task_id, manifest.token).record, undefined);
+
+	// Rung 2 fails with quota error (skips try 2; no rung remains).
+	const r1 = readNodeSuccessions(manifest.session_dir, manifest.task_id, rootEntry.instance_id)[0]!;
+	assert.equal(r1.successor_model, "test-provider/backup");
+	const w2 = workerFromConfig(t, join(manifest.session_dir, `${r1.successor_instance_id}.config.json`), makeModelOverrides("test-provider/backup"));
+	await w2.start();
+	await w2.beforeStart(successionWake(manifest.session_dir, manifest.token, rootEntry.instance_id, r1.successor_instance_id, r1.successor_attempt_id, r1));
+	await w2.hooks.get("agent_end")!({ messages: [assistantError('429: {"message":"Quota exceeded","code":"insufficient_quota"}')] });
+	await w2.hooks.get("agent_settled")!({ aborted: false });
+	await w2.shutdown("quit");
+	markReadyExited(manifest.session_dir, r1.successor_instance_id);
+
+	const finalStatus = await f.service.statusWithCleanup(manifest.task_id);
+	const finalRec = readLadderFinal(manifest.session_dir, manifest.task_id, rootEntry.instance_id);
+	assert.ok(finalRec);
+	assert.equal(finalRec.final_outcome, "failure");
+	assert.equal(finalRec.ended_unreachable, true);
+	assert.deepEqual(finalRec.unreachable_models, ["test-provider/local", "test-provider/backup"]);
+	assert.match(finalRec.reason, /test-provider\/local, test-provider\/backup/);
+	assert.ok(readFailFast(manifest.session_dir, manifest.task_id, manifest.token).record);
+
+	// Downstream settles cleanly (cancelled by fail_fast or blocked).
+	const wDown = workerFromConfig(t, join(manifest.session_dir, `${downEntry.instance_id}.config.json`), makeModelOverrides("test-provider/helper"));
+	await wDown.start();
+	await wDown.beforeStart();
+	await wDown.shutdown("quit");
+	markReadyExited(manifest.session_dir, downEntry.instance_id);
+
+	const stAfter = f.service.status(manifest.task_id);
+	assert.match(formatAgentStates(stAfter.agents, "graph"), /skipped as unavailable: rung 1 \(test-provider\/local: connection\), rung 2 \(test-provider\/backup: quota\)/);
+	assert.equal(finalStatus.agents.find(a => a.node_id === "build")?.execution, "failed");
+
+	const report = await f.service.report(manifest.task_id, undefined, true, buildMarkdownReport, f.cwd);
+	const buildReport = report.results.find(r => r.node_id === "build")!;
+	assert.equal(buildReport.status, "failure");
+	assert.equal(buildReport.execution_state, "failed");
+	assert.match(buildReport.summary, /test-provider\/local, test-provider\/backup/);
+	assert.deepEqual(buildReport.skipped_ladder_rungs, [
+		{ rung: 1, model: "test-provider/local", cause: "connection" },
+		{ rung: 2, model: "test-provider/backup", cause: "quota" },
+	]);
+	assert.match(formatReportDigest(report.results), /skipped as unavailable: rung 1 \(test-provider\/local\) — Could not connect to the model provider, rung 2 \(test-provider\/backup\) — Model provider usage quota or rate limit reached/);
+	assert.match(readFileSync(report.report_md!, "utf8"), /Skipped rungs \(model unavailable\): rung 1 \(test-provider\/local\) — Could not connect to the model provider, rung 2 \(test-provider\/backup\) — Model provider usage quota or rate limit reached/);
+});
+
+test("unreachable skip still proves the previous agent stopped before launching the next rung", async t => {
+	const f = serviceFixture(t, ["helper"]);
+	writeProjectConfig(f.cwd, {
+		modelAliases: {
+			m1: { model: "test-provider/local" },
+			m2: { model: "test-provider/strong" },
+		},
+	});
+	writePersona(f.cwd, "climber", ["models: m1 x2, m2 x1"]);
+
+	const manifest = await f.service.generate({
+		topology: "graph",
+		task: "Do not launch rung 2 while rung 1 is still alive",
+		project_cwd: f.cwd,
+		agents: [{ node_id: "build", persona: "climber", write_paths: ["src/**"], sub_task: "Build feature" }],
+	}, model);
+	const rootEntry = manifest.pane_manifest[0]!;
+
+	// Start rung 1 and record a connection failure, WITHOUT shutting down (process.pid is still alive in .ready.json).
+	const w1 = workerFromConfig(t, join(manifest.session_dir, `${rootEntry.instance_id}.config.json`), makeModelOverrides("test-provider/local"));
+	await w1.start();
+	await w1.beforeStart();
+	await w1.hooks.get("agent_end")!({ messages: [assistantError("Connection error.: connect ECONNREFUSED 127.0.0.1:1234")] });
+	await w1.hooks.get("agent_settled")!({ aborted: false });
+
+	await f.service.statusWithCleanup(manifest.task_id);
+	const chain = readNodeSuccessions(manifest.session_dir, manifest.task_id, rootEntry.instance_id);
+	assert.equal(chain.length, 1);
+	assert.equal(chain[0]!.phase, "uncertain", "must not launch rung 2 while rung 1 PID is still alive");
+	assert.equal(existsSync(readyPath(manifest.session_dir, chain[0]!.successor_instance_id)), false);
+	await w1.shutdown("quit");
 });

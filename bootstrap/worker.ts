@@ -3380,6 +3380,8 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 							last_try_in_rung: lastTryInRung,
 							...(ladderNextStep.last_partial_stands ? { last_partial_stands: true } : {}),
 							...(ladderNextStep.capped_by ? { capped_by: ladderNextStep.capped_by } : {}),
+							...(ladderNextStep.ended_unreachable ? { ended_unreachable: true } : {}),
+							...(ladderNextStep.unreachable_models?.length ? { unreachable_models: ladderNextStep.unreachable_models } : {}),
 							reason: ladderNextStep.reason,
 							finalized_at: new Date().toISOString(),
 						});

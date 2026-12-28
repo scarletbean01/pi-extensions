@@ -139,6 +139,7 @@ export type ReportEntry = ((BootstrapResult & { execution_state?: ExecutionState
 	kind?: NodeKind;
 	delegate_evidence?: DelegateEvidence;
 	model_failure_cause?: import("./model-failure.ts").ModelFailureCause;
+	skipped_ladder_rungs?: Array<{ rung: number; model: string; cause?: import("./model-failure.ts").ModelFailureCause }>;
 	review_history?: ReportReviewHistory;
 	risk_lane?: RiskLaneAssessment;
 	write_scope?: WriteScopeAssessment;

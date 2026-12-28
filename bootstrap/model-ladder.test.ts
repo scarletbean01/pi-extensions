@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { ladderFinalPath, readLadderFinal } from "./ladder-speaker.ts";
 import { resolveModelLadder } from "./model-utils.ts";
-import { classifyAttemptOutcome, decideLadderStep, formatLadderAttemptHistory, summarizeLadder, type LadderAttemptRecord } from "./model-ladder.ts";
+import { classifyAttemptOutcome, decideLadderStep, formatLadderAttemptHistory, skippedLadderRungs, summarizeLadder, type LadderAttemptRecord } from "./model-ladder.ts";
 import { formatPlan } from "./reporting.ts";
 import { model, serviceFixture } from "./test-support/chain-fixture.ts";
 
@@ -697,4 +699,187 @@ test("pure ladder module table: classifyAttemptOutcome and decideLadderStep", ()
 	const history = formatLadderAttemptHistory([att(1, 0, 1, "unsuccessful", { status: "failure", reason: "syntax error" })]);
 	assert.match(history, /Attempt 1 \(test\/m1, rung 1, try 1\): failure — syntax error/);
 	assert.match(history, /Earlier changes remain in the checkout and may be rewritten/);
+});
+
+test("unreachable rungs: skippedLadderRungs, ended_unreachable, unreachable_models, and cap precedence", () => {
+	const ladder = [
+		{ model: "test/m1", tries: 3 },
+		{ model: "test/m2", thinking: "high", tries: 2 },
+	];
+	const att = (attempt: number, rung_index: number, try_in_rung: number, outcome: LadderAttemptRecord["outcome"], extra: Partial<LadderAttemptRecord> = {}): LadderAttemptRecord => ({
+		attempt,
+		instance_id: attempt === 1 ? "a1" : `a1-s${attempt}`,
+		attempt_id: attempt === 1 ? "a1.1" : `a1-s${attempt}.${attempt}`,
+		model: ladder[rung_index]!.model,
+		rung_index,
+		try_in_rung,
+		outcome,
+		...extra,
+	});
+
+	// Skipping rung 1 does not count as an unsuccessful try and mentions unavailability.
+	const skippedMidRung = decideLadderStep({
+		ladder,
+		attempts: [
+			att(1, 0, 1, "unsuccessful"),
+			att(2, 0, 2, "unreachable", { model_failure_cause: "connection", reason: "Could not connect to the model provider" }),
+		],
+	});
+	assert.equal(skippedMidRung.action, "next_rung");
+	if (skippedMidRung.action === "next_rung") {
+		assert.equal(skippedMidRung.rung_index, 1);
+		assert.equal(skippedMidRung.try_in_rung, 1);
+		assert.match(skippedMidRung.reason, /skipped as unreachable \(model unavailable\)/);
+	}
+	const midSummary = summarizeLadder({
+		ladder,
+		attempts: [
+			att(1, 0, 1, "unsuccessful"),
+			att(2, 0, 2, "unreachable", { model_failure_cause: "connection" }),
+		],
+	});
+	assert.deepEqual(midSummary.used_tries_by_rung, [1, 0]);
+	assert.equal(midSummary.total_tries_used, 1);
+	assert.deepEqual(midSummary.skipped_rungs, [0]);
+
+	// All rungs skipped as unreachable -> ended_unreachable: true, names every unreachable model.
+	const allUnreach = decideLadderStep({
+		ladder,
+		attempts: [
+			att(1, 0, 1, "unreachable", { model_failure_cause: "connection", reason: "Could not connect to the model provider" }),
+			att(2, 1, 1, "unreachable", { model_failure_cause: "authentication", reason: "Model provider authentication failed" }),
+		],
+	});
+	assert.equal(allUnreach.action, "finished");
+	if (allUnreach.action === "finished") {
+		assert.equal(allUnreach.final_outcome, "failure");
+		assert.equal(allUnreach.ended_unreachable, true);
+		assert.deepEqual(allUnreach.unreachable_models, ["test/m1", "test/m2"]);
+		assert.match(allUnreach.reason, /test\/m1, test\/m2/);
+	}
+
+	// All rungs unreachable with persona fallback still names the unreachable models.
+	const fbAll = decideLadderStep({
+		ladder,
+		attempts: [att(1, 0, 1, "unreachable"), att(2, 1, 1, "unreachable")],
+		has_persona_fallback: true,
+	});
+	assert.equal(fbAll.action, "persona_fallback");
+	assert.match(fbAll.reason, /test\/m1, test\/m2/);
+
+	// Rung 1 exhausted normally, rung 2 (last remaining) skipped as unreachable -> ended_unreachable: true.
+	const lastUnreach = decideLadderStep({
+		ladder,
+		attempts: [
+			att(1, 0, 1, "unsuccessful"),
+			att(2, 0, 2, "unsuccessful"),
+			att(3, 0, 3, "unsuccessful"),
+			att(4, 1, 1, "unreachable", { model_failure_cause: "quota", reason: "Model provider usage quota or rate limit reached" }),
+		],
+	});
+	assert.equal(lastUnreach.action, "finished");
+	if (lastUnreach.action === "finished") {
+		assert.equal(lastUnreach.final_outcome, "failure");
+		assert.equal(lastUnreach.ended_unreachable, true);
+		assert.deepEqual(lastUnreach.unreachable_models, ["test/m2"]);
+		assert.match(lastUnreach.reason, /test\/m2/);
+	}
+
+	// Rung 1 skipped as unreachable, rung 2 exhausted normally -> NOT ended_unreachable.
+	const earlierUnreach = decideLadderStep({
+		ladder,
+		attempts: [
+			att(1, 0, 1, "unreachable", { model_failure_cause: "connection" }),
+			att(2, 1, 1, "unsuccessful"),
+			att(3, 1, 2, "unsuccessful", { status: "failure", reason: "still broken" }),
+		],
+	});
+	assert.equal(earlierUnreach.action, "finished");
+	if (earlierUnreach.action === "finished") {
+		assert.equal(earlierUnreach.final_outcome, "failure");
+		assert.equal(earlierUnreach.ended_unreachable, undefined);
+		assert.deepEqual(earlierUnreach.unreachable_models, ["test/m1"]);
+		assert.match(earlierUnreach.reason, /skipped as unreachable: test\/m1/);
+	}
+
+	// Rung 1 skipped as unreachable, rung 2 ends partial -> last_partial_stands, NOT ended_unreachable.
+	const partialAfterSkip = decideLadderStep({
+		ladder,
+		attempts: [
+			att(1, 0, 1, "unreachable", { model_failure_cause: "connection" }),
+			att(2, 1, 1, "unsuccessful"),
+			att(3, 1, 2, "unsuccessful", { status: "partial", reason: "half done" }),
+		],
+	});
+	assert.equal(partialAfterSkip.action, "finished");
+	if (partialAfterSkip.action === "finished") {
+		assert.equal(partialAfterSkip.final_outcome, "partial");
+		assert.equal(partialAfterSkip.last_partial_stands, true);
+		assert.equal(partialAfterSkip.ended_unreachable, undefined);
+		assert.deepEqual(partialAfterSkip.unreachable_models, ["test/m1"]);
+	}
+
+	// Capped by max_total_attempts after unreachable skip -> NOT ended_unreachable (treated as used up by ticket 13).
+	const cappedAfterSkip = decideLadderStep({
+		ladder,
+		attempts: [att(1, 0, 1, "unreachable", { model_failure_cause: "connection" })],
+		remaining_run_budget: 0,
+		cap_label: "max_total_attempts (1 from request)",
+	});
+	assert.equal(cappedAfterSkip.action, "finished");
+	if (cappedAfterSkip.action === "finished") {
+		assert.equal(cappedAfterSkip.final_outcome, "exhausted");
+		assert.equal(cappedAfterSkip.capped_by, "max_total_attempts (1 from request)");
+		assert.equal(cappedAfterSkip.ended_unreachable, undefined);
+		assert.deepEqual(cappedAfterSkip.unreachable_models, ["test/m1"]);
+	}
+
+	// skippedLadderRungs deduplicates and orders by 1-based rung number.
+	assert.deepEqual(
+		skippedLadderRungs([
+			att(1, 1, 1, "unreachable", { model_failure_cause: "quota" }),
+			att(2, 0, 1, "unsuccessful"),
+			att(3, 0, 2, "unreachable", { model_failure_cause: "connection" }),
+			att(4, 1, 2, "unreachable"),
+		]),
+		[
+			{ rung: 1, model: "test/m1", cause: "connection" },
+			{ rung: 2, model: "test/m2", cause: "quota" },
+		],
+	);
+
+	// formatLadderAttemptHistory marks unreachable attempts as unavailable.
+	const history = formatLadderAttemptHistory([
+		att(1, 0, 1, "unreachable", { model_failure_cause: "connection", reason: "Could not connect to the model provider" }),
+	]);
+	assert.match(history, /Attempt 1 \(test\/m1, rung 1, try 1\): unavailable — skipped as unreachable \(connection\)/);
+
+	// readLadderFinal validates optional ended_unreachable and unreachable_models strictly.
+	const dir = mkdtempSync(join(tmpdir(), "ladder-final-validate-"));
+	try {
+		const base = {
+			version: 1,
+			run_id: "r1",
+			node_id: "n1",
+			root_instance_id: "a1",
+			final_outcome: "failure",
+			last_attempt: 1,
+			last_instance_id: "a1",
+			last_attempt_id: "a1.1",
+			last_key: "a1",
+			last_model: "test/m1",
+			last_rung_index: 0,
+			last_try_in_rung: 1,
+			reason: "unreachable",
+			finalized_at: new Date().toISOString(),
+		};
+		writeFileSync(ladderFinalPath(dir, "a1"), JSON.stringify({ ...base, ended_unreachable: true, unreachable_models: ["test/m1"] }));
+		assert.equal(readLadderFinal(dir, "r1", "a1")?.ended_unreachable, true);
+		writeFileSync(ladderFinalPath(dir, "a1"), JSON.stringify({ ...base, ended_unreachable: "yes" }));
+		assert.throws(() => readLadderFinal(dir, "r1", "a1"), /Invalid ladder final record/);
+		writeFileSync(ladderFinalPath(dir, "a1"), JSON.stringify({ ...base, unreachable_models: [123] }));
+		assert.throws(() => readLadderFinal(dir, "r1", "a1"), /Invalid ladder final record/);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
 });

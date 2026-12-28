@@ -27,6 +27,10 @@ export interface LadderFinalRecord {
 	last_try_in_rung: number;
 	last_partial_stands?: boolean;
 	capped_by?: string;
+	/** True when the ladder ended because every rung, or the last remaining rung, was skipped as unreachable. */
+	ended_unreachable?: boolean;
+	/** Models whose rungs were skipped as unreachable, ordered by rung index. */
+	unreachable_models?: string[];
 	reason: string;
 	finalized_at: string;
 }
@@ -58,7 +62,9 @@ export function readLadderFinal(sessionDir: string, runId: string, rootInstanceI
 		typeof raw.last_attempt_id !== "string" || !raw.last_attempt_id ||
 		typeof raw.last_key !== "string" || !raw.last_key ||
 		typeof raw.last_model !== "string" || !raw.last_model ||
-		typeof raw.reason !== "string" || typeof raw.finalized_at !== "string") {
+		typeof raw.reason !== "string" || typeof raw.finalized_at !== "string" ||
+		(raw.ended_unreachable !== undefined && typeof raw.ended_unreachable !== "boolean") ||
+		(raw.unreachable_models !== undefined && (!Array.isArray(raw.unreachable_models) || !raw.unreachable_models.every(m => typeof m === "string" && m.length > 0)))) {
 		throw new Error(`Invalid ladder final record for ${rootInstanceId}`);
 	}
 	return raw as unknown as LadderFinalRecord;
