@@ -404,7 +404,7 @@ test("changed ladder changes plan fingerprint while non-ladder plans keep theirs
 	assert.notEqual(fpOrder, fpThinking);
 });
 
-test("direct launch succeeds for ladders while review loops and Factory publication remain refused", async t => {
+test("direct review loops accept ladders while Factory publication remains refused", async t => {
 	const f = serviceFixture(t, ["implementer", "reviewer", "helper"]);
 	writeProjectConfig(f.cwd, {
 		modelAliases: {
@@ -512,19 +512,18 @@ test("direct launch succeeds for ladders while review loops and Factory publicat
 		/combining a ladder builder.*decision\.fallback/i,
 	);
 
-	// Ladder persona as review loop reviewer is refused.
-	assert.throws(
-		() => f.service.plan({
-			topology: "chain",
-			task: "Loop reviewer ladder",
-			project_cwd: f.cwd,
-			agents: [
-				{ node_id: "build", persona: "implementer", sub_task: "build" },
-				{ node_id: "review", persona: "climber", sub_task: "review", decision: { on_reject: "build" } },
-			],
-		}, model),
-		/Node review.*not yet supported on reviewers or middle nodes in review loops/i,
-	);
+	// A reviewer ladder adds its own extra tries without replacing the builder's revision limit.
+	const reviewerLadder = f.service.plan({
+		topology: "chain",
+		task: "Loop reviewer ladder",
+		project_cwd: f.cwd,
+		agents: [
+			{ node_id: "build", persona: "implementer", sub_task: "build" },
+			{ node_id: "review", persona: "climber", sub_task: "review", decision: { on_reject: "build", max_revisions: 2 } },
+		],
+	}, model);
+	assert.equal(reviewerLadder.worst_case_attempts, 8);
+	assert.equal(reviewerLadder.agents[1]?.decision?.max_revisions, 2);
 
 	// Ladder persona as fallback persona is refused.
 	assert.throws(

@@ -16,7 +16,7 @@
  */
 import { attemptAuthorized, attemptKey, attemptNumber, claimRevisionTransition, escalationSettled, fallbackAttemptNumber, interruptedEscalationReason, isFallbackInstance, readEscalation, type EscalationRecord, readFinalization, revisionReserved, revisionSourceForAttempt, reviewLoopFor, type ReviewPlan } from "./review-loop.ts";
 import { contradictoryOfferClaimReason, interruptedSuccessionReason, readNodeSuccession, successionOfferDigest, successionOutcomeKey, successionRecordPath, type SuccessionRecord } from "./succession-store.ts";
-import { readRootWorkerConfigSafe, resolveBuilderAttemptRecord, resolveLadderNodeSpeaker, resolveLadderRootInstance } from "./ladder-speaker.ts";
+import { readRootWorkerConfigSafe, resolveLadderAttemptRecord, resolveLadderNodeSpeaker, resolveLadderRootInstance } from "./ladder-speaker.ts";
 import { readReviewPairing, recordReviewedBuilderAttempt, resolveIncomingBuilderAttempt, reviewedBuilderAttempt } from "./review-pairing.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readdirSync } from "node:fs";
@@ -637,13 +637,14 @@ export function reviewDeliveryClaimed(dir: string, completion: WorkerCompletion,
 	const source = completion.identity;
 	if (!source || !routes.length) return false;
 	const digest = inputDigest(completion.result);
+	const sourceRoot = resolveLadderRootInstance(dir, source.run_id, source.instance_id);
 	return routes.every(({ instance, attempt }) => {
 		const destinationKey = attemptKey(completion.review_plan, instance, attempt);
 		const destinationAttemptId = `${instance}.${attempt}`;
-		const file = handoffClaimPath(dir, destinationKey, source.instance_id);
+		const file = handoffClaimPath(dir, destinationKey, sourceRoot);
 		try {
 			const claim = parseHandoffClaim(readJson<unknown>(file), {
-				run_id: source.run_id, source_instance_id: source.instance_id,
+				run_id: source.run_id, source_instance_id: sourceRoot,
 				destination: { instance_id: instance, attempt_id: destinationAttemptId },
 			});
 			return !isLegacyClaim(claim) && claim.source.attempt_id === source.attempt_id &&
@@ -655,7 +656,7 @@ export function reviewDeliveryClaimed(dir: string, completion: WorkerCompletion,
 					destination: { instance_id: instance, attempt_id: destinationAttemptId },
 				});
 				return joinClaim.sources.some(s =>
-					s.instance_id === source.instance_id && s.attempt_id === source.attempt_id && s.input_digest === digest,
+					s.instance_id === sourceRoot && s.attempt_id === source.attempt_id && s.input_digest === digest,
 				);
 			} catch { return false; }
 		}
@@ -766,7 +767,7 @@ export function findPendingReleaseOffer(
 	options: { revising?: boolean } = {},
 ): PendingReleaseOfferScan {
 	if (!config.handoff_protocol || sources.length === 0) return { status: "none" };
-	const ownLoopCfg = reviewLoopFor(config.review_plan, config.instance_id);
+	const ownLoopCfg = reviewLoopFor(config.review_plan, config.succession?.root_instance_id ?? config.instance_id);
 	const destKey = attemptKey(config.review_plan, config.instance_id, attemptNumber(config.attempt_id));
 	const isJoin = !options.revising && sources.length > 1;
 	if (isJoin) {
@@ -800,7 +801,7 @@ export function findPendingReleaseOffer(
 		return { status: "none" };
 	}
 	const src = sources[0]!;
-	const srcLoop = config.succession ? undefined : reviewLoopFor(config.review_plan, src);
+	const srcLoop = config.succession && !options.revising ? undefined : reviewLoopFor(config.review_plan, src);
 	if (!config.succession && !options.revising && srcLoop && srcLoop !== ownLoopCfg && !readFinalization(config.session_dir, config.task_id, srcLoop, src)) {
 		return { status: "none" };
 	}
@@ -894,7 +895,7 @@ export function evaluateHandoff(input: { config: WorkerConfig; expectedSession: 
 export function claimHandoff(config: WorkerConfig, proceed: Extract<HandoffDecision, { outcome: "proceed" }>, senderSession: string, now = new Date().toISOString()): { outcome: "accepted"; claim: HandoffClaim | LegacyHandoffClaim } | { outcome: "duplicate"; claim: HandoffClaim | LegacyHandoffClaim } | { outcome: "rejected"; reason: string; claim?: undefined } {
 	const attempt = attemptNumber(config.attempt_id);
 	const loop = reviewLoopFor(config.review_plan, config.succession?.root_instance_id ?? config.instance_id);
-	const review = loop?.reviewer === config.instance_id ? loop : undefined;
+	const review = loop?.reviewer === (config.succession?.root_instance_id ?? config.instance_id) ? loop : undefined;
 	const sourceAttemptId = proceed.predecessor.identity?.attempt_id;
 	const derivedBuilder = review && (
 		review.builder_ladder_tries !== undefined
@@ -1115,14 +1116,31 @@ export function latestReviewAttempt(input: {
 		const first = revisionSourceForAttempt(dir, runId, loop, instance, 1, predecessor);
 		current = { number: 1, source: first.predecessor, sourceAttempt: first.predecessor_attempt };
 	}
-	if (rootInstance !== loop.target && !predecessor) return current;
-	const hasFallbackPass = instance === loop.reviewer && Boolean(loop.fallback?.instance_id && readEscalation(dir, runId, loop));
+	const memberLadder = loop.member_ladders?.includes(rootInstance);
+	if (rootInstance !== loop.target && !predecessor && !memberLadder) return current;
+	const hasFallbackPass = rootInstance === loop.reviewer && Boolean(loop.fallback?.instance_id && readEscalation(dir, runId, loop));
 	const maxAttempt = hasFallbackPass ? fallbackAttemptNumber(loop) : loop.max_revisions + 1;
 	for (let number = 2; number <= maxAttempt; number++) {
-		const attemptId = `${instance}.${number}`;
+		const actor = memberLadder ? resolveLadderAttemptRecord(dir, runId, rootInstance, number, true).instance_id : instance;
+		const attemptId = `${actor}.${number}`;
+		// The first turn of a replacement claims its committed succession offer. Later
+		// iterations use the ordinary inbound handoff and validate it below.
+		if (memberLadder && actor !== rootInstance) {
+			const binding = readRootWorkerConfigSafe(dir, actor)?.succession;
+			if (binding && attemptNumber(binding.predecessor_attempt_id) === number &&
+				existsSync(handoffClaimPath(dir, attemptId, binding.predecessor_instance_id))) {
+				const claim = parseHandoffClaim(readJson<unknown>(handoffClaimPath(dir, attemptId, binding.predecessor_instance_id)), {
+					run_id: runId, source_instance_id: binding.predecessor_instance_id, destination: { instance_id: actor, node_id: node, attempt_id: attemptId },
+				});
+				if (isLegacyClaim(claim) || binding.handoff_id !== claim.handoff_id || binding.predecessor_attempt_id !== claim.source.attempt_id ||
+					!attemptAuthorized(dir, runId, loop, actor, number)) throw new Error(`Invalid succession claim for ${attemptId}`);
+				current = { number };
+				continue;
+			}
+		}
 		const terminal = existsSync(dispositionPath(dir, attemptId)) || existsSync(join(dir, `${attemptId}.error.json`));
 		if (rootInstance === loop.target && !terminal && !existsSync(handoffClaimPath(dir, attemptId, loop.reviewer))) break;
-		let { predecessor: source, predecessor_attempt: sourceAttempt } = revisionSourceForAttempt(dir, runId, loop, instance, number, predecessor);
+		let { predecessor: source, predecessor_attempt: sourceAttempt } = revisionSourceForAttempt(dir, runId, loop, actor, number, predecessor);
 		if (!source && loop.builder_ladder_tries !== undefined && rootInstance !== loop.target && predecessor === loop.target) {
 			const predClaim = handoffClaimPath(dir, attemptId, predecessor);
 			if (existsSync(predClaim)) {
@@ -1144,14 +1162,12 @@ export function latestReviewAttempt(input: {
 		}
 		if (!attemptAuthorized(dir, runId, loop, instance, number)) throw new Error(`Claim for unreserved attempt ${attemptId}`);
 		const claim = parseHandoffClaim(readJson<unknown>(path), {
-			run_id: runId, source_instance_id: source, destination: { instance_id: instance, node_id: node, attempt_id: attemptId },
+			run_id: runId, source_instance_id: source, destination: { instance_id: actor, node_id: node, attempt_id: attemptId },
 		});
 		if (loop.builder_ladder_tries !== undefined && rootInstance !== loop.target && source === loop.target && !isLegacyClaim(claim) && !readReviewPairing(dir, runId, loop, number)) {
 			sourceAttempt = attemptNumber(claim.source.attempt_id);
 		}
-		const expectedSourceAttemptId = source === loop.target && loop.builder_ladder_tries !== undefined
-			? resolveBuilderAttemptRecord(dir, runId, source, sourceAttempt!, true).attempt_id
-			: `${source}.${sourceAttempt}`;
+		const expectedSourceAttemptId = resolveLadderAttemptRecord(dir, runId, source, sourceAttempt!, true).attempt_id;
 		if (isLegacyClaim(claim) || claim.source.attempt_id !== expectedSourceAttemptId) {
 			throw new Error(`Invalid revision handoff claim for ${attemptId}`);
 		}
@@ -1245,8 +1261,29 @@ export function describeHandoff(sessionDir: string, source: string, destination:
 	if (acceptedDigest && acceptedRunId) {
 		// The acceptance must still describe the input the source saved: proof that the successor took exactly that.
 		try {
-			const ladderSpeaker = resolveLadderNodeSpeaker(sessionDir, expected?.run_id ?? acceptedRunId, source);
-			if (ladderSpeaker.state === "done") {
+			const runId = expected?.run_id ?? acceptedRunId;
+			const ladderSpeaker = resolveLadderNodeSpeaker(sessionDir, runId, source);
+			const rootCfg = ladderSpeaker.state !== "not_ladder" && readRootWorkerConfigSafe(sessionDir, source);
+			const plan = rootCfg ? rootCfg.review_plan : undefined;
+			const srcLoop = reviewLoopFor(plan, source);
+			const destLoop = reviewLoopFor(plan, resolveLadderRootInstance(sessionDir, runId, destinationInstance));
+			if (srcLoop && srcLoop === destLoop) {
+				// Inside a loop the receipt names the exact attempt, even after a later
+				// iteration or ladder finalization has selected a different speaker.
+				const attemptId = modern?.source.attempt_id ?? joinSource?.attempt_id;
+				if (attemptId) {
+					const actor = attemptId.slice(0, attemptId.lastIndexOf("."));
+					if (resolveLadderRootInstance(sessionDir, runId, actor) !== source) {
+						problems.push("the accepted attempt is not from the source model ladder");
+					} else {
+						const saved = parseCompletion(readJson<unknown>(resultPath(sessionDir, attemptId)), {
+							run_id: runId, instance_id: actor, attempt_id: attemptId,
+							...(expected?.version !== undefined ? { version: expected.version } : {}),
+						});
+						if (inputDigest(saved.result) !== acceptedDigest) problems.push("the accepted input digest does not match the saved result of the source");
+					}
+				}
+			} else if (ladderSpeaker.state === "done") {
 				const final = ladderSpeaker.final;
 				const saved = parseCompletion(readJson<unknown>(resultPath(sessionDir, final.last_key)), {
 					run_id: expected?.run_id ?? acceptedRunId,
@@ -1256,30 +1293,8 @@ export function describeHandoff(sessionDir: string, source: string, destination:
 				});
 				if (inputDigest(saved.result) !== acceptedDigest) problems.push("the accepted input digest does not match the saved result of the source");
 			} else if (ladderSpeaker.state === "waiting") {
-				// Inside the builder's own review loop, reviewers and middle nodes always accept
-				// before ladder-final.json exists. Check the claimed builder attempt's digest instead.
-				const runId = expected?.run_id ?? acceptedRunId;
-				const rootCfg = readRootWorkerConfigSafe(sessionDir, source);
-				const srcLoop = rootCfg?.review_plan ? reviewLoopFor(rootCfg.review_plan, source) : undefined;
-				const destLoop = rootCfg?.review_plan ? reviewLoopFor(rootCfg.review_plan, resolveLadderRootInstance(sessionDir, runId, destinationInstance)) : undefined;
-				if (srcLoop && srcLoop === destLoop && srcLoop.target === source) {
-					const claimedAttemptId = modern?.source.attempt_id ?? joinSource?.attempt_id;
-					if (claimedAttemptId) {
-						const claimedInst = claimedAttemptId.split(".")[0] ?? source;
-						const resolvedInst = resolveLadderRootInstance(sessionDir, runId, claimedInst) === source ? claimedInst : source;
-						const saved = parseCompletion(readJson<unknown>(resultPath(sessionDir, claimedAttemptId)), {
-							run_id: runId,
-							instance_id: resolvedInst,
-							attempt_id: claimedAttemptId,
-							...(expected?.version !== undefined ? { version: expected.version } : {}),
-						});
-						if (inputDigest(saved.result) !== acceptedDigest) problems.push("the accepted input digest does not match the saved result of the source");
-					}
-				} else {
-					// Finding J: acceptance recorded before the ladder finished is itself invalid.
-					problems.push("the handoff was accepted before the source model ladder finished");
-				}
-			} else if (ladderSpeaker.state === "not_ladder") {
+				problems.push("the handoff was accepted before the source model ladder finished");
+			} else {
 				const sourceAttempt = destinationInstance !== destination ? modern?.source.attempt_id ?? joinSource?.attempt_id : undefined;
 				const saved = parseCompletion(readJson<unknown>(resultPath(sessionDir, sourceAttempt ?? source)), {
 					run_id: expected?.run_id ?? acceptedRunId, instance_id: source, attempt_id: sourceAttempt,

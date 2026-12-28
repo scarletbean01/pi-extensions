@@ -1294,16 +1294,8 @@ export function preparePlan(
 				personaContentSha256: contentSha256,
 			});
 		}
-		// Refuse ladder personas on non-builder loop members (ticket 09) and fallback personas (ticket 10).
-		const mappedByNodeId = new Map(mapped.map(entry => [entry.node.node_id, entry]));
-		for (const [reviewerNodeId, decision] of decisionPlan.decisions) {
-			for (const memberId of decision.loop_body) {
-				if (memberId === decision.on_reject) continue;
-				const member = mappedByNodeId.get(memberId);
-				if (member?.modelLadder) {
-					throw new Error(`Node ${memberId} (persona ${member.def.name}): model ladders (\`models:\`) are not yet supported on reviewers or middle nodes in review loops (loop ${decision.on_reject} → ${reviewerNodeId}); support lands in a later release.`);
-				}
-			}
+		// Fallback-persona ladders are not supported yet.
+		for (const reviewerNodeId of decisionPlan.decisions.keys()) {
 			const fallback = fallbackSpecs.get(reviewerNodeId);
 			if (fallback?.modelLadder) {
 				throw new Error(`Node ${reviewerNodeId} fallback (persona ${fallback.def.name}): model ladders (\`models:\`) are not yet supported on fallback personas; fallback-persona ladder support is not yet implemented.`);

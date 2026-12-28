@@ -5,7 +5,7 @@ import test from "node:test";
 import { acquireCheckoutObservation, nodeCooperationGroup, nodeCooperationGroupForRoot, riskLaneCooperationGroup } from "./checkout-observation.ts";
 import { readBoundedInput } from "./contracts.ts";
 import { delegateRevisionAttempts } from "./delegate-inputs.ts";
-import { handoffClaimPath, handoffOfferPath } from "./handoff.ts";
+import { contradictoryAdmissionReason, handoffClaimPath, handoffOfferPath, handoffRejectionsPath, reviewDeliveryClaimed } from "./handoff.ts";
 import { evaluateDecisionApprovalRiskLane } from "./lanes.ts";
 import { advanceModelLadders } from "./ladder-runner.ts";
 import { collectLadderAttempts, readLadderFinal } from "./ladder-state.ts";
@@ -14,9 +14,9 @@ import { resolveSourceInfo, sourceRecord } from "./node-admission.ts";
 import { createNodeRunnerDriver } from "./node-runner.ts";
 import { reviewAttempt } from "./observation.ts";
 import { ownershipPath, parseOwnershipRecord } from "./ownership.ts";
-import { readFinalization, reviewBudgetSummary, revisionCapacity, revisionReserved } from "./review-loop.ts";
+import { finalizeReview, readEscalation, readFinalization, reviewBudgetSummary, revisionCapacity, revisionReserved, settleReviewFailure } from "./review-loop.ts";
 import { recordReviewedBuilderAttempt, requireReviewedBuilderAttempt } from "./review-pairing.ts";
-import { atomicJson, LADDER_VERSION, parseManifest, readJson, readyPath, resultPath, type WorkerConfig } from "./session-store.ts";
+import { atomicJson, dispositionPath, LADDER_VERSION, parseManifest, readJson, readyPath, resultPath, type WorkerCompletion, type WorkerConfig } from "./session-store.ts";
 import { readNodeSuccessions } from "./succession-store.ts";
 import { commandFromConfig, model, serviceFixture, workerFromConfig } from "./test-support/chain-fixture.ts";
 
@@ -70,9 +70,10 @@ function wakeFrom(sender: ReturnType<typeof workerFromConfig>, targetInstanceId:
 	};
 }
 
-function successionWake(sessionDir: string, taskToken: string, prevInstanceId: string, succAttemptId: string, record: { handoff_id: string; input_digest: string }) {
+function successionWake(sessionDir: string, taskToken: string, prevInstanceId: string, succAttemptId: string, record: { handoff_id: string; input_digest: string }, hasReviewPlan = true) {
 	const succInstanceId = succAttemptId.split(".")[0]!;
-	const offerPath = handoffOfferPath(sessionDir, succAttemptId, prevInstanceId);
+	const offerKey = hasReviewPlan ? succAttemptId : succInstanceId;
+	const offerPath = handoffOfferPath(sessionDir, offerKey, prevInstanceId);
 	assert.ok(existsSync(offerPath), `expected succession offer at ${offerPath}`);
 	return {
 		systemPrompt: "BASE",
@@ -111,6 +112,139 @@ function reviewRejectOutputs(verdict: string, structured: boolean) {
 		],
 	};
 }
+
+test("reviewer and middle ladders retry their own iteration and retain their rung on revision", async t => {
+	const f = serviceFixture(t, ["helper"]);
+	writePersona(f.cwd, "builder", ["model: test-provider/helper"]);
+	writePersona(f.cwd, "climber", ["models: test-provider/cheap, test-provider/strong"]);
+	const manifest = await f.service.generate({
+		topology: "graph", task: "Independent loop member retries", project_cwd: f.cwd, failure_policy: "fail_fast",
+		agents: [
+			{ node_id: "build", persona: "builder", sub_task: "Build" },
+			{ node_id: "middle", persona: "climber", depends_on: ["build"], sub_task: "Check", write_paths: ["tests/**"] },
+			{ node_id: "review", persona: "climber", depends_on: ["middle"], sub_task: "Review", decision: { on_reject: "build", max_revisions: 2, structured_review: true } },
+			{ node_id: "after", persona: "builder", depends_on: ["review"], sub_task: "Follow up" },
+		],
+	}, model);
+	assert.equal(manifest.review_plan?.max_total_attempts, 12);
+	const [be, me, re, ae] = manifest.pane_manifest;
+	const dir = manifest.session_dir;
+	const worker = (id: string, modelId: string) => workerFromConfig(t, join(dir, `${id}.config.json`), makeModelOverrides(`test-provider/${modelId}`));
+	const b = worker(be!.instance_id, "helper");
+	const m = worker(me!.instance_id, "cheap");
+	const r = worker(re!.instance_id, "cheap");
+	const a = worker(ae!.instance_id, "helper");
+	for (const w of [b, m, r, a]) await w.start();
+	const complete = async (w: typeof b, summary: string, status = "success", outputs?: object) => {
+		const result = await w.complete({ status, summary, detail: summary, ...(outputs ? { outputs } : {}) });
+		assert.ok(!result.isError, JSON.stringify(result));
+	};
+	const replace = async (w: typeof b) => {
+		markReadyExited(dir, w.config.instance_id);
+		assert.equal((await advanceModelLadders(manifest)).committed, 1);
+		const rec = readNodeSuccessions(dir, manifest.task_id, w.config.instance_id)[0]!;
+		assert.equal(rec.successor_model, "test-provider/strong");
+		await f.service.statusWithCleanup(manifest.task_id);
+		const next = worker(rec.successor_instance_id, "strong");
+		await next.start();
+		const start = await next.beforeStart(successionWake(dir, manifest.token, w.config.instance_id, rec.successor_attempt_id, rec));
+		return { next, prompt: start?.message?.content ?? "" };
+	};
+	await b.beforeStart();
+	await complete(b, "Builder first pass");
+	await m.beforeStart(wakeFrom(b, m.config.instance_id));
+	await complete(m, "Middle failed", "partial");
+	assert.equal(f.service.status(manifest.task_id).agents.find(node => node.node_id === "review")?.execution, "waiting");
+	const { next: m2, prompt: mp } = await replace(m);
+	assert.match(mp, /Builder first pass/);
+	await complete(m2, "Middle first pass");
+	// Finding 4: replacement middle node finishing leaves worker_errors empty.
+	assert.deepEqual(f.service.status(manifest.task_id).worker_errors, []);
+	await r.beforeStart(wakeFrom(m2, r.config.instance_id));
+	await complete(r, "Reject first pass", "success", reviewRejectOutputs("changes_requested", true));
+	await b.beforeStart(wakeFrom(r, b.config.instance_id));
+	await complete(b, "Builder revised pass");
+	await m2.beforeStart(wakeFrom(b, m2.config.instance_id));
+	await complete(m2, "Middle revised pass");
+	await r.beforeStart(wakeFrom(m2, r.config.instance_id));
+	await complete(r, "Reviewer failed", "failure");
+	const loop = manifest.review_plan!.loops[0]!;
+	assert.equal(readFinalization(dir, manifest.task_id, loop, loop.reviewer), undefined);
+	const waiting = f.service.status(manifest.task_id);
+	assert.equal(waiting.agents.find(node => node.node_id === "review")?.waiting_for_next_agent, true);
+	assert.equal(waiting.agents.find(node => node.node_id === "after")?.execution, "waiting");
+	const { next: r2, prompt: rp } = await replace(r);
+	assert.match(rp, /Middle revised pass/);
+	assert.match(rp, /Edge case missing in parser/);
+	assert.deepEqual(requireReviewedBuilderAttempt(dir, manifest.task_id, loop, 2), { instance: b.config.instance_id, attempt: 2 });
+	await complete(r2, "Reject revised pass", "success", reviewRejectOutputs("changes_requested", true));
+	// Finding 4: replacement reviewer rejecting leaves worker_errors empty and keeps review pending.
+	const afterR2Reject = f.service.status(manifest.task_id);
+	assert.deepEqual(afterR2Reject.worker_errors, []);
+	assert.ok(afterR2Reject.pending.includes("review"), `expected review in pending: ${JSON.stringify(afterR2Reject.pending)}`);
+	await b.beforeStart(wakeFrom(r2, b.config.instance_id));
+	await complete(b, "Builder third pass");
+	await m2.beforeStart(wakeFrom(b, m2.config.instance_id));
+	await complete(m2, "Middle third pass");
+	await r2.beforeStart(wakeFrom(m2, r2.config.instance_id));
+	await complete(r2, "Approve third pass", "success", { verdict: "approve", findings: [] });
+	const downstream = await a.beforeStart(wakeFrom(r2, a.config.instance_id));
+	assert.match(downstream?.message?.content ?? "", /Approve third pass/);
+	const approved = readJson<WorkerCompletion>(resultPath(dir, `${r2.config.instance_id}.3`));
+	assert.ok(reviewDeliveryClaimed(dir, approved, [{ instance: a.config.instance_id, attempt: 1 }]));
+	assert.equal(reviewBudgetSummary(dir, manifest.task_id, manifest.review_plan!).reserved_attempts, 12);
+	await complete(a, "Finished");
+	const final = await f.service.statusWithCleanup(manifest.task_id);
+	assert.deepEqual(final.worker_errors, []);
+	assert.deepEqual(final.agents.map(node => [node.node_id, node.execution]), [["build", "succeeded"], ["middle", "succeeded"], ["review", "succeeded"], ["after", "succeeded"]]);
+	assert.equal(reviewAttempt(manifest, re!, 3, loop)?.verdict, "approve");
+});
+
+test("a loop member without a spare try settles the loop and blocks the join", async t => {
+	for (const [role, source] of [["middle", "plain"], ["review", "plain"], ["middle", "capped"], ["review", "capped"], ["review", "capped-crash"]] as const) {
+		await t.test(`${role}: ${source}`, async t => {
+			const f = serviceFixture(t, ["helper"]);
+			writePersona(f.cwd, "helper", ["model: test-provider/helper"]);
+			writePersona(f.cwd, "climber", ["models: test-provider/helper, test-provider/strong"]);
+			const persona = (node: string) => node === role && source !== "plain" ? "climber" : "helper";
+			const manifest = await f.service.generate({
+				topology: "graph", task: "Terminal loop failure", project_cwd: f.cwd,
+				max_total_attempts: 5,
+				agents: [
+					{ node_id: "build", persona: "helper", sub_task: "Build" },
+					{ node_id: "middle", persona: persona("middle"), depends_on: ["build"], sub_task: "Check" },
+					{ node_id: "review", persona: persona("review"), depends_on: ["middle"], sub_task: "Review", decision: { on_reject: "build" } },
+					{ node_id: "peer", persona: "helper", sub_task: "Prepare auxiliary input" },
+					{ node_id: "join", persona: "helper", depends_on: ["peer", "review"], sub_task: "Join" },
+				],
+			}, model);
+			const workers = manifest.pane_manifest.map(e => workerFromConfig(t, join(manifest.session_dir, `${e.instance_id}.config.json`), makeModelOverrides("test-provider/helper")));
+			const get = (node: string) => workers.find(w => w.config.node_id === node)!;
+			const [b, m, r, p, j] = [get("build"), get("middle"), get("review"), get("peer"), get("join")];
+			for (const w of workers) await w.start();
+			await p.beforeStart();
+			await p.complete({ status: "success", summary: "Peer ready", detail: "ok" });
+			await b.beforeStart();
+			await b.complete({ status: "success", summary: "Builder ready", detail: "ok" });
+			await m.beforeStart(wakeFrom(b, m.config.instance_id));
+			if (role === "review") {
+				await m.complete({ status: "success", summary: "Middle ready", detail: "ok" });
+				await r.beforeStart(wakeFrom(m, r.config.instance_id));
+			}
+			const failed = role === "review" ? r : m;
+			if (source === "capped-crash") markReadyExited(manifest.session_dir, failed.config.instance_id);
+			else assert.ok(!(await failed.complete({ status: "failure", summary: "Member failed", detail: "failed" })).isError);
+			assert.equal((await advanceModelLadders(manifest)).committed, 0);
+			assert.deepEqual(readNodeSuccessions(manifest.session_dir, manifest.task_id, failed.config.instance_id), []);
+			const loop = manifest.review_plan!.loops[0]!;
+			const status = f.service.status(manifest.task_id);
+			assert.ok(readFinalization(manifest.session_dir, manifest.task_id, loop, loop.reviewer), JSON.stringify(status.agents.find(a => a.node_id === role)));
+			assert.equal(status.agents.find(a => a.node_id === role)?.execution, "failed");
+			assert.equal(status.agents.find(a => a.node_id === j.config.node_id)?.execution, "blocked");
+			if (source !== "plain") assert.match(readLadderFinal(manifest.session_dir, manifest.task_id, failed.config.instance_id)?.reason ?? "", /max_total_attempts/);
+		});
+	}
+});
 
 test("planning: builder ladder replaces max_revisions, ignores defaults, respects ceilings, refuses fallback, matches worst-case budget", t => {
 	const f = serviceFixture(t, ["helper"]);
@@ -560,11 +694,11 @@ test("exhausted by rejection applies on_exhausted; exhausted by failure settles 
 	}
 });
 
-test("3-node loop with middle node and Command node reviewer", async t => {
+test("chain with ladder builder and middle node preserves builder pairing through a Command reviewer", async t => {
 	const f = serviceFixture(t, ["helper"]);
 	writeProjectConfig(f.cwd, { modelAliases: { m1: { model: "test-provider/cheap" } } });
 	writePersona(f.cwd, "b", ["models: m1 x3"]);
-	writePersona(f.cwd, "m", ["model: test-provider/helper"]);
+	writePersona(f.cwd, "m", ["models: test-provider/helper, test-provider/strong"]);
 
 	const manifest = await f.service.generate({
 		topology: "chain",
@@ -599,15 +733,24 @@ test("3-node loop with middle node and Command node reviewer", async t => {
 	const b2 = workerFromConfig(t, join(manifest.session_dir, `${succ1.successor_instance_id}.config.json`), makeModelOverrides("test-provider/cheap"));
 	await b2.start();
 	await b2.beforeStart(successionWake(manifest.session_dir, manifest.token, buildEntry.instance_id, succ1.successor_attempt_id, succ1));
-	const mid = workerFromConfig(t, join(manifest.session_dir, `${midEntry.instance_id}.config.json`), makeModelOverrides("test-provider/helper"));
-	await mid.start();
+	const mid1 = workerFromConfig(t, join(manifest.session_dir, `${midEntry.instance_id}.config.json`), makeModelOverrides("test-provider/helper"));
+	await mid1.start();
 
 	const gateCfgPath = join(manifest.session_dir, `${gateEntry.instance_id}.config.json`);
 	const gateCfg = readJson<WorkerConfig>(gateCfgPath);
 	const gate = commandFromConfig(t, gateCfgPath);
 
 	await b2.complete({ status: "success", summary: "Built v2", detail: "ok" });
-	await mid.beforeStart(wakeFrom(b2, midEntry.instance_id));
+	await mid1.beforeStart(wakeFrom(b2, midEntry.instance_id));
+	await mid1.complete({ status: "failure", summary: "Lint agent failed", detail: "cannot lint" });
+	markReadyExited(manifest.session_dir, midEntry.instance_id);
+	assert.equal((await advanceModelLadders(manifest)).committed, 1);
+	const midSucc = readNodeSuccessions(manifest.session_dir, manifest.task_id, midEntry.instance_id)[0]!;
+	await f.service.statusWithCleanup(manifest.task_id);
+	const mid = workerFromConfig(t, join(manifest.session_dir, `${midSucc.successor_instance_id}.config.json`), makeModelOverrides("test-provider/strong"));
+	await mid.start();
+	const replacement = await mid.beforeStart(successionWake(manifest.session_dir, manifest.token, midEntry.instance_id, midSucc.successor_attempt_id, midSucc));
+	assert.match(replacement?.message?.content ?? "", /Built v2/);
 	await mid.complete({ status: "success", summary: "Linted v2", detail: "ok" });
 	// Verify middle claimed build-1-s2.2, and command gate walks back to pair builder attempt 2!
 	const midClaim = readJson<{ source: { attempt_id: string } }>(handoffClaimPath(manifest.session_dir, `${midEntry.instance_id}.1`, buildEntry.instance_id));
@@ -621,7 +764,7 @@ test("3-node loop with middle node and Command node reviewer", async t => {
 		messageType: "custom",
 		message: {
 			customType: "coms-inbound",
-			details: { sender_session: `session-${midEntry.instance_id}` },
+			details: { sender_session: `session-${midSucc.successor_instance_id}` },
 			content: gateMsg1.params.prompt,
 		},
 	});
@@ -642,7 +785,7 @@ test("3-node loop with middle node and Command node reviewer", async t => {
 		},
 	});
 	await b2.complete({ status: "success", summary: "Fixed v3", detail: "ok" });
-	await mid.beforeStart(wakeFrom(b2, midEntry.instance_id));
+	await mid.beforeStart(wakeFrom(b2, midSucc.successor_instance_id));
 	await mid.complete({ status: "success", summary: "Linted v3", detail: "ok" });
 	const gateMsg2 = mid.sent.findLast(call => call.name === "coms_send" && call.params.target === gateSession);
 	assert.ok(gateMsg2);
@@ -651,7 +794,7 @@ test("3-node loop with middle node and Command node reviewer", async t => {
 		messageType: "custom",
 		message: {
 			customType: "coms-inbound",
-			details: { sender_session: `session-${midEntry.instance_id}` },
+			details: { sender_session: `session-${midSucc.successor_instance_id}` },
 			content: gateMsg2.params.prompt,
 		},
 	});
@@ -1995,5 +2138,973 @@ test("r4 Finding 2: middle-node loop tracks revisions, failures, cancellations, 
 		const st = f.service.status(manifest.task_id);
 		assert.deepEqual(st.worker_errors, [], `[middle:${target}] ${JSON.stringify(st.worker_errors)}`);
 		assert.equal(st.outcome.terminal, true, `[middle:${target}] outcome=${JSON.stringify(st.outcome)} agents=${JSON.stringify(st.agents.map(a => ({ id: a.node_id, ex: a.execution, att: a.attempt_id })))}`);
+	}
+});
+
+test("T09 r1 Finding 1 & 4: planned persona fallback runs after reviewer replacement, sees findings, and replaced reviewer judges it", async t => {
+	const f = serviceFixture(t, ["helper"]);
+	writePersona(f.cwd, "builder", ["model: test-provider/helper"]);
+	writePersona(f.cwd, "stronger", ["model: test-provider/top"]);
+	writePersona(f.cwd, "climber", ["models: test-provider/cheap, test-provider/strong, test-provider/top"]);
+	const manifest = await f.service.generate({
+		topology: "graph", task: "Fallback with replaced reviewer", project_cwd: f.cwd,
+		agents: [
+			{ node_id: "build", persona: "builder", sub_task: "Build" },
+			{
+				node_id: "review", persona: "climber", depends_on: ["build"], sub_task: "Review",
+				decision: { on_reject: "build", max_revisions: 1, structured_review: true, fallback: { persona: "stronger" } },
+			},
+			{ node_id: "after", persona: "builder", depends_on: ["review"], sub_task: "Follow up" },
+		],
+	}, model);
+	const [be, re, ae] = manifest.pane_manifest;
+	const dir = manifest.session_dir;
+	const loop = manifest.review_plan!.loops[0]!;
+	const worker = (id: string, modelId: string) => workerFromConfig(t, join(dir, `${id}.config.json`), makeModelOverrides(`test-provider/${modelId}`));
+	const b = worker(be!.instance_id, "helper");
+	const r = worker(re!.instance_id, "cheap");
+	const a = worker(ae!.instance_id, "helper");
+	for (const w of [b, r, a]) await w.start();
+
+	await b.beforeStart();
+	assert.ok(!(await b.complete({ status: "success", summary: "Builder 1", detail: "b1" })).isError);
+	await r.beforeStart(wakeFrom(b, r.config.instance_id));
+	assert.ok(!(await r.complete({ status: "failure", summary: "Reviewer 1 failed", detail: "fail" })).isError);
+	markReadyExited(dir, r.config.instance_id);
+	assert.equal((await advanceModelLadders(manifest)).committed, 1);
+	const rec = readNodeSuccessions(dir, manifest.task_id, r.config.instance_id)[0]!;
+	await f.service.statusWithCleanup(manifest.task_id);
+
+	const r2 = worker(rec.successor_instance_id, "strong");
+	await r2.start();
+	await r2.beforeStart(successionWake(dir, manifest.token, r.config.instance_id, rec.successor_attempt_id, rec));
+	assert.ok(!(await r2.complete({ status: "success", summary: "Reject 1", detail: "r1", outputs: reviewRejectOutputs("changes_requested", true) })).isError);
+	// Finding 4: no worker_errors right after replacement reviewer rejects.
+	const stAfterReject1 = f.service.status(manifest.task_id);
+	assert.deepEqual(stAfterReject1.worker_errors, []);
+	assert.ok(stAfterReject1.pending.includes("review"));
+
+	await b.beforeStart(wakeFrom(r2, b.config.instance_id));
+	assert.ok(!(await b.complete({ status: "success", summary: "Builder 2", detail: "b2" })).isError);
+	await r2.beforeStart(wakeFrom(b, r2.config.instance_id));
+	assert.ok(!(await r2.complete({ status: "success", summary: "Reject 2 at limit", detail: "r2", outputs: reviewRejectOutputs("changes_requested", true) })).isError);
+
+	const esc = readEscalation(dir, manifest.task_id, loop);
+	assert.ok(esc, "escalation must be committed at max_revisions limit");
+	assert.equal(contradictoryAdmissionReason(dir, manifest.review_plan, esc), undefined);
+
+	// Park original builder exit so fencing succeeds and fallback launches.
+	markReadyExited(dir, b.config.instance_id);
+	const stEscLaunch = await f.service.statusWithCleanup(manifest.task_id);
+	assert.deepEqual(stEscLaunch.worker_errors, []);
+	assert.notEqual(stEscLaunch.agents.find(n => n.node_id === "build")?.execution, "needs_attention");
+	const escAfterLaunch = readEscalation(dir, manifest.task_id, loop)!;
+	assert.equal(escAfterLaunch.phase, "launching");
+
+	// Launch and run the real fallback worker, verifying startup release scan, recovery inspection, and admission (both layers of Finding 1).
+	const fb = worker(esc.fallback_instance_id, "top");
+	await fb.start();
+	assert.equal(existsSync(handoffRejectionsPath(dir, `${esc.fallback_instance_id}.3`, loop.reviewer)), false, "startup offer scan must not reject fallback offer");
+	const inspected = await f.service.recover(manifest.task_id, { action: "inspect", agent: "build" });
+	const fbAssess = inspected.assessments.find(item => item.destination.instance_id === esc.fallback_instance_id);
+	assert.ok(fbAssess, `expected fallback assessment in ${JSON.stringify(inspected.assessments)}`);
+	assert.equal(fbAssess.verdict, "retry_delivery", JSON.stringify(fbAssess));
+	assert.deepEqual(fbAssess.problems, []);
+	const fbOffer = readJson<{ handoff_id: string; input_digest: string }>(handoffOfferPath(dir, `${esc.fallback_instance_id}.3`, loop.reviewer));
+	const fbStart = await fb.beforeStart({
+		systemPrompt: "BASE",
+		messageType: "custom",
+		message: {
+			customType: "bootstrap-pane-wake",
+			content: [
+				`bootstrap-handoff:${manifest.token}:${loop.reviewer}`,
+				`handoff-id: ${fbOffer.handoff_id}`,
+				`input-digest: ${fbOffer.input_digest}`,
+			].join("\n"),
+		},
+	});
+	assert.match(fbStart?.message?.content ?? "", /Reject 1/, "fallback sees earlier rejection from replaced reviewer");
+	assert.match(fbStart?.message?.content ?? "", /Reject 2 at limit/);
+	assert.ok(!(await fb.complete({ status: "success", summary: "Fallback fixed it", detail: "fb3" })).isError);
+
+	// Replaced reviewer judges the fallback pass and approves.
+	const r2FbStart = await r2.beforeStart(wakeFrom(fb, r2.config.instance_id));
+	assert.match(r2FbStart?.message?.content ?? "", /Fallback fixed it/);
+	// While replaced reviewer is working on fallback attempt 3, observation tracks attempt 3 as running.
+	const stMidFbReview = f.service.status(manifest.task_id);
+	assert.deepEqual(stMidFbReview.worker_errors, []);
+	assert.equal(stMidFbReview.agents.find(n => n.node_id === "review")?.attempt_id, `${r2.config.instance_id}.3`);
+	assert.equal(stMidFbReview.agents.find(n => n.node_id === "review")?.execution, "running");
+
+	assert.ok(!(await r2.complete({ status: "success", summary: "Approved fallback", detail: "ok", outputs: { verdict: "approve", findings: [] } })).isError);
+	const afterStart = await a.beforeStart(wakeFrom(r2, a.config.instance_id));
+	assert.match(afterStart?.message?.content ?? "", /Approved fallback/);
+	assert.ok(!(await a.complete({ status: "success", summary: "After done", detail: "done" })).isError);
+
+	const final = await f.service.statusWithCleanup(manifest.task_id);
+	assert.deepEqual(final.worker_errors, []);
+	assert.equal(final.escalation?.started_attempts, 2);
+	assert.deepEqual(final.agents.map(n => [n.node_id, n.execution]), [
+		["build", "succeeded"],
+		["review", "succeeded"],
+		["after", "succeeded"],
+	]);
+});
+
+test("T09 r1 Findings 2 & 7: parked member exiting before revision or fallback pass is replaced on its ladder", async t => {
+	// (a) Parked middle node exits before iteration 2.
+	await t.test("parked middle node exits before iteration 2", async t => {
+		const f = serviceFixture(t, ["helper"]);
+		writePersona(f.cwd, "builder", ["model: test-provider/helper"]);
+		writePersona(f.cwd, "climber", ["models: test-provider/cheap, test-provider/strong"]);
+		const manifest = await f.service.generate({
+			topology: "graph", task: "Parked middle exits", project_cwd: f.cwd,
+			agents: [
+				{ node_id: "build", persona: "builder", sub_task: "Build" },
+				{ node_id: "middle", persona: "climber", depends_on: ["build"], sub_task: "Check" },
+				{ node_id: "review", persona: "builder", depends_on: ["middle"], sub_task: "Review", decision: { on_reject: "build", max_revisions: 1 } },
+			],
+		}, model);
+		const [be, me, re] = manifest.pane_manifest;
+		const dir = manifest.session_dir;
+		const worker = (id: string, modelId: string) => workerFromConfig(t, join(dir, `${id}.config.json`), makeModelOverrides(`test-provider/${modelId}`));
+		const b = worker(be!.instance_id, "helper");
+		const m = worker(me!.instance_id, "cheap");
+		const r = worker(re!.instance_id, "helper");
+		for (const w of [b, m, r]) await w.start();
+
+		await b.beforeStart();
+		await b.complete({ status: "success", summary: "B1", detail: "b1" });
+		await m.beforeStart(wakeFrom(b, m.config.instance_id));
+		await m.complete({ status: "success", summary: "M1", detail: "m1" });
+		await r.beforeStart(wakeFrom(m, r.config.instance_id));
+		await r.complete({ status: "success", summary: "Reject 1", detail: "rej1", outputs: { verdict: "changes_requested" } });
+
+		// Middle exits while parked before builder delivers iteration 2.
+		markReadyExited(dir, m.config.instance_id);
+		await b.beforeStart(wakeFrom(r, b.config.instance_id));
+		await b.complete({ status: "success", summary: "B2", detail: "b2" });
+		assert.ok(existsSync(handoffOfferPath(dir, `${m.config.instance_id}.2`, b.config.instance_id)));
+
+		assert.equal((await advanceModelLadders(manifest)).committed, 1);
+		const rec = readNodeSuccessions(dir, manifest.task_id, m.config.instance_id)[0]!;
+		assert.equal(rec.successor_attempt_id, `${rec.successor_instance_id}.2`);
+		assert.equal(rec.successor_model, "test-provider/strong");
+		await f.service.statusWithCleanup(manifest.task_id);
+
+		const m2 = worker(rec.successor_instance_id, "strong");
+		await m2.start();
+		const m2Start = await m2.beforeStart(successionWake(dir, manifest.token, m.config.instance_id, rec.successor_attempt_id, rec));
+		assert.match(m2Start?.message?.content ?? "", /B2/);
+		await m2.complete({ status: "success", summary: "M2", detail: "m2" });
+		await r.beforeStart(wakeFrom(m2, r.config.instance_id));
+		await r.complete({ status: "success", summary: "Approve 2", detail: "ok", outputs: { verdict: "approve" } });
+		const final = await f.service.statusWithCleanup(manifest.task_id);
+		assert.deepEqual(final.worker_errors, []);
+		assert.deepEqual(final.agents.map(n => [n.node_id, n.execution]), [["build", "succeeded"], ["middle", "succeeded"], ["review", "succeeded"]]);
+	});
+
+	// (b) Parked reviewer exits before iteration 2.
+	await t.test("parked reviewer exits before iteration 2", async t => {
+		const f = serviceFixture(t, ["helper"]);
+		writePersona(f.cwd, "builder", ["model: test-provider/helper"]);
+		writePersona(f.cwd, "climber", ["models: test-provider/cheap, test-provider/strong"]);
+		const manifest = await f.service.generate({
+			topology: "graph", task: "Parked reviewer exits", project_cwd: f.cwd,
+			agents: [
+				{ node_id: "build", persona: "builder", sub_task: "Build" },
+				{ node_id: "review", persona: "climber", depends_on: ["build"], sub_task: "Review", decision: { on_reject: "build", max_revisions: 1 } },
+			],
+		}, model);
+		const [be, re] = manifest.pane_manifest;
+		const dir = manifest.session_dir;
+		const worker = (id: string, modelId: string) => workerFromConfig(t, join(dir, `${id}.config.json`), makeModelOverrides(`test-provider/${modelId}`));
+		const b = worker(be!.instance_id, "helper");
+		const r = worker(re!.instance_id, "cheap");
+		for (const w of [b, r]) await w.start();
+
+		await b.beforeStart();
+		await b.complete({ status: "success", summary: "B1", detail: "b1" });
+		await r.beforeStart(wakeFrom(b, r.config.instance_id));
+		await r.complete({ status: "success", summary: "Reject 1", detail: "rej1", outputs: { verdict: "changes_requested" } });
+
+		// Reviewer exits while parked.
+		markReadyExited(dir, r.config.instance_id);
+		await b.beforeStart(wakeFrom(r, b.config.instance_id));
+		await b.complete({ status: "success", summary: "B2", detail: "b2" });
+		assert.ok(existsSync(handoffOfferPath(dir, `${r.config.instance_id}.2`, b.config.instance_id)));
+
+		assert.equal((await advanceModelLadders(manifest)).committed, 1);
+		const rec = readNodeSuccessions(dir, manifest.task_id, r.config.instance_id)[0]!;
+		assert.equal(rec.successor_attempt_id, `${rec.successor_instance_id}.2`);
+		assert.equal(rec.successor_model, "test-provider/strong");
+		await f.service.statusWithCleanup(manifest.task_id);
+
+		const r2 = worker(rec.successor_instance_id, "strong");
+		await r2.start();
+		const r2Start = await r2.beforeStart(successionWake(dir, manifest.token, r.config.instance_id, rec.successor_attempt_id, rec));
+		assert.match(r2Start?.message?.content ?? "", /B2/);
+		await r2.complete({ status: "success", summary: "Approve 2", detail: "ok", outputs: { verdict: "approve" } });
+		const final = await f.service.statusWithCleanup(manifest.task_id);
+		assert.deepEqual(final.worker_errors, []);
+		assert.deepEqual(final.agents.map(n => [n.node_id, n.execution]), [["build", "succeeded"], ["review", "succeeded"]]);
+	});
+
+	// (c) Finding 2: Parked reviewer exits before the fallback iteration 3.
+	await t.test("Finding 2: parked reviewer exits before fallback pass is replaced for fallback iteration", async t => {
+		const f = serviceFixture(t, ["helper"]);
+		writePersona(f.cwd, "builder", ["model: test-provider/helper"]);
+		writePersona(f.cwd, "stronger", ["model: test-provider/top"]);
+		writePersona(f.cwd, "climber", ["models: test-provider/cheap, test-provider/strong, test-provider/top"]);
+		const manifest = await f.service.generate({
+			topology: "graph", task: "Parked reviewer exits before fallback", project_cwd: f.cwd,
+			agents: [
+				{ node_id: "build", persona: "builder", sub_task: "Build" },
+				{
+					node_id: "review", persona: "climber", depends_on: ["build"], sub_task: "Review",
+					decision: { on_reject: "build", max_revisions: 1, structured_review: true, fallback: { persona: "stronger" } },
+				},
+				{ node_id: "after", persona: "builder", depends_on: ["review"], sub_task: "Follow up" },
+			],
+		}, model);
+		const [be, re, ae] = manifest.pane_manifest;
+		const dir = manifest.session_dir;
+		const loop = manifest.review_plan!.loops[0]!;
+		const worker = (id: string, modelId: string) => workerFromConfig(t, join(dir, `${id}.config.json`), makeModelOverrides(`test-provider/${modelId}`));
+		const b = worker(be!.instance_id, "helper");
+		const r = worker(re!.instance_id, "cheap");
+		const a = worker(ae!.instance_id, "helper");
+		for (const w of [b, r, a]) await w.start();
+
+		await b.beforeStart();
+		await b.complete({ status: "success", summary: "B1", detail: "b1" });
+		await r.beforeStart(wakeFrom(b, r.config.instance_id));
+		await r.complete({ status: "success", summary: "Reject 1", detail: "r1", outputs: reviewRejectOutputs("changes_requested", true) });
+		await b.beforeStart(wakeFrom(r, b.config.instance_id));
+		await b.complete({ status: "success", summary: "B2", detail: "b2" });
+		await r.beforeStart(wakeFrom(b, r.config.instance_id));
+		await r.complete({ status: "success", summary: "Reject 2 at limit", detail: "r2", outputs: reviewRejectOutputs("changes_requested", true) });
+
+		// Reviewer parks, then its process exits BEFORE fallback finishes.
+		markReadyExited(dir, r.config.instance_id);
+		markReadyExited(dir, b.config.instance_id);
+		await f.service.statusWithCleanup(manifest.task_id);
+		const esc = readEscalation(dir, manifest.task_id, loop)!;
+		assert.equal(esc.phase, "launching");
+
+		const fb = worker(esc.fallback_instance_id, "top");
+		await fb.start();
+		const fbOffer = readJson<{ handoff_id: string; input_digest: string }>(handoffOfferPath(dir, `${esc.fallback_instance_id}.3`, loop.reviewer));
+		await fb.beforeStart({
+			systemPrompt: "BASE",
+			messageType: "custom",
+			message: {
+				customType: "bootstrap-pane-wake",
+				content: [
+					`bootstrap-handoff:${manifest.token}:${loop.reviewer}`,
+					`handoff-id: ${fbOffer.handoff_id}`,
+					`input-digest: ${fbOffer.input_digest}`,
+				].join("\n"),
+			},
+		});
+		await fb.complete({ status: "success", summary: "Fallback fixed it", detail: "fb3" });
+		assert.ok(existsSync(handoffOfferPath(dir, `${r.config.instance_id}.3`, esc.fallback_instance_id)));
+
+		const collected = collectLadderAttempts({
+			sessionDir: dir, runId: manifest.task_id, nodeId: re!.node_id, personaName: re!.persona_name,
+			rootInstanceId: re!.instance_id, ladder: re!.model_ladder!, hasReviewPlan: true,
+			reviewPlan: manifest.review_plan, version: manifest.version,
+		});
+		assert.equal(collected.attempts.length, 3);
+		assert.equal(collected.attempts[2]!.attempt, 3);
+		assert.equal(collected.attempts[2]!.outcome, "unsuccessful");
+
+		assert.equal((await advanceModelLadders(manifest)).committed, 1);
+		const rec = readNodeSuccessions(dir, manifest.task_id, r.config.instance_id)[0]!;
+		assert.equal(rec.successor_attempt_id, `${rec.successor_instance_id}.3`);
+		assert.equal(rec.successor_model, "test-provider/strong");
+		await f.service.statusWithCleanup(manifest.task_id);
+
+		const r2 = worker(rec.successor_instance_id, "strong");
+		await r2.start();
+		const r2Start = await r2.beforeStart(successionWake(dir, manifest.token, r.config.instance_id, rec.successor_attempt_id, rec));
+		assert.match(r2Start?.message?.content ?? "", /Fallback fixed it/);
+		await r2.complete({ status: "success", summary: "Approved fallback", detail: "ok", outputs: { verdict: "approve", findings: [] } });
+		await a.beforeStart(wakeFrom(r2, a.config.instance_id));
+		await a.complete({ status: "success", summary: "After done", detail: "done" });
+
+		const final = await f.service.statusWithCleanup(manifest.task_id);
+		assert.deepEqual(final.worker_errors, []);
+		assert.deepEqual(final.agents.map(n => [n.node_id, n.execution]), [
+			["build", "succeeded"],
+			["review", "succeeded"],
+			["after", "succeeded"],
+		]);
+	});
+});
+
+test("T09 r1 Finding 3: cancelling an unrelated peer never blocks dependents of non-final ladder predecessors", async t => {
+	// (a) middle (ladder) fails try 1 -> cancel peer -> middle climbs and loop succeeds.
+	await t.test("middle ladder awaiting retry is unaffected by cancelling unrelated peer", async t => {
+		const f = serviceFixture(t, ["helper"]);
+		writePersona(f.cwd, "builder", ["model: test-provider/helper"]);
+		writePersona(f.cwd, "climber", ["models: test-provider/cheap, test-provider/strong, test-provider/top"]);
+		const manifest = await f.service.generate({
+			topology: "graph", task: "Cancel peer during middle climb", project_cwd: f.cwd,
+			agents: [
+				{ node_id: "build", persona: "builder", sub_task: "Build" },
+				{ node_id: "middle", persona: "climber", depends_on: ["build"], sub_task: "Check" },
+				{ node_id: "review", persona: "climber", depends_on: ["middle"], sub_task: "Review", decision: { on_reject: "build", max_revisions: 1 } },
+				{ node_id: "after", persona: "builder", depends_on: ["review"], sub_task: "After" },
+				{ node_id: "peer", persona: "builder", sub_task: "Peer" },
+			],
+		}, model);
+		const [be, me, re, ae, pe] = manifest.pane_manifest;
+		const dir = manifest.session_dir;
+		const loop = manifest.review_plan!.loops[0]!;
+		const worker = (id: string, modelId: string) => workerFromConfig(t, join(dir, `${id}.config.json`), makeModelOverrides(`test-provider/${modelId}`));
+		const b = worker(be!.instance_id, "helper");
+		const m = worker(me!.instance_id, "cheap");
+		const r = worker(re!.instance_id, "cheap");
+		const a = worker(ae!.instance_id, "helper");
+		const p = worker(pe!.instance_id, "helper");
+		for (const w of [b, m, r, a, p]) await w.start();
+
+		await b.beforeStart();
+		await b.complete({ status: "success", summary: "B1", detail: "b1" });
+		await m.beforeStart(wakeFrom(b, m.config.instance_id));
+		await m.complete({ status: "failure", summary: "Middle failed try 1", detail: "err" });
+		markReadyExited(dir, m.config.instance_id);
+
+		// Cancel ONLY peer BEFORE dispatcher commits middle's replacement!
+		await f.service.cancel(manifest.task_id, { agents: ["peer"], reason: "stop peer" });
+		assert.equal(readFinalization(dir, manifest.task_id, loop, loop.reviewer), undefined, "loop must stay open");
+		assert.equal(existsSync(dispositionPath(dir, `${re!.instance_id}.1`)), false, "review must not be blocked");
+		assert.equal(existsSync(dispositionPath(dir, `${ae!.instance_id}.1`)), false, "after must not be blocked");
+
+		assert.equal((await advanceModelLadders(manifest)).committed, 1);
+		const rec = readNodeSuccessions(dir, manifest.task_id, m.config.instance_id)[0]!;
+		await f.service.statusWithCleanup(manifest.task_id);
+		const recAfter = readNodeSuccessions(dir, manifest.task_id, m.config.instance_id)[0]!;
+		assert.equal(existsSync(join(dir, `${rec.successor_instance_id}.config.json`)), true, `succession=${JSON.stringify(recAfter)} final=${JSON.stringify(readFinalization(dir, manifest.task_id, loop, loop.reviewer))}`);
+		const m2 = worker(rec.successor_instance_id, "strong");
+		await m2.start();
+		await m2.beforeStart(successionWake(dir, manifest.token, m.config.instance_id, rec.successor_attempt_id, rec));
+		await m2.complete({ status: "success", summary: "M1 ok", detail: "ok" });
+		await r.beforeStart(wakeFrom(m2, r.config.instance_id));
+		await r.complete({ status: "success", summary: "Approve", detail: "ok", outputs: { verdict: "approve" } });
+		await a.beforeStart(wakeFrom(r, a.config.instance_id));
+		await a.complete({ status: "success", summary: "After done", detail: "done" });
+
+		const final = await f.service.statusWithCleanup(manifest.task_id);
+		assert.deepEqual(final.worker_errors, []);
+		assert.equal(final.agents.find(n => n.node_id === "middle")?.execution, "succeeded");
+		assert.equal(final.agents.find(n => n.node_id === "review")?.execution, "succeeded");
+		assert.equal(final.agents.find(n => n.node_id === "after")?.execution, "succeeded");
+		assert.equal(final.agents.find(n => n.node_id === "peer")?.execution, "cancelled");
+	});
+
+	// (b) reviewer (ladder) fails try 1 -> cancel peer -> after is NOT blocked, reviewer climbs and approves, after succeeds.
+	await t.test("reviewer ladder awaiting retry does not block after when unrelated peer is cancelled", async t => {
+		const f = serviceFixture(t, ["helper"]);
+		writePersona(f.cwd, "builder", ["model: test-provider/helper"]);
+		writePersona(f.cwd, "climber", ["models: test-provider/cheap, test-provider/strong, test-provider/top"]);
+		const manifest = await f.service.generate({
+			topology: "graph", task: "Cancel peer during review climb", project_cwd: f.cwd,
+			agents: [
+				{ node_id: "build", persona: "builder", sub_task: "Build" },
+				{ node_id: "review", persona: "climber", depends_on: ["build"], sub_task: "Review", decision: { on_reject: "build", max_revisions: 1 } },
+				{ node_id: "after", persona: "builder", depends_on: ["review"], sub_task: "After" },
+				{ node_id: "peer", persona: "builder", sub_task: "Peer" },
+			],
+		}, model);
+		const [be, re, ae, pe] = manifest.pane_manifest;
+		const dir = manifest.session_dir;
+		const worker = (id: string, modelId: string) => workerFromConfig(t, join(dir, `${id}.config.json`), makeModelOverrides(`test-provider/${modelId}`));
+		const b = worker(be!.instance_id, "helper");
+		const r = worker(re!.instance_id, "cheap");
+		const a = worker(ae!.instance_id, "helper");
+		const p = worker(pe!.instance_id, "helper");
+		for (const w of [b, r, a, p]) await w.start();
+
+		await b.beforeStart();
+		await b.complete({ status: "success", summary: "B1", detail: "b1" });
+		await r.beforeStart(wakeFrom(b, r.config.instance_id));
+		await r.complete({ status: "failure", summary: "Review failed try 1", detail: "err" });
+		markReadyExited(dir, r.config.instance_id);
+
+		await f.service.cancel(manifest.task_id, { agents: ["peer"], reason: "stop peer" });
+		assert.equal(existsSync(dispositionPath(dir, `${ae!.instance_id}.1`)), false, "after must not be blocked");
+
+		assert.equal((await advanceModelLadders(manifest)).committed, 1);
+		const rec = readNodeSuccessions(dir, manifest.task_id, r.config.instance_id)[0]!;
+		await f.service.statusWithCleanup(manifest.task_id);
+		const r2 = worker(rec.successor_instance_id, "strong");
+		await r2.start();
+		await r2.beforeStart(successionWake(dir, manifest.token, r.config.instance_id, rec.successor_attempt_id, rec));
+		await r2.complete({ status: "success", summary: "Approve", detail: "ok", outputs: { verdict: "approve" } });
+		await a.beforeStart(wakeFrom(r2, a.config.instance_id));
+		await a.complete({ status: "success", summary: "After done", detail: "done" });
+
+		const final = await f.service.statusWithCleanup(manifest.task_id);
+		assert.deepEqual(final.worker_errors, []);
+		assert.equal(final.agents.find(n => n.node_id === "review")?.execution, "succeeded");
+		assert.equal(final.agents.find(n => n.node_id === "after")?.execution, "succeeded");
+		assert.equal(final.agents.find(n => n.node_id === "peer")?.execution, "cancelled");
+	});
+
+	// (c) ladder builder fails try 1 -> cancel peer -> review and after are NOT blocked, builder climbs and succeeds.
+	await t.test("ladder builder awaiting retry does not block loop when unrelated peer is cancelled", async t => {
+		const f = serviceFixture(t, ["helper"]);
+		writePersona(f.cwd, "builder", ["model: test-provider/helper"]);
+		writePersona(f.cwd, "climber", ["models: test-provider/cheap, test-provider/strong"]);
+		const manifest = await f.service.generate({
+			topology: "graph", task: "Cancel peer during builder climb", project_cwd: f.cwd,
+			agents: [
+				{ node_id: "build", persona: "climber", sub_task: "Build" },
+				{ node_id: "review", persona: "builder", depends_on: ["build"], sub_task: "Review", decision: { on_reject: "build" } },
+				{ node_id: "after", persona: "builder", depends_on: ["review"], sub_task: "After" },
+				{ node_id: "peer", persona: "builder", sub_task: "Peer" },
+			],
+		}, model);
+		const [be, re, ae, pe] = manifest.pane_manifest;
+		const dir = manifest.session_dir;
+		const loop = manifest.review_plan!.loops[0]!;
+		const worker = (id: string, modelId: string) => workerFromConfig(t, join(dir, `${id}.config.json`), makeModelOverrides(`test-provider/${modelId}`));
+		const b = worker(be!.instance_id, "cheap");
+		const r = worker(re!.instance_id, "helper");
+		const a = worker(ae!.instance_id, "helper");
+		const p = worker(pe!.instance_id, "helper");
+		for (const w of [b, r, a, p]) await w.start();
+
+		await b.beforeStart();
+		await b.complete({ status: "failure", summary: "Build failed try 1", detail: "err" });
+		markReadyExited(dir, b.config.instance_id);
+
+		await f.service.cancel(manifest.task_id, { agents: ["peer"], reason: "stop peer" });
+		assert.equal(readFinalization(dir, manifest.task_id, loop, loop.reviewer), undefined);
+		assert.equal(existsSync(dispositionPath(dir, `${re!.instance_id}.1`)), false);
+		assert.equal(existsSync(dispositionPath(dir, `${ae!.instance_id}.1`)), false);
+
+		assert.equal((await advanceModelLadders(manifest)).committed, 1);
+		const rec = readNodeSuccessions(dir, manifest.task_id, b.config.instance_id)[0]!;
+		await f.service.statusWithCleanup(manifest.task_id);
+		const b2 = worker(rec.successor_instance_id, "strong");
+		await b2.start();
+		await b2.beforeStart(successionWake(dir, manifest.token, b.config.instance_id, rec.successor_attempt_id, rec));
+		await b2.complete({ status: "success", summary: "Build 2 ok", detail: "ok" });
+		await r.beforeStart(wakeFrom(b2, r.config.instance_id));
+		await r.complete({ status: "success", summary: "Approve", detail: "ok", outputs: { verdict: "approve" } });
+		await a.beforeStart(wakeFrom(r, a.config.instance_id));
+		await a.complete({ status: "success", summary: "After done", detail: "done" });
+
+		const final = await f.service.statusWithCleanup(manifest.task_id);
+		assert.deepEqual(final.worker_errors, []);
+		assert.equal(final.agents.find(n => n.node_id === "build")?.execution, "succeeded");
+		assert.equal(final.agents.find(n => n.node_id === "review")?.execution, "succeeded");
+		assert.equal(final.agents.find(n => n.node_id === "after")?.execution, "succeeded");
+	});
+
+	// (d) ladder node outside a loop: both while awaiting retry AND after rung-2 succeeded before dependent claims.
+	await t.test("ladder node outside loop does not block dependent on unrelated peer cancel", async t => {
+		const f = serviceFixture(t, ["helper"]);
+		writePersona(f.cwd, "plain", ["model: test-provider/helper"]);
+		writePersona(f.cwd, "climber", ["models: test-provider/cheap, test-provider/strong"]);
+		const manifest = await f.service.generate({
+			topology: "graph", task: "Cancel peer with non-loop ladder", project_cwd: f.cwd,
+			agents: [
+				{ node_id: "first", persona: "climber", sub_task: "First" },
+				{ node_id: "second", persona: "plain", depends_on: ["first"], sub_task: "Second" },
+				{ node_id: "peer1", persona: "plain", sub_task: "Peer 1" },
+				{ node_id: "peer2", persona: "plain", sub_task: "Peer 2" },
+			],
+		}, model);
+		const [fe, se, p1e, p2e] = manifest.pane_manifest;
+		const dir = manifest.session_dir;
+		const worker = (id: string, modelId: string) => workerFromConfig(t, join(dir, `${id}.config.json`), makeModelOverrides(`test-provider/${modelId}`));
+		const w1 = worker(fe!.instance_id, "cheap");
+		const w2 = worker(se!.instance_id, "helper");
+		const p1 = worker(p1e!.instance_id, "helper");
+		const p2 = worker(p2e!.instance_id, "helper");
+		for (const w of [w1, w2, p1, p2]) await w.start();
+
+		await w1.beforeStart();
+		await w1.complete({ status: "failure", summary: "First failed try 1", detail: "err" });
+		markReadyExited(dir, w1.config.instance_id);
+
+		// Cancel peer1 while first is awaiting climb.
+		await f.service.cancel(manifest.task_id, { agents: ["peer1"], reason: "stop peer1" });
+		assert.equal(existsSync(dispositionPath(dir, se!.instance_id)), false, "second must not be blocked while first climbs");
+
+		assert.equal((await advanceModelLadders(manifest)).committed, 1);
+		const rec = readNodeSuccessions(dir, manifest.task_id, w1.config.instance_id)[0]!;
+		await f.service.statusWithCleanup(manifest.task_id);
+		const w1s2 = worker(rec.successor_instance_id, "strong");
+		await w1s2.start();
+		await w1s2.beforeStart(successionWake(dir, manifest.token, w1.config.instance_id, rec.successor_attempt_id, rec, false));
+		await w1s2.complete({ status: "success", summary: "First rung 2 ok", detail: "ok" });
+
+		// Cancel peer2 AFTER rung 2 succeeded (ladder-final exists) but BEFORE second claims — must read speaking s2, not root failure!
+		await f.service.cancel(manifest.task_id, { agents: ["peer2"], reason: "stop peer2" });
+		assert.equal(existsSync(dispositionPath(dir, se!.instance_id)), false, "second must not be blocked from root failure after rung 2 succeeded");
+
+		await w2.beforeStart(wakeFrom(w1s2, w2.config.instance_id));
+		await w2.complete({ status: "success", summary: "Second ok", detail: "ok" });
+		const final = await f.service.statusWithCleanup(manifest.task_id);
+		assert.deepEqual(final.worker_errors, []);
+		assert.equal(final.agents.find(n => n.node_id === "first")?.execution, "succeeded");
+		assert.equal(final.agents.find(n => n.node_id === "second")?.execution, "succeeded");
+	});
+});
+
+test("T09 r1 Finding 5: cancelling reviewer or run after replaced reviewer rejects reports cancelled, not failed", async t => {
+	for (const scope of ["node", "run"] as const) {
+		await t.test(`cancel ${scope} after replacement reviewer rejects`, async t => {
+			const f = serviceFixture(t, ["helper"]);
+			writePersona(f.cwd, "builder", ["model: test-provider/helper"]);
+			writePersona(f.cwd, "climber", ["models: test-provider/cheap, test-provider/strong"]);
+			const manifest = await f.service.generate({
+				topology: "graph", task: `Cancel ${scope} after replaced reject`, project_cwd: f.cwd,
+				agents: [
+					{ node_id: "build", persona: "builder", sub_task: "Build" },
+					{ node_id: "review", persona: "climber", depends_on: ["build"], sub_task: "Review", decision: { on_reject: "build", max_revisions: 2 } },
+					{ node_id: "after", persona: "builder", depends_on: ["review"], sub_task: "After" },
+				],
+			}, model);
+			const [be, re, ae] = manifest.pane_manifest;
+			const dir = manifest.session_dir;
+			const worker = (id: string, modelId: string) => workerFromConfig(t, join(dir, `${id}.config.json`), makeModelOverrides(`test-provider/${modelId}`));
+			const b = worker(be!.instance_id, "helper");
+			const r = worker(re!.instance_id, "cheap");
+			const a = worker(ae!.instance_id, "helper");
+			for (const w of [b, r, a]) await w.start();
+
+			await b.beforeStart();
+			await b.complete({ status: "success", summary: "B1", detail: "b1" });
+			await r.beforeStart(wakeFrom(b, r.config.instance_id));
+			await r.complete({ status: "failure", summary: "R1 fail", detail: "err" });
+			markReadyExited(dir, r.config.instance_id);
+			assert.equal((await advanceModelLadders(manifest)).committed, 1);
+			const rec = readNodeSuccessions(dir, manifest.task_id, r.config.instance_id)[0]!;
+			await f.service.statusWithCleanup(manifest.task_id);
+
+			const r2 = worker(rec.successor_instance_id, "strong");
+			await r2.start();
+			await r2.beforeStart(successionWake(dir, manifest.token, r.config.instance_id, rec.successor_attempt_id, rec));
+			await r2.complete({ status: "success", summary: "Reject 1", detail: "rej1", outputs: { verdict: "changes_requested" } });
+
+			// Cancel before builder claims iteration 2.
+			const cancelRes = await f.service.cancel(
+				manifest.task_id,
+				scope === "node" ? { agents: ["review"], reason: "op" } : { reason: "op" },
+			);
+			assert.ok(cancelRes.cancelled.includes("review"), `expected review in cancelled: ${JSON.stringify(cancelRes)}`);
+			assert.ok(!cancelRes.already_completed.includes("review"), `review must not be already_completed: ${JSON.stringify(cancelRes)}`);
+
+			const st = await f.service.statusWithCleanup(manifest.task_id);
+			assert.deepEqual(st.worker_errors, []);
+			const revAgent = st.agents.find(n => n.node_id === "review");
+			assert.equal(revAgent?.execution, "cancelled");
+			assert.equal(revAgent?.execution_reason, "op");
+		});
+	}
+});
+
+test("T09 r1 Finding 6: guards prevent member replacement from launching or claiming after loop finalization", async t => {
+	// (a) Loop finalized after succession is committed but BEFORE launch (memberLoopClosed in succession.ts).
+	await t.test("loop finalized before replacement launch aborts succession without launching", async t => {
+		const f = serviceFixture(t, ["helper"]);
+		writePersona(f.cwd, "builder", ["model: test-provider/helper"]);
+		writePersona(f.cwd, "climber", ["models: test-provider/cheap, test-provider/strong"]);
+		const manifest = await f.service.generate({
+			topology: "graph", task: "Guard before launch", project_cwd: f.cwd,
+			agents: [
+				{ node_id: "build", persona: "builder", sub_task: "Build" },
+				{ node_id: "review", persona: "climber", depends_on: ["build"], sub_task: "Review", decision: { on_reject: "build", max_revisions: 1 } },
+			],
+		}, model);
+		const [be, re] = manifest.pane_manifest;
+		const dir = manifest.session_dir;
+		const loop = manifest.review_plan!.loops[0]!;
+		const worker = (id: string, modelId: string) => workerFromConfig(t, join(dir, `${id}.config.json`), makeModelOverrides(`test-provider/${modelId}`));
+		const b = worker(be!.instance_id, "helper");
+		const r = worker(re!.instance_id, "cheap");
+		for (const w of [b, r]) await w.start();
+
+		await b.beforeStart();
+		await b.complete({ status: "success", summary: "B1", detail: "b1" });
+		await r.beforeStart(wakeFrom(b, r.config.instance_id));
+		await r.complete({ status: "failure", summary: "R1 fail", detail: "err" });
+		markReadyExited(dir, r.config.instance_id);
+
+		// Commit succession, then close the loop BEFORE driveSuccession launches the replacement.
+		assert.equal((await advanceModelLadders(manifest)).committed, 1);
+		const committedRec = readNodeSuccessions(dir, manifest.task_id, r.config.instance_id)[0]!;
+		assert.equal(committedRec.phase, "committed");
+		settleReviewFailure(
+			{
+				session_dir: dir, task_id: manifest.task_id, review_plan: manifest.review_plan,
+				instance_id: r.config.instance_id, node_id: r.config.node_id, attempt_id: `${r.config.instance_id}.1`,
+				roster: manifest.pane_manifest,
+			},
+			{ state: "failed", reason: "Loop closed before replacement launch", causes: [] },
+			undefined,
+			{ terminalReviewerLadder: true },
+		);
+		assert.ok(readFinalization(dir, manifest.task_id, loop, loop.reviewer), "loop must be finalized before launch");
+
+		await f.service.statusWithCleanup(manifest.task_id);
+		const afterRec = readNodeSuccessions(dir, manifest.task_id, r.config.instance_id)[0]!;
+		assert.equal(afterRec.phase, "failed");
+		assert.match(afterRec.error ?? "", /finalized before replacement launch/i);
+		assert.equal(existsSync(join(dir, `${committedRec.successor_instance_id}.config.json`)), false, "must not launch replacement once loop is finalized");
+	});
+
+	// (b) Loop finalized after launch but BEFORE replacement claims succession offer (claimLoopMemberSuccession in review-loop.ts).
+	await t.test("loop finalized before replacement claim refuses admission without claiming", async t => {
+		const f = serviceFixture(t, ["helper"]);
+		writePersona(f.cwd, "builder", ["model: test-provider/helper"]);
+		writePersona(f.cwd, "climber", ["models: test-provider/cheap, test-provider/strong"]);
+		const manifest = await f.service.generate({
+			topology: "graph", task: "Guard before claim", project_cwd: f.cwd,
+			agents: [
+				{ node_id: "build", persona: "builder", sub_task: "Build" },
+				{ node_id: "review", persona: "climber", depends_on: ["build"], sub_task: "Review", decision: { on_reject: "build", max_revisions: 1 } },
+			],
+		}, model);
+		const [be, re] = manifest.pane_manifest;
+		const dir = manifest.session_dir;
+		const loop = manifest.review_plan!.loops[0]!;
+		const worker = (id: string, modelId: string) => workerFromConfig(t, join(dir, `${id}.config.json`), makeModelOverrides(`test-provider/${modelId}`));
+		const b = worker(be!.instance_id, "helper");
+		const r = worker(re!.instance_id, "cheap");
+		for (const w of [b, r]) await w.start();
+
+		await b.beforeStart();
+		await b.complete({ status: "success", summary: "B1", detail: "b1" });
+		await r.beforeStart(wakeFrom(b, r.config.instance_id));
+		await r.complete({ status: "failure", summary: "R1 fail", detail: "err" });
+		markReadyExited(dir, r.config.instance_id);
+
+		assert.equal((await advanceModelLadders(manifest)).committed, 1);
+		const rec = readNodeSuccessions(dir, manifest.task_id, r.config.instance_id)[0]!;
+		await f.service.statusWithCleanup(manifest.task_id);
+
+		const r2 = worker(rec.successor_instance_id, "strong");
+		await r2.start();
+		// Finalize loop AFTER launch/start, BEFORE replacement claims succession offer.
+		settleReviewFailure(
+			{
+				session_dir: dir, task_id: manifest.task_id, review_plan: manifest.review_plan,
+				instance_id: r.config.instance_id, node_id: r.config.node_id, attempt_id: `${r.config.instance_id}.1`,
+				roster: manifest.pane_manifest,
+			},
+			{ state: "failed", reason: "Loop closed before replacement claim", causes: [] },
+			undefined,
+			{ terminalReviewerLadder: true },
+		);
+		assert.ok(readFinalization(dir, manifest.task_id, loop, loop.reviewer), "loop must be finalized before claim");
+
+		const wakeRes = await r2.beforeStart(successionWake(dir, manifest.token, r.config.instance_id, rec.successor_attempt_id, rec));
+		assert.equal(wakeRes, undefined, "replacement must abort and not start work");
+		assert.equal(existsSync(handoffClaimPath(dir, rec.successor_attempt_id, r.config.instance_id)), false, "must not claim succession offer on finalized loop");
+		const errFile = join(dir, `${rec.successor_attempt_id}.error.json`);
+		assert.ok(existsSync(errFile), "failed admission must be recorded");
+		assert.match(String(readJson<{ error?: unknown }>(errFile).error ?? ""), /finalized/i);
+	});
+});
+
+test("T09 r1 Finding 8: dead-member check reads memberId ladder-final record, not loop.target", async t => {
+	const f = serviceFixture(t, ["helper"]);
+	writePersona(f.cwd, "builder", ["model: test-provider/helper"]);
+	writePersona(f.cwd, "climber", ["models: test-provider/cheap, test-provider/strong"]);
+	const manifest = await f.service.generate({
+		topology: "graph", task: "Dead member ladder-final lookup", project_cwd: f.cwd,
+		agents: [
+			{ node_id: "build", persona: "builder", sub_task: "Build" },
+			{ node_id: "middle", persona: "climber", depends_on: ["build"], sub_task: "Check" },
+			{ node_id: "review", persona: "builder", depends_on: ["middle"], sub_task: "Review", decision: { on_reject: "build", max_revisions: 1 } },
+		],
+	}, model);
+	const [be, me, re] = manifest.pane_manifest;
+	const dir = manifest.session_dir;
+	const worker = (id: string, modelId: string) => workerFromConfig(t, join(dir, `${id}.config.json`), makeModelOverrides(`test-provider/${modelId}`));
+	const b = worker(be!.instance_id, "helper");
+	const m = worker(me!.instance_id, "cheap");
+	const r = worker(re!.instance_id, "helper");
+	for (const w of [b, m, r]) await w.start();
+
+	await b.beforeStart();
+	await b.complete({ status: "success", summary: "B1", detail: "b1" });
+	await m.beforeStart(wakeFrom(b, m.config.instance_id));
+	await m.complete({ status: "success", summary: "M1", detail: "m1" });
+	await r.beforeStart(wakeFrom(m, r.config.instance_id));
+	await r.complete({ status: "success", summary: "Reject 1", detail: "rej1", outputs: { verdict: "changes_requested" } });
+
+	// Write middle's own non-cancelled ladder-final record (plain builder has none) and mark middle exited while parked.
+	atomicJson(join(dir, `${me!.instance_id}.ladder-final.json`), {
+		version: 1, run_id: manifest.task_id, node_id: me!.node_id, root_instance_id: me!.instance_id,
+		final_outcome: "success", last_attempt: 1, last_instance_id: me!.instance_id, last_attempt_id: `${me!.instance_id}.1`,
+		last_key: `${me!.instance_id}.1`, last_model: "test-provider/cheap", last_rung_index: 0, last_try_in_rung: 1,
+		reason: "M1", finalized_at: new Date().toISOString(),
+	});
+	markReadyExited(dir, m.config.instance_id);
+
+	const st = f.service.status(manifest.task_id);
+	const revState = st.agents.find(n => n.node_id === "review");
+	assert.equal(revState?.execution, "needs_attention");
+	assert.match(revState?.execution_reason ?? "", /Feedback edge to build is dead: parked agent middle exited/);
+});
+
+test("T09 r2 Finding 1: cancelling an unrelated peer after a ladder timeout never blocks dependents or settles the loop", async t => {
+	const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+	const triggerTimeout = async (dir: string, w: ReturnType<typeof workerFromConfig>, key: string) => {
+		const cancelFile = join(dir, `${w.config.instance_id}.cancel.json`);
+		const dispFile = dispositionPath(dir, key);
+		const deadline = Date.now() + 5000;
+		while (!existsSync(cancelFile) && !existsSync(dispFile) && Date.now() < deadline) {
+			await sleep(50);
+		}
+		await w.hooks.get("agent_settled")!({ aborted: true }, w.context);
+		assert.ok(existsSync(dispFile), `expected timeout disposition at ${dispFile}`);
+		const disp = readJson<{ state?: unknown; reason?: unknown }>(dispFile);
+		assert.equal(disp.state, "cancelled", JSON.stringify(disp));
+		assert.match(String(disp.reason ?? ""), /Task duration deadline exceeded/i);
+		await w.shutdown("quit");
+		markReadyExited(dir, w.config.instance_id);
+	};
+
+	// (a) middle node (ladder, 3 rungs) times out on try 1 -> cancel peer -> middle climbs and succeeds.
+	await t.test("middle ladder timeout is unaffected by cancelling unrelated peer", async t => {
+		const f = serviceFixture(t, ["helper"]);
+		writePersona(f.cwd, "builder", ["model: test-provider/helper"]);
+		writePersona(f.cwd, "climber", ["models: test-provider/cheap, test-provider/strong, test-provider/top"]);
+		const manifest = await f.service.generate({
+			topology: "graph", task: "Cancel peer during middle timeout climb", project_cwd: f.cwd,
+			task_timeout_ms: 250,
+			agents: [
+				{ node_id: "build", persona: "builder", sub_task: "Build" },
+				{ node_id: "middle", persona: "climber", depends_on: ["build"], sub_task: "Check" },
+				{ node_id: "review", persona: "climber", depends_on: ["middle"], sub_task: "Review", decision: { on_reject: "build", max_revisions: 1 } },
+				{ node_id: "after", persona: "builder", depends_on: ["review"], sub_task: "After" },
+				{ node_id: "peer", persona: "builder", sub_task: "Peer" },
+			],
+		}, model);
+		const [be, me, re, ae, pe] = manifest.pane_manifest;
+		const dir = manifest.session_dir;
+		const loop = manifest.review_plan!.loops[0]!;
+		const worker = (id: string, modelId: string) => workerFromConfig(t, join(dir, `${id}.config.json`), makeModelOverrides(`test-provider/${modelId}`));
+		const b = worker(be!.instance_id, "helper");
+		const m = worker(me!.instance_id, "cheap");
+		const r = worker(re!.instance_id, "cheap");
+		const a = worker(ae!.instance_id, "helper");
+		const p = worker(pe!.instance_id, "helper");
+		for (const w of [b, m, r, a, p]) await w.start();
+
+		await b.beforeStart();
+		await b.complete({ status: "success", summary: "B1", detail: "b1" });
+		await m.beforeStart(wakeFrom(b, m.config.instance_id));
+		await triggerTimeout(dir, m, `${me!.instance_id}.1`);
+
+		await f.service.cancel(manifest.task_id, { agents: ["peer"], reason: "stop peer" });
+		assert.equal(readFinalization(dir, manifest.task_id, loop, loop.reviewer), undefined, "loop must stay open after timeout");
+		assert.equal(existsSync(dispositionPath(dir, `${re!.instance_id}.1`)), false, "review must not be blocked after middle timeout");
+		assert.equal(existsSync(dispositionPath(dir, `${ae!.instance_id}.1`)), false, "after must not be blocked after middle timeout");
+
+		assert.equal((await advanceModelLadders(manifest)).committed, 1);
+		const rec = readNodeSuccessions(dir, manifest.task_id, m.config.instance_id)[0]!;
+		await f.service.statusWithCleanup(manifest.task_id);
+		const recAfter = readNodeSuccessions(dir, manifest.task_id, m.config.instance_id)[0]!;
+		assert.equal(existsSync(join(dir, `${rec.successor_instance_id}.config.json`)), true, `succession=${JSON.stringify(recAfter)} final=${JSON.stringify(readFinalization(dir, manifest.task_id, loop, loop.reviewer))}`);
+		const m2 = worker(rec.successor_instance_id, "strong");
+		await m2.start();
+		await m2.beforeStart(successionWake(dir, manifest.token, m.config.instance_id, rec.successor_attempt_id, rec));
+		await m2.complete({ status: "success", summary: "M1 ok", detail: "ok" });
+		await r.beforeStart(wakeFrom(m2, r.config.instance_id));
+		await r.complete({ status: "success", summary: "Approve", detail: "ok", outputs: { verdict: "approve" } });
+		await a.beforeStart(wakeFrom(r, a.config.instance_id));
+		await a.complete({ status: "success", summary: "After done", detail: "done" });
+
+		const final = await f.service.statusWithCleanup(manifest.task_id);
+		assert.deepEqual(final.worker_errors, []);
+		assert.equal(final.agents.find(n => n.node_id === "middle")?.execution, "succeeded");
+		assert.equal(final.agents.find(n => n.node_id === "review")?.execution, "succeeded");
+		assert.equal(final.agents.find(n => n.node_id === "after")?.execution, "succeeded");
+		assert.equal(final.agents.find(n => n.node_id === "peer")?.execution, "cancelled");
+	});
+
+	// (b) reviewer (ladder, 3 rungs) times out on try 1 -> cancel peer -> after is not blocked, reviewer climbs and approves.
+	await t.test("reviewer ladder timeout does not block after when unrelated peer is cancelled", async t => {
+		const f = serviceFixture(t, ["helper"]);
+		writePersona(f.cwd, "builder", ["model: test-provider/helper"]);
+		writePersona(f.cwd, "climber", ["models: test-provider/cheap, test-provider/strong, test-provider/top"]);
+		const manifest = await f.service.generate({
+			topology: "graph", task: "Cancel peer during review timeout climb", project_cwd: f.cwd,
+			task_timeout_ms: 250,
+			agents: [
+				{ node_id: "build", persona: "builder", sub_task: "Build" },
+				{ node_id: "review", persona: "climber", depends_on: ["build"], sub_task: "Review", decision: { on_reject: "build", max_revisions: 1 } },
+				{ node_id: "after", persona: "builder", depends_on: ["review"], sub_task: "After" },
+				{ node_id: "peer", persona: "builder", sub_task: "Peer" },
+			],
+		}, model);
+		const [be, re, ae, pe] = manifest.pane_manifest;
+		const dir = manifest.session_dir;
+		const worker = (id: string, modelId: string) => workerFromConfig(t, join(dir, `${id}.config.json`), makeModelOverrides(`test-provider/${modelId}`));
+		const b = worker(be!.instance_id, "helper");
+		const r = worker(re!.instance_id, "cheap");
+		const a = worker(ae!.instance_id, "helper");
+		const p = worker(pe!.instance_id, "helper");
+		for (const w of [b, r, a, p]) await w.start();
+
+		await b.beforeStart();
+		await b.complete({ status: "success", summary: "B1", detail: "b1" });
+		await r.beforeStart(wakeFrom(b, r.config.instance_id));
+		await triggerTimeout(dir, r, `${re!.instance_id}.1`);
+
+		await f.service.cancel(manifest.task_id, { agents: ["peer"], reason: "stop peer" });
+		assert.equal(existsSync(dispositionPath(dir, `${ae!.instance_id}.1`)), false, "after must not be blocked after reviewer timeout");
+
+		assert.equal((await advanceModelLadders(manifest)).committed, 1);
+		const rec = readNodeSuccessions(dir, manifest.task_id, r.config.instance_id)[0]!;
+		await f.service.statusWithCleanup(manifest.task_id);
+		const r2 = worker(rec.successor_instance_id, "strong");
+		await r2.start();
+		await r2.beforeStart(successionWake(dir, manifest.token, r.config.instance_id, rec.successor_attempt_id, rec));
+		await r2.complete({ status: "success", summary: "Approve", detail: "ok", outputs: { verdict: "approve" } });
+		await a.beforeStart(wakeFrom(r2, a.config.instance_id));
+		await a.complete({ status: "success", summary: "After done", detail: "done" });
+
+		const final = await f.service.statusWithCleanup(manifest.task_id);
+		assert.deepEqual(final.worker_errors, []);
+		assert.equal(final.agents.find(n => n.node_id === "review")?.execution, "succeeded");
+		assert.equal(final.agents.find(n => n.node_id === "after")?.execution, "succeeded");
+		assert.equal(final.agents.find(n => n.node_id === "peer")?.execution, "cancelled");
+	});
+
+	// (c) ladder node outside loops times out on try 1 -> cancel peer -> dependent is not blocked, ladder climbs and succeeds.
+	await t.test("ladder node outside loop timeout does not block dependent on unrelated peer cancel", async t => {
+		const f = serviceFixture(t, ["helper"]);
+		writePersona(f.cwd, "plain", ["model: test-provider/helper"]);
+		writePersona(f.cwd, "climber", ["models: test-provider/cheap, test-provider/strong"]);
+		const manifest = await f.service.generate({
+			topology: "graph", task: "Cancel peer during non-loop timeout climb", project_cwd: f.cwd,
+			task_timeout_ms: 250,
+			agents: [
+				{ node_id: "first", persona: "climber", sub_task: "First" },
+				{ node_id: "second", persona: "plain", depends_on: ["first"], sub_task: "Second" },
+				{ node_id: "peer", persona: "plain", sub_task: "Peer" },
+			],
+		}, model);
+		const [fe, se, pe] = manifest.pane_manifest;
+		const dir = manifest.session_dir;
+		const worker = (id: string, modelId: string) => workerFromConfig(t, join(dir, `${id}.config.json`), makeModelOverrides(`test-provider/${modelId}`));
+		const w1 = worker(fe!.instance_id, "cheap");
+		const w2 = worker(se!.instance_id, "helper");
+		const p = worker(pe!.instance_id, "helper");
+		for (const w of [w1, w2, p]) await w.start();
+
+		await w1.beforeStart();
+		await triggerTimeout(dir, w1, fe!.instance_id);
+
+		await f.service.cancel(manifest.task_id, { agents: ["peer"], reason: "stop peer" });
+		assert.equal(existsSync(dispositionPath(dir, se!.instance_id)), false, "second must not be blocked after first timeout");
+
+		assert.equal((await advanceModelLadders(manifest)).committed, 1);
+		const rec = readNodeSuccessions(dir, manifest.task_id, w1.config.instance_id)[0]!;
+		await f.service.statusWithCleanup(manifest.task_id);
+		const w1s2 = worker(rec.successor_instance_id, "strong");
+		await w1s2.start();
+		await w1s2.beforeStart(successionWake(dir, manifest.token, w1.config.instance_id, rec.successor_attempt_id, rec, false));
+		await w1s2.complete({ status: "success", summary: "First rung 2 ok", detail: "ok" });
+		await w2.beforeStart(wakeFrom(w1s2, w2.config.instance_id));
+		await w2.complete({ status: "success", summary: "Second ok", detail: "ok" });
+
+		const final = await f.service.statusWithCleanup(manifest.task_id);
+		assert.deepEqual(final.worker_errors, []);
+		assert.equal(final.agents.find(n => n.node_id === "first")?.execution, "succeeded");
+		assert.equal(final.agents.find(n => n.node_id === "second")?.execution, "succeeded");
+		assert.equal(final.agents.find(n => n.node_id === "peer")?.execution, "cancelled");
+	});
+});
+
+test("T09 r2 Finding 2: force-close after a replaced reviewer rejects closes the replacement tab", async t => {
+	for (const scope of ["run", "node"] as const) {
+		await t.test(`force-close ${scope} cancel after replacement reviewer rejects`, async t => {
+			const f = serviceFixture(t, ["helper"]);
+			writePersona(f.cwd, "builder", ["model: test-provider/helper"]);
+			writePersona(f.cwd, "climber", ["models: test-provider/cheap, test-provider/strong"]);
+			const manifest = await f.service.generate({
+				topology: "graph", task: `Force-close ${scope} after replaced reject`, project_cwd: f.cwd,
+				agents: [
+					{ node_id: "build", persona: "builder", sub_task: "Build" },
+					{ node_id: "review", persona: "climber", depends_on: ["build"], sub_task: "Review", decision: { on_reject: "build", max_revisions: 2 } },
+					{ node_id: "after", persona: "builder", depends_on: ["review"], sub_task: "After" },
+					{ node_id: "peer", persona: "builder", sub_task: "Peer" },
+				],
+			}, model);
+			const [be, re, ae, pe] = manifest.pane_manifest;
+			const dir = manifest.session_dir;
+			const worker = (id: string, modelId: string) => workerFromConfig(t, join(dir, `${id}.config.json`), makeModelOverrides(`test-provider/${modelId}`));
+			const b = worker(be!.instance_id, "helper");
+			const r = worker(re!.instance_id, "cheap");
+			const a = worker(ae!.instance_id, "helper");
+			const p = worker(pe!.instance_id, "helper");
+			for (const w of [b, r, a, p]) await w.start();
+
+			await b.beforeStart();
+			await b.complete({ status: "success", summary: "B1", detail: "b1" });
+			await r.beforeStart(wakeFrom(b, r.config.instance_id));
+			await r.complete({ status: "failure", summary: "R1 fail", detail: "err" });
+			markReadyExited(dir, r.config.instance_id);
+			assert.equal((await advanceModelLadders(manifest)).committed, 1);
+			await f.service.statusWithCleanup(manifest.task_id);
+			const rec = readNodeSuccessions(dir, manifest.task_id, r.config.instance_id)[0]!;
+			assert.ok(rec.tab_id, "replacement must have a host tab_id");
+
+			const closedTabs: string[] = [];
+			f.onTabClose.set(rec.tab_id!, () => {
+				closedTabs.push(rec.tab_id!);
+				markReadyExited(dir, rec.successor_instance_id);
+			});
+
+			const r2 = worker(rec.successor_instance_id, "strong");
+			await r2.start();
+			await r2.beforeStart(successionWake(dir, manifest.token, r.config.instance_id, rec.successor_attempt_id, rec));
+			await r2.complete({ status: "success", summary: "Reject 1", detail: "rej1", outputs: { verdict: "changes_requested" } });
+
+			// Early force-close before grace period must be refused.
+			const cancelOpts = scope === "run" ? { reason: "op", grace_ms: 5000 } : { agents: ["review"], reason: "op", grace_ms: 5000 };
+			const soft = await f.service.cancel(manifest.task_id, cancelOpts);
+			assert.ok(soft.cancelled.includes("review"), JSON.stringify(soft));
+			await assert.rejects(
+				() => f.service.cancel(manifest.task_id, { ...cancelOpts, force_close: true }),
+				/grace period/i,
+			);
+
+			// Rewind cancel timestamps so grace elapsed.
+			const pastIso = new Date(Date.now() - 10_000).toISOString();
+			for (const id of [...manifest.pane_manifest.map(e => e.instance_id), rec.successor_instance_id]) {
+				const cp = join(dir, `${id}.cancel.json`);
+				if (existsSync(cp)) {
+					const saved = readJson<Record<string, unknown>>(cp);
+					atomicJson(cp, { ...saved, requested_at: pastIso, grace_ms: 0, force_close_after: pastIso });
+				}
+			}
+
+			const forced = await f.service.cancel(manifest.task_id, { ...cancelOpts, force_close: true, grace_ms: 0 });
+			assert.ok(forced.force_closed.includes("review"), `expected review in force_closed: ${JSON.stringify(forced)}`);
+			assert.ok(closedTabs.includes(rec.tab_id!), `expected replacement tab ${rec.tab_id} to be closed: ${JSON.stringify(closedTabs)}`);
+			if (scope === "run") {
+				assert.ok(forced.force_closed.includes("after"), JSON.stringify(forced));
+				assert.ok(forced.force_closed.includes("peer"), JSON.stringify(forced));
+			}
+
+			const st = await f.service.statusWithCleanup(manifest.task_id);
+			assert.deepEqual(st.worker_errors, []);
+			const revAgent = st.agents.find(n => n.node_id === "review");
+			assert.equal(revAgent?.execution, "cancelled");
+			assert.equal(revAgent?.execution_reason, "op");
+		});
 	}
 });

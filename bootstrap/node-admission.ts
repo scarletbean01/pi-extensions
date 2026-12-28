@@ -3,7 +3,7 @@ import { existsSync, lstatSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { HEARTBEAT_STALE_MS, humanWaitStartedAt, type ProgressSnapshot } from "./cancellation.ts";
 import { hostBackendOf, type HostBackendName, type HostNodeRef } from "./host-backend.ts";
-import { handoffClaimPath, handoffSourceScope, latestReviewAttempt, reviewDeliveryClaimed } from "./handoff.ts";
+import { handoffClaimPath, handoffOfferPath, handoffSourceScope, latestReviewAttempt, reviewDeliveryClaimed } from "./handoff.ts";
 import { requiredChecksOf, upstreamRequiredChecks, verifyEvidence } from "./evidence.ts";
 import { inspectFactoryReleaseState, isFactoryTaskId, resolveCheckoutIdentity } from "./factory-evidence.ts";
 import { readDecisionDirection } from "./factory-requests.ts";
@@ -13,8 +13,8 @@ import { ownershipPath, parseOwnershipRecord, type OwnershipAdmissionRecord, typ
 import { attemptKey, attemptNumber, blockedReviewForwardEdge, isFallbackInstance, readFinalization, revisionSourceForAttempt, reviewLoopFor, reviewRoutes, reviewVerdict, type ReviewLoop } from "./review-loop.ts";
 import { verifyLaunchTimeEvidenceAtAdmission } from "./launch-evidence.ts";
 import { parseTaskInput, sha256Text, taskInputPath, type TaskInputRecord } from "./contracts.ts";
-import { ladderCanStillMove, resolveLadderNodeSpeaker, resolveLadderPredecessorSource } from "./ladder-state.ts";
-import { resolveBuilderAttemptRecord } from "./ladder-speaker.ts";
+import { ladderCanStillMove, readNodeCancelCause, resolveLadderNodeSpeaker, resolveLadderPredecessorSource } from "./ladder-state.ts";
+import { readLadderFinal, resolveLadderAttemptRecord } from "./ladder-speaker.ts";
 import {
 	assertNoSymlinkPath, dependencyPolicyOf, dispositionPath, errorMessage, expectedResultVersion, factoryRunPath, inboundEdgesOf,
 	parseCompletion, parseDisposition, parseManifest, parseWorkerReady, pathEntryExists, processAlive, readJson, readRegularJsonNoSymlink, readyPath, resultPath,
@@ -131,8 +131,9 @@ export function predecessorExpectation(config: WorkerConfig): CompletionExpectat
 /** Read the source outcome that governs admission. */
 export function sourceRecord(config: WorkerConfig, sourceInstanceId: string, sourceAttempt?: number): { completion?: WorkerCompletion; disposition?: Disposition } {
 	const srcLoop = reviewLoopFor(config.review_plan, sourceInstanceId);
-	const sameLoopBuilder = Boolean(srcLoop && srcLoop === ownLoop(config) && srcLoop.target === sourceInstanceId);
-	const ladderSource = sameLoopBuilder
+	const sameLoopLadder = Boolean(srcLoop && srcLoop === ownLoop(config) &&
+		((srcLoop.target === sourceInstanceId && srcLoop.builder_ladder_tries !== undefined) || srcLoop.member_ladders?.includes(sourceInstanceId)));
+	const ladderSource = sameLoopLadder
 		? { state: "not_ladder" as const }
 		: resolveLadderPredecessorSource(config.session_dir, config.task_id, sourceInstanceId);
 	if (ladderSource.state === "waiting") return {};
@@ -177,31 +178,34 @@ export function sourceRecord(config: WorkerConfig, sourceInstanceId: string, sou
 		}
 		return {};
 	}
-	const expected = sameLoopBuilder && srcLoop?.builder_ladder_tries !== undefined
-		? (() => {
-			const base = sourceExpectation(config, sourceInstanceId, sourceAttempt);
-			const rec = resolveBuilderAttemptRecord(config.session_dir, config.task_id, sourceInstanceId, sourceAttempt ?? 1, Boolean(config.review_plan));
-			return { ...base, instance_id: rec.instance_id, attempt_id: rec.attempt_id };
-		})()
-		: sourceExpectation(config, sourceInstanceId, sourceAttempt);
-	const key = sameLoopBuilder && srcLoop?.builder_ladder_tries !== undefined
-		? resolveBuilderAttemptRecord(config.session_dir, config.task_id, sourceInstanceId, sourceAttempt ?? 1, Boolean(config.review_plan)).key
-		: sourceKey(config, sourceInstanceId, sourceAttempt);
+	const info = resolveSourceInfo(config, sourceInstanceId, sourceAttempt);
+	if (!info) return {};
+	const { expected, resultKey: key } = info;
+	const retryingMember = sameLoopLadder && sourceInstanceId !== srcLoop?.target && !readLadderFinal(config.session_dir, config.task_id, sourceInstanceId);
 	const result = resultPath(config.session_dir, key);
 	const disposition = dispositionPath(config.session_dir, key);
 	if (existsSync(result)) {
 		const completion = parseCompletion(readJson<unknown>(result), expected);
+		if (retryingMember && completion.result.status !== "success") {
+			const destination = activeKey(config);
+			if (completion.result.status !== "partial" || !existsSync(handoffOfferPath(config.session_dir, destination, sourceInstanceId))) return {};
+		}
 		const loop = reviewLoopFor(config.review_plan, sourceInstanceId);
 		if (loop?.reviewer === sourceInstanceId && existsSync(disposition)) {
 			const finalization = readFinalization(config.session_dir, config.task_id, loop, sourceInstanceId);
-			if (finalization?.attempt_id === key && finalization.finalized_by === "dispatcher" && reviewVerdict(loop, completion.result) === "reject") {
+			if (finalization && attemptNumber(finalization.attempt_id) === attemptNumber(key) && finalization.finalized_by === "dispatcher" && reviewVerdict(loop, completion.result) === "reject") {
 				const saved = parseDisposition(readJson<unknown>(disposition), expected);
 				if (saved.state === "cancelled") return { disposition: saved };
 			}
 		}
 		return { completion };
 	}
-	if (existsSync(disposition)) return { disposition: parseDisposition(readJson<unknown>(disposition), expected) };
+	if (existsSync(disposition)) {
+		const saved = parseDisposition(readJson<unknown>(disposition), expected);
+		if (retryingMember && saved.state === "cancelled" && readNodeCancelCause(config.session_dir, config.task_id,
+			saved.identity.node_id, saved.identity.persona_name, saved.identity.instance_id).isTimeout) return {};
+		return { disposition: saved };
+	}
 	return {};
 }
 
@@ -360,10 +364,11 @@ export function resolveSourceInfo(config: WorkerConfig, srcId: string, srcAttemp
 	attemptId?: string;
 } | undefined {
 	const srcLoop = reviewLoopFor(config.review_plan, srcId);
-	const sameLoopBuilder = Boolean(srcLoop && srcLoop === ownLoop(config) && srcLoop.target === srcId);
-	if (sameLoopBuilder && srcLoop?.builder_ladder_tries !== undefined) {
+	const sameLoopLadder = Boolean(srcLoop && srcLoop === ownLoop(config) &&
+		((srcLoop.target === srcId && srcLoop.builder_ladder_tries !== undefined) || srcLoop.member_ladders?.includes(srcId)));
+	if (sameLoopLadder) {
 		const attNum = srcAttempt ?? config.predecessor_attempt ?? 1;
-		const resolved = resolveBuilderAttemptRecord(config.session_dir, config.task_id, srcId, attNum, Boolean(config.review_plan));
+		const resolved = resolveLadderAttemptRecord(config.session_dir, config.task_id, srcId, attNum, Boolean(config.review_plan));
 		return {
 			readyInstanceId: resolved.instance_id,
 			resultKey: resolved.key,
@@ -591,10 +596,9 @@ export function isOfferResultFailure(
 ): boolean {
 	try {
 		if (existsSync(offer.result_path)) {
-			const comp = parseCompletion(
-				readJson<unknown>(offer.result_path),
-				sourceExpectation(config, offer.source.instance_id, attemptNumber(offer.source.attempt_id)),
-			);
+			const info = resolveSourceInfo(config, offer.source.instance_id, attemptNumber(offer.source.attempt_id));
+			const comp = parseCompletion(readJson<unknown>(offer.result_path), info?.expected ??
+				sourceExpectation(config, offer.source.instance_id, attemptNumber(offer.source.attempt_id)));
 			return comp.result.status === "failure";
 		}
 	} catch { /* admission validates the saved result */ }

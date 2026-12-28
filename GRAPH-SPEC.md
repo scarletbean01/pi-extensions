@@ -95,7 +95,7 @@ The dispatcher authoring schema and plan normalizer accept `kind: "delegate"` wi
 1. The request: `decision.max_revisions` on the node, `max_total_attempts` on the run.
 2. `<project>/.pi/bootstrap.json`.
 3. The global `bootstrap.json` (`~/.pi/agent/bootstrap.json`, or `$PI_CODING_AGENT_DIR/bootstrap.json`).
-4. Built-in: `max_revisions` 3; `max_total_attempts` derived from the plan (the sum over nodes of one attempt plus the revisions its loop allows).
+4. Built-in: `max_revisions` 3; `max_total_attempts` covers the worst case. A standalone node contributes its ladder tries (one for `model:`). In a loop with `R` builder passes, all members contribute `R` attempts, and each non-builder adds its own ladder tries minus one. `R` includes a planned fallback pass and otherwise comes from the builder's ladder or `max_revisions + 1`.
 
 `bootstrap.json` gains an optional `graph` block. Defaults fill values a request omits. Ceilings are operator limits that a request cannot exceed:
 
@@ -333,7 +333,7 @@ Decided (2026-11-18):
 
 - Loops are delivered before DAGs and joins. The two-node builder and reviewer loop is likely the most common graph and the smallest topology that exercises the whole parked-agent state machine, and the two features are largely independent (loops touch the agent state machine and attempt records, joins touch admission and handoff sets).
 - Agents drive execution; there is no scheduler (ADR 0001). Edge state is derived from existing records by one pure function.
-- A revision re-runs the whole loop body, not only builder and reviewer.
+- A revision re-runs the whole loop body, not only builder and reviewer. A Pi middle node or reviewer with a ladder retries its own failures within the same iteration; this uses another run-wide attempt but no builder pass. Its instance changes, not the review pairing. A later revision uses the model that last ran that node; a rejection only charges the builder's ladder.
 - A loop body holds its write ownership until finalization.
 - Only a `success` decision result routes. A body node failing during a revision settles the loop. An exhausted run budget ends the loop like exhausted revisions, with its own cause.
 - Record naming is fixed at plan time: attempt-scoped throughout plans with a decision, legacy names otherwise.

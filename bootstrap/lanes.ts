@@ -6,7 +6,8 @@ import { readCheckoutContinuityLoss, riskLaneCooperationGroup } from "./checkout
 import { globToRegExp, pathsOverlap } from "./ownership.ts";
 import { requiredChecksOf, verifyEvidence } from "./evidence.ts";
 import type { CauseRef, EvidenceStatus } from "./outcomes.ts";
-import { attemptKey, reviewLoopFor, type ReviewPlan } from "./review-plan.ts";
+import { reviewLoopFor, type ReviewPlan } from "./review-plan.ts";
+import { resolveLadderAttemptRecord, resolveLadderRootInstance } from "./ladder-speaker.ts";
 import { requireReviewedBuilderAttempt, reviewedBuilderAttempt } from "./review-pairing.ts";
 import { assertNoSymlinkPath, atomicJson, errorMessage, isRecord, pathEntryExists, publishExclusive, readRegularJsonNoSymlink } from "./session-store.ts";
 import { captureSnapshot, diffSnapshots, isExcludedEntry, type RepoSnapshot, type SnapshotFileCacheEntry, type SnapshotOptions } from "./snapshot.ts";
@@ -793,7 +794,8 @@ export function assessRiskLane(params: {
 	cooperationGroup?: string;
 }): RiskLaneAssessment {
 	const { sessionDir, runId, projectCwd, lanes, reviewerInstance, reviewerNodeId, attempt, liveIfNoAfterSnapshot, fileHashCache, cooperationGroup } = params;
-	const observationPath = laneObservationErrorPath(sessionDir, reviewerInstance, attempt);
+	const speaker = resolveLadderAttemptRecord(sessionDir, runId, reviewerInstance, attempt, true).instance_id;
+	const observationPath = laneObservationErrorPath(sessionDir, speaker, attempt);
 	if (pathEntryExists(observationPath)) {
 		try {
 			const evidence = readRegularJsonNoSymlink<unknown>(observationPath, "Risk-lane checkout observation error");
@@ -801,7 +803,7 @@ export function assessRiskLane(params: {
 		} catch { /* damaged evidence still prevents attribution */ }
 		return unknownCheckoutLane(lanes, "Unreadable observation evidence");
 	}
-	if (liveIfNoAfterSnapshot && cooperationGroup && !pathEntryExists(laneAfterPath(sessionDir, reviewerInstance, attempt))) {
+	if (liveIfNoAfterSnapshot && cooperationGroup && !pathEntryExists(laneAfterPath(sessionDir, speaker, attempt))) {
 		const continuityError = readCheckoutContinuityLoss({ sessionDir, runId, projectCwd, cooperationGroup });
 		if (continuityError) return unknownCheckoutLane(lanes, continuityError);
 	}
@@ -824,9 +826,9 @@ export function assessRiskLane(params: {
 		if (attBefore.error) attemptBeforeError = attBefore.error;
 	}
 
-	const afterFile = laneAfterPath(sessionDir, reviewerInstance, attempt);
+	const afterFile = laneAfterPath(sessionDir, speaker, attempt);
 	const afterRes = readLaneSnapshotSafe(afterFile, {
-		kind: "after", runId, reviewer: reviewerInstance, attempt, projectCwd,
+		kind: "after", runId, reviewer: speaker, attempt, projectCwd,
 	});
 
 	let afterSnapshot: RepoSnapshot | undefined = afterRes.record?.snapshot;
@@ -978,15 +980,16 @@ export function verifyLoopRequiredChecks(params: {
 	const loopSnapshotOptions: SnapshotOptions = params.snapshotOptions?.snapshotCache
 		? params.snapshotOptions
 		: { ...params.snapshotOptions, snapshotCache: new Map() };
-	const loop = params.selfInstanceId
-		? reviewLoopFor(params.reviewPlan, params.selfInstanceId)
+	const selfRoot = params.selfInstanceId && resolveLadderRootInstance(params.sessionDir, params.taskId, params.selfInstanceId);
+	const loop = selfRoot
+		? reviewLoopFor(params.reviewPlan, selfRoot)
 		: params.reviewPlan?.loops.find(candidate => candidate.members.every(member => params.loopMembers.includes(member)));
 	const builder = loop && reviewedBuilderAttempt(params.sessionDir, params.taskId, loop, params.attempt);
 	for (const memberId of params.loopMembers) {
 		const isBuilder = loop && (memberId === loop.target || memberId === loop.fallback?.instance_id);
 		const evidenceMember = isBuilder ? builder : { instance: memberId, attempt: params.attempt };
 		const evidenceMemberId = evidenceMember?.instance ?? memberId;
-		const contract = memberId === params.selfInstanceId
+		const contract = memberId === selfRoot
 			? (params.selfContract ?? params.upstreamContracts?.[memberId])
 			: (params.upstreamContracts?.[evidenceMemberId] ?? params.upstreamContracts?.[memberId]);
 		if (!contract) continue;
@@ -1000,8 +1003,8 @@ export function verifyLoopRequiredChecks(params: {
 			}
 			continue;
 		}
-		const recordKey = attemptKey(params.reviewPlan, evidenceMemberId, evidenceMember.attempt);
-		const statuses = verifyEvidence(params.sessionDir, evidenceMemberId, params.projectCwd, required, params.taskId, recordKey, loopSnapshotOptions);
+		const record = resolveLadderAttemptRecord(params.sessionDir, params.taskId, evidenceMemberId, evidenceMember.attempt, Boolean(params.reviewPlan));
+		const statuses = verifyEvidence(params.sessionDir, record.instance_id, params.projectCwd, required, params.taskId, record.key, loopSnapshotOptions);
 		for (const entry of statuses) {
 			checks.push({ instance_id: evidenceMemberId, ...entry });
 			if (entry.status !== "passing") {
@@ -1063,7 +1066,7 @@ export function evaluateDecisionApprovalRiskLane(params: {
 	});
 	const observationError = params.checkObservation?.();
 	if (observationError) {
-		recordLaneObservationError(params.sessionDir, params.reviewerInstance, params.attempt, params.runId, observationError, Boolean(params.durable));
+		recordLaneObservationError(params.sessionDir, params.instanceId, params.attempt, params.runId, observationError, Boolean(params.durable));
 	}
 	const assessment = observationError ? unknownCheckoutLane(params.lanes, observationError) : observedAssessment;
 	if (assessment.lane === "closed" && !isDecisionInterventionEnabled({ factory_managed: params.factoryManaged, intervention: params.intervention })) {
@@ -1072,7 +1075,7 @@ export function evaluateDecisionApprovalRiskLane(params: {
 				sessionDir: params.sessionDir,
 				kind: "after",
 				runId: params.runId,
-				reviewer: params.reviewerInstance,
+				reviewer: params.instanceId,
 				nodeId: params.nodeId,
 				attempt: params.attempt,
 				projectCwd: params.projectCwd,

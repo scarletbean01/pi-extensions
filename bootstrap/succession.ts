@@ -36,6 +36,7 @@ import {
 } from "./session-store.ts";
 import { ownershipPath, parseOwnershipRecord } from "./ownership.ts";
 import { ladderFinalPath, PermanentLadderCommitError, workerLadderNextStep } from "./ladder-state.ts";
+import { resolveLadderAttemptRecord } from "./ladder-speaker.ts";
 import {
 	clearLaunchOwner, commitNodeSuccession, interruptedSuccessionReason, latestNodeSuccession, readNodeSuccessions,
 	successionOutcomeKey, successionRootInstances,
@@ -236,7 +237,8 @@ function reconcileAdmittedNodeOutcome(
 				if (ladderStep?.action === "needs_attention") keepUncertainCheckoutHold(manifest, state);
 			} else {
 				const loop = manifest.review_plan ? reviewLoopFor(manifest.review_plan, state.rootInstanceId) : undefined;
-				if (loop && loop.target === state.rootInstanceId && loop.builder_ladder_tries !== undefined && !existsSync(ladderFinalPath(dir, loop.target))) {
+				if (loop && ((loop.target === state.rootInstanceId && loop.builder_ladder_tries !== undefined) || loop.member_ladders?.includes(state.rootInstanceId)) &&
+					!existsSync(ladderFinalPath(dir, state.rootInstanceId))) {
 					return false;
 				}
 				adapter.update(manifest, { phase: "completed" });
@@ -489,6 +491,9 @@ export async function advanceSuccession(
 		adapter.update(manifest, { phase: "admitted" });
 		return;
 	}
+	const memberLoop = state.sourceKind === "node_failure" ? reviewLoopFor(manifest.review_plan, state.rootInstanceId) : undefined;
+	const memberLoopClosed = () => Boolean(memberLoop?.member_ladders?.includes(state.rootInstanceId) &&
+		readFinalization(dir, manifest.task_id, memberLoop, memberLoop.reviewer));
 	const hasOperatorCancel = (): boolean => {
 		if (existsSync(runCancelPath(dir))) return true;
 		for (const id of state.cancelInstanceIds) {
@@ -517,6 +522,11 @@ export async function advanceSuccession(
 		if (!fenced.ok) {
 			adapter.update(manifest, { phase: "uncertain", error: fenced.reason });
 			keepUncertainCheckoutHold(manifest, state);
+			return;
+		}
+
+		if (memberLoopClosed()) {
+			adapter.update(manifest, { phase: "failed", error: "Review loop finalized before replacement launch" });
 			return;
 		}
 
@@ -744,14 +754,15 @@ function recordFallbackStartupFailure(
 	updateEscalation(dir, manifest.task_id, loop, () => ({ phase: "failed", error: reason }));
 	const reviewerEntry = manifest.pane_manifest.find(item => item.instance_id === loop.reviewer);
 	if (!reviewerEntry) return;
-	const reviewerAttemptId = `${loop.reviewer}.${esc.fallback_attempt}`;
+	const reviewerAttempt = resolveLadderAttemptRecord(dir, manifest.task_id, loop.reviewer, esc.fallback_attempt, true);
+	const reviewerAttemptId = reviewerAttempt.attempt_id;
 	const dispPath = dispositionPath(dir, reviewerAttemptId);
 	if (!existsSync(resultPath(dir, reviewerAttemptId)) && !existsSync(dispPath)) {
 		publishExclusive(
 			dispPath,
 			JSON.stringify(
 				dispositionRecord(
-					{ ...reviewerEntry, attempt_id: reviewerAttemptId, task_id: manifest.task_id },
+					{ ...reviewerEntry, instance_id: reviewerAttempt.instance_id, attempt_id: reviewerAttemptId, task_id: manifest.task_id },
 					"blocked",
 					reason,
 					[{ node_id: loop.on_reject, state: "failed", reason }],

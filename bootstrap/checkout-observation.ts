@@ -635,8 +635,8 @@ export function riskLaneCooperationGroup(config: {
 
 /**
  * Unified checkout observation cooperation group for a worker or its ladder successors.
- * Inside a review loop with Risk lanes enabled, all loop members and builder successors share
- * the `risk-lane:` group so they never deadlock on each other and preserve continuity.
+ * A review loop with Risk lanes or any model ladder shares a checkout hold across members
+ * and replacements so they never deadlock on each other and preserve continuity.
  */
 export function nodeCooperationGroup(config: {
 	task_id: string;
@@ -644,26 +644,26 @@ export function nodeCooperationGroup(config: {
 	succession?: { root_instance_id: string };
 	retain_hold_on_failure?: boolean;
 	lanes?: unknown;
-	review_plan?: { loops: Array<{ target: string; reviewer: string; members: string[]; builder_ladder_tries?: number; fallback?: { instance_id?: string } }> };
+	review_plan?: { loops: Array<{ target: string; reviewer: string; members: string[]; builder_ladder_tries?: number; member_ladders?: string[]; fallback?: { instance_id?: string } }> };
 }): string | undefined {
 	const risk = riskLaneCooperationGroup(config);
-	if (risk && (config.lanes || config.review_plan?.loops.some(l => l.builder_ladder_tries !== undefined && `risk-lane:${config.task_id}:${l.target}:${l.reviewer}` === risk))) {
+	if (risk && (config.lanes || config.review_plan?.loops.some(l => (l.builder_ladder_tries !== undefined || l.member_ladders?.length) && `risk-lane:${config.task_id}:${l.target}:${l.reviewer}` === risk))) {
 		return risk;
 	}
 	return successionCooperationGroup(config);
 }
 
-/** Unified cooperation group for a root instance in a manifest (uses `risk-lane:` when Risk lanes or a builder ladder cover the node's loop). */
+/** Unified cooperation group for a root instance in a manifest (uses `risk-lane:` when Risk lanes or a ladder cover the node's loop). */
 export function nodeCooperationGroupForRoot(
 	runId: string,
 	rootInstanceId: string,
 	manifest: {
 		lanes?: unknown;
-		review_plan?: { loops: Array<{ target: string; reviewer: string; members: string[]; builder_ladder_tries?: number; fallback?: { instance_id?: string } }> };
+		review_plan?: { loops: Array<{ target: string; reviewer: string; members: string[]; builder_ladder_tries?: number; member_ladders?: string[]; fallback?: { instance_id?: string } }> };
 	},
 ): string {
 	const risk = riskLaneCooperationGroup({ task_id: runId, instance_id: rootInstanceId, review_plan: manifest.review_plan });
-	if (risk && (manifest.lanes || manifest.review_plan?.loops.some(l => l.builder_ladder_tries !== undefined && `risk-lane:${runId}:${l.target}:${l.reviewer}` === risk))) {
+	if (risk && (manifest.lanes || manifest.review_plan?.loops.some(l => (l.builder_ladder_tries !== undefined || l.member_ladders?.length) && `risk-lane:${runId}:${l.target}:${l.reviewer}` === risk))) {
 		return risk;
 	}
 	return successionCooperationGroupForRoot(runId, rootInstanceId);

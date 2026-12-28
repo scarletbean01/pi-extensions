@@ -133,11 +133,12 @@ export function resolveLadderRootInstance(
 }
 
 /**
- * Resolve a builder root instance + 1-based attempt number to the actual instance/attempt/result key
- * that ran (or runs) that attempt, accounting for node-failure/ladder succession segments.
+ * Resolve a root instance + 1-based attempt number to the instance/attempt/result key.
+ * A non-builder replacement retries the same loop iteration with a distinct instance ID;
+ * the last successor to start that iteration is the one that speaks for it.
  * For non-ladder runs (no succession chain), returns `<root>.<attempt>` (or `<root>` without a review plan).
  */
-export function resolveBuilderAttemptRecord(
+export function resolveLadderAttemptRecord(
 	sessionDir: string,
 	runId: string,
 	builderRootInstance: string,
@@ -146,10 +147,6 @@ export function resolveBuilderAttemptRecord(
 ): { instance_id: string; attempt_id: string; key: string } {
 	if (!hasReviewPlan) {
 		return { instance_id: builderRootInstance, attempt_id: builderRootInstance, key: builderRootInstance };
-	}
-	if (attempt <= 1) {
-		const id = `${builderRootInstance}.${attempt}`;
-		return { instance_id: builderRootInstance, attempt_id: id, key: id };
 	}
 	let chain: SuccessionRecord[] = [];
 	try {
@@ -165,8 +162,7 @@ export function resolveBuilderAttemptRecord(
 	let instanceId = builderRootInstance;
 	for (let i = 0; i < chain.length; i++) {
 		const rec = chain[i]!;
-		const prevEnd = attemptNumOf(rec.predecessor_attempt_id);
-		if (attempt <= prevEnd) {
+		if (attempt < attemptNumOf(rec.successor_attempt_id)) {
 			const id = `${instanceId}.${attempt}`;
 			return { instance_id: instanceId, attempt_id: id, key: id };
 		}
@@ -175,6 +171,8 @@ export function resolveBuilderAttemptRecord(
 	const id = `${instanceId}.${attempt}`;
 	return { instance_id: instanceId, attempt_id: id, key: id };
 }
+
+export const resolveBuilderAttemptRecord = resolveLadderAttemptRecord;
 
 /** Return the active (latest) instance ID in a builder's succession chain (or the root instance itself). */
 export function activeBuilderSpeakerInstance(

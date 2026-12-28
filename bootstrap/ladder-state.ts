@@ -11,7 +11,7 @@ import { existsSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { cancelPath, humanWaitStartedAt, readCancelRecordSafe, runCancelPath, type ProgressSnapshot } from "./cancellation.ts";
 import { sha256Text } from "./contracts.ts";
-import { handoffClaimPath } from "./handoff.ts";
+import { handoffClaimPath, handoffOfferPath } from "./handoff.ts";
 import { readModelFailureCause, type ModelFailureCause } from "./model-failure.ts";
 import {
 	classifyAttemptOutcome, decideLadderStep, remainingLadderTries, slotForNextAttempt, totalLadderTries,
@@ -19,7 +19,7 @@ import {
 } from "./model-ladder.ts";
 import type { ResolvedModelRung } from "./model-utils.ts";
 import { ownershipPath, ownershipRecord, parseOwnershipRecord } from "./ownership.ts";
-import { attemptNumber, readFinalization, reviewBudgetSummary, reviewLoopFor, reviewVerdict, type ReviewLoop, type ReviewPlan } from "./review-loop.ts";
+import { attemptNumber, fallbackAttemptNumber, readFinalization, reviewBudgetSummary, reviewLoopFor, reviewVerdict, type ReviewLoop, type ReviewPlan } from "./review-loop.ts";
 import { explicitReviewForBuilder, reviewedBuilderAttempt } from "./review-pairing.ts";
 import { parseStructuredFindings } from "./structured-review.ts";
 import {
@@ -34,7 +34,7 @@ import {
 } from "./succession-store.ts";
 import {
 	LADDER_FINAL_VERSION, ladderFinalPath, readLadderFinal, readRootWorkerConfigSafe,
-	resolveLadderNodeSpeaker, type LadderFinalRecord, type LadderNodeSpeaker,
+	resolveLadderAttemptRecord, resolveLadderNodeSpeaker, type LadderFinalRecord, type LadderNodeSpeaker,
 } from "./ladder-speaker.ts";
 
 export {
@@ -306,7 +306,12 @@ export function ladderCanStillMove(
 		});
 		if (collected.has_stopped_for_attention || collected.root_blocked || collected.cancelled) return false;
 		// Defer only while waiting for the dispatcher to start or finalize an attempt.
-		if (!collected.pending) return true;
+		if (!collected.pending) {
+			const loop = reviewLoopFor(rootCfg.review_plan, rootInstanceId);
+			const last = collected.attempts.at(-1);
+			if (loop?.member_ladders?.includes(rootInstanceId) && last?.outcome === "successful") return false;
+			return true;
+		}
 		const latest = collected.latest_succession;
 		if (latest && (latest.phase === "committed" || latest.phase === "fencing_original" || latest.phase === "launching")) {
 			// Finding 2: once the launching successor reports ready, apply the normal wait limit from readiness.
@@ -319,6 +324,17 @@ export function ladderCanStillMove(
 	} catch {
 		return false;
 	}
+}
+
+/** Whether the immediate in-loop successor can review/use a standing partial result. */
+export function loopAllowsStandingPartial(cfg: WorkerConfig, loop: ReviewLoop): boolean {
+	const root = cfg.succession?.root_instance_id ?? cfg.instance_id;
+	if (loop.reviewer === root) return false;
+	const outbound = cfg.outbound_edges ?? (cfg.successor ? [cfg.successor] : []);
+	return outbound.some(dest => {
+		const next = loop.members.includes(dest) && readRootWorkerConfigSafe(cfg.session_dir, dest);
+		return next ? dependencyPolicyOf(next, true) === "allow_partial" : false;
+	});
 }
 
 export interface LadderCollectedState {
@@ -428,14 +444,15 @@ function hasAttemptArtifact(sessionDir: string, instanceId: string, attemptNum: 
 		|| (reviewerId !== undefined && existsSync(handoffClaimPath(sessionDir, key, reviewerId)));
 }
 
-/** Return the latest in-session attempt number on `instanceId` that has a claimed feedback handoff from `reviewerId` without a result or disposition yet. */
+/** Return the latest in-session attempt number on `instanceId` that has a claimed feedback handoff from `source` without a result or disposition yet. */
 export function activeClaimedRevisionAttempt(
 	sessionDir: string,
-	reviewerId: string,
+	source: string | ((attempt: number) => string | undefined),
 	instanceId: string,
 	afterAttempt: number,
 	maxExtra = 20,
 ): number | undefined {
+	const sourceOf = typeof source === "function" ? source : () => source;
 	let active: number | undefined;
 	for (let n = afterAttempt + 1; n <= afterAttempt + maxExtra; n++) {
 		const key = `${instanceId}.${n}`;
@@ -443,7 +460,8 @@ export function activeClaimedRevisionAttempt(
 			active = undefined;
 			continue;
 		}
-		if (existsSync(handoffClaimPath(sessionDir, key, reviewerId))) {
+		const src = sourceOf(n);
+		if (src !== undefined && existsSync(handoffClaimPath(sessionDir, key, src))) {
 			active = n;
 			continue;
 		}
@@ -472,13 +490,14 @@ function readBuilderReviewOutcome(
 		return { state: "none" };
 	}
 	if (reviewNum === undefined) return { state: "none" };
-	const revKey = `${loop.reviewer}.${reviewNum}`;
+	const review = resolveLadderAttemptRecord(sessionDir, runId, loop.reviewer, reviewNum, true);
+	const revKey = review.key;
 	const revResFile = resultPath(sessionDir, revKey);
 	if (existsSync(revResFile)) {
 		try {
 			const revComp = parseCompletion(readJson<unknown>(revResFile), {
 				run_id: runId,
-				instance_id: loop.reviewer,
+				instance_id: review.instance_id,
 				attempt_id: revKey,
 				...(version !== undefined ? { version } : {}),
 			});
@@ -733,7 +752,7 @@ export function collectLadderAttempts(params: {
 					return { done: true, waitingHuman: false, operatorCancelled: false };
 				}
 				// Root blocked/skipped by upstream dependencies never executed — finalize as blocked, launch nothing!
-				if (!succRec && attemptNum === 1 && (disp.state === "blocked" || disp.state === "skipped")) {
+				if ((!succRec && attemptNum === 1 || resolvedLoop?.member_ladders?.includes(rootInstanceId)) && (disp.state === "blocked" || disp.state === "skipped")) {
 					rootBlocked = true;
 					rootBlockedReason = disp.reason;
 					attempts.push({
@@ -888,9 +907,19 @@ export function collectLadderAttempts(params: {
 		succRec?: SuccessionRecord,
 	): { done: boolean; waitingHuman: boolean; operatorCancelled: boolean } => {
 		let last = { done: false, waitingHuman: false, operatorCancelled: false };
-		const maxScan = endAttempt ?? (builderLoop ? startAttempt + totalLadderTries(ladder) + 2 : startAttempt);
+		const maxScan = endAttempt ?? (builderLoop ? startAttempt + totalLadderTries(ladder) + 2
+			: resolvedLoop ? resolvedLoop.max_revisions + (resolvedLoop.fallback ? 2 : 1) : startAttempt);
+		const rootConfig = readRootWorkerConfigSafe(sessionDir, rootInstanceId);
+		const defaultSource = builderLoop?.reviewer ?? (rootConfig && inboundEdgesOf(rootConfig)[0]);
+		const sourceForAttempt = (n: number): string | undefined =>
+			!builderLoop && resolvedLoop?.reviewer === rootInstanceId && resolvedLoop.fallback?.instance_id && n === fallbackAttemptNumber(resolvedLoop)
+				? resolvedLoop.fallback.instance_id
+				: defaultSource;
 		for (let n = startAttempt; n <= maxScan; n++) {
-			if (n > startAttempt && endAttempt === undefined && !hasAttemptArtifact(sessionDir, instanceId, n, builderLoop?.reviewer)) {
+			const revisionSource = sourceForAttempt(n);
+			const missedRevision = !builderLoop && revisionSource && workerReadyExited(sessionDir, instanceId) &&
+				existsSync(handoffOfferPath(sessionDir, `${instanceId}.${n}`, revisionSource));
+			if (n > startAttempt && endAttempt === undefined && !missedRevision && !hasAttemptArtifact(sessionDir, instanceId, n, revisionSource)) {
 				break;
 			}
 			const attemptId = hasReviewPlan ? `${instanceId}.${n}` : (succRec ? succRec.successor_attempt_id : `${instanceId}.1`);
@@ -1181,10 +1210,10 @@ export function writeBuilderLadderFinalFromReview(params: {
 }
 
 /**
- * Format all saved review reports and findings for a fresh builder successor agent in a review loop.
+ * Format all saved review reports and findings for a fresh agent in a review loop.
  * Never includes the reviewer's internal metadata beyond findings/verdict/summary.
  */
-export function loadLoopReviewHistoryForBuilder(
+export function loadLoopReviewHistory(
 	sessionDir: string,
 	runId: string,
 	loop: ReviewLoop,
@@ -1193,13 +1222,14 @@ export function loadLoopReviewHistoryForBuilder(
 	const maxRev = loop.max_revisions + 1;
 	const sections: string[] = [];
 	for (let r = 1; r <= maxRev; r++) {
-		const revKey = `${loop.reviewer}.${r}`;
+		const review = resolveLadderAttemptRecord(sessionDir, runId, loop.reviewer, r, true);
+		const revKey = review.key;
 		const resFile = resultPath(sessionDir, revKey);
 		if (!existsSync(resFile)) continue;
 		try {
 			const comp = parseCompletion(readJson<unknown>(resFile), {
 				run_id: runId,
-				instance_id: loop.reviewer,
+				instance_id: review.instance_id,
 				attempt_id: revKey,
 				...(version !== undefined ? { version } : {}),
 			});

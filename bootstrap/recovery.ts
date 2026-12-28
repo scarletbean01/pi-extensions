@@ -15,7 +15,7 @@ import {
 	currentAttempt, handoffClaimPath, handoffId, handoffNotification, handoffOfferPath, handoffRecoveryPath, handoffRejectionsPath, inputDigest, isLegacyClaim, nodeSuccessionNotification, offerHandoff, offerMismatch, parseHandoffClaim, parseHandoffOffer, parseHandoffRecovery, parseHandoffRejections, parseJoinHandoffClaim,
 	sendViaUnixComs, writeNodeSuccessionOffer, type HandoffClaim, type HandoffRecovery, type HandoffRetry,
 } from "./handoff.ts";
-import { resolveBuilderAttemptRecord, resolveLadderNodeSpeaker, resolveLadderRootInstance, type LadderFinalRecord } from "./ladder-speaker.ts";
+import { resolveBuilderAttemptRecord, resolveLadderAttemptRecord, resolveLadderNodeSpeaker, resolveLadderRootInstance, type LadderFinalRecord } from "./ladder-speaker.ts";
 import { readLadderCommitError } from "./ladder-state.ts";
 import { isLaunchOwnerAlive, latestNodeSuccession, readNodeSuccessions, successionOutcomeKey, type SuccessionRecord } from "./succession-store.ts";
 import {
@@ -181,8 +181,9 @@ function resolveSourceSpeaker(manifest: BootstrapManifest, source: AgentLaunch, 
 		const srcLoop = reviewLoopFor(manifest.review_plan, source.instance_id);
 		const destRoot = resolveLadderRootInstance(manifest.session_dir, manifest.task_id, destination.instance_id);
 		const destLoop = reviewLoopFor(manifest.review_plan, destRoot);
-		if (srcLoop && srcLoop === destLoop && srcLoop.target === source.instance_id && srcLoop.builder_ladder_tries !== undefined) {
-			const resolved = resolveBuilderAttemptRecord(manifest.session_dir, manifest.task_id, source.instance_id, attemptNumber(source.attempt_id), true);
+		if (srcLoop && srcLoop === destLoop && ((srcLoop.target === source.instance_id && srcLoop.builder_ladder_tries !== undefined) ||
+			srcLoop.member_ladders?.includes(source.instance_id))) {
+			const resolved = resolveLadderAttemptRecord(manifest.session_dir, manifest.task_id, source.instance_id, attemptNumber(source.attempt_id), true);
 			return {
 				state: "not_ladder",
 				instanceId: resolved.instance_id,
@@ -562,9 +563,10 @@ export function assessHandoff(manifest: BootstrapManifest, source: AgentLaunch, 
 		return make("destination_ended", "none", `the run was cancelled (${runCancel.record.reason}), so there is no delivery to repair`, [`Nothing to recover. Continue with ${status}.`], id);
 	}
 	if (manifest.review_plan) {
-		const loop = reviewLoopFor(manifest.review_plan, destination.instance_id);
+		const destRoot = resolveLadderRootInstance(manifest.session_dir, manifest.task_id, destination.instance_id);
+		const loop = reviewLoopFor(manifest.review_plan, destRoot);
 		try {
-			if (loop && readFinalization(dir, manifest.task_id, loop, destination.instance_id)) {
+			if (loop && readFinalization(dir, manifest.task_id, loop, destRoot)) {
 				return make("destination_ended", "none", `${dst} is finalized, so there is no delivery to repair`, [`Nothing to recover. Continue with ${status}.`], id);
 			}
 		} catch (error) {
@@ -941,10 +943,19 @@ function reviewEdges(manifest: BootstrapManifest, destinations: AgentLaunch[], p
 		if (!latestFor(destination)) continue;
 		const destLoop = reviewLoopFor(plan, destination.instance_id);
 		if (destLoop) readRecord(destination, () => readFinalization(manifest.session_dir, manifest.task_id, destLoop, destination.instance_id));
-		const add = (source: AgentLaunch, sourceAttempt: number, destAttempt: number) => edges.push({
-			source: { ...source, attempt_id: attemptKey(plan, source.instance_id, sourceAttempt) },
-			destination: { ...destination, attempt_id: attemptKey(plan, destination.instance_id, destAttempt) },
-		});
+		const destinationAt = (attempt: number): AgentLaunch | undefined => {
+			if (!destLoop?.member_ladders?.includes(destination.instance_id)) return { ...destination, attempt_id: attemptKey(plan, destination.instance_id, attempt) };
+			const { instance_id, attempt_id } = resolveLadderAttemptRecord(manifest.session_dir, manifest.task_id, destination.instance_id, attempt, true);
+			if (instance_id === destination.instance_id) return { ...destination, attempt_id };
+			const rec = readRecord(destination, () => readNodeSuccessions(manifest.session_dir, manifest.task_id, destination.instance_id).find(item => item.successor_instance_id === instance_id));
+			// The replacement's first turn is recovered exclusively through the succession edge.
+			if (!rec || rec.successor_attempt_id === attempt_id) return undefined;
+			return { ...destination, instance_id, attempt_id, host_ref: rec.host_ref, tab_id: rec.tab_id, pane_id: rec.pane_id, terminal_id: rec.terminal_id, status: "launch_submitted" };
+		};
+		const add = (source: AgentLaunch, sourceAttempt: number, destAttempt: number) => {
+			const actual = destinationAt(destAttempt);
+			if (actual) edges.push({ source: { ...source, attempt_id: attemptKey(plan, source.instance_id, sourceAttempt) }, destination: actual });
+		};
 		for (const id of inboundEdgesOf(destination)) {
 			const source = find(id);
 			if (!source) continue;
@@ -966,7 +977,9 @@ function reviewEdges(manifest: BootstrapManifest, destinations: AgentLaunch[], p
 							? readRecord(source, () => readReviewPairing(manifest.session_dir, manifest.task_id, sourceLoop, review))
 							: readRecord(source, () => reviewedBuilderAttempt(manifest.session_dir, manifest.task_id, sourceLoop, review));
 						if (sourceLoop.builder_ladder_tries !== undefined) {
-							const offerFile = handoffOfferPath(manifest.session_dir, attemptKey(plan, destination.instance_id, review), id);
+							const actual = destinationAt(review);
+							if (!actual) continue;
+							const offerFile = handoffOfferPath(manifest.session_dir, recordKey(manifest, actual), id);
 							if (existsSync(offerFile)) {
 								try {
 									const offer = parseHandoffOffer(readJson<unknown>(offerFile));
@@ -984,7 +997,7 @@ function reviewEdges(manifest: BootstrapManifest, destinations: AgentLaunch[], p
 						if (sourceLoop.builder_ladder_tries !== undefined) {
 							if (!existsSync(resultPath(manifest.session_dir, resolvedKey)) &&
 								!existsSync(dispositionPath(manifest.session_dir, resolvedKey)) &&
-								!existsSync(handoffOfferPath(manifest.session_dir, attemptKey(plan, destination.instance_id, review), id))) {
+								!existsSync(handoffOfferPath(manifest.session_dir, recordKey(manifest, destinationAt(review)!), id))) {
 								continue;
 							}
 						} else if (builder.attempt > latest.number) {
@@ -999,7 +1012,8 @@ function reviewEdges(manifest: BootstrapManifest, destinations: AgentLaunch[], p
 						? Math.max(latest.number, currentLoopIteration(manifest.session_dir, manifest.task_id, sourceLoop))
 						: latest.number;
 					for (let n = 1; n <= maxIter; n++) {
-						if (n > latest.number && !existsSync(handoffOfferPath(manifest.session_dir, attemptKey(plan, destination.instance_id, n), id))) continue;
+						const actual = destinationAt(n);
+						if (!actual || (n > latest.number && !existsSync(handoffOfferPath(manifest.session_dir, recordKey(manifest, actual), id)))) continue;
 						add(source, n, n);
 					}
 				}
@@ -1058,10 +1072,7 @@ function reviewEdges(manifest: BootstrapManifest, destinations: AgentLaunch[], p
 			if (target && escalation) {
 				const builder = readRecord(destination, () => reviewedBuilderAttempt(manifest.session_dir, manifest.task_id, destLoop, escalation.fallback_attempt));
 				if (!builder || builder.instance !== escalation.fallback_instance_id) continue;
-				edges.push({
-					source: { ...syntheticFallbackLaunch(manifest.task_id, plan, target, destLoop, escalation), attempt_id: attemptKey(plan, builder.instance, builder.attempt) },
-					destination: { ...destination, attempt_id: attemptKey(plan, destination.instance_id, escalation.fallback_attempt) },
-				});
+				add(syntheticFallbackLaunch(manifest.task_id, plan, target, destLoop, escalation), builder.attempt, escalation.fallback_attempt);
 			}
 		}
 	}

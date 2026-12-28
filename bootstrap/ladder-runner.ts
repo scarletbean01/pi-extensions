@@ -18,17 +18,18 @@ import {
 import type { Host } from "./host.ts";
 import {
 	buildSuccessionSpecFromLadder, clearLadderCommitError, collectLadderAttempts, isParkedBuilderUnavailable, isPermanentLadderCommitError,
-	ladderCanStillMove, ladderFinalPath,
+	ladderCanStillMove, ladderFinalPath, loopAllowsStandingPartial,
 	readBoundLadderSpecs, readLadderCommitError, readLadderFinal, readNodeCancelCause, readRootWorkerConfigSafe,
 	runAttemptBudgetInfo, writeLadderCommitError, writeLadderFinal, type LadderFinalRecord,
 } from "./ladder-state.ts";
 import { decideLadderStep, remainingLadderTries, slotForNextAttempt, type LadderNextStep } from "./model-ladder.ts";
 import { admission, evaluateJoinAdmission, evaluateSinglePredecessorStatus, executionOf, processState, sourceNode, sourceRecord } from "./node-admission.ts";
 import { ownershipPath, ownershipRecord, parseOwnershipRecord, publishFailFast } from "./ownership.ts";
-import { attemptKey, attemptNumber, finalizeReview, readFinalization, reviewLoopFor, revisionCapacity, revisionReserved, settleReviewFailure } from "./review-loop.ts";
+import { attemptKey, attemptNumber, finalizeReview, readFinalization, reviewLoopFor, reviewVerdict, revisionCapacity, revisionReserved, settleReviewFailure } from "./review-loop.ts";
+import { reviewMemberInputAttempt } from "./review-pairing.ts";
 import {
 	atomicJson, dispositionPath, dispositionRecord, errorMessage, failurePolicyOf,
-	inboundEdgesOf, outboundEdgesOf, parseCompletion, parseWorkerReady, publishExclusive, readJson, readyPath, resultPath, withRunLock,
+	inboundEdgesOf, outboundEdgesOf, parseCompletion, parseDisposition, parseWorkerReady, processAlive, publishExclusive, readJson, readyPath, resultPath, withRunLock,
 	type AgentLaunch, type BootstrapManifest, type WorkerConfig,
 } from "./session-store.ts";
 import { commitNodeSuccessionWithHold } from "./succession.ts";
@@ -222,7 +223,7 @@ export function finalizeLadderNode(params: {
 	// When the dispatcher finalizes a standing partial/success result (e.g. cap cut the ladder short after the
 	// worker already suppressed its interim offer), publish the missing durable offer so dependents can consume it.
 	// In a review loop, a successful builder's approval/forward handoff is owned by the reviewer, not finalizeLadderNode.
-	if (record.final_outcome === "partial" || (record.final_outcome === "success" && !loop)) {
+	if ((record.final_outcome === "partial" && !loop?.member_ladders?.includes(entry.instance_id)) || (record.final_outcome === "success" && !loop)) {
 		try {
 			const resFile = resultPath(manifest.session_dir, record.last_key);
 			const rootCfg = readRootWorkerConfigSafe(manifest.session_dir, entry.instance_id);
@@ -296,7 +297,11 @@ function checkUnadmittedDependencies(
 	const src = inbound[0]!;
 	const sourceLoop = reviewLoopFor(rootCfg.review_plan, src);
 	const awaitedLoop = sourceLoop !== reviewLoopFor(rootCfg.review_plan, rootCfg.instance_id) ? sourceLoop : undefined;
-	const single = evaluateSinglePredecessorStatus({ ...rootCfg, predecessor: src }, awaitedLoop);
+	const memberRetry = sourceLoop?.member_ladders?.includes(entry.instance_id);
+	const sourceAttempt = memberRetry ? reviewMemberInputAttempt(manifest.session_dir, manifest.task_id, entry.instance_id, 1, src, true) : undefined;
+	if (memberRetry && !sourceAttempt) return { outcome: "wait" };
+	const incoming = { ...rootCfg, predecessor: src, ...(sourceAttempt ? { predecessor_attempt: attemptNumber(sourceAttempt) } : {}) };
+	const single = evaluateSinglePredecessorStatus(incoming, awaitedLoop);
 	if (single.blocked) {
 		return { outcome: "blocked", reason: single.blocked.reason, causes: single.blocked.causes };
 	}
@@ -309,7 +314,7 @@ function checkUnadmittedDependencies(
 			}
 			if (!single.execution && processState(rootCfg, src) === "exited") {
 				// Re-read the upstream result once before settling permanently as needs_attention.
-				const recheck = evaluateSinglePredecessorStatus({ ...rootCfg, predecessor: src }, awaitedLoop);
+				const recheck = evaluateSinglePredecessorStatus(incoming, awaitedLoop);
 				if (recheck.blocked) return { outcome: "blocked", reason: recheck.blocked.reason, causes: recheck.blocked.causes };
 				if (recheck.execution) return { outcome: "wait" };
 				const reason = `Upstream dependency ${node} exited without recording an outcome`;
@@ -434,6 +439,8 @@ export async function advanceModelLadders(
 				: [];
 			const loop = manifest.review_plan ? reviewLoopFor(manifest.review_plan, entry.instance_id) : undefined;
 			const isLoopBuilder = Boolean(loop && loop.target === entry.instance_id);
+			const isOtherLoopMember = Boolean(loop && !isLoopBuilder);
+			const loopFinal = loop && readFinalization(manifest.session_dir, manifest.task_id, loop, loop.reviewer);
 
 			// Finding 5: root blocked/skipped by upstream dependencies is final — launch nothing!
 			if (collected.root_blocked) {
@@ -472,7 +479,7 @@ export async function advanceModelLadders(
 			if (operatorCancelled && last.outcome !== "successful") {
 				clearLadderCommitError(manifest.session_dir, entry.instance_id);
 				const cancelReason = last.reason ?? rootCancel.reason ?? lastCancel.reason ?? "Cancelled before next ladder attempt";
-				if (isLoopBuilder && loop && manifest.review_plan && last.outcome !== "rejected") {
+				if (loop && manifest.review_plan && last.outcome !== "rejected") {
 					try {
 						settleReviewFailure(
 							{
@@ -514,6 +521,8 @@ export async function advanceModelLadders(
 				continue;
 			}
 
+			// A successful review (including rejection) or middle pass is parked, not terminal.
+			if (isOtherLoopMember && !loopFinal && last.outcome === "successful") continue;
 			const { remaining, cap_label } = runAttemptBudgetInfo(manifest);
 			const step = decideLadderStep({
 				ladder,
@@ -592,10 +601,81 @@ export async function advanceModelLadders(
 				};
 			}
 
+			if (loop?.reviewer === entry.instance_id && loopFinal && isOtherLoopMember && last.outcome === "successful") {
+				const comp = parseCompletion(readJson<unknown>(resultPath(manifest.session_dir, lastKey)), {
+					run_id: manifest.task_id, instance_id: last.instance_id, attempt_id: last.attempt_id, version: manifest.version,
+				});
+				if (reviewVerdict(loop, comp.result) === "reject") {
+					let cancelledReason: string | undefined;
+					const dispFile = dispositionPath(manifest.session_dir, lastKey);
+					if (existsSync(dispFile)) {
+						try {
+							const disp = parseDisposition(readJson<unknown>(dispFile), {
+								run_id: manifest.task_id, node_id: entry.node_id, persona_name: entry.persona_name,
+								instance_id: last.instance_id, attempt_id: last.attempt_id,
+							});
+							if (disp.state === "cancelled") cancelledReason = disp.reason;
+						} catch { /* fall through */ }
+					}
+					if (cancelledReason !== undefined) {
+						if (collected.latest_succession && collected.latest_succession.phase === "admitted") {
+							try {
+								updateNodeSuccession(manifest.session_dir, manifest.task_id, entry.instance_id, collected.latest_succession.sequence, () => ({
+									phase: "failed",
+									error: cancelledReason,
+								}));
+							} catch { /* best effort */ }
+						}
+						pendingWakeUps.push(...finalizeLadderNode({
+							manifest,
+							entry,
+							releaseSuccessors: succRelease,
+							record: {
+								version: 1,
+								run_id: manifest.task_id,
+								node_id: entry.node_id,
+								root_instance_id: entry.instance_id,
+								final_outcome: "cancelled",
+								last_attempt: last.attempt,
+								last_instance_id: last.instance_id,
+								last_attempt_id: last.attempt_id,
+								last_key: lastKey,
+								last_model: last.model,
+								last_rung_index: last.rung_index,
+								last_try_in_rung: last.try_in_rung,
+								reason: cancelledReason,
+								finalized_at: new Date().toISOString(),
+							},
+						}));
+						finalized++;
+						continue;
+					}
+					effectiveStep = {
+						action: "finished", final_outcome: loopFinal.exhausted?.state === "needs_attention" ? "exhausted" : "failure",
+						reason: loopFinal.exhausted?.reason ?? "Review was finalized without approval",
+					};
+				}
+			}
+			if (isOtherLoopMember && loopFinal && (effectiveStep.action === "fresh_same_rung" || effectiveStep.action === "next_rung")) {
+				effectiveStep = { action: "finished", final_outcome: last.status === "partial" ? "partial" : "failure", reason: last.reason ?? "Review loop has finalized" };
+			}
+
 			if (effectiveStep.action === "finished") {
-				// If a review-loop builder's ladder is exhausted by failure/rejection, settle the review loop first
-				// so finalizeLadderNode sees the finalized loop and releases the shared checkout hold.
-				if (isLoopBuilder && loop && manifest.review_plan && (effectiveStep.final_outcome === "failure" || effectiveStep.final_outcome === "exhausted")) {
+				if (isOtherLoopMember && !last.status) {
+					// Error/timeout evidence alone does not prove that a resultless writer stopped.
+					const ready = readyPath(manifest.session_dir, last.instance_id);
+					if (existsSync(ready)) {
+						try {
+							const record = parseWorkerReady(readJson<unknown>(ready));
+							if (record.task_id !== manifest.task_id || record.token !== manifest.token || record.instance_id !== last.instance_id || processAlive(record)) continue;
+						} catch { continue; }
+					} else if (!collected.latest_succession || collected.latest_succession.phase !== "failed") continue;
+				}
+				const standingMemberPartial = isOtherLoopMember && effectiveStep.final_outcome === "partial";
+				const rootCfg = standingMemberPartial && readRootWorkerConfigSafe(manifest.session_dir, entry.instance_id);
+				if (standingMemberPartial && !loopFinal && loop && rootCfg && loopAllowsStandingPartial(rootCfg, loop)) continue;
+				// Settle the review loop before finalizing, so the shared checkout hold can be released.
+				if (loop && manifest.review_plan && (effectiveStep.final_outcome === "failure" || effectiveStep.final_outcome === "exhausted" || standingMemberPartial)) {
 					try {
 						if (last.outcome === "rejected" && last.review_attempt !== undefined) {
 							finalizeReview(manifest.session_dir, manifest.task_id, loop, last.review_attempt, effectiveStep.reason, "dispatcher", {
@@ -613,7 +693,8 @@ export async function advanceModelLadders(
 									factory_managed: manifest.factory_managed,
 									roster: manifest.pane_manifest,
 								},
-								{ state: "failed", reason: effectiveStep.reason, causes: [{ node_id: entry.node_id, state: "failed", reason: effectiveStep.reason }] },
+								{ state: standingMemberPartial ? "partial" : "failed", reason: effectiveStep.reason, causes: [{ node_id: entry.node_id, state: standingMemberPartial ? "partial" : "failed", reason: effectiveStep.reason }] },
+								undefined, { terminalReviewerLadder: entry.instance_id === loop.reviewer },
 							);
 						}
 					} catch { /* best effort; finalization reconciled elsewhere */ }
@@ -802,8 +883,10 @@ export async function advanceModelLadders(
 			try {
 				const specs = readBoundLadderSpecs(manifest.session_dir, manifest.task_id, manifest.token, entry.instance_id);
 				const sequence = (collected.latest_succession?.sequence ?? 0) + 1;
-				const successorInstanceId = successorInstanceForAttempt(entry.instance_id, effectiveStep.next_attempt);
-				const successorAttemptId = `${successorInstanceId}.${effectiveStep.next_attempt}`;
+				// Non-builders retry the same iteration. A fresh instance makes the attempt ID unique
+				// without reserving another builder/reviewer pass or changing the review pairing.
+				const successorInstanceId = successorInstanceForAttempt(entry.instance_id, isOtherLoopMember ? sequence + 1 : effectiveStep.next_attempt);
+				const successorAttemptId = `${successorInstanceId}.${isOtherLoopMember ? last.attempt : effectiveStep.next_attempt}`;
 				const boundSpec = buildSuccessionSpecFromLadder({
 					specs,
 					sequence,

@@ -59,7 +59,7 @@ import {
 	readEscalation, readFinalization, readLoopTransition, revisionCapacity, revisionExhaustionReason,
 	revisionReserved, reviewLoopFor, reviewRoutes, reviewVerdict, type EscalationRecord, type ReviewLoop,
 } from "./review-loop.ts";
-import { requireReviewedBuilderAttempt, reviewAttemptForBuilder, reviewMemberAttempt } from "./review-pairing.ts";
+import { requireReviewedBuilderAttempt, reviewAttemptForBuilder, reviewMemberAttempt, reviewMemberInputAttempt } from "./review-pairing.ts";
 import {
 	assertNoSymlinkPath, assertSimpleIdentifier, assertTaskId, commandProcessGroupPath,
 	coordAnchorPath, coordMetaRecordDigest, dependencyPolicyOf, dispositionPath, errorMessage,
@@ -93,7 +93,7 @@ import {
 import type { DelegateEvidence } from "./delegate-evidence.ts";
 import { modelFailureLabel, readModelFailureCause, type ModelFailureCause } from "./model-failure.ts";
 import { activeClaimedRevisionAttempt, collectLadderAttempts, isParkedBuilderUnavailable, readLadderCommitError, resolveLadderNodeSpeaker, runAttemptBudgetInfo } from "./ladder-state.ts";
-import { ladderFinalPath, readLadderFinal, resolveBuilderAttemptRecord } from "./ladder-speaker.ts";
+import { ladderFinalPath, readLadderFinal, resolveBuilderAttemptRecord, resolveLadderAttemptRecord } from "./ladder-speaker.ts";
 import { skippedLadderRungs, slotForNextAttempt, summarizeLadder, type LadderAttemptRecord } from "./model-ladder.ts";
 
 /** One agent's observable state, derived from durable files only (never from Herdr idle status). */
@@ -733,7 +733,7 @@ export function readAttemptWriteScope(
 	agentExecution?: ExecutionState,
 ): { assessment?: WriteScopeAssessment; error?: string } {
 	if (manifest.session_dir_removed) return {};
-	const key = attemptKey(manifest.review_plan, entry.instance_id, number);
+	const key = resolveLadderAttemptRecord(manifest.session_dir, manifest.task_id, entry.instance_id, number, Boolean(manifest.review_plan)).key;
 	const allowed = entry.write_scope_paths ?? entry.write_paths ?? [];
 	const mode = writeScopeModeOf(manifest);
 	const rec = readWriteScopeRecordSafe(manifest.session_dir, key);
@@ -801,8 +801,8 @@ export function reviewAttempt(
 	const isFallbackAttempt = Boolean(loop.fallback?.instance_id && number === fallbackAttemptNumber(loop));
 	const fallbackBuilder = isFallbackAttempt && entry.instance_id === loop.target
 		? requireReviewedBuilderAttempt(manifest.session_dir, manifest.task_id, loop, number) : undefined;
-	const resolvedBuilder = entry.instance_id === loop.target && !fallbackBuilder
-		? resolveBuilderAttemptRecord(manifest.session_dir, manifest.task_id, loop.target, number, Boolean(manifest.review_plan))
+	const resolvedBuilder = !fallbackBuilder
+		? resolveLadderAttemptRecord(manifest.session_dir, manifest.task_id, entry.instance_id, number, Boolean(manifest.review_plan))
 		: undefined;
 	const actorInstance = fallbackBuilder?.instance ?? resolvedBuilder?.instance_id ?? entry.instance_id;
 	const actorPersona = fallbackBuilder && actorInstance === loop.fallback?.instance_id ? loop.fallback.persona : entry.persona_name;
@@ -867,8 +867,13 @@ export function readCancelledRejection(
 	const file = dispositionPath(manifest.session_dir, attemptId);
 	if (!existsSync(file)) return;
 	finalization ??= readFinalization(manifest.session_dir, manifest.task_id, loop, entry.instance_id, manifest.topology, manifest.version);
-	if (finalization?.finalized_by !== "dispatcher" || finalization.attempt_id !== attemptId || reviewVerdict(loop, result) !== "reject") return;
-	const disposition = parseDisposition(readJson<unknown>(file), { ...expectationFor(manifest, entry), attempt_id: attemptId });
+	const attemptNum = attemptNumber(attemptId);
+	const logicalAttemptId = `${entry.instance_id}.${attemptNum}`;
+	if (finalization?.finalized_by !== "dispatcher" ||
+		(finalization.attempt_id !== attemptId && finalization.attempt_id !== logicalAttemptId) ||
+		reviewVerdict(loop, result) !== "reject") return;
+	const speaker = resolveLadderAttemptRecord(manifest.session_dir, manifest.task_id, entry.instance_id, attemptNum, true);
+	const disposition = parseDisposition(readJson<unknown>(file), { ...expectationFor(manifest, entry), instance_id: speaker.instance_id, attempt_id: attemptId });
 	if (disposition.state === "cancelled") return disposition;
 }
 
@@ -1300,7 +1305,13 @@ export function observeRunStatus(
 		} catch (error) { reviewErrors.set(entry.instance_id, errorMessage(error)); }
 	}
 
-	const keyFor = (entry: AgentLaunch) => attemptKey(manifest.review_plan, entry.instance_id, reviewAttempts.get(entry.instance_id)?.number);
+	const memberAttemptRecord = (entry: AgentLaunch, attempt = reviewAttempts.get(entry.instance_id)?.number ?? 1) => {
+		const loop = reviewLoopFor(manifest.review_plan, entry.instance_id);
+		return available && loop?.member_ladders?.includes(entry.instance_id)
+			? resolveLadderAttemptRecord(manifest.session_dir, manifest.task_id, entry.instance_id, attempt, true)
+			: { instance_id: entry.instance_id, key: attemptKey(manifest.review_plan, entry.instance_id, attempt) };
+	};
+	const keyFor = (entry: AgentLaunch) => memberAttemptRecord(entry).key;
 
 	// A node is settled once it has a result, or a record that it never executed: a successor's undelivered handoff no longer matters then.
 	const finished = new Set(manifest.pane_manifest.filter(entry => available && (existsSync(resultPath(manifest.session_dir, keyFor(entry))) || existsSync(dispositionPath(manifest.session_dir, keyFor(entry))))).map(entry => entry.instance_id));
@@ -1325,7 +1336,7 @@ export function observeRunStatus(
 	if (available) for (const entry of manifest.pane_manifest) {
 		for (const sourceId of (reviewAttempts.get(entry.instance_id)?.source ? [reviewAttempts.get(entry.instance_id)!.source!] : inboundEdgesOf(entry))) {
 			try {
-				const view = describeHandoff(manifest.session_dir, sourceId, keyFor(entry), { run_id: manifest.task_id, source_instance_id: sourceId, destination: { node_id: entry.node_id, instance_id: entry.instance_id, attempt_id: manifest.review_plan ? keyFor(entry) : entry.attempt_id }, version: expectedResultVersion(manifest) }, sourceScope(sourceId), entry.instance_id);
+				const view = describeHandoff(manifest.session_dir, sourceId, keyFor(entry), { run_id: manifest.task_id, source_instance_id: sourceId, destination: { node_id: entry.node_id, instance_id: memberAttemptRecord(entry).instance_id, attempt_id: manifest.review_plan ? keyFor(entry) : entry.attempt_id }, version: expectedResultVersion(manifest) }, sourceScope(sourceId), entry.instance_id);
 				if (view) handoffs.set(`${sourceId}->${entry.instance_id}`, view);
 			} catch { /* one unreadable record must not hide the run */ }
 		}
@@ -1336,8 +1347,8 @@ export function observeRunStatus(
 				try {
 					const { predecessor: revSource } = revisionSourceForAttempt(manifest.session_dir, manifest.task_id, revLoop, entry.instance_id, nextAttempt, inboundEdgesOf(entry)[0]);
 					if (!revSource) continue;
-					const nextKey = attemptKey(manifest.review_plan, entry.instance_id, nextAttempt);
-					const view = describeHandoff(manifest.session_dir, revSource, nextKey, { run_id: manifest.task_id, source_instance_id: revSource, destination: { node_id: entry.node_id, instance_id: entry.instance_id, attempt_id: `${entry.instance_id}.${nextAttempt}` }, version: expectedResultVersion(manifest) }, sourceScope(revSource), entry.instance_id);
+					const next = memberAttemptRecord(entry, nextAttempt);
+					const view = describeHandoff(manifest.session_dir, revSource, next.key, { run_id: manifest.task_id, source_instance_id: revSource, destination: { node_id: entry.node_id, instance_id: next.instance_id, attempt_id: next.key }, version: expectedResultVersion(manifest) }, sourceScope(revSource), entry.instance_id);
 					if (view?.rejections.length) revisionRejections.set(entry.instance_id, view);
 				} catch { /* one unreadable record must not hide the run */ }
 			}
@@ -1420,7 +1431,7 @@ export function observeRunStatus(
 		const key = keyFor(entry);
 		const loop = reviewLoopFor(manifest.review_plan, entry.instance_id);
 		const attemptId = manifest.review_plan ? key : entry.attempt_id;
-		const expected = { ...expectationFor(manifest, entry), attempt_id: attemptId };
+		const expected = { ...expectationFor(manifest, entry), instance_id: memberAttemptRecord(entry).instance_id, attempt_id: attemptId };
 		const source = reviewAttempts.get(entry.instance_id)?.source;
 		const inbound = source ? [source] : inboundEdgesOf(entry);
 		const outboundTargets = outboundEdgesOf(manifest.pane_manifest, entry.instance_id);
@@ -1567,7 +1578,7 @@ export function observeRunStatus(
 			state.error ??= cancelInfo.error;
 			workerErrors.push(`${label}: ${cancelInfo.error}`);
 		}
-		const claimInfo = available ? readOutcomeClaimSafe(manifest.session_dir, { ...cancelIdentity(manifest, entry), attempt_id: attemptId }, key) : {};
+		const claimInfo = available ? readOutcomeClaimSafe(manifest.session_dir, { ...cancelIdentity(manifest, entry), instance_id: memberAttemptRecord(entry).instance_id, attempt_id: attemptId }, key) : {};
 		if (claimInfo.error) {
 			state.error ??= claimInfo.error;
 			workerErrors.push(`${label}: ${claimInfo.error}`);
@@ -1626,7 +1637,7 @@ export function observeRunStatus(
 		if (available && loop) {
 			try {
 				finalization = readFinalization(manifest.session_dir, manifest.task_id, loop, entry.instance_id, manifest.topology, manifest.version);
-				let expectedFinalAttemptId = attemptId;
+				let expectedFinalAttemptId = attemptKey(manifest.review_plan, entry.instance_id, attemptNumber(attemptId));
 				if (loop.target === entry.instance_id && loop.builder_ladder_tries !== undefined && entry.model_ladder?.length) {
 					const collected = collectLadderAttempts({
 						sessionDir: manifest.session_dir,
@@ -1774,10 +1785,10 @@ export function observeRunStatus(
 								const deadMembers = loop.members.filter(memberId => {
 									// A ladder builder whose ladder has not finalized yet can be replaced by the dispatcher;
 									// a cancelled ladder builder is not a dead parked agent waiting for feedback.
-									if (memberId === loop.target && loop.builder_ladder_tries !== undefined) {
-										if (!existsSync(ladderFinalPath(manifest.session_dir, loop.target))) return false;
+									if ((memberId === loop.target && loop.builder_ladder_tries !== undefined) || loop.member_ladders?.includes(memberId)) {
+										if (!existsSync(ladderFinalPath(manifest.session_dir, memberId))) return false;
 										try {
-											const lf = readLadderFinal(manifest.session_dir, manifest.task_id, loop.target);
+											const lf = readLadderFinal(manifest.session_dir, manifest.task_id, memberId);
 											if (lf?.final_outcome === "cancelled") return false;
 										} catch { /* fall through */ }
 									}
@@ -1785,9 +1796,7 @@ export function observeRunStatus(
 									if (!memberEntry || (memberEntry.status !== "closed" && !exited(memberEntry))) return false;
 									if (memberId === entry.instance_id) return true;
 									const memberAttempt = reviewAttempts.get(memberId)?.number ?? 1;
-									const memberKey = (memberId === loop.target && loop.builder_ladder_tries !== undefined)
-										? resolveBuilderAttemptRecord(manifest.session_dir, manifest.task_id, memberId, memberAttempt, true).key
-										: attemptKey(manifest.review_plan, memberId, memberAttempt);
+									const memberKey = resolveLadderAttemptRecord(manifest.session_dir, manifest.task_id, memberId, memberAttempt, true).key;
 									return existsSync(resultPath(manifest.session_dir, memberKey));
 								});
 								if (deadMembers.length) {
@@ -1852,8 +1861,8 @@ export function observeRunStatus(
 					try {
 						const nextAttemptKey = (loop.target === entry.instance_id && loop.builder_ladder_tries !== undefined && entry.model_ladder?.length)
 							? resolveBuilderAttemptRecord(manifest.session_dir, manifest.task_id, entry.instance_id, attemptNum + 1, true).key
-							: attemptKey(manifest.review_plan, entry.instance_id, attemptNum + 1);
-						if (readLoopTransition(manifest.session_dir, manifest.task_id, entry.instance_id, attemptNum)?.winner === "revision" &&
+							: memberAttemptRecord(entry, attemptNum + 1).key;
+						if (readLoopTransition(manifest.session_dir, manifest.task_id, memberAttemptRecord(entry).instance_id, attemptNum)?.winner === "revision" &&
 							!existsSync(resultPath(manifest.session_dir, nextAttemptKey))) {
 							openRevisionTransition = true;
 							state.execution = "needs_attention";
@@ -2264,7 +2273,8 @@ export function observeRunStatus(
 						}
 					}
 					if (revDecision?.exhausted?.state === "failed" && revState && revEntry) {
-						if (esc.phase === "failed" && !existsSync(fbResFile) && !existsSync(resultPath(manifest.session_dir, `${esc.reviewer}.${esc.fallback_attempt}`))) {
+						const revFallbackKey = resolveLadderAttemptRecord(manifest.session_dir, manifest.task_id, esc.reviewer, esc.fallback_attempt, true).key;
+						if (esc.phase === "failed" && !existsSync(fbResFile) && !existsSync(resultPath(manifest.session_dir, revFallbackKey))) {
 							targetState.execution = "failed";
 							targetState.execution_reason = revDecision.exhausted.reason;
 							targetState.parked = false;
@@ -2278,11 +2288,17 @@ export function observeRunStatus(
 				const finalized = Boolean(revDecision);
 				if (esc) {
 					const fbAttKey = attemptKey(manifest.review_plan, esc.fallback_instance_id, esc.fallback_attempt);
-					const revAttKey = attemptKey(manifest.review_plan, esc.reviewer, esc.fallback_attempt);
+					const revAttKey = resolveLadderAttemptRecord(manifest.session_dir, manifest.task_id, esc.reviewer, esc.fallback_attempt, true).key;
 					const fbStarted = existsSync(handoffClaimPath(manifest.session_dir, fbAttKey, loop.reviewer)) ||
 						existsSync(join(manifest.session_dir, `${fbAttKey}.progress.json`)) ||
 						existsSync(resultPath(manifest.session_dir, fbAttKey));
-					const revStarted = existsSync(handoffClaimPath(manifest.session_dir, revAttKey, esc.fallback_instance_id)) ||
+					let revFallbackClaimed = existsSync(handoffClaimPath(manifest.session_dir, revAttKey, esc.fallback_instance_id));
+					if (!revFallbackClaimed && loop.member_ladders?.includes(esc.reviewer)) {
+						try {
+							revFallbackClaimed = Boolean(reviewMemberInputAttempt(manifest.session_dir, manifest.task_id, esc.reviewer, esc.fallback_attempt, esc.fallback_instance_id));
+						} catch { /* ignore unreadable claim */ }
+					}
+					const revStarted = revFallbackClaimed ||
 						existsSync(join(manifest.session_dir, `${revAttKey}.progress.json`)) ||
 						existsSync(resultPath(manifest.session_dir, revAttKey));
 					const interruptedReason = !revDecision
@@ -2433,8 +2449,10 @@ export function observeRunStatus(
 					rootState.delivery = succComp.delivery;
 					rootState.execution = executionFromResult(succComp.result.status).state;
 					rootState.execution_reason = succComp.result.summary;
+					const succLoop = manifest.review_plan ? reviewLoopFor(manifest.review_plan, rootEntry.instance_id) : undefined;
+					const succLoopOpen = Boolean(succLoop && !readFinalization(manifest.session_dir, manifest.task_id, succLoop, succLoop.reviewer, manifest.topology, manifest.version));
 					if (succComp.result.status !== "failure") {
-						settledPending.add(rootState.node_id);
+						if (!succLoopOpen) settledPending.add(rootState.node_id);
 						delete rootState.error;
 					} else {
 						rootState.error = succComp.result.summary;
@@ -2532,14 +2550,19 @@ export function observeRunStatus(
 					})()
 					: undefined;
 				const lastCollected = collected.attempts.at(-1);
-				const activeClaimedRev = (isLoopBuilder && rootLoop && lastCollected && !collected.final_record)
-					? activeClaimedRevisionAttempt(manifest.session_dir, rootLoop.reviewer, lastCollected.instance_id, lastCollected.attempt)
+				const defaultRevSource = isLoopBuilder ? rootLoop?.reviewer : rootEntry.predecessor ?? inboundEdgesOf(rootEntry)[0];
+				const revSourceForAttempt = (n: number): string | undefined =>
+					!isLoopBuilder && rootLoop?.reviewer === rootEntry.instance_id && rootLoop.fallback?.instance_id && n === fallbackAttemptNumber(rootLoop)
+						? rootLoop.fallback.instance_id
+						: defaultRevSource;
+				const activeClaimedRev = (rootLoop && defaultRevSource && lastCollected && !collected.final_record)
+					? activeClaimedRevisionAttempt(manifest.session_dir, revSourceForAttempt, lastCollected.instance_id, lastCollected.attempt)
 					: undefined;
 				if (activeSucc && latestSucc && !collected.final_record && lastCollected?.instance_id !== latestSucc.successor_instance_id) {
 					rootState.attempt_id = latestSucc.successor_attempt_id;
 				} else if (lastCollected) {
 					rootState.attempt_id = activeClaimedRev !== undefined ? `${lastCollected.instance_id}.${activeClaimedRev}` : lastCollected.attempt_id;
-					if (activeClaimedRev !== undefined && isLoopBuilder && !collected.final_record) {
+					if (activeClaimedRev !== undefined && !collected.final_record) {
 						const rdyFile = readyPath(manifest.session_dir, lastCollected.instance_id);
 						let alive = false;
 						if (existsSync(rdyFile)) {
@@ -2554,7 +2577,7 @@ export function observeRunStatus(
 							settledPending.delete(rootState.node_id);
 							if (!pending.includes(rootState.node_id)) pending.push(rootState.node_id);
 						}
-					} else if (isLoopBuilder && lastCollected.instance_id === latestSucc?.successor_instance_id && !collected.final_record) {
+					} else if (rootLoop && lastCollected.instance_id === latestSucc?.successor_instance_id && !collected.final_record) {
 						const lastResFile = resultPath(manifest.session_dir, lastCollected.attempt_id);
 						if (existsSync(lastResFile)) {
 							try {
@@ -2573,6 +2596,9 @@ export function observeRunStatus(
 								rootState.delivery = lastComp.delivery;
 								rootState.execution = executionFromResult(lastComp.result.status).state;
 								rootState.execution_reason = lastComp.result.summary;
+								if (rootLoop.reviewer === rootEntry.instance_id && reviewVerdict(rootLoop, lastComp.result) === "reject") {
+									rootState.execution = "waiting";
+								}
 								if (lastComp.result.status === "success" && lastCollected.outcome !== "rejected") {
 									const rdyFile = readyPath(manifest.session_dir, lastCollected.instance_id);
 									let alive = false;
@@ -2603,6 +2629,7 @@ export function observeRunStatus(
 				rootState.ladder_rung_tries = summary.rung_tries_allowed;
 				rootState.ladder_attempts = collected.attempts;
 				if (collected.final_record) {
+					const revDecision = rootLoop && readFinalization(manifest.session_dir, manifest.task_id, rootLoop, rootLoop.reviewer, manifest.topology, manifest.version);
 					rootState.current_model = collected.final_record.last_model;
 					rootState.waiting_for_next_agent = false;
 					settledPending.add(rootState.node_id);
@@ -2611,10 +2638,7 @@ export function observeRunStatus(
 						if (workerErrors[idx]!.startsWith(`${nodeLabel(rootEntry)}:`)) workerErrors.splice(idx, 1);
 					}
 					if (collected.final_record.final_outcome === "exhausted" || collected.final_record.final_outcome === "failure") {
-						const revDecision = isLoopBuilder && rootLoop
-							? readFinalization(manifest.session_dir, manifest.task_id, rootLoop, rootLoop.reviewer, manifest.topology, manifest.version)
-							: undefined;
-						if (revDecision?.exhausted?.state === "needs_attention") {
+						if ((isLoopBuilder || rootLoop?.reviewer === rootEntry.instance_id) && revDecision?.exhausted?.state === "needs_attention") {
 							rootState.execution = "needs_attention";
 						} else {
 							rootState.execution = "failed";
@@ -2642,6 +2666,14 @@ export function observeRunStatus(
 						rootState.state = "done";
 						rootState.execution_reason = collected.final_record.reason;
 						delete rootState.error;
+					}
+					if (rootLoop?.reviewer === rootEntry.instance_id && revDecision) {
+						rootState.finalized = true;
+						rootState.parked = false;
+						const blocked = blockedReviewForwardEdge(rootLoop, revDecision, rootEntry.node_id, {
+							state: rootState.execution, reason: rootState.execution_reason, causes: rootState.execution_causes,
+						});
+						if (blocked) closedReviewEdges.set(rootEntry.instance_id, blocked);
 					}
 					continue;
 				}

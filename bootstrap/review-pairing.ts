@@ -1,6 +1,8 @@
 import { join } from "node:path";
-import { fallbackAttemptNumber, type ReviewLoop } from "./review-plan.ts";
-import { isRecord, pathEntryExists, publishExclusive, readJson, readStartupJson } from "./session-store.ts";
+import { resolveLadderAttemptRecord, resolveLadderRootInstance } from "./ladder-speaker.ts";
+import { readNodeSuccessions } from "./succession-store.ts";
+import { attemptNumber, fallbackAttemptNumber, type ReviewLoop } from "./review-plan.ts";
+import { isRecord, pathEntryExists, publishExclusive, readRegularJsonNoSymlink, readStartupJson } from "./session-store.ts";
 
 export interface BuilderAttempt {
 	instance: string;
@@ -83,6 +85,23 @@ export function reviewMemberAttempt(dir: string, run: string, loop: ReviewLoop, 
 	}
 }
 
+/** Locate the original upstream handoff; a failure retry has its own succession receipt instead. */
+export function reviewMemberInputAttempt(dir: string, run: string, member: string, iteration: number, source: string, allowOffer = false): string | undefined {
+	let { instance_id: speaker } = resolveLadderAttemptRecord(dir, run, member, iteration, true);
+	for (const rec of readNodeSuccessions(dir, run, member).reverse()) {
+		if (rec.successor_instance_id === speaker && attemptNumber(rec.successor_attempt_id) === iteration) speaker = rec.predecessor_instance_id;
+	}
+	const key = `${speaker}.${iteration}`;
+	const claimFile = join(dir, `${key}.from-${source}.handoff.json`);
+	const offerFile = join(dir, `${key}.from-${source}.handoff-offer.json`);
+	const file = pathEntryExists(claimFile) ? claimFile : allowOffer && pathEntryExists(offerFile) ? offerFile : undefined;
+	if (!file) return undefined;
+	const raw = readRegularJsonNoSymlink<unknown>(file, "review member upstream handoff");
+	if (isRecord(raw) && raw.run_id === run && isRecord(raw.destination) && raw.destination.instance_id === speaker && raw.destination.attempt_id === key &&
+		isRecord(raw.source) && raw.source.instance_id === source && typeof raw.source.attempt_id === "string") return raw.source.attempt_id;
+	throw new Error(`Invalid upstream handoff for ${key} from ${source}`);
+}
+
 /**
  * Derive the builder attempt that an incoming handoff to the reviewer carries,
  * walking accepted handoff claims backwards across middle loop members when needed.
@@ -100,7 +119,7 @@ export function resolveIncomingBuilderAttempt(
 		const n = Number(part);
 		return positiveAttempt(n) ? n : undefined;
 	};
-	let curInst = sourceInstance;
+	let curInst = resolveLadderRootInstance(dir, run, sourceInstance);
 	let curAtt = parseAttNum(sourceAttemptId);
 	const visited = new Set<string>();
 	for (;;) {
@@ -113,20 +132,14 @@ export function resolveIncomingBuilderAttempt(
 		if (!loop.members.includes(curInst) || curAtt === undefined || visited.has(curInst)) return undefined;
 		visited.add(curInst);
 		// Walk backward along accepted handoff claims inside this loop.
-		const targetPrefix = `${curInst}.${curAtt}.from-`;
 		let foundPrev: { instance: string; attempt: number } | undefined;
 		for (const candidate of loop.members) {
 			if (candidate === curInst || candidate === loop.reviewer) continue;
-			const claimFile = join(dir, `${targetPrefix}${candidate}.handoff.json`);
-			if (!pathEntryExists(claimFile)) continue;
 			try {
-				const raw = readJson<unknown>(claimFile);
-				if (isRecord(raw) && raw.run_id === run && isRecord(raw.source) && typeof raw.source.attempt_id === "string") {
-					const n = parseAttNum(raw.source.attempt_id);
-					if (n !== undefined) {
-						foundPrev = { instance: candidate, attempt: n };
-						break;
-					}
+				const n = parseAttNum(reviewMemberInputAttempt(dir, run, curInst, curAtt, candidate));
+				if (n !== undefined) {
+					foundPrev = { instance: candidate, attempt: n };
+					break;
 				}
 			} catch { /* ignore unreadable claim */ }
 		}

@@ -466,8 +466,9 @@ export function formatAuthoritativeBriefWithMeta(
 		if (oc.truncated) anyTruncated = true;
 		lines.push(`Required output contract: ${oc.text}${oc.truncated ? ` [Truncated. ${retrievalHint}]` : ""}`);
 	}
-	const ownDecision = reviewLoopFor(config.review_plan, config.instance_id);
-	if (ownDecision?.reviewer === config.instance_id && ownDecision.structured_review) {
+	const rootInstance = config.succession?.root_instance_id ?? config.instance_id;
+	const ownDecision = reviewLoopFor(config.review_plan, rootInstance);
+	if (ownDecision?.reviewer === rootInstance && ownDecision.structured_review) {
 		lines.push(formatStructuredReviewContractInstructions(ownDecision, options));
 	}
 	if (requiredChecks?.length) {
@@ -476,7 +477,7 @@ export function formatAuthoritativeBriefWithMeta(
 	const inbound = staticTopology?.inbound ?? inboundEdgesOf(config);
 	const hasKnowledge = knowledgeTopicIds.length > 0;
 	const readInputActive = inbound.length > 0
-		|| Boolean(reviewLoopFor(config.review_plan, config.instance_id))
+		|| Boolean(ownDecision)
 		|| collaborationModeOf(config) !== "independent"
 		|| anyTruncated
 		|| hasKnowledge;
@@ -1151,9 +1152,10 @@ export function readBoundedInput(params: {
 		}
 		// Omit builder model usage when a review loop's reviewer reads its builder's result,
 		// so the reviewer never learns which model produced the work.
-		const callerLoop = reviewLoopFor(config.review_plan, config.instance_id);
+		const callerRoot = config.succession?.root_instance_id ?? config.instance_id;
+		const callerLoop = reviewLoopFor(config.review_plan, callerRoot);
 		const hideModelFromReviewer = Boolean(
-			callerLoop && callerLoop.builder_ladder_tries !== undefined && callerLoop.reviewer === config.instance_id &&
+			callerLoop && callerLoop.builder_ladder_tries !== undefined && callerLoop.reviewer === callerRoot &&
 			resolveLadderRootInstance(config.session_dir, config.task_id, targetInstance) === callerLoop.target
 		);
 		const effectiveBuf = hideModelFromReviewer && isRecord(parsed) && "usage" in parsed

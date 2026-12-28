@@ -9,6 +9,8 @@ export interface ReviewLoop extends PlannedDecision {
 	reviewer: string;
 	target: string;
 	members: string[];
+	/** Non-builder roots with ladders; their replacement attempts retain the loop iteration number. */
+	member_ladders?: string[];
 }
 
 export interface ReviewPlan {
@@ -97,6 +99,9 @@ export function parseReviewPlan(raw: unknown): ReviewPlan {
 			!loop.members.includes(loop.reviewer) || !loop.members.includes(loop.target) ||
 			!loop.members.every(id => instance(id) && !ids.has(id) && ids.add(id)) ||
 			!validBuilderLadder || !validMaxRevisions ||
+			(loop.member_ladders !== undefined && (!Array.isArray(loop.member_ladders) || loop.member_ladders.length === 0 ||
+				new Set(loop.member_ladders).size !== loop.member_ladders.length ||
+				!loop.member_ladders.every(id => id !== loop.target && (loop.members as unknown[]).includes(id)))) ||
 			![loop.field, loop.approve, loop.reject].every(value => typeof value === "string" && value.length > 0) ||
 			loop.approve === loop.reject || !["needs_attention", "failed"].includes(String(loop.on_exhausted)) ||
 			(loop.reject_exit_codes !== undefined && (

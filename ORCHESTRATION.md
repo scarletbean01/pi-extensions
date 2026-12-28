@@ -17,6 +17,7 @@ Judge difficulty per ticket and per fix round. State the chosen tier.
 - Run at most two tickets in parallel, each in a separate worktree and tab.
 - Use exactly one independent Claude Code reviewer per ticket: `claude --model opus --effort medium`. It covers Standards and Spec in separate sections of the same session. No fan-out.
 - The internal Pi `reviewer` gate is not the external independent review. Do both for every ticket.
+- In a Direct run, a Pi reviewer or middle node using `models:` retries its own failures on its ladder, judging or checking the same builder pass. Builder rejections do not spend the other nodes' ladder tries. See [Model ladders](bootstrap/README.md#model-ladders-models) when setting the run's attempt cap.
 
 ## Prepare and delegate
 

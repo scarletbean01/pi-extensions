@@ -31,7 +31,7 @@ import { ownershipPath, ownershipRecord, parseOwnershipRecord } from "./ownershi
 import { chainEdges, inspectRun, retryDelivery, type RecoveryDeps, type RecoveryReport, type RecoveryRequest } from "./recovery.ts";
 import {
 	attemptAuthorized, attemptClaimedOrStarted, attemptKey, attemptNumber, blockedReviewForwardEdge,
-	escalationPath, finalizeMemberAfterDecision, finalizeReview, finishReviewFinalizations,
+	escalationPath, fallbackAttemptNumber, finalizeMemberAfterDecision, finalizeReview, finishReviewFinalizations,
 	interruptedEscalationReason, readEscalation, readFinalization, readLoopTransition,
 	reviewFeedbackDestination, reviewIterationForBuilder, reviewLoopFor, reviewVerdict, settleReviewFailure, syntheticFallbackLaunch, updateEscalation,
 	type EscalationRecord, type ReviewLoop,
@@ -56,7 +56,8 @@ import {
 import { advanceAllSuccessions, needsAnySuccessionAdvance } from "./succession.ts";
 import { clearLaunchOwner, isLaunchOwnerAlive, readNodeSuccessions, successionOutcomeKey } from "./succession-store.ts";
 import { advanceModelLadders, finalizeCancelledLadderEntry } from "./ladder-runner.ts";
-import { activeClaimedRevisionAttempt, collectLadderAttempts, needsAnyLadderAdvance, readLadderFinal, resolveLadderNodeSpeaker } from "./ladder-state.ts";
+import { activeClaimedRevisionAttempt, collectLadderAttempts, needsAnyLadderAdvance, readLadderFinal, readNodeCancelCause, resolveLadderNodeSpeaker } from "./ladder-state.ts";
+import { resolveLadderAttemptRecord, resolveLadderRootInstance } from "./ladder-speaker.ts";
 import { contradictoryAdmissionReason, currentAttempt, handoffClaimPath, handoffOfferPath, markHandoffQueued, parseHandoffOffer, sendViaUnixComs } from "./handoff.ts";
 import { verifyManagedBoundReviewPlan } from "./factory-requests.ts";
 import { effectiveDependencyPolicy, decideAdmission, executionFromResult } from "./outcomes.ts";
@@ -249,9 +250,13 @@ export function statusForVisibilityWithStandaloneRepair(deps: ObservationDeps, t
 
 function attemptRecord(manifest: BootstrapManifest, entry: AgentLaunch, number?: number) {
 	const current = number === undefined ? currentAttempt(manifest, entry) : { number, source: undefined };
-	const key = attemptKey(manifest.review_plan, entry.instance_id, current?.number);
+	const resolved = manifest.review_plan && !manifest.session_dir_removed
+		? resolveLadderAttemptRecord(manifest.session_dir, manifest.task_id, entry.instance_id, current?.number ?? 1, true)
+		: undefined;
+	const instance_id = resolved?.instance_id ?? entry.instance_id;
+	const key = resolved?.key ?? attemptKey(manifest.review_plan, entry.instance_id, current?.number);
 	const attempt_id = manifest.review_plan ? key : entry.attempt_id;
-	return { key, attempt_id, current, expected: { ...expectationFor(manifest, entry), attempt_id } };
+	return { key, attempt_id, instance_id, current, expected: { ...expectationFor(manifest, entry), instance_id, attempt_id } };
 }
 
 function readAttemptForCancel(manifest: BootstrapManifest, entry: AgentLaunch, problems: Map<string, string>) {
@@ -994,9 +999,10 @@ function propagateBlockedChain(manifest: BootstrapManifest, targetedInstances: S
 			if (targetedInstances.has(entry.instance_id)) continue;
 			const attempt = readAttemptForCancel(manifest, entry, problems);
 			if (!attempt) continue;
-			const { current, key: activeKey, attempt_id: activeAttempt } = attempt;
+			const { current, key: activeKey, attempt_id: activeAttempt, instance_id: activeInstanceId } = attempt;
 			let key = activeKey;
 			let attempt_id = activeAttempt;
+			let entryInstanceId = activeInstanceId;
 			let inbound = current?.source ? [current.source] : inboundEdgesOf(entry);
 			const loop = reviewLoopFor(manifest.review_plan, entry.instance_id);
 			const forward = byInstance.get(inboundEdgesOf(entry)[0]);
@@ -1035,8 +1041,10 @@ function propagateBlockedChain(manifest: BootstrapManifest, targetedInstances: S
 				if (sourceIteration === current.number + 1) {
 					// A parked follower's previous result belongs to the previous iteration. Its next attempt can be blocked
 					// before it has a handoff to claim, if the source of that attempt already failed or was cancelled.
-					key = attemptKey(manifest.review_plan, entry.instance_id, sourceIteration);
-					attempt_id = key;
+					const resolvedEntry = resolveLadderAttemptRecord(manifest.session_dir, manifest.task_id, entry.instance_id, sourceIteration, Boolean(manifest.review_plan));
+					entryInstanceId = resolvedEntry.instance_id;
+					key = resolvedEntry.key;
+					attempt_id = manifest.review_plan ? resolvedEntry.attempt_id : attempt_id;
 					inbound = [forward.instance_id];
 				}
 			}
@@ -1058,15 +1066,45 @@ function propagateBlockedChain(manifest: BootstrapManifest, targetedInstances: S
 				let predExec: { state: ExecutionState; causes: CauseRef[]; reason?: string } | undefined;
 				const predRecord = pred === forward && pairedForward ? pairedForward : readAttemptForCancel(manifest, pred, problems);
 				if (!predRecord) continue;
-				const predDispPath = dispositionPath(manifest.session_dir, predRecord.key);
-				const predResPath = resultPath(manifest.session_dir, predRecord.key);
+				let predKey = predRecord.key;
+				let predExpected = predRecord.expected;
+				let ladderWaiting = false;
+				let ladderFinal: ReturnType<typeof readLadderFinal>;
+				if (pred.model_ladder?.length) {
+					const speaker = resolveLadderNodeSpeaker(manifest.session_dir, manifest.task_id, pred.instance_id);
+					if (speaker.state === "done") {
+						ladderFinal = speaker.final;
+						predKey = speaker.final.last_key;
+						predExpected = {
+							...expectationFor(manifest, pred),
+							instance_id: speaker.final.last_instance_id,
+							attempt_id: manifest.review_plan
+								? speaker.final.last_attempt_id
+								: (speaker.final.last_instance_id === pred.instance_id ? pred.attempt_id : speaker.final.last_attempt_id),
+						};
+					} else if (speaker.state === "waiting") {
+						ladderWaiting = true;
+						if (!manifest.review_plan && speaker.active_instance_id !== pred.instance_id) {
+							predKey = speaker.active_instance_id;
+							predExpected = {
+								...expectationFor(manifest, pred),
+								instance_id: speaker.active_instance_id,
+								attempt_id: speaker.active_attempt_id ?? pred.attempt_id,
+							};
+						}
+					}
+				}
+				const predDispPath = dispositionPath(manifest.session_dir, predKey);
+				const predResPath = resultPath(manifest.session_dir, predKey);
 				if (existsSync(predResPath)) {
 					try {
-						const comp = parseCompletion(readJson<unknown>(predResPath), predRecord.expected);
+						const comp = parseCompletion(readJson<unknown>(predResPath), predExpected);
 						const reviewLoop = reviewLoopFor(manifest.review_plan, pred.instance_id);
-						const cancelledDisp = reviewLoop && readCancelledRejection(manifest, pred, reviewLoop, predRecord.key, comp.result);
+						const cancelledDisp = reviewLoop && readCancelledRejection(manifest, pred, reviewLoop, predKey, comp.result);
 						if (cancelledDisp) {
 							predExec = cancelledDisp;
+						} else if (ladderWaiting) {
+							continue;
 						} else if (reviewLoop && reviewLoop.reviewer === pred.instance_id && !reviewLoop.members.includes(entry.instance_id)) {
 							const finalization = readFinalization(manifest.session_dir, manifest.task_id, reviewLoop, pred.instance_id, manifest.topology, manifest.version);
 							if (!finalization) {
@@ -1090,9 +1128,27 @@ function propagateBlockedChain(manifest: BootstrapManifest, targetedInstances: S
 					} catch { continue; }
 				} else if (existsSync(predDispPath)) {
 					try {
-						const disp = parseDisposition(readJson<unknown>(predDispPath), predRecord.expected);
+						const disp = parseDisposition(readJson<unknown>(predDispPath), predExpected);
+						if (ladderWaiting) {
+							if (disp.state !== "cancelled" && disp.state !== "blocked") continue;
+							if (disp.state === "cancelled" && readNodeCancelCause(
+								manifest.session_dir,
+								manifest.task_id,
+								disp.identity.node_id,
+								disp.identity.persona_name,
+								disp.identity.instance_id,
+							).isTimeout) continue;
+						}
 						predExec = { state: disp.state, causes: disp.causes, reason: disp.reason };
 					} catch { continue; }
+				} else if (ladderFinal) {
+					const mapped: ExecutionState | undefined = ladderFinal.final_outcome === "cancelled" ? "cancelled"
+						: ladderFinal.final_outcome === "blocked" ? "blocked"
+						: ladderFinal.final_outcome === "failure" || ladderFinal.final_outcome === "exhausted" ? "failed"
+						: undefined;
+					if (mapped) predExec = { state: mapped, causes: [{ node_id: pred.node_id, state: mapped, reason: ladderFinal.reason }], reason: ladderFinal.reason };
+				} else if (ladderWaiting) {
+					continue;
 				}
 				if (!predExec) continue;
 				const decision = decideAdmission({ policy, predecessor: { node_id: pred.node_id, execution: predExec }, checks: [] });
@@ -1106,7 +1162,7 @@ function propagateBlockedChain(manifest: BootstrapManifest, targetedInstances: S
 			}
 			if (reasons.length > 0) {
 				const path = dispositionPath(manifest.session_dir, key);
-				const record = dispositionRecord({ ...entry, attempt_id, task_id: manifest.task_id }, "blocked", reasons.join("; "), causes, nowIso);
+				const record = dispositionRecord({ ...entry, instance_id: entryInstanceId, attempt_id, task_id: manifest.task_id }, "blocked", reasons.join("; "), causes, nowIso);
 				if (manifest.review_plan) {
 					const wrote = publishExclusive(path, JSON.stringify(record, null, 2) + "\n");
 					if (wrote) {
@@ -1114,7 +1170,7 @@ function propagateBlockedChain(manifest: BootstrapManifest, targetedInstances: S
 						if (loop) {
 							try {
 								settleReviewFailure({
-									...entry, attempt_id, task_id: manifest.task_id,
+									...entry, instance_id: entryInstanceId, attempt_id, task_id: manifest.task_id,
 									session_dir: manifest.session_dir, review_plan: manifest.review_plan, roster: manifest.pane_manifest, factory_managed: manifest.factory_managed,
 								}, { state: "blocked", causes, reason: reasons.join("; ") });
 							} catch (error) {
@@ -1179,7 +1235,7 @@ function activeLadderSuccessor(manifest: BootstrapManifest, entry: AgentLaunch):
 	let key = successionOutcomeKey(rec, Boolean(manifest.review_plan));
 	if (manifest.review_plan) {
 		const loop = reviewLoopFor(manifest.review_plan, entry.instance_id);
-		if (loop && loop.target === entry.instance_id) {
+		if (loop) {
 			try {
 				const collected = collectLadderAttempts({
 					sessionDir: manifest.session_dir,
@@ -1193,9 +1249,14 @@ function activeLadderSuccessor(manifest: BootstrapManifest, entry: AgentLaunch):
 					version: manifest.version,
 				});
 				const last = collected.attempts.at(-1);
-				const activeClaimed = activeClaimedRevisionAttempt(
+				const defaultSource = loop.target === entry.instance_id ? loop.reviewer : inboundEdgesOf(entry)[0];
+				const sourceForAttempt = (n: number): string | undefined =>
+					loop.reviewer === entry.instance_id && loop.fallback?.instance_id && n === fallbackAttemptNumber(loop)
+						? loop.fallback.instance_id
+						: defaultSource;
+				const activeClaimed = defaultSource && activeClaimedRevisionAttempt(
 					manifest.session_dir,
-					loop.reviewer,
+					sourceForAttempt,
 					rec.successor_instance_id,
 					last?.instance_id === rec.successor_instance_id ? last.attempt : attemptNumber(rec.successor_attempt_id),
 				);
@@ -1256,7 +1317,7 @@ function validateForceCloseGrace(manifest: BootstrapManifest, selected: AgentLau
 		const attempt = readAttemptForCancel(manifest, entry, problems);
 		if (!attempt) continue;
 		const { key, expected } = attempt;
-		if (entry.status === "closed" || entry.status === "planned") continue;
+		if ((entry.status === "closed" || entry.status === "planned") && attempt.instance_id === entry.instance_id) continue;
 		if (available && existsSync(resultPath(manifest.session_dir, key))) {
 			const loop = reviewLoopFor(manifest.review_plan, entry.instance_id);
 			let finalizedLoop = !loop;
@@ -1281,12 +1342,19 @@ function validateForceCloseGrace(manifest: BootstrapManifest, selected: AgentLau
 				if (disp.state !== "cancelled" && disp.state !== "needs_attention") continue;
 			} catch { /* fall through */ }
 		}
-		const cancelInfo = available ? readCancelRecordSafe(manifest.session_dir, cancelIdentity(manifest, entry)) : {};
+		const cancelInfo = available
+			? readCancelRecordSafe(manifest.session_dir, cancelIdentity(manifest, attempt.instance_id === entry.instance_id ? entry : { ...entry, instance_id: attempt.instance_id }))
+			: {};
+		const rootCancelInfo = available && attempt.instance_id !== entry.instance_id && !cancelInfo.record && !cancelInfo.error
+			? readCancelRecordSafe(manifest.session_dir, cancelIdentity(manifest, entry))
+			: undefined;
 		if (cancelInfo.error) throw new Error(cancelInfo.error);
-		if (!cancelInfo.record) {
+		if (rootCancelInfo?.error) throw new Error(rootCancelInfo.error);
+		const cancelRec = cancelInfo.record ?? (rootCancelInfo?.record?.cause !== "task_timeout" ? rootCancelInfo?.record : undefined);
+		if (!cancelRec) {
 			throw new Error(`Cannot force-close ${nodeLabel(entry)}: cancellation must be requested first and the grace period must elapse`);
 		}
-		const remaining = graceRemainingMs(cancelInfo.record, nowMs);
+		const remaining = graceRemainingMs(cancelRec, nowMs);
 		if (remaining > 0) {
 			throw new Error(`Cannot force-close ${nodeLabel(entry)} before the cancellation grace period elapses (${remaining}ms remaining)`);
 		}
@@ -1307,7 +1375,7 @@ function settleCancelledReview(manifest: BootstrapManifest, entry: AgentLaunch, 
 			if (loop.members.includes(member.instance_id) && !readAttemptForCancel(manifest, member, problems)) return;
 		}
 		settleReviewFailure({
-			...entry, attempt_id: attempt.attempt_id, task_id: manifest.task_id,
+			...entry, instance_id: attempt.instance_id, attempt_id: attempt.attempt_id, task_id: manifest.task_id,
 			session_dir: manifest.session_dir, review_plan: manifest.review_plan, roster: manifest.pane_manifest,
 		}, disposition);
 	} catch (error) {
@@ -1366,10 +1434,11 @@ async function propagateLoopBodyCancel(
 				if (!member) continue;
 				const memberAttempt = reviewMemberAttempt(manifest.session_dir, manifest.task_id, loop, maxAttempt, memberId);
 				if (memberAttempt === undefined) continue;
-				const key = attemptKey(manifest.review_plan, memberId, memberAttempt);
+				const { instance_id: actor, key } = resolveLadderAttemptRecord(manifest.session_dir, manifest.task_id, memberId, memberAttempt, true);
+				const active = actor === memberId ? member : { ...member, instance_id: actor, status: "launch_submitted" as const };
 				if (existsSync(resultPath(manifest.session_dir, key)) || existsSync(dispositionPath(manifest.session_dir, key))) continue;
-				if (isWorkingAttempt(member, key)) {
-					const arb = claimOutcome(manifest.session_dir, cancelIdentity(manifest, member, key), "cancelled", nowIso, key);
+				if (isWorkingAttempt(active, key)) {
+					const arb = claimOutcome(manifest.session_dir, cancelIdentity(manifest, active, key), "cancelled", nowIso, key);
 					if (!arb.won) continue;
 					const cancelRecord = writeCancelRecord(manifest.session_dir, {
 						identity: cancelIdentity(manifest, member),
@@ -1379,7 +1448,7 @@ async function propagateLoopBodyCancel(
 						graceMs,
 					});
 					cancelledOrCancellingInstances.add(memberId);
-					if (!forceClose) await signalNode(deps, manifest, member, cancelRecord);
+					if (!forceClose) await signalNode(deps, manifest, active, cancelRecord);
 					if (!cancelling.some(c => c.instance_id === memberId)) {
 						const remaining = graceRemainingMs(cancelRecord, nowMs);
 						cancelling.push({
@@ -1393,7 +1462,7 @@ async function propagateLoopBodyCancel(
 				} else {
 					const dispReason = `${sourceEntry.node_id} was cancelled: ${reason}`;
 					const record = dispositionRecord(
-						{ ...member, attempt_id: key, task_id: manifest.task_id },
+						{ ...active, attempt_id: key, task_id: manifest.task_id },
 						"blocked",
 						dispReason,
 						[{ node_id: sourceEntry.node_id, state: "cancelled", reason }],
@@ -1402,7 +1471,7 @@ async function propagateLoopBodyCancel(
 					publishExclusive(dispositionPath(manifest.session_dir, key), JSON.stringify(record, null, 2) + "\n");
 				}
 			}
-			const reviewerKey = attemptKey(manifest.review_plan, loop.reviewer, maxAttempt);
+			const reviewerKey = resolveLadderAttemptRecord(manifest.session_dir, manifest.task_id, loop.reviewer, maxAttempt, true).key;
 			if (existsSync(resultPath(manifest.session_dir, reviewerKey)) || existsSync(dispositionPath(manifest.session_dir, reviewerKey))) {
 				finalizeReview(manifest.session_dir, manifest.task_id, loop, maxAttempt, undefined, "dispatcher", { force: true });
 			}
@@ -1467,8 +1536,10 @@ async function cancelEntries(
 
 	const claimCancelledNextAttempt = (entry: AgentLaunch, nextAttempt: number, loop: ReviewLoop): boolean => {
 		if (nextAttempt > loop.max_revisions + 1) return false;
-		const key = attemptKey(manifest.review_plan, entry.instance_id, nextAttempt);
-		const identity = cancelIdentity(manifest, entry, key);
+		const actor = resolveLadderAttemptRecord(manifest.session_dir, manifest.task_id, entry.instance_id, nextAttempt, true);
+		const key = actor.key;
+		const actorEntry = actor.instance_id === entry.instance_id ? entry : { ...entry, instance_id: actor.instance_id };
+		const identity = cancelIdentity(manifest, actorEntry, key);
 		// Publish the reason before the claim so a worker observing the claim can recover it.
 		// The current result may still win approval. Scope the intent to the future attempt.
 		const existing = readCancelRecordSafe(manifest.session_dir, cancelIdentity(manifest, entry));
@@ -1512,6 +1583,79 @@ async function cancelEntries(
 				return false;
 			}
 		};
+		const closeSuccessorInstance = async (
+			entry: AgentLaunch,
+			succRec: ReturnType<typeof readNodeSuccessions>[number],
+		): Promise<{ hasHandle: boolean; error?: string }> => {
+			const hasHandle = Boolean(succRec.host_ref || succRec.tab_id || succRec.pane_id || succRec.terminal_id);
+			let closeError: string | undefined;
+			if (hasHandle) {
+				try {
+					await deps.hostForManifest(manifest).closeNode({
+						run_id: manifest.task_id,
+						node_id: entry.node_id,
+						persona_name: succRec.successor_persona,
+						kind: "agent",
+						instance_id: succRec.successor_instance_id,
+						label: `${manifest.task_id}:${succRec.successor_instance_id}`,
+						tab_id: succRec.tab_id,
+						pane_id: succRec.pane_id,
+						terminal_id: succRec.terminal_id,
+						host_ref: succRec.host_ref,
+					});
+				} catch (error) {
+					closeError = `Failed to close successor ${succRec.successor_instance_id}: ${errorMessage(error)}`;
+				}
+			}
+			const rdyFile = readyPath(manifest.session_dir, succRec.successor_instance_id);
+			let stillAlive = false;
+			if (!closeError && existsSync(rdyFile)) {
+				// Wait up to 1s like fencePreviousAgent so a process exiting shortly after tab close is not marked stuck.
+				const waitEnd = Date.now() + 1000;
+				for (;;) {
+					try {
+						const ready = parseWorkerReady(readJson<unknown>(rdyFile));
+						if (!processAlive(ready)) { stillAlive = false; break; }
+						stillAlive = true;
+					} catch {
+						stillAlive = false;
+						break;
+					}
+					if (Date.now() >= waitEnd) break;
+					await delay(20);
+				}
+				if (stillAlive) closeError = `Successor ${succRec.successor_instance_id} process is still alive after force-close`;
+			}
+			if (closeError) {
+				// Do NOT write a needs_attention disposition here: reconcileAdmittedNodeOutcome would latch
+				// the succession record to permanent "uncertain", blocking a subsequent successful force_close.
+				problems.set(succRec.successor_instance_id, `${nodeLabel(entry)} (${succRec.successor_instance_id}): ${closeError}`);
+				return { hasHandle, error: closeError };
+			}
+			return { hasHandle };
+		};
+		const enqueueForceClose = async (entry: AgentLaunch, speakingInstanceId: string): Promise<boolean> => {
+			if (!forceClose) return true;
+			if (speakingInstanceId !== entry.instance_id) {
+				let succRec: ReturnType<typeof readNodeSuccessions>[number] | undefined;
+				try {
+					succRec = readNodeSuccessions(manifest.session_dir, manifest.task_id, entry.instance_id)
+						.find(r => r.successor_instance_id === speakingInstanceId);
+				} catch (error) {
+					problems.set(speakingInstanceId, `${nodeLabel(entry)} (${speakingInstanceId}): ${errorMessage(error)}`);
+					return false;
+				}
+				if (succRec) {
+					const result = await closeSuccessorInstance(entry, succRec);
+					if (result.error) return false;
+					if (result.hasHandle && !forceClosedSuccessors.includes(entry.node_id)) {
+						forceClosedSuccessors.push(entry.node_id);
+					}
+				}
+			}
+			if (entry.status !== "closed" && entry.status !== "planned") forceCloseTargets.push(entry);
+			return true;
+		};
 		const cancelUnfinishedLadder = async (entry: AgentLaunch): Promise<void> => {
 			const cancelRecord = persistCancel(entry);
 			cancelledOrCancellingInstances.add(entry.instance_id);
@@ -1542,51 +1686,8 @@ async function cancelEntries(
 			}
 			const succWorking = isActivelyWorking(succLaunch, succKey);
 			if (forceClose) {
-				const hasHandle = Boolean(succRec.host_ref || succRec.tab_id || succRec.pane_id || succRec.terminal_id);
-				let closeError: string | undefined;
-				if (hasHandle) {
-					try {
-						await deps.hostForManifest(manifest).closeNode({
-							run_id: manifest.task_id,
-							node_id: succLaunch.node_id,
-							persona_name: succLaunch.persona_name,
-							kind: "agent",
-							instance_id: succLaunch.instance_id,
-							label: succLaunch.label,
-							tab_id: succRec.tab_id,
-							pane_id: succRec.pane_id,
-							terminal_id: succRec.terminal_id,
-							host_ref: succRec.host_ref,
-						});
-					} catch (error) {
-						closeError = `Failed to close successor ${succLaunch.instance_id}: ${errorMessage(error)}`;
-					}
-				}
-				const rdyFile = readyPath(manifest.session_dir, succLaunch.instance_id);
-				let stillAlive = false;
-				if (!closeError && existsSync(rdyFile)) {
-					// Wait up to 1s like fencePreviousAgent so a process exiting shortly after tab close is not marked stuck.
-					const waitEnd = Date.now() + 1000;
-					for (;;) {
-						try {
-							const ready = parseWorkerReady(readJson<unknown>(rdyFile));
-							if (!processAlive(ready)) { stillAlive = false; break; }
-							stillAlive = true;
-						} catch {
-							stillAlive = false;
-							break;
-						}
-						if (Date.now() >= waitEnd) break;
-						await delay(20);
-					}
-					if (stillAlive) closeError = `Successor ${succLaunch.instance_id} process is still alive after force-close`;
-				}
-				if (closeError) {
-					// Do NOT write a needs_attention disposition here: reconcileAdmittedNodeOutcome would latch
-					// the succession record to permanent "uncertain", blocking a subsequent successful force_close.
-					problems.set(succLaunch.instance_id, `${nodeLabel(entry)} (${succLaunch.instance_id}): ${closeError}`);
-					return;
-				}
+				const { hasHandle, error: closeError } = await closeSuccessorInstance(entry, succRec);
+				if (closeError) return;
 				if (forceClose && !hasHandle && succRec.phase === "uncertain") {
 					const prevId = succRec.predecessor_instance_id;
 					const prevChainRec = prevId === entry.instance_id
@@ -1675,7 +1776,7 @@ async function cancelEntries(
 					if (finalization) {
 						if (readCancelledRejection(manifest, entry, loop, key, completedResult, finalization)) {
 							already_settled.push(entry.node_id);
-							if (forceClose && entry.status !== "closed" && entry.status !== "planned") forceCloseTargets.push(entry);
+							await enqueueForceClose(entry, attempt.instance_id);
 						} else {
 							already_completed.push(entry.node_id);
 						}
@@ -1710,18 +1811,23 @@ async function cancelEntries(
 				}
 				const feedback = entry.instance_id === loop.reviewer
 					? reviewFeedbackDestination(manifest.session_dir, manifest.task_id, loop, number) : undefined;
-				const target = feedback && manifest.pane_manifest.find(member => member.instance_id === feedback.instance);
+				const feedbackTargetRoot = feedback ? resolveLadderRootInstance(manifest.session_dir, manifest.task_id, feedback.instance) : undefined;
+				const target = feedbackTargetRoot ? manifest.pane_manifest.find(member => member.instance_id === feedbackTargetRoot) : undefined;
 				const targetAttempt = target && readAttemptForCancel(manifest, target, problems);
 				if (feedback && target && targetAttempt?.current?.number === feedback.attempt - 1 && !escalationCommittedForLoop &&
 					(nextAttempt > loop.max_revisions + 1 || claimCancelledNextAttempt(target, feedback.attempt, loop))) {
 					const record = persistCancel(entry);
-					const disposition = dispositionRecord({ ...entry, attempt_id, task_id: manifest.task_id }, "cancelled", record.reason, [], nowIso);
+					if (attempt.instance_id !== entry.instance_id) {
+						persistCancel({ ...entry, instance_id: attempt.instance_id });
+					}
+					const disposition = dispositionRecord({ ...entry, instance_id: attempt.instance_id, attempt_id, task_id: manifest.task_id }, "cancelled", record.reason, [], nowIso);
 					publishExclusive(dispositionPath(manifest.session_dir, key), JSON.stringify(disposition, null, 2) + "\n");
 					finalizeReview(manifest.session_dir, manifest.task_id, loop, number, undefined, "dispatcher", { force: true });
 					const decision = readFinalization(manifest.session_dir, manifest.task_id, loop, entry.instance_id, manifest.topology, manifest.version);
-					if (decision?.finalized_by === "dispatcher" && decision.attempt_id === key) {
+					const logicalKey = attemptKey(manifest.review_plan, entry.instance_id, number);
+					if (decision?.finalized_by === "dispatcher" && (decision.attempt_id === key || decision.attempt_id === logicalKey)) {
 						cancelledOrCancellingInstances.add(entry.instance_id);
-						if (forceClose && entry.status !== "closed" && entry.status !== "planned") forceCloseTargets.push(entry);
+						if (!await enqueueForceClose(entry, attempt.instance_id)) continue;
 						cancelled.push(entry.node_id);
 						continue;
 					}
@@ -1733,21 +1839,24 @@ async function cancelEntries(
 					}
 				}
 				if (reservedNext) {
-					const nextKey = attemptKey(manifest.review_plan, entry.instance_id, nextAttempt);
-					const arbitration = claimOutcome(manifest.session_dir, cancelIdentity(manifest, entry, nextKey), "cancelled", nowIso, nextKey);
+					const nextActor = resolveLadderAttemptRecord(manifest.session_dir, manifest.task_id, entry.instance_id, nextAttempt, true);
+					const nextKey = nextActor.key;
+					const nextEntry = nextActor.instance_id === entry.instance_id ? entry : { ...entry, instance_id: nextActor.instance_id };
+					const arbitration = claimOutcome(manifest.session_dir, cancelIdentity(manifest, nextEntry, nextKey), "cancelled", nowIso, nextKey);
 					if (!arbitration.won) {
 						already_completed.push(entry.node_id);
 						continue;
 					}
 					const cancelRecord = persistCancel(entry);
+					if (nextActor.instance_id !== entry.instance_id) persistCancel(nextEntry);
 					cancelledOrCancellingInstances.add(entry.instance_id);
-					if (forceClose && entry.status !== "closed" && entry.status !== "planned") forceCloseTargets.push(entry);
+					if (!await enqueueForceClose(entry, nextActor.instance_id)) continue;
 					const nextDispFile = dispositionPath(manifest.session_dir, nextKey);
 					if (!existsSync(nextDispFile)) {
 						const dispReason = forceClose ? `${cancelRecord.reason} (force-closed after grace period)` : cancelRecord.reason;
-						atomicJson(nextDispFile, dispositionRecord({ ...entry, attempt_id: nextKey, task_id: manifest.task_id }, "cancelled", dispReason, [], nowIso));
+						atomicJson(nextDispFile, dispositionRecord({ ...nextEntry, attempt_id: nextKey, task_id: manifest.task_id }, "cancelled", dispReason, [], nowIso));
 					}
-					if (!forceClose) await signalNode(deps, manifest, entry, cancelRecord);
+					if (!forceClose) await signalNode(deps, manifest, nextEntry, cancelRecord);
 					cancelled.push(entry.node_id);
 					continue;
 				}
@@ -1767,13 +1876,14 @@ async function cancelEntries(
 					if (!member || iteration === undefined) continue;
 					const memberAttempt = reviewMemberAttempt(manifest.session_dir, manifest.task_id, loop, iteration, memberId);
 					if (memberAttempt === undefined) continue;
-					const memberKey = attemptKey(manifest.review_plan, memberId, memberAttempt);
+					const memberActor = resolveLadderAttemptRecord(manifest.session_dir, manifest.task_id, memberId, memberAttempt, true);
+					const memberKey = memberActor.key;
 					if (existsSync(resultPath(manifest.session_dir, memberKey))) {
 						if (memberId === loop.reviewer) {
 							reviewerWon = true;
 							try {
 								const saved = parseCompletion(readJson<unknown>(resultPath(manifest.session_dir, memberKey)), {
-									...expectationFor(manifest, member), attempt_id: memberKey,
+									...expectationFor(manifest, member), instance_id: memberActor.instance_id, attempt_id: memberKey,
 								});
 								reviewerVerdict = reviewVerdict(loop, saved.result);
 							} catch (error) {
@@ -1783,7 +1893,7 @@ async function cancelEntries(
 						}
 						continue;
 					}
-					const memberArb = claimOutcome(manifest.session_dir, cancelIdentity(manifest, member, memberKey), "cancelled", nowIso, memberKey);
+					const memberArb = claimOutcome(manifest.session_dir, cancelIdentity(manifest, { ...member, instance_id: memberActor.instance_id }, memberKey), "cancelled", nowIso, memberKey);
 					if (!memberArb.won && memberId === loop.reviewer) reviewerWon = true;
 				}
 				if (unusableReviewer) {
@@ -1799,7 +1909,7 @@ async function cancelEntries(
 				const cancelRecord = persistCancel(entry);
 				cancelledOrCancellingInstances.add(entry.instance_id);
 				if (!forceClose) await signalNode(deps, manifest, entry, cancelRecord);
-				if (forceClose && entry.status !== "closed" && entry.status !== "planned") forceCloseTargets.push(entry);
+				if (!await enqueueForceClose(entry, attempt.instance_id)) continue;
 				cancelled.push(entry.node_id);
 				continue;
 			}

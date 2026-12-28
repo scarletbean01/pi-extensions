@@ -602,7 +602,10 @@ export async function executePreparedLaunch(
 		loops: [...decisionPlan.decisions].map(([id, decision]) => {
 			const reviewer = instanceFor(id);
 			const target = instanceFor(decision.on_reject);
+			const memberLadders = decision.loop_body.filter(member => member !== decision.on_reject &&
+				mapped.find(entry => entry.node.node_id === member)?.modelLadder).map(instanceFor);
 			return {
+				...(memberLadders.length ? { member_ladders: memberLadders } : {}),
 				...decision,
 				...(decision.fallback ? { fallback: { ...decision.fallback, instance_id: fallbackInstanceForTarget(target) } } : {}),
 				reviewer,
